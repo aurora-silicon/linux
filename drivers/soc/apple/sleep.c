@@ -121,6 +121,7 @@ struct aura_s2r_mailbox {
 #define PS_OFF_TIMEOUT_US	5000
 #define PS_BUSY_SETTLE_US	1000
 #define SLEEP_S2IDLE_PS_MAX	8
+#define SLEEP_S2IDLE_PS_EXTRA_MAX 16
 #define SLEEP_S2IDLE_AON_MAX	8
 
 /* CPU start block, as aura's smp_start_cpu() uses it. A core's bit is the SoC's. */
@@ -818,6 +819,7 @@ struct apple_sleep_soc {
 	struct apple_sleep_words ps_engine_polled;
 	/* Strictly non-wake s2idle power-saving word lists */
 	struct apple_sleep_words s2idle_ps_off;
+	struct apple_sleep_words s2idle_ps_extra;
 	struct apple_sleep_words s2idle_aon_off;
 	struct apple_sleep_words s2idle_aon_auto;
 	/* Put under AUTO_ENABLE by XNU's PMGR start at boot, iBoot leaving them on without it */
@@ -1150,9 +1152,11 @@ struct apple_sleep {
 	/* s2idle save/restore state for platforms with s2idle word tables */
 	bool s2idle_active;
 	unsigned int s2idle_ps_lowered;
+	unsigned int s2idle_ps_extra_lowered;
 	unsigned int s2idle_aon_lowered;
 	unsigned int s2idle_aon_auto_set;
 	u32 s2idle_ps_saved[SLEEP_S2IDLE_PS_MAX];
+	u32 s2idle_ps_extra_saved[SLEEP_S2IDLE_PS_EXTRA_MAX];
 	u32 s2idle_aon_off_saved[SLEEP_S2IDLE_AON_MAX];
 	u32 s2idle_aon_auto_saved[SLEEP_S2IDLE_AON_MAX];
 	u32 s2idle_apcie_gp_saved;
@@ -6148,10 +6152,18 @@ static void apple_sleep_match_undo(struct apple_sleep *s)
 		    !sleep_ps_kept(s, soc->ps_aon_macos_off.offset[i], true))
 			writel(s->ps_aon_saved[i] & ~PS_FLAGS,
 			       s->ps_aon + soc->ps_aon_macos_off.offset[i]);
-	for (i = soc->ps_macos_off.count - 1; i >= 0; i--)
-		if (FIELD_GET(PS_ACTUAL, s->ps_off_saved[i]) &&
-		    !sleep_ps_kept(s, soc->ps_macos_off.offset[i], false))
-			sleep_ps_raise(s, soc->ps_macos_off.offset[i]);
+	for (i = soc->ps_macos_off.count - 1; i >= 0; i--) {
+		u32 offset = soc->ps_macos_off.offset[i];
+
+		if (sleep_ps_kept(s, offset, false))
+			continue;
+		if (FIELD_GET(PS_ACTUAL, s->ps_off_saved[i]))
+			sleep_ps_raise(s, offset);
+		else if (sleep_ps_find(soc->s2idle_ps_extra.offset,
+				       soc->s2idle_ps_extra.count, offset) >= 0 &&
+			 sleep_ps_on(s, offset))
+			sleep_ps_lower(s, offset);
+	}
 	for (i = soc->ps_macos_on.count - 1; i >= 0; i--) {
 		u32 val = s->ps_on_saved[i];
 
@@ -8042,11 +8054,12 @@ static int apple_sleep_s2idle_prepare_late(void)
 
 	soc = s->soc;
 	if (!soc->s2idle_aon_auto.count && !soc->s2idle_ps_off.count &&
-	    !soc->s2idle_aon_off.count)
+	    !soc->s2idle_ps_extra.count && !soc->s2idle_aon_off.count)
 		return 0;
 
 	s->s2idle_active = false;
 	s->s2idle_ps_lowered = 0;
+	s->s2idle_ps_extra_lowered = 0;
 	s->s2idle_aon_lowered = 0;
 	s->s2idle_aon_auto_set = 0;
 	s->s2idle_apcie_gp_set = false;
@@ -8074,6 +8087,18 @@ static int apple_sleep_s2idle_prepare_late(void)
 		sleep_ps_lower(s, off);
 		sleep_ps_wait_off(s, off);
 		s->s2idle_ps_lowered |= BIT(i);
+	}
+
+	for (i = 0; i < soc->s2idle_ps_extra.count && i < SLEEP_S2IDLE_PS_EXTRA_MAX; i++) {
+		u32 off = soc->s2idle_ps_extra.offset[i];
+		u32 val = readl(s->ps + off);
+
+		if (!FIELD_GET(PS_ACTUAL, val))
+			continue;
+		s->s2idle_ps_extra_saved[i] = val;
+		sleep_ps_lower(s, off);
+		sleep_ps_wait_off(s, off);
+		s->s2idle_ps_extra_lowered |= BIT(i);
 	}
 
 	for (i = 0; i < soc->s2idle_aon_off.count && i < SLEEP_S2IDLE_AON_MAX; i++) {
@@ -8150,6 +8175,14 @@ static void apple_sleep_s2idle_restore_early(void)
 				 s->s2idle_aon_off_saved[i]);
 	}
 	s->s2idle_aon_lowered = 0;
+
+	for (i = soc->s2idle_ps_extra.count - 1; i >= 0; i--) {
+		if (i >= SLEEP_S2IDLE_PS_EXTRA_MAX || !(s->s2idle_ps_extra_lowered & BIT(i)))
+			continue;
+		sleep_ps_restore(s->ps + soc->s2idle_ps_extra.offset[i],
+				 s->s2idle_ps_extra_saved[i]);
+	}
+	s->s2idle_ps_extra_lowered = 0;
 
 	for (i = soc->s2idle_ps_off.count - 1; i >= 0; i--) {
 		if (i >= SLEEP_S2IDLE_PS_MAX || !(s->s2idle_ps_lowered & BIT(i)))
@@ -9352,7 +9385,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	 */
 	suspend_set_ops(s->soc->early_context ? &apple_sleep_early_ops : &apple_sleep_ops);
 	if (s->soc->s2idle_aon_auto.count || s->soc->s2idle_ps_off.count ||
-	    s->soc->s2idle_aon_off.count)
+	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
 	/*
 	 * Off on a binned part: there a wake has been seen to leave the SD reader and the PMP
@@ -9733,11 +9766,17 @@ static const u32 t8132_ps_aon_macos_on[] = {
 /*
  * Strictly non-wake T8132 power words used across suspend-to-idle:
  *  - s2idle_ps_off: fpwm1, dpa_p, qspi, dptx_phy, dpa4 (no wake sources)
+ *  - s2idle_ps_extra: pms_c1ppt, soc_rc, i2c0/2/4, aes, spi0/1/3/4/5
+ *    (disabled-in-DT non-wake words left on by the wake engine after deep sleep)
  *  - s2idle_aon_off: nub_spi0, nub_ocla
  *  - s2idle_aon_auto: AON AUTO_ENABLE-capable blocks that wake on bus access
  */
 static const u32 t8132_s2idle_ps_off[] = {
 	0x278, 0x2e0, 0x3c0, 0x3c8, 0x4c0,
+};
+
+static const u32 t8132_s2idle_ps_extra[] = {
+	0x168, 0x170, 0x288, 0x298, 0x2a8, 0x2e8, 0x2f0, 0x370, 0x388, 0x390, 0x3b8,
 };
 
 static const u32 t8132_s2idle_aon_off[] = {
@@ -9841,6 +9880,7 @@ static const struct apple_sleep_soc t8132_sleep_soc = {
 	.ps_wake_order = SLEEP_WORDS(t8132_ps_wake_order),
 	.ps_aon_wake_order = SLEEP_WORDS(t8132_ps_aon_wake_order),
 	.s2idle_ps_off = SLEEP_WORDS(t8132_s2idle_ps_off),
+	.s2idle_ps_extra = SLEEP_WORDS(t8132_s2idle_ps_extra),
 	.s2idle_aon_off = SLEEP_WORDS(t8132_s2idle_aon_off),
 	.s2idle_aon_auto = SLEEP_WORDS(t8132_s2idle_aon_auto),
 	.stray = t8132_stray_words,

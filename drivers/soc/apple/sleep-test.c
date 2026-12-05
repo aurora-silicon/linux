@@ -133,6 +133,8 @@ static void apple_sleep_test_words(struct kunit *test)
 					 &soc->ps_aon_wake_order);
 		apple_sleep_test_list_in(test, c, "s2idle_ps_off", all,
 					 &soc->s2idle_ps_off);
+		apple_sleep_test_list_in(test, c, "s2idle_ps_extra", all,
+					 &soc->s2idle_ps_extra);
 		apple_sleep_test_list_in(test, c, "s2idle_aon_off", aon,
 					 &soc->s2idle_aon_off);
 		apple_sleep_test_list_in(test, c, "s2idle_aon_auto", aon,
@@ -886,6 +888,7 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 		int i, j;
 
 		KUNIT_EXPECT_LE(test, soc->s2idle_ps_off.count, SLEEP_S2IDLE_PS_MAX);
+		KUNIT_EXPECT_LE(test, soc->s2idle_ps_extra.count, SLEEP_S2IDLE_PS_EXTRA_MAX);
 		KUNIT_EXPECT_LE(test, soc->s2idle_aon_off.count, SLEEP_S2IDLE_AON_MAX);
 		KUNIT_EXPECT_LE(test, soc->s2idle_aon_auto.count, SLEEP_S2IDLE_AON_MAX);
 
@@ -898,6 +901,20 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 				KUNIT_EXPECT_NE_MSG(test, off, core_ps[j],
 						    "%s: core word %#x in s2idle_ps_off",
 						    id->compatible, off);
+		}
+		for (i = 0; i < soc->s2idle_ps_extra.count; i++) {
+			u32 off = soc->s2idle_ps_extra.offset[i];
+
+			for (j = 0; j < i; j++)
+				KUNIT_EXPECT_NE(test, soc->s2idle_ps_extra.offset[j], off);
+			for (j = 0; j < ARRAY_SIZE(core_ps); j++)
+				KUNIT_EXPECT_NE_MSG(test, off, core_ps[j],
+						    "%s: core word %#x in s2idle_ps_extra",
+						    id->compatible, off);
+			KUNIT_EXPECT_LT(test, sleep_ps_find(soc->s2idle_ps_off.offset,
+							    soc->s2idle_ps_off.count, off), 0);
+			KUNIT_EXPECT_GE(test, sleep_ps_find(soc->ps_macos_off.offset,
+							    soc->ps_macos_off.count, off), 0);
 		}
 		for (i = 0; i < soc->s2idle_aon_off.count; i++) {
 			u32 off = soc->s2idle_aon_off.offset[i];
