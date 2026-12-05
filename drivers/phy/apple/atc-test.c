@@ -776,8 +776,12 @@ static void atcphy_test_stopped_power_off_common(struct kunit *test, bool dp)
 
 	KUNIT_ASSERT_NOT_NULL(test, phy);
 	phy_set_drvdata(phy, atcphy);
-	if (!dp)
+	if (dp) {
+		atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+	} else {
 		atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+		atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	}
 
 	/* The stopped controller can't acknowledge a lock, so none is asked for. */
 	test->priv = &requests;

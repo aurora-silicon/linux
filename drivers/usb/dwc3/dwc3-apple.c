@@ -999,10 +999,17 @@ static int dwc3_apple_core_start(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	dwc3_apple_syscore(appledwc, true);
 	ret = dwc3_apple_core_init(appledwc, state);
 	if (ret) {
+		if (usb2_device_selected) {
+			ret_reset = phy_set_mode(appledwc->usb2_phy, PHY_MODE_USB_HOST);
+			if (ret_reset)
+				dev_warn(appledwc->dev,
+					 "Failed to restore USB2 PHY host mode, err=%d\n",
+					 ret_reset);
+		}
 		ret_reset = dwc3_apple_core_stop(appledwc);
 		if (ret_reset)
 			dev_warn(appledwc->dev, "Failed to finish core shutdown, err=%d\n", ret_reset);
-		goto restore_usb2_mode;
+		return ret;
 	}
 
 	/*
