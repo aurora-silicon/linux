@@ -298,48 +298,6 @@
 	status = "okay";
 };
 
-/*
- * CPU topology: DT cpu0-5 are the E cores (cluster 0), cpu6-9 (MPIDR
- * 0x10100-0x10103) the P cores (cluster 1). Without cpu-map the DT
- * topology parser returns before it reads capacity-dmips-mhz, every CPU
- * gets capacity 1024 and the scheduler treats the E cores as equals of
- * the P cores. Linux boots on a P core, so logical cpu0 and 7-9 are P.
- * capacity-dmips-mhz: E 712 / P 1024, the T8140 E/P ratio. Scaled by the
- * cpufreq maxima (E 3048 MHz, P 4608 MHz) the E cores get capacity 470.
- * J813/J815 use E 671, measured on J815; per-MHz throughput ratios taken
- * on J704 (0.62 to 0.90 depending on the load) do not separate the two.
- */
-&{/cpus} {
-	cpu-map {
-		cluster0 {
-			core0 { cpu = <&cpu0>; };
-			core1 { cpu = <&cpu1>; };
-			core2 { cpu = <&cpu2>; };
-			core3 { cpu = <&cpu3>; };
-			core4 { cpu = <&cpu4>; };
-			core5 { cpu = <&cpu5>; };
-		};
-
-		cluster1 {
-			core0 { cpu = <&cpu6>; };
-			core1 { cpu = <&cpu7>; };
-			core2 { cpu = <&cpu8>; };
-			core3 { cpu = <&cpu9>; };
-		};
-	};
-};
-
-&cpu0 { capacity-dmips-mhz = <712>; };
-&cpu1 { capacity-dmips-mhz = <712>; };
-&cpu2 { capacity-dmips-mhz = <712>; };
-&cpu3 { capacity-dmips-mhz = <712>; };
-&cpu4 { capacity-dmips-mhz = <712>; };
-&cpu5 { capacity-dmips-mhz = <712>; };
-&cpu6 { capacity-dmips-mhz = <1024>; };
-&cpu7 { capacity-dmips-mhz = <1024>; };
-&cpu8 { capacity-dmips-mhz = <1024>; };
-&cpu9 { capacity-dmips-mhz = <1024>; };
-
 &{/timer} {
 	status = "okay";
 };
