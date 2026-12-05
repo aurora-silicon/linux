@@ -527,6 +527,9 @@ static int dchid_scm_send_frame(struct dchid_iface *iface, u32 flags,
 	u8 tail[4] = { 0, 0, 0, 0 };
 	__le32 cksum_le;
 
+	if (READ_ONCE(dchid->stopping) || !dchid->rtk)
+		return -ENODEV;
+
 	if (size > U16_MAX - sizeof(h.sub) - 3)
 		return -EMSGSIZE;
 
@@ -554,6 +557,8 @@ static int dchid_scm_send_frame(struct dchid_iface *iface, u32 flags,
 	deadline = jiffies + msecs_to_jiffies(COMMAND_TIMEOUT_MS);
 	write_pos = dchid->scm_tx_write;
 	for (;;) {
+		if (READ_ONCE(dchid->stopping))
+			return -ENODEV;
 		consumer = READ_ONCE(indices[1]);
 		dma_rmb();
 		free_space = dchid_ring_free_space(write_pos, consumer, capacity);
@@ -2132,16 +2137,27 @@ static const struct apple_rtkit_ops dchid_scm_rtkit_ops = {
 
 static void dchid_scm_stop(struct dockchannel_hid *dchid)
 {
-	if (!dchid->rtk)
-		return;
+	struct apple_rtkit *rtk;
 
 	WRITE_ONCE(dchid->stopping, true);
-	if (apple_rtkit_is_running(dchid->rtk))
-		apple_rtkit_quiesce(dchid->rtk);
+
+	/*
+	 * Block new transmissions and wait for any in-flight
+	 * dchid_scm_send_frame() before quiescing and freeing RTKit.
+	 */
+	mutex_lock(&dchid->tx_mutex);
+	rtk = dchid->rtk;
+	dchid->rtk = NULL;
+	mutex_unlock(&dchid->tx_mutex);
+
+	if (!rtk)
+		return;
+
+	if (apple_rtkit_is_running(rtk))
+		apple_rtkit_quiesce(rtk);
 	writel_relaxed(0, dchid->asc_base + APPLE_ASC_CPU_CONTROL);
 	/* Detaches mailbox RX and flushes RTKit's worker before consumers tear down. */
-	apple_rtkit_free(dchid->rtk);
-	dchid->rtk = NULL;
+	apple_rtkit_free(rtk);
 }
 
 static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid *dchid)
