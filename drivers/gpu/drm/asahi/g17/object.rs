@@ -804,6 +804,11 @@ impl PooledObject {
     pub(crate) fn return_mark(&self) -> Option<kernel::sync::Arc<ReturnMark>> {
         self.lease.as_ref().and_then(|lease| lease.mark.clone())
     }
+
+    /// Length of the firmware-cached prefix of this object's mapping, or 0 when uncached.
+    pub(crate) fn cached_prefix(&self) -> usize {
+        self.lease.as_ref().map_or(0, |lease| lease.prefix)
+    }
 }
 
 impl Drop for PooledObject {

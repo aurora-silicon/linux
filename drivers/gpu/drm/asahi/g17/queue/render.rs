@@ -187,10 +187,12 @@ struct Active {
     /// First observation of this group executed and consumed while its stamps lagged.
     stamp_wait_since: Option<u64>,
     /// The group retired on its pass record without completion stamps and its client has its
-    /// result, but the firmware may still store the stamps through its descriptor: the
-    /// descriptor slot stays held until stamps cover the group. Also set for a group that
-    /// retired behind such groups: it leaves the pair after them.
+    /// result, but the firmware may still store the stamps through its descriptor and hold
+    /// dirty cache lines on its work node: both the descriptor slot and `stamps_owed_work`
+    /// stay held until stamps cover the group. Also set for a group that retired behind
+    /// such groups so it leaves the pair after them.
     stamps_owed: bool,
+    stamps_owed_work: Option<Arc<crate::g17::context::WorkStateLease>>,
 }
 
 impl Drop for Active {
@@ -1450,6 +1452,7 @@ impl Pair {
                 abandoned_since: None,
                 stamp_wait_since: None,
                 stamps_owed: false,
+                stamps_owed_work: None,
             })
             .map_err(|_| EBUSY)?;
         self.prepared = None;
@@ -2602,16 +2605,23 @@ impl Pair {
             &front.packet,
             [timestamps[0], timestamps[3]],
         );
+        if stampless || at != 0 {
+            // Retain the work-state lease before Deferred::Retired releases the
+            // submission's own lease: a pass-record retirement does not witness
+            // cache writeback on the firmware-cached work node, and a group
+            // retired behind an owed group stays in `active` until stamps cover it.
+            front.stamps_owed_work = Some(front.packet.completion.work_state()?);
+        }
         host.with_render_lock(|| front.packet.completion.note_render_executed());
         defer(Deferred::Retired(
             front.packet.completion.clone(),
             front.packet.check_firmware_producers().map(|()| timestamps),
         ))?;
         if stampless || at != 0 {
-            // The pass record is no witness that the firmware is done with the descriptor: it
-            // can still store the completion stamps through it, and a reused slot names no
-            // stamp target. Keep the slot until stamps cover the group, as well as one that
-            // retired behind such groups so it leaves in order.
+            // The pass record is no witness that the firmware is done with the descriptor or
+            // its work node: it can still store the completion stamps through it, and a reused
+            // slot names no stamp target. Keep both until stamps cover the group, as well as
+            // one that retired behind such groups so it leaves in order.
             front.stamp_wait_since = None;
             front.stamps_owed = true;
             // Work of this pair retires: a later blame on it is collateral again.
@@ -2806,6 +2816,7 @@ impl Pair {
             if failing {
                 // decide() replays only innocent groups that never ran: like `fail_dropped`,
                 // they fail without poisoning their VM. Restarts other VMs caused dropped them.
+                // retirement::abandoned() already proved stamps cover every group here.
                 packet.completion.classify(recovery::Class::Spared);
                 defer(Deferred::Retired(packet.completion.clone(), Err(ENODATA)))?;
                 self.memory.retire(ordinal)?;
@@ -3204,13 +3215,37 @@ impl Pair {
             pr_warn!("G17: render slot {}: {} groups of a killed guilty context released after a later restart (gen {})\n",
                 self.slot, self.active.len(), generation);
         }
+        let stamps = host.stamps(self.qids()).ok();
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         while let Some(active) = self.active.front() {
             // A group retired on its pass record was reported then (`stamps_owed`): the pair-wide
             // proof above covers its stamps too (or the kill of its context), so only its
-            // descriptor is released. It has no drained result of its own.
+            // descriptor is released. It has no drained result of its own. When firmware stamps
+            // do not cover the group, pin its work-state slot against same-context reuse and
+            // retain the context's work storage until firmware stop.
             let owed = active.stamps_owed;
             let ordinal = active.ticket.ordinal;
             let context_update = active.context_update;
+            let lagging = ordinal.checked_add(1).is_none_or(|published| {
+                stamps.is_none_or(|stamps| {
+                    !stamps
+                        .into_iter()
+                        .all(|stamp| retirement::stamp_covers(stamp, published))
+                })
+            });
+            if lagging {
+                if owed {
+                    if let Some(work) = &active.stamps_owed_work {
+                        work.pin_until_stop();
+                    } else {
+                        active.packet.context.note_stampless_drain();
+                    }
+                } else if let Ok(work) = active.packet.completion.work_state() {
+                    work.pin_until_stop();
+                } else {
+                    active.packet.context.note_stampless_drain();
+                }
+            }
             if !owed {
                 let result = active.drained_result.ok_or(EIO)?;
                 defer(Deferred::Drained(active.packet.completion.clone(), result))?;
