@@ -1031,7 +1031,7 @@ struct apple_dcp {
  struct apple_connector *connector;
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
- bool typec_cable_connected, typec_crtc_off, external_native, t6040_relinking;
+ bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1048,6 +1048,8 @@ static int dcp_external_stop_locked(struct apple_dcp *d, u64 generation)
 { (void)d; (void)generation; return 0; }
 static void dcp_external_crtc_released(struct apple_dcp *d) { (void)d; }
 static bool dcp_uses_soft_dpms(struct apple_dcp *d) { return d->soft_dpms; }
+/* No resume from disk in this control. */
+static bool dcp_hib_gated(const struct apple_dcp *d) { (void)d; return false; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
 static void dcp_dpms_power_off(struct apple_dcp *d) { (void)d; }
@@ -1776,7 +1778,7 @@ struct work_struct { int unused; };
 struct apple_dcp {
     bool external_prepared, quiescing, crashed, external_native, ext_dead;
     enum dcp_firmware_version fw_compat;
-    struct { int iomfb_method_profile; } hw;
+    struct { int iomfb_method_profile; unsigned int ready_timeout_ms; } hw;
     struct work_struct external_audio_work;
 };
 /* This readiness fixture has no AV owner or native audio initializer. */

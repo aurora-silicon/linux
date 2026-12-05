@@ -762,8 +762,49 @@ static int apple_spmi_resume_noirq(struct device *dev)
 	return 0;
 }
 
-static DEFINE_NOIRQ_DEV_PM_OPS(apple_spmi_pm_ops, apple_spmi_suspend_noirq,
-			       apple_spmi_resume_noirq);
+/*
+ * A restored hibernation image finds the controller as the kernel that loaded
+ * the image left it: its mask bank is that kernel's, and replies it did not
+ * read may be queued. Put this kernel's enables back and drop the replies.
+ */
+static int apple_spmi_restore_noirq(struct device *dev)
+{
+	struct apple_spmi *spmi = dev_get_drvdata(dev);
+	u32 words[SPMI_MAX_PERIPHERAL_IRQS / 32];
+	unsigned int stale = 0;
+	unsigned long flags;
+	size_t i;
+
+	guard(mutex)(&spmi->fifo_lock);
+	while (!(readl(spmi->regs + spmi->hw->status) & spmi->hw->rx_empty) && stale < 64) {
+		readl(spmi->regs + spmi->hw->reply);
+		stale++;
+	}
+	if (stale)
+		dev_info(dev, "dropped %u stale reply words after the restore\n", stale);
+	if (!spmi->irqd)
+		return 0;
+	raw_spin_lock_irqsave(&spmi->irq_mask_lock, flags);
+	bitmap_to_arr32(words, spmi->irq_mask_cache, spmi->num_irqs);
+	for (i = 0; i < spmi->num_irqs / 32; i++)
+		writel(words[i], spmi->regs + spmi->hw->irq_mask + i * 4);
+	if (spmi->notify_irq) {
+		apple_spmi_irq_ack_raw(spmi, spmi->num_irqs);
+		apple_spmi_irq_unmask_raw(spmi, spmi->num_irqs);
+	}
+	raw_spin_unlock_irqrestore(&spmi->irq_mask_lock, flags);
+
+	return 0;
+}
+
+static const struct dev_pm_ops apple_spmi_pm_ops = {
+	.suspend_noirq = pm_sleep_ptr(apple_spmi_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_spmi_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_spmi_suspend_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_spmi_resume_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_spmi_suspend_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_spmi_restore_noirq),
+};
 
 static int apple_spmi_probe(struct platform_device *pdev)
 {

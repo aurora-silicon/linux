@@ -158,6 +158,10 @@ pub trait InPlaceModule: Sized {
 mod binding {
     pub unsafe fn init() { crate::BINDING_READY.set(true); }
 }
+// Boot-memory bookkeeping for a resume from disk; no control reads it.
+mod boot_memory {
+    pub unsafe fn init() {}
+}
 // The queue-share registry must also be ready before an adapter can probe.
 mod queue_share {
     pub unsafe fn init() { crate::QUEUE_SHARE_READY.set(true); }

@@ -482,10 +482,13 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 	 * A firmware-driven (deep) sleep powers the SoC's pin controller off,
 	 * so the group's SDZ line drops while asleep and every amp comes back
 	 * from a power-on reset when the pin controller restores the line
-	 * (its resume_noirq, before this). s2idle keeps the line and the
-	 * amps' registers and stays on the path below.
+	 * (its resume_noirq, before this). A restore from hibernation is the
+	 * same: the rails were off, and pm_resume_via_firmware() is false.
+	 * s2idle keeps the line and the amps' registers and stays on the path
+	 * below, unless the amp itself shows a reset.
 	 */
-	bool power_on = (tas2764->sdz_group || tas2764->sdz_gpio) && pm_resume_via_firmware();
+	bool power_on = (tas2764->sdz_group || tas2764->sdz_gpio) &&
+			(pm_resume_via_firmware() || pm_hibernate_restored_cold());
 	int ret;
 
 	if (!tas2764->sdz_group) {

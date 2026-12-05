@@ -58,9 +58,11 @@ static int powered, power_error, sync_error, range_error, syncs, ranges, fulls, 
 static u64 seen_first, seen_last;
 static int pm_runtime_resume_and_get(void *dev) { if (power_error && !dev) return power_error; powered++; return 0; }
 static void pm_runtime_put(void *dev) { assert(powered>0); powered--; }
-static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *cfg, struct apple_dart_stream_map *stream, bool invalidate) {
- assert(invalidate); syncs++; return sync_error;
+static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *cfg, struct apple_dart_stream_map *stream, bool invalidate, bool adopt) {
+ assert(invalidate && !adopt); syncs++; return sync_error;
 }
+/* No hibernation restore is pending in these controls. */
+static bool apple_dart_restore_deferred(struct apple_dart *dart) { return false; }
 static int apple_dart_t8110_hw_tlb_command_range(struct apple_dart_stream_map *stream,
  int command, bool range, u64 first, u64 last) {
  assert(command==1 && range); ranges++; seen_first=first; seen_last=last; return range_error;
