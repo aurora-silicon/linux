@@ -8,8 +8,9 @@
 //! execution context. The native ABI hardware-reservation wording remains a compatibility limit.
 //! QUEUE_CREATE validates
 //! `usc_exec_base` (4 GiB aligned, the window inside the user range) and refuses a failed VM or
-//! GPU (EIO); HIGH/REALTIME are refused by the shared `file.rs`. Ray-query scratch layouts are
-//! refused by the shared default `reserve_render_scs` (RENDER_RAY_QUERY is never advertised).
+//! GPU (EIO); REALTIME is refused by `file.rs` and HIGH requires authorization. Ray-query scratch
+//! layouts are refused by the shared default `reserve_render_scs` (RENDER_RAY_QUERY is never
+//! advertised).
 //!
 //! QUEUE_DESTROY (dropping the queue) drains: the scheduler entity is torn down first, which
 //! waits (killable) until every accepted job has been handed to the engine; the engine then runs
@@ -39,8 +40,8 @@ use crate::{file, mmu};
 
 /// Per-queue state the engine reads.
 pub(crate) struct QueueState {
-    /// Host priority: `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it (MEDIUM 2,
-    /// LOW 3; `file.rs` refuses HIGH and REALTIME). Smaller is served first.
+    /// Host priority: `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it (HIGH 1,
+    /// MEDIUM 2, LOW 3; `file.rs` refuses REALTIME). Smaller is served first.
     pub(crate) priority: u32,
     /// Completed stage time of the DRM file that created this queue.
     pub(crate) usage: Arc<crate::usage::Client>,

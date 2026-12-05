@@ -168,20 +168,36 @@ static int sense_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(component);
+	int ret;
 
 	/*
 	 * Powering up ISENSE/VSENSE requires a trip through the shutdown state.
 	 * Do that here to ensure that our changes are applied properly, otherwise
 	 * we might end up with non-functional IVSENSE if playback started earlier,
 	 * which would break software speaker protection.
+	 *
+	 * The TAS2770 datasheet lists 4.7 ms typical shutdown-to-Hi-Z and
+	 * 5.3 ms typical turn-on times with volume ramping enabled. Match the
+	 * 6-7 ms settle delay already used in tas2770_codec_suspend(), which
+	 * makes back-to-back sense-switch toggles apply reliably on J313.
 	 */
 	switch (event) {
 	case SND_SOC_DAPM_PRE_REG:
-		return snd_soc_component_update_bits(component, TAS2770_PWR_CTRL,
+		ret = snd_soc_component_update_bits(component, TAS2770_PWR_CTRL,
 						    TAS2770_PWR_CTRL_MASK,
 						    TAS2770_PWR_CTRL_SHUTDOWN);
+		if (ret < 0)
+			return ret;
+		if (ret > 0)
+			usleep_range(6000, 7000);
+		return 0;
 	case SND_SOC_DAPM_POST_REG:
-		return tas2770_update_pwr_ctrl(tas2770);
+		ret = tas2770_update_pwr_ctrl(tas2770);
+		if (ret < 0)
+			return ret;
+		if (tas2770->dac_powered)
+			usleep_range(6000, 7000);
+		return 0;
 	default:
 		return 0;
 	}
