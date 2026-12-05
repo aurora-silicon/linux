@@ -211,7 +211,7 @@ void isp_ane_attach(struct apple_isp *isp)
 		isp_ane_free_rings(isp);
 		return;
 	}
-	isp->ane_attached = true;
+	WRITE_ONCE(isp->ane_attached, true);
 	isp->ane_doorbell = doorbell;
 	isp->ane_doorbell_value = value;
 
@@ -292,7 +292,7 @@ void isp_ane_detach(struct apple_isp *isp)
 	isp->ane_set = false;
 	if (isp->ane_attached)
 		apple_ane_peer_detach(isp->ane);
-	isp->ane_attached = false;
+	WRITE_ONCE(isp->ane_attached, false);
 	isp_ane_free_rings(isp);
 }
 
