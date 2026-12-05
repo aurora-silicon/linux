@@ -181,6 +181,7 @@ def fixture():
         'pub(crate) fn take_retired_binding(',
     ])
 
+    front_untouched_fn = item(render_src, 'fn front_untouched_from(')
     settle_fn = item(settle_src, 'pub(super) fn fail_render_packet(').replace('pub(super) ', '', 1)
     registry_fns = '\n'.join(
         item(rt_render_src, sig).replace('pub(in crate::g17) ', '', 1)
@@ -671,6 +672,7 @@ impl Pair {
     }
 ''' + obs_methods + '\n' + pair_methods + r'''
 }
+''' + front_untouched_fn + r'''
 
 pub struct BorrowedDeps(Vec<Arc<Packet>>);
 impl BorrowedDeps {
