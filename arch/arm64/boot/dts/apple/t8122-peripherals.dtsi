@@ -206,9 +206,8 @@
 		status = "disabled";
 	};
 
-	apcie0_piodma: dma-controller@594010000 {
+	apcie0_piodma: dma@594010000 {
 		compatible = "apple,t8122-pcie-piodma", "apple,pcie-piodma";
-		#dma-cells = <0>;
 		reg = <0x5 0x94010000 0x0 0x4000>,
 		      <0x5 0x94014000 0x0 0x4000>,
 		      <0x5 0x94018000 0x0 0x4000>;
