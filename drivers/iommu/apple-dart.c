@@ -8930,6 +8930,11 @@ int apple_dart_display_restore(struct device *dev)
 	if (!dart->restore_pending)
 		return 0;
 	WRITE_ONCE(dart->restore_pending, false);
+	/*
+	 * The restoring boot's loader ran the display with its streams on and the
+	 * protection set: whatever the image recorded of an earlier flush is stale.
+	 */
+	dart->sleep_flushed = false;
 	{
 		ktime_t adopt_start = ktime_get();
 
@@ -9426,6 +9431,25 @@ int apple_dart_gapf_ready(struct device *dev)
 EXPORT_SYMBOL_GPL(apple_dart_gapf_ready);
 
 /*
+ * 1 when the protection bit reads set, 0 when clear, -ENODEV without a slice or
+ * PS write-disable word. @word gets the whole word, for a report.
+ */
+int apple_dart_gapf_state(struct device *dev, u32 *word)
+{
+	struct apple_dart *dart = dev ? dev_get_drvdata(dev) : NULL;
+	u32 val;
+
+	if (!dart || !dart->gapf)
+		return -ENODEV;
+	val = readl(dart->gapf);
+	if (word)
+		*word = val;
+
+	return !!(val & dart->gapf_protect);
+}
+EXPORT_SYMBOL_GPL(apple_dart_gapf_state);
+
+/*
  * T8020-type display DARTs, around their DCP's power-down. On the M1 both of them are
  * in the DCP's CPU domain and share one interrupt, so from the power-down to the
  * power-up neither is read (host_off), and maps go to memory only (display_dark).
@@ -9793,8 +9817,13 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 		return 0;
 	}
 
+	/*
+	 * Flushed already, but the protection may be back on without a stream-on in
+	 * between: the boot loader of a resume from disk sets it again under the
+	 * image's flushed state. The CPU word written next would be dropped.
+	 */
 	if (flush && dart->sleep_flushed)
-		return 0;
+		return apple_dart_gapf_ready(dev);
 
 	ret = apple_dart_display_dark_enter(dart);
 	if (ret)
