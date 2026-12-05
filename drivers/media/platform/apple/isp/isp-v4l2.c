@@ -3,6 +3,8 @@
 
 #include <linux/math.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 
 #include <media/media-device.h>
@@ -74,7 +76,8 @@ static bool isp_p010_buffer_matches(const struct isp_format *fmt,
  * the fourth section opens with the frame's exposure: the integration time in
  * microseconds (le32 at 0) and the total sensor gain in 1/256 steps, 256 for
  * unity (le16 at 6). Observed on T6040 and T8140 with AE converging under a
- * fixed scene and with the frame rate capping the integration time.
+ * fixed scene and with the frame rate capping the integration time, and the
+ * same on the T8122 running 27.2 firmware.
  */
 #define ISP_META_SECTIONS		0x10
 #define ISP_META_SECTION_EXPOSURE	3
@@ -772,12 +775,68 @@ static struct isp_preset *isp_select_preset(struct apple_isp *isp, u32 width,
 }
 
 /*
+ * macOS labels older FaceTime HD cameras "FaceTime HD Camera" and newer
+ * Center Stage cameras "<Mac model> Camera" (for example "MacBook Pro
+ * Camera" or "MacBook Air Camera"), derived from the machine's model family.
+ */
+static void apple_isp_format_card_name(const char *model, bool center_stage,
+				       char *out, size_t len)
+{
+	static const char prefix[] = "Apple ";
+	static const char suffix[] = " Camera";
+	const char *paren;
+	size_t n;
+
+	if (!center_stage || !model || !*model) {
+		strscpy(out, APPLE_ISP_CARD_NAME, len);
+		return;
+	}
+
+	if (!strncmp(model, prefix, sizeof(prefix) - 1))
+		model += sizeof(prefix) - 1;
+	while (*model == ' ')
+		model++;
+
+	paren = strchr(model, '(');
+	n = paren ? (size_t)(paren - model) : strlen(model);
+	while (n > 0 && model[n - 1] == ' ')
+		n--;
+
+	if (!n || n + sizeof(suffix) > len) {
+		strscpy(out, APPLE_ISP_CARD_NAME, len);
+		return;
+	}
+
+	snprintf(out, len, "%.*s%s", (int)n, model, suffix);
+}
+
+static bool apple_isp_is_center_stage(struct apple_isp *isp)
+{
+	return isp->center_stage ||
+	       (isp->camera_detected &&
+		isp_get_current_format(isp)->version == 0x958);
+}
+
+/*
  * V4L2 ioctl section
  */
 static int isp_vidioc_querycap(struct file *file, void *priv,
 			       struct v4l2_capability *cap)
 {
-	strscpy(cap->card, APPLE_ISP_CARD_NAME, sizeof(cap->card));
+	struct apple_isp *isp = video_drvdata(file);
+	struct device_node *root = NULL;
+	const char *model = NULL;
+	bool center_stage = apple_isp_is_center_stage(isp);
+
+	if (center_stage) {
+		root = of_find_node_by_path("/");
+		if (root)
+			of_property_read_string(root, "model", &model);
+	}
+
+	apple_isp_format_card_name(model, center_stage,
+				   cap->card, sizeof(cap->card));
+	of_node_put(root);
 	strscpy(cap->driver, APPLE_ISP_DEVICE_NAME, sizeof(cap->driver));
 
 	return 0;
@@ -895,8 +954,7 @@ static inline void isp_get_sp_pix_format(struct apple_isp *isp,
 	f->fmt.pix.colorspace = V4L2_COLORSPACE_REC709;
 	f->fmt.pix.ycbcr_enc = V4L2_YCBCR_ENC_709;
 	f->fmt.pix.xfer_func = V4L2_XFER_FUNC_709;
-	if (fmt->pixelformat == V4L2_PIX_FMT_P010)
-		f->fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	f->fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
 }
 
 static int isp_vidioc_get_format(struct file *file, void *fh,
@@ -1257,13 +1315,16 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	}
 
 	/*
-	 * Auto exposure is always on. By default it holds the frame rate, as
-	 * V4L2 specifies; with exposure priority it may slow down in low light.
+	 * Auto exposure is always on. V4L2 has it hold the frame rate by
+	 * default. On H17 firmware it may by default slow the frame rate down
+	 * to 15 fps in low light rather than raise the gain, which lowers
+	 * the noise; clearing exposure priority holds the frame rate.
 	 */
 	v4l2_ctrl_handler_init(&isp->ctrl_handler, 4);
 	isp->exposure_priority =
 		v4l2_ctrl_new_std(&isp->ctrl_handler, NULL,
-				  V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1, 0);
+				  V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0, 1, 1,
+				  isp->hw->fw_abi == ISP_FW_ABI_H17);
 	/*
 	 * The H17 firmware's auto exposure avoids mains flicker at the given
 	 * frequency. 50 Hz is the default, as on macOS when it does not know
