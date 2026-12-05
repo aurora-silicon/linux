@@ -7583,6 +7583,13 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 		ret = atcphy_mux_check(atcphy, eff_mode);
 		if (ret)
 			return ret;
+		/*
+		 * While the PHY is OFF or already dirty awaiting the SuperSpeed
+		 * root hub, record the latest validated target so an earlier
+		 * deferred request cannot be replayed by a later PHY init.
+		 */
+		if (atcphy->mode == APPLE_ATCPHY_MODE_OFF || atcphy->mode_dirty)
+			atcphy->typec_mode = saved_mode;
 		in_mode = atcphy_mux_in_mode(atcphy, target_mode);
 	}
 
