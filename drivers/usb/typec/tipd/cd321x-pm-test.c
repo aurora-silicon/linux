@@ -941,6 +941,34 @@ static void cd321x_reset_setup_bound_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, cd321x_pm_can_update(&pm));
 }
 
+/* A reset the driver made gets its attempts, also after an earlier setup used its own up. */
+static void cd321x_reset_by_driver_test(struct kunit *test)
+{
+	struct cd321x_pm_state pm = {};
+	struct cd321x_setup_fixture f = { .state = 7, .mask = 0x0507, .fail_s0 = 3 };
+	unsigned int i;
+
+	for (i = 0; i < CD321X_RESUME_ATTEMPTS + 1; i++)
+		KUNIT_ASSERT_EQ(test, cd321x_setup_run(&pm, 1, 0x602,
+						    &cd321x_fake_setup_ops, &f), -EIO);
+	cd321x_setup_restart(&pm);
+	KUNIT_EXPECT_EQ(test, cd321x_setup_run(&pm, 0, 0x602,
+						    &cd321x_fake_setup_ops, &f), 1);
+	KUNIT_EXPECT_FALSE(test, pm.setup_pending);
+
+	/* A sleeping port gets them on its resume, one not ready yet once it is. */
+	cd321x_pm_prepare(&pm);
+	cd321x_setup_restart(&pm);
+	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, 0U);
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_resume(&pm));
+	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, (unsigned int)CD321X_RESUME_ATTEMPTS);
+	cd321x_pm_init(&pm);
+	cd321x_setup_restart(&pm);
+	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, 0U);
+	KUNIT_ASSERT_TRUE(test, cd321x_pm_ready(&pm));
+	KUNIT_EXPECT_EQ(test, pm.setup_attempts_left, (unsigned int)CD321X_RESUME_ATTEMPTS);
+}
+
 static void cd321x_reset_setup_pm_fence_test(struct kunit *test)
 {
 	struct cd321x_pm_state pm = {};
@@ -1060,9 +1088,35 @@ static void cd321x_dp_send_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(hpd, irq, false), CD321X_DP_SEND);
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(irq, hpd, false), CD321X_DP_SEND);
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(hpd, 0, false), CD321X_DP_SEND);
-	/* An HPD pulse is sent once, as an edge if the route holds IRQ_HPD. */
-	KUNIT_EXPECT_EQ(test, cd321x_dp_send(hpd, irq, true), CD321X_DP_SEND);
+	/* A coalesced HPD drop/rise replays HPD low first, then high. */
+	KUNIT_EXPECT_EQ(test, cd321x_dp_send(hpd, hpd, true), CD321X_DP_SEND_EDGE);
 	KUNIT_EXPECT_EQ(test, cd321x_dp_send(irq, irq, true), CD321X_DP_SEND_EDGE);
+}
+
+static void cd321x_dp_sid_coalesced_hpd_low_test(struct kunit *test)
+{
+	const u32 hpd = DP_STATUS_HPD_STATE | DP_STATUS_CON_UFP_D;
+	const u32 irq = hpd | DP_STATUS_IRQ_HPD;
+	const u32 multi = hpd | DP_STATUS_PREFER_MULTI_FUNC;
+
+	/* Polled SN201202x with unchanged HPD-high status replays HPD low. */
+	KUNIT_EXPECT_TRUE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, hpd));
+	KUNIT_EXPECT_TRUE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, irq, hpd));
+	/* IRQ-driven ports see the low level directly; initial attach does not replay. */
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(false, true, true, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, false, true, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, false, true, hpd, hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, true, false, hpd, hpd));
+	/* Prior HPD low, active IRQ_HPD, or non-HPD status changes are not coalesced drops. */
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, 0, hpd));
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, 0));
+	KUNIT_EXPECT_FALSE(test, cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, irq));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sid_coalesced_hpd_low(true, true, true, true, hpd, multi));
 }
 
 /* Probe joins the same timed series, without making the port usable early. */
@@ -1135,7 +1189,9 @@ static struct kunit_case cd321x_pm_cases[] = {
 	KUNIT_CASE(cd321x_held_mux_other_failure_test),
 	KUNIT_CASE(cd321x_display_taken_test),
 	KUNIT_CASE(cd321x_dp_send_test),
+	KUNIT_CASE(cd321x_dp_sid_coalesced_hpd_low_test),
 	KUNIT_CASE(cd321x_restore_ignores_fault_budget_test),
+	KUNIT_CASE(cd321x_reset_by_driver_test),
 	{}
 };
 
