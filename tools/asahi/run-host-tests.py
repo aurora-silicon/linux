@@ -237,6 +237,10 @@ ASAHI_TESTS = {
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    # The old revision hardcodes unexplained 38/42/64-bit DMA masks and lacks
+    # instruction-stream addressability overflow checks.
+    'avd-dma-mask-tests.py': [([], PASS),
+                              (['--ref', '8f4ed4792bdafb29cf38ad88df9b7d5f414587af'], KILL)],
     # The old revision has a fixed 12 MiB FIFO that 7680x4320 AV1 overruns.
     'avd-fifo-size-tests.py': [([], PASS),
                                (['--ref', 'a2cc412a8c69b0ace1ef9c56609f987bba95960b'], KILL)],
