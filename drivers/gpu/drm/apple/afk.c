@@ -3662,7 +3662,7 @@ bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
 		le16_to_cpu(call->group) == group &&
 		le32_to_cpu(call->command) == command &&
 		!memcmp(call + 1, data, data_len);
-	/* Its sender writes this without the lock until it gives its slot up. */
+	/* Written under service->lock while the sender still owns the slot. */
 	end = waits ? cmd->tx_end : 0;
 	spin_unlock_irqrestore(&service->lock, flags);
 	if (!waits)
@@ -3922,20 +3922,25 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	}
 	kfree(inline_command);
 	inline_command = NULL;
-	/* Read only once this call has given its slot up, under the lock. */
-	service->cmds[idx].tx_end = published;
+	spin_lock_irqsave(&service->lock, flags);
+	if (!aborted)
+		service->cmds[idx].tx_end = published;
 	if (ret) {
-		if (!published)
-			goto err_free_cmd;
-		spin_lock_irqsave(&service->lock, flags);
+		if (!published) {
+			if (!aborted ||
+			    (test_bit(idx, service->cmd_map) &&
+			     service->cmds[idx].tag == tag &&
+			     !service->cmds[idx].done))
+				goto err_free_cmd_locked;
+			spin_unlock_irqrestore(&service->lock, flags);
+			goto err_put_service;
+		}
 		if (aborted) {
 			spin_unlock_irqrestore(&service->lock, flags);
 			goto err_put_service;
 		}
-		if (service->cmds[idx].done) {
-			spin_unlock_irqrestore(&service->lock, flags);
-			goto err_free_cmd;
-		}
+		if (service->cmds[idx].done)
+			goto err_free_cmd_locked;
 		/*
 		 * The TX entry is already published and a later doorbell or poll
 		 * can expose it, so keep the slot and DMA buffers owned until
@@ -3949,6 +3954,12 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 		spin_unlock_irqrestore(&service->lock, flags);
 		goto err_put_service;
 	}
+	if (aborted) {
+		spin_unlock_irqrestore(&service->lock, flags);
+		ret = -ENODEV;
+		goto err_put_service;
+	}
+	spin_unlock_irqrestore(&service->lock, flags);
 
 	ret = wait_for_completion_timeout(&completion,
 					  msecs_to_jiffies(timeout_ms));
@@ -4031,6 +4042,7 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 
 err_free_cmd:
 	spin_lock_irqsave(&service->lock, flags);
+err_free_cmd_locked:
 	service->cmds[idx].completion = NULL;
 	service->cmds[idx].aborted = NULL;
 	service->cmds[idx].free_on_ack = false;

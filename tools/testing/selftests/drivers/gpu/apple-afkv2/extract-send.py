@@ -153,13 +153,17 @@ static struct apple_dcp_afkep *active_ep;
 static unsigned int frees, sends;
 static u64 last_doorbell;
 static int wire_fail, timeout, reply_status;
-static bool raw_doorbell_mode, inject_overflow_on_alloc, complete_before_doorbell_fail, abort_in_flight;
+static bool raw_doorbell_mode, inject_overflow_on_alloc, complete_before_doorbell_fail, abort_in_flight, abort_reply_recycle;
+static void *recycled_old_tx, *recycled_old_rx;
+static u64 recycled_new_tx_end;
+static u16 recycled_new_tag;
 static u32 tx_consumed_wptr;
 static size_t owned_reply_size=32888;
 /* Legacy replies can go through the real completer, as from the ring. */
 static bool real_reply;
 static u32 legacy_rxlen;
 static void afk_recv_handle_reply(struct apple_dcp_afkep *ep,u32 channel,u16 tag,void *payload,size_t payload_size);
+static int afk_send_command_timeout_len(struct apple_epic_service *service,u8 type,const void *payload,size_t payload_len,void *output,size_t output_len,u32 *retcode,unsigned int timeout_ms,size_t *received);
 /* The input of a call to retry from its own doorbell, before its sender has gone on. */
 static const u8 *retry;
 bool afk_service_call_ring_unread(struct apple_epic_service *s,u16 group,u32 command,const void *data,size_t len);
@@ -239,6 +243,24 @@ static int dcp_send_message_ret(struct apple_dcp *dcp,u8 endpoint,u64 message)
   if(c->aborted) { *c->aborted=true; c->aborted=NULL; }
   c->free_on_ack=!c->keep_on_abort;
   complete(comp);
+  if(abort_reply_recycle) {
+   struct epic_cmd ans={0};
+   u8 req2[112]={0x5a}, rsp2[112]={0};
+   u32 st2=0;
+   abort_reply_recycle=false;
+   recycled_old_tx=c->txbuf;recycled_old_rx=c->rxbuf;
+   afk_recv_handle_reply(active_ep,active->channel,c->tag,&ans,sizeof(ans));
+   assert(!active->cmd_map[0]);
+   int saved_ep_lock=active_ep->lock, saved_dcp_lock=active_ep->dcp->afk_tx_lock;
+   active_ep->tx_lock=0;active_ep->lock=0;active_ep->dcp->afk_tx_lock=0;
+   timeout=1;
+   assert(afk_send_command_timeout_len(active,0xc0,req2,sizeof(req2),rsp2,sizeof(rsp2),&st2,1000,NULL)==-ETIMEDOUT);
+   timeout=0;
+   assert(active->cmd_map[0]==1);
+   recycled_new_tag=active->cmds[0].tag;
+   recycled_new_tx_end=active->cmds[0].tx_end;
+   active_ep->tx_lock=1;active_ep->lock=saved_ep_lock;active_ep->dcp->afk_tx_lock=saved_dcp_lock;
+  }
   return 0;
  }
  if(raw_doorbell_mode) return wire_fail;
@@ -566,7 +588,30 @@ int main(void)
   /* Release mock backing allocations after verifying dma_free_coherent was not called. */
   free(kept_tx);free(kept_rx);
  }
+ /* If an aborted ext26 command receives a matching reply and its slot is recycled before the
+  * original sender returns from transport, the original sender must not overwrite the new
+  * occupant's tx_end metadata. */
+ abort_in_flight=true;abort_reply_recycle=true;
+ u64 pub_before_recycle=ep.tx_published;
+ assert(SEND(low)==-ENODEV);
+ assert(s.cmd_map[0]==1 && s.cmds[0].tag==recycled_new_tag);
+ assert(recycled_new_tx_end>pub_before_recycle && s.cmds[0].tx_end==recycled_new_tx_end);
+ free(recycled_old_tx);free(recycled_old_rx);
+ void *s2_tx=s.cmds[0].txbuf,*s2_rx=s.cmds[0].rxbuf;
+ afk_recv_handle_reply(&ep,4,recycled_new_tag,&answer,sizeof(answer));
+ assert(!s.cmd_map[0]);
+ free(s2_tx);free(s2_rx);
+ dcp.crashed=false;
  dcp.ext26=false;
+ /* Same slot-recycle protection on non-ext26 (where free_on_ack frees both DMA and slot). */
+ before_abort_frees=frees;
+ abort_in_flight=true;abort_reply_recycle=true;
+ pub_before_recycle=ep.tx_published;
+ assert(SEND(low)==-ENODEV);
+ assert(frees==before_abort_frees+2 && s.cmd_map[0]==1 && s.cmds[0].tag==recycled_new_tag);
+ assert(recycled_new_tx_end>pub_before_recycle && s.cmds[0].tx_end==recycled_new_tx_end);
+ afk_recv_handle_reply(&ep,4,recycled_new_tag,&answer,sizeof(answer));
+ assert(!s.cmd_map[0] && frees==before_abort_frees+4);
  puts("PASS: the repeat of an unread call rings again and takes no second slot");
  puts("PASS: extracted production sender, transport boundary lock assertions, overflow injection, failed doorbell after publication, and ext26 budget");
 }
