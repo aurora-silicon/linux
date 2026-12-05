@@ -495,6 +495,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	u32 mclk_before, mclk_after, target_mhz, target_coeff;
 	bool pll_ok = false, train_ok = false;
 	bool rb_pll_ok = false, rb_train_ok = false;
+	bool resumed;
 	int i, ret;
 
 	if (device->chipset < 0x132 || device->chipset > 0x138)
@@ -620,9 +621,13 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	}
 
 	nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR, GP100_PPWR_FB_PAUSE);
-	gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
-			    GP100_PPWR_FB_PAUSE, 0, 10000);
+	resumed = gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
+				      GP100_PPWR_FB_PAUSE, 0, 10000);
 	nvkm_wr32(device, 0x9a0200, saved_200);
+	if (!resumed) {
+		nvkm_error(subdev, "ram: FB_PAUSE release ACK timeout\n");
+		return -ETIMEDOUT;
+	}
 
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
 	nvkm_info(subdev,
