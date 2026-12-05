@@ -586,15 +586,15 @@ static void parser_vrr_empty_range(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, modes[0].min_vrr, 0U);
 	KUNIT_EXPECT_EQ(test, modes[0].max_vrr, 0U);
 	kfree(modes);
-	/* The catalog owner enables this convention only for desktop firmware. */
-	for (desktop = 0; desktop < 2; desktop++) {
+	/* The catalog owner enables this convention for desktop and 13.5 firmware. */
+	for (desktop = 0; desktop < 3; desktop++) {
 		struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 		u64 generation;
 
 		KUNIT_ASSERT_NOT_NULL(test, dcp);
 		parser_modes_init(dcp);
-		dcp->fw_compat = desktop ? DCP_FIRMWARE_V_26_6_DESKTOP :
-			DCP_FIRMWARE_V_13_5;
+		dcp->fw_compat = desktop == 2 ? DCP_FIRMWARE_V_26_6_DESKTOP :
+			desktop ? DCP_FIRMWARE_V_13_5 : DCP_FIRMWARE_V_12_3;
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
 		ctx.dcp = &parser_dcp;
@@ -1162,6 +1162,46 @@ static void parser_attribute_epoch(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
 	KUNIT_EXPECT_EQ(test, dcp_attributes_replace(dcp, &ctx, generation), -ESTALE);
 	KUNIT_EXPECT_EQ(test, dcp->width_mm, 520);
+	dcp_modes_release(dcp);
+}
+
+/* The external backlight's range is read whole or not at all. */
+static void parser_attributes_backlight_range(struct kunit *test)
+{
+	static const struct {
+		bool has_min, has_max;
+		s64 min, max;
+		u32 want_min, want_max;
+	} cases[] = {
+		{ true, true, 4 << 16, 600 << 16, 4 << 16, 600 << 16 },
+		{ false, true, 0, 600 << 16, 0, 0 },
+		{ true, false, 4 << 16, 0, 0, 0 },
+		{ true, true, 600 << 16, 600 << 16, 0, 0 },
+		{ true, true, 600 << 16, 4 << 16, 0, 0 },
+		{ true, true, 4 << 16, (s64)U32_MAX + 1, 0, 0 },
+	};
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct parser_blob *blob = kunit_kzalloc(test, sizeof(*blob), GFP_KERNEL);
+	struct dcp_parse_ctx ctx;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	parser_modes_init(dcp);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		put_unaligned_le32(0xd3, blob->data);
+		blob->size = 4;
+		blob_tag(blob, 1, 1 + cases[i].has_min + cases[i].has_max);
+		blob_bool(blob, "SupportsBacklightControl", true);
+		if (cases[i].has_min)
+			blob_int(blob, "BacklightLuminanceMin", cases[i].min);
+		if (cases[i].has_max)
+			blob_int(blob, "BacklightLuminanceMax", cases[i].max);
+		KUNIT_ASSERT_EQ(test, parse(blob->data, blob->size, &ctx), 0);
+		KUNIT_ASSERT_EQ(test, dcp_attributes_replace(dcp, &ctx, 0), 0);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_min, cases[i].want_min, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->ext_bl_max, cases[i].want_max, "case %u", i);
+	}
 	dcp_modes_release(dcp);
 }
 
@@ -1774,6 +1814,53 @@ static void parser_identity_bounds(struct kunit *test)
 	}
 }
 
+/* A /product panel serial longer than 256 bytes still names the panel. */
+static void parser_adt_long_serial(struct kunit *test)
+{
+	const char root[] = "device-tree", product[] = "product";
+	const size_t capacity = 2048;
+	u8 *adt = kunit_kzalloc(test, capacity, GFP_KERNEL);
+	u8 *serial = kunit_kzalloc(test, 1025, GFP_KERNEL);
+	static const u32 sizes[] = { 170, 362, 1024, 1025 };
+	u32 seen[ARRAY_SIZE(sizes)];
+
+	KUNIT_ASSERT_NOT_NULL(test, adt);
+	KUNIT_ASSERT_NOT_NULL(test, serial);
+	/* Synthetic printable bytes, not a real serial. */
+	for (unsigned int i = 0; i < 1025; i++)
+		serial[i] = 'A' + i % 26;
+	for (unsigned int t = 0; t < ARRAY_SIZE(sizes); t++) {
+		struct dcp_panel_adt panel = { .identity = { .manufacturer = "APP" } };
+		size_t pos = 8, used;
+
+		memset(adt, 0, capacity);
+		put_unaligned_le32(1, adt);
+		put_unaligned_le32(1, adt + 4);
+		used = parser_adt_property(adt + pos, capacity - pos, "name", root, sizeof(root));
+		KUNIT_ASSERT_GT(test, used, 0);
+		pos += used;
+		put_unaligned_le32(2, adt + pos);
+		put_unaligned_le32(0, adt + pos + 4);
+		pos += 8;
+		used = parser_adt_property(adt + pos, capacity - pos, "name", product,
+					   sizeof(product));
+		KUNIT_ASSERT_GT(test, used, 0);
+		pos += used;
+		used = parser_adt_property(adt + pos, capacity - pos,
+					   "raw-panel-serial-number", serial, sizes[t]);
+		KUNIT_ASSERT_GT(test, used, 0);
+		pos += used;
+		KUNIT_ASSERT_EQ(test, dcp_panel_adt_parse(adt, pos, &panel), 0);
+		seen[t] = panel.identity.serial;
+	}
+	KUNIT_EXPECT_NE(test, seen[0], 0U);
+	KUNIT_EXPECT_NE(test, seen[1], 0U);
+	KUNIT_EXPECT_NE(test, seen[2], 0U);
+	KUNIT_EXPECT_NE(test, seen[0], seen[1]);
+	/* Beyond the bound the property is ignored, as before. */
+	KUNIT_EXPECT_EQ(test, seen[3], 0U);
+}
+
 static void parser_adt_bounds(struct kunit *test)
 {
 	struct dcp_panel_adt panel = { .identity = { .manufacturer = "APP" } };
@@ -2095,6 +2182,12 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
 	dcp->boot_rate = 0;
 
+	/* Firmware 14.7 on a shared profile (T6031) keeps every fixed rate. */
+	dcp->fw_compat = DCP_FIRMWARE_V_14_7;
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_OK);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+
 	/* The T8142 Air internal DCP (60 Hz panel, firmware 27.0) and the T6050 dcpext keep every mode. */
 	dcp->hw.only_120hz_modes = false;
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_OK);
@@ -2373,6 +2466,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_h17p_publication),
 	KUNIT_CASE(parser_panel_v13_5_publication),
 	KUNIT_CASE(parser_panel_identity_absent),
+	KUNIT_CASE(parser_adt_long_serial),
 	KUNIT_CASE(parser_adt_bounds),
 	KUNIT_CASE(parser_identity_bounds),
 	KUNIT_CASE(parser_panel_identity_stable),
@@ -2403,6 +2497,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_route_retirement),
 	KUNIT_CASE(parser_rejected_replacement),
 	KUNIT_CASE(parser_attribute_epoch),
+	KUNIT_CASE(parser_attributes_backlight_range),
 	KUNIT_CASE(parser_attributes_malformed),
 	KUNIT_CASE(parser_optional_flag_extent),
 	KUNIT_CASE(parser_attribute_deferred),

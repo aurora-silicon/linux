@@ -216,6 +216,12 @@ struct apple_nvme_iod {
 	struct scatterlist *sg;
 	bool irq_counted;
 	/*
+	 * The TCB of this request holds an AES key and IV, to be scrubbed when
+	 * the request is unmapped. Kept here so that a completion does not
+	 * have to read the TCB from coherent memory to find out.
+	 */
+	bool tcb_aes;
+	/*
 	 * The NVMMU reported that this request's TCB was not invalidated: the
 	 * TCB may still authorize DMA to its buffers and PRP lists. The request
 	 * stays in flight, never completed, until a controller stop is counted
@@ -299,6 +305,15 @@ struct apple_nvme {
 	ktime_t sleep_run_time;
 	bool sleep_registered;
 	bool t8122_warm_sleep;
+	/* A refused warm sleep: the session's buffers are still mapped in the SART. */
+	bool t8122_warm_refused;
+	/*
+	 * After a refused warm sleep ANS comes back on its old session's buffers and
+	 * asks for none: they are kept, allocated and in the SART, until ANS has been
+	 * shut down cleanly (apple_nvme_rtkit_shutdown()).
+	 */
+	bool shmem_defer;
+	struct list_head kept_shmem;
 	unsigned long recovery_flags;
 
 	void __iomem *mmio_coproc;
@@ -400,8 +415,8 @@ MODULE_PARM_DESC(flush_interval,
 		 "Grace period in msecs between flushes (ignored on post-M4 ANS)");
 
 /*
- * Stop ANS for a deep sleep on a controller whose sleep path was never run (T8142). Off by
- * default: the root disk stays up through a sleep the SoC refuses.
+ * Stop ANS for a deep sleep on a controller whose sleep path was never run. Off by default:
+ * the root disk stays up through a sleep the SoC refuses.
  */
 static bool sleep_untested;
 module_param(sleep_untested, bool, 0444);
@@ -682,14 +697,17 @@ unmap_buffer:
 		bfr->buffer = NULL;
 		return -ENOMEM;
 	}
-
 	return 0;
 }
 
-static void apple_nvme_sart_dma_destroy(void *cookie,
-					struct apple_rtkit_shmem *bfr)
+struct apple_nvme_kept_shmem {
+	struct list_head node;
+	struct apple_rtkit_shmem bfr;
+};
+
+static void apple_nvme_shmem_free(struct apple_nvme *anv,
+				  struct apple_rtkit_shmem *bfr)
 {
-	struct apple_nvme *anv = cookie;
 	struct apple_nvme_rtkit_mapping *mapping = bfr->private;
 
 	if (mapping) {
@@ -701,6 +719,45 @@ static void apple_nvme_sart_dma_destroy(void *cookie,
 	}
 	apple_sart_remove_allowed_region(anv->sart, bfr->iova, bfr->size);
 	dma_free_coherent(anv->dev, bfr->size, bfr->buffer, bfr->iova);
+}
+
+static void apple_nvme_sart_dma_destroy(void *cookie,
+					struct apple_rtkit_shmem *bfr)
+{
+	struct apple_nvme *anv = cookie;
+
+	struct apple_nvme_kept_shmem *kept;
+
+	if (!anv->shmem_defer) {
+		apple_nvme_shmem_free(anv, bfr);
+		return;
+	}
+	/* Small, and a kept buffer must stay tracked. */
+	kept = kmalloc(sizeof(*kept), GFP_KERNEL | __GFP_NOFAIL);
+	kept->bfr = *bfr;
+	list_add(&kept->node, &anv->kept_shmem);
+	dev_dbg(anv->dev, "keeping RTKit buffer %pad+%#zx while ANS uses it\n",
+		&bfr->iova, bfr->size);
+}
+
+/*
+ * Shut ANS down and free the buffers kept for it: once it acknowledges the shutdown it
+ * no longer uses them, the same point at which its session's own buffers are freed.
+ */
+static int apple_nvme_rtkit_shutdown(struct apple_nvme *anv)
+{
+	struct apple_nvme_kept_shmem *kept, *tmp;
+	int ret;
+
+	ret = apple_rtkit_shutdown(anv->rtk);
+	if (ret)
+		return ret;
+	list_for_each_entry_safe(kept, tmp, &anv->kept_shmem, node) {
+		list_del(&kept->node);
+		apple_nvme_shmem_free(anv, &kept->bfr);
+		kfree(kept);
+	}
+	return 0;
 }
 
 static const struct apple_rtkit_ops apple_nvme_rtkit_ops = {
@@ -836,34 +893,15 @@ static bool apple_nvme_has_stale(struct apple_nvme *anv)
 	return iter.found;
 }
 
-static void apple_nvme_submit_cmd_t8015(struct apple_nvme_queue *q,
-					struct nvme_command *cmd,
-					struct request *req)
+/*
+ * The linear submission queue has a TCB and a queue entry per tag, so filling
+ * them needs no lock. The command is issued by apple_nvme_ring_locked().
+ */
+static void apple_nvme_fill_tcb(struct apple_nvme_queue *q,
+				struct request *req)
 {
-	struct apple_nvme *anv = queue_to_apple_nvme(q);
-
-	spin_lock_irq(&anv->lock);
-
-	if (q->is_adminq)
-		memcpy(&q->sqes[q->sq_tail], cmd, sizeof(*cmd));
-	else
-		memcpy((void *)q->sqes + (q->sq_tail << APPLE_NVME_IOSQES),
-			cmd, sizeof(*cmd));
-
-	if (++q->sq_tail == apple_nvme_queue_depth(q))
-		q->sq_tail = 0;
-
-	apple_nvme_account_irq_submit(q, req);
-	writel(q->sq_tail, q->sq_db);
-	spin_unlock_irq(&anv->lock);
-}
-
-
-static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
-				  struct nvme_command *cmd,
-				  struct request *req)
-{
-	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	struct nvme_command *cmd = &iod->cmd;
 	u32 tag = nvme_tag_from_cid(cmd->common.command_id);
 	struct apple_nvmmu_tcb *tcb = &q->tcbs[tag];
 
@@ -885,26 +923,62 @@ static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
 		__le64 dun_le = cpu_to_le64(req->crypt_ctx->bc_dun[0]);
 
 		tcb->dma_flags |= APPLE_ANS_TCB_AES;
+		iod->tcb_aes = true;
 		memcpy(tcb->aes_iv, &dun_le, sizeof(dun_le));
 		memset(tcb->_aes_unk, 0, sizeof(tcb->_aes_unk));
 		memcpy(tcb->_aes_unk, key, 4);
 		memcpy(tcb->_aes_unk + 16, key + 16, 48);
 	}
 	memcpy(&q->sqes[tag], cmd, sizeof(*cmd));
+}
 
-	/*
-	 * This lock here doesn't make much sense at a first glance but
-	 * removing it will result in occasional missed completion
-	 * interrupts even though the commands still appear on the CQ.
-	 * It's unclear why this happens but our best guess is that
-	 * there is a bug in the firmware triggered when a new command
-	 * is issued while we're inside the irq handler between the
-	 * NVMMU invalidation (and making the tag available again)
-	 * and the final CQ update.
-	 */
-	spin_lock_irq(&anv->lock);
+/*
+ * The doorbell is written under anv->lock. On the linear submission queue the
+ * lock looks unneeded at first glance, but removing it results in occasional
+ * missed completion interrupts even though the commands still appear on the
+ * CQ. It's unclear why this happens but our best guess is that there is a bug
+ * in the firmware triggered when a new command is issued while we're inside
+ * the irq handler between the NVMMU invalidation (and making the tag
+ * available again) and the final CQ update.
+ */
+static void apple_nvme_ring_locked(struct apple_nvme_queue *q,
+				   struct request *req)
+{
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	struct nvme_command *cmd = &iod->cmd;
+
+	lockdep_assert_held(&anv->lock);
+
+	if (anv->hw->has_lsq_nvmmu) {
+		apple_nvme_account_irq_submit(q, req);
+		writel(nvme_tag_from_cid(cmd->common.command_id), q->sq_db);
+		return;
+	}
+
+	if (q->is_adminq)
+		memcpy(&q->sqes[q->sq_tail], cmd, sizeof(*cmd));
+	else
+		memcpy((void *)q->sqes + (q->sq_tail << APPLE_NVME_IOSQES),
+		       cmd, sizeof(*cmd));
+
+	if (++q->sq_tail == apple_nvme_queue_depth(q))
+		q->sq_tail = 0;
+
 	apple_nvme_account_irq_submit(q, req);
-	writel(tag, q->sq_db);
+	writel(q->sq_tail, q->sq_db);
+}
+
+static void apple_nvme_submit_cmd(struct apple_nvme_queue *q,
+				  struct request *req)
+{
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+
+	if (anv->hw->has_lsq_nvmmu)
+		apple_nvme_fill_tcb(q, req);
+
+	spin_lock_irq(&anv->lock);
+	apple_nvme_ring_locked(q, req);
 	spin_unlock_irq(&anv->lock);
 }
 
@@ -1092,6 +1166,7 @@ static blk_status_t apple_nvme_setup_prp_simple(struct apple_nvme *anv,
 	iod->dma_len = bv->bv_len;
 
 	cmnd->dptr.prp1 = cpu_to_le64(iod->first_dma);
+	cmnd->dptr.prp2 = 0;
 	if (bv->bv_len > first_prp_len)
 		cmnd->dptr.prp2 = cpu_to_le64(iod->first_dma + first_prp_len);
 	return BLK_STS_OK;
@@ -1107,8 +1182,10 @@ static blk_status_t apple_nvme_map_data(struct apple_nvme *anv,
 
 	if (blk_rq_nr_phys_segments(req) == 1) {
 		struct bio_vec bv = req_bvec(req);
+		unsigned int offset = bv.bv_offset & (NVME_CTRL_PAGE_SIZE - 1);
 
-		if (bv.bv_offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2)
+		if (!is_zone_device_page(bv.bv_page) &&
+		    offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2)
 			return apple_nvme_setup_prp_simple(anv, req, &cmnd->rw,
 							   &bv);
 	}
@@ -1148,16 +1225,15 @@ static __always_inline void apple_nvme_unmap_rq(struct request *req)
 
 	if (blk_rq_nr_phys_segments(req))
 		apple_nvme_unmap_data(anv, req);
-	if (!anv->hw->has_lsq_nvmmu)
+	if (likely(!iod->tcb_aes))
 		return;
 
 	tag = nvme_tag_from_cid(iod->cmd.common.command_id);
 	tcb = &iod->q->tcbs[tag];
-	if (unlikely(tcb->dma_flags & APPLE_ANS_TCB_AES)) {
-		memzero_explicit(tcb->aes_iv, sizeof(tcb->aes_iv));
-		memzero_explicit(tcb->_aes_unk, sizeof(tcb->_aes_unk));
-		tcb->dma_flags &= ~APPLE_ANS_TCB_AES;
-	}
+	memzero_explicit(tcb->aes_iv, sizeof(tcb->aes_iv));
+	memzero_explicit(tcb->_aes_unk, sizeof(tcb->_aes_unk));
+	tcb->dma_flags &= ~APPLE_ANS_TCB_AES;
+	iod->tcb_aes = false;
 }
 
 static void apple_nvme_complete_rq(struct request *req)
@@ -1317,6 +1393,9 @@ static bool apple_nvme_handle_cq(struct apple_nvme_queue *q, bool force)
 
 	spin_lock_irqsave(&anv->lock, flags);
 	found = apple_nvme_drain_cq(q, force, &iob, &direct);
+	/* Let a completion interrupt waiting for these entries claim them. */
+	if (found && !force)
+		anv->polled_cqes = true;
 	spin_unlock_irqrestore(&anv->lock, flags);
 
 	apple_nvme_finish_completions(&iob, &direct);
@@ -1345,21 +1424,53 @@ static bool apple_nvme_handle_queues(struct apple_nvme *anv,
 static bool apple_nvme_wait_late_cqe(struct apple_nvme *anv,
 				     struct io_comp_batch *iob,
 				     struct rq_list *direct)
+	__must_hold(&anv->lock)
 {
+	bool claimed = false;
 	ktime_t end;
 
+	lockdep_assert_held(&anv->lock);
 	if (!apple_nvme_queue_enabled(&anv->ioq) &&
 	    !apple_nvme_queue_enabled(&anv->adminq))
 		return false;
 
 	end = ktime_add_us(ktime_get(), APPLE_NVME_LATE_CQE_US);
 	do {
+		/*
+		 * Nothing has been reaped yet, so let submitters and pollers
+		 * take the lock while the entry lands. Interrupts stay off.
+		 * A stop or a sleep may disable the queues meanwhile, and a
+		 * poller may reap the entry: check both once the lock is back.
+		 */
+		spin_unlock(&anv->lock);
 		udelay(1);
+		spin_lock(&anv->lock);
+		if (apple_nvme_m5_fenced(anv) ||
+		    (!apple_nvme_queue_enabled(&anv->ioq) &&
+		     !apple_nvme_queue_enabled(&anv->adminq))) {
+			if (anv->polled_cqes) {
+				anv->polled_cqes = false;
+				claimed = true;
+			}
+			return claimed;
+		}
 		if (apple_nvme_handle_queues(anv, iob, direct))
+			return true;
+		/*
+		 * A poller or a timeout reap may have taken an entry this
+		 * interrupt was raised for. Claim the interrupt, but keep
+		 * waiting while an interrupt-driven or admin command is in
+		 * flight: its entry may be the one still landing.
+		 */
+		if (anv->polled_cqes) {
+			anv->polled_cqes = false;
+			claimed = true;
+		}
+		if (claimed && !anv->irq_inflight)
 			return true;
 	} while (ktime_before(ktime_get(), end));
 
-	return false;
+	return claimed;
 }
 
 static irqreturn_t apple_nvme_irq(int irq, void *data)
@@ -1474,41 +1585,25 @@ out:
 	return false;
 }
 
-static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
-					const struct blk_mq_queue_data *bd)
+/*
+ * Sets up the command of req, maps its data and starts it. The caller issues
+ * it with apple_nvme_submit_cmd(), or apple_nvme_fill_tcb() and
+ * apple_nvme_ring_locked(), unless apple_nvme_delayed_flush() completes it.
+ */
+static blk_status_t apple_nvme_prep_rq(struct apple_nvme *anv,
+				       struct request *req)
 {
-	struct nvme_ns *ns = hctx->queue->queuedata;
-	struct apple_nvme_queue *q = hctx->driver_data;
-	struct apple_nvme *anv = queue_to_apple_nvme(q);
-	struct request *req = bd->rq;
 	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
 	struct nvme_command *cmnd = &iod->cmd;
 	blk_status_t ret;
 
-	/* nvme_start_ctrl() may unquiesce internally. Only the PM owner may
-	 * publish I/O after the complete rebuild, and terminal admin is fenced.
-	 */
-	if (apple_nvme_m5_fenced(anv))
-		return BLK_STS_IOERR;
-	if (!q->is_adminq && READ_ONCE(anv->m5.rebuild_active))
-		return BLK_STS_RESOURCE;
-
 	iod->npages = -1;
 	iod->nents = 0;
 	iod->irq_counted = false;
+	iod->tcb_aes = false;
 	iod->tcb_stale = false;
 
-	/*
-	 * We should not need to do this, but we're still using this to
-	 * ensure we can drain requests on a dying queue.
-	 */
-	if (unlikely(!apple_nvme_queue_enabled(q)))
-		return BLK_STS_IOERR;
-
-	if (!nvme_check_ready(&anv->ctrl, req, true))
-		return nvme_fail_nonready_command(&anv->ctrl, req);
-
-	ret = nvme_setup_cmd(ns, req);
+	ret = nvme_setup_cmd(req->q->queuedata, req);
 	if (ret)
 		return ret;
 	if (unlikely(req->crypt_ctx)) {
@@ -1535,22 +1630,123 @@ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 	if (anv->hw->m5_sleep)
 		atomic64_inc(&anv->m5.submissions);
 	nvme_start_request(req);
-
-	if (apple_nvme_delayed_flush(anv, ns, req)) {
-                blk_mq_complete_request(req);
-                return BLK_STS_OK;
-        }
-
-	if (anv->hw->has_lsq_nvmmu)
-		apple_nvme_submit_cmd_t8103(q, cmnd, req);
-	else
-		apple_nvme_submit_cmd_t8015(q, cmnd, req);
-
 	return BLK_STS_OK;
 
 out_free_cmd:
 	nvme_cleanup_cmd(req);
 	return ret;
+}
+
+static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
+					const struct blk_mq_queue_data *bd)
+{
+	struct nvme_ns *ns = hctx->queue->queuedata;
+	struct apple_nvme_queue *q = hctx->driver_data;
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	struct request *req = bd->rq;
+	blk_status_t ret;
+
+	/* nvme_start_ctrl() may unquiesce internally. Only the PM owner may
+	 * publish I/O after the complete rebuild, and terminal admin is fenced.
+	 */
+	if (apple_nvme_m5_fenced(anv))
+		return BLK_STS_IOERR;
+	if (!q->is_adminq && READ_ONCE(anv->m5.rebuild_active))
+		return BLK_STS_RESOURCE;
+
+	/*
+	 * We should not need to do this, but we're still using this to
+	 * ensure we can drain requests on a dying queue.
+	 */
+	if (unlikely(!apple_nvme_queue_enabled(q)))
+		return BLK_STS_IOERR;
+
+	if (!nvme_check_ready(&anv->ctrl, req, true))
+		return nvme_fail_nonready_command(&anv->ctrl, req);
+
+	ret = apple_nvme_prep_rq(anv, req);
+	if (ret)
+		return ret;
+
+	if (apple_nvme_delayed_flush(anv, ns, req)) {
+		blk_mq_complete_request(req);
+		return BLK_STS_OK;
+	}
+
+	apple_nvme_submit_cmd(q, req);
+	return BLK_STS_OK;
+}
+
+/*
+ * Each command still gets its own doorbell write; a batch only takes
+ * anv->lock once for all of them.
+ */
+static void apple_nvme_submit_cmds(struct apple_nvme_queue *q,
+				   struct rq_list *rqlist)
+{
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	struct request *req;
+
+	if (rq_list_empty(rqlist))
+		return;
+
+	spin_lock_irq(&anv->lock);
+	while ((req = rq_list_pop(rqlist)))
+		apple_nvme_ring_locked(q, req);
+	spin_unlock_irq(&anv->lock);
+}
+
+/*
+ * Returns false for a request that apple_nvme_queue_rq() has to handle on its
+ * own: it fails or defers it, as it would without a batch.
+ */
+static bool apple_nvme_prep_rq_batch(struct apple_nvme_queue *q,
+				     struct request *req)
+{
+	struct apple_nvme *anv = queue_to_apple_nvme(q);
+
+	if (apple_nvme_m5_fenced(anv) ||
+	    (!q->is_adminq && READ_ONCE(anv->m5.rebuild_active)))
+		return false;
+	if (unlikely(!apple_nvme_queue_enabled(q)))
+		return false;
+	if (!nvme_check_ready(&anv->ctrl, req, true))
+		return false;
+
+	return apple_nvme_prep_rq(anv, req) == BLK_STS_OK;
+}
+
+static void apple_nvme_queue_rqs(struct rq_list *rqlist)
+{
+	struct rq_list submit_list = { };
+	struct rq_list requeue_list = { };
+	struct apple_nvme_queue *q = NULL;
+	struct request *req;
+
+	while ((req = rq_list_pop(rqlist))) {
+		struct apple_nvme *anv;
+
+		if (q && q != req->mq_hctx->driver_data)
+			apple_nvme_submit_cmds(q, &submit_list);
+		q = req->mq_hctx->driver_data;
+		anv = queue_to_apple_nvme(q);
+
+		if (!apple_nvme_prep_rq_batch(q, req)) {
+			rq_list_add_tail(&requeue_list, req);
+			continue;
+		}
+		if (apple_nvme_delayed_flush(anv, req->q->queuedata, req)) {
+			blk_mq_complete_request(req);
+			continue;
+		}
+		if (anv->hw->has_lsq_nvmmu)
+			apple_nvme_fill_tcb(q, req);
+		rq_list_add_tail(&submit_list, req);
+	}
+
+	if (q)
+		apple_nvme_submit_cmds(q, &submit_list);
+	*rqlist = requeue_list;
 }
 
 static int apple_nvme_init_hctx(struct blk_mq_hw_ctx *hctx, void *data,
@@ -2044,6 +2240,7 @@ static const struct blk_mq_ops apple_nvme_mq_admin_ops = {
 
 static const struct blk_mq_ops apple_nvme_mq_ops = {
 	.queue_rq = apple_nvme_queue_rq,
+	.queue_rqs = apple_nvme_queue_rqs,
 	.complete = apple_nvme_complete_rq,
 	.init_hctx = apple_nvme_init_hctx,
 	.init_request = apple_nvme_init_request,
@@ -2241,7 +2438,7 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		if (anv->ctrl.ctrl_config & NVME_CC_ENABLE)
 			apple_nvme_disable_legacy(anv, false);
 		dev_dbg(anv->dev, "Trying to shut down RTKit before reset.");
-		ret = apple_rtkit_shutdown(anv->rtk);
+		ret = apple_nvme_rtkit_shutdown(anv);
 		if (ret)
 			goto out;
 
@@ -2274,13 +2471,29 @@ static void apple_nvme_reset_work_impl(struct work_struct *work)
 		fw_sleep = READ_ONCE(anv->fw_sleep_restart);
 		WRITE_ONCE(anv->fw_sleep_restart, false);
 
+		/*
+		 * A refused warm sleep idled ANS but kept its session. ANS comes back
+		 * from this start on that session's buffers and asks for none, so they
+		 * stay allocated and in the SART (shmem_defer). Freeing them here would
+		 * also read the SART in the reset below: T8122 shares ANS's reset.
+		 */
+		if (xchg(&anv->t8122_warm_refused, false))
+			anv->shmem_defer = true;
+
 		ret = reset_control_assert(anv->reset);
 		if (ret)
 			goto out;
 		if (!anv->hw->needs_ioq_registers)
 			apple_nvme_reset_fenced(anv);
 
-		ret = apple_rtkit_reinit(anv->rtk);
+		/*
+		 * ANS was idled for the sleep, not shut down, and comes back with the
+		 * buffers it had: it logs to its syslog buffer without asking again.
+		 */
+		if (fw_sleep)
+			ret = apple_rtkit_reinit_retaining_buffers(anv->rtk);
+		else
+			ret = apple_rtkit_reinit(anv->rtk);
 		if (ret)
 			goto out;
 
@@ -2341,6 +2554,8 @@ rtkit_ready:
 	}
 
 	dev_dbg(anv->dev, "ANS booted successfully.");
+
+	anv->shmem_defer = false;
 
 	/*
 	 * Pre-M4 ANS keeps running across a kexec, and a crashed kernel hands
@@ -2605,6 +2820,8 @@ out:
 	}
 	if (phase_locked)
 		mutex_unlock(&anv->disable_lock);
+	/* ANS's state is unknown: buffers kept for it stay kept (see kept_shmem). */
+	anv->shmem_defer = false;
 	dev_warn(anv->ctrl.device, "Reset failure status: %d\n", ret);
 	nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_DELETING);
 	if (apple_nvme_disable(anv, false))
@@ -2990,6 +3207,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	mutex_init(&anv->disable_lock);
 	spin_lock_init(&anv->event_lock);
 	INIT_LIST_HEAD(&anv->quarantine_node);
+	INIT_LIST_HEAD(&anv->kept_shmem);
 	anv->controller_start = resource->start;
 	ret = devm_add_action_or_reset(dev, apple_nvme_put_resource_owner, anv);
 	if (ret)
@@ -3353,7 +3571,7 @@ static void apple_nvme_remove(struct platform_device *pdev)
 
 	/* Post-M4 firmware stays live; see apple_nvme_shutdown(). */
 	if (!anv->hw->needs_ioq_registers && apple_rtkit_is_running(anv->rtk)) {
-		apple_rtkit_shutdown(anv->rtk);
+		apple_nvme_rtkit_shutdown(anv);
 
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 	}
@@ -3393,7 +3611,7 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 	}
 
 	if (apple_rtkit_is_running(anv->rtk)) {
-		apple_rtkit_shutdown(anv->rtk);
+		apple_nvme_rtkit_shutdown(anv);
 
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 	}
@@ -3432,8 +3650,11 @@ static void apple_nvme_t8122_warm_resume(struct apple_nvme *anv)
 	 * restart without a power cycle can hang; fall back to the cold PMGR
 	 * reset path in apple_nvme_reset_work_impl().
 	 */
-	if (!pm_resume_via_firmware())
+	if (!pm_resume_via_firmware()) {
+		WRITE_ONCE(anv->t8122_warm_refused, true);
+		WRITE_ONCE(anv->fw_sleep_restart, true);
 		return;
+	}
 
 	apple_sleep_restore_pins();
 	if (anv->sart)
@@ -3733,9 +3954,20 @@ static int apple_nvme_suspend(struct device *dev)
 		    !apple_sleep_dry_run()) {
 			anv->sleep_failed = false;
 			anv->sleep_restarted = false;
+			/*
+			 * In IDLE, ANS gates its SART. A sleep refused after this
+			 * restarts it cold, as after a firmware sleep: keep the
+			 * SART's entries and the word that gates it for that.
+			 */
+			anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
+			if (anv->sart)
+				apple_sart_save_now(anv->sart);
 			ret = apple_rtkit_idle(anv->rtk);
 			if (ret) {
 				dev_err(dev, "ANS warm idle failed: %d\n", ret);
+				/* No resume follows: drop the snapshot, it's still live. */
+				if (anv->sart)
+					apple_sart_restore_early(anv->sart);
 				return ret;
 			}
 			writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
@@ -3751,6 +3983,11 @@ static int apple_nvme_suspend(struct device *dev)
 			 * after its power-on it then brings its flash links back itself.
 			 * In IDLE it gates its SART, so the SART's entries and the word
 			 * that gates it are read before that.
+			 *
+			 * An idled ANS keeps its state, and after the wake it goes on
+			 * writing to the buffers it was given without asking for them
+			 * again. They stay allocated and in the SART: only the session's
+			 * handshake state is reset.
 			 */
 			anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
 			if (anv->sart)
@@ -3758,9 +3995,9 @@ static int apple_nvme_suspend(struct device *dev)
 			anv->fw_sleep_idled = true;
 			ret = apple_rtkit_idle(anv->rtk);
 			if (!ret)
-				ret = apple_rtkit_reinit(anv->rtk);
+				ret = apple_rtkit_reinit_retaining_buffers(anv->rtk);
 		} else {
-			ret = apple_rtkit_shutdown(anv->rtk);
+			ret = apple_nvme_rtkit_shutdown(anv);
 		}
 
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
@@ -3844,9 +4081,8 @@ static const struct apple_nvme_hw apple_nvme_t8142_hw = {
 	.has_separate_nvmmu = true,
 	.needs_ioq_registers = true,
 	.max_queue_depth = 64,
-	/* T8140's values, as T8132 runs them: never run on T8142. */
+	/* T8140's values, as T8132 runs them; through deep sleeps on J813 and J815. */
 	.sleep_traced = true,
-	.sleep_untested = true,
 	.sleep_epmap_last_mask = BIT(0),
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
@@ -3906,6 +4142,7 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 };
 
 static const struct of_device_id apple_nvme_of_match[] = {
+	{ .compatible = "apple,t6030-nvme-ans3", .data = &apple_nvme_t8122_hw },
 	{ .compatible = "apple,t6041-nvme-ans2", .data = &apple_nvme_t6040_hw },
 	{ .compatible = "apple,t6050-nvme-ans2", .data = &apple_nvme_t6050_hw },
 	{ .compatible = "apple,t8015-nvme-ans2", .data = &apple_nvme_t8015_hw },

@@ -112,6 +112,13 @@ struct ave_fw_segment {
 	size_t size;
 };
 
+/* One entry of the CPU DART's address filter, as read back */
+struct ave_dapf_entry {
+	u32 ctrl;
+	u64 start;
+	u64 end; /* inclusive */
+};
+
 struct ave_ring {
 	char name[16];
 	u32 mode;
@@ -175,7 +182,15 @@ enum ave_opcode {
  * this is the TEXT CRC with that word zeroed.
  */
 #define AVE_FW_TEXT_CRC_T6041_25G83 0x9a080cad
+/*
+ * The M4 Max build preloaded by the macOS 27.2 (26B123) stub: TEXT 0x154000,
+ * DATA 0x130000. The J616c's loader records this CRC, with the word at
+ * TEXT 0x4224 zero.
+ */
+#define AVE_FW_TEXT_CRC_T6041_26B123 0x05baded1
 #define AVE_FW_TEXT_CRC_T6050_26A428 0x87279429
+/* Firmware 27.2 (26B123) / T6050: TEXT 0x158000, DATA 0x134000. */
+#define AVE_FW_TEXT_CRC_T6050_26B123 0xd33ed3b4
 /* macOS 27.3 beta 1 (26C5035r) / T6050: TEXT 0x158000, DATA 0x134000. */
 #define AVE_FW_TEXT_CRC_T6050_26C5035 0xc25b4ddb
 /*
@@ -187,13 +202,31 @@ enum ave_opcode {
 #define AVE_FW_TEXT_CRC_T8142_26A428 0x8a3784bd
 /* The M4 (T8132) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T8132_26B123 0x99fc929a
+/*
+ * The M1 Pro/Max (T6000/T6001) build preloaded by the macOS 27.2 (26B123)
+ * stub: TEXT 0x13c000, DATA 0x134000, with the DATA link cell at TEXT 0x423c
+ * zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T6000_26B123 0x24812842
+/*
+ * The M4 (T8132) build of encoder firmware 9003.78.0, preloaded by the
+ * 26.6.2 (25G83) stub, with the per-boot word at TEXT 0x4224 zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T8132_25G83 0x9308d2ab
 /* The M3 (T8122) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T8122_26B123 0x918d70d3
+/* The M3 Pro (T6030) build preloaded by the macOS 27.2 (26B123) stub. */
+#define AVE_FW_TEXT_CRC_T6030_26B123 0xbe797089
 /*
  * The M2 (T8112) build preloaded by the macOS 27.2 (26B123) stub, with the
  * per-boot word at TEXT 0x4224 zeroed.
  */
 #define AVE_FW_TEXT_CRC_T8112_26B123 0x077a3444
+/*
+ * The M1 (T8103) build preloaded by the macOS 27.2 stub (encoder firmware
+ * 9013.55.1), with the DATA link cell at TEXT 0x423c zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T8103_26B123 0xb6616340
 /*
  * The M5 build of macOS 27.2 (26B123; 27.2.1 26B131 ships it unchanged),
  * AppleAVE2FW 9013.55.1: TEXT 0x154000, DATA 0x12c000, as 26A428's.
@@ -248,6 +281,11 @@ struct ave_variant {
 	u64 vcbar_mask;
 	u64 vcbar_flags;
 	/*
+	 * The loader points the code base at TEXT's physical address (the
+	 * M1's TEXT remap address) instead of its DART address.
+	 */
+	bool vcbar_text_phys;
+	/*
 	 * TEXT offset of the 64-bit cell the loader fills with the DATA
 	 * address; it is zero in the firmware image. 0 when there is none.
 	 */
@@ -296,6 +334,11 @@ struct ave_dev {
 
 	struct ave_fw_segment text;
 	struct ave_fw_segment data;
+	/*
+	 * The firmware's own address of DATA, from the TEXT link cell the
+	 * loader filled; 0 where there is no cell or it was left zero.
+	 */
+	u64 data_alias;
 	u32 text_crc;
 	u32 data_crc;
 	void *data_pristine;
@@ -307,6 +350,8 @@ struct ave_dev {
 	struct ave_recovery_history recovery;
 	unsigned int recovery_count;
 	struct ave_session *failed_sessions;
+	/* encoder sessions on failed_sessions (MCTF ones hold only the pool) */
+	unsigned int failed_count;
 	bool inject_wedge;
 
 	/* debugfs: the last Start and first Process built, per codec */
@@ -377,6 +422,12 @@ struct ave_dev {
 	/* every stream the device tree attaches on that DART, bit per SID */
 	u32 dart_sid_mask[2];
 	unsigned int n_darts;
+	/*
+	 * The address filter of the DART the coprocessor's CPU goes through,
+	 * where the device tree names one ("dapf"); read-only, NULL otherwise.
+	 */
+	void __iomem *dapf;
+	phys_addr_t dapf_phys;
 	bool witness_unusable;
 	/* Times the MCTF pool CRC changed while no session held it */
 	u32 mctf_pool_changed;
@@ -410,6 +461,8 @@ struct ave_params {
 	u32 mbs; /* 16x16 macroblocks */
 	u32 fps_num, fps_den; /* frames per second = num / den */
 	u32 fps_int; /* the same, rounded */
+	/* The layout's encode settings, see struct ave_fw_layout. */
+	bool h264_inter;
 	u32 slots;
 	u32 refs; /* max_num_ref_frames + 1 */
 	bool bframes;
@@ -418,6 +471,7 @@ struct ave_params {
 	u32 gop;
 	u32 rc_mode; /* AVE_RC_* */
 	u32 bitrate;
+	u32 bitrate_peak; /* 0: default twice the average bit rate */
 	u32 limit_bytes; /* 0: no data-rate limit */
 	s32 min_qp;
 	u32 max_qp;
@@ -443,6 +497,7 @@ struct ave_slot {
 	u8 mctf_input; /* MCTF: the input surface this frame used */
 	bool mctf_direct; /* MCTF: the engine wrote the CAPTURE buffer itself */
 	u32 status;
+	u32 bitrate; /* bit rate requested for this picture */
 	bool busy; /* Process sent, reply pending */
 	bool done; /* reply in, output not delivered yet */
 	bool bframe; /* the delivered picture is a B picture (its slice type) */
@@ -583,19 +638,27 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct ave_ctx, fh);
 }
 
-extern const struct ave_variant ave_t6000, ave_t6041, ave_t6050, ave_t8112,
-	ave_t8132, ave_m3;
+extern const struct ave_variant ave_t6000, ave_t6030, ave_t6041, ave_t6050,
+	ave_t8103, ave_t8112, ave_t8132, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
 int ave_fw_probe(struct ave_dev *ave);
 bool ave_fw_sizes_match(const struct ave_variant *v, size_t text, size_t data);
+bool ave_fw_known_crc(u32 crc);
 const struct ave_variant *ave_fw_select_build(const struct ave_variant *v,
 					      size_t text, size_t data);
 int ave_fw_text_id_crc(const void *text, size_t size, u32 cell_off,
 		       u64 data_iova, u32 *crc);
 int ave_fw_text_boot_crc(const void *text, size_t size, u32 word_off,
 			 u32 *crc);
+bool ave_dapf_admits(const struct ave_dapf_entry *e, unsigned int n, u64 first,
+		     u64 last);
+bool ave_fw_needs_data_alias(const struct ave_dev *ave);
+const char *ave_fw_filter_gap(struct ave_dev *ave,
+			      const struct ave_dapf_entry *e, u64 *first,
+			      u64 *last);
+int ave_fw_check_filter(struct ave_dev *ave);
 void ave_fw_remove(struct ave_dev *ave);
 int ave_fw_ensure_running(struct ave_dev *ave);
 int ave_dart_audit(struct ave_dev *ave, const char *when);

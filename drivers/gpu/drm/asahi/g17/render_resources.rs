@@ -19,21 +19,28 @@ unsafe impl crate::util::AnyBitPattern for uapi::drm_asahi_render_program_v2 {}
 pub(crate) struct Programs {
     /// As many as userspace sends in one command: charged to it, no contiguous pages.
     entries: KVVec<uapi::drm_asahi_render_program_v2>,
+    /// True if any linked program requests SCS / intersection tables.
+    has_scs: bool,
+    /// 0 ordinary, 1 hardware mesh, 2 API task (object) -> mesh.
+    mesh_class: u8,
 }
 impl Programs {
+    #[inline(never)]
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         let stride = size_of::<uapi::drm_asahi_render_program>();
         if bytes.is_empty() || bytes.len() % stride != 0 { return Err(EINVAL); }
-        let mut entries = KVVec::with_capacity(bytes.len() / stride, GFP_KERNEL_ACCOUNT)?;
+        let count = bytes.len() / stride;
+        let mut entries = KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
         let mut reader = Reader::new(bytes);
-        for _ in 0..bytes.len() / stride {
+        for _ in 0..count {
             let entry: uapi::drm_asahi_render_program = reader.read()?;
             Self::validate(&entry)?;
             entries.push(Self::wrap(entry), GFP_KERNEL_ACCOUNT)?;
         }
-        Ok(Self { entries })
+        Ok(Self { entries, has_scs: false, mesh_class: 0 })
     }
 
+    #[inline(never)]
     pub(crate) fn from_entries(values: &[uapi::drm_asahi_render_program]) -> Result<Self> {
         if values.is_empty() { return Err(EINVAL); }
         let mut entries = KVVec::with_capacity(values.len(), GFP_KERNEL_ACCOUNT)?;
@@ -41,7 +48,7 @@ impl Programs {
             Self::validate(entry)?;
             entries.push(Self::wrap(*entry), GFP_KERNEL_ACCOUNT)?;
         }
-        Ok(Self { entries })
+        Ok(Self { entries, has_scs: false, mesh_class: 0 })
     }
 
     fn wrap(legacy: uapi::drm_asahi_render_program) -> uapi::drm_asahi_render_program_v2 {
@@ -52,12 +59,18 @@ impl Programs {
             intersection_default_program: 0, intersection_default_control: 0 }
     }
 
+    #[inline(never)]
     pub(crate) fn parse_v2(bytes: &[u8]) -> Result<Self> {
         let stride = size_of::<uapi::drm_asahi_render_program_v2>();
         if bytes.is_empty() || bytes.len() % stride != 0 { return Err(EINVAL); }
-        let mut entries = KVVec::with_capacity(bytes.len() / stride, GFP_KERNEL_ACCOUNT)?;
+        let count = bytes.len() / stride;
+        let mut entries = KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
+        let mut stage_scs = [StageScratch::NONE; 2];
+        let mut has_scs = false;
+        let mut uses_mesh = false;
+        let mut uses_task = false;
         let mut reader = Reader::new(bytes);
-        for _ in 0..bytes.len() / stride {
+        for _ in 0..count {
             let entry: uapi::drm_asahi_render_program_v2 = reader.read()?;
             let mesh = entry.usage_flags & (uapi::DRM_ASAHI_RENDER_PROGRAM_MESH
                 | uapi::DRM_ASAHI_RENDER_PROGRAM_OBJECT) != 0;
@@ -77,13 +90,25 @@ impl Programs {
                 || (!scratch.enabled() && (entry.scs_layout != 0 || entry.auxiliary_allocation != 0)) {
                 return Err(EINVAL);
             }
+            // A render kick has one SCS layout and one intersection-table binding
+            // per engine, even when several linked programs contribute demand.
+            if entry.scs_layout != 0 {
+                let next = StageScratch {
+                    scratch,
+                    intersection,
+                    auxiliary_allocation: entry.auxiliary_allocation,
+                };
+                let out = &mut stage_scs[entry.legacy.stage as usize];
+                if out.scratch.enabled() && *out != next { return Err(EINVAL); }
+                *out = next;
+                has_scs = true;
+            }
+            uses_mesh |= mesh;
+            uses_task |= task;
             entries.push(entry, GFP_KERNEL_ACCOUNT)?;
         }
-        let programs = Self { entries };
-        // A render kick has one SCS layout and one intersection-table binding
-        // per engine, even when several linked programs contribute demand.
-        programs.stage_scs()?;
-        Ok(programs)
+        let mesh_class = if uses_task { 2 } else if uses_mesh { 1 } else { 0 };
+        Ok(Self { entries, has_scs, mesh_class })
     }
 
     fn intersection(e: &uapi::drm_asahi_render_program_v2) -> Result<IntersectionTables> {
@@ -94,31 +119,40 @@ impl Programs {
 
     /// Any linked program runs as a hardware mesh or object (task) stage.
     pub(crate) fn uses_mesh(&self) -> bool {
-        self.entries.iter().any(|e| e.usage_flags
-            & (uapi::DRM_ASAHI_RENDER_PROGRAM_MESH | uapi::DRM_ASAHI_RENDER_PROGRAM_OBJECT) != 0)
+        self.mesh_class != 0
     }
 
     /// An API task (object) stage is linked. Only such kicks get the TA mesh
     /// rendering buffer: only the object→mesh TA program binds it, never the
     /// mesh-single, grid or indirect ones.
     pub(crate) fn uses_task(&self) -> bool {
-        self.entries.iter().any(|e| e.usage_flags & crate::file::DRM_ASAHI_RENDER_PROGRAM_TASK != 0)
+        self.mesh_class == 2
     }
 
     /// 0 ordinary, 1 hardware mesh (including the mesh-only passthrough object
     /// stage), 2 API task (object) → mesh.
     pub(crate) fn mesh_class(&self) -> u8 {
-        if self.uses_task() { 2 }
-        else if self.uses_mesh() { 1 }
-        else { 0 }
+        self.mesh_class
     }
 
     pub(crate) fn stage_scs(&self) -> Result<[StageScratch; 2]> {
+        if !self.has_scs {
+            return Ok([StageScratch::NONE; 2]);
+        }
+        self.compute_stage_scs()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_stage_scs(&self) -> Result<[StageScratch; 2]> {
         let mut stages = [StageScratch::NONE; 2];
         for e in &self.entries {
             if e.scs_layout == 0 { continue; }
-            let next = StageScratch { scratch: ScratchRequest::new(e.scs_layout)?,
-                intersection: Self::intersection(e)?, auxiliary_allocation: e.auxiliary_allocation };
+            let next = StageScratch {
+                scratch: ScratchRequest::new(e.scs_layout)?,
+                intersection: Self::intersection(e)?,
+                auxiliary_allocation: e.auxiliary_allocation,
+            };
             let out = &mut stages[e.legacy.stage as usize];
             if out.scratch.enabled() && *out != next { return Err(EINVAL); }
             *out = next;
@@ -134,14 +168,11 @@ impl Programs {
         Ok(())
     }
 
-    fn demands(&self, mut demand: RenderDemand) -> Result<(RenderDemand, [RenderDemand; 2])> {
-        let mut stages = [demand; 2];
-        stages[0].include_vertex(VertexStorage::default()).map_err(|_| EINVAL)?;
-        let empty = FragmentStorage::default().parameters().map_err(|_| EINVAL)?;
-        let no_tile = TileStorage::default().parameters(false).map_err(|_| EINVAL)?;
-        stages[1].include_fragment(empty, no_tile).map_err(|_| EINVAL)?;
-        demand.include_vertex(VertexStorage::default()).map_err(|_| EINVAL)?;
-        demand.include_fragment(empty, no_tile).map_err(|_| EINVAL)?;
+    fn demands(
+        &self,
+        mut demand: RenderDemand,
+        mut stages: [RenderDemand; 2],
+    ) -> Result<(RenderDemand, [RenderDemand; 2])> {
         for e in &self.entries {
             let entry = &e.legacy;
             if entry.stage == 0 {
@@ -188,6 +219,8 @@ impl Programs {
 #[derive(Clone, Copy)]
 pub(crate) struct M5Policy {
     demand: RenderDemand,
+    render_demand: RenderDemand,
+    render_stages: [RenderDemand; 2],
     budgets: [RenderBudget; 2],
     compute_budgets: [RenderBudget; 2],
 }
@@ -225,9 +258,20 @@ impl M5Policy {
         // from the final per-kick PTC cap selected during command preparation.
         const CONTEXT_FLOOR: u32 = 96;
         let nominal = id.num_cores.checked_mul(id.num_clusters).ok_or(EOVERFLOW)?;
+        let demand = RenderDemand::new(&id.core_masks, nominal, CONTEXT_FLOOR)
+            .map_err(|_| EINVAL)?;
+        let empty = FragmentStorage::default().parameters().map_err(|_| EINVAL)?;
+        let no_tile = TileStorage::default().parameters(false).map_err(|_| EINVAL)?;
+        let mut render_stages = [demand; 2];
+        render_stages[0].include_vertex(VertexStorage::default()).map_err(|_| EINVAL)?;
+        render_stages[1].include_fragment(empty, no_tile).map_err(|_| EINVAL)?;
+        let mut render_demand = demand;
+        render_demand.include_vertex(VertexStorage::default()).map_err(|_| EINVAL)?;
+        render_demand.include_fragment(empty, no_tile).map_err(|_| EINVAL)?;
         Ok(Self {
-            demand: RenderDemand::new(&id.core_masks, nominal, CONTEXT_FLOOR)
-                .map_err(|_| EINVAL)?,
+            demand,
+            render_demand,
+            render_stages,
             compute_budgets: [
                 RenderBudget::new(&id.core_masks, CONTEXT_FLOOR, 3).map_err(|_| EINVAL)?,
                 RenderBudget::new(&id.core_masks, CONTEXT_FLOOR, 2).map_err(|_| EINVAL)?,
@@ -254,7 +298,7 @@ impl M5Policy {
             _ => return Err(EINVAL),
         };
         let mut demand = self.demand;
-        for entry in &programs.entries {
+        for entry in programs.entries.as_slice() {
             demand.include_compute(ComputeStorage {
                 primary_bytes: entry.primary_bytes,
                 secondary_bytes: entry.secondary_bytes,
@@ -279,7 +323,7 @@ impl M5Policy {
     pub(crate) fn plan(&self, programs: &Programs, priority: u8) -> Result<Plan> {
         let (budget, active_kicks) = match priority { 0 => (&self.budgets[0], 3), 1..=3 => (&self.budgets[1], 4),
             _ => return Err(EINVAL) };
-        let (demand, stage_demands) = programs.demands(self.demand)?;
+        let (demand, stage_demands) = programs.demands(self.render_demand, self.render_stages)?;
         let scs = programs.stage_scs()?;
         let stage = |d: RenderDemand, scs| -> Result<StagePlan> { Ok(StagePlan {
             scs,
@@ -304,22 +348,45 @@ impl M5Policy {
 // SAFETY: The record contains only fixed-width unsigned integers.
 unsafe impl crate::util::AnyBitPattern for uapi::drm_asahi_compute_program {}
 
+enum ComputeEntryStorage {
+    Single(uapi::drm_asahi_compute_program),
+    Many(KVVec<uapi::drm_asahi_compute_program>),
+}
+
+impl ComputeEntryStorage {
+    fn as_slice(&self) -> &[uapi::drm_asahi_compute_program] {
+        match self {
+            Self::Single(entry) => core::slice::from_ref(entry),
+            Self::Many(entries) => entries.as_slice(),
+        }
+    }
+}
+
 pub(crate) struct ComputePrograms {
-    /// As many as userspace sends in one command: charged to it, no contiguous pages.
-    entries: KVVec<uapi::drm_asahi_compute_program>,
+    /// As many as userspace sends in one command: inline for a single program
+    /// (keeping `Arc<ComputePrograms>` in `kmalloc-64` without a second heap
+    /// allocation), spilled to an accounted `KVVec` for multi-program tables.
+    entries: ComputeEntryStorage,
 }
 impl ComputePrograms {
+    #[inline(never)]
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         let stride = size_of::<uapi::drm_asahi_compute_program>();
         if bytes.is_empty() || bytes.len() % stride != 0 { return Err(EINVAL); }
-        let mut entries = KVVec::with_capacity(bytes.len() / stride, GFP_KERNEL_ACCOUNT)?;
+        let count = bytes.len() / stride;
         let mut reader = Reader::new(bytes);
-        for _ in 0..bytes.len() / stride {
+        if count == 1 {
+            let entry: uapi::drm_asahi_compute_program = reader.read()?;
+            if entry.flags != 0 || entry.threads == 0 { return Err(EINVAL); }
+            return Ok(Self { entries: ComputeEntryStorage::Single(entry) });
+        }
+        let mut entries = KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
+        for _ in 0..count {
             let entry: uapi::drm_asahi_compute_program = reader.read()?;
             if entry.flags != 0 || entry.threads == 0 { return Err(EINVAL); }
             entries.push(entry, GFP_KERNEL_ACCOUNT)?;
         }
-        Ok(Self { entries })
+        Ok(Self { entries: ComputeEntryStorage::Many(entries) })
     }
 }
 
@@ -368,10 +435,41 @@ mod tests {
             record[threads..threads + 4].copy_from_slice(&1u32.to_le_bytes());
         }
         let programs = ComputePrograms::parse(&bytes).unwrap();
-        assert_eq!(programs.entries.len(), bytes.len() / stride);
+        assert_eq!(programs.entries.as_slice().len(), bytes.len() / stride);
         // A program without threads is refused, wherever it is.
         let last = bytes.len() - stride;
         bytes[last + threads..last + threads + 4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(ComputePrograms::parse(&bytes).err(), Some(EINVAL));
+    }
+
+    #[test]
+    fn single_compute_stays_inline_and_render_metadata_tracks_tables() {
+        let c_stride = size_of::<uapi::drm_asahi_compute_program>();
+        let threads = core::mem::offset_of!(uapi::drm_asahi_compute_program, threads);
+        let mut c_bytes = KVVec::new();
+        c_bytes.extend_with(c_stride * 3, 0, GFP_KERNEL).unwrap();
+        for record in c_bytes.chunks_exact_mut(c_stride) {
+            record[threads..threads + 4].copy_from_slice(&64u32.to_le_bytes());
+        }
+        let c1 = ComputePrograms::parse(&c_bytes[..c_stride]).unwrap();
+        assert!(matches!(c1.entries, ComputeEntryStorage::Single(_)));
+        assert_eq!(c1.entries.as_slice().len(), 1);
+        let c2 = ComputePrograms::parse(&c_bytes[..c_stride * 2]).unwrap();
+        assert!(matches!(c2.entries, ComputeEntryStorage::Many(_)));
+        assert_eq!(c2.entries.as_slice().len(), 2);
+        let c3 = ComputePrograms::parse(&c_bytes).unwrap();
+        assert!(matches!(c3.entries, ComputeEntryStorage::Many(_)));
+        assert_eq!(c3.entries.as_slice().len(), 3);
+
+        let r_stride = size_of::<uapi::drm_asahi_render_program_v2>();
+        let mut r_bytes = KVVec::new();
+        r_bytes.extend_with(r_stride * 3, 0, GFP_KERNEL).unwrap();
+        let r1 = Programs::parse_v2(&r_bytes[..r_stride]).unwrap();
+        assert_eq!(r1.entries.len(), 1);
+        assert_eq!(r1.mesh_class(), 0);
+        assert!(!r1.uses_mesh());
+        assert!(!r1.uses_task());
+        let r3 = Programs::parse_v2(&r_bytes).unwrap();
+        assert_eq!(r3.entries.len(), 3);
     }
 }
