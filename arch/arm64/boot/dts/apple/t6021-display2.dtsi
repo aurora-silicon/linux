@@ -109,8 +109,6 @@ DISPLAY2_SOC {
 		mux-control-names = "typec0", "typec1", "typec2";
 		apple,typec-mux-indices = <4 4 4>;
 		apple,typec-dptx-phys = <0 1 2>;
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		piodma {
 			iommus = <&dispext2_dart 4>;
@@ -218,8 +216,6 @@ DISPLAY2_SOC {
 		mux-control-names = "typec0", "typec1", "typec2";
 		apple,typec-mux-indices = <6 6 6>;
 		apple,typec-dptx-phys = <0 1 2>;
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		piodma {
 			iommus = <&dispext3_dart 4>;

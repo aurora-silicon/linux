@@ -73,7 +73,7 @@ static void schedule_work(struct work_struct *w){w->scheduled++;}
 #define current NULL
 static unsigned long jiffies;
 struct apple_dcp;
-struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,backlight_failed;};
+struct iomfb_transaction {struct list_head link;void (*start)(struct apple_dcp *,struct iomfb_transaction *);void (*release)(struct iomfb_transaction *);bool brightness_only,presentation,completed,backlight_failed;u32 pace_ns;};
 struct iomfb_scanout_h17p {int request;struct drm_framebuffer *fb[4];struct list_head link;};
 struct apple_dcp {
  void *dev;bool s2r_scanout_stale,s2r_scanout_hold,sleep_v27_closed;
@@ -93,6 +93,11 @@ static int iomfb_enqueue_opaque_x(struct apple_dcp *d){return 0;}
 static unsigned flushed;
 static void iomfb_flush_h17p(struct apple_dcp *d,struct drm_crtc *c,struct drm_atomic_commit *s){assert(d->iomfb.next_scanout);flushed++;d->present_state_h17p.pending=true;}
 #define iomfb_flush_v27 iomfb_flush_h17p
+/* Paced rates (dcp_paced_rates()) are an internal panel's: none here. */
+struct drm_crtc_state;
+static struct drm_crtc_state *drm_atomic_get_new_crtc_state(struct drm_atomic_commit *s,struct drm_crtc *c){return NULL;}
+static u32 dcp_pace_ns(struct apple_dcp *d,const struct drm_crtc_state *c){return 0;}
+static bool iomfb_pace_hold(struct apple_dcp *d,struct iomfb_transaction *t){return false;}
 '''
 names = ['ext26_scanout_bytes', 'iomfb_scanout_release_h17p',
          'iomfb_scanout_prepare_h17p', 'iomfb_scanout_put_h17p',
