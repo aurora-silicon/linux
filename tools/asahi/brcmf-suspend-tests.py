@@ -13,7 +13,7 @@ DRIVER = ROOT / 'drivers/net/wireless/broadcom/brcm80211/brcmfmac'
 
 
 def function(source, name):
-    match = re.search(r'^(?:static\s+)?(?:void|int|s32)\s+' + name +
+    match = re.search(r'^(?:static\s+)?(?:void|int|s32|irqreturn_t)\s+' + name +
                       r'\([^;]*?\)\s*\{', source, re.M)
     if not match:
         raise ValueError('Missing function ' + name)
@@ -35,6 +35,8 @@ PREFIX = r'''
 #include <string.h>
 #include <errno.h>
 typedef int32_t s32; typedef uint32_t u32; typedef uint8_t u8; typedef uint32_t __le32;
+typedef int irqreturn_t;
+enum { IRQ_NONE, IRQ_HANDLED, IRQ_WAKE_THREAD };
 #define le32_to_cpu(x) (x)
 #define BIT(n) (1U << (n))
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
@@ -71,9 +73,9 @@ struct device { void *data; };
 struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short device; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
- bool irq_allocated, unmasked;
+ bool irq_allocated, unmasked, d3_suspended, have_msi;
  int state, mbdata_resp_wait; void *ci; struct pci_dev *pdev;
- struct { int intmask, mailboxmask; } *reginfo; };
+ struct { int intmask, mailboxmask, mailboxint; } *reginfo; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
 struct brcmf_bus { enum brcmf_bus_state state; struct brcmf_pub *drvr; bool wowl_transport, wowl_wake;
  bool wowl_s2idle_only;
@@ -111,7 +113,8 @@ static struct pci_dev pdev;
 static struct brcmf_pciedev_info devinfo;
 static struct pcie_priv pcie;
 static unsigned country_gets, sets, bands, txflows, creates, cancels, removes, probes;
-static int failure, translation, retain, d0_error, probe_error;
+static int failure, translation, d0_error, probe_error;
+static u32 retain;
 static bool ack;
 static char applied[2];
 static void netif_stop_queue(struct net_device *n) { n->stopped=true; }
@@ -175,12 +178,16 @@ static void pcie_aspm_sleep_restore(struct pci_dev *p, int state) {
 }
 static int enable_irq_wake(int irq) {(void)irq;return wake_error;}
 static int pci_save_state(struct pci_dev *p) {if(save_error)return save_error;p->state_saved=true;return 0;}
-static int irq_depth; static unsigned kicks;
+static int irq_depth; static unsigned kicks, sync_irqs, bar_reads, resumed_calls;
+static int last_resumed_err;
+static bool device_present, sleep_owned;
 static void disable_irq(int irq) {(void)irq;irq_depth++;}
 static void enable_irq(int irq) {(void)irq;assert(irq_depth>0);irq_depth--;}
+static void synchronize_irq(int irq) {(void)irq;assert(devinfo.d3_suspended);sync_irqs++;}
 static void irq_wake_thread(int irq,void *id) {(void)irq;(void)id;kicks++;}
 /* The function stayed in D0 with its link up: no handler may run during the restore. */
 static void pci_restore_state(struct pci_dev *p) {assert(irq_depth==1);p->state_saved=false;}
+static bool pci_device_is_present(struct pci_dev *p) {(void)p;return device_present;}
 static void brcmf_pcie_disable_irq_wake(struct brcmf_pciedev_info *d) {d->irq_wake_enabled=false;}
 static int brcmf_pcie_pm_leave_D3(struct device *dev);
 static int brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *d,int mb) {
@@ -190,8 +197,10 @@ static int brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *d,int mb) {
  } else {d0_informs++;assert(d->state==BRCMFMAC_PCIE_STATE_UP);return d0_error;}
  return 0;
 }
-static int brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d,int r) {(void)d;(void)r;return retain;}
+static u32 brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *d,int r) {(void)d;(void)r;assert(device_present);bar_reads++;return retain;}
+static void brcmf_pcie_write_pcie32(struct brcmf_pciedev_info *d,int r,u32 v) {(void)d;(void)r;(void)v;assert(device_present);}
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d,int c) {(void)d;(void)c;}
+static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=false;}
 static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=true;}
 /* Ring servicing off and no handler running: the thread neither services the rings nor unmasks. */
 static void brcmf_pcie_intr_quiesce(struct brcmf_pciedev_info *d) {d->intr=d->unmasked=false;}
@@ -201,12 +210,12 @@ static void brcmf_pcie_hostready(struct brcmf_pciedev_info *d) {assert(d->intr);
 static void brcmf_chip_detach(void *c) {(void)c;}
 static void brcmf_pcie_remove(struct pci_dev *p) {(void)p;removes++;}
 static int brcmf_pcie_probe(struct pci_dev *p,void *id) {(void)p;(void)id;probes++;return probe_error;}
-/* Not a J713 sleep: the radio sleep hooks do nothing, as on every other board. */
-static bool apple_radio_sleep_owned(struct device *d) {(void)d;return false;}
+/* Not a J713 sleep unless explicitly enabled: the radio sleep hooks do nothing. */
+static bool apple_radio_sleep_owned(struct device *d) {(void)d;return sleep_owned;}
 static int apple_radio_sleep_endpoint_prepare(struct device *d,void (*finish)(struct device *)) {(void)d;(void)finish;return 0;}
 static int apple_radio_sleep_endpoint_suspended(struct device *d) {(void)d;return 0;}
 static int apple_radio_sleep_endpoint_resume(struct device *d) {(void)d;return 0;}
-static void apple_radio_sleep_endpoint_resumed(struct device *d,int r) {(void)d;(void)r;}
+static void apple_radio_sleep_endpoint_resumed(struct device *d,int r) {(void)d;resumed_calls++;last_resumed_err=r;}
 /* Only a sleep that owns the radio gets to these. */
 static void brcmf_pcie_sleep_finish(struct device *d) {(void)d;abort();}
 static void brcmf_bus_cancel_reset_work(struct brcmf_bus *b) {(void)b;abort();}
@@ -308,7 +317,8 @@ static void reset(void) {
  cfg.pub=&pub;cfg.wiphy=&wiphy;wiphy.cfg=&cfg;vif_up=true;device.data=&bus;devinfo.pdev=&pdev;
  static typeof(*devinfo.reginfo) regs;devinfo.reginfo=&regs;
  devinfo.state=BRCMFMAC_PCIE_STATE_UP;devinfo.intr=devinfo.ready=devinfo.timer=true;
- devinfo.irq_allocated=devinfo.unmasked=true;irq_depth=0;kicks=0;pdev.device=0;
+ devinfo.irq_allocated=devinfo.unmasked=devinfo.have_msi=true;irq_depth=0;kicks=0;pdev.device=0;
+ sync_irqs=bar_reads=resumed_calls=0;last_resumed_err=0;device_present=true;sleep_owned=false;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
  failure=translation=d0_error=probe_error=wake_error=save_error=aspm_disable_error=0;
  ack=true;retain=1;d3_informs=d0_informs=aspm_disables=aspm_restores=0;aspm_suppressed_mask=0;
@@ -571,6 +581,69 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   brcmf_pcie_pm_complete(&device);
   assert(!aspm_restores);cases++;
  }
+ /* D3 suspend sets d3_suspended, drains in-flight IRQs, masks the dongle,
+  * and short-circuits quick_check_isr without touching BAR0; hot resume
+  * clears d3_suspended before re-enabling interrupts. */
+ reset();
+ assert(!brcmf_pcie_pm_enter_D3(&device));
+ assert(devinfo.d3_suspended && sync_irqs==1 && !devinfo.intr && !devinfo.unmasked);
+ assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==0);
+ assert(!brcmf_pcie_pm_leave_D3(&device));
+ assert(!devinfo.d3_suspended && devinfo.intr && devinfo.unmasked && bar_reads==1);
+ assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_WAKE_THREAD && bar_reads==2);cases++;
+ /* An absent PCIe endpoint on D3 resume returns -ENODEV without touching
+  * BAR0, notifies radio sleep with -ENODEV, and keeps d3_suspended set so
+  * spurious MSIs do not read BAR0. */
+ reset();
+ assert(!brcmf_pcie_pm_enter_D3(&device));
+ device_present=false;
+ assert(brcmf_pcie_pm_leave_D3(&device)==-ENODEV);
+ assert(bar_reads==0 && devinfo.state==BRCMFMAC_PCIE_STATE_DOWN);
+ assert(devinfo.d3_suspended && resumed_calls==1 && last_resumed_err==-ENODEV);
+ assert(!removes && !probes);
+ assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==0);cases++;
+ /* An owned-sleep -EUCLEAN early return (no reprobe) keeps d3_suspended set
+  * so subsequent MSIs do not read BAR0. */
+ reset();
+ assert(!brcmf_pcie_pm_enter_D3(&device));
+ sleep_owned=true;retain=0;
+ assert(brcmf_pcie_pm_leave_D3(&device)==-EUCLEAN);
+ assert(devinfo.d3_suspended && resumed_calls==1 && last_resumed_err==-EUCLEAN);
+ assert(!removes && !probes && bar_reads==1);
+ assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==1);cases++;
+ /* An absent PCIe endpoint on s2idle_d0 resume returns -ENODEV without
+  * touching BAR0, notifies radio sleep with -ENODEV, and arms d3_suspended
+  * so spurious MSIs do not read BAR0. */
+ reset();devinfo.fwseed=true;
+ assert(!brcmf_pcie_pm_enter_D3(&device) && devinfo.s2idle_d0);
+ device_present=false;
+ assert(brcmf_pcie_pm_leave_D3(&device)==-ENODEV);
+ assert(!devinfo.s2idle_d0 && bar_reads==0 && !irq_depth);
+ assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && devinfo.d3_suspended);
+ assert(resumed_calls==1 && last_resumed_err==-ENODEV);
+ assert(!removes && !probes && !devinfo.intr && !kicks);
+ assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==0);cases++;
+ /* If the radio rail was cut during s2idle (intmask reads 0 or 0xffffffff
+  * after pci_restore_state), s2idle_d0 resume falls through to cold reprobe
+  * instead of attempting hot wowl_wake; owned-sleep returns -EUCLEAN with
+  * d3_suspended armed. */
+ for(int allones=0;allones<2;allones++)for(int fail=0;fail<2;fail++) {
+  reset();devinfo.fwseed=true;
+  assert(!brcmf_pcie_pm_enter_D3(&device) && devinfo.s2idle_d0);
+  retain=allones?0xffffffffU:0;probe_error=fail?-EIO:0;
+  assert(brcmf_pcie_pm_leave_D3(&device)==probe_error);
+  assert(!devinfo.s2idle_d0 && !pdev.state_saved && !irq_depth && bar_reads==1);
+  assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && devinfo.d3_suspended);
+  assert(removes==1 && probes==1 && !devinfo.intr && !kicks);
+  assert(ndev[0].stopped && msgbuf.tx_suspended);cases++;
+ }
+ reset();devinfo.fwseed=true;
+ assert(!brcmf_pcie_pm_enter_D3(&device) && devinfo.s2idle_d0);
+ sleep_owned=true;retain=0;
+ assert(brcmf_pcie_pm_leave_D3(&device)==-EUCLEAN);
+ assert(!devinfo.s2idle_d0 && devinfo.d3_suspended && bar_reads==1);
+ assert(resumed_calls==1 && last_resumed_err==-EUCLEAN && !removes && !probes);
+ assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==1);cases++;
  printf("%u regulatory, TX queue, worker retention and PCIe PM controls passed\n",cases);
  return 0;
 }
@@ -585,7 +658,10 @@ def main():
                                               's2idle-d3', 'wowl-s2idle-only', 'restore-pm',
                                               'resume-join', 'down-error-fence',
                                               'd0-quiesce', 'd0-restore-irq', 'd0-kick',
-                                              's2idle-l1-prepare', 's2idle-l1-complete'])
+                                              's2idle-l1-prepare', 's2idle-l1-complete',
+                                              'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
+                                              's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
+                                              's2idle-d0-allones-reprobe'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -597,8 +673,8 @@ def main():
         'core': ['brcmf_txflowblock_if', 'brcmf_bus_change_state'],
         'msgbuf': ['brcmf_msgbuf_flowring_worker', 'brcmf_msgbuf_txflow_worker',
                    'brcmf_msgbuf_suspend', 'brcmf_msgbuf_resume'],
-        'pcie': ['brcmf_pcie_wowl_wake', 'brcmf_pcie_wowl_sleep', 'brcmf_pcie_s2idle_sleep',
-                 'brcmf_pcie_pm_prepare', 'brcmf_pcie_pm_complete',
+        'pcie': ['brcmf_pcie_quick_check_isr', 'brcmf_pcie_wowl_wake', 'brcmf_pcie_wowl_sleep',
+                 'brcmf_pcie_s2idle_sleep', 'brcmf_pcie_pm_prepare', 'brcmf_pcie_pm_complete',
                  'brcmf_pcie_pm_enter_D3', 'brcmf_pcie_pm_leave_D3'],
     }
     body = ''.join(function(sources[group], name)
@@ -644,6 +720,31 @@ def main():
         body = body.replace('pcie_aspm_sleep_restore(devinfo->pdev, PCIE_LINK_STATE_L1);', ';')
     elif args.mutation == 'tx-drain':
         body = body.replace('netif_tx_disable(ifp->ndev);', '(void)ifp;')
+    elif args.mutation == 'd3-absent-bar0':
+        body = body.replace(
+            'if (!pci_device_is_present(devinfo->pdev)) {\n'
+            '\t\tbrcmf_err(bus, "PCIe device absent on resume',
+            'if (false) {\n'
+            '\t\tbrcmf_err(bus, "PCIe device absent on resume')
+    elif args.mutation == 'd3-isr-guard':
+        body = body.replace('if (READ_ONCE(devinfo->d3_suspended))', 'if (false)')
+    elif args.mutation == 'd3-euclean-clear':
+        body = body.replace('\t\tWRITE_ONCE(devinfo->d3_suspended, false);\n'
+                            '\t\tbrcmf_pcie_intr_enable(devinfo);',
+                            '\t\tbrcmf_pcie_intr_enable(devinfo);')
+        body = body.replace('\t/* Check if device is still up',
+                            '\tWRITE_ONCE(devinfo->d3_suspended, false);\n'
+                            '\t/* Check if device is still up')
+    elif args.mutation == 's2idle-d0-absent-bar0':
+        body = body.replace(
+            'if (!pci_device_is_present(devinfo->pdev)) {\n'
+            '\t\t\tbrcmf_err(bus, "PCIe device absent on s2idle resume',
+            'if (false) {\n'
+            '\t\t\tbrcmf_err(bus, "PCIe device absent on s2idle resume')
+    elif args.mutation == 's2idle-d0-cold-reprobe':
+        body = body.replace('if (intmask != 0 && intmask != 0xffffffff)', 'if (true)')
+    elif args.mutation == 's2idle-d0-allones-reprobe':
+        body = body.replace('if (intmask != 0 && intmask != 0xffffffff)', 'if (intmask != 0)')
     code = PREFIX.replace('/* STOP_REASONS */', reasons) + CALLBACK_STUBS + body + MAIN
 
     def run(out):

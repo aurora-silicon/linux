@@ -296,4 +296,7 @@ bool apr_jobs_full(unsigned int jobs, unsigned int encodes);
 void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
 		    u32 desc_bytes);
 
+struct vb2_v4l2_buffer;
+void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst);
+
 #endif

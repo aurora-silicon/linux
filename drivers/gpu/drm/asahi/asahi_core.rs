@@ -54,6 +54,7 @@ mod retain;
 mod slotalloc;
 mod stats;
 mod stats_busy;
+mod stats_m3;
 mod stats_raw;
 mod sysfs_exports;
 mod timestamp;
@@ -112,6 +113,8 @@ impl kernel::InPlaceModule for DriverModule {
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { queue_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
+        unsafe { mmu::residency_init() };
+        // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { g17::exec_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { g17::init() };
@@ -161,7 +164,7 @@ module! {
         },
         compute_preempt: i32 {
             default: -1,
-            description: "Compute preemption (-1: M2 Max or Debug0; 0: off; nonzero: on)",
+            description: "Compute preemption (-1: G14X or Debug0; 0: off; nonzero: on)",
         },
         fault_control: u32 {
             default: 0xb,
@@ -244,12 +247,12 @@ module! {
             description: "Export AGX firmware stats to sysfs (1 = on, 0 = off)",
         },
         mem_limit_pct: u32 {
-            default: 67,
-            description: "Device-wide GPU memory limit in percent of RAM (0 or >= 100: none)",
+            default: 0,
+            description: "GPU-held memory in percent of RAM past which idle GPU backing is reclaimed first; never refuses (0: half of RAM, >= 100: never)",
         },
         client_mem_limit_pct: u32 {
-            default: 50,
-            description: "Per-client GPU memory limit in percent of RAM (0: the device limit)",
+            default: 0,
+            description: "Per-client GPU memory limit in % of RAM (0: 50, unreclaimable only)",
         },
         oom_attribution: u8 {
             default: 1,
@@ -278,10 +281,6 @@ module! {
         g16_recovery: u32 {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
-        },
-        g16_stream_gate: u32 {
-            default: 1,
-            description: "G16: validate CDM/VDM stream records",
         },
     },
 }

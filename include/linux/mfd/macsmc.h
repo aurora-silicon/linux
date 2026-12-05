@@ -88,7 +88,10 @@ struct apple_smc_wake_reason;
  * @key_count: Number of available SMC keys
  * @first_key: First valid SMC key
  * @last_key: Last valid SMC key
- * @event_handlers: Notifier call chain for events received from SMC
+ * @event_handlers: Notifier call chain for events received from SMC; when
+ *                  non-NULL, the notifier data pointer points to a u64
+ *                  CLOCK_MONOTONIC receive timestamp in nanoseconds (0 for
+ *                  sleep-buffered notifications)
  * @rtk: Pointer to Apple RTKit instance
  * @init_done: Completion for initialization
  * @boot_stage: Current boot stage of SMC
@@ -123,6 +126,7 @@ struct apple_smc {
 	bool sleep_warned;
 	const struct apple_sleep_smc_policy *sleep_policy;
 	u64 sleep_warn_ack;
+	u64 sleep_pmvc_at;
 	bool sleep_pmvc_info;
 	/* WKTP (1-byte writable) supported: notify SMC on full wake. */
 	bool has_wktp;

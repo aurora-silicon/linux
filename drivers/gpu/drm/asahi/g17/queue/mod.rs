@@ -7,12 +7,13 @@ pub(crate) mod compute;
 pub(crate) mod render;
 
 use super::{
-    command::{Parser, UscWindow, Validated},
+    command::{Attachments, Parser, UscWindow, Validated, ATTACHMENT_KINDS},
     completion::{Completion, Destinations, PreparedPublication, Publication},
     context::{Context, WorkStateLease},
     dependency::{FailureLog, FailureRecord},
     fence::{ChunkWork, Outputs},
     job::{self, Backend, Engine, Fences, Order, Packet, Scheduler},
+    sync_input::Inputs,
     validation::Proof,
 };
 use crate::{
@@ -141,19 +142,29 @@ pub(crate) struct Queue<B: Backend> {
     /// The commands and VM pins of the ioctl being submitted, kept empty between
     /// ioctls so their room is allocated once ([`Self::prepare_submission`]).
     scratch: Scratch,
+    /// Persistent parser attachment lists, cleared by count on every submit ioctl
+    /// rather than zeroed on the stack.
+    attachments: [Attachments; ATTACHMENT_KINDS],
     // Closing the userspace queue releases admission even if firmware still
     // retains one of its execution contexts or installed physical graphs.
     _slot: admission::QueueSlot,
 }
 
-/// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. A validated command is over a kilobyte,
-/// so `pending` would need a high-order block of contiguous pages; neither needs them. Each
-/// userspace queue keeps its own, so they are charged to the caller.
+struct Pending {
+    command: Option<Validated>,
+    order: Order,
+    destinations: Option<Destinations>,
+    footprint: Option<Arc<super::hazard::Footprint>>,
+}
+
+/// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. Keeping each entry behind
+/// `Pending` lets `submit` and `enqueue` borrow it in place until `Packet::new`
+/// moves the command directly into the packet allocation.
 ///
 /// [`MAX_COMMANDS_PER_SUBMISSION`]: crate::file::MAX_COMMANDS_PER_SUBMISSION
 #[derive(Default)]
 struct Scratch {
-    pending: KVVec<(Validated, Order, Destinations)>,
+    pending: KVVec<Pending>,
     guards: KVVec<mmu::VmJobGuard>,
 }
 
@@ -165,7 +176,7 @@ impl<B: Backend> Queue<B> {
         frontend: Frontend,
         slot: admission::QueueSlot,
         usage: Arc<crate::usage::Client>,
-    ) -> Result<Self> {
+    ) -> Result<KBox<Self>> {
         let Frontend {
             fences,
             allocation_failure,
@@ -180,29 +191,34 @@ impl<B: Backend> Queue<B> {
             super::timeout::DEFAULT_ALLOWANCE_MS,
         )?);
         let failures = context.status().failures().finished;
-        Ok(Self {
-            dev: dev.into(),
-            context,
-            usage: Arc::new(crate::usage::Lane::new(usage), GFP_KERNEL)?,
-            backend,
-            render,
-            compute: None,
-            compute_allowance_ms: super::timeout::DEFAULT_ALLOWANCE_MS,
-            fences,
-            allocation_failure,
-            range,
-            window,
-            variant,
-            proof: Proof::new(),
-            sequence: [0; 2],
-            frontiers: [Outstanding::new(failures), Outstanding::new(failures)],
-            publishers: [Outstanding::new(failures), Outstanding::new(failures)],
-            finished: KVVec::new(),
-            failures: [FailureRecord::new(), FailureRecord::new()],
-            failure_logs: [FailureLog::new()?, FailureLog::new()?],
-            scratch: Scratch::default(),
-            _slot: slot,
-        })
+        let usage = Arc::new(crate::usage::Lane::new(usage), GFP_KERNEL)?;
+        KBox::try_init(
+            kernel::try_init!(Self {
+                dev: dev.into(),
+                context,
+                usage,
+                backend,
+                render,
+                compute: None,
+                compute_allowance_ms: super::timeout::DEFAULT_ALLOWANCE_MS,
+                fences,
+                allocation_failure,
+                range,
+                window,
+                variant,
+                proof <- Proof::init(),
+                sequence: [0; 2],
+                frontiers: [Outstanding::new(failures), Outstanding::new(failures)],
+                publishers: [Outstanding::new(failures), Outstanding::new(failures)],
+                finished: KVVec::new(),
+                failures: [FailureRecord::new(), FailureRecord::new()],
+                failure_logs: [FailureLog::new()?, FailureLog::new()?],
+                scratch: Scratch::default(),
+                attachments <- Attachments::init_array(),
+                _slot: slot,
+            }),
+            GFP_KERNEL,
+        )
     }
 
     fn ensure_compute(&mut self, command: &Validated) -> Result {
@@ -245,30 +261,37 @@ impl<B: Backend> Queue<B> {
     fn enqueue(
         &mut self,
         id: u64,
-        command: Validated,
-        order: Order,
+        entry: &mut Pending,
         guard: mmu::VmJobGuard,
         aggregate: &super::fence::Aggregate,
         work: Option<Arc<ChunkWork>>,
         inputs: &[file::SyncItem],
-        destinations: Destinations,
+        shared_inputs: Option<&Arc<Inputs>>,
         batch_renders: u16,
     ) -> Result {
-        let engine = Engine::of(&command);
+        let command = entry.command.as_ref().ok_or(EIO)?;
+        let order = entry.order;
+        let engine = Engine::of(command);
         let index = engine.index();
         let other = 1 - index;
-        if let Validated::Render { ray_query, .. } = &command {
-            let blocks = self
-                .backend
-                .render_scs_blocks(ray_query.map(|stage| stage.scratch.pages()))?;
+        if let Validated::Render { ray_query, .. } = command {
+            let pages = ray_query
+                .as_deref()
+                .map_or([0, 0], |stages| stages.map(|stage| stage.scratch.pages()));
+            let blocks = self.backend.render_scs_blocks(pages)?;
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
         }
+        let query_access = match command {
+            Validated::Compute { query_access, .. } => *query_access,
+            Validated::Render { .. } => true,
+        };
         self.prune_frontier(index);
         self.prune_frontier(other);
         if engine == Engine::Compute {
-            self.ensure_compute(&command)?;
+            let command = entry.command.as_ref().ok_or(EIO)?;
+            self.ensure_compute(command)?;
         }
         // Only convert inputs when no independent host-prefix wait could keep
         // the retained source bookkeeping queued behind an external signal.
@@ -278,11 +301,8 @@ impl<B: Backend> Queue<B> {
         // Ring order completes a converted input only if a kick waits for its
         // ring predecessor; without that, keep the input's completion wait.
         let host_waits = self.backend.host_producer_waits();
+        let destinations = entry.destinations.take().ok_or(EIO)?;
         let has_outputs = destinations.has_outputs();
-        let query_access = match &command {
-            Validated::Compute { query_access, .. } => *query_access,
-            Validated::Render { .. } => true,
-        };
         let sources = if !host_waits
             && engine == Engine::Compute
             && !inputs.is_empty()
@@ -333,6 +353,7 @@ impl<B: Backend> Queue<B> {
             publication,
             ordering_host_waits,
             ordering_firmware_waits,
+            ordering_firmware_published,
             inherited_timestamp_waits,
         ) = {
             let ordering = EnqueueOrdering::build(
@@ -380,6 +401,7 @@ impl<B: Backend> Queue<B> {
                 publication,
                 ordering.host_waits,
                 ordering.firmware_waits,
+                ordering.firmware_published,
                 inherited_timestamp_waits,
             )
         };
@@ -390,34 +412,50 @@ impl<B: Backend> Queue<B> {
             });
         }
         let failure_count = failures.iter().flatten().count();
-        let mut dependencies = KVec::with_capacity(
+        // Each command waits on every input its compute sources do not take over in firmware.
+        let command_inputs = super::sync_input::command_inputs(
+            shared_inputs,
+            inputs.iter().filter_map(|sync| sync.fence.as_ref()),
+            |fence| sources.as_ref().is_some_and(|sources| sources.contains_input(fence)),
+        )?;
+        let input_dependencies =
+            command_inputs.as_ref().map_or(&[][..], |inputs| inputs.dependencies());
+        // These grow with the producers this command waits for, which userspace decides: the
+        // other engine's unfinished commands alone can number thousands. So they need no
+        // contiguous pages and are charged to the caller.
+        let mut dependencies = KVVec::with_capacity(
             // The firmware-ordered producers add one scheduled fence between them.
-            inputs.len()
+            input_dependencies.len()
                 + ordering_host_waits.len()
                 + usize::from(!ordering_firmware_waits.is_empty())
                 + failure_count,
-            GFP_KERNEL,
+            GFP_KERNEL_ACCOUNT,
         )?;
         // Host-waited producers are checked on the host instead of in firmware.
-        let mut checked_inputs = KVec::with_capacity(
-            inputs.len() + ordering_host_waits.len() + failure_count,
-            GFP_KERNEL,
+        let mut checked_inputs = KVVec::with_capacity(
+            ordering_host_waits.len() + failure_count,
+            GFP_KERNEL_ACCOUNT,
         )?;
         for fence in failures.into_iter().flatten() {
-            checked_inputs.push(fence.clone(), GFP_KERNEL)?;
-            dependencies.push(fence.clone(), GFP_KERNEL)?;
+            checked_inputs.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
+            dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
         }
         for fence in ordering_host_waits {
-            dependencies.push(fence.clone(), GFP_KERNEL)?;
-            checked_inputs.push(fence, GFP_KERNEL)?;
+            dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
+            checked_inputs.push(fence, GFP_KERNEL_ACCOUNT)?;
         }
         // Firmware orders execution after each producer; the scheduler needs only the latest
-        // scheduled fence of them (dependency::ProducerWaits).
+        // scheduled fence of producers that have not already been published into firmware.
         let mut producer_waits = super::dependency::ProducerWaits::new();
-        for (scheduled, _) in &ordering_firmware_waits {
-            producer_waits.producer(scheduled, |fence| {
-                Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
-            })?;
+        for ((scheduled, _), published) in ordering_firmware_waits
+            .iter()
+            .zip(ordering_firmware_published.iter())
+        {
+            if !*published && job::fence_status(scheduled) <= 0 {
+                producer_waits.producer(scheduled, |fence| {
+                    Ok(dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?)
+                })?;
+            }
         }
         // Their failures are checked through the other engine's failure log: one reference
         // instead of a completed fence per producer.
@@ -428,32 +466,16 @@ impl<B: Backend> Queue<B> {
             since,
             prefix,
         });
-        producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL)?))?;
-        // Each command owns every input fence; independent engines may publish in
-        // either order and must each consume an input's error status before running.
-        for sync in inputs {
-            if let Some(fence) = &sync.fence {
-                if sources
-                    .as_ref()
-                    .is_some_and(|sources| sources.contains_input(fence))
-                {
-                    continue;
-                }
-                // An input that already signalled without error orders nothing and has no status
-                // left to consume (like a completed frontier producer above). Keeping it would
-                // send the render through the scheduler thread instead of inline publication:
-                // most compositor and client renders carry such already-signalled buffer fences.
-                if job::fence_status(fence) > 0 {
-                    continue;
-                }
-                dependencies.push(fence.clone(), GFP_KERNEL)?;
-                checked_inputs.push(fence.clone(), GFP_KERNEL)?;
-            }
+        producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?))?;
+        // Independent engines may publish in either order and must each consume an input's error
+        // status before running, so every command keeps the inputs.
+        for fence in input_dependencies {
+            dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
         }
         if let Some(sources) = &sources {
             for ready in sources.publication_waits() {
-                dependencies.push(ready.clone(), GFP_KERNEL)?;
-                checked_inputs.push(ready.clone(), GFP_KERNEL)?;
+                dependencies.push(ready.clone(), GFP_KERNEL_ACCOUNT)?;
+                checked_inputs.push(ready.clone(), GFP_KERNEL_ACCOUNT)?;
             }
         }
         // Publish from the ioctl whenever nothing has to wait, at any depth.
@@ -463,11 +485,13 @@ impl<B: Backend> Queue<B> {
         let packet = Packet::new(
             id,
             self.context.clone(),
-            command,
+            &mut entry.command,
             order,
             completion,
+            entry.footprint.take(),
             batch_renders,
             checked_inputs,
+            command_inputs,
             producers,
         )?;
         let scheduler = match engine {
@@ -512,7 +536,7 @@ impl<B: Backend> Queue<B> {
             .vm()
             .retain_first_job()
             .map_err(|error| refused("pinning the VM", error))?;
-        let mut parser = Parser::new(bytes);
+        let mut parser = Parser::new(bytes, &mut self.attachments);
         // All historical ordinals use the same entry counters; publication
         // starts only after the entire ioctl has been validated and pinned.
         let base = self.sequence;
@@ -550,14 +574,27 @@ impl<B: Backend> Queue<B> {
                     .map_err(|error| refused("narrowing to its tiling prefixes", error))?;
             }
             preceding[engine.index()] += 1;
-            let destinations = match &payload {
-                Validated::Render { timestamps, .. } => Destinations::resolve(objects, timestamps),
-                Validated::Compute { timestamps, .. } => {
-                    Destinations::resolve(objects, core::slice::from_ref(timestamps))
-                }
-            }
-            .map_err(|error| refused("its timestamp destinations", error))?;
-            pending.push((payload, order, destinations), GFP_KERNEL_ACCOUNT)?;
+            let destinations = command
+                .payload
+                .resolve_timestamps(objects)
+                .map_err(|error| refused("its timestamp destinations", error))?;
+            let footprint = match (&payload, command.payload.fragment_attachments()) {
+                (Validated::Render { pass, .. }, Some(attachments)) => self
+                    .context
+                    .vm()
+                    .render_footprint(attachments, pass.whole_attachments)
+                    .map_err(|error| refused("its render footprint", error))?,
+                _ => None,
+            };
+            pending.push(
+                Pending {
+                    command: Some(payload),
+                    order,
+                    destinations: Some(destinations),
+                    footprint,
+                },
+                GFP_KERNEL_ACCOUNT,
+            )?;
         }
         parser.finish()?;
         // Every accepted command pins the VM before any command is enqueued.
@@ -613,9 +650,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         ) {
             Ok(outputs) => outputs,
             Err(error) => {
-                // Allocation failure installs the queue's immutable error fence. A malformed
-                // input/output split installs nothing because no output set is well-defined.
-                let fence = (error != EINVAL).then_some(&self.allocation_failure);
+                // A refusal (ENOMEM, ENOSPC) leaves the outputs untouched, and so does a
+                // malformed input/output split, for which no output set is well-defined.
+                // Any other failure installs the queue's immutable error fence.
+                let fence = (error != EINVAL && !super::fence::untouched_refusal(false, &Err(error)))
+                    .then_some(&self.allocation_failure);
                 super::trace::submit(
                     2,
                     id,
@@ -641,23 +680,31 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let batch_renders = u16::try_from(
                 pending
                     .iter()
-                    .filter(|(command, _, _)| matches!(command, Validated::Render { .. }))
+                    .filter(|entry| matches!(entry.command, Some(Validated::Render { .. })))
                     .count(),
             )
             .unwrap_or(u16::MAX);
             let has_render = batch_renders != 0;
             let compute_only = !has_render && !pending.is_empty();
-            if super::timeout::select_submission(pending.iter().map(|(cmd, _, _)| cmd.long_job())) {
-                for (command, _, _) in pending.iter_mut() {
-                    command.allow_long_job();
+            if super::timeout::select_submission(
+                pending
+                    .iter()
+                    .filter_map(|entry| entry.command.as_ref().map(Validated::long_job)),
+            ) {
+                for entry in pending.iter_mut() {
+                    if let Some(command) = &mut entry.command {
+                        command.allow_long_job();
+                    }
                 }
             }
             // Room for every command's frontier entry, so that running out of memory fails
             // the submission before any of it is queued. Userspace sets the frontier's
             // length, so its memory is charged to the caller.
             let mut room = [0; 2];
-            for (command, _, _) in pending.iter() {
-                room[Engine::of(command).index()] += 1;
+            for entry in pending.iter() {
+                if let Some(command) = &entry.command {
+                    room[Engine::of(command).index()] += 1;
+                }
             }
             for (frontier, room) in self.frontiers.iter_mut().zip(room) {
                 frontier.reserve(room)?;
@@ -674,9 +721,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 let mut current: Option<Arc<ChunkWork>> = None;
                 let mut chunk_len = 0usize;
                 let mut prev_has_outputs = false;
-                for (command, _, destinations) in pending.iter() {
-                    let query_access =
-                        matches!(command, Validated::Compute { query_access: true, .. });
+                for entry in pending.iter() {
+                    let query_access = matches!(
+                        entry.command,
+                        Some(Validated::Compute { query_access: true, .. })
+                    );
                     if current.is_none() {
                         let lease = Arc::new(
                             WorkStateLease::deferred(self.context.clone())?,
@@ -697,7 +746,10 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     }
                     work_states.push(current.as_ref().ok_or(EIO)?.clone(), GFP_KERNEL)?;
                     chunk_len += 1;
-                    prev_has_outputs = destinations.has_outputs();
+                    prev_has_outputs = entry
+                        .destinations
+                        .as_ref()
+                        .is_some_and(Destinations::has_outputs);
                 }
                 if has_render {
                     self.context.note_render();
@@ -712,10 +764,16 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 // visible, only a command that declares a visible completion is waited for there.
                 let visible_required = self.backend.firmware_sources_need_visible_completion();
                 let firmware_source = pending.len() == 1
-                    && matches!(&pending[0].0, Validated::Compute { visible_completion, .. }
-                        if *visible_completion || !visible_required)
-                    && !pending[0].2.has_outputs()
-                    && !self.has_pending_publication(&pending[0].1);
+                    && matches!(
+                        &pending[0].command,
+                        Some(Validated::Compute { visible_completion, .. })
+                            if *visible_completion || !visible_required
+                    )
+                    && !pending[0]
+                        .destinations
+                        .as_ref()
+                        .is_some_and(Destinations::has_outputs)
+                    && !self.has_pending_publication(&pending[0].order);
                 let work = Arc::new(
                     WorkStateLease::deferred(self.context.clone())?,
                     GFP_KERNEL,
@@ -735,18 +793,19 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 0,
                 Some(&output_fence),
             );
+            let shared_inputs =
+                Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()))?;
             let mut work_states = work_states.into_iter();
-            for (command, order, destinations) in pending.drain_all() {
+            for entry in pending.iter_mut() {
                 let guard = guards.next().ok_or(EIO)?;
                 self.enqueue(
                     id,
-                    command,
-                    order,
+                    entry,
                     guard,
                     &aggregate,
                     work_states.next(),
                     outputs.inputs(),
-                    destinations,
+                    shared_inputs.as_ref(),
                     batch_renders,
                 )?;
             }
@@ -764,8 +823,13 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 self.backend.fail_vm(error);
             }
         }
+        let result = super::fence::submit_result(outputs.published(), result);
         outputs.set_result(result);
-        let output_fence = outputs.output_fence();
+        let output_fence = if super::fence::untouched_refusal(outputs.published(), &result) {
+            None
+        } else {
+            outputs.output_fence()
+        };
         super::trace::submit(
             2,
             id,
@@ -838,6 +902,9 @@ trait FrontierEntry: outstanding::Status {
     }
     fn completed(&self) -> &Fence;
     fn scheduled(&self) -> &Fence;
+    fn inline_published(&self) -> bool {
+        false
+    }
 }
 
 impl FrontierEntry for Fences {
@@ -860,11 +927,15 @@ impl FrontierEntry for Fences {
     fn scheduled(&self) -> &Fence {
         &self.scheduled
     }
+
+    fn inline_published(&self) -> bool {
+        self.inline_published
+    }
 }
 
-fn push_unique_fence(out: &mut KVec<Fence>, fence: &Fence) -> Result {
+fn push_unique_fence(out: &mut KVVec<Fence>, fence: &Fence) -> Result {
     if !out.iter().any(|existing| existing.raw() == fence.raw()) {
-        out.push(fence.clone(), GFP_KERNEL)?;
+        out.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
     }
     Ok(())
 }
@@ -872,7 +943,7 @@ fn push_unique_fence(out: &mut KVec<Fence>, fence: &Fence) -> Result {
 /// Collect the actual pending host-timestamp writer fences represented by `entry`:
 /// its own `completed` fence when it writes host timestamps, otherwise its still-pending
 /// inherited timestamp-writer fences.
-fn collect_timestamp_waits<E: FrontierEntry>(entry: &E, out: &mut KVec<Fence>) -> Result {
+fn collect_timestamp_waits<E: FrontierEntry>(entry: &E, out: &mut KVVec<Fence>) -> Result {
     let Some(pub_ref) = entry.pending_publication() else {
         return Ok(());
     };
@@ -888,14 +959,18 @@ fn collect_timestamp_waits<E: FrontierEntry>(entry: &E, out: &mut KVec<Fence>) -
     Ok(())
 }
 
+/// Each of these grows with the covered prefixes, which userspace sizes: the other engine's
+/// unfinished commands alone can number thousands. So they need no contiguous pages and are
+/// charged to the caller.
 struct EnqueueOrdering<'a> {
-    predecessors: KVec<&'a Arc<Publication>>,
+    predecessors: KVVec<&'a Arc<Publication>>,
     /// How far the command's ancestors reach on each engine, for its publication
     /// ([`Publication::set_reach`]).
     reach: [u64; 2],
-    host_waits: KVec<Fence>,
-    firmware_waits: KVec<(Fence, Fence)>,
-    inherited_timestamp_waits: KVec<Fence>,
+    host_waits: KVVec<Fence>,
+    firmware_waits: KVVec<(Fence, Fence)>,
+    firmware_published: KVVec<bool>,
+    inherited_timestamp_waits: KVVec<Fence>,
 }
 
 impl<'a> EnqueueOrdering<'a> {
@@ -923,10 +998,11 @@ impl<'a> EnqueueOrdering<'a> {
         // deferred error published between pruning and link selection,
         // `add_successor()` still delivers that failure immediately instead of
         // letting the successor signal success.
-        let mut predecessors = KVec::new();
-        let mut host = KVec::new();
-        let mut firmware = KVec::new();
-        let mut inherited_timestamp_waits = KVec::new();
+        let mut predecessors = KVVec::new();
+        let mut host = KVVec::new();
+        let mut firmware = KVVec::new();
+        let mut firmware_published = KVVec::new();
+        let mut inherited_timestamp_waits = KVVec::new();
         // A covered publication some kept predecessor already has as an ancestor needs no link of
         // its own: it fires before that predecessor, which fires before this command, and its
         // error reaches this command through it. Newest first, so the kept ones reach furthest.
@@ -935,7 +1011,7 @@ impl<'a> EnqueueOrdering<'a> {
             -> Result
         {
             if sequence > covered[engine_index] {
-                predecessors.push(publication, GFP_KERNEL)?;
+                predecessors.push(publication, GFP_KERNEL_ACCOUNT)?;
                 for (reach, slot) in covered.iter_mut().enumerate() {
                     *slot = (*slot).max(publication.reach(reach));
                 }
@@ -949,7 +1025,7 @@ impl<'a> EnqueueOrdering<'a> {
                     if let Some(publication) = entry.pending_publication() {
                         keep(sequence, index, publication)?;
                         collect_timestamp_waits(entry, &mut inherited_timestamp_waits)?;
-                    } else if status < 0 {
+                    } else if status < 0 || entry.status() < 0 {
                         // Failed after `prune_frontier()` without an active
                         // publication: keep its already-signalled error fence.
                         push_unique_fence(&mut host, entry.completed())?;
@@ -1022,14 +1098,16 @@ impl<'a> EnqueueOrdering<'a> {
                     collect_timestamp_waits(entry, &mut host)?;
                     firmware.push(
                         (entry.scheduled().clone(), entry.completed().clone()),
-                        GFP_KERNEL,
+                        GFP_KERNEL_ACCOUNT,
                     )?;
+                    firmware_published.push(entry.inline_published(), GFP_KERNEL_ACCOUNT)?;
                 }
             } else {
                 firmware.push(
                     (entry.scheduled().clone(), entry.completed().clone()),
-                    GFP_KERNEL,
+                    GFP_KERNEL_ACCOUNT,
                 )?;
+                firmware_published.push(entry.inline_published(), GFP_KERNEL_ACCOUNT)?;
             }
         }
 
@@ -1038,6 +1116,7 @@ impl<'a> EnqueueOrdering<'a> {
             reach,
             host_waits: host,
             firmware_waits: firmware,
+            firmware_published,
             inherited_timestamp_waits,
         })
     }
@@ -1639,6 +1718,43 @@ mod tests {
         assert!(plan_c.predecessors.is_empty());
         assert_eq!(plan_c.host_waits.len(), 1);
         assert_eq!(plan_c.host_waits[0].raw(), rend_b_completed);
+
+        // Same sequence with ECANCELED and without an intervening `is_pending()`
+        // probe between Render A succeeding and Render B failing.
+        let (rend_a2, pub_a2) = test_entry(&contexts, &status, Some(true));
+        let pub_a2 = pub_a2.unwrap();
+        PreparedPublication::new(pub_a2.clone(), core::iter::empty())
+            .unwrap()
+            .activate();
+        let (rend_b2, pub_b2) = test_entry(&contexts, &status, Some(false));
+        let pub_b2 = pub_b2.unwrap();
+        let rend_b2_completed = rend_b2.completed.raw();
+        PreparedPublication::new(pub_b2.clone(), core::iter::once(&pub_a2))
+            .unwrap()
+            .activate();
+
+        pub_a2.finish(Ok([1, 2, 0, 0]));
+        pub_b2.finish(Err(ECANCELED));
+        assert!(rend_b2.status() < 0);
+        assert_eq!(rend_a2.status(), 1);
+
+        let render_frontier2 = frontier([(1, rend_b2)]);
+        let plan_c2 = EnqueueOrdering::build(
+            &render_frontier2,
+            &none,
+            Order {
+                sequence: 2,
+                wait_through: [Some(1), None],
+                tiling_wait_through: [None, None],
+            },
+            Engine::Render,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(plan_c2.predecessors.is_empty());
+        assert_eq!(plan_c2.host_waits.len(), 1);
+        assert_eq!(plan_c2.host_waits[0].raw(), rend_b2_completed);
     }
 
     #[test]

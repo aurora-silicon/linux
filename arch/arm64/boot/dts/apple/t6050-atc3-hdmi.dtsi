@@ -13,10 +13,15 @@
  * function-hdmi_pwr_en, both SMC pcIO outputs. Its force-dpfu line is left undescribed, as on the
  * T6040 laptops.
  *
+ * The J716sAP gives the port to dcpext1 instead (dp-switch-ufp-endpoint 1, port 0: crossbar
+ * state 2); the rest is the same.
+ *
  * A board including this defines T6050_HDMI_PWREN_LINE and T6050_DP2HDMI_PWREN_LINE, the
  * smc_pcio lines of its output-commands for hdmi_pwr_en and dp2hdmi_pwr_en, and exposes AOP GPIO
- * 14. The PHY and the crossbar stay disabled: the boot loader enables them with dcpext0 when it
- * hands the engine off, and fills the PHY's tunables from atc-phy3 (apple,port-index).
+ * 14. A board whose HDMI engine is not dcpext0 also defines T6050_HDMI_DCPEXT (its label) and
+ * T6050_HDMI_MUX_INDEX (its crossbar state, 2 * ufp endpoint + port). The PHY and the crossbar
+ * stay disabled: the boot loader enables them with the engine when it hands the engine off, and
+ * fills the PHY's tunables from atc-phy3 (apple,port-index).
  */
 
 #ifndef T6050_HDMI_PWREN_LINE
@@ -24,6 +29,13 @@
 #endif
 #ifndef T6050_DP2HDMI_PWREN_LINE
 #error "define T6050_DP2HDMI_PWREN_LINE (the smc_pcio line of dp2hdmi_pwr_en)"
+#endif
+#ifndef T6050_HDMI_DCPEXT
+#define T6050_HDMI_DCPEXT	dcpext0
+#define T6050_HDMI_MUX_INDEX	0
+#endif
+#ifndef T6050_HDMI_MUX_INDEX
+#error "define T6050_HDMI_MUX_INDEX (the crossbar state of T6050_HDMI_DCPEXT)"
 #endif
 
 /* /arm-io/atc-phy3 regs [2] [39] [40] [41] [42] [43]: the core banks up to 0x29000 + 0x4000 */
@@ -58,7 +70,7 @@
 	status = "disabled";
 };
 
-&dcpext0 {
+&T6050_HDMI_DCPEXT {
 	apple,connector-type = "HDMI-A";
 	hdmi-hpd-gpios = <&pinctrl_aop 14 GPIO_ACTIVE_HIGH>;
 	hdmi-pwren-gpios = <&smc_pcio T6050_HDMI_PWREN_LINE GPIO_ACTIVE_HIGH>;
@@ -67,6 +79,6 @@
 	phy-names = "dp-phy";
 	mux-controls = <&atc3_dpxbar 0>;
 	mux-control-names = "dp-xbar";
-	mux-index = <0>;
+	mux-index = <T6050_HDMI_MUX_INDEX>;
 	apple,dptx-phy = <3>;
 };

@@ -5,7 +5,7 @@
 The production Registry::reserve and Registry::release (g16/vm.rs) and the process share rule
 (queue_share.rs) are copied from the tree and built with rustc against mocks of the kernel
 mutex, vector, scope guard and current process. A process may open the device many times, so
-the live VMs must be shared per process: one process with many files must leave room for the
+the bound VMs must be shared per process: one process with many files must leave room for the
 others, and giving VMs back must make room again.
 
 --mutations also runs the checks against each mutant below and expects every one to fail:
@@ -34,7 +34,7 @@ def item(source, signature):
 
 def before_share():
     """The reservation as it was before VMs were shared per process."""
-    return r'''fn reserve(&self, file_id: u64) -> Result<Reservation<'_>> {
+    return r'''fn reserve(&self) -> Result<Reservation<'_>> {
         self.prune();
         let limit = if module_parameters::robust_isolation.value() != 0 { 1 } else { hw::sizes::MAX_VMS };
         self.live
@@ -45,27 +45,16 @@ def before_share():
         let rollback = kernel::types::ScopeGuard::new(|| {
             self.live.fetch_sub(1, Ordering::AcqRel);
         });
-        {
-            let mut files = self.files.lock();
-            if let Some((_, count)) = files.iter_mut().find(|(id, _)| *id == file_id) {
-                if *count >= MAX_VMS_PER_FILE {
-                    return Err(ENOSPC);
-                }
-                *count += 1;
-            } else {
-                files.push((file_id, 1), GFP_NOWAIT)?;
-            }
-        }
         rollback.dismiss();
-        Ok(Reservation(Some(self), file_id, 0))
+        Ok(Reservation(Some(self), 0))
     }'''
 
 
 def fixture(mutation):
     vm = (ASAHI / 'g16/vm.rs').read_text()
     share = (ASAHI / 'queue_share.rs').read_text()
-    reserve = item(vm, 'fn reserve(&self, file_id: u64)')
-    release = item(vm, 'fn release(&self, file_id: u64')
+    reserve = item(vm, 'fn reserve(&self) ->')
+    release = item(vm, 'fn release(&self, process:')
     if mutation == 'before-share':
         reserve = before_share()
     elif mutation == 'lone-takes-all':
@@ -75,7 +64,6 @@ def fixture(mutation):
         if old not in release:
             raise RuntimeError('mutation site changed: never-give-back')
         release = release.replace(old, 'None::<Process>')
-    per_file = next(line for line in vm.splitlines() if line.startswith('const MAX_VMS_PER_FILE'))
     max_vms = next(line.strip() for line in (ASAHI / 'g16/hw.rs').read_text().splitlines()
                    if 'const MAX_VMS:' in line).replace('pub(crate) ', '')
     policy = '\n'.join(item(share, signature) for signature in (
@@ -136,11 +124,11 @@ fn current_name() -> (Pid, [u8; 16]) { (CURRENT.with(|c| c.get()) as Pid, [0; 16
 fn current_key() -> (usize, Option<ARef<Mm>>) { (CURRENT.with(|c| c.get()), None) }
 struct Process { key: usize, _mm: Option<ARef<Mm>>, held: u32, tgid: Pid, comm: [u8; 16] }
 pub(crate) struct Shares(KVec<Process>);
-''' + policy + '\n' + shares + '\n' + per_file + r'''
-struct Registry { live: AtomicU32, files: Mutex<KVec<(u64, u32)>>, processes: Mutex<Shares> }
-struct Reservation<'a>(Option<&'a Registry>, u64, usize);
+''' + policy + '\n' + shares + r'''
+struct Registry { live: AtomicU32, processes: Mutex<Shares> }
+struct Reservation<'a>(Option<&'a Registry>, usize);
 impl Drop for Reservation<'_> {
-    fn drop(&mut self) { if let Some(registry) = self.0 { registry.release(self.1, self.2); } }
+    fn drop(&mut self) { if let Some(registry) = self.0 { registry.release(self.1); } }
 }
 impl Registry {
     fn prune(&self) {}
@@ -151,23 +139,18 @@ fn as_process(key: usize) { CURRENT.with(|c| c.set(key)); }
 
 fn main() {
     let max = hw::sizes::MAX_VMS;
-    let registry = Registry { live: AtomicU32::new(0), files: Mutex(RefCell::new(KVec::new())),
-        processes: Mutex(RefCell::new(Shares::new())) };
-    // A compositor (process 1) holds one VM.
+    let registry = Registry { live: AtomicU32::new(0), processes: Mutex(RefCell::new(Shares::new())) };
+    // A compositor (process 1) has one VM bound.
     as_process(1);
-    let compositor = registry.reserve(100).expect("compositor VM");
-    // Process 2 opens the device again and again, creating every VM each file allows.
+    let compositor = registry.reserve().expect("compositor VM");
+    // Process 2 creates VMs with a queue until it is refused, whatever files they are on.
     as_process(2);
     let mut taken = Vec::new();
-    for file in 200..(200 + max as u64) {
-        let before = taken.len();
-        for _ in 0..MAX_VMS_PER_FILE {
-            match registry.reserve(file) {
-                Ok(r) => taken.push(r),
-                Err(e) => { assert_eq!(e, ENOSPC); break; }
-            }
+    loop {
+        match registry.reserve() {
+            Ok(r) => taken.push(r),
+            Err(e) => { assert_eq!(e, ENOSPC); break; }
         }
-        if taken.len() == before { break; }
     }
     let held = taken.len() as u32;
     println!("process 2 holds {} of {} VMs", held, max);
@@ -175,31 +158,29 @@ fn main() {
     assert!(held >= max / 2, "a process may hold half the device's VMs");
     // But it leaves room for the others: a newly started process and the compositor get VMs.
     as_process(3);
-    let late = registry.reserve(300).expect("FAIL line 1: a newly started process gets no VM");
+    let late = registry.reserve().expect("FAIL line 1: a newly started process gets no VM");
     as_process(1);
-    let second = registry.reserve(100).expect("FAIL line 2: the compositor gets no second VM");
+    let second = registry.reserve().expect("FAIL line 2: the compositor gets no second VM");
     assert!(registry.live.load(Ordering::Acquire) <= max);
     drop(late);
     drop(second);
     // A VM given back can be created again by the same process.
     as_process(2);
     drop(taken.pop());
-    taken.push(registry.reserve(9999).expect("FAIL line 3: a given back VM cannot be created again"));
+    taken.push(registry.reserve().expect("FAIL line 3: a given back VM cannot be created again"));
     drop(taken);
     drop(compositor);
     // Everything given back: a process alone still leaves the reserve, since a VM keeps its
     // slot until it is closed, and a process started after it gets a VM.
     as_process(4);
     let mut all = Vec::new();
-    for file in 0..(max as u64 + 8) {
-        for _ in 0..MAX_VMS_PER_FILE {
-            if let Ok(r) = registry.reserve(1000 + file) { all.push(r) }
-        }
+    for _ in 0..max + 8 {
+        if let Ok(r) = registry.reserve() { all.push(r) }
     }
     assert_eq!(all.len() as u32, max - reserve(max),
                "FAIL line 4: a process alone takes the reserve (or less than the rest)");
     as_process(5);
-    let after = registry.reserve(5000).expect("FAIL line 6: a process started later gets no VM");
+    let after = registry.reserve().expect("FAIL line 6: a process started later gets no VM");
     drop(after);
     drop(all);
     assert_eq!(registry.live.load(Ordering::Acquire), 0);
@@ -221,10 +202,31 @@ def run(mutation, work):
     return result.returncode, result.stdout + result.stderr
 
 
+def check_queue_new_binds_vm_last():
+    queue = (ASAHI / 'g16/queue.rs').read_text()
+    body = item(queue, 'pub(crate) fn new(')
+    lookup_pos = body.index('vm::lookup(gpu, &vm)?')
+    for step in (
+        'QueueCredit::acquire(&usage)?',
+        'Timeline::new()?',
+        'Scheduler::new(&gpu.shared.dev)?',
+        'command::SpanProof::new_boxed()?',
+    ):
+        pos = body.index(step)
+        assert pos < lookup_pos, (
+            f'FAIL: {step} must precede vm::lookup() so failed queue creation leaves an idle VM unbound'
+        )
+    tail = body[lookup_pos:]
+    assert tail.count('?') == 1, (
+        'FAIL: no fallible step may follow vm::lookup() in Queue::new()'
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mutations', action='store_true')
     args = parser.parse_args()
+    check_queue_new_binds_vm_last()
     with tempfile.TemporaryDirectory(prefix='g16-vm-share-') as work:
         code, output = run(None, work)
         print(output.strip())

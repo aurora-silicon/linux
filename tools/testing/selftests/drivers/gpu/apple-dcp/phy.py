@@ -143,7 +143,7 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
 static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
 /* Calibration writes are leaves; the profile test checks their dispatch. */
-static unsigned int dp_bank_writes;
+static unsigned int dp_bank_writes __attribute__((unused));
 static void apple_tunable_apply(void *base, void *tunable)
 { (void)base; (void)tunable; dp_bank_writes++; }
 static void atcphy_apply_tunables(struct apple_atcphy *p, enum atcphy_mode mode)
@@ -156,7 +156,7 @@ static int atc_t8122_tunnel_stop(struct apple_atcphy *p)
 static int atcphy_dp_link_stop_t8122(struct apple_atcphy *p)
 { assert(!p->dp_t8122.pll && !p->dp_t8122.pairs); return 0; }
 #define __iomem
-static bool of_machine_is_compatible(const char *name) { (void)name; return false; }
+static __attribute__((unused)) bool of_machine_is_compatible(const char *name) { (void)name; return false; }
 #ifndef READ_ONCE
 #define READ_ONCE(x) (x)
 #endif
@@ -1236,7 +1236,9 @@ static void successful_scope(void)
         unsigned int before=polls, w=writes, m=mux_writes;
         assert(atcphy_usb3_set_mode(&phy,host ? PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE,0)==0);
         assert(polls==before && writes==w && mux_writes==m);
-        if (!host) assert(before==0);
+        if (!host && !p.hw->no_ss_device) assert(before==0);
+        if (!host && p.hw->no_ss_device)
+            assert(p.usb2_device && p.mode==APPLE_ATCPHY_MODE_USB2 && p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY);
         assert(!p.mode_dirty && !p.pipe_pending);
     }
     puts("PASS: all matched hardware profiles fixed/ordinary host/device success and duplicate cache controls");
@@ -2450,7 +2452,7 @@ static void atcphy_dp_stop_t8122(struct apple_atcphy *p)
 { assert(!p->dp_t8122.aux && !p->dp_t8122.pll); }
 static void atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
 { assert(!p->hw->dp_t8122); }
-static bool of_machine_is_compatible(const char *name) { (void)name; return false; }
+static __attribute__((unused)) bool of_machine_is_compatible(const char *name) { (void)name; return false; }
 #ifndef READ_ONCE
 #define READ_ONCE(x) (x)
 #endif
