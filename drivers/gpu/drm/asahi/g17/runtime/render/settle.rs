@@ -97,6 +97,8 @@ impl crate::g17::Firmware {
                 {
                     if !packet.completion.status().unobserved_teardown(ETIMEDOUT)
                         || crate::debug::debug_enabled(crate::debug::DebugFlags::VerboseFaults)
+                        || crate::g17::sleep::HIB_COLD_BOOTED
+                            .load(core::sync::atomic::Ordering::Relaxed)
                     {
                         pair.report_timeout(stamps, state);
                     }

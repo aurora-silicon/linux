@@ -126,6 +126,11 @@ pub(super) fn power_for_probe(dev: &device::Device) -> Result {
     Ok(())
 }
 
+/// Set once the firmware was booted again after a hibernation: every render timeout after it is
+/// reported, so a run names the stage the new firmware stopped at.
+pub(in crate::g17) static HIB_COLD_BOOTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 impl Shared {
     /// After an unbind stopped the firmware and dropped its session: the domain goes off, so
     /// the next boot of the firmware starts from reset.
@@ -972,8 +977,9 @@ impl Firmware {
     /// [`Self::hib_cold_boot`] for the M5, whose firmware starts as `Gpu::boot_m5` starts it at
     /// the probe: both roles boot and build their kernel root and kernel-window table again,
     /// the host links its own tables back under them, the graph is encoded again into the same
-    /// objects, and each role gets its InitData and POWER_ON_DONE. The clients' VMs are not
-    /// carried over (`hib_keep_clients`): each client sees a lost device and starts again.
+    /// objects, and each role gets its InitData and POWER_ON_DONE. Where `hib_keep_clients` is
+    /// set the clients' VMs carry over and each queue is built again on its VM; otherwise each
+    /// client sees a lost device and starts again.
     fn hib_cold_boot_m5(
         &mut self,
         cfg: &'static super::Config,
@@ -1071,17 +1077,21 @@ impl Firmware {
         self.uat.invalidate_reserved_tables();
         let root_entries = self.uat.adopt_firmware_root_entries().inspect_err(at("adopt"))?;
         let relinked = self.uat.restore_kernel_links(tables).inspect_err(at("relink"))?;
-        // Reports only: the kernel window's tables are host memory the image held, so a leaf
-        // the allocator does not track would be a bug, not a leftover to clear.
-        let (stray, first_stray) = self.uat.kernel_dynamic_holes(false).inspect_err(at("holes"))?;
+        // Leaves on VA the allocator holds free: every restore so far found hundreds (661, 645,
+        // 557 on 2026-12-05). Nothing owns them, so nothing would ever unmap them, and a new
+        // kernel object placed on one is refused (prepare_map's EBUSY, which a fresh client
+        // got after run 13). Clear them before the graph and the new queues are mapped, as the
+        // G17P cold boot does.
+        let (stray, first_stray) = self.uat.kernel_dynamic_holes(true).inspect_err(at("holes"))?;
         if stray != 0 {
             dev_warn!(
                 shared.dev.as_ref(),
-                "M5 GPU cold boot: {} untracked kernel-window leaves, first {:?}\n",
+                "M5 GPU cold boot: cleared {} untracked kernel-window leaves, first {:?}\n",
                 stray,
                 first_stray
             );
         }
+        HIB_COLD_BOOTED.store(true, Ordering::Relaxed);
         self.init.reencode_m5_for_cold_boot().inspect_err(at("graph"))?;
         self.init.reseed_stamps().inspect_err(at("stamps"))?;
 

@@ -431,14 +431,14 @@ impl TableQueue {
         &mut self,
         reg_data: &driver::AsahiRegData<'_>,
         usage: Arc<crate::usage::Client>,
-    ) -> Result {
+    ) -> Result<bool> {
         if !self.queue.needs_rebuild() {
-            return Ok(());
+            return Ok(false);
         }
         let queue = self.created.build(reg_data, usage)?;
         // The earlier queue goes here, with nothing in flight: the firmware that held it is gone.
         drop(core::mem::replace(&mut self.queue, queue));
-        Ok(())
+        Ok(true)
     }
 
     /// Maximum command-buffer capacity retained on a queue between submissions.
@@ -2058,9 +2058,26 @@ impl File {
 
         let objects = file.inner().objects();
         let mut guard = queue.lock();
-        if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
-            guard.return_cmdbuf(cmdbuf);
-            return Err(e);
+        match guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
+            Ok(false) => {}
+            // Once per queue after a firmware boot that kept the VM (resume from disk).
+            Ok(true) => dev_info!(
+                device.as_ref(),
+                "[File {} Queue {}]: queue built again on its VM after the firmware boot\n",
+                file.inner().id,
+                data.queue_id
+            ),
+            Err(e) => {
+                dev_info!(
+                    device.as_ref(),
+                    "[File {} Queue {}]: queue rebuild after the firmware boot failed: {:?}\n",
+                    file.inner().id,
+                    data.queue_id,
+                    e
+                );
+                guard.return_cmdbuf(cmdbuf);
+                return Err(e);
+            }
         }
         let ret = guard.queue.submit(
             reg_data,
