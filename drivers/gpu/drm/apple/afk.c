@@ -73,7 +73,8 @@ void afk_service_retry(struct apple_dcp_afkep *ep)
 {
 	unsigned long flags;
 
-	if (!ep || !ep->wire_v2 || ep != ep->dcp->dcpavservep)
+	if (!ep || !ep->wire_v2 ||
+	    (!dcp_is_ext26(ep->dcp) && ep != ep->dcp->dcpavservep))
 		return;
 	spin_lock_irqsave(&ep->lock, flags);
 	if (!ep->stopping)
@@ -82,9 +83,96 @@ void afk_service_retry(struct apple_dcp_afkep *ep)
 }
 EXPORT_SYMBOL_IF_KUNIT(afk_service_retry);
 
+/* How long the host waits for the firmware: the processor's own, or one second. */
+static unsigned int afk_timeout_ms(struct apple_dcp_afkep *ep)
+{
+	return ep->dcp->hw.afk_timeout_ms ?: MSEC_PER_SEC;
+}
+
+/* The same for a service the caller may not have; the call fails without one. */
+static unsigned int afk_service_timeout_ms(struct apple_epic_service *service)
+{
+	return service ? afk_timeout_ms(service->ep) : MSEC_PER_SEC;
+}
+
+static int afk_tx_failed_under_tx_lock(struct apple_dcp_afkep *ep)
+{
+	lockdep_assert_held(&ep->lock);
+	lockdep_assert_held(&ep->dcp->afk_tx_lock);
+	if (ep->rx_failed || ep->dcp->afk_rx_failed)
+		return -ENOSPC;
+	if (READ_ONCE(ep->dcp->crashed))
+		return -EIO;
+	return 0;
+}
+
+static int afk_tx_failed_locked(struct apple_dcp_afkep *ep)
+{
+	int ret;
+
+	lockdep_assert_held(&ep->lock);
+	spin_lock(&ep->dcp->afk_tx_lock);
+	ret = afk_tx_failed_under_tx_lock(ep);
+	spin_unlock(&ep->dcp->afk_tx_lock);
+	return ret;
+}
+
+static int afk_tx_admit_locked(struct apple_dcp_afkep *ep)
+{
+	int ret;
+
+	lockdep_assert_held(&ep->lock);
+	if (ep->stopping)
+		return -ESHUTDOWN;
+	spin_lock(&ep->dcp->afk_tx_lock);
+	ret = afk_tx_failed_under_tx_lock(ep);
+	if (!ret && (ep->tx_paused || ep->rx_paused || ep->dcp->afk_tx_closed))
+		ret = -EBUSY;
+	spin_unlock(&ep->dcp->afk_tx_lock);
+	return ret;
+}
+
+static bool afk_send_may_sleep(struct apple_dcp_afkep *ep)
+{
+	return ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 || dcp_is_ext26(ep->dcp);
+}
+
+static int afk_send_raw_locked(struct apple_dcp_afkep *ep, u64 message)
+{
+	lockdep_assert_held(&ep->dcp->afk_tx_lock);
+	return dcp_send_message_ret(ep->dcp, ep->endpoint, message);
+}
+
+static int afk_send_ret(struct apple_dcp_afkep *ep, u64 message)
+{
+	unsigned long flags;
+	int ret;
+
+	/*
+	 * Preserve sleeping sends for 14.7 and native-26 external sessions,
+	 * which never use the early-RX ring. Serialize all other raw doorbells
+	 * against early-RX overflow and crash latches under afk_tx_lock.
+	 */
+	if (afk_send_may_sleep(ep)) {
+		if (READ_ONCE(ep->dcp->afk_rx_failed))
+			return -ENOSPC;
+		return dcp_send_message_ret(ep->dcp, ep->endpoint, message);
+	}
+
+	spin_lock_irqsave(&ep->dcp->afk_tx_lock, flags);
+	if (ep->dcp->afk_rx_failed)
+		ret = -ENOSPC;
+	else if (READ_ONCE(ep->dcp->crashed))
+		ret = -EIO;
+	else
+		ret = afk_send_raw_locked(ep, message);
+	spin_unlock_irqrestore(&ep->dcp->afk_tx_lock, flags);
+	return ret;
+}
+
 static void afk_send(struct apple_dcp_afkep *ep, u64 message)
 {
-	dcp_send_message(ep->dcp, ep->endpoint, message);
+	afk_send_ret(ep, message);
 }
 
 static void afk_release_context(void *data)
@@ -92,11 +180,17 @@ static void afk_release_context(void *data)
 	struct apple_dcp_afkep *afkep = data;
 
 	afk_quiesce(afkep);
+	/* A superseded endpoint's devres must not erase its replacement route. */
+	if (afkep->dcp->v27_sleep_transport &&
+	    afkep->endpoint >= 0x20 && afkep->endpoint < 0x40)
+		cmpxchg(&afkep->dcp->sleep_v27_ep[afkep->endpoint - 0x20], afkep, NULL);
 	if (!afkep->dcp->retain_dma) {
 		kvfree(afkep->command_tags);
 		kfree(afkep);
 	}
 }
+
+static void afk_rx_ring_worker(struct work_struct *work_);
 
 struct apple_dcp_afkep *afk_init(struct apple_dcp *dcp, u32 endpoint,
 				 const struct apple_epic_service_ops *ops)
@@ -110,7 +204,8 @@ struct apple_dcp_afkep *afk_init(struct apple_dcp *dcp, u32 endpoint,
 
 	afkep->ops = ops;
 	afkep->dcp = dcp;
-	afkep->wire_v2 = dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+	afkep->wire_v2 = dcp->fw_compat == DCP_FIRMWARE_V_27_0 || dcp_is_ext26(dcp) ||
+			  dcp->hw.afk_v2;
 	afkep->endpoint = endpoint;
 	afkep->wq = alloc_ordered_workqueue("apple-dcp-afkep%02x",
 					    WQ_MEM_RECLAIM, endpoint);
@@ -130,11 +225,14 @@ struct apple_dcp_afkep *afk_init(struct apple_dcp *dcp, u32 endpoint,
 		}
 	}
 	INIT_WORK(&afkep->service_work, afk_service_worker);
+	INIT_WORK(&afkep->rx_work, afk_rx_ring_worker);
 	afk_ep_init_state(afkep);
 	ret = devm_add_action_or_reset(dcp->dev, afk_release_context, afkep);
 	if (ret)
 		return ERR_PTR(ret);
 
+	if (dcp->v27_sleep_transport && endpoint >= 0x20 && endpoint < 0x40)
+		WRITE_ONCE(dcp->sleep_v27_ep[endpoint - 0x20], afkep);
 	return afkep;
 
 out_free_afkep:
@@ -151,6 +249,9 @@ void afk_quiesce(struct apple_dcp_afkep *afkep)
 		return;
 	spin_lock_irqsave(&afkep->lock, flags);
 	afkep->stopping = true;
+	afkep->rx_head = 0;
+	afkep->rx_count = 0;
+	afkep->rx_admitted = 0;
 	spin_unlock_irqrestore(&afkep->lock, flags);
 	afk_cancel_commands(afkep);
 	if (afkep->wq) {
@@ -161,6 +262,9 @@ void afk_quiesce(struct apple_dcp_afkep *afkep)
 		destroy_workqueue(afkep->tx_wq);
 		afkep->tx_wq = NULL;
 	}
+	/* Drain any external TX sender that passed stopping before it was set. */
+	mutex_lock(&afkep->tx_lock);
+	mutex_unlock(&afkep->tx_lock);
 	kvfree(afkep->compact_rx_data);
 	afkep->compact_rx_data = NULL;
 	for (i = 0; i < afkep->num_channels; i++)
@@ -177,9 +281,11 @@ void afk_shutdown(struct apple_dcp_afkep *afkep)
 	afk_send(afkep, FIELD_PREP(RBEP_TYPE, RBEP_SHUTDOWN));
 	int ret;
 
-	ret = wait_for_completion_timeout(&afkep->stopped, msecs_to_jiffies(1000));
+	ret = wait_for_completion_timeout(&afkep->stopped,
+					  msecs_to_jiffies(afk_timeout_ms(afkep)));
 	if (ret <= 0) {
-		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x", afkep->endpoint);
+		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x\n",
+			afkep->endpoint);
 	}
 
 	spin_lock_irqsave(&afkep->lock, flags);
@@ -228,6 +334,36 @@ static int afk_start_polled(struct apple_dcp_afkep *ep)
 	return -ETIMEDOUT;
 }
 
+/*
+ * An endpoint the bootloader left running (afk_live_endpoints): an INIT
+ * on a live endpoint asserts in the firmware. Stop it and wait for the
+ * acknowledgment first. Its old ring stays with the bootloader, which
+ * keeps it reserved.
+ */
+static int afk_stop_live(struct apple_dcp_afkep *ep)
+{
+	u32 bit;
+
+	if (ep->endpoint < 0x20 || ep->endpoint >= 0x40)
+		return 0;
+	bit = BIT(ep->endpoint - 0x20);
+	if (!(ep->dcp->afk_live_endpoints & bit))
+		return 0;
+	reinit_completion(&ep->stopped);
+	afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_SHUTDOWN));
+	if (!wait_for_completion_timeout(&ep->stopped,
+					 msecs_to_jiffies(afk_timeout_ms(ep)))) {
+		dev_err(ep->dcp->dev, "AFK[ep:%02x]: inherited endpoint did not stop\n",
+			ep->endpoint);
+		return -ETIMEDOUT;
+	}
+	reinit_completion(&ep->stopped);
+	ep->dcp->afk_live_endpoints &= ~bit;
+	dev_info(ep->dcp->dev, "AFK[ep:%02x]: inherited endpoint stopped\n",
+		 ep->endpoint);
+	return 0;
+}
+
 int afk_start(struct apple_dcp_afkep *ep)
 {
 	int ret;
@@ -241,6 +377,16 @@ int afk_start(struct apple_dcp_afkep *ep)
 	}
 
 	reinit_completion(&ep->started);
+	/*
+	 * An adopted session's endpoint map went to the bootloader, and RTKit
+	 * starts only endpoints it knows. Registered before anything is sent,
+	 * the endpoint's replies are not reported as an unknown endpoint's.
+	 */
+	if (ep->dcp->hw.afk_adopt_endpoints)
+		apple_rtkit_adopt_ep(ep->dcp->rtk, ep->endpoint);
+	ret = afk_stop_live(ep);
+	if (ret)
+		return ret;
 	ret = apple_rtkit_start_ep(ep->dcp->rtk, ep->endpoint);
 	if (ret)
 		return ret;
@@ -249,7 +395,8 @@ int afk_start(struct apple_dcp_afkep *ep)
 		return afk_start_polled(ep);
 	afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_INIT));
 
-	ret = wait_for_completion_timeout(&ep->started, msecs_to_jiffies(1000));
+	ret = wait_for_completion_timeout(&ep->started,
+					  msecs_to_jiffies(afk_timeout_ms(ep)));
 	if (ret <= 0 && ep->dcp->hw.iomfb_method_profile ==
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL)
 		dev_warn(ep->dcp->dev,
@@ -469,6 +616,14 @@ static bool afk_compact_capable(struct apple_dcp_afkep *ep)
 		ep->endpoint == AV_AUDIO_ENDPOINT_DESKTOP);
 }
 
+bool afk_compact_av_capable(struct apple_dcp *dcp)
+{
+	return (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
+		dcp->desktop_external) ||
+	       dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
+	       dcp_is_v27_external(dcp);
+}
+
 static u32 afk_compact_next_status(struct apple_epic_service *service)
 {
 	unsigned long flags;
@@ -581,7 +736,11 @@ static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
 	void *message;
 	size_t message_size, advance;
 	u32 rptr, wptr, old_wptr;
+	u64 doorbell;
+	bool desynced = false;
 	int ret = 0;
+
+	lockdep_assert_held(&ep->tx_lock);
 
 	if (!ep->txbfr.ready || !ep->txbfr.stride)
 		return -EIO;
@@ -601,6 +760,9 @@ static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
 		ret = -ESHUTDOWN;
 		goto out_unlock;
 	}
+	ret = afk_tx_failed_locked(ep);
+	if (ret)
+		goto out_unlock;
 	if (ep->compact_tx_desync) {
 		ret = -EIO;
 		goto out_unlock;
@@ -661,13 +823,42 @@ static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
 	if (wptr == ep->txbfr.bufsz)
 		wptr = 0;
 
-	dma_wmb();
-	WRITE_ONCE(*ep->txbfr.wptr, cpu_to_le32(wptr));
-	dma_wmb();
-	/* The firmware's own client rings with RECV and both pointers. */
-	afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_RECV) |
-		     ((u64)(rptr & 0xffff) << 32) |
-		     ((u64)(wptr & 0xffff) << 16) | (old_wptr & 0xffff));
+	doorbell = FIELD_PREP(RBEP_TYPE, RBEP_RECV) |
+		   ((u64)(rptr & 0xffff) << 32) |
+		   ((u64)(wptr & 0xffff) << 16) | (old_wptr & 0xffff);
+	spin_lock(&ep->dcp->afk_tx_lock);
+	ret = afk_tx_failed_under_tx_lock(ep);
+	if (!ret) {
+		dma_wmb();
+		WRITE_ONCE(*ep->txbfr.wptr, cpu_to_le32(wptr));
+		dma_wmb();
+		if (!afk_send_may_sleep(ep)) {
+			ret = afk_send_raw_locked(ep, doorbell);
+			if (ret) {
+				ep->compact_tx_desync = true;
+				desynced = true;
+			}
+		}
+	}
+	spin_unlock(&ep->dcp->afk_tx_lock);
+	spin_unlock_irqrestore(&ep->lock, flags);
+
+	if (!ret && afk_send_may_sleep(ep)) {
+		/* The firmware's own client rings with RECV and both pointers. */
+		ret = afk_send_ret(ep, doorbell);
+		if (ret) {
+			spin_lock_irqsave(&ep->lock, flags);
+			ep->compact_tx_desync = true;
+			spin_unlock_irqrestore(&ep->lock, flags);
+			desynced = true;
+		}
+	}
+	if (desynced)
+		dev_err(ep->dcp->dev,
+			"AFK[ep:%02x]: compact TX doorbell failed: %d\n",
+			ep->endpoint, ret);
+	kfree(message);
+	return ret;
 
 out_unlock:
 	spin_unlock_irqrestore(&ep->lock, flags);
@@ -704,7 +895,7 @@ static int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type,
 	if (payload_size)
 		memcpy(sub + 1, payload, payload_size);
 
-	mutex_lock(&ep->compact_tx_lock);
+	mutex_lock(&ep->tx_lock);
 	deadline = jiffies + msecs_to_jiffies(5000);
 	while (offset < total) {
 		chunk = min_t(size_t, total - offset, AFK_COMPACT_FRAGMENT_SIZE);
@@ -712,8 +903,12 @@ static int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type,
 						chunk, total);
 		if (ret == -EAGAIN) {
 			if (!waiting_for_space) {
-				afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_WAIT_FOR_SPACE) |
-					 (chunk + offsetof(struct epic_compact_hdr, timestamp)));
+				ret = afk_send_ret(ep, FIELD_PREP(RBEP_TYPE,
+								  RBEP_WAIT_FOR_SPACE) |
+						       (chunk + offsetof(struct epic_compact_hdr,
+									 timestamp)));
+				if (ret)
+					break;
 				waiting_for_space = true;
 			}
 			if (time_after_eq(jiffies, deadline)) {
@@ -732,32 +927,58 @@ static int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type,
 	/* Never start a new header into an unfinished remote assembly. */
 	if (ret && offset)
 		afk_compact_tx_desync(ep, ret);
-	mutex_unlock(&ep->compact_tx_lock);
+	mutex_unlock(&ep->tx_lock);
 	kvfree(body);
+	return ret;
+}
+
+static int afk_start_compact_service(struct apple_epic_service *service)
+{
+	struct apple_dcp_afkep *ep = service->ep;
+	int ret;
+
+	if (!READ_ONCE(ep->compact) || service->started)
+		return 0;
+
+	ret = afk_send_compact(ep, service->channel, 0x12, 0, NULL, 0, 0);
+	if (!ret)
+		WRITE_ONCE(service->started, true);
 	return ret;
 }
 
 int afk_start_service(struct apple_epic_service *service)
 {
+	struct apple_dcp_afkep *ep;
+	unsigned long flags;
 	int ret;
 
 	if (!service || !service->enabled)
 		return -EINVAL;
-	if (!READ_ONCE(service->ep->compact) || service->started)
+	ep = service->ep;
+	if (!READ_ONCE(ep->compact) || service->started)
 		return 0;
 
-	ret = afk_send_compact(service->ep, service->channel, 0x12, 0,
-			       NULL, 0, 0);
-	if (!ret)
-		service->started = true;
+	spin_lock_irqsave(&ep->lock, flags);
+	ret = afk_tx_admit_locked(ep);
+	if (ret) {
+		spin_unlock_irqrestore(&ep->lock, flags);
+		return ret;
+	}
+	ep->tx_active++;
+	spin_unlock_irqrestore(&ep->lock, flags);
+
+	ret = afk_start_compact_service(service);
+	spin_lock_irqsave(&ep->lock, flags);
+	ep->tx_active--;
+	spin_unlock_irqrestore(&ep->lock, flags);
 	return ret;
 }
 
-/* "prefix:name[:suffix]": match on name; "*" takes every service. */
+/* "prefix:name[:suffix]": match on name, cut or not; "*" takes every other service. */
 static const struct apple_epic_service_ops *
 afk_compact_match_service(struct apple_dcp_afkep *ep, const char *name)
 {
-	const struct apple_epic_service_ops *ops;
+	const struct apple_epic_service_ops *ops, *any = NULL;
 	const char *service_name;
 	size_t len;
 
@@ -771,8 +992,10 @@ afk_compact_match_service(struct apple_dcp_afkep *ep, const char *name)
 		service_name = name;
 
 	for (ops = ep->ops; ops->name[0]; ops++) {
-		if (!strcmp(ops->name, "*"))
-			return ops;
+		if (!strcmp(ops->name, "*")) {
+			any = any ?: ops;
+			continue;
+		}
 
 		len = strlen(ops->name);
 		if (strncmp(ops->name, service_name, len))
@@ -785,12 +1008,12 @@ afk_compact_match_service(struct apple_dcp_afkep *ep, const char *name)
 
 	/* An announcement that filled its field may have lost its end. */
 	if (strlen(name) < AFK_COMPACT_NAME_LEN - 1)
-		return NULL;
+		return any;
 	for (ops = ep->ops; ops->name[0]; ops++)
 		if (afk_compact_cut_of(ops, service_name))
 			return ops;
 
-	return NULL;
+	return any;
 }
 
 /*
@@ -849,8 +1072,21 @@ afk_compact_slot(struct apple_dcp_afkep *ep,
 		afk_service_retire(service);
 		if (service->ops->teardown)
 			service->ops->teardown(service);
-		service->power_gen = gen;
-		return service;
+		/*
+		 * Only reuse the retired slot in place once no caller still
+		 * pins it or waits on a pending command; otherwise keep its
+		 * ops intact until those callers release it and take a free
+		 * slot below.
+		 */
+		spin_lock_irqsave(&service->lock, flags);
+		free = !service->users &&
+		       bitmap_empty(service->cmd_map, MAX_PENDING_CMDS);
+		spin_unlock_irqrestore(&service->lock, flags);
+		if (free) {
+			WRITE_ONCE(service->power_gen, gen);
+			return service;
+		}
+		break;
 	}
 
 	for (i = 0; i < ep->num_channels; i++) {
@@ -860,7 +1096,7 @@ afk_compact_slot(struct apple_dcp_afkep *ep,
 		       bitmap_empty(service->cmd_map, MAX_PENDING_CMDS);
 		spin_unlock_irqrestore(&service->lock, flags);
 		if (free) {
-			service->power_gen = gen;
+			WRITE_ONCE(service->power_gen, gen);
 			return service;
 		}
 	}
@@ -868,7 +1104,7 @@ afk_compact_slot(struct apple_dcp_afkep *ep,
 	if (ep->num_channels >= AFK_MAX_CHANNEL)
 		return NULL;
 	service = &ep->services[ep->num_channels++];
-	service->power_gen = gen;
+	WRITE_ONCE(service->power_gen, gen);
 	return service;
 }
 
@@ -933,11 +1169,11 @@ static void afk_recv_handle_compact_init(struct apple_dcp_afkep *ep,
 	service->cmd_tag = 0;
 	strscpy(service->name, service_name, sizeof(service->name));
 	service->unit = unit;
-	service->defer_start = false;
-	service->started = false;
+	service->defer_start = ops->defer_start;
+	WRITE_ONCE(service->started, false);
 	service->torndown = false;
-	/* A service with an admission step is published once admitted. */
-	service->enabled = !ops->prepare;
+	/* Publish only once admission and compact start succeed. */
+	service->enabled = false;
 	spin_unlock_irqrestore(&service->lock, flags);
 
 	if (ops->prepare) {
@@ -949,25 +1185,29 @@ static void afk_recv_handle_compact_init(struct apple_dcp_afkep *ep,
 			afk_service_discard(service);
 			return;
 		}
-		afk_service_publish(service);
 	}
 
+	if (!service->defer_start) {
+		ret = afk_start_compact_service(service);
+		if (ret) {
+			dev_err(ep->dcp->dev,
+				"AFK[ep:%02x]: failed to start compact service %u: %d\n",
+				ep->endpoint, channel, ret);
+			afk_service_discard(service);
+			return;
+		}
+	}
+
+	afk_service_publish(service);
 	if (ops->init)
 		ops->init(service, service_name, service_name, unit);
+	wake_up_all(&ep->service_wq);
 
 	dev_info(ep->dcp->dev,
 		 "AFK[ep:%02x]: new compact service %s on interface %u%s\n",
 		 ep->endpoint, wire_name, channel,
 		 service->defer_start ? " (deferred)" : "");
 	afk_populate_service_debugfs(service);
-
-	if (!service->defer_start) {
-		ret = afk_start_service(service);
-		if (ret)
-			dev_err(ep->dcp->dev,
-				"AFK[ep:%02x]: failed to start compact service %u: %d\n",
-				ep->endpoint, channel, ret);
-	}
 }
 
 /* IOReturn values of a refused call (IOKit's sys_iokit error space) */
@@ -1099,6 +1339,43 @@ struct afk_compact_reply {
 	u8 data[];
 };
 
+/*
+ * Replies wait on the transmit queue for ring space that only the firmware
+ * frees, while the receive worker keeps taking calls, so what is queued
+ * needs a limit of its own. One message is at most AFK_COMPACT_MESSAGE_MAX
+ * bytes and the receive side assembles one at a time; the queued replies
+ * together get the same room. A reply is never larger than its call, so
+ * any single call fits when nothing else is queued, and the calls the
+ * firmware makes are a small fraction of that even in a burst.
+ */
+static bool afk_compact_reply_reserve(struct apple_dcp_afkep *ep, size_t size)
+{
+	guard(spinlock_irqsave)(&ep->lock);
+	if (size > AFK_COMPACT_MESSAGE_MAX ||
+	    ep->compact_reply_bytes > AFK_COMPACT_MESSAGE_MAX - size)
+		return false;
+	ep->compact_reply_bytes += size;
+	return true;
+}
+
+static void afk_compact_reply_release(struct apple_dcp_afkep *ep, size_t size)
+{
+	guard(spinlock_irqsave)(&ep->lock);
+	ep->compact_reply_bytes -= size;
+}
+
+/*
+ * A call that gets no reply leaves the firmware waiting on it, so a
+ * coordinated sleep must not run against it afterwards.
+ */
+static void afk_compact_call_unanswered(struct apple_dcp_afkep *ep)
+{
+	if (!ep->dcp->v27_sleep_transport)
+		return;
+	guard(spinlock_irqsave)(&ep->lock);
+	ep->sleep_poisoned = true;
+}
+
 static void afk_compact_reply_worker(struct work_struct *work)
 {
 	struct afk_compact_reply *r = container_of(work, struct afk_compact_reply, work);
@@ -1106,10 +1383,14 @@ static void afk_compact_reply_worker(struct work_struct *work)
 
 	ret = afk_send_compact(r->ep, r->channel, EPIC_SUBTYPE_STD_SERVICE, 2,
 			       r->data, r->size, r->size);
-	if (ret)
+	if (ret) {
 		dev_err(r->ep->dcp->dev,
 			"AFK[ep:%02x]: failed to reply to compact service call: %d\n",
 			r->ep->endpoint, ret);
+		afk_compact_call_unanswered(r->ep);
+	}
+	afk_compact_reply_release(r->ep, r->size);
+	atomic_dec_return_release(&r->ep->sleep_jobs);
 	kvfree(r);
 }
 
@@ -1145,9 +1426,19 @@ static void afk_recv_handle_compact_call(struct apple_dcp_afkep *ep,
 	group = le16_to_cpu(call->group);
 	command = le32_to_cpu(call->command);
 
-	r = kvzalloc(struct_size(r, data, payload_size), GFP_KERNEL);
-	if (!r)
+	if (!afk_compact_reply_reserve(ep, payload_size)) {
+		dev_warn_ratelimited(ep->dcp->dev,
+				     "AFK[ep:%02x]: too many replies queued, dropping compact service %u call %u:%u\n",
+				     ep->endpoint, channel, group, command);
+		afk_compact_call_unanswered(ep);
 		return;
+	}
+	r = kvzalloc(struct_size(r, data, payload_size), GFP_KERNEL);
+	if (!r) {
+		afk_compact_reply_release(ep, payload_size);
+		afk_compact_call_unanswered(ep);
+		return;
+	}
 	INIT_WORK(&r->work, afk_compact_reply_worker);
 	r->ep = ep;
 	r->channel = channel;
@@ -1176,6 +1467,7 @@ static void afk_recv_handle_compact_call(struct apple_dcp_afkep *ep,
 	if (ret)
 		reply_desc->status = cpu_to_le32(ret);
 
+	atomic_inc(&ep->sleep_jobs);
 	queue_work(ep->tx_wq, &r->work);
 }
 
@@ -1184,6 +1476,18 @@ static bool afk_compact_report_dictionary(const void *payload, size_t size)
 {
 	return size >= 2 * sizeof(u32) && get_unaligned_le32(payload) == 0xd3 &&
 	       ((get_unaligned_le32(payload + sizeof(u32)) >> 24) & 0x1f) == 1;
+}
+
+/*
+ * A bare compact report starts with the service-call header. Its magic
+ * is at the usual offset from the start of the payload.
+ */
+static bool afk_compact_report_service_call(const void *payload, size_t size)
+{
+	const struct epic_service_call *call = payload;
+
+	return size >= sizeof(*call) &&
+	       get_unaligned_le32(&call->magic) == EPIC_SERVICE_CALL_MAGIC;
 }
 
 static void afk_recv_compact_message(struct apple_dcp_afkep *ep, u16 intf_id,
@@ -1208,10 +1512,11 @@ static void afk_recv_compact_message(struct apple_dcp_afkep *ep, u16 intf_id,
 		return;
 	}
 	if (sub->category == 0) {
-		/* Preserve bare dictionaries; command-style reports have a descriptor. */
+		/* Preserve bare dictionaries and EPIC call headers; others carry a descriptor. */
 		if (sub->type == EPIC_SUBTYPE_STD_SERVICE &&
 		    payload_size >= sizeof(struct epic_compact_desc) &&
-		    !afk_compact_report_dictionary(payload, payload_size)) {
+		    !afk_compact_report_dictionary(payload, payload_size) &&
+		    !afk_compact_report_service_call(payload, payload_size)) {
 			payload += sizeof(struct epic_compact_desc);
 			payload_size -= sizeof(struct epic_compact_desc);
 		}
@@ -1371,9 +1676,9 @@ static int afk_send_compact_command(struct apple_epic_service *service, u8 type,
 	}
 
 	spin_lock_irqsave(&ep->lock, flags);
-	if (ep->compact_shutting_down || ep->stopping) {
+	if (ep->compact_shutting_down || ep->stopping || ep->tx_paused || ep->rx_paused) {
 		spin_unlock_irqrestore(&ep->lock, flags);
-		ret = -ESHUTDOWN;
+		ret = (ep->compact_shutting_down || ep->stopping) ? -ESHUTDOWN : -EBUSY;
 		goto out;
 	}
 	list_add_tail(&pending.node, &ep->compact_cmds);
@@ -1431,7 +1736,157 @@ out:
 
 static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 			       enum epic_type etype, enum epic_category ecat, u8 stype,
-			       const void *payload, size_t payload_len, u64 token);
+			       const void *payload, size_t payload_len, u64 token,
+			       bool *published);
+
+/* Caller has closed host publication and settled ordinary commands first. */
+int afk_v27_sleep_check(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	if (!ep || !ep->wire_v2 || !ep->txbfr.ready || !ep->rxbfr.ready ||
+	    !ep->txbfr.buf || !ep->txbfr.rptr || !ep->txbfr.wptr ||
+	    !ep->rxbfr.buf || !ep->rxbfr.rptr || !ep->rxbfr.wptr)
+		return -ENODEV;
+	spin_lock_irqsave(&ep->lock, flags);
+	if (ep->stopping || ep->sleep_waiting || ep->sleep_poisoned ||
+	    ep->compact_tx_desync || ep->compact_rx.received ||
+	    atomic_read_acquire(&ep->sleep_jobs) || work_busy(&ep->service_work) ||
+	    !list_empty(&ep->compact_cmds) || ep->compact_orphans)
+		ret = -EBUSY;
+	if (!ret && ep->sleep_closed) {
+		dma_rmb();
+		if (READ_ONCE(*ep->rxbfr.rptr) != READ_ONCE(*ep->rxbfr.wptr) ||
+		    READ_ONCE(*ep->txbfr.rptr) != READ_ONCE(*ep->txbfr.wptr))
+			ret = -EBUSY;
+	}
+	spin_unlock_irqrestore(&ep->lock, flags);
+	/*
+	 * An external processor's AV and DP interfaces are the firmware's to end: one that has
+	 * not answered does not hold the sleep (afk_v27_sleep_unanswered() counts them).
+	 */
+	for (i = 0; !ret && !ep->v27_closed_teardown && i < ep->num_channels; i++) {
+		struct apple_epic_service *srv = &ep->services[i];
+
+		spin_lock_irqsave(&srv->lock, flags);
+		if (!bitmap_empty(srv->cmd_map, MAX_PENDING_CMDS) ||
+		    srv->pending_open)
+			ret = -EBUSY;
+		spin_unlock_irqrestore(&srv->lock, flags);
+	}
+	return ret;
+}
+
+/* The interfaces of @ep with a call not answered or an opening not finished. */
+unsigned int afk_v27_sleep_unanswered(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	unsigned int i, n = 0;
+
+	if (!ep)
+		return 0;
+	for (i = 0; i < ep->num_channels; i++) {
+		struct apple_epic_service *srv = &ep->services[i];
+
+		spin_lock_irqsave(&srv->lock, flags);
+		if (!bitmap_empty(srv->cmd_map, MAX_PENDING_CMDS) || srv->pending_open)
+			n++;
+		spin_unlock_irqrestore(&srv->lock, flags);
+	}
+	return n;
+}
+
+int afk_v27_sleep_control(struct apple_dcp_afkep *ep, bool open)
+{
+	struct afk_qe *hdr;
+	unsigned long flags;
+	u32 rptr, wptr, next, old;
+	u8 payload[12] = {};
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) ||
+	    !ep || !ep->dcp->v27_sleep_transport ||
+	    ep->dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+		return -EOPNOTSUPP;
+	ret = afk_v27_sleep_check(ep);
+	if (ret)
+		return ret;
+	mutex_lock(&ep->tx_lock);
+	spin_lock_irqsave(&ep->lock, flags);
+	/* A callback reply may have failed since the inventory check. */
+	if (ep->stopping || ep->sleep_poisoned || ep->sleep_waiting) {
+		ret = -EBUSY;
+		goto out_tx_unlock;
+	}
+	if (ep->sleep_closed == !open) {
+		ret = -EALREADY;
+		goto out_tx_unlock;
+	}
+	dma_rmb();
+	rptr = le32_to_cpu(READ_ONCE(*ep->txbfr.rptr));
+	old = wptr = le32_to_cpu(READ_ONCE(*ep->txbfr.wptr));
+	if (!afk_ring_ptrs_valid(rptr, wptr, ep->txbfr.bufsz, ep->txbfr.stride) ||
+	    ep->txbfr.bufsz > 0x10000 || ep->txbfr.stride < 32 ||
+	    (ep->txbfr.stride & (ep->txbfr.stride - 1)) ||
+	    ep->txbfr.bufsz % ep->txbfr.stride ||
+	    ep->txbfr.bufsz - wptr < sizeof(*hdr)) {
+		ret = -EPROTO;
+		goto out_tx_unlock;
+	}
+	/* Use the existing dummy-header wrap format and keep one slot empty. */
+	next = ALIGN(wptr + sizeof(*hdr) + sizeof(payload), ep->txbfr.stride);
+	if (next > ep->txbfr.bufsz)
+		next = ep->txbfr.stride;
+	else if (next == ep->txbfr.bufsz)
+		next = 0;
+	if ((wptr < rptr && next >= rptr) ||
+	    (wptr >= rptr && next <= wptr && next >= rptr)) {
+		ret = -EAGAIN;
+		goto out_tx_unlock;
+	}
+	hdr = ep->txbfr.buf + wptr;
+	hdr->magic = cpu_to_le32(QE_MAGIC);
+	hdr->size = cpu_to_le32(sizeof(payload));
+	hdr->channel = 0;
+	hdr->type = 0;
+	if (sizeof(*hdr) + sizeof(payload) > ep->txbfr.bufsz - wptr) {
+		memcpy(ep->txbfr.buf, hdr, sizeof(*hdr));
+		hdr = ep->txbfr.buf;
+	}
+	payload[0] = ep->qe_seq++;
+	put_unaligned_le32(4, payload + 4);
+	put_unaligned_le32(open ? 4 : 2, payload + 8);
+	memcpy(hdr->data, payload, sizeof(payload));
+	reinit_completion(&ep->sleep_done);
+	ep->sleep_expected = open ? 5 : 3;
+	ep->sleep_waiting = true;
+	dma_wmb();
+	WRITE_ONCE(*ep->txbfr.wptr, cpu_to_le32(next));
+	dma_wmb();
+	/* Return the transport's send error; a published entry still poisons it. */
+	ret = apple_rtkit_send_message(ep->dcp->rtk, ep->endpoint,
+		FIELD_PREP(RBEP_TYPE, RBEP_RECV) | (u64)rptr << 32 |
+		(u64)next << 16 | old, NULL, true);
+	spin_unlock_irqrestore(&ep->lock, flags);
+	mutex_unlock(&ep->tx_lock);
+	if (!ret && !wait_for_completion_timeout(&ep->sleep_done,
+						 msecs_to_jiffies(250)))
+		ret = -ETIMEDOUT;
+	spin_lock_irqsave(&ep->lock, flags);
+	if (ret) {
+		ep->sleep_poisoned = true;
+		ep->sleep_waiting = false;
+	}
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return ret;
+
+out_tx_unlock:
+	spin_unlock_irqrestore(&ep->lock, flags);
+	mutex_unlock(&ep->tx_lock);
+	return ret;
+}
 
 /* Pending identities are owned only by the ordered endpoint workqueue. */
 static void afk_discard_pending_open(struct apple_epic_service *service)
@@ -1455,8 +1910,12 @@ static void afk_retry_service_init(struct apple_dcp_afkep *ep)
 
 		if (!service->pending_open)
 			continue;
-		ret = ops->revalidate(service, service->pending_name,
-				      service->pending_class, service->pending_unit);
+		if (dcp_is_ext26(ep->dcp) &&
+		    (!READ_ONCE(ep->dcp->ext26_services_open) ||
+		     (ep == ep->dcp->dptxep && !dptx_native_controllers_ready(ep->dcp))))
+			continue;
+		ret = ops->revalidate ? ops->revalidate(service, service->pending_name,
+				      service->pending_class, service->pending_unit) : 0;
 		if (ret) {
 			afk_discard_pending_open(service);
 			continue;
@@ -1474,8 +1933,10 @@ static void afk_retry_service_init(struct apple_dcp_afkep *ep)
 		}
 		service->pending_open = false;
 		afk_service_publish(service);
-		ops->init(service, service->pending_name, service->pending_class,
-			  service->pending_unit);
+		if (ops->init)
+			ops->init(service, service->pending_name, service->pending_class,
+				  service->pending_unit);
+		wake_up_all(&ep->service_wq);
 		if (service->enabled)
 			afk_populate_service_debugfs(service);
 		kfree(service->pending_name);
@@ -1508,8 +1969,8 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	const char *epic_name = NULL, *epic_class = NULL;
 	const struct apple_epic_service_ops *ops;
 	struct dcp_parse_ctx ctx;
-	u8 *props = payload + sizeof(name);
-	size_t props_size = payload_size - sizeof(name);
+	u8 *props;
+	size_t props_size;
 
 	previous = afk_epic_find_service(ep, channel);
 	/*
@@ -1534,7 +1995,8 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 
 		if (!pending->pending_open || pending->channel != channel)
 			continue;
-		if (!pending->ops->revalidate(pending, pending->pending_name,
+		if (!pending->ops->revalidate ||
+		    !pending->ops->revalidate(pending, pending->pending_name,
 					      pending->pending_class, pending->pending_unit))
 			return;
 		afk_discard_pending_open(pending);
@@ -1547,6 +2009,8 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	}
 
 	strscpy(name, payload, sizeof(name));
+	props = payload + sizeof(name);
+	props_size = payload_size - sizeof(name);
 
 	/*
 	 * in DCP firmware 13.2 DCP reports interface-name as name which starts
@@ -1554,7 +2018,7 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	 * EPICProviderClass was used. If the init call has props parse them and
 	 * use EPICProviderClass to match the service.
 	 */
-	if (props_size > 36) {
+	if (props_size > 36 && !ep->dcp->hw.afk_announced_names) {
 		int ret = parse(props, props_size, &ctx);
 		if (ret) {
 			dev_err(ep->dcp->dev,
@@ -1563,14 +2027,34 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			return;
 		}
 		ret = parse_epic_service_init(&ctx, &epic_name, &epic_class, &epic_unit,
-					      (ep->dcp->fw_compat == DCP_FIRMWARE_H17P || ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0),
+					      (ep->dcp->fw_compat == DCP_FIRMWARE_H17P &&
+					       !dcp_is_ext26(ep->dcp)) ||
+					      ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0,
 					      ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0);
+		/* These native infrastructure reports have no EPIC identity. */
+		if (dcp_is_ext26(ep->dcp) && ret == -ENOENT &&
+		    (ep->endpoint == SYSTEM_ENDPOINT ||
+		     ep->endpoint == DISP0_ENDPOINT)) {
+			dev_dbg(ep->dcp->dev,
+				 "native26 AFK ep=%#x interface=%u report=%s has no EPIC identity; ignored\n",
+				 ep->endpoint, channel, name);
+			return;
+		}
 		if (ret == -ENOENT &&
-		    ep->dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G) {
+		    (ep->dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
+		     (ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+		      ep->dcp->hw.firmware_compat == DCP_FIRMWARE_H17P) ||
+		     ep->dcp->v27_j714s ||
+		     (ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+		      (dcp_has_external_output(ep->dcp) ||
+		       ep->dcp->hw.afk_name_fallback)) ||
+		     (ep->dcp->v27_sleep_transport && !strcmp(name, "md-manager")))) {
 			/*
-			 * M5 (H17G) announces powerlog-service with only
-			 * ep-has-desc-mgr and interface-id; match it by the
-			 * announced name, as for props-less announces.
+			 * H17G and firmware-27 T8142 can omit EPIC identity
+			 * for powerlog-service. J716c's sleep transport
+			 * admits only md-manager by name here.
+			 * hw.afk_name_fallback covers firmware-27 internal DCPs
+			 * (T6030, T6031, T8122, T6041).
 			 */
 			epic_name = NULL;
 			epic_class = NULL;
@@ -1583,13 +2067,26 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			service_name = epic_class;
 		}
 	} else {
-            service_name = name;
-        }
+		service_name = name;
+		/*
+		 * hw.afk_announced_names: the announced name is the service's
+		 * identity, and its handler gets it as the EPIC name.
+		 */
+		if (ep->dcp->hw.afk_announced_names) {
+			epic_name = kstrdup(name, GFP_KERNEL);
+			if (!epic_name)
+				return;
+		}
+	}
 
 	if (ep->match_epic_name)
 		ops = afk_match_service(ep, epic_name);
 	else
 		ops = afk_match_service(ep, service_name);
+	if (dcp_is_ext26(ep->dcp))
+		dev_dbg(ep->dcp->dev,
+			 "native26 AFK identity ep=%#x interface=%u name=%s class=%s unit=%lld\n",
+			 ep->endpoint, channel, epic_name ?: name, epic_class ?: "", epic_unit);
 
 	/* T6030 14.7: the DPAV controller endpoint binds whatever it announces. */
 	if (!ops && ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 && ep->ops &&
@@ -1600,6 +2097,11 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		ops = ep->ops;
 	}
 
+	if (!ops && dcp_is_ext26(ep->dcp) && ep->ops &&
+	    !strcmp(ep->ops->name, "native26-observer"))
+		ops = ep->ops;
+	if (!ops)
+		ops = ep->unmatched_ops;
 	if (!ops) {
 		dev_err(ep->dcp->dev,
 			"AFK[ep:%02x]: unable to match service %s on channel %d\n",
@@ -1630,13 +2132,19 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 					 "AFK optional %s (%s) is unsupported on channel %u\n",
 					 ops->name, service_name, channel);
 			else
-				dev_err(ep->dcp->dev, "AFK service %s admission failed: %d\n",
-					service_name, ret);
+				dev_err(ep->dcp->dev,
+					"AFK service %s admission failed: %d (ep=%#x interface=%u name=%s unit=%lld)\n",
+					service_name, ret, ep->endpoint, channel, epic_name ?: name, epic_unit);
 			afk_service_discard(service);
 			goto free;
 		}
 	}
-	if (previous && retired && ops->revalidate) {
+	if ((previous && retired && ops->revalidate) ||
+	    (dcp_is_ext26(ep->dcp) &&
+	     (!READ_ONCE(ep->dcp->ext26_services_open) ||
+	      (ep == ep->dcp->dptxep && !dptx_native_controllers_ready(ep->dcp))))) {
+		/* No reader may use a native interface before its deferred OPEN. */
+		WRITE_ONCE(service->enabled, false);
 		/* Preserve the admitted identity and its original provider ticket. */
 		service->pending_open = true;
 		service->pending_name = epic_name;
@@ -1645,7 +2153,7 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 		afk_service_retry(ep);
 		return;
 	}
-	if (ep->wire_v2) {
+	if (ep->wire_v2 && !ops->open_later) {
 		int ret = afk_send_epic(ep, channel, 0, EPIC_TYPE_NOTIFY,
 					EPIC_CAT_REPORT, AFKV2_OPEN, NULL, 0);
 
@@ -1665,12 +2173,28 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			goto free;
 		}
 	}
+	/*
+	 * Only an admitted, opened successor retires the instance it
+	 * replaces: a replacement rejected above (no slot, admission or OPEN
+	 * failure) leaves the previous instance usable by its owner.
+	 */
+	for (ch_idx = 0; ch_idx < ep->num_channels; ch_idx++) {
+		struct apple_epic_service *old = &ep->services[ch_idx];
+
+		if (old != service && afk_service_supersede(old, ops, channel)) {
+			dev_info(ep->dcp->dev,
+				 "AFK[ep:%02x]: %s on channel %u supersedes channel %u\n",
+				 ep->endpoint, service_name, channel, old->channel);
+			afk_remove_service_debugfs(old);
+		}
+	}
 	if (ops->prepare)
 		afk_service_publish(service);
 	if (ops->init_props)
 		ops->init_props(service, epic_unit, props, props_size);
 	if (ops->init)
 		ops->init(service, epic_name, epic_class, epic_unit);
+	wake_up_all(&ep->service_wq);
 	dev_info(ep->dcp->dev, "AFK[ep:%02x]: new service %s on channel %d\n",
 		 ep->endpoint, service_name, channel);
 
@@ -1949,7 +2473,7 @@ static void afk_v2_status(struct apple_dcp_afkep *ep,
 		ret = afk_send_epic_token(ep, frame->interface, command->id,
 					  EPIC_TYPE_REPLY, EPIC_CAT_REPLY, frame->type,
 					  record + AFKV2_HEADER_SIZE,
-					  size - AFKV2_HEADER_SIZE, frame->token);
+					  size - AFKV2_HEADER_SIZE, frame->token, NULL);
 	if (ret)
 		dev_warn(ep->dcp->dev, "AFKV2 error reply failed: %d\n", ret);
 }
@@ -2159,7 +2683,8 @@ static void afk_v2_callback(struct apple_dcp_afkep *ep,
 		reply_size = AFKV2_COMMAND_SIZE + AFKV2_OOB_SIZE;
 	}
 	ret = afk_send_epic_token(ep, frame->interface, command->id, EPIC_TYPE_REPLY,
-				  EPIC_CAT_REPLY, frame->type, reply, reply_size, frame->token);
+				  EPIC_CAT_REPLY, frame->type, reply, reply_size,
+				  frame->token, NULL);
 	kfree(reply);
 	kfree(owned_request);
 	afk_service_put(service);
@@ -2171,7 +2696,19 @@ release:
 	kfree(owned_request);
 	afk_service_put(service);
 reject:
+	if (ep->j516s_panel_service)
+		dev_info_ratelimited(ep->dcp->dev,
+				     "AFKV2[ep:%02x]: panel callback rejected iface=%u type=%#x oob=%u tx=%u rx=%u status=%#x\n",
+				     ep->endpoint, frame->interface, frame->type,
+				     command->oob, command->tx_size, command->rx_size, status);
 	afk_v2_status(ep, frame, command, status);
+}
+
+/* A firmware 27 panel's AV and DP service endpoint (epic/panelavep.c). */
+static bool afk_is_panelav(struct apple_dcp_afkep *ep)
+{
+	return ep->dcp->v27_j714s && ep->endpoint >= 0x20 && ep->endpoint < 0x40 &&
+	       READ_ONCE(ep->dcp->panelav[ep->endpoint - 0x20]) == ep;
 }
 
 static void afk_v2_receive(struct apple_dcp_afkep *ep, u32 channel, u32 type,
@@ -2189,11 +2726,20 @@ static void afk_v2_receive(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 	    !frame.interface)
 		return;
 	if (frame.category == AFKV2_REPORT) {
+		if (ep->j516s_panel_service &&
+		    READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)
+			dev_info_ratelimited(ep->dcp->dev,
+					     "AFKV2[ep:%02x]: sleep/wake report iface=%u type=%#x flags=%#x len=%zu gate=%d\n",
+					     ep->endpoint, frame.interface, frame.type,
+					     frame.interface_flags, frame.payload_size,
+					     READ_ONCE(ep->dcp->sleep_v27_closed));
 		if (frame.type == EPIC_SUBTYPE_ANNOUNCE_H17P)
 			afk_recv_handle_init(ep, frame.interface, (void *)frame.payload,
 					     frame.payload_size);
 		else if ((frame.type == AFKV2_CLOSE && frame.interface_flags == 1) ||
-			 (ep == ep->dcp->dcpavservep && afkv2_closed_report(&frame)))
+			 ((ep == ep->dcp->dcpavservep || afk_is_panelav(ep) ||
+			   ep->v27_closed_teardown || ep->j516s_panel_service) &&
+			  afkv2_closed_report(&frame)))
 			afk_recv_handle_teardown(ep, frame.interface);
 		return;
 	}
@@ -2245,6 +2791,35 @@ static void afk_v2_receive(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 	afk_service_put(service);
 }
 
+/* Channel/type zero, three words, length four, code 2/3 or 4/5.
+ * The sender's sequence is NOT echoed; there is no transaction ID. Never
+ * retry a timed-out exchange in the same endpoint lifetime.
+ */
+static bool afk_v27_sleep_reply(struct apple_dcp_afkep *ep, u32 channel,
+			       u32 type, const u8 *data, size_t size)
+{
+	unsigned long flags;
+	u8 code;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) ||
+	    !ep->dcp->v27_sleep_transport || channel || type ||
+	    size != 12 || get_unaligned_le32(data + 4) != 4 ||
+	    get_unaligned_le16(data + 2))
+		return false;
+	code = data[8];
+	if (code != 3 && code != 5)
+		return false;
+	spin_lock_irqsave(&ep->lock, flags);
+	if (!ep->stopping && !ep->sleep_poisoned &&
+	    ep->sleep_waiting && code == ep->sleep_expected) {
+		ep->sleep_waiting = false;
+		ep->sleep_closed = code == 3;
+		complete(&ep->sleep_done);
+	}
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return true;
+}
+
 static void afk_recv_handle(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 			    u8 *data, size_t data_size)
 {
@@ -2258,9 +2833,16 @@ static void afk_recv_handle(struct apple_dcp_afkep *ep, u32 channel, u32 type,
 	u8 *payload;
 	size_t payload_size;
 
-	if (afk_recv_handle_compact(ep, channel, type, data, data_size))
+	/*
+	 * The sleep exchange's answer first: its three words read as a compact header with
+	 * four bytes behind it, which no compact message is, and a compact endpoint that has
+	 * carried traffic would drop it as a broken fragment.
+	 */
+	if (afk_v27_sleep_reply(ep, channel, type, data, data_size))
 		return;
 
+	if (afk_recv_handle_compact(ep, channel, type, data, data_size))
+		return;
 	if (ep->wire_v2) {
 		afk_v2_receive(ep, channel, type, data, data_size);
 		return;
@@ -2500,14 +3082,9 @@ static void afk_recv_drain(struct apple_dcp_afkep *ep)
 				     ep->endpoint);
 }
 
-static void afk_receive_message_worker(struct work_struct *work_)
+static void afk_handle_rx_word(struct apple_dcp_afkep *ep, u64 message)
 {
-	struct afk_receive_message_work *work;
-	u16 type;
-
-	work = container_of(work_, struct afk_receive_message_work, work);
-
-	type = FIELD_GET(RBEP_TYPE, work->message);
+	u16 type = FIELD_GET(RBEP_TYPE, message);
 
 	switch (type) {
 	case RBEP_INIT_ACK:
@@ -2515,35 +3092,34 @@ static void afk_receive_message_worker(struct work_struct *work_)
 
 	case RBEP_START_ACK:
 		/* 14.7 may queue messages before it acks the start. */
-		if (dcp_fw_is_14_7(work->ep->dcp) &&
-		    work->ep->rxbfr.ready)
-			afk_recv_drain(work->ep);
-		complete_all(&work->ep->started);
+		if (dcp_fw_is_14_7(ep->dcp) && ep->rxbfr.ready)
+			afk_recv_drain(ep);
+		complete_all(&ep->started);
 		break;
 
 	case RBEP_SHUTDOWN_ACK:
-		complete_all(&work->ep->stopped);
+		complete_all(&ep->stopped);
 		break;
 
 	case RBEP_GETBUF:
-		afk_getbuf(work->ep, work->message);
+		afk_getbuf(ep, message);
 		break;
 
 	case RBEP_INIT_TX:
-		afk_init_rxtx(work->ep, work->message, &work->ep->txbfr);
+		afk_init_rxtx(ep, message, &ep->txbfr);
 		break;
 
 	case RBEP_INIT_RX:
-		afk_init_rxtx(work->ep, work->message, &work->ep->rxbfr);
+		afk_init_rxtx(ep, message, &ep->rxbfr);
 		break;
 
 	case RBEP_RECV:
-		afk_recv_drain(work->ep);
+		afk_recv_drain(ep);
 		break;
 
 	case RBEP_SPACE_AVAILABLE:
 		/* The compact sender polls the shared consumer pointer. */
-		if (!afk_compact_capable(work->ep))
+		if (!afk_compact_capable(ep))
 			goto unknown;
 		break;
 
@@ -2552,20 +3128,98 @@ static void afk_receive_message_worker(struct work_struct *work_)
 		 * Compact endpoints ask for a wakeup when their ring fills:
 		 * drain and publish rptr before acknowledging.
 		 */
-		if (!afk_compact_capable(work->ep))
+		if (!afk_compact_capable(ep))
 			goto unknown;
-		afk_recv_drain(work->ep);
+		afk_recv_drain(ep);
 		dma_wmb();
-		afk_send(work->ep, FIELD_PREP(RBEP_TYPE, RBEP_SPACE_AVAILABLE));
+		afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_SPACE_AVAILABLE));
 		break;
 
 	default:
 unknown:
-		dev_err(work->ep->dcp->dev,
+		dev_err(ep->dcp->dev,
 			"Received unknown AFK message type: 0x%x\n", type);
 	}
+}
 
+static void afk_rx_ring_worker(struct work_struct *work_)
+{
+	struct apple_dcp_afkep *ep =
+		container_of(work_, struct apple_dcp_afkep, rx_work);
+	unsigned int budget = ARRAY_SIZE(ep->rx_ring);
+	unsigned long flags;
+	u64 message;
+
+	for (;;) {
+		spin_lock_irqsave(&ep->lock, flags);
+		if (ep->stopping || !ep->rx_admitted) {
+			ep->rx_work_queued = false;
+			atomic_dec_return_release(&ep->sleep_jobs);
+			spin_unlock_irqrestore(&ep->lock, flags);
+			return;
+		}
+		if (!budget--) {
+			/* Yield to flush_workqueue() and finish remaining words next turn. */
+			queue_work(ep->wq, &ep->rx_work);
+			spin_unlock_irqrestore(&ep->lock, flags);
+			return;
+		}
+		message = ep->rx_ring[ep->rx_head];
+		ep->rx_head = (ep->rx_head + 1) % ARRAY_SIZE(ep->rx_ring);
+		ep->rx_count--;
+		ep->rx_admitted--;
+		spin_unlock_irqrestore(&ep->lock, flags);
+
+		afk_handle_rx_word(ep, message);
+	}
+}
+
+static void afk_receive_message_worker(struct work_struct *work_)
+{
+	struct afk_receive_message_work *work =
+		container_of(work_, struct afk_receive_message_work, work);
+
+	afk_handle_rx_word(work->ep, work->message);
+	atomic_dec_return_release(&work->ep->sleep_jobs);
 	kfree(work);
+}
+
+int afk_receive_message_early(struct apple_dcp_afkep *ep, u64 message)
+{
+	unsigned long flags;
+
+	if (!ep)
+		return -ENODEV;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	if (ep->stopping || !ep->wq) {
+		spin_unlock_irqrestore(&ep->lock, flags);
+		return -ESHUTDOWN;
+	}
+	if (ep->rx_paused)
+		ep->late_rx = true;
+	if (ep->rx_count == ARRAY_SIZE(ep->rx_ring)) {
+		spin_lock(&ep->dcp->afk_tx_lock);
+		ep->rx_failed = true;
+		ep->tx_paused = true;
+		ep->dcp->afk_rx_failed = true;
+		ep->dcp->afk_tx_closed = true;
+		spin_unlock(&ep->dcp->afk_tx_lock);
+		spin_unlock_irqrestore(&ep->lock, flags);
+		return -ENOSPC;
+	}
+	ep->rx_ring[(ep->rx_head + ep->rx_count) % ARRAY_SIZE(ep->rx_ring)] = message;
+	ep->rx_count++;
+	if (!ep->rx_paused) {
+		ep->rx_admitted = ep->rx_count;
+		if (!ep->rx_work_queued) {
+			ep->rx_work_queued = true;
+			atomic_inc(&ep->sleep_jobs);
+			queue_work(ep->wq, &ep->rx_work);
+		}
+	}
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return 0;
 }
 
 int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
@@ -2590,6 +3244,7 @@ int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
 		kfree(work);
 		return -ESHUTDOWN;
 	}
+	atomic_inc(&ep->sleep_jobs);
 	queue_work(ep->wq, &work->work);
 	spin_unlock_irqrestore(&ep->lock, flags);
 
@@ -2598,7 +3253,8 @@ int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
 
 static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 			       enum epic_type etype, enum epic_category ecat, u8 stype,
-			       const void *payload, size_t payload_len, u64 token)
+			       const void *payload, size_t payload_len, u64 token,
+			       bool *published)
 {
 	u32 rptr, wptr;
 	struct afk_qe *hdr, *hdr2;
@@ -2609,7 +3265,11 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	u8 v2_command[AFKV2_COMMAND_SIZE + AFKV2_OOB_SIZE];
 	u8 v2_category = 0;
 	u16 v2_flags = 0;
-	int ret;
+	int gate, ret;
+	bool panel_resume;
+
+	if (published)
+		*published = false;
 
 	/* External H17P services use AFKV2; the internal profile has no EPIC sender. */
 	if (ep->dcp->fw_compat == DCP_FIRMWARE_H17P && !ep->wire_v2) {
@@ -2658,7 +3318,24 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 		}
 	}
 
+	mutex_lock(&ep->tx_lock);
 	spin_lock_irqsave(&ep->lock, flags);
+	spin_lock(&ep->dcp->afk_tx_lock);
+	ret = afk_tx_failed_under_tx_lock(ep);
+	gate = READ_ONCE(ep->dcp->sleep_v27_closed);
+	panel_resume = gate == DCP_V27_TX_PANEL_OPEN &&
+		       ep->j516s_panel_service && ep->wire_v2 &&
+		       ((etype == EPIC_TYPE_NOTIFY && ecat == EPIC_CAT_REPORT &&
+			 stype == AFKV2_OPEN && !payload_len) ||
+			(ep->inline_v2 && etype == EPIC_TYPE_COMMAND &&
+			 ecat == EPIC_CAT_COMMAND));
+	if (!ret && ecat != EPIC_CAT_REPLY &&
+	    (ep->dcp->afk_tx_closed || ep->tx_paused ||
+	     (gate != DCP_V27_TX_LIVE && !panel_resume)))
+		ret = -EBUSY;
+	spin_unlock(&ep->dcp->afk_tx_lock);
+	if (ret)
+		goto out;
 	if (ep->stopping || !ep->txbfr.ready) {
 		ret = -ESHUTDOWN;
 		goto out;
@@ -2837,15 +3514,44 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	trace_afk_send_rwptr_post(ep, rptr, wptr);
 
 	/* Publish the completed entry before allowing the consumer to read it. */
-	dma_wmb();
-	*ep->txbfr.wptr = cpu_to_le32(wptr);
-	afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_SEND) |
-			     FIELD_PREP(SEND_WPTR, wptr));
-	ret = 0;
+	spin_lock(&ep->dcp->afk_tx_lock);
+	ret = afk_tx_failed_under_tx_lock(ep);
+	if (!ret) {
+		dma_wmb();
+		*ep->txbfr.wptr = cpu_to_le32(wptr);
+		if (published)
+			*published = true;
+		if (!afk_send_may_sleep(ep))
+			ret = afk_send_raw_locked(ep, FIELD_PREP(RBEP_TYPE, RBEP_SEND) |
+						      FIELD_PREP(SEND_WPTR, wptr));
+	}
+	spin_unlock(&ep->dcp->afk_tx_lock);
+	spin_unlock_irqrestore(&ep->lock, flags);
+	if (ret) {
+		mutex_unlock(&ep->tx_lock);
+		return ret;
+	}
+
+	/* Keep tx_lock held across sleeping doorbells so ring writes stay ordered. */
+	if (afk_send_may_sleep(ep))
+		ret = afk_send_ret(ep, FIELD_PREP(RBEP_TYPE, RBEP_SEND) |
+				       FIELD_PREP(SEND_WPTR, wptr));
+	mutex_unlock(&ep->tx_lock);
+	return ret;
 
 out:
 	spin_unlock_irqrestore(&ep->lock, flags);
+	mutex_unlock(&ep->tx_lock);
 	return ret;
+}
+
+static int afk_send_epic_published(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
+				   enum epic_type etype, enum epic_category ecat, u8 stype,
+				   const void *payload, size_t payload_len,
+				   bool *published)
+{
+	return afk_send_epic_token(ep, channel, tag, etype, ecat, stype,
+				   payload, payload_len, 0, published);
 }
 
 int afk_send_epic(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
@@ -2853,7 +3559,16 @@ int afk_send_epic(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 		  const void *payload, size_t payload_len)
 {
 	return afk_send_epic_token(ep, channel, tag, etype, ecat, stype,
-				   payload, payload_len, 0);
+				   payload, payload_len, 0, NULL);
+}
+
+/* AFKV2: the OPEN of a service whose provider sends it itself (open_later). */
+int afk_service_open(struct apple_epic_service *service)
+{
+	if (!service->ep->wire_v2)
+		return -EOPNOTSUPP;
+	return afk_send_epic(service->ep, service->channel, 0, EPIC_TYPE_NOTIFY,
+			     EPIC_CAT_REPORT, AFKV2_OPEN, NULL, 0);
 }
 
 int afk_send_command(struct apple_epic_service *service, u8 type,
@@ -2862,7 +3577,7 @@ int afk_send_command(struct apple_epic_service *service, u8 type,
 {
 	return afk_send_command_timeout(service, type, payload, payload_len,
 					output, output_len, retcode,
-					MSEC_PER_SEC);
+					afk_service_timeout_ms(service));
 }
 
 static u16 afk_command_tag(struct apple_epic_service *service, u8 slot)
@@ -2875,7 +3590,7 @@ static u16 afk_command_tag(struct apple_epic_service *service, u8 slot)
 	if (!ep->wire_v2)
 		return ((service->cmd_tag++ & 0xff) << 8) | slot;
 
-	/* Send already nests the endpoint lock below the service lock. */
+	/* Endpoint lock nests below the service lock. */
 	spin_lock_irqsave(&ep->lock, flags);
 	tag = afkv2_command_id(ep->command_tags[service->channel]++, slot);
 	spin_unlock_irqrestore(&ep->lock, flags);
@@ -2907,6 +3622,15 @@ int afk_send_command_timeout(struct apple_epic_service *service, u8 type,
 					    output, output_len, retcode, timeout_ms, NULL);
 }
 
+int afk_send_command_len(struct apple_epic_service *service, u8 type,
+			 const void *payload, size_t payload_len, void *output,
+			 size_t output_len, u32 *retcode, size_t *received)
+{
+	return afk_send_command_timeout_len(service, type, payload, payload_len,
+					    output, output_len, retcode,
+					    afk_service_timeout_ms(service), received);
+}
+
 /*
  * @reply_len (legacy EPIC only): return just the bytes the firmware reported
  * in its reply instead of the whole allocated output.
@@ -2923,6 +3647,7 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	void *rxbuf, *txbuf;
 	dma_addr_t rxbuf_dma, txbuf_dma;
 	unsigned long flags;
+	bool published = false;
 	int ret, idx;
 	u16 tag;
 	struct apple_dcp_afkep *ep;
@@ -2939,6 +3664,15 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	if (!service)
 		return -ENODEV;
 	ep = service->ep;
+	spin_lock_irqsave(&ep->lock, flags);
+	ret = afk_tx_admit_locked(ep);
+	if (ret) {
+		spin_unlock_irqrestore(&ep->lock, flags);
+		afk_service_put(service);
+		return ret;
+	}
+	ep->tx_active++;
+	spin_unlock_irqrestore(&ep->lock, flags);
 	if (READ_ONCE(ep->compact)) {
 		u32 request_status = afk_compact_next_status(service);
 		size_t copied = 0;
@@ -2978,11 +3712,36 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 		goto err_put_service;
 	}
 
-	rxbuf = dma_alloc_coherent(ep->dcp->dev, output_len, &rxbuf_dma,
-				   GFP_KERNEL);
-	if (!rxbuf) {
-		ret = -ENOMEM;
-		goto err_put_service;
+	if (dcp_is_ext26(ep->dcp)) {
+		size_t charge = ALIGN(payload_len, SZ_16K) + ALIGN(output_len, SZ_16K);
+
+		spin_lock_irqsave(&ep->lock, flags);
+		ret = READ_ONCE(ep->dcp->crashed) ? -EIO :
+			(ep->ext26_command_count >= 255 ||
+			 charge > SZ_16M - ep->ext26_command_bytes) ? -ENOSPC : 0;
+		if (!ret) {
+			ep->ext26_command_bytes += charge;
+			ep->ext26_command_count++;
+		}
+		spin_unlock_irqrestore(&ep->lock, flags);
+		if (ret)
+			goto err_put_service;
+	}
+
+	/*
+	 * A command without output carries no reply buffer: firmware that
+	 * answers some commands with a status alone asserts when it is given
+	 * one, since it then copies an empty reply.
+	 */
+	rxbuf = NULL;
+	rxbuf_dma = 0;
+	if (output_len) {
+		rxbuf = dma_alloc_coherent(ep->dcp->dev, output_len, &rxbuf_dma,
+					   GFP_KERNEL);
+		if (!rxbuf) {
+			ret = -ENOMEM;
+			goto err_put_service;
+		}
 	}
 	txbuf = dma_alloc_coherent(ep->dcp->dev, payload_len, &txbuf_dma,
 				   GFP_KERNEL);
@@ -3039,25 +3798,47 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	service->cmds[idx].done = false;
 	service->cmds[idx].completion = &completion;
 	init_completion(&completion);
+	spin_unlock_irqrestore(&service->lock, flags);
 
 	if (ep->inline_v2) {
 		ret = afkv2_encode_inline_command(inline_command,
 						  AFKV2_COMMAND_SIZE + payload_len,
 						  tag, payload, payload_len, output_len);
 		if (!ret)
-			ret = afk_send_epic(ep, service->channel, tag, EPIC_TYPE_COMMAND,
-					    EPIC_CAT_COMMAND, type, inline_command,
-					    AFKV2_COMMAND_SIZE + payload_len);
+			ret = afk_send_epic_published(ep, service->channel, tag,
+						      EPIC_TYPE_COMMAND,
+						      EPIC_CAT_COMMAND, type,
+						      inline_command,
+						      AFKV2_COMMAND_SIZE + payload_len,
+						      &published);
 	} else {
-		ret = afk_send_epic(service->ep, service->channel, tag,
-				    EPIC_TYPE_COMMAND, EPIC_CAT_COMMAND, type, &cmd,
-				    sizeof(cmd));
+		ret = afk_send_epic_published(service->ep, service->channel, tag,
+					      EPIC_TYPE_COMMAND, EPIC_CAT_COMMAND,
+					      type, &cmd, sizeof(cmd),
+					      &published);
 	}
 	kfree(inline_command);
 	inline_command = NULL;
-	spin_unlock_irqrestore(&service->lock, flags);
-	if (ret)
-		goto err_free_cmd;
+	if (ret) {
+		if (!published)
+			goto err_free_cmd;
+		spin_lock_irqsave(&service->lock, flags);
+		if (service->cmds[idx].done) {
+			spin_unlock_irqrestore(&service->lock, flags);
+			goto err_free_cmd;
+		}
+		/*
+		 * The TX entry is already published and a later doorbell or poll
+		 * can expose it, so keep the slot and DMA buffers owned until
+		 * a late reply frees them or the session is quarantined.
+		 */
+		service->cmds[idx].completion = NULL;
+		service->cmds[idx].free_on_ack = !dcp_is_ext26(ep->dcp);
+		if (dcp_is_ext26(ep->dcp))
+			WRITE_ONCE(ep->dcp->crashed, true);
+		spin_unlock_irqrestore(&service->lock, flags);
+		goto err_put_service;
+	}
 
 	ret = wait_for_completion_timeout(&completion,
 					  msecs_to_jiffies(timeout_ms));
@@ -3071,7 +3852,9 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 		 */
 		if (!service->cmds[idx].done) {
 			service->cmds[idx].completion = NULL;
-			service->cmds[idx].free_on_ack = true;
+			service->cmds[idx].free_on_ack = !dcp_is_ext26(ep->dcp);
+			if (dcp_is_ext26(ep->dcp))
+				WRITE_ONCE(ep->dcp->crashed, true);
 			spin_unlock_irqrestore(&service->lock, flags);
 			dev_warn(ep->dcp->dev,
 				 "AFK[ep:%02x]: %s (chan:%u) command type 0x%x tag 0x%04x timed out after %u ms\n",
@@ -3092,8 +3875,8 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 					 apple_rtkit_is_running(ep->dcp->rtk),
 					 apple_rtkit_is_crashed(ep->dcp->rtk));
 			}
-			afk_service_put(service);
-			return -ETIMEDOUT;
+			ret = -ETIMEDOUT;
+			goto err_put_service;
 		}
 		spin_unlock_irqrestore(&service->lock, flags);
 	}
@@ -3135,10 +3918,15 @@ err_unlock:
 	spin_unlock_irqrestore(&service->lock, flags);
 err_free_txbuf:
 	kfree(inline_command);
-	dma_free_coherent(ep->dcp->dev, payload_len, txbuf, txbuf_dma);
+	if (!dcp_is_ext26(ep->dcp))
+		dma_free_coherent(ep->dcp->dev, payload_len, txbuf, txbuf_dma);
 err_free_rxbuf:
-	dma_free_coherent(ep->dcp->dev, output_len, rxbuf, rxbuf_dma);
+	if (rxbuf && !dcp_is_ext26(ep->dcp))
+		dma_free_coherent(ep->dcp->dev, output_len, rxbuf, rxbuf_dma);
 err_put_service:
+	spin_lock_irqsave(&ep->lock, flags);
+	ep->tx_active--;
+	spin_unlock_irqrestore(&ep->lock, flags);
 	afk_service_put(service);
 	return ret;
 }
@@ -3149,7 +3937,7 @@ int afk_service_call(struct apple_epic_service *service, u16 group, u32 command,
 {
 	return afk_service_call_timeout(service, group, command, data, data_len,
 					data_pad, output, output_len,
-					output_pad, MSEC_PER_SEC);
+					output_pad, afk_service_timeout_ms(service));
 }
 
 int afk_service_call_len(struct apple_epic_service *service, u16 group,
@@ -3159,7 +3947,7 @@ int afk_service_call_len(struct apple_epic_service *service, u16 group,
 {
 	return afk_service_call_timeout_len(service, group, command, data, data_len,
 					    data_pad, output, output_len, output_pad,
-					    MSEC_PER_SEC, received);
+					    afk_service_timeout_ms(service), received);
 }
 
 int afk_service_call_timeout(struct apple_epic_service *service, u16 group,
@@ -3192,7 +3980,7 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 	if (!service)
 		return -ENODEV;
 
-	bfr = kzalloc(bfr_len, GFP_KERNEL);
+	bfr = kvzalloc(bfr_len, GFP_KERNEL);
 	if (!bfr)
 		return -ENOMEM;
 
@@ -3262,7 +4050,7 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 	}
 
 out:
-	kfree(bfr);
+	kvfree(bfr);
 	return ret;
 }
 
@@ -3300,7 +4088,7 @@ int afk_service_call_with_reply_len(struct apple_epic_service *service,
 			       &bfr_len) || bfr_len > U32_MAX)
 		return -EOVERFLOW;
 
-	bfr = kzalloc(bfr_len, GFP_KERNEL);
+	bfr = kvzalloc(bfr_len, GFP_KERNEL);
 	if (!bfr)
 		return -ENOMEM;
 
@@ -3345,7 +4133,7 @@ int afk_service_call_with_reply_len(struct apple_epic_service *service,
 	}
 
 out:
-	kfree(bfr);
+	kvfree(bfr);
 	return ret;
 }
 
@@ -3496,3 +4284,241 @@ static void afk_remove_service_debugfs(struct apple_epic_service *srv)
 #if IS_ENABLED(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST)
 #include "afk-parser-test.c"
 #endif
+
+/* Called after RX and the ordered endpoint worker have been joined. */
+bool afk_host_idle(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool idle = true;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	if (ep->rxbfr.ready)
+		idle = READ_ONCE(*ep->rxbfr.rptr) == READ_ONCE(*ep->rxbfr.wptr);
+	if (ep->txbfr.ready)
+		idle &= READ_ONCE(*ep->txbfr.rptr) == READ_ONCE(*ep->txbfr.wptr);
+	spin_unlock_irqrestore(&ep->lock, flags);
+	for (i = 0; i < AFK_MAX_CHANNEL && idle; i++) {
+		struct apple_epic_service *service = &ep->services[i];
+
+		spin_lock_irqsave(&service->lock, flags);
+		idle = bitmap_empty(service->cmd_map, MAX_PENDING_CMDS);
+		spin_unlock_irqrestore(&service->lock, flags);
+	}
+	return idle;
+}
+
+int afk_pause_tx(struct apple_dcp_afkep *ep)
+{
+	struct afk_compact_cmd *cmd;
+	unsigned long flags;
+	bool busy = false;
+	int fail = 0;
+	u32 i;
+
+	if (IS_ERR_OR_NULL(ep))
+		return 0;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	if (ep->stopping) {
+		spin_unlock_irqrestore(&ep->lock, flags);
+		return -ESHUTDOWN;
+	}
+	fail = afk_tx_failed_locked(ep);
+	if (fail) {
+		ep->tx_paused = true;
+		spin_unlock_irqrestore(&ep->lock, flags);
+		return fail;
+	}
+	if (ep->tx_active) {
+		spin_unlock_irqrestore(&ep->lock, flags);
+		return -EBUSY;
+	}
+	ep->tx_paused = true;
+	spin_unlock_irqrestore(&ep->lock, flags);
+
+	if (ep->wq)
+		flush_workqueue(ep->wq);
+	if (ep->tx_wq)
+		flush_workqueue(ep->tx_wq);
+
+	spin_lock_irqsave(&ep->lock, flags);
+	fail = afk_tx_failed_locked(ep);
+	/* Pairs with release decrements in RX and compact reply workers. */
+	if (fail || ep->tx_active || atomic_read_acquire(&ep->sleep_jobs) ||
+	    work_busy(&ep->service_work)) {
+		busy = true;
+	} else {
+		list_for_each_entry(cmd, &ep->compact_cmds, node) {
+			if (!cmd->orphan) {
+				busy = true;
+				break;
+			}
+		}
+	}
+	if (busy && !fail)
+		ep->tx_paused = false;
+	spin_unlock_irqrestore(&ep->lock, flags);
+	if (busy)
+		return fail ?: -EBUSY;
+
+	for (i = 0; i < AFK_MAX_CHANNEL; i++) {
+		struct apple_epic_service *service = &ep->services[i];
+
+		spin_lock_irqsave(&service->lock, flags);
+		busy = !bitmap_empty(service->cmd_map, MAX_PENDING_CMDS);
+		spin_unlock_irqrestore(&service->lock, flags);
+		if (busy) {
+			spin_lock_irqsave(&ep->lock, flags);
+			fail = afk_tx_failed_locked(ep);
+			if (!fail)
+				ep->tx_paused = false;
+			spin_unlock_irqrestore(&ep->lock, flags);
+			return fail ?: -EBUSY;
+		}
+	}
+	return 0;
+}
+
+int afk_pause_recheck(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	bool busy;
+
+	if (IS_ERR_OR_NULL(ep))
+		return 0;
+
+	if (ep->wq)
+		flush_workqueue(ep->wq);
+	if (ep->tx_wq)
+		flush_workqueue(ep->tx_wq);
+
+	spin_lock_irqsave(&ep->lock, flags);
+	/* Pairs with release decrements in RX and compact reply workers. */
+	busy = ep->tx_active || atomic_read_acquire(&ep->sleep_jobs) ||
+	       work_busy(&ep->service_work);
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return busy ? -EBUSY : 0;
+}
+
+void afk_pause_rx(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+
+	if (IS_ERR_OR_NULL(ep))
+		return;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	ep->rx_paused = true;
+	ep->late_rx = false;
+	/* Keep already-admitted ring words; discard only unadmitted deferred words. */
+	ep->rx_count = ep->rx_admitted;
+	if (!ep->rx_admitted)
+		ep->rx_head = 0;
+	spin_unlock_irqrestore(&ep->lock, flags);
+
+	if (ep->wq)
+		flush_workqueue(ep->wq);
+	if (ep->tx_wq)
+		flush_workqueue(ep->tx_wq);
+}
+
+int afk_pause_rx_check(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	bool busy;
+
+	if (IS_ERR_OR_NULL(ep))
+		return 0;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	/* Pairs with release decrements in RX and compact reply workers. */
+	busy = ep->late_rx || ep->rx_count || ep->tx_active ||
+	       atomic_read_acquire(&ep->sleep_jobs) ||
+	       ep->compact_rx.received ||
+	       work_busy(&ep->service_work);
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return busy ? -EBUSY : 0;
+}
+
+void afk_compact_rx_reset(struct apple_dcp_afkep *ep)
+{
+	void *data;
+	unsigned long flags;
+
+	if (IS_ERR_OR_NULL(ep))
+		return;
+
+	if (ep->wq)
+		flush_workqueue(ep->wq);
+
+	spin_lock_irqsave(&ep->lock, flags);
+	data = ep->compact_rx_data;
+	ep->compact_rx_data = NULL;
+	memset(&ep->compact_rx, 0, sizeof(ep->compact_rx));
+	spin_unlock_irqrestore(&ep->lock, flags);
+	kvfree(data);
+}
+
+void afk_resume_rx(struct apple_dcp_afkep *ep, bool replay)
+{
+	unsigned long flags;
+
+	if (IS_ERR_OR_NULL(ep))
+		return;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	ep->rx_paused = false;
+	ep->late_rx = false;
+	if (replay && !ep->stopping && ep->wq) {
+		ep->rx_admitted = ep->rx_count;
+		if (ep->rx_admitted && !ep->rx_work_queued) {
+			ep->rx_work_queued = true;
+			atomic_inc(&ep->sleep_jobs);
+			queue_work(ep->wq, &ep->rx_work);
+		}
+	} else {
+		ep->rx_head = 0;
+		ep->rx_count = 0;
+		ep->rx_admitted = 0;
+	}
+	spin_unlock_irqrestore(&ep->lock, flags);
+}
+
+int afk_resume_tx(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+	int ret;
+
+	if (IS_ERR_OR_NULL(ep))
+		return 0;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	ret = afk_tx_failed_locked(ep);
+	if (!ret)
+		ep->tx_paused = false;
+	spin_unlock_irqrestore(&ep->lock, flags);
+	return ret;
+}
+
+void afk_block_tx(struct apple_dcp_afkep *ep)
+{
+	unsigned long flags;
+
+	if (IS_ERR_OR_NULL(ep))
+		return;
+
+	spin_lock_irqsave(&ep->lock, flags);
+	ep->tx_paused = true;
+	spin_unlock_irqrestore(&ep->lock, flags);
+}
+
+void afk_flush_rx(struct apple_dcp_afkep *ep)
+{
+	if (IS_ERR_OR_NULL(ep))
+		return;
+	if (ep->wq)
+		flush_workqueue(ep->wq);
+	if (ep->tx_wq)
+		flush_workqueue(ep->tx_wq);
+}

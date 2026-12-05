@@ -76,7 +76,10 @@ impl crate::g17::Firmware {
                 .and_then(Option::as_ref)
                 .and_then(|entry| entry.pair.as_ref())
                 .ok_or(EIO)?;
-            if pair.replay_contains(packet) || !pair.contains_packet(packet) {
+            if pair.replay_contains(packet)
+                || !pair.contains_packet(packet)
+                || pair.retired_held(packet)
+            {
                 return Ok(());
             }
             let generation = self.recovery.generation();
@@ -147,9 +150,9 @@ impl crate::g17::Firmware {
             .and_then(|pair| pair.oldest_packet());
         if let Some(packet) = packet {
             // Unclassified work counts as innocent, and a blamed group must never be replayed.
-            // Work an earlier recovery spared is collateral here (classify() blames before its
-            // collateral check) and stays spared, so its failure stays non-sticky; the blame
-            // itself is recorded apart from the class, and refuses any replay of it.
+            // Collateral work stays spared: its failure stays non-sticky, and with ECANCELED
+            // (`recovery::classify`) its client is not told. The blame itself is recorded apart
+            // from the class, and refuses any replay of it.
             packet.completion.note_blamed();
             if !packet.completion.spared() {
                 packet.completion.classify(crate::g17::recovery::Class::Guilty);
@@ -328,14 +331,27 @@ impl crate::g17::Firmware {
         {
             return Ok(());
         }
-        self.with_render(slot, |pair, host| {
-            pair.release_witnessed(host, &mut |event| deferred.push(event))
-        })
-        .map_err(at("release"))?;
+        self.release_drained_render(slot, deferred)
+            .map_err(at("release"))?;
         self.queues
             .render
             .collect_retired(slot)
             .map_err(at("binding collection"))
+    }
+
+    /// Releases the drained pair in `slot` on a fresh drain witness
+    /// ([`crate::g17::queue::render::Pair::release_witnessed`]), and with it the quarantine of
+    /// its admission slot ([`crate::g17::queue::admission::Pool::pair_drained`]). The witness,
+    /// not a lease of the pair's commands, ends that quarantine: a group that retired on its
+    /// pass record gave its lease back with its result, so no lease may be left to end it.
+    fn release_drained_render(&mut self, slot: usize, deferred: &mut DeferredBatch) -> Result {
+        let released = self.with_render(slot, |pair, host| {
+            pair.release_witnessed(host, &mut |event| deferred.push(event))
+        })?;
+        if released {
+            self.queues.admission.pair_drained(slot);
+        }
+        Ok(())
     }
 }
 
