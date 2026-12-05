@@ -1851,18 +1851,6 @@ static inline bool dcp_fw_panel_decodes_pq(struct apple_dcp *dcp)
 		 dcp->hw.no_fw27_panel_pq);
 }
 
-/*
- * Firmware 27 and the H17G profile blend the fourth byte of BGRA/RGBA
- * surfaces as straight alpha and skip the H17P opaque-X property
- * (iomfb_enqueue_opaque_x()). Withhold X-formats on their primary planes
- * so compositors select alpha-bearing formats and write the fourth byte.
- */
-static inline bool dcp_xrgb_is_alpha(const struct apple_dcp *dcp)
-{
-	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
-	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
-}
-
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->main_display &&
