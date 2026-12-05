@@ -34,6 +34,9 @@ struct Unit {
     generation: u8,
     pipe: u8,
     publication: u64,
+    /// A later publication retired ([`Lifetime::displaced_by_scan`]), kept by `retire()` and
+    /// `quarantine()` so that claiming among many owners need not compare them all pairwise.
+    displaced: bool,
 }
 
 /// Accounting of physical owners, including permanently retained abort storage.
@@ -63,6 +66,7 @@ impl<const N: usize> Lifetime<N> {
             generation: 0,
             pipe: 0,
             publication: 0,
+            displaced: false,
         };
         Self {
             units: [unit; N],
@@ -107,17 +111,21 @@ impl<const N: usize> Lifetime<N> {
         };
         match u.state {
             State::Fresh => true,
-            // A later publication on the same hardware pipe retired: it started only after this
-            // owner finished on that pipe, and its load displaced this owner from the slot.
-            // A later publication retired: with `ordered` pipes on any pipe, else on this one.
-            State::Retired => self.units.iter().enumerate().any(|(b, other)| {
-                b != k
-                    && other.state == State::Retired
-                    && (self.ordered || other.pipe == u.pipe)
-                    && other.publication > u.publication
-            }),
+            State::Retired => u.displaced,
             _ => false,
         }
+    }
+    /// Whether a later publication than retired owner `k`'s retired: with `ordered` pipes on any
+    /// pipe, else on `k`'s own, where it started only after `k` finished and its load displaced
+    /// `k` from the slot. The newest retired owner of a pipe is never claimed, so it stays
+    /// [`State::Retired`] and keeps proving this for the others.
+    fn displaced_by_scan(&self, k: usize) -> bool {
+        let u = self.units[k];
+        self.units.iter().any(|other| {
+            other.state == State::Retired
+                && (self.ordered || other.pipe == u.pipe)
+                && other.publication > u.publication
+        })
     }
     /// No amount of firmware progress can make a unit claimable. The caller must fail
     /// pending work rather than wait forever after abort/quarantine or sequence exhaustion.
@@ -133,7 +141,7 @@ impl<const N: usize> Lifetime<N> {
                 .any(|u| matches!(u.state, State::Preparing | State::Published))
     }
     /// [`Self::exhausted`] restricted to owners selected by `mask` (bit `k` -> owner `k`).
-    pub(crate) fn exhausted_in_mask(&self, mask: u32) -> bool {
+    pub(crate) fn exhausted_in_mask(&self, mask: u64) -> bool {
         let mut rem = mask;
         while rem != 0 {
             let k = rem.trailing_zeros() as usize;
@@ -147,12 +155,12 @@ impl<const N: usize> Lifetime<N> {
             .iter()
             .any(|u| matches!(u.state, State::Preparing | State::Published))
     }
-    /// Bitmask of permanently quarantined owners in `0..N.min(32)`.
-    pub(crate) fn quarantined_mask(&self) -> u32 {
-        let mut mask = 0u32;
-        for k in 0..N.min(32) {
+    /// Bitmask of permanently quarantined owners in `0..N.min(64)`.
+    pub(crate) fn quarantined_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for k in 0..N.min(64) {
             if self.units[k].state == State::Quarantined {
-                mask |= 1u32 << k;
+                mask |= 1u64 << k;
             }
         }
         mask
@@ -209,6 +217,7 @@ impl<const N: usize> Lifetime<N> {
         self.sequence += 1;
         self.units[k].pipe = pipe;
         self.units[k].publication = self.sequence;
+        self.units[k].displaced = false;
         self.units[k].state = State::Published;
         true
     }
@@ -228,17 +237,75 @@ impl<const N: usize> Lifetime<N> {
             return false;
         }
         self.units[k].state = State::Retired;
+        self.units[k].displaced = self.displaced_by_scan(k);
+        let ordered = self.ordered;
+        for other in self.units.iter_mut() {
+            if (ordered || other.pipe == pipe) && other.publication < publication {
+                other.displaced = true;
+            }
+        }
         true
     }
     /// A firmware-aborted owner is retained forever and cannot grant a displacement lease.
     pub(crate) fn quarantine(&mut self, k: usize) {
+        let retired = self.units[k].state == State::Retired;
         self.units[k].state = State::Quarantined;
+        if retired {
+            // It may have been the only proof of an earlier owner's displacement.
+            for b in 0..N {
+                self.units[b].displaced = self.displaced_by_scan(b);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kept_displacement_matches_the_pairwise_scan() {
+        // Every transition of a small ledger, drawn by a fixed linear congruential sequence.
+        fn run<const N: usize>(mut l: Lifetime<N>, pipes: u64) {
+            let mut seed = 1u64;
+            let mut next = |n: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let mut reused = 0;
+            for _ in 0..4000 {
+                let k = next(N as u64) as usize;
+                match next(16) {
+                    0..=4 => reused += u32::from(l.claim(k)),
+                    5 => l.cancel(k),
+                    6..=9 => {
+                        l.publish_on(k, next(pipes) as u8);
+                    }
+                    10..=14 => {
+                        l.retire(k);
+                    }
+                    // Rare: a quarantined owner never comes back.
+                    _ if next(200) == 0 && l.counts().quarantined as usize + 3 < N => {
+                        l.quarantine(k)
+                    }
+                    _ => {}
+                }
+                for b in 0..N {
+                    let scan = match l.units[b].state {
+                        State::Fresh => true,
+                        State::Retired => l.displaced_by_scan(b),
+                        _ => false,
+                    };
+                    assert_eq!(l.available(b), scan);
+                }
+            }
+            assert!(reused > 100);
+        }
+        run(Lifetime::<12>::new(true), 3);
+        run(Lifetime::<12>::new(true).ordered(), 3);
+        run(Lifetime::<12>::new(false), 2);
+    }
     #[test]
     fn ordered_pipes_displace_by_publication_on_any_pipe() {
         // Owner 0 on pipe 0, then owner 1 on pipe 1; pipe 1 retires first.

@@ -37,6 +37,8 @@ pub(in crate::g17::runtime) struct Loan {
     fragment_compute:
         [crate::g17::fw::kick::KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
     fragment_compute_count: usize,
+    /// `Registry::sibling_render_in_flight` when the pair was lent.
+    sibling_in_flight: bool,
 }
 
 enum DirectTarget {
@@ -51,7 +53,6 @@ struct DirectHost<'a> {
     port: &'a Port,
     render: Option<MutexGuard<'a, ()>>,
     m5_outer: Option<MutexGuard<'a, Option<(u32, u64, u64)>>>,
-    m5_claim: Option<&'a mut crate::g17::initdata::OuterClaim>,
     target: DirectTarget,
     generation: u64,
     activation: Option<(u16, u64)>,
@@ -166,9 +167,8 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
                 }
                 let render = self.render.as_ref().ok_or(EIO)?;
                 let m5_outer = self.m5_outer.as_ref().ok_or(EIO)?;
-                let claim = self.m5_claim.as_deref_mut().ok_or(EIO)?;
                 self.port
-                    .expose_m5_render_pair(render, m5_outer, room, claim, next)
+                    .expose_m5_render_pair(render, m5_outer, room, next)
             }
         }
     }
@@ -225,6 +225,14 @@ impl crate::g17::Firmware {
         // under either `wait_through[0]` or `tiling_wait_through[0]`) must fall back
         // to the device-mutex path.
         if self.queues.has_other_pair_dependencies(slot, owner, packet)? {
+            return Ok(None);
+        }
+        if self.queues.render.owner_parked_other_through(
+            owner,
+            usize::from(slot),
+            packet.order.wait_through[0],
+            packet.order.tiling_wait_through[0],
+        ) {
             return Ok(None);
         }
         let Ok(entry) = self.queues.render.entry_mut(slot) else {
@@ -366,6 +374,7 @@ impl crate::g17::Firmware {
             compute_count,
             fragment_compute,
             fragment_compute_count,
+            sibling_in_flight: self.queues.sibling_render_in_flight(slot, owner),
         }))
     }
 
@@ -469,9 +478,6 @@ impl Backend {
         };
         let mut activation = None;
         let mut recovery_started = false;
-        // Declared outside the publication closure so any unspent M5 outer claim drops
-        // after `m5_outer` and `render` are released (dropping an unspent claim can wake fences).
-        let mut m5_claim = None;
         let result = (|| {
             let pair = loan.pair.as_mut().ok_or(EIO)?;
             let alloc = Allocator {
@@ -490,8 +496,7 @@ impl Backend {
             }
             let m5_outer = m5.then(|| port.m5_outer_lock());
             let target = if let Some(guard) = m5_outer.as_ref() {
-                let (room, claim) = port.reserve_m5_render_locked(guard, priority)?;
-                m5_claim = Some(claim);
+                let room = port.observe_m5_render_locked(guard, priority)?;
                 DirectTarget::M5(room)
             } else {
                 DirectTarget::Legacy(port.observe_render_room(&render, priority)?.ok_or(EBUSY)?)
@@ -503,10 +508,12 @@ impl Backend {
             dependencies.fragment_compute[..loan.fragment_compute_count]
                 .copy_from_slice(&loan.fragment_compute[..loan.fragment_compute_count]);
             dependencies.fragment_compute_count = loan.fragment_compute_count;
+            dependencies.sibling_in_flight = loan.sibling_in_flight;
             if let Some(footprint) = packet.footprint.as_ref() {
                 dependencies.hazard_count = self.admission.publication_barriers(
                     self.owner,
                     slot,
+                    packet.order.sequence,
                     footprint,
                     packet.order.wait_through[0],
                     &mut dependencies.hazards,
@@ -516,7 +523,6 @@ impl Backend {
                 port,
                 render: Some(render),
                 m5_outer,
-                m5_claim: m5_claim.as_mut(),
                 target,
                 generation,
                 activation: None,
@@ -544,7 +550,6 @@ impl Backend {
             }
             Ok(())
         })();
-        drop(m5_claim);
         // The collector of the observation the return may owe, taken without waiting.
         let mut collector = None;
         let returned = {

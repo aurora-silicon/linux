@@ -230,6 +230,17 @@ impl Queue {
                 && now.saturating_sub(exit.announced.unwrap_or(exit.published)) < POLL_NS
         })
     }
+    /// The firmware acknowledged ContextKill `cookie`. If it is the kill of the context this
+    /// queue's record names, bound or retained after its owner exited, that kill is finished
+    /// (`Context::kill_unfinished`): every kill's acknowledgement passes every compute queue.
+    pub(crate) fn acknowledge_context_kill(&self, cookie: u64) {
+        if let Some(context) = self.context() {
+            context.acknowledge_kill(cookie);
+        }
+        if let Some(pages) = &self.retained_owner {
+            pages.acknowledge_kill(cookie);
+        }
+    }
     /// Event consumption and record_exit are serialized by the device mutex.
     /// A kill pins this exact queue transaction through its final witness;
     /// duplicate, unknown and terminal cookies cannot acknowledge another owner.

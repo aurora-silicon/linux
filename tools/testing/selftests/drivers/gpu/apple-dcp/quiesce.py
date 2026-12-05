@@ -83,6 +83,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *m,struct typec_mux_state 
 { (void)m;(void)s;assert(!"unexpected T8142 route admission");return -EINVAL; }
 static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->external; }
 static int dcp_dptx_disconnect_oob(void *dev,u32 index) { (void)dev;assert(index==0);event('Q');stops++;if(power_error){display.external_error=power_error;return power_error;}display.external_cable=false;display.external_stopped=true;display.dptxport[0].connected=false;display.typec_cable_connected=false;connector.connected=false;return 0; }
+static int __attribute__((unused)) dcp_dptx_unplug_oob(void *dev,u32 index) { return dcp_dptx_disconnect_oob(dev,index); }
 static struct drm_device *dcp_typec_drm(void) { return NULL; }
 static void dcp_typec_plan(struct drm_device *d,struct apple_dcp_typec_port *p,unsigned n) { (void)d;(void)p;(void)n; }
 static bool dcp_typec_tunnel_held(struct apple_dcp *d) { (void)d;return false; }
@@ -160,7 +161,7 @@ struct apple_atcphy {
  void *dev; int lock;
  const struct atcphy_hw *hw;
  struct { void *usb2phy, *pipehandler; } regs;
- bool fixed_usb2,cio_only,host_active,mode_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
+ bool fixed_usb2,cio_only,host_active,dwc3_running,mode_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
  bool usb2_device;
  bool usb3_port_off,park_owed,dp_only,pd_was_off;
  bool t8103_dummy_pending,t8103_usb3_retry,t8103_usb3_workaround;
