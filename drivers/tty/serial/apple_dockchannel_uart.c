@@ -6,9 +6,11 @@
  * Based on the DockChannel UART driver by Yureka Lilian <yureka@cyberchaos.dev>.
  */
 
+#include <linux/bitmap.h>
 #include <linux/console.h>
 #include <linux/io.h>
 #include <linux/circ_buf.h>
+#include <linux/mutex.h>
 #include <linux/serial_core.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
@@ -24,6 +26,8 @@
 #endif
 
 #define FIFO_SIZE         0x800
+/* Cap a single RX drain call so a stuck DATA_RX_COUNT cannot wedge hardirq. */
+#define RX_DRAIN_MAX      (2 * FIFO_SIZE)
 
 #define IRQ_MASK          0x0
 #define IRQ_FLAG          0x4
@@ -79,6 +83,7 @@ struct dcuart_port {
 	bool drain_active;
 	bool rx_stopped;
 	bool shutting_down;
+	bool irq_enabled;
 	unsigned int drain_ms;
 	unsigned int drain_kick_gen;
 	/* DOCKCHANNEL_NEVER_WAIT: TX never waits for room (J775D only). */
@@ -91,6 +96,10 @@ struct dcuart_port {
 
 static struct uart_driver dcuart_drv;
 static struct dcuart_port *dcuart_ports[MAX_PORTS];
+static DECLARE_BITMAP(dcuart_port_slots, MAX_PORTS);
+static DEFINE_MUTEX(dcuart_ports_lock);
+/* Serializes read-modify-write of IRQ_MASK shared across all block channels. */
+static DEFINE_RAW_SPINLOCK(dcuart_irq_mask_lock);
 
 static inline struct dcuart_port *port_to_dc(struct uart_port *port)
 {
@@ -128,7 +137,11 @@ static void dcuart_tx_put(struct dcuart_port *dcuart, u8 ch)
 static void dcuart_irq_update(struct dcuart_port *dcuart,
 			      u32 bits, bool enable)
 {
-	u32 mask = readl_relaxed(dcuart->irq_base + IRQ_MASK);
+	unsigned long flags;
+	u32 mask;
+
+	raw_spin_lock_irqsave(&dcuart_irq_mask_lock, flags);
+	mask = readl_relaxed(dcuart->irq_base + IRQ_MASK);
 
 	/* Leave the bits of the other channels alone. */
 	if (enable)
@@ -136,6 +149,7 @@ static void dcuart_irq_update(struct dcuart_port *dcuart,
 	else
 		mask &= ~bits;
 	writel_relaxed(mask, dcuart->irq_base + IRQ_MASK);
+	raw_spin_unlock_irqrestore(&dcuart_irq_mask_lock, flags);
 }
 
 static void dcuart_irq_enable(struct dcuart_port *dcuart, u32 bits)
@@ -224,15 +238,17 @@ static struct uart_driver dcuart_drv = {
 	.dev_name       = "ttyDC",
 };
 
-/* Move every byte in the RX FIFO to the TTY. Called with dcuart->lock held. */
+/* Move pending bytes in the RX FIFO to the TTY. Called with dcuart->lock held. */
 static bool dcuart_drain_rx(struct dcuart_port *dcuart)
 {
+	unsigned int budget = RX_DRAIN_MAX;
 	bool got = false;
-	int left;
+	u32 left;
 
-	while ((left = dcuart_rx_readl(dcuart, DATA_RX_COUNT))) {
-		left = min_t(size_t, left, FIFO_SIZE);
-		while (left) {
+	while (budget && (left = dcuart_rx_readl(dcuart, DATA_RX_COUNT))) {
+		left = min3(left, (u32)FIFO_SIZE, budget);
+		budget -= left;
+		while (left--) {
 			/*
 			 * The byte FIFO register returns the byte in bits [15:8] on
 			 * these instances.
@@ -242,7 +258,6 @@ static bool dcuart_drain_rx(struct dcuart_port *dcuart)
 			c = dcuart_rx_readl(dcuart, DATA_RX8) >> 8;
 			uart_insert_char(&dcuart->port, 0, 0, c, TTY_NORMAL);
 			dcuart->port.icount.rx++;
-			left--;
 		}
 		got = true;
 	}
@@ -254,23 +269,21 @@ static irqreturn_t dcuart_interrupt(int irq, void *data)
 {
 	struct dcuart_port *dcuart = data;
 	u32 pending = readl_relaxed(dcuart->irq_base + IRQ_FLAG);
-	u32 handled = 0;
+	bool push = false;
 
-	pending &= dcuart->irq_tx | dcuart->irq_rx;
+	pending &= dcuart->irq_rx;
 	if (!pending)
 		return IRQ_NONE;
 
 	spin_lock(&dcuart->lock);
-
-	if (pending & dcuart->irq_rx) {
-		dcuart_drain_rx(dcuart);
-		handled |= dcuart->irq_rx;
+	if (!dcuart->shutting_down && !dcuart->rx_stopped) {
+		push = dcuart_drain_rx(dcuart);
+		writel_relaxed(dcuart->irq_rx, dcuart->irq_base + IRQ_FLAG);
 	}
-
-	if (handled & dcuart->irq_rx)
-		tty_flip_buffer_push(&dcuart->port.state->port);
-	writel_relaxed(handled, dcuart->irq_base + IRQ_FLAG);
 	spin_unlock(&dcuart->lock);
+
+	if (push)
+		tty_flip_buffer_push(&dcuart->port.state->port);
 
 	return IRQ_HANDLED;
 }
@@ -509,6 +522,7 @@ static int dcuart_startup(struct uart_port *port)
 {
 	struct dcuart_port *dcuart = port_to_dc(port);
 	unsigned long flags;
+	bool enable_line = false;
 
 	/*
 	 * A close waits for the xmit buffer to empty, which on an unread
@@ -525,33 +539,47 @@ static int dcuart_startup(struct uart_port *port)
 	dcuart_irq_disable(dcuart, dcuart->irq_tx | dcuart->irq_rx);
 	writel_relaxed(1, dcuart->config_base + CONFIG_RX_THRESH);
 	writel_relaxed(FIFO_SIZE, dcuart->config_base + CONFIG_TX_THRESH);
-	if (!dcuart->sw_drain)
+	if (!dcuart->sw_drain) {
 		dcuart_irq_enable(dcuart, dcuart->irq_rx);
-	else
+		if (!dcuart->irq_enabled) {
+			dcuart->irq_enabled = true;
+			enable_line = true;
+		}
+	} else {
 		dcuart_arm_drain_timer_locked(dcuart, SW_DRAIN_MS);
+	}
 	spin_unlock_irqrestore(&dcuart->lock, flags);
 
-	if (!dcuart->sw_drain)
+	if (enable_line)
 		enable_irq(port->irq);
 	return 0;
 }
 
-static void dcuart_shutdown(struct uart_port *port)
+static void dcuart_stop_port(struct dcuart_port *dcuart)
 {
-	struct dcuart_port *dcuart = port_to_dc(port);
 	unsigned long flags;
+	bool disable_line = false;
 
 	spin_lock_irqsave(&dcuart->lock, flags);
 	dcuart->shutting_down = true;
 	dcuart->drain_active = false;
 	dcuart_irq_disable(dcuart, dcuart->irq_tx | dcuart->irq_rx);
+	if (dcuart->irq_enabled) {
+		dcuart->irq_enabled = false;
+		disable_line = true;
+	}
 	spin_unlock_irqrestore(&dcuart->lock, flags);
 
 	/* With never_wait the timer also sends TX in IRQ mode. */
 	if (dcuart->sw_drain || dcuart->never_wait)
 		timer_delete_sync(&dcuart->drain_timer);
-	if (!dcuart->sw_drain)
-		disable_irq(port->irq);
+	if (disable_line)
+		disable_irq(dcuart->port.irq);
+}
+
+static void dcuart_shutdown(struct uart_port *port)
+{
+	dcuart_stop_port(port_to_dc(port));
 }
 
 static void dcuart_set_mctrl(struct uart_port *port, unsigned int mctrl)
@@ -613,17 +641,11 @@ MODULE_DEVICE_TABLE(of, dcuart_id_table);
 
 static int dcuart_probe(struct platform_device *pdev)
 {
-	int ret, index;
+	int ret;
+	unsigned int index;
 	struct dcuart_port *dcuart;
 	struct resource *data_res;
 	u32 channel = 0;
-
-	for (index = 0; index < MAX_PORTS; index += 1) {
-		if (!dcuart_ports[index])
-			break;
-	}
-	if (index == MAX_PORTS)
-		return dev_err_probe(&pdev->dev, -ENOSPC, "maximum number of ports reached");
 
 	dcuart = devm_kzalloc(&pdev->dev, sizeof(*dcuart), GFP_KERNEL);
 	if (!dcuart)
@@ -631,7 +653,6 @@ static int dcuart_probe(struct platform_device *pdev)
 
 	dcuart->port.ops = &dcuart_ops;
 	dcuart->port.dev = &pdev->dev;
-	dcuart->port.line = index;
 	dcuart->port.fifosize = FIFO_SIZE;
 	dcuart->port.iotype = UPIO_MEM32;
 	dcuart->port.flags = UPF_BOOT_AUTOCONF;
@@ -678,34 +699,48 @@ static int dcuart_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, ret, "failed to request IRQ\n");
 	}
 
+	mutex_lock(&dcuart_ports_lock);
+	index = find_first_zero_bit(dcuart_port_slots, MAX_PORTS);
+	if (index >= MAX_PORTS) {
+		mutex_unlock(&dcuart_ports_lock);
+		return dev_err_probe(&pdev->dev, -ENOSPC, "maximum number of ports reached");
+	}
+	set_bit(index, dcuart_port_slots);
+	dcuart->port.line = index;
 	dcuart_ports[index] = dcuart;
+	mutex_unlock(&dcuart_ports_lock);
+
+	platform_set_drvdata(pdev, dcuart);
 	ret = uart_add_one_port(&dcuart_drv, &dcuart->port);
 	if (ret)
 		goto cleanup;
 
-	platform_set_drvdata(pdev, dcuart);
-
 	return 0;
 cleanup:
+	mutex_lock(&dcuart_ports_lock);
 	dcuart_ports[index] = NULL;
+	clear_bit(index, dcuart_port_slots);
+	mutex_unlock(&dcuart_ports_lock);
 	return ret;
 }
 
 static void dcuart_remove(struct platform_device *pdev)
 {
 	struct dcuart_port *dcuart = platform_get_drvdata(pdev);
-	unsigned long flags;
 
 	uart_remove_one_port(&dcuart_drv, &dcuart->port);
 
-	/* A console port skips shutdown on hangup; ensure the timer stops. */
-	spin_lock_irqsave(&dcuart->lock, flags);
-	dcuart->shutting_down = true;
-	dcuart->drain_active = false;
-	spin_unlock_irqrestore(&dcuart->lock, flags);
+	/*
+	 * A console port skips shutdown on hangup; ensure both the drain timer
+	 * and hardware/CPU interrupts are stopped before devres tears down.
+	 */
+	dcuart_stop_port(dcuart);
 	timer_delete_sync(&dcuart->drain_timer);
 
+	mutex_lock(&dcuart_ports_lock);
 	dcuart_ports[dcuart->port.line] = NULL;
+	clear_bit(dcuart->port.line, dcuart_port_slots);
+	mutex_unlock(&dcuart_ports_lock);
 }
 
 static int dcuart_suspend(struct device *dev)
