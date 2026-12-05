@@ -130,6 +130,32 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
             }
         }
     }
+    fn advance_host_only_pair(
+        &mut self,
+        priority: u8,
+        fragment: &crate::g17::fw::channels::WorkSlot,
+        tiling: &crate::g17::fw::channels::WorkSlot,
+        previous_published: u64,
+        commit: impl FnOnce() -> Result,
+    ) -> Result<Option<[u32; 2]>> {
+        let DirectTarget::M5(room) = &self.target else {
+            return Err(EINVAL);
+        };
+        if priority != room.priority() {
+            return Err(EINVAL);
+        }
+        let render = self.render.as_ref().ok_or(EIO)?;
+        let m5_outer = self.m5_outer.as_ref().ok_or(EIO)?;
+        self.port.advance_m5_render_pair(
+            render,
+            m5_outer,
+            room,
+            fragment,
+            tiling,
+            previous_published,
+            commit,
+        )
+    }
     fn publish_configuration_pair(
         &mut self,
         _priority: u8,
@@ -188,6 +214,18 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
         // publication lock before mailbox I/O as well.
         self.render = None;
         self.port.notify(super::render_doorbell_message(m5, priority))
+    }
+    fn finish_host_only_pair(&mut self) -> Result {
+        let DirectTarget::M5(_) = &self.target else {
+            return Err(EINVAL);
+        };
+        let geometry = self.m5_outer.as_mut().ok_or(EIO)?;
+        if let Err(error) = self.port.note_m5_submission_history_locked(geometry, 2) {
+            pr_warn!("asahi: M5 submission history skipped: {:?}\n", error);
+        }
+        self.m5_outer = None;
+        self.render = None;
+        Ok(())
     }
     fn note_submission(&mut self) -> Result {
         // Counted, with full effort witnessed, before the pair was lent.
