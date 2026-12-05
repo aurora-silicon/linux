@@ -4754,7 +4754,8 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 		if (ret)
 			return ret;
 	}
-	if (atcphy->hw->has_t8140_dp && atcphy->mode_dirty) {
+	if (atcphy->hw->has_t8140_dp &&
+	    (atcphy->mode_dirty || atcphy->dp_idle_pmas)) {
 		ret = j700_dp_idle_pending(atcphy);
 		if (ret)
 			return ret;
@@ -5016,6 +5017,7 @@ static void atcphy_forget_common_state(struct apple_atcphy *atcphy)
 static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 {
 	enum atcphy_mode mode = atcphy->mode;
+	bool was_dirty = atcphy->mode_dirty;
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
@@ -5102,6 +5104,8 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 		 */
 		atcphy->usb_off_pending = false;
 		atcphy->usb_off_drained = false;
+		if (atcphy->typec_mode == APPLE_ATCPHY_MODE_OFF)
+			was_dirty = false;
 		mode = APPLE_ATCPHY_MODE_OFF;
 	}
 
@@ -5114,6 +5118,9 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 			atcphy->mode = mode;
 			return ret;
 		}
+	} else if (was_dirty || (atcphy->hw->has_t8140_dp &&
+		   (atcphy->dp_owned_pmas || atcphy->dp_idle_pmas))) {
+		atcphy->mode_dirty = true;
 	} else {
 		atcphy->mode_dirty = false;
 	}
@@ -5475,7 +5482,8 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
 		if (atcphy->usb2_device ||
-		    (atcphy->hw->no_ss_device && atcphy->mode == APPLE_ATCPHY_MODE_USB2 &&
+		    (atcphy->hw->no_ss_device &&
+		     (atcphy->mode == APPLE_ATCPHY_MODE_USB2 || atcphy->mode_dirty) &&
 		     atcphy_usb2_device_mode(atcphy->typec_mode) != atcphy->typec_mode)) {
 			bool was_usb2_device = atcphy->usb2_device;
 			enum atcphy_mode target = atcphy->typec_mode;
@@ -5486,7 +5494,7 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 			 * host_active blocks T8132 lane reconfiguration.
 			 */
 			atcphy->usb2_device = false;
-			if (atcphy->mode == APPLE_ATCPHY_MODE_USB2 &&
+			if ((atcphy->mode == APPLE_ATCPHY_MODE_USB2 || atcphy->mode_dirty) &&
 			    atcphy_usb2_device_mode(target) != target) {
 				ret = atcphy_mux_switch(atcphy, target);
 				if (ret) {
