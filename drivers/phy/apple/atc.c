@@ -3075,6 +3075,9 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 	/* A failed transition may have asserted the PHY resets already. */
 	if (atcphy->mode_dirty || atcphy->pipe_pending)
 		return -EBUSY;
+	if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP)
+		return -EBUSY;
 	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 	cfg = &dp_lr_config[lr];
 
@@ -4957,7 +4960,13 @@ static void atcphy_forget_common_state(struct apple_atcphy *atcphy)
 	atcphy->dp_t8122.pll = false;
 	atcphy->dp_t8122.pairs = 0;
 	atcphy->dp_t8122.rate = 0;
+	atcphy->dp_link_rate = -1;
 	atcphy->tunnel_clock_on = false;
+	atcphy->tunnel_attempted = false;
+	atcphy->tunnel_saved = false;
+	memset(atcphy->tunnel_saved_regs, 0, sizeof(atcphy->tunnel_saved_regs));
+	atcphy->tunnel_dpin_rate[0] = 0;
+	atcphy->tunnel_dpin_rate[1] = 0;
 	atcphy->tunnel_rate = 0;
 	atcphy->tunnel_users = 0;
 	if (atcphy->hw->has_t8140_dp) {
@@ -7202,13 +7211,21 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 	int ret;
 
 	scoped_guard(mutex, &atcphy->lock) {
+		enum atcphy_mode eff_mode = atcphy->usb2_device ?
+			atcphy_usb2_device_mode(target_mode) : target_mode;
+
 		if (atcphy->cio_sleep.prepared)
 			return atcphy_mux_is_noop(atcphy, target_mode) ? 0 : -EBUSY;
-		if (target_mode == APPLE_ATCPHY_MODE_OFF && !atcphy->t8132_common_owned &&
-		    atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off)) {
+		if (eff_mode != atcphy->mode && !atcphy->t8132_common_owned &&
+		    atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off) &&
+		    !atcphy_mux_check(atcphy, eff_mode)) {
 			enum atcphy_mode prev_mode = atcphy->mode;
 
-			/* Reaching SAFE/OFF must not fail replaying a mode being left behind. */
+			/*
+			 * Do not fail replaying a mode that this valid update is
+			 * about to leave behind; restore to the baseline OFF state
+			 * so the switch below applies @target_mode directly.
+			 */
 			atcphy->mode = APPLE_ATCPHY_MODE_OFF;
 			ret = atcphy_restore_after_pd_off(atcphy);
 			if (ret) {
@@ -7233,8 +7250,7 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 			return 0;
 		}
 		/* Turn down a mode the PHY cannot run before USB3 goes down for it. */
-		ret = atcphy_mux_check(atcphy, atcphy->usb2_device ?
-				       atcphy_usb2_device_mode(target_mode) : target_mode);
+		ret = atcphy_mux_check(atcphy, eff_mode);
 		if (ret)
 			return ret;
 		in_mode = atcphy_mux_in_mode(atcphy, target_mode);
