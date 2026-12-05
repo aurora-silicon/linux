@@ -3,6 +3,8 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 
+#include <drm/drm_kunit_helpers.h>
+
 static void dcp_firmware_13_5_compat(struct kunit *test)
 {
 	static const char primary[] = "apple,t8112-dcp\0apple,dcp";
