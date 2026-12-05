@@ -12,8 +12,9 @@ unsafe extern "C" {
     fn asahi_g17_signals_new(syncs: *const SignalSpec, count: usize, anchor: usize,
         error: *mut i32) -> *mut core::ffi::c_void;
     fn asahi_g17_signals_free(bundle: *mut core::ffi::c_void);
-    fn asahi_g17_signals_publish(bundle: *mut core::ffi::c_void,
+    fn asahi_g17_signals_prepare(bundle: *mut core::ffi::c_void,
         current: *mut bindings::dma_fence, compute_only: bool) -> i32;
+    fn asahi_g17_signals_commit(bundle: *mut core::ffi::c_void);
     fn asahi_g17_signals_fail(bundle: *mut core::ffi::c_void,
         failure: *mut bindings::dma_fence);
 }
@@ -74,11 +75,27 @@ impl SignalBundle {
         Ok(Self(raw))
     }
 
-    pub(crate) fn publish(&mut self, current: &Fence, compute_only: bool) -> Result {
+    /// Allocates what publishing `current` needs, storing nothing in an output yet.
+    pub(crate) fn prepare(&mut self, current: &Fence, compute_only: bool) -> Result {
         // SAFETY: The bundle and current fence are owned for this call; C takes
-        // its own references on publication and reports failure before any store.
-        let error = unsafe { asahi_g17_signals_publish(self.0, current.raw(), compute_only) };
+        // its own references and reports failure before any store.
+        let error = unsafe { asahi_g17_signals_prepare(self.0, current.raw(), compute_only) };
         if error == 0 { Ok(()) } else { Err(Error::from_errno(error)) }
+    }
+
+    /// [`Self::prepare`] and [`Self::commit`] at once: fails before any store. G16 publishes
+    /// this way; G17 commits only once its commands are queued.
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    pub(crate) fn publish(&mut self, current: &Fence, compute_only: bool) -> Result {
+        self.prepare(current, compute_only)?;
+        self.commit();
+        Ok(())
+    }
+
+    /// Publishes what [`Self::prepare`] allocated in every output.
+    pub(crate) fn commit(&mut self) {
+        // SAFETY: The bundle is owned; C stores only what prepare allocated.
+        unsafe { asahi_g17_signals_commit(self.0) };
     }
 
     pub(crate) fn fail(&mut self, failure: &Fence) {

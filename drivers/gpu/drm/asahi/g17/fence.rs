@@ -994,6 +994,8 @@ mod tests {
         let mut restart_outputs = Outputs::new(&contexts, restart_syncs, 0, &allocation_failure)?;
         let aggregate = restart_outputs.publish_with(None, false, false)?;
         let member = aggregate.member();
+        // Queue::submit() installs the outputs once the first command is queued.
+        restart_outputs.install();
         let point2 = syncobj.fence_get().unwrap().chain_find_seqno(2)?.unwrap();
         assert_eq!(super::super::job::fence_status(&point2), 0);
         // SAFETY: `point2` owns a live dma_fence reference for this zero-timeout poll.
@@ -1071,7 +1073,8 @@ mod tests {
         let s1 = independent(&contexts)?;
         let items1 = [cumulative_item(anchor.clone(), 1), binary_item(out.clone())];
         let mut b1 = super::super::sync_output::SignalBundle::new(&items1, 0)?;
-        b1.publish(&Fence::from_fence(&s1), true)?;
+        b1.prepare(&Fence::from_fence(&s1), true)?;
+        b1.commit();
         let scope1 = out.fence_get().unwrap();
         // SAFETY: `scope1` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope1.raw()) });
@@ -1085,7 +1088,8 @@ mod tests {
         let s2 = independent(&contexts)?;
         let items2 = [cumulative_item(anchor.clone(), 2), binary_item(out.clone())];
         let mut b2 = super::super::sync_output::SignalBundle::new(&items2, 0)?;
-        b2.publish(&Fence::from_fence(&s2), true)?;
+        b2.prepare(&Fence::from_fence(&s2), true)?;
+        b2.commit();
         let scope2 = out.fence_get().unwrap();
         // SAFETY: `scope2` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope2.raw()) });
@@ -1109,7 +1113,8 @@ mod tests {
         let s3 = independent(&contexts)?;
         let items3 = [cumulative_item(anchor.clone(), 3), binary_item(out.clone())];
         let mut b3 = super::super::sync_output::SignalBundle::new(&items3, 0)?;
-        b3.publish(&Fence::from_fence(&s3), true)?;
+        b3.prepare(&Fence::from_fence(&s3), true)?;
+        b3.commit();
         let scope3 = out.fence_get().unwrap();
         // SAFETY: `scope3` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope3.raw()) });
@@ -1173,6 +1178,7 @@ pub(crate) struct Outputs {
     chunks: KVec<Arc<ChunkWork>>,
     result: Result,
     cumulative: Option<super::sync_output::SignalBundle>,
+    /// The submission's fence is in the outputs ([`Self::install`]).
     installed: bool,
 }
 impl Outputs {
@@ -1214,6 +1220,23 @@ impl Outputs {
     /// Whether the outputs carry this submission's fence already.
     pub(crate) fn published(&self) -> bool {
         self.installed
+    }
+    /// Stores the submission's fence, created by [`Self::publish`] or
+    /// [`Self::publish_with_status`], in every output. Cannot fail.
+    pub(crate) fn install(&mut self) {
+        let Some(submission) = &self.submission else {
+            return;
+        };
+        if self.installed {
+            return;
+        }
+        self.installed = true;
+        if let Some(bundle) = &mut self.cumulative {
+            bundle.commit();
+            self.syncs.truncate(self.input_count);
+        } else {
+            install(self.syncs.drain(self.input_count..), &submission.fence());
+        }
     }
     pub(crate) fn inputs(&self) -> &[SyncItem] {
         &self.syncs[..self.input_count]
@@ -1262,13 +1285,10 @@ impl Outputs {
         fence.compute_only = compute_only;
         let submission = Aggregate(fence.into());
         self.submission = Some(submission.clone());
+        // Outputs get the fence only at `install()`, once the commands are queued.
         if let Some(bundle) = &mut self.cumulative {
-            bundle.publish(&submission.fence(), compute_only)?;
-            self.syncs.truncate(self.input_count);
-        } else {
-            install(self.syncs.drain(self.input_count..), &submission.fence());
+            bundle.prepare(&submission.fence(), compute_only)?;
         }
-        self.installed = true;
         Ok(submission)
     }
     pub(crate) fn set_result(&mut self, result: Result) {
@@ -1280,8 +1300,16 @@ impl Drop for Outputs {
         for chunk in &self.chunks {
             chunk.finish_enqueue(self.result);
         }
-        if let Some(submission) = self.submission.take() {
-            if !untouched_refusal(self.installed, &self.result) {
+        if self.submission.is_some() {
+            if !self.installed && !untouched_refusal(false, &self.result) {
+                self.install();
+            }
+            let Some(submission) = self.submission.take() else {
+                return;
+            };
+            // A prepared cumulative signal that could not be committed falls back to the
+            // submission's own fence; this does nothing once committed.
+            if self.installed {
                 if let Some(bundle) = &mut self.cumulative {
                     bundle.fail(&submission.fence());
                 }
