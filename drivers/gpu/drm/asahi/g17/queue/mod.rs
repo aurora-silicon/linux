@@ -421,6 +421,7 @@ impl<B: Backend> Queue<B> {
             shared_inputs,
             inputs.iter().filter_map(|sync| sync.fence.as_ref()),
             |fence| sources.as_ref().is_some_and(|sources| sources.contains_input(fence)),
+            Some(&self.budget),
         )?;
         let input_dependencies =
             command_inputs.as_ref().map_or(&[][..], |inputs| inputs.dependencies());
@@ -810,7 +811,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 Some(&output_fence),
             );
             let shared_inputs =
-                Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()))?;
+                Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()), Some(&self.budget))?;
             let mut work_states = work_states.into_iter();
             for entry in pending.iter_mut() {
                 let guard = guards.next().ok_or(EIO)?;
