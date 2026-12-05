@@ -475,6 +475,9 @@ static int j700_dp_configure(struct apple_atcphy *p, const struct phy_configure_
 	int rate = -1, ret;
 
 	guard(mutex)(&p->lock);
+	ret = atcphy_restore_after_pd_off(p);
+	if (ret)
+		return ret;
 	if ((o->set_rate && !o->link_rate) || (o->set_lanes && !o->lanes))
 		return o->set_voltages ? -EINVAL : j700_dp_stop(p);
 	/* The last completed mode cannot describe a partially changed lane route. */
