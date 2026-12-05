@@ -83,6 +83,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *m,struct typec_mux_state 
 { (void)m;(void)s;assert(!"unexpected T8142 route admission");return -EINVAL; }
 static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->external; }
 static int dcp_dptx_disconnect_oob(void *dev,u32 index) { (void)dev;assert(index==0);event('Q');stops++;if(power_error){display.external_error=power_error;return power_error;}display.external_cable=false;display.external_stopped=true;display.dptxport[0].connected=false;display.typec_cable_connected=false;connector.connected=false;return 0; }
+static int __attribute__((unused)) dcp_dptx_unplug_oob(void *dev,u32 index) { return dcp_dptx_disconnect_oob(dev,index); }
 static struct drm_device *dcp_typec_drm(void) { return NULL; }
 static void dcp_typec_plan(struct drm_device *d,struct apple_dcp_typec_port *p,unsigned n) { (void)d;(void)p;(void)n; }
 static bool dcp_typec_tunnel_held(struct apple_dcp *d) { (void)d;return false; }
@@ -90,6 +91,8 @@ static bool dcp_typec_tunnel_held(struct apple_dcp *d) { (void)d;return false; }
 #define DCP_FIRMWARE_V_26_6_DESKTOP 100
 static void __attribute__((unused)) dcp_typec_route_phy_off(struct apple_dcp_typec_route *r)
 { (void)r; /* never powered: the real one returns at once */ }
+static int __attribute__((unused)) dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
+static void __attribute__((unused)) dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r) { deactivate_calls++;r->selected=false;return 0; }
 static void dcp_typec_port_attach(struct apple_dcp_typec_port *p) { (void)p; }
 static int gpiod_get_value_cansleep(void *p) { (void)p;return 0; }
@@ -120,6 +123,8 @@ static void typec_set_data_role(struct typec_port *p,enum typec_data_role r) { (
 static void dcp_typec_pipeline_freed(void) { event('F'); }
 static void power_supply_changed(void *p) { (void)p; }
 static void tipd_debugfs_unregister(struct tps6598x *t) { (void)t; }
+/* The replug port list and its work (tipd_port_replug()) are outside these fixtures. */
+static void tipd_port_list_del(struct tps6598x *t) { (void)t; }
 static void cancel_delayed_work_sync(void *w) { (void)w; }
 static void devm_free_irq(void *d,int i,void *t) { (void)d;(void)i;(void)t; }
 static void typec_mux_put(struct typec_mux *m) { (void)m; }
@@ -148,15 +153,16 @@ static void gpiod_set_value_cansleep(void *p,int v) { (void)p;assert(v==1);gpio_
 enum atcphy_mode { APPLE_ATCPHY_MODE_OFF, APPLE_ATCPHY_MODE_USB2,
  APPLE_ATCPHY_MODE_USB3, APPLE_ATCPHY_MODE_USB3_DP, APPLE_ATCPHY_MODE_DP,
  APPLE_ATCPHY_MODE_TBT, APPLE_ATCPHY_MODE_USB4 };
-enum atcphy_pipehandler_state { ATCPHY_PIPEHANDLER_STATE_DUMMY, ATCPHY_PIPEHANDLER_STATE_USB3 };
+enum atcphy_pipehandler_state { ATCPHY_PIPEHANDLER_STATE_DUMMY, ATCPHY_PIPEHANDLER_STATE_USB3, ATCPHY_PIPEHANDLER_STATE_USB4 };
 GENERATION_ENUM
 struct atcphy_hw { GENERATION_FIELD bool has_usb4,has_t8140_dp,dp_t8122; u32 usb2phy_sig_host; };
 struct apple_atcphy {
  struct { void *usb3_dp; } tunables;
  void *dev; int lock;
  const struct atcphy_hw *hw;
- struct { void *usb2phy; } regs;
- bool fixed_usb2,host_active,mode_dirty,pipe_pending,usb_off_pending,ss_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
+ struct { void *usb2phy, *pipehandler; } regs;
+ bool fixed_usb2,cio_only,host_active,dwc3_running,mode_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
+ bool usb2_device;
  bool usb3_port_off,park_owed,dp_only,pd_was_off;
  bool t8103_dummy_pending,t8103_usb3_retry,t8103_usb3_workaround;
  enum atcphy_mode mode,typec_mode;
