@@ -122,6 +122,11 @@ static struct centauri_t6050_wifi *g_wifi;
 
 static void fill_station(struct centauri_t6050_wifi *wifi,
 			 struct station_info *sinfo);
+static void data_counters_read(struct centauri_t6050_wifi *wifi,
+			       struct net_device_stats *counters)
+{
+	*counters = wifi->netdev->stats;
+}
 
 static void mutex_lock(int *l) { assert(!*l); *l = 1; }
 static void mutex_unlock(int *l) { assert(*l); *l = 0; }
