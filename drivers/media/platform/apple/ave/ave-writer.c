@@ -166,6 +166,21 @@ void ave_stamp_command(const struct ave_fw_abi *abi, u8 *cmd, u64 timeout,
 /* 6070.11.1 firmware rate-control mode for both CBR and VBR. */
 #define AVE_6070_RC_ON 1
 
+/*
+ * With rate_control the 6070 firmware takes fps_int / 1 in Start and spends
+ * bitrate / fps_int on each frame. Scale a target rate for negotiated
+ * fps_num / fps_den so bits per frame match the requested cadence.
+ */
+static u32 ave_scale_rate(u32 rate, u32 fps_int, u32 fps_num, u32 fps_den)
+{
+	if (!fps_num || !fps_den || (u64)fps_int * fps_den == fps_num)
+		return rate;
+	return min_t(u64,
+		     mul_u64_u64_div_u64((u64)rate * fps_int, fps_den,
+					 fps_num),
+		     U32_MAX);
+}
+
 /* Throughput modes: 3 codes for quality, 5 prioritizes speed (as macOS) */
 #define AVE_THROUGHPUT_QUALITY 3
 #define AVE_THROUGHPUT_SPEED 5
@@ -781,8 +796,18 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->const_214, 0x39d);
 	ave_start_put32(cmd, l->const_218, 0x18);
 	if (l->fps.denominator) {
-		ave_put32(cmd, l->fps.denominator, p->fps_den);
-		ave_put32(cmd, l->fps.numerator, p->fps_num);
+		if (p->rate_control && !cq) {
+			/*
+			 * The 6070 rate controller divides the bit rate by the
+			 * frame-rate numerator alone, so pass fps_int / 1 in
+			 * Start and scale bit rates against fps_int.
+			 */
+			ave_put32(cmd, l->fps.denominator, 1);
+			ave_put32(cmd, l->fps.numerator, p->fps_int);
+		} else {
+			ave_put32(cmd, l->fps.denominator, p->fps_den);
+			ave_put32(cmd, l->fps.numerator, p->fps_num);
+		}
 	} else {
 		ave_start_put32(cmd, l->fps.numerator, p->fps_int);
 	}
@@ -802,15 +827,23 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		rc_mode = cq && l->rc_mode_fixed_qp ? l->rc_mode_fixed_qp : p->rc_mode;
 	ave_start_put32(cmd, l->rc_mode, rc_mode);
 	ave_start_put32(cmd, l->bitrate,
-			cq && fw->kind == AVE_LAYOUT_6070 ? 0 : p->bitrate);
+			cq && fw->kind == AVE_LAYOUT_6070 ? 0 :
+			p->rate_control ?
+				ave_scale_rate(p->bitrate, p->fps_int,
+					       p->fps_num, p->fps_den) :
+				p->bitrate);
 	for (unsigned int i = 0; i < (unsigned int)(l->init_qp_words ?: 3); i++)
 		ave_put32(cmd, (l->init_qp + 4 * i),
 			  cq ? p->initial_qp : AVE_START_INIT_QP_VALUE);
 	ave_start_put32(cmd, l->limits, p->limit_bytes ? 1 : 0);
 	if (l->limit_bytes && p->limit_bytes) {
+		u64 limit = p->rate_control && !cq ?
+			ave_scale_rate(p->limit_bytes, p->fps_int,
+				       p->fps_num, p->fps_den) :
+			p->limit_bytes;
+
 		ave_put64(cmd, l->limit_bytes,
-			  ave_f64((u64)p->limit_bytes * (fw->counted ? 8 : 1),
-				  1));
+			  ave_f64(limit * (fw->counted ? 8 : 1), 1));
 		ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
 	}
 	ave_start_put64(cmd, l->f64_288, ave_f64(1, 1));
@@ -1126,18 +1159,19 @@ int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len)
 #define AVE_PROC_LOW_DELAY 3
 
 /*
- * With rate_control the firmware keeps the frame rate from Start and spends
- * bit rate / that rate on each frame. After S_PARM the rate it is given is
- * scaled so the bits per frame match the new frame rate.
+ * With rate_control the firmware keeps fps_int from Start and spends
+ * bitrate / fps_int on each frame. Scale against the negotiated live
+ * frame-rate fraction so bits per frame match the current cadence.
  */
 static u32 ave_live_rate(const struct ave_ctx *ctx, u32 rate)
 {
 	const struct ave_params *p = &ctx->sess->p;
-	u32 now = READ_ONCE(ctx->fps_now);
+	u32 fps_num, fps_den;
 
-	if (!p->rate_control || !now || now == p->fps_int)
+	if (!p->rate_control)
 		return rate;
-	return min_t(u64, div_u64((u64)rate * p->fps_int, now), U32_MAX);
+	ave_live_fps(ctx, &fps_num, &fps_den);
+	return ave_scale_rate(rate, p->fps_int, fps_num, fps_den);
 }
 
 int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,

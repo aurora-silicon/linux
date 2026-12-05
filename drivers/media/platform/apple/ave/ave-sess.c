@@ -15,6 +15,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/log2.h>
+#include <linux/math64.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -143,15 +144,6 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->fps_int = max(DIV_ROUND_CLOSEST(p->fps_num, p->fps_den), 1U);
 	p->h264_inter = layout->h264_inter;
 	p->rate_control = layout->rate_control;
-	/*
-	 * The 6070 rate controller divides the bit rate by the frame-rate
-	 * numerator, so 1000/30000 s would divide it by 30000. Give it the
-	 * rounded integer rate.
-	 */
-	if (p->rate_control) {
-		p->fps_num = p->fps_int;
-		p->fps_den = 1;
-	}
 
 	if (p->codec == AVE_CODEC_H264) {
 		switch (ctx->h264_profile) {
@@ -1359,15 +1351,15 @@ static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u32 bitrate, u8 *out,
 	const struct ave_params *p = &sess->p;
 	bool hevc = p->codec == AVE_CODEC_HEVC;
 	u32 rate = bitrate ?: p->bitrate;
-	u32 fps_num = p->fps_num;
+	u32 fps_num = p->fps_num, fps_den = p->fps_den;
 	s64 budget, vbv, excess, pad;
 	u8 *f;
 
 	if (p->rc_mode != AVE_RC_CBR)
 		return len;
 	if (p->rate_control)
-		fps_num = READ_ONCE(ctx->fps_now) ?: fps_num;
-	budget = div_u64((u64)rate * p->fps_den, 8ULL * fps_num);
+		ave_live_fps(ctx, &fps_num, &fps_den);
+	budget = mul_u64_u64_div_u64(rate, fps_den, 8ULL * fps_num);
 	vbv = rate / 16;	/* 0.5 s of bit rate, in bytes */
 	if (p->rate_control && sess->cbr_surplus > vbv)
 		sess->cbr_surplus = vbv;

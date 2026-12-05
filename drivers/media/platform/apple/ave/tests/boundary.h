@@ -21,10 +21,34 @@ struct ave_dev {
 struct ave_ctx {
 	struct ave_dev *ave;
 	struct ave_session *sess;
-	u32 fps_now;
+	u64 fps_now;
 	u32 bitrate_peak;
 	int ready;
 };
+
+static inline u64 ave_fps_pack(u32 num, u32 den)
+{
+	return ((u64)num << 32) | den;
+}
+
+static inline void ave_live_fps(const struct ave_ctx *ctx, u32 *num, u32 *den)
+{
+	const struct ave_params *p = &ctx->sess->p;
+	u64 packed = READ_ONCE(ctx->fps_now);
+
+	if (packed) {
+		u32 n = packed >> 32;
+		u32 d = packed;
+
+		if (n && d) {
+			*num = n;
+			*den = d;
+			return;
+		}
+	}
+	*num = p->fps_num;
+	*den = p->fps_den;
+}
 
 struct vb2_v4l2_buffer {
 	struct vb2_buffer { int unused; } vb2_buf;

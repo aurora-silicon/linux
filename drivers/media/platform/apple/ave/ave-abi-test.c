@@ -2233,9 +2233,10 @@ static void ave_6070_h264_inter(struct kunit *test)
 }
 
 /*
- * 6070.11.1 CBR and VBR rate control: Start selects firmware mode 1 (not
- * mode 2, which is constant QP on 6070), Process writes the live bit rate
- * scaled by S_PARM frame-rate changes, and VBR updates its data-rate limit.
+ * 6070.11.1 CBR and VBR rate control: CQ retains exact fractional frame rates
+ * in Start and Process timestamps; CBR/VBR select firmware mode 1, pass
+ * fps_int / 1 in Start, and scale bit rates and VBR limits by the negotiated
+ * frame-rate fraction across fractional rates and S_PARM changes.
  */
 static void ave_6070_rate_control(struct kunit *test)
 {
@@ -2246,6 +2247,7 @@ static void ave_6070_rate_control(struct kunit *test)
 	u8 *process = kunit_kzalloc(test, 0x6838, GFP_KERNEL);
 	const struct ave_start_layout *sl;
 	const struct ave_proc_layout *pl;
+	u32 live_num = 0, live_den = 0;
 
 	KUNIT_ASSERT_NOT_NULL(test, ave);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
@@ -2258,21 +2260,67 @@ static void ave_6070_rate_control(struct kunit *test)
 	sl = &ave->layout->start[AVE_CODEC_H264 - 1];
 	pl = &ave->layout->process[AVE_CODEC_H264 - 1];
 	sess->p.rate_control = true;
+
+	/* CQ preserves the requested 30000/1001 fraction in Start and PTS. */
+	sess->p.rc_mode = AVE_RC_CQ;
+	sess->p.fps_num = 30000;
+	sess->p.fps_den = 1001;
+	sess->p.fps_int = 30;
+	sess->frames = 30000;
+	ave_test_6070_build(test, ctx, start, process, 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->rc_mode), 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->fps.numerator),
+			30000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->fps.denominator),
+			1001U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(process + pl->pts),
+			14414400000ULL);
+
+	/* CBR at 30000/1001 passes 30/1 to firmware and scales rate to match. */
 	sess->p.rc_mode = AVE_RC_CBR;
 	sess->p.bitrate = 4000000;
-	sess->p.fps_int = 30;
-	ctx->fps_now = 60;
 	ave_test_6070_build(test, ctx, start, process, 4000000);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->rc_mode), 1U);
-	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->bitrate), 4000000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->fps.numerator),
+			30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->fps.denominator),
+			1U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->bitrate),
+			4004000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->bitrate),
+			4004000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(process + pl->pts),
+			14414400000ULL);
+
+	/* 30 fps CBR session switched via S_PARM to 60/1 and 3/2 fps. */
+	sess->p.fps_num = 30;
+	sess->p.fps_den = 1;
+	sess->p.fps_int = 30;
+	sess->frames = 0;
+	ctx->fps_now = ave_fps_pack(60, 1);
+	ave_test_6070_build(test, ctx, start, process, 4000000);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->bitrate),
+			4000000U);
 	/* 4 Mbit/s at 60 fps in a 30 fps session scales to 2 Mbit/s for fw. */
-	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->bitrate), 2000000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->bitrate),
+			2000000U);
+
+	/* 4 Mbit/s at 3/2 fps in a 30 fps session scales to 80 Mbit/s for fw. */
+	ctx->fps_now = ave_fps_pack(3, 2);
+	ave_live_fps(ctx, &live_num, &live_den);
+	KUNIT_EXPECT_EQ(test, live_num, 3U);
+	KUNIT_EXPECT_EQ(test, live_den, 2U);
+	ave_test_6070_build(test, ctx, start, process, 4000000);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->bitrate),
+			80000000U);
 
 	sess->p.rc_mode = AVE_RC_VBR;
+	ctx->fps_now = ave_fps_pack(60, 1);
 	ctx->bitrate_peak = 8000000;
 	ave_test_6070_build(test, ctx, start, process, 4000000);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->rc_mode), 1U);
-	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->bitrate), 2000000U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->bitrate),
+			2000000U);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(process + pl->limits), 1U);
 }
 

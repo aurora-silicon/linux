@@ -411,7 +411,7 @@ static int ave_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
 	if (ctx->ave->layout && ctx->ave->layout->rate_control)
 		WRITE_ONCE(ctx->fps_now,
-			   max(DIV_ROUND_CLOSEST(t->denominator, t->numerator), 1U));
+			   ave_fps_pack(t->denominator, t->numerator));
 	return 0;
 }
 

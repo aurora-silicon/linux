@@ -592,8 +592,8 @@ struct ave_ctx {
 	struct v4l2_pix_format_mplane src_fmt;
 	struct v4l2_pix_format_mplane dst_fmt;
 	struct v4l2_fract timeperframe;
-	/* Frame rate from the last S_PARM, rounded, with rate_control. */
-	u32 fps_now;
+	/* Live frame rate from S_PARM, packed as (num << 32) | den. */
+	u64 fps_now;
 	struct work_struct run_work;
 	struct delayed_work poll_work;
 
@@ -629,6 +629,30 @@ struct ave_ctx {
 	u32 src_sequence;
 	u32 dst_sequence;
 };
+
+static inline u64 ave_fps_pack(u32 num, u32 den)
+{
+	return ((u64)num << 32) | den;
+}
+
+static inline void ave_live_fps(const struct ave_ctx *ctx, u32 *num, u32 *den)
+{
+	const struct ave_params *p = &ctx->sess->p;
+	u64 packed = READ_ONCE(ctx->fps_now);
+
+	if (packed) {
+		u32 n = packed >> 32;
+		u32 d = packed;
+
+		if (n && d) {
+			*num = n;
+			*den = d;
+			return;
+		}
+	}
+	*num = p->fps_num;
+	*den = p->fps_den;
+}
 
 static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 {
