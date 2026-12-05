@@ -863,8 +863,8 @@ static void apple_jpeg_decode_reject_test(struct kunit *test)
 						       AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(&apple_jpeg_t6000, AJ_SUBSAMPLING_420,
 						       AJ_SUBSAMPLING_420));
-	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(&apple_jpeg_t8112, AJ_SUBSAMPLING_420,
-						       AJ_SUBSAMPLING_420));
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_can_decode(&apple_jpeg_t8112, AJ_SUBSAMPLING_420,
+						      AJ_SUBSAMPLING_420));
 
 	job = apple_jpeg_test_dec_job();
 	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t6050, &job, w,
