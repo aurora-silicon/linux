@@ -4876,10 +4876,16 @@ static int alpha_transport_state(struct centauri_wifi *wifi, bool asleep)
 	dma_rmb();
 	if (readl(wifi->a.bar + 8) != 2)
 		ret = -EIO;
-	dev_dbg(&wifi->control->pdev->dev,
-		"Alpha ACIPC host %s: ret=%d status=%u exec=%u ipc=%u\n",
-		asleep ? "sleep" : "wake", ret, status,
-		readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
+	if (ret)
+		dev_warn(&wifi->control->pdev->dev,
+			 "Alpha ACIPC host %s failed: ret=%d status=%u exec=%u ipc=%u\n",
+			 asleep ? "sleep" : "wake", ret, status,
+			 readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
+	else
+		dev_dbg(&wifi->control->pdev->dev,
+			"Alpha ACIPC host %s: status=%u exec=%u ipc=%u\n",
+			asleep ? "sleep" : "wake", status,
+			readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
 	return ret;
 }
 

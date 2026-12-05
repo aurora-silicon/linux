@@ -360,7 +360,7 @@ static void centauri_recover_worker(struct work_struct *work)
 	}
 	if (hib) {
 		WRITE_ONCE(c->recover_gave_up, false);
-		dev_info(dev, "hibernation restore: restarting the N1\n");
+		dev_info(dev, "hibernation: restarting the N1\n");
 	} else {
 		if (!xchg(&c->inject_stall, false) && !c->restart_failed &&
 		    !centauri_wifi_stalled(c)) {
@@ -563,24 +563,47 @@ static int centauri_freeze(struct device *dev)
 	return ret;
 }
 
+/*
+ * Restart the N1 once the system runs again (the work queue is freezable): after a cold
+ * restore, or after the firmware did not wake from the freeze's sleep handshake. The
+ * transport stays paused until the restart replaces it, so a later freeze does not refuse.
+ */
+static int centauri_hib_restart(struct pci_dev *pdev, struct centauri *c, const char *why)
+{
+	centauri_wifi_hib_quiesce_cold(c);
+	if (PCI_FUNC(pdev->devfn))
+		return 0;
+	if (!c->warm_reset) {
+		dev_warn(&pdev->dev, "%s: warm reset unavailable; leaving N1 Wi-Fi/BT paused\n", why);
+		return 0;
+	}
+	dev_warn(&pdev->dev, "%s: restarting the N1\n", why);
+	WRITE_ONCE(c->hib_restore, true);
+	queue_delayed_work(centauri_wq, &c->recover_work, 0);
+	return 0;
+}
+
+/* A freeze that did not end in a cold restore: wake the running firmware, or restart it. */
+static int centauri_thaw(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri *c = pci_get_drvdata(pdev);
+	int ret = centauri_wifi_resume(c);
+
+	if (ret != -ETIMEDOUT && ret != -EIO)
+		return ret;
+	dev_warn(dev, "Wi-Fi firmware did not wake after the freeze: %d\n", ret);
+	return centauri_hib_restart(pdev, c, "hibernation thaw");
+}
+
 static int centauri_restore(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct centauri *c = pci_get_drvdata(pdev);
 
 	if (!pm_hibernate_restored_cold())
-		return centauri_wifi_resume(c);
-
-	centauri_wifi_hib_quiesce_cold(c);
-	if (PCI_FUNC(pdev->devfn))
-		return 0;
-	if (!c->warm_reset) {
-		dev_warn(dev, "hibernation restore: warm reset unavailable; leaving N1 Wi-Fi/BT paused\n");
-		return 0;
-	}
-	WRITE_ONCE(c->hib_restore, true);
-	queue_delayed_work(centauri_wq, &c->recover_work, 0);
-	return 0;
+		return centauri_thaw(dev);
+	return centauri_hib_restart(pdev, c, "hibernation restore");
 }
 #endif
 
@@ -589,7 +612,7 @@ static const struct dev_pm_ops centauri_pm_ops = {
 	.resume = pm_sleep_ptr(centauri_resume),
 #ifdef CONFIG_HIBERNATION
 	.freeze = centauri_freeze,
-	.thaw = centauri_resume,
+	.thaw = centauri_thaw,
 	.poweroff = centauri_freeze,
 	.restore = centauri_restore,
 #else
