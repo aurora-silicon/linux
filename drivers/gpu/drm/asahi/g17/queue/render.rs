@@ -817,6 +817,7 @@ fn render_barriers(
     fragment_stage: bool,
     stage_prefixes: bool,
     ordered_partial: bool,
+    typed_kicks: bool,
     render_pairs: u8,
     dependencies: &RenderDependencies,
     own_tiling: KickDependency,
@@ -853,10 +854,11 @@ fn render_barriers(
             // when the timestamps match. Class 1 on that same-DM wait stalls the ring.
             fragment_types[fragment_count] = if dependency.qid() == own_fragment_qid { 2 } else { 1 };
             fragment_count += 1;
-            // `fragment_busy` drains this physical pair's fragment ring before a partial render;
-            // only cross-pair fragment dependencies need a tiling wait, while same-pair fragment
-            // dependencies use class 2 on the fragment kick so TA keeps overlapping 3D.
-            if ordered_partial && dependency.qid() != own_fragment_qid {
+            // `fragment_busy` drains this physical pair's fragment ring before a partial render.
+            // With typed kicks, same-pair fragment dependencies use class 2 on the fragment kick
+            // so TA keeps overlapping 3D, while cross-pair dependencies still need a tiling wait.
+            // Untyped kicks encode no class bits, so preserve the tiling wait for both.
+            if ordered_partial && (!typed_kicks || dependency.qid() != own_fragment_qid) {
                 tiling_barriers[tiling_count] = *dependency;
                 tiling_types[tiling_count] = 2;
                 tiling_count += 1;
@@ -901,12 +903,13 @@ fn render_barriers(
     // Only tile stores overlap: the tiling kick stays concurrent unless ordered partial
     // rendering is advertised and another pair of the queue is busy, where a tiler-heap overflow
     // partial render can touch the overlapping attachment before that pair's fragment pass
-    // completes.
+    // completes. With typed kicks, a same-pair hazard uses class 2 on the fragment kick and
+    // `fragment_busy` drains this pair's fragment ring before a partial render.
     for hazard in &dependencies.hazards[..dependencies.hazard_count] {
         fragment_barriers[fragment_count] = *hazard;
         fragment_types[fragment_count] = if hazard.qid() == own_fragment_qid { 2 } else { 1 };
         fragment_count += 1;
-        if ordered_indirect {
+        if ordered_indirect && (!typed_kicks || hazard.qid() != own_fragment_qid) {
             tiling_barriers[tiling_count] = *hazard;
             tiling_types[tiling_count] = 2;
             tiling_count += 1;
@@ -1204,6 +1207,7 @@ impl Pair {
             pass.fragment_barriers,
             pass.stage_prefixes,
             self.variant.fragment_busy,
+            m5,
             crate::g17::pairs::per_owner(),
             dependencies,
             own_tiling,
@@ -4060,6 +4064,9 @@ mod ordered_partial_tests {
     fn partial_render_promotes_indirect_waits_only_while_a_sibling_is_busy() {
         let own_tiling = dep(4);
         let own_fragment = dep(5);
+        let own_fragment_hazard =
+            KickDependency::new(5, KickTimestamp::new(KickTimestamp::FIRST.get() + 1).unwrap())
+                .unwrap();
         let other_fragment = dep(7);
         let hazard = dep(9);
         let compute = dep(12);
@@ -4068,31 +4075,59 @@ mod ordered_partial_tests {
         deps.render_count = 2;
         deps.fragment_compute[0] = compute;
         deps.fragment_compute_count = 1;
-        deps.hazards[0] = hazard;
-        deps.hazard_count = 1;
+        deps.hazards[0] = own_fragment_hazard;
+        deps.hazards[1] = hazard;
+        deps.hazard_count = 2;
 
-        let busy = render_barriers(false, true, true, 2, &deps, own_tiling, 5, 1);
+        // Typed kicks (M5): same-pair waits use class 2 on fragment without stalling tiling,
+        // while cross-pair waits promote onto tiling.
+        let busy = render_barriers(false, true, true, true, 2, &deps, own_tiling, 5, 1);
         assert_eq!(&busy.tiling[..busy.tiling_count], &[other_fragment, compute, hazard]);
         assert_eq!(busy.fragment_types[1], 2);
         assert_eq!(busy.fragment_types[2], 1);
-        let single = render_barriers(false, true, true, 1, &deps, own_tiling, 5, 1);
+        assert_eq!(busy.fragment_types[4], 2);
+        assert_eq!(busy.fragment_types[5], 1);
+        let single = render_barriers(false, true, true, true, 1, &deps, own_tiling, 5, 1);
         assert_eq!(&single.tiling[..single.tiling_count], &[other_fragment]);
 
+        // Untyped kicks (A18 Pro / V26A428): preserve same-pair promotion onto tiling for both
+        // staged and fragment-barriered renders, and for same-pair hazards under ordered_indirect.
+        for (fragment_stage, stage_prefixes) in [(false, true), (true, false)] {
+            let untyped_single = render_barriers(
+                fragment_stage, stage_prefixes, true, false, 1, &deps, own_tiling, 5, 2,
+            );
+            assert_eq!(
+                &untyped_single.tiling[..untyped_single.tiling_count],
+                &[own_fragment, other_fragment],
+            );
+            let untyped_busy = render_barriers(
+                fragment_stage, stage_prefixes, true, false, 2, &deps, own_tiling, 5, 2,
+            );
+            assert_eq!(
+                &untyped_busy.tiling[..untyped_busy.tiling_count],
+                &[own_fragment, other_fragment, compute, own_fragment_hazard, hazard],
+            );
+        }
+
         deps.sibling_in_flight = false;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 5, 1);
+        let b = render_barriers(false, true, true, true, 2, &deps, own_tiling, 5, 1);
         assert_eq!(b.tiling_count, 1);
         assert_eq!(b.tiling[0], other_fragment);
         assert_eq!(b.tiling_types[..2], [2, 1]);
-        assert_eq!(&b.fragment[..b.fragment_count],
-                   &[own_tiling, own_fragment, other_fragment, compute, hazard]);
+        assert_eq!(
+            &b.fragment[..b.fragment_count],
+            &[own_tiling, own_fragment, other_fragment, compute, own_fragment_hazard, hazard],
+        );
 
         deps.render_tiling[0] = other_fragment;
         deps.render_tiling_count = 1;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 5, 1);
+        let b = render_barriers(false, true, true, true, 2, &deps, own_tiling, 5, 1);
         assert_eq!(b.tiling_count, 1);
         assert_eq!(b.tiling[0], other_fragment);
         deps.render_tiling_count = 0;
-        let b = render_barriers(false, true, false, 2, &deps, own_tiling, 5, 1);
+        let b = render_barriers(false, true, false, true, 2, &deps, own_tiling, 5, 1);
+        assert_eq!(b.tiling_count, 0);
+        let b = render_barriers(false, true, false, false, 2, &deps, own_tiling, 5, 2);
         assert_eq!(b.tiling_count, 0);
     }
 
@@ -4131,7 +4166,7 @@ mod ordered_partial_tests {
         }
         deps.hazard_count = deps.hazards.len();
 
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 5, 3);
+        let b = render_barriers(false, true, true, true, 2, &deps, own_tiling, 5, 3);
         // Reserve one slot for CrossPairOrder and one for the implicit self-parent.
         assert!(b.tiling_count < b.tiling.len());
         assert!(b.tiling_count + 2 <= 32);

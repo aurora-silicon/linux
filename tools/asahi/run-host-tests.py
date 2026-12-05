@@ -683,7 +683,9 @@ ASAHI_TESTS = {
                                    'batch-unchecked'), []),
     'g17-render-partial-order-tests.py': [([], PASS)]
         + mutations('--mutation', ('all-pairs-promoted', 'indirect-dropped', 'cross-pair-dropped',
-                                   'own-pair-promoted', 'undrained-promoted'), []),
+                                   'own-pair-promoted', 'untyped-own-pair-dropped',
+                                   'own-pair-hazard-promoted', 'untyped-own-pair-hazard-dropped',
+                                   'untyped-call-typed', 'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
     'g17-render-submit-fastpath-tests.py': [([], PASS)]

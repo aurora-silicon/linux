@@ -38,7 +38,9 @@ def fixture():
     pairs = (G17 / 'pairs.rs').read_text()
     kick = (G17 / 'fw/kick.rs').read_text()
     pairs_max = statement((ROOT / 'hw/t8140.rs').read_text(), 'const RENDER_PAIRS_MAX: usize =')
-    calls = re.findall(r'let mut barriers =\s+(render_barriers\([^;]*\));\n', item(render, 'pub(crate) fn publish('))
+    publish = item(render, 'pub(crate) fn publish(')
+    assert 'dependency_types: m5.then_some(' in publish
+    calls = re.findall(r'let mut barriers =\s+(render_barriers\([^;]*\));\n', publish)
     assert len(calls) == 1
     call = calls[0]
     kicks = '\n'.join([
@@ -74,12 +76,13 @@ mod g17 {
         render, 'fn render_barriers(') + r'''
 
 struct Pass { fragment_barriers: bool, stage_prefixes: bool }
-struct Variant { fragment_busy: bool }
+struct Variant { fragment_busy: bool, m5_commands: bool }
 struct Pair { variant: Variant, board: Option<&'static Board> }
 impl Pair {
     /// The barriers of a published render: `qids` are its pair's tiling and fragment queues.
     fn publish(&self, pass: &Pass, dependencies: &RenderDependencies, own_tiling: KickDependency,
         qids: [u8; 2]) -> RenderBarriers {
+        let m5 = self.variant.m5_commands;
         ''' + call + r'''
     }
 }
@@ -124,38 +127,54 @@ fn main() {
         let clusters = board.map(|board| board.clusters);
         let several = clusters.is_some_and(|clusters| clusters >= 4);
         assert_eq!(g17::pairs::per_owner() > 1, several, "{clusters:?} clusters");
-        let class = if board.is_some() { 3 } else { 2 };
-        let pair = Pair { variant: Variant { fragment_busy: true }, board };
-        let undrained = Pair { variant: Variant { fragment_busy: false }, board };
+        let typed = board.is_some();
+        let class = if typed { 3 } else { 2 };
+        let pair = Pair { variant: Variant { fragment_busy: true, m5_commands: typed }, board };
+        let undrained = Pair { variant: Variant { fragment_busy: false, m5_commands: typed }, board };
         for pass in [&staged, &barriered] {
             // A fragment-only compute wait.
             let mut dependencies = indirect();
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
             assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (FRAGMENT_COMPUTE, class)], "the fragment kick keeps every wait");
-            let mut expected = vec![(COMPUTE, class)];
+            // Untyped kicks (A18 Pro / V26A428) encode no class bits, so tiling keeps the
+            // same-pair FRAGMENT wait. Typed M5 kicks use class 2 on fragment instead.
+            let mut expected = if typed { vec![(COMPUTE, class)] } else { vec![(FRAGMENT, 2), (COMPUTE, class)] };
             if several { expected.push((FRAGMENT_COMPUTE, class)); }
             assert_eq!(tiling, expected, "fragment-only compute wait, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
-            // Another queue's render overlaps its attachments.
-            dependencies.hazards[0] = kick(OTHER_OWNER);
-            dependencies.hazard_count = 1;
+            // Same-pair and cross-pair attachment overlaps.
+            let own_hazard = KickDependency::new(FRAGMENT, KickTimestamp(2)).unwrap();
+            dependencies.hazards[0] = own_hazard;
+            dependencies.hazards[1] = kick(OTHER_OWNER);
+            dependencies.hazard_count = 2;
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
-            assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (FRAGMENT_COMPUTE, class), (OTHER_OWNER, 1)]);
+            assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (FRAGMENT_COMPUTE, class), (FRAGMENT, 2), (OTHER_OWNER, 1)]);
             if several { expected.push((OTHER_OWNER, 2)); }
             assert_eq!(tiling, expected, "attachment overlap, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
+            if several {
+                let untyped = Pair { variant: Variant { fragment_busy: true, m5_commands: false }, board };
+                assert_eq!(
+                    waits(&untyped, pass, &dependencies).0,
+                    [(FRAGMENT, 2), (COMPUTE, class), (FRAGMENT_COMPUTE, class), (FRAGMENT, 2), (OTHER_OWNER, 2)],
+                    "untyped multi-pair attachment overlap, {clusters:?} clusters",
+                );
+            }
             // A fragment wait that names a render of another pair: every count promotes it.
             dependencies.render[1] = kick(OTHER_FRAGMENT);
             dependencies.render_count = 2;
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
-            assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (OTHER_FRAGMENT, 1), (FRAGMENT_COMPUTE, class), (OTHER_OWNER, 1)]);
-            expected.insert(0, (OTHER_FRAGMENT, 2));
+            assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (OTHER_FRAGMENT, 1), (FRAGMENT_COMPUTE, class), (FRAGMENT, 2), (OTHER_OWNER, 1)]);
+            expected.insert(usize::from(!typed), (OTHER_FRAGMENT, 2));
             assert_eq!(tiling, expected, "another pair's render, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
-            dependencies.hazards[0] = kick(FRAGMENT);
-            assert_eq!(waits(&pair, pass, &dependencies).1.last(), Some(&(FRAGMENT, 2)));
             dependencies.sibling_in_flight = false;
-            assert_eq!(waits(&pair, pass, &dependencies).0, [(OTHER_FRAGMENT, 2), (COMPUTE, class)]);
+            let idle = if typed {
+                vec![(OTHER_FRAGMENT, 2), (COMPUTE, class)]
+            } else {
+                vec![(FRAGMENT, 2), (OTHER_FRAGMENT, 2), (COMPUTE, class)]
+            };
+            assert_eq!(waits(&pair, pass, &dependencies).0, idle);
         }
     }
     println!("PASS g17-render-partial-order");
@@ -171,11 +190,21 @@ MUTATIONS = {
         ('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;', 'false;'),
     ],
     'cross-pair-dropped': [
-        ('if ordered_partial && dependency.qid() != own_fragment_qid {', 'if false {'),
+        ('if ordered_partial && (!typed_kicks || dependency.qid() != own_fragment_qid) {', 'if false {'),
     ],
     'own-pair-promoted': [
-        ('if ordered_partial && dependency.qid() != own_fragment_qid {', 'if ordered_partial {'),
+        ('if ordered_partial && (!typed_kicks || dependency.qid() != own_fragment_qid) {', 'if ordered_partial {'),
     ],
+    'untyped-own-pair-dropped': [
+        ('if ordered_partial && (!typed_kicks || dependency.qid() != own_fragment_qid) {', 'if ordered_partial && dependency.qid() != own_fragment_qid {'),
+    ],
+    'own-pair-hazard-promoted': [
+        ('if ordered_indirect && (!typed_kicks || hazard.qid() != own_fragment_qid) {', 'if ordered_indirect {'),
+    ],
+    'untyped-own-pair-hazard-dropped': [
+        ('if ordered_indirect && (!typed_kicks || hazard.qid() != own_fragment_qid) {', 'if ordered_indirect && hazard.qid() != own_fragment_qid {'),
+    ],
+    'untyped-call-typed': [('            m5,', '            true,')],
     'undrained-promoted': [('            self.variant.fragment_busy,', '            true,')],
 }
 
