@@ -367,15 +367,19 @@ impl Ledger {
         })
     }
 
-    /// Commits `bytes` of kernel memory that `client`'s queues need, whatever the limits: the
-    /// bytes count against both limits for the client's later objects, and are given back
-    /// when the returned [`Commit`] is dropped. Idle reclaim never releases a queue's objects,
-    /// so they are unreclaimable.
-    pub(crate) fn commit_queue(&'static self, client: &Arc<Client>, bytes: u64) -> Commit {
-        client.committed.fetch_add(bytes, Ordering::AcqRel);
-        self.user_committed.fetch_add(bytes, Ordering::AcqRel);
-        client.unreclaimable.fetch_add(bytes, Ordering::AcqRel);
-        self.user_unreclaimable.fetch_add(bytes, Ordering::AcqRel);
+    /// Commits `bytes` of kernel memory that `client`'s queues need, whatever the limits. Idle
+    /// reclaim never releases it, so the bytes count against the client's and the device's
+    /// limits and unreclaimable limits for the client's later objects, and are given back when
+    /// the returned [`Commit`] is dropped.
+    pub(crate) fn commit_kernel(&'static self, client: &Arc<Client>, bytes: u64) -> Commit {
+        for counter in [
+            &client.committed,
+            &self.user_committed,
+            &client.unreclaimable,
+            &self.user_unreclaimable,
+        ] {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        }
         Commit {
             ledger: self,
             client: client.clone(),
@@ -935,12 +939,14 @@ mod tests {
         let b = Client::new()?;
         // A queue's kernel objects are charged whatever the limits, like memory that already
         // exists. a is past its own limit afterwards.
-        let ring = Charge::user(QUEUE.commit_queue(&a, 24 * MIB), None);
+        let ring = Charge::user(QUEUE.commit_kernel(&a, 24 * MIB), None);
         ring.set_held(true);
-        let state = Charge::user(QUEUE.commit_queue(&a, 16 * MIB), None);
+        let state = Charge::user(QUEUE.commit_kernel(&a, 16 * MIB), None);
         state.set_held(true);
         assert_eq!((a.committed(), a.resident()), (40 * MIB, 40 * MIB));
         assert_eq!(QUEUE.kernel_resident.load(Ordering::Relaxed), 0);
+        // Idle reclaim never releases them.
+        assert_eq!(QUEUE.user_unreclaimable.load(Ordering::Relaxed), 40 * MIB);
         // They count against the client's and the device's limits for its next objects.
         assert_eq!(QUEUE.admit(&a, MIB).err(), Some(ENOMEM));
         assert_eq!(QUEUE.admit(&b, 32 * MIB).err(), Some(ENOMEM));
@@ -955,6 +961,7 @@ mod tests {
         drop(b1);
         assert_eq!(QUEUE.user_committed.load(Ordering::Relaxed), 0);
         assert_eq!(QUEUE.user_resident.load(Ordering::Relaxed), 0);
+        assert_eq!(QUEUE.user_unreclaimable.load(Ordering::Relaxed), 0);
         Ok(())
     }
 
