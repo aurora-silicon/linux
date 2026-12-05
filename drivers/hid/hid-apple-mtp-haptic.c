@@ -180,10 +180,16 @@ int apple_taptic_send_waveform(struct hid_device *haptic_hdev, const u8 *body,
 }
 EXPORT_SYMBOL_GPL(apple_taptic_send_waveform);
 
+static const u8 apple_taptic_waveforms[] = {
+	APPLE_TAPTIC_PRESS_WAVEFORM,
+	APPLE_TAPTIC_RELEASE_WAVEFORM,
+};
+
 static int apple_taptic_set_strength(struct hid_device *haptic_hdev, u8 report,
 				     u8 strength, u8 *boot)
 {
 	u8 *buf __free(kfree) = kzalloc(APPLE_TAPTIC_WAVEFORM_MAX, GFP_KERNEL);
+	u8 orig;
 	int len;
 
 	if (!buf)
@@ -196,55 +202,70 @@ static int apple_taptic_set_strength(struct hid_device *haptic_hdev, u8 report,
 		return len;
 	if (len <= APPLE_TAPTIC_WAVEFORM_STRENGTH || buf[0] != report)
 		return -EPROTO;
-	if (!*boot)
-		*boot = buf[APPLE_TAPTIC_WAVEFORM_STRENGTH];
+	orig = buf[APPLE_TAPTIC_WAVEFORM_STRENGTH];
 	if (!strength)
-		strength = *boot;
-	if (buf[APPLE_TAPTIC_WAVEFORM_STRENGTH] == strength)
+		strength = *boot ?: orig;
+	if (orig == strength) {
+		if (!*boot)
+			*boot = orig;
 		return 0;
+	}
 
 	hid_dbg(haptic_hdev, "click waveform 0x%02x strength 0x%02x -> 0x%02x\n",
-		report, buf[APPLE_TAPTIC_WAVEFORM_STRENGTH], strength);
+		report, orig, strength);
 	buf[APPLE_TAPTIC_WAVEFORM_STRENGTH] = strength;
 	len = hid_hw_raw_request(haptic_hdev, report, buf, len,
 				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
+	if (len < 0)
+		return len;
 
-	return len < 0 ? len : 0;
+	if (!*boot)
+		*boot = orig;
+
+	return 0;
 }
 
-static int apple_taptic_set_click_strength(struct hid_device *haptic_hdev,
-					   struct apple_taptic *taptic)
+static void apple_taptic_get_dt_strength(struct hid_device *haptic_hdev,
+					 u8 strength[ARRAY_SIZE(apple_taptic_waveforms)])
 {
-	static const u8 waveforms[] = {
-		APPLE_TAPTIC_PRESS_WAVEFORM,
-		APPLE_TAPTIC_RELEASE_WAVEFORM,
-	};
 	struct device_node *np __free(device_node) = NULL;
-	u32 strength[ARRAY_SIZE(waveforms)] = { };
+	u32 val[ARRAY_SIZE(apple_taptic_waveforms)] = { };
 	unsigned int i;
 	int ret = -EINVAL;
-	int err = 0;
 
-	lockdep_assert_held(&taptic->lock);
+	memset(strength, 0, ARRAY_SIZE(apple_taptic_waveforms));
 
 	if (haptic_hdev->dev.parent)
 		np = of_get_child_by_name(haptic_hdev->dev.parent->of_node,
 					  "actuator");
 	if (np)
 		ret = of_property_read_u32_array(np, "apple,click-strength",
-						 strength, ARRAY_SIZE(strength));
+						 val, ARRAY_SIZE(val));
 	if (ret && ret != -EINVAL)
 		hid_warn(haptic_hdev, "invalid apple,click-strength (%d)\n", ret);
-	for (i = 0; !ret && i < ARRAY_SIZE(strength); i++)
-		if (!strength[i] || strength[i] > U8_MAX) {
+	for (i = 0; !ret && i < ARRAY_SIZE(val); i++)
+		if (!val[i] || val[i] > U8_MAX) {
 			hid_warn(haptic_hdev, "invalid apple,click-strength (%d)\n",
 				 -ERANGE);
 			ret = -ERANGE;
 		}
-	if (ret)
-		memset(strength, 0, sizeof(strength));
+	if (!ret)
+		for (i = 0; i < ARRAY_SIZE(val); i++)
+			strength[i] = val[i];
+}
 
-	for (i = 0; i < ARRAY_SIZE(waveforms); i++)
+static int apple_taptic_set_click_strength(struct hid_device *haptic_hdev,
+					   struct apple_taptic *taptic)
+{
+	u8 strength[ARRAY_SIZE(apple_taptic_waveforms)];
+	unsigned int i;
+	int ret;
+	int err = 0;
+
+	lockdep_assert_held(&taptic->lock);
+
+	apple_taptic_get_dt_strength(haptic_hdev, strength);
+	for (i = 0; i < ARRAY_SIZE(apple_taptic_waveforms); i++)
 		if (taptic->user_strength[i])
 			strength[i] = taptic->user_strength[i];
 
@@ -253,19 +274,74 @@ static int apple_taptic_set_click_strength(struct hid_device *haptic_hdev,
 	    !taptic->boot_strength[1])
 		return 0;
 
-	for (i = 0; i < ARRAY_SIZE(waveforms); i++) {
-		ret = apple_taptic_set_strength(haptic_hdev, waveforms[i],
+	for (i = 0; i < ARRAY_SIZE(apple_taptic_waveforms); i++) {
+		ret = apple_taptic_set_strength(haptic_hdev,
+						apple_taptic_waveforms[i],
 						strength[i],
 						&taptic->boot_strength[i]);
 		if (ret) {
 			hid_warn(haptic_hdev,
 				 "cannot set the strength of click waveform 0x%02x (%d)\n",
-				 waveforms[i], ret);
+				 apple_taptic_waveforms[i], ret);
 			err = err ?: ret;
 		}
 	}
 
 	return err;
+}
+
+static int apple_taptic_update_click_strength(struct hid_device *haptic_hdev,
+					      struct apple_taptic *taptic,
+					      const u8 new_strength[2])
+{
+	u8 dt[ARRAY_SIZE(apple_taptic_waveforms)];
+	u8 target[ARRAY_SIZE(apple_taptic_waveforms)];
+	u8 prev[ARRAY_SIZE(apple_taptic_waveforms)];
+	unsigned int i;
+	int ret, rollback_ret;
+
+	lockdep_assert_held(&taptic->lock);
+
+	apple_taptic_get_dt_strength(haptic_hdev, dt);
+	for (i = 0; i < ARRAY_SIZE(apple_taptic_waveforms); i++) {
+		target[i] = new_strength[i] ?: dt[i];
+		prev[i] = taptic->user_strength[i] ?: dt[i];
+	}
+
+	/* Nothing asked for and nothing to take back: leave the firmware alone. */
+	if (!target[0] && !target[1] && !taptic->boot_strength[0] &&
+	    !taptic->boot_strength[1]) {
+		memcpy(taptic->user_strength, new_strength,
+		       sizeof(taptic->user_strength));
+		return 0;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(apple_taptic_waveforms); i++) {
+		ret = apple_taptic_set_strength(haptic_hdev,
+						apple_taptic_waveforms[i],
+						target[i],
+						&taptic->boot_strength[i]);
+		if (ret) {
+			hid_warn(haptic_hdev,
+				 "cannot set the strength of click waveform 0x%02x (%d)\n",
+				 apple_taptic_waveforms[i], ret);
+			while (i--) {
+				u8 wf = apple_taptic_waveforms[i];
+
+				rollback_ret = apple_taptic_set_strength(haptic_hdev, wf, prev[i],
+									 &taptic->boot_strength[i]);
+				if (rollback_ret)
+					hid_warn(haptic_hdev,
+						 "cannot restore click waveform 0x%02x (%d)\n",
+						 wf, rollback_ret);
+			}
+			return ret;
+		}
+	}
+
+	memcpy(taptic->user_strength, new_strength,
+	       sizeof(taptic->user_strength));
+	return 0;
 }
 
 /*
@@ -314,8 +390,7 @@ static ssize_t click_strength_store(struct device *dev,
 		return -EINVAL;
 
 	guard(mutex)(&taptic->lock);
-	memcpy(taptic->user_strength, strength, sizeof(strength));
-	ret = apple_taptic_set_click_strength(haptic_hdev, taptic);
+	ret = apple_taptic_update_click_strength(haptic_hdev, taptic, strength);
 
 	return ret ?: count;
 }
