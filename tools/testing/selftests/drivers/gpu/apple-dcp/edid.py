@@ -115,7 +115,7 @@ struct apple_dcp {
     bool v27_j714s, v27_sleep_transport; struct apple_dcp_afkep *sleep_v27_ep[0x20], *panelav[0x20];
     enum { DCP_V27_TX_LIVE, DCP_V27_TX_REPLIES, DCP_V27_TX_PANEL_OPEN } sleep_v27_closed;
     /* Not a dcpext and no external output: none of these scenarios is an external processor. */
-    bool dcpext,ext26_services_open,ext26_client_open,ext26_edid_tried; unsigned int nr_typec_routes; void *fixed_phy;
+    bool dcpext; bool ext26_services_open,ext26_client_open,ext26_edid_tried; unsigned int nr_typec_routes; void *fixed_phy;
 };
 /* The rebind cases exercise the retained EDID service, not ext26 routing. */
 static bool dcp_is_ext26(const struct apple_dcp *dcp) { (void)dcp; return false; }
