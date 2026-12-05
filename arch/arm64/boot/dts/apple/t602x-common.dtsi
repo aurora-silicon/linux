@@ -476,7 +476,7 @@
 		};
 	};
 
-	gpu_cs_opp: opp-table-gpu-cs {
+	gpu_cs_opp: opp-table-gpucs {
 		compatible = "operating-points-v2";
 
 		/*
@@ -513,7 +513,7 @@
 		};
 	};
 
-	gpu_afr_opp: opp-table-gpu-afr {
+	gpu_afr_opp: opp-table-gpuafr {
 		compatible = "operating-points-v2";
 
 		/*
