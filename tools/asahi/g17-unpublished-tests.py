@@ -25,7 +25,8 @@ impl Status {fn get(&self)->i32{0}}
 impl Completion {fn status(&self)->Status{Status} fn fail_unpublished(&self,_:i32){} fn scheduler_fence(&self)->Fence{0}}
 impl Packet {fn is_published(&self)->bool{false} fn engine(&self)->Engine{Engine::Compute}}
 struct DeferredBatch;
-impl DeferredBatch {fn finish(&mut self){}}
+type PublicationBatch<'a> = DeferredBatch;
+impl DeferredBatch {fn finish_batch(&mut self){}}
 mod job {pub trait Backend{fn fail_vm(&self,error:i32);}}
 struct Backend {q:std::cell::RefCell<Queue>,owner:u64,context:Arc<Context>}
 impl job::Backend for Backend {fn fail_vm(&self,_:i32){panic!("nonfatal first submit must leave logical owner open")}}

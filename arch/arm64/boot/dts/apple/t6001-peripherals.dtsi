@@ -8,6 +8,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
+		status = "disabled";
 	};
 
 	aic_timebase: timer@28e148000 {
@@ -257,6 +258,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 798 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane1_sys>;
+		status = "disabled";
 	};
 
 	ane1_dart1: iommu@509810000 {
@@ -639,6 +641,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1128 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm1>;
+		status = "disabled";
 	};
 };
 
