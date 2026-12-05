@@ -67,6 +67,8 @@ ASAHI_TESTS = {
                                    'drop-rom-nonposted'), out()),
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
+    'g16-restart-budget-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ('ignore-charged', 'short-circuit-charge'), out()),
     'g18-stage9-worker-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['no-wait', 'signal-before-drop'], out()),
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
