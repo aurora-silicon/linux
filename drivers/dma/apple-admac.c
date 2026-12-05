@@ -1632,14 +1632,10 @@ static int admac_runtime_resume(struct device *dev)
  * client still holds (genpd gates the domain at noirq), and its client won't
  * configure it again: only a new hw_params does that.
  */
-static int __maybe_unused admac_resume_early(struct device *dev)
+static void admac_mark_lost(struct admac_data *ad)
 {
-	struct admac_data *ad = dev_get_drvdata(dev);
 	unsigned long flags;
 	int i;
-
-	if (!pm_suspend_via_firmware())
-		return 0;
 
 	mutex_lock(&ad->cache_alloc_lock);
 	ad->ctl_programmed = false;
@@ -1650,13 +1646,39 @@ static int __maybe_unused admac_resume_early(struct device *dev)
 		ad->channels[i].lost = true;
 		spin_unlock_irqrestore(&ad->channels[i].lock, flags);
 	}
+}
 
+static int admac_resume_early(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+
+	if (!pm_suspend_via_firmware())
+		return 0;
+
+	admac_mark_lost(ad);
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
+static int admac_restore_early(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+
+	if (pm_hibernate_restored_cold())
+		admac_mark_lost(ad);
+	return 0;
+}
+#endif
+
 /* Allocated channels must stay powered, including paused cyclic transfers. */
 static const struct dev_pm_ops admac_pm_ops = {
-	LATE_SYSTEM_SLEEP_PM_OPS(NULL, admac_resume_early)
+	.resume_early = pm_sleep_ptr(admac_resume_early),
+	.thaw_early = pm_sleep_ptr(admac_resume_early),
+#ifdef CONFIG_HIBERNATION
+	.restore_early = admac_restore_early,
+#else
+	.restore_early = pm_sleep_ptr(admac_resume_early),
+#endif
 	RUNTIME_PM_OPS(admac_runtime_suspend, admac_runtime_resume, NULL)
 };
 

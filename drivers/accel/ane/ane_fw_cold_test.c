@@ -305,6 +305,20 @@ static void ane_cold_sleep_test(struct kunit *test)
 	/* The device callback backstop: refuse with running firmware only. */
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_backstop(true), -EBUSY);
 	KUNIT_EXPECT_EQ(test, ane_fw_sleep_backstop(false), 0);
+
+	/* Cold-cycling maps hibernation and restore to suspend/post-suspend; warm sleep does not. */
+	KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(PM_HIBERNATION_PREPARE, false),
+			PM_SUSPEND_PREPARE);
+	KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(PM_RESTORE_PREPARE, false),
+			PM_SUSPEND_PREPARE);
+	KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(PM_POST_HIBERNATION, false),
+			PM_POST_SUSPEND);
+	KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(PM_POST_RESTORE, false),
+			PM_POST_SUSPEND);
+	KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(PM_HIBERNATION_PREPARE, true),
+			PM_HIBERNATION_PREPARE);
+	KUNIT_EXPECT_EQ(test, ane_fw_cold_sleep_event(PM_RESTORE_PREPARE, true),
+			PM_RESTORE_PREPARE);
 }
 
 /*

@@ -497,6 +497,10 @@ impl Gpu {
     }
 }
 
+/// g16 has not opted into hibernation-restore containment; it keeps its
+/// current behaviour via the no-op default.
+impl crate::gpu::HibRestoreContain for Gpu {}
+
 /// # Safety
 ///
 /// `dev` must be a device this driver is bound to, as for a PM core callback.

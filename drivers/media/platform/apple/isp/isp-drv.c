@@ -5,6 +5,7 @@
  * Copyright (C) 2023 The Asahi Linux Contributors
  */
 
+#include <linux/crc32.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
@@ -901,11 +902,31 @@ isp_check_firmware_version(struct apple_isp *isp)
 static void apple_isp_resume_work(struct work_struct *work)
 {
 	struct apple_isp *isp = container_of(work, struct apple_isp, resume_work);
+	bool cycle;
+	int err;
 
 	mutex_lock(&isp->video_lock);
 	isp->fw_sleep_stopped = false;
+	cycle = isp->fw_restore_cycle;
+	isp->fw_restore_cycle = false;
 	mutex_unlock(&isp->video_lock);
 	apple_isp_video_resume(isp);
+	if (!cycle)
+		return;
+
+	/* See apple_isp_restore(). A stream restarted above has taken the ISP already. */
+	mutex_lock(&isp->video_lock);
+	if (isp->fw_state == ISP_FW_OFF) {
+		err = apple_isp_firmware_boot(isp);
+		if (!err)
+			apple_isp_firmware_halt(isp);
+		if (err)
+			dev_warn(isp->dev, "resume from disk: start and stop to power the ISP down failed (%d)\n",
+				 err);
+		else
+			dev_info(isp->dev, "resume from disk: firmware started and stopped, ISP powered down\n");
+	}
+	mutex_unlock(&isp->video_lock);
 }
 
 /*
@@ -935,6 +956,10 @@ static struct device_node *apple_isp_indicator_node(struct device *dev)
 		return NULL;
 	return of_parse_phandle(dev->of_node, "apple,camera-indicator", 0);
 }
+
+#ifdef CONFIG_HIBERNATION
+static int apple_isp_fw_text_crc(struct apple_isp *isp, u32 *crc);
+#endif
 
 static int apple_isp_probe(struct platform_device *pdev)
 {
@@ -1107,6 +1132,22 @@ static int apple_isp_probe(struct platform_device *pdev)
 			apple_isp_free_firmware_surface(isp);
 			goto free_iommu;
 		}
+#ifdef CONFIG_HIBERNATION
+		/*
+		 * The text as the boot loader loaded it, before the firmware first
+		 * runs: a boot that resumes an image loads it the same way, while
+		 * the text of firmware that ran can differ (J815, 2026-12-05).
+		 */
+		if (isp->hw->fw_restart) {
+			err = apple_isp_fw_text_crc(isp, &isp->fw_text_crc);
+			isp->fw_text_crc_valid = !err;
+			if (err)
+				dev_warn(dev, "no firmware text CRC (%d): a resume from disk through a boot leaves the camera down\n",
+					 err);
+			else
+				dev_dbg(dev, "firmware text CRC %08x\n", isp->fw_text_crc);
+		}
+#endif
 	}
 
 	pm_runtime_get_noresume(dev);
@@ -1700,29 +1741,93 @@ static __maybe_unused int apple_isp_runtime_resume(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_HIBERNATION
 /*
- * Stop resident firmware. For a system sleep it starts again on resume where
- * it can; otherwise, or for hibernation, the camera is gone until the next
- * boot.
+ * The memory-region of the firmware text segment: the one named "text", or,
+ * where the boot loader lists the segments without names (T8142 names only
+ * the heap), the one that ends where the data segment starts, as
+ * isp_of_fw_data_region() finds the data segment before the heap.
+ */
+static int isp_of_fw_text_region(struct device *dev)
+{
+	phys_addr_t data_base, base;
+	size_t data_size, size;
+	int idx, data, count;
+
+	idx = of_property_match_string(dev->of_node, "memory-region-names",
+				       "text");
+	if (idx >= 0)
+		return idx;
+
+	data = isp_of_fw_data_region(dev);
+	if (data < 0)
+		return data;
+	if (isp_of_region_iova_idx(dev, data, &data_base, &data_size))
+		return -ENOENT;
+
+	count = of_count_phandle_with_args(dev->of_node, "memory-region", NULL);
+	for (idx = 0; idx < count; idx++) {
+		if (idx == data || isp_of_region_iova_idx(dev, idx, &base, &size))
+			continue;
+		if (size && base + size == data_base)
+			return idx;
+	}
+
+	return -ENOENT;
+}
+
+/* The CRC32 of the firmware text segment (isp_of_fw_text_region()). */
+static int apple_isp_fw_text_crc(struct apple_isp *isp, u32 *crc)
+{
+	struct resource res;
+	void *mem;
+	int idx, err;
+
+	idx = isp_of_fw_text_region(isp->dev);
+	if (idx < 0)
+		return idx;
+	err = of_reserved_mem_region_to_resource(isp->dev->of_node, idx, &res);
+	if (err)
+		return err;
+	mem = memremap(res.start, resource_size(&res), MEMREMAP_WB);
+	if (!mem)
+		return -ENOMEM;
+	*crc = crc32_le(~0, mem, resource_size(&res));
+	memunmap(mem);
+	return 0;
+}
+#endif
+
+/*
+ * Stop resident firmware. Firmware that starts again (hw->fw_restart) does so
+ * on resume, after a hibernation too if the boot that resumes the image has
+ * loaded the same text (apple_isp_restore()); its data segment and heap come
+ * from the copies kept at probe. Other resident firmware is gone until the
+ * next boot.
  */
 static void apple_isp_stop_resident(struct apple_isp *isp, bool sleep)
 {
-	bool restart = sleep && isp->hw->fw_restart;
+	bool restart = isp->hw->fw_restart;
 
 	if (!isp->hw->resident_fw)
 		return;
 
+#ifdef CONFIG_HIBERNATION
+	/* Taken at probe where the firmware data is kept; here otherwise. */
+	if (restart && !sleep && !isp->fw_text_crc_valid)
+		isp->fw_text_crc_valid = !apple_isp_fw_text_crc(isp, &isp->fw_text_crc);
+#endif
 	mutex_lock(&isp->video_lock);
 	if (isp->fw_state == ISP_FW_RUNNING) {
 		if (restart)
-			dev_dbg(isp->dev, "stopping the firmware for system sleep\n");
+			dev_dbg(isp->dev, "stopping the firmware for %s\n",
+				sleep ? "system sleep" : "hibernation");
 		else
 			dev_warn(isp->dev, "stopping the firmware for %s, the camera is unavailable until the next boot\n",
 				 sleep ? "system sleep" : "hibernation");
 		isp->fw_sleep_stopped = restart;
 	}
 	apple_isp_firmware_halt(isp);
-	/* Hibernation resumes in another boot, where that memory isn't ours. */
 	if (!restart)
 		isp->fw_state = ISP_FW_DEAD;
 	mutex_unlock(&isp->video_lock);
@@ -1777,8 +1882,8 @@ static __maybe_unused int apple_isp_freeze(struct device *dev)
 	/*
 	 * Hibernation hands the system from one kernel to another, and
 	 * firmware left running would go on using the memory of the kernel
-	 * that started it. Stop it cleanly instead; if it ran, the camera is
-	 * then unavailable until the next system boot.
+	 * that started it. Stop it cleanly instead; see apple_isp_restore()
+	 * for whether it starts again.
 	 */
 	apple_isp_stop_resident(isp, false);
 
@@ -1795,7 +1900,7 @@ static __maybe_unused int apple_isp_resume(struct device *dev)
 	 * sleep restarts from a freezable work item, once tasks thaw; without one
 	 * the firmware starts at the next stream.
 	 */
-	if (isp->fw_sleep_stopped) {
+	if (isp->fw_sleep_stopped || isp->fw_restore_cycle) {
 		queue_work(system_freezable_wq, &isp->resume_work);
 		return 0;
 	}
@@ -1804,13 +1909,62 @@ static __maybe_unused int apple_isp_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * The image was resumed by another boot. Firmware that starts again finds its
+ * text where this kernel has it, as long as that boot's loader put the same
+ * text there: otherwise it stays down until the next boot.
+ */
+static __maybe_unused int apple_isp_restore(struct device *dev)
+{
+	struct apple_isp *isp = dev_get_drvdata(dev);
+	bool kept = false;
+	u32 crc = 0;
+#ifdef CONFIG_HIBERNATION
+
+	/*
+	 * Restored in place (a test resume, or an image this boot wrote and
+	 * read back): the firmware text never left this boot's memory and the
+	 * firmware was only stopped, as for a thaw.
+	 */
+	kept = pm_hibernate_restored_in_place() ||
+	       (isp->fw_text_crc_valid && !apple_isp_fw_text_crc(isp, &crc) &&
+		crc == isp->fw_text_crc);
+#endif
+	if (isp->hw->fw_restart && !kept) {
+		mutex_lock(&isp->video_lock);
+		if (isp->fw_state != ISP_FW_DEAD)
+			dev_warn(dev, "firmware text not the same after the resume from disk (crc %08x, image %08x, valid %d), the camera is unavailable until the next boot\n",
+				 crc, isp->fw_text_crc, isp->fw_text_crc_valid);
+		isp->fw_sleep_stopped = false;
+		isp->fw_state = ISP_FW_DEAD;
+		mutex_unlock(&isp->video_lock);
+	}
+#ifdef CONFIG_HIBERNATION
+	/*
+	 * The boot that loaded the image leaves the ISP as its loader does, its
+	 * domains on with the firmware CPU running (isp_cpu, isp_cpu_core0, isp_fe,
+	 * isp_dprx), while genpd here has them off. A fresh boot powers them off when
+	 * this driver probes; this session probed long ago. A deep sleep with them on
+	 * did not complete on the J815. Booting the firmware and stopping it again,
+	 * as the first stream would, takes the ISP over and powers its domains down
+	 * in genpd's order.
+	 */
+	if (isp->hw->fw_restart && kept && pm_hibernate_restored_cold()) {
+		mutex_lock(&isp->video_lock);
+		isp->fw_restore_cycle = isp->fw_state == ISP_FW_OFF;
+		mutex_unlock(&isp->video_lock);
+	}
+#endif
+	return apple_isp_resume(dev);
+}
+
 static const struct dev_pm_ops apple_isp_pm_ops = {
 	.suspend	= pm_sleep_ptr(apple_isp_suspend),
 	.resume		= pm_sleep_ptr(apple_isp_resume),
 	.freeze		= pm_sleep_ptr(apple_isp_freeze),
 	.thaw		= pm_sleep_ptr(apple_isp_resume),
 	.poweroff	= pm_sleep_ptr(apple_isp_freeze),
-	.restore	= pm_sleep_ptr(apple_isp_resume),
+	.restore	= pm_sleep_ptr(apple_isp_restore),
 	RUNTIME_PM_OPS(apple_isp_runtime_suspend, apple_isp_runtime_resume, NULL)
 };
 

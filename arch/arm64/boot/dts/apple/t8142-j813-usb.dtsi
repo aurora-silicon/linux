@@ -25,6 +25,7 @@
 	pmgr_nub: power-management@388280000 {
 		compatible = "apple,t8142-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
 		reg = <3 0x88280000 0 0x4000>;
+		apple,aon-pmgr;
 		#address-cells = <1>;
 		#size-cells = <1>;
 

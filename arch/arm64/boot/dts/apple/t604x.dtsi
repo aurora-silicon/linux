@@ -1132,7 +1132,10 @@
 	 */
 	wdt: watchdog@50836c000 {
 		compatible = "apple,t6041-wdt", "apple,t8103-wdt";
-		reg = <0x5 0x0836c000 0x0 0x4000>;
+		reg = <0x5 0x0836c000 0x0 0x4000>,
+		      <0x5 0x0833002c 0x0 0x4>,
+		      <0x5 0x08330008 0x0 0x4>;
+		reg-names = "wdt", "reconfig", "deadline";
 		clocks = <&clkref>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 827 IRQ_TYPE_LEVEL_HIGH>;

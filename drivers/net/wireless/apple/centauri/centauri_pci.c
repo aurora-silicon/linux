@@ -464,31 +464,41 @@ static void centauri_recover_worker(struct work_struct *work)
 	struct centauri *c = container_of(to_delayed_work(work), struct centauri, recover_work);
 	struct device *dev;
 	unsigned long now = jiffies;
+	bool hib;
 	int ret;
 
+	/* A restart deferred across a sleep keeps its hibernation flag for the requeue. */
 	if (!centauri_recover_begin(c, true, 0))
 		return;
+	hib = xchg(&c->hib_restore, false);
 	dev = &c->pdev->dev;
 	mutex_lock(&c->boot_lock);
 	if (READ_ONCE(c->removing) || (!c->ipc && !c->restart_failed)) {
 		mutex_unlock(&c->boot_lock);
 		goto out;
 	}
-	if (!xchg(&c->inject_stall, false) && !c->restart_failed && !centauri_wifi_stalled(c)) {
-		mutex_unlock(&c->boot_lock);
-		dev_info(dev, "firmware fault cleared; no restart\n");
-		goto out;
+	if (hib) {
+		WRITE_ONCE(c->recover_gave_up, false);
+		dev_info(dev, "hibernation: restarting the N1\n");
+	} else {
+		if (!xchg(&c->inject_stall, false) && !c->restart_failed &&
+		    !centauri_wifi_stalled(c)) {
+			mutex_unlock(&c->boot_lock);
+			dev_info(dev, "firmware fault cleared; no restart\n");
+			goto out;
+		}
+		/* Three restarts in 30 minutes: the chip is left down rather than reset in a loop. */
+		if (c->recover_at[0] && time_before(now, c->recover_at[0] + 30 * 60 * HZ)) {
+			WRITE_ONCE(c->recover_gave_up, true);
+			mutex_unlock(&c->boot_lock);
+			dev_err(dev, "firmware stopped again after 3 restarts in 30 min; leaving Wi-Fi down until the driver is reloaded\n");
+			goto out;
+		}
+		memmove(c->recover_at, c->recover_at + 1,
+			sizeof(c->recover_at) - sizeof(c->recover_at[0]));
+		c->recover_at[ARRAY_SIZE(c->recover_at) - 1] = now;
+		dev_warn(dev, "firmware stopped; restarting the N1\n");
 	}
-	/* Three restarts in 30 minutes: the chip is left down rather than reset in a loop. */
-	if (c->recover_at[0] && time_before(now, c->recover_at[0] + 30 * 60 * HZ)) {
-		WRITE_ONCE(c->recover_gave_up, true);
-		mutex_unlock(&c->boot_lock);
-		dev_err(dev, "firmware stopped again after 3 restarts in 30 min; leaving Wi-Fi down until the driver is reloaded\n");
-		goto out;
-	}
-	memmove(c->recover_at, c->recover_at + 1, sizeof(c->recover_at) - sizeof(c->recover_at[0]));
-	c->recover_at[ARRAY_SIZE(c->recover_at) - 1] = now;
-	dev_warn(dev, "firmware stopped; restarting the N1\n");
 	ret = centauri_recover(c);
 	/* With the link up the chip can be reset again; without it nothing more can be done. */
 	c->restart_failed = ret && c->link_ready;
@@ -674,7 +684,83 @@ static int centauri_resume(struct device *dev)
 	return centauri_wifi_resume(pci_get_drvdata(to_pci_dev(dev)));
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(centauri_pm_ops, centauri_suspend, centauri_resume);
+#ifdef CONFIG_HIBERNATION
+static int centauri_freeze(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri *c = pci_get_drvdata(pdev);
+	int ret;
+
+	cancel_delayed_work_sync(&c->recover_work);
+	ret = centauri_wifi_freeze(c);
+	if (ret)
+		return ret;
+	ret = pci_save_state(pdev);
+	if (ret)
+		centauri_wifi_resume(c);
+	return ret;
+}
+
+/*
+ * Restart the N1 once the system runs again (the work queue is freezable): after a cold
+ * restore, or after the firmware did not wake from the freeze's sleep handshake. The
+ * transport stays paused until the restart replaces it, so a later freeze does not refuse.
+ */
+static int centauri_hib_restart(struct pci_dev *pdev, struct centauri *c, const char *why)
+{
+	centauri_wifi_hib_quiesce_cold(c);
+	if (PCI_FUNC(pdev->devfn))
+		return 0;
+	if (!c->warm_reset) {
+		dev_warn(&pdev->dev, "%s: warm reset unavailable; leaving N1 Wi-Fi/BT paused\n", why);
+		return 0;
+	}
+	dev_warn(&pdev->dev, "%s: restarting the N1\n", why);
+	WRITE_ONCE(c->hib_restore, true);
+	/* Deferred until the end of the transition if the PM notifier holds it off. */
+	centauri_queue_recovery(c, 0);
+	return 0;
+}
+
+/* A freeze that did not end in a cold restore: wake the running firmware, or restart it. */
+static int centauri_thaw(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri *c = pci_get_drvdata(pdev);
+	int ret = centauri_wifi_resume(c);
+
+	if (ret != -ETIMEDOUT && ret != -EIO)
+		return ret;
+	dev_warn(dev, "Wi-Fi firmware did not wake after the freeze: %d\n", ret);
+	return centauri_hib_restart(pdev, c, "hibernation thaw");
+}
+
+static int centauri_restore(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct centauri *c = pci_get_drvdata(pdev);
+
+	if (!pm_hibernate_restored_cold())
+		return centauri_thaw(dev);
+	return centauri_hib_restart(pdev, c, "hibernation restore");
+}
+#endif
+
+static const struct dev_pm_ops centauri_pm_ops = {
+	.suspend = pm_sleep_ptr(centauri_suspend),
+	.resume = pm_sleep_ptr(centauri_resume),
+#ifdef CONFIG_HIBERNATION
+	.freeze = centauri_freeze,
+	.thaw = centauri_thaw,
+	.poweroff = centauri_freeze,
+	.restore = centauri_restore,
+#else
+	.freeze = pm_sleep_ptr(centauri_suspend),
+	.thaw = pm_sleep_ptr(centauri_resume),
+	.poweroff = pm_sleep_ptr(centauri_suspend),
+	.restore = pm_sleep_ptr(centauri_resume),
+#endif
+};
 
 /* 0x1903 is the Beta (Bluetooth) function: btcentauri claims it. This driver binds functions
  * 0 and 1 (1 is enabled here, its BAR is used by the Wi-Fi code) and enables function 2's
