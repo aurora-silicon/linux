@@ -35,8 +35,6 @@
 
 	aliases {
 		serial0 = &dockchannel;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		/* The boot loader fills the N1's factory addresses through these */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
@@ -53,20 +51,21 @@
 			/* Format properties will be added by the loader */
 			/* Scanned out by the internal DCP, handed off or not. */
 			display = <&dcp>;
+			panel = <&panel>;
+			post-init-providers = <&panel>;
 			status = "disabled";
 		};
 	};
+};
 
+#include "t6050-kbd-backlight.dtsi"
+
+/ {
 	led-controller {
-		compatible = "pwm-leds";
-
-		/* ADT /arm-io/pwm0/kbd-backlight: default-hz 25000 */
+		/* Here the keyboard light keeps its "apple::" name and no boot state */
 		led-0 {
-			pwms = <&fpwm0 0 40000>;
 			label = "apple::kbd_backlight";
-			function = LED_FUNCTION_KBD_BACKLIGHT;
-			color = <LED_COLOR_ID_WHITE>;
-			max-brightness = <255>;
+			/delete-property/ default-state;
 		};
 
 		/*
@@ -298,23 +297,6 @@
 };
 
 /*
- * The PMU's RTC and its alarm. The four boards' ADTs (27.2) give the PMU
- * (nub-spmi0/spmi-abbeyL1) the same registers: info-rtc (0x2002),
- * info-rtc_alarm_offset (0x2008), info-rtc_irq_mask_offset (0x200e),
- * info-rtc_alarm_ctrl (0x2000) and info-rtc_scrpad (0x2100), the registers of
- * the T6041 PMU. It raises no interrupt on this SoC: an armed alarm can only
- * wake the machine from a firmware sleep, not from s2idle.
- */
-&pmu {
-	pmu_rtc: rtc {
-		compatible = "apple,t6050-pmu-rtc", "apple,t6041-pmu-rtc";
-		nvmem-cells = <&rtc_offset>;
-		nvmem-cell-names = "rtc_offset";
-		wakeup-source;
-	};
-};
-
-/*
  * SMC sensors, as on J714s: the shared fan, power, voltage and current keys,
  * plus every readable float T* key through apple,discover-temperatures in
  * t6050-die0.dtsi. A key this SMC lacks only drops its channel. Discovery
@@ -351,10 +333,6 @@
  */
 &dockchannel {
 	apple,tx-never-wait;
-	status = "okay";
-};
-
-&fpwm0 {
 	status = "okay";
 };
 
@@ -514,4 +492,8 @@
 /* macOS offers High Power mode on all 14- and 16-inch M5 Pro/Max MacBook Pros */
 &clpc {
 	apple,high-power-mode;
+};
+
+&aop_accel {
+	label = "accel-base";
 };

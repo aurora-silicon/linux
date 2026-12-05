@@ -70,6 +70,13 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j713.bin";
+		/* Touch states and path IDs verified against live 0x75 captures. */
+		apple,touch-states;
+		/*
+		 * Hand classes past 12 mm on two reports, any contact past 22 mm
+		 * at once (fingers reach 11.1 mm on Linux, typing palms start at 12.3 mm).
+		 */
+		apple,palm-tool-area = <1200 2200>;
 	};
 };
 
@@ -177,22 +184,6 @@
 	reg = <0x4 0x8a340000 0x0 0x20000>,
 	      <0x3 0x8079c880 0x0 0x4>;
 	reg-names = "dart", "gapf";
-};
-
-&ane_dart0 {
-	status = "okay";
-};
-
-&ane_dart1 {
-	status = "okay";
-};
-
-&ane_dart2 {
-	status = "okay";
-};
-
-&ane {
-	status = "okay";
 };
 
 /*

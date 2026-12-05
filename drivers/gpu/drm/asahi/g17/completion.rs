@@ -23,6 +23,7 @@ use core::sync::atomic::{
     fence as barrier, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use kernel::{
+    bindings,
     dma_fence::{Fence, FenceContexts, RawDmaFence, UserFence},
     new_mutex,
     prelude::*,
@@ -587,6 +588,44 @@ impl Completion {
         )
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn test_pair(
+        contexts: &FenceContexts,
+        status: &Arc<VmStatus>,
+    ) -> Result<(Arc<Self>, Fence)> {
+        let (output, handle) = HostOutput::test_pair(contexts, status, false, false)?;
+        let client = Arc::new(crate::usage::Client::new(), GFP_KERNEL)?;
+        let usage = Arc::new(crate::usage::Lane::new(client), GFP_KERNEL)?;
+        let completion = Arc::pin_init(
+            pin_init!(Self {
+                status: status.clone(),
+                output,
+                terminal: None,
+                compute: None,
+                m5_compute <- new_mutex!(None, "M5 queue timestamps"),
+                is_compute: true,
+                feed: None,
+                context_id: 0,
+                usage,
+                sources: None,
+                vm_job <- new_mutex!(None, "G17 command VM pin"),
+                render <- new_mutex!(None, "G17 command render lease"),
+                signalled: AtomicBool::new(false),
+                retirement_queued: AtomicBool::new(false),
+                accepted: AtomicBool::new(false),
+                timeout_error: AtomicI32::new(0),
+                replays: AtomicU8::new(0),
+                replay_timeout: AtomicBool::new(false),
+                blamed: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
+                firmware_consumer: AtomicBool::new(false),
+                class: AtomicU8::new(0),
+            }),
+            GFP_KERNEL,
+        )?;
+        Ok((completion, handle))
+    }
+
     pub(crate) fn fence(&self) -> Fence {
         Fence::from_fence(&self.output.output().fence)
     }
@@ -594,6 +633,17 @@ impl Completion {
         self.terminal
             .as_ref()
             .map_or_else(|| self.fence(), |fence| Fence::from_fence(fence))
+    }
+    /// Lock-free status of [`Self::scheduler_fence`], avoiding a `dma_fence_get`/`dma_fence_put`
+    /// round-trip when the caller only inspects readiness or failure.
+    pub(crate) fn scheduler_fence_status(&self) -> i32 {
+        unsafe extern "C" {
+            fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
+        }
+        let fence = self.terminal.as_ref().unwrap_or(&self.output.output().fence);
+        // SAFETY: `self` owns the live private `CompletionFence` throughout this read, and
+        // `CompletionFence` has no polling `signaled` callback.
+        unsafe { asahi_g17_completion_fence_status(fence.raw()) }
     }
     pub(crate) fn publication(&self) -> Option<Arc<Publication>> {
         self.output.publication()
@@ -915,6 +965,20 @@ impl Completion {
         }
     }
 
+    /// Called under the device mutex and render lock when recovery parks the render for replay.
+    pub(crate) fn note_render_parked_for_replay(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_parked_for_replay();
+        }
+    }
+
+    /// Called under the device mutex and render lock when an executed render retires normally.
+    pub(crate) fn note_render_executed(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_executed();
+        }
+    }
+
     /// Called under the device mutex before deferring the error signal.
     pub(crate) fn quarantine_render(&self) {
         if let Some(lease) = self.render.lock().as_ref() {
@@ -1008,11 +1072,11 @@ impl Completion {
             // render its fragment pass in the second.
             if self.is_compute {
                 if let Some([start, end]) = compute {
-                    feed.note_pass(start, end);
+                    feed.note_pass(self.context_id, start, end);
                     feed.note_work(self.context_id, start, end);
                 }
             } else {
-                feed.note_pass(ticks[2], ticks[3]);
+                feed.note_pass(self.context_id, ticks[2], ticks[3]);
                 // The whole render, from the first of its two halves that ran to the last.
                 let start = [ticks[0], ticks[2]].into_iter().filter(|&tick| tick != 0).min();
                 feed.note_work(self.context_id, start.unwrap_or(0), ticks[1].max(ticks[3]));
