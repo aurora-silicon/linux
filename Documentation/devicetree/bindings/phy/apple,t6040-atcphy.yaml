@@ -114,7 +114,8 @@ properties:
     description: >
       USB and DisplayPort lane connections to the Type-C connector, and the
       link to the USB3 controller, in place of port. Absent on a fixed
-      DisplayPort PHY.
+      DisplayPort PHY. A PHY wired to a fixed on-board USB hub has no
+      connector and only the controller link (port@1).
 
     properties:
       port@0:
@@ -125,8 +126,11 @@ properties:
         $ref: /schemas/graph.yaml#/properties/port
         description: The SuperSpeed (PIPE) link to the USB controller.
 
-    required:
-      - port@0
+    anyOf:
+      - required:
+          - port@0
+      - required:
+          - port@1
 
   apple,tunable-axi2af:
     $ref: "#/$defs/apple,tunable"
