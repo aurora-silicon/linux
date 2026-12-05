@@ -1512,7 +1512,12 @@ impl Runtime {
         if !inner.state.healthy() {return Err(EIO);}
         if inner.sleep_held {return Err(EAGAIN);}
         if vm_failed(&packet) {return Err(EIO);}
-        if packet.commands.is_empty() || packet.commands.len()>256 {
+        if packet.commands.is_empty() {
+            drop(guard);
+            packet.retired();
+            return Ok(());
+        }
+        if packet.commands.len()>256 {
             pr_err!("M3 submit limit: commands={} maximum=256\n",packet.commands.len());
             return Err(E2BIG);
         }

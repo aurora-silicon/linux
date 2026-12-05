@@ -1047,9 +1047,6 @@ impl Runtime {
     /// notifications run the service, which retires it and publishes the rest.
     pub(crate) fn submit(self: &Arc<Self>, packet: Arc<Packet>) -> Result {
         if !self.healthy() { return Err(EIO); }
-        if packet.commands.is_empty() {
-            return Err(ENOTSUPP);
-        }
         // A VM that lost its context (a recovery found it guilty, or its work failed) runs
         // nothing more on the GPU.
         if vm_failed(&packet) { return Err(EIO); }
@@ -1057,6 +1054,11 @@ impl Runtime {
         let state = Option::as_mut(&mut *guard).ok_or(ENODEV)?;
         if !self.healthy() { return Err(EIO); }
         if !state.accepting { return Err(ENODEV); }
+        if packet.commands.is_empty() {
+            drop(guard);
+            packet.retired();
+            return Ok(());
+        }
         let start = usize::from(
             state.pending.first().is_some_and(|(_, idx)| *idx != 0)
                 || state.waiting_bind.is_some(),

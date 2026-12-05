@@ -405,7 +405,7 @@ impl queue::Queue for Queue {
                 pr_err!("M3 compute rejected: flags={:#x} samplers={} heap={:#x} attachments={} timestamps={}/{}\n",payload.flags,payload.sampler_count,payload.sampler_heap,attachments.as_slice().len(),payload.timestamps.start.handle,payload.timestamps.end.handle);
                 return Err(ENOTSUPP);
             }
-            visibility.push(payload.flags & wide !=0,GFP_KERNEL)?;
+            let wide_vis = payload.flags & wide != 0;
             // The common translator validates the original command/attachment
             // addresses; this M3 scheduling hint changes none of them.
             payload.flags &= !wide;
@@ -420,21 +420,28 @@ impl queue::Queue for Queue {
                     })?;
                 core::mem::replace(&mut payload.helper,empty)
             } else {empty};
-            render_attachments.push([crate::m3::agx_attachments::Attachments::EMPTY;2],GFP_KERNEL)?;
-            flushes.push(encode_attachments(&self.vm,&attachments)?,GFP_KERNEL)?;
+            let flush = encode_attachments(&self.vm,&attachments)?;
             let c=agx_uapi::translate_compute_command(payload,attachments,
                 agx_uapi::QueueUscWindow{base:self.usc,user_start:0x4000,user_end:(1u64<<42)-0x8000},
                 &AddressSpace(&self.vm)).map_err(|e| {
                     pr_err!("M3 compute translation rejected {:?}: stream={:#x}..{:#x} helper={:?} samplers={} heap={:#x}\n",e,payload.control_stream_base,payload.control_stream_end,payload.helper,payload.sampler_count,payload.sampler_heap);
                     EINVAL
                 })?;
+            let ts = [Destination::resolve(objects,payload.timestamps.start)?,
+                Destination::resolve(objects,payload.timestamps.end)?,None,None];
+            // A zero-length compute control stream has no CDM work to submit to firmware.
+            if c.is_empty() {
+                continue;
+            }
             // The launch check decodes the 26.x G15 CDM launch format; G14 streams differ.
             #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
             if self.preempt_alloc.is_none() {
                 crate::m3::m3_client::check_compute_launches(&self.vm,&AddressSpace(&self.vm),c.control_stream_base,c.control_stream_end)?;
             }
-            timestamps.push([Destination::resolve(objects,payload.timestamps.start)?,
-                Destination::resolve(objects,payload.timestamps.end)?,None,None],GFP_KERNEL)?;
+            visibility.push(wide_vis,GFP_KERNEL)?;
+            render_attachments.push([crate::m3::agx_attachments::Attachments::EMPTY;2],GFP_KERNEL)?;
+            flushes.push(flush,GFP_KERNEL)?;
+            timestamps.push(ts,GFP_KERNEL)?;
             // The translator checked the heap: at most 1024 samplers, both fields set or both zero,
             // 8-byte aligned and readable in this VM. Only a queue that encodes it admits one.
             commands.push(Command::Compute(crate::m3::agx_compute::Control{base:c.control_stream_base,end:c.control_stream_end,usc_base:self.usc,helper,
