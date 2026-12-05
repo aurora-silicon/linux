@@ -249,6 +249,48 @@ enum atcphy_lane_mode {
 #define ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_RESET_N_OV 0x200
 #define ACIOPHY_BIST_MAC_USBPHY_CFG_OV2_LN0_PWR_DOWN_OV 0x20
 
+/* T8152 BIST block (ACIOPHY_BIST_BLK) */
+#define ACIOPHY_T8152_BIST_CFG0 0x2400
+#define ACIOPHY_T8152_BIST_CFG0_CLOCK_EN BIT(0)
+#define ACIOPHY_T8152_BIST_CFG0_USB_REGSYNC BIT(6)
+
+#define ACIOPHY_T8152_BIST_CFG2 0x240c
+#define ACIOPHY_T8152_BIST_CFG2_LN0_PHY_STATUS_RE BIT(0)
+
+#define ACIOPHY_T8152_BIST_STATUS1 0x24a0
+#define ACIOPHY_T8152_BIST_STATUS1_LN0_PHY_STATUS BIT(6)
+#define ACIOPHY_T8152_BIST_STATUS1_LN0_PHY_STATUS2 BIT(7)
+
+#define ACIOPHY_T8152_BIST_OV1 0x24b0
+#define ACIOPHY_T8152_BIST_OV1_LN0_PIPE_RESET_N BIT(0)
+#define ACIOPHY_T8152_BIST_OV1_LN0_PWR_DOWN GENMASK(8, 5)
+
+#define ACIOPHY_T8152_BIST_OV2 0x24b8
+#define ACIOPHY_T8152_BIST_OV2_LN0_PIPE_RESET_N_OV BIT(5)
+#define ACIOPHY_T8152_BIST_OV2_LN0_UNK6 BIT(6)
+#define ACIOPHY_T8152_BIST_OV2_LN0_PWR_DOWN_OV BIT(9)
+#define ACIOPHY_T8152_BIST_OV2_LN0_UNK10 BIT(10)
+#define ACIOPHY_T8152_BIST_OV2_LN0                                           \
+	(ACIOPHY_T8152_BIST_OV2_LN0_PIPE_RESET_N_OV |                         \
+	 ACIOPHY_T8152_BIST_OV2_LN0_UNK6 |                                    \
+	 ACIOPHY_T8152_BIST_OV2_LN0_PWR_DOWN_OV |                             \
+	 ACIOPHY_T8152_BIST_OV2_LN0_UNK10)
+
+/* T8152 lane power controls in the always-on top block (ACIOPHY_TOP_AON_BLK) */
+#define ACIOPHY_T8152_AON_LANE(n) (0x1e18 + 4 * (n))
+#define ACIOPHY_T8152_AON_LANE0 ACIOPHY_T8152_AON_LANE(0)
+#define ACIOPHY_T8152_AON_LANE_CLAMP_EN BIT(0)
+#define ACIOPHY_T8152_AON_LANE_SLEEP_SMALL BIT(1)
+#define ACIOPHY_T8152_AON_LANE_SLEEP_BIG BIT(2)
+#define ACIOPHY_T8152_AON_LANE_AHB_RESET_N BIT(5)
+
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2 0x1e24
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_BIG BIT(6)
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_SMALL BIT(8)
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_CLAMP_EN BIT(10)
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_SMALL(n) BIT(12 + 2 * (n))
+#define ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_BIG(n) BIT(16 + 2 * (n))
+
 #define ACIOPHY_SLEEP_CTRL 0x1b0
 #define ACIOPHY_SLEEP_CTRL_TX_BIG GENMASK(1, 0)
 #define ACIOPHY_SLEEP_CTRL_TX_BIG_OV GENMASK(3, 2)
@@ -273,6 +315,16 @@ enum atcphy_lane_mode {
 #define ATCPHY_MISC 0x20008
 #define ATCPHY_MISC_RESET_N BIT(0)
 #define ATCPHY_MISC_LANE_SWAP BIT(2)
+
+/*
+ * T8152 has the USB controller's DARTs at 0x20000 and 0x40000 of its ATC
+ * window, and the power and reset block (ATCPHY_CFG_BLK) follows at 0x60000.
+ * There the lane swap is bit 1 of 0x60008, and the reset the power-up releases
+ * first is bit 0 of the always-on sync reset at 0x60030.
+ */
+#define ATCPHY_T8152_CFG_OFFSET 0x40000
+#define ATCPHY_T8152_MISC_LANE_SWAP BIT(1)
+#define ATCPHY_T8152_SYNC_RESET 0x60030
 
 #define ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0 0x7000
 #define DP_PMA_BYTECLK_RESET BIT(0)
@@ -556,6 +608,13 @@ enum atcphy_lane_mode {
 #define USB2PHY_SIG_VBUSVLDEXT_FORCE_EN BIT(3)
 #define USB2PHY_SIG_HOST (7 << 12)
 #define USB2PHY_SIG_HOST_T8132 GENMASK(6, 4)
+#define USB2PHY_SIG_HOSTDISCONNECT BIT(24)
+
+#define USB2PHY_CFG0 0x10
+#define USB2PHY_CFG1 0x14
+#define USB2PHY_CFG2 0x18
+
+#define USB2EVT_UTMI_CNT 0x20
 
 #define PIPEHANDLER_T8132_USB2_CONFIG 0x44
 #define PIPEHANDLER_T8132_USB2_CONFIG_EN BIT(2)
@@ -596,6 +655,7 @@ enum atcphy_generation {
 	ATCPHY_GENERATION_T8103,
 	ATCPHY_GENERATION_T8122,
 	ATCPHY_GENERATION_T8132,
+	ATCPHY_GENERATION_T8152,
 };
 
 enum atcphy_dp_link_rate {
@@ -675,10 +735,22 @@ struct apple_atcphy;
 
 /**
  * struct atcphy_hw - SoC-specific PHY description
- * @configure_post_tunable: Generation-specific setup after the tunables
+ * @configure_post_tunable: Generation-specific setup after the tunables, if any
  * @gen: Register programming generation
- * @aciophy_lane_mode: Lane mode register offset
+ * @aciophy_lane_mode: Lane mode register offset, or zero to leave the lane
+ *                     mode alone (T8152 sets its lanes up through the crossbar)
  * @aciophy_crossbar: Crossbar register offset
+ * @cfg_offset: Offset of the power and reset block (ATCPHY_POWER_CTRL,
+ *              ATCPHY_POWER_STAT, ATCPHY_MISC) from where those definitions
+ *              place it
+ * @sync_reset: Register whose bit 0 is the reset the PHY's power-up releases
+ *              first and its power-down asserts last, instead of
+ *              ATCPHY_MISC_RESET_N, or zero
+ * @lane_swap: Lane swap bit in ATCPHY_MISC, or zero for ATCPHY_MISC_LANE_SWAP
+ * @cio_lane_swap: CIO (USB4) mode sets @lane_swap for a reversed plug as well,
+ *                 next to the swapped crossbar
+ * @typec_cio_only: On a Type-C port the PHY runs only CIO (USB4) mode, see
+ *                  apple_atcphy.cio_only
  * @has_usb4: A USB4/Thunderbolt controller sits behind the PHY
  * @usb2_only: Uses the USB2 subset unless its banked SuperSpeed resources exist
  * @usb2phy_sig_host: Host role field mask, or zero for the original layout
@@ -686,11 +758,15 @@ struct apple_atcphy;
  * @pipe_mux_data: PIPE data selection field mask
  * @has_usb2phy_reg: The PHY has the secondary eUSB2 register bank (T8140)
  * @has_t8140_dp: Uses the T8140 DisplayPort tunable bundle
- * @optional_tunables: The bootloader may leave out the common-a tunables (this
- *                     generation has none) and the SuperSpeed tunables; USB2
- *                     still works without the latter
+ * @optional_tunables: The bootloader may leave out the common-a tunables (T8122
+ *                     has none) and the SuperSpeed tunables (an older loader
+ *                     copies no T8152 ones); the PHY still probes, and USB2
+ *                     works without the latter
  * @park_pipe_unlocked: A stopped controller may park without a PIPE handshake
  * @clear_boot_hold: Release the boot PIPE hold before dummy backend selection
+ * @pipe_lock_unacked: The PIPE handler takes the lock request but never
+ *                     acknowledges it, so the PIPE changes under the request
+ *                     without waiting for the acknowledge
  * @dp_banked_tunables: DisplayPort requires separate LIOA/common calibration
  * @dp_t8122: DisplayPort runs the T8122 AUX, AUSPLL and lane sequences
  * @park_dummy_phy: Enable the dummy PIPE backend whenever the PIPE is parked on
@@ -700,16 +776,29 @@ struct apple_atcphy;
  *                        sleep, or at runtime with @idle_power_off, which
  *                        resets the block; bring the tracked state back once
  *                        the domain is on again
- * @idle_power_off: Let an idle PHY runtime-suspend, so that its power domain
- *                  can also drop while the system runs, see atcphy_rpm_get().
- *                  Only for PHYs without DisplayPort, whose phy ops and tunnel
- *                  calls take no runtime PM reference
+ * @sleep_drops_common: Deep sleep lowers the common power domain behind
+ *                      genpd's back, so resume must mark @pd_was_off even
+ *                      without a genpd power-off notification
+ * @idle_power_off: Default-enable runtime idle power-off even when the DT
+ *                  node lacks @apple,idle-power-off (for older T8132 DTs);
+ *                  other PHYs with @restore_after_pd_off require
+ *                  @apple,idle-power-off, and the DT power-domain hierarchy
+ *                  must still allow power-off, see atcphy_rpm_get()
+ * @no_ss_device: No SuperSpeed device mode. .validate refuses PHY_MODE_USB_DEVICE
+ *                on the USB3 PHY, so that the controller sets itself up as a
+ *                high-speed device, and a device role keeps the lanes off USB3
+ *                (usb2_device in struct apple_atcphy)
  */
 struct atcphy_hw {
 	void (*configure_post_tunable)(struct apple_atcphy *, enum atcphy_mode);
 	enum atcphy_generation gen;
 	int aciophy_lane_mode;
 	int aciophy_crossbar;
+	u32 cfg_offset;
+	u32 sync_reset;
+	u32 lane_swap;
+	bool cio_lane_swap;
+	bool typec_cio_only;
 	bool has_usb4;
 	bool usb2_only;
 	u32 usb2phy_sig_host;
@@ -723,8 +812,11 @@ struct atcphy_hw {
 	bool park_pipe_unlocked;
 	bool park_dummy_phy;
 	bool clear_boot_hold;
+	bool pipe_lock_unacked;
 	bool restore_after_pd_off;
+	bool sleep_drops_common;
 	bool idle_power_off;
+	bool no_ss_device;
 };
 
 enum atcphy_t8132_bank {
@@ -796,10 +888,28 @@ struct atcphy_cio_sleep {
  *           behind the T6030 HDMI port; it maps only its core window
  * @fixed_usb2: The USB2 pairs go to a fixed hub on the USB controller, which
  *              stays in host mode; the PHY provides USB2 from probe on
+ * @fixed_usb3: The SuperSpeed lanes go straight to a USB3 device or hub, with
+ *              no Type-C mux in between (apple,fixed-usb3): the PHY runs USB3
+ *              on lane 0 from probe on and provides only the USB3 PHY of the
+ *              controller, which is a host; its USB2 side and its reset are
+ *              left to the bootloader
+ * @cio_only: A Type-C port on which the PHY runs CIO (USB4) mode alone
+ *            (atcphy_hw.typec_cio_only): its DisplayPort mode is the display
+ *            driver's, which powers the DP PHY while it drives the PHY itself,
+ *            and its USB2 side is left to the bootloader. See
+ *            atcphy_cio_mux_set().
+ * @cio_pds: The power domains of a @cio_only PHY, in power-up order
+ * @cio_powered: The PHY holds @cio_pds for CIO mode
+ * @display_owned: The display driver drives a @cio_only PHY and holds @cio_pds
+ *                 through the DP PHY, or the bootloader left it driving a
+ *                 display, which the display driver takes over
  * @typec_mode: Mode the Type-C mux last asked for; a fixed-hub port returns to
  *              it when the PHY is brought back up after a power-off
  * @host_active: dwc3 has selected host mode on the USB3 PHY; a fixed-hub port
  *               then routes the PIPE itself on later Type-C mode changes
+ * @dwc3_running: dwc3 is out of the reset this PHY provides, in either role; follows
+ *                the reset controller's assert/deassert only, not the register (the
+ *                sleep hibernation steps toggle DWC3_RESET_N within one controller run)
  * @usb3_port_off: The SuperSpeed root port of a fixed-hub controller was powered
  *                 off for a PIPE or lane change and is not powered on again yet
  * @usb3_port_work: Retries the power-on of @usb3_port_off after a USB failure
@@ -836,6 +946,13 @@ struct atcphy_cio_sleep {
  * @idle_rpm: An idle PHY runtime-suspends, see atcphy_rpm_get()
  * @rpm_held: A runtime PM reference is held while busy, see atcphy_rpm_busy();
  *            under @lock
+ * @pd_hold: Second, syscore, consumer of the PHY's own power domain (T8132), so
+ *           that a CIO-mode port can keep the domain on across suspend-to-idle,
+ *           see atcphy_cio_can_hold()
+ * @pd_hold_sleep: This suspend-to-idle keeps the domain on through @pd_hold;
+ *                 under @lock
+ * @pd_hold_released: @pd_hold is counted as suspended for this system sleep;
+ *                    under @lock
  * @regs: Memory-mapped registers
  * @regs.core: Core registers
  * @regs.axi2af: AXI to Apple Fabric interface registers
@@ -881,6 +998,13 @@ struct apple_atcphy {
 	const struct atcphy_hw *hw;
 	/* T8132 keeps USB2 support when its optional SuperSpeed banks are absent. */
 	bool t8132_ss;
+	/*
+	 * No SuperSpeed device mode (hw->no_ss_device): while the controller
+	 * holds the device role, the lanes run USB2 instead of a partner's
+	 * SuperSpeed mode. Cleared when the USB3 PHY powers off or the
+	 * controller switches to host mode.
+	 */
+	bool usb2_device;
 	/* Only this driver's admitted common-power epoch may be stopped. */
 	bool t8132_common_owned;
 	/* A touched failure has no qualified partial rollback or retry. */
@@ -897,6 +1021,7 @@ struct apple_atcphy {
 	struct apple_tunable *t8132_cio[T8132_CIO_NR];
 	bool cio_tunables;
 	bool ss_tunables;
+	bool usb3_tunables;
 	bool dp_tunables;
 	bool aux_power_requested;
 	bool mode_dirty;
@@ -910,8 +1035,18 @@ struct apple_atcphy {
 	bool dp_presets_valid[5];
 	bool dp_only;
 	bool fixed_usb2;
+	bool fixed_usb3;
+	bool cio_only;
+	struct dev_pm_domain_list *cio_pds;
+	bool cio_powered;
+	bool display_owned;
+	bool dp_usb3_wanted;
+	bool dp_usb3_active;
+	u8 dp_lanes;
+	u8 dp_usb3_lane;
 	enum atcphy_mode typec_mode;
 	bool host_active;
+	bool dwc3_running;
 	/*
 	 * The controller sleeps in place for this system sleep, the SuperSpeed side is checked
 	 * against the mux after it, and the controller is in hibernation now.
@@ -952,11 +1087,15 @@ struct apple_atcphy {
 	bool t8103_dummy_pending;
 	bool t8103_usb3_retry;
 	bool t8103_usb3_workaround;
+	bool usb2_need_reset;
 
 	struct notifier_block pd_nb;
 	bool pd_was_off;
 	bool idle_rpm;
 	bool rpm_held;
+	struct device *pd_hold;
+	bool pd_hold_sleep;
+	bool pd_hold_released;
 
 	bool tunnel_dual_stream;
 	bool tunnel_routes_present;
@@ -982,6 +1121,7 @@ struct apple_atcphy {
 		void __iomem *axi2af;
 		void __iomem *usb2phy;
 		void __iomem *usb2phy_reg;
+		void __iomem *usb2evt;
 		void __iomem *pipehandler;
 		void __iomem *lpdptx;
 		void __iomem *pwrctl;
@@ -1276,6 +1416,122 @@ static inline u32 core_read32(struct apple_atcphy *atcphy, u32 reg)
 	return readl(atcphy->regs.core + reg);
 }
 
+/* A register of the power and reset block, see atcphy_hw.cfg_offset */
+static inline u32 atcphy_cfg(const struct apple_atcphy *atcphy, u32 reg)
+{
+	return reg + atcphy->hw->cfg_offset;
+}
+
+static inline u32 atcphy_lane_swap(const struct apple_atcphy *atcphy)
+{
+	return atcphy->hw->lane_swap ?: ATCPHY_MISC_LANE_SWAP;
+}
+
+/* T8152: the lanes a mode runs on; USB3 uses lane 0 (normal) or 1 (reversed), CIO uses both */
+static unsigned int atcphy_lane_mask_t8152(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	if (mode == APPLE_ATCPHY_MODE_USB4 || mode == APPLE_ATCPHY_MODE_TBT)
+		return BIT(0) | BIT(1);
+	return atcphy->swap_lanes ? BIT(1) : BIT(0);
+}
+
+/*
+ * T8152 keeps a lane's registers in AHB reset until the lane is powered up on
+ * its own, and they drop their tunables meanwhile. Power the lanes of the mode
+ * up after the common-a tunables, one after the other: lane 0 for normal USB3
+ * (and a fixed-USB3 port), lane 1 for reversed USB3, and both lanes in CIO
+ * mode. Each gets its LFPS receivers, then goes out of sleep, unclamped and
+ * out of AHB reset. Set the crossbar right after, before the remaining
+ * tunables, as the T8152 sequence does: 0x110/0x111 for USB3 (USB3+DP with
+ * single PMA 0x008), and 0 or 1 for CIO by the plug orientation.
+ * atcphy_configure_lanes() writes the same value again later.
+ */
+static void atcphy_lanes_up_t8152(struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	const struct atcphy_mode_configuration *mode_cfg = atcphy_get_mode_config(atcphy, mode);
+	unsigned int lane_mask = atcphy_lane_mask_t8152(atcphy, mode);
+
+	for (unsigned int lane = 0; lane < 2; lane++) {
+		u32 ctrl = ACIOPHY_T8152_AON_LANE(lane);
+
+		if (!(lane_mask & BIT(lane)))
+			continue;
+		core_set32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+			   ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_SMALL(lane));
+		udelay(1);
+		core_set32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+			   ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_BIG(lane));
+		udelay(1);
+		core_set32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_SLEEP_SMALL);
+		udelay(1);
+		core_set32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_SLEEP_BIG);
+		udelay(1);
+		core_clear32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+		udelay(1);
+		core_set32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_AHB_RESET_N);
+		udelay(1);
+	}
+
+	core_mask32(atcphy, atcphy->hw->aciophy_crossbar,
+		    ACIOPHY_CROSSBAR_PROTOCOL | ACIOPHY_CROSSBAR_DP_SINGLE_PMA,
+		    FIELD_PREP(ACIOPHY_CROSSBAR_PROTOCOL, mode_cfg->crossbar) |
+		    FIELD_PREP(ACIOPHY_CROSSBAR_DP_SINGLE_PMA,
+			       mode_cfg->crossbar_dp_single_pma));
+}
+
+/*
+ * T8152: power the lanes of the current mode down as the PHY powers down, the
+ * reverse of the above, while the register bus is still out of reset (a
+ * failed power-up may not have released it). A Type-C PHY can run either lane
+ * for USB3 or both for CIO, so always power both lanes down, also after a
+ * failed power-up. Leaving a Type-C mode also clamps AUX and drops both lanes'
+ * LFPS receivers first, as the T8152 shutdown does; the lanes' power controls
+ * are always-on and keep what they are left with across the common block's
+ * power-down.
+ */
+static void atcphy_lanes_down_t8152(struct apple_atcphy *atcphy)
+{
+	unsigned int lanes = atcphy->cio_only || atcphy->mode == APPLE_ATCPHY_MODE_USB4 ||
+			     atcphy->mode == APPLE_ATCPHY_MODE_TBT ? 2 : 1;
+
+	if (!(core_read32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL)) &
+	      ATCPHY_POWER_APB_RESET_N))
+		return;
+
+	if (lanes > 1) {
+		core_set32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+			   ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_CLAMP_EN);
+		udelay(1);
+		core_clear32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+			     ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_BIG);
+		udelay(1);
+		core_clear32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+			     ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_SMALL);
+		udelay(1);
+		for (unsigned int lane = 0; lane < lanes; lane++) {
+			core_clear32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+				     ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_SMALL(lane));
+			udelay(1);
+			core_clear32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+				     ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_BIG(lane));
+			udelay(1);
+		}
+	}
+
+	for (unsigned int lane = 0; lane < lanes; lane++) {
+		u32 ctrl = ACIOPHY_T8152_AON_LANE(lane);
+
+		core_clear32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_AHB_RESET_N);
+		udelay(1);
+		core_set32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+		udelay(1);
+		core_clear32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_SLEEP_BIG);
+		udelay(1);
+		core_clear32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_SLEEP_SMALL);
+		udelay(1);
+	}
+}
+
 /* Static configuration fields already read/modified by the public DP path. */
 static void j700_dp_tunables(struct apple_atcphy *atcphy)
 {
@@ -1305,6 +1561,8 @@ static void atcphy_apply_tunables(struct apple_atcphy *atcphy, enum atcphy_mode 
 	}
 
 	apple_tunable_apply(atcphy->regs.core, atcphy->tunables.common[0]);
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8152)
+		atcphy_lanes_up_t8152(atcphy, mode);
 	apple_tunable_apply(atcphy->regs.axi2af, atcphy->tunables.axi2af);
 	apple_tunable_apply(atcphy->regs.core, atcphy->tunables.common[1]);
 
@@ -1389,6 +1647,10 @@ static int atcphy_pipehandler_lock(struct apple_atcphy *atcphy)
 	if (IS_ENABLED(CONFIG_PHY_APPLE_ATC_KUNIT_TEST))
 		KUNIT_STATIC_STUB_REDIRECT(atcphy_pipehandler_lock, atcphy);
 
+	if (atcphy->hw->pipe_lock_unacked) {
+		set32(atcphy->regs.pipehandler + PIPEHANDLER_LOCK_REQ, PIPEHANDLER_LOCK_EN);
+		return 0;
+	}
 	return atcphy_pipehandler_lock_timeout(atcphy,
 		atcphy->hw->gen == ATCPHY_GENERATION_T8132 ?
 		6000 : PIPEHANDLER_LOCK_ACK_TIMEOUT_US);
@@ -1458,6 +1720,18 @@ static void atcphy_clear_nonselected_phy_reset(struct apple_atcphy *atcphy)
 static bool atcphy_mode_is_cio(enum atcphy_mode mode)
 {
 	return mode == APPLE_ATCPHY_MODE_TBT || mode == APPLE_ATCPHY_MODE_USB4;
+}
+
+/*
+ * Whether a port in CIO mode can keep its domain, and with it the PHY state the
+ * USB4 router runs on, across suspend-to-idle: only by holding it itself, see
+ * atcphy_probe_pd_hold(). Not through a router: a board need not have one (the
+ * J604 has CIO tunables and no ACIO), and one does not hold this domain. The
+ * hold keeps the parent, ATCn_COMMON, on as well.
+ */
+static bool atcphy_cio_can_hold(const struct apple_atcphy *atcphy)
+{
+	return atcphy_mode_is_cio(atcphy->mode) && atcphy->pd_hold;
 }
 
 /*
@@ -1631,6 +1905,77 @@ static int atcphy_configure_pipehandler_usb3_host_t8132(struct apple_atcphy *atc
 	return ret;
 }
 
+/* T8152: latch the BIST override registers into the USB side of the PHY */
+static void atcphy_t8152_bist_sync(struct apple_atcphy *atcphy)
+{
+	core_set32(atcphy, ACIOPHY_T8152_BIST_CFG0, ACIOPHY_T8152_BIST_CFG0_USB_REGSYNC);
+	core_read32(atcphy, ACIOPHY_T8152_BIST_CFG0);
+	core_clear32(atcphy, ACIOPHY_T8152_BIST_CFG0, ACIOPHY_T8152_BIST_CFG0_USB_REGSYNC);
+}
+
+static void atcphy_t8152_bist_ack(struct apple_atcphy *atcphy)
+{
+	core_set32(atcphy, ACIOPHY_T8152_BIST_CFG2, ACIOPHY_T8152_BIST_CFG2_LN0_PHY_STATUS_RE);
+	core_clear32(atcphy, ACIOPHY_T8152_BIST_CFG2, ACIOPHY_T8152_BIST_CFG2_LN0_PHY_STATUS_RE);
+}
+
+/*
+ * T8152: while the PIPE moves from the dummy PHY to this one, the BIST
+ * overrides hold lane 0's PIPE reset and power-down, the power-down stepping
+ * from P2 to P3, and the non-selected PHY override is released under them.
+ */
+static int atcphy_configure_pipehandler_usb3_host_t8152(struct apple_atcphy *atcphy)
+{
+	void __iomem *status = atcphy->regs.core + ACIOPHY_T8152_BIST_STATUS1;
+	int ret, error = 0;
+	u32 reg;
+
+	core_set32(atcphy, ACIOPHY_T8152_BIST_CFG0, ACIOPHY_T8152_BIST_CFG0_CLOCK_EN);
+	core_mask32(atcphy, ACIOPHY_T8152_BIST_OV1, ACIOPHY_T8152_BIST_OV1_LN0_PWR_DOWN,
+		    ACIOPHY_T8152_BIST_OV1_LN0_PIPE_RESET_N |
+		    FIELD_PREP(ACIOPHY_T8152_BIST_OV1_LN0_PWR_DOWN, 2));
+	core_mask32(atcphy, ACIOPHY_T8152_BIST_OV2, ACIOPHY_T8152_BIST_OV2_LN0,
+		    ACIOPHY_T8152_BIST_OV2_LN0_PIPE_RESET_N_OV |
+		    ACIOPHY_T8152_BIST_OV2_LN0_PWR_DOWN_OV);
+	atcphy_t8152_bist_sync(atcphy);
+	ret = readl_poll_timeout(status, reg, !(reg & ACIOPHY_T8152_BIST_STATUS1_LN0_PHY_STATUS2),
+				 10, 20000);
+	if (ret) {
+		error = ret;
+		dev_warn(atcphy->dev, "T8152 USB3 BIST: PHY status stuck in P2 (%#x)\n", reg);
+	}
+	atcphy_t8152_bist_ack(atcphy);
+
+	core_mask32(atcphy, ACIOPHY_T8152_BIST_OV1, ACIOPHY_T8152_BIST_OV1_LN0_PWR_DOWN,
+		    FIELD_PREP(ACIOPHY_T8152_BIST_OV1_LN0_PWR_DOWN, 3));
+	core_mask32(atcphy, ACIOPHY_T8152_BIST_OV2,
+		    ACIOPHY_T8152_BIST_OV2_LN0_PWR_DOWN_OV | ACIOPHY_T8152_BIST_OV2_LN0_UNK10,
+		    ACIOPHY_T8152_BIST_OV2_LN0_PWR_DOWN_OV);
+	atcphy_t8152_bist_sync(atcphy);
+	ret = readl_poll_timeout(status, reg, reg & ACIOPHY_T8152_BIST_STATUS1_LN0_PHY_STATUS,
+				 10, 130000);
+	if (ret) {
+		if (!error)
+			error = ret;
+		dev_warn(atcphy->dev, "T8152 USB3 BIST: no PHY status in P3 (%#x)\n", reg);
+	}
+	ret = readl_poll_timeout(status, reg, !(reg & ACIOPHY_T8152_BIST_STATUS1_LN0_PHY_STATUS2),
+				 10, 1000);
+	if (ret) {
+		if (!error)
+			error = ret;
+		dev_warn(atcphy->dev, "T8152 USB3 BIST: PHY status stuck in P3 (%#x)\n", reg);
+	}
+	atcphy_t8152_bist_ack(atcphy);
+
+	atcphy_clear_nonselected_phy_reset(atcphy);
+
+	core_clear32(atcphy, ACIOPHY_T8152_BIST_OV2, ACIOPHY_T8152_BIST_OV2_LN0);
+	atcphy_t8152_bist_sync(atcphy);
+	core_clear32(atcphy, ACIOPHY_T8152_BIST_CFG0, ACIOPHY_T8152_BIST_CFG0_CLOCK_EN);
+	return error;
+}
+
 static int atcphy_configure_pipehandler_usb3_host_t8103(struct apple_atcphy *atcphy)
 {
 	int ret, error = 0;
@@ -1738,6 +2083,8 @@ static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool h
 			ret = atcphy_configure_pipehandler_usb3_host_t8103(atcphy);
 		else if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
 			ret = atcphy_configure_pipehandler_usb3_host_t8132(atcphy);
+		else if (atcphy->hw->gen == ATCPHY_GENERATION_T8152)
+			ret = atcphy_configure_pipehandler_usb3_host_t8152(atcphy);
 		else
 			ret = atcphy_configure_pipehandler_usb3_host_t8122(atcphy);
 		if (ret) {
@@ -2147,21 +2494,24 @@ static int atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode 
 	     mode == APPLE_ATCPHY_MODE_DP))
 		return j700_dp_route(atcphy, mode == APPLE_ATCPHY_MODE_DP);
 
-	core_mask32(atcphy, atcphy->hw->aciophy_lane_mode, ACIOPHY_LANE_MODE_RX0,
-		    FIELD_PREP(ACIOPHY_LANE_MODE_RX0, mode_cfg->lane_mode[0]));
-	core_mask32(atcphy, atcphy->hw->aciophy_lane_mode, ACIOPHY_LANE_MODE_TX0,
-		    FIELD_PREP(ACIOPHY_LANE_MODE_TX0, mode_cfg->lane_mode[0]));
-	core_mask32(atcphy, atcphy->hw->aciophy_lane_mode, ACIOPHY_LANE_MODE_RX1,
-		    FIELD_PREP(ACIOPHY_LANE_MODE_RX1, mode_cfg->lane_mode[1]));
-	core_mask32(atcphy, atcphy->hw->aciophy_lane_mode, ACIOPHY_LANE_MODE_TX1,
-		    FIELD_PREP(ACIOPHY_LANE_MODE_TX1, mode_cfg->lane_mode[1]));
+	if (atcphy->hw->aciophy_lane_mode) {
+		core_mask32(atcphy, atcphy->hw->aciophy_lane_mode, ACIOPHY_LANE_MODE_RX0,
+			    FIELD_PREP(ACIOPHY_LANE_MODE_RX0, mode_cfg->lane_mode[0]));
+		core_mask32(atcphy, atcphy->hw->aciophy_lane_mode, ACIOPHY_LANE_MODE_TX0,
+			    FIELD_PREP(ACIOPHY_LANE_MODE_TX0, mode_cfg->lane_mode[0]));
+		core_mask32(atcphy, atcphy->hw->aciophy_lane_mode, ACIOPHY_LANE_MODE_RX1,
+			    FIELD_PREP(ACIOPHY_LANE_MODE_RX1, mode_cfg->lane_mode[1]));
+		core_mask32(atcphy, atcphy->hw->aciophy_lane_mode, ACIOPHY_LANE_MODE_TX1,
+			    FIELD_PREP(ACIOPHY_LANE_MODE_TX1, mode_cfg->lane_mode[1]));
+	}
 	core_mask32(atcphy, atcphy->hw->aciophy_crossbar, ACIOPHY_CROSSBAR_PROTOCOL,
 		    FIELD_PREP(ACIOPHY_CROSSBAR_PROTOCOL, mode_cfg->crossbar));
 
-	if (mode_cfg->set_swap)
-		core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_LANE_SWAP);
+	if (mode_cfg->set_swap ||
+	    (atcphy->hw->cio_lane_swap && atcphy_mode_is_cio(mode) && atcphy->swap_lanes))
+		core_set32(atcphy, atcphy_cfg(atcphy, ATCPHY_MISC), atcphy_lane_swap(atcphy));
 	else
-		core_clear32(atcphy, ATCPHY_MISC, ATCPHY_MISC_LANE_SWAP);
+		core_clear32(atcphy, atcphy_cfg(atcphy, ATCPHY_MISC), atcphy_lane_swap(atcphy));
 
 	core_mask32(atcphy, atcphy->hw->aciophy_crossbar, ACIOPHY_CROSSBAR_DP_SINGLE_PMA,
 		    FIELD_PREP(ACIOPHY_CROSSBAR_DP_SINGLE_PMA, mode_cfg->crossbar_dp_single_pma));
@@ -2173,8 +2523,10 @@ static int atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode 
 	/*
 	 * The PMA FSM override below is for the T8103 generation. T8122 DP lanes
 	 * are started by the link rate sequence, see atcphy_dp_set_rate_t8122().
+	 * T8152 runs USB3 or CIO alone.
 	 */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122)
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122 ||
+	    atcphy->hw->gen == ATCPHY_GENERATION_T8152)
 		return 0;
 
 	if (mode_cfg->dp_lane[0]) {
@@ -2337,6 +2689,7 @@ static int atcphy_disable_dp_aux(struct apple_atcphy *atcphy)
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_ENABLE);
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK1_ENABLE);
 	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK2_ENABLE);
+	atcphy->dp_link_rate = -1;
 	return 0;
 }
 
@@ -2553,6 +2906,87 @@ static int atcphy_dp_configure_lane(struct apple_atcphy *atcphy, enum atcphy_lan
 	return 0;
 }
 
+static void atcphy_dp_stop_lane(struct apple_atcphy *atcphy, enum atcphy_lane lane)
+{
+	void __iomem *tx_shm, *rx_shm, *rx_top;
+
+	lockdep_assert_held(&atcphy->lock);
+
+	switch (lane) {
+	case APPLE_ATCPHY_LANE_0:
+		tx_shm = atcphy->regs.core + LN0_AUSPMA_TX_SHM;
+		rx_shm = atcphy->regs.core + LN0_AUSPMA_RX_SHM;
+		rx_top = atcphy->regs.core + LN0_AUSPMA_RX_TOP;
+		break;
+	case APPLE_ATCPHY_LANE_1:
+		tx_shm = atcphy->regs.core + LN1_AUSPMA_TX_SHM;
+		rx_shm = atcphy->regs.core + LN1_AUSPMA_RX_SHM;
+		rx_top = atcphy->regs.core + LN1_AUSPMA_RX_TOP;
+		break;
+	default:
+		return;
+	}
+
+	/* Put TXA into High-Z, stop its clock and power down LDOCLK. */
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_HIZ);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_HIZ_OV);
+
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_CLK_EN);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_CLK_EN_OV);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_RESET);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_RESET_OV);
+
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_EN);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_EN_OV);
+
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_BIG);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_BIG_OV);
+	usleep_range(10, 20);
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_SML);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_SML_OV);
+	usleep_range(10, 20);
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_BIG);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_BIG_OV);
+	usleep_range(10, 20);
+	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_SML);
+	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_SML_OV);
+	usleep_range(10, 20);
+
+	/* Stop RXA-as-TX clock, disable its driver and power down DTVREG/VREF. */
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_CTLE_CTRL0, LN_TX_CLK_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_CTLE_CTRL0, LN_TX_CLK_EN_OV);
+
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_RST);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_RST_OV);
+	usleep_range(10, 20);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_EN_OV);
+	usleep_range(10, 20);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_BIG_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_BIG_EN_OV);
+	usleep_range(10, 20);
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_SML_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_SML_EN_OV);
+	usleep_range(10, 20);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_EN_OV);
+	usleep_range(10, 20);
+
+	clear32(rx_top + LN_AUSPMA_RX_TOP_TJ_CFG_RX_TXMODE, LN_RX_TXMODE);
+
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_CLR);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_CLR_OV);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_AFE_CTRL1, LN_RX_DIV20_RESET_N);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_AFE_CTRL1, LN_RX_DIV20_RESET_N_OV);
+
+	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_EN);
+	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_EN_OV);
+}
+
 static int atcphy_auspll_apb_command(struct apple_atcphy *atcphy, u32 command)
 {
 	int ret;
@@ -2575,6 +3009,52 @@ static int atcphy_auspll_apb_command(struct apple_atcphy *atcphy, u32 command)
 	return ret;
 }
 
+static void atcphy_restore_after_pd_off(struct apple_atcphy *atcphy);
+
+static int atcphy_dp_stop(struct apple_atcphy *atcphy)
+{
+	const struct atcphy_mode_configuration *mode_cfg;
+	int ret, err;
+	u32 reg;
+
+	guard(mutex)(&atcphy->lock);
+	if (atcphy->mode_dirty || atcphy->pipe_pending)
+		return -EBUSY;
+	if (atcphy->tunnel_clock_on || atcphy->tunnel_saved)
+		return -EBUSY;
+	if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP) {
+		atcphy->dp_link_rate = -1;
+		return 0;
+	}
+	if (atcphy->dp_link_rate < 0)
+		return 0;
+
+	atcphy_restore_after_pd_off(atcphy);
+	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
+
+	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
+	if (mode_cfg->dp_lane[0])
+		atcphy_dp_stop_lane(atcphy, APPLE_ATCPHY_LANE_0);
+	if (mode_cfg->dp_lane[1])
+		atcphy_dp_stop_lane(atcphy, APPLE_ATCPHY_LANE_1);
+
+	core_clear32(atcphy, AUSPLL_CLKOUT_MASTER, AUSPLL_CLKOUT_MASTER_DRVR_EN);
+	ret = atcphy_auspll_apb_command(atcphy, 3);
+	err = readl_poll_timeout(atcphy->regs.core + ACIOPHY_DP_PCLK_STAT, reg,
+				 !(reg & ACIOPHY_AUSPLL_LOCK), 10, 10000);
+	if (!ret)
+		ret = err;
+
+	atcphy->dp_link_rate = -1;
+	if (ret)
+		dev_err(atcphy->dev, "DP link shutdown incomplete: %d (PCLK_STAT=%08x)\n",
+			ret, readl(atcphy->regs.core + ACIOPHY_DP_PCLK_STAT));
+	else
+		dev_dbg(atcphy->dev, "DP link stopped\n");
+	return ret;
+}
+
 static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_rate lr)
 {
 	const struct atcphy_dp_link_rate_configuration *cfg;
@@ -2589,6 +3069,7 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 	/* the AUSPLL is in use as the Thunderbolt DP tunnel pixel clock */
 	if (atcphy->tunnel_clock_on || atcphy->tunnel_saved)
 		return -EBUSY;
+	atcphy_restore_after_pd_off(atcphy);
 	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 	cfg = &dp_lr_config[lr];
 
@@ -2702,38 +3183,90 @@ static void atcphy_usb2_power_off(struct apple_atcphy *atcphy)
 	set32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
 }
 
+/*
+ * Re-synchronize a T8152 Type-C port's eUSB2 PHY with its external repeater
+ * after a physical disconnect/reconnect. The PD controller resets the external
+ * repeater out-of-band on CC detach/attach, which leaves the SoC eUSB2 PHY
+ * stuck in HOSTDISCONNECT until the PHY is power-cycled back into host mode.
+ */
+static void atcphy_t8152_usb2_reset(struct apple_atcphy *atcphy)
+{
+	u32 sig_host = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+		       USB2PHY_SIG_VBUSDET_FORCE_EN;
+
+	if (!atcphy->regs.usb2phy || !atcphy->regs.usb2evt)
+		return;
+
+	atcphy_usb2_power_off(atcphy);
+
+	mask32(atcphy->regs.usb2phy + USB2PHY_SIG, sig_host,
+	       USB2PHY_SIG_VBUSDET_FORCE_VAL | USB2PHY_SIG_VBUSDET_FORCE_EN);
+	mask32(atcphy->regs.usb2phy + USB2PHY_CFG0, 0x3, 0x1);
+	mask32(atcphy->regs.usb2phy + USB2PHY_CFG1, 0x7f000000, 0x23000000);
+	mask32(atcphy->regs.usb2phy + USB2PHY_CFG2, 0x703, 0x103);
+	mask32(atcphy->regs.usb2phy + USB2PHY_SIG, sig_host, sig_host);
+	fsleep(10000);
+
+	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_SIDDQ);
+	fsleep(1000);
+	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_RESET);
+	clear32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+	set32(atcphy->regs.usb2evt + ATCPHY_EVT_USB2_CTL,
+	      ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN);
+	set32(atcphy->regs.usb2phy + USB2PHY_CTL, USB2PHY_CTL_APB_RESET_N);
+	clear32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_APBCLK_GATE_OFF);
+	clear32(atcphy->regs.usb2phy + USB2PHY_MISCTUNE, USB2PHY_MISCTUNE_REFCLK_GATE_OFF);
+	fsleep(1000);
+	if (!readl(atcphy->regs.usb2evt + USB2EVT_UTMI_CNT))
+		dev_warn(atcphy->dev, "eUSB2 PHY reset: no UTMI clock events\n");
+	fsleep(5000);
+	mask32(atcphy->regs.usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE,
+	       USB2PHY_USBCTL_RUN);
+	dev_dbg(atcphy->dev, "eUSB2 PHY reset for host hotplug\n");
+}
+
 static int atcphy_power_off(struct apple_atcphy *atcphy)
 {
 	u32 reg;
 	int ret;
 
-	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132) {
+	/* A fixed-USB3 port has no DisplayPort side, a CIO-only port leaves it alone */
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 && !atcphy->fixed_usb3 &&
+	    !atcphy->cio_only) {
 		ret = atcphy_disable_dp_aux(atcphy);
 		if (ret)
 			return ret;
 	}
 
 	/* Enable all reset lines */
-	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
-	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
-	core_clear32(atcphy, ATCPHY_MISC, ATCPHY_MISC_RESET_N | ATCPHY_MISC_LANE_SWAP);
-	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+	core_clear32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_PHY_RESET_N);
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8152)
+		atcphy_lanes_down_t8152(atcphy);
+	core_set32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_CLAMP_EN);
+	if (!atcphy->hw->sync_reset)
+		core_clear32(atcphy, atcphy_cfg(atcphy, ATCPHY_MISC),
+			     ATCPHY_MISC_RESET_N | ATCPHY_MISC_LANE_SWAP);
+	core_clear32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_APB_RESET_N);
 
-	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
-	ret = readl_poll_timeout(atcphy->regs.core + ATCPHY_POWER_STAT, reg,
+	core_clear32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_SLEEP_BIG);
+	ret = readl_poll_timeout(atcphy->regs.core + atcphy_cfg(atcphy, ATCPHY_POWER_STAT), reg,
 				 !(reg & ATCPHY_POWER_SLEEP_BIG), 10, 1000);
 	if (ret) {
 		dev_err(atcphy->dev, "Failed to sleep atcphy \"big\"\n");
 		return ret;
 	}
 
-	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
-	ret = readl_poll_timeout(atcphy->regs.core + ATCPHY_POWER_STAT, reg,
+	core_clear32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_SLEEP_SMALL);
+	ret = readl_poll_timeout(atcphy->regs.core + atcphy_cfg(atcphy, ATCPHY_POWER_STAT), reg,
 				 !(reg & ATCPHY_POWER_SLEEP_SMALL), 10, 1000);
 	if (ret) {
 		dev_err(atcphy->dev, "Failed to sleep atcphy \"small\"\n");
 		return ret;
 	}
+
+	/* A separate sync reset is asserted last, once the block sleeps */
+	if (atcphy->hw->sync_reset)
+		core_clear32(atcphy, atcphy->hw->sync_reset, ATCPHY_MISC_RESET_N);
 
 	return 0;
 }
@@ -2792,29 +3325,30 @@ static int atcphy_power_on(struct apple_atcphy *atcphy)
 	u32 reg;
 	int ret;
 
-	if (!atcphy->dp_only)
+	if (!atcphy->dp_only && !atcphy->fixed_usb3 && !atcphy->cio_only)
 		atcphy_usb2_power_on(atcphy);
 
-	core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_RESET_N);
+	core_set32(atcphy, atcphy->hw->sync_reset ?: atcphy_cfg(atcphy, ATCPHY_MISC),
+		   ATCPHY_MISC_RESET_N);
 
-	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
-	ret = readl_poll_timeout(atcphy->regs.core + ATCPHY_POWER_STAT, reg,
+	core_set32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_SLEEP_SMALL);
+	ret = readl_poll_timeout(atcphy->regs.core + atcphy_cfg(atcphy, ATCPHY_POWER_STAT), reg,
 				 reg & ATCPHY_POWER_SLEEP_SMALL, 100, 100000);
 	if (ret) {
 		dev_err(atcphy->dev, "failed to wakeup atcphy \"small\"\n");
 		return ret;
 	}
 
-	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
-	ret = readl_poll_timeout(atcphy->regs.core + ATCPHY_POWER_STAT, reg,
+	core_set32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_SLEEP_BIG);
+	ret = readl_poll_timeout(atcphy->regs.core + atcphy_cfg(atcphy, ATCPHY_POWER_STAT), reg,
 				 reg & ATCPHY_POWER_SLEEP_BIG, 100, 100000);
 	if (ret) {
 		dev_err(atcphy->dev, "failed to wakeup atcphy \"big\"\n");
 		return ret;
 	}
 
-	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
-	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
+	core_clear32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_CLAMP_EN);
+	core_set32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_APB_RESET_N);
 
 	return 0;
 }
@@ -3621,6 +4155,19 @@ static bool atcphy_t8132_dp_on(const struct apple_atcphy *atcphy)
 }
 
 /*
+ * The mode a port without SuperSpeed device mode (hw->no_ss_device) runs in
+ * while its controller is a USB device: USB3 and pin-D USB3+DP fall back to
+ * USB2. Four-lane DisplayPort (pin C/E) keeps USB2 on its own wires and is
+ * unchanged.
+ */
+static enum atcphy_mode atcphy_usb2_device_mode(enum atcphy_mode mode)
+{
+	if (mode == APPLE_ATCPHY_MODE_USB3 || mode == APPLE_ATCPHY_MODE_USB3_DP)
+		return APPLE_ATCPHY_MODE_USB2;
+	return mode;
+}
+
+/*
  * The T8132 lane start differs from the T8122 one: both blocks start at swing
  * 0 / pre-emphasis 0, the RX block's VREF filter is held until both DTVREG
  * stages are on, and HBR3 keeps the LDOCLK1 regulator in circuit.
@@ -4170,6 +4717,15 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 		return -EBUSY;
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
 		return atcphy_configure_t8132(atcphy, mode);
+	/* T8152 without its tunables (an older loader): the lanes stay off, USB2 only */
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8152 &&
+	    mode != APPLE_ATCPHY_MODE_OFF && mode != APPLE_ATCPHY_MODE_USB2) {
+		bool ready = atcphy->cio_only && mode == APPLE_ATCPHY_MODE_USB3 ?
+			     atcphy->usb3_tunables : atcphy->ss_tunables;
+
+		if (!ready)
+			return -EOPNOTSUPP;
+	}
 	if (atcphy->pipe_pending)
 		return -EBUSY;
 	if (atcphy->usb_off_pending && mode != APPLE_ATCPHY_MODE_OFF)
@@ -4265,7 +4821,8 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 		apple_tunable_apply(atcphy->regs.lioa, atcphy->tunables.dp_lioa);
 		apple_tunable_apply(atcphy->regs.lpdptx, atcphy->tunables.dp_common_config);
 	}
-	atcphy->hw->configure_post_tunable(atcphy, mode);
+	if (atcphy->hw->configure_post_tunable)
+		atcphy->hw->configure_post_tunable(atcphy, mode);
 
 	/* Setup AUX channel if DP altmode is requested */
 	if (atcphy_modes[mode].enable_dp_aux) {
@@ -4284,7 +4841,7 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 		return ret;
 
 	/* Take the USB3 PHY out of reset */
-	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
+	core_set32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_PHY_RESET_N);
 	/*
 	 * NOTE: Not what macos does, it takes the phy out of reset right before
 	 * writing to ACIOPHY_CFG0_COMMON_SMALL, does lane configuration with phy
@@ -4552,8 +5109,13 @@ static int atcphy_usb2_init(struct phy *phy)
 
 	/* A delayed shutdown may have completed after the last Type-C event. */
 	if (!atcphy->fixed_usb2) {
-		if (atcphy->mode == APPLE_ATCPHY_MODE_OFF || atcphy->mode_dirty)
-			return atcphy_configure(atcphy, atcphy->typec_mode);
+		if (atcphy->mode == APPLE_ATCPHY_MODE_OFF || atcphy->mode_dirty) {
+			enum atcphy_mode mode = atcphy->usb2_device ?
+				atcphy_usb2_device_mode(atcphy->typec_mode) :
+				atcphy->typec_mode;
+
+			return atcphy_configure(atcphy, mode);
+		}
 		/*
 		 * Reset assertion stops USB2 even when a DisplayPort mode keeps
 		 * the common block running. An aborted suspend need not produce
@@ -4612,9 +5174,17 @@ static int atcphy_rpm_usb2_set_mode(struct phy *phy, enum phy_mode mode, int sub
 	return ret;
 }
 
+/* Both roles: atcphy_usb2_set_mode() sets or clears the host signature. */
+static int atcphy_usb2_validate(struct phy *phy, enum phy_mode mode, int submode,
+				union phy_configure_opts *opts)
+{
+	return mode == PHY_MODE_USB_HOST || mode == PHY_MODE_USB_DEVICE ? 0 : -EOPNOTSUPP;
+}
+
 static const struct phy_ops apple_atc_usb2_phy_ops = {
 	.owner = THIS_MODULE,
 	.init = atcphy_rpm_usb2_init,
+	.validate = atcphy_usb2_validate,
 	.set_mode = atcphy_rpm_usb2_set_mode,
 };
 
@@ -4627,10 +5197,11 @@ static int atcphy_usb3_power_off(struct phy *phy)
 	atcphy_restore_after_pd_off(atcphy);
 
 	/*
-	 * dwc3 has left host mode: nothing drives the PIPE any more, and the
+	 * dwc3 has left its role: nothing drives the PIPE any more, and the
 	 * next host powers its SuperSpeed port on as it starts.
 	 */
 	atcphy->host_active = false;
+	atcphy->usb2_device = false;
 	atcphy->usb3_port_off = false;
 
 	ret = atcphy_park_pipehandler(atcphy, true);
@@ -4638,14 +5209,16 @@ static int atcphy_usb3_power_off(struct phy *phy)
 		return ret;
 	atcphy->t8103_usb3_retry = false;
 	/*
-	 * T8132 keeps DWC3 on the dummy PIPE while USB4/Thunderbolt owns the
-	 * lanes. Stopping that USB host must not take the dock's PCIe and DP
-	 * tunnels down before their drivers suspend. The Type-C mux owns the
-	 * CIO mode and releases it when the connection ends. A CIO mode whose
-	 * last transition failed is still taken down, as before.
+	 * In USB4/Thunderbolt the router owns the lanes: dwc3 only had its PIPE
+	 * on the router's USB3 adapter (or on the dummy backend), and that is
+	 * parked above. Stopping the USB host, for a cable change or only for a
+	 * data role swap, must not take the router's link down with it: that
+	 * drops a host-to-host link, and a dock's PCIe and DP tunnels, before
+	 * their drivers know. The Type-C mux owns the CIO mode and releases it
+	 * when the connection ends. A CIO mode whose last transition failed is
+	 * still taken down, as before.
 	 */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && atcphy_mode_is_cio(atcphy->mode) &&
-	    !atcphy->mode_dirty)
+	if (atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty)
 		return 0;
 	/*
 	 * dwc3 can tear its host down while a DisplayPort alt mode link is up,
@@ -4707,6 +5280,16 @@ static int atcphy_usb3_route(struct apple_atcphy *atcphy, bool host)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * A USB2-only device role runs off the USB2 PHY (DEV_FORCE_20_CLK_FOR_30_CLK)
+	 * and never uses the SuperSpeed PIPE, even when USB4/TBT owns the high-speed
+	 * lanes. Keep the PIPE parked on the dummy backend.
+	 */
+	if (!host && atcphy->hw->no_ss_device) {
+		if (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+			return atcphy_park_pipehandler(atcphy, false);
+		return 0;
+	}
 	if (atcphy->pipe_state == atcphy_pipe_state_for(atcphy, atcphy->mode) &&
 	    !atcphy->pipe_pending)
 		return 0;
@@ -4714,9 +5297,12 @@ static int atcphy_usb3_route(struct apple_atcphy *atcphy, bool host)
 	return atcphy_configure_pipehandler(atcphy, host);
 }
 
+static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);
+
 static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	const bool usb2_device = atcphy->hw->no_ss_device && mode == PHY_MODE_USB_DEVICE;
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
@@ -4725,18 +5311,52 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	if (atcphy->usb_off_pending)
 		return -EBUSY;
 
-	if (atcphy->t8132_ss &&
-	    (atcphy->mode == APPLE_ATCPHY_MODE_USB3 || atcphy->mode == APPLE_ATCPHY_MODE_USB3_DP) &&
-	    mode == PHY_MODE_USB_DEVICE)
-		return -EOPNOTSUPP;
-
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
+		if (atcphy->usb2_device) {
+			enum atcphy_mode target = atcphy->typec_mode;
+
+			/*
+			 * Leaving the device role lifts the USB2 fallback:
+			 * restore the partner's SuperSpeed mode before
+			 * host_active blocks T8132 lane reconfiguration.
+			 */
+			atcphy->usb2_device = false;
+			if (atcphy->mode == APPLE_ATCPHY_MODE_USB2 &&
+			    atcphy_usb2_device_mode(target) != target) {
+				ret = atcphy_mux_switch(atcphy, target);
+				if (ret) {
+					atcphy->usb2_device = true;
+					return ret;
+				}
+			}
+		}
 		atcphy->host_active = true;
 		/* A host that starts up powers the ports of its root hubs itself. */
 		atcphy->usb3_port_off = false;
 		break;
 	case PHY_MODE_USB_DEVICE:
+		if (usb2_device) {
+			enum atcphy_mode usb2 = atcphy_usb2_device_mode(atcphy->mode);
+
+			/*
+			 * No SuperSpeed device mode: serve the device role on
+			 * USB2, as the port did without its USB3 calibration,
+			 * instead of failing it. Without the T8132 SuperSpeed
+			 * banks the lanes never leave USB2. Keep typec_mode
+			 * intact so a later host role can restore SuperSpeed.
+			 */
+			if (usb2 != atcphy->mode) {
+				enum atcphy_mode saved_typec_mode = atcphy->typec_mode;
+
+				dev_info(atcphy->dev,
+					 "USB device role: no SuperSpeed device mode, using USB2\n");
+				ret = atcphy_mux_switch(atcphy, usb2);
+				atcphy->typec_mode = saved_typec_mode;
+				if (ret)
+					return ret;
+			}
+		}
 		atcphy->host_active = false;
 		break;
 	default:
@@ -4744,6 +5364,8 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	}
 
 	ret = atcphy_usb3_route(atcphy, mode == PHY_MODE_USB_HOST);
+	if (!ret && usb2_device)
+		atcphy->usb2_device = true;
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132)
 		dev_dbg(atcphy->dev,
 			 "USB %s route: mode=%u ss=%u calibration=%u common=%u dirty=%u pipe=%u pending=%u ret=%d mux=%#x override=%#x config=%#x\n",
@@ -4753,7 +5375,7 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 			 readl(atcphy->regs.pipehandler + PIPEHANDLER_MUX_CTRL),
 			 readl(atcphy->regs.pipehandler + PIPEHANDLER_NONSELECTED_OVERRIDE),
 			 readl(atcphy->regs.pipehandler + PIPEHANDLER_T8132_USB2_CONFIG));
-	if (!ret || !atcphy->fixed_usb2 || mode != PHY_MODE_USB_HOST)
+	if (!ret || !(atcphy->fixed_usb2 || atcphy->fixed_usb3) || mode != PHY_MODE_USB_HOST)
 		return ret;
 
 	/*
@@ -4761,12 +5383,42 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	 * fails, xHCI registers neither of its root hubs. Let it start, with
 	 * the PIPE parked if that works: the Type-C mux update that restores
 	 * the lanes or retries the handoff routes the PIPE, with the
-	 * SuperSpeed port off.
+	 * SuperSpeed port off. On a fixed-USB3 port the controller's next
+	 * power-on of this PHY tries again.
 	 */
 	if (atcphy_park_pipehandler(atcphy, false))
 		dev_warn(atcphy->dev, "Host starts with its PIPE not parked\n");
 	else
 		dev_dbg(atcphy->dev, "Host starts without USB3: %d\n", ret);
+	return 0;
+}
+
+/*
+ * A fixed-USB3 port's controller is a host by construction. It powers this
+ * PHY on after its core reset, before the host starts: route the PIPE to the
+ * USB3 PHY then, bringing the PHY up in USB3 again first if a power-off took
+ * it down. A failure here would stop the controller altogether, and with it
+ * the USB2 side of the same device, so the host then starts with its PIPE
+ * parked instead.
+ */
+static int atcphy_usb3_power_on(struct phy *phy)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret = 0;
+
+	guard(mutex)(&atcphy->lock);
+	atcphy->host_active = true;
+	if (atcphy->mode != APPLE_ATCPHY_MODE_USB3 || atcphy->mode_dirty)
+		ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_USB3);
+	if (!ret)
+		ret = atcphy_usb3_route(atcphy, true);
+	if (!ret)
+		return 0;
+
+	if (atcphy_park_pipehandler(atcphy, false))
+		dev_warn(atcphy->dev, "Host starts with its PIPE not parked\n");
+	else
+		dev_warn(atcphy->dev, "Host starts without USB3: %d\n", ret);
 	return 0;
 }
 
@@ -4810,11 +5462,40 @@ static int atcphy_rpm_usb3_set_mode(struct phy *phy, enum phy_mode mode, int sub
 	return ret;
 }
 
+/*
+ * Both roles, except a device role on a PHY without SuperSpeed device mode:
+ * atcphy_usb3_set_mode() serves that one on USB2, and the controller must run
+ * as a high-speed device.
+ */
+static int atcphy_usb3_validate(struct phy *phy, enum phy_mode mode, int submode,
+				union phy_configure_opts *opts)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+
+	if (mode == PHY_MODE_USB_HOST)
+		return 0;
+	if (mode == PHY_MODE_USB_DEVICE)
+		return atcphy->hw->no_ss_device ? -EOPNOTSUPP : 0;
+	return -EOPNOTSUPP;
+}
+
 static const struct phy_ops apple_atc_usb3_phy_ops = {
 	.owner = THIS_MODULE,
+	.validate = atcphy_usb3_validate,
 	.exit = atcphy_usb3_exit,
 	.power_off = atcphy_rpm_usb3_power_off,
 	.set_mode = atcphy_rpm_usb3_set_mode,
+};
+
+/*
+ * A fixed-USB3 port also routes its PIPE at power-on. Its PHY never
+ * runtime-suspends (see atcphy_rpm_get()), so it needs no runtime PM wrappers.
+ */
+static const struct phy_ops apple_atc_fixed_usb3_phy_ops = {
+	.owner = THIS_MODULE,
+	.power_on = atcphy_usb3_power_on,
+	.power_off = atcphy_usb3_power_off,
+	.set_mode = atcphy_usb3_set_mode,
 };
 
 /*
@@ -4946,12 +5627,28 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 	if (atcphy->hw->has_t8140_dp)
 		return j700_dp_configure(atcphy, opts);
 
-	if (atcphy->hw->dp_t8122)
-		return atcphy_dpphy_configure_t8122(atcphy, opts);
+	if (atcphy->hw->dp_t8122) {
+		int ret = atcphy_rpm_get(atcphy);
 
-	if (opts->set_voltages)
-		return -EINVAL;
-	if (opts->set_lanes)
+		if (ret < 0)
+			return ret;
+		ret = atcphy_dpphy_configure_t8122(atcphy, opts);
+		atcphy_rpm_put(atcphy);
+		return ret;
+	}
+
+	/*
+	 * These PHYs have no drive level control: the lanes keep the levels
+	 * their tunables set up, as the T8132 branch above does. A drive-only
+	 * request succeeds, so DCP's link training goes on with those levels;
+	 * drive levels together with a rate change are not a request DCP makes.
+	 */
+	if (opts->set_voltages && !opts->set_rate && !opts->set_lanes) {
+		dev_dbg(atcphy->dev, "DP drive request ignored (lane 0 swing %u pre %u)\n",
+			opts->voltage[0], opts->pre[0]);
+		return 0;
+	}
+	if (opts->set_voltages || opts->set_lanes)
 		return -EINVAL;
 
 	if (opts->set_rate) {
@@ -4968,14 +5665,28 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 		case 8100:
 			link_rate = ATCPHY_DP_LINK_RATE_HBR3;
 			break;
-		case 0:
-			return 0;
+		case 0: {
+			/* Stopping the link writes the PHY too, so power it first. */
+			int ret = atcphy_rpm_get(atcphy);
+
+			if (ret < 0)
+				return ret;
+			ret = atcphy_dp_stop(atcphy);
+			atcphy_rpm_put(atcphy);
+			return ret;
+		}
 		default:
 			dev_err(atcphy->dev, "Unsupported link rate: %d\n", opts->link_rate);
 			return -EINVAL;
 		}
 
-		return atcphy_dp_configure(atcphy, link_rate);
+		int ret = atcphy_rpm_get(atcphy);
+
+		if (ret < 0)
+			return ret;
+		ret = atcphy_dp_configure(atcphy, link_rate);
+		atcphy_rpm_put(atcphy);
+		return ret;
 	}
 
 	return 0;
@@ -5126,6 +5837,15 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 			return ret;
 	}
 	guard(mutex)(&atcphy->lock);
+	if (atcphy->idle_rpm &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB4 &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_TBT) {
+		if (!rate) {
+			atcphy->tunnel_users &= ~BIT(dpin);
+			return 0;
+		}
+		return -EBUSY;
+	}
 	if (!rate) {
 		if (apple_atc_tunnel_is_t8103_style()) {
 			/*
@@ -5188,6 +5908,286 @@ int apple_atc_dp_tunnel_open(struct phy *phy)
 }
 EXPORT_SYMBOL_GPL(apple_atc_dp_tunnel_open);
 
+/*
+ * T8152's rear USB-C ports (atcphy_hw.typec_cio_only, apple_atcphy.cio_only):
+ * the PHY runs CIO mode for a USB4 partner and is left alone otherwise.
+ *
+ * Their DisplayPort alt mode is still driven by the display driver, which
+ * programs the PHY's power and reset block, lanes and display crossbar
+ * itself. The two take turns on the PHY:
+ *
+ *  - The display driver powers the DP PHY on before it touches the PHY and
+ *    off once it has let go of it. The DP PHY then holds the PHY's power
+ *    domains for it, and keeps the PHY out of CIO mode: a USB4 mode change
+ *    fails with -ETIMEDOUT, which the Type-C port driver retries (the mux
+ *    declares its timeouts transient) until the display driver is done.
+ *  - A DP PHY power-on is refused with -EBUSY while the PHY runs CIO mode.
+ *  - Either takes the PHY only from its idle state: the power and reset block
+ *    as the power-up leaves it, clamped and asleep, its sync reset asserted.
+ *    Anything else means another user still has it, and CIO mode is refused.
+ *  - A display the bootloader brought up keeps running for the display
+ *    driver: such a PHY has all its domains on and is not idle at probe, and
+ *    the domains are held for the display driver until its DP PHY goes off.
+ *
+ * Once the DisplayPort mode moves into this driver, the DP PHY programs it
+ * itself, both modes switch under the PHY's lock, and this arbitration goes.
+ */
+static int atcphy_cio_pds_on(struct apple_atcphy *atcphy)
+{
+	struct dev_pm_domain_list *pds = atcphy->cio_pds;
+	int ret;
+
+	for (unsigned int i = 0; i < pds->num_pds; i++) {
+		ret = pm_runtime_resume_and_get(pds->pd_devs[i]);
+		if (ret < 0) {
+			while (i--)
+				pm_runtime_put_sync(pds->pd_devs[i]);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+/* Synchronously: the next CIO mode or display must find them off. */
+static void atcphy_cio_pds_off(struct apple_atcphy *atcphy)
+{
+	struct dev_pm_domain_list *pds = atcphy->cio_pds;
+
+	for (unsigned int i = pds->num_pds; i > 0; i--)
+		pm_runtime_put_sync(pds->pd_devs[i - 1]);
+}
+
+/* The power and reset block as its power-up leaves it, with its domains on */
+static bool atcphy_cio_idle(struct apple_atcphy *atcphy)
+{
+	return core_read32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL)) ==
+	       ATCPHY_POWER_CLAMP_EN &&
+	       !(core_read32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_STAT)) &
+		 (ATCPHY_POWER_SLEEP_SMALL | ATCPHY_POWER_SLEEP_BIG)) &&
+	       !core_read32(atcphy, atcphy->hw->sync_reset);
+}
+
+/*
+ * The USB3/CIO shutdown, then the power domains: the common block goes cold,
+ * so that the next partner, in either orientation or mode, starts from a cold
+ * PHY. With the common block left powered, the next link training asserted in
+ * the router's firmware. A failed shutdown keeps the domains for the next try.
+ */
+static int atcphy_cio_stop(struct apple_atcphy *atcphy)
+{
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	if (atcphy->regs.pipehandler &&
+	    (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY ||
+	     atcphy->pipe_pending)) {
+		ret = atcphy_park_pipehandler(atcphy, false);
+		if (ret) {
+			dev_err(atcphy->dev, "PIPE park failed: %d\n", ret);
+			return ret;
+		}
+	}
+	ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+	if (ret) {
+		dev_err(atcphy->dev, "PHY shutdown failed: %d\n", ret);
+		return ret;
+	}
+	atcphy_cio_pds_off(atcphy);
+	atcphy->cio_powered = false;
+	dev_dbg(atcphy->dev, "Type-C PHY mode off\n");
+	return 0;
+}
+
+static int atcphy_cio_start(struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	/*
+	 * Without its tunables (an older loader) atcphy_configure() refuses the
+	 * mode: leave the power domains alone instead of cycling them for nothing.
+	 */
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8152) {
+		if (atcphy_mode_is_cio(mode) && !atcphy->ss_tunables) {
+			dev_info(atcphy->dev,
+				 "USB4/Thunderbolt needs the bootloader's PHY tunables; the port stays USB2\n");
+			return -EOPNOTSUPP;
+		}
+		if (mode == APPLE_ATCPHY_MODE_USB3 &&
+		    (!atcphy->regs.pipehandler || !atcphy->usb3_tunables))
+			return -EOPNOTSUPP;
+	}
+	if (!atcphy_mode_is_cio(mode) && mode != APPLE_ATCPHY_MODE_USB3)
+		return -ENODEV;
+	if (atcphy->display_owned) {
+		dev_dbg(atcphy->dev, "%s waits for the display driver to release the PHY\n",
+			mode == APPLE_ATCPHY_MODE_USB3 ? "USB3" : "CIO");
+		return -ETIMEDOUT;
+	}
+	ret = atcphy_cio_pds_on(atcphy);
+	if (ret)
+		return ret;
+	if (!atcphy_cio_idle(atcphy)) {
+		dev_warn(atcphy->dev, "PHY not idle (power control %#x), %s refused\n",
+			 core_read32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL)),
+			 mode == APPLE_ATCPHY_MODE_USB3 ? "USB3" : "CIO");
+		atcphy_cio_pds_off(atcphy);
+		return -EBUSY;
+	}
+	atcphy->cio_powered = true;
+	ret = atcphy_configure(atcphy, mode);
+	if (ret) {
+		dev_err(atcphy->dev, "%s mode failed: %d\n",
+			mode == APPLE_ATCPHY_MODE_USB3 ? "USB3" : "CIO", ret);
+		atcphy_cio_stop(atcphy);
+		return ret;
+	}
+	if (atcphy->regs.pipehandler && atcphy->host_active &&
+	    atcphy_pipe_state_for(atcphy, mode) != ATCPHY_PIPEHANDLER_STATE_DUMMY) {
+		ret = atcphy_configure_pipehandler(atcphy, true);
+		if (ret) {
+			dev_err(atcphy->dev, "%s PIPE routing failed: %d\n",
+				mode == APPLE_ATCPHY_MODE_USB3 ? "USB3" : "USB4", ret);
+			atcphy_cio_stop(atcphy);
+			return ret;
+		}
+	}
+	dev_dbg(atcphy->dev, "%s mode on, %s\n",
+		mode == APPLE_ATCPHY_MODE_USB3 ? "USB3" : "CIO",
+		atcphy->swap_lanes ? "reversed" : "normal");
+	return 0;
+}
+
+/* USB3, USB4 and Thunderbolt map to their PHY modes; DP and SAFE leave the PHY off. */
+static enum atcphy_mode atcphy_cio_target_mode(const struct typec_mux_state *state)
+{
+	const struct enter_usb_data *data = state->data;
+
+	if (state->mode == TYPEC_STATE_SAFE)
+		return APPLE_ATCPHY_MODE_OFF;
+	if (state->alt && state->alt->svid == USB_TYPEC_TBT_SID)
+		return APPLE_ATCPHY_MODE_TBT;
+	if (!state->alt && state->mode == TYPEC_STATE_USB)
+		return APPLE_ATCPHY_MODE_USB3;
+	if (!state->alt && state->mode == TYPEC_MODE_USB4 && data) {
+		switch (FIELD_GET(EUDO_USB_MODE_MASK, data->eudo)) {
+		case EUDO_USB_MODE_USB4:
+			return APPLE_ATCPHY_MODE_USB4;
+		case EUDO_USB_MODE_USB3:
+			return APPLE_ATCPHY_MODE_USB3;
+		default:
+			return APPLE_ATCPHY_MODE_OFF;
+		}
+	}
+	return APPLE_ATCPHY_MODE_OFF;
+}
+
+static int atcphy_cio_usb3_route_locked(struct apple_atcphy *atcphy)
+{
+	enum atcphy_pipehandler_state target;
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+	if ((!atcphy->cio_powered && !atcphy->dp_usb3_active) || atcphy->mode_dirty)
+		return 0;
+	target = atcphy_pipe_state_for(atcphy, atcphy->mode);
+	if (target == ATCPHY_PIPEHANDLER_STATE_DUMMY || atcphy->pipe_state == target)
+		return 0;
+	ret = atcphy_configure_pipehandler(atcphy, true);
+	if (!ret)
+		return 0;
+	if (atcphy_park_pipehandler(atcphy, false))
+		dev_warn(atcphy->dev, "Host starts with its PIPE not parked\n");
+	else
+		dev_warn(atcphy->dev, "Host starts without SuperSpeed: %d\n", ret);
+	return 0;
+}
+
+static int atcphy_cio_usb3_power_on(struct phy *phy)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+
+	guard(mutex)(&atcphy->lock);
+	atcphy->host_active = true;
+	atcphy->usb3_port_off = false;
+	return atcphy_cio_usb3_route_locked(atcphy);
+}
+
+static int atcphy_cio_usb3_power_off(struct phy *phy)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+
+	guard(mutex)(&atcphy->lock);
+	atcphy->host_active = false;
+	atcphy->usb3_port_off = false;
+	if (atcphy->regs.pipehandler)
+		atcphy_park_pipehandler(atcphy, true);
+	return 0;
+}
+
+static int atcphy_cio_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+
+	if (mode != PHY_MODE_USB_HOST)
+		return -EOPNOTSUPP;
+	guard(mutex)(&atcphy->lock);
+	atcphy->host_active = true;
+	atcphy->usb3_port_off = false;
+	return atcphy_cio_usb3_route_locked(atcphy);
+}
+
+static const struct phy_ops apple_atc_cio_usb3_phy_ops = {
+	.owner = THIS_MODULE,
+	.power_on = atcphy_cio_usb3_power_on,
+	.power_off = atcphy_cio_usb3_power_off,
+	.set_mode = atcphy_cio_usb3_set_mode,
+};
+
+static int atcphy_cio_dp_set_mode(struct phy *phy, enum phy_mode mode, int submode);
+static int atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy);
+
+/* The display driver takes the PHY of a CIO-only port, see above. */
+static int atcphy_cio_dp_power_on(struct phy *phy)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret;
+
+	guard(mutex)(&atcphy->lock);
+	if (atcphy->display_owned)
+		return 0;
+	if (atcphy->cio_powered)
+		return -EBUSY;
+	ret = atcphy_cio_pds_on(atcphy);
+	if (!ret)
+		atcphy->display_owned = true;
+	return ret;
+}
+
+static int atcphy_cio_dp_power_off(struct phy *phy)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret;
+
+	ret = atcphy_cio_dp_usb3_stop(atcphy);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&atcphy->lock);
+	if (atcphy->display_owned)
+		atcphy_cio_pds_off(atcphy);
+	atcphy->display_owned = false;
+	atcphy->dp_lanes = 0;
+	return 0;
+}
+
+static const struct phy_ops apple_atc_cio_dp_phy_ops = {
+	.owner = THIS_MODULE,
+	.power_on = atcphy_cio_dp_power_on,
+	.power_off = atcphy_cio_dp_power_off,
+	.set_mode = atcphy_cio_dp_set_mode,
+};
+
 static struct phy *atcphy_xlate(struct device *dev, const struct of_phandle_args *args)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
@@ -5206,7 +6206,7 @@ static struct phy *atcphy_xlate(struct device *dev, const struct of_phandle_args
 	default:
 		return ERR_PTR(-ENODEV);
 	}
-	/* A DisplayPort-only or USB2-only instance omits the other PHYs. */
+	/* A DisplayPort-, USB2- or USB3-only instance omits the other PHYs. */
 	return phy ?: ERR_PTR(-ENODEV);
 }
 
@@ -5217,18 +6217,26 @@ static int atcphy_probe_phy(struct apple_atcphy *atcphy)
 		const struct phy_ops *ops;
 	} phys[] = {
 		{ &atcphy->phys.usb2, &apple_atc_usb2_phy_ops },
-		{ &atcphy->phys.usb3, &apple_atc_usb3_phy_ops },
-		{ &atcphy->phys.dp, &apple_atc_dp_phy_ops },
+		{ &atcphy->phys.usb3, atcphy->fixed_usb3 ? &apple_atc_fixed_usb3_phy_ops :
+				      atcphy->cio_only ? &apple_atc_cio_usb3_phy_ops :
+							 &apple_atc_usb3_phy_ops },
+		{ &atcphy->phys.dp, atcphy->cio_only ? &apple_atc_cio_dp_phy_ops :
+						       &apple_atc_dp_phy_ops },
 	};
 
 	/*
 	 * A T8132 PHY with its USB3/USB4 banks gets a DP PHY for DisplayPort
 	 * tunnels only (see atcphy_dpphy_set_mode_t8132()); creating it does
-	 * not touch the hardware.
+	 * not touch the hardware. A fixed-USB3 PHY gets its USB3 PHY only, a
+	 * T8152 Type-C PHY gets the DP PHY through which the display driver
+	 * takes it, and its USB3 PHY when the PIPE handler is described.
 	 */
 	for (int i = 0; i < ARRAY_SIZE(phys); i++) {
 		if ((atcphy->dp_only && phys[i].phy != &atcphy->phys.dp) ||
-		    (atcphy_usb2_only(atcphy) && i != 0))
+		    (atcphy->cio_only && phys[i].phy != &atcphy->phys.dp &&
+		     !(atcphy->regs.pipehandler && phys[i].phy == &atcphy->phys.usb3)) ||
+		    (atcphy_usb2_only(atcphy) && i != 0) ||
+		    (atcphy->fixed_usb3 && phys[i].phy != &atcphy->phys.usb3))
 			continue;
 		*phys[i].phy = devm_phy_create(atcphy->dev, NULL, phys[i].ops);
 		if (IS_ERR(*phys[i].phy))
@@ -5246,6 +6254,7 @@ static void _atcphy_dwc3_reset_assert(struct apple_atcphy *atcphy)
 {
 	lockdep_assert_held(&atcphy->lock);
 
+	atcphy->dwc3_running = false;
 	clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
 	set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
 	      PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
@@ -5296,6 +6305,7 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 	clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
 		PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
 	set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+	atcphy->dwc3_running = true;
 
 	return 0;
 }
@@ -5357,6 +6367,8 @@ static int atcphy_set_orientation(struct apple_atcphy *atcphy, enum typec_orient
 
 	switch (orientation) {
 	case TYPEC_ORIENTATION_NONE:
+		if (atcphy->cio_only && atcphy->regs.usb2phy && atcphy->regs.usb2evt)
+			atcphy->usb2_need_reset = true;
 		return 0;
 	case TYPEC_ORIENTATION_NORMAL:
 		swap_lanes = false;
@@ -5373,6 +6385,12 @@ static int atcphy_set_orientation(struct apple_atcphy *atcphy, enum typec_orient
 	if (atcphy->swap_lanes != swap_lanes) {
 		atcphy->swap_lanes = swap_lanes;
 		atcphy->mode_dirty = true;
+	}
+	if (atcphy->cio_only && atcphy->regs.usb2phy && atcphy->regs.usb2evt &&
+	    (atcphy->usb2_need_reset ||
+	     (readl(atcphy->regs.usb2phy + USB2PHY_SIG) & USB2PHY_SIG_HOSTDISCONNECT))) {
+		atcphy_t8152_usb2_reset(atcphy);
+		atcphy->usb2_need_reset = false;
 	}
 	dev_dbg(atcphy->dev, "orientation=%u mode=%u dirty=%u pipe=%u host=%u\n",
 		orientation, atcphy->mode, atcphy->mode_dirty,
@@ -5440,10 +6458,44 @@ static int atcphy_usb3_pm_find(struct usb_device *udev, void *data)
 }
 #endif
 
+#if IS_REACHABLE(CONFIG_USB)
+static struct device_node *atcphy_find_usb3_controller(struct apple_atcphy *atcphy)
+{
+	struct device_node *ep __free(device_node) =
+		of_graph_get_endpoint_by_regs(atcphy->np, 1, -1);
+	struct device_node *ctrl;
+
+	if (ep)
+		return of_graph_get_remote_port_parent(ep);
+	if (!atcphy->cio_only)
+		return NULL;
+	/*
+	 * Plain DWC3 host nodes (apple,t8152-dwc3) cannot carry an OF graph
+	 * port without dwc3_get_extcon() mistaking it for an extcon link: find
+	 * the controller through its phys reference to this PHY instead.
+	 */
+	for_each_compatible_node(ctrl, NULL, "apple,t8152-dwc3") {
+		struct of_phandle_args args;
+		int count;
+
+		if (!of_device_is_available(ctrl))
+			continue;
+		count = of_count_phandle_with_args(ctrl, "phys", "#phy-cells");
+		for (int i = 0; i < count; i++) {
+			if (of_parse_phandle_with_args(ctrl, "phys", "#phy-cells", i, &args))
+				continue;
+			of_node_put(args.np);
+			if (args.np == atcphy->np)
+				return ctrl;
+		}
+	}
+	return NULL;
+}
+#endif
+
 static int atcphy_usb3_pm_get(struct apple_atcphy *atcphy, struct atcphy_usb3_pm *pm)
 {
 #if IS_REACHABLE(CONFIG_USB)
-	struct device_node *ep __free(device_node) = NULL;
 	struct device_node *ctrl __free(device_node) = NULL;
 	struct usb_hcd *hcd;
 	int ret;
@@ -5451,12 +6503,12 @@ static int atcphy_usb3_pm_get(struct apple_atcphy *atcphy, struct atcphy_usb3_pm
 
 	KUNIT_STATIC_STUB_REDIRECT(atcphy_usb3_pm_get, atcphy, pm);
 
-	if (!atcphy->fixed_usb2 || !atcphy->hw->has_t8140_dp)
+	if (!(atcphy->fixed_usb2 && atcphy->hw->has_t8140_dp) &&
+	    !(atcphy->cio_only && atcphy->regs.pipehandler))
 		return 0;
 
 #if IS_REACHABLE(CONFIG_USB)
-	ep = of_graph_get_endpoint_by_regs(atcphy->np, 1, -1);
-	ctrl = ep ? of_graph_get_remote_port_parent(ep) : NULL;
+	ctrl = atcphy_find_usb3_controller(atcphy);
 	if (!ctrl)
 		return -ENODEV;
 	pm->controller = of_find_device_by_node(ctrl);
@@ -5469,7 +6521,8 @@ static int atcphy_usb3_pm_get(struct apple_atcphy *atcphy, struct atcphy_usb3_pm
 		ret = -EAGAIN;
 		goto put_controller;
 	}
-	if (strcmp(pm->controller->dev.driver->name, "dwc3-apple")) {
+	if (strcmp(pm->controller->dev.driver->name, "dwc3-apple") &&
+	    strcmp(pm->controller->dev.driver->name, "dwc3")) {
 		ret = -ENODEV;
 		goto put_controller;
 	}
@@ -5565,6 +6618,12 @@ static void atcphy_usb3_pm_put(struct atcphy_usb3_pm *pm)
  */
 static bool atcphy_usb3_port_ready(const struct apple_atcphy *atcphy)
 {
+	if (atcphy->cio_only && atcphy->regs.pipehandler)
+		return atcphy->host_active && !atcphy->mode_dirty &&
+		       !atcphy->pipe_pending &&
+		       (atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB3 ||
+			atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB4);
+
 	return atcphy->fixed_usb2 && atcphy->host_active && !atcphy->mode_dirty &&
 	       !atcphy->pipe_pending && atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB3;
 }
@@ -5772,10 +6831,24 @@ static enum atcphy_mode atcphy_typec_target_mode(struct apple_atcphy *atcphy,
 	 * its USB on the other wires: USB2 next to four DP lanes (pin
 	 * assignments C and E), USB3 next to two (D). Serve that USB rather
 	 * than refuse the mode, which would leave the port without USB at all.
+	 *
+	 * The same goes for USB4 and Thunderbolt on a port without the CIO
+	 * calibration, such as those of the Mac mini (J773g). Its port
+	 * controller enters USB4 or Thunderbolt 3 by itself with a USB4 dock
+	 * or another Mac, and USB 2.0 on D+/D- does not depend on that link.
+	 * Do this first, so that the DisplayPort fallback below starts from
+	 * the mode actually served rather than putting USB4 back.
 	 */
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132) {
-		enum atcphy_mode usb_mode = target_mode;
+		enum atcphy_mode usb_mode;
 
+		if (atcphy_mode_is_cio(target_mode) && !atcphy->cio_tunables) {
+			dev_info(atcphy->dev,
+				 "USB4/Thunderbolt is not available on this port: serving its USB2 only\n");
+			target_mode = APPLE_ATCPHY_MODE_USB2;
+		}
+
+		usb_mode = target_mode;
 		/* 4-lane DP stays DP only on a port wired for DP alt mode */
 		if (target_mode == APPLE_ATCPHY_MODE_DP && !atcphy_t8132_dp_on(atcphy))
 			usb_mode = APPLE_ATCPHY_MODE_USB2;
@@ -5823,6 +6896,8 @@ static enum atcphy_mode atcphy_typec_target_mode(struct apple_atcphy *atcphy,
  */
 static bool atcphy_mux_in_mode(const struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
 {
+	if (atcphy->usb2_device)
+		target_mode = atcphy_usb2_device_mode(target_mode);
 	if (atcphy->mode != target_mode || atcphy->mode_dirty ||
 	    atcphy->t8103_dummy_pending || atcphy->t8103_usb3_retry)
 		return false;
@@ -5907,9 +6982,12 @@ static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode 
 
 static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
 {
+	enum atcphy_mode requested_mode = target_mode;
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
+	if (atcphy->usb2_device)
+		target_mode = atcphy_usb2_device_mode(target_mode);
 	if (atcphy->t8103_dummy_pending) {
 		ret = atcphy_park_live_t8103_pipehandler(atcphy);
 		if (ret)
@@ -5917,7 +6995,7 @@ static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode targe
 	}
 
 	if (atcphy->mode == target_mode && !atcphy->mode_dirty) {
-		atcphy->typec_mode = target_mode;
+		atcphy->typec_mode = requested_mode;
 		/* A canceled lane change owes the old USB3 backend its reconnect. */
 		if (atcphy->t8103_usb3_retry) {
 			if (atcphy_pipe_state_for(atcphy, target_mode) ==
@@ -5947,7 +7025,7 @@ static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode targe
 	ret = atcphy_mux_check(atcphy, target_mode);
 	if (ret)
 		return ret;
-	atcphy->typec_mode = target_mode;
+	atcphy->typec_mode = requested_mode;
 
 	if (atcphy->fixed_usb2) {
 		enum atcphy_pipehandler_state pipe_state;
@@ -6069,7 +7147,8 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 			return 0;
 		}
 		/* Turn down a mode the PHY cannot run before USB3 goes down for it. */
-		ret = atcphy_mux_check(atcphy, target_mode);
+		ret = atcphy_mux_check(atcphy, atcphy->usb2_device ?
+				       atcphy_usb2_device_mode(target_mode) : target_mode);
 		if (ret)
 			return ret;
 		in_mode = atcphy_mux_in_mode(atcphy, target_mode);
@@ -6143,6 +7222,383 @@ static int atcphy_mux_update(struct apple_atcphy *atcphy, const struct typec_mux
 	return atcphy_mux_update_to(atcphy, atcphy_typec_target_mode(atcphy, state));
 }
 
+static void atcphy_cio_dp_usb3_apply_common(struct apple_atcphy *atcphy)
+{
+	const struct apple_tunable *t = atcphy->tunables.common[1];
+
+	if (!t)
+		return;
+	/* Apply only CIOPLL_TOP (0x1400) and CIO_SHIM (0x1a00), leaving DPPLL untouched. */
+	for (size_t i = 0; i < t->sz; i++) {
+		u32 off = t->values[i].offset;
+
+		if (off >= 0x1400 && off < 0x1c00)
+			core_mask32(atcphy, off, t->values[i].mask, t->values[i].value);
+	}
+}
+
+static void atcphy_cio_dp_usb3_lane_up(struct apple_atcphy *atcphy, unsigned int lane)
+{
+	u32 ctrl = ACIOPHY_T8152_AON_LANE(lane);
+
+	core_set32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+		   ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_SMALL(lane));
+	udelay(1);
+	core_set32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+		   ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_BIG(lane));
+	udelay(1);
+	core_set32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_SLEEP_SMALL);
+	udelay(1);
+	core_set32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_SLEEP_BIG);
+	udelay(1);
+	core_clear32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+	udelay(1);
+	core_set32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_AHB_RESET_N);
+	udelay(1);
+}
+
+static void atcphy_cio_dp_usb3_lane_down(struct apple_atcphy *atcphy, unsigned int lane)
+{
+	u32 ctrl = ACIOPHY_T8152_AON_LANE(lane);
+
+	if (!(core_read32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL)) &
+	      ATCPHY_POWER_APB_RESET_N))
+		return;
+	core_clear32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+		     ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_SMALL(lane));
+	udelay(1);
+	core_clear32(atcphy, ACIOPHY_T8152_AON_SLEEP_CTRL2,
+		     ACIOPHY_T8152_AON_SLEEP_CTRL2_RXA_LFPS_BIG(lane));
+	udelay(1);
+	core_clear32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_AHB_RESET_N);
+	udelay(1);
+	core_set32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+	udelay(1);
+	core_clear32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_SLEEP_BIG);
+	udelay(1);
+	core_clear32(atcphy, ctrl, ACIOPHY_T8152_AON_LANE_SLEEP_SMALL);
+	udelay(1);
+}
+
+static bool atcphy_cio_dp_usb3_needs_pipe(const struct apple_atcphy *atcphy)
+{
+	return atcphy->host_active &&
+	       (atcphy->pipe_pending ||
+		atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_USB3);
+}
+
+/* Bring up the non-DP PMA for SuperSpeed USB3 alongside an active 2-lane DP link (Pin B/D/F). */
+static int atcphy_cio_dp_usb3_sync(struct apple_atcphy *atcphy)
+{
+	struct atcphy_usb3_pm pm = {};
+	bool need_pm = false, port_was_off = false, port_on = false;
+	int ret = 0;
+
+	scoped_guard(mutex, &atcphy->lock) {
+		if (!atcphy->display_owned || !atcphy->dp_usb3_wanted ||
+		    atcphy->dp_lanes != 2 ||
+		    !atcphy->regs.pipehandler || !atcphy->usb3_tunables)
+			return 0;
+		if (atcphy->dp_usb3_active &&
+		    !atcphy_cio_dp_usb3_needs_pipe(atcphy) &&
+		    !atcphy->usb3_port_off)
+			return 0;
+		need_pm = atcphy->host_active;
+	}
+
+	if (need_pm) {
+		ret = atcphy_usb3_pm_get(atcphy, &pm);
+		if (ret) {
+			dev_dbg(atcphy->dev, "Pin D USB3 deferred (pm=%d)\n", ret);
+			return ret;
+		}
+		ret = atcphy_usb3_port_off(atcphy, &pm);
+		if (ret < 0) {
+			if (ret == -EOPNOTSUPP)
+				ret = -ENODEV;
+			atcphy_usb3_pm_put(&pm);
+			return ret;
+		}
+		port_was_off = !ret;
+		ret = 0;
+	}
+
+	scoped_guard(mutex, &atcphy->lock) {
+		unsigned int lane;
+
+		if (port_was_off)
+			atcphy->usb3_port_off = true;
+		if (!atcphy->display_owned || !atcphy->dp_usb3_wanted ||
+		    atcphy->dp_lanes != 2 ||
+		    !atcphy->regs.pipehandler || !atcphy->usb3_tunables)
+			goto unlock;
+		if (atcphy->dp_usb3_active && !atcphy_cio_dp_usb3_needs_pipe(atcphy))
+			goto unlock;
+
+		if (!atcphy->dp_usb3_active) {
+			lane = atcphy->swap_lanes ? 1 : 0;
+			atcphy_cio_dp_usb3_apply_common(atcphy);
+			atcphy_cio_dp_usb3_lane_up(atcphy, lane);
+			apple_tunable_apply(atcphy->regs.core, atcphy->tunables.lane_usb3[lane]);
+			atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+			atcphy->mode_dirty = false;
+			atcphy->dp_usb3_lane = lane;
+			atcphy->dp_usb3_active = true;
+		} else {
+			lane = atcphy->dp_usb3_lane;
+		}
+
+		if (atcphy->host_active) {
+			ret = atcphy_configure_pipehandler(atcphy, true);
+			if (ret) {
+				int park_ret;
+
+				dev_warn(atcphy->dev, "Pin D USB3 PIPE routing failed: %d\n", ret);
+				park_ret = atcphy_park_pipehandler(atcphy, false);
+				if (park_ret) {
+					dev_err(atcphy->dev,
+						"Pin D USB3 rollback PIPE park failed: %d\n",
+						park_ret);
+				} else {
+					atcphy_cio_dp_usb3_lane_down(atcphy, lane);
+					atcphy->dp_usb3_active = false;
+					atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+				}
+				goto unlock;
+			}
+		}
+		dev_info(atcphy->dev, "USB3 SuperSpeed active alongside 2-lane DP (lane %u)\n",
+			 lane);
+unlock:
+		port_on = !ret && pm.root && atcphy->usb3_port_off &&
+			  atcphy_usb3_port_ready(atcphy);
+	}
+
+	if (port_on) {
+		int err = atcphy_usb3_port_on(atcphy, &pm);
+
+		if (err >= 0) {
+			scoped_guard(mutex, &atcphy->lock)
+				atcphy->usb3_port_off = false;
+		} else {
+			atcphy_usb3_port_retry(atcphy, true, err);
+			if (!ret)
+				ret = err;
+		}
+	}
+	if (need_pm)
+		atcphy_usb3_pm_put(&pm);
+
+	return ret;
+}
+
+/* Park the PIPE and power down only the USB3 lane before DP tears down the common block. */
+static int atcphy_cio_dp_usb3_stop(struct apple_atcphy *atcphy)
+{
+	struct atcphy_usb3_pm pm = {};
+	bool need_pm = false, port_was_off = false;
+	int ret = 0;
+
+	scoped_guard(mutex, &atcphy->lock) {
+		if (!atcphy->dp_usb3_active)
+			return 0;
+		need_pm = atcphy->regs.pipehandler && atcphy->host_active;
+	}
+
+	if (need_pm) {
+		ret = atcphy_usb3_pm_get(atcphy, &pm);
+		if (ret)
+			return ret == -EAGAIN ? -ETIMEDOUT : ret;
+		ret = atcphy_usb3_port_off(atcphy, &pm);
+		if (ret < 0) {
+			if (ret == -EOPNOTSUPP)
+				ret = -ENODEV;
+			atcphy_usb3_pm_put(&pm);
+			return ret;
+		}
+		port_was_off = !ret;
+		ret = 0;
+	}
+
+	scoped_guard(mutex, &atcphy->lock) {
+		if (port_was_off)
+			atcphy->usb3_port_off = true;
+		if (atcphy->dp_usb3_active) {
+			if (atcphy->regs.pipehandler &&
+			    (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY ||
+			     atcphy->pipe_pending))
+				ret = atcphy_park_pipehandler(atcphy, false);
+			if (ret) {
+				dev_err(atcphy->dev, "Pin D USB3 PIPE park failed: %d\n", ret);
+			} else {
+				atcphy_cio_dp_usb3_lane_down(atcphy, atcphy->dp_usb3_lane);
+				atcphy->dp_usb3_active = false;
+				atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+			}
+		}
+	}
+
+	if (need_pm)
+		atcphy_usb3_pm_put(&pm);
+
+	return ret;
+}
+
+static int atcphy_cio_dp_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+
+	if (mode == PHY_MODE_DP) {
+		scoped_guard(mutex, &atcphy->lock)
+			atcphy->dp_lanes = submode;
+		if (submode == 2)
+			return atcphy_cio_dp_usb3_sync(atcphy);
+		return atcphy_cio_dp_usb3_stop(atcphy);
+	}
+
+	if (mode == PHY_MODE_INVALID) {
+		scoped_guard(mutex, &atcphy->lock)
+			atcphy->dp_lanes = 0;
+		return atcphy_cio_dp_usb3_stop(atcphy);
+	}
+
+	return -EOPNOTSUPP;
+}
+
+static bool atcphy_cio_mode_uses_pipe(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	return mode != APPLE_ATCPHY_MODE_OFF &&
+	       atcphy_pipe_state_for(atcphy, mode) != ATCPHY_PIPEHANDLER_STATE_DUMMY;
+}
+
+/*
+ * T8152 Type-C mux: switch between OFF, USB3, USB4 and Thunderbolt modes, and
+ * coordinate SuperSpeed USB3 alongside 2-lane DisplayPort (Pin B/D/F). When a
+ * running USB host is attached, power its SuperSpeed root port off around
+ * transitions that move the PIPE so xHCI does not drive it while it switches.
+ */
+static bool atcphy_cio_in_mode(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	if (atcphy->pipe_pending)
+		return false;
+	if (mode == APPLE_ATCPHY_MODE_OFF)
+		return !atcphy->cio_powered;
+	if (!atcphy->cio_powered || atcphy->mode != mode || atcphy->mode_dirty)
+		return false;
+	return !atcphy->regs.pipehandler || !atcphy->host_active ||
+	       !atcphy_cio_mode_uses_pipe(atcphy, mode) ||
+	       atcphy->pipe_state == atcphy_pipe_state_for(atcphy, mode);
+}
+
+static int atcphy_cio_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+{
+	struct apple_atcphy *atcphy = typec_mux_get_drvdata(mux);
+	enum atcphy_mode mode = atcphy_cio_target_mode(state);
+	bool dp_usb3 = state->alt && state->alt->svid == USB_TYPEC_DP_SID &&
+		       (state->mode == TYPEC_DP_STATE_B ||
+			state->mode == TYPEC_DP_STATE_D ||
+			state->mode == TYPEC_DP_STATE_F);
+	struct atcphy_usb3_pm pm = {};
+	bool need_pm = false, port_on = false, port_was_off = false;
+	bool sync_dp_usb3 = false, stop_dp_usb3 = false;
+	int ret = 0;
+
+	if (mode == APPLE_ATCPHY_MODE_USB3 &&
+	    (!atcphy->regs.pipehandler || !atcphy->usb3_tunables)) {
+		if (atcphy->regs.pipehandler && !atcphy->usb3_tunables)
+			dev_info_once(atcphy->dev,
+				      "USB3 needs the bootloader's PHY tunables; the port stays USB2\n");
+		mode = APPLE_ATCPHY_MODE_OFF;
+	}
+
+	scoped_guard(mutex, &atcphy->lock) {
+		atcphy->dp_usb3_wanted = dp_usb3;
+		if (atcphy->display_owned) {
+			stop_dp_usb3 = !dp_usb3 && atcphy->dp_usb3_active;
+			sync_dp_usb3 = dp_usb3 && atcphy->dp_lanes == 2 &&
+				       (!atcphy->dp_usb3_active ||
+					atcphy_cio_dp_usb3_needs_pipe(atcphy));
+		}
+		if (atcphy_cio_in_mode(atcphy, mode) &&
+		    !(atcphy->usb3_port_off && atcphy_usb3_port_ready(atcphy))) {
+			if (!stop_dp_usb3 && !sync_dp_usb3)
+				return 0;
+			goto dp_usb3_only;
+		}
+		need_pm = atcphy->regs.pipehandler && atcphy->host_active &&
+			  (atcphy_cio_mode_uses_pipe(atcphy, mode) ||
+			   (atcphy->cio_powered &&
+			    atcphy_cio_mode_uses_pipe(atcphy, atcphy->mode)));
+	}
+
+	if (stop_dp_usb3) {
+		ret = atcphy_cio_dp_usb3_stop(atcphy);
+		if (ret)
+			return ret;
+	}
+
+	if (need_pm) {
+		ret = atcphy_usb3_pm_get(atcphy, &pm);
+		if (ret)
+			return ret == -EAGAIN ? -ETIMEDOUT : ret;
+		ret = atcphy_usb3_port_off(atcphy, &pm);
+		if (ret < 0) {
+			if (ret == -EOPNOTSUPP)
+				ret = -ENODEV;
+			atcphy_usb3_pm_put(&pm);
+			return ret;
+		}
+		port_was_off = !ret;
+		ret = 0;
+	}
+
+	scoped_guard(mutex, &atcphy->lock) {
+		if (port_was_off)
+			atcphy->usb3_port_off = true;
+		if (!atcphy_cio_in_mode(atcphy, mode)) {
+			if (atcphy->cio_powered) {
+				ret = atcphy_cio_stop(atcphy);
+				if (ret)
+					goto unlock;
+			}
+			if (mode != APPLE_ATCPHY_MODE_OFF)
+				ret = atcphy_cio_start(atcphy, mode);
+		}
+unlock:
+		port_on = pm.root && atcphy->usb3_port_off && atcphy_usb3_port_ready(atcphy);
+	}
+
+	if (port_on) {
+		int err = atcphy_usb3_port_on(atcphy, &pm);
+
+		if (err >= 0) {
+			scoped_guard(mutex, &atcphy->lock)
+				atcphy->usb3_port_off = false;
+		} else {
+			atcphy_usb3_port_retry(atcphy, true, err);
+			if (!ret)
+				ret = err;
+		}
+	}
+	if (need_pm)
+		atcphy_usb3_pm_put(&pm);
+
+	return ret;
+
+dp_usb3_only:
+	if (stop_dp_usb3) {
+		ret = atcphy_cio_dp_usb3_stop(atcphy);
+		if (ret)
+			return ret;
+	}
+	if (sync_dp_usb3) {
+		ret = atcphy_cio_dp_usb3_sync(atcphy);
+		if (ret == -EAGAIN)
+			ret = -ETIMEDOUT;
+	}
+	return ret;
+}
+
 static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct apple_atcphy *atcphy = typec_mux_get_drvdata(mux);
@@ -6194,9 +7650,10 @@ static int atcphy_probe_mux(struct apple_atcphy *atcphy)
 	struct typec_mux_desc mux_desc = {
 		.drvdata = atcphy,
 		.fwnode = atcphy->dev->fwnode,
-		.set = atcphy_mux_set,
+		.set = atcphy->cio_only ? atcphy_cio_mux_set : atcphy_mux_set,
 		.safe_after_role = !atcphy->fixed_usb2,
-		.transient_timeouts = atcphy_mux_transient_timeouts(atcphy),
+		/* A CIO-only PHY times out while the display driver has it. */
+		.transient_timeouts = atcphy->cio_only || atcphy_mux_transient_timeouts(atcphy),
 	};
 
 	mux = typec_mux_register(atcphy->dev, &mux_desc);
@@ -6220,8 +7677,12 @@ static int atcphy_load_t8140_dp(struct apple_atcphy *atcphy)
 		{ "apple,tunable-dp-common-post", atcphy->res.core,
 		  &atcphy->tunables.dp_common_post },
 	};
-	if (!of_machine_is_compatible("apple,j700"))
-		return -EOPNOTSUPP;
+
+	/*
+	 * Only the PHY's compatible (has_t8140_dp) and the bootloader's DT
+	 * data select this bundle. A node without the lists fails below, the
+	 * caller warns, and dp_tunables stays false.
+	 */
 	for (unsigned int i = 0; i < ARRAY_SIZE(lists); i++) {
 		struct property *property = of_find_property(atcphy->np, lists[i].name, NULL);
 
@@ -6374,7 +7835,7 @@ static int atcphy_load_dp_banks(struct apple_atcphy *atcphy)
 static int atcphy_load_tunables(struct apple_atcphy *atcphy)
 {
 	size_t tunable_count;
-	bool ss_missing = false, common_missing = false;
+	bool ss_missing = false, usb3_missing = false, common_missing = false;
 	struct {
 		const char *dt_name;
 		struct apple_tunable **tunable;
@@ -6412,6 +7873,25 @@ static int atcphy_load_tunables(struct apple_atcphy *atcphy)
 		bool lane_dp = tunables[i].tunable == &atcphy->tunables.lane_dp[0] ||
 			       tunables[i].tunable == &atcphy->tunables.lane_dp[1];
 
+		/* a fixed-USB3 port runs USB3 on lane 0 alone and has no axi2af window */
+		if (atcphy->fixed_usb3 &&
+		    tunables[i].tunable != &atcphy->tunables.common[0] &&
+		    tunables[i].tunable != &atcphy->tunables.common[1] &&
+		    tunables[i].tunable != &atcphy->tunables.lane_usb3[0]) {
+			*tunables[i].tunable = NULL;
+			continue;
+		}
+		/* a T8152 Type-C port has its common, CIO lane, and optional USB3 lane tunables */
+		if (atcphy->cio_only &&
+		    tunables[i].tunable != &atcphy->tunables.common[0] &&
+		    tunables[i].tunable != &atcphy->tunables.common[1] &&
+		    tunables[i].tunable != &atcphy->tunables.lane_usb3[0] &&
+		    tunables[i].tunable != &atcphy->tunables.lane_usb3[1] &&
+		    tunables[i].tunable != &atcphy->tunables.lane_usb4[0] &&
+		    tunables[i].tunable != &atcphy->tunables.lane_usb4[1]) {
+			*tunables[i].tunable = NULL;
+			continue;
+		}
 		if (!atcphy->hw->has_usb4 &&
 		    (tunables[i].tunable == &atcphy->tunables.lane_usb4[0] ||
 		     tunables[i].tunable == &atcphy->tunables.lane_usb4[1])) {
@@ -6450,9 +7930,19 @@ static int atcphy_load_tunables(struct apple_atcphy *atcphy)
 					tunables[i].dt_name, PTR_ERR(tunable));
 				return PTR_ERR(tunable);
 			}
-			/* The common-a tunables do not exist on this generation */
-			if (tunables[i].tunable != &atcphy->tunables.common[0])
+			/*
+			 * T8152 Type-C USB3 lane tunables are optional so an older bootloader
+			 * that exports only CIO tunables keeps USB4 working.
+			 */
+			if (atcphy->cio_only &&
+			    (tunables[i].tunable == &atcphy->tunables.lane_usb3[0] ||
+			     tunables[i].tunable == &atcphy->tunables.lane_usb3[1])) {
+				usb3_missing = true;
+			/* T8122 has no common-a tunables; T8152's calibrate the lanes too */
+			} else if (tunables[i].tunable != &atcphy->tunables.common[0] ||
+				   atcphy->hw->gen == ATCPHY_GENERATION_T8152) {
 				ss_missing = true;
+			}
 			if (tunables[i].tunable == &atcphy->tunables.axi2af ||
 			    tunables[i].tunable == &atcphy->tunables.common[1])
 				common_missing = true;
@@ -6481,6 +7971,7 @@ static int atcphy_load_tunables(struct apple_atcphy *atcphy)
 	}
 
 	atcphy->ss_tunables = !ss_missing;
+	atcphy->usb3_tunables = !ss_missing && !usb3_missing;
 	if (atcphy->hw->dp_t8122)
 		atcphy->dp_tunables = !common_missing;
 	if (atcphy->hw->dp_banked_tunables) {
@@ -6515,6 +8006,56 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 	};
 	struct resource *res;
 	void __iomem *addr;
+
+	/*
+	 * A fixed-USB3 PHY has its core and PIPE windows only, a CIO-only PHY its
+	 * core window. On T8152 the core window also holds the USB controller's
+	 * DARTs, and the display driver maps it too, so it is mapped without
+	 * claiming it.
+	 */
+	if (atcphy->fixed_usb3 || atcphy->cio_only) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "core");
+		if (!res)
+			return dev_err_probe(atcphy->dev, -EINVAL, "Missing core regs\n");
+		atcphy->regs.core = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+		if (!atcphy->regs.core)
+			return -ENOMEM;
+		atcphy->res.core = res;
+		if (atcphy->cio_only) {
+			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pipehandler");
+			if (res) {
+				addr = devm_ioremap_resource(&pdev->dev, res);
+				if (IS_ERR(addr))
+					return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+							     "Unable to map pipehandler regs\n");
+				atcphy->regs.pipehandler = addr;
+			}
+			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2phy");
+			if (res) {
+				addr = devm_ioremap_resource(&pdev->dev, res);
+				if (IS_ERR(addr))
+					return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+							     "Unable to map usb2phy regs\n");
+				atcphy->regs.usb2phy = addr;
+			}
+			res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2evt");
+			if (res) {
+				addr = devm_ioremap_resource(&pdev->dev, res);
+				if (IS_ERR(addr))
+					return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+							     "Unable to map usb2evt regs\n");
+				atcphy->regs.usb2evt = addr;
+			}
+			return 0;
+		}
+
+		addr = devm_platform_ioremap_resource_byname(pdev, "pipehandler");
+		if (IS_ERR(addr))
+			return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+					     "Unable to map pipehandler regs\n");
+		atcphy->regs.pipehandler = addr;
+		return 0;
+	}
 
 	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
 	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "common-config")) {
@@ -6743,6 +8284,96 @@ static int atcphy_probe_finalize_dp_only(struct apple_atcphy *atcphy)
 	return 0;
 }
 
+/*
+ * A fixed-USB3 port: the bootloader hands its controller over running, with
+ * the controller's reset and its USB2 side its own, and no Type-C mux sits in
+ * front of the lanes, so there is no reset controller, mux or switch to
+ * register. Take the PHY from the state the bootloader left it in to USB3; the
+ * PIPE follows when the controller powers its USB3 PHY on, which also tries
+ * again if this fails, see atcphy_usb3_power_on().
+ */
+static int atcphy_probe_finalize_fixed_usb3(struct apple_atcphy *atcphy)
+{
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+
+	atcphy_power_off(atcphy);
+	atcphy_setup_pipehandler(atcphy);
+	ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_USB3);
+	if (ret)
+		dev_warn(atcphy->dev, "USB3 not up yet: %d\n", ret);
+
+	ret = atcphy_probe_phy(atcphy);
+	if (ret) {
+		atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+		return dev_err_probe(atcphy->dev, ret, "Probing phy failed");
+	}
+	return 0;
+}
+
+/* Let go of the PHY of a CIO-only port on unbind, see atcphy_cio_mux_set(). */
+static void atcphy_cio_release(void *data)
+{
+	struct apple_atcphy *atcphy = data;
+
+	atcphy_cio_dp_usb3_stop(atcphy);
+
+	guard(mutex)(&atcphy->lock);
+	if (atcphy->cio_powered)
+		atcphy_cio_stop(atcphy);
+	if (atcphy->display_owned)
+		atcphy_cio_pds_off(atcphy);
+	atcphy->display_owned = false;
+}
+
+/*
+ * A CIO-only port: probe leaves the hardware as it is. A display the
+ * bootloader brought up on the port has all of the PHY's power domains on,
+ * and the PHY is not idle: hold the domains for the display driver, which
+ * takes it over, until its DP PHY goes off. Otherwise the domains are left to
+ * their power domain driver. Then register the mux, the orientation switch
+ * and the DP PHY.
+ */
+static int atcphy_probe_finalize_cio_only(struct apple_atcphy *atcphy)
+{
+	struct dev_pm_domain_list *pds = atcphy->cio_pds;
+	bool all_on = true;
+	int ret;
+
+	lockdep_assert_held(&atcphy->lock);
+
+	ret = devm_add_action(atcphy->dev, atcphy_cio_release, atcphy);
+	if (ret)
+		return ret;
+	if (atcphy->regs.pipehandler)
+		atcphy_setup_pipehandler(atcphy);
+	for (unsigned int i = 0; i < pds->num_pds; i++)
+		all_on &= dev_pm_genpd_is_on(pds->pd_devs[i]);
+	if (all_on) {
+		ret = atcphy_cio_pds_on(atcphy);
+		if (ret)
+			return dev_err_probe(atcphy->dev, ret, "Failed to power the PHY\n");
+		if (atcphy_cio_idle(atcphy)) {
+			atcphy_cio_pds_off(atcphy);
+		} else {
+			atcphy->display_owned = true;
+			dev_info(atcphy->dev, "PHY in use at boot, held for the display driver\n");
+		}
+	}
+
+	ret = atcphy_probe_mux(atcphy);
+	if (ret)
+		return dev_err_probe(atcphy->dev, ret, "Probing mux failed\n");
+	ret = atcphy_probe_switch(atcphy);
+	if (ret)
+		return dev_err_probe(atcphy->dev, ret, "Probing switch failed\n");
+	ret = atcphy_probe_phy(atcphy);
+	if (ret)
+		return dev_err_probe(atcphy->dev, ret, "Probing phy failed\n");
+	return 0;
+}
+
 static int atcphy_probe_finalize(struct apple_atcphy *atcphy)
 {
 	int ret;
@@ -6751,6 +8382,10 @@ static int atcphy_probe_finalize(struct apple_atcphy *atcphy)
 
 	if (atcphy->dp_only)
 		return atcphy_probe_finalize_dp_only(atcphy);
+	if (atcphy->fixed_usb3)
+		return atcphy_probe_finalize_fixed_usb3(atcphy);
+	if (atcphy->cio_only)
+		return atcphy_probe_finalize_cio_only(atcphy);
 
 	/* Reset dwc3 on probe, let dwc3 (consumer) deassert it */
 	_atcphy_dwc3_reset_assert(atcphy);
@@ -6846,6 +8481,40 @@ static void atcphy_pd_notifier_remove(void *data)
 	dev_pm_genpd_remove_notifier(data);
 }
 
+static void atcphy_pd_hold_remove(void *data)
+{
+	dev_pm_domain_detach(data, false);
+}
+
+/*
+ * The PHY's own domain, ATCn_USB, is held by nothing else across system sleep
+ * while it runs a USB4 link: the ACIO holds the CIO and PCIe states and, through
+ * them, ATCn_COMMON, and DWC3, held in reset, lets its domain go. So attach a
+ * second consumer to it, as the ACIO does for its own states: a syscore device
+ * the system sleep leaves alone, whose share of the domain the PHY gives up in
+ * its noirq suspend unless it keeps the domain on, see atcphy_sleep_suspend_noirq().
+ * Runtime suspended, it leaves runtime PM of the domain to the PHY.
+ */
+static int atcphy_probe_pd_hold(struct apple_atcphy *atcphy)
+{
+	struct device *hold;
+
+	if (!atcphy->t8132_ss || !atcphy->cio_tunables)
+		return 0;
+	hold = genpd_dev_pm_attach_by_id(atcphy->dev, 0);
+	if (IS_ERR(hold) && PTR_ERR(hold) == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (IS_ERR_OR_NULL(hold)) {
+		dev_info(atcphy->dev,
+			 "no power domain to hold (%d): USB4 is not kept across suspend-to-idle\n",
+			 PTR_ERR_OR_ZERO(hold));
+		return 0;
+	}
+	dev_pm_syscore_device(hold, true);
+	atcphy->pd_hold = hold;
+	return devm_add_action_or_reset(atcphy->dev, atcphy_pd_hold_remove, hold);
+}
+
 static void atcphy_usb2_repeater_exit(void *data)
 {
 	phy_exit(data);
@@ -6882,6 +8551,81 @@ static bool atcphy_has_t8103_usb3_workaround(const struct atcphy_hw *hw,
 	       of_device_is_compatible(root, "apple,t8103");
 }
 
+/*
+ * The driver core attaches a single power domain. A fixed-USB3 PHY may list
+ * several, like T8152's ATC power states and PSD service: hold them all on
+ * while it is bound, powered up in the order they are listed.
+ */
+static int atcphy_probe_power_domains(struct apple_atcphy *atcphy)
+{
+	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_DEV_LINK_ON };
+	struct dev_pm_domain_list *pd_list;
+	int ret;
+
+	/*
+	 * A CIO-only PHY powers its domains only while it runs CIO mode or the
+	 * display driver has it, see atcphy_cio_mux_set().
+	 */
+	if (atcphy->cio_only) {
+		pd_data.pd_flags = PD_FLAG_NO_DEV_LINK;
+		ret = devm_pm_domain_attach_list(atcphy->dev, &pd_data, &atcphy->cio_pds);
+		if (ret <= 0)
+			return dev_err_probe(atcphy->dev, ret ?: -EINVAL,
+					     "Failed to attach power domains\n");
+		return 0;
+	}
+	if (!atcphy->fixed_usb3 || atcphy->dev->pm_domain)
+		return 0;
+	ret = devm_pm_domain_attach_list(atcphy->dev, &pd_data, &pd_list);
+	if (ret < 0)
+		return dev_err_probe(atcphy->dev, ret, "Failed to attach power domains\n");
+	return 0;
+}
+
+/*
+ * A PHY can power off at runtime only when its DT power domain can drop:
+ * neither the domain itself nor all of its parent domains carry
+ * apple,always-on (where ps_atcN_usb has ps_atcN_usb_aon plus ps_atcN_common,
+ * idle power-off drops ps_atcN_common while ps_atcN_usb_aon stays on for DWC3).
+ */
+static bool atcphy_pd_can_power_off(const struct device_node *np)
+{
+	struct device_node *pd_np __free(device_node) = of_parse_phandle(np, "power-domains", 0);
+	struct of_phandle_iterator it;
+	bool has_parents = false;
+	int err;
+
+	if (!pd_np || of_property_read_bool(pd_np, "apple,always-on"))
+		return false;
+	of_for_each_phandle(&it, err, pd_np, "power-domains", "#power-domain-cells", -1) {
+		has_parents = true;
+		if (!of_property_read_bool(it.node, "apple,always-on")) {
+			of_node_put(it.node);
+			return true;
+		}
+	}
+	if (err != -ENOENT)
+		return false;
+	return !has_parents;
+}
+
+/*
+ * Enable runtime idle power-off only when the PHY can restore state after
+ * power loss, either the hardware variant defaults it on for older DTs or the
+ * DT node explicitly advertises apple,idle-power-off, and its DT power-domain
+ * hierarchy allows power-off.
+ */
+static bool atcphy_can_idle_power_off(const struct atcphy_hw *hw,
+				      const struct device_node *np)
+{
+	if (!hw->restore_after_pd_off)
+		return false;
+	if (!hw->idle_power_off &&
+	    !of_property_read_bool(np, "apple,idle-power-off"))
+		return false;
+	return atcphy_pd_can_power_off(np);
+}
+
 static void atcphy_sleep_finish_work(struct work_struct *work);
 
 static int atcphy_probe(struct platform_device *pdev)
@@ -6904,6 +8648,8 @@ static int atcphy_probe(struct platform_device *pdev)
 	atcphy->np = dev->of_node;
 	atcphy->t8132_dp_alt = atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
 			       of_property_read_bool(dev->of_node, "apple,dp-alt-mode");
+	atcphy->fixed_usb3 = of_property_read_bool(dev->of_node, "apple,fixed-usb3");
+	atcphy->cio_only = atcphy->hw->typec_cio_only && !atcphy->fixed_usb3;
 	apple_atc_tunnel_wiring(atcphy);
 	mutex_init(&atcphy->lock);
 	platform_set_drvdata(pdev, atcphy);
@@ -6912,6 +8658,9 @@ static int atcphy_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = atcphy_load_tunables(atcphy);
+	if (ret)
+		return ret;
+	ret = atcphy_probe_power_domains(atcphy);
 	if (ret)
 		return ret;
 
@@ -6939,12 +8688,17 @@ static int atcphy_probe(struct platform_device *pdev)
 			return ret;
 	}
 	followed = atcphy_probe_pd_notifier(atcphy);
+	ret = atcphy_probe_pd_hold(atcphy);
+	if (ret)
+		return ret;
 
 	/*
-	 * Only a PHY that follows its domain may let it drop. Before the PHYs are
-	 * created, so that they follow runtime PM too.
+	 * Only a PHY that follows its domain, advertises idle power-off (or
+	 * defaults it on for older DTs), and has a droppable DT power-domain
+	 * hierarchy may let it drop. Before the PHYs are created, so that they
+	 * follow runtime PM too.
 	 */
-	if (atcphy->hw->idle_power_off && followed) {
+	if (followed && atcphy_can_idle_power_off(atcphy->hw, dev->of_node)) {
 		pm_runtime_set_autosuspend_delay(dev, ATCPHY_AUTOSUSPEND_MS);
 		pm_runtime_use_autosuspend(dev);
 		ret = devm_pm_runtime_set_active_enabled(dev);
@@ -7399,6 +9153,7 @@ static int atcphy_suspend_noirq(struct device *dev)
 static void atcphy_sleep_lost_common(struct apple_atcphy *atcphy)
 {
 	if ((!atcphy->hw->has_t8140_dp &&
+	     !atcphy->hw->sleep_drops_common &&
 	     !of_device_is_compatible(atcphy->np, "apple,t8142-atcphy")) ||
 	    !atcphy->hw->restore_after_pd_off || !pm_resume_via_firmware())
 		return;
@@ -7840,6 +9595,7 @@ static int atcphy_suspend(struct device *dev)
 		return 0;
 
 	guard(mutex)(&atcphy->lock);
+	atcphy->pd_hold_sleep = false;
 	/* An incomplete common epoch has no qualified sleep handoff. */
 	if (atcphy->mode_dirty)
 		return -EBUSY;
@@ -7848,13 +9604,19 @@ static int atcphy_suspend(struct device *dev)
 		return 0;
 	}
 	/*
-	 * An active one survives suspend-to-idle while a host runs on it: DWC3
-	 * then keeps the power domain on across system sleep, so the link stays
-	 * as it is. Without a host, or in a deeper sleep state, it is lost.
+	 * An active one survives suspend-to-idle while DWC3 runs on it, as a
+	 * host or as a device: the glue then keeps the controller, and with it
+	 * the power domain this PHY shares, on across system sleep, so the link
+	 * stays as it is. So does one in CIO mode, whose domain the PHY holds
+	 * itself until the resume: the router's power states do not keep it.
+	 * Without either, or in a deeper sleep state, it is lost.
 	 */
 	if (atcphy->t8132_common_owned &&
-	    (!atcphy->host_active || pm_suspend_target_state != PM_SUSPEND_TO_IDLE))
+	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	     !(atcphy->dwc3_running || atcphy_cio_can_hold(atcphy))))
 		return -EBUSY;
+	atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+				atcphy_cio_can_hold(atcphy);
 	/* Do not admit a new epoch after this check and before resume. */
 	atcphy->t8132_suspended = true;
 
@@ -7874,9 +9636,16 @@ static int atcphy_resume(struct device *dev)
 	if (atcphy->cio_sleep.prepared)
 		return atcphy->cio_sleep.changed && !atcphy->cio_sleep.restored ? -EIO : 0;
 	atcphy->t8132_suspended = false;
-	if (atcphy->t8132_common_owned && atcphy->host_active &&
+	atcphy->pd_hold_sleep = false;
+	/*
+	 * Suspend admitted a common epoch only with DWC3 running, in either role,
+	 * or in CIO mode with the domain held: neither should have lost it.
+	 */
+	if (((atcphy->t8132_common_owned && atcphy->dwc3_running) ||
+	     atcphy_mode_is_cio(atcphy->mode)) &&
 	    READ_ONCE(atcphy->pd_was_off))
-		dev_warn(dev, "power domain went off under an active USB3 link\n");
+		dev_warn(dev, "power domain went off under an active %s link\n",
+			 atcphy_mode_is_cio(atcphy->mode) ? "USB4" : "USB3");
 	/* DP tunnel pixel clocks are then set up again at their next rate change. */
 	if (atcphy->tunnel_users && READ_ONCE(atcphy->pd_was_off))
 		dev_dbg(dev, "power domain went off across sleep under DP tunnel clocks (users %#x)\n",
@@ -7904,7 +9673,8 @@ static void atcphy_shutdown(struct platform_device *pdev)
 	atcphy->t8132_suspended = true;
 	if (!atcphy->t8132_common_owned)
 		return;
-	if (atcphy->t8132_failed || atcphy->host_active || atcphy->pipe_pending ||
+	/* DWC3 still out of reset, in either role, means its shutdown did not finish. */
+	if (atcphy->t8132_failed || atcphy->dwc3_running || atcphy->pipe_pending ||
 	    atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY) {
 		dev_err(atcphy->dev, "Shutdown retains incomplete USB3 common ownership\n");
 		return;
@@ -7914,9 +9684,60 @@ static void atcphy_shutdown(struct platform_device *pdev)
 		dev_err(atcphy->dev, "USB3 common shutdown failed: %d\n", ret);
 }
 
+/*
+ * Give up the hold's share of the domain for this sleep, unless the PHY keeps
+ * the domain on: genpd then powers it off once its other devices suspend, as
+ * before. Not for hibernation, whose noirq phases genpd counts differently.
+ */
+static void atcphy_pd_hold_release(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy->pd_hold || atcphy->pd_hold_sleep)
+		return;
+	dev_pm_genpd_suspend(atcphy->pd_hold);
+	atcphy->pd_hold_released = true;
+}
+
+static void atcphy_pd_hold_reclaim(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+	if (!atcphy->pd_hold_released)
+		return;
+	dev_pm_genpd_resume(atcphy->pd_hold);
+	atcphy->pd_hold_released = false;
+}
+
+/* No resume_noirq follows a failed suspend_noirq: release only on success. */
+static int atcphy_sleep_suspend_noirq(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+	int ret;
+
+	ret = atcphy_suspend_noirq(dev);
+	if (ret)
+		return ret;
+	guard(mutex)(&atcphy->lock);
+	atcphy_pd_hold_release(atcphy);
+	return 0;
+}
+
+static int atcphy_sleep_resume_noirq(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
+	scoped_guard(mutex, &atcphy->lock)
+		atcphy_pd_hold_reclaim(atcphy);
+	return atcphy_resume_noirq(dev);
+}
+
 static const struct dev_pm_ops atcphy_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(atcphy_suspend, atcphy_resume)
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(atcphy_suspend_noirq, atcphy_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(atcphy_sleep_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(atcphy_sleep_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(atcphy_suspend_noirq),
+	.thaw_noirq = pm_sleep_ptr(atcphy_resume_noirq),
+	.poweroff_noirq = pm_sleep_ptr(atcphy_suspend_noirq),
+	.restore_noirq = pm_sleep_ptr(atcphy_resume_noirq),
 };
 
 static const struct atcphy_hw atcphy_hw_t8103 = {
@@ -7928,9 +9749,28 @@ static const struct atcphy_hw atcphy_hw_t8103 = {
 	.pipe_mux_data = PIPEHANDLER_MUX_CTRL_DATA_T8103,
 	.has_usb4 = true,
 	.park_pipe_unlocked = true,
+	.park_dummy_phy = true,
+	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
 };
 
 static const struct atcphy_hw atcphy_hw_t8122 = {
+	.gen = ATCPHY_GENERATION_T8122,
+	.no_ss_device = true,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
+	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8103,
+	.pipe_mux_data = PIPEHANDLER_MUX_CTRL_DATA_T8103,
+	.has_usb4 = true,
+	.dp_t8122 = true,
+	.park_pipe_unlocked = true,
+	.park_dummy_phy = true,
+	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
+};
+
+static const struct atcphy_hw atcphy_hw_t6030 = {
 	.gen = ATCPHY_GENERATION_T8122,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
@@ -7942,11 +9782,13 @@ static const struct atcphy_hw atcphy_hw_t8122 = {
 	.park_pipe_unlocked = true,
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
 };
 
 static const struct atcphy_hw atcphy_hw_t8132 = {
 	.gen = ATCPHY_GENERATION_T8132,
 	.usb2_only = true,
+	.no_ss_device = true,
 	.usb2phy_sig_host = USB2PHY_SIG_HOST_T8132,
 	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8103,
 	.pipe_mux_data = PIPEHANDLER_MUX_CTRL_DATA_T8103,
@@ -7983,12 +9825,53 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 	.clear_boot_hold = true,
 };
 
+/*
+ * T8152 as the USB3 PHY of a fixed-USB3 port, or as a Type-C port's PHY in CIO
+ * mode alone (see atcphy_cio_mux_set()): no DisplayPort mode, no lane mode
+ * register and nothing to wake after the tunables. A fixed-USB3 port does not
+ * follow its power domains: the controller's power-off and power-on of the
+ * PHY, as around a system sleep, take it down and up again.
+ */
+static const struct atcphy_hw atcphy_hw_t8152 = {
+	.gen = ATCPHY_GENERATION_T8152,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8103,
+	.cfg_offset = ATCPHY_T8152_CFG_OFFSET,
+	.sync_reset = ATCPHY_T8152_SYNC_RESET,
+	.lane_swap = ATCPHY_T8152_MISC_LANE_SWAP,
+	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8142,
+	.pipe_mux_data = PIPEHANDLER_MUX_CTRL_DATA_T8142,
+	.has_usb4 = true,
+	.park_dummy_phy = true,
+	.clear_boot_hold = true,
+	/*
+	 * The bootloader copies the tunables from the Mac's own ADT. Without
+	 * them (an older loader) the PHY still probes, so that its consumers do
+	 * not wait for it, and refuses every mode but USB2.
+	 */
+	.optional_tunables = true,
+	/*
+	 * With the controller out of reset, the J873g front port's PIPE handler
+	 * left the lock unacknowledged for 150 ms in both directions, while the
+	 * PIPE moved to USB3 and back to the dummy PHY under the request.
+	 */
+	.pipe_lock_unacked = true,
+	/*
+	 * Its Type-C ports run CIO mode alone; a reversed plug takes the
+	 * swapped crossbar and the lane swap, with which the J873g's rear ports
+	 * trained USB4 at 2 x 20 Gb/s.
+	 */
+	.typec_cio_only = true,
+	.cio_lane_swap = true,
+};
+
 static const struct of_device_id atcphy_match[] = {
 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
+	{ .compatible = "apple,t6030-atcphy", .data = &atcphy_hw_t6030 },
 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
 	{ .compatible = "apple,t8132-atcphy", .data = &atcphy_hw_t8132 },
 	{ .compatible = "apple,t8142-atcphy", .data = &atcphy_hw_t8142 },
 	{ .compatible = "apple,t8140-atcphy", .data = &atcphy_hw_t8140 },
+	{ .compatible = "apple,t8152-atcphy", .data = &atcphy_hw_t8152 },
 	{},
 };
 MODULE_DEVICE_TABLE(of, atcphy_match);
