@@ -50,7 +50,7 @@ fn main(){
    }
    channels.push(Backend{q:std::cell::RefCell::new(q),owner,context});
   }
-  let packet=Arc::new(Packet{completion:Arc::new(Completion)});
+  let packet=command(1);
   for b in &channels {
    assert_eq!(b.finish_publication(&packet,Err(ENOMEM),&mut DeferredBatch),Err(ENOMEM));
    let q=b.q.borrow();assert!(q.reusable(),"failed open-owner first submit must return channel");
@@ -64,8 +64,8 @@ fn main(){
   match guard {
    0=>q.unpublished_binding=false,
    1=>q.exit=Some(Exit{phase:Phase::Acknowledged}),
-   2=>q.active.push(Active{packet:Arc::new(Packet{completion:Arc::new(Completion)}),ticket:None,observed:None,qos_pending:false}).unwrap(),
-   3=>q.replays.push(Arc::new(Packet{completion:Arc::new(Completion)})).unwrap(),
+   2=>q.active.push(Active{packet:command(1),ticket:None,observed:None,qos_pending:false,stamps_owed:false}).unwrap(),
+   3=>q.replays.push(command(1)).unwrap(),
    4=>q.growing=true,
    5=>q.quarantined=true,
    6=>q.awaiting_witness=true,

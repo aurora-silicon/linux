@@ -12,8 +12,10 @@
 use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{
+    AtomicBool,
     AtomicU32,
-    AtomicU64, //
+    AtomicU64,
+    Ordering, //
 };
 
 use kernel::{
@@ -57,6 +59,8 @@ pub(crate) struct KernelObject {
     obj: gem::ObjectRef,
     ptr: NonNull<u8>,
     size: usize,
+    /// The client charge of backing from [`Self::client_backing`], released with the object.
+    charge: Option<crate::memacct::Charge>,
 }
 
 // SAFETY: The object only refers to kernel memory; concurrent access goes through `&self`
@@ -83,8 +87,9 @@ impl KernelObject {
         let mapping = match placement {
             Placement::At(addr) => self.obj.map_at(vm, addr, prot, false)?,
             Placement::In(range, align) => {
-                let site = if range.start >= crate::hw::t8140::dynamic::LOWER.start
-                    && range.end <= crate::hw::t8140::dynamic::LOWER.end {
+                // The pool window of either split; client-private windows end past it.
+                let site = if range.start >= crate::hw::t8140::dynamic::WIDE_LOWER.start
+                    && range.end <= crate::hw::t8140::dynamic::WIDE_LOWER.end {
                     super::capacity::Site::LowerVa
                 } else {
                     super::capacity::Site::UpperVa
@@ -106,6 +111,29 @@ impl KernelObject {
         }, size)
     }
 
+    /// Write-combined [`Self::backing`] that a client's commands size, charged to that client
+    /// (`client`) as a user buffer of the same size would be: admitted against its and the
+    /// device's memory limits before it is allocated, failing with ENOMEM over either, and then
+    /// counted as its held memory instead of kernel memory, until the object is dropped.
+    /// Without a client (a kernel VM's object) it is kernel memory, as [`Self::backing`].
+    pub(crate) fn client_backing(
+        dev: &AsahiDrmDevice,
+        size: usize,
+        client: Option<&kernel::sync::Arc<crate::memacct::Client>>,
+    ) -> Result<Self> {
+        let Some(client) = client else {
+            return Self::backing(dev, size, CpuMap::WriteCombined);
+        };
+        let bytes = gem::checked_object_size(size)? as u64;
+        let commit = crate::memacct::LEDGER.admit(client, bytes)?;
+        let mut object =
+            Self::with_object(gem::new_kernel_object_wc_user_charged(dev, size)?, size)?;
+        let charge = crate::memacct::Charge::user(commit, None);
+        charge.set_held(true);
+        object.charge = Some(charge);
+        Ok(object)
+    }
+
     fn with_object(mut obj: gem::ObjectRef, size: usize) -> Result<Self> {
         let vmap = obj.vmap()?;
         let ptr = NonNull::new(vmap.addr.cast::<u8>()).ok_or(ENOMEM)?;
@@ -119,6 +147,7 @@ impl KernelObject {
             obj,
             ptr,
             size,
+            charge: None,
         })
     }
 
@@ -135,9 +164,9 @@ impl KernelObject {
             } else { error })
     }
 
-    /// Reuses only a complete alias of this exact retained backing. Permanent
-    /// queue aliases stay owned by the client VM after a physical pair moves;
-    /// returning to that VM must not replace or duplicate those mappings.
+    /// Reuses only a complete alias of this exact retained backing. A render pair keeps its
+    /// views of its kick rings while it moves between contexts of one VM; preparing the view
+    /// for that VM again must not replace or duplicate them.
     pub(crate) fn prepare_alias(
         &self,
         vm: &mmu::Vm,
@@ -223,6 +252,23 @@ impl KernelObject {
             ptr.write_bytes(0, 1);
             init(&mut *ptr)
         }
+    }
+
+    /// Updates a typed view in place without clearing it first, before publishing the object to
+    /// the firmware.
+    ///
+    /// Every `KernelObject` starts zero-initialized, so callers that reuse a slot only need to
+    /// overwrite or clear fields that may hold data from an earlier publication or firmware write.
+    pub(crate) fn edit<T: kernel::transmute::FromBytes>(
+        &mut self,
+        offset: usize,
+        update: impl FnOnce(&mut T) -> Result,
+    ) -> Result {
+        let ptr = self.aligned::<T>(offset)?;
+        // SAFETY: The checked view lies within the exclusively borrowed object. `FromBytes`
+        // guarantees any bit pattern in the existing bytes is a valid `T` with no interior
+        // mutability, and the closure cannot retain the reference.
+        unsafe { update(&mut *ptr) }
     }
 
     /// Returns a reference-counted kernel mapping of the object.
@@ -431,7 +477,7 @@ impl Allocator<'_> {
             return Err(EINVAL);
         }
         let mut object = KernelObject::backing(self.dev, size, cpu)?;
-        let mut range = crate::hw::t8140::dynamic::LOWER;
+        let mut range = self.uat.kernel_lower_dynamic_range();
         let mut searching = false;
         loop {
             // Keep ordinary best-fit placement on the uncontended path. A
@@ -503,6 +549,95 @@ const POOL_FAMILIES: usize = 5;
 const POOL_SLOTS: usize = 64;
 const POOL_BYTES: usize = 128 * 1024 * 1024;
 
+/// How far the address of a cached work state reached the firmware, which decides the fence
+/// the object waits for when it comes back (see `Pool::return_object`). Set only on the
+/// A18 Pro ([`super::fw::Variant::objects_after_release`]): the lease of each cached work state
+/// carries one, and its context updates it whenever it hands the address out or lets go of it.
+pub(crate) struct ReturnMark(AtomicU64);
+
+/// Work-state return classes, counted in the capacity snapshot.
+const RETURN_UNSEEN: usize = 0;
+const RETURN_RELEASED: usize = 1;
+const RETURN_STRICT: usize = 2;
+
+impl ReturnMark {
+    /// The address never left its context: no record or command names the object.
+    const UNSEEN: u64 = 0;
+    /// A queue record or command may name the object.
+    const STRICT: u64 = u64::MAX - 1;
+    /// A compute queue record kept installed after its owner let go named the object. The
+    /// record is rewritten when the queue is bound again, possibly for another VM, and no
+    /// control record shows when the firmware stops following the old one, so the object
+    /// keeps the strict fence whatever its owner does later. Any other value is the
+    /// control-ring witness at which the owner's release was found consumed.
+    const RETAINED: u64 = u64::MAX;
+
+    fn new() -> Self {
+        Self(AtomicU64::new(Self::UNSEEN))
+    }
+
+    /// The address is being written to a queue record or command.
+    pub(crate) fn expose(&self) {
+        let _ = self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |mark| {
+            (mark != Self::STRICT && mark != Self::RETAINED).then_some(Self::STRICT)
+        });
+    }
+
+    /// A queue record that outlives its owner names the object (see `RETAINED`).
+    pub(crate) fn retain(&self) {
+        self.0.store(Self::RETAINED, Ordering::Release);
+    }
+
+    /// The firmware has consumed the owner's scheduler release, `witnessed` control records
+    /// in, and the owner's work list was empty. Only an exposed object changes: an unseen one
+    /// needs no fence and a retained one keeps the strict fence.
+    pub(crate) fn released(&self, witnessed: u64) {
+        let _ = self.0.compare_exchange(
+            Self::STRICT,
+            witnessed.clamp(1, Self::STRICT - 1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The return class of a work state and the fence it waits for. One without a mark keeps
+    /// the strict fence.
+    fn fence(mark: Option<&Self>) -> (usize, u64) {
+        match mark.map_or(Self::STRICT, |mark| mark.0.load(Ordering::Acquire)) {
+            Self::UNSEEN => (RETURN_UNSEEN, 0),
+            // The fence 34b438de added for an M4 Pro crash on a recycled work state.
+            Self::STRICT | Self::RETAINED => (RETURN_STRICT, super::channel::control_fence()),
+            // Already met: the witness only grows.
+            witnessed => (RETURN_RELEASED, witnessed),
+        }
+    }
+}
+
+/// Whether its owner handed the address of an unpooled object to the firmware. An owner whose
+/// accessors call [`Self::expose`] before any record, command or control message may name the
+/// object attaches one with [`PooledObject::defer_once_exposed`]. Until it is exposed nothing
+/// the firmware reads names the object, so when it is dropped it is unmapped at once instead
+/// of waiting for the control fence (`Pool::defer_object`): a queue created and closed without
+/// any work publishes no control record that would meet that fence. An unpooled object without
+/// one always waits for the fence.
+pub(crate) struct Exposure(AtomicBool);
+
+impl Exposure {
+    pub(crate) fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// The address is being handed to the firmware: a record, command or control message may
+    /// name the object from now on.
+    pub(crate) fn expose(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn exposed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 struct Retained {
     object: KernelObject,
     prefix: usize,
@@ -511,8 +646,14 @@ struct Retained {
     /// Return order: reuse takes the object returned longest ago.
     order: u64,
     /// Firmware progress after which the previous owner's references are gone
-    /// (see [`super::channel::control_fence`]).
-    fence: u64,
+    /// (see [`super::channel::control_fence`]). None waits for firmware stop.
+    fence: Option<u64>,
+}
+
+impl Retained {
+    fn ready(&self, witnessed: u64) -> bool {
+        self.fence.is_some_and(|fence| fence <= witnessed)
+    }
 }
 
 struct PoolInner {
@@ -526,10 +667,24 @@ struct PoolInner {
     kept_bytes: usize,
     /// Kept objects still owned by their users, whose list entries are reserved.
     kept_reserved: usize,
+    /// Uncached objects their owner dropped, kept mapped until the firmware has met their
+    /// fence (see `Pool::defer_object`), with that fence.
+    deferred: KVec<(KernelObject, u64)>,
+    deferred_bytes: usize,
+    /// Uncached objects still owned by their users, whose list entries are reserved.
+    deferred_reserved: usize,
+    /// Uncached objects unmapped at their drop because their address never reached the
+    /// firmware ([`Exposure`]).
+    unexposed_freed: u64,
     /// Objects returned so far, ordering the reuse cache.
     returns: u64,
-    /// Reuses that had to take an object whose fence the firmware had not met yet.
-    fence_overruns: u64,
+    /// Reuses that had to take an object whose fence the firmware had not met yet, per family.
+    /// Reuse waits for the fence, so this stays zero; the snapshot keeps the count.
+    fence_overruns: [u64; POOL_FAMILIES],
+    /// Fresh objects left uncached because their family had no room, per family.
+    uncached: [u64; POOL_FAMILIES],
+    /// Work states returned per class (see `ReturnMark::fence`); only the A18 Pro counts.
+    work_returns: [u64; 3],
 }
 
 /// Retained objects past this many are still retained, with one warning.
@@ -542,6 +697,8 @@ const KEPT_WARN: usize = 256;
 pub(crate) struct Pool {
     #[pin]
     inner: kernel::sync::Mutex<PoolInner>,
+    /// [`super::fw::Variant::objects_after_release`].
+    after_release: bool,
 }
 
 struct CacheLease {
@@ -550,6 +707,8 @@ struct CacheLease {
     prefix: usize,
     cpu: CpuMap,
     poisoned: bool,
+    /// A work state's [`ReturnMark`], on the A18 Pro.
+    mark: Option<kernel::sync::Arc<ReturnMark>>,
 }
 
 /// A firmware object whose cached mapping is returned to its device pool
@@ -560,6 +719,10 @@ pub(crate) struct PooledObject {
     /// The pool keeping this object until firmware stop, and whether `reserve_kept` took its
     /// list entry.
     keep: Option<(kernel::sync::Arc<Pool>, bool)>,
+    /// The pool that keeps this uncached object mapped until its fence once it is dropped.
+    defer: Option<kernel::sync::Arc<Pool>>,
+    /// Whether the owner exposed this uncached object to the firmware; none counts as exposed.
+    exposure: Option<kernel::sync::Arc<Exposure>>,
 }
 
 impl core::ops::Deref for PooledObject {
@@ -584,6 +747,18 @@ impl PooledObject {
             self.keep = Some((pool.clone(), reserved));
         }
     }
+
+    /// Its owner hands this object's address to the firmware only after `exposure.expose()`:
+    /// dropped uncached before that, it is unmapped at once (see [`Exposure`]). A cached object
+    /// keeps the fence its return decides.
+    pub(crate) fn defer_once_exposed(&mut self, exposure: &kernel::sync::Arc<Exposure>) {
+        self.exposure = Some(exposure.clone());
+    }
+
+    /// The mark its owner keeps up to date, for a cached work state on the A18 Pro.
+    pub(crate) fn return_mark(&self) -> Option<kernel::sync::Arc<ReturnMark>> {
+        self.lease.as_ref().and_then(|lease| lease.mark.clone())
+    }
 }
 
 impl Drop for PooledObject {
@@ -591,19 +766,27 @@ impl Drop for PooledObject {
         // SAFETY: This destructor is the only operation that moves `object`
         // out; ManuallyDrop prevents a second implicit drop of the field.
         let object = unsafe { core::mem::ManuallyDrop::take(&mut self.object) };
+        let defer = self.defer.take();
         if let Some((pool, reserved)) = self.keep.take() {
+            if let Some(defer) = &defer {
+                defer.cancel_deferred();
+            }
             pool.keep_object(object, self.lease.take(), reserved);
             return;
         }
-        match self.lease.take() {
-            Some(lease) => lease.pool.return_object(object, &lease),
-            None => drop(object),
+        match (self.lease.take(), defer) {
+            (Some(lease), _) => lease.pool.return_object(object, &lease),
+            // No cache slot: the firmware may follow the owner's pointers into this object
+            // exactly as into a cached one, so it stays mapped until the same fence, unless
+            // its address never reached the firmware.
+            (None, Some(pool)) => pool.defer_object(object, self.exposure.take()),
+            (None, None) => drop(object),
         }
     }
 }
 
 impl Pool {
-    pub(crate) fn new() -> Result<kernel::sync::Arc<Self>> {
+    pub(crate) fn new(after_release: bool) -> Result<kernel::sync::Arc<Self>> {
         let mut returned = KVec::with_capacity(POOL_FAMILIES * POOL_SLOTS, GFP_KERNEL)?;
         for _ in 0..POOL_FAMILIES * POOL_SLOTS {
             returned.push(None, GFP_KERNEL)?;
@@ -612,21 +795,28 @@ impl Pool {
             pin_init!(Self {
                 inner <- kernel::new_mutex!(PoolInner {
                     returned, reserved: [0; POOL_FAMILIES], bytes: 0, stopped: false, kept: KVec::new(),
-                    kept_bytes: 0, kept_reserved: 0, returns: 0, fence_overruns: 0,
+                    kept_bytes: 0, kept_reserved: 0, deferred: KVec::new(), deferred_bytes: 0,
+                    deferred_reserved: 0, unexposed_freed: 0, returns: 0, fence_overruns: [0; POOL_FAMILIES],
+                    uncached: [0; POOL_FAMILIES], work_returns: [0; 3],
                 }, "g17::object::Pool"),
+                after_release,
             }),
             GFP_KERNEL,
         )
     }
 
-    /// Allocates or reuses a matching object. Capacity pressure leaves a fresh
-    /// mapping uncached, preserving allocation and submission concurrency.
+    /// Allocates or reuses a matching object. A non-zero `prefix` maps `[0..prefix)`
+    /// firmware-cached; `prefix == 0` keeps the whole mapping uncached (for objects
+    /// that both firmware and host write) while still retaining and fencing the VA
+    /// in the pool. Capacity pressure leaves a fresh mapping unpooled and uncached,
+    /// preserving allocation and submission concurrency.
     ///
     /// The firmware may still follow a previous owner's pointers into a returned object
     /// until it has processed that owner's release. Reuse takes the matching object
-    /// returned longest ago once the firmware consumed a control record published after
-    /// its return; a younger one is reused only when the family has no room for a fresh
-    /// cached object, because an uncached one is unmapped as soon as its owner drops it.
+    /// returned longest ago once its fence is met (see `return_object`), and never one whose
+    /// fence is not met. With no room for a fresh pooled object, a fresh one stays unpooled;
+    /// its drop keeps it mapped until the fence too, once its address reached the firmware
+    /// (see `defer_object`).
     pub(crate) fn allocate(
         self: &kernel::sync::Arc<Self>,
         alloc: &Allocator<'_>,
@@ -639,13 +829,20 @@ impl Pool {
         let family_index = family as usize;
         let begin = family_index * POOL_SLOTS;
         let witnessed = super::channel::control_witnessed();
+        self.reap_deferred(witnessed);
+        // On the A18 Pro a cached work state carries a ReturnMark, allocated before an entry is
+        // taken so that a failure loses no returned object, and is never reused before its fence.
+        let marked = self.after_release && family == Family::WorkState;
+        let mark = if marked {
+            Some(kernel::sync::Arc::new(ReturnMark::new(), GFP_KERNEL)?)
+        } else {
+            None
+        };
         let reused = {
             let mut inner = self.inner.lock();
             if inner.stopped {
                 return Err(ENODEV);
             }
-            let room = inner.reserved[family_index] < POOL_SLOTS
-                && inner.bytes.checked_add(size).is_some_and(|bytes| bytes <= POOL_BYTES);
             let mut oldest: Option<(usize, u64, bool)> = None;
             for (index, entry) in inner.returned[begin..begin + POOL_SLOTS].iter().enumerate() {
                 let Some(entry) = entry.as_ref().filter(|entry| {
@@ -656,7 +853,7 @@ impl Pool {
                 }) else {
                     continue;
                 };
-                let ready = entry.fence <= witnessed;
+                let ready = entry.ready(witnessed);
                 if oldest.is_none_or(|(_, order, best_ready)| {
                     (ready && !best_ready) || (ready == best_ready && entry.order < order)
                 }) {
@@ -664,12 +861,7 @@ impl Pool {
                 }
             }
             match oldest {
-                Some((index, _, ready)) if ready || !room => {
-                    if !ready {
-                        inner.fence_overruns += 1;
-                    }
-                    inner.returned[index].take()
-                }
+                Some((index, _, true)) => inner.returned[index].take(),
                 _ => None,
             }
         };
@@ -679,6 +871,7 @@ impl Pool {
             prefix,
             cpu,
             poisoned: false,
+            mark: mark.clone(),
         };
         if let Some(mut entry) = reused {
             entry.object.bytes_mut().fill(0);
@@ -687,6 +880,8 @@ impl Pool {
                 object: core::mem::ManuallyDrop::new(entry.object),
                 lease: Some(lease()),
                 keep: None,
+                exposure: None,
+                defer: None,
             });
         }
         let object = alloc.kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)?;
@@ -701,6 +896,7 @@ impl Pool {
                     .checked_add(size)
                     .is_none_or(|bytes| bytes > POOL_BYTES)
             {
+                inner.uncached[family_index] += 1;
                 false
             } else {
                 inner.reserved[family_index] += 1;
@@ -712,8 +908,16 @@ impl Pool {
             object: core::mem::ManuallyDrop::new(object),
             lease: reserved.then(lease),
             keep: None,
+            exposure: None,
+            defer: None,
         };
         if !reserved {
+            // Nothing names the object yet: a failed reservation just frees it.
+            self.reserve_deferred()?;
+            result.defer = Some(self.clone());
+            return Ok(result);
+        }
+        if prefix == 0 {
             return Ok(result);
         }
         let (proof, mutated) = match result.mapping.as_ref() {
@@ -734,9 +938,13 @@ impl Pool {
             }
             Err(_) => {
                 result.lease = None;
-                let mut inner = self.inner.lock();
-                inner.reserved[family_index] -= 1;
-                inner.bytes -= size;
+                {
+                    let mut inner = self.inner.lock();
+                    inner.reserved[family_index] -= 1;
+                    inner.bytes -= size;
+                }
+                self.reserve_deferred()?;
+                result.defer = Some(self.clone());
                 Ok(result)
             }
         }
@@ -755,7 +963,27 @@ impl Pool {
         let begin = family * POOL_SLOTS;
         inner.returns += 1;
         let order = inner.returns;
-        let fence = super::channel::control_fence();
+        let fence = match lease.family {
+            // Consuming a scheduler release does not invalidate firmware-cached queue
+            // records. Keep their mapping and pool reservation until both processors stop.
+            Family::QueueState if lease.prefix != 0 => None,
+            // On the A18 Pro a work state's owner records how far its address reached the
+            // firmware: one never named needs no fence, and one whose owner's release was
+            // consumed with an empty work list is reused at once. One a record or command may
+            // still name keeps the strict fence.
+            Family::WorkState if self.after_release => {
+                let (class, fence) = ReturnMark::fence(lease.mark.as_deref());
+                inner.work_returns[class] += 1;
+                Some(fence)
+            }
+            // These families come back only after their owner's release was consumed, or
+            // unseen by the firmware.
+            Family::Descriptor | Family::QueueState | Family::QueueConfig if self.after_release => {
+                Some(super::channel::control_published())
+            }
+            // Scheduler pages, and every family on the other GPUs.
+            _ => Some(super::channel::control_fence()),
+        };
         for slot in &mut inner.returned[begin..begin + POOL_SLOTS] {
             if slot.is_none() {
                 *slot = Some(Retained {
@@ -774,6 +1002,83 @@ impl Pool {
         // object the firmware may still hold in that failure case.
         pr_err!("G17 cached-object return capacity was lost\n");
         core::mem::forget(object);
+    }
+
+    /// Room for one more deferred object, taken by the matching `defer_object` or given back
+    /// by `cancel_deferred`, so that the drop does not allocate.
+    fn reserve_deferred(&self) -> Result {
+        let mut inner = self.inner.lock();
+        if inner.stopped {
+            return Err(ENODEV);
+        }
+        let pending = inner.deferred_reserved + 1;
+        if inner.deferred.capacity() - inner.deferred.len() < pending {
+            inner.deferred.reserve(pending, GFP_KERNEL)?;
+        }
+        inner.deferred_reserved = pending;
+        Ok(())
+    }
+
+    fn cancel_deferred(&self) {
+        let mut inner = self.inner.lock();
+        inner.deferred_reserved = inner.deferred_reserved.saturating_sub(1);
+    }
+
+    /// An uncached object came back. It has no slot in the reuse cache, but the firmware may
+    /// still follow its previous owner's pointers into it like into a cached one: keep it
+    /// mapped until the strict fence, then unmap it (`reap_deferred`). One whose owner never
+    /// exposed it (`exposure`, see [`Exposure`]) is named by nothing the firmware reads and is
+    /// unmapped at once, so that the list grows only with objects the firmware saw.
+    fn defer_object(&self, object: KernelObject, exposure: Option<kernel::sync::Arc<Exposure>>) {
+        let unexposed = exposure.as_deref().is_some_and(|exposure| !exposure.exposed());
+        let mut inner = self.inner.lock();
+        inner.deferred_reserved = inner.deferred_reserved.saturating_sub(1);
+        if inner.stopped || unexposed {
+            if unexposed {
+                inner.unexposed_freed += 1;
+            }
+            // Mapping teardown must not run while the pool mutex is held.
+            drop(inner);
+            drop(object);
+            return;
+        }
+        let fence = super::channel::control_fence();
+        let size = object.size();
+        if inner.deferred.len() == KEPT_WARN {
+            kernel::pr_warn_once!(
+                "G17 keeps {} uncached firmware objects until their control fence\n",
+                KEPT_WARN
+            );
+        }
+        // reserve_deferred reserved the entry; this never allocates.
+        match inner.deferred.push_within_capacity((object, fence)) {
+            Ok(()) => inner.deferred_bytes += size,
+            Err(error) => {
+                // Never unmap an object the firmware may still reference.
+                pr_err!("G17 could not record an uncached firmware object; leaking it\n");
+                core::mem::forget(error.0);
+            }
+        }
+        drop(inner);
+        self.reap_deferred(super::channel::control_witnessed());
+    }
+
+    /// Unmaps the deferred objects whose fence the firmware has met.
+    fn reap_deferred(&self, witnessed: u64) {
+        loop {
+            let entry = {
+                let mut inner = self.inner.lock();
+                let Some(index) = inner.deferred.iter().position(|(_, fence)| *fence <= witnessed)
+                else {
+                    return;
+                };
+                let entry = inner.deferred.swap_remove(index);
+                inner.deferred_bytes -= entry.0.size();
+                entry
+            };
+            // Mapping teardown must not run while the pool mutex is held.
+            drop(entry);
+        }
     }
 
     /// Room for one more kept object, taken by the matching `keep_object`. Returns whether
@@ -833,7 +1138,8 @@ impl Pool {
             let mut inner = self.inner.lock();
             inner.stopped = true;
             inner.kept_bytes = 0;
-            core::mem::take(&mut inner.kept)
+            inner.deferred_bytes = 0;
+            (core::mem::take(&mut inner.kept), core::mem::take(&mut inner.deferred))
         };
         // Mapping teardown must not run while the pool mutex is held.
         drop(kept);
@@ -856,17 +1162,25 @@ impl Pool {
 impl Pool {
     pub(crate) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         let inner = self.inner.lock();
+        let witnessed = super::channel::control_witnessed();
         for family in 0..POOL_FAMILIES {
             let entries = &inner.returned[family * POOL_SLOTS..(family + 1) * POOL_SLOTS];
-            writeln!(f, "cached_objects_{} used={} total={} returned={} poisoned={}", family,
-                     inner.reserved[family], POOL_SLOTS, entries.iter().flatten().count(),
-                     entries.iter().flatten().filter(|entry| entry.poisoned).count())?;
+            writeln!(f, concat!("cached_objects_{} used={} total={} returned={} poisoned={} ",
+                                "waiting={} overruns={} uncached={}"),
+                     family, inner.reserved[family], POOL_SLOTS, entries.iter().flatten().count(),
+                     entries.iter().flatten().filter(|entry| entry.poisoned).count(),
+                     entries.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
+                     inner.fence_overruns[family], inner.uncached[family])?;
         }
         writeln!(f, "cached_object_bytes used={} total={}", inner.bytes, POOL_BYTES)?;
-        let witnessed = super::channel::control_witnessed();
         writeln!(f, "cached_objects_fenced waiting={} overruns={}",
-                 inner.returned.iter().flatten().filter(|entry| entry.fence > witnessed).count(),
-                 inner.fence_overruns)?;
-        writeln!(f, "firmware_linked_objects kept={} bytes={}", inner.kept.len(), inner.kept_bytes)
+                 inner.returned.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
+                 inner.fence_overruns.iter().sum::<u64>())?;
+        writeln!(f, "workstate_returns unseen={} released={} strict={}",
+                 inner.work_returns[RETURN_UNSEEN], inner.work_returns[RETURN_RELEASED],
+                 inner.work_returns[RETURN_STRICT])?;
+        writeln!(f, "firmware_linked_objects kept={} bytes={}", inner.kept.len(), inner.kept_bytes)?;
+        writeln!(f, "uncached_objects_fenced waiting={} bytes={} unexposed_freed={}", inner.deferred.len(),
+                 inner.deferred_bytes, inner.unexposed_freed)
     }
 }

@@ -2,8 +2,10 @@
 /* Copyright The Asahi Linux Contributors */
 /* Copyright 2026 Aurora Silicon */
 
+#include <linux/align.h>
 #include <linux/unaligned.h>
 #include <linux/spinlock.h>
+#include <kunit/visibility.h>
 
 #include "dcp-link.h"
 #include "iomfb_v27.h"
@@ -45,6 +47,52 @@ void iomfb_serialize_present_v27(struct dcp_swap_submit_req_v27 *wire,
 	memcpy((u8 *)wire + geom_dst, (const u8 *)request + geom_src, geom_size);
 	memcpy(wire->surf, request->surf, sizeof(wire->surf));
 	memcpy((u8 *)wire + tail_dst, (const u8 *)request + tail_src, tail_size);
+}
+
+/* The A407 request (dcp->v27_a407): the same fields, six surfaces more before the tail. */
+void iomfb_serialize_present_v27_a407(struct dcp_swap_submit_req_v27_a407 *wire,
+				      const struct dcp_swap_submit_req_h17p *request)
+{
+	/*
+	 * The common geometry runs from swap_id through bg_color, across
+	 * several fields, so copy it by offset from the start of each
+	 * structure.  The tail is copied field by field: the A407 request puts
+	 * six more surfaces before it, which are never presented.
+	 */
+	size_t geom_dst = offsetof(struct dcp_swap_submit_req_v27_a407, swap.swap_id);
+	size_t geom_src = offsetof(struct dcp_swap_submit_req_h17p, swap.swap_id);
+	size_t geom_size = offsetof(struct dcp_swap_v27, reserved_158) -
+			   offsetof(struct dcp_swap_v27, swap_id);
+
+	static_assert(offsetof(struct dcp_swap_submit_req_h17p, swap.swap_id) +
+		      offsetof(struct dcp_swap_v27, reserved_158) -
+		      offsetof(struct dcp_swap_v27, swap_id) <=
+		      offsetof(struct dcp_swap_submit_req_h17p, swap) +
+		      sizeof(request->swap));
+	static_assert(sizeof(wire->surf_iova) == sizeof(request->surf_iova));
+	static_assert(sizeof(wire->unk_u64_a) == sizeof(request->unk_u64_a));
+	static_assert(sizeof(wire->surf_null) == sizeof(request->surf_null));
+
+	memset(wire, 0, sizeof(*wire));
+	memcpy(wire->swap.timestamp, request->swap.timestamp,
+	       sizeof(wire->swap.timestamp));
+	wire->swap.unk_38 = request->swap.unk_38;
+	memcpy((u8 *)wire + geom_dst, (const u8 *)request + geom_src, geom_size);
+	memcpy(wire->surf, request->surf, sizeof(wire->surf));
+	memcpy(wire->surf_iova, request->surf_iova, sizeof(wire->surf_iova));
+	memcpy(wire->unk_u64_a, request->unk_u64_a, sizeof(wire->unk_u64_a));
+	wire->unkbool = request->unkbool;
+	wire->unkdouble = request->unkdouble;
+	wire->unkU64 = request->unkU64;
+	wire->unkbool2 = request->unkbool2;
+	wire->clear = request->clear;
+	wire->unkU32Ptr = request->unkU32Ptr;
+	wire->swap_null = request->swap_null;
+	memcpy(wire->surf_null, request->surf_null, sizeof(wire->surf_null));
+	memset(wire->surf2_null, 1, sizeof(wire->surf2_null));
+	wire->unkoutbool_null = request->unkoutbool_null;
+	wire->unknown_pointer_null = request->unknown_pointer_null;
+	wire->unknown_output_null = request->unknown_output_null;
 }
 
 struct dcp_h17p_hotplug_request {
@@ -112,6 +160,28 @@ static const struct dcp_method_entry dcp_methods_27_0[dcpep_num_methods] = {
 	IOMFB_METHOD("A479", iomfbep_abort_swaps_dcp),
 	IOMFB_METHOD("A484", dcpep_set_power_state),
 	IOMFB_METHOD("A483", dcpep_register_dfb_surface),
+	/*
+	 * The AP link's release, unnamed: H17P's and 26.6's A500, (0x4, 0). The 27.0 firmware
+	 * still dispatches it as A500 (t8142dcp 1317.1.1: cmp 'A500', then 'A500' | 1), unlike
+	 * the IOMFB calls around it; 27.2 moved both to A550/A551.
+	 */
+	IOMFB_METHOD("A500", dcpep_unnamed_500),
+	IOMFB_METHOD("A115", dcpep_v27_sleep_a115),
+	IOMFB_METHOD("A442", dcpep_v27_wake_a442),
+	IOMFB_METHOD("A360", dcpep_v27_peer_a360),
+	IOMFB_METHOD("A361", dcpep_v27_peer_a361),
+	IOMFB_METHOD("A362", dcpep_v27_peer_a362),
+	IOMFB_METHOD("A364", dcpep_v27_peer_a364),
+	IOMFB_METHOD("A365", dcpep_v27_peer_a365),
+	IOMFB_METHOD("A366", dcpep_v27_peer_a366),
+	IOMFB_METHOD("A367", dcpep_v27_peer_a367),
+	IOMFB_METHOD("A368", dcpep_v27_peer_a368),
+	IOMFB_METHOD("A369", dcpep_v27_peer_a369),
+	IOMFB_METHOD("A370", dcpep_v27_peer_a370),
+	IOMFB_METHOD("A371", dcpep_v27_peer_a371),
+	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
+	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
+	IOMFB_METHOD("A449", dcpep_v27_peer_a449),
 };
 
 /*
@@ -119,9 +189,9 @@ static const struct dcp_method_entry dcp_methods_27_0[dcpep_num_methods] = {
  * A400/A401, so IOMobileFramebufferAP moved up by 50 (start_signal A451,
  * get_color_remap_mode A477), and set_create_DFB and vi_set_temperature_hint
  * up by one. The UPPipe A0xx and A1xx IDs are unchanged. The firmware rejects
- * an unknown tag with a panic ("link_rpc_lookup callback not found"), so
- * dfb_ready_query, whose 27.2 tag has not been seen in a call, has no entry
- * here and is not sent to this build (boot_5()).
+ * an unknown tag with a panic ("link_rpc_lookup callback not found").
+ * dfb_ready_query is A385, one above its 27.0 ID: the 27.3 trace sends it
+ * there, and the J813's DCP answers it at A385 on 27.2.
  */
 static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	IOMFB_METHOD("A000", dcpep_late_init_signal),
@@ -147,6 +217,7 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	IOMFB_METHOD("A104", dcpep_set_dfb_dimensions),
 	IOMFB_METHOD("A105", dcpep_commit_dfb_info),
 	IOMFB_METHOD("A035", dcpep_dfb_query),
+	IOMFB_METHOD("A385", dcpep_dfb_ready_query),
 	IOMFB_METHOD("A353", dcpep_pipe_query_353),
 	IOMFB_METHOD("A352", dcpep_pipe_set_352),
 	IOMFB_METHOD("A465", dcpep_pipe_cfg_415),
@@ -164,6 +235,33 @@ static const struct dcp_method_entry dcp_methods_27_2[dcpep_num_methods] = {
 	IOMFB_METHOD("A529", iomfbep_abort_swaps_dcp),
 	IOMFB_METHOD("A534", dcpep_set_power_state),
 	IOMFB_METHOD("A533", dcpep_register_dfb_surface),
+	/*
+	 * The AP link's release: t8142dcp 26B123 compares 'A550', then 'A550' | 1, in the
+	 * dispatch where 26A428's compares 'A500' (0x1df68c vs 0x1de0dc, same code).
+	 */
+	IOMFB_METHOD("A550", dcpep_unnamed_500),
+	IOMFB_METHOD("A115", dcpep_v27_sleep_a115),
+	IOMFB_METHOD("A492", dcpep_v27_wake_a442),
+	IOMFB_METHOD("A360", dcpep_v27_peer_a360),
+	IOMFB_METHOD("A361", dcpep_v27_peer_a361),
+	IOMFB_METHOD("A362", dcpep_v27_peer_a362),
+	IOMFB_METHOD("A364", dcpep_v27_peer_a364),
+	IOMFB_METHOD("A365", dcpep_v27_peer_a365),
+	IOMFB_METHOD("A366", dcpep_v27_peer_a366),
+	IOMFB_METHOD("A367", dcpep_v27_peer_a367),
+	IOMFB_METHOD("A368", dcpep_v27_peer_a368),
+	IOMFB_METHOD("A369", dcpep_v27_peer_a369),
+	IOMFB_METHOD("A370", dcpep_v27_peer_a370),
+	IOMFB_METHOD("A371", dcpep_v27_peer_a371),
+	IOMFB_METHOD("A372", dcpep_v27_peer_a372),
+	IOMFB_METHOD("A373", dcpep_v27_peer_a373),
+	IOMFB_METHOD("A499", dcpep_v27_peer_a449),
+	/*
+	 * UPPipe A007: 4 bytes in, 0 out. One 32-bit word, the colour
+	 * manager mode, and no reply. After a mode set with a PQ EOTF the
+	 * firmware runs mode 1; A007(0) sets mode 0 (dcp_v27_set_cm_mode()).
+	 */
+	IOMFB_METHOD("A007", dcpep_v27_cm_mode_a007),
 };
 
 /*
@@ -212,6 +310,100 @@ const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
 }
 
 /*
+ * Translate @tag, a 27.0 ID named directly by sleep or paired-mode callers,
+ * into the build of @methods (4 bytes in @out). On 27.0 (including the J714s
+ * copy) the tag is sent unchanged. On a renumbered build every ID must come
+ * from @methods; a missing entry returns -EOPNOTSUPP instead of sending an
+ * unknown tag that would panic the firmware.
+ */
+int iomfb_v27_tag(const struct dcp_method_entry *methods, const char *tag, char *out)
+{
+	unsigned int i;
+	char in[4];
+
+	if (!methods)
+		return -EOPNOTSUPP;
+	memcpy(in, tag, 4);
+	if (!iomfb_v27_methods_renumbered(methods)) {
+		memcpy(out, in, 4);
+		return 0;
+	}
+	for (i = 0; i < dcpep_num_methods; i++) {
+		if (dcp_methods_27_0[i].tag[0] && !memcmp(dcp_methods_27_0[i].tag, in, 4)) {
+			if (!methods[i].tag[0])
+				return -EOPNOTSUPP;
+			memcpy(out, methods[i].tag, 4);
+			return 0;
+		}
+	}
+	return -EOPNOTSUPP;
+}
+
+/* Whether @methods is a build's table whose AP method IDs differ from 27.0's. */
+bool iomfb_v27_methods_renumbered(const struct dcp_method_entry *methods)
+{
+	unsigned int i;
+
+	if (!methods || methods == dcp_methods_27_0)
+		return false;
+	for (i = 0; i < dcpep_num_methods; i++) {
+		if (memcmp(methods[i].tag, dcp_methods_27_0[i].tag, 4) &&
+		    !(i == dcpep_swap_submit && !memcmp(methods[i].tag, "A407", 4)))
+			return true;
+	}
+	return false;
+}
+
+static const enum dcpep_method iomfb_v27_sleep_methods[] = {
+	dcpep_is_main_display,
+	dcpep_pipe_cfg_414,
+	dcpep_set_power_state,
+	dcpep_pipe_set_476,
+	dcpep_pipe_query_478,
+	dcpep_unnamed_500,
+	dcpep_v27_sleep_a115,
+	dcpep_v27_wake_a442,
+};
+
+/* Whether @methods names an ID for every call the firmware 27 display sleep sends. */
+bool iomfb_v27_sleep_methods_complete(const struct dcp_method_entry *methods)
+{
+	unsigned int i;
+
+	if (!methods)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(iomfb_v27_sleep_methods); i++) {
+		if (!methods[iomfb_v27_sleep_methods[i]].tag[0])
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The 27.0 table for the J714s, the board the firmware 27 sleep has run on (dcp->v27_j714s): a
+ * copy with the sleep's A500 added. The shared table keeps the methods it had, so every other
+ * machine sends what it sent, and a 27.2 or 27.3 build is judged against the same list as
+ * before (iomfb_v27_missing_method()). NULL if @methods is not the 27.0 table or the copy
+ * cannot be made.
+ */
+const struct dcp_method_entry *iomfb_v27_methods_j714s(struct device *dev,
+						       const struct dcp_method_entry *methods)
+{
+	static const struct dcp_method_entry a500 = { "dcpep_unnamed_500", { 'A', '5', '0', '0' } };
+	struct dcp_method_entry *table;
+
+	if (methods != dcp_methods_27_0)
+		return NULL;
+	table = devm_kmemdup(dev, dcp_methods_27_0, sizeof(dcp_methods_27_0), GFP_KERNEL);
+	if (!table)
+		return NULL;
+	table[dcpep_unnamed_500] = a500;
+	/* macOS 27 submits every swap with A407 (the H17P table's A408 is not used). */
+	memcpy(table[dcpep_swap_submit].tag, "A407", sizeof(table[dcpep_swap_submit].tag));
+	return table;
+}
+
+/*
  * The driver sends every method of the 27.0 table. dfb_ready_query is the one
  * it leaves out for a build whose table has no ID for it (boot_5()). Return
  * the name of the first other method @methods has no ID for, with their number
@@ -227,8 +419,14 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 
 	*count = 0;
 	for (i = 0; i < dcpep_num_methods; i++) {
+		/*
+		 * Only sleep and paired-mode paths send unnamed_500 and the
+		 * v27-optional entries; each checks the build's table before
+		 * sending.
+		 */
 		if (!dcp_methods_27_0[i].tag[0] || methods[i].tag[0] ||
-		    i == dcpep_dfb_ready_query)
+		    i == dcpep_dfb_ready_query || i == dcpep_unnamed_500 ||
+		    i >= dcpep_v27_sleep_a115)
 			continue;
 		if (!first)
 			first = dcp_methods_27_0[i].name;
@@ -247,20 +445,80 @@ const char *iomfb_v27_missing_method(const struct dcp_method_entry *methods,
 #define iomfb_sleep_h17p iomfb_sleep_v27
 #define iomfb_shutdown_h17p iomfb_shutdown_v27
 #define iomfb_present_backlight_h17p iomfb_present_backlight_v27
+#define iomfb_present_matrix_h17p iomfb_present_matrix_v27
+#define iomfb_s2r_500_h17p iomfb_s2r_500_v27
+#define iomfb_s2r_power_h17p iomfb_s2r_power_v27
 #define DCP_FW h17p
 #define DCP_FW_VER DCP_FW_VERSION(27, 0, 0)
 
 #include "iomfb_template.c"
 
+static_assert(sizeof(struct dcp_v27_rt_bw_extended_reply) == 0x2c);
+
+/*
+ * D003: encode the bandwidth reply into @out. The request must be complete,
+ * and only the short (0x14) and extended (0x2c) reply layouts are filled.
+ * Without a separate doorbell register, the extended reply also names an
+ * 8-byte aligned slot at @offset inside the @window_size bytes mapped; with
+ * a separate doorbell (a 4-byte PMGR scratch register), leave the extended
+ * slot offset and size clear so firmware does not issue an 8-byte store to
+ * a 4-byte register.
+ */
+VISIBLE_IF_KUNIT int dcp_v27_rt_bw_reply(void *out, u32 out_len,
+					 const void *in, u32 in_len,
+					 u64 scratch, u32 offset,
+					 u64 window_size, bool has_doorbell)
+{
+	const struct apple_dcp_h17p_rt_bw_request *request = in;
+	struct dcp_v27_rt_bw_extended_reply *reply = out;
+
+	if (in_len < sizeof(*request))
+		return -EINVAL;
+
+	if (out_len == sizeof(struct apple_dcp_h17p_rt_bw_reply))
+		return apple_dcp_h17p_rt_bw_encode_reply(request, out, scratch, 0);
+
+	if (out_len != sizeof(*reply) || le32_to_cpu(request->config_null) & 1)
+		return -EINVAL;
+
+	if (has_doorbell) {
+		if (!IS_ALIGNED(offset, sizeof(u32)) ||
+		    window_size < sizeof(u32) ||
+		    offset > window_size - sizeof(u32))
+			return -EINVAL;
+
+		memset(reply, 0, sizeof(*reply));
+		apple_dcp_h17p_rt_bw_encode(&reply->config, scratch, 0);
+		return 0;
+	}
+
+	if (!IS_ALIGNED(offset, sizeof(u64)) ||
+	    window_size < sizeof(u64) || offset > window_size - sizeof(u64))
+		return -EINVAL;
+
+	/* The extended reply also locates the 8-byte slot relative to its window. */
+	memset(reply, 0, sizeof(*reply));
+	apple_dcp_h17p_rt_bw_encode(&reply->config, scratch, 0);
+	reply->scratch_offset = cpu_to_le32(offset);
+	reply->scratch_size = cpu_to_le32(sizeof(u64));
+	reply->status = cpu_to_le32(0);
+	return 0;
+}
+
 static bool trampoline_rt_bandwidth_h17p(struct apple_dcp *dcp, int tag,
 					 void *out, void *in)
 {
+	const struct dcp_packet_header *header = in - sizeof(*header);
+	u32 offset = dcp->disp_bw_scratch_offset;
 	u64 scratch = dcp->disp_firmware_base[dcp->disp_bw_scratch_index] +
-		      dcp->disp_bw_scratch_offset;
-	u64 clock_request = 0;
+		      offset;
 
 	trace_iomfb_callback(dcp, tag, __func__);
-	if (apple_dcp_h17p_rt_bw_encode_reply(in, out, scratch, clock_request))
+	/* On failure the reply stays as cleared before the callback ran. */
+	if (dcp_v27_rt_bw_reply(out, header->out_len, in, header->in_len,
+				scratch, offset,
+				resource_size(&dcp->disp_bw_scratch_res),
+				dcp->disp_bw_doorbell_index != 0))
 		dev_warn(dcp->dev, "D003 bandwidth request is malformed\n");
 	return true;
 }
@@ -279,6 +537,21 @@ static bool trampoline_get_frequency_v27(struct apple_dcp *dcp, int tag,
 			index);
 	*(__le64 *)out = cpu_to_le64(rate);
 	return true;
+}
+
+/*
+ * D572, as on H17P: the firmware powers the display DART's streams with it, 0 when it's done
+ * with the display. Only a sleep's stop acts on it (dcp_s2r_dart_power()).
+ */
+static bool trampoline_dart_power_v27(struct apple_dcp *dcp, int tag,
+				      void *out, void *in)
+{
+	const struct dcp_packet_header *header = in - sizeof(*header);
+
+	if (header->in_len >= sizeof(u32))
+		dcp_s2r_dart_power(dcp, get_unaligned_le32(in));
+
+	return trampoline_zero(dcp, tag, out, in);
 }
 
 static bool trampoline_hotplug_h17p(struct apple_dcp *dcp, int tag,
@@ -305,6 +578,9 @@ static bool trampoline_hotplug_h17p(struct apple_dcp *dcp, int tag,
 	if (!(request->tiled_display_null & 1))
 		memcpy(out, request->tiled_display,
 		       sizeof(request->tiled_display));
+	/* The V27 wake's mode set waits for the firmware's report of the panel */
+	if (request->connected && (dcp->v27_j714s || dcp->hw.v27_early_stop))
+		complete(&dcp->v27_wake_hotplug);
 	return trampoline_hotplug(dcp, tag, out, in);
 }
 
@@ -529,6 +805,90 @@ static bool dcpep_cb_core_analytics_v27(struct apple_dcp *dcp, int tag,
 	return true;
 }
 
+static bool dcpep_cb_idle_caching_state_v27(struct apple_dcp *dcp, int tag,
+					    void *out, void *in)
+{
+	u32 state = get_unaligned_le32(in);
+	u32 mem = get_unaligned_le32((const u8 *)in + 4);
+	u8 uses_host = ((const u8 *)in)[8];
+	unsigned long flags;
+	u64 replays;
+	u32 prev;
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	prev = dcp->v27_idle_state;
+	dcp->v27_idle_state = state;
+	dcp->v27_idle_mem_total = mem;
+	dcp->v27_idle_uses_host = uses_host;
+	if (state == DCP_V27_IDLE_STATE_ACTIVE && prev != DCP_V27_IDLE_STATE_ACTIVE)
+		dcp->v27_idle_replays++;
+	replays = dcp->v27_idle_replays;
+	if (state == DCP_V27_IDLE_STATE_OFF)
+		dcp->v27_idle_fences = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	if (prev != state) {
+		if (state == DCP_V27_IDLE_STATE_ACTIVE && replays == 1)
+			dev_info(dcp->dev,
+				 "v27 idle cache active (mem=%u host=%u)\n",
+				 mem, uses_host);
+		else
+			dev_dbg(dcp->dev,
+				"v27 idle cache state %u -> %u (mem=%u host=%u replays=%llu)\n",
+				prev, state, mem, uses_host, replays);
+	}
+	if (state == DCP_V27_IDLE_STATE_OFF)
+		iomfb_v27_idle_cache_retry(dcp);
+	return true;
+}
+
+static bool dcpep_cb_idle_fence_create_v27(struct apple_dcp *dcp, int tag,
+					   void *out, void *in)
+{
+	u32 state = get_unaligned_le32(in);
+	unsigned long flags;
+	bool grant;
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	grant = (dcp->v27_idle_registered || dcp->v27_idle_submitting) &&
+		!dcp->v27_idle_closed && !READ_ONCE(dcp->pipe_off) &&
+		(!dcp->v27_idle_fences || state == DCP_V27_IDLE_FENCE_REFRESH);
+	if (grant)
+		dcp->v27_idle_fences++;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+
+	put_unaligned_le32(grant, out);
+	return true;
+}
+
+static bool dcpep_cb_idle_fence_complete_v27(struct apple_dcp *dcp, int tag,
+					     void *out, void *in)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	if (dcp->v27_idle_fences)
+		dcp->v27_idle_fences--;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	return true;
+}
+
+static bool dcpep_cb_idle_surface_release_v27(struct apple_dcp *dcp, int tag,
+					      void *out, void *in)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dcp->v27_idle_release_seq++;
+	dcp->v27_idle_registered = false;
+	dcp->v27_idle_submitting = false;
+	dcp->v27_idle_dma_pinned = false;
+	dcp->v27_idle_fences = 0;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	iomfb_v27_idle_cache_retry(dcp);
+	return true;
+}
+
 static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[0] = dcpep_cb_d000_h17p,
 	[1] = trampoline_true,
@@ -547,7 +907,7 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[111] = trampoline_create_backlight_service,
 	[112] = trampoline_true,
 	[113] = dcpep_cb_core_analytics_v27,
-	[116] = trampoline_nop,
+	[116] = dcpep_cb_idle_caching_state_v27,
 	[117] = trampoline_zero,
 	[118] = trampoline_zero,
 	[119] = trampoline_zero,
@@ -593,14 +953,29 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[565] = trampoline_true,
 	[567] = trampoline_true,
 	[569] = trampoline_set_boolean_property_v27,
-	[572] = trampoline_zero,
+	[572] = trampoline_dart_power_v27, /* powerUpDART */
 	[574] = iomfbep_cb_video_range_h17p,
 	[575] = trampoline_hotplug_h17p,
 	[576] = trampoline_nop,
+	[577] = trampoline_nop,
+	[578] = trampoline_nop,
+	[579] = dcpep_cb_idle_fence_create_v27,
+	[580] = dcpep_cb_idle_fence_complete_v27,
+	[581] = dcpep_cb_idle_surface_release_v27,
+	[582] = trampoline_nop,
+	[583] = trampoline_nop,
+	[584] = trampoline_nop,
+	[585] = trampoline_nop,
 	[586] = iomfbep_cb_create_dfb_surface,
 	[587] = trampoline_nop,
 	[588] = trampoline_nop,
 	[589] = trampoline_swap_info_h17p,
+	/*
+	 * 27.2 sends this 20-byte notification with no reply after swaps (the
+	 * macOS handler next to swap_info is the buffer-release notification);
+	 * nothing here consumes it.
+	 */
+	[590] = trampoline_nop,
 
 	[592] = trampoline_nop,
 	[594] = trampoline_swap_complete,
@@ -683,10 +1058,20 @@ static const struct {
 	[574] = { 0x4, 0x8 },
 	[575] = { 0x58, 0x4c },
 	[576] = { 0x4, 0x0 },
+	[577] = { 0x8, 0x0 },
+	[578] = { 0x0, 0x0 },
+	[579] = { 0x4, 0x4 },
+	[580] = { 0x0, 0x0 },
+	[581] = { 0x0, 0x0 },
+	[582] = { 0xc, 0x0 },
+	[583] = { 0x4, 0x0 },
+	[584] = { 0x0, 0x0 },
+	[585] = { 0xc, 0x0 },
 	[586] = { 0x8, 0x4 },
 	[587] = { 0x0, 0x0 },
 	[588] = { 0x18, 0x0 },
 	[589] = { 0xe4, 0xe0 },
+	[590] = { 0x14, 0x0 },
 	[592] = { 0x0, 0x0 },
 	[594] = { 0x730, 0x0 },
 	[596] = { 0x14, 0x0 },
@@ -709,7 +1094,7 @@ bool iomfb_v27_callback_size_valid(unsigned int tag, u32 input, u32 output)
 void iomfb_start_v27(struct apple_dcp *dcp)
 {
 	dcp->cb_handlers = cb_handlers;
-	dcp_start_signal(dcp, false, dcp_started, NULL);
+	iomfb_template_start(dcp);
 }
 
 #undef DCP_FW_VER
