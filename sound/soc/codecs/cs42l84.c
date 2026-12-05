@@ -40,6 +40,12 @@
 #include "cs42l84.h"
 #include "cirrus_legacy.h"
 
+/* A remote button edge held back since @since, see cs42l84_remote_hold() */
+struct cs42l84_remote_edge {
+	int button;
+	unsigned long since;
+};
+
 struct cs42l84_private {
 	struct regmap *regmap;
 	struct device *dev;
@@ -60,9 +66,9 @@ struct cs42l84_private {
 	bool ring_detect;
 	unsigned int remote_btn1_prev;
 	unsigned int remote_short_prev;
-	/* SND_JACK_BTN_* edges seen but not reported yet, and since when */
-	int remote_pending;
-	unsigned long remote_pending_since;
+	/* Edges seen but not reported yet, oldest first */
+	struct cs42l84_remote_edge remote_held[CS42L84_REMOTE_HELD_MAX];
+	unsigned int remote_held_count;
 	struct delayed_work remote_poll_work;
 	bool hp_adc_up_pending;
 	bool sleep_reset;
@@ -884,54 +890,66 @@ static bool cs42l84_sense_plugged(struct cs42l84_private *cs42l84)
 	return state == CS42L84_PLUG;
 }
 
+static const int cs42l84_remote_buttons[] = {
+	SND_JACK_BTN_0, SND_JACK_BTN_1, SND_JACK_BTN_2,
+};
+
 /*
- * Called with irq_lock held. Adds this poll's button @edges to the held-back
- * ones and returns the buttons to report now: none while the hold runs, none
- * if the plug sense no longer reads @plugged (and the held edges are
- * dropped), all held ones once they have been held CS42L84_REMOTE_HOLD_MS.
+ * Called with irq_lock held. Queues each of this poll's button @edges with
+ * its own timestamp, so every edge is held for the full CS42L84_REMOTE_HOLD_MS
+ * from when it was seen, and two presses of one button stay two pulses.
  */
-static int cs42l84_remote_update(struct cs42l84_private *cs42l84, int edges,
-				 bool plugged, unsigned long now)
+static void cs42l84_remote_hold(struct cs42l84_private *cs42l84, int edges,
+				unsigned long now)
 {
-	int report;
+	struct cs42l84_remote_edge *edge;
+	int i;
 
-	if (edges && !cs42l84->remote_pending)
-		cs42l84->remote_pending_since = now;
-	cs42l84->remote_pending |= edges;
+	for (i = 0; i < ARRAY_SIZE(cs42l84_remote_buttons); i++) {
+		if (!(edges & cs42l84_remote_buttons[i]))
+			continue;
+		if (cs42l84->remote_held_count == ARRAY_SIZE(cs42l84->remote_held)) {
+			dev_dbg(cs42l84->dev, "Remote queue full, dropped button %#x\n",
+				cs42l84_remote_buttons[i]);
+			continue;
+		}
+		edge = &cs42l84->remote_held[cs42l84->remote_held_count++];
+		edge->button = cs42l84_remote_buttons[i];
+		edge->since = now;
+	}
+}
 
-	if (!cs42l84->remote_pending)
+/*
+ * Called with irq_lock held. Returns the next held button to report now, or
+ * 0 if none is due: the oldest edge once it has been held
+ * CS42L84_REMOTE_HOLD_MS. If the plug sense no longer reads @plugged, every
+ * held edge is dropped.
+ */
+static int cs42l84_remote_next(struct cs42l84_private *cs42l84, bool plugged,
+			       unsigned long now)
+{
+	struct cs42l84_remote_edge *held = cs42l84->remote_held;
+	int button;
+
+	if (!cs42l84->remote_held_count)
 		return 0;
 
 	if (!plugged) {
 		/* The plug is leaving: the edges were the plug, not a press. */
-		dev_dbg(cs42l84->dev, "Dropped remote buttons %#x on unplug\n",
-			cs42l84->remote_pending);
-		cs42l84->remote_pending = 0;
+		dev_dbg(cs42l84->dev, "Dropped %u remote edges on unplug\n",
+			cs42l84->remote_held_count);
+		cs42l84->remote_held_count = 0;
 		return 0;
 	}
 
-	if (time_before(now, cs42l84->remote_pending_since +
+	if (time_before(now, held[0].since +
 			msecs_to_jiffies(CS42L84_REMOTE_HOLD_MS)))
 		return 0;
 
-	report = cs42l84->remote_pending;
-	cs42l84->remote_pending = 0;
-	return report;
-}
-
-static void cs42l84_remote_report(struct cs42l84_private *cs42l84, int buttons)
-{
-	static const int order[] = {
-		SND_JACK_BTN_0, SND_JACK_BTN_1, SND_JACK_BTN_2,
-	};
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(order); i++) {
-		if (!(buttons & order[i]))
-			continue;
-		snd_soc_jack_report(cs42l84->jack, order[i], order[i]);
-		snd_soc_jack_report(cs42l84->jack, 0, order[i]);
-	}
+	button = held[0].button;
+	cs42l84->remote_held_count--;
+	memmove(&held[0], &held[1], cs42l84->remote_held_count * sizeof(held[0]));
+	return button;
 }
 
 static void cs42l84_remote_poll(struct work_struct *work)
@@ -970,11 +988,17 @@ static void cs42l84_remote_poll(struct work_struct *work)
 	cs42l84->remote_btn1_prev = btn1;
 	cs42l84->remote_short_prev = short_bit;
 
-	if (edges || cs42l84->remote_pending)
-		cs42l84_remote_report(cs42l84,
-				      cs42l84_remote_update(cs42l84, edges,
-							    cs42l84_sense_plugged(cs42l84),
-							    jiffies));
+	if (edges || cs42l84->remote_held_count) {
+		unsigned long now = jiffies;
+		bool plugged = cs42l84_sense_plugged(cs42l84);
+		int button;
+
+		cs42l84_remote_hold(cs42l84, edges, now);
+		while ((button = cs42l84_remote_next(cs42l84, plugged, now))) {
+			snd_soc_jack_report(cs42l84->jack, button, button);
+			snd_soc_jack_report(cs42l84->jack, 0, button);
+		}
+	}
 
 reschedule:
 	queue_delayed_work(system_freezable_wq, &cs42l84->remote_poll_work,
@@ -993,7 +1017,7 @@ static void cs42l84_remote_start(struct cs42l84_private *cs42l84)
 	 */
 	cs42l84->remote_btn1_prev = CS42L84_REMOTE_VOLUME_DOWN | CS42L84_REMOTE_VOLUME_UP;
 	cs42l84->remote_short_prev = CS42L84_HS_DET_STATUS2_SHORT_TRUE;
-	cs42l84->remote_pending = 0;
+	cs42l84->remote_held_count = 0;
 	queue_delayed_work(system_freezable_wq, &cs42l84->remote_poll_work,
 			   msecs_to_jiffies(CS42L84_REMOTE_POLL_MS));
 }
@@ -1003,7 +1027,7 @@ static void cs42l84_remote_stop(struct cs42l84_private *cs42l84)
 {
 	cs42l84->remote_active = false;
 	/* Edges still held back belong to the plug that is going away. */
-	cs42l84->remote_pending = 0;
+	cs42l84->remote_held_count = 0;
 }
 
 static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)

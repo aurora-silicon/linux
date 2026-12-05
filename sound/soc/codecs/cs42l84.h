@@ -269,5 +269,11 @@
  * plug has stayed in for twice the sense fall debounce after it.
  */
 #define CS42L84_REMOTE_HOLD_MS			(2 * CS42L84_SENSE_FALL_DEBOUNCE_MS)
+/*
+ * Edges that can be held back at once. A button needs a released poll between
+ * two rises, so each of the three rises at most every 2 polls: within one hold
+ * that is 3 * DIV_ROUND_UP(250, 2 * 30) = 15 edges.
+ */
+#define CS42L84_REMOTE_HELD_MAX			16
 
 #endif /* __CS42L84_H__ */
