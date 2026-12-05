@@ -373,15 +373,19 @@ static bool tipd_sleep_ssps_rules(struct tps6598x *tps)
  * time a quarter of a gap after the command was written, and the caller may sleep. Without one
  * it is read back to back, as before.
  */
-static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
-				 size_t in_len, const u8 *in_data,
-				 size_t out_len, u8 *out_data,
-				 u32 cmd_timeout_ms, u32 res_delay_ms, u32 read_gap_us)
+static int __tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
+				   size_t in_len, const u8 *in_data,
+				   size_t out_len, u8 *out_data,
+				   u32 cmd_timeout_ms, u32 res_delay_ms,
+				   u32 read_gap_us, bool *cmd_timed_out)
 {
 	unsigned long timeout, note;
 	bool first = true;
 	u32 val;
 	int ret;
+
+	if (cmd_timed_out)
+		*cmd_timed_out = false;
 
 	ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
 	if (ret)
@@ -421,8 +425,11 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 		 * if the read landed past the deadline; continue to check
 		 * DATA1 instead of reporting a false timeout.
 		 */
-		if (val && time_is_before_jiffies(timeout))
+		if (val && time_is_before_jiffies(timeout)) {
+			if (cmd_timed_out)
+				*cmd_timed_out = true;
 			return -ETIMEDOUT;
+		}
 		/* A command with a long limit is not waited for in silence: a line each second */
 		if (val && cmd_timeout_ms > 1000 && time_is_before_jiffies(note) &&
 		    tipd_sleep_ssps_rules(tps)) {
@@ -450,6 +457,8 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 
 	switch (val) {
 	case TPS_TASK_TIMEOUT:
+		if (cmd_timed_out)
+			*cmd_timed_out = true;
 		return -ETIMEDOUT;
 	case TPS_TASK_REJECTED:
 		return -EPERM;
@@ -458,6 +467,17 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 	}
 
 	return 0;
+}
+
+static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
+				 size_t in_len, const u8 *in_data,
+				 size_t out_len, u8 *out_data,
+				 u32 cmd_timeout_ms, u32 res_delay_ms,
+				 u32 read_gap_us)
+{
+	return __tps6598x_exec_cmd_gap(tps, cmd, in_len, in_data, out_len,
+				       out_data, cmd_timeout_ms, res_delay_ms,
+				       read_gap_us, NULL);
 }
 
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,
@@ -532,14 +552,15 @@ VISIBLE_IF_KUNIT int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role
 				      u32 poll_us)
 {
 	const char *cmd = (role == TYPEC_SINK) ? "SWSk" : "SWSr";
+	bool cmd_timed_out = false;
 	u32 status;
 	int cmd_ret, ret, err;
 
 	mutex_lock(&tps->lock);
 
-	cmd_ret = tps6598x_exec_cmd_tmo(tps, cmd, 0, NULL, 0, NULL,
-					cmd_timeout_ms, 0);
-	if (cmd_ret && cmd_ret != -ETIMEDOUT) {
+	cmd_ret = __tps6598x_exec_cmd_gap(tps, cmd, 0, NULL, 0, NULL,
+					  cmd_timeout_ms, 0, 0, &cmd_timed_out);
+	if (cmd_ret && !cmd_timed_out) {
 		ret = cmd_ret;
 		goto out_unlock;
 	}
@@ -548,10 +569,12 @@ VISIBLE_IF_KUNIT int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role
 	 * The task completes once the swap has been accepted (or may time out
 	 * while the swap is still finishing on the wire), but the port role in
 	 * STATUS changes only after the power supply transition that follows,
-	 * so wait for it before calling the swap a failure.
+	 * so wait for an attached port in the requested role before calling the
+	 * swap a failure.
 	 */
 	err = read_poll_timeout(tps6598x_read32, ret,
-				ret || TPS_STATUS_TO_TYPEC_PORTROLE(status) == role,
+				ret || ((status & TPS_STATUS_PLUG_PRESENT) &&
+					TPS_STATUS_TO_TYPEC_PORTROLE(status) == role),
 				poll_us, settle_timeout_us, false,
 				tps, TPS_REG_STATUS, &status);
 	if (ret)

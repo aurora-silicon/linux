@@ -11,6 +11,7 @@
 #include <linux/regmap.h>
 #include <linux/usb/typec.h>
 
+#include "../class.h"
 #include "tps6598x.h"
 
 #define TEST_REG_CMD1		0x08
@@ -23,10 +24,14 @@ struct tipd_pr_swap_ctrl {
 	u8 task;
 	u32 status;
 	u32 next_status;
+	unsigned int cmd1_writes;
 	unsigned int status_reads;
 	unsigned int switch_on_status_read;
 	unsigned int cmd1_read_delay_ms;
 	unsigned long cmd_clear_jiffies;
+	int cmd1_read_err;
+	int cmd1_post_write_err;
+	int status_read_err;
 	bool cmd_stuck;
 };
 
@@ -43,6 +48,10 @@ static int tipd_pr_swap_reg_read(void *context, const void *reg, size_t reg_size
 	memset(val, 0, val_size);
 	switch (*(const u8 *)reg) {
 	case TEST_REG_CMD1:
+		if (ctrl->cmd1_read_err)
+			return ctrl->cmd1_read_err;
+		if (ctrl->cmd1_post_write_err && ctrl->cmd1_writes)
+			return ctrl->cmd1_post_write_err;
 		if (ctrl->cmd1_read_delay_ms && ctrl->last_cmd[0]) {
 			msleep(ctrl->cmd1_read_delay_ms);
 			ctrl->cmd1_read_delay_ms = 0;
@@ -59,6 +68,8 @@ static int tipd_pr_swap_reg_read(void *context, const void *reg, size_t reg_size
 		break;
 	case TEST_REG_STATUS:
 		ctrl->status_reads++;
+		if (ctrl->status_read_err)
+			return ctrl->status_read_err;
 		if (ctrl->switch_on_status_read &&
 		    ctrl->status_reads >= ctrl->switch_on_status_read)
 			ctrl->status = ctrl->next_status;
@@ -75,6 +86,7 @@ static int tipd_pr_swap_reg_write(void *context, const void *data, size_t count)
 	const u8 *buf = data;
 
 	if (buf[0] == TEST_REG_CMD1 && count >= 5) {
+		ctrl->cmd1_writes++;
 		memcpy(ctrl->last_cmd, buf + 1, 4);
 		if (ctrl->cmd_stuck) {
 			memcpy(ctrl->cmd1, buf + 1, 4);
@@ -286,11 +298,84 @@ static void tipd_exec_cmd_completed_past_deadline_test(struct kunit *test)
 			-ETIMEDOUT);
 }
 
+/*
+ * Negative control: a detached port (PLUG_PRESENT == 0, STATUS == 0) must not
+ * be treated as a successful swap to TYPEC_SINK after either a task timeout or
+ * a host command deadline timeout, and must not publish TYPEC_SINK.
+ */
+static void tipd_pr_swap_detached_port_not_sink_test(struct kunit *test)
+{
+	struct tipd_pr_swap_test *t = tipd_pr_swap_fixture(test, TYPEC_SOURCE);
+
+	t->ctrl.status = 0;
+	t->ctrl.task = TPS_TASK_TIMEOUT;
+	KUNIT_EXPECT_EQ(test,
+			tps6598x_pr_swap(&t->tps, TYPEC_SINK, 30,
+					 40 * USEC_PER_MSEC, 5 * USEC_PER_MSEC),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_GT(test, t->ctrl.status_reads, 1U);
+	KUNIT_EXPECT_EQ(test, t->tps.port->pwr_role, TYPEC_SOURCE);
+
+	t->ctrl.task = 0;
+	t->ctrl.cmd_stuck = true;
+	t->ctrl.status_reads = 0;
+	KUNIT_EXPECT_EQ(test,
+			tps6598x_pr_swap(&t->tps, TYPEC_SINK, 30,
+					 40 * USEC_PER_MSEC, 5 * USEC_PER_MSEC),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_GT(test, t->ctrl.status_reads, 1U);
+	KUNIT_EXPECT_EQ(test, t->tps.port->pwr_role, TYPEC_SOURCE);
+}
+
+/*
+ * Negative control: a register-access -ETIMEDOUT (e.g. SPMI register selection
+ * timeout before SWSk/SWSr is written, or while polling CMD1) must return
+ * -ETIMEDOUT directly without polling STATUS or masking the transport error.
+ */
+static void tipd_pr_swap_reg_access_timeout_does_not_poll_test(struct kunit *test)
+{
+	struct tipd_pr_swap_test *t = tipd_pr_swap_fixture(test, TYPEC_SOURCE);
+
+	/* Pre-write register-access timeout with STATUS=0 (or attached sink). */
+	t->ctrl.cmd1_read_err = -ETIMEDOUT;
+	t->ctrl.status = 0;
+	KUNIT_EXPECT_EQ(test,
+			tps6598x_pr_swap(&t->tps, TYPEC_SINK, 50,
+					 100 * USEC_PER_MSEC, 5 * USEC_PER_MSEC),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->ctrl.cmd1_writes, 0U);
+	KUNIT_EXPECT_EQ(test, t->ctrl.status_reads, 0U);
+	KUNIT_EXPECT_EQ(test, t->tps.port->pwr_role, TYPEC_SOURCE);
+
+	/* Pre-write register-access timeout must not be replaced by STATUS -EIO. */
+	t->ctrl.status_read_err = -EIO;
+	KUNIT_EXPECT_EQ(test,
+			tps6598x_pr_swap(&t->tps, TYPEC_SINK, 50,
+					 100 * USEC_PER_MSEC, 5 * USEC_PER_MSEC),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->ctrl.cmd1_writes, 0U);
+	KUNIT_EXPECT_EQ(test, t->ctrl.status_reads, 0U);
+	KUNIT_EXPECT_EQ(test, t->tps.port->pwr_role, TYPEC_SOURCE);
+
+	/* Post-write register-access timeout during CMD1 poll must not poll STATUS. */
+	t->ctrl.cmd1_read_err = 0;
+	t->ctrl.cmd1_post_write_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test,
+			tps6598x_pr_swap(&t->tps, TYPEC_SINK, 50,
+					 100 * USEC_PER_MSEC, 5 * USEC_PER_MSEC),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->ctrl.cmd1_writes, 1U);
+	KUNIT_EXPECT_EQ(test, t->ctrl.status_reads, 0U);
+	KUNIT_EXPECT_EQ(test, t->tps.port->pwr_role, TYPEC_SOURCE);
+}
+
 static struct kunit_case tipd_pr_swap_cases[] = {
 	KUNIT_CASE_SLOW(tipd_pr_swap_slow_cmd_succeeds_test),
 	KUNIT_CASE(tipd_pr_swap_task_timeout_then_settles_test),
 	KUNIT_CASE(tipd_pr_swap_host_timeout_then_settles_test),
 	KUNIT_CASE(tipd_pr_swap_timeout_without_role_change_test),
+	KUNIT_CASE(tipd_pr_swap_detached_port_not_sink_test),
+	KUNIT_CASE(tipd_pr_swap_reg_access_timeout_does_not_poll_test),
 	KUNIT_CASE(tipd_pr_swap_rejected_does_not_poll_test),
 	KUNIT_CASE(tipd_pr_swap_cmd_ok_role_stuck_returns_eproto_test),
 	KUNIT_CASE(tipd_exec_cmd_completed_past_deadline_test),
