@@ -1992,6 +1992,9 @@ struct apple_atcphy {
     parts.append(source[start:source.index('\n};', start) + 3])
     parts.append(atc_cio_helpers(source))
     parts.append(r'''
+#ifndef READ_ONCE
+#define READ_ONCE(x) (x)
+#endif
 static u32 pipe_regs[0x1000 / 4], core_regs[0x30000 / 4];
 static unsigned int polls, fail_poll, mux_writes, lane_calls;
 static const char *last_poll;

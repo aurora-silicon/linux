@@ -38,7 +38,7 @@ struct apple_atcphy {
 	struct {
 		u8 *core;
 	} regs;
-	bool idle_rpm;
+	bool idle_rpm, mode_dirty, pipe_pending;
 	bool tunnel_clock_on;
 	u8 tunnel_rate, tunnel_users, tunnel_dpin_rate[2];
 	unsigned tunnel_source[2];

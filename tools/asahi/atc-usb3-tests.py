@@ -75,12 +75,13 @@ static unsigned reports;
 #define fallthrough __attribute__((fallthrough))
 #define WARN_ON_ONCE(cond) do { if (cond) warnings++; } while (0)
 #define container_of(ptr,type,member) ((type *)((char *)(ptr) - offsetof(type,member)))
+#define READ_ONCE(x) (x)
 '''
 
 STUBS = r'''
 struct atcphy_hw { enum atcphy_generation gen;
     bool has_t8140_dp, dp_t8122, has_usb4, park_pipe_unlocked, park_dummy_phy, usb2_only;
-    bool clear_boot_hold, dp_banked_tunables, pipe_lock_unacked, no_ss_device; };
+    bool clear_boot_hold, dp_banked_tunables, pipe_lock_unacked, no_ss_device, restore_after_pd_off; };
 struct device_node { const char *const *compatible; unsigned int count; };
 static bool of_device_is_compatible(const struct device_node *root, const char *compatible) {
     if (!root) return false;
@@ -104,7 +105,7 @@ struct apple_atcphy {
     /* T8132 ownership is tested without entering its lane-setup backend. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
     /* Device role on a PHY without SuperSpeed device mode (hw->no_ss_device). */
-    bool usb2_device;
+    bool usb2_device, pd_was_off;
     struct { void *usb3_dp; } tunables;
 };
 struct phy { struct apple_atcphy *data; };
