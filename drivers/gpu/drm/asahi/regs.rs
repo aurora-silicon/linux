@@ -315,6 +315,35 @@ impl CpuControl {
     }
 }
 
+/// Mapped ASC CPU control register for starting/restarting the legacy GPU coprocessor.
+pub(crate) struct AscControl<'drm> {
+    mmio: IoMem<'drm, ASC_CTL_SIZE>,
+}
+
+impl AscControl<'_> {
+    pub(crate) fn new<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+    ) -> Result<AscControl<'bound>> {
+        let asc_req = pdev.io_request_by_name(c_str!("asc")).ok_or(EINVAL)?;
+        let mmio = asc_req.iomap_sized::<ASC_CTL_SIZE>()?;
+        Ok(AscControl { mmio })
+    }
+
+    /// The mapped ASC_CPU_CONTROL register, for the sleep driver's commit-time stop.
+    pub(crate) fn cpu_control(&self) -> *mut u8 {
+        let base = <kernel::io::MmioBackend as kernel::io::IoBackend>::as_ptr(self.mmio.as_view());
+        // SAFETY: ASC_CPU_CONTROL (0x44) lies within the ASC_CTL_SIZE mapping.
+        unsafe { base.cast::<u8>().add(0x44) }
+    }
+
+    pub(crate) fn start_cpu(&self) {
+        self.mmio
+            .as_view()
+            .relaxed()
+            .update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
+    }
+}
+
 /// Device resources for this GPU instance.
 pub(crate) struct Resources<'drm> {
     dev: ARef<platform::Device>,
@@ -360,15 +389,6 @@ impl Resources<'_> {
     pub(crate) fn init_mmio(&self) -> Result {
         // Nothing to do for now...
 
-        Ok(())
-    }
-
-    /// Start the ASC coprocessor CPU.
-    pub(crate) fn start_cpu(pdev: &platform::Device<Core<'_>>) -> Result {
-        let asc_req = pdev.io_request_by_name(c_str!("asc")).ok_or(EINVAL)?;
-        let asc_mmio = asc_req.iomap_sized::<ASC_CTL_SIZE>()?;
-        let asc_mmio = asc_mmio.as_view().relaxed();
-        asc_mmio.update(ASC_CPU_CONTROL, |r| r.with_const_cpu_run::<1>());
         Ok(())
     }
 
