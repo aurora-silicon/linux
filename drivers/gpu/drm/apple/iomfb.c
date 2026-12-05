@@ -4172,6 +4172,108 @@ modes_done:
 	return published;
 }
 
+int dcp_add_scaled_modes(struct drm_connector *connector)
+{
+	struct apple_connector *apple_connector = to_apple_connector(connector);
+	struct platform_device *pdev = READ_ONCE(apple_connector->dcp);
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+	struct drm_display_mode *anchors[16];
+	struct drm_display_mode *m, *mode, synth;
+	u32 anchor_w = 0, anchor_h = 0;
+	u64 best_area = 0;
+	bool have_pref = false;
+	unsigned int nr_anchors = 0, i, j;
+	int added = 0;
+
+	if (!dcp || !dcp_scaling_supported(dcp))
+		return 0;
+
+	list_for_each_entry(m, &connector->probed_modes, head) {
+		bool pref = !!(m->type & DRM_MODE_TYPE_PREFERRED);
+		u64 area = (u64)m->hdisplay * m->vdisplay;
+
+		if (dcp_mode_valid(connector, m) != MODE_OK)
+			continue;
+		if (pref && !have_pref) {
+			anchor_w = m->hdisplay;
+			anchor_h = m->vdisplay;
+			best_area = area;
+			have_pref = true;
+		} else if (!have_pref && area > best_area) {
+			anchor_w = m->hdisplay;
+			anchor_h = m->vdisplay;
+			best_area = area;
+		}
+	}
+	if (!anchor_w || !anchor_h)
+		return 0;
+
+	list_for_each_entry(m, &connector->probed_modes, head) {
+		int vrefresh = drm_mode_vrefresh(m);
+		bool dup = false;
+
+		if (m->hdisplay != anchor_w || m->vdisplay != anchor_h ||
+		    vrefresh <= 0 || dcp_mode_valid(connector, m) != MODE_OK)
+			continue;
+		for (i = 0; i < nr_anchors; i++) {
+			if (drm_mode_vrefresh(anchors[i]) == vrefresh) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup && nr_anchors < ARRAY_SIZE(anchors))
+			anchors[nr_anchors++] = m;
+	}
+
+	if (!have_pref && nr_anchors) {
+		struct drm_display_mode *best_anchor = anchors[0];
+
+		for (i = 1; i < nr_anchors; i++) {
+			if (drm_mode_vrefresh(anchors[i]) >
+			    drm_mode_vrefresh(best_anchor))
+				best_anchor = anchors[i];
+		}
+		best_anchor->type |= DRM_MODE_TYPE_PREFERRED;
+	}
+
+	for (i = 0; i < nr_anchors; i++) {
+		const struct drm_display_mode *base = anchors[i];
+		struct dcp_scale_limits lim = dcp_scale_limits_for_mode(dcp, base);
+		struct dcp_scale_dims dims[DCP_SCALE_MAX_SYNTH_MODES];
+		int vrefresh = drm_mode_vrefresh(base);
+		unsigned int n;
+
+		n = dcp_scale_synth_hidpi_dims(base->hdisplay, base->vdisplay,
+					       &lim, dims, ARRAY_SIZE(dims));
+		for (j = 0; j < n; j++) {
+			bool exists = false;
+
+			list_for_each_entry(m, &connector->probed_modes, head) {
+				if (m->hdisplay == dims[j].w &&
+				    m->vdisplay == dims[j].h &&
+				    drm_mode_vrefresh(m) == vrefresh &&
+				    dcp_mode_valid(connector, m) == MODE_OK) {
+					exists = true;
+					break;
+				}
+			}
+			if (exists)
+				continue;
+			if (!dcp_scale_build_mode(&synth, base,
+						  dims[j].w, dims[j].h))
+				continue;
+			mode = drm_mode_duplicate(connector->dev, &synth);
+			if (!mode)
+				return added;
+			drm_mode_set_name(mode);
+			drm_mode_probed_add(connector, mode);
+			added++;
+		}
+	}
+
+	return added;
+}
+
 /* The pixel clock of the J616s boot loader's panel mode. */
 #define DCP_DESKTOP_BOOT_PIXEL_CLOCK_KHZ	521065
 #define DCP_DESKTOP_TRIAL_MAX_CAND		2
@@ -5208,17 +5310,23 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	scoped_guard(mutex, &dcp->modes_lock)
 		if (!dcp_modes_for_connector(dcp, apple_connector))
 			return MODE_BAD;
-	/*
-	 * A mode only a pair drives is not offered while the platform limit
-	 * leaves this display no pair; dcp_peer_limit_update_v27() has the
-	 * connector probed again when that changes.
-	 */
-	if (dcp_peer_mode_limited_v27(dcp, mode->clock))
-		return MODE_CLOCK_HIGH;
-	if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
-	    dcp_ext_mode_needs_unclocked_dsc(dcp, mode))
-		return MODE_CLOCK_HIGH;
-	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
+	if (dcp_find_mode(dcp, mode)) {
+		/*
+		 * A mode only a pair drives is not offered while the platform limit
+		 * leaves this display no pair; dcp_peer_limit_update_v27() has the
+		 * connector probed again when that changes.
+		 */
+		if (dcp_peer_mode_limited_v27(dcp, mode->clock))
+			return MODE_CLOCK_HIGH;
+		if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
+		    dcp_ext_mode_needs_unclocked_dsc(dcp, mode))
+			return MODE_CLOCK_HIGH;
+		return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
+	}
+	if (connector->scaling_mode_property && dcp_scaling_supported(dcp) &&
+	    dcp_resolve_phys_mode(dcp, mode, DRM_MODE_SCALE_ASPECT, NULL))
+		return MODE_OK;
+	return MODE_BAD;
 }
 
 /*
@@ -5481,14 +5589,38 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 		return !iomfb_m4_get_mode(dcp, &fixed) && dcp_notch_mode_known(dcp, mode);
 	}
 
+	if (adjusted_mode && adjusted_mode->hdisplay &&
+	    adjusted_mode->vdisplay) {
+		const struct dcp_display_mode *adj =
+			dcp_find_mode(dcp, adjusted_mode);
+
+		if (adj && (dcp_scaling_supported(dcp) ?
+			    dcp_phys_mode_admissible(dcp, adj) :
+			    dcp_mode_settable(dcp, adjusted_mode)))
+			return true;
+	}
+
 	/*
-	 * TODO: support synthesized modes through scaling
-	 *
 	 * A pipeline whose Type-C routes follow their CRTC may be given a
-	 * display that another pipeline still drives: dcp_crtc_atomic_check()
-	 * checks the mode against that one.
+	 * display that another pipeline still drives: apple_encoder_atomic_check()
+	 * already resolved adjusted_mode from the owner's catalog and
+	 * dcp_crtc_atomic_check() checks it against that pipeline.
 	 */
-	return dcp_mode_settable(dcp, mode) || dcp_typec_follows_crtc(dcp);
+	if (dcp_typec_follows_crtc(dcp))
+		return true;
+
+	{
+		struct drm_display_mode phys;
+
+		if (dcp_resolve_phys_mode(dcp, mode,
+					  READ_ONCE(dcp->scaling_mode), &phys)) {
+			if (adjusted_mode)
+				drm_mode_copy(adjusted_mode, &phys);
+			return true;
+		}
+	}
+
+	return false;
 }
 
 
