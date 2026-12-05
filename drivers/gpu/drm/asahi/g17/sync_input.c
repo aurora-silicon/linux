@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
+#include <linux/build_bug.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-unwrap.h>
 #include <linux/errno.h>
@@ -96,6 +97,10 @@ static int collect_fences(struct dma_fence *head,
 	size_t count = 0, depth = 1, i;
 	int error = 0;
 
+	static_assert(ARRAY_SIZE(expanded) != 0 &&
+		      (ARRAY_SIZE(expanded) & (ARRAY_SIZE(expanded) - 1)) == 0,
+		      "expanded ring size must be power of two");
+
 	pending[0] = dma_fence_get(head);
 	while (depth && !error) {
 		struct dma_fence *node = pending[--depth];
@@ -118,6 +123,12 @@ static int collect_fences(struct dma_fence *head,
 			}
 			n = asahi_g17_scope_children(node, children);
 			if (!n) {
+				/* Re-read status in case the scope signaled with an error and
+				 * cleared its children between the status check above and
+				 * asahi_g17_scope_children().
+				 */
+				if (!status)
+					status = asahi_g17_fence_status(node);
 				/* Preserve a failed scope as a failed leaf, never drop its error. */
 				if (status < 0)
 					error = collect_leaf(node, out, capacity, &count,

@@ -569,6 +569,7 @@ struct dma_fence {
 	bool is_container;
 	bool is_scope;
 	bool bound_scope;
+	int fail_on_children;
 	struct dma_fence *chain_next;
 	struct dma_fence *chain_fence;
 	struct dma_fence *scope_children[2];
@@ -688,6 +689,12 @@ static inline unsigned int asahi_g17_scope_children(struct dma_fence *f,
 	unsigned int i, count = 0;
 
 	++scope_children_calls;
+	if (f && f->fail_on_children) {
+		f->signaled = true;
+		f->error = f->fail_on_children;
+		f->fail_on_children = 0;
+		return 0;
+	}
 	if (!f || !f->is_scope || f->signaled)
 		return 0;
 	for (i = 0; i < 2; ++i)
@@ -881,6 +888,24 @@ int main(void)
 		}
 	}
 
+	/* Concurrent transition from pending to signaled-with-error between
+	 * status read and scope_children() must preserve the failed scope leaf. */
+	{
+		struct dma_fence racing_scope;
+
+		memset(&racing_scope, 0, sizeof(racing_scope));
+		racing_scope.context = 500;
+		racing_scope.seqno = 1;
+		racing_scope.refcount = 1;
+		racing_scope.is_scope = true;
+		racing_scope.fail_on_children = -5;
+
+		n = asahi_g17_collect_fences_coalesced(&racing_scope, out, 4);
+		assert(n == 1 && out[0].fence == &racing_scope && out[0].status == -5);
+		asahi_g17_put_fence(out[0].fence);
+		assert(racing_scope.refcount == 1);
+	}
+
 	/* Every refcount returns cleanly to 1 (no leaks or double puts). */
 	for (i = 0; i < HOPS; ++i) {
 		assert(leaves[i].refcount == 1);
@@ -896,6 +921,9 @@ with tempfile.TemporaryDirectory(prefix='m4-c-sync-input-') as directory:
     (directory / 'linux').mkdir()
     for hdr in ('dma-fence.h', 'dma-fence-unwrap.h', 'slab.h', 'types.h'):
         (directory / 'linux' / hdr).write_text('/* host shim */\n')
+    (directory / 'linux' / 'build_bug.h').write_text(
+        '#ifndef static_assert\n#define static_assert(expr, msg) _Static_assert(expr, msg)\n#endif\n'
+    )
     (directory / 'linux' / 'errno.h').write_text('#define ENOSPC 28\n#define EOPNOTSUPP 95\n')
     (directory / 'sync_scope.h').write_text('/* host shim */\n')
     c_unit = directory / 'test_sync_input.c'
@@ -915,7 +943,7 @@ with tempfile.TemporaryDirectory(prefix='m4-c-sync-input-') as directory:
             raise SystemExit(result.returncode)
 
 (out / 'fence-signalling.json').write_text(json.dumps({
-    'passed': True, 'tests': 11, 'negative_compile_checks': 1, 'cpu_only': True,
+    'passed': True, 'tests': 14, 'negative_compile_checks': 1, 'cpu_only': True,
     'scope': 'Production RAII annotation compiled in both CONFIG_LOCKDEP variants, g16 Timeline::complete() off-pending FIFO batch signalling, FwWaits per-queue coalescing, and g17/sync_input.c chain coalescing.',
     'source_sha256': sha(production),
     'timeline_source_sha256': sha(fence_source_path),

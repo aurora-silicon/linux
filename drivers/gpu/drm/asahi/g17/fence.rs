@@ -1172,13 +1172,15 @@ mod tests {
         let leaves = super::super::sync_input::collect_coalesced(&chain2).unwrap();
         assert_eq!(leaves.len(), 2);
 
-        // Propagated error from point 1 is visible through `chain2` via the bound scope.
+        // Propagated error from point 1 is visible through `chain2` and `scope2`.
         s1.set_error(EIO);
         s1.signal();
         assert_eq!(super::super::job::fence_status(&chain1), EIO.to_errno());
         assert_eq!(super::super::job::fence_status(&chain2), 0);
         s2.signal();
-        assert_eq!(super::super::job::fence_status(&chain2), EIO.to_errno());
+        assert_eq!(super::super::job::fence_status(&scope2), EIO.to_errno());
+        let err_leaves = super::super::sync_input::collect_coalesced(&chain2).unwrap();
+        assert!(err_leaves.iter().any(|leaf| leaf.status == EIO.to_errno()));
 
         // Signaled-stub initialized timeline (e.g. DRM_SYNCOBJ_CREATE_SIGNALED)
         // must still bind on submit 1 and preserve cumulative short-circuiting.
@@ -1237,6 +1239,131 @@ mod tests {
         s3.signal();
         let fleaves = super::super::sync_input::collect_coalesced(&foreign_chain).unwrap();
         assert!(fleaves.iter().any(|leaf| leaf.status == EIO.to_errno()));
+        Ok(())
+    }
+
+    #[test]
+    fn forked_timeline_chain_never_short_circuits_bound_scope() -> Result {
+        unsafe extern "C" {
+            fn asahi_g17_scope_for_chain(fence: *mut bindings::dma_fence) -> *mut bindings::dma_fence;
+        }
+        let binary_item = |syncobj: kernel::drm::syncobj::SyncObj| SyncItem {
+            fence: None,
+            syncobj,
+            chain_fence: None,
+            timeline_value: 0,
+            cumulative: None,
+            timeline: false,
+        };
+        let contexts = contexts();
+        let anchor = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let other = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let out = kernel::drm::syncobj::SyncObj::new_kunit()?;
+
+        // Step 1 & 2: two pending cumulative submits on `anchor@1` and `anchor@2`.
+        let s1 = independent(&contexts)?;
+        let items1 = [cumulative_item(anchor.clone(), 1)];
+        let mut b1 = super::super::sync_output::SignalBundle::new(&items1, 0)?;
+        b1.publish(&Fence::from_fence(&s1), true)?;
+
+        let s2 = independent(&contexts)?;
+        let items2 = [cumulative_item(anchor.clone(), 2)];
+        let mut b2 = super::super::sync_output::SignalBundle::new(&items2, 0)?;
+        b2.publish(&Fence::from_fence(&s2), true)?;
+        let chain2 = anchor.fence_get().unwrap();
+
+        // Step 3 & 4: fork `chain2` onto `other` (point-0 transfer) and insert
+        // a foreign fence at `other@3`, inheriting `chain2`'s context.
+        other.replace_fence(Some(&chain2));
+        let foreign = independent(&contexts)?;
+        other.add_point(
+            kernel::dma_fence::FenceChain::new()?,
+            &Fence::from_fence(&foreign),
+            3,
+        );
+        let chain_other3 = other.fence_get().unwrap();
+        // SAFETY: Both fences are owned live references; context/seqno are immutable.
+        assert_eq!(unsafe { (*chain_other3.raw()).context }, unsafe {
+            (*chain2.raw()).context
+        });
+
+        // Step 5: submit 3 exports the same `scope4` to `anchor@4` (cumulative)
+        // and `other@4` (timeline), giving both chains identical (context, seqno).
+        let s3 = independent(&contexts)?;
+        let items3 = [
+            cumulative_item(anchor.clone(), 4),
+            timeline_item(other.clone(), 4)?,
+            binary_item(out.clone()),
+        ];
+        let mut b3 = super::super::sync_output::SignalBundle::new(&items3, 0)?;
+        b3.publish(&Fence::from_fence(&s3), true)?;
+        let chain4_anchor = anchor.fence_get().unwrap();
+        let chain4_other = other.fence_get().unwrap();
+        let scope4 = out.fence_get().unwrap();
+
+        // SAFETY: Owned live references; context/seqno are immutable after init.
+        assert_eq!(unsafe { (*chain4_other.raw()).context }, unsafe {
+            (*chain4_anchor.raw()).context
+        });
+        // SAFETY: As above.
+        assert_eq!(unsafe { (*chain4_other.raw()).seqno }, 4);
+        // Anchor matches its bound cumulative scope; forked `other@4` must NOT.
+        // SAFETY: Both chains are owned live references.
+        assert_eq!(
+            unsafe { asahi_g17_scope_for_chain(chain4_anchor.raw()) },
+            scope4.raw()
+        );
+        // SAFETY: As above.
+        assert!(unsafe { asahi_g17_scope_for_chain(chain4_other.raw()) }.is_null());
+
+        let pending_leaves = super::super::sync_input::collect_coalesced(&chain4_other).unwrap();
+        assert!(pending_leaves.iter().any(|leaf| leaf.fence == foreign.raw()));
+
+        // Signal `s1..s3` cleanly while `foreign` stays pending: `other@4` must
+        // stay unsignaled and still collect `foreign`.
+        s1.signal();
+        s2.signal();
+        s3.signal();
+        assert_eq!(super::super::job::fence_status(&scope4), 1);
+        assert_eq!(super::super::job::fence_status(&chain4_other), 0);
+        let still_pending = super::super::sync_input::collect_coalesced(&chain4_other).unwrap();
+        assert_eq!(still_pending.len(), 1);
+        assert_eq!(still_pending[0].fence, foreign.raw());
+        assert_eq!(still_pending[0].status, 0);
+
+        // Submit 4 on `other@5` while `foreign` is still pending must not
+        // short-circuit past `foreign` even after `s4` completes cleanly.
+        let out5 = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let s4 = independent(&contexts)?;
+        let items4 = [cumulative_item(other.clone(), 5), binary_item(out5.clone())];
+        let mut b4 = super::super::sync_output::SignalBundle::new(&items4, 0)?;
+        b4.publish(&Fence::from_fence(&s4), true)?;
+        let chain5_other = other.fence_get().unwrap();
+        let scope5 = out5.fence_get().unwrap();
+        // SAFETY: `chain5_other` owns a live dma_fence reference.
+        assert!(unsafe { asahi_g17_scope_for_chain(chain5_other.raw()) }.is_null());
+        s4.signal();
+        assert_eq!(super::super::job::fence_status(&scope5), 0);
+        let pending5 = super::super::sync_input::collect_coalesced(&chain5_other).unwrap();
+        assert!(
+            pending5
+                .iter()
+                .any(|leaf| leaf.fence == foreign.raw() && leaf.status == 0)
+        );
+
+        // Failing `foreign` with -EIO must propagate -EIO to `scope5` and
+        // `other@5` rather than letting `scope5` signal cleanly.
+        foreign.set_error(EIO);
+        foreign.signal();
+        // SAFETY: `scope5` owns a live dma_fence reference; all children are signaled.
+        assert!(unsafe { bindings::dma_fence_wait_timeout(scope5.raw(), false, bindings::HZ as isize) } > 0);
+        assert_eq!(super::super::job::fence_status(&scope5), EIO.to_errno());
+        let err_leaves5 = super::super::sync_input::collect_coalesced(&chain5_other).unwrap();
+        assert!(
+            err_leaves5
+                .iter()
+                .any(|leaf| leaf.fence == scope5.raw() && leaf.status == EIO.to_errno())
+        );
         Ok(())
     }
 }
