@@ -2502,6 +2502,7 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 		for (i = 0; i < clpc->nr_clusters; i++)
 			clpc->clusters[i].max_khz = 0;
 		clpc->power_mw = -1;
+		clpc->smc_power_mw = -1;
 	}
 	/* Apply profile ceilings right away so userspace sees the change immediately. */
 	clpc->power_next = jiffies;
@@ -2651,6 +2652,10 @@ static void apple_clpc_init_energy_monitor(struct apple_clpc *clpc, struct devic
 	en_np = of_parse_phandle(dev->of_node, "apple,energy-monitor", 0);
 	if (!en_np)
 		return;
+	if (!of_device_is_available(en_np)) {
+		of_node_put(en_np);
+		return;
+	}
 	if (of_property_read_u32(en_np, "apple,picojoules-per-tick", &pj) || !pj) {
 		dev_warn(dev, "energy monitor missing apple,picojoules-per-tick\n");
 		of_node_put(en_np);
@@ -2668,8 +2673,9 @@ static void apple_clpc_init_energy_monitor(struct apple_clpc *clpc, struct devic
 			of_node_put(en_np);
 			return;
 		}
-		base = devm_ioremap(dev, res.start, resource_size(&res));
-		if (!base) {
+		/* Maps non-posted when the bus asks for it (nonposted-mmio on /soc). */
+		base = devm_ioremap_resource(dev, &res);
+		if (IS_ERR(base)) {
 			dev_warn(dev, "energy monitor reg %u ioremap failed\n", idx);
 			clpc->nr_energy_regs = 0;
 			of_node_put(en_np);
