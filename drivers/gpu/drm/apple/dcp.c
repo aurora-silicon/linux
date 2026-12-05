@@ -37,6 +37,7 @@
 #include <linux/of_platform.h>
 #include <linux/suspend.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/random.h>
 #include <linux/rwsem.h>
@@ -10819,6 +10820,60 @@ static void dcp_s2r_find_darts(struct apple_dcp *dcp)
 	}
 }
 
+/*
+ * A device in the external display island that may still touch its registers
+ * on its own: not bound yet (its probe and IOMMU link resume it), or not
+ * runtime-suspended (the DART saves its registers when it suspends).
+ */
+static bool dcp_island_dev_busy(struct device *dev)
+{
+	return !device_is_bound(dev) || !pm_runtime_status_suspended(dev);
+}
+
+/*
+ * The DP audio ADMAC and its DART sit in the external display island that the
+ * idle power-off below cuts with direct PMGR writes, in their own genpd
+ * domain. Cutting the island while either may still access its registers
+ * makes that access an SError. Find them through the DCP's graph link to its
+ * dpaudio node (dmas, iommus); a disabled node has no device and is skipped.
+ */
+static bool dcp_audio_dma_busy(struct apple_dcp *dcp)
+{
+	struct device_node *ep, *audio, *dma;
+	struct platform_device *pdev;
+	struct device *dart;
+	bool busy = false;
+
+	for_each_endpoint_of_node(dcp->dev->of_node, ep) {
+		audio = of_graph_get_remote_port_parent(ep);
+		if (!audio)
+			continue;
+		dma = of_device_is_compatible(audio, "apple,dpaudio") ?
+		      of_parse_phandle(audio, "dmas", 0) : NULL;
+		of_node_put(audio);
+		if (!dma)
+			continue;
+
+		pdev = of_find_device_by_node(dma);
+		if (pdev) {
+			busy |= dcp_island_dev_busy(&pdev->dev);
+			put_device(&pdev->dev);
+		}
+		dart = dcp_s2r_find_dart(dma);
+		of_node_put(dma);
+		if (dart) {
+			busy |= dcp_island_dev_busy(dart);
+			put_device(dart);
+		}
+		if (busy) {
+			of_node_put(ep);
+			break;
+		}
+	}
+
+	return busy;
+}
+
 static void dcp_s2r_dart_end(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp->s2r_dart_lock);
@@ -11196,12 +11251,13 @@ static void dcp_s2r_restart_failed_stop(struct apple_dcp *dcp);
 /*
  * Crashed firmware takes no stop sequence, and refusing would hold every later sleep off until
  * reboot. Its CPU stops cold, as for a failed start, and the wake starts it again, as macOS
- * recovers a crashed DCP. A system sleep only: DPMS off still refuses it.
+ * recovers a crashed DCP. A firmware-driven sleep only: DPMS off still refuses it, the DPMS
+ * off of a suspend-to-idle included.
  */
 static bool dcp_s2r_stops_crashed(struct apple_dcp *dcp)
 {
 	return READ_ONCE(dcp->crashed) && !IS_ERR_OR_NULL(dcp->rtk) &&
-	       pm_suspend_target_state != PM_SUSPEND_ON;
+	       pm_suspend_target_state != PM_SUSPEND_ON && pm_suspend_via_firmware();
 }
 
 static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
@@ -12812,6 +12868,18 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 	    !dcp_ext_idle_eligible(dcp))
 		return;
 
+	/*
+	 * Once bound and suspended, the audio DMA only starts again through
+	 * dcp_audio_dma_get(), which waits for this lock and wakes the DCP, or
+	 * on a connected link, which the checks below exclude.
+	 */
+	if (dcp_audio_dma_busy(dcp)) {
+		mod_delayed_work(system_dfl_wq, &dcp->ext_idle_wq,
+				 msecs_to_jiffies(DCP_EXT_IDLE_OFF_DELAY_MS));
+		dev_dbg(dcp->dev, "dcpext idle: audio DMA not suspended yet, deferring\n");
+		return;
+	}
+
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		if (!dcp->typec_work_enabled ||
 		    dcp->ext_idle_paused ||
@@ -13129,13 +13197,22 @@ static bool dcp_t6041_dpms_capable(struct apple_dcp *dcp)
 /*
  * DPMS on an internal panel with hw.s2r or T6041 host-stop as macOS does a
  * display sleep: the backlight to 0, then the firmware stopped and the display
- * domains off, and the reverse on wake. Not during a system sleep: that path
- * stops the firmware itself.
+ * domains off, and the reverse on wake. Not during a firmware-driven system
+ * sleep: that path stops the firmware itself.
+ *
+ * A suspend-to-idle has no such path. Its CRTC goes off from the DRM device's
+ * suspend, which comes here as a DPMS off: without the power-off the hw.s2r
+ * firmware would run through the whole sleep unless the compositor had blanked
+ * the display first. The flag is only current while a sleep is under way. The
+ * T6041 host-stop keeps refusing during any system sleep.
  */
 static bool dcp_dpms_power_cycles(struct apple_dcp *dcp)
 {
-	return (dcp_s2r_capable(dcp) || dcp_t6041_dpms_capable(dcp)) &&
-	       pm_suspend_target_state == PM_SUSPEND_ON;
+	if (pm_suspend_target_state == PM_SUSPEND_ON)
+		return dcp_s2r_capable(dcp) || dcp_t6041_dpms_capable(dcp);
+
+	return dcp_s2r_capable(dcp) && !dcp_t6041_dpms_capable(dcp) &&
+	       !pm_suspend_via_firmware();
 }
 
 static void __dcp_dpms_power_off(struct apple_dcp *dcp)
@@ -15210,7 +15287,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
 	/* Firmware 27.2's sleep: only with the DT's sleep arguments and display power words */
 	.v27_early_stop = true,
 	.s2r_layout = &dcp_s2r_t6030,
-	/* Firmware 27: the boot timing only, as on T6050 and T6031, see dcp_mode_settable(). */
+	/* Firmware 27: the boot timing only, as on T6050, see dcp_mode_settable(). */
 	.only_120hz_modes = true,
 	/* Firmware 27.2 panel path decodes ST 2084 with sRGB*100 saturation (#4171). */
 	.no_fw27_panel_pq = true,
@@ -15231,7 +15308,6 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031 = {
 	.iboot_handoff = "apple,t6031-handoff",
 	.num_dptx_ports = 1,
 	.afk_name_fallback = true,
-	.only_120hz_modes = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {

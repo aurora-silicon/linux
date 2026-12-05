@@ -285,9 +285,5 @@ module! {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
         },
-        g16_stream_gate: u32 {
-            default: 1,
-            description: "G16: validate CDM/VDM stream records",
-        },
     },
 }

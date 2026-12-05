@@ -808,10 +808,10 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (smc->saved_enabled)
 		smc->dark_wake_mask = apple_smc_dt_dark_wakes(smc);
 	/*
-	 * J813's late notice needs the bounded, IRQ-independent transport too, as does T8103's:
-	 * its SMC hears last, after SEP and the other coprocessors stopped.
+	 * A late notice (apple,sleep-late-notice) needs the bounded, IRQ-independent transport
+	 * too, as does T8103's: the SMC hears last, after SEP and the other coprocessors stopped.
 	 */
-	if (of_machine_is_compatible("apple,j813") ||
+	if (of_property_read_bool(dev->of_node, "apple,sleep-late-notice") ||
 	    of_device_is_compatible(dev->of_node, "apple,t8103-smc") ||
 	    of_device_is_compatible(dev->of_node, "apple,t8112-smc"))
 		smc->saved_enabled = true;
