@@ -233,6 +233,12 @@ struct apple_soc_cpufreq_info {
 	bool needs_thermal_policy;
 	bool needs_thermal_owner;
 	bool needs_firmware_thermal_control;
+	/*
+	 * Map the fast die-temperature limit on the frequency axis even when
+	 * the OPPs carry power, so an energy model added for the scheduler
+	 * does not move the limits that were qualified on frequency.
+	 */
+	bool fast_die_freq_axis;
 	u32 transition_timeout_us;
 	/* Highest P-state allowed without a thermal policy; 0 if not capped. */
 	u32 max_unmanaged_pstate;
@@ -427,6 +433,7 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 static const struct apple_soc_cpufreq_info soc_t6050_info = {
 	.verify_transition = true,
 	.needs_firmware_thermal_control = true,
+	.fast_die_freq_axis = true,
 	.transition_timeout_us = 2000,
 	.max_pstate = 31,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
@@ -896,7 +903,15 @@ static unsigned int apple_soc_cpufreq_clamp_pstate(struct apple_cpu_priv *priv,
 	return min(pstate, priv->cap_pstate);
 }
 
+static bool apple_soc_cpufreq_park_allowed(struct apple_cpu_priv *priv)
+{
+	return apple_soc_cpufreq_clamp_pstate(priv, priv->park_pstate) ==
+	       priv->park_pstate;
+}
+
 static int apple_soc_cpufreq_unpark(struct apple_cpu_priv *priv, bool last);
+static void apple_soc_cpufreq_try_park_idle(struct apple_cpu_priv *priv,
+					    bool from_verify);
 
 static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
 {
@@ -956,6 +971,8 @@ static enum hrtimer_restart apple_soc_cpufreq_verify(struct hrtimer *timer)
 		}
 	} else if (FIELD_GET(APPLE_DVFS_CMD_PS1, reg) != priv->expected_pstate) {
 		apple_soc_cpufreq_fail(priv, reg);
+	} else {
+		apple_soc_cpufreq_try_park_idle(priv, true);
 	}
 out:
 	if (priv->failure_unreported) {
@@ -1100,8 +1117,20 @@ static int apple_soc_cpufreq_lazy_reconcile(struct apple_cpu_priv *priv,
 	requested = priv->pending_pstate >= 0 ? priv->pending_pstate :
 						priv->expected_pstate;
 	pstate = apple_soc_cpufreq_clamp_pstate(priv, target);
-	if (pstate == requested)
+	if (priv->parked && !apple_soc_cpufreq_park_allowed(priv)) {
+		if (pstate != requested)
+			priv->pending_pstate = pstate;
+		if (apple_soc_cpufreq_unpark(priv, false))
+			return -1;
+		if (priv->parked && pstate != requested)
+			apple_soc_cpufreq_publish_cur(priv, pstate, false);
+		return pstate;
+	}
+	if (pstate == requested) {
+		if (!priv->parked && apple_soc_cpufreq_park_allowed(priv))
+			apple_soc_cpufreq_try_park_idle(priv, false);
 		return -1;
+	}
 	if (priv->parked) {
 		/* Pending until the restore writes it, see "Idle parking". */
 		priv->pending_pstate = pstate;
@@ -1284,17 +1313,21 @@ static void apple_soc_cpufreq_park_flush(struct apple_cpu_priv *priv)
  * Parks the cluster if it can, for the last CPU in, whose count made
  * priv->park_idle @idle. Called with priv->lock held.
  */
-static void apple_soc_cpufreq_park(struct apple_cpu_priv *priv, u64 idle)
+static void apple_soc_cpufreq_park_now(struct apple_cpu_priv *priv, u64 idle,
+				       bool from_verify)
 {
 	ktime_t next = KTIME_MAX;
 	unsigned int cpu;
 	u64 reg;
 
 	if (priv->parked || priv->park_failed || priv->transition_failed ||
-	    priv->waited || !READ_ONCE(priv->policy->fast_switch_enabled) ||
+	    priv->waited || !priv->policy ||
+	    !READ_ONCE(priv->policy->fast_switch_enabled) ||
 	    priv->pending_pstate >= 0 ||
 	    priv->expected_pstate == priv->park_pstate ||
-	    hrtimer_active(&priv->verify_timer))
+	    !apple_soc_cpufreq_park_allowed(priv) ||
+	    (from_verify ? hrtimer_is_queued(&priv->verify_timer) :
+			   hrtimer_active(&priv->verify_timer)))
 		return;
 
 	/*
@@ -1325,6 +1358,23 @@ static void apple_soc_cpufreq_park(struct apple_cpu_priv *priv, u64 idle)
 	apple_soc_cpufreq_park_flush(priv);
 	priv->park_time = ktime_get();
 	priv->parks++;
+}
+
+static void apple_soc_cpufreq_park(struct apple_cpu_priv *priv, u64 idle)
+{
+	apple_soc_cpufreq_park_now(priv, idle, false);
+}
+
+static void apple_soc_cpufreq_try_park_idle(struct apple_cpu_priv *priv,
+					    bool from_verify)
+{
+	u64 idle;
+
+	if (!priv->park_nr_cpus)
+		return;
+	idle = atomic64_read_acquire(&priv->park_idle);
+	if ((idle & APPLE_PARK_IDLE_CPUS) == priv->park_nr_cpus)
+		apple_soc_cpufreq_park_now(priv, idle, from_verify);
 }
 
 /*
@@ -2085,7 +2135,7 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 			have_power = false;
 	}
 	/* Without an energy model, frequency stands in for power. */
-	if (!have_power)
+	if (!have_power || priv->info->fast_die_freq_axis)
 		for (i = 0; i < n; i++)
 			fd->power[i] = policy->freq_table[i].frequency;
 
