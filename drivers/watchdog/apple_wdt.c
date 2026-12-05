@@ -283,7 +283,11 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	if (apple_sleep_wdt_active(wdd->parent))
 		return 0;
 
-	if (wdt->hib_backstop && apple_wdt_use_smc_deadline(wdt))
+	/*
+	 * A hibernation backstop is never fed: the watchdog core's worker pings a
+	 * hardware-running device on its own, which would keep a hung restore alive.
+	 */
+	if (wdt->hib_backstop)
 		return 0;
 
 	if (apple_wdt_use_smc_deadline(wdt)) {
@@ -808,6 +812,17 @@ static int apple_wdt_restore(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
+	/*
+	 * WD2 backstop (no SMC deadline): keep it ticking through the rest of the
+	 * device restore and the PM_POST_HIBERNATION notifiers. The hibernation
+	 * core disarms it on exit, so a hang in a later .restore still resets.
+	 */
+	if (!apple_wdt_use_smc_deadline(wdt) && wdt->hib_backstop &&
+	    apple_wdt_hw_armed(wdt)) {
+		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+		dev_info(dev, "hibernation restore: WD2 backstop kept armed until hibernation exit\n");
+		return 0;
+	}
 	if (!(apple_wdt_use_smc_deadline(wdt) && wdt->hib_backstop))
 		return apple_wdt_resume(dev);
 
