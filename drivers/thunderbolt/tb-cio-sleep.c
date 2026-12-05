@@ -204,9 +204,39 @@ static int tb_cio_wait_links(struct tb *tb)
 }
 
 /*
+ * Mark the routers behind @sw that stopped answering since the router resume,
+ * as it marks those that did not come back. Return whether there are any.
+ */
+static bool tb_cio_retire_gone(struct tb_switch *sw)
+{
+	struct tb_port *port;
+	bool gone = false;
+	u32 id;
+
+	tb_switch_for_each_port(sw, port) {
+		struct tb_switch *peer;
+
+		if (!tb_port_has_remote(port))
+			continue;
+		peer = port->remote->sw;
+		if (peer->is_unplugged)
+			continue;
+		if (!tb_sw_read(peer, &id, TB_CFG_SWITCH, 0, 1)) {
+			gone |= tb_cio_retire_gone(peer);
+			continue;
+		}
+		tb_port_warn(port, "lost during the CIO wake, disconnecting\n");
+		tb_sw_set_unplugged(peer);
+		gone = true;
+	}
+	return gone;
+}
+
+/*
  * Only the host side has to come back. Routers that left or lost power during
  * the sleep are marked unplugged by the router resume, and their tunnels are
- * skipped here and retired at complete, as after a hot unplug.
+ * skipped here and retired at complete, as after a hot unplug. One that leaves
+ * between that resume and the end of the replay is no different.
  */
 static void tb_cio_test_usb3_back(struct tb *tb, struct tb_tunnel *tunnel, bool restarted);
 
@@ -217,6 +247,7 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 	const char *step;
 	bool restarted;
 	u64 uid = 0;
+	u32 id;
 	int ret;
 
 	lockdep_assert_held(&tb->lock);
@@ -277,6 +308,7 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		goto fail;
 	tb_restore_children(tb->root_switch);
 	step = "tunnel replay";
+replay:
 	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
 		if (tb_tunnel_is_invalid(tunnel)) {
 			tb_tunnel_info(tunnel, "lost during CIO sleep\n");
@@ -288,8 +320,15 @@ static int tb_cio_wake_locked(struct tb *tb, bool *host_pci_lost)
 		/* After a refused sleep the hops left enabled are found, not written. */
 		tunnel->sleep_lost = restarted;
 		ret = tb_tunnel_wake(tunnel);
-		if (ret)
-			goto fail;
+		if (ret) {
+			/* Only a wake can lose a router, and only behind a host that answers. */
+			if (!host_pci_lost ||
+			    tb_sw_read(tb->root_switch, &id, TB_CFG_SWITCH, 0, 1) ||
+			    !tb_cio_retire_gone(tb->root_switch))
+				goto fail;
+			tb_warn(tb, "CIO wake: a router left during the tunnel replay (%d)\n", ret);
+			goto replay;
+		}
 		tb_cio_test_usb3_back(tb, tunnel, restarted);	/* TEST */
 	}
 	tb_switch_enter_redrive(tb->root_switch);

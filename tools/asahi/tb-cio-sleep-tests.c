@@ -29,6 +29,7 @@ static bool of_machine_is_compatible(const char *compat)
 #define TB_PATH_MAX_HOPS 16
 #define TB_CFG_HOPS 1
 #define TB_CFG_PORT 2
+#define TB_CFG_SWITCH 3
 #define ADP_CS_4 4
 #define ADP_USB3_CS_0 0
 #define ADP_USB3_CS_0_PE BIT(31)
@@ -52,6 +53,8 @@ static inline void tb_warn(void *tb, const char *fmt, ...)
 #define tb_tunnel_info(t, ...) ((void)(t))
 struct tb_port;
 static bool dock_lost;
+/* Gone since the router resume: the dock, and the host router itself. */
+static bool dock_gone, host_gone;
 static int link_waits, enumerated;
 static int tb_wait_for_port(struct tb_port *p, bool w)
 {
@@ -397,6 +400,20 @@ static int tb_switch_resume(struct tb_switch *s, bool runtime)
 	child.is_unplugged = dock_lost;
 	return 0;
 }
+
+static int tb_sw_read(struct tb_switch *s, void *value, int space, int off, int count)
+{
+	assert(physical && ctl && tb.lock && !s->is_unplugged);
+	assert(space == TB_CFG_SWITCH && !off && count == 1);
+	*(u32 *)value = 0;
+	return (s == &root ? host_gone : dock_gone) ? -EIO : 0;
+}
+
+static void tb_sw_set_unplugged(struct tb_switch *s)
+{
+	assert(tb.lock && s == &child && !s->is_unplugged);
+	s->is_unplugged = true;
+}
 static void tb_restore_children(struct tb_switch *s)
 {
 	assert(physical && ctl);
@@ -489,6 +506,7 @@ static struct tb_port xports[2];
 static int xd_unconfigured;
 #define tb_port_dbg(p, ...) ((void)(p))
 #define tb_port_info(p, ...) ((void)(p))
+#define tb_port_warn(p, ...) ((void)(p))
 static bool tb_is_upstream_port(struct tb_port *p)
 {
 	return p == &link[1];
@@ -675,6 +693,8 @@ static void setup(void)
 	nth = 1;
 	physical = ctl = clients_awake = true;
 	uid_wrong = dock_lost = false;
+	dock_gone = false;
+	host_gone = false;
 	link_waits = router_wakes = enumerated = 0;
 }
 static void inject(int point, int count)
@@ -816,6 +836,42 @@ int main(void)
 			assert(tunnels[i].sleep_changed && !adapters);
 		complete();
 		assert(cm.resume_cleanup_pending);
+		cases++;
+	}
+	/*
+	 * A dock that leaves during the replay, before its first tunnel or after it, is an
+	 * unplug as well. A replay that fails with the dock or the host router in any other
+	 * state, or in the suspend's unwind, fails the wake.
+	 */
+	for (int n = 0; n < 6; n++) {
+		bool pci_lost = false;
+
+		setup();
+		assert(!tb_cio_sleep_prepare(&tb));
+		clients_awake = false;
+		assert(!tb_cio_sleep(&tb));
+		poweroff();
+		physical = true;
+		dock_gone = n != 2;
+		host_gone = n == 3;
+		tunnels[0].pci = n != 5;
+		/* Point 4, adapter and hop writes: the first tunnel, then the second one. */
+		inject(4, n == 1 ? 6 : 1);
+		if (n >= 2 && n <= 4) {
+			assert(tb_cio_wake(&tb, n == 4 ? NULL : &pci_lost) == -EIO);
+			assert(cm.cio_changed && !child.is_unplugged && !pci_lost);
+			dock_gone = false;
+			host_gone = false;
+			assert(!tb_cio_wake(&tb, &pci_lost) && !pci_lost);
+			check_restored();
+		} else {
+			assert(!tb_cio_wake(&tb, &pci_lost));
+			assert(pci_lost == (n != 5) && child.is_unplugged && resumes == 1);
+			assert(!cm.cio_changed && !cm.cio_ctl_stopped && !cm.cio_router.valid);
+			assert(tunnels[0].sleep_changed == (n != 1) && tunnels[1].sleep_changed);
+			assert(adapters == (n == 1));
+		}
+		complete();
 		cases++;
 	}
 	/* Before the sleep a lost router refuses it. */
