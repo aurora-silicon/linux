@@ -170,6 +170,34 @@ bool pm_hibernate_is_loading(void)
 EXPORT_SYMBOL_GPL(pm_hibernate_is_loading);
 
 /**
+ * pm_hibernate_is_loading_own_image - Whether this kernel loads the image it wrote.
+ *
+ * True only inside a test_resume load: no boot comes between, the restored
+ * kernel is this one and its restore is in place (pm_hibernate_restored_cold()
+ * reads 0 there).  A driver whose freeze, while loading, hands its co-processor
+ * over to a cold restore (shuts it down, idles it) keeps it as a plain freeze
+ * leaves it here, so that the in-place restore finds what a thaw would.
+ */
+bool pm_hibernate_is_loading_own_image(void)
+{
+	return READ_ONCE(hibernate_loading) && READ_ONCE(hibernate_loading_own_image);
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_is_loading_own_image);
+
+/**
+ * pm_hibernate_restored_in_place - Restored from an image this same kernel loaded.
+ *
+ * test_resume: the machine did not boot, so every device and co-processor kept
+ * the state the loading kernel's quiesce left; .restore should do what .thaw
+ * does, not a cold-boot recovery.
+ */
+bool pm_hibernate_restored_in_place(void)
+{
+	return READ_ONCE(hibernate_restored) && READ_ONCE(hibernate_restored_cold) == 0;
+}
+EXPORT_SYMBOL_GPL(pm_hibernate_restored_in_place);
+
+/**
  * hibernate_set_loading - Record that an image is being loaded or no longer is.
  * @loading: New value of the flag read by pm_hibernate_is_loading().
  *
