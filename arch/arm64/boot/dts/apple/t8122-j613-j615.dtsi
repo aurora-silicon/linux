@@ -494,7 +494,6 @@
 };
 
 &mcc {
-	apple,boot-dma-devices = <&pmp>;
 	status = "okay";
 };
 

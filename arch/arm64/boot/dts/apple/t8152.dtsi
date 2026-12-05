@@ -33,6 +33,59 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 
+		/*
+		 * Three clusters: E (6 cores), P (2) and M (4); P and M share a
+		 * performance domain. capacity-dmips-mhz is single-thread work
+		 * per MHz relative to a P core, from integer, compression and
+		 * sort loops at each cluster's top P-state.
+		 */
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+				core1 {
+					cpu = <&cpu1>;
+				};
+				core2 {
+					cpu = <&cpu2>;
+				};
+				core3 {
+					cpu = <&cpu3>;
+				};
+				core4 {
+					cpu = <&cpu4>;
+				};
+				core5 {
+					cpu = <&cpu5>;
+				};
+			};
+
+			cluster1 {
+				core0 {
+					cpu = <&cpu6>;
+				};
+				core1 {
+					cpu = <&cpu7>;
+				};
+			};
+
+			cluster2 {
+				core0 {
+					cpu = <&cpu8>;
+				};
+				core1 {
+					cpu = <&cpu9>;
+				};
+				core2 {
+					cpu = <&cpu10>;
+				};
+				core3 {
+					cpu = <&cpu11>;
+				};
+			};
+		};
+
 		cpu0: cpu@0 {
 			status = "disabled";
 			compatible = "apple,t8152-e";
@@ -41,7 +94,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
 			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -52,7 +107,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
 			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu2: cpu@2 {
@@ -63,7 +120,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
 			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu3: cpu@3 {
@@ -74,7 +133,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
 			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu4: cpu@4 {
@@ -85,7 +146,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
 			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu5: cpu@5 {
@@ -96,7 +159,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_e_opp>;
+			capacity-dmips-mhz = <800>;
 			performance-domains = <&m6_e_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu6: cpu@10100 {
@@ -107,7 +172,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <1024>;
 			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu7: cpu@10101 {
@@ -118,7 +185,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <1024>;
 			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu8: cpu@40102 {
@@ -129,7 +198,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <819>;
 			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu9: cpu@40103 {
@@ -140,7 +211,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <819>;
 			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu10: cpu@40104 {
@@ -151,7 +224,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <819>;
 			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 
 		cpu11: cpu@40105 {
@@ -162,7 +237,9 @@
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			operating-points-v2 = <&m6_pm_opp>;
+			capacity-dmips-mhz = <819>;
 			performance-domains = <&m6_pm_cpufreq>;
+			#cooling-cells = <2>;
 		};
 	};
 
@@ -212,6 +289,7 @@
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <24000000>;
+		clock-output-names = "clkref";
 	};
 
 	soc {
@@ -231,15 +309,15 @@
 			reg-names = "core", "event";
 		};
 
-	uart0: serial@331200000 {
-		status = "disabled";
-		compatible = "apple,s5l-uart";
-		reg = <0x3 0x31200000 0 0x4000>;
-		reg-io-width = <4>;
-		interrupts = <AIC_IRQ 1397 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkref>, <&clkref>;
-		clock-names = "uart", "clk_uart_baud0";
-	};
+		uart0: serial@331200000 {
+			status = "disabled";
+			compatible = "apple,s5l-uart";
+			reg = <0x3 0x31200000 0 0x4000>;
+			reg-io-width = <4>;
+			interrupts = <AIC_IRQ 1397 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+		};
 
 		dockchannel: serial@30812c000 {
 			status = "disabled";
