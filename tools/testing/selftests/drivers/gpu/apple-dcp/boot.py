@@ -643,6 +643,7 @@ int main(void)
         reset_t6041_26b123(ext);
         node.compatible = ext ? "apple,t8132-dcpext" : "apple,t8132-dcp";
         node.uuid = "other";
+        node.fw[0] = 26; node.fw[1] = 6; node.fw[2] = 2;
         if (ext) {
             node.has_dcpext_ready = true;
             node.dcpext_ready = 1;
@@ -651,6 +652,10 @@ int main(void)
             node.dcp_ready = 1;
         }
         assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_M4);
+        /* Clockless 26.5.1 with ready=1 must still be refused. */
+        node.fw[1] = 5; node.fw[2] = 1;
+        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+        node.fw[1] = 6; node.fw[2] = 2;
         if (ext)
             node.dcpext_ready = 0;
         else
@@ -690,7 +695,8 @@ int main(void)
     /*
      * The internal DCP handed over with the T8132 27.2 image and its
      * firmware-27 clocks runs the 27.2 table even when ready=1 is also
-     * published; without clocks it selects M4 iff ready=1 (or 26.6.2).
+     * published; without clocks a 27.2 node is refused even if ready=1,
+     * while 26.6.2 selects M4 iff ready=1 (or absent).
      */
     reset_t6041_26b123(false);
     node.compatible = "apple,t8132-dcp";
@@ -710,7 +716,7 @@ int main(void)
         }
         node.clock_ids = false;
         assert(!apple_t8132_dcp_v27_2(&node));
-        assert(dcp_check_firmware_version(&dev) == (m4 ? DCP_FIRMWARE_M4 : DCP_FIRMWARE_UNKNOWN));
+        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
         node.clock_ids = true;
     }
     /* Not on a dcpext, nor with the T6041 image, a missing UUID or another release. */

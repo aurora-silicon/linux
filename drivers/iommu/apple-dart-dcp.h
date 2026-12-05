@@ -1078,8 +1078,8 @@ static const struct attribute_group apple_dart_frontend_group = {
 
 /*
  * Per-DCP retained-layout admission: internal or external M4 handoff,
- * keyed on the DCP node's own readiness marker (with 26.6.2 fallback
- * for older boot loaders on the internal DCP).
+ * requiring the qualified 26.6.2 firmware alongside the DCP node's readiness
+ * marker (or absent marker for older boot loaders on the internal DCP).
  */
 static bool apple_dart_dcp_firmware(const struct device_node *np)
 {

@@ -1041,13 +1041,17 @@ int main(void)
 	check_refs_zero();
 
 	/*
-	 * 18. Per-DCP M4 internal handoff with pre-enabled 27.2 Type-C dcpext:
-	 * pre-enabled Type-C dcpext enables its disabled piodma and routes and
-	 * appends its display DART; disabled fixed dcpext0 is skipped and
-	 * display stays on.
+	 * 18. Per-DCP M4 internal handoff (26.6.2 + ready=1) with pre-enabled
+	 * 27.2 Type-C dcpext: pre-enabled Type-C dcpext enables its disabled
+	 * piodma and routes and appends its display DART; disabled fixed
+	 * dcpext0 is skipped and display stays on.
 	 */
 	init_fixture(&f);
 	f.main_dcp.available = true;
+	f.main_dcp.fw_ver[0] = 26;
+	f.main_dcp.fw_ver[1] = 6;
+	f.main_dcp.fw_ver[2] = 2;
+	f.main_dcp.fw_ver_cells = 3;
 	f.main_dcp.has_dcp_ready = true;
 	f.main_dcp.dcp_ready = 1;
 	f.disp0_dart.available = true;
@@ -1063,6 +1067,28 @@ int main(void)
 	assert(f.display.iommu_count == 2);
 	assert(f.display.iommus[0] == &f.disp0_dart && f.display.iommu_args[0] == 0);
 	assert(f.display.iommus[1] == &f.tc_disp_dart && f.display.iommu_args[1] == 0);
+	assert(err_count == 0);
+	check_refs_zero();
+
+	/*
+	 * 18b. Clockless 26.5.1 with ready=1 does not qualify for the borrowed
+	 * 26.6.2 M4 layout: apple_t8132_dcp_m4_ready() refuses it and
+	 * gate_t8132_run() does not treat it as an M4 legacy internal handoff.
+	 */
+	init_fixture(&f);
+	clear_fw(&f.dcpext0);
+	f.main_dcp.available = true;
+	f.main_dcp.fw_ver[0] = 26;
+	f.main_dcp.fw_ver[1] = 5;
+	f.main_dcp.fw_ver[2] = 1;
+	f.main_dcp.fw_ver_cells = 3;
+	f.main_dcp.has_dcp_ready = true;
+	f.main_dcp.dcp_ready = 1;
+	f.disp0_dart.available = true;
+	assert(!apple_t8132_dcp_m4_ready(&f.main_dcp));
+	gate_t8132_run();
+	expect_fixed_chain(&f, false);
+	assert(!f.display.available && f.disp0_dart.available);
 	assert(err_count == 0);
 	check_refs_zero();
 

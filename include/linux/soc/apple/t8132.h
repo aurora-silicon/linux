@@ -73,34 +73,38 @@ static inline bool apple_t8132_dcp_fw_26_6_2(const struct device_node *np)
  * retained backend (iomfb_m4.c), keyed on @np's own handoff properties rather
  * than a board or global /chosen check:
  * - firmware-27 clocks (apple,clock-ids) select the firmware-27 backend;
- * - if the boot loader published apple,t8132-dcp-firmware-ready, require 1;
- * - if the marker is absent (older loader), fall back to 26.6.2 on @np.
+ * - the borrowed layout requires the qualified 26.6.2 firmware version on @np;
+ * - if the boot loader published apple,t8132-dcp-firmware-ready, require 1
+ *   (an explicit 0 refuses adoption even on 26.6.2);
+ * - if the marker is absent (older loader), 26.6.2 on @np suffices.
  */
 static inline bool apple_t8132_dcp_m4_ready(const struct device_node *np)
 {
 	u32 ready = 0;
 
 	if (!np || !of_device_is_compatible(np, "apple,t8132-dcp") ||
-	    of_property_present(np, "apple,clock-ids"))
+	    of_property_present(np, "apple,clock-ids") ||
+	    !apple_t8132_dcp_fw_26_6_2(np))
 		return false;
 	if (of_property_present(np, "apple,t8132-dcp-firmware-ready"))
 		return !of_property_read_u32(np, "apple,t8132-dcp-firmware-ready",
 					     &ready) &&
 		       ready == 1;
-	return apple_t8132_dcp_fw_26_6_2(np);
+	return true;
 }
 
 /*
  * Whether @np is an external T8132 display processor handed over for the M4
- * retained backend: no firmware-27 clocks, and apple,t8132-dcpext-firmware-ready
- * set to 1 on @np.
+ * retained backend: no firmware-27 clocks, qualified 26.6.2 firmware on @np,
+ * and apple,t8132-dcpext-firmware-ready set to 1 on @np.
  */
 static inline bool apple_t8132_dcpext_m4_ready(const struct device_node *np)
 {
 	u32 ready = 0;
 
 	if (!np || !of_device_is_compatible(np, "apple,t8132-dcpext") ||
-	    of_property_present(np, "apple,clock-ids"))
+	    of_property_present(np, "apple,clock-ids") ||
+	    !apple_t8132_dcp_fw_26_6_2(np))
 		return false;
 	return !of_property_read_u32(np, "apple,t8132-dcpext-firmware-ready",
 				     &ready) &&

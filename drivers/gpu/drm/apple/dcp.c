@@ -7228,9 +7228,9 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 
 	/*
 	 * The M4 backend (iomfb_m4.c) adopts a T8132 processor only when that
-	 * processor's own DT node carries an M4 retained handoff
-	 * (apple,t8132-dcp-firmware-ready=1 or 26.6.2 fallback for internal;
-	 * apple,t8132-dcpext-firmware-ready=1 for external, without
+	 * processor's own DT node carries a qualified 26.6.2 M4 retained
+	 * handoff (apple,t8132-dcp-firmware-ready=1 or absent marker for
+	 * internal; apple,t8132-dcpext-firmware-ready=1 for external, without
 	 * firmware-27 clocks). Leave an un-handed-over processor alone before
 	 * probe claims its IOMMU domain.
 	 */

@@ -1795,6 +1795,7 @@ static void apple_dart_test_t8132_dcp_handoff(struct kunit *test)
 	static const char ext_compat[] = "apple,t8132-dcpext";
 	static const char status_ok[] = "okay";
 	static const char status_dis[] = "disabled";
+	__be32 fw_26_5_1[] = { cpu_to_be32(26), cpu_to_be32(5), cpu_to_be32(1) };
 	__be32 fw_26_6_2[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
 	__be32 fw_27_2[] = { cpu_to_be32(27), cpu_to_be32(2), 0 };
 	__be32 ready_1 = cpu_to_be32(1);
@@ -1850,6 +1851,27 @@ static void apple_dart_test_t8132_dcp_handoff(struct kunit *test)
 			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_INT_FW, &np),
 			APPLE_DART_T8132_DCP_MODE_REFUSED);
 	KUNIT_EXPECT_FALSE(test, apple_dart_dcp_firmware(&np));
+
+	/*
+	 * Internal DCP: clockless non-26.6.2 firmware (e.g. 26.5.1 or 27.2)
+	 * with ready=1 must still be refused so it never enters the borrowed
+	 * 26.6.2 DART path that iomfb_m4_init() rejects.
+	 */
+	prop_ready.value = &ready_1;
+	prop_fw.value = fw_26_5_1;
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_INT_FW, &np),
+			APPLE_DART_T8132_DCP_MODE_REFUSED);
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_INT_DISP, &np),
+			APPLE_DART_T8132_DCP_MODE_REFUSED);
+	KUNIT_EXPECT_FALSE(test, apple_dart_dcp_firmware(&np));
+	prop_fw.value = fw_27_2;
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_INT_FW, &np),
+			APPLE_DART_T8132_DCP_MODE_REFUSED);
+	KUNIT_EXPECT_FALSE(test, apple_dart_dcp_firmware(&np));
+	prop_fw.value = fw_26_6_2;
 
 	/* Internal DCP: absent marker falls back to 26.6.2 (older loader). */
 	prop_fw.next = NULL;
@@ -1927,6 +1949,17 @@ static void apple_dart_test_t8132_dcp_handoff(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, apple_dart_t8132_ext_instance(&np));
 	prop_idx.value = &idx_3;
 	KUNIT_EXPECT_NULL(test, apple_dart_t8132_ext_instance(&np));
+
+	/* External DCP: clockless 26.5.1 with ready=1 is refused. */
+	prop_fw.value = fw_26_5_1;
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_EXT_FW, &np),
+			APPLE_DART_T8132_DCP_MODE_REFUSED);
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_classify_t8132_dcp(APPLE_DART_T8132_DCP_EXT_DISP, &np),
+			APPLE_DART_T8132_DCP_MODE_REFUSED);
+	KUNIT_EXPECT_FALSE(test, apple_dart_dcp_firmware(&np));
+	prop_fw.value = fw_26_6_2;
 
 	/* External DCP: missing or zero marker is refused even on 26.6.2. */
 	prop_ready.value = &ready_0;

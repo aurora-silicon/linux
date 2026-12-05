@@ -6337,9 +6337,9 @@ apple_dart_find_t8132_dcp(const struct device_node *dart_np,
  * owning DCP node (@owner):
  * - firmware-27 clocks (apple,clock-ids, with no explicit ready=0 refusal):
  *   locked roots kept via fw_mirror (ordinary IOMMU domains);
- * - M4 retained handoff (apple,t8132-dcp-firmware-ready=1 or 26.6.2 fallback
- *   for internal; apple,t8132-dcpext-firmware-ready=1 for external):
- *   borrowed live display tables (preserve_display);
+ * - M4 retained handoff (26.6.2 firmware with apple,t8132-dcp-firmware-ready=1
+ *   or absent marker for internal; 26.6.2 with apple,t8132-dcpext-firmware-ready=1
+ *   for external): borrowed live display tables (preserve_display);
  * - anything else (disabled DCP, missing/refused handoff): leave untouched.
  */
 static enum apple_dart_t8132_dcp_mode

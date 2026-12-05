@@ -298,6 +298,7 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 {
 	static const char t8132[] = "apple,t8132-dcp";
 	static const char t8132_ext[] = "apple,t8132-dcpext";
+	__be32 fw_26_5[] = { cpu_to_be32(26), cpu_to_be32(5), cpu_to_be32(1) };
 	__be32 fw_26_6[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
 	__be32 fw_27_2[] = { cpu_to_be32(27), cpu_to_be32(2), 0 };
 	__be32 ready_1 = cpu_to_be32(1);
@@ -385,6 +386,14 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 	fx->ready.value = &ready_0;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_UNKNOWN);
+	/* Internal M4: clockless 26.5.1 with ready=1 is refused. */
+	fx->ready.value = &ready_1;
+	fx->fw_ver.value = fw_26_5;
+	fx->fw_compat.value = fw_26_5;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	fx->fw_ver.value = fw_26_6;
+	fx->fw_compat.value = fw_26_6;
 	/* Internal M4: absent marker falls back to 26.6.2. */
 	fx->uuid.next = NULL;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
@@ -398,6 +407,13 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 	fx->uuid.next = &fx->ready;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_M4);
+	/* External DCP: clockless 26.5.1 with ready=1 is refused. */
+	fx->fw_ver.value = fw_26_5;
+	fx->fw_compat.value = fw_26_5;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	fx->fw_ver.value = fw_26_6;
+	fx->fw_compat.value = fw_26_6;
 	/* External DCP: absent marker is refused even on 26.6.2. */
 	fx->uuid.next = NULL;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
