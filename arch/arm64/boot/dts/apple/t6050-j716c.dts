@@ -59,6 +59,8 @@
 	};
 };
 
+#include "t6050-kbd-backlight.dtsi"
+
 /*
  * The shared T6050 inventory sits in die 0's soc node on this board (the unit-less /soc
  * is not created here), so die 0's bus also needs the die's second MMIO window, which
@@ -320,6 +322,7 @@
 
 #include "t6050-j716c-display.dtsi"
 #include "t6050-j716c-left-usb4.dtsi"
+#include "t6050-magsafe.dtsi"
 
 #include "t6050-j716c-sleep.dtsi"
 #include "t6050-j716c-sleep-full.dtsi"
