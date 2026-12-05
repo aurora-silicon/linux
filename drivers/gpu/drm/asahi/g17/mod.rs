@@ -444,6 +444,15 @@ impl RoleState {
         unsafe { kernel::bindings::complete_all(self.ack.get()) };
     }
 
+    /// Before the firmware boots again on a restored image: no acknowledgment and no crash of
+    /// the firmware that ran before are left to answer the new boot's InitData.
+    fn rearm_for_cold_boot(&self) {
+        self.crashed.store(false, Ordering::Release);
+        // SAFETY: ack is initialized and pinned; its mailbox is off, so no callback signals it,
+        // and nothing waits on it before the next InitData.
+        unsafe { kernel::bindings::init_completion(self.ack.get()) };
+    }
+
     fn wait_for_ack(&self) -> Result {
         // SAFETY: ack is initialized and remains pinned while this reference exists.
         let completed = unsafe {

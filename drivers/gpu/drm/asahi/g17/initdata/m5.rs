@@ -37,6 +37,23 @@ const FW_LOG_SIZE: usize = 0x8000;
 /// as the bare-metal J775D boot has always run.
 const BOOT_LINK: u64 = 0x10_0008_0000;
 
+/// What the M5 graph's contents are encoded from, kept so a cold boot after a hibernation can
+/// encode them again into the same objects ([`InitData::reencode_m5_for_cold_boot`]).
+#[derive(Clone, Copy)]
+pub(in crate::g17) struct M5Encode {
+    board: &'static m::Board,
+    layout: &'static m::M5Layout,
+    common26: bool,
+    aon_va: u64,
+    aon: usize,
+    region_a: usize,
+    fwctl: usize,
+    kick_shared: usize,
+    perf: m::M5PerfRows,
+    completions: [m::G17PKsmCompletionAliases; m::M5_25G76_COMPLETION_QUEUE_COUNT],
+    enabled_cores: u32,
+}
+
 impl InitData {
     /// The HW data's performance rows: the board's tables, with this part's voltages where the
     /// boot loader filled the GPU node's operating points from the ADT.
@@ -241,7 +258,7 @@ impl InitData {
         dev: &AsahiDrmDevice,
         uat: &mmu::Uat,
         id: &crate::regs::G17Id,
-        board: &m::Board,
+        board: &'static m::Board,
         variant: &crate::g17::fw::Variant,
     ) -> Result {
         use mmu::{PROT_FW_SHARED_RW as RW, PROT_FW_SHARED_RO as RO,
@@ -269,9 +286,10 @@ impl InitData {
         self.region_c = self.add(fixed(REGION_C, mmu::UAT_PGSZ, RO)?)?;
         self.roots = self.add(fixed(ROOTS, 0xc000, RO)?)?;
         let region_a = self.add(fixed(REGION_A, mmu::UAT_PGSZ, RO)?)?;
-        self.add(fixed(FWCTL, mmu::UAT_PGSZ, RW)?)?;
+        let fwctl = self.add(fixed(FWCTL, mmu::UAT_PGSZ, RW)?)?;
         self.qos = self.add(fixed(QOS, m::G17P_QOS_RESOURCE_SIZE, RW)?)?;
-        self.add(fixed(KICK_SHARED, m::M5_KICK_SHARED_SIZE, mmu::PROT_GPU_FW_SHARED_RW)?)?;
+        let kick_shared =
+            self.add(fixed(KICK_SHARED, m::M5_KICK_SHARED_SIZE, mmu::PROT_GPU_FW_SHARED_RW)?)?;
         // The J813's log buffers, which the firmware is told about once it runs (see
         // `publish_log_buffer`); it reads and writes them through its own kernel window.
         if common26 {
@@ -316,20 +334,6 @@ impl InitData {
             *self.completion_rings.get_mut(index).ok_or(EINVAL)? = Some(object);
             self.alias(object, uat.kernel_lower_vm(), pair.low, GPU)?;
         }
-        m::encode_common26_aon_ptd(board, &mut self.object_mut(aon)?.bytes_mut()[..m::M5_AON_PTD_SIZE])
-            .map_err(|_| EINVAL)?;
-        if common26 {
-            m::encode_common26_board_region_c(
-                &mut self.object_mut(self.region_c)?.bytes_mut()[..m::REGION_C_SIZE])
-                .map_err(|_| EINVAL)?;
-            m::encode_common26_private_cluster(board.graph.profile, PRIVATE, FWCTL,
-                &mut self.object_mut(self.cluster)?.bytes_mut()[..private.total])
-                .map_err(|_| EINVAL)?;
-        } else {
-            m::encode_m5_region_c(self.object_mut(self.region_c)?.bytes_mut()).map_err(|_| EINVAL)?;
-            m::encode_m5_private_cluster_for_profile(profile, PRIVATE, FWCTL,
-                &mut self.object_mut(self.cluster)?.bytes_mut()[..private.total]).map_err(|_| EINVAL)?;
-        }
         let windows = board.register_windows();
         let windows = &windows[..board.register_window_count()];
         for (index, window) in windows.iter().enumerate() {
@@ -346,6 +350,46 @@ impl InitData {
                     mmu::PROT_FW_MMIO_RW)?, GFP_KERNEL)?;
             }
         }
+        let masked_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
+        let enabled_cores = if masked_cores != 0 { masked_cores }
+            else { id.num_clusters.checked_mul(id.num_cores).ok_or(EOVERFLOW)? };
+        let perf = Self::m5_perf_rows(dev, board);
+        self.m5_encode = Some(M5Encode {
+            board, layout, common26, aon_va, aon, region_a, fwctl, kick_shared, perf, completions,
+            enabled_cores,
+        });
+        self.encode_m5()?;
+        dev_info!(dev.as_ref(), "M5 firmware graph ready: private {:#x}+{:#x}, shared {:#x}+{:#x}\n",
+            PRIVATE, private.total, BUNDLE, shared.total);
+        Ok(())
+    }
+
+    /// Writes the M5 graph's contents into its objects, which hold zeros: at the probe, and on
+    /// a cold boot after a hibernation.
+    fn encode_m5(&mut self) -> Result {
+        let M5Encode {
+            board, layout, common26, aon_va, aon, region_a, fwctl: _, kick_shared: _, perf,
+            completions, enabled_cores,
+        } = self.m5_encode.ok_or(EINVAL)?;
+        let profile = self.graph.profile;
+        let private = self.graph.private;
+        let shared = self.graph.shared;
+        m::encode_common26_aon_ptd(board, &mut self.object_mut(aon)?.bytes_mut()[..m::M5_AON_PTD_SIZE])
+            .map_err(|_| EINVAL)?;
+        if common26 {
+            m::encode_common26_board_region_c(
+                &mut self.object_mut(self.region_c)?.bytes_mut()[..m::REGION_C_SIZE])
+                .map_err(|_| EINVAL)?;
+            m::encode_common26_private_cluster(board.graph.profile, PRIVATE, FWCTL,
+                &mut self.object_mut(self.cluster)?.bytes_mut()[..private.total])
+                .map_err(|_| EINVAL)?;
+        } else {
+            m::encode_m5_region_c(self.object_mut(self.region_c)?.bytes_mut()).map_err(|_| EINVAL)?;
+            m::encode_m5_private_cluster_for_profile(profile, PRIVATE, FWCTL,
+                &mut self.object_mut(self.cluster)?.bytes_mut()[..private.total]).map_err(|_| EINVAL)?;
+        }
+        let windows = board.register_windows();
+        let windows = &windows[..board.register_window_count()];
         let addresses = m::SharedAddresses {
             region_a: self.object(region_a)?.gpu_va(), region_c: REGION_C,
             hw_data_bundle: BUNDLE, hw_data_bundle_alloc: shared.total,
@@ -353,15 +397,11 @@ impl InitData {
         let views = m::PrimaryRegionViews {
             sentinel_high: BASE + 0xc07e_0000, alias_high: [PB, UMA],
         };
-        let perf = Self::m5_perf_rows(dev, board);
         m::encode_m5_hw_data(layout, board, &perf, completions, QOS, windows,
             &mut self.object_mut(self.bundle)?.bytes_mut()[..m::M5_HW_DATA_SIZE]).map_err(|_| EINVAL)?;
         m::set_m5_kick_shared(layout, board,
             &mut self.object_mut(self.bundle)?.bytes_mut()[..m::M5_HW_DATA_SIZE], KICK_SHARED)
             .map_err(|_| EINVAL)?;
-        let masked_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
-        let enabled_cores = if masked_cores != 0 { masked_cores }
-            else { id.num_clusters.checked_mul(id.num_cores).ok_or(EOVERFLOW)? };
         m::set_m5_enabled_cores(board,
             &mut self.object_mut(self.bundle)?.bytes_mut()[..m::M5_HW_DATA_SIZE], enabled_cores)
             .map_err(|_| EINVAL)?;
@@ -427,8 +467,34 @@ impl InitData {
                 .map_err(|_| EINVAL)?;
         }
         fence(Ordering::SeqCst);
-        dev_info!(dev.as_ref(), "M5 firmware graph ready: private {:#x}+{:#x}, shared {:#x}+{:#x}\n",
-            PRIVATE, private.total, BUNDLE, shared.total);
         Ok(())
+    }
+
+    /// Before a cold boot on a restored image: the objects the firmware writes go back to the
+    /// zeros a probe allocates them with and the graph is encoded into them again, so the new
+    /// firmware finds what a probe hands it. The descriptor tables (`pb`, `page_pool`), the
+    /// stamps and every mapping stay: the port's views and the clients' aliases name them.
+    pub(in crate::g17) fn reencode_m5_for_cold_boot(&mut self) -> Result {
+        let encode = self.m5_encode.ok_or(EINVAL)?;
+        let mut objects = KVec::new();
+        for index in [
+            self.cluster, self.region_c, self.roots, encode.region_a, encode.fwctl, self.qos,
+            encode.kick_shared, encode.aon, self.bundle,
+        ] {
+            objects.push(index, GFP_KERNEL)?;
+        }
+        for index in Iterator::chain(self.fw_log_objects.into_iter(), self.completion_rings).flatten() {
+            objects.push(index, GFP_KERNEL)?;
+        }
+        for index in objects {
+            self.object_mut(index)?.bytes_mut().fill(0);
+        }
+        self.outer_credits = Some(super::outer_credit::Credits::new()?);
+        self.compute_active.set(false);
+        for checked in &self.event_ring_checked {
+            checked.set((0, 0, 0));
+        }
+        self.history_geometry.set(None);
+        self.encode_m5()
     }
 }
