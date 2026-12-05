@@ -32,8 +32,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{
     c_str,
-    cpu::CpuId,
-    cpumask::Cpumask,
     device,
     dma_fence::Fence,
     drm::sched,
@@ -793,21 +791,15 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
-    pub(crate) fn new(dev: &device::Device, highpri_submit: bool) -> Result<Self> {
-        // On G16+ (T8132), run drm_sched's submit worker at WQ_HIGHPRI to cut host-signalled
-        // and dependency-waited wakeup latency. On G15 (T6030/T6031/T8122), keep the normal
-        // ordered workqueue so interleaved render/compute submits retain saved cadence.
-        // Completion work still follows submitter_cpu, not queue creation, and without a
-        // multi-CPU cluster topology the queue stays unrestricted rather than pinned to one CPU.
-        let submit = if highpri_submit {
-            workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g16"))?
-        } else {
-            workqueue::OwnedQueue::new_ordered_reclaim(c_str!("aurora_g16"))?
-        };
-        let cluster = Cpumask::cluster_of(CpuId::current());
-        if cluster.weight() > 1 {
-            let _ = submit.restrict(cluster);
-        }
+    pub(crate) fn new(dev: &device::Device) -> Result<Self> {
+        // Run drm_sched's submit worker at WQ_HIGHPRI to cut host-signalled and
+        // dependency-waited wakeup latency. Do not restrict() this queue to a CPU cluster:
+        // kernel/workqueue.c clears `ordered` in wqattrs_clear_for_pool() before hashing
+        // unbound pools by (nice, affn_strict, __pod_cpumask, cpumask), so a cluster-restricted
+        // nice=-20 submit queue collides with `aurora_g16_events_unbound`'s per-cluster worker
+        // pools and lets background clients on another cluster pin unpinned submitters across
+        // clusters via wake-affine.
+        let submit = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g16"))?;
         let scheduler = sched::Scheduler::new_with_queues(
             dev,
             1,

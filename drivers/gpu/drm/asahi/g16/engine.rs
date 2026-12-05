@@ -1869,14 +1869,13 @@ impl Firmware {
         let Some(head_order) = head.command_order(head_sent) else {
             return false;
         };
-        let skip_mixed = self.cfg.gpu_generation >= 16;
         match command(head, head_sent) {
             Some(Command::Compute(c)) => {
                 if head.resources.compute_scs()
                     || c.is_rt()
                     || head_order.wait_through != [None, None]
                     || !head.fw_waits.is_empty()
-                    || (skip_mixed && self.engine.flights.iter().any(|fl| fl.renders != 0))
+                    || self.engine.flights.iter().any(|fl| fl.renders != 0)
                     || self.compute_queue_is_heavy(&head.queue, now)
                 {
                     return false;
@@ -1954,7 +1953,7 @@ impl Firmware {
             Some(Command::Render(_)) => {
                 if head.resources.render_scs()
                     || !head.fw_waits.is_empty()
-                    || (skip_mixed && self.engine.flights.iter().any(|fl| fl.computes != 0))
+                    || self.engine.flights.iter().any(|fl| fl.computes != 0)
                 {
                     return false;
                 }

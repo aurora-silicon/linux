@@ -35,7 +35,7 @@ def function(text, name):
 queue_methods = '\n'.join(function(queue_source, name) for name in ['cancel', 'check', 'cancelled_through', 'is_compute_retired'])
 methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
 push_method = function_from(source, 'pub(crate) fn push(&mut self, job: Arc<Job>')
-sched_new_method = function_from(source, 'pub(crate) fn new(dev: &device::Device, highpri_submit: bool)')
+sched_new_method = function_from(source, 'pub(crate) fn new(dev: &device::Device)')
 fence_methods = '\n'.join(function(fence_source, name) for name in ['dependency_status', 'check_dependencies', 'wait_dependencies'])
 harness = r'''
 #![allow(dead_code)]
@@ -721,37 +721,25 @@ mod scheduler_new_check {
         SCHED_NEW_METHOD
     }
     #[test]
-    fn scheduler_new_gates_highpri_wq_and_restricts_only_multicpu_clusters() {
+    fn scheduler_new_uses_unrestricted_highpri_wq() {
         HIGHPRI_CALLS.with(|c| c.set(0));
         NORMAL_CALLS.with(|c| c.set(0));
         RESTRICT_CALLS.with(|c| c.set(0));
 
-        // G16+ path: WQ_HIGHPRI on multi-CPU cluster restricts to cluster; single-CPU stays unrestricted.
-        CLUSTER_WEIGHT.with(|c| c.set(4));
-        let _s = Scheduler::new(&device::Device, true).unwrap();
+        // Submit queue uses WQ_HIGHPRI unconditionally without restrict(), keeping its
+        // unbound worker pool disjoint from aurora_g16_events_unbound's cluster-restricted pools.
+        CLUSTER_WEIGHT.with(|c| c.set(6));
+        let _s = Scheduler::new(&device::Device).unwrap();
         assert_eq!(HIGHPRI_CALLS.with(Cell::get), 1);
         assert_eq!(NORMAL_CALLS.with(Cell::get), 0);
-        assert_eq!(RESTRICT_CALLS.with(Cell::get), 1);
+        assert_eq!(RESTRICT_CALLS.with(Cell::get), 0, "submit wq must not share cluster-restricted pools");
 
         CLUSTER_WEIGHT.with(|c| c.set(1));
-        let _s2 = Scheduler::new(&device::Device, true).unwrap();
+        let _s2 = Scheduler::new(&device::Device).unwrap();
         assert_eq!(HIGHPRI_CALLS.with(Cell::get), 2);
         assert_eq!(NORMAL_CALLS.with(Cell::get), 0);
-        assert_eq!(RESTRICT_CALLS.with(Cell::get), 1, "single-CPU cluster stays unrestricted");
-
-        // G15 (J516s) path: keeps saved normal-priority ordered reclaim queue.
-        CLUSTER_WEIGHT.with(|c| c.set(6));
-        let _s3 = Scheduler::new(&device::Device, false).unwrap();
-        assert_eq!(HIGHPRI_CALLS.with(Cell::get), 2);
-        assert_eq!(NORMAL_CALLS.with(Cell::get), 1);
-        assert_eq!(RESTRICT_CALLS.with(Cell::get), 2);
-
-        CLUSTER_WEIGHT.with(|c| c.set(1));
-        let _s4 = Scheduler::new(&device::Device, false).unwrap();
-        assert_eq!(HIGHPRI_CALLS.with(Cell::get), 2);
-        assert_eq!(NORMAL_CALLS.with(Cell::get), 2);
-        assert_eq!(RESTRICT_CALLS.with(Cell::get), 2, "single-CPU cluster stays unrestricted");
-        let _ = (Mutex::new(()), ArcNew, Ordering::Relaxed);
+        assert_eq!(RESTRICT_CALLS.with(Cell::get), 0);
+        let _ = (Mutex::new(()), ArcNew, Ordering::Relaxed, CpuId::current(), Cpumask::cluster_of(CpuId::current()).weight());
     }
 }
 '''.replace('QUEUE_METHODS', queue_methods).replace('ORDER_SOURCE', order_source).replace('FENCE_METHODS', fence_methods).replace('METHODS', methods.replace('super::fence::','fence::').replace('super::command::','command::')).replace('PUSH_METHOD', push_method).replace('SCHED_NEW_METHOD', sched_new_method.replace('Arc::new(', 'Arc::new_gfp(').replace('core::sync::atomic::AtomicUsize', 'AtomicUsize'))

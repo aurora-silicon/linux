@@ -209,7 +209,7 @@ def check_queue_new_binds_vm_last():
     for step in (
         'QueueCredit::acquire(&usage)?',
         'Timeline::new()?',
-        'Scheduler::new(&gpu.shared.dev, gpu.cfg.gpu_generation >= 16)?',
+        'Scheduler::new(&gpu.shared.dev)?',
         'command::SpanProof::new_boxed()?',
     ):
         pos = body.index(step)
