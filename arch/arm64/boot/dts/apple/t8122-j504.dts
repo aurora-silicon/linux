@@ -161,6 +161,11 @@
 	apple,machine-kind = "MacBook Pro";
 };
 
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
+};
+
 &i2c1 {
 	status = "okay";
 

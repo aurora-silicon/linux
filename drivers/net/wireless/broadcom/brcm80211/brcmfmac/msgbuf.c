@@ -1078,6 +1078,7 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 	struct brcmf_pub *drvr = msgbuf->drvr;
 	struct msgbuf_tx_flowring_create_req *create;
 	struct brcmf_commonring *commonring;
+	struct brcmf_if *ifp;
 	void *ret_ptr;
 	u32 flowid;
 	void *dma_buf;
@@ -1086,6 +1087,14 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 	int err;
 
 	flowid = work->flowid;
+	ifp = brcmf_get_ifp(drvr, work->ifidx);
+	if (!ifp || !ifp->ndev || !netif_carrier_ok(ifp->ndev)) {
+		brcmf_dbg(MSGBUF, "Drop flowring %d create on down interface %d\n",
+			  flowid, work->ifidx);
+		brcmf_msgbuf_flowring_delete(msgbuf, flowid);
+		return BRCMF_FLOWRING_INVALID_ID;
+	}
+
 	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
 	dma_buf = dma_alloc_coherent(msgbuf->drvr->bus_if->dev, dma_sz,
 				     &msgbuf->flowring_dma_handle[flowid],
