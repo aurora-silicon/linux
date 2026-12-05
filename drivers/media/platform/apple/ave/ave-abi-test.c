@@ -1918,15 +1918,16 @@ static void ave_t8103_cpu_dart_filter(struct kunit *test)
 		{ .ctrl = 0x11, .start = text, .end = text_last },
 	};
 	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	void *dapf_buf;
 	void __iomem *dapf;
 	u64 first = 0, last = 0;
 	const char *gap;
 
 	KUNIT_ASSERT_NOT_NULL(test, ave);
-	dapf = (void __iomem __force *)kunit_kzalloc(test,
-						    AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
-						    GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dapf);
+	dapf_buf = kunit_kzalloc(test, AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
+				 GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dapf_buf);
+	dapf = (__force void __iomem *)dapf_buf;
 	ave->dev = kunit_device_register(test, "apple-ave-dapf-test");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->dev));
 	ave->variant = &ave_t8103;
@@ -2047,14 +2048,15 @@ static void ave_t6050_cpu_dart_filter(struct kunit *test)
 	};
 	struct ave_dapf_entry none[AVE_DAPF_ENTRIES] = {};
 	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	void *dapf_buf;
 	void __iomem *dapf;
 	u64 first = 0, last = 0;
 
 	KUNIT_ASSERT_NOT_NULL(test, ave);
-	dapf = (void __iomem __force *)kunit_kzalloc(test,
-						    AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
-						    GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dapf);
+	dapf_buf = kunit_kzalloc(test, AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
+				 GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dapf_buf);
+	dapf = (__force void __iomem *)dapf_buf;
 	ave->dev = kunit_device_register(test, "apple-ave-t6050-dapf-test");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->dev));
 	ave->variant = &ave_t6050;
