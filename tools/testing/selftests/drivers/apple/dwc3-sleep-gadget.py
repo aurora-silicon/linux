@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 """Check how dwc3-apple takes a device role off its host for suspend-to-idle.
 
-Builds the production sleep works, the gadget helpers, the role switch and
-dwc3_apple_exit() against host mocks. The reconnect after the wake must run
-while the sleep epoch still defers role changes and refuses a new sleep, so a
-role change can't free the gadget under usb_gadget_connect() and a back-to-back
-sleep can't miss the disconnect. Controller start/stop and the PHY are mocked.
+Builds the production sleep works, dwc3_apple_pm_prepare(), the gadget helpers,
+the role switch and dwc3_apple_exit() against host mocks. Verifies:
+- Post-freezer gadget suspend in dwc3_apple_pm_prepare() catches late soft-connects
+  or binds arriving after the pre-freezer worker finishes.
+- A dwc3_gadget_suspend() failure propagates out of prepare() (refusing sleep
+  without setting sleep_gadget_off) and never leaves the gadget down on wake.
+- The reconnect after wake runs under gadget->dev + connect_mutex while the sleep
+  epoch still defers role changes and refuses a new sleep.
 """
 from pathlib import Path
 import re
@@ -50,9 +53,12 @@ static unsigned warns;
 #define container_of(p, type, member) ((type *)((char *)(p) - __builtin_offsetof(type, member)))
 #define spin_lock_irqsave(l, f) ((void)(f = 0), (void)(l))
 #define spin_unlock_irqrestore(l, f) ((void)(f), (void)(l))
+#define DWC3_APPLE_SLEEP_STOP_PREPARE_MS 1000
 /* The glue mutex: held is 1, and taking it twice or dropping it unheld asserts. */
 static int *mutex_take(int *l) { assert(!*l); *l = 1; return l; }
 static void mutex_drop(int **l) { assert(**l); **l = 0; }
+static void mutex_lock(int *l) { assert(!*l); *l = 1; }
+static void mutex_unlock(int *l) { assert(*l); *l = 0; }
 #define CAT2(a, b) a##b
 #define CAT(a, b) CAT2(a, b)
 #define guard(t) guard_##t
@@ -60,12 +66,18 @@ static void mutex_drop(int **l) { assert(**l); **l = 0; }
 #define scoped_guard(t, l) \
     for (int *__attribute__((cleanup(mutex_drop))) _sg = mutex_take(l), *_once = _sg; _once; _once = NULL)
 enum usb_role { USB_ROLE_NONE, USB_ROLE_HOST, USB_ROLE_DEVICE };
-struct device { int locked; };
+struct device { int locked; void *drvdata; };
 struct usb_gadget { struct device dev; bool connected; bool freed; };
 struct work_struct { int pending; };
 struct delayed_work { struct work_struct work; };
 struct usb_role_switch { void *data; };
-struct dwc3 { struct usb_gadget *gadget; void *gadget_driver; bool dis_u3_susphy_quirk; };
+struct completion { int done; };
+struct dwc3 {
+    struct usb_gadget *gadget;
+    void *gadget_driver;
+    bool dis_u3_susphy_quirk;
+    int connect_mutex;
+};
 '''
 
 MOCKS = r'''
@@ -77,10 +89,13 @@ struct dwc3_apple {
     enum dwc3_apple_sleep_phase sleep_phase;
     enum usb_role sleep_tunnel_role;
     int lock, sleep_pm_lock;
+    int sleep_stop_ret;
+    long long sleep_stop_start, sleep_stop_end;
+    struct completion sleep_stop_done;
     bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
     bool sleep_role_pending, sleep_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
     bool host_only, dt_dis_u3_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
-    bool sleep_gadget_off;
+    bool sleep_gadget_off, sleep_syscore;
     unsigned sleep_guid;
     struct work_struct sleep_tunnel_work, sleep_stop_work;
     struct delayed_work sleep_start_work, hub_check;
@@ -89,34 +104,54 @@ static struct dwc3_apple A;
 static int dwc3_apple_exit(struct dwc3_apple *appledwc);
 static struct usb_gadget G;
 static struct device dev;
-static unsigned disconnects, connects, gadget_exits, stops, starts, inits, finishes;
-static enum usb_role role_in_connect = (enum usb_role)-1;
+static unsigned suspends, resumes, gadget_exits, stops, starts, inits, finishes;
+static int suspend_err;
+static bool hw_pullup_on;
+static enum usb_role role_in_resume = (enum usb_role)-1;
 static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role);
 static struct usb_role_switch sw = { &A };
 static void *usb_role_switch_get_drvdata(struct usb_role_switch *s) { return s->data; }
+static void *dev_get_drvdata(struct device *d) { return d->drvdata; }
+static struct dwc3_apple *to_dwc3_apple(void *p) { return (struct dwc3_apple *)p; }
 static void flush_work(struct work_struct *w) { (void)w; }
 static void cancel_delayed_work_sync(struct delayed_work *w) { (void)w; }
 static struct delayed_work *to_delayed_work(struct work_struct *w)
 { return container_of(w, struct delayed_work, work); }
+static unsigned long msecs_to_jiffies(unsigned ms) { return ms; }
+static unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t)
+{ (void)c; return t; }
+static long long ktime_ms_delta(long long a, long long b) { return a - b; }
+static void dev_pm_syscore_device(struct device *d, bool on) { (void)d; (void)on; }
 static void device_lock(struct device *d) { assert(!A.lock && !d->locked); d->locked = 1; }
 static void device_unlock(struct device *d) { assert(d->locked); d->locked = 0; }
-static int usb_gadget_disconnect(struct usb_gadget *g)
+static int dwc3_gadget_suspend(struct dwc3 *d)
 {
-    assert(g == A.dwc.gadget && !g->freed && g->dev.locked && !A.lock);
+    struct usb_gadget *g = d->gadget;
+    assert(g == A.dwc.gadget && !g->freed && g->dev.locked && d->connect_mutex && !A.lock);
     /* Admitted and not yet prepared: role changes are deferred. */
     assert(A.sleep_phase == DWC3_APPLE_SLEEP_PREPARING);
-    disconnects++; g->connected = false; return 0;
+    suspends++;
+    if (suspend_err) {
+        /* Mirrors dwc3_gadget_suspend(): restores pullups before returning error. */
+        hw_pullup_on = true;
+        return suspend_err;
+    }
+    hw_pullup_on = false;
+    return 0;
 }
-static int usb_gadget_connect(struct usb_gadget *g)
+static int dwc3_gadget_resume(struct dwc3 *d)
 {
-    assert(!g->freed && !A.lock);
+    struct usb_gadget *g = d->gadget;
+    assert(!g->freed && g->dev.locked && d->connect_mutex && !A.lock);
     /* No new sleep is admitted and role changes are still deferred. */
     assert(A.sleep_phase == DWC3_APPLE_SLEEP_FINISHING);
-    if (role_in_connect != (enum usb_role)-1) {
-        assert(!dwc3_usb_role_switch_set(&sw, role_in_connect));
+    if (role_in_resume != (enum usb_role)-1) {
+        assert(!dwc3_usb_role_switch_set(&sw, role_in_resume));
         assert(!g->freed && A.state == DWC3_APPLE_DEVICE && A.sleep_role_pending);
     }
-    connects++; g->connected = true; return 0;
+    resumes++;
+    hw_pullup_on = true;
+    return 0;
 }
 static void dwc3_gadget_exit(struct dwc3 *d) { assert(A.lock); d->gadget->freed = true; gadget_exits++; }
 static void dwc3_host_exit(struct dwc3 *d) { (void)d; }
@@ -156,75 +191,109 @@ TESTS = r'''
 static void device_role(bool connected)
 {
     memset(&A, 0, sizeof(A)); memset(&G, 0, sizeof(G));
+    memset(&dev, 0, sizeof(dev));
+    dev.drvdata = &A;
     A.dev = &dev; A.dwc.gadget = &G; A.dwc.gadget_driver = &G;
     A.state = DWC3_APPLE_DEVICE; A.core_active = true;
     G.connected = connected;
-    disconnects = connects = gadget_exits = stops = starts = inits = warns = finishes = 0;
-    role_in_connect = (enum usb_role)-1;
+    hw_pullup_on = connected;
+    suspends = resumes = gadget_exits = stops = starts = inits = finishes = warns = 0;
+    suspend_err = 0;
+    role_in_resume = (enum usb_role)-1;
 }
-static int prepare(bool deep)
+static int prepare(bool deep, void (*before_freezer)(void))
 {
     A.sleep_phase = DWC3_APPLE_SLEEP_PREPARING; A.sleep_deep = deep;
-    return dwc3_apple_sleep_prepare_work(&A);
+    A.sleep_stop_ret = dwc3_apple_sleep_prepare_work(&A);
+    if (before_freezer)
+        before_freezer();
+    return dwc3_apple_pm_prepare(&dev);
 }
 static void finish(void)
 {
     A.sleep_phase = DWC3_APPLE_SLEEP_FINISHING;
     dwc3_apple_sleep_start_work(&A.sleep_start_work.work);
-    assert(A.sleep_phase == DWC3_APPLE_SLEEP_IDLE && !A.lock && !G.dev.locked);
+    assert(A.sleep_phase == DWC3_APPLE_SLEEP_IDLE && !A.lock && !G.dev.locked &&
+           !A.dwc.connect_mutex);
+}
+static void late_soft_connect(void)
+{
+    /* Simulates a userspace UDC soft-connect / bind arriving before freeze_processes(). */
+    A.dwc.gadget_driver = &G;
+    G.connected = true;
+    hw_pullup_on = true;
 }
 int main(void)
 {
-    printf("TAP version 13\n1..5\n");
+    printf("TAP version 13\n1..7\n");
     /* Off the bus for suspend-to-idle, back on before the epoch ends. */
     for (int round = 0; round < 3; round++) {
         if (!round) device_role(true);
-        assert(!prepare(false) && disconnects == (unsigned)round + 1 && A.sleep_gadget_off);
+        assert(!prepare(false, NULL) && suspends == (unsigned)round + 1 &&
+               A.sleep_gadget_off && !hw_pullup_on);
         finish();
-        assert(connects == (unsigned)round + 1 && !A.sleep_gadget_off && G.connected && !gadget_exits);
+        assert(resumes == (unsigned)round + 1 && !A.sleep_gadget_off &&
+               hw_pullup_on && !gadget_exits);
     }
-    puts("ok 1 - back-to-back suspend-to-idle disconnects and reconnects before IDLE");
-    /* A role change during the reconnect is deferred, then applied before IDLE. */
-    device_role(true); role_in_connect = USB_ROLE_NONE;
-    assert(!prepare(false) && disconnects == 1);
+    puts("ok 1 - back-to-back suspend-to-idle suspends and resumes gadget before IDLE");
+    /* A role change during the resume is deferred, then applied before IDLE. */
+    device_role(true); role_in_resume = USB_ROLE_NONE;
+    assert(!prepare(false, NULL) && suspends == 1);
     finish();
-    assert(connects == 1 && gadget_exits == 1 && stops == 1 && !A.sleep_role_pending);
+    assert(resumes == 1 && gadget_exits == 1 && stops == 1 && !A.sleep_role_pending);
     assert(A.state == DWC3_APPLE_NO_CABLE);
-    /* One deferred before the wake takes the gadget down: nothing to connect. */
+    /* One deferred before the wake takes the gadget down: nothing to resume. */
     device_role(true);
-    assert(!prepare(false) && A.sleep_gadget_off);
+    assert(!prepare(false, NULL) && A.sleep_gadget_off);
     assert(!dwc3_usb_role_switch_set(&sw, USB_ROLE_HOST) && A.sleep_role_pending && !gadget_exits);
     finish();
-    assert(!connects && gadget_exits == 1 && !A.sleep_gadget_off && A.state == DWC3_APPLE_HOST);
-    puts("ok 2 - role changes around the reconnect never free the gadget under it");
+    assert(!resumes && gadget_exits == 1 && !A.sleep_gadget_off && A.state == DWC3_APPLE_HOST);
+    puts("ok 2 - role changes around the resume never free the gadget under it");
     /* Deep sleeps, hosts, unbound or soft-disconnected gadgets are left alone. */
     for (int c = 0; c < 3; c++) {
         device_role(c != 2);
         if (c == 0) A.state = DWC3_APPLE_HOST;
         if (c == 1) A.dwc.gadget_driver = NULL;
-        assert(!prepare(false) && !A.sleep_gadget_off); finish();
-        assert(!disconnects && !connects && G.connected == (c != 2));
+        assert(!prepare(false, NULL) && !A.sleep_gadget_off); finish();
+        assert(!suspends && !resumes && G.connected == (c != 2));
     }
     device_role(true);
-    assert(!prepare(true) && !disconnects && stops == 1);
+    assert(!prepare(true, NULL) && !suspends && stops == 1);
     puts("ok 3 - only a connected gadget leaves its host, and only for suspend-to-idle");
-    /* Teardown before the preparation: no disconnect. */
+    /* Teardown before preparation: no suspend. */
     device_role(true); A.shutting_down = true;
-    assert(prepare(false) == -ESHUTDOWN && !disconnects && !A.sleep_gadget_off);
-    /* Teardown after it: no reconnect, and the flag goes with the role. */
+    assert(prepare(false, NULL) == -ESHUTDOWN && !suspends && !A.sleep_gadget_off);
+    /* Teardown after preparation: no resume, and the flag goes with the role. */
     device_role(true);
-    assert(!prepare(false) && A.sleep_gadget_off);
+    assert(!prepare(false, NULL) && A.sleep_gadget_off);
     A.lock = 1; assert(!dwc3_apple_exit(&A)); A.lock = 0;
     assert(!A.sleep_gadget_off && gadget_exits == 1);
     finish();
-    assert(!connects);
-    puts("ok 4 - shutdown and a role exit drop the pending reconnect");
+    assert(!resumes);
+    puts("ok 4 - shutdown and a role exit drop the pending resume");
     /* Retained deep-sleep finish still runs dwc3_apple_sleep_finish() before IDLE. */
     device_role(false);
     A.state = DWC3_APPLE_HOST; A.sleep_in_place = true;
     finish();
-    assert(finishes == 1 && !connects && !disconnects);
+    assert(finishes == 1 && !resumes && !suspends);
     puts("ok 5 - retained deep-sleep finish path stays intact");
+    /* Disconnect timeout refuses sleep (converting -EAGAIN to -EBUSY) with pullups restored. */
+    device_role(true);
+    suspend_err = -EAGAIN;
+    assert(prepare(false, NULL) == -EBUSY);
+    assert(suspends == 1 && !A.sleep_gadget_off && hw_pullup_on);
+    assert(A.sleep_phase == DWC3_APPLE_SLEEP_PREPARING);
+    finish();
+    assert(!resumes && hw_pullup_on);
+    puts("ok 6 - gadget suspend error refuses sleep with pullups restored and no stale reconnect");
+    /* Late soft-connect / bind between worker and freezer is still suspended post-freezer. */
+    device_role(false);
+    A.dwc.gadget_driver = NULL;
+    assert(!prepare(false, late_soft_connect));
+    assert(suspends == 1 && !hw_pullup_on && A.sleep_gadget_off);
+    finish();
+    assert(resumes == 1 && hw_pullup_on && !A.sleep_gadget_off);
+    puts("ok 7 - late pre-freezer soft-connect/bind is suspended in post-freezer prepare");
     return 0;
 }
 '''
@@ -260,19 +329,24 @@ def main():
     for name in ["dwc3_apple_exit", "dwc3_usb_role_switch_set", "dwc3_apple_sleep_gadget",
                  "dwc3_apple_sleep_gadget_off", "dwc3_apple_sleep_gadget_back",
                  "dwc3_apple_sleep_prepare_work", "dwc3_apple_sleep_role",
-                 "dwc3_apple_sleep_idle", "dwc3_apple_sleep_start_work"]:
+                 "dwc3_apple_sleep_idle", "dwc3_apple_sleep_start_work",
+                 "dwc3_apple_pm_prepare"]:
         program += function(apple, name)
     program += TESTS
     mutants = {
-        # The reconnect after IDLE (the use-after-free and back-to-back race).
-        "idle-before-connect": ("\t\tif (!gadget)\n\t\t\tdwc3_apple_sleep_idle(appledwc, finish, kept);",
-                                "\t\tdwc3_apple_sleep_idle(appledwc, finish, kept);"),
-        "no-role-after-connect": ("\t\t/* A role change requested during the connect. */\n"
-                                  "\t\tif (!ret)\n\t\t\tret = dwc3_apple_sleep_role(appledwc);",
-                                  "\t\t(void)0;"),
+        "idle-before-resume": ("\t\tif (!gadget)\n\t\t\tdwc3_apple_sleep_idle(appledwc, finish, kept);",
+                               "\t\tdwc3_apple_sleep_idle(appledwc, finish, kept);"),
+        "no-role-after-resume": ("\t\t/* A role change requested during the connect. */\n"
+                                 "\t\tif (!ret)\n\t\t\tret = dwc3_apple_sleep_role(appledwc);",
+                                 "\t\t(void)0;"),
         "exit-keeps-flag": ("\t\tappledwc->sleep_gadget_off = false;\n\t\tdwc3_gadget_exit",
                             "\t\tdwc3_gadget_exit"),
-        "disconnect-unconnected": ("\tif (gadget->connected)\n\t\toff = ", "\toff = "),
+        "suspend-unconnected": ("\tif (gadget->connected && appledwc->dwc.gadget_driver) {",
+                                "\tif (appledwc->dwc.gadget_driver) {"),
+        "ignore-suspend-err": ("\tif (ret)\n\t\treturn ret;\n\tif (!off)",
+                               "\t(void)ret;\n\tif (!off)"),
+        "skip-post-freezer-off": ("\tif (!appledwc->sleep_deep) {",
+                                  "\tif (0 && !appledwc->sleep_deep) {"),
     }
     with tempfile.TemporaryDirectory(prefix="dwc3-sleep-gadget-") as directory:
         directory = Path(directory)

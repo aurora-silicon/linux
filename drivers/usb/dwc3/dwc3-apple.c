@@ -2061,24 +2061,39 @@ static struct usb_gadget *dwc3_apple_sleep_gadget(struct dwc3_apple *appledwc)
 }
 
 /*
- * Called without the glue lock: dwc3_gadget_exit() takes the gadget's device lock under it.
- * The PM core prepares the gadget, a child of the controller, only after the controller's
- * prepare has waited for this work, so its device lock is not held by the sleep here.
+ * Called without the glue lock after the process freezer (from dwc3_apple_pm_prepare()):
+ * dwc3_gadget_exit() takes the gadget's device lock under the glue lock, and dpm_prepare()
+ * prepares the controller before its gadget child, so gadget->dev is unlocked here and
+ * userspace cannot soft-connect or bind a new function driver after this point.
+ *
+ * Uses dwc3_gadget_suspend() rather than usb_gadget_disconnect(): on a disconnect timeout
+ * dwc3_gadget_suspend() attempts dwc3_gadget_soft_connect() recovery before returning
+ * -EAGAIN, avoiding UDC's stale gadget->connected state, and returning the error refuses
+ * sleep instead of leaving the gadget down across wake.
  */
-static void dwc3_apple_sleep_gadget_off(struct dwc3_apple *appledwc, struct usb_gadget *gadget)
+static int dwc3_apple_sleep_gadget_off(struct dwc3_apple *appledwc, struct usb_gadget *gadget)
 {
 	bool off = false;
+	int ret = 0;
 
 	/* Soft-connect writes and function driver (un)binding hold the gadget's device lock. */
 	device_lock(&gadget->dev);
-	if (gadget->connected)
-		off = !usb_gadget_disconnect(gadget);
+	if (gadget->connected && appledwc->dwc.gadget_driver) {
+		mutex_lock(&appledwc->dwc.connect_mutex);
+		ret = dwc3_gadget_suspend(&appledwc->dwc);
+		mutex_unlock(&appledwc->dwc.connect_mutex);
+		if (!ret)
+			off = true;
+	}
 	device_unlock(&gadget->dev);
+	if (ret)
+		return ret;
 	if (!off)
-		return;
+		return 0;
 	scoped_guard(mutex, &appledwc->lock)
 		appledwc->sleep_gadget_off = true;
 	dev_dbg(appledwc->dev, "USB device off its host for suspend-to-idle\n");
+	return 0;
 }
 
 /* The gadget this sleep took off its host, if the role it ran in is still there. */
@@ -2096,7 +2111,6 @@ static struct usb_gadget *dwc3_apple_sleep_gadget_back(struct dwc3_apple *appled
 
 static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 {
-	struct usb_gadget *gadget = NULL;
 	bool in_place = false, restart = false, s2idle;
 	int ret;
 
@@ -2114,11 +2128,13 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 		ret = dwc3_apple_sleep_start(appledwc);
 		if (ret)
 			return ret;
-		/* Suspend-to-idle keeps the controller started: only a gadget leaves its host. */
+		/*
+		 * Suspend-to-idle keeps the controller started; taking a connected gadget off
+		 * the bus happens post-freezer in dwc3_apple_pm_prepare() so userspace cannot
+		 * soft-connect or bind a gadget back onto the bus before suspend.
+		 */
 		s2idle = !appledwc->sleep_deep;
-		if (s2idle) {
-			gadget = dwc3_apple_sleep_gadget(appledwc);
-		} else {
+		if (!s2idle) {
 			in_place = appledwc->fixed_hub && appledwc->state == DWC3_APPLE_HOST;
 			/* A J714s host on a USB4 router's USB3 tunnel stays up for its sleep. */
 			if (!in_place && appledwc->state == DWC3_APPLE_HOST &&
@@ -2127,11 +2143,8 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			restart = !in_place && appledwc->state == DWC3_APPLE_HOST;
 		}
 	}
-	if (s2idle) {
-		if (gadget)
-			dwc3_apple_sleep_gadget_off(appledwc, gadget);
+	if (s2idle)
 		return 0;
-	}
 	/* This only records a PHY sleep token; its hardware work runs at noirq. */
 	in_place = in_place && !apple_atcphy_sleep_prepare(appledwc->usb2_phy);
 	/* A T6040 Type-C PHY keeps the host if nothing but USB runs on its lanes. */
@@ -2244,9 +2257,17 @@ static void dwc3_apple_sleep_start_work(struct work_struct *work)
 			dwc3_apple_sleep_idle(appledwc, finish, kept);
 	}
 	if (gadget) {
-		if (usb_gadget_connect(gadget))
+		int gret;
+
+		device_lock(&gadget->dev);
+		mutex_lock(&appledwc->dwc.connect_mutex);
+		gret = dwc3_gadget_resume(&appledwc->dwc);
+		mutex_unlock(&appledwc->dwc.connect_mutex);
+		device_unlock(&gadget->dev);
+		if (gret)
 			dev_warn(appledwc->dev,
-				 "USB device not connected again after suspend-to-idle\n");
+				 "USB device not connected again after suspend-to-idle: %d\n",
+				 gret);
 		guard(mutex)(&appledwc->lock);
 		/* A role change requested during the connect. */
 		if (!ret)
@@ -2348,6 +2369,17 @@ static int dwc3_apple_pm_prepare(struct device *dev)
 	/* Reserve -EAGAIN for the syscore retry, not a completed worker error. */
 	if (ret)
 		return ret == -EAGAIN ? -EBUSY : ret;
+	if (!appledwc->sleep_deep) {
+		struct usb_gadget *gadget;
+
+		scoped_guard(mutex, &appledwc->lock)
+			gadget = dwc3_apple_sleep_gadget(appledwc);
+		if (gadget) {
+			ret = dwc3_apple_sleep_gadget_off(appledwc, gadget);
+			if (ret)
+				return ret == -EAGAIN ? -EBUSY : ret;
+		}
+	}
 	spin_lock_irqsave(&appledwc->sleep_pm_lock, flags);
 	appledwc->sleep_phase = DWC3_APPLE_SLEEP_PREPARED;
 	if (appledwc->sleep_syscore) {
