@@ -14113,6 +14113,22 @@ static bool dcp_hib_can_restart_v27(struct apple_dcp *dcp)
 	       !IS_ERR_OR_NULL(dcp->rtk) && dcp->coproc_reg && dcp->shmem;
 }
 
+/*
+ * An idle-capable USB-C display processor on firmware 27 (T8142's dcpext). The
+ * boot loader starts its firmware again on every boot, and a short loading
+ * boot leaves it running with its pipes up: nothing but its own idle path
+ * (A500, RTKit stop) lowers those, and every later deep sleep would commit
+ * with them up. Restarted as the panel's processor is, then let idle off.
+ */
+static bool dcp_hib_can_restart_ext27(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->dcpext &&
+	       !dcp->desktop && !dcp->external && !dcp->rtkit_adopted &&
+	       dcp->hw.adopt_live_session && dcp->ext_idle_initialized &&
+	       dcp_ext_idle_capable(dcp) &&
+	       !IS_ERR_OR_NULL(dcp->rtk) && dcp->coproc_reg && dcp->shmem;
+}
+
 static bool dcp_hib_can_restart(struct apple_dcp *dcp)
 {
 	if (dcp_hib_can_restart_v27(dcp))
@@ -14889,11 +14905,67 @@ static void dcp_hib_darts(struct apple_dcp *dcp, bool defer)
 	}
 }
 
+/*
+ * Restored kernel, before its restart: the image recorded this processor's idle
+ * state (usually off: domains down, DARTs dark, RTKit stopped), while the boot
+ * loader left its firmware running with every domain up. No idle wake may run
+ * the warm-return sequence on that firmware until the restart is done.
+ */
+static void dcp_hib_ext27_close(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp->ext_idle_lock) {
+		dcp->ext_idle_armed = false;
+		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_CLOSED);
+	}
+	cancel_delayed_work_sync(&dcp->ext_idle_wq);
+}
+
+/*
+ * After the DARTs' deferred .restore: their image state may still be the idle
+ * power-down's (dark, streams off), which the running firmware's DMA needs
+ * open, as the idle wake opens them.
+ */
+static int dcp_hib_ext27_open_darts(struct apple_dcp *dcp)
+{
+	int ret;
+
+	dcp_s2r_find_darts(dcp);
+	ret = dcp->s2r_dcp_dart ? dcp_s2r_wake_darts(dcp) : -ENODEV;
+	dcp_s2r_put_darts(dcp);
+	return ret;
+}
+
+/*
+ * The new session is up: the host's idle state is set to what probe leaves (the
+ * boot loader's domains up, the pmc-dcp vote not taken), and the idle path
+ * powers the processor down 5 s later as after probe.
+ */
+static void dcp_hib_ext27_idle_open(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp->ext_idle_lock) {
+		dcp->ext_idle_domains_off = false;
+		dcp->s2r_domains_up = false;
+		dcp->s2r_pmc_off = false;
+		dcp->s2r_pmc_restore = false;
+		dcp_pmc_forget(dcp);
+		WRITE_ONCE(dcp->s2r_fw_down, false);
+		WRITE_ONCE(dcp->ext_idle_state, DCP_EXT_IDLE_ON);
+		dcp->ext_idle_err = 0;
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			WRITE_ONCE(dcp->ext_idle_paused, false);
+	}
+	iomfb_pause_presentation(dcp, false);
+	WRITE_ONCE(dcp->hib_phase, DCP_HIB_NONE);
+	dcp_ext_idle_kick(dcp);
+}
+
 static void dcp_hib_restore_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(work, struct apple_dcp,
 					     hib_restore_work);
 	struct platform_device *pdev = to_platform_device(dcp->dev);
+	bool v27 = dcp_hib_can_restart_v27(dcp);
+	bool ext27 = dcp_hib_can_restart_ext27(dcp);
 	u32 cpu_ctrl;
 	int ret;
 
@@ -14911,7 +14983,14 @@ static void dcp_hib_restore_work(struct work_struct *work)
 	dcp_hib_log_coproc(dcp, "firmware restart");
 	/* Before the firmware's first DMA: the .restore deferred at .freeze. */
 	dcp_hib_darts(dcp, false);
-	if (dcp_hib_can_restart_v27(dcp)) {
+	if (ext27) {
+		ret = dcp_hib_ext27_open_darts(dcp);
+		if (ret) {
+			dcp_hib_give_up(dcp, "dart-open", ret);
+			return;
+		}
+	}
+	if (v27 || ext27) {
 		cpu_ctrl = readl_relaxed(dcp->coproc_reg +
 					 APPLE_DCP_COPROC_CPU_CONTROL);
 		if (!(cpu_ctrl & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
@@ -14937,7 +15016,7 @@ static void dcp_hib_restore_work(struct work_struct *work)
 		return;
 	}
 
-	if (dcp_hib_can_restart_v27(dcp)) {
+	if (v27 || ext27) {
 		ret = apple_rtkit_wake(dcp->rtk);
 		if (ret) {
 			dcp_hib_give_up(dcp, "rtkit-wake", ret);
@@ -14960,6 +15039,12 @@ static void dcp_hib_restore_work(struct work_struct *work)
 		ret = dcp_wait_ready(pdev, DCP_HIB_READY_TIMEOUT);
 		if (ret) {
 			dcp_hib_give_up(dcp, "iomfb-ready", ret);
+			return;
+		}
+		if (ext27) {
+			dcp_hib_ext27_idle_open(dcp);
+			dev_info(dcp->dev,
+				 "hibernation restore: display coprocessor session up, idle power-down armed\n");
 			return;
 		}
 		dev_info(dcp->dev,
@@ -15116,6 +15201,42 @@ static int dcp_hib_drop_session(struct apple_dcp *dcp, bool release_dma)
 	return 0;
 }
 
+/*
+ * The boot kernel that loads an image adopted the loader's USB-C display coprocessor
+ * at probe, and its firmware still drives its own pipes (their domains have no Linux
+ * node). The restored kernel can't take that session over (dcp_platform_restore()), so
+ * nothing would ever power them down: every later deep sleep then commits with them up,
+ * which macOS never does, and on J815 that sleep ended at the watchdog. Power the
+ * coprocessor down here as its idle path does after 5 s without a display, which a
+ * boot this short may not reach: its firmware takes its pipes down itself.
+ */
+static void dcp_hib_load_ext_idle_off(struct apple_dcp *dcp)
+{
+	int state;
+
+	if (!pm_hibernate_is_loading() || pm_hibernate_is_loading_own_image() ||
+	    !dcp->ext_idle_initialized || !dcp_ext_idle_capable(dcp))
+		return;
+
+	scoped_guard(mutex, &dcp->ext_idle_lock) {
+		if (dcp->ext_idle_state != DCP_EXT_IDLE_ON)
+			return;
+		dcp->ext_idle_armed = true;
+	}
+	cancel_delayed_work_sync(&dcp->ext_idle_wq);
+	dcp_ext_idle_off_work(&dcp->ext_idle_wq.work);
+	/* A deferral it queued has no later run before the jump. */
+	cancel_delayed_work_sync(&dcp->ext_idle_wq);
+
+	state = READ_ONCE(dcp->ext_idle_state);
+	if (state == DCP_EXT_IDLE_OFF)
+		dev_info(dcp->dev, "hibernation load: display coprocessor powered down for the image\n");
+	else
+		dev_warn(dcp->dev,
+			 "hibernation load: display coprocessor not powered down (state %d): its pipes stay up in the restored kernel\n",
+			 state);
+}
+
 static int dcp_platform_freeze(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -15125,6 +15246,7 @@ static int dcp_platform_freeze(struct device *dev)
 		return -EBUSY;
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead))
 		return 0;
+	dcp_hib_load_ext_idle_off(dcp);
 	if (dcp->external) {
 		int ret = dcp_platform_suspend(dev);
 
@@ -15263,6 +15385,12 @@ static int dcp_platform_restore(struct device *dev)
 		if (!dcp->hib_rx_held)
 			dev_warn(dev,
 				 "hibernation restore: RTKit receive was not held in the image\n");
+		if (!dcp_hib_drop_session(dcp, true))
+			return 0;
+	}
+
+	if (dcp_hib_can_restart_ext27(dcp)) {
+		dcp_hib_ext27_close(dcp);
 		if (!dcp_hib_drop_session(dcp, true))
 			return 0;
 	}
