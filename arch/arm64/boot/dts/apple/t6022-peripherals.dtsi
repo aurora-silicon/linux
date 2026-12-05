@@ -752,6 +752,7 @@
 			<AIC_IRQ 0 240 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 241 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_gfx>;
+		status = "disabled";
 	};
 };
 

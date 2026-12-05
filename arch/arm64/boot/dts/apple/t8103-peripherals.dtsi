@@ -206,6 +206,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 632 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm0>;
+		status = "disabled";
 	};
 
 	spi4: spi@235110000 {

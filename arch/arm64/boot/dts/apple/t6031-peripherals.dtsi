@@ -612,6 +612,7 @@
 		             <AIC_IRQ 0 234 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 235 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_gfx>;
+		status = "disabled";
 	};
 
 	dwi: dwi@2929b0000 {

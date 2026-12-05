@@ -235,6 +235,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1071 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm0>;
+		status = "disabled";
 	};
 
 	aes: crypto@3ad00c000 {
