@@ -13,7 +13,8 @@
 //!
 //! The firmware keeps GFX powered while the GPU idles, so the host reports
 //! when it has work in flight to the DT-selected CLPC, which holds the memory
-//! and fabric floor for that work.
+//! and fabric floor for that work, and to the PMP CPU memory-floor governor,
+//! which counts it as GPU demand.
 
 pub(crate) mod policy;
 
@@ -195,6 +196,33 @@ impl Drop for Demand {
     }
 }
 
+/// The GPU busy edge last reported to the PMP CPU memory-floor governor
+/// (`apple,cpu-memory-floor`). Busy is reported before a publication can reach
+/// the firmware and idle only once every published flight has retired or the
+/// device failed or sleeps, without the CLPC idle hold: the governor applies its
+/// own. The callee takes only a spinlock and is a no-op without an owner.
+struct PmpFloorBusy(bool);
+
+impl PmpFloorBusy {
+    fn report(&mut self, busy: bool) {
+        if self.0 != busy {
+            self.0 = busy;
+            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+            // SAFETY: callable in any context but NMI; takes no GPU state.
+            unsafe {
+                kernel::bindings::apple_pmp_floor_gpu_activity(busy)
+            };
+        }
+    }
+}
+
+impl Drop for PmpFloorBusy {
+    fn drop(&mut self) {
+        // An unbound GPU leaves no demand behind.
+        self.report(false);
+    }
+}
+
 /// All fields are protected by the device mutex. Before the first valid
 /// provider sample the shared cooling policy keeps the ceiling at S1.
 pub(crate) struct Power {
@@ -203,6 +231,7 @@ pub(crate) struct Power {
     clpc_hold: policy::ClpcHold,
     /// Per-window GPU busy share reported to `clpc` for DT memory-state ladders.
     clpc_busy: policy::ClpcBusyShare,
+    pmp_floor: PmpFloorBusy,
     cooling: Cooling,
     /// Fail-closed thermal-zone backstop used when the GPU DT node has no `apple,pmp`.
     zone_backstop: policy::ZoneBackstop,
@@ -237,6 +266,7 @@ impl Power {
             clpc,
             clpc_hold: policy::ClpcHold::new(),
             clpc_busy: policy::ClpcBusyShare::new(),
+            pmp_floor: PmpFloorBusy(false),
             cooling,
             zone_backstop: policy::ZoneBackstop::new(),
             sample: Sample {
@@ -310,6 +340,7 @@ impl Power {
     /// Reports a change of work in flight to the CLPC: the memory and fabric
     /// floor follows it, held for [`policy::CLPC_IDLE_HOLD_NS`] after drain.
     pub(crate) fn report_work(&mut self, in_flight: bool) {
+        self.pmp_floor.report(in_flight);
         let now = now_ns();
         if in_flight {
             self.resume_clpc_busy(now);
@@ -325,8 +356,15 @@ impl Power {
         }
     }
 
+    /// Reports GPU demand to the PMP CPU memory floor before a publication can
+    /// reach the firmware; [`Self::report_work`] reports the drain.
+    pub(crate) fn report_publishing(&mut self) {
+        self.pmp_floor.report(true);
+    }
+
     /// Immediately drops the CLPC memory and fabric floor (fail-stop or sleep).
     pub(crate) fn release_clpc_now(&mut self) {
+        self.pmp_floor.report(false);
         self.clpc_busy.clear_active();
         if self.clpc_hold.release_now() {
             self.clpc.set_active(false);
