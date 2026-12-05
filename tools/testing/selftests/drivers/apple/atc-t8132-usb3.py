@@ -127,7 +127,7 @@ struct apple_atcphy {
     bool pd_hold_sleep, pd_hold_released;
     unsigned tunnel_users;
     struct { bool prepared, changed, restored; } cio_sleep;
-    int mode, pipe_state, lock;
+    int mode, typec_mode, pipe_state, lock;
     struct { void *regs, *resource; struct apple_tunable *tunable; } t8132_banks[6];
     struct { struct apple_tunable *lane_usb3[2], *usb2phy_reg_dflt, *usb3_dp; } tunables;
     struct { void *core, *usb2phy, *usb2phy_reg, *pipehandler; } regs;
