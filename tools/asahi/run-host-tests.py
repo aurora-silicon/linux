@@ -477,7 +477,9 @@ ASAHI_TESTS = {
     'g17-admission-order-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-held-free', 'no-held-sibling', 'no-held-refusal', 'no-held-pick',
                                    'no-held-spare', 'no-held-other', 'no-held-cancel', 'no-held-killed',
-                                   'no-held-used', 'no-held-wake', 'wake-on-every-clear', 'no-held-stop',
+                                   'no-held-used', 'no-held-wake', 'no-queue-wake-held',
+                                   'no-queue-wake-drain', 'queue-wake-on-refusal',
+                                   'wake-on-every-clear', 'no-held-stop',
                                    'held-blocks-owner', 'released-owner-retakes', 'hold-ignores-release', 'hold-ignores-work',
                                    'close-unheld', 'hold-after-release', 'put-back-own-work',
                                    'sync-skips-lent', 'lent-close-unheld', 'parked-stays-held',
