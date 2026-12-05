@@ -491,10 +491,13 @@ ASAHI_TESTS = {
                                    'early-return-skips-finish', 'overwrite-full'), []),
     'g17-kill-vacate-tests.py': [([], PASS)]
         + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only', 'reuse-ungated'), []),
+    'g17-failed-owner-kill-tests.py': [([], PASS)]
+        + mutations('--mutation', ('guilty-only', 'close-guilty-only'), []),
+    'g17-kill-pending-tests.py': [([], PASS)] + mutations('--mutation', ('page-word',), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
-                                   'open-owed-skipped', 'post-latch-swallowed', 'reserve-fails-pass'), []),
+                                   'open-owed-skipped', 'post-latch-swallowed', 'close-pairs-only', 'reserve-fails-pass'), []),
     'g17-mcache-table-tests.py': [([], PASS)]
         + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
                                    'class', 'line-end', 'inline-bound', 'kick-bit'), []),

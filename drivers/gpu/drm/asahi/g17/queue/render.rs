@@ -1944,6 +1944,7 @@ impl Pair {
                 finished: false,
                 failed: self.quarantined,
                 excused: active.packet.within_allowance(crate::g17::now_ns()),
+                kill_pending: self.quarantined && active.packet.context.kill_pending(),
             })
     }
 
@@ -2947,11 +2948,12 @@ impl Pair {
         Arc::ptr_eq(context, &self.memory.context) && self.guilty_unretired(generation)
     }
 
-    /// A GPU recovery failed the pair's VM as guilty (its status records the failure, so every
-    /// later submission and publication of it is refused) and quarantined the pair. Not on M5.
-    pub(crate) fn failed_guilty(&self) -> bool {
-        let status = self.memory.context.status();
-        !self.memory.graph.is_m5() && self.quarantined && status.recovery_guilty() && status.get() != 0
+    /// The pair's VM failed as its own and the pair is quarantined. Its status records the
+    /// failure, so every later submission and publication of it is refused: a GPU recovery found
+    /// it guilty, or the host watchdog failed its command. A bystander a recovery spared, or blamed
+    /// only collaterally, keeps a clear status (`Completion::poisons`). Not on M5.
+    pub(crate) fn failed_vm(&self) -> bool {
+        !self.memory.graph.is_m5() && self.quarantined && self.memory.context.status().get() != 0
     }
 
     /// A closed owner's quarantined pair holding published work of a VM that a GPU recovery
@@ -2966,15 +2968,23 @@ impl Pair {
     /// those with nothing left to hang and so no restart to release them. A guilty group still
     /// running hangs the GPU again within about 83 ms, which costs at most that one restart.
     /// Not on M5, which takes published work back through its recovery target.
+    ///
+    /// A VM that failed as its own without a recovery (the host watchdog failed its command,
+    /// and no restart blamed it) counts as soon as its owner closed: no restart comes to free its
+    /// work, and the kill is the only thing that takes it off the GPU. See [`kill_unretired`].
     fn guilty_unretired(&self, generation: u64) -> bool {
-        !self.memory.graph.is_m5()
-            && self.memory.context.restarted_since_close(generation)
-            && self.quarantined
-            && self.owner.is_none()
-            && self.prepared.is_none()
-            && self.active.len() != 0
-            && self.active.iter().all(|active| active.outer_published)
-            && self.memory.context.status().recovery_guilty()
+        let status = self.memory.context.status();
+        kill_unretired(
+            !self.memory.graph.is_m5()
+                && self.quarantined
+                && self.owner.is_none()
+                && self.prepared.is_none()
+                && self.active.len() != 0
+                && self.active.iter().all(|active| active.outer_published),
+            status.recovery_guilty(),
+            || self.memory.context.restarted_since_close(generation),
+            status.get() != 0,
+        )
     }
 
     /// Every command of this quarantined pair ran, its ring entries were consumed and its
@@ -4141,6 +4151,16 @@ pub(crate) fn rebound_collateral(mark: Option<u64>, same_owner: bool) -> Option<
     mark.filter(|_| same_owner)
 }
 
+/// See `Pair::guilty_unretired`: a closed owner's quarantined pair holding only published work
+/// (`held`) counts for a kill when a recovery found its VM guilty (`recovery_guilty`) and a
+/// restart followed the close (`restarted_since_close`), or when its VM failed as its own
+/// (`failed`) with no recovery blaming it: the M4 Pro on 2026-11-29, where the host watchdog failed
+/// a hung compute command, its owner closed, and nothing ever killed it.
+fn kill_unretired(held: bool, recovery_guilty: bool, restarted_since_close: impl FnOnce() -> bool,
+    failed: bool) -> bool {
+    held && if recovery_guilty { restarted_since_close() } else { failed }
+}
+
 /// See `Pair::guilty_killed`: a guilty pair (`guilty`) goes only with no restart in progress
 /// (`state` 0) and once `restarted` (`Context::restarted_since_kill`) holds. `restarted` is only
 /// asked of a guilty pair with no restart in progress, so that its first sighting of the kill
@@ -4151,7 +4171,20 @@ fn guilty_kill_done(guilty: bool, state: u32, restarted: impl FnOnce() -> bool) 
 
 #[kunit_tests(asahi_g17_render_guilty_kill)]
 mod guilty_kill_tests {
-    use super::guilty_kill_done;
+    use super::{guilty_kill_done, kill_unretired};
+
+    #[test]
+    fn a_vm_failed_as_its_own_is_killable_without_a_restart() {
+        // As before: a guilty VM counts only once a restart followed the close.
+        assert!(kill_unretired(true, true, || true, true));
+        assert!(!kill_unretired(true, true, || false, true));
+        // A VM the watchdog failed as its own, with no recovery: no restart is needed.
+        assert!(kill_unretired(true, false, || panic!("no restart asked"), true));
+        // A VM that did not fail, or a pair that is not a closed owner's held work: never.
+        assert!(!kill_unretired(true, false, || panic!("no restart asked"), false));
+        assert!(!kill_unretired(false, false, || panic!("no restart asked"), true));
+        assert!(!kill_unretired(false, true, || true, true));
+    }
 
     #[test]
     fn a_guilty_pair_goes_only_after_its_kill_and_a_later_restart() {
