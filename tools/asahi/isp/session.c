@@ -306,7 +306,7 @@ static void pm_runtime_put_sync(void *dev)
 	halts++;
 }
 
-static void apple_isp_firmware_halt(struct apple_isp *isp);
+static bool apple_isp_firmware_halt(struct apple_isp *isp);
 
 static void disable_irq(int irq)
 {

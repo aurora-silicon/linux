@@ -1278,8 +1278,11 @@ stop:
 	return err;
 }
 
-static void isp_firmware_shutdown(struct apple_isp *isp)
+/* Returns true when the firmware did not stop and was forced off. */
+static bool isp_firmware_shutdown(struct apple_isp *isp)
 {
+	bool forced;
+
 	flush_workqueue(isp->wq);
 
 	if (!READ_ONCE(isp->ipc_error))
@@ -1289,7 +1292,8 @@ static void isp_firmware_shutdown(struct apple_isp *isp)
 	 * Stop the coprocessor before releasing any memory the firmware
 	 * uses, also when it did not acknowledge the stop request.
 	 */
-	if (isp_stop_command_processor(isp)) {
+	forced = isp_stop_command_processor(isp);
+	if (forced) {
 		dev_warn(isp->dev, "firmware did not stop, stopping the coprocessor\n");
 		isp_ane_firmware_failed(isp);
 	}
@@ -1297,6 +1301,7 @@ static void isp_firmware_shutdown(struct apple_isp *isp)
 	cmpxchg(&isp->ipc_error, 0, -ESHUTDOWN);
 	isp_disable_irq(isp);
 	isp_firmware_stop(isp);
+	return forced;
 }
 
 /*
@@ -1443,12 +1448,12 @@ static void apple_isp_fw_idle_work(struct work_struct *work)
 }
 
 /*
- * A crashed firmware was forced off (an ISP assert, 2026-11-21: the stop
- * command timed out, "coproc not in WFI"), so it never sent the camera module
- * its power-down: the sensor stayed powered and its green light on until the
- * next camera use. Firmware that starts again (hw->fw_restart) is booted once
- * more and stopped the normal way, which powers the module down. Only once:
- * a second crash is left as it is.
+ * A firmware that did not stop was forced off (an ISP assert, 2026-11-21, or
+ * a stop command that timed out, "coproc not in WFI"), so it never sent the
+ * camera module its power-down: the sensor stayed powered and its green light
+ * on until the next camera use. Firmware that starts again (hw->fw_restart) is
+ * booted once more and stopped the normal way, which powers the module down.
+ * Only once: a second forced stop is left as it is.
  */
 static void apple_isp_fw_recover_work(struct work_struct *work)
 {
@@ -1460,8 +1465,9 @@ static void apple_isp_fw_recover_work(struct work_struct *work)
 	if (isp->fw_state == ISP_FW_OFF) {
 		isp->fw_recovering = true;
 		err = apple_isp_firmware_boot(isp);
-		if (!err)
-			apple_isp_firmware_halt(isp);
+		/* A second forced stop powers nothing down either. */
+		if (!err && apple_isp_firmware_halt(isp))
+			err = -ETIMEDOUT;
 		isp->fw_recovering = false;
 		if (err)
 			dev_warn(isp->dev, "crashed firmware: restart to power the camera down failed (%d); the camera light may stay on until the next camera start\n",
@@ -1481,39 +1487,40 @@ void apple_isp_firmware_init(struct apple_isp *isp)
 /* Stop idling firmware now, and wait for a stop that was due. */
 void apple_isp_firmware_flush(struct apple_isp *isp)
 {
+	if (isp->hw->fw_idle_ms) {
+		cancel_delayed_work_sync(&isp->fw_idle_work);
+		mutex_lock(&isp->video_lock);
+		if (isp->fw_idle)
+			apple_isp_firmware_halt(isp);
+		mutex_unlock(&isp->video_lock);
+	}
+	/* Last: the halt above may have scheduled it. */
 	cancel_delayed_work_sync(&isp->fw_recover_work);
-	if (!isp->hw->fw_idle_ms)
-		return;
-
-	cancel_delayed_work_sync(&isp->fw_idle_work);
-	mutex_lock(&isp->video_lock);
-	if (isp->fw_idle)
-		apple_isp_firmware_halt(isp);
-	mutex_unlock(&isp->video_lock);
 }
 
-/* Stop the firmware; resident firmware without hw->fw_restart stays down. */
-void apple_isp_firmware_halt(struct apple_isp *isp)
+/*
+ * Stop the firmware; resident firmware without hw->fw_restart stays down.
+ * Returns true when it did not stop and was forced off.
+ */
+bool apple_isp_firmware_halt(struct apple_isp *isp)
 {
-	bool crashed;
+	bool forced;
 
 	/* Only a capture services the watchdog, but be sure. */
 	apple_isp_wdt_stop(isp);
 
 	if (isp->fw_state != ISP_FW_RUNNING)
-		return;
+		return false;
 
-	/* Before the shutdown, which marks every stopped firmware as failed. */
-	crashed = READ_ONCE(isp->ipc_error) && isp->hw->fw_restart &&
-		  !isp->fw_recovering;
-
-	isp_firmware_shutdown(isp);
+	/* After an IPC error the stop is forced too: the firmware takes no stop. */
+	forced = isp_firmware_shutdown(isp);
 	pm_runtime_put_sync(isp->dev);
 	isp->ipc_stale = NULL;
 	isp->fw_idle = false;
 	isp->fw_state = isp->hw->resident_fw && !isp->hw->fw_restart ?
 				ISP_FW_DEAD : ISP_FW_OFF;
-	if (crashed)
+	if (forced && isp->hw->fw_restart && !isp->fw_recovering)
 		mod_delayed_work(system_dfl_wq, &isp->fw_recover_work,
 				 msecs_to_jiffies(500));
+	return forced;
 }

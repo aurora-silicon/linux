@@ -339,7 +339,7 @@ static unsigned int isp_num_rendered(struct apple_isp *isp) { return ISP_MAX_BUF
 static int isp_ipc_resync(struct apple_isp *isp) { return 0; }
 static void isp_meta_read_exposure(struct apple_isp *isp, struct isp_surf *surf) { }
 static bool isp_p010_buffer_matches(struct isp_format *fmt, struct isp_buffer *buf, const struct isp_buflist_buffer *desc) { return false; }
-static void apple_isp_firmware_halt(struct apple_isp *isp) { quiescent = true; }
+static bool apple_isp_firmware_halt(struct apple_isp *isp) { quiescent = true; return false; }
 /* DRIVER FUNCTIONS */
 int main(void)
 {
