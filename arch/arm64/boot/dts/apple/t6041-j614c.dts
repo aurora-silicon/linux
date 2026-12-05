@@ -104,7 +104,3 @@
 &clpc {
 	apple,high-power-mode;
 };
-
-&apcie1_dart {
-	power-domains = <&ps_apcie_sys_gp>;
-};
