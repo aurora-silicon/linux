@@ -69,6 +69,9 @@ ASAHI_TESTS = {
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'g18-stage9-worker-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['no-wait', 'signal-before-drop'], out()),
+    'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
+                       'drop-parse-flag'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
@@ -873,7 +876,7 @@ SUITES = [
 APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
-               'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']
+               'dwc3-sleep-gadget.py', 'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']
 APPLE_HARDWARE = ['j616s-parity.py', 'sep-ioctl-fuzz.py']
 
 

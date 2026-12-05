@@ -586,7 +586,7 @@ pub(super) struct Memory {
     // kick entries consume the register arrays embedded in the descriptors.
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
-    m5_render_template: Option<KBox<fw::m5::render_template::TemplateSlot>>,
+    m5_render_template: Option<KVBox<fw::m5::render_template::TemplateSlot>>,
     render_template: Option<KBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
@@ -909,6 +909,7 @@ impl Memory {
         args: &abi::RenderArgs<'_>,
         layout: &target::Layout,
         plan: Option<crate::g17::render_resources::Plan>,
+        stage_scs: Option<&[crate::g17::render_resources::StageScratch; 2]>,
         mesh_class: u8,
     ) -> Result<([[Option<fw::kick::RegisterArrayBinding>; 4]; 2], fw::kick::StageKickFlags)> {
         use super::m5_render_submission as render_submission;
@@ -918,8 +919,10 @@ impl Memory {
         }
         let mut controls = render_submission::controls(args.pass, self.board.ok_or(EINVAL)?)?;
         if let Some(stages) = plan.and_then(|p| p.stages) {
-            controls.ta.scs = stages[0].scs;
-            controls.fragment.scs = stages[1].scs;
+            if let Some(scs) = stage_scs {
+                controls.ta.scs = scs[0];
+                controls.fragment.scs = scs[1];
+            }
             controls.ta.resource_flags = stages[0].resource_flags;
             controls.ta.ptc_max = stages[0].ptc_max;
             controls.fragment.resource_flags = stages[1].resource_flags;
