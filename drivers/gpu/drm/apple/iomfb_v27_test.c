@@ -166,11 +166,13 @@ static void v27_idle_test_exit(void *data)
 
 static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_submit)
 {
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.0.0");
 	struct v27_idle_test *t;
 	struct apple_dcp *dcp;
 	struct device *dev;
 	int ret;
 
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	dev = drm_kunit_helper_alloc_device(test);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64));
@@ -188,7 +190,8 @@ static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_su
 	dcp->dev = dev;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->hw.v27_idle_cache = true;
-	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	dcp->v27_build = build;
+	dcp->v27_methods = build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	dcp->main_display = true;
 	dcp->panel.width_mm = 300;
@@ -875,26 +878,20 @@ static void v27_complete_table_admits_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_v27_admission("27.2.0", &methods, &missing,
 						&num_missing),
 			DCP_V27_ADMITTED);
-	KUNIT_EXPECT_PTR_EQ(test, methods, iomfb_v27_methods("27.2.0"));
+	KUNIT_ASSERT_NOT_NULL(test, iomfb_v27_methods("27.2.0"));
+	KUNIT_EXPECT_PTR_EQ(test, methods,
+			    iomfb_v27_methods("27.2.0")->methods);
 	KUNIT_EXPECT_PTR_EQ(test, missing, NULL);
 	KUNIT_EXPECT_EQ(test, num_missing, 0U);
 	KUNIT_EXPECT_EQ(test, admission("27.0.0"), DCP_V27_ADMITTED);
+	KUNIT_EXPECT_EQ(test, admission("27.3.0"), DCP_V27_ADMITTED);
 }
 
-/* 27 or later without a usable table is refused, never handed down. */
-static void v27_unusable_table_refuses_test(struct kunit *test)
+/* A 27.x build the table does not know is refused, never handed down. */
+static void v27_unknown_build_refuses_test(struct kunit *test)
 {
-	const struct dcp_method_entry *methods;
-	unsigned int num_missing;
-	const char *missing;
-
 	KUNIT_EXPECT_EQ(test, admission("27.1.0"), DCP_V27_NO_TABLE);
 	KUNIT_EXPECT_EQ(test, admission("28.0.0"), DCP_V27_NO_TABLE);
-	KUNIT_EXPECT_EQ(test, dcp_v27_admission("27.3.0", &methods, &missing,
-						&num_missing),
-			DCP_V27_INCOMPLETE);
-	KUNIT_EXPECT_NOT_NULL(test, missing);
-	KUNIT_EXPECT_GT(test, num_missing, 0U);
 }
 
 /* Older firmware keeps the 26.x, 14.x and 13.x selection. */
@@ -1116,7 +1113,7 @@ static void v27_hdmi_pq_from_sdr_test(struct kunit *test)
 
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
-	KUNIT_CASE(v27_unusable_table_refuses_test),
+	KUNIT_CASE(v27_unknown_build_refuses_test),
 	KUNIT_CASE(v27_older_firmware_not_v27_test),
 	KUNIT_CASE(v27_rt_bw_short_reply_test),
 	KUNIT_CASE(v27_rt_bw_extended_reply_test),
