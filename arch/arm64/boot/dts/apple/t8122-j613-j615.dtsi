@@ -152,9 +152,11 @@
 / {
 	/*
 	 * Fanless, same die and the same six CPU die sensors on both: every
-	 * die sensor throttles both clusters, E weighted 3:1 and capped at
-	 * state 3. Trips as on the J700; sustainable-power from J613 and J615
-	 * load tests.
+	 * die sensor throttles both CPU clusters and the GPU as power actors,
+	 * E weighted 3:1 against P and GPU and capped at state 3. Control and
+	 * critical trips as on the J700; sustainable-power (6 W) from J613 and
+	 * J615 load tests; switch-on at 70 C lets cool GPU bursts reach S8
+	 * while smoothly sharing the 6 W budget well before the 110 C trip.
 	 */
 	thermal-zones {
 		cpu-e0-thermal {
@@ -165,7 +167,7 @@
 
 			trips {
 				cpu_e0_alert: trip-alert {
-					temperature = <58000>;
+					temperature = <70000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -203,6 +205,12 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_e0_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
@@ -214,7 +222,7 @@
 
 			trips {
 				cpu_e1_alert: trip-alert {
-					temperature = <58000>;
+					temperature = <70000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -252,6 +260,12 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_e1_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
@@ -263,7 +277,7 @@
 
 			trips {
 				cpu_p0_alert: trip-alert {
-					temperature = <58000>;
+					temperature = <70000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -301,6 +315,12 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p0_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
@@ -312,7 +332,7 @@
 
 			trips {
 				cpu_p1_alert: trip-alert {
-					temperature = <58000>;
+					temperature = <70000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -350,6 +370,12 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p1_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
@@ -361,7 +387,7 @@
 
 			trips {
 				cpu_p2_alert: trip-alert {
-					temperature = <58000>;
+					temperature = <70000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -399,6 +425,12 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p2_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
@@ -410,7 +442,7 @@
 
 			trips {
 				cpu_p3_alert: trip-alert {
-					temperature = <58000>;
+					temperature = <70000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -447,6 +479,12 @@
 						<&cpu_e2 THERMAL_NO_LIMIT 3>,
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
+				};
+
+				map2 {
+					trip = <&cpu_p3_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
 				};
 			};
 		};
