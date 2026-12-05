@@ -166,11 +166,13 @@ static void v27_idle_test_exit(void *data)
 
 static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_submit)
 {
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.0.0");
 	struct v27_idle_test *t;
 	struct apple_dcp *dcp;
 	struct device *dev;
 	int ret;
 
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	dev = drm_kunit_helper_alloc_device(test);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64));
@@ -188,7 +190,8 @@ static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_su
 	dcp->dev = dev;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->hw.v27_idle_cache = true;
-	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	dcp->v27_build = build;
+	dcp->v27_methods = build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	dcp->main_display = true;
 	dcp->panel.width_mm = 300;

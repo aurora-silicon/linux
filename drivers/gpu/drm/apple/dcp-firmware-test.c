@@ -446,13 +446,16 @@ static void dcp_ext_idle_s2r_disp_dart_gate(struct kunit *test)
 		.init_name = "dcp-ext-idle-test",
 		.of_node = &node,
 	};
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	dcp->dev = &dev;
 	dcp->hw = apple_dcp_hw_t8103_dcpext;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->v27_build = build;
+	dcp->v27_methods = build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	mutex_init(&dcp->hpd_mutex);
@@ -511,14 +514,17 @@ static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
 		.init_name = "dcp-ext-idle-audio-test",
 		.of_node = &node,
 	};
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	dcp->dev = &dev;
 	dcp->hw = apple_dcp_hw_t8142_dcpext;
 	dcp->hw.s2r_untested = false;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->v27_build = build;
+	dcp->v27_methods = build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	dcp->rtk = (void *)1;

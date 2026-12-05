@@ -124,7 +124,7 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
 	struct dcp_t6041_chain main_chain = { .is_main = true, .name = "disp0" };
 	struct device dev = {};
-	const struct dcp_method_entry *methods = iomfb_v27_methods("27.2.0");
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.2.0");
 	bool saved_stop = dcp_sleep_host_stop;
 	struct apple_dcp *saved_host = dcp_t6041_host;
 	bool saved_down = dcp_t6041_down;
@@ -137,7 +137,7 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 #endif
 
 	KUNIT_ASSERT_NOT_NULL(test, host);
-	KUNIT_ASSERT_NOT_NULL(test, methods);
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	mutex_init(&host->s2r_prewarm_lock);
 	dev_set_drvdata(&dev, host);
 	host->dev = &dev;
@@ -156,7 +156,8 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
 	host->t6041_power.main_chain = &main_chain;
 	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
-	host->v27_methods = methods;
+	host->v27_build = build;
+	host->v27_methods = build->methods;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
 	/* T6040 (M4 Pro) has the same display-power block: capable too. */
 	host->t6041_power.t6040 = true;
