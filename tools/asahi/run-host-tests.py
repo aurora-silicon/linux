@@ -533,6 +533,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('bail-on-render-seen', 'skip-render-prefix',
                                    'ignore-replay-parked', 'drop-active-dec',
                                    'drop-count-on-park'), []),
+    'g17-timestamp-wait-pruning-tests.py': [([], PASS)]
+        + mutations('--mutation', ('locked-fence-status', 'unpruned-same-chain',
+                                   'unpruned-cross-chain', 'double-probe',
+                                   'skip-settled-failure'), []),
     'g17-publication-lazy-tests.py': [([], PASS)]
         + mutations('--mutation', ('eager-activate', 'cycle-target-some',
                                    'skip-error-phase', 'defer-error-revoke',
