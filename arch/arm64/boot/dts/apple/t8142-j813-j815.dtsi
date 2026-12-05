@@ -367,6 +367,9 @@
 			 * stays firmware-driven and there is no Force Touch stage.
 			 */
 			actuator { };
+
+			/* Trackpad accelerometer (MTP interface 5 "tp-accel"). */
+			tp-accel { };
 		};
 	};
 };
