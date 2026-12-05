@@ -1425,10 +1425,11 @@ pub(super) struct Backend {
     render_depth: u8,
     /// Physical compute channels this owner may hold (up to three on M5 Pro, one elsewhere).
     compute_channels: u8,
-    /// The publication batch of this owner's last publication, finished and kept for the
-    /// next one ([`Backend::publication_batch`]).
+    /// Preallocated deferred-work batches reused across publications. Two slots cover
+    /// simultaneous direct/scheduler publishers without allocating during quarantine;
+    /// the mutex is a strict leaf lock taken only when a batch is acquired or returned.
     #[pin]
-    spare_batch: kernel::sync::Mutex<Option<DeferredBatch>>,
+    spare_batch: kernel::sync::Mutex<[Option<KBox<DeferredBatch>>; 2]>,
 }
 
 impl Backend {
@@ -1611,6 +1612,10 @@ impl Backend {
             return Err(EAGAIN);
         }
         drop(state);
+        let spare_batches = [
+            Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
+            Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
+        ];
         let admission = slot.pool().clone();
         Ok((
             Arc::pin_init(
@@ -1636,7 +1641,7 @@ impl Backend {
                     pairs: super::pairs::per_owner(),
                     render_depth: super::pairs::render_depth_for_device(shared.variant.m5_commands),
                     compute_channels: super::pairs::compute_channels_per_owner(),
-                    spare_batch <- kernel::new_mutex!(None, "g17::Backend::spare_batch"),
+                    spare_batch <- kernel::new_mutex!(spare_batches, "g17::Backend::spare_batch"),
                 }),
                 GFP_KERNEL,
             )?,
@@ -1644,22 +1649,12 @@ impl Backend {
         ))
     }
 
-    /// A publication batch: borrows the cached spare in place when uncontended, else allocates
-    /// a new one without blocking on the spare mutex.
-    pub(super) fn publication_batch(&self) -> Result<PublicationBatch<'_>> {
-        if let Some(guard) = self.spare_batch.try_lock() {
-            if guard.is_some() {
-                return Ok(PublicationBatch {
-                    storage: PublicationBatchStorage::Borrowed(guard),
-                    spare: &self.spare_batch,
-                });
-            }
-            drop(guard);
-        }
-        Ok(PublicationBatch {
-            storage: PublicationBatchStorage::Owned(DeferredBatch::publication()?),
-            spare: &self.spare_batch,
-        })
+    /// A lazy handle to this backend's preallocated publication batches.
+    /// Acquires no lock and performs no work unless a publication actually
+    /// defers events or enters a slow path.
+    #[inline]
+    pub(super) fn publication_batch(&self) -> PublicationBatch<'_> {
+        PublicationBatch::lazy(&self.spare_batch)
     }
 
     /// The shared aperture has exactly one builder. Other queues sleep without
@@ -2378,18 +2373,6 @@ impl DeferredBatch {
         batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS, GFP_KERNEL)?;
         Ok(batch)
     }
-    /// No room at all: allocates nothing.
-    fn empty() -> Self {
-        Self {
-            object_pool: None,
-            has_source_completions: false,
-            values: KVVec::new(),
-            bindings: KVVec::new(),
-            vacated: KVVec::new(),
-            render: KVVec::new(),
-            tvb: KVVec::new(),
-        }
-    }
     /// Holds nothing: finished, or never used.
     pub(super) fn is_idle(&self) -> bool {
         self.object_pool.is_none()
@@ -2543,58 +2526,84 @@ impl DeferredBatch {
     }
 }
 
-enum PublicationBatchStorage<'a> {
-    Borrowed(kernel::sync::MutexGuard<'a, Option<DeferredBatch>>),
-    Owned(DeferredBatch),
-}
-
-/// A [`DeferredBatch::publication`] lent by a [`Backend`]: borrows the cached batch in place
-/// under `spare` when uncontended (one lock, no moves), or owns a fresh batch that returns to
-/// `spare` on drop when idle and uncontended.
+/// A lazy handle to a [`DeferredBatch::publication`] borrowed from a [`Backend`]'s
+/// leaf-locked spare pool only when a publication defers work or enters a slow path.
+/// Healthy direct publications never lock `spare`, scan `is_idle`, or run `finish`.
 pub(super) struct PublicationBatch<'a> {
-    storage: PublicationBatchStorage<'a>,
-    spare: &'a kernel::sync::Mutex<Option<DeferredBatch>>,
+    spare: &'a kernel::sync::Mutex<[Option<KBox<DeferredBatch>>; 2]>,
+    batch: Option<KBox<DeferredBatch>>,
 }
-impl core::ops::Deref for PublicationBatch<'_> {
-    type Target = DeferredBatch;
-    fn deref(&self) -> &DeferredBatch {
-        match &self.storage {
-            PublicationBatchStorage::Borrowed(guard) => {
-                (**guard).as_ref().expect("borrowed PublicationBatch always holds Some")
-            }
-            PublicationBatchStorage::Owned(batch) => batch,
+impl<'a> PublicationBatch<'a> {
+    #[inline]
+    fn lazy(spare: &'a kernel::sync::Mutex<[Option<KBox<DeferredBatch>>; 2]>) -> Self {
+        Self { spare, batch: None }
+    }
+
+    #[inline]
+    pub(super) fn is_untouched(&self) -> bool {
+        self.batch.is_none()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn acquire_cold(&mut self) -> Result<&mut DeferredBatch> {
+        let taken = {
+            let mut spare = self.spare.lock();
+            spare[0].take().or_else(|| spare[1].take())
+        };
+        let batch = match taken {
+            Some(batch) => batch,
+            None => KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?,
+        };
+        Ok(&mut **self.batch.insert(batch))
+    }
+
+    #[inline]
+    pub(super) fn ensure(&mut self) -> Result<&mut DeferredBatch> {
+        if self.batch.is_none() {
+            return self.acquire_cold();
+        }
+        self.batch.as_mut().map(|batch| &mut **batch).ok_or(EINVAL)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn push(&mut self, value: super::completion::Deferred) -> Result {
+        self.ensure()?.push(value)
+    }
+
+    #[inline]
+    pub(super) fn finish_batch(&mut self) {
+        if let Some(batch) = self.batch.as_mut() {
+            batch.finish();
         }
     }
-}
-impl core::ops::DerefMut for PublicationBatch<'_> {
-    fn deref_mut(&mut self) -> &mut DeferredBatch {
-        match &mut self.storage {
-            PublicationBatchStorage::Borrowed(guard) => {
-                (**guard).as_mut().expect("borrowed PublicationBatch always holds Some")
-            }
-            PublicationBatchStorage::Owned(batch) => batch,
+
+    #[cold]
+    #[inline(never)]
+    fn return_cold(
+        spare: &kernel::sync::Mutex<[Option<KBox<DeferredBatch>>; 2]>,
+        batch: KBox<DeferredBatch>,
+    ) {
+        if !batch.is_idle() {
+            return;
+        }
+        let mut guard = spare.lock();
+        if guard[0].is_none() {
+            guard[0] = Some(batch);
+        } else if guard[1].is_none() {
+            guard[1] = Some(batch);
+        } else {
+            drop(guard);
+            drop(batch);
         }
     }
 }
 impl Drop for PublicationBatch<'_> {
+    #[inline]
     fn drop(&mut self) {
-        match &mut self.storage {
-            PublicationBatchStorage::Borrowed(guard) => {
-                // A batch still holding work drops it here, as an unlent batch would.
-                if !(**guard).as_ref().is_some_and(DeferredBatch::is_idle) {
-                    let _ = (**guard).take();
-                }
-            }
-            PublicationBatchStorage::Owned(owned) => {
-                let batch = core::mem::replace(owned, DeferredBatch::empty());
-                if batch.is_idle() {
-                    if let Some(mut spare) = self.spare.try_lock() {
-                        if spare.is_none() {
-                            *spare = Some(batch);
-                        }
-                    }
-                }
-            }
+        if let Some(batch) = self.batch.take() {
+            Self::return_cold(self.spare, batch);
         }
     }
 }
@@ -3446,7 +3455,7 @@ impl Backend {
         &self,
         packet: &Arc<super::job::Packet>,
         required: super::freelist::ComputeCapacity,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Option<Result> {
         let m5 = self.context.is_m5();
         let has_sources = packet.completion.sources().is_some();
@@ -4018,23 +4027,16 @@ impl Backend {
             packet.set_early_result(Err(ECANCELED));
             return true;
         }
-        let mut deferred = match self.publication_batch() {
-            Ok(deferred) => deferred,
-            Err(error) => {
-                if packet.completion.status().get() != 0 {
-                    <Self as super::job::Backend>::fail_vm(self, error);
-                }
-                packet.completion.fail_unpublished(error);
-                packet.set_early_result(Err(error));
-                return true;
-            }
-        };
+        let mut deferred = self.publication_batch();
         let result = match self.compute_direct_packet(packet, &mut deferred) {
             Some(result) => result,
-            None => self.compute_inline(packet, &mut deferred),
+            None => match deferred.ensure() {
+                Ok(batch) => self.compute_inline(packet, batch),
+                Err(error) => Err(error),
+            },
         };
         if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
-            deferred.finish();
+            deferred.finish_batch();
             packet.abandon_publication();
             return false;
         }
@@ -4046,7 +4048,7 @@ impl Backend {
     fn compute_direct_packet(
         &self,
         packet: &Arc<super::job::Packet>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Option<Result> {
         let required = match self.compute_capacity(&packet.command) {
             Ok(required) => required,
@@ -4191,13 +4193,14 @@ impl Backend {
     fn compute_packet(
         &self,
         packet: &Arc<super::job::Packet>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Result {
         packet.check_dependencies()?;
         let required = self.compute_capacity(&packet.command)?;
         if let Some(result) = self.compute_direct(packet, required, deferred) {
             return result;
         }
+        let deferred = deferred.ensure()?;
         // A bound queue needs none of ensure_compute's admission passes. Try
         // without them; the publication section below checks the same state.
         // Every retry blocks on the release that ends its wait: retirement
@@ -4890,45 +4893,52 @@ mod shared_capacity_tests {
 
     #[test]
     fn a_publication_batch_comes_back_only_when_idle() {
-        let spare = KBox::pin_init(kernel::new_mutex!(None::<DeferredBatch>), GFP_KERNEL).unwrap();
-        let lend = |batch| PublicationBatch {
-            storage: PublicationBatchStorage::Owned(batch),
-            spare: &spare,
-        };
-        let first = DeferredBatch::publication().unwrap();
-        let kept = first.values.as_ptr();
-        drop(lend(first));
-        // Uncontended borrow reuses the cached batch in place, and an idle owned
-        // fallback dropped while the borrow is held drops without blocking on `spare`.
+        let first = KBox::new(DeferredBatch::publication().unwrap(), GFP_KERNEL).unwrap();
+        let second = KBox::new(DeferredBatch::publication().unwrap(), GFP_KERNEL).unwrap();
+        let ptr_first = first.values.as_ptr();
+        let ptr_second = second.values.as_ptr();
+        let spare = KBox::pin_init(
+            kernel::new_mutex!([Some(first), Some(second)]),
+            GFP_KERNEL,
+        )
+        .unwrap();
+
+        // An untouched batch never acquires the spare mutex (even while held) and drops as a no-op.
         {
-            let borrowed = PublicationBatch {
-                storage: PublicationBatchStorage::Borrowed(spare.try_lock().unwrap()),
-                spare: &spare,
-            };
-            assert_eq!(borrowed.values.as_ptr(), kept);
-            drop(lend(DeferredBatch::publication().unwrap()));
+            let _held = spare.lock();
+            let mut untouched = PublicationBatch::lazy(&spare);
+            assert!(untouched.is_untouched());
+            untouched.finish_batch();
+            drop(untouched);
         }
-        assert_eq!(spare.lock().as_ref().unwrap().values.as_ptr(), kept);
-        // Holding work on a borrowed batch drops it instead of keeping it.
+        assert_eq!(spare.lock()[0].as_ref().unwrap().values.as_ptr(), ptr_first);
+        assert_eq!(spare.lock()[1].as_ref().unwrap().values.as_ptr(), ptr_second);
+
+        // Two simultaneous lazy handles pop both preallocated slots and return them when idle.
         {
-            let mut busy = PublicationBatch {
-                storage: PublicationBatchStorage::Borrowed(spare.try_lock().unwrap()),
-                spare: &spare,
-            };
-            busy.has_source_completions = true;
+            let mut a = PublicationBatch::lazy(&spare);
+            let mut b = PublicationBatch::lazy(&spare);
+            assert_eq!(a.ensure().unwrap().values.as_ptr(), ptr_first);
+            assert_eq!(b.ensure().unwrap().values.as_ptr(), ptr_second);
+            assert!(!a.is_untouched() && !b.is_untouched());
+            assert!(spare.lock()[0].is_none() && spare.lock()[1].is_none());
+            // A third concurrent handle allocates off-lock and drops when both slots are full.
+            let mut c = PublicationBatch::lazy(&spare);
+            let _ = c.ensure().unwrap();
+            drop(a);
+            drop(b);
+            drop(c);
         }
-        assert!(spare.lock().is_none());
-        // Holding work on an owned batch drops it instead of keeping it.
-        let mut busy = lend(DeferredBatch::publication().unwrap());
-        busy.has_source_completions = true;
-        drop(busy);
-        assert!(spare.lock().is_none());
-        // Two owned batches lent at once: the first one back stays.
-        let (a, b) = (DeferredBatch::publication().unwrap(), DeferredBatch::publication().unwrap());
-        let kept = a.values.as_ptr();
-        drop(lend(a));
-        drop(lend(b));
-        assert_eq!(spare.lock().as_ref().unwrap().values.as_ptr(), kept);
+        assert_eq!(spare.lock()[0].as_ref().unwrap().values.as_ptr(), ptr_first);
+        assert_eq!(spare.lock()[1].as_ref().unwrap().values.as_ptr(), ptr_second);
+
+        // A non-idle batch is dropped instead of returning to the spare pool.
+        {
+            let mut busy = PublicationBatch::lazy(&spare);
+            busy.ensure().unwrap().has_source_completions = true;
+        }
+        assert!(spare.lock()[0].is_none());
+        assert_eq!(spare.lock()[1].as_ref().unwrap().values.as_ptr(), ptr_second);
     }
 
     #[test]

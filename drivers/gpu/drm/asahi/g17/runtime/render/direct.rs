@@ -10,7 +10,7 @@
 //! and the doorbell. While the pair is lent, the event worker skips it, so no
 //! retirement can complete its commands or their free-list references.
 
-use super::super::{Backend, DeferredBatch};
+use super::super::{Backend, PublicationBatch};
 use super::observe::FastRenderOutcome;
 use crate::g17::{
     job::Packet,
@@ -437,7 +437,7 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         slot: u8,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Option<Result> {
         if packet.is_published()
             || packet.cancel_requested()
