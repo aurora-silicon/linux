@@ -1926,6 +1926,7 @@ impl Backend {
     fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
         admission.check()?;
         self.admission_open()?;
+        let min_span = self.compute_lower_span(required);
         loop {
             match self.shared_compute(admission) {
                 Err(error) if error == EAGAIN => continue,
@@ -1958,7 +1959,7 @@ impl Backend {
                     Err(error) if error == ENOSPC => {
                         drop(state);
                         drop(lease);
-                        self.wait_channels(observed, admission, true)?;
+                        self.wait_channels(observed, admission, true, min_span)?;
                         continue;
                     }
                     result => result?,
@@ -1980,7 +1981,7 @@ impl Backend {
                                 drop(state);
                                 drop(reclaimed);
                                 drop(lease);
-                                self.wait_channels(observed, admission, false)?;
+                                self.wait_channels(observed, admission, false, min_span)?;
                                 continue;
                             }
                             Err(error) if error == ENOSPC => {
@@ -2025,7 +2026,7 @@ impl Backend {
                         Some(false) => continue,
                         None => {
                             drop(lease);
-                            self.wait_channels(observed, admission, true)?;
+                            self.wait_channels(observed, admission, true, min_span)?;
                             continue;
                         }
                     }
@@ -2098,7 +2099,7 @@ impl Backend {
             }
             drop(lease);
             if result == Err(ENOSPC) {
-                self.wait_channels(observed, admission, true)?;
+                self.wait_channels(observed, admission, true, min_span)?;
                 continue;
             }
             if result != Err(EAGAIN) { return result; }
@@ -2310,10 +2311,11 @@ impl DeferredBatch {
     fn publication() -> Result<Self> {
         Self::with_capacity(2 * Self::DEPTH, 0)
     }
-    /// The reclaim transaction of a capacity wait: also room for the backing of
-    /// every render pool it gives back, which `finish` frees off-lock.
+    /// The reclaim transaction of a capacity wait: also room for every vacated
+    /// compute pool and render pool it gives back, which `finish` frees off-lock.
     fn reclaim() -> Result<Self> {
         let mut batch = Self::publication()?;
+        batch.vacated = KVVec::with_capacity(QIDS, GFP_KERNEL)?;
         batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS, GFP_KERNEL)?;
         Ok(batch)
     }
@@ -4615,11 +4617,60 @@ impl Registry {
     }
 }
 
+/// Minimum lower-VA span required for a render pool on this GPU shape, floored
+/// at the 44-block [`super::freelist::RENDER_POOL_SPAN`].
+pub(super) fn render_pool_lower_span(active_cores: u32, clusters: u32, requested: usize) -> u64 {
+    let base = super::fw::render_rt::base_blocks(active_cores, clusters)
+        .unwrap_or(super::fw::freelist::RENDER_BLOCKS);
+    super::freelist::pool_span(base.max(requested)).max(super::freelist::RENDER_POOL_SPAN)
+}
+
+/// Minimum lower-VA span required for a compute pool on this GPU shape, floored
+/// at the 44-block [`super::freelist::RENDER_POOL_SPAN`].
+pub(super) fn compute_pool_lower_span(
+    active_cores: u32,
+    compute_blocks: usize,
+    requested: usize,
+) -> u64 {
+    let base = super::fw::compute_pool::base_blocks(compute_blocks, active_cores)
+        .unwrap_or(super::fw::freelist::COMPUTE_BLOCKS);
+    super::freelist::pool_span(base.max(requested)).max(super::freelist::RENDER_POOL_SPAN)
+}
+
 impl Backend {
-    /// Compute admission without a channel: give back what pressure allows, then block until a
-    /// channel is released after `observed` (sampled before the failed check).
-    fn wait_channels(&self, observed: u64, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
-        self.reclaim_capacity(admission, reclaim_backing)?;
+    fn compute_lower_span(&self, required: super::freelist::ComputeCapacity) -> u64 {
+        let requested = match required {
+            super::freelist::ComputeCapacity::Blocks(blocks) => blocks,
+            super::freelist::ComputeCapacity::M5(_) => 0,
+        };
+        compute_pool_lower_span(
+            self.shared.active_cores,
+            self.shared.compute_blocks,
+            requested,
+        )
+    }
+
+    pub(super) fn render_lower_span(&self) -> u64 {
+        render_pool_lower_span(
+            self.shared.active_cores,
+            self.shared.clusters,
+            self.context.render_blocks(),
+        )
+    }
+
+    /// Compute admission without a channel: give back what pressure allows, then
+    /// retry immediately if backing was freed or block until a channel is released
+    /// after `observed` (sampled before the failed check).
+    fn wait_channels(
+        &self,
+        observed: u64,
+        admission: &Admission<'_>,
+        reclaim_backing: bool,
+        min_span: u64,
+    ) -> Result {
+        if self.reclaim_capacity(admission, reclaim_backing, min_span)? {
+            return Ok(());
+        }
         self.wait_release(&self.shared.channels, observed, admission)
     }
 
@@ -4650,9 +4701,9 @@ impl Backend {
     }
 
     /// The shared lower window refuses free-list backing, or has no room for one
-    /// more render pool: idle render pools are worth giving back. Never on M5,
-    /// which places and reclaims its pools by identity.
-    fn lower_window_short(&self) -> bool {
+    /// more pool of `min_span` bytes: idle render pools are worth giving back.
+    /// Never on M5, which places and reclaims its pools by identity.
+    fn lower_window_short(&self, min_span: u64) -> bool {
         if self.context.is_m5() {
             return false;
         }
@@ -4666,18 +4717,24 @@ impl Backend {
                 None => return false,
             }
         };
+        let threshold = min_span.max(super::freelist::RENDER_POOL_SPAN);
         // Off the device mutex: this takes the address space's lock.
         uat.kernel_lower_vm()
             .capacity(uat.kernel_lower_dynamic_range())
-            .is_ok_and(|(_, largest)| largest < super::freelist::RENDER_POOL_SPAN)
+            .is_ok_and(|(_, largest)| largest < threshold)
     }
 
     /// Reclaim steps of a capacity wait that never sleep: observe consumed pool releases and,
-    /// under backing pressure, give idle pools back.
-    fn reclaim_capacity(&self, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
+    /// under backing pressure, give idle pools back. Returns whether any backing was freed.
+    fn reclaim_capacity(
+        &self,
+        admission: &Admission<'_>,
+        reclaim_backing: bool,
+        min_span: u64,
+    ) -> Result<bool> {
         admission.check()?;
         let mut deferred = DeferredBatch::reclaim()?;
-        let pools = reclaim_backing && self.lower_window_short();
+        let pools = reclaim_backing && self.lower_window_short(min_span);
         let result: Result = (|| {
             // A short reclaim transaction obeys the same session/epoch gate as
             // publication. Never keep this lease while sleeping for capacity.
@@ -4704,13 +4761,20 @@ impl Backend {
             }
             Ok(())
         })();
+        let freed = !deferred.render.is_empty()
+            || !deferred.vacated.is_empty()
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed {
+            self.shared.channels.notify();
+        }
         self.shared.queue_events();
         match result {
             Err(error) if error == EAGAIN => {}
             result => result?,
         }
-        admission.check()
+        admission.check()?;
+        Ok(freed)
     }
 }
 
@@ -4794,8 +4858,28 @@ mod shared_capacity_tests {
 
     #[test]
     fn a_reclaim_has_room_for_the_render_pools_it_gives_back() {
-        assert!(!DeferredBatch::publication().unwrap().render_backing_room());
-        assert!(DeferredBatch::reclaim().unwrap().render_backing_room());
+        let publication = DeferredBatch::publication().unwrap();
+        let reclaim = DeferredBatch::reclaim().unwrap();
+        assert!(!publication.render_backing_room());
+        assert!(!publication.vacated_room());
+        assert!(reclaim.render_backing_room());
+        assert!(reclaim.vacated_room());
+    }
+
+    #[test]
+    fn lower_pool_span_scales_with_gpu_shape() {
+        use super::super::freelist::{pool_span, RENDER_POOL_SPAN};
+        assert_eq!(render_pool_lower_span(5, 1, 44), RENDER_POOL_SPAN);
+        assert_eq!(compute_pool_lower_span(5, 21, 0), RENDER_POOL_SPAN);
+        assert_eq!(render_pool_lower_span(20, 2, 44), RENDER_POOL_SPAN);
+        assert_eq!(compute_pool_lower_span(20, 21, 0), pool_span(60));
+        assert_eq!(render_pool_lower_span(32, 4, 44), pool_span(96));
+        assert_eq!(compute_pool_lower_span(32, 96, 0), pool_span(96));
+        assert_eq!(render_pool_lower_span(40, 4, 44), pool_span(120));
+        assert_eq!(compute_pool_lower_span(40, 160, 0), pool_span(160));
+        assert_eq!(compute_pool_lower_span(40, 160, 192), pool_span(192));
+        assert!(render_pool_lower_span(40, 4, 44) > RENDER_POOL_SPAN);
+        assert!(compute_pool_lower_span(40, 160, 0) > render_pool_lower_span(40, 4, 44));
     }
 
     #[test]
