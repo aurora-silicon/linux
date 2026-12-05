@@ -3,17 +3,15 @@
 /* Logical peer allocation for a merged mode. This only reserves an otherwise
  * unrouted DCP; it never replaces a physical route.
  */
-static bool peer_allocation_probe = true;
-module_param(peer_allocation_probe, bool, 0444);
-MODULE_PARM_DESC(peer_allocation_probe, "Firmware27 logical peer allocation for merged modes (default: on)");
-
 /*
- * The platform limit on merged modes (dcp_fabric_merged_fits()) holds on the
- * board it has run on, for the J714s's T6050 external display processors.
+ * The platform limit on merged modes (dcp_fabric_merged_fits()) holds for the
+ * external display processors whose node says so (apple,merged-mode-limit).
  */
 static bool dcp_peer_limit_applies(struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp_j714s_ext(dcp->dev);
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") &&
+	       of_property_read_bool(dcp->dev->of_node, "apple,merged-mode-limit");
 }
 
 /*
@@ -68,8 +66,7 @@ void dcp_peer_limit_update_v27(struct drm_device *drm)
 	unsigned int n = 0, i;
 	struct drm_crtc *crtc;
 
-	/* Neither a board without the limit nor a device without CRTCs. */
-	if (!of_machine_is_compatible("apple,j714s") || !drm->mode_config.num_crtc)
+	if (!drm->mode_config.num_crtc)
 		return;
 	scoped_guard(mutex, &dcp_peer_lock) {
 		drm_for_each_crtc(crtc, drm) {
@@ -112,7 +109,7 @@ bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 	struct apple_dcp *peer;
 
 	guard(mutex)(&dcp_peer_lock);
-	if (!peer_allocation_probe || dcp->peer_unbinding || dcp->crashed)
+	if (dcp->peer_unbinding || dcp->crashed)
 		return false;
 	peer = dcp->peer_reserved ?: dcp->peer_owner;
 	if (!peer || peer->peer_unbinding || peer->crashed)
@@ -182,8 +179,6 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * status has a field of its own, leaving the request hints unchanged.
 	 */
 	r->status = 0;
-	if (!peer_allocation_probe)
-		return 0;
 	if (!of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") ||
 	    port->unit || !dcp->crtc)
 		return 0;
