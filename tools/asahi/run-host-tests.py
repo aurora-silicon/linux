@@ -209,6 +209,9 @@ ASAHI_TESTS = {
                                    'no-forget-owner-release'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-range-tests.py': [([], PASS)],
+    'asahi-residency-accounting-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-before-floor', 'drop-overhead-subtract',
+                                   'allow-underflow'), out()),
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
     # every-dart mutation waits it out on every locked DART, not just the display's.
     'apple-dart-tlb-stall-tests.py': [(['--dtc', '{dtc}'], PASS),
@@ -359,6 +362,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
                                      'ignore-hdmia', 'ignore-secure-port',
                                      'early-pm-register'), []),
+    # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
+    'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
     # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
@@ -394,6 +400,7 @@ ASAHI_TESTS = {
                                    'split-teardown-no-clear-clock-held'), []),
     'dcp-bw-scratch-window-tests.py': [([], PASS)] + mutations('--mutation', ('old-check', 'start-only'), []),
     'clpc-gpu-demand-tests.py': [([], PASS)],
+    'clpc-gpu-get-tests.py': [(out(), PASS)],
     'clpc-ane-cpu-opp-tests.py': [([], PASS)] + mutations('--mutation', ('any-cpu', 'hz', 'leak', 'u32', 'no-parent'), []),
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
         (out() + ['--old-ref', '677be395b9d2e15d98696107ebf88191f08efbf9'], PASS)],
@@ -563,6 +570,10 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound', 'idle-counts-submitted'), []),
+    'g17-feed-tests.py': [([], PASS)]
+        + mutations('--mutation', ('global-last-end', 'decay-subsumed', 'drop-turnaround',
+                                   'no-hold-hysteresis', 'drop-busy-cap', 'unconditional-ctx-prev',
+                                   'fixed-tick-cap'), []),
     'g17-command-inputs-tests.py': [([], PASS)]
         + mutations('--mutation', ('wait-on-covered', 'always-share'), []),
     'g17-inline-cross-engine-tests.py': [([], PASS)]
@@ -642,6 +653,12 @@ ASAHI_TESTS = {
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
+    'g17-render-submit-fastpath-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-occupied-set', 'drop-occupied-clear',
+                                   'try-acquire-skips-quarantine',
+                                   'dep-status-uses-fence-clone',
+                                   'status-ignores-terminal',
+                                   'programs-always-heap'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',
@@ -665,6 +682,9 @@ ASAHI_TESTS = {
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-populate', 'no-unregister', 'late-unregister', 'every-bind-looks',
                        'unlocked-look-check', 'refuse', 'mem-pct-refuses'], []),
+    'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
+                       'not-reported'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],

@@ -291,9 +291,9 @@ fn pool() -> Arc<Pool> {
     let mut state = State::new();
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = 1000 + slot as u64;
+        state.set_owner(slot, 1000 + slot as u64);
     }
-    state.owners[19] = OWNER;
+    state.set_owner(19, OWNER);
     Arc::new(Pool { state: Mutex::new(state), wakes: AtomicUsize::new(0) })
 }
 fn lease(pool: &Arc<Pool>, owner: u64) -> RenderLease {

@@ -379,6 +379,8 @@ struct cd321x { struct tps6598x tps; struct cd321x_status update_status;
 /* The disconnect/transaction fixtures use the native H17 machine. */
 #define device_is_compatible(dev, name) (!strcmp((name), "apple,sn201202x"))
 #define of_machine_is_compatible(name) (!strcmp((name), "apple,t8140"))
+/* The J700 ports' DT, as in t8140-j700.dts */
+#define device_property_read_bool(dev, name) (!strcmp((name), "apple,no-dp-sid-update"))
 #define le32_to_cpu(v) (v)
 #define cpu_to_le32(v) (v)
 #ifndef DP_STATUS_HPD_STATE
