@@ -361,8 +361,8 @@ mod boundary {
 }
 struct Stage{result:Result,visible:bool}
 // Record the CLPC work boundary without running the power governor or transport.
-#[derive(Default)]struct Power{work:Vec<bool>}
-impl Power{fn report_work(&mut self,in_flight:bool){self.work.push(in_flight);}}
+#[derive(Default)]struct Power{work:Vec<bool>,publications:usize}
+impl Power{fn report_work(&mut self,in_flight:bool){self.work.push(in_flight);}fn report_publishing(&mut self){self.publications+=1;}}
 struct Firmware{
     session:Session,objects:Checks,recovery:Recovery,engine:Engine,slots:Slots,pools:Pools,power:Power,
     unavailable:Vec<(usize,Error)>,stages:VecDeque<Stage>,retained:Vec<u32>,attempted:Vec<u32>,fail_stops:u32,
@@ -544,8 +544,9 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
     #[test]fn nothing_is_published_during_a_system_sleep(){
         let mut f=firmware(vec![job(1,false,0,Ok(()))],vec![(Ok(()),true)]);f.session.shared.sleeping.store(true,Ordering::Relaxed);
         let mut done=vec![];assert_eq!(f.publish(&mut done),Ok(()));
-        assert!(done.is_empty());assert!(f.attempted.is_empty());assert_eq!(f.engine.pending.len(),1);assert!(f.power.work.is_empty());
+        assert!(done.is_empty());assert!(f.attempted.is_empty());assert_eq!(f.engine.pending.len(),1);assert!(f.power.work.is_empty());assert_eq!(f.power.publications,0);
         f.session.shared.sleeping.store(false,Ordering::Relaxed);assert_eq!(f.publish(&mut done),Ok(()));assert_eq!(f.attempted,[1]);
+        assert_eq!(f.power.publications,1);
     }
     #[test]fn batched_compute_publications_coalesce_to_one_doorbell(){
         let vm1=mk_vm(1);

@@ -264,6 +264,8 @@ pub(super) struct Registry {
     render: render::RenderState,
     identities: queue::Identities,
     compute: KVec<Option<ComputeEntry>>,
+    /// Bit `slot` is set while `compute[slot]` is `Some(_)`.
+    compute_occupied_mask: u128,
     pub(super) compute_building: bool,
     compute_scheduler_building: bool,
     replay_outer_wait: Option<u64>,
@@ -322,6 +324,7 @@ impl Registry {
                 }
                 compute
             },
+            compute_occupied_mask: 0,
             compute_building: false,
             compute_scheduler_building: false,
             replay_outer_wait: None,
@@ -356,6 +359,16 @@ impl Registry {
             .flatten()
             .filter_map(|entry| entry.queue.as_deref())
             .find(|queue| queue.owner() == Some(owner) && queue.is_primary())
+    }
+
+    /// Whether `owner` currently holds any bound sibling compute channel (`!is_primary()`).
+    /// Callers must not hold any compute [`QueueGuard`].
+    fn owner_has_sibling(&self, owner: u64) -> bool {
+        self.compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.owner() == Some(owner) && !queue.is_primary())
     }
 
     pub(super) fn compute_for_packet(
@@ -704,7 +717,7 @@ impl Registry {
     /// the requester waits for the vacant queue.
     pub(super) fn rebind_compute(&mut self, owner: u64, context: &Arc<Context>, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result<Rebind> {
         admission.check()?;
-        if let Some(queue) = self.compute(owner) {
+        if let Some(queue) = self.compute_primary(owner) {
             let matches = queue.matches(owner, queue.qid(), context)?;
             let fits = queue.pool_fits(required);
             drop(queue);
@@ -754,18 +767,39 @@ impl Registry {
             self.give_back_foreign(qid)?;
             return Err(ENOSPC);
         }
-        let idle = self
-            .compute
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.queue.as_deref())
-            .filter(|queue| queue.shareable())
-            .filter(|queue| !queue.context().is_some_and(|bound| teardown.releasing(bound)))
-            // A channel serving the requester's VM first, then the best fit, then the longest idle.
-            .map(|queue| ((!queue.pool_serves(vm), !queue.pool_fits(required), queue.last_published()), queue.qid()))
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, qid)| qid);
-        let Some(qid) = idle else { return Err(ENOSPC); };
+        // Preserve a multi-channel owner's primary channel while any sibling stays bound:
+        // steal idle siblings first, and drop each cell guard before scanning for siblings.
+        let mut best: Option<((bool, bool, u64), u8)> = None;
+        for entry in self.compute.iter().flatten() {
+            let candidate = {
+                let Some(queue) = entry.queue.as_deref() else {
+                    continue;
+                };
+                if !queue.shareable()
+                    || queue.context().is_some_and(|bound| teardown.releasing(bound))
+                {
+                    continue;
+                }
+                (
+                    queue.is_primary(),
+                    queue.owner(),
+                    // Prefer a channel serving the requester's VM, then best fit,
+                    // then the longest idle.
+                    (!queue.pool_serves(vm), !queue.pool_fits(required), queue.last_published()),
+                    queue.qid(),
+                )
+            };
+            if candidate.0
+                && candidate.1.is_some_and(|bound| self.owner_has_sibling(bound))
+            {
+                continue;
+            }
+            let item = (candidate.2, candidate.3);
+            if best.is_none_or(|current| item.0 < current.0) {
+                best = Some(item);
+            }
+        }
+        let Some((_, qid)) = best else { return Err(ENOSPC); };
         admission.check()?;
         {
             let mut queue = self
@@ -809,7 +843,9 @@ impl Registry {
         {
             return Readiness::Progress;
         }
-        if let (Some((context, required)), Some(queue)) = (query, self.compute(owner).filter(|_| owner != 0)) {
+        if let (Some((context, required)), Some(queue)) =
+            (query, self.compute_primary(owner).filter(|_| owner != 0))
+        {
             return if queue.spared_pending() {
                 Readiness::Progress
             } else if !matches!(queue.matches(owner, queue.qid(), context), Ok(true)) {
@@ -822,15 +858,29 @@ impl Registry {
             };
         }
         let teardown = &self.teardown;
-        let available = self
-            .compute
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.queue.as_deref())
-            .any(|queue| {
-                (queue.reusable() || queue.shareable() || queue.can_rearm())
-                    && !queue.context().is_some_and(|bound| teardown.releasing(bound))
-            });
+        let mut available = false;
+        for entry in self.compute.iter().flatten() {
+            let check = {
+                let Some(queue) = entry.queue.as_deref() else {
+                    continue;
+                };
+                if queue.context().is_some_and(|bound| teardown.releasing(bound)) {
+                    continue;
+                }
+                if queue.reusable() || queue.can_rearm() {
+                    available = true;
+                    break;
+                }
+                if !queue.shareable() {
+                    continue;
+                }
+                (queue.is_primary(), queue.owner())
+            };
+            if !check.0 || !check.1.is_some_and(|bound| self.owner_has_sibling(bound)) {
+                available = true;
+                break;
+            }
+        }
         if available || self.compute_qid_fits() {
             Readiness::Ready
         } else {
@@ -1101,6 +1151,7 @@ impl Registry {
             reservation,
             queue: ComputeSlot::new()?,
         });
+        self.compute_occupied_mask |= 1u128 << slot;
         Ok(reservation)
     }
 
@@ -1153,6 +1204,7 @@ impl Registry {
         self.reserved(reservation)?;
         self.qids.cancel_unpublished(reservation.id)?;
         self.compute[reservation.slot] = None;
+        self.compute_occupied_mask &= !(1u128 << reservation.slot);
         self.note_build_room();
         Ok(())
     }
@@ -1256,6 +1308,7 @@ impl Registry {
                 if unpublished {
                     self.qids.cancel_unpublished(entry.reservation.id)?;
                     self.compute[slot] = None;
+                    self.compute_occupied_mask &= !(1u128 << slot);
                     self.note_build_room();
                 }
             }
@@ -1766,7 +1819,7 @@ impl Backend {
             let state = self.shared.state.lock();
             let firmware = state.as_ref().ok_or(ENODEV)?;
             // Drop the lookup guard before scanning the owner's cells.
-            if firmware.queues.compute(self.owner).is_none() {
+            if firmware.queues.compute_primary(self.owner).is_none() {
                 // Shared away already: build_compute binds a channel, so allocate nothing here.
                 return Err(EAGAIN);
             }
@@ -1926,6 +1979,7 @@ impl Backend {
     fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
         admission.check()?;
         self.admission_open()?;
+        let min_span = self.compute_lower_span(required);
         loop {
             match self.shared_compute(admission) {
                 Err(error) if error == EAGAIN => continue,
@@ -1958,7 +2012,7 @@ impl Backend {
                     Err(error) if error == ENOSPC => {
                         drop(state);
                         drop(lease);
-                        self.wait_channels(observed, admission, true)?;
+                        self.wait_channels(observed, admission, true, min_span)?;
                         continue;
                     }
                     result => result?,
@@ -1980,7 +2034,7 @@ impl Backend {
                                 drop(state);
                                 drop(reclaimed);
                                 drop(lease);
-                                self.wait_channels(observed, admission, false)?;
+                                self.wait_channels(observed, admission, false, min_span)?;
                                 continue;
                             }
                             Err(error) if error == ENOSPC => {
@@ -2025,7 +2079,7 @@ impl Backend {
                         Some(false) => continue,
                         None => {
                             drop(lease);
-                            self.wait_channels(observed, admission, true)?;
+                            self.wait_channels(observed, admission, true, min_span)?;
                             continue;
                         }
                     }
@@ -2098,7 +2152,7 @@ impl Backend {
             }
             drop(lease);
             if result == Err(ENOSPC) {
-                self.wait_channels(observed, admission, true)?;
+                self.wait_channels(observed, admission, true, min_span)?;
                 continue;
             }
             if result != Err(EAGAIN) { return result; }
@@ -2310,10 +2364,11 @@ impl DeferredBatch {
     fn publication() -> Result<Self> {
         Self::with_capacity(2 * Self::DEPTH, 0)
     }
-    /// The reclaim transaction of a capacity wait: also room for the backing of
-    /// every render pool it gives back, which `finish` frees off-lock.
+    /// The reclaim transaction of a capacity wait: also room for every vacated
+    /// compute pool and render pool it gives back, which `finish` frees off-lock.
     fn reclaim() -> Result<Self> {
         let mut batch = Self::publication()?;
+        batch.vacated = KVVec::with_capacity(QIDS, GFP_KERNEL)?;
         batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS, GFP_KERNEL)?;
         Ok(batch)
     }
@@ -2609,8 +2664,8 @@ impl compute::Host for ComputeHost<'_> {
     fn note_submission(&mut self) -> Result {
         let now = super::now_ns();
         self.shared.note_submitter();
-        self.port.note_gpu_activity();
-        self.shared.note_gpu_activity();
+        self.port.note_gpu_activity_at(now);
+        self.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, super::fence::waiters());
         self.effort.note_compute_waiters(now, super::fence::compute_waiters());
@@ -3036,6 +3091,10 @@ impl super::Firmware {
         masks: Option<[u64; 2]>,
         deferred: &mut DeferredBatch,
     ) -> Result<ComputeScan> {
+        let mut occupied = self.queues.compute_occupied_mask;
+        if occupied == 0 {
+            return Ok(ComputeScan::default());
+        }
         let state = super::recovery::Memory::recovery_state(&self.init)?;
         let generation = self.recovery.generation();
         let registry = &mut self.queues;
@@ -3050,11 +3109,16 @@ impl super::Firmware {
         // Every queue's pending identities are staged, not only the ones this batch
         // retires: the scan passes each new record once, and a queue retired by a later
         // batch finds its observation already latched.
-        for (index, entry) in registry.compute.iter().enumerate() {
-            let Some(queue) = entry.as_ref().and_then(|entry| entry.queue.as_deref()) else {
+        while occupied != 0 {
+            let index = occupied.trailing_zeros() as usize;
+            let bit = 1u128 << index;
+            occupied &= !bit;
+            let Some(queue) = registry.compute[index]
+                .as_ref()
+                .and_then(|entry| entry.queue.as_deref())
+            else {
                 continue;
             };
-            let bit = 1u128.checked_shl(index as u32).unwrap_or(0);
             let slot_requested = queue.request_observations(&mut registry.observations)?;
             requested |= slot_requested;
             if slot_requested || queue.needs_scan_retire(masks) {
@@ -3387,45 +3451,47 @@ impl Backend {
         if let Err(error) = packet.check_firmware_producers() {
             return Some(Err(error));
         }
-        let cells = self.direct.lock().clone();
-        let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
-        if cached_count != bound_count || cells[0].is_none() {
-            return None;
-        }
-        let target_qid = cells[0].as_ref()?.qid()?;
         let lease = self.shared.preparations.try_enter().ok()?;
         let port = self.shared.port(&lease)?;
         if self.shared.crashed.load(Ordering::Acquire) || port.recovery_state().ok()? != 0 {
             return None;
         }
         let generation = port.generation();
+        // Mixed-engine contexts resolve any active render prefix briefly under the device mutex
+        // before locking `self.direct` (preserving `shared.state -> direct` lock order), then keep
+        // compute descriptor encoding, cache maintenance, and doorbell rings off the device mutex.
+        let render_frontier = if self.context.render_seen()
+            && packet.order.wait_through[0].is_some()
+            && self.context.render_active() != 0
+        {
+            let state = self.shared.state.lock();
+            let firmware = (*state).as_deref()?;
+            if !lease.is_current()
+                || firmware.recovery.pending()
+                || firmware.queues.render.replay_parked()
+            {
+                return None;
+            }
+            match firmware.queues.render_prefix(self.owner, packet) {
+                Ok(frontier) => Some(frontier),
+                Err(error) => return Some(Err(error)),
+            }
+        } else {
+            None
+        };
+        let cells = self.direct.lock();
+        let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
+        if cached_count != bound_count || cells[0].is_none() {
+            return None;
+        }
+        let target_qid = cells[0].as_ref()?.qid()?;
         let (mut direct_frontier, direct_native, direct_holds, cross_qid_mask) =
             if let Some(sources) = packet.completion.sources() {
                 self.resolve_direct_sources(port, generation, target_qid, m5, sources)?
             } else {
                 (super::dependency::Frontier::new(), KVec::new(), KVec::new(), 0)
             };
-        // Mixed-engine contexts resolve any active render prefix briefly under the device mutex
-        // (and skip the mutex altogether when no render of this context is in flight), then keep
-        // compute descriptor encoding, cache maintenance, and doorbell rings off the device mutex.
-        if self.context.render_seen()
-            && packet.order.wait_through[0].is_some()
-            && self.context.render_active() != 0
-        {
-            let render_frontier = {
-                let state = self.shared.state.lock();
-                let firmware = (*state).as_deref()?;
-                if !lease.is_current()
-                    || firmware.recovery.pending()
-                    || firmware.queues.render.replay_parked()
-                {
-                    return None;
-                }
-                match firmware.queues.render_prefix(self.owner, packet) {
-                    Ok(frontier) => frontier,
-                    Err(error) => return Some(Err(error)),
-                }
-            };
+        if let Some(render_frontier) = render_frontier {
             for dep in render_frontier.as_slice() {
                 if direct_frontier.insert(0, *dep).is_err() {
                     return None;
@@ -3488,7 +3554,7 @@ impl Backend {
         // Full effort is applied by the device-mutex path when it is not already.
         let direct = port.begin_direct_submission()?;
         self.shared.note_submitter();
-        self.shared.note_gpu_activity();
+        self.shared.note_gpu_activity_at(direct.started_ns());
         match packet.completion.work_state().ok()?.acquire(crate::g17::job::Engine::Compute) {
             Ok(_) => {}
             Err(error) if error == EBUSY => return None,
@@ -3569,6 +3635,7 @@ impl Backend {
                 )
             })
         })();
+        drop(cells);
         drop(direct);
         if packet.is_published() {
             if let Some(sources) = packet.completion.sources() {
@@ -3786,63 +3853,70 @@ impl Backend {
         if bound_count != 0
             && bound_count <= super::pairs::COMPUTE_CHANNELS_MAX
         {
-            let cells = self.direct.lock().clone();
-            let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
-            if cached_count == bound_count {
-                if let Some(primary) = cells[0].clone() {
-                    // Validate siblings first so primary is claimed only once every channel passes.
-                    let mut all_ok = true;
-                    let mut outer_slots = 1u32;
-                    for cell in cells[1..].iter().flatten() {
-                        match cell.lock() {
-                            Some(queue)
-                                if queue.installed()
+            let bound = {
+                let cells = self.direct.lock();
+                let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
+                if cached_count == bound_count {
+                    if let Some(primary) = cells[0].as_ref() {
+                        // Validate siblings first so primary is claimed only once every channel passes.
+                        let mut all_ok = true;
+                        let mut outer_slots = 1u32;
+                        for cell in cells[1..].iter().flatten() {
+                            match cell.lock() {
+                                Some(queue)
+                                    if queue.installed()
+                                        && !queue.spared_pending()
+                                        && queue.pool_fits(required)
+                                        && matches!(
+                                            queue.matches(self.owner, queue.qid(), &self.context),
+                                            Ok(true)
+                                        ) =>
+                                {
+                                    outer_slots = outer_slots.max(queue.outer_slots());
+                                }
+                                _ => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_ok {
+                            primary.lock().and_then(|mut queue| {
+                                let ok = queue.installed()
                                     && !queue.spared_pending()
                                     && queue.pool_fits(required)
                                     && matches!(
                                         queue.matches(self.owner, queue.qid(), &self.context),
                                         Ok(true)
-                                    ) =>
-                            {
-                                outer_slots = outer_slots.max(queue.outer_slots());
-                            }
-                            _ => {
-                                all_ok = false;
-                                break;
-                            }
+                                    )
+                                    && self.context.compute_binding_count() as usize
+                                        == cached_count;
+                                if ok {
+                                    queue.claim();
+                                    Some((primary.clone(), outer_slots.max(queue.outer_slots())))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
                         }
-                    }
-                    let bound = if all_ok {
-                        primary.lock().and_then(|mut queue| {
-                            let ok = queue.installed()
-                                && !queue.spared_pending()
-                                && queue.pool_fits(required)
-                                && matches!(
-                                    queue.matches(self.owner, queue.qid(), &self.context),
-                                    Ok(true)
-                                )
-                                && self.context.compute_binding_count() as usize == cached_count;
-                            if ok {
-                                queue.claim();
-                                Some(outer_slots.max(queue.outer_slots()))
-                            } else {
-                                None
-                            }
-                        })
                     } else {
                         None
-                    };
-                    if let Some(outer_slots) = bound {
-                        self.hold_claim(Some(primary));
-                        if !self.context.is_m5() {
-                            return Readiness::Ready;
-                        }
-                        return match self.claim_compute_outer_direct(outer_slots) {
-                            Ok(false) => Readiness::Outer,
-                            _ => Readiness::Ready,
-                        };
                     }
+                } else {
+                    None
                 }
+            };
+            if let Some((primary, outer_slots)) = bound {
+                self.hold_claim(Some(primary));
+                if !self.context.is_m5() {
+                    return Readiness::Ready;
+                }
+                return match self.claim_compute_outer_direct(outer_slots) {
+                    Ok(false) => Readiness::Outer,
+                    _ => Readiness::Ready,
+                };
             }
         }
         if !sources_checked {
@@ -4615,11 +4689,60 @@ impl Registry {
     }
 }
 
+/// Minimum lower-VA span required for a render pool on this GPU shape, floored
+/// at the 44-block [`super::freelist::RENDER_POOL_SPAN`].
+pub(super) fn render_pool_lower_span(active_cores: u32, clusters: u32, requested: usize) -> u64 {
+    let base = super::fw::render_rt::base_blocks(active_cores, clusters)
+        .unwrap_or(super::fw::freelist::RENDER_BLOCKS);
+    super::freelist::pool_span(base.max(requested)).max(super::freelist::RENDER_POOL_SPAN)
+}
+
+/// Minimum lower-VA span required for a compute pool on this GPU shape, floored
+/// at the 44-block [`super::freelist::RENDER_POOL_SPAN`].
+pub(super) fn compute_pool_lower_span(
+    active_cores: u32,
+    compute_blocks: usize,
+    requested: usize,
+) -> u64 {
+    let base = super::fw::compute_pool::base_blocks(compute_blocks, active_cores)
+        .unwrap_or(super::fw::freelist::COMPUTE_BLOCKS);
+    super::freelist::pool_span(base.max(requested)).max(super::freelist::RENDER_POOL_SPAN)
+}
+
 impl Backend {
-    /// Compute admission without a channel: give back what pressure allows, then block until a
-    /// channel is released after `observed` (sampled before the failed check).
-    fn wait_channels(&self, observed: u64, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
-        self.reclaim_capacity(admission, reclaim_backing)?;
+    fn compute_lower_span(&self, required: super::freelist::ComputeCapacity) -> u64 {
+        let requested = match required {
+            super::freelist::ComputeCapacity::Blocks(blocks) => blocks,
+            super::freelist::ComputeCapacity::M5(_) => 0,
+        };
+        compute_pool_lower_span(
+            self.shared.active_cores,
+            self.shared.compute_blocks,
+            requested,
+        )
+    }
+
+    pub(super) fn render_lower_span(&self) -> u64 {
+        render_pool_lower_span(
+            self.shared.active_cores,
+            self.shared.clusters,
+            self.context.render_blocks(),
+        )
+    }
+
+    /// Compute admission without a channel: give back what pressure allows, then
+    /// retry immediately if backing was freed or block until a channel is released
+    /// after `observed` (sampled before the failed check).
+    fn wait_channels(
+        &self,
+        observed: u64,
+        admission: &Admission<'_>,
+        reclaim_backing: bool,
+        min_span: u64,
+    ) -> Result {
+        if self.reclaim_capacity(admission, reclaim_backing, min_span)? {
+            return Ok(());
+        }
         self.wait_release(&self.shared.channels, observed, admission)
     }
 
@@ -4650,9 +4773,9 @@ impl Backend {
     }
 
     /// The shared lower window refuses free-list backing, or has no room for one
-    /// more render pool: idle render pools are worth giving back. Never on M5,
-    /// which places and reclaims its pools by identity.
-    fn lower_window_short(&self) -> bool {
+    /// more pool of `min_span` bytes: idle render pools are worth giving back.
+    /// Never on M5, which places and reclaims its pools by identity.
+    fn lower_window_short(&self, min_span: u64) -> bool {
         if self.context.is_m5() {
             return false;
         }
@@ -4666,18 +4789,24 @@ impl Backend {
                 None => return false,
             }
         };
+        let threshold = min_span.max(super::freelist::RENDER_POOL_SPAN);
         // Off the device mutex: this takes the address space's lock.
         uat.kernel_lower_vm()
             .capacity(uat.kernel_lower_dynamic_range())
-            .is_ok_and(|(_, largest)| largest < super::freelist::RENDER_POOL_SPAN)
+            .is_ok_and(|(_, largest)| largest < threshold)
     }
 
     /// Reclaim steps of a capacity wait that never sleep: observe consumed pool releases and,
-    /// under backing pressure, give idle pools back.
-    fn reclaim_capacity(&self, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
+    /// under backing pressure, give idle pools back. Returns whether any backing was freed.
+    fn reclaim_capacity(
+        &self,
+        admission: &Admission<'_>,
+        reclaim_backing: bool,
+        min_span: u64,
+    ) -> Result<bool> {
         admission.check()?;
         let mut deferred = DeferredBatch::reclaim()?;
-        let pools = reclaim_backing && self.lower_window_short();
+        let pools = reclaim_backing && self.lower_window_short(min_span);
         let result: Result = (|| {
             // A short reclaim transaction obeys the same session/epoch gate as
             // publication. Never keep this lease while sleeping for capacity.
@@ -4704,13 +4833,20 @@ impl Backend {
             }
             Ok(())
         })();
+        let freed = !deferred.render.is_empty()
+            || !deferred.vacated.is_empty()
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed {
+            self.shared.channels.notify();
+        }
         self.shared.queue_events();
         match result {
             Err(error) if error == EAGAIN => {}
             result => result?,
         }
-        admission.check()
+        admission.check()?;
+        Ok(freed)
     }
 }
 
@@ -4794,8 +4930,28 @@ mod shared_capacity_tests {
 
     #[test]
     fn a_reclaim_has_room_for_the_render_pools_it_gives_back() {
-        assert!(!DeferredBatch::publication().unwrap().render_backing_room());
-        assert!(DeferredBatch::reclaim().unwrap().render_backing_room());
+        let publication = DeferredBatch::publication().unwrap();
+        let reclaim = DeferredBatch::reclaim().unwrap();
+        assert!(!publication.render_backing_room());
+        assert!(!publication.vacated_room());
+        assert!(reclaim.render_backing_room());
+        assert!(reclaim.vacated_room());
+    }
+
+    #[test]
+    fn lower_pool_span_scales_with_gpu_shape() {
+        use super::super::freelist::{pool_span, RENDER_POOL_SPAN};
+        assert_eq!(render_pool_lower_span(5, 1, 44), RENDER_POOL_SPAN);
+        assert_eq!(compute_pool_lower_span(5, 21, 0), RENDER_POOL_SPAN);
+        assert_eq!(render_pool_lower_span(20, 2, 44), RENDER_POOL_SPAN);
+        assert_eq!(compute_pool_lower_span(20, 21, 0), pool_span(60));
+        assert_eq!(render_pool_lower_span(32, 4, 44), pool_span(96));
+        assert_eq!(compute_pool_lower_span(32, 96, 0), pool_span(96));
+        assert_eq!(render_pool_lower_span(40, 4, 44), pool_span(120));
+        assert_eq!(compute_pool_lower_span(40, 160, 0), pool_span(160));
+        assert_eq!(compute_pool_lower_span(40, 160, 192), pool_span(192));
+        assert!(render_pool_lower_span(40, 4, 44) > RENDER_POOL_SPAN);
+        assert!(compute_pool_lower_span(40, 160, 0) > render_pool_lower_span(40, 4, 44));
     }
 
     #[test]

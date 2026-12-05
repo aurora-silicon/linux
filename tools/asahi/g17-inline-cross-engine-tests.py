@@ -110,7 +110,7 @@ def build_harness(mutation=None):
     # Verify structural pieces that feed into inline_published.
     fences_has_inline = (
         'pub(crate) inline_published: bool,' in job_src
-        and 'firmware_published.push(entry.inline_published(), GFP_KERNEL)?;' in queue_src
+        and 'firmware_published.push(entry.inline_published(), GFP_KERNEL_ACCOUNT)?;' in queue_src
     )
 
     # Extract the guard prefix of try_compute_early and try_render_early up to begin_publication.
@@ -122,9 +122,9 @@ def build_harness(mutation=None):
     rend_guard_end = rend_early_fn.index('let admission =', rend_guard_start)
     rend_guard = rend_early_fn[rend_guard_start:rend_guard_end]
 
-    # Normalize loop_block for std Vec instead of KVec(..., GFP_KERNEL)?.
+    # Normalize loop_block for std Vec instead of KVVec(..., GFP_KERNEL_ACCOUNT)?.
     loop_std = loop_block.replace(
-        'Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)',
+        'Ok(dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?)',
         '{ dependencies.push(fence.clone()); Ok::<(), i32>(()) }',
     )
 

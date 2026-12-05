@@ -376,6 +376,17 @@ int apple_sleep_wdt_register(struct device *dev, const struct resource *wdt,
 			     void (*restore)(void *data), void *data);
 void apple_sleep_wdt_unregister(struct device *dev);
 bool apple_sleep_wdt_active(struct device *dev);
+
+/*
+ * T8132 s2idle ANS + APCIe power-off coordination between nvme-apple,
+ * pcie-apple, apple-dart, and apple-sleep.
+ */
+bool apple_sleep_s2idle_can_power_off_ans(void);
+void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed);
+bool apple_sleep_s2idle_ans_armed(void);
+void apple_sleep_s2idle_pcie_ready(bool ready);
+bool apple_sleep_s2idle_apcie_lowered(void);
+bool apple_sleep_s2idle_ans_failed(void);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -683,6 +694,34 @@ static inline void apple_sleep_wdt_unregister(struct device *dev)
 }
 
 static inline bool apple_sleep_wdt_active(struct device *dev)
+{
+	return false;
+}
+
+static inline bool apple_sleep_s2idle_can_power_off_ans(void)
+{
+	return false;
+}
+
+static inline void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed)
+{
+}
+
+static inline bool apple_sleep_s2idle_ans_armed(void)
+{
+	return false;
+}
+
+static inline void apple_sleep_s2idle_pcie_ready(bool ready)
+{
+}
+
+static inline bool apple_sleep_s2idle_apcie_lowered(void)
+{
+	return false;
+}
+
+static inline bool apple_sleep_s2idle_ans_failed(void)
 {
 	return false;
 }

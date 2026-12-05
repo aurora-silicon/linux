@@ -86,11 +86,9 @@ heuristic. It prints physical addresses and record metadata, not payloads.
 It currently supports only a single-node object map and file-system tree and
 cannot authorize raw writes. Apple's APFS reference is the format authority:
 https://developer.apple.com/support/apple-file-system/Apple-File-System-Reference.pdf.
-`python3 -m unittest discover -s tests -v` runs a synthetic regression case:
-when the first live root moves to slot 10, the legacy heuristic chooses a
-window shifted 90 APFS blocks beyond the actual `.gl` extent. This proves the
-locator can misidentify the extent; it does not identify the historical cause
-of any particular damaged container.
+The [locator tests](tests/test_xart_locator.py) exercise synthetic layouts in
+SEP source CI. [XART-SAFETY.md](XART-SAFETY.md) records the hardware evidence
+and its limits.
 
 For fingerprint support, install libfprint with the aurora driver, then the
 fprintd device policy below. The userspace driver is maintained in

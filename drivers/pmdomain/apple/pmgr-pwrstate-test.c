@@ -1470,6 +1470,61 @@ static void pmgr_ps_restore_noirq_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
 }
 
+/*
+ * A failed power-on must never write APPLE_PMGR_AUTO_ENABLE, including when
+ * system_sleep retains the ACTIVE target or when wait_parent fails on a
+ * strict_state domain; a subsequent successful power-on still enables auto-PM.
+ */
+static void pmgr_ps_power_on_fail_no_auto_enable_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	u32 target;
+
+	/* Normal runtime power-on failure rolls back without writing AUTO_ENABLE. */
+	ps = pmgr_ps_test_unique_domain(test, 0, "fail_auto_runtime", &r);
+	r->stuck = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	target = FIELD_GET(APPLE_PMGR_PS_TARGET, r->val);
+	KUNIT_EXPECT_EQ(test, target, APPLE_PMGR_PS_PWRGATE);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+
+	/*
+	 * System-sleep noirq failure keeps PS_TARGET == ACTIVE, so writing
+	 * AUTO_ENABLE would also make apple_pmgr_ps_is_active() report true.
+	 */
+	ps = pmgr_ps_test_unique_domain(test, APPLE_PMGR_FLAGS, "fail_auto_sleep", &r);
+	ps->system_sleep = true;
+	r->stuck = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	target = FIELD_GET(APPLE_PMGR_PS_TARGET, r->val);
+	KUNIT_EXPECT_EQ(test, target, APPLE_PMGR_PS_ACTIVE);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_is_active(ps), 0);
+
+	/* Negative control: once the domain stops stalling, power-on sets AUTO_ENABLE. */
+	r->stuck = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 1U);
+	KUNIT_EXPECT_TRUE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_is_active(ps), 1);
+
+	/* A parent wait timeout on a strict_state domain must not swallow -ETIMEDOUT. */
+	ps = pmgr_ps_test_unique_domain(test,
+					FIELD_PREP(APPLE_PMGR_PS_TARGET, APPLE_PMGR_PS_CLKGATE) |
+					FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_CLKGATE),
+					"fail_auto_strict_parent", &r);
+	ps->wait_parent = true;
+	ps->strict_state = true;
+	ps->system_sleep = true;
+	r->parent_stuck = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, !!(r->val & APPLE_PMGR_AUTO_ENABLE));
+}
+
 static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_undo_test),
@@ -1511,6 +1566,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_auto_pm_opt_in_probe_test),
 	KUNIT_CASE(pmgr_ps_auto_pm_opt_in_power_on_test),
 	KUNIT_CASE(pmgr_ps_power_off_auto_two_step_test),
+	KUNIT_CASE(pmgr_ps_power_on_fail_no_auto_enable_test),
 	{}
 };
 
