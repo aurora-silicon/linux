@@ -2230,6 +2230,13 @@ static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8103-scaler", .data = &apple_scaler_t8103 },
 	{ .compatible = "apple,t6000-scaler", .data = &apple_scaler_t6000 },
 	{ .compatible = "apple,t8112-scaler", .data = &apple_scaler_t8112 },
+	/*
+	 * M2 Pro/Max/Ultra: the M2 engine. Same three register ranges at the
+	 * same offsets, two DART streams, and the binding's T8112 contract.
+	 */
+	{ .compatible = "apple,t6020-scaler", .data = &apple_scaler_t8112 },
+	{ .compatible = "apple,t6021-scaler", .data = &apple_scaler_t8112 },
+	{ .compatible = "apple,t6022-scaler", .data = &apple_scaler_t8112 },
 	{ .compatible = "apple,t8122-scaler", .data = &apple_scaler_t8122 },
 	{ .compatible = "apple,t6030-scaler", .data = &apple_scaler_t6030 },
 	{ .compatible = "apple,t6031-scaler", .data = &apple_scaler_t6030 },
