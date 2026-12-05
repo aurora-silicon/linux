@@ -5362,9 +5362,19 @@ void centauri_wifi_index_write(struct centauri_wifi *wifi, unsigned int array,
 	index_write(wifi, array, index, value);
 }
 
+/* What makes a deep sleep refuse to start: a station link or a request in flight. */
+static bool wifi_sleep_busy_locked(struct centauri_wifi *wifi)
+{
+	lockdep_assert_held(&wifi->lock);
+	return wifi->transport_paused || wifi->connected || wifi->connecting ||
+	       wifi->scan_request || wifi->disconnect_pending ||
+	       READ_ONCE(wifi->stopping);
+}
+
 int centauri_wifi_suspend(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
+	bool busy;
 	int ret, restore;
 
 	/*
@@ -5375,10 +5385,16 @@ int centauri_wifi_suspend(struct centauri *c)
 	 */
 	if (!wifi || !pm_suspend_via_firmware())
 		return 0;
+	/* Refuse before AWDL is stopped, so a refused sleep keeps its session. */
+	mutex_lock(&wifi->lock);
+	busy = wifi_sleep_busy_locked(wifi);
+	mutex_unlock(&wifi->lock);
+	if (busy)
+		return -EBUSY;
 	centauri_awdl_suspend(wifi->awdl);
 	mutex_lock(&wifi->lock);
-	if (wifi->transport_paused || wifi->connected || wifi->connecting || wifi->scan_request ||
-	    wifi->disconnect_pending || READ_ONCE(wifi->stopping)) {
+	/* The lock was dropped while AWDL stopped: check again. */
+	if (wifi_sleep_busy_locked(wifi)) {
 		mutex_unlock(&wifi->lock);
 		centauri_awdl_resume(wifi->awdl);
 		return -EBUSY;
