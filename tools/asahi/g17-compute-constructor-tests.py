@@ -67,7 +67,7 @@ fn allocate()->Result{
  if REFUSE.load(Ordering::SeqCst){return Err(ENOMEM);}ALLOCATED.fetch_add(1,Ordering::SeqCst);Ok(())
 }
 #[derive(Debug)]struct ComputeShared;#[derive(Debug)]struct ComputeScheduler;
-impl ComputeShared{fn new(a:&Allocator<'_>)->Result<Self>{assert!(a.client.is_none());allocate()?;Ok(Self)}}
+impl ComputeShared{fn new()->Result<Self>{allocate()?;Ok(Self)}}
 impl ComputeScheduler{fn new(a:&Allocator<'_>)->Result<Self>{assert!(a.client.is_none());allocate()?;Ok(Self)}}
 struct Init{shared:bool,scheduler:bool,cached:usize}
 impl Init{
@@ -150,11 +150,12 @@ def main():
         ('fixed', source, ''),
         ('publication-builds', source.replace(
             'let shared = firmware.queues.prepared_shared.take().ok_or(EIO)?;',
-            'let shared = firmware.queues.prepared_shared.take().map_or_else(|| device_memory(|| ComputeShared::new(&Allocator { dev: &(), uat: &(), client: None })), Ok)?;'),
+            'let shared = firmware.queues.prepared_shared.take().map_or_else(|| device_memory(ComputeShared::new), Ok)?;'),
          'publication must not allocate'),
         ('charged-to-client', source.replace('= device_memory(|| -> Result<_>', '= no_scope(|| -> Result<_>'),
          'must be device memory'),
         ('swallow-refusal', source.replace(
+            'shared.then(ComputeShared::new).transpose()?', 'shared.then(ComputeShared::new).transpose().unwrap_or(None)').replace(
             '(&alloc)).transpose()?', '(&alloc)).transpose().unwrap_or(None)'),
          'must fail the SUBMIT'),
     ]

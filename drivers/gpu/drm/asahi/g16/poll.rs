@@ -73,11 +73,54 @@ impl HrTimerCallback for Shared {
     }
 }
 
+/// Compact POD snapshot of `Firmware` counters taken under `Shared::state` so debugfs
+/// formatting runs completely off-lock.
+struct StatsSnapshot {
+    failed: bool,
+    failed_errno: i32,
+    degraded: bool,
+    render_failed: bool,
+    render_errno: i32,
+    compute_failed: bool,
+    compute_errno: i32,
+    long_commands: u64,
+    compute_ordinal: u64,
+    render_ordinal: u64,
+    power_governor: u32,
+    power_budget: u32,
+    power_demand: u32,
+    power_average: u32,
+    power_effective: u32,
+    power_temperature_mc: i64,
+    power_updates: u64,
+    power_sensor_errors: u64,
+    affected_full_receipts: u64,
+    aborted_receipts: u64,
+    recoveries: u64,
+    hang_kills: u64,
+    owners: [super::pools::lifetime::Counts; 2],
+    pass_scrubs_total: u64,
+    tilemap_clear_bytes_total: u64,
+    compute_published: u32,
+    pb: super::pools::PbStats,
+    slots: super::slots::SlotStats,
+    engine: super::engine::Stats,
+    prof: super::engine::Prof,
+}
+
 /// The `aurora-g16/stats` debugfs file contents.
 fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let state = shared.state.lock();
-    match state.as_deref() {
-        Some(firmware) => firmware.write_stats(f),
+    // Allocate the snapshot box outside `Shared::state` so debugfs reads never hold the
+    // device mutex across allocation, VM registry locking, or text formatting.
+    let slot = KBox::<StatsSnapshot>::new_uninit(GFP_KERNEL).map_err(|_| fmt::Error)?;
+    let snapshot = {
+        let state = shared.state.lock();
+        state
+            .as_deref()
+            .map(|firmware| slot.write(firmware.snapshot_stats()))
+    };
+    match snapshot {
+        Some(snapshot) => snapshot.write(&shared.vms, f),
         None => Ok(()),
     }
 }
@@ -2340,47 +2383,87 @@ impl Firmware {
         }
     }
 
-    /// The `aurora-g16/stats` contents. Scripts parse the keys: keep them stable.
-    pub(crate) fn write_stats(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = &self.engine.stats;
-        let slots = &self.slots.stats;
+    /// Captures a compact POD snapshot of `aurora-g16/stats` counters under `Shared::state`.
+    fn snapshot_stats(&self) -> StatsSnapshot {
         let (recoveries, hang_kills) = self.recovery_counts();
+        StatsSnapshot {
+            failed: self.recovery.failed().is_some(),
+            failed_errno: self.recovery.failed().map_or(0, Error::to_errno),
+            degraded: self.recovery.unavailable.iter().any(Option::is_some),
+            render_failed: self.recovery.unavailable[super::command::RENDER].is_some(),
+            render_errno: self.recovery.unavailable[super::command::RENDER]
+                .map_or(0, Error::to_errno),
+            compute_failed: self.recovery.unavailable[super::command::COMPUTE].is_some(),
+            compute_errno: self.recovery.unavailable[super::command::COMPUTE]
+                .map_or(0, Error::to_errno),
+            long_commands: self.recovery.long_commands,
+            compute_ordinal: self.engine.ordinal,
+            render_ordinal: self.engine.draw,
+            power_governor: self.power.governor,
+            power_budget: self.power.budget,
+            power_demand: self.power.utilization.demand,
+            power_average: self.power.utilization.average,
+            power_effective: self.power.effective,
+            power_temperature_mc: self.power.temperature_mc,
+            power_updates: self.power.updates,
+            power_sensor_errors: self.power.sensor_errors,
+            affected_full_receipts: self.recovery.affected_full_receipts,
+            aborted_receipts: self.recovery.aborted_receipts,
+            recoveries,
+            hang_kills,
+            owners: self.slots.lifetime_counts(),
+            pass_scrubs_total: self.slots.pass_scrubs_total(),
+            tilemap_clear_bytes_total: self.slots.tilemap_clear_bytes_total(),
+            compute_published: self.slots.compute_published(),
+            pb: self.pools.stats(),
+            slots: self.slots.stats,
+            engine: *self.engine.stats,
+            prof: *self.engine.prof,
+        }
+    }
+}
+
+impl StatsSnapshot {
+    /// Formats the `aurora-g16/stats` contents off-lock. Scripts parse the keys: keep them stable.
+    fn write(&self, vms: &super::vm::Registry, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = &self.engine;
+        let slots = &self.slots;
         let us = |ns: u64| ns / 1000;
 
         writeln!(
             f,
             "health: failed {} errno {} degraded {}",
-            u8::from(self.recovery.failed().is_some()),
-            self.recovery.failed().map_or(0, Error::to_errno),
-            u8::from(self.recovery.unavailable.iter().any(Option::is_some))
+            u8::from(self.failed),
+            self.failed_errno,
+            u8::from(self.degraded)
         )?;
         writeln!(
             f,
             "classes: render_failed {} render_errno {} compute_failed {} compute_errno {}",
-            u8::from(self.recovery.unavailable[super::command::RENDER].is_some()),
-            self.recovery.unavailable[super::command::RENDER].map_or(0, Error::to_errno),
-            u8::from(self.recovery.unavailable[super::command::COMPUTE].is_some()),
-            self.recovery.unavailable[super::command::COMPUTE].map_or(0, Error::to_errno)
+            u8::from(self.render_failed),
+            self.render_errno,
+            u8::from(self.compute_failed),
+            self.compute_errno
         )?;
         writeln!(f, "command_policy: render_deadline_ms {} compute_deadline_ms {} long_commands {} firmware_stamp_period {} compute_ordinal {} render_ordinal {}",
-            params::deadline_ms(), params::compute_deadline_ms(), self.recovery.long_commands,
-            super::recovery::logic::FIRMWARE_STAMP_PERIOD, self.engine.ordinal, self.engine.draw)?;
+            params::deadline_ms(), params::compute_deadline_ms(), self.long_commands,
+            super::recovery::logic::FIRMWARE_STAMP_PERIOD, self.compute_ordinal, self.render_ordinal)?;
         writeln!(
             f,
             "power: governor {} budget {} demand S{} utilization {} effective S{} temperature_mc {} updates {} sensor_errors {}",
-            self.power.governor,
-            self.power.budget,
-            self.power.utilization.demand,
-            self.power.utilization.average,
-            self.power.effective, self.power.temperature_mc, self.power.updates,
-            self.power.sensor_errors
+            self.power_governor,
+            self.power_budget,
+            self.power_demand,
+            self.power_average,
+            self.power_effective, self.power_temperature_mc, self.power_updates,
+            self.power_sensor_errors
         )?;
         writeln!(
             f,
             "publications: compute {} render {}",
             s.publications[0], s.publications[1]
         )?;
-        let (live, handles) = self.vms.counts();
+        let (live, handles) = vms.counts();
         writeln!(f, "vm_bindings: live {} handles {}", live, handles)?;
         writeln!(f, "epoch_budget_waits: {}", super::budget::waits())?;
         writeln!(
@@ -2399,12 +2482,9 @@ impl Firmware {
         writeln!(
             f,
             "recovery_receipts: affected_full {} aborted {}",
-            self.recovery.affected_full_receipts, self.recovery.aborted_receipts
+            self.affected_full_receipts, self.aborted_receipts
         )?;
-        for (name, owners) in ["compute", "render"]
-            .into_iter()
-            .zip(self.slots.lifetime_counts())
-        {
+        for (name, owners) in ["compute", "render"].into_iter().zip(self.owners) {
             writeln!(
                 f,
                 "{}_owners: fresh {} preparing {} published {} retired {} quarantined {} reusable {}",
@@ -2444,7 +2524,7 @@ impl Firmware {
         writeln!(
             f,
             "jobs {} job_cmds {} job_max {} early {} recoveries {} hang_kills {} clustered {}",
-            s.jobs, s.job_cmds, s.job_max, s.early, recoveries, hang_kills, s.clustered
+            s.jobs, s.job_cmds, s.job_max, s.early, self.recoveries, self.hang_kills, s.clustered
         )?;
         writeln!(
             f,
@@ -2459,9 +2539,9 @@ impl Firmware {
         writeln!(
             f,
             "pass_scrub: passes {} tpc_clear_bytes {} tilemap_clear_bytes {}",
-            self.slots.pass_scrubs_total(),
+            self.pass_scrubs_total,
             slots.tpc_clear_bytes,
-            self.slots.tilemap_clear_bytes_total()
+            self.tilemap_clear_bytes_total
         )?;
         writeln!(f, "type0: fs2c {} c2ta {}", s.fs2c0, s.c2ta0)?;
         writeln!(
@@ -2487,7 +2567,7 @@ impl Firmware {
             s.hold[2],
             s.hz_ahead
         )?;
-        self.pools.write_stats(f)?;
+        super::pools::Pools::write_pb_stats(&self.pb, f)?;
         writeln!(
             f,
             "stage: ta_us {} fs_us {} cdm_us {} span_us {}",
@@ -2497,31 +2577,28 @@ impl Firmware {
             s.span_ticks / 24
         )?;
         // The phase timers of debug_flags bit 49, and the scrub flush waits.
-        {
-            let s = &self.engine.stats;
-            writeln!(
-                f,
-                "pipeline: behind {} max_flights {} compute_published {} hold {}/{}/{}",
-                s.behind,
-                s.max_flights,
-                self.slots.compute_published(),
-                s.hold[0],
-                s.hold[1],
-                s.hold[2]
-            )?;
-            write!(f, "hold_causes:")?;
-            for (name, n) in super::engine::HoldCause::NAMES.iter().zip(s.hold_causes) {
-                write!(f, " {} {}", name, n)?;
-            }
-            writeln!(f)?;
-            write!(f, "render_pairs: publications")?;
-            for n in s.render_pair_publications {
-                write!(f, " {}", n)?;
-            }
-            writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
+        writeln!(
+            f,
+            "pipeline: behind {} max_flights {} compute_published {} hold {}/{}/{}",
+            s.behind,
+            s.max_flights,
+            self.compute_published,
+            s.hold[0],
+            s.hold[1],
+            s.hold[2]
+        )?;
+        write!(f, "hold_causes:")?;
+        for (name, n) in super::engine::HoldCause::NAMES.iter().zip(s.hold_causes) {
+            write!(f, " {} {}", name, n)?;
         }
+        writeln!(f)?;
+        write!(f, "render_pairs: publications")?;
+        for n in s.render_pair_publications {
+            write!(f, " {}", n)?;
+        }
+        writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
         super::pools::write_uma_shrink_stats(f)?;
-        let p = &self.engine.prof;
+        let p = &self.prof;
         writeln!(
             f,
             "prof: prefixes {} select_us {} encode_us {} claim_us {} write_us {} post_us {} polls {} drain_us {} retire_us {} poll_us {} flushes {} flush_us {}",
