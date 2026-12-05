@@ -908,6 +908,9 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 	dcp->have_swap_complete = true;
 	dcp_swap_watchdog_complete(dcp);
 	if (retire) {
+		/* Where a paced rate's next swap is due from (iomfb_pace_hold()). */
+		if (shown)
+			WRITE_ONCE(dcp->iomfb.last_complete, now);
 		dcp_release_retained_framebuffers(dcp, id);
 #if !DCP_FW_H17(DCP_FW_VER)
 		dcp_indicator_swap_complete(dcp);
