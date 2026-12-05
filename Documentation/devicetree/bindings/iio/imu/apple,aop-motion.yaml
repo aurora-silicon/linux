@@ -26,6 +26,7 @@ properties:
       - items:
           - enum:
               - apple,t6000-aop-accel
+              - apple,t6020-aop-accel
               - apple,t6030-aop-accel
               - apple,t6031-aop-accel
               - apple,t6041-aop-accel
@@ -37,6 +38,7 @@ properties:
       - items:
           - enum:
               - apple,t6000-aop-gyro
+              - apple,t6020-aop-gyro
               - apple,t6030-aop-gyro
               - apple,t6031-aop-gyro
               - apple,t6041-aop-gyro
