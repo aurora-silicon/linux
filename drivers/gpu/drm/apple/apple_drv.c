@@ -2053,7 +2053,23 @@ static int apple_probe_per_dcp(struct device *dev,
 			interchange = supports_interchange &&
 				      (zpos <= 1 || surf != top_surf);
 
-			bool xrgb_is_alpha = dcp_xrgb_is_alpha(dcp_data);
+			/*
+			 * T8142 and T6041 run firmware 27 outside the H17G
+			 * profile and blend XRGB's fourth byte as straight
+			 * alpha all the same (on AGX, B8G8R8X8 leaves PBE
+			 * Swizzle A at channel 0, storing X = R and turning
+			 * R = 0 blues and cyans black on the panel).
+			 */
+			bool xrgb_is_alpha =
+				dcp_data->hw.iomfb_method_profile ==
+					DCP_IOMFB_METHODS_H17G ||
+				(dcp_data->fw_compat == DCP_FIRMWARE_V_27_0 &&
+				 (of_device_is_compatible(dcp_data->dev->of_node,
+							  "apple,t8142-dcp") ||
+				  of_device_is_compatible(dcp_data->dev->of_node,
+							  "apple,t6041-dcp") ||
+				  of_device_is_compatible(dcp_data->dev->of_node,
+							  "apple,t6041-dcpext")));
 
 			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
 							supports_l10r,
@@ -2079,7 +2095,8 @@ static int apple_probe_per_dcp(struct device *dev,
 
 		ind_plane = apple_plane_init(drm, 1U << num, dcp_data->camera_ind.surf,
 					     supports_l10r, supports_xrgb2101010,
-					     dcp_xrgb_is_alpha(dcp_data),
+					     dcp_data->hw.iomfb_method_profile ==
+						     DCP_IOMFB_METHODS_H17G,
 					     DRM_PLANE_TYPE_OVERLAY, false,
 					     supports_premultiplied,
 					     dcp_is_ext26(dcp_data),
