@@ -77,7 +77,7 @@
 		interrupts = <AIC_IRQ 1146 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_sio0: iommu@3ad060000 {
@@ -411,7 +411,7 @@
 		             <AIC_IRQ 1184 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
 		iommus = <&dart_apr0 1>;
-		status = "disabled";
+		status = "okay";
 	};
 
 };
