@@ -350,6 +350,25 @@ patternProperties:
           The low-power platform profile tells the SMC (apple,smc) that Low
           Power Mode is on, in the record that carries High Power mode.
 
+      apple,low-power-capacity-ceiling:
+        type: boolean
+        description:
+          When the low-power profile holds a package power target, scale
+          each CPU cluster's initial frequency ceiling from
+          apple,low-power-frequency-max-mhz by the ratio of the fastest
+          cluster's capacity-dmips-mhz to that cluster's capacity-dmips-mhz.
+          Efficiency clusters then stay uncapped up to the same single-thread
+          performance level as the performance cluster at the ceiling, and
+          the power loop steps them down only when package power exceeds the
+          target.
+
+      apple,energy-monitor:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          Optional apple,acc-energy node providing hardware CPU and cluster
+          energy accumulators sampled alongside live GPU power every 100 ms
+          in the low-power profile, supplementing the slower SMC power key.
+
       apple,gpu-busy-memory-states:
         $ref: /schemas/types.yaml#/definitions/uint32-matrix
         description:
