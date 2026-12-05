@@ -359,6 +359,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
                                      'ignore-hdmia', 'ignore-secure-port',
                                      'early-pm-register'), []),
+    # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
+    'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
     # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
@@ -394,6 +397,7 @@ ASAHI_TESTS = {
                                    'split-teardown-no-clear-clock-held'), []),
     'dcp-bw-scratch-window-tests.py': [([], PASS)] + mutations('--mutation', ('old-check', 'start-only'), []),
     'clpc-gpu-demand-tests.py': [([], PASS)],
+    'clpc-gpu-get-tests.py': [(out(), PASS)],
     'clpc-ane-cpu-opp-tests.py': [([], PASS)] + mutations('--mutation', ('any-cpu', 'hz', 'leak', 'u32', 'no-parent'), []),
     'clpc-high-power-cleanup-tests.py': [(out(), PASS),
         (out() + ['--old-ref', '677be395b9d2e15d98696107ebf88191f08efbf9'], PASS)],
@@ -566,6 +570,10 @@ ASAHI_TESTS = {
                                    'max-channels', 'multi-channel-max'), []),
     'g17-m5-effort-tests.py': [([], PASS)]
         + mutations('--mutation', ('m5-ignores-bound', 'idle-counts-submitted'), []),
+    'g17-feed-tests.py': [([], PASS)]
+        + mutations('--mutation', ('global-last-end', 'decay-subsumed', 'drop-turnaround',
+                                   'no-hold-hysteresis', 'drop-busy-cap', 'unconditional-ctx-prev',
+                                   'fixed-tick-cap'), []),
     'g17-command-inputs-tests.py': [([], PASS)]
         + mutations('--mutation', ('wait-on-covered', 'always-share'), []),
     'g17-inline-cross-engine-tests.py': [([], PASS)]
@@ -675,6 +683,9 @@ ASAHI_TESTS = {
                        'rearm-anywhere', 'pool-drops-window', 'pages-before-window', 'misc-in-pools',
                        'window-in-band', 'band-over-window', 'create-reserves', 'unbudgeted-owner',
                        'budget-replaced'], []),
+    'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
+                       'not-reported'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],

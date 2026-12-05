@@ -148,7 +148,7 @@ impl KernelObject {
             return Self::backing(dev, size, cpu);
         };
         let bytes = gem::checked_object_size(size)? as u64;
-        Self::charged(dev, size, cpu, client, crate::memacct::LEDGER.commit_queue(client, bytes))
+        Self::charged(dev, size, cpu, client, crate::memacct::LEDGER.commit_kernel(client, bytes))
     }
 
     fn charged(
