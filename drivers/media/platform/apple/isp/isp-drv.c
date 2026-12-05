@@ -937,6 +937,10 @@ static struct device_node *apple_isp_indicator_node(struct device *dev)
 	return of_parse_phandle(dev->of_node, "apple,camera-indicator", 0);
 }
 
+#ifdef CONFIG_HIBERNATION
+static int apple_isp_fw_text_crc(struct apple_isp *isp, u32 *crc);
+#endif
+
 static int apple_isp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1108,6 +1112,22 @@ static int apple_isp_probe(struct platform_device *pdev)
 			apple_isp_free_firmware_surface(isp);
 			goto free_iommu;
 		}
+#ifdef CONFIG_HIBERNATION
+		/*
+		 * The text as the boot loader loaded it, before the firmware first
+		 * runs: a boot that resumes an image loads it the same way, while
+		 * the text of firmware that ran can differ (J815, 2026-12-05).
+		 */
+		if (isp->hw->fw_restart) {
+			err = apple_isp_fw_text_crc(isp, &isp->fw_text_crc);
+			isp->fw_text_crc_valid = !err;
+			if (err)
+				dev_warn(dev, "no firmware text CRC (%d): a resume from disk through a boot leaves the camera down\n",
+					 err);
+			else
+				dev_dbg(dev, "firmware text CRC %08x\n", isp->fw_text_crc);
+		}
+#endif
 	}
 
 	pm_runtime_get_noresume(dev);
@@ -1771,14 +1791,51 @@ static __maybe_unused int apple_isp_runtime_resume(struct device *dev)
 }
 
 #ifdef CONFIG_HIBERNATION
-/* The CRC32 of the firmware text segment, the "text" memory-region. */
+/*
+ * The memory-region of the firmware text segment: the one named "text", or,
+ * where the boot loader lists the segments without names (T8142 names only
+ * the heap), the one that ends where the data segment starts, as
+ * isp_of_fw_data_region() finds the data segment before the heap.
+ */
+static int isp_of_fw_text_region(struct device *dev)
+{
+	phys_addr_t data_base, base;
+	size_t data_size, size;
+	int idx, data, count;
+
+	idx = of_property_match_string(dev->of_node, "memory-region-names",
+				       "text");
+	if (idx >= 0)
+		return idx;
+
+	data = isp_of_fw_data_region(dev);
+	if (data < 0)
+		return data;
+	if (isp_of_region_iova_idx(dev, data, &data_base, &data_size))
+		return -ENOENT;
+
+	count = of_count_phandle_with_args(dev->of_node, "memory-region", NULL);
+	for (idx = 0; idx < count; idx++) {
+		if (idx == data || isp_of_region_iova_idx(dev, idx, &base, &size))
+			continue;
+		if (size && base + size == data_base)
+			return idx;
+	}
+
+	return -ENOENT;
+}
+
+/* The CRC32 of the firmware text segment (isp_of_fw_text_region()). */
 static int apple_isp_fw_text_crc(struct apple_isp *isp, u32 *crc)
 {
 	struct resource res;
 	void *mem;
-	int err;
+	int idx, err;
 
-	err = of_reserved_mem_region_to_resource_byname(isp->dev->of_node, "text", &res);
+	idx = isp_of_fw_text_region(isp->dev);
+	if (idx < 0)
+		return idx;
+	err = of_reserved_mem_region_to_resource(isp->dev->of_node, idx, &res);
 	if (err)
 		return err;
 	mem = memremap(res.start, resource_size(&res), MEMREMAP_WB);
@@ -1805,7 +1862,8 @@ static void apple_isp_stop_resident(struct apple_isp *isp, bool sleep)
 		return;
 
 #ifdef CONFIG_HIBERNATION
-	if (restart && !sleep)
+	/* Taken at probe where the firmware data is kept; here otherwise. */
+	if (restart && !sleep && !isp->fw_text_crc_valid)
 		isp->fw_text_crc_valid = !apple_isp_fw_text_crc(isp, &isp->fw_text_crc);
 #endif
 	mutex_lock(&isp->video_lock);
@@ -1909,16 +1967,23 @@ static __maybe_unused int apple_isp_restore(struct device *dev)
 {
 	struct apple_isp *isp = dev_get_drvdata(dev);
 	bool kept = false;
+	u32 crc = 0;
 #ifdef CONFIG_HIBERNATION
-	u32 crc;
 
-	kept = isp->fw_text_crc_valid && !apple_isp_fw_text_crc(isp, &crc) &&
-	       crc == isp->fw_text_crc;
+	/*
+	 * Restored in place (a test resume, or an image this boot wrote and
+	 * read back): the firmware text never left this boot's memory and the
+	 * firmware was only stopped, as for a thaw.
+	 */
+	kept = pm_hibernate_restored_in_place() ||
+	       (isp->fw_text_crc_valid && !apple_isp_fw_text_crc(isp, &crc) &&
+		crc == isp->fw_text_crc);
 #endif
 	if (isp->hw->fw_restart && !kept) {
 		mutex_lock(&isp->video_lock);
 		if (isp->fw_state != ISP_FW_DEAD)
-			dev_warn(dev, "firmware text not the same after the resume from disk, the camera is unavailable until the next boot\n");
+			dev_warn(dev, "firmware text not the same after the resume from disk (crc %08x, image %08x, valid %d), the camera is unavailable until the next boot\n",
+				 crc, isp->fw_text_crc, isp->fw_text_crc_valid);
 		isp->fw_sleep_stopped = false;
 		isp->fw_state = ISP_FW_DEAD;
 		mutex_unlock(&isp->video_lock);
