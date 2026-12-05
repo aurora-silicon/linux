@@ -53,8 +53,11 @@ struct dockchannel {
 	struct device *dev;
 	int tx_irq;
 	int rx_irq;
-	atomic_t tx_irq_enabled;
-	atomic_t rx_irq_enabled;
+	raw_spinlock_t irq_lock;
+	bool tx_irq_enabled;
+	bool rx_irq_enabled;
+	unsigned int rx_disarm_waiters;
+	struct task_struct *rx_thread;
 
 	void __iomem *config_base;
 	void __iomem *data_base;
@@ -107,39 +110,52 @@ static void dockchannel_writeb(u8 val, void __iomem *addr)
 
 /* Dockchannel FIFO functions */
 
-static void dockchannel_enable_irq(int irq, atomic_t *enabled)
+static void dockchannel_enable_irq(struct dockchannel *dockchannel, int irq,
+				   bool *enabled)
 {
-	if (!atomic_xchg(enabled, 1))
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	if (!*enabled) {
+		*enabled = true;
 		enable_irq(irq);
+	}
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 }
 
-static void dockchannel_disable_irq_nosync(int irq, atomic_t *enabled)
+static void dockchannel_disable_irq_nosync(struct dockchannel *dockchannel,
+					   int irq, bool *enabled)
 {
-	if (atomic_xchg(enabled, 0))
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	if (*enabled) {
+		*enabled = false;
 		disable_irq_nosync(irq);
+	}
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 }
 
-static void dockchannel_disable_irq(int irq, atomic_t *enabled)
+static void dockchannel_disable_irq(struct dockchannel *dockchannel, int irq,
+				    bool *enabled)
 {
-	if (atomic_xchg(enabled, 0))
-		disable_irq(irq);
-	else
-		synchronize_irq(irq);
+	dockchannel_disable_irq_nosync(dockchannel, irq, enabled);
+	synchronize_irq(irq);
 }
 
-static void dockchannel_disable_hardirq(int irq, atomic_t *enabled)
+static void dockchannel_disable_hardirq(struct dockchannel *dockchannel,
+					int irq, bool *enabled)
 {
-	if (atomic_xchg(enabled, 0))
-		disable_hardirq(irq);
-	else
-		synchronize_hardirq(irq);
+	dockchannel_disable_irq_nosync(dockchannel, irq, enabled);
+	synchronize_hardirq(irq);
 }
 
 static irqreturn_t dockchannel_tx_irq(int irq, void *data)
 {
 	struct dockchannel *dockchannel = data;
 
-	dockchannel_disable_irq_nosync(irq, &dockchannel->tx_irq_enabled);
+	dockchannel_disable_irq_nosync(dockchannel, irq,
+				       &dockchannel->tx_irq_enabled);
 	complete(&dockchannel->tx_comp);
 
 	return IRQ_HANDLED;
@@ -149,7 +165,8 @@ static irqreturn_t dockchannel_rx_irq(int irq, void *data)
 {
 	struct dockchannel *dockchannel = data;
 
-	dockchannel_disable_irq_nosync(irq, &dockchannel->rx_irq_enabled);
+	dockchannel_disable_irq_nosync(dockchannel, irq,
+				       &dockchannel->rx_irq_enabled);
 
 	if (READ_ONCE(dockchannel->awaiting)) {
 		return IRQ_WAKE_THREAD;
@@ -163,9 +180,20 @@ static irqreturn_t dockchannel_rx_irq_thread(int irq, void *data)
 {
 	struct dockchannel *dockchannel = data;
 	size_t avail = dockchannel_readl(dockchannel->data_base + DATA_RX_COUNT);
+	void (*cb)(void *cookie, size_t avail);
+	void *cookie;
+	unsigned long flags;
 
+	WRITE_ONCE(dockchannel->rx_thread, current);
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
 	WRITE_ONCE(dockchannel->awaiting, false);
-	dockchannel->data_available(dockchannel->cookie, avail);
+	cb = dockchannel->data_available;
+	cookie = dockchannel->cookie;
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+
+	if (cb)
+		cb(cookie, avail);
+	WRITE_ONCE(dockchannel->rx_thread, NULL);
 
 	return IRQ_HANDLED;
 }
@@ -184,12 +212,13 @@ int dockchannel_send(struct dockchannel *dockchannel, const void *buf, size_t co
 
 			dockchannel_writel(threshold, dockchannel->config_base + CONFIG_TX_THRESH);
 			reinit_completion(&dockchannel->tx_comp);
-			dockchannel_enable_irq(dockchannel->tx_irq,
+			dockchannel_enable_irq(dockchannel, dockchannel->tx_irq,
 					       &dockchannel->tx_irq_enabled);
 
 			if (!wait_for_completion_timeout(&dockchannel->tx_comp,
 						 msecs_to_jiffies(DOCKCHANNEL_TX_TIMEOUT_MS))) {
-				dockchannel_disable_irq(dockchannel->tx_irq,
+				dockchannel_disable_irq(dockchannel,
+							dockchannel->tx_irq,
 							&dockchannel->tx_irq_enabled);
 				return -ETIMEDOUT;
 			}
@@ -229,7 +258,7 @@ int dockchannel_recv(struct dockchannel *dockchannel, void *buf, size_t count)
 
 			dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
 			reinit_completion(&dockchannel->rx_comp);
-			dockchannel_enable_irq(dockchannel->rx_irq,
+			dockchannel_enable_irq(dockchannel, dockchannel->rx_irq,
 					       &dockchannel->rx_irq_enabled);
 
 			if (!wait_for_completion_timeout(&dockchannel->rx_comp,
@@ -240,7 +269,8 @@ int dockchannel_recv(struct dockchannel *dockchannel, void *buf, size_t count)
 				 * hardirq handler so a timeout does not
 				 * deadlock waiting for our own IRQ thread.
 				 */
-				dockchannel_disable_hardirq(dockchannel->rx_irq,
+				dockchannel_disable_hardirq(dockchannel,
+							    dockchannel->rx_irq,
 							    &dockchannel->rx_irq_enabled);
 				return -ETIMEDOUT;
 			}
@@ -271,22 +301,62 @@ int dockchannel_await(struct dockchannel *dockchannel,
 			    void *cookie, size_t count)
 {
 	size_t threshold = min((size_t)dockchannel->fifo_size, count);
+	bool in_rx_thread = READ_ONCE(dockchannel->rx_thread) == current;
+	unsigned long flags;
+	bool was_enabled;
 
 	if (!count) {
+		raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+		dockchannel->rx_disarm_waiters++;
 		WRITE_ONCE(dockchannel->awaiting, false);
-		dockchannel_disable_irq(dockchannel->rx_irq,
-					&dockchannel->rx_irq_enabled);
+		if (dockchannel->rx_irq_enabled) {
+			dockchannel->rx_irq_enabled = false;
+			disable_irq_nosync(dockchannel->rx_irq);
+		}
+		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+
+		if (in_rx_thread)
+			synchronize_hardirq(dockchannel->rx_irq);
+		else
+			synchronize_irq(dockchannel->rx_irq);
+
+		raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+		dockchannel->rx_disarm_waiters--;
+		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 		return 0;
 	}
 
-	if (atomic_xchg(&dockchannel->rx_irq_enabled, 0))
-		disable_irq(dockchannel->rx_irq);
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	if (dockchannel->rx_disarm_waiters) {
+		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+		return 0;
+	}
+	was_enabled = dockchannel->rx_irq_enabled;
+	if (was_enabled) {
+		dockchannel->rx_irq_enabled = false;
+		disable_irq_nosync(dockchannel->rx_irq);
+	}
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 
+	if (!in_rx_thread)
+		synchronize_irq(dockchannel->rx_irq);
+	else if (was_enabled)
+		synchronize_hardirq(dockchannel->rx_irq);
+
+	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
+	if (dockchannel->rx_disarm_waiters) {
+		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
+		return 0;
+	}
 	dockchannel->data_available = callback;
 	dockchannel->cookie = cookie;
 	WRITE_ONCE(dockchannel->awaiting, true);
 	dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
-	dockchannel_enable_irq(dockchannel->rx_irq, &dockchannel->rx_irq_enabled);
+	if (!dockchannel->rx_irq_enabled) {
+		dockchannel->rx_irq_enabled = true;
+		enable_irq(dockchannel->rx_irq);
+	}
+	raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 
 	return threshold;
 }
@@ -315,6 +385,7 @@ struct dockchannel *dockchannel_init(struct platform_device *pdev)
 	if (ret)
 		return ERR_PTR(dev_err_probe(dev, ret, "Missing apple,fifo-size property"));
 
+	raw_spin_lock_init(&dockchannel->irq_lock);
 	init_completion(&dockchannel->tx_comp);
 	init_completion(&dockchannel->rx_comp);
 
@@ -450,6 +521,24 @@ static const struct irq_domain_ops dockchannel_irq_domain_ops = {
 	.map	= dockchannel_irq_domain_map,
 };
 
+static void dockchannel_teardown(struct device *dev,
+				 struct dockchannel_common *dcc)
+{
+	int hwirq;
+
+	of_platform_depopulate(dev);
+
+	irq_set_chained_handler_and_data(dcc->irq, NULL, NULL);
+
+	for (hwirq = 0; hwirq < DOCKCHANNEL_MAX_IRQ; hwirq++)
+		irq_dispose_mapping(irq_find_mapping(dcc->domain, hwirq));
+
+	irq_domain_remove(dcc->domain);
+
+	writel_relaxed(0, dcc->irq_base + IRQ_MASK);
+	writel_relaxed(~0, dcc->irq_base + IRQ_FLAG);
+}
+
 static int dockchannel_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -485,8 +574,7 @@ static int dockchannel_probe(struct platform_device *pdev)
 
 	ret = devm_of_platform_populate(dev);
 	if (ret) {
-		irq_set_chained_handler_and_data(dcc->irq, NULL, NULL);
-		irq_domain_remove(dcc->domain);
+		dockchannel_teardown(dev, dcc);
 		return ret;
 	}
 
@@ -496,19 +584,8 @@ static int dockchannel_probe(struct platform_device *pdev)
 static void dockchannel_remove(struct platform_device *pdev)
 {
 	struct dockchannel_common *dcc = platform_get_drvdata(pdev);
-	int hwirq;
 
-	device_for_each_child(&pdev->dev, NULL, of_platform_device_destroy);
-
-	irq_set_chained_handler_and_data(dcc->irq, NULL, NULL);
-
-	for (hwirq = 0; hwirq < DOCKCHANNEL_MAX_IRQ; hwirq++)
-		irq_dispose_mapping(irq_find_mapping(dcc->domain, hwirq));
-
-	irq_domain_remove(dcc->domain);
-
-	writel_relaxed(0, dcc->irq_base + IRQ_MASK);
-	writel_relaxed(~0, dcc->irq_base + IRQ_FLAG);
+	dockchannel_teardown(&pdev->dev, dcc);
 }
 
 static const struct of_device_id dockchannel_of_match[] = {
