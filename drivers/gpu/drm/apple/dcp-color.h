@@ -26,6 +26,11 @@ struct dcp_color_request {
 	bool allow_dsc;
 	bool allow_unsafe_sdr;
 	bool default_rgb;
+	/*
+	 * The engine cannot run a DSC-compressed link (a T6050 external engine
+	 * without firmware clocks): never select a DSC-required color element.
+	 */
+	bool no_dsc;
 };
 
 static inline bool dcp_color_request_is_default(const struct dcp_color_request *req)
@@ -303,8 +308,8 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 
 			if ((e->flags & DCP_COLOR_FLAG_UNSAFE) && !allow_unsafe)
 				continue;
-			if ((e->flags & DCP_COLOR_FLAG_DSC) && hdr &&
-			    (!req->allow_dsc || allow_unsafe))
+			if ((e->flags & DCP_COLOR_FLAG_DSC) &&
+			    (req->no_dsc || (hdr && (!req->allow_dsc || allow_unsafe))))
 				continue;
 			if (allow_unsafe && hdr && mode->sdr_unsafe_max_bpp &&
 			    dcp_color_wire_bpp(fmt, e->depth) > mode->sdr_unsafe_max_bpp)
@@ -331,6 +336,24 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 	return best;
 }
 
+/*
+ * Whether @mode has an SDR color element that runs without DSC and is not
+ * unsafe: what a request with no_dsc and default SDR settings can select.
+ */
+static inline bool dcp_mode_has_dsc_free_sdr(const struct dcp_display_mode *mode)
+{
+	unsigned int i;
+
+	for (i = 0; i < mode->nr_colors; i++) {
+		const struct dcp_color_entry *e = &mode->colors[i];
+
+		if (e->eotf == DCP_EOTF_SDR_GAMMA &&
+		    !(e->flags & (DCP_COLOR_FLAG_DSC | DCP_COLOR_FLAG_UNSAFE)))
+			return true;
+	}
+	return false;
+}
+
 static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 					const struct dcp_color_request *req,
 					struct dcp_color_mode *out)
@@ -339,13 +362,20 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 	const struct dcp_color_entry *best;
 
 	if (dcp_color_request_is_default(req)) {
+		/*
+		 * The timing's own pick can be a DSC-required element (10-bit RGB
+		 * at 2560x1600@165 over HDMI) next to one that runs uncompressed
+		 * (8-bit RGB): without DSC, the scan below picks among the others.
+		 */
 		if (req->eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
-		    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT)
+		    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
+		    !(req->no_dsc && mode->color_mode_dsc))
 			return dcp_default_sdr_color(mode, out);
 		if (req->eotf == HDMI_EOTF_SMPTE_ST2084 &&
 		    (req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
 		     req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)) {
-			if (!req->allow_hdr || mode->pq.score < 0)
+			if (!req->allow_hdr || mode->pq.score < 0 ||
+			    (req->no_dsc && mode->pq_dsc))
 				return -EINVAL;
 			*out = mode->pq;
 			return 0;

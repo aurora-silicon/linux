@@ -111,9 +111,58 @@ static void connect_band_test(struct kunit *test)
 						     false, false));
 }
 
+static void connect_roam_state_test(struct kunit *test)
+{
+	bool leave = false;
+
+	/* Ordinary connect while connected still returns -EALREADY. */
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, false, true,
+						  false, false, false, &leave),
+			-EALREADY);
+	KUNIT_EXPECT_FALSE(test, leave);
+
+	/* Roam (prev_bssid) while connected leaves the old AP first. */
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, false, true,
+						  false, false, true, &leave),
+			0);
+	KUNIT_EXPECT_TRUE(test, leave);
+
+	/* Roam while connected with an active scan still enters leave_first so scan is canceled. */
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, false, true,
+						  true, false, true, &leave),
+			0);
+	KUNIT_EXPECT_TRUE(test, leave);
+
+	/* Roam after async disconnect beat us returns -EBUSY so cfg80211 processes disconnect. */
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, false, false,
+						  false, false, true, &leave),
+			-EBUSY);
+	KUNIT_EXPECT_FALSE(test, leave);
+
+	/* Stopping or busy states reject roam cleanly. */
+	KUNIT_EXPECT_EQ(test, connect_state_check(true, true, false, true,
+						  false, false, true, &leave),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, true, true,
+						  false, false, true, &leave),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, connect_state_check(false, true, false, true,
+						  false, true, true, &leave),
+			-EBUSY);
+
+	/* Failed roam must report cfg80211_disconnected so wdev->connected clears. */
+	KUNIT_EXPECT_TRUE(test, connect_needs_disconnect(true,
+							 WLAN_STATUS_UNSPECIFIED_FAILURE));
+	KUNIT_EXPECT_FALSE(test, connect_needs_disconnect(true,
+							  WLAN_STATUS_SUCCESS));
+	KUNIT_EXPECT_FALSE(test, connect_needs_disconnect(false,
+							  WLAN_STATUS_UNSPECIFIED_FAILURE));
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE_PARAM(connect_classify_test, connect_case_gen_params),
 	KUNIT_CASE(connect_band_test),
+	KUNIT_CASE(connect_roam_state_test),
 	{}
 };
 

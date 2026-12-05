@@ -25,6 +25,7 @@ properties:
               - apple,t6022-clpc
               - apple,t6030-clpc
               - apple,t8112-clpc
+              - apple,t8122-clpc
           - const: apple,clpc
       - const: apple,clpc
 

@@ -39,7 +39,7 @@ fn include(
     if !job::Order::contains(prefix, packet.order.sequence) {
         return Ok(());
     }
-    let status = job::fence_status(&packet.completion.scheduler_fence());
+    let status = packet.completion.scheduler_fence_status();
     frontier.include(prefix, packet.order.sequence, status, word)?;
     // A compute consumer's firmware wait ends once firmware retires this group, even unexecuted
     // after a restart, so it may then read output the group never wrote. Render consumers of the
@@ -77,7 +77,7 @@ impl Dependencies {
         frontier: &mut Frontier,
         compute: bool,
     ) -> Result {
-        if self.owner != Some(owner) {
+        if self.owner != Some(owner) || prefix.is_none() {
             return Ok(());
         }
         for entry in self.entries.iter() {
@@ -92,7 +92,7 @@ impl Dependencies {
         prefix: Option<u64>,
         frontier: &mut Frontier,
     ) -> Result {
-        if self.owner != Some(owner) {
+        if self.owner != Some(owner) || prefix.is_none() {
             return Ok(());
         }
         for entry in self.entries.iter() {
@@ -128,7 +128,7 @@ impl Pair {
         frontier: &mut Frontier,
         compute: bool,
     ) -> Result {
-        if self.owner != Some(owner) {
+        if self.owner != Some(owner) || prefix.is_none() {
             return Ok(());
         }
         let qid = self.qids()[1];
@@ -146,7 +146,7 @@ impl Pair {
         prefix: Option<u64>,
         frontier: &mut Frontier,
     ) -> Result {
-        if self.owner != Some(owner) {
+        if self.owner != Some(owner) || prefix.is_none() {
             return Ok(());
         }
         let qid = self.qids()[0];

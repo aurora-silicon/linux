@@ -131,7 +131,7 @@ pub(crate) struct Packet {
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
-    inputs: KVec<Fence>,
+    inputs: KVVec<Fence>,
     /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
     /// take them over in firmware.
     shared_inputs: Option<super::sync_input::CommandInputs>,
@@ -170,7 +170,7 @@ impl Packet {
         completion: Arc<Completion>,
         footprint: Option<Arc<super::hazard::Footprint>>,
         batch_renders: u16,
-        inputs: KVec<Fence>,
+        inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
     ) -> Result<Arc<Self>> {
@@ -662,7 +662,7 @@ pub(crate) struct Fences {
     /// timestamp-free publication chaining. `None` for commands that write their
     /// own timestamps (covered by `completed`) or have no pending timestamp
     /// ancestors.
-    pub(crate) timestamp_waits: Option<Arc<KVec<Fence>>>,
+    pub(crate) timestamp_waits: Option<Arc<KVVec<Fence>>>,
     /// `(since, prefix)` of [`Producers`] when the command waits for the other engine's
     /// producers in firmware: what that engine's failure log must keep for it.
     pub(crate) producers: Option<(u64, Option<u64>)>,
@@ -742,7 +742,7 @@ impl<B: Backend> Scheduler<B> {
     pub(crate) fn enqueue(
         &mut self,
         packet: Arc<Packet>,
-        dependencies: KVec<Fence>,
+        dependencies: KVVec<Fence>,
         early: bool,
         publication: Option<super::completion::PreparedPublication>,
     ) -> Result<Fences> {
