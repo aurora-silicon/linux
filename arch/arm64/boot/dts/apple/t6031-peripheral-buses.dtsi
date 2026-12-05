@@ -119,7 +119,18 @@
 		#interrupt-cells = <2>;
 		#address-cells = <2>;
 		#size-cells = <0>;
-		status = "disabled";
+		status = "okay";
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi1>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	atcphy3: phy@1303000000 {
@@ -159,4 +170,13 @@
 		#size-cells = <0>;
 		status = "disabled";
 	};
+};
+
+/*
+ * NFC controller (Stockholm): VEN is SMC GPIO gP0e with output template
+ * 0x00800000 (ADT /arm-io/aop-spmi1/stockholm-spmi/stockholm function-enable)
+ * across all four M3 Max MacBook Pros (J514c, J516c, J514m, J516m).
+ */
+&smc_gpio {
+	apple,output-templates = <0xe 0x00800000>;
 };
