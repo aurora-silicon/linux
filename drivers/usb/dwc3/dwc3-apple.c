@@ -1664,6 +1664,7 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 		/* A gadget set up again connects when its function driver binds. */
 		appledwc->sleep_gadget_off = false;
 		dwc3_gadget_exit(&appledwc->dwc);
+		appledwc->dwc.gadget_suspended = false;
 		appledwc->state = DWC3_APPLE_NO_CABLE;
 		break;
 	case DWC3_APPLE_HOST:
@@ -2081,9 +2082,11 @@ static int dwc3_apple_sleep_gadget_off(struct dwc3_apple *appledwc, struct usb_g
 	if (gadget->connected && appledwc->dwc.gadget_driver) {
 		mutex_lock(&appledwc->dwc.connect_mutex);
 		ret = dwc3_gadget_suspend(&appledwc->dwc);
-		mutex_unlock(&appledwc->dwc.connect_mutex);
-		if (!ret)
+		if (!ret) {
+			appledwc->dwc.gadget_suspended = true;
 			off = true;
+		}
+		mutex_unlock(&appledwc->dwc.connect_mutex);
 	}
 	device_unlock(&gadget->dev);
 	if (ret)
@@ -2104,7 +2107,7 @@ static struct usb_gadget *dwc3_apple_sleep_gadget_back(struct dwc3_apple *appled
 		return NULL;
 	appledwc->sleep_gadget_off = false;
 	if (appledwc->shutting_down || appledwc->state != DWC3_APPLE_DEVICE ||
-	    !appledwc->core_active || !appledwc->dwc.gadget_driver)
+	    !appledwc->core_active || !appledwc->dwc.gadget)
 		return NULL;
 	return appledwc->dwc.gadget;
 }
@@ -2261,6 +2264,7 @@ static void dwc3_apple_sleep_start_work(struct work_struct *work)
 
 		device_lock(&gadget->dev);
 		mutex_lock(&appledwc->dwc.connect_mutex);
+		appledwc->dwc.gadget_suspended = false;
 		gret = dwc3_gadget_resume(&appledwc->dwc);
 		mutex_unlock(&appledwc->dwc.connect_mutex);
 		device_unlock(&gadget->dev);

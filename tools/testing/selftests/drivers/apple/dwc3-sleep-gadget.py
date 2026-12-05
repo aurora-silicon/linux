@@ -66,8 +66,8 @@ static void mutex_unlock(int *l) { assert(*l); *l = 0; }
 #define scoped_guard(t, l) \
     for (int *__attribute__((cleanup(mutex_drop))) _sg = mutex_take(l), *_once = _sg; _once; _once = NULL)
 enum usb_role { USB_ROLE_NONE, USB_ROLE_HOST, USB_ROLE_DEVICE };
-struct device { int locked; void *drvdata; };
-struct usb_gadget { struct device dev; bool connected; bool freed; };
+struct device { int locked; void *drvdata; void *platform_data; };
+struct usb_gadget { struct device dev; bool connected; bool deactivated; bool freed; };
 struct work_struct { int pending; };
 struct delayed_work { struct work_struct work; };
 struct usb_role_switch { void *data; };
@@ -81,6 +81,7 @@ struct dwc3 {
     void *gadget_driver;
     bool dis_u3_susphy_quirk;
     bool softconnect;
+    bool pullups_connected;
     bool gadget_suspended;
     int lock;
     int connect_mutex;
@@ -136,6 +137,12 @@ static void dev_pm_syscore_device(struct device *d, bool on) { (void)d; (void)on
 static void device_lock(struct device *d) { assert(!A.lock && !d->locked); d->locked = 1; }
 static void device_unlock(struct device *d) { assert(d->locked); d->locked = 0; }
 static void synchronize_irq(int irq) { (void)irq; }
+static struct dwc3 *gadget_to_dwc(struct usb_gadget *g) { return g->dev.platform_data; }
+static void pm_runtime_barrier(struct device *d) { (void)d; }
+static bool pm_runtime_suspended(struct device *d) { (void)d; return false; }
+static int pm_runtime_get_sync(struct device *d) { (void)d; return 1; }
+static void pm_runtime_put(struct device *d) { (void)d; }
+static void pm_runtime_set_suspended(struct device *d) { (void)d; }
 static int dwc3_gadget_soft_disconnect(struct dwc3 *d)
 {
     assert(d->connect_mutex && !A.lock);
@@ -145,6 +152,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *d)
     }
     if (suspend_err)
         return suspend_err;
+    d->pullups_connected = false;
     hw_pullup_on = false;
     return 0;
 }
@@ -159,12 +167,72 @@ static int dwc3_gadget_soft_connect(struct dwc3 *d)
         }
         resumes++;
     }
+    d->pullups_connected = true;
     hw_pullup_on = true;
     return 0;
 }
 static void dwc3_disconnect_gadget_sleepable(struct dwc3 *d) { (void)d; }
+static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on);
 static int dwc3_gadget_suspend(struct dwc3 *d);
 static int dwc3_gadget_resume(struct dwc3 *d);
+static int udc_connect(struct usb_gadget *g)
+{
+    int ret;
+
+    if (g->connected)
+        return 0;
+    if (g->deactivated) {
+        g->connected = true;
+        return 0;
+    }
+    ret = dwc3_gadget_pullup(g, 1);
+    if (!ret)
+        g->connected = true;
+    return ret;
+}
+static int udc_disconnect(struct usb_gadget *g)
+{
+    int ret;
+
+    if (!g->connected)
+        return 0;
+    if (g->deactivated) {
+        g->connected = false;
+        return 0;
+    }
+    ret = dwc3_gadget_pullup(g, 0);
+    if (!ret)
+        g->connected = false;
+    return ret;
+}
+static int udc_deactivate(struct usb_gadget *g)
+{
+    int ret = 0;
+
+    if (g->deactivated)
+        return 0;
+    if (g->connected) {
+        ret = udc_disconnect(g);
+        if (ret)
+            return ret;
+        g->connected = true;
+    }
+    g->deactivated = true;
+    return 0;
+}
+static int udc_activate(struct usb_gadget *g)
+{
+    int ret = 0;
+
+    if (!g->deactivated)
+        return 0;
+    g->deactivated = false;
+    if (g->connected) {
+        g->connected = false;
+        ret = udc_connect(g);
+    }
+    return ret;
+}
 static void dwc3_gadget_exit(struct dwc3 *d) { assert(A.lock); d->gadget->freed = true; gadget_exits++; }
 static void dwc3_host_exit(struct dwc3 *d) { (void)d; }
 static void apple_sleep_usb_slp_ddr(bool on) { (void)on; }
@@ -205,10 +273,12 @@ static void device_role(bool connected)
     memset(&A, 0, sizeof(A)); memset(&G, 0, sizeof(G));
     memset(&dev, 0, sizeof(dev));
     dev.drvdata = &A;
+    G.dev.platform_data = &A.dwc;
     A.dev = &dev; A.dwc.dev = &dev; A.dwc.gadget = &G; A.dwc.gadget_driver = &G;
     A.state = DWC3_APPLE_DEVICE; A.core_active = true;
     G.connected = connected;
     A.dwc.softconnect = connected;
+    A.dwc.pullups_connected = connected;
     hw_pullup_on = connected;
     suspends = resumes = gadget_exits = stops = starts = inits = finishes = warns = 0;
     suspend_err = 0;
@@ -235,11 +305,12 @@ static void late_soft_connect(void)
     A.dwc.gadget_driver = &G;
     G.connected = true;
     A.dwc.softconnect = true;
+    A.dwc.pullups_connected = true;
     hw_pullup_on = true;
 }
 int main(void)
 {
-    printf("TAP version 13\n1..8\n");
+    printf("TAP version 13\n1..11\n");
     /* Off the bus for suspend-to-idle, back on before the epoch ends. */
     for (int round = 0; round < 3; round++) {
         if (!round) device_role(true);
@@ -279,9 +350,9 @@ int main(void)
     assert(prepare(false, NULL) == -ESHUTDOWN && !suspends && !A.sleep_gadget_off);
     /* Teardown after preparation: no resume, and the flag goes with the role. */
     device_role(true);
-    assert(!prepare(false, NULL) && A.sleep_gadget_off);
+    assert(!prepare(false, NULL) && A.sleep_gadget_off && A.dwc.gadget_suspended);
     A.lock = 1; assert(!dwc3_apple_exit(&A)); A.lock = 0;
-    assert(!A.sleep_gadget_off && gadget_exits == 1);
+    assert(!A.sleep_gadget_off && !A.dwc.gadget_suspended && gadget_exits == 1);
     finish();
     assert(!resumes);
     puts("ok 4 - shutdown and a role exit drop the pending resume");
@@ -295,7 +366,7 @@ int main(void)
     device_role(true);
     suspend_err = -EAGAIN;
     assert(prepare(false, NULL) == -EBUSY);
-    assert(suspends == 1 && !A.sleep_gadget_off && hw_pullup_on);
+    assert(suspends == 1 && !A.sleep_gadget_off && !A.dwc.gadget_suspended && hw_pullup_on);
     assert(A.sleep_phase == DWC3_APPLE_SLEEP_PREPARING);
     finish();
     assert(!resumes && hw_pullup_on);
@@ -324,6 +395,43 @@ int main(void)
     dwc3_err_recovery_work(&A.dwc.err_recovery_work);
     assert(hw_pullup_on && A.dwc.err_state == DWC3_ERR_NONE);
     puts("ok 8 - pending err_recovery_work stays off during suspend and reconnects after wake");
+    /* Thawed UDC deactivate -> activate -> deactivate before finish leaves pullups off. */
+    device_role(true);
+    assert(!prepare(false, NULL) && suspends == 1 && !hw_pullup_on &&
+           !A.dwc.pullups_connected && A.dwc.softconnect && A.dwc.gadget_suspended);
+    assert(!udc_deactivate(&G));
+    assert(G.deactivated && G.connected && !A.dwc.softconnect && !hw_pullup_on);
+    assert(!udc_activate(&G));
+    assert(!G.deactivated && G.connected && A.dwc.softconnect &&
+           !hw_pullup_on && !A.dwc.pullups_connected);
+    assert(!udc_deactivate(&G));
+    assert(G.deactivated && G.connected && !A.dwc.softconnect && !hw_pullup_on);
+    finish();
+    assert(!resumes && !hw_pullup_on && !A.dwc.pullups_connected &&
+           !A.dwc.softconnect && !A.dwc.gadget_suspended);
+    assert(!udc_activate(&G));
+    assert(!G.deactivated && G.connected && A.dwc.softconnect &&
+           hw_pullup_on && A.dwc.pullups_connected);
+    puts("ok 9 - deferred pullup returns 0 so deactivate-activate-deactivate stays off across wake");
+    /* Thawed UDC deactivate -> activate before finish defers pullup and reconnects on finish. */
+    device_role(true);
+    assert(!prepare(false, NULL) && suspends == 1 && !hw_pullup_on && A.dwc.gadget_suspended);
+    assert(!udc_deactivate(&G) && !A.dwc.softconnect);
+    assert(!udc_activate(&G) && G.connected && A.dwc.softconnect && !hw_pullup_on);
+    finish();
+    assert(resumes == 1 && hw_pullup_on && A.dwc.pullups_connected &&
+           A.dwc.softconnect && !A.dwc.gadget_suspended);
+    puts("ok 10 - deferred pullup from deactivate-activate reconnects on finish");
+    /* Unbinding the gadget driver before finish still clears gadget_suspended for a later bind. */
+    device_role(true);
+    assert(!prepare(false, NULL) && A.sleep_gadget_off && A.dwc.gadget_suspended);
+    assert(!udc_disconnect(&G));
+    A.dwc.gadget_driver = NULL;
+    finish();
+    assert(!resumes && !hw_pullup_on && !A.sleep_gadget_off && !A.dwc.gadget_suspended);
+    A.dwc.gadget_driver = &G;
+    assert(!udc_connect(&G) && G.connected && hw_pullup_on && A.dwc.pullups_connected);
+    puts("ok 11 - unbinding before finish still clears gadget_suspended for a subsequent bind");
     return 0;
 }
 '''
@@ -357,7 +465,8 @@ def main():
     program = PREAMBLE + block(states, "enum dwc3_apple_state {")
     program += block(apple, "enum dwc3_apple_sleep_phase {")
     program += function(states, "dwc3_apple_state_for_role") + MOCKS
-    for name in ["dwc3_err_recovery_work", "dwc3_gadget_suspend", "dwc3_gadget_resume"]:
+    for name in ["dwc3_gadget_pullup", "dwc3_err_recovery_work",
+                 "dwc3_gadget_suspend", "dwc3_gadget_resume"]:
         program += function(gadget, name)
     for name in ["dwc3_apple_exit", "dwc3_usb_role_switch_set", "dwc3_apple_sleep_gadget",
                  "dwc3_apple_sleep_gadget_off", "dwc3_apple_sleep_gadget_back",
@@ -382,6 +491,11 @@ def main():
                                   "\tif (0 && !appledwc->sleep_deep) {"),
         "err-recovery-ignores-suspended": ("\tif (dwc->softconnect && !dwc->gadget_suspended) {",
                                            "\tif (dwc->softconnect) {"),
+        "pullup-returns-rpm-status": ("\telse if (!dwc->gadget_suspended)\n\t\tret = dwc3_gadget_soft_connect(dwc);\n\telse\n\t\tret = 0;",
+                                      "\telse if (!dwc->gadget_suspended)\n\t\tret = dwc3_gadget_soft_connect(dwc);"),
+        "no-apple-suspend-gate": ("\t\t\tappledwc->dwc.gadget_suspended = true;\n", ""),
+        "skip-clear-suspended-on-unbind": ("!appledwc->core_active || !appledwc->dwc.gadget)",
+                                           "!appledwc->core_active || !appledwc->dwc.gadget_driver)"),
     }
     with tempfile.TemporaryDirectory(prefix="dwc3-sleep-gadget-") as directory:
         directory = Path(directory)

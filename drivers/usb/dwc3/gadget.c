@@ -2863,6 +2863,8 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 		ret = dwc3_gadget_soft_disconnect(dwc);
 	else if (!dwc->gadget_suspended)
 		ret = dwc3_gadget_soft_connect(dwc);
+	else
+		ret = 0;
 	mutex_unlock(&dwc->connect_mutex);
 
 	pm_runtime_put(dwc->dev);
@@ -5006,7 +5008,6 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 		return -EAGAIN;
 	}
 
-	dwc->gadget_suspended = true;
 	dwc3_disconnect_gadget_sleepable(dwc);
 
 	return 0;
@@ -5015,8 +5016,6 @@ EXPORT_SYMBOL_GPL(dwc3_gadget_suspend);
 
 int dwc3_gadget_resume(struct dwc3 *dwc)
 {
-	dwc->gadget_suspended = false;
-
 	if (!dwc->gadget_driver || !dwc->softconnect)
 		return 0;
 
