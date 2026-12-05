@@ -63,6 +63,7 @@
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x21094000 0x0 0x4000>;
 		power-domains = <&ps_venc_sys>;
+		status = "disabled";
 	};
 
 	dart_ave3: filter@4210b0000 {
