@@ -913,14 +913,24 @@ static void apple_isp_resume_work(struct work_struct *work)
  * Idle firmware that starts again from its own memory is stopped before a
  * system sleep begins, as macOS's camera service powers an idle ISP off
  * before the kernel sleeps: the sleep then finds it off, as after a stream.
+ * A stream holding an ANE peer endpoint is also stopped here (with higher
+ * notifier priority than the ANE's PM notifier) so the ISP releases the
+ * endpoint before the ANE powers off at PM_SUSPEND_PREPARE.
  */
 static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 			       void *unused)
 {
 	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_nb);
 
-	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE)
+	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE) {
+		if (READ_ONCE(isp->ane_attached))
+			apple_isp_video_suspend(isp);
 		apple_isp_firmware_flush(isp);
+	} else if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION) {
+		if (test_bit(ISP_STATE_SLEEPING, &isp->state) &&
+		    !READ_ONCE(isp->fw_sleep_stopped))
+			queue_work(system_freezable_wq, &isp->resume_work);
+	}
 	return NOTIFY_DONE;
 }
 
@@ -985,6 +995,23 @@ static int apple_isp_probe(struct platform_device *pdev)
 			     &isp->cam_connections_scheme);
 	isp->center_stage = of_property_read_bool(dev->of_node,
 						  "apple,center-stage");
+
+	{
+		u32 mlvnr_cfg[2];
+
+		err = of_property_read_u32_array(dev->of_node,
+						 "apple,mlvnr-sensor-config",
+						 mlvnr_cfg, 2);
+		if (!err) {
+			isp->has_mlvnr_config = true;
+			isp->mlvnr_config_from = mlvnr_cfg[0];
+			isp->mlvnr_config_to = mlvnr_cfg[1];
+		} else if (err != -EINVAL) {
+			dev_warn(dev,
+				 "ignoring invalid 'apple,mlvnr-sensor-config': %d\n",
+				 err);
+		}
+	}
 
 	err = apple_isp_init_presets(isp);
 	if (err) {
@@ -1134,6 +1161,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 	if (isp->hw->fw_idle_ms && isp->hw->resident_fw) {
 		isp->pm_nb.notifier_call = apple_isp_pm_notify;
+		isp->pm_nb.priority = 1;
 		register_pm_notifier(&isp->pm_nb);
 	}
 
@@ -1645,6 +1673,10 @@ static const struct apple_isp_hw apple_isp_hw_t8142 = {
 	.bandwidth_bit = 0x0,
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
+
+	/* ADT dart-ane dapf-instance-0: 0x4a1668000..0x4a1668003. */
+	.peer_doorbell = 0x4a1668000,
+	.peer_doorbell_value = 0x10,
 
 	/*
 	 * No BES scaler: the firmware asserts on CH_CROP_SET ("BesProc is
