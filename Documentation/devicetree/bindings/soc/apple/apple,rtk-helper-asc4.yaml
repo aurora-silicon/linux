@@ -134,6 +134,12 @@ properties:
       Present in existing device trees. Nothing references the helper with
       argument cells; the DockChannel HID transport uses a plain phandle.
 
+  apple,oslog-echo:
+    type: boolean
+    description:
+      The coprocessor's RTKit firmware counts its OSLog writes and holds the
+      next counter until the last one is echoed back, as macOS does.
+
 required:
   - compatible
   - reg

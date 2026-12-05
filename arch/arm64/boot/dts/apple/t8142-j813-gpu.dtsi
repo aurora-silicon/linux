@@ -113,6 +113,7 @@
 
 	gpu: gpu@582600000 {
 		compatible = "apple,agx-t8142";
+		apple,oslog-echo;
 		reg = <0x5 0x82600000 0x0 0x88000>,
 		      <0x5 0x80000000 0x0 0x4000000>;
 		reg-names = "asc", "sgx";

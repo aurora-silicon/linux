@@ -46,6 +46,7 @@
 
 	dcp: dcp@286e00000 {
 		compatible = "apple,t8142-dcp", "apple,dcp";
+		apple,oslog-echo;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;

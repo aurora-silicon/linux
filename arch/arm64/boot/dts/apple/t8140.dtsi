@@ -682,6 +682,7 @@
 
 		pmp: pmp@300500000 {
 			compatible = "apple,t8140-pmp-v2", "apple,t6000-pmp-v2";
+			apple,oslog-echo;
 			reg = <0x3 0x00500000 0x0 0xa0000>,
 			      <0x3 0x00e00000 0x0 0x4000>;
 			reg-names = "pmp", "asc";
@@ -1057,6 +1058,7 @@
 
 		smc: smc@30c600000 {
 			compatible = "apple,t8140-smc", "apple,t8103-smc";
+			apple,oslog-echo;
 			reg = <0x3 0x0c600000 0x0 0x4000>,
 			      <0x3 0x0de00000 0x0 0x100000>;
 			reg-names = "smc", "sram";
@@ -1142,6 +1144,7 @@
 		mtp: mtp@314600000 {
 			compatible = "apple,t8140-mtp", "apple,t8140-rtk-helper-asc4",
 				     "apple,mtp", "apple,rtk-helper-asc4";
+			apple,oslog-echo;
 			reg = <0x3 0x14600000 0x0 0x4000>,
 			      <0x3 0x14050000 0x0 0x4000>;
 			reg-names = "asc", "sram";
@@ -1234,6 +1237,7 @@
 
 		nvme: nvme@3cdcc0000 {
 			compatible = "apple,t8140-nvme-ans2", "apple,t8132-nvme-ans2";
+			apple,oslog-echo;
 			/*
 			 * The ADT sizes the controller window at 0x10000, but the
 			 * linear submission queue registers at +0x24908..+0x24910
@@ -1510,6 +1514,7 @@
 
 		gpu: gpu@482600000 {
 			compatible = "apple,agx-t8140";
+			apple,oslog-echo;
 			reg = <0x4 0x82600000 0x0 0x88000>,
 			      <0x4 0x80000000 0x0 0x4000000>;
 			reg-names = "asc", "sgx";
@@ -1678,6 +1683,7 @@
 
 		dcp: dcp@412e00000 {
 			compatible = "apple,t8140-dcp", "apple,dcp";
+			apple,oslog-echo;
 			apple,display-power = <&dcp_power>;
 			reg = <0x4 0x12e00000 0x0 0x4000>,
 			      <0x4 0x10000000 0x0 0xafc000>,
@@ -1892,6 +1898,7 @@
 
 		aop: aop@310c00000 {
 			compatible = "apple,t8140-aop";
+			apple,oslog-echo;
 			reg = <0x3 0x10c00000 0x0 0x1e0000>,
 			      <0x3 0x10600000 0x0 0x88000>;
 			reg-names = "mmio", "asc";

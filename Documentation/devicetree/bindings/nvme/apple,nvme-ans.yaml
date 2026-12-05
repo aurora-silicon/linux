@@ -118,6 +118,12 @@ properties:
       to the restart of the ANS2 co-processor. Set by the boot loader.
       Without it the controller refuses the deep sleep.
 
+  apple,oslog-echo:
+    type: boolean
+    description:
+      The coprocessor's RTKit firmware counts its OSLog writes and holds the
+      next counter until the last one is echoed back, as macOS does.
+
 allOf:
   - if:
       properties:

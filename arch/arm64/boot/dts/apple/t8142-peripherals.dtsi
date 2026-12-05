@@ -94,6 +94,7 @@
 	/* Enabled by the boot loader with its firmware, through its alias. */
 	sio: dma-controller@3a5e00000 {
 		compatible = "apple,t8142-sio", "apple,sio";
+		apple,oslog-echo;
 		/* Split the ASC bank around the separately owned mailbox window. */
 		reg = <0x3 0xa5e00000 0x0 0x8000>,
 		      <0x3 0xa5850000 0x0 0x4000>,
@@ -1067,6 +1068,7 @@
 	 */
 	aop: aop@390c00000 {
 		compatible = "apple,t8142-aop", "apple,t8152-aop";
+		apple,oslog-echo;
 		reg = <0x3 0x90c00000 0x0 0x1e0000>,
 		      <0x3 0x90600000 0x0 0x4000>;
 		reg-names = "mmio", "asc";
