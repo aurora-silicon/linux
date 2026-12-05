@@ -442,6 +442,12 @@ int apple_rtkit_sleep_return_held(struct apple_rtkit *rtk);
 int apple_rtkit_power_cycled_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
 
 /*
+ * The first half of apple_rtkit_power_cycled_return(): the warm restart and the run bit,
+ * with no wait. apple_rtkit_boot() then waits for the firmware to report on.
+ */
+int apple_rtkit_power_cycled_return_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
+/*
  * The first half of apple_rtkit_sleep_return() after a real sleep: the restart and the run
  * bit, with no wait. apple_rtkit_boot() then waits for the firmware to report on, so other
  * firmware can be started in between. -EOPNOTSUPP after a sleep that kept the power.

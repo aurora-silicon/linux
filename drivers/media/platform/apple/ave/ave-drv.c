@@ -146,6 +146,33 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
+ * The M2 Ultra (T6022, J475d, macOS 13.5): dual-die M2 with four encoders
+ * sharing one 0xf0000 TEXT (CRC c74f7bcc with link cell 0x423c zeroed) and
+ * per-encoder 0x134000 DATA. Registers and boot parameters are T8112's with
+ * its own device ID and type. extra0_size is 0x24 so die-1 ave2 (0x24-byte
+ * power-control resource) and the other encoders' sub-page windows map via
+ * ave_fw_map_extra0().
+ */
+const struct ave_variant ave_t6022 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.device_type = 17,
+	.lfs_ref_scale = 1,
+	.text_crc = AVE_FW_TEXT_CRC_T6022_6070,
+	.boot_arg_value = 0x10000,
+	.timebase_multiplier = 1,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+
+	.extra0_size = 0x24,
+	.boot_qualified = true,
+	.config_shared = true,
+};
+
+/*
  * The M1 (T8103) with the macOS 27.2 stub, as on the MacBook Air (J313): the
  * bootloader preloads TEXT 0x114000 and DATA 0x128000 and, as it does for the
  * M1 Pro's and M2's 6070 builds, fills the 64-bit cell at TEXT 0x423c with
@@ -242,6 +269,24 @@ const struct ave_variant ave_t6041 = {
 };
 
 /*
+ * The M3 (T8122) with the macOS 26.6.2 (25G83) stub, as on the MacBook Air
+ * (J613): the bootloader preloads TEXT 0x128000 and DATA 0x128000. Its boot
+ * device IDs and command layout are not qualified yet, so this build binds
+ * probe-only: it checks the handoff and releases the encoder's power domains
+ * at runtime suspend while refusing to start the coprocessor or encode.
+ */
+static const struct ave_fw_build ave_t8122_25g83_builds[] = {
+	{ "25G83", 0x128000, 0x128000, 0 },
+};
+
+static const struct ave_variant ave_t8122_25g83 = {
+	.regs = &ave_coproc_6070,
+	.builds = ave_t8122_25g83_builds,
+	.build_count = ARRAY_SIZE(ave_t8122_25g83_builds),
+	.lfs_ref_scale = 2,
+};
+
+/*
  * The M3 (T8122) with the macOS 27.2 (26B123) stub, as on the MacBook Air
  * (J615): the bootloader preloads TEXT 0x134000 and DATA 0x128000, TEXT CRC
  * 918d70d3, the same on every boot. The coprocessor registers and their start
@@ -250,8 +295,9 @@ const struct ave_variant ave_t6041 = {
  * and speaks the 26B123 command layout. Its codec clocks stay gated until the
  * mailbox idle word is cleared, and the bootloader's code base (marked valid)
  * is left as it is. DATA is restored from the boot snapshot before every start.
+ * The 26.6.2 stub's build, selected by its segment sizes, is ave_t8122_25g83.
  */
-static const struct ave_variant ave_t8122 = {
+const struct ave_variant ave_t8122 = {
 	.regs = &ave_coproc_6070,
 	.fw_text_size = 0x134000,
 	.fw_data_size = 0x128000,
@@ -266,6 +312,7 @@ static const struct ave_variant ave_t8122 = {
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
+	.next_build = &ave_t8122_25g83,
 };
 
 /*
@@ -343,10 +390,11 @@ static const struct ave_variant ave_t8140 = {
  * 0x154000 and DATA 0x134000 (ADT ave0 segment-ranges). macOS starts the coprocessor as on the
  * A18 Pro, after clearing the SVE idle word at mailbox +0x118. Its boot configuration names
  * device 28, and so does its handshake's device type. The macOS 27.3 beta 1 build is admitted
- * beside it. As on the M4 Max, the 26A428 build's TEXT word at 0x4224 differs on every boot
- * (the Mac Studio, J775D), so an unknown TEXT CRC of that build is retried with the word zeroed.
- * The 26C5035 build has not been checked for such a word, so its CRC must match as it is.
- * The macOS 27.2 (26B8125) build has the 26C5035 sizes and is told apart by its CRC.
+ * beside it. As on the M4 Max, the 26A428 and 26B123 builds' TEXT word at 0x4224 differs on
+ * every boot (the Mac Studio, J775c/J775d), so an unknown TEXT CRC of those builds is retried
+ * with the word zeroed. The 26C5035 build has not been checked for such a word, so its CRC must
+ * match as it is. The macOS 27.2 (26B8125) build has the 26C5035 sizes and is told apart by its
+ * CRC.
  */
 static const struct ave_fw_build ave_t6050_builds[] = {
 	{ "26A428", 0x154000, 0x134000, AVE_FW_TEXT_CRC_T6050_26A428, 0x4224 },
@@ -355,7 +403,7 @@ static const struct ave_fw_build ave_t6050_builds[] = {
 	 * Both start as 26A428 does and take 26A428's command layout
 	 * (ave_layout_for_crc()).
 	 */
-	{ "26B123", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B123 },
+	{ "26B123", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B123, 0x4224 },
 	{ "26C5035", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26C5035 },
 	/* macOS 27.2: 26A428's command layout, as the 27.2 build of the M5 (T8142). */
 	{ "26B8125", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B8125 },
@@ -925,6 +973,7 @@ static const struct dev_pm_ops ave_pm_ops = {
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6000-ave", .data = &ave_t6000 },
+	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },
 	{ .compatible = "apple,t6032-ave", .data = &ave_m3 },

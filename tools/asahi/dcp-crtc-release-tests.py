@@ -167,7 +167,7 @@ struct apple_dcp {
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready, mode_state;
 	void *avep, *hdmi_hpd, *tb_dpin_ctx, *tb_dpin_set_active;
 	struct { bool ext_pipe_off; } *desktop;
-	struct delayed_work typec_relink_wq, link_recovery_wq, typec_reconnect_wq;
+	struct delayed_work typec_relink_wq, typec_dropped_wq, link_recovery_wq, typec_reconnect_wq;
 	struct delayed_work placeholder_edid_wq, external_retry_wq;
 };
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
@@ -245,6 +245,11 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 p)
 	return 0;
 }
 static void dcp_queue_typec_reconnect(struct apple_dcp *d, unsigned long t) { (void)d; (void)t; }
+static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *d)
+{
+	d->typec_dropped_wq.work.pending = false;
+	dcp_relink_probe_cancel(&d->relink, true);
+}
 /* The link is up; the firmware reports the sink a little later. */
 static int dcp_dptx_connect(struct apple_dcp *d, u32 p)
 {
