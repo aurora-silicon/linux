@@ -2913,7 +2913,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_commonring **flowrings;
 	u32 i, nvram_len;
-	bool fw_loaded = !ret;
+	bool fw_downloaded = false;
 
 	bus = dev_get_drvdata(dev);
 	pcie_bus_dev = bus->bus_priv.pcie;
@@ -2957,6 +2957,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	if (ret)
 		goto fail;
 
+	fw_downloaded = true;
 	ret = brcmf_pcie_download_fw_nvram(devinfo, fw, fwsig, nvram, nvram_len);
 	if (ret)
 		goto fail;
@@ -3007,9 +3008,11 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 
 fail:
 	brcmf_err(bus, "Dongle setup failed\n");
-	brcmf_pcie_bus_console_read(devinfo, true);
-	if (fw_loaded)
+	/* Without a download there is no firmware console or crash to report. */
+	if (fw_downloaded) {
+		brcmf_pcie_bus_console_read(devinfo, true);
 		brcmf_fw_crashed(dev);
+	}
 	device_release_driver(dev);
 }
 
