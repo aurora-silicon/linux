@@ -86,6 +86,17 @@ impl Transaction {
 }
 
 impl Queue {
+    /// This queue's open owner and its context while its VM failed as its own (its status
+    /// records the failure: a recovery found it guilty, or the host watchdog failed its command)
+    /// and the queue is quarantined: `close_failed_owners` closes it on its client's behalf. A
+    /// bystander a recovery only spared or blamed collaterally keeps a clear status. Not on M5.
+    pub(crate) fn failed_open_owner(&self) -> Option<(u64, Arc<Context>)> {
+        let owner = self.owner?;
+        let context = self.context()?;
+        (!self.graph.m5 && self.quarantined && !self.released && context.status().get() != 0)
+            .then(|| (owner, context.clone()))
+    }
+
     /// A running command with ray traversal scratch is never killed. On Neo, killing a
     /// traversal that stopped making progress either crashed the GPU firmware
     /// when the queue's pool was then released, or stalled every later render

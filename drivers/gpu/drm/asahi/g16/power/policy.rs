@@ -57,6 +57,22 @@ pub(crate) fn cooling_ceiling(top: u32, level: u32) -> u32 {
     }
 }
 
+/// The performance-state ceiling for a CLPC low-power GPU cap reduction `level`
+/// out of `max_level`. Level 0 means no reduction (`top`); `level >= max_level`
+/// reaches `S1`, stepping monotonically down across `top..=1` in between.
+pub(crate) fn clpc_cap_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
+    let top = top.clamp(1, PSTATE_MAX);
+    if level == 0 || max_level == 0 {
+        return top;
+    }
+    if level >= max_level {
+        return 1;
+    }
+    let span = top.saturating_sub(1);
+    let drop = (level.saturating_mul(span).saturating_add(max_level / 2)) / max_level;
+    top.saturating_sub(drop).max(1)
+}
+
 /// Percentage of `window` ns the GPU was busy for.
 pub(crate) fn utilization(busy: u64, window: u64) -> u32 {
     if window == 0 {
@@ -1371,6 +1387,31 @@ mod tests {
         assert_eq!(
             bs.sample(start + CLPC_BUSY_LONG_NS + CLPC_BUSY_WINDOW_NS, false),
             None
+        );
+    }
+
+    #[test]
+    fn clpc_cap_ceiling_steps_monotonically_to_s1() {
+        // No cap or zero max_level preserves top.
+        for top in [8, 9, 10] {
+            assert_eq!(clpc_cap_ceiling(top, 0, 6), top);
+            assert_eq!(clpc_cap_ceiling(top, 3, 0), top);
+            assert_eq!(clpc_cap_ceiling(top, 6, 6), 1);
+            assert_eq!(clpc_cap_ceiling(top, 9, 6), 1);
+
+            let mut prev = top;
+            for level in 1..=6 {
+                let c = clpc_cap_ceiling(top, level, 6);
+                assert!(c >= 1 && c <= prev, "top={top} level={level}: {c} > {prev}");
+                assert!(c < prev, "top={top} level={level} did not step down: {c}");
+                prev = c;
+            }
+            assert_eq!(prev, 1);
+        }
+        // T8122 9-row table (top = S8) spans S8 -> S7 -> S6 -> S4 -> S3 -> S2 -> S1.
+        assert_eq!(
+            (0..=6).map(|l| clpc_cap_ceiling(8, l, 6)).collect::<Vec<_>>(),
+            vec![8, 7, 6, 4, 3, 2, 1]
         );
     }
 }

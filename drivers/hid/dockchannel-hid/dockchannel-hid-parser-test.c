@@ -527,6 +527,77 @@ static void dchid_wait_ready_timeout_clears_starting_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, iface->starting);
 }
 
+static void dchid_report_ts_wake_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct {
+		struct dchid_subhdr sub;
+		u64 timestamp;
+		u8 report[MT_REPORT_BUTTON + 1];
+	} __packed pkt = {
+		.sub = {
+			.flags = FIELD_PREP(FLAGS_GROUP, HID_INPUT_REPORT),
+			.length = sizeof(pkt.report),
+		},
+		.timestamp = 0x1122334455667788ULL,
+	};
+
+	iface->name = "multi-touch";
+	pkt.report[0] = MT_REPORT_ID;
+	pkt.report[MT_REPORT_BUTTON] = 0;
+	KUNIT_EXPECT_FALSE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
+
+	pkt.report[MT_REPORT_BUTTON] = 1;
+	KUNIT_EXPECT_TRUE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
+
+	iface->name = "keyboard";
+	KUNIT_EXPECT_TRUE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
+	pkt.sub.length = 0;
+	KUNIT_EXPECT_FALSE(test, dchid_wake_report(iface, &pkt, DCHID_TS_SIZE));
+}
+
+static void dchid_report_ts_short_packet_test(struct kunit *test)
+{
+	struct dchid_iface *iface = test->priv;
+	struct dchid_work *work;
+	struct dchid_subhdr *shdr;
+
+	/* Header shorter than subheader + 8-byte timestamp must be dropped. */
+	work = kzalloc(sizeof(*work) + sizeof(*shdr) + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, work);
+	work->iface = iface;
+	work->hdr.channel = DCHID_CHANNEL_REPORT_TS;
+	work->hdr.length = sizeof(*shdr) + 4;
+	shdr = (void *)work->data;
+	shdr->flags = FIELD_PREP(FLAGS_GROUP, HID_INPUT_REPORT);
+	shdr->length = 1;
+	dchid_packet_work(&work->work);
+
+	/* Payload extending past hdr.length minus timestamp must be dropped. */
+	work = kzalloc(sizeof(*work) + sizeof(*shdr) + DCHID_TS_SIZE + 4, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, work);
+	work->iface = iface;
+	work->hdr.channel = DCHID_CHANNEL_REPORT_TS;
+	work->hdr.length = sizeof(*shdr) + DCHID_TS_SIZE + 4;
+	shdr = (void *)work->data;
+	shdr->flags = FIELD_PREP(FLAGS_GROUP, HID_INPUT_REPORT);
+	shdr->length = 8;
+	dchid_packet_work(&work->work);
+}
+
+static void dchid_scm_ring_write_wrap_test(struct kunit *test)
+{
+	const size_t ring_size = DCHID_RING_HEADER_SIZE + 16;
+	const u8 src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	u8 ring[DCHID_RING_HEADER_SIZE + 16] = {};
+	u8 *data = ring + DCHID_RING_HEADER_SIZE;
+
+	dchid_scm_ring_write(ring, ring_size, 12, src, sizeof(src));
+
+	KUNIT_EXPECT_MEMEQ(test, data + 12, src, 4);
+	KUNIT_EXPECT_MEMEQ(test, data, src + 4, 4);
+}
+
 static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_unaligned_checksum_test),
 	KUNIT_CASE(dchid_short_ack_test),
@@ -546,6 +617,9 @@ static struct kunit_case dchid_parser_cases[] = {
 	KUNIT_CASE(dchid_ring_bad_header_test),
 	KUNIT_CASE(dchid_pm2_fallback_binds_afe_reset_test),
 	KUNIT_CASE(dchid_wait_ready_timeout_clears_starting_test),
+	KUNIT_CASE(dchid_report_ts_wake_test),
+	KUNIT_CASE(dchid_report_ts_short_packet_test),
+	KUNIT_CASE(dchid_scm_ring_write_wrap_test),
 	{}
 };
 

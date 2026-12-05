@@ -13,14 +13,19 @@
 
 int asahi_g17_completion_fence_status(struct dma_fence *fence)
 {
+	int error;
+
 	/* These private fences have no signaled callback. A pending flag is
 	 * sufficient to keep the frontier member; a concurrent signal can only
-	 * defer pruning until the next submission. Read terminal errors through
-	 * the normal locked API after observing the signalled flag.
+	 * defer pruning until the next submission. Once SIGNALED_BIT is
+	 * observed, fence->error is immutable (dma_fence_set_error() precedes
+	 * signaling and test_and_set_bit(SIGNALED_BIT) is a full barrier).
 	 */
 	if (!dma_fence_test_signaled_flag(fence))
 		return 0;
-	return dma_fence_get_status(fence);
+	smp_rmb();
+	error = READ_ONCE(fence->error);
+	return error ?: 1;
 }
 
 struct asahi_g17_scope;
@@ -341,8 +346,12 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 			prior = NULL;
 	}
 	if (prior) {
-		parent = dma_fence_get(contained);
 		context = contained->context;
+		/* A prior scope that already succeeded has no pending work or
+		 * error to propagate; skip retaining it or arming a callback.
+		 */
+		if (asahi_g17_fence_status(contained) <= 0)
+			parent = dma_fence_get(contained);
 	} else {
 		/* Empty submissions or external edits may insert a foreign timeline point.
 		 * Flatten that boundary once; the ordinary path retains just the prior scope.
@@ -351,6 +360,10 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 			parent = dma_fence_unwrap_merge(previous);
 			if (!parent)
 				return NULL;
+			if (asahi_g17_fence_status(parent) > 0) {
+				dma_fence_put(parent);
+				parent = NULL;
+			}
 		}
 		context = dma_fence_context_alloc(1);
 	}
@@ -365,16 +378,12 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 	scope->children[0] = parent;
 	scope->children[1] = dma_fence_get(submitted);
 	/* The constructor guard prevents completion while callbacks are being installed. */
-	atomic_set(&scope->pending, 3);
+	atomic_set(&scope->pending, parent ? 3 : 2);
 	scope->base.error = 1;
-	for (i = 0; i < ARRAY_SIZE(scope->children); ++i) {
+	for (i = parent ? 0 : 1; i < ARRAY_SIZE(scope->children); ++i) {
 		struct dma_fence *child = scope->children[i];
 		int err;
 
-		if (!child) {
-			scope_arrived(scope, 0);
-			continue;
-		}
 		scope->callbacks[i].scope = scope;
 		dma_fence_get(&scope->base);
 		preempt_disable();

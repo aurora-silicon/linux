@@ -502,7 +502,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@309810000 {
@@ -512,7 +512,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@309820000 {
@@ -522,7 +522,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 577 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/*
@@ -546,10 +546,11 @@
 	};
 
 	/*
-	 * H15 Neural Engine, ADT-derived only. The ADT's two ASC windows lie inside
-	 * "engine" and are not repeated. iBoot preloads the ANE firmware on T6030
-	 * the way it does on T8122, so the node marks itself preloaded; the driver
-	 * stays unqualified on T603x and refuses to start, logging the refusal.
+	 * H15 Neural Engine. The ADT's two ASC windows lie inside "engine" and
+	 * are not repeated. iBoot preloads the ANE firmware on T6030 the way
+	 * it does on T8122; the loader supplies per-boot physical reservations
+	 * and /chosen/apple,ane-cold-boot, while the ASC mailbox stays disabled
+	 * for the AP-direct backend.
 	 */
 	ane: ane@308000000 {
 		compatible = "apple,t6030-ane";
@@ -577,7 +578,7 @@
 				    /bits/ 64 <0x292468000 0x292468003>;
 		/* Default layout; the loader supplies per-boot physical reservations. */
 		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 

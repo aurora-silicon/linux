@@ -824,16 +824,28 @@ static void ane_h16_unpark(struct ane_h16_device *h)
 		 h->resume_replayed, restarts);
 }
 
+static void ane_h16_wake_put(void *ctx)
+{
+	struct ane_h16_device *h = ctx;
+
+	pm_runtime_mark_last_busy(h->dev);
+	pm_runtime_put_autosuspend(h->dev);
+}
+
 /*
  * A request for a parked engine: runtime PM resumes the device (and its
  * DART suppliers) and its resume callback boots the engine. Called without
- * ane_h16_lock, which the callback takes.
+ * ane_h16_lock, which the callback takes. When @held is non-NULL, hand the
+ * runtime-PM reference to the caller so the engine cannot autosuspend again
+ * before admission completes.
  */
-static int ane_h16_session_wake(void *ctx)
+static int ane_h16_session_wake(void *ctx, bool *held)
 {
 	struct ane_h16_device *h = ctx;
 	int ret;
 
+	if (held)
+		*held = false;
 	if (!READ_ONCE(h->parked))
 		return 0;
 	/* The system is going to sleep or coming back: PM_POST_SUSPEND wakes waiters. */
@@ -856,9 +868,16 @@ static int ane_h16_session_wake(void *ctx)
 		pm_runtime_put_sync_suspend(h->dev);
 		return -EAGAIN;
 	}
-	pm_runtime_mark_last_busy(h->dev);
-	pm_runtime_put_autosuspend(h->dev);
-	return READ_ONCE(h->session.quarantined) ? -EIO : 0;
+	if (READ_ONCE(h->session.quarantined)) {
+		ane_h16_wake_put(h);
+		return -EIO;
+	}
+	if (held) {
+		*held = true;
+		return 0;
+	}
+	ane_h16_wake_put(h);
+	return 0;
 }
 
 /*
@@ -2010,6 +2029,7 @@ static const struct ane_h16_session_ops ane_h16_session_ops = {
 	.log = ane_h16_log,
 	.busy = ane_h16_busy,
 	.wake = ane_h16_session_wake,
+	.wake_put = ane_h16_wake_put,
 	.hung = ane_h16_hung,
 };
 

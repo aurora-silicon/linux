@@ -24,7 +24,7 @@ use super::encode::{self, ComputeRefs, ComputeRt, Geometry, RenderRefs, StageRt}
 use super::fw::channels::{SubmitRecord, RING_SLOTS};
 use super::fw::graph::{notifier_page, qstate, sched_ctx};
 use super::fw::work::{self, BarrierType};
-use super::hw::{engine as engine_ids, sizes};
+use super::hw::sizes;
 use super::job::{Completions, Job};
 use super::slots::Claims;
 use super::{params, Firmware, Shared};
@@ -233,7 +233,6 @@ struct RenderBarrierPlan {
 fn plan_render_barriers(
     flags: u32,
     class_behind: bool,
-    early_tiling: bool,
     prev_fs: u32,
     fs_wait_render: Option<u32>,
     ta_wait_fs: Option<u32>,
@@ -245,7 +244,6 @@ fn plan_render_barriers(
         flags & kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS != 0;
     let no_render_barrier = fs_wait_render.is_none();
     let early = class_behind
-        && early_tiling
         && if staged {
             ta_wait_fs != Some(prev_fs)
         } else {
@@ -254,9 +252,7 @@ fn plan_render_barriers(
     let ta_fs_wait = if !class_behind {
         None
     } else if !early {
-        if !early_tiling {
-            Some(prev_fs)
-        } else if staged {
+        if staged {
             ta_wait_fs.or(Some(prev_fs))
         } else {
             fs_wait_render.or(Some(prev_fs))
@@ -532,7 +528,7 @@ impl HoldCause {
 }
 
 /// Engine statistics, printed by `aurora-g16/stats`.
-#[derive(Zeroable)]
+#[derive(Copy, Clone, Zeroable)]
 pub(crate) struct Stats {
     pub(crate) pub_ns: u64,
     pub(crate) idle_from_ns: u64,
@@ -605,7 +601,7 @@ pub(crate) struct Stats {
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
 /// (`Debug1`); printed as the `prof:` line of `aurora-g16/stats`. A measurement aid: nothing is
 /// timed while the flag is off.
-#[derive(Zeroable)]
+#[derive(Copy, Clone, Zeroable)]
 pub(crate) struct Prof {
     /// Published prefixes timed.
     pub(crate) prefixes: u64,
@@ -1401,6 +1397,7 @@ impl Firmware {
                     continue;
                 }
             }
+            self.power.report_publishing();
             let pub_res = self.publish_prefix(&job, done, &mut pending_rings);
             self.engine.handoff_avoid_pipes = 0;
             self.engine.handoff_avoid_pairs = 0;
@@ -3335,7 +3332,6 @@ impl Firmware {
                                 )
                                 .is_err()
                             || (staged2
-                                && params::early_tiling()
                                 && self
                                     .wait_stamp_for_with(
                                         job,
@@ -3480,7 +3476,6 @@ impl Firmware {
                                         .is_err()
                                     || !render_wait_ok(o2.wait_through[super::command::RENDER])
                                     || (staged2
-                                        && params::early_tiling()
                                         && !render_wait_ok(
                                             o2.ta_wait_through[super::command::RENDER],
                                         ))
@@ -4114,7 +4109,7 @@ impl Firmware {
         } else {
             None
         };
-        let ta_wait_fs = if has_prior_render && staged && params::early_tiling() {
+        let ta_wait_fs = if has_prior_render && staged {
             self.wait_stamp_for_with(
                 job,
                 super::command::RENDER,
@@ -4145,7 +4140,6 @@ impl Firmware {
         let plan = plan_render_barriers(
             plan_flags,
             has_prior_render,
-            params::early_tiling(),
             prev_fs,
             fs_wait_render.map(|w| w.stamp),
             ta_wait_fs.map(|w| w.stamp),

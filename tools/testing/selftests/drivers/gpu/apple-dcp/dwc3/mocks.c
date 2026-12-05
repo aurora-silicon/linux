@@ -88,7 +88,7 @@ struct dwc3 {
 	int num_usb2_ports, num_usb3_ports, usb2_phy, usb3_phy;
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
-	bool dis_u3_susphy_quirk;
+	bool dis_u3_susphy_quirk, gadget_suspended;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
@@ -128,6 +128,8 @@ struct dwc3_apple {
 	enum dwc3_apple_sleep_phase sleep_phase;
 	bool sleep_syscore, sleep_role_pending;
 	enum dwc3_apple_state sleep_role;
+	/* A device role taken off its host for suspend-to-idle; never set here. */
+	bool sleep_gadget_off;
 	/*
 	 * J714s only: a host kept suspended on its USB4 router's USB3 tunnel through the
 	 * router's sleep, and the role its port controller asked for meanwhile.
