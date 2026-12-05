@@ -867,12 +867,21 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (smc->sleep_pmvc_set)
 		apple_smc_sleep_pmvc_report(smc);
 
-	/* T8152: key reads and writes are qualified; notifications and GPIO are not. */
-	if (of_device_is_compatible(dev->of_node, "apple,t8152-smc"))
-		return devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
-					    apple_smc_telemetry_devs,
-					    ARRAY_SIZE(apple_smc_telemetry_devs),
-					    NULL, 0, NULL);
+	/*
+	 * T8152: key reads, writes, and DT-described pcIO outputs are
+	 * qualified; notifications and gP GPIO are not.
+	 */
+	if (of_device_is_compatible(dev->of_node, "apple,t8152-smc")) {
+		ret = devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
+					   apple_smc_telemetry_devs,
+					   ARRAY_SIZE(apple_smc_telemetry_devs),
+					   NULL, 0, NULL);
+		if (ret)
+			return dev_err_probe(smc->dev, ret, "Failed to register sub-devices");
+
+		return apple_smc_add_described_devices(smc, apple_smc_described_devs,
+						       ARRAY_SIZE(apple_smc_described_devs));
+	}
 
 	ret = devm_device_init_wakeup(dev);
 	if (ret)

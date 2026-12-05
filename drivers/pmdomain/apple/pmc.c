@@ -171,6 +171,10 @@ struct apple_pmc {
 
 /**
  * struct apple_pmc_domain - a power domain provided by the PMC
+ * @genpd: generic power domain registered with the PM core
+ * @pmc: parent PMC instance
+ * @np: device tree node describing this domain
+ * @list: entry on @pmc's domains list
  * @agent: dynamic voter agent the domain enables (not for a floor)
  * @floor: the domain is a rail floor held through the AP's agent
  * @rail: with @floor, the rail
@@ -184,8 +188,12 @@ struct apple_pmc {
  * @boost_bit: with @interface, the bit in the boost interface enable word
  * @consumer_switched: with @interface, not a genpd domain: its consumer clears
  *	and restores its bits (apple_pmc_interface_consumer_off())
- * @consumer_off: with @consumer_switched, cleared by its consumer, and the
- *	bits it had then (@consumer_bwr, @consumer_boost); protected by pmc->lock
+ * @consumer_off: with @consumer_switched, cleared by its consumer; protected
+ *	by pmc->lock
+ * @consumer_bwr: with @consumer_switched, saved BWR enable bit when cleared by
+ *	its consumer; protected by pmc->lock
+ * @consumer_boost: with @consumer_switched, saved boost enable bit when
+ *	cleared by its consumer; protected by pmc->lock
  * @has_dvmr: with @interface, participates in T8132 PMC DVMR tracking
  * @dvmr_bit: with @has_dvmr, the agent bit in the DVMR control word
  * @dvmr_on: with @has_dvmr, whether this display pipe is active in DVMR;
@@ -193,6 +201,7 @@ struct apple_pmc {
  * @disp0_bwr: with @consumer_switched, BWR enable bit was set by probe and
  *	must be restored across deep sleep when not @consumer_off; protected
  *	by pmc->lock
+ * @provider: whether an OF genpd provider was registered for @np
  */
 struct apple_pmc_domain {
 	struct generic_pm_domain genpd;

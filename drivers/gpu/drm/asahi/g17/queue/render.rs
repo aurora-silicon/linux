@@ -703,7 +703,10 @@ impl Pair {
             let qids = self.qids();
             let args = abi::RenderArgs {
                 pass,
-                ray_query: *ray_query,
+                ray_query: ray_query
+                    .as_deref()
+                    .copied()
+                    .unwrap_or(crate::g17::fw::render_rt::RayQueryStage::NONE_PAIR),
                 resources: &resources,
                 ordinal,
                 ta_notify: ta_notify(ordinal, self.active.len(), packet.batch_renders, backlog),
@@ -733,6 +736,7 @@ impl Pair {
                         &args,
                         &layout,
                         programs.as_ref().and(*plan),
+                        programs.as_ref().and_then(|p| p.stage_scs_ref()),
                         programs.as_ref().map_or(0, |p| p.mesh_class()),
                     )
                     .map(|(arrays, flags)| (Some(arrays), Some(flags)))
@@ -1236,6 +1240,9 @@ impl Pair {
         else {
             return Err(EINVAL);
         };
+        let ray_query = ray_query
+            .as_deref()
+            .unwrap_or(&crate::g17::fw::render_rt::RayQueryStage::NONE_PAIR);
         let task = resources.as_ref().is_some_and(|programs| programs.uses_task());
         let own_tiling = KickDependency::new(qids[0], kicks[0]).ok_or(EINVAL)?;
         let mut barriers = render_barriers(

@@ -292,6 +292,27 @@
 			status = "disabled";
 		};
 
+		mtp_mbox: mailbox@314710080 {
+			compatible = "apple,t8152-mtp-mailbox", "apple,t8152-smc-mailbox";
+			reg = <3 0x14710080 0 0x80>;
+			interrupts = <AIC_IRQ 1501 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1500 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		mtp_hid: input@314600000 {
+			compatible = "apple,t8152-mtp-hid";
+			reg = <3 0x14600000 0 0x4000>,
+			      <3 0x14c00000 0 0x140000>;
+			reg-names = "asc", "sram";
+			mboxes = <&mtp_mbox>;
+			iommus = <&sbr_dart 4>;
+			apple,dma-range = /bits/ 64 <0x10040000000 0x40000000>;
+			status = "disabled";
+		};
+
 		pinctrl_ap: pinctrl@31a000000 {
 			/*
 			 * Uncached (T8140 profile): a cache filled at probe would read

@@ -564,7 +564,7 @@ MODULE_PARM_DESC(cio_s2r, "Enable J713 attached-dock system sleep (default: on)"
 
 struct apple_dpin_binding;
 
-/**
+/*
  * struct apple_cio - Apple Converged I/O host router complex
  * @dev: ACIO device
  * @np: ACIO device tree node
@@ -1553,7 +1553,7 @@ static int apple_cio_map_pcie_intr2axi(struct apple_cio *acio)
 	return -ENODEV;
 }
 
-/**
+/*
  * struct apple_nhi - Apple Native Host Interface
  * @dev: NHI device
  * @pdev: NHI platform device

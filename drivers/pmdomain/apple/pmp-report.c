@@ -83,6 +83,9 @@
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
+ * @update: base offset of the per-entry update aperture (8 bytes each)
+ * @dvfs_first: first entry index in the SOC-DEV-DVFS range
+ * @dvfs_count: number of entries in the SOC-DEV-DVFS range
  * @sleep_keep: request bits kept set through a system sleep commit
  */
 struct apple_pmp_report_offsets {
@@ -680,15 +683,6 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_wake);
 
-/**
- * apple_pmp_report_mark_crashed() - record that a report's PMP firmware crashed
- * @pmp: the PMP device that crashed
- *
- * The report SRAM keeps its last status word after a PMP firmware crash, so
- * consumers would otherwise keep polling for acknowledgments that will never
- * arrive (50 ms atomic busy-waits per vote). Marking the report crashed makes
- * apple_pmp_report_running() return false immediately. Safe from any context.
- */
 static void apple_pmp_report_mark_crashed_list(struct list_head *reports,
 					       struct device *pmp)
 {
@@ -705,6 +699,15 @@ static void apple_pmp_report_mark_crashed_list(struct list_head *reports,
 	rcu_read_unlock();
 }
 
+/**
+ * apple_pmp_report_mark_crashed() - record that a report's PMP firmware crashed
+ * @pmp: the PMP device that crashed
+ *
+ * The report SRAM keeps its last status word after a PMP firmware crash, so
+ * consumers would otherwise keep polling for acknowledgments that will never
+ * arrive (50 ms atomic busy-waits per vote). Marking the report crashed makes
+ * apple_pmp_report_running() return false immediately. Safe from any context.
+ */
 void apple_pmp_report_mark_crashed(struct device *pmp)
 {
 	apple_pmp_report_mark_crashed_list(&apple_pmp_reports, pmp);
