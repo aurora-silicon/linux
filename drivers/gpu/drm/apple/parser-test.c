@@ -239,6 +239,8 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
 	KUNIT_ASSERT_EQ(test, count, 1U);
 	KUNIT_EXPECT_FALSE(test, modes[0].sdr_usable);
+	/* The default element is on the timing's DSC list. */
+	KUNIT_EXPECT_TRUE(test, modes[0].color_mode_dsc);
 	kfree(modes);
 
 	modes = parse_blob_tiled(blob, &count, 3840, 2160);
@@ -251,6 +253,7 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
 	KUNIT_ASSERT_EQ(test, count, 1U);
 	KUNIT_EXPECT_TRUE(test, modes[0].sdr_usable);
+	KUNIT_EXPECT_FALSE(test, modes[0].color_mode_dsc);
 	kfree(modes);
 }
 
@@ -263,6 +266,7 @@ static void color_no_dsc_picks_uncompressed(struct kunit *test)
 {
 	struct dcp_display_mode mode = {
 		.color_mode_id = 88,
+		.color_mode_dsc = true,
 		.sdr_rgb = { .id = 88, .score = 1, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
 			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
 		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
@@ -303,6 +307,61 @@ static void color_no_dsc_picks_uncompressed(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_mode_has_dsc_free_sdr(&mode));
 	req.max_bpc = 0;
 	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+}
+
+/*
+ * colors[] keeps the best DCP_MAX_COLOR_ENTRIES elements only. A DSC-required
+ * default element below 64 higher-scored uncompressed SDR elements is not in
+ * it, and a clockless engine must still not be given it.
+ */
+static void color_no_dsc_survives_full_cache(struct kunit *test)
+{
+	struct dcp_display_mode *mode;
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_TRADITIONAL_GAMMA_SDR,
+		.colorspace = DRM_MODE_COLORIMETRY_DEFAULT,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+	};
+	struct dcp_color_mode out;
+	unsigned int i;
+
+	mode = kunit_kzalloc(test, sizeof(*mode), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mode);
+	mode->color_mode_id = 88;
+	mode->color_mode_dsc = true;
+	mode->sdr_rgb = (struct dcp_color_mode) {
+		.id = 88, .score = 1, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+		.format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB };
+	mode->sdr_444.score = -1;
+	mode->sdr.score = -1;
+	mode->best.score = -1;
+	mode->pq = (struct dcp_color_mode) {
+		.id = 99, .score = 1, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+		.format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_BT2020_RGB };
+	mode->pq_dsc = true;
+	for (i = 0; i < DCP_MAX_COLOR_ENTRIES; i++)
+		mode->colors[i] = (struct dcp_color_entry) {
+			.id = i + 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			.format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB };
+	mode->nr_colors = DCP_MAX_COLOR_ENTRIES;
+
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 88);
+
+	req.no_dsc = true;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_NE(test, out.id, 88);
+	KUNIT_EXPECT_GE(test, out.id, 1);
+	KUNIT_EXPECT_LE(test, out.id, DCP_MAX_COLOR_ENTRIES);
+
+	/* The PQ element, also outside the cache and DSC required. */
+	req.eotf = HDMI_EOTF_SMPTE_ST2084;
+	req.allow_hdr = true;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(mode, &req, &out), -EINVAL);
+	req.no_dsc = false;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 99);
 }
 
 static void parser_score_presence(struct kunit *test)
@@ -2527,6 +2586,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),
+	KUNIT_CASE(color_no_dsc_survives_full_cache),
 	KUNIT_CASE(parser_score_presence),
 	KUNIT_CASE(parser_legacy_ties),
 	KUNIT_CASE(parser_color_presence),

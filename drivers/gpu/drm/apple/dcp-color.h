@@ -336,16 +336,6 @@ dcp_scan_color_modes(const struct dcp_display_mode *mode,
 	return best;
 }
 
-static inline bool dcp_color_id_needs_dsc(const struct dcp_display_mode *mode, s64 id)
-{
-	unsigned int i;
-
-	for (i = 0; i < mode->nr_colors; i++)
-		if (mode->colors[i].id == id)
-			return mode->colors[i].flags & DCP_COLOR_FLAG_DSC;
-	return false;
-}
-
 /*
  * Whether @mode has an SDR color element that runs without DSC and is not
  * unsafe: what a request with no_dsc and default SDR settings can select.
@@ -379,13 +369,13 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
 		 */
 		if (req->eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR &&
 		    req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT &&
-		    !(req->no_dsc && dcp_color_id_needs_dsc(mode, mode->color_mode_id)))
+		    !(req->no_dsc && mode->color_mode_dsc))
 			return dcp_default_sdr_color(mode, out);
 		if (req->eotf == HDMI_EOTF_SMPTE_ST2084 &&
 		    (req->colorspace == DRM_MODE_COLORIMETRY_DEFAULT ||
 		     req->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)) {
 			if (!req->allow_hdr || mode->pq.score < 0 ||
-			    (req->no_dsc && dcp_color_id_needs_dsc(mode, mode->pq.id)))
+			    (req->no_dsc && mode->pq_dsc))
 				return -EINVAL;
 			*out = mode->pq;
 			return 0;
