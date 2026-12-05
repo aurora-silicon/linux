@@ -3,7 +3,7 @@
 """Actual PHY parking, failure/retry, masked context and OFF controls."""
 from pathlib import Path
 import re
-from common import (block, source_defines, atc_mux_without_pm, ATC_POST_TUNABLE,
+from common import (block, source_defines, atc_mux_without_pm, atc_set_mode_prototypes, ATC_POST_TUNABLE,
                     atc_function, ATC_SPLIT, ATC_T8103_LIVE, atc_restore_helpers, atc_common_state_helpers,
                     atc_cio_helpers, atc_cfg_helpers)
 
@@ -16,6 +16,9 @@ def parking(root):
     def function(source, name):
         if name == 'atcphy_mux_set' and 'static int atcphy_mux_set_locked(' in source:
             return atc_mux_without_pm(source)
+        if name == 'atcphy_usb3_set_mode':
+            return atc_set_mode_prototypes(source) + block(source, re.search(
+                r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
         if name in ATC_SPLIT + ATC_T8103_LIVE:
             return atc_function(source, name)
         return block(source, re.search(r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
@@ -35,6 +38,8 @@ def parking(root):
 struct apple_atcphy {
     /* T8132-only paths are covered by drivers/apple/atc-t8132-usb3.py. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
+    /* A device role without SuperSpeed device mode runs on USB2 (hw->no_ss_device). */
+    bool usb2_device;
     /* A CIO sleep is T8132's too, covered by tools/asahi/atc-cio-sleep-tests.py. */
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
@@ -42,11 +47,11 @@ struct apple_atcphy {
     bool sleep_dead;
 
     const struct atcphy_hw *hw;
-    struct { unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy; } regs;
+    struct { unsigned char *core, *lpdptx, *lioa, *pipehandler, *usb2phy, *usb2evt; } regs;
     struct reset_controller_dev rcdev;
     void *dev;
     int lock, dp_link_rate;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, swap_lanes, ss_tunables, dp_tunables;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables, usb2_need_reset;
     bool aux_power_requested, mode_dirty, dp_spread_spectrum, dp_presets_valid[5];
     u32 dp_presets[5][16];
     unsigned int dp_idle_pmas, dp_owned_pmas;
@@ -136,8 +141,9 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
 #define readl_poll_timeout readl_poll_timeout_atomic
 /* Observation is read-only and separately tested; retain production caller control flow. */
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
+static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
 /* Calibration writes are leaves; the profile test checks their dispatch. */
-static unsigned int dp_bank_writes;
+static unsigned int dp_bank_writes __attribute__((unused));
 static void apple_tunable_apply(void *base, void *tunable)
 { (void)base; (void)tunable; dp_bank_writes++; }
 static void atcphy_apply_tunables(struct apple_atcphy *p, enum atcphy_mode mode)
@@ -229,7 +235,11 @@ typedef uint16_t u16;
 #define hweight32(v) __builtin_popcount(v)
 #define dev_info_once(...) ((void)0)
 #define dev_dbg(...) ((void)0)
+#ifndef dev_info
+#define dev_info(...) ((void)0)
+#endif
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 static void report(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; }
 #define dev_err report
 #define lockdep_assert_held(...) ((void)0)
@@ -1226,7 +1236,9 @@ static void successful_scope(void)
         unsigned int before=polls, w=writes, m=mux_writes;
         assert(atcphy_usb3_set_mode(&phy,host ? PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE,0)==0);
         assert(polls==before && writes==w && mux_writes==m);
-        if (!host) assert(before==0);
+        if (!host && !p.hw->no_ss_device) assert(before==0);
+        if (!host && p.hw->no_ss_device)
+            assert(p.usb2_device && p.mode==APPLE_ATCPHY_MODE_USB2 && p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY);
         assert(!p.mode_dirty && !p.pipe_pending);
     }
     puts("PASS: all matched hardware profiles fixed/ordinary host/device success and duplicate cache controls");
@@ -1906,6 +1918,9 @@ static void record_debug(const char *format, ...)
 }
 #undef dev_dbg
 #define dev_dbg(dev, format, ...) record_debug(format, ##__VA_ARGS__)
+#ifndef dev_info
+#define dev_info(...) ((void)0)
+#endif
 '''
     return ns["prefix"] + logger + "#define PROPOSAL\n" + production + ns["suffix"].replace("int main(", "int original_fixture_main(", 1) + controls
 
@@ -1928,6 +1943,9 @@ def pipe(root):
     def function(name):
         if name == 'atcphy_mux_set' and 'static int atcphy_mux_set_locked(' in source:
             return atc_mux_without_pm(source)
+        if name == 'atcphy_usb3_set_mode':
+            return atc_set_mode_prototypes(source) + block(re.search(
+                r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
         if name in ATC_SPLIT + ATC_T8103_LIVE:
             return atc_function(source, name)
         return block(re.search(r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
@@ -1942,6 +1960,8 @@ def pipe(root):
 struct apple_atcphy {
     /* T8132-only paths are covered by drivers/apple/atc-t8132-usb3.py. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
+    /* A device role without SuperSpeed device mode runs on USB2 (hw->no_ss_device). */
+    bool usb2_device;
     /* A CIO sleep is T8132's too, covered by tools/asahi/atc-cio-sleep-tests.py. */
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
@@ -1953,7 +1973,7 @@ struct apple_atcphy {
     struct { unsigned char *core, *pipehandler; } regs;
     void *dev;
     int lock;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, ss_tunables, dp_tunables, mode_dirty;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, ss_tunables, usb3_tunables, dp_tunables, mode_dirty;
     unsigned int dp_owned_pmas, dp_idle_pmas;
     unsigned int dp_usb_context_valid, dp_usb_context_dirty;
     u32 dp_usb_context[2][27];
@@ -2054,7 +2074,11 @@ typedef uint16_t u16;
 #define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctz(m))
 #define field_prep FIELD_PREP
 #define dev_dbg(...) ((void)0)
+#ifndef dev_info
+#define dev_info(...) ((void)0)
+#endif
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define lockdep_assert_held(...) ((void)0)
 #define WARN_ON_ONCE(v) assert(!(v))
@@ -2327,6 +2351,9 @@ def unwind(root):
     def function(source, name):
         if name == 'atcphy_mux_set' and 'static int atcphy_mux_set_locked(' in source:
             return atc_mux_without_pm(source)
+        if name == 'atcphy_usb3_set_mode':
+            return atc_set_mode_prototypes(source) + block(source, re.search(
+                r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
         if name in ATC_SPLIT + ATC_T8103_LIVE:
             return atc_function(source, name)
         return block(source, re.search(r'^static [^\n;]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M).group())
@@ -2344,6 +2371,8 @@ def unwind(root):
 struct apple_atcphy {
     /* T8132-only paths are covered by drivers/apple/atc-t8132-usb3.py. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
+    /* A device role without SuperSpeed device mode runs on USB2 (hw->no_ss_device). */
+    bool usb2_device;
     /* A CIO sleep is T8132's too, covered by tools/asahi/atc-cio-sleep-tests.py. */
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
@@ -2352,10 +2381,10 @@ struct apple_atcphy {
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122;
     const struct atcphy_hw *hw;
-    struct { unsigned char *core, *lpdptx, *lioa; } regs;
+    struct { unsigned char *core, *lpdptx, *lioa, *pipehandler; } regs;
     void *dev;
     int lock, dp_link_rate;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, swap_lanes, ss_tunables, dp_tunables;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables;
     bool aux_power_requested, mode_dirty, dp_spread_spectrum, dp_presets_valid[5];
     u32 dp_presets[5][16];
     unsigned int dp_idle_pmas, dp_owned_pmas;
@@ -2408,6 +2437,7 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
        polls == fail_poll || !(condition) ? -ETIMEDOUT : 0; })
 #define readl_poll_timeout readl_poll_timeout_atomic
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
+static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
 /* These ownership fixtures have no T8142 DP calibration banks. */
 static void apple_tunable_apply(void *base, void *tunable)
 { (void)base; (void)tunable; assert(!"unexpected banked DP calibration"); }
@@ -2477,7 +2507,11 @@ typedef uint16_t u16;
 #define hweight32(v) __builtin_popcount(v)
 #define dev_info_once(...) ((void)0)
 #define dev_dbg(...) ((void)0)
+#ifndef dev_info
+#define dev_info(...) ((void)0)
+#endif
 #define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
 static void report(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; }
 #define dev_err report
 #define lockdep_assert_held(...) ((void)0)
@@ -2672,6 +2706,8 @@ typedef uint32_t u32;
 struct apple_atcphy {
     /* T8132-only paths are covered by drivers/apple/atc-t8132-usb3.py. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
+    /* A device role without SuperSpeed device mode runs on USB2 (hw->no_ss_device). */
+    bool usb2_device;
     /* A CIO sleep is T8132's too, covered by tools/asahi/atc-cio-sleep-tests.py. */
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;

@@ -86,7 +86,7 @@ struct apple_dcp {
 	u64 tb_generation;
 	struct apple_dcp_typec_route *active_typec_route;
 	struct {
-		bool active, xbar_up, clock_ok;
+		bool active, xbar_up, clock_ok, clock_held;
 		u64 generation;
 		void *xbar;
 	} split;
@@ -175,8 +175,9 @@ static int phy_configure(struct phy *p, union phy_configure_opts *opts)
 	return t6040_error;
 }
 /*
- * Production: of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcpext").
- * These are T6030 DCPs: the T8132 dcpext paths must never be taken.
+ * Production: an apple,t8132-dcpext the M4 backend adopts (dcp_t8132_ext_m4_node():
+ * not a J773g one on firmware 27.2). These are T6030 DCPs: the T8132 dcpext
+ * paths must never be taken.
  */
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
 {

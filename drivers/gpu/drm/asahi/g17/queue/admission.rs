@@ -48,6 +48,15 @@ struct InFlight {
     /// Fragment kick of the published render; a later same-VM overlap of
     /// another pair waits for it in firmware.
     fragment: Option<KickDependency>,
+    /// Monotonic publication order assigned on first publication, preserved
+    /// across replays to break mutual waits between overlapping parked renders.
+    published_order: Option<u64>,
+    /// True after recovery parks the render for replay and discards its old
+    /// fragment kick, until it republishes a replacement kick or retires.
+    parked: bool,
+    /// True if a later-published overlapping same-VM render executed and
+    /// retired normally, so replaying this producer would overwrite its output.
+    later_consumer_executed: bool,
 }
 
 const QUARANTINE_WAIT_MS: u32 = 1000;
@@ -65,6 +74,7 @@ fn wait_slice_ms(deadline_ns: u64, now_ns: u64) -> Result<u32> {
 struct State {
     active: u64,
     refs: [u8; cfg::RENDER_SLOTS],
+    /// The owner of each slot. Written only by [`Self::set_owner`], which keeps `wide` with it.
     owners: [u64; cfg::RENDER_SLOTS],
     epochs: [u64; cfg::RENDER_SLOTS],
     quarantined: u64,
@@ -90,18 +100,36 @@ struct State {
     /// The physical queue table still has room for a pair built in an unowned slot. The
     /// runtime updates this whenever the table changes.
     build_room: bool,
+    /// Slots that take their owner's renders that run on one of a two-pair queue's pairs
+    /// ([`crate::g17::pairs::for_window`]), so the objects of a layout too large for two pairs
+    /// exist in that pair only: at most one per owner ([`Self::mark_wide`]). A mark belongs to its
+    /// owner's tenure of the slot: [`Self::set_owner`] drops it whenever the slot changes hands.
+    wide: u64,
+    /// Per-slot bitmask of render pairs currently running sustained heavy work
+    /// ([`crate::g17::pairs::sustained`]). Belongs to the owner's tenure of the slot:
+    /// [`Self::set_owner`] clears it on owner change and [`Pool::release_owner`] clears
+    /// it on release.
+    sustained: u64,
     /// Total dedicated render pairs the QID table can hold (installed plus buildable).
     /// Updated alongside `build_room` so sibling admission preserves first-pair capacity.
     render_capacity: usize,
+    /// Commands admitted in flight per physical render pair.
+    render_depth: u8,
     /// Live slots on which the current owner has published (or started) a
     /// firmware-visible render graph; unpublished siblings yield before
     /// published ones, and reclaiming a published sibling keeps its installed
     /// QIDs in the `released` state for `bind_owner()` reuse.
     published: u64,
     released: u64,
+    /// Subset of `released`: idle siblings detached from a still-live owner
+    /// with `keep_installed` ([`Self::release_unused_sibling`]) so their
+    /// installed QIDs stay reusable and exit-kill ownership stays synced
+    /// without marking the owner itself closed in [`Self::owner_released`].
+    detached: u64,
     epoch: u64,
     footprints: KVec<InFlight>,
     next_ticket: u64,
+    next_publication: u64,
 }
 
 impl State {
@@ -120,13 +148,23 @@ impl State {
             killed_at: [0; cfg::RENDER_SLOTS],
             held: 0,
             build_room: true,
+            wide: 0,
+            sustained: 0,
             render_capacity: cfg::RENDER_SLOTS - 1,
+            render_depth: cfg::RENDER_DEPTH,
             published: 0,
             released: 0,
+            detached: 0,
             epoch: 0,
             footprints: KVec::new(),
             next_ticket: 1,
+            next_publication: 1,
         }
+    }
+    fn with_depth(render_depth: u8) -> Self {
+        let mut state = Self::new();
+        state.render_depth = render_depth;
+        state
     }
     fn owns_live(&self, owner: u64, slot: usize) -> bool {
         self.owners.get(slot) == Some(&owner) && self.released & (1u64 << slot) == 0
@@ -187,6 +225,18 @@ impl State {
         let quarantined = self.quarantined & owned;
         (quarantined != 0).then_some(quarantined & !self.spared == 0)
     }
+    /// Released means closed: by its client, or by the kernel for a client that keeps it open
+    /// (`Firmware::close_failed_owners`), which then never releases it again. A pair taken
+    /// back, or a sibling claimed, would clear `released` and leak. Owner IDs are never reused.
+    /// Slots detached from a live owner by `release_unused_sibling(..., true)` keep `owners[slot]`
+    /// and `released` for installed-QID reuse and exit-kill tracking, so `detached` excludes them
+    /// until `release_owner` closes the owner.
+    /// Checked where a lease is made only, so `admits_render` lets such a job fail at once.
+    fn owner_released(&self, owner: u64) -> bool {
+        let closed = self.released & !self.detached;
+        (0..cfg::RENDER_SLOTS)
+            .any(|slot| self.owners[slot] == owner && closed & (1u64 << slot) != 0)
+    }
     fn refusal(&self, owner: u64) -> Result {
         if self.exhausted() {
             return Err(EIO);
@@ -212,6 +262,16 @@ impl State {
         self.epoch = self.epoch.wrapping_add(1);
         self.epochs[slot] = self.epoch;
     }
+    /// Gives `slot` to `owner` (0: to nobody): the one writer of `owners`. A new owner starts
+    /// without the slot's one-pair mark.
+    fn set_owner(&mut self, slot: usize, owner: u64) {
+        if self.owners[slot] != owner {
+            let bit = 1u64 << slot;
+            self.wide &= !bit;
+            self.sustained &= !bit;
+        }
+        self.owners[slot] = owner;
+    }
     fn take_idle(&mut self, slot: usize, owner: u64) -> u8 {
         if self.owners[slot] != owner || self.released & (1u64 << slot) != 0 {
             if self.owners[slot] != owner {
@@ -228,13 +288,18 @@ impl State {
         self.refs[slot] += 1;
         self.active |= 1u64 << slot;
         self.released &= !(1u64 << slot);
-        self.owners[slot] = owner;
+        self.detached &= !(1u64 << slot);
+        self.set_owner(slot, owner);
         self.advance(slot);
         slot as u8
     }
     #[cfg(CONFIG_KUNIT = "y")]
     fn acquire(&mut self, owner: u64, pairs: usize) -> Option<u8> {
-        self.acquire_for(owner, pairs, 0)
+        let saved = self.sustained;
+        self.sustained = u64::MAX;
+        let slot = self.acquire_for(owner, pairs, 0);
+        self.sustained = saved;
+        slot
     }
     fn acquire_for(&mut self, owner: u64, pairs: usize, open_queues: usize) -> Option<u8> {
         if owner == 0 {
@@ -242,20 +307,42 @@ impl State {
         }
         // A shallow queue stays on its busy pair: a second pair pays off only
         // once the first has a backlog (at depth 2 a switch on every render
-        // cost a 1080p fill about 45 us a submit on M5 Ultra).
+        // cost a 1080p fill about 45 us a submit on M5 Ultra). Short renders
+        // likewise stay on one busy pair until it fills; only an owner with a
+        // pair running sustained heavy renders fans out at `sibling_backlog()`.
         if pairs > 1 {
-            let busy = (0..cfg::RENDER_SLOTS)
-                .filter(|slot| {
-                    self.owners[*slot] == owner
-                        && self.refs[*slot] != 0
-                        && self.active & (1u64 << slot) != 0
-                        && self.usable(owner, *slot)
-                })
-                .min_by_key(|slot| (self.refs[*slot], u64::MAX - self.epochs[*slot]));
-            if let Some(slot) = busy.filter(|slot| self.refs[*slot] <= crate::g17::pairs::sibling_backlog()) {
-                self.refs[slot] += 1;
-                self.advance(slot);
-                return Some(slot as u8);
+            let owner_sustained = (0..cfg::RENDER_SLOTS)
+                .any(|slot| self.owns_live(owner, slot) && self.sustained & (1u64 << slot) != 0);
+            if owner_sustained {
+                let busy = (0..cfg::RENDER_SLOTS)
+                    .filter(|slot| {
+                        self.owners[*slot] == owner
+                            && self.refs[*slot] != 0
+                            && self.active & (1u64 << slot) != 0
+                            && self.usable(owner, *slot)
+                    })
+                    .min_by_key(|slot| (self.refs[*slot], u64::MAX - self.epochs[*slot]));
+                if let Some(slot) =
+                    busy.filter(|slot| self.refs[*slot] <= crate::g17::pairs::sibling_backlog())
+                {
+                    self.refs[slot] += 1;
+                    self.advance(slot);
+                    return Some(slot as u8);
+                }
+            } else {
+                let busy = (0..cfg::RENDER_SLOTS)
+                    .filter(|slot| {
+                        self.owners[*slot] == owner
+                            && self.refs[*slot] != 0
+                            && self.active & (1u64 << slot) != 0
+                            && self.usable(owner, *slot)
+                    })
+                    .max_by_key(|slot| (self.refs[*slot], self.epochs[*slot]));
+                if let Some(slot) = busy {
+                    self.refs[slot] += 1;
+                    self.advance(slot);
+                    return Some(slot as u8);
+                }
             }
         }
         // Prefer the owner's idle pair. A missing sibling can be claimed
@@ -284,7 +371,7 @@ impl State {
                     self.owns_live(owner, *slot)
                         && self.quarantined & (1u64 << slot) == 0
                         && self.active & (1u64 << slot) != 0
-                        && self.refs[*slot] < cfg::RENDER_DEPTH
+                        && self.refs[*slot] < self.render_depth
                 })
                 .min_by_key(|slot| (self.refs[*slot], u64::MAX - self.epochs[*slot]))?;
             self.refs[slot] += 1;
@@ -460,8 +547,9 @@ impl State {
             });
         if let Some(slot) = sibling {
             self.released &= !(1u64 << slot);
+            self.detached &= !(1u64 << slot);
             self.published &= !(1u64 << slot);
-            self.owners[slot] = owner;
+            self.set_owner(slot, owner);
             // A speculative sibling has no GPU-use recency yet.
             self.epochs[slot] = 0;
         }
@@ -513,16 +601,18 @@ impl State {
         }
         let slot = usize::from(slot);
         let bit = 1u64 << slot;
-        self.owners[slot] = owner.unwrap_or(0);
+        self.set_owner(slot, owner.unwrap_or(0));
         self.released &= !bit;
+        self.detached &= !bit;
         self.published &= !bit;
         self.epochs[slot] = 0;
         true
     }
     /// Reclaims an idle live sibling. When `keep_installed` is true, its
     /// physical slot retains installed render QIDs for reuse, so `owners[slot]`
-    /// stays set with `released` marked (the same invariant as `release_owner`);
-    /// otherwise the slot returns to the unowned state.
+    /// stays set with `released` and `detached` marked (preserving exit-kill
+    /// ownership without marking the live owner closed); otherwise the slot
+    /// returns to the unowned state.
     fn release_unused_sibling(
         &mut self,
         slot: u8,
@@ -542,27 +632,36 @@ impl State {
         }
         if keep_installed {
             self.released |= bit;
+            self.detached |= bit;
         } else {
-            self.owners[index] = 0;
+            self.set_owner(index, 0);
             self.released &= !bit;
+            self.detached &= !bit;
         }
+        self.wide &= !bit;
         self.published &= !bit;
         self.epochs[index] = 0;
         true
     }
     /// Takes back one idle live sibling in `eligible`, preferring unpublished
-    /// siblings before published ones. Slots in `installed` or `published` keep
-    /// `released` set so their installed QIDs are reused first.
+    /// siblings before published ones and non-wide siblings before wide-marked
+    /// ones. Slots in `installed` or `published` keep `released` set so their
+    /// installed QIDs are reused first.
     fn reclaim_sibling(&mut self, eligible: u64, installed: u64) -> Option<u8> {
         for allow_published in [false, true] {
-            for slot in 1..cfg::RENDER_SLOTS {
-                let bit = 1u64 << slot;
-                if eligible & bit == 0 || (!allow_published && self.published & bit != 0) {
-                    continue;
-                }
-                let keep_installed = (installed | self.published) & bit != 0;
-                if self.release_unused_sibling(slot as u8, None, keep_installed) {
-                    return Some(slot as u8);
+            for allow_wide in [false, true] {
+                for slot in 1..cfg::RENDER_SLOTS {
+                    let bit = 1u64 << slot;
+                    if eligible & bit == 0
+                        || (!allow_published && self.published & bit != 0)
+                        || (!allow_wide && self.wide & bit != 0)
+                    {
+                        continue;
+                    }
+                    let keep_installed = (installed | self.published) & bit != 0;
+                    if self.release_unused_sibling(slot as u8, None, keep_installed) {
+                        return Some(slot as u8);
+                    }
                 }
             }
         }
@@ -595,8 +694,9 @@ impl State {
             && self.refs[slot] == 1
             && (self.quarantined | self.kill_hold | self.held) & bit == 0
         {
-            self.owners[slot] = 0;
+            self.set_owner(slot, 0);
             self.released &= !bit;
+            self.detached &= !bit;
             self.published &= !bit;
             self.epochs[slot] = 0;
             true
@@ -652,9 +752,63 @@ impl State {
         }
     }
 
+    /// The one pair a one-pair render (`pairs` 1) of an owner holding two pairs goes to: the pair
+    /// its previous one-pair render took, while the owner holds it (`wide`). Its layout's objects
+    /// then exist in that pair only.
+    fn wide(&self, owner: u64, pairs: usize) -> Option<usize> {
+        if pairs != 1
+            || (1..cfg::RENDER_SLOTS)
+                .filter(|slot| self.owns_live(owner, *slot))
+                .count()
+                < 2
+        {
+            return None;
+        }
+        (1..cfg::RENDER_SLOTS)
+            .find(|slot| self.wide & (1u64 << slot) != 0 && self.owns_live(owner, *slot))
+    }
+
+    /// Marks `slot` as taking its owner's one-pair renders, instead of any other slot.
+    fn mark_wide(&mut self, slot: usize) {
+        for other in 1..cfg::RENDER_SLOTS {
+            if self.owners[other] == self.owners[slot] {
+                self.wide &= !(1u64 << other);
+            }
+        }
+        self.wide |= 1u64 << slot;
+    }
+
+    /// [`Self::can_pick`] for a render that may use `pairs` of the owner's pairs.
+    #[cfg(CONFIG_KUNIT = "y")]
+    fn can_pick_render(&self, owner: u64, pairs: usize, plan: Plan) -> bool {
+        self.can_pick_render_for(owner, pairs, 0, plan)
+    }
+
+    /// [`Self::can_pick_for`] for a render that may use `pairs` of the owner's pairs.
+    fn can_pick_render_for(
+        &self,
+        owner: u64,
+        pairs: usize,
+        open_queues: usize,
+        plan: Plan,
+    ) -> bool {
+        match (self.wide(owner, pairs), plan) {
+            (None, plan) => self.can_pick_for(owner, open_queues, plan),
+            (Some(_), Plan::Wait) => false,
+            (Some(wide), Plan::Pair(slot)) if usize::from(slot) != wide => false,
+            (Some(wide), _) => {
+                self.usable(owner, wide) && self.can_lease_slot(owner, wide, open_queues)
+            }
+        }
+    }
+
     #[cfg(CONFIG_KUNIT = "y")]
     fn pick(&mut self, owner: u64, pairs: usize, plan: Plan) -> Option<u8> {
-        self.pick_for(owner, pairs, 0, plan)
+        let saved = self.sustained;
+        self.sustained = u64::MAX;
+        let slot = self.pick_for(owner, pairs, 0, plan);
+        self.sustained = saved;
+        slot
     }
 
     fn pick_for(
@@ -664,7 +818,19 @@ impl State {
         open_queues: usize,
         plan: Plan,
     ) -> Option<u8> {
-        match plan {
+        // A one-pair render of an owner holding two pairs goes only to the pair its previous
+        // one-pair render took, while the owner holds it (see `wide`).
+        if let Some(wide) = self.wide(owner, pairs) {
+            return match plan {
+                Plan::Wait => None,
+                Plan::Pair(slot) if usize::from(slot) != wide => None,
+                // The publication barrier orders a Join's overlap from this pair.
+                Plan::Any | Plan::Pair(_) | Plan::Join(_) => {
+                    self.join_for(owner, wide, open_queues)
+                }
+            };
+        }
+        let slot = match plan {
             Plan::Any => self.acquire_for(owner, pairs, open_queues),
             Plan::Wait => None,
             Plan::Pair(slot) => self.join_for(owner, usize::from(slot), open_queues),
@@ -682,12 +848,16 @@ impl State {
                         .min_by_key(|other| (self.refs[*other], u64::MAX - self.epochs[*other]))?;
                     self.join_for(owner, other, open_queues)
                 }),
+        }?;
+        if pairs == 1 {
+            self.mark_wide(usize::from(slot));
         }
+        Some(slot)
     }
     fn usable(&self, owner: u64, slot: usize) -> bool {
         self.owns_live(owner, slot)
             && (self.quarantined | self.kill_hold) & (1u64 << slot) == 0
-            && self.refs[slot] < cfg::RENDER_DEPTH
+            && self.refs[slot] < self.render_depth
     }
     #[cfg(CONFIG_KUNIT = "y")]
     fn join(&mut self, owner: u64, index: usize) -> Option<u8> {
@@ -722,6 +892,9 @@ impl State {
                     ticket,
                     footprint: request.footprint.clone(),
                     fragment: None,
+                    published_order: None,
+                    parked: false,
+                    later_consumer_executed: false,
                 },
                 GFP_KERNEL,
             )
@@ -848,12 +1021,23 @@ impl Pool {
         waiters: Option<Arc<crate::g17::availability::Availability>>,
         renders: Option<Arc<crate::g17::availability::Availability>>,
     ) -> Result<Arc<Self>> {
-        if max_queues > MAX_EXECUTION_CONTEXTS {
+        Self::with_waiters_and_depth(max_queues, cfg::RENDER_DEPTH, waiters, renders)
+    }
+    pub(crate) fn with_waiters_and_depth(
+        max_queues: u32,
+        render_depth: u8,
+        waiters: Option<Arc<crate::g17::availability::Availability>>,
+        renders: Option<Arc<crate::g17::availability::Availability>>,
+    ) -> Result<Arc<Self>> {
+        if max_queues > MAX_EXECUTION_CONTEXTS
+            || render_depth == 0
+            || render_depth > cfg::RENDER_DEPTH_MAX
+        {
             return Err(EINVAL);
         }
         Arc::pin_init(
             pin_init!(Self {
-                state <- new_mutex!(State::new(), "G17 render admission"),
+                state <- new_mutex!(State::with_depth(render_depth), "G17 render admission"),
                 released <- new_condvar!("G17 render pair release"),
                 queues: AtomicU32::new(0),
                 max_queues,
@@ -1004,7 +1188,8 @@ impl Pool {
         self.state.lock().owner_quarantine(owner) == Some(true)
     }
 
-    /// For an owner that may hold `pairs` render pairs.
+    /// For an owner that may hold `pairs` render pairs: its queue's count, or 1 for a render
+    /// that runs on one of a two-pair queue's pairs ([`crate::g17::pairs::for_window`]).
     pub(crate) fn acquire_render(
         self: &Arc<Self>,
         owner: u64,
@@ -1049,6 +1234,9 @@ impl Pool {
                     return Err(ERESTARTSYS);
                 }
                 continue;
+            }
+            if state.owner_released(owner) {
+                return Err(ECANCELED);
             }
             state.refusal(owner)?;
             expired |= now >= conflict_deadline;
@@ -1108,7 +1296,7 @@ impl Pool {
             return Ok(None);
         }
         let mut state = self.state.lock();
-        if state.refusal(owner).is_err() || !state.has_live_owner(owner) {
+        if state.owner_released(owner) || state.refusal(owner).is_err() || !state.has_live_owner(owner) {
             return Ok(None);
         }
         let plan = state.plan(owner, request, None);
@@ -1125,7 +1313,7 @@ impl Pool {
     }
     /// Whether `acquire_render` would admit this request now, without
     /// admitting it: the scheduler's prepare step waits for this.
-    pub(crate) fn admits_render(&self, owner: u64, request: Option<Request<'_>>) -> bool {
+    pub(crate) fn admits_render(&self, owner: u64, pairs: usize, request: Option<Request<'_>>) -> bool {
         let state = self.state.lock();
         if owner == 0 || state.refusal(owner).is_err() {
             return false;
@@ -1135,7 +1323,7 @@ impl Pool {
         }
         let plan = state.plan(owner, request, None);
         let open_queues = self.queues.load(Ordering::Acquire) as usize;
-        state.can_pick_for(owner, open_queues, plan)
+        state.can_pick_render_for(owner, pairs, open_queues, plan)
     }
     pub(crate) fn warmable_sibling(
         self: &Arc<Self>,
@@ -1198,8 +1386,23 @@ impl Pool {
     pub(crate) fn owns_live_slot(&self, owner: u64) -> bool {
         self.state.lock().has_live_owner(owner)
     }
+    pub(crate) fn is_wide(&self, slot: u8) -> bool {
+        let index = usize::from(slot);
+        index < cfg::RENDER_SLOTS && self.state.lock().wide & (1u64 << index) != 0
+    }
     pub(crate) fn note_published(&self, slot: u8) {
         self.state.lock().mark_published(slot);
+    }
+    /// Updates whether `slot` currently runs sustained heavy renders.
+    pub(crate) fn set_render_sustained(&self, slot: u8, sustained: bool) {
+        if let Some(bit) = 1u64.checked_shl(u32::from(slot)) {
+            let mut state = self.state.lock();
+            if sustained {
+                state.sustained |= bit;
+            } else {
+                state.sustained &= !bit;
+            }
+        }
     }
     pub(crate) fn release_owner(&self, owner: u64) {
         let mut state = self.state.lock();
@@ -1207,6 +1410,9 @@ impl Pool {
             if state.owners[slot] == owner {
                 let bit = 1u64 << slot;
                 state.released |= bit;
+                state.detached &= !bit;
+                state.wide &= !bit;
+                state.sustained &= !bit;
                 state.published &= !bit;
             }
         }
@@ -1220,11 +1426,12 @@ impl Pool {
         let released = state.released & !state.active;
         for slot in 1..cfg::RENDER_SLOTS {
             if released & (1u64 << slot) != 0 {
-                state.owners[slot] = 0;
+                state.set_owner(slot, 0);
                 state.epochs[slot] = 0;
             }
         }
         state.released &= !released;
+        state.detached &= !released;
         state.published &= !released;
         state.quarantined &= !released;
         state.spared &= !released;
@@ -1515,13 +1722,68 @@ impl RenderLease {
             return;
         };
         if let Some(index) = state.position(self.slot, record) {
-            state.footprints[index].fragment = Some(fragment);
+            let order = match state.footprints[index].published_order {
+                Some(order) => order,
+                None => {
+                    let order = state.next_publication;
+                    state.next_publication = order.wrapping_add(1).max(1);
+                    order
+                }
+            };
+            let entry = &mut state.footprints[index];
+            entry.fragment = Some(fragment);
+            entry.published_order = Some(order);
+            entry.parked = false;
+        }
+    }
+
+    /// Called under `port.render_lock()` when recovery parks a previously
+    /// published render for replay so overlapping renders cannot consume its
+    /// discarded fragment kick before it republishes or retires.
+    pub(crate) fn note_parked_for_replay(&self) {
+        let mut state = self.pool.state.lock();
+        let Some(record) = self.record else {
+            return;
+        };
+        if let Some(index) = state.position(self.slot, record) {
+            let entry = &mut state.footprints[index];
+            entry.fragment = None;
+            entry.parked = true;
+        }
+    }
+
+    /// Called under `port.render_lock()` when an executed render retires
+    /// normally: any earlier-published overlapping same-VM render still in
+    /// flight can no longer replay ahead of it.
+    pub(crate) fn note_executed(&self) {
+        let mut state = self.pool.state.lock();
+        let Some(record) = self.record else {
+            return;
+        };
+        let Some(index) = state.position(self.slot, record) else {
+            return;
+        };
+        let Some(my_order) = state.footprints[index].published_order else {
+            return;
+        };
+        let my_footprint = state.footprints[index].footprint.clone();
+        for (other_idx, other) in state.footprints.iter_mut().enumerate() {
+            if other_idx == index {
+                continue;
+            }
+            if other.published_order.is_some_and(|order| order < my_order)
+                && other.footprint.same_vm(&my_footprint)
+                && other.footprint.overlaps(&my_footprint)
+            {
+                other.later_consumer_executed = true;
+            }
         }
     }
 }
 
 impl Pool {
-    /// Under the device mutex, which orders every publication: the newest
+    /// Under `port.render_lock()`, which orders every device-mutex and direct
+    /// render publication as well as replay-parking transitions: the newest
     /// published fragment kick of each other pair whose live same-VM render
     /// overlaps `footprint`. Quarantined pairs are skipped as in admission.
     ///
@@ -1536,15 +1798,23 @@ impl Pool {
         &self,
         owner: u64,
         slot: u8,
+        sequence: u64,
         footprint: &Footprint,
         prefix: Option<u64>,
         barriers: &mut [KickDependency; hazard::PUBLICATION_BARRIERS],
     ) -> Result<usize> {
         let state = self.state.lock();
+        let self_entry = state
+            .position(slot, (owner, sequence))
+            .map(|index| &state.footprints[index]);
+        if self_entry.is_some_and(|entry| entry.later_consumer_executed) {
+            return Err(ENODATA);
+        }
+        let self_order = self_entry.and_then(|entry| entry.published_order);
         let mut slots = [0u8; hazard::PUBLICATION_BARRIERS];
         let mut count = 0;
         for entry in state.footprints.iter() {
-            let (Some(other), Some(fragment)) = (entry.slot, entry.fragment) else {
+            let Some(other) = entry.slot else {
                 continue;
             };
             if other == slot
@@ -1555,6 +1825,32 @@ impl Pool {
             {
                 continue;
             }
+            if let Some(mine) = self_order {
+                let Some(theirs) = entry.published_order else {
+                    continue;
+                };
+                if theirs > mine {
+                    // Preserve original publication direction: never wait on a
+                    // later-published overlapping consumer. If it is already
+                    // parked unexecuted we republish first; if it is still live
+                    // or unobserved, defer until it either parks or retires.
+                    if entry.parked {
+                        continue;
+                    }
+                    if entry.fragment.is_some() {
+                        return Err(EBUSY);
+                    }
+                    continue;
+                }
+                if entry.parked {
+                    return Err(EBUSY);
+                }
+            } else if entry.parked {
+                return Err(EBUSY);
+            }
+            let Some(fragment) = entry.fragment else {
+                continue;
+            };
             match slots[..count].iter().position(|known| *known == other) {
                 // One fragment ring completes in kick order; same QID, so the
                 // word orders by timestamp.
@@ -1600,7 +1896,8 @@ impl State {
             if slots & bit == 0 {
                 continue;
             }
-            // A pair whose commands all ran is held with them (see `Pair::executed_for_kill`).
+            // A pair that only the kill releases is held with its commands (see
+            // `Pair::releasable_by_kill`: they all ran, or they are a guilty context's).
             if self.owners[slot] != owner
                 || (executed & bit == 0
                     && (self.refs[slot] != 0 || self.active & bit != 0 || self.released & bit == 0))
@@ -1627,6 +1924,16 @@ impl Pool {
         }
         self.state.lock().kill_hold &= !slots;
         self.returned();
+    }
+
+    /// Keep `slots` out of service until both processors stop: the killed guilty pairs
+    /// `detach_context` kept there still have their queues installed. The kill held only the
+    /// slots whose queues the scheduler page listed at the kill, so the hold is set here too.
+    pub(crate) fn hold_kept_slots(&self, slots: u64) {
+        if slots == 0 {
+            return;
+        }
+        self.state.lock().kill_hold |= slots & State::MASK;
     }
 
     /// End the kill hold of `slots` once their killed context's scheduler release was
@@ -1720,6 +2027,30 @@ mod fault_capacity_tests {
     }
 
     #[test]
+    fn a_released_owner_takes_no_pair_again() {
+        // The kernel closed a guilty owner for its open client, and its pair drained: an
+        // early publication that passed the status check before the failure asks again.
+        let pool = Pool::new(MAX_EXECUTION_CONTEXTS).unwrap();
+        let queue = pool.reserve_queue().unwrap();
+        let lease = pool.acquire_render(1, 1, None, u64::MAX, || Ok(())).unwrap();
+        let slot = lease.slot();
+        drop(lease);
+        pool.release_owner(1);
+        assert!(pool.try_acquire_render(1, 2, None).unwrap().is_none());
+        assert!(matches!(pool.acquire_render(1, 2, None, u64::MAX, || Ok(())), Err(ECANCELED)));
+        // The scheduler's prepare step does not wait for it: publication fails the job at once.
+        assert!(pool.admits_render(1, 2, None));
+        let state = pool.state.lock();
+        // Its pair stays released, and it claims no sibling.
+        assert_ne!(state.released & (1u64 << slot), 0);
+        assert_eq!(state.owners.iter().filter(|id| **id == 1).count(), 1);
+        drop(state);
+        // Another owner takes the pair.
+        assert_eq!(pool.acquire_render(2, 1, None, u64::MAX, || Ok(())).unwrap().slot(), slot);
+        drop(queue);
+    }
+
+    #[test]
     fn closed_faulting_clients_return_leases_after_drain() {
         let pool = Pool::new(MAX_EXECUTION_CONTEXTS).unwrap();
         for owner in 1..=512 {
@@ -1753,6 +2084,27 @@ mod fault_capacity_tests {
         assert!(!pool.reassign_unused_spare(bit.trailing_zeros() as u8, Some(1), Some(2)));
         // A failed (unpublished) control may roll back its hold. Published kills
         // keep the existing processor-stop rule; this test must not weaken it.
+        pool.release_retained_owners_after_processor_stop();
+        assert_eq!(pool.state.lock().kill_hold, 0);
+    }
+
+    #[test]
+    fn a_kept_slot_stays_out_of_service_without_a_kill_hold() {
+        let pool = Pool::new(MAX_EXECUTION_CONTEXTS).unwrap();
+        let lease = pool.acquire_render(1, 1, None, u64::MAX, || Ok(())).unwrap();
+        let slot = lease.slot();
+        let bit = 1u64 << slot;
+        pool.release_owner(1);
+        drop(lease);
+        // The kill held nothing here (the scheduler page did not list the pair's queues).
+        assert_eq!(pool.state.lock().kill_hold, 0);
+        pool.hold_kept_slots(bit);
+        pool.release_killed_slots(0);
+        assert_eq!(pool.state.lock().kill_hold, bit);
+        assert!(!pool.reassign_unused_spare(slot, Some(1), Some(2)));
+        let next = pool.acquire_render(2, 1, None, u64::MAX, || Ok(())).unwrap();
+        assert_ne!(next.slot(), slot);
+        drop(next);
         pool.release_retained_owners_after_processor_stop();
         assert_eq!(pool.state.lock().kill_hold, 0);
     }
@@ -1851,6 +2203,20 @@ mod shared_depth_tests {
         state.release(first);
         assert_eq!(state.acquire(1, 1), Some(first));
     }
+
+    #[test]
+    fn a_deeper_single_pair_admits_up_to_its_configured_depth() {
+        let mut state = State::with_depth(cfg::RENDER_DEPTH_MAX);
+        let first = state.acquire(1, 1).unwrap();
+        for _ in 1..cfg::RENDER_DEPTH_MAX {
+            assert_eq!(state.acquire(1, 1), Some(first));
+        }
+        assert_eq!(state.refs[usize::from(first)], cfg::RENDER_DEPTH_MAX);
+        assert_eq!(state.acquire(1, 1), None);
+        assert_eq!(state.owners.iter().filter(|id| **id == 1).count(), 1);
+        state.release(first);
+        assert_eq!(state.acquire(1, 1), Some(first));
+    }
 }
 
 #[kunit_tests(asahi_g17_owner_pairs)]
@@ -1868,16 +2234,16 @@ mod owner_pair_tests {
         state.owners[1] = 1;
         state.owners[2] = 1;
         for _ in 0..cfg::RENDER_DEPTH {
-            assert_eq!(state.pick(1, 1, Plan::Pair(1)), Some(1));
+            assert_eq!(state.pick(1, 2, Plan::Pair(1)), Some(1));
         }
         assert!(!state.can_pick(1, Plan::Pair(1)));
-        assert_eq!(state.pick(1, 1, Plan::Pair(1)), None);
+        assert_eq!(state.pick(1, 2, Plan::Pair(1)), None);
         assert!(state.can_pick(1, Plan::Join(1)));
-        assert_eq!(state.pick(1, 1, Plan::Join(1)), Some(2));
+        assert_eq!(state.pick(1, 2, Plan::Join(1)), Some(2));
         // With one pair a preference is the pair.
         state.owners[2] = 0;
         assert!(!state.can_pick(1, Plan::Join(1)));
-        assert_eq!(state.pick(1, 1, Plan::Join(1)), None);
+        assert_eq!(state.pick(1, 2, Plan::Join(1)), None);
     }
 
     #[test]
@@ -1914,6 +2280,9 @@ mod owner_pair_tests {
                             ticket: 0,
                             footprint: footprint.clone(),
                             fragment: Some(kick(10 + slot, timestamp)),
+                            published_order: Some(sequence),
+                            parked: false,
+                            later_consumer_executed: false,
                         },
                         GFP_KERNEL,
                     )
@@ -1922,15 +2291,44 @@ mod owner_pair_tests {
         }
         let mut barriers = [KickDependency::ZERO; hazard::PUBLICATION_BARRIERS];
         // On pair 2: pair 1's newest overlapping fragment kick, never its own.
-        assert_eq!(pool.publication_barriers(1, 2, &footprint, None, &mut barriers).unwrap(), 1);
+        assert_eq!(pool.publication_barriers(1, 2, 6, &footprint, None, &mut barriers).unwrap(), 1);
         assert!(barriers[0] == kick(11, 9));
-        assert_eq!(pool.publication_barriers(1, 2, &footprint, Some(4), &mut barriers).unwrap(), 1);
+        assert_eq!(pool.publication_barriers(1, 2, 6, &footprint, Some(4), &mut barriers).unwrap(), 1);
         assert!(barriers[0] == kick(11, 9));
         // The queue prefix already orders them.
-        assert_eq!(pool.publication_barriers(1, 2, &footprint, Some(5), &mut barriers).unwrap(), 0);
+        assert_eq!(pool.publication_barriers(1, 2, 6, &footprint, Some(5), &mut barriers).unwrap(), 0);
         // Another owner's render is a barrier whatever the prefix.
-        assert_eq!(pool.publication_barriers(3, 2, &footprint, Some(9), &mut barriers).unwrap(), 1);
-        assert_eq!(pool.publication_barriers(3, 3, &footprint, Some(9), &mut barriers).unwrap(), 2);
+        assert_eq!(pool.publication_barriers(3, 2, 1, &footprint, Some(9), &mut barriers).unwrap(), 1);
+        assert_eq!(pool.publication_barriers(3, 3, 1, &footprint, Some(9), &mut barriers).unwrap(), 2);
+
+        // If an earlier render (seq 4, order 4) parks while a later overlapping
+        // render (seq 6, order 6) is still live/unobserved, seq 4 defers instead
+        // of reversing order onto seq 6.
+        {
+            let mut state = pool.state.lock();
+            state.footprints[0].fragment = None;
+            state.footprints[0].parked = true;
+        }
+        assert_eq!(pool.publication_barriers(1, 1, 4, &footprint, None, &mut barriers), Err(EBUSY));
+        // Once the later render (seq 6) is also parked unexecuted, seq 4 goes first
+        // while seq 6 and any unrelated new render defer behind seq 4.
+        {
+            let mut state = pool.state.lock();
+            state.footprints[2].fragment = None;
+            state.footprints[2].parked = true;
+        }
+        assert_eq!(pool.publication_barriers(3, 3, 1, &footprint, None, &mut barriers), Err(EBUSY));
+        assert_eq!(pool.publication_barriers(1, 2, 6, &footprint, None, &mut barriers), Err(EBUSY));
+        assert_eq!(pool.publication_barriers(1, 1, 4, &footprint, None, &mut barriers).unwrap(), 0);
+        // If a later overlapping consumer already executed, seq 4 fails with ENODATA.
+        {
+            let mut state = pool.state.lock();
+            state.footprints[0].later_consumer_executed = true;
+        }
+        assert_eq!(
+            pool.publication_barriers(1, 1, 4, &footprint, None, &mut barriers),
+            Err(ENODATA)
+        );
     }
 }
 
@@ -1980,6 +2378,35 @@ mod two_pair_tests {
     }
 
     #[test]
+    fn an_unsustained_two_pair_queue_stays_on_one_pair_until_full() {
+        crate::g17::pairs::set_sibling_backlog(1);
+        let mut state = State::new();
+        let first = state.acquire_for(1, 2, 0).unwrap();
+        // Short (unsustained) renders stay on the primary pair up to full depth.
+        for _ in 1..cfg::RENDER_DEPTH {
+            assert_eq!(state.acquire_for(1, 2, 0), Some(first));
+        }
+        // Once the primary pair is full, additional depth spills onto the sibling.
+        let sibling = state.acquire_for(1, 2, 0).unwrap();
+        assert_ne!(sibling, first);
+        assert_eq!(state.owners[usize::from(sibling)], 1);
+        // Once heavy work is sustained, fan-out follows sibling_backlog().
+        state.release(sibling);
+        for _ in 2..cfg::RENDER_DEPTH {
+            state.release(first);
+        }
+        state.sustained |= 1u64 << first;
+        let fanned = state.acquire_for(1, 2, 0).unwrap();
+        assert_eq!(fanned, sibling);
+        // Reassigning the slot clears its sustained mark.
+        state.release(fanned);
+        state.release(first);
+        state.release(first);
+        state.set_owner(usize::from(first), 2);
+        assert_eq!(state.sustained & (1u64 << first), 0);
+    }
+
+    #[test]
     fn a_sibling_needs_room_to_build_and_never_takes_a_spare() {
         let mut state = State::new();
         state.build_room = false;
@@ -1994,6 +2421,176 @@ mod two_pair_tests {
         state.released |= 1u64 << 6;
         assert!(!state.reassign_unused_spare(6, Some(3), Some(1)));
         assert!(state.reassign_unused_spare(6, Some(3), Some(2)));
+    }
+
+    #[test]
+    fn a_one_pair_render_of_a_two_pair_owner_stays_on_one_pair() {
+        crate::g17::pairs::set_sibling_backlog(1);
+        let mut state = State::new();
+        // Small renders take the first pair and, with a backlog there, the sibling.
+        let first = state.pick(1, 2, Plan::Any).unwrap();
+        assert_eq!(state.pick(1, 2, Plan::Any), Some(first));
+        let sibling = state.pick(1, 2, Plan::Any).unwrap();
+        assert_ne!(sibling, first);
+        // A render whose layout the window holds once takes one of them, and every later such
+        // render goes there too, even when the other pair is idle or less loaded.
+        let wide = state.pick(1, 1, Plan::Any).unwrap();
+        let other = if wide == first { sibling } else { first };
+        state.release(other);
+        for _ in state.refs[usize::from(wide)]..cfg::RENDER_DEPTH {
+            assert_eq!(state.pick(1, 1, Plan::Any), Some(wide));
+        }
+        // At full depth it waits for that pair instead of taking the other.
+        assert!(state.can_pick(1, Plan::Any));
+        assert!(!state.can_pick_render(1, 1, Plan::Any));
+        assert!(state.can_pick_render(1, 2, Plan::Any));
+        assert_eq!(state.pick(1, 1, Plan::Any), None);
+        assert_eq!(state.pick(1, 1, Plan::Join(other)), None);
+        state.release(wide);
+        assert_eq!(state.pick(1, 1, Plan::Join(other)), Some(wide));
+        assert_eq!(state.pick(1, 1, Plan::Pair(other)), None);
+        state.release(wide);
+        assert_eq!(state.pick(1, 1, Plan::Pair(wide)), Some(wide));
+        // A small render may still use either pair.
+        assert_eq!(state.pick(1, 2, Plan::Pair(other)), Some(other));
+    }
+
+    #[test]
+    fn a_two_pair_owner_whose_first_render_needs_one_pair_claims_no_sibling() {
+        let mut state = State::new();
+        // Two large renders in flight on a new queue share its one pair.
+        let first = state.pick(1, 1, Plan::Any).unwrap();
+        assert_eq!(state.pick(1, 1, Plan::Any), Some(first));
+        assert_eq!(state.owners.iter().filter(|id| **id == 1).count(), 1);
+    }
+
+    #[test]
+    fn a_slot_lost_and_claimed_back_drops_its_one_pair_mark() {
+        let mut state = State::new();
+        // A one-pair render of owner 1 takes slot `a`; its build fails before publication and
+        // the slot goes back unowned.
+        let a = state.pick(1, 1, Plan::Any).unwrap();
+        assert!(state.cancel_empty_slot(a, 1));
+        state.release(a);
+        // Owner 2 takes `a` meanwhile, so owner 1's next one-pair render, which builds its
+        // large layout's objects there, takes a slot `b` above it.
+        state.build_room = false;
+        assert_eq!(state.pick(2, 2, Plan::Any), Some(a));
+        state.build_room = true;
+        let b = state.pick(1, 1, Plan::Any).unwrap();
+        assert!(b > a);
+        state.release(b);
+        // Owner 2 closes, and a small render of owner 1 claims `a` back as its sibling.
+        state.release(a);
+        state.released |= 1u64 << a;
+        assert_eq!(state.pick(1, 2, Plan::Any), Some(b));
+        assert_eq!(state.owners[usize::from(a)], 1);
+        state.release(b);
+        // The large layout's objects are in `b` alone, and its one-pair renders stay there.
+        assert_eq!(state.pick(1, 1, Plan::Any), Some(b));
+        assert!(state.can_pick_render(1, 1, Plan::Pair(b)));
+        assert!(!state.can_pick_render(1, 1, Plan::Pair(a)));
+        assert_eq!(state.pick(1, 1, Plan::Join(a)), Some(b));
+    }
+
+    #[test]
+    fn a_slot_given_to_another_owner_drops_its_one_pair_mark() {
+        let mut state = State::new();
+        // Owner 1 holds two pairs, and its one-pair renders went to the lower one.
+        state.owners[1] = 1;
+        state.owners[2] = 1;
+        assert_eq!(state.pick(1, 1, Plan::Pair(1)), Some(1));
+        state.release(1);
+        // That pair is given to owner 2 as its spare, and owner 1's next one-pair render, with
+        // one pair left, builds its layout in the other.
+        assert!(state.reassign_unused_spare(1, Some(1), Some(2)));
+        assert_eq!(state.pick(1, 1, Plan::Any), Some(2));
+        state.release(2);
+        // Owner 2 closes, owner 1 claims the pair back, and its one-pair renders stay on the
+        // pair that holds the layout.
+        state.released |= 1u64 << 1;
+        assert_eq!(state.pick(1, 2, Plan::Any), Some(2));
+        assert_eq!(state.owners[1], 1);
+        state.release(2);
+        assert_eq!(state.pick(1, 1, Plan::Any), Some(2));
+        assert!(!state.can_pick_render(1, 1, Plan::Pair(1)));
+    }
+
+    #[test]
+    fn reclaim_prefers_non_wide_sibling_and_clears_wide_on_detach() {
+        let mut state = State::new();
+        // Owner 1 holds two published pairs; slot 1 holds its one-pair wide mark.
+        state.set_owner(1, 1);
+        state.set_owner(2, 1);
+        state.published = (1u64 << 1) | (1u64 << 2);
+        assert_eq!(state.pick(1, 1, Plan::Pair(1)), Some(1));
+        state.release(1);
+        assert_ne!(state.wide & (1u64 << 1), 0);
+        // Reclaiming a sibling takes the non-wide slot (slot 2) instead of slot 1.
+        assert_eq!(state.reclaim_sibling(State::MASK, State::MASK), Some(2));
+        assert_ne!(state.released & (1u64 << 2), 0);
+        assert_ne!(state.wide & (1u64 << 1), 0);
+        // Reattach slot 2 and explicitly detach the wide slot with keep_installed=true:
+        // the wide mark clears so reclaiming/re-acquiring slot 1 does not leave a stale mark.
+        state.released &= !(1u64 << 2);
+        assert!(state.release_unused_sibling(1, Some(1), true));
+        assert_eq!(state.wide & (1u64 << 1), 0);
+        assert_ne!(state.released & (1u64 << 1), 0);
+        assert_eq!(state.owners[1], 1);
+        // With only slot 2 live, the next one-pair render moves to slot 2.
+        assert_eq!(state.pick(1, 1, Plan::Any), Some(2));
+        state.release(2);
+        // Detach with keep_installed=false also clears the wide mark and owner.
+        state.set_owner(1, 1);
+        state.released &= !(1u64 << 1);
+        assert!(state.release_unused_sibling(2, Some(1), false));
+        assert_eq!(state.owners[2], 0);
+        assert_eq!(state.wide & (1u64 << 2), 0);
+    }
+
+    #[test]
+    fn wide_render_respects_open_queue_capacity_gate_and_release_owner() {
+        let pool = Pool::new(MAX_EXECUTION_CONTEXTS).unwrap();
+        pool.note_build_room(true, 4);
+        let q1 = pool.try_reserve_queue(4).unwrap();
+        let q2 = pool.try_reserve_queue(4).unwrap();
+        let q3 = pool.try_reserve_queue(4).unwrap();
+        // Owner 1 gets two pairs; mark `wide_slot` for one-pair renders, then leave it idle
+        // while the other pair stays busy and capacity shrinks to 3 (= open queues).
+        let a = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
+        let b = pool.acquire_render(1, 1, None, u64::MAX, || Ok(())).unwrap();
+        let wide_slot = b.slot();
+        assert!(pool.is_wide(wide_slot));
+        drop(b);
+        drop(a);
+        let other = {
+            let mut state = pool.state.lock();
+            let other = (1..cfg::RENDER_SLOTS)
+                .find(|s| *s != usize::from(wide_slot) && state.owns_live(1, *s))
+                .unwrap();
+            state.refs[other] = 1;
+            state.active |= 1u64 << other;
+            other as u8
+        };
+        pool.note_build_room(false, 3);
+        {
+            let mut state = pool.state.lock();
+            // Promoting idle `wide_slot` would push pair_demand from 3 to 4 > cap 3.
+            assert!(!state.can_pick_render_for(1, 1, 3, Plan::Any));
+            assert_eq!(state.pick_for(1, 1, 3, Plan::Any), None);
+            // With capacity 4, the marked slot is picked again.
+            state.render_capacity = 4;
+            assert!(state.can_pick_render_for(1, 1, 3, Plan::Any));
+            assert_eq!(state.pick_for(1, 1, 3, Plan::Any), Some(wide_slot));
+            state.release(wide_slot);
+            state.release(other);
+        }
+        // release_owner clears the wide mark.
+        pool.release_owner(1);
+        assert!(!pool.is_wide(wide_slot));
+        drop(q3);
+        drop(q2);
+        drop(q1);
     }
 
     #[test]
@@ -2062,6 +2659,7 @@ mod two_pair_tests {
                 .acquire_render(owner, 2, None, u64::MAX, || Ok(()))
                 .unwrap();
             first.note_publication(kick);
+            pool.set_render_sustained(first.slot(), true);
             let sibling = pool
                 .acquire_render(owner, 2, None, u64::MAX, || Ok(()))
                 .unwrap();
@@ -2138,6 +2736,7 @@ mod two_pair_tests {
         assert_eq!(pool.render_demand(0), 1);
         assert_eq!(pool.render_demand(1), 2);
         // Once owner 1 actually acquires its sibling, it is busy/used and cannot be reclaimed.
+        pool.set_render_sustained(l1.slot(), true);
         let l2 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         assert_ne!(l1.slot(), l2.slot());
         assert_eq!(pool.render_demand(0), 2);
@@ -2167,6 +2766,7 @@ mod two_pair_tests {
         let q1 = pool.try_reserve_queue(3).unwrap();
         let l1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         // Owner 1 now holds a primary pair and an idle sibling; acquire the sibling so it is busy.
+        pool.set_render_sustained(l1.slot(), true);
         let l2 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         assert_ne!(l1.slot(), l2.slot());
         // Simulate a third pair that was released but is still held for teardown.
@@ -2210,6 +2810,7 @@ mod two_pair_tests {
         let l1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         l1.note_publication(kick);
         // Taking a sibling lease advances its epoch and protects it while busy.
+        pool.set_render_sustained(l1.slot(), true);
         let l2 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         let sib = l2.slot();
         assert_ne!(l1.slot(), sib);
@@ -2289,6 +2890,7 @@ mod two_pair_tests {
         .unwrap();
         // One sibling can still be promoted up to the shrunk capacity of 4.
         let p1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
+        pool.set_render_sustained(p1.slot(), true);
         let s1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
         assert_ne!(p1.slot(), s1.slot());
         s1.note_publication(kick);
@@ -2302,6 +2904,7 @@ mod two_pair_tests {
             })
             .unwrap() as u8;
         assert!(pool.warmable_sibling(2, p2.slot()).is_none());
+        pool.set_render_sustained(p2.slot(), true);
         let p2_stacked = pool.acquire_render(2, 2, None, u64::MAX, || Ok(())).unwrap();
         assert_eq!(p2_stacked.slot(), p2.slot());
         {
@@ -2368,6 +2971,105 @@ mod two_pair_tests {
         }
         drop(lease);
         drop(q1);
+    }
+
+    #[test]
+    fn detached_sibling_keeps_live_owner_admissible() {
+        use crate::g17::fw::kick::KickTimestamp;
+
+        crate::g17::pairs::set_sibling_backlog(0);
+        let kick = KickDependency::new(10, KickTimestamp::new(1).unwrap()).unwrap();
+        let pool = Pool::new(MAX_EXECUTION_CONTEXTS).unwrap();
+        pool.note_build_room(true, 3);
+        let q1 = pool.try_reserve_queue(3).unwrap();
+        let q2 = pool.try_reserve_queue(3).unwrap();
+        let p1 = pool.acquire_render(1, 2, None, u64::MAX, || Ok(())).unwrap();
+        let primary = p1.slot();
+        let sibling = (1..cfg::RENDER_SLOTS)
+            .find(|slot| {
+                *slot != usize::from(primary) && pool.state.lock().owns_live(1, *slot)
+            })
+            .unwrap() as u8;
+        drop(p1);
+        // Reclaiming an idle installed sibling leaves owners[sibling] == 1 and
+        // released set for QID reuse and exit-kill tracking, but owner 1 stays
+        // open on its primary slot and must keep admitting renders.
+        assert!(pool.release_unused_sibling(sibling, Some(1), true));
+        {
+            let state = pool.state.lock();
+            assert_eq!(state.owners[usize::from(sibling)], 1);
+            assert_ne!(state.released & (1u64 << sibling), 0);
+            assert_ne!(state.detached & (1u64 << sibling), 0);
+            assert!(!state.owner_released(1));
+        }
+        let early = pool.try_acquire_render(1, 2, None).unwrap();
+        assert_eq!(early.as_ref().map(RenderLease::slot), Some(primary));
+        drop(early);
+        // With render_capacity == 3 and 2 open queues, acquiring on owner 1
+        // claims a live sibling again; publish on that sibling, then shrink to 2
+        // under compute QID pressure so reserve_compute_with_budget reclaims it
+        // with keep_installed=true.
+        let p1_again = pool
+            .acquire_render(1, 2, None, u64::MAX, || Ok(()))
+            .unwrap();
+        assert_eq!(p1_again.slot(), primary);
+        p1_again.note_publication(kick);
+        pool.set_render_sustained(primary, true);
+        let s1_again = pool
+            .acquire_render(1, 2, None, u64::MAX, || Ok(()))
+            .unwrap();
+        let reclaimed_sib = s1_again.slot();
+        assert_ne!(reclaimed_sib, primary);
+        s1_again.note_publication(kick);
+        drop(s1_again);
+        drop(p1_again);
+        pool.reserve_compute_with_budget(State::MASK, State::MASK, |_| Ok(((), false, 2)))
+            .unwrap();
+        let (detached_slot, kept_slot) = {
+            let state = pool.state.lock();
+            let detached_slot = if state.detached & (1u64 << reclaimed_sib) != 0 {
+                reclaimed_sib
+            } else {
+                primary
+            };
+            let kept_slot = if detached_slot == reclaimed_sib {
+                primary
+            } else {
+                reclaimed_sib
+            };
+            assert_eq!(state.owners[usize::from(detached_slot)], 1);
+            assert_ne!(state.released & (1u64 << detached_slot), 0);
+            assert_ne!(state.detached & (1u64 << detached_slot), 0);
+            assert!(state.owns_live(1, usize::from(kept_slot)));
+            assert!(!state.owner_released(1));
+            (detached_slot, kept_slot)
+        };
+        let p1_after_budget = pool
+            .acquire_render(1, 2, None, u64::MAX, || Ok(()))
+            .unwrap();
+        assert_eq!(p1_after_budget.slot(), kept_slot);
+        drop(p1_after_budget);
+        // Closing the owner converts its detached sibling to a closed-owner release.
+        pool.release_owner(1);
+        {
+            let state = pool.state.lock();
+            assert_eq!(state.detached & (1u64 << detached_slot), 0);
+            assert!(state.owner_released(1));
+        }
+        assert!(pool.try_acquire_render(1, 2, None).unwrap().is_none());
+        assert!(matches!(
+            pool.acquire_render(1, 2, None, u64::MAX, || Ok(())),
+            Err(ECANCELED)
+        ));
+        // Another owner still reuses the released slot and clears detached.
+        let p2 = pool.acquire_render(2, 1, None, u64::MAX, || Ok(())).unwrap();
+        assert!(p2.slot() == detached_slot || p2.slot() == kept_slot);
+        assert_eq!(pool.state.lock().detached & (1u64 << p2.slot()), 0);
+        drop(p2);
+        pool.release_owner(2);
+        drop(q2);
+        drop(q1);
+        crate::g17::pairs::set_sibling_backlog(1);
     }
 }
 

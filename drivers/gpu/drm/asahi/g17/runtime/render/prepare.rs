@@ -336,14 +336,10 @@ impl super::super::Backend {
                         if firmware.queues.teardown.releasing(pair.context()) {
                             return Err(EBUSY);
                         }
-                        // On M5 a different logical context, even of the same VM,
-                        // gets its own graph; only a pool rebind of the same
-                        // context keeps the graph and its queue records.
-                        let foreign = if resources.uat.is_m5() {
-                            !Arc::ptr_eq(pair.context(), &self.context)
-                        } else {
-                            !Arc::ptr_eq(pair.context().status(), self.context.status())
-                        };
+                        // A different logical context, even of the same VM, gets
+                        // its own graph; only a pool rebind of the same context
+                        // keeps the graph and its queue records (`Pair::prepare_bind`).
+                        let foreign = !Arc::ptr_eq(pair.context(), &self.context);
                         if foreign {
                             firmware
                                 .queues
@@ -372,8 +368,9 @@ impl super::super::Backend {
                             .pair
                             .as_ref()
                             .is_some_and(|pair| pair.published_in_flight());
-                        entry.borrowed_dependencies =
-                            entry.pair.as_ref().map(|pair| pair.dependency_snapshot());
+                        entry.snapshot_dependencies();
+                        entry.borrowed_replay =
+                            entry.pair.as_ref().and_then(|pair| pair.replay_frontier());
                         entry.borrowed_switch =
                             entry.pair.as_ref().and_then(|pair| pair.switch_in_flight());
                         Build::Rebind {
@@ -757,7 +754,8 @@ impl super::super::Backend {
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
-            entry.borrowed_dependencies = None;
+            entry.clear_dependencies();
+            entry.borrowed_replay = None;
             entry.borrowed_switch = None;
             // A displaced context's release is armed now: its other pairs are held as well.
             firmware.queues.sync_render_holds();
@@ -823,8 +821,8 @@ impl super::super::Backend {
 
     pub(super) fn ensure_render(&self, packet: &Arc<Packet>, slot: u8, sleep: bool) -> Result {
         self.build_render_pair(slot, packet, false, sleep)?;
-        // An owner held to one pair has no sibling to warm.
-        if self.pairs == 1 {
+        // An owner held to one pair, or running this layout on one, has no sibling to warm.
+        if self.render_pairs(packet) == 1 {
             return Ok(());
         }
         let sibling = {
@@ -841,8 +839,15 @@ impl super::super::Backend {
             // construction and its final device-locked install have finished.
             // An optional sibling may be borrowed or waiting for recovery.
             // The selected pair is revalidated by prepare_render before publication.
+            // A sibling for which the client's window or memory limit has no room now, as the
+            // queue's other objects hold it, is not built either: this render runs on its pair.
             match self.build_render_pair(sibling.slot(), packet, true, sleep) {
-                Err(error) if error == EBUSY || error == EAGAIN || error == super::submit::FALLBACK => {}
+                Err(error)
+                    if error == EBUSY
+                        || error == EAGAIN
+                        || error == super::submit::FALLBACK
+                        || error == ENOSPC
+                        || error == ENOMEM => {}
                 result => result?,
             }
         }
@@ -906,7 +911,7 @@ impl super::super::Backend {
             let target = pair.host_growth_target(packet)?;
             let buffer_id = pair.buffer_id();
             let growth_target = match target {
-                Some(HostGrowth::Idle(target)) => {
+                Some(HostGrowth::Idle { required, target }) => {
                     let table = firmware.init.pb_descriptor_table()?;
                     let offset = usize::from(buffer_id) * 16;
                     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
@@ -916,11 +921,11 @@ impl super::super::Backend {
                             .word(offset + index * 4)?
                             .load(core::sync::atomic::Ordering::Relaxed);
                     }
-                    Some((target, Some(descriptor)))
+                    Some((target, required, Some(descriptor)))
                 }
                 // A busy pair's firmware owns its page list and PB descriptor:
                 // the growth only appends blocks to the inventory.
-                Some(HostGrowth::Busy(target)) => Some((target, None)),
+                Some(HostGrowth::Busy { required, target }) => Some((target, required, None)),
                 None => None,
             };
             let pair = firmware.queues.render.take_pair(slot, self.owner, packet)?;
@@ -931,16 +936,32 @@ impl super::super::Backend {
             uat: &uat,
         };
         let mut growth = None;
-        let busy = matches!(growth_target, Some((_, None)));
+        let busy = matches!(growth_target, Some((_, _, None)));
         let result = (|| {
-            if let Some((target, descriptor)) = growth_target {
+            if let Some((target, required, descriptor)) = growth_target {
                 let vm = pair.context().vm().clone();
-                match pair.manager().prepare_growth(&dev, &vm, target, descriptor) {
-                    Ok(prepared) => growth = prepared,
+                let manager = pair.manager();
+                match manager.host_target(&vm, target, required).and_then(|target| {
+                    manager.prepare_growth(&dev, &vm, target, if busy { 0 } else { required },
+                        descriptor)
+                }) {
+                    Ok(prepared) => {
+                        // The heap asked for growth and got none: it stopped short at no
+                        // block, or its arena share left none.
+                        if prepared.is_none() {
+                            let blocks = pair.manager().blocks();
+                            crate::g17::trace::heap(if busy {
+                                crate::g17::trace::HEAP_HOST_BUSY
+                            } else {
+                                crate::g17::trace::HEAP_HOST_IDLE
+                            }, false, blocks, blocks);
+                        }
+                        growth = prepared
+                    }
                     // A busy pair keeps its heap; firmware grow requests still serve it.
                     Err(_) if busy => {
                         let manager = pair.manager();
-                        manager.defer_busy_growth(crate::g17::now_ns());
+                        manager.defer_growth(crate::g17::now_ns());
                         let blocks = manager.blocks();
                         crate::g17::trace::heap(crate::g17::trace::HEAP_HOST_BUSY, false,
                             blocks, blocks);
@@ -948,7 +969,12 @@ impl super::super::Backend {
                     Err(error) => return Err(error),
                 }
             }
-            pair.prepare(&alloc, packet, addresses)
+            pair.prepare(
+                &alloc,
+                packet,
+                addresses,
+                self.backlog.load(core::sync::atomic::Ordering::Acquire) as usize,
+            )
         })();
         let mut returned = Some(pair);
         let mut state = self.shared.state.lock();
@@ -994,7 +1020,7 @@ impl super::super::Backend {
             let _scope = (*held)
                 .as_mut()
                 .filter(|claim| claim.remaining() != 0)
-                .map(|claim| firmware.init.outer_scope(claim))
+                .map(|claim| firmware.port.outer_scope(&firmware.init, claim))
                 .transpose()?;
             firmware.publish_render(self.owner, slot, packet, deferred)
         })();

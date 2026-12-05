@@ -35,7 +35,7 @@ pub(crate) use publication::{Prepared as PreparedPublication, Publication};
 
 struct Destination {
     // The buffer keeps its GPU alias and its CPU mapping alive.
-    buffer: Arc<crate::timestamp::Buffer>,
+    buffer: Arc<crate::timestamp::Bound>,
     offset: usize,
     /// The destination's address in the firmware timestamp window, if its buffer is mapped there.
     window_va: Option<u64>,
@@ -128,9 +128,12 @@ const fn window_slot(index: usize) -> bool {
 /// one releases only a buffer reference; the buffer defers its own mapping release.
 pub(crate) struct Destinations {
     stamps: [Option<Destination>; 4],
-    /// A render: the firmware gets its fragment end destination through the window. A compute
-    /// command's only stamp pair stays kernel-private (recovery trusts it).
-    render: bool,
+    /// A render whose fragment end destination may be written directly by
+    /// firmware through the timestamp window. Cleared when ordered behind
+    /// pending host timestamp predecessors so firmware cannot race with their
+    /// deferred host writes or bypass an inherited error. A compute command's
+    /// only stamp pair stays kernel-private (recovery trusts it).
+    allow_window: bool,
     /// The firmware was handed window destinations ([`Self::window_vas`]).
     handed: AtomicBool,
 }
@@ -150,15 +153,19 @@ impl Destinations {
         }
         Ok(Self {
             stamps: destinations,
-            render: timestamps.len() == 2,
+            allow_window: timestamps.len() == 2,
             handed: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn disable_window(&mut self) {
+        self.allow_window = false;
     }
 
     /// Window addresses for a render's vertex and fragment start/end destinations: the fragment
     /// end's if it is mapped in the window, 0 for the others.
     fn window_vas(&self) -> [u64; 4] {
-        if !self.render || WINDOW_MISSES.load(Ordering::Relaxed) >= WINDOW_GIVE_UP {
+        if !self.allow_window || WINDOW_MISSES.load(Ordering::Relaxed) >= WINDOW_GIVE_UP {
             return [0; 4];
         }
         let vas: [u64; 4] = core::array::from_fn(|i| {
@@ -179,9 +186,14 @@ impl Destinations {
     pub(super) fn empty() -> Self {
         Self {
             stamps: core::array::from_fn(|_| None),
-            render: false,
+            allow_window: false,
             handed: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(super) fn allows_window(&self) -> bool {
+        self.allow_window
     }
 
     fn iter(&self) -> core::slice::Iter<'_, Option<Destination>> {
@@ -204,19 +216,49 @@ impl Destinations {
 
 /// Public outputs do not own physical command resources or a scheduler job.
 struct Output {
+    failure_log: (Arc<super::dependency::FailureLog>, u64),
+    // A raw failure may signal the scheduler fence before public output is ready.
+    open_failure: AtomicU64,
     fence: UserFence<CompletionFence>,
     member: Member,
     destinations: Destinations,
 }
 
 impl Output {
-    fn publish(&self, result: Result<[u64; 4]>) {
+    fn begin_failure(&self) {
+        let count = self.failure_log.0.begin(self.failure_log.1);
+        self.open_failure.store(count, Ordering::Release);
+    }
+
+    /// `status` is the command's VM status.
+    fn publish(&self, result: Result<[u64; 4]>, status: &VmStatus) {
+        let entry = result.is_err().then(|| {
+            let open = self.open_failure.swap(0, Ordering::AcqRel);
+            if open == 0 { self.failure_log.0.begin(self.failure_log.1) } else { open }
+        });
         match result {
-            Ok(ticks) => self.destinations.write(ticks),
-            Err(error) => self.fence.set_error(error),
+            Ok(ticks) => {
+                self.destinations.write(ticks);
+                self.fence.signal();
+            }
+            Err(error) => status.signal_failure(|| {
+                self.fence.set_error(error);
+                self.fence.signal();
+            }),
         }
-        self.fence.signal();
         self.member.complete(result.map(|_| ()));
+        if let Some(entry) = entry {
+            self.failure_log.0.end(entry);
+        }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let entry = *self.open_failure.get_mut();
+        if entry != 0 {
+            self.failure_log.0.end(entry);
+        }
     }
 }
 
@@ -243,7 +285,7 @@ impl HostOutput {
     ) -> Result<Self> {
         if host_predecessors || has_outputs {
             Ok(Self(HostOutputKind::Ordered(Publication::new(
-                output, status,
+                output, status, has_outputs,
             )?)))
         } else {
             Ok(Self(HostOutputKind::Immediate(output)))
@@ -264,9 +306,9 @@ impl HostOutput {
         }
     }
 
-    pub(super) fn finish(&self, result: Result<[u64; 4]>) {
+    pub(super) fn finish(&self, result: Result<[u64; 4]>, status: &VmStatus) {
         match &self.0 {
-            HostOutputKind::Immediate(output) => output.publish(result),
+            HostOutputKind::Immediate(output) => output.publish(result, status),
             HostOutputKind::Ordered(publication) => publication.finish(result),
         }
     }
@@ -282,6 +324,8 @@ impl HostOutput {
         let handle = Fence::from_fence(&fence);
         let output = Output {
             fence,
+            failure_log: (super::dependency::FailureLog::new()?, 1),
+            open_failure: AtomicU64::new(0),
             member: fence::Aggregate::test_member(contexts)?,
             destinations: Destinations::empty(),
         };
@@ -476,15 +520,19 @@ impl Completion {
         context: &Arc<Context>,
         member: Member,
         vm_job: mmu::VmJobGuard,
-        destinations: Destinations,
+        mut destinations: Destinations,
         compute: bool,
         host_predecessors: bool,
         feed: Option<Arc<super::feed::Feed>>,
         sources: Option<Arc<super::sync_input::Sources>>,
         usage: Arc<crate::usage::Lane<Arc<crate::usage::Client>>>,
+        failure_log: (Arc<super::dependency::FailureLog>, u64),
     ) -> Result<Arc<Self>> {
         let fence = fence::independent(contexts)?;
         let has_outputs = destinations.has_outputs();
+        if host_predecessors {
+            destinations.disable_window();
+        }
         let terminal = if host_predecessors {
             Some(fence::independent(contexts)?)
         } else {
@@ -494,6 +542,8 @@ impl Completion {
             fence,
             member,
             destinations,
+            failure_log,
+            open_failure: AtomicU64::new(0),
         };
         let output = HostOutput::new(
             output,
@@ -556,6 +606,16 @@ impl Completion {
             fence.signal();
         }
     }
+    /// Signals the result: the terminal fence, then the public output. A failure is entered in
+    /// its engine's failure log before either signals and done after both, so a consumer finds
+    /// it either through this command's fence status or through the log (`FailureLog`).
+    fn signal_result(&self, result: Result<[u64; 4]>) {
+        if result.is_err() {
+            self.output.output().begin_failure();
+        }
+        self.signal_terminal(result);
+        self.output.finish(result, &self.status);
+    }
     /// All fallible scheduler setup has succeeded. Failures from this point
     /// must be visible through VM_STATUS before the accepted job's fence.
     pub(crate) fn mark_accepted(&self) {
@@ -569,6 +629,12 @@ impl Completion {
     }
     pub(super) fn is_input_source(&self, source: &Arc<super::fence::Submission>) -> bool {
         self.output.output().member.is_source(source)
+    }
+    pub(crate) fn note_source_published(&self, published: super::fence::PublishedSource) {
+        self.output.output().member.note_published(published);
+    }
+    pub(crate) fn clear_source_published(&self) {
+        self.output.output().member.clear_published();
     }
     pub(super) fn set_source_ready(&self, ready: Fence) {
         self.output.output().member.set_source_ready(ready);
@@ -667,6 +733,7 @@ impl Completion {
             })
             .is_ok();
         if accepted {
+            self.clear_source_published();
             self.replay_timeout.store(true, Ordering::Release);
             // Callers replay only work proven not to have started; the new
             // publication runs from the beginning and reports its own result.
@@ -685,6 +752,7 @@ impl Completion {
 
     pub(crate) fn has_firmware_consumer(&self) -> bool {
         self.firmware_consumer.load(Ordering::Acquire)
+            || self.output.output().member.has_firmware_consumer()
     }
 
     pub(crate) fn take_replay_timeout(&self) -> bool {
@@ -739,6 +807,7 @@ impl Completion {
             match class {
                 Class::Spared => 1,
                 Class::Guilty => 2,
+                Class::Forfeited => 3,
             },
             Ordering::Release,
         );
@@ -750,6 +819,11 @@ impl Completion {
 
     pub(crate) fn guilty(&self) -> bool {
         self.class.load(Ordering::Acquire) == 2
+    }
+
+    /// See [`Class::Forfeited`].
+    pub(crate) fn forfeited(&self) -> bool {
+        self.class.load(Ordering::Acquire) == 3
     }
 
     /// A recovery blamed this command, whatever class it keeps: it may have caused the fault,
@@ -841,6 +915,20 @@ impl Completion {
         }
     }
 
+    /// Called under the device mutex and render lock when recovery parks the render for replay.
+    pub(crate) fn note_render_parked_for_replay(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_parked_for_replay();
+        }
+    }
+
+    /// Called under the device mutex and render lock when an executed render retires normally.
+    pub(crate) fn note_render_executed(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_executed();
+        }
+    }
+
     /// Called under the device mutex before deferring the error signal.
     pub(crate) fn quarantine_render(&self) {
         if let Some(lease) = self.render.lock().as_ref() {
@@ -926,8 +1014,7 @@ impl Completion {
             self.report(error);
         }
         self.release_healthy();
-        self.signal_terminal(result);
-        self.output.finish(result);
+        self.signal_result(result);
         // Feed detector and busy-run tracking are internal host heuristics: update them
         // after signalling the fence so their spinlocks stay off the wakeup critical path.
         if let (Some(feed), Ok(ticks)) = (&self.feed, &result) {
@@ -961,8 +1048,7 @@ impl Completion {
             self.status.report_failure(error);
         }
         self.release_healthy();
-        self.signal_terminal(Err(error));
-        self.output.finish(Err(error));
+        self.signal_result(Err(error));
     }
 
     /// The physical queue must already be quarantined. Keep mappings pinned while
@@ -982,8 +1068,7 @@ impl Completion {
         } else {
             self.report(error);
         }
-        self.signal_terminal(Err(error));
-        self.output.finish(Err(error));
+        self.signal_result(Err(error));
     }
 }
 
@@ -1045,5 +1130,19 @@ mod window_tests {
         assert_eq!(ticks_to_ns(24_000_000), 1_000_000_000);
         assert_eq!(ticks_to_ns(24), 1_000);
         assert_eq!(ticks_to_ns(24_000_025), 1_000_001_041);
+    }
+
+    #[test]
+    fn disable_window_clears_allow_window_and_leaves_handed_false() {
+        let mut dest = Destinations {
+            stamps: core::array::from_fn(|_| None),
+            allow_window: true,
+            handed: AtomicBool::new(false),
+        };
+        assert!(dest.allows_window());
+        dest.disable_window();
+        assert!(!dest.allows_window());
+        assert_eq!(dest.window_vas(), [0; 4]);
+        assert!(!dest.handed.load(Ordering::Acquire));
     }
 }

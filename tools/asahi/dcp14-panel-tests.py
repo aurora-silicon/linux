@@ -13,6 +13,11 @@ args = parser.parse_args()
 source = (root/'drivers/gpu/drm/apple/iomfb_v14_7.c').read_text()
 board_header = root/'drivers/gpu/drm/apple/iomfb_v14_7_board.h'
 board_types = board_header.read_text() if board_header.exists() else ''
+internal_header = (root/'drivers/gpu/drm/apple/dcp-internal.h').read_text()
+panel_height_helper = ''
+if 'static inline u32 dcp_boot_panel_height(' in internal_header:
+    start = internal_header.index('static inline u32 dcp_boot_panel_height(')
+    panel_height_helper = internal_header[start:internal_header.index('\n}\n', start) + 3]
 cases = [('current', source)]
 if args.old_source:
     cases.append(('old', args.old_source.read_text()))
@@ -57,7 +62,10 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      return 0;
     }
     static void of_node_put(struct device_node*n){}
-    '''
+    static struct device_node *of_chosen;
+    static bool boot_show_notch;
+    static bool dcp_boot_show_notch(const struct device_node *chosen){return boot_show_notch;}
+    ''' + panel_height_helper
     for name,src in cases:
      end=src.index('struct dcp_v14_property {')
      if 'struct dcp_v14_board {' in src:
@@ -80,7 +88,12 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
     #ifdef OLD
      assert(IS_ERR(b));puts("old J615 board selection rejects: PASS");return 0;
     #else
-     assert(!IS_ERR(b) && b && b->panel_width==2880 && b->panel_height==1864);
+     assert(IS_ERR(b));
+     panel.compatible="apple,panel-j615";
+     b=iomfb_v14_7_board(&dev);
+     assert(!IS_ERR(b) && b && b->panel_width==2880 && b->panel_height==1864 && b->panel_nits);
+     machine="apple,other";assert(iomfb_v14_7_board(&dev)==b);
+     panel.compatible=NULL;
      assert(!strcmp(b->firmware_uuid,"90F849E1-B422-367E-B389-50246F8DEC47"));
      assert(!strcmp(b->handoff,"apple,t8122-handoff") && !b->promotion);
      image_uuid=b->firmware_uuid;assert(probe_gate(&dev,b)==0);
@@ -108,9 +121,10 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      image_uuid=p14->firmware_uuid;marker_value=0;assert(probe_gate(&dev,p14)==-ENODEV);marker_value=1;
      {struct apple_dcp_v14 q={.dev=&dev,.board=p14};width=3024;height=1890;stride=width*4;notch=74;
       assert(dcp_v14_geometry(&q)==0&&q.panel_height==1964&&q.notch_rows==74);
+      boot_show_notch=true;assert(dcp_v14_geometry(&q)==0&&q.panel_height==1964&&q.notch_rows==74);boot_show_notch=false;
       height=1964;notch=0;assert(dcp_v14_geometry(&q)==0&&q.panel_height==1964);
       width=2560;height=1600;stride=width*4;notch=64;assert(dcp_v14_geometry(&q)==-EINVAL);}
-     /* The Airs keep their machine records whatever the panel node says. */
+     /* J613 keeps its machine record; J615 and J504 match the panel. */
      machine="apple,j613";assert(iomfb_v14_7_board(&dev)==j);
      /* Other T8122 Macs (J433/J434 iMacs, no J504 panel) have no record. */
      panel.compatible=NULL;
@@ -159,6 +173,10 @@ with tempfile.TemporaryDirectory(prefix='dcp14-panels-') as directory:
      width=3024;height=1890;stride=width*4;notch=74;
      assert(dcp_v14_geometry(&m14)==0&&m14.panel_width==3024&&m14.panel_height==1964);
      assert(m14.notch_rows==74);
+     /* Unsized board with boot loader keeping the notch (aura show-notch=1): 1964 stays 1964. */
+     height=1964;boot_show_notch=true;
+     assert(dcp_v14_geometry(&m14)==0&&m14.panel_width==3024&&m14.panel_height==1964&&m14.notch_rows==74);
+     boot_show_notch=false;height=1890;
      stride++;assert(dcp_v14_geometry(&m14)==-EINVAL);stride--;
      notch=MAX_NOTCH_HEIGHT+1;assert(dcp_v14_geometry(&m14)==-EINVAL);notch=74;
      width=0;stride=0;assert(dcp_v14_geometry(&m14)==-EINVAL);

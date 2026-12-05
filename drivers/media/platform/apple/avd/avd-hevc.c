@@ -1256,7 +1256,7 @@ static int avd_hevc_alloc_bufs(struct avd_ctx *ctx, struct avd_hevc_bank *bank)
 	struct avd_dev *avd = ctx->dev;
 	int ret;
 
-	ret = avd_buf_alloc(avd, &bank->bufs.inst, fifo_size());
+	ret = avd_buf_alloc(avd, &bank->bufs.inst, ctx->fifo_size);
 	if (ret)
 		return ret;
 

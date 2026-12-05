@@ -124,7 +124,7 @@ mod uapi { include!("FULL_UAPI"); }
 mod file { pub const MAX_COMMANDS_PER_SUBMISSION: u32 = 64; }
 mod hw {
     pub const USER_RANGE: core::ops::Range<u64> = 0x4000..((1u64 << 42) - 0x8000);
-    pub mod sizes { pub const MAX_ATTACHMENTS: usize = 16; pub const TA_LIGHT_TILEMAP_BYTES: u64 = 64 * 1024; }
+    pub mod sizes { pub const MAX_ATTACHMENTS: usize = 16; }
     pub mod client { pub const PB_HEAP_SIZE:u64=0x10000000; CAPACITIES }
 }
 mod fw {
@@ -147,6 +147,7 @@ mod g17 {
     const STAGE_PREFIXES: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES;
     const FRAGMENT_BARRIERS: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
     const GFP_KERNEL: u32 = 0;
+    const GFP_KERNEL_ACCOUNT: u32 = 0;
     pub struct Arc<T>(std::rc::Rc<T>);
     impl<T> Arc<T> { fn new(value: T, _: u32) -> Result<Self> { Ok(Self(std::rc::Rc::new(value))) } }
     impl<T> Clone for Arc<T> { fn clone(&self) -> Self { Self(self.0.clone()) } }
@@ -164,8 +165,9 @@ mod g17 {
     #[derive(Clone,Copy)]
     pub struct Attachments;
     impl Attachments {
-        const EMPTY:Self=Self;
-        fn parse(_: &[u8])->Result<Self> { Ok(Self) }
+        pub const EMPTY:Self=Self;
+        fn clear(&mut self) {}
+        fn parse_into(&mut self, _: &[u8])->Result { Ok(()) }
     }
     #[derive(Clone,Copy)]
     pub struct RayQueryStage(pub [u8;56]);
@@ -274,61 +276,72 @@ fn canonical_prior_offsets_and_reserved_timestamp_copies() {
 }
 #[test]
 fn g17_extensions_keep_canonical_offsets() {
+    let mut attachments=[g17::Attachments::EMPTY;3];
     let mut r=render(); r.prior_vdm=17; r.prior_cdm=29;
     r.ray_query[0].scs_layout=0x1234;
     let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
-    let parsed=g17::Parser::new(&wire).next().unwrap().unwrap();
+    let mut parser=g17::Parser::new(&wire,&mut attachments);
+    let parsed=parser.next().unwrap().unwrap();
     let g17::Payload::Render(cmd,prefixes,_,ray,resources)=parsed.payload else { panic!("wrong engine") };
     assert!(prefixes.is_none()&&resources.is_none());
     assert_eq!([cmd.prior_vdm,cmd.prior_cdm],[17,29]);
     assert_eq!(u64::from_le_bytes(ray[0].0[..8].try_into().unwrap()),0x1234);
+    drop(parser);
     let c=uapi::drm_asahi_cmd_compute {scs_layout:0x1234,
         prior_vdm:17,prior_cdm:29,cdm_auxiliary_allocation:8,intersection_pool:0x4000,..Default::default()};
     let wire=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
-    let parsed=g17::Parser::new(&wire).next().unwrap().unwrap();
+    let mut parser=g17::Parser::new(&wire,&mut attachments);
+    let parsed=parser.next().unwrap().unwrap();
     let g17::Payload::Compute(cmd,_,intersection,resources)=parsed.payload else { panic!("wrong engine") };
     assert!(resources.is_none());
     assert_eq!([cmd.prior_vdm,cmd.prior_cdm],[17,29]); assert_eq!(cmd.scs_layout,0x1234);
     assert_eq!(u32::from_le_bytes(intersection.0[..4].try_into().unwrap()),8);
     assert_eq!(u64::from_le_bytes(intersection.0[8..16].try_into().unwrap()),0x4000);
+    drop(parser);
     for index in 0..8 {
         for offset_only in [false,true] {
             let ts=uapi::drm_asahi_timestamp {handle:u32::from(!offset_only),offset:u32::from(offset_only)};
             let mut r=render(); r.ts_frag_end_copies[index]=ts;
             let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
-            assert!(g17::Parser::new(&wire).next().is_err());
+            assert!(g17::Parser::new(&wire,&mut attachments).next().is_err());
             let mut c=compute(); c.ts_end_copies[index]=ts;
             let wire=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
-            assert!(g17::Parser::new(&wire).next().is_err());
+            assert!(g17::Parser::new(&wire,&mut attachments).next().is_err());
         }
     }
 }
 #[test]
 fn g17_stage_prefixes_follow_the_complete_render() {
+    let mut attachments=[g17::Attachments::EMPTY;3];
     let mut m5=uapi::drm_asahi_cmd_render_m5 {legacy:render(),..Default::default()};
     m5.legacy.flags=uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES; m5.legacy.prior_vdm=17;
     m5.stage_prefixes.ta_cdm_barrier=3; m5.stage_prefixes.ta_prior_vdm=0x1234;
     let wire=entry(CMD_RENDER,&data(&m5),[NONE;2]);
-    let parsed=g17::Parser::new(&wire).next().unwrap().unwrap();
+    let mut parser=g17::Parser::new(&wire,&mut attachments);
+    let parsed=parser.next().unwrap().unwrap();
     let g17::Payload::Render(cmd,prefixes,..)=parsed.payload else { panic!("wrong engine") };
     let prefixes=prefixes.expect("stage prefixes");
     assert_eq!(cmd.prior_vdm,17); assert_eq!((prefixes.ta_cdm_barrier,prefixes.ta_prior_vdm),(3,0x1234));
+    drop(parser);
     // The flag needs the complete struct, its reserved fields zero, and no fragment barriers.
-    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&m5)[..448],[NONE;2])).next().is_err());
+    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&m5)[..448],[NONE;2]),&mut attachments).next().is_err());
     let mut bad=m5; bad.stage_prefixes.reserved1=1;
-    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&bad),[NONE;2])).next().is_err());
+    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&bad),[NONE;2]),&mut attachments).next().is_err());
     let mut bad=m5; bad.legacy.flags|=FRAGMENT_BARRIERS;
-    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&bad),[NONE;2])).next().is_err());
+    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&bad),[NONE;2]),&mut attachments).next().is_err());
     // Without the flag the prefix fields are absent or zero.
     let mut plain=m5; plain.legacy.flags=0;
-    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&plain),[NONE;2])).next().is_err());
+    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&plain),[NONE;2]),&mut attachments).next().is_err());
     plain.stage_prefixes=Default::default();
-    let parsed=g17::Parser::new(&entry(CMD_RENDER,&data(&plain),[NONE;2])).next().unwrap().unwrap();
+    let wire=entry(CMD_RENDER,&data(&plain),[NONE;2]);
+    let mut parser=g17::Parser::new(&wire,&mut attachments);
+    let parsed=parser.next().unwrap().unwrap();
     let g17::Payload::Render(_,prefixes,..)=parsed.payload else { panic!("wrong engine") };
     assert!(prefixes.is_none());
 }
 #[test]
 fn g17_resource_lists_apply_to_later_commands_until_cleared() {
+    let mut attachments=[g17::Attachments::EMPTY;3];
     let mut stream=entry(SET_RENDER_RESOURCES,&[1,2,3,4],[NONE;2]);
     stream.extend(entry(SET_COMPUTE_RESOURCES,&[5,6],[NONE;2]));
     stream.extend(entry(CMD_RENDER,&data(&render()),[NONE;2]));
@@ -337,7 +350,7 @@ fn g17_resource_lists_apply_to_later_commands_until_cleared() {
     stream.extend(entry(CMD_RENDER,&data(&render()),[NONE;2]));
     stream.extend(entry(SET_RENDER_RESOURCES,&[],[NONE;2]));
     stream.extend(entry(CMD_RENDER,&data(&render()),[NONE;2]));
-    let mut parser=g17::Parser::new(&stream);
+    let mut parser=g17::Parser::new(&stream,&mut attachments);
     let mut renders=Vec::new();
     while let Some(command)=parser.next().unwrap() {
         match command.payload {
@@ -349,7 +362,7 @@ fn g17_resource_lists_apply_to_later_commands_until_cleared() {
     assert_eq!(renders,[Some((vec![1,2,3,4],1)),Some((vec![7],2)),None]);
     // Like the attachment commands, they carry no barriers.
     for kind in [SET_RENDER_RESOURCES,SET_COMPUTE_RESOURCES,SET_RENDER_RESOURCES_V2] {
-        assert!(g17::Parser::new(&entry(kind,&[1],[0,NONE])).next().is_err());
+        assert!(g17::Parser::new(&entry(kind,&[1],[0,NONE]),&mut attachments).next().is_err());
     }
 }
 #[test]
@@ -632,7 +645,7 @@ mod inline_submit_containers {
 mod render_admission_tests {
     use super::{
         check_render_helpers, hw, uapi, Result, DBIAS_IS_INT, EINVAL, FEW_PRIMITIVES,
-        FRAGMENT_BARRIERS, MAX_DIMENSION, MAX_LAYERS, MAX_TILE_BUFFER, PROCESS_EMPTY_TILES,
+        FRAGMENT_BARRIERS, MAX_DIMENSION, MAX_LAYERS, PROCESS_EMPTY_TILES,
         RSRC_SPEC_HI, STAGE_PREFIXES, ZLS_METADATA_STRIDE,
     };
     const ENOENT: i32 = -2;
@@ -699,6 +712,7 @@ mod render_admission_tests {
         pub(crate) usc_base: u64,
         pub(crate) active_cores: u32,
         pub(crate) render_scs: [u16; 2],
+        pub(crate) max_tile_buffer: u32,
     }
     use super::MAX_COMMANDS;
     RENDER_ADMISSION
@@ -748,7 +762,7 @@ mod render_admission_tests {
     #[test]
     fn compressed_zls_1x_layered_and_2x_accepted() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0] };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
         // 1x compressed D32F depth + stencil.
         let mut cmd = base_cmd();
         cmd.zls_ctrl = Z_COMP | S_COMP;
@@ -779,9 +793,31 @@ mod render_admission_tests {
     }
 
     #[test]
+    fn tile_buffer_limit_follows_the_context() {
+        let vm = base_vm();
+        let k32 = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
+        let k48 = Context { max_tile_buffer: 48 * 1024, ..k32 };
+        // 8 B x 32x32 x 4 samples = 32 KiB: accepted by both.
+        let mut k32_tile = base_cmd();
+        k32_tile.samples = 4;
+        assert_eq!(check_render_one(&k32, &k32_tile, &[], &[]), Ok(()));
+        assert_eq!(check_render_one(&k48, &k32_tile, &[], &[]), Ok(()));
+        // 24 B x 32x16 x 4 samples = 48 KiB, the MSAA4 tile macOS programs on the M4.
+        let mut k48_tile = k32_tile;
+        k48_tile.utile_height_px = 16;
+        k48_tile.sample_size_B = 24;
+        assert_eq!(check_render_one(&k32, &k48_tile, &[], &[]), Err(EINVAL));
+        assert_eq!(check_render_one(&k48, &k48_tile, &[], &[]), Ok(()));
+        // 28 B x 32x16 x 4 samples = 56 KiB: over both limits.
+        let mut over = k48_tile;
+        over.sample_size_B = 28;
+        assert_eq!(check_render_one(&k48, &over, &[], &[]), Err(EINVAL));
+    }
+
+    #[test]
     fn compressed_zls_invalid_ctrl_alignment_and_vm_spans_rejected() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0] };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
         let valid = || {
             let mut cmd = base_cmd();
             cmd.zls_ctrl = Z_COMP | S_COMP;
@@ -838,7 +874,7 @@ mod render_admission_tests {
     #[test]
     fn submit_wide_span_batch_dedups_and_flushes_once_across_passes() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0] };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
         let mut batch = SpanBatch::new();
         for pass in 0..4u64 {
             let mut cmd = base_cmd();
@@ -878,7 +914,7 @@ mod render_admission_tests {
     #[test]
     fn few_primitives_flag_admitted_in_parse_and_render_check() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0] };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
         let mut r = super::render();
         r.flags = FEW_PRIMITIVES;
         assert!(super::check_stream(
@@ -915,7 +951,7 @@ mod render_admission_tests {
 
         // First flush populates the proof for epoch 1.
         let mut batch = SpanBatch::new();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0] };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
         check_render(&mut batch, &ctx, &cmd, &[], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Ok(()));
         assert_eq!(vm.batch_calls.get(), 1);
@@ -961,7 +997,7 @@ mod render_admission_tests {
         vm.maps.remove(1);
         vm.epoch.set(Some(2));
         let mut batch = SpanBatch::new();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0] };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
         check_render(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Err(ENOENT));
 

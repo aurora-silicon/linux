@@ -7,7 +7,7 @@
 //! holds the PMP AGX vote (25G83; 26B123 sends none), prepares owned objects and publishes
 //! context0 while ASC RUN is clear.
 //! It negotiates RTKit protocol12, accepts only the inherited EP1 crash buffer, then submits
-//! initdata plus the consume-only NOP and policy (re-import Globals, start; 0x1a, 0x34 and
+//! initdata plus the consume-only NOP and policy (re-import Globals, idle power-off; 0x1a, 0x34 and
 //! 0x0a on 25G83, 0x19, 0x35 and 0x0a on 26B123). Control+0x14 and exact retired indices
 //! qualify READY; no M3 firmware constants or device-control sequence are reused.
 //! Firmware-reachable backing and the RTKit cookie remain retained until reboot.
@@ -44,7 +44,10 @@ pub(crate) mod glue {
 
     extern "C" {
         fn asahi_g16_board() -> bool;
-        fn asahi_g16_display_prepare(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+        fn asahi_g16_display_prepare(
+            dev: *mut core::ffi::c_void,
+            display_compat: *const core::ffi::c_char,
+        ) -> core::ffi::c_int;
         fn asahi_g16_timebase_hz() -> u32;
         fn asahi_g16_hold_power(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
         fn asahi_g16_ram_disjoint(start: u64, size: u64) -> bool;
@@ -70,9 +73,14 @@ pub(crate) mod glue {
     }
 
     /// Links the GPU to the published native display, or defers until it is.
-    pub(crate) fn display_prepare(dev: &device::Device) -> Result {
-        // SAFETY: `dev` is the bound GPU device; the helper only adds a device link.
-        kernel::error::to_result(unsafe { asahi_g16_display_prepare(dev.as_raw().cast()) })
+    pub(crate) fn display_prepare(dev: &device::Device, display_compatible: &[u8]) -> Result {
+        let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(display_compatible) else {
+            return Err(EINVAL);
+        };
+        // SAFETY: `dev` is the bound GPU device; `cstr` is NUL-terminated.
+        kernel::error::to_result(unsafe {
+            asahi_g16_display_prepare(dev.as_raw().cast(), cstr.as_ptr().cast())
+        })
     }
 
     /// The system counter frequency in Hz, as the boot loader programmed it.
@@ -477,7 +485,7 @@ pub(crate) struct Session {
     /// The PPL handoff page, mapped here only to read the firmware's powered flag
     /// ([`hw::FwLayout::powered`]); `None` when the firmware keeps the GPU powered.
     handoff: Option<regs::Mapping>,
-    /// True once cold boot (`START`) has completed and the firmware may idle-power-off the GPU.
+    /// True once cold boot has completed and runtime device-control writes need the power guard.
     booted: bool,
 }
 
@@ -528,13 +536,21 @@ impl Session {
         read(&self.regs).map(Some)
     }
 
+    /// Whether the boot power policy sent in [`run`] lets the firmware power the GPU off on its
+    /// own while idle. False while the firmware holds the GPU powered, so it cannot cycle power
+    /// between commands. A retained genpd vote keeps the target active; automatic mode, where
+    /// PMGR has it enabled, lets the firmware change the actual state behind that vote.
+    pub(crate) fn idle_power_off(&self) -> bool {
+        self.adt.layout.powered.is_some()
+    }
+
     /// The engine receipts of a running firmware, or `None` while the GPU is powered down.
     pub(crate) fn engine_state(&self) -> Result<Option<regs::EngineState>> {
         self.while_powered(regs::Regs::engine_state)
     }
 
-    /// All eight engine fault banks, for a firmware halted for recovery, or `None` while the GPU
-    /// is powered down.
+    /// All supported engine fault banks while firmware is halted for recovery,
+    /// or `None` while the GPU is powered down.
     pub(crate) fn fault_scan(&self) -> Result<Option<regs::FaultScan>> {
         self.while_powered(regs::Regs::fault_scan)
     }
@@ -543,6 +559,16 @@ impl Session {
     /// boot has completed and the firmware may idle-power-off the GPU, the access is guarded by
     /// [`Self::while_powered`], returning `EAGAIN` if the GPU is currently powered down.
     pub(crate) fn set_generation(&self, value: u32) -> Result {
+        // On G15S this word belongs to submit channel 0. The device-control
+        // producer is supplied by its separate InitData pointer.
+        if self
+            .adt
+            .layout
+            .initdata
+            .is_some_and(|layout| layout.tx == super::fw::initdata::TxLayout::RingHeader)
+        {
+            return Ok(());
+        }
         if !self.booted {
             return self.regs.set_generation(value);
         }
@@ -607,34 +633,38 @@ pub(crate) fn admit(
     // The board check guards the PMP AGX vote, which only the 25G83 start sends. A firmware
     // whose handoff names the start without the vote (26B123) rests on the firmware identity
     // checks below instead.
-    let votes = !matches!(adt::layout(dev), Some(layout) if layout.start == hw::Start::MacOs27_2);
+    let votes = !matches!(
+        adt::layout(dev, cfg),
+        Some(layout) if layout.start == hw::Start::MacOs27_2
+    );
     if votes && !glue::board() {
         return Err(ENODEV);
     }
-    // Retain the PMP supplier (and its AGX bridge) before any vote.
-    // SAFETY: `dev` is the bound GPU device.
-    let ret = unsafe { bindings::apple_pmp_j713_gpu_prepare(dev.as_raw()) };
-    if ret != 0 {
-        let err = Error::from_errno(ret);
-        if err != EPROBE_DEFER {
-            dev_err!(dev, "PMP supplier not ready: {:?}\n", err);
+    if cfg.prepare_pmp {
+        // Retain the PMP supplier (and its AGX bridge) before any vote.
+        // SAFETY: `dev` is the bound GPU device.
+        let ret = unsafe { bindings::apple_pmp_j713_gpu_prepare(dev.as_raw()) };
+        if ret != 0 {
+            let err = Error::from_errno(ret);
+            if err != EPROBE_DEFER {
+                dev_err!(dev, "PMP supplier not ready: {:?}\n", err);
+            }
+            return Err(err);
         }
-        return Err(err);
     }
-    glue::display_prepare(dev).inspect_err(|e| {
+    glue::display_prepare(dev, cfg.display_compatible).inspect_err(|e| {
         if *e != EPROBE_DEFER {
             dev_err!(dev, "native display not admitted: {:?}\n", e);
         }
     })?;
-    let adt =
-        adt::read(dev).inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
-    crate::fwid::identify(
-        dev,
-        adt.text.clone(),
-        adt.data.end - adt.data.start,
-        cfg.firmware,
-    )
-    .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    let regions = adt::regions(dev, cfg)
+        .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
+    // Name the loaded image before the tree's performance data can be refused.
+    let (text, data_size) = regions.image();
+    crate::fwid::identify(dev, text, data_size, cfg.firmware)
+        .inspect_err(|e| dev_err!(dev, "loaded GFX TEXT identity mismatch: {:?}\n", e))?;
+    let adt = adt::read(dev, cfg, regions)
+        .inspect_err(|e| dev_err!(dev, "ADT GPU regions not admitted: {:?}\n", e))?;
     dev_info!(
         dev,
         "M4: firmware identity accepted ({} layout)\n",
@@ -660,35 +690,29 @@ pub(crate) fn admit(
         dev_err!(dev, "G16: unsupported coherent, IOMMU or custom DMA path\n");
         return Err(EINVAL);
     }
-    let regs = regs::Regs::new(pdev, res)?;
+    let regs = regs::Regs::new(pdev, res, cfg)?;
     // Once power admission starts, even a rejected cold check must not detach the GFX
     // domain under an inherited firmware owner. Keep the module and platform binding; once
     // the module's removal has begun nothing is held.
     glue::retain_module()?;
     glue::hold_power(dev)?;
     let (power_offset, power_state) = glue::power_domain_state(dev)?;
-    if power_offset != 0x250 || (power_state >> 4) & 0xf != 0xf {
+    if power_offset != cfg.power_offset || (power_state >> 4) & 0xf != 0xf {
         dev_err!(
             dev,
-            "M4 GFX domain not admitted: register{:#x} state{:#x}\n",
+            "GFX domain not admitted: register{:#x} state{:#x}\n",
             power_offset,
             power_state
         );
         return Err(Error::from_errno(-(bindings::EHOSTDOWN as i32)));
     }
-    dev_info!(dev, "T8132 G16G admitted, ASC={:#x}\n", regs.asc_control()?);
+    dev_info!(
+        dev,
+        "T{:x} GPU admitted, ASC={:#x}\n",
+        cfg.chip_id,
+        regs.asc_control()?
+    );
     Ok(KBox::init(init!(Admitted { regs, adt }), GFP_KERNEL)?)
-}
-
-/// Posts one device control with only the opcode and waits for it.
-fn devctl_op(
-    session: &mut Session,
-    channels: &mut Channels,
-    events: &mut Events,
-    init: &InitData,
-    opcode: u32,
-) -> Result {
-    channel::devctl_submit(session, channels, events, init, &DevCtl::op(opcode), true)
 }
 
 /// Wait for one boot control to retire, requiring stable consumer+completion indices.
@@ -763,6 +787,7 @@ fn run(
     session: &mut Session,
     events: &mut Events,
     built: &mut (InitData, Channels, u32),
+    cfg: &Config,
     log_buffer: Option<(u64, usize)>,
 ) -> Result {
     let dev = session.dev.clone();
@@ -811,12 +836,13 @@ fn run(
         return Err(eproto());
     }
     if kind == hw::Start::MacOs27_2 {
-        let probe = session.regs.publish_host_block()?;
-        dev_info!(
-            dev,
-            "G16: 27.2 host block published, scratch {:#x}\n",
-            probe
-        );
+        if let Some(probe) = session.regs.publish_host_block(cfg)? {
+            dev_info!(
+                dev,
+                "G16: 27.2 host block published, scratch {:#x}\n",
+                probe
+            );
+        }
     }
     session.rtkit.start_endpoint(hw::ep::FIRMWARE)?;
     session.rtkit.start_endpoint(hw::ep::DOORBELL)?;
@@ -842,18 +868,31 @@ fn run(
         hw::ep::FIRMWARE,
         hw::ep::INITDATA | (root & hw::ep::INITDATA_ADDR_MASK),
     )?;
-    session.send(hw::ep::DOORBELL, 0x0083000000000011)?;
+    let g15s_channels = init.layout.tx == super::fw::initdata::TxLayout::RingHeader;
+    let init_kick = if g15s_channels {
+        hw::engine::DEVCTL_DOORBELL
+    } else {
+        hw::engine::DEVCTL_INIT_DOORBELL
+    };
+    session.send(hw::ep::DOORBELL, init_kick)?;
     wait_boot_control(session, channels, events, init, 1, 5000)?;
     let base = 1;
     let scheduler = init.control.as_ref().ok_or(EINVAL)?;
     let scheduler_word = init.firmware_data().scheduler;
-    devctl_op(session, channels, events, init, devctl.import_globals)?;
+    channel::devctl_submit(
+        session,
+        channels,
+        events,
+        init,
+        &DevCtl::op(devctl.import_globals),
+        true,
+    )?;
     wait_boot_control(session, channels, events, init, base + 1, 5000)?;
     let pending = scheduler.r32(scheduler_word)?;
     if kind == hw::Start::MacOs27_2 {
         // The InitData request (1) can still be pending here on 26B123: the firmware consumes it
         // when it powers the GPU up or recovers, and the boot records need not power it up. Post
-        // START with it pending; never stack a second request.
+        // the idle policy with it pending; never stack a second request.
         if pending > 1 {
             channels.log_stop(
                 session,
@@ -872,10 +911,31 @@ fn run(
         }
         scheduler.w32(scheduler_word, 1)?;
     }
+    // Bootstrap needs the GPU awake while the host publishes its channel indices.
+    // Release that hold only where the runtime guards powered-register accesses.
+    // Keep the backing policy in sync so a firmware re-import preserves idle gating.
+    // Held compute UMA managers follow the same policy (`Firmware::note_gpu_idle_if_any`).
+    let allow_idle = session.idle_power_off();
+    init.globals.as_ref().ok_or(ENODEV)?.w32(
+        super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
+        u32::from(allow_idle),
+    )?;
     regs::wmb();
-    devctl_op(session, channels, events, init, devctl.start)?;
+    channel::devctl_submit(
+        session,
+        channels,
+        events,
+        init,
+        &DevCtl::idle_power_off(allow_idle),
+        true,
+    )?;
     wait_boot_control(session, channels, events, init, base + 2, 2000)?;
-    session.send(hw::ep::DOORBELL, 0x0083000000000010)?;
+    let receive_kick = if g15s_channels {
+        hw::engine::G15S_RECEIVE_DOORBELL
+    } else {
+        hw::engine::RECEIVE_DOORBELL
+    };
+    session.send(hw::ep::DOORBELL, receive_kick)?;
     for _ in 0..10 {
         fsleep(Delta::from_millis(10));
         channels.drain_rings(&dev, events)?;
@@ -889,7 +949,7 @@ fn run(
         || channels.devctl.write()? != base + 2
         || (kind == hw::Start::Wake25G83 && scheduler.r32(scheduler_word)? != 0)
     {
-        channels.log_stop(session, init, "boot controls not settled after START");
+        channels.log_stop(session, init, "boot controls not settled after idle policy");
         return Err(EBUSY);
     }
     dev_info!(
@@ -968,36 +1028,34 @@ pub(crate) fn start(
             return Err(Error::from_errno(ret));
         }
     }
-    let id = regs.identity()?;
+    let id = regs.identity(cfg)?;
     dev_info!(
         d,
-        "M4 G16G: power acknowledged, version={:#x} counts={:#x} core-mask={:#x}\n",
+        "T{:x}: power acknowledged, version={:#x} counts={:#x} core-mask={:#x}\n",
+        cfg.chip_id,
         id.version,
         id.counts,
         id.cores
     );
-    if !cfg
-        .hw_ids
-        .iter()
-        .any(|h| h.version == id.version && h.counts == id.counts)
-    {
+    if !cfg.hw_ids.iter().any(|h| h.matches(id.version, id.counts)) {
         dev_err!(
             d,
-            "unsupported G16G hardware: version {:#x} counts {:#x}\n",
+            "unsupported GPU hardware: version {:#x} counts {:#x}\n",
             id.version,
             id.counts
         );
         return Err(eproto());
     }
-    // M4 has one cluster with up to ten enabled cores.
-    if id.core_masks[0] == 0 || id.cores >> hw::CLUSTER_BITS != 0 {
-        dev_err!(d, "implausible G16G core mask {:#x}\n", id.cores);
+    if id.cores >> cfg.core_slots() != 0 || id.core_masks[..cfg.num_clusters as usize].contains(&0)
+    {
+        dev_err!(d, "implausible GPU core mask {:#x}\n", id.cores);
         return Err(eproto());
     }
     dev_info!(
         d,
-        "M4 G16G: {} cores enabled\n",
-        id.core_masks[0].count_ones()
+        "T{:x}: {} cores enabled\n",
+        cfg.chip_id,
+        id.cores.count_ones()
     );
     if regs.pstate()? > regs.top() {
         return Err(eproto());
@@ -1067,18 +1125,22 @@ pub(crate) fn start(
     let result = (|| {
         events.reserve()?;
         // Every host object and every context-0 alias is prepared before RUN is set.
-        built = Some(initdata::build(&d, &session.adt, &mut objects)?);
+        built = Some(initdata::build(
+            &d,
+            &session.adt,
+            cfg,
+            &session.regs,
+            id.cores.count_ones(),
+            session.idle_power_off(),
+            &mut objects,
+        )?);
         if let Some((init, _, _)) = built.as_ref() {
             // The running firmware may report any state of the board's table, up to S10 on J773g.
             session.regs.set_table(init.rows);
         }
         let log_buffer = match kind {
             hw::Start::MacOs27_2 => {
-                let log_size = session
-                    .adt
-                    .performance
-                    .coredump_copy_size
-                    .ok_or(EINVAL)? as usize;
+                let log_size = session.adt.performance.coredump_copy_size.ok_or(EINVAL)? as usize;
                 let va = objects
                     .alloc(Request {
                         size: log_size,
@@ -1110,6 +1172,7 @@ pub(crate) fn start(
             &mut session,
             &mut events,
             built.as_mut().ok_or(EINVAL)?,
+            cfg,
             log_buffer,
         )?;
         session.booted = true;
