@@ -9,6 +9,7 @@ struct ave_dev {
 	const struct ave_variant *variant;
 	enum ave_fw_state fw_state;
 	void *dev;
+	struct apple_ave_dma_faults *dma_faults;
 	unsigned long mctf_pool_flags;
 	struct ave_buf mctf_pool[AVE_MCTF_BUFS];
 	struct ave_buf mctf_pool_in[AVE_MCTF_IN_BUFS];
