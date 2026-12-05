@@ -185,7 +185,9 @@ struct dchid_iface {
 	 * After a resume from disk through a boot: a new MTP firmware instance announced this
 	 * interface again while the HID device of the image's session still exists. The creation
 	 * work replaces that device; the new descriptor waits in pending_desc until then.
+	 * rebuild_lock orders the packet work's updates of these three against that swap.
 	 */
+	struct mutex rebuild_lock;
 	bool rebuild;
 	void *pending_desc;
 	size_t pending_desc_len;
@@ -419,6 +421,7 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	init_completion(&iface->out_complete);
 	init_completion(&iface->ready);
 	mutex_init(&iface->out_mutex);
+	mutex_init(&iface->rebuild_lock);
 	spin_lock_init(&iface->resp_lock);
 	INIT_WORK(&iface->create_work, dchid_create_interface_work);
 	iface->wq = alloc_ordered_workqueue("dchid-%s", WQ_MEM_RECLAIM, iface->name);
@@ -1341,19 +1344,22 @@ static struct hid_ll_driver dchid_ll = {
  * which knows nothing of the old session. Runs on the freezable creation queue, so after
  * every device's restore, with tasks running again.
  */
-static void dchid_drop_stale_interface(struct dchid_iface *iface)
+static int dchid_drop_stale_interface(struct dchid_iface *iface)
 {
 	struct dockchannel_hid *dchid = iface->dchid;
 	struct hid_device *old = iface->hid;
+	int ret = 0;
 
 	dev_info(dchid->dev, "%s: replacing the HID device of the session before the resume from disk\n",
 		 iface->name);
 	WRITE_ONCE(iface->open, false);
 	/* No report of the old session may still be on its way to the old device. */
 	flush_workqueue(iface->wq);
-	iface->hid = NULL;
+	WRITE_ONCE(iface->hid, NULL);
+	/* Not under rebuild_lock: the old device's stop may wait on the packet work. */
 	hid_destroy_device(old);
 
+	guard(mutex)(&iface->rebuild_lock);
 	if (iface->pending_desc) {
 		if (iface->hid_desc)
 			devm_kfree(dchid->dev, iface->hid_desc);
@@ -1368,10 +1374,13 @@ static void dchid_drop_stale_interface(struct dchid_iface *iface)
 			iface->hid_desc_len = 0;
 		}
 	}
+	if (!iface->hid_desc)
+		ret = -ENOMEM;
 	iface->starting = false;
 	iface->deferred = false;
 	reinit_completion(&iface->ready);
 	iface->rebuild = false;
+	return ret;
 }
 
 static void dchid_create_interface_work(struct work_struct *ws)
@@ -1390,7 +1399,19 @@ static void dchid_create_interface_work(struct work_struct *ws)
 				 iface->name);
 			return;
 		}
-		dchid_drop_stale_interface(iface);
+		ret = dchid_drop_stale_interface(iface);
+		if (ret) {
+			/* No descriptor to register a device with: wait for the next announcement. */
+			dev_err(dchid->dev, "%s: no descriptor after the resume from disk: %d\n",
+				iface->name, ret);
+			goto failed;
+		}
+	}
+
+	/* The ring firmware always announces one (dchid_handle_init() waits for it). */
+	if (dchid->use_ring && !iface->hid_desc) {
+		dev_warn(dchid->dev, "%s: no HID descriptor\n", iface->name);
+		goto failed;
 	}
 
 	dev_dbg(dchid->dev, "New interface %s\n", iface->name);
@@ -1450,7 +1471,7 @@ static void dchid_create_interface_work(struct work_struct *ws)
 	device_set_node(&hid->dev, of_fwnode_handle(iface->of_node));
 	hid->driver_data = iface;
 
-	iface->hid = hid;
+	WRITE_ONCE(iface->hid, hid);
 
 	ret = hid_add_device(hid);
 	if (ret < 0) {
@@ -1545,15 +1566,17 @@ static void dchid_handle_descriptor(struct dchid_iface *iface, void *hid_desc, s
 	void *desc;
 
 	/* Kept aside until the old session's HID device is gone (dchid_drop_stale_interface()). */
-	if (iface->rebuild) {
-		desc = devm_kmemdup(iface->dchid->dev, hid_desc, desc_len, GFP_KERNEL);
-		if (!desc)
+	scoped_guard(mutex, &iface->rebuild_lock) {
+		if (iface->rebuild) {
+			desc = devm_kmemdup(iface->dchid->dev, hid_desc, desc_len, GFP_KERNEL);
+			if (!desc)
+				return;
+			if (iface->pending_desc)
+				devm_kfree(iface->dchid->dev, iface->pending_desc);
+			iface->pending_desc = desc;
+			iface->pending_desc_len = desc_len;
 			return;
-		if (iface->pending_desc)
-			devm_kfree(iface->dchid->dev, iface->pending_desc);
-		iface->pending_desc = desc;
-		iface->pending_desc_len = desc_len;
-		return;
+		}
 	}
 
 	/*
@@ -1646,6 +1669,7 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 	struct dchid_iface *iface;
 	struct dchid_init_block_hdr *blk;
 	char name[sizeof(hdr->name) + 1];
+	bool rebuild, have_desc;
 
 	if (length < sizeof(*hdr))
 		return;
@@ -1665,13 +1689,15 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 	 * requests come again with this announcement. Non-zero, as the other cold paths test it:
 	 * -ENODATA (no valid load record) is a restore all the same; an in-place one reads 0.
 	 */
-	if (iface->hid && !iface->rebuild && pm_hibernate_restored_cold()) {
-		dev_info(dchid->dev, "%s announced again by the MTP firmware after the resume from disk: rebuilding it\n",
-			 iface->name);
-		iface->rebuild = true;
-		iface->gpio_count = 0;
-		iface->gpios_requested = 0;
-		iface->gpio_announced = false;
+	scoped_guard(mutex, &iface->rebuild_lock) {
+		if (READ_ONCE(iface->hid) && !iface->rebuild && pm_hibernate_restored_cold()) {
+			dev_info(dchid->dev, "%s announced again by the MTP firmware after the resume from disk: rebuilding it\n",
+				 iface->name);
+			iface->rebuild = true;
+			iface->gpio_count = 0;
+			iface->gpios_requested = 0;
+			iface->gpio_announced = false;
+		}
 	}
 
 	data += sizeof(*hdr);
@@ -1742,10 +1768,16 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 			break;
 	}
 
-	if (hdr->more_packets || (dchid->use_ring && !iface->hid_desc))
+	scoped_guard(mutex, &iface->rebuild_lock) {
+		rebuild = iface->rebuild;
+		/* A rebuild registers the new descriptor, not the old session's one. */
+		have_desc = rebuild ? !!iface->pending_desc : !!iface->hid_desc;
+	}
+
+	if (hdr->more_packets || (dchid->use_ring && !have_desc))
 		return;
 
-	if (iface->rebuild) {
+	if (rebuild) {
 		queue_work(dchid->new_iface_wq, &iface->create_work);
 		return;
 	}
