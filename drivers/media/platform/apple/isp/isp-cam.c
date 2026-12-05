@@ -1091,6 +1091,27 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
 #define ISP_MLVNR_SHARPNESS 0xc0
 #define ISP_DEFAULT_SHARPNESS 0x80
 
+/*
+ * The H17 firmware finds faces with networks it runs on the ANE, from the
+ * same ispane file as MLVNR, and its AE weighs them. It needs the ANE
+ * endpoint; it is enabled with the channel's setup and started once the
+ * channel runs.
+ */
+static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
+{
+	int err;
+
+	isp->face_detection = false;
+	if (isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp))
+		return 0;
+
+	err = isp_cmd_ch_face_detection_enable(isp, ch);
+	if (err)
+		return err;
+	isp->face_detection = true;
+	return 0;
+}
+
 static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
 	int err;
@@ -1303,7 +1324,10 @@ select_config:
 	if (err)
 		return err;
 
-	/* The H17 firmware faults on this face-detection metering setup. */
+	/*
+	 * These face metering values come from older firmware. The H17
+	 * firmware starts with its own, which its face-aware AE uses.
+	 */
 	if (!h17) {
 		err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
 								       ch);
@@ -1338,6 +1362,10 @@ select_config:
 		return err;
 
 	err = isp_ch_configure_mlvnr(isp, ch, mlvnr_ok);
+	if (err)
+		return err;
+
+	err = isp_ch_configure_face_detection(isp, ch);
 	if (err)
 		return err;
 
@@ -1515,9 +1543,18 @@ int apple_isp_start_capture(struct apple_isp *isp)
 		apple_isp_wdt_stop(isp);
 		if (apple_isp_camera_indicator(isp))
 			apple_isp_dcp_indicator_set(isp->dcp, false);
+		return err;
 	}
 
-	return err;
+	/* The stream does not depend on it. */
+	if (isp->face_detection) {
+		int ret = isp_cmd_ch_face_detection_start(isp, isp->current_ch);
+
+		if (ret)
+			dev_warn(isp->dev, "face detection not started: %d\n", ret);
+	}
+
+	return 0;
 }
 
 void apple_isp_stop_capture(struct apple_isp *isp)

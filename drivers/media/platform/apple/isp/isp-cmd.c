@@ -554,6 +554,24 @@ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_ENABLE),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_START),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma)
 {
