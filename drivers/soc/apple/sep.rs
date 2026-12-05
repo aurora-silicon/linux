@@ -3402,7 +3402,6 @@ impl SepData {
                 true,
                 module_parameters::xart_start_sector.value(),
             )?;
-            new.replay_delivered_reads(&prior_reads);
             if new.writes_enabled() {
                 if let Some(level) = xart_guard::level(
                     module_parameters::xart_guard.value(),
@@ -3411,6 +3410,7 @@ impl SepData {
                     new.set_guard(level)?;
                 }
             }
+            new.replay_delivered_reads(&prior_reads);
             Ok(new)
         })();
         let new = match reopened {

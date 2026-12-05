@@ -89,8 +89,9 @@ pub(crate) struct Store {
     repaired_records: usize,
     /// Set with `xart_guard`: refuses writes to records Linux did not create.
     guard: Option<crate::xart_guard::Guard>,
-    /// Live keys whose reads were delivered to the enclave through this store
-    /// (retained even before `guard` is attached during read-only initrd boot).
+    /// Live keys whose reads were delivered to the enclave while this store is
+    /// read-only (initrd bring-up or read-only retry before `finish_attach()`).
+    /// Writable stores leave this empty and forward directly to `guard`.
     delivered_reads: crate::xart_guard::DeliveredReads,
 }
 
@@ -353,20 +354,25 @@ impl Store {
     }
 
     pub(crate) fn note_read_delivered(&mut self, key: &Key) {
-        let live = self.find(key).is_some();
-        self.delivered_reads.record(key, live);
+        if !self.writes_enabled {
+            let live = self.find(key).is_some();
+            self.delivered_reads.record(key, live);
+        }
         if let Some(guard) = self.guard.as_mut() {
             guard.note_read(key);
         }
     }
 
     /// Returns and clears the keys whose reads were delivered through this
-    /// store, so `finish_attach()` can preserve them across a writable reopen.
+    /// read-only store, so `finish_attach()` can hand them to the reopened store.
     pub(crate) fn take_delivered_reads(&mut self) -> crate::xart_guard::DeliveredReads {
         self.delivered_reads.take()
     }
 
     /// Replays keys whose reads were delivered before this store was reopened.
+    /// Writable stores forward directly to `guard` (no-op when unguarded) and
+    /// never populate `delivered_reads`; read-only fallback stores retain live
+    /// keys for a later `finish_attach()` retry.
     pub(crate) fn replay_delivered_reads(&mut self, prior: &crate::xart_guard::DeliveredReads) {
         for key in prior.as_slice() {
             self.note_read_delivered(key);
@@ -493,7 +499,8 @@ impl Store {
     pub(crate) fn set_guard(&mut self, level: u8) -> Result<()> {
         let keys = self.live_keys()?;
         let mut guard = crate::xart_guard::Guard::open(level, keys);
-        guard.note_reads(self.delivered_reads.as_slice());
+        let prior = self.delivered_reads.take();
+        guard.note_reads(prior.as_slice());
         self.guard = Some(guard);
         Ok(())
     }
