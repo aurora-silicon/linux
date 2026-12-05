@@ -133,6 +133,7 @@ struct centauri_wifi {
 	bool wowlan_armed, wowlan_sleep;
 	bool host_events_fallback_logged;
 	bool connecting, connected, connect_event, disconnect_event;
+	bool disconnect_pending;
 	bool connect_privacy;
 	bool associated, pmk_seen, pmk_matches;
 	u8 expected_pmk[32];
@@ -1413,7 +1414,7 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 
 		while (budget--) {
 			u16 slot = wifi->rx_next[ring], size, status, sequence;
-			u32 command;
+			u32 wire_command, command;
 			u8 *descriptor = wifi->a.window + TR_BASE + (ring - 1) * RING_SPAN + slot * 16;
 			u8 *packet = wifi->a.window + rx_buffer[ring] + slot * BUFFER_SIZE;
 
@@ -1423,7 +1424,8 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 			size = get_unaligned_le16(packet + 0x10);
 			status = get_unaligned_le16(packet + 0xe);
 			sequence = get_unaligned_le16(packet + 0x12);
-			command = get_unaligned_le32(packet + 0x14) & ~BIT(30);
+			wire_command = get_unaligned_le32(packet + 0x14);
+			command = wire_command & ~BIT(30);
 			wifi->rx_seen[ring]++;
 			wifi->rx_next[ring] = (slot + 1) % ring_size[ring];
 			if (size < 24 || size > BUFFER_SIZE)
@@ -1470,8 +1472,10 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 								 &wifi->disconnect_local);
 					wifi->disconnect_event = true;
 				}
-				if (command == 0x80000004)
+				if (command == 0x80000004) {
 					wifi->disconnect_event = true;
+					wifi->disconnect_pending = false;
+				}
 				if (wifi->connecting && command != 0x80000000 &&
 				    command != 0x80000001 && command != 0x80000030 &&
 				    command != 0x80000005 && command != 0x80000050)
@@ -1482,7 +1486,7 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 				wifi->reply_valid = true;
 				wifi->reply_sequence = sequence;
 				wifi->reply_status = status;
-				wifi->reply_command = command;
+				wifi->reply_command = wire_command;
 				if (wifi->reply_buffer && sequence == wifi->reply_capture) {
 					wifi->reply_size = size - 24;
 					memcpy(wifi->reply_buffer, packet + 24,
@@ -1573,6 +1577,9 @@ static int command_reply_control(struct centauri_wifi *wifi, u32 id, const void 
 	do {
 		drain_control(wifi, pm_command);
 		if (readl(wifi->a.bar + 8) != 2) {
+			dev_warn_ratelimited(&wifi->control->pdev->dev,
+					     "Alpha execution stage %#x\n",
+					     readl(wifi->a.bar + 8));
 			centauri_recovery_request(wifi->control, "command: Alpha stage");
 			ret = -EIO;
 			goto out;
@@ -2247,6 +2254,7 @@ static void scan_worker(struct work_struct *work)
 	struct cfg80211_scan_info info = {};
 	struct cfg80211_scan_request *request;
 	u32 channels_start, beacons_start;
+	bool alpha_halted;
 	int ret = 0;
 
 	mutex_lock(&wifi->lock);
@@ -2260,11 +2268,16 @@ static void scan_worker(struct work_struct *work)
 		ret = run_scan_tlvs(wifi, wifi->scan_request);
 	else
 		ret = run_scan_legacy(wifi);
+	/* Alpha can leave stage 2 without a fault interrupt: restart it. */
+	alpha_halted = !READ_ONCE(wifi->stopping) && !wifi->transport_paused &&
+		       readl(wifi->a.bar + 8) != 2;
 	info.aborted = !!ret || READ_ONCE(wifi->scan_abort) ||
 		       scan_transport_stopped(wifi);
 	request = wifi->scan_request;
 	wifi->scan_request = NULL;
 	mutex_unlock(&wifi->lock);
+	if (alpha_halted)
+		centauri_recovery_request(wifi->control, "scan: Alpha stage");
 	dev_dbg(&wifi->control->pdev->dev,
 		"Wi-Fi scan finished: rc=%d channels=%u beacons=%u\n",
 		ret, wifi->channels_seen - channels_start,
@@ -2283,7 +2296,7 @@ static int wifi_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 		ret = -ENODEV;
 	} else if (!wifi->configured) {
 		ret = -ENETDOWN;
-	} else if (wifi->scan_request || wifi->connecting) {
+	} else if (wifi->scan_request || wifi->connecting || wifi->disconnect_pending) {
 		ret = -EBUSY;
 	} else {
 		WRITE_ONCE(wifi->scan_abort, false);
@@ -2608,8 +2621,17 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 		ret = -ENODEV;
 		goto out;
 	}
-	if (!wifi->configured || wifi->connecting || wifi->connected ||
-	    wifi->scan_request) {
+	/*
+	 * The firmware cannot reassociate in place. -EALREADY makes
+	 * wpa_supplicant disconnect and retry the same BSS, rather than
+	 * fail the roam and fall back to another one.
+	 */
+	if (wifi->connected) {
+		ret = -EALREADY;
+		goto out;
+	}
+	if (!wifi->configured || wifi->connecting ||
+	    wifi->scan_request || wifi->disconnect_pending) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -2933,7 +2955,7 @@ static void connect_worker(struct work_struct *work)
 static void link_worker(struct work_struct *work)
 {
 	struct centauri_wifi *wifi = container_of(to_delayed_work(work), struct centauri_wifi, link_work);
-	bool disconnected, local = false;
+	bool was_connected, disconnected, alpha_halted, local = false;
 	u16 reason = WLAN_REASON_UNSPECIFIED;
 
 	mutex_lock(&wifi->lock);
@@ -2941,9 +2963,11 @@ static void link_worker(struct work_struct *work)
 		mutex_unlock(&wifi->lock);
 		return;
 	}
+	was_connected = wifi->connected;
 	drain(wifi);
+	alpha_halted = !READ_ONCE(wifi->stopping) && readl(wifi->a.bar + 8) != 2;
 	disconnected = wifi->disconnect_event || READ_ONCE(wifi->stopping) ||
-		readl(wifi->a.bar + 8) != 2;
+		alpha_halted;
 	if (disconnected) {
 		reason = wifi->disconnect_reason ?: WLAN_REASON_UNSPECIFIED;
 		local = wifi->disconnect_local;
@@ -2974,12 +2998,20 @@ static void link_worker(struct work_struct *work)
 	}
 	mutex_unlock(&wifi->lock);
 	if (disconnected) {
-		netif_stop_queue(wifi->netdev);
-		skb_queue_purge(&wifi->data_tx_queue);
-		netif_carrier_off(wifi->netdev);
-		cfg80211_disconnected(wifi->netdev, reason, NULL, 0, local, GFP_KERNEL);
-	} else {
+		if (was_connected) {
+			netif_stop_queue(wifi->netdev);
+			skb_queue_purge(&wifi->data_tx_queue);
+			netif_carrier_off(wifi->netdev);
+			cfg80211_disconnected(wifi->netdev, reason, NULL, 0, local, GFP_KERNEL);
+		}
+	} else if (was_connected) {
 		schedule_delayed_work(&wifi->link_work, msecs_to_jiffies(20));
+	}
+	if (alpha_halted) {
+		dev_warn_ratelimited(&wifi->control->pdev->dev,
+				     "Alpha execution stage %#x\n",
+				     readl(wifi->a.bar + 8));
+		centauri_recovery_request(wifi->control, "link: Alpha stage");
 	}
 }
 
@@ -2993,13 +3025,40 @@ void centauri_wifi_kick(struct centauri *c)
 		mod_delayed_work(system_percpu_wq, &wifi->link_work, 0);
 }
 
+static int wait_disconnect(struct centauri_wifi *wifi)
+{
+	/* Matches T6050's wait, with headroom over the 500 ms payload budget. */
+	unsigned long deadline = jiffies + msecs_to_jiffies(5000);
+
+	while (wifi->disconnect_pending) {
+		u32 stage;
+
+		drain(wifi);
+		if (READ_ONCE(wifi->stopping))
+			return -EIO;
+		stage = readl(wifi->a.bar + 8);
+		if (stage != 2) {
+			dev_warn_ratelimited(&wifi->control->pdev->dev,
+					     "Alpha execution stage %#x\n", stage);
+			centauri_recovery_request(wifi->control, "disconnect: Alpha stage");
+			return -EIO;
+		}
+		if (!wifi->disconnect_pending)
+			break;
+		if (time_after_eq(jiffies, deadline))
+			return -ETIMEDOUT;
+		usleep_range(500, 1000);
+	}
+	return 0;
+}
+
 static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason)
 {
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
 	u8 payload[16] = {};
-	bool connected;
-	u16 reply_status;
-	int ret;
+	bool connected, stopping;
+	u16 reply_status = 0;
+	int ret = 0;
 
 	WRITE_ONCE(wifi->connect_abort, true);
 	cancel_scan(wifi);
@@ -3011,8 +3070,29 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 r
 	put_unaligned_le16(4, payload + 10);
 	/* Preserve the firmware's default disconnect budget. */
 	put_unaligned_le32(500, payload + 12);
-	ret = command(wifi, 131073, payload, sizeof(payload));
-	reply_status = wifi->reply_status;
+	stopping = READ_ONCE(wifi->stopping);
+	wifi->disconnect_pending = !stopping;
+	if (!stopping) {
+		ret = command(wifi, 131073, payload, sizeof(payload));
+		reply_status = wifi->reply_status;
+	}
+	if (!ret && wifi->disconnect_pending && (wifi->reply_command & BIT(30))) {
+		ret = wait_disconnect(wifi);
+		if (ret == -ETIMEDOUT)
+			dev_err(&wifi->control->pdev->dev,
+				"Wi-Fi disconnect completion timed out\n");
+	} else if (ret != -EIO && ret != -ETIMEDOUT) {
+		wifi->disconnect_pending = false;
+	}
+	dev_dbg(&wifi->control->pdev->dev,
+		"Wi-Fi disconnect: rc=%d status=%u reply_cmd=%#x pending=%d\n",
+		ret, reply_status, wifi->reply_command, wifi->disconnect_pending);
+	/*
+	 * Clear disconnect_pending before releasing the lock: nothing drains
+	 * the control ring while disconnected, so leaving it set after a
+	 * timeout or fault would wedge scan, connect, and suspend until rebind.
+	 */
+	wifi->disconnect_pending = false;
 	connected = wifi->connected;
 	wifi->connected = false;
 	wifi->station_signal_valid = false;
@@ -3741,7 +3821,8 @@ static int net_set_mac_address(struct net_device *netdev, void *data)
 		ret = -ENETDOWN;
 		goto out;
 	}
-	if (wifi->connecting || wifi->connected || wifi->scan_request) {
+	if (wifi->connecting || wifi->connected || wifi->scan_request ||
+	    wifi->disconnect_pending) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -3793,7 +3874,8 @@ static ssize_t fwlog_start_write(struct file *file, const char __user *input,
 		return ret ?: -EINVAL;
 	mutex_lock(&wifi->lock);
 	mutex_lock(&wifi->fwlog_lock);
-	if (!wifi->configured || wifi->connecting || wifi->connected || wifi->scan_request) {
+	if (!wifi->configured || wifi->connecting || wifi->connected ||
+	    wifi->scan_request || wifi->disconnect_pending) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -4421,7 +4503,8 @@ static ssize_t host_wakeup_write(struct file *file, const char __user *input,
 	if (ret || action != 1)
 		return ret ?: -EINVAL;
 	mutex_lock(&wifi->lock);
-	if (!wifi->configured || wifi->connecting || wifi->scan_request || wifi->connected) {
+	if (!wifi->configured || wifi->connecting || wifi->scan_request ||
+	    wifi->connected || wifi->disconnect_pending) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -5021,7 +5104,8 @@ int centauri_wifi_suspend(struct centauri *c)
 	mutex_lock(&wifi->lock);
 	/* Associated only when cfg80211 armed WoWLAN for this sleep (wifi_suspend()). */
 	if (wifi->transport_paused || (wifi->connected && !wifi->wowlan_armed) ||
-	    wifi->connecting || wifi->scan_request || READ_ONCE(wifi->stopping)) {
+	    wifi->connecting || wifi->scan_request || wifi->disconnect_pending ||
+	    READ_ONCE(wifi->stopping)) {
 		wifi->wowlan_armed = false;
 		mutex_unlock(&wifi->lock);
 		return -EBUSY;

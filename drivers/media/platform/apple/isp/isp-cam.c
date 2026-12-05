@@ -70,7 +70,8 @@ static const struct isp_setfile isp_setfiles[] = {
 	[ISP_IMX514_2820_04] = {0x514, "imx514", 0x28200405, "apple/isp_2820_04XX.dat", 0xa198},
 	[ISP_IMX558_1921_01] = {0x558, "imx558", 0x19210106, "apple/isp_1921_01XX.dat", 0xad40,
 				0, ISP_TEMPORAL_FILTER_OFF},
-	[ISP_IMX558_1922_02] = {0x558, "imx558", 0x19220201, "apple/isp_1922_02XX.dat", 0xad40},
+	[ISP_IMX558_1922_02] = {0x558, "imx558", 0x19220201, "apple/isp_1922_02XX.dat", 0xad40,
+				0, ISP_TEMPORAL_FILTER_OFF},
 	[ISP_IMX558_1925_03] = {0x558, "imx558", 0x19250306, "apple/isp_1925_03XX.dat", 0xcbc0,
 				0xcba6, ISP_TEMPORAL_FILTER_OFF},
 	[ISP_IMX603_7920_01] = {0x603, "imx603", 0x79200109, "apple/isp_7920_01XX.dat", 0xad2c},
@@ -97,20 +98,36 @@ static const struct isp_setfile isp_setfiles[] = {
 	[ISP_IMX913_7523_01] = {0x913, "imx913", 0x75230107, "apple/isp_7523_01XX.dat", 0x247f8},
 	[ISP_IMX958_2224_01] = {0x958, "imx958-uw", 0x22240106, "apple/isp_2224_01XX.dat", 0x6ff4,
 				0, ISP_TEMPORAL_FILTER_BAND0, -156},
+	[ISP_IMX958_2226_01] = {0x958, "imx958-uw", 0x22260101, "apple/isp_2226_01XX.dat", 0x7024,
+				0, ISP_TEMPORAL_FILTER_BAND0, -156},
 	[ISP_VD56G0_6221_01] = {0xd56, "vd56g0", 0x62210102, "apple/isp_6221_01XX.dat", 0x1b80},
 	[ISP_VD56G0_6222_01] = {0xd56, "vd56g0", 0x62220102, "apple/isp_6222_01XX.dat", 0x1b80},
 };
 // clang-format on
 
+/*
+ * Base setfile to try when a platform-specific variant is absent from an
+ * older firmware extraction on disk.
+ */
+static enum isp_sensor_id isp_setfile_fallback(enum isp_sensor_id id)
+{
+	switch (id) {
+	case ISP_IMX558_1922_02:
+		return ISP_IMX558_1921_01;
+	case ISP_IMX958_2226_01:
+		return ISP_IMX958_2224_01;
+	default:
+		return id;
+	}
+}
+
 static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
+	u32 platform = isp->platform_id;
 	enum isp_sensor_id id;
 	int err = 0;
 
-	/* TODO need more datapoints to figure out the sub-versions
-	 * Defaulting to 1st release for now, the calib files aren't too different.
-	 */
 	switch (fmt->version) {
 	case 0x248:
 		id = ISP_IMX248_1820_01;
@@ -149,6 +166,9 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		/* The H17 firmware only parses header version 0x21 setfiles. */
 		if (isp->hw->fw_abi == ISP_FW_ABI_H17)
 			id = ISP_IMX558_1925_03;
+		/* M2 Air: measured better on 1922_02XX. */
+		else if (platform == 0x0e)
+			id = ISP_IMX558_1922_02;
 		else
 			id = ISP_IMX558_1921_01;
 		break;
@@ -186,8 +206,11 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		id = ISP_IMX913_7523_01;
 		break;
 	case 0x958:
-		/* Section 0x50f of 2224 names sensor 0x958; 2924's names 0x614. */
-		id = ISP_IMX958_2224_01;
+		/* M5 Pro: measured better on 2226_01XX. */
+		if (platform == 0xba)
+			id = ISP_IMX958_2226_01;
+		else
+			id = ISP_IMX958_2224_01;
 		break;
 	case 0xd56:
 		id = ISP_VD56G0_6221_01;
@@ -457,6 +480,42 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	return 0;
 }
 
+static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
+{
+	struct isp_permodule_lsc *lsc = &isp->lsc;
+	u8 num_x, num_y, bit_depth;
+	u16 data_size;
+	int err;
+
+	lsc->valid = false;
+	devm_kfree(isp->dev, lsc->data);
+	lsc->data = NULL;
+
+	err = isp_cmd_ch_sensor_lsc_info_get(isp, ch, &num_x, &num_y,
+					     &data_size, &bit_depth);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: no per-module LSC info (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	lsc->num_x = num_x;
+	lsc->num_y = num_y;
+	lsc->data_size = data_size;
+	lsc->bit_depth = bit_depth;
+
+	err = isp_cmd_ch_sensor_lsc_grid_get(isp, ch, lsc);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: per-module LSC grid unavailable (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	dev_info(isp->dev, "ch %u: per-module LSC %ux%u (%u-bit)\n",
+		 ch, lsc->num_x, lsc->num_y, lsc->bit_depth);
+	return 0;
+}
+
 static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
@@ -494,8 +553,9 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 	err = isp_ch_get_sensor_id(isp, ch);
 	if (err ||
 	    (fmt->id != ISP_IMX248_1820_01 && fmt->id != ISP_IMX558_1921_01 &&
-	     fmt->id != ISP_IMX558_1925_03 && fmt->id != ISP_IMX364_8720_01 &&
-	     fmt->id != ISP_IMX958_2224_01)) {
+	     fmt->id != ISP_IMX558_1922_02 && fmt->id != ISP_IMX558_1925_03 &&
+	     fmt->id != ISP_IMX364_8720_01 && fmt->id != ISP_IMX958_2224_01 &&
+	     fmt->id != ISP_IMX958_2226_01)) {
 		dev_err(isp->dev,
 			"ch %d: unsupported sensor. Please file a bug report with hardware info & dmesg trace.\n",
 			ch);
@@ -513,6 +573,8 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 		err = isp_ch_cache_sensor_configs(isp, ch, args->num_presets);
 	if (!err)
 		err = isp_add_call_sizes(isp);
+	if (!err)
+		err = isp_ch_cache_permodule_lsc(isp, ch);
 
 exit:
 	kfree(args);
@@ -809,7 +871,8 @@ bad:
 static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
-	const struct isp_setfile *setfile = &isp_setfiles[fmt->id];
+	enum isp_sensor_id id = fmt->id;
+	const struct isp_setfile *setfile = &isp_setfiles[id];
 	size_t len = setfile->file_size ?: setfile->size;
 	const struct firmware *fw;
 	u32 magic;
@@ -817,10 +880,17 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 
 	KUNIT_STATIC_STUB_REDIRECT(isp_ch_load_setfile, isp, ch);
 
-	if (WARN_ON_ONCE(setfile->size > isp->data_surf->size))
-		return -ENOSPC;
-
 	err = firmware_request_nowarn(&fw, setfile->path, isp->dev);
+	if (err == -ENOENT && isp_setfile_fallback(id) != id) {
+		enum isp_sensor_id fb = isp_setfile_fallback(id);
+
+		dev_warn_once(isp->dev,
+			      "setfile '%s' missing, falling back to '%s'\n",
+			      setfile->path, isp_setfiles[fb].path);
+		setfile = &isp_setfiles[fb];
+		len = setfile->file_size ?: setfile->size;
+		err = firmware_request_nowarn(&fw, setfile->path, isp->dev);
+	}
 	if (err) {
 		if (err == -ENOENT)
 			dev_warn_once(isp->dev,
@@ -830,6 +900,11 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 			dev_err(isp->dev, "failed to read setfile '%s': %d\n",
 				setfile->path, err);
 		return err;
+	}
+
+	if (WARN_ON_ONCE(setfile->size > isp->data_surf->size)) {
+		release_firmware(fw);
+		return -ENOSPC;
 	}
 
 	if (fw->size < len) {
@@ -850,6 +925,7 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	memcpy(isp->data_surf->virt, fw->data, len);
 	memset(isp->data_surf->virt + len, 0, setfile->size - len);
 	release_firmware(fw);
+
 	/* Seen on T6040 only; T8140 runs its setfiles as they are. */
 	if (isp->hw->gen == ISP_GEN_T6040 || isp->hw->setfile_stride_fixup)
 		isp_setfile_fixup_h17(isp->data_surf->virt, len);

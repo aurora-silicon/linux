@@ -158,8 +158,9 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
 	host->v27_methods = methods;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
+	/* T6040 (M4 Pro) has the same display-power block: capable too. */
 	host->t6041_power.t6040 = true;
-	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
 	host->t6041_power.t6040 = false;
 	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_cycles(host));
 
