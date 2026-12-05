@@ -60,6 +60,7 @@
 #include "iomfb_m4.h"
 
 #include "dcp-m4-profile.h"
+#include "dcp-m4-ioreport.h"
 #include "dcp-m4-protocol.h"
 #include "dcp-m4-transaction.h"
 #include "dcp-m4-timing.h"
@@ -7227,7 +7228,66 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_m4_status);
 
+static int iomfb_m4_ioreport_show(struct seq_file *m, void *unused)
+{
+	struct apple_dcp *owner = m->private;
+	struct iomfb_m4 *dcp = owner->v26_6;
+	struct dcp_m4_ioreport_sample sample;
+	void *buf;
+	size_t size, len = 0;
+	unsigned int i;
+	int ret;
+
+	if (!dcp || !dcp->rtkit)
+		return -ENODEV;
+
+	mutex_lock(&dcp->lock);
+	if (dcp->gated || dcp->display_off || dcp->powered_off ||
+	    READ_ONCE(dcp->error)) {
+		mutex_unlock(&dcp->lock);
+		return -EAGAIN;
+	}
+
+	size = apple_rtkit_ioreport_size(dcp->rtkit);
+	if (size < DCP_M4_IOREPORT_HDR_SIZE || size > SZ_1M) {
+		mutex_unlock(&dcp->lock);
+		return -ENODEV;
+	}
+
+	buf = kvmalloc(size, GFP_KERNEL);
+	if (!buf) {
+		mutex_unlock(&dcp->lock);
+		return -ENOMEM;
+	}
+
+	ret = apple_rtkit_ioreport_snapshot(dcp->rtkit, buf, size, &len);
+	mutex_unlock(&dcp->lock);
+
+	if (!ret)
+		ret = dcp_m4_ioreport_parse(buf, len, &sample);
+	kvfree(buf);
+	if (ret)
+		return ret;
+
+	seq_printf(m, "timestamp=%llu\n", sample.timestamp);
+	seq_printf(m, "channels=%u\n", sample.channels);
+	seq_printf(m, "frame_count=%llu\n", sample.frame_count);
+	seq_printf(m, "bl_frame_count=%llu\n", sample.bl_frame_count);
+	seq_printf(m, "duration_exp=%llu\n", sample.duration_exp);
+	seq_puts(m, "scanout_subframes=");
+	for (i = 0; i < sample.scanout_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.scanout_subframes[i]);
+	seq_putc(m, '\n');
+	seq_puts(m, "swap_subframes=");
+	for (i = 0; i < sample.swap_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.swap_subframes[i]);
+	seq_putc(m, '\n');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(iomfb_m4_ioreport);
+
 void iomfb_m4_debugfs_init(struct apple_dcp *owner, struct dentry *root)
 {
 	debugfs_create_file("iomfb_m4", 0400, root, owner, &iomfb_m4_status_fops);
+	debugfs_create_file("dcp_ioreport", 0444, root, owner, &iomfb_m4_ioreport_fops);
 }
