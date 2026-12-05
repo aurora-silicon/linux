@@ -64,11 +64,6 @@ impl RayQueryStage {
             Ok(None)
         }
     }
-
-    #[cfg(CONFIG_KUNIT = "y")]
-    pub(crate) fn parse_pair(bytes: &[u8]) -> Result<[Self; 2]> {
-        Ok(Self::parse_pair_opt(bytes)?.unwrap_or(Self::NONE_PAIR))
-    }
 }
 
 /// Minimum render pool in 1 MiB blocks for a GPU's cluster and active-core shape.
