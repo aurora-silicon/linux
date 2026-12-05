@@ -478,10 +478,18 @@ void dcp_backlight_s2r_restore(struct apple_dcp *dcp)
 	dcp_backlight_kick(dcp);
 }
 
+static void dcp_panel_led_update(struct apple_dcp *dcp, bool lit);
+
 /*
  * After a firmware-27 panel restarts in place from hibernation: clear any
  * in-flight state that belonged to the old session and, when the CRTC is
  * active, mark the user's current level dirty so the recommit swap carries it.
+ *
+ * The image holds the state of the freeze, which blanked the panel (DPMS off).
+ * The DRM resume enabled the CRTC again while the firmware was still down, so
+ * dcp_poweron() returned early, and the recommit keeps the CRTC active, so it
+ * never runs: an active CRTC is lit here, or the panel stays at level 0 (J815,
+ * first real resume from disk, 2026-12-05).
  */
 void dcp_backlight_hib_prepare(struct apple_dcp *dcp, bool active)
 {
@@ -494,11 +502,14 @@ void dcp_backlight_hib_prepare(struct apple_dcp *dcp, bool active)
 	dcp->backlight.state.in_flight = false;
 	dcp->backlight.state.retries = 0;
 	if (active && bd) {
+		dcp->backlight.state.dpms_off = false;
 		dcp_bl_request(&dcp->backlight.state, bd->props.brightness,
 			       false, false);
-		dcp->backlight.state.dirty = true;
+		dcp_bl_jump(&dcp->backlight.state);
 	}
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	if (active && bd)
+		dcp_panel_led_update(dcp, true);
 }
 
 /*
