@@ -657,13 +657,14 @@ static bool t8132_ext_eld_publish(struct t8132_ext_out *out,
 }
 
 static bool t8132_ext_hotplug_note_locked(struct t8132_ext_out *out,
-					  bool relinking)
+					  bool relinking, bool sink_lost)
 {
 	if (relinking) {
 		out->hotplug_held = true;
 		return false;
 	}
-	t8132_ext_eld_invalidate_locked(out);
+	if (sink_lost)
+		t8132_ext_eld_invalidate_locked(out);
 	return true;
 }
 
@@ -898,6 +899,7 @@ void t8132_ext_drm_hotplug(struct device *dcpext)
 	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
 		struct t8132_ext_out *out = t8132_ext_live[i];
 		struct apple_dcp *owner;
+		bool relinking, sink_lost;
 
 		if (!out || &out->pdev->dev != dcpext || out->dying)
 			continue;
@@ -905,10 +907,15 @@ void t8132_ext_drm_hotplug(struct device *dcpext)
 		 * Released for a deep sleep and connected again after it: the
 		 * connector stays as it was meanwhile, and its hotplug waits for
 		 * the end of the hold (t8132_ext_hold_end()).
+		 *
+		 * Only invalidate cached ELD and mark it lost when the sink or
+		 * route is actually gone (not on an EDID retry or service-driven
+		 * refresh while the same sink stays connected).
 		 */
 		owner = t8132_ext_owner(out);
-		if (t8132_ext_hotplug_note_locked(out,
-						  owner && iomfb_m4_ext_relinking(owner)))
+		relinking = owner && iomfb_m4_ext_relinking(owner);
+		sink_lost = !relinking && (!owner || iomfb_m4_ext_detect(owner) <= 0);
+		if (t8132_ext_hotplug_note_locked(out, relinking, sink_lost))
 			schedule_work(&out->hotplug_work);
 	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
@@ -984,11 +991,16 @@ static int t8132_ext_sleep_prepare(struct t8132_ext_out *out)
  */
 static void t8132_ext_hold_end(struct t8132_ext_out *out, bool hotplug)
 {
+	struct apple_dcp *owner = t8132_ext_owner(out);
+	bool sink_lost = !owner || iomfb_m4_ext_detect(owner) <= 0;
 	unsigned long flags;
 
 	spin_lock_irqsave(&t8132_ext_lock, flags);
 	if ((hotplug || out->hotplug_held) && !out->dying) {
-		t8132_ext_eld_invalidate_locked(out);
+		if (sink_lost)
+			t8132_ext_eld_invalidate_locked(out);
+		else
+			out->eld_gen++;
 		schedule_work(&out->hotplug_work);
 	}
 	out->hotplug_held = false;
@@ -1467,7 +1479,7 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 
 		/* Deep-sleep relinking hotplug holds notification and preserves Monitor A ELD. */
 		spin_lock_irqsave(&t8132_ext_lock, flags);
-		scheduled = t8132_ext_hotplug_note_locked(out, true);
+		scheduled = t8132_ext_hotplug_note_locked(out, true, false);
 		spin_unlock_irqrestore(&t8132_ext_lock, flags);
 		KUNIT_EXPECT_FALSE(test, scheduled);
 		KUNIT_EXPECT_TRUE(test, out->hotplug_held);
@@ -1479,7 +1491,24 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
 				   "MPG 325CQRXF", 12);
 
-		/* Ordinary EDID retry (empty publish without sink loss) retains ALSA Monitor A. */
+		/*
+		 * Ordinary EDID retry / connected hotplug refresh schedules
+		 * reprobe without setting eld_lost, so ALSA retains Monitor A
+		 * both when audio is notified immediately and across an empty
+		 * EDID publish before the next read succeeds.
+		 */
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hotplug_note_locked(out, false, false);
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+		KUNIT_EXPECT_FALSE(test,
+				   dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
 		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, empty));
 		memset(eld, 0x5a, sizeof(eld));
 		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
@@ -1492,7 +1521,7 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 		/* Confirmed sink loss reports -ENOLINK and clears Monitor A from ALSA ELD. */
 		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
 		spin_lock_irqsave(&t8132_ext_lock, flags);
-		scheduled = t8132_ext_hotplug_note_locked(out, false);
+		scheduled = t8132_ext_hotplug_note_locked(out, false, true);
 		gen_b = out->eld_gen;
 		spin_unlock_irqrestore(&t8132_ext_lock, flags);
 		KUNIT_EXPECT_TRUE(test, scheduled);
