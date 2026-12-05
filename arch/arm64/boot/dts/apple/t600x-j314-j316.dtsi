@@ -57,13 +57,6 @@
 		usb4_2_pcie = &apciec2;
 		usb4-3-pcie = &apciec3;
 		wifi0 = &wifi0;
-
-		usb4_0_rc = &usb4_0_acio;
-		usb4_0_nhi = &usb4_0_nhi;
-		usb4_1_rc = &usb4_1_acio;
-		usb4_1_nhi = &usb4_1_nhi;
-		usb4_2_rc = &usb4_2_acio;
-		usb4_2_nhi = &usb4_2_nhi;
 	};
 
 	chosen {
@@ -1014,6 +1007,7 @@
 #include "hwmon-laptop.dtsi"
 #include "hwmon-fan-dual.dtsi"
 
+#ifndef NO_T600X_HWMON
 /*
  * GPU temperatures. The SMC publishes them only while the GPU is powered:
  * with the GPU off, Tg04/Tg0C read 0 C and Tg05/Tg0D read 9.2 C (they
@@ -1634,6 +1628,7 @@
 		};
 	};
 };
+#endif
 
 #include "isp-imx558.dtsi"
 
