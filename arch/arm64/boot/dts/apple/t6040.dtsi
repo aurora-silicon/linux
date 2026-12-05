@@ -171,7 +171,7 @@
 			opp-level = <11>;
 			opp-microwatt = <4129900>;
 		};
-		opp12 {
+		t6040_p1_opp_3756: opp12 {
 			opp-hz = /bits/ 64 <3756000000>;
 			opp-level = <12>;
 			opp-microwatt = <4666300>;
@@ -741,9 +741,12 @@
 	apple,pmp = <&pmp>;
 };
 
-/* The ANE engine clock follows the second P cluster's frequency here */
+/*
+ * The ANE engine clock follows the second P cluster's frequency (cpu-map
+ * cluster2): MobileNetV1 engine time stops improving at 3.756 GHz.
+ */
 &clpc {
-	apple,ane-cluster-floor;
+	apple,ane-cpu-opp = <&t6040_p1_opp_3756>;
 };
 
 #include "t6040-pmgr.dtsi"
