@@ -235,7 +235,7 @@
 };
 
 &smc_gpio {
-	apple,output-templates = <19 0x00800000>;
+	apple,output-templates = <0xe 0x00800000>, <19 0x00800000>;
 };
 
 &ps_spi2 {
