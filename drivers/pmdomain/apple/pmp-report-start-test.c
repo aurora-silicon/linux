@@ -656,36 +656,41 @@ static void pmp_report_mark_crashed_test(struct kunit *test)
 		.status = 0x08,
 		.actual = 0x18,
 	};
-	struct device rep_dev = {};
-	struct device pmp_dev = {};
-	struct device_node rep_node = {};
-	struct apple_pmp_report rep = {};
+	struct {
+		struct device rep_dev;
+		struct device pmp_dev;
+		struct device_node rep_node;
+		struct apple_pmp_report rep;
+		u64 regs[4];
+	} *ctx;
 	LIST_HEAD(reports);
-	u64 regs[4] = {};
 
-	rep_dev.of_node = &rep_node;
-	rep.dev = &rep_dev;
-	rep.offsets = &offs;
-	rep.base = (__force void __iomem *)regs;
-	spin_lock_init(&rep.lock);
-	regs[offs.status / sizeof(u64)] = PMP_REPORT_READY;
-	list_add_tail_rcu(&rep.list, &reports);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
 
-	KUNIT_EXPECT_TRUE(test, apple_pmp_report_running(&rep));
-	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+	ctx->rep_dev.of_node = &ctx->rep_node;
+	ctx->rep.dev = &ctx->rep_dev;
+	ctx->rep.offsets = &offs;
+	ctx->rep.base = (__force void __iomem *)ctx->regs;
+	spin_lock_init(&ctx->rep.lock);
+	ctx->regs[offs.status / sizeof(u64)] = PMP_REPORT_READY;
+	list_add_tail_rcu(&ctx->rep.list, &reports);
+
+	KUNIT_EXPECT_TRUE(test, apple_pmp_report_running(&ctx->rep));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&ctx->rep, 9), -EIO);
 
 	/* Mark the isolated report crashed while SRAM status still reads ready. */
-	apple_pmp_report_mark_crashed_list(&reports, &pmp_dev);
-	KUNIT_EXPECT_FALSE(test, apple_pmp_report_running(&rep));
-	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&rep, 9), -EIO);
+	apple_pmp_report_mark_crashed_list(&reports, &ctx->pmp_dev);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_report_running(&ctx->rep));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&ctx->rep, 9), -EIO);
 
 	/* Votes update shadow/request and return 0 without waiting for ack. */
-	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&rep, 9, true, false), 0);
-	KUNIT_EXPECT_EQ(test, rep.shadow, BIT_ULL(9));
-	KUNIT_EXPECT_EQ(test, regs[0], BIT_ULL(9));
-	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&rep, 9, false, false), 0);
-	KUNIT_EXPECT_EQ(test, rep.shadow, 0ULL);
-	KUNIT_EXPECT_EQ(test, regs[0], 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&ctx->rep, 9, true, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->rep.shadow, BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, ctx->regs[0], BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&ctx->rep, 9, false, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->rep.shadow, 0ULL);
+	KUNIT_EXPECT_EQ(test, ctx->regs[0], 0ULL);
 }
 
 static struct kunit_case pmp_fast_die_cases[] = {

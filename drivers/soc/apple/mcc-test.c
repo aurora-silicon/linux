@@ -92,8 +92,11 @@ static struct apple_mcc_test *apple_mcc_test_alloc(struct kunit *test)
 	mcc->nr_planes = 3;
 	ctx->reject_plane = MCC_MAX_PLANES;
 	for (i = 0; i < mcc->nr_planes; i++) {
-		mcc->planes[i] = (__force void __iomem *)kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
-		KUNIT_ASSERT_NOT_NULL(test, mcc->planes[i]);
+		void *plane;
+
+		plane = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, plane);
+		mcc->planes[i] = (__force void __iomem *)plane;
 		writel(1, mcc->planes[i] + MCC_ALLOC_DISABLE);
 		writel(1, mcc->planes[i] + MCC_CACHE_WAYS);
 		writel(FIELD_PREP(MCC_CACHE_WAYS_POWERED, 1), mcc->planes[i] + MCC_CACHE_POWER);
