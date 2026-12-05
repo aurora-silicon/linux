@@ -104,6 +104,8 @@ struct t8132_ext_out {
 	bool frame_lost;
 	/* Cached copy of connector.eld for DCP audio lookup (t8132_ext_lock) */
 	u8 eld[MAX_ELD_BYTES];
+	unsigned int eld_gen;
+	bool eld_valid;
 	/* The last framebuffers copied instead of scanned out, and why */
 	struct drm_framebuffer *refused_fb[8];
 	const char *refused_why[8];
@@ -624,14 +626,65 @@ static const struct drm_crtc_funcs t8132_ext_crtc_funcs = {
 	.atomic_destroy_state = t8132_ext_crtc_destroy_state,
 };
 
+static bool t8132_ext_eld_invalidate_locked(struct t8132_ext_out *out)
+{
+	bool had = out->eld_valid || memchr_inv(out->eld, 0, sizeof(out->eld));
+
+	out->eld_gen++;
+	out->eld_valid = false;
+	memset(out->eld, 0, sizeof(out->eld));
+	return had;
+}
+
+static bool t8132_ext_eld_publish(struct t8132_ext_out *out,
+				  unsigned int start_gen,
+				  const u8 eld[MAX_ELD_BYTES])
+{
+	unsigned long flags;
+	bool published = false;
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	if (out->eld_gen == start_gen) {
+		memcpy(out->eld, eld, sizeof(out->eld));
+		out->eld_valid = true;
+		published = true;
+	}
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	return published;
+}
+
+static bool t8132_ext_hotplug_note_locked(struct t8132_ext_out *out,
+					  bool relinking)
+{
+	if (relinking) {
+		out->hotplug_held = true;
+		return false;
+	}
+	t8132_ext_eld_invalidate_locked(out);
+	return true;
+}
+
 static enum drm_connector_status t8132_ext_detect(struct drm_connector *connector,
 						  bool force)
 {
 	struct t8132_ext_out *out = container_of(connector, struct t8132_ext_out, connector);
 	struct apple_dcp *owner = t8132_ext_owner(out);
 
-	return owner && iomfb_m4_ext_detect(owner) > 0 ? connector_status_connected :
-							  connector_status_disconnected;
+	if (owner && iomfb_m4_ext_detect(owner) > 0)
+		return connector_status_connected;
+
+	drm_edid_connector_update(connector, NULL);
+	{
+		unsigned long flags;
+		bool had;
+
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		had = t8132_ext_eld_invalidate_locked(out);
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		if (owner && had)
+			av_audio_sink_changed(owner);
+	}
+	return connector_status_disconnected;
 }
 
 /*
@@ -644,10 +697,17 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 	struct t8132_ext_out *out = container_of(connector, struct t8132_ext_out, connector);
 	struct apple_dcp *owner = t8132_ext_owner(out);
 	const struct drm_edid *edid;
+	unsigned long flags;
+	unsigned int start_gen;
+	u8 eld[MAX_ELD_BYTES];
 	int count;
 
 	if (!owner)
 		return 0;
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	start_gen = out->eld_gen;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+
 	count = iomfb_m4_ext_get_modes(owner, connector);
 	edid = iomfb_m4_ext_edid(owner);
 	if (IS_ERR(edid)) {
@@ -657,16 +717,10 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 	}
 	drm_edid_connector_update(connector, edid);
 	drm_edid_free(edid);
-	{
-		u8 eld[MAX_ELD_BYTES];
-		unsigned long flags;
 
-		scoped_guard(mutex, &connector->eld_mutex)
-			memcpy(eld, connector->eld, sizeof(eld));
-		spin_lock_irqsave(&t8132_ext_lock, flags);
-		memcpy(out->eld, eld, sizeof(out->eld));
-		spin_unlock_irqrestore(&t8132_ext_lock, flags);
-	}
+	scoped_guard(mutex, &connector->eld_mutex)
+		memcpy(eld, connector->eld, sizeof(eld));
+	t8132_ext_eld_publish(out, start_gen, eld);
 	av_audio_sink_changed(owner);
 	return count;
 }
@@ -674,8 +728,11 @@ static int t8132_ext_get_modes(struct drm_connector *connector)
 static void t8132_ext_hotplug_work(struct work_struct *work)
 {
 	struct t8132_ext_out *out = container_of(work, struct t8132_ext_out, hotplug_work);
+	struct apple_dcp *owner = t8132_ext_owner(out);
 
 	drm_kms_helper_connector_hotplug_event(&out->connector);
+	if (owner)
+		av_audio_sink_changed(owner);
 }
 
 /* Registered: hotplug reports from the DCP are passed on from now. */
@@ -709,12 +766,15 @@ int t8132_ext_drm_sink_eld(struct device *dcpext, u8 *eld, size_t size)
 	int ret = -ENODEV;
 
 	memset(eld, 0, size);
+	if (!dcpext)
+		return -ENODEV;
 	spin_lock_irqsave(&t8132_ext_lock, flags);
 	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
 		struct t8132_ext_out *out = t8132_ext_live[i];
 
 		if (out && !out->dying && &out->pdev->dev == dcpext) {
-			memcpy(eld, out->eld, min(size, sizeof(out->eld)));
+			if (out->eld_valid)
+				memcpy(eld, out->eld, min(size, sizeof(out->eld)));
 			ret = 0;
 			break;
 		}
@@ -839,11 +899,9 @@ void t8132_ext_drm_hotplug(struct device *dcpext)
 		 * the end of the hold (t8132_ext_hold_end()).
 		 */
 		owner = t8132_ext_owner(out);
-		if (owner && iomfb_m4_ext_relinking(owner)) {
-			out->hotplug_held = true;
-			continue;
-		}
-		schedule_work(&out->hotplug_work);
+		if (t8132_ext_hotplug_note_locked(out,
+						  owner && iomfb_m4_ext_relinking(owner)))
+			schedule_work(&out->hotplug_work);
 	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 }
@@ -921,8 +979,10 @@ static void t8132_ext_hold_end(struct t8132_ext_out *out, bool hotplug)
 	unsigned long flags;
 
 	spin_lock_irqsave(&t8132_ext_lock, flags);
-	if ((hotplug || out->hotplug_held) && !out->dying)
+	if ((hotplug || out->hotplug_held) && !out->dying) {
+		t8132_ext_eld_invalidate_locked(out);
 		schedule_work(&out->hotplug_work);
+	}
 	out->hotplug_held = false;
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 }
@@ -1280,14 +1340,44 @@ int t8132_ext_drm_init(struct drm_device *drm)
 #include "audio.h"
 #include "dcp-internal.h"
 
+struct t8132_ext_eld_test_slot {
+	struct t8132_ext_out *out;
+	int slot;
+};
+
+static void t8132_ext_eld_test_unreg(void *data)
+{
+	struct t8132_ext_eld_test_slot *reg = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	if (reg->slot >= 0 && reg->slot < T8132_EXT_MAX &&
+	    t8132_ext_live[reg->slot] == reg->out)
+		t8132_ext_live[reg->slot] = NULL;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+}
+
+static void t8132_ext_eld_fill(u8 eld[MAX_ELD_BYTES], const char *name)
+{
+	size_t len = strlen(name);
+
+	memset(eld, 0, MAX_ELD_BYTES);
+	eld[DRM_ELD_VER] = DRM_ELD_VER_CEA861D;
+	eld[DRM_ELD_CEA_EDID_VER_MNL] = DRM_ELD_CEA_EDID_VER_CEA861BCD | len;
+	memcpy(eld + DRM_ELD_MONITOR_NAME_STRING, name, len);
+}
+
 static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 {
+	struct t8132_ext_eld_test_slot *reg;
 	struct platform_device *pdev;
 	struct apple_dcp *dcp;
 	struct t8132_ext_out *out;
-	unsigned long flags;
+	u8 mon_a[MAX_ELD_BYTES], mon_b[MAX_ELD_BYTES], empty[MAX_ELD_BYTES];
 	u8 eld[MAX_ELD_BYTES];
-	int slot = -1;
+	unsigned long flags;
+	unsigned int gen_a, gen_b;
+	bool scheduled;
 
 	pdev = kunit_platform_device_alloc(test, "t8132-ext-eld-test",
 					   PLATFORM_DEVID_AUTO);
@@ -1296,50 +1386,114 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 
 	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 	out = kunit_kzalloc(test, sizeof(*out), GFP_KERNEL);
+	reg = kunit_kzalloc(test, sizeof(*reg), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 	KUNIT_ASSERT_NOT_NULL(test, out);
+	KUNIT_ASSERT_NOT_NULL(test, reg);
 	platform_set_drvdata(pdev, dcp);
 	out->pdev = pdev;
-	out->eld[DRM_ELD_VER] = DRM_ELD_VER_CEA861D;
-	out->eld[DRM_ELD_CEA_EDID_VER_MNL] =
-		DRM_ELD_CEA_EDID_VER_CEA861BCD | 12;
-	memcpy(out->eld + DRM_ELD_MONITOR_NAME_STRING, "MPG 325CQRXF", 12);
+	reg->out = out;
+	reg->slot = -1;
 
-	/* Unregistered output: dcp_audio_sink_eld() fails closed. */
+	t8132_ext_eld_fill(mon_a, "MPG 325CQRXF");
+	t8132_ext_eld_fill(mon_b, "QG270 S3");
+	memset(empty, 0, sizeof(empty));
+
+	/* NULL device fails closed and zeroes caller buffer. */
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, t8132_ext_drm_sink_eld(NULL, eld, sizeof(eld)),
+			-ENODEV);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+	/* Unregistered output fails closed and zeroes caller buffer. */
+	memset(eld, 0x5a, sizeof(eld));
 	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
 			-ENODEV);
-	KUNIT_EXPECT_EQ(test, eld[DRM_ELD_VER], 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
 
 	spin_lock_irqsave(&t8132_ext_lock, flags);
 	for (unsigned int i = 0; i < T8132_EXT_MAX; i++) {
 		if (!t8132_ext_live[i]) {
 			t8132_ext_live[i] = out;
-			slot = i;
+			reg->slot = i;
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
-	KUNIT_ASSERT_GE(test, slot, 0);
-
-	/* Live adopted output with dcp->connector == NULL returns monitor ELD. */
-	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+	KUNIT_ASSERT_GE(test, reg->slot, 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, t8132_ext_eld_test_unreg, reg),
 			0);
-	KUNIT_EXPECT_EQ(test, eld[DRM_ELD_VER], DRM_ELD_VER_CEA861D);
-	KUNIT_EXPECT_MEMEQ(test, eld + DRM_ELD_MONITOR_NAME_STRING,
-			   "MPG 325CQRXF", 12);
+
+	/* Live output before EDID publish returns 0 with zeroed buffer. */
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+	/* Publish Monitor A ELD and verify full and short-buffer lookups. */
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	gen_a = out->eld_gen;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+
+	/* Short-buffer clamping copies only requested length and leaves tail untouched. */
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, 24), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, mon_a, 24);
+	KUNIT_EXPECT_EQ(test, eld[24], 0x5a);
+
+	/* Deep-sleep relinking hotplug holds notification and preserves Monitor A ELD. */
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	scheduled = t8132_ext_hotplug_note_locked(out, true);
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	KUNIT_EXPECT_FALSE(test, scheduled);
+	KUNIT_EXPECT_TRUE(test, out->hotplug_held);
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+
+	/* Real disconnect / swap hotplug invalidates Monitor A ELD immediately. */
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	scheduled = t8132_ext_hotplug_note_locked(out, false);
+	gen_b = out->eld_gen;
+	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	KUNIT_EXPECT_TRUE(test, scheduled);
+	KUNIT_EXPECT_NE(test, gen_b, gen_a);
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+	/* A racing stale Monitor A publish from before the swap is rejected. */
+	KUNIT_EXPECT_FALSE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+	/* Fresh Monitor B publish succeeds and replaces cached ELD. */
+	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, mon_b));
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, mon_b, sizeof(eld));
+
+	/* Live empty-ELD publish (monitor without EDID) returns 0 and zeroes buffer. */
+	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, empty));
+	memset(eld, 0x5a, sizeof(eld));
+	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
 
 	/* Dying output fails closed and zeroes caller buffer. */
+	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, mon_b));
 	spin_lock_irqsave(&t8132_ext_lock, flags);
 	out->dying = true;
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	memset(eld, 0x5a, sizeof(eld));
 	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
 			-ENODEV);
-	KUNIT_EXPECT_EQ(test, eld[DRM_ELD_VER], 0);
-
-	spin_lock_irqsave(&t8132_ext_lock, flags);
-	if (t8132_ext_live[slot] == out)
-		t8132_ext_live[slot] = NULL;
-	spin_unlock_irqrestore(&t8132_ext_lock, flags);
+	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
 }
 
 static struct kunit_case t8132_ext_eld_cases[] = {
