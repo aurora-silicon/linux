@@ -573,6 +573,8 @@ struct apple_isp {
 	 */
 	bool ane_untested;
 	bool ane_failed;
+	/* Face detection was enabled for this stream and starts with it. */
+	bool face_detection;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;

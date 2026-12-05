@@ -1453,6 +1453,59 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 }
 
+static int isp_test_fd_cmd_stub(struct apple_isp *isp, void *args, u32 insize,
+				u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	unsigned int *enables = test->priv;
+	struct cmd_ch_face_detection cmd;
+
+	KUNIT_ASSERT_EQ(test, insize, sizeof(cmd));
+	KUNIT_ASSERT_EQ(test, outsize, 0);
+	memcpy(&cmd, args, sizeof(cmd));
+	KUNIT_EXPECT_EQ(test, cmd.opcode,
+			(u64)CISP_CMD_CH_FACE_DETECTION_ENABLE << 32);
+	KUNIT_EXPECT_EQ(test, cmd.arg, 0);
+	(*enables)++;
+	return 0;
+}
+
+static void isp_test_face_detection_gate(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	unsigned int enables = 0;
+
+	test->priv = &enables;
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_fd_cmd_stub);
+
+	/* No ANE endpoint: the firmware has no networks to find faces with. */
+	isp->ane_set = false;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 0);
+
+	isp->ane_set = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_TRUE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+
+	/* A failed endpoint ends it until reload, as for MLVNR. */
+	isp->ane_failed = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	isp->ane_failed = false;
+
+	/* Older firmware is left as it was. */
+	isp->hw = &hw_legacy;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+}
+
 static void isp_test_setfile_platform_select(struct kunit *test)
 {
 	static const struct apple_isp_hw hw_legacy = {
@@ -1611,6 +1664,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_temporal_filter_band0),
 	KUNIT_CASE(isp_test_temporal_filter_off),
 	KUNIT_CASE(isp_test_mlvnr_config_switch),
+	KUNIT_CASE(isp_test_face_detection_gate),
 	KUNIT_CASE(isp_test_power_line_frequency),
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),
