@@ -546,8 +546,12 @@ static void macsmc_wktp_quarantined_test(struct kunit *test)
 static void macsmc_saved_late_notice_test(struct kunit *test)
 {
 	static const char t8132_compat[] = "apple,t8132-smc\0apple,t8103-smc";
+	static const char t8142_compat[] = "apple,t8142-smc\0apple,t8103-smc";
+	static const char t6041_compat[] = "apple,t6041-smc\0apple,t8103-smc";
+	static const char t6050_compat[] = "apple,t6050-smc";
 	static const char t8103_compat[] = "apple,t8103-smc\0apple,smc";
 	static const char t8112_compat[] = "apple,t8112-smc\0apple,smc";
+	static const char t8112_legacy_compat[] = "apple,t8112-smc\0apple,t8103-smc";
 	static const char t6020_compat[] = "apple,t6020-smc\0apple,t8103-smc";
 	struct property prop_late = {
 		.name = "apple,sleep-late-notice",
@@ -561,28 +565,56 @@ static void macsmc_saved_late_notice_test(struct kunit *test)
 		.properties = &prop_compat,
 	};
 
-	/* Fallback apple,t8103-smc alone must not select the saved transport. */
+	/*
+	 * Newer SoCs without apple,sleep-late-notice must stay on the standard
+	 * transport even when apple,t8103-smc is listed as a fallback.
+	 */
 	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
 
-	/* T8103/T8112/T6020 without the property do not select it either. */
+	prop_compat.value = (void *)t8142_compat;
+	prop_compat.length = sizeof(t8142_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t6041_compat;
+	prop_compat.length = sizeof(t6041_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t6050_compat;
+	prop_compat.length = sizeof(t6050_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	/*
+	 * Legacy gen-1 DTBs without apple,sleep-late-notice still select the
+	 * late-notice saved transport via their most-specific compatible.
+	 */
 	prop_compat.value = (void *)t8103_compat;
 	prop_compat.length = sizeof(t8103_compat);
-	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
 
 	prop_compat.value = (void *)t8112_compat;
 	prop_compat.length = sizeof(t8112_compat);
-	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
-
-	/* Any SMC node carrying apple,sleep-late-notice selects it. */
-	prop_compat.next = &prop_late;
 	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
 
-	prop_compat.value = (void *)t8103_compat;
-	prop_compat.length = sizeof(t8103_compat);
+	prop_compat.value = (void *)t8112_legacy_compat;
+	prop_compat.length = sizeof(t8112_legacy_compat);
 	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
 
 	prop_compat.value = (void *)t6020_compat;
 	prop_compat.length = sizeof(t6020_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	/* Paired DTBs carrying apple,sleep-late-notice select it explicitly. */
+	prop_compat.next = &prop_late;
+	prop_compat.value = (void *)t8142_compat;
+	prop_compat.length = sizeof(t8142_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8132_compat;
+	prop_compat.length = sizeof(t8132_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8103_compat;
+	prop_compat.length = sizeof(t8103_compat);
 	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
 
 	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(NULL));

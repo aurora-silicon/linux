@@ -25,6 +25,7 @@
 #include <linux/pm.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/string.h>
 #include <linux/suspend.h>
 #include <clocksource/arm_arch_timer.h>
 #include <asm/arch_timer.h>
@@ -741,7 +742,23 @@ static atomic64_t apple_smc_bind_gen;
 
 static bool apple_smc_saved_late_notice(const struct device_node *np)
 {
-	return of_property_read_bool(np, "apple,sleep-late-notice");
+	const char *compat;
+
+	if (of_property_read_bool(np, "apple,sleep-late-notice"))
+		return true;
+
+	/*
+	 * Legacy gen-1 DTBs (e.g. J413 fw27) omit apple,sleep-late-notice while
+	 * still deferring the SMC sleep notice via smc_gen1_keys. Match only the
+	 * most-specific compatible (index 0) so newer SoCs that list
+	 * "apple,t8103-smc" solely as a fallback stay on the standard transport.
+	 */
+	if (of_property_read_string_index(np, "compatible", 0, &compat))
+		return false;
+
+	return !strcmp(compat, "apple,t8103-smc") ||
+	       !strcmp(compat, "apple,t8112-smc") ||
+	       !strcmp(compat, "apple,t6020-smc");
 }
 
 static int apple_smc_probe(struct platform_device *pdev)
