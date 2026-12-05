@@ -2007,6 +2007,8 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 	}
 
 	while (1) {
+		if (READ_ONCE(dchid->stopping))
+			return 0;
 		producer = READ_ONCE(indices[0]);
 		consumer = READ_ONCE(indices[1]);
 		if (producer >= capacity || consumer != *read_ptr ||
@@ -2128,9 +2130,24 @@ static const struct apple_rtkit_ops dchid_scm_rtkit_ops = {
 	.recv_message = dchid_scm_recv_msg,
 };
 
+static void dchid_scm_stop(struct dockchannel_hid *dchid)
+{
+	if (!dchid->rtk)
+		return;
+
+	WRITE_ONCE(dchid->stopping, true);
+	if (apple_rtkit_is_running(dchid->rtk))
+		apple_rtkit_quiesce(dchid->rtk);
+	writel_relaxed(0, dchid->asc_base + APPLE_ASC_CPU_CONTROL);
+	/* Detaches mailbox RX and flushes RTKit's worker before consumers tear down. */
+	apple_rtkit_free(dchid->rtk);
+	dchid->rtk = NULL;
+}
+
 static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid *dchid)
 {
 	struct device *dev = dchid->dev;
+	struct apple_rtkit *rtk;
 	int ret;
 
 	init_completion(&dchid->scm_enabled);
@@ -2161,23 +2178,24 @@ static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid 
 	memset(dchid->scm_tx_ring, 0, DCHID_SCM_TX_RING_SIZE);
 	WRITE_ONCE(dchid->ring_registered, true);
 
-	dchid->rtk = devm_apple_rtkit_init(dev, dchid, NULL, 0, &dchid_scm_rtkit_ops);
-	if (IS_ERR(dchid->rtk))
-		return dev_err_probe(dev, PTR_ERR(dchid->rtk), "Failed to initialize RTKit\n");
+	rtk = apple_rtkit_init(dev, dchid, NULL, 0, &dchid_scm_rtkit_ops);
+	if (IS_ERR(rtk))
+		return dev_err_probe(dev, PTR_ERR(rtk), "Failed to initialize RTKit\n");
+	dchid->rtk = rtk;
 
 	writel_relaxed(APPLE_ASC_CPU_CONTROL_RUN,
 		       dchid->asc_base + APPLE_ASC_CPU_CONTROL);
 
 	ret = apple_rtkit_wake(dchid->rtk);
 	if (ret) {
-		writel_relaxed(0, dchid->asc_base + APPLE_ASC_CPU_CONTROL);
-		return dev_err_probe(dev, ret, "Failed to wake MTP coprocessor\n");
+		dev_err_probe(dev, ret, "Failed to wake MTP coprocessor\n");
+		goto err_stop;
 	}
 
 	ret = apple_rtkit_start_ep(dchid->rtk, DCHID_SCM_EP);
 	if (ret) {
 		dev_err_probe(dev, ret, "Failed to start SCMMailbox endpoint\n");
-		goto err_quiesce;
+		goto err_stop;
 	}
 
 	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
@@ -2185,30 +2203,30 @@ static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid 
 							       DCHID_SCM_OP_INIT_IOP2AP_IMM),
 				       NULL, false);
 	if (ret)
-		goto err_quiesce;
+		goto err_stop;
 	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
 				       dchid_scm_ring_init_msg(dchid->scm_opp_dma,
 							       DCHID_SCM_OP_INIT_IOP2AP_OPP),
 				       NULL, false);
 	if (ret)
-		goto err_quiesce;
+		goto err_stop;
 	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
 				       dchid_scm_ring_init_msg(dchid->scm_tx_dma,
 							       DCHID_SCM_OP_INIT_AP2IOP_TX),
 				       NULL, false);
 	if (ret)
-		goto err_quiesce;
+		goto err_stop;
 
 	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
 				       DCHID_SCM_OP_ENABLE, NULL, false);
 	if (ret)
-		goto err_quiesce;
+		goto err_stop;
 
 	if (!wait_for_completion_timeout(&dchid->scm_enabled,
 					 msecs_to_jiffies(START_TIMEOUT_MS))) {
 		ret = dev_err_probe(dev, -ETIMEDOUT,
 				    "Timed out waiting for SCMMailbox enable ACK\n");
-		goto err_quiesce;
+		goto err_stop;
 	}
 
 	/* Let MTP finish queuing its boot-time interface initializations. */
@@ -2217,15 +2235,13 @@ static int dchid_scm_start(struct platform_device *pdev, struct dockchannel_hid 
 	ret = apple_rtkit_send_message(dchid->rtk, DCHID_SCM_EP,
 				       DCHID_SCM_OP_START, NULL, false);
 	if (ret)
-		goto err_quiesce;
+		goto err_stop;
 
 	dev_info(dev, "SCMMailbox HID transport initialized\n");
 	return 0;
 
-err_quiesce:
-	if (apple_rtkit_is_running(dchid->rtk))
-		apple_rtkit_quiesce(dchid->rtk);
-	writel_relaxed(0, dchid->asc_base + APPLE_ASC_CPU_CONTROL);
+err_stop:
+	dchid_scm_stop(dchid);
 	return ret;
 }
 
@@ -2312,6 +2328,37 @@ static int dchid_bind_afe_smc(struct dockchannel_hid *dchid)
 	dev_info(dev, "AFE power sequence via SMC gp1c\n");
 	return 0;
 #endif
+}
+
+static void dchid_teardown(struct dockchannel_hid *dchid)
+{
+	int i;
+
+	/*
+	 * Stop the receive path first: no new packets, no new work, and any
+	 * in-flight receive callback finishes before consumer queues go away.
+	 */
+	WRITE_ONCE(dchid->stopping, true);
+	if (dchid->dc)
+		dockchannel_await(dchid->dc, NULL, NULL, 0);
+	dchid_scm_stop(dchid);
+
+	/* Packet work can still queue interface creation; drain it first. */
+	for (i = 0; i < MAX_INTERFACES; i++) {
+		if (dchid->ifaces[i])
+			destroy_workqueue(dchid->ifaces[i]->wq);
+	}
+	destroy_workqueue(dchid->new_iface_wq);
+
+	for (i = 0; i < MAX_INTERFACES; i++) {
+		struct dchid_iface *iface = dchid->ifaces[i];
+
+		if (!iface)
+			continue;
+		if (iface->hid)
+			hid_destroy_device(iface->hid);
+		of_node_put(iface->of_node);
+	}
 }
 
 static int dockchannel_hid_probe(struct platform_device *pdev)
@@ -2449,9 +2496,7 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 		platform_set_drvdata(pdev, dchid);
 		ret = dchid_scm_start(pdev, dchid);
 		if (ret) {
-			WRITE_ONCE(dchid->stopping, true);
-			destroy_workqueue(dchid->comm->wq);
-			destroy_workqueue(dchid->new_iface_wq);
+			dchid_teardown(dchid);
 			return ret;
 		}
 		return 0;
@@ -2535,38 +2580,8 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 static void dockchannel_hid_remove(struct platform_device *pdev)
 {
 	struct dockchannel_hid *dchid = platform_get_drvdata(pdev);
-	int i;
 
-	/*
-	 * Stop the receive path first: no new packets, no new work, and a
-	 * receive callback that is still running does not re-arm itself.
-	 */
-	WRITE_ONCE(dchid->stopping, true);
-	if (dchid->dc)
-		dockchannel_await(dchid->dc, NULL, NULL, 0);
-
-	/* Packet work can still queue interface creation; drain it first. */
-	for (i = 0; i < MAX_INTERFACES; i++) {
-		if (dchid->ifaces[i])
-			destroy_workqueue(dchid->ifaces[i]->wq);
-	}
-	destroy_workqueue(dchid->new_iface_wq);
-
-	for (i = 0; i < MAX_INTERFACES; i++) {
-		struct dchid_iface *iface = dchid->ifaces[i];
-
-		if (!iface)
-			continue;
-		if (iface->hid)
-			hid_destroy_device(iface->hid);
-		of_node_put(iface->of_node);
-	}
-
-	if (dchid->rtk) {
-		if (apple_rtkit_is_running(dchid->rtk))
-			apple_rtkit_quiesce(dchid->rtk);
-		writel_relaxed(0, dchid->asc_base + APPLE_ASC_CPU_CONTROL);
-	}
+	dchid_teardown(dchid);
 }
 
 /* The feature report each interface's node gives for a firmware-driven sleep, if any. */
