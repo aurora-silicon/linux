@@ -1919,12 +1919,7 @@ impl Pair {
         if index >= REPORTS {
             return None;
         }
-        let Some(front) = self
-            .active
-            .iter()
-            .find(|active| !active.stamps_owed)
-            .or_else(|| self.active.front())
-        else {
+        let Some(front) = self.timeout_front() else {
             return None;
         };
         let ordinal = front.ticket.ordinal;
@@ -2008,7 +2003,7 @@ impl Pair {
         stamps: [u32; 2],
         stamp_of: &dyn Fn(u8) -> Option<u32>,
     ) {
-        let Some(front) = self.active.front().filter(|front| front.ticket.ordinal == ordinal) else {
+        let Some(front) = self.timeout_front().filter(|front| front.ticket.ordinal == ordinal) else {
             pr_warn!(
                 "G17: render timeout slot {} ordinal {} {} ms later: no longer the front\n",
                 self.slot,
@@ -2035,16 +2030,24 @@ impl Pair {
         self.report_timeout_publication(front, stamp_of);
     }
 
-    /// The ordinal of the front group, for a timeout report's later sample.
-    /// Whether `packet`'s group heads the pair.
-    pub(crate) fn front_is(&self, packet: &Arc<Packet>) -> bool {
+    /// The group a timeout report describes: the oldest one not just owed its stamps (that one
+    /// already finished on the GPU), else the front.
+    fn timeout_front(&self) -> Option<&Active> {
         self.active
-            .front()
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .or_else(|| self.active.front())
+    }
+
+    /// Whether `packet`'s group is the one a timeout report describes ([`Self::timeout_front`]).
+    pub(crate) fn front_is(&self, packet: &Arc<Packet>) -> bool {
+        self.timeout_front()
             .is_some_and(|front| Arc::ptr_eq(&front.packet, packet))
     }
 
+    /// The ordinal of that group, for a timeout report's later sample.
     pub(crate) fn front_ordinal(&self) -> Option<u64> {
-        self.active.front().map(|front| front.ticket.ordinal)
+        self.timeout_front().map(|front| front.ticket.ordinal)
     }
 
     fn selected(&self, masks: Option<[u64; 2]>) -> bool {
