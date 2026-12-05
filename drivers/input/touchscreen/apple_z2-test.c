@@ -95,8 +95,10 @@ struct z2_test_ctx {
 #endif
 
 	/* Concurrency detector for concurrent read_packet / IRQ tests */
+	struct task_struct *race_peer;
 	bool race_enabled;
 	bool race_triggered;
+	bool race_stop;
 	bool awaiting_pkt_read;
 	struct completion race_go;
 	struct completion race_done;
@@ -1428,13 +1430,32 @@ static void z2_shutdown_after_failed_boot_balanced(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->reset_val, 1);
 }
 
+static void z2_test_stop_race_peer(void *data)
+{
+	struct z2_test_ctx *ctx = data;
+
+	WRITE_ONCE(ctx->race_stop, true);
+	complete(&ctx->race_go);
+	kthread_stop(ctx->race_peer);
+}
+
 static int z2_test_irq_race_fn(void *data)
 {
 	struct z2_test_ctx *ctx = data;
 
 	wait_for_completion(&ctx->race_go);
-	apple_z2_irq(0, &ctx->z2);
-	complete(&ctx->race_done);
+	if (!READ_ONCE(ctx->race_stop) && !kthread_should_stop()) {
+		apple_z2_irq(0, &ctx->z2);
+		complete(&ctx->race_done);
+	}
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			break;
+		}
+		schedule();
+	}
 	return 0;
 }
 
@@ -1446,15 +1467,18 @@ static int z2_test_irq_race_fn(void *data)
 static void z2_read_packet_serializes_concurrent_irq(struct kunit *test)
 {
 	struct z2_test_ctx *ctx = z2_test_setup(test, &z2_test_cfg_plain);
-	struct task_struct *peer;
 
 	ctx->z2.booted = true;
 	ctx->race_enabled = true;
 	z2_test_put_touch(ctx, 0, 3, APPLE_Z2_TOUCH_STARTED, 700, 300);
 	z2_test_queue_packet(ctx, 1, z2_test_wire_len(1));
 
-	peer = kthread_run(z2_test_irq_race_fn, ctx, "apple-z2-race");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, peer);
+	ctx->race_peer = kthread_run(z2_test_irq_race_fn, ctx, "apple-z2-race");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->race_peer);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, z2_test_stop_race_peer,
+						  ctx),
+			0);
 
 	KUNIT_EXPECT_EQ(test, apple_z2_read_packet(&ctx->z2), 0);
 	KUNIT_ASSERT_NE(test,
