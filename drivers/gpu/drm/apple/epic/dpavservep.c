@@ -75,6 +75,13 @@ static bool dcpavserv_identity(struct apple_epic_service *service, const char *n
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2 &&
 	    !strcmp(class, "AppleDCPPS190"))
 		return unit == 0;
+	/*
+	 * A Thunderbolt DP tunnel can announce DP2X on the V2 endpoint
+	 * with a dynamic interface-id and unit 0.
+	 */
+	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2 &&
+	    !strcmp(class, "DCPDP2XService"))
+		return unit == 0 && READ_ONCE(service->ep->dcp->dptx_tunnel);
 	/* H17P's lower-case interface-id is dynamic, not a physical-port unit. */
 	if (service->ep->endpoint == DPAVSERV_ENDPOINT_V2)
 		return (!strcmp(class, "AppleDCPDP2HDMI") ||
