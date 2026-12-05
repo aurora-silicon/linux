@@ -1119,6 +1119,12 @@ impl crate::g17::queue::render::Host for Host<'_> {
     fn note_submission(&mut self) -> Result {
         self.firmware.note_submission()
     }
+    fn note_render_sustained(&mut self, slot: u8, sustained: bool) {
+        self.firmware
+            .queues
+            .admission
+            .set_render_sustained(slot, sustained);
+    }
     fn complete_render(
         &mut self,
         owners: Option<[crate::g17::qos::Owner; 2]>,
@@ -1618,6 +1624,26 @@ impl Registry {
                 |pair| pair.published_in_flight(),
             )
         })
+    }
+    /// A pair of `owner` other than `slot` holds a render that has not retired, or one parked
+    /// for replay, resident or lent out: a render published on `slot` can then wait for it
+    /// through a compute command or an attachment overlap.
+    pub(in crate::g17) fn sibling_render_in_flight(&self, slot: u8, owner: u64) -> bool {
+        self.render
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(index, entry)| {
+                entry.as_ref().is_some_and(|entry| {
+                    index != usize::from(slot)
+                        && entry.reservation.owner == owner
+                        && entry.pair.as_ref().map_or(
+                            (entry.preparing.is_some() || entry.growing)
+                                && (entry.borrowed_active || entry.borrowed_replay.is_some()),
+                            |pair| pair.in_flight(),
+                        )
+                })
+            })
     }
     pub(in crate::g17) fn retain_render_completions(&mut self, masks: [u64; 2]) -> [u64; 2] {
         let mut matched = [0u64; 2];

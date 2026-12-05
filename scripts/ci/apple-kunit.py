@@ -51,6 +51,8 @@ SUITES = [
     ('scaler', MEDIA + 'scaler/.kunitconfig', False, [MEDIA + 'scaler/'], []),
     ('isp', MEDIA + 'isp/.kunitconfig', False, [MEDIA + 'isp/'], []),
     ('apple-sio', 'drivers/dma/apple-sio.kunitconfig', False, ['drivers/dma/apple-sio*'], []),
+    ('centauri', 'drivers/net/wireless/apple/centauri/centauri.kunitconfig', False,
+     ['drivers/net/wireless/apple/centauri/'], ['apple-centauri-wifi*']),
     ('mt7932', 'drivers/net/wireless/mediatek/mt7932/mt7932.kunitconfig', False,
      ['drivers/net/wireless/mediatek/mt7932/', 'drivers/pci/controller/pcie-apple*', 'include/linux/mt7932.h',
       'include/linux/soc/apple/pci-apple-piodma.h', 'net/wireless/', 'include/net/cfg80211.h'],

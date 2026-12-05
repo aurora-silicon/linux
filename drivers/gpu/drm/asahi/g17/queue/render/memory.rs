@@ -25,6 +25,8 @@ pub(super) const RECORDS: usize = 32;
 pub(super) const RECORDS_MAX: usize = queues::RENDER_DEPTH_MAX as usize;
 // The non-M5 render template tracks slots by ordinal % RING_SLOTS.
 const _: () = assert!(fw::render_template::RING_SLOTS == RECORDS);
+// The M5 render template tracks slots up to RECORDS_MAX.
+const _: () = assert!(fw::m5::render_template::RING_SLOTS_MAX == RECORDS_MAX);
 pub(super) const TA_BYTES: usize = 0x14000;
 pub(super) const FRAGMENT_BYTES: usize = 0x48000;
 pub(super) const GRAPH_SIZE: usize = 0x1c000;
@@ -569,6 +571,7 @@ pub(super) struct Memory {
     // kick entries consume the register arrays embedded in the descriptors.
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
+    m5_render_template: Option<KBox<fw::m5::render_template::TemplateSlot>>,
     render_template: Option<KBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
@@ -684,6 +687,11 @@ impl Memory {
             // SAFETY: The entire value was initialized above.
             Some(unsafe { workspace.assume_init() })
         } else { None };
+        let m5_render_template = if m5 {
+            Some(fw::m5::render_template::TemplateSlot::new_box()?)
+        } else {
+            None
+        };
         let render_template = if m5 {
             None
         } else {
@@ -713,6 +721,7 @@ impl Memory {
                 _fragment_view: fragment_view,
                 registers: registers,
                 m5_workspace,
+                m5_render_template,
                 render_template,
                 context,
                 installed_pool: None,
@@ -841,6 +850,11 @@ impl Memory {
     /// the preparation overlaps those transfers with it instead of stalling the writes one
     /// line at a time.
     pub(super) fn prefetch_descriptors(&self, ordinal: u64) {
+        // On M5 both command storage and queue configuration are mapped write-combined,
+        // where cache-line write-intent prefetches are no-ops.
+        if self.graph.is_m5() {
+            return;
+        }
         let config = size_of::<queue::QueueConfig>();
         let ranges = [
             (&self.graph.descriptors, self.graph.offset(0, ordinal), size_of::<abi::TaDescriptor>()),
@@ -872,7 +886,7 @@ impl Memory {
         mesh_class: u8,
     ) -> Result<([[Option<fw::kick::RegisterArrayBinding>; 4]; 2], fw::kick::StageKickFlags)> {
         use super::m5_render_submission as render_submission;
-        use fw::m5::{render_assembly, render_registers};
+        use fw::m5::{render_registers, render_template};
         if !self.graph.m5 {
             return Err(EINVAL);
         }
@@ -891,10 +905,28 @@ impl Memory {
         render_registers::apply_pass(args, &controls, &mut inputs)?;
         let extra = self.target.m5_extra(layout)?;
         let low = self.graph.descriptor_client(0, args.ordinal)?;
+        let records = self.graph.records();
         let workspace = self.m5_workspace.as_deref_mut().ok_or(EIO)?;
-        let encoded = render_assembly::encode_into(self.graph.m5_storage(args.ordinal)?, low,
-            args, &controls, extra, render_registers::FragmentDispatch { words: [0; 2] },
-            &inputs, workspace)?;
+        let template = self.m5_render_template.as_deref_mut().ok_or(EIO)?;
+        let (encoded, path) = render_template::encode(
+            self.graph.m5_storage(args.ordinal)?,
+            low,
+            records,
+            args,
+            &controls,
+            extra,
+            render_registers::FragmentDispatch { words: [0; 2] },
+            &inputs,
+            workspace,
+            template,
+        )?;
+        if let render_template::Path::Mismatch { stage, offset } = path {
+            kernel::pr_warn_once!(
+                "G17: an M5 render command template differed from the full encoding (stage {}, byte {:#x}); such renders encode in full\n",
+                stage,
+                offset
+            );
+        }
         Ok((encoded.rce, encoded.kick_flags))
     }
 

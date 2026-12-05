@@ -661,9 +661,7 @@ impl Backend {
             return false;
         }
         self.release_outer(crate::g17::job::Engine::Render);
-        let result = self
-            .finish_publication(packet, result, &mut deferred)
-            .map(|_| ());
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
         packet.set_early_result(result);
         true
     }
@@ -836,6 +834,7 @@ impl crate::g17::Firmware {
             return Err(EBUSY);
         }
         let mut dependencies = self.queues.render_dependencies(owner, packet, state)?;
+        dependencies.sibling_in_flight = self.queues.sibling_render_in_flight(slot, owner);
         packet.check_firmware_producers()?;
         // Every render publication, with or without the device mutex, holds the
         // port's render lock: the render work rings have one host producer at a
