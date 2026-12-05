@@ -44,20 +44,18 @@ const FRAGMENT_JOB_PARAMETERS2: usize = 0x3c8;
 pub(crate) const INITBUF_AT: usize = 0xf00;
 pub(crate) const OWN_BARRIER_AT: usize = 0xf40;
 pub(crate) const OWN_BARRIER_SIZE: usize = 0x40;
-pub(crate) const PREDECESSOR_BARRIER_AT: usize = OWN_BARRIER_AT + OWN_BARRIER_SIZE;
-
-/// Stamp dependency placed before RunFragment on the fragment queue.
-pub(crate) fn encode_barrier(
+/// G14 stamp dependency queued on FS immediately before RunFragment.
+pub(crate) fn encode_own_barrier(
     record: &mut [u8],
-    producer: &QueueInfo,
-    producer_target: u32,
+    ta: &QueueInfo,
+    ta_target: u32,
     fs_target: u32,
 ) {
     put32(record, 0, 4);
-    put64(record, 0x04, producer.fw_stamp);
-    put64(record, 0x0c, producer.fw_stamp);
-    put32(record, 0x14, producer_target);
-    put32(record, 0x20, producer.slot);
+    put64(record, 0x04, ta.fw_stamp);
+    put64(record, 0x0c, ta.fw_stamp);
+    put32(record, 0x14, ta_target);
+    put32(record, 0x20, ta.slot);
     put32(record, 0x24, fs_target);
 }
 

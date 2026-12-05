@@ -478,8 +478,6 @@ impl BootJob {
 pub(crate) const POOL_SLOTS: usize = 48;
 
 const COMMAND_STRIDE: usize = 0x1000;
-const _: () = assert!(crate::g14_v27_2_render::PREDECESSOR_BARRIER_AT
-    + crate::g14_v27_2_render::OWN_BARRIER_SIZE <= COMMAND_STRIDE);
 const STREAM_STRIDE: usize = 0x400;
 // Every family's compute command fits a pool slot and the boot job's buffer, and its stream a
 // stream slot.
@@ -996,9 +994,9 @@ impl RootV27_2 {
     }
 
     /// Checks that both render submission rings and queues have room before preparing a scene
-    /// (one TA entry, plus the fragment and its waits on the fragment queue).
-    pub(crate) fn check_render(&self, predecessor: bool) -> Result {
-        for (dm, count) in [(TILER, 1), (FRAGMENT, 2 + u32::from(predecessor))] {
+    /// (one TA entry, plus the barrier and run entry on the fragment queue).
+    pub(crate) fn check_render(&self) -> Result {
+        for (dm, count) in [(TILER, 1), (FRAGMENT, 2)] {
             let queue = &self.render_queues[dm];
             self.check_work(&queue.positions, &queue.pointers, Some(&queue.announced),
                             RENDER_GROUP, dm, count)?;

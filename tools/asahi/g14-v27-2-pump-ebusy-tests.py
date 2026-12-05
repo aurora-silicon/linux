@@ -161,7 +161,7 @@ def build_harness(mutation=None):
             'state.waiting_ring = None;', ''
         )
     elif mutation == 'no-precheck-render-ring':
-        old = '        state.root.check_render(predecessor.is_some())?;\n'
+        old = '        state.root.check_render()?;\n'
         assert old in rt_methods['publish_render']
         rt_methods['publish_render'] = rt_methods['publish_render'].replace(old, '', 1)
     elif mutation is not None:
@@ -568,7 +568,7 @@ mod gpu {{
             }}
             Ok(())
         }}
-        pub fn check_render(&self, _predecessor: bool) -> Result {{
+        pub fn check_render(&self) -> Result {{
             if let Some(err) = self.check_render_err {{
                 return Err(err);
             }}
@@ -630,7 +630,6 @@ mod render {{
     pub const INITBUF_AT: usize = 0xf00;
     pub const OWN_BARRIER_AT: usize = 0xf40;
     pub const OWN_BARRIER_SIZE: usize = 0x40;
-    pub const PREDECESSOR_BARRIER_AT: usize = OWN_BARRIER_AT + OWN_BARRIER_SIZE;
 
     pub struct Common;
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -701,7 +700,7 @@ mod render {{
         _state: u64, _command: &crate::m3::agx_uapi::UapiRenderCommand, _scene: &Prep,
         _ts: [u64; 2], _att: &(),
     ) -> Result {{ Ok(()) }}
-    pub fn encode_barrier(_rec: &mut [u8], _tiler: &gpu::QueueInfo, _ta_s: u32, _fs_s: u32) {{}}
+    pub fn encode_own_barrier(_rec: &mut [u8], _tiler: &gpu::QueueInfo, _ta_s: u32, _fs_s: u32) {{}}
 }}
 
 mod m3 {{
@@ -1021,6 +1020,12 @@ struct Inflight {{
     _bind: mmu::VmBind,
 }}
 
+#[derive(Clone, Copy)]
+enum FragmentFlight {{
+    Pending([u64; 2]),
+    Published(u32),
+}}
+
 struct RenderFlight {{
     packet: Arc<Packet>,
     publication_error: Option<Error>,
@@ -1029,7 +1034,8 @@ struct RenderFlight {{
     scene: render::Prep,
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
-    targets: [u32; 2],
+    tiler_target: u32,
+    fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
 }}
@@ -1788,7 +1794,50 @@ fn test_render_publishes_early_only_for_same_queue_fragment_waits() {{
         assert_eq!(second.outcome(), None);
         if flights == 2 {{
             assert_eq!(state.rendering[1].stamps[FRAGMENT], state.rendering[0].stamps[FRAGMENT].next());
-            assert_eq!(state.rendering[1].targets[FRAGMENT] - state.rendering[0].targets[FRAGMENT], 3);
+            assert!(matches!(state.rendering[1].fragment, FragmentFlight::Pending(_)));
+            assert_eq!(state.root.render_targets[FRAGMENT].load(Ordering::SeqCst), 2);
+        }}
+    }}
+}}
+
+fn test_deferred_fragment_is_published_only_after_a_successful_predecessor() {{
+    for stopped in [false, true] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let vm = mmu::Vm::new(1);
+        let queue = render::QueueRender::new();
+        let producer = Packet::render(vm.clone(), queue.clone());
+        let mut consumer = Packet::render(vm, queue);
+        Arc::get_mut(&mut consumer).unwrap().commands[0] = Command::Render {{
+            command: m3::agx_uapi::UapiRenderCommand {{
+                flags: uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+            }},
+            usc: 0x1000,
+        }};
+        assert_eq!(rt.submit(producer), Ok(()));
+        rt.state.lock().as_ref().unwrap().root.render_done_flags[TILER]
+            .store(true, Ordering::SeqCst);
+        assert_eq!(rt.submit(consumer), Ok(()));
+
+        let mut guard = rt.state.lock();
+        let state = guard.as_mut().unwrap();
+        assert_eq!(state.rendering.len(), 2);
+        assert_eq!(state.root.render_targets[FRAGMENT].load(Ordering::SeqCst), 2);
+        if stopped {{
+            for flight in state.rendering.iter_mut() {{ flight.doomed = Some(EIO); }}
+        }}
+        state.root.render_done_flags[FRAGMENT].store(true, Ordering::SeqCst);
+        assert!(rt.retire_render_head(state).unwrap());
+        state.root.render_done_flags[FRAGMENT].store(false, Ordering::SeqCst);
+
+        assert_eq!(rt.retire_render_head(state), Ok(stopped));
+        assert_eq!(state.root.render_targets[FRAGMENT].load(Ordering::SeqCst),
+            if stopped {{ 2 }} else {{ 4 }});
+        if stopped {{
+            assert!(state.rendering.is_empty());
+            assert_eq!(state.busy, 0);
+        }} else {{
+            assert!(matches!(state.rendering[0].fragment, FragmentFlight::Published(4)));
         }}
     }}
 }}
@@ -1808,7 +1857,8 @@ fn main() {{
     test_stop_during_ebusy_wait_no_deadlock();
     test_doorbell_kick_error_during_ebusy_fails_runtime();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
-    println!("g14-v27-2-pump-ebusy-tests: all 14 cases passed");
+    test_deferred_fragment_is_published_only_after_a_successful_predecessor();
+    println!("g14-v27-2-pump-ebusy-tests: all 15 cases passed");
 }}
 '''
 

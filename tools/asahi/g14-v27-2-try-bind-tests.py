@@ -781,7 +781,7 @@ mod gpu {{
             ))
         }}
         pub fn check_compute(&self) -> Result {{ Ok(()) }}
-        pub fn check_render(&self, _predecessor: bool) -> Result {{ Ok(()) }}
+        pub fn check_render(&self) -> Result {{ Ok(()) }}
         pub fn stage_compute(&self, _cmd: u64) -> Result<Submission> {{
             if let Some(err) = self.stage_compute_err {{
                 return Err(err);
@@ -827,7 +827,6 @@ mod render {{
     pub const INITBUF_AT: usize = 0xf00;
     pub const OWN_BARRIER_AT: usize = 0xf40;
     pub const OWN_BARRIER_SIZE: usize = 0x40;
-    pub const PREDECESSOR_BARRIER_AT: usize = OWN_BARRIER_AT + OWN_BARRIER_SIZE;
 
     pub struct Common;
     pub struct Prep {{
@@ -869,7 +868,7 @@ mod render {{
         _state: u64, _command: &crate::m3::agx_uapi::UapiRenderCommand, _scene: &Prep,
         _ts: [u64; 2], _att: &(),
     ) -> Result {{ Ok(()) }}
-    pub fn encode_barrier(_rec: &mut [u8], _tiler: &gpu::QueueInfo, _ta_s: u32, _fs_s: u32) {{}}
+    pub fn encode_own_barrier(_rec: &mut [u8], _tiler: &gpu::QueueInfo, _ta_s: u32, _fs_s: u32) {{}}
 }}
 
 mod m3 {{
@@ -1116,6 +1115,12 @@ struct Inflight {{
     _bind: mmu::VmBind,
 }}
 
+#[derive(Clone, Copy)]
+enum FragmentFlight {{
+    Pending([u64; 2]),
+    Published(u32),
+}}
+
 struct RenderFlight {{
     packet: Arc<Packet>,
     publication_error: Option<Error>,
@@ -1124,7 +1129,8 @@ struct RenderFlight {{
     scene: render::Prep,
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
-    targets: [u32; 2],
+    tiler_target: u32,
+    fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
 }}
