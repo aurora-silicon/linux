@@ -672,6 +672,9 @@ ASAHI_TESTS = {
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-populate', 'no-unregister', 'late-unregister', 'every-bind-looks',
                        'unlocked-look-check', 'refuse', 'mem-pct-refuses'], []),
+    'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
+                       'not-reported'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],
