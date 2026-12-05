@@ -2506,9 +2506,14 @@ EXPORT_SYMBOL_GPL(ane_h16_session_close);
  * system sleep, freezably so the freezer can stop their task, and enter with
  * the session's serializing lock held.
  */
-int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
+int ane_h16_session_enter_hold(struct ane_h16_session *s, bool nonblock,
+			       bool *wake_held)
 {
+	bool held = false;
 	int ret;
+
+	if (wake_held)
+		*wake_held = false;
 
 	/*
 	 * O_NONBLOCK never invokes synchronous wake or waits for sleep/park
@@ -2530,20 +2535,38 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
 	for (;;) {
 		/* A parked engine comes up for its first request. */
 		if (READ_ONCE(s->parked) && s->ops->wake) {
-			ret = s->ops->wake(s->ctx);
-			if (ret && ret != -EAGAIN)
+			ane_h16_session_wake_put(s, &held);
+			ret = s->ops->wake(s->ctx, wake_held ? &held : NULL);
+			if (ret && ret != -EAGAIN) {
+				ane_h16_session_wake_put(s, &held);
 				return ret;
+			}
 		}
+		/* Never carry a runtime-PM reference into a freezable sleep wait. */
+		if (held && READ_ONCE(s->asleep))
+			ane_h16_session_wake_put(s, &held);
 		ret = wait_event_freezable(s->wake, !READ_ONCE(s->asleep) ||
 					   (READ_ONCE(s->parked) && s->ops->wake &&
 					    !READ_ONCE(s->wake_blocked)));
-		if (ret)
+		if (ret) {
+			ane_h16_session_wake_put(s, &held);
 			return ret;
+		}
 		mutex_lock(s->lock);
-		if (!s->asleep)
+		if (!s->asleep && !s->parked) {
+			if (wake_held)
+				*wake_held = held;
 			return 0;
+		}
 		mutex_unlock(s->lock);
+		ane_h16_session_wake_put(s, &held);
 	}
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_enter_hold);
+
+int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
+{
+	return ane_h16_session_enter_hold(s, nonblock, NULL);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_enter);
 
