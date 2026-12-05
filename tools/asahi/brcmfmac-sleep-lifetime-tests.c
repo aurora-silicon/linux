@@ -201,6 +201,7 @@ static void brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *info, int value)
 }
 
 /* WoWLAN and the s2idle D0 sleep: never taken in these deep-sleep cases. */
+#define PM_SUSPEND_ON 0
 #define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_MEM 3
 static int pm_suspend_target_state = PM_SUSPEND_MEM;
