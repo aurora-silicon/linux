@@ -356,6 +356,10 @@ static void ave_mctf_deliver(struct ave_ctx *ctx)
 				dev_warn_ratelimited(ctx->ave->dev,
 						     "MCTF slot %u: firmware status %#x\n",
 						     slot, s->status);
+			else if (s->dma_faulted)
+				dev_warn_ratelimited(ctx->ave->dev,
+						     "MCTF slot %u: auxiliary DMA fault\n",
+						     slot);
 			sess->done_head = (sess->done_head + 1) % AVE_MAX_SLOTS;
 			sess->done_count--;
 			atomic_dec(&ctx->ready);
@@ -366,6 +370,11 @@ static void ave_mctf_deliver(struct ave_ctx *ctx)
 			dev_warn_ratelimited(ctx->ave->dev,
 					     "MCTF frame %u: firmware status %#x\n",
 					     ctx->dst_sequence, s->status);
+			state = VB2_BUF_STATE_ERROR;
+		} else if (s->dma_faulted) {
+			dev_warn_ratelimited(ctx->ave->dev,
+					     "MCTF frame %u: auxiliary DMA fault\n",
+					     ctx->dst_sequence);
 			state = VB2_BUF_STATE_ERROR;
 		}
 		if (state == VB2_BUF_STATE_DONE && ave_mctf_get_picture(ctx, slot, s->dst))
