@@ -424,4 +424,38 @@
 	};
 };
 
+/*
+ * ADT dart-sbr (sbr_dart in t8152-peripherals.dtsi): stream 4 carries MTP's
+ * SCMMailbox rings. iBoot leaves pre-boot streams translating without setting
+ * the lock bit.
+ */
+&sbr_dart {
+	apple,retain-translation;
+	status = "okay";
+};
+
+&mtp_mbox {
+	status = "okay";
+};
+
+&mtp_hid {
+	/* ADT multi-touch function-afe-reset: pKW8('pcIO', 0x10000, 0x1c0000) */
+	apple,afe-reset-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+
+	multi-touch {
+		firmware-name = "apple/tpmtfw-j804.bin";
+		apple,power-method = <2>;
+	};
+
+	keyboard {
+	};
+
+	stm {
+	};
+
+	actuator {
+	};
+};
+
 /* Unexposed chassis port instances remain described and disabled. */
