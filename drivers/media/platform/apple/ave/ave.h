@@ -568,9 +568,8 @@ struct ave_session {
 	dma_addr_t mctf_iova[AVE_MCTF_BUFS];
 	struct ave_buf mctf_in[AVE_MCTF_IN_BUFS];
 	struct ave_buf mctf_out[AVE_MCTF_OUT_BUFS];
-	/* CPU copies of one picture surface and one NV12 picture */
+	/* Geometry of the lossless compressed 4:2:0 picture surface */
 	struct ave_cmp420_geom mctf_geom;
-	u8 *mctf_surf, *mctf_lin;
 	bool mctf_borrowed; /* mctf_buf/in/out are the device pool's */
 	unsigned int mctf_last_input; /* input surface of the last new picture */
 	/* Header words; zero means the encoder's values */
@@ -819,6 +818,7 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 			 struct vb2_v4l2_buffer *dst, bool same_input);
 int ave_mctf_register(struct ave_dev *ave);
 void ave_mctf_unregister(struct ave_dev *ave);
+extern const struct v4l2_ioctl_ops ave_mctf_ioctl_ops;
 bool ave_mctf_input_fits(size_t plane_size, u32 data_offset, size_t bytes);
 size_t ave_mctf_input_bytes(const struct v4l2_pix_format_mplane *f);
 
