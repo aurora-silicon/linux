@@ -106,6 +106,7 @@ struct t8132_ext_out {
 	u8 eld[MAX_ELD_BYTES];
 	unsigned int eld_gen;
 	bool eld_valid;
+	bool eld_lost;
 	/* The last framebuffers copied instead of scanned out, and why */
 	struct drm_framebuffer *refused_fb[8];
 	const char *refused_why[8];
@@ -632,6 +633,7 @@ static bool t8132_ext_eld_invalidate_locked(struct t8132_ext_out *out)
 
 	out->eld_gen++;
 	out->eld_valid = false;
+	out->eld_lost = true;
 	memset(out->eld, 0, sizeof(out->eld));
 	return had;
 }
@@ -647,6 +649,7 @@ static bool t8132_ext_eld_publish(struct t8132_ext_out *out,
 	if (out->eld_gen == start_gen) {
 		memcpy(out->eld, eld, sizeof(out->eld));
 		out->eld_valid = true;
+		out->eld_lost = false;
 		published = true;
 	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
@@ -773,9 +776,14 @@ int t8132_ext_drm_sink_eld(struct device *dcpext, u8 *eld, size_t size)
 		struct t8132_ext_out *out = t8132_ext_live[i];
 
 		if (out && !out->dying && &out->pdev->dev == dcpext) {
-			if (out->eld_valid)
-				memcpy(eld, out->eld, min(size, sizeof(out->eld)));
-			ret = 0;
+			if (out->eld_lost) {
+				ret = -ENOLINK;
+			} else {
+				if (out->eld_valid)
+					memcpy(eld, out->eld,
+					       min(size, sizeof(out->eld)));
+				ret = 0;
+			}
 			break;
 		}
 	}
@@ -1430,7 +1438,7 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
 	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
 
-	/* Publish Monitor A ELD and verify full and short-buffer lookups. */
+	/* Publish Monitor A ELD and verify full, short-buffer, and ALSA refresh. */
 	spin_lock_irqsave(&t8132_ext_lock, flags);
 	gen_a = out->eld_gen;
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
@@ -1440,50 +1448,82 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
 	KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
 
-	/* Short-buffer clamping copies only requested length and leaves tail untouched. */
-	memset(eld, 0x5a, sizeof(eld));
-	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, 24), 0);
-	KUNIT_EXPECT_MEMEQ(test, eld, mon_a, 24);
-	KUNIT_EXPECT_EQ(test, eld[24], 0x5a);
+	/* ALSA-visible ELD picks up Monitor A when audio is connected. */
+	{
+		u8 alsa_eld[MAX_ELD_BYTES];
 
-	/* Deep-sleep relinking hotplug holds notification and preserves Monitor A ELD. */
-	spin_lock_irqsave(&t8132_ext_lock, flags);
-	scheduled = t8132_ext_hotplug_note_locked(out, true);
-	spin_unlock_irqrestore(&t8132_ext_lock, flags);
-	KUNIT_EXPECT_FALSE(test, scheduled);
-	KUNIT_EXPECT_TRUE(test, out->hotplug_held);
-	memset(eld, 0x5a, sizeof(eld));
-	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
-	KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+		memset(alsa_eld, 0, sizeof(alsa_eld));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_EQ(test, drm_eld_mnl(alsa_eld), 12);
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
 
-	/* Real disconnect / swap hotplug invalidates Monitor A ELD immediately. */
-	spin_lock_irqsave(&t8132_ext_lock, flags);
-	scheduled = t8132_ext_hotplug_note_locked(out, false);
-	gen_b = out->eld_gen;
-	spin_unlock_irqrestore(&t8132_ext_lock, flags);
-	KUNIT_EXPECT_TRUE(test, scheduled);
-	KUNIT_EXPECT_NE(test, gen_b, gen_a);
-	memset(eld, 0x5a, sizeof(eld));
-	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
-	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		/* Short-buffer clamping copies only requested length and leaves tail untouched. */
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, 24), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_a, 24);
+		KUNIT_EXPECT_EQ(test, eld[24], 0x5a);
 
-	/* A racing stale Monitor A publish from before the swap is rejected. */
-	KUNIT_EXPECT_FALSE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
-	memset(eld, 0x5a, sizeof(eld));
-	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
-	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		/* Deep-sleep relinking hotplug holds notification and preserves Monitor A ELD. */
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hotplug_note_locked(out, true);
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_FALSE(test, scheduled);
+		KUNIT_EXPECT_TRUE(test, out->hotplug_held);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+		KUNIT_EXPECT_FALSE(test,
+				   dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
 
-	/* Fresh Monitor B publish succeeds and replaces cached ELD. */
-	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, mon_b));
-	memset(eld, 0x5a, sizeof(eld));
-	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
-	KUNIT_EXPECT_MEMEQ(test, eld, mon_b, sizeof(eld));
+		/* Ordinary EDID retry (empty publish without sink loss) retains ALSA Monitor A. */
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, empty));
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		KUNIT_EXPECT_FALSE(test,
+				   dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
 
-	/* Live empty-ELD publish (monitor without EDID) returns 0 and zeroes buffer. */
-	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, empty));
-	memset(eld, 0x5a, sizeof(eld));
-	KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
-	KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		/* Confirmed sink loss reports -ENOLINK and clears Monitor A from ALSA ELD. */
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hotplug_note_locked(out, false);
+		gen_b = out->eld_gen;
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		KUNIT_EXPECT_NE(test, gen_b, gen_a);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+				-ENOLINK);
+		KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_EQ(test, alsa_eld[DRM_ELD_VER], DRM_ELD_VER_CEA861D);
+		KUNIT_EXPECT_EQ(test, drm_eld_mnl(alsa_eld), 0);
+
+		/* A racing stale Monitor A publish from before the swap is rejected. */
+		KUNIT_EXPECT_FALSE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+				-ENOLINK);
+		KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+
+		/* Fresh Monitor B publish succeeds and replaces ALSA-visible ELD. */
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, mon_b));
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_b, sizeof(eld));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_EQ(test, drm_eld_mnl(alsa_eld), 8);
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "QG270 S3", 8);
+	}
 
 	/* Dying output fails closed and zeroes caller buffer. */
 	KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, mon_b));
