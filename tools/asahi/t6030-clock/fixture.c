@@ -111,6 +111,7 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *p)
 {
 	return 0;
 }
+static inline void atcphy_rpm_sync_locked(struct apple_atcphy *p) { (void)p; }
 static void udelay(unsigned us)
 {
 }

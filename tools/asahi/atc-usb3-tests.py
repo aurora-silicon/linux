@@ -842,7 +842,7 @@ def harness(source):
                block(source, "static enum atcphy_mode atcphy_usb2_device_mode("),
                block(source, "static enum atcphy_pipehandler_state\natcphy_pipe_state_for("),
                # atcphy_usb3_set_mode() moves a no-SuperSpeed-device role to USB2 through it.
-               "static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);"]
+               "static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode);\nstatic int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);"]
     functions = "\n".join(helpers + [block(source, "static " + kind + " " + name + "(")
                                       for kind, name in function_specs])
     configure = block(source, "static int atcphy_configure(")

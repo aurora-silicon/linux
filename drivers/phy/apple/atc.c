@@ -4948,13 +4948,13 @@ static bool atcphy_rpm_busy(const struct apple_atcphy *atcphy)
 }
 
 /* Take or drop the reference held while busy; the device must be on. */
-static void atcphy_rpm_sync(struct apple_atcphy *atcphy)
+static void atcphy_rpm_sync_locked(struct apple_atcphy *atcphy)
 {
 	bool busy;
 
+	lockdep_assert_held(&atcphy->lock);
 	if (!atcphy->idle_rpm)
 		return;
-	guard(mutex)(&atcphy->lock);
 	busy = atcphy_rpm_busy(atcphy);
 	if (busy == atcphy->rpm_held)
 		return;
@@ -4964,6 +4964,14 @@ static void atcphy_rpm_sync(struct apple_atcphy *atcphy)
 		pm_runtime_put_noidle(atcphy->dev);
 	atcphy->rpm_held = busy;
 	dev_dbg(atcphy->dev, "%s the power domain\n", busy ? "holding" : "releasing");
+}
+
+static void atcphy_rpm_sync(struct apple_atcphy *atcphy)
+{
+	if (!atcphy->idle_rpm)
+		return;
+	guard(mutex)(&atcphy->lock);
+	atcphy_rpm_sync_locked(atcphy);
 }
 
 static void atcphy_rpm_put(struct apple_atcphy *atcphy)
@@ -5343,8 +5351,13 @@ static int atcphy_usb2_init(struct phy *phy)
 				atcphy->typec_mode;
 
 			ret = atcphy_mux_check(atcphy, mode);
-			if (ret)
-				return ret;
+			if (ret) {
+				enum atcphy_mode fallback = atcphy_usb2_device_mode(mode);
+
+				if (fallback == mode || atcphy_mux_check(atcphy, fallback))
+					return ret;
+				mode = fallback;
+			}
 
 			return atcphy_configure(atcphy, mode);
 		}
@@ -5369,11 +5382,18 @@ static int atcphy_usb2_init(struct phy *phy)
 	 */
 	set32(atcphy->regs.usb2phy + USB2PHY_SIG, atcphy_usb2_sig_host(atcphy));
 	if (atcphy->mode == APPLE_ATCPHY_MODE_OFF || atcphy->mode_dirty) {
-		ret = atcphy_mux_check(atcphy, atcphy->typec_mode);
-		if (ret)
-			return ret;
+		enum atcphy_mode mode = atcphy->typec_mode;
 
-		return atcphy_configure(atcphy, atcphy->typec_mode);
+		ret = atcphy_mux_check(atcphy, mode);
+		if (ret) {
+			enum atcphy_mode fallback = atcphy_usb2_device_mode(mode);
+
+			if (fallback == mode || atcphy_mux_check(atcphy, fallback))
+				return ret;
+			mode = fallback;
+		}
+
+		return atcphy_configure(atcphy, mode);
 	}
 
 	atcphy_usb2_power_on(atcphy);
@@ -5653,6 +5673,12 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 				    atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY) {
 					atcphy->usb2_device = was_usb2_device;
 					return -EBUSY;
+				}
+				if (atcphy_mux_check(atcphy, target)) {
+					enum atcphy_mode fallback = atcphy_usb2_device_mode(target);
+
+					if (fallback != target && !atcphy_mux_check(atcphy, fallback))
+						target = fallback;
 				}
 				ret = atcphy_mux_switch(atcphy, target);
 				if (ret) {
@@ -5981,6 +6007,7 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 				return 0;
 			}
 			ret = atcphy_restore_after_pd_off(atcphy);
+			atcphy_rpm_sync_locked(atcphy);
 			if (ret)
 				return ret;
 			ret = atcphy_dp_set_rate_t8122(atcphy, opts->link_rate);
@@ -6129,6 +6156,7 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 		return 0;
 	}
 	ret = atcphy_restore_after_pd_off(atcphy);
+	atcphy_rpm_sync_locked(atcphy);
 	if (ret)
 		return ret;
 	if (rate && (atcphy->mode_dirty || atcphy->pipe_pending))
@@ -6239,6 +6267,7 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 		return 0;
 	}
 	ret = atcphy_restore_after_pd_off(atcphy);
+	atcphy_rpm_sync_locked(atcphy);
 	if (ret)
 		return ret;
 	if (rate && (atcphy->mode_dirty || atcphy->pipe_pending))
@@ -7333,11 +7362,14 @@ static bool atcphy_mux_is_noop(const struct apple_atcphy *atcphy, enum atcphy_mo
 static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
 {
 	enum atcphy_mode requested_mode = target_mode;
+	enum atcphy_mode saved_mode = requested_mode;
 	int ret;
 
 	lockdep_assert_held(&atcphy->lock);
 	if (atcphy->usb2_device)
 		target_mode = atcphy_usb2_device_mode(target_mode);
+	if (target_mode != requested_mode && atcphy_mux_check(atcphy, requested_mode))
+		saved_mode = target_mode;
 	if (atcphy->t8103_dummy_pending) {
 		ret = atcphy_park_live_t8103_pipehandler(atcphy);
 		if (ret)
@@ -7345,7 +7377,7 @@ static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode targe
 	}
 
 	if (atcphy->mode == target_mode && !atcphy->mode_dirty) {
-		atcphy->typec_mode = requested_mode;
+		atcphy->typec_mode = saved_mode;
 		/* A canceled lane change owes the old USB3 backend its reconnect. */
 		if (atcphy->t8103_usb3_retry) {
 			if (atcphy_pipe_state_for(atcphy, target_mode) ==
@@ -7375,7 +7407,7 @@ static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode targe
 	ret = atcphy_mux_check(atcphy, target_mode);
 	if (ret)
 		return ret;
-	atcphy->typec_mode = requested_mode;
+	atcphy->typec_mode = saved_mode;
 
 	if (atcphy->fixed_usb2) {
 		enum atcphy_pipehandler_state pipe_state;
@@ -7467,10 +7499,16 @@ static int atcphy_mux_set_locked(struct apple_atcphy *atcphy, enum atcphy_mode t
 /* Whether an update to @target_mode has nothing left to do, recording the request if so */
 static bool atcphy_mux_done(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)
 {
+	enum atcphy_mode eff_mode;
+
 	guard(mutex)(&atcphy->lock);
 	if (!atcphy_mux_is_noop(atcphy, target_mode))
 		return false;
-	atcphy->typec_mode = target_mode;
+	eff_mode = atcphy->usb2_device ?
+		atcphy_usb2_device_mode(target_mode) : target_mode;
+	atcphy->typec_mode = (eff_mode != target_mode &&
+			      atcphy_mux_check(atcphy, target_mode)) ?
+		eff_mode : target_mode;
 	return true;
 }
 
@@ -7483,6 +7521,9 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 	scoped_guard(mutex, &atcphy->lock) {
 		enum atcphy_mode eff_mode = atcphy->usb2_device ?
 			atcphy_usb2_device_mode(target_mode) : target_mode;
+		enum atcphy_mode saved_mode = (eff_mode != target_mode &&
+					       atcphy_mux_check(atcphy, target_mode)) ?
+			eff_mode : target_mode;
 
 		if (atcphy->cio_sleep.prepared)
 			return atcphy_mux_is_noop(atcphy, target_mode) ? 0 : -EBUSY;
@@ -7497,7 +7538,7 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 			if (atcphy->t8132_common_owned && READ_ONCE(atcphy->pd_state_forgotten)) {
 				ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
 				if (ret) {
-					atcphy->typec_mode = target_mode;
+					atcphy->typec_mode = saved_mode;
 					return ret;
 				}
 				WRITE_ONCE(atcphy->pd_was_off, false);
@@ -7509,7 +7550,7 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 				ret = atcphy_restore_after_pd_off(atcphy);
 				if (ret) {
 					atcphy->mode = prev_mode;
-					atcphy->typec_mode = target_mode;
+					atcphy->typec_mode = saved_mode;
 					atcphy->mode_dirty = true;
 					return ret;
 				}
@@ -7518,7 +7559,7 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 			ret = atcphy_restore_after_pd_off(atcphy);
 			if (ret) {
 				if (!atcphy_mux_check(atcphy, eff_mode)) {
-					atcphy->typec_mode = target_mode;
+					atcphy->typec_mode = saved_mode;
 					if (eff_mode != atcphy->mode)
 						atcphy->mode_dirty = true;
 				}
@@ -7534,7 +7575,7 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 		 */
 		if (atcphy_mux_is_noop(atcphy, target_mode)) {
 			/* Record matching requests for the next PHY init to restore. */
-			atcphy->typec_mode = target_mode;
+			atcphy->typec_mode = saved_mode;
 			return 0;
 		}
 		/* Turn down a mode the PHY cannot run before USB3 goes down for it. */
@@ -9623,6 +9664,7 @@ static void atcphy_sleep_ss_up(struct apple_atcphy *atcphy)
 		atcphy->sleep_ss_down = false;
 		mode = atcphy->typec_mode;
 		ret = atcphy_restore_after_pd_off(atcphy);
+		atcphy_rpm_sync_locked(atcphy);
 		if (!ret && atcphy_mux_is_noop(atcphy, mode)) {
 			dev_dbg(atcphy->dev, "SuperSpeed side already in mode %d after the sleep\n",
 				mode);
@@ -9630,6 +9672,7 @@ static void atcphy_sleep_ss_up(struct apple_atcphy *atcphy)
 		}
 	}
 	ret = atcphy_mux_update_to(atcphy, mode);
+	atcphy_rpm_sync(atcphy);
 	dev_dbg(atcphy->dev, "SuperSpeed side back after the sleep, mode %d: %d\n", mode, ret);
 }
 
@@ -10058,7 +10101,12 @@ static int atcphy_resume(struct device *dev)
 	 */
 	if (atcphy->idle_rpm && pm_runtime_status_suspended(dev))
 		return 0;
-	return atcphy_restore_after_pd_off(atcphy);
+	{
+		int ret = atcphy_restore_after_pd_off(atcphy);
+
+		atcphy_rpm_sync_locked(atcphy);
+		return ret;
+	}
 }
 
 /* Consumer device links shut DWC3 down before this supplier is visited. */
