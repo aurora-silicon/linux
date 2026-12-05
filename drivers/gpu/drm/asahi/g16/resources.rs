@@ -1523,6 +1523,16 @@ fn skip_quarantined_render_slots(backed: usize, want: usize, quarantined: u64) -
     target
 }
 
+/// Minimum render pass slot backing needed to keep [`BASE_RENDER_SLOTS`] healthy
+/// (non-quarantined) pass slots for forward progress under memory or `FW_ALLOC` VA pressure.
+///
+/// Only extension tiers strictly below this ceiling bypass [`optional_ext_admitted`];
+/// quarantining slots that do not reduce the healthy base slot count never exempts normal
+/// overlapping or multi-pass render growth from the admission reserves.
+fn quarantine_required_render_slots(quarantined: u64) -> usize {
+    skip_quarantined_render_slots(BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, quarantined)
+}
+
 /// Like [`target_render_slots`], returning `(effective_target, single_vm_target)`.
 ///
 /// When `active_render_vms` reaches Tier 0's pass-slot ceiling (`EXT_RENDER_TIERS[0].1 == 8`)
@@ -2689,14 +2699,8 @@ impl Cache {
                 if active_passes != 0 || (render_count as usize) >= RENDER_BURST_COMMANDS {
                     ready.has_multipass_demand = true;
                 }
-                let live_need = (active_passes as usize)
-                    .saturating_add(render_count as usize)
-                    .saturating_add(1);
-                let quarantine_min_slots = skip_quarantined_render_slots(
-                    BASE_RENDER_SLOTS,
-                    live_need,
-                    hints.quarantined_render_mask,
-                );
+                let quarantine_min_slots =
+                    quarantine_required_render_slots(hints.quarantined_render_mask);
                 let current_slots = BASE_RENDER_SLOTS
                     + ready
                         .render_ext

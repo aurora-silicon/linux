@@ -3259,7 +3259,7 @@ pub mod g16 {
         use g16::resources::{
             BASE_RENDER_SLOTS, EXT_RENDER_TIERS, PB_HEAP_EXT_TIERS,
             optional_ext_admitted, pb_heap_ext_eligible, render_ext_tier_bytes,
-            pb_heap_ext_tier_bytes, skip_quarantined_render_slots,
+            pb_heap_ext_tier_bytes, quarantine_required_render_slots,
         };
         const MIB: u64 = 1024 * 1024;
         let dev_limit = 7465 * MIB * 67 / 100;
@@ -3309,10 +3309,73 @@ pub mod g16 {
             client: Some((100 * MIB, client_limit)),
         };
         assert!(!optional_ext_admitted(tight, fw_va_total, t0_mem, t0_va));
-        let q_min = skip_quarantined_render_slots(BASE_RENDER_SLOTS, 2, 0b11);
+        let q_min = quarantine_required_render_slots(0b11);
         assert_eq!(q_min, EXT_RENDER_TIERS[0].1);
         assert!(EXT_RENDER_TIERS[0].0 < q_min);
         assert!(!(EXT_RENDER_TIERS[1].0 < q_min));
+    }
+
+    #[test]fn unrelated_high_slot_quarantine_respects_optional_ext_reserve(){
+        use g16::resources::{
+            BASE_RENDER_SLOTS, EXT_RENDER_TIERS, optional_ext_admitted,
+            quarantine_required_render_slots, render_ext_tier_bytes, target_render_slots_for,
+        };
+        const MIB: u64 = 1024 * 1024;
+        let low = |n: usize| u64::MAX >> (64 - n);
+
+        // Exact replay of an unrelated high slot quarantined (slot 47) with 1 active pass,
+        // 1 incoming pass, and 180 MiB remaining private FW_ALLOC VA (below the 512 MiB reserve).
+        // target_render_slots_for picks Tier 0 (8 slots) with or without that quarantine, and
+        // Tier 0 must NOT bypass the reserve because both base slots (0..2) remain healthy.
+        let mut last_ns = 0u64;
+        let mut burst = 0u32;
+        let (target_clean, _) = target_render_slots_for(
+            &mut last_ns, &mut burst, 1_000_000, 1, 1, 0, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 1,
+        );
+        last_ns = 0;
+        burst = 0;
+        let (target_high_q, _) = target_render_slots_for(
+            &mut last_ns, &mut burst, 1_000_000, 1, 1, 1u64 << 47, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 1,
+        );
+        assert_eq!(target_clean, EXT_RENDER_TIERS[0].1);
+        assert_eq!(target_high_q, EXT_RENDER_TIERS[0].1);
+
+        let (t0_start, t0_end) = EXT_RENDER_TIERS[0];
+        let (t0_mem, t0_va) = render_ext_tier_bytes(t0_end - t0_start);
+        assert_eq!(t0_va, 23_003_136);
+        let free_va = 180 * MIB;
+        let reserve_check = optional_ext_admitted(crate::memacct::Headroom::default(), free_va, t0_mem, t0_va);
+        assert!(!reserve_check);
+
+        let q_min_high = quarantine_required_render_slots(1u64 << 47);
+        assert_eq!(q_min_high, BASE_RENDER_SLOTS);
+        let required_for_quarantine = t0_start < q_min_high;
+        assert!(!required_for_quarantine);
+        assert!(!(required_for_quarantine || reserve_check));
+
+        // Quarantining slots strictly above the healthy base range (0..2) also never exempts
+        // optional growth.
+        assert_eq!(quarantine_required_render_slots(1u64 << 2), BASE_RENDER_SLOTS);
+        assert_eq!(quarantine_required_render_slots(low(8) & !low(BASE_RENDER_SLOTS)), BASE_RENDER_SLOTS);
+
+        // Genuine low-slot quarantines that drop healthy slots below BASE_RENDER_SLOTS still
+        // exempt only the minimum contiguous tiers needed to restore two healthy slots.
+        assert_eq!(quarantine_required_render_slots(1u64 << 0), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(1u64 << 1), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(low(BASE_RENDER_SLOTS)), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(low(6)), EXT_RENDER_TIERS[0].1);
+        // Only slot 0 (or only slot 7) healthy in 0..8 -> must also exempt Tier 1 (8..18).
+        assert_eq!(quarantine_required_render_slots(low(8) & !1u64), EXT_RENDER_TIERS[1].1);
+        assert_eq!(quarantine_required_render_slots(low(7)), EXT_RENDER_TIERS[1].1);
+        assert_eq!(quarantine_required_render_slots(low(8)), EXT_RENDER_TIERS[1].1);
+        assert!(EXT_RENDER_TIERS[0].0 < quarantine_required_render_slots(low(8)));
+        assert!(EXT_RENDER_TIERS[1].0 < quarantine_required_render_slots(low(8)));
+        assert!(!(EXT_RENDER_TIERS[2].0 < quarantine_required_render_slots(low(8))));
+        // All 48 slots quarantined: no tier adds a healthy slot, so no tier is exempted.
+        assert_eq!(
+            quarantine_required_render_slots(low(g16::hw::sizes::RENDER_SLOTS)),
+            BASE_RENDER_SLOTS,
+        );
     }
 
     #[test]fn pb_epoch_prepare_seeds_active_prefix_and_clears_shrink_tail(){
@@ -6064,6 +6127,7 @@ render_burst_lines = (
     + '\npub(crate) ' + item(resources_source, 'fn should_expand_compute_ext(')
     + '\npub(crate) ' + item(resources_source, 'fn target_render_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn skip_quarantined_render_slots(')
+    + '\npub(crate) ' + item(resources_source, 'fn quarantine_required_render_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn target_render_slots_for(')
     + '\npub(crate) ' + item(resources_source, 'const fn optional_ext_mem_reserve(')
     + '\npub(crate) ' + item(resources_source, 'const fn render_ext_tier_bytes(')
@@ -6073,6 +6137,7 @@ render_burst_lines = (
 )
 prepare_fn = item(resources_source, 'pub(crate) fn prepare(')
 for needle in (
+    'quarantine_required_render_slots(hints.quarantined_render_mask)',
     'required_for_quarantine',
     'optional_ext_admitted(',
     'pb_heap_ext_eligible(',
@@ -6080,6 +6145,9 @@ for needle in (
     'fw_va_remaining()',
 ):
     assert needle in prepare_fn, f'Cache::prepare must enforce {needle}'
+assert 'skip_quarantined_render_slots(' not in prepare_fn, (
+    'Cache::prepare must not use live_need with skip_quarantined_render_slots for quarantine exemption'
+)
 assert 'pub(crate) fn fw_va_remaining(' in object_source and 'impl Drop for Objects' in object_source, (
     'g16/object.rs must track and release private FW_ALLOC VA usage'
 )
