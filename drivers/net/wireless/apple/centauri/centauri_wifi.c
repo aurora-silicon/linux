@@ -1540,13 +1540,15 @@ static void drain(struct centauri_wifi *wifi)
 
 static int command_reply_control(struct centauri_wifi *wifi, u32 id, const void *payload,
 				 size_t size, void *reply, size_t *reply_size,
-				 bool pm_command)
+				 bool pm_command, bool *submitted)
 {
 	u16 slot = wifi->command_head, sequence = ++wifi->sequence;
 	u8 *packet, *descriptor;
 	unsigned long deadline = jiffies + msecs_to_jiffies(1500);
 	int ret;
 
+	if (submitted)
+		*submitted = false;
 	if (READ_ONCE(wifi->transport_paused) && !pm_command)
 		return -EBUSY;
 	if (size + 24 > BUFFER_SIZE)
@@ -1576,6 +1578,8 @@ static int command_reply_control(struct centauri_wifi *wifi, u32 id, const void 
 	wifi->reply_size = 0;
 	dma_wmb();
 	writel(1, wifi->a.bar + 0x1004);
+	if (submitted)
+		*submitted = true;
 	do {
 		drain_control(wifi, pm_command);
 		if (readl(wifi->a.bar + 8) != 2) {
@@ -1611,15 +1615,17 @@ out:
 }
 
 static int command_control(struct centauri_wifi *wifi, u32 id, const void *payload,
-			   size_t size, bool pm_command)
+			   size_t size, bool pm_command, bool *submitted)
 {
-	return command_reply_control(wifi, id, payload, size, NULL, NULL, pm_command);
+	return command_reply_control(wifi, id, payload, size, NULL, NULL,
+				     pm_command, submitted);
 }
 
 static int command_reply(struct centauri_wifi *wifi, u32 id, const void *payload,
 			 size_t size, void *reply, size_t *reply_size)
 {
-	return command_reply_control(wifi, id, payload, size, reply, reply_size, false);
+	return command_reply_control(wifi, id, payload, size, reply, reply_size,
+				     false, NULL);
 }
 
 /*
@@ -1645,7 +1651,7 @@ bool centauri_wifi_stalled(struct centauri *c)
 
 static int command(struct centauri_wifi *wifi, u32 id, const void *payload, size_t size)
 {
-	return command_control(wifi, id, payload, size, false);
+	return command_control(wifi, id, payload, size, false, NULL);
 }
 
 static int station_configure(struct centauri_wifi *wifi, const u8 *address)
@@ -5001,16 +5007,21 @@ static u32 alpha_sleep_status(struct centauri_wifi *wifi)
 	return le32_to_cpu(READ_ONCE(*(__le32 *)(wifi->a.context + 0x70)));
 }
 
-static int alpha_transport_state(struct centauri_wifi *wifi, bool asleep)
+static int alpha_transport_state(struct centauri_wifi *wifi, bool asleep,
+				 bool *posted)
 {
 	u32 status;
 	int ret;
 
 	lockdep_assert_held(&wifi->lock);
+	if (posted)
+		*posted = false;
 	if (readl(wifi->a.bar + 8) != 2 || readl(wifi->a.bar + 0xc) != 2)
 		return -EIO;
 	dma_wmb();
 	writel(asleep ? 3 : 0, wifi->a.bar + 0x1024);
+	if (posted)
+		*posted = true;
 	ret = read_poll_timeout(alpha_sleep_status, status,
 				(asleep ? status == 3 : status <= 1) ||
 				readl(wifi->a.bar + 8) != 2,
@@ -5029,7 +5040,7 @@ static int alpha_transport_state(struct centauri_wifi *wifi, bool asleep)
 #define CEN_HOST_EVENTS_FULL	91
 
 static int alpha_host_power_send(struct centauri_wifi *wifi, bool asleep,
-				 u8 event_count)
+				 u8 event_count, bool *posted)
 {
 	static const u8 sleep_events[] = { 24, 26, 27, 15, 51, 8, 9, 10, 84 };
 	u8 payload[3 + 5 + 4 + 1 + CEN_HOST_EVENTS_FULL] = {};
@@ -5040,6 +5051,8 @@ static int alpha_host_power_send(struct centauri_wifi *wifi, bool asleep,
 	int ret;
 
 	lockdep_assert_held(&wifi->lock);
+	if (posted)
+		*posted = false;
 	if (readl(wifi->a.bar + 8) != 2)
 		return -EIO;
 	if (asleep) {
@@ -5054,7 +5067,7 @@ static int alpha_host_power_send(struct centauri_wifi *wifi, bool asleep,
 			events[i + 1] = i;
 	}
 	append_tlv(payload, &size, 280, events, 1 + event_count);
-	ret = command_control(wifi, 6, payload, size, true);
+	ret = command_control(wifi, 6, payload, size, true, posted);
 	dev_dbg(&wifi->control->pdev->dev,
 		"Alpha firmware host %s (events=%u tlv280=%u): ret=%d status=%u exec=%u\n",
 		asleep ? "sleep" : "awake", events[0], 1 + event_count, ret,
@@ -5062,18 +5075,21 @@ static int alpha_host_power_send(struct centauri_wifi *wifi, bool asleep,
 	return ret;
 }
 
-static int alpha_host_power(struct centauri_wifi *wifi, bool asleep)
+static int alpha_host_power(struct centauri_wifi *wifi, bool asleep,
+			    bool *posted)
 {
 	u16 full_status;
 	int ret;
 
 	if (asleep)
-		return alpha_host_power_send(wifi, true, CEN_HOST_EVENTS_LEGACY);
+		return alpha_host_power_send(wifi, true, CEN_HOST_EVENTS_LEGACY,
+					     posted);
 
-	ret = alpha_host_power_send(wifi, false, CEN_HOST_EVENTS_FULL);
+	ret = alpha_host_power_send(wifi, false, CEN_HOST_EVENTS_FULL, posted);
 	if (ret == -EREMOTEIO && readl(wifi->a.bar + 8) == 2) {
 		full_status = wifi->reply_status;
-		ret = alpha_host_power_send(wifi, false, CEN_HOST_EVENTS_LEGACY);
+		ret = alpha_host_power_send(wifi, false, CEN_HOST_EVENTS_LEGACY,
+					    posted);
 		if (!ret && !wifi->host_events_fallback_logged) {
 			wifi->host_events_fallback_logged = true;
 			dev_info(&wifi->control->pdev->dev,
@@ -5094,13 +5110,13 @@ static int alpha_resume_locked(struct centauri_wifi *wifi)
 	    !READ_ONCE(wifi->transport_paused))
 		return 0;
 	if (wifi->transport_sleep_sent) {
-		ret = alpha_transport_state(wifi, false);
+		ret = alpha_transport_state(wifi, false, NULL);
 		if (ret)
 			return ret;
 		wifi->transport_sleep_sent = false;
 	}
 	if (wifi->host_sleep_sent) {
-		ret = alpha_host_power(wifi, false);
+		ret = alpha_host_power(wifi, false, NULL);
 		if (ret)
 			return ret;
 		wifi->host_sleep_sent = false;
@@ -5166,6 +5182,8 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
 	bool request_recovery = false;
+	bool host_posted = false;
+	bool transport_posted = false;
 	const char *recovery_why = NULL;
 	int ret, restore;
 
@@ -5209,11 +5227,12 @@ static int centauri_wifi_suspend_alpha(struct centauri *c)
 	cancel_delayed_work_sync(&wifi->link_work);
 
 	mutex_lock(&wifi->lock);
-	ret = alpha_host_power(wifi, true);
-	if (!ret) {
+	ret = alpha_host_power(wifi, true, &host_posted);
+	if (!ret || (host_posted && ret != -EREMOTEIO))
 		wifi->host_sleep_sent = true;
-		ret = alpha_transport_state(wifi, true);
-		if (!ret)
+	if (!ret) {
+		ret = alpha_transport_state(wifi, true, &transport_posted);
+		if (!ret || transport_posted)
 			wifi->transport_sleep_sent = true;
 	}
 	if (ret) {

@@ -172,6 +172,41 @@ static void centauri_suspend_host_power_fail_unwind_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, centauri_wifi_stalled(f->c));
 }
 
+static void centauri_suspend_transport_posted_timeout_test(struct kunit *test)
+{
+	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
+	bool posted = true;
+
+	f->wifi->configured = true;
+	f->bar[2] = 2;
+	f->bar[3] = 0;
+
+	/* Pre-post IPC stage failure leaves posted false and does not write BAR. */
+	mutex_lock(&f->wifi->lock);
+	KUNIT_EXPECT_EQ(test, alpha_transport_state(f->wifi, true, &posted), -EIO);
+	KUNIT_EXPECT_FALSE(test, posted);
+	KUNIT_EXPECT_EQ(test, f->bar[0x1024 / 4], 0U);
+
+	/*
+	 * Healthy Alpha/IPC with no sleep ack posts 3, times out with posted=true,
+	 * and alpha_resume_locked() writes the inverse wake (0) before unpausing.
+	 */
+	f->bar[3] = 2;
+	f->wifi->transport_paused = true;
+	KUNIT_EXPECT_EQ(test, alpha_transport_state(f->wifi, true, &posted),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, posted);
+	KUNIT_EXPECT_EQ(test, f->bar[0x1024 / 4], 3U);
+
+	f->wifi->transport_sleep_sent = true;
+	KUNIT_EXPECT_EQ(test, alpha_resume_locked(f->wifi), 0);
+	mutex_unlock(&f->wifi->lock);
+
+	KUNIT_EXPECT_EQ(test, f->bar[0x1024 / 4], 0U);
+	KUNIT_EXPECT_FALSE(test, f->wifi->transport_sleep_sent);
+	KUNIT_EXPECT_FALSE(test, f->wifi->transport_paused);
+}
+
 static void centauri_resume_failure_recovery_test(struct kunit *test)
 {
 	struct centauri_pm_fixture *f = centauri_pm_fixture_alloc(test);
@@ -302,6 +337,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_connect_roam_state_test),
 	KUNIT_CASE(centauri_suspend_precheck_unwedged_test),
 	KUNIT_CASE(centauri_suspend_host_power_fail_unwind_test),
+	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),
 	KUNIT_CASE(centauri_resume_failure_recovery_test),
 	KUNIT_CASE(centauri_suspend_cancels_active_scan_test),
 	{}
