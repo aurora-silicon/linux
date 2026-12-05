@@ -616,6 +616,13 @@ apple_connector_detect(struct drm_connector *connector, bool force)
 		connector_status_connected : connector_status_disconnected;
 }
 
+void apple_connector_queue_release_crtc(struct apple_connector *apple_connector)
+{
+	if (!apple_connector->port_encoder)
+		return;
+	schedule_work(&apple_connector->release_crtc_wq);
+}
+
 static void apple_connector_oob_hotplug(struct drm_connector *connector,
 					enum drm_connector_status status)
 {
@@ -624,7 +631,7 @@ static void apple_connector_oob_hotplug(struct drm_connector *connector,
 	if (status == connector_status_connected)
 		dcp_dptx_connect_oob(apple_connector->dcp, 0);
 	else if (status == connector_status_disconnected)
-		dcp_dptx_disconnect_oob(apple_connector->dcp, 0);
+		dcp_dptx_unplug_oob(apple_connector->dcp, 0);
 	else if (status == connector_status_unknown)
 		dcp_retrain_oob(apple_connector);
 	else
@@ -1283,6 +1290,7 @@ static void appledrm_connector_cleanup(struct drm_connector *connector)
 	struct apple_connector *apple_connector = to_apple_connector(connector);
 
 	/* Queued by the last disconnect at shutdown; they use the connector. */
+	cancel_work_sync(&apple_connector->release_crtc_wq);
 	cancel_work_sync(&apple_connector->hotplug_wq);
 	cancel_work_sync(&apple_connector->bl_sync_wq);
 	cancel_work_sync(&apple_connector->bl_commit_wq);
@@ -1799,6 +1807,7 @@ static int apple_connector_create(struct drm_device *drm,
 	apple_connector_backlight_init(connector);
 	/* before anything can fail: cleanup cancels it */
 	INIT_WORK(&connector->hotplug_wq, dcp_hotplug);
+	INIT_WORK(&connector->release_crtc_wq, apple_connector_release_crtc);
 	drm_connector_helper_add(&connector->base,
 				 &apple_connector_helper_funcs);
 	if (attach_fwnode)
@@ -2159,6 +2168,7 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		apple_connector_backlight_init(connector);
 		/* before anything can fail: cleanup cancels it */
 		INIT_WORK(&connector->hotplug_wq, dcp_hotplug);
+		INIT_WORK(&connector->release_crtc_wq, apple_connector_release_crtc);
 		drm_connector_helper_add(&connector->base,
 					 &apple_connector_helper_funcs);
 
@@ -2360,6 +2370,7 @@ static void apple_drm_quiesce_connectors(struct drm_device *drm)
 		 * has drained RTKit. Stop their users before releasing endpoints,
 		 * clocks and IOMMUs, and reject enqueues during that release.
 		 */
+		disable_work_sync(&apple_connector->release_crtc_wq);
 		disable_work_sync(&apple_connector->hotplug_wq);
 		disable_work_sync(&apple_connector->bl_sync_wq);
 		disable_work_sync(&apple_connector->bl_commit_wq);
@@ -3138,9 +3149,14 @@ static int __init appledrm_register(void)
 	ret = register_pm_notifier(&apple_drm_pm_nb);
 	if (ret)
 		goto destroy_wq;
+	ret = dcp_fabric_pm_register();
+	if (ret)
+		goto unregister_pm;
 	ret = platform_driver_register(&apple_platform_driver);
 	if (!ret)
 		return 0;
+	dcp_fabric_pm_unregister();
+unregister_pm:
 	unregister_pm_notifier(&apple_drm_pm_nb);
 destroy_wq:
 	destroy_workqueue(apple_drm_pm_wq);
@@ -3162,6 +3178,7 @@ static void __exit appledrm_unregister(void)
 #endif
 	dcp_unregister();
 	platform_driver_unregister(&apple_platform_driver);
+	dcp_fabric_pm_unregister();
 	unregister_pm_notifier(&apple_drm_pm_nb);
 	destroy_workqueue(apple_drm_pm_wq);
 }
