@@ -603,7 +603,8 @@ ASAHI_TESTS = {
                                    'm5-cached-nodes', 'm5-cached-descriptors', 'm5-cached-queue-records',
                                    'uncached-g17p-queue-records', 'rebound-work-slot', 'retarget-same-vm',
                                    'unbound-channel', 'uncached-g17p-nodes', 'defer-unexposed',
-                                   'unexposed-head'), []),
+                                   'unexposed-head', 'queue-records-no-flush', 'queue-records-early-flush',
+                                   'queue-records-until-stop'), []),
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
                                    'check-outside-lock'), []),
