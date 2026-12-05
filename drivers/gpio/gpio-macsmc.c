@@ -15,6 +15,7 @@
 #include <linux/mfd/macsmc.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/unaligned.h>
 
 #define MAX_GPIO 64
@@ -34,6 +35,18 @@
 #define MACSMC_J700_RADIO_REG_ON_GPIO	8
 #define MACSMC_J700_RADIO_REG_ON_LO	0x800000
 #define MACSMC_J700_RADIO_REG_ON_HI	0x80000
+
+/*
+ * Fallback for device trees that predate apple,output-templates on gP13: on
+ * the T8132 boards (apple_t8132_managed_radio()) and the J716s, gP13 is the
+ * radio's power line (ADT /amfm/function-reg_on, on the J716s the N1's
+ * pci-bridge0 function-reset), written as this template with the level in its
+ * low bits and with no readback. A tree that lists gP13 in
+ * apple,output-templates always wins. Remove once a boot loader release that
+ * ships the DTB with the property is the oldest one supported.
+ */
+#define MACSMC_LEGACY_RADIO_REG_ON_GPIO		0x13
+#define MACSMC_LEGACY_RADIO_REG_ON_TEMPLATE	0x00800000
 
 /*
  * Commands 0-6 are, presumably, the intended API.
@@ -543,6 +556,16 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "invalid GPIO command templates\n");
+
+	if (smcgp->base_key == (smc_key)_SMC_KEY("gP\0\0") &&
+	    !macsmc_gpio_has_output_template(smcgp, MACSMC_LEGACY_RADIO_REG_ON_GPIO) &&
+	    (apple_t8132_managed_radio() || of_machine_is_compatible("apple,j716s"))) {
+		smcgp->output_template[MACSMC_LEGACY_RADIO_REG_ON_GPIO] =
+			MACSMC_LEGACY_RADIO_REG_ON_TEMPLATE;
+		set_bit(MACSMC_LEGACY_RADIO_REG_ON_GPIO, smcgp->output_template_valid);
+		set_bit(MACSMC_LEGACY_RADIO_REG_ON_GPIO, smcgp->output_write_only);
+		dev_info(&pdev->dev, "gP13: no template in the device tree, using the built-in one\n");
+	}
 
 	smcgp->first_index = macsmc_gpio_find_first_gpio_index(smcgp);
 	if (smcgp->first_index < 0)
