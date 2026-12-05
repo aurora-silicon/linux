@@ -65,16 +65,46 @@ struct input_dev { struct hid_device *data; };
 struct effect_job { int effect_type, lock; struct work_struct work;
     struct hid_device *taptic_hdev; u8 strength, softness; };
 struct ff_effect { int id; struct { struct { u16 hid_usage, intensity; } haptic; } u; };
+struct magicmouse_haptic_motion { u32 press_boost_permille; u32 stationary_pressure; };
 struct magicmouse_sc { struct hid_haptic_device *haptics; bool haptic_button_down, haptic_deep_down, haptic_suspended;
     int haptic_lock;
+    struct magicmouse_haptic_motion haptic_motion;
     struct { bool read; u8 len, body[63]; } fw_click[2];
-    struct work_struct haptic_press_work, haptic_release_work, haptic_deep_work, haptic_deep_release_work;
+    struct work_struct haptic_press_work, haptic_release_work, haptic_deep_work, haptic_deep_release_work, haptic_mode_work;
     struct effect_job *haptic_effects; struct hid_device *hdev;
     struct delayed_work work; bool work_held; };
 typedef int pm_message_t;
+enum magicmouse_click_level {
+    MAGICMOUSE_CLICK_LIGHT = 0,
+    MAGICMOUSE_CLICK_MEDIUM = 1,
+    MAGICMOUSE_CLICK_FIRM = 2,
+};
+#define MAGICMOUSE_PRESS_THRESHOLD_DEFAULT 100
+#define MAGICMOUSE_RELEASE_THRESHOLD_DEFAULT 40
+#define MAGICMOUSE_DEEP_THRESHOLD_DEFAULT 200
+#define MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT 150
 static bool haptic_press;
+static __attribute__((unused)) enum magicmouse_click_level haptic_click_level = MAGICMOUSE_CLICK_MEDIUM;
 static unsigned haptic_press_threshold=100, haptic_release_threshold=40;
 static unsigned haptic_deep_threshold=200, haptic_deep_release_threshold=150;
+static __attribute__((unused)) bool haptic_press_threshold_set, haptic_release_threshold_set;
+static __attribute__((unused)) bool haptic_deep_threshold_set, haptic_deep_release_threshold_set;
+static u16 magicmouse_haptic_threshold(unsigned configured, bool explicit, enum magicmouse_click_level level) {
+    (void)explicit; (void)level; return configured;
+}
+static void magicmouse_haptic_motion_reset(struct magicmouse_haptic_motion *state) {
+    memset(state, 0, sizeof(*state));
+}
+static u32 magicmouse_haptic_effective_press_threshold(u16 press_thr, const struct magicmouse_haptic_motion *state) {
+    if (!press_thr || !state || !state->press_boost_permille)
+        return press_thr;
+    return (u32)(((unsigned long long)press_thr * (1000ULL + state->press_boost_permille) + 500ULL) / 1000ULL);
+}
+static bool magicmouse_haptic_should_press(u32 pressure, u16 press_thr, const struct magicmouse_haptic_motion *state) {
+    if (pressure >= magicmouse_haptic_effective_press_threshold(press_thr, state))
+        return true;
+    return press_thr && state && state->stationary_pressure >= press_thr;
+}
 static void cancel_work_sync(struct work_struct *w) { w->cancels++; }
 static bool queue_work(void *q, struct work_struct *w) { (void)q; w->queued++; return true; }
 static void flush_workqueue(void *q) { (void)q; }
@@ -142,7 +172,8 @@ static int hid_driver_resume(struct hid_device *h) {
 CASES = r'''
 int main(void) {
     struct hid_haptic_device hap = {.mode = HID_HAPTIC_MODE_HOST, .wq = &hap};
-    struct magicmouse_sc m = {.haptics = &hap, .haptic_button_down = true, .haptic_deep_down = true};
+    struct magicmouse_sc m = {.haptics = &hap, .haptic_button_down = true, .haptic_deep_down = true,
+                              .haptic_motion = {.press_boost_permille = 2500}};
     struct hid_device h0 = {.data = &m, .id = 0}, h4 = {.id = 4}, h8 = {.id = 8};
     struct effect_job effects[FF_MAX_EFFECTS] = {0};
     actuator = &h0;
@@ -155,7 +186,7 @@ int main(void) {
     assert(!dockchannel_hid_resume(&d) && !t.suspended && !m.haptic_suspended);
     /* A cached host mode is not trusted: device mode is asserted once the transport is up. */
     assert(hap.mode == HID_HAPTIC_MODE_DEVICE && switches == 1 && switched_to == HID_HAPTIC_MODE_DEVICE);
-    assert(!m.haptic_button_down && !m.haptic_deep_down && key_releases == 1);
+    assert(!m.haptic_button_down && !m.haptic_deep_down && !m.haptic_motion.press_boost_permille && key_releases == 1);
     assert(suspends[0] == 1 && resumes[0] == 1 && resumes[8] == 1);
     /* A later HID failure rolls back only the drivers that suspended. */
     suspend_error_at = 4;
@@ -205,6 +236,12 @@ int main(void) {
     effects[0].effect_type=HID_HP_WAVEFORMPRESS; hap.mode=HID_HAPTIC_MODE_HOST;
     assert(!apple_taptic_erase(&input,0) && !effects[0].effect_type && !switches);
     assert(!dockchannel_hid_resume(&d) && !m.haptic_suspended);
+    /* Erasing the last FF effect while awake must keep HOST mode if haptic_press is on. */
+    haptic_press = true; hap.mode = HID_HAPTIC_MODE_HOST; switches = 0;
+    effects[0].effect_type = HID_HP_WAVEFORMPRESS;
+    assert(!apple_taptic_erase(&input, 0) && !effects[0].effect_type);
+    assert(hap.mode == HID_HAPTIC_MODE_HOST && !switches);
+    haptic_press = false;
     /* Default device mode adds no I/O; loaded FF effects still request host. */
     haptic_press=false; hap.mode=HID_HAPTIC_MODE_DEVICE; switches=0;
     assert(!dockchannel_hid_suspend(&d) && !dockchannel_hid_resume(&d) && !switches);

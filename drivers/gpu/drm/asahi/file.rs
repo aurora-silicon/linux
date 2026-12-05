@@ -164,7 +164,6 @@ struct Vm {
     vm: mmu::Vm,
     user_range: Range<u64>,
     kernel_range: Range<u64>,
-    _dummy_mapping: mmu::KernelMapping,
     gpu: Arc<dyn gpu::Gpu>,
 }
 
@@ -177,20 +176,17 @@ impl Drop for Vm {
             // object must not outlive the client's VM handle.
             status.release_mirror();
         }
-        // Tracked jobs can outlive their file's VM handle: their last guard runs the
-        // teardown once no accepted work can still dereference the mappings. On
-        // untracked VMs this unmaps every user GPUVA at once without allocating or
+        // Accepted jobs retain mappings until firmware completion or GPU stop.
+        // On idle VMs this unmaps every user GPUVA at once without allocating or
         // charging split nodes, so teardown succeeds even at the client's memory limit.
         if let Err(error) = self
             .vm
             .unmap_user_ranges(self.user_range.clone(), self.kernel_range.clone())
         {
-            pr_err!("Vm::Drop: user unmap failed: {:?}\n", error);
+            pr_err!("Vm::Drop: deferred user unmap failed: {:?}\n", error);
         }
         self.vm.bo_deferred_cleanup();
-        if self.vm.status().is_some() {
-            self.gpu.vm_closed(&self.vm);
-        }
+        self.gpu.vm_closed(&self.vm);
     }
 }
 
@@ -642,11 +638,8 @@ impl File {
             return Err(ENODEV);
         }
 
-        let memory_limits = memacct::LEDGER.limits();
         let mut params = uapi::drm_asahi_params_global {
             features: 0,
-            memory_limit: memory_limits.device,
-            client_memory_limit: memory_limits.client,
 
             vm_start: file.inner().user_range.start,
             vm_end: file.inner().user_range.end,
@@ -662,6 +655,10 @@ impl File {
 
         gpu.get_params(&mut params)?;
 
+        let memory_limits = memacct::LEDGER
+            .exported_limits(params.features & uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64 != 0);
+        params.memory_limit = memory_limits.device;
+        params.client_memory_limit = memory_limits.client;
         params.features |= gpu.feature_flags();
         // Every backend admits the USC cache invalidate in the VDM root barrier.
         params.features |= uapi::DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE as u64;
@@ -798,13 +795,14 @@ impl File {
         let file_id = file.inner().id;
         let vm = gpu
             .new_vm_for_file(kernel_range.clone(), file_id, &file.inner().mem)?
-            .with_memory_client(file.inner().mem.clone());
+            .with_memory_client(file.inner().mem.clone())
+            .with_job_lifetime()?;
         // G16 registers a retained backend owner before returning this VM. Any later
         // allocation can fail before file::Vm exists to run its normal close path.
         let failed_vm = ScopeGuard::new_with_data(
             (vm.clone(), user_range.clone(), kernel_range.clone()),
             |(vm, user_range, kernel_range)| {
-                if gpu.tracked_submission() && vm.status().is_some() && !vm.is_closed() {
+                if !vm.is_closed() {
                     vm.close_idle_reclaim();
                     if let Err(error) = vm.unmap_user_ranges(user_range, kernel_range) {
                         pr_err!("VM create: closing unpublished VM failed: {:?}\n", error);
@@ -870,6 +868,7 @@ impl File {
             mmu::PROT_GPU_SHARED_RW,
             true,
         )?;
+        vm.retain_mapping(dummy_mapping)?;
 
         mod_dev_dbg!(device, "[File {} VM {}]: VM created\n", file_id, id);
         resv.fill(KBox::new(
@@ -884,7 +883,6 @@ impl File {
                 vm,
                 user_range,
                 kernel_range,
-                _dummy_mapping: dummy_mapping,
                 gpu: gpu.clone(),
             },
             GFP_KERNEL,
@@ -951,15 +949,18 @@ impl File {
         };
 
         let size = gem::checked_object_size(data.size.try_into()?)?;
-        let commit = memacct::LEDGER
-            .admit(&file.inner().mem, size as u64)
-            .inspect_err(|_| {
-                cls_pr_debug!(
-                    Errors,
-                    "gem_create: {:#x} bytes refused by the GPU memory limits\n",
-                    size
-                );
-            })?;
+        let admitted = if reclaim_cpu {
+            memacct::LEDGER.admit_reclaimable(&file.inner().mem, size as u64)
+        } else {
+            memacct::LEDGER.admit(&file.inner().mem, size as u64)
+        };
+        let commit = admitted.inspect_err(|_| {
+            cls_pr_debug!(
+                Errors,
+                "gem_create: {:#x} bytes refused by the GPU memory limits\n",
+                size
+            );
+        })?;
         // Large G17 user objects are populated in full by the first VM_BIND.
         // Let them release clean page cache, but do not swap out the rest of
         // the system for them folio by folio. Userspace can evict its BO
@@ -1236,7 +1237,7 @@ impl File {
         let count = usize::try_from(data.num_binds)?;
         let stride = usize::try_from(data.stride)?;
         let size = stride.checked_mul(count).ok_or(EOVERFLOW)?;
-        let mut bytes = KVec::new();
+        let mut bytes = KVVec::new();
         UserSlice::new(UserPtr::from_addr(data.userptr as usize), size)
             .reader()
             .read_all(&mut bytes, GFP_KERNEL)?;
@@ -1305,7 +1306,6 @@ impl File {
             if op.offset.checked_add(accessed).ok_or(EINVAL)? > u64::try_from(object.size())? {
                 return Err(EINVAL);
             }
-            vm.validate_context_binding(op.addr, op.range, single_page)?;
             batch.push_map(vm.prepare_bind_object(
                 &object,
                 op.addr,
@@ -1777,21 +1777,15 @@ impl File {
             return Err(EINVAL);
         }
 
-        // REALTIME stays reserved. HIGH needs CAP_SYS_NICE or DRM master, as amdgpu and
-        // panthor require for raised queue priority; EACCES lets userspace fall back to MEDIUM.
+        // REALTIME stays reserved. HIGH needs CAP_SYS_NICE, DRM master on this device, or active
+        // KMS master on a display card (split KMS/render compositors open the render node); EACCES
+        // lets unprivileged userspace fall back to MEDIUM.
         if data.priority == uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME {
             cls_pr_debug!(Errors, "queue_create: Invalid priority\n");
             return Err(EINVAL);
         }
-        // Keep support tied to a backend and admitted profile. G13/G14 and
-        // unqualified M3 profiles retain their previous rejection.
-        let high_supported = reg_data.gpu.as_any().is::<crate::g17::Gpu>();
-        #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
-        let high_supported = high_supported || reg_data.gpu.as_any()
-            .downcast_ref::<crate::m3::m3_drm::Backend>()
-            .is_some_and(|gpu| gpu.supports_high_priority());
         if data.priority == uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_HIGH
-            && !high_supported
+            && !reg_data.gpu.supports_high_priority()
         {
             cls_pr_debug!(
                 Errors,
@@ -1803,10 +1797,11 @@ impl File {
             // SAFETY: capable() reads the current ioctl task's credentials.
             && !unsafe { bindings::capable(bindings::CAP_SYS_NICE as i32) }
             && !file.is_current_master()
+            && !drm::file::current_is_kms_master()
         {
             cls_pr_debug!(
                 Errors,
-                "queue_create: HIGH priority needs CAP_SYS_NICE or DRM master\n"
+                "queue_create: HIGH priority needs CAP_SYS_NICE, DRM master, or KMS master\n"
             );
             return Err(EACCES);
         }

@@ -3,6 +3,7 @@
 #include <linux/module.h>
 
 #include "iomfb-state.h"
+#include "iomfb_plane.h"
 
 static void dcp_mode_success_test(struct kunit *test)
 {
@@ -154,6 +155,27 @@ static void dcp_mode_withdraw_modeset_test(struct kunit *test)
  * do not. With the PMP acknowledged, or without a provider clock, nothing is
  * limited.
  */
+static void dcp_panel_sdr_colorspace_test(struct kunit *test)
+{
+	/* firmware 27 internal panel: sRGB primaries, as macOS tags its SDR desktop */
+	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, true, false, DCP_COLORSPACE_UNSPECIFIED),
+			DCP_COLORSPACE_BT709);
+	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, true, false, DCP_COLORSPACE_P3_D65),
+			DCP_COLORSPACE_BT709);
+	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, true, false, DCP_COLORSPACE_BT2020),
+			DCP_COLORSPACE_BT2020);
+	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, true, true, DCP_COLORSPACE_BT601),
+			DCP_COLORSPACE_BT601);
+	/* older firmware: the panel's own primaries, unchanged behaviour */
+	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, false, false, DCP_COLORSPACE_UNSPECIFIED),
+			DCP_COLORSPACE_P3_D65);
+	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(true, false, false, DCP_COLORSPACE_BT709),
+			DCP_COLORSPACE_BT709);
+	/* external displays keep their tag */
+	KUNIT_EXPECT_EQ(test, dcp_panel_sdr_colorspace(false, true, false, DCP_COLORSPACE_UNSPECIFIED),
+			DCP_COLORSPACE_UNSPECIFIED);
+}
+
 static void dcp_provider_clock_limits_test(struct kunit *test)
 {
 	const unsigned long provider = 360000000;
@@ -169,6 +191,7 @@ static void dcp_provider_clock_limits_test(struct kunit *test)
 
 static struct kunit_case dcp_mode_cases[] = {
 	KUNIT_CASE(dcp_provider_clock_limits_test),
+	KUNIT_CASE(dcp_panel_sdr_colorspace_test),
 	KUNIT_CASE(dcp_mode_success_test),
 	KUNIT_CASE(dcp_mode_failure_test),
 	KUNIT_CASE(dcp_mode_deferred_disconnect_test),
