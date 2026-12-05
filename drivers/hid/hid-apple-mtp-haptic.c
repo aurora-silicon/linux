@@ -105,15 +105,17 @@ EXPORT_SYMBOL_GPL(apple_taptic_switch_modes);
 /**
  * struct apple_taptic - state of one actuator
  * @lock: serialises the strength writes of probe, resume and sysfs, and
- *	guards the two arrays below
+ *	guards the fields below
  * @boot_strength: the firmware's own strength of the press and release
  *	waveforms, read before the first write so that it can be put back
+ * @boot_valid: whether each entry in @boot_strength has been captured
  * @user_strength: press and release strength set through the click_strength
  *	attribute, 0,0 when none is set
  */
 struct apple_taptic {
 	struct mutex lock; /* guards the strengths and their writes */
 	u8 boot_strength[2];
+	bool boot_valid[2];
 	u8 user_strength[2];
 };
 
@@ -186,7 +188,7 @@ static const u8 apple_taptic_waveforms[] = {
 };
 
 static int apple_taptic_set_strength(struct hid_device *haptic_hdev, u8 report,
-				     u8 strength, u8 *boot)
+				     u8 strength, u8 *boot, bool *boot_valid)
 {
 	u8 *buf __free(kfree) = kzalloc(APPLE_TAPTIC_WAVEFORM_MAX, GFP_KERNEL);
 	u8 orig;
@@ -204,10 +206,12 @@ static int apple_taptic_set_strength(struct hid_device *haptic_hdev, u8 report,
 		return -EPROTO;
 	orig = buf[APPLE_TAPTIC_WAVEFORM_STRENGTH];
 	if (!strength)
-		strength = *boot ?: orig;
+		strength = *boot_valid ? *boot : orig;
 	if (orig == strength) {
-		if (!*boot)
+		if (!*boot_valid) {
 			*boot = orig;
+			*boot_valid = true;
+		}
 		return 0;
 	}
 
@@ -219,8 +223,10 @@ static int apple_taptic_set_strength(struct hid_device *haptic_hdev, u8 report,
 	if (len < 0)
 		return len;
 
-	if (!*boot)
+	if (!*boot_valid) {
 		*boot = orig;
+		*boot_valid = true;
+	}
 
 	return 0;
 }
@@ -270,15 +276,18 @@ static int apple_taptic_set_click_strength(struct hid_device *haptic_hdev,
 			strength[i] = taptic->user_strength[i];
 
 	/* Nothing asked for and nothing to take back: leave the firmware alone. */
-	if (!strength[0] && !strength[1] && !taptic->boot_strength[0] &&
-	    !taptic->boot_strength[1])
+	if (!strength[0] && !strength[1] && !taptic->boot_valid[0] &&
+	    !taptic->boot_valid[1])
 		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(apple_taptic_waveforms); i++) {
+		if (!strength[i] && !taptic->boot_valid[i])
+			continue;
 		ret = apple_taptic_set_strength(haptic_hdev,
 						apple_taptic_waveforms[i],
 						strength[i],
-						&taptic->boot_strength[i]);
+						&taptic->boot_strength[i],
+						&taptic->boot_valid[i]);
 		if (ret) {
 			hid_warn(haptic_hdev,
 				 "cannot set the strength of click waveform 0x%02x (%d)\n",
@@ -309,18 +318,21 @@ static int apple_taptic_update_click_strength(struct hid_device *haptic_hdev,
 	}
 
 	/* Nothing asked for and nothing to take back: leave the firmware alone. */
-	if (!target[0] && !target[1] && !taptic->boot_strength[0] &&
-	    !taptic->boot_strength[1]) {
+	if (!target[0] && !target[1] && !taptic->boot_valid[0] &&
+	    !taptic->boot_valid[1]) {
 		memcpy(taptic->user_strength, new_strength,
 		       sizeof(taptic->user_strength));
 		return 0;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(apple_taptic_waveforms); i++) {
+		if (!target[i] && !taptic->boot_valid[i])
+			continue;
 		ret = apple_taptic_set_strength(haptic_hdev,
 						apple_taptic_waveforms[i],
 						target[i],
-						&taptic->boot_strength[i]);
+						&taptic->boot_strength[i],
+						&taptic->boot_valid[i]);
 		if (ret) {
 			hid_warn(haptic_hdev,
 				 "cannot set the strength of click waveform 0x%02x (%d)\n",
@@ -328,8 +340,11 @@ static int apple_taptic_update_click_strength(struct hid_device *haptic_hdev,
 			while (i--) {
 				u8 wf = apple_taptic_waveforms[i];
 
+				if (!prev[i] && !taptic->boot_valid[i])
+					continue;
 				rollback_ret = apple_taptic_set_strength(haptic_hdev, wf, prev[i],
-									 &taptic->boot_strength[i]);
+									 &taptic->boot_strength[i],
+									 &taptic->boot_valid[i]);
 				if (rollback_ret)
 					hid_warn(haptic_hdev,
 						 "cannot restore click waveform 0x%02x (%d)\n",
