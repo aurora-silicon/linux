@@ -549,6 +549,7 @@
 			<AIC_IRQ 0 216 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 217 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_gfx>;
+		status = "disabled";
 	};
 
 	m2_aes: aes@39b070000 {
