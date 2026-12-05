@@ -996,6 +996,113 @@ mod tests {
         assert_eq!(super::super::job::fence_status(&fail_fence), EBUSY.to_errno());
         Ok(())
     }
+
+    #[test]
+    fn completion_fence_status_reports_pending_success_and_error() -> Result {
+        unsafe extern "C" {
+            fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
+        }
+        let contexts = contexts();
+        let ok = independent(&contexts)?;
+        // SAFETY: `ok` owns a live dma_fence throughout these status reads.
+        assert_eq!(unsafe { asahi_g17_completion_fence_status(ok.raw()) }, 0);
+        ok.signal();
+        // SAFETY: As above.
+        assert_eq!(unsafe { asahi_g17_completion_fence_status(ok.raw()) }, 1);
+
+        let err = independent(&contexts)?;
+        err.set_error(EIO);
+        err.signal();
+        // SAFETY: `err` owns a live dma_fence throughout this status read.
+        assert_eq!(
+            unsafe { asahi_g17_completion_fence_status(err.raw()) },
+            EIO.to_errno()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cumulative_scope_skips_signaled_healthy_prior_but_retains_failed_prior() -> Result {
+        unsafe extern "C" {
+            fn asahi_g17_is_scope(fence: *mut bindings::dma_fence) -> bool;
+            fn asahi_g17_scope_children(
+                fence: *mut bindings::dma_fence,
+                children: *mut *mut bindings::dma_fence,
+            ) -> u32;
+        }
+        let binary_item = |syncobj: kernel::drm::syncobj::SyncObj| SyncItem {
+            fence: None,
+            syncobj,
+            chain_fence: None,
+            timeline_value: 0,
+            cumulative: None,
+            timeline: false,
+        };
+        let contexts = contexts();
+        let anchor = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let out = kernel::drm::syncobj::SyncObj::new_kunit()?;
+
+        // First cumulative submit at point 1 -> signals healthy.
+        let s1 = independent(&contexts)?;
+        let items1 = [cumulative_item(anchor.clone(), 1), binary_item(out.clone())];
+        let mut b1 = super::super::sync_output::SignalBundle::new(&items1, 0)?;
+        b1.publish(&Fence::from_fence(&s1), true)?;
+        let scope1 = out.fence_get().unwrap();
+        // SAFETY: `scope1` owns a live dma_fence reference.
+        assert!(unsafe { asahi_g17_is_scope(scope1.raw()) });
+        // SAFETY: `scope1.raw()` is a live dma_fence; `context` is immutable after init.
+        let scope1_ctx = unsafe { (*scope1.raw()).context };
+        s1.signal();
+        assert!(super::super::job::fence_status(&scope1) > 0);
+
+        // Second cumulative submit at point 2 after healthy prior: drops prior child
+        // while keeping the prior scope's fence context.
+        let s2 = independent(&contexts)?;
+        let items2 = [cumulative_item(anchor.clone(), 2), binary_item(out.clone())];
+        let mut b2 = super::super::sync_output::SignalBundle::new(&items2, 0)?;
+        b2.publish(&Fence::from_fence(&s2), true)?;
+        let scope2 = out.fence_get().unwrap();
+        // SAFETY: `scope2` owns a live dma_fence reference.
+        assert!(unsafe { asahi_g17_is_scope(scope2.raw()) });
+        // SAFETY: `scope2.raw()` is a live dma_fence; `context` is immutable after init.
+        assert_eq!(unsafe { (*scope2.raw()).context }, scope1_ctx);
+        let mut children = [core::ptr::null_mut(); 2];
+        // SAFETY: `scope2` is a verified live scope fence; release returned child refs.
+        let count = unsafe { asahi_g17_scope_children(scope2.raw(), children.as_mut_ptr()) };
+        for child in children.into_iter().take(count as usize) {
+            // SAFETY: Returned reference from `asahi_g17_scope_children`.
+            unsafe { bindings::dma_fence_put(child) };
+        }
+        assert_eq!(count, 1);
+
+        // Fail point 2 -> point 3 must retain the failed prior scope so error visibility
+        // and propagation stay intact while point 3's own submission is still pending.
+        s2.set_error(EIO);
+        s2.signal();
+        assert_eq!(super::super::job::fence_status(&scope2), EIO.to_errno());
+
+        let s3 = independent(&contexts)?;
+        let items3 = [cumulative_item(anchor.clone(), 3), binary_item(out.clone())];
+        let mut b3 = super::super::sync_output::SignalBundle::new(&items3, 0)?;
+        b3.publish(&Fence::from_fence(&s3), true)?;
+        let scope3 = out.fence_get().unwrap();
+        // SAFETY: `scope3` owns a live dma_fence reference.
+        assert!(unsafe { asahi_g17_is_scope(scope3.raw()) });
+        // SAFETY: `scope3.raw()` is a live dma_fence; `context` is immutable after init.
+        assert_eq!(unsafe { (*scope3.raw()).context }, scope1_ctx);
+        let mut children = [core::ptr::null_mut(); 2];
+        // SAFETY: `scope3` is a verified live scope fence; release returned child refs.
+        let count = unsafe { asahi_g17_scope_children(scope3.raw(), children.as_mut_ptr()) };
+        for child in children.into_iter().take(count as usize) {
+            // SAFETY: Returned reference from `asahi_g17_scope_children`.
+            unsafe { bindings::dma_fence_put(child) };
+        }
+        assert_eq!(count, 2);
+
+        s3.signal();
+        assert_eq!(super::super::job::fence_status(&scope3), EIO.to_errno());
+        Ok(())
+    }
 }
 impl Drop for Member {
     fn drop(&mut self) {
