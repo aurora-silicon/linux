@@ -344,14 +344,14 @@ impl Store {
         Ok(Some(value))
     }
 
-    pub(crate) fn read(&mut self, key: &Key) -> Result<Option<KVec<u8>>> {
-        let value = self.read_record(key)?;
-        if value.is_some() {
-            if let Some(guard) = self.guard.as_mut() {
-                guard.note_read(key);
-            }
+    pub(crate) fn read(&self, key: &Key) -> Result<Option<KVec<u8>>> {
+        self.read_record(key)
+    }
+
+    pub(crate) fn note_read_delivered(&mut self, key: &Key) {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.note_read(key);
         }
-        Ok(value)
     }
 
     pub(crate) fn write(&mut self, key: &Key, value: &[u8]) -> Result<()> {
