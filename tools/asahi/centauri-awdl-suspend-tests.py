@@ -44,11 +44,15 @@ struct pci_dev { struct device dev; };
 struct net_device { int unused; };
 struct centauri_awdl { int unused; };
 
+struct centauri_alpha { unsigned char *bar; };
+
 struct centauri_wifi {
 	int lock, fwlog_lock;
 	bool transport_paused, connected, connecting, disconnect_pending, stopping;
+	bool pm_failed, configured;
 	void *scan_request;
 	bool host_sleep_sent, transport_sleep_sent;
+	struct centauri_alpha a;
 	struct net_device *netdev;
 	int scan_work, connect_work, link_work;
 	struct centauri_awdl *awdl;
@@ -65,8 +69,13 @@ static struct centauri_awdl awdl;
 static struct centauri_wifi wifi;
 static struct centauri control = { .wifi = &wifi, .pdev = &pdev };
 static unsigned int awdl_suspends, awdl_resumes, host_power_calls, resumes;
-static int host_power_ret;
-static bool deep = true, busy_while_awdl_stops;
+static unsigned int scan_cancels, recoveries;
+static int host_power_ret, resume_ret;
+static bool deep = true, busy_while_awdl_stops, scan_sticks;
+/* Alpha's stage registers at BAR + 8 and + 0xc: 2 is the running stage. */
+static unsigned int bar_words[4];
+
+#define readl(p) (*(volatile unsigned int *)(p))
 
 static bool pm_suspend_via_firmware(void) { return deep; }
 static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
@@ -75,6 +84,20 @@ static void netif_tx_disable(struct net_device *n) { (void)n; }
 static void cancel_work_sync(int *w) { (void)w; assert(!wifi.lock); }
 static void cancel_delayed_work_sync(int *w) { (void)w; assert(!wifi.lock); }
 static void dev_err(struct device *d, const char *fmt, ...) { (void)d; (void)fmt; }
+
+static void cancel_scan(struct centauri_wifi *w)
+{
+	assert(w == &wifi && !wifi.lock);
+	scan_cancels++;
+	if (!scan_sticks)
+		w->scan_request = NULL;
+}
+
+static void centauri_recovery_request(struct centauri *c, const char *why)
+{
+	assert(c == &control && why && !wifi.lock);
+	recoveries++;
+}
 
 static void centauri_awdl_suspend(struct centauri_awdl *a)
 {
@@ -93,16 +116,18 @@ static void centauri_awdl_resume(struct centauri_awdl *a)
 	awdl_resumes++;
 }
 
-static int alpha_host_power(struct centauri_wifi *w, bool asleep)
+static int alpha_host_power(struct centauri_wifi *w, bool asleep, bool *posted)
 {
-	assert(w->lock && asleep);
+	assert(w->lock && asleep && posted);
 	host_power_calls++;
+	*posted = true;
 	return host_power_ret;
 }
 
-static int alpha_transport_state(struct centauri_wifi *w, bool asleep)
+static int alpha_transport_state(struct centauri_wifi *w, bool asleep, bool *posted)
 {
-	assert(w->lock && asleep);
+	assert(w->lock && asleep && posted);
+	*posted = true;
 	return 0;
 }
 
@@ -110,6 +135,8 @@ static int alpha_resume_locked(struct centauri_wifi *w)
 {
 	assert(w->lock);
 	resumes++;
+	if (resume_ret)
+		return resume_ret;
 	w->transport_paused = false;
 	return 0;
 }
@@ -118,11 +145,14 @@ static int alpha_resume_locked(struct centauri_wifi *w)
 TESTS = r'''
 static void reset(void)
 {
-	wifi = (struct centauri_wifi){ .netdev = &netdev, .awdl = &awdl };
+	bar_words[2] = bar_words[3] = 2;
+	wifi = (struct centauri_wifi){ .netdev = &netdev, .awdl = &awdl, .configured = true,
+				       .a.bar = (unsigned char *)bar_words };
 	awdl_suspends = awdl_resumes = host_power_calls = resumes = 0;
-	host_power_ret = 0;
+	scan_cancels = recoveries = 0;
+	host_power_ret = resume_ret = 0;
 	deep = true;
-	busy_while_awdl_stops = false;
+	busy_while_awdl_stops = scan_sticks = false;
 }
 
 int main(void)
@@ -140,9 +170,31 @@ int main(void)
 	assert(centauri_wifi_suspend(&control) == -EBUSY);
 	assert(awdl_suspends == 0 && awdl_resumes == 0);
 	reset();
-	wifi.scan_request = &wifi;
+	wifi.pm_failed = true;
 	assert(centauri_wifi_suspend(&control) == -EBUSY);
 	assert(awdl_suspends == 0 && awdl_resumes == 0);
+
+	/* A scan in flight is cancelled, and the sleep goes ahead. */
+	reset();
+	wifi.scan_request = &wifi;
+	assert(centauri_wifi_suspend(&control) == 0);
+	assert(scan_cancels == 1 && awdl_suspends == 1 && awdl_resumes == 0);
+	assert(wifi.transport_paused && !wifi.lock);
+
+	/* A scan that does not go away: refused, and AWDL comes back. */
+	reset();
+	wifi.scan_request = &wifi;
+	scan_sticks = true;
+	assert(centauri_wifi_suspend(&control) == -EBUSY);
+	assert(awdl_suspends == 1 && awdl_resumes == 1 && host_power_calls == 0);
+	assert(!wifi.transport_paused && !wifi.lock);
+
+	/* Alpha not in its running stage: refused, AWDL comes back, recovery asked. */
+	reset();
+	bar_words[2] = 0;
+	assert(centauri_wifi_suspend(&control) == -EIO);
+	assert(awdl_suspends == 1 && awdl_resumes == 1 && host_power_calls == 0);
+	assert(recoveries == 1 && !wifi.transport_paused && !wifi.lock);
 
 	/* s2idle: nothing is touched. */
 	reset();
@@ -169,7 +221,14 @@ int main(void)
 	host_power_ret = -EIO;
 	assert(centauri_wifi_suspend(&control) == -EIO);
 	assert(awdl_suspends == 1 && awdl_resumes == 1 && resumes == 1);
-	assert(!wifi.transport_paused && !wifi.lock);
+	assert(!wifi.transport_paused && !wifi.lock && !wifi.pm_failed && recoveries == 0);
+
+	/* The unwind fails too: AWDL still comes back, later sleeps refuse, recovery asked. */
+	reset();
+	host_power_ret = -EIO;
+	resume_ret = -ETIMEDOUT;
+	assert(centauri_wifi_suspend(&control) == -EIO);
+	assert(awdl_resumes == 1 && wifi.pm_failed && recoveries == 1 && !wifi.lock);
 
 	puts("centauri awdl suspend: PASS");
 	return 0;
@@ -188,8 +247,7 @@ MUTATIONS = {
         "\t\tcentauri_awdl_resume(wifi->awdl);\n",
         "centauri_wifi_suspend(&control) == -EBUSY"),
     'no-restart-on-failure': (
-        "\tif (ret)\n\t\tcentauri_awdl_resume(wifi->awdl);\n\treturn ret;",
-        "\treturn ret;", "awdl_resumes == 1"),
+        "\tif (ret)\n\t\tcentauri_awdl_resume(wifi->awdl);\n", "", "awdl_resumes == 1"),
     'ignore-disconnect-pending': (
         " || wifi->disconnect_pending", "", "centauri_wifi_suspend(&control) == -EBUSY"),
 }
@@ -204,7 +262,8 @@ def main():
     root = args.source_root or Path(__file__).resolve().parents[2]
     source = (root / "drivers/net/wireless/apple/centauri/centauri_wifi.c").read_text()
     production = "\n\n".join(block(source, name) for name in
-                              ("wifi_sleep_busy_locked", "centauri_wifi_suspend"))
+                              ("wifi_sleep_busy_locked", "centauri_wifi_suspend_alpha",
+                               "centauri_wifi_suspend"))
     if args.mutation:
         old, new, _ = MUTATIONS[args.mutation]
         if old not in production:
