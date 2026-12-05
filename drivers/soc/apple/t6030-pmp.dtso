@@ -109,7 +109,7 @@
 
 			pmp: pmp@350500000 {
 				compatible = "apple,t6030-pmp-v2", "apple,t6000-pmp-v2";
-				reg = <0x3 0x50500000 0x0 0x80000>,
+				reg = <0x3 0x50500000 0x0 0xc0000>,
 				      <0x3 0x50c00000 0x0 0x4000>;
 				reg-names = "pmp", "asc";
 				mboxes = <&pmp_mbox>;
