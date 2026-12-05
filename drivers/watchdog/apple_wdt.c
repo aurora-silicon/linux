@@ -101,6 +101,8 @@ struct apple_wdt {
 	void __iomem *deadline;	/* optional SMC AP deadline */
 	unsigned long clk_rate;
 	bool hib_backstop;
+	/* The WD2 route's low byte as the boot left it, without NO_AWL (J815: 0x10). */
+	u32 route_boot;
 };
 
 static unsigned int hibernation_restore_timeout =
@@ -146,6 +148,18 @@ static void apple_wdt_enable_reconfig(struct apple_wdt *wdt)
 	 */
 	apple_wdt_write_ap_config(wdt, APPLE_WDT_RECONFIG_NO_AWL |
 					 APPLE_WDT_RECONFIG_WD2);
+}
+
+/*
+ * Put the WD2 route back to what the boot left once WD2 is stopped. Left at
+ * NO_AWL | WD2 (the hibernation backstop's route), the next deep sleep ORs its
+ * sleep-commit route (0x20) on top of a route no healthy sleep has committed
+ * with (the boot leaves 0x10; macOS commits with 0x20).
+ */
+static void apple_wdt_route_off(struct apple_wdt *wdt)
+{
+	if (wdt->reconfig)
+		apple_wdt_write_ap_config(wdt, wdt->route_boot);
 }
 
 static void apple_wdt_deadline_disarm(struct apple_wdt *wdt)
@@ -271,6 +285,10 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 
 	writel_relaxed(0, wdt->regs + (wdt->reconfig ? APPLE_WDT_WD2_CTRL :
 						       APPLE_WDT_WD1_CTRL));
+	if (wdt->reconfig) {
+		(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
+		apple_wdt_route_off(wdt);
+	}
 
 	return 0;
 }
@@ -548,10 +566,13 @@ static void apple_wdt_hib_disarm(void)
 	if (!wdt || !wdt->hib_backstop)
 		return;
 
-	if (apple_wdt_use_smc_deadline(wdt))
+	if (apple_wdt_use_smc_deadline(wdt)) {
 		apple_wdt_deadline_disarm(wdt);
-	else
+	} else {
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
+		(void)readl(wdt->regs + APPLE_WDT_WD2_CTRL);
+		apple_wdt_route_off(wdt);
+	}
 	wdt->hib_backstop = false;
 	if (watchdog_active(&wdt->wdd))
 		apple_wdt_start(&wdt->wdd);
@@ -597,6 +618,8 @@ static int apple_wdt_probe(struct platform_device *pdev)
 					     resource_size(reconfig_res));
 		if (!wdt->reconfig)
 			return -ENOMEM;
+		wdt->route_boot = readl_relaxed(wdt->reconfig) & APPLE_WDT_RECONFIG_LOW_MASK &
+				  ~APPLE_WDT_RECONFIG_NO_AWL;
 	}
 
 	/* The SMC deadline replaces the WD2 route; it needs a reconfig register. */
