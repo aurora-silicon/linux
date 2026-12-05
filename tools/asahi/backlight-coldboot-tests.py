@@ -114,6 +114,8 @@ POWER_STUB(iomfb_poweron_v26_6_desktop)
 POWER_STUB(iomfb_v26_6_poweron)
 POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
+/* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
+POWER_STUB(dcp_hdmi_off_hold_end)
 static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
 static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
 static void cancel_work_sync(struct work_struct *p) { (void)p; }
@@ -122,6 +124,8 @@ static void dcp_relink_wake(int *r,unsigned g,unsigned long j) { (void)r;(void)g
 static void dcp_relink_link_up(int *r,unsigned g,unsigned long j) { (void)r;(void)g;(void)j; }
 static int dcp_dptx_connect(struct apple_dcp *p,int n) { (void)p;(void)n;return 0; }
 static void dcp_typec_claim(struct apple_dcp *p) { (void)p; }
+static int dcp_ext_idle_wake(struct apple_dcp *p) { (void)p;return 0; }
+static void dcp_hdmi_powered_on(struct apple_dcp *p) { (void)p; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void)n; }
 static unsigned long wait_for_completion_timeout(int *p,unsigned long n) { (void)p;return n; }
 static unsigned long msecs_to_jiffies(unsigned long n) { return n; }

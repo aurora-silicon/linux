@@ -85,6 +85,8 @@ static struct v4l2_ctrl_av1_tile_group_entry tile_copy[4];
 static void *kmemdup_array(const void *p,size_t n,size_t size,int f){(void)f;assert(n*size<=sizeof(tile_copy));memcpy(tile_copy,p,n*size);return tile_copy;}
 /* The run-time format check has its own KUnit suite (avd-fmt-test.c). */
 static int avd_check_run_image_fmt(void *ctx,enum avd_image_fmt f){(void)ctx;(void)f;return 0;}
+/* The tile grid check only applies to Interchange formats; these tests use linear ones. */
+static int avd_check_ix_grid(void *ctx,u32 width,u32 height){(void)ctx;(void)width;(void)height;return 0;}
 struct avd_dev {struct device *dev;};
 struct v4l2_pix_format_mplane {unsigned int width,height; struct {unsigned int sizeimage;} plane_fmt[1];};
 struct avd_ctx {struct avd_dev *dev; void *priv; int ctrl_hdl; struct {struct {struct {unsigned int width,height;} pix_mp;} fmt;} decoded_fmt;};
@@ -100,6 +102,8 @@ static unsigned long vb2_get_plane_payload(struct vb2_buffer *b,unsigned int p){
 static dma_addr_t vb2_dma_contig_plane_dma_addr(struct vb2_buffer *b,unsigned int p){assert(p==0);return b->dma;}
 static struct avd_decoded_buffer *vb2_to_avd_decoded_buf(struct vb2_buffer *b){return (void *)b;}
 static struct avd_decoded_buffer *avd_get_ref_buf(struct avd_ctx *ctx,struct vb2_v4l2_buffer *dst,uint64_t timestamp){(void)ctx;(void)dst;assert(timestamp==1000);lookup_calls++;return reference;}
+/* Reuse ordering, not the tail's layout or contents. */
+static void avd_av1_note_tail_ref(struct avd_ctx *ctx,const struct avd_decoded_buffer *dst,struct avd_decoded_buffer *ref){(void)ctx;(void)dst;(void)ref;}
 /* Like the real one, this hands the run its OUTPUT buffer. */
 static struct vb2_v4l2_buffer fixture_src;
 static void avd_run_preamble(struct avd_ctx *ctx,struct avd_run *run){(void)ctx;if(!run->bufs.src)run->bufs.src=&fixture_src;preamble_calls++;}

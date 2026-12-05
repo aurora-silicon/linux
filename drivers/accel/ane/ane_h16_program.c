@@ -362,20 +362,25 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 }
 EXPORT_SYMBOL_GPL(ane_h16_process_bindings);
 
-/* The kernel slot runs to the end of the section's last 16 KiB page of its region. */
-static u64 h16_kernel_reach(const struct ane_h16_hwx *hwx)
+/*
+ * Slot 1 carries __KERN_0 (to the end of its last 16 KiB page), or
+ * __TEXT,__const (exact section size) when the program has no kernel section.
+ */
+static u64 h16_section_reach(const struct ane_h16_hwx *hwx, enum ane_h16_region_kind kind,
+			     const struct ane_h16_hwx_section *section, bool pages)
 {
 	unsigned int i;
 
 	for (i = 0; i < hwx->region_count; i++) {
 		const struct ane_h16_hwx_region *r = &hwx->regions[i];
-		u64 offset = hwx->kernel.vm - r->vm;
+		u64 offset = section->vm - r->vm;
 
-		if (r->kind == ANE_H16_REGION_KERNEL && hwx->kernel.vm >= r->vm &&
-		    offset < r->size && hwx->kernel.size <= r->size - offset)
-			return ALIGN(offset + hwx->kernel.size, SZ_16K) - offset;
+		if (r->kind == kind && section->vm >= r->vm &&
+		    offset < r->size && section->size <= r->size - offset)
+			return pages ? ALIGN(offset + section->size, SZ_16K) - offset :
+				       section->size;
 	}
-	return hwx->kernel.size;
+	return section->size;
 }
 
 /*
@@ -386,16 +391,16 @@ static u64 h16_kernel_reach(const struct ane_h16_hwx *hwx)
  * (ane_h16_hwx_slot_base()), so every pair must name the resource whose HWX
  * address is that base. Kernel programs must bind the kernel: the legacy
  * tag 2 instead makes the H17 firmware assert and stop answering (H17
- * harness facts, kernel-table programs). In a slot-table (H14) program
- * without __KERN_0 the kernel resource is __TEXT/__const, which LOAD slot 1
+ * harness facts, kernel-table programs). In a program without __KERN_0
+ * (every H14 one) the kernel resource is __TEXT/__const, which LOAD slot 1
  * carries, and its records name it by slot 1.
  *
  * Each DMA base offset in the task stream is taken relative to the DVA of
  * the buffer bound to its slot, so every base must name a bound slot and
  * stay inside that buffer with the extent of its transfer: a surface's
  * declared size, the scratch's __bss size, or the kernel section to the end
- * of its last 16 KiB page, which is what the kernel slot maps (for H14,
- * the __TEXT/__const size). H15, H16 and H17 tasks write the H16 register
+ * of its last 16 KiB page, which is what the kernel slot maps (without
+ * one, the __TEXT/__const size). H15, H16 and H17 tasks write the H16 register
  * image (ane_hx_task_stream_dma_validate()); H14 tasks write their own
  * (ane_h14_task_stream_dma_validate()).
  */
@@ -453,11 +458,14 @@ int ane_h16_operation_validate(const struct ane_h16_hwx_snapshot *snapshot,
 			base = ane_h16_hwx_slot_base(hwx, c, slot);
 			if (tag == ANE_H16_RESOURCE_KERNEL && hwx->kernel.size) {
 				want = hwx->kernel.vm;
-				size = h16_kernel_reach(hwx);
+				size = h16_section_reach(hwx, ANE_H16_REGION_KERNEL,
+							 &hwx->kernel, true);
 				kernel_bound = true;
-			} else if (tag == ANE_H16_RESOURCE_KERNEL && hwx->slot_table) {
+			} else if (tag == ANE_H16_RESOURCE_KERNEL && !hwx->kernel.size &&
+				   hwx->constants.size) {
 				want = hwx->constants.vm;
-				size = hwx->constants.size;
+				size = h16_section_reach(hwx, ANE_H16_REGION_TEXT,
+							 &hwx->constants, false);
 			} else if (scratch && hwx->scratch.size && tag == scratch->index) {
 				want = scratch->hwx_vm;
 				size = hwx->scratch.size;
@@ -1645,6 +1653,29 @@ static int h16_gate_release(struct ane_h16_session *s)
 }
 
 /*
+ * Jiffies until gate_hold_ns has passed since the last EXECUTE ended,
+ * rounded up, so a hold that has not ended yet waits at least one tick.
+ * nsecs_to_jiffies() truncates: at HZ=250 any hold under 4 ms, the 2 ms
+ * default included, gave 0, and the work requeued itself at once until
+ * the hold ended, or for as long as an EXECUTE ran. The work closes the
+ * gate only once the hold has passed, never before; a run that comes early
+ * (the first tick can be closer than the hold) requeues for the rest. At
+ * HZ=250 a 2 ms hold therefore closes 2-6 ms after the last request, plus
+ * workqueue latency, in one or two runs. Caller holds the session lock.
+ */
+static unsigned long h16_gate_ticks(u64 ns)
+{
+	return (unsigned long)DIV_ROUND_UP_ULL(ns, TICK_NSEC);
+}
+
+static unsigned long h16_gate_delay(struct ane_h16_session *s)
+{
+	u64 elapsed = h16_now(s) - s->gate_last_ns;
+
+	return elapsed < s->gate_hold_ns ? h16_gate_ticks(s->gate_hold_ns - elapsed) : 0;
+}
+
+/*
  * The idle end of the hold: gating goes back on once gate_hold_ns passed
  * since the last EXECUTE ended. Caller holds the session lock. Returns 0
  * when gating is on (or was never held off), -EAGAIN while a newer request
@@ -1666,8 +1697,15 @@ static void h16_gate_work(struct work_struct *work)
 						 struct ane_h16_session, gate_work);
 
 	mutex_lock(s->lock);
+	/*
+	 * Still held: wait out the rest of the hold, or while a request runs
+	 * (its end re-arms the hold anyway) a whole one, never less than a
+	 * tick, so the work does not spin on the lock.
+	 */
 	if (!s->asleep && ane_h16_session_gate_expire(s) == -EAGAIN)
-		mod_delayed_work(system_dfl_wq, &s->gate_work, nsecs_to_jiffies(s->gate_hold_ns));
+		mod_delayed_work(system_dfl_wq, &s->gate_work,
+				 max(1UL, s->running ? h16_gate_ticks(s->gate_hold_ns) :
+						       h16_gate_delay(s)));
 	mutex_unlock(s->lock);
 }
 
@@ -2049,8 +2087,7 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 		/* Back-to-back requests find gating off; it goes on when idle. */
 		s->gate_last_ns = end;
 		if (s->lock)
-			mod_delayed_work(system_dfl_wq, &s->gate_work,
-					 nsecs_to_jiffies(s->gate_hold_ns));
+			mod_delayed_work(system_dfl_wq, &s->gate_work, h16_gate_delay(s));
 	}
 	s->transport->ops->read_barrier(s->transport->ctx);
 	memset(x, 0, sizeof(*x));
@@ -2469,9 +2506,14 @@ EXPORT_SYMBOL_GPL(ane_h16_session_close);
  * system sleep, freezably so the freezer can stop their task, and enter with
  * the session's serializing lock held.
  */
-int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
+int ane_h16_session_enter_hold(struct ane_h16_session *s, bool nonblock,
+			       bool *wake_held)
 {
+	bool held = false;
 	int ret;
+
+	if (wake_held)
+		*wake_held = false;
 
 	/*
 	 * O_NONBLOCK never invokes synchronous wake or waits for sleep/park
@@ -2493,9 +2535,28 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
 	for (;;) {
 		/* A parked engine comes up for its first request. */
 		if (READ_ONCE(s->parked) && s->ops->wake) {
-			ret = s->ops->wake(s->ctx);
-			if (ret && ret != -EAGAIN)
-				return ret;
+			ret = s->ops->wake(s->ctx, wake_held ? &held : NULL);
+			if (ret) {
+				ane_h16_session_wake_put(s, &held);
+				if (ret != -EAGAIN)
+					return ret;
+			}
+		}
+		/*
+		 * While holding a wake runtime-PM reference, check admission
+		 * directly under s->lock and drop the reference after
+		 * unlocking on any path that still needs to wait, so the
+		 * caller never enters wait_event_freezable() with it held.
+		 */
+		if (held) {
+			mutex_lock(s->lock);
+			if (!s->asleep && !s->parked) {
+				if (wake_held)
+					*wake_held = true;
+				return 0;
+			}
+			mutex_unlock(s->lock);
+			ane_h16_session_wake_put(s, &held);
 		}
 		ret = wait_event_freezable(s->wake, !READ_ONCE(s->asleep) ||
 					   (READ_ONCE(s->parked) && s->ops->wake &&
@@ -2503,10 +2564,16 @@ int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
 		if (ret)
 			return ret;
 		mutex_lock(s->lock);
-		if (!s->asleep)
+		if (!s->asleep && !s->parked)
 			return 0;
 		mutex_unlock(s->lock);
 	}
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_enter_hold);
+
+int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock)
+{
+	return ane_h16_session_enter_hold(s, nonblock, NULL);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_enter);
 

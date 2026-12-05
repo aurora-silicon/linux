@@ -2023,6 +2023,33 @@ static void program_pool_recycle_test(struct kunit *test)
 }
 
 /*
+ * Idle power-gating close (gate_hold_ns > 0) reclaims its 64-byte command slot
+ * once acknowledged so thousands of idle gate closes never exhaust the 256 KiB
+ * pool arena.
+ */
+static void program_gate_hold_pool_recycle_test(struct kunit *test)
+{
+	struct prog_fw *f = fw_create(test);
+	struct ane_h16_program *p = NULL;
+	size_t mark;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->s.gate_hold_ns = 1000;
+	KUNIT_ASSERT_EQ(test, fw_load_program(f, &p), 0);
+	mark = ane_fw_transport_mark(&f->t);
+	/* 5000 idle gate closes would leak 320 KiB (> 256 KiB pool) if unfreed. */
+	for (i = 0; i < 5000; i++) {
+		KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, p), 0);
+		f->now += 1000;
+		KUNIT_ASSERT_EQ(test, ane_h16_session_gate_expire(&f->s), 0);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_mark(&f->t), mark);
+	}
+	KUNIT_EXPECT_FALSE(test, f->s.gate_held);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
+/*
  * A surface mapped into a process outlives its program's teardown: it goes
  * back to the spares only after the last mapping reference is dropped, so a
  * later program never gets pages a process still maps.
@@ -2159,6 +2186,51 @@ static void program_add128_dma_test(struct kunit *test)
 	/* The base without its relocation: an absolute DVA. */
 	KUNIT_EXPECT_EQ(test, add128_dma_load(test, ADD128_SRC1 & ~(BIT(29) | 0x3f << 23), 0),
 			-ENOEXEC);
+}
+
+/*
+ * A kernel-less program that binds BAR slot 1 to ANE_H16_RESOURCE_KERNEL
+ * validates against __TEXT,__const (matching ane_h16_load_slots()), while
+ * a slot base that does not match constants.vm is still refused.
+ */
+static void program_const_slot_operation_test(struct kunit *test)
+{
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch = {};
+	struct ane_h16_hwx_snapshot *snapshot = kunit_kzalloc(test, sizeof(*snapshot),
+							      GFP_KERNEL);
+	u8 *hwx = sparse_bytes(test, add128_hwx_runs, ARRAY_SIZE(add128_hwx_runs),
+			       ADD128_HWX_SIZE);
+	u8 *generic = sparse_bytes(test, add128_generic_runs, ARRAY_SIZE(add128_generic_runs),
+				   ADD128_GENERIC_SIZE);
+	u8 *operation = sparse_bytes(test, add128_operation_runs,
+				     ARRAY_SIZE(add128_operation_runs), ADD128_OPERATION_SIZE);
+	unsigned int count;
+	u32 refs;
+
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	KUNIT_ASSERT_NOT_NULL(test, generic);
+	KUNIT_ASSERT_NOT_NULL(test, operation);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx, ADD128_HWX_SIZE, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, snapshot->info.kernel.size, 0ULL);
+	KUNIT_ASSERT_GT(test, snapshot->info.constants.size, 0ULL);
+	KUNIT_ASSERT_EQ(test, ane_h16_process_bindings(&snapshot->info, generic,
+						       ADD128_GENERIC_SIZE, bindings,
+						       &count, &scratch), 0);
+	/* Append (slot 1 -> RESOURCE_KERNEL) to the first operation record. */
+	refs = get_unaligned_le32(operation + 4 + 0x08);
+	put_unaligned_le32(refs + 1, operation + 4 + 0x08);
+	put_unaligned_le32(1, operation + 4 + 0x0c + refs * 8);
+	put_unaligned_le32(ANE_H16_RESOURCE_KERNEL, operation + 4 + 0x10 + refs * 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 ADD128_OPERATION_SIZE, bindings,
+							 count, &scratch), 0);
+	/* Slot 2 does not hold constants.vm and must still be refused. */
+	put_unaligned_le32(2, operation + 4 + 0x0c + refs * 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 ADD128_OPERATION_SIZE, bindings,
+							 count, &scratch), -ENOEXEC);
 }
 
 static u8 *fw_sparse_large(struct kunit *test, const struct ane_h16_sparse_run *runs,
@@ -4726,11 +4798,14 @@ static void program_process_pool_replay_nomem_test(struct kunit *test)
 
 static void fw_cold_boot(struct prog_fw *f);
 
-static int fw_rpm_wake(void *ctx)
+static int fw_rpm_wake(void *ctx, bool *held)
 {
 	struct prog_fw *f = ctx;
 	u64 first = 0;
 	int ret;
+
+	if (held)
+		*held = false;
 
 	if (!READ_ONCE(f->s.parked))
 		return 0;
@@ -4927,6 +5002,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_h14_chain_hwx_test),
 	KUNIT_CASE(program_h14_add_refused_test),
 	KUNIT_CASE(program_add128_dma_test),
+	KUNIT_CASE(program_const_slot_operation_test),
 	KUNIT_CASE(program_sections_exact_test),
 	KUNIT_CASE(program_load_reply_logged_test),
 	KUNIT_CASE(program_replies_test),
@@ -4946,6 +5022,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_shared_tag_test),
 	KUNIT_CASE(program_pool_test),
 	KUNIT_CASE(program_pool_recycle_test),
+	KUNIT_CASE(program_gate_hold_pool_recycle_test),
 	KUNIT_CASE(program_export_test),
 	KUNIT_CASE(program_h17_hwx_test),
 	KUNIT_CASE(program_h17_sections_test),

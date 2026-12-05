@@ -83,6 +83,7 @@ struct asahi_g16_cooling {
 	long zone_critical_mc;
 	bool zone_limits_valid;
 	int zone_err;
+	bool startup_sampling;
 };
 
 struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev);
@@ -96,6 +97,9 @@ int asahi_g16_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
 void asahi_g16_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
 void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
 void asahi_g16_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu);
+unsigned int asahi_g16_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu);
+unsigned int asahi_g16_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
+						unsigned int *max_level);
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 
 static int asahi_g16_cooling_max(struct thermal_cooling_device *cdev,
@@ -332,6 +336,19 @@ bool asahi_g16_cooling_has_pmp(const struct asahi_g16_cooling *cooling)
 	return cooling->pmp_node != NULL;
 }
 
+/* Set before the GPU owner publishes its state. */
+bool asahi_g16_cooling_arm_startup(struct asahi_g16_cooling *cooling)
+{
+	cooling->startup_sampling = !!cooling->pmp_node;
+	return cooling->startup_sampling;
+}
+
+/* Called under the GPU owner lock. */
+unsigned int asahi_g16_cooling_startup_poll_ms(const struct asahi_g16_cooling *cooling)
+{
+	return cooling->startup_sampling ? ASAHI_G16_ZONE_POLL_FAST_MS : 0;
+}
+
 /* Serialized by the GPU owner. Provider lifetime and MMIO access stay with
  * PMP: this consumer owns no SRAM mapping and cannot restart its firmware.
  * An idle GPU samples about twice a second and makes no heat, so with nothing
@@ -396,7 +413,7 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 	if (!ret) {
 		cooling->valid_ns = now;
 		cooling->valid_mc = *temperature;
-	} else if (ret == -ENODATA &&
+	} else if (ret == -ENODATA && !(idle && cooling->startup_sampling) &&
 		   apple_pmp_hold_nodata(cooling->valid_ns, cooling->valid_mc,
 					 now, idle)) {
 		*temperature = cooling->valid_mc;
@@ -410,6 +427,13 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 	*power = apple_pmp_gpu_power_state(cooling->pmp);
 	apple_pmp_cooling_observe(&cooling->policy, now, *governor);
 	*backstop = apple_pmp_cooling_level(&cooling->policy);
+	/*
+	 * Only live, cool PMP reads can advance the extra idle observations.
+	 * Normal work drives later policy changes.
+	 */
+	if (cooling->startup_sampling &&
+	    !apple_pmp_cooling_startup_pending(&cooling->policy, *temperature, ret, *governor))
+		cooling->startup_sampling = false;
 	return ret;
 }
 
@@ -417,8 +441,9 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
  * genpd never turned the GFX domain's TVM gate off, so a sleep that lost it goes
  * unnoticed: the domain then doesn't come on. Enabled here if it's found clear.
  *
- * Only a GFX domain whose parent is such a gate has one. T6030's GFX hangs off two
- * PMGR words instead (GPX and AFR), which the sleep controller lowers and raises.
+ * Only a GFX domain whose parent is such a gate has one. T8122's GFX has no
+ * parent domain, and T6030's hangs off two PMGR words instead (GPX and AFR),
+ * which the sleep controller lowers and raises.
  */
 int asahi_g16_tvm_enable(struct device *dev);
 int asahi_g16_tvm_enable(struct device *dev)
@@ -434,7 +459,7 @@ int asahi_g16_tvm_enable(struct device *dev)
 	tvm = of_parse_phandle(gfx, "power-domains", 0);
 	of_node_put(gfx);
 	if (!tvm)
-		return -EINVAL;
+		return 0;
 	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
 		of_node_put(tvm);
 		return 0;
@@ -636,6 +661,17 @@ void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permil
 void asahi_g16_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
 {
 	apple_clpc_gpu_clear_busy(gpu);
+}
+
+unsigned int asahi_g16_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu)
+{
+	return apple_clpc_gpu_power_cap(gpu);
+}
+
+unsigned int asahi_g16_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
+						unsigned int *max_level)
+{
+	return apple_clpc_gpu_power_cap_level(gpu, max_level);
 }
 
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu)

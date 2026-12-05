@@ -1284,12 +1284,6 @@
 	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
 	apple,sleep-pmvc = <0x101>;
 	status = "okay";
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-	};
 };
 
 &smc_mbox {
@@ -1858,7 +1852,6 @@
 &t6041_sleep {
 	apple,apcie = <&pcie0>;
 	apple,atc-phys = <&atcphy0>, <&atcphy1>, <&atcphy2>, <&atcphy3>;
-	status = "okay";
 };
 
 &dcp {
@@ -2741,6 +2734,7 @@
 	apple,platform-id = <5>;
 	/* ADT isp0 cam-connections-scheme */
 	apple,cam-connections-scheme = <0x10>;
+	apple,center-stage;
 	status = "okay";
 
 	/* The front camera, an IMX958: firmware configuration 5. */

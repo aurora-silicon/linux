@@ -134,6 +134,8 @@ struct apple_pmp_report {
 	 * to the sleep's commit, so a sleep doesn't wait for their acknowledgment to go.
 	 */
 	u64 always_on;
+	/* Bits the PMP never acknowledges (apple,no-ack): wake does not poll them. */
+	u64 no_ack;
 	/*
 	 * Requests are held in memory until the PMP runs (@defer_requests), and
 	 * while it's stopped for a system sleep.
@@ -151,13 +153,15 @@ struct apple_pmp_report {
 	struct pmp_floor *floor;
 	/* T6050: the boot-time PTD entries (apple,ptd-boot) are written */
 	bool t6050_boot_done;
+	/* Set when apple_pmp reports a firmware crash; SRAM status may stay stale. */
+	bool crashed;
 };
 
 static bool apple_pmp_report_running(const struct apple_pmp_report *rep)
 {
 	u64 status;
 
-	if (!apple_sleep_pmp_sram_ok())
+	if (READ_ONCE(rep->crashed) || !apple_sleep_pmp_sram_ok())
 		return false;
 	status = readq(rep->base + rep->offsets->status);
 
@@ -615,8 +619,9 @@ void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 
 		/* The boot CPU's own cluster stays acknowledged while it runs this. */
 		withdrawn &= ~rep->always_on;
-		if (withdrawn && readq_poll_timeout(rep->base + offs->actual, val,
-						    !(val & withdrawn), 100, 50000))
+		if (withdrawn && !READ_ONCE(rep->crashed) &&
+		    readq_poll_timeout(rep->base + offs->actual, val,
+				       !(val & withdrawn), 100, 50000))
 			dev_warn(rep->dev, "PMP still acknowledges withdrawn requests %#llx (ack %#llx)\n",
 				 withdrawn, val);
 	}
@@ -653,12 +658,13 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 			if (rep->dvfs_shadow[i])
 				writeq(rep->dvfs_shadow[i],
 				       rep->base + offs->update + 8 * (offs->dvfs_first + i));
-		want = rep->shadow;
+		want = rep->shadow & ~rep->no_ack;
 		WRITE_ONCE(rep->defer, false);
 		spin_unlock_irqrestore(&rep->lock, flags);
 
-		if (want && readq_poll_timeout(rep->base + offs->actual, val,
-					       (val & want) == want, 1000, 1000000))
+		if (want && !READ_ONCE(rep->crashed) &&
+		    readq_poll_timeout(rep->base + offs->actual, val,
+				       (val & want) == want, 1000, 1000000))
 			dev_warn(rep->dev, "PMP did not acknowledge requests %#llx (ack %#llx)\n",
 				 want, val);
 	}
@@ -666,6 +672,37 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_wake);
+
+/**
+ * apple_pmp_report_mark_crashed() - record that a report's PMP firmware crashed
+ * @pmp: the PMP device that crashed
+ *
+ * The report SRAM keeps its last status word after a PMP firmware crash, so
+ * consumers would otherwise keep polling for acknowledgments that will never
+ * arrive (50 ms atomic busy-waits per vote). Marking the report crashed makes
+ * apple_pmp_report_running() return false immediately. Safe from any context.
+ */
+static void apple_pmp_report_mark_crashed_list(struct list_head *reports,
+					       struct device *pmp)
+{
+	struct apple_pmp_report *rep;
+
+	if (!pmp)
+		return;
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, reports, list) {
+		if (!apple_pmp_report_of(rep, pmp))
+			continue;
+		WRITE_ONCE(rep->crashed, true);
+	}
+	rcu_read_unlock();
+}
+
+void apple_pmp_report_mark_crashed(struct device *pmp)
+{
+	apple_pmp_report_mark_crashed_list(&apple_pmp_reports, pmp);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_mark_crashed);
 
 /* The unique, enabled and acknowledged T6030 display request (DISP, reg 7). */
 static struct device_node *apple_pmp_report_t6030_entry(struct device_node *report)
@@ -986,7 +1023,7 @@ static const struct {
  * holds that ID. Only a report that starts its PMP has that table.
  */
 static int apple_pmp_report_record(struct device_node *pmp,
-				struct device_node *entry, u32 *bit, bool *record)
+				const struct device_node *entry, u32 *bit, bool *record)
 {
 	const u8 *table;
 	int len = 0, index;
@@ -2782,12 +2819,22 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	.defer_requests = true,
 };
 
+/*
+ * T8132 (M4): the PMP node's ptd-range table names PTD entries 1 (PMP-STATUS),
+ * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK) and 465 (FAST-DIE-CE, two
+ * lanes). Its fast-die-ctrl-ce-map puts the EACC loop on lane 0 and the PACC
+ * and ANE loops on lane 1, and the clpc node's ptd-ranges include it. A boot
+ * trace of macOS under the hypervisor reads FAST-DIE-CE as one 128-bit access
+ * and no PTD word 32 bits wide, so the effort is read as a 64-bit word.
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.tgt_read = 0x1880,
 	.tgt_write = 0x10c40,
 	.actual = 0x1900,
 	.status = 0x10,
-	/* No qualified fast-die effort on this generation. */
+	.fast_die = 0x1d10,
+	.fast_die_lanes = 2,
+	.fast_die_wide = true,
 };
 
 /*
@@ -3270,6 +3317,32 @@ static int apple_pmp_report_entry_set_state(struct generic_pm_domain *genpd, boo
 	return ret;
 }
 
+static struct apple_pmp_report *apple_pmp_report_of_entry(const struct device_node *entry,
+							  u32 *id)
+{
+	struct device_node *report, *pmp;
+	struct apple_pmp_report *rep, *found = NULL;
+	bool record;
+
+	report = of_get_parent(entry);
+	if (!report)
+		return NULL;
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		if (rep->dev->of_node == report) {
+			found = rep;
+			break;
+		}
+	}
+	of_node_put(report);
+	if (!found)
+		return NULL;
+	pmp = found->native_pmp ?: (found->start ? found->start->pmp : NULL);
+	if (apple_pmp_report_record(pmp, entry, id, &record) || *id >= 64)
+		return NULL;
+
+	return found;
+}
+
 /**
  * apple_pmp_report_entry_request() - set or withdraw one entry's request
  * @entry: the report entry's node
@@ -3285,7 +3358,6 @@ static int apple_pmp_report_entry_set_state(struct generic_pm_domain *genpd, boo
  */
 int apple_pmp_report_entry_request(const struct device_node *entry, bool enable)
 {
-	struct device_node *report;
 	struct apple_pmp_report *rep;
 	u32 id;
 	int ret = 0;
@@ -3293,43 +3365,18 @@ int apple_pmp_report_entry_request(const struct device_node *entry, bool enable)
 	if (of_property_read_u32(entry, "reg", &id))
 		return -EINVAL;
 
-	report = of_get_parent(entry);
 	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node != report)
-			continue;
+	rep = apple_pmp_report_of_entry(entry, &id);
+	if (rep)
 		ret = apple_pmp_report_set_state(rep, id, enable, false);
-		break;
-	}
 	rcu_read_unlock();
-	of_node_put(report);
 
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_entry_request);
 
-static struct apple_pmp_report *apple_pmp_report_of_entry(const struct device_node *entry,
-							  u32 *id)
-{
-	struct device_node *report;
-	struct apple_pmp_report *rep, *found = NULL;
-
-	if (of_property_read_u32(entry, "reg", id) || *id >= 64)
-		return NULL;
-	report = of_get_parent(entry);
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node == report) {
-			found = rep;
-			break;
-		}
-	}
-	of_node_put(report);
-
-	return found;
-}
-
 /*
- * After a T6030 wake vote, require live READY, target and acknowledge
+ * After a T6030 or T8122 wake vote, require live READY, target and acknowledge
  * before starting its firmware. The cold-start supplier wait needs only
  * READY and acknowledge.
  */
@@ -3344,7 +3391,9 @@ int apple_pmp_report_check_t6030_ack(const struct device_node *entry)
 		return -EIO;
 	rcu_read_lock();
 	rep = apple_pmp_report_of_entry(entry, &id);
-	if (rep && id < 64 && rep->offsets == &apple_pmp_offsets_t6030) {
+	if (rep && id < 64 &&
+	    (rep->offsets == &apple_pmp_offsets_t6030 ||
+	     rep->offsets == &apple_pmp_offsets_t8122)) {
 		u64 bit = BIT_ULL(id);
 
 		offs = rep->offsets;
@@ -3608,6 +3657,8 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			goto err_free;
 		}
 		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
+	} else {
+		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
 	}
 	ent->sleep_release = of_property_read_bool(node, "apple,release-for-sleep");
 	if (of_property_present(node, "apple,dvfs")) {
@@ -3678,6 +3729,14 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 		goto err_free;
 	}
 
+	if (ent->no_ack && rep) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&rep->lock, flags);
+		rep->no_ack |= BIT_ULL(ent->id);
+		spin_unlock_irqrestore(&rep->lock, flags);
+	}
+
 	if (of_property_read_bool(node, "apple,always-on")) {
 		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 		if (rep) {
@@ -3696,6 +3755,14 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			ent->sleep_release = false;
 		}
 	}
+	/*
+	 * A consumer whose firmware keeps running through a system sleep puts itself on the
+	 * wakeup path, as a PMGR state's consumer does for apple,sleep-wakeup-path. Keep the
+	 * entry on with it then, and with the entry its parent power states: powered off in the
+	 * noirq phase, they would take the firmware's power while it runs.
+	 */
+	if (of_property_read_bool(node, "apple,sleep-wakeup-path"))
+		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 
 	ent->genpd.power_on = apple_pmp_report_entry_power_on;
 	ent->genpd.power_off = apple_pmp_report_entry_power_off;

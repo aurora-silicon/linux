@@ -164,7 +164,10 @@ struct apple_pmp_report {
 	u64 shadow, known;
 	/* Always-on entries: a sleep doesn't wait for their acknowledgment. */
 	u64 always_on;
+	/* Entries the PMP never acknowledges: a wake doesn't wait for them. */
+	u64 no_ack;
 	bool defer;
+	bool crashed;
 	/* Firmware-driven sleep: the request word at its start, the DVFS words kept. */
 	u64 sleep_request;
 	u64 *dvfs_shadow;

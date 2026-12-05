@@ -263,6 +263,12 @@ struct apple_isp_hw {
 	bool fw_restart;
 
 	/*
+	 * Derive fw_mmio from the first IOMMU DART's apple,dapf-ranges (and
+	 * optional apple,dapf-ctrl), excluding broad non-MMIO filter entries.
+	 */
+	bool fw_mmio_from_dart_dapf;
+
+	/*
 	 * Start the firmware, and detect the camera, at the first stream
 	 * instead of at probe, so the ISP stays off until then. The firmware
 	 * must be resident or start again (fw_restore): the camera is
@@ -392,6 +398,7 @@ struct apple_isp {
 	u32 platform_id;
 	u32 temporal_filter;
 	u32 cam_connections_scheme;
+	bool center_stage;
 	struct isp_preset *presets;
 	int num_presets;
 	/* Read-only sensor configuration replies, cached before video registration. */

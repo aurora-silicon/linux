@@ -192,6 +192,8 @@ impl Completion {
     fn status(&self) -> &Arc<Status> { &self.status }
     fn report(&self, _: Error) {}
     fn signal_terminal(&self, result: Result<[u64; 4]>) { *self.result.lock() = Some(result); }
+    /// The real one also notes a failure in the engine's failure log around the signals.
+    fn signal_result(&self, result: Result<[u64; 4]>) { self.signal_terminal(result); }
     /// The lease handling of the real complete_with_compute (checked against it above).
     fn complete(&self, result: Result<[u64; 4]>) -> bool { self.complete_with_compute(result, None) }
     fn complete_with_compute(&self, result: Result<[u64; 4]>, _: Option<[u64; 2]>) -> bool {
@@ -226,7 +228,10 @@ impl<T> Ring<T> {
     fn len(&self) -> usize { self.0.len() }
 }
 pub struct Memory { retired: Vec<u64> }
-impl Memory { fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) } }
+impl Memory {
+    fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) }
+    fn mark_auxiliary_dirty(&mut self) {}
+}
 /// The firmware state behind `Pair::firmware_drained`: cursors done == write, free-list
 /// blocks returned, and stamps covering the last publication or the context's kill acknowledged.
 pub trait Host {
@@ -289,9 +294,9 @@ fn pool() -> Arc<Pool> {
     let mut state = State::new();
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = 1000 + slot as u64;
+        state.set_owner(slot, 1000 + slot as u64);
     }
-    state.owners[19] = OWNER;
+    state.set_owner(19, OWNER);
     Arc::new(Pool { state: Mutex::new(state), wakes: AtomicUsize::new(0) })
 }
 fn lease(pool: &Arc<Pool>, owner: u64) -> RenderLease {
