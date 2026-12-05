@@ -691,6 +691,31 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_before_publication_leaves_the_outputs_untouched() {
+        // Memory and capacity refusals before anything was published.
+        assert!(untouched_refusal(false, &Err(ENOMEM)));
+        assert!(untouched_refusal(false, &Err(ENOSPC)));
+        // Not once published, not for other errors or success.
+        assert!(!untouched_refusal(true, &Err(ENOMEM)));
+        assert!(!untouched_refusal(true, &Err(ENOSPC)));
+        assert!(!untouched_refusal(false, &Err(EIO)));
+        assert!(!untouched_refusal(false, &Err(EINVAL)));
+        assert!(!untouched_refusal(false, &Ok(())));
+    }
+
+    #[test]
+    fn enomem_and_enospc_after_publication_become_eio() {
+        assert_eq!(submit_result(true, Err(ENOMEM)), Err(EIO));
+        assert_eq!(submit_result(true, Err(ENOSPC)), Err(EIO));
+        // Before publication they keep their meaning: nothing changed.
+        assert_eq!(submit_result(false, Err(ENOMEM)), Err(ENOMEM));
+        assert_eq!(submit_result(false, Err(ENOSPC)), Err(ENOSPC));
+        // Other results are never rewritten.
+        assert_eq!(submit_result(true, Err(EINVAL)), Err(EINVAL));
+        assert_eq!(submit_result(true, Ok(())), Ok(()));
+    }
+
+    #[test]
     fn maximum_submission_keeps_all_members_and_enqueue_guard() {
         let aggregate = aggregate(&contexts());
         let source = aggregate.source().clone();
@@ -1124,6 +1149,22 @@ fn install(outputs: impl Iterator<Item = SyncItem>, fence: &Fence) {
     }
 }
 
+/// Whether a submission's outputs stay untouched: nothing of it was published, and it was
+/// refused for memory (ENOMEM) or GPU capacity (ENOSPC)
+/// (`DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED`).
+pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
+    !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
+}
+
+/// The result a submission returns. ENOMEM and ENOSPC promise that nothing changed, so the same
+/// failures after its outputs were published are returned as EIO: the outputs carry the failure.
+pub(crate) fn submit_result(published: bool, result: Result) -> Result {
+    match result {
+        Err(error) if published && (error == ENOMEM || error == ENOSPC) => Err(EIO),
+        result => result,
+    }
+}
+
 pub(crate) struct Outputs {
     fallback: Option<UniqueFence<ExportFence>>,
     syncs: KVVec<SyncItem>,
@@ -1132,6 +1173,7 @@ pub(crate) struct Outputs {
     chunks: KVec<Arc<ChunkWork>>,
     result: Result,
     cumulative: Option<super::sync_output::SignalBundle>,
+    installed: bool,
 }
 impl Outputs {
     pub(crate) fn new(
@@ -1147,6 +1189,9 @@ impl Outputs {
         let fallback = match export_fallback(contexts) {
             Ok(fence) => fence,
             Err(error) => {
+                if untouched_refusal(false, &Err(error)) {
+                    return Err(error);
+                }
                 if let Some(bundle) = &mut cumulative {
                     bundle.fail(allocation_failure);
                 } else {
@@ -1163,7 +1208,12 @@ impl Outputs {
             chunks: KVec::new(),
             result: Err(ECANCELED),
             cumulative,
+            installed: false,
         })
+    }
+    /// Whether the outputs carry this submission's fence already.
+    pub(crate) fn published(&self) -> bool {
+        self.installed
     }
     pub(crate) fn inputs(&self) -> &[SyncItem] {
         &self.syncs[..self.input_count]
@@ -1218,6 +1268,7 @@ impl Outputs {
         } else {
             install(self.syncs.drain(self.input_count..), &submission.fence());
         }
+        self.installed = true;
         Ok(submission)
     }
     pub(crate) fn set_result(&mut self, result: Result) {
@@ -1230,8 +1281,10 @@ impl Drop for Outputs {
             chunk.finish_enqueue(self.result);
         }
         if let Some(submission) = self.submission.take() {
-            if let Some(bundle) = &mut self.cumulative {
-                bundle.fail(&submission.fence());
+            if !untouched_refusal(self.installed, &self.result) {
+                if let Some(bundle) = &mut self.cumulative {
+                    bundle.fail(&submission.fence());
+                }
             }
             submission.finish_enqueue(self.result);
             return;
@@ -1245,7 +1298,9 @@ impl Drop for Outputs {
             if let Err(error) = self.result {
                 fallback.set_error(error);
             }
-            if let Some(bundle) = &mut self.cumulative {
+            if untouched_refusal(false, &self.result) {
+                // No output names the fallback: dropping the syncs leaves them as they were.
+            } else if let Some(bundle) = &mut self.cumulative {
                 bundle.fail(&Fence::from_fence(&fallback));
             } else {
                 install(

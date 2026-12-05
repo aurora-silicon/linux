@@ -42,7 +42,6 @@ use super::{
     fence::{InputFences, Syncs, Timeline},
     hw,
     job::{Job, Scheduler},
-    params,
     vm::{self, VmState},
     Gpu, Shared,
 };
@@ -264,16 +263,8 @@ impl Queue {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        let parsed = if self.cfg.gpu_generation < 16 {
-            command::parse_stream_for(
-                bytes,
-                params::early_tiling(),
-                self.cfg.num_clusters,
-                self.cfg.gpu_generation,
-            )?
-        } else {
-            command::parse_stream(bytes, params::early_tiling())?
-        };
+        let parsed =
+            command::parse_stream(bytes, self.cfg.num_clusters, self.cfg.gpu_generation)?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }

@@ -2607,8 +2607,15 @@ static int dcp_m4_startup(struct iomfb_m4 *dcp)
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
 	/* An external DCP's callbacks may use streams 0..3. */
 	dcp->transaction.external = dcp->external;
-	/* Fresh session only: A401, then the first client open A457. */
+	/*
+	 * Fresh session only: A401, then the first client open A457.
+	 * ProMotion mini-LED panels (such as J604) load APT M3 firmware and
+	 * run >300 callbacks during A401, taking ~4.9-5.1 s — right on the
+	 * edge of the default 5 s RPC deadline. Give startup A401 15 s.
+	 */
+	r->deadline = jiffies + msecs_to_jiffies(15000);
 	ret = dcp_m4_runtime_call(r, 401, false, NULL, 0, output, sizeof(output));
+	r->deadline = 0;
 	if (!ret && get_unaligned_le32(output) != 1)
 		ret = -EPROTO;
 	if (!ret)
@@ -3525,10 +3532,10 @@ int iomfb_m4_ext_get_modes(struct apple_dcp *owner, struct drm_connector *connec
 }
 
 /*
- * The EDID the connector publishes, as native26's (dcp_edid_sdr()): this
- * scanout is 8-bpc RGB SDR, so the sink's colour capabilities, deep colour
- * and 4:2:0 timings go. The last would otherwise make the probe helper prune
- * the catalog's mode of a timing the sink lists as 4:2:0 only.
+ * The EDID the connector publishes (dcp_edid_sdr_native()): this scanout is
+ * 8-bpc RGB SDR, so the sink's colour capabilities, deep colour and 4:2:0
+ * timings go. The last would otherwise make the probe helper prune the
+ * catalog's mode of a timing the sink lists as 4:2:0 only. Its primaries stay.
  */
 static const struct drm_edid *iomfb_m4_ext_edid_sdr(const struct drm_edid *edid)
 {
@@ -3543,7 +3550,7 @@ static const struct drm_edid *iomfb_m4_ext_edid_sdr(const struct drm_edid *edid)
 	copy = kmemdup(raw, size, GFP_KERNEL);
 	if (!copy)
 		return ERR_PTR(-ENOMEM);
-	size = dcp_edid_sdr(copy, size);
+	size = dcp_edid_sdr_native(copy, size);
 	sdr = size ? drm_edid_alloc(copy, size) : ERR_PTR(-EPROTO);
 	kfree(copy);
 	return sdr ?: ERR_PTR(-ENOMEM);

@@ -121,6 +121,7 @@ struct aura_s2r_mailbox {
 #define PS_OFF_TIMEOUT_US	5000
 #define PS_BUSY_SETTLE_US	1000
 #define SLEEP_S2IDLE_PS_MAX	8
+#define SLEEP_S2IDLE_PS_EXTRA_MAX 16
 #define SLEEP_S2IDLE_AON_MAX	8
 
 /* CPU start block, as aura's smp_start_cpu() uses it. A core's bit is the SoC's. */
@@ -818,6 +819,7 @@ struct apple_sleep_soc {
 	struct apple_sleep_words ps_engine_polled;
 	/* Strictly non-wake s2idle power-saving word lists */
 	struct apple_sleep_words s2idle_ps_off;
+	struct apple_sleep_words s2idle_ps_extra;
 	struct apple_sleep_words s2idle_aon_off;
 	struct apple_sleep_words s2idle_aon_auto;
 	/* Put under AUTO_ENABLE by XNU's PMGR start at boot, iBoot leaving them on without it */
@@ -973,6 +975,8 @@ struct apple_sleep {
 	void __iomem *mem_boot_page[40];
 	unsigned int mem_boot_mismatch;
 	bool mem_boot_done, mem_floor_done;
+	/* The SMC's notice comes after SEP and the other coprocessors stopped */
+	bool smc_late_notice;
 	/* apple_sleep.pmp_off: PMP's word as lower_io found it, and whether it went off */
 	u32 pmp_saved;
 	bool pmp_lowered;
@@ -1150,9 +1154,11 @@ struct apple_sleep {
 	/* s2idle save/restore state for platforms with s2idle word tables */
 	bool s2idle_active;
 	unsigned int s2idle_ps_lowered;
+	unsigned int s2idle_ps_extra_lowered;
 	unsigned int s2idle_aon_lowered;
 	unsigned int s2idle_aon_auto_set;
 	u32 s2idle_ps_saved[SLEEP_S2IDLE_PS_MAX];
+	u32 s2idle_ps_extra_saved[SLEEP_S2IDLE_PS_EXTRA_MAX];
 	u32 s2idle_aon_off_saved[SLEEP_S2IDLE_AON_MAX];
 	u32 s2idle_aon_auto_saved[SLEEP_S2IDLE_AON_MAX];
 	u32 s2idle_apcie_gp_saved;
@@ -2261,10 +2267,17 @@ module_param_named(refuse_late, sleep_refuse_late, bool, 0644);
 MODULE_PARM_DESC(refuse_late,
 		 "TEST ONLY: refuse the next early_context sleep at its last check, after every other");
 
-static bool sleep_j813_smc_late = true;
-module_param_named(j813_smc_late, sleep_j813_smc_late, bool, 0444);
-MODULE_PARM_DESC(j813_smc_late,
-		 "TEST ONLY: J813 final SMC sleep notice after peer stops");
+/* The SMC is told last, after SEP and the other coprocessors stopped (apple,sleep-late-notice) */
+static bool sleep_smc_late_notice_described(void)
+{
+	struct device_node *np;
+	bool late;
+
+	np = of_find_node_with_property(NULL, "apple,sleep-late-notice");
+	late = np && of_device_is_available(np);
+	of_node_put(np);
+	return late;
+}
 
 bool apple_sleep_smc_defer_notice(void)
 {
@@ -2273,7 +2286,7 @@ bool apple_sleep_smc_defer_notice(void)
 	/* Gen 1 (T8103): SEP sleeps before the SMC is told, as on macOS and t6000. */
 	if (apple_sleep->soc->smc_gen1_keys)
 		return true;
-	return READ_ONCE(sleep_j813_smc_late) && of_machine_is_compatible("apple,j813");
+	return apple_sleep->smc_late_notice;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_defer_notice);
 
@@ -3550,7 +3563,9 @@ static void __iomem *sleep_map_pmgr_domain(struct device_node *pd, void __iomem 
 		return NULL;
 
 	parent = of_get_parent(pd);
-	if (!parent || !of_device_is_compatible(parent, "apple,pmgr") ||
+	if (!parent ||
+	    !(of_device_is_compatible(parent, "apple,pmgr") ||
+	      of_device_is_compatible(parent, "apple,t8103-pmgr")) ||
 	    of_address_to_resource(parent, 0, &res) ||
 	    resource_size(&res) < sizeof(u32) ||
 	    offset > resource_size(&res) - sizeof(u32)) {
@@ -6148,10 +6163,18 @@ static void apple_sleep_match_undo(struct apple_sleep *s)
 		    !sleep_ps_kept(s, soc->ps_aon_macos_off.offset[i], true))
 			writel(s->ps_aon_saved[i] & ~PS_FLAGS,
 			       s->ps_aon + soc->ps_aon_macos_off.offset[i]);
-	for (i = soc->ps_macos_off.count - 1; i >= 0; i--)
-		if (FIELD_GET(PS_ACTUAL, s->ps_off_saved[i]) &&
-		    !sleep_ps_kept(s, soc->ps_macos_off.offset[i], false))
-			sleep_ps_raise(s, soc->ps_macos_off.offset[i]);
+	for (i = soc->ps_macos_off.count - 1; i >= 0; i--) {
+		u32 offset = soc->ps_macos_off.offset[i];
+
+		if (sleep_ps_kept(s, offset, false))
+			continue;
+		if (FIELD_GET(PS_ACTUAL, s->ps_off_saved[i]))
+			sleep_ps_raise(s, offset);
+		else if (sleep_ps_find(soc->s2idle_ps_extra.offset,
+				       soc->s2idle_ps_extra.count, offset) >= 0 &&
+			 sleep_ps_on(s, offset))
+			sleep_ps_lower(s, offset);
+	}
 	for (i = soc->ps_macos_on.count - 1; i >= 0; i--) {
 		u32 val = s->ps_on_saved[i];
 
@@ -8042,11 +8065,12 @@ static int apple_sleep_s2idle_prepare_late(void)
 
 	soc = s->soc;
 	if (!soc->s2idle_aon_auto.count && !soc->s2idle_ps_off.count &&
-	    !soc->s2idle_aon_off.count)
+	    !soc->s2idle_ps_extra.count && !soc->s2idle_aon_off.count)
 		return 0;
 
 	s->s2idle_active = false;
 	s->s2idle_ps_lowered = 0;
+	s->s2idle_ps_extra_lowered = 0;
 	s->s2idle_aon_lowered = 0;
 	s->s2idle_aon_auto_set = 0;
 	s->s2idle_apcie_gp_set = false;
@@ -8074,6 +8098,18 @@ static int apple_sleep_s2idle_prepare_late(void)
 		sleep_ps_lower(s, off);
 		sleep_ps_wait_off(s, off);
 		s->s2idle_ps_lowered |= BIT(i);
+	}
+
+	for (i = 0; i < soc->s2idle_ps_extra.count && i < SLEEP_S2IDLE_PS_EXTRA_MAX; i++) {
+		u32 off = soc->s2idle_ps_extra.offset[i];
+		u32 val = readl(s->ps + off);
+
+		if (!FIELD_GET(PS_ACTUAL, val))
+			continue;
+		s->s2idle_ps_extra_saved[i] = val;
+		sleep_ps_lower(s, off);
+		sleep_ps_wait_off(s, off);
+		s->s2idle_ps_extra_lowered |= BIT(i);
 	}
 
 	for (i = 0; i < soc->s2idle_aon_off.count && i < SLEEP_S2IDLE_AON_MAX; i++) {
@@ -8150,6 +8186,14 @@ static void apple_sleep_s2idle_restore_early(void)
 				 s->s2idle_aon_off_saved[i]);
 	}
 	s->s2idle_aon_lowered = 0;
+
+	for (i = soc->s2idle_ps_extra.count - 1; i >= 0; i--) {
+		if (i >= SLEEP_S2IDLE_PS_EXTRA_MAX || !(s->s2idle_ps_extra_lowered & BIT(i)))
+			continue;
+		sleep_ps_restore(s->ps + soc->s2idle_ps_extra.offset[i],
+				 s->s2idle_ps_extra_saved[i]);
+	}
+	s->s2idle_ps_extra_lowered = 0;
 
 	for (i = soc->s2idle_ps_off.count - 1; i >= 0; i--) {
 		if (i >= SLEEP_S2IDLE_PS_MAX || !(s->s2idle_ps_lowered & BIT(i)))
@@ -9256,6 +9300,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	 */
 	s->untested = s->soc->untested &&
 		      !of_property_read_bool(dev->of_node, "apple,sleep-tested");
+	s->smc_late_notice = sleep_smc_late_notice_described();
 	if (s->soc->spmi_gen4) {
 		s->spmi_status = SPMI4_STATUS;
 		s->spmi_rx_empty = SPMI4_STATUS_RX_EMPTY;
@@ -9352,7 +9397,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	 */
 	suspend_set_ops(s->soc->early_context ? &apple_sleep_early_ops : &apple_sleep_ops);
 	if (s->soc->s2idle_aon_auto.count || s->soc->s2idle_ps_off.count ||
-	    s->soc->s2idle_aon_off.count)
+	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
 	/*
 	 * Off on a binned part: there a wake has been seen to leave the SD reader and the PMP
@@ -9733,11 +9778,18 @@ static const u32 t8132_ps_aon_macos_on[] = {
 /*
  * Strictly non-wake T8132 power words used across suspend-to-idle:
  *  - s2idle_ps_off: fpwm1, dpa_p, qspi, dptx_phy, dpa4 (no wake sources)
+ *  - s2idle_ps_extra: pms_c1ppt, soc_rc, i2c0/2/4, spi0/1/3/5
+ *    (disabled/unowned-in-DT non-wake words left on by the wake engine after
+ *    deep sleep; active DT domains such as i2c1/3, aes, spi2/4 are excluded)
  *  - s2idle_aon_off: nub_spi0, nub_ocla
  *  - s2idle_aon_auto: AON AUTO_ENABLE-capable blocks that wake on bus access
  */
 static const u32 t8132_s2idle_ps_off[] = {
 	0x278, 0x2e0, 0x3c0, 0x3c8, 0x4c0,
+};
+
+static const u32 t8132_s2idle_ps_extra[] = {
+	0x168, 0x170, 0x288, 0x298, 0x2a8, 0x2f0, 0x370, 0x388, 0x3b8,
 };
 
 static const u32 t8132_s2idle_aon_off[] = {
@@ -9841,6 +9893,7 @@ static const struct apple_sleep_soc t8132_sleep_soc = {
 	.ps_wake_order = SLEEP_WORDS(t8132_ps_wake_order),
 	.ps_aon_wake_order = SLEEP_WORDS(t8132_ps_aon_wake_order),
 	.s2idle_ps_off = SLEEP_WORDS(t8132_s2idle_ps_off),
+	.s2idle_ps_extra = SLEEP_WORDS(t8132_s2idle_ps_extra),
 	.s2idle_aon_off = SLEEP_WORDS(t8132_s2idle_aon_off),
 	.s2idle_aon_auto = SLEEP_WORDS(t8132_s2idle_aon_auto),
 	.stray = t8132_stray_words,
@@ -10027,6 +10080,18 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 		t8142_alarm_ok = true;
 	}
 	t6050_sleep_pmu_drain(s);
+	/*
+	 * A compare at or before the counter is an alarm that already went off (a timed wake
+	 * from an earlier sleep or boot stays in the PMU). Armed again it fires at once and the
+	 * sleep ends within a second (J815: woken by NUB.SPMI0.SW3 after 0.3 s, counter 21934583,
+	 * compare 21932395). Leave the RTC as it is for this sleep, as with pmu_alarm=0: a key,
+	 * the trackpad, the lid or the power button still wake it.
+	 */
+	if (t8142_alarm_ok && get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
+		pr_info("apple-sleep: T8142 PMU alarm %u already passed (counter %llu): not re-armed\n",
+			get_unaligned_le32(t8142_alarm), t8142_alarm_counter);
+		t8142_alarm_ok = false;
+	}
 }
 
 static void t8142_post_timer(struct apple_sleep *s)
