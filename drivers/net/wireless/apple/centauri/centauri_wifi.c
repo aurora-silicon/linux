@@ -128,7 +128,7 @@ struct centauri_wifi {
 	u8 *reply_buffer;
 	size_t reply_capacity, reply_size;
 	bool stopping;
-	bool transport_paused, transport_sleep_sent, host_sleep_sent;
+	bool transport_paused, transport_sleep_sent, host_sleep_sent, pm_failed;
 	bool host_events_fallback_logged;
 	bool connecting, connected, connect_event, disconnect_event;
 	bool disconnect_pending;
@@ -1619,15 +1619,20 @@ static int command_reply(struct centauri_wifi *wifi, u32 id, const void *payload
 }
 
 /*
- * The firmware has stopped: Alpha left execution stage 2, or the command ring stays full
- * (a running firmware drains each command before the next is queued). Not while the
- * transport is paused for a system sleep.
+ * The firmware has stopped: Alpha left execution stage 2, the command ring stays full
+ * (a running firmware drains each command before the next is queued), or a sleep wake
+ * failed and left the transport paused. Not while the transport is cleanly paused for
+ * a system sleep.
  */
 bool centauri_wifi_stalled(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
 
-	if (!wifi || READ_ONCE(wifi->transport_paused) || READ_ONCE(wifi->stopping))
+	if (!wifi || READ_ONCE(wifi->stopping))
+		return false;
+	if (READ_ONCE(wifi->pm_failed))
+		return true;
+	if (READ_ONCE(wifi->transport_paused))
 		return false;
 	if (readl(wifi->a.bar + 8) != 2)
 		return true;
@@ -4948,7 +4953,8 @@ static int alpha_resume_locked(struct centauri_wifi *wifi)
 	int ret;
 
 	lockdep_assert_held(&wifi->lock);
-	if (!wifi->transport_sleep_sent && !wifi->host_sleep_sent)
+	if (!wifi->transport_sleep_sent && !wifi->host_sleep_sent &&
+	    !READ_ONCE(wifi->transport_paused))
 		return 0;
 	if (wifi->transport_sleep_sent) {
 		ret = alpha_transport_state(wifi, false);
@@ -4965,6 +4971,7 @@ static int alpha_resume_locked(struct centauri_wifi *wifi)
 	mutex_lock(&wifi->fwlog_lock);
 	WRITE_ONCE(wifi->transport_paused, false);
 	mutex_unlock(&wifi->fwlog_lock);
+	WRITE_ONCE(wifi->pm_failed, false);
 	wifi->station_signal_valid = false;
 	wifi->station_noise_valid = false;
 	wifi->station_tx_retrans_valid = false;
@@ -5001,34 +5008,59 @@ static int alpha_resume_locked(struct centauri_wifi *wifi)
 int centauri_wifi_resume(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
+	bool request_recovery = false;
 	int ret;
 
 	if (!wifi)
 		return 0;
 	mutex_lock(&wifi->lock);
 	ret = alpha_resume_locked(wifi);
+	if (ret) {
+		WRITE_ONCE(wifi->pm_failed, true);
+		request_recovery = !READ_ONCE(wifi->stopping);
+	}
 	mutex_unlock(&wifi->lock);
+	if (request_recovery)
+		centauri_recovery_request(c, "resume: Alpha wake failed");
 	return ret;
 }
 
-int centauri_wifi_suspend(struct centauri *c)
+static int centauri_wifi_suspend_alpha(struct centauri *c)
 {
 	struct centauri_wifi *wifi = c->wifi;
+	bool request_recovery = false;
+	const char *recovery_why = NULL;
 	int ret, restore;
 
-	/*
-	 * Alpha's host-power and ACIPC sleep handshake, only for a deep sleep: across s2idle the
-	 * firmware keeps running as before. Without it the firmware never hears the host is going
-	 * to sleep and aborts the deep sleep about a minute in; it runs through full deep sleeps
-	 * and wakes on J813 and J815 (MacBook Air 13" and 15" M5).
-	 */
-	if (!wifi || !pm_suspend_via_firmware())
-		return 0;
 	mutex_lock(&wifi->lock);
-	if (wifi->transport_paused || wifi->connected || wifi->connecting || wifi->scan_request ||
-	    wifi->disconnect_pending || READ_ONCE(wifi->stopping)) {
+	if (wifi->transport_paused || wifi->pm_failed || wifi->connected ||
+	    wifi->connecting || wifi->disconnect_pending || READ_ONCE(wifi->stopping)) {
 		mutex_unlock(&wifi->lock);
 		return -EBUSY;
+	}
+	/*
+	 * cfg80211's wiphy_suspend() leaves an active association, not an
+	 * in-flight scan when already disconnected. Cancel it here so a
+	 * background scan does not reject deep sleep with -EBUSY.
+	 */
+	if (wifi->scan_request) {
+		mutex_unlock(&wifi->lock);
+		cancel_scan(wifi);
+		mutex_lock(&wifi->lock);
+		if (wifi->transport_paused || wifi->pm_failed || wifi->connected ||
+		    wifi->connecting || wifi->scan_request || wifi->disconnect_pending ||
+		    READ_ONCE(wifi->stopping)) {
+			mutex_unlock(&wifi->lock);
+			return -EBUSY;
+		}
+	}
+	if (!wifi->configured || readl(wifi->a.bar + 8) != 2 || readl(wifi->a.bar + 0xc) != 2) {
+		bool halted = !READ_ONCE(wifi->stopping) && readl(wifi->a.bar + 8) != 2;
+
+		mutex_unlock(&wifi->lock);
+		if (halted)
+			centauri_recovery_request(c, "suspend: Alpha stage");
+		return -EIO;
 	}
 	mutex_lock(&wifi->fwlog_lock);
 	WRITE_ONCE(wifi->transport_paused, true);
@@ -5040,21 +5072,45 @@ int centauri_wifi_suspend(struct centauri *c)
 	cancel_delayed_work_sync(&wifi->link_work);
 
 	mutex_lock(&wifi->lock);
-	wifi->host_sleep_sent = true;
 	ret = alpha_host_power(wifi, true);
 	if (!ret) {
-		wifi->transport_sleep_sent = true;
+		wifi->host_sleep_sent = true;
 		ret = alpha_transport_state(wifi, true);
+		if (!ret)
+			wifi->transport_sleep_sent = true;
 	}
 	if (ret) {
 		restore = alpha_resume_locked(wifi);
-		if (restore)
-			dev_err(&c->pdev->dev,
-				"Alpha transport remains paused after refused sleep: %d\n",
-				restore);
+		if (restore) {
+			WRITE_ONCE(wifi->pm_failed, true);
+			request_recovery = !READ_ONCE(wifi->stopping);
+			recovery_why = "suspend unwind failed";
+			if (c->pdev)
+				dev_err(&c->pdev->dev,
+					"Alpha transport remains paused after refused sleep: %d\n",
+					restore);
+		} else if (!READ_ONCE(wifi->stopping) && readl(wifi->a.bar + 8) != 2) {
+			request_recovery = true;
+			recovery_why = "suspend: Alpha stage";
+		}
 	}
 	mutex_unlock(&wifi->lock);
+	if (request_recovery)
+		centauri_recovery_request(c, recovery_why);
 	return ret;
+}
+
+int centauri_wifi_suspend(struct centauri *c)
+{
+	/*
+	 * Alpha's host-power and ACIPC sleep handshake, only for a deep sleep: across s2idle the
+	 * firmware keeps running as before. Without it the firmware never hears the host is going
+	 * to sleep and aborts the deep sleep about a minute in; it runs through full deep sleeps
+	 * and wakes on J813 and J815 (MacBook Air 13" and 15" M5).
+	 */
+	if (!c->wifi || !pm_suspend_via_firmware())
+		return 0;
+	return centauri_wifi_suspend_alpha(c);
 }
 
 void centauri_wifi_unregister(struct centauri *c)
