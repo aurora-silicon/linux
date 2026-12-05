@@ -680,7 +680,12 @@ static int apple_wdt_probe(struct platform_device *pdev)
 				writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
 				dev_info(dev, "stopped leftover WD2; v2 runtime reset is the SMC deadline\n");
 			}
-			if (deadline && !is_kdump_kernel()) {
+			if (deadline && !IS_ENABLED(CONFIG_HIBERNATION)) {
+				/* Without hibernation nothing would ever disarm it. */
+				apple_wdt_deadline_disarm(wdt);
+				dev_info(dev, "stopped leftover SMC AP deadline 0x%x\n", deadline);
+				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
+			} else if (deadline && !is_kdump_kernel()) {
 				unsigned int s = hibernation_restore_timeout ?
 						 hibernation_restore_timeout :
 						 wdt->wdd.timeout;
@@ -708,13 +713,20 @@ static int apple_wdt_probe(struct platform_device *pdev)
 					dev_info(dev, "taking over legacy WD1 watchdog as WD2 simple-reconfig\n");
 				if (wd2_ctrl & APPLE_WDT_CTRL_RESET_EN)
 					dev_info(dev, "taking over WD2 RESET_EN watchdog as WD2 simple-reconfig\n");
-				if (wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) {
+				/*
+				 * Without hibernation nothing would disarm a
+				 * backstop: feed it as the everyday watchdog.
+				 */
+				if ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&
+				    IS_ENABLED(CONFIG_HIBERNATION)) {
 					if (hibernation_restore_timeout)
 						s = hibernation_restore_timeout;
 					wdt->hib_backstop = true;
 					dev_info(dev,
 						 "adopting running WD2 backstop, refreshing to %u s\n",
 						 s);
+				} else if (wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) {
+					dev_info(dev, "taking over running WD2 as the watchdog\n");
 				}
 				set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 				apple_wdt_wd2_arm(wdt, apple_wdt_timeout_ticks(wdt, s));

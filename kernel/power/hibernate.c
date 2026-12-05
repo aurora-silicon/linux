@@ -1468,6 +1468,12 @@ static int software_resume(void)
 	hibernate_release();
 	/* For success case, the suspend path will release the lock */
  Unlock:
+	/*
+	 * No image was restored, so this boot goes on. A backstop the boot
+	 * loader left running across the hand-off for a possible resume
+	 * (adopted by the watchdog driver) has nothing left to guard.
+	 */
+	hibernation_backstop_disarm();
 	mutex_unlock(&system_transition_mutex);
 	pm_pr_dbg("Hibernation image not present or could not be loaded.\n");
 	hibernate_clear_resume_pending();
@@ -1498,6 +1504,7 @@ static int __init software_resume_initcall(void)
 	 * If the user said "noresume".. bail out early.
 	 */
 	if (noresume || !hibernation_available()) {
+		hibernation_backstop_disarm();
 		hibernate_clear_resume_pending();
 		return 0;
 	}
@@ -1505,8 +1512,16 @@ static int __init software_resume_initcall(void)
 	if (!swsusp_resume_device) {
 		int error = find_resume_device();
 
-		if (error)
+		/*
+		 * Nothing to resume from yet. A later write to
+		 * /sys/power/resume may still restore an image, and
+		 * hibernation_restore() arms its own backstop then: end the
+		 * one the boot loader left for this boot.
+		 */
+		if (error) {
+			hibernation_backstop_disarm();
 			return error;
+		}
 	}
 
 	return software_resume();
