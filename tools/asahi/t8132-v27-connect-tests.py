@@ -97,7 +97,8 @@ FUNCTIONS = [
     ('dcp', 'dcp_dptx_connect_raw'), ('dcp', 'dcp_typec_reconnect_work'),
     ('dcp', 'dcp_typec_attach_locked'), ('dcp', 'dcp_typec_attach_deferred'),
     ('dcp', 'dcp_t8132_tunnel_gone'), ('dcp', 'dcp_dptx_release_locked'),
-    ('dcp', 'dcp_dptx_disconnect'), ('dcp', 'dcp_dptx_disconnect_oob'),
+    ('dcp', 'dcp_dptx_disconnect'), ('dcp', 'dcp_dptx_drop_oob'),
+    ('dcp', 'dcp_dptx_disconnect_oob'),
     ('dcp', 'dcp_typec_crtc_turned_off'), ('dcp', 'dcp_typec_resume_locked'),
     ('dcp', 'dcp_t8132_port_work'),
     ('dcp', 'dcp_typec_attach_repeated'), ('dcp', 'dcp_disable_typec_work'),
@@ -690,6 +691,7 @@ static void iomfb_m4_external_link_gone(struct apple_dcp *d) { (void)d; }
 static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }
 static int dcp_peer_unplug_v27(struct apple_dcp *d) { (void)d; return 0; }
 static void disconnected_hpd_event(struct apple_connector *c) { (void)c; }
+static void apple_connector_queue_release_crtc(struct apple_connector *c) { (void)c; }
 /* The detach keeps the watchdog of a present taken for the display that goes. */
 static unsigned int presents_lost;
 static bool iomfb_present_lost(struct apple_dcp *d, bool poweroff)
