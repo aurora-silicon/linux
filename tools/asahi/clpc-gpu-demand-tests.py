@@ -299,8 +299,9 @@ def main():
         'struct apple_clpc_hw {', 'struct apple_clpc_vote {'])
     tables = '\n'.join(item(source, 'static const struct apple_clpc_hw ' + n + ' =') + ';'
                        for n in ['apple_clpc_hw_t8132', 'apple_clpc_hw_t8140',
-                                 'apple_clpc_hw_t8142', 'apple_clpc_hw_t6040',
-                                 'apple_clpc_hw_t6041', 'apple_clpc_hw_t6050'])
+                                 'apple_clpc_hw_t8142', 'apple_clpc_hw_t8152',
+                                 'apple_clpc_hw_t6040', 'apple_clpc_hw_t6041',
+                                 'apple_clpc_hw_t6050'])
 
     # When t6041.dtsi supplies the GPU busy-share properties, parse and test them directly;
     # otherwise exercise the DT parsers and ladder against the reference values.
@@ -314,10 +315,14 @@ def main():
     t8132_states, t8132_busy = parse_t8132_gpu_busy(t8132_dts)
     test_dt_negative_controls(t8132_dts, 't8132', parse_t8132_gpu_busy)
 
-    # Parse T6050's shared CLPC node directly; both DT properties are required.
+    # Parse T6050's shared CLPC node and J775c's standalone CLPC node directly.
     t6050_dts = (ROOT / 'arch/arm64/boot/dts/apple/t6050-die0.dtsi').read_text()
     t6050_states, t6050_busy = parse_t6050_gpu_busy(t6050_dts)
     test_dt_negative_controls(t6050_dts, 't6050', parse_t6050_gpu_busy)
+    j775c_dts = (ROOT / 'arch/arm64/boot/dts/apple/t6050-j775c.dts').read_text()
+    j775c_states, j775c_busy = parse_t6050_gpu_busy(j775c_dts)
+    assert j775c_states == t6050_states and j775c_busy == t6050_busy, \
+        f't6050-j775c.dts ladder ({j775c_states}, {j775c_busy}) diverged from t6050-die0.dtsi'
 
     # Parse T8142's shared M5 Air CLPC node directly; both DT properties are required.
     t8142_dts = (ROOT / 'arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi').read_text()
@@ -482,9 +487,9 @@ static void t6041_from_dt(void) {
  u32 t6041_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
  u32 t6041_over_dcs6[8] = {1, 2, 4, 6, 0, 0, 0, 3};
  u32 t6041_over_soc[8] = {1, 2, 4, 5, 0, 0, 0, 4};
- u32 t6050_ok[8] = {1, 2, 4, 6, 0, 0, 0, 2};
- u32 t6050_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 2};
- u32 t6050_over_soc[8] = {1, 2, 4, 6, 0, 0, 0, 3};
+ u32 t6050_ok[8] = {1, 2, 4, 6, 0, 0, 0, 3};
+ u32 t6050_over_dcs[8] = {1, 2, 4, 7, 0, 0, 0, 3};
+ u32 t6050_over_soc[8] = {1, 2, 4, 6, 0, 0, 0, 4};
  u32 busy[3] = {500, 160, 800};
 
  dt_warned = 0;
@@ -504,10 +509,11 @@ static void t6041_from_dt(void) {
  assert(apple_clpc_dt_map(&bad, t6041_over_dcs, 8) == -EINVAL);   // DCS 7 > T6041 max 5
  assert(apple_clpc_dt_map(&bad, t6041_over_dcs6, 8) == -EINVAL);  // DCS 6 > T6041 max 5
  assert(apple_clpc_dt_map(&bad, t6041_over_soc, 8) == -EINVAL);   // fabric 4 > T6041 max 3
- // T6050 rail max uses max(map[rail][top], gpu[rail]): DCS 6 from gpu[DCS], fabric 2.
+ // T6050 rail max uses max(map[rail][top], gpu[rail], gpu_max[rail]): DCS 6 and fabric 3 from gpu_max[].
  assert(apple_clpc_dt_apply(NULL, &apple_clpc_hw_t6050, &out,
                             t6050_ok, 8, t6041_gpu_busy, 3));
- assert(dt_warned == 0 && out.gpu_busy[APPLE_CLPC_DCS][3] == 6);
+ assert(dt_warned == 0 && out.gpu_busy[APPLE_CLPC_DCS][3] == 6 &&
+        out.gpu_busy[APPLE_CLPC_SOC][3] == 3);
  assert(!apple_clpc_dt_apply(NULL, &apple_clpc_hw_t6050, &out,
                              t6050_over_dcs, 8, t6041_gpu_busy, 3));
  assert(dt_warned == 1 && !memcmp(&out, &apple_clpc_hw_t6050, sizeof(out)));
@@ -588,7 +594,7 @@ static void check_t8132_busy(void) {
 
 static struct apple_clpc_hw t6050_dt_hw;
 static void t6050_from_dt(void) {
- static const u8 cpu[2][4] = {{2, 4, 5, 5}, {1, 2, 2, 2}}, gpu[2][4] = {{1, 2, 4, 6}, {0, 0, 0, 2}};
+ static const u8 cpu[2][4] = {{2, 4, 5, 5}, {1, 2, 2, 2}}, gpu[2][4] = {{1, 2, 4, 6}, {0, 0, 0, 3}};
  int prev = dt_warned;
 
  dt_warned = 0;
@@ -608,7 +614,7 @@ static void check_t6050_busy(void) {
  assert(c.hw->gpu_busy_mid == 160 && c.hw->gpu_busy_high == 500 && c.hw->gpu_busy_top == 800);
  read_error = vote_error = 0; pmgr_status = 0xf0; pmp_floor = 0; published = ~0u;
  gpu.active = true; jiffies = 6000; apple_clpc_sample(&c);
- assert(published == 0x26 && c.last_reason == 2 && gpu.level == 3);
+ assert(published == 0x36 && c.last_reason == 2 && gpu.level == 3);
  gpu.active = false; jiffies = 6100; apple_clpc_sample(&c); assert(published == 0);
  gpu.active = true; gpu.busy_valid = true; gpu.busy = 159; jiffies = 6500;
  apple_clpc_sample(&c); assert(published == 0x01 && gpu.level == 0);
@@ -616,12 +622,12 @@ static void check_t6050_busy(void) {
  gpu.busy = 499; jiffies = 6508; apple_clpc_sample(&c); assert(published == 0x02 && gpu.level == 1);
  gpu.busy = 500; jiffies = 6512; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
  gpu.busy = 799; jiffies = 6516; apple_clpc_sample(&c); assert(published == 0x04 && gpu.level == 2);
- gpu.busy = 800; jiffies = 6520; apple_clpc_sample(&c); assert(published == 0x26 && gpu.level == 3);
+ gpu.busy = 800; jiffies = 6520; apple_clpc_sample(&c); assert(published == 0x36 && gpu.level == 3);
  gpu.busy = 100;
  for (jiffies = 6524; jiffies < 6920; jiffies += 4) {
-  apple_clpc_sample(&c); assert(published == 0x26 && gpu.level == 3);
+  apple_clpc_sample(&c); assert(published == 0x36 && gpu.level == 3);
  }
- jiffies = 6920; apple_clpc_sample(&c); assert(published == 0x21 && gpu.level == 0);
+ jiffies = 6920; apple_clpc_sample(&c); assert(published == 0x31 && gpu.level == 0);
  jiffies = 6952; apple_clpc_sample(&c); assert(published == 0x01 && c.last_reason == 2);
  gpu.active = false; jiffies = 7000; apple_clpc_sample(&c); assert(published == 0 && queued_idle);
 }
@@ -698,6 +704,47 @@ static void check_t6050_ane(void) {
  assert(published==0x26 && c.last_reason==32 && !ane.pending);
  jiffies=3012; apple_clpc_sample(&c); assert(published==0x26 && c.last_reason==16);
  jiffies=3040; apple_clpc_sample(&c); assert(published==0 && c.last_reason==0 && queued_idle);
+}
+
+// T6050 GPU work beside a running ANE request lifts fabric to gpu_max (3)
+// whatever the GPU busy share; an ANE request that finished before the
+// sample, or the low-power profile, keeps the ANE's fabric 2.
+static void check_t6050_gpu_ane(void) {
+ struct apple_clpc_gpu gpu={0};
+ struct apple_clpc_ane ane={0};
+ struct apple_clpc c={.hw=&t6050_dt_hw,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu,.ane=&ane};
+ c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
+ c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
+ read_error=vote_error=0; pmgr_status=0; pmp_floor=0; published=~0u;
+ gpu.busy_valid=true; gpu.busy=100;
+ jiffies=7000; apple_clpc_sample(&c); assert(published==0 && c.last_reason==0);
+ gpu.active=true; ane.active=true; jiffies=7004; apple_clpc_sample(&c);
+ assert(published==0x36 && c.last_reason==34 && gpu.level==0);
+ gpu.active=ane.active=false; jiffies=7100; apple_clpc_sample(&c); assert(published==0);
+ gpu.active=true; ane.pending=true; jiffies=7104; apple_clpc_sample(&c);
+ assert(published==0x26 && c.last_reason==34 && !ane.pending);
+ gpu.active=false; jiffies=7200; apple_clpc_sample(&c); assert(published==0);
+ c.low_power=true; gpu.active=true; ane.active=true; jiffies=7204; apple_clpc_sample(&c);
+ assert(published==0x26 && c.last_reason==34);
+ gpu.active=ane.active=false; jiffies=7300; apple_clpc_sample(&c); assert(published==0);
+}
+
+// T8152 ANE work holds DCS 7 and fabric 4 while it runs, sees a sub-sample
+// request once, and releases after HOLD_MS.
+static void check_t8152_ane(void) {
+ struct apple_clpc_ane ane={0};
+ struct apple_clpc c={.hw=&apple_clpc_hw_t8152,.has_pmc=true,.agent=1,.mask=3,.ane=&ane};
+ c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
+ c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
+ assert(c.hw->ane[APPLE_CLPC_DCS]==7 && c.hw->ane[APPLE_CLPC_SOC]==4 && !c.hw->ane_cluster_khz);
+ read_error=vote_error=0; pmgr_status=0; pmp_floor=0; jiffies=4000; published=~0u;
+ apple_clpc_sample(&c); assert(published==0 && c.last_reason==0);
+ ane.active=true; jiffies=4004; apple_clpc_sample(&c);
+ assert(published==0x47 && c.last_reason==32);
+ ane.active=false; ane.pending=true; jiffies=4008; apple_clpc_sample(&c);
+ assert(published==0x47 && c.last_reason==32 && !ane.pending);
+ jiffies=4039; apple_clpc_sample(&c); assert(published==0x47 && c.last_reason==16);
+ jiffies=4040; apple_clpc_sample(&c); assert(published==0 && c.last_reason==0 && queued_idle);
 }
 
 // T6040 ANE work also holds the second P cluster at its qualified frequency,
@@ -892,7 +939,7 @@ static void check_t6041_paced_24fps(void) {
 static void check_t8132(void) {
  struct apple_clpc_gpu gpu={0};
  struct apple_clpc c={.hw=&apple_clpc_hw_t8132,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu};
- assert(!c.hw->gpu_demand && c.hw->sustain==3);
+ assert(!c.hw->gpu_demand && c.hw->gpu_input && c.hw->sustain==3 && c.hw->idle_on_time);
  assert(c.hw->map[APPLE_CLPC_DCS][0]==1 && c.hw->map[APPLE_CLPC_DCS][1]==2 &&
         c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
  assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==0 &&
@@ -939,7 +986,7 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
         c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
  assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
         c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
- assert(!apple_clpc_hw_t8132.idle_on_time && !apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
+ assert(apple_clpc_hw_t8132.idle_on_time && !apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
  assert(c.hw->low_power_khz==2808000 && c.hw->low_power_mw==0 && apple_clpc_hw_t6040.low_power_khz==0);
  read_error=vote_error=0; pmgr_status=0xf0; pmp_floor=0; jiffies=3000; published=~0u; qos_adds=0;
  apple_clpc_sample(&c); assert(published==0 && queued_idle && c.last_reason==0);
@@ -1081,9 +1128,11 @@ int main(void) {
  check_t8140_dense();
  check_t8140_ane();
  check_t6050_ane();
+ check_t6050_gpu_ane();
+ check_t8152_ane();
  check_low_power();
  check_t6040_ane();
- puts("PASS: T6040, T6041 and T8132 host demand; DT GPU busy share and down-step hold; T8140/T604x ANE, streaming, dense work, read errors and PMP backoff; idle release");
+ puts("PASS: T6040, T6041 and T8132 host demand; DT GPU busy share and down-step hold; T8140/T604x ANE, T6050 GPU beside running ANE, streaming, dense work, read errors and PMP backoff; idle release");
 }
 '''
     code = code.replace('#define APPLE_PMC_RAIL_SHIFT(r) ((r)*8)', rail_shift)
@@ -1092,8 +1141,14 @@ int main(void) {
         for name, text in [
             ('fixed', code),
             ('omit-host-demand', code.replace('if (apple_clpc_gpu_input_demand(clpc->hw, clpc->gpu, demand))',
-                                              'if (false && apple_clpc_gpu_input_demand(clpc->hw, clpc->gpu, demand))')),            ('omit-ane-demand', code.replace('if (apple_clpc_ane_input_demand(clpc, demand))',
-                                             'if (false && apple_clpc_ane_input_demand(clpc, demand))')),
+                                              'if (false && apple_clpc_gpu_input_demand(clpc->hw, clpc->gpu, demand))')),            ('omit-ane-demand', code.replace('if (apple_clpc_ane_input_demand(clpc, demand, &ane_running))',
+                                             'if (false && apple_clpc_ane_input_demand(clpc, demand, &ane_running))')),
+            ('gpu-ane-lift-omitted', code.replace('if ((reason & APPLE_CLPC_REASON_HOST_GPU) && ane_running &&\n\t\t    !READ_ONCE(clpc->low_power))',
+                                                  'if (false)')),
+            ('gpu-ane-lift-on-finished-ane', code.replace('&& ane_running &&',
+                                                          '&& (reason & APPLE_CLPC_REASON_ANE) &&')),
+            ('gpu-ane-lift-in-low-power', code.replace('if ((reason & APPLE_CLPC_REASON_HOST_GPU) && ane_running &&\n\t\t    !READ_ONCE(clpc->low_power))',
+                                                       'if ((reason & APPLE_CLPC_REASON_HOST_GPU) && ane_running)')),
             ('omit-ane-cluster', code.replace('apple_clpc_ane_cluster(clpc, reason & APPLE_CLPC_REASON_ANE, now);',
                                               '(void)apple_clpc_ane_cluster;')),
             ('ane-cluster-no-hold', code.replace('if (time_before(now, clpc->ane_until))',
@@ -1120,7 +1175,7 @@ int main(void) {
             ('retain-at-idle', code.replace('vote->state = 0;', '')),
             ('dt-state-unchecked', code.replace('if (state > top || state > 15)', 'if ((void)top, false)')),
             ('dt-rail-bound-unchecked', code.replace('if (state > top || state > 15)', 'if ((void)top, state > 15)')),
-            ('dt-gpu-rail-max-ignored', code.replace('max(hw->map[rail][APPLE_CLPC_LEVELS - 1],\n\t\t\t      hw->gpu[rail])',
+            ('dt-gpu-rail-max-ignored', code.replace('max(max(hw->map[rail][APPLE_CLPC_LEVELS - 1],\n\t\t\t\t  hw->gpu[rail]),\n\t\t\t      hw->gpu_max[rail])',
                                                      'hw->map[rail][APPLE_CLPC_LEVELS - 1]')),
             ('dt-fallback-keeps-partial', code.replace('\t\t*out = *soc;\n\t\treturn false;', '\t\treturn false;')),
             ('dt-fallback-silent', code.replace('dev_warn(dev,\n\t\t\t "ignoring invalid GPU busy-share states in the device tree (%d)\\n",\n\t\t\t err);',

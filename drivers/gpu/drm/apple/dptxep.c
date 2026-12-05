@@ -23,6 +23,7 @@
 #include "dptx-service.h"
 #include "parser.h"
 #include "trace.h"
+#include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
 
 #include "dptx-j700-training.h"
@@ -844,8 +845,9 @@ dptxport_call_activate(struct apple_epic_service *service,
 		ret = dcp_tunnel_dpin_activate(dcp, dptx->unit, true);
 		if (ret)
 			dev_err(dcp->dev, "DPTX tunnel activation failed: %d\n", ret);
-		/* T6030 14.7: report a failed tunnel activation to DCP. */
-		if (ret && dcp->fw_compat == DCP_FIRMWARE_V_14_7) {
+		/* T6030 14.7 and firmware 27: report a failed tunnel activation to DCP. */
+		if (ret && (dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    dcp->fw_compat == DCP_FIRMWARE_V_27_0)) {
 			if (reply_size < sizeof(__le32))
 				return -EINVAL;
 			memcpy(reply, data, min(reply_size, data_size));
@@ -953,15 +955,17 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 			if (xret)
 				dev_err(service->ep->dcp->dev,
 					"DPTX tunnel crossbar up failed: %d\n", xret);
-			/* T6030 14.7: fail the link config without a crossbar. */
-			if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7)
+			/* T6030 14.7 and firmware 27: fail the link config without a crossbar. */
+			if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 				ret = xret;
 		} else if (!ret && dptx->link_rate) {
 			dcp_direct_crossbar_link(service->ep->dcp, true);
 		}
 		if (!ret)
 			dcp_hdmi_link_configured(service->ep->dcp, dptx->link_rate);
-		if (ret && service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 &&
+		if (ret && (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_14_7 ||
+			    service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
 		    service->ep->dcp->dptx_tunnel && reply_size >= sizeof(__le32)) {
 			put_unaligned_le32(1, reply);
 			return 0;
@@ -1035,6 +1039,10 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 			dptxport_note_tile_hint(service, data, data_size);
 		if (dptxport_dual_pipe_alloc(service, data, data_size, reply,
 					     reply_size))
+			return 0;
+		if (dcp_is_t8132_ext(service->ep->dcp) &&
+		    iomfb_m4_peer_hints(service->ep->dcp, dptx->unit, data,
+					data_size, reply, reply_size) == 0)
 			return 0;
 		if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 			return dcp_peer_hints_v27(service->ep->dcp, dptx, data,
@@ -1117,19 +1125,12 @@ static int dptxport_prepare(struct apple_epic_service *service, const char *name
 	 * without a class.  Unit 0 is opened last, see dptxep_init_desktop().
 	 */
 	if (READ_ONCE(service->ep->compact)) {
-		bool rebind;
-
 		/* Bind by name: another service on this endpoint is not a port. */
 		if ((unit != 0 && unit != 1) || !name || strcmp(name, "dcpdptx-port-epic"))
 			return -EINVAL;
-		rebind = READ_ONCE(dcp->dptxport[unit].rebind_allowed);
-		if (!unit && !rebind)
+		if (!unit)
 			service->defer_start = true;
 		trace_dptxport_init(dcp, unit);
-		if (rebind) {
-			WRITE_ONCE(dcp->dptxport[unit].rebind_allowed, false);
-			return dptx_service_rebind(service, &dcp->dptxport[unit], unit);
-		}
 		return dptx_service_bind(service, &dcp->dptxport[unit], unit);
 	}
 

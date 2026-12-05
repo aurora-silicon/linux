@@ -447,6 +447,7 @@ struct brcmf_pciedev_info {
 	bool irq_wake_enabled;
 	bool wowl_sleeping;
 	bool s2idle_d0;
+	bool s2idle_l1_suppressed;
 	bool wakeup_created;
 	bool wakeup_capable;
 	u8 dma_idx_sz;
@@ -460,6 +461,7 @@ struct brcmf_pciedev_info {
 	struct brcmf_otp_params otp;
 	bool fwseed;
 	bool fw_dead;
+	bool d3_suspended;
 	/* A firmware death asked for a reset that has not run yet. */
 	bool reset_wanted;
 	u32 recoveries;
@@ -1319,6 +1321,9 @@ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
 {
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
 
+	if (READ_ONCE(devinfo->d3_suspended))
+		return IRQ_NONE;
+
 	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint)) {
 		/* Mask the dongle only: irq_ready gates ring servicing while the
 		 * rings are not set up or are being torn down, not this IRQ.
@@ -2094,6 +2099,16 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_bus_console_read(devinfo, true);
 
 	/*
+	 * Release the IRQ and disable MSI before resetting the chip: on
+	 * BCM4388, triggering the ChipCommon watchdog reset while MSI is
+	 * enabled after suspend/resume has cycled PCI_MSI_FLAGS_ENABLE
+	 * hard-resets the host. Disabling MSI first also keeps
+	 * brcmf_pcie_reset_device()'s pci_restore_state() from re-enabling
+	 * MSI while the function is being torn down.
+	 */
+	brcmf_pcie_release_irq(devinfo);
+
+	/*
 	 * Stop the dongle before its host buffers go away, as remove does:
 	 * firmware that is still running DMAs into the RX buffers that
 	 * brcmf_detach() unmaps.
@@ -2101,8 +2116,6 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_reset_device(devinfo);
 
 	brcmf_detach(dev);
-
-	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
 	kfree(bus_if->msgbuf->flowrings);
@@ -3431,6 +3444,12 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_bus_cancel_reset_work(bus);
 
 	/*
+	 * Release the IRQ and disable MSI before resetting the chip; see the
+	 * comment in brcmf_pcie_reset().
+	 */
+	brcmf_pcie_release_irq(devinfo);
+
+	/*
 	 * Stop the dongle before its host buffers go away. Until the chip is
 	 * reset its firmware keeps running and DMAs received frames into the
 	 * RX buffers that brcmf_detach() unmaps, which the IOMMU reports as
@@ -3441,7 +3460,10 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
 
-	brcmf_pcie_release_irq(devinfo);
+	if (devinfo->s2idle_l1_suppressed) {
+		devinfo->s2idle_l1_suppressed = false;
+		pcie_aspm_sleep_restore(pdev, PCIE_LINK_STATE_L1);
+	}
 
 	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(bus->bus_priv.pcie);
@@ -3659,6 +3681,10 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	}
 
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+	WRITE_ONCE(devinfo->d3_suspended, true);
+	if (devinfo->irq_allocated)
+		synchronize_irq(devinfo->pdev->irq);
+	brcmf_pcie_intr_disable(devinfo);
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
 		brcmf_pcie_pm_leave_D3(dev);
@@ -3697,12 +3723,35 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 	if (devinfo->s2idle_d0) {
+		u32 intmask;
+
 		devinfo->s2idle_d0 = false;
+		if (!pci_device_is_present(devinfo->pdev)) {
+			brcmf_err(bus, "PCIe device absent on s2idle resume, skipping BAR access\n");
+			devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+			WRITE_ONCE(devinfo->d3_suspended, true);
+			apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+			return -ENODEV;
+		}
 		disable_irq(devinfo->pdev->irq);
 		pci_restore_state(devinfo->pdev);
 		enable_irq(devinfo->pdev->irq);
-		brcmf_pcie_wowl_wake(bus, devinfo);
-		return 0;
+		intmask = brcmf_pcie_read_pcie32(devinfo,
+						 devinfo->reginfo->intmask);
+		if (intmask != 0 && intmask != 0xffffffff) {
+			brcmf_pcie_wowl_wake(bus, devinfo);
+			return 0;
+		}
+		/* Radio rail was cut during s2idle: run cold reprobe. */
+		WRITE_ONCE(devinfo->d3_suspended, true);
+		goto cleanup;
+	}
+
+	if (!pci_device_is_present(devinfo->pdev)) {
+		brcmf_err(bus, "PCIe device absent on resume, skipping BAR access\n");
+		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+		apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+		return -ENODEV;
 	}
 
 	/* Check if device is still up and running, if so we are ready */
@@ -3714,6 +3763,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 			goto cleanup;
 		brcmf_dbg(PCIE, "Hot resume, continue....\n");
 		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+		WRITE_ONCE(devinfo->d3_suspended, false);
 		brcmf_pcie_intr_enable(devinfo);
 		brcmf_pcie_hostready(devinfo);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
@@ -3743,7 +3793,55 @@ cleanup:
 }
 
 
+/*
+ * On BCM4378 (Apple M1 / T8103), allowing the PCIe link into ASPM L1 across
+ * s2idle causes a hard SoC reset while the radio transitions through MPC with
+ * the function kept in D0. Suppress ASPM L1 (and its L1SS substates) from
+ * prepare() through complete() so runtime ASPM L1/L1SS savings remain active
+ * while awake.
+ */
+static int brcmf_pcie_pm_prepare(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+	int ret;
+
+	if (!bus)
+		return 0;
+
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!devinfo->fwseed ||
+	    devinfo->pdev->device != BRCM_PCIE_4378_DEVICE_ID ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+
+	ret = pcie_aspm_sleep_disable(devinfo->pdev, PCIE_LINK_STATE_L1);
+	if (ret)
+		return ret;
+
+	devinfo->s2idle_l1_suppressed = true;
+	return 0;
+}
+
+static void brcmf_pcie_pm_complete(struct device *dev)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+
+	if (!bus)
+		return;
+
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!devinfo->s2idle_l1_suppressed)
+		return;
+
+	devinfo->s2idle_l1_suppressed = false;
+	pcie_aspm_sleep_restore(devinfo->pdev, PCIE_LINK_STATE_L1);
+}
+
 static const struct dev_pm_ops brcmf_pciedrvr_pm = {
+	.prepare = brcmf_pcie_pm_prepare,
+	.complete = brcmf_pcie_pm_complete,
 	.suspend = brcmf_pcie_pm_enter_D3,
 	.resume = brcmf_pcie_pm_leave_D3,
 	.freeze = brcmf_pcie_pm_enter_D3,

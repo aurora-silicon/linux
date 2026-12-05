@@ -1454,6 +1454,29 @@ impl Runtime {
     pub(crate) fn health(&self) -> Arc<m3_rtkit::Health> { self.inner.state.health.clone() }
     /// The RTKit callbacks' state, which owns the completion worker.
     pub(crate) fn rtkit_state(&self) -> Arc<m3_rtkit::State> { self.inner.state.clone() }
+    pub(crate) fn freq_table(&self) -> crate::stats_m3::FreqTable { self.inner.config.freq_table() }
+    pub(crate) fn read_qualified_stats(&mut self) -> crate::g17::telemetry::Readout {
+        let inner: &mut Inner = &mut *self.inner;
+        let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+        if inner.asleep {
+            return inner.config.read_asleep_stats(now_ns);
+        }
+        let healthy = !inner.fault_captured && inner.state.healthy();
+        inner.config.read_qualified_stats(&inner.device, healthy, now_ns)
+    }
+    pub(crate) fn suspend_stats(&mut self, suspended: bool) {
+        let inner: &mut Inner = &mut *self.inner;
+        // After an aborted deep sleep (`CompleteAction::Hold`), firmware stays
+        // stopped until the next real deep-sleep wake even after `PM_POST_SUSPEND`.
+        let suspended = suspended || inner.sleep_held;
+        let live = !inner.fault_captured && inner.state.healthy() && !inner.asleep;
+        if live {
+            let now_ns = <Monotonic as kernel::time::ClockSource>::ktime_get() as u64;
+            inner.config.stats_boundary(suspended, now_ns);
+        } else {
+            inner.config.suspend_stats(suspended);
+        }
+    }
     pub(crate) fn new_vm(&mut self, id: u64, range: core::ops::Range<u64>) -> Result<mmu::Vm> {
         use crate::util::RangeExt;
         let reserved_range=0x70_0000_0000..0x80_0000_0000;
@@ -1574,6 +1597,7 @@ impl Runtime {
     pub(crate) fn sleep_hold_until_deep_sleep(&mut self) {
         self.inner.asleep = true;
         self.inner.sleep_held = true;
+        self.inner.config.suspend_stats(true);
         for (packet, _) in self.inner.pending.drain_all() {
             if policy::release_unpublished(packet.may_be_published()) {
                 packet.release_guard();
