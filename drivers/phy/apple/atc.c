@@ -3020,6 +3020,11 @@ static int atcphy_dp_stop(struct apple_atcphy *atcphy)
 	u32 reg;
 
 	guard(mutex)(&atcphy->lock);
+	if (atcphy->hw->restore_after_pd_off && !atcphy->cio_sleep.prepared &&
+	    READ_ONCE(atcphy->pd_was_off)) {
+		atcphy->dp_link_rate = -1;
+		return 0;
+	}
 	ret = atcphy_restore_after_pd_off(atcphy);
 	if (ret)
 		return ret;
@@ -5510,8 +5515,6 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	case PHY_MODE_USB_HOST:
 		if (atcphy->usb2_device ||
 		    (atcphy->hw->no_ss_device &&
-		     !atcphy->pipe_pending &&
-		     atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_DUMMY &&
 		     (atcphy->mode_dirty ||
 		      (atcphy->mode == APPLE_ATCPHY_MODE_USB2 &&
 		       atcphy_usb2_device_mode(atcphy->typec_mode) != atcphy->typec_mode)))) {
