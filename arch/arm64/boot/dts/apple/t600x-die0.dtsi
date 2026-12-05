@@ -568,6 +568,14 @@
 		las {
 			compatible = "apple,t6000-aop-las", "apple,aop-las";
 		};
+
+		aop_accel: accel {
+			compatible = "apple,t6000-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6000-aop-gyro", "apple,aop-gyro";
+		};
 	};
 
 	disp0_dart: iommu@38b304000 {

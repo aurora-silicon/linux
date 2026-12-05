@@ -973,6 +973,8 @@ struct apple_sleep {
 	void __iomem *mem_boot_page[40];
 	unsigned int mem_boot_mismatch;
 	bool mem_boot_done, mem_floor_done;
+	/* The SMC's notice comes after SEP and the other coprocessors stopped */
+	bool smc_late_notice;
 	/* apple_sleep.pmp_off: PMP's word as lower_io found it, and whether it went off */
 	u32 pmp_saved;
 	bool pmp_lowered;
@@ -2261,10 +2263,17 @@ module_param_named(refuse_late, sleep_refuse_late, bool, 0644);
 MODULE_PARM_DESC(refuse_late,
 		 "TEST ONLY: refuse the next early_context sleep at its last check, after every other");
 
-static bool sleep_j813_smc_late = true;
-module_param_named(j813_smc_late, sleep_j813_smc_late, bool, 0444);
-MODULE_PARM_DESC(j813_smc_late,
-		 "TEST ONLY: J813 final SMC sleep notice after peer stops");
+/* The SMC is told last, after SEP and the other coprocessors stopped (apple,sleep-late-notice) */
+static bool sleep_smc_late_notice_described(void)
+{
+	struct device_node *np;
+	bool late;
+
+	np = of_find_node_with_property(NULL, "apple,sleep-late-notice");
+	late = np && of_device_is_available(np);
+	of_node_put(np);
+	return late;
+}
 
 bool apple_sleep_smc_defer_notice(void)
 {
@@ -2273,7 +2282,7 @@ bool apple_sleep_smc_defer_notice(void)
 	/* Gen 1 (T8103): SEP sleeps before the SMC is told, as on macOS and t6000. */
 	if (apple_sleep->soc->smc_gen1_keys)
 		return true;
-	return READ_ONCE(sleep_j813_smc_late) && of_machine_is_compatible("apple,j813");
+	return apple_sleep->smc_late_notice;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_smc_defer_notice);
 
@@ -3550,7 +3559,9 @@ static void __iomem *sleep_map_pmgr_domain(struct device_node *pd, void __iomem 
 		return NULL;
 
 	parent = of_get_parent(pd);
-	if (!parent || !of_device_is_compatible(parent, "apple,pmgr") ||
+	if (!parent ||
+	    !(of_device_is_compatible(parent, "apple,pmgr") ||
+	      of_device_is_compatible(parent, "apple,t8103-pmgr")) ||
 	    of_address_to_resource(parent, 0, &res) ||
 	    resource_size(&res) < sizeof(u32) ||
 	    offset > resource_size(&res) - sizeof(u32)) {
@@ -9256,6 +9267,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	 */
 	s->untested = s->soc->untested &&
 		      !of_property_read_bool(dev->of_node, "apple,sleep-tested");
+	s->smc_late_notice = sleep_smc_late_notice_described();
 	if (s->soc->spmi_gen4) {
 		s->spmi_status = SPMI4_STATUS;
 		s->spmi_rx_empty = SPMI4_STATUS_RX_EMPTY;

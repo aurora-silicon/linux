@@ -43,6 +43,9 @@ struct epic_cmd_info {
 	size_t reply_len;
 	bool reply_len_valid;
 
+	/* Where its TX ring entry ends, as tx_published; 0 before it is published. */
+	u64 tx_end;
+
 	u32 retcode;
 	bool done;
 	bool free_on_ack;
@@ -57,6 +60,11 @@ struct apple_epic_service {
 	DECLARE_BITMAP(cmd_map, MAX_PENDING_CMDS);
 	/* Legacy EPIC sequence; AFKV2 history belongs to the interface. */
 	u8 cmd_tag;
+	/*
+	 * Slot of the command queued last (lock). It names none once that slot
+	 * is free, so none of an earlier instance either: reuse needs all free.
+	 */
+	u8 last_slot;
 	spinlock_t lock;
 	/* Pins held by owners and synchronous callers; protected by lock. */
 	unsigned int users;
@@ -596,6 +604,8 @@ struct apple_dcp_afkep {
 	/* Serializes TX ring writes and mailbox doorbells outside ep->lock. */
 	struct mutex tx_lock;
 	u16 qe_seq;
+	/* lock: bytes the host has advanced the TX write pointer by, ever. */
+	u64 tx_published;
 	bool stopping; /* lock: no new receive work after shutdown. */
 	bool tx_paused; /* lock: no new host commands while stopping/stopped. */
 	bool rx_paused; /* lock: defer incoming RX words while stopping/stopped. */
@@ -740,6 +750,8 @@ int afk_service_call_timeout_len(struct apple_epic_service *service, u16 group,
 				 size_t data_pad, void *output, size_t output_len,
 				 size_t output_pad, unsigned int timeout_ms,
 				 size_t *received);
+bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
+				  u32 command, const void *data, size_t data_len);
 
 /* Strict variants return only firmware-reported bytes; legacy callers unchanged. */
 int afk_send_command_with_reply_len(struct apple_epic_service *service, u8 type,
