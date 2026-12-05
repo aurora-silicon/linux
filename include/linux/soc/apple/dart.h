@@ -23,7 +23,8 @@ static inline bool apple_dart_keeps_locked_roots(const struct device_node *np)
 	return of_device_is_compatible(np, "apple,t6041-dart") ||
 	       of_device_is_compatible(np, "apple,t6050-dart") ||
 	       of_device_is_compatible(np, "apple,t8140-dart") ||
-	       of_device_is_compatible(np, "apple,t8142-dart");
+	       of_device_is_compatible(np, "apple,t8142-dart") ||
+	       of_device_is_compatible(np, "apple,t8152-dart-gen3");
 }
 
 /* Retained internal-display ownership is qualified only with a built-in
