@@ -192,9 +192,9 @@ impl Graph {
         let preempt = alloc.kernel(0x4000, page, prot, cpu)?;
         let usage = alloc.kernel(mmu::UAT_PGSZ, page, prot, cpu)?;
         let operand = alloc.lower(operand_state.size, page, lower, cpu)?;
-        // The M5 support page is firmware-only; the GPU has no access to it.
-        let support_prot = if m5 { mmu::PROT_FW_SHARED_RW } else { mmu::PROT_GPU_FW_SHARED_RW };
-        let mut support = alloc.kernel(if m5 { mmu::UAT_PGSZ } else { 0xc000 }, page, support_prot, cpu)?;
+        // The support page holds the completion stamp the host retires commands on: it is
+        // firmware-only, as the queue's records are.
+        let mut support = alloc.kernel(if m5 { mmu::UAT_PGSZ } else { 0xc000 }, page, prot, cpu)?;
         if !m5 {
             let support_va = support.gpu_va();
             support.write(0, support_va + page)?;
@@ -2054,6 +2054,15 @@ impl Queue {
             // Borrow acquisition is serialized by the device mutex. Avoid
             // touching the separate loan counter for an otherwise busy queue.
             && !self.source_hint.has_readers(&self.source_readers)
+            // A successor of the same VM would take this pool without a release while the
+            // firmware still walks the killed context's queues (see `vacate_candidate`).
+            && !self.kill_unfinished()
+    }
+    /// The context this queue's record names has a kill published that the firmware has not
+    /// finished, whether its owner is still bound or exited and left only its pages.
+    fn kill_unfinished(&self) -> bool {
+        self.context().is_some_and(|context| context.kill_unfinished())
+            || self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())
     }
     pub(crate) fn bind_owner(&mut self, owner: u64, context: Arc<Context>) -> Result {
         self.bind_owner_channel(owner, context, 0)
@@ -2257,11 +2266,19 @@ impl Queue {
         })
     }
     /// An idle retained queue whose USC backing may be given back.
+    ///
+    /// Never while the context this queue's record names has a kill published that the firmware
+    /// has not finished, whether its owner is still bound or exited and left only its pages. The
+    /// firmware handles a kill after its publication and walks the context's queues meanwhile;
+    /// an idle one is no exit candidate, so no kill marks it. When its FreeListRelease went out
+    /// within about 2 ms of the kill, the M4 Pro firmware crashed in agx_scheduler handling the
+    /// kill (2026-11-29 and the earlier crashes on that path).
     pub(crate) fn vacate_candidate(&self) -> bool {
         self.pool_phase == PoolPhase::Populated
             && self.pool.populated()
             && (self.reusable() || self.recycled_pending())
             && !self.source_hint.has_readers(&self.source_readers)
+            && !self.kill_unfinished()
     }
     /// A recycled killed queue still holding the backing its killed work used.
     pub(crate) fn recycled_pending(&self) -> bool {
@@ -3194,8 +3211,8 @@ impl Queue {
             let object = &mut self.graph.ring.as_mut().ok_or(EAGAIN)?.object;
             let offset = kick_timestamp.slot() % DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
             if let Some(m5_args) = &m5_args {
-                object.initialize::<crate::g17::fw::m5::compute::Descriptor>(offset,
-                    |descriptor| descriptor.write_zeroed(m5_args))?;
+                object.edit::<crate::g17::fw::m5::compute::Descriptor>(offset,
+                    |descriptor| descriptor.write_in_place(m5_args))?;
             } else {
                 object.initialize::<ComputeDescriptor>(offset, |descriptor| {
                     descriptor.write_zeroed(&args)?;
