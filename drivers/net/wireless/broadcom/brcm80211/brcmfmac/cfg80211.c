@@ -273,7 +273,7 @@ static struct ieee80211_channel __wl_6ghz_channels[] = {
 	CHAN6G(217),	CHAN6G(221), CHAN6G(225), CHAN6G(229), CHAN6G(233),
 };
 
-struct ieee80211_sband_iftype_data sdata[NUM_NL80211_BANDS];
+static struct ieee80211_sband_iftype_data sdata[NUM_NL80211_BANDS];
 
 /* Band templates duplicated per wiphy. The channel info
  * above is added to the band during setup.
@@ -9047,8 +9047,7 @@ static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
 				  IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454);
 		he_6ghz_capa->capa = cpu_to_le16(capa);
 	}
-	band->n_iftype_data = idx;
-	band->iftype_data = data;
+	_ieee80211_set_sband_iftype_data(band, data, idx);
 }
 
 static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)

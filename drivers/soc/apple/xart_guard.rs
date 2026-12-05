@@ -98,6 +98,8 @@ pub(crate) enum Rewrite {
     KeybagCreate = 2,
     /// A boot-policy request from root through `/dev/sep-pnon`.
     BootPolicy = 3,
+    /// First-time identity keybag setup (COPY_KEYBAG and initial activation).
+    KeybagSetup = 4,
 }
 
 impl Rewrite {
@@ -106,6 +108,7 @@ impl Rewrite {
             1 => Some(Rewrite::PolicyChange),
             2 => Some(Rewrite::KeybagCreate),
             3 => Some(Rewrite::BootPolicy),
+            4 => Some(Rewrite::KeybagSetup),
             _ => None,
         }
     }
@@ -116,6 +119,7 @@ impl Rewrite {
             Rewrite::PolicyChange => "for a boot policy change",
             Rewrite::KeybagCreate => "while Linux's identity keybag was created",
             Rewrite::BootPolicy => "for a boot-policy request from root",
+            Rewrite::KeybagSetup => "during first-time Touch ID identity keybag setup",
         }
     }
 }
@@ -124,6 +128,14 @@ impl Rewrite {
 /// open for now (0 when closed).
 static WINDOW_STARTED: Atomic<bool> = Atomic::new(false);
 static WINDOW_OPEN: Atomic<u32> = Atomic::new(0);
+/// Whether a newly provisioned identity keybag from this boot is awaiting its
+/// first Touch ID activation to finish.
+static SETUP_AWAITING_ACTIVATION: Atomic<bool> = Atomic::new(false);
+
+/// The most pre-Linux kind-4 rewrites first-time identity keybag setup
+/// (`CREATE_KEYBAG`, `COPY_KEYBAG`, and the first Touch ID activation) lets
+/// through in one boot.
+pub(crate) const MAX_KEYBAG_SETUP_REWRITES: u32 = 3;
 
 /// The window open now.
 fn open_window() -> Option<Rewrite> {
@@ -152,6 +164,68 @@ pub(crate) fn policy_window<T>(unlock: impl FnOnce() -> T) -> T {
 /// window open: the enclave rewrites one existing kind-4 record to create it.
 pub(crate) fn keybag_create_window<T>(create: impl FnOnce() -> T) -> T {
     with_window(Rewrite::KeybagCreate, create)
+}
+
+/// Guarded window covering first-time identity keybag provisioning
+/// (`CREATE_KEYBAG` followed by `COPY_KEYBAG` and unload). Closes on drop,
+/// and arms [`FirstActivationWindow`] only if provisioning succeeded.
+pub(crate) struct KeybagSetupWindow(());
+
+impl KeybagSetupWindow {
+    /// Opens this boot's setup window starting in the `CREATE_KEYBAG` phase,
+    /// unless this boot already used its window.
+    pub(crate) fn open() -> Option<KeybagSetupWindow> {
+        if WINDOW_STARTED.xchg(true, Relaxed) {
+            return None;
+        }
+        WINDOW_OPEN.store(Rewrite::KeybagCreate as u32, Relaxed);
+        Some(KeybagSetupWindow(()))
+    }
+
+    /// Advances the setup window past `CREATE_KEYBAG` to `COPY_KEYBAG` and
+    /// unload, where only pre-Linux kind-4 lockers read since probe may be
+    /// rewritten.
+    pub(crate) fn enter_copy_phase(&mut self) {
+        WINDOW_OPEN.store(Rewrite::KeybagSetup as u32, Relaxed);
+    }
+
+    /// Arms the one-shot first-activation continuation after the new identity
+    /// keybag has been persisted.
+    pub(crate) fn arm_first_activation(&mut self) {
+        SETUP_AWAITING_ACTIVATION.store(true, Relaxed);
+    }
+}
+
+impl Drop for KeybagSetupWindow {
+    fn drop(&mut self) {
+        WINDOW_OPEN.store(0, Relaxed);
+    }
+}
+
+/// Continuation of [`KeybagSetupWindow`] for the first Touch ID activation
+/// after a newly provisioned identity keybag is persisted in this boot.
+/// On normal boots this is a no-op.
+pub(crate) struct FirstActivationWindow {
+    active: bool,
+}
+
+impl FirstActivationWindow {
+    /// Enters the first-activation setup window if provisioning armed it.
+    pub(crate) fn enter() -> FirstActivationWindow {
+        let active = SETUP_AWAITING_ACTIVATION.xchg(false, Relaxed);
+        if active {
+            WINDOW_OPEN.store(Rewrite::KeybagSetup as u32, Relaxed);
+        }
+        FirstActivationWindow { active }
+    }
+}
+
+impl Drop for FirstActivationWindow {
+    fn drop(&mut self) {
+        if self.active {
+            WINDOW_OPEN.store(0, Relaxed);
+        }
+    }
 }
 
 /// Until when (boot time, ns) a boot-policy request's window is open; 0
@@ -488,6 +562,37 @@ impl ListFile for HostListFile {
     }
 }
 
+/// Pre-Linux xART keys whose reads were delivered to the enclave.
+///
+/// Kept on `xart_store::Store` so reads delivered during the read-only initrd
+/// phase (before `Guard` is attached at `finish_attach()`) survive the
+/// writable reopen and remain visible to [`Rewrite::KeybagSetup`].
+pub(crate) struct DeliveredReads {
+    keys: KVec<Key>,
+}
+
+impl DeliveredReads {
+    pub(crate) fn new() -> DeliveredReads {
+        DeliveredReads { keys: KVec::new() }
+    }
+
+    /// Records `key` once if `is_live` holds, bounding the list by the store's
+    /// live keys.
+    pub(crate) fn record(&mut self, key: &Key, is_live: bool) {
+        if is_live && !self.keys.contains(key) {
+            let _ = self.keys.push(*key, GFP_KERNEL);
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Key] {
+        &self.keys
+    }
+
+    pub(crate) fn take(&mut self) -> DeliveredReads {
+        core::mem::replace(self, DeliveredReads::new())
+    }
+}
+
 pub(crate) struct Guard<F: ListFile = HostListFile> {
     level: u8,
     /// `None` when the list could not be opened: nothing can be adopted, so
@@ -499,11 +604,15 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     loaded_entries: u64,
     owned: KVec<Key>,
     existed: KVec<Key>,
+    /// Pre-Linux keys the enclave has read since probe (bounded by `existed`).
+    read_keys: KVec<Key>,
     refused: usize,
     /// The one-time allowance for a boot policy change, until it is used.
     allowance: Option<Allowance>,
     /// This boot's window rewrite is used.
     window_used: bool,
+    /// Pre-Linux kind-4 rewrites used during this boot's window/setup.
+    setup_rewrites: u32,
     /// Why the write just allowed rewrites an existing record; its previous
     /// value is saved first.
     save_previous: Option<Rewrite>,
@@ -541,9 +650,11 @@ impl<F: ListFile> Guard<F> {
             loaded_entries: 0,
             owned: KVec::new(),
             existed: existing,
+            read_keys: KVec::new(),
             refused: 0,
             allowance: None,
             window_used: false,
+            setup_rewrites: 0,
             save_previous: None,
             window: open_window,
             boot_policy: boot_policy_open,
@@ -663,6 +774,26 @@ impl<F: ListFile> Guard<F> {
         Ok(())
     }
 
+    /// Records that the enclave read `key` after probe. Only pre-Linux keys
+    /// are remembered, so the list is bounded by `self.existed.len()`.
+    pub(crate) fn note_read(&mut self, key: &Key) {
+        if self.existed.contains(key) && !self.read_keys.contains(key) {
+            let _ = self.read_keys.push(*key, GFP_KERNEL);
+        }
+    }
+
+    /// Replays keys whose reads were delivered before the guard was attached
+    /// (for example during the read-only initrd phase before `finish_attach()`).
+    pub(crate) fn note_reads(&mut self, keys: &[Key]) {
+        for key in keys {
+            self.note_read(key);
+        }
+    }
+
+    fn was_read(&self, key: &Key) -> bool {
+        self.read_keys.contains(key)
+    }
+
     /// Checks one enclave write (`write`) or delete before it reaches the
     /// gigalocker. An error refuses the request.
     pub(crate) fn check(&mut self, key: &Key, write: bool) -> Result<()> {
@@ -723,12 +854,26 @@ impl<F: ListFile> Guard<F> {
             self.boot_policy_rewrites += 1;
             return Some(Rewrite::BootPolicy);
         }
-        if self.window_used {
-            return None;
-        }
         let why = (self.window)()?;
-        self.window_used = true;
-        Some(why)
+        match why {
+            Rewrite::PolicyChange | Rewrite::KeybagCreate => {
+                if self.window_used || self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES {
+                    return None;
+                }
+                self.window_used = true;
+                self.setup_rewrites += 1;
+                Some(why)
+            }
+            Rewrite::KeybagSetup => {
+                if self.setup_rewrites >= MAX_KEYBAG_SETUP_REWRITES || !self.was_read(key) {
+                    return None;
+                }
+                self.window_used = true;
+                self.setup_rewrites += 1;
+                Some(Rewrite::KeybagSetup)
+            }
+            Rewrite::BootPolicy => None,
+        }
     }
 
     /// Why the write just allowed rewrites an existing record, if it does.
@@ -1406,5 +1551,180 @@ mod tests {
         // A create the guard refused before intents recorded the list.
         assert!(may_retry_create(Unfinished::Unmarked, Some(0)));
         assert!(!may_retry_create(Unfinished::Unmarked, Some(1)));
+    }
+
+    #[test]
+    fn first_setup_allows_three_read_kind_4_rewrites_only() -> Result<()> {
+        // Models J313 (M1, 13.5 sepOS) first Touch ID setup: three pre-Linux
+        // kind-4 lockers read after probe (two rewritten during COPY_KEYBAG,
+        // one during first activation), plus an unread locker and a 4th read
+        // locker that must both be refused.
+        let bytes = RefCell::new(KVec::new());
+        let (a, b, c, d, unread) = (session(1), session(2), session(3), session(4), session(5));
+        let kind3 = Key::new(3, [6; 16]);
+        let new = session(9);
+        let mut guard = Guard::with_file(
+            1,
+            keys(&[a, b, c, d, unread, kind3])?,
+            Ok(mem(&bytes)),
+        );
+        guard.note_read(&a);
+        guard.note_read(&b);
+        guard.note_read(&c);
+        guard.note_read(&d);
+        guard.note_read(&kind3);
+        guard.window = || Some(Rewrite::KeybagSetup);
+
+        // Never unread, never non-kind-4, never delete.
+        assert_eq!(guard.check(&unread, true), Err(EPERM));
+        assert_eq!(guard.check(&kind3, true), Err(EPERM));
+        assert_eq!(guard.check(&a, false), Err(EPERM));
+
+        // New records adopt normally and do not consume the setup budget.
+        assert_eq!(guard.check(&new, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), None);
+
+        // Up to three read pre-Linux kind-4 lockers are allowed, saving
+        // previous values and adopting none of them.
+        for locker in [a, b, c] {
+            assert_eq!(guard.check(&locker, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+        }
+
+        // A 4th rewrite (even of a read locker) and any later PolicyChange are refused.
+        assert_eq!(guard.check(&d, true), Err(EPERM));
+        guard.window = || Some(Rewrite::PolicyChange);
+        assert_eq!(guard.check(&d, true), Err(EPERM));
+        assert_eq!(listed(&bytes).as_slice(), &[Some(new)]);
+        Ok(())
+    }
+
+    #[test]
+    fn create_rewrite_counts_against_setup_budget() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (k1, k2, k3, k4) = (session(1), session(2), session(3), session(4));
+        let mut guard = Guard::with_file(1, keys(&[k1, k2, k3, k4])?, Ok(mem(&bytes)));
+        guard.note_read(&k2);
+        guard.note_read(&k3);
+        guard.note_read(&k4);
+
+        // CREATE_KEYBAG rewrite uses 1 of the 3 total setup rewrites.
+        guard.window = || Some(Rewrite::KeybagCreate);
+        assert_eq!(guard.check(&k1, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagCreate));
+
+        // COPY_KEYBAG / first activation gets only the remaining 2.
+        guard.window = || Some(Rewrite::KeybagSetup);
+        assert_eq!(guard.check(&k2, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+        assert_eq!(guard.check(&k3, true), Ok(()));
+        assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+        assert_eq!(guard.check(&k4, true), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_window_arms_first_activation_once_and_closes() {
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+
+        // Failed provisioning without arm_first_activation() leaves activation closed.
+        {
+            let mut w = KeybagSetupWindow::open().unwrap();
+            assert_eq!(open_window(), Some(Rewrite::KeybagCreate));
+            w.enter_copy_phase();
+            assert_eq!(open_window(), Some(Rewrite::KeybagSetup));
+        }
+        assert_eq!(open_window(), None);
+        {
+            let _act = FirstActivationWindow::enter();
+            assert_eq!(open_window(), None);
+        }
+
+        // Successful provisioning arms first activation once, closed in between
+        // and permanently closed once first activation finishes.
+        WINDOW_STARTED.store(false, Relaxed);
+        {
+            let mut w = KeybagSetupWindow::open().unwrap();
+            w.enter_copy_phase();
+            w.arm_first_activation();
+        }
+        assert_eq!(open_window(), None);
+        {
+            let _act = FirstActivationWindow::enter();
+            assert_eq!(open_window(), Some(Rewrite::KeybagSetup));
+            // Nested policy_window() during first activation is a pass-through.
+            policy_window(|| assert_eq!(open_window(), Some(Rewrite::KeybagSetup)));
+            assert_eq!(open_window(), Some(Rewrite::KeybagSetup));
+        }
+        assert_eq!(open_window(), None);
+        // Second activation does not re-open the window.
+        {
+            let _act = FirstActivationWindow::enter();
+            assert_eq!(open_window(), None);
+        }
+
+        WINDOW_STARTED.store(false, Relaxed);
+        WINDOW_OPEN.store(0, Relaxed);
+        SETUP_AWAITING_ACTIVATION.store(false, Relaxed);
+    }
+
+    #[test]
+    fn initrd_reads_survive_reopen_into_setup_window() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let (a, b, c, d, unread, gone) = (
+            session(1),
+            session(2),
+            session(3),
+            session(4),
+            session(5),
+            session(6),
+        );
+        let missing = session(7);
+
+        // Initrd read-only store has no Guard yet, so delivered reads accumulate
+        // in DeliveredReads (deduplicated and filtered to live keys).
+        let mut initrd_reads = DeliveredReads::new();
+        initrd_reads.record(&a, true);
+        initrd_reads.record(&a, true);
+        initrd_reads.record(&b, true);
+        initrd_reads.record(&c, true);
+        initrd_reads.record(&d, true);
+        initrd_reads.record(&gone, true);
+        initrd_reads.record(&missing, false);
+        assert_eq!(initrd_reads.as_slice(), &[a, b, c, d, gone]);
+
+        // finish_attach() transfers prior reads across the writable reopen and
+        // replays them into the newly attached Guard.
+        let prior = initrd_reads.take();
+        assert!(initrd_reads.as_slice().is_empty());
+
+        let reopened_live = [a, b, c, d, unread];
+        let mut reopened_reads = DeliveredReads::new();
+        for key in prior.as_slice() {
+            reopened_reads.record(key, reopened_live.contains(key));
+        }
+        assert_eq!(reopened_reads.as_slice(), &[a, b, c, d]);
+
+        let mut guard = Guard::with_file(
+            1,
+            keys(&reopened_live)?,
+            Ok(mem(&bytes)),
+        );
+        guard.note_reads(reopened_reads.as_slice());
+        guard.window = || Some(Rewrite::KeybagSetup);
+
+        // Unread key and delete are still refused; the three initrd-read
+        // lockers pass and the 4th hits the budget cap.
+        assert_eq!(guard.check(&unread, true), Err(EPERM));
+        assert_eq!(guard.check(&a, false), Err(EPERM));
+        for locker in [a, b, c] {
+            assert_eq!(guard.check(&locker, true), Ok(()));
+            assert_eq!(guard.take_save_previous(), Some(Rewrite::KeybagSetup));
+        }
+        assert_eq!(guard.check(&d, true), Err(EPERM));
+        assert!(listed(&bytes).is_empty());
+        Ok(())
     }
 }

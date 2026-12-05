@@ -210,8 +210,8 @@ static int edac_test_init(struct kunit *test)
 
 static const char *const edac_test_error_compatibles[] = {
 	"apple,t6000-error-handler",
-	"apple,t6041-error-handler", "apple,t8112-error-handler",
-	"apple,t8140-error-handler",
+	"apple,t6041-error-handler", "apple,t8103-error-handler",
+	"apple,t8112-error-handler", "apple,t8140-error-handler",
 };
 
 static const char *const edac_test_event_compatibles[] = {
@@ -412,7 +412,7 @@ static void edac_test_of_match(struct kunit *test)
 				    "%s", id->compatible);
 		n++;
 	}
-	KUNIT_EXPECT_EQ(test, n, 8U);
+	KUNIT_EXPECT_EQ(test, n, 9U);
 }
 
 static bool edac_test_t6041(struct edac_test_ctx *ctx, bool *error,
@@ -676,6 +676,7 @@ static void edac_test_irq_no_status(struct kunit *test)
 		{ "apple,t6041-error-handler", 3 },		/* sep */
 		{ "apple,t6041-error-handler", 27 },	/* sram */
 		{ "apple,t6000-error-handler", 33 },	/* ni0, no status on T6000 */
+		{ "apple,t8103-error-handler", 2 },		/* sep */
 		{ "apple,t8112-error-handler", 2 },		/* sep */
 		{ "apple,t8140-error-handler", 24 },	/* nsi */
 		{ "apple,t6000-event-log", 0 },

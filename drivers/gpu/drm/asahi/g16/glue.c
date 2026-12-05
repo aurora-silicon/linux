@@ -20,6 +20,7 @@
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/soc/apple/clpc.h>
@@ -31,6 +32,7 @@
 #include <linux/workqueue.h>
 
 #include "glue.h"
+#include "power_actor.h"
 
 bool asahi_g16_board(void);
 int asahi_g16_hold_power(struct device *dev);
@@ -84,6 +86,17 @@ struct asahi_g16_cooling {
 	bool zone_limits_valid;
 	int zone_err;
 	bool startup_sampling;
+	/* Optional OPP-backed thermal power-actor model (from operating-points-v2). */
+	bool has_power_model;
+	u32 top_pstate;
+	u32 max_state;
+	u32 power_mw[ASAHI_G16_POWER_MAX_PSTATES + 1];
+	atomic_t cur_pstate;
+	atomic_t util_pct;
+	atomic_t gpu_active;
+	atomic64_t last_active_ns;
+	spinlock_t sample_lock; /* protects per-caller power-actor samples */
+	struct asahi_g16_power_samples samples;
 };
 
 struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev);
@@ -97,12 +110,17 @@ int asahi_g16_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
 void asahi_g16_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
 void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
 void asahi_g16_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu);
+unsigned int asahi_g16_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu);
+unsigned int asahi_g16_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
+						unsigned int *max_level);
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu);
 
 static int asahi_g16_cooling_max(struct thermal_cooling_device *cdev,
 				unsigned long *state)
 {
-	*state = 8;
+	struct asahi_g16_cooling *cooling = cdev->devdata;
+
+	*state = cooling->max_state;
 	return 0;
 }
 
@@ -120,9 +138,69 @@ static int asahi_g16_cooling_set(struct thermal_cooling_device *cdev,
 {
 	struct asahi_g16_cooling *cooling = cdev->devdata;
 
-	if (state > 8)
+	if (state > cooling->max_state)
 		return -EINVAL;
 	atomic_set(&cooling->state, state);
+	return 0;
+}
+
+static u32 asahi_g16_cooling_live_load(struct asahi_g16_cooling *cooling)
+{
+	bool active = atomic_read(&cooling->gpu_active) != 0;
+	u32 util_pct = atomic_read(&cooling->util_pct);
+	u64 last_active_ns = atomic64_read(&cooling->last_active_ns);
+
+	return asahi_g16_power_effective_load(active, util_pct, last_active_ns,
+					      ktime_get_ns());
+}
+
+static int
+asahi_g16_cooling_get_requested_power(struct thermal_cooling_device *cdev,
+				      u32 *power)
+{
+	struct asahi_g16_cooling *cooling = cdev->devdata;
+	u32 cur_pstate = atomic_read(&cooling->cur_pstate);
+	u32 load = asahi_g16_cooling_live_load(cooling);
+
+	spin_lock(&cooling->sample_lock);
+	asahi_g16_power_sample_record(&cooling->samples, current, load);
+	spin_unlock(&cooling->sample_lock);
+
+	*power = asahi_g16_power_requested_mw(cooling->power_mw,
+					      cooling->top_pstate, cur_pstate,
+					      load);
+	return 0;
+}
+
+static int asahi_g16_cooling_state2power(struct thermal_cooling_device *cdev,
+					 unsigned long state, u32 *power)
+{
+	struct asahi_g16_cooling *cooling = cdev->devdata;
+	u32 pstate;
+
+	if (state > cooling->max_state)
+		return -EINVAL;
+	pstate = asahi_g16_power_cooling_pstate(cooling->top_pstate, state);
+	*power = cooling->power_mw[pstate];
+	return 0;
+}
+
+static int asahi_g16_cooling_power2state(struct thermal_cooling_device *cdev,
+					 u32 power, unsigned long *state)
+{
+	struct asahi_g16_cooling *cooling = cdev->devdata;
+	u32 load;
+	bool have_sample;
+
+	spin_lock(&cooling->sample_lock);
+	have_sample = asahi_g16_power_sample_take(&cooling->samples, current,
+						  &load);
+	spin_unlock(&cooling->sample_lock);
+	if (!have_sample)
+		load = asahi_g16_cooling_live_load(cooling);
+
+	*state = asahi_g16_power_to_state(cooling->power_mw,
+					  cooling->top_pstate, power, load);
 	return 0;
 }
 
@@ -131,6 +209,49 @@ static const struct thermal_cooling_device_ops asahi_g16_cooling_ops = {
 	.get_cur_state = asahi_g16_cooling_get,
 	.set_cur_state = asahi_g16_cooling_set,
 };
+
+static const struct thermal_cooling_device_ops asahi_g16_power_cooling_ops = {
+	.get_max_state = asahi_g16_cooling_max,
+	.get_cur_state = asahi_g16_cooling_get,
+	.set_cur_state = asahi_g16_cooling_set,
+	.get_requested_power = asahi_g16_cooling_get_requested_power,
+	.state2power = asahi_g16_cooling_state2power,
+	.power2state = asahi_g16_cooling_power2state,
+};
+
+static bool asahi_g16_cooling_load_opp_power(struct device *dev,
+					     const u32 *freqs_mhz, u32 top,
+					     u32 *power_mw)
+{
+	struct device_node *opp_np, *child;
+	u32 s;
+
+	if (!freqs_mhz || top < 2 || top > ASAHI_G16_POWER_MAX_PSTATES)
+		return false;
+	opp_np = of_parse_phandle(dev->of_node, "operating-points-v2", 0);
+	if (!opp_np)
+		return false;
+
+	memset(power_mw, 0, (ASAHI_G16_POWER_MAX_PSTATES + 1) * sizeof(*power_mw));
+	for_each_available_child_of_node(opp_np, child) {
+		u64 hz = 0;
+		u32 uw = 0, mw;
+
+		if (of_property_read_u64(child, "opp-hz", &hz) || !hz)
+			continue;
+		if (of_property_read_u32(child, "opp-microwatt", &uw) || !uw)
+			continue;
+		mw = DIV_ROUND_UP(uw, 1000);
+		for (s = 1; s <= top; s++) {
+			if ((u64)freqs_mhz[s] * 1000000ULL == hz &&
+			    mw > power_mw[s])
+				power_mw[s] = mw;
+		}
+	}
+	of_node_put(opp_np);
+
+	return asahi_g16_power_table_valid(power_mw, top);
+}
 
 static int asahi_g16_zone_trip_cb(struct thermal_trip *trip, void *data)
 {
@@ -268,6 +389,7 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 		return ERR_PTR(-ENOMEM);
 	apple_pmp_cooling_init(&cooling->policy);
 	spin_lock_init(&cooling->zone_lock);
+	spin_lock_init(&cooling->sample_lock);
 	INIT_DELAYED_WORK(&cooling->zone_poll, asahi_g16_zone_poll_fn);
 	cooling->zone_err = -ENODATA;
 	cooling->pmp_node = of_parse_phandle(dev->of_node, "apple,pmp", 0);
@@ -297,16 +419,9 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 	 * Without PMP telemetry, thermal-zone telemetry drives the fail-closed
 	 * backstop while the cooling device remains available to thermal policy.
 	 */
-	atomic_set(&cooling->state, cooling->pmp ? 8 : 0);
-	cooling->cdev = thermal_of_cooling_device_register(dev->of_node, 0,
-							  "aurora-g16g", cooling,
-							  &asahi_g16_cooling_ops);
-	if (IS_ERR(cooling->cdev)) {
-		ret = PTR_ERR(cooling->cdev);
-		if (cooling->pmp)
-			apple_pmp_gpu_put(cooling->pmp);
-		goto put_node;
-	}
+	cooling->max_state = ASAHI_G16_POWER_COOLING_MAX;
+	atomic_set(&cooling->state, cooling->pmp ? cooling->max_state : 0);
+	atomic_set(&cooling->cur_pstate, 1);
 	if (!cooling->pmp_node)
 		queue_delayed_work(system_freezable_wq, &cooling->zone_poll, 0);
 	return cooling;
@@ -316,12 +431,70 @@ put_node:
 	return ERR_PTR(ret);
 }
 
+int asahi_g16_cooling_bind_cdev(struct asahi_g16_cooling *cooling,
+				struct device *dev, const u32 *freqs_mhz,
+				u32 rows)
+{
+	const struct thermal_cooling_device_ops *ops = &asahi_g16_cooling_ops;
+	u32 top = rows > 1 ? min_t(u32, rows - 1, ASAHI_G16_POWER_MAX_PSTATES) : 0;
+
+	if (cooling->cdev)
+		return 0;
+	cooling->top_pstate = top;
+	if (asahi_g16_cooling_load_opp_power(dev, freqs_mhz, top,
+					     cooling->power_mw)) {
+		cooling->has_power_model = true;
+		cooling->max_state = asahi_g16_power_max_state(top);
+		ops = &asahi_g16_power_cooling_ops;
+		dev_info(dev,
+			 "G16: cooling power actor active (%u states, %u..%u mW)\n",
+			 cooling->max_state + 1, cooling->power_mw[1],
+			 cooling->power_mw[top]);
+	} else {
+		cooling->has_power_model = false;
+		cooling->max_state = ASAHI_G16_POWER_COOLING_MAX;
+	}
+	atomic_set(&cooling->state, cooling->pmp ? cooling->max_state : 0);
+	cooling->cdev = thermal_of_cooling_device_register(dev->of_node, 0,
+							   "aurora-g16g",
+							   cooling, ops);
+	if (IS_ERR(cooling->cdev)) {
+		int ret = PTR_ERR(cooling->cdev);
+
+		cooling->cdev = NULL;
+		return ret;
+	}
+	return 0;
+}
+
+void asahi_g16_cooling_update_load(struct asahi_g16_cooling *cooling,
+				   u32 pstate, u32 util_pct, bool active)
+{
+	if (!cooling->has_power_model)
+		return;
+	atomic_set(&cooling->cur_pstate, pstate);
+	atomic_set(&cooling->util_pct, min_t(u32, util_pct, 100));
+	atomic_set(&cooling->gpu_active, active ? 1 : 0);
+	if (active)
+		atomic64_set(&cooling->last_active_ns, ktime_get_ns());
+}
+
+void asahi_g16_cooling_clear_load(struct asahi_g16_cooling *cooling)
+{
+	if (!cooling->has_power_model)
+		return;
+	atomic_set(&cooling->gpu_active, 0);
+	atomic_set(&cooling->util_pct, 0);
+	atomic64_set(&cooling->last_active_ns, 0);
+}
+
 void asahi_g16_cooling_unregister(struct asahi_g16_cooling *cooling)
 {
 	atomic_set(&cooling->stopping, 1);
 	if (!cooling->pmp_node)
 		cancel_delayed_work_sync(&cooling->zone_poll);
-	thermal_cooling_device_unregister(cooling->cdev);
+	if (cooling->cdev)
+		thermal_cooling_device_unregister(cooling->cdev);
 	if (cooling->pmp)
 		apple_pmp_gpu_put(cooling->pmp);
 	of_node_put(cooling->pmp_node);
@@ -658,6 +831,17 @@ void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permil
 void asahi_g16_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
 {
 	apple_clpc_gpu_clear_busy(gpu);
+}
+
+unsigned int asahi_g16_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu)
+{
+	return apple_clpc_gpu_power_cap(gpu);
+}
+
+unsigned int asahi_g16_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
+						unsigned int *max_level)
+{
+	return apple_clpc_gpu_power_cap_level(gpu, max_level);
 }
 
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu)

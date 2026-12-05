@@ -60,6 +60,19 @@
 
 static const u8 spi_hid_apple_booted[4] = { 0xa0, 0x80, 0x00, 0x00 };
 static const u8 spi_hid_apple_status_ok[4] = { 0xac, 0x27, 0x68, 0xd5 };
+/*
+ * Controller status meaning "report not available": returned for a report the
+ * device does not have, and transiently for the first dimensions GET (0xd9)
+ * after the multitouch SET (0x52) while the trackpad completes its
+ * asynchronous mode switch (no 0x52 confirmation packet arrives).
+ */
+static const u8 spi_hid_apple_status_unavailable[4] = { 0x9c, 0x17, 0xe5, 0xf8 };
+
+static bool spihid_status_unavailable(const u8 *status)
+{
+	return !memcmp(status, spi_hid_apple_status_unavailable,
+		       sizeof(spi_hid_apple_status_unavailable));
+}
 
 /* Writers wait out SPIHID_PWR_BOOT and are refused while OFF. */
 #define SPIHID_PWR_OFF	0
@@ -284,7 +297,7 @@ static struct spihid_interface *spihid_get_iface(struct spihid_apple *spihid,
 						 u32 iface);
 
 #define SPIHID_STATUS_MISMATCH_FMT \
-	"status message mismatch: %02x %02x %02x %02x (device %u request %02x report %02x id %u)\n"
+	"status message mismatch%s: %02x %02x %02x %02x (device %u request %02x report %02x id %u)\n"
 
 static int spihid_apple_request(struct spihid_apple *spihid, u8 target, u8 unk0,
 				u8 unk1, u8 unk2, u16 resp_len, u8 *buf,
@@ -358,6 +371,8 @@ static int spihid_apple_request(struct spihid_apple *spihid, u8 target, u8 unk0,
 		*bad_status = status_mismatch;
 	if (status_mismatch) {
 		u8 *b = spihid->status_buf;
+		const char *reason = spihid_status_unavailable(b) ?
+				     " (report not available)" : "";
 
 		/*
 		 * A GET is retried with a fresh ID; spihid_get_report() reports
@@ -365,11 +380,12 @@ static int spihid_apple_request(struct spihid_apple *spihid, u8 target, u8 unk0,
 		 */
 		if (unk0 == 0x32)
 			dev_dbg(&spihid->spidev->dev,
-				SPIHID_STATUS_MISMATCH_FMT, b[0], b[1], b[2], b[3],
+				SPIHID_STATUS_MISMATCH_FMT, reason,
+				b[0], b[1], b[2], b[3],
 				target, unk0, unk1, hdr->id);
 		else
 			dev_warn_ratelimited(&spihid->spidev->dev,
-					     SPIHID_STATUS_MISMATCH_FMT,
+					     SPIHID_STATUS_MISMATCH_FMT, reason,
 					     b[0], b[1], b[2], b[3], target,
 					     unk0, unk1, hdr->id);
 	}
@@ -474,15 +490,16 @@ static int spihid_get_report(struct spihid_apple *spihid,
 		/*
 		 * RX CRC validation can discard a reply even after a valid
 		 * write status. A valid GET can also receive a bad status:
-		 * the M1 Pro trackpad answers 9c 17 e5 f8 to the first
-		 * dimensions query after the multitouch SET on about one boot
-		 * in four. That is the status a report the device does not
-		 * have gets, so the mode switch may complete only after the
-		 * SET is acknowledged; nothing here waits for it. The cause is
-		 * not established (aurora-silicon/linux#2316), so retry either
-		 * case with a fresh ID, sharing the attempt limit, and count
-		 * the recoveries. Keep SPI errors (even -EPROTO) and signals
-		 * distinct from status mismatches so they are never replayed.
+		 * after the multitouch SET (request 0x52), the controller
+		 * sends no confirmation packet and finishes switching modes
+		 * asynchronously. A dimensions GET (0xd9) that lands before
+		 * the switch completes gets spi_hid_apple_status_unavailable
+		 * (9c 17 e5 f8, "report not available"), the same status word
+		 * returned for a report the device does not have. Retry either
+		 * case with a fresh ID, sharing the bounded attempt limit, and
+		 * count the recoveries. Keep SPI errors (even -EPROTO) and
+		 * signals distinct from status mismatches so they are never
+		 * replayed.
 		 */
 		if (!timed_out && !bad_status)
 			break;
