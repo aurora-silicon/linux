@@ -94,6 +94,8 @@ struct StatsSnapshot {
     power_temperature_mc: i64,
     power_updates: u64,
     power_sensor_errors: u64,
+    power_clpc_cap_mw: u32,
+    power_clpc_cap_level: u32,
     affected_full_receipts: u64,
     aborted_receipts: u64,
     recoveries: u64,
@@ -2407,6 +2409,8 @@ impl Firmware {
             power_temperature_mc: self.power.temperature_mc,
             power_updates: self.power.updates,
             power_sensor_errors: self.power.sensor_errors,
+            power_clpc_cap_mw: self.power.clpc_cap_mw,
+            power_clpc_cap_level: self.power.clpc_cap_level,
             affected_full_receipts: self.recovery.affected_full_receipts,
             aborted_receipts: self.recovery.aborted_receipts,
             recoveries,
@@ -2450,13 +2454,15 @@ impl StatsSnapshot {
             super::recovery::logic::FIRMWARE_STAMP_PERIOD, self.compute_ordinal, self.render_ordinal)?;
         writeln!(
             f,
-            "power: governor {} budget {} demand S{} utilization {} effective S{} temperature_mc {} updates {} sensor_errors {}",
+            "power: governor {} budget {} demand S{} utilization {} effective S{} temperature_mc {} updates {} sensor_errors {} clpc_cap_mw {} clpc_cap_level {}",
             self.power_governor,
             self.power_budget,
             self.power_demand,
             self.power_average,
             self.power_effective, self.power_temperature_mc, self.power_updates,
-            self.power_sensor_errors
+            self.power_sensor_errors,
+            self.power_clpc_cap_mw,
+            self.power_clpc_cap_level
         )?;
         writeln!(
             f,

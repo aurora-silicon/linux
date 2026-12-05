@@ -651,9 +651,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         ) {
             Ok(outputs) => outputs,
             Err(error) => {
-                // Allocation failure installs the queue's immutable error fence. A malformed
-                // input/output split installs nothing because no output set is well-defined.
-                let fence = (error != EINVAL).then_some(&self.allocation_failure);
+                // A refusal (ENOMEM, ENOSPC) leaves the outputs untouched, and so does a
+                // malformed input/output split, for which no output set is well-defined.
+                // Any other failure installs the queue's immutable error fence.
+                let fence = (error != EINVAL && !super::fence::untouched_refusal(false, &Err(error)))
+                    .then_some(&self.allocation_failure);
                 super::trace::submit(
                     2,
                     id,
@@ -822,8 +824,13 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 self.backend.fail_vm(error);
             }
         }
+        let result = super::fence::submit_result(outputs.published(), result);
         outputs.set_result(result);
-        let output_fence = outputs.output_fence();
+        let output_fence = if super::fence::untouched_refusal(outputs.published(), &result) {
+            None
+        } else {
+            outputs.output_fence()
+        };
         super::trace::submit(
             2,
             id,
