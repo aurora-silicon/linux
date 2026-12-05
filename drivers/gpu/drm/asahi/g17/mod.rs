@@ -973,6 +973,8 @@ impl Firmware {
         // preparations, or the sleep's commit: the firmware no longer runs, and its latched
         // effort must not keep the fans boosted.
         if !self.primary.running || power::Control::crashed(self) {
+            // No stale GPU power in CLPC's loop while the firmware is not running.
+            self.port.set_power_mw(0);
             return None;
         }
         let now = now_ns();
@@ -1034,8 +1036,7 @@ impl Firmware {
         let Ok(current) = self.init.m5_power_target() else {
             return false;
         };
-        self.power_target.set_maximum(current);
-        if let Some((target_mw, reason)) = self.power_target.apply(cap_mw) {
+        if let Some((target_mw, reason)) = self.power_target.apply(cap_mw, current) {
             if self.init.publish_m5_power_target(target_mw, reason).is_err() {
                 self.power_target.publish_failed();
             }
@@ -1053,8 +1054,10 @@ impl Firmware {
     /// Restore the calibrated maximum budget and status-config power target (shutdown).
     fn governor_restore(&mut self) {
         self.port.set_power_mw(0);
-        if let Some((target_mw, reason)) = self.power_target.restore() {
-            let _ = self.init.publish_m5_power_target(target_mw, reason);
+        if let Ok(current) = self.init.m5_power_target() {
+            if let Some((target_mw, reason)) = self.power_target.restore(current) {
+                let _ = self.init.publish_m5_power_target(target_mw, reason);
+            }
         }
         if let Some(budget) = self.governor.restore() {
             let _ = self.init.publish_m5_power_budget(budget);
@@ -1062,14 +1065,10 @@ impl Firmware {
     }
 
     fn apply_effort(&mut self, effort: u32) -> Result {
-        if effort == 0 {
-            let _ = self.apply_power_target(0);
-        } else {
-            let cap = self.port.power_cap_mw();
-            if cap != 0 {
-                let _ = self.apply_power_target(cap);
-            }
-        }
+        // The power target is lazy (thermal::PowerTarget): a zero cap only restores a cap this
+        // driver put in, so leaving the low-power profile under load uncaps at once.
+        let cap = if effort == 0 { 0 } else { self.port.power_cap_mw() };
+        let _ = self.apply_power_target(cap);
         Self::apply_shared_effort(
             &self.primary.state.shared,
             &self.init,
