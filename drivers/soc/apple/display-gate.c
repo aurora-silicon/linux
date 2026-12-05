@@ -3672,7 +3672,18 @@ static void __init gate_j713_dcpext_routes(void)
 	struct of_changeset *cs;
 	struct device_node *np;
 	unsigned int n = 0;
+	bool has_m4 = false;
 	int ret = 0;
+
+	for_each_compatible_node(np, NULL, "apple,t8132-dcpext") {
+		if (of_device_is_available(np) && apple_t8132_dcpext_m4_ready(np)) {
+			has_m4 = true;
+			of_node_put(np);
+			break;
+		}
+	}
+	if (!has_m4)
+		return;
 
 	if (!IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)) {
 		pr_info("apple-j713-display: dcpext Type-C routes left disabled: the T8132 display driver is not built\n");
