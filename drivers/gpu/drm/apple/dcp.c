@@ -7449,15 +7449,17 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 	}
 
 	/*
-	 * The M4 backend (iomfb_m4.c) is written for the 26.6.2 firmware path
-	 * only (apple_t8132_firmware_path()). Off it, as on a Mac mini booted
-	 * from macOS 27.2, the boot loader leaves the main DCP running idle and
-	 * hands it to nobody: never adopt or touch it. iomfb_m4_init() would
-	 * refuse such firmware too, but only after the probe has claimed the
-	 * DCP's IOMMU domain.
+	 * The M4 backend (iomfb_m4.c) adopts a T8132 processor only when that
+	 * processor's own DT node carries a qualified 26.6.2 M4 retained
+	 * handoff (apple,t8132-dcp-firmware-ready=1 or absent marker for
+	 * internal; apple,t8132-dcpext-firmware-ready=1 for external, without
+	 * firmware-27 clocks). Leave an un-handed-over processor alone before
+	 * probe claims its IOMMU domain.
 	 */
-	if (hw->firmware_compat == DCP_FIRMWARE_M4 && !apple_t8132_firmware_path()) {
-		dev_info(dev, "T8132 display processor left alone off the M4 26.6.2 firmware path\n");
+	if (hw->firmware_compat == DCP_FIRMWARE_M4 &&
+	    !apple_t8132_dcp_m4_ready(dev->of_node) &&
+	    !apple_t8132_dcpext_m4_ready(dev->of_node)) {
+		dev_info(dev, "T8132 display processor left alone without an M4 handoff\n");
 		return DCP_FIRMWARE_UNKNOWN;
 	}
 

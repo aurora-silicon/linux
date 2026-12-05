@@ -1794,6 +1794,10 @@ static bool __attribute__((unused)) dcp_t6041_ext_enabled(void)
 /* Nor a T8132 processor of either backend. */
 static bool __attribute__((unused)) apple_t8132_firmware_path(void)
 { assert(!"T8132 DCP in a J700 scenario"); return false; }
+static bool __attribute__((unused)) apple_t8132_dcp_m4_ready(const struct device_node *n)
+{ (void)n; assert(!"T8132 DCP in a J700 scenario"); return false; }
+static bool __attribute__((unused)) apple_t8132_dcpext_m4_ready(const struct device_node *n)
+{ (void)n; assert(!"T8132 dcpext in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcpext_v27_2(const struct device_node *n)
 { (void)n; assert(!"T8132 dcpext in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcp_v27_2(const struct device_node *n)
