@@ -46,7 +46,7 @@ static void start(struct ave_ctx *ctx)
 
 static void frame(struct ave_ctx *ctx, unsigned int slot, bool force)
 {
-	struct vb2_v4l2_buffer src;
+	struct vb2_v4l2_buffer src = {};
 
 	assert(ave_cmd_process(ctx, slot, &src, 0x10012340000ULL,
 			       ctx->sess->p.bitrate, force, false) == 0);
@@ -163,6 +163,7 @@ static void facts(void)
 	dev.layout = &ave_layout_26b123;
 	for (unsigned int codec = 1; codec <= 2; codec++) {
 		u32 d = codec == 1 ? 0 : 0x7a8;
+		struct vb2_v4l2_buffer src = {};
 
 		params(&session.p, codec, 1280, 720);
 		session.p.bframes = false;
@@ -181,8 +182,9 @@ static void facts(void)
 		assert(get_unaligned_le32(wire + 0x1370 + d) == 1U);
 		assert(get_unaligned_le32(wire + 0x29d8 + d) == 2U);
 		assert(get_unaligned_le32(wire + 0x29dc + d) == 0xffffffffU);
-		assert(ave_cmd_process(&ctx, 1, NULL, 0x8f0000000ULL,
+		assert(ave_cmd_process(&ctx, 1, &src, 0x8f0000000ULL,
 				       2000000U, false, false) == 0);
+		assert(session.slot[1].src == &src);
 		assert(session.slot[1].bitrate == 2000000U);
 		assert(get_unaligned_le32(wire + 0x1338 + d) == 2000000U);
 		assert(get_unaligned_le32(wire + 0x1340 + d) == 1U);

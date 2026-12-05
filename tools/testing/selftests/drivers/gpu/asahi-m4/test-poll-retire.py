@@ -65,7 +65,7 @@ const AUX_DRAIN_NS: u64 = 10_000_000;
 const EVENT_RETIRE_POLLS: u32 = 11;
 mod hw {
     pub mod sizes {
-        pub const COMPUTE_PIPES: usize = 8;
+        pub const COMPUTE_PIPES: usize = 16;
         pub const RENDER_PAIRS: usize = 2;
         pub const COALESCE_WINDOW_US: u32 = 18;
     }
@@ -121,7 +121,7 @@ impl Cell32 {
 }
 
 struct ComputeGraph {
-    fw_stamp: Cell32,
+    user_stamp: Cell32,
 }
 // No `notifier`: the render notifier page is ASC-cached and the host never reads it.
 struct RenderGraph {
@@ -347,7 +347,7 @@ impl Firmware {
             objects: Objects,
             graph: Graph {
                 compute: core::array::from_fn(|_| ComputeGraph {
-                    fw_stamp: Cell32::new(0),
+                    user_stamp: Cell32::new(0),
                 }),
                 render: core::array::from_fn(|_| RenderGraph {
                     user_stamp: [Cell32::new(0), Cell32::new(0)],
@@ -585,7 +585,7 @@ fn submit_locked_retires_inline_on_reached_stamp_without_full_housekeeping() {
         render_pair: 0,
     });
     fw.engine.target[0] = 0x100;
-    fw.graph.compute[0].fw_stamp.set(0x100);
+    fw.graph.compute[0].user_stamp.set(0x100);
     fw.retire_on_call = true;
 
     let mut done = vec![];
@@ -864,9 +864,9 @@ fn concurrent_compute_completion_behind_pending_render_wakes_submit_retire() {
     fw.engine.target[0] = 0x100;
     // Render still running, compute reached its stamp.
     fw.graph.render[0].user_stamp[1].set(0x100);
-    fw.graph.compute[0].fw_stamp.set(0x100);
+    fw.graph.compute[0].user_stamp.set(0x100);
     assert!(fw.oldest_stamp_reached());
-    assert_eq!(fw.graph.compute[0].fw_stamp.reads.get(), 1);
+    assert_eq!(fw.graph.compute[0].user_stamp.reads.get(), 1);
     assert_eq!(fw.graph.render[0].user_stamp[1].reads.get(), 0);
     assert_eq!(fw.oldest_terminal_events(), Some((Some(0), Some(0))));
 
@@ -890,11 +890,11 @@ fn concurrent_compute_completion_behind_pending_render_wakes_submit_retire() {
     });
     fw2.engine.target[0] = 0x200;
     fw2.engine.target[1] = 0x100;
-    fw2.graph.compute[0].fw_stamp.set(0x100);
-    fw2.graph.compute[1].fw_stamp.set(0x100);
+    fw2.graph.compute[0].user_stamp.set(0x100);
+    fw2.graph.compute[1].user_stamp.set(0x100);
     assert!(fw2.oldest_stamp_reached());
-    assert_eq!(fw2.graph.compute[0].fw_stamp.reads.get(), 1);
-    assert_eq!(fw2.graph.compute[1].fw_stamp.reads.get(), 1);
+    assert_eq!(fw2.graph.compute[0].user_stamp.reads.get(), 1);
+    assert_eq!(fw2.graph.compute[1].user_stamp.reads.get(), 1);
     assert_eq!(fw2.graph.render[0].user_stamp[1].reads.get(), 0);
 }
 
@@ -911,10 +911,10 @@ fn oldest_stamp_reached_skips_inactive_class_wc_reads() {
         render_pair: 0,
     });
     fc.engine.target[0] = 0x200;
-    fc.graph.compute[0].fw_stamp.set(0x100);
+    fc.graph.compute[0].user_stamp.set(0x100);
     assert!(!fc.oldest_stamp_reached());
-    assert_eq!(fc.graph.compute[0].fw_stamp.reads.get(), 1);
-    assert_eq!(fc.graph.compute[1].fw_stamp.reads.get(), 0);
+    assert_eq!(fc.graph.compute[0].user_stamp.reads.get(), 1);
+    assert_eq!(fc.graph.compute[1].user_stamp.reads.get(), 0);
     assert_eq!(fc.graph.render[0].user_stamp[1].reads.get(), 0);
 
     // Render-only workload never reads compute fw_stamp.
@@ -930,8 +930,8 @@ fn oldest_stamp_reached_skips_inactive_class_wc_reads() {
     fr.engine.fs_target[0] = 0x200;
     fr.graph.render[0].user_stamp[1].set(0x100);
     assert!(!fr.oldest_stamp_reached());
-    assert_eq!(fr.graph.compute[0].fw_stamp.reads.get(), 0);
-    assert_eq!(fr.graph.compute[1].fw_stamp.reads.get(), 0);
+    assert_eq!(fr.graph.compute[0].user_stamp.reads.get(), 0);
+    assert_eq!(fr.graph.compute[1].user_stamp.reads.get(), 0);
     assert_eq!(fr.graph.render[0].user_stamp[1].reads.get(), 1);
 }
 
@@ -1240,9 +1240,9 @@ mod event_drain_test {
     const STATE_WRITE: usize = 0x40;
     const RING_SLOTS: u32 = 128;
     const RECORD_WORDS: usize = 18;
-    const COMPUTE_PIPES: usize = 8;
+    const COMPUTE_PIPES: usize = 16;
     mod sizes {
-        pub const COMPUTE_PIPES: usize = 8;
+        pub const COMPUTE_PIPES: usize = 16;
         pub const RENDER_PAIRS: usize = 2;
         pub const STAGES: usize = 2 + COMPUTE_PIPES + 2 * (RENDER_PAIRS - 1);
         pub const fn render_stage(pair: usize, stage: usize) -> usize {
@@ -1442,7 +1442,7 @@ mod event_drain_test {
         ring.set_indices(0, 3);
         let mut ev = Events::default();
         ev.drain(&device::Device, &ring).unwrap();
-        assert_eq!(sizes::render_stage(1, 0), 10);
+        assert_eq!(sizes::render_stage(1, 0), 2 + COMPUTE_PIPES);
         assert_eq!(ev.event_ns[0], 0);
         assert_eq!(ev.event_ns[1], 12345);
         assert_eq!(ev.event_ns[sizes::render_stage(1, 0)], 12345);

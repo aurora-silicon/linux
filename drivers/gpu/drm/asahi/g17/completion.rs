@@ -915,6 +915,20 @@ impl Completion {
         }
     }
 
+    /// Called under the device mutex and render lock when recovery parks the render for replay.
+    pub(crate) fn note_render_parked_for_replay(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_parked_for_replay();
+        }
+    }
+
+    /// Called under the device mutex and render lock when an executed render retires normally.
+    pub(crate) fn note_render_executed(&self) {
+        if let Some(lease) = self.render.lock().as_ref() {
+            lease.note_executed();
+        }
+    }
+
     /// Called under the device mutex before deferring the error signal.
     pub(crate) fn quarantine_render(&self) {
         if let Some(lease) = self.render.lock().as_ref() {
@@ -1008,11 +1022,11 @@ impl Completion {
             // render its fragment pass in the second.
             if self.is_compute {
                 if let Some([start, end]) = compute {
-                    feed.note_pass(start, end);
+                    feed.note_pass(self.context_id, start, end);
                     feed.note_work(self.context_id, start, end);
                 }
             } else {
-                feed.note_pass(ticks[2], ticks[3]);
+                feed.note_pass(self.context_id, ticks[2], ticks[3]);
                 // The whole render, from the first of its two halves that ran to the last.
                 let start = [ticks[0], ticks[2]].into_iter().filter(|&tick| tick != 0).min();
                 feed.note_work(self.context_id, start.unwrap_or(0), ticks[1].max(ticks[3]));

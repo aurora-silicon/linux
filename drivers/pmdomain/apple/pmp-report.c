@@ -2784,12 +2784,22 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6041 = {
 	.defer_requests = true,
 };
 
+/*
+ * T8132 (M4): the PMP node's ptd-range table names PTD entries 1 (PMP-STATUS),
+ * 392 (SOC-DEV-PS-REQ), 400 (SOC-DEV-PS-ACK) and 465 (FAST-DIE-CE, two
+ * lanes). Its fast-die-ctrl-ce-map puts the EACC loop on lane 0 and the PACC
+ * and ANE loops on lane 1, and the clpc node's ptd-ranges include it. A boot
+ * trace of macOS under the hypervisor reads FAST-DIE-CE as one 128-bit access
+ * and no PTD word 32 bits wide, so the effort is read as a 64-bit word.
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.tgt_read = 0x1880,
 	.tgt_write = 0x10c40,
 	.actual = 0x1900,
 	.status = 0x10,
-	/* No qualified fast-die effort on this generation. */
+	.fast_die = 0x1d10,
+	.fast_die_lanes = 2,
+	.fast_die_wide = true,
 };
 
 /*
@@ -3612,6 +3622,8 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			goto err_free;
 		}
 		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
+	} else {
+		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
 	}
 	ent->sleep_release = of_property_read_bool(node, "apple,release-for-sleep");
 	if (of_property_present(node, "apple,dvfs")) {
@@ -3708,6 +3720,14 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			ent->sleep_release = false;
 		}
 	}
+	/*
+	 * A consumer whose firmware keeps running through a system sleep puts itself on the
+	 * wakeup path, as a PMGR state's consumer does for apple,sleep-wakeup-path. Keep the
+	 * entry on with it then, and with the entry its parent power states: powered off in the
+	 * noirq phase, they would take the firmware's power while it runs.
+	 */
+	if (of_property_read_bool(node, "apple,sleep-wakeup-path"))
+		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 
 	ent->genpd.power_on = apple_pmp_report_entry_power_on;
 	ent->genpd.power_off = apple_pmp_report_entry_power_off;

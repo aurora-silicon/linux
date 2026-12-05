@@ -104,63 +104,17 @@
 };
 
 #include "hwmon-common.dtsi"
-/*
- * The ANE has run on the M1 Pro and the M1 Max, so enable it here with its
- * DARTs and the power states only it uses. t6000.dtsi includes this file.
- */
-&ane {
-	status = "okay";
-};
-
-&ane_dart0 {
-	status = "okay";
-};
-
-&ane_dart1 {
-	status = "okay";
-};
-
-&ane_dart2 {
-	status = "okay";
-};
-
-&ps_ane_base {
-	status = "okay";
-};
-
-&ps_ane_set0 {
-	status = "okay";
-};
-
-&ps_ane_set1 {
-	status = "okay";
-};
-
-&ps_ane_set2 {
-	status = "okay";
-};
-
-&ps_ane_set3 {
-	status = "okay";
-};
-
-&ps_ane_set4 {
-	status = "okay";
-};
-
-&pmp_report {
-	reg = <0x2 0x8e3c0000 0x0 0x20000>,
-	      <0x2 0x85868000 0x0 0x4000>;
-	reg-names = "report", "ane-dvfs";
-};
-
-&ane {
-	apple,performance-controller = <&pmp_report>;
-	power-domains = <&ps_ane_sys_cpu>, <&ps_ane_set1>,
-		<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>, <&ps_pms_sram>;
-};
 
 #ifndef APPLE_T6000_SUBSET
+/*
+ * T6001 South PMGR includes ps_prores at offset 0xc000 (ADT /arm-io/pmgr
+ * reg[3] size 0x74000, ps-reg[18] offset 0xc000); extend past the shared
+ * 0xc000 base size so ps_prores and apr1 probe cleanly.
+ */
+&pmgr_south {
+	reg = <0x2 0x8e680000 0 0xc004>;
+};
+
 /*
  * DRAM interface class for M1 Max: 512-bit LPDDR5-6400, the 400 GB/s class.
  * As on T6000, width and maximum rate are inferred from topology and the

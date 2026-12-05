@@ -791,6 +791,8 @@ static void __init gate_t8122_enabled_again(struct kunit *test)
 #define GT_T8122_DISPEXT_DART	"/t8122-soc/iommu@319304000"
 #define GT_T8122_DCPEXT_MBOX	"/t8122-soc/mailbox@31ac08000"
 #define GT_T8122_DCPEXT_PS	"/t8122-soc/power-management@2d0700000/power-controller@488"
+#define GT_T8122_ATC0_COMMON	"/t8122-soc/power-management@2d0700000/power-controller@400"
+#define GT_T8122_XBAR0		"/t8122-soc/mux@70304c000"
 #define GT_T8122_DCPEXT_ENTRY	"/t8122-soc/pmp_report@2d03c0000/report@8"
 
 /* The device tree's 14.7 windows of the dcpext DARTs, and the panel's. */
@@ -844,11 +846,23 @@ static void __init gt_expect_window(struct kunit *test, const char *path, const 
 }
 
 /*
+ * On 14.7 the external display DART keeps no window of its own: it is the
+ * PIODMA stream's alone, so scanout at the panel's is not disjoint from it.
+ */
+static void __init gt_expect_piodma_window(struct kunit *test, const u64 want[2])
+{
+	KUNIT_EXPECT_FALSE(test, of_property_present(gt_node(test, GT_T8122_DISPEXT_DART),
+						     "apple,dma-range"));
+	gt_expect_window(test, GT_T8122_DCPEXT "/piodma", want);
+}
+
+/*
  * The panel as gt_expect_enabled() checks it, and the dcpext enabled or not
  * with all it needs. When enabled, @shared says whether its scanout DART joins
  * the display subsystem's domain (disabling fbdma) or stays out (leaving fbdma
  * available for framebuffer mirroring). @window: the window both dcpext DARTs
- * must have, NULL for the device tree's own.
+ * must have, NULL for the device tree's own (the display DART's moved to the
+ * PIODMA stream when enabled).
  */
 static void __init gt_expect_dcpext_mode(struct kunit *test, bool enabled, bool shared,
 					 const u64 *window)
@@ -862,6 +876,9 @@ static void __init gt_expect_dcpext_mode(struct kunit *test, bool enabled, bool 
 	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_DCPEXT_DART), enabled);
 	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_DISPEXT_DART), enabled);
 	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_DCPEXT_MBOX), enabled);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_XBAR0), enabled);
+	KUNIT_EXPECT_FALSE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
+						       "apple,always-on"));
 	KUNIT_EXPECT_EQ(test, of_property_read_bool(entry, "apple,always-on"), enabled);
 	KUNIT_EXPECT_EQ(test, of_property_read_bool(entry, "apple,soc-device-record"), enabled);
 	KUNIT_EXPECT_EQ(test, of_property_read_bool(entry, "apple,defer-startup-ack"), enabled);
@@ -880,7 +897,14 @@ static void __init gt_expect_dcpext_mode(struct kunit *test, bool enabled, bool 
 		KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_DCPEXT "/fbdma"), !shared);
 	}
 	gt_expect_window(test, GT_T8122_DCPEXT_DART, window ?: gt_t8122_dcpext_window);
-	gt_expect_window(test, GT_T8122_DISPEXT_DART, window ?: gt_t8122_dispext_window);
+	if (enabled && !window) {
+		gt_expect_piodma_window(test, gt_t8122_dispext_window);
+	} else {
+		gt_expect_window(test, GT_T8122_DISPEXT_DART, window ?: gt_t8122_dispext_window);
+		KUNIT_EXPECT_FALSE(test, of_property_present(gt_node(test,
+								     GT_T8122_DCPEXT "/piodma"),
+							     "apple,dma-range"));
+	}
 	/* The panel's own window stays as it is. */
 	gt_expect_window(test, "/t8122-soc/iommu@28d30c000", gt_t8122_panel_window);
 }
@@ -896,6 +920,36 @@ static void __init gate_t8122_dcpext_not_ready(struct kunit *test)
 	gt_set_u32_array(test, GT_T8122_DCPEXT, "apple,firmware-compat", gt_v14_7, 3);
 	gt_run(test);
 	gt_expect_dcpext(test, false, NULL);
+}
+
+/*
+ * gate_t8122_dcpext_piodma_window() alone: a window the PIODMA stream already
+ * has stays, and a display DART without one changes nothing.
+ */
+static void __init gate_t8122_dcpext_piodma_own_window(struct kunit *test)
+{
+	struct device_node *piodma = gt_node(test, GT_T8122_DCPEXT "/piodma");
+	struct device_node *disp_dart = gt_node(test, GT_T8122_DISPEXT_DART);
+	static const u32 own[4] __initconst = { 0x8, 0x0, 0x7, 0xffff0000 };
+	struct gate_test *t = test->priv;
+	struct of_changeset cs, none;
+
+	gt_set_u32_array(test, GT_T8122_DCPEXT "/piodma", "apple,dma-range",
+			 own, ARRAY_SIZE(own));
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	of_changeset_init(&cs);
+	KUNIT_ASSERT_EQ(test, gate_t8122_dcpext_piodma_window(&cs, piodma, disp_dart), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&cs), 0);
+	gt_expect_piodma_window(test, gt_t8122_dcpext_window);
+
+	of_changeset_init(&none);
+	KUNIT_EXPECT_EQ(test, gate_t8122_dcpext_piodma_window(&none, piodma, disp_dart), 0);
+	KUNIT_EXPECT_TRUE(test, list_empty(&none.entries));
+	of_changeset_destroy(&none);
+
+	KUNIT_EXPECT_EQ(test, of_changeset_revert(&cs), 0);
+	of_changeset_destroy(&cs);
+	gt_expect_window(test, GT_T8122_DISPEXT_DART, gt_t8122_dispext_window);
 }
 
 /* On 14.7.0 it starts with the device tree's windows. */
@@ -1056,6 +1110,19 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 	of_changeset_destroy(&cs);
 }
 
+/* A legacy crossbar without T8122 runtime PM still pins ATC common on. */
+static void __init gate_t8122_dcpext_xbar_legacy_common(struct kunit *test)
+{
+	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
+	gt_set_string(test, GT_T8122_XBAR0, "compatible", "apple,t6020-display-crossbar");
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_DCPEXT));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_XBAR0));
+	KUNIT_EXPECT_TRUE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
+						      "apple,always-on"));
+}
+
 /* The case and suite structs outlive init: only the functions are init code. */
 static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_default_on),
@@ -1123,6 +1190,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_not_inherited_on),
 	KUNIT_CASE(gate_t8122_dcpext_not_ready),
 	KUNIT_CASE(gate_t8122_dcpext_v14_7),
+	KUNIT_CASE(gate_t8122_dcpext_piodma_own_window),
 	KUNIT_CASE(gate_t8122_dcpext_loader_default_marker),
 	KUNIT_CASE(gate_t8122_dcpext_other_marker),
 	KUNIT_CASE(gate_t8122_dcpext_board_mirrors),
@@ -1135,6 +1203,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_dcpext_other_firmware),
 	KUNIT_CASE(gate_t8122_dcpext_v27_2_no_panel_window),
 	KUNIT_CASE(gate_t8122_dcpext_alias_window),
+	KUNIT_CASE(gate_t8122_dcpext_xbar_legacy_common),
 	KUNIT_CASE(gate_t8122_enabled_again),
 	{}
 };
