@@ -1071,6 +1071,9 @@ impl Runtime {
             .pending
             .insert_within_capacity(at, (packet, 0))
             .map_err(|_| ENOMEM)?;
+        if at == 0 {
+            state.waiting_ring = None;
+        }
         self.pump(state);
         Ok(())
     }
