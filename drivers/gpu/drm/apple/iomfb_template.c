@@ -3433,8 +3433,10 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	 * example on the fixed output. Do not lend its capability to the next
 	 * sink while that sink's DisplayAttributes are still arriving.
 	 */
-	if (!*connected)
+	if (!*connected) {
 		WRITE_ONCE(dcp->ext_backlight, false);
+		av_service_unplug(dcp);
+	}
 
 	if (dcp_external_hotplug(dcp, !!(*connected)))
 		return;
