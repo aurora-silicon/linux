@@ -21,7 +21,7 @@ pub(super) mod traversal;
 pub(super) use super::now_ns;
 use super::{
     buffer::{BufferIds, MetricsIds},
-    context::{Context, QosIds},
+    context::{Context, QosIds, QosLease},
     fw::queue::DataMaster,
     kick, qos,
     queue::{self, admission, compute},
@@ -308,7 +308,7 @@ impl Registry {
             }),
             buffers <- BufferIds::new(),
             metrics: Arc::new(MetricsIds::for_firmware(variant.m5_commands)?, GFP_KERNEL)?,
-            qos_ids: QosIds::new()?,
+            qos_ids: QosIds::with_waiters(queues.clone())?,
             admission: admission::Pool::with_waiters_and_depth(
                 kick::queue_limit(variant.qid_floor),
                 super::pairs::render_depth_for_device(variant.m5_commands),
@@ -1463,6 +1463,7 @@ impl Backend {
         vm: &crate::mmu::Vm,
         owner: u64,
         policy: super::fw::queue::Policy,
+        observed: &mut u64,
     ) -> Result<(Arc<Self>, admission::QueueSlot)> {
         // A closed queue keeps its application context until its scheduler
         // release is consumed and the context is returned. When only such
@@ -1471,8 +1472,8 @@ impl Backend {
         // sleeping, and nothing of the new queue is visible yet.
         const RETAINED_CONTEXT_WAIT_NS: u64 = 4 * WORK_RING_WAIT_NS;
         let started = now_ns();
-        let (lease, uat, pool, qos, execution, slot, share, render_id) = loop {
-            let observed = shared.queues.observe();
+        let (lease, uat, pool, qos_lease, execution, slot, share, render_id) = loop {
+            *observed = shared.queues.observe();
             let lease = shared.preparations.enter(true)?;
             let mut reclaimed = None;
             let mut state = shared.state.lock();
@@ -1497,6 +1498,12 @@ impl Backend {
                     .render_fits(firmware.queues.admission.render_demand(1))
             {
                 return Err(super::capacity::refused(super::capacity::Site::LogicalQueues));
+            }
+            if !firmware.queues.qos_ids.has_room() {
+                return Err(super::capacity::refused(super::capacity::Site::QosIds));
+            }
+            if shared.variant.render_id_at_create && !firmware.render_ids.has_room() {
+                return Err(super::capacity::refused(super::capacity::Site::RenderPoolIds));
             }
             let (mut reclaimable, mut installed) = firmware.queues.reclaimable_render_slots()?;
             let mut render_capacity = firmware.queues.qids.render_pair_capacity();
@@ -1523,57 +1530,86 @@ impl Backend {
                 }
             }
             let admission = &firmware.queues.admission;
-            // A context that takes its render pool identity now is refused here, holding
-            // nothing, when render graphs kept until the firmware stops hold the rest.
-            let render_id = if shared.variant.render_id_at_create {
-                Some(super::freelist::RenderId::new(&firmware.render_ids)?)
-            } else {
-                None
-            };
             // The new context may reuse a pooled scheduler page: clear released QoS rows first.
             firmware.queues.qos_ids.forget_released(|ids| firmware.port.qos_forget(ids));
             // Queues of one VM share its live execution context (super::exec_share)
             // so caches tagged by context ID stay coherent across queues of a client.
             let joined = super::exec_share::join(vm);
-            let attempt = if let Some((execution, share)) = joined {
-                Ok((
-                    execution,
-                    admission.try_reserve_queue_reclaiming(
-                        render_capacity,
-                        reclaimable,
-                        installed,
-                    )?,
-                    Some(share),
-                ))
-            } else if firmware.uat.execution_contexts_used() < crate::mmu::MAX_EXECUTION_CONTEXTS {
+            let attempt = if joined.is_none()
+                && firmware.uat.execution_contexts_used() >= crate::mmu::MAX_EXECUTION_CONTEXTS
+            {
+                Err(ENOSPC)
+            } else {
+                // A context that takes its render pool identity now is refused here, holding
+                // nothing, when render graphs kept until the firmware stops hold the rest.
+                let render_id = if shared.variant.render_id_at_create {
+                    Some(super::freelist::RenderId::new(&firmware.render_ids)?)
+                } else {
+                    None
+                };
+                let qos_lease = match firmware.queues.qos_ids.acquire() {
+                    Ok(qos_lease) => qos_lease,
+                    Err(error) => {
+                        if let Some(id) = render_id {
+                            *observed = id.cancel(*observed);
+                        }
+                        return Err(error);
+                    }
+                };
                 // Creators hold the device mutex, and try_reserve_queue_reclaiming
                 // reclaims unbuilt/parked/reusable siblings and re-checks demand
                 // atomically against render_capacity before taking a slot.
-                let slot = admission.try_reserve_queue_reclaiming(
+                let slot = match admission.try_reserve_queue_reclaiming(
                     render_capacity,
                     reclaimable,
                     installed,
-                )?;
-                match firmware.uat.new_execution_context(vm, super::channel::control_witnessed()) {
-                    Ok(execution) => match super::exec_share::offer(vm, &execution) {
-                        Ok(share) => Ok((execution, slot, Some(share))),
+                ) {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        *observed = QosLease::cancel(qos_lease, *observed);
+                        if let Some(id) = render_id {
+                            *observed = id.cancel(*observed);
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Some((execution, share)) = joined {
+                    Ok((execution, slot, qos_lease, Some(share), render_id))
+                } else {
+                    match firmware
+                        .uat
+                        .new_execution_context(vm, super::channel::control_witnessed())
+                    {
+                        Ok(execution) => match super::exec_share::offer(vm, &execution) {
+                            Ok(share) => Ok((execution, slot, qos_lease, Some(share), render_id)),
+                            Err(error) => {
+                                execution.release();
+                                *observed = slot.cancel(*observed);
+                                *observed = QosLease::cancel(qos_lease, *observed);
+                                if let Some(id) = render_id {
+                                    *observed = id.cancel(*observed);
+                                }
+                                Err(error)
+                            }
+                        },
                         Err(error) => {
-                            execution.release();
+                            *observed = slot.cancel(*observed);
+                            *observed = QosLease::cancel(qos_lease, *observed);
+                            if let Some(id) = render_id {
+                                *observed = id.cancel(*observed);
+                            }
                             Err(error)
                         }
-                    },
-                    Err(error) => Err(error),
+                    }
                 }
-            } else {
-                Err(ENOSPC)
             };
             match attempt {
-                Ok((execution, slot, share)) => {
+                Ok((execution, slot, qos_lease, share, render_id)) => {
                     let result = (
                         lease,
                         firmware.uat.clone(),
                         firmware.pool.clone(),
-                        firmware.queues.qos_ids.clone(),
+                        qos_lease,
                         execution,
                         slot,
                         share,
@@ -1590,7 +1626,6 @@ impl Backend {
                     if closing == 0 || now_ns().saturating_sub(started) >= RETAINED_CONTEXT_WAIT_NS {
                         return Err(super::capacity::refused(super::capacity::Site::ExecutionContexts));
                     }
-                    drop(render_id);
                     drop(state);
                     drop(reclaimed);
                     drop(lease);
@@ -1602,7 +1637,7 @@ impl Backend {
                     // A closing queue returns its context when its release
                     // is reclaimed; that reclaim wakes this creator.
                     let left = RETAINED_CONTEXT_WAIT_NS.saturating_sub(now_ns().saturating_sub(started));
-                    shared.queues.block(observed, left.div_ceil(1_000_000) as u32, true)?;
+                    shared.queues.block(*observed, left.div_ceil(1_000_000) as u32, true)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1621,7 +1656,7 @@ impl Backend {
             Context::new(
                 &alloc,
                 &pool,
-                &qos,
+                qos_lease,
                 execution,
                 owner_pid,
                 policy,

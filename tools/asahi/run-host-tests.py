@@ -493,6 +493,11 @@ ASAHI_TESTS = {
                                    'sync-skips-lent', 'lent-close-unheld', 'parked-stays-held',
                                    'sync-clobbers', 'sync-no-wake', 'close-twice', 'latch-before-close',
                                    'spare-detach-reassigns'), []),
+    'g17-queue-id-wakeup-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-qos-wake', 'no-render-id-wake', 'no-qos-cancel',
+                                   'no-render-id-cancel', 'no-qos-precheck',
+                                   'no-render-id-precheck', 'qos-after-slot',
+                                   'no-qos-wire', 'no-render-id-wire'), []),
     'g17-capacity-backoff-tests.py': [([], PASS)],
     'g17-capacity-fault-tests.py': [([], PASS)],
     'g17-chunk-work-guard-tests.py': [([], PASS)]

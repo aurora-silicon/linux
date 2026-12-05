@@ -2720,7 +2720,7 @@ impl Gpu {
                 ),
                 pool: object::Pool::new(shared.variant.objects_after_release)?,
                 render_rings: kick::RenderRings::new()?,
-                render_ids: freelist::RenderIds::new()?,
+                render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))?,
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: session_metrics,
@@ -2929,7 +2929,7 @@ impl Gpu {
                 ),
                 pool: object::Pool::new(shared.variant.objects_after_release)?,
                 render_rings: kick::RenderRings::new()?,
-                render_ids: freelist::RenderIds::new()?,
+                render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))?,
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: Arc::new(pm_metrics, GFP_KERNEL)?,
@@ -3305,12 +3305,12 @@ impl gpu::Gpu for Gpu {
         } else { scheduling_policy(priority)? };
         let admission_started = now_ns();
         let (backend, slot) = loop {
-            let observed = self.shared.queues.observe();
-            match runtime::Backend::new(&self.shared, &vm, owner, policy) {
+            let mut observed = self.shared.queues.observe();
+            match runtime::Backend::new(&self.shared, &vm, owner, policy, &mut observed) {
                 Err(error) if error == EAGAIN => continue,
                 Err(error) if error == ENOSPC => {
-                    // Closed logical queues can still own execution/QoS IDs
-                    // until the scheduler release is consumed and reclaimed.
+                    // Closed logical queues can still own execution/QoS/render-pool
+                    // IDs until teardown is consumed and reclaimed.
                     // Backend construction has rolled back all temporary leases.
                     let waited = now_ns().saturating_sub(admission_started);
                     let limit = u64::from(job::TIMEOUT_MS) * 1_000_000;
@@ -3318,7 +3318,7 @@ impl gpu::Gpu for Gpu {
                         return Err(EBUSY);
                     }
                     self.shared.queue_events();
-                    // A returned queue slot or reclaimed context wakes this.
+                    // A returned queue slot, QoS ID, render-pool ID or context wakes this.
                     self.shared.queues.block(
                         observed,
                         (limit - waited).div_ceil(1_000_000) as u32,
