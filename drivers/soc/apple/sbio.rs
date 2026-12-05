@@ -906,10 +906,12 @@ impl SepData {
         if paused_at == 0 {
             return true;
         }
-        let use_irq = sensor::irq_available();
-        if use_irq {
-            sensor::irq_arm();
+        // Bring-up does not finish without the data-ready interrupt.
+        if !sensor::irq_available() {
+            self.forget_finger_lift();
+            return true;
         }
+        sensor::irq_arm();
         let started = shim::boottime_ns();
         let deadline = started.saturating_add(u64::from(LIFT_WAIT_MS) * 1_000_000);
         let mut dropped: u32 = 0;
@@ -972,13 +974,8 @@ impl SepData {
                 let _ = sensor::idle();
                 return true;
             }
-            if use_irq {
-                let _ = sensor::irq_wait(LIFT_POLL_MS);
-                sensor::irq_arm();
-            } else {
-                let poll = kernel::time::Delta::from_millis(i64::from(LIFT_POLL_MS));
-                kernel::time::delay::fsleep(poll);
-            }
+            let _ = sensor::irq_wait(LIFT_IRQ_WAIT_MS);
+            sensor::irq_arm();
         }
     }
 
@@ -1614,6 +1611,11 @@ impl SepData {
                     }
                     Ok(done) => {
                         dev_warn_ratelimited!(self.dev, "sbio: {} LOAD_CATACOMB refused with status {}\n", what, done.status);
+                        if id == crate::sbio::CatacombUser::MASTER.value()
+                            && done.status.answered().is_some()
+                        {
+                            self.stored_set_refused.store(true, Relaxed);
+                        }
                         RestoreOutcome::Failed
                     }
                     Err(e) => {
@@ -2057,8 +2059,8 @@ impl SepData {
             wanted,
             began_ns: shim::boottime_ns(),
             attach: kind == Bringup::Attach,
-            // The late round follows the failed attach-time one.
-            retry: u32::from(kind == Bringup::Late),
+            // The late and the restore rounds follow a failed attach-time one.
+            retry: u32::from(matches!(kind, Bringup::Late | Bringup::Restore)),
         };
         registration::bring_up(retry, &mut attempts)
     }
@@ -2274,36 +2276,38 @@ impl SepData {
             diag::sensor_brought_up(bind, false);
             return false;
         }
-        let ok = match parameters {
+        let mut ok = match parameters {
             Some(parameters) => self.finish_sensor_setup(patch, parameters),
             None => self.complete_bringup(patch),
         };
-        diag::sensor_brought_up(bind, ok);
         // The sensor is patched and idle here -- the only safe moment to
         // configure the data-ready interrupt, which is then left alone for the
-        // driver's life. Interrupt capture is the default; a machine that does
-        // not describe a data-ready line falls back to SPI polling.
+        // driver's life. Capture waits on it, so a sensor without one cannot
+        // capture.
         if ok && !sensor::irq_available() {
             if sensor::irq_setup() {
-                dev_info_ratelimited!(self.dev, "sensor: interrupt-driven capture\n");
+                dev_info_ratelimited!(self.dev, "sensor: data-ready interrupt configured\n");
             } else {
-                dev_warn_ratelimited!(
+                dev_err_ratelimited!(
                     self.dev,
-                    "sensor: no data-ready interrupt (describe it in DT); capture falls back to SPI polling\n"
+                    "sensor: no data-ready interrupt; the device tree must describe the sensor's data-ready line\n"
                 );
+                ok = false;
             }
         }
+        diag::sensor_brought_up(bind, ok);
         ok
     }
 
-    pub(crate) fn run_bringup(&self) {
+    pub(crate) fn run_bringup(&self) -> bool {
         if self.bringup_started.xchg(true, Relaxed) {
-            return;
+            return false;
         }
         if !self.run_keystore_bringup() {
-            return;
+            return false;
         }
         self.finish_keystore_bringup();
+        true
     }
 
     pub(crate) fn run_keystore_bringup(&self) -> bool {
@@ -2331,7 +2335,6 @@ impl SepData {
                 );
             }
         }
-        diag::keystore_open();
         true
     }
 
@@ -2348,7 +2351,18 @@ impl SepData {
         }
         // Either one was already persisted or one has just been.
         diag::keybag(diag::Keybag::Present);
-        if let Err(e) = self.register_bio() {
+        // With no sensor there is nothing to enrol or match: publishing
+        // /dev/sep-bio would only have its first open look for one. The keybag
+        // above still backs the trusted keys, /dev/sep-key and the per-user
+        // key bags on /dev/sep-bio-rearm.
+        if dt::no_biometric_sensor() {
+            dev_info_ratelimited!(
+                self.dev,
+                "bringup: the device tree describes no fingerprint sensor; /dev/{} is not published\n",
+                bio::DEVICE_NAME
+            );
+            diag::touchid_absent();
+        } else if let Err(e) = self.register_bio() {
             dev_err_ratelimited!(
                 self.dev,
                 "bringup: could not publish /dev/{} after SKS became ready: {:?}\n",
@@ -2361,6 +2375,14 @@ impl SepData {
                 self.dev,
                 "bringup: could not publish /dev/{}; a Touch ID lockout will last until a restart: {:?}\n",
                 bio::REARM_DEVICE_NAME,
+                e
+            );
+        }
+        if let Err(e) = self.register_pnon() {
+            dev_err_ratelimited!(
+                self.dev,
+                "bringup: could not publish /dev/{}: {:?}\n",
+                crate::pnon_dev::DEVICE_NAME,
                 e
             );
         }
@@ -2523,6 +2545,12 @@ impl SepData {
     // undone and every verify refused until reboot. The restore itself is
     // still a valid candidate, so bring the sensor up once more and let
     // complete_bringup() finish the proof before refusing.
+    //
+    // After a failed first patch, the enclave can refuse the serial
+    // re-registration that follows CLEAR_STATE, while a reboot's fresh
+    // registration works: registration::RESTORE makes the second attempt
+    // from a fresh registration, as registration::retry_stage decides for
+    // every other round.
     fn retry_restore_proof(&self) {
         if self.templates_restored.load(Relaxed)
             || !self.cold_restore_candidate.load(Relaxed)
@@ -2534,29 +2562,25 @@ impl SepData {
             self.dev,
             "verify: attach-time bring-up left the device-view proof undone; retrying the sensor bring-up\n"
         );
-        if !self.bring_sensor_online() {
-            // After a failed first patch, the enclave can refuse the serial
-            // re-registration that follows CLEAR_STATE, while a reboot's
-            // fresh registration works. Retry once from the fresh stage.
-            dev_warn_ratelimited!(
-                self.dev,
-                "verify: retrying the sensor bring-up from a fresh registration\n"
-            );
-            self.bringup.store(BRINGUP_FRESH, Relaxed);
-            if !self.bring_sensor_online() {
-                dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
-            }
+        let outcome = self.bring_sensor_online_retrying(
+            c"restore",
+            Bringup::Restore,
+            &registration::RESTORE,
+            || self.verify_wanted(),
+        );
+        if !outcome.online() {
+            dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
         }
         let _ = sensor::idle();
         self.refresh_match_credential();
     }
 
     /// Whether the verify this work item runs is still wanted: not cancelled,
-    /// not ended by a suspend and not closed.
+    /// not ended by a suspend and not closed, and, for a touch-gated
+    /// `/dev/sep-key` call, not given up for `/dev/sep-bio` (see
+    /// [`Self::capture_live`]).
     fn verify_wanted(&self) -> bool {
-        !self.shutting_down.load(Relaxed)
-            && ((self.key_touch_active.load(Relaxed) && !self.key_touch_cancel.load(Relaxed))
-                || bio::verify_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed)))
+        !self.shutting_down.load(Relaxed) && self.capture_live()
     }
 
     // Every verify registers the sensor again. On a profile with a nonce
@@ -2819,12 +2843,14 @@ impl SepData {
                 VERIFY_RETRY_LIMIT
             );
         }
-        // macOS hands a no-match to LocalAuthentication as soon as the touch
-        // is finished (MATCH_POLICY and the image cleanup done), and saves the
+        // macOS hands a result to LocalAuthentication as soon as the touch is
+        // finished (MATCH_POLICY and the image cleanup done), and saves the
         // lockout record and collects the background result after it, while
         // the person lifts the finger. Do the same: the next verify waits for
         // this worker, so the bookkeeping below still precedes its capture.
-        let reported_early = matches!(outcome, bio::VerifyOutcome::NoMatch);
+        // A no-match has nothing to persist. A match is reported below, once
+        // MATCH_CANCEL and the unlock evaluation are done.
+        let mut reported_early = matches!(outcome, bio::VerifyOutcome::NoMatch);
         if reported_early {
             self.finish_verify(bio::VerifyOutcome::NoMatch, token_bytes);
         }
@@ -2864,9 +2890,23 @@ impl SepData {
                 Some(context) => drop(context),
                 None => self.close_unlock_evaluation(&evaluation),
             }
-            if key_mode && matched {
+            if key_mode && matched && !self.key_context_failed.load(Relaxed) {
                 self.key_touch_after_close(&evaluation);
             }
+        }
+        // A match is reported as soon as the enclave matched and the unlock
+        // evaluation is satisfied, before the lockout record and the template
+        // persistence, as macOS hands it to LocalAuthentication at that point.
+        // The worker still completes both below, and the next verify waits for
+        // it; a failure sets persistence_owed so it precedes the next capture.
+        // /dev/sep-key results stay with their job: its signature is not done.
+        if !key_mode && matches!(outcome, bio::VerifyOutcome::Matched(_)) {
+            dev_info_ratelimited!(
+                self.dev,
+                "verify: the match is reported before the post-result state is persisted\n"
+            );
+            reported_early = true;
+            self.finish_verify(outcome.clone(), token_bytes);
         }
         // macOS saves the enclave's lockout record once after every answered
         // result (SAVE_LOCKOUT, kept on disk for the boot's LOAD_LOCKOUT),
@@ -2888,12 +2928,21 @@ impl SepData {
             bio::VerifyOutcome::Matched(_) | bio::VerifyOutcome::NoMatch | bio::VerifyOutcome::Failed(ENROL_STATUS_LOCKOUT)
         ) {
             // A template update must be persisted (user, then master) before a
-            // match is reported.
+            // match is reported, unless the match has already been handed to
+            // userspace; then the next verify persists it before its capture.
             if !self.await_and_handle_bg_ops(c"after a match result", BG_OPS_WAIT_MS)
                 && matches!(outcome, bio::VerifyOutcome::Matched(_))
             {
-                dev_err_ratelimited!(self.dev, "verify: the background result was not handled; not reporting this verify as a match\n");
-                outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                if reported_early {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "verify: the background result after the reported match was not handled; the next verify persists it before the capture\n"
+                    );
+                    self.persistence_owed.store(true, Relaxed);
+                } else {
+                    dev_err_ratelimited!(self.dev, "verify: the background result was not handled; not reporting this verify as a match\n");
+                    outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
+                }
             }
         }
         // Keep the sensor up for the next verify unless the sensor itself
@@ -2969,7 +3018,7 @@ impl SepData {
                 if reported_early {
                     dev_err_ratelimited!(
                         self.dev,
-                        "verify: the state after the reported no-match was not persisted; the next verify persists it first\n"
+                        "verify: the state after the reported result was not persisted; the next verify persists it first\n"
                     );
                     self.persistence_owed.store(true, Relaxed);
                 } else {
@@ -3046,10 +3095,9 @@ impl SepData {
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
             }
             CaptureWait::Abandon => {
-                // A cancelled verify also abandons; only a live one is a fault.
-                if self.key_touch_active.load(Relaxed)
-                    || bio::verify_is_live(&self.bio_session.lock(), self.capture_epoch.load(Relaxed))
-                {
+                // A cancelled or given-up capture also abandons; only one
+                // still wanted is a fault.
+                if self.capture_live() {
                     dev_err_ratelimited!(
                         self.dev,
                         "verify: the sensor status became unreadable during the capture\n"
@@ -3065,6 +3113,7 @@ impl SepData {
                 advertised: sent,
                 computed,
             }) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
                     "verify: frame checksum mismatch (sensor sent {:#06x}, computed {:#06x})\n",
@@ -3075,6 +3124,7 @@ impl SepData {
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
             }
             Err(sensor::CaptureError::Length(n)) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
                     "verify: the sensor advertised an unusable frame length {}\n",
@@ -3598,29 +3648,25 @@ impl SepData {
             );
             return false;
         }
+        // The key is in memory before the nonce goes out, so that reading it
+        // never delays the exchange.
+        let key = if self.sensor_key_loaded.load(Relaxed) {
+            None
+        } else {
+            match self.sensor_root_key() {
+                Some(key) => Some(key),
+                None => return false,
+            }
+        };
         if !self.sensor_session_request(0x81, c"SENSOR_NONCE", nonce) {
             self.sensor_step_failed(c"SENSOR_NONCE");
             return false;
         }
         self.sensor_trace(c"SENSOR_NONCE");
 
-        if !self.sensor_key_loaded.load(Relaxed) {
-            // Per-device data, so the board names it; J700 predates that.
-            let name = sensor::root_key_firmware_name().unwrap_or(ROOT_KEY_FIRMWARE);
-            let firmware = match kernel::firmware::Firmware::request(name, &self.dev) {
-                Ok(firmware) => firmware,
-                Err(error) => {
-                    dev_err_ratelimited!(
-                        self.dev,
-                        "sensor: signed root-key container {} unavailable: {:?}\n",
-                        name,
-                        error
-                    );
-                    return false;
-                }
-            };
-            if firmware.data().is_empty()
-                || !self.sensor_session_request(0x86, c"SENSOR_ROOT_KEY", firmware.data())
+        if let Some(key) = key {
+            if key.bytes().is_empty()
+                || !self.sensor_session_request(0x86, c"SENSOR_ROOT_KEY", key.bytes())
             {
                 self.sensor_step_failed(c"SENSOR_ROOT_KEY");
                 return false;
@@ -3631,6 +3677,27 @@ impl SepData {
         // Each identification starts a new sensor-side exchange, even though
         // the signed key remains loaded for the lifetime of the enclave.
         self.establish_session()
+    }
+
+    /// The signed root key: the packaged file, or without it this Mac's own
+    /// factory record. `None` after the log line that says why neither is
+    /// available.
+    fn sensor_root_key(&self) -> Option<SensorRecord> {
+        // Per-device data, so the board names it; J700 predates that.
+        let name = sensor::root_key_firmware_name().unwrap_or(ROOT_KEY_FIRMWARE);
+        match kernel::firmware::Firmware::request(name, &self.dev) {
+            Ok(firmware) => Some(SensorRecord::Packaged(firmware)),
+            Err(error) if error == ENOENT => self.factory_root_key(name).map(SensorRecord::Factory),
+            Err(error) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sensor: signed root-key container {} unavailable: {:?}\n",
+                    name,
+                    error
+                );
+                None
+            }
+        }
     }
 
     fn wake_sensor(&self) -> Option<PatchLoaded> {
@@ -3748,12 +3815,93 @@ impl SepData {
         None
     }
 
+    /// Runs `f` on this Mac's factory records, reading them on first use. A
+    /// container that is not there yet is looked for again the next time.
+    fn with_factory_records<R>(&self, f: impl FnOnce(&FactoryRecords) -> R) -> R {
+        let mut records = self.factory_records.lock();
+        if let Some(read) = records.as_ref() {
+            return f(read);
+        }
+        let read = read_factory_records(self.profile.nonce_session);
+        if matches!(read, Err(apfs_read::Refusal::Unavailable)) {
+            return f(&read);
+        }
+        f(records.insert(read))
+    }
+
+    /// A copy of this Mac's factory calibration, or `None` after the one log
+    /// line that says why it cannot be used.
+    fn factory_calibration(&self, name: &CStr) -> Option<KVVec<u8>> {
+        self.with_factory_records(|records| {
+            let found = records
+                .as_ref()
+                .map_err(|refusal| *refusal)
+                .and_then(|r| r.calibration.as_ref().map(|c| (c, r.resealed)).map_err(|e| *e));
+            match found.and_then(|(bytes, resealed)| Ok((copy_record(bytes)?, resealed))) {
+                Ok((copy, resealed)) => {
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "sensor: {} is not packaged; using this Mac's factory calibration from its iBoot System Container{}\n",
+                        name,
+                        if resealed { ", rebuilt with its seal and trust bundle" } else { "" }
+                    );
+                    Some(copy)
+                }
+                Err(refusal) => {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "sensor: calibration {} is not packaged and this Mac's factory calibration cannot be used ({}); Touch ID is unavailable\n",
+                        name,
+                        refusal.reason()
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// A copy of this Mac's factory root key, or `None` after the one log line
+    /// that says why it cannot be used.
+    fn factory_root_key(&self, name: &CStr) -> Option<KVVec<u8>> {
+        self.with_factory_records(|records| {
+            let found = match records {
+                Ok(sensor_factory::Records { root_key: Some(key), .. }) => key.as_ref().map_err(|e| *e),
+                Ok(_) => Err(apfs_read::Refusal::Absent),
+                Err(refusal) => Err(*refusal),
+            };
+            match found.and_then(|bytes| copy_record(bytes)) {
+                Ok(copy) => {
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "sensor: {} is not packaged; using this Mac's factory root key from its iBoot System Container, rebuilt with its seal and trust bundle\n",
+                        name
+                    );
+                    Some(copy)
+                }
+                Err(refusal) => {
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "sensor: signed root-key container {} is not packaged and this Mac's factory root key cannot be used ({}); Touch ID is unavailable\n",
+                        name,
+                        refusal.reason()
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     fn calibrate_sensor(&self) -> bool {
         // The blob is per-device factory data, so its name is board data: take
         // it from the sensor node's firmware-name, falling back to the default.
+        // Without the packaged file, this Mac's own factory record.
         let name = sensor::firmware_name().unwrap_or(CALIBRATION_FIRMWARE);
         let blob = match kernel::firmware::Firmware::request(name, &self.dev) {
-            Ok(fw) => CalibrationBlob::new(fw),
+            Ok(fw) => SensorRecord::Packaged(fw),
+            Err(e) if e == ENOENT => match self.factory_calibration(name) {
+                Some(bytes) => SensorRecord::Factory(bytes),
+                None => return false,
+            },
             Err(e) => {
                 dev_err_ratelimited!(
                     self.dev,
@@ -3834,6 +3982,14 @@ impl SepData {
             let count = self.log_identity_count(c"after device-view synchronisation");
             dev_info_ratelimited!(self.dev, "sbio: device-view identity count {:?}, restore-ready before proof {}\n", count, self.templates_restored.load(Relaxed));
             match count {
+                Some(0) if self.stored_set_refused.load(Relaxed) => {
+                    self.templates_restored.store(false, Relaxed);
+                    diag::restore(diag::Restore::Refused);
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "Touch ID: the enclave refused the stored enrolment; it cannot be restored and has to be enrolled again\n"
+                    );
+                }
                 Some(0) => {
                     self.templates_restored.store(false, Relaxed);
                     diag::restore(diag::Restore::Empty);
@@ -4173,9 +4329,10 @@ impl SepData {
                 advertised: sent,
                 computed,
             }) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
-                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); retrying\n",
+                    "enrol: capture {} frame checksum mismatch (sensor sent {:#06x}, computed {:#06x}); asking for another touch\n",
                     counter,
                     sent,
                     computed
@@ -4183,9 +4340,10 @@ impl SepData {
                 return ImageOutcome::Retry(bio::Guidance::LiftAndMove);
             }
             Err(sensor::CaptureError::Length(n)) => {
+                diag::capture_frame_error();
                 dev_warn_ratelimited!(
                     self.dev,
-                    "enrol: capture {} advertised an unusable frame length {}; retrying\n",
+                    "enrol: capture {} advertised an unusable frame length {}; asking for another touch\n",
                     counter,
                     n
                 );
@@ -4285,28 +4443,27 @@ impl SepData {
     }
 
     fn await_capture(&self) -> CaptureWait {
-        self.await_capture_within(u64::from(ENROL_POLL_ATTEMPTS) * u64::from(ENROL_POLL_MS))
+        self.await_capture_within(u64::from(ENROL_CAPTURE_TIMEOUT_MS))
     }
 
     fn await_capture_within(&self, wait_ms: u64) -> CaptureWait {
         let mut previous: Option<[u8; sensor::STATUS_LEN]> = None;
         let mut armed_reported = false;
 
-        // Interrupt-driven capture blocks on the data-ready line instead of
-        // polling; the SPI status read below still gates every frame, so a
-        // missed or spurious interrupt costs at most one backstop interval. A
-        // machine with no data-ready line falls back to SPI polling.
-        let use_irq = sensor::irq_available();
-        if use_irq {
-            sensor::irq_arm();
+        // Capture blocks on the data-ready interrupt; the SPI status read below
+        // still gates every frame, so a missed or spurious interrupt costs at
+        // most one wait. Bring-up does not finish without the interrupt.
+        if !sensor::irq_available() {
+            dev_err_ratelimited!(self.dev, "capture: the sensor has no data-ready interrupt\n");
+            return CaptureWait::Abandon;
         }
+        sensor::irq_arm();
 
         // Bound the wait by wall-clock time, not a fixed iteration count. The
         // data-ready interrupt can wake early on a stray edge (the sensor
         // toggles the line as the finger moves between enrol frames); a fixed
         // attempt budget would then be spent in milliseconds and time the
-        // capture out before the frame lands. Time-bounding degrades, at worst,
-        // to the same duration as the poll path.
+        // capture out before the frame lands.
         let deadline_ns = crate::shim::monotonic_ns().saturating_add(wait_ms.saturating_mul(1_000_000));
         let mut attempt: u32 = 0;
         loop {
@@ -4357,15 +4514,10 @@ impl SepData {
                 break;
             }
 
-            if use_irq {
-                // Block on the data-ready line; the interrupt wakes this the
-                // instant a frame is ready, and the backstop bounds a missed
-                // edge. Re-arm for the next frame.
-                let _ = sensor::irq_wait(ENROL_IRQ_WAIT_MS);
-                sensor::irq_arm();
-            } else {
-                kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(ENROL_POLL_MS)));
-            }
+            // Block on the data-ready line; the interrupt wakes this the
+            // instant a frame is ready. Re-arm for the next frame.
+            let _ = sensor::irq_wait(ENROL_IRQ_WAIT_MS);
+            sensor::irq_arm();
             attempt = attempt.saturating_add(1);
         }
         let _ = sensor::status();
@@ -5373,7 +5525,13 @@ impl SepData {
             bio::IOC_LOCKOUT_STATE => self.write_lockout_state(arg),
             bio::IOC_REARM => {
                 bio::require_admin()?;
-                self.rearm_after_password(bio::read_rearm(arg)?)
+                let request = bio::read_rearm(arg)?;
+                if request.boot_wait_only {
+                    self.end_boot_wait_after_password(request.password);
+                    Ok(())
+                } else {
+                    self.rearm_after_password(request.password)
+                }
             }
             bio::IOC_REQUIRE_PASSWORD => {
                 bio::require_admin()?;
@@ -5388,6 +5546,28 @@ impl SepData {
             }
             _ => Err(ENOTTY),
         }
+    }
+
+    /// `REARM` with `REARM_FLAG_BOOT_WAIT_ONLY`: ends only the wait for the
+    /// first password since boot. Userspace asks for this after verifying the
+    /// password of an account that has not enrolled a finger yet, at this
+    /// machine's own login screen: the wait belongs to the machine, so that
+    /// password ends it, as on macOS, where the login password enables Touch
+    /// ID for fingers added later in that boot. It is no enrolled user's
+    /// password, though, so a lockout, the failed matches and the lockout
+    /// record are left as they are: the saved record is handed to the enclave
+    /// as after any first password, and whatever it holds still needs a
+    /// password through the plain `REARM`. The check and the change are this
+    /// one exchange, so nothing userspace read before can go stale.
+    fn end_boot_wait_after_password(&self, _password: crate::Secret) {
+        if self.bio_after_boot.xchg(false, Relaxed) {
+            self.bio_lockout_logged.store(false, Relaxed);
+            dev_info_ratelimited!(
+                self.dev,
+                "Touch ID: armed by the first password since this boot (an account with no fingerprints yet; a lockout, if any, stays)\n"
+            );
+        }
+        self.import_lockout_after_password();
     }
 
     /// Userspace calls this only after the user's password was verified. The
@@ -5751,7 +5931,16 @@ impl SepData {
         bio::require_admin()?;
         bio::validate_enrol_start_arg(arg)?;
         self.require_linux_bio_lane()?;
-        if !bio::idle_for_mutation(&self.bio_session.lock()) { return Err(EBUSY); }
+        {
+            // When fprintd checks for a duplicate before an enrolment, it
+            // identifies the finger first. A no-match is reported before the
+            // verify worker saves the lockout record and collects the
+            // background result, so wait it out as ENROL_START does instead
+            // of refusing the enrolment with EBUSY.
+            let mut session = self.bio_session.lock();
+            self.wait_for_worker_exit(&mut session, false)?;
+            if !bio::idle_for_mutation(&session) { return Err(EBUSY); }
+        }
         if !sensor::is_bound() { return Err(ENODEV); }
         if !self.xart_writable() { return Err(EROFS); }
         let ids = self.enclave_identities_for(SBIO_PROBE_USER_ID).ok_or(EIO)?;
@@ -6378,6 +6567,9 @@ enum Bringup {
     Late,
     /// Before a verify.
     Verify,
+    /// Before a verify, when the attach left the restored enrolment
+    /// unproven.
+    Restore,
 }
 
 /// A sensor bring-up with retries, as [`registration::bring_up`] drives it.
@@ -6404,11 +6596,17 @@ impl<W: Fn() -> bool> registration::Attempts for BringupAttempts<'_, W> {
             self.sep.bringup.store(stage, Relaxed);
         }
         self.retry += 1;
-        if self.attach {
+        let online = if self.attach {
             self.sep.attach_bring_sensor_online()
         } else {
             self.sep.bring_sensor_online()
+        };
+        if !online {
+            // Each failure is logged at the step that failed; the count
+            // shows how often the sensor needs another attempt (#2322).
+            diag::sensor_bringup_failed();
         }
+        online
     }
 
     fn wanted(&self) -> bool {
@@ -6860,7 +7058,7 @@ pub(crate) const SBIO_CALIBRATION_SOURCE: u32 = 3;
 pub(crate) struct SbioCalibration(KVec<u8>);
 
 impl SbioCalibration {
-    pub(crate) fn new(blob: &crate::CalibrationBlob, source: u32) -> Result<SbioCalibration> {
+    pub(crate) fn new(blob: &crate::SensorRecord, source: u32) -> Result<SbioCalibration> {
         let bytes = blob.bytes();
         let mut body = KVec::new();
         body.extend_from_slice(&source.to_le_bytes(), GFP_KERNEL)?;
