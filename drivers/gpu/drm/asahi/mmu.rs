@@ -535,7 +535,12 @@ impl VmReadGuard<'_> {
         self.0.epoch
     }
 
-    #[cfg(any(CONFIG_DRM_ASAHI_G15, CONFIG_DRM_ASAHI_G16))]
+    #[cfg(any(
+        CONFIG_DRM_ASAHI_G15,
+        CONFIG_DRM_ASAHI_G16,
+        CONFIG_DRM_ASAHI_M3_T8122,
+        CONFIG_DRM_ASAHI_G14_V27_2,
+    ))]
     pub(crate) fn covers_range(&mut self, address: u64, size: u64, read: bool, write: bool) -> bool {
         Vm::covers_range_locked(&mut self.0, address, size, read, write)
     }

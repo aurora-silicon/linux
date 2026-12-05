@@ -1409,7 +1409,7 @@ impl Runtime {
         let stamps = [tiler_stamp.next(), fragment_stamp.next()];
         let with_buffer = scene.buffer_op.is_some();
         let timestamps = packet.render_timestamp_addresses(index);
-        let attachments = &packet.render_attachments[index];
+        let attachments = packet.render_attachments(index);
         let ta = state.pool.encode_with(slots[TILER], context, state.sequence, stamps[TILER].raw(),
             |cmd, stream, common| {
                 render::encode_vertex(cmd, stream, &common, &tiler, tiler.compute_state,
