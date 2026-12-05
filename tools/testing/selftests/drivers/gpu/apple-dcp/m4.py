@@ -1500,6 +1500,14 @@ int main(void)
     assert(dcp_m4_panel_for_compat("apple,panel-unknown") == NULL);
     assert(dcp_m4_panel_for_compat(NULL) == NULL);
 
+    /* Legacy DT fallback matches previously shipped &dcp dimensions only. */
+    assert(dcp_m4_panel_for_dimensions(290, 189) == &dcp_m4_panel_j713);
+    assert(dcp_m4_panel_for_dimensions(327, 211) == &dcp_m4_panel_j715);
+    assert(dcp_m4_panel_for_dimensions(302, 196) == &dcp_m4_panel_j604);
+    assert(dcp_m4_panel_for_dimensions(0, 0) == NULL);
+    assert(dcp_m4_panel_for_dimensions(327, 196) == NULL);
+    assert(dcp_m4_panel_for_dimensions(200, 100) == NULL);
+
     /* External DCPs work with firmware ABI alone and no internal panel. */
     dcp_m4_abi = &dcp_m4_abi_26_6_2;
     dcp_m4_panel = NULL;

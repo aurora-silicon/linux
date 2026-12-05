@@ -80,19 +80,31 @@ static const struct dcp_m4_panel *dcp_m4_panel_from_dt(struct device_node *dcp_n
 {
 	struct device_node *panel_np;
 	const struct dcp_m4_panel *panel = NULL;
+	u32 width_mm, height_mm;
 	unsigned int i;
 
 	panel_np = of_get_child_by_name(dcp_np, "panel");
-	if (!panel_np)
-		return NULL;
-	for (i = 0; i < ARRAY_SIZE(dcp_m4_panels); i++) {
-		if (of_device_is_compatible(panel_np, dcp_m4_panels[i]->compatible)) {
-			panel = dcp_m4_panels[i];
-			break;
+	if (panel_np) {
+		for (i = 0; i < ARRAY_SIZE(dcp_m4_panels); i++) {
+			if (of_device_is_compatible(panel_np, dcp_m4_panels[i]->compatible)) {
+				panel = dcp_m4_panels[i];
+				break;
+			}
 		}
+		of_node_put(panel_np);
+		return panel;
 	}
-	of_node_put(panel_np);
-	return panel;
+
+	/*
+	 * Preserve admission for previously shipped T8132 DTBs (J715, J604)
+	 * that describe the internal panel with apple,panel-{width,height}-mm
+	 * directly on &dcp without a panel child node.
+	 */
+	if (!of_property_read_u32(dcp_np, "apple,panel-width-mm", &width_mm) &&
+	    !of_property_read_u32(dcp_np, "apple,panel-height-mm", &height_mm))
+		return dcp_m4_panel_for_dimensions(width_mm, height_mm);
+
+	return NULL;
 }
 
 static unsigned int idle_cache_ms = 1000;

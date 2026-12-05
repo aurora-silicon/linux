@@ -60,6 +60,7 @@ static inline const struct dcp_m4_abi *dcp_m4_abi_for_version(const u32 version[
 struct dcp_m4_panel {
 	const char *name;
 	const char *compatible;		/* DCP panel child node compatible */
+	u32 width_mm, height_mm;	/* physical size for legacy DT fallback */
 	u32 panel_width, panel_height;
 	u32 notch_rows;			/* rows the boot loader may hide */
 	u32 boot_stride;		/* D101: inherited framebuffer stride */
@@ -86,6 +87,7 @@ static const u32 dcp_m4_timing_j713[2][8] = {
 
 static const struct dcp_m4_panel dcp_m4_panel_j713 = {
 	.name = "J713", .compatible = "apple,panel-j713",
+	.width_mm = 290, .height_mm = 189,
 	.panel_width = 2560, .panel_height = 1664, .notch_rows = 64,
 	.boot_stride = 10240,
 	.brightness_max = 500, .brightness_default = 120,
@@ -101,6 +103,7 @@ static const u32 dcp_m4_timing_j715[2][8] = {
 /* The J715: a 2880x1864 panel. */
 static const struct dcp_m4_panel dcp_m4_panel_j715 = {
 	.name = "J715", .compatible = "apple,panel-j715",
+	.width_mm = 327, .height_mm = 211,
 	.panel_width = 2880, .panel_height = 1864, .notch_rows = 64,
 	.boot_stride = 11520,
 	.brightness_max = 500, .brightness_default = 120,
@@ -119,6 +122,7 @@ static const u32 dcp_m4_timing_j604[2][8] = {
  */
 static const struct dcp_m4_panel dcp_m4_panel_j604 = {
 	.name = "J604", .compatible = "apple,panel-j604",
+	.width_mm = 302, .height_mm = 196,
 	.panel_width = 3024, .panel_height = 1964, .notch_rows = 74,
 	.boot_stride = 12096,
 	.brightness_max = 1000, .brightness_default = 120,
@@ -140,6 +144,20 @@ static inline const struct dcp_m4_panel *dcp_m4_panel_for_compat(const char *com
 		return NULL;
 	for (i = 0; i < ARRAY_SIZE(dcp_m4_panels); i++)
 		if (!strcmp(dcp_m4_panels[i]->compatible, compat))
+			return dcp_m4_panels[i];
+	return NULL;
+}
+
+static inline const struct dcp_m4_panel *
+dcp_m4_panel_for_dimensions(u32 width_mm, u32 height_mm)
+{
+	unsigned int i;
+
+	if (!width_mm || !height_mm)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(dcp_m4_panels); i++)
+		if (dcp_m4_panels[i]->width_mm == width_mm &&
+		    dcp_m4_panels[i]->height_mm == height_mm)
 			return dcp_m4_panels[i];
 	return NULL;
 }
