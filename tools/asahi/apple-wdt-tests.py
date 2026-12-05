@@ -182,6 +182,9 @@ typedef uintptr_t resource_size_t;
 #define BIT(x) (1u << (x))
 #define GENMASK(h, l) (((~0u) << (l)) & (~0u >> (31 - (h))))
 #define U32_MAX 0xffffffffu
+/* The kernel under test is built with hibernation, as the J815 one is. */
+#define CONFIG_HIBERNATION 1
+#define IS_ENABLED(option) (option)
 #define MSEC_PER_SEC 1000u
 #define __iomem
 #define GFP_KERNEL 0
@@ -846,6 +849,16 @@ int main(void)
 		assert(i_stop >= 0 && i_bite > i_stop && i_cur > i_bite && i_bark > i_cur);
 		assert(i_clr > i_bark && i_reconfig > i_clr && i_en > i_reconfig);
 	}
+
+	/*
+	 * Nothing was restored: the PM core ends the adopted backstop at late init
+	 * (hibernation_backstop_disarm()). The watchdog is open by then, so WD2
+	 * goes on as the everyday, fed watchdog.
+	 */
+	set_bit(WDOG_ACTIVE, &wdd->status);
+	apple_wdt_hib_disarm();
+	assert(watchdog_hw_running(wdd));
+	assert(mmio_regs[0x2c / 4] == BIT(0));
 
 	/* 4. WD2 start / ping / set_timeout / get_timeleft / underflow / stop */
 	write_log_len = 0;
