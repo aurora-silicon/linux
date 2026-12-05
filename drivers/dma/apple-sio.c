@@ -2054,6 +2054,13 @@ int apple_sio_synchronize_bounded(struct dma_chan *chan)
 }
 EXPORT_SYMBOL_GPL(apple_sio_synchronize_bounded);
 
+/* T6030's firmware doesn't come back from a runtime suspend. */
+static bool sio_can_runtime_suspend(const struct sio_data *sio)
+{
+	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
+	       !sio->hw->commit_no_cpu_down;
+}
+
 /*
  * A system sleep's prepare runs with tasks frozen, and the SIO's before that
  * of its DMA clients, which its device links order after it: a client that
@@ -2063,6 +2070,20 @@ EXPORT_SYMBOL_GPL(apple_sio_synchronize_bounded);
 static __maybe_unused int sio_pm_prepare(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
+
+	/*
+	 * Firmware system sleep stops registered engines at commit. Resume
+	 * runtime-idle SIO for the late readiness and commit callbacks. The
+	 * PM core pins runtime PM from prepare through complete.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_MEM &&
+	    pm_suspend_via_firmware() && sio->commit_registered &&
+	    sio_can_runtime_suspend(sio) && apple_sleep_commit_stops_coprocs()) {
+		ret = pm_runtime_resume(dev);
+		if (ret < 0)
+			return ret;
+	}
 
 	WRITE_ONCE(sio->sleeping, true);
 	return 0;
@@ -2867,13 +2888,6 @@ static int sio_commit_stop(void *data)
 		apple_rtkit_mailbox_status(sio->rtk);
 
 	return ret;
-}
-
-/* T6030's firmware doesn't come back from a runtime suspend. */
-static bool sio_can_runtime_suspend(const struct sio_data *sio)
-{
-	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
-	       !sio->hw->commit_no_cpu_down;
 }
 
 static int sio_probe(struct platform_device *pdev)

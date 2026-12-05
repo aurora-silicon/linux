@@ -70,6 +70,8 @@ FUNCTIONS = [
     "sio_process_report",
     "sio_device_config",
     "sio_can_runtime_suspend",
+    "sio_pm_prepare",
+    "sio_pm_complete",
     "sio_remove",
     "sio_chan_busy",
     "sio_halt_cpu",
@@ -195,12 +197,15 @@ def main():
 
     extracted = []
     has_issue_work = False
+    has_system_prepare = False
     for fn in FUNCTIONS:
         body = extract_function(sio_src, fn)
         if body:
             extracted.append(body)
             if fn == "sio_issue_work":
                 has_issue_work = True
+            if fn == "sio_pm_prepare":
+                has_system_prepare = True
 
     extra_fields = ""
     if has_issue_work:
@@ -244,6 +249,7 @@ def main():
                 "-DIS_ENABLED(option)=1",
             ]
             + (["-DHAVE_ISSUE_WORK"] if has_issue_work else [])
+            + (["-DHAVE_SYSTEM_PREPARE"] if has_system_prepare else [])
             + [str(source), "-o", str(binary)],
             check=True,
         )

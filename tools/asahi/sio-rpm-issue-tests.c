@@ -246,6 +246,14 @@ enum rpm_status {
 	RPM_RESUMING,
 };
 
+enum { PM_SUSPEND_TO_IDLE, PM_SUSPEND_MEM };
+static int pm_suspend_target_state;
+static bool firmware_suspend;
+static bool commit_stops_coprocs;
+
+static bool pm_suspend_via_firmware(void) { return firmware_suspend; }
+static bool apple_sleep_commit_stops_coprocs(void) { return commit_stops_coprocs; }
+
 struct device_node {
 	int unused;
 };
@@ -676,7 +684,7 @@ static int pm_runtime_get_if_active(struct device *dev)
 	return 1;
 }
 
-static int pm_runtime_resume_and_get(struct device *dev)
+static int pm_runtime_resume(struct device *dev)
 {
 	int ret;
 
@@ -694,7 +702,18 @@ static int pm_runtime_resume_and_get(struct device *dev)
 			return ret;
 		}
 		dev->rpm_status = RPM_ACTIVE;
+		dev->autosuspend_pending = false;
+		return 0;
 	}
+	return 1;
+}
+
+static int pm_runtime_resume_and_get(struct device *dev)
+{
+	int ret = pm_runtime_resume(dev);
+
+	if (ret < 0)
+		return ret;
 	dev->usage_count++;
 	dev->autosuspend_pending = false;
 	return 0;
@@ -1426,6 +1445,43 @@ int main(void)
 	hw.commit_stop = false;
 	hw.commit_no_cpu_down = true;
 	assert(!sio_can_runtime_suspend(&sio));
+
+#ifdef HAVE_SYSTEM_PREPARE
+	/* The PM core pins a runtime reference across prepare and complete. */
+	reset_env(&sio, &dev, &hw);
+	hw.stop_at_commit = true;
+	sio.commit_registered = true;
+	dev.autosuspend_pending = true;
+	run_autosuspend(&dev);
+	dev.usage_count = 1;
+	firmware_suspend = true;
+	commit_stops_coprocs = true;
+
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(sio_pm_prepare(&dev) == 0);
+	assert(sio.rpm_stopped);
+	assert(g_resume_calls == 0);
+	sio_pm_complete(&dev);
+
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	g_fail_resume = true;
+	assert(sio_pm_prepare(&dev) == -ETIMEDOUT);
+	assert(!sio.sleeping);
+	assert(dev.usage_count == 1);
+
+	g_fail_resume = false;
+	assert(sio_pm_prepare(&dev) == 0);
+	assert(dev.rpm_status == RPM_ACTIVE);
+	assert(!sio.rpm_stopped);
+	assert(sio.sleeping);
+	sio_pm_complete(&dev);
+	assert(sio_pm_prepare(&dev) == 0);
+	assert(g_resume_calls == 2);
+	assert(dev.usage_count == 1);
+	sio_pm_complete(&dev);
+	assert(!sio.sleeping);
+	puts("SIO firmware sleep prepare lifecycle passed");
+#endif
 
 	printf("all 10 SIO runtime PM issue lifecycle scenarios passed\n");
 #else
