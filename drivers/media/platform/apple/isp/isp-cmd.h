@@ -261,15 +261,21 @@ struct cmd_fid_exit {
 } __packed;
 static_assert(sizeof(struct cmd_fid_exit) == 0x8);
 
+/*
+ * The ANE peer endpoint: the ring the ISP reads (the ANE writes it), the ring
+ * the ISP writes, both as ISP IOVAs, and the ANE's doorbell with the value
+ * that rings it. The ANE gets the same layout (IPC_ENDPOINT_SET2 0x002a).
+ * UNSET2 sends it again.
+ */
 struct cmd_ipc_endpoint_set2 {
 	u64 opcode;
-	u32 unk;
-	u64 addr1;
-	u32 size1;
-	u64 addr2;
-	u32 size2;
-	u64 regs;
-	u32 unk2;
+	u32 index;
+	u64 read_ring;
+	u32 read_size;
+	u64 write_ring;
+	u32 write_size;
+	u64 doorbell;
+	u32 doorbell_value;
 } __packed;
 static_assert(sizeof(struct cmd_ipc_endpoint_set2) == 0x30);
 
@@ -309,6 +315,9 @@ int isp_cmd_pmp_ctrl_set(struct apple_isp *isp, u64 clock_scratch,
 int isp_cmd_fid_enter(struct apple_isp *isp);
 int isp_cmd_fid_exit(struct apple_isp *isp);
 int isp_cmd_flicker_sensor_set(struct apple_isp *isp, u32 mode);
+int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, bool set, u64 read_ring,
+			      u64 write_ring, u32 ring_size, u64 doorbell,
+			      u32 doorbell_value);
 
 struct cmd_ch_start {
 	u64 opcode;

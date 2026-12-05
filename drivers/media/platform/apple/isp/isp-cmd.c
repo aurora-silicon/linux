@@ -348,6 +348,24 @@ int isp_cmd_flicker_sensor_set(struct apple_isp *isp, u32 mode)
 	return CISP_SEND_INOUT(isp, args);
 }
 
+int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, bool set, u64 read_ring,
+			      u64 write_ring, u32 ring_size, u64 doorbell,
+			      u32 doorbell_value)
+{
+	struct cmd_ipc_endpoint_set2 args = {
+		.opcode = CISP_OPCODE(set ? CISP_CMD_IPC_ENDPOINT_SET2 :
+					    CISP_CMD_IPC_ENDPOINT_UNSET2),
+		.index = 0,
+		.read_ring = read_ring,
+		.read_size = ring_size,
+		.write_ring = write_ring,
+		.write_size = ring_size,
+		.doorbell = doorbell,
+		.doorbell_value = doorbell_value,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
 int isp_cmd_ch_info_get(struct apple_isp *isp, u32 chan,
 			struct cmd_ch_info *args)
 {

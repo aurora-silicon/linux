@@ -18,6 +18,7 @@
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
+#include "isp-ane.h"
 #include "isp-cam.h"
 #include "isp-cmd.h"
 #include "isp-fw.h"
@@ -1174,6 +1175,8 @@ static int isp_start_command_processor(struct apple_isp *isp)
 	if (err)
 		return err;
 
+	isp_ane_attach(isp);
+
 	/* Now we can access CISP_CMD_CH_* commands */
 
 	return 0;
@@ -1202,6 +1205,12 @@ static void isp_collect_gc_surface(struct apple_isp *isp)
  */
 static void isp_firmware_stop(struct apple_isp *isp)
 {
+	/*
+	 * The ANE lets go of the endpoint while the ISP is still powered, as
+	 * on macOS: the ANE firmware may ring the ISP's doorbell until then,
+	 * and an access to the powered-down block hangs the fabric.
+	 */
+	isp_ane_detach(isp);
 	isp_firmware_shutdown_stage1(isp);
 
 	isp_firmware_shutdown_stage3(isp);
@@ -1273,12 +1282,17 @@ static void isp_firmware_shutdown(struct apple_isp *isp)
 {
 	flush_workqueue(isp->wq);
 
+	if (!READ_ONCE(isp->ipc_error))
+		isp_ane_unset(isp);
+
 	/*
 	 * Stop the coprocessor before releasing any memory the firmware
 	 * uses, also when it did not acknowledge the stop request.
 	 */
-	if (isp_stop_command_processor(isp))
+	if (isp_stop_command_processor(isp)) {
 		dev_warn(isp->dev, "firmware did not stop, stopping the coprocessor\n");
+		isp_ane_firmware_failed(isp);
+	}
 	/* Also stop a receive thread whose producer never leaves a gap. */
 	cmpxchg(&isp->ipc_error, 0, -ESHUTDOWN);
 	isp_disable_irq(isp);

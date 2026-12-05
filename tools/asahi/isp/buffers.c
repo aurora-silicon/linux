@@ -291,6 +291,15 @@ static int apple_isp_start_capture(struct apple_isp *isp)
 	return 0;
 }
 
+/* The ANE endpoint's fallback bookkeeping (isp-ane.c) has no part in these paths. */
+static void isp_ane_stream_failed(struct apple_isp *isp)
+{
+}
+
+static void isp_ane_stream_started(struct apple_isp *isp)
+{
+}
+
 static int isp_cmd_ch_stop(struct apple_isp *isp, int channel)
 {
 	return isp->ipc_error;

@@ -283,6 +283,19 @@ static void flush_workqueue(void *wq)
 {
 }
 
+/* The ANE endpoint (isp-ane.c): these fixtures run without one. */
+static void isp_ane_unset(struct apple_isp *isp)
+{
+}
+
+static void isp_ane_detach(struct apple_isp *isp)
+{
+}
+
+static void isp_ane_firmware_failed(struct apple_isp *isp)
+{
+}
+
 static int pm_runtime_resume_and_get(void *dev)
 {
 	return 0;
