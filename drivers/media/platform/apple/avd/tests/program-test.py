@@ -55,8 +55,8 @@ typedef uint64_t dma_addr_t;
 #define AVD_MAX_INST 512
 #define AVD_CODEC_AV1 3
 #define AVD_MAX_FRAMES 16
-#define AVD_IMG_FMT_420_10BIT 1
-#define AVD_IMG_FMT_422_10BIT 2
+enum avd_image_fmt { AVD_IMG_FMT_ANY, AVD_IMG_FMT_420_8BIT, AVD_IMG_FMT_420_10BIT,
+ AVD_IMG_FMT_422_8BIT, AVD_IMG_FMT_422_10BIT };
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
 #define IRQ_HANDLED 1
@@ -112,7 +112,7 @@ struct avd_ctx { struct avd_dev *dev; void *priv; struct avd_job job; unsigned i
  struct { struct { struct { int q; } cap_q_ctx; } *m2m_ctx; } fh;
  struct { struct { struct { struct { u32 bytesperline; } plane_fmt[1]; } pix_mp; } fmt; } decoded_fmt;
  struct avd_comp comp; bool decomp; unsigned int fifo_idx, pp_total;
- dma_addr_t job_fifo; struct avd_buf inst;
+ dma_addr_t job_fifo; struct avd_buf inst; u32 fifo_size;
 };
 struct avd_run { struct { struct vb2_v4l2_buffer *dst; } bufs;
  dma_addr_t comp_out, y_out, uv_out; int setup_err; };
@@ -418,7 +418,9 @@ static bool valid_data=true;
 static struct vb2_v4l2_buffer *v4l2_m2m_next_src_buf(void *m) { (void)m;return fixture_run.base.bufs.src; }
 static size_t vb2_get_plane_payload(struct vb2_buffer *b,int p) { (void)b;(void)p;return valid_data?16:2; }
 static void *vb2_plane_vaddr(struct vb2_buffer *b,int p) { (void)b;(void)p;static u8 data[16];return data; }
-static void avd_h264_run_preamble(struct avd_ctx *ctx,struct avd_h264_run *r) { (void)ctx;*r=fixture_run; }
+static int avd_h264_run_preamble(struct avd_ctx *ctx,struct avd_h264_run *r) { (void)ctx;*r=fixture_run;return 0; }
+/* The run-time format check has its own KUnit suite (avd-fmt-test.c). */
+static int avd_check_run_image_fmt(struct avd_ctx *ctx,int f) { (void)ctx;(void)f;return 0; }
 static void avd_run_postamble(struct avd_ctx *ctx,struct avd_run *r) { (void)ctx;(void)r;postambles++; }
 static bool avd_h264_slice_fits(const struct v4l2_ctrl_h264_sps *s,size_t n,size_t b,u32 l,size_t z)
 { (void)s;(void)b;(void)l;(void)z;return n<20; }
@@ -505,6 +507,22 @@ int main(void) {
   assert(hc.bank[0].busy&&hc.bank[0].submitted&&dst[0].bank==1);
   pps.num_slice_groups_minus1=0;sps.bit_depth_chroma_minus8=0;valid_data=true;sl.slice_type=V4L2_H264_SLICE_TYPE_I;
  }
+ /* A slice past PicSizeInMbs (8160) or of another picture size aborts only the builder. */
+ for(unsigned int failure=0;failure<4;failure++) {
+  sl.first_mb_in_slice=0;dma_count=0;assert(!avd_h264_run(&ctx));
+  sl.first_mb_in_slice=failure==0?8160:failure==1?16383:failure==2?UINT32_MAX:33;
+  if(failure==3)sps.pic_width_in_mbs_minus1=59;
+  assert(avd_h264_run(&ctx)==-EINVAL);
+  assert(!hc.bank[1].busy&&!hc.bank[1].slice_num&&!ctx.job.segments&&!dst[1].bank);
+  assert(hc.bank[0].busy&&hc.bank[0].submitted&&dst[0].bank==1);
+  sps.pic_width_in_mbs_minus1=119;
+ }
+ /* The last macroblock still starts a slice; one past it drops the held picture. */
+ sl.first_mb_in_slice=0;dma_count=0;assert(!avd_h264_run(&ctx));
+ sl.first_mb_in_slice=8159;dma_count=0;assert(!avd_h264_run(&ctx));
+ assert(hc.bank[1].busy&&!hc.bank[1].submitted&&hc.bank[1].slice_num==2);
+ sl.first_mb_in_slice=8160;assert(avd_h264_run(&ctx)==-EINVAL);
+ assert(!hc.bank[1].busy&&!hc.bank[1].slice_num&&!ctx.job.segments&&!dst[1].bank);
  /* Final slice submits once; retirement selects CAPTURE's bank, not hc.b. */
  sl.first_mb_in_slice=0;dma_count=0;assert(!avd_h264_run(&ctx));
  sl.first_mb_in_slice=33;src.flags=0;dma_count=0;assert(!avd_h264_run(&ctx));
@@ -513,7 +531,7 @@ int main(void) {
  avd_h264_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
  assert(!hc.bank[0].busy&&hc.bank[1].busy&&hc.b==&hc.bank[1]);
  avd_h264_done(&ctx,&src,&dst[1].base.vb,VB2_BUF_STATE_DONE);assert(!hc.bank[1].busy);
- assert(postambles==27&&held_finishes==16&&submissions==2);
+ assert(postambles==38&&held_finishes==22&&submissions==2);
  /* The legacy transport collects the same held slices in its single bank. */
  dev.queued=false;hc.nbanks=1;dev.building=&frames[0];fixture_run.base.bufs.dst=&dst[0].base.vb;
  src.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;sl.first_mb_in_slice=0;dma_count=0;
@@ -537,20 +555,27 @@ def prepare_regressions(out):
     inst = re.sub(r'^#include.*\n', '', (ROOT / 'avd-inst.h').read_text(), flags=re.M)
     helpers = re.sub(r'^#include.*\n', '', (ROOT / 'avd-h264-params.h').read_text(), flags=re.M)
     pre = h264_prelude().replace('struct vb2_v4l2_buffer *dst; } bufs;', 'struct vb2_v4l2_buffer *src,*dst; } bufs;')
+    pre = pre.replace('dma_addr_t comp_out, y_out, uv_out;', 'dma_addr_t coded_in, comp_out, y_out, uv_out;')
     pre = pre.replace('struct { struct { struct { struct { u32 bytesperline; } plane_fmt[1]; } pix_mp; } fmt; } decoded_fmt;',
                       'struct { struct { struct v4l2_pix_format_mplane pix_mp; } fmt; } decoded_fmt,coded_fmt;')
     pre = pre.replace('struct vb2_buffer vb2_buf; };', 'struct vb2_buffer vb2_buf; unsigned int flags; };')
     pre = pre.replace('unsigned int bank; };', 'unsigned int bank; size_t grey_chroma_offset; bool grey_chroma_10bit; };')
+    pre += '#define S8_MIN (-128)\n#define S8_MAX 127\n#define U32_MAX UINT32_MAX\n'
+    pre += '#define IS_ENABLED(x) 0\n'
     pre += 'enum vb2_buffer_state { VB2_BUF_STATE_DONE, VB2_BUF_STATE_ERROR };\n'
-    code = pre + helpers + inst + h264
-    for name in ('avd_h264_alloc_bufs', 'avd_h264_validate_sps', 'avd_h264_validate_pps',
+    parse_h = re.sub(r'^#include.*\n', '', (ROOT / 'avd-h264-parse.h').read_text(), flags=re.M)
+    parse_c = re.sub(r'^#include.*\n', '', (ROOT / 'avd-h264-parse.c').read_text(), flags=re.M)
+    code = pre + helpers + parse_h + parse_c + inst + h264
+    for name in ('avd_h264_alloc_bufs', 'avd_h264_validate_sps_fmt', 'avd_h264_validate_sps',
+                 'avd_h264_validate_pps',
                  'avd_h264_validate_slice', 'avd_h264_drop_bank_slices', 'avd_h264_pick_bank',
                  'avd_h264_abort_picture', 'avd_h264_refs_valid', 'avd_h264_done'):
         code += function(source, name)
     code += function((ROOT / 'avd-backend-open.c').read_text(), 'avd_open_build_program')
     code += function((ROOT / 'avd-hevc.c').read_text(), 'avd_hevc_check_sps_geometry')
+    code += function((ROOT / 'avd-hevc.c').read_text(), 'avd_hevc_validate_sps_fmt')
     code += function((ROOT / 'avd-hevc.c').read_text(), 'avd_hevc_validate_sps')
-    code += RUN_FIXTURE + function(source, 'avd_h264_run') + RUN_MAIN
+    code += RUN_FIXTURE + function(source, 'avd_h264_sps_image_fmt') + function(source, 'avd_h264_run_frame') + function(source, 'avd_h264_run') + RUN_MAIN
     dest = out / 'prepare.c'
     dest.write_text(code)
     exe = dest.with_suffix('')
