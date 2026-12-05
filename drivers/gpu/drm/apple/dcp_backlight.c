@@ -916,7 +916,7 @@ int dcp_backlight_update(struct apple_dcp *dcp)
 		dcp_backlight_kick(dcp);
 		return 0;
 	}
-	if (dcp_backlight_presents_nits(dcp))
+	if (dcp_has_panel(dcp) && dcp_backlight_presents_nits(dcp))
 		return -ENODATA;
 
 	/*
@@ -1217,11 +1217,12 @@ s32 dcp_ext_backlight_value(struct apple_dcp *dcp)
 }
 
 /*
- * Desktop 26.x swaps take the external display's level the way they take a
- * panel's: in nits, in bl_nits.  The display reports its backlight range
- * (BacklightLuminanceMin/Max); level 0..DCP_EXT_BL_MAX spreads linearly over
- * it, as apple-panel-bl's levels are nits.  Without a reported range, or
- * before userspace chooses a level, send nothing: the display keeps its own.
+ * Desktop 26.x and firmware 27 swaps take the external display's level the way
+ * they take a panel's: in nits, in bl_nits/brightness_nits.  The display
+ * reports its backlight range (BacklightLuminanceMin/Max); level
+ * 0..DCP_EXT_BL_MAX spreads linearly over it, as apple-panel-bl's levels are
+ * nits.  Without a reported range, or before userspace chooses a level, send
+ * nothing: the display keeps its own.
  * @nits: the binary64 to send.
  */
 bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits)

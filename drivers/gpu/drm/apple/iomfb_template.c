@@ -3854,6 +3854,7 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 		 * external level only here, once the swap can be submitted.
 		 */
 		if (!dcp_has_panel(dcp) &&
+		    dcp->fw_compat != DCP_FIRMWARE_V_27_0 &&
 		    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL &&
 		    xchg(&dcp->brightness.update, false)) {
 			s32 bl = dcp_ext_backlight_value(dcp);
