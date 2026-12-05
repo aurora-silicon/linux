@@ -42,7 +42,7 @@
 static bool s2idle_stop = true;
 module_param(s2idle_stop, bool, 0644);
 MODULE_PARM_DESC(s2idle_stop,
-		 "Stop non-wakeup USB controllers during suspend-to-idle so ATC power domains can power off (default: Y)");
+		 "Stop idle USB controllers with no attached devices during suspend-to-idle so ATC power domains can power off (default: Y)");
 
 /*
  * This platform requires a very specific sequence of operations to bring up dwc3 and its USB3 PHY:
@@ -1476,42 +1476,49 @@ static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *appledwc)
 	return ports;
 }
 
-/* Whether any USB device attached below this controller's root hubs can wake the system. */
-static bool dwc3_apple_host_has_wake(struct dwc3_apple *appledwc)
+/*
+ * Whether any downstream USB device is attached below this controller's root hubs,
+ * or the xHCI state cannot be inspected safely.
+ */
+static bool dwc3_apple_host_has_devices(struct dwc3_apple *appledwc)
 {
 	struct platform_device *xhci = appledwc->dwc.xhci;
 	struct usb_hcd *hcd;
-	bool wake = false;
+	bool attached = true;
 
 	lockdep_assert_held(&appledwc->lock);
 	if (!xhci)
-		return false;
+		return true;
 
 	device_lock(&xhci->dev);
 	hcd = xhci->dev.driver ? platform_get_drvdata(xhci) : NULL;
-	if (hcd) {
+	if (hcd && hcd->self.root_hub) {
 		struct usb_hcd *hcds[] = { hcd, hcd->shared_hcd };
 
-		for (unsigned int i = 0; i < ARRAY_SIZE(hcds) && !wake; i++) {
-			struct usb_device *root = hcds[i] ? hcds[i]->self.root_hub : NULL;
+		attached = false;
+		for (unsigned int i = 0; i < ARRAY_SIZE(hcds) && !attached; i++) {
+			struct usb_device *root;
 			struct usb_device *child;
 			int port1;
 
-			if (!root)
+			if (!hcds[i])
 				continue;
+			root = hcds[i]->self.root_hub;
+			if (!root) {
+				attached = true;
+				break;
+			}
 			usb_lock_device(root);
 			usb_hub_for_each_child(root, port1, child) {
-				if (dwc3_apple_can_wake(child)) {
-					wake = true;
-					break;
-				}
+				attached = true;
+				break;
 			}
 			usb_unlock_device(root);
 		}
 	}
 	device_unlock(&xhci->dev);
 
-	return wake;
+	return attached;
 }
 
 /*
@@ -2102,7 +2109,7 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 			    (appledwc->state != DWC3_APPLE_HOST &&
 			     appledwc->state != DWC3_APPLE_NO_CABLE) ||
 			    (appledwc->state == DWC3_APPLE_HOST &&
-			     dwc3_apple_host_has_wake(appledwc)))
+			     dwc3_apple_host_has_devices(appledwc)))
 				return 0;
 			ret = dwc3_apple_sleep_stop(appledwc);
 			dwc3_apple_sleep_take_role(appledwc);
