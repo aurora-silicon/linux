@@ -627,6 +627,8 @@ struct dcp_s2r_test_ops;
 
 /* How long HPD of a powered-off HDMI display may stay low before that is an unplug. */
 #define DCP_HDMI_OFF_UNPLUG_MS	3000
+/* After a failed HPD read in dcp_hdmi_off_unplug_work() */
+#define DCP_HDMI_OFF_RETRY_MS	500
 
 struct apple_dcp {
 	struct dcp_camera_indicator camera_ind;

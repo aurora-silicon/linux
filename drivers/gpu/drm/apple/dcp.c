@@ -5750,11 +5750,21 @@ static void dcp_hdmi_off_unplug_work(struct work_struct *work)
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
 					     hdmi_off_unplug_wq);
 	struct apple_connector *hdmi;
+	int hpd;
 
 	/* Against dcp_hdmi_off_hold_end(): a wake or a new attachment wins outright. */
 	guard(mutex)(&dcp->hdmi_off_lock);
-	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd ||
-	    gpiod_get_value_cansleep(dcp->hdmi_hpd))
+	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd)
+		return;
+	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	if (hpd < 0) {
+		/* HPD unknown is not HPD high: look again rather than lose the held unplug. */
+		dev_dbg(dcp->dev, "held HDMI unplug: HPD read failed (%d), checking again\n", hpd);
+		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
+				   msecs_to_jiffies(DCP_HDMI_OFF_RETRY_MS));
+		return;
+	}
+	if (hpd)
 		return;
 	/* The hold belongs to the HDMI attachment, never to whatever dcp->connector is now. */
 	hdmi = dcp->fixed_connector;
