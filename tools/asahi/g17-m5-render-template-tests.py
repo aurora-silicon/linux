@@ -124,13 +124,8 @@ def build_and_run_rust_tests(mutation: str | None = None):
         )
     elif mutation == 'skip_key_ppp_control_check':
         m5_render_template = m5_render_template.replace(
-            'msaa_control,\n            ppp_control,',
-            'msaa_control,\n            ppp_control: _,',
-            1,
-        )
-        m5_render_template = m5_render_template.replace(
-            'msaa_control,\n            ppp_control,',
-            'msaa_control,\n            ppp_control: 0,',
+            'stored.ppp_control == ppp_control',
+            'true',
             1,
         )
     elif mutation == 'skip_work_slot_reset':

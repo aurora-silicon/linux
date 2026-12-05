@@ -165,43 +165,42 @@ impl Packet {
     pub(crate) fn new(
         id: u64,
         context: Arc<Context>,
-        command: Validated,
+        command: &mut Option<Validated>,
         order: Order,
         completion: Arc<Completion>,
+        footprint: Option<Arc<super::hazard::Footprint>>,
         batch_renders: u16,
         inputs: KVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
     ) -> Result<Arc<Self>> {
-        let footprint = match &command {
-            Validated::Render { attachments, pass, .. } => {
-                context.vm().render_footprint(&attachments[1], pass.whole_attachments)?
-            }
-            Validated::Compute { .. } => None,
-        };
-        // Allocated first and written in place: built on the stack, the command (about 1.3 KB)
-        // was copied three more times.
+        if command.is_none() {
+            return Err(EINVAL);
+        }
+        // Allocated first and written in place from the queue's pending entry so the
+        // validated command is moved directly into the packet rather than copied through
+        // submit and enqueue frames.
         let packet = UniqueArc::new_uninit(GFP_KERNEL)?;
-        let Ok(packet) = packet.init_with(init!(Self {
-                id,
-                context,
-                command,
-                order,
-                completion,
-                footprint,
-                batch_renders,
-                inputs,
-                shared_inputs,
-                producers,
-                publication: AtomicU8::new(0),
-                cancelled: AtomicBool::new(false),
-                early: AtomicI32::new(0),
-                backlog: AtomicBool::new(false),
-                allowance_end: AtomicU64::new(0),
-                forfeited: AtomicBool::new(false),
-                first_excuse: AtomicU64::new(0),
-                ordinal: AtomicU64::new(0),
-            }));
+        let packet = packet.init_with(try_init!(Self {
+            id,
+            context,
+            command: command.take().ok_or(EINVAL)?,
+            order,
+            completion,
+            footprint,
+            batch_renders,
+            inputs,
+            shared_inputs,
+            producers,
+            publication: AtomicU8::new(0),
+            cancelled: AtomicBool::new(false),
+            early: AtomicI32::new(0),
+            backlog: AtomicBool::new(false),
+            allowance_end: AtomicU64::new(0),
+            forfeited: AtomicBool::new(false),
+            first_excuse: AtomicU64::new(0),
+            ordinal: AtomicU64::new(0),
+        }? Error))?;
         Ok(packet.into())
     }
 

@@ -282,3 +282,19 @@
 		enable-gpios = <&smc_gpio 0xe GPIO_ACTIVE_HIGH>;
 	};
 };
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};

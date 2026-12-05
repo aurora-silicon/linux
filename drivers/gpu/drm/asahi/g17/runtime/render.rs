@@ -1119,6 +1119,12 @@ impl crate::g17::queue::render::Host for Host<'_> {
     fn note_submission(&mut self) -> Result {
         self.firmware.note_submission()
     }
+    fn note_render_sustained(&mut self, slot: u8, sustained: bool) {
+        self.firmware
+            .queues
+            .admission
+            .set_render_sustained(slot, sustained);
+    }
     fn complete_render(
         &mut self,
         owners: Option<[crate::g17::qos::Owner; 2]>,

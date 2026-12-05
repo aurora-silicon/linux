@@ -854,7 +854,7 @@ impl Port {
         let publication = {
             let mut qos = self.qos.lock();
             let publication =
-                qos.publish(&view, owner, scheduler, policy, qos::clock, super::now_ns())?;
+                qos.publish(&view, owner, scheduler, policy, qos::clock, super::now_ns)?;
             self.oldest_in_flight_any
                 .store(qos.oldest_in_flight_any(), Ordering::Relaxed);
             publication
@@ -879,7 +879,7 @@ impl Port {
                 scheduler,
                 policy,
                 qos::clock,
-                super::now_ns(),
+                super::now_ns,
             )?;
             self.oldest_in_flight_any
                 .store(qos.oldest_in_flight_any(), Ordering::Relaxed);
@@ -912,7 +912,7 @@ impl Port {
         let view = self.qos_view()?;
         {
             let mut qos = self.qos.lock();
-            qos.complete(&view, owners, super::now_ns())?;
+            qos.complete(&view, owners, super::now_ns)?;
             self.oldest_in_flight_any
                 .store(qos.oldest_in_flight_any(), Ordering::Relaxed);
         }
