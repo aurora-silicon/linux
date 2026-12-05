@@ -98,6 +98,11 @@ static inline u64 apple_ave_dma_fault_count(const struct apple_ave_dma_faults *f
 	return faults ? faults->count : 0;
 }
 
+static inline u64 apple_ave_dma_fault_sync(struct apple_ave_dma_faults *faults)
+{
+	return apple_ave_dma_fault_count(faults);
+}
+
 #define atomic_inc(p) (++*(p))
 static unsigned long jiffies = 42;
 static inline void put_unaligned_le16(u16 v, void *p)

@@ -164,6 +164,23 @@ static void ave_dma_session_fault_propagation_test(struct kunit *test)
 	ave_sess_reply(ave0, &reply);
 	KUNIT_EXPECT_TRUE(test, sess0->slot[2].done);
 	KUNIT_EXPECT_FALSE(test, sess0->slot[2].dma_faulted);
+
+	/*
+	 * 4. Fault recorded after ave_sess_reply() and before ave_sess_output()
+	 * still fails delivery with -EIO instead of delivering a clean frame.
+	 */
+	sess0->slot[2].done = false;
+	sess0->slot[2].busy = true;
+	sess0->slot[2].dma_faults = apple_ave_dma_fault_count(ave0->dma_faults);
+	sess0->slot[2].dma_faulted = false;
+	sess0->busy = 1;
+	reply.subtype = ave0->layout->process_subtype + 2;
+	ave_sess_reply(ave0, &reply);
+	KUNIT_EXPECT_TRUE(test, sess0->slot[2].done);
+	KUNIT_EXPECT_FALSE(test, sess0->slot[2].dma_faulted);
+	apple_ave_dma_fault_record(dma0);
+	KUNIT_EXPECT_EQ(test, ave_sess_output(ctx0, 2, &dst->vbuf, &key), -EIO);
+	KUNIT_EXPECT_TRUE(test, sess0->slot[2].dma_faulted);
 }
 
 static void ave_dma_session_without_dma_node_test(struct kunit *test)

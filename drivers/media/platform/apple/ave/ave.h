@@ -542,6 +542,7 @@ struct ave_frame_result {
 struct ave_session {
 	struct ave_session *failed_next;
 	struct ave_params p;
+	bool mctf_companion_faulted; /* MCTF: companion slot 0 hit a DMA fault */
 	u8 hevc_extra_bits; /* PPS num_extra_slice_header_bits, for the B flag */
 	struct ave_buf hdr;
 	struct ave_buf client_mem;

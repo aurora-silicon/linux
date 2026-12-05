@@ -100,6 +100,19 @@ static void ave_dma_irq_counts_faults_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_ave_dma_irq(0, &dma), IRQ_HANDLED);
 	KUNIT_EXPECT_EQ(test, apple_ave_dma_fault_count(dma.faults), 2ULL);
 	KUNIT_EXPECT_EQ(test, regs[AVE_DMA_ERROR_STATUS / 4], 0x40U);
+
+	/*
+	 * apple_ave_dma_fault_sync() drains a pending hardware fault bit even
+	 * before the IRQ handler runs, so a mailbox reply cannot race ahead.
+	 */
+	INIT_LIST_HEAD(&dma.faults_node);
+	mutex_lock(&dma.faults->dmas_lock);
+	list_add_tail(&dma.faults_node, &dma.faults->dmas);
+	mutex_unlock(&dma.faults->dmas_lock);
+	regs[AVE_DMA_ERROR_STATUS / 4] = AVE_DMA_ERROR_PENDING | 0x8;
+	KUNIT_EXPECT_EQ(test, apple_ave_dma_fault_sync(dma.faults), 3ULL);
+	KUNIT_EXPECT_EQ(test, apple_ave_dma_fault_count(dma.faults), 3ULL);
+	apple_ave_dma_detach(&dma);
 }
 
 static struct kunit_case ave_dma_irq_test_cases[] = {

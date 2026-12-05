@@ -1062,7 +1062,7 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 	s = &sess->slot[slot];
 	sess->progress = jiffies;
 	s->status = reply->status;
-	if (apple_ave_dma_fault_count(ave->dma_faults) != s->dma_faults) {
+	if (apple_ave_dma_fault_sync(ave->dma_faults) != s->dma_faults) {
 		s->dma_faulted = true;
 		dev_dbg(ctx->ave->dev, "frame in slot %u: auxiliary DMA fault\n",
 			slot);
@@ -1486,7 +1486,9 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 				     ctx->dst_sequence, s->status);
 		return -EIO;
 	}
-	if (s->dma_faulted) {
+	if (s->dma_faulted ||
+	    apple_ave_dma_fault_sync(ctx->ave->dma_faults) != s->dma_faults) {
+		s->dma_faulted = true;
 		dev_warn_ratelimited(ctx->ave->dev,
 				     "frame %u: auxiliary DMA fault\n",
 				     ctx->dst_sequence);

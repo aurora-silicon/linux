@@ -17,6 +17,7 @@ struct apple_ave_dma_faults *
 apple_ave_dma_faults_get(struct device_node *sys_pd);
 void apple_ave_dma_faults_put(struct apple_ave_dma_faults *faults);
 u64 apple_ave_dma_fault_count(const struct apple_ave_dma_faults *faults);
+u64 apple_ave_dma_fault_sync(struct apple_ave_dma_faults *faults);
 #if IS_ENABLED(CONFIG_VIDEO_APPLE_AVE_CMD_KUNIT_TEST)
 void apple_ave_dma_fault_record(struct apple_ave_dma_faults *faults);
 #endif

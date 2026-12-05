@@ -30,11 +30,15 @@
 #define AVE_DMA_ERROR_INFO4		0x60
 #define AVE_DMA_ERROR_INFO5		0x64
 
+struct apple_ave_dma;
+
 struct apple_ave_dma_faults {
 	struct list_head node;
 	struct device_node *pd_node;
 	unsigned int refs;
 	atomic64_t count;
+	struct mutex dmas_lock;	/* serializes dmas list during fault sync/detach */
+	struct list_head dmas;
 };
 
 static DEFINE_MUTEX(apple_ave_dma_faults_lock);
@@ -65,6 +69,8 @@ apple_ave_dma_faults_get(struct device_node *sys_pd)
 	entry->pd_node = of_node_get(sys_pd);
 	entry->refs = 1;
 	atomic64_set(&entry->count, 0);
+	mutex_init(&entry->dmas_lock);
+	INIT_LIST_HEAD(&entry->dmas);
 	list_add_tail(&entry->node, &apple_ave_dma_faults_list);
 	mutex_unlock(&apple_ave_dma_faults_lock);
 	return entry;
@@ -85,6 +91,7 @@ void apple_ave_dma_faults_put(struct apple_ave_dma_faults *faults)
 	mutex_unlock(&apple_ave_dma_faults_lock);
 
 	if (free_entry) {
+		mutex_destroy(&faults->dmas_lock);
 		of_node_put(faults->pd_node);
 		kfree(faults);
 	}
@@ -116,6 +123,8 @@ EXPORT_SYMBOL_GPL(apple_ave_dma_fault_record);
 struct apple_ave_dma {
 	struct device *dev;
 	void __iomem *base;
+	int irq;
+	struct list_head faults_node;
 	struct apple_ave_dma_faults *faults;
 	struct notifier_block pd_nb;
 	/*
@@ -212,6 +221,33 @@ static irqreturn_t apple_ave_dma_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+u64 apple_ave_dma_fault_sync(struct apple_ave_dma_faults *faults)
+{
+	struct apple_ave_dma *dma;
+
+	if (IS_ERR_OR_NULL(faults))
+		return 0;
+
+	mutex_lock(&faults->dmas_lock);
+	list_for_each_entry(dma, &faults->dmas, faults_node) {
+		apple_ave_dma_irq(dma->irq, dma);
+		if (dma->irq > 0)
+			synchronize_irq(dma->irq);
+	}
+	mutex_unlock(&faults->dmas_lock);
+	return apple_ave_dma_fault_count(faults);
+}
+EXPORT_SYMBOL_GPL(apple_ave_dma_fault_sync);
+
+static void apple_ave_dma_detach(void *data)
+{
+	struct apple_ave_dma *dma = data;
+
+	mutex_lock(&dma->faults->dmas_lock);
+	list_del_init(&dma->faults_node);
+	mutex_unlock(&dma->faults->dmas_lock);
+}
+
 static int apple_ave_dma_probe(struct platform_device *pdev)
 {
 	struct apple_ave_dma *dma;
@@ -230,6 +266,8 @@ static int apple_ave_dma_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
+	dma->irq = irq;
+	INIT_LIST_HEAD(&dma->faults_node);
 
 	sys_pd = of_parse_phandle(pdev->dev.of_node, "power-domains", 0);
 	dma->faults = apple_ave_dma_faults_get(sys_pd);
@@ -277,7 +315,21 @@ static int apple_ave_dma_probe(struct platform_device *pdev)
 		return ret;
 
 	/* Released first, so the handler stops reading before free_irq() */
-	return devm_add_action_or_reset(&pdev->dev, apple_ave_dma_stop, dma);
+	ret = devm_add_action_or_reset(&pdev->dev, apple_ave_dma_stop, dma);
+	if (ret)
+		return ret;
+
+	if (dma->faults) {
+		mutex_lock(&dma->faults->dmas_lock);
+		list_add_tail(&dma->faults_node, &dma->faults->dmas);
+		mutex_unlock(&dma->faults->dmas_lock);
+		ret = devm_add_action_or_reset(&pdev->dev, apple_ave_dma_detach,
+					       dma);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static const struct of_device_id apple_ave_dma_of_match[] = {
