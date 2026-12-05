@@ -131,6 +131,7 @@
 &isp {
 	apple,platform-id = <18>;
 	apple,temporal-filter = <1>;
+	apple,camera-indicator = <&dcp>;
 };
 
 /* Touch ID */
@@ -470,6 +471,11 @@
 						   0x01 0x00 0x00 0x00>;
 	apple,panel-video-open-delay-us = <10000>;
 	apple,panel-hdcp-open-arg = <3>;
+	/*
+	 * DRM owns swap slots 0 and 1 here (no apple,iomfb-surfaces), so
+	 * the software camera indicator takes slot 3, as verified on J615.
+	 */
+	apple,camera-indicator-surface = <3>;
 };
 
 &sleep {

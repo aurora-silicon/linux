@@ -639,8 +639,17 @@
 	};
 };
 
+/*
+ * DRM owns swap slots 0 and 1 on the internal DCP (no apple,iomfb-surfaces),
+ * so the software camera indicator takes slot 3, as verified on J516s.
+ */
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
 &isp {
 	apple,platform-id = <9>;
+	apple,camera-indicator = <&dcp>;
 };
 
 #include "isp-imx558-cfg0.dtsi"
