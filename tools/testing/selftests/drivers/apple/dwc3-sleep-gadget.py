@@ -255,6 +255,8 @@ static int dwc3_apple_recover(struct dwc3_apple *a) { (void)a; assert(0); return
 static void dwc3_apple_tunnel_done(struct dwc3_apple *a) { (void)a; assert(0); }
 static int dwc3_apple_sleep_kept(struct dwc3_apple *a, bool *k)
 { (void)a; *k = true; return 0; }
+static bool s2idle_stop;
+static bool dwc3_apple_host_has_devices(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
 static int apple_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
 static int apple_t6040_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
@@ -487,8 +489,8 @@ def main():
                                 "\tif (appledwc->dwc.gadget_driver) {"),
         "ignore-suspend-err": ("\tif (ret)\n\t\treturn ret;\n\tif (!off)",
                                "\t(void)ret;\n\tif (!off)"),
-        "skip-post-freezer-off": ("\tif (!appledwc->sleep_deep) {",
-                                  "\tif (0 && !appledwc->sleep_deep) {"),
+        "skip-post-freezer-off": ("\tif (!appledwc->sleep_deep) {\n\t\tstruct usb_gadget *gadget;",
+                                  "\tif (0 && !appledwc->sleep_deep) {\n\t\tstruct usb_gadget *gadget;"),
         "err-recovery-ignores-suspended": ("\tif (dwc->softconnect && !dwc->gadget_suspended) {",
                                            "\tif (dwc->softconnect) {"),
         "pullup-returns-rpm-status": ("\telse if (!dwc->gadget_suspended)\n\t\tret = dwc3_gadget_soft_connect(dwc);\n\telse\n\t\tret = 0;",

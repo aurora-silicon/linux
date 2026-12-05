@@ -209,6 +209,9 @@ ASAHI_TESTS = {
                                    'no-forget-owner-release'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-range-tests.py': [([], PASS)],
+    'asahi-residency-accounting-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-before-floor', 'drop-overhead-subtract',
+                                   'allow-underflow'), out()),
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
     # every-dart mutation waits it out on every locked DART, not just the display's.
     'apple-dart-tlb-stall-tests.py': [(['--dtc', '{dtc}'], PASS),
@@ -650,6 +653,12 @@ ASAHI_TESTS = {
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
+    'g17-render-submit-fastpath-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-occupied-set', 'drop-occupied-clear',
+                                   'try-acquire-skips-quarantine',
+                                   'dep-status-uses-fence-clone',
+                                   'status-ignores-terminal',
+                                   'programs-always-heap'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',

@@ -88,7 +88,7 @@ struct dwc3 {
 	int num_usb2_ports, num_usb3_ports, usb2_phy, usb3_phy;
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
-	bool dis_u3_susphy_quirk;
+	bool dis_u3_susphy_quirk, gadget_suspended;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };

@@ -753,11 +753,13 @@ EXPORT_SYMBOL_IF_KUNIT(cd321x_mux_gave_up);
  * converter can keep DATA_STATUS at HPD high while the display behind it is
  * unplugged, and report that only in its DP status. Once the controller has
  * signalled a DP status for this connection, that status must show HPD too.
+ * A port whose DT gives apple,no-dp-sid-update (the J700's) goes by
+ * DATA_STATUS alone.
  */
 static bool cd321x_uses_dp_sid(const struct tps6598x *tps)
 {
 	return device_is_compatible(tps->dev, "apple,sn201202x") &&
-	       !of_machine_is_compatible("apple,t8140");
+	       !device_property_read_bool(tps->dev, "apple,no-dp-sid-update");
 }
 
 static u64 cd321x_irq_mask(const struct tps6598x *tps)

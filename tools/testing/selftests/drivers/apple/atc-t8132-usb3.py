@@ -1062,7 +1062,7 @@ struct phy { unsigned type; };
 struct dwc3 {
     struct device *dev;unsigned num_usb3_ports,num_usb2_ports;
     struct phy *usb3_generic_phy[1],*usb2_generic_phy[1];void *usb3_phy,*usb2_phy;
-    const void *glue_ops;bool dis_u3_susphy_quirk;
+    const void *glue_ops;bool dis_u3_susphy_quirk,gadget_suspended;
 };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple {
     struct dwc3 dwc; struct device *dev; const struct dwc3_apple_hw *hw;

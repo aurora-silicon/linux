@@ -40,6 +40,11 @@
 #include "glue.h"
 #include "io.h"
 
+static bool s2idle_stop = true;
+module_param(s2idle_stop, bool, 0644);
+MODULE_PARM_DESC(s2idle_stop,
+		 "Stop idle USB controllers with no attached devices during suspend-to-idle so ATC power domains can power off (default: Y)");
+
 /*
  * This platform requires a very specific sequence of operations to bring up dwc3 and its USB3 PHY:
  *
@@ -1475,6 +1480,51 @@ static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *appledwc)
 }
 
 /*
+ * Whether any downstream USB device is attached below this controller's root hubs,
+ * or the xHCI state cannot be inspected safely.
+ */
+static bool dwc3_apple_host_has_devices(struct dwc3_apple *appledwc)
+{
+	struct platform_device *xhci = appledwc->dwc.xhci;
+	struct usb_hcd *hcd;
+	bool attached = true;
+
+	lockdep_assert_held(&appledwc->lock);
+	if (!xhci)
+		return true;
+
+	device_lock(&xhci->dev);
+	hcd = xhci->dev.driver ? platform_get_drvdata(xhci) : NULL;
+	if (hcd && hcd->self.root_hub) {
+		struct usb_hcd *hcds[] = { hcd, hcd->shared_hcd };
+
+		attached = false;
+		for (unsigned int i = 0; i < ARRAY_SIZE(hcds) && !attached; i++) {
+			struct usb_device *root;
+			struct usb_device *child;
+			int port1;
+
+			if (!hcds[i])
+				continue;
+			root = hcds[i]->self.root_hub;
+			if (!root) {
+				attached = true;
+				break;
+			}
+			usb_lock_device(root);
+			usb_hub_for_each_child(root, port1, child) {
+				attached = true;
+				break;
+			}
+			usb_unlock_device(root);
+		}
+	}
+	device_unlock(&xhci->dev);
+
+	return attached;
+}
+
+/*
  * TEST (J714s, T6050 Type-C): the device on the USB2 root port, referenced for the caller,
  * whether one is on the SuperSpeed root port, and with @portsc the xHCI's first PORTSC words,
  * @nports of them, at most two. Takes the xHCI device's lock and the root hubs'.
@@ -2114,7 +2164,7 @@ static struct usb_gadget *dwc3_apple_sleep_gadget_back(struct dwc3_apple *appled
 
 static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 {
-	bool in_place = false, restart = false, s2idle;
+	bool in_place = false, restart = false;
 	int ret;
 
 	/* A restart left to the work after the last router sleep ends first. */
@@ -2131,23 +2181,29 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 		ret = dwc3_apple_sleep_start(appledwc);
 		if (ret)
 			return ret;
-		/*
-		 * Suspend-to-idle keeps the controller started; taking a connected gadget off
-		 * the bus happens post-freezer in dwc3_apple_pm_prepare() so userspace cannot
-		 * soft-connect or bind a gadget back onto the bus before suspend.
-		 */
-		s2idle = !appledwc->sleep_deep;
-		if (!s2idle) {
-			in_place = appledwc->fixed_hub && appledwc->state == DWC3_APPLE_HOST;
-			/* A J714s host on a USB4 router's USB3 tunnel stays up for its sleep. */
-			if (!in_place && appledwc->state == DWC3_APPLE_HOST &&
-			    dwc3_apple_tunnel_keep(appledwc))
+		if (!appledwc->sleep_deep) {
+			/*
+			 * Suspend-to-idle keeps a gadget controller started; taking a
+			 * connected gadget off the bus happens post-freezer in
+			 * dwc3_apple_pm_prepare() so userspace cannot soft-connect or
+			 * bind a gadget back onto the bus before suspend.
+			 */
+			if (!READ_ONCE(s2idle_stop) || appledwc->fixed_hub ||
+			    (appledwc->state != DWC3_APPLE_HOST &&
+			     appledwc->state != DWC3_APPLE_NO_CABLE) ||
+			    (appledwc->state == DWC3_APPLE_HOST &&
+			     dwc3_apple_host_has_devices(appledwc)))
 				return 0;
-			restart = !in_place && appledwc->state == DWC3_APPLE_HOST;
+			ret = dwc3_apple_sleep_stop(appledwc);
+			dwc3_apple_sleep_take_role(appledwc);
+			return ret;
 		}
+		in_place = appledwc->fixed_hub && appledwc->state == DWC3_APPLE_HOST;
+		/* A J714s host on a USB4 router's USB3 tunnel stays up for its router's sleep. */
+		if (!in_place && appledwc->state == DWC3_APPLE_HOST && dwc3_apple_tunnel_keep(appledwc))
+			return 0;
+		restart = !in_place && appledwc->state == DWC3_APPLE_HOST;
 	}
-	if (s2idle)
-		return 0;
 	/* This only records a PHY sleep token; its hardware work runs at noirq. */
 	in_place = in_place && !apple_atcphy_sleep_prepare(appledwc->usb2_phy);
 	/* A T6040 Type-C PHY keeps the host if nothing but USB runs on its lanes. */
