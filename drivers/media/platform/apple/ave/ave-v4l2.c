@@ -409,6 +409,9 @@ static int ave_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 		*t = (struct v4l2_fract){ 1, 1 };
 	ctx->timeperframe = *t;
 	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	if (ctx->ave->layout && ctx->ave->layout->rate_control)
+		WRITE_ONCE(ctx->fps_now,
+			   ave_fps_pack(t->denominator, t->numerator));
 	return 0;
 }
 
@@ -579,11 +582,17 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	v4l2_ctrl_handler_init(hdl, 19);
 
 	/*
-	 * The 6070 firmware path (M1 Pro/Max, M2) is qualified for constant
-	 * quality only: offer just that mode, so a client that keeps the
-	 * defaults (GStreamer, FFmpeg) gets a session instead of a refusal.
+	 * A 6070 layout without rate_control runs constant quality only;
+	 * with rate_control it also offers CBR and VBR (default stays CQ).
 	 */
-	if (ctx->ave->layout && ctx->ave->layout->kind == AVE_LAYOUT_6070)
+	if (ctx->ave->layout && ctx->ave->layout->rate_control)
+		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+				       ~(BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
+					 BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
+					 BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)),
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ);
+	else if (ctx->ave->layout && ctx->ave->layout->kind == AVE_LAYOUT_6070)
 		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
 				       ~BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CQ),
