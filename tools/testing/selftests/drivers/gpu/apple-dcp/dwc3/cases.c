@@ -111,6 +111,7 @@ static void initial(struct fixture *f, unsigned int gen, bool fixed, bool pm)
 				 .pm_enabled = pm,
 				 .pm_refs = pm ? 1 : 0 };
 	f->apple = (struct dwc3_apple){
+		.hw = &dwc3_apple_fixture_hw,
 		.state = DWC3_APPLE_HOST,
 		.reset = &f->atc.rcdev,
 		.usb2_phy = &f->p2,
@@ -137,8 +138,11 @@ static void initial(struct fixture *f, unsigned int gen, bool fixed, bool pm)
 	generic_warnings = 0;
 	host_exits = clocks_disabled = callback_calls = gadget_exits =
 		event_cleanups = 0;
-	legacy_suspends = core_mode_exits = free_buffers = starts = deasserts =
-		setup_cio = root_refs = 0;
+	core_mode_exits = 0;
+	free_buffers = 0;
+	starts = 0;
+	deasserts = 0;
+	root_refs = 0;
 	host_init_error = gadget_init_error = core_init_error = reset_error =
 		other_off_error = 0;
 	init_cleanup_fault = false;
@@ -473,6 +477,42 @@ static void legacy_restore(void)
 	}
 	puts("PASS: M1/M2/J700 aborted shutdown blocks PIPE and restores saved lane mode");
 }
+
+/* A cancelled sleep restarts USB beside a DP link that never powered down. */
+static void retained_dp_restart(void)
+{
+	struct fixture f;
+	u32 power;
+	unsigned int before;
+
+	initial(&f, 1, false, false);
+	f.atc.mode = APPLE_ATCPHY_MODE_USB3_DP;
+	f.atc.typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+	f.atc.dp_t8122.aux = true;
+	f.atc.dp_t8122.pll = true;
+	usb2_regs[USB2PHY_USBCTL / 4] = USB2PHY_USBCTL_RUN;
+	usb2_regs[USB2PHY_SIG / 4] = USB2PHY_SIG_HOST;
+	power = core_regs[ATCPHY_POWER_CTRL / 4];
+	before = usb2_starts;
+
+	assert(exit_apple(&f) == 0);
+	assert(f.atc.mode == APPLE_ATCPHY_MODE_USB3_DP);
+	assert(!(usb2_regs[USB2PHY_USBCTL / 4] & USB2PHY_USBCTL_RUN));
+	assert(core_regs[ATCPHY_POWER_CTRL / 4] == power);
+	assert(role(&f, USB_ROLE_HOST) == 0);
+	assert(usb2_regs[USB2PHY_USBCTL / 4] == USB2PHY_USBCTL_RUN);
+	assert(usb2_starts == before + 1);
+	assert(usb2_regs[USB2PHY_SIG / 4] == USB2PHY_SIG_HOST);
+	assert(f.atc.mode == APPLE_ATCPHY_MODE_USB3_DP);
+	assert(f.atc.dp_t8122.aux && f.atc.dp_t8122.pll);
+	assert(core_regs[ATCPHY_POWER_CTRL / 4] == power);
+	assert(atcphy_usb2_init(&f.p2) == 0 && usb2_starts == before + 1);
+	assert(exit_apple(&f) == 0);
+	assert(!f.p2.init_count && !f.p2.power_count);
+	assert(!f.p3.init_count && !f.p3.power_count);
+	puts("PASS: USB2 returns beside retained DisplayPort without a mux event");
+}
+
 static void removal_and_generic(void)
 {
 	struct fixture f;
@@ -532,6 +572,7 @@ int main(int argc, char **argv)
 	partial_release();
 	init_failures();
 	legacy_restore();
+	retained_dp_restart();
 	removal_and_generic();
 	tunnel_role();
 	puts("PASS: Apple teardown actual-function qualification");

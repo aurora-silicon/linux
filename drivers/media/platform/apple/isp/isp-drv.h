@@ -101,13 +101,16 @@ struct isp_surf {
 
 struct isp_message {
 	u64 arg0;
-	u64 arg1;
-	u64 arg2;
-	u64 arg3;
-	u64 arg4;
-	u64 arg5;
-	u64 arg6;
-	u64 arg7;
+	/* Written before arg0, which marks the message valid. */
+	struct_group(payload,
+		u64 arg1;
+		u64 arg2;
+		u64 arg3;
+		u64 arg4;
+		u64 arg5;
+		u64 arg6;
+		u64 arg7;
+	);
 } __packed;
 static_assert(sizeof(struct isp_message) == ISP_IPC_MESSAGE_SIZE);
 
@@ -223,6 +226,12 @@ struct apple_isp_hw {
 	unsigned int num_dapf;
 	u32 dapf_sidmask;
 
+	/*
+	 * The boot loader gives the address filter windows from the ADT, in
+	 * apple,dapf-ranges, instead of dapf; fw_mmio is then made from them.
+	 */
+	bool dapf_from_dt;
+
 	/* ISP_GPIO_6 boot mode */
 	u32 boot_mode;
 
@@ -252,6 +261,12 @@ struct apple_isp_hw {
 
 	/* Resident firmware that starts again after a stop, from its own memory */
 	bool fw_restart;
+
+	/*
+	 * Derive fw_mmio from the first IOMMU DART's apple,dapf-ranges (and
+	 * optional apple,dapf-ctrl), excluding broad non-MMIO filter entries.
+	 */
+	bool fw_mmio_from_dart_dapf;
 
 	/*
 	 * Start the firmware, and detect the camera, at the first stream
@@ -328,6 +343,7 @@ enum isp_sensor_id {
 	ISP_IMX853_7622_01,
 	ISP_IMX913_7523_01,
 	ISP_IMX958_2224_01,
+	ISP_IMX958_2226_01,
 	ISP_VD56G0_6221_01,
 	ISP_VD56G0_6222_01,
 };
@@ -351,14 +367,38 @@ struct isp_format {
 	size_t total_size;
 };
 
+#define ISP_LSC_LEGACY_MAX_GRID_X	23
+#define ISP_LSC_LEGACY_MAX_GRID_Y	17
+#define ISP_LSC_LEGACY_MAX_DATA_SIZE	1564
+#define ISP_LSC_MAX_GRID_X		27
+#define ISP_LSC_MAX_GRID_Y		38
+#define ISP_LSC_MAX_DATA_SIZE		0x2010
+
+struct isp_permodule_lsc {
+	bool valid;
+	u8 num_x;
+	u8 num_y;
+	u8 bit_depth;
+	u16 data_size;
+	u32 x_coords[ISP_LSC_MAX_GRID_X];
+	u32 y_coords[ISP_LSC_MAX_GRID_Y];
+	u8 *data;
+};
+
 struct apple_isp {
 	struct device *dev;
 	const struct apple_isp_hw *hw;
+	/*
+	 * The DCP presenting the software camera indicator (apple,camera-indicator):
+	 * its node from probe, its device once found when a stream starts.
+	 */
+	struct device_node *dcp_np;
+	struct device *dcp;
 	enum isp_firmware_version fw_compat;
-	bool preview_26;
 	u32 platform_id;
 	u32 temporal_filter;
 	u32 cam_connections_scheme;
+	bool center_stage;
 	struct isp_preset *presets;
 	int num_presets;
 	/* Read-only sensor configuration replies, cached before video registration. */
@@ -367,6 +407,7 @@ struct apple_isp {
 
 	int num_channels;
 	struct isp_format fmts[ISP_MAX_CHANNELS];
+	struct isp_permodule_lsc lsc;
 	unsigned int current_ch;
 
 	struct video_device vdev;
@@ -503,6 +544,8 @@ struct apple_isp {
 	 * resident firmware cannot be started again before the next boot.
 	 */
 	bool ipc_failed;
+	/* The coprocessor control word holds the start word this driver wrote */
+	bool coproc_left;
 };
 
 struct isp_chan_ops {
@@ -577,6 +620,11 @@ static inline unsigned int isp_num_rendered(struct apple_isp *isp)
 static inline unsigned int isp_num_meta(struct apple_isp *isp)
 {
 	return isp_is_p010(isp) ? 8 : ISP_MAX_BUFFERS;
+}
+
+static inline bool apple_isp_camera_indicator(const struct apple_isp *isp)
+{
+	return !!isp->dcp;
 }
 
 #endif /* __ISP_DRV_H__ */
