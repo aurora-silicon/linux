@@ -5342,6 +5342,10 @@ static int atcphy_usb2_init(struct phy *phy)
 				atcphy_usb2_device_mode(atcphy->typec_mode) :
 				atcphy->typec_mode;
 
+			ret = atcphy_mux_check(atcphy, mode);
+			if (ret)
+				return ret;
+
 			return atcphy_configure(atcphy, mode);
 		}
 		/*
@@ -5364,8 +5368,13 @@ static int atcphy_usb2_init(struct phy *phy)
 	 * the Type-C mux last asked for, USB2 until a cable event says otherwise.
 	 */
 	set32(atcphy->regs.usb2phy + USB2PHY_SIG, atcphy_usb2_sig_host(atcphy));
-	if (atcphy->mode == APPLE_ATCPHY_MODE_OFF || atcphy->mode_dirty)
+	if (atcphy->mode == APPLE_ATCPHY_MODE_OFF || atcphy->mode_dirty) {
+		ret = atcphy_mux_check(atcphy, atcphy->typec_mode);
+		if (ret)
+			return ret;
+
 		return atcphy_configure(atcphy, atcphy->typec_mode);
+	}
 
 	atcphy_usb2_power_on(atcphy);
 
