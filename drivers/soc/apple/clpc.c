@@ -85,6 +85,8 @@ enum apple_clpc_rail {
  */
 #define APPLE_CLPC_GPU_CAP_STEPS	8
 #define APPLE_CLPC_GPU_CAP_MIN_DIV	4
+#define APPLE_CLPC_GPU_CAP_MAX_LEVEL \
+	(APPLE_CLPC_GPU_CAP_STEPS - APPLE_CLPC_GPU_CAP_STEPS / APPLE_CLPC_GPU_CAP_MIN_DIV)
 
 /* Why the last vote was cast, for debugfs */
 #define APPLE_CLPC_REASON_CPU		BIT(0)
@@ -215,6 +217,12 @@ struct apple_clpc_gpu {
 	unsigned int cap_mw;
 	/* Live GPU power draw in mW reported by the GPU driver (READ_ONCE) */
 	unsigned int power_mw;
+	/*
+	 * Reduction steps taken below the target (0 when uncapped or at the
+	 * target, up to APPLE_CLPC_GPU_CAP_MAX_LEVEL at the minimum cap), for
+	 * GPU drivers that cap by discrete P-state ceiling (READ_ONCE).
+	 */
+	unsigned int cap_level;
 };
 
 /* One ANE publisher, with storage surviving provider removal. */
@@ -355,6 +363,7 @@ struct apple_clpc {
 
 /* Protect publication/removal of provider drvdata, never a submission path. */
 static DEFINE_MUTEX(apple_clpc_clients_lock);
+static bool apple_clpc_driver_probed;
 
 static void apple_clpc_gpu_free(struct kref *ref)
 {
@@ -453,6 +462,27 @@ unsigned int apple_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu)
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap);
 
+/**
+ * apple_clpc_gpu_power_cap_level() - Low-power GPU cap reduction level
+ * @gpu: the GPU input, from apple_clpc_gpu_get()
+ * @max_level: receives the maximum reduction level when non-NULL
+ *
+ * For GPU drivers that regulate performance by discrete state ceilings rather
+ * than a firmware milliwatt budget: returns 0 when the GPU is not reduced
+ * (outside the low-power profile or at the initial target), rising up to
+ * *@max_level as the low-power loop steps the GPU cap down to its minimum.
+ *
+ * Return: the current reduction level (0..*@max_level).
+ */
+unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
+					    unsigned int *max_level)
+{
+	if (max_level)
+		*max_level = APPLE_CLPC_GPU_CAP_MAX_LEVEL;
+	return gpu ? READ_ONCE(gpu->cap_level) : 0;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap_level);
+
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	if (gpu) {
@@ -471,6 +501,7 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	struct apple_clpc *clpc;
 	struct device_link *link;
 	bool fallback = false;
+	bool standalone;
 	int ret = -EPROBE_DEFER;
 
 	*out = NULL;
@@ -488,13 +519,15 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 	if (!np)
 		return of_find_property(dev->of_node, "apple,clpc", NULL) ? -EINVAL : 0;
+	standalone = of_device_is_compatible(np, "apple,clpc");
 	if (!of_device_is_compatible(np, "apple,t6041-max-clpc") &&
 	    !of_device_is_compatible(np, "apple,t6041-clpc") &&
 	    !of_device_is_compatible(np, "apple,t6050-clpc") &&
 	    !of_device_is_compatible(np, "apple,t8132-clpc") &&
 	    !of_device_is_compatible(np, "apple,t8140-clpc") &&
 	    !of_device_is_compatible(np, "apple,t8142-clpc") &&
-	    !of_device_is_compatible(np, "apple,t8152-clpc")) {
+	    !of_device_is_compatible(np, "apple,t8152-clpc") &&
+	    !standalone) {
 		of_node_put(np);
 		return -EINVAL;
 	}
@@ -503,13 +536,54 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 		of_node_put(np);
 		return 0;
 	}
+	/*
+	 * A standalone CLPC node ("apple,clpc") only provides an optional
+	 * low-power GPU cap when apple,low-power-gpu-cap and a low-power
+	 * platform profile (populated via apple,low-power-frequency-max-mhz)
+	 * are available and the provider binds. Never turn an unavailable
+	 * standalone profile into a GPU probe dependency.
+	 */
+	if (standalone) {
+		u32 mhz = 0;
+
+		if (!IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE) ||
+		    !of_property_read_bool(np, "apple,low-power-gpu-cap") ||
+		    of_property_read_u32(np, "apple,low-power-frequency-max-mhz", &mhz) ||
+		    !mhz) {
+			of_node_put(np);
+			return 0;
+		}
+	}
 	provider = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!provider)
-		return ret;
+		return standalone ? 0 : ret;
 	if (fallback && !device_is_bound(&provider->dev)) {
 		put_device(&provider->dev);
 		return 0;
+	}
+	if (standalone) {
+		bool available;
+
+		if (!device_is_bound(&provider->dev)) {
+			put_device(&provider->dev);
+			return READ_ONCE(apple_clpc_driver_probed) ? 0 : -EPROBE_DEFER;
+		}
+		/*
+		 * Verify a bound standalone provider carries a usable GPU
+		 * handle before creating a managed device link; the driver
+		 * core owns teardown of DL_FLAG_AUTOREMOVE_CONSUMER links.
+		 */
+		mutex_lock(&apple_clpc_clients_lock);
+		clpc = dev_get_drvdata(&provider->dev);
+		available = clpc && clpc->gpu &&
+			    refcount_read(&clpc->gpu->ref.refcount) == 1;
+		mutex_unlock(&apple_clpc_clients_lock);
+		if (!available) {
+			put_device(&provider->dev);
+			return 0;
+		}
+		ret = 0;
 	}
 	link = device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
 	if (!link) {
@@ -518,10 +592,14 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 	mutex_lock(&apple_clpc_clients_lock);
 	clpc = dev_get_drvdata(&provider->dev);
-	if (clpc && clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
-		kref_get(&clpc->gpu->ref);
-		*out = clpc->gpu;
-		ret = 0;
+	if (clpc) {
+		if (clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
+			kref_get(&clpc->gpu->ref);
+			*out = clpc->gpu;
+			ret = 0;
+		} else if (!clpc->gpu) {
+			ret = 0;
+		}
 	}
 	mutex_unlock(&apple_clpc_clients_lock);
 	put_device(&provider->dev);
@@ -1457,6 +1535,21 @@ static unsigned int apple_clpc_gpu_cap_delta(const struct apple_clpc *clpc)
 	return max(clpc->low_power_mw / APPLE_CLPC_GPU_CAP_STEPS, 1U);
 }
 
+static unsigned int apple_clpc_gpu_cap_level_of(const struct apple_clpc *clpc,
+						unsigned int cap)
+{
+	unsigned int target = clpc->low_power_mw;
+	unsigned int min_cap, span;
+
+	if (!cap || !target || cap >= target)
+		return 0;
+	min_cap = max(target / APPLE_CLPC_GPU_CAP_MIN_DIV, 1U);
+	if (cap <= min_cap)
+		return APPLE_CLPC_GPU_CAP_MAX_LEVEL;
+	span = target - min_cap;
+	return DIV_ROUND_CLOSEST((target - cap) * APPLE_CLPC_GPU_CAP_MAX_LEVEL, span);
+}
+
 /*
  * The GPU's share of a new reading's @step (see apple_clpc_gpu_power_cap()):
  * without apple,low-power-gpu-cap or outside the power-limited low-power
@@ -1472,6 +1565,7 @@ static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 		return step;
 	if (!clpc->gpu_power_cap || !apple_clpc_power_limited(clpc)) {
 		WRITE_ONCE(gpu->cap_mw, 0);
+		WRITE_ONCE(gpu->cap_level, 0);
 		return step;
 	}
 	cap = READ_ONCE(gpu->cap_mw) ?: clpc->low_power_mw;
@@ -1482,6 +1576,7 @@ static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 		step = 0;
 	}
 	WRITE_ONCE(gpu->cap_mw, cap);
+	WRITE_ONCE(gpu->cap_level, apple_clpc_gpu_cap_level_of(clpc, cap));
 	return step;
 }
 
@@ -1489,14 +1584,16 @@ static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 static void apple_clpc_gpu_cap_up(struct apple_clpc *clpc)
 {
 	struct apple_clpc_gpu *gpu = clpc->gpu;
-	unsigned int cap;
+	unsigned int cap, next;
 
 	if (!gpu)
 		return;
 	cap = READ_ONCE(gpu->cap_mw);
-	if (cap && cap < clpc->low_power_mw)
-		WRITE_ONCE(gpu->cap_mw, min(cap + apple_clpc_gpu_cap_delta(clpc),
-					    clpc->low_power_mw));
+	if (cap && cap < clpc->low_power_mw) {
+		next = min(cap + apple_clpc_gpu_cap_delta(clpc), clpc->low_power_mw);
+		WRITE_ONCE(gpu->cap_mw, next);
+		WRITE_ONCE(gpu->cap_level, apple_clpc_gpu_cap_level_of(clpc, next));
+	}
 }
 
 /*
@@ -2059,8 +2156,10 @@ static void apple_clpc_stop(void *data)
 	 * The GPU's reference outlives this device: with the loop halted nothing
 	 * steps the cap again, so drop it rather than leave the last one held.
 	 */
-	if (clpc->gpu)
+	if (clpc->gpu) {
 		WRITE_ONCE(clpc->gpu->cap_mw, 0);
+		WRITE_ONCE(clpc->gpu->cap_level, 0);
+	}
 	/* The SMC keeps this mode after the driver's profile state is gone. */
 	mutex_lock(&clpc->sample_lock);
 	if ((clpc->high_power && clpc->high_power_sent) ||
@@ -2556,23 +2655,24 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV,
 				     "parent is not a PMC and no platform profile is available\n");
 
+	/*
+	 * Allocate the GPU handle for PMC-backed GPU demand or a standalone
+	 * low-power GPU cap (apple,low-power-gpu-cap).
+	 */
+	if ((clpc->has_pmc && (clpc->hw->gpu_input || clpc->hw->gpu_dense)) ||
+	    clpc->gpu_power_cap) {
+		clpc->gpu = kzalloc_obj(*clpc->gpu);
+		if (!clpc->gpu)
+			return -ENOMEM;
+		kref_init(&clpc->gpu->ref);
+		spin_lock_init(&clpc->gpu->lock);
+		ret = devm_add_action_or_reset(dev, apple_clpc_gpu_owner_put, clpc->gpu);
+		if (ret)
+			return ret;
+	}
+
 	if (clpc->has_pmc) {
 		apple_clpc_cpu_top_init(clpc);
-		/* T6040 firmware keeps GFX powered for its whole lifetime. A separate
-		 * host publication/idle input, not that supplier state, drives demand;
-		 * the T8132 and M5 (T8142) GPU drivers report through the same input.
-		 * On T8140 the same input counts submissions for dense light work.
-		 */
-		if (clpc->hw->gpu_input || clpc->hw->gpu_dense) {
-			clpc->gpu = kzalloc_obj(*clpc->gpu);
-			if (!clpc->gpu)
-				return -ENOMEM;
-			kref_init(&clpc->gpu->ref);
-			spin_lock_init(&clpc->gpu->lock);
-			ret = devm_add_action_or_reset(dev, apple_clpc_gpu_owner_put, clpc->gpu);
-			if (ret)
-				return ret;
-		}
 		if (clpc->hw->ane[APPLE_CLPC_DCS] || clpc->hw->ane[APPLE_CLPC_SOC]) {
 			clpc->ane = kzalloc_obj(*clpc->ane);
 			if (!clpc->ane)
@@ -2692,7 +2792,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	 * Dense counting needs no extra sample, and one taken as each frame of a
 	 * frame-paced client starts finds its CPUs busy and votes their fabric.
 	 */
-	if (clpc->gpu && !clpc->hw->gpu_demand)
+	if (clpc->has_pmc && clpc->gpu && !clpc->hw->gpu_demand)
 		clpc->gpu->wake = &clpc->work;
 
 	if (clpc->ane)
@@ -2791,8 +2891,10 @@ static int apple_clpc_resume(struct device *dev)
 	clpc->energy_valid = false;
 	for (i = 0; i < clpc->nr_clusters; i++)
 		clpc->clusters[i].max_khz = 0;
-	if (clpc->gpu && READ_ONCE(clpc->gpu->cap_mw))
+	if (clpc->gpu && READ_ONCE(clpc->gpu->cap_mw)) {
 		WRITE_ONCE(clpc->gpu->cap_mw, clpc->low_power_mw);
+		WRITE_ONCE(clpc->gpu->cap_level, 0);
+	}
 	clpc->power_next = jiffies;
 	WRITE_ONCE(clpc->stopped, false);
 	apple_clpc_queue(clpc, true);
@@ -3589,7 +3691,7 @@ static void apple_clpc_gpu_cap_test(struct kunit *test)
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
 	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
 	struct device_node smc_np = {};
-	unsigned int i;
+	unsigned int i, max_level = 0;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
@@ -3601,44 +3703,55 @@ static void apple_clpc_gpu_cap_test(struct kunit *test)
 	clpc->low_power = true;
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, &max_level), 0u);
+	KUNIT_EXPECT_EQ(test, max_level, (unsigned int)APPLE_CLPC_GPU_CAP_MAX_LEVEL);
 
 	clpc->smc_np = &smc_np;
 	/* Without apple,low-power-gpu-cap the steps stay the CPU's. */
 	gpu->active = true;
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, gpu->cap_level, 0u);
 	gpu->active = false;
 
 	clpc->gpu_power_cap = true;
 	/* An idle GPU keeps the cap at the target and leaves the step. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 5000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
 
 	gpu->active = true;
 	for (i = 1; i <= 6; i++) {
 		KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), 0);
 		KUNIT_EXPECT_EQ(test, gpu->cap_mw, 5000u - i * 625u);
+		KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), i);
 	}
 	/* At a quarter of the target the step goes to the CPU clusters. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 1250u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 6u);
 	/* A step up or no step leaves the cap to apple_clpc_gpu_cap_up(). */
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 1), 1);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 1250u);
+	KUNIT_EXPECT_EQ(test, gpu->cap_level, 6u);
 	for (i = 1; i <= 6; i++) {
 		apple_clpc_gpu_cap_up(clpc);
 		KUNIT_EXPECT_EQ(test, gpu->cap_mw, 1250u + i * 625u);
+		KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 6u - i);
 	}
 	apple_clpc_gpu_cap_up(clpc);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 5000u);
+	KUNIT_EXPECT_EQ(test, gpu->cap_level, 0u);
 
 	/* Leaving the low-power profile drops the cap. */
 	clpc->low_power = false;
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, gpu->cap_level, 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(NULL), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(NULL, NULL), 0u);
 	clpc->smc_np = NULL;
 }
 
@@ -4382,11 +4495,14 @@ static int __init apple_clpc_driver_init(void)
 				      "soc/apple/clpc:online",
 				      apple_clpc_cpu_online,
 				      apple_clpc_cpu_down);
-	if (ret < 0)
+	if (ret < 0) {
+		WRITE_ONCE(apple_clpc_driver_probed, true);
 		return ret;
+	}
 	apple_clpc_cpuhp_state = ret;
 
 	ret = platform_driver_register(&apple_clpc_driver);
+	WRITE_ONCE(apple_clpc_driver_probed, true);
 	if (ret) {
 		cpuhp_remove_multi_state(apple_clpc_cpuhp_state);
 		apple_clpc_cpuhp_state = 0;
@@ -4397,6 +4513,7 @@ module_init(apple_clpc_driver_init);
 
 static void __exit apple_clpc_driver_exit(void)
 {
+	WRITE_ONCE(apple_clpc_driver_probed, false);
 	platform_driver_unregister(&apple_clpc_driver);
 	if (apple_clpc_cpuhp_state > 0) {
 		cpuhp_remove_multi_state(apple_clpc_cpuhp_state);

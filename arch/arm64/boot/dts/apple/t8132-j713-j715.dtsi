@@ -365,19 +365,6 @@
 	status = "okay";
 };
 
-/*
- * The ProRes engine and its DART; t8132-j713-pmgr.dtsi enables the SCODEC
- * power domains. The driver binds whenever apple/prores-t8132-init.bin is
- * installed and leaves the engine off without it.
- */
-&dart_apr0 {
-	status = "okay";
-};
-
-&apr {
-	status = "okay";
-};
-
 /* The video encoder; t8132-j713-pmgr.dtsi enables its VENC states. */
 &dart_ave0 {
 	status = "okay";
