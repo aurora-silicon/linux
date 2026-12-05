@@ -902,11 +902,31 @@ isp_check_firmware_version(struct apple_isp *isp)
 static void apple_isp_resume_work(struct work_struct *work)
 {
 	struct apple_isp *isp = container_of(work, struct apple_isp, resume_work);
+	bool cycle;
+	int err;
 
 	mutex_lock(&isp->video_lock);
 	isp->fw_sleep_stopped = false;
+	cycle = isp->fw_restore_cycle;
+	isp->fw_restore_cycle = false;
 	mutex_unlock(&isp->video_lock);
 	apple_isp_video_resume(isp);
+	if (!cycle)
+		return;
+
+	/* See apple_isp_restore(). A stream restarted above has taken the ISP already. */
+	mutex_lock(&isp->video_lock);
+	if (isp->fw_state == ISP_FW_OFF) {
+		err = apple_isp_firmware_boot(isp);
+		if (!err)
+			apple_isp_firmware_halt(isp);
+		if (err)
+			dev_warn(isp->dev, "resume from disk: start and stop to power the ISP down failed (%d)\n",
+				 err);
+		else
+			dev_info(isp->dev, "resume from disk: firmware started and stopped, ISP powered down\n");
+	}
+	mutex_unlock(&isp->video_lock);
 }
 
 /*
@@ -1949,7 +1969,7 @@ static __maybe_unused int apple_isp_resume(struct device *dev)
 	 * sleep restarts from a freezable work item, once tasks thaw; without one
 	 * the firmware starts at the next stream.
 	 */
-	if (isp->fw_sleep_stopped) {
+	if (isp->fw_sleep_stopped || isp->fw_restore_cycle) {
 		queue_work(system_freezable_wq, &isp->resume_work);
 		return 0;
 	}
@@ -1988,6 +2008,22 @@ static __maybe_unused int apple_isp_restore(struct device *dev)
 		isp->fw_state = ISP_FW_DEAD;
 		mutex_unlock(&isp->video_lock);
 	}
+#ifdef CONFIG_HIBERNATION
+	/*
+	 * The boot that loaded the image leaves the ISP as its loader does, its
+	 * domains on with the firmware CPU running (isp_cpu, isp_cpu_core0, isp_fe,
+	 * isp_dprx), while genpd here has them off. A fresh boot powers them off when
+	 * this driver probes; this session probed long ago. A deep sleep with them on
+	 * did not complete on the J815. Booting the firmware and stopping it again,
+	 * as the first stream would, takes the ISP over and powers its domains down
+	 * in genpd's order.
+	 */
+	if (isp->hw->fw_restart && kept && pm_hibernate_restored_cold() == 1) {
+		mutex_lock(&isp->video_lock);
+		isp->fw_restore_cycle = isp->fw_state == ISP_FW_OFF;
+		mutex_unlock(&isp->video_lock);
+	}
+#endif
 	return apple_isp_resume(dev);
 }
 

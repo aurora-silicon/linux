@@ -479,6 +479,8 @@ struct apple_isp {
 
 	/* stopped for system sleep, to start again on resume */
 	bool fw_sleep_stopped;
+	/* after a cold resume from disk: boot and stop the firmware once, see apple_isp_restore() */
+	bool fw_restore_cycle;
 	/* restarts a stream that ran across that sleep, see apple_isp_resume() */
 	struct work_struct resume_work;
 
