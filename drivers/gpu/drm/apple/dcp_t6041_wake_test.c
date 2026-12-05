@@ -123,7 +123,7 @@ struct dcp_t6041_start_hw_stub_ctx {
 
 static struct dcp_t6041_start_hw_stub_ctx *dcp_t6041_start_hw_stub_cur;
 
-static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp)
+static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp, bool cold)
 {
 	struct dcp_t6041_start_hw_stub_ctx *ctx = dcp_t6041_start_hw_stub_cur;
 

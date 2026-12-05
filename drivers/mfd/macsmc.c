@@ -574,7 +574,8 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 	return true;
 }
 
-static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message)
+static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message,
+				 u64 received_ns)
 {
 	struct apple_smc *smc = cookie;
 
@@ -588,12 +589,13 @@ static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message)
 		return;
 	}
 
-	blocking_notifier_call_chain(&smc->event_handlers, FIELD_GET(SMC_DATA, message), NULL);
+	blocking_notifier_call_chain(&smc->event_handlers, FIELD_GET(SMC_DATA, message),
+				     &received_ns);
 }
 
 static const struct apple_rtkit_ops apple_smc_rtkit_ops = {
 	.crashed = apple_smc_rtkit_crashed,
-	.recv_message = apple_smc_rtkit_recv,
+	.recv_message_timed = apple_smc_rtkit_recv,
 	.recv_message_early = apple_smc_rtkit_recv_early,
 	.shmem_setup = apple_smc_rtkit_shmem_setup,
 };

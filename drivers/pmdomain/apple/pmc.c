@@ -2293,10 +2293,6 @@ static int apple_pmc_dvmr_resume_locked(struct apple_pmc *pmc)
 					   pmc->dvmr_active || pmc->dvmr_dirty);
 }
 
-/*
- * A system sleep that reached the hardware may have taken the enables and floors
- * with it. Put back what the driver's books say: these are no-ops if they stayed.
- */
 static int apple_pmc_restore_state(struct device *dev)
 {
 	struct apple_pmc *pmc = dev_get_drvdata(dev);

@@ -8187,6 +8187,58 @@ static void atcphy_put_device(void *dev)
 	put_device(dev);
 }
 
+static bool atcphy_pd_label_has_role(const char *label, const char *role)
+{
+	size_t rlen = strlen(role);
+	const char *p = label;
+
+	while ((p = strstr(p, role))) {
+		p += rlen;
+		if (!*p || strstarts(p, "_die"))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Find the parent power domain of @pd matching @role ("_common" or "_usb_aon").
+ * A power domain may list fabric parents alongside its ATC parent (for example
+ * atc0_common listing both afisocni2 and atc0_usb_aon), so index 0 is not
+ * guaranteed to be the ATC parent. A single unlabeled parent is accepted for
+ * older device trees; a labeled non-matching parent is never taken.
+ */
+static struct device_node *atcphy_find_parent_pd(const struct device_node *pd,
+						 const char *role)
+{
+	struct of_phandle_iterator it;
+	struct device_node *unlabeled = NULL;
+	unsigned int count = 0;
+	int err;
+
+	if (!pd)
+		return NULL;
+
+	of_for_each_phandle(&it, err, pd, "power-domains", "#power-domain-cells", -1) {
+		const char *label;
+
+		count++;
+		if (!of_property_read_string(it.node, "label", &label)) {
+			if (atcphy_pd_label_has_role(label, role)) {
+				of_node_put(unlabeled);
+				return it.node;
+			}
+			continue;
+		}
+		if (count == 1)
+			unlabeled = of_node_get(it.node);
+	}
+	if (err != -ENOENT || count != 1) {
+		of_node_put(unlabeled);
+		return NULL;
+	}
+	return unlabeled;
+}
+
 /*
  * The pieces of a sleep that keeps the controller's power, from the device tree: the
  * bridge bits (apple,axi2af-gate), the PHY's power domain and its parent, and the
@@ -8227,13 +8279,13 @@ static int atcphy_probe_sleep_power(struct apple_atcphy *atcphy)
 	ret = devm_add_action_or_reset(dev, atcphy_put_node, atcphy->pd_usb);
 	if (ret)
 		return ret;
-	atcphy->pd_common = of_parse_phandle(atcphy->pd_usb, "power-domains", 0);
+	atcphy->pd_common = atcphy_find_parent_pd(atcphy->pd_usb, "_common");
 	ret = devm_add_action_or_reset(dev, atcphy_put_node, atcphy->pd_common);
 	if (ret)
 		return ret;
 	if (!atcphy->pd_common)
 		return 0;
-	atcphy->pd_aon = of_parse_phandle(atcphy->pd_common, "power-domains", 0);
+	atcphy->pd_aon = atcphy_find_parent_pd(atcphy->pd_common, "_usb_aon");
 	ret = devm_add_action_or_reset(dev, atcphy_put_node, atcphy->pd_aon);
 	if (ret)
 		return ret;
