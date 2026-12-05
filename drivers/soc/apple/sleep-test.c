@@ -878,6 +878,9 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 	static const u32 core_ps[] = {
 		0x110, 0x120, 0x138, 0x538, 0x540, 0x548, 0xc00,
 	};
+	static const u32 t8132_active_ps[] = {
+		0x290, 0x2a0, 0x2e8, 0x380, 0x390,
+	};
 	static const u32 wake_aon[] = {
 		0x90, 0xb0, 0xc0,
 	};
@@ -915,6 +918,16 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 							    soc->s2idle_ps_off.count, off), 0);
 			KUNIT_EXPECT_GE(test, sleep_ps_find(soc->ps_macos_off.offset,
 							    soc->ps_macos_off.count, off), 0);
+		}
+		if (soc == &t8132_sleep_soc) {
+			for (i = 0; i < ARRAY_SIZE(t8132_active_ps); i++)
+				KUNIT_EXPECT_LT_MSG(test,
+						    sleep_ps_find(soc->s2idle_ps_extra.offset,
+								  soc->s2idle_ps_extra.count,
+								  t8132_active_ps[i]),
+						    0,
+						    "%s: active DT word %#x in s2idle_ps_extra",
+						    id->compatible, t8132_active_ps[i]);
 		}
 		for (i = 0; i < soc->s2idle_aon_off.count; i++) {
 			u32 off = soc->s2idle_aon_off.offset[i];
