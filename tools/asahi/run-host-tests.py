@@ -210,7 +210,9 @@ ASAHI_TESTS = {
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-pciec-iova32-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-offset', 'drop-doorbell-clamp',
-                                   'allow-empty-clamped', 'ignore-bad-offset'), out()),
+                                   'allow-empty-clamped', 'ignore-bad-offset',
+                                   'drop-legacy-t8112',
+                                   'always-32bit-absent'), out()),
     'apple-dart-range-tests.py': [([], PASS)],
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
     # every-dart mutation waits it out on every locked DART, not just the display's.

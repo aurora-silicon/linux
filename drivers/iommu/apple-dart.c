@@ -3717,13 +3717,18 @@ static bool apple_dart_pciec_iova32(const struct device_node *np)
 	u64 dma_offset = 0;
 	int ret;
 
-	if (of_property_read_u64_array(np, "apple,dma-range", dma_range, 2))
-		return false;
 	ret = of_property_read_u64(np, "apple,dma-offset", &dma_offset);
 	if (ret == -EINVAL)
 		dma_offset = 0;
 	else if (ret)
 		return false;
+
+	ret = of_property_read_u64_array(np, "apple,dma-range", dma_range, 2);
+	if (ret == -EINVAL)
+		return !dma_offset && of_machine_is_compatible("apple,t8112");
+	if (ret)
+		return false;
+
 	return apple_dart_dma_window_fits_32bit(dma_range[0], dma_range[1],
 						dma_offset);
 }
@@ -6767,7 +6772,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 		 * A four-level, 42-bit table there leaves every upstream DMA
 		 * read to be Completer-Aborted without a DART fault.  Select
 		 * the three-level, 32-bit profile when the DT's DMA window
-		 * (with any apple,dma-offset) fits within 32 bits.
+		 * (with any apple,dma-offset) fits within 32 bits, or when
+		 * apple,dma-range is omitted on a legacy T8112 DT.
 		 */
 		if (dart->cold_gen3_pcie) {
 			dart->pgsize = SZ_16K;

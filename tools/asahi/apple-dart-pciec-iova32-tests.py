@@ -72,6 +72,13 @@ static int of_property_read_u64_array(const struct device_node *np,
 	return 0;
 }
 
+static const char *machine_compat;
+
+static __attribute__((unused)) bool of_machine_is_compatible(const char *compat)
+{
+	return machine_compat && !strcmp(machine_compat, compat);
+}
+
 static int of_property_read_u64(const struct device_node *np,
 				const char *name, u64 *out)
 {
@@ -86,14 +93,17 @@ static int of_property_read_u64(const struct device_node *np,
 '''
 
 CASES = r'''
-static void check_iova32(const char *name, const struct device_node *np,
-			 bool expected)
+static void check_iova32(const char *name, const char *compat,
+			 const struct device_node *np, bool expected)
 {
-	bool got = apple_dart_pciec_iova32(np);
+	bool got;
+
+	machine_compat = compat;
+	got = apple_dart_pciec_iova32(np);
 
 	if (got != expected) {
-		fprintf(stderr, "iova32 case %s: got %d expected %d\n",
-			name, got, expected);
+		fprintf(stderr, "iova32 case %s (%s): got %d expected %d\n",
+			name, compat ? compat : "<none>", got, expected);
 		assert(got == expected);
 	}
 }
@@ -151,9 +161,19 @@ int main(void)
 		.has_range = true,
 		.range = { 0x10080004000ULL, 0x7fefc000ULL },
 	};
-	/* M3/M4 (T8122/T603x/T8132/T6040 without dma-range): absent -> 42-bit. */
-	const struct device_node m3_m4_absent = {
+	/* Legacy T8112 DT (pre-ecf69391628f9): apple,dma-range absent -> 32-bit. */
+	const struct device_node absent_range = {
 		.has_range = false,
+	};
+	/* Absent range with 1 TiB offset even on T8112 -> 42-bit. */
+	const struct device_node absent_with_offset = {
+		.has_range = false,
+		.has_offset = true,
+		.offset = 0x10000000000ULL,
+	};
+	/* Malformed apple,dma-range even on T8112 -> not 32-bit. */
+	const struct device_node bad_range = {
+		.range_err = -EOVERFLOW,
 	};
 	/* Zero-sized range, overflow, or malformed dma-offset -> not 32-bit. */
 	const struct device_node zero_size = {
@@ -176,17 +196,26 @@ int main(void)
 		.offset_err = -EOVERFLOW,
 	};
 
-	check_iova32("t8112-apciec0", &t8112_apciec0, true);
-	check_iova32("t8112-apciec1", &t8112_apciec1, true);
-	check_iova32("t600x-apciec", &t600x_apciec, true);
-	check_iova32("t600x-legacy", &t600x_legacy, true);
-	check_iova32("t602x-apciec", &t602x_apciec, false);
-	check_iova32("t6040-apciec", &t6040_apciec, false);
-	check_iova32("m3-m4-absent", &m3_m4_absent, false);
-	check_iova32("zero-size", &zero_size, false);
-	check_iova32("overflow-range", &overflow_range, false);
-	check_iova32("overflow-offset", &overflow_offset, false);
-	check_iova32("bad-offset", &bad_offset, false);
+	check_iova32("t8112-legacy-absent", "apple,t8112", &absent_range, true);
+	check_iova32("t8112-apciec0", "apple,t8112", &t8112_apciec0, true);
+	check_iova32("t8112-apciec1", "apple,t8112", &t8112_apciec1, true);
+	check_iova32("t8112-explicit-42bit", "apple,t8112", &t6040_apciec, false);
+	check_iova32("t8112-absent-with-offset", "apple,t8112",
+		     &absent_with_offset, false);
+	check_iova32("t8112-bad-range", "apple,t8112", &bad_range, false);
+	check_iova32("t600x-apciec", "apple,t6000", &t600x_apciec, true);
+	check_iova32("t600x-legacy", "apple,t6000", &t600x_legacy, true);
+	check_iova32("t602x-apciec", "apple,t6020", &t602x_apciec, false);
+	check_iova32("t602x-absent", "apple,t6020", &absent_range, false);
+	check_iova32("t8122-absent", "apple,t8122", &absent_range, false);
+	check_iova32("t603x-absent", "apple,t6030", &absent_range, false);
+	check_iova32("t8132-absent", "apple,t8132", &absent_range, false);
+	check_iova32("t6040-apciec", "apple,t6040", &t6040_apciec, false);
+	check_iova32("t6040-absent", "apple,t6040", &absent_range, false);
+	check_iova32("zero-size", "apple,t6000", &zero_size, false);
+	check_iova32("overflow-range", "apple,t6000", &overflow_range, false);
+	check_iova32("overflow-offset", "apple,t6000", &overflow_offset, false);
+	check_iova32("bad-offset", "apple,t6000", &bad_offset, false);
 
 	/* Doorbell clamp keeps the top 16 KiB page (0xffffc000..0xffffffff) out. */
 	check_clamp("t600x-window", 0x80000000ULL, 0xffdfffffULL, SZ_16K,
@@ -220,6 +249,14 @@ MUTATIONS = {
     'ignore-bad-offset': (
         'else if (ret)\n\t\treturn false;',
         'else if (ret)\n\t\tdma_offset = 0;',
+    ),
+    'drop-legacy-t8112': (
+        'return !dma_offset && of_machine_is_compatible("apple,t8112");',
+        'return false;',
+    ),
+    'always-32bit-absent': (
+        'return !dma_offset && of_machine_is_compatible("apple,t8112");',
+        'return true;',
     ),
 }
 
