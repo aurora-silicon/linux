@@ -232,6 +232,11 @@ enum ave_opcode {
  * AppleAVE2FW 9013.55.1: TEXT 0x154000, DATA 0x12c000, as 26A428's.
  */
 #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
+/*
+ * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
+ * DATA link cell at TEXT 0x423c zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T6022_6070 0xc74f7bcc
 
 struct ave_ctx;
 
@@ -311,6 +316,8 @@ struct ave_variant {
 	size_t extra0_size;
 	/* Register sequence and boot/hello configuration have been qualified. */
 	bool boot_qualified;
+	/* 6070 Config carries a 64 KiB shared area (T6022). */
+	bool config_shared;
 };
 
 /* Start surfaces of an MCTF session, aliases included */
@@ -368,6 +375,8 @@ struct ave_dev {
 	dma_addr_t extra0_dma;
 	size_t extra0_map_size;
 	bool extra0_mapped;
+	/* Config's shared area, for a variant with config_shared */
+	struct ave_buf config_shared;
 	bool module_pinned;
 	/* A 6070 lifecycle command is serialized per logical operation. */
 	struct ave_reply expected[AVE_OP_COUNT];
@@ -463,6 +472,7 @@ struct ave_params {
 	u32 fps_int; /* the same, rounded */
 	/* The layout's encode settings, see struct ave_fw_layout. */
 	bool h264_inter;
+	bool rate_control;
 	u32 slots;
 	u32 refs; /* max_num_ref_frames + 1 */
 	bool bframes;
@@ -558,9 +568,8 @@ struct ave_session {
 	dma_addr_t mctf_iova[AVE_MCTF_BUFS];
 	struct ave_buf mctf_in[AVE_MCTF_IN_BUFS];
 	struct ave_buf mctf_out[AVE_MCTF_OUT_BUFS];
-	/* CPU copies of one picture surface and one NV12 picture */
+	/* Geometry of the lossless compressed 4:2:0 picture surface */
 	struct ave_cmp420_geom mctf_geom;
-	u8 *mctf_surf, *mctf_lin;
 	bool mctf_borrowed; /* mctf_buf/in/out are the device pool's */
 	unsigned int mctf_last_input; /* input surface of the last new picture */
 	/* Header words; zero means the encoder's values */
@@ -597,6 +606,8 @@ struct ave_ctx {
 	struct v4l2_pix_format_mplane src_fmt;
 	struct v4l2_pix_format_mplane dst_fmt;
 	struct v4l2_fract timeperframe;
+	/* Live frame rate from S_PARM, packed as (num << 32) | den. */
+	u64 fps_now;
 	struct work_struct run_work;
 	struct delayed_work poll_work;
 
@@ -633,13 +644,37 @@ struct ave_ctx {
 	u32 dst_sequence;
 };
 
+static inline u64 ave_fps_pack(u32 num, u32 den)
+{
+	return ((u64)num << 32) | den;
+}
+
+static inline void ave_live_fps(const struct ave_ctx *ctx, u32 *num, u32 *den)
+{
+	const struct ave_params *p = &ctx->sess->p;
+	u64 packed = READ_ONCE(ctx->fps_now);
+
+	if (packed) {
+		u32 n = packed >> 32;
+		u32 d = packed;
+
+		if (n && d) {
+			*num = n;
+			*den = d;
+			return;
+		}
+	}
+	*num = p->fps_num;
+	*den = p->fps_den;
+}
+
 static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 {
 	return container_of(file_to_v4l2_fh(file), struct ave_ctx, fh);
 }
 
-extern const struct ave_variant ave_t6000, ave_t6030, ave_t6041, ave_t6050,
-	ave_t8103, ave_t8112, ave_t8132, ave_m3;
+extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6041,
+	ave_t6050, ave_t8103, ave_t8112, ave_t8132, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
@@ -783,6 +818,7 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 			 struct vb2_v4l2_buffer *dst, bool same_input);
 int ave_mctf_register(struct ave_dev *ave);
 void ave_mctf_unregister(struct ave_dev *ave);
+extern const struct v4l2_ioctl_ops ave_mctf_ioctl_ops;
 bool ave_mctf_input_fits(size_t plane_size, u32 data_offset, size_t bytes);
 size_t ave_mctf_input_bytes(const struct v4l2_pix_format_mplane *f);
 

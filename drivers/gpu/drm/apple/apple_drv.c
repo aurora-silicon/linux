@@ -613,8 +613,11 @@ apple_connector_detect(struct drm_connector *connector, bool force)
 		return connector_status_connected;
 	if (connector->force == DRM_FORCE_OFF)
 		return connector_status_disconnected;
-	return dcp_connector_connected(apple_connector) ?
-		connector_status_connected : connector_status_disconnected;
+	if (dcp_connector_connected(apple_connector))
+		return connector_status_connected;
+	if (force)
+		dcp_typec_probe_dropped(apple_connector);
+	return connector_status_disconnected;
 }
 
 void apple_connector_queue_release_crtc(struct apple_connector *apple_connector)
