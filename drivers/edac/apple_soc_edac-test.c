@@ -1148,6 +1148,10 @@ static void edac_test_sim_cleanup(void *data)
 		free_irq(sim->virq, sim);
 		sim->irq_requested = false;
 	}
+	if (sim->virq > 0) {
+		irq_dispose_mapping(sim->virq);
+		sim->virq = 0;
+	}
 	if (sim->domain) {
 		irq_domain_remove_sim(sim->domain);
 		sim->domain = NULL;
