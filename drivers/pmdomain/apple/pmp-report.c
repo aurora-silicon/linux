@@ -9,6 +9,7 @@
 #include <linux/completion.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
+#include <linux/cpuhotplug.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/io.h>
@@ -1827,6 +1828,9 @@ struct pmp_floor {
 	struct mutex lock;
 	struct delayed_work start_work, work;
 	struct pmp_floor_idle __percpu *idle;
+	/* Arms a CPU's sampler when it comes online, see pmp_floor_cpu_online(). */
+	struct hlist_node hp_node;
+	int hp_state;		/* dynamic CPU hotplug state, -1 once removed */
 	struct notifier_block reboot_nb;
 	struct ratelimit_state rs;
 	struct pmp_floor_gov gov;
@@ -2286,7 +2290,7 @@ static void pmp_floor_start_work(struct work_struct *work)
 	}
 	f->admitted = true;
 	f->why = NULL;
-	f->enabled = true;
+	WRITE_ONCE(f->enabled, true);
 	dev_info(f->dev, "memory floor owner admitted: PACC0 update +%#llx, %s %u, initial %#llx, DVFS-STATE %#llx/%#llx/%#llx/%#llx; governor %#llx cpu>=%u%% gpu>=%u%% x%u hold %u ms\n",
 		 pmp_floor_req_update(&f->layout),
 		 f->all ? "CPU clients" : "client", f->all ? f->layout.clients : 1,
@@ -2296,6 +2300,54 @@ static void pmp_floor_start_work(struct work_struct *work)
 	pmp_floor_queue(f);
 out:
 	mutex_unlock(&f->lock);
+}
+
+/*
+ * pmp_floor_queue() arms the CPUs online when it runs; a CPU that comes online
+ * later would have no sampler until some other CPU samples, so a burst that
+ * only it runs could go unseen. Arm it as it comes up. This runs on the
+ * incoming CPU with CPU hotplug held, so it must not take f->lock (sampling
+ * takes the hotplug lock under it): the sampler re-checks every state under
+ * f->lock, and a run while the floor is raised only samples once.
+ */
+static int pmp_floor_cpu_online(unsigned int cpu, struct hlist_node *node)
+{
+	struct pmp_floor *f = hlist_entry_safe(node, struct pmp_floor, hp_node);
+
+	if (READ_ONCE(f->enabled) && !READ_ONCE(f->stopped) && !READ_ONCE(f->suspended))
+		queue_delayed_work_on(cpu, system_freezable_power_efficient_wq,
+				      &per_cpu_ptr(f->idle, cpu)->work,
+				      msecs_to_jiffies(PMP_FLOOR_SAMPLE_MS));
+	return 0;
+}
+
+/*
+ * Drop the outgoing CPU's sampler, so its timer is not migrated to another
+ * CPU. Not the _sync variant: a sampler running now may be waiting for CPU
+ * hotplug in pmp_floor_queue(), which then re-arms online CPUs only.
+ */
+static int pmp_floor_cpu_offline(unsigned int cpu, struct hlist_node *node)
+{
+	struct pmp_floor *f = hlist_entry_safe(node, struct pmp_floor, hp_node);
+
+	cancel_delayed_work(&per_cpu_ptr(f->idle, cpu)->work);
+	return 0;
+}
+
+/* Stop the hotplug callbacks; after this none runs or arms a sampler. Idempotent. */
+static void pmp_floor_hp_remove(struct pmp_floor *f)
+{
+	int state = xchg(&f->hp_state, -1);
+
+	if (state < 0)
+		return;
+	cpuhp_state_remove_instance_nocalls(state, &f->hp_node);
+	cpuhp_remove_multi_state(state);
+}
+
+static void pmp_floor_hp_remove_action(void *data)
+{
+	pmp_floor_hp_remove(data);
 }
 
 static void pmp_floor_cancel(struct pmp_floor *f)
@@ -2319,11 +2371,13 @@ static void pmp_floor_stop(struct pmp_floor *f, const char *why)
 	spin_unlock_irqrestore(&pmp_floor_gpu.lock, flags);
 	mutex_lock(&f->lock);
 	if (!f->stopped) {
-		f->stopped = true;
+		WRITE_ONCE(f->stopped, true);
 		if (f->admitted)
 			pmp_floor_release(f, ktime_get_ns(), why);
 	}
 	mutex_unlock(&f->lock);
+	/* No new sampler from a CPU coming online, then drain them all. */
+	pmp_floor_hp_remove(f);
 	pmp_floor_cancel(f);
 }
 
@@ -2366,7 +2420,7 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *a,
 	if (!f->admitted || f->faulted || f->stopped) {
 		ret = -EPERM;
 	} else if (on != f->enabled) {
-		f->enabled = on;
+		WRITE_ONCE(f->enabled, on);
 		if (on) {
 			pmp_floor_prime(f);
 			pmp_floor_queue(f);
@@ -2516,6 +2570,22 @@ static int pmp_floor_probe(struct apple_pmp_report *rep)
 		INIT_DEFERRABLE_WORK(&i->work, pmp_floor_idle_work);
 		i->f = f;
 	}
+	ret = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN, "soc/apple/pmp-floor:online",
+				      pmp_floor_cpu_online, pmp_floor_cpu_offline);
+	if (ret < 0) {
+		dev_err(dev, "memory floor: no CPU hotplug state (%d); no memory floor\n", ret);
+		return 0;
+	}
+	f->hp_state = ret;
+	ret = cpuhp_state_add_instance_nocalls(f->hp_state, &f->hp_node);
+	if (ret) {
+		cpuhp_remove_multi_state(f->hp_state);
+		dev_err(dev, "memory floor: CPU hotplug instance (%d); no memory floor\n", ret);
+		return 0;
+	}
+	ret = devm_add_action_or_reset(dev, pmp_floor_hp_remove_action, f);
+	if (ret)
+		return ret;
 	f->on = on;
 	f->all = rep->offsets->floor_all_clients;
 	f->confirm = rep->offsets->floor_confirm;
@@ -2565,7 +2635,7 @@ static int apple_pmp_report_suspend(struct device *dev)
 	if (!f)
 		return 0;
 	mutex_lock(&f->lock);
-	f->suspended = true;
+	WRITE_ONCE(f->suspended, true);
 	if (f->admitted && !f->stopped)
 		pmp_floor_release(f, ktime_get_ns(), "suspend");
 	mutex_unlock(&f->lock);
@@ -2581,7 +2651,7 @@ static int apple_pmp_report_resume(struct device *dev)
 	if (!f)
 		return 0;
 	mutex_lock(&f->lock);
-	f->suspended = false;
+	WRITE_ONCE(f->suspended, false);
 	if (!f->stopped && !f->admitted && !f->why)
 		queue_delayed_work(system_freezable_power_efficient_wq, &f->start_work, 0);
 	pmp_floor_prime(f);
