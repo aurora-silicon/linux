@@ -1494,6 +1494,20 @@
 	power-domains = <&ps_dispext1_sys>, <&pmc_dispext1>;
 };
 
+/*
+ * The T8132 PMC DVMR control/status block and active-agent popcount word.
+ * Here and not in t8132-memory.dtsi: the legacy-loader adapter deletes both
+ * external display interfaces, so DVMR tracking applies only to full trees
+ * that track all three display pipes.
+ */
+&pmc {
+	reg = <0x3 0x82800000 0x0 0x10000>,
+	      <0x3 0x828aa000 0x0 0x3000>,
+	      <0x3 0x828a4000 0x0 0x24>,
+	      <0x3 0x828a9c14 0x0 0x4>;
+	reg-names = "voters", "rails", "dvmr-ctl", "dvmr-pop";
+};
+
 #include "t8132-peripherals.dtsi"
 
 #include "t8132-peripheral-buses.dtsi"
