@@ -27,7 +27,10 @@ impl crate::g17::Firmware {
     /// Whether `observe_renders` has any deferred settlement or in-flight render observation
     /// pending. Pure compute passes can skip dropping and re-acquiring the device mutex when false.
     pub(in crate::g17) fn render_observation_needed(&self) -> bool {
-        for slot in 1..self.queues.render.entries.len() {
+        let mut mask = self.queues.render.populated_in(1, self.queues.render.entries.len());
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let Some(entry) = self.queues.render.entries[slot].as_ref() else {
                 continue;
             };
@@ -62,8 +65,14 @@ impl crate::g17::Firmware {
         if self.recovery.pending() {
             return Ok(None);
         }
+        let mut mask = self.queues.render.populated_in(start, end);
+        if mask == 0 {
+            return Ok(None);
+        }
         let state = crate::g17::recovery::Memory::recovery_state(&self.init)?;
-        for slot in start..end.min(self.queues.render.entries.len()) {
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let Some(entry) = self.queues.render.entries[slot].as_ref() else {
                 continue;
             };
@@ -130,7 +139,10 @@ impl crate::g17::Firmware {
         let _ = self.queues.retain_render_completions(masks);
         // Returned preparers can have deferred a VM failure or timeout.
         // Only this full worker collector runs their final observations.
-        for slot in 1..self.queues.render.entries.len() {
+        let mut mask = self.queues.render.populated_in(1, self.queues.render.entries.len());
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             if self.queues.render.entries[slot]
                 .as_ref()
                 .is_some_and(|entry| {
@@ -193,7 +205,10 @@ impl crate::g17::Firmware {
         {
             return Ok(FastRenderOutcome::Fallback);
         }
-        for slot in 1..self.queues.render.entries.len() {
+        let mut mask = self.queues.render.populated_in(1, self.queues.render.entries.len());
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let Some(entry) = self.queues.render.entries[slot].as_ref() else {
                 continue;
             };

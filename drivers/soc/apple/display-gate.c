@@ -3706,8 +3706,18 @@ static void __init gate_j713_dcpext_routes(void)
 	struct of_changeset *cs;
 	struct device_node *np;
 	unsigned int n = 0;
-	u32 ready;
+	bool has_m4 = false;
 	int ret = 0;
+
+	for_each_compatible_node(np, NULL, "apple,t8132-dcpext") {
+		if (of_device_is_available(np) && apple_t8132_dcpext_m4_ready(np)) {
+			has_m4 = true;
+			of_node_put(np);
+			break;
+		}
+	}
+	if (!has_m4)
+		return;
 
 	if (!IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)) {
 		pr_info("apple-j713-display: dcpext Type-C routes left disabled: the T8132 display driver is not built\n");
@@ -3722,9 +3732,7 @@ static void __init gate_j713_dcpext_routes(void)
 	if (!cs)
 		return;
 	for_each_compatible_node(np, NULL, "apple,t8132-dcpext") {
-		if (!of_device_is_available(np) ||
-		    of_property_read_u32(np, "apple,t8132-dcpext-firmware-ready", &ready) ||
-		    ready != 1)
+		if (!of_device_is_available(np) || !apple_t8132_dcpext_m4_ready(np))
 			continue;
 		ret = gate_ext_routes(cs, np, "okay");
 		if (ret) {
@@ -4029,11 +4037,13 @@ static void __init gate_t8132_run(void)
 		of_find_compatible_node(NULL, NULL, gate_t8132.display_compat);
 	struct device_node *internal __free(device_node) =
 		of_find_compatible_node(NULL, NULL, gate_t8132.dcp_compat);
-	bool legacy = apple_t8132_firmware_path();
+	bool legacy = of_device_is_available(internal) &&
+		      apple_t8132_dcp_m4_ready(internal);
 	struct of_changeset *cs;
 	bool modeset;
 	int ret;
 
+	gate_j713_dcpext_routes();
 	if (!of_device_is_available(display))
 		return;
 	cs = gate_cs_alloc();
@@ -4063,12 +4073,6 @@ static void __init gate_t8132_run(void)
 static void __init apple_display_gate_soc(void)
 {
 	int i;
-
-	if (apple_t8132_firmware_path()) {
-		gate_j713_dcpext_routes();
-		gate_t8132_run();
-		return;
-	}
 
 	for (i = 0; i < ARRAY_SIZE(gate_socs) && !gate_soc; i++)
 		if (of_machine_is_compatible(gate_socs[i]->machine))

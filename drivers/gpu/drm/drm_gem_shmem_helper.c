@@ -1058,8 +1058,15 @@ int drm_gem_shmem_mmap(struct drm_gem_shmem_object *shmem, struct vm_area_struct
 
 	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = vma_get_page_prot(vma);
-	if (shmem->map_wc)
+	if (shmem->map_wc) {
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+		/*
+		 * The pages are plain system memory, so any uncached memory
+		 * type is safe. This lets KVM map them write-combined into a
+		 * guest instead of a cacheable or device type.
+		 */
+		vm_flags_set(vma, VM_ALLOW_ANY_UNCACHED);
+	}
 
 	return 0;
 }
