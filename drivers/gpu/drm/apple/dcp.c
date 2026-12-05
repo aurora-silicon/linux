@@ -9422,6 +9422,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	mutex_init(&dcp->s2r_dart_lock);
 	init_completion(&dcp->s2r_dart_done);
 	init_completion(&dcp->s2r_hpd_done);
+	init_completion(&dcp->s2r_13_5_a500_done);
 	init_waitqueue_head(&dcp->typec_fw_wq);
 	init_completion(&dcp->typec_iomfb_hpd_ready);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq,
@@ -13407,11 +13408,17 @@ static int dcp_s2r_13_5_a500(struct apple_dcp *dcp)
 		.name = "s2r_link_sleep",
 		.tag = { 'A', '5', '0', '0' },
 	};
-	DECLARE_COMPLETION_ONSTACK(done);
 	u32 in = 0;
 
-	dcp_push(dcp, false, &m, sizeof(in), 0, &in, dcp_s2r_13_5_a500_done, &done);
-	return wait_for_completion_timeout(&done, msecs_to_jiffies(2000)) ? 0 : -ETIMEDOUT;
+	/*
+	 * Not on the stack: after a timeout the ACK can still come, or already
+	 * hold the callback and cookie, and complete it after this returns.
+	 */
+	reinit_completion(&dcp->s2r_13_5_a500_done);
+	dcp_push(dcp, false, &m, sizeof(in), 0, &in, dcp_s2r_13_5_a500_done,
+		 &dcp->s2r_13_5_a500_done);
+	return wait_for_completion_timeout(&dcp->s2r_13_5_a500_done,
+					   msecs_to_jiffies(2000)) ? 0 : -ETIMEDOUT;
 }
 
 static bool dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
