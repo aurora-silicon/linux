@@ -265,19 +265,3 @@
 		apple,sleep-report = /bits/ 8 <0x21 0x00>;
 	};
 };
-
-&ane_dart0 {
-	status = "okay";
-};
-
-&ane_dart1 {
-	status = "okay";
-};
-
-&ane_dart2 {
-	status = "okay";
-};
-
-&ane {
-	status = "okay";
-};
