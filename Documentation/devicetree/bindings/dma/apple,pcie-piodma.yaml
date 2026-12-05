@@ -37,9 +37,6 @@ select:
 properties:
   compatible: true
 
-  '#dma-cells':
-    const: 0
-
   apple,pcie-host:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
@@ -149,7 +146,6 @@ allOf:
               iommus:
                 maxItems: 1
 
-              '#dma-cells': true
               apple,pcie-host: true
               apple,address-bits: true
 
