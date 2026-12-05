@@ -2293,7 +2293,9 @@ static void ave_empty_last_buf_metadata_reset(struct kunit *test)
 
 	/* Recycled CAPTURE buffer carrying metadata from a previous frame. */
 	dst->vb2_buf.num_planes = 1;
+	dst->vb2_buf.planes[0].length = 4096;
 	vb2_set_plane_payload(&dst->vb2_buf, 0, 4096);
+	KUNIT_ASSERT_EQ(test, vb2_get_plane_payload(&dst->vb2_buf, 0), 4096UL);
 	dst->vb2_buf.timestamp = 0x123456789abcdef0ULL;
 	dst->vb2_buf.copied_timestamp = 1;
 	dst->timecode = (struct v4l2_timecode){
