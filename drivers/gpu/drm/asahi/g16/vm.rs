@@ -55,7 +55,7 @@ const USER_LEAF_BITS: u64 = 0x803;
 const MAX_VMS_PER_FILE: u32 = 8;
 
 /// A firmware object aliased at a fixed GVA in every user VM.
-struct ClientAlias {
+pub(crate) struct ClientAlias {
     /// The object (a GEM kernel object); its first `size` bytes are mapped.
     gem: ARef<gem::Object>,
     /// Page-aligned client GVA of the object's first page.
@@ -71,7 +71,7 @@ impl ClientAlias {
     /// The client aliases of the firmware object allocator, validated: whole pages of the
     /// object, inside a range reserved for the kernel, and a leaf word that round-trips exactly
     /// through the shared page-table code.
-    fn collect(objects: &object::Objects, aliases: &mut KVec<ClientAlias>) -> Result {
+    pub(crate) fn collect(objects: &object::Objects, aliases: &mut KVec<ClientAlias>) -> Result {
         let clients = objects.clients();
         if clients.len() > aliases.capacity() {
             return Err(ENOSPC);
@@ -370,7 +370,7 @@ impl Registry {
     /// The driver mappings and reserved ranges of a new VM.
     fn driver_mappings(
         vm: &mmu::Vm,
-        aliases: KVec<ClientAlias>,
+        aliases: &[ClientAlias],
     ) -> Result<(KVec<mmu::KernelMapping>, KVec<Range<u64>>)> {
         let mut mappings = KVec::with_capacity(aliases.len() + 1, GFP_KERNEL)?;
         // Every M4 client root owns a fresh zeroed 64 KiB context store. It is not a
@@ -471,16 +471,8 @@ pub(crate) fn new_vm(
     if gpu.shared.crashed.load(Ordering::Acquire) {
         return Err(EIO);
     }
-    // Reserve outside the device lock: reclaim may wait for a fence whose poller needs it.
-    let mut aliases = KVec::with_capacity(hw::sizes::MAX_CLIENT, GFP_KERNEL)?;
-    // Snapshot only references and metadata under the device lock; map after releasing it.
-    let registry = {
-        let state = gpu.shared.state.lock();
-        let firmware = state.as_ref().ok_or(ENODEV)?;
-        ClientAlias::collect(&firmware.objects, &mut aliases)?;
-        firmware.vms.clone()
-    };
-    let place = Registry::admit(&registry, file_id)?;
+    let registry = &gpu.shared.vms;
+    let place = Registry::admit(registry, file_id)?;
     let id = gpu.ids.vm.next();
     let mut vm = gpu
         .uat
@@ -498,7 +490,7 @@ pub(crate) fn new_vm(
         vm.bo_deferred_cleanup();
     });
     let status = vm.status().ok_or(EINVAL)?.clone();
-    let (mappings, reserved) = Registry::driver_mappings(&vm, aliases)?;
+    let (mappings, reserved) = Registry::driver_mappings(&vm, &gpu.client_aliases)?;
     vm.install_driver_mappings(KVec::new(), reserved)?;
     let idle = IdleVm {
         vm: vm.clone(),
@@ -583,14 +575,12 @@ fn bind_idle(
 
 /// The state of a VM for a new queue.
 pub(crate) fn lookup(gpu: &Gpu, vm: &mmu::Vm) -> Result<Arc<VmState>> {
-    let (registry, factory) = {
-        let state = gpu.shared.state.lock();
-        let firmware = state.as_ref().ok_or(ENODEV)?;
-        (firmware.vms.clone(), firmware.private_factory.clone())
-    };
+    let registry = &gpu.shared.vms;
     let _binding = registry.binding.lock();
     match registry.find(vm) {
-        Err(error) if error == ENOENT => bind_idle(gpu, &registry, factory, vm.id()),
+        Err(error) if error == ENOENT => {
+            bind_idle(gpu, registry, gpu.private_factory.clone(), vm.id())
+        }
         found => found,
     }
 }

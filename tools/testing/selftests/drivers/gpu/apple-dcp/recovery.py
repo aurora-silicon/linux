@@ -41,7 +41,7 @@ def check(root, output):
         if tx_lock:
             queueing+=(
                 '\nstatic int afk_send_epic(struct apple_dcp_afkep *,u32,u16,int,int,u8,const void *,size_t);\n'
-                'static int afk_epic_publish_locked(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,u64 token,u32 *wptr,bool *published)\n'
+                'static int afk_epic_publish_locked(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,u64 token,u32 *wptr,u64 *published)\n'
                 '{ int r=afk_send_epic(e,channel,tag,type,category,subtype,p,n);(void)token;assert(e->tx_lock);*wptr=tag;*published=!r;return r; }\n'
                 'static int afk_epic_ring(struct apple_dcp_afkep *e,u32 wptr) { (void)wptr;assert(e->tx_lock);return 0; }\n'
             )
@@ -126,11 +126,10 @@ def check(root, output):
             current_channel=channel;current_tag=tag;return 0;
         }
     '''+marker)
-    if 'static int afk_send_epic_published(' in afk:
-        unit=unit.replace('static void afk_v2_callback(',
-                          'static int afk_send_epic_published(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,bool *published)\n'
-                          '{ int r=afk_send_epic(e,channel,tag,type,category,subtype,p,n); if(published) *published=!r; return r; }\n'
-                          'static void afk_v2_callback(')
+    unit=unit.replace('static void afk_v2_callback(',
+                      'static int afk_send_epic_published(struct apple_dcp_afkep *e,u32 channel,u16 tag,int type,int category,u8 subtype,const void *p,size_t n,u64 *published)\n'
+                      '{ int r=afk_send_epic(e,channel,tag,type,category,subtype,p,n); if(published) *published=!r; return r; }\n'
+                      'static void afk_v2_callback(')
 
     tests=r'''
     static void setup(void) {
