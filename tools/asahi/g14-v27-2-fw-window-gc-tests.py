@@ -559,7 +559,7 @@ impl MockPageTable {{
         l2
     }}
 
-    fn prepare_map(&mut self, range: Range<u64>) -> Result {{
+    fn prepare_driver_map(&mut self, range: Range<u64>) -> Result {{
         if range.is_empty() {{
             return Ok(());
         }}
