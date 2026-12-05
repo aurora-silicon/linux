@@ -1476,7 +1476,8 @@ static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(
 static bool dcp_hdmi_hold_unplug(struct apple_dcp *d) { (void)d;return false; }
 static bool dcp_hdmi_replugged(struct apple_dcp *d) { (void)d;return false; }
 /* The fixed-HDMI standby hold (hdmi_crtc_off) is never armed on this Type-C display. */
-#define mod_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
+#define queue_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
+#define cancel_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 /* No T6040 sleep link work runs in this H17P scenario. */
 static void dcp_t6040_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''
