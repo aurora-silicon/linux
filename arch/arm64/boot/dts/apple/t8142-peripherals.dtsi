@@ -91,6 +91,39 @@
 		status = "disabled";
 	};
 
+	/* Enabled by the boot loader with its firmware, through its alias. */
+	sio: dma-controller@3a5e00000 {
+		compatible = "apple,t8142-sio", "apple,sio";
+		/* Split the ASC bank around the separately owned mailbox window. */
+		reg = <0x3 0xa5e00000 0x0 0x8000>,
+		      <0x3 0xa5850000 0x0 0x4000>,
+		      <0x3 0xa5e0c000 0x0 0x7c000>;
+		reg-names = "asc", "auxiliary", "asc-tail";
+		#dma-cells = <1>;
+		dma-channels = <128>;
+		mboxes = <&sio_mbox>;
+		iommus = <&sio_dart 0>;
+		power-domains = <&ps_sio_cpu>;
+		clocks = <&peripheral_clocks 416>, <&peripheral_clocks 414>,
+			 <&peripheral_clocks 415>;
+		status = "disabled";
+	};
+
+	sio_mbox: mailbox@3a5e08000 {
+		compatible = "apple,t8142-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x3 0xa5e08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1263 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1264 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1265 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1266 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_sio_cpu>;
+		status = "disabled";
+	};
+
 	rsm_dart: iommu@3899a0000 {
 		compatible = "apple,t8142-dart", "apple,t8110-dart";
 		reg = <0x3 0x899a0000 0x0 0xc000>;
@@ -683,6 +716,28 @@
 		#reset-cells = <0>;
 		label = "sio";
 		apple,firmware-owned;
+		status = "disabled";
+	};
+
+	/* ADT pmgr device SIO_CPU (id 81). */
+	ps_sio_cpu: power-controller@328 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x328 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "sio_cpu";
+		power-domains = <&ps_sio>;
+		status = "disabled";
+	};
+
+	/* ADT pmgr device UART_P (id 95). */
+	ps_uart_p: power-controller@398 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x398 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "uart_p";
+		power-domains = <&ps_sio>;
 		status = "disabled";
 	};
 
