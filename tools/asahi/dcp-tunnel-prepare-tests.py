@@ -434,11 +434,11 @@ static unsigned int connect_oob_calls, queue_reconnect_calls;
 
 static unsigned int dcp_fabric_dpin_slot(unsigned int dpin) { return dpin & 1; }
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp) { (void)dcp; return false; }
+static bool dcp_t8132_ext_hw(const struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool dcp_typec_route_no_dp_alt(struct apple_dcp_typec_route *r) { (void)r; return false; }
 static bool dcp_typec_narrows(struct apple_dcp *dcp) { (void)dcp; return false; }
 static unsigned int drm_crtc_index(struct drm_crtc *c) { return c->index; }
-static u32 dcp_fabric_connector_mask(bool d, bool b, bool r, unsigned int i, u32 c)
-{ (void)d; (void)b; (void)r; (void)i; return c; }
+static u32 dcp_fabric_routed_crtc_mask(unsigned int i) { return 1u << i; }
 static void *to_platform_device(void *dev) { return dev; }
 static void dcp_tb_events_retire(struct apple_dcp *dcp) { (void)dcp; }
 static int dcp_ext_idle_wake(struct apple_dcp *dcp) { (void)dcp; return 0; }

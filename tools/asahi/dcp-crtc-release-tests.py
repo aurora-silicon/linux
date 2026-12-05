@@ -149,7 +149,11 @@ struct apple_connector {
 };
 #define to_apple_connector(c) container_of(c, struct apple_connector, base)
 struct apple_epic_service { int unused; };
-struct dptx_port { struct apple_epic_service *service; bool enabled, connected, tile_hint; };
+struct dptx_port {
+	struct apple_epic_service *service;
+	bool enabled, connected, tile_hint;
+	int linkcfg_completion;
+};
 ''' + relink + r'''
 struct apple_dcp {
 	struct device *dev;
@@ -162,10 +166,12 @@ struct apple_dcp {
 	struct dcp_relink_state relink;
 	bool typec_cable_connected, typec_crtc_off, external_native, main_display;
 	bool placeholder_retried, ext_backlight, dptx_tunnel, sleep_v27_torn, active;
+	bool typec_reconnect_recovery;
 	u64 typec_generation, external_retries, tb_generation;
 	u32 typec_unplugs, typec_reconnect_tries, link_recovery_tries;
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready, mode_state;
 	void *avep, *hdmi_hpd, *tb_dpin_ctx, *tb_dpin_set_active;
+	void *dptxep;
 	struct { bool ext_pipe_off; } *desktop;
 	struct delayed_work typec_relink_wq, typec_dropped_wq, link_recovery_wq, typec_reconnect_wq;
 	struct delayed_work placeholder_edid_wq, external_retry_wq;
@@ -230,6 +236,13 @@ static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool on
 { (void)d; (void)g; (void)on; }
 static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }
 static void dcp_t8132_hpd_low(struct apple_dcp *d, u32 p) { (void)d; (void)p; }
+static void complete(int *done) { (*done)++; }
+static void afk_late_replies_wake(void *ep) { (void)ep; }
+static void iomfb_present_lost(struct apple_dcp *d, bool rearm) { (void)d; (void)rearm; }
+static bool dcp_t8132_tunnel_gone(struct apple_dcp *d, u32 p)
+{ (void)d; (void)p; return false; }
+static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 p, const char *op, int ret)
+{ (void)d; (void)p; (void)op; (void)ret; }
 static int dcp_peer_unplug_v27(struct apple_dcp *d) { (void)d; return 0; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static int dcp_desktop_dptx_disconnect_oob(struct apple_dcp *d, u32 p) { (void)d; (void)p; return 0; }
