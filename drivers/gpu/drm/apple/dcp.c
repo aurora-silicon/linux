@@ -11841,6 +11841,8 @@ static void dcp_s2r_start_stuck(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->crashed, true);
 }
 
+static int dcp_s2r_dart_gapf_ready(struct device *dev);
+
 /* macOS's power-off, measured 3 of 3 on T8140. The firmware is stopped and its DARTs are off. */
 static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 {
@@ -11866,6 +11868,17 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 			goto out;
 		}
 		pmc_present = !ret;
+	}
+
+	/*
+	 * The DCP DART's write protection drops every write to the CPU word while it is
+	 * set. Its stream stop released it, but a resume from disk can bring it back set
+	 * under a DART that took itself as flushed already (the boot loader sets it).
+	 */
+	if (dcp->s2r_dcp_dart) {
+		ret = dcp_s2r_dart_gapf_ready(dcp->s2r_dcp_dart);
+		if (ret)
+			goto out;
 	}
 
 	/*
@@ -11955,7 +11968,14 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 	ret = readl_poll_timeout(ps + l->disp_cpu, val, !FIELD_GET(GENMASK(7, 4), val), 100,
 				 50000);
 	if (ret) {
-		dev_err(dcp->dev, "DISP_CPU did not power off: %#x\n", val);
+		u32 wr = 0;
+		int prot = dcp->s2r_dcp_dart ?
+			   apple_dart_gapf_state(dcp->s2r_dcp_dart, &wr) : -ENODEV;
+
+		dev_err(dcp->dev,
+			"DISP_CPU did not power off: %#x (FE %#x, SYS %#x, write protection %d, word %#x)\n",
+			val, readl(ps + l->disp_fe), l->disp_sys ? readl(ps + l->disp_sys) : 0,
+			prot, wr);
 		dcp_s2r_start_stuck(dcp);
 	} else {
 		ret = pmc_err;
