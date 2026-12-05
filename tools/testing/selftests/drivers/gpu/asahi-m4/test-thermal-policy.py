@@ -370,7 +370,7 @@ int main(void) {
     const u32 synth[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
         0, 2000, 5000, 10000, 16000, 0, 0, 0, 0, 0, 0
     };
-    struct asahi_g16_power_samples samples = {};
+    struct asahi_g16_power_samples samples = { 0 };
     int zone1_owner = 0, zone2_owner = 0;
     u32 z1_load = 0, z2_load = 0;
 
@@ -400,7 +400,7 @@ int main(void) {
 
     /* Overflow and u32 sequence wrap evict only the oldest unused caller. */
     struct asahi_g16_power_samples wrap = { .next_seq = 0xffffffffU - 2U };
-    int callers[ASAHI_G16_POWER_SAMPLE_SLOTS + 4];
+    int callers[ASAHI_G16_POWER_SAMPLE_SLOTS + 4] = { 0 };
     for (u32 i = 0; i < ASAHI_G16_POWER_SAMPLE_SLOTS; i++)
         asahi_g16_power_sample_record(&wrap, &callers[i], i % 101);
     /* Updating caller 0 refreshes its seq so caller 1 becomes oldest. */
