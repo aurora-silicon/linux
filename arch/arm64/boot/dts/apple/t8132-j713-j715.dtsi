@@ -352,17 +352,14 @@
 
 &dart_disp0_companion1 {
 	power-domains = <&ps_disp_cpu>;
-	status = "okay";
 };
 
 &dart_dispext0_companion1 {
 	power-domains = <&ps_dispext0_cpu>;
-	status = "okay";
 };
 
 &dart_dispext1_companion1 {
 	power-domains = <&ps_dispext1_cpu>;
-	status = "okay";
 };
 
 /*
