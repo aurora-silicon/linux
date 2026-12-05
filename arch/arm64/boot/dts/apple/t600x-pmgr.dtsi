@@ -2171,6 +2171,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = DIE_LABEL(atc3_usb);
+		/* The HDMI DCP keeps driving this PHY through s2idle. */
+		apple,sleep-wakeup-path;
 		power-domains = <&DIE_NODE(ps_atc3_usb_aon)>, <&DIE_NODE(ps_atc3_common)>;
 	};
 };

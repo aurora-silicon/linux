@@ -17,6 +17,8 @@
  */
 struct dcp_backlight_state {
 	u32 maximum;
+	/* Lowest level a request can reach, 0 for none: dcp_bl_set_minimum(). */
+	u32 minimum;
 	u32 target;
 	u32 level;
 	u32 fade_from;
@@ -25,7 +27,12 @@ struct dcp_backlight_state {
 	/* Firmware observations confirm output; they never become user requests. */
 	u32 reported;
 	u64 sequence;
+	/* Deferred presents of the current request after a refusal. */
 	u8 retries;
+	/* Presents carrying a level that the firmware refused, in total. */
+	u32 refused;
+	/* The refusal that used up the deferred presents is not reported yet. */
+	bool retry_report;
 	bool ready;
 	bool controlled;
 	/* An unchanged registration default cannot take over an unknown level. */
@@ -52,6 +59,23 @@ struct dcp_backlight_present {
 	u64 sequence;
 	u32 nits;
 };
+
+/*
+ * The level rides on a present; there is no separate brightness write.  It
+ * is taken once the firmware has accepted the swap and completed it, and
+ * dcp_bl_complete() is called on exactly those events.  A present can still
+ * be refused: swap_submit answers a non-zero status, or the swap watchdog
+ * retires a present the firmware never completed.  Both are logged where
+ * they happen.  The firmware gives no reason for a refusal and sends nothing
+ * that says when a present would be taken, so on a static display (no other
+ * present coming) the refused level is presented again after
+ * DCP_BL_RETRY_BASE_MS ms, doubling each time, at most DCP_BL_RETRY_MAX
+ * times per request.  After that it stays pending for the next present or
+ * request, and dcp_backlight_retry_delay() warns once.  The cause of refusals
+ * is not known yet: https://github.com/aurora-silicon/linux/issues/2332
+ */
+#define DCP_BL_RETRY_MAX	3U
+#define DCP_BL_RETRY_BASE_MS	100U
 
 /*
  * Public powerlog reports use millinits.  A report slightly above the panel
@@ -97,6 +121,29 @@ static inline int dcp_bl_init(struct dcp_backlight_state *state, u32 maximum,
 		.report_valid = inherited_valid,
 	};
 	return 0;
+}
+
+/*
+ * A panel node may name the lowest level a brightness request can reach
+ * (apple,min-brightness, in nits).  A request below it, zero included, is
+ * raised to it, so a brightness write alone cannot darken such a panel.
+ * Blanking, DPMS off and suspend are not requests and still present zero.
+ * A loader level below the floor stays until the first request.
+ */
+static inline int dcp_bl_set_minimum(struct dcp_backlight_state *state, u32 minimum)
+{
+	if (!state->ready)
+		return -ENODATA;
+	if (minimum >= state->maximum)
+		return -ERANGE;
+	state->minimum = minimum;
+	return 0;
+}
+
+/* The level a request for @nits reaches on this panel. */
+static inline u32 dcp_bl_floor(const struct dcp_backlight_state *state, u32 nits)
+{
+	return nits < state->minimum ? state->minimum : nits;
 }
 
 /*
@@ -170,6 +217,13 @@ static inline int dcp_bl_request(struct dcp_backlight_state *state, u32 nits,
 		return -ENODATA;
 	if (nits > state->maximum)
 		return -ERANGE;
+	/*
+	 * A blank or suspend change arrives with the level unchanged: it is not
+	 * a request, so a loader level below the floor stays.
+	 */
+	if (nits != state->target || (state->core_blank == core_blank &&
+				      state->suspended == suspended))
+		nits = dcp_bl_floor(state, nits);
 	/* Save/restore clients may echo the reporting default without a change. */
 	if (state->preserve_inherited && !state->controlled && !state->level_known &&
 	    state->target == nits) {
@@ -303,8 +357,11 @@ static inline bool dcp_bl_complete(struct dcp_backlight_state *state,
 		state->level_known = true;
 	} else {
 		state->dirty = true;
-		if (state->retries < 4)
+		state->refused++;
+		if (state->retries <= DCP_BL_RETRY_MAX) {
 			state->retries++;
+			state->retry_report = state->retries > DCP_BL_RETRY_MAX;
+		}
 	}
 	return true;
 }
@@ -316,13 +373,32 @@ static inline int dcp_bl_reported_actual(const struct dcp_backlight_state *state
 	return state->actual;
 }
 
-/* Three deferred retries per user request; a permanent rejection stays dirty. */
+/* A refused level that has used up its deferred presents. */
+static inline bool dcp_bl_retry_exhausted(const struct dcp_backlight_state *state)
+{
+	return state->ready && state->dirty && !state->in_flight &&
+	       state->retries > DCP_BL_RETRY_MAX;
+}
+
+/*
+ * True once for each exhausted budget, for the refusal that used it up.
+ * Later refusals of the same request are counted but not reported again.
+ */
+static inline bool dcp_bl_retry_exhausted_report(struct dcp_backlight_state *state)
+{
+	if (!state->retry_report || !dcp_bl_retry_exhausted(state))
+		return false;
+	state->retry_report = false;
+	return true;
+}
+
+/* Delay before the next deferred present of a refused level, 0 for none. */
 static inline unsigned int dcp_bl_retry_delay(const struct dcp_backlight_state *state)
 {
 	if (!state->ready || !state->dirty || state->in_flight ||
-	    !state->retries || state->retries > 3)
+	    !state->retries || state->retries > DCP_BL_RETRY_MAX)
 		return 0;
-	return 100U << (state->retries - 1);
+	return DCP_BL_RETRY_BASE_MS << (state->retries - 1);
 }
 
 /* A desktop present can complete before its submit reply arrives. */
@@ -407,6 +483,7 @@ bool dcp_backlight_desktop_prepare(struct apple_dcp *dcp, u32 id,
 				   bool have_surface, u32 *nits);
 void dcp_backlight_desktop_finish(struct apple_dcp *dcp, u32 id,
 				  bool reply, bool accepted);
+void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
 
 /*
  * kick only queues work; it must not submit a top-level RPC from the caller.
@@ -422,6 +499,8 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 			    void (*kick)(struct apple_dcp *dcp));
 bool dcp_backlight_seed(struct apple_dcp *dcp, u32 nits);
 int dcp_backlight_dpms(struct apple_dcp *dcp, bool on);
+int dcp_panel_led_register(void);
+void dcp_panel_led_unregister(void);
 int dcp_backlight_prepare(struct apple_dcp *dcp, bool have_surface,
 			  struct dcp_backlight_present *present);
 bool dcp_backlight_complete(struct apple_dcp *dcp, u64 sequence, bool accepted);

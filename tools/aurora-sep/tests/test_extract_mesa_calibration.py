@@ -5,6 +5,7 @@ import contextlib
 import io
 from pathlib import Path
 import stat
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -66,6 +67,95 @@ def private_tag(number):
         parts.append(0x80 | (number & 0x7f))
         number >>= 7
     return b"\xff" + bytes(reversed(parts))
+
+
+def fragmented_record():
+    im4p = tlv(0x30, ia5(b"IM4P") + ia5(b"FSCl") + ia5(b"test")
+               + tlv(0x04, b"CALB" + b"x" * 5000))
+    return wrap_comb(tlv(0x30, ia5(b"IMG4") + im4p + ia5(b"IM4M") + ia5(b"FSCl")))
+
+
+def apfs_image(record, unindexed=b"", extents=(7, 9), more_files=(), extent_blocks=1):
+    """A minimal valid APFS container whose one file holds record, with its first
+    block in 7 and its second in 9. unindexed follows, in no file. more_files gives
+    the extents of further files, each extent_blocks long."""
+    bs = 4096
+
+    def seal(block):
+        b = bytearray(block)
+        struct.pack_into("<Q", b, 0, extractor._apfs_fletcher64(bytes(b)))
+        return bytes(b)
+
+    def btree_leaf(entries, fixed=False):
+        b = bytearray(bs)
+        flags = extractor.APFS_BTNODE_ROOT | 0x2 | (extractor.APFS_BTNODE_FIXED if fixed else 0)
+        struct.pack_into("<HHI", b, 32, flags, 0, len(entries))
+        toc_len = len(entries) * (4 if fixed else 8)
+        struct.pack_into("<HH", b, 40, 0, toc_len)
+        key_start = 56 + toc_len
+        val_end = bs - 40
+        kcur = 0
+        vcur = 0
+        for idx, (k, v) in enumerate(entries):
+            b[key_start + kcur:key_start + kcur + len(k)] = k
+            vcur += len(v)
+            b[val_end - vcur:val_end - vcur + len(v)] = v
+            if fixed:
+                struct.pack_into("<HH", b, 56 + idx * 4, kcur, vcur)
+            else:
+                struct.pack_into("<HHHH", b, 56 + idx * 8, kcur, len(k), vcur, len(v))
+            kcur += len(k)
+        return seal(b)
+
+    # Layout:
+    # 0: NXSB, 1: nx_omap, 2: nx_omap_tree, 3: APSB, 4: vol_omap,
+    # 5: vol_omap_tree, 6: fs_root, 7: extent0 (first 4096 bytes),
+    # 8: decoy, 9: extent1 (remaining bytes), 10: unindexed
+    blocks = [bytes(bs) for _ in range(11)]
+
+    nx = bytearray(bs)
+    struct.pack_into("<Q", nx, 16, 1)
+    nx[32:36] = b"NXSB"
+    struct.pack_into("<I", nx, 36, bs)
+    struct.pack_into("<Q", nx, 160, 1)
+    struct.pack_into("<Q", nx, 184, 100)
+    blocks[0] = seal(nx)
+
+    nx_om = bytearray(bs)
+    struct.pack_into("<Q", nx_om, 48, 2)
+    blocks[1] = seal(nx_om)
+    blocks[2] = btree_leaf([
+        (struct.pack("<QQ", 100, 1), struct.pack("<IIQ", 0, bs, 3)),
+    ], fixed=True)
+
+    vol = bytearray(bs)
+    struct.pack_into("<Q", vol, 16, 1)
+    vol[32:36] = b"APSB"
+    struct.pack_into("<QQ", vol, 128, 4, 200)
+    struct.pack_into("<Q", vol, 264, extractor.APFS_FS_UNENCRYPTED)
+    blocks[3] = seal(vol)
+
+    vol_om = bytearray(bs)
+    struct.pack_into("<Q", vol_om, 48, 5)
+    blocks[4] = seal(vol_om)
+    blocks[5] = btree_leaf([
+        (struct.pack("<QQ", 200, 1), struct.pack("<IIQ", 0, bs, 6)),
+    ], fixed=True)
+
+    file_type = extractor.APFS_TYPE_FILE_EXTENT << 60
+    blocks[6] = btree_leaf([
+        (struct.pack("<QQ", file_type | (42 + i), n * length),
+         struct.pack("<QQ", length, block))
+        for i, file_extents in enumerate((extents, *more_files))
+        for length in [extent_blocks * bs if i else bs]
+        for n, block in enumerate(file_extents)
+    ])
+
+    blocks[7] = record[:bs]
+    blocks[8] = b"\x55" * bs
+    blocks[9] = record[bs:].ljust(bs, b"\x00")
+    blocks[10] = unindexed.ljust(bs, b"\x00")
+    return b"".join(blocks)
 
 
 class CalibrationExtractorTests(unittest.TestCase):
@@ -317,6 +407,88 @@ class CalibrationExtractorTests(unittest.TestCase):
             extractor.write_private(output, b"sample")
             self.assertEqual(output.read_bytes(), b"sample")
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+
+    def scan_image(self, image):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "isc.img"
+            source.write_bytes(image)
+            return extractor.scan_apfs_input(source), extractor.scan_input(source)
+
+    def test_reassembles_fragmented_fscl_record_from_apfs_container(self):
+        # The FSCl comb record spans 2 non-contiguous physical blocks, so raw
+        # linear scanning cannot find it while APFS extent reading does.
+        record = fragmented_record()
+        self.assertGreater(len(record), 4096)
+        found = [(7 * 4096, record)]
+        self.assertEqual(self.scan_image(apfs_image(record)), (found, found))
+
+    def test_contiguous_apfs_record_is_found_once(self):
+        record = synthetic_record()
+        found = [(7 * 4096, record)]
+        self.assertEqual(self.scan_image(apfs_image(record, extents=(7,))), (found, found))
+
+    def test_apfs_record_does_not_hide_a_different_linear_one(self):
+        # An unindexed FSC2 next to an indexed FSCl stays ambiguous.
+        record, other = fragmented_record(), synthetic_fsc2_image()
+        image = apfs_image(record, other)
+        indexed = [(7 * 4096, record)]
+        self.assertEqual(self.scan_image(image), (indexed, indexed + [(10 * 4096, other)]))
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory) / "isc.img", Path(directory) / "out.bin"
+            source.write_bytes(image)
+            args = extractor.argparse.Namespace(input=source, output=output)
+            with patch.object(extractor, "parse_args", return_value=args), \
+                    contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(extractor.main(), 1)
+            self.assertIn("different calibrations", errors.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_apfs_files_sharing_their_first_block_stay_separate(self):
+        # Like a clone with one block rewritten: the second file swaps in block 8.
+        record = fragmented_record()
+        image = bytearray(apfs_image(record, more_files=((7, 8),)))
+        other = record[4096:].replace(b"x", b"y")
+        image[8 * 4096:9 * 4096] = other.ljust(4096, b"\x00")
+        found = [(7 * 4096, record), (7 * 4096, record[:4096] + other)]
+        self.assertEqual(self.scan_image(bytes(image)), (found, found))
+
+    def test_apfs_files_larger_than_their_container_are_refused(self):
+        # Files share their blocks, so only the bytes exceed the 10-block container.
+        record = synthetic_record()
+        found = [(7 * 4096, record)]
+        image = apfs_image(record, extents=(7,), more_files=((7,),) * 4, extent_blocks=2)
+        self.assertEqual(self.scan_image(image), (found, found))
+        image = apfs_image(record, extents=(7,), more_files=((7,),) * 5, extent_blocks=2)
+        with self.assertRaisesRegex(RuntimeError, "exceed their container"):
+            self.scan_image(image)
+
+    def test_apfs_scan_limits_do_not_leave_only_the_linear_record(self):
+        # An indexed fragmented calibration next to an unindexed FSC2 is ambiguous.
+        # Dropping the indexed one at a limit would leave one candidate to accept.
+        record, other = fragmented_record(), synthetic_fsc2_image()
+        for limit, nodes, clones in (("exceed their container", extractor.APFS_MAX_NODES, 8),
+                                     ("more APFS extents", extractor.APFS_MAX_NODES, 16),
+                                     ("node budget", 1, 0)):
+            image = apfs_image(record, other, more_files=((7,),) * clones, extent_blocks=2)
+            with self.subTest(limit), patch.object(extractor, "APFS_MAX_NODES", nodes), \
+                    tempfile.TemporaryDirectory() as directory:
+                source, output = Path(directory) / "isc.img", Path(directory) / "out.bin"
+                source.write_bytes(image)
+                args = extractor.argparse.Namespace(input=source, output=output)
+                with patch.object(extractor, "parse_args", return_value=args), \
+                        contextlib.redirect_stderr(io.StringIO()) as errors, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(extractor.main(), 1)
+                self.assertIn(limit, errors.getvalue())
+                self.assertFalse(output.exists())
+
+    def test_apfs_holes_and_excess_extents_are_refused(self):
+        record = fragmented_record()
+        for extents in ((7, 0), (7, 99)):
+            with self.subTest(extents=extents):
+                self.assertEqual(self.scan_image(apfs_image(record, extents=extents)), ([], []))
+        with self.assertRaisesRegex(RuntimeError, "more APFS extents"):
+            self.scan_image(apfs_image(record, extents=(7, 9) * 6))
 
 
 if __name__ == "__main__":
