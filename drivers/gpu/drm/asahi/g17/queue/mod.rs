@@ -275,9 +275,10 @@ impl<B: Backend> Queue<B> {
         let index = engine.index();
         let other = 1 - index;
         if let Validated::Render { ray_query, .. } = command {
-            let blocks = self
-                .backend
-                .render_scs_blocks(ray_query.map(|stage| stage.scratch.pages()))?;
+            let pages = ray_query
+                .as_deref()
+                .map_or([0, 0], |stages| stages.map(|stage| stage.scratch.pages()));
+            let blocks = self.backend.render_scs_blocks(pages)?;
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
