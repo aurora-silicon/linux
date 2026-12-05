@@ -751,6 +751,21 @@ static int of_platform_notify(struct notifier_block *nb,
 		platform_device_put(pdev_parent);
 
 		if (pdev == NULL) {
+			/*
+			 * Another creator may have taken the node after the
+			 * check above. It holds OF_POPULATED while it registers
+			 * and clears it if that fails; its device counts only
+			 * once device_add() has completed, which sets
+			 * ready_to_probe after its last step that can fail.
+			 */
+			pdev = of_find_device_by_node(rd->dn);
+			if (pdev && of_node_check_flag(rd->dn, OF_POPULATED) &&
+			    dev_ready_to_probe(&pdev->dev) &&
+			    !dev_of_node_reused(&pdev->dev)) {
+				platform_device_put(pdev);
+				return NOTIFY_OK;
+			}
+			platform_device_put(pdev);
 			pr_err("%s: failed to create for '%pOF'\n",
 					__func__, rd->dn);
 			/* of_platform_device_create tosses the error code */
