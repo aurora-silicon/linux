@@ -201,10 +201,11 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 934 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&pcie1_dart 15>;
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
 		status = "disabled";
 	};
 
-	/* Keep disabled: ASPM L1.2 stalls and faults Wi-Fi DART stream 15 (#3345). */
 	apcie0_piodma: dma-controller@594010000 {
 		compatible = "apple,t8122-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x5 0x94010000 0x0 0x4000>,
@@ -213,7 +214,9 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 925 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&pcie0_dart 15>;
-		status = "disabled";
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
+		status = "okay";
 	};
 
 	atc0_dpin0: displayport@701e50000 {
