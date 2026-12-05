@@ -878,9 +878,16 @@ class TriggerTests(unittest.TestCase):
         ok_sep = device_tree(self.root / 'ok-sep')
         (ok_sep / 'soc' / 'sep@3aa600000' / 'status').write_bytes(b'okay\0')
         self.assertTrue(self.needed(ok_sep))
+        ok_link = self.root / 'ok-sep-link'
+        ok_link.symlink_to(ok_sep, target_is_directory=True)
+        self.assertTrue(self.needed(ok_link))
+        disabled_bus_link = self.root / 'disabled-bus-link'
+        disabled_bus_link.symlink_to(disabled_bus, target_is_directory=True)
+        self.assertFalse(self.needed(disabled_bus_link))
         (self.run / helper.REFUSED).write_text('sensor: LOAD_CALIBRATION refused\n')
         self.assertFalse(self.needed(no_sep))
         self.assertTrue(self.needed(ok_sep))
+        self.assertTrue(self.needed(ok_link))
 
     def test_a_refusal_runs_it_once_per_boot(self):
         self.files.write_text('')

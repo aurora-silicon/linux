@@ -34,7 +34,7 @@ node_enabled() {
 
 sep_present() {
     [ -d "$dt" ] || return 1
-    find "$dt" -name compatible -type f 2>/dev/null | (
+    find -H "$dt" -name compatible -type f 2>/dev/null | (
         while IFS= read -r compat; do
             if tr '\0' '\n' <"$compat" 2>/dev/null | grep -qx 'apple,sep'; then
                 if node_enabled "${compat%/compatible}"; then
