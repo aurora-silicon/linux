@@ -937,6 +937,11 @@ static bool stage2_pte_cacheable(struct kvm_pgtable *pgt, kvm_pte_t pte)
 	return kvm_pte_valid(pte) && memattr == KVM_S2_MEMATTR(pgt, NORMAL);
 }
 
+bool kvm_pgtable_stage2_pte_is_normal(struct kvm_pgtable *pgt, kvm_pte_t pte)
+{
+	return stage2_pte_cacheable(pgt, pte);
+}
+
 static bool stage2_pte_executable(kvm_pte_t pte)
 {
 	enum kvm_pgtable_prot prot = kvm_pgtable_stage2_pte_prot(pte);
@@ -1515,6 +1520,26 @@ static int stage2_block_get_nr_page_tables(s8 level)
 	};
 }
 
+/*
+ * The memory type of a leaf, as the protection flags that
+ * stage2_set_prot_attr() turns back into it.
+ */
+static enum kvm_pgtable_prot stage2_pte_memattr_prot(struct kvm_pgtable *pgt,
+						     kvm_pte_t pte)
+{
+	kvm_pte_t memattr = pte & KVM_PTE_LEAF_ATTR_LO_S2_MEMATTR;
+
+	if ((pgt->flags & KVM_PGTABLE_S2_AS_S1) ||
+	    memattr == KVM_S2_MEMATTR(pgt, NORMAL))
+		return 0;
+
+	if (memattr == KVM_S2_MEMATTR(pgt, NORMAL_NC))
+		return KVM_PGTABLE_PROT_NORMAL_NC;
+
+	/* The only other type stage2_set_prot_attr() installs is Device. */
+	return KVM_PGTABLE_PROT_DEVICE;
+}
+
 static int stage2_split_walker(const struct kvm_pgtable_visit_ctx *ctx,
 			       enum kvm_pgtable_walk_flags visit)
 {
@@ -1561,7 +1586,9 @@ static int stage2_split_walker(const struct kvm_pgtable_visit_ctx *ctx,
 
 	mmu = container_of(mc, struct kvm_s2_mmu, split_page_cache);
 	phys = kvm_pte_to_phys(pte);
-	prot = kvm_pgtable_stage2_pte_prot(pte);
+	/* The child entries keep the memory type of the block. */
+	prot = kvm_pgtable_stage2_pte_prot(pte) |
+	       stage2_pte_memattr_prot(mmu->pgt, pte);
 
 	childp = kvm_pgtable_stage2_create_unlinked(mmu->pgt, phys,
 						    level, prot, mc, force_pte);

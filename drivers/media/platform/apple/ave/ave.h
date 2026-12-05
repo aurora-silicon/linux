@@ -809,6 +809,7 @@ enum ave_codec ave_ctx_codec(struct ave_ctx *ctx);
 int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx);
 int ave_session_reopen(struct ave_ctx *ctx);
 void ave_job_fail(struct ave_ctx *ctx, int err);
+void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence);
 
 /* ave-mctf.c, ave-mctf-v4l2.c */
 int ave_mctf_check_build(struct ave_dev *ave);

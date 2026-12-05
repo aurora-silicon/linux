@@ -305,10 +305,100 @@ static void set_mac_state_test(struct kunit *test)
 	free_netdev(netdev);
 }
 
+static atomic_t s2idle_test_work_runs;
+
+static void s2idle_test_work(struct work_struct *work)
+{
+	atomic_inc(&s2idle_test_work_runs);
+}
+
+static void rx_poll_recheck_test(struct kunit *test)
+{
+	/* Clean drain followed by new RX or TX completions must reschedule NAPI. */
+	KUNIT_EXPECT_TRUE(test, rx_poll_recheck_needed(false, false, false, false, false,
+						       true, true, false, false));
+	KUNIT_EXPECT_TRUE(test, rx_poll_recheck_needed(false, false, false, false, false,
+						       false, false, true, true));
+	KUNIT_EXPECT_TRUE(test, rx_poll_recheck_needed(false, false, false, false, false,
+						       true, true, true, true));
+
+	/* Idle rings after clean drain stay complete. */
+	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, false, false, false,
+							true, false, true, false));
+
+	/* Early-stopped drains (bad descriptor / full post ring) must not spin NAPI. */
+	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, false, false, false,
+							false, true, false, false));
+	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, false, false, false,
+							false, false, false, true));
+
+	/* Paused, stopping, sleeping, or faulted transport must never reschedule. */
+	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(true, false, false, false, false,
+							true, true, true, true));
+	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, true, false, false, false,
+							true, true, true, true));
+	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, true, false, false,
+							true, true, true, true));
+	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, false, true, false,
+							true, true, true, true));
+	KUNIT_EXPECT_FALSE(test, rx_poll_recheck_needed(false, false, false, false, true,
+							true, true, true, true));
+}
+
+static void s2idle_resume_kick_test(struct kunit *test)
+{
+	struct centauri_t6050 c = {};
+	struct centauri_t6050_wifi *wifi;
+
+	KUNIT_EXPECT_TRUE(test, s2idle_resume_can_kick(true, false, false, false, false, false));
+	KUNIT_EXPECT_FALSE(test, s2idle_resume_can_kick(false, false, false, false, false, false));
+	KUNIT_EXPECT_FALSE(test, s2idle_resume_can_kick(true, true, false, false, false, false));
+	KUNIT_EXPECT_FALSE(test, s2idle_resume_can_kick(true, false, true, false, false, false));
+	KUNIT_EXPECT_FALSE(test, s2idle_resume_can_kick(true, false, false, true, false, false));
+	KUNIT_EXPECT_FALSE(test, s2idle_resume_can_kick(true, false, false, false, true, false));
+	KUNIT_EXPECT_FALSE(test, s2idle_resume_can_kick(true, false, false, false, false, true));
+
+	/* NULL c->wifi is a safe no-op. */
+	centauri_t6050_wifi_s2idle_resume(&c);
+
+	wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	mutex_init(&wifi->lock);
+	INIT_WORK(&wifi->link_work, s2idle_test_work);
+	c.wifi = wifi;
+
+	/* Live configured Wi-Fi invalidates stale RSSI and schedules link_work. */
+	atomic_set(&s2idle_test_work_runs, 0);
+	wifi->configured = true;
+	wifi->station_signal_valid = true;
+	centauri_t6050_wifi_s2idle_resume(&c);
+	flush_work(&wifi->link_work);
+	KUNIT_EXPECT_FALSE(test, wifi->station_signal_valid);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s2idle_test_work_runs), 1);
+
+	/* Paused or faulted state must stay quiesced across s2idle resume. */
+	atomic_set(&s2idle_test_work_runs, 0);
+	wifi->data_paused = true;
+	wifi->station_signal_valid = true;
+	centauri_t6050_wifi_s2idle_resume(&c);
+	flush_work(&wifi->link_work);
+	KUNIT_EXPECT_TRUE(test, wifi->station_signal_valid);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s2idle_test_work_runs), 0);
+
+	wifi->data_paused = false;
+	wifi->command_failed = true;
+	centauri_t6050_wifi_s2idle_resume(&c);
+	flush_work(&wifi->link_work);
+	KUNIT_EXPECT_TRUE(test, wifi->station_signal_valid);
+	KUNIT_EXPECT_EQ(test, atomic_read(&s2idle_test_work_runs), 0);
+}
+
 static struct kunit_case centauri_t6050_wifi_test_cases[] = {
 	KUNIT_CASE_PARAM(connect_classify_test, connect_case_gen_params),
 	KUNIT_CASE(connect_band_test),
 	KUNIT_CASE(connect_roam_state_test),
+	KUNIT_CASE(rx_poll_recheck_test),
+	KUNIT_CASE(s2idle_resume_kick_test),
 	KUNIT_CASE(set_mac_state_test),
 	{}
 };
