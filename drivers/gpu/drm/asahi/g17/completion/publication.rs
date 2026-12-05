@@ -58,6 +58,9 @@ struct Link {
     // Reuse an already-consumed link as a traversal frame instead of recursing
     // or allocating when publication unlocks a long chain of ready successors.
     resume: Links,
+    /// One unit of the queue budget ([`Prepared::with_charges`]), given back with the link's
+    /// memory: delivered, dropped unused, or freed with a queue.
+    charge: Option<crate::g17::queue::budget::Charge>,
 }
 
 struct State {
@@ -545,10 +548,21 @@ impl Prepared {
                 result: Ok(()),
                 next: None,
                 resume: None,
+                charge: None,
             }, GFP_KERNEL)?;
             links.push((predecessor.clone(), link), GFP_KERNEL)?;
         }
         Ok(Self { target, links })
+    }
+
+    /// Charges each link one unit of `budget`, given back when the link is freed (delivered or
+    /// dropped unused), not when the publication goes: its queue's frontier keeps that until the
+    /// next submission, which may be waiting for these units.
+    pub(crate) fn with_charges(mut self, budget: &Arc<crate::g17::queue::budget::Budget>) -> Self {
+        for (_, link) in self.links.iter_mut() {
+            link.charge = Some(budget.charge(1));
+        }
+        self
     }
 
     /// Called after all fallible scheduler setup and before any GPU publication.
@@ -631,6 +645,39 @@ mod tests {
             destinations: Destinations::empty(),
         };
         (Publication::new(output, status.clone(), has_outputs).unwrap(), handle)
+    }
+
+    #[test]
+    fn link_units_come_back_once_the_links_are_freed() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_pub_charge"), KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let budget = crate::g17::queue::budget::Budget::with_limit(1).unwrap();
+        let pair = || {
+            let (producer, _) = make_pub(&contexts, &status, true);
+            let (consumer, _) = make_pub(&contexts, &status, false);
+            Prepared::new(producer.clone(), core::iter::empty()).unwrap().activate();
+            Prepared::new(consumer.clone(), core::iter::once(&producer))
+                .unwrap()
+                .with_charges(&budget)
+                .activate();
+            (producer, consumer)
+        };
+        // Delivered: the consumer finishes first, so its link waits in the producer's successor
+        // list until the producer publishes. The units come back while `consumer` still holds the
+        // publication, as its queue's frontier does until the next submission.
+        let (producer, consumer) = pair();
+        assert!(budget.full());
+        consumer.finish(Ok([1, 2, 3, 4]));
+        assert!(budget.full());
+        producer.finish(Ok([5, 6, 0, 0]));
+        assert_eq!(budget.used(), 0);
+        // Dropped unused: the producer has published when the consumer finishes.
+        let (producer, consumer2) = pair();
+        assert!(budget.full());
+        producer.finish(Ok([5, 6, 0, 0]));
+        consumer2.finish(Ok([1, 2, 3, 4]));
+        assert_eq!(budget.used(), 0);
+        drop((consumer, consumer2));
     }
 
     #[test]
