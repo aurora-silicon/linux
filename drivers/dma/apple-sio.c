@@ -651,8 +651,9 @@ static int sio_t6041_check_boot_tables(struct device *dev)
 	u32 size[ARRAY_SIZE(sio_t6041_params)] = {};
 
 	if (sio_t6041_check_node(dev->of_node, addr, size)) {
-		/* T8140 still runs its firmware, and says so once it does. */
-		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio"))
+		/* T8140 and T8142 still run their firmware, and say so once they do. */
+		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio") &&
+		    !of_device_is_compatible(dev->of_node, "apple,t8142-sio"))
 			dev_err(dev, "boot tables are not T6041 SIO tables; leaving the SIO stopped\n");
 		return -ENODEV;
 	}
@@ -803,6 +804,12 @@ static const struct of_device_id sio_of_match[] = {
 	{ .compatible = "apple,t6050-sio", .data = &sio_hw_t6050 },
 	{ .compatible = "apple,t6041-sio", .data = &sio_hw_t6041 },
 	{ .compatible = "apple,t8140-sio", .data = &sio_hw_t8140 },
+	/*
+	 * T8142 (M5): the J813/J815 ADT describes the SIO tables as T8140's
+	 * (firmware remapped at 1 TiB, 48-byte ASC-wrapper tunables, 36-byte
+	 * DMA shim records).
+	 */
+	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8132 (M4): the J773g ADT describes the SIO tables as T8140's and
 	 * its DisplayPort audio channels alike ([2, 0, 0x800, 0x800, 0x800, 0]).

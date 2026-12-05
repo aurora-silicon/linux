@@ -295,6 +295,11 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
         // registered all the same, since the sleep driver's checks look for it.
         kernel::error::from_result(|| gpu.sleep_prepare(asc.cpu_control()).map(|_| 0))
     } else {
+        // SAFETY: `dev` is a valid bound device for the duration of `prepare`.
+        dev_warn!(
+            unsafe { kernel::device::Device::<kernel::device::Normal>::from_raw(dev) },
+            "GPU: deep sleep refused, legacy firmware backend has no deep-sleep support\n"
+        );
         EBUSY.to_errno()
     }
 }

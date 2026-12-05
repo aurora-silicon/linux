@@ -2930,6 +2930,7 @@
 	apple,platform-id = <5>;
 	/* ADT isp0 cam-connections-scheme */
 	apple,cam-connections-scheme = <0x10>;
+	apple,center-stage;
 	status = "okay";
 
 	/*
