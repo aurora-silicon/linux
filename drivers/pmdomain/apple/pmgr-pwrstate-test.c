@@ -382,6 +382,26 @@ static void pmgr_ps_power_on_no_reset_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
 }
 
+/* Reaching off with BUSY set pulses PS reset only on T8140 (macos_lower). */
+static void pmgr_ps_power_off_busy_macos_lower_only_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, false, &r);
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 0U);
+	KUNIT_EXPECT_TRUE(test, r->val & APPLE_PMGR_BUSY);
+
+	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_ACTIVE, true, &r);
+	ps->macos_lower = true;
+	r->latched = true;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_off(&ps->genpd), 0);
+	KUNIT_EXPECT_EQ(test, r->reset_writes, 1U);
+	KUNIT_EXPECT_FALSE(test, r->val & (APPLE_PMGR_BUSY | APPLE_PMGR_PS_RESET));
+}
+
 /*
  * Consumer-switched states: a state word at offset 0 whose actual state
  * follows the target (the history bits are set by a power-gate and cleared
@@ -1424,6 +1444,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_latch_sleep_test),
 	KUNIT_CASE(pmgr_ps_power_on_latch_sticky_test),
 	KUNIT_CASE(pmgr_ps_power_on_no_reset_test),
+	KUNIT_CASE(pmgr_ps_power_off_busy_macos_lower_only_test),
 	KUNIT_CASE(pmgr_ps_consumer_native_test),
 	KUNIT_CASE(pmgr_ps_consumer_retention_mask_test),
 	KUNIT_CASE(pmgr_ps_consumer_plain_test),

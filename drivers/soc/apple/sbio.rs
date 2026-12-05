@@ -1611,6 +1611,11 @@ impl SepData {
                     }
                     Ok(done) => {
                         dev_warn_ratelimited!(self.dev, "sbio: {} LOAD_CATACOMB refused with status {}\n", what, done.status);
+                        if id == crate::sbio::CatacombUser::MASTER.value()
+                            && done.status.answered().is_some()
+                        {
+                            self.stored_set_refused.store(true, Relaxed);
+                        }
                         RestoreOutcome::Failed
                     }
                     Err(e) => {
@@ -2370,6 +2375,14 @@ impl SepData {
                 self.dev,
                 "bringup: could not publish /dev/{}; a Touch ID lockout will last until a restart: {:?}\n",
                 bio::REARM_DEVICE_NAME,
+                e
+            );
+        }
+        if let Err(e) = self.register_pnon() {
+            dev_err_ratelimited!(
+                self.dev,
+                "bringup: could not publish /dev/{}: {:?}\n",
+                crate::pnon_dev::DEVICE_NAME,
                 e
             );
         }
@@ -3969,6 +3982,14 @@ impl SepData {
             let count = self.log_identity_count(c"after device-view synchronisation");
             dev_info_ratelimited!(self.dev, "sbio: device-view identity count {:?}, restore-ready before proof {}\n", count, self.templates_restored.load(Relaxed));
             match count {
+                Some(0) if self.stored_set_refused.load(Relaxed) => {
+                    self.templates_restored.store(false, Relaxed);
+                    diag::restore(diag::Restore::Refused);
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "Touch ID: the enclave refused the stored enrolment; it cannot be restored and has to be enrolled again\n"
+                    );
+                }
                 Some(0) => {
                     self.templates_restored.store(false, Relaxed);
                     diag::restore(diag::Restore::Empty);
@@ -5910,7 +5931,16 @@ impl SepData {
         bio::require_admin()?;
         bio::validate_enrol_start_arg(arg)?;
         self.require_linux_bio_lane()?;
-        if !bio::idle_for_mutation(&self.bio_session.lock()) { return Err(EBUSY); }
+        {
+            // When fprintd checks for a duplicate before an enrolment, it
+            // identifies the finger first. A no-match is reported before the
+            // verify worker saves the lockout record and collects the
+            // background result, so wait it out as ENROL_START does instead
+            // of refusing the enrolment with EBUSY.
+            let mut session = self.bio_session.lock();
+            self.wait_for_worker_exit(&mut session, false)?;
+            if !bio::idle_for_mutation(&session) { return Err(EBUSY); }
+        }
         if !sensor::is_bound() { return Err(ENODEV); }
         if !self.xart_writable() { return Err(EROFS); }
         let ids = self.enclave_identities_for(SBIO_PROBE_USER_ID).ok_or(EIO)?;

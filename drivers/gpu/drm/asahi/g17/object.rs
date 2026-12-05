@@ -254,6 +254,23 @@ impl KernelObject {
         }
     }
 
+    /// Updates a typed view in place without clearing it first, before publishing the object to
+    /// the firmware.
+    ///
+    /// Every `KernelObject` starts zero-initialized, so callers that reuse a slot only need to
+    /// overwrite or clear fields that may hold data from an earlier publication or firmware write.
+    pub(crate) fn edit<T: kernel::transmute::FromBytes>(
+        &mut self,
+        offset: usize,
+        update: impl FnOnce(&mut T) -> Result,
+    ) -> Result {
+        let ptr = self.aligned::<T>(offset)?;
+        // SAFETY: The checked view lies within the exclusively borrowed object. `FromBytes`
+        // guarantees any bit pattern in the existing bytes is a valid `T` with no interior
+        // mutability, and the closure cannot retain the reference.
+        unsafe { update(&mut *ptr) }
+    }
+
     /// Returns a reference-counted kernel mapping of the object.
     pub(crate) fn kernel_map(&self) -> Result<shmem::VMapOwned<gem::AsahiObject>> {
         self.obj.gem.owned_vmap()

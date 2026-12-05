@@ -38,15 +38,6 @@ static inline int dptx_service_bind(struct apple_epic_service *service,
 	return 0;
 }
 
-static inline int dptx_service_rebind(struct apple_epic_service *service,
-				      struct dptx_port *port, s64 unit)
-{
-	port->unit = unit;
-	/* No owner is published until OPEN and AFK publication succeed. */
-	service->cookie = port;
-	return 0;
-}
-
 static inline void dptx_service_publish(struct apple_epic_service *service)
 {
 	struct dptx_port *port = service->cookie;
@@ -65,9 +56,7 @@ static inline void dptx_service_unbind(struct apple_epic_service *service)
 
 	spin_lock_irqsave(&service->lock, flags);
 	if (port && port->service == service) {
-		/* Retain route eligibility across an authorized reset rebind. */
-		if (!READ_ONCE(port->rebind_allowed))
-			WRITE_ONCE(port->closed, true);
+		WRITE_ONCE(port->closed, true);
 		/* Make terminal state visible to readers of availability. */
 		smp_store_release(&port->enabled, false);
 		WRITE_ONCE(port->connected, false);

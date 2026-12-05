@@ -95,7 +95,10 @@ properties:
       the J714s) that the controller's LOCK command takes to unlock the
       commands that need it. These are its debug mode, for rearming the
       debug link after a sleep ended it, and a disconnect and reattach of
-      its partner (DISC).
+      its partner (DISC). It marks a port that may carry a debug link, and
+      whose partner the OS may replug on its own after a sleep. A port
+      without it needs no key here for a replug the user asks for, the key
+      is then the board number of the machine's compatible, reversed.
 
   apple,event-irq-in-sleep:
     type: boolean

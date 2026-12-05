@@ -109,6 +109,8 @@ pub(crate) enum Restore {
     Empty = 2,
     /// It lists some, but the restore could not be proven.
     Unproven = 3,
+    /// The enclave refused the stored enrolment; it has to be enrolled again.
+    Refused = 4,
 }
 
 /// Boot-time policy, without identity values or key material.

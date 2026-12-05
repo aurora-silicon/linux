@@ -94,7 +94,11 @@ impl Shared {
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS
         } else {
-            return;
+            let ms = firmware.power.startup_poll_ms();
+            if ms == 0 {
+                return;
+            }
+            u64::from(ms) * 1_000_000
         };
         self.mod_poll(kernel::time::msecs_to_jiffies((delay_ns / 1_000_000) as u32).max(1));
     }
@@ -121,6 +125,8 @@ impl Shared {
         let mut evented = false;
         let mut tail = 0u32;
         let mut housekeeping_deferred = false;
+        let mut any_done = false;
+        let mut went_idle = false;
         let mut step = 0u32;
         let mut rechecks = 0u32;
 
@@ -168,6 +174,7 @@ impl Shared {
                     // Idle: arm a delayed poll while DVFS utilization is decaying or a CLPC
                     // floor hold is still pending so both expire cleanly to idle power.
                     Ok(false) => {
+                        went_idle = true;
                         self.arm_idle_power_poll(firmware);
                         self.queue_owed_housekeeping(firmware);
                         if firmware.recovery.failed().is_some() {
@@ -189,6 +196,7 @@ impl Shared {
                 scrubs = firmware.slots.stage_and_take_scrubs(allow_stage);
                 self.sync_active_flights(firmware);
             }
+            any_done |= !done.is_empty();
             job::complete_all(done);
             self.enqueue_scrubs(scrubs);
             self.queue_feed();
@@ -237,9 +245,14 @@ impl Shared {
                     self.sync_active_flights(firmware);
                 }
             }
+            any_done |= !done.is_empty();
             job::complete_all(done);
         }
         drop(signalling);
+        // A render that displaces another VM's UMA pool ends in one of these too.
+        if any_done || went_idle {
+            self.arm_uma_shrink(super::pools::uma_shrink::IDLE_SHRINK_MS);
+        }
         self.notify_wedged();
     }
 
@@ -910,7 +923,7 @@ impl Firmware {
         rmb();
         for p in 0..super::hw::sizes::COMPUTE_PIPES {
             if let Some(f) = oldest_compute[p] {
-                if let Ok(obs) = self.graph.compute[p].fw_stamp.r32(0) {
+                if let Ok(obs) = self.graph.compute[p].user_stamp.r32(0) {
                     let reached = if compute_behind[p] {
                         stamp_reached(obs, f.target, self.engine.target[p])
                     } else {
@@ -1321,47 +1334,56 @@ impl Firmware {
                 .is_some()
                 || f.rec[2] != self.channels.producer(Channel::Compute);
             let g = &self.graph.compute[pipe];
-            if pipe_behind {
-                let tail = self.engine.target[pipe];
-                if !stamp_reached(g.fw_stamp.r32(0)?, f.target, tail)
-                    || !self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
+            let tail = self.engine.target[pipe];
+            let reached = |stamp: u32| {
+                if pipe_behind {
+                    stamp_reached(stamp, f.target, tail)
+                } else {
+                    stamp == f.target
+                }
+            };
+            // Compute `fw_stamp` is ASC-cached (`FwCoherent`), matching macOS 26B123. Normal
+            // flights fail fast on the uncached compute service stamp (`user_stamp`) and never
+            // read it. The service stamp alone authenticates the receipt: its target is this
+            // pipe's own ordinal, and the firmware stores it only after updating `fw_stamp` and
+            // after its last access to the command's work item, microsequence and UMA
+            // descriptor. The cached notifier record's context word is written back only when
+            // the record is unlinked, so the host cannot read it reliably. A command a recovery
+            // aborted may never get its service stamp: a suspect flight whose service stamp is
+            // stale syncs and checks `fw_stamp` as an independent stage witness, as suspect
+            // renders do below, so that it reaches the abort grace once its stage and queues
+            // passed, and not while it still runs.
+            let served = reached(g.service_stamp().read()?);
+            if !served {
+                if !f.recovery_suspect {
                     return Ok(Retirement::Pending);
                 }
-                rmb();
-                // The service stamp alone authenticates the receipt: its target is this pipe's
-                // own ordinal, and the firmware stores it only after its last access to the
-                // command's work item, microsequence and UMA descriptor. The cached notifier
-                // record's context word is written back only when the record is unlinked, so
-                // the host cannot read it reliably.
-                full &= stamp_reached(g.service_stamp().read()?, f.target, tail);
-            } else {
-                if g.fw_stamp.r32(0)? != f.target
-                    || !self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
+                g.fw_stamp.sync_for_cpu(0, 4)?;
+                if !reached(g.fw_stamp.r32(0)?) {
                     return Ok(Retirement::Pending);
                 }
-                rmb();
-                full &= g.service_stamp().read()? == f.target;
             }
+            let ring = if pipe_behind {
+                self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
+            } else {
+                self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
+            };
+            if !ring
+                || !(f.chan_settled
+                    || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
+            {
+                return Ok(Retirement::Pending);
+            }
+            rmb();
+            full &= served;
             let count = f.claims.slot_count as usize;
             full &= count != 0 && count == f.computes as usize;
             if full {
                 if f.job.resources.has_shared_compute_uma() {
-                    let last_vm_flight = !self.engine.flights.iter().enumerate().any(|(idx, o)| {
-                        idx != index && o.computes != 0 && Arc::ptr_eq(&o.job.vm, &f.job.vm)
-                    });
-                    if !f
-                        .job
-                        .resources
-                        .compute_uma_retired(f.computes, last_vm_flight)?
-                    {
-                        full = false;
-                    }
+                    // The VM-shared manager record is ASC-cached: its COMPLETED word is not
+                    // host-readable. The service stamp above, stored after the firmware's last
+                    // access to the command's work, microsequence and manager, and the GPU's end
+                    // tick below are the receipt.
                     if full {
                         for m in 0..count {
                             let k = f.claims.slot[m] as usize;
@@ -1609,8 +1631,8 @@ impl Firmware {
                 Ordering::Release,
             );
             shared
-                .base_render_quarantined
-                .store(self.slots.base_render_quarantined(), Ordering::Release);
+                .quarantined_render_mask
+                .store(self.slots.quarantined_render_mask(), Ordering::Release);
             shared
                 .quarantined_pb_mask
                 .store(self.pools.quarantined_mask(), Ordering::Release);
@@ -1663,7 +1685,13 @@ impl Firmware {
                 return;
             }
             if f.computes != 0 {
-                f.job.resources.note_compute_uma_retired(f.computes);
+                // UMA residency: this manager's commands (or this flight's private units) are
+                // done. The firmware saves and unbinds a manager with its last command.
+                if let Some(shared) = f.job.resources.shared_compute_uma() {
+                    self.slots
+                        .retire_compute_uma(&timestamp_claims, shared, f.computes);
+                }
+                self.slots.retire_private_uma(&timestamp_claims);
                 let p = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
                 for &stamp in &f.cstamp[..(f.computes as usize).min(f.cstamp.len())] {
                     self.recovery.last_retired.push(p, stamp);
@@ -1959,7 +1987,7 @@ impl Firmware {
         for p in 0..CP {
             if let Some(f) = fc[p] {
                 next_progress[p] = pending(
-                    g[p].fw_stamp.r32(0).unwrap_or(0),
+                    g[p].user_stamp.r32(0).unwrap_or(0),
                     f.target,
                     e.target[p],
                 );
@@ -2256,7 +2284,7 @@ impl Firmware {
 
         dev_info!(
             self.graph.dev.as_ref(),
-            "G16: {}: ctx={} prefixes={} n={} pipe={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
+            "G16: {}: ctx={} prefixes={} n={} pipe={} target={:#x} user={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
             what,
             f.map_or(0, |f| f.job.vm.slot),
             e.flights.len(),
@@ -2264,7 +2292,6 @@ impl Firmware {
             pipe,
             e.target[pipe],
             rd(&g.user_stamp, 0),
-            rd(&g.fw_stamp, 0),
             rd(&g.qstate, qstate::DONE),
             rd(&g.qstate, qstate::READ),
             rd(&g.qstate, qstate::WRITE),
@@ -2360,6 +2387,14 @@ impl Firmware {
             f,
             "resources: compute_cross_vm {} render_cross_vm {}",
             slots.cross_vm_retargets[0], slots.cross_vm_retargets[1]
+        )?;
+        writeln!(
+            f,
+            "compute_uma: rebuilds {} invalidations {} idle_invalidations {} reseeds {}",
+            slots.uma_rebuilds,
+            slots.uma_invalidations,
+            s.uma_idle_invalidations,
+            slots.uma_reseeds
         )?;
         writeln!(
             f,
@@ -2485,6 +2520,7 @@ impl Firmware {
             }
             writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
         }
+        super::pools::write_uma_shrink_stats(f)?;
         let p = &self.engine.prof;
         writeln!(
             f,

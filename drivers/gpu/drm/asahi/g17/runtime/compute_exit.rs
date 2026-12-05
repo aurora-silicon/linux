@@ -179,6 +179,7 @@ impl super::Registry {
         let mut matched = false;
         for entry in self.compute.iter_mut().flatten() {
             if let Some(mut queue) = entry.queue.as_deref_mut() {
+                queue.acknowledge_context_kill(cookie);
                 matched |= queue.acknowledge_exit(cookie);
             }
         }
@@ -376,7 +377,7 @@ impl Firmware {
         // killed before anything below can fail. Keep the killed graph until processor
         // stop, and the held render identities until this context's scheduler release
         // is consumed or processors stop.
-        context.note_kill_published();
+        context.note_kill_published(cookie);
         self.note_guilty_kill(context, hold, "compute exit");
         let mut queue = self.queues.compute[index]
             .as_mut()
@@ -603,7 +604,7 @@ impl Firmware {
         // Publication is irrevocable, so mark the context killed before anything below
         // can fail. The held pairs stay held until this context's scheduler release is
         // consumed (`release_killed_slots` at detach).
-        context.note_kill_published();
+        context.note_kill_published(cookie);
         self.note_guilty_kill(context, hold, "render kill");
         self.queues.teardown.record_render_kill(index, cookie, now)?;
         record_kill_wait(self.queues.teardown.take_kill_wait(index, now));

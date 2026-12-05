@@ -349,11 +349,11 @@ impl Resources<'_> {
             .expect("64-bit read failed!")
     }
 
-    /// The G14 Fender operating-point word: requested index in bits 3:0, request pending in
-    /// bit 4. Sampled while the firmware holds the GPU powered.
+    /// ID register +0x18: per-cluster engine counts in nibble pairs (see
+    /// `g14_v27_2_abi::g14x_kick_masks`).
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-    pub(crate) fn operating_point(&self) -> u32 {
-        self.sgx_read32::<0xd01000>()
+    pub(crate) fn id_unk18(&self) -> u32 {
+        self.sgx_read32::<ID_UNK18>()
     }
 
     /// Initialize the MMIO registers for the GPU.

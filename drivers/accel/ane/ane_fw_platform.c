@@ -47,6 +47,20 @@ static const u32 ane_t8122_power_words[] = {
 	0x438, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
+/* T6030 (M3 Pro) H15: six ADT windows (no second engine aux-3). */
+static const char * const ane_t6030_reg_names[] = {
+	"engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4",
+};
+
+static const u32 ane_t6030_reg_sizes[] = {
+	0x2000000, 0x18000, 0x4000, 0x24000, 0xf74000, 0x4000,
+};
+
+/* The same five domains; ANE_SYS sits at +0x498 in the T6030 PMGR. */
+static const u32 ane_t6030_power_words[] = {
+	0x498, 0xc008, 0xc000, 0xc010, 0xc018,
+};
+
 /* T8112 (M2): the legacy H14 windows: engine, PMGR, power gate set, fuse. */
 static const char * const ane_t8112_reg_names[] = {
 	"engine", "pmgr", "set", "fuse",
@@ -191,6 +205,64 @@ const struct ane_fw_platform ane_t8112_platform = {
 	.boot_qualified = true,
 	.firmware_preloaded = true,
 	.safe_reset = false,
+};
+
+/*
+ * M3 Pro (T6030): H15 engine running the macOS 27.2 (26B123) firmware on the
+ * shared H16 backend, matching T8122 with six ADT reg windows, ANE_SYS at
+ * PMGR +0x498, and PWGATE at aux-0 +0x2b6c on the ANE_CPU domain (index 1).
+ * Cold restart + program replay across sleep.
+ */
+const struct ane_fw_platform ane_t6030_platform = {
+	.h16_profiles = ane_t6030_profiles_26b123,
+	.h16_profile_count = ARRAY_SIZE(ane_t6030_profiles_26b123),
+	.h16_mmio = ane_h15_mmio_t8122,
+	.h16_mmio_count = ARRAY_SIZE(ane_h15_mmio_t8122),
+	.dart_params = 0x8,
+	.dapf_dart = 0,
+	.dapf_offset = 0x4000,
+	.dapf_size = SZ_16K,
+	.dapf_count = 5,
+	.soc = 0x6030,
+	.chip_family = 15,
+	.ane_type = 0xc0,
+	.hwx_subtype = 6,
+	.task_generation = 15,
+	.interrupt_count = 1,
+	.irq_role = ANE_FW_IRQ_UNKNOWN,
+	.owner = ANE_FW_OWNER_AP,
+	.reg_names = ane_t6030_reg_names,
+	.reg_sizes = ane_t6030_reg_sizes,
+	.reg_count = ARRAY_SIZE(ane_t6030_reg_names),
+	.wrapper = 0x1400000,
+	.mailbox = 0x1408000,
+	.scratch = 0x1840050,
+	.doorbell = 0x1844000,
+	.irq_status = 0x184c000,
+	.irq_ack = 0x1850000,
+	.power_words = ane_t6030_power_words,
+	.power_count = ARRAY_SIZE(ane_t6030_power_words),
+	.pwgate_window = "aux-0",
+	.pwgate_offset = 0x2b6c,
+	.pwgate_domain = 1,
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x10000000000, 0x100000c8000 },
+	.preload_size = { 0xc8000, 0x2a4000 },
+	.stream_mask = BIT(0),
+	.sleep_cold = true,
+	.boot_qualified = true,
+	.firmware_preloaded = true,
+	.safe_reset = false,
+	.require_cold_boot = true,
+};
+
+/*
+ * M3 Max (T6031, also the T6034 package and both dies of T6032): unqualified
+ * until its preload pin, DAPF set and power sequencing are verified on
+ * hardware.
+ */
+const struct ane_fw_platform ane_t6031_platform = {
+	.soc = 0xe0,
 };
 
 const struct ane_fw_platform ane_h16_platform = {
@@ -362,6 +434,7 @@ const struct ane_fw_platform ane_h17_platform = {
 	.hwx_subtype = 9,						\
 	.task_generation = 19,						\
 	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
 	.reg_names = ane_h17_reg_names,					\
 	.reg_sizes = ane_h17_reg_sizes,					\
@@ -749,6 +822,10 @@ int ane_fw_platform_preflight(struct platform_device *pdev,
 	if (of_property_read_bool(np, "apple,exclave-assigned")) {
 		dev_info(dev, "ANE: exclave-assigned device has no Linux ownership provider\n");
 		return -EOPNOTSUPP;
+	}
+	if (soc->require_cold_boot && !ane_fw_raw_boot()) {
+		dev_info(dev, "ANE: cold-boot ownership evidence missing; refusing preload boot\n");
+		return -ENODEV;
 	}
 
 	if (!of_property_read_bool(np, "apple,firmware-preloaded") ||

@@ -317,6 +317,12 @@
 			reg = <1>;
 			apple,smc = <&smc>;
 			/*
+			 * The ANE engine speed follows the P cluster (PACC_ANE),
+			 * plateauing from 3.648 GHz (higher OPPs add power with
+			 * no further ANE speedup).
+			 */
+			apple,ane-cpu-opp = <&t6050_p_opp_3648>;
+			/*
 			 * T6050 GPU busy-share memory-state ladder (common across
 			 * M5 Pro/Max/Ultra die 0): DCS 1, 2, 4, 6 and fabric
 			 * 0, 0, 0, 3 at 160, 500 and 800 permille. The top

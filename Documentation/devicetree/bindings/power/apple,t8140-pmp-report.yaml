@@ -258,6 +258,15 @@ patternProperties:
           switched with interrupts disabled. Setting the state takes a
           spinlock and polls the acknowledgment atomically.
 
+      apple,sleep-wakeup-path:
+        type: boolean
+        description:
+          The consumer of this entry can keep its firmware running through a
+          system sleep and is then on the wakeup path. The OS keeps the entry,
+          and the power states it is a child of, on through system sleep while
+          its consumer is on the wakeup path, as apple,sleep-wakeup-path does
+          for a PMGR power state.
+
     required:
       - compatible
       - reg
