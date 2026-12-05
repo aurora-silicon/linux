@@ -141,11 +141,61 @@ static void centauri_pm_preserves_retry_backoff_test(struct kunit *test)
 	cancel_delayed_work_sync(&c->recover_work);
 }
 
+static void centauri_ftab_validate_test(struct kunit *test)
+{
+	u8 buf[0x80] = {};
+	const char *reason = NULL;
+
+	/* Too small or wrong magic fails regardless of require_ticket. */
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, 0x2f, true, &reason), -EINVAL);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), false, &reason), -EINVAL);
+
+	memcpy(buf + CENTAURI_FTAB_MAGIC_OFF, "rkosftab", 8);
+
+	/* Oversized image is rejected even with valid magic. */
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, SZ_64M + 1, false, &reason), -EINVAL);
+
+	/* Raw FTAB with empty ticket slot: rejected for ROM boot, accepted for adoption. */
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), -EINVAL);
+	KUNIT_EXPECT_STREQ(test, reason, "FTAB has no ticket");
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), false, &reason), 0);
+
+	/* Half-populated ticket slot is rejected. */
+	put_unaligned_le32(0x40, buf + CENTAURI_FTAB_TICKET_OFF);
+	put_unaligned_le32(0, buf + CENTAURI_FTAB_TICKET_LEN);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), -EINVAL);
+	KUNIT_EXPECT_STREQ(test, reason, "FTAB ticket out of bounds");
+
+	put_unaligned_le32(0, buf + CENTAURI_FTAB_TICKET_OFF);
+	put_unaligned_le32(0x20, buf + CENTAURI_FTAB_TICKET_LEN);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), -EINVAL);
+
+	/* Ticket overlapping the FTAB header is rejected. */
+	put_unaligned_le32(0x20, buf + CENTAURI_FTAB_TICKET_OFF);
+	put_unaligned_le32(0x20, buf + CENTAURI_FTAB_TICKET_LEN);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), -EINVAL);
+
+	/* Ticket running past EOF or overflowing u32 is rejected. */
+	put_unaligned_le32(0x60, buf + CENTAURI_FTAB_TICKET_OFF);
+	put_unaligned_le32(0x21, buf + CENTAURI_FTAB_TICKET_LEN);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), -EINVAL);
+
+	put_unaligned_le32(0xfffffff0U, buf + CENTAURI_FTAB_TICKET_OFF);
+	put_unaligned_le32(0x20, buf + CENTAURI_FTAB_TICKET_LEN);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), -EINVAL);
+
+	/* Valid in-bounds stitched ticket passes. */
+	put_unaligned_le32(0x40, buf + CENTAURI_FTAB_TICKET_OFF);
+	put_unaligned_le32(0x40, buf + CENTAURI_FTAB_TICKET_LEN);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), 0);
+}
+
 static struct kunit_case centauri_pci_cases[] = {
 	KUNIT_CASE(centauri_pm_prepare_refuses_active_recovery_test),
 	KUNIT_CASE(centauri_pm_defers_and_requeues_recovery_test),
 	KUNIT_CASE(centauri_pm_cancels_pending_recovery_test),
 	KUNIT_CASE(centauri_pm_preserves_retry_backoff_test),
+	KUNIT_CASE(centauri_ftab_validate_test),
 	{}
 };
 
