@@ -142,9 +142,13 @@ impl SepData {
         msg: Message,
         img: &image::RequestImage,
     ) -> Option<SksOutcome> {
-        self.sks_exchange_patient(label, msg, img, 0, true)
+        self.sks_exchange_patient(label, msg, img, 0, true, false)
     }
 
+    /// `boot_policy`: hold the xART guard's boot-policy window open while
+    /// this request is in flight (the owner proof of `/dev/sep-pnon`). It is
+    /// opened under the exchange lock, so no other keystore request runs in
+    /// it.
     fn sks_exchange_patient(
         &self,
         label: &'static CStr,
@@ -152,6 +156,7 @@ impl SepData {
         img: &image::RequestImage,
         floor_ms: time::Msecs,
         condemn: bool,
+        boot_policy: bool,
     ) -> Option<SksOutcome> {
         let _exchange = self.sks_exchange_lock.lock();
         if !self.ool_registered(&self.ool_sks) {
@@ -184,6 +189,8 @@ impl SepData {
         } else {
             sized_ms
         };
+        let _window = boot_policy
+            .then(|| crate::xart_guard::BootPolicyWindow::open(timeout_ms.saturating_mul(2)));
         self.sks_arm();
         if self.send(msg).is_err() {
             self.sks_disarm();
@@ -740,6 +747,7 @@ impl SepData {
                 &request.img,
                 SKS_TIMEOUT_13_MS,
                 true,
+                false,
             )
         });
         let Some(out) = exchanged else {
@@ -847,6 +855,12 @@ impl SepData {
             Ok(r) => self.sks_exchange(r.name, r.msg, &r.img),
             Err(_) => None,
         }
+    }
+
+    /// As [`SepData::sks_send`], in the xART guard's boot-policy window.
+    pub(crate) fn sks_send_boot_policy(&self, req: Result<SksRequest>) -> Option<SksOutcome> {
+        let r = req.ok()?;
+        self.sks_exchange_patient(r.name, r.msg, &r.img, 0, true, true)
     }
 
     pub(crate) fn sks_designate_user_keybag(

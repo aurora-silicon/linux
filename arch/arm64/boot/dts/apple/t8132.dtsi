@@ -409,10 +409,16 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The PMP holds the clusters' die-temperature sensors at its
+		 * fast-die-ctrl-loop targets by publishing an effort per cluster,
+		 * which cpufreq enforces: EACC on lane 0, PACC on lane 1.
+		 */
 		cpufreq_e: performance-controller@210e20000 {
 			compatible = "apple,t8132-cluster-cpufreq", "apple,cluster-cpufreq";
 			reg = <0x2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			apple,fast-die-effort = <&pmp_report 0>;
 			status = "disabled";
 		};
 
@@ -420,6 +426,7 @@
 			compatible = "apple,t8132-cluster-cpufreq", "apple,cluster-cpufreq";
 			reg = <0x2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			apple,fast-die-effort = <&pmp_report 1>;
 			status = "disabled";
 		};
 
@@ -581,16 +588,19 @@
 
 		/*
 		 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]:
-		 * cluster-id 0 (E) at +0x0, 1 (P) at +0x60. iBoot sets E's only; a
-		 * board that sleeps enables this.
+		 * cluster-id 0 (E) at +0x0, 1 (P) at +0x60. iBoot sets E's only, and
+		 * deep sleep needs both.
 		 */
 		cluster_pwrgate: power-gate@380724000 {
 			compatible = "apple,t8132-cluster-pwrgate", "apple,cluster-pwrgate";
 			reg = <0x3 0x80724000 0x0 0x4>,
 			      <0x3 0x80724060 0x0 0x4>;
-			status = "disabled";
 		};
 
+		/*
+		 * On every board. One whose tree leaves out a part every deep
+		 * sleep needs keeps s2idle the default, and the driver names it.
+		 */
 		sleep: sleep-controller@380700000 {
 			compatible = "apple,t8132-sleep";
 			reg = <0x3 0x80700000 0x0 0x18000>,
@@ -636,7 +646,6 @@
 			apple,apcie = <&pcie0>;
 			/* The ADT has no no-restore-gpio-pins here: every pin goes back. */
 			apple,pinctrl = <&pinctrl_ap>;
-			status = "disabled";
 		};
 
 		wdt: watchdog@3882b0000 {
@@ -817,16 +826,21 @@
 			#iommu-cells = <1>;
 			apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
 			apple,dma-offset = /bits/ 64 <0x0>;
-			status = "disabled";
 		};
 
+		/* The enclave must take the sleep request, so its driver has to bind. */
 		sep: sep@3aa600000 {
 			compatible = "apple,sep";
 			reg = <0x3 0xaa600000 0x0 0x88000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
 			iommus = <&sep_dart 0>;
-			status = "disabled";
+			/*
+			 * Without a domain the driver tells the enclave at .suspend,
+			 * and a sleep refused after that finds it gated with its
+			 * mailbox gone.
+			 */
+			power-domains = <&ps_sep>, <&ps_gpio>;
 		};
 
 		sep_mbox: mbox@3aa608000 {
@@ -1438,12 +1452,44 @@
 #include "t8132-memory.dtsi"
 
 /*
+ * Per-channel DCS_CTL registers for the four populated T8132 DRAM channels
+ * (slots 0 and 2 on each AMCC). Kept in a child node rather than &mcc's reg
+ * array so retained older kernels still see only the two cache apertures;
+ * here and not in t8132-memory.dtsi so the legacy-loader adapter is unchanged.
+ */
+&mcc {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	ranges;
+
+	dcs@220400020 {
+		reg = <0x2 0x20400020 0x0 0x4>,
+		      <0x2 0x20800020 0x0 0x4>,
+		      <0x2 0x22400020 0x0 0x4>,
+		      <0x2 0x22800020 0x0 0x4>;
+		reg-names = "dcs0", "dcs2", "dcs4", "dcs6";
+	};
+};
+
+/*
  * The ANE engine speed follows the P cluster, with a plateau from 2.616 GHz.
  * Here and not in t8132-memory.dtsi: the legacy-loader adapter shares that
  * file without the CPU OPP tables.
  */
 &clpc {
 	apple,ane-cpu-opp = <&donan_p_opp_2616>;
+};
+
+/*
+ * An external pipe's PMC enables follow its SYS state, before its FE. Here and
+ * not in t8132-memory.dtsi: the legacy-loader adapter deletes both interfaces.
+ */
+&ps_dispext0_fe {
+	power-domains = <&ps_dispext0_sys>, <&pmc_dispext0>;
+};
+
+&ps_dispext1_fe {
+	power-domains = <&ps_dispext1_sys>, <&pmc_dispext1>;
 };
 
 #include "t8132-peripherals.dtsi"

@@ -90,6 +90,7 @@ struct ane_fw_platform {
 	 */
 	const char *pwgate_window;
 	u32 pwgate_offset;
+	u8 pwgate_domain;
 	/*
 	 * The ANE DARTs lose SID0's translation registers when the engine
 	 * powers off, and their own runtime resume runs before the ANE domains
@@ -104,6 +105,13 @@ struct ane_fw_platform {
 	bool boot_qualified;
 	bool firmware_preloaded;
 	bool safe_reset;
+	/*
+	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
+	 * before registering the driver or acquiring ANE power (T6030: an EL1
+	 * handoff can populate preload reservations and IOVAs without cold-boot
+	 * ownership).
+	 */
+	bool require_cold_boot;
 	/*
 	 * System sleep first takes the firmware out of Exclave mode
 	 * (EXCLAVE_MODE_STOP on the control ring) so that SUSPEND can run.
@@ -221,6 +229,7 @@ ane_fw_sleep_path(const struct ane_fw_platform *platform)
 extern const struct ane_fw_platform ane_h16_platform, ane_h17_platform, ane_t6050_platform,
 				    ane_t8142_platform;
 extern const struct ane_fw_platform ane_t8122_platform;
+extern const struct ane_fw_platform ane_t6030_platform, ane_t6031_platform;
 extern const struct ane_fw_platform ane_t8112_platform;
 extern const struct ane_fw_platform ane_t8132_platform;
 int ane_fw_platform_preflight(struct platform_device *pdev,
