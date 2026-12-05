@@ -65,8 +65,9 @@ POWER_MAP = [(0x3b50, 0x3b98, 8)] + fields([
     (0x2210, 0x2220), (0x22b0, 0x22c0), (0x22b4, 0x22c4), (0x22f8, 0x2308), (0x279e, 0x27ae),
     (0x2870, 0x2880), (0x2a3c, 0x2a64), (0x2b84, 0x2bac), (0x2b88, 0x2bb0), (0x2b8c, 0x2bb4),
     (0x2bcc, 0x2bf4), (0x2c40, 0x2c68), (0x2c44, 0x2c6c), (0x2c88, 0x2cb0)])
-# Words new in 26B123 that the host writes: the u64 crash copy buffer size at HW data 0xfa8.
-NEW_26B123 = {MAIN: [(0xfa8, 0x8000)]}
+# Words new in 26B123 that the host writes: u64 crash copy buffer size at HW data 0xfa8,
+# and u32 USC shader-core progress monitoring enable at HW data 0x277e.
+NEW_26B123 = {MAIN: [(0xfa8, 8, 0x8000), (0x277e, 4, 1)]}
 MOVED = {GLOBALS: GLOBALS_MAP, FIRMWARE_DATA: FIRMWARE_DATA_MAP, MAIN: MAIN_MAP,
          POWER_PERFORMANCE: POWER_MAP,
          # Main config: only the power-config pointer moves (16 bytes later).
@@ -121,18 +122,18 @@ def expect_initdata(old_image):
             assert not any(after[0x2c8:0x2d0])
             after[0x2c8:0x2d0] = old[MAIN][0xe88:0xe90]
         if index == POWER_PERFORMANCE:
-            # 26B123 power-up state selector (+0xa4) plus ADT-derived low-peak (PPM) limiter
-            # and average-power sampling filter words.
-            for at, value in ((0xa4, 1), (0xa80, 8), (0xa8c, 0x3f000000), (0xa94, 0x3f000000),
+            # 26B123 power-up words (+0x9c..+0xa8, +0xa4 selects the powered-up state) plus
+            # ADT-derived low-peak (PPM) limiter and average-power sampling filter words.
+            for at, value in ((0x9c, 1), (0xa0, 1), (0xa4, 1), (0xa8, 1), (0xa80, 8), (0xa8c, 0x3f000000), (0xa94, 0x3f000000),
                               (0xa9c, 0x3c86378d), (0xaa8, 0x47800000), (0xaac, 0x3f031200),
                               (0xad8, 0x10), (0xae0, 0x5dc00), (0x29e4, 116), (0x29f0, 0x3f772c23),
                               (0x29f8, 0x3d0d3dcb), (0x2b48, 8333), (0x2bbc, 0x46023400),
                               (0x2c10, 8333)):
                 assert not any(after[at:at + 4]), f'POWER_PERFORMANCE +{at:#x}'
                 struct.pack_into('<I', after, at, value)
-        for at, value in NEW_26B123.get(index, []):
-            assert not any(after[at:at + 8]), f'object {index} +{at:#x}'
-            struct.pack_into('<Q', after, at, value)
+        for at, width, value in NEW_26B123.get(index, []):
+            assert not any(after[at:at + width]), f'object {index} +{at:#x}'
+            struct.pack_into('<Q' if width == 8 else '<I', after, at, value)
         new.append(bytes(after))
     return b''.join(new)
 
@@ -199,6 +200,9 @@ def main():
     first = identity.index('pub(crate) struct FirmwareBuild {')
     source = (HERE / 'check-abi-26b123.rs').read_text().replace('@KERNEL@', str(root))
     source = source.replace('@FWID_BUILD@', identity[first:identity.index('\n}', first) + 2])
+    channel = (root / 'drivers/gpu/drm/asahi/g16/channel.rs').read_text()
+    ring = channel[channel.index('pub(crate) struct Ring {'):channel.index('    /// The producer')]
+    source = source.replace('@RING@', ring + '}')
     harness = out / 'check-abi-26b123.rs'
     harness.write_text(source)
     binary = out / 'check-abi-26b123'
