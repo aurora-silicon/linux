@@ -640,6 +640,65 @@ static void atcphy_test_update_port_unowed(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
 }
 
+/* Post-sleep SuperSpeed reapply runs only when needed and skips unowed retries */
+static void atcphy_test_sleep_ss_up(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_fixed_hub(test);
+	struct atcphy_test_steps *steps = atcphy_test_stub_steps(test);
+
+	/* Dead sleep state: skip until recovered */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB2;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->sleep_ss_down = true;
+	atcphy->sleep_dead = true;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_TRUE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "");
+
+	/* Fallback to USB2 during restore: second attempt reapplies USB3 */
+	atcphy->sleep_dead = false;
+	steps->mode_port_on = true;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g0m1");
+	KUNIT_EXPECT_FALSE(test, atcphy->usb3_port_off);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* Second attempt failing on mode configure does not schedule a USB retry */
+	memset(steps->log, 0, sizeof(steps->log));
+	atcphy->mode = APPLE_ATCPHY_MODE_USB2;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->sleep_ss_down = true;
+	steps->mode_port_on = false;
+	steps->mode_ret = -ETIMEDOUT;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g0m");
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* Second attempt failing before taking the port down leaves nothing to retry */
+	memset(steps->log, 0, sizeof(steps->log));
+	atcphy->usb3_port_off = false;
+	atcphy->sleep_ss_down = true;
+	steps->mode_ret = 0;
+	steps->pm_get_ret = -EAGAIN;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g");
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* Already in the target mode with PIPE routed: no mux update needed */
+	memset(steps->log, 0, sizeof(steps->log));
+	steps->pm_get_ret = 0;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	atcphy->sleep_ss_down = true;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "");
+}
+
 /* A mode the PHY cannot run is turned down before USB3 goes down for it */
 static void atcphy_test_update_unsupported(struct kunit *test)
 {
@@ -1822,6 +1881,7 @@ static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_update_port_owed),
 	KUNIT_CASE(atcphy_test_update_port_retry),
 	KUNIT_CASE(atcphy_test_update_port_unowed),
+	KUNIT_CASE(atcphy_test_sleep_ss_up),
 	KUNIT_CASE(atcphy_test_update_unsupported),
 	KUNIT_CASE(atcphy_test_update_port_taken),
 	KUNIT_CASE(atcphy_test_update_after_other),
