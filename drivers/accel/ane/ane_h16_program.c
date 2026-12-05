@@ -2535,31 +2535,38 @@ int ane_h16_session_enter_hold(struct ane_h16_session *s, bool nonblock,
 	for (;;) {
 		/* A parked engine comes up for its first request. */
 		if (READ_ONCE(s->parked) && s->ops->wake) {
-			ane_h16_session_wake_put(s, &held);
 			ret = s->ops->wake(s->ctx, wake_held ? &held : NULL);
-			if (ret && ret != -EAGAIN) {
+			if (ret) {
 				ane_h16_session_wake_put(s, &held);
-				return ret;
+				if (ret != -EAGAIN)
+					return ret;
 			}
 		}
-		/* Never carry a runtime-PM reference into a freezable sleep wait. */
-		if (held && READ_ONCE(s->asleep))
+		/*
+		 * While holding a wake runtime-PM reference, check admission
+		 * directly under s->lock and drop the reference after
+		 * unlocking on any path that still needs to wait, so the
+		 * caller never enters wait_event_freezable() with it held.
+		 */
+		if (held) {
+			mutex_lock(s->lock);
+			if (!s->asleep && !s->parked) {
+				if (wake_held)
+					*wake_held = true;
+				return 0;
+			}
+			mutex_unlock(s->lock);
 			ane_h16_session_wake_put(s, &held);
+		}
 		ret = wait_event_freezable(s->wake, !READ_ONCE(s->asleep) ||
 					   (READ_ONCE(s->parked) && s->ops->wake &&
 					    !READ_ONCE(s->wake_blocked)));
-		if (ret) {
-			ane_h16_session_wake_put(s, &held);
+		if (ret)
 			return ret;
-		}
 		mutex_lock(s->lock);
-		if (!s->asleep && !s->parked) {
-			if (wake_held)
-				*wake_held = held;
+		if (!s->asleep && !s->parked)
 			return 0;
-		}
 		mutex_unlock(s->lock);
-		ane_h16_session_wake_put(s, &held);
 	}
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_enter_hold);

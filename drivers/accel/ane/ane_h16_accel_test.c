@@ -5,6 +5,7 @@
  */
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/dma-fence-array.h>
 #include <linux/fs.h>
 #include <linux/kthread.h>
@@ -1314,6 +1315,7 @@ struct ane_h16_test_rpm_waker {
 	atomic_t puts;
 	bool put_while_locked;
 	bool race_sleep_once;
+	struct completion wake_done;
 	struct completion sleep_put;
 };
 
@@ -1339,11 +1341,14 @@ static int ane_h16_test_rpm_wake(void *ctx, bool *held)
 		*held = false;
 	if (!READ_ONCE(w->s->parked))
 		return 0;
+	if (READ_ONCE(w->s->wake_blocked))
+		return -EAGAIN;
 	atomic_inc(&w->wakes);
 	atomic_inc(&w->rpm_refs);
 	WRITE_ONCE(w->s->parked, false);
 	if (xchg(&w->race_sleep_once, false)) {
 		/* System sleep raced in right as the wake completed. */
+		WRITE_ONCE(w->s->wake_blocked, true);
 		WRITE_ONCE(w->s->asleep, true);
 	} else {
 		WRITE_ONCE(w->s->asleep, false);
@@ -1351,9 +1356,11 @@ static int ane_h16_test_rpm_wake(void *ctx, bool *held)
 	wake_up_all(&w->s->wake);
 	if (held) {
 		*held = true;
+		complete(&w->wake_done);
 		return 0;
 	}
 	ane_h16_test_rpm_wake_put(w);
+	complete(&w->wake_done);
 	return 0;
 }
 
@@ -1366,6 +1373,8 @@ static const struct ane_h16_session_ops ane_h16_test_rpm_wake_ops = {
 
 struct ane_h16_test_enter_holder {
 	struct ane_h16_session *s;
+	struct ane_h16_test_rpm_waker *w;
+	struct task_struct *task;
 	struct completion done;
 	bool held;
 	int ret;
@@ -1379,7 +1388,51 @@ static int ane_h16_test_enter_hold_thread(void *data)
 	if (!h->ret)
 		mutex_unlock(h->s->lock);
 	complete(&h->done);
+	set_current_state(TASK_INTERRUPTIBLE);
+	while (!kthread_should_stop()) {
+		schedule();
+		set_current_state(TASK_INTERRUPTIBLE);
+	}
+	__set_current_state(TASK_RUNNING);
 	return 0;
+}
+
+static void ane_h16_test_enter_hold_stop(struct ane_h16_test_enter_holder *h)
+{
+	if (IS_ERR_OR_NULL(h->task))
+		return;
+	if (!completion_done(&h->done)) {
+		WRITE_ONCE(h->w->race_sleep_once, false);
+		WRITE_ONCE(h->s->wake_blocked, false);
+		WRITE_ONCE(h->s->parked, false);
+		WRITE_ONCE(h->s->asleep, false);
+		wake_up_all(&h->s->wake);
+	}
+	kthread_stop(h->task);
+	h->task = NULL;
+}
+
+static void ane_h16_test_enter_hold_cleanup(void *arg)
+{
+	struct ane_h16_test_enter_holder *h = arg;
+
+	ane_h16_test_enter_hold_stop(h);
+	ane_h16_session_wake_put(h->s, &h->held);
+}
+
+static bool ane_h16_test_has_waiter(wait_queue_head_t *wq)
+{
+	/* Unlocked peek: polled only until the waiter has gone to sleep there. */
+	return waitqueue_active(wq);
+}
+
+static bool ane_h16_test_wait_for_waiter(wait_queue_head_t *wq)
+{
+	unsigned long deadline = jiffies + HZ;
+
+	while (!ane_h16_test_has_waiter(wq) && time_before(jiffies, deadline))
+		usleep_range(100, 500);
+	return ane_h16_test_has_waiter(wq);
 }
 
 /*
@@ -1387,7 +1440,8 @@ static int ane_h16_test_enter_hold_thread(void *data)
  * admission lets the engine re-park in the window before the caller takes the
  * session lock. Verify that wake() hands its reference through admission for
  * LOAD, EXPORT_DMABUF and H16_EXEC_SYNC, drops it with no session lock held
- * on both success and failure, and releases it before waiting out system sleep.
+ * on both success and failure, and releases it before waiting out system sleep
+ * whether sleep races in during wake() or after wake() returns.
  */
 static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 {
@@ -1399,6 +1453,7 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	struct task_struct *thread;
 	void *in_cpu, *out_cpu;
 	unsigned long waited;
+	int wakes_before;
 
 	KUNIT_ASSERT_NOT_NULL(test, n);
 	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
@@ -1407,7 +1462,16 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, eh);
 	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
 	w->s = &n->s;
+	init_completion(&w->wake_done);
 	init_completion(&w->sleep_put);
+	eh->s = &n->s;
+	eh->w = w;
+	init_completion(&eh->done);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  ane_h16_test_enter_hold_cleanup,
+						  eh),
+			0);
 	n->s.ops = &ane_h16_test_rpm_wake_ops;
 	n->s.ctx = w;
 	n->s.parked = true;
@@ -1471,25 +1535,89 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	 * reference must be dropped before entering the freezable sleep wait.
 	 */
 	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	reinit_completion(&w->wake_done);
 	reinit_completion(&w->sleep_put);
+	reinit_completion(&eh->done);
+	eh->ret = -EINVAL;
+	eh->held = false;
 	WRITE_ONCE(w->race_sleep_once, true);
-	WRITE_ONCE(n->s.wake_blocked, true);
-	eh->s = &n->s;
-	init_completion(&eh->done);
 	thread = kthread_run(ane_h16_test_enter_hold_thread, eh, "ane-h16-test-hold");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
+	eh->task = thread;
 	waited = wait_for_completion_timeout(&w->sleep_put, HZ * 5);
 	KUNIT_EXPECT_GT(test, waited, 0UL);
+	if (waited)
+		KUNIT_EXPECT_TRUE(test, ane_h16_test_wait_for_waiter(&n->s.wake));
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
 	KUNIT_EXPECT_FALSE(test, completion_done(&eh->done));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
 
 	/* System sleep ends: waiter wakes again and returns holding the wake ref. */
 	WRITE_ONCE(n->s.wake_blocked, false);
 	wake_up_all(&n->s.wake);
 	waited = wait_for_completion_timeout(&eh->done, HZ * 5);
+	ane_h16_test_enter_hold_stop(eh);
 	KUNIT_ASSERT_GT(test, waited, 0UL);
 	KUNIT_EXPECT_EQ(test, eh->ret, 0);
 	KUNIT_EXPECT_TRUE(test, eh->held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 1);
+	ane_h16_session_wake_put(&n->s, &eh->held);
+	KUNIT_EXPECT_FALSE(test, eh->held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+
+	/*
+	 * 6. Later sleep transition race: system sleep closes admission after
+	 * ops->wake() returns with !asleep && !parked and before the caller
+	 * checks admission / enters wait_event_freezable(). Hold s->lock across
+	 * ops->wake() to close admission deterministically in that window.
+	 */
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	reinit_completion(&w->wake_done);
+	reinit_completion(&w->sleep_put);
+	reinit_completion(&eh->done);
+	wakes_before = atomic_read(&w->wakes);
+	eh->ret = -EINVAL;
+	eh->held = false;
+	mutex_lock(n->s.lock);
+	thread = kthread_run(ane_h16_test_enter_hold_thread, eh, "ane-h16-test-hold");
+	if (IS_ERR(thread)) {
+		mutex_unlock(n->s.lock);
+		KUNIT_FAIL(test, "failed to start waiter kthread");
+		return;
+	}
+	eh->task = thread;
+	waited = wait_for_completion_timeout(&w->wake_done, HZ * 5);
+	if (waited) {
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.asleep));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.parked));
+		KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 1);
+		WRITE_ONCE(n->s.wake_blocked, true);
+		WRITE_ONCE(n->s.asleep, true);
+	}
+	mutex_unlock(n->s.lock);
+	if (!waited)
+		ane_h16_test_enter_hold_stop(eh);
+	KUNIT_ASSERT_GT(test, waited, 0UL);
+
+	waited = wait_for_completion_timeout(&w->sleep_put, HZ * 5);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	if (waited)
+		KUNIT_EXPECT_TRUE(test, ane_h16_test_wait_for_waiter(&n->s.wake));
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), wakes_before + 1);
+	KUNIT_EXPECT_FALSE(test, completion_done(&eh->done));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+
+	/* System sleep ends: waiter re-wakes and admits holding the wake ref. */
+	WRITE_ONCE(n->s.wake_blocked, false);
+	wake_up_all(&n->s.wake);
+	waited = wait_for_completion_timeout(&eh->done, HZ * 5);
+	ane_h16_test_enter_hold_stop(eh);
+	KUNIT_ASSERT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, eh->ret, 0);
+	KUNIT_EXPECT_TRUE(test, eh->held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), wakes_before + 2);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 1);
 	ane_h16_session_wake_put(&n->s, &eh->held);
 	KUNIT_EXPECT_FALSE(test, eh->held);
