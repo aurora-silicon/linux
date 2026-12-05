@@ -1298,10 +1298,12 @@ static bool apple_pmgr_gpu_can_raise(const struct apple_pmgr_misc *misc)
  * apple_pmgr_fabric_hold() - keep the fabric at its boot p-state
  *
  * For bandwidth users the idle governor cannot see, such as an external
- * display. Returns once the fabric is confirmed up, or an error if it did
- * not get there in time; the hold stands either way and must be released.
+ * display. The hold stands even on timeout error and must be released.
  * With PMP owning the fabric no vote is sent: the firmware decides, and
  * this returns success.
+ *
+ * Return: 0 once the fabric is confirmed up (or PMP owns the fabric), or
+ * a negative errno if raising the fabric, DCS, or display rails timed out.
  */
 int apple_pmgr_fabric_hold(void)
 {
