@@ -717,6 +717,16 @@ int isp_cmd_apple_ch_temporal_filter_enable(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_sharpness_set(struct apple_isp *isp, u32 chan, u32 strength)
+{
+	struct cmd_ch_sharpness_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_SHARPNESS_SET),
+		.chan = chan,
+		.strength = strength,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
 int isp_cmd_apple_ch_temporal_filter_disable(struct apple_isp *isp, u32 chan)
 {
 	struct cmd_apple_ch_temporal_filter_disable args = {
