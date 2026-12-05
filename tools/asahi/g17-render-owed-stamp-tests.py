@@ -181,6 +181,7 @@ def fixture():
         'pub(crate) fn take_retired_binding(',
     ])
 
+    front_untouched_fn = item(render_src, 'fn front_untouched_from(')
     settle_fn = item(settle_src, 'pub(super) fn fail_render_packet(').replace('pub(super) ', '', 1)
     registry_fns = '\n'.join(
         item(rt_render_src, sig).replace('pub(in crate::g17) ', '', 1)
@@ -446,6 +447,8 @@ impl Context {
     fn inc_render_active(&self) {}
     fn dec_render_active(&self) {}
     fn vm(&self) -> &Vm { &self.vm }
+    // No closed failed context awaits its kill in these cases (`Context::kill_pending`).
+    fn kill_pending(&self) -> bool { false }
     fn id(&self) -> u32 { self.id }
 }
 
@@ -512,6 +515,7 @@ impl RenderMemory {
         let [start, end] = self.pass(ordinal)?;
         Ok([start, start, start, end])
     }
+    fn mark_auxiliary_dirty(&mut self) {}
 }
 
 mod observation {
@@ -671,6 +675,7 @@ impl Pair {
     }
 ''' + obs_methods + '\n' + pair_methods + r'''
 }
+''' + front_untouched_fn + r'''
 
 pub struct BorrowedDeps(Vec<Arc<Packet>>);
 impl BorrowedDeps {
@@ -993,7 +998,7 @@ mod tests {
             "executed-unstamped quarantined pair must not leak blocker_failed=1");
 
         // Cross-VM timeout attribution sees no blocker behind an executed-unstamped pair.
-        let own = Head { vm: 69959, published: 200, finished: false, failed: false, excused: false };
+        let own = Head { vm: 69959, published: 200, finished: false, failed: false, excused: false, kill_pending: false };
         let excuse = Excuse { used: 0, limit: 15 };
         let verdict = attribute(own, 0, excuse, pair.timeout_head().into_iter());
         assert_eq!(verdict.blocker, None);
@@ -1483,7 +1488,7 @@ mod tests {
         // Add an older live blocker of another VM (vm=99, published=150) between tp0 (100) and tp1 (200).
         fw.queues.compute.push(Some(ComputeEntry {
             queue: Some(Box::new(ComputeQueueStub {
-                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false }),
+                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false, kill_pending: false }),
             })),
         }));
 
@@ -1710,12 +1715,16 @@ MUTATIONS = {
          '        self.active.front().map(|active| active.packet.clone())'),
     ],
     'untouched-includes-owed': [
-        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published && !active.stamps_owed)?;',
-         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published)?;'),
+        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published && !active.stamps_owed)',
+         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published)'),
     ],
     'oldest-spared-includes-owed': [
         ('pub(crate) fn oldest_spared(&self) -> Option<bool> {\n        self.active\n'

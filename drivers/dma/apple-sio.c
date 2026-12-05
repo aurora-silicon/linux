@@ -2856,6 +2856,9 @@ static int sio_commit_stop(void *data)
 	unsigned int us;
 	int ret;
 
+	if (READ_ONCE(sio->rpm_stopped))
+		return 0;
+
 	if (!sio->hw->commit_no_cpu_down)
 		control = sio->base + REG_CPU_CONTROL;
 	ret = apple_rtkit_sleep_idle_polled(sio->rtk, control, &us);
@@ -2866,9 +2869,11 @@ static int sio_commit_stop(void *data)
 	return ret;
 }
 
+/* T6030's firmware doesn't come back from a runtime suspend. */
 static bool sio_can_runtime_suspend(const struct sio_data *sio)
 {
-	return !sio->hw->commit_stop && !sio->hw->stop_at_commit;
+	return !sio->hw->commit_stop && !sio->hw->firmware_without_tables &&
+	       !sio->hw->commit_no_cpu_down;
 }
 
 static int sio_probe(struct platform_device *pdev)
@@ -3062,8 +3067,8 @@ rpm_put:
 	if (sio->commit_registered && hw->commit_early)
 		apple_sleep_coproc_set_early(&pdev->dev);
 	/*
-	 * Firmware stopped at the sleep commit stays active at runtime: a runtime
-	 * suspend would let its domain go off under live firmware.
+	 * Firmware stopped at the sleep commit without runtime PM stays active
+	 * at runtime so its domain cannot power down under live firmware.
 	 */
 	if (sio_can_runtime_suspend(sio)) {
 		pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
@@ -3262,11 +3267,13 @@ static __maybe_unused int sio_resume(struct device *dev)
 	return 0;
 }
 
-/* One stopped at the sleep commit stays up through system suspend. */
+/* One stopped at the sleep commit stays up through system suspend if active. */
 static __maybe_unused int sio_system_suspend(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 
+	if (sio->hw->stop_at_commit)
+		return 0;
 	return sio_can_runtime_suspend(sio) ? pm_runtime_force_suspend(dev) : 0;
 }
 
@@ -3274,6 +3281,8 @@ static __maybe_unused int sio_system_resume(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
 
+	if (sio->hw->stop_at_commit)
+		return 0;
 	return sio_can_runtime_suspend(sio) ? pm_runtime_force_resume(dev) : 0;
 }
 
@@ -3282,8 +3291,14 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!pm_suspend_via_firmware() || sio->asleep || sio->rpm_stopped)
+	if (sio->asleep || sio->rpm_stopped)
 		return 0;
+
+	if (!pm_suspend_via_firmware()) {
+		if (sio->hw->stop_at_commit)
+			device_set_wakeup_path(dev);
+		return 0;
+	}
 
 	for (i = 0; i < sio->nchannels; i++) {
 		if (sio_chan_busy(&sio->channels[i])) {

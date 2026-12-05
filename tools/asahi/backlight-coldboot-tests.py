@@ -115,6 +115,8 @@ POWER_STUB(iomfb_poweron_v26_6_desktop)
 POWER_STUB(iomfb_v26_6_poweron)
 POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
+/* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
+POWER_STUB(dcp_hdmi_off_hold_end)
 static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
 static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
 static void cancel_work_sync(struct work_struct *p) { (void)p; }

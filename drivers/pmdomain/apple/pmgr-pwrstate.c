@@ -369,10 +369,9 @@ report:
 				    "PS %s: Failed to reach power state 0x%x (requested 0x%x, now: 0x%x)\n",
 				    genpd->name, pstate, reg, cur);
 
-	if (auto_enable) {
-		if (ps->auto_pm_opt_in && (ret < 0 || !FIELD_GET(APPLE_PMGR_PS_AUTO, cur))) {
-			if (!ret)
-				ps->no_auto_enable = true;
+	if (!ret && auto_enable) {
+		if (ps->auto_pm_opt_in && !FIELD_GET(APPLE_PMGR_PS_AUTO, cur)) {
+			ps->no_auto_enable = true;
 		} else {
 			/* Not all devices implement this; this is a no-op where not implemented. */
 			reg |= APPLE_PMGR_AUTO_ENABLE;

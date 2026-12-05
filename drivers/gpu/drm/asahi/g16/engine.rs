@@ -1397,6 +1397,7 @@ impl Firmware {
                     continue;
                 }
             }
+            self.power.report_publishing();
             let pub_res = self.publish_prefix(&job, done, &mut pending_rings);
             self.engine.handoff_avoid_pipes = 0;
             self.engine.handoff_avoid_pairs = 0;

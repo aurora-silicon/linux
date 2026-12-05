@@ -1456,11 +1456,13 @@ static void magicmouse_haptic_push_contact(struct magicmouse_haptic_contact *con
 static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
 					   const struct tp26_contact *c,
 					   struct magicmouse_haptic_contact *contacts,
-					   unsigned int *n_contacts)
+					   unsigned int *n_contacts,
+					   u32 *pressure)
 {
 	struct input_dev *input = msc->input;
 	int slot, orientation;
-	s32 x, y, force;
+	s32 x, y, major, minor, force;
+	bool palm;
 
 	slot = input_mt_get_slot_by_key(input, c->id);
 	if (slot < 0)
@@ -1471,33 +1473,33 @@ static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
 	/* y grows towards the top edge; the Y axis is inverted as above. */
 	y = clamp(-(magicmouse_tp26_float(c->y, 1) / MAGICMOUSE_TP26_UM_PER_UNIT),
 		  -MAGICMOUSE_TP26_MAX_Y, 0);
+	major = magicmouse_tp26_float(c->major, 1) / MAGICMOUSE_TP26_UM_PER_UNIT;
+	minor = magicmouse_tp26_float(c->minor, 1) / MAGICMOUSE_TP26_UM_PER_UNIT;
 	/* Radians to degrees, with 0 along y. */
 	orientation = (magicmouse_tp26_float(c->orientation, 1000) - 1571) * 180 / 3142;
 	force = clamp(magicmouse_tp26_float(c->force, 1), 0,
 		      MAGICMOUSE_TP26_MAX_FORCE);
+	palm = c->class == MAGICMOUSE_TP26_CLASS_PALM;
 
 	input_mt_slot(input, slot);
-	input_mt_report_slot_state(input,
-				   c->class == MAGICMOUSE_TP26_CLASS_PALM ?
-				   MT_TOOL_PALM : MT_TOOL_FINGER, true);
+	input_mt_report_slot_state(input, palm ? MT_TOOL_PALM : MT_TOOL_FINGER,
+				   true);
 	input_report_abs(input, ABS_MT_POSITION_X, x);
 	input_report_abs(input, ABS_MT_POSITION_Y, y);
-	input_report_abs(input, ABS_MT_TOUCH_MAJOR,
-			 magicmouse_tp26_float(c->major, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
-	input_report_abs(input, ABS_MT_TOUCH_MINOR,
-			 magicmouse_tp26_float(c->minor, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
-	input_report_abs(input, ABS_MT_WIDTH_MAJOR,
-			 magicmouse_tp26_float(c->major, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
-	input_report_abs(input, ABS_MT_WIDTH_MINOR,
-			 magicmouse_tp26_float(c->minor, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
+	input_report_abs(input, ABS_MT_TOUCH_MAJOR, major);
+	input_report_abs(input, ABS_MT_TOUCH_MINOR, minor);
+	input_report_abs(input, ABS_MT_WIDTH_MAJOR, major);
+	input_report_abs(input, ABS_MT_WIDTH_MINOR, minor);
 	input_report_abs(input, ABS_MT_ORIENTATION,
 			 clamp(orientation, -MAGICMOUSE_TP26_MAX_ORIENTATION,
 			       MAGICMOUSE_TP26_MAX_ORIENTATION));
 	input_report_abs(input, ABS_MT_PRESSURE, force);
 
-	if (c->class != MAGICMOUSE_TP26_CLASS_PALM)
+	if (!magicmouse_haptic_contact_is_palm(palm, major, minor)) {
+		*pressure += force;
 		magicmouse_haptic_push_contact(contacts, n_contacts, slot,
 					       x, y, force);
+	}
 }
 
 static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size)
@@ -1559,8 +1561,7 @@ static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size
 		if (!magicmouse_tp26_touching(c))
 			continue;
 		magicmouse_tp26_report_contact(msc, c, haptic_contacts,
-					       &n_haptic);
-		pressure += max(magicmouse_tp26_float(c->force, 1), 0);
+					       &n_haptic, &pressure);
 	}
 
 	input_mt_sync_frame(input);
@@ -1660,6 +1661,9 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			report_c1fe_finger_data(input, msc->tracking_ids[i], &msc->pos[i]);
 		} else {
 			int tool = MT_TOOL_FINGER;
+			int touch_major = max(le16_to_int(f->touch_major), 0) << 1;
+			int touch_minor = max(le16_to_int(f->touch_minor), 0) << 1;
+			bool palm;
 
 			if (msc->mtp_palms &&
 			    test_bit(magicmouse_mtp_contact_id(f), msc->mtp_palm_ids))
@@ -1667,23 +1671,26 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			report_finger_data(input, msc->tracking_ids[i], &msc->pos[i],
 					   f, tool);
 			/*
-			 * J815: a resting palm presses hard enough to reach the
+			 * A resting palm presses hard enough to reach the host
 			 * click threshold on its own. As on macOS, a resting
 			 * hand neither clicks nor deepens a click, while a
-			 * finger of the other hand still does: the hand's own
-			 * force never counts.
+			 * finger of the other hand still does: leave out
+			 * contacts classed as palms or wider than libinput's
+			 * palm touch-size threshold.
 			 */
-			if (!(msc->mtp_palm_large && magicmouse_mtp_hand(msc, f))) {
+			palm = tool == MT_TOOL_PALM ||
+			       (msc->mtp_palm_large && magicmouse_mtp_hand(msc, f));
+			if (!magicmouse_haptic_contact_is_palm(palm, touch_major,
+							       touch_minor)) {
 				int f_pressure = max(le16_to_int(f->pressure), 0);
 
 				pressure += f_pressure;
-				if (tool != MT_TOOL_PALM)
-					magicmouse_haptic_push_contact(haptic_contacts,
-								       &n_haptic,
-								       msc->tracking_ids[i],
-								       msc->pos[i].x,
-								       msc->pos[i].y,
-								       f_pressure);
+				magicmouse_haptic_push_contact(haptic_contacts,
+							       &n_haptic,
+							       msc->tracking_ids[i],
+							       msc->pos[i].x,
+							       msc->pos[i].y,
+							       f_pressure);
 			}
 		}
 	}
@@ -1795,11 +1802,14 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 		input_report_abs(input, ABS_MT_PRESSURE, force[i]);
 		input_report_abs(input, ABS_MT_POSITION_X, msc->pos[i].x);
 		input_report_abs(input, ABS_MT_POSITION_Y, msc->pos[i].y);
-		pressure += f_pressure;
-		magicmouse_haptic_push_contact(haptic_contacts, &n_haptic,
-					       msc->tracking_ids[i],
-					       msc->pos[i].x, msc->pos[i].y,
-					       f_pressure);
+		if (!magicmouse_haptic_contact_is_palm(false, major[i], minor[i])) {
+			pressure += f_pressure;
+			magicmouse_haptic_push_contact(haptic_contacts, &n_haptic,
+						       msc->tracking_ids[i],
+						       msc->pos[i].x,
+						       msc->pos[i].y,
+						       f_pressure);
+		}
 	}
 
 	input_mt_sync_frame(input);

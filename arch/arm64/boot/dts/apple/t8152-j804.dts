@@ -1,12 +1,422 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple MacBook Pro (14-inch, M6), J804.
+ *
+ * Booted from RAM by the loader, which fills usable memory, the release
+ * addresses of the CPUs it started (and removes the others) and the boot
+ * framebuffer. The console is the framebuffer: the DockChannel UART has no
+ * reader on this board, so it stays disabled. Resources follow the J804 ADT.
+ */
 /dts-v1/;
 
 #include "t8152.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
 
 / {
-	model = "Apple MacBook Pro (J804)";
 	compatible = "apple,j804", "apple,t8152", "apple,arm-platform";
+	model = "Apple MacBook Pro (14-inch, M6)";
 	chassis-type = "laptop";
+
+	/* Retain the RAM handoff and secondary CPU park contract. */
+	aurora,minimal-boot;
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* Filled by the loader. */
+			status = "disabled";
+		};
+	};
+
+	/* Keyboard backlight: ADT fpwm0 kbd-backlight, 25 kHz. */
+	led-controller {
+		compatible = "pwm-leds";
+
+		led-0 {
+			pwms = <&fpwm0 0 40000>;
+			label = "kbd_backlight";
+			function = LED_FUNCTION_KBD_BACKLIGHT;
+			color = <LED_COLOR_ID_WHITE>;
+			max-brightness = <255>;
+			default-state = "keep";
+		};
+	};
+};
+
+&smc_firmware {
+	status = "okay";
+};
+
+&cpu0 {
+	status = "okay";
+};
+
+&cpu1 {
+	status = "okay";
+};
+
+&cpu2 {
+	status = "okay";
+};
+
+&cpu3 {
+	status = "okay";
+};
+
+&cpu4 {
+	status = "okay";
+};
+
+&cpu5 {
+	status = "okay";
+};
+
+&cpu6 {
+	status = "okay";
+};
+
+&cpu7 {
+	status = "okay";
+};
+
+&cpu8 {
+	status = "okay";
+};
+
+&cpu9 {
+	status = "okay";
+};
+
+&cpu10 {
+	status = "okay";
+};
+
+&cpu11 {
+	status = "okay";
+};
+
+&aic {
+	status = "okay";
+};
+
+&{/timer} {
+	status = "okay";
+};
+
+&m6_e_cpufreq {
+	status = "okay";
+};
+
+&m6_pm_cpufreq {
+	status = "okay";
+};
+
+&smc_mbox {
+	status = "okay";
+};
+
+&smc {
+	status = "okay";
+
+	/*
+	 * pcIO outputs. The trackpad's AFE reset is the ADT multi-touch
+	 * function-afe-reset pKW8('pcIO', 0x10000, 0x1c0000): line 0.
+	 */
+	smc_pcio: gpio {
+		compatible = "apple,smc-pcio-gpio";
+		gpio-controller;
+		#gpio-cells = <2>;
+		apple,output-commands = /bits/ 64 <0x001c000000010000>;
+	};
+
+	smc_hwmon: hwmon {
+		compatible = "apple,smc-hwmon";
+		apple,discover-temperatures;
+
+		/* One fan; mode key in lower case on T8152. */
+		fan-F0Ac {
+			apple,key-id = "F0Ac";
+			apple,fan-minimum = "F0Mn";
+			apple,fan-maximum = "F0Mx";
+			apple,fan-target = "F0Tg";
+			apple,fan-mode = "F0md";
+			label = "Fan";
+		};
+
+		power-PSTR {
+			apple,key-id = "PSTR";
+			label = "Total System Power";
+		};
+
+		power-PDTR {
+			apple,key-id = "PDTR";
+			label = "AC Input Power";
+		};
+
+		power-PMVR {
+			apple,key-id = "PMVR";
+			label = "3.8 V Rail Power";
+		};
+
+		power-PHPC {
+			apple,key-id = "PHPC";
+			label = "Heatpipe Power";
+		};
+
+		voltage-VD0R {
+			apple,key-id = "VD0R";
+			label = "AC Input Voltage";
+		};
+
+		voltage-SBAV {
+			apple,key-id = "SBAV";
+			label = "Battery Voltage";
+		};
+
+		current-ID0R {
+			apple,key-id = "ID0R";
+			label = "AC Input Current";
+		};
+	};
+};
+
+&wdt {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	/* ADT no-restore-gpio-pins */
+	gpio-reserved-ranges = <78 1>, <140 2>, <198 1>, <208 1>;
+	status = "okay";
+};
+
+/* The headphone jack codec. */
+&i2c1 {
+	power-domains = <&ps_i2c1>;
+	resets = <&ps_i2c1>;
+	status = "okay";
+
+	/* Disabled until the sound card that uses it is described. */
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		reset-gpios = <&pinctrl_ap 204 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 203 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		status = "disabled";
+	};
+};
+
+/* The speaker amplifiers, described with the audio support. */
+&i2c3 {
+	power-domains = <&ps_i2c3>;
+	resets = <&ps_i2c3>;
+	status = "okay";
+};
+
+&fpwm0 {
+	status = "okay";
+};
+
+/* The boot NOR (NVRAM), PMGR block, and ANS2 NVMe, as on J873. */
+#include "t8152-j873-qspi.dtsi"
+#include "t8152-j873-nvme.dtsi"
+
+&dwc3_0_dart {
+	reg = <0x4 0x03020000 0x0 0x20000>;
+	power-domains = <&ps_atc0_usb>;
+	status = "okay";
+};
+
+&dwc3_1_dart {
+	reg = <0x4 0x0b020000 0x0 0x20000>;
+	power-domains = <&ps_atc1_usb>;
+	status = "okay";
+};
+
+&dwc3_3_dart {
+	reg = <0x4 0x13020000 0x0 0x20000>;
+	power-domains = <&ps_atc3_usb>;
+	status = "okay";
+};
+
+&{/soc} {
+	/*
+	 * ATC USB power domains for the three exposed Type-C ports (usb-drd0,
+	 * usb-drd1, usb-drd3). Kept on to preserve the loader's USB2 host PHY
+	 * setup until T8152 Type-C/USB3 PHY bring-up is described for J804.
+	 */
+	pmgr_atc: power-management@308290000 {
+		compatible = "apple,t8152-pmgr", "apple,t8103-pmgr",
+			     "syscon", "simple-mfd";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		reg = <0x3 0x08290000 0x0 0x1000>;
+
+		ps_atc0_usb_aon: power-controller@100 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x100 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc0_usb_aon";
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc0_usb: power-controller@120 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x120 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc0_usb";
+			power-domains = <&ps_atc0_usb_aon>;
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc1_usb_aon: power-controller@140 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x140 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc1_usb_aon";
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc1_usb: power-controller@160 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x160 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc1_usb";
+			power-domains = <&ps_atc1_usb_aon>;
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc3_usb_aon: power-controller@1c0 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x1c0 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc3_usb_aon";
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+
+		ps_atc3_usb: power-controller@1e0 {
+			compatible = "apple,t8152-pmgr-pwrstate",
+				     "apple,t8103-pmgr-pwrstate";
+			reg = <0x1e0 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "atc3_usb";
+			power-domains = <&ps_atc3_usb_aon>;
+			apple,no-auto-pm;
+			apple,always-on;
+		};
+	};
+
+	dwc3_0_dart_1: iommu@403040000 {
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x4 0x03040000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1608 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc0_usb>;
+	};
+
+	usb0: usb@402430000 {
+		compatible = "apple,t8152-dwc3";
+		reg = <0x4 0x02430000 0x0 0xcd00>;
+		interrupts = <AIC_IRQ 1621 IRQ_TYPE_LEVEL_HIGH>;
+		dr_mode = "host";
+		iommus = <&dwc3_0_dart 0>, <&dwc3_0_dart_1 1>;
+		power-domains = <&ps_atc0_usb>;
+		snps,dis_u2_susphy_quirk;
+		snps,dis_u3_susphy_quirk;
+	};
+
+	dwc3_1_dart_1: iommu@40b040000 {
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x4 0x0b040000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1679 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc1_usb>;
+	};
+
+	usb1: usb@40a430000 {
+		compatible = "apple,t8152-dwc3";
+		reg = <0x4 0x0a430000 0x0 0xcd00>;
+		interrupts = <AIC_IRQ 1692 IRQ_TYPE_LEVEL_HIGH>;
+		dr_mode = "host";
+		iommus = <&dwc3_1_dart 0>, <&dwc3_1_dart_1 1>;
+		power-domains = <&ps_atc1_usb>;
+		snps,dis_u2_susphy_quirk;
+		snps,dis_u3_susphy_quirk;
+	};
+
+	dwc3_3_dart_1: iommu@413040000 {
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x4 0x13040000 0x0 0x20000>;
+		interrupts = <AIC_IRQ 1821 IRQ_TYPE_LEVEL_HIGH>;
+		#iommu-cells = <1>;
+		power-domains = <&ps_atc3_usb>;
+	};
+
+	usb3: usb@412430000 {
+		compatible = "apple,t8152-dwc3";
+		reg = <0x4 0x12430000 0x0 0xcd00>;
+		interrupts = <AIC_IRQ 1834 IRQ_TYPE_LEVEL_HIGH>;
+		dr_mode = "host";
+		iommus = <&dwc3_3_dart 0>, <&dwc3_3_dart_1 1>;
+		power-domains = <&ps_atc3_usb>;
+		snps,dis_u2_susphy_quirk;
+		snps,dis_u3_susphy_quirk;
+	};
+};
+
+&pmgr {
+	/* On at handoff; the I2C controllers below hang off it. */
+	ps_sio: power-controller@840 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x840 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "sio";
+		apple,always-on;
+	};
+
+	ps_i2c1: power-controller@cc0 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0xcc0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "i2c1";
+		power-domains = <&ps_sio>;
+	};
+
+	ps_i2c3: power-controller@d00 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0xd00 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "i2c3";
+		power-domains = <&ps_sio>;
+	};
 };
 
 /* Unexposed chassis port instances remain described and disabled. */
