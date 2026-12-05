@@ -343,10 +343,11 @@ static const struct ave_variant ave_t8140 = {
  * 0x154000 and DATA 0x134000 (ADT ave0 segment-ranges). macOS starts the coprocessor as on the
  * A18 Pro, after clearing the SVE idle word at mailbox +0x118. Its boot configuration names
  * device 28, and so does its handshake's device type. The macOS 27.3 beta 1 build is admitted
- * beside it. As on the M4 Max, the 26A428 build's TEXT word at 0x4224 differs on every boot
- * (the Mac Studio, J775D), so an unknown TEXT CRC of that build is retried with the word zeroed.
- * The 26C5035 build has not been checked for such a word, so its CRC must match as it is.
- * The macOS 27.2 (26B8125) build has the 26C5035 sizes and is told apart by its CRC.
+ * beside it. As on the M4 Max, the 26A428 and 26B123 builds' TEXT word at 0x4224 differs on
+ * every boot (the Mac Studio, J775c/J775d), so an unknown TEXT CRC of those builds is retried
+ * with the word zeroed. The 26C5035 build has not been checked for such a word, so its CRC must
+ * match as it is. The macOS 27.2 (26B8125) build has the 26C5035 sizes and is told apart by its
+ * CRC.
  */
 static const struct ave_fw_build ave_t6050_builds[] = {
 	{ "26A428", 0x154000, 0x134000, AVE_FW_TEXT_CRC_T6050_26A428, 0x4224 },
@@ -355,7 +356,7 @@ static const struct ave_fw_build ave_t6050_builds[] = {
 	 * Both start as 26A428 does and take 26A428's command layout
 	 * (ave_layout_for_crc()).
 	 */
-	{ "26B123", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B123 },
+	{ "26B123", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B123, 0x4224 },
 	{ "26C5035", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26C5035 },
 	/* macOS 27.2: 26A428's command layout, as the 27.2 build of the M5 (T8142). */
 	{ "26B8125", 0x158000, 0x134000, AVE_FW_TEXT_CRC_T6050_26B8125 },

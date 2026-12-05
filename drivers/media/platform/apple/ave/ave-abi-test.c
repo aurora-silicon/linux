@@ -2112,7 +2112,7 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_t8132.builds[0].text_crc, AVE_FW_TEXT_CRC_T8132_26B123);
 	KUNIT_EXPECT_EQ(test, ave_t8132.text_link_cell, 0U);
 	/*
-	 * T6050 26A428 sets the per-boot TEXT word; 26B123, 26C5035, and
+	 * T6050 26A428 and 26B123 set the per-boot TEXT word; 26C5035 and
 	 * 26B8125 have none set, share the larger TEXT segment, and speak
 	 * the 26A428 command layout (26B123 with per-frame rate control).
 	 */
@@ -2121,7 +2121,7 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[0].text_crc, AVE_FW_TEXT_CRC_T6050_26A428);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_size, 0x158000U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].data_size, 0x134000U);
-	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_boot_word, 0U);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_boot_word, off);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_crc, AVE_FW_TEXT_CRC_T6050_26B123);
 	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6050_26B123));
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123),
