@@ -2183,13 +2183,6 @@ mod fault_capacity_tests {
     }
 }
 
-impl Pool {
-    pub(crate) fn owner_active(&self, owner: u64) -> bool {
-        let state = self.state.lock();
-        state.owners.iter().zip(state.refs.iter()).any(|(id, refs)| *id == owner && *refs != 0)
-    }
-}
-
 #[kunit_tests(asahi_g17_shared_render_depth)]
 mod shared_depth_tests {
     use super::*;

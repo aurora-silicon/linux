@@ -144,7 +144,10 @@ impl Backend {
             firmware.queues.sync_render_holds();
             firmware.queues.admission.release_owner(self.owner);
         }
+        // Its spare compute backing is freed; what its queues hold is no longer kept for it.
+        let reserve = firmware.queues.close_reserve(self.owner);
         drop(state);
+        drop(reserve);
         // Its idle channel, or its slot and never-published QID, is free.
         self.shared.channels.notify();
         self.shared.queue_events();
@@ -307,6 +310,15 @@ impl job::Backend for Backend {
         Ok(())
     }
 
+    fn reserve_render_window(&self) -> Result {
+        // Every render SUBMIT asks: only a context without its window takes the device mutex.
+        if self.context.is_m5() || self.context.has_render_window() {
+            return Ok(());
+        }
+        let uat = (*self.shared.state.lock()).as_deref().ok_or(ENODEV)?.uat.clone();
+        self.context.reserve_render_window(&uat)
+    }
+
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         crate::g17::fw::render_rt::required_blocks(
             self.shared.active_cores,
@@ -320,7 +332,8 @@ impl job::Backend for Backend {
         // A reverse timeline chain must be submitted before the host signal.
         // Validate here, but do not consume physical capacity behind unsignalled
         // DRM dependencies. compute_packet admits it when the job can run.
-        self.compute_capacity(command).map(|_| ())
+        // What its publication would allocate is allocated now, so a refusal is this SUBMIT's.
+        self.compute_capacity(command).and_then(|required| self.provision_compute(required))
     }
 
     fn fail_vm(&self, error: Error) {

@@ -288,6 +288,10 @@ impl<B: Backend> Queue<B> {
         };
         self.prune_frontier(index);
         self.prune_frontier(other);
+        // Claimed before the SUBMIT provisions this command's compute backing, so nothing it was
+        // given back for it is freed before the command is dropped.
+        let claim = (engine == Engine::Compute)
+            .then(|| super::context::ComputeClaim::new(&self.context));
         if engine == Engine::Compute {
             let command = entry.command.as_ref().ok_or(EIO)?;
             self.ensure_compute(command)?;
@@ -489,6 +493,7 @@ impl<B: Backend> Queue<B> {
             checked_inputs,
             command_inputs,
             producers,
+            claim,
         )?;
         let scheduler = match engine {
             Engine::Render => &mut self.render,
@@ -707,6 +712,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             }
             for (publishers, room) in self.publishers.iter_mut().zip(room) {
                 publishers.reserve(room)?;
+            }
+            // The context's lower VA from its first render on, reserved before any command of the
+            // submission is queued: a full range refuses the submission, not a publication.
+            if room[Engine::Render.index()] != 0 {
+                self.backend.reserve_render_window()?;
             }
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
