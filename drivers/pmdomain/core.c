@@ -2527,8 +2527,14 @@ static int genpd_remove(struct generic_pm_domain *genpd)
 	}
 
 	list_for_each_entry_safe(link, l, &genpd->child_links, child_node) {
+		struct generic_pm_domain *parent = link->parent;
+
+		genpd_lock_nested(parent, SINGLE_DEPTH_NESTING);
 		list_del(&link->parent_node);
 		list_del(&link->child_node);
+		if (genpd_status_on(genpd))
+			genpd_sd_counter_dec(parent);
+		genpd_unlock(parent);
 		kfree(link);
 	}
 
