@@ -403,11 +403,175 @@ static void topology_route_skip_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cs);
 	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
 
-	/* A changeset still applied must not be destroyed */
+	/* A repeated refusal neither allocates a changeset nor replaces status. */
+	KUNIT_EXPECT_NULL(test, dcp_typec_routes_disable_nodes(dev, NULL, route_np));
+	KUNIT_EXPECT_NULL(test, dcp_typec_routes_disable_nodes(dev, route_np->parent, NULL));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(dcp_typec_route_skip(dev, route_np, "typec1")),
+			-ENODEV);
+	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
+
+	/*
+	 * A changeset still applied must not be destroyed here: retain it so
+	 * the test can revert before overlay removal.
+	 */
 	KUNIT_ASSERT_EQ(test, of_changeset_revert(cs), 0);
-	of_changeset_destroy(cs);
-	kfree(cs);
+	dcp_typec_routes_disable_free(cs);
 	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
+}
+
+/* Permanent changes retain their properties, but not changeset node refs. */
+static void topology_route_disable_cleanup_test(struct kunit *test)
+{
+	struct device_node *route_np;
+	struct property *status;
+	struct device *dev;
+	unsigned int refs;
+
+	KUNIT_ASSERT_EQ(test, 0, of_overlay_apply_kunit(test, dcp_route_supplier_test));
+	dev = kunit_device_register(test, "dcp-route-disable");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dev->of_node = of_find_node_by_path("/dcp-route-supplier-test/dcp");
+	KUNIT_ASSERT_NOT_NULL(test, dev->of_node);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, topology_route_supplier_put, dev), 0);
+	route_np = of_find_node_by_path("/dcp-route-supplier-test/dcp/typec-routes/route@1");
+	KUNIT_ASSERT_NOT_NULL(test, route_np);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, topology_route_node_put, route_np), 0);
+	refs = kref_read(&route_np->kobj.kref);
+
+	dcp_typec_routes_disable_dev(dev);
+	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
+	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+	status = of_find_property(route_np, "status", NULL);
+	KUNIT_ASSERT_NOT_NULL(test, status);
+	KUNIT_EXPECT_STREQ(test, status->value, "disabled");
+
+	dcp_typec_routes_disable_dev(dev);
+	KUNIT_EXPECT_PTR_EQ(test, of_find_property(route_np, "status", NULL), status);
+	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+}
+
+/*
+ * apple_typec_port_rgb8_only(): a Type-C port is 8-bit RGB only if one of
+ * the pipelines in scope (all of them, or only @pipeline) is a candidate for
+ * the port and runs the native26 (ext26) IOMFB method set.
+ */
+enum { RGB8_PLAIN, RGB8_EXT26, RGB8_NODATA, RGB8_PIPES };
+enum { RGB8_BOTH, RGB8_PLAIN_ONLY, RGB8_NODATA_EXT26, RGB8_NONE, RGB8_PORTS };
+
+struct topology_rgb8 {
+	struct apple_dcp_typec_port port[RGB8_PORTS];
+	struct apple_dcp_typec_route route[RGB8_PORTS][2];
+	struct apple_dcp dcp[RGB8_PIPES];
+	struct platform_device *pdev[RGB8_PIPES];
+	unsigned int first;
+};
+
+static void topology_rgb8_unlist(void *data)
+{
+	struct topology_rgb8 *t = data;
+	unsigned int p;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	for (p = 0; p < RGB8_PORTS; p++)
+		list_del(&t->port[p].link);
+}
+
+static void topology_rgb8_route(struct topology_rgb8 *t, unsigned int p,
+				unsigned int slot, unsigned int pipe)
+{
+	struct apple_dcp_typec_route *route = &t->route[p][slot];
+
+	route->dcp = &t->dcp[pipe];
+	route->port = &t->port[p];
+	list_add_tail(&route->port_link, &t->port[p].routes);
+}
+
+static struct topology_rgb8 *topology_rgb8_init(struct kunit *test)
+{
+	struct topology_rgb8 *t;
+	unsigned int p, i;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	for (i = 0; i < RGB8_PIPES; i++) {
+		t->pdev[i] = kunit_platform_device_alloc(test, "dcp-rgb8",
+							 PLATFORM_DEVID_AUTO);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->pdev[i]);
+		KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, t->pdev[i]), 0);
+		t->dcp[i].dev = &t->pdev[i]->dev;
+		if (i != RGB8_NODATA)
+			platform_set_drvdata(t->pdev[i], &t->dcp[i]);
+	}
+	/* A 10-bit pipeline that is not on the default method set */
+	t->dcp[RGB8_PLAIN].hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
+	t->dcp[RGB8_EXT26].hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
+	/* An ext26 method set that cannot be reached: no drvdata */
+	t->dcp[RGB8_NODATA].hw.iomfb_method_profile = DCP_IOMFB_METHODS_J613_EXT26;
+
+	t->first = dcp_typec_nr_ports();
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		for (p = 0; p < RGB8_PORTS; p++)
+			INIT_LIST_HEAD(&t->port[p].routes);
+		topology_rgb8_route(t, RGB8_BOTH, 0, RGB8_PLAIN);
+		topology_rgb8_route(t, RGB8_BOTH, 1, RGB8_EXT26);
+		topology_rgb8_route(t, RGB8_PLAIN_ONLY, 0, RGB8_PLAIN);
+		topology_rgb8_route(t, RGB8_NODATA_EXT26, 0, RGB8_NODATA);
+		topology_rgb8_route(t, RGB8_NODATA_EXT26, 1, RGB8_EXT26);
+		for (p = 0; p < RGB8_PORTS; p++)
+			list_add_tail(&t->port[p].link, &dcp_typec_ports);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, topology_rgb8_unlist, t), 0);
+	return t;
+}
+
+static void topology_rgb8_only_test(struct kunit *test)
+{
+	struct topology_rgb8 *t = topology_rgb8_init(test);
+	struct platform_device *all[] = {
+		t->pdev[RGB8_PLAIN], t->pdev[RGB8_EXT26], t->pdev[RGB8_NODATA],
+	};
+	struct platform_device *nodata_first[] = {
+		t->pdev[RGB8_NODATA], t->pdev[RGB8_PLAIN], t->pdev[RGB8_EXT26],
+	};
+	struct platform_device *ext26_first[] = {
+		t->pdev[RGB8_EXT26], t->pdev[RGB8_PLAIN], t->pdev[RGB8_NODATA],
+	};
+	struct platform_device *plain = t->pdev[RGB8_PLAIN];
+	struct platform_device *ext26 = t->pdev[RGB8_EXT26];
+	struct platform_device *nodata = t->pdev[RGB8_NODATA];
+	unsigned int both = t->first + RGB8_BOTH;
+	unsigned int plain_only = t->first + RGB8_PLAIN_ONLY;
+	unsigned int nodata_ext26 = t->first + RGB8_NODATA_EXT26;
+	unsigned int none = t->first + RGB8_NONE;
+
+	/* No pipelines at all */
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 0, NULL, both));
+
+	/* Any pipeline: an ext26 candidate after a 10-bit one */
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, NULL, both));
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(nodata_first, 3, NULL, both));
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(ext26_first, 3, NULL, both));
+
+	/* One pipeline: only its own method set counts */
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, plain, both));
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, ext26, both));
+	/* A pipeline that is not a candidate for the port */
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, ext26, plain_only));
+
+	/* The ext26 pipeline is not a candidate for this port */
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, plain_only));
+
+	/* A candidate without drvdata is skipped, not dereferenced */
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, nodata, nodata_ext26));
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(nodata_first, 3, NULL,
+							   nodata_ext26));
+
+	/* A port without routes, and one past the last port */
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, none));
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL,
+							    t->first + RGB8_PORTS));
 }
 
 static struct kunit_case dcp_topology_cases[] = {
@@ -417,6 +581,8 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_connector_group_test),
 	KUNIT_CASE(topology_route_supplier_test),
 	KUNIT_CASE(topology_route_skip_test),
+	KUNIT_CASE(topology_route_disable_cleanup_test),
+	KUNIT_CASE(topology_rgb8_only_test),
 	{}
 };
 
