@@ -2082,9 +2082,23 @@ apple_dart_gen3_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
 		isb();
 	}
 	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
-		u64 lo = DART_GEN3_TLBI_VALID |
-			 FIELD_PREP(DART_GEN3_TLBI_ROUTE_FIELD, dart->tlbi_route) |
-			 FIELD_PREP(DART_GEN3_TLBI_SID, sid);
+		u64 lo;
+
+		/*
+		 * A whole-stream Gen3 TLBI on a live display scanout stream
+		 * (SID 0) flushes its STT mid-frame (STT flush / STT mismatch)
+		 * and trips IOMFB axi_rd_err. Until Gen3 per-range TLBI is
+		 * wired up, keep the scanout stream's live STT intact and
+		 * order page-table publication with dma_wmb().
+		 */
+		if (dart->display_scanout && sid == 0) {
+			dma_wmb();
+			continue;
+		}
+
+		lo = DART_GEN3_TLBI_VALID |
+		     FIELD_PREP(DART_GEN3_TLBI_ROUTE_FIELD, dart->tlbi_route) |
+		     FIELD_PREP(DART_GEN3_TLBI_SID, sid);
 
 		dma_wmb();
 		asm volatile("stp %0, xzr, [%1]\n"
@@ -7181,7 +7195,8 @@ params_done:
 		of_node_put(mtp);
 	}
 	dart->fw_tree = dart->fw_mirror &&
-		of_device_is_compatible(dev->of_node, "apple,t6050-dart");
+		(of_device_is_compatible(dev->of_node, "apple,t6050-dart") ||
+		 of_device_is_compatible(dev->of_node, "apple,t8152-dart-gen3"));
 	if (apple_t8132_live_mtp() &&
 	    res->start == 0x394800000ULL && dart->hw->type == DART_T8110 &&
 	    !dart->locked && !tunneled && dart->supports_bypass &&
