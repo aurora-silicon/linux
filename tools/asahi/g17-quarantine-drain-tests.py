@@ -228,7 +228,10 @@ impl<T> Ring<T> {
     fn len(&self) -> usize { self.0.len() }
 }
 pub struct Memory { retired: Vec<u64> }
-impl Memory { fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) } }
+impl Memory {
+    fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) }
+    fn mark_auxiliary_dirty(&mut self) {}
+}
 /// The firmware state behind `Pair::firmware_drained`: cursors done == write, free-list
 /// blocks returned, and stamps covering the last publication or the context's kill acknowledged.
 pub trait Host {

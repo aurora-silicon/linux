@@ -512,6 +512,7 @@ impl RenderMemory {
         let [start, end] = self.pass(ordinal)?;
         Ok([start, start, start, end])
     }
+    fn mark_auxiliary_dirty(&mut self) {}
 }
 
 mod observation {

@@ -612,101 +612,114 @@ impl Pair {
         self.memory
             .generation(ordinal)?
             .prepare(ordinal, pass, deflake_layout.viewport)?;
-        let [deflake, ta_status, fragment_status, fragment_fw, auxiliary] =
-            self.memory.generation(ordinal)?.addresses();
-        let lifecycle = if ordinal != 0 || packet.id != self.initial_packet {
-            let (fragment, tiling) =
-                crate::g17::ids::OBJECTS.render_pair(self.memory.lifecycle[0].predecessor)?;
-            [tiling, fragment]
-        } else {
-            self.memory.lifecycle
-        };
-        let (scratch, metric) = self.memory.manager.scene_registers(scene)?;
-        let timestamp_offset = self.memory.timestamp_offset(ordinal);
-        let timestamp = self.memory.timestamps.gpu_va() + timestamp_offset as u64;
-        let resources = abi::RenderResources {
-            context_id: packet.context.id().try_into()?,
-            // On M5 too: a directly owned execution root has one generation, which the
-            // render tail token names.
-            context_generation: packet.context.generation(),
-            pb_slot: self.buffer_id().into(),
-            free_list_slot: self.free_list.id().into(),
-            free_list_control_va: self.free_list.control_va(),
-            kick_record_va: node,
-            pb_va: self.memory.manager.state_va(),
-            scene_va: self.memory.manager.scene_va(scene)?,
-            scene_end_va: self.memory.manager.trailer_va(),
-            pm_scratch: scratch,
-            pm_metric: metric,
-            tilemap_va: target.tilemap,
-            layermeta_va: target.layer,
-            heapmeta_va: target.heap,
-            tpc_va: self.memory.target.tpc_va(),
-            tpc_size: layout.tpc_size as u64,
-            gtp_va: self.memory.target.gtp_va(ordinal, &layout)?,
-            deflake_va: deflake,
-            ta_status_va: ta_status,
-            mesh_storage,
-            fragment_status_va: fragment_status,
-            fragment_status_fw_va: fragment_fw,
-            aux_fb_va: auxiliary,
-            timestamp_va: timestamp,
-            timestamp_window: packet.completion.window_vas(),
-            ta_ids: lifecycle[0],
-            fragment_ids: lifecycle[1],
-            unk_2104: self.descriptor_flags[0],
-            unk_210c: self.descriptor_flags[1],
-        };
-        let qids = self.qids();
-        let args = abi::RenderArgs {
-            pass,
-            ray_query: *ray_query,
-            resources: &resources,
-            ordinal,
-            ta_notify: ta_notify(ordinal, self.active.len(), packet.batch_renders, backlog),
-            ta: abi::RenderStage {
-                qid: qids[0],
-                descriptor_va: self.memory.graph.descriptor_client(0, ordinal)?,
-                state_word: word,
-                stamp_va: addresses.stamps[0][0],
-                aux_stamp_va: addresses.stamps[0][1],
-            },
-            fragment: abi::RenderStage {
-                qid: qids[1],
-                descriptor_va: self.memory.graph.descriptor_client(1, ordinal)?,
-                state_word: word,
-                stamp_va: addresses.stamps[1][0],
-                aux_stamp_va: addresses.stamps[1][1],
-            },
-            programs: self.variant.programs,
-            ta_mode_1: self.variant.ta_mode_1,
-            clusters: self.clusters,
-            deflake: deflake_layout,
-        };
-        self.memory.graph.claim(ordinal)?;
-        let result = if self.memory.graph.is_m5() {
-            self.memory
-                .write_m5_commands(
-                    &args,
-                    &layout,
-                    programs.as_ref().and(*plan),
-                    programs.as_ref().map_or(0, |p| p.mesh_class()),
-                )
-                .map(|(arrays, flags)| (Some(arrays), Some(flags)))
-        } else {
-            self.memory.write_descriptors(&args).map(|()| (None, None))
-        };
-        let (register_arrays, kick_flags) = match result {
+        let finish = (|| -> Result<(
+            Option<[[Option<crate::g17::fw::kick::RegisterArrayBinding>; 4]; 2]>,
+            Option<crate::g17::fw::kick::StageKickFlags>,
+        )> {
+            let [deflake, ta_status, fragment_status, fragment_fw, auxiliary] =
+                self.memory.generation(ordinal)?.addresses();
+            let lifecycle = if ordinal != 0 || packet.id != self.initial_packet {
+                let (fragment, tiling) =
+                    crate::g17::ids::OBJECTS.render_pair(self.memory.lifecycle[0].predecessor)?;
+                [tiling, fragment]
+            } else {
+                self.memory.lifecycle
+            };
+            let (scratch, metric) = self.memory.manager.scene_registers(scene)?;
+            let timestamp_offset = self.memory.timestamp_offset(ordinal);
+            let timestamp = self.memory.timestamps.gpu_va() + timestamp_offset as u64;
+            let resources = abi::RenderResources {
+                context_id: packet.context.id().try_into()?,
+                // On M5 too: a directly owned execution root has one generation, which the
+                // render tail token names.
+                context_generation: packet.context.generation(),
+                pb_slot: self.buffer_id().into(),
+                free_list_slot: self.free_list.id().into(),
+                free_list_control_va: self.free_list.control_va(),
+                kick_record_va: node,
+                pb_va: self.memory.manager.state_va(),
+                scene_va: self.memory.manager.scene_va(scene)?,
+                scene_end_va: self.memory.manager.trailer_va(),
+                pm_scratch: scratch,
+                pm_metric: metric,
+                tilemap_va: target.tilemap,
+                layermeta_va: target.layer,
+                heapmeta_va: target.heap,
+                tpc_va: self.memory.target.tpc_va(),
+                tpc_size: layout.tpc_size as u64,
+                gtp_va: self.memory.target.gtp_va(ordinal, &layout)?,
+                deflake_va: deflake,
+                ta_status_va: ta_status,
+                mesh_storage,
+                fragment_status_va: fragment_status,
+                fragment_status_fw_va: fragment_fw,
+                aux_fb_va: auxiliary,
+                timestamp_va: timestamp,
+                timestamp_window: packet.completion.window_vas(),
+                ta_ids: lifecycle[0],
+                fragment_ids: lifecycle[1],
+                unk_2104: self.descriptor_flags[0],
+                unk_210c: self.descriptor_flags[1],
+            };
+            let qids = self.qids();
+            let args = abi::RenderArgs {
+                pass,
+                ray_query: *ray_query,
+                resources: &resources,
+                ordinal,
+                ta_notify: ta_notify(ordinal, self.active.len(), packet.batch_renders, backlog),
+                ta: abi::RenderStage {
+                    qid: qids[0],
+                    descriptor_va: self.memory.graph.descriptor_client(0, ordinal)?,
+                    state_word: word,
+                    stamp_va: addresses.stamps[0][0],
+                    aux_stamp_va: addresses.stamps[0][1],
+                },
+                fragment: abi::RenderStage {
+                    qid: qids[1],
+                    descriptor_va: self.memory.graph.descriptor_client(1, ordinal)?,
+                    state_word: word,
+                    stamp_va: addresses.stamps[1][0],
+                    aux_stamp_va: addresses.stamps[1][1],
+                },
+                programs: self.variant.programs,
+                ta_mode_1: self.variant.ta_mode_1,
+                clusters: self.clusters,
+                deflake: deflake_layout,
+            };
+            self.memory.graph.claim(ordinal)?;
+            let result = if self.memory.graph.is_m5() {
+                self.memory
+                    .write_m5_commands(
+                        &args,
+                        &layout,
+                        programs.as_ref().and(*plan),
+                        programs.as_ref().map_or(0, |p| p.mesh_class()),
+                    )
+                    .map(|(arrays, flags)| (Some(arrays), Some(flags)))
+            } else {
+                self.memory.write_descriptors(&args).map(|()| (None, None))
+            };
+            let (register_arrays, kick_flags) = match result {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.memory.graph.release(ordinal)?;
+                    self.memory.generation(ordinal)?.clear();
+                    self.memory.target.cancel(ordinal);
+                    return Err(error);
+                }
+            };
+            self.memory.clear_timestamps(ordinal)?;
+            self.memory.manager.claim_scene(ordinal, scene)?;
+            Ok((register_arrays, kick_flags))
+        })();
+        let (register_arrays, kick_flags) = match finish {
             Ok(encoded) => encoded,
             Err(error) => {
-                self.memory.graph.release(ordinal)?;
-                self.memory.generation(ordinal)?.clear();
-                self.memory.target.cancel(ordinal);
+                self.memory.mark_generation_auxiliary_dirty(ordinal);
                 return Err(error);
             }
         };
-        self.memory.clear_timestamps(ordinal)?;
-        self.memory.manager.claim_scene(ordinal, scene)?;
         self.prepared = Some(Prepared {
             packet: packet.clone(),
             ordinal,
@@ -1459,6 +1472,7 @@ impl Pair {
             }
             Err(error) => {
                 self.quarantined = true;
+                self.memory.mark_auxiliary_dirty();
                 if !packet.completion.spared() && self.terminal.is_none() {
                     self.terminal = Some((packet.completion.status().clone(), error));
                 }
@@ -1693,6 +1707,7 @@ impl Pair {
         })();
         if let Err(error) = publish {
             self.quarantined = true;
+            self.memory.mark_auxiliary_dirty();
             // The firmware may never run this kick, and its own watchdog will not end it.
             self.release_task_order_if_held();
             self.active
@@ -2251,6 +2266,7 @@ impl Pair {
     pub(crate) fn resync(&mut self) {
         self.configs = [None; 2];
         self.published_completions = None;
+        self.memory.mark_auxiliary_dirty();
         for kick in &mut self.kicks {
             kick.clear_parent_after_recovery();
         }
@@ -2280,6 +2296,7 @@ impl Pair {
             return Ok(());
         }
         self.quarantined = true;
+        self.memory.mark_auxiliary_dirty();
         // Its groups end here, without their own watchdogs: none of their fragment kicks may hold
         // the task-stage order of other clients.
         self.release_task_order_if_held();
@@ -2887,6 +2904,7 @@ impl Pair {
         if !Arc::ptr_eq(&prepared.packet, packet) {
             return Err(EBUSY);
         }
+        self.memory.mark_generation_auxiliary_dirty(prepared.ordinal);
         self.memory.retire(prepared.ordinal)?;
         self.prepared = None;
         Ok(())
