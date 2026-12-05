@@ -11,6 +11,8 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <dt-bindings/phy/phy.h>
+
 #include "t8132-desktop.dtsi"
 #include "t8132-isp.dtsi"
 
@@ -159,4 +161,23 @@
 		interrupt-names = "host-wake", "data-ready", "error";
 		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
 	};
+};
+
+/*
+ * External USB-C display wiring for dcpext1 over the common ATC0/ATC1 ports
+ * (crossbar UFP endpoint 2, selector 4), matching sibling T8132 boards.
+ * dcpext1 stays disabled pending per-board bring-up.
+ */
+&dcpext1 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1";
+	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
+		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
+		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>;
+	mux-control-names = "typec0", "typec1",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1";
+	apple,typec-mux-indices = <4 4>;
+	apple,typec-dptx-phys = <0 1>;
 };
