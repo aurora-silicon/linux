@@ -1290,10 +1290,10 @@ fn compute_channel_features(channels: u8) -> u64 {
     }
 }
 
-/// Whether the firmware and queue barrier promotion keep partial renders (tiler-heap overflow
-/// fragment passes) strictly ordered behind earlier fragment work: advertised where
-/// `fragment_busy` drains an outstanding fragment pass on the same physical render pair and
-/// `render_barriers` orders tiling behind any cross-pair fragment dependency.
+/// Whether a render's fragment work, partial renders (tiler-heap overflow fragment passes)
+/// included, stays strictly ordered behind the renders its fragment barriers name: advertised
+/// where the tiling descriptor reports an outstanding fragment pass (`fragment_busy`), and kept
+/// by `render_barriers`, which orders tiling behind every such render's fragment completion.
 fn ordered_partial_renders_feature(fragment_busy: bool) -> u64 {
     if fragment_busy {
         uapi::DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS as u64

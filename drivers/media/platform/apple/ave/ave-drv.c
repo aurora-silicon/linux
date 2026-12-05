@@ -51,6 +51,32 @@ static const struct ave_coproc_regs ave_coproc_6070 = {
 	.keep_mappings = 0x400808,
 };
 
+/*
+ * The M1 Pro/Max (T6000/T6001) with the macOS 27.2 (26B123) stub, as on the
+ * MacBook Pro (J316c): iBoot preloads shared TEXT 0x13c000 and per-engine
+ * DATA 0x134000, filling the 64-bit link cell at TEXT 0x423c with the DATA
+ * alias (low 32 bits 0x13c000); with that cell zeroed the TEXT CRC is
+ * 0x24812842. Starts like the M1 (T8103) 27.2 build with device/type 11.
+ */
+static const struct ave_variant ave_t6000_26b123 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0x13c000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 11,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1000000,
+	.vcbar_mask = GENMASK_ULL(41, 11),
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID | AVE_COPROC_VCBAR_M1_LOADER,
+	.vcbar_text_phys = true,
+	.device_type = 11,
+	.lfs_ref_scale = 2,
+	.text_crc = AVE_FW_TEXT_CRC_T6000_26B123,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+	.boot_qualified = true,
+};
+
 const struct ave_variant ave_t6000 = {
 	.regs = &ave_coproc_6070,
 	.fw_text_size = 0xd0000,
@@ -66,6 +92,7 @@ const struct ave_variant ave_t6000 = {
 
 	.extra0_size = 0x24,
 	.boot_qualified = true,
+	.next_build = &ave_t6000_26b123,
 };
 
 /*

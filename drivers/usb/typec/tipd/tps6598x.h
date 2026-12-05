@@ -549,6 +549,7 @@ struct cd321x {
 	unsigned int rearm_resets;
 	bool dp_sink_reported;
 	bool dp_irq_hpd;
+	bool ssps_s3_sent;
 	/* A plug was in when the sleep began, and a wake's first port state is still to be applied */
 	bool sleep_plug;
 	bool wake_apply;
