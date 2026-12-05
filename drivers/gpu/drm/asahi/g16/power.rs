@@ -40,6 +40,11 @@ extern "C" {
     fn asahi_g16_clpc_gpu_set_active(gpu: *mut c_void, active: bool);
     fn asahi_g16_clpc_gpu_set_busy(gpu: *mut c_void, permille: core::ffi::c_uint);
     fn asahi_g16_clpc_gpu_clear_busy(gpu: *mut c_void);
+    fn asahi_g16_clpc_gpu_power_cap(gpu: *mut c_void) -> core::ffi::c_uint;
+    fn asahi_g16_clpc_gpu_power_cap_level(
+        gpu: *mut c_void,
+        max_level: *mut core::ffi::c_uint,
+    ) -> core::ffi::c_uint;
     fn asahi_g16_clpc_gpu_put(gpu: *mut c_void);
     fn asahi_g16_cooling_arm_startup(cooling: *mut core::ffi::c_void) -> bool;
     fn asahi_g16_cooling_startup_poll_ms(cooling: *const core::ffi::c_void) -> u32;
@@ -185,6 +190,18 @@ impl Demand {
         // SAFETY: the retained reference is live; NULL denotes no provider.
         unsafe { asahi_g16_clpc_gpu_clear_busy(self.0) };
     }
+
+    fn power_cap_mw(&self) -> u32 {
+        // SAFETY: the retained reference is live; NULL denotes no provider.
+        unsafe { asahi_g16_clpc_gpu_power_cap(self.0) }
+    }
+
+    fn power_cap_level(&self) -> (u32, u32) {
+        let mut max_level: core::ffi::c_uint = 0;
+        // SAFETY: the retained reference is live (or NULL) and max_level is valid.
+        let level = unsafe { asahi_g16_clpc_gpu_power_cap_level(self.0, &mut max_level) };
+        (level, max_level)
+    }
 }
 
 impl Drop for Demand {
@@ -216,11 +233,13 @@ pub(crate) struct Power {
     pub(crate) temperature_mc: i64,
     pub(crate) governor: u32,
     pub(crate) budget: u32,
+    pub(crate) clpc_cap_mw: u32,
+    pub(crate) clpc_cap_level: u32,
     sensor_error: Option<Error>,
     pub(crate) updates: u64,
     pub(crate) sensor_errors: u64,
     pub(crate) decisions: u64,
-    last_decision: Option<(u32, u32, u32, u32, Option<Error>)>,
+    last_decision: Option<(u32, u32, u32, u32, u32, Option<Error>)>,
     pub(crate) utilization: policy::Governor,
 }
 
@@ -255,6 +274,8 @@ impl Power {
             temperature_mc: 0,
             governor: pmp_initial,
             budget: pmp_initial,
+            clpc_cap_mw: 0,
+            clpc_cap_level: 0,
             sensor_error: None,
             updates: 0,
             sensor_errors: 0,
@@ -350,10 +371,16 @@ impl Power {
         self.clpc_hold.holding()
     }
 
+    fn clpc_ceiling(&self) -> (u32, u32) {
+        let (level, max_level) = self.clpc.power_cap_level();
+        (policy::clpc_cap_ceiling(self.top, level, max_level), level)
+    }
+
     /// Whether an active burst below the current ceiling can ramp early.
     pub(crate) fn needs_ramp(&self, now: u64) -> bool {
         let level = self.governor.max(self.budget).max(self.sample.backstop);
-        let ceiling = policy::cooling_ceiling(self.top, level);
+        let (clpc_ceiling, _) = self.clpc_ceiling();
+        let ceiling = policy::cooling_ceiling(self.top, level).min(clpc_ceiling);
         let limit = policy::limit(self.configured, ceiling, self.user);
         self.utilization.ramp_due(now, limit)
     }
@@ -381,13 +408,17 @@ impl Power {
             self.budget = self.sample.budget;
         }
         let level = self.governor.max(self.budget).max(self.sample.backstop);
-        let ceiling = policy::cooling_ceiling(self.top, level);
+        let (clpc_ceiling, clpc_cap_level) = self.clpc_ceiling();
+        let ceiling = policy::cooling_ceiling(self.top, level).min(clpc_ceiling);
         let limit = policy::limit(self.configured, ceiling, self.user);
+        self.clpc_cap_level = clpc_cap_level;
+        self.clpc_cap_mw = self.clpc.power_cap_mw();
         let decision = (
             limit,
             self.governor,
             self.budget,
             self.sample.backstop,
+            clpc_cap_level,
             self.sensor_error,
         );
         let changed = self.last_decision != Some(decision);
@@ -426,13 +457,15 @@ impl Firmware {
         if decision {
             dev_info!(
                 self.dev(),
-                "M4 cooling: sample_ns={:?} mc={} sensor={:?} governor={} power={} backstop={} limit=S{}\n",
+                "M4 cooling: sample_ns={:?} mc={} sensor={:?} governor={} power={} backstop={} clpc_cap={}mW(L{}) limit=S{}\n",
                 self.power.last_sample_ns,
                 self.power.temperature_mc,
                 self.power.sensor_error,
                 self.power.governor,
                 self.power.budget,
                 self.power.sample.backstop,
+                self.power.clpc_cap_mw,
+                self.power.clpc_cap_level,
                 limit
             );
         }
