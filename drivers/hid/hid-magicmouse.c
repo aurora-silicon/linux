@@ -368,7 +368,6 @@ struct effect_job {
 	struct magicmouse_sc *msc;
 	/* Protects effect parameters shared with the worker. */
 	spinlock_t lock;
-	struct hid_device *taptic_hdev;
 	u16 effect_type;
 	u8 strength;
 	u8 softness;
@@ -3241,7 +3240,6 @@ static int apple_upload_effects(struct input_dev *trackpad_idev,
 	}
 
 	spin_lock_irqsave(&job->lock, flags);
-	job->taptic_hdev = actuator;
 	job->strength = strength;
 	job->softness = softness;
 	WRITE_ONCE(job->effect_type, effect->u.haptic.hid_usage & HID_USAGE);
@@ -3262,7 +3260,6 @@ static void haptic_playback_worker(struct work_struct *ws)
 	int ret;
 
 	spin_lock_irqsave(&job->lock, flags);
-	actuator = job->taptic_hdev;
 	type = READ_ONCE(job->effect_type);
 	strength = job->strength;
 	softness = job->softness;
