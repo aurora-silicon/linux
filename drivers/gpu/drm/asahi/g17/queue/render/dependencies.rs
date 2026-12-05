@@ -2,7 +2,7 @@
 
 //! Render predecessors retained while a physical pair is prepared off-lock.
 
-use super::Pair;
+use super::{retirement::Tracker, Pair};
 use crate::g17::{
     dependency::Frontier,
     fw::kick::KickDependency,
@@ -13,6 +13,7 @@ use crate::hw::t8140::queues::RENDER_DEPTH_MAX;
 use kernel::{prelude::*, sync::Arc};
 
 struct Predecessor {
+    published: u64,
     packet: Arc<Packet>,
     word: u64,
     ta_word: u64,
@@ -22,7 +23,7 @@ struct Predecessor {
 /// status remains live through the retained Packet, even while its storage is away.
 pub(crate) struct Dependencies {
     owner: Option<u64>,
-    entries: KVec<Predecessor>,
+    entries: Tracker<Predecessor>,
 }
 
 fn include(
@@ -54,7 +55,7 @@ impl Dependencies {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             owner: None,
-            entries: KVec::with_capacity(RENDER_DEPTH_MAX as usize, GFP_KERNEL)?,
+            entries: Tracker::with_capacity(RENDER_DEPTH_MAX as usize)?,
         })
     }
 
@@ -103,16 +104,53 @@ impl Dependencies {
 }
 
 impl Pair {
-    /// The fixed tracker bounds this snapshot; no allocation or packet can be
-    /// lost between capture and the registry moving the pair under the same lock.
-    pub(crate) fn snapshot_dependencies_into(&self, out: &mut Dependencies) {
-        let qid = self.qids()[1];
+    /// Incrementally synchronizes `out` with `self.active` using each active
+    /// entry's strictly monotonic `published` id. Steady-state borrows perform
+    /// zero `Arc` clones/drops, publications push one entry, and retirements
+    /// pop from the front; any mismatch falls back to a full rebuild.
+    pub(crate) fn sync_dependencies_into(&self, out: &mut Dependencies) {
         out.owner = self.owner;
-        out.entries.clear();
-        for entry in self.active.iter() {
-            let _ = out.entries.push_within_capacity(Predecessor {
+        let Some(active_front) = self.active.front() else {
+            out.entries.clear();
+            return;
+        };
+        while out
+            .entries
+            .front()
+            .is_some_and(|entry| entry.published < active_front.published)
+        {
+            out.entries.pop();
+        }
+        let aligned = match (out.entries.front(), out.entries.back()) {
+            (Some(first), Some(last)) => {
+                let len = out.entries.len();
+                len <= self.active.len()
+                    && first.published == active_front.published
+                    && Arc::ptr_eq(&first.packet, &active_front.packet)
+                    && self.active.get(len - 1).is_some_and(|entry| {
+                        entry.published == last.published
+                            && Arc::ptr_eq(&entry.packet, &last.packet)
+                    })
+            }
+            _ => true,
+        };
+        if !aligned {
+            out.entries.clear();
+        }
+        let synced = out.entries.len();
+        if synced == self.active.len() {
+            return;
+        }
+        let ta_qid = self.qids()[0];
+        let qid = self.qids()[1];
+        for index in synced..self.active.len() {
+            let Some(entry) = self.active.get(index) else {
+                break;
+            };
+            let _ = out.entries.push(Predecessor {
+                published: entry.published,
                 packet: entry.packet.clone(),
-                ta_word: KickDependency::new(self.qids()[0], entry.kicks[0])
+                ta_word: KickDependency::new(ta_qid, entry.kicks[0])
                     .map_or(u64::MAX, KickDependency::word),
                 word: KickDependency::new(qid, entry.kicks[1])
                     .map_or(u64::MAX, KickDependency::word),

@@ -584,9 +584,17 @@ mod g17 {
         pub const RENDER_SLOTS: usize = cfg::RENDER_SLOTS;
         pub fn now_ns() -> u64 { 1 }
         pub struct Active { pub stamps_owed: bool }
+        #[derive(Default)]
+        pub struct ActiveList(Vec<Active>);
+        impl ActiveList {
+            pub fn push(&mut self, item: Active) { self.0.push(item); }
+            pub fn clear(&mut self) { self.0.clear(); }
+            pub fn is_empty(&self) -> bool { self.0.is_empty() }
+            pub fn front(&self) -> Option<&Active> { self.0.first() }
+        }
         pub struct Pair {
             pub quarantined: bool,
-            pub active: Vec<Active>,
+            pub active: ActiveList,
             pub context: Arc<Context>,
             pub owner: Option<u64>,
         }
@@ -626,6 +634,10 @@ mod g17 {
             pub pending_error: Option<()>,
             pub pending_timeout: bool,
             pub closed: bool,
+        }
+        impl Entry {
+            pub fn sync_dependencies(&mut self) {}
+            pub fn clear_dependencies(&mut self) {}
         }
         pub struct RenderState { pub entries: Vec<Option<Entry>>, pub populated_mask: u64 }
         impl RenderState {
@@ -743,7 +755,7 @@ fn device(pairs: &[(usize, &Arc<Context>)]) -> Arc<Shared> {
             context: Some((*context).clone()),
             pair: Some(Box::new(Pair {
                 quarantined: false,
-                active: Vec::new(),
+                active: g17::runtime::ActiveList::default(),
                 context: (*context).clone(),
                 owner: Some(owner(*slot)),
             })),

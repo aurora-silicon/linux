@@ -419,7 +419,7 @@ impl crate::g17::Shared {
                             .pair
                             .as_ref()
                             .is_some_and(|pair| pair.published_in_flight());
-                        entry.snapshot_dependencies();
+                        entry.sync_dependencies();
                         entry.borrowed_replay =
                             entry.pair.as_ref().and_then(|pair| pair.replay_frontier());
                         entry.borrowed_switch =
@@ -465,7 +465,7 @@ impl crate::g17::Shared {
                     return Err(EIO);
                 }
                 entry.pair = pair.take();
-                entry.clear_dependencies();
+                entry.sync_dependencies();
                 entry.borrowed_replay = None;
                 entry.borrowed_switch = None;
                 entry.growing = false;

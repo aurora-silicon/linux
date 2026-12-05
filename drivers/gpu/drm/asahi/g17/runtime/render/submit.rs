@@ -909,6 +909,7 @@ impl crate::g17::Firmware {
         if entry.closed {
             pair.release_owner();
         }
+        entry.sync_dependencies();
         let pending_timeout = entry.pending_timeout;
         self.queues.hold_render_slot(usize::from(slot));
         if !pending_timeout {

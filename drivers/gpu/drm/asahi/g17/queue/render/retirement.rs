@@ -403,6 +403,14 @@ impl<T> Tracker<T> {
         }
     }
     /// The entry `index` places behind the front.
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.len {
+            return None;
+        }
+        let cap = self.entries.len();
+        self.entries[(self.head + index) % cap].as_ref()
+    }
+    /// The entry `index` places behind the front.
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         if index >= self.len {
             return None;
@@ -443,6 +451,10 @@ impl<T> Tracker<T> {
         self.head = (self.head + 1) % self.entries.len();
         self.len -= 1;
         value
+    }
+    pub(crate) fn clear(&mut self) {
+        while self.pop().is_some() {}
+        self.head = 0;
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {

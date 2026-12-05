@@ -291,7 +291,7 @@ impl super::super::Backend {
                         let pm_generation = firmware.queues.render.reserve_pm_generation()?;
                         let buffer = firmware.queues.buffers.allocate_render()?;
                         let entry = firmware.queues.render.entry_mut(slot)?;
-                        entry.preparing = Some(first.clone());
+                        entry.preparing = Some(());
                         entry.pending_owner = Some(self.owner);
                         entry.borrowed_active = false;
                         Build::Parked {
@@ -372,13 +372,13 @@ impl super::super::Backend {
                             None
                         };
                         let entry = firmware.queues.render.entry_mut(slot)?;
-                        entry.preparing = Some(first.clone());
+                        entry.preparing = Some(());
                         entry.pending_owner = Some(self.owner);
                         entry.borrowed_active = entry
                             .pair
                             .as_ref()
                             .is_some_and(|pair| pair.published_in_flight());
-                        entry.snapshot_dependencies();
+                        entry.sync_dependencies();
                         entry.borrowed_replay =
                             entry.pair.as_ref().and_then(|pair| pair.replay_frontier());
                         entry.borrowed_switch =
@@ -781,7 +781,7 @@ impl super::super::Backend {
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
-            entry.clear_dependencies();
+            entry.sync_dependencies();
             entry.borrowed_replay = None;
             entry.borrowed_switch = None;
             // A displaced context's release is armed now: its other pairs are held as well.

@@ -680,9 +680,13 @@ impl Pair {
     /// Configuration consumption, a replay or an abandonment grace period
     /// needs the worker to poll.
     pub(crate) fn replay_polling(&self) -> bool {
+        // `abandoned_since` is only ever stamped on `self.active.front()`.
         self.configuration.is_some()
             || self.replay.len() != 0
-            || self.active.iter().any(|a| a.abandoned_since.is_some())
+            || self
+                .active
+                .front()
+                .is_some_and(|a| a.abandoned_since.is_some())
     }
     pub(crate) fn replay_stalled(&self, now: u64) -> bool {
         self.replay.len() != 0 && crate::g17::timeout::background_stalled(self.replay_since, now)
@@ -704,7 +708,14 @@ impl Pair {
         Ok(())
     }
     pub(crate) fn published_in_flight(&self) -> bool {
-        !self.quarantined && self.active.iter().any(|active| active.outer_published)
+        // Every entry preceding `back()` was announced before the next
+        // publication could push; an unannounced entry can only sit at the
+        // tail of a quarantined pair.
+        !self.quarantined
+            && self
+                .active
+                .front()
+                .is_some_and(|active| active.outer_published)
     }
     pub(crate) fn room(&self) -> bool {
         !self.quarantined && self.owner.is_some() && self.prepared.is_none() && self.active.room()
@@ -2465,11 +2476,10 @@ impl Pair {
             if self.quarantined {
                 return Ok(None);
             }
-            let client = self.memory.context.vm().memory_client().cloned();
-            return Ok(self
-                .memory
+            let memory = &mut *self.memory;
+            return Ok(memory
                 .manager
-                .busy_target(required, now, client.as_ref())?
+                .busy_target(required, now, memory.context.vm().memory_client())?
                 .map(|target| HostGrowth::Busy { required, target }));
         }
         if !self.idle_for_context(self.context())? {
@@ -2514,7 +2524,12 @@ impl Pair {
     }
 
     pub(crate) fn unreusable_work(&self) -> bool {
-        self.quarantined || self.active.iter().any(|active| active.stamps_owed)
+        // `stamps_owed` entries always form a contiguous prefix of `self.active`.
+        self.quarantined
+            || self
+                .active
+                .front()
+                .is_some_and(|active| active.stamps_owed)
     }
 
     /// Whether a settlement attempt of this drained pair is due at `now`.

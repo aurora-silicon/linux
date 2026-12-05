@@ -181,6 +181,7 @@ impl RenderState {
             buffers.unreserve_owner(pair.buffer_id())?;
             let target = out.binding_slot()?;
             let pair = entry.pair.take().ok_or(EIO)?;
+            entry.clear_dependencies();
             let (mut parked, retired) = KBox::into_inner(pair).park();
             if keep {
                 // Neither the rings nor the graph their entries name are reused or freed, and
@@ -241,6 +242,7 @@ impl Registry {
             entry.closed = true;
             if let Some(pair) = entry.pair.as_mut() {
                 pair.release_owner();
+                entry.sync_dependencies();
             }
         }
         Ok(())

@@ -36,8 +36,8 @@ impl Registry {
                     &mut frontier,
                     compute,
                 )?;
-            } else if let Some(dependencies) = entry.borrowed_dependencies.as_ref() {
-                dependencies.collect(
+            } else if entry.preparing.is_some() || entry.growing {
+                entry.dependencies.collect(
                     owner,
                     packet.completion.status(),
                     prefix,
@@ -68,8 +68,8 @@ impl Registry {
                     packet.order.wait_through[0],
                     &mut frontier,
                 )?;
-            } else if let Some(dependencies) = entry.borrowed_dependencies.as_ref() {
-                dependencies.collect_tiling(
+            } else if entry.preparing.is_some() || entry.growing {
+                entry.dependencies.collect_tiling(
                     owner,
                     packet.completion.status(),
                     packet.order.wait_through[0],
@@ -81,7 +81,7 @@ impl Registry {
     }
     /// True when any render pair other than `slot` has live prefix-covered work for
     /// `owner` (including pairs lent out for preparation or heap growth via
-    /// `borrowed_dependencies`) across either `wait_through[0]` or
+    /// `entry.dependencies`) across either `wait_through[0]` or
     /// `tiling_wait_through[0]`. Used by `lend_render` so `Pair::own_dependencies`
     /// matches `Registry::render_dependencies` for every direct render, including
     /// staged renders with `stage_prefixes`.
@@ -129,8 +129,8 @@ impl Registry {
                             &mut frontier,
                         )?;
                     }
-                } else if let Some(dependencies) = entry.borrowed_dependencies.as_ref() {
-                    dependencies.collect(
+                } else if entry.preparing.is_some() || entry.growing {
+                    entry.dependencies.collect(
                         owner,
                         packet.completion.status(),
                         Some(prefix),
@@ -138,7 +138,7 @@ impl Registry {
                         false,
                     )?;
                     if frontier.as_slice().is_empty() {
-                        dependencies.collect_tiling(
+                        entry.dependencies.collect_tiling(
                             owner,
                             packet.completion.status(),
                             Some(prefix),

@@ -42,14 +42,13 @@ struct Entry {
     reservation: Reservation,
     pair: Option<KBox<Pair>>,
     parked: Option<crate::g17::queue::render::parked::ParkedPair>,
-    preparing: Option<Arc<Packet>>,
+    preparing: Option<()>,
     context: Option<Arc<Context>>,
     pool: Option<Arc<crate::g17::freelist::RenderPool>>,
     pending_owner: Option<u64>,
     pending_owner_closed: bool,
     borrowed_active: bool,
-    borrowed_dependencies: Option<crate::g17::queue::render::Dependencies>,
-    dependencies_scratch: Option<crate::g17::queue::render::Dependencies>,
+    dependencies: crate::g17::queue::render::Dependencies,
     /// Owner and oldest parked sequence of a borrowed pair, if any.
     borrowed_replay: Option<(u64, u64)>,
     /// `Pair::switch_in_flight` of a borrowed pair. A borrowed pair publishes
@@ -71,26 +70,14 @@ struct Entry {
 }
 
 impl Entry {
-    fn snapshot_dependencies(&mut self) {
-        let Some(pair) = self.pair.as_ref() else {
-            return;
-        };
-        let Some(mut deps) = self
-            .dependencies_scratch
-            .take()
-            .or_else(|| self.borrowed_dependencies.take())
-        else {
-            return;
-        };
-        pair.snapshot_dependencies_into(&mut deps);
-        self.borrowed_dependencies = Some(deps);
+    fn sync_dependencies(&mut self) {
+        if let Some(pair) = self.pair.as_ref() {
+            pair.sync_dependencies_into(&mut self.dependencies);
+        }
     }
 
     fn clear_dependencies(&mut self) {
-        if let Some(mut deps) = self.borrowed_dependencies.take() {
-            deps.clear();
-            self.dependencies_scratch = Some(deps);
-        }
+        self.dependencies.clear();
     }
 }
 
@@ -252,8 +239,8 @@ impl RenderState {
         entry.borrowed_active = pair.published_in_flight();
         entry.borrowed_replay = pair.replay_frontier();
         entry.borrowed_switch = pair.switch_in_flight();
-        entry.preparing = Some(packet.clone());
-        entry.snapshot_dependencies();
+        entry.preparing = Some(());
+        entry.sync_dependencies();
         entry.pair.take().ok_or(EIO)
     }
 
@@ -271,11 +258,26 @@ impl RenderState {
             return Err(EIO);
         }
         entry.pair = pair.take();
-        entry.clear_dependencies();
+        entry.sync_dependencies();
         entry.borrowed_replay = None;
         entry.borrowed_switch = None;
         entry.preparing = None;
         Ok(())
+    }
+
+    fn prepare_render_pool(
+        &mut self,
+        slot: u8,
+        init: &crate::g17::initdata::InitData,
+    ) -> Result<pools::Preparation> {
+        let pool = self
+            .entries
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
+            .and_then(|entry| entry.pair.as_ref())
+            .ok_or(EIO)?
+            .pool();
+        self.pools.prepare(init, pool)
     }
 
     fn save_detaching_pool(&self, init: &crate::g17::initdata::InitData, slot: u8) -> Result {
@@ -461,6 +463,7 @@ impl Registry {
                 if warm {
                     let entry = self.render.entries[slot].as_mut().ok_or(EIO)?;
                     let mut pair = entry.pair.take().ok_or(EIO)?;
+                    entry.clear_dependencies();
                     self.buffers.unreserve_owner(pair.buffer_id())?;
                     pair.release_owner();
                     let (parked, retired) = KBox::into_inner(pair).park();
@@ -471,6 +474,7 @@ impl Registry {
                 } else if detach {
                     let entry = self.render.entries[slot].as_mut().ok_or(EIO)?;
                     entry.pair.as_mut().ok_or(EIO)?.release_owner();
+                    entry.sync_dependencies();
                     self.hold_render_slot(slot);
                 }
                 return Ok(Some(UnusedRenderSpare {
@@ -615,6 +619,7 @@ impl Registry {
                 if warm {
                     let entry = self.render.entries[slot].as_mut().ok_or(EIO)?;
                     let mut pair = entry.pair.take().ok_or(EIO)?;
+                    entry.clear_dependencies();
                     self.buffers.unreserve_owner(pair.buffer_id())?;
                     pair.release_owner();
                     let (parked, retired) = KBox::into_inner(pair).park();
@@ -625,6 +630,7 @@ impl Registry {
                 } else if detach {
                     let entry = self.render.entries[slot].as_mut().ok_or(EIO)?;
                     entry.pair.as_mut().ok_or(EIO)?.release_owner();
+                    entry.sync_dependencies();
                     self.hold_render_slot(slot);
                 }
                 return Ok(Some(UnusedRenderSpare {
@@ -698,7 +704,7 @@ impl Registry {
 
     fn build_render_ids(&mut self, slot: u8, owner: u64) -> Result {
         {
-            let dependencies_scratch = crate::g17::queue::render::Dependencies::new()?;
+            let dependencies = crate::g17::queue::render::Dependencies::new()?;
             let identity = self.identities.reserve(2)?.start;
             let tiling = self.qids.reserve(identity, DataMaster::Tiling, None)?;
             let fragment = match self.qids.reserve(identity + 1, DataMaster::Fragment, None) {
@@ -723,8 +729,7 @@ impl Registry {
                 pending_owner: None,
                 pending_owner_closed: false,
                 borrowed_active: false,
-                borrowed_dependencies: None,
-                dependencies_scratch: Some(dependencies_scratch),
+                dependencies,
                 borrowed_replay: None,
                 borrowed_switch: None,
                 event_masks: [0; 2],
@@ -839,6 +844,7 @@ impl Registry {
                 pair.quarantine(error, &mut |event| deferred.push(event))?;
                 // An idle pair has no lease to carry the quarantine into admission.
                 self.admission.set_held(slot, render_hold(&self.teardown, pair));
+                entry.sync_dependencies();
             } else if entry.preparing.is_some() || entry.growing {
                 entry.pending_error = Some((status.clone(), error));
             }
@@ -1268,7 +1274,9 @@ impl crate::g17::Firmware {
         };
         let result = operation(&mut pair, &mut host);
         host.release_registration();
-        self.queues.render.entries[slot].as_mut().ok_or(EIO)?.pair = Some(pair);
+        let entry = self.queues.render.entries[slot].as_mut().ok_or(EIO)?;
+        entry.pair = Some(pair);
+        entry.sync_dependencies();
         // Still under the device mutex: the retirements this pass deferred drop their leases
         // only after it is released, so another owner never sees the slot free in between.
         self.queues.hold_render_slot(slot);
@@ -1447,6 +1455,7 @@ impl crate::g17::Firmware {
                     );
                 }
             }
+            entry.clear_dependencies();
         }
     }
 
@@ -1804,6 +1813,9 @@ impl Registry {
         false
     }
     pub(in crate::g17) fn retain_render_completions(&mut self, masks: [u64; 2]) -> [u64; 2] {
+        if masks == [0, 0] {
+            return [0, 0];
+        }
         let mut matched = [0u64; 2];
         let mut mask = self.render.populated_mask;
         while mask != 0 {
@@ -1817,9 +1829,11 @@ impl Registry {
             for (stage, id) in entry.reservation.ids.into_iter().enumerate() {
                 let qid = usize::from(id.qid());
                 let bit = masks[qid / 64] & (1u64 << (qid % 64));
-                entry.event_masks[qid / 64] |= bit;
-                matched[qid / 64] |= bit;
                 if bit != 0 {
+                    if (entry.event_masks[qid / 64] & bit) == 0 {
+                        entry.event_masks[qid / 64] |= bit;
+                    }
+                    matched[qid / 64] |= bit;
                     hit = true;
                     if stage == 1 {
                         frag_hit = true;
@@ -1833,7 +1847,7 @@ impl Registry {
             // observation has borrowed it. Without a record, a completion
             // that arrived meanwhile waits for an unrelated later event or the
             // one-millisecond rescan.
-            if hit && (entry.preparing.is_some() || entry.growing) {
+            if hit && (entry.preparing.is_some() || entry.growing) && !entry.missed_event {
                 entry.missed_event = true;
             }
         }
@@ -1890,11 +1904,7 @@ impl Registry {
         if entry.preparing.is_none() && !entry.growing {
             return false;
         }
-        if !entry
-            .borrowed_dependencies
-            .as_ref()
-            .is_some_and(|dependencies| dependencies.contains_packet(packet))
-        {
+        if !entry.dependencies.contains_packet(packet) {
             return false;
         }
         packet.completion.defer_timeout(error);

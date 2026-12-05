@@ -119,8 +119,8 @@ MUTATIONS = {
     'borrowed-frontier-ignored': [('replay', 'borrowed_owner == owner && crate::g17::job::Order::contains(through, sequence)', 'false')],
     'borrowed-frontier-any-owner': [('replay', 'borrowed_owner == owner && ', '')],
     'borrowed-not-parked': [('replay', '                || entry.borrowed_replay.is_some()\n', '')],
-    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.clear_dependencies();\n        entry.borrowed_replay = None;\n',
-                               '        entry.pair = pair.take();\n        entry.clear_dependencies();\n')],
+    'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.sync_dependencies();\n        entry.borrowed_replay = None;\n',
+                               '        entry.pair = pair.take();\n        entry.sync_dependencies();\n')],
     'own-slot-is-sibling': [('replay', '        let mut mask = self.populated_mask & !(1u64 << slot);\n', '        let mut mask = self.populated_mask;\n')],
     'tiling-frontier-ignored': [('replay', '                    || Self::entry_parked_through(entry, owner, tiling_through)\n', '')],
     'owed-slow-path': [('events', 'if render_clean && (compute_scan.is_some() || render_changed || masks != [0; 2]) {',
@@ -246,7 +246,7 @@ impl Order {
 pub struct Packet { context: Arc<Context>, ordinal: u64, order: Order }
 pub struct VmStatus;
 #[derive(Clone, Copy)]
-pub struct Dependencies;
+pub struct Dependencies { synced: bool }
 #[derive(Clone, Copy)]
 struct Reservation { slot: u8, ids: [Id; 2], owner: u64 }
 
@@ -284,7 +284,7 @@ impl Pair {
     fn published_in_flight(&self) -> bool { !self.quarantined && !self.active.is_empty() }
     fn in_flight(&self) -> bool { !self.active.is_empty() }
     fn stamp_waiting(&self) -> bool { false }
-    fn snapshot_dependencies_into(&self, _out: &mut Dependencies) {}
+    fn sync_dependencies_into(&self, _out: &mut Dependencies) {}
     fn switch_in_flight(&self) -> Option<u64> { None }
     /// The front is done once both stamps cover it.
     fn observation_packet(&self, _masks: [u64; 2], stamps: [u32; 2], state: u32) -> Result<Option<u64>> {
@@ -312,15 +312,15 @@ impl Pair {
 }
 
 struct Entry {
-    reservation: Reservation, pair: Option<Box<Pair>>, preparing: Option<Arc<Packet>>,
-    borrowed_active: bool, borrowed_dependencies: Option<Dependencies>, borrowed_switch: Option<u64>,
+    reservation: Reservation, pair: Option<Box<Pair>>, preparing: Option<()>,
+    borrowed_active: bool, dependencies: Dependencies, borrowed_switch: Option<u64>,
     borrowed_replay: Option<(u64, u64)>,
     event_masks: [u64; 2], event_noted_ns: u64, missed_event: bool, closed: bool,
     pending_error: Option<(Arc<VmStatus>, i32)>, pending_timeout: bool, growing: bool,
 }
 impl Entry {
-    fn snapshot_dependencies(&mut self) { self.borrowed_dependencies = Some(Dependencies); }
-    fn clear_dependencies(&mut self) { self.borrowed_dependencies = None; }
+    fn sync_dependencies(&mut self) { self.dependencies.synced = true; }
+    fn clear_dependencies(&mut self) { self.dependencies.synced = false; }
 }
 pub struct RenderState { entries: Vec<Option<Entry>>, populated_mask: u64 }
 impl RenderState {
@@ -378,7 +378,7 @@ fn pair(slot: u8, qids: [u8; 2], ordinals: &[u64]) -> Box<Pair> {
 fn entry(slot: u8, qids: [u8; 2], ordinals: &[u64]) -> Entry {
     Entry { reservation: Reservation { slot, ids: [Id(qids[0]), Id(qids[1])], owner: OWNER },
         pair: Some(pair(slot, qids, ordinals)), preparing: None, borrowed_active: false,
-        borrowed_dependencies: None, borrowed_replay: None, borrowed_switch: None, event_masks: [0; 2], event_noted_ns: 0, missed_event: false,
+        dependencies: Dependencies { synced: false }, borrowed_replay: None, borrowed_switch: None, event_masks: [0; 2], event_noted_ns: 0, missed_event: false,
         closed: false, pending_error: None, pending_timeout: false, growing: false }
 }
 fn firmware(entries: Vec<Option<Entry>>) -> Firmware {
@@ -531,7 +531,7 @@ fn main() {
         "a pair with parked replays is not lent");
     {
         let e1 = fw.queues.render.entries[1].as_ref().unwrap();
-        assert!(e1.pair.is_some() && e1.preparing.is_none() && e1.borrowed_dependencies.is_none()
+        assert!(e1.pair.is_some() && e1.preparing.is_none() && !e1.dependencies.synced
             && e1.borrowed_replay.is_none(), "a refused loan leaves the pair resident");
     }
     let parked = |render: &RenderState| {
@@ -549,7 +549,7 @@ fn main() {
         let pair = e1.pair.as_ref().unwrap();
         e1.borrowed_replay = pair.replay_frontier();
         assert_eq!(e1.borrowed_replay, Some((OWNER, 5)));
-        e1.preparing = Some(packet(7));
+        e1.preparing = Some(());
     }
     let lent = fw.queues.render.entries[1].as_mut().unwrap().pair.take().unwrap();
     assert_eq!(parked(&fw.queues.render), expected, "a borrowed pair's parked work still precedes it");

@@ -298,7 +298,6 @@ impl crate::g17::Firmware {
             return Ok(None);
         }
         let qids = pair.qids();
-        let pool = pair.pool().clone();
         let buffer_id = pair.buffer_id();
         // An M5 PB token is bound to the hardware context and PB state it names.
         let buffer_context = pair
@@ -373,7 +372,7 @@ impl crate::g17::Firmware {
             }
             None => self.queues.buffers.acquire_owner(buffer_id)?,
         };
-        let preparation = match self.queues.render.pools.prepare(&self.init, &pool) {
+        let preparation = match self.queues.render.prepare_render_pool(slot, &self.init) {
             Ok(preparation) => preparation,
             Err(error) => {
                 self.queues.buffers.release(buffer)?;
@@ -444,6 +443,9 @@ impl crate::g17::Firmware {
             pair.discard_prepared(packet)?;
         }
         let published = packet.is_published() || pair.graph_started();
+        if closed {
+            entry.sync_dependencies();
+        }
         // A failed publication may have quarantined the lent pair, and its owner may have
         // closed while it was lent.
         self.queues.hold_render_slot(usize::from(slot));

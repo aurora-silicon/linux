@@ -893,6 +893,10 @@ ASAHI_TESTS = {
                                    'no-count', 'compute-dropped', 'hazard-dropped',
                                    'render-dropped', 'render-several-only', 'own-pair-dropped',
                                    'undrained-promoted'), []),
+    'g17-render-dependencies-sync-tests.py': [([], PASS)]
+        + mutations('--mutation', ('always-rebuild', 'drop-ptr-eq-check',
+                                   'skip-pop-retired', 'skip-owner-update',
+                                   'skip-return-sync'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
     'g17-render-submit-fastpath-tests.py': [([], PASS)]

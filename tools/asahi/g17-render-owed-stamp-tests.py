@@ -712,6 +712,9 @@ impl Pair {
 
 pub struct BorrowedDeps(Vec<Arc<Packet>>);
 impl BorrowedDeps {
+    fn empty() -> Self {
+        Self(Vec::new())
+    }
     fn contains_packet(&self, packet: &Arc<Packet>) -> bool {
         self.0.iter().any(|p| Arc::ptr_eq(p, packet))
     }
@@ -721,7 +724,7 @@ pub struct Entry {
     preparing: Option<()>,
     growing: bool,
     pending_timeout: bool,
-    borrowed_dependencies: Option<BorrowedDeps>,
+    dependencies: BorrowedDeps,
 }
 impl Entry {
     fn new(pair: Pair) -> Self {
@@ -730,7 +733,7 @@ impl Entry {
             preparing: None,
             growing: false,
             pending_timeout: false,
-            borrowed_dependencies: None,
+            dependencies: BorrowedDeps::empty(),
         }
     }
 }

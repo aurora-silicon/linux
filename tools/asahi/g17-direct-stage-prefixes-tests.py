@@ -18,7 +18,7 @@ verify:
    tiling)` to `Registry::render_dependencies()` for both staged and plain
    renders.
 4. Sibling-pair fallback: when another render pair of the same owner (either a
-   live resident pair or a borrowed pair via `borrowed_dependencies`) holds
+   live resident pair or a borrowed pair via `dependencies`) holds
    work covered by `wait_through[0]` OR `tiling_wait_through[0]` (including a
    live or borrowed sibling whose dependency belongs to the tiling prefix),
    `has_other_pair_dependencies()` returns `true` so `lend_render()` falls back
@@ -95,10 +95,9 @@ def build_harness(mutation=None):
         assert old in lend_fn
         lend_fn = lend_fn.replace(old, 'if false {', 1)
     elif mutation == 'skip-borrowed-sibling':
-        old = 'else if let Some(dependencies) = entry.borrowed_dependencies.as_ref() {'
+        old = 'else if entry.preparing.is_some() || entry.growing {'
         assert old in other_fn
-        other_fn = other_fn.replace(old, 'else if false { let _ = entry.borrowed_dependencies.as_ref(); if let Some(dependencies) = None::<&BorrowedDeps> {', 1)
-        other_fn = other_fn.replace('                if !frontier.as_slice().is_empty() {', '                }\n                if !frontier.as_slice().is_empty() {', 1)
+        other_fn = other_fn.replace(old, 'else if false {', 1)
     elif mutation == 'skip-tiling-sibling':
         old = 'packet.order.tiling_wait_through[0],'
         assert old in other_fn
@@ -241,6 +240,9 @@ struct BorrowedDeps {{
 }}
 
 impl BorrowedDeps {{
+    fn empty() -> Self {{
+        Self {{ pair: Pair {{ owner: 0, seqs: Vec::new() }} }}
+    }}
     fn collect(&self, owner: u64, status: u32, prefix: Option<u64>, out: &mut Frontier, compute: bool) -> Result {{
         self.pair.collect_dependencies(owner, status, prefix, out, compute)
     }}
@@ -256,7 +258,9 @@ struct Reservation {{
 struct RenderEntry {{
     reservation: Reservation,
     pair: Option<Pair>,
-    borrowed_dependencies: Option<BorrowedDeps>,
+    preparing: Option<()>,
+    growing: bool,
+    dependencies: BorrowedDeps,
 }}
 
 struct RenderState {{
@@ -296,8 +300,8 @@ impl Registry {{
         for entry in self.render.entries.iter().flatten() {{
             if let Some(pair) = entry.pair.as_ref() {{
                 pair.collect_dependencies(owner, packet.completion.status(), prefix, &mut frontier, false)?;
-            }} else if let Some(deps) = entry.borrowed_dependencies.as_ref() {{
-                deps.collect(owner, packet.completion.status(), prefix, &mut frontier, false)?;
+            }} else if entry.preparing.is_some() || entry.growing {{
+                entry.dependencies.collect(owner, packet.completion.status(), prefix, &mut frontier, false)?;
             }}
         }}
         Ok(frontier)
@@ -307,8 +311,8 @@ impl Registry {{
         for entry in self.render.entries.iter().flatten() {{
             if let Some(pair) = entry.pair.as_ref() {{
                 pair.collect_tiling_dependencies(owner, packet.completion.status(), packet.order.wait_through[0], &mut frontier)?;
-            }} else if let Some(deps) = entry.borrowed_dependencies.as_ref() {{
-                deps.collect_tiling(owner, packet.completion.status(), packet.order.wait_through[0], &mut frontier)?;
+            }} else if entry.preparing.is_some() || entry.growing {{
+                entry.dependencies.collect_tiling(owner, packet.completion.status(), packet.order.wait_through[0], &mut frontier)?;
             }}
         }}
         Ok(frontier)
@@ -335,7 +339,7 @@ fn main() {{
     let reg_single = Registry {{
         render: RenderState::from_entries(vec![
             None,
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_pair.clone()), borrowed_dependencies: None }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_pair.clone()), preparing: None, growing: false, dependencies: BorrowedDeps::empty() }}),
         ]),
         compute: vec![],
     }};
@@ -367,8 +371,8 @@ fn main() {{
     let reg_live_sib = Registry {{
         render: RenderState::from_entries(vec![
             None,
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), borrowed_dependencies: None }}),
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_seq3.clone()), borrowed_dependencies: None }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), preparing: None, growing: false, dependencies: BorrowedDeps::empty() }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_seq3.clone()), preparing: None, growing: false, dependencies: BorrowedDeps::empty() }}),
         ]),
         compute: vec![],
     }};
@@ -384,12 +388,12 @@ fn main() {{
     assert!(reg_live_sib.has_other_pair_dependencies(1, 1, &tiling_only).unwrap(),
             "tiling_wait_through[0] alone must trigger sibling fallback");
 
-    // 5. Borrowed sibling pair (slot 2 lent out, pair=None, borrowed_dependencies=Some) holding seq 3:
+    // 5. Borrowed sibling pair (slot 2 lent out, pair=None, preparing=Some) holding seq 3:
     let reg_borrowed_sib = Registry {{
         render: RenderState::from_entries(vec![
             None,
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), borrowed_dependencies: None }}),
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: None, borrowed_dependencies: Some(BorrowedDeps {{ pair: sib_seq3 }}) }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), preparing: None, growing: false, dependencies: BorrowedDeps::empty() }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: None, preparing: Some(()), growing: false, dependencies: BorrowedDeps {{ pair: sib_seq3 }} }}),
         ]),
         compute: vec![],
     }};
@@ -403,8 +407,8 @@ fn main() {{
     let reg_newer_sib = Registry {{
         render: RenderState::from_entries(vec![
             None,
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_pair.clone()), borrowed_dependencies: None }}),
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_newer), borrowed_dependencies: None }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_pair.clone()), preparing: None, growing: false, dependencies: BorrowedDeps::empty() }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_newer), preparing: None, growing: false, dependencies: BorrowedDeps::empty() }}),
         ]),
         compute: vec![],
     }};
