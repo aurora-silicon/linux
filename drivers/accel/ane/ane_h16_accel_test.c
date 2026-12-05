@@ -1310,25 +1310,34 @@ static void ane_h16_in_fence_nonblock_test(struct kunit *test)
  */
 struct ane_h16_test_rpm_waker {
 	struct ane_h16_session *s;
+	spinlock_t state_lock;	/* serializes cancelling and mock sleep flags */
 	atomic_t rpm_refs;
 	atomic_t wakes;
 	atomic_t puts;
 	bool put_while_locked;
 	bool race_sleep_once;
+	bool cancelling;
 	struct completion wake_done;
 	struct completion sleep_put;
+	struct completion *pause_after_xchg;
+	struct completion *resume_after_xchg;
 };
 
 static void ane_h16_test_rpm_wake_put(void *ctx)
 {
 	struct ane_h16_test_rpm_waker *w = ctx;
+	unsigned long flags;
 
 	if (mutex_is_locked(w->s->lock))
 		WRITE_ONCE(w->put_while_locked, true);
 	atomic_inc(&w->puts);
 	if (atomic_dec_and_test(&w->rpm_refs)) {
-		WRITE_ONCE(w->s->parked, true);
-		WRITE_ONCE(w->s->asleep, true);
+		spin_lock_irqsave(&w->state_lock, flags);
+		if (!w->cancelling) {
+			WRITE_ONCE(w->s->parked, true);
+			WRITE_ONCE(w->s->asleep, true);
+		}
+		spin_unlock_irqrestore(&w->state_lock, flags);
 		complete(&w->sleep_put);
 	}
 }
@@ -1336,6 +1345,8 @@ static void ane_h16_test_rpm_wake_put(void *ctx)
 static int ane_h16_test_rpm_wake(void *ctx, bool *held)
 {
 	struct ane_h16_test_rpm_waker *w = ctx;
+	unsigned long flags;
+	bool race;
 
 	if (held)
 		*held = false;
@@ -1346,13 +1357,24 @@ static int ane_h16_test_rpm_wake(void *ctx, bool *held)
 	atomic_inc(&w->wakes);
 	atomic_inc(&w->rpm_refs);
 	WRITE_ONCE(w->s->parked, false);
-	if (xchg(&w->race_sleep_once, false)) {
+	race = xchg(&w->race_sleep_once, false);
+	if (race && w->pause_after_xchg && w->resume_after_xchg) {
+		complete(w->pause_after_xchg);
+		wait_for_completion(w->resume_after_xchg);
+	}
+	spin_lock_irqsave(&w->state_lock, flags);
+	if (w->cancelling) {
+		WRITE_ONCE(w->s->wake_blocked, false);
+		WRITE_ONCE(w->s->parked, false);
+		WRITE_ONCE(w->s->asleep, false);
+	} else if (race) {
 		/* System sleep raced in right as the wake completed. */
 		WRITE_ONCE(w->s->wake_blocked, true);
 		WRITE_ONCE(w->s->asleep, true);
 	} else {
 		WRITE_ONCE(w->s->asleep, false);
 	}
+	spin_unlock_irqrestore(&w->state_lock, flags);
 	wake_up_all(&w->s->wake);
 	if (held) {
 		*held = true;
@@ -1387,7 +1409,7 @@ static int ane_h16_test_enter_hold_thread(void *data)
 	h->ret = ane_h16_session_enter_hold(h->s, false, &h->held);
 	if (!h->ret)
 		mutex_unlock(h->s->lock);
-	complete(&h->done);
+	complete_all(&h->done);
 	set_current_state(TASK_INTERRUPTIBLE);
 	while (!kthread_should_stop()) {
 		schedule();
@@ -1397,17 +1419,26 @@ static int ane_h16_test_enter_hold_thread(void *data)
 	return 0;
 }
 
+static void ane_h16_test_enter_hold_cancel(struct ane_h16_test_enter_holder *h)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&h->w->state_lock, flags);
+	h->w->cancelling = true;
+	WRITE_ONCE(h->w->race_sleep_once, false);
+	WRITE_ONCE(h->s->wake_blocked, false);
+	WRITE_ONCE(h->s->parked, false);
+	WRITE_ONCE(h->s->asleep, false);
+	spin_unlock_irqrestore(&h->w->state_lock, flags);
+	wake_up_all(&h->s->wake);
+}
+
 static void ane_h16_test_enter_hold_stop(struct ane_h16_test_enter_holder *h)
 {
 	if (IS_ERR_OR_NULL(h->task))
 		return;
-	if (!completion_done(&h->done)) {
-		WRITE_ONCE(h->w->race_sleep_once, false);
-		WRITE_ONCE(h->s->wake_blocked, false);
-		WRITE_ONCE(h->s->parked, false);
-		WRITE_ONCE(h->s->asleep, false);
-		wake_up_all(&h->s->wake);
-	}
+	if (!completion_done(&h->done))
+		ane_h16_test_enter_hold_cancel(h);
 	kthread_stop(h->task);
 	h->task = NULL;
 }
@@ -1462,6 +1493,7 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, eh);
 	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
 	w->s = &n->s;
+	spin_lock_init(&w->state_lock);
 	init_completion(&w->wake_done);
 	init_completion(&w->sleep_put);
 	eh->s = &n->s;
@@ -1623,6 +1655,46 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, eh->held);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+
+	/*
+	 * 7. Cancellation after xchg(&w->race_sleep_once, false) and before
+	 * the mock stores sleep flags must persist through the remaining mock
+	 * state changes so kthread_stop() never hangs in wait_event_freezable().
+	 */
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	{
+		DECLARE_COMPLETION_ONSTACK(paused);
+		DECLARE_COMPLETION_ONSTACK(resume);
+
+		reinit_completion(&w->wake_done);
+		reinit_completion(&w->sleep_put);
+		reinit_completion(&eh->done);
+		eh->ret = -EINVAL;
+		eh->held = false;
+		w->cancelling = false;
+		w->pause_after_xchg = &paused;
+		w->resume_after_xchg = &resume;
+		WRITE_ONCE(w->race_sleep_once, true);
+		thread = kthread_run(ane_h16_test_enter_hold_thread, eh,
+				     "ane-h16-test-hold");
+		KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
+		eh->task = thread;
+		waited = wait_for_completion_timeout(&paused, HZ * 5);
+		ane_h16_test_enter_hold_cancel(eh);
+		complete(&resume);
+		w->pause_after_xchg = NULL;
+		w->resume_after_xchg = NULL;
+		KUNIT_ASSERT_GT(test, waited, 0UL);
+		waited = wait_for_completion_timeout(&eh->done, HZ * 5);
+		ane_h16_test_enter_hold_stop(eh);
+		KUNIT_ASSERT_GT(test, waited, 0UL);
+		KUNIT_EXPECT_EQ(test, eh->ret, 0);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.wake_blocked));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.asleep));
+		ane_h16_session_wake_put(&n->s, &eh->held);
+		KUNIT_EXPECT_FALSE(test, eh->held);
+		KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	}
 }
 
 static struct kunit_case ane_h16_accel_cases[] = {
