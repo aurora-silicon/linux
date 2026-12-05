@@ -13563,11 +13563,19 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 	 * power: both ways it is power-cycled and warm-restarted.
 	 */
 	ret = dcp_s2r_13_5_cycle(dcp);
-	if (!ret) {
-		WRITE_ONCE(dcp->crashed, false);
-		apple_rtkit_set_oslog_echo(dcp->rtk, true);
-		ret = apple_rtkit_warm_restart(dcp->rtk);
+	if (ret) {
+		/*
+		 * DISP_CPU may be off: no coprocessor access. The suspend already
+		 * cleared RUN and took the mailbox off.
+		 */
+		dev_err(dcp->dev, "13.5 S2R: restart failed (%d); the panel stays off until reboot\n",
+			ret);
+		WRITE_ONCE(dcp->crashed, true);
+		return false;
 	}
+	WRITE_ONCE(dcp->crashed, false);
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+	ret = apple_rtkit_warm_restart(dcp->rtk);
 	if (!ret) {
 		writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
 		ret = apple_rtkit_boot(dcp->rtk);
@@ -13575,7 +13583,7 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 	if (ret) {
 		dev_err(dcp->dev, "13.5 S2R: restart failed (%d); the panel stays off until reboot\n",
 			ret);
-		/* Nothing half-started is left running or answered. */
+		/* Its domains are on: nothing half-started is left running or answered. */
 		apple_rtkit_mailbox_off(dcp->rtk);
 		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
 		WRITE_ONCE(dcp->crashed, true);
