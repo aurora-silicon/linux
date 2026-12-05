@@ -69,6 +69,7 @@ pub(crate) enum UapiTranslateError {
     ProgramOffset,
     ZlsFields,
     StencilClearBits,
+    EmptyStreamTimestamps,
 }
 
 impl UapiTranslateError {
@@ -105,6 +106,7 @@ impl UapiTranslateError {
             Self::ProgramOffset => "program-offset",
             Self::ZlsFields => "zls-fields",
             Self::StencilClearBits => "stencil-clear-bits",
+            Self::EmptyStreamTimestamps => "empty-stream-timestamps",
 
 
         }
@@ -724,6 +726,11 @@ pub(crate) fn translate_compute_command<A: GpuAddressSpace>(
         return Err(UapiTranslateError::AddressAlignment);
     }
     let empty = command.control_stream_end == command.control_stream_base;
+    if empty
+        && (command.timestamps.start.handle != 0 || command.timestamps.end.handle != 0)
+    {
+        return Err(UapiTranslateError::EmptyStreamTimestamps);
+    }
     if !empty {
         require_range(
             address_space,

@@ -431,6 +431,9 @@ impl queue::Queue for Queue {
                 Destination::resolve(objects,payload.timestamps.end)?,None,None];
             // A zero-length compute control stream has no CDM work to submit to firmware.
             if c.is_empty() {
+                if ts[0].is_some() || ts[1].is_some() {
+                    return Err(EINVAL);
+                }
                 continue;
             }
             // The launch check decodes the 26.x G15 CDM launch format; G14 streams differ.

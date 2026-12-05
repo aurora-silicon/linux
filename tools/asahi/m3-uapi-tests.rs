@@ -981,11 +981,48 @@ fn empty_compute_streams_translate_as_no_ops_while_keeping_validation() {
         ),
         Err(UapiTranslateError::HelperProgram)
     );
-    // Non-empty streams still check readability and compute terminator = end - 4.
+    // Empty compute streams requesting timestamps are rejected instead of
+    // silently leaving timestamp destinations untouched.
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                timestamps: UapiTimestamps {
+                    start: UapiTimestamp { handle: 1, offset: 0 },
+                    end: UapiTimestamp { handle: 0, offset: 0 },
+                },
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::EmptyStreamTimestamps)
+    );
+    assert_eq!(
+        translate_compute_command(
+            UapiComputeCommand {
+                timestamps: UapiTimestamps {
+                    start: UapiTimestamp { handle: 0, offset: 0 },
+                    end: UapiTimestamp { handle: 2, offset: 8 },
+                },
+                ..base_cmd
+            },
+            UapiAttachmentList::EMPTY,
+            queue,
+            &region,
+        ),
+        Err(UapiTranslateError::EmptyStreamTimestamps)
+    );
+    // Non-empty streams still check readability, accept timestamps, and
+    // compute terminator = end - 4.
     let non_empty = translate_compute_command(
         UapiComputeCommand {
             control_stream_base: 0x4000,
             control_stream_end: 0x4010,
+            timestamps: UapiTimestamps {
+                start: UapiTimestamp { handle: 1, offset: 0 },
+                end: UapiTimestamp { handle: 2, offset: 8 },
+            },
             ..base_cmd
         },
         UapiAttachmentList::EMPTY,
