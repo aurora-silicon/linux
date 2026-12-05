@@ -5011,6 +5011,68 @@ static void atcphy_forget_common_state(struct apple_atcphy *atcphy)
 	}
 }
 
+/* Whether the PHY can run @mode at all, which needs no lane or PIPE work to tell */
+static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	/* T8132 CIO needs only its own calibration. */
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && atcphy_mode_is_cio(mode) &&
+	    atcphy->cio_tunables)
+		return 0;
+
+	/* T8132 4-lane DP alt mode needs the SuperSpeed and AUX calibration */
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && mode == APPLE_ATCPHY_MODE_DP &&
+	    atcphy_t8132_dp_on(atcphy))
+		return atcphy->ss_tunables && atcphy->tunables.usb3_dp ? 0 : -ENODEV;
+
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
+	    mode != APPLE_ATCPHY_MODE_OFF && mode != APPLE_ATCPHY_MODE_USB2 &&
+	    mode != APPLE_ATCPHY_MODE_USB3 && mode != APPLE_ATCPHY_MODE_USB3_DP) {
+		/*
+		 * This is the port's lane provider, not an unrelated mux which can
+		 * ignore the request. typec_mux_apply() skips EOPNOTSUPP, which
+		 * would otherwise start the controller while these lanes stay off.
+		 */
+		return -ENODEV;
+	}
+
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
+	    mode == APPLE_ATCPHY_MODE_USB3_DP && !atcphy->tunables.usb3_dp)
+		return -ENODEV;
+
+	if (atcphy->dp_only && mode != APPLE_ATCPHY_MODE_OFF &&
+	    mode != APPLE_ATCPHY_MODE_DP)
+		return -EOPNOTSUPP;
+
+	switch (mode) {
+	case APPLE_ATCPHY_MODE_TBT:
+	case APPLE_ATCPHY_MODE_USB4:
+		if (!atcphy->hw->has_usb4)
+			return -EOPNOTSUPP;
+		fallthrough;
+	case APPLE_ATCPHY_MODE_USB3:
+	case APPLE_ATCPHY_MODE_USB3_DP:
+	case APPLE_ATCPHY_MODE_DP:
+		if (atcphy->hw->has_t8140_dp && atcphy_modes[mode].enable_dp_aux &&
+		    !atcphy->dp_tunables)
+			return -EOPNOTSUPP;
+		/*
+		 * Without the lane tunables the SuperSpeed lanes are not calibrated.
+		 * T8122 four-lane DP programs its lanes itself and needs only the
+		 * common calibration.
+		 */
+		if (!atcphy->ss_tunables &&
+		    !(mode == APPLE_ATCPHY_MODE_DP && atcphy->hw->dp_t8122 &&
+		      atcphy->dp_tunables))
+			return -EOPNOTSUPP;
+		break;
+	case APPLE_ATCPHY_MODE_OFF:
+	case APPLE_ATCPHY_MODE_USB2:
+		break;
+	}
+
+	return 0;
+}
+
 /*
  * A T8122 PHY loses its register state whenever its power domain is switched
  * off. In system sleep that happens to a domain that no running device holds:
@@ -5069,7 +5131,7 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 		atcphy_usb2_power_off(atcphy);
 	}
 	/* As at probe, M4 acquires its common bank only on USB3 admission. */
-	if (!atcphy->hw->usb2_only) {
+	if (!atcphy->hw->usb2_only && !atcphy->t8132_common_owned) {
 		ret = atcphy_power_off(atcphy);
 		if (ret) {
 			dev_warn(atcphy->dev,
@@ -5135,13 +5197,15 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 	}
 
 	/*
-	 * A failed mux transition already recorded its validated target in
-	 * typec_mode; restore that pending target instead of replaying the
-	 * stale pre-transition mode. Callers that explicitly override mode to
-	 * OFF (teardown / mux switch) keep mode == OFF and bypass this.
+	 * A failed mux transition already recorded its target in typec_mode;
+	 * restore that pending target instead of replaying the stale
+	 * pre-transition mode, provided the PHY can currently run it. Callers
+	 * that explicitly override mode to OFF (teardown / mux switch) keep
+	 * mode == OFF and bypass this.
 	 */
 	if (mode != APPLE_ATCPHY_MODE_OFF && was_dirty &&
-	    !atcphy->t8132_failed && pending_mode != mode)
+	    !atcphy->t8132_failed && pending_mode != mode &&
+	    !atcphy_mux_check(atcphy, pending_mode))
 		mode = pending_mode;
 
 	if (mode != APPLE_ATCPHY_MODE_OFF || atcphy->t8132_common_owned) {
@@ -5150,8 +5214,10 @@ static int atcphy_restore_after_pd_off(struct apple_atcphy *atcphy)
 			dev_warn(atcphy->dev,
 				 "Failed to restore mode %d after its domain was off: %d\n",
 				 mode, ret);
-			atcphy->mode = prev_mode;
-			atcphy->mode_dirty = was_dirty;
+			if (!atcphy->t8132_common_owned)
+				atcphy->mode = prev_mode;
+			if (was_dirty)
+				atcphy->mode_dirty = true;
 			return ret;
 		}
 		if (was_dirty && mode != pending_mode)
@@ -7253,68 +7319,6 @@ static bool atcphy_mux_is_noop(const struct apple_atcphy *atcphy, enum atcphy_mo
 {
 	return atcphy_mux_in_mode(atcphy, target_mode) &&
 	       !(atcphy->usb3_port_off && atcphy_usb3_port_ready(atcphy));
-}
-
-/* Whether the PHY can run @mode at all, which needs no lane or PIPE work to tell */
-static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode)
-{
-	/* T8132 CIO needs only its own calibration. */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && atcphy_mode_is_cio(mode) &&
-	    atcphy->cio_tunables)
-		return 0;
-
-	/* T8132 4-lane DP alt mode needs the SuperSpeed and AUX calibration */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && mode == APPLE_ATCPHY_MODE_DP &&
-	    atcphy_t8132_dp_on(atcphy))
-		return atcphy->ss_tunables && atcphy->tunables.usb3_dp ? 0 : -ENODEV;
-
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
-	    mode != APPLE_ATCPHY_MODE_OFF && mode != APPLE_ATCPHY_MODE_USB2 &&
-	    mode != APPLE_ATCPHY_MODE_USB3 && mode != APPLE_ATCPHY_MODE_USB3_DP) {
-		/*
-		 * This is the port's lane provider, not an unrelated mux which can
-		 * ignore the request. typec_mux_apply() skips EOPNOTSUPP, which
-		 * would otherwise start the controller while these lanes stay off.
-		 */
-		return -ENODEV;
-	}
-
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 &&
-	    mode == APPLE_ATCPHY_MODE_USB3_DP && !atcphy->tunables.usb3_dp)
-		return -ENODEV;
-
-	if (atcphy->dp_only && mode != APPLE_ATCPHY_MODE_OFF &&
-	    mode != APPLE_ATCPHY_MODE_DP)
-		return -EOPNOTSUPP;
-
-	switch (mode) {
-	case APPLE_ATCPHY_MODE_TBT:
-	case APPLE_ATCPHY_MODE_USB4:
-		if (!atcphy->hw->has_usb4)
-			return -EOPNOTSUPP;
-		fallthrough;
-	case APPLE_ATCPHY_MODE_USB3:
-	case APPLE_ATCPHY_MODE_USB3_DP:
-	case APPLE_ATCPHY_MODE_DP:
-		if (atcphy->hw->has_t8140_dp && atcphy_modes[mode].enable_dp_aux &&
-		    !atcphy->dp_tunables)
-			return -EOPNOTSUPP;
-		/*
-		 * Without the lane tunables the SuperSpeed lanes are not calibrated.
-		 * T8122 four-lane DP programs its lanes itself and needs only the
-		 * common calibration.
-		 */
-		if (!atcphy->ss_tunables &&
-		    !(mode == APPLE_ATCPHY_MODE_DP && atcphy->hw->dp_t8122 &&
-		      atcphy->dp_tunables))
-			return -EOPNOTSUPP;
-		break;
-	case APPLE_ATCPHY_MODE_OFF:
-	case APPLE_ATCPHY_MODE_USB2:
-		break;
-	}
-
-	return 0;
 }
 
 static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode)

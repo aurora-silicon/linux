@@ -168,6 +168,7 @@ static bool of_machine_is_compatible(const char *name) { (void)name; return fals
 static int atcphy_restore_after_pd_off(struct apple_atcphy *);
 static int atcphy_power_off(struct apple_atcphy *);
 static int atcphy_configure(struct apple_atcphy *, enum atcphy_mode);
+static int atcphy_mux_check(const struct apple_atcphy *, enum atcphy_mode);
 
 /* These units exercise older PHY generations. Never accept a T8132 or T8152 dispatch. */
 static int __attribute__((unused)) atcphy_configure_t8132(struct apple_atcphy *p, enum atcphy_mode mode)

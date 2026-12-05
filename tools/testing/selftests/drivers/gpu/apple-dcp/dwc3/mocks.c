@@ -272,6 +272,7 @@ static void atcphy_usb2_power_off(struct apple_atcphy *p);
 static int atcphy_restore_after_pd_off(struct apple_atcphy *p);
 static int atcphy_power_off(struct apple_atcphy *p);
 static int atcphy_configure(struct apple_atcphy *p, enum atcphy_mode mode);
+static int atcphy_mux_check(const struct apple_atcphy *p, enum atcphy_mode mode);
 
 /* These units exercise older PHY generations. Never accept a T8132 or T8152 dispatch. */
 static int __attribute__((unused)) atcphy_configure_t8132(struct apple_atcphy *p, enum atcphy_mode mode)
