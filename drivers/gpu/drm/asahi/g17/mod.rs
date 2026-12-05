@@ -1168,7 +1168,13 @@ impl Firmware {
         if self.init.is_m5() {
             return None;
         }
-        let hold_ms = power::IDLE_HOLD_MS.load(Ordering::Relaxed);
+        let (configured_ms, user_overridden) = power::idle_hold_policy();
+        let hold_ms = power::effective_idle_hold_ms(
+            configured_ms,
+            self.init.uses_base_for_light_work() && !user_overridden,
+            self.effort.bound(),
+            self.effort.compute_waited(),
+        );
         for _ in 0..2 {
             match self
                 .hold
@@ -1284,11 +1290,12 @@ fn compute_channel_features(channels: u8) -> u64 {
     }
 }
 
-/// Whether the firmware keeps partial renders (tiler-heap overflow fragment passes) strictly
-/// ordered behind earlier fragment work: advertised where `fragment_busy` drains an outstanding
-/// fragment pass on the pair and each logical render queue uses a single physical render pair.
-fn ordered_partial_renders_feature(fragment_busy: bool, render_pairs: u8) -> u64 {
-    if fragment_busy && render_pairs == 1 {
+/// Whether a render's fragment work, partial renders (tiler-heap overflow fragment passes)
+/// included, stays strictly ordered behind the renders its fragment barriers name: advertised
+/// where the tiling descriptor reports an outstanding fragment pass (`fragment_busy`), and kept
+/// by `render_barriers`, which orders tiling behind every such render's fragment completion.
+fn ordered_partial_renders_feature(fragment_busy: bool) -> u64 {
+    if fragment_busy {
         uapi::DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS as u64
     } else {
         0
@@ -2357,7 +2364,10 @@ impl Gpu {
         )?;
         let stats = Arc::new(
             crate::stats::StatsSnapshot {
-                g17_reader: Some(stats::Reader(shared.clone(), frequencies)),
+                qualified_reader: Some(crate::stats::QualifiedReader::G17(stats::Reader(
+                    shared.clone(),
+                    frequencies,
+                ))),
                 ..Default::default()
             },
             GFP_KERNEL,
@@ -2653,7 +2663,9 @@ impl Gpu {
                     shared.variant.telemetry_protocol,
                     shared.max_pstate,
                 )?,
-                recovery: recovery::State::new(),
+                recovery: recovery::State::with_forgive_limit(
+                    pairs::render_depth_for_device(shared.variant.m5_commands),
+                ),
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
@@ -2860,7 +2872,9 @@ impl Gpu {
                     shared.variant.telemetry_protocol,
                     shared.max_pstate,
                 )?,
-                recovery: recovery::State::new(),
+                recovery: recovery::State::with_forgive_limit(
+                    pairs::render_depth_for_device(shared.variant.m5_commands),
+                ),
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
@@ -3042,6 +3056,10 @@ impl Gpu {
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_STREAM
     }
@@ -3101,11 +3119,11 @@ impl gpu::Gpu for Gpu {
                 | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
+                | crate::mmu::idle_vm_reclaim_feature()
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
         let variant = self.shared.variant;
-        params.features |=
-            ordered_partial_renders_feature(variant.fragment_busy, pairs::per_owner());
+        params.features |= ordered_partial_renders_feature(variant.fragment_busy);
         // The M5 command set has no AS-build flag: its validation refuses one.
         if !variant.m5_commands {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD);
@@ -3284,7 +3302,7 @@ impl gpu::Gpu for Gpu {
                 return Err(error);
             }
         };
-        Ok(KBox::new(frontend, GFP_KERNEL)?)
+        Ok(frontend)
     }
 
     fn timestamp_window_size(&self) -> u64 {

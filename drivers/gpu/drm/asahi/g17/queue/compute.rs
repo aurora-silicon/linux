@@ -699,6 +699,11 @@ pub(crate) struct Queue {
     graph: Graph,
     active: Fifo<Active>,
     replays: Fifo<Arc<Packet>>,
+    /// Sequence and completion fence of failed commands whose
+    /// `Deferred::Retired(_, Err(_))` fence signal has not yet run outside the
+    /// device mutex; keeps consumers from bypassing them in the same event pass
+    /// without pinning `Packet`/`Context`/VM memory.
+    pending_failed: KVec<(u64, kernel::dma_fence::Fence)>,
     replay_retirement: bool,
     replay_error: Option<Error>,
     replay_prepared: bool,
@@ -801,6 +806,7 @@ impl Queue {
     ) -> Result<Self> {
         let Backing { mut pool, mut kick } = backing;
         let (active, replays) = (Fifo::new()?, Fifo::new()?);
+        let pending_failed = KVec::with_capacity(IN_FLIGHT, GFP_KERNEL)?;
         let mut graph =
             Graph::new(alloc, objects, &context, pointers, operand_state, board, program, m5, mcache)?;
         let kick_alias = kick.map_client(context.vm())?;
@@ -831,6 +837,7 @@ impl Queue {
             graph,
             active,
             replays,
+            pending_failed,
             replay_retirement: false,
             replay_error: None,
             replay_prepared: false,
@@ -968,6 +975,7 @@ impl Queue {
         self.owner = None;
         self.channel_index = 0;
         self.heavy_run = 0;
+        self.pending_failed.clear();
         if stamp_released_at {
             self.released_at = now_ns();
         }
@@ -1434,17 +1442,23 @@ impl Queue {
                         );
                     }
                     self.retire_pending = true;
-                    let completion = front.packet.completion.clone();
-                    let producers = front.packet.check_firmware_producers();
+                    let packet = front.packet.clone();
+                    let completion = packet.completion.clone();
+                    let observed = front.observed.map(|record| record.timestamps);
+                    let producers = packet.check_firmware_producers();
+                    let failed = producers.is_err();
                     defer(match producers {
                         Ok(()) if self.graph.m5 => Deferred::RetiredCompute(
                             completion,
                             [timestamps[0], timestamps[1], 0, 0],
-                            front.observed.map(|record| record.timestamps),
+                            observed,
                         ),
                         Ok(()) => Deferred::Retired(completion, Ok([timestamps[0], timestamps[1], 0, 0])),
                         Err(error) => Deferred::Retired(completion, Err(error)),
                     })?;
+                    if failed {
+                        self.note_pending_failed(&packet);
+                    }
                     self.retire_pending = false;
                     if let Some([start, end]) = execution {
                         self.heavy_run = crate::g17::pairs::heavy_run(self.heavy_run, start, end);
@@ -1619,10 +1633,12 @@ impl Queue {
                 self.active.iter_mut().next().ok_or(EIO)?.qos_pending = false;
             }
             let front = self.active.front().ok_or(EIO)?;
-            let completion = front.packet.completion.clone();
+            let packet = front.packet.clone();
+            let completion = packet.completion.clone();
             if self.replay_retirement {
-                self.replays.push(front.packet.clone()).map_err(|_| EIO)?;
+                self.replays.push(packet).map_err(|_| EIO)?;
             } else if self.spared_deferred {
+                self.note_pending_failed(&packet);
                 defer(Deferred::Retired(completion, Err(ENODATA)))?;
             } else {
                 defer(Deferred::Release(completion))?;
@@ -1666,6 +1682,32 @@ impl Queue {
 
     pub(crate) fn replay_front(&self) -> Option<Arc<Packet>> {
         self.replays.front().cloned()
+    }
+
+    /// The oldest parked compute command precedes a consumer waiting through `through`.
+    pub(crate) fn replay_through(&self, through: Option<u64>) -> bool {
+        self.replays
+            .front()
+            .is_some_and(|packet| crate::g17::job::Order::contains(through, packet.order.sequence))
+    }
+
+    /// Record a failed compute command's sequence and completion fence while its
+    /// `Deferred::Retired` signal is still queued, so same-pass consumers defer
+    /// until the error status is visible on its fence without retaining `Packet`
+    /// or `Context`.
+    pub(crate) fn note_pending_failed(&mut self, packet: &Packet) {
+        let mut i = 0;
+        while i < self.pending_failed.len() {
+            if crate::g17::job::fence_status(&self.pending_failed[i].1) != 0 {
+                self.pending_failed.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let _ = self.pending_failed.push(
+            (packet.order.sequence, packet.completion.fence()),
+            GFP_KERNEL,
+        );
     }
 
     /// Drop the witnessed owner only after either publication retained it or
@@ -1716,6 +1758,7 @@ impl Queue {
     /// Caller already stopped both processors. No firmware owner can access retained mappings.
     pub(crate) fn stopped(&mut self, defer: &mut impl FnMut(Deferred) -> Result) -> Result {
         if let Some(configuration) = self.configuration.take() { configuration.release(); }
+        self.pending_failed.clear();
         while let Some(packet) = self.replays.front() {
             defer(Deferred::Retired(packet.completion.clone(), Err(EIO)))?;
             drop(self.replays.pop());
@@ -2011,6 +2054,15 @@ impl Queue {
             // Borrow acquisition is serialized by the device mutex. Avoid
             // touching the separate loan counter for an otherwise busy queue.
             && !self.source_hint.has_readers(&self.source_readers)
+            // A successor of the same VM would take this pool without a release while the
+            // firmware still walks the killed context's queues (see `vacate_candidate`).
+            && !self.kill_unfinished()
+    }
+    /// The context this queue's record names has a kill published that the firmware has not
+    /// finished, whether its owner is still bound or exited and left only its pages.
+    fn kill_unfinished(&self) -> bool {
+        self.context().is_some_and(|context| context.kill_unfinished())
+            || self.retained_owner.as_ref().is_some_and(|pages| pages.kill_unfinished())
     }
     pub(crate) fn bind_owner(&mut self, owner: u64, context: Arc<Context>) -> Result {
         self.bind_owner_channel(owner, context, 0)
@@ -2214,11 +2266,19 @@ impl Queue {
         })
     }
     /// An idle retained queue whose USC backing may be given back.
+    ///
+    /// Never while the context this queue's record names has a kill published that the firmware
+    /// has not finished, whether its owner is still bound or exited and left only its pages. The
+    /// firmware handles a kill after its publication and walks the context's queues meanwhile;
+    /// an idle one is no exit candidate, so no kill marks it. When its FreeListRelease went out
+    /// within about 2 ms of the kill, the M4 Pro firmware crashed in agx_scheduler handling the
+    /// kill (2026-11-29 and the earlier crashes on that path).
     pub(crate) fn vacate_candidate(&self) -> bool {
         self.pool_phase == PoolPhase::Populated
             && self.pool.populated()
             && (self.reusable() || self.recycled_pending())
             && !self.source_hint.has_readers(&self.source_readers)
+            && !self.kill_unfinished()
     }
     /// A recycled killed queue still holding the backing its killed work used.
     pub(crate) fn recycled_pending(&self) -> bool {
@@ -2687,6 +2747,18 @@ impl Queue {
         if through.is_none() || self.owner != Some(owner) {
             return Ok(None);
         }
+        // A covered compute command parked for replay (or failed with its
+        // deferred fence signal still pending in this pass) has left `active`
+        // without a replacement kick; ask the consumer to retry once it
+        // republishes or its terminal fence status is visible.
+        if self.replay_through(through)
+            || self.pending_failed.iter().any(|(sequence, fence)| {
+                crate::g17::job::Order::contains(through, *sequence)
+                    && crate::g17::job::fence_status(fence) == 0
+            })
+        {
+            return Err(EAGAIN);
+        }
         let mut newest = None;
         for active in self
             .active
@@ -3139,8 +3211,8 @@ impl Queue {
             let object = &mut self.graph.ring.as_mut().ok_or(EAGAIN)?.object;
             let offset = kick_timestamp.slot() % DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
             if let Some(m5_args) = &m5_args {
-                object.initialize::<crate::g17::fw::m5::compute::Descriptor>(offset,
-                    |descriptor| descriptor.write_zeroed(m5_args))?;
+                object.edit::<crate::g17::fw::m5::compute::Descriptor>(offset,
+                    |descriptor| descriptor.write_in_place(m5_args))?;
             } else {
                 object.initialize::<ComputeDescriptor>(offset, |descriptor| {
                     descriptor.write_zeroed(&args)?;

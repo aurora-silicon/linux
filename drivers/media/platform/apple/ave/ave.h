@@ -203,12 +203,20 @@ enum ave_opcode {
 /* The M4 (T8132) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T8132_26B123 0x99fc929a
 /*
+ * The M1 Pro/Max (T6000/T6001) build preloaded by the macOS 27.2 (26B123)
+ * stub: TEXT 0x13c000, DATA 0x134000, with the DATA link cell at TEXT 0x423c
+ * zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T6000_26B123 0x24812842
+/*
  * The M4 (T8132) build of encoder firmware 9003.78.0, preloaded by the
  * 26.6.2 (25G83) stub, with the per-boot word at TEXT 0x4224 zeroed.
  */
 #define AVE_FW_TEXT_CRC_T8132_25G83 0x9308d2ab
 /* The M3 (T8122) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T8122_26B123 0x918d70d3
+/* The M3 Pro (T6030) build preloaded by the macOS 27.2 (26B123) stub. */
+#define AVE_FW_TEXT_CRC_T6030_26B123 0xbe797089
 /*
  * The M2 (T8112) build preloaded by the macOS 27.2 (26B123) stub, with the
  * per-boot word at TEXT 0x4224 zeroed.
@@ -630,8 +638,8 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 	return container_of(file_to_v4l2_fh(file), struct ave_ctx, fh);
 }
 
-extern const struct ave_variant ave_t6000, ave_t6041, ave_t6050, ave_t8103,
-	ave_t8112, ave_t8132, ave_m3;
+extern const struct ave_variant ave_t6000, ave_t6030, ave_t6041, ave_t6050,
+	ave_t8103, ave_t8112, ave_t8132, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);

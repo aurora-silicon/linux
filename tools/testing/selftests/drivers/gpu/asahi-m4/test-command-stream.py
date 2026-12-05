@@ -165,8 +165,9 @@ mod g17 {
     #[derive(Clone,Copy)]
     pub struct Attachments;
     impl Attachments {
-        const EMPTY:Self=Self;
-        fn parse(_: &[u8])->Result<Self> { Ok(Self) }
+        pub const EMPTY:Self=Self;
+        fn clear(&mut self) {}
+        fn parse_into(&mut self, _: &[u8])->Result { Ok(()) }
     }
     #[derive(Clone,Copy)]
     pub struct RayQueryStage(pub [u8;56]);
@@ -275,61 +276,72 @@ fn canonical_prior_offsets_and_reserved_timestamp_copies() {
 }
 #[test]
 fn g17_extensions_keep_canonical_offsets() {
+    let mut attachments=[g17::Attachments::EMPTY;3];
     let mut r=render(); r.prior_vdm=17; r.prior_cdm=29;
     r.ray_query[0].scs_layout=0x1234;
     let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
-    let parsed=g17::Parser::new(&wire).next().unwrap().unwrap();
+    let mut parser=g17::Parser::new(&wire,&mut attachments);
+    let parsed=parser.next().unwrap().unwrap();
     let g17::Payload::Render(cmd,prefixes,_,ray,resources)=parsed.payload else { panic!("wrong engine") };
     assert!(prefixes.is_none()&&resources.is_none());
     assert_eq!([cmd.prior_vdm,cmd.prior_cdm],[17,29]);
     assert_eq!(u64::from_le_bytes(ray[0].0[..8].try_into().unwrap()),0x1234);
+    drop(parser);
     let c=uapi::drm_asahi_cmd_compute {scs_layout:0x1234,
         prior_vdm:17,prior_cdm:29,cdm_auxiliary_allocation:8,intersection_pool:0x4000,..Default::default()};
     let wire=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
-    let parsed=g17::Parser::new(&wire).next().unwrap().unwrap();
+    let mut parser=g17::Parser::new(&wire,&mut attachments);
+    let parsed=parser.next().unwrap().unwrap();
     let g17::Payload::Compute(cmd,_,intersection,resources)=parsed.payload else { panic!("wrong engine") };
     assert!(resources.is_none());
     assert_eq!([cmd.prior_vdm,cmd.prior_cdm],[17,29]); assert_eq!(cmd.scs_layout,0x1234);
     assert_eq!(u32::from_le_bytes(intersection.0[..4].try_into().unwrap()),8);
     assert_eq!(u64::from_le_bytes(intersection.0[8..16].try_into().unwrap()),0x4000);
+    drop(parser);
     for index in 0..8 {
         for offset_only in [false,true] {
             let ts=uapi::drm_asahi_timestamp {handle:u32::from(!offset_only),offset:u32::from(offset_only)};
             let mut r=render(); r.ts_frag_end_copies[index]=ts;
             let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
-            assert!(g17::Parser::new(&wire).next().is_err());
+            assert!(g17::Parser::new(&wire,&mut attachments).next().is_err());
             let mut c=compute(); c.ts_end_copies[index]=ts;
             let wire=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
-            assert!(g17::Parser::new(&wire).next().is_err());
+            assert!(g17::Parser::new(&wire,&mut attachments).next().is_err());
         }
     }
 }
 #[test]
 fn g17_stage_prefixes_follow_the_complete_render() {
+    let mut attachments=[g17::Attachments::EMPTY;3];
     let mut m5=uapi::drm_asahi_cmd_render_m5 {legacy:render(),..Default::default()};
     m5.legacy.flags=uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES; m5.legacy.prior_vdm=17;
     m5.stage_prefixes.ta_cdm_barrier=3; m5.stage_prefixes.ta_prior_vdm=0x1234;
     let wire=entry(CMD_RENDER,&data(&m5),[NONE;2]);
-    let parsed=g17::Parser::new(&wire).next().unwrap().unwrap();
+    let mut parser=g17::Parser::new(&wire,&mut attachments);
+    let parsed=parser.next().unwrap().unwrap();
     let g17::Payload::Render(cmd,prefixes,..)=parsed.payload else { panic!("wrong engine") };
     let prefixes=prefixes.expect("stage prefixes");
     assert_eq!(cmd.prior_vdm,17); assert_eq!((prefixes.ta_cdm_barrier,prefixes.ta_prior_vdm),(3,0x1234));
+    drop(parser);
     // The flag needs the complete struct, its reserved fields zero, and no fragment barriers.
-    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&m5)[..448],[NONE;2])).next().is_err());
+    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&m5)[..448],[NONE;2]),&mut attachments).next().is_err());
     let mut bad=m5; bad.stage_prefixes.reserved1=1;
-    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&bad),[NONE;2])).next().is_err());
+    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&bad),[NONE;2]),&mut attachments).next().is_err());
     let mut bad=m5; bad.legacy.flags|=FRAGMENT_BARRIERS;
-    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&bad),[NONE;2])).next().is_err());
+    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&bad),[NONE;2]),&mut attachments).next().is_err());
     // Without the flag the prefix fields are absent or zero.
     let mut plain=m5; plain.legacy.flags=0;
-    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&plain),[NONE;2])).next().is_err());
+    assert!(g17::Parser::new(&entry(CMD_RENDER,&data(&plain),[NONE;2]),&mut attachments).next().is_err());
     plain.stage_prefixes=Default::default();
-    let parsed=g17::Parser::new(&entry(CMD_RENDER,&data(&plain),[NONE;2])).next().unwrap().unwrap();
+    let wire=entry(CMD_RENDER,&data(&plain),[NONE;2]);
+    let mut parser=g17::Parser::new(&wire,&mut attachments);
+    let parsed=parser.next().unwrap().unwrap();
     let g17::Payload::Render(_,prefixes,..)=parsed.payload else { panic!("wrong engine") };
     assert!(prefixes.is_none());
 }
 #[test]
 fn g17_resource_lists_apply_to_later_commands_until_cleared() {
+    let mut attachments=[g17::Attachments::EMPTY;3];
     let mut stream=entry(SET_RENDER_RESOURCES,&[1,2,3,4],[NONE;2]);
     stream.extend(entry(SET_COMPUTE_RESOURCES,&[5,6],[NONE;2]));
     stream.extend(entry(CMD_RENDER,&data(&render()),[NONE;2]));
@@ -338,7 +350,7 @@ fn g17_resource_lists_apply_to_later_commands_until_cleared() {
     stream.extend(entry(CMD_RENDER,&data(&render()),[NONE;2]));
     stream.extend(entry(SET_RENDER_RESOURCES,&[],[NONE;2]));
     stream.extend(entry(CMD_RENDER,&data(&render()),[NONE;2]));
-    let mut parser=g17::Parser::new(&stream);
+    let mut parser=g17::Parser::new(&stream,&mut attachments);
     let mut renders=Vec::new();
     while let Some(command)=parser.next().unwrap() {
         match command.payload {
@@ -350,7 +362,7 @@ fn g17_resource_lists_apply_to_later_commands_until_cleared() {
     assert_eq!(renders,[Some((vec![1,2,3,4],1)),Some((vec![7],2)),None]);
     // Like the attachment commands, they carry no barriers.
     for kind in [SET_RENDER_RESOURCES,SET_COMPUTE_RESOURCES,SET_RENDER_RESOURCES_V2] {
-        assert!(g17::Parser::new(&entry(kind,&[1],[0,NONE])).next().is_err());
+        assert!(g17::Parser::new(&entry(kind,&[1],[0,NONE]),&mut attachments).next().is_err());
     }
 }
 #[test]

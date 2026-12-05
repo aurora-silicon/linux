@@ -288,6 +288,109 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 #endif
 }
 
+/*
+ * The T6030 internal panel on firmware 27 (a J516s's catalogue): the profile
+ * keeps it at the timing iBoot left it at, as on T6050.  Its external
+ * processors run the same image and keep every mode.
+ */
+static void dcp_firmware_27_t6030_boot_rate(struct kunit *test)
+{
+	static const struct {
+		int clock, vsync_start, vsync_end, vtotal, rate;
+	} timings[] = {
+		{ 1042130, 2352, 2360, 2456, 120 },
+		{ 521065, 2352, 2360, 2456, 60 },
+		{ 520544, 2352, 2360, 2456, 60 },
+		{ 520853, 2842, 2850, 2946, 50 },
+		{ 416852, 2352, 2360, 2456, 48 },
+		{ 416435, 2352, 2360, 2456, 48 },
+	};
+	static const char internal[] = "apple,t6030-dcp";
+	static const char external[] = "apple,t6030-dcpext\0apple,dcpext";
+	struct property compatible = {
+		.name = "compatible", .length = sizeof(internal), .value = (void *)internal,
+	};
+	struct device_node node = { .properties = &compatible };
+	struct device dev = {
+		.init_name = "dcp-firmware-test",
+		.of_node = &node,
+		.driver = &apple_platform_driver.driver,
+	};
+	struct platform_device *pipeline = kunit_kzalloc(test, sizeof(*pipeline), GFP_KERNEL);
+	struct apple_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&dev);
+	struct dcp_display_mode *catalog;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, pipeline);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	catalog = kunit_kcalloc(test, ARRAY_SIZE(timings), sizeof(*catalog), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, catalog);
+	for (i = 0; i < ARRAY_SIZE(timings); i++) {
+		struct drm_display_mode *m = &catalog[i].mode;
+
+		m->clock = timings[i].clock;
+		m->hdisplay = 3456;
+		m->hsync_start = 3464;
+		m->hsync_end = 3496;
+		m->htotal = 3536;
+		m->vdisplay = 2234;
+		m->vsync_start = timings[i].vsync_start;
+		m->vsync_end = timings[i].vsync_end;
+		m->vtotal = timings[i].vtotal;
+		m->type = DRM_MODE_TYPE_DRIVER | (i ? 0 : DRM_MODE_TYPE_PREFERRED);
+		KUNIT_ASSERT_EQ(test, drm_mode_vrefresh(m), timings[i].rate);
+	}
+	dcp->hw = *hw;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp_modes_init(dcp);
+	spin_lock_init(&dcp->metadata.lock);
+	mutex_init(&dcp->dcpavserv.lock);
+	mutex_init(&dcp->hpd_mutex);
+	dcp->connector = connector;
+	dcp->modes = catalog;
+	dcp->nr_modes = ARRAY_SIZE(timings);
+	dcp->modes_admitted = true;
+	connector->dcp = pipeline;
+	platform_set_drvdata(pipeline, dcp);
+
+	/* No rate in the log: the native 120 Hz timing alone. */
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[i].mode),
+				timings[i].rate == 120 ? MODE_OK : MODE_BAD);
+
+	/* iBoot left it at 60 Hz: no mode set to 120 Hz either. */
+	dcp_rtk_syslog_boot_rate(dcp, "IOMFB update_rr_index syncrate 60");
+	for (i = 0; i < ARRAY_SIZE(timings); i++)
+		KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[i].mode),
+				timings[i].rate == 60 ? MODE_OK : MODE_BAD);
+
+	compatible.length = sizeof(external);
+	compatible.value = (void *)external;
+	hw = of_device_get_match_data(&dev);
+	KUNIT_ASSERT_NOT_NULL(test, hw);
+	KUNIT_EXPECT_FALSE(test, hw->only_120hz_modes);
+
+	/* T6031 exposes all fixed ProMotion rates after the 5-window ADT layout fix. */
+	{
+		static const char t6031[] = "apple,t6031-dcp";
+
+		compatible.length = sizeof(t6031);
+		compatible.value = (void *)t6031;
+		hw = of_device_get_match_data(&dev);
+		KUNIT_ASSERT_NOT_NULL(test, hw);
+		KUNIT_EXPECT_FALSE(test, hw->only_120hz_modes);
+	}
+
+	/* The catalogue is the test's. */
+	dcp->modes = NULL;
+	dcp->nr_modes = 0;
+	dcp_modes_release(dcp);
+}
+
 static void dcp_typec_routes_available_children(struct kunit *test)
 {
 	static const char disabled[] = "disabled";
@@ -460,6 +563,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
+	KUNIT_CASE(dcp_firmware_27_t6030_boot_rate),
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
