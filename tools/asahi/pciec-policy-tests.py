@@ -2784,6 +2784,246 @@ def test_cio_stop(out, acio):
     run_cases(out, cases, extra_flags=('-Wextra', '-Wno-unused-parameter'))
 
 
+CIO_SWITCH_RECHECK_FIXTURE = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define EBUSY 16
+#define EINVAL 22
+#define EOPNOTSUPP 95
+#define ESHUTDOWN 108
+#define ETIMEDOUT 110
+#define EHOSTDOWN 112
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define guard(type) (void)
+#define dev_dbg(dev, ...) ((void)(dev))
+#define dev_info(dev, ...) ((void)(dev))
+#define dev_err(dev, ...) ((void)(dev))
+#define FIELD_GET(mask, reg) (((reg) & (mask)) >> __builtin_ctz(mask))
+#define TYPEC_THUNDERBOLT_SWITCH_OFF 0
+#define TYPEC_THUNDERBOLT_SWITCH_TBT 1
+#define TYPEC_THUNDERBOLT_SWITCH_USB4 2
+#define TYPEC_THUNDERBOLT_SWITCH_SLEEP 3
+#define TYPEC_THUNDERBOLT_SWITCH_WAKE 4
+#define TYPEC_ORIENTATION_NORMAL 0
+#define TYPEC_ORIENTATION_REVERSE 1
+#define TB_VSE_CAP_APPLE_CABLE_INFO_PRESENT 0x01u
+#define TB_VSE_CAP_APPLE_CABLE_INFO_TBT2_3 0x02u
+#define TB_VSE_CAP_APPLE_CABLE_INFO_ACTIVE_CABLE 0x04u
+#define TB_VSE_CAP_APPLE_CABLE_INFO_BIDIR_LSRX 0x08u
+#define TB_VSE_CAP_APPLE_CABLE_INFO_LEGACY_ADAPTER 0x10u
+#define TB_VSE_CAP_APPLE_CABLE_INFO_20_GBPS 0x20u
+#define TB_VSE_CAP_APPLE_CABLE_INFO_GEN4 0x40u
+#define TB_VSE_CAP_APPLE_CABLE_INFO_ORIENTATION_REVERSE 0x80u
+#define TBT_CABLE_ACTIVE_PASSIVE 0x1u
+#define TBT_CABLE_LINK_TRAINING 0x2u
+#define TBT_ADAPTER(v) ((v) & 1u)
+#define TBT_CABLE_SPEED(v) (((v) >> 2) & 0x3u)
+#define TBT_CABLE_10_AND_20GBPS 2u
+#define EUDO_CABLE_TYPE_MASK 0x3u
+#define EUDO_CABLE_TYPE_PASSIVE 0u
+#define EUDO_CABLE_SPEED_MASK 0xcu
+#define EUDO_CABLE_SPEED_USB4_GEN3 2u
+#define APPLE_EUDO_CABLE_SPEED_USB4_GEN4 3u
+#define APPLE_CIO_LINK_LOST_MS 3000u
+#define APPLE_CIO_LINK_RECHECK_MS 10000u
+#define msecs_to_jiffies(ms) (ms)
+enum apple_cio_sleep_phase {
+    APPLE_CIO_SLEEP_OPEN,
+    APPLE_CIO_SLEEP_CLOSED,
+    APPLE_CIO_SLEEP_RESUMED,
+};
+enum apple_cio_awake { APPLE_CIO_AWAKE_KEEP };
+struct device { int unused; };
+struct platform_device { struct device dev; void *drvdata; };
+struct apple_nhi { int tb; };
+struct typec_thunderbolt_switch_dev { void *drvdata; };
+struct typec_thunderbolt_switch_data {
+    int state;
+    int orientation;
+    struct { u32 cable_mode, device_mode, enter_vdo; } tbt;
+    struct { u32 eudo; } usb4;
+};
+struct apple_cio_hw { bool strict_power_cycle; };
+struct apple_cio {
+    const struct apple_cio_hw *hw;
+    struct device *dev;
+    struct platform_device *nhi_pdev;
+    int lock, link_lost_work, resume_link_work;
+    enum apple_cio_sleep_phase sleep_phase;
+    unsigned int current_cable_info, target_cable_info;
+    u64 start_gen, link_lost_gen;
+    bool removing, native_sleep, reset_failed;
+    bool sleep_restart_owed, sleep_peer_wanted;
+    bool resume_recovery_active, resume_recovery_failed;
+    bool link_lost_restart, link_lost_recheck;
+};
+static int system_freezable_wq;
+static int start_ret, start_calls, stop_calls;
+static unsigned int mod_calls, last_mod_delay;
+static void *typec_thunderbolt_switch_get_drvdata(struct typec_thunderbolt_switch_dev *sw)
+{
+    return sw->drvdata;
+}
+static void *platform_get_drvdata(struct platform_device *pdev)
+{
+    return pdev->drvdata;
+}
+static int tb_apple_sleep_quiesce(int tb) { (void)tb; return 0; }
+static void cancel_delayed_work_sync(int *w) { (void)w; }
+static bool mod_delayed_work(int wq, int *w, unsigned int delay)
+{
+    (void)wq;
+    (void)w;
+    mod_calls++;
+    last_mod_delay = delay;
+    return true;
+}
+static int apple_cio_check_connection(struct apple_cio *acio) { (void)acio; return 0; }
+static bool apple_cio_recovering(struct apple_cio *acio)
+{
+    return acio->resume_recovery_active;
+}
+static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
+{
+    (void)awake;
+    stop_calls++;
+    acio->current_cable_info = 0;
+    acio->link_lost_recheck = acio->link_lost_restart;
+    acio->link_lost_restart = false;
+    return 0;
+}
+static int apple_cio_start(struct apple_cio *acio)
+{
+    start_calls++;
+    if (start_ret)
+        return start_ret;
+    acio->current_cable_info = acio->target_cable_info;
+    acio->start_gen++;
+    return 0;
+}
+/* PRODUCTION */
+int main(void)
+{
+    static const struct apple_cio_hw plain = { .strict_power_cycle = false };
+    static const struct apple_cio_hw strict = { .strict_power_cycle = true };
+    struct device dev = { 0 };
+    struct typec_thunderbolt_switch_data usb4 = {
+        .state = TYPEC_THUNDERBOLT_SWITCH_USB4,
+        .orientation = TYPEC_ORIENTATION_NORMAL,
+        .usb4 = { .eudo = 0 },
+    };
+    struct typec_thunderbolt_switch_data off = {
+        .state = TYPEC_THUNDERBOLT_SWITCH_OFF,
+    };
+    struct typec_thunderbolt_switch_data sleep = {
+        .state = TYPEC_THUNDERBOLT_SWITCH_SLEEP,
+    };
+    struct apple_cio acio;
+    struct typec_thunderbolt_switch_dev sw;
+
+    /* 1. First start succeeds: arms 10 s recheck and consumes flag. */
+    acio = (struct apple_cio){ .hw = &plain, .dev = &dev, .link_lost_recheck = true };
+    sw.drvdata = &acio;
+    start_ret = 0; start_calls = stop_calls = 0; mod_calls = last_mod_delay = 0;
+    assert(apple_cio_tbt_switch_set(&sw, &usb4) == 0);
+    assert(start_calls == 1 && !acio.link_lost_recheck);
+    assert(mod_calls == 1 && last_mod_delay == APPLE_CIO_LINK_RECHECK_MS);
+    assert(acio.link_lost_gen == acio.start_gen);
+
+    /* 2. Retryable -ETIMEDOUT start failure preserves recheck across CD321x retry. */
+    acio = (struct apple_cio){ .hw = &plain, .dev = &dev, .link_lost_recheck = true };
+    sw.drvdata = &acio;
+    start_ret = -ETIMEDOUT; start_calls = stop_calls = 0; mod_calls = last_mod_delay = 0;
+    assert(apple_cio_tbt_switch_set(&sw, &usb4) == -ETIMEDOUT);
+    assert(start_calls == 1 && acio.link_lost_recheck && !mod_calls);
+    /* CD321x sends OFF while current_cable_info == 0 on retry: must preserve recheck. */
+    assert(apple_cio_tbt_switch_set(&sw, &off) == 0);
+    assert(acio.link_lost_recheck && !stop_calls);
+    start_ret = 0;
+    assert(apple_cio_tbt_switch_set(&sw, &usb4) == 0);
+    assert(start_calls == 2 && !acio.link_lost_recheck);
+    assert(mod_calls == 1 && last_mod_delay == APPLE_CIO_LINK_RECHECK_MS);
+    assert(acio.link_lost_gen == acio.start_gen);
+
+    /* 3. Terminal recovery failures consume link_lost_recheck. */
+    acio = (struct apple_cio){ .hw = &plain, .dev = &dev,
+                               .link_lost_recheck = true,
+                               .resume_recovery_active = true };
+    sw.drvdata = &acio;
+    start_ret = -ETIMEDOUT; mod_calls = last_mod_delay = 0;
+    assert(apple_cio_tbt_switch_set(&sw, &usb4) == -EHOSTDOWN);
+    assert(acio.resume_recovery_failed && !acio.link_lost_recheck && !mod_calls);
+
+    acio = (struct apple_cio){ .hw = &plain, .dev = &dev,
+                               .link_lost_recheck = true,
+                               .resume_recovery_failed = true };
+    sw.drvdata = &acio;
+    assert(apple_cio_tbt_switch_set(&sw, &usb4) == -EHOSTDOWN);
+    assert(!acio.link_lost_recheck && !mod_calls);
+
+    acio = (struct apple_cio){ .hw = &plain, .dev = &dev,
+                               .link_lost_recheck = true };
+    sw.drvdata = &acio;
+    start_ret = -EHOSTDOWN;
+    assert(apple_cio_tbt_switch_set(&sw, &usb4) == -EHOSTDOWN);
+    assert(!acio.link_lost_recheck && !mod_calls);
+
+    /* 4. Sleep closes the session and clears pending recheck. */
+    acio = (struct apple_cio){ .hw = &strict, .dev = &dev,
+                               .link_lost_recheck = true };
+    sw.drvdata = &acio;
+    assert(apple_cio_tbt_switch_set(&sw, &sleep) == 0);
+    assert(!acio.link_lost_recheck);
+
+    /* 5. Strict power-cycle host consumes recheck without scheduling 10 s work. */
+    acio = (struct apple_cio){ .hw = &strict, .dev = &dev,
+                               .link_lost_recheck = true };
+    sw.drvdata = &acio;
+    start_ret = 0; mod_calls = last_mod_delay = 0;
+    assert(apple_cio_tbt_switch_set(&sw, &usb4) == 0);
+    assert(!acio.link_lost_recheck && !mod_calls);
+
+    puts("PASS: ACIO switch start preserves link_lost_recheck across retryable failures");
+    return 0;
+}
+'''
+
+
+def test_cio_tbt_switch_recheck(out, acio):
+    production = function(acio, 'apple_cio_tbt_switch_set')
+    code = CIO_SWITCH_RECHECK_FIXTURE.replace('/* PRODUCTION */', production)
+    muts = {
+        'cio-switch-clear-recheck-before-start': (
+            '\t\tret = apple_cio_start(acio);\n'
+            '\t\tif (!ret) {\n'
+            '\t\t\tbool recheck = acio->link_lost_recheck;\n'
+            '\n'
+            '\t\t\tacio->link_lost_recheck = false;',
+            '\t\tbool recheck = acio->link_lost_recheck;\n'
+            '\t\tacio->link_lost_recheck = false;\n'
+            '\t\tret = apple_cio_start(acio);\n'
+            '\t\tif (!ret) {'),
+        'cio-switch-keep-recheck-on-ehostdown': (
+            '\t\tif (ret == -EHOSTDOWN)\n'
+            '\t\t\tacio->link_lost_recheck = false;',
+            ''),
+        'cio-switch-drop-recheck-arm': (
+            '\t\t\t} else if (recheck && !acio->hw->strict_power_cycle) {',
+            '\t\t\t} else if (false && recheck && !acio->hw->strict_power_cycle) {'),
+    }
+    cases = {'cio-switch-recheck-production': code}
+    for name, (old, new) in muts.items():
+        assert code.count(old) == 1, name
+        cases[name] = code.replace(old, new)
+    run_cases(out, cases, extra_flags=('-Wextra', '-Wno-unused-parameter'))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out', type=Path)
@@ -3322,6 +3562,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
         test_shared_phy_cio_sleep(out, acio, 't8122')
         test_shared_phy_cio_sleep(out, acio, 't8112')
         test_cio_stop(out, acio)
+        test_cio_tbt_switch_recheck(out, acio)
         cases = {
             'production': code,
             'm2-fallback': code.replace(
