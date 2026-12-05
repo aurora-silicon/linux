@@ -294,6 +294,7 @@ struct ave_start_layout {
 	u32 hevc_sps_scaling_enabled;
 	u32 hevc_sps_sao;
 	u32 hevc_sps_tmvp;
+	u32 hevc_vui;
 	u32 hevc_sps_fw_header;
 	u32 hevc_sps_header_len;
 	u32 hevc_pps_extra_slice_bits;

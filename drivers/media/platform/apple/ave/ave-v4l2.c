@@ -78,14 +78,14 @@ static bool ave_fmt_listed(const u32 *list, unsigned int n, u32 fourcc)
 }
 
 /*
- * HEVC Main 10 (P010 input): the 9003 and the counted (26A428) layouts,
- * whose Starts map every field that changes with bit depth. The 6070
- * layout has none.
+ * HEVC Main 10 (P010 input): supported on 9003, counted (26A428/26B123),
+ * and 6070 layouts, whose Starts map every field that changes with bit depth.
  */
 static bool ave_main10_supported(const struct ave_dev *ave)
 {
 	return ave->layout && (ave->layout->counted ||
-			       ave->layout->kind == AVE_LAYOUT_9003);
+			       ave->layout->kind == AVE_LAYOUT_9003 ||
+			       ave->layout->kind == AVE_LAYOUT_6070);
 }
 
 /*
