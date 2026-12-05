@@ -13377,6 +13377,208 @@ bool dcp_sleep_keeps_firmware(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(dcp_sleep_keeps_firmware);
 
+/*
+ * The internal DCP on 13.5 firmware (T602x on the 13.5 stub) has no stop of its own for a
+ * deep sleep (dcp_s2r_capable() covers H17P and 27.x), and the sleep's commit takes its
+ * coprocessor down: left running, it wakes to a dead firmware and the panel stays off
+ * until reboot ("wait for power timed out"). So, as macOS does, put the AP link to sleep
+ * (A500), idle the firmware and stop its CPU with its buffers kept, and at resume, before
+ * the display subsystem's resume powers the panel on, power-cycle the coprocessor's block
+ * and warm-restart the firmware.
+ */
+static bool dcp_s2r_13_5_wanted(struct apple_dcp *dcp)
+{
+	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && pm_suspend_via_firmware() &&
+	       pm_suspend_target_state == PM_SUSPEND_MEM && !dcp->external &&
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 && !IS_ERR_OR_NULL(dcp->rtk) &&
+	       !IS_ERR_OR_NULL(dcp->coproc_reg) && !READ_ONCE(dcp->crashed) &&
+	       apple_sleep_commit_stops_coprocs() && !apple_sleep_dry_run();
+}
+
+static void dcp_s2r_13_5_a500_done(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	complete(cookie);
+}
+
+/* The AP link's sleep, which the 13.5 firmware takes before it idles. */
+static int dcp_s2r_13_5_a500(struct apple_dcp *dcp)
+{
+	static const struct dcp_method_entry m = {
+		.name = "s2r_link_sleep",
+		.tag = { 'A', '5', '0', '0' },
+	};
+	DECLARE_COMPLETION_ONSTACK(done);
+	u32 in = 0;
+
+	dcp_push(dcp, false, &m, sizeof(in), 0, &in, dcp_s2r_13_5_a500_done, &done);
+	return wait_for_completion_timeout(&done, msecs_to_jiffies(2000)) ? 0 : -ETIMEDOUT;
+}
+
+static bool dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
+{
+	void __iomem *ctl;
+	int ret;
+
+	if (!dcp_s2r_13_5_wanted(dcp))
+		return false;
+	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+
+	ret = dcp_s2r_13_5_a500(dcp);
+	if (ret == -ETIMEDOUT) {
+		/* Nothing answers on these channels until the restart. */
+		dcp->ch_cmd.depth = 0;
+		dcp->ch_oobcmd.depth = 0;
+		dcp->ch_cb.depth = 0;
+		dcp->ch_oobcb.depth = 0;
+		dcp->ch_async.depth = 0;
+		dcp->ch_oobasync.depth = 0;
+	}
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+	ret = apple_rtkit_idle(dcp->rtk);
+	if (ret) {
+		/* Still running: left as for s2idle, and the commit's stop decides. */
+		dev_warn(dcp->dev, "13.5 S2R: firmware idle failed (%d)\n", ret);
+		return false;
+	}
+	apple_rtkit_mailbox_off(dcp->rtk);
+	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+	dcp->s2r_13_5_stopped = true;
+	dev_info(dcp->dev, "13.5 S2R: firmware idled and stopped for the sleep\n");
+	return true;
+}
+
+static void __iomem *dcp_s2r_13_5_ps_map(struct device_node *ps)
+{
+	struct device_node *pmgr = of_get_parent(ps);
+	struct resource res;
+	void __iomem *p = NULL;
+	u32 off;
+
+	if (pmgr && !of_property_read_u32_index(ps, "reg", 0, &off) &&
+	    !of_address_to_resource(pmgr, 0, &res))
+		p = (res.flags & IORESOURCE_MEM_NONPOSTED) ?
+			ioremap_np(res.start + off, 4) :
+			ioremap(res.start + off, 4);
+	of_node_put(pmgr);
+	return p;
+}
+
+static int dcp_s2r_13_5_ps_set(void __iomem *p, u32 val, u32 actual)
+{
+	u32 v;
+
+	writel(val, p);
+	return readl_poll_timeout(p, v, ((v >> 4) & 0xf) == actual, 10, 10000);
+}
+
+static struct device *dcp_s2r_13_5_dart(struct device_node *np, const char *prop)
+{
+	struct of_phandle_args args;
+	struct platform_device *pdev;
+
+	if (!np || of_parse_phandle_with_args(np, prop, "#iommu-cells", 0, &args))
+		return NULL;
+	pdev = of_find_device_by_node(args.np);
+	of_node_put(args.np);
+	return pdev ? &pdev->dev : NULL;
+}
+
+/*
+ * Power-cycle the coprocessor's block (its cpu0 reset domain and the fe and sys domains
+ * above it), keeping its DARTs' tables, so the firmware restarts from a clean CPU.
+ */
+static void dcp_s2r_13_5_cycle(struct apple_dcp *dcp)
+{
+	struct device_node *np = dcp->dev->of_node, *cpu0, *fe = NULL, *sys = NULL, *child;
+	void __iomem *pc = NULL, *pf = NULL, *ps = NULL;
+	struct device *darts[2];
+	int held[2] = { -ENODEV, -ENODEV }, r[6] = { 0 }, i;
+
+	cpu0 = of_parse_phandle(np, "resets", 0);
+	if (cpu0)
+		fe = of_parse_phandle(cpu0, "power-domains", 0);
+	if (fe)
+		sys = of_parse_phandle(fe, "power-domains", 0);
+	if (cpu0 && fe && sys) {
+		pc = dcp_s2r_13_5_ps_map(cpu0);
+		pf = dcp_s2r_13_5_ps_map(fe);
+		ps = dcp_s2r_13_5_ps_map(sys);
+	}
+	of_node_put(sys);
+	of_node_put(fe);
+	of_node_put(cpu0);
+	darts[0] = dcp_s2r_13_5_dart(np, "iommus");
+	child = of_get_child_by_name(np, "piodma");
+	darts[1] = dcp_s2r_13_5_dart(child, "iommus");
+	of_node_put(child);
+	if (!pc || !pf || !ps) {
+		dev_warn(dcp->dev, "13.5 S2R: power words not mapped, no power cycle\n");
+		goto out;
+	}
+
+	for (i = 0; i < 2; i++)
+		if (darts[i])
+			held[i] = apple_dart_sleep_prepare(darts[i]);
+
+	writel(0xf0400ff, pc);
+	r[0] = dcp_s2r_13_5_ps_set(pc, 0xf0403f0, 0);
+	r[1] = dcp_s2r_13_5_ps_set(pf, 0x3f0, 0);
+	r[2] = dcp_s2r_13_5_ps_set(ps, 0x3f0, 0);
+	msleep(12);
+	r[3] = dcp_s2r_13_5_ps_set(ps, 0xf, 0xf);
+	writel(0x1000000f, ps);
+	r[4] = dcp_s2r_13_5_ps_set(pf, 0xf, 0xf);
+	writel(0x1000000f, pf);
+	writel(0xf040000, pc);
+	r[5] = dcp_s2r_13_5_ps_set(pc, 0xf04000f, 0xf);
+	writel(0x1f04000f, pc);
+
+	for (i = 0; i < 2; i++)
+		if (darts[i] && !held[i])
+			apple_dart_sleep_restore_lost(darts[i], true);
+	dev_info(dcp->dev, "13.5 S2R: power cycle: cpu0 %#x fe %#x sys %#x (%d %d %d %d %d %d)\n",
+		 readl(pc), readl(pf), readl(ps), r[0], r[1], r[2], r[3], r[4], r[5]);
+out:
+	for (i = 0; i < 2; i++)
+		if (darts[i])
+			put_device(darts[i]);
+	if (pc)
+		iounmap(pc);
+	if (pf)
+		iounmap(pf);
+	if (ps)
+		iounmap(ps);
+}
+
+static int dcp_s2r_13_5_resume(struct apple_dcp *dcp)
+{
+	void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	int ret;
+
+	dcp->s2r_13_5_stopped = false;
+	/*
+	 * An idled firmware doesn't wake where it is, even when a refused sleep kept its
+	 * power: both ways it is power-cycled and warm-restarted.
+	 */
+	dcp_s2r_13_5_cycle(dcp);
+	WRITE_ONCE(dcp->crashed, false);
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+	ret = apple_rtkit_warm_restart(dcp->rtk);
+	if (!ret) {
+		writel(APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+		ret = apple_rtkit_boot(dcp->rtk);
+	}
+	if (ret) {
+		dev_err(dcp->dev, "13.5 S2R: warm restart failed (%d); the panel stays off until reboot\n",
+			ret);
+		WRITE_ONCE(dcp->crashed, true);
+		return 0;
+	}
+	dev_info(dcp->dev, "13.5 S2R: firmware warm-restarted%s\n",
+		 pm_resume_via_firmware() ? "" : " after a refused sleep");
+	return 0;
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -13613,6 +13815,9 @@ static int dcp_platform_suspend(struct device *dev)
 		 */
 		dcp_hdmi_suspend(dcp);
 	}
+	/* Its block may power down: the firmware is stopped and warm-restarted at resume. */
+	if (dcp_s2r_13_5_suspend(dcp))
+		return 0;
 	/*
 	 * Set the device as a wakeup device, which forces its power
 	 * domains to stay on. We need this as we do not support full
@@ -13656,6 +13861,9 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_v27_sleep_resume(dcp);
 	if (dcp_v27_early_held(dcp))
 		return dcp_v27_early_resume(dcp);
+
+	if (dcp->s2r_13_5_stopped)
+		return dcp_s2r_13_5_resume(dcp);
 
 	if (dcp_commit_stop_disarm(dcp)) {
 		dev_warn(dev, "display coprocessor stopped by the sleep's commit; panel stays off until reboot\n");
