@@ -817,6 +817,9 @@ impl Packet {{
     }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
     fn render_timestamp_addresses(&self, _idx: usize) -> [[u64; 2]; 2] {{ [[0, 0], [0, 0]] }}
+    fn render_attachments(&self, index: usize) -> &[(); 2] {{
+        &self.render_attachments[index]
+    }}
     fn mark_published(&self) {{ self.published.store(true, Ordering::SeqCst); }}
     fn release_guard(&self) {{
         if self.guard_pinned.load(Ordering::Acquire) {{
