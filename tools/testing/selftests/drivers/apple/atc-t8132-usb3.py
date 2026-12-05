@@ -107,7 +107,7 @@ static void fsleep(unsigned n) { (void)n; }
 '''
     declarations = r'''
 struct apple_tunable { unsigned id; };
-struct atcphy_hw { int gen; bool usb2_only, has_usb2phy_reg, park_pipe_unlocked, no_ss_device, restore_after_pd_off; u32 usb2phy_sig_host;
+struct atcphy_hw { int gen; bool usb2_only, has_usb2phy_reg, park_pipe_unlocked, no_ss_device, restore_after_pd_off, has_t8140_dp; u32 usb2phy_sig_host;
     u32 cfg_offset, sync_reset; };
 enum suspend_state { PM_SUSPEND_TO_IDLE = 1, PM_SUSPEND_MEM = 3 };
 static enum suspend_state pm_suspend_target_state;
@@ -120,7 +120,8 @@ struct apple_atcphy {
     const struct atcphy_hw *hw;
     struct device *dev;
     bool t8132_ss, t8132_common_owned, t8132_suspended, t8132_failed, host_active, dwc3_running;
-    bool ss_tunables, mode_dirty, pipe_pending, swap_lanes, usb_off_pending, usb2_device;
+    bool ss_tunables, mode_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
+    unsigned dp_usb_context_valid, dp_usb_context_dirty;
     bool cio_tunables, t8132_dp_alt, fixed_usb2, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
     bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only;
     struct device *pd_hold;
@@ -231,6 +232,7 @@ static u32 core_read32(struct apple_atcphy *a, u32 off) { return readl(a->regs.c
         (v) = readl(p); if (condition) { poll_ret=0; break; } \
     } poll_ret; })
 static int atcphy_disable_dp_aux(struct apple_atcphy *a) { (void)a; assert(0); return -1; }
+static int j700_usb_restore(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 /* No DP tunnel clock, DP alt mode or CIO runs on this port: the stops are no-ops. */
 static int atc_t8122_tunnel_stop(struct apple_atcphy *a) { (void)a; tunnel_stops++; return 0; }
 static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { (void)a; dp_stops++; }

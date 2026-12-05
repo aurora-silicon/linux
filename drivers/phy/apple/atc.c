@@ -3252,6 +3252,13 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
 		if (ret)
 			return ret;
 	}
+	if (atcphy->hw->has_t8140_dp && atcphy->fixed_usb2 &&
+	    atcphy->dp_usb_context_valid && !atcphy->usb_off_drained) {
+		ret = j700_usb_restore(atcphy, APPLE_ATCPHY_MODE_OFF);
+		if (ret)
+			return ret;
+		atcphy->usb_off_drained = true;
+	}
 
 	/* Enable all reset lines */
 	core_clear32(atcphy, atcphy_cfg(atcphy, ATCPHY_POWER_CTRL), ATCPHY_POWER_PHY_RESET_N);
@@ -3282,6 +3289,12 @@ static int atcphy_power_off(struct apple_atcphy *atcphy)
 	/* A separate sync reset is asserted last, once the block sleeps */
 	if (atcphy->hw->sync_reset)
 		core_clear32(atcphy, atcphy->hw->sync_reset, ATCPHY_MISC_RESET_N);
+
+	if (atcphy->hw->has_t8140_dp && atcphy->fixed_usb2) {
+		atcphy->dp_usb_context_valid = 0;
+		atcphy->dp_usb_context_dirty = 0;
+		atcphy->usb_off_drained = false;
+	}
 
 	return 0;
 }
@@ -7445,8 +7458,10 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 			 */
 			if (atcphy->t8132_common_owned && READ_ONCE(atcphy->pd_state_forgotten)) {
 				ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
-				if (ret)
+				if (ret) {
+					atcphy->typec_mode = target_mode;
 					return ret;
+				}
 				WRITE_ONCE(atcphy->pd_was_off, false);
 				WRITE_ONCE(atcphy->pd_state_forgotten, false);
 			} else {
@@ -7456,6 +7471,8 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 				ret = atcphy_restore_after_pd_off(atcphy);
 				if (ret) {
 					atcphy->mode = prev_mode;
+					atcphy->typec_mode = target_mode;
+					atcphy->mode_dirty = true;
 					return ret;
 				}
 			}
