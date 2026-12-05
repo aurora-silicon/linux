@@ -1106,7 +1106,12 @@ static void dct_await_disarm_races_callback_rearm(struct kunit *test)
 			0UL);
 
 	disarm_task = kthread_run(dct_disarm_worker, &arg, "dct-disarm");
-	KUNIT_ASSERT_FALSE(test, IS_ERR(disarm_task));
+	if (IS_ERR(disarm_task)) {
+		complete(&arg.release);
+		wait_for_completion(&arg.cb_done);
+		KUNIT_FAIL_AND_ABORT(test, "failed to start disarm worker");
+	}
+
 	/* Wait until disarm enters rx_disarm_waiters before releasing callback. */
 	{
 		unsigned long deadline = jiffies + msecs_to_jiffies(2000);
@@ -1115,16 +1120,23 @@ static void dct_await_disarm_races_callback_rearm(struct kunit *test)
 		       time_before(jiffies, deadline))
 			usleep_range(500, 1000);
 	}
-	KUNIT_ASSERT_GT(test, READ_ONCE(ctx->dc.rx_disarm_waiters), 0U);
+	if (!READ_ONCE(ctx->dc.rx_disarm_waiters)) {
+		complete(&arg.release);
+		wait_for_completion(&arg.cb_done);
+		wait_for_completion(&arg.disarm_done);
+		KUNIT_FAIL_AND_ABORT(test, "disarm worker did not enter disarm wait");
+	}
+
 	complete(&arg.release);
-	KUNIT_ASSERT_NE(test,
-			wait_for_completion_timeout(&arg.cb_done,
-						    msecs_to_jiffies(2000)),
-			0UL);
-	KUNIT_ASSERT_NE(test,
-			wait_for_completion_timeout(&arg.disarm_done,
-						    msecs_to_jiffies(2000)),
-			0UL);
+	if (!wait_for_completion_timeout(&arg.cb_done, msecs_to_jiffies(2000))) {
+		wait_for_completion(&arg.cb_done);
+		wait_for_completion(&arg.disarm_done);
+		KUNIT_FAIL_AND_ABORT(test, "timed out waiting for RX callback");
+	}
+	if (!wait_for_completion_timeout(&arg.disarm_done, msecs_to_jiffies(2000))) {
+		wait_for_completion(&arg.disarm_done);
+		KUNIT_FAIL_AND_ABORT(test, "timed out waiting for disarm worker");
+	}
 
 	KUNIT_EXPECT_EQ(test, arg.rearm_ret, 0);
 	KUNIT_EXPECT_FALSE(test, dct_irq_enabled(ctx->dc.rx_irq));
