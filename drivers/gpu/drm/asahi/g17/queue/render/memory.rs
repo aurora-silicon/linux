@@ -850,6 +850,11 @@ impl Memory {
     /// the preparation overlaps those transfers with it instead of stalling the writes one
     /// line at a time.
     pub(super) fn prefetch_descriptors(&self, ordinal: u64) {
+        // On M5 both command storage and queue configuration are mapped write-combined,
+        // where cache-line write-intent prefetches are no-ops.
+        if self.graph.is_m5() {
+            return;
+        }
         let config = size_of::<queue::QueueConfig>();
         let ranges = [
             (&self.graph.descriptors, self.graph.offset(0, ordinal), size_of::<abi::TaDescriptor>()),

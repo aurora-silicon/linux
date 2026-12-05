@@ -203,6 +203,12 @@ enum ave_opcode {
 /* The M4 (T8132) build preloaded by the macOS 27.2 (26B123) stub. */
 #define AVE_FW_TEXT_CRC_T8132_26B123 0x99fc929a
 /*
+ * The M1 Pro/Max (T6000/T6001) build preloaded by the macOS 27.2 (26B123)
+ * stub: TEXT 0x13c000, DATA 0x134000, with the DATA link cell at TEXT 0x423c
+ * zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T6000_26B123 0x24812842
+/*
  * The M4 (T8132) build of encoder firmware 9003.78.0, preloaded by the
  * 26.6.2 (25G83) stub, with the per-boot word at TEXT 0x4224 zeroed.
  */
