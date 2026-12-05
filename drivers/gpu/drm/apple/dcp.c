@@ -15182,6 +15182,52 @@ static void dcp_hib_ext27_close(struct apple_dcp *dcp)
 }
 
 /*
+ * Before any register of the processor or its DARTs is touched: a loading kernel
+ * whose display driver bound took the processor down for the image
+ * (dcp_hib_load_ext_idle_off()), its domains are off then. Powered up as the idle
+ * wake does; its CPU stays stopped, which the RUN check below gives up on, with
+ * the pipes its firmware lowered left down.
+ */
+static int dcp_hib_ext27_power(struct apple_dcp *dcp)
+{
+	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
+	void __iomem *ps, *pwrgate, *pmc;
+	u32 val = 0;
+	int ret;
+
+	ret = dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc);
+	if (!ret)
+		val = readl(ps + l->disp_cpu);
+	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
+	if (ret)
+		return ret;
+	if (FIELD_GET(GENMASK(7, 4), val) == 0xf)
+		return 0;
+	dev_info(dcp->dev,
+		 "hibernation restore: the loading kernel powered the processor down (%#x), powering it up\n",
+		 val);
+	return dcp_s2r_ext_domains_on(dcp);
+}
+
+/*
+ * The image was written with the processor's firmware running: no message may be
+ * handled from .freeze until the restart (or .thaw), nor may the idle path stop
+ * it underneath the image.
+ */
+static void dcp_hib_ext27_freeze(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp->ext_idle_lock)
+		dcp->ext_idle_armed = false;
+	cancel_delayed_work_sync(&dcp->ext_idle_wq);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->s2r_fw_down) ||
+	    dcp->hib_rx_held)
+		return;
+	apple_rtkit_hold_rx(dcp->rtk);
+	apple_rtkit_flush_rx(dcp->rtk);
+	dcp->hib_rx_held = true;
+}
+
+/*
  * After the DARTs' deferred .restore: their image state may still be the idle
  * power-down's (dark, streams off), which the running firmware's DMA needs
  * open, as the idle wake opens them.
@@ -15242,6 +15288,13 @@ static void dcp_hib_restore_work(struct work_struct *work)
 	}
 
 	dcp_hib_log_coproc(dcp, "firmware restart");
+	if (ext27) {
+		ret = dcp_hib_ext27_power(dcp);
+		if (ret) {
+			dcp_hib_give_up(dcp, "power-up", ret);
+			return;
+		}
+	}
 	/* Before the firmware's first DMA: the .restore deferred at .freeze. */
 	dcp_hib_darts(dcp, false);
 	if (ext27) {
@@ -15536,6 +15589,8 @@ static int dcp_platform_freeze(struct device *dev)
 		apple_rtkit_hold_rx(dcp->rtk);
 		apple_rtkit_flush_rx(dcp->rtk);
 		dcp->hib_rx_held = true;
+	} else if (dcp_hib_can_restart_ext27(dcp)) {
+		dcp_hib_ext27_freeze(dcp);
 	} else if (!dcp_hib_can_restart(dcp) && dcp->hw.adopt_live_session) {
 		dcp_hold_for_sleep(dcp);
 		if (dcp->rx_held)
@@ -15574,6 +15629,9 @@ static int dcp_platform_thaw(struct device *dev)
 	dcp_release_after_sleep(dcp);
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead))
 		return 0;
+	/* Disarmed at .freeze (dcp_hib_ext27_freeze()); only arms an idle one. */
+	if (dcp_hib_can_restart_ext27(dcp))
+		dcp_ext_idle_kick(dcp);
 	/*
 	 * An external processor's link stays given back while the image is
 	 * written: PM_POST_HIBERNATION replays it if this kernel goes on.
