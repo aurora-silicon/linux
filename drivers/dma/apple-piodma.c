@@ -920,18 +920,18 @@ static void apple_piodma_remove(struct platform_device *pdev)
 	dma_async_device_unregister(&piodma->dma);
 	if (piodma->allocated)
 		apple_piodma_free_chan_resources(&piodma->vc.chan);
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	if (piodma->irq > 0)
+		devm_free_irq(&pdev->dev, piodma->irq, piodma);
+	cancel_delayed_work_sync(&piodma->reset_work);
 	if (ret >= 0) {
 		writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 		apple_piodma_ack_irqs(piodma);
 	}
-	if (piodma->irq > 0)
-		devm_free_irq(&pdev->dev, piodma->irq, piodma);
-	cancel_delayed_work_sync(&piodma->reset_work);
 	apple_piodma_link_release(piodma);
 	if (ret >= 0)
 		pm_runtime_put_noidle(&pdev->dev);
-	pm_runtime_disable(&pdev->dev);
-	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
 	tasklet_kill(&piodma->vc.task);
 }

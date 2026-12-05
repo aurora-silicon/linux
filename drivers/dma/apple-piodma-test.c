@@ -874,7 +874,6 @@ static const struct irq_sim_ops piodma_irq_sim_ops = {
 struct piodma_irq_poke_worker {
 	int irq;
 	struct completion ready;
-	atomic_t stop;
 	struct task_struct *task;
 };
 
@@ -883,7 +882,7 @@ static int piodma_irq_poke_fn(void *data)
 	struct piodma_irq_poke_worker *w = data;
 
 	complete(&w->ready);
-	while (!kthread_should_stop() && !atomic_read(&w->stop)) {
+	while (!kthread_should_stop()) {
 		irq_set_irqchip_state(w->irq, IRQCHIP_STATE_PENDING, true);
 		usleep_range(500, 1000);
 	}
@@ -894,8 +893,13 @@ static void piodma_irq_poke_cleanup(void *data)
 {
 	struct piodma_irq_poke_worker *w = data;
 
-	atomic_set(&w->stop, 1);
 	kthread_stop(w->task);
+	put_task_struct(w->task);
+}
+
+static void piodma_test_dispose_irq_action(void *data)
+{
+	irq_dispose_mapping((unsigned long)data);
 }
 
 static void piodma_test_free_irq_action(void *data)
@@ -923,13 +927,18 @@ static void piodma_suspend_disables_irq_test(struct kunit *test)
 	struct irq_data *irqd;
 	int irq;
 
-	ictx = kunit_kzalloc(test, sizeof(*ictx), GFP_KERNEL);
+	ictx = devm_kzalloc(piodma->dev, sizeof(*ictx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ictx);
 	sim = devm_irq_domain_create_sim_full(piodma->dev, NULL, 1,
 					      &piodma_irq_sim_ops, ictx);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sim);
 	irq = irq_create_mapping(sim, 0);
 	KUNIT_ASSERT_GT(test, irq, 0);
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(piodma->dev,
+						 piodma_test_dispose_irq_action,
+						 (void *)(unsigned long)irq),
+			0);
 	piodma->irq = irq;
 
 	KUNIT_ASSERT_EQ(test,
@@ -961,13 +970,15 @@ static void piodma_suspend_disables_irq_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, poker);
 	poker->irq = irq;
 	init_completion(&poker->ready);
-	poker->task = kthread_run(piodma_irq_poke_fn, poker, "piodma-irq-poke");
+	poker->task = kthread_create(piodma_irq_poke_fn, poker, "piodma-irq-poke");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, poker->task);
+	get_task_struct(poker->task);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test,
 						  piodma_irq_poke_cleanup,
 						  poker),
 			0);
+	wake_up_process(poker->task);
 	KUNIT_ASSERT_NE(test,
 			wait_for_completion_timeout(&poker->ready,
 						    msecs_to_jiffies(500)),
@@ -1058,13 +1069,18 @@ static void piodma_remove_frees_irq_before_teardown_test(struct kunit *test)
 	piodma->dma.device_synchronize = apple_piodma_synchronize;
 	vchan_init(&piodma->vc, &piodma->dma);
 
-	ictx = kunit_kzalloc(test, sizeof(*ictx), GFP_KERNEL);
+	ictx = devm_kzalloc(&pdev->dev, sizeof(*ictx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ictx);
 	sim = devm_irq_domain_create_sim_full(&pdev->dev, NULL, 1,
 					      &piodma_irq_sim_ops, ictx);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sim);
 	irq = irq_create_mapping(sim, 0);
 	KUNIT_ASSERT_GT(test, irq, 0);
+	KUNIT_ASSERT_EQ(test,
+			devm_add_action_or_reset(&pdev->dev,
+						 piodma_test_dispose_irq_action,
+						 (void *)(unsigned long)irq),
+			0);
 	piodma->irq = irq;
 
 	KUNIT_ASSERT_EQ(test,
@@ -1103,11 +1119,19 @@ static void piodma_remove_frees_irq_before_teardown_test(struct kunit *test)
 	}
 
 	/*
-	 * remove() must free the IRQ before dropping the PCIe link hold and
-	 * killing the tasklet, not leave it live until post-remove devres.
+	 * remove() must disable runtime PM, free the IRQ, cancel reset_work,
+	 * and apply the final IRQ mask/ack before dropping the PCIe link hold
+	 * and killing the tasklet.
 	 */
+	writel(APPLE_PIODMA_IRQ_ALL,
+	       piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
+	schedule_delayed_work(&piodma->reset_work, 0);
 	apple_piodma_remove(pdev);
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(&pdev->dev));
 	KUNIT_EXPECT_EQ(test, mock->irq_requested_on_put, 0);
+	KUNIT_EXPECT_EQ(test, mock->irq_enabled_on_put, 0);
+	KUNIT_EXPECT_EQ(test, readl(piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE),
+			0U);
 	KUNIT_EXPECT_EQ(test, atomic_read(&ictx->requested), 0);
 	KUNIT_EXPECT_EQ(test, mock->holds, 0);
 }
