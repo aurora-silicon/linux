@@ -23,6 +23,7 @@ use crate::m3::m3_firmware::Firmware;
 use crate::m3::m3_soc::Soc;
 
 const ASC_CPU_CONTROL: usize = 0x44;
+const ASC_CPU_STATUS: usize = 0x48;
 const ASC_CPU_RUN: u32 = 1 << 4;
 
 pub(crate) struct Device {
@@ -32,6 +33,7 @@ pub(crate) struct Device {
     firmware: Firmware,
     core_mask: u64,
     soc: &'static Soc,
+    sgx_setup: Option<(usize, u32)>,
     power_vote: bool,
 }
 
@@ -87,6 +89,7 @@ impl Device {
             firmware,
             core_mask: 0,
             soc,
+            sgx_setup: None,
             power_vote: false,
         };
 
@@ -122,9 +125,9 @@ impl Device {
             Some(e) => {
                 match e.sgx_setup() {
                     Some((offset, value)) => dev_warn!(pdev.as_ref(),
-                        "M3 G15G start: SGX setup write: SGX+{:#x} = {:#x} (asahi.t8122_sgx_setup=t6030)\n", offset, value),
+                        "M3 G15G start: SGX setup write: SGX+{:#x} = {:#x} (aurora.t8122_sgx_setup=t6030)\n", offset, value),
                     None => dev_info!(pdev.as_ref(),
-                        "M3 G15G start: no SGX setup write (asahi.t8122_sgx_setup=none)\n"),
+                        "M3 G15G start: no SGX setup write (aurora.t8122_sgx_setup=none)\n"),
                 }
                 e.sgx_setup()
             }
@@ -134,8 +137,39 @@ impl Device {
         if let Some((setup_offset, setup_value)) = setup {
             registers.try_write32(setup_value, setup_offset)?;
         }
+        device.sgx_setup = setup;
         device.core_mask = core_mask;
         Ok(device)
+    }
+
+    /// Re-applies the SGX open/setup register write after `PS_GFX` has been power-cycled.
+    pub(crate) fn restore_sgx_setup(&self) -> Result {
+        let sgx_guard = self.sgx.try_access().ok_or(ENODEV)?;
+        let sgx = sgx_guard.as_view();
+        let version = sgx.try_read32(0xd04000)?;
+        if let Some((offset, value)) = self.sgx_setup {
+            let before = sgx.try_read32(offset)?;
+            sgx.try_write32(value, offset)?;
+            let after = sgx.try_read32(offset)?;
+            dev_info!(
+                self.dev.as_ref(),
+                "M3 {}: wake SGX version={:#010x} setup +{:#x}: {:#x} -> {:#x} (want {:#x})\n",
+                self.soc.gpu_name,
+                version,
+                offset,
+                before,
+                after,
+                value
+            );
+        } else {
+            dev_info!(
+                self.dev.as_ref(),
+                "M3 {}: wake SGX version={:#010x} (no sgx_setup)\n",
+                self.soc.gpu_name,
+                version
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn core_mask(&self) -> u64 { self.core_mask }
@@ -147,7 +181,7 @@ impl Device {
         self.check_idle_parts(true,true)
     }
     /// [`Self::check_idle`] with its engine-busy (`busy`) and fault-bank (`faults`) register
-    /// accesses selectable (`asahi.m3_retire_mmio`); with neither it touches no GPU register.
+    /// accesses selectable (`aurora.m3_retire_mmio`); with neither it touches no GPU register.
     pub(crate) fn check_idle_parts(&self,busy:bool,faults:bool)->Result {
         if !busy && !faults {return Ok(());}
         let sgx_guard=self.sgx.try_access().ok_or(ENODEV)?;
@@ -173,12 +207,70 @@ impl Device {
         self.sgx.try_access().ok_or(ENODEV)?.as_view().try_read32(0xe01000)
     }
 
+    /// Read-only MMU fault bank & engine busy snapshot for Extended (26.x/27.2)
+    /// profiles. Returns `Ok(true)` if any cluster fault bank has its valid bit set.
+    /// Does not acknowledge or clear hardware fault banks, and always restores
+    /// the bank selector register (`0xd800`) on exit.
+    pub(crate) fn log_extended_fault_banks(&self, vm: &crate::mmu::Vm) -> Result<bool> {
+        let sgx_guard = self.sgx.try_access().ok_or(ENODEV)?;
+        let sgx = sgx_guard.as_view();
+        let pstate = sgx.try_read32(0xe01000)? & 0xf;
+        if pstate == 0 {
+            dev_info!(
+                self.dev.as_ref(),
+                "M3 {}: GPU is powered down; skipping fault-bank snapshot\n",
+                self.soc.gpu_name
+            );
+            return Ok(false);
+        }
+        let check_busy = crate::m3::m3_params::retire_mmio(self.soc)
+            & crate::m3::m3_params::RETIRE_MMIO_BUSY
+            != 0;
+        let (c020, c120) = if check_busy {
+            (sgx.try_read64(0xc020)?, sgx.try_read64(0xc120)?)
+        } else {
+            (0, 0)
+        };
+        let selector = sgx.try_read64(0xd800)?;
+        let result = (|| -> Result<bool> {
+            let mut any_fault = false;
+            for bank in 0..u64::from(self.soc.clusters) {
+                sgx.try_write64(bank, 0xd800)?;
+                let address = sgx.try_read64(0xd8c8)?;
+                let fault = sgx.try_read64(0xd8c0)?;
+                dev_info!(
+                    self.dev.as_ref(),
+                    "M3 {}: pstate={} busy={:#x}/{:#x} bank {} fault={:#x} address={:#x}\n",
+                    self.soc.gpu_name,
+                    pstate,
+                    c020,
+                    c120,
+                    bank,
+                    fault,
+                    address << 6
+                );
+                if fault & 1 != 0 {
+                    any_fault = true;
+                    dev_info!(
+                        self.dev.as_ref(),
+                        "M3 fault mapping bank={} address={:#x} translation={:?}\n",
+                        bank,
+                        address << 6,
+                        vm.translate_iova(address << 6)
+                    );
+                }
+            }
+            Ok(any_fault)
+        })();
+        let _ = sgx.try_write64(selector, 0xd800);
+        result
+    }
+
     /// Read-only snapshot. Do not select or acknowledge fault banks here;
     /// the firmware owns those registers until recovery is ported.
     pub(crate) fn log_engine_state(&self, vm: &crate::mmu::Vm) -> Result {
         if self.firmware.profile() == super::m3_profile::Profile::Extended {
-            // Adaptive clock gating can leave individual engine banks inaccessible
-            // even while the GPU performance-state register says powered up.
+            let _ = self.log_extended_fault_banks(vm)?;
             return Ok(());
         }
         let sgx_guard = self.sgx.try_access().ok_or(ENODEV)?;
@@ -232,6 +324,17 @@ impl Device {
 
     pub(crate) fn firmware(&self) -> &Firmware { &self.firmware }
 
+    pub(crate) fn asc_running(&self) -> Result<bool> {
+        let asc_guard = self.asc.try_access().ok_or(ENODEV)?;
+        Ok(asc_guard.as_view().read32(ASC_CPU_CONTROL) & ASC_CPU_RUN != 0)
+    }
+
+    pub(crate) fn asc_regs(&self) -> Result<(u32, u32)> {
+        let asc_guard = self.asc.try_access().ok_or(ENODEV)?;
+        let asc = asc_guard.as_view();
+        Ok((asc.read32(ASC_CPU_CONTROL), asc.read32(ASC_CPU_STATUS)))
+    }
+
     pub(crate) fn require_stopped(&self, pdev: &platform::Device<Core<'_>>) -> Result {
         if self.asc.access(pdev.as_ref())?.as_view().read32(ASC_CPU_CONTROL) & ASC_CPU_RUN != 0 {
             return Err(EBUSY);
@@ -246,16 +349,37 @@ impl Device {
         Ok(())
     }
 
-    pub(crate) fn stop_asc(&self) -> Result {
+    pub(crate) fn restart_asc(&self) -> Result {
         let asc_guard = self.asc.try_access().ok_or(ENODEV)?;
         let asc = asc_guard.as_view();
-        asc.write32(asc.read32(ASC_CPU_CONTROL) & !ASC_CPU_RUN, ASC_CPU_CONTROL);
+        let ctrl = asc.read32(ASC_CPU_CONTROL);
+        if ctrl & ASC_CPU_RUN != 0 {
+            return Err(EBUSY);
+        }
+        asc.write32(ctrl | ASC_CPU_RUN, ASC_CPU_CONTROL);
+        Ok(())
+    }
+
+    pub(crate) fn stop_asc(&self) -> Result {
+        {
+            let asc_guard = self.asc.try_access().ok_or(ENODEV)?;
+            let asc = asc_guard.as_view();
+            asc.write32(asc.read32(ASC_CPU_CONTROL) & !ASC_CPU_RUN, ASC_CPU_CONTROL);
+        }
         let start = Instant::<Monotonic>::now();
-        while asc.read32(ASC_CPU_CONTROL) & ASC_CPU_RUN != 0 {
-            if start.elapsed() >= Delta::from_millis(100) { return Err(ETIMEDOUT); }
+        loop {
+            let ctrl = {
+                let asc_guard = self.asc.try_access().ok_or(ENODEV)?;
+                asc_guard.as_view().read32(ASC_CPU_CONTROL)
+            };
+            if ctrl & ASC_CPU_RUN == 0 {
+                return Ok(());
+            }
+            if start.elapsed() >= Delta::from_millis(100) {
+                return Err(ETIMEDOUT);
+            }
             fsleep(Delta::from_micros(10));
         }
-        Ok(())
     }
 
 }

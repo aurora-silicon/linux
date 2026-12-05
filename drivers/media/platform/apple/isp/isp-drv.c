@@ -408,6 +408,108 @@ static unsigned int isp_dapf_mmio_windows(const struct isp_dapf_window *dapf,
 }
 
 /*
+ * Default DAPF control word for MMIO filter entries; broad non-MMIO ranges
+ * (such as the 0x0..0xa0000000 record on J516s) use a different control word.
+ */
+#define ISP_DART_DAPF_CTRL_MMIO		0x31
+
+/*
+ * Derive sorted, merged 16 KiB-aligned MMIO windows from a DART's
+ * apple,dapf-ranges (start/end pairs) and optional apple,dapf-ctrl words.
+ * Broad non-MMIO records are excluded. Returns the window count or -EINVAL.
+ */
+static int isp_dart_dapf_mmio_windows(const u64 *ranges, const u32 *ctrl,
+				      unsigned int num,
+				      struct isp_mmio_window *out)
+{
+	struct isp_dapf_window filtered[ISP_MAX_DT_DAPF];
+	unsigned int kept = 0;
+
+	if (!num || num > ISP_MAX_DT_DAPF)
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < num; i++) {
+		u64 start = ranges[2 * i];
+		u64 end = ranges[2 * i + 1];
+
+		if (end < start || end > U64_MAX - SZ_16K)
+			return -EINVAL;
+		if (ctrl ? ctrl[i] != ISP_DART_DAPF_CTRL_MMIO : start == 0)
+			continue;
+		filtered[kept].start = start;
+		filtered[kept].end = end;
+		kept++;
+	}
+
+	if (!kept)
+		return 0;
+
+	return isp_dapf_mmio_windows(filtered, kept, out);
+}
+
+/*
+ * Derive fw_mmio from the board's first ISP DART node when described in DT,
+ * so board-specific MMIO windows are never hardcoded per SoC compatible.
+ */
+static int apple_isp_of_dart_mmio(struct apple_isp *isp)
+{
+	struct device *dev = isp->dev;
+	struct apple_isp_hw *hw = &isp->hw_local;
+	struct device_node *dart __free(device_node) =
+		of_parse_phandle(dev->of_node, "iommus", 0);
+	struct isp_mmio_window *mmio;
+	u64 *ranges;
+	u32 *ctrl = NULL;
+	unsigned int num;
+	int n, nc, ret;
+
+	if (!hw->fw_mmio_from_dart_dapf || !dart ||
+	    !of_property_present(dart, "apple,dapf-ranges"))
+		return 0;
+
+	n = of_property_count_u64_elems(dart, "apple,dapf-ranges");
+	if (n <= 0 || (n % 2) || n / 2 > ISP_MAX_DT_DAPF)
+		return dev_err_probe(dev, -EINVAL,
+				     "ISP DART apple,dapf-ranges needs 1 to %d start and end pairs\n",
+				     ISP_MAX_DT_DAPF);
+	num = n / 2;
+
+	ranges = devm_kcalloc(dev, n, sizeof(*ranges), GFP_KERNEL);
+	mmio = devm_kcalloc(dev, num, sizeof(*mmio), GFP_KERNEL);
+	if (!ranges || !mmio)
+		return -ENOMEM;
+
+	ret = of_property_read_u64_array(dart, "apple,dapf-ranges", ranges, n);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read ISP DART apple,dapf-ranges\n");
+
+	if (of_property_present(dart, "apple,dapf-ctrl")) {
+		nc = of_property_count_u32_elems(dart, "apple,dapf-ctrl");
+		if (nc != num)
+			return dev_err_probe(dev, -EINVAL,
+					     "ISP DART apple,dapf-ctrl needs %u entries, got %d\n",
+					     num, nc);
+		ctrl = devm_kcalloc(dev, num, sizeof(*ctrl), GFP_KERNEL);
+		if (!ctrl)
+			return -ENOMEM;
+		ret = of_property_read_u32_array(dart, "apple,dapf-ctrl", ctrl, num);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read ISP DART apple,dapf-ctrl\n");
+	}
+
+	ret = isp_dart_dapf_mmio_windows(ranges, ctrl, num, mmio);
+	devm_kfree(dev, ranges);
+	if (ctrl)
+		devm_kfree(dev, ctrl);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "invalid ISP DART apple,dapf-ranges entry\n");
+
+	hw->fw_mmio = ret ? mmio : NULL;
+	hw->num_fw_mmio = ret;
+	return 0;
+}
+
+/*
  * With hw->dapf_from_dt, apple,dapf-ranges has the address filter windows of
  * the ADT's ISP DART, inclusive start and end pairs in record order, which
  * the boot loader copies. Without them the firmware cannot run again after
@@ -547,7 +649,8 @@ static int apple_isp_init_iommu(struct apple_isp *isp)
 
 	isp->domain = iommu_get_domain_for_dev(isp->dev);
 	if (!isp->domain)
-		return -ENODEV;
+		return of_property_present(dev->of_node, "iommus") ?
+		       -EPROBE_DEFER : -ENODEV;
 	isp->shift = __ffs(isp->domain->pgsize_bitmap);
 	isp->fw_iova_mask = isp->hw->fw_iova_mask ?: U64_MAX;
 
@@ -687,11 +790,6 @@ static int apple_isp_init_presets(struct apple_isp *isp)
 	return 0;
 }
 
-/* Preview only; processing and image quality need separate qualification. */
-static bool preview_26 = true;
-module_param(preview_26, bool, 0400);
-MODULE_PARM_DESC(preview_26, "Enable J613 preview on ISP firmware 26.6.2 (default: true; false disables)");
-
 static const char * isp_fw2str(enum isp_firmware_version version)
 {
 	switch (version) {
@@ -745,6 +843,19 @@ static enum isp_firmware_version isp_read_fw_version(struct device *dev,
 		else if (ver[0] == 14 && ver[1] == 7 && ver[2] == 0)
 			return ISP_FIRMWARE_V_14_7;
 
+		/*
+		 * 27.2.0 keeps the 26.6.2 command layout (run on T8122). Any
+		 * other newer build stays unknown until it has been run: an
+		 * unknown version selects the 12.x layout, whose 32-bit set
+		 * file load such firmware refuses, so it fails closed.
+		 */
+		if (ver[0] == 27 && ver[1] == 2 && ver[2] == 0) {
+			if (!strcmp(name, "apple,firmware-compat"))
+				dev_info(dev, "%s %d.%d.%d uses the 26.6.2 layout\n",
+					 name, ver[0], ver[1], ver[2]);
+			return ISP_FIRMWARE_V_26_6_2;
+		}
+
 		dev_warn(dev, "unknown %s: %d.%d.%d\n", name, ver[0], ver[1], ver[2]);
 		break;
 	case 4:
@@ -784,18 +895,6 @@ isp_check_firmware_version(struct apple_isp *isp)
 		dev_warn(dev, "firmware compatibility version not provided, assuming 12.x\n");
 
 	return compat;
-}
-
-static bool isp_preview26_admitted(struct device *dev,
-				   enum isp_firmware_version compat)
-{
-	if (compat != ISP_FIRMWARE_V_26_6_2 || !preview_26 ||
-	    !of_machine_is_compatible("apple,j613"))
-		return false;
-	if (!of_device_is_compatible(dev->of_node, "apple,t8122-isp"))
-		return false;
-	return isp_read_fw_version(dev, "apple,firmware-version") ==
-		ISP_FIRMWARE_V_26_6_2;
 }
 
 /* After a system sleep, see apple_isp_resume(). */
@@ -866,17 +965,6 @@ static int apple_isp_probe(struct platform_device *pdev)
 	 * with unknown firmware.
 	 */
 	isp->fw_compat = isp_check_firmware_version(isp);
-	if (isp->hw->fw_abi != ISP_FW_ABI_H17 &&
-	    (isp->fw_compat == ISP_FIRMWARE_V_26_6_2 ||
-	     isp_read_fw_version(dev, "apple,firmware-version") ==
-						ISP_FIRMWARE_V_26_6_2)) {
-		if (!isp_preview26_admitted(dev, isp->fw_compat)) {
-			err = dev_err_probe(dev, -ENODEV,
-					    "26.6.2 preview requires J613/T8122; preview_26=0 disables it\n");
-			goto free_isp;
-		}
-		isp->preview_26 = true;
-	}
 
 	err = of_property_read_u32(dev->of_node, "apple,platform-id",
 				   &isp->platform_id);
@@ -894,6 +982,8 @@ static int apple_isp_probe(struct platform_device *pdev)
 	/* the sensor connection layout, for firmware that takes it at boot */
 	of_property_read_u32(dev->of_node, "apple,cam-connections-scheme",
 			     &isp->cam_connections_scheme);
+	isp->center_stage = of_property_read_bool(dev->of_node,
+						  "apple,center-stage");
 
 	err = apple_isp_init_presets(isp);
 	if (err) {
@@ -904,6 +994,10 @@ static int apple_isp_probe(struct platform_device *pdev)
 	apple_isp_select_hw(isp);
 
 	err = apple_isp_of_dapf(isp);
+	if (err)
+		goto free_isp;
+
+	err = apple_isp_of_dart_mmio(isp);
 	if (err)
 		goto free_isp;
 
@@ -996,7 +1090,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 	err = apple_isp_init_iommu(isp);
 	if (err) {
-		dev_err(dev, "failed to init iommu: %d\n", err);
+		dev_err_probe(dev, err, "failed to init iommu\n");
 		goto destroy_wq;
 	}
 
@@ -1015,13 +1109,19 @@ static int apple_isp_probe(struct platform_device *pdev)
 		}
 	}
 
+	pm_runtime_get_noresume(dev);
+	err = pm_runtime_set_active(dev);
+	if (err) {
+		pm_runtime_put_noidle(dev);
+		goto free_surface;
+	}
 	pm_runtime_enable(dev);
 
 	if (!isp->hw->deferred_start) {
 		err = apple_isp_detect_camera(isp);
 		if (err) {
 			dev_err(dev, "failed to detect camera: %d\n", err);
-			goto free_surface;
+			goto disable_rpm;
 		}
 	}
 
@@ -1036,12 +1136,17 @@ static int apple_isp_probe(struct platform_device *pdev)
 		register_pm_notifier(&isp->pm_nb);
 	}
 
+	pm_runtime_put_sync(dev);
+
 	return 0;
 
 halt_firmware:
 	apple_isp_firmware_halt(isp);
-free_surface:
+disable_rpm:
 	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
+	pm_runtime_put_noidle(dev);
+free_surface:
 	apple_isp_free_firmware_surface(isp);
 free_iommu:
 	apple_isp_free_iommu(isp);
@@ -1187,7 +1292,7 @@ static const struct apple_isp_hw apple_isp_hw_t6020 = {
 
 static const struct apple_isp_hw apple_isp_hw_t8122 = {
 	.gen = ISP_GEN_T8112,
-	.pmu_base = 0x2d07040000,
+	.pmu_base = 0x2d0704000,
 
 	.dsid_count = 1,
 	.dsid_clr_base0 = 0x2221c4000,
@@ -1206,6 +1311,7 @@ static const struct apple_isp_hw apple_isp_hw_t8122 = {
 	.scl1 = true,
 	.lpdp = true,
 	.meta_size = ISP_META_SIZE_T6031,
+	.meta_exposure = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6030 = {
@@ -1225,6 +1331,8 @@ static const struct apple_isp_hw apple_isp_hw_t6030 = {
 	.bandwidth_bit = 0x0,
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
+
+	.fw_mmio_from_dart_dapf = true,
 
 	.scl1 = true,
 	.lpdp = false,
@@ -1479,6 +1587,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T8140,
+	.meta_exposure = true,
 	.dapf_from_dt = true,
 
 	.coproc_control = ISP_COPROC_CONTROL_T8140,
