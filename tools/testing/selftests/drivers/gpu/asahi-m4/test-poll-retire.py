@@ -162,7 +162,6 @@ struct Engine {
     chan_wait: bool,
     slot_wait: bool,
     short_repoll: bool,
-    non_terminal_drained: bool,
     housekeeping_owed: bool,
     held_wait: bool,
     coalesce_deadline_ns: u64,
@@ -365,7 +364,6 @@ impl Firmware {
                 chan_wait: false,
                 slot_wait: false,
                 short_repoll: false,
-                non_terminal_drained: false,
                 housekeeping_owed: false,
                 held_wait: false,
                 coalesce_deadline_ns: 0,
@@ -1199,11 +1197,11 @@ fn non_recovery_stats_event_does_not_spin_or_arm_short_repoll() {
 }
 
 #[test]
-fn non_evented_non_terminal_drain_suppresses_matching_empty_ring_irq_once() {
-    // If a non-evented hrtimer poll drains a TA or non-recovery stats record just before the
-    // matching EP 0x20 mailbox kick runs, the immediately following empty-ring evented pass
-    // consumes the hint once without spinning; a second empty-ring kick or a subsequent empty
-    // timer pass clears the hint so genuine IRQ-before-receipt events still spin.
+fn empty_ring_irq_after_non_evented_ta_drain_still_retries_receipt_tail() {
+    // An EP 0x20 kick carries only a boolean wake with no event-record correlation: if a
+    // non-evented timer poll drains TA while a render remains active and a terminal IRQ then
+    // arrives before its receipt/stamp become visible, both `poll_step()` and `submit_locked()`
+    // must preserve the receipt-tail retry rather than consuming an uncorrelated hint.
     CLOCK.with(|c| c.set(100_000));
     let mut fw = Firmware::new();
     fw.engine.flights.push(Flight {
@@ -1216,78 +1214,43 @@ fn non_evented_non_terminal_drain_suppresses_matching_empty_ring_irq_once() {
     });
     fw.engine.fs_target[0] = 0x100;
 
-    // Pass 1: hrtimer (!evented) drains TA (0x70) before the mailbox IRQ sets `evented`.
+    // Pass 1: timer (!evented) drains TA (0x70) while the render remains active.
     fw.drain_stage_delta = 1;
     let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
     assert!(fw
         .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
         .unwrap());
-    assert!(fw.engine.non_terminal_drained);
 
-    // Pass 2: matching EP 0x20 kick sees an already-empty ring -> consumed once, no spin.
+    // Pass 2: an ambiguous empty-ring EP 0x20 kick arrives with receipt/stamp still pending ->
+    // must still enter the receipt-tail spin (step 0) and arm short_repoll on tail exhaustion.
     fw.drain_stage_delta = 0;
     assert!(fw
         .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
         .unwrap());
-    assert!(!fw.engine.non_terminal_drained);
+    assert!(retry_tail);
+
+    retry_tail = false;
+    assert!(fw
+        .poll_step(true, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
     assert!(!retry_tail);
-    assert!(!fw.engine.short_repoll);
+    assert!(fw.engine.short_repoll);
 
-    // Pass 3: a second unmatched empty-ring EP 0x20 kick still spins conservatively.
-    assert!(fw
-        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
-        .unwrap());
-    assert!(retry_tail);
-
-    // An intervening empty non-evented timer pass expires the hint so it never goes stale.
-    retry_tail = false;
-    fw.drain_stats_delta = 1;
-    assert!(fw
-        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
-        .unwrap());
-    assert!(fw.engine.non_terminal_drained);
-    fw.drain_stats_delta = 0;
-    assert!(fw
-        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
-        .unwrap());
-    assert!(!fw.engine.non_terminal_drained);
-    assert!(fw
-        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
-        .unwrap());
-    assert!(retry_tail);
-
-    // A terminal FS event arriving on the next evented pass overrides the hint and spins.
-    retry_tail = false;
+    // submit_locked() must likewise preserve `evented` on an empty-ring wake after a timer TA
+    // drain so `poll_now()` still runs the receipt-tail check.
+    fw.engine.short_repoll = false;
     fw.drain_stage_delta = 1;
     assert!(fw
         .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
         .unwrap());
-    assert!(fw.engine.non_terminal_drained);
-    fw.drain_fs_delta = 1;
-    assert!(fw
-        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
-        .unwrap());
-    assert!(!fw.engine.non_terminal_drained);
-    assert!(retry_tail);
-
-    // submit_locked() also consumes the hint when the matching EP 0x20 lands with empty rings.
-    retry_tail = false;
-    fw.drain_fs_delta = 0;
-    fw.drain_stage_delta = 1;
-    assert!(fw
-        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
-        .unwrap());
-    assert!(fw.engine.non_terminal_drained);
     fw.drain_stage_delta = 0;
     let shared = Shared::new();
     shared.evented.store(true, Ordering::Release);
     shared
         .submit_locked(&mut fw, Arc::new(Job { id: 2 }), &mut done)
         .unwrap();
-    assert!(!fw.engine.non_terminal_drained);
-    assert!(!shared.evented.load(Ordering::Acquire));
-    assert_eq!(shared.rearm_soon.get(), 0);
-    assert_eq!(shared.poll_now_calls.get(), 0);
+    assert!(shared.evented.load(Ordering::Acquire));
+    assert_eq!(shared.poll_now_calls.get(), 1);
 }
 
 #[test]
