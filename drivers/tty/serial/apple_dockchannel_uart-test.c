@@ -1157,12 +1157,23 @@ static void dcut_irq_balance_repeated_shutdown(struct kunit *test)
 struct dcut_mask_race {
 	struct dcuart_port port_a;
 	struct dcuart_port port_b;
+	struct task_struct *peer;
 	struct completion start;
 	struct completion done;
 	u32 *mask_reg;
+	bool stop;
 	unsigned int lost_a;
 	unsigned int lost_b;
 };
+
+static void dcut_stop_mask_peer(void *data)
+{
+	struct dcut_mask_race *race = data;
+
+	WRITE_ONCE(race->stop, true);
+	complete(&race->start);
+	kthread_stop(race->peer);
+}
 
 static int dcut_mask_race_peer(void *data)
 {
@@ -1170,7 +1181,7 @@ static int dcut_mask_race_peer(void *data)
 	unsigned int i;
 
 	wait_for_completion(&race->start);
-	for (i = 0; i < 20000; i++) {
+	for (i = 0; i < 20000 && !READ_ONCE(race->stop) && !kthread_should_stop(); i++) {
 		dcuart_irq_update(&race->port_b, race->port_b.irq_rx, true);
 		if (!(READ_ONCE(*race->mask_reg) & race->port_b.irq_rx))
 			race->lost_b++;
@@ -1179,6 +1190,14 @@ static int dcut_mask_race_peer(void *data)
 			race->lost_b++;
 	}
 	complete(&race->done);
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			break;
+		}
+		schedule();
+	}
 	return 0;
 }
 
@@ -1187,7 +1206,6 @@ static void dcut_irq_mask_concurrent_channels(struct kunit *test)
 {
 	struct dcut_ctx *ctx = test->priv;
 	struct dcut_mask_race *race;
-	struct task_struct *peer;
 	unsigned int i;
 
 	race = kunit_kzalloc(test, sizeof(*race), GFP_KERNEL);
@@ -1202,8 +1220,11 @@ static void dcut_irq_mask_concurrent_channels(struct kunit *test)
 	init_completion(&race->start);
 	init_completion(&race->done);
 
-	peer = kthread_run(dcut_mask_race_peer, race, "dcuart-mask-race");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, peer);
+	race->peer = kthread_run(dcut_mask_race_peer, race, "dcuart-mask-race");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, race->peer);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dcut_stop_mask_peer, race),
+			0);
 
 	complete(&race->start);
 	for (i = 0; i < 20000; i++) {
