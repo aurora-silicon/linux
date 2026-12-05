@@ -866,15 +866,15 @@ int hibernation_restore(int platform_mode)
 
 	pm_prepare_console();
 	console_suspend_all();
+	/*
+	 * Arm the backstop before the quiesce (the watchdog's .freeze leaves an
+	 * armed backstop alone), so a hang quiescing the loading kernel's
+	 * devices resets too. It runs on across the jump and the restored
+	 * kernel's device restore; hibernation exit disarms it.
+	 */
+	hibernation_backstop_arm("restore");
 	error = dpm_suspend_start(PMSG_QUIESCE);
 	if (!error) {
-		/*
-		 * Arm the backstop once the devices are quiesced (so no driver
-		 * callback stops it) and the image is in memory. It runs on
-		 * across the jump, so a hang in the restore then resets the
-		 * machine within its bound.
-		 */
-		hibernation_backstop_arm("restore");
 		error = resume_target_kernel(platform_mode);
 		/*
 		 * The above should either succeed and jump to the new kernel,
