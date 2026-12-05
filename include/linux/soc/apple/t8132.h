@@ -56,6 +56,78 @@ static inline bool apple_t8132_firmware_path(void)
 }
 
 /*
+ * Whether @np carries the 26.6.2 firmware version tuple on its own node.
+ */
+static inline bool apple_t8132_dcp_fw_26_6_2(const struct device_node *np)
+{
+	u32 version[3];
+
+	return np &&
+	       of_property_count_u32_elems(np, "apple,firmware-version") == 3 &&
+	       !of_property_read_u32_array(np, "apple,firmware-version", version, 3) &&
+	       version[0] == 26 && version[1] == 6 && version[2] == 2;
+}
+
+/*
+ * Whether @np is an internal T8132 display processor handed over for the M4
+ * retained backend (iomfb_m4.c), keyed on @np's own handoff properties rather
+ * than a board or global /chosen check:
+ * - firmware-27 clocks (apple,clock-ids) select the firmware-27 backend;
+ * - if the boot loader published apple,t8132-dcp-firmware-ready, require 1;
+ * - if the marker is absent (older loader), fall back to 26.6.2 on @np.
+ */
+static inline bool apple_t8132_dcp_m4_ready(const struct device_node *np)
+{
+	u32 ready = 0;
+
+	if (!np || !of_device_is_compatible(np, "apple,t8132-dcp") ||
+	    of_property_present(np, "apple,clock-ids"))
+		return false;
+	if (of_property_present(np, "apple,t8132-dcp-firmware-ready"))
+		return !of_property_read_u32(np, "apple,t8132-dcp-firmware-ready",
+					     &ready) &&
+		       ready == 1;
+	return apple_t8132_dcp_fw_26_6_2(np);
+}
+
+/*
+ * Whether @np is an external T8132 display processor handed over for the M4
+ * retained backend: no firmware-27 clocks, and apple,t8132-dcpext-firmware-ready
+ * set to 1 on @np.
+ */
+static inline bool apple_t8132_dcpext_m4_ready(const struct device_node *np)
+{
+	u32 ready = 0;
+
+	if (!np || !of_device_is_compatible(np, "apple,t8132-dcpext") ||
+	    of_property_present(np, "apple,clock-ids"))
+		return false;
+	return !of_property_read_u32(np, "apple,t8132-dcpext-firmware-ready",
+				     &ready) &&
+	       ready == 1;
+}
+
+/*
+ * Whether @np is an available T8132 display processor (internal or external)
+ * handed over with firmware-27 clocks (apple,clock-ids). On an internal DCP,
+ * an explicit apple,t8132-dcp-firmware-ready != 1 refuses adoption.
+ */
+static inline bool apple_t8132_dcp_v27_clocks_ready(const struct device_node *np)
+{
+	u32 ready = 1;
+
+	if (!np || !of_device_is_available(np) ||
+	    !of_property_present(np, "apple,clock-ids"))
+		return false;
+	if (of_device_is_compatible(np, "apple,t8132-dcp") &&
+	    of_property_present(np, "apple,t8132-dcp-firmware-ready") &&
+	    (of_property_read_u32(np, "apple,t8132-dcp-firmware-ready", &ready) ||
+	     ready != 1))
+		return false;
+	return true;
+}
+
+/*
  * A T8132 external display processor handed over with the 27.2 image: it
  * runs the firmware-27 backend (iomfb_v27.c), not the M4 26.6.2 one
  * (iomfb_m4.c). What decides it is what the loader handed over: the
