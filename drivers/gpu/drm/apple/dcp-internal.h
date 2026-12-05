@@ -611,6 +611,7 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on);
 /* Kernel-owned software camera indicator; see dcp-indicator.c. */
 struct dcp_camera_indicator {
 	struct dcp_indicator state;
+	struct dcp_ind_slot slot;
 	spinlock_t lock;
 	struct mutex ctl;
 	struct delayed_work watch;
@@ -1850,6 +1851,18 @@ static inline bool dcp_fw_panel_decodes_pq(struct apple_dcp *dcp)
 		 dcp->hw.no_fw27_panel_pq);
 }
 
+/*
+ * Firmware 27 and the H17G profile blend the fourth byte of BGRA/RGBA
+ * surfaces as straight alpha and skip the H17P opaque-X property
+ * (iomfb_enqueue_opaque_x()). Withhold X-formats on their primary planes
+ * so compositors select alpha-bearing formats and write the fourth byte.
+ */
+static inline bool dcp_xrgb_is_alpha(const struct apple_dcp *dcp)
+{
+	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
+	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+}
+
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->main_display &&
@@ -1984,6 +1997,11 @@ void dcp_indicator_release(struct apple_dcp *dcp);
 int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
 			       struct drm_plane *plane);
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
+bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
+				struct drm_framebuffer *slot_fb);
+void dcp_indicator_swap_complete(struct apple_dcp *dcp);
+void dcp_indicator_swap_abort(struct apple_dcp *dcp);
+void dcp_indicator_swap_reset(struct apple_dcp *dcp);
 void dcp_indicator_display_resumed(struct apple_dcp *dcp);
 extern const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
 

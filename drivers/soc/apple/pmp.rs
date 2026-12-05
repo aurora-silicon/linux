@@ -962,6 +962,8 @@ impl rtkit::Operations for PmpData {
 
     fn crashed(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {
         data.fail_display(EIO);
+        // SAFETY: `data.dev.as_raw()` is a live `struct device *` for the lifetime of `PmpData`.
+        unsafe { bindings::apple_pmp_report_mark_crashed(data.dev.as_raw()) };
         dev_err!(data.dev, "PMP firmware crashed");
     }
 }

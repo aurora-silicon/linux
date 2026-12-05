@@ -2408,6 +2408,46 @@ static void ave_m3_probe_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
 }
 
+/*
+ * The M3 (T8122) with the 26.6.2 (25G83) stub: its segment sizes select a
+ * probe-only variant so the driver binds and releases the encoder's power
+ * domains without attempting to start an unqualified build; the 27.2 stub's
+ * sizes keep ave_t8122.
+ */
+static void ave_t8122_25g83_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	const struct ave_variant *n = ave_t8122.next_build;
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x134000, 0x128000),
+			    &ave_t8122);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x128000, 0x128000), n);
+	/* Near misses fall back to ave_t8122 and are refused by size. */
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x128000, 0x12c000),
+			    &ave_t8122);
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(&ave_t8122, 0x134000, 0x128000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t8122, 0x128000, 0x12c000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x134000, 0x128000));
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x128000, 0x128000));
+	KUNIT_EXPECT_NULL(test, n->next_build);
+	KUNIT_EXPECT_FALSE(test, n->boot_qualified);
+	KUNIT_EXPECT_PTR_EQ(test, n->regs, ave_t8122.regs);
+	KUNIT_EXPECT_EQ(test, n->lfs_ref_scale, 2U);
+	KUNIT_ASSERT_EQ(test, n->build_count, 1U);
+	KUNIT_EXPECT_STREQ(test, n->builds[0].name, "25G83");
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, 0U);
+	KUNIT_EXPECT_TRUE(test, ave_t8122.boot_qualified);
+
+	/* Even with a known layout attached, probe-only refuses to boot. */
+	ave->variant = n;
+	ave->text_crc = AVE_FW_TEXT_CRC_T8122_26B123;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_ASSERT_NOT_NULL(test, ave->layout);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
+}
+
 static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6041_text_boot_word),
 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
@@ -2432,6 +2472,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_26b123_layout),
 	KUNIT_CASE(ave_26b123_process_dyn_rc),
 	KUNIT_CASE(ave_t8112_26b123_build),
+	KUNIT_CASE(ave_t8122_25g83_build),
 	KUNIT_CASE(ave_t8132_25g83_build),
 	KUNIT_CASE(ave_t6041_26b123_build),
 	KUNIT_CASE(ave_hevc_bframe_extra_bits),

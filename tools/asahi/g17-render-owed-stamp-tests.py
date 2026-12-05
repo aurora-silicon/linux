@@ -181,6 +181,7 @@ def fixture():
         'pub(crate) fn take_retired_binding(',
     ])
 
+    front_untouched_fn = item(render_src, 'fn front_untouched_from(')
     settle_fn = item(settle_src, 'pub(super) fn fail_render_packet(').replace('pub(super) ', '', 1)
     registry_fns = '\n'.join(
         item(rt_render_src, sig).replace('pub(in crate::g17) ', '', 1)
@@ -674,6 +675,7 @@ impl Pair {
     }
 ''' + obs_methods + '\n' + pair_methods + r'''
 }
+''' + front_untouched_fn + r'''
 
 pub struct BorrowedDeps(Vec<Arc<Packet>>);
 impl BorrowedDeps {
@@ -1713,12 +1715,16 @@ MUTATIONS = {
          '        self.active.front().map(|active| active.packet.clone())'),
     ],
     'untouched-includes-owed': [
-        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published && !active.stamps_owed)?;',
-         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published)?;'),
+        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published && !active.stamps_owed)',
+         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published)'),
     ],
     'oldest-spared-includes-owed': [
         ('pub(crate) fn oldest_spared(&self) -> Option<bool> {\n        self.active\n'
