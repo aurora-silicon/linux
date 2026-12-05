@@ -525,6 +525,13 @@ ASAHI_TESTS = {
                                    'skip-epoch-check',
                                    'unconditional-changed-notify',
                                    'skip-generation-bump'), []),
+    'g17-host-only-render-kick-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-stamp-check',
+                                   'missing-fence-before-mmio',
+                                   'doorbell-in-host-only-finish',
+                                   'skip-outer-published-flag',
+                                   'skip-history-in-finish',
+                                   'hold-locks-in-finish'), []),
     'g17-m5-cross-qid-direct-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-chain-dedup',
                                    'coalesce-failed-leaf',

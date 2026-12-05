@@ -698,6 +698,24 @@ impl Port {
         Ok(room.next)
     }
 
+    /// Commits accounting and advances an installed M5 render pair directly through the
+    /// host command port without writing to the shared outer work ring.
+    pub(super) fn advance_m5_render_pair(
+        &self,
+        _render: &MutexGuard<'_, ()>,
+        _m5_outer: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        fragment_qid: u8,
+        tiling_qid: u8,
+        commit_accounting: impl FnOnce() -> Result,
+    ) -> Result {
+        let regs = self.regs.as_ref().ok_or(ENODEV)?;
+        let submission =
+            super::fw::m5::queue::HardwareSubmission::advance_pair(fragment_qid, tiling_qid)?;
+        commit_accounting()?;
+        fence(Ordering::SeqCst);
+        regs.submit_m5_work(&submission)
+    }
+
     /// Exposes a retained M5 render pair written by `write_m5_render_pair` with one
     /// producer update under the same unbroken `m5_outer` lock hold.
     pub(super) fn expose_m5_render_pair(

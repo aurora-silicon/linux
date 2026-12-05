@@ -128,6 +128,17 @@ pub(crate) trait Host {
         commit: impl FnOnce() -> Result,
         late_tiling: impl FnOnce(),
     ) -> Result<[u32; 2]>;
+    /// Advances an installed M5 render pair directly through the host command
+    /// port without writing outer work-ring slots. Used only when
+    /// `host_only_render_kicks` holds and no item-ring record is needed.
+    fn advance_host_only_pair(
+        &mut self,
+        _fragment_qid: u8,
+        _tiling_qid: u8,
+        _commit: impl FnOnce() -> Result,
+    ) -> Result {
+        Err(EINVAL)
+    }
     fn publish_configuration_pair(
         &mut self,
         priority: u8,
@@ -144,6 +155,12 @@ pub(crate) trait Host {
         next: [u32; 2],
     ) -> Result;
     fn notify_render(&mut self, priority: u8) -> Result;
+    /// Completes a host-only M5 render publication (submission-history
+    /// accounting and publication-lock release, without ringing the mailbox
+    /// doorbell).
+    fn finish_host_only_pair(&mut self) -> Result {
+        Ok(())
+    }
     fn note_submission(&mut self) -> Result;
     fn complete_render(
         &mut self,
@@ -1293,15 +1310,35 @@ impl Pair {
         let fragment_kick = fragment_kick.prepare_entry(&fragment_args)?;
         let memory = &mut *self.memory;
         // For a firmware that supports host-only kicks, an installed render
-        // pair with work in flight can use the host-port kick alone:
-        // another item-ring notification has no new configuration or lead
-        // command to publish. Keep the ordinary inner publication for the
-        // first command, a drained restart, a rebind, and a class change.
+        // pair with work in flight can use the host-port kick alone without
+        // writing another item-ring notification when no configuration or lead
+        // command is needed. Keep the ordinary inner publication for the first
+        // command, a drained restart, a rebind, and a class change.
         let sparse_inner = host_only_render_kicks
-            && self.active.front().is_some() && self.previous.is_none()
-            && self.registered == Some(policy.priority()) && !self.context_update
-            && !self.identity_update && !present.into_iter().any(|value| value)
+            && self.active.front().is_some()
+            && self.previous.is_none()
+            && self.registered == Some(policy.priority())
+            && !self.context_update
+            && !self.identity_update
+            && !present.into_iter().any(|value| value)
             && !leads.into_iter().any(|value| value);
+        // When the previous active pass has not yet completed on hardware
+        // (its fragment stamp still lags its published ordinal), the pair can
+        // also skip the redundant outer work-ring slots and mailbox doorbell
+        // and advance solely through the host command port. If hardware stamps
+        // already caught up before host retirement ran, keep `sparse_inner`
+        // (no inner item-ring records) but still take the outer-ring and
+        // doorbell wake path.
+        let host_only_kick = sparse_inner
+            && self.active.back().is_some_and(|back| {
+                back.ticket
+                    .ordinal
+                    .checked_add(1)
+                    .zip(host.stamps(qids).ok())
+                    .is_some_and(|(published, stamps)| {
+                        !retirement::stamp_covers(stamps[1], published)
+                    })
+            });
         let lanes = [
             publication::Lane::new(
                 &memory.graph,
@@ -1339,20 +1376,26 @@ impl Pair {
             (None, Some(cursors)) => cursors,
             (None, None) => return Err(EIO),
         };
-        let fragment_slot = WorkSlot::new(
-            DataMaster::Fragment,
-            queues[1],
-            qids[1],
-            windows[1].target().try_into()?,
-            self.outer_started & ring == 0,
-        )?;
-        let tiling_slot = WorkSlot::new(
-            DataMaster::Tiling,
-            queues[0],
-            qids[0],
-            windows[0].target().try_into()?,
-            self.outer_started & ring == 0,
-        )?;
+        let outer_slots = if host_only_kick {
+            None
+        } else {
+            Some((
+                WorkSlot::new(
+                    DataMaster::Fragment,
+                    queues[1],
+                    qids[1],
+                    windows[1].target().try_into()?,
+                    self.outer_started & ring == 0,
+                )?,
+                WorkSlot::new(
+                    DataMaster::Tiling,
+                    queues[0],
+                    qids[0],
+                    windows[0].target().try_into()?,
+                    self.outer_started & ring == 0,
+                )?,
+            ))
+        };
         // M5 graphs keep no G17P event and inner-producer words.
         let legacy_state = if m5 {
             None
@@ -1429,26 +1472,37 @@ impl Pair {
                 host.install_pair(&registration)?;
                 self.registered = Some(policy.priority());
             }
-            host.publish_outer_pair(
-                policy.priority(),
-                &fragment_slot,
-                &tiling_slot,
-                || {
+            if let Some((fragment_slot, tiling_slot)) = outer_slots.as_ref() {
+                host.publish_outer_pair(
+                    policy.priority(),
+                    fragment_slot,
+                    tiling_slot,
+                    || {
+                        work.add_submitted_kicks(2)?;
+                        flist_submission.commit();
+                        pm_submission.commit();
+                        Ok(())
+                    },
+                    || match legacy_state {
+                        Some((event_slot, next_event, inner, next_inner)) => {
+                            lanes[0].publish_tiling(event_slot, next_event, inner, next_inner)
+                        }
+                        None => {
+                            lanes[1].publish_kick();
+                            lanes[0].publish_kick();
+                        }
+                    },
+                )
+                .map(Some)
+            } else {
+                host.advance_host_only_pair(qids[1], qids[0], || {
                     work.add_submitted_kicks(2)?;
                     flist_submission.commit();
                     pm_submission.commit();
                     Ok(())
-                },
-                || match legacy_state {
-                    Some((event_slot, next_event, inner, next_inner)) => {
-                        lanes[0].publish_tiling(event_slot, next_event, inner, next_inner)
-                    }
-                    None => {
-                        lanes[1].publish_kick();
-                        lanes[0].publish_kick();
-                    }
-                },
-            )
+                })
+                .map(|()| None)
+            }
         })();
         let outer_next = match result {
             Ok(next) => {
@@ -1511,9 +1565,13 @@ impl Pair {
         }
         self.executed = scheduler;
         packet.context.mark_published();
+        let outer = outer_slots
+            .as_ref()
+            .zip(outer_next)
+            .map(|((fragment_slot, tiling_slot), next)| (fragment_slot, tiling_slot, next));
         self.announce_publication(
             host,
-            (&fragment_slot, &tiling_slot, outer_next),
+            outer,
             lease.free_list_generation,
             policy.priority(),
             &packet,
@@ -1672,7 +1730,7 @@ impl Pair {
     fn announce_publication(
         &mut self,
         host: &mut impl Host,
-        (fragment_slot, tiling_slot, outer_next): (&WorkSlot, &WorkSlot, [u32; 2]),
+        outer: Option<(&WorkSlot, &WorkSlot, [u32; 2])>,
         free_list_generation: u64,
         priority: u8,
         packet: &Arc<Packet>,
@@ -1680,9 +1738,14 @@ impl Pair {
     ) -> Result {
         let publish = (|| {
             host.activate_render_pool(self.free_list.id(), free_list_generation)?;
-            host.publish_retained_pair(priority, fragment_slot, tiling_slot, outer_next)?;
-            self.active.back_mut().ok_or(EIO)?.outer_published = true;
-            host.notify_render(priority)?;
+            if let Some((fragment_slot, tiling_slot, outer_next)) = outer {
+                host.publish_retained_pair(priority, fragment_slot, tiling_slot, outer_next)?;
+                self.active.back_mut().ok_or(EIO)?.outer_published = true;
+                host.notify_render(priority)?;
+            } else {
+                self.active.back_mut().ok_or(EIO)?.outer_published = true;
+                host.finish_host_only_pair()?;
+            }
             crate::g17::trace::publish(
                 crate::g17::trace::RENDER,
                 self.qids()[1],

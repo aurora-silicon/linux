@@ -945,6 +945,21 @@ impl Firmware {
         Ok(if deferred { pair.next() } else { pair.publish() })
     }
 
+    /// Commits accounting and advances an installed M5 render pair directly through the
+    /// host command port without writing to the shared outer work ring.
+    fn advance_m5_render_pair(
+        &mut self,
+        fragment_qid: u8,
+        tiling_qid: u8,
+        commit_accounting: impl FnOnce() -> Result,
+    ) -> Result {
+        let submission =
+            fw::m5::queue::HardwareSubmission::advance_pair(fragment_qid, tiling_qid)?;
+        commit_accounting()?;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.bridge.regs.submit_m5_work(&submission)
+    }
+
     /// Called at actual submission publication, not while a queued job is merely being built.
     fn note_submission(&mut self) -> Result {
         let now = now_ns();

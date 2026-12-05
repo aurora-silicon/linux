@@ -1050,6 +1050,18 @@ impl crate::g17::queue::render::Host for Host<'_> {
             .init
             .publish_work_pair(priority, fragment, tiling, true, commit, late_tiling)
     }
+    fn advance_host_only_pair(
+        &mut self,
+        fragment_qid: u8,
+        tiling_qid: u8,
+        commit: impl FnOnce() -> Result,
+    ) -> Result {
+        if !self.firmware.init.is_m5() {
+            return Err(EINVAL);
+        }
+        self.firmware
+            .advance_m5_render_pair(fragment_qid, tiling_qid, commit)
+    }
     fn publish_configuration_pair(
         &mut self,
         priority: u8,
@@ -1115,6 +1127,16 @@ impl crate::g17::queue::render::Host for Host<'_> {
             self.firmware.primary.state.shared.lose_device_quietly();
         }
         result
+    }
+    fn finish_host_only_pair(&mut self) -> Result {
+        self.release_registration();
+        if !self.firmware.init.is_m5() {
+            return Err(EINVAL);
+        }
+        if let Err(error) = self.firmware.init.note_m5_submission_history(2) {
+            pr_warn!("asahi: M5 submission history skipped: {:?}\n", error);
+        }
+        Ok(())
     }
     fn note_submission(&mut self) -> Result {
         self.firmware.note_submission()
