@@ -180,6 +180,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_RESTORE_RESTORED	1
 #define SEP_DIAG_RESTORE_EMPTY		2
 #define SEP_DIAG_RESTORE_UNPROVEN	3
+#define SEP_DIAG_RESTORE_REFUSED	4
 
 /* Mirrored by xart_guard.rs (Matching). */
 #define SEP_DIAG_MATCHING_UNKNOWN	0

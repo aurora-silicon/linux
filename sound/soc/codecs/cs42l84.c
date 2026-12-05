@@ -1608,18 +1608,19 @@ static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device
 }
 
 /*
- * A firmware-driven system sleep holds the codec in reset, so it comes back
- * with none of its registers and answers nothing until the reset is released.
- * Take it into reset ourselves once nothing uses it, and after the wake
- * release it as the probe does and write everything back from the cache.
- * Other sleep states leave the codec alone, as before.
+ * A firmware-driven system sleep or suspend-to-idle holds the codec in reset,
+ * so it comes back with none of its registers and answers nothing until the
+ * reset is released. Take it into reset ourselves once nothing uses it, and
+ * after the wake release it as the probe does and write everything back from
+ * the cache. Other sleep states leave the codec alone.
  */
 static int cs42l84_suspend(struct device *dev)
 {
 	struct i2c_client *i2c_client = to_i2c_client(dev);
 	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
 
-	if (!pm_suspend_via_firmware())
+	if (!pm_suspend_via_firmware() &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return 0;
 
 	/* Still down from a resume that failed. */

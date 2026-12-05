@@ -5280,6 +5280,16 @@ static int atcphy_usb3_route(struct apple_atcphy *atcphy, bool host)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * A USB2-only device role runs off the USB2 PHY (DEV_FORCE_20_CLK_FOR_30_CLK)
+	 * and never uses the SuperSpeed PIPE, even when USB4/TBT owns the high-speed
+	 * lanes. Keep the PIPE parked on the dummy backend.
+	 */
+	if (!host && atcphy->hw->no_ss_device) {
+		if (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+			return atcphy_park_pipehandler(atcphy, false);
+		return 0;
+	}
 	if (atcphy->pipe_state == atcphy_pipe_state_for(atcphy, atcphy->mode) &&
 	    !atcphy->pipe_pending)
 		return 0;
@@ -5617,8 +5627,15 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 	if (atcphy->hw->has_t8140_dp)
 		return j700_dp_configure(atcphy, opts);
 
-	if (atcphy->hw->dp_t8122)
-		return atcphy_dpphy_configure_t8122(atcphy, opts);
+	if (atcphy->hw->dp_t8122) {
+		int ret = atcphy_rpm_get(atcphy);
+
+		if (ret < 0)
+			return ret;
+		ret = atcphy_dpphy_configure_t8122(atcphy, opts);
+		atcphy_rpm_put(atcphy);
+		return ret;
+	}
 
 	/*
 	 * These PHYs have no drive level control: the lanes keep the levels
@@ -9739,6 +9756,7 @@ static const struct atcphy_hw atcphy_hw_t8103 = {
 
 static const struct atcphy_hw atcphy_hw_t8122 = {
 	.gen = ATCPHY_GENERATION_T8122,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
 	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
@@ -9749,6 +9767,22 @@ static const struct atcphy_hw atcphy_hw_t8122 = {
 	.park_pipe_unlocked = true,
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
+};
+
+static const struct atcphy_hw atcphy_hw_t6030 = {
+	.gen = ATCPHY_GENERATION_T8122,
+	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
+	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
+	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
+	.pipe_mux_clk = PIPEHANDLER_MUX_CTRL_CLK_T8103,
+	.pipe_mux_data = PIPEHANDLER_MUX_CTRL_DATA_T8103,
+	.has_usb4 = true,
+	.dp_t8122 = true,
+	.park_pipe_unlocked = true,
+	.park_dummy_phy = true,
+	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
 };
 
 static const struct atcphy_hw atcphy_hw_t8132 = {
@@ -9832,6 +9866,7 @@ static const struct atcphy_hw atcphy_hw_t8152 = {
 
 static const struct of_device_id atcphy_match[] = {
 	{ .compatible = "apple,t8103-atcphy", .data = &atcphy_hw_t8103 },
+	{ .compatible = "apple,t6030-atcphy", .data = &atcphy_hw_t6030 },
 	{ .compatible = "apple,t8122-atcphy", .data = &atcphy_hw_t8122 },
 	{ .compatible = "apple,t8132-atcphy", .data = &atcphy_hw_t8132 },
 	{ .compatible = "apple,t8142-atcphy", .data = &atcphy_hw_t8142 },

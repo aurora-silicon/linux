@@ -60,6 +60,10 @@ pub(crate) struct RenderDependencies {
     /// Fragment kicks of other pairs' overlapping same-VM renders.
     pub(crate) hazards: [KickDependency; crate::g17::hazard::PUBLICATION_BARRIERS],
     pub(crate) hazard_count: usize,
+    /// Another pair of the owner may hold a render that has not retired, which a compute wait
+    /// or an attachment overlap can stand for (`render_barriers`). Publication clears it when
+    /// the owner's other pairs are idle.
+    pub(crate) sibling_in_flight: bool,
 }
 
 impl RenderDependencies {
@@ -76,6 +80,7 @@ impl RenderDependencies {
         fragment_compute_count: 0,
         hazards: [KickDependency::ZERO; crate::g17::hazard::PUBLICATION_BARRIERS],
         hazard_count: 0,
+        sibling_in_flight: true,
     };
     pub(crate) fn render(&self) -> &[KickDependency] {
         &self.render[..self.render_count]
@@ -147,6 +152,14 @@ pub(crate) trait Host {
         generation: u64,
         buffer_id: u8,
     ) -> Result;
+    /// Serializes hazard-record state transitions (parking for replay, normal
+    /// execution retirement) against direct render publication's barrier
+    /// selection and commit.
+    /// Records whether `slot` runs sustained heavy renders for sibling fan-out.
+    fn note_render_sustained(&mut self, _slot: u8, _sustained: bool) {}
+    fn with_render_lock(&self, f: impl FnOnce()) {
+        f();
+    }
 }
 
 struct Prepared {
@@ -287,6 +300,8 @@ pub(crate) struct Pair {
     replay: Tracker<ParkedReplay>,
     /// Recovery generation of this pair's last executed retirement.
     executed_generation: Option<u64>,
+    /// Consecutive retired renders running at least [`crate::g17::pairs::RENDER_SIBLING_EXECUTION_NS`].
+    heavy_run: u8,
     /// When the oldest parked group was parked or the last one republished.
     replay_since: Option<u64>,
     /// Scheduler page of the context of the last published command: the
@@ -393,6 +408,9 @@ impl Pair {
         let storage = KBox::<Self>::new_uninit(GFP_KERNEL)?;
         let (tiling, ta_alias) = kick::Queue::render(alloc, ids[0], context.vm(), rings)?;
         let (fragment, fragment_alias) = kick::Queue::render(alloc, ids[1], context.vm(), rings)?;
+        let depth = usize::from(crate::g17::pairs::render_depth_for_device(alloc.uat.is_m5()));
+        let active = Tracker::with_capacity(depth)?;
+        let replay = Tracker::with_capacity(depth)?;
         let (memory, aliases) = memory::Memory::new(
             alloc,
             pool,
@@ -406,6 +424,7 @@ impl Pair {
             word,
             variant,
             board,
+            depth,
         )?;
         storage.write_init(kernel::try_init!(Self {
             pool_pin,
@@ -416,7 +435,7 @@ impl Pair {
             free_list,
             pending_aliases: Some(aliases),
             prepared: None,
-            active: Tracker::new(),
+            active,
             slot,
             owner: Some(owner),
             ordinal: 0,
@@ -439,8 +458,9 @@ impl Pair {
             terminal: None,
             previous: None,
             displaced: None,
-            replay: Tracker::new(),
+            replay,
             executed_generation: None,
+            heavy_run: 0,
             replay_since: None,
             context_update: true,
             executed: 0,
@@ -586,10 +606,7 @@ impl Pair {
             m5_render_submission::layout(&packet.command, self.clusters, self.variant.programs,
                 self.board)?;
         let deflake_layout = self.deflake;
-        let owners = self.memory.owners();
-        self.memory
-            .target
-            .ensure_capacity(alloc.dev, packet.context.vm(), &layout, &owners)?;
+        self.memory.ensure_target(alloc, packet.context.vm(), &layout)?;
         let target = self.memory.target.prepare(ordinal, &layout)?;
         let scene = self.memory.manager.prepare_scene(ordinal)?;
         self.memory
@@ -708,12 +725,14 @@ impl Pair {
 /// 1 the tiling encoder, 2 a full channel or compute completion, 3 the
 /// fragment encoder; the last class is the implicit parent's.
 struct RenderBarriers {
-    tiling: [KickDependency; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    tiling: [KickDependency;
+        7 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
     tiling_count: usize,
     fragment: [KickDependency;
         3 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
     fragment_count: usize,
-    tiling_types: [u8; 5 + crate::g17::pairs::COMPUTE_CHANNELS_MAX],
+    tiling_types: [u8;
+        8 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
     fragment_types: [u8;
         4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
 }
@@ -779,17 +798,27 @@ impl CrossPairOrder {
 fn render_barriers(
     fragment_stage: bool,
     stage_prefixes: bool,
+    ordered_partial: bool,
+    render_pairs: u8,
     dependencies: &RenderDependencies,
     own_tiling: KickDependency,
     compute_class: u8,
 ) -> RenderBarriers {
     let fragment_stage = fragment_stage || stage_prefixes;
-    let mut tiling_barriers = [KickDependency::ZERO; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX];
+    // Ordered partial rendering covers the renders the fragment barriers name, behind which the
+    // tiling kick waits too. Only a queue of several pairs can reach such a render on another
+    // pair through a compute wait, and only while one of its other pairs holds a render that has
+    // not retired; with one pair per queue, or with the other pairs idle, the tiling kick keeps
+    // overlapping compute waits and other queues' attachments.
+    let ordered_indirect = ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;
+    let mut tiling_barriers = [KickDependency::ZERO;
+        7 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     let mut tiling_count = 0;
     let mut fragment_barriers = [own_tiling;
         3 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     let mut fragment_count = 1;
-    let mut tiling_types = [1; 5 + crate::g17::pairs::COMPUTE_CHANNELS_MAX];
+    let mut tiling_types =
+        [1; 8 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     let mut fragment_types =
         [3; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     fragment_types[0] = 1;
@@ -802,6 +831,18 @@ fn render_barriers(
         if fragment_stage {
             fragment_barriers[fragment_count] = *dependency;
             fragment_count += 1;
+            // The fragment kick's own wait does not keep this render's fragment work behind
+            // the dependency's. On another physical pair `fragment_busy` does not drain the
+            // dependency before a tiler-heap overflow partial render. On this pair the fragment
+            // ring is pipelined: a fragment kick starts while its ring predecessor's last tiles
+            // still run (up to 96 us before the predecessor's end stamp on the J716c), so a
+            // render that loads the tiles its predecessor stores read some of them too early.
+            // Order the tiling kick behind the dependency's fragment completion wherever it runs.
+            if ordered_partial {
+                tiling_barriers[tiling_count] = *dependency;
+                tiling_types[tiling_count] = 2;
+                tiling_count += 1;
+            }
         } else {
             tiling_barriers[tiling_count] = *dependency;
             // A full channel barrier uses the tiling encoder's class 2.
@@ -830,8 +871,29 @@ fn render_barriers(
         fragment_barriers[fragment_count] = *compute;
         fragment_types[fragment_count] = compute_class;
         fragment_count += 1;
+        // A fragment-only compute wait may transitively order an earlier render on another
+        // pair (or write attachments read by a partial render), so promote it to tiling when
+        // ordered partial rendering is advertised and another pair of the queue is busy.
+        if ordered_indirect {
+            tiling_barriers[tiling_count] = *compute;
+            tiling_types[tiling_count] = compute_class;
+            tiling_count += 1;
+        }
     }
-    if stage_prefixes {
+    // Only tile stores overlap: the tiling kick stays concurrent unless ordered partial
+    // rendering is advertised and another pair of the queue is busy, where a tiler-heap overflow
+    // partial render can touch the overlapping attachment before that pair's fragment pass
+    // completes.
+    for hazard in &dependencies.hazards[..dependencies.hazard_count] {
+        fragment_barriers[fragment_count] = *hazard;
+        fragment_count += 1;
+        if ordered_indirect {
+            tiling_barriers[tiling_count] = *hazard;
+            tiling_types[tiling_count] = 2;
+            tiling_count += 1;
+        }
+    }
+    if stage_prefixes || ordered_partial {
         // Only identical words of the same class are interchangeable.
         let mut kept = 0;
         for read in 0..tiling_count {
@@ -847,11 +909,6 @@ fn render_barriers(
         }
         tiling_count = kept;
         tiling_types[kept] = 1;
-    }
-    // Only tile stores overlap: the tiling kick stays concurrent.
-    for hazard in &dependencies.hazards[..dependencies.hazard_count] {
-        fragment_barriers[fragment_count] = *hazard;
-        fragment_count += 1;
     }
     RenderBarriers {
         tiling: tiling_barriers,
@@ -1085,9 +1142,15 @@ impl Pair {
         };
         let task = resources.as_ref().is_some_and(|programs| programs.uses_task());
         let own_tiling = KickDependency::new(qids[0], kicks[0]).ok_or(EINVAL)?;
-        let mut barriers =
-            render_barriers(pass.fragment_barriers, pass.stage_prefixes, dependencies, own_tiling,
-                self.board.map_or(2, crate::g17::fw::m5::compute::explicit_dependency));
+        let mut barriers = render_barriers(
+            pass.fragment_barriers,
+            pass.stage_prefixes,
+            self.variant.fragment_busy,
+            crate::g17::pairs::per_owner(),
+            dependencies,
+            own_tiling,
+            self.board.map_or(2, crate::g17::fw::m5::compute::explicit_dependency),
+        );
         // On the J813 a tiling kick also waits for the last fragment kick published, on any
         // pair, as macOS 27.0 orders them there: its TA kick for render n names render n - 1's
         // 3D kick (every such dependency in its captured queues). Without it a TA ran beside
@@ -1118,10 +1181,13 @@ impl Pair {
         } else {
             None
         };
-        let mut fragment_types = [0u8; 5 + crate::g17::hazard::PUBLICATION_BARRIERS];
+        let mut fragment_types = [0u8;
+            5 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
         fragment_types[..barriers.fragment_count + 1]
             .copy_from_slice(&barriers.fragment_types[..barriers.fragment_count + 1]);
-        fragment_types[barriers.fragment_count + 1] = 1;
+        if ancestor.is_some() {
+            fragment_types[barriers.fragment_count + 1] = 1;
+        }
         let fragment_typed = barriers.fragment_count + 1 + usize::from(ancestor.is_some());
         if m5 && j813 {
             // The J813 forms' firmware cross waits (Board::firmware_cross_waits): every TA and 3D
@@ -2408,6 +2474,16 @@ impl Pair {
             front.flist_completed = true;
         }
         crate::g17::recovery::note_retired(front.published);
+        let was_sustained = crate::g17::pairs::sustained(self.heavy_run);
+        self.heavy_run = crate::g17::pairs::render_heavy_run(
+            self.heavy_run,
+            timestamps[0],
+            timestamps[3],
+        );
+        let now_sustained = crate::g17::pairs::sustained(self.heavy_run);
+        if now_sustained != was_sustained {
+            host.note_render_sustained(self.slot, now_sustained);
+        }
         crate::g17::trace::complete(
             crate::g17::trace::RENDER,
             qids[1],
@@ -2415,6 +2491,7 @@ impl Pair {
             &front.packet,
             [timestamps[0], timestamps[3]],
         );
+        host.with_render_lock(|| front.packet.completion.note_render_executed());
         defer(Deferred::Retired(
             front.packet.completion.clone(),
             front.packet.check_firmware_producers().map(|()| timestamps),
@@ -2453,6 +2530,11 @@ impl Pair {
         self.replay.front().is_some_and(|parked| {
             crate::g17::job::Order::contains(through, parked.packet.order.sequence)
         })
+    }
+
+    /// Owner and oldest parked sequence when this pair holds replay work.
+    pub(crate) fn replay_frontier(&self) -> Option<(u64, u64)> {
+        Some((self.owner?, self.replay.front()?.packet.order.sequence))
     }
 
     /// Every retained group was retired and unlinked by firmware without
@@ -2622,7 +2704,7 @@ impl Pair {
             let parked = ParkedReplay::new(packet.clone());
             self.memory.retire(ordinal)?;
             self.active.pop().ok_or(EIO)?;
-            packet.reset_publication_for_replay();
+            host.with_render_lock(|| packet.reset_publication_for_replay());
             self.published_completions = None;
             self.replay.push(parked).map_err(|_| EIO)?;
         }
@@ -2766,6 +2848,9 @@ impl Pair {
             }
         }
         while let Some(parked) = self.replay.pop() {
+            if error == ENODATA && !parked.packet.completion.guilty() {
+                parked.packet.completion.classify(recovery::Class::Spared);
+            }
             defer(Deferred::Retired(parked.packet.completion.clone(), Err(error)))?;
         }
         Ok(())
@@ -3511,6 +3596,7 @@ impl Pair {
     /// Logical close leaves the physical channel identity and backing retained.
     pub(crate) fn release_owner(&mut self) {
         self.owner = None;
+        self.heavy_run = 0;
     }
     #[inline(never)]
     #[expect(
@@ -3589,6 +3675,7 @@ impl Pair {
                 first.completion.work_state()?.word(),
                 self.variant,
                 self.board,
+                self.memory.depth(),
             )?;
             (Some(memory), Some(persistent), Some(aliases))
         };
@@ -3694,7 +3781,11 @@ impl Pair {
         self.memory.context = binding.context.clone();
         // The pair is reused in place: the collateral mark of a previous owner, which may have
         // closed without retiring anything, must not make the next owner's first blame its second.
-        self.collateral_at = rebound_collateral(self.collateral_at, self.owner == Some(binding.owner));
+        let same_owner = self.owner == Some(binding.owner);
+        self.collateral_at = rebound_collateral(self.collateral_at, same_owner);
+        if !same_owner {
+            self.heavy_run = 0;
+        }
         self.owner = Some(binding.owner);
         self.initial_packet = binding.initial_packet;
         if foreign {
@@ -3821,6 +3912,192 @@ mod cross_pair_order_tests {
         // so same-context TA/3D can pipeline while preserving cross-context isolation.
         assert!(CrossPairOrder::All.dependency(word(9), [4, 5]).map(|d| d.word()) == Some(word(9)));
         assert!(CrossPairOrder::All.dependency(word(5), [4, 5]).is_none());
+    }
+}
+
+#[kunit_tests(asahi_g17_render_ordered_partial)]
+mod ordered_partial_tests {
+    use super::{render_barriers, RenderDependencies};
+    use crate::g17::fw::kick::{KickDependency, KickTimestamp};
+
+    fn dep(qid: u8) -> KickDependency {
+        KickDependency::new(qid, KickTimestamp::FIRST).unwrap()
+    }
+
+    #[test]
+    fn tiling_waits_for_fragment_deps_on_either_pair() {
+        let own_tiling = dep(4);
+        let same_pair_frag = dep(5);
+        let other_pair_frag = dep(7);
+
+        let mut deps = RenderDependencies::EMPTY;
+        deps.render[0] = same_pair_frag;
+        deps.render_count = 1;
+        // The pair's own fragment ring is pipelined: the tiling kick waits for a dependency
+        // on it too, on a queue of one pair as of two.
+        for pairs in [1, 2] {
+            let b = render_barriers(false, true, true, pairs, &deps, own_tiling, 2);
+            assert_eq!(b.tiling_count, 1);
+            assert_eq!(b.tiling[0].word(), same_pair_frag.word());
+            assert_eq!(b.tiling_types[0], 2);
+            assert_eq!(b.tiling_types[1], 1);
+            assert_eq!(b.fragment_count, 2);
+            assert_eq!(b.fragment[1].word(), same_pair_frag.word());
+        }
+
+        deps.render[1] = other_pair_frag;
+        deps.render_count = 2;
+        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 2);
+        assert_eq!(b.tiling_count, 2);
+        assert_eq!(b.tiling[0].word(), same_pair_frag.word());
+        assert_eq!(b.tiling[1].word(), other_pair_frag.word());
+        assert_eq!(b.tiling_types[..3], [2, 2, 1]);
+        assert_eq!(b.fragment_count, 3);
+
+        // When render_tiling already carries the cross-pair fragment dependency, dedup keeps one.
+        deps.render_tiling[0] = other_pair_frag;
+        deps.render_tiling_count = 1;
+        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 2);
+        assert_eq!(b.tiling_count, 2);
+        assert_eq!(b.tiling[0].word(), other_pair_frag.word());
+        assert_eq!(b.tiling[1].word(), same_pair_frag.word());
+        assert_eq!(b.tiling_types[..3], [2, 2, 1]);
+
+        // Without ordered_partial (no fragment_busy), fragment-only deps stay off TA.
+        deps.render_tiling_count = 0;
+        let b = render_barriers(false, true, false, 2, &deps, own_tiling, 2);
+        assert_eq!(b.tiling_count, 0);
+
+        // Hazards and fragment_compute waits also promote to tiling under ordered_partial,
+        // deduplicating against existing tiling barriers and staying off tiling without it.
+        let haz = dep(9);
+        let fcomp = dep(12);
+        deps.hazards[0] = haz;
+        deps.hazards[1] = other_pair_frag;
+        deps.hazard_count = 2;
+        deps.fragment_compute[0] = fcomp;
+        deps.fragment_compute_count = 1;
+        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(b.tiling_count, 4);
+        assert_eq!(b.tiling[0].word(), same_pair_frag.word());
+        assert_eq!(b.tiling[1].word(), other_pair_frag.word());
+        assert_eq!(b.tiling[2].word(), fcomp.word());
+        assert_eq!(b.tiling[3].word(), haz.word());
+        assert_eq!(b.tiling_types[..5], [2, 2, 3, 2, 1]);
+
+        let b_off = render_barriers(false, true, false, 2, &deps, own_tiling, 3);
+        assert_eq!(b_off.tiling_count, 0);
+    }
+
+    #[test]
+    fn a_one_pair_queue_tiles_beside_its_compute_waits_and_hazards() {
+        let own_tiling = dep(4);
+        let mut deps = RenderDependencies::EMPTY;
+        deps.render[0] = dep(5);
+        deps.render_count = 1;
+        deps.fragment_compute[0] = dep(12);
+        deps.fragment_compute_count = 1;
+        deps.hazards[0] = dep(9);
+        deps.hazard_count = 1;
+        // It tiles behind the render it names alone.
+        let one = render_barriers(false, true, true, 1, &deps, own_tiling, 3);
+        assert_eq!(one.tiling_count, 1);
+        assert_eq!(one.tiling[0].word(), dep(5).word());
+        assert_eq!(one.tiling_types[..2], [2, 1]);
+        // The fragment kick keeps every wait, and a queue of two pairs tiles behind all three.
+        assert_eq!(one.fragment_count, 4);
+        let two = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(two.tiling_count, 3);
+        assert_eq!(two.fragment_count, 4);
+        // A named render on another pair is ordered whatever the count.
+        deps.render[0] = dep(7);
+        let one = render_barriers(false, true, true, 1, &deps, own_tiling, 3);
+        assert_eq!(one.tiling_count, 1);
+        assert_eq!(one.tiling[0].word(), dep(7).word());
+        assert_eq!(one.tiling_types[0], 2);
+    }
+
+    #[test]
+    fn a_two_pair_queue_with_idle_siblings_tiles_beside_its_compute_waits_and_hazards() {
+        let own_tiling = dep(4);
+        let mut deps = RenderDependencies::EMPTY;
+        deps.render[0] = dep(5);
+        deps.render_count = 1;
+        deps.fragment_compute[0] = dep(12);
+        deps.fragment_compute_count = 1;
+        deps.hazards[0] = dep(9);
+        deps.hazard_count = 1;
+        deps.sibling_in_flight = false;
+        // It tiles behind the render it names alone.
+        let idle = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(idle.tiling_count, 1);
+        assert_eq!(idle.tiling[0].word(), dep(5).word());
+        assert_eq!(idle.tiling_types[..2], [2, 1]);
+        assert_eq!(idle.fragment_count, 4);
+        // A render in flight on another pair of the queue holds tiling behind the other two too.
+        deps.sibling_in_flight = true;
+        let busy = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(busy.tiling_count, 3);
+        assert_eq!(busy.tiling[0].word(), dep(5).word());
+        assert_eq!(busy.tiling[1].word(), dep(12).word());
+        assert_eq!(busy.tiling[2].word(), dep(9).word());
+        // A named render on another pair is ordered either way.
+        deps.sibling_in_flight = false;
+        deps.render[0] = dep(7);
+        let named = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        assert_eq!(named.tiling_count, 1);
+        assert_eq!(named.tiling[0].word(), dep(7).word());
+        assert_eq!(named.tiling_types[0], 2);
+    }
+
+    #[test]
+    fn max_sized_barriers_fit_kick_entry_with_and_without_ancestor() {
+        let own_tiling = dep(4);
+        let mut deps = RenderDependencies::EMPTY;
+        let mut qid = 10u8;
+        let mut next = || {
+            let d = dep(qid);
+            qid += 1;
+            d
+        };
+        for i in 0..deps.render.len() {
+            deps.render[i] = next();
+        }
+        deps.render_count = deps.render.len();
+        for i in 0..deps.render_tiling.len() {
+            deps.render_tiling[i] = next();
+        }
+        deps.render_tiling_count = deps.render_tiling.len();
+        for i in 0..deps.tiling.len() {
+            deps.tiling[i] = next();
+        }
+        deps.tiling_count = deps.tiling.len();
+        for i in 0..deps.compute.len() {
+            deps.compute[i] = next();
+        }
+        deps.compute_count = deps.compute.len();
+        for i in 0..deps.fragment_compute.len() {
+            deps.fragment_compute[i] = next();
+        }
+        deps.fragment_compute_count = deps.fragment_compute.len();
+        for i in 0..deps.hazards.len() {
+            deps.hazards[i] = next();
+        }
+        deps.hazard_count = deps.hazards.len();
+
+        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        // Reserve one slot for CrossPairOrder and one for the implicit self-parent.
+        assert!(b.tiling_count < b.tiling.len());
+        assert!(b.tiling_count + 2 <= 32);
+        // Verify fragment_types assembly fits both without and with a G17D ancestor.
+        let mut fragment_types = [0u8;
+            5 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
+        fragment_types[..b.fragment_count + 1]
+            .copy_from_slice(&b.fragment_types[..b.fragment_count + 1]);
+        assert!(b.fragment_count + 1 <= 32);
+        fragment_types[b.fragment_count + 1] = 1;
+        assert_eq!(fragment_types[b.fragment_count + 1], 1);
+        assert!(b.fragment_count + 2 <= 32);
     }
 }
 
