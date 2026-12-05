@@ -131,6 +131,12 @@ static void apple_sleep_test_words(struct kunit *test)
 					 &soc->ps_aon_macos_no_auto);
 		apple_sleep_test_list_in(test, c, "ps_aon_wake_order", aon,
 					 &soc->ps_aon_wake_order);
+		apple_sleep_test_list_in(test, c, "s2idle_ps_off", all,
+					 &soc->s2idle_ps_off);
+		apple_sleep_test_list_in(test, c, "s2idle_aon_off", aon,
+					 &soc->s2idle_aon_off);
+		apple_sleep_test_list_in(test, c, "s2idle_aon_auto", aon,
+					 &soc->s2idle_aon_auto);
 		for (i = 0; i < soc->nstray; i++)
 			apple_sleep_test_in(test, c, soc->stray[i].name, all, soc->stray[i].offset);
 		for (i = 0; i < soc->ngate_off; i++)
@@ -864,6 +870,56 @@ static void apple_sleep_test_coproc_lowers(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_lowers(0));
 }
 
+/* s2idle lists fit the driver's books, have no duplicates, and exclude wake/core domains. */
+static void apple_sleep_test_s2idle_safety(struct kunit *test)
+{
+	static const u32 core_ps[] = {
+		0x110, 0x120, 0x138, 0x538, 0x540, 0x548, 0xc00,
+	};
+	static const u32 wake_aon[] = {
+		0x90, 0xb0, 0xc0,
+	};
+	const struct of_device_id *id;
+
+	for (id = apple_sleep_of_match; id->compatible[0]; id++) {
+		const struct apple_sleep_soc *soc = id->data;
+		int i, j;
+
+		KUNIT_EXPECT_LE(test, soc->s2idle_ps_off.count, SLEEP_S2IDLE_PS_MAX);
+		KUNIT_EXPECT_LE(test, soc->s2idle_aon_off.count, SLEEP_S2IDLE_AON_MAX);
+		KUNIT_EXPECT_LE(test, soc->s2idle_aon_auto.count, SLEEP_S2IDLE_AON_MAX);
+
+		for (i = 0; i < soc->s2idle_ps_off.count; i++) {
+			u32 off = soc->s2idle_ps_off.offset[i];
+
+			for (j = 0; j < i; j++)
+				KUNIT_EXPECT_NE(test, soc->s2idle_ps_off.offset[j], off);
+			for (j = 0; j < ARRAY_SIZE(core_ps); j++)
+				KUNIT_EXPECT_NE_MSG(test, off, core_ps[j],
+						    "%s: core word %#x in s2idle_ps_off",
+						    id->compatible, off);
+		}
+		for (i = 0; i < soc->s2idle_aon_off.count; i++) {
+			u32 off = soc->s2idle_aon_off.offset[i];
+
+			for (j = 0; j < i; j++)
+				KUNIT_EXPECT_NE(test, soc->s2idle_aon_off.offset[j], off);
+			for (j = 0; j < ARRAY_SIZE(wake_aon); j++)
+				KUNIT_EXPECT_NE_MSG(test, off, wake_aon[j],
+						    "%s: wake word %#x in s2idle_aon_off",
+						    id->compatible, off);
+			KUNIT_EXPECT_LT(test, sleep_ps_find(soc->s2idle_aon_auto.offset,
+							    soc->s2idle_aon_auto.count, off), 0);
+		}
+		for (i = 0; i < soc->s2idle_aon_auto.count; i++) {
+			u32 off = soc->s2idle_aon_auto.offset[i];
+
+			for (j = 0; j < i; j++)
+				KUNIT_EXPECT_NE(test, soc->s2idle_aon_auto.offset[j], off);
+		}
+	}
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -884,6 +940,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
+	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	{}
 };
 
