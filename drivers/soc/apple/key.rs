@@ -821,12 +821,6 @@ fn user_handle_flags_valid(flags: u8) -> bool {
     .any(|p| user_handle_flags(*p) == flags)
 }
 
-/// Writes a version-2 handle for a record under `uid`'s bag.
-pub(crate) fn encode_user_handle(blob: &[u8], uid: u32, plain: bool, out: &mut [u8; HANDLE_MAX]) -> Result<usize> {
-    let policy = if plain { UserPolicy::Plain } else { UserPolicy::Presence };
-    encode_user_handle_for(blob, uid, policy, out)
-}
-
 /// Writes a version-2 handle for a record made with `policy` under `uid`'s bag.
 pub(crate) fn encode_user_handle_for(
     blob: &[u8],
@@ -1505,7 +1499,7 @@ mod tests {
     fn user_handle_round_trips_and_keeps_the_uid() {
         let b = blob();
         let mut h = [0u8; HANDLE_MAX];
-        let n = encode_user_handle(&b, 60124, false, &mut h).unwrap();
+        let n = encode_user_handle_for(&b, 60124, UserPolicy::Presence, &mut h).unwrap();
         assert_eq!(n, HANDLE_HEADER_USER + b.len());
         let d = decode_any_handle(&h, n as u32).unwrap();
         assert_eq!(d.blob, &b[..]);
@@ -1518,7 +1512,7 @@ mod tests {
         assert!(decode_any_handle(&bad, n as u32).is_err());
         assert!(decode_any_handle(&h, n as u32 - 1).is_err());
         let mut p = [0u8; HANDLE_MAX];
-        let np = encode_user_handle(&b, 60124, true, &mut p).unwrap();
+        let np = encode_user_handle_for(&b, 60124, UserPolicy::Plain, &mut p).unwrap();
         assert_eq!(decode_any_handle(&p, np as u32).unwrap().flags, HANDLE_USER_BAG | HANDLE_USER_PLAIN);
         let mut v1 = [0u8; HANDLE_MAX];
         let n1 = encode_handle(&b, HANDLE_BIOMETRY, &mut v1).unwrap();
