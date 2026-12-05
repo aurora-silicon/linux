@@ -37,6 +37,12 @@ struct dcp_m4_profile {
 	 * page, besides the 4 every qualified panel firmware asks for.
 	 */
 	bool alloc_page_align;
+	/*
+	 * Mini-LED BLM/PCC2D stability threshold (firmware RuntimeProperty 128,
+	 * PCCStabilityThreshold): standing-frame swaps required after a static
+	 * transition before entering the idle cache. Zero on non-mini-LED panels.
+	 */
+	u8 pcc_stability_threshold;
 };
 
 static const u32 dcp_m4_timing_j713[2][8] = {
@@ -102,6 +108,7 @@ static const struct dcp_m4_profile dcp_m4_profile_j604 = {
 	.width_mm = 0, .height_mm = 0,
 	.timing = dcp_m4_timing_j604, .timing_elements = 6,
 	.alloc_page_align = true,
+	.pcc_stability_threshold = 9,
 };
 
 static const struct dcp_m4_profile *const dcp_m4_profiles[] = {
