@@ -135,6 +135,8 @@ ASAHI_TESTS = {
     't8122-apcie-wake-tests.py': [([], PASS)],
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
+    'm3-batch-select-tests.py': [(out(), PASS),
+                                  (out() + ['--mutation', 'unbudgeted'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
     'j613-mtp-s2idle-tests.py': [([], PASS)],
     'legacy-wq-prepub-abort-tests.py': [([], PASS)]
