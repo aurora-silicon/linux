@@ -44,19 +44,20 @@ const FRAGMENT_JOB_PARAMETERS2: usize = 0x3c8;
 pub(crate) const INITBUF_AT: usize = 0xf00;
 pub(crate) const OWN_BARRIER_AT: usize = 0xf40;
 pub(crate) const OWN_BARRIER_SIZE: usize = 0x40;
+pub(crate) const PREDECESSOR_BARRIER_AT: usize = OWN_BARRIER_AT + OWN_BARRIER_SIZE;
 
-/// G14 stamp dependency queued on FS immediately before RunFragment.
-pub(crate) fn encode_own_barrier(
+/// Stamp dependency placed before RunFragment on the fragment queue.
+pub(crate) fn encode_barrier(
     record: &mut [u8],
-    ta: &QueueInfo,
-    ta_target: u32,
+    producer: &QueueInfo,
+    producer_target: u32,
     fs_target: u32,
 ) {
     put32(record, 0, 4);
-    put64(record, 0x04, ta.fw_stamp);
-    put64(record, 0x0c, ta.fw_stamp);
-    put32(record, 0x14, ta_target);
-    put32(record, 0x20, ta.slot);
+    put64(record, 0x04, producer.fw_stamp);
+    put64(record, 0x0c, producer.fw_stamp);
+    put32(record, 0x14, producer_target);
+    put32(record, 0x20, producer.slot);
     put32(record, 0x24, fs_target);
 }
 
@@ -147,9 +148,10 @@ impl QueueRender {
         })
     }
 
-    /// Called with the render data masters idle, so making a fresh binding cannot free memory
-    /// which a previous flight still owns.
-    pub(crate) fn prepare(&self, r: &UapiRenderCommand, usc: u64) -> Result<Prep> {
+    /// A new parameter buffer binding or producer update waits for existing scenes to retire.
+    pub(crate) fn prepare(&self, r: &UapiRenderCommand, usc: u64, buffer_busy: bool)
+        -> Result<Option<Prep>>
+    {
         let clusters =
             <crate::gpu::GpuManagerG14V13_5 as crate::gpu::GpuManager>::get_dyncfg(&self.graph)
                 .id
@@ -157,6 +159,12 @@ impl QueueRender {
         let cfg = <crate::gpu::GpuManagerG14V13_5 as crate::gpu::GpuManager>::get_cfg(&self.graph);
         let render = &crate::g14_v27_2::family_layout(cfg)?.render;
         let tile = crate::queue::QueueInnerG14V13_5::get_tiling_params(&to_cmdbuf(r), clusters)?;
+        if buffer_busy && !self.binding.lock().as_ref().is_some_and(|binding| {
+            binding.initialized && binding.blocks == self.buffer.block_count()
+                && binding.blocks as usize >= tile.min_tvb_blocks
+        }) {
+            return Ok(None);
+        }
         self.buffer.ensure_parameter_blocks(tile.min_tvb_blocks)?;
         let mut alloc =
             <crate::gpu::GpuManagerG14V13_5 as crate::gpu::GpuManager>::alloc(&self.graph);
@@ -229,7 +237,7 @@ impl QueueRender {
             *dyncfg.id.core_masks_packed.first().unwrap_or(&0),
             *dyncfg.id.core_masks_packed.get(1).unwrap_or(&0),
         ];
-        Ok(Prep {
+        Ok(Some(Prep {
             scene,
             aux_fb,
             tile,
@@ -242,7 +250,7 @@ impl QueueRender {
             tiling_control: cfg.render.tiling_control | TILECTL_DISABLE_CLUSTERING,
             core_masks,
             buffer_op,
-        })
+        }))
     }
 
     pub(crate) fn published(&self) {

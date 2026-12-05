@@ -60,7 +60,7 @@ def build_harness(mutation=None):
     v27_2_src = (ASAHI / 'gpu/v27_2.rs').read_text()
 
     # Structural assertions on production sources.
-    assert 'pub(crate) fn check_render(&self) -> Result' in v27_2_src
+    assert 'pub(crate) fn check_render(' in v27_2_src
     assert 'pub(crate) fn check_compute(&self) -> Result' in v27_2_src
     assert 'Err(EBUSY) if state.running()' not in g14_src, (
         'dead Err(EBUSY) if state.running() branch remains in g14_v27_2.rs'
@@ -73,6 +73,7 @@ def build_harness(mutation=None):
         extract_line(g14_src, 'const RETIRE_WAIT_US:'),
         extract_line(g14_src, 'const RESOURCE_RETRY_MS:'),
         extract_line(g14_src, 'const EVENT_HISTORY:'),
+        extract_line(g14_src, 'const RENDER_DATA_MASTERS:'),
     ])
     vm_failed_fn = extract_item(g14_src, 'fn vm_failed(packet: &Packet) -> bool {')
     fw_wait = '\n'.join([
@@ -103,6 +104,7 @@ def build_harness(mutation=None):
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
+        'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
         'service_locked': extract_item(rt_impl, '    fn service_locked(&self, state: &mut State) {'),
@@ -112,7 +114,7 @@ def build_harness(mutation=None):
     }
 
     # Verify publish_render checks ring room before calling queue.prepare().
-    check_pos = rt_methods['publish_render'].index('check_render()')
+    check_pos = rt_methods['publish_render'].index('check_render(')
     prep_pos = rt_methods['publish_render'].index('queue.prepare(')
     assert check_pos < prep_pos, 'publish_render must call check_render before queue.prepare'
 
@@ -159,7 +161,7 @@ def build_harness(mutation=None):
             'state.waiting_ring = None;', ''
         )
     elif mutation == 'no-precheck-render-ring':
-        old = '        state.root.check_render()?;\n'
+        old = '        state.root.check_render(predecessor.is_some())?;\n'
         assert old in rt_methods['publish_render']
         rt_methods['publish_render'] = rt_methods['publish_render'].replace(old, '', 1)
     elif mutation is not None:
@@ -329,6 +331,10 @@ impl<T> KVec<T> {{
     pub fn len(&self) -> usize {{ self.0.len() }}
     pub fn is_empty(&self) -> bool {{ self.0.is_empty() }}
     pub fn first(&self) -> Option<&T> {{ self.0.first() }}
+    pub fn last(&self) -> Option<&T> {{ self.0.last() }}
+    pub fn push_within_capacity(&mut self, value: T) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        self.insert_within_capacity(self.len(), value)
+    }}
     pub fn first_mut(&mut self) -> Option<&mut T> {{ self.0.first_mut() }}
     pub fn iter(&self) -> core::slice::Iter<'_, T> {{ self.0.iter() }}
     pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {{ self.0.iter_mut() }}
@@ -562,7 +568,7 @@ mod gpu {{
             }}
             Ok(())
         }}
-        pub fn check_render(&self) -> Result {{
+        pub fn check_render(&self, _predecessor: bool) -> Result {{
             if let Some(err) = self.check_render_err {{
                 return Err(err);
             }}
@@ -588,11 +594,12 @@ mod gpu {{
             self.render_announced[dm].load(Ordering::Acquire)
         }}
         pub fn render_kick(dm: usize) -> u64 {{ 10 + dm as u64 }}
-        pub fn stage_render(&self, dm: usize, _work: &[u64]) -> Result<Submission> {{
+        pub fn stage_render(&self, dm: usize, work: &[u64]) -> Result<Submission> {{
             if let Some(err) = self.stage_render_err[dm] {{
                 return Err(err);
             }}
-            let tgt = self.render_targets[dm].fetch_add(1, Ordering::SeqCst) + 1;
+            let count = work.len() as u32;
+            let tgt = self.render_targets[dm].fetch_add(count, Ordering::SeqCst) + count;
             Ok(Submission {{
                 published: self.render_published.clone(),
                 announced: Some(self.render_announced[dm].clone()),
@@ -623,6 +630,7 @@ mod render {{
     pub const INITBUF_AT: usize = 0xf00;
     pub const OWN_BARRIER_AT: usize = 0xf40;
     pub const OWN_BARRIER_SIZE: usize = 0x40;
+    pub const PREDECESSOR_BARRIER_AT: usize = OWN_BARRIER_AT + OWN_BARRIER_SIZE;
 
     pub struct Common;
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -658,14 +666,14 @@ mod render {{
                 fail_prepare: StdMutex::new(None),
             }})
         }}
-        pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64) -> Result<Prep> {{
+        pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64, buffer_busy: bool) -> Result<Option<Prep>> {{
             self.prepare_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(err) = *self.fail_prepare.lock().unwrap() {{
                 return Err(err);
             }}
             assert_eq!(
                 self.active_scenes.fetch_add(1, Ordering::SeqCst),
-                0,
+                usize::from(buffer_busy),
                 "previous Prep/Scene must have dropped before retry prepare()"
             );
             let op = if !self.binding_initialized.load(Ordering::SeqCst) {{
@@ -674,7 +682,7 @@ mod render {{
                 None
             }};
             *self.last_buffer_op.lock().unwrap() = Some(op);
-            Ok(Prep {{ buffer_op: op, active_scenes: self.active_scenes.clone() }})
+            Ok(Some(Prep {{ buffer_op: op, active_scenes: self.active_scenes.clone() }}))
         }}
         pub fn published(&self) {{
             self.published_calls.fetch_add(1, Ordering::SeqCst);
@@ -693,7 +701,7 @@ mod render {{
         _state: u64, _command: &crate::m3::agx_uapi::UapiRenderCommand, _scene: &Prep,
         _ts: [u64; 2], _att: &(),
     ) -> Result {{ Ok(()) }}
-    pub fn encode_own_barrier(_rec: &mut [u8], _tiler: &gpu::QueueInfo, _ta_s: u32, _fs_s: u32) {{}}
+    pub fn encode_barrier(_rec: &mut [u8], _tiler: &gpu::QueueInfo, _ta_s: u32, _fs_s: u32) {{}}
 }}
 
 mod m3 {{
@@ -712,11 +720,15 @@ mod m3 {{
     }}
     pub mod agx_uapi {{
         #[derive(Copy, Clone, Default)]
-        pub struct UapiRenderCommand;
+        pub struct UapiRenderCommand {{ pub flags: u32 }}
     }}
 }}
 
 use gpu::{{CommandPool, ComputeJob, GpuManagerG14V13_5, QueueInfo, RootV27_2, FRAGMENT, POOL_SLOTS, TILER}};
+
+mod uapi {{
+    pub const drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS: u32 = 1 << 20;
+}}
 
 #[derive(Copy, Clone)]
 enum Command {{
@@ -1011,6 +1023,7 @@ struct Inflight {{
 
 struct RenderFlight {{
     packet: Arc<Packet>,
+    publication_error: Option<Error>,
     last: bool,
     bind: mmu::VmBind,
     scene: render::Prep,
@@ -1048,7 +1061,7 @@ struct State {{
     retired_raw: u32,
     capacity: u32,
     inflight: KVec<Inflight>,
-    rendering: Option<RenderFlight>,
+    rendering: KVec<RenderFlight>,
     pending: KVec<(Arc<Packet>, usize)>,
     accepting: bool,
     submitted: u64,
@@ -1123,7 +1136,7 @@ impl Runtime {{
                 retired_raw: 0,
                 capacity: 64,
                 inflight: KVec::new(),
-                rendering: None,
+                rendering: KVec::new(),
                 pending: KVec::new(),
                 accepting: true,
                 submitted: 0,
@@ -1176,7 +1189,7 @@ fn test_render_transient_ebusy_precheck_retries_without_prepare_churn() {{
         assert_eq!(rq.prepare_calls.load(Ordering::SeqCst), 0, "check_render must short-circuit before queue.prepare()");
         assert_eq!(s.pool.encode_calls, 0, "must not encode pool slots while ring is busy");
         assert_eq!(rt.graph.uat.bind_calls.load(Ordering::SeqCst), 0, "must not bind UAT while ring is busy");
-        assert!(s.rendering.is_none());
+        assert!(s.rendering.is_empty());
         assert_eq!(s.pending.len(), 1);
         assert!(s.waiting_ring.is_some());
         assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 1, "transient EBUSY must arm delayed retry");
@@ -1222,7 +1235,7 @@ fn test_render_transient_ebusy_precheck_retries_without_prepare_churn() {{
         let s = g.as_ref().unwrap();
         assert_eq!(rq.prepare_calls.load(Ordering::SeqCst), 1);
         assert_eq!(rq.published_calls.load(Ordering::SeqCst), 1);
-        assert!(s.rendering.is_some());
+        assert!(!s.rendering.is_empty());
         assert!(s.pending.is_empty());
         assert!(s.waiting_ring.is_none());
         s.root.render_done_flags.clone()
@@ -1266,7 +1279,7 @@ fn test_render_transient_ebusy_after_prepare_unwinds_cleanly() {{
         assert_eq!(s.sequence, 0);
         assert_eq!(s.next_slot, 0);
         assert_eq!(s.submitted, 0);
-        assert!(s.rendering.is_none());
+        assert!(s.rendering.is_empty());
         assert_eq!(s.pending.len(), 1);
         assert!(s.waiting_ring.is_some());
         assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 1);
@@ -1284,7 +1297,7 @@ fn test_render_transient_ebusy_after_prepare_unwinds_cleanly() {{
         assert_eq!(rq.active_scenes.load(Ordering::SeqCst), 1);
         assert!(rq.binding_initialized.load(Ordering::SeqCst));
         assert_eq!(*rq.last_buffer_op.lock().unwrap(), Some(Some(render::BufferOp::Rebuild)));
-        assert!(s.rendering.is_some());
+        assert!(!s.rendering.is_empty());
         assert!(s.pending.is_empty());
         assert!(s.waiting_ring.is_none());
         s.root.render_done_flags.clone()
@@ -1447,7 +1460,7 @@ fn test_compute_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy() {{
     let render_done = {{
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
-        assert!(s.rendering.is_some(), "subsequent render packet on same VM must proceed");
+        assert!(!s.rendering.is_empty(), "subsequent render packet on same VM must proceed");
         assert!(s.pending.is_empty());
         assert!(s.waiting_ring.is_none());
         s.root.render_done_flags.clone()
@@ -1740,6 +1753,46 @@ fn test_doorbell_kick_error_during_ebusy_fails_runtime() {{
     assert!(rt.state.lock().as_ref().unwrap().waiting_ring.is_none());
 }}
 
+fn test_render_publishes_early_only_for_same_queue_fragment_waits() {{
+    let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+    for (flags, same_queue, tiler_retired, flights) in [
+        (fragment_barriers, true, true, 2),
+        (0, true, true, 1),
+        (fragment_barriers, false, true, 1),
+        (fragment_barriers, true, false, 1),
+    ] {{
+        reset_clock();
+        let rt = Runtime::new();
+        let vm = mmu::Vm::new(1);
+        let rq = render::QueueRender::new();
+        let first = Packet::render(vm.clone(), rq.clone());
+        let second_queue = if same_queue {{ rq }} else {{ render::QueueRender::new() }};
+        let mut second = Packet::render(vm.clone(), second_queue);
+        Arc::get_mut(&mut second).unwrap().commands[0] = Command::Render {{
+            command: m3::agx_uapi::UapiRenderCommand {{ flags }}, usc: 0x1000,
+        }};
+
+        assert_eq!(rt.submit(first.clone()), Ok(()));
+        {{
+            let guard = rt.state.lock();
+            let state = guard.as_ref().unwrap();
+            state.root.render_done_flags[TILER].store(tiler_retired, Ordering::SeqCst);
+        }}
+        assert_eq!(rt.submit(second.clone()), Ok(()));
+
+        let guard = rt.state.lock();
+        let state = guard.as_ref().unwrap();
+        assert_eq!(state.rendering.len(), flights);
+        assert_eq!(state.pending.len(), 2 - flights);
+        assert_eq!(first.outcome(), None);
+        assert_eq!(second.outcome(), None);
+        if flights == 2 {{
+            assert_eq!(state.rendering[1].stamps[FRAGMENT], state.rendering[0].stamps[FRAGMENT].next());
+            assert_eq!(state.rendering[1].targets[FRAGMENT] - state.rendering[0].targets[FRAGMENT], 3);
+        }}
+    }}
+}}
+
 fn main() {{
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
@@ -1754,7 +1807,8 @@ fn main() {{
     test_sleep_prepare_and_sleep_complete_during_ebusy_wait();
     test_stop_during_ebusy_wait_no_deadlock();
     test_doorbell_kick_error_during_ebusy_fails_runtime();
-    println!("g14-v27-2-pump-ebusy-tests: all 13 cases passed");
+    test_render_publishes_early_only_for_same_queue_fragment_waits();
+    println!("g14-v27-2-pump-ebusy-tests: all 14 cases passed");
 }}
 '''
 
