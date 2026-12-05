@@ -1020,10 +1020,13 @@ gp100_ram_switch_drampll(struct nvkm_device *device, u32 fbpa_mask,
 	/* 3-step DRAMPLL link training: QUSE+RD+WR, RD, then WR+WR_VREF. */
 	nvkm_wr32(device, 0x9a0830, v830_post);
 	nvkm_wr32(device, 0x9a0978, 0x887e1e0f);
-	gp100_ram_train_partitions(device, fbpa_mask,
-				   GP100_FBPA_TRAIN_CMD_QUSE_RW);
+	if (!gp100_ram_train_partitions(device, fbpa_mask,
+					GP100_FBPA_TRAIN_CMD_QUSE_RW))
+		return false;
 	udelay(200);
-	gp100_ram_train_partitions(device, fbpa_mask, GP100_FBPA_TRAIN_CMD_RD);
+	if (!gp100_ram_train_partitions(device, fbpa_mask,
+					GP100_FBPA_TRAIN_CMD_RD))
+		return false;
 	udelay(200);
 	train_ok = gp100_ram_train_partitions(device, fbpa_mask,
 					      GP100_FBPA_TRAIN_CMD_WR);
@@ -1176,6 +1179,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	bool has_drampll;
 	bool pll_ok = false, train_ok = false;
 	bool rb_pll_ok = false, rb_train_ok = false;
+	bool resumed;
 	int i, ret;
 
 	if (device->chipset < 0x132 || device->chipset > 0x138)
@@ -1333,9 +1337,13 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	}
 
 	nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR, GP100_PPWR_FB_PAUSE);
-	gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
-			    GP100_PPWR_FB_PAUSE, 0, 10000);
+	resumed = gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
+				      GP100_PPWR_FB_PAUSE, 0, 10000);
 	nvkm_wr32(device, 0x9a0200, final_200);
+	if (!resumed) {
+		nvkm_error(subdev, "ram: FB_PAUSE release ACK timeout\n");
+		return -ETIMEDOUT;
+	}
 
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
 	if (cfg.use_drampll)
