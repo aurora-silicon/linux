@@ -79,6 +79,27 @@ nvkm_volt_set(struct nvkm_volt *volt, u32 uv)
 }
 
 int
+nvkm_volt_set_uv(struct nvkm_volt *volt, u32 uv, int condition)
+{
+	int prev;
+
+	if (!volt)
+		return -ENODEV;
+	if (!volt->min_uv || !volt->max_uv || volt->min_uv > volt->max_uv)
+		return -EINVAL;
+
+	uv = clamp(uv, volt->min_uv, volt->max_uv);
+
+	prev = nvkm_volt_get(volt);
+	if (!condition || prev < 0 ||
+	    (condition < 0 && (int)uv < prev) ||
+	    (condition > 0 && (int)uv > prev))
+		return nvkm_volt_set(volt, uv);
+
+	return 0;
+}
+
+int
 nvkm_volt_map_min(struct nvkm_volt *volt, u8 id)
 {
 	struct nvkm_bios *bios = volt->subdev.device->bios;
