@@ -2561,11 +2561,17 @@ impl DeferredBatch {
     }
 }
 
+struct OverflowEntry {
+    owner: u64,
+    deferred: super::completion::Deferred,
+}
+
 /// Preallocated per-backend publication batches plus an allocation-free
 /// overflow collector used only when every spare batch is simultaneously lent.
 pub(super) struct SparePool {
     slots: [Option<KBox<DeferredBatch>>; Self::SLOTS],
-    overflow: KVVec<super::completion::Deferred>,
+    next_overflow_owner: u64,
+    overflow: KVVec<OverflowEntry>,
 }
 impl SparePool {
     /// Four preallocated batches cover simultaneous compute/render scheduler
@@ -2580,8 +2586,15 @@ impl SparePool {
                 Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
                 Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
             ],
+            next_overflow_owner: 0,
             overflow: KVVec::with_capacity(2 * DeferredBatch::DEPTH, GFP_KERNEL)?,
         })
+    }
+
+    fn alloc_overflow_owner(&mut self) -> u64 {
+        let next = self.next_overflow_owner.wrapping_add(1);
+        self.next_overflow_owner = if next == 0 { 1 } else { next };
+        self.next_overflow_owner
     }
 
     fn pop(&mut self) -> Option<KBox<DeferredBatch>> {
@@ -2610,23 +2623,23 @@ impl SparePool {
 pub(super) struct PublicationBatch<'a> {
     spare: &'a kernel::sync::Mutex<SparePool>,
     batch: Option<KBox<DeferredBatch>>,
-    overflowed: bool,
+    overflow_owner: u64,
 }
 impl<'a> PublicationBatch<'a> {
     #[inline]
     fn lazy(spare: &'a kernel::sync::Mutex<SparePool>) -> Self {
-        Self { spare, batch: None, overflowed: false }
+        Self { spare, batch: None, overflow_owner: 0 }
     }
 
     #[inline]
     pub(super) fn is_untouched(&self) -> bool {
-        self.batch.is_none() && !self.overflowed
+        self.batch.is_none() && self.overflow_owner == 0
     }
 
     #[cold]
     #[inline(never)]
     fn acquire_cold(&mut self) -> Result<&mut DeferredBatch> {
-        if self.overflowed {
+        if self.overflow_owner != 0 {
             self.drain_overflow_cold();
         }
         let taken = self.spare.lock().pop();
@@ -2644,7 +2657,7 @@ impl<'a> PublicationBatch<'a> {
         if self.batch.is_none() {
             return self.acquire_cold();
         }
-        if self.overflowed {
+        if self.overflow_owner != 0 {
             self.drain_overflow_cold();
         }
         self.batch.as_mut().map(|batch| &mut **batch).ok_or(EINVAL)
@@ -2652,15 +2665,16 @@ impl<'a> PublicationBatch<'a> {
 
     /// Collects a deferred completion without ever allocating under publication
     /// locks: borrows a preallocated spare batch when available, and otherwise
-    /// falls back to the preallocated pool overflow so mid-quarantine pushes
-    /// cannot fail with `ENOMEM` or drop failure settlement.
+    /// falls back to the preallocated pool overflow tagged with this handle's
+    /// owner id so mid-quarantine pushes cannot fail with `ENOMEM`, drop
+    /// failure settlement, or be drained before this publisher drops its locks.
     #[cold]
     #[inline(never)]
     pub(super) fn push(&mut self, value: super::completion::Deferred) -> Result {
         if let Some(batch) = self.batch.as_mut() {
             return batch.push(value);
         }
-        if !self.overflowed {
+        if self.overflow_owner == 0 {
             if let Some(batch) = self.spare.lock().pop() {
                 return self.batch.insert(batch).push(value);
             }
@@ -2668,19 +2682,27 @@ impl<'a> PublicationBatch<'a> {
         DeferredBatch::prepare_push(&value);
         let overflow_res = {
             let mut guard = self.spare.lock();
-            match guard.overflow.push_within_capacity(value) {
+            let owner = if self.overflow_owner != 0 {
+                self.overflow_owner
+            } else {
+                guard.alloc_overflow_owner()
+            };
+            match guard.overflow.push_within_capacity(OverflowEntry {
+                owner,
+                deferred: value,
+            }) {
                 Ok(()) => {
                     if let Some(last) = guard.overflow.last() {
-                        let _ = DeferredBatch::note_queued(last);
+                        let _ = DeferredBatch::note_queued(&last.deferred);
                     }
-                    Ok(())
+                    Ok(owner)
                 }
-                Err(rejected) => Err(rejected),
+                Err(rejected) => Err(rejected.0.deferred),
             }
         };
         match overflow_res {
-            Ok(()) => {
-                self.overflowed = true;
+            Ok(owner) => {
+                self.overflow_owner = owner;
                 Ok(())
             }
             Err(rejected) => {
@@ -2694,13 +2716,21 @@ impl<'a> PublicationBatch<'a> {
     #[inline(never)]
     fn drain_overflow_cold(&mut self) {
         use super::completion::Deferred;
+        let owner = core::mem::take(&mut self.overflow_owner);
+        if owner == 0 {
+            return;
+        }
         loop {
             let next = {
                 let mut guard = self.spare.lock();
-                guard.overflow.remove(0).ok()
+                guard
+                    .overflow
+                    .iter()
+                    .position(|entry| entry.owner == owner)
+                    .and_then(|idx| guard.overflow.remove(idx).ok())
+                    .map(|entry| entry.deferred)
             };
             let Some(value) = next else {
-                self.overflowed = false;
                 return;
             };
             if let Deferred::Retired(completion, Ok(_))
@@ -2717,7 +2747,7 @@ impl<'a> PublicationBatch<'a> {
 
     #[inline]
     pub(super) fn finish_batch(&mut self) {
-        if self.overflowed {
+        if self.overflow_owner != 0 {
             self.drain_overflow_cold();
         }
         if let Some(batch) = self.batch.as_mut() {
@@ -2738,7 +2768,7 @@ impl<'a> PublicationBatch<'a> {
 impl Drop for PublicationBatch<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.overflowed {
+        if self.overflow_owner != 0 {
             self.drain_overflow_cold();
         }
         if let Some(batch) = self.batch.take() {
@@ -5122,20 +5152,33 @@ mod shared_capacity_tests {
         let _ = d.ensure().unwrap();
         assert!(spare.lock().slots.iter().all(Option::is_none));
 
-        // A fifth publisher hitting quarantine under publication locks uses the
-        // preallocated overflow collector: no allocation, no ENOMEM, immediate
-        // VM-status poison, and off-lock fence settlement on finish_batch().
-        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
-        let (completion, fence) = Completion::test_pair(&contexts, &status).unwrap();
+        // A fifth and sixth publisher concurrently hitting quarantine under
+        // publication locks both use the preallocated overflow collector: no
+        // allocation, no ENOMEM, immediate VM-status poison, and each handle
+        // drains only its own entries at its own off-lock finish_batch().
+        let status_e = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (comp_e, fence_e) = Completion::test_pair(&contexts, &status_e).unwrap();
         let mut e = PublicationBatch::lazy(&spare);
-        assert!(e.push(Deferred::FailedOwned(completion, EIO)).is_ok());
+        assert!(e.push(Deferred::FailedOwned(comp_e, EIO)).is_ok());
         assert!(!e.is_untouched());
-        assert_eq!(status.get(), EIO.to_errno());
-        assert_eq!(fence_status(&fence), 0);
+        assert_eq!(status_e.get(), EIO.to_errno());
+        assert_eq!(fence_status(&fence_e), 0);
+
+        let status_f = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (comp_f, fence_f) = Completion::test_pair(&contexts, &status_f).unwrap();
+        let mut f = PublicationBatch::lazy(&spare);
+        assert!(f.push(Deferred::FailedOwned(comp_f, EIO)).is_ok());
+        assert_eq!(spare.lock().overflow.len(), 2);
+
+        // Finishing `f` settles only `f`'s completion and leaves `e`'s entry
+        // untouched until `e` reaches its own off-lock finish boundary.
+        f.finish_batch();
+        assert_eq!(fence_status(&fence_f), EIO.to_errno());
+        assert_eq!(fence_status(&fence_e), 0);
         assert_eq!(spare.lock().overflow.len(), 1);
 
         e.finish_batch();
-        assert_eq!(fence_status(&fence), EIO.to_errno());
+        assert_eq!(fence_status(&fence_e), EIO.to_errno());
         assert!(spare.lock().overflow.is_empty());
 
         // Even if overflow capacity itself is exhausted, VM status is poisoned
@@ -5158,6 +5201,7 @@ mod shared_capacity_tests {
         drop(c);
         drop(d);
         drop(e);
+        drop(f);
         assert!(spare.lock().slots.iter().all(Option::is_some));
     }
 
