@@ -233,7 +233,7 @@ static int atcphy_disable_dp_aux(struct apple_atcphy *a) { (void)a; assert(0); r
 /* No DP tunnel clock, DP alt mode or CIO runs on this port: the stops are no-ops. */
 static int atc_t8122_tunnel_stop(struct apple_atcphy *a) { (void)a; tunnel_stops++; return 0; }
 static void atcphy_dp_stop_t8122(struct apple_atcphy *a) { (void)a; dp_stops++; }
-static void atcphy_dp_aux_on_t8122(struct apple_atcphy *a) { (void)a; assert(0); }
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *a) { (void)a; assert(0); return 0; }
 static void atcphy_t8132_cio_start(struct apple_atcphy *a) { (void)a; assert(0); }
 static const struct atcphy_mode_configuration *
 atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }

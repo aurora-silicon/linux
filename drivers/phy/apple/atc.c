@@ -4189,7 +4189,7 @@ static unsigned int atcphy_dp_lane_flags(const struct apple_atcphy *atcphy,
 	       (link_rate == 8100 ? ATC_T8132_DP_NO_LDOCLK_BYPASS : 0);
 }
 
-static void atcphy_dp_aux_on_t8122(struct apple_atcphy *atcphy)
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *atcphy)
 {
 	void __iomem *core = atcphy->regs.core;
 
@@ -4199,12 +4199,13 @@ static void atcphy_dp_aux_on_t8122(struct apple_atcphy *atcphy)
 		atcphy->dp_t8122.aux = true;
 		dev_dbg(atcphy->dev, "DP AUX on (mode %d, swapped %d)\n", atcphy->mode,
 			atcphy->swap_lanes);
-	} else {
-		atcphy->dp_t8122.aux = false;
-		dev_warn(atcphy->dev, "DP AUX did not power up (ctrl=%08x pwr=%08x)\n",
-			 readl(core + ATC_T8122_AUX_CTRL), readl(core + ATC_T8122_AUX_PWR));
-		atc_t8122_dp_aux_off(core);
+		return 0;
 	}
+	atcphy->dp_t8122.aux = false;
+	dev_warn(atcphy->dev, "DP AUX did not power up (ctrl=%08x pwr=%08x)\n",
+		 readl(core + ATC_T8122_AUX_CTRL), readl(core + ATC_T8122_AUX_PWR));
+	atc_t8122_dp_aux_off(core);
+	return -ETIMEDOUT;
 }
 
 static int atcphy_dp_link_stop_t8122(struct apple_atcphy *atcphy)
@@ -4702,7 +4703,9 @@ static int atcphy_configure_t8132(struct apple_atcphy *atcphy, enum atcphy_mode 
 	/* AUX comes up after RCAL; the DCP's link rate starts the main link. */
 	if ((mode == APPLE_ATCPHY_MODE_USB3_DP || dp_only) && atcphy_t8132_dp_on(atcphy)) {
 		atcphy->mode = mode;
-		atcphy_dp_aux_on_t8122(atcphy);
+		ret = atcphy_dp_aux_on_t8122(atcphy);
+		if (ret)
+			return ret;
 	}
 
 done:
@@ -4875,12 +4878,15 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 		}
 	}
 
+	/* T8122: the AUX block needs the PHY out of reset and calibrated */
+	if (atcphy->hw->dp_t8122 && atcphy_modes[mode].enable_dp_aux) {
+		ret = atcphy_dp_aux_on_t8122(atcphy);
+		if (ret)
+			return ret;
+	}
+
 	atcphy->mode = mode;
 	atcphy->mode_dirty = false;
-
-	/* T8122: the AUX block needs the PHY out of reset and calibrated */
-	if (atcphy->hw->dp_t8122 && atcphy_modes[mode].enable_dp_aux)
-		atcphy_dp_aux_on_t8122(atcphy);
 
 	return 0;
 }
@@ -5155,9 +5161,13 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
 		set32(atcphy->regs.usb2phy + USB2PHY_SIG, atcphy_usb2_sig_host(atcphy));
+		if (atcphy->hw->no_ss_device)
+			atcphy->usb2_device = false;
 		break;
 	case PHY_MODE_USB_DEVICE:
 		clear32(atcphy->regs.usb2phy + USB2PHY_SIG, atcphy_usb2_sig_host(atcphy));
+		if (atcphy->hw->no_ss_device)
+			atcphy->usb2_device = true;
 		break;
 	default:
 		return -EINVAL;
@@ -5435,7 +5445,10 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
-		if (atcphy->usb2_device) {
+		if (atcphy->usb2_device ||
+		    (atcphy->hw->no_ss_device && atcphy->mode == APPLE_ATCPHY_MODE_USB2 &&
+		     atcphy_usb2_device_mode(atcphy->typec_mode) != atcphy->typec_mode)) {
+			bool was_usb2_device = atcphy->usb2_device;
 			enum atcphy_mode target = atcphy->typec_mode;
 
 			/*
@@ -5448,7 +5461,7 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 			    atcphy_usb2_device_mode(target) != target) {
 				ret = atcphy_mux_switch(atcphy, target);
 				if (ret) {
-					atcphy->usb2_device = true;
+					atcphy->usb2_device = was_usb2_device;
 					return ret;
 				}
 			}
@@ -5662,6 +5675,7 @@ static int atcphy_dpphy_validate(struct phy *phy, enum phy_mode mode, int submod
 {
 	struct phy_configure_opts_dp *opts = &opts_->dp;
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret;
 
 	if (mode != PHY_MODE_DP)
 		return -EINVAL;
@@ -5670,11 +5684,26 @@ static int atcphy_dpphy_validate(struct phy *phy, enum phy_mode mode, int submod
 
 	/* The Type-C mux owns lane setup; validate observes its completed epoch. */
 	guard(mutex)(&atcphy->lock);
-	if (atcphy->mode_dirty || atcphy->pipe_pending ||
-	    (atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off)) ||
-	    (atcphy->hw->dp_t8122 && !atcphy->dp_t8122.aux)) {
+	if (!atcphy_modes[atcphy->mode].enable_dp_aux) {
 		opts->lanes = 0;
 		return 0;
+	}
+	if (atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off)) {
+		ret = atcphy_restore_after_pd_off(atcphy);
+		if (ret) {
+			opts->lanes = 0;
+			return ret;
+		}
+	}
+	if (!atcphy_modes[atcphy->mode].enable_dp_aux) {
+		opts->lanes = 0;
+		return 0;
+	}
+	if (atcphy->mode_dirty || atcphy->pipe_pending ||
+	    ((atcphy->hw->dp_t8122 || atcphy_t8132_dp_on(atcphy)) &&
+	     !atcphy->dp_t8122.aux)) {
+		opts->lanes = 0;
+		return -EBUSY;
 	}
 
 	switch (atcphy->mode) {
@@ -5689,6 +5718,36 @@ static int atcphy_dpphy_validate(struct phy *phy, enum phy_mode mode, int submod
 	}
 
 	return 0;
+}
+
+static int atcphy_rpm_dpphy_validate(struct phy *phy, enum phy_mode mode, int submode,
+				     union phy_configure_opts *opts)
+{
+	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	bool need_rpm;
+	int ret;
+
+	if (mode != PHY_MODE_DP)
+		return -EINVAL;
+	if (submode != 0 && !atcphy_t8132_dp_on(atcphy))
+		return -EINVAL;
+
+	scoped_guard(mutex, &atcphy->lock)
+		need_rpm = atcphy->idle_rpm &&
+			   atcphy_modes[atcphy->mode].enable_dp_aux &&
+			   atcphy->hw->restore_after_pd_off &&
+			   READ_ONCE(atcphy->pd_was_off);
+	if (need_rpm) {
+		ret = atcphy_rpm_get(atcphy);
+		if (ret) {
+			opts->dp.lanes = 0;
+			return ret;
+		}
+	}
+	ret = atcphy_dpphy_validate(phy, mode, submode, opts);
+	if (need_rpm)
+		atcphy_rpm_put(atcphy);
+	return ret;
 }
 
 static int atcphy_dpphy_configure_t8122(struct apple_atcphy *atcphy,
@@ -5829,7 +5888,7 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 static const struct phy_ops apple_atc_dp_phy_ops = {
 	.owner = THIS_MODULE,
 	.configure = atcphy_dpphy_configure,
-	.validate = atcphy_dpphy_validate,
+	.validate = atcphy_rpm_dpphy_validate,
 	.set_mode = atcphy_dpphy_set_mode,
 };
 

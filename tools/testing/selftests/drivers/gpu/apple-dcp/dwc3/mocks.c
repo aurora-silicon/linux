@@ -237,9 +237,10 @@ static void atcphy_dp_stop_t8122(struct apple_atcphy *p)
 	assert(!p->dp_t8122.aux && !p->dp_t8122.pll);
 }
 
-static void atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
 {
 	assert(!p->hw->dp_t8122);
+	return 0;
 }
 
 static bool of_machine_is_compatible(const char *name)

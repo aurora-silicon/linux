@@ -2458,8 +2458,9 @@ static int atc_t8122_tunnel_stop(struct apple_atcphy *p)
 { assert(!p->tunnel_clock_on && !p->tunnel_users); return 0; }
 static void atcphy_dp_stop_t8122(struct apple_atcphy *p)
 { assert(!p->dp_t8122.aux && !p->dp_t8122.pll); }
-static void atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
-{ assert(!p->hw->dp_t8122); }
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
+{ assert(!p->hw->dp_t8122); 	return 0;
+}
 static bool of_machine_is_compatible(const char *name) { (void)name; return false; }
 #ifndef READ_ONCE
 #define READ_ONCE(x) (x)
