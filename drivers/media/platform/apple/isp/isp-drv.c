@@ -1771,6 +1771,9 @@ static const struct apple_isp_hw apple_isp_hw_t6050 = {
 	.fw_restore = true,
 	.deferred_start = true,
 	.setfile_stride_fixup = true,
+	/* ADT dart-ane0 dapf-instance-0: 0x581668000..0x581668003. */
+	.peer_doorbell = 0x581668000,
+	.peer_doorbell_value = 0x10,
 };
 
 static const struct of_device_id apple_isp_of_match[] = {
