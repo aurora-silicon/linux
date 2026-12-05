@@ -40,14 +40,18 @@ static const u32 ave_known_text_crc[] = {
 	0x69c54454, /* encoder firmware 9003.78.0 (macOS 26.0.x) */
 	AVE_FW_TEXT_CRC_T6040_25G83, /* encoder firmware 9003.78.0 / T6040 */
 	AVE_FW_TEXT_CRC_T6041_25G83, /* encoder firmware 9003.78.0 / M4 Max */
+	AVE_FW_TEXT_CRC_T8132_25G83, /* encoder firmware 9003.78.0 / T8132 */
 	AVE_FW_TEXT_CRC_T6041_26B123, /* encoder firmware macOS 27.2 26B123 / M4 Max */
 	AVE_FW_TEXT_CRC_T6050_26A428, /* encoder firmware macOS 27.0 26A428 / T6050 */
+	AVE_FW_TEXT_CRC_T6050_26B123, /* encoder firmware 27.2 26B123 / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26C5035, /* encoder firmware macOS 27.3 26C5035r / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26B8125, /* encoder firmware macOS 27.2 26B8125 / T6050 */
 	AVE_FW_TEXT_CRC_T8142_26A428, /* encoder firmware 9013.45.1, macOS 27.0 26A428 / T8142 */
 	AVE_FW_TEXT_CRC_T8122_26B123, /* encoder firmware macOS 27.2 26B123 / T8122 */
+	AVE_FW_TEXT_CRC_T6030_26B123, /* encoder firmware macOS 27.2 26B123 / T6030 */
 	AVE_FW_TEXT_CRC_T8112_26B123, /* encoder firmware macOS 27.2 26B123 / T8112 */
 	AVE_FW_TEXT_CRC_T8103_26B123, /* encoder firmware 9013.55.1, macOS 27.2 / T8103 */
+	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000/T6001 */
 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
@@ -97,12 +101,28 @@ static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
 	if (ret)
 		goto out;
 
-	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo> */
+	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo>, ... */
 	prop = of_get_property(np, "iommu-addresses", &len);
-	if (!prop || len != 5 * sizeof(u32) ||
-	    be32_to_cpup(prop) != ave->dev->of_node->phandle) {
+	if (!prop || len < 5 * sizeof(u32) || len % (5 * sizeof(u32))) {
 		ret = -EINVAL;
 		goto out;
+	}
+	{
+		const __be32 *match = NULL;
+		int entries = len / (5 * sizeof(u32));
+
+		for (int i = 0; i < entries; i++) {
+			if (be32_to_cpup(prop + i * 5) ==
+			    ave->dev->of_node->phandle) {
+				match = prop + i * 5;
+				break;
+			}
+		}
+		if (!match) {
+			ret = -EINVAL;
+			goto out;
+		}
+		prop = match;
 	}
 	seg->phys = res.start;
 	seg->size = resource_size(&res);
@@ -169,7 +189,7 @@ int ave_fw_text_id_crc(const void *text, size_t size, u32 cell_off,
 	return 0;
 }
 
-static bool ave_fw_known_crc(u32 crc)
+bool ave_fw_known_crc(u32 crc)
 {
 	for (unsigned int i = 0; i < ARRAY_SIZE(ave_known_text_crc); i++)
 		if (crc == ave_known_text_crc[i])
@@ -215,6 +235,20 @@ static int ave_fw_text_boot_id(struct ave_dev *ave, u32 word_off, u32 *crc)
 static bool ave_fw_range_valid(u64 start, size_t size)
 {
 	return start && size && start <= U64_MAX - (size - 1);
+}
+
+/*
+ * Whether the coprocessor's CPU reaches DATA through its DART's address
+ * filter, at the alias the loader writes into the TEXT link cell (the M1's
+ * encoder, behind the filter its DART names). Firmware without a link cell
+ * addresses DATA at its DART address, which the filter does not pass on:
+ * on the M5 Pro and Max the encoder DART's filter admits only register
+ * windows.
+ */
+bool ave_fw_needs_data_alias(const struct ave_dev *ave)
+{
+	return ave->variant->text_link_cell &&
+	       (ave->dapf || ave->variant->vcbar_text_phys);
 }
 
 static int ave_fw_text_id(struct ave_dev *ave, const struct ave_fw_build *build,
@@ -357,7 +391,7 @@ int ave_fw_probe(struct ave_dev *ave)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "firmware text link cell is not the DATA address\n");
-	if ((ave->dapf || ave->variant->vcbar_text_phys) &&
+	if (ave_fw_needs_data_alias(ave) &&
 	    !ave_fw_range_valid(ave->data_alias, ave->data.size))
 		return dev_err_probe(dev, -ENODEV,
 				     "firmware DATA alias is missing or invalid\n");
@@ -618,7 +652,8 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
 	if (ave->variant->vcbar_text_phys &&
 	    !ave_fw_filter_admits(e, ave->text.phys, ave->text.size, first, last))
 		return "TEXT";
-	if (!ave_fw_filter_admits(e, ave->data_alias, ave->data.size, first, last))
+	if (ave_fw_needs_data_alias(ave) &&
+	    !ave_fw_filter_admits(e, ave->data_alias, ave->data.size, first, last))
 		return "DATA";
 	return NULL;
 }
@@ -630,7 +665,8 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
  * the DART. Only the bootloader programs that filter, from the ADT. A core
  * started behind a filter that does not admit its code cannot fetch its
  * first instruction. Check the filter, read-only, before anything is
- * written to start the coprocessor.
+ * written to start the coprocessor. Firmware that reaches neither TEXT nor
+ * DATA through the filter (ave_fw_needs_data_alias()) has nothing to check.
  */
 int ave_fw_check_filter(struct ave_dev *ave)
 {
@@ -842,7 +878,10 @@ void ave_dart_dump(struct ave_dev *ave, struct seq_file *m)
 
 		ave_fw_read_dapf(ave, e);
 		missing = ave_fw_filter_gap(ave, e, &first, &last);
-		if (missing)
+		if (!ave->variant->vcbar_text_phys && !ave_fw_needs_data_alias(ave))
+			seq_printf(m, "CPU DART filter %pa: the firmware's memory is not behind it\n",
+				   &ave->dapf_phys);
+		else if (missing)
 			seq_printf(m, "CPU DART filter %pa: does NOT admit the firmware's %s (%#llx-%#llx)\n",
 				   &ave->dapf_phys, missing, first, last);
 		else
