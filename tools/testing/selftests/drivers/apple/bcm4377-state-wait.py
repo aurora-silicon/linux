@@ -140,6 +140,24 @@ int main(void)
     pci.locked = b.reset_with_pci_lock = true;
     assert(!bcm4377_pci_reset(&b) && pci_resets == 5 && boots == 5);
     assert(irq_disables == 6 && irq_enables == 6 && !b.own_reset);
+    /* High-window radio verified in boot ROM after power-loss sleep: boots without FLR. */
+    pci.locked = b.reset_with_pci_lock = false;
+    b.dma_window_base = 0x10000100000UL;
+    b.needs_reset = true;
+    b.rom_ready = true;
+    bar2_bootstage = 0;
+    ring.value = 77;
+    assert(!bcm4377_pci_reset(&b) && pci_resets == 5 && boots == 6);
+    assert(!b.rom_ready && !b.needs_reset && !b.own_reset && !ring.value);
+    assert(irq_disables == 7 && irq_enables == 7);
+    /* High-window radio with nonzero bootstage must refuse FLR even if rom_ready was set. */
+    b.needs_reset = true;
+    b.rom_ready = true;
+    bar2_bootstage = 2;
+    errors = 0;
+    assert(bcm4377_pci_reset(&b) == -EIO && pci_resets == 5 && boots == 6);
+    assert(errors == 1 && !b.rom_ready && b.needs_reset && !b.own_reset);
+    assert(irq_disables == 8 && irq_enables == 8);
     return 0;
 }
 '''
@@ -273,14 +291,22 @@ int main(void)
         subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                         str(c), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
-        for control in ["production", "timeout-reprobe", "pci-function-reset"]:
+        for control in ["production", "timeout-reprobe", "pci-function-reset",
+                        "pci-function-reset-live-rom"]:
             tested = source
             if control != "production":
-                name = ('static void bcm4377_queue_rebind(' if control == "timeout-reprobe" else
-                        'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{')
+                if control == "timeout-reprobe":
+                    name = 'static void bcm4377_queue_rebind('
+                    pattern = 'if (bcm4377->dma_window_base) {'
+                elif control == "pci-function-reset":
+                    name = 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{'
+                    pattern = 'if (bcm4377->dma_window_base && !bcm4377->rom_ready) {'
+                else:
+                    name = 'static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)\n{'
+                    pattern = 'if (bcm4377->dma_window_base) {'
                 body = definition(source, name)
-                assert body.count('if (bcm4377->dma_window_base) {') == 1
-                tested = source.replace(body, body.replace('if (bcm4377->dma_window_base) {', 'if (false) {', 1), 1)
+                assert body.count(pattern) == 1
+                tested = source.replace(body, body.replace(pattern, 'if (false) {', 1), 1)
             c.write_text(recovery_program(tested))
             subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                             str(c), '-o', str(exe)], check=True)

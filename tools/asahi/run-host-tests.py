@@ -249,7 +249,9 @@ ASAHI_TESTS = {
                                    'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
                                    'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
-                                   'rom-present-guard'), out(), PASS),
+                                   'rom-present-guard', 's2idle-window-reset',
+                                   'high-window-rom-boot', 'high-window-live-keep',
+                                   'high-window-rom-irq-guard'), out(), PASS),
     'bcm4377-sleep-config-tests.py': [([], PASS)],
     'bcm4377-suspend-notifier-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-quirk',), []),
