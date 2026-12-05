@@ -12,17 +12,20 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/pci-apple-piodma.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
@@ -63,7 +66,14 @@ struct apple_piodma {
 	void __iomem *fabric;
 	struct apple_piodma_hw_slot *slot;
 	dma_addr_t slot_dma;
+	u64 dma_mask;
 	int irq;
+
+	/* Optional parent PCIe host held out of ASPM L1SS while active. */
+	struct device *pcie_host;
+	int (*link_get)(struct device *host);
+	void (*link_put)(struct device *host);
+	bool link_held;
 
 	/* Serialises engine re-initialisation after a stop or an error. */
 	struct mutex reset_lock;
@@ -98,6 +108,115 @@ static inline struct apple_piodma *to_apple_piodma(struct dma_chan *chan)
 static inline struct apple_piodma_desc *to_apple_piodma_desc(struct virt_dma_desc *vd)
 {
 	return container_of(vd, struct apple_piodma_desc, vd);
+}
+
+static int apple_piodma_link_hold(struct apple_piodma *piodma)
+{
+	int ret;
+
+	if (!piodma->pcie_host || !piodma->link_get || piodma->link_held)
+		return 0;
+
+	ret = piodma->link_get(piodma->pcie_host);
+	if (!ret)
+		piodma->link_held = true;
+	return ret;
+}
+
+static void apple_piodma_link_release(struct apple_piodma *piodma)
+{
+	if (!piodma->link_held)
+		return;
+
+	piodma->link_held = false;
+	if (piodma->pcie_host && piodma->link_put)
+		piodma->link_put(piodma->pcie_host);
+}
+
+static int apple_piodma_parse_addr_bits(struct device *dev, u32 *bits)
+{
+	u32 val;
+	int ret;
+
+	ret = of_property_read_u32(dev->of_node, "apple,address-bits", &val);
+	if (ret == -EINVAL) {
+		*bits = APPLE_PIODMA_PACKET_BITS;
+		return 0;
+	}
+	if (ret)
+		return ret;
+	if (val < APPLE_PIODMA_PACKET_BITS || val > APPLE_PIODMA_POINTER_BITS)
+		return -EINVAL;
+
+	*bits = val;
+	return 0;
+}
+
+static int apple_piodma_validate_aperture(bool force_aperture,
+					  dma_addr_t aperture_start,
+					  dma_addr_t aperture_end,
+					  u64 dma_mask)
+{
+	u64 effective_end;
+
+	if (!force_aperture)
+		return 0;
+	if (aperture_start > aperture_end || aperture_start > dma_mask)
+		return -EOPNOTSUPP;
+
+	effective_end = min_t(u64, aperture_end, dma_mask);
+	if (effective_end - aperture_start < APPLE_PIODMA_ARENA_SIZE - 1)
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static void apple_piodma_put_host(void *data)
+{
+	put_device(data);
+}
+
+static int apple_piodma_prep_pcie_host(struct apple_piodma *piodma)
+{
+	struct device *dev = piodma->dev;
+	struct platform_device *host_pdev;
+	struct device_node *host_np;
+	struct device_link *link;
+	int ret;
+
+	host_np = of_parse_phandle(dev->of_node, "apple,pcie-host", 0);
+	if (!host_np)
+		return 0;
+	if (!of_device_is_available(host_np)) {
+		of_node_put(host_np);
+		return 0;
+	}
+
+	host_pdev = of_find_device_by_node(host_np);
+	of_node_put(host_np);
+	if (!host_pdev)
+		return -EPROBE_DEFER;
+
+	if (IS_ENABLED(CONFIG_PCIE_APPLE) && !device_is_bound(&host_pdev->dev)) {
+		put_device(&host_pdev->dev);
+		return -EPROBE_DEFER;
+	}
+
+	ret = devm_add_action_or_reset(dev, apple_piodma_put_host,
+				       &host_pdev->dev);
+	if (ret)
+		return ret;
+
+	link = device_link_add(dev, &host_pdev->dev,
+			       DL_FLAG_PM_RUNTIME |
+			       DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link)
+		return -EPROBE_DEFER;
+
+	piodma->pcie_host = &host_pdev->dev;
+	piodma->link_get = apple_pcie_piodma_link_get;
+	piodma->link_put = apple_pcie_piodma_link_put;
+	return 0;
 }
 
 static int apple_piodma_wait_idle(struct apple_piodma *piodma)
@@ -419,13 +538,14 @@ apple_piodma_prep_memcpy(struct dma_chan *chan, dma_addr_t dst,
 {
 	struct apple_piodma *piodma = to_apple_piodma(chan);
 	struct apple_piodma_desc *desc;
+	u64 mask = piodma->dma_mask ?: APPLE_PIODMA_PACKET_MASK;
 	dma_addr_t last;
 
 	if (!len || !IS_ALIGNED(src | dst | len, APPLE_PIODMA_COPY_ALIGN) ||
 	    check_add_overflow(src, len - 1, &last) ||
-	    last > APPLE_PIODMA_PACKET_MASK ||
+	    last > mask ||
 	    check_add_overflow(dst, len - 1, &last) ||
-	    last > APPLE_PIODMA_PACKET_MASK)
+	    last > mask)
 		return NULL;
 
 	desc = kzalloc_obj(*desc, GFP_NOWAIT);
@@ -523,8 +643,14 @@ static int apple_piodma_alloc_chan_resources(struct dma_chan *chan)
 		return ret;
 	/* Runtime resume configured the engine; this covers !CONFIG_PM. */
 	if (!IS_ENABLED(CONFIG_PM)) {
+		ret = apple_piodma_link_hold(piodma);
+		if (ret) {
+			pm_runtime_put_sync(piodma->dev);
+			return ret;
+		}
 		ret = apple_piodma_hw_init(piodma);
 		if (ret) {
+			apple_piodma_link_release(piodma);
 			pm_runtime_put_sync(piodma->dev);
 			return ret;
 		}
@@ -542,6 +668,8 @@ static void apple_piodma_free_chan_resources(struct dma_chan *chan)
 	vchan_free_chan_resources(&piodma->vc);
 	if (piodma->allocated) {
 		piodma->allocated = false;
+		if (!IS_ENABLED(CONFIG_PM))
+			apple_piodma_link_release(piodma);
 		pm_runtime_mark_last_busy(piodma->dev);
 		pm_runtime_put_autosuspend(piodma->dev);
 	}
@@ -558,9 +686,15 @@ static int apple_piodma_runtime_resume(struct device *dev)
 	unsigned long flags;
 	int ret;
 
-	ret = apple_piodma_hw_init(piodma);
+	ret = apple_piodma_link_hold(piodma);
 	if (ret)
 		return ret;
+
+	ret = apple_piodma_hw_init(piodma);
+	if (ret) {
+		apple_piodma_link_release(piodma);
+		return ret;
+	}
 
 	spin_lock_irqsave(&piodma->vc.lock, flags);
 	apple_piodma_restart_locked(piodma);
@@ -579,14 +713,17 @@ static int apple_piodma_runtime_suspend(struct device *dev)
 
 	writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 	apple_piodma_ack_irqs(piodma);
+	apple_piodma_link_release(piodma);
 	return 0;
 }
 
 static int apple_piodma_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct iommu_domain *domain;
 	struct apple_piodma *piodma;
 	u64 pointer_last;
+	u32 addr_bits;
 	int ret;
 
 	piodma = devm_kzalloc(dev, sizeof(*piodma), GFP_KERNEL);
@@ -603,7 +740,37 @@ static int apple_piodma_probe(struct platform_device *pdev)
 	if (piodma->irq < 0)
 		return piodma->irq;
 
-	ret = dma_set_mask_and_coherent(dev, APPLE_PIODMA_PACKET_MASK);
+	ret = apple_piodma_parse_addr_bits(dev, &addr_bits);
+	if (ret)
+		return dev_err_probe(dev, ret, "invalid apple,address-bits\n");
+	/*
+	 * The 4-word packet carries 36-bit source and destination addresses
+	 * even when the engine pointer registers are wider (up to 42 bits).
+	 */
+	piodma->dma_mask = min_t(u64, DMA_BIT_MASK(addr_bits),
+				 APPLE_PIODMA_PACKET_MASK);
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (domain) {
+		ret = apple_piodma_validate_aperture(domain->geometry.force_aperture,
+						     domain->geometry.aperture_start,
+						     domain->geometry.aperture_end,
+						     piodma->dma_mask);
+		if (ret) {
+			dev_info(dev,
+				 "IOMMU aperture [%pad-%pad] exceeds %u-bit packet reach (hw %u-bit)\n",
+				 &domain->geometry.aperture_start,
+				 &domain->geometry.aperture_end,
+				 APPLE_PIODMA_PACKET_BITS, addr_bits);
+			return ret;
+		}
+	}
+
+	ret = apple_piodma_prep_pcie_host(piodma);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to acquire PCIe host\n");
+
+	ret = dma_set_mask_and_coherent(dev, piodma->dma_mask);
 	if (ret)
 		return ret;
 	piodma->slot = dmam_alloc_coherent(dev, APPLE_PIODMA_ARENA_SIZE,
@@ -613,7 +780,7 @@ static int apple_piodma_probe(struct platform_device *pdev)
 	if (!IS_ALIGNED(piodma->slot_dma, APPLE_PIODMA_ARENA_SIZE) ||
 	    check_add_overflow((u64)piodma->slot_dma,
 			       APPLE_PIODMA_ARENA_SIZE - 1, &pointer_last) ||
-	    pointer_last > APPLE_PIODMA_PACKET_MASK)
+	    pointer_last > piodma->dma_mask)
 		return -ERANGE;
 
 	ret = devm_mutex_init(dev, &piodma->reset_lock);
@@ -681,7 +848,10 @@ static void apple_piodma_remove(struct platform_device *pdev)
 	if (ret >= 0) {
 		writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 		apple_piodma_ack_irqs(piodma);
+		apple_piodma_link_release(piodma);
 		pm_runtime_put_noidle(&pdev->dev);
+	} else {
+		apple_piodma_link_release(piodma);
 	}
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);

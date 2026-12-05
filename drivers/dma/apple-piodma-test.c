@@ -287,11 +287,167 @@ static void piodma_failed_terminate_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->callbacks), 0);
 }
 
+struct piodma_link_mock {
+	struct device dev;
+	int holds;
+	int gets;
+	int puts;
+	int fail_ret;
+};
+
+static int piodma_test_link_get(struct device *host)
+{
+	struct piodma_link_mock *m = container_of(host, struct piodma_link_mock, dev);
+
+	m->gets++;
+	if (m->fail_ret)
+		return m->fail_ret;
+	m->holds++;
+	return 0;
+}
+
+static void piodma_test_link_put(struct device *host)
+{
+	struct piodma_link_mock *m = container_of(host, struct piodma_link_mock, dev);
+
+	m->puts++;
+	m->holds--;
+}
+
+/*
+ * Address-width parsing and IOMMU aperture validation:
+ * - T8132's 1 TiB+ PCIe DART window is refused cleanly with -EOPNOTSUPP;
+ * - low 36-bit windows (T8122, T6041) and unforced apertures pass;
+ * - out-of-range apple,address-bits values are rejected with -EINVAL.
+ */
+static void piodma_aperture_validation_test(struct kunit *test)
+{
+	__be32 bits_35 = cpu_to_be32(35);
+	__be32 bits_36 = cpu_to_be32(36);
+	__be32 bits_42 = cpu_to_be32(42);
+	__be32 bits_43 = cpu_to_be32(43);
+	struct property prop = { .name = "apple,address-bits",
+				 .length = sizeof(bits_36) };
+	struct device_node np = {};
+	struct device dev = { .of_node = &np };
+	u32 addr_bits = 0;
+
+	/* Absent property defaults to the 36-bit packet width. */
+	KUNIT_EXPECT_EQ(test, apple_piodma_parse_addr_bits(&dev, &addr_bits), 0);
+	KUNIT_EXPECT_EQ(test, addr_bits, APPLE_PIODMA_PACKET_BITS);
+
+	/* Valid 36-bit and 42-bit hardware widths are accepted. */
+	np.properties = &prop;
+	prop.value = &bits_36;
+	KUNIT_EXPECT_EQ(test, apple_piodma_parse_addr_bits(&dev, &addr_bits), 0);
+	KUNIT_EXPECT_EQ(test, addr_bits, 36);
+
+	prop.value = &bits_42;
+	KUNIT_EXPECT_EQ(test, apple_piodma_parse_addr_bits(&dev, &addr_bits), 0);
+	KUNIT_EXPECT_EQ(test, addr_bits, 42);
+
+	/* Out-of-range widths are rejected. */
+	prop.value = &bits_35;
+	KUNIT_EXPECT_EQ(test, apple_piodma_parse_addr_bits(&dev, &addr_bits), -EINVAL);
+	prop.value = &bits_43;
+	KUNIT_EXPECT_EQ(test, apple_piodma_parse_addr_bits(&dev, &addr_bits), -EINVAL);
+
+	/* Unforced aperture passes. */
+	KUNIT_EXPECT_EQ(test,
+			apple_piodma_validate_aperture(false, 0x10000100000ULL,
+						       0x1003fefffffULL,
+						       APPLE_PIODMA_PACKET_MASK),
+			0);
+	/* T8122/T6041 low aperture passes. */
+	KUNIT_EXPECT_EQ(test,
+			apple_piodma_validate_aperture(true, 0, 0x3fffffffULL,
+						       APPLE_PIODMA_PACKET_MASK),
+			0);
+	/* T8132 J713 1 TiB+ aperture is refused cleanly with -EOPNOTSUPP. */
+	KUNIT_EXPECT_EQ(test,
+			apple_piodma_validate_aperture(true, 0x10000100000ULL,
+						       0x1003fefffffULL,
+						       APPLE_PIODMA_PACKET_MASK),
+			-EOPNOTSUPP);
+	/* Aperture too small for the 16 KiB arena is refused. */
+	KUNIT_EXPECT_EQ(test,
+			apple_piodma_validate_aperture(true, 0, APPLE_PIODMA_ARENA_SIZE - 2,
+						       APPLE_PIODMA_PACKET_MASK),
+			-EOPNOTSUPP);
+	/* Aperture starting at the top edge of 36-bit reach overflows the mask. */
+	KUNIT_EXPECT_EQ(test,
+			apple_piodma_validate_aperture(true,
+						       APPLE_PIODMA_PACKET_MASK - SZ_4K + 1,
+						       APPLE_PIODMA_PACKET_MASK + SZ_16K,
+						       APPLE_PIODMA_PACKET_MASK),
+			-EOPNOTSUPP);
+}
+
+/*
+ * Runtime PM holds the PCIe host out of ASPM L1 substates while the engine is
+ * active, releases the hold on hw_init failure or suspend, and never leaks or
+ * double-releases.
+ */
+static void piodma_pcie_link_hold_test(struct kunit *test)
+{
+	struct piodma_test *t = piodma_test_alloc(test);
+	struct apple_piodma *piodma = &t->piodma;
+	struct piodma_link_mock *mock;
+
+	mock = kunit_kzalloc(test, sizeof(*mock), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mock);
+	dev_set_drvdata(piodma->dev, piodma);
+	piodma->pcie_host = &mock->dev;
+	piodma->link_get = piodma_test_link_get;
+	piodma->link_put = piodma_test_link_put;
+
+	/* Normal runtime resume acquires the hold; suspend releases it. */
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_resume(piodma->dev), 0);
+	KUNIT_EXPECT_TRUE(test, piodma->link_held);
+	KUNIT_EXPECT_EQ(test, mock->holds, 1);
+	KUNIT_EXPECT_EQ(test, mock->gets, 1);
+
+	/* A second resume while already held does not double-acquire. */
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_resume(piodma->dev), 0);
+	KUNIT_EXPECT_EQ(test, mock->holds, 1);
+	KUNIT_EXPECT_EQ(test, mock->gets, 1);
+
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), 0);
+	KUNIT_EXPECT_FALSE(test, piodma->link_held);
+	KUNIT_EXPECT_EQ(test, mock->holds, 0);
+	KUNIT_EXPECT_EQ(test, mock->puts, 1);
+
+	/* Repeated suspend does not underflow. */
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), 0);
+	KUNIT_EXPECT_EQ(test, mock->holds, 0);
+	KUNIT_EXPECT_EQ(test, mock->puts, 1);
+
+	/* If hw_init fails during resume, the link hold is unwound. */
+	piodma_test_set_stuck(t, true);
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_resume(piodma->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, piodma->link_held);
+	KUNIT_EXPECT_EQ(test, mock->holds, 0);
+	piodma_test_set_stuck(t, false);
+
+	/* If link_get fails, resume fails without touching the engine. */
+	mock->fail_ret = -EBUSY;
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_resume(piodma->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, piodma->link_held);
+	KUNIT_EXPECT_EQ(test, mock->holds, 0);
+	mock->fail_ret = 0;
+
+	/* Re-init for clean exit teardown. */
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_resume(piodma->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), 0);
+}
+
 static struct kunit_case apple_piodma_stop_test_cases[] = {
 	KUNIT_CASE(piodma_terminate_stopped_test),
 	KUNIT_CASE_SLOW(piodma_terminate_unconfirmed_test),
 	KUNIT_CASE_SLOW(piodma_failed_unconfirmed_test),
 	KUNIT_CASE_SLOW(piodma_failed_terminate_test),
+	KUNIT_CASE(piodma_aperture_validation_test),
+	KUNIT_CASE(piodma_pcie_link_hold_test),
 	{}
 };
 
