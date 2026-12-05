@@ -39,6 +39,11 @@
 #include "glue.h"
 #include "io.h"
 
+static bool s2idle_stop = true;
+module_param(s2idle_stop, bool, 0644);
+MODULE_PARM_DESC(s2idle_stop,
+		 "Stop non-wakeup USB controllers during suspend-to-idle so ATC power domains can power off (default: Y)");
+
 /*
  * This platform requires a very specific sequence of operations to bring up dwc3 and its USB3 PHY:
  *
@@ -1471,6 +1476,44 @@ static unsigned long dwc3_apple_hub_wake_ports(struct dwc3_apple *appledwc)
 	return ports;
 }
 
+/* Whether any USB device attached below this controller's root hubs can wake the system. */
+static bool dwc3_apple_host_has_wake(struct dwc3_apple *appledwc)
+{
+	struct platform_device *xhci = appledwc->dwc.xhci;
+	struct usb_hcd *hcd;
+	bool wake = false;
+
+	lockdep_assert_held(&appledwc->lock);
+	if (!xhci)
+		return false;
+
+	device_lock(&xhci->dev);
+	hcd = xhci->dev.driver ? platform_get_drvdata(xhci) : NULL;
+	if (hcd) {
+		struct usb_hcd *hcds[] = { hcd, hcd->shared_hcd };
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(hcds) && !wake; i++) {
+			struct usb_device *root = hcds[i] ? hcds[i]->self.root_hub : NULL;
+			struct usb_device *child;
+			int port1;
+
+			if (!root)
+				continue;
+			usb_lock_device(root);
+			usb_hub_for_each_child(root, port1, child) {
+				if (dwc3_apple_can_wake(child)) {
+					wake = true;
+					break;
+				}
+			}
+			usb_unlock_device(root);
+		}
+	}
+	device_unlock(&xhci->dev);
+
+	return wake;
+}
+
 /*
  * TEST (J714s, T6050 Type-C): the device on the USB2 root port, referenced for the caller,
  * whether one is on the SuperSpeed root port, and with @portsc the xHCI's first PORTSC words,
@@ -2054,8 +2097,17 @@ static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 		ret = dwc3_apple_sleep_start(appledwc);
 		if (ret)
 			return ret;
-		if (!appledwc->sleep_deep)
-			return 0;
+		if (!appledwc->sleep_deep) {
+			if (!READ_ONCE(s2idle_stop) || appledwc->fixed_hub ||
+			    (appledwc->state != DWC3_APPLE_HOST &&
+			     appledwc->state != DWC3_APPLE_NO_CABLE) ||
+			    (appledwc->state == DWC3_APPLE_HOST &&
+			     dwc3_apple_host_has_wake(appledwc)))
+				return 0;
+			ret = dwc3_apple_sleep_stop(appledwc);
+			dwc3_apple_sleep_take_role(appledwc);
+			return ret;
+		}
 		in_place = appledwc->fixed_hub && appledwc->state == DWC3_APPLE_HOST;
 		/* A J714s host on a USB4 router's USB3 tunnel stays up for its router's sleep. */
 		if (!in_place && appledwc->state == DWC3_APPLE_HOST && dwc3_apple_tunnel_keep(appledwc))
