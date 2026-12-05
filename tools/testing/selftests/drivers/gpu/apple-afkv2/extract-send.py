@@ -115,7 +115,7 @@ struct epic_cmd_info {
  u16 tag; u8 type; size_t reply_length; void *rxbuf,*txbuf;
  dma_addr_t rxbuf_dma,txbuf_dma; size_t rxlen,txlen; u32 retcode;
  size_t reply_len; bool reply_len_valid;
- bool done,free_on_ack; int *completion; struct { u64 end; } tx[1];
+ bool done,free_on_ack,keep_on_abort; bool *aborted; int *completion; struct { u64 end; } tx[1];
 };
 /* A retry must leave tx_end alone while the first call's sender, who writes it unlocked, has the slot. */
 static bool retrying;
@@ -153,7 +153,7 @@ static struct apple_dcp_afkep *active_ep;
 static unsigned int frees, sends;
 static u64 last_doorbell;
 static int wire_fail, timeout, reply_status;
-static bool raw_doorbell_mode, inject_overflow_on_alloc, complete_before_doorbell_fail;
+static bool raw_doorbell_mode, inject_overflow_on_alloc, complete_before_doorbell_fail, abort_in_flight;
 static u32 tx_consumed_wptr;
 static size_t owned_reply_size=32888;
 /* Legacy replies can go through the real completer, as from the ring. */
@@ -230,6 +230,16 @@ static int dcp_send_message_ret(struct apple_dcp *dcp,u8 endpoint,u64 message)
  if(retry) {
   retrying=true;assert(!afk_service_call_ring_unread(active,8,8,retry,20));
   retrying=false;retry=NULL;
+ }
+ if(abort_in_flight) {
+  struct epic_cmd_info *c=&active->cmds[0];
+  int *comp=c->completion;
+  abort_in_flight=false;
+  c->completion=NULL;
+  if(c->aborted) { *c->aborted=true; c->aborted=NULL; }
+  c->free_on_ack=!c->keep_on_abort;
+  complete(comp);
+  return 0;
  }
  if(raw_doorbell_mode) return wire_fail;
 
@@ -534,6 +544,14 @@ int main(void)
  assert(s.cmd_map[0]==3 && !RING(8,8,low) && !RING(8,8,high));
  for(int i=0;i<2;i++) afk_recv_handle_reply(&ep,4,s.cmds[i].tag,&answer,sizeof(answer));
  assert(!s.cmd_map[0]);
+ /* An in-flight command aborted on channel supersede/teardown/unplug returns -ENODEV immediately
+  * and keeps its DMA buffers until a late reply releases them via free_on_ack. */
+ timeout=0;wire_fail=0;abort_in_flight=true;
+ unsigned int before_abort_frees=frees;
+ assert(SEND(low)==-ENODEV);
+ assert(frees==before_abort_frees && s.cmd_map[0]==1 && s.cmds[0].free_on_ack && !s.cmds[0].completion && !s.cmds[0].aborted);
+ afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&answer,sizeof(answer));
+ assert(!s.cmd_map[0] && frees==before_abort_frees+2);
  puts("PASS: the repeat of an unread call rings again and takes no second slot");
  puts("PASS: extracted production sender, transport boundary lock assertions, overflow injection, failed doorbell after publication, and ext26 budget");
 }
