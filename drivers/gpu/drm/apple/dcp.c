@@ -4315,18 +4315,28 @@ static bool dcp_typec_relink_eligible(struct apple_dcp *dcp)
 /* DCP reported an unplug of a Type-C sink that still asserts HPD */
 bool dcp_typec_relink(struct apple_dcp *dcp)
 {
-	unsigned long flags;
-	bool start;
+	unsigned long flags, now = jiffies;
+	u64 generation;
+	unsigned int delay_ms = 0;
+	bool start, probe = false;
 	u32 tries;
 
 	if (!dcp_typec_relink_eligible(dcp))
 		return false;
 
+	generation = READ_ONCE(dcp->typec_generation);
 	spin_lock_irqsave(&dcp->relink_lock, flags);
-	start = dcp_relink_unplug(&dcp->relink, READ_ONCE(dcp->typec_generation),
-				  jiffies);
-	if (start)
+	start = dcp_relink_unplug(&dcp->relink, generation, now);
+	if (start) {
 		mod_delayed_work(system_freezable_wq, &dcp->typec_relink_wq, 0);
+	} else if (!dcp_is_usb4_output(dcp)) {
+		probe = dcp_relink_drop_schedule(&dcp->relink, generation, now,
+						 &delay_ms);
+		if (probe)
+			mod_delayed_work(system_freezable_wq,
+					 &dcp->typec_dropped_wq,
+					 msecs_to_jiffies(delay_ms));
+	}
 	tries = dcp->relink.tries;
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
 
@@ -4334,7 +4344,128 @@ bool dcp_typec_relink(struct apple_dcp *dcp)
 		dev_info(dcp->dev,
 			 "DCP dropped a sink that asserts HPD, relinking the Type-C sink (%u/%u)\n",
 			 tries, DCP_RELINK_RETRIES);
+	else if (probe)
+		dev_info(dcp->dev,
+			 "DCP dropped a Type-C sink with HPD high, probing recovery in %u ms\n",
+			 delay_ms);
 	return start;
+}
+
+/*
+ * Recovery worker for a Type-C sink that DCP dropped long after link-up while
+ * HPD stayed high (e.g. a DP KVM switched away and back). Reuses the IRQ_HPD
+ * recovery path without emitting spurious hotplugs while the sink is absent.
+ */
+static void dcp_typec_dropped_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp =
+		container_of(to_delayed_work(work), struct apple_dcp,
+			     typec_dropped_wq);
+	unsigned long flags;
+	unsigned int delay_ms = 0;
+	u64 generation;
+	bool run, again;
+
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		generation = dcp->typec_generation;
+		spin_lock_irqsave(&dcp->relink_lock, flags);
+		run = dcp->relink.probing && dcp->relink.dropped &&
+		      dcp->relink.generation == generation &&
+		      dcp->typec_cable_connected && dcp->typec_work_enabled &&
+		      !dcp->ext_idle_paused && !dcp->typec_crtc_off &&
+		      !dcp->typec_hpd_held && !dcp->typec_follow_retiring &&
+		      dcp->typec_connector &&
+		      !READ_ONCE(dcp->typec_connector->connected);
+		spin_unlock_irqrestore(&dcp->relink_lock, flags);
+	}
+	if (!run)
+		goto out;
+
+	dcp_dptx_recover_irq(dcp);
+
+out:
+	spin_lock_irqsave(&dcp->relink_lock, flags);
+	again = run && dcp_relink_probe_end(&dcp->relink, jiffies, &delay_ms);
+	if (again) {
+		mod_delayed_work(system_freezable_wq, &dcp->typec_dropped_wq,
+				 msecs_to_jiffies(delay_ms));
+	} else if (!run) {
+		dcp->relink.probing = false;
+		dcp->relink.probe_auto = false;
+	}
+	spin_unlock_irqrestore(&dcp->relink_lock, flags);
+}
+
+static void dcp_typec_cancel_dropped_probe_locked(struct apple_dcp *dcp)
+{
+	bool cancelled;
+
+	lockdep_assert_held(&dcp->relink_lock);
+	cancelled = cancel_delayed_work(&dcp->typec_dropped_wq);
+	dcp_relink_probe_cancel(&dcp->relink, cancelled);
+}
+
+static void dcp_typec_cancel_dropped_probe(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->relink_lock, flags);
+	dcp_typec_cancel_dropped_probe_locked(dcp);
+	spin_unlock_irqrestore(&dcp->relink_lock, flags);
+}
+
+static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+
+	dcp_typec_cancel_dropped_probe(dcp);
+	if (cancel_delayed_work_sync(&dcp->typec_dropped_wq)) {
+		spin_lock_irqsave(&dcp->relink_lock, flags);
+		if (!work_busy(&dcp->typec_dropped_wq.work))
+			dcp_relink_probe_cancel(&dcp->relink, true);
+		spin_unlock_irqrestore(&dcp->relink_lock, flags);
+	}
+}
+
+/*
+ * Called from forced DRM connector detection while disconnected: if DCP
+ * dropped a native Type-C sink whose cable HPD stayed high, queue an
+ * asynchronous recovery probe without blocking under DRM modeset locks.
+ */
+void dcp_typec_probe_dropped(struct apple_connector *connector)
+{
+	struct platform_device *pdev = READ_ONCE(connector->dcp);
+	struct apple_dcp *dcp;
+	unsigned long flags;
+	bool queue;
+
+	if (!pdev)
+		return;
+	dcp = platform_get_drvdata(pdev);
+	if (!dcp || dcp->fw_compat == DCP_FIRMWARE_H17P ||
+	    dcp->external_native || !dcp_is_typec_output(dcp) ||
+	    dcp_is_usb4_output(dcp) || dcp_is_retained_external(dcp) ||
+	    !dcp->typec_connector)
+		return;
+	if (!READ_ONCE(dcp->typec_work_enabled) ||
+	    READ_ONCE(dcp->ext_idle_paused) ||
+	    !READ_ONCE(dcp->typec_cable_connected) ||
+	    READ_ONCE(dcp->typec_crtc_off) ||
+	    READ_ONCE(dcp->typec_hpd_held) ||
+	    READ_ONCE(dcp->typec_follow_retiring) ||
+	    READ_ONCE(connector->connected))
+		return;
+
+	spin_lock_irqsave(&dcp->relink_lock, flags);
+	queue = dcp_relink_probe(&dcp->relink, READ_ONCE(dcp->typec_generation),
+				 jiffies);
+	if (queue)
+		mod_delayed_work(system_freezable_wq, &dcp->typec_dropped_wq, 0);
+	spin_unlock_irqrestore(&dcp->relink_lock, flags);
+
+	if (queue)
+		dev_info(dcp->dev,
+			 "Forced detect on dropped Type-C sink with HPD high, probing recovery\n");
 }
 
 /*
@@ -4588,10 +4719,13 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 		/* A display again: the one released for a firmware sleep, or a new one. */
 		WRITE_ONCE(dcp->sleep_v27_torn, false);
 		cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
+		dcp_typec_cancel_dropped_probe_sync(dcp);
 		guard(mutex)(&dcp->hpd_mutex);
 		dcp_typec_attach_locked(dcp);
-		scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+		scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
+			dcp_typec_cancel_dropped_probe_locked(dcp);
 			dcp_relink_attach(&dcp->relink, dcp->typec_generation);
+		}
 	}
 
 	return dcp_dptx_connect_attached(dcp, port);
@@ -4632,6 +4766,7 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 		reinit_completion(&dcp->typec_iomfb_hpd_ready);
 		cancel_delayed_work_sync(&dcp->typec_reconnect_wq);
 		cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
+		dcp_typec_cancel_dropped_probe_sync(dcp);
 	}
 
 	/*
@@ -4733,6 +4868,11 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 
 	/* Revoke older reconnect waits without changing physical cable state. */
 	dcp->typec_generation++;
+	if (dcp->fw_compat != DCP_FIRMWARE_H17P) {
+		scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+			dcp_relink_probe_reattach(&dcp->relink,
+						  dcp->typec_generation);
+	}
 	if (checked)
 		session = dcp_session_locked(dcp);
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
@@ -4781,6 +4921,7 @@ int dcp_dptx_park(struct apple_dcp *dcp)
 	/* Generation checks around reconnect waits reject the revoked one. */
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
 	cancel_delayed_work(&dcp->placeholder_edid_wq);
+	dcp_typec_cancel_dropped_probe(dcp);
 	if (dcp->avep)
 		av_service_disconnect(dcp);
 	if (READ_ONCE(dcp->split.active) &&
@@ -6170,8 +6311,13 @@ void dcp_typec_fw_hotplug(struct apple_dcp *dcp, bool connected)
 	WRITE_ONCE(dcp->typec_fw_state,
 		   unplugs << 1 | (connected ? DCP_TYPEC_FW_CONNECTED : 0));
 	wake_up_all(&dcp->typec_fw_wq);
-	if (!connected)
+	if (connected) {
+		scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+			dcp_relink_connected(&dcp->relink,
+					     cancel_delayed_work(&dcp->typec_dropped_wq));
+	} else {
 		iomfb_watch_unplugged_present_h17p(dcp);
+	}
 }
 
 /*
@@ -7541,6 +7687,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	scoped_guard(spinlock_irqsave, &dcp->relink_lock)
 		dcp_relink_enable(&dcp->relink, false);
 	disable_delayed_work_sync(&dcp->typec_relink_wq);
+	disable_delayed_work_sync(&dcp->typec_dropped_wq);
 	disable_delayed_work_sync(&dcp->announce_wq);
 	cancel_work_sync(&dcp->external_stop_work);
 	cancel_delayed_work_sync(&dcp->external_stop_retry_wq);
@@ -7562,6 +7709,7 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->typec_reconnect_wq);
 	enable_delayed_work(&dcp->placeholder_edid_wq);
 	enable_delayed_work(&dcp->typec_relink_wq);
+	enable_delayed_work(&dcp->typec_dropped_wq);
 	scoped_guard(spinlock_irqsave, &dcp->relink_lock)
 		dcp_relink_enable(&dcp->relink, true);
 	enable_delayed_work(&dcp->announce_wq);
@@ -9518,6 +9666,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq,
 			  dcp_placeholder_edid_work);
 	INIT_DELAYED_WORK(&dcp->typec_relink_wq, dcp_typec_relink_work);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, dcp_typec_dropped_work);
 	spin_lock_init(&dcp->relink_lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
 	INIT_DELAYED_WORK(&dcp->bl_fallback_wq, dcp_work_backlight_fallback);
@@ -9536,6 +9685,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	disable_delayed_work(&dcp->typec_reconnect_wq);
 	disable_delayed_work(&dcp->placeholder_edid_wq);
 	disable_delayed_work(&dcp->typec_relink_wq);
+	disable_delayed_work(&dcp->typec_dropped_wq);
 	disable_delayed_work(&dcp->announce_wq);
 	disable_delayed_work(&dcp->link_recovery_wq);
 	disable_work(&dcp->tb_event_work);
@@ -12797,6 +12947,7 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		if (work_busy(&dcp->typec_reconnect_wq.work) ||
 		    work_busy(&dcp->placeholder_edid_wq.work) ||
 		    work_busy(&dcp->typec_relink_wq.work) ||
+		    work_busy(&dcp->typec_dropped_wq.work) ||
 		    work_busy(&dcp->tb_event_work)) {
 			defer = true;
 		} else {
