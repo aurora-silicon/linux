@@ -97,6 +97,7 @@ static unsigned warns __attribute__((unused));
 #define dev_err(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define lockdep_assert_held(x) ((void)0)
 static void fake_guard(void *p) { (void)p; }
 static void delay_event(char type, unsigned n);
@@ -239,6 +240,8 @@ static const struct atcphy_mode_configuration *
 atcphy_get_mode_config(struct apple_atcphy *a, enum atcphy_mode m) { (void)a; (void)m; assert(0); return 0; }
 static inline bool pm_runtime_status_suspended(struct device *d) { (void)d; return rpm_suspended; }
 static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; return 0; }
+static int atcphy_configure_t8132(struct apple_atcphy *atcphy, enum atcphy_mode mode);
+static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) { return atcphy_configure_t8132(atcphy, mode); }
 static void apple_tunable_apply(void *regs, struct apple_tunable *t)
 {
     (void)regs;

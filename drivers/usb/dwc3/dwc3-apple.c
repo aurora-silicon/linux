@@ -1002,7 +1002,7 @@ static int dwc3_apple_core_start(struct dwc3_apple *appledwc, enum dwc3_apple_st
 		ret_reset = dwc3_apple_core_stop(appledwc);
 		if (ret_reset)
 			dev_warn(appledwc->dev, "Failed to finish core shutdown, err=%d\n", ret_reset);
-		return ret;
+		goto restore_usb2_mode;
 	}
 
 	/*
