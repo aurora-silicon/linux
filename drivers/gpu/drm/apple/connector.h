@@ -38,6 +38,9 @@ struct apple_connector {
 	/* The pipeline currently driving this connector, NULL if unrouted. */
 	struct platform_device *dcp;
 
+	/* An external display's DDC bus (dcp-ddc.c), NULL for a panel. */
+	struct i2c_adapter *ddc;
+
 	/*
 	 * A Type-C connector has one encoder covering its allowed pipelines.
 	 * T6050 has a connector per port/pipeline pair with a single CRTC;
@@ -66,6 +69,12 @@ struct apple_connector {
 	/* Workqueue for sending hotplug events to the associated device */
 	struct work_struct hotplug_wq;
 	atomic_t hotplug_reasons;
+
+	/*
+	 * Dropping this connector's CRTC after its Type-C cable is gone.  Out
+	 * of line because the cable path cannot take the modeset locks.
+	 */
+	struct work_struct release_crtc_wq;
 
 	struct mutex chunk_lock;
 
@@ -109,4 +118,7 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 
 void dcp_connector_update_dict(struct apple_connector *connector, const char *key,
 			       struct dcp_chunks *chunks);
+void apple_connector_release_crtc(struct work_struct *work);
+void apple_connector_queue_release_crtc(struct apple_connector *apple_connector);
+
 #endif

@@ -100,6 +100,11 @@ use crate::{
 // KernelMapping protection types
 pub(crate) use crate::pgtable::Prot;
 pub(crate) use pgtable::prot::*;
+
+#[cfg(any(CONFIG_DRM_ASAHI_UAT_ADOPTION, CONFIG_DRM_ASAHI_G16))]
+extern "C" {
+    fn asahi_copy_gpu_read_once(dst: *mut u8, src: *const u8, len: usize);
+}
 pub(crate) use pgtable::{
     UatPageTable,
     UAT_PGBIT,
@@ -111,7 +116,6 @@ pub(crate) use pgtable::{
 const DEBUG_CLASS: DebugFlags = DebugFlags::Mmu;
 
 mod bind;
-mod context;
 mod layout;
 
 mod lifetime;
@@ -135,15 +139,22 @@ pub(crate) use t8152::G18ExecutionContext;
 pub(crate) type T8140VmJobGuard = VmJobGuard;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 pub(crate) use m5_context::M5ExecutionContext;
-pub(crate) use residency::{Gate as ResidencyGate, VmShrinker};
+pub(crate) use residency::{
+    evict_idle, idle_vm_reclaim_feature, init as residency_init, Gate as ResidencyGate, VmShrinker,
+};
 
 /// PPL magic number for the handoff region
 const PPL_MAGIC: u64 = 0x4b1d000000000002;
-/// Written by the G18G GFX firmware of macOS 27.2 (RTKit 3514.41.1) to the
+/// The handoff magic of GPU firmware 27.2.
+///
+/// The G18G GFX firmware of macOS 27.2 (RTKit 3514.41.1) writes it to the
 /// handoff's firmware magic while it maps the handoff region during its own
-/// boot, whether or not a peer exists. It is not a
-/// PPL handshake reply (that is [`PPL_MAGIC`]); 3514.0.15 writes nothing.
-#[cfg(CONFIG_DRM_ASAHI_G18)]
+/// boot, whether or not a peer exists. It is not a PPL handshake reply (that
+/// is [`PPL_MAGIC`]); 3514.0.15 writes nothing.
+///
+/// On G13G/G14G the same word is the 27.2 handshake: the host announces it in
+/// the AP magic and the firmware answers with it (see `FirmwareWindow`).
+#[cfg(any(CONFIG_DRM_ASAHI_G18, CONFIG_DRM_ASAHI_G14_V27_2))]
 const FW_BOOT_MAGIC_V3: u64 = 0x4b1d000000000003;
 
 /// Number of supported context entries in the TTBAT
@@ -531,6 +542,11 @@ impl VmReadGuard<'_> {
 
     pub(crate) fn read_user(&mut self, va: u64, buf: &mut [u8]) -> Result {
         Vm::read_user_locked(&mut self.0, va, buf)
+    }
+
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    pub(crate) fn read_user_u32_batch(&mut self, vas: &[u64], out: &mut [u32]) -> Result {
+        Vm::read_user_u32_batch_locked(&mut self.0, vas, out)
     }
 }
 
@@ -1240,7 +1256,7 @@ impl VmInner {
         let _mutation = self.mapping_mutation();
         // Allocate detached RAM tables before excluding the firmware. The shadow L2 is not
         // the reserved shared-L2; only final leaf stores below already linked L3s are live.
-        self.page_table.prepare_map(node.start()..end)?;
+        self.page_table.prepare_driver_map(node.start()..end)?;
         let uat_inner = self.uat_inner.clone();
         let handoff = uat_inner.lock_m4_upper(self.is_kernel)?;
         // Refuse a range holding another mapping's leaves before writing anything: the
@@ -1346,7 +1362,6 @@ pub(crate) struct Vm {
     bind_sequence: Arc<AtomicU64>,
     lifetime: Option<Arc<lifetime::VmLifetime>>,
     residency: Option<Arc<residency::Gate>>,
-    context_bindings: Option<Arc<context::ContextBindings>>,
     shared_bindings: Option<Arc<shared::SharedBindings>>,
     status: Option<Arc<crate::g17::status::VmStatus>>,
     /// The memory accounting of the client that created this VM, which kernel memory sized
@@ -2692,7 +2707,6 @@ impl Vm {
             bind_sequence,
             lifetime: None,
             residency: None,
-            context_bindings: None,
             shared_bindings: None,
             status: None,
             memory: None,
@@ -2723,13 +2737,12 @@ impl Vm {
         )?);
         self.lifetime = Some(lifetime::VmLifetime::new()?);
         self.residency = Some(residency::Gate::new()?);
-        self.context_bindings = Some(context::ContextBindings::new()?);
         self.shared_bindings = Some(shared::SharedBindings::new()?);
         Ok(self)
     }
 
     /// Attach a status and job lifetime tracking before sharing a newly created user VM with
-    /// queues, without the G17 canonical context views, shared-object footprints and idle
+    /// queues, without the G17 shared-object footprints and idle
     /// residency reclaim of [`Self::with_status`]. Used by G15, whose user objects stay pinned.
     #[cfg(any(CONFIG_DRM_ASAHI_UAT_ADOPTION, CONFIG_DRM_ASAHI_G16))]
     pub(crate) fn with_tracked_status(mut self) -> Result<Self> {
@@ -2745,6 +2758,11 @@ impl Vm {
     /// attribution compares and logs VMs by it).
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// True when `self` and `other` refer to the same VM instance.
+    pub(crate) fn same_as(&self, other: &Vm) -> bool {
+        Arc::ptr_eq(&self.binding, &other.binding)
     }
 
     /// Created by an M5 GPU's UAT ([`Uat::is_m5`]).
@@ -2787,7 +2805,7 @@ impl Vm {
             if !Prot::from_pte(leaf).allows_gpu(true, false) {
                 return Err(EFAULT);
             }
-            let phys = inner.page_table.translate_iova(page).map_err(|_| EFAULT)?;
+            let phys = inner.page_table.leaf_phys(leaf);
             // SAFETY: `phys` is checked to be a RAM page; it stays mapped (and its backing pinned)
             // while the VM reservation lock is held, and is only read here.
             let ram = unsafe { kernel::page::Page::borrow_phys(&phys) }.ok_or(EFAULT)?;
@@ -2795,12 +2813,104 @@ impl Vm {
             ram.with_pointer_into_page(within, count, |p| {
                 pgtable::clean_invalidate_poc(p, count);
                 pgtable::poc_barrier();
-                // SAFETY: with_pointer_into_page() checked that `count` bytes at `p` are inside the
-                // page, and `target` holds exactly `count` bytes.
-                unsafe { core::ptr::copy_nonoverlapping(p, target.as_mut_ptr(), count) };
+                // SAFETY: The source is in the mapped page, and the private destination holds
+                // `count` bytes. The helper permits concurrent writes to the source.
+                unsafe { asahi_copy_gpu_read_once(target.as_mut_ptr(), p, count) };
                 Ok(())
             })?;
             done += count;
+        }
+        Ok(())
+    }
+
+    /// Reads one 4-byte little-endian word from each GPU VA in `vas` under the held VM
+    /// reservation lock, cleaning and invalidating only the minimal cache line(s) covering each
+    /// 4-byte word and coalescing to a single `poc_barrier()` per chunk of up to 64 words.
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    fn read_user_u32_batch_locked(inner: &mut VmInner, vas: &[u64], out: &mut [u32]) -> Result {
+        const MAX_BATCH: usize = 64;
+        if vas.len() != out.len() {
+            return Err(EINVAL);
+        }
+        if vas.is_empty() {
+            return Ok(());
+        }
+        let line_mask = (pgtable::dcache_line_size() as u64).saturating_sub(1);
+        let page_mask = UAT_PGMSK as u64;
+        for (va_chunk, out_chunk) in vas.chunks(MAX_BATCH).zip(out.chunks_mut(MAX_BATCH)) {
+            let mut phys_addrs = [0u64; MAX_BATCH];
+            let mut cached_page: Option<(u64, PhysicalAddr)> = None;
+            // A later walk can fail. Complete any issued maintenance while the VM
+            // reservation is still held, including on those error paths.
+            let mut need_barrier = kernel::types::ScopeGuard::new_with_data(false, |issued| {
+                if issued {
+                    pgtable::poc_barrier();
+                }
+            });
+            for (i, &va) in va_chunk.iter().enumerate() {
+                let _ = va.checked_add(4).ok_or(EFAULT)?;
+                let page = va & !page_mask;
+                let within = (va - page) as usize;
+                if within + 4 > UAT_PGSZ {
+                    phys_addrs[i] = u64::MAX;
+                    continue;
+                }
+                let phys = match cached_page {
+                    Some((cached_va, cached_phys)) if cached_va == page => cached_phys,
+                    _ => {
+                        if page < inner.va_range.start || page >= inner.va_range.end {
+                            return Err(EFAULT);
+                        }
+                        let leaf = inner.page_table.leaf_entry(page).map_err(|_| EFAULT)?;
+                        if !Prot::from_pte(leaf).allows_gpu(true, false) {
+                            return Err(EFAULT);
+                        }
+                        let phys = inner.page_table.leaf_phys(leaf);
+                        // SAFETY: The VM reservation pins the backing through both passes.
+                        unsafe { kernel::page::Page::borrow_phys(&phys) }.ok_or(EFAULT)?;
+                        cached_page = Some((page, phys));
+                        phys
+                    }
+                };
+                let phys_byte = phys | (within as u64);
+                let line0 = phys_byte & !line_mask;
+                let line1 = (phys_byte + 3) & !line_mask;
+                let already_cleaned = line0 == line1
+                    && phys_addrs[..i].iter().any(|&prev| {
+                        prev != u64::MAX
+                            && ((prev & !line_mask) == line0 || ((prev + 3) & !line_mask) == line0)
+                    });
+                if !already_cleaned {
+                    // SAFETY: Both the cache hit and miss yield a checked, pinned RAM page.
+                    let ram = unsafe { kernel::page::Page::borrow_phys_unchecked(&phys) };
+                    ram.with_pointer_into_page(within, 4, |p| {
+                        pgtable::clean_invalidate_poc(p, 4);
+                        Ok(())
+                    })?;
+                    *need_barrier = true;
+                }
+                phys_addrs[i] = phys_byte;
+            }
+            drop(need_barrier);
+            for (i, &phys_byte) in phys_addrs[..va_chunk.len()].iter().enumerate() {
+                let mut bytes = [0u8; 4];
+                if phys_byte == u64::MAX {
+                    Self::read_user_locked(inner, va_chunk[i], &mut bytes)?;
+                } else {
+                    let phys = phys_byte & !page_mask;
+                    let within = (phys_byte & page_mask) as usize;
+                    // SAFETY: Each non-sentinel entry records a checked RAM page and offset.
+                    // The VM reservation still pins that page.
+                    let ram = unsafe { kernel::page::Page::borrow_phys_unchecked(&phys) };
+                    ram.with_pointer_into_page(within, 4, |p| {
+                        // SAFETY: Both pointers cover four bytes and the destination is private.
+                        // The helper permits concurrent writes to the mapped source.
+                        unsafe { asahi_copy_gpu_read_once(bytes.as_mut_ptr(), p, 4) };
+                        Ok(())
+                    })?;
+                }
+                out_chunk[i] = u32::from_le_bytes(bytes);
+            }
         }
         Ok(())
     }
@@ -3448,7 +3558,6 @@ impl Vm {
             if result.is_ok() {
                 // The close callback or deferred object list retains this GEM,
                 // so clearing its candidate cannot release its final reference.
-                self.untrack_context_object(gem);
                 self.untrack_shared_object(gem);
             }
             mod_dev_dbg!(self.dev, "MMU: bo_unmap done\n");
@@ -3493,7 +3602,6 @@ impl Vm {
         mod_dev_dbg!(self.dev, "MMU: deferred bo_unmap\n");
         let result = vm_exec.unique_gpuvm.bo_unmap(&mut ctx, &bo);
         if result.is_ok() {
-            self.untrack_context_object_before(gem, sequence);
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(vm_exec);
@@ -3514,7 +3622,6 @@ impl Vm {
             VmInner::unmap_gpuva,
         );
         if result.is_ok() {
-            self.untrack_context_object_before(gem, sequence);
             self.untrack_shared_object_before(gem, sequence);
         }
         drop(inner);
@@ -3528,12 +3635,59 @@ impl Vm {
         let mut inner = self.gpuvm.lock_inner();
         let result = inner.unmap_object(gem, VmInner::unmap_gpuva);
         if result.is_ok() {
-            self.untrack_context_object(gem);
             self.untrack_shared_object(gem);
         }
         drop(inner);
         self.bo_deferred_cleanup();
         result
+    }
+
+    pub(crate) fn translate_iova(&self, address: u64) -> Result<u64> {
+        // SAFETY: See `lock_vm()`. A page-table read needs only the VM's own reservation, not
+        // every external object's: G18 translates each page of a job's mappings on every
+        // submission, and locking all external objects made each translation cost O(external
+        // objects).
+        let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
+        vm_exec.unique_gpuvm.data().page_table.translate_iova(address)
+    }
+
+    /// [`Self::translate_iova`] of `address + k * UAT_PGSZ` for each `k` below
+    /// `bytes.div_ceil(UAT_PGSZ)`, under one lock and one page-table walk.
+    pub(crate) fn translate_pages(&self, address: u64, bytes: usize) -> Result<KVec<u64>> {
+        let offset = address & UAT_PGMSK as u64;
+        let start = address - offset;
+        let pages = bytes.div_ceil(UAT_PGSZ);
+        let end = start.checked_add((pages as u64) << UAT_PGBIT).ok_or(EINVAL)?;
+        let mut physical = KVec::from_elem(0u64, pages, GFP_KERNEL)?;
+        if pages == 0 {
+            return Ok(physical);
+        }
+        {
+            // SAFETY: See `lock_vm()`, and `translate_iova()` for why the VM's reservation
+            // suffices.
+            let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
+            vm_exec
+                .unique_gpuvm
+                .data()
+                .page_table
+                .translate_pages(start..end, &mut physical)?;
+        }
+        for frame in physical.iter_mut() {
+            *frame |= offset;
+        }
+        Ok(physical)
+    }
+
+    /// [`Self::translate_iova`] for each of `addresses`, under one lock.
+    pub(crate) fn translate_each(&self, addresses: &[u64]) -> Result<KVec<u64>> {
+        let mut physical = KVec::with_capacity(addresses.len(), GFP_KERNEL)?;
+        // SAFETY: As in `translate_pages()`.
+        let mut vm_exec = unsafe { self.gpuvm.exec_lock_vm(None, false)? };
+        let page_table = &mut vm_exec.unique_gpuvm.data().page_table;
+        for &address in addresses {
+            physical.push(page_table.translate_iova(address)?, GFP_KERNEL)?;
+        }
+        Ok(physical)
     }
 
     /// Returns the dummy GEM object used to hold the shared DMA reservation locks
@@ -3969,21 +4123,21 @@ impl Uat {
 
     /// Binds a `Vm` to a slot, preferring the last used one.
     pub(crate) fn bind(&self, vm: &Vm) -> Result<VmBind> {
-        // T8152 uses the module-1134 M5 execution-context leases (`mmu::t8152`); the slot
-        // allocator would claim contexts the leases own.
-        if self.inner.firmware.is_no_peer() {
-            return Err(ENOTSUPP);
-        }
         self.bind_inner(vm, true)
     }
 
     /// Binds a VM without waiting for another slot owner to retire.
-    #[cfg(CONFIG_DRM_ASAHI_G15)]
+    #[cfg(any(CONFIG_DRM_ASAHI_G15, CONFIG_DRM_ASAHI_G14_V27_2))]
     pub(crate) fn try_bind(&self, vm: &Vm) -> Result<VmBind> {
         self.bind_inner(vm, false)
     }
 
     fn bind_inner(&self, vm: &Vm, wait: bool) -> Result<VmBind> {
+        // T8152 uses the module-1134 M5 execution-context leases (`mmu::t8152`); the slot
+        // allocator would claim contexts the leases own.
+        if self.inner.firmware.is_no_peer() {
+            return Err(ENOTSUPP);
+        }
         self.inner.check_m4()?;
         let mut binding = vm.binding.lock();
         self.inner.check_m4()?;
@@ -4689,10 +4843,6 @@ mod execution_context_tests {
     }
 }
 
-/// The word GPU firmware 27.2 on G14 exchanges through the handoff region's magic fields.
-#[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-const MAGIC_G14_V27_2: u64 = 0x4b1d000000000003;
-
 /// Address bits covered by one second-level (L2) UAT table entry (2048 * 16 KiB = 32 MiB).
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 const UAT_L2_SHIFT: usize = UAT_PGBIT + (UAT_PGBIT - 3);
@@ -4820,13 +4970,13 @@ impl FirmwareWindow {
 
     /// Announces the host to the firmware; call just before starting the ASC.
     pub(crate) fn announce(&self) {
-        self.handoff().magic_ap.store(MAGIC_G14_V27_2, Ordering::Release);
+        self.handoff().magic_ap.store(FW_BOOT_MAGIC_V3, Ordering::Release);
         fence(Ordering::SeqCst);
     }
 
     /// Whether the firmware has answered the announcement.
     pub(crate) fn answered(&self) -> bool {
-        self.handoff().magic_fw.load(Ordering::Acquire) == MAGIC_G14_V27_2
+        self.handoff().magic_fw.load(Ordering::Acquire) == FW_BOOT_MAGIC_V3
     }
 
     /// Whether the firmware still names the shared table and context 0 as installed.
