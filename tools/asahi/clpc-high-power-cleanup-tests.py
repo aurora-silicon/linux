@@ -90,6 +90,7 @@ struct apple_clpc {
     struct cluster clusters[2];
     struct vote vote[APPLE_CLPC_RAILS];
     void *pmc, *debugfs, *covered;
+    uint64_t *win_wall;
     int policy_nb, power_mw, sustained_power_mw;
 };
 static void __attribute__((unused)) *cpu_possible_mask;
