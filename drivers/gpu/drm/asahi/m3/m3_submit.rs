@@ -472,14 +472,22 @@ impl queue::Queue for Queue {
                     pr_err!("M3 compute translation rejected {:?}: stream={:#x}..{:#x} helper={:?} samplers={} heap={:#x}\n",e,payload.control_stream_base,payload.control_stream_end,payload.helper,payload.sampler_count,payload.sampler_heap);
                     EINVAL
                 })?;
+            let timestamps = [Destination::resolve(objects, payload.timestamps.start)?,
+                              Destination::resolve(objects, payload.timestamps.end)?, None, None];
+            // A zero-length compute control stream has no CDM work to submit to firmware.
+            if c.is_empty() {
+                if timestamps[0].is_some() || timestamps[1].is_some() {
+                    return Err(EINVAL);
+                }
+                continue;
+            }
             // The launch check decodes the 26.x G15 CDM launch format; G14 streams differ.
             #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
             if self.preempt_alloc.is_none() {
                 crate::m3::m3_client::check_compute_launches(&self.vm,&AddressSpace::new(&self.vm),c.control_stream_base,c.control_stream_end)?;
             }
             resources.push(CommandResources {
-                timestamps: [Destination::resolve(objects, payload.timestamps.start)?,
-                             Destination::resolve(objects, payload.timestamps.end)?, None, None],
+                timestamps,
                 attachments: [flushes, Attachments::EMPTY],
                 wide_visibility,
             }, GFP_KERNEL)?;
