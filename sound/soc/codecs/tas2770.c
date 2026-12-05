@@ -672,8 +672,11 @@ static int tas2770_hwmon_is_fault(struct tas2770_priv *tas2770, long *result)
 		*result = true;
 		return 0;
 	}
+	if (ret)
+		return ret;
 
-	return ret;
+	*result = false;
+	return 0;
 }
 
 static umode_t tas2770_hwmon_is_visible(const void *data,
