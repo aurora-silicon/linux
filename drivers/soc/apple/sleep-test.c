@@ -900,6 +900,7 @@ static int apple_sleep_test_quiesced_stop(void *data)
  */
 static void apple_sleep_test_coproc_quiesced(struct kunit *test)
 {
+	static const struct apple_sleep_ops empty_ops = {};
 	struct apple_sleep_test_coproc_state *st;
 	struct apple_sleep_test_quiesced_cb cb = {};
 	struct apple_sleep_coproc *c;
@@ -911,24 +912,24 @@ static void apple_sleep_test_coproc_quiesced(struct kunit *test)
 		st->saved_sleep = apple_sleep;
 		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
 		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->soc.ops = &empty_ops;
 		st->sleep.soc = &st->soc;
 		apple_sleep = &st->sleep;
+
+		/*
+		 * Populate slot 0 directly (apple_sleep_coproc_register() checks EL2),
+		 * using an unmapped non-NULL ASC sentinel so any MMIO touch would fault.
+		 */
+		c = &apple_sleep_coprocs[0];
+		c->dev = &st->dummy_dev;
+		c->asc = (void __iomem *)0x1000;
+		c->last_check = apple_sleep_test_quiesced_check;
+		c->last_stop = apple_sleep_test_quiesced_stop;
+		c->data = &cb;
+		c->ps = T8122_PS_SIO_CPU;
 	}
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
-
-	/* Use an unmapped non-NULL ASC sentinel: any MMIO touch would fault. */
-	KUNIT_ASSERT_EQ(test,
-			apple_sleep_coproc_register(&st->dummy_dev, (void __iomem *)0x1000,
-						    false, apple_sleep_test_quiesced_stop, &cb),
-			0);
-	KUNIT_ASSERT_EQ(test,
-			apple_sleep_coproc_set_last_check(&st->dummy_dev,
-							  apple_sleep_test_quiesced_check),
-			0);
-	c = apple_sleep_coproc_find(&st->dummy_dev);
-	KUNIT_ASSERT_NOT_NULL(test, c);
-	c->ps = T8122_PS_SIO_CPU;
 
 	apple_sleep_coproc_set_quiesced(&st->dummy_dev);
 	KUNIT_EXPECT_TRUE(test, c->ready);
