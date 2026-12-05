@@ -214,7 +214,7 @@ impl Queue {
         }
         let credit = QueueCredit::acquire(&usage)?;
         let timeline = Timeline::new()?;
-        let scheduler = Scheduler::new(&gpu.shared.dev)?;
+        let scheduler = Scheduler::new(&gpu.shared.dev, gpu.cfg.gpu_generation >= 16)?;
         let state = Arc::new(
             QueueState {
                 priority,

@@ -35,7 +35,7 @@ def function(text, name):
 queue_methods = '\n'.join(function(queue_source, name) for name in ['cancel', 'check', 'cancelled_through', 'is_compute_retired'])
 methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
 push_method = function_from(source, 'pub(crate) fn push(&mut self, job: Arc<Job>')
-sched_new_method = function_from(source, 'pub(crate) fn new(dev: &device::Device)')
+sched_new_method = function_from(source, 'pub(crate) fn new(dev: &device::Device, highpri_submit: bool)')
 fence_methods = '\n'.join(function(fence_source, name) for name in ['dependency_status', 'check_dependencies', 'wait_dependencies'])
 harness = r'''
 #![allow(dead_code)]
@@ -649,6 +649,7 @@ mod scheduler_new_check {
     thread_local! {
         static CLUSTER_WEIGHT: Cell<u32> = const { Cell::new(4) };
         static HIGHPRI_CALLS: Cell<u32> = const { Cell::new(0) };
+        static NORMAL_CALLS: Cell<u32> = const { Cell::new(0) };
         static RESTRICT_CALLS: Cell<u32> = const { Cell::new(0) };
     }
     mod device { pub struct Device; }
@@ -669,6 +670,10 @@ mod scheduler_new_check {
         impl OwnedQueue {
             pub fn new_ordered_highpri_reclaim(_name: &str) -> Result<Self> {
                 HIGHPRI_CALLS.with(|c| c.set(c.get() + 1));
+                Ok(Self)
+            }
+            pub fn new_ordered_reclaim(_name: &str) -> Result<Self> {
+                NORMAL_CALLS.with(|c| c.set(c.get() + 1));
                 Ok(Self)
             }
             pub fn restrict(&self, _mask: Cpumask) -> Result {
@@ -716,18 +721,36 @@ mod scheduler_new_check {
         SCHED_NEW_METHOD
     }
     #[test]
-    fn scheduler_new_uses_highpri_ordered_wq_and_restricts_only_multicpu_clusters() {
+    fn scheduler_new_gates_highpri_wq_and_restricts_only_multicpu_clusters() {
         HIGHPRI_CALLS.with(|c| c.set(0));
+        NORMAL_CALLS.with(|c| c.set(0));
         RESTRICT_CALLS.with(|c| c.set(0));
+
+        // G16+ path: WQ_HIGHPRI on multi-CPU cluster restricts to cluster; single-CPU stays unrestricted.
         CLUSTER_WEIGHT.with(|c| c.set(4));
-        let _s = Scheduler::new(&device::Device).unwrap();
+        let _s = Scheduler::new(&device::Device, true).unwrap();
         assert_eq!(HIGHPRI_CALLS.with(Cell::get), 1);
+        assert_eq!(NORMAL_CALLS.with(Cell::get), 0);
         assert_eq!(RESTRICT_CALLS.with(Cell::get), 1);
 
         CLUSTER_WEIGHT.with(|c| c.set(1));
-        let _s2 = Scheduler::new(&device::Device).unwrap();
+        let _s2 = Scheduler::new(&device::Device, true).unwrap();
         assert_eq!(HIGHPRI_CALLS.with(Cell::get), 2);
+        assert_eq!(NORMAL_CALLS.with(Cell::get), 0);
         assert_eq!(RESTRICT_CALLS.with(Cell::get), 1, "single-CPU cluster stays unrestricted");
+
+        // G15 (J516s) path: keeps saved normal-priority ordered reclaim queue.
+        CLUSTER_WEIGHT.with(|c| c.set(6));
+        let _s3 = Scheduler::new(&device::Device, false).unwrap();
+        assert_eq!(HIGHPRI_CALLS.with(Cell::get), 2);
+        assert_eq!(NORMAL_CALLS.with(Cell::get), 1);
+        assert_eq!(RESTRICT_CALLS.with(Cell::get), 2);
+
+        CLUSTER_WEIGHT.with(|c| c.set(1));
+        let _s4 = Scheduler::new(&device::Device, false).unwrap();
+        assert_eq!(HIGHPRI_CALLS.with(Cell::get), 2);
+        assert_eq!(NORMAL_CALLS.with(Cell::get), 2);
+        assert_eq!(RESTRICT_CALLS.with(Cell::get), 2, "single-CPU cluster stays unrestricted");
         let _ = (Mutex::new(()), ArcNew, Ordering::Relaxed);
     }
 }
