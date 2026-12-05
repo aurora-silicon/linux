@@ -12,6 +12,8 @@
 #define MMCF_USER_16K	0x4	/* experimental, immutable mm table geometry */
 #define MMCF_USER_64K	0x8	/* internal geometry; larger user ABI not enabled */
 #define MMCF_USER_GRANULE (MMCF_USER_4K | MMCF_USER_16K | MMCF_USER_64K)
+#define MMCF_TPIDRRO_CPU_BIT	4
+#define MMCF_TPIDRRO_CPU	(1UL << MMCF_TPIDRRO_CPU_BIT) /* opt-in TPIDRRO_EL0 CPU index */
 #define USER_ASID_BIT	48
 #define USER_ASID_FLAG	(UL(1) << USER_ASID_BIT)
 
@@ -26,8 +28,8 @@
 extern bool arm64_user4k_on;
 
 /*
- * Mixed-granule userspace is built in but experimental: it stays off unless
- * the kernel is booted with user4k=on. Fixed once early parameters are parsed.
+ * Mixed-granule userspace is on unless the kernel is booted with user4k=off.
+ * Fixed once early parameters are parsed.
  */
 static inline bool user4k_enabled(void)
 {
@@ -43,7 +45,7 @@ static inline bool user4k_enabled(void)
 
 /*
  * Validate a page-size request for a later exec. Zero selects the native
- * granule; an alternative needs user4k=on and CPU support. Pure for KUnit.
+ * granule; an alternative needs user4k enabled and CPU support. Pure for KUnit.
  */
 static inline int arm64_exec_page_size_request(unsigned long size, bool enabled,
 					       bool has_4k, bool has_16k)
