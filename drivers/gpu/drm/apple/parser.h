@@ -184,6 +184,8 @@ struct dcp_display_mode {
 	 * only, outside the external SDR path
 	 */
 	bool sdr_unsafe;
+	/* The firmware lists the mode's color element as DSC required */
+	bool color_needs_dsc;
 	/* The firmware score of the timing */
 	s64 score;
 	/* The sync polarity flags of the timing, if it reports them */

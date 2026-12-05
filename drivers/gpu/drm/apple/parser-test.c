@@ -253,6 +253,39 @@ static void parser_tiled_size_keeps_dsc_modes(struct kunit *test)
 	kfree(modes);
 }
 
+/* The mode records whether the color element it uses is DSC required. */
+static void parser_color_needs_dsc(struct kunit *test)
+{
+	struct parser_record record = valid_record(7, 10);
+	struct dcp_display_mode *modes;
+	struct parser_blob *blob;
+	unsigned int count;
+
+	blob = make_blob(test, &record, 1);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	modes = parse_blob(blob, &count, 0, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, 1U);
+	KUNIT_EXPECT_FALSE(test, modes[0].color_needs_dsc);
+	kfree(modes);
+
+	record.dsc_required = true;
+	blob = make_blob(test, &record, 1);
+	KUNIT_ASSERT_NOT_NULL(test, blob);
+	modes = parse_blob(blob, &count, 0, false);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, 1U);
+	KUNIT_EXPECT_TRUE(test, modes[0].color_needs_dsc);
+	kfree(modes);
+
+	/* A tiled half drops the list, and with it the flag. */
+	modes = parse_blob_tiled(blob, &count, 1920, 1080);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, modes);
+	KUNIT_ASSERT_EQ(test, count, 1U);
+	KUNIT_EXPECT_FALSE(test, modes[0].color_needs_dsc);
+	kfree(modes);
+}
+
 static void parser_score_presence(struct kunit *test)
 {
 	struct parser_record records[] = { valid_record(7, 100), valid_record(8, 0) };
@@ -2474,6 +2507,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_color_target),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
+	KUNIT_CASE(parser_color_needs_dsc),
 	KUNIT_CASE(parser_score_presence),
 	KUNIT_CASE(parser_legacy_ties),
 	KUNIT_CASE(parser_color_presence),
