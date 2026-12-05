@@ -14,7 +14,7 @@ DRIVER = 'drivers/soc/apple/rtkit.c'
 
 
 def function(source, name):
-    match = re.search(r'^(?:static )?(?:void|int) ' + name + r'\(', source, re.M)
+    match = re.search(r'^(?:static )?(?:void|int|bool) ' + name + r'\(', source, re.M)
     assert match, name
     opening = source.index('{', match.end())
     depth, end = 1, opening + 1
@@ -43,6 +43,13 @@ typedef uint8_t u8; typedef uint64_t u64; typedef uint32_t u32;
 #define cmpxchg(p,o,n) __sync_val_compare_and_swap((p),(o),(n))
 #define spin_lock_irqsave(l,f) ((void)(l), (f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(l), (void)(f))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+enum apple_rtkit_ioreport_state {
+ APPLE_RTKIT_IOREPORT_IDLE = 0,
+ APPLE_RTKIT_IOREPORT_WAITING,
+ APPLE_RTKIT_IOREPORT_TIMED_OUT,
+};
 struct apple_rtkit_shmem { size_t size; };
 struct mailbox { int rx_lock; void (*rx)(void); };
 struct delayed_work { int pending; };
@@ -52,6 +59,8 @@ struct apple_rtkit {
  struct apple_rtkit_shmem oslog_buffer, syslog_buffer, ioreport_buffer, crashlog_buffer;
  struct apple_rtkit_shmem kdebug_buffer0, kdebug_buffer1, coreanalytics_buffer, pmp_aux_buffer;
  int sync_ack_fifo;
+ int ioreport_lock, ioreport_state_lock;
+ enum apple_rtkit_ioreport_state ioreport_state;
  bool sync_syslog_ack, oslog_inherited, syslog_inherited, crashlog_inherited, crashed, shutting_down;
  bool oslog_echo;
  u64 oslog_owed;
@@ -62,7 +71,7 @@ struct apple_rtkit {
  unsigned long endpoints[4], started[4];
  char *syslog_msg_buffer;
  size_t syslog_n_entries, syslog_msg_size;
- int epmap_completion, iop_pwr_ack_completion, ap_pwr_ack_completion, coreanalytics_completion;
+ int epmap_completion, iop_pwr_ack_completion, ap_pwr_ack_completion, coreanalytics_completion, ioreport_completion;
  struct delayed_work crashlog_late_work;
 };
 static unsigned sent, warnings, errors, requests, detachments, flushes, freed, checks;
@@ -74,10 +83,12 @@ static bool of_machine_is_compatible(const char *s)
 #define kfifo_reset(f) (*(f)=0)
 #define dev_dbg(...) ((void)0)
 #define dev_warn(...) (++warnings)
+#define dev_warn_ratelimited(...) (++warnings)
 #define dev_err(...) (++errors)
 static void set_bit(unsigned n, unsigned long *b) { b[n/64] |= 1UL << (n%64); }
 static void bitmap_zero(unsigned long *b, unsigned n) { memset(b,0,n/8); }
 static void reinit_completion(int *c) { *c=0; }
+static void complete(int *c) { *c=1; }
 static void complete_all(int *c) { *c=1; }
 static void apple_rtkit_rx(void) {}
 static void apple_rtkit_detach_rx(struct apple_rtkit *r) { ++detachments; r->shutting_down=true; }
@@ -173,12 +184,16 @@ def main():
         constants += '\n#define APPLE_RTKIT_OSLOG_LOG 2\n'
     # The session reset reinit() and a cold restart share, where the driver has one.
     names = ['apple_rtkit_oslog_rx', 'apple_rtkit_mark_running']
+    # The echo's predicate, where the receiver is built on one.
+    if 'static bool apple_rtkit_oslog_echoed(' in source:
+        names[:0] = ['apple_rtkit_oslog_unanswered', 'apple_rtkit_oslog_echoed']
     if 'static void apple_rtkit_reset_session(' in source:
         names.append('apple_rtkit_reset_session')
     names.append('apple_rtkit_reinit')
     bodies = '\n'.join(function(source, name) for name in names)
     if args.mutate == 'admission':
         bodies = bodies.replace('(!rtk->oslog_buffer.size && !rtk->oslog_inherited)', 'false')
+        bodies = bodies.replace('(rtk->oslog_buffer.size || rtk->oslog_inherited)', 'true')
     elif args.mutate == 'channel':
         bodies = bodies.replace('(msg & APPLE_RTKIT_OSLOG_LOG_RESERVED)', 'false')
     elif args.mutate == 'counter':
