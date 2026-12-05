@@ -71,6 +71,8 @@ struct apple_isp {
 	bool ipc_quiescing;
 	bool fw_idle;
 	struct delayed_work fw_idle_work;
+	struct delayed_work fw_recover_work;
+	bool fw_recovering;
 	struct isp_channel *chan_io, *chan_sm, *chan_tm, *chan_bt;
 	struct isp_channel *ipc_stale;
 	bool ipc_failed;
