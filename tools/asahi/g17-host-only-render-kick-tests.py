@@ -126,6 +126,8 @@ def build_harness(mutation=None):
         )
     elif mutation == 'hold-locks-in-finish':
         direct_fin = direct_fin.replace('self.m5_outer = None;', '', 1)
+    elif mutation is not None:
+        raise SystemExit(f'unknown mutation: {mutation}')
 
     powered_ok = (
         'try_read32(G17_HOST_IRQ_SUMMARY)? & G17_HOST_POWERED != 0' in powered_fn

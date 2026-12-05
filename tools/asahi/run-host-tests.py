@@ -526,7 +526,9 @@ ASAHI_TESTS = {
                                    'unconditional-changed-notify',
                                    'skip-generation-bump'), []),
     'g17-host-only-render-kick-tests.py': [([], PASS)]
-        + mutations('--mutation', ('skip-stamp-check',
+        + mutations('--mutation', ('skip-pre-stamp-check',
+                                   'skip-post-stamp-check',
+                                   'skip-post-powered-check',
                                    'missing-fence-before-mmio',
                                    'doorbell-in-host-only-finish',
                                    'skip-outer-published-flag',
