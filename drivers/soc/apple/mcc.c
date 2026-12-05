@@ -73,6 +73,8 @@ struct apple_mcc_hw {
 	bool dcs_lp;
 	/* T8132: enable per-channel DCS_CTL dynamic power gating from optional DT windows. */
 	bool dcs_pg;
+	/* T8132: flush and power off the retained SLC planes across suspend-to-idle. */
+	bool s2idle_slc_off;
 };
 
 static const struct apple_mcc_hw apple_mcc_t8103_hw = { .dcs_lp = true };
@@ -80,6 +82,7 @@ static const struct apple_mcc_hw apple_mcc_t8122_hw = { .retained = true };
 static const struct apple_mcc_hw apple_mcc_t8132_hw = {
 	.retained = true,
 	.dcs_pg = true,
+	.s2idle_slc_off = true,
 };
 static const struct apple_mcc_hw apple_mcc_t8140_hw = { };
 /* T8142 and T6041 have no skip-mcc-off-to-s2r: the ways go off for a deep sleep. */
@@ -102,6 +105,7 @@ struct apple_mcc {
 	bool dcs_pg_sleep_restored;
 	bool enabled;
 	bool retained;
+	bool s2idle_slc_off;
 	/*
 	 * T8142 and T6041: a deep sleep also turns the cache's ways off, where no
 	 * skip-mcc-off-to-s2r is set, and the wake puts the boot's way count back.
@@ -614,6 +618,7 @@ static int apple_mcc_probe(struct platform_device *pdev)
 	mcc->boot_dma.dev = dev;
 	mcc->boot_dma.lost = apple_mcc_boot_dma_lost;
 	mcc->retained = hw->retained;
+	mcc->s2idle_slc_off = hw->s2idle_slc_off;
 	mcc->ways_off = hw->ways_off;
 	while (platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes)) {
 		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, mcc->nr_planes);
@@ -718,7 +723,8 @@ static int apple_mcc_suspend_locked(struct device *dev)
 
 	if (mcc->dcs_lp)
 		return 0;
-	s2idle_slc = !via_fw && mcc->retained && mcc->enabled &&
+	s2idle_slc = !via_fw && mcc->retained && mcc->s2idle_slc_off &&
+		     mcc->enabled &&
 		     pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
 	if (!via_fw && !s2idle_slc)
 		return 0;

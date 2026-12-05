@@ -280,13 +280,17 @@ static void apple_mcc_test_t8132_s2idle_slc(struct kunit *test)
 	mcc->dev = kunit_device_register(test, "apple-mcc-s2idle-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
 	dev_set_drvdata(mcc->dev, mcc);
-	mcc->retained = true;
+	mcc->retained = apple_mcc_t8132_hw.retained;
+	mcc->s2idle_slc_off = apple_mcc_t8132_hw.s2idle_slc_off;
 	mcc->enabled = true;
 	mcc->nr_planes = 2;
 	mcc->nr_dcs_ctl = 4;
 	for (ch = 0; ch < 4; ch++)
 		ctx->dcs_ctl_val[ch] = 0x07070100U;
 	test->priv = ctx;
+
+	KUNIT_EXPECT_TRUE(test, apple_mcc_t8132_hw.s2idle_slc_off);
+	KUNIT_EXPECT_FALSE(test, apple_mcc_t8122_hw.s2idle_slc_off);
 
 	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
 				   apple_mcc_test_dcs_ctl_read);
@@ -301,7 +305,7 @@ static void apple_mcc_test_t8132_s2idle_slc(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
 	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
 
-	/* s2idle powers off SLC while keeping DCS dynamic power gating active. */
+	/* T8132 s2idle powers off SLC while keeping DCS dynamic power gating active. */
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
 	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 1U);
@@ -335,6 +339,20 @@ static void apple_mcc_test_t8132_s2idle_slc(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, mcc->enabled);
 	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
 	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+
+	/* T8122 is retained for deep sleep but must not power off SLC in s2idle. */
+	ctx->t8132_disable_ret = 0;
+	mcc->retained = apple_mcc_t8122_hw.retained;
+	mcc->s2idle_slc_off = apple_mcc_t8122_hw.s2idle_slc_off;
+	KUNIT_EXPECT_TRUE(test, mcc->retained);
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 2U);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
 
 	pm_suspend_target_state = saved_target;
 #endif
