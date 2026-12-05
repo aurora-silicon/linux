@@ -1924,7 +1924,8 @@ impl File {
         let cmdbuf_size = data.cmdbuf_size as usize;
         let guarded = gpu.as_any().is::<crate::g17::Gpu>() || gpu.tracked_submission();
         // Once G17 output syncobjs are resolved, its queue must install a fence
-        // on every failure. Take the fallible userspace snapshot before that point,
+        // on every failure but a refusal (ENOMEM, ENOSPC), which leaves them
+        // untouched (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED). Take the fallible userspace snapshot before that point,
         // staging into a buffer taken from the queue's reusable cache so user
         // copies never execute under `queue.lock()`.
         let mut cmdbuf = if guarded {

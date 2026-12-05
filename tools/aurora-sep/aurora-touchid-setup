@@ -573,6 +573,8 @@ def live_identity(tree):
         policy = item.with_name('local-policy-manifest')
         if b'apple,sep' not in item.read_bytes().split(b'\0') or not policy.exists():
             continue
+        if not enabled(item.parent, tree):
+            continue
         try:
             properties = manifest(policy.read_bytes()).get(b'MANP', {})
         except Refused:
@@ -748,6 +750,16 @@ def enabled(node, tree):
         if node == tree or node == node.parent:
             return True
         node = node.parent
+
+
+def sep_present(tree):
+    """Whether the device tree has an enabled Secure Enclave node."""
+    for item in tree.rglob('compatible'):
+        if b'apple,sep' not in item.read_bytes().split(b'\0'):
+            continue
+        if enabled(item.parent, tree):
+            return True
+    return False
 
 
 def sensor_names(tree):
@@ -1007,6 +1019,12 @@ def setup(read, device, extractor, tree, firmware, state, run, *, check=False, t
         if not check:
             private_directory(state)
             record(state, result, [])
+        return result
+    has_sep = sep_present(tree)
+    result['sep'] = has_sep
+    if not has_sep:
+        result['status'] = 'no-sep'
+        log('this Mac has no enabled SEP node in its device tree; Touch ID is unavailable')
         return result
     identity = live_identity(tree)
     result['identity_known'] = None not in identity

@@ -613,8 +613,11 @@ apple_connector_detect(struct drm_connector *connector, bool force)
 		return connector_status_connected;
 	if (connector->force == DRM_FORCE_OFF)
 		return connector_status_disconnected;
-	return dcp_connector_connected(apple_connector) ?
-		connector_status_connected : connector_status_disconnected;
+	if (dcp_connector_connected(apple_connector))
+		return connector_status_connected;
+	if (force)
+		dcp_typec_probe_dropped(apple_connector);
+	return connector_status_disconnected;
 }
 
 void apple_connector_queue_release_crtc(struct apple_connector *apple_connector)
@@ -2050,23 +2053,7 @@ static int apple_probe_per_dcp(struct device *dev,
 			interchange = supports_interchange &&
 				      (zpos <= 1 || surf != top_surf);
 
-			/*
-			 * T8142 and T6041 run firmware 27 outside the H17G
-			 * profile and blend XRGB's fourth byte as straight
-			 * alpha all the same (on AGX, B8G8R8X8 leaves PBE
-			 * Swizzle A at channel 0, storing X = R and turning
-			 * R = 0 blues and cyans black on the panel).
-			 */
-			bool xrgb_is_alpha =
-				dcp_data->hw.iomfb_method_profile ==
-					DCP_IOMFB_METHODS_H17G ||
-				(dcp_data->fw_compat == DCP_FIRMWARE_V_27_0 &&
-				 (of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t8142-dcp") ||
-				  of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t6041-dcp") ||
-				  of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t6041-dcpext")));
+			bool xrgb_is_alpha = dcp_xrgb_is_alpha(dcp_data);
 
 			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
 							supports_l10r,
@@ -2092,8 +2079,7 @@ static int apple_probe_per_dcp(struct device *dev,
 
 		ind_plane = apple_plane_init(drm, 1U << num, dcp_data->camera_ind.surf,
 					     supports_l10r, supports_xrgb2101010,
-					     dcp_data->hw.iomfb_method_profile ==
-						     DCP_IOMFB_METHODS_H17G,
+					     dcp_xrgb_is_alpha(dcp_data),
 					     DRM_PLANE_TYPE_OVERLAY, false,
 					     supports_premultiplied,
 					     dcp_is_ext26(dcp_data),
@@ -2462,13 +2448,13 @@ static bool apple_dcp_usable(struct device_node *np)
 	       (!of_device_is_compatible(np, "apple,t6041-dcpext") ||
 		dcp_t6041_ext_enabled()) &&
 	       /*
-		* The T8132 main DCP is the M4 backend's on its 26.6.2
-		* firmware path, and the firmware-27 backend's wherever the
-		* boot loader handed it over with the 27.2 image and its
-		* clocks, on any board (see dcp_check_firmware_version()).
+		* The T8132 main DCP is the M4 backend's when its own node
+		* carries an M4 retained handoff, and the firmware-27 backend's
+		* when the boot loader handed it over with the 27.2 image and
+		* its clocks, on any board (see dcp_check_firmware_version()).
 		*/
 	       (!of_device_is_compatible(np, "apple,t8132-dcp") ||
-		apple_t8132_firmware_path() || apple_t8132_dcp_v27_2(np)) &&
+		apple_t8132_dcp_m4_ready(np) || apple_t8132_dcp_v27_2(np)) &&
 	       /*
 		* A T8132 dcpext the M4 backend adopts is no component: its
 		* outputs are t8132_ext_drm.c's. One on the 27.2 image is a pipe.

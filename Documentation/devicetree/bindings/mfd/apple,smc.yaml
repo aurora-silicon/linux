@@ -77,6 +77,11 @@ properties:
   gpio-low:
     $ref: /schemas/gpio/apple,smc-gpio.yaml
 
+  gpio-pcio:
+    description:
+      The pcIO outputs beside a gP bank in "gpio" (a board that has both).
+    $ref: /schemas/gpio/apple,smc-pcio-gpio.yaml
+
   reboot:
     $ref: /schemas/power/reset/apple,smc-reboot.yaml
 

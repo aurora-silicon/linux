@@ -200,6 +200,132 @@ static void apple_spi_test_irq_wakes_tx_thread(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_XFER), 0);
 }
 
+/*
+ * Wide-word packing selects 32-bit or 16-bit FIFO words only for 8-bit
+ * MSB-first transfers longer than one FIFO. Short, odd, LSB-first and
+ * explicitly wide transfers stay unpacked.
+ */
+static void apple_spi_test_pack_bytes_selection(struct kunit *test)
+{
+	struct spi_device dev = { .mode = SPI_CPHA };
+	struct spi_transfer xfer = { .bits_per_word = 8, .len = 16384 };
+
+	KUNIT_EXPECT_EQ(test, apple_spi_pack_bytes(&dev, &xfer), 4U);
+
+	xfer.len = 29184;
+	KUNIT_EXPECT_EQ(test, apple_spi_pack_bytes(&dev, &xfer), 4U);
+
+	xfer.len = 34;
+	KUNIT_EXPECT_EQ(test, apple_spi_pack_bytes(&dev, &xfer), 2U);
+
+	/* Negative controls: short, odd, LSB-first, and explicit wide words. */
+	xfer.len = APPLE_SPI_FIFO_DEPTH;
+	KUNIT_EXPECT_EQ(test, apple_spi_pack_bytes(&dev, &xfer), 0U);
+
+	xfer.len = 23;
+	KUNIT_EXPECT_EQ(test, apple_spi_pack_bytes(&dev, &xfer), 0U);
+
+	xfer.len = 16384;
+	dev.mode = SPI_CPHA | SPI_LSB_FIRST;
+	KUNIT_EXPECT_EQ(test, apple_spi_pack_bytes(&dev, &xfer), 0U);
+
+	dev.mode = 0;
+	xfer.bits_per_word = 16;
+	KUNIT_EXPECT_EQ(test, apple_spi_pack_bytes(&dev, &xfer), 0U);
+
+	xfer.bits_per_word = 32;
+	KUNIT_EXPECT_EQ(test, apple_spi_pack_bytes(&dev, &xfer), 0U);
+}
+
+/*
+ * A 128-byte RX transfer packed into 32-bit words drains in 4 threshold
+ * IRQs (32 bytes per IRQ) instead of 16, preserving MSB-first byte order
+ * even into an unaligned buffer.
+ */
+static void apple_spi_test_irq_packed_rx_reduces_irqs(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	u8 *raw = kunit_kzalloc(test, 130, GFP_KERNEL);
+	u8 *buf;
+	unsigned int irqs = 0;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	buf = raw + 1; /* intentionally unaligned */
+
+	spi->active = true;
+	spi->bytes_per_word = 4;
+	spi->pack_be = true;
+	spi->rx_ptr = buf;
+	spi->remaining_rx = 128 / 4;
+	spi->xfer_flags = APPLE_SPI_XFER_RXCOMPLETE;
+	reg_write(spi, APPLE_SPI_RXDATA, 0x11223344);
+	reg_write(spi, APPLE_SPI_IE_FIFO, APPLE_SPI_FIFO_RXTHRESH);
+	reg_write(spi, APPLE_SPI_IE_XFER, APPLE_SPI_XFER_RXCOMPLETE);
+
+	while (spi->remaining_rx) {
+		apple_spi_test_fifo_level(spi, 0, APPLE_SPI_FIFO_DEPTH / 2);
+		reg_write(spi, APPLE_SPI_IF_FIFO, APPLE_SPI_FIFO_RXTHRESH);
+		KUNIT_EXPECT_EQ(test, apple_spi_irq(0, spi), IRQ_HANDLED);
+		irqs++;
+	}
+
+	KUNIT_EXPECT_EQ(test, irqs, 4U);
+	KUNIT_EXPECT_EQ(test, spi->remaining_rx, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, spi->rx_ptr, (void *)(buf + 128));
+	KUNIT_EXPECT_EQ(test, raw[0], 0);
+	KUNIT_EXPECT_EQ(test, raw[129], 0);
+	for (i = 0; i < 128; i += 4) {
+		KUNIT_EXPECT_EQ(test, buf[i + 0], 0x11);
+		KUNIT_EXPECT_EQ(test, buf[i + 1], 0x22);
+		KUNIT_EXPECT_EQ(test, buf[i + 2], 0x33);
+		KUNIT_EXPECT_EQ(test, buf[i + 3], 0x44);
+	}
+}
+
+/*
+ * Packed 32-bit and 16-bit TX refills emit big-endian words so MSB-first
+ * serialization matches byte-by-byte transmission. Unpacked native 32-bit
+ * transfers remain in host word order.
+ */
+static void apple_spi_test_packed_tx_and_native_word_order(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	const u8 bytes[9] = { 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x12, 0x34, 0x56, 0x78 };
+	const void *ptr;
+	u32 left;
+	u32 native_word = 0xdeadbeef;
+
+	/* Packed 32-bit BE from an unaligned buffer. */
+	spi->pack_be = true;
+	ptr = bytes + 1;
+	left = 2;
+	apple_spi_test_fifo_level(spi, APPLE_SPI_FIFO_DEPTH - 1, 0);
+	apple_spi_tx(spi, &ptr, &left, 4);
+	KUNIT_EXPECT_EQ(test, left, 1U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_TXDATA), 0xaabbccddU);
+	apple_spi_tx(spi, &ptr, &left, 4);
+	KUNIT_EXPECT_EQ(test, left, 0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_TXDATA), 0x12345678U);
+
+	/* Packed 16-bit BE from an unaligned buffer. */
+	ptr = bytes + 1;
+	left = 1;
+	apple_spi_test_fifo_level(spi, APPLE_SPI_FIFO_DEPTH - 1, 0);
+	apple_spi_tx(spi, &ptr, &left, 2);
+	KUNIT_EXPECT_EQ(test, left, 0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_TXDATA), 0xaabbU);
+
+	/* Negative control: explicit 32-bit transfer keeps native host word order. */
+	spi->pack_be = false;
+	ptr = &native_word;
+	left = 1;
+	apple_spi_test_fifo_level(spi, APPLE_SPI_FIFO_DEPTH - 1, 0);
+	apple_spi_tx(spi, &ptr, &left, 4);
+	KUNIT_EXPECT_EQ(test, left, 0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_TXDATA), 0xdeadbeefU);
+}
+
 static struct kunit_case apple_spi_test_cases[] = {
 	KUNIT_CASE(apple_spi_test_irq_refills_tx),
 	KUNIT_CASE(apple_spi_test_irq_wakes_tx_thread),
@@ -208,6 +334,9 @@ static struct kunit_case apple_spi_test_cases[] = {
 	KUNIT_CASE(apple_spi_test_irq_completes_transfer),
 	KUNIT_CASE(apple_spi_test_irq_ignores_disabled_flags),
 	KUNIT_CASE(apple_spi_test_irq_after_timeout),
+	KUNIT_CASE(apple_spi_test_pack_bytes_selection),
+	KUNIT_CASE(apple_spi_test_irq_packed_rx_reduces_irqs),
+	KUNIT_CASE(apple_spi_test_packed_tx_and_native_word_order),
 	{}
 };
 
