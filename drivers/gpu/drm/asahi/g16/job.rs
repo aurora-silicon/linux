@@ -794,12 +794,16 @@ pub(crate) struct Scheduler {
 
 impl Scheduler {
     pub(crate) fn new(dev: &device::Device) -> Result<Self> {
-        // Keep drm_sched run/free work in the creating CPU's cluster (matching g17/job.rs).
-        // Completion work still follows the per-submit submitter_cpu, not queue creation, and
-        // an unbound workqueue restricted via apply_workqueue_attrs() falls back to
-        // wq_unbound_cpumask if the cluster goes offline (failing soft if restrict() errors).
-        let submit = workqueue::OwnedQueue::new_ordered_reclaim(c_str!("aurora_g16"))?;
-        let _ = submit.restrict(Cpumask::cluster_of(CpuId::current()));
+        // Run drm_sched's submit worker at WQ_HIGHPRI in the creating CPU's cluster (matching
+        // g17/job.rs) to raise worker priority for host-signalled and dependency-waited jobs
+        // (scheduler latency remains possible). Completion work still follows submitter_cpu,
+        // not queue creation, and without a multi-CPU cluster topology the queue stays
+        // unrestricted rather than pinned to a single CPU.
+        let submit = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g16"))?;
+        let cluster = Cpumask::cluster_of(CpuId::current());
+        if cluster.weight() > 1 {
+            let _ = submit.restrict(cluster);
+        }
         let scheduler = sched::Scheduler::new_with_queues(
             dev,
             1,
