@@ -53,23 +53,27 @@
 				#size-cells = <0>;
 
 				/*
-				 * Place the four transactional routes ahead of
-				 * the lane mux to exercise both >3 providers
-				 * and DT-order-independent lane-first ordering.
+				 * OF overlay attachment prepends each child. Put the lane
+				 * mux first here so the live graph lists it after all four
+				 * transactional routes. Declare the route endpoints in
+				 * reverse order so the live walk visits routes 0 to 3.
 				 */
+				port@1 {
+					reg = <1>;
+
+					conn_five_phy: endpoint {
+						remote-endpoint = <&phy_five>;
+					};
+				};
+
 				port@3 {
 					#address-cells = <1>;
 					#size-cells = <0>;
 					reg = <3>;
 
-					conn_five_r0: endpoint@0 {
-						reg = <0>;
-						remote-endpoint = <&route_five_0>;
-					};
-
-					conn_five_r1: endpoint@1 {
-						reg = <1>;
-						remote-endpoint = <&route_five_1>;
+					conn_five_r3: endpoint@3 {
+						reg = <3>;
+						remote-endpoint = <&route_five_3>;
 					};
 
 					conn_five_r2: endpoint@2 {
@@ -77,17 +81,14 @@
 						remote-endpoint = <&route_five_2>;
 					};
 
-					conn_five_r3: endpoint@3 {
-						reg = <3>;
-						remote-endpoint = <&route_five_3>;
+					conn_five_r1: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&route_five_1>;
 					};
-				};
 
-				port@1 {
-					reg = <1>;
-
-					conn_five_phy: endpoint {
-						remote-endpoint = <&phy_five>;
+					conn_five_r0: endpoint@0 {
+						reg = <0>;
+						remote-endpoint = <&route_five_0>;
 					};
 				};
 			};

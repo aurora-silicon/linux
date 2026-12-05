@@ -129,6 +129,45 @@ impl AudioGetDeviceProp {
     }
 }
 
+/// Outcome of the last `pwrd` -> `pw1 ` stop transition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopState {
+    /// No failed stop pending.
+    Clean,
+    /// The `pw1 ` power request itself timed out; skip redundant `idle` RPCs.
+    RequestTimedOut,
+    /// The `pw1 ` power request succeeded, but its `power_state()` readback
+    /// failed, timed out, or reported another state, leaving the actual
+    /// serializer state unconfirmed.
+    ReadbackUnconfirmed,
+}
+
+enum SetPowerError {
+    /// Property 202 (`PROP_POWER_REQUEST`) failed, timed out, or was rejected.
+    Request(Error),
+    /// Property 202 succeeded, but Property 200 (`PROP_POWER_STATE`) readback failed.
+    Readback(Error),
+    /// Property 202 succeeded, but Property 200 reported a different state.
+    Mismatch(u32),
+}
+
+impl SetPowerError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Request(e) | Self::Readback(e) => e,
+            Self::Mismatch(_) => EIO,
+        }
+    }
+
+    fn stop_state(&self) -> StopState {
+        match self {
+            Self::Request(e) if *e == ETIMEDOUT => StopState::RequestTimedOut,
+            Self::Request(_) => StopState::Clean,
+            Self::Readback(_) | Self::Mismatch(_) => StopState::ReadbackUnconfirmed,
+        }
+    }
+}
+
 /// A firmware audio service: attachment, power-state users and whether the serializer runs.
 struct ServiceState {
     attached: bool,
@@ -137,6 +176,8 @@ struct ServiceState {
     running: bool,
     /// The serializer ran when the system suspended: resume brings it back.
     resume_run: bool,
+    /// Outcome of the last `pwrd` -> `pw1 ` stop.
+    stop_state: StopState,
     sequence: u32,
 }
 
@@ -181,6 +222,7 @@ impl Service {
                     users: 0,
                     running: false,
                     resume_run: false,
+                    stop_state: StopState::Clean,
                     sequence: 0,
                 }),
             }),
@@ -225,16 +267,24 @@ impl Service {
         Ok(u32::from_le_bytes([ret[4], ret[5], ret[6], ret[7]]))
     }
 
-    /// Property 202, then the property 200 readback: a state the firmware did not take fails the
-    /// stream.
-    fn set_power(&self, st: &mut ServiceState, state: u32, param: u32) -> Result<()> {
+    /// Property 202, then the property 200 readback, distinguishing request failures from
+    /// readback failures or state mismatches.
+    fn set_power_detailed(
+        &self,
+        st: &mut ServiceState,
+        state: u32,
+        param: u32,
+    ) -> core::result::Result<(), SetPowerError> {
         st.sequence = st.sequence.wrapping_add(1);
         let msg = AudioSetDeviceProp::new(
             self.dev_id,
             PROP_POWER_REQUEST,
             PowerSetting::new(self.dev_id, st.sequence, state, param),
         );
-        let ret = self.aop.epic_wrapped_call(&msg)?;
+        let ret = self
+            .aop
+            .epic_wrapped_call(&msg)
+            .map_err(SetPowerError::Request)?;
         if ret != 0 {
             dev_err!(
                 self.aop.dev,
@@ -243,12 +293,49 @@ impl Service {
                 state,
                 ret
             );
-            return Err(EIO);
+            return Err(SetPowerError::Request(EIO));
         }
-        if self.power_state()? != state {
-            return Err(EIO);
+        let now = self.power_state().map_err(SetPowerError::Readback)?;
+        if now != state {
+            return Err(SetPowerError::Mismatch(now));
         }
         Ok(())
+    }
+
+    /// Property 202, then the property 200 readback: a state the firmware did not take fails the
+    /// stream.
+    fn set_power(&self, st: &mut ServiceState, state: u32, param: u32) -> Result<()> {
+        self.set_power_detailed(st, state, param)
+            .map_err(SetPowerError::into_error)
+    }
+
+    fn stop_to_pw1(&self, st: &mut ServiceState, context: &str) {
+        match self.set_power_detailed(st, STATE_PW1, 0) {
+            Ok(()) => st.stop_state = StopState::Clean,
+            Err(e) => {
+                st.stop_state = e.stop_state();
+                match e {
+                    SetPowerError::Request(err) => {
+                        dev_err!(self.aop.dev, "{} {} failed: {:?}\n", self.tag, context, err)
+                    }
+                    SetPowerError::Readback(err) => dev_err!(
+                        self.aop.dev,
+                        "{} {} readback failed: {:?}\n",
+                        self.tag,
+                        context,
+                        err
+                    ),
+                    SetPowerError::Mismatch(now) => dev_err!(
+                        self.aop.dev,
+                        "{} {} left state {:#x}\n",
+                        self.tag,
+                        context,
+                        now
+                    ),
+                }
+            }
+        }
+        st.running = false;
     }
 
     /// Playback stop for the speakers, from the trigger (atomic): the firmware crashes when its
@@ -333,7 +420,9 @@ impl Service {
                             now
                         )
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(e) if e == ETIMEDOUT || e == EIO => return Err(e),
+                    Err(_) => {}
                 }
             }
             if !st.attached {
@@ -352,6 +441,7 @@ impl Service {
                 st.attached = true;
             }
             self.set_power(&mut st, STATE_PW1, 0)?;
+            st.stop_state = StopState::Clean;
         }
         st.users += 1;
         Ok(())
@@ -369,15 +459,7 @@ impl Service {
             return;
         }
         if st.running {
-            if let Err(e) = self.set_power(&mut st, STATE_PW1, 0) {
-                dev_err!(
-                    self.aop.dev,
-                    "{} pw1 at shutdown failed: {:?}\n",
-                    self.tag,
-                    e
-                );
-            }
-            st.running = false;
+            self.stop_to_pw1(&mut st, "pw1 at shutdown");
         }
         // A deferred playback channel stops once the serializer is down.
         self.finish_tx_stop();
@@ -385,8 +467,93 @@ impl Service {
         if let Some(ring) = &self.ring {
             ring.release();
         }
-        if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
-            dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+        match st.stop_state {
+            StopState::RequestTimedOut => {}
+            StopState::ReadbackUnconfirmed => {
+                // The `pw1 ` request succeeded, but readback did not confirm it; probe the
+                // firmware state once and, if needed, retry `pw1 ` once before `idle`.
+                match self.power_state() {
+                    Ok(STATE_IDLE) => {
+                        st.stop_state = StopState::Clean;
+                    }
+                    Ok(STATE_PW1) => {
+                        st.stop_state = StopState::Clean;
+                        if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
+                            dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+                        }
+                    }
+                    Ok(now) => {
+                        dev_warn!(
+                            self.aop.dev,
+                            "{} unconfirmed stop left state {:#x}; retrying pw1\n",
+                            self.tag,
+                            now
+                        );
+                        match self.set_power_detailed(&mut st, STATE_PW1, 0) {
+                            Ok(()) => {
+                                st.stop_state = StopState::Clean;
+                                if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
+                                    dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+                                }
+                            }
+                            Err(SetPowerError::Mismatch(STATE_IDLE)) => {
+                                st.stop_state = StopState::Clean;
+                            }
+                            Err(SetPowerError::Readback(e)) if e != ETIMEDOUT => {
+                                dev_err!(
+                                    self.aop.dev,
+                                    "{} pw1 recovery readback failed: {:?}\n",
+                                    self.tag,
+                                    e
+                                );
+                                st.stop_state = StopState::Clean;
+                                if let Err(idle_err) = self.set_power(&mut st, STATE_IDLE, 0) {
+                                    dev_err!(
+                                        self.aop.dev,
+                                        "{} idle failed: {:?}\n",
+                                        self.tag,
+                                        idle_err
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                st.stop_state = e.stop_state();
+                                dev_err!(
+                                    self.aop.dev,
+                                    "{} pw1 recovery failed: {:?}\n",
+                                    self.tag,
+                                    e.into_error()
+                                );
+                            }
+                        }
+                    }
+                    Err(e) if e == ETIMEDOUT => {
+                        dev_err!(
+                            self.aop.dev,
+                            "{} state readback before idle timed out\n",
+                            self.tag
+                        );
+                        st.stop_state = StopState::RequestTimedOut;
+                    }
+                    Err(e) => {
+                        dev_err!(
+                            self.aop.dev,
+                            "{} state readback before idle failed: {:?}\n",
+                            self.tag,
+                            e
+                        );
+                        st.stop_state = StopState::Clean;
+                        if let Err(idle_err) = self.set_power(&mut st, STATE_IDLE, 0) {
+                            dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, idle_err);
+                        }
+                    }
+                }
+            }
+            StopState::Clean => {
+                if let Err(e) = self.set_power(&mut st, STATE_IDLE, 0) {
+                    dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
+                }
+            }
         }
     }
 
@@ -405,18 +572,33 @@ impl Service {
             return Err(EINVAL);
         }
         let Some(ring) = &self.ring else {
+            if st.stop_state != StopState::Clean {
+                match self.set_power_detailed(&mut st, STATE_PW1, 0) {
+                    Ok(()) => st.stop_state = StopState::Clean,
+                    Err(e) => {
+                        st.stop_state = e.stop_state();
+                        return Err(e.into_error());
+                    }
+                }
+            }
             if !st.running {
                 self.set_power(&mut st, STATE_PWRD, self.pwrd_param)?;
                 st.running = true;
             }
             return Ok(());
         };
-        if st.running {
+        if st.running || st.stop_state != StopState::Clean {
             quiesce();
-            let pw1 = self.set_power(&mut st, STATE_PW1, 0);
+            let pw1 = self.set_power_detailed(&mut st, STATE_PW1, 0);
             st.running = false;
             self.finish_tx_stop();
-            pw1?;
+            match pw1 {
+                Ok(()) => st.stop_state = StopState::Clean,
+                Err(e) => {
+                    st.stop_state = e.stop_state();
+                    return Err(e.into_error());
+                }
+            }
         }
         self.finish_tx_stop();
         self.start_with_ring(&mut st, ring)
@@ -444,10 +626,7 @@ impl Service {
 
     fn stop_locked(&self, st: &mut ServiceState) {
         if st.running {
-            if let Err(e) = self.set_power(st, STATE_PW1, 0) {
-                dev_err!(self.aop.dev, "{} pw1 failed: {:?}\n", self.tag, e);
-            }
-            st.running = false;
+            self.stop_to_pw1(st, "pw1");
         }
         self.finish_tx_stop();
         if let Some(ring) = &self.ring {
@@ -470,6 +649,15 @@ impl Service {
         let mut st = self.state.lock();
         if !mem::take(&mut st.resume_run) || st.users == 0 {
             return Ok(());
+        }
+        if st.stop_state != StopState::Clean {
+            match self.set_power_detailed(&mut st, STATE_PW1, 0) {
+                Ok(()) => st.stop_state = StopState::Clean,
+                Err(e) => {
+                    st.stop_state = e.stop_state();
+                    return Err(e.into_error());
+                }
+            }
         }
         match &self.ring {
             Some(ring) => self.start_with_ring(&mut st, ring),

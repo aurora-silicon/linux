@@ -419,26 +419,29 @@ impl<B: Backend> Queue<B> {
         )?;
         let input_dependencies =
             command_inputs.as_ref().map_or(&[][..], |inputs| inputs.dependencies());
-        let mut dependencies = KVec::with_capacity(
+        // These grow with the producers this command waits for, which userspace decides: the
+        // other engine's unfinished commands alone can number thousands. So they need no
+        // contiguous pages and are charged to the caller.
+        let mut dependencies = KVVec::with_capacity(
             // The firmware-ordered producers add one scheduled fence between them.
             input_dependencies.len()
                 + ordering_host_waits.len()
                 + usize::from(!ordering_firmware_waits.is_empty())
                 + failure_count,
-            GFP_KERNEL,
+            GFP_KERNEL_ACCOUNT,
         )?;
         // Host-waited producers are checked on the host instead of in firmware.
-        let mut checked_inputs = KVec::with_capacity(
+        let mut checked_inputs = KVVec::with_capacity(
             ordering_host_waits.len() + failure_count,
-            GFP_KERNEL,
+            GFP_KERNEL_ACCOUNT,
         )?;
         for fence in failures.into_iter().flatten() {
-            checked_inputs.push(fence.clone(), GFP_KERNEL)?;
-            dependencies.push(fence.clone(), GFP_KERNEL)?;
+            checked_inputs.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
+            dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
         }
         for fence in ordering_host_waits {
-            dependencies.push(fence.clone(), GFP_KERNEL)?;
-            checked_inputs.push(fence, GFP_KERNEL)?;
+            dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
+            checked_inputs.push(fence, GFP_KERNEL_ACCOUNT)?;
         }
         // Firmware orders execution after each producer; the scheduler needs only the latest
         // scheduled fence of producers that have not already been published into firmware.
@@ -449,7 +452,7 @@ impl<B: Backend> Queue<B> {
         {
             if !*published && job::fence_status(scheduled) <= 0 {
                 producer_waits.producer(scheduled, |fence| {
-                    Ok(dependencies.push(fence.clone(), GFP_KERNEL)?)
+                    Ok(dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?)
                 })?;
             }
         }
@@ -462,16 +465,16 @@ impl<B: Backend> Queue<B> {
             since,
             prefix,
         });
-        producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL)?))?;
+        producer_waits.finish(|fence| Ok(dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?))?;
         // Independent engines may publish in either order and must each consume an input's error
         // status before running, so every command keeps the inputs.
         for fence in input_dependencies {
-            dependencies.push(fence.clone(), GFP_KERNEL)?;
+            dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
         }
         if let Some(sources) = &sources {
             for ready in sources.publication_waits() {
-                dependencies.push(ready.clone(), GFP_KERNEL)?;
-                checked_inputs.push(ready.clone(), GFP_KERNEL)?;
+                dependencies.push(ready.clone(), GFP_KERNEL_ACCOUNT)?;
+                checked_inputs.push(ready.clone(), GFP_KERNEL_ACCOUNT)?;
             }
         }
         // Publish from the ioctl whenever nothing has to wait, at any depth.
@@ -646,9 +649,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         ) {
             Ok(outputs) => outputs,
             Err(error) => {
-                // Allocation failure installs the queue's immutable error fence. A malformed
-                // input/output split installs nothing because no output set is well-defined.
-                let fence = (error != EINVAL).then_some(&self.allocation_failure);
+                // A refusal (ENOMEM, ENOSPC) leaves the outputs untouched, and so does a
+                // malformed input/output split, for which no output set is well-defined.
+                // Any other failure installs the queue's immutable error fence.
+                let fence = (error != EINVAL && !super::fence::untouched_refusal(false, &Err(error)))
+                    .then_some(&self.allocation_failure);
                 super::trace::submit(
                     2,
                     id,
@@ -817,8 +822,13 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 self.backend.fail_vm(error);
             }
         }
+        let result = super::fence::submit_result(outputs.published(), result);
         outputs.set_result(result);
-        let output_fence = outputs.output_fence();
+        let output_fence = if super::fence::untouched_refusal(outputs.published(), &result) {
+            None
+        } else {
+            outputs.output_fence()
+        };
         super::trace::submit(
             2,
             id,
@@ -922,9 +932,9 @@ impl FrontierEntry for Fences {
     }
 }
 
-fn push_unique_fence(out: &mut KVec<Fence>, fence: &Fence) -> Result {
+fn push_unique_fence(out: &mut KVVec<Fence>, fence: &Fence) -> Result {
     if !out.iter().any(|existing| existing.raw() == fence.raw()) {
-        out.push(fence.clone(), GFP_KERNEL)?;
+        out.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
     }
     Ok(())
 }
@@ -932,7 +942,7 @@ fn push_unique_fence(out: &mut KVec<Fence>, fence: &Fence) -> Result {
 /// Collect the actual pending host-timestamp writer fences represented by `entry`:
 /// its own `completed` fence when it writes host timestamps, otherwise its still-pending
 /// inherited timestamp-writer fences.
-fn collect_timestamp_waits<E: FrontierEntry>(entry: &E, out: &mut KVec<Fence>) -> Result {
+fn collect_timestamp_waits<E: FrontierEntry>(entry: &E, out: &mut KVVec<Fence>) -> Result {
     let Some(pub_ref) = entry.pending_publication() else {
         return Ok(());
     };
@@ -948,15 +958,18 @@ fn collect_timestamp_waits<E: FrontierEntry>(entry: &E, out: &mut KVec<Fence>) -
     Ok(())
 }
 
+/// Each of these grows with the covered prefixes, which userspace sizes: the other engine's
+/// unfinished commands alone can number thousands. So they need no contiguous pages and are
+/// charged to the caller.
 struct EnqueueOrdering<'a> {
-    predecessors: KVec<&'a Arc<Publication>>,
+    predecessors: KVVec<&'a Arc<Publication>>,
     /// How far the command's ancestors reach on each engine, for its publication
     /// ([`Publication::set_reach`]).
     reach: [u64; 2],
-    host_waits: KVec<Fence>,
-    firmware_waits: KVec<(Fence, Fence)>,
-    firmware_published: KVec<bool>,
-    inherited_timestamp_waits: KVec<Fence>,
+    host_waits: KVVec<Fence>,
+    firmware_waits: KVVec<(Fence, Fence)>,
+    firmware_published: KVVec<bool>,
+    inherited_timestamp_waits: KVVec<Fence>,
 }
 
 impl<'a> EnqueueOrdering<'a> {
@@ -984,11 +997,11 @@ impl<'a> EnqueueOrdering<'a> {
         // deferred error published between pruning and link selection,
         // `add_successor()` still delivers that failure immediately instead of
         // letting the successor signal success.
-        let mut predecessors = KVec::new();
-        let mut host = KVec::new();
-        let mut firmware = KVec::new();
-        let mut firmware_published = KVec::new();
-        let mut inherited_timestamp_waits = KVec::new();
+        let mut predecessors = KVVec::new();
+        let mut host = KVVec::new();
+        let mut firmware = KVVec::new();
+        let mut firmware_published = KVVec::new();
+        let mut inherited_timestamp_waits = KVVec::new();
         // A covered publication some kept predecessor already has as an ancestor needs no link of
         // its own: it fires before that predecessor, which fires before this command, and its
         // error reaches this command through it. Newest first, so the kept ones reach furthest.
@@ -997,7 +1010,7 @@ impl<'a> EnqueueOrdering<'a> {
             -> Result
         {
             if sequence > covered[engine_index] {
-                predecessors.push(publication, GFP_KERNEL)?;
+                predecessors.push(publication, GFP_KERNEL_ACCOUNT)?;
                 for (reach, slot) in covered.iter_mut().enumerate() {
                     *slot = (*slot).max(publication.reach(reach));
                 }
@@ -1084,16 +1097,16 @@ impl<'a> EnqueueOrdering<'a> {
                     collect_timestamp_waits(entry, &mut host)?;
                     firmware.push(
                         (entry.scheduled().clone(), entry.completed().clone()),
-                        GFP_KERNEL,
+                        GFP_KERNEL_ACCOUNT,
                     )?;
-                    firmware_published.push(entry.inline_published(), GFP_KERNEL)?;
+                    firmware_published.push(entry.inline_published(), GFP_KERNEL_ACCOUNT)?;
                 }
             } else {
                 firmware.push(
                     (entry.scheduled().clone(), entry.completed().clone()),
-                    GFP_KERNEL,
+                    GFP_KERNEL_ACCOUNT,
                 )?;
-                firmware_published.push(entry.inline_published(), GFP_KERNEL)?;
+                firmware_published.push(entry.inline_published(), GFP_KERNEL_ACCOUNT)?;
             }
         }
 
