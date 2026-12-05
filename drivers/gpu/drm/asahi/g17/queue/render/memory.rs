@@ -909,6 +909,7 @@ impl Memory {
         args: &abi::RenderArgs<'_>,
         layout: &target::Layout,
         plan: Option<crate::g17::render_resources::Plan>,
+        stage_scs: Option<&[crate::g17::render_resources::StageScratch; 2]>,
         mesh_class: u8,
     ) -> Result<([[Option<fw::kick::RegisterArrayBinding>; 4]; 2], fw::kick::StageKickFlags)> {
         use super::m5_render_submission as render_submission;
@@ -918,8 +919,10 @@ impl Memory {
         }
         let mut controls = render_submission::controls(args.pass, self.board.ok_or(EINVAL)?)?;
         if let Some(stages) = plan.and_then(|p| p.stages) {
-            controls.ta.scs = stages[0].scs;
-            controls.fragment.scs = stages[1].scs;
+            if let Some(scs) = stage_scs {
+                controls.ta.scs = scs[0];
+                controls.fragment.scs = scs[1];
+            }
             controls.ta.resource_flags = stages[0].resource_flags;
             controls.ta.ptc_max = stages[0].ptc_max;
             controls.fragment.resource_flags = stages[1].resource_flags;
