@@ -2420,7 +2420,8 @@ T8122_SLEEP_FIXTURE = r'''
 #include <stdio.h>
 #include <string.h>
 struct apple_dpin_policy { int unused; };
-static const struct apple_dpin_policy apple_dpin_m1, apple_dpin_m2;
+static const struct apple_dpin_policy apple_dpin_m1, apple_dpin_m2,
+    apple_dpin_m3 __attribute__((unused));
 struct apple_cio_hw {
     bool sleep_removes_domains;
     bool restart_on_wake;
@@ -2513,7 +2514,7 @@ int main(void)
     assert(t8122->restart_on_wake && t8103->restart_on_wake);
     assert(t8122->phy_shared_with_dwc3 && t8103->phy_shared_with_dwc3);
     assert(t8103->psd_power_cycle && t8103->stop_at_reboot && t8103->sleep_router_on_stop);
-    assert(t8122->dp == &apple_dpin_m1 && t8103->dp == &apple_dpin_m1);
+    assert(t8122->dp == &apple_dpin_SOC_DP && t8103->dp == &apple_dpin_m1);
     assert(!t8122->sleep_displays_first && !t8103->sleep_displays_first);
     assert(t6020->sleep_removes_domains && t6020->restart_on_wake);
     assert(t6020->phy_shared_with_dwc3 && t6020->stop_at_reboot && t6020->sleep_router_on_stop);
@@ -2580,6 +2581,8 @@ def test_shared_phy_cio_sleep(out, acio, soc):
                    if c in (compat, 'apple,t6020-usb4-acio', 'apple,t8103-usb4-acio')]
     assert len(match_lines) == 3, match_lines
     code = T8122_SLEEP_FIXTURE.replace('t8122', soc).replace('T8122', soc.upper())
+    # T8122 routers take the M3 DP IN policy (same ATC generation as T6030); T8112 keeps M1.
+    code = code.replace('SOC_DP', {'t8122': 'm3', 't8112': 'm1'}[soc])
     code = code.replace('/* PRODUCTION_HW */', '\n'.join(hw_defs))
     code = code.replace('/* MATCH_ENTRIES */', '\n'.join(match_lines))
     code = code.replace('/* PRODUCTION_FN */',
