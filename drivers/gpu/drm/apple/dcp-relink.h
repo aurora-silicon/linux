@@ -80,15 +80,31 @@ static inline void dcp_relink_link_up(struct dcp_relink_state *s,
 }
 
 /*
+ * Revoke dropped-sink recovery when cancelling typec_dropped_wq (park,
+ * unplug, new attach, or sink reconnected). Always clears @dropped so a
+ * worker that is already running will not re-arm on exit; clears @probing
+ * only when the caller actually cancelled pending work before the worker
+ * started, preserving ownership for a running worker.
+ */
+static inline void dcp_relink_probe_cancel(struct dcp_relink_state *s,
+					   bool pending_cancelled)
+{
+	s->dropped = false;
+	s->drop_probes = 0;
+	if (pending_cancelled) {
+		s->probing = false;
+		s->probe_auto = false;
+	}
+}
+
+/*
  * DCP reported the sink connected again: clear any dropped-sink tracking so
  * pending probes stop and future late drops start afresh.
  */
-static inline void dcp_relink_connected(struct dcp_relink_state *s)
+static inline void dcp_relink_connected(struct dcp_relink_state *s,
+					bool pending_cancelled)
 {
-	s->dropped = false;
-	s->probing = false;
-	s->probe_auto = false;
-	s->drop_probes = 0;
+	dcp_relink_probe_cancel(s, pending_cancelled);
 }
 
 /*

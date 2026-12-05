@@ -656,6 +656,10 @@ static int dcp_dptx_connect_attached(struct apple_dcp *d, u32 port)
 { (void)d; (void)port; assert(!"legacy Type-C connect in an H17P scenario"); return -EINVAL; }
 static void dcp_relink_attach(int *s, u64 generation)
 { (void)s; (void)generation; assert(!"legacy relink in an H17P scenario"); }
+static void __attribute__((unused)) dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *d)
+{ (void)d; assert(!"legacy dropped-probe cancel in an H17P scenario"); }
+static void __attribute__((unused)) dcp_typec_cancel_dropped_probe_locked(struct apple_dcp *d)
+{ (void)d; assert(!"legacy dropped-probe cancel in an H17P scenario"); }
 static void __attribute__((unused)) dcp_relink_link_up(int *s, u64 generation, unsigned long now)
 { (void)s; (void)generation; (void)now; assert(!"legacy relink timestamp in an H17P scenario"); }
 """

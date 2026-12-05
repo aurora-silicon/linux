@@ -245,6 +245,11 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 p)
 	return 0;
 }
 static void dcp_queue_typec_reconnect(struct apple_dcp *d, unsigned long t) { (void)d; (void)t; }
+static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *d)
+{
+	d->typec_dropped_wq.work.pending = false;
+	dcp_relink_probe_cancel(&d->relink, true);
+}
 /* The link is up; the firmware reports the sink a little later. */
 static int dcp_dptx_connect(struct apple_dcp *d, u32 p)
 {

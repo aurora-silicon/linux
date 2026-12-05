@@ -2671,12 +2671,84 @@ static void relink_dropped_forced_probe_test(struct kunit *test)
 			  dcp_relink_probe(&s, 6,
 					   relink_ms(t, 3600000 + DCP_RELINK_PROBE_COOLDOWN_MS)));
 	dcp_relink_probe_reattach(&s, 7);
-	/* Firmware reports the sink connected: clears dropped state. */
+	/*
+	 * Firmware reports the sink connected while a probe runs: clears
+	 * dropped, keeps ownership until the worker finishes.
+	 */
 	dcp_relink_link_up(&s, 7, relink_ms(t, 3603000));
-	dcp_relink_connected(&s);
+	dcp_relink_connected(&s, false);
 	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe_end(&s, relink_ms(t, 3603100),
+						      &delay_ms));
 	KUNIT_EXPECT_FALSE(test, s.probing);
 	KUNIT_EXPECT_FALSE(test, dcp_relink_probe(&s, 7, relink_ms(t, 3610000)));
+}
+
+/*
+ * Cancelling a queued dropped-sink probe before its worker runs clears
+ * probing so later HPD-high drops and forced detects recover; cancelling
+ * while a worker is already running preserves ownership until probe_end().
+ */
+static void relink_dropped_cancel_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	unsigned int delay_ms = 0;
+	struct dcp_relink_state s;
+
+	/* Park / wake after cancelling a queued probe before worker start. */
+	relink_fresh(&s, 5, t);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 5, relink_ms(t, DCP_RELINK_LINKUP_MS + 5000)));
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_drop_schedule(&s, 5,
+						   relink_ms(t, DCP_RELINK_LINKUP_MS + 5000),
+						   &delay_ms));
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	dcp_relink_probe_cancel(&s, true);
+	KUNIT_EXPECT_FALSE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	dcp_relink_wake(&s, 6, relink_ms(t, 50000));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 6,
+					     relink_ms(t, 50000 + DCP_RELINK_LINKUP_MS + 1000)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_drop_schedule(&s, 6,
+						   relink_ms(t,
+							     50000 + DCP_RELINK_LINKUP_MS + 1000),
+						   &delay_ms));
+
+	/* Re-attach after cancelling a queued probe before worker start. */
+	dcp_relink_probe_cancel(&s, true);
+	dcp_relink_attach(&s, 7);
+	dcp_relink_link_up(&s, 7, relink_ms(t, 90000));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 7,
+					     relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 1000)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_relink_probe(&s, 7,
+					   relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 5000)));
+	KUNIT_EXPECT_TRUE(test, s.probing);
+
+	/* Cancel while worker is already running: preserve ownership, stop re-arm. */
+	dcp_relink_probe_cancel(&s, false);
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 7,
+					     relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 6000)));
+	KUNIT_EXPECT_FALSE(test, s.dropped);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_probe_end(&s,
+						relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 6000),
+						&delay_ms));
+	KUNIT_EXPECT_FALSE(test, s.probing);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_relink_unplug(&s, 7,
+					     relink_ms(t, 90000 + DCP_RELINK_LINKUP_MS + 7000)));
+	KUNIT_EXPECT_TRUE(test, s.dropped);
 }
 
 /* Real unplug/replug, DPMS wake, and disable clear dropped-sink tracking. */
@@ -3001,6 +3073,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(relink_stamp_test),
 	KUNIT_CASE(relink_dropped_auto_probe_test),
 	KUNIT_CASE(relink_dropped_forced_probe_test),
+	KUNIT_CASE(relink_dropped_cancel_test),
 	KUNIT_CASE(relink_dropped_clear_test),
 	KUNIT_CASE(hdmi_blink_replug_test),
 	KUNIT_CASE(hdmi_blink_unplug_test),
