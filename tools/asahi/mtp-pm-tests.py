@@ -117,7 +117,7 @@ struct dchid_iface { struct hid_device *hid; };
 struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep; };
 struct device { struct dockchannel_hid *data; };
 static struct dockchannel_hid *transport;
-static unsigned suspends[16], resumes[16], key_releases;
+static unsigned suspends[16], resumes[16], key_releases, palm_resets;
 static int suspend_error_at = -1, resume_error_at = -1;
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 #define HOST_STATE_SLEEP 1
@@ -131,6 +131,9 @@ static void dchid_send_sleep_reports(struct dockchannel_hid *d) { (void)d; asser
 static void *hid_get_drvdata(struct hid_device *d) { return d->data; }
 static void magicmouse_force_key(struct magicmouse_sc *m, bool down) {
     assert(!down); key_releases++;
+}
+static void magicmouse_mtp_reset_palms(struct magicmouse_sc *m) {
+    (void)m; palm_resets++;
 }
 /* The transport refuses requests (-EBUSY) while it is suspended: never send one then. */
 static struct hid_device *actuator;
@@ -261,6 +264,7 @@ int main(void) {
     assert(hap.mode == HID_HAPTIC_MODE_DEVICE && warnings == warned);
     switch_error=0;
     assert(!magicmouse_reset_resume(&h0) && !m.haptic_suspended && hap.mode == HID_HAPTIC_MODE_HOST);
+    ASSERT_PALM_RESET();
     assert(!magicmouse_suspend(&h4,PMSG_SUSPEND) && !magicmouse_resume(&h4));
     puts("MTP PM: HID notifications, rollback, all-interface resume, no request while suspended, haptic mode on resume and held enable work passed");
 }
@@ -287,7 +291,10 @@ def main():
             'magicmouse_haptic_suspend', 'magicmouse_haptic_resume', 'magicmouse_switch_mode',
             'apple_upload_effects', 'apple_taptic_playback', 'apple_taptic_erase')) + '\n'
         waveform = WAVEFORM if 'static void magicmouse_haptic_waveform(' in mouse else LEGACY_WAVEFORM
-        c.write_text(PREFIX.replace('static int hid_driver_suspend', waveform + haptics + function(mouse, 'magicmouse_suspend') +
+        palm_assert = ('#define ASSERT_PALM_RESET() assert(palm_resets >= 2)\n'
+                       if 'magicmouse_mtp_reset_palms(' in mouse
+                       else '#define ASSERT_PALM_RESET() ((void)0)\n')
+        c.write_text(PREFIX.replace('static int hid_driver_suspend', palm_assert + waveform + haptics + function(mouse, 'magicmouse_suspend') +
                                     '\nstatic int hid_driver_suspend', 1) +
                      function(mouse, 'magicmouse_resume') + function(mouse, 'magicmouse_reset_resume') + MIDDLE +
                      function(source, 'dockchannel_hid_suspend') + '\n' +

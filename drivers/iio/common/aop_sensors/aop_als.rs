@@ -7,10 +7,11 @@
 //! Reports run on demand when sysfs reads arrive and stop again once reads go
 //! quiet for a short idle window, so the AOP does not wake the application
 //! processor at 5 Hz while nothing reads illuminance or colour temperature.
-//! Calibration data for the VD6286 and CT720 is loaded once at probe and sent
-//! once per AOP boot (and conservatively again after firmware sleep,
-//! hibernation, or restore). The CT817 arms through its full configuration
-//! sequence on every start.
+//! Calibration data for the VD6286 and CT720 is loaded at probe and sent once
+//! per AOP boot (and conservatively again after firmware sleep, hibernation,
+//! or restore). If the root filesystem is not mounted yet when the sensor
+//! probes, direct reads retry the load at most once per idle window. The
+//! CT817 arms through its full configuration sequence on every start.
 
 use core::{
     ffi::{c_int, c_void},
@@ -181,6 +182,9 @@ struct Stream<T> {
     failed_until: Option<(T, Error)>,
     /// Set across system sleep and after unbind: no reports.
     parked: bool,
+    /// A missing calibration blob is not looked up again before this
+    /// deadline.
+    cal_retry_after: Option<T>,
     /// Current knowledge of whether firmware reports are running.
     run_state: RunState,
 }
@@ -193,6 +197,7 @@ impl<T> Stream<T> {
             direct_until: None,
             failed_until: None,
             parked: false,
+            cal_retry_after: None,
             run_state: RunState::Stopped,
         }
     }
@@ -364,8 +369,10 @@ struct Control {
     service: EPICService,
     /// The part arms only through the full CT817 sequence.
     ct817: bool,
-    /// Calibration blob loaded once at probe for non-CT817 sensors.
-    calibration: Option<KVec<u8>>,
+    /// Calibration blob for non-CT817 sensors, loaded at probe or, if it
+    /// was not available then, by the first direct read that finds it.
+    #[pin]
+    calibration: Mutex<Option<KVec<u8>>>,
     /// Avoids spamming dmesg on repeated idle-stop retries if AOP stalls.
     stop_warned: Atomic<bool>,
     /// Serializes starting and stopping the reports.
@@ -385,7 +392,7 @@ impl AlsIo for Control {
         if self.ct817 {
             return Ok(());
         }
-        if let Some(ref cal) = self.calibration {
+        if let Some(ref cal) = *self.calibration.lock() {
             let status =
                 set_als_property(self.aop.as_ref(), &self.service, ALS_PROP_CALIBRATION, cal)?;
             dev_dbg!(self.dev, "calibration: status {:#x}\n", status);
@@ -425,6 +432,51 @@ impl AlsIo for Control {
 }
 
 impl Control {
+    fn load_calibration(dev: &device::Device) -> Result<KVec<u8>> {
+        let fw = Firmware::request_nowarn(c_str!("apple/aop-als-cal.bin"), dev)?;
+        let mut owned = KVec::new();
+        owned.extend_from_slice(fw.data(), GFP_KERNEL)?;
+        Ok(owned)
+    }
+
+    /// Retries a calibration load that failed at probe, at most once per
+    /// idle window. Called with the stream locked from direct reads only, so
+    /// wake and resume paths never touch the filesystem. Reads that keep the
+    /// reports running also retry, so a reader polling faster than the idle
+    /// window cannot pin an uncalibrated stream. A blob found here is sent
+    /// by the start that follows; running reports are stopped first so the
+    /// blob goes out before the interval, as at probe.
+    fn retry_calibration(&self, stream: &mut Stream<Instant<Monotonic>>) {
+        if self.ct817 {
+            return;
+        }
+        let mut cal = self.calibration.lock();
+        if cal.is_some() {
+            return;
+        }
+        let now = Instant::<Monotonic>::now();
+        if stream
+            .cal_retry_after
+            .is_some_and(|after| (after - now).as_millis_ceil() > 0)
+        {
+            return;
+        }
+        stream.cal_retry_after = Some(now + Delta::from_millis(DIRECT_IDLE_MS));
+        let Ok(blob) = Self::load_calibration(&self.dev) else {
+            return;
+        };
+        dev_info!(self.dev, "loaded apple/aop-als-cal.bin after probe\n");
+        *cal = Some(blob);
+        drop(cal);
+        stream.calibrated = false;
+        if stream.run_state == RunState::Running {
+            stream.run_state = match self.stop_reports() {
+                Ok(()) => RunState::Stopped,
+                Err(_) => RunState::Unknown,
+            };
+        }
+    }
+
     fn new(
         dev: &device::Device,
         aop: Arc<dyn AOP>,
@@ -436,19 +488,16 @@ impl Control {
         } else {
             // The installer collects the calibration blob from macOS, so it is
             // not present on every system. Without it the VD6286 of the M4 Pro
-            // never reports and its channel reads ENODATA. Load it once at
-            // probe so wake and resume paths never touch the filesystem, and
-            // warn once if missing.
-            match Firmware::request_nowarn(c_str!("apple/aop-als-cal.bin"), dev) {
-                Ok(fw) => {
-                    let mut owned = KVec::new();
-                    owned.extend_from_slice(fw.data(), GFP_KERNEL)?;
-                    Some(owned)
-                }
+            // never reports and its channel reads ENODATA. The sensor is
+            // instantiated asynchronously once the AOP firmware is up, which
+            // on a system without an initramfs can be before the root
+            // filesystem is mounted; direct reads then retry the load.
+            match Self::load_calibration(dev) {
+                Ok(blob) => Some(blob),
                 Err(e) => {
                     dev_warn!(
                         dev,
-                        "no apple/aop-als-cal.bin ({:?}); the sensor may not report\n",
+                        "no apple/aop-als-cal.bin ({:?}); retrying on first read\n",
                         e
                     );
                     None
@@ -461,7 +510,7 @@ impl Control {
                 aop,
                 service,
                 ct817,
-                calibration,
+                calibration <- new_mutex!(calibration),
                 stop_warned: Atomic::new(false),
                 stream <- new_mutex!(Stream::new()),
                 idle_work <- new_delayed_work!("Control::idle_work"),
@@ -980,8 +1029,9 @@ impl State {
                     return Err(e);
                 }
             }
-            let was_running = s.run_state == RunState::Running;
             s.direct_readers += 1;
+            self.control.retry_calibration(&mut s);
+            let was_running = s.run_state == RunState::Running;
             if let Err(e) = s.sync_with(self.control.as_ref(), || self.invalidate_samples()) {
                 s.direct_readers = s.direct_readers.saturating_sub(1);
                 let until = Instant::<Monotonic>::now() + Delta::from_millis(DIRECT_IDLE_MS);

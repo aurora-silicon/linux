@@ -3389,9 +3389,14 @@ impl SepData {
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
         let mut store = self.store.lock();
-        // Drop the read-only block handle before reopening the owner writable.
-        // Failure leaves a usable read-only store when it can be reopened.
-        *store = None;
+        // Drop the read-only block handle before reopening the owner writable,
+        // preserving enclave-delivered reads so xart_guard's setup window still
+        // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
+        // usable read-only store when it can be reopened.
+        let prior_reads = match store.take() {
+            Some(mut existing) => existing.take_delivered_reads(),
+            None => xart_guard::DeliveredReads::new(),
+        };
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
                 true,
@@ -3405,16 +3410,21 @@ impl SepData {
                     new.set_guard(level)?;
                 }
             }
+            new.replay_delivered_reads(&prior_reads);
             Ok(new)
         })();
         let new = match reopened {
             Ok(new) => new,
             Err(e) => {
-                *store = xart_store::Store::open_owner(
+                let mut ro = xart_store::Store::open_owner(
                     false,
                     module_parameters::xart_start_sector.value(),
                 )
                 .ok();
+                if let Some(ro_store) = ro.as_mut() {
+                    ro_store.replay_delivered_reads(&prior_reads);
+                }
+                *store = ro;
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
                 diag::xart_state(false, None);

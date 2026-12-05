@@ -785,6 +785,52 @@ static int ave_map_darts(struct ave_dev *ave)
 	return 0;
 }
 
+static void ave_put_dma_faults(void *data)
+{
+	apple_ave_dma_faults_put(data);
+}
+
+/*
+ * Resolve the AVE subsystem power domain shared with the sibling apple,ave-dma
+ * node: each encoder's "dma" power domain is a child of its ps_venc*_sys
+ * domain, which is the power domain attached to the matching apple,ave-dma
+ * device. Fall back to the "dma" domain itself if it has no parent.
+ */
+static struct device_node *ave_dma_sys_pd(struct device_node *np)
+{
+	struct device_node *dma_pd, *sys_pd;
+	int idx;
+
+	if (!np)
+		return NULL;
+	idx = of_property_match_string(np, "power-domain-names", "dma");
+	if (idx < 0)
+		idx = 0;
+	dma_pd = of_parse_phandle(np, "power-domains", idx);
+	if (!dma_pd)
+		return NULL;
+	sys_pd = of_parse_phandle(dma_pd, "power-domains", 0);
+	if (sys_pd) {
+		of_node_put(dma_pd);
+		return sys_pd;
+	}
+	return dma_pd;
+}
+
+static int ave_attach_dma_faults(struct ave_dev *ave)
+{
+	struct device_node *sys_pd = ave_dma_sys_pd(ave->dev->of_node);
+
+	ave->dma_faults = apple_ave_dma_faults_get(sys_pd);
+	of_node_put(sys_pd);
+	if (IS_ERR(ave->dma_faults))
+		return PTR_ERR(ave->dma_faults);
+	if (!ave->dma_faults)
+		return 0;
+	return devm_add_action_or_reset(ave->dev, ave_put_dma_faults,
+					ave->dma_faults);
+}
+
 static int ave_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -831,6 +877,10 @@ static int ave_probe(struct platform_device *pdev)
 	ret = devm_pm_domain_attach_list(dev, &pd_data, &ave->pd_list);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "cannot attach power domains\n");
+
+	ret = ave_attach_dma_faults(ave);
+	if (ret)
+		return ret;
 
 	ret = ave_fw_probe(ave);
 	if (ret)

@@ -574,7 +574,8 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 	return true;
 }
 
-static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message)
+static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message,
+				 u64 received_ns)
 {
 	struct apple_smc *smc = cookie;
 
@@ -588,12 +589,13 @@ static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message)
 		return;
 	}
 
-	blocking_notifier_call_chain(&smc->event_handlers, FIELD_GET(SMC_DATA, message), NULL);
+	blocking_notifier_call_chain(&smc->event_handlers, FIELD_GET(SMC_DATA, message),
+				     &received_ns);
 }
 
 static const struct apple_rtkit_ops apple_smc_rtkit_ops = {
 	.crashed = apple_smc_rtkit_crashed,
-	.recv_message = apple_smc_rtkit_recv,
+	.recv_message_timed = apple_smc_rtkit_recv,
 	.recv_message_early = apple_smc_rtkit_recv_early,
 	.shmem_setup = apple_smc_rtkit_shmem_setup,
 };
@@ -846,12 +848,21 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (smc->sleep_pmvc_set)
 		apple_smc_sleep_pmvc_report(smc);
 
-	/* T8152: key reads and writes are qualified; notifications and GPIO are not. */
-	if (of_device_is_compatible(dev->of_node, "apple,t8152-smc"))
-		return devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
-					    apple_smc_telemetry_devs,
-					    ARRAY_SIZE(apple_smc_telemetry_devs),
-					    NULL, 0, NULL);
+	/*
+	 * T8152: key reads, writes, and DT-described pcIO outputs are
+	 * qualified; notifications and gP GPIO are not.
+	 */
+	if (of_device_is_compatible(dev->of_node, "apple,t8152-smc")) {
+		ret = devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
+					   apple_smc_telemetry_devs,
+					   ARRAY_SIZE(apple_smc_telemetry_devs),
+					   NULL, 0, NULL);
+		if (ret)
+			return dev_err_probe(smc->dev, ret, "Failed to register sub-devices");
+
+		return apple_smc_add_described_devices(smc, apple_smc_described_devs,
+						       ARRAY_SIZE(apple_smc_described_devs));
+	}
 
 	ret = devm_device_init_wakeup(dev);
 	if (ret)

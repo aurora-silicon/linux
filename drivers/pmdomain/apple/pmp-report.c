@@ -83,6 +83,9 @@
  * @floor_confirm: the first DVFS-STATE response follows a CPU memory floor
  * @start_at_probe: with @starts_pmp, start the PMP once it is handed over,
  *	without waiting for a consumer to ask for it
+ * @update: base offset of the per-entry update aperture (8 bytes each)
+ * @dvfs_first: first entry index in the SOC-DEV-DVFS range
+ * @dvfs_count: number of entries in the SOC-DEV-DVFS range
  * @sleep_keep: request bits kept set through a system sleep commit
  */
 struct apple_pmp_report_offsets {
@@ -680,15 +683,6 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_wake);
 
-/**
- * apple_pmp_report_mark_crashed() - record that a report's PMP firmware crashed
- * @pmp: the PMP device that crashed
- *
- * The report SRAM keeps its last status word after a PMP firmware crash, so
- * consumers would otherwise keep polling for acknowledgments that will never
- * arrive (50 ms atomic busy-waits per vote). Marking the report crashed makes
- * apple_pmp_report_running() return false immediately. Safe from any context.
- */
 static void apple_pmp_report_mark_crashed_list(struct list_head *reports,
 					       struct device *pmp)
 {
@@ -705,6 +699,15 @@ static void apple_pmp_report_mark_crashed_list(struct list_head *reports,
 	rcu_read_unlock();
 }
 
+/**
+ * apple_pmp_report_mark_crashed() - record that a report's PMP firmware crashed
+ * @pmp: the PMP device that crashed
+ *
+ * The report SRAM keeps its last status word after a PMP firmware crash, so
+ * consumers would otherwise keep polling for acknowledgments that will never
+ * arrive (50 ms atomic busy-waits per vote). Marking the report crashed makes
+ * apple_pmp_report_running() return false immediately. Safe from any context.
+ */
 void apple_pmp_report_mark_crashed(struct device *pmp)
 {
 	apple_pmp_report_mark_crashed_list(&apple_pmp_reports, pmp);
@@ -3724,7 +3727,6 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 	struct apple_pmp_start *start;
 	int ret;
 	const char *name;
-	struct of_phandle_iterator it;
 
 	ent = kzalloc_obj(*ent);
 	if (!ent)
@@ -3901,38 +3903,22 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 		goto err_free;
 	}
 
+	ret = of_genpd_add_subdomains(node, &ent->genpd);
+	if (ret) {
+		ret = dev_err_probe(dev, ret, "failed to add to parent power domains\n");
+		goto err_remove_domain;
+	}
+
 	ret = of_genpd_add_provider_simple(node, &ent->genpd);
 	if (ret) {
 		ret = dev_err_probe(dev, ret, "of_genpd_add_provider_simple failed\n");
 		goto err_remove_domain;
 	}
 
-	of_for_each_phandle(&it, ret, node, "power-domains", "#power-domain-cells", -1) {
-		struct of_phandle_args parent, child;
-
-		parent.np = it.node;
-		parent.args_count = of_phandle_iterator_args(&it, parent.args, MAX_PHANDLE_ARGS);
-		child.np = node;
-		child.args_count = 0;
-		ret = of_genpd_add_subdomain(&parent, &child);
-
-		if (ret == -EPROBE_DEFER) {
-			of_node_put(parent.np);
-			goto err_remove;
-		} else if (ret < 0) {
-			dev_err(dev, "failed to add to parent domain: %d (%s -> %s)\n",
-				ret, it.node->name, node->name);
-			of_node_put(parent.np);
-			goto err_remove;
-		}
-	}
-
 	pm_genpd_remove_device(dev);
 	platform_set_drvdata(pdev, ent);
 
 	return 0;
-err_remove:
-	of_genpd_del_provider(node);
 err_remove_domain:
 	WRITE_ONCE(ent->removed, true);
 	if (pm_genpd_remove(&ent->genpd)) {

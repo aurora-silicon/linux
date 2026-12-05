@@ -737,6 +737,18 @@ impl Gpu {
         // Admission (probe-time checks), then the firmware start to READY.
         let mut power = power::Power::new(dev.as_ref().as_ref())?;
         let admitted = boot::admit(pdev, dev, cfg, res)?;
+        let (performance, _) = board::data::select_named(&admitted.adt.performance).map_err(|e| {
+            dev_err!(
+                dev.as_ref(),
+                "GPU original ADT performance layout rejected: {:?}\n",
+                e
+            );
+            EINVAL
+        })?;
+        power.bind_cooling(
+            dev.as_ref().as_ref(),
+            &performance.frequency[..performance.count],
+        )?;
         let sample_at_startup = admitted.adt.layout.powered.is_some() && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after

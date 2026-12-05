@@ -588,6 +588,44 @@ impl Completion {
         )
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn test_pair(
+        contexts: &FenceContexts,
+        status: &Arc<VmStatus>,
+    ) -> Result<(Arc<Self>, Fence)> {
+        let (output, handle) = HostOutput::test_pair(contexts, status, false, false)?;
+        let client = Arc::new(crate::usage::Client::new(), GFP_KERNEL)?;
+        let usage = Arc::new(crate::usage::Lane::new(client), GFP_KERNEL)?;
+        let completion = Arc::pin_init(
+            pin_init!(Self {
+                status: status.clone(),
+                output,
+                terminal: None,
+                compute: None,
+                m5_compute <- new_mutex!(None, "M5 queue timestamps"),
+                is_compute: true,
+                feed: None,
+                context_id: 0,
+                usage,
+                sources: None,
+                vm_job <- new_mutex!(None, "G17 command VM pin"),
+                render <- new_mutex!(None, "G17 command render lease"),
+                signalled: AtomicBool::new(false),
+                retirement_queued: AtomicBool::new(false),
+                accepted: AtomicBool::new(false),
+                timeout_error: AtomicI32::new(0),
+                replays: AtomicU8::new(0),
+                replay_timeout: AtomicBool::new(false),
+                blamed: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
+                firmware_consumer: AtomicBool::new(false),
+                class: AtomicU8::new(0),
+            }),
+            GFP_KERNEL,
+        )?;
+        Ok((completion, handle))
+    }
+
     pub(crate) fn fence(&self) -> Fence {
         Fence::from_fence(&self.output.output().fence)
     }

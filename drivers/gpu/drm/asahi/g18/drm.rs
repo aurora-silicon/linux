@@ -109,6 +109,8 @@ pub(crate) trait G18DrmRuntime: G18RenderJobSink {
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct G18DrmConfig {
     /// Admit compute commands (module parameter `g18_admit_compute`, default 1).
+    /// When enabled, GET_PARAMS advertises
+    /// `DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES`.
     pub(crate) admit_compute: bool,
     /// Admit exactly the native 4x MSAA render set (module parameter
     /// `g18_admit_msaa4`, default 1; msaa163). Off refuses every
@@ -119,6 +121,17 @@ pub(crate) struct G18DrmConfig {
     /// feature unadvertised and refuses the flag, so Mesa keeps refusing
     /// draws whose programs need a thread-private frame.
     pub(crate) admit_graphics_scratch: bool,
+}
+
+/// Feature bit for the G18 compute resource suffix
+/// (`DRM_ASAHI_COMPUTE_G18_RESOURCES`). Advertised when the G18 DRM adapter
+/// admits compute commands, and omitted when compute is disabled.
+pub(crate) const fn compute_resources_feature(admit_compute: bool) -> u64 {
+    if admit_compute {
+        uapi::DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES as u64
+    } else {
+        0
+    }
 }
 
 pub(crate) struct G18DrmGpu {
@@ -201,6 +214,7 @@ impl gpu::Gpu for G18DrmGpu {
         if self.config.admit_graphics_scratch {
             params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH as u64;
         }
+        params.features |= compute_resources_feature(self.config.admit_compute);
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64;
         Ok(())
