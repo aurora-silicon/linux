@@ -668,20 +668,11 @@ bool dcp_backlight_resend(struct apple_dcp *dcp)
  */
 int dcp_backlight_wake_lit(struct apple_dcp *dcp)
 {
-	struct dcp_backlight_state *state = &dcp->backlight.state;
 	unsigned long flags;
-	int ret = -ENODATA;
+	int ret;
 
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
-	if (state->ready) {
-		state->dpms_off = false;
-		state->suspended = false;
-		state->core_blank = false;
-		state->controlled = true;
-		state->retries = 0;
-		dcp_bl_jump(state);
-		ret = dcp_bl_effective(state);
-	}
+	ret = dcp_bl_wake_lit(&dcp->backlight.state);
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	return ret;
 }

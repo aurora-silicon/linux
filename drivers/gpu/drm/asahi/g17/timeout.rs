@@ -312,6 +312,10 @@ pub(crate) struct Head {
     /// Its own watchdog still renews it for the allowance its queue asked for
     /// ([`Allowance::end`]): a long command running as allowed, not a hung one.
     pub(crate) excused: bool,
+    /// It failed ([`Self::failed`]), its owner closed, and the firmware has not finished the
+    /// kill of its context yet (`Context::kill_pending`): only that kill takes its work off the
+    /// GPU.
+    pub(crate) kill_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,16 +362,25 @@ pub(crate) fn blocker(own: Head, others: impl Iterator<Item = Head>) -> Option<H
 /// separately and come on top, and each renewal re-arms a timer rather than an absolute
 /// deadline, so the time until the job is failed (spared) can exceed 46 s.
 ///
+/// A failed blocker whose owner closed and whose kill is still pending ([`Head::kill_pending`])
+/// is not drained by the firmware: on 25G83 only that kill takes its work off the GPU, so work
+/// behind it is not hung either. It is renewed like work behind an excused blocker, and once
+/// its grace is spent it is spared, never failed as its own; the failure does not stick to its
+/// VM. When the kill is done the rules above apply again. Without this every later VM's work
+/// behind a VM the watchdog failed was failed as its own until the kill came (the M4 Pro,
+/// 2026-11-29: an hour, until a reboot).
+///
 /// Work that finished is not hung, whatever is ahead of it: it is retired, not failed.
 pub(crate) fn decide(own: Head, renewals: u8, excuse: Excuse, blocker: Option<Head>) -> Decision {
     match blocker {
         _ if own.finished => Decision::Retire,
         None => Decision::Own,
-        Some(blocker) if blocker.excused && !blocker.failed && excuse.used < excuse.limit => {
+        Some(blocker) if ((blocker.excused && !blocker.failed) || blocker.kill_pending)
+            && excuse.used < excuse.limit => {
             Decision::Excuse
         }
         Some(_) if renewals < MAX_RENEWALS => Decision::Defer,
-        Some(blocker) if blocker.failed => Decision::Own,
+        Some(blocker) if blocker.failed && !blocker.kill_pending => Decision::Own,
         Some(_) => Decision::Spare,
     }
 }
@@ -584,15 +597,33 @@ mod tests {
         attribute(own, renewals, FRESH, others).decision
     }
     fn head(vm: u64, published: u64, finished: bool) -> Head {
-        Head { vm, published, finished, failed: false, excused: false }
+        Head { vm, published, finished, failed: false, excused: false, kill_pending: false }
     }
     fn failed(vm: u64, published: u64) -> Head {
-        Head { vm, published, finished: false, failed: true, excused: false }
+        Head { vm, published, finished: false, failed: true, excused: false, kill_pending: false }
     }
     /// A live head whose own watchdog still renews it for its allowance.
     fn excused(vm: u64, published: u64) -> Head {
         Head { excused: true, ..head(vm, published, false) }
     }
+    #[test]
+    fn work_behind_a_closed_failed_blocker_awaiting_its_kill_is_renewed_then_spared() {
+        let own = head(9, 200, false);
+        let blocker = Head { kill_pending: true, ..failed(5, 100) };
+        // Renewed without spending its own grace while the excuse lasts...
+        assert_eq!(decide(own, 0, FRESH, Some(blocker)), Decision::Excuse);
+        let spent = Excuse { used: FRESH.limit, limit: FRESH.limit };
+        // ...then deferred as before, and at the end spared, never failed as its own.
+        assert_eq!(decide(own, MAX_RENEWALS - 1, spent, Some(blocker)), Decision::Defer);
+        assert_eq!(decide(own, MAX_RENEWALS, spent, Some(blocker)), Decision::Spare);
+        // Once its kill is done, a failed blocker excuses nothing: the waiting work is its own.
+        let killed = failed(5, 100);
+        assert_eq!(decide(own, 0, FRESH, Some(killed)), Decision::Defer);
+        assert_eq!(decide(own, MAX_RENEWALS, spent, Some(killed)), Decision::Own);
+        // Finished work is still retired, whatever is ahead of it.
+        assert_eq!(decide(Head { finished: true, ..own }, 0, FRESH, Some(blocker)), Decision::Retire);
+    }
+
     #[test]
     fn ray_query_execution_is_bounded_at_ten_seconds() {
         let mut renewals = 0;

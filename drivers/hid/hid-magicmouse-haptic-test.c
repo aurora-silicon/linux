@@ -492,6 +492,51 @@ static void test_motion_multifinger_gestures(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, magicmouse_haptic_should_press(200, 120, &state));
 }
 
+static void test_palm_contact_click_exclusion(struct kunit *test)
+{
+	struct magicmouse_haptic_motion state;
+	struct magicmouse_haptic_contact c[2];
+	u64 t = 1000ULL * 1000000ULL;
+	u32 pressure;
+
+	/* Normal finger contact stays eligible for host-driven clicks. */
+	KUNIT_EXPECT_FALSE(test, magicmouse_haptic_contact_is_palm(false, 900, 700));
+	KUNIT_EXPECT_FALSE(test,
+			   magicmouse_haptic_contact_is_palm(false,
+							     MAGICMOUSE_HAPTIC_PALM_TOUCH_SIZE,
+							     MAGICMOUSE_HAPTIC_PALM_TOUCH_SIZE));
+	KUNIT_EXPECT_FALSE(test, magicmouse_haptic_contact_is_palm(false, 0, -10));
+
+	/* Contacts past libinput's palm touch-size threshold are excluded. */
+	KUNIT_EXPECT_TRUE(test,
+			  magicmouse_haptic_contact_is_palm(false,
+							    MAGICMOUSE_HAPTIC_PALM_TOUCH_SIZE + 1,
+							    800));
+	KUNIT_EXPECT_TRUE(test,
+			  magicmouse_haptic_contact_is_palm(false, 800,
+							    MAGICMOUSE_HAPTIC_PALM_TOUCH_SIZE + 1));
+
+	/* Driver-classed palm contacts are excluded regardless of touch size. */
+	KUNIT_EXPECT_TRUE(test, magicmouse_haptic_contact_is_palm(true, 600, 500));
+
+	/*
+	 * Stationary resting palm (force 180 > 120 default threshold) leaves
+	 * click pressure at 0, while a deliberate finger press (130) alongside
+	 * the resting palm still clicks.
+	 */
+	magicmouse_haptic_motion_reset(&state);
+	pressure = magicmouse_haptic_contact_is_palm(false, 2200, 1400) ? 0 : 180;
+	magicmouse_haptic_update_motion(&state, NULL, 0, 100, 100, t);
+	KUNIT_EXPECT_FALSE(test, magicmouse_haptic_should_press(pressure, 120, &state));
+
+	t += 8ULL * 1000000ULL;
+	c[0] = mk_contact(1, 2000, 1500, 130);
+	pressure = (magicmouse_haptic_contact_is_palm(false, 2200, 1400) ? 0 : 180) +
+		   (magicmouse_haptic_contact_is_palm(false, 900, 700) ? 0 : 130);
+	magicmouse_haptic_update_motion(&state, c, 1, 100, 100, t);
+	KUNIT_EXPECT_TRUE(test, magicmouse_haptic_should_press(pressure, 120, &state));
+}
+
 static struct kunit_case magicmouse_haptic_test_cases[] = {
 	KUNIT_CASE(test_parse_click_level),
 	KUNIT_CASE(test_mtp_medium_waveforms),
@@ -503,6 +548,7 @@ static struct kunit_case magicmouse_haptic_test_cases[] = {
 	KUNIT_CASE(test_motion_single_glide_and_thumb_click),
 	KUNIT_CASE(test_motion_fast_move_then_two_finger_click_drag),
 	KUNIT_CASE(test_motion_multifinger_gestures),
+	KUNIT_CASE(test_palm_contact_click_exclusion),
 	{}
 };
 
