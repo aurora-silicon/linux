@@ -11019,6 +11019,7 @@ static unsigned int dcp_s2r_d572_timeout_ms(struct apple_dcp *dcp)
 
 static int dcp_s2r_500(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_500, dcp);
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 		return iomfb_s2r_500_v27(dcp);
 	return iomfb_s2r_500_h17p(dcp);
@@ -11043,6 +11044,7 @@ static void dcp_s2r_idle_undo(struct apple_dcp *dcp)
 {
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_idle_undo, dcp);
 	ret = apple_rtkit_ap_power(dcp->rtk, true);
 	if (ret)
 		dev_warn(dcp->dev, "AP on after the refused idle: %d\n", ret);
@@ -11052,6 +11054,18 @@ static void dcp_s2r_idle_undo(struct apple_dcp *dcp)
 	if (ret)
 		dev_warn(dcp->dev, "secure port AP on after the refused idle: %d\n", ret);
 	dcp_secure_poll_start(dcp);
+}
+
+static int dcp_s2r_rtkit_idle(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_rtkit_idle, dcp);
+	return apple_rtkit_idle_with(dcp->rtk, dcp_secure_port_idle, dcp);
+}
+
+static bool dcp_s2r_rtkit_crashed(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_rtkit_crashed, dcp);
+	return apple_rtkit_is_crashed(dcp->rtk);
 }
 
 /*
@@ -11121,22 +11135,13 @@ display_is_off:
 		dev_warn(dcp->dev, "firmware calls still in flight before idle\n");
 
 	idle_sent = true;
-	ret = apple_rtkit_idle_with(dcp->rtk, dcp_secure_port_idle, dcp);
-	if (ret) {
-		/*
-		 * Answer what it still has queued, its log counters among them, and ask again.
-		 * That queued messages are the cause is not shown: the one recorded refusal
-		 * (-62 after 1137 ms on J700) was refused again. Kept until counted; see
-		 * https://github.com/aurora-silicon/linux/issues/2347
-		 */
-		dev_warn(dcp->dev, "firmware refused idle after %lld ms: %d, control %#x status %#x: retrying once\n",
-			 ktime_ms_delta(ktime_get(), start), ret,
-			 readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL),
-			 readl(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS));
-		apple_rtkit_poll(dcp->rtk);
-		msleep(30);
-		ret = apple_rtkit_idle_with(dcp->rtk, dcp_secure_port_idle, dcp);
-	}
+	/*
+	 * Do not retry apple_rtkit_idle_with() on failure: if AP idle was
+	 * accepted before IOP idle timed out, a second AP idle transitions an
+	 * already-idle AP state and crashes the firmware ("Invalid AP power").
+	 * Fall straight into the undo path while the firmware is still alive.
+	 */
+	ret = dcp_s2r_rtkit_idle(dcp);
 	if (ret) {
 		dev_err(dcp->dev, "firmware did not go idle after %lld ms: %d, control %#x status %#x\n",
 			ktime_ms_delta(ktime_get(), start), ret,
@@ -11164,10 +11169,12 @@ err:
 	dcp_s2r_dart_end(dcp);
 	dcp_s2r_put_darts(dcp);
 	/*
-	 * Refused with the display off: leave the firmware running, never stop it under its
-	 * own feet. DPMS on lights the display again on the running firmware.
+	 * Refused with the display off and the firmware still alive: leave it
+	 * running, never stop it under its own feet. DPMS on lights the display
+	 * again on the running firmware. If the coprocessor crashed during the
+	 * idle attempt, do not send AP on or leave s2r_refused_off set.
 	 */
-	if (display_off) {
+	if (display_off && !READ_ONCE(dcp->crashed) && !dcp_s2r_rtkit_crashed(dcp)) {
 		if (idle_sent)
 			dcp_s2r_idle_undo(dcp);
 		dcp->s2r_refused_off = true;
@@ -11175,6 +11182,7 @@ err:
 		return ret;
 	}
 	/* The display may be off and the firmware half idle. Nothing here brings it back. */
+	dcp->s2r_refused_off = false;
 	WRITE_ONCE(dcp->crashed, true);
 
 	return ret;
