@@ -119,7 +119,6 @@ struct apple_dcp {
 };
 /* The rebind cases exercise the retained EDID service, not ext26 routing. */
 static bool dcp_is_ext26(const struct apple_dcp *dcp) { (void)dcp; return false; }
-static bool dptx_native_controllers_ready(struct apple_dcp *dcp) { (void)dcp; return true; }
 #define DPTX_ENDPOINT_V2 0x2c
 '''+internal_inline(root,'dcp_fw_is_14_7')+internal_inline(root,'dcp_is_v14_7_external')+internal_inline(root,'dcp_is_v27_external')+r'''struct epic_cmd { u32 retcode;u64 rxbuf,txbuf;u32 rxlen,txlen; };
 static unsigned int dma_frees,opens;
