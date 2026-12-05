@@ -682,19 +682,25 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_wake);
  * arrive (50 ms atomic busy-waits per vote). Marking the report crashed makes
  * apple_pmp_report_running() return false immediately. Safe from any context.
  */
-void apple_pmp_report_mark_crashed(struct device *pmp)
+static void apple_pmp_report_mark_crashed_list(struct list_head *reports,
+					       struct device *pmp)
 {
 	struct apple_pmp_report *rep;
 
 	if (!pmp)
 		return;
 	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+	list_for_each_entry_rcu(rep, reports, list) {
 		if (!apple_pmp_report_of(rep, pmp))
 			continue;
 		WRITE_ONCE(rep->crashed, true);
 	}
 	rcu_read_unlock();
+}
+
+void apple_pmp_report_mark_crashed(struct device *pmp)
+{
+	apple_pmp_report_mark_crashed_list(&apple_pmp_reports, pmp);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_mark_crashed);
 
