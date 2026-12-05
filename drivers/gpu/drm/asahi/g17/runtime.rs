@@ -358,6 +358,16 @@ impl Registry {
             .find(|queue| queue.owner() == Some(owner) && queue.is_primary())
     }
 
+    /// Whether `owner` currently holds any bound sibling compute channel (`!is_primary()`).
+    /// Callers must not hold any compute [`QueueGuard`].
+    fn owner_has_sibling(&self, owner: u64) -> bool {
+        self.compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.owner() == Some(owner) && !queue.is_primary())
+    }
+
     pub(super) fn compute_for_packet(
         &self,
         owner: u64,
@@ -704,7 +714,7 @@ impl Registry {
     /// the requester waits for the vacant queue.
     pub(super) fn rebind_compute(&mut self, owner: u64, context: &Arc<Context>, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result<Rebind> {
         admission.check()?;
-        if let Some(queue) = self.compute(owner) {
+        if let Some(queue) = self.compute_primary(owner) {
             let matches = queue.matches(owner, queue.qid(), context)?;
             let fits = queue.pool_fits(required);
             drop(queue);
@@ -754,18 +764,39 @@ impl Registry {
             self.give_back_foreign(qid)?;
             return Err(ENOSPC);
         }
-        let idle = self
-            .compute
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.queue.as_deref())
-            .filter(|queue| queue.shareable())
-            .filter(|queue| !queue.context().is_some_and(|bound| teardown.releasing(bound)))
-            // A channel serving the requester's VM first, then the best fit, then the longest idle.
-            .map(|queue| ((!queue.pool_serves(vm), !queue.pool_fits(required), queue.last_published()), queue.qid()))
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, qid)| qid);
-        let Some(qid) = idle else { return Err(ENOSPC); };
+        // Preserve a multi-channel owner's primary channel while any sibling stays bound:
+        // steal idle siblings first, and drop each cell guard before scanning for siblings.
+        let mut best: Option<((bool, bool, u64), u8)> = None;
+        for entry in self.compute.iter().flatten() {
+            let candidate = {
+                let Some(queue) = entry.queue.as_deref() else {
+                    continue;
+                };
+                if !queue.shareable()
+                    || queue.context().is_some_and(|bound| teardown.releasing(bound))
+                {
+                    continue;
+                }
+                (
+                    queue.is_primary(),
+                    queue.owner(),
+                    // Prefer a channel serving the requester's VM, then best fit,
+                    // then the longest idle.
+                    (!queue.pool_serves(vm), !queue.pool_fits(required), queue.last_published()),
+                    queue.qid(),
+                )
+            };
+            if candidate.0
+                && candidate.1.is_some_and(|bound| self.owner_has_sibling(bound))
+            {
+                continue;
+            }
+            let item = (candidate.2, candidate.3);
+            if best.is_none_or(|current| item.0 < current.0) {
+                best = Some(item);
+            }
+        }
+        let Some((_, qid)) = best else { return Err(ENOSPC); };
         admission.check()?;
         {
             let mut queue = self
@@ -809,7 +840,9 @@ impl Registry {
         {
             return Readiness::Progress;
         }
-        if let (Some((context, required)), Some(queue)) = (query, self.compute(owner).filter(|_| owner != 0)) {
+        if let (Some((context, required)), Some(queue)) =
+            (query, self.compute_primary(owner).filter(|_| owner != 0))
+        {
             return if queue.spared_pending() {
                 Readiness::Progress
             } else if !matches!(queue.matches(owner, queue.qid(), context), Ok(true)) {
@@ -822,15 +855,29 @@ impl Registry {
             };
         }
         let teardown = &self.teardown;
-        let available = self
-            .compute
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.queue.as_deref())
-            .any(|queue| {
-                (queue.reusable() || queue.shareable() || queue.can_rearm())
-                    && !queue.context().is_some_and(|bound| teardown.releasing(bound))
-            });
+        let mut available = false;
+        for entry in self.compute.iter().flatten() {
+            let check = {
+                let Some(queue) = entry.queue.as_deref() else {
+                    continue;
+                };
+                if queue.context().is_some_and(|bound| teardown.releasing(bound)) {
+                    continue;
+                }
+                if queue.reusable() || queue.can_rearm() {
+                    available = true;
+                    break;
+                }
+                if !queue.shareable() {
+                    continue;
+                }
+                (queue.is_primary(), queue.owner())
+            };
+            if !check.0 || !check.1.is_some_and(|bound| self.owner_has_sibling(bound)) {
+                available = true;
+                break;
+            }
+        }
         if available || self.compute_qid_fits() {
             Readiness::Ready
         } else {
@@ -1766,7 +1813,7 @@ impl Backend {
             let state = self.shared.state.lock();
             let firmware = state.as_ref().ok_or(ENODEV)?;
             // Drop the lookup guard before scanning the owner's cells.
-            if firmware.queues.compute(self.owner).is_none() {
+            if firmware.queues.compute_primary(self.owner).is_none() {
                 // Shared away already: build_compute binds a channel, so allocate nothing here.
                 return Err(EAGAIN);
             }

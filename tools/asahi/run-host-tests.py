@@ -572,6 +572,10 @@ ASAHI_TESTS = {
                                    'ignore-releasing', 'parallel-give-back', 'foreign-before-fresh',
                                    'rearm-binds-primary', 'try-add-ignores-waiters', 'try-add-skips-rearm',
                                    'rearm-any-index', 'primary-own-give-back'), []),
+    'g17-primary-sibling-livelock-tests.py': [([], PASS)]
+        + mutations('--mutation', ('rebind-falls-back-to-sibling', 'steal-primary-with-sibling',
+                                   'readiness-falls-back-to-sibling', 'readiness-counts-protected-primary',
+                                   'grow-falls-back-to-sibling'), []),
     'g17-compute-multi-channel-feature-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-multi', 'never-multi', 'not-reported', 'per-board-gate',
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
