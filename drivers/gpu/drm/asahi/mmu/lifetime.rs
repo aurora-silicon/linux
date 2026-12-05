@@ -61,6 +61,10 @@ struct ClosedObject {
 
 struct State {
     active: usize,
+    /// Shared VM handle and residency lease retained while `active > 0`,
+    /// cleared on the `1 -> 0` drop so no `Vm <-> VmLifetime` cycle exists when idle.
+    active_vm: Option<Vm>,
+    active_residency: Option<residency::Lease>,
     commits: usize,
     blocked: bool,
     quarantined: bool,
@@ -77,6 +81,9 @@ struct State {
 pub(super) struct VmLifetime {
     #[pin]
     state: Mutex<State>,
+    /// Lock-free mirror of `state.active != 0`, used to skip the active-VM fast path
+    /// when idle instead of locking `state` twice.
+    has_active: AtomicBool,
     /// Lock-free mirror of `state.closed`, set once in [`Vm::unmap_user_ranges`].
     closed: AtomicBool,
     #[pin]
@@ -103,10 +110,11 @@ impl VmLifetime {
     pub(super) fn new() -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
-                state <- new_mutex!(State { active:0, commits:0, blocked:false,
-                    quarantined:false, quarantine_gen:0, draining:false, closed:false,
-                    cleanup_failed:false, close_ranges:None,
+                state <- new_mutex!(State { active:0, active_vm:None, active_residency:None,
+                    commits:0, blocked:false, quarantined:false, quarantine_gen:0,
+                    draining:false, closed:false, cleanup_failed:false, close_ranges:None,
                     unmaps:KVec::new(), objects:KVec::new() }, "VM job lifetime"),
+                has_active: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 changed <- new_condvar!("VM mapping admission"),
                 driver <- new_mutex!(None, "VM driver mappings"),
@@ -120,8 +128,7 @@ impl VmLifetime {
 /// Retains a VM's mappings through a command's exact retirement. An error fence is not
 /// retirement: potentially visible work must retain its guard through quarantine or stop.
 pub(crate) struct VmJobGuard {
-    vm: Vm,
-    _residency: Option<residency::Lease>,
+    lifetime: Arc<VmLifetime>,
 }
 
 impl VmJobGuard {
@@ -129,16 +136,14 @@ impl VmJobGuard {
     /// May sleep; callers must run in sleepable context. This runs in the crash callback with no
     /// timeout, so the mapping-commit window must never wait on the firmware.
     pub(crate) fn quarantine(&self) {
-        if let Some(lifetime) = self.vm.lifetime.as_ref() {
-            let mut state = lifetime.state.lock();
-            state.blocked = true;
-            while state.commits != 0 {
-                lifetime.changed.wait(&mut state);
-            }
-            if !state.quarantined {
-                state.quarantine_gen = state.quarantine_gen.wrapping_add(1);
-                state.quarantined = true;
-            }
+        let mut state = self.lifetime.state.lock();
+        state.blocked = true;
+        while state.commits != 0 {
+            self.lifetime.changed.wait(&mut state);
+        }
+        if !state.quarantined {
+            state.quarantine_gen = state.quarantine_gen.wrapping_add(1);
+            state.quarantined = true;
         }
     }
 }
@@ -468,53 +473,118 @@ impl Vm {
         }
     }
 
+    /// Reuses the shared active VM handle and residency lease when jobs are already in flight
+    /// and the residency gate needs neither restoration nor close handling.
+    fn try_retain_active_jobs(&self, lifetime: &Arc<VmLifetime>, count: usize) -> Result<bool> {
+        if !lifetime.has_active.load(Ordering::Relaxed)
+            || self
+                .residency
+                .as_ref()
+                .is_some_and(|gate| gate.needs_slow_enter())
+        {
+            return Ok(false);
+        }
+        let mut state = lifetime.state.lock();
+        if state.closed {
+            return Err(ENOENT);
+        }
+        if state.blocked {
+            return Err(EIO);
+        }
+        if state.draining
+            || state.active == 0
+            || self
+                .residency
+                .as_ref()
+                .is_some_and(|gate| gate.needs_slow_enter())
+        {
+            return Ok(false);
+        }
+        state.active = state.active.checked_add(count).ok_or(EOVERFLOW)?;
+        Ok(true)
+    }
+
     /// Acquires a job reference without imposing a VM-wide limit on healthy work.
     pub(crate) fn retain_job(&self) -> Result<VmJobGuard> {
-        let residency = self.enter_residency()?;
         let lifetime = self.lifetime.as_ref().ok_or(EINVAL)?;
+        if self.try_retain_active_jobs(lifetime, 1)? {
+            return Ok(VmJobGuard {
+                lifetime: lifetime.clone(),
+            });
+        }
+        let mut residency = self.enter_residency()?;
         let mut state = lifetime.state.lock();
         loop {
             if state.closed {
+                drop(state);
+                drop(residency);
                 return Err(ENOENT);
             }
             if state.blocked {
+                drop(state);
+                drop(residency);
                 return Err(EIO);
             }
             if !state.draining {
-                state.active = state.active.checked_add(1).ok_or(EOVERFLOW)?;
+                let next = state.active.checked_add(1).ok_or(EOVERFLOW)?;
+                if state.active == 0 {
+                    state.active_vm = Some(self.clone());
+                    state.active_residency = residency.take();
+                    lifetime.has_active.store(true, Ordering::Release);
+                }
+                state.active = next;
+                drop(state);
+                // Drop any redundant lease outside lifetime.state to preserve lock order.
+                drop(residency);
                 return Ok(VmJobGuard {
-                    vm: self.clone(),
-                    _residency: residency,
+                    lifetime: lifetime.clone(),
                 });
             }
             lifetime.changed.wait(&mut state);
         }
     }
 
-    /// Acquires `count` additional job references under one residency and lifetime lock acquisition.
+    /// Acquires `count` additional job references under one lifetime lock acquisition.
     pub(crate) fn retain_jobs(&self, count: usize, out: &mut KVVec<VmJobGuard>) -> Result {
         if count == 0 {
             return Ok(());
         }
-        out.reserve(count, GFP_KERNEL)?;
-        let mut leases = self.enter_residency_many(count)?;
         let lifetime = self.lifetime.as_ref().ok_or(EINVAL)?;
+        out.reserve(count, GFP_KERNEL)?;
+        if self.try_retain_active_jobs(lifetime, count)? {
+            for _ in 0..count {
+                let _ = out.push_within_capacity(VmJobGuard {
+                    lifetime: lifetime.clone(),
+                });
+            }
+            return Ok(());
+        }
+        let mut residency = self.enter_residency()?;
         let mut state = lifetime.state.lock();
         loop {
             if state.closed {
+                drop(state);
+                drop(residency);
                 return Err(ENOENT);
             }
             if state.blocked {
+                drop(state);
+                drop(residency);
                 return Err(EIO);
             }
             if !state.draining {
-                state.active = state.active.checked_add(count).ok_or(EOVERFLOW)?;
+                let next = state.active.checked_add(count).ok_or(EOVERFLOW)?;
+                if state.active == 0 {
+                    state.active_vm = Some(self.clone());
+                    state.active_residency = residency.take();
+                    lifetime.has_active.store(true, Ordering::Release);
+                }
+                state.active = next;
                 drop(state);
+                drop(residency);
                 for _ in 0..count {
-                    let lease = leases.as_mut().and_then(|v| v.pop());
                     let _ = out.push_within_capacity(VmJobGuard {
-                        vm: self.clone(),
-                        _residency: lease,
+                        lifetime: lifetime.clone(),
                     });
                 }
                 return Ok(());
@@ -790,14 +860,17 @@ impl Vm {
 
 impl Drop for VmJobGuard {
     fn drop(&mut self) {
-        let Some(lifetime) = self.vm.lifetime.as_ref() else {
-            return;
-        };
-        let mut state = lifetime.state.lock();
+        let mut state = self.lifetime.state.lock();
         state.active -= 1;
         if state.active != 0 {
             return;
         }
+        self.lifetime.has_active.store(false, Ordering::Release);
+        // Retain the residency lease after `vm` drops, matching the previous struct order.
+        let _residency = state.active_residency.take();
+        let Some(vm) = state.active_vm.take() else {
+            return;
+        };
         // Healthy last-job release need not close mapping/job admission when
         // there is no accepted cleanup to drain. Keep every recovery, close,
         // in-progress commit and failed-cleanup path on the existing drain.
@@ -810,7 +883,7 @@ impl Drop for VmJobGuard {
             && state.close_ranges.is_none()
             && state.unmaps.is_empty()
             && state.objects.is_empty()
-            && self.vm.status.as_ref().is_some_and(|status| {
+            && vm.status.as_ref().is_some_and(|status| {
                 status.get() == 0 && status.reported_error() == 0
             })
         {
@@ -818,12 +891,12 @@ impl Drop for VmJobGuard {
             // The C deferred list is independent of the queues above. Its
             // GEM puts may sleep/reenter; run after unlocking, while this
             // job guard still retains the VM and its residency lease.
-            self.vm.bo_deferred_cleanup();
+            vm.bo_deferred_cleanup();
             return;
         }
         state.draining = true;
         drop(state);
-        self.vm.drain_mappings(lifetime);
+        vm.drain_mappings(&self.lifetime);
     }
 }
 
