@@ -81,19 +81,22 @@ pub(crate) struct AsahiObject {
 /// Type alias for the shmem GEM object type for this driver.
 pub(crate) type Object = shmem::Object<AsahiObject>;
 
-/// Marks whether the pages of `gem` are held for the device.
+/// Marks `resident` pages of `gem` held, or none.
 ///
-/// Populated asahi objects keep their pages referenced (device SG table, kernel vmap or a PFN
-/// CPU mapping), so the pages cannot migrate. Unmarked, the compaction migrate scanner still
+/// It follows the pages that back the object ([`AsahiObject::pages_changed`]): all of them while
+/// its shmem page array exists, otherwise those that CPU faults populated in revocable mappings.
+/// Every holder keeps its pages referenced (a device SG table, a kernel vmap, a PFN CPU mapping
+/// or a dma-buf pin), so the pages cannot migrate. Unmarked, the compaction migrate scanner still
 /// isolates them from the unevictable LRU and every migration fails. The shmem mapping of a
 /// held object is therefore marked inaccessible, which compaction and migration check and which
 /// comes with unevictable, as `mapping_set_inaccessible()` sets it; nothing reads or writes a GEM
-/// shmem file through its mapping. Releasing idle backing or purging clears the mark, so the
-/// released pages can be swapped and migrated again.
+/// shmem file through its mapping. Releasing the last of them (the last holder gone, mappings
+/// revoked, idle backing released or the object purged) clears the mark, so the released pages
+/// can be swapped and migrated again.
 ///
-/// The same transitions charge and uncharge the held pages (see [`memacct`]): a held user object
-/// counts towards the resident set of the process that created it.
-pub(crate) fn set_mapping_held(gem: &Object, held: bool) {
+/// The same transitions charge and uncharge the held pages (see [`memacct`]): the held pages of a
+/// user object count towards the resident set of the process that created it.
+fn set_mapping_held(gem: &Object, resident: usize) {
     let raw = gem.as_raw();
     // SAFETY: `gem` keeps the GEM object alive. A shmem-backed object's `filp` and its
     // `f_mapping` are set at initialization and never change; imported objects have none.
@@ -113,16 +116,17 @@ pub(crate) fn set_mapping_held(gem: &Object, held: bool) {
         unsafe { AtomicUsize::from_ptr(core::ptr::addr_of_mut!((*mapping).flags).cast::<usize>()) };
     let inaccessible = 1usize << kernel::bindings::mapping_flags_AS_INACCESSIBLE;
     let unevictable = 1usize << kernel::bindings::mapping_flags_AS_UNEVICTABLE;
-    if held {
+    if resident != 0 {
         flags.fetch_or(inaccessible | unevictable, Ordering::Relaxed);
     } else {
         flags.fetch_and(!inaccessible, Ordering::Relaxed);
     }
-    gem.charge.set_held(held);
+    let bytes = resident.saturating_mul(kernel::page::PAGE_SIZE);
+    gem.charge.set_held_bytes(u64::try_from(bytes).unwrap_or(u64::MAX));
 }
 
-/// Takes the SG table of `gem`, which holds its pages for the device, and marks the
-/// object held (see [`set_mapping_held`]).
+/// Takes the SG table of `gem`, which holds its pages for the device (and so the object, see
+/// [`set_mapping_held`]).
 ///
 /// For mappings the driver creates for itself or the firmware (kernel aliases, timestamp
 /// buffers, firmware structures), which user-memory objects never back: those are refused.
@@ -150,7 +154,12 @@ pub(crate) fn held_user_sg_table<'a>(
     {
         return Err(EACCES);
     }
-    mapped_sg_table(gem, dev)
+    let adds = gem.charge.adds_held();
+    if adds == 0 {
+        return mapped_sg_table(gem, dev);
+    }
+    // Populating the pages for the GPU first evicts idle backing past the ceiling on held memory.
+    memacct::LEDGER.populate(adds, mmu::evict_idle, || mapped_sg_table(gem, dev))
 }
 
 /// Takes the SG table of `gem` for a device mapping that [`held_sg_table`] or
@@ -160,15 +169,13 @@ pub(crate) fn mapped_sg_table<'a>(
     gem: &'a Object,
     dev: &'a kernel::device::Device<kernel::device::Bound>,
 ) -> Result<shmem::SGTable<'a, AsahiObject>> {
-    let sgt = gem.sg_table(dev)?;
-    set_mapping_held(gem, true);
-    Ok(sgt)
+    gem.sg_table(dev)
 }
 
 /// VM-private BOs share their assigned VM's reservation object. Validate this
 /// before acquiring mapping state; generic GPUVM accepts external shareable BOs.
 pub(crate) fn validate_vm_binding(gem: &Object, vm: &mmu::Vm) -> Result {
-    if gem.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE != 0 && vm.is_extobj(gem) {
+    if gem.is_vm_private() && vm.is_extobj(gem) {
         return Err(EINVAL);
     }
     Ok(())
@@ -291,6 +298,13 @@ pub(crate) fn new_kernel_object_wc(dev: &AsahiDrmDevice, size: usize) -> Result<
     new_kernel_object_mapped(dev, size, true, true)
 }
 
+/// Create a new kernel-owned GEM object that is not counted as kernel memory: its owner holds a
+/// user charge for it ([`memacct::Charge::user`]), and counting both would take its size twice
+/// from the device limit.
+pub(crate) fn new_kernel_object_user_charged(dev: &AsahiDrmDevice, size: usize) -> Result<ObjectRef> {
+    new_kernel_object_mapped(dev, size, false, false)
+}
+
 /// Create a new kernel-owned write-combined GEM object that is not counted as kernel memory:
 /// its owner holds a user charge for it ([`memacct::Charge::user`]), and counting both would
 /// take its size twice from the device limit.
@@ -343,7 +357,6 @@ fn new_kernel_object_mapped(
         },
     )?;
 
-    set_mapping_held(&gem, true);
     mod_pr_debug!("AsahiObject new kernel object id={}\n", gem.id);
     Ok(ObjectRef::new(gem))
 }
@@ -451,7 +464,14 @@ pub(crate) fn new_user_memory_object(
 }
 
 /// Pages of the calling process pinned as the backing of a user-memory object, and counted in its
-/// mm's `pinned_vm` against RLIMIT_MEMLOCK.
+/// mm's `pinned_vm`.
+///
+/// RLIMIT_MEMLOCK does not bound them. The object is charged to the GPU memory limits instead
+/// (`memacct`, by `gem_userptr()`), as an object of GEM_CREATE is: both kinds of backing are
+/// unevictable pages that the GPU holds, so the limits bound one as well as the other, and an
+/// application can choose either. GPU drivers that pin user memory for buffer objects (i915,
+/// etnaviv) do not charge RLIMIT_MEMLOCK either. Its default of 8 MiB would leave
+/// VK_EXT_external_memory_host unusable for buffers of ordinary size.
 pub(crate) struct UserPages {
     pages: KVVec<*mut kernel::bindings::page>,
     writable: bool,
@@ -459,9 +479,13 @@ pub(crate) struct UserPages {
     mm: ARef<Mm>,
     /// Pages counted in `pinned_vm`: all of the range, including any not pinned yet.
     counted: i64,
+    /// The fragment pins of a process with a smaller page size, which hold `pages` (null when
+    /// `pages` are ordinary pins).
+    fragments: *mut core::ffi::c_void,
 }
 
-// SAFETY: The pinned pages may be released from any thread; the mm reference is thread-safe.
+// SAFETY: The pinned pages and fragment records may be released from any thread; the mm
+// reference is thread-safe.
 unsafe impl Send for UserPages {}
 // SAFETY: Shared access only reads the array.
 unsafe impl Sync for UserPages {}
@@ -475,9 +499,11 @@ impl UserPages {
     ///
     /// All of the range is pinned, long-term, or none of it. Fails with `EFAULT` when a page cannot
     /// be pinned: unmapped, a device or PFN mapping, or a writable pin of a mapping that is not
-    /// writable or whose filesystem tracks writes (`FOLL_LONGTERM` refuses those). Fails with
-    /// `ENOMEM` when the pages would take the process past RLIMIT_MEMLOCK without CAP_IPC_LOCK,
-    /// counting every page pinned this way or by other long-term pinners.
+    /// writable or whose filesystem tracks writes (`FOLL_LONGTERM` refuses those). In a process
+    /// whose page size is smaller than the native one, a native page is accepted only where the
+    /// process maps all of it, in order at consecutive addresses (`EFAULT` otherwise). The pages
+    /// are added to the mm's `pinned_vm`, which other long-term pinners compare with
+    /// RLIMIT_MEMLOCK; this one does not (see [`UserPages`]).
     ///
     /// Anonymous pages pinned here stay with this process across fork(): the child gets copies.
     /// Pages unmapped by the process stay pinned, and backing the object, until it is freed.
@@ -492,29 +518,40 @@ impl UserPages {
             .mm()
             .map(|mm| ARef::from(&**mm))
             .ok_or(EFAULT)?;
-        let pinned_vm = Self::pinned_vm(&mm);
         let added = i64::try_from(count).map_err(|_| ENOMEM)?;
-        let total = pinned_vm
-            .fetch_add(added, Ordering::AcqRel)
-            .saturating_add(added);
-        if !memlock_allows(total, memlock_limit_pages()) {
-            // SAFETY: `capable()` has no preconditions.
-            if !unsafe { kernel::bindings::capable(kernel::bindings::CAP_IPC_LOCK as i32) } {
-                pinned_vm.fetch_sub(added, Ordering::AcqRel);
-                return Err(ENOMEM);
-            }
-        }
+        Self::pinned_vm(&mm).fetch_add(added, Ordering::AcqRel);
         // From here on, dropping `this` unpins what it holds and uncounts all `count` pages.
         let mut this = Self {
             pages: KVVec::new(),
             writable,
             mm,
             counted: added,
+            fragments: core::ptr::null_mut(),
         };
         this.pages.reserve(count, GFP_KERNEL)?;
         let mut flags = kernel::bindings::FOLL_LONGTERM;
         if writable {
             flags |= kernel::bindings::FOLL_WRITE;
+        }
+        // SAFETY: No preconditions; it reads the current mm.
+        if unsafe { asahi_user_mm_is_subpage() } {
+            // SAFETY: The array has room for `count` entries. On success the call stored `count`
+            // pages, which the records it returned in `fragments` hold.
+            let ret = unsafe {
+                asahi_pin_user_fragments(
+                    addr as _,
+                    count as _,
+                    flags,
+                    this.pages.as_mut_ptr().cast(),
+                    &mut this.fragments,
+                )
+            };
+            if ret < 0 {
+                return Err(Error::from_errno(ret as i32));
+            }
+            // SAFETY: See above.
+            unsafe { this.pages.inc_len(count) };
+            return Ok(this);
         }
         while this.pages.len() < count {
             let done = this.pages.len();
@@ -556,7 +593,11 @@ impl UserPages {
 
 impl Drop for UserPages {
     fn drop(&mut self) {
-        if !self.pages.is_empty() {
+        if !self.fragments.is_null() {
+            // SAFETY: The records hold every page of the array and are released only here.
+            // Pages the device may have written are marked dirty.
+            unsafe { asahi_unpin_user_fragments(self.fragments, self.writable) };
+        } else if !self.pages.is_empty() {
             // SAFETY: The array holds pages pinned by `pin_user_pages_fast()` and not yet
             // unpinned. Pages the device may have written are marked dirty.
             unsafe {
@@ -569,24 +610,6 @@ impl Drop for UserPages {
         }
         Self::pinned_vm(&self.mm).fetch_sub(self.counted, Ordering::AcqRel);
     }
-}
-
-/// RLIMIT_MEMLOCK of the calling process, in pages.
-fn memlock_limit_pages() -> u64 {
-    let task = kernel::current!().as_ptr();
-    // SAFETY: The current task and its signal structure are live; the limit is read once, as
-    // `rlimit()` does.
-    let bytes = unsafe {
-        core::ptr::read_volatile(core::ptr::addr_of!(
-            (*(*task).signal).rlim[kernel::bindings::RLIMIT_MEMLOCK as usize].rlim_cur
-        ))
-    };
-    (bytes >> kernel::page::PAGE_SHIFT) as u64
-}
-
-/// Whether `pinned` pages stay within a memlock limit of `limit` pages.
-fn memlock_allows(pinned: i64, limit: u64) -> bool {
-    u64::try_from(pinned).is_ok_and(|pinned| pinned <= limit)
 }
 
 #[vtable]
@@ -636,6 +659,15 @@ impl DriverObject for AsahiObject {
         if file::File::unbind_gem_object(file, obj).is_err() {
             pr_err!("AsahiObject::close: Failed to unbind GEM object\n");
         }
+    }
+
+    /// The pages that back `obj` changed to `resident` (see [`set_mapping_held`]). All of them
+    /// are held from the first holder of its page array to the last, which includes the holders
+    /// the generic shmem helpers create (CPU mappings, dma-buf pins and kernel vmaps) as well as
+    /// the SG tables of device mappings. Without the array, CPU faults in revocable mappings hold
+    /// one page each.
+    fn pages_changed(obj: &<Self::Driver as drm::Driver>::Object, resident: usize) {
+        set_mapping_held(obj, resident);
     }
 
     /// Optional handle for exporting a gem object.
@@ -689,6 +721,12 @@ impl AsahiObject {
     /// Whether CPU mappings use the cacheable WRITEBACK policy.
     pub(crate) fn is_writeback(&self) -> bool {
         self.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK != 0
+    }
+
+    /// Whether the backing belongs to the VM that created the object, so that only that VM may
+    /// map it.
+    pub(crate) fn is_vm_private(&self) -> bool {
+        self.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE != 0
     }
 
     pub(crate) fn idle_reclaim_candidate(&self) -> bool {
@@ -841,15 +879,6 @@ mod user_memory_tests {
     }
 
     #[test]
-    fn memlock_limit_policy() {
-        assert!(memlock_allows(0, 0));
-        assert!(memlock_allows(512, 512));
-        assert!(!memlock_allows(513, 512));
-        assert!(!memlock_allows(-1, 512));
-        assert!(memlock_allows(i64::MAX, u64::MAX));
-    }
-
-    #[test]
     fn pins_anonymous_memory() -> Result {
         let addr = map(4 * PAGE_SIZE, PROT_READ | PROT_WRITE)?;
         let before = pinned_vm()?;
@@ -983,6 +1012,19 @@ pub(crate) fn prepare_new_object_g15(gem: &Object) -> Result {
     }
     crate::pgtable::poc_barrier();
     Ok(())
+}
+
+// user_pages.c: long-term pins in a process whose page size is smaller than the native one.
+extern "C" {
+    fn asahi_user_mm_is_subpage() -> bool;
+    fn asahi_pin_user_fragments(
+        start: core::ffi::c_ulong,
+        nr_pages: core::ffi::c_ulong,
+        gup_flags: core::ffi::c_uint,
+        pages: *mut *mut core::ffi::c_void,
+        out: *mut *mut core::ffi::c_void,
+    ) -> core::ffi::c_long;
+    fn asahi_unpin_user_fragments(frags: *mut core::ffi::c_void, dirty: bool);
 }
 
 #[cfg(CONFIG_DRM_ASAHI_G15)]

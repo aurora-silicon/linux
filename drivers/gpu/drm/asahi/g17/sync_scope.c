@@ -13,14 +13,19 @@
 
 int asahi_g17_completion_fence_status(struct dma_fence *fence)
 {
+	int error;
+
 	/* These private fences have no signaled callback. A pending flag is
 	 * sufficient to keep the frontier member; a concurrent signal can only
-	 * defer pruning until the next submission. Read terminal errors through
-	 * the normal locked API after observing the signalled flag.
+	 * defer pruning until the next submission. Once SIGNALED_BIT is
+	 * observed, fence->error is immutable (dma_fence_set_error() precedes
+	 * signaling and test_and_set_bit(SIGNALED_BIT) is a full barrier).
 	 */
 	if (!dma_fence_test_signaled_flag(fence))
 		return 0;
-	return dma_fence_get_status(fence);
+	smp_rmb();
+	error = READ_ONCE(fence->error);
+	return error ?: 1;
 }
 
 struct asahi_g17_scope;
@@ -32,6 +37,8 @@ struct asahi_g17_scope_callback {
 struct asahi_g17_scope {
 	struct dma_fence base;
 	atomic_t pending;
+	atomic_t compute_waited;
+	bool compute_only;
 	struct dma_fence *children[2];
 	struct asahi_g17_scope_callback callbacks[2];
 	struct irq_work work;
@@ -43,11 +50,13 @@ struct asahi_g17_scope {
 
 static const struct dma_fence_ops scope_ops;
 static DEFINE_PER_CPU(struct llist_head *, active_scopes);
+/* Suppresses internal scope chaining from counting as a host compute waiter. */
+static DEFINE_PER_CPU(struct dma_fence *, scope_chaining_fence);
 #define SCOPE_ATOMIC_BATCH 64
 
 bool asahi_g17_is_scope(struct dma_fence *fence)
 {
-	return fence && fence->ops == &scope_ops;
+	return fence && rcu_access_pointer(fence->ops) == &scope_ops;
 }
 
 static struct asahi_g17_scope *to_scope(struct dma_fence *fence)
@@ -76,8 +85,22 @@ static bool scope_signaled(struct dma_fence *fence)
 
 static bool scope_enable_signaling(struct dma_fence *fence)
 {
+	struct asahi_g17_scope *scope = to_scope(fence);
+
 	/* Child callbacks are already armed; no recursive callback installation. */
-	return !scope_signaled(fence);
+	if (scope_signaled(fence))
+		return false;
+	if (scope->compute_only &&
+	    __this_cpu_read(scope_chaining_fence) != fence &&
+	    !atomic_xchg(&scope->compute_waited, 1))
+		asahi_g17_note_compute_waiter();
+	return true;
+}
+
+static void scope_unwait(struct asahi_g17_scope *scope)
+{
+	if (atomic_xchg(&scope->compute_waited, 0))
+		asahi_g17_unnote_compute_waiter();
 }
 
 unsigned int asahi_g17_scope_children(struct dma_fence *fence,
@@ -118,6 +141,7 @@ static void scope_complete(struct asahi_g17_scope *scope)
 {
 	cmpxchg(&scope->base.error, 1, 0);
 	dma_fence_signal(&scope->base);
+	scope_unwait(scope);
 	scope_release_completed(scope);
 }
 
@@ -126,6 +150,7 @@ static void scope_work(struct irq_work *work)
 	struct asahi_g17_scope *scope = container_of(work, struct asahi_g17_scope, work);
 	cmpxchg(&scope->base.error, 1, 0);
 	asahi_g17_signal_fence(&scope->base);
+	scope_unwait(scope);
 	scope_release_completed(scope);
 }
 
@@ -140,12 +165,34 @@ static void scope_defer_list(struct llist_node *nodes)
 	}
 }
 
-void asahi_g17_signal_fence(struct dma_fence *fence)
+/* Set @error, if any, and signal @fence in one step under its lock, unless it
+ * has already signalled: its waiters have seen that result, and
+ * dma_fence_set_error() must neither follow nor race the signal.
+ * Returns whether this call signalled @fence.
+ */
+static bool signal_with_error(struct dma_fence *fence, int error)
+{
+	unsigned long flags;
+	bool cookie, first;
+
+	cookie = dma_fence_begin_signalling();
+	dma_fence_lock_irqsave(fence, flags);
+	first = !dma_fence_test_signaled_flag(fence);
+	if (first && error)
+		dma_fence_set_error(fence, error);
+	dma_fence_signal_locked(fence);
+	dma_fence_unlock_irqrestore(fence, flags);
+	dma_fence_end_signalling(cookie);
+	return first;
+}
+
+static bool signal_draining_scopes(struct dma_fence *fence, int error)
 {
 	struct llist_head ready = LLIST_HEAD_INIT(ready);
 	struct llist_node *nodes, *node, *next;
 	unsigned long flags;
 	unsigned int completed = 0;
+	bool first;
 
 	/* Fence callbacks are atomic. Keep the local ready list pinned while
 	 * signaling, then finish ready scopes after the source fence is unlocked.
@@ -153,12 +200,12 @@ void asahi_g17_signal_fence(struct dma_fence *fence)
 	 */
 	preempt_disable();
 	if (__this_cpu_read(active_scopes)) {
-		dma_fence_signal(fence);
+		first = signal_with_error(fence, error);
 		preempt_enable();
-		return;
+		return first;
 	}
 	__this_cpu_write(active_scopes, &ready);
-	dma_fence_signal(fence);
+	first = signal_with_error(fence, error);
 	for (;;) {
 		/* An interrupt must not append after the final empty test. */
 		local_irq_save(flags);
@@ -178,13 +225,26 @@ void asahi_g17_signal_fence(struct dma_fence *fence)
 				preempt_enable();
 				scope_defer_list(node);
 				scope_defer_list(more);
-				return;
+				return first;
 			}
 			scope_complete(container_of(node, struct asahi_g17_scope, ready));
 			++completed;
 		}
 	}
 	preempt_enable();
+	return first;
+}
+
+void asahi_g17_signal_fence(struct dma_fence *fence)
+{
+	signal_draining_scopes(fence, 0);
+}
+
+bool asahi_g17_finish_fence(struct dma_fence *fence, int error, bool scoped)
+{
+	if (scoped)
+		return signal_draining_scopes(fence, error);
+	return signal_with_error(fence, error);
 }
 
 static void scope_arrived(struct asahi_g17_scope *scope, int error)
@@ -218,6 +278,7 @@ static void scope_release(struct dma_fence *fence)
 	struct asahi_g17_scope *scope = to_scope(fence);
 	unsigned int i;
 
+	scope_unwait(scope);
 	for (i = 0; i < ARRAY_SIZE(scope->children); ++i)
 		dma_fence_put(scope->children[i]);
 	dma_fence_free(fence);
@@ -268,7 +329,8 @@ void asahi_g17_scope_bind(struct dma_fence *fence, struct dma_fence *root)
 }
 
 struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
-				      struct dma_fence *submitted, u64 point)
+					 struct dma_fence *submitted, u64 point,
+					 bool compute_only)
 {
 	struct dma_fence *contained = previous ? dma_fence_chain_contained(previous) : NULL;
 	struct dma_fence *parent = NULL;
@@ -284,8 +346,12 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 			prior = NULL;
 	}
 	if (prior) {
-		parent = dma_fence_get(contained);
 		context = contained->context;
+		/* A prior scope that already succeeded has no pending work or
+		 * error to propagate; skip retaining it or arming a callback.
+		 */
+		if (asahi_g17_fence_status(contained) <= 0)
+			parent = dma_fence_get(contained);
 	} else {
 		/* Empty submissions or external edits may insert a foreign timeline point.
 		 * Flatten that boundary once; the ordinary path retains just the prior scope.
@@ -294,6 +360,10 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 			parent = dma_fence_unwrap_merge(previous);
 			if (!parent)
 				return NULL;
+			if (asahi_g17_fence_status(parent) > 0) {
+				dma_fence_put(parent);
+				parent = NULL;
+			}
 		}
 		context = dma_fence_context_alloc(1);
 	}
@@ -304,20 +374,25 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 	}
 	dma_fence_init64(&scope->base, &scope_ops, NULL, context, point);
 	init_irq_work(&scope->work, scope_work);
+	scope->compute_only = compute_only;
 	scope->children[0] = parent;
 	scope->children[1] = dma_fence_get(submitted);
 	/* The constructor guard prevents completion while callbacks are being installed. */
-	atomic_set(&scope->pending, 3);
+	atomic_set(&scope->pending, parent ? 3 : 2);
 	scope->base.error = 1;
-	for (i = 0; i < ARRAY_SIZE(scope->children); ++i) {
+	for (i = parent ? 0 : 1; i < ARRAY_SIZE(scope->children); ++i) {
 		struct dma_fence *child = scope->children[i];
-		if (!child) {
-			scope_arrived(scope, 0);
-			continue;
-		}
+		int err;
+
 		scope->callbacks[i].scope = scope;
 		dma_fence_get(&scope->base);
-		if (dma_fence_add_callback(child, &scope->callbacks[i].callback, scope_callback)) {
+		preempt_disable();
+		__this_cpu_write(scope_chaining_fence, child);
+		err = dma_fence_add_callback(child, &scope->callbacks[i].callback,
+					     scope_callback);
+		__this_cpu_write(scope_chaining_fence, NULL);
+		preempt_enable();
+		if (err) {
 			scope_arrived(scope, child->error);
 			dma_fence_put(&scope->base);
 		}
