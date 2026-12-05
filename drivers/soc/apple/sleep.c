@@ -3546,7 +3546,7 @@ static bool sleep_ps_domain(struct apple_sleep *s, struct device_node *pd, u32 *
 	return ours;
 }
 
-/* Map a PMGR power-state word directly when apple_sleep is not bound on this board. */
+/* Map a PMGR power-state word directly when apple_sleep does not already map it as "ps". */
 static void __iomem *sleep_map_pmgr_domain(struct device_node *pd, void __iomem **map)
 {
 	struct device_node *parent;
@@ -3582,6 +3582,24 @@ static void __iomem *sleep_map_pmgr_domain(struct device_node *pd, void __iomem 
 	return base + offset;
 }
 
+/*
+ * Resolve one power domain's PMGR register for standalone engine reset: reuse
+ * apple_sleep's "ps" mapping when it owns that PMGR block, and otherwise map
+ * the domain's parent PMGR directly (for example when apple_sleep is unbound,
+ * maps no "ps" region, or the domain sits on a separate PMGR block).
+ */
+static void __iomem *sleep_engine_reset_domain(struct apple_sleep *s,
+					       struct device_node *pd,
+					       void __iomem **map)
+{
+	u32 val;
+
+	if (s && s->ps && sleep_ps_domain(s, pd, &val))
+		return sleep_power_reg(s, val);
+
+	return sleep_map_pmgr_domain(pd, map);
+}
+
 /* The @index-th DART in @np's iommus, a reference held, or NULL past the last. */
 static struct device *sleep_iommus_dart(struct device_node *np, int index)
 {
@@ -3611,17 +3629,10 @@ int apple_sleep_engine_reset(struct device *dev)
 		return -EOPNOTSUPP; /* T6050 has no standalone engine reset here. */
 	of_for_each_phandle(&it, err, dev->of_node, "power-domains", NULL, 0) {
 		void __iomem *map = NULL;
-		void __iomem *reg;
+		void __iomem *reg = sleep_engine_reset_domain(s, it.node, &map);
 
-		if (s) {
-			if (!sleep_ps_domain(s, it.node, &val))
-				continue;
-			reg = sleep_power_reg(s, val);
-		} else {
-			reg = sleep_map_pmgr_domain(it.node, &map);
-			if (!reg)
-				continue;
-		}
+		if (!reg)
+			continue;
 		if (n == ENGINE_RESET_PS) {
 			if (map)
 				iounmap(map);
