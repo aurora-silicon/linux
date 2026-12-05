@@ -13,11 +13,6 @@
  */
 
 / {
-	aliases {
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
-	};
-
 	sleep: sleep-controller@280600000 {
 		compatible = "apple,t6050-j716c-sleep", "apple,t6050-sleep";
 		status = "disabled";
@@ -99,21 +94,6 @@
 		 * set-up, the radio link's and the shared PCIe PHY's sequences, and the DARTs'
 		 * GAPF slices.
 		 */
-	};
-};
-
-/*
- * Abbey's counter and alarm layout match the J716c hardware description. The
- * generation 4 SPMI controller has no Linux PMU alarm IRQ yet; enabling the RTC
- * alone does not qualify the platform wake route or deep sleep.
- */
-&pmu {
-	pmu_rtc: rtc {
-		compatible = "apple,t6050-pmu-rtc", "apple,t6041-pmu-rtc";
-		nvmem-cells = <&rtc_offset>;
-		nvmem-cell-names = "rtc_offset";
-		wakeup-source;
-		status = "okay";
 	};
 };
 

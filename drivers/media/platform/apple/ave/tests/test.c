@@ -155,7 +155,25 @@ static void facts(void)
 						    &decoded) == 0);
 		ave_sess_reply(&dev, &decoded);
 		assert(!session.slot[4].busy && session.slot[4].done);
+		assert(!session.slot[4].dma_faulted);
 		assert(ctx.ready == (int)codec);
+		if (codec == 1) {
+			struct apple_ave_dma_faults dma_faults = { .count = 7 };
+
+			dev.dma_faults = &dma_faults;
+			session.slot[4].done = false;
+			session.done_count = 0;
+			session.done_head = 0;
+			session.slot[4].busy = true;
+			session.busy = 1;
+			session.slot[4].dma_faults = apple_ave_dma_fault_count(dev.dma_faults);
+			session.slot[4].dma_faulted = false;
+			dma_faults.count++;
+			ave_sess_reply(&dev, &decoded);
+			assert(session.slot[4].done && session.slot[4].dma_faulted);
+			ctx.ready--;
+			dev.dma_faults = NULL;
+		}
 		dev.sessions[0] = NULL;
 		ave_sess_free_bufs(&dev, &session);
 		memset(&session, 0, sizeof(session));

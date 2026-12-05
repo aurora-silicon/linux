@@ -18,6 +18,7 @@
 #include <linux/workqueue.h>
 
 #include "centauri.h"
+#include "centauri_ftab.h"
 
 static struct dentry *centauri_debug;
 
@@ -119,7 +120,7 @@ static int centauri_rom_boot(struct centauri *c)
 	const struct firmware *fw;
 	const struct centauri_board *board = centauri_board();
 	struct device *dev = &c->pdev->dev;
-	const char *fw_name = NULL;
+	const char *fw_name = NULL, *reason = NULL;
 	u32 stage;
 	int ret;
 
@@ -133,9 +134,9 @@ static int centauri_rom_boot(struct centauri *c)
 	ret = centauri_request_firmware(dev, board, &fw, &fw_name);
 	if (ret)
 		return ret;
-	if (fw->size < 0x30 || fw->size > SZ_64M ||
-	    memcmp(fw->data + 0x20, "rkosftab", 8)) {
-		ret = -EINVAL;
+	ret = centauri_ftab_validate(fw->data, fw->size, stage == 0, &reason);
+	if (ret) {
+		dev_err(dev, "ROM boot: %s: %s\n", fw_name, reason);
 		goto release;
 	}
 	c->firmware_size = PAGE_ALIGN(fw->size);
@@ -188,6 +189,8 @@ static int centauri_rom_boot(struct centauri *c)
 	writel(1, c->bar + 0x9000);
 	ret = readl_poll_timeout(c->bar + 0x8040, c->image_response,
 				c->image_response != 0, 20000, 20000000);
+	if (!ret && c->image_response != 1)
+		ret = -EIO;
 	if (!ret)
 		ret = readl_poll_timeout(c->bar + 0x8000, stage, stage != 0, 20000, 20000000);
 	else

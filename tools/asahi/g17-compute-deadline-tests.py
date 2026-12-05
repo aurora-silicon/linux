@@ -100,8 +100,10 @@ struct Packet{command:Validated,completion:Completion,order:Order,context:Contex
 impl Packet{fn check_dependencies(&self)->Result{if SIGNALLED.load(Ordering::SeqCst){Err(PRODUCER_FAILED)}else{Ok(())}}fn cancel_requested(&self)->bool{now_ns()>=CANCEL.load(Ordering::SeqCst)}fn is_published(&self)->bool{false}}
 const PRODUCER_FAILED:i32=ECANCELED;
 #[derive(Default)]struct DeferredBatch{failed:usize}
+type PublicationBatch<'a>=DeferredBatch;
 impl DeferredBatch{
  fn publication()->Result<Self>{Ok(Self::default())}
+ fn ensure(&mut self)->Result<&mut DeferredBatch>{Ok(self)}
  fn is_idle(&self)->bool{self.failed==0}
  fn finish(&mut self){
   assert!(!STATE_HELD.with(Cell::get),"fences signal off the device mutex");

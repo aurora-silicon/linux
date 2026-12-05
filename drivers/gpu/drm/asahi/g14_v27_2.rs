@@ -1065,9 +1065,6 @@ impl Runtime {
     /// notifications run the service, which retires it and publishes the rest.
     pub(crate) fn submit(self: &Arc<Self>, packet: Arc<Packet>) -> Result {
         if !self.healthy() { return Err(EIO); }
-        if packet.commands.is_empty() {
-            return Err(ENOTSUPP);
-        }
         // A VM that lost its context (a recovery found it guilty, or its work failed) runs
         // nothing more on the GPU.
         if vm_failed(&packet) { return Err(EIO); }
@@ -1284,6 +1281,16 @@ impl Runtime {
                 state.waiting_bind = None;
                 state.waiting_ring = None;
                 state.fail_publication(&packet, EIO);
+                continue;
+            }
+            if packet.commands.is_empty() {
+                if state.running() {
+                    return;
+                }
+                state.waiting_bind = None;
+                state.waiting_ring = None;
+                let _ = state.pending.remove(0);
+                packet.retired();
                 continue;
             }
             let command = packet.commands[index];

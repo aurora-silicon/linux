@@ -1492,6 +1492,7 @@ static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(
 /* No built-in HDMI port: no power-up blink holds an unplug. */
 static bool dcp_hdmi_hold_unplug(struct apple_dcp *d) { (void)d;return false; }
 static bool dcp_hdmi_replugged(struct apple_dcp *d) { (void)d;return false; }
+static void av_service_unplug(struct apple_dcp *d) { (void)d; }
 /* The fixed-HDMI standby hold (hdmi_crtc_off) is never armed on this Type-C display. */
 #define queue_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 #define cancel_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")

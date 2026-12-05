@@ -466,7 +466,7 @@
 
 &die1 {
 	ane2_dart0: iommu@285800000 {
-		compatible = "apple,t6000-dart", "apple,t8110-dart";
+		compatible = "apple,t6000-dart";
 		reg = <0x2 0x85800000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 771 IRQ_TYPE_LEVEL_HIGH>;
@@ -485,21 +485,21 @@
 	};
 
 	ane2_dart1: iommu@285810000 {
-		compatible = "apple,t6000-dart", "apple,t8110-dart";
+		compatible = "apple,t6000-dart";
 		reg = <0x2 0x85810000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 771 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ane_sys_die1>;
+		power-domains = <&ps_ane_sys_cpu_die1>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
 	ane2_dart2: iommu@285820000 {
-		compatible = "apple,t6000-dart", "apple,t8110-dart";
+		compatible = "apple,t6000-dart";
 		reg = <0x2 0x85820000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 771 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ane_sys_die1>;
+		power-domains = <&ps_ane_sys_cpu_die1>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};

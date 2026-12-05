@@ -67,6 +67,8 @@ ASAHI_TESTS = {
                                    'drop-rom-nonposted'), out()),
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
+    'g16-restart-budget-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ('ignore-charged', 'short-circuit-charge'), out()),
     'g18-stage9-worker-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['no-wait', 'signal-before-drop'], out()),
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
@@ -127,6 +129,8 @@ ASAHI_TESTS = {
     'pmp-native26-tests.py': [([], PASS)],
 
 
+    'm3-empty-packet-order-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('early-empty-retire', 'coalesce-past-empty'), out()),
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
@@ -461,7 +465,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('dead-render-ebusy', 'poison-vm-on-fail-pub',
                                    'poison-vm-on-deferred-fail-pub', 'no-ebusy-retry-arm',
                                    'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
-                                   'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring'), out()),
+                                   'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
+                                   'early-empty-retire'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -569,6 +574,15 @@ ASAHI_TESTS = {
                                    'skip-epoch-check',
                                    'unconditional-changed-notify',
                                    'skip-generation-bump'), []),
+    'g17-host-only-render-kick-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-pre-stamp-check',
+                                   'skip-post-stamp-check',
+                                   'skip-post-powered-check',
+                                   'missing-fence-before-mmio',
+                                   'doorbell-in-host-only-finish',
+                                   'skip-outer-published-flag',
+                                   'skip-history-in-finish',
+                                   'hold-locks-in-finish'), []),
     'g17-m5-cross-qid-direct-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-chain-dedup',
                                    'coalesce-failed-leaf',
@@ -605,6 +619,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('rebind-falls-back-to-sibling', 'steal-primary-with-sibling',
                                    'readiness-falls-back-to-sibling', 'readiness-counts-protected-primary',
                                    'grow-falls-back-to-sibling'), []),
+    'g17-channel-wait-vacate-tests.py': [([], PASS)]
+        + mutations('--mutation', ('evict-warm-on-occupancy-wait', 'skip-forced-on-occupancy-wait',
+                                   'rebind-wait-reclaims-backing', 'skip-undersized-same-vm-released',
+                                   'strand-stolen-undersized-same-vm', 'undersized-before-foreign'), []),
     'g17-compute-multi-channel-feature-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-multi', 'never-multi', 'not-reported', 'per-board-gate',
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
@@ -804,6 +822,9 @@ ASAHI_TESTS = {
                                    'ignore-ops-version', 'any-buffer-endpoint'), out()),
     'rtkit-retained-tests.py': [(out(), PASS)],
     'sleep-legacy-fw-tests.py': [([], PASS)],
+    't600x-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dpin-controls', 'drop-dpin1', 'wrong-dpin-cell'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't6030-clock-tests.py': [(out(), PASS)],
     't6030-display-admission-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6030-display-linkage-tests.py': [(out('--output') + ['--conf', '{conf}'], PASS)],
@@ -818,6 +839,9 @@ ASAHI_TESTS = {
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
+    't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit'),
                     out('--output') + ['--dtc', '{dtc}']),

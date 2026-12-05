@@ -678,6 +678,14 @@
 };
 
 &avd {
+	/* PIODMA block at +0x1070000 in the ADT avd0 range; DART stream 1 (mapper-avd0-piodma). */
+	reg = <0x2 0x81080000 0x0 0x14000>,
+	      <0x2 0x81094000 0x0 0x14000>,
+	      <0x2 0x810a8000 0x0 0x4000>,
+	      <0x2 0x81100000 0x0 0x10000>,
+	      <0x2 0x81070000 0x0 0x4000>;
+	reg-names = "code", "sram", "mbox", "ctrl", "piodma";
+	iommus = <&avd_dart 0>, <&avd_dart 1>;
 	power-domains = <&ps_avd_sys>, <&pmc_soc_max>;
 	power-domain-names = "core", "perf";
 };

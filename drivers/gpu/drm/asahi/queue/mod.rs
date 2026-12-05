@@ -63,7 +63,7 @@ const WQ_SIZE: u32 = 0x500;
 
 mod common;
 mod compute;
-mod preempt_pool;
+pub(crate) mod preempt_pool;
 mod render;
 
 pub(crate) use compute::PreemptBuf;
@@ -322,6 +322,8 @@ pub(crate) struct QueueInner {
     dev: AsahiDevRef,
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
     preempt_pool: Arc<compute::PreemptPool>,
+    aux_fb_pool: Arc<compute::PreemptPool>,
+    scene_pool: Arc<buffer::SceneScratchPool>,
     buffer: buffer::Buffer::ver,
     gpu_context: Arc<workqueue::GpuContext>,
     notifier_list: Arc<GpuObject<fw::event::NotifierList>>,
@@ -860,6 +862,8 @@ impl Queue::ver {
                 dev: dev.clone(),
                 ualloc,
                 preempt_pool: compute::PreemptPool::new()?,
+                aux_fb_pool: compute::PreemptPool::new()?,
+                scene_pool: buffer::SceneScratchPool::new()?,
                 gpu_context,
                 buffer,
                 notifier_list: Arc::new(notifier_list, GFP_KERNEL)?,
@@ -1754,6 +1758,8 @@ impl Drop for Queue::ver {
         // next access of the running job and times out. Let the submitted work finish first.
         self.wait_submitted();
         self.inner.preempt_pool.close();
+        self.inner.aux_fb_pool.close();
+        self.inner.scene_pool.close();
     }
 }
 

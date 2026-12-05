@@ -317,6 +317,23 @@ static inline int dcp_bl_dpms(struct dcp_backlight_state *state, bool on)
 }
 
 /*
+ * Desktop 26.x power cycles reset the deferred retry budget as dcp_bl_dpms()
+ * does, while keeping an uncontrolled inherited/default level untouched until
+ * userspace chooses one.
+ */
+static inline void dcp_bl_desktop_power(struct dcp_backlight_state *state,
+					bool on)
+{
+	if (!state->ready)
+		return;
+	state->retries = 0;
+	state->retry_report = false;
+	state->dpms_off = !on;
+	if (state->controlled)
+		dcp_bl_jump(state);
+}
+
+/*
  * For the first present after a firmware 27 power-on, which arrives before
  * DRM's DPMS-on and the backlight core's resume clear those flags.  Remember
  * if blank or suspend was set so the matching resume notification is not
@@ -479,6 +496,15 @@ static inline bool dcp_bl_swap_finish(struct dcp_backlight_state *state,
 	swap->pending = false;
 	return dcp_bl_complete(state, swap->present.sequence,
 			      swap->accepted && swap->completed);
+}
+
+static inline void dcp_bl_swap_reset(struct dcp_backlight_state *state,
+				     struct dcp_backlight_swap *swap)
+{
+	state->in_flight = false;
+	state->retries = 0;
+	state->retry_report = false;
+	swap->pending = false;
 }
 
 /*

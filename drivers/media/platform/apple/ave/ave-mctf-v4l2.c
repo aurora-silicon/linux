@@ -293,6 +293,29 @@ static int ave_mctf_get_picture(struct ave_ctx *ctx, unsigned int slot,
 }
 
 /* Hand answered frames back, in answer order. Caller holds hw_lock. */
+static bool ave_mctf_consume_dma_fault(struct ave_ctx *ctx, struct ave_slot *s,
+				       bool companion)
+{
+	struct ave_session *sess = ctx->sess;
+	bool faulted = s->dma_faulted ||
+		       apple_ave_dma_fault_sync(ctx->ave->dma_faults) !=
+			       s->dma_faults;
+
+	if (companion) {
+		if (faulted) {
+			s->dma_faulted = true;
+			sess->mctf_companion_faulted = true;
+		}
+		return faulted;
+	}
+
+	faulted = faulted || sess->mctf_companion_faulted;
+	sess->mctf_companion_faulted = false;
+	if (faulted)
+		s->dma_faulted = true;
+	return faulted;
+}
+
 static void ave_mctf_deliver(struct ave_ctx *ctx)
 {
 	struct ave_session *sess = ctx->sess;
@@ -301,22 +324,34 @@ static void ave_mctf_deliver(struct ave_ctx *ctx)
 		unsigned int slot = sess->done_fifo[sess->done_head];
 		struct ave_slot *s = &sess->slot[slot];
 		enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
+		bool dma_faulted;
 
 		if (!s->dst) {	/* the companion command: nothing to deliver */
+			dma_faulted = ave_mctf_consume_dma_fault(ctx, s, true);
 			if (s->status)
 				dev_warn_ratelimited(ctx->ave->dev,
 						     "MCTF slot %u: firmware status %#x\n",
 						     slot, s->status);
+			else if (dma_faulted)
+				dev_warn_ratelimited(ctx->ave->dev,
+						     "MCTF slot %u: auxiliary DMA fault\n",
+						     slot);
 			sess->done_head = (sess->done_head + 1) % AVE_MAX_SLOTS;
 			sess->done_count--;
 			atomic_dec(&ctx->ready);
 			s->done = false;
 			continue;
 		}
+		dma_faulted = ave_mctf_consume_dma_fault(ctx, s, false);
 		if (s->status) {
 			dev_warn_ratelimited(ctx->ave->dev,
 					     "MCTF frame %u: firmware status %#x\n",
 					     ctx->dst_sequence, s->status);
+			state = VB2_BUF_STATE_ERROR;
+		} else if (dma_faulted) {
+			dev_warn_ratelimited(ctx->ave->dev,
+					     "MCTF frame %u: auxiliary DMA fault\n",
+					     ctx->dst_sequence);
 			state = VB2_BUF_STATE_ERROR;
 		}
 		if (state == VB2_BUF_STATE_DONE && ave_mctf_get_picture(ctx, slot, s->dst))
@@ -357,6 +392,7 @@ static int ave_mctf_submit(struct ave_ctx *ctx)
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct ave_session *sess = ctx->sess;
 	struct vb2_v4l2_buffer *src, *dst;
+	u64 pair_faults;
 	bool first;
 	int ret;
 
@@ -367,9 +403,14 @@ static int ave_mctf_submit(struct ave_ctx *ctx)
 	dst = v4l2_m2m_dst_buf_remove(m2m);
 	src->sequence = ctx->src_sequence++;
 	first = !sess->frames;
+	pair_faults = apple_ave_dma_fault_count(ctx->ave->dma_faults);
+	sess->mctf_companion_faulted = false;
 	ret = ave_mctf_cmd_process(ctx, 0, src, first ? dst : NULL, !first);
-	if (!ret && !first)
+	if (!ret && !first) {
 		ret = ave_mctf_cmd_process(ctx, 1, src, dst, false);
+		if (!ret)
+			sess->slot[1].dma_faults = pair_faults;
+	}
 	if (ret) {
 		/* Nothing of this frame is pinned unless its delivering command went out. */
 		if (!(first ? sess->slot[0].dst == dst : sess->slot[1].dst == dst)) {
@@ -579,3 +620,86 @@ void ave_mctf_unregister(struct ave_dev *ave)
 	v4l2_m2m_release(ave->mctf_m2m);
 	ave->mctf_registered = false;
 }
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVE_CMD_KUNIT_TEST)
+#include <kunit/test.h>
+#include <linux/of.h>
+
+static void ave_mctf_dma_test_put_faults(void *data)
+{
+	apple_ave_dma_faults_put(data);
+}
+
+static void ave_mctf_dma_fault_pair_test(struct kunit *test)
+{
+	struct device_node *pd;
+	struct apple_ave_dma_faults *faults;
+	struct ave_dev *ave;
+	struct ave_ctx *ctx;
+	struct ave_session *sess;
+	u64 snap;
+
+	pd = kunit_kzalloc(test, sizeof(*pd), GFP_KERNEL);
+	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pd);
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	of_node_init(pd);
+
+	faults = apple_ave_dma_faults_get(pd);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(faults));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ave_mctf_dma_test_put_faults,
+						  faults),
+			0);
+	ave->dma_faults = faults;
+	ctx->ave = ave;
+	ctx->sess = sess;
+
+	/* 1. Companion fault propagates to the paired delivery slot. */
+	snap = apple_ave_dma_fault_count(faults);
+	sess->slot[0].dma_faults = snap;
+	sess->slot[0].dma_faulted = false;
+	apple_ave_dma_fault_record(faults);
+	sess->slot[1].dma_faults = apple_ave_dma_fault_count(faults);
+	sess->slot[1].dma_faulted = false;
+	KUNIT_EXPECT_TRUE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[0], true));
+	KUNIT_EXPECT_TRUE(test, sess->mctf_companion_faulted);
+	KUNIT_EXPECT_TRUE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[1], false));
+	KUNIT_EXPECT_FALSE(test, sess->mctf_companion_faulted);
+
+	/* 2. Next clean pair stays unfaulted. */
+	snap = apple_ave_dma_fault_count(faults);
+	sess->slot[0].dma_faults = snap;
+	sess->slot[0].dma_faulted = false;
+	sess->slot[1].dma_faults = snap;
+	sess->slot[1].dma_faulted = false;
+	KUNIT_EXPECT_FALSE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[0], true));
+	KUNIT_EXPECT_FALSE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[1], false));
+
+	/* 3. Fault arriving after reply and before delivery still fails slot 1. */
+	snap = apple_ave_dma_fault_count(faults);
+	sess->slot[0].dma_faults = snap;
+	sess->slot[0].dma_faulted = false;
+	sess->slot[1].dma_faults = snap;
+	sess->slot[1].dma_faulted = false;
+	KUNIT_EXPECT_FALSE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[0], true));
+	apple_ave_dma_fault_record(faults);
+	KUNIT_EXPECT_TRUE(test, ave_mctf_consume_dma_fault(ctx, &sess->slot[1], false));
+}
+
+static struct kunit_case ave_mctf_dma_test_cases[] = {
+	KUNIT_CASE(ave_mctf_dma_fault_pair_test),
+	{}
+};
+
+static struct kunit_suite ave_mctf_dma_test_suite = {
+	.name = "apple-ave-mctf-dma",
+	.test_cases = ave_mctf_dma_test_cases,
+};
+
+kunit_test_suite(ave_mctf_dma_test_suite);
+#endif

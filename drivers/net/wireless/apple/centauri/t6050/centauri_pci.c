@@ -23,6 +23,7 @@
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 
+#include "../centauri_ftab.h"
 #include "centauri_t6050.h"
 
 /* Registry owns one reference, registrations and queued work own additional ones. */
@@ -315,6 +316,7 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 {
 	const struct firmware *fw;
 	struct device *dev = &c->pdev->dev;
+	const char *reason = NULL;
 	u32 stage;
 	int ret;
 
@@ -345,9 +347,9 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 		ret = -ECANCELED;
 		goto release;
 	}
-	if (fw->size < 0x30 || fw->size > SZ_64M ||
-	    memcmp(fw->data + 0x20, "rkosftab", 8)) {
-		ret = -EINVAL;
+	ret = centauri_ftab_validate(fw->data, fw->size, true, &reason);
+	if (ret) {
+		dev_err(dev, "ROM boot: %s: %s\n", c->firmware_name, reason);
 		goto release;
 	}
 	c->firmware_size = PAGE_ALIGN(fw->size);
@@ -395,8 +397,11 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 
 	if (!ret && stage != 4)
 		ret = -EIO;
-	if (ret == -EIO || ret == -ETIMEDOUT)
+	if (ret == -EIO || ret == -ETIMEDOUT) {
+		dev_err(dev, "ROM firmware failed: response=%#x stage=%#x ret=%d\n",
+			c->image_response, stage, ret);
 		c->boot_hw_failed = true;
+	}
 	goto release;
 free_buffers:
 	centauri_t6050_free_boot(c);
