@@ -174,6 +174,17 @@ pub(crate) fn retiring(since_retired: Option<u64>) -> bool {
     since_retired.is_some_and(|since| since < LIVENESS_NS)
 }
 
+/// Whether a waiting command (publication ordinal `own`, zero if never published) is being
+/// overtaken: a command published after it retired (`newest`, the newest retired ordinal), and
+/// such a retirement came within [`LIVENESS_NS`] (`since_newest`). On M5 this is the GPU being
+/// shared: the firmware runs higher-priority queues' later work ahead of it. A hung command
+/// started after the other clients finished is not overtaken, so it still fails at its first
+/// watchdog expiry; one that work published later keeps overtaking fails after
+/// [`SHARED_RENEWALS`].
+pub(crate) fn overtaken(own: u64, newest: u64, since_newest: Option<u64>) -> bool {
+    own != 0 && newest > own && retiring(since_newest)
+}
+
 /// Renews a published job's deadline while the GPU is `shared`, at most
 /// [`SHARED_RENEWALS`] times. It is shared while some command retires
 /// ([`retiring`]), or while a long job of another queue runs beside a long job:
@@ -292,6 +303,8 @@ pub(crate) struct Head {
     /// The owning VM's [`crate::mmu::Vm::id`], one per VM status; the watchdog lines print it.
     pub(crate) vm: u64,
     pub(crate) published: u64,
+    /// Its command finished and only its retirement is outstanding: a compute command whose
+    /// completion record (M5: completion stamp) is present. A render head never is.
     pub(crate) finished: bool,
     /// Its queue already failed (quarantined) and holds the GPU only until the firmware drains
     /// it. No later watchdog of its own will settle it.
@@ -310,6 +323,10 @@ pub(crate) enum Decision {
     /// only.
     Excuse,
     Spare,
+    /// Its own command finished ([`Head::finished`]): it is retired on its completion record,
+    /// its stamp owed, instead of failed. The caller fails it as [`Decision::Own`] where it
+    /// cannot be retired that way.
+    Retire,
 }
 
 /// Another VM's older unfinished work that can block `own`: live work before work whose queue
@@ -340,9 +357,11 @@ pub(crate) fn blocker(own: Head, others: impl Iterator<Item = Head>) -> Option<H
 /// own allowance and its other deferrals ([`renew_execution`], [`renew_shared`]) are counted
 /// separately and come on top, and each renewal re-arms a timer rather than an absolute
 /// deadline, so the time until the job is failed (spared) can exceed 46 s.
+///
+/// Work that finished is not hung, whatever is ahead of it: it is retired, not failed.
 pub(crate) fn decide(own: Head, renewals: u8, excuse: Excuse, blocker: Option<Head>) -> Decision {
     match blocker {
-        _ if own.finished => Decision::Own,
+        _ if own.finished => Decision::Retire,
         None => Decision::Own,
         Some(blocker) if blocker.excused && !blocker.failed && excuse.used < excuse.limit => {
             Decision::Excuse
@@ -369,7 +388,42 @@ impl Verdict {
             Decision::Excuse => excuse.used == 0,
             Decision::Defer => renewals == 0,
             Decision::Own | Decision::Spare => true,
+            Decision::Retire => false,
         })
+    }
+
+    /// The blocker a waiting job is first excused behind, by its publication: the command
+    /// that held the GPU when the waiting job started waiting. See [`Self::forfeits`].
+    pub(crate) fn first_excuse(&self, excuse: Excuse) -> Option<u64> {
+        self.blocker
+            .filter(|_| self.decision == Decision::Excuse && excuse.used == 0)
+            .map(|blocker| blocker.published)
+    }
+
+    /// The blocker that loses its allowance at this decision.
+    ///
+    /// The excuse ([`decide`]) is bounded per waiting job, but each command of a queue gets an
+    /// allowance of its own, so a queue kept full of long commands would excuse its blockers
+    /// one after the other until the waiting job is spared. Once the waiting job has used its
+    /// whole [`Excuse::limit`] and is deferred behind a live blocker that is still inside its
+    /// allowance, the blocker loses what is left of that allowance instead, so that the
+    /// waiting job's remaining renewals see it settled. Not the command the waiting job was
+    /// first excused behind (`first`, [`Self::first_excuse`]): that one started before the
+    /// wait and only runs on inside its own allowance. Nor a blocker that itself waits behind
+    /// older work of the waiting job's VM (`others`, every head), which does not hold it up.
+    pub(crate) fn forfeits(&self, excuse: Excuse, first: u64,
+        others: impl Iterator<Item = Head>) -> Option<Head> {
+        let candidate = self.blocker.filter(|blocker| {
+            self.decision == Decision::Defer
+                && blocker.excused
+                && !blocker.failed
+                && excuse.used >= excuse.limit
+                && blocker.published != first
+        })?;
+        match blocker(candidate, others) {
+            Some(ahead) if ahead.vm == self.own.vm => None,
+            _ => Some(candidate),
+        }
     }
 }
 
@@ -607,6 +661,27 @@ mod tests {
         }
     }
     #[test]
+    fn overtaken_needs_later_work_retiring_recently() {
+        // Later work retired a moment ago: overtaken.
+        assert!(overtaken(100, 101, Some(0)));
+        assert!(overtaken(100, 5_000, Some(LIVENESS_NS - 1)));
+        // Nothing later than it retired, or not recently: a hung command started after the
+        // other clients finished fails at its first expiry.
+        assert!(!overtaken(100, 100, Some(0)));
+        assert!(!overtaken(100, 99, Some(0)));
+        assert!(!overtaken(100, 101, Some(LIVENESS_NS)));
+        assert!(!overtaken(100, 101, None));
+        // Never published: not overtaken.
+        assert!(!overtaken(0, 101, Some(0)));
+        // Bounded like any shared renewal: thirty seconds under the default allowance.
+        let mut renewals = 0;
+        let mut polls = 0;
+        while renew_shared(true, overtaken(100, 101, Some(0)), &mut renewals) {
+            polls += 1;
+        }
+        assert_eq!(polls, SHARED_RENEWALS);
+    }
+    #[test]
     fn an_allowance_and_the_shared_renewals_overlap() {
         // Under the default allowance: one poll alone, thirty seconds on a shared GPU.
         assert_eq!(fails_at(DEFAULT_ALLOWANCE_MS, false, false), 2_000);
@@ -762,6 +837,92 @@ mod tests {
         assert_eq!(POLL_MS * (excuse_limit(30_000) + u32::from(MAX_RENEWALS)), 46_000);
     }
     #[test]
+    fn an_exhausted_excuse_charges_the_blocker() {
+        let own = head(9, 103, false);
+        let used = Excuse { used: FRESH.limit, ..FRESH };
+        let none = || core::iter::empty::<Head>();
+        // The first excuse names its blocker; inside the excuse nobody loses anything.
+        let inside = attribute(own, 0, FRESH, [excused(5, 100)].into_iter());
+        assert_eq!(inside.decision, Decision::Excuse);
+        assert_eq!(inside.first_excuse(FRESH), Some(100));
+        assert_eq!(inside.forfeits(FRESH, 0, none()), None);
+        let later = Excuse { used: 3, ..FRESH };
+        assert_eq!(attribute(own, 0, later, [excused(5, 100)].into_iter()).first_excuse(later),
+            None);
+        // Once it is used up, a later blocker still inside its allowance loses it.
+        let spent = attribute(own, 0, used, [excused(5, 101)].into_iter());
+        assert_eq!(spent.decision, Decision::Defer);
+        assert_eq!(spent.forfeits(used, 100, none()), Some(excused(5, 101)));
+        // Not the command the job was first excused behind: it runs inside its own allowance.
+        let first = attribute(own, 0, used, [excused(5, 100)].into_iter());
+        assert_eq!(first.forfeits(used, 100, none()), None);
+        // A job spared anyway does not take the blocker with it.
+        let late = attribute(own, MAX_RENEWALS, used, [excused(5, 101)].into_iter());
+        assert_eq!(late.decision, Decision::Spare);
+        assert_eq!(late.forfeits(used, 100, none()), None);
+        // A blocker without an allowance, or one that already failed, has nothing to lose.
+        assert_eq!(attribute(own, 0, used, [head(5, 101, false)].into_iter())
+            .forfeits(used, 100, none()), None);
+        let failed_in_allowance = Head { excused: true, ..failed(5, 101) };
+        assert_eq!(attribute(own, 0, used, [failed_in_allowance].into_iter())
+            .forfeits(used, 100, none()), None);
+        // Finished own work is retired, whatever is ahead.
+        assert_eq!(attribute(head(9, 103, true), 0, used, [excused(5, 101)].into_iter())
+            .forfeits(used, 100, none()), None);
+    }
+    #[test]
+    fn a_blocker_waiting_on_the_waiting_vm_keeps_its_allowance() {
+        let own = head(9, 103, false);
+        let used = Excuse { used: FRESH.limit, ..FRESH };
+        let spent = attribute(own, 0, used, [excused(5, 101)].into_iter());
+        // Older live work of the waiting job's own VM is ahead of the blocker: not its fault.
+        assert_eq!(spent.forfeits(used, 100, [head(9, 99, false)].into_iter()), None);
+        // Older work of a third VM, or newer work of the waiting VM, changes nothing.
+        assert_eq!(spent.forfeits(used, 100, [head(7, 99, false)].into_iter()),
+            Some(excused(5, 101)));
+        assert_eq!(spent.forfeits(used, 100, [head(9, 102, false), own].into_iter()),
+            Some(excused(5, 101)));
+    }
+    #[test]
+    fn blockers_taking_turns_lose_their_allowance_not_the_waiting_job() {
+        // Commands of one long queue reach the head by turns while another VM's job waits.
+        // With the forfeit applied, the command ahead once the excuse is used up loses its
+        // allowance, fails as its own at its next expiry and drains; the waiting job is never
+        // spared, and the command it was first excused behind keeps its allowance.
+        let own = head(9, 200, false);
+        let (mut renewals, mut excuse, mut polls) = (0u8, FRESH, 0u32);
+        let mut first = 0u64;
+        let mut forfeited: Option<(u64, u32)> = None;
+        loop {
+            let ahead = match forfeited {
+                None => Some(excused(5, 100 + u64::from(polls / 4))),
+                Some((published, at)) if polls == at + 1 => Some(head(5, published, false)),
+                Some((published, at)) if polls <= at + 3 => Some(failed(5, published)),
+                Some(_) => None,
+            };
+            let Some(ahead) = ahead else { break };
+            let verdict = attribute(own, renewals, excuse, [ahead].into_iter());
+            if let Some(published) = verdict.first_excuse(excuse) {
+                first = published;
+            }
+            if let Some(blocker) = verdict.forfeits(excuse, first, core::iter::empty()) {
+                assert!(forfeited.is_none());
+                assert_ne!(blocker.published, first);
+                forfeited = Some((blocker.published, polls));
+            }
+            match verdict.decision {
+                Decision::Excuse => excuse.used += 1,
+                Decision::Defer => renewals += 1,
+                decision => panic!("waiting job failed: {:?}", decision),
+            }
+            polls += 1;
+            assert!(polls < 100);
+        }
+        assert_eq!(first, 100);
+        assert_eq!(forfeited.map(|(_, at)| at), Some(FRESH.limit));
+        assert!(renewals < MAX_RENEWALS);
+    }
+    #[test]
     fn blockers_taking_turns_do_not_extend_the_excuse_or_the_renewals() {
         // Two other clients' commands, each inside its allowance, are ahead by turns for
         // longer than the excuse lasts. The counters belong to the waiting job: it is renewed
@@ -835,11 +996,11 @@ mod tests {
         assert_eq!(classify(own, MAX_RENEWALS, others.into_iter()), Decision::Excuse);
     }
     #[test]
-    fn no_blocker_or_finished_work_is_own() {
+    fn no_blocker_is_own_and_finished_work_retires() {
         assert_eq!(classify(head(9, 103, false), 0, [].into_iter()), Decision::Own);
         // The oldest unfinished work is never excused, not even by later excused work.
         assert_eq!(classify(head(9, 100, false), 0, [excused(5, 101)].into_iter()), Decision::Own);
-        assert_eq!(classify(head(9, 103, true), 0, [excused(5, 100)].into_iter()), Decision::Own);
+        assert_eq!(classify(head(9, 103, true), 0, [excused(5, 100)].into_iter()), Decision::Retire);
         // Same-VM work does not excuse either.
         assert_eq!(classify(head(5, 103, false), MAX_RENEWALS, [excused(5, 100)].into_iter()),
             Decision::Own);
@@ -859,7 +1020,33 @@ mod tests {
     fn same_vm_finished_and_later_work_do_not_block() {
         let own = head(5, 101, false);
         assert_eq!(classify(own, 0, [head(5, 100, false), head(7, 100, true), head(7, 101, false), head(7, 102, false)].into_iter()), Decision::Own);
-        assert_eq!(classify(head(5, 101, true), 0, [head(7, 100, false)].into_iter()), Decision::Own);
+        assert_eq!(classify(head(5, 101, true), 0, [head(7, 100, false)].into_iter()),
+            Decision::Retire);
+    }
+    #[test]
+    fn finished_work_is_retired_not_failed() {
+        // Only its stamp is missing: whatever is ahead of it, at any renewal count, it retires.
+        let own = head(9, 103, true);
+        let ahead: [&[Head]; 5] = [&[], &[failed(5, 100)], &[head(5, 100, false)], &[excused(5, 100)],
+            &[failed(5, 100), head(7, 101, false)]];
+        for renewals in [0, 1, MAX_RENEWALS, u8::MAX] {
+            for others in ahead {
+                let verdict = attribute(own, renewals, FRESH, others.iter().copied());
+                assert_eq!(verdict.decision, Decision::Retire);
+                // Nothing ahead of it is to blame.
+                assert_eq!(verdict.reported_blocker(renewals, FRESH), None);
+            }
+        }
+        // Unfinished work keeps the rules: behind a failed blocker it is deferred, then its own.
+        let unfinished = head(9, 103, false);
+        for renewals in 0..MAX_RENEWALS {
+            assert_eq!(classify(unfinished, renewals, [failed(5, 100)].into_iter()), Decision::Defer);
+        }
+        assert_eq!(classify(unfinished, MAX_RENEWALS, [failed(5, 100)].into_iter()), Decision::Own);
+        assert_eq!(classify(unfinished, MAX_RENEWALS, [head(5, 100, false)].into_iter()),
+            Decision::Spare);
+        // Another VM's finished work blocks nobody.
+        assert_eq!(classify(unfinished, MAX_RENEWALS, [head(5, 100, true)].into_iter()), Decision::Own);
     }
     #[test]
     fn giving_up_says_what_the_watchdog_had_granted() {

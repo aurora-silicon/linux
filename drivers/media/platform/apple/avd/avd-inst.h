@@ -152,9 +152,26 @@
 #define AVD_REF_FLAG_LONG(v)		FIELD_PREP(BIT(17), !!(v))
 #define AVD_REF_DELTA_POC(v)		FIELD_PREP(GENMASK(16, 0), v)
 
-static inline u32 fifo_size(void)
+/*
+ * The VP writes the parsed picture to the instruction FIFO buffer and the PP
+ * reads it back. The hardware only gets the base address, so a picture whose
+ * parse output runs past the end makes the VP write outside the buffer (DART
+ * fault, then a frame timeout). The output grows with the picture area: AV1
+ * keyframes coded close to the OUTPUT buffer size used up to 1.8 bytes per
+ * pixel at 1080p, 4K and 8K (tools/asahi/avd-fifo-size-tests.py). Size the
+ * buffer from the largest picture the stream may decode with headroom over
+ * that, keeping the historical 12 MiB as the floor.
+ */
+#define AVD_FIFO_MIN_SIZE		(12 << 20)
+#define AVD_FIFO_BYTES_PER_PIXEL	3
+#define AVD_FIFO_ALIGN			(1 << 20)
+
+static inline u32 avd_fifo_size(u32 width, u32 height)
 {
-	return 0x100000 * 12;
+	u64 size = (u64)width * height * AVD_FIFO_BYTES_PER_PIXEL;
+
+	size = (size + AVD_FIFO_ALIGN - 1) & ~(u64)(AVD_FIFO_ALIGN - 1);
+	return size > AVD_FIFO_MIN_SIZE ? size : AVD_FIFO_MIN_SIZE;
 }
 
 static inline u32 swrap(u32 x, u32 w)
@@ -169,14 +186,24 @@ static inline bool boolify(u32 v)
 static inline void push(struct avd_ctx *ctx, u32 inst)
 {
 	struct avd_job *job = &ctx->job;
-	struct avd_segment *seg = &job->segments[job->num];
+	struct avd_segment *seg;
+
+	if (job->num >= job->max) {
+		job->overflow = true;
+		return;
+	}
+	seg = &job->segments[job->num];
+	if (seg->num >= AVD_MAX_INST) {
+		job->overflow = true;
+		return;
+	}
 	seg->instructions[seg->num++] = inst;
 }
 
 static inline void push_address(struct avd_ctx *ctx, dma_addr_t addr)
 {
 	if (ctx->dev->variant->quirks & AVD_QUIRK_LSR) {
-		push(ctx, (addr >> 8));
+		push(ctx, (u32)((addr >> 8) & 0xffffffff));
 	} else {
 		push(ctx, (u32)(addr & 0xffffffff));
 		push(ctx, (u32)(addr >> 32));

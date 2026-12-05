@@ -87,6 +87,7 @@
 
 &mtp {
 	status = "okay";
+	apple,rtkit-keep-running;
 };
 
 &mtp_mbox {
@@ -274,6 +275,11 @@
 
 &aop {
 	status = "okay";
+};
+
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
 };
 
 / {

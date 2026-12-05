@@ -15,6 +15,26 @@ use super::render_resources::{ComputePrograms, Programs};
 
 const _: () = assert!(uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_AS_BUILD == 1 << 2);
 
+/// The vertex, fragment and compute attachment lists a [`Parser`] keeps.
+pub(crate) const ATTACHMENT_KINDS: usize = 3;
+/// What a stream sets for the work commands after it: the attachment lists, the render
+/// resources (either version) and the compute resources.
+const SET_KINDS: usize = ATTACHMENT_KINDS + 2;
+
+/// The largest command stream in which every entry has an effect: as many work commands as
+/// a submission may hold, each after at most one set of each kind, and every entry at its
+/// largest. A set that a later one replaces before any work, or one after the last work
+/// command, changes nothing, so a longer stream only repeats them. The submit ioctl refuses
+/// a longer stream before copying it.
+pub(crate) const MAX_STREAM: usize = crate::file::MAX_COMMANDS_PER_SUBMISSION as usize
+    * (1 + SET_KINDS)
+    * (size_of::<uapi::drm_asahi_cmd_header>() + u16::MAX as usize);
+// kvmalloc() warns past INT_MAX. A plain kmalloc() copy warns past KMALLOC_MAX_SIZE, which depends
+// on the architecture; on arm64 with 16K pages, as Apple GPUs run, it is 32 MiB.
+const _: () = assert!(MAX_STREAM <= i32::MAX as usize);
+#[cfg(CONFIG_ARM64)]
+const _: () = assert!(MAX_STREAM <= kernel::bindings::KMALLOC_MAX_SIZE as usize);
+
 const MAX_ATTACHMENTS: usize = crate::microseq::MAX_ATTACHMENTS;
 const USC_WINDOW_SIZE: u64 = 1 << 32;
 const MAX_SAMPLERS: u32 = 1024;
@@ -41,11 +61,12 @@ const FRAGMENT_BARRIERS: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRA
 const STAGE_PREFIXES: u32 = crate::file::DRM_ASAHI_RENDER_STAGE_PREFIXES;
 const WHOLE_ATTACHMENTS: u32 = crate::file::DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
 const SHADER_WRITES: u32 = crate::file::DRM_ASAHI_RENDER_SHADER_WRITES;
+const MESH_OUTPUT: u32 = crate::file::DRM_ASAHI_RENDER_MESH_OUTPUT;
 /// Render flags only the M5 runtime implements.
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | STAGE_PREFIXES | WHOLE_ATTACHMENTS;
 const RENDER_FLAGS: u32 =
     PROCESS_EMPTY | RSRC_SPEC_HI | DBIAS_INT | FEW_PRIMITIVES | FRAGMENT_BARRIERS | SHADER_WRITES
-        | STAGE_PREFIXES | WHOLE_ATTACHMENTS;
+        | STAGE_PREFIXES | WHOLE_ATTACHMENTS | MESH_OUTPUT;
 
 /// Attachment settings persist until replaced, including by an empty list.
 #[derive(Clone, Copy)]
@@ -55,23 +76,48 @@ pub(crate) struct Attachments {
 }
 
 impl Attachments {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         ranges: [WriteRange { va: 0, size: 0 }; MAX_ATTACHMENTS],
         count: 0,
     };
+
+    /// Initializes the queue's persistent attachment scratch lists in place so the
+    /// array never sits on the stack during queue creation.
+    pub(crate) fn init_array() -> impl Init<[Self; ATTACHMENT_KINDS]> {
+        // SAFETY: Every element is initialized in place; `slot` is valid for writes per
+        // `pin_init::init_from_closure`'s contract.
+        unsafe {
+            pin_init::init_from_closure(|slot: *mut [Self; ATTACHMENT_KINDS]| {
+                let ptr = slot.cast::<Self>();
+                for kind in 0..ATTACHMENT_KINDS {
+                    let list = ptr.add(kind);
+                    let ranges = core::ptr::addr_of_mut!((*list).ranges).cast::<WriteRange>();
+                    for index in 0..MAX_ATTACHMENTS {
+                        ranges.add(index).write(WriteRange { va: 0, size: 0 });
+                    }
+                    core::ptr::addr_of_mut!((*list).count).write(0);
+                }
+                Ok(())
+            })
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.count = 0;
+    }
 
     pub(crate) fn as_slice(&self) -> &[WriteRange] {
         &self.ranges[..self.count]
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self> {
+    fn parse_into(&mut self, bytes: &[u8]) -> Result {
         let size = size_of::<uapi::drm_asahi_attachment>();
         if bytes.len() % size != 0 || bytes.len() / size > MAX_ATTACHMENTS {
             return Err(EINVAL);
         }
-        let mut list = Self::EMPTY;
+        let count = bytes.len() / size;
         let mut reader = Reader::new(bytes);
-        for range in &mut list.ranges[..bytes.len() / size] {
+        for range in &mut self.ranges[..count] {
             let item: uapi::drm_asahi_attachment = reader.read()?;
             if item.flags != 0 || item.pad != 0 {
                 return Err(EINVAL);
@@ -80,9 +126,9 @@ impl Attachments {
                 va: item.pointer,
                 size: item.size,
             };
-            list.count += 1;
         }
-        Ok(list)
+        self.count = count;
+        Ok(())
     }
 
     fn validate(&self, space: &impl AddressSpace) -> Result {
@@ -161,21 +207,26 @@ fn render_payload(
 
 // Commands stay inline in the submission plan, avoiding an allocation per render pass.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum Payload {
+pub(crate) enum Payload<'a> {
     Render(
         uapi::drm_asahi_cmd_render,
         Option<uapi::drm_asahi_render_stage_prefixes>,
-        [Attachments; 2],
+        [&'a Attachments; 2],
         [RayQueryStage; 2],
         Option<Arc<Programs>>,
     ),
-    Compute(uapi::drm_asahi_cmd_compute, Attachments, IntersectionTables, Option<Arc<ComputePrograms>>),
+    Compute(
+        uapi::drm_asahi_cmd_compute,
+        &'a Attachments,
+        IntersectionTables,
+        Option<Arc<ComputePrograms>>,
+    ),
 }
 
-pub(crate) struct Command {
+pub(crate) struct Command<'a> {
     /// Render and compute prefix indices, before this command.
     pub(crate) barriers: [u16; 2],
-    pub(crate) payload: Payload,
+    pub(crate) payload: Payload<'a>,
 }
 
 /// Parser over the single userspace snapshot taken by the submit ioctl.
@@ -183,17 +234,23 @@ pub(crate) struct Command {
 pub(crate) struct Parser<'a> {
     bytes: &'a [u8],
     counts: [u16; 2],
-    attachments: [Attachments; 3],
+    attachments: &'a mut [Attachments; ATTACHMENT_KINDS],
     render_resources: Option<Arc<Programs>>,
     compute_resources: Option<Arc<ComputePrograms>>,
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(
+        bytes: &'a [u8],
+        attachments: &'a mut [Attachments; ATTACHMENT_KINDS],
+    ) -> Self {
+        for list in attachments.iter_mut() {
+            list.clear();
+        }
         Self {
             bytes,
             counts: [0; 2],
-            attachments: [Attachments::EMPTY; 3],
+            attachments,
             render_resources: None,
             compute_resources: None,
         }
@@ -201,7 +258,7 @@ impl<'a> Parser<'a> {
 
     /// A refused submission reaches userspace as EINVAL alone, which names neither the command
     /// the parser stopped at nor what it holds. Name both, for the first few of a boot.
-    pub(crate) fn next(&mut self) -> Result<Option<Command>> {
+    pub(crate) fn next(&mut self) -> Result<Option<Command<'_>>> {
         let head = self.bytes;
         let result = self.next_parsed();
         if let Err(error) = &result {
@@ -226,7 +283,7 @@ impl<'a> Parser<'a> {
         result
     }
 
-    fn next_parsed(&mut self) -> Result<Option<Command>> {
+    fn next_parsed(&mut self) -> Result<Option<Command<'_>>> {
         while !self.bytes.is_empty() {
             let mut reader = Reader::new(self.bytes);
             let header: uapi::drm_asahi_cmd_header = reader.read()?;
@@ -258,7 +315,7 @@ impl<'a> Parser<'a> {
                         Payload::Render(
                             cmd,
                             stage_prefixes,
-                            [self.attachments[0], self.attachments[1]],
+                            [&self.attachments[0], &self.attachments[1]],
                             RayQueryStage::parse_pair(ray_query)?,
                             self.render_resources.clone(),
                         )
@@ -267,7 +324,7 @@ impl<'a> Parser<'a> {
                         no_timestamp_copies(bytes, COMPUTE_TIMESTAMP_COPIES)?;
                         Payload::Compute(
                             payload(bytes)?,
-                            self.attachments[2],
+                            &self.attachments[2],
                             IntersectionTables::parse(bytes.get(COMPUTE_BASE_SIZE..).unwrap_or(&[]))?,
                             self.compute_resources.clone(),
                         )
@@ -282,26 +339,28 @@ impl<'a> Parser<'a> {
                     }
                     let slot = header.cmd_type as usize
                         - uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_VERTEX_ATTACHMENTS as usize;
-                    self.attachments[slot] = Attachments::parse(bytes)?;
+                    self.attachments[slot].parse_into(bytes)?;
                 }
                 uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_RENDER_RESOURCES => {
                     if barriers != [uapi::DRM_ASAHI_BARRIER_NONE as u16; 2] {
                         return Err(EINVAL);
                     }
                     self.render_resources = if bytes.is_empty() { None }
-                        else { Some(Arc::new(Programs::parse(bytes)?, GFP_KERNEL)?) };
+                        else { Some(Arc::new(Programs::parse(bytes)?, GFP_KERNEL_ACCOUNT)?) };
                 }
                 uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_RENDER_RESOURCES_V2 => {
                     if barriers != [uapi::DRM_ASAHI_BARRIER_NONE as u16; 2] { return Err(EINVAL); }
                     self.render_resources = if bytes.is_empty() { None }
-                        else { Some(Arc::new(Programs::parse_v2(bytes)?, GFP_KERNEL)?) };
+                        else { Some(Arc::new(Programs::parse_v2(bytes)?, GFP_KERNEL_ACCOUNT)?) };
                 }
                 uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_COMPUTE_RESOURCES => {
                     if barriers != [uapi::DRM_ASAHI_BARRIER_NONE as u16; 2] {
                         return Err(EINVAL);
                     }
                     self.compute_resources = if bytes.is_empty() { None }
-                        else { Some(Arc::new(ComputePrograms::parse(bytes)?, GFP_KERNEL)?) };
+                        else {
+                            Some(Arc::new(ComputePrograms::parse(bytes)?, GFP_KERNEL_ACCOUNT)?)
+                        };
                 }
                 _ => return Err(EINVAL),
             }
@@ -465,15 +524,17 @@ pub(crate) enum Validated {
         ray_query: [RayQueryStage; 2],
         resources: Option<Arc<Programs>>,
         plan: Option<super::render_resources::Plan>,
-        attachments: [Attachments; 2],
-        timestamps: [uapi::drm_asahi_timestamps; 2],
+        /// Bytes of the client's M5 compact window that each render pair built for this render
+        /// reserves, from the layout SUBMIT derives with the plan (`None` without an M5 plan).
+        pair_window: Option<usize>,
     },
     Compute {
         long_job: bool,
         intersection: IntersectionTables,
         matrix_ops: bool,
-        /// The command may copy or reset queries, so it must follow the host's
-        /// timestamp publication for earlier commands.
+        /// The command may read or write a timestamp or availability word whose
+        /// host publication for an earlier command is still pending, so it must
+        /// follow that publication (no DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS).
         query_access: bool,
         /// The command's writes are visible when it completes (M5).
         visible_completion: bool,
@@ -491,16 +552,29 @@ pub(crate) enum Validated {
         cdm_end_va: u64,
         sampler_heap_va: u64,
         sampler_count: u32,
-        timestamps: uapi::drm_asahi_timestamps,
         /// The buffers the dispatch writes, from the compute attachment list.
         attachments: Attachments,
     },
 }
 
 impl Validated {
+    /// A render with mesh shading: flagged DRM_ASAHI_RENDER_MESH_OUTPUT, or an M5 render whose
+    /// program table has a mesh program.
+    pub(crate) fn mesh_output(&self) -> bool {
+        matches!(self, Self::Render { pass, resources, .. }
+            if pass.mesh_output || resources.as_ref().is_some_and(|p| p.uses_mesh()))
+    }
     pub(crate) fn long_job(&self) -> bool {
         match self {
             Self::Render { long_job, .. } | Self::Compute { long_job, .. } => *long_job,
+        }
+    }
+    /// The compact-window bytes of each render pair kept by SUBMIT (`Render::pair_window`);
+    /// `None` for a compute command.
+    pub(crate) fn pair_window(&self) -> Option<usize> {
+        match self {
+            Self::Render { pair_window, .. } => *pair_window,
+            Self::Compute { .. } => None,
         }
     }
     pub(crate) fn allow_long_job(&mut self) {
@@ -525,11 +599,32 @@ impl Validated {
     }
 }
 
-impl Payload {
+impl Payload<'_> {
     pub(crate) fn prior(&self) -> [u64; 2] {
         match self {
             Self::Render(cmd, ..) => [cmd.prior_vdm, cmd.prior_cdm],
             Self::Compute(cmd, ..) => [cmd.prior_vdm, cmd.prior_cdm],
+        }
+    }
+
+    pub(crate) fn fragment_attachments(&self) -> Option<&Attachments> {
+        match self {
+            Self::Render(_, _, attachments, ..) => Some(attachments[1]),
+            Self::Compute(..) => None,
+        }
+    }
+
+    pub(crate) fn resolve_timestamps(
+        &self,
+        objects: Pin<&kernel::xarray::XArray<KBox<crate::file::Object>>>,
+    ) -> Result<super::completion::Destinations> {
+        match self {
+            Self::Render(cmd, ..) => {
+                super::completion::Destinations::resolve(objects, &[cmd.ts_vtx, cmd.ts_frag])
+            }
+            Self::Compute(cmd, ..) => {
+                super::completion::Destinations::resolve(objects, core::slice::from_ref(&cmd.ts))
+            }
         }
     }
 
@@ -664,6 +759,7 @@ impl Payload {
                     depth_bias_va: cmd.isp_dbias_base,
                     depth_bias_is_int: cmd.flags & DBIAS_INT != 0,
                     few_primitives: cmd.flags & FEW_PRIMITIVES != 0 && variant.few_primitives,
+                    mesh_output: cmd.flags & MESH_OUTPUT != 0,
                     fragment_barriers: cmd.flags & FRAGMENT_BARRIERS != 0,
                     stage_prefixes: cmd.flags & STAGE_PREFIXES != 0,
                     whole_attachments: cmd.flags & WHOLE_ATTACHMENTS != 0,
@@ -730,12 +826,18 @@ impl Payload {
                     ray_query: *ray_query,
                     resources: resources.clone(),
                     plan: None,
-                    attachments: *attachments,
-                    timestamps: [cmd.ts_vtx, cmd.ts_frag],
+                    pair_window: None,
                 })
             }
             Self::Compute(cmd, attachments, intersection, resources) => {
-                let as_build = if m5 { false } else { super::timeout::as_build(cmd.flags).ok_or(EINVAL)? };
+                let as_build = if m5 {
+                    false
+                } else {
+                    super::timeout::as_build(
+                        cmd.flags & !crate::file::DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS,
+                    )
+                    .ok_or(EINVAL)?
+                };
                 if (m5
                     && (cmd.flags
                         & !(crate::file::DRM_ASAHI_COMPUTE_USES_MATRIX
@@ -811,8 +913,7 @@ impl Payload {
                     cdm_end_va: cmd.cdm_ctrl_stream_end - 4,
                     sampler_heap_va: cmd.sampler_heap,
                     sampler_count: cmd.sampler_count,
-                    timestamps: cmd.ts,
-                    attachments: *attachments,
+                    attachments: **attachments,
                 })
             }
         }
@@ -861,5 +962,73 @@ mod attachment_tests {
         assert_eq!(list(&[(0x1_0000_0000, 0)]).validate_hint(), Err(EINVAL));
         assert_eq!(list(&[(u64::MAX - 0xfff, 0x2000)]).validate_hint(), Err(EINVAL));
         assert_eq!(list(&[]).validate_hint(), Ok(()));
+    }
+}
+
+#[kunit_tests(asahi_g17_stream)]
+mod stream_tests {
+    use super::*;
+
+    const COMMANDS: usize = crate::file::MAX_COMMANDS_PER_SUBMISSION as usize;
+
+    /// Appends a zeroed render command whose payload is `size` bytes long.
+    fn push_render(stream: &mut KVVec<u8>, size: u16) {
+        let render = uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_RENDER as u16;
+        // cmd_type, size, vdm_barrier, cdm_barrier.
+        for field in [render, size, 0, 0] {
+            stream.extend_from_slice(&field.to_le_bytes(), GFP_KERNEL).unwrap();
+        }
+        stream.extend_with(size.into(), 0, GFP_KERNEL).unwrap();
+    }
+
+    fn parsed(stream: &[u8]) -> Result<usize> {
+        let mut attachments = [Attachments::EMPTY; ATTACHMENT_KINDS];
+        let mut parser = Parser::new(stream, &mut attachments);
+        let mut count = 0;
+        while parser.next()?.is_some() {
+            count += 1;
+        }
+        parser.finish()?;
+        Ok(count)
+    }
+
+    #[test]
+    fn the_largest_work_commands_a_submission_holds_fit_the_stream_bound() {
+        assert_eq!(size_of::<uapi::drm_asahi_cmd_header>(), 8);
+        let mut stream = KVVec::new();
+        for _ in 0..COMMANDS {
+            push_render(&mut stream, u16::MAX);
+        }
+        assert_eq!(parsed(&stream), Ok(COMMANDS));
+        assert!(stream.len() <= MAX_STREAM);
+        // One more work command is refused, so the bound counts every command it may hold.
+        push_render(&mut stream, size_of::<uapi::drm_asahi_cmd_render>() as u16);
+        assert_eq!(parsed(&stream), Err(EINVAL));
+    }
+
+    #[test]
+    fn parser_clears_reused_attachments_between_submissions() {
+        let mut attachments = [Attachments::EMPTY; ATTACHMENT_KINDS];
+        attachments[0].ranges[0] = WriteRange { va: 0x1_0000_0000, size: 0x4000 };
+        attachments[0].count = 1;
+        attachments[1].ranges[0] = WriteRange { va: 0x2_0000_0000, size: 0x4000 };
+        attachments[1].count = 1;
+        attachments[2].ranges[0] = WriteRange { va: 0x3_0000_0000, size: 0x4000 };
+        attachments[2].count = 1;
+
+        let mut stream = KVVec::new();
+        push_render(&mut stream, size_of::<uapi::drm_asahi_cmd_render>() as u16);
+        let mut parser = Parser::new(&stream, &mut attachments);
+        let cmd = parser.next().unwrap().unwrap();
+        match cmd.payload {
+            Payload::Render(_, _, lists, ..) => {
+                assert!(lists[0].as_slice().is_empty());
+                assert!(lists[1].as_slice().is_empty());
+            }
+            Payload::Compute(..) => panic!("expected render command"),
+        }
+        assert!(parser.next().unwrap().is_none());
+        assert!(parser.finish().is_ok());
+        assert!(attachments[2].as_slice().is_empty());
     }
 }
