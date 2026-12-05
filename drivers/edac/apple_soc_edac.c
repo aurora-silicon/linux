@@ -317,14 +317,26 @@ apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_event_log_status);
 
+static void apple_soc_edac_irq_enable(struct apple_soc_edac_irq *irq_data)
+{
+	if (!atomic_xchg(&irq_data->irq_enabled, 1))
+		enable_irq(irq_data->irq);
+}
+
+static void apple_soc_edac_irq_disable_nosync(struct apple_soc_edac_irq *irq_data)
+{
+	if (atomic_xchg(&irq_data->irq_enabled, 0))
+		disable_irq_nosync(irq_data->irq);
+}
+
 VISIBLE_IF_KUNIT void apple_soc_edac_rearm(struct work_struct *work)
 {
 	struct apple_soc_edac_irq *irq_data =
 		container_of(to_delayed_work(work), struct apple_soc_edac_irq,
 			     rearm);
 
-	irq_data->armed_jiffies = jiffies;
-	enable_irq(irq_data->irq);
+	WRITE_ONCE(irq_data->armed_jiffies, jiffies);
+	apple_soc_edac_irq_enable(irq_data);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_rearm);
 
@@ -344,7 +356,7 @@ VISIBLE_IF_KUNIT void apple_soc_edac_open_wake_windows(struct apple_soc_edac *ed
 
 		if (!irq_data->source || !irq_data->wake_latched)
 			continue;
-		irq_data->armed_jiffies = jiffies;
+		WRITE_ONCE(irq_data->armed_jiffies, jiffies);
 		WRITE_ONCE(irq_data->wake_window, true);
 	}
 }
@@ -366,7 +378,7 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	 * window closes and it reports.
 	 */
 	expected = READ_ONCE(irq_data->wake_window);
-	if (expected && time_after(jiffies, irq_data->armed_jiffies +
+	if (expected && time_after(jiffies, READ_ONCE(irq_data->armed_jiffies) +
 					   msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS))) {
 		WRITE_ONCE(irq_data->wake_window, false);
 		expected = false;
@@ -427,7 +439,7 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	}
 
 	/* No status was pending, or this source has no clear contract. */
-	disable_irq_nosync(irq);
+	apple_soc_edac_irq_disable_nosync(irq_data);
 
 	if (expected) {
 		if (!reported) {
@@ -447,7 +459,7 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	 * cleared: start the backoff again. One that fires straight after the
 	 * unmask is still asserted and keeps counting towards the limit.
 	 */
-	if (time_after(jiffies, irq_data->armed_jiffies +
+	if (time_after(jiffies, READ_ONCE(irq_data->armed_jiffies) +
 				msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS))) {
 		irq_data->retries = 0;
 		irq_data->backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
@@ -771,7 +783,7 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 
 	for (i = 0; i < hw->num_irqs; i++) {
 		if (edac->irqs[i].source)
-			enable_irq(edac->irqs[i].irq);
+			apple_soc_edac_irq_enable(&edac->irqs[i]);
 	}
 
 	dev_info(&pdev->dev, "monitoring %u error sources\n", requested);
@@ -786,6 +798,22 @@ err_free_dci:
 	return ret;
 }
 
+VISIBLE_IF_KUNIT void apple_soc_edac_irq_teardown(struct apple_soc_edac_irq *irq_data)
+{
+	/* Permanently prevent any in-flight handler from scheduling rearm. */
+	disable_delayed_work_sync(&irq_data->rearm);
+	/*
+	 * Disable the line if still armed, or wait for an in-flight threaded
+	 * handler that already called disable_irq_nosync() to finish using
+	 * edac->dci before remove() frees it.
+	 */
+	if (atomic_xchg(&irq_data->irq_enabled, 0))
+		disable_irq(irq_data->irq);
+	else
+		synchronize_irq(irq_data->irq);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_irq_teardown);
+
 static void apple_soc_edac_remove(struct platform_device *pdev)
 {
 	struct apple_soc_edac *edac = platform_get_drvdata(pdev);
@@ -794,9 +822,7 @@ static void apple_soc_edac_remove(struct platform_device *pdev)
 	for (i = 0; i < edac->hw->num_irqs; i++) {
 		if (!edac->irqs[i].source)
 			continue;
-		/* A pending rearm would unbalance the disable below. */
-		if (!cancel_delayed_work_sync(&edac->irqs[i].rearm))
-			disable_irq(edac->irqs[i].irq);
+		apple_soc_edac_irq_teardown(&edac->irqs[i]);
 	}
 
 	edac_device_del_device(&pdev->dev);

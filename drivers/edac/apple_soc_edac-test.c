@@ -12,6 +12,12 @@
 #include <kunit/device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/atomic.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/irq.h>
+#include <linux/irq_sim.h>
+#include <linux/kthread.h>
 #include <linux/limits.h>
 #include <linux/string.h>
 
@@ -1053,6 +1059,273 @@ static void edac_test_rearm(struct kunit *test)
 	KUNIT_EXPECT_LE(test, ctx->irq.armed_jiffies, jiffies);
 }
 
+struct edac_test_sim {
+	struct edac_test_ctx *ctx;
+	struct irq_domain *domain;
+	int virq;
+	bool pause_before;
+	bool pause_after;
+	struct completion entered;
+	struct completion proceed;
+	struct completion after_schedule;
+	struct completion proceed_exit;
+	struct completion exited;
+	atomic_t teardown_done;
+	atomic_t returned_early;
+};
+
+static irqreturn_t edac_test_sim_irq_thread(int irq, void *data)
+{
+	struct edac_test_sim *sim = data;
+	irqreturn_t ret;
+
+	if (sim->pause_before) {
+		complete(&sim->entered);
+		wait_for_completion_timeout(&sim->proceed, msecs_to_jiffies(2000));
+	}
+
+	ret = apple_soc_edac_irq_thread(irq, &sim->ctx->irq);
+
+	if (sim->pause_after) {
+		complete(&sim->after_schedule);
+		wait_for_completion_timeout(&sim->proceed_exit,
+					    msecs_to_jiffies(2000));
+	}
+
+	complete(&sim->exited);
+	return ret;
+}
+
+static int edac_test_sim_release_before(void *data)
+{
+	struct edac_test_sim *sim = data;
+
+	/* Let teardown pass cancel_delayed_work_sync and wait on the thread. */
+	msleep(30);
+	complete(&sim->proceed);
+	return 0;
+}
+
+static int edac_test_sim_release_after(void *data)
+{
+	struct edac_test_sim *sim = data;
+
+	msleep(30);
+	if (atomic_read(&sim->teardown_done))
+		atomic_set(&sim->returned_early, 1);
+	complete(&sim->proceed_exit);
+	return 0;
+}
+
+static void edac_test_sim_setup(struct kunit *test, struct edac_test_sim *sim,
+				bool enable)
+{
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t6000-error-handler");
+	struct edac_test_ctx *ctx = edac_test_line(test, hw, 12);
+	int ret;
+
+	memset(sim, 0, sizeof(*sim));
+	sim->ctx = ctx;
+	init_completion(&sim->entered);
+	init_completion(&sim->proceed);
+	init_completion(&sim->after_schedule);
+	init_completion(&sim->proceed_exit);
+	init_completion(&sim->exited);
+
+	sim->domain = irq_domain_create_sim(NULL, 1);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(sim->domain));
+
+	sim->virq = irq_create_mapping(sim->domain, 0);
+	KUNIT_ASSERT_GT(test, sim->virq, 0);
+	ctx->irq.irq = sim->virq;
+
+	ret = request_threaded_irq(sim->virq, NULL, edac_test_sim_irq_thread,
+				   IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				   "apple-soc-edac-kunit", sim);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	if (enable) {
+		atomic_set(&ctx->irq.irq_enabled, 1);
+		enable_irq(sim->virq);
+	}
+}
+
+static void edac_test_sim_cleanup(struct edac_test_sim *sim)
+{
+	cancel_delayed_work_sync(&sim->ctx->irq.rearm);
+	free_irq(sim->virq, sim);
+	irq_domain_remove_sim(sim->domain);
+}
+
+/*
+ * After a sticky line exceeds APPLE_SOC_EDAC_MAX_RETRIES, it stays masked with
+ * no rearm work pending. Teardown must not issue a second disable_irq().
+ */
+static void edac_test_teardown_after_max_retries(struct kunit *test)
+{
+	struct edac_test_sim sim;
+	struct irq_data *d;
+
+	edac_test_sim_setup(test, &sim, true);
+	d = irq_get_irq_data(sim.virq);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+
+	sim.ctx->irq.retries = APPLE_SOC_EDAC_MAX_RETRIES;
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim.virq, IRQCHIP_STATE_PENDING,
+					      true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim.exited,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	synchronize_irq(sim.virq);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim.ctx->irq.rearm));
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d));
+
+	apple_soc_edac_irq_teardown(&sim.ctx->irq);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d));
+
+	/* Depth must be exactly 1 so a single enable_irq() unmasks it. */
+	enable_irq(sim.virq);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d));
+	if (!irqd_irq_disabled(d))
+		disable_irq(sim.virq);
+
+	edac_test_sim_cleanup(&sim);
+}
+
+/*
+ * Teardown racing an active IRQ thread must prevent rearm work from being
+ * scheduled after teardown returns (UAF) and keep IRQ disable depth at 1.
+ */
+static void edac_test_teardown_races_irq_thread_rearm(struct kunit *test)
+{
+	struct edac_test_sim sim;
+	struct task_struct *helper;
+	struct irq_data *d;
+
+	edac_test_sim_setup(test, &sim, true);
+	d = irq_get_irq_data(sim.virq);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+
+	sim.pause_before = true;
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim.virq, IRQCHIP_STATE_PENDING,
+					      true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim.entered,
+						    msecs_to_jiffies(2000)),
+			0UL);
+
+	helper = kthread_run(edac_test_sim_release_before, &sim,
+			     "edac-kunit-rel");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(helper));
+
+	apple_soc_edac_irq_teardown(&sim.ctx->irq);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim.ctx->irq.rearm));
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d));
+
+	enable_irq(sim.virq);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d));
+	if (!irqd_irq_disabled(d))
+		disable_irq(sim.virq);
+
+	edac_test_sim_cleanup(&sim);
+}
+
+/*
+ * Cancelling pending rearm work during teardown must still synchronize with a
+ * running IRQ thread before remove() frees edac->dci.
+ */
+static void edac_test_teardown_syncs_running_irq_thread(struct kunit *test)
+{
+	struct edac_test_sim sim;
+	struct task_struct *helper;
+
+	edac_test_sim_setup(test, &sim, true);
+	sim.pause_after = true;
+
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim.virq, IRQCHIP_STATE_PENDING,
+					      true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim.after_schedule,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&sim.ctx->irq.rearm));
+
+	helper = kthread_run(edac_test_sim_release_after, &sim,
+			     "edac-kunit-sync");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(helper));
+
+	apple_soc_edac_irq_teardown(&sim.ctx->irq);
+	atomic_set(&sim.teardown_done, 1);
+
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim.exited,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_EXPECT_EQ(test, atomic_read(&sim.returned_early), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim.ctx->irq.rearm));
+
+	edac_test_sim_cleanup(&sim);
+}
+
+/* Teardown from both enabled-idle and pending-rearm states leaves depth 1. */
+static void edac_test_teardown_enabled_and_pending(struct kunit *test)
+{
+	struct edac_test_sim sim;
+	struct irq_data *d;
+
+	/* Enabled and idle. */
+	edac_test_sim_setup(test, &sim, true);
+	d = irq_get_irq_data(sim.virq);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	apple_soc_edac_irq_teardown(&sim.ctx->irq);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d));
+	enable_irq(sim.virq);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d));
+	if (!irqd_irq_disabled(d))
+		disable_irq(sim.virq);
+	edac_test_sim_cleanup(&sim);
+
+	/* Masked with pending rearm work. */
+	edac_test_sim_setup(test, &sim, true);
+	d = irq_get_irq_data(sim.virq);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	KUNIT_ASSERT_EQ(test,
+			irq_set_irqchip_state(sim.virq, IRQCHIP_STATE_PENDING,
+					      true),
+			0);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&sim.exited,
+						    msecs_to_jiffies(2000)),
+			0UL);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&sim.ctx->irq.rearm));
+	apple_soc_edac_irq_teardown(&sim.ctx->irq);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&sim.ctx->irq.rearm));
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d));
+	enable_irq(sim.virq);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d));
+	if (!irqd_irq_disabled(d))
+		disable_irq(sim.virq);
+	edac_test_sim_cleanup(&sim);
+
+	/* Repeated rearm while already enabled must not double-enable. */
+	edac_test_sim_setup(test, &sim, true);
+	d = irq_get_irq_data(sim.virq);
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	apple_soc_edac_rearm(&sim.ctx->irq.rearm.work);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(d));
+	apple_soc_edac_irq_teardown(&sim.ctx->irq);
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(d));
+	edac_test_sim_cleanup(&sim);
+}
+
 static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_source_t6041),
 	KUNIT_CASE(edac_test_irq_wake_window),
@@ -1088,6 +1361,10 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_irq_backoff_limit),
 	KUNIT_CASE(edac_test_irq_backoff_reset),
 	KUNIT_CASE(edac_test_rearm),
+	KUNIT_CASE(edac_test_teardown_after_max_retries),
+	KUNIT_CASE(edac_test_teardown_races_irq_thread_rearm),
+	KUNIT_CASE(edac_test_teardown_syncs_running_irq_thread),
+	KUNIT_CASE(edac_test_teardown_enabled_and_pending),
 	{}
 };
 
