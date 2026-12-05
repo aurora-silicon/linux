@@ -1514,18 +1514,113 @@ static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 }
 
 /*
- * A firmware-driven system sleep holds the codec in reset, so it comes back
- * with none of its registers and answers nothing until the reset is released.
- * Take it into reset ourselves once nothing uses it, and after the wake
- * release it as the probe does and write everything back from the cache.
- * Other sleep states leave the codec alone, as before.
+ * Analog HSBIAS ramp-down / discharge settle time after writing
+ * CS42L84_MISC_DET_CTL (0x1474) = 0x03 (HSBIAS_CTL = 0.0 V,
+ * PDN_MIC_LVL_DET = 1). The codec exposes no digital completion bit for
+ * HSBIAS discharge; this mirrors the 10 ms CS42L83 bias settle floor with
+ * margin before masking detect interrupts and powering down MSM_BLOCK_EN1.
+ */
+#define CS42L84_SLEEP_HSBIAS_SETTLE_US		12000
+
+/* HSBIAS_CTL = 0.0 V with mic level detection powered down (0x03). */
+#define CS42L84_SLEEP_MISC_DET_CTL \
+	(FIELD_PREP_CONST(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 1) | \
+	 CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET)
+
+/*
+ * Quiesce the codec before asserting reset. The sequence is macOS 27.2's
+ * own: its last transactions to the codec before it holds it in reset for a
+ * sleep, in order and with its values, from a hypervisor capture of a J516s
+ * (t29-mac-t331cap-8B9ClHbz). They run from 4.430 to 4.413 s before the
+ * sleep commit, and the reset follows 0.19 ms after the last write. Like
+ * cs42l42_shutdown_seq[] for the CS42L42, it masks the interrupts, sets
+ * HSBIAS_SC_AUTOCTL and MISC_DET_CTL to 0x03 and turns the blocks off last.
+ *
+ * The writes bypass the cache, so resume restores the operating values, and
+ * each is read back. A value of -1 is one of macOS's reads. The value read
+ * is not used. The reads stay because whether any of them affects the codec
+ * is not known, and the J516s sleep cycles that qualified the sequence ran
+ * with them. -2 waits CS42L84_SLEEP_HSBIAS_SETTLE_US for HSBIAS discharge
+ * after writing CS42L84_MISC_DET_CTL, where macOS pauses for 12.3 ms.
+ */
+static const struct {
+	u16 reg;
+	s16 val;
+} cs42l84_sleep_seq[] = {
+	{ CS42L84_CCM_SAMP_RATE,	-1 },
+	{ CS42L84_TSRS_PLUG_INT_MASK,	-1 },
+	{ CS42L84_TSRS_PLUG_INT_MASK,	0xff },	/* all masked */
+	{ CS42L84_MSM_BLOCK_EN3,	-1 },
+	{ CS42L84_MSM_BLOCK_EN3,	0x20 },	/* TR_SENSE cleared */
+	{ CS42L84_HSBIAS_SC_AUTOCTL,	0x03 },
+	{ CS42L84_WAKE_CTL,		-1 },
+	{ CS42L84_WAKE_CTL,		0xe0 },
+	{ CS42L84_MISC_DET_CTL,		-1 },
+	{ CS42L84_MISC_DET_CTL,		-1 },
+	{ CS42L84_MISC_DET_CTL,		CS42L84_SLEEP_MISC_DET_CTL },
+	{ 0,				-2 },
+	{ CS42L84_DET_INT1_MASK,	-1 },
+	{ CS42L84_DET_INT1_MASK,	0x80 },
+	{ CS42L84_DET_INT2_MASK,	-1 },
+	{ CS42L84_DET_INT2_MASK,	0xff },
+	{ CS42L84_MIC_DET_CTL4,		-1 },
+	{ CS42L84_MIC_DET_CTL4,		0x00 },	/* LATCH_TO_VP cleared */
+	{ CS42L84_MIC_DET_CTL4,		-1 },
+	{ CS42L84_MSM_BLOCK_EN1,	0x00 },
+	{ CS42L84_PLL_LOCK_STATUS,	-1 },
+	{ CS42L84_SLEEP_CTL,		0x01 },
+};
+
+static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device *dev)
+{
+	unsigned int i, v, bad = 0, failed = 0;
+	int ret;
+
+	if (!device_property_read_bool(dev, "cirrus,sleep-quiesce"))
+		return;
+	regcache_cache_bypass(cs42l84->regmap, true);
+	for (i = 0; i < ARRAY_SIZE(cs42l84_sleep_seq); i++) {
+		unsigned int reg = cs42l84_sleep_seq[i].reg;
+		int val = cs42l84_sleep_seq[i].val;
+
+		if (val == -2) {
+			usleep_range(CS42L84_SLEEP_HSBIAS_SETTLE_US,
+				     CS42L84_SLEEP_HSBIAS_SETTLE_US + 1000);
+			continue;
+		}
+		if (val >= 0) {
+			ret = regmap_write(cs42l84->regmap, reg, val);
+			if (!ret)
+				ret = regmap_read(cs42l84->regmap, reg, &v);
+			if (ret)
+				failed++;
+			else if (v != (unsigned int)val)
+				bad++;
+		} else {
+			ret = regmap_read(cs42l84->regmap, reg, &v);
+			if (ret)
+				failed++;
+		}
+	}
+	regcache_cache_bypass(cs42l84->regmap, false);
+	if (bad || failed)
+		dev_warn(dev, "sleep quiesce: %u read-back mismatches, %u failures\n", bad, failed);
+}
+
+/*
+ * A firmware-driven system sleep or suspend-to-idle holds the codec in reset,
+ * so it comes back with none of its registers and answers nothing until the
+ * reset is released. Take it into reset ourselves once nothing uses it, and
+ * after the wake release it as the probe does and write everything back from
+ * the cache. Other sleep states leave the codec alone.
  */
 static int cs42l84_suspend(struct device *dev)
 {
 	struct i2c_client *i2c_client = to_i2c_client(dev);
 	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
 
-	if (!pm_suspend_via_firmware())
+	if (!pm_suspend_via_firmware() &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return 0;
 
 	/* Still down from a resume that failed. */
@@ -1538,6 +1633,7 @@ static int cs42l84_suspend(struct device *dev)
 
 	mutex_lock(&cs42l84->irq_lock);
 	cs42l84_remote_stop(cs42l84);
+	cs42l84_sleep_quiesce(cs42l84, dev);
 	regcache_cache_only(cs42l84->regmap, true);
 	regcache_mark_dirty(cs42l84->regmap);
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);

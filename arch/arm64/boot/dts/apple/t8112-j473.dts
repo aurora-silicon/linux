@@ -221,6 +221,15 @@
 	apple,perf-base-pstate = <3>;
 };
 
+/*
+ * The sep alias lets the loader reserve the SEP firmware; apple_sep enables
+ * the SEP and its DART. Mac mini has no Touch ID sensor (no spi2/mesa):
+ * spi2 and the sensor node stay disabled.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
+
 #include "hwmon-mini.dtsi"
 #include "t8112-hwmon-rails.dtsi"
 #include "t8112-hwmon.dtsi"
