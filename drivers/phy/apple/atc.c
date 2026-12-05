@@ -4961,7 +4961,7 @@ static void atcphy_rpm_sync_locked(struct apple_atcphy *atcphy)
 	if (busy)
 		pm_runtime_get_noresume(atcphy->dev);
 	else
-		pm_runtime_put_noidle(atcphy->dev);
+		pm_runtime_put_autosuspend(atcphy->dev);
 	atcphy->rpm_held = busy;
 	dev_dbg(atcphy->dev, "%s the power domain\n", busy ? "holding" : "releasing");
 }
@@ -6325,6 +6325,7 @@ int apple_atc_dp_tunnel_open(struct phy *phy)
 	{
 		int ret = atcphy_restore_after_pd_off(atcphy);
 
+		atcphy_rpm_sync_locked(atcphy);
 		if (ret)
 			return ret;
 	}
@@ -7532,15 +7533,16 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 		    !atcphy_mux_check(atcphy, eff_mode)) {
 			/*
 			 * Do not fail replaying a mode that this valid update is
-			 * about to leave behind; restore to the baseline OFF state
-			 * so the switch below applies @target_mode directly.
+			 * about to leave behind; record the validated target and
+			 * restore to the baseline OFF state so the switch below
+			 * applies @target_mode directly (and any later PHY init
+			 * after -EAGAIN does not replay the discarded mode).
 			 */
+			atcphy->typec_mode = saved_mode;
 			if (atcphy->t8132_common_owned && READ_ONCE(atcphy->pd_state_forgotten)) {
 				ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
-				if (ret) {
-					atcphy->typec_mode = saved_mode;
+				if (ret)
 					return ret;
-				}
 				WRITE_ONCE(atcphy->pd_was_off, false);
 				WRITE_ONCE(atcphy->pd_state_forgotten, false);
 			} else {
@@ -7550,7 +7552,6 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 				ret = atcphy_restore_after_pd_off(atcphy);
 				if (ret) {
 					atcphy->mode = prev_mode;
-					atcphy->typec_mode = saved_mode;
 					atcphy->mode_dirty = true;
 					return ret;
 				}
@@ -9656,24 +9657,30 @@ static struct apple_atcphy *atcphy_from_usb2_phy(struct phy *phy)
 static void atcphy_sleep_ss_up(struct apple_atcphy *atcphy)
 {
 	enum atcphy_mode mode;
+	bool update = false;
 	int ret;
 
+	if (atcphy_rpm_get(atcphy))
+		return;
 	scoped_guard(mutex, &atcphy->lock) {
-		if (!atcphy->sleep_ss_down || atcphy->sleep_dead)
-			return;
-		atcphy->sleep_ss_down = false;
-		mode = atcphy->typec_mode;
-		ret = atcphy_restore_after_pd_off(atcphy);
-		atcphy_rpm_sync_locked(atcphy);
-		if (!ret && atcphy_mux_is_noop(atcphy, mode)) {
-			dev_dbg(atcphy->dev, "SuperSpeed side already in mode %d after the sleep\n",
-				mode);
-			return;
+		if (atcphy->sleep_ss_down && !atcphy->sleep_dead) {
+			atcphy->sleep_ss_down = false;
+			mode = atcphy->typec_mode;
+			ret = atcphy_restore_after_pd_off(atcphy);
+			if (!ret && atcphy_mux_is_noop(atcphy, mode))
+				dev_dbg(atcphy->dev,
+					"SuperSpeed side already in mode %d after the sleep\n",
+					mode);
+			else
+				update = true;
 		}
 	}
-	ret = atcphy_mux_update_to(atcphy, mode);
-	atcphy_rpm_sync(atcphy);
-	dev_dbg(atcphy->dev, "SuperSpeed side back after the sleep, mode %d: %d\n", mode, ret);
+	if (update) {
+		ret = atcphy_mux_update_to(atcphy, mode);
+		dev_dbg(atcphy->dev, "SuperSpeed side back after the sleep, mode %d: %d\n",
+			mode, ret);
+	}
+	atcphy_rpm_put(atcphy);
 }
 
 /* No lane or port change here: anything the sleep needs is done at noirq, in a few ms. */
