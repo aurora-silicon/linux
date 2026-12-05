@@ -21,8 +21,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "apcie_gp";
-		apple,always-on;
-		status = "okay";
+		status = "disabled";
 	};
 
 	ps_fpwm1: power-controller@140 {
@@ -462,8 +461,7 @@
 		#reset-cells = <0>;
 		label = "apcie_sys_gp";
 		power-domains = <&ps_fab3_soc>, <&ps_apcie_gp>;
-		apple,always-on;
-		status = "okay";
+		status = "disabled";
 	};
 
 	ps_apcie_phy_sw: power-controller@398 {
@@ -1848,13 +1846,4 @@
 
 &ps_venc1_sys {
 	power-domains = <&ps_fab0_soc>;
-};
-
-/*
- * The internal PCIe DARTs sit in APCIE_SYS_GP (enabled always-on above, as in
- * t6040.dtsi): iBoot leaves APCIE_GP and APCIE_SYS_GP on, and the PCIe driver
- * keeps internal links up through suspend-to-idle.
- */
-&pcie_dart {
-	power-domains = <&ps_apcie_sys_gp>;
 };

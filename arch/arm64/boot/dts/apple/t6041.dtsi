@@ -1067,6 +1067,25 @@
 	status = "okay";
 };
 
+/*
+ * The internal PCIe DARTs sit in APCIE_SYS_GP (matching t6040.dtsi): iBoot
+ * leaves APCIE_GP and APCIE_SYS_GP on, and the PCIe driver keeps internal
+ * links up through suspend-to-idle.
+ */
+&ps_apcie_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&pcie_dart {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
 /* The SIO firmware drives the SPI, UART and DP audio shims: keep their parents on while active. */
 &ps_sio_cpu {
 	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>, <&ps_dpa_p>;
