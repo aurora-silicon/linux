@@ -3288,9 +3288,18 @@ static int apple_dart_check_fw_map(struct apple_dart_domain *domain, u64 dva,
 
 		if (!dart->fw_handoff && !dart->fw_mirror)
 			continue;
-		/* Its live roots are the loader's until the deferred restore. */
+		/*
+		 * Its live roots are the loader's until the deferred restore, and
+		 * nothing of ours is published into them meanwhile (the flush skips
+		 * it). The restore re-reads the roots and republishes the whole
+		 * page table, never writing a firmware slot, so a mapping made now
+		 * is checked against the right roots then. Failing here instead
+		 * refused every mapping of a domain shared with an external
+		 * display that never came up after a resume from disk (J815
+		 * 2026-12-05: KWin could not import a buffer, console left up).
+		 */
 		if (apple_dart_restore_deferred(dart))
-			return -EBUSY;
+			continue;
 		spin_lock_irqsave(&dart->lock, flags);
 		for (off = 0; off < size; off += dart->pgsize) {
 			u64 addr = dva + off;
@@ -3636,12 +3645,19 @@ static int apple_dart_map_pages(struct iommu_domain *domain, unsigned long iova,
 	int gate;
 
 	gate = dart ? apple_dart_sleep_writer_get(dart) : 0;
-	if (gate < 0)
+	if (gate < 0) {
+		dev_warn_ratelimited(dart->dev, "map of %zu pages at %#lx refused by the sleep gate: %d\n",
+				     pgcount, iova, gate);
 		return gate;
+	}
 	result = apple_dart_map_pages_v27(domain, iova, paddr, pgsize, pgcount,
 						prot, gfp, mapped);
 	if (dart)
 		apple_dart_sleep_writer_put(dart, gate);
+	/* The DMA layer reports most map errors as -EINVAL: name the real one. */
+	if (result && result != -EAGAIN && dart)
+		dev_warn_ratelimited(dart->dev, "map of %zu pages at %#lx failed: %d\n",
+				     pgcount, iova, result);
 	return result;
 }
 
@@ -8850,6 +8866,18 @@ static int apple_dart_restore(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	int ret;
+
+	/*
+	 * test_resume (no boot): the roots are still the ones the image
+	 * describes and the consumers' firmware kept running through them.
+	 * Re-importing would clear and republish live page tables under a
+	 * display that scans out through them (hung the J815 restore,
+	 * 2026-12-05). Do what .thaw does.
+	 */
+	if (pm_hibernate_restored_in_place()) {
+		WRITE_ONCE(dart->restore_pending, false);
+		return apple_dart_system_resume(dev);
+	}
 
 	/*
 	 * No register of a block its consumer took down can be read before it
