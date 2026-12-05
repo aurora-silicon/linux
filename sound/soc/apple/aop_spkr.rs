@@ -493,6 +493,26 @@ impl Service {
                                     dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, e);
                                 }
                             }
+                            Err(SetPowerError::Mismatch(STATE_IDLE)) => {
+                                st.stop_state = StopState::Clean;
+                            }
+                            Err(SetPowerError::Readback(e)) if e != ETIMEDOUT => {
+                                dev_err!(
+                                    self.aop.dev,
+                                    "{} pw1 recovery readback failed: {:?}\n",
+                                    self.tag,
+                                    e
+                                );
+                                st.stop_state = StopState::Clean;
+                                if let Err(idle_err) = self.set_power(&mut st, STATE_IDLE, 0) {
+                                    dev_err!(
+                                        self.aop.dev,
+                                        "{} idle failed: {:?}\n",
+                                        self.tag,
+                                        idle_err
+                                    );
+                                }
+                            }
                             Err(e) => {
                                 st.stop_state = e.stop_state();
                                 dev_err!(
@@ -504,6 +524,14 @@ impl Service {
                             }
                         }
                     }
+                    Err(e) if e == ETIMEDOUT => {
+                        dev_err!(
+                            self.aop.dev,
+                            "{} state readback before idle timed out\n",
+                            self.tag
+                        );
+                        st.stop_state = StopState::RequestTimedOut;
+                    }
                     Err(e) => {
                         dev_err!(
                             self.aop.dev,
@@ -511,8 +539,9 @@ impl Service {
                             self.tag,
                             e
                         );
-                        if e == ETIMEDOUT {
-                            st.stop_state = StopState::RequestTimedOut;
+                        st.stop_state = StopState::Clean;
+                        if let Err(idle_err) = self.set_power(&mut st, STATE_IDLE, 0) {
+                            dev_err!(self.aop.dev, "{} idle failed: {:?}\n", self.tag, idle_err);
                         }
                     }
                 }
