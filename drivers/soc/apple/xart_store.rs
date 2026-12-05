@@ -310,7 +310,7 @@ impl Store {
         self.file.sync()
     }
 
-    pub(crate) fn read(&mut self, key: &Key) -> Result<Option<KVec<u8>>> {
+    fn read_record(&self, key: &Key) -> Result<Option<KVec<u8>>> {
         if !valid_key(key) {
             return Err(EINVAL);
         }
@@ -342,6 +342,16 @@ impl Store {
         let mut value = KVec::with_capacity(len, GFP_KERNEL)?;
         value.extend_from_slice(&raw[PAYLOAD..PAYLOAD + len], GFP_KERNEL)?;
         Ok(Some(value))
+    }
+
+    pub(crate) fn read(&mut self, key: &Key) -> Result<Option<KVec<u8>>> {
+        let value = self.read_record(key)?;
+        if value.is_some() {
+            if let Some(guard) = self.guard.as_mut() {
+                guard.note_read(key);
+            }
+        }
+        Ok(value)
     }
 
     pub(crate) fn write(&mut self, key: &Key, value: &[u8]) -> Result<()> {
@@ -399,7 +409,7 @@ impl Store {
     /// Saves the current value of `key` before the guard lets the enclave
     /// rewrite it, and logs the rewrite. Refuses it when that fails.
     fn save_previous(&mut self, key: &Key, why: crate::xart_guard::Rewrite) -> Result<()> {
-        let saved = match self.read(key) {
+        let saved = match self.read_record(key) {
             Ok(Some(value)) => crate::xart_guard::save_previous(key, &value),
             Ok(None) => Err(ENOENT),
             Err(e) => Err(e),

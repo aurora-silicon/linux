@@ -2484,6 +2484,10 @@ impl SepData {
             EIO
         })?;
         diag::keybag(diag::Keybag::Present);
+        // If this boot just provisioned the identity keybag, continue the
+        // bounded setup window until the first activation finishes (on a
+        // normal boot this is a no-op and policy_window() below governs).
+        let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
         // When Touch ID comes up before a trusted key is unsealed, this is
         // the keybag's first use this boot, and after a boot policy change
         // the enclave rewrites one session record here; see
