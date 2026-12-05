@@ -69,6 +69,9 @@ ASAHI_TESTS = {
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
     'g18-stage9-worker-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['no-wait', 'signal-before-drop'], out()),
+    'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
+                       'drop-parse-flag'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
