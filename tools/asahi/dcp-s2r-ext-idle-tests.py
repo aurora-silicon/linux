@@ -297,6 +297,7 @@ static int apple_rtkit_sleep_stop_wrap(struct apple_rtkit *rtk, void *control)
 
 static bool dcp_is_typec_output(struct apple_dcp *dcp) { return dcp->is_typec; }
 static int dcp_ext_idle_suspend(struct apple_dcp *dcp) { (void)dcp; return 0; }
+static bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp) { (void)dcp; return false; }
 static int dcp_s2r_pmc_preflight(struct apple_dcp *dcp) { (void)dcp; return 0; }
 static bool dcp_s2r_stops_crashed(struct apple_dcp *dcp) { return dcp->crashed && dcp->rtk; }
 static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)

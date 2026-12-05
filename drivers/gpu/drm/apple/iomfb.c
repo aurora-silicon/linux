@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/align.h>
 #include <linux/bitfield.h>
@@ -1087,6 +1088,8 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags);
 
 int iomfb_v27_sleep_rpc(struct apple_dcp *dcp, bool a500, bool on)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_rpc, dcp, a500, on);
+
 	return iomfb_v27_rpc(dcp, a500, on, true);
 }
 
@@ -1167,6 +1170,8 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
 int iomfb_v27_sleep_call(struct apple_dcp *dcp, const char *tag, const void *in,
 			 u32 in_len, u32 out_len)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_call, dcp, tag, in, in_len, out_len);
+
 	return iomfb_v27_call(dcp, tag, in, in_len, out_len, false, 0);
 }
 
@@ -1177,6 +1182,8 @@ int iomfb_v27_sleep_call(struct apple_dcp *dcp, const char *tag, const void *in,
  */
 int iomfb_v27_sleep_call_a442(struct apple_dcp *dcp, const char *tag, u32 out_len, u8 key)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_call_a442, dcp, tag, out_len, key);
+
 	return iomfb_v27_call(dcp, tag, NULL, 0, out_len, false, key);
 }
 
@@ -1187,6 +1194,8 @@ int iomfb_v27_sleep_call_a442(struct apple_dcp *dcp, const char *tag, u32 out_le
 int iomfb_v27_sleep_a115(struct apple_dcp *dcp, bool awake)
 {
 	u32 v = awake;
+
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_a115, dcp, awake);
 
 	return iomfb_v27_call(dcp, "A115", &v, 0, sizeof(v), true, 0);
 }

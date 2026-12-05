@@ -69,6 +69,8 @@ static int dcp_s2r_test_ext_domains_on(struct apple_dcp *dcp)
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
 	dcp_s2r_test_push(ctx, DCP_S2R_TEST_EXT_DOMAINS_ON);
+	/* As the real power-on does once the CPU reads on. */
+	dcp->ext_idle_domains_off = false;
 	return 0;
 }
 
