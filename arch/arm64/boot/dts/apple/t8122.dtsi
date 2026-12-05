@@ -392,6 +392,13 @@
 			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
 	};
 
+	cpu_pmu: pmu {
+		compatible = "apple,t8122-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises both clusters' PMU FIQs as this one. */
+		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	clkref: clock-ref {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -770,18 +777,6 @@
 				<0x2 0xd1040000 0x0 0x4>;
 			reg-names = "core", "event";
 			power-domains = <&ps_aic>;
-
-			affinities {
-				e-core-pmu-affinity {
-					apple,fiq-index = <AIC_CPU_PMU_E>;
-					cpus = <&cpu_e0 &cpu_e1 &cpu_e2 &cpu_e3>;
-				};
-
-				p-core-pmu-affinity {
-					apple,fiq-index = <AIC_CPU_PMU_P>;
-					cpus = <&cpu_p0 &cpu_p1 &cpu_p2 &cpu_p3>;
-				};
-			};
 		};
 
 		pmp_dart: iommu@2d0300000 {
@@ -1347,6 +1342,14 @@
 
 			las {
 				compatible = "apple,t8122-aop-las", "apple,aop-las";
+			};
+
+			aop_accel: accel {
+				compatible = "apple,t8122-aop-accel", "apple,aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8122-aop-gyro", "apple,aop-gyro";
 			};
 		};
 

@@ -76,6 +76,13 @@ impl<T> KVec<T> {
     fn new() -> Self { Self(Vec::new()) }
     fn with_capacity(n: usize, _f: u32) -> Result<Self> { Ok(Self(Vec::with_capacity(n))) }
     fn push(&mut self, v: T, _f: u32) -> Result { self.0.push(v); Ok(()) }
+    fn push_within_capacity(&mut self, v: T) -> std::result::Result<(), T> {
+        if self.0.len() == self.0.capacity() {
+            return Err(v);
+        }
+        self.0.push(v);
+        Ok(())
+    }
     fn remove(&mut self, i: usize) -> Result<T> { Ok(self.0.remove(i)) }
 }
 impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }

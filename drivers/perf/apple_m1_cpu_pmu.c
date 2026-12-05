@@ -1108,7 +1108,7 @@ static int m4_pmu_t6040_init(struct arm_pmu *cpu_pmu)
  * list on both core types. A KVM guest's counters, which are perf events
  * on this PMU, then keep counting when its vCPU moves between clusters.
  */
-static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
+static int m3_pmu_init(struct arm_pmu *cpu_pmu)
 {
 	int ret;
 
@@ -1116,7 +1116,6 @@ static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
 	if (ret)
 		return ret;
 
-	cpu_pmu->name		  = "apple_t6030_pmu";
 	cpu_pmu->map_event	  = m3_pmu_map_event;
 	cpu_pmu->get_event_idx	  = m3_pmu_get_event_idx;
 	cpu_pmu->map_pmuv3_event  = m3_pmu_map_pmuv3_event;
@@ -1126,6 +1125,24 @@ static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
 	bitmap_from_u64(cpu_pmu->cntr_mask, M3_PMU_CNTR_MASK);
 	cpu_pmu->attr_groups[ARMPMU_ATTR_GROUP_EVENTS] = &m3_pmu_events_attr_group;
 	return 0;
+}
+
+static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t6030_pmu";
+	return ret;
+}
+
+static int m3_pmu_t8122_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t8122_pmu";
+	return ret;
 }
 
 static int t6050_pmu_init(struct arm_pmu *cpu_pmu)
@@ -1170,6 +1187,7 @@ static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 
 static const struct of_device_id m1_pmu_of_device_ids[] = {
 	{ .compatible = "apple,t6030-pmu",	.data = m3_pmu_t6030_init, },
+	{ .compatible = "apple,t8122-pmu",	.data = m3_pmu_t8122_init, },
 	{ .compatible = "apple,t8140-pmu",	.data = m4_pmu_t8140_init, },
 	{ .compatible = "apple,t6040-pmu",	.data = m4_pmu_t6040_init, },
 	{ .compatible = "apple,t6050-pmu",	.data = t6050_pmu_init, },
