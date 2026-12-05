@@ -255,9 +255,14 @@ static void sio_t6041_match_test(struct kunit *test)
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
 	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t6041);
-	/* T8140 takes the T6041 tables, with its own channel record */
+	/* T8140 and T8142 take the T6041 tables, with T8140's channel record */
 	for (id = sio_of_match; id->compatible[0]; id++)
 		if (!strcmp(id->compatible, "apple,t8140-sio"))
+			break;
+	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
+	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t8140);
+	for (id = sio_of_match; id->compatible[0]; id++)
+		if (!strcmp(id->compatible, "apple,t8142-sio"))
 			break;
 	KUNIT_ASSERT_TRUE(test, id->compatible[0] != '\0');
 	KUNIT_EXPECT_PTR_EQ(test, id->data, (const void *)&sio_hw_t8140);
@@ -265,6 +270,7 @@ static void sio_t6041_match_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sio_hw_t8140.arrays, &sio_t6041_arrays);
 	KUNIT_EXPECT_TRUE(test, sio_hw_t8140.check_boot_tables == sio_t6041_check_boot_tables);
 	KUNIT_EXPECT_EQ(test, sio_hw_t6041.protocol, 10U);
+	KUNIT_EXPECT_TRUE(test, sio_hw_t6041.stop_at_commit);
 	KUNIT_EXPECT_TRUE(test, sio_hw_t6041.clear_period_desc);
 	KUNIT_EXPECT_PTR_EQ(test, sio_hw_t6041.arrays, &sio_t6041_arrays);
 	/* Protocol 10 alone is T6030's too, which keeps its own contract. */
