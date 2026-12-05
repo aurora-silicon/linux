@@ -168,7 +168,7 @@
 			opp-microwatt = <3841000>;
 		};
 
-		opp-4176000000 {
+		pcluster_opp_4176: opp-4176000000 {
 			opp-hz = /bits/ 64 <4176000000>;
 			opp-level = <14>;
 			opp-microwatt = <4520000>;
@@ -256,6 +256,8 @@
 			apple,low-power-gpu-cap;
 			/* Tell the SMC when the low-power platform profile is on. */
 			apple,low-power-smc-notice;
+			/* The ANE engine clock follows the P cluster's frequency */
+			apple,ane-cpu-opp = <&pcluster_opp_4176>;
 			/*
 			 * T8142 GPU busy-share memory-state ladder (shared by
 			 * J813/J815 M5 MacBook Air): DCS 1, 2, 5, 7 and fabric
@@ -300,6 +302,13 @@
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+		};
+
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <0xe 0x00800000>;
 		};
 	};
 

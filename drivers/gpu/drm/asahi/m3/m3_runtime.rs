@@ -741,10 +741,10 @@ impl Inner {
                     }
                     let timestamps=p.timestamp_addresses(*next);
                     let coalesce=crate::m3::m3_compute_storage::coalesce_stamp_flush(
-                        p.wide_visibility[*next],timestamps,slot+1==batch_count);
+                        p.wide_visibility(*next),timestamps,slot+1==batch_count);
                     j.prepare_completion(coalesce)?;
                     j.set_user_timestamps(timestamps)?;
-                    j.set_attachments(&p.attachments[*next])?;
+                    j.set_attachments(p.compute_attachments(*next))?;
                 }
                 Ok(())
             })();
@@ -771,7 +771,7 @@ impl Inner {
                     let timed=timestamps.map(|pair|policy::stage_timestamps(internal_timestamps,chip,pair));
                     j.append(command,usc,coalesce,timed)?;
                     j.set_user_timestamps(timestamps)?;
-                    j.set_attachments(&p.render_attachments[*next])?;
+                    j.set_attachments(p.render_attachments(*next))?;
                     coalesced_stamps+=u64::from(coalesce);
                 }
                 Ok(())
@@ -896,7 +896,7 @@ impl Inner {
                         let timed=timestamps.map(|pair|policy::stage_timestamps(internal_timestamps,self.device.soc().chip_id,pair));
                         j.append_after(command,usc,false,predecessor,timed)?;
                         j.set_user_timestamps(timestamps)?;
-                        j.set_attachments(&p.render_attachments[*i])?;
+                        j.set_attachments(p.render_attachments(*i))?;
                         dependencies+=usize::from(predecessor.is_some());
                         previous=Some((true,j.completion_dependency()?));
                     },
@@ -911,7 +911,7 @@ impl Inner {
                         // Final queue, timestamp and cache visibility are unchanged.
                         j.prepare_completion(false)?;
                         j.set_user_timestamps(p.timestamp_addresses(*i))?;
-                        j.set_attachments(&p.attachments[*i])?;
+                        j.set_attachments(p.compute_attachments(*i))?;
                         previous=Some((false,j.completion_dependency()?));
                         compute_slot+=1;
                     },

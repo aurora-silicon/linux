@@ -946,9 +946,9 @@ struct atcphy_cio_sleep {
  * @idle_rpm: An idle PHY runtime-suspends, see atcphy_rpm_get()
  * @rpm_held: A runtime PM reference is held while busy, see atcphy_rpm_busy();
  *            under @lock
- * @pd_hold: Second, syscore, consumer of the PHY's own power domain (T8132), so
- *           that a CIO-mode port can keep the domain on across suspend-to-idle,
- *           see atcphy_cio_can_hold()
+ * @pd_hold: Second, syscore, consumer of the PHY's own power domain, so that a
+ *           CIO-mode port can keep the domain on across suspend-to-idle and
+ *           hibernation freeze/thaw, see atcphy_cio_can_hold()
  * @pd_hold_sleep: This suspend-to-idle keeps the domain on through @pd_hold;
  *                 under @lock
  * @pd_hold_released: @pd_hold is counted as suspended for this system sleep;
@@ -8486,20 +8486,31 @@ static void atcphy_pd_hold_remove(void *data)
 	dev_pm_domain_detach(data, false);
 }
 
+static bool atcphy_needs_pd_hold(const struct apple_atcphy *atcphy)
+{
+	if (atcphy->t8132_ss && atcphy->cio_tunables)
+		return true;
+	return atcphy->hw->has_usb4 && atcphy->hw->restore_after_pd_off &&
+	       !atcphy->dp_only && !atcphy->fixed_usb3;
+}
+
 /*
  * The PHY's own domain, ATCn_USB, is held by nothing else across system sleep
- * while it runs a USB4 link: the ACIO holds the CIO and PCIe states and, through
- * them, ATCn_COMMON, and DWC3, held in reset, lets its domain go. So attach a
- * second consumer to it, as the ACIO does for its own states: a syscore device
- * the system sleep leaves alone, whose share of the domain the PHY gives up in
- * its noirq suspend unless it keeps the domain on, see atcphy_sleep_suspend_noirq().
- * Runtime suspended, it leaves runtime PM of the domain to the PHY.
+ * or hibernation freeze/thaw while it runs a USB4 link: the ACIO holds the CIO
+ * and PCIe states and, through them, ATCn_COMMON, and DWC3, held in reset, lets
+ * its domain go. Without a hold, genpd switches ATCn_USB off in the noirq phase
+ * and atcphy_resume() runs atcphy_restore_after_pd_off() under the live router,
+ * hanging subsequent MMIO to the ACIO DART. Attach a second consumer to it, as
+ * the ACIO does for its own states: a syscore device the system sleep leaves
+ * alone, whose share of the domain the PHY gives up in its noirq suspend unless
+ * it keeps the domain on, see atcphy_sleep_suspend_noirq(). Runtime suspended,
+ * it leaves runtime PM of the domain to the PHY.
  */
 static int atcphy_probe_pd_hold(struct apple_atcphy *atcphy)
 {
 	struct device *hold;
 
-	if (!atcphy->t8132_ss || !atcphy->cio_tunables)
+	if (!atcphy_needs_pd_hold(atcphy))
 		return 0;
 	hold = genpd_dev_pm_attach_by_id(atcphy->dev, 0);
 	if (IS_ERR(hold) && PTR_ERR(hold) == -EPROBE_DEFER)
@@ -9591,8 +9602,13 @@ static int atcphy_suspend(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 
-	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 || !atcphy->t8132_ss)
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 || !atcphy->t8132_ss) {
+		guard(mutex)(&atcphy->lock);
+		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+					!atcphy->cio_sleep.prepared &&
+					atcphy_cio_can_hold(atcphy);
 		return 0;
+	}
 
 	guard(mutex)(&atcphy->lock);
 	atcphy->pd_hold_sleep = false;

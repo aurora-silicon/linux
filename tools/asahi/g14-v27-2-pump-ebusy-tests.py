@@ -162,6 +162,10 @@ def build_harness(mutation=None):
         old = '        state.root.check_render()?;\n'
         assert old in rt_methods['publish_render']
         rt_methods['publish_render'] = rt_methods['publish_render'].replace(old, '', 1)
+    elif mutation == 'keep-ebusy-wait-on-urgent-front':
+        old = '        if at == 0 {\n            state.waiting_ring = None;\n        }\n'
+        assert old in rt_methods['submit']
+        rt_methods['submit'] = rt_methods['submit'].replace(old, '', 1)
     elif mutation is not None:
         raise ValueError(f'unknown mutation: {mutation}')
 
@@ -781,6 +785,9 @@ impl Packet {{
         }})
     }}
     fn render(vm: mmu::Vm, rq: Arc<render::QueueRender>) -> Arc<Self> {{
+        Self::render_with_urgency(vm, rq, 1)
+    }}
+    fn render_with_urgency(vm: mmu::Vm, rq: Arc<render::QueueRender>, urgency: u8) -> Arc<Self> {{
         Arc::new(Self {{
             vm,
             commands: vec![Command::Render {{ command: Default::default(), usc: 0x1000 }}],
@@ -793,7 +800,7 @@ impl Packet {{
             guard_quarantined: AtomicBool::new(false),
             finish_state: AtomicU8::new(0),
             result: StdMutex::new(None),
-            urgency: 1,
+            urgency,
         }})
     }}
     fn compute_then_render(vm: mmu::Vm, rq: Arc<render::QueueRender>) -> Arc<Self> {{
@@ -817,6 +824,9 @@ impl Packet {{
     }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
     fn render_timestamp_addresses(&self, _idx: usize) -> [[u64; 2]; 2] {{ [[0, 0], [0, 0]] }}
+    fn render_attachments(&self, index: usize) -> &[(); 2] {{
+        &self.render_attachments[index]
+    }}
     fn mark_published(&self) {{ self.published.store(true, Ordering::SeqCst); }}
     fn release_guard(&self) {{
         if self.guard_pinned.load(Ordering::Acquire) {{
@@ -1740,6 +1750,45 @@ fn test_doorbell_kick_error_during_ebusy_fails_runtime() {{
     assert!(rt.state.lock().as_ref().unwrap().waiting_ring.is_none());
 }}
 
+fn test_urgent_packet_preempting_ring_wait_gets_own_deadline() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let vm = mmu::Vm::new(15);
+    let rq = render::QueueRender::new();
+    let pkt_c = Packet::compute(vm.clone(), 1);
+    let pkt_r = Packet::render_with_urgency(vm.clone(), rq, 2);
+
+    {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        s.root.check_compute_err = Some(EBUSY);
+        s.root.check_render_err = Some(EBUSY);
+    }}
+    assert_eq!(rt.submit(pkt_c.clone()), Ok(()));
+    advance_ms(COMMAND_TIMEOUT_MS - 1);
+
+    // Higher-urgency render moves ahead of the waiting compute packet at 4,999 ms.
+    assert_eq!(rt.submit(pkt_r.clone()), Ok(()));
+    assert!(pkt_r.outcome().is_none());
+
+    // At 5,000 ms (only 1 ms of the render packet's own wait), render must NOT time out.
+    advance_ms(1);
+    rt.service();
+    assert!(
+        pkt_r.outcome().is_none(),
+        "urgent packet must not inherit the displaced packet's ring retry deadline"
+    );
+
+    // Render times out only after its own full COMMAND_TIMEOUT_MS window (4,999 ms more).
+    advance_ms(COMMAND_TIMEOUT_MS - 2);
+    rt.service();
+    assert!(pkt_r.outcome().is_none());
+    advance_ms(1);
+    rt.service();
+    assert_eq!(pkt_r.outcome(), Some(Err(EBUSY)));
+    assert!(pkt_c.outcome().is_none());
+}}
+
 fn main() {{
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
@@ -1754,7 +1803,8 @@ fn main() {{
     test_sleep_prepare_and_sleep_complete_during_ebusy_wait();
     test_stop_during_ebusy_wait_no_deadlock();
     test_doorbell_kick_error_during_ebusy_fails_runtime();
-    println!("g14-v27-2-pump-ebusy-tests: all 13 cases passed");
+    test_urgent_packet_preempting_ring_wait_gets_own_deadline();
+    println!("g14-v27-2-pump-ebusy-tests: all 14 cases passed");
 }}
 '''
 

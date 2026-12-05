@@ -52,7 +52,10 @@
 #define AVD_OP_OFFSETS_OFFSET(v)	FIELD_PREP(GENMASK(15, 0), v)
 
 #define AVD_OP_CODED_DATA		FIELD_PREP(GENMASK(31, 20), 0x2d8)
-#define AVD_OP_CODED_DATA_ADDR(v)	FIELD_PREP(GENMASK(12, 0), v)
+/* High 13 bits of the coded bitstream DMA address; low 32 bits follow. */
+#define AVD_OP_CODED_DATA_ADDR_BITS	13
+#define AVD_OP_CODED_DATA_ADDR(v)	FIELD_PREP(GENMASK(AVD_OP_CODED_DATA_ADDR_BITS - 1, 0), v)
+#define AVD_CODED_DATA_ADDR_BITS	(32 + AVD_OP_CODED_DATA_ADDR_BITS)
 #define AVD_OP_CODED_DATA_FLAG0(v)	FIELD_PREP(BIT(13), !!(v))
 #define AVD_OP_CODED_DATA_FLAG1(v)	FIELD_PREP(BIT(14), !!(v))
 #define AVD_OP_CODED_DATA_BIT_OFF(v)	FIELD_PREP(GENMASK(18, 15), v)
@@ -200,10 +203,32 @@ static inline void push(struct avd_ctx *ctx, u32 inst)
 	seg->instructions[seg->num++] = inst;
 }
 
+/*
+ * Shifted addressing (AVD_QUIRK_LSR): instruction-stream addresses and the
+ * instruction FIFO base register hold one u32 word of addr >> 8 (40 bits),
+ * while compressed-plane addresses hold one u32 word of (addr + offset) >> 7
+ * (39 bits). Compressed-plane addressing is the narrowest LSR encoding.
+ */
+#define AVD_LSR_ADDR_SHIFT		8
+#define AVD_LSR_ADDR_BITS		(32 + AVD_LSR_ADDR_SHIFT)
+#define AVD_LSR_COMP_ADDR_SHIFT		7
+#define AVD_LSR_COMP_ADDR_BITS		(32 + AVD_LSR_COMP_ADDR_SHIFT)
+
+static inline bool avd_addr_fits_bits(u64 addr, unsigned int bits)
+{
+	if (!bits || bits > 64)
+		return false;
+	return bits == 64 || (addr >> bits) == 0;
+}
+
 static inline void push_address(struct avd_ctx *ctx, dma_addr_t addr)
 {
 	if (ctx->dev->variant->quirks & AVD_QUIRK_LSR) {
-		push(ctx, (u32)((addr >> 8) & 0xffffffff));
+		if (!avd_addr_fits_bits(addr, AVD_LSR_ADDR_BITS)) {
+			ctx->job.overflow = true;
+			return;
+		}
+		push(ctx, (u32)((addr >> AVD_LSR_ADDR_SHIFT) & 0xffffffff));
 	} else {
 		push(ctx, (u32)(addr & 0xffffffff));
 		push(ctx, (u32)(addr >> 32));
@@ -213,12 +238,40 @@ static inline void push_comp(struct avd_ctx *ctx, dma_addr_t addr,
 			     u32 offsets[4])
 {
 	if (ctx->dev->variant->quirks & AVD_QUIRK_LSR) {
-		for (int i = 0; i < 4; i++)
-			push(ctx, (addr + offsets[i]) >> 7);
+		for (int i = 0; i < 4; i++) {
+			u64 plane = (u64)addr + offsets[i];
+
+			if (plane < (u64)addr ||
+			    !avd_addr_fits_bits(plane, AVD_LSR_COMP_ADDR_BITS)) {
+				ctx->job.overflow = true;
+				return;
+			}
+			push(ctx, (u32)((plane >> AVD_LSR_COMP_ADDR_SHIFT) &
+					0xffffffff));
+		}
 	} else {
-		for (int i = 0; i < 4; i++)
-			push_address(ctx, (addr + offsets[i]));
+		for (int i = 0; i < 4; i++) {
+			u64 plane = (u64)addr + offsets[i];
+
+			if (plane < (u64)addr) {
+				ctx->job.overflow = true;
+				return;
+			}
+			push_address(ctx, plane);
+		}
 	}
+}
+
+static inline void push_coded_data(struct avd_ctx *ctx, dma_addr_t addr,
+				   u32 flags)
+{
+	if (!avd_addr_fits_bits(addr, AVD_CODED_DATA_ADDR_BITS)) {
+		ctx->job.overflow = true;
+		return;
+	}
+	push(ctx, AVD_OP_CODED_DATA | flags |
+	     AVD_OP_CODED_DATA_ADDR((u32)(addr >> 32)));
+	push(ctx, (u32)(addr & 0xffffffff));
 }
 
 #ifdef DEBUG_INST

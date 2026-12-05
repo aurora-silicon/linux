@@ -2112,7 +2112,7 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_t8132.builds[0].text_crc, AVE_FW_TEXT_CRC_T8132_26B123);
 	KUNIT_EXPECT_EQ(test, ave_t8132.text_link_cell, 0U);
 	/*
-	 * T6050 26A428 sets the per-boot TEXT word; 26B123, 26C5035, and
+	 * T6050 26A428 and 26B123 set the per-boot TEXT word; 26C5035 and
 	 * 26B8125 have none set, share the larger TEXT segment, and speak
 	 * the 26A428 command layout (26B123 with per-frame rate control).
 	 */
@@ -2121,7 +2121,7 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[0].text_crc, AVE_FW_TEXT_CRC_T6050_26A428);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_size, 0x158000U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].data_size, 0x134000U);
-	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_boot_word, 0U);
+	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_boot_word, off);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_crc, AVE_FW_TEXT_CRC_T6050_26B123);
 	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6050_26B123));
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123),
@@ -2352,6 +2352,43 @@ static void ave_t6030_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
 }
 
+static void ave_t6022_6070_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	const struct ave_fw_abi *abi = ave_layout_6070_11_1.abi;
+	u8 actual[0x70] = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_EXPECT_TRUE(test, ave_t6022.boot_qualified);
+	KUNIT_EXPECT_TRUE(test, ave_t6022.config_shared);
+	KUNIT_EXPECT_NOT_NULL(test, ave_t6022.regs);
+	KUNIT_EXPECT_EQ(test, ave_t6022.fw_text_size, 0xf0000U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.fw_data_size, 0x134000U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.boot_device_id, 20U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.device_type, 17U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.lfs_ref_scale, 1U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.text_link_cell, 0x423cU);
+	KUNIT_EXPECT_EQ(test, ave_t6022.mbox_idle, 0x38U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.extra0_size, 0x24U);
+	KUNIT_EXPECT_TRUE(test, ave_t6022.restore_data_first);
+	KUNIT_EXPECT_EQ(test, ave_t6022.text_crc, AVE_FW_TEXT_CRC_T6022_6070);
+
+	ave->variant = &ave_t6022;
+	ave->text_crc = AVE_FW_TEXT_CRC_T6022_6070;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_ASSERT_PTR_EQ(test, ave->layout, &ave_layout_6070_11_1);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
+
+	ave->extra0_dma = 0x876540000ULL;
+	ave->config_shared.cpu = (void *)1;
+	ave->config_shared.dma = 0x876580000ULL;
+	ave->config_shared.size = SZ_64K;
+	abi->write_config(ave, actual);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(actual + 0x48), 0x876540000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(actual + 0x60), 0x876580000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(actual + 0x68), (u32)SZ_64K);
+}
+
 static void ave_m3_probe_only(struct kunit *test)
 {
 	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
@@ -2366,6 +2403,46 @@ static void ave_m3_probe_only(struct kunit *test)
 
 	ave->variant = &ave_m3;
 	ave->text_crc = 0x25bfd039;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_ASSERT_NOT_NULL(test, ave->layout);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
+}
+
+/*
+ * The M3 (T8122) with the 26.6.2 (25G83) stub: its segment sizes select a
+ * probe-only variant so the driver binds and releases the encoder's power
+ * domains without attempting to start an unqualified build; the 27.2 stub's
+ * sizes keep ave_t8122.
+ */
+static void ave_t8122_25g83_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	const struct ave_variant *n = ave_t8122.next_build;
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x134000, 0x128000),
+			    &ave_t8122);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x128000, 0x128000), n);
+	/* Near misses fall back to ave_t8122 and are refused by size. */
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x128000, 0x12c000),
+			    &ave_t8122);
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(&ave_t8122, 0x134000, 0x128000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t8122, 0x128000, 0x12c000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x134000, 0x128000));
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x128000, 0x128000));
+	KUNIT_EXPECT_NULL(test, n->next_build);
+	KUNIT_EXPECT_FALSE(test, n->boot_qualified);
+	KUNIT_EXPECT_PTR_EQ(test, n->regs, ave_t8122.regs);
+	KUNIT_EXPECT_EQ(test, n->lfs_ref_scale, 2U);
+	KUNIT_ASSERT_EQ(test, n->build_count, 1U);
+	KUNIT_EXPECT_STREQ(test, n->builds[0].name, "25G83");
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, 0U);
+	KUNIT_EXPECT_TRUE(test, ave_t8122.boot_qualified);
+
+	/* Even with a known layout attached, probe-only refuses to boot. */
+	ave->variant = n;
+	ave->text_crc = AVE_FW_TEXT_CRC_T8122_26B123;
 	ave->layout = ave_layout_for_crc(ave->text_crc);
 	KUNIT_ASSERT_NOT_NULL(test, ave->layout);
 	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
@@ -2389,11 +2466,13 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_6070_gate),	    KUNIT_CASE(ave_6070_channels),
 	KUNIT_CASE(ave_6070_variants),	    KUNIT_CASE(ave_6070_text_id),
 	KUNIT_CASE(ave_6070_smalloc),
+	KUNIT_CASE(ave_t6022_6070_build),
 	KUNIT_CASE(ave_t6030_26b123_build),
 	KUNIT_CASE(ave_m3_probe_only),
 	KUNIT_CASE(ave_26b123_layout),
 	KUNIT_CASE(ave_26b123_process_dyn_rc),
 	KUNIT_CASE(ave_t8112_26b123_build),
+	KUNIT_CASE(ave_t8122_25g83_build),
 	KUNIT_CASE(ave_t8132_25g83_build),
 	KUNIT_CASE(ave_t6041_26b123_build),
 	KUNIT_CASE(ave_hevc_bframe_extra_bits),

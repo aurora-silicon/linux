@@ -179,22 +179,6 @@
 	reg-names = "dart", "gapf";
 };
 
-&ane_dart0 {
-	status = "okay";
-};
-
-&ane_dart1 {
-	status = "okay";
-};
-
-&ane_dart2 {
-	status = "okay";
-};
-
-&ane {
-	status = "okay";
-};
-
 /*
  * Both USB-C ports are wired for DisplayPort alt mode (the ADT's dcpext0/1
  * dp-switch-ufp-port and the ATC crossbars): a partner entering it keeps four
