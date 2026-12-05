@@ -213,7 +213,8 @@ struct apple_dcp {
 	bool ext26_pm_preparing, external_stopped, external_stop_deferred;
 	struct work_struct ext26_blank_work;
 	u64 external_crtc_generation;
-	struct mutex hpd_mutex;
+	struct mutex hpd_mutex, hdmi_off_lock;
+	bool hdmi_off_ready, hdmi_crtc_off;
 	struct { struct mutex lock; struct iomfb_scanout_h17p *next_scanout; int dropped; bool stopped; } iomfb;
 	struct dcp_present_state_h17p present_state_h17p;
 	struct apple_connector *connector;
@@ -236,7 +237,9 @@ static bool dcp_desktop_swap_watched(struct apple_dcp *d) { (void)d; return fals
 
 /* What the watchdog's recovery does, and what the queue sees. */
 static unsigned int vblanks, hotplugs, invalidates, failed, advanced, unarmed, poweroffs, hpd_lows;
+static unsigned int indicator_aborts;
 static struct apple_connector *hotplugged;
+static void dcp_indicator_swap_abort(struct apple_dcp *d) { (void)d; indicator_aborts++; }
 static void dcp_drm_crtc_vblank(struct apple_crtc *c) { (void)c; vblanks++; }
 static void dcp_queue_hotplug(struct apple_connector *c) { hotplugs++; hotplugged = c; }
 static void dcp_mode_invalidate(void *m) { (void)m; invalidates++; }
@@ -309,7 +312,7 @@ static struct apple_dcp *pipe(int connector_type)
 	the_dcp = &d;
 	jiffies = 1000;
 	vblanks = hotplugs = invalidates = failed = advanced = unarmed = poweroffs = hpd_lows = 0;
-	infos = warns = 0;
+	infos = warns = indicator_aborts = 0;
 	hotplugged = NULL;
 	panel = connector_type == DRM_MODE_CONNECTOR_eDP;
 	return &d;
@@ -413,11 +416,11 @@ static void lost_display(void)
 	expire();
 	assert(failed == 1 && advanced == 1 && vblanks == 1);
 	assert(!hotplugs && !invalidates && d->mode_state.valid);
-	assert(!d->present_state_h17p.pending);
+	assert(!d->present_state_h17p.pending && !indicator_aborts);
 	/* The replacement's own presents are watched and retrained as before. */
 	accept();
 	expire();
-	assert(invalidates == 1 && hotplugs == 1 && hotplugged == &replacement);
+	assert(invalidates == 1 && hotplugs == 1 && hotplugged == &replacement && indicator_aborts);
 	puts("ok lost display: its present retired without a retrain, the replacement's as before");
 
 	/* The power-off alone, after the unplug, keeps the watchdog too. */
@@ -515,10 +518,15 @@ static void live_outputs(void)
 	for (unsigned int i = 0; i < 3; i++) {
 		d = pipe(types[i]);
 		hdmi_present = true;
+		if (types[i] == DRM_MODE_CONNECTOR_HDMIA) {
+			d->hdmi_off_ready = true;
+			d->hdmi_hpd = &hdmi_present;
+		}
 		accept();
 		d->swap_watchdog_wq.pending = true;
 		dcp_poweroff(&pdev);
 		assert(!d->swap_watchdog_wq.pending && !infos);
+		assert(d->hdmi_crtc_off == (types[i] == DRM_MODE_CONNECTOR_HDMIA));
 	}
 	/* A live Type-C display's present that does not complete is retrained, as before. */
 	d = pipe(DRM_MODE_CONNECTOR_USB);

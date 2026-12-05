@@ -67,6 +67,8 @@ ASAHI_TESTS = {
                                    'drop-rom-nonposted'), out()),
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
+    'g18-stage9-worker-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ['no-wait', 'signal-before-drop'], out()),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
@@ -212,6 +214,11 @@ ASAHI_TESTS = {
                                    'no-peer-release', 'no-forget-peer-release',
                                    'no-forget-owner-release'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
+    'apple-dart-pciec-iova32-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-offset', 'drop-doorbell-clamp',
+                                   'allow-empty-clamped', 'ignore-bad-offset',
+                                   'drop-legacy-t8112',
+                                   'always-32bit-absent'), out()),
     'apple-dart-range-tests.py': [([], PASS)],
     'asahi-residency-accounting-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-before-floor', 'drop-overhead-subtract',
@@ -244,6 +251,10 @@ ASAHI_TESTS = {
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    # The old revision hardcodes unexplained 38/42/64-bit DMA masks and lacks
+    # instruction-stream addressability overflow checks.
+    'avd-dma-mask-tests.py': [([], PASS),
+                              (['--ref', '8f4ed4792bdafb29cf38ad88df9b7d5f414587af'], KILL)],
     # The old revision has a fixed 12 MiB FIFO that 7680x4320 AV1 overruns.
     'avd-fifo-size-tests.py': [([], PASS),
                                (['--ref', 'a2cc412a8c69b0ace1ef9c56609f987bba95960b'], KILL)],
@@ -698,6 +709,8 @@ ASAHI_TESTS = {
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-populate', 'no-unregister', 'late-unregister', 'every-bind-looks',
                        'unlocked-look-check', 'refuse', 'mem-pct-refuses'], []),
+    'asahi-drop-mappings-cleanup-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
                        'not-reported'], []),

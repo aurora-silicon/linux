@@ -1223,16 +1223,10 @@ static void set_tiles(struct avd_ctx *ctx, struct avd_av1_run *run)
 			tile_id = row * run->tile_cols + col;
 			tile_group = &run->tile_group[tile_id];
 
-			push(AVD_OP_CODED_DATA |
-				     AVD_OP_CODED_DATA_ADDR(
-					     (run->base.coded_in +
-					      tile_group->tile_offset) >>
-					     32),
-			     "tile_start");
-			push((u32)((run->base.coded_in +
-				    tile_group->tile_offset) &
-				   0xffffffff),
-			     "tile_addr");
+			push_coded_data(ctx,
+					run->base.coded_in +
+					tile_group->tile_offset,
+					0);
 			push(tile_group->tile_size, "tile_size");
 
 			sb_row =

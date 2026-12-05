@@ -408,6 +408,9 @@ struct apple_pcie {
     struct list_head hib_l1ss_pending;
     struct list_head hib_l1ss_rpm;
     struct mutex hib_l1ss_lock;
+    struct mutex l1ss_hold_lock;
+    unsigned int l1ss_hold_count;
+    bool hib_l1ss_held;
     struct work_struct hib_l1ss_work;
     atomic_t hib_l1ss_pending_cnt;
     bool hib_l1ss_closing;
@@ -856,6 +859,7 @@ static inline void dev_warn(struct device *dev, const char *fmt, ...)
     (void)fmt;
     warn_calls++;
 }
+#define WARN_ON_ONCE(cond) ({ bool __c = !!(cond); if (__c) warn_calls++; __c; })
 /* PRODUCTION */
 static const struct hw_info *match_compat(const char *compat)
 {
@@ -886,6 +890,9 @@ static void reset_host(struct device *dev, struct apple_pcie *pcie,
     list_init(&pcie->hib_l1ss_pending);
     list_init(&pcie->hib_l1ss_rpm);
     mutex_init(&pcie->hib_l1ss_lock);
+    mutex_init(&pcie->l1ss_hold_lock);
+    pcie->l1ss_hold_count = 0;
+    pcie->hib_l1ss_held = false;
     INIT_WORK(&pcie->hib_l1ss_work, apple_pcie_hib_l1ss_work_fn);
     atomic_set(&pcie->hib_l1ss_pending_cnt, 0);
     pcie->hib_l1ss_closing = false;
@@ -3135,6 +3142,8 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
                                  'apple_pcie_hib_recheck_l1ss_cb',
                                  'apple_pcie_hib_recheck_l1ss',
                                  'apple_pcie_s2r_reinit',
+                                 'apple_pcie_l1ss_hold',
+                                 'apple_pcie_l1ss_release',
                                  'apple_pcie_prepare',
                                  'apple_pcie_suspend',
                                  'apple_pcie_complete'))))
@@ -3505,31 +3514,30 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
             '\tif (link->aspm_enabled == state)\n'
             '\t\treturn 0;'),
         'drop-hib-rpm-get': (
-            '\t\t\t\tpci_walk_bus(bridge->bus,\n'
-            '\t\t\t\t\t     apple_pcie_hib_rpm_pin_cb, &walk);',
-            '\t\t\t\t(void)rpm;'),
+            '\t\tpci_walk_bus(bridge->bus, apple_pcie_hib_rpm_pin_cb, &walk);',
+            '\t\t(void)rpm;'),
         'drop-hib-rpm-barrier': (
-            '\t\t\t\t\tif (!rpm->drained) {\n'
-            '\t\t\t\t\t\tpm_runtime_barrier(&rpm->pdev->dev);\n'
-            '\t\t\t\t\t\trpm->drained = true;\n'
-            '\t\t\t\t\t}',
-            '\t\t\t\t\trpm->drained = true;'),
-        'drop-hib-rpm-recheck-loop': (
-            '\t\t\t\tif (!walk.added)\n'
-            '\t\t\t\t\tbreak;',
-            '\t\t\t\tif (tries > 0 || !walk.added)\n'
-            '\t\t\t\t\tbreak;'),
-        'exhaust-returns-eagain': (
-            '\t\t\tif (walk.added) {\n'
-            '\t\t\t\tapple_pcie_hib_rpm_release(pcie);\n'
-            '\t\t\t\tapple_radio_complete(dev);\n'
-            '\t\t\t\treturn -EBUSY;\n'
+            '\t\t\tif (!rpm->drained) {\n'
+            '\t\t\t\tpm_runtime_barrier(&rpm->pdev->dev);\n'
+            '\t\t\t\trpm->drained = true;\n'
             '\t\t\t}',
-            '\t\t\tif (walk.added) {\n'
-            '\t\t\t\tapple_pcie_hib_rpm_release(pcie);\n'
-            '\t\t\t\tapple_radio_complete(dev);\n'
-            '\t\t\t\treturn -EAGAIN;\n'
-            '\t\t\t}'),
+            '\t\t\trpm->drained = true;'),
+        'drop-hib-rpm-recheck-loop': (
+            '\t\tif (!walk.added)\n'
+            '\t\t\tbreak;',
+            '\t\tif (tries > 0 || !walk.added)\n'
+            '\t\t\tbreak;'),
+        'exhaust-returns-eagain': (
+            '\tif (walk.added) {\n'
+            '\t\tapple_pcie_hib_rpm_release(pcie);\n'
+            '\t\tret = -EBUSY;\n'
+            '\t\tgoto out_unlock;\n'
+            '\t}',
+            '\tif (walk.added) {\n'
+            '\t\tapple_pcie_hib_rpm_release(pcie);\n'
+            '\t\tret = -EAGAIN;\n'
+            '\t\tgoto out_unlock;\n'
+            '\t}'),
         'drop-recheck-keep-snapshot-on-err': (
             '\tif (rhw.had_l1ss) {\n'
             '\t\tif (!saved) {',
