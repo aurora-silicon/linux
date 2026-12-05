@@ -13,7 +13,28 @@ struct apple_mcc_test {
 	u32 dcs_ctl_val[MCC_MAX_DCS_CH];
 	unsigned int dcs_ctl_reads[MCC_MAX_DCS_CH];
 	unsigned int dcs_ctl_writes[MCC_MAX_DCS_CH];
+	unsigned int t8132_disable_calls;
+	unsigned int t8132_enable_calls;
+	int t8132_disable_ret;
 };
+
+static int apple_mcc_test_disable_t8132(struct apple_mcc *mcc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->t8132_disable_calls++;
+	return ctx->t8132_disable_ret;
+}
+
+static int apple_mcc_test_enable_t8132(struct apple_mcc *mcc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_mcc_test *ctx = test->priv;
+
+	ctx->t8132_enable_calls++;
+	return 0;
+}
 
 static u32 apple_mcc_test_dcs_ctl_read(struct apple_mcc *mcc, unsigned int ch)
 {
@@ -245,12 +266,87 @@ static void apple_mcc_test_t8132_dcs_pg(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[3], 0x07070100U);
 }
 
+static void apple_mcc_test_t8132_s2idle_slc(struct kunit *test)
+{
+#ifdef CONFIG_SUSPEND
+	struct apple_mcc_test *ctx;
+	struct apple_mcc *mcc;
+	suspend_state_t saved_target = pm_suspend_target_state;
+	unsigned int ch;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mcc = &ctx->mcc;
+	mcc->dev = kunit_device_register(test, "apple-mcc-s2idle-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, mcc->dev);
+	dev_set_drvdata(mcc->dev, mcc);
+	mcc->retained = true;
+	mcc->enabled = true;
+	mcc->nr_planes = 2;
+	mcc->nr_dcs_ctl = 4;
+	for (ch = 0; ch < 4; ch++)
+		ctx->dcs_ctl_val[ch] = 0x07070100U;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_readl,
+				   apple_mcc_test_dcs_ctl_read);
+	kunit_activate_static_stub(test, apple_mcc_dcs_ctl_writel,
+				   apple_mcc_test_dcs_ctl_write);
+	kunit_activate_static_stub(test, apple_mcc_disable_t8132,
+				   apple_mcc_test_disable_t8132);
+	kunit_activate_static_stub(test, apple_mcc_enable_t8132,
+				   apple_mcc_test_enable_t8132);
+
+	apple_mcc_dcs_pg_enable(mcc, true);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
+
+	/* s2idle powers off SLC while keeping DCS dynamic power gating active. */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_disable_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, mcc->enabled);
+	KUNIT_EXPECT_TRUE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_TRUE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
+	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_sleep_restored);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+
+	/* Channel 2 drops BIT(12) across s2idle; resume re-enables SLC and re-syncs DCS. */
+	ctx->dcs_ctl_val[2] = 0x07070100U;
+	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07071100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[0], 1U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_writes[2], 2U);
+
+	/* Later teardown still restores original boot DCS_CTL words. */
+	apple_mcc_dcs_pg_restore(mcc);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070100U);
+	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[2], 0x07070100U);
+
+	/* Write-back timeout refuses s2idle without clearing enabled. */
+	ctx->t8132_disable_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, apple_mcc_suspend_noirq(mcc->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
+	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
+
+	pm_suspend_target_state = saved_target;
+#endif
+}
+
 static struct kunit_case apple_mcc_test_cases[] = {
 	KUNIT_CASE(apple_mcc_test_partial_enable),
 	KUNIT_CASE(apple_mcc_test_quiesce),
 	KUNIT_CASE(apple_mcc_test_not_ready),
 	KUNIT_CASE(apple_mcc_test_t8103_dcs_lp),
 	KUNIT_CASE(apple_mcc_test_t8132_dcs_pg),
+	KUNIT_CASE(apple_mcc_test_t8132_s2idle_slc),
 	{}
 };
 

@@ -364,7 +364,10 @@ MPRE = r"""
 typedef uint64_t resource_size_t;
 static u32 readl(void *p) { return 0; }
 static bool alloc_on;
-static bool pm_suspend_via_firmware(void) { return true; }
+enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE, PM_SUSPEND_MEM };
+static int pm_suspend_target_state = PM_SUSPEND_MEM;
+static bool suspend_via_fw = true;
+static bool pm_suspend_via_firmware(void) { return suspend_via_fw; }
 """ + MSTRUCT + r"""
 static void *drvdata;
 static void *dev_get_drvdata(struct device *d) { return drvdata; }
@@ -431,6 +434,15 @@ int main(void)
 	detach(&pdcp);
 	assert(m.sleep_disabled && !list_empty(&m.boot_dma.link));
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	assert(!locked);
+
+	/* Retained (T8132) controller disables and re-enables SLC across s2idle. */
+	probe();
+	m.retained = true;
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.sleep_disabled && m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.s2idle_disabled);
 	assert(!locked);
 	return 0;
 }

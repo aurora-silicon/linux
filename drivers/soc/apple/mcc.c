@@ -108,8 +108,9 @@ struct apple_mcc {
 	 */
 	bool ways_off;
 	u32 ways;
-	/* Turned off for a deep sleep, to be turned back on after it. */
+	/* Turned off for a sleep, to be turned back on after it. */
 	bool sleep_disabled;
+	bool s2idle_disabled;
 	struct apple_mcc_boot_dma_consumer boot_dma;
 };
 
@@ -191,6 +192,9 @@ static int apple_mcc_disable_t8132(struct apple_mcc *mcc)
 	ktime_t start;
 	unsigned int p;
 
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_disable_t8132, mcc);
+#endif
 	start = ktime_get();
 	first = readl(mcc->planes[0] + 0x1c04);
 	writel(0, mcc->planes[0] + 0x1c1c00);
@@ -222,6 +226,9 @@ static int apple_mcc_enable_t8132(struct apple_mcc *mcc)
 	unsigned int p;
 	int ret;
 
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_enable_t8132, mcc);
+#endif
 	if (mcc->nr_planes != 2)
 		return -EINVAL;
 	for (p = 0; p < 4; p++) {
@@ -699,22 +706,28 @@ static void apple_mcc_shutdown(struct platform_device *pdev)
 
 /*
  * A deep sleep takes the cache's power with the rest of the SoC: stop allocating and write it
- * back first, as at shutdown, and allocate again after. Suspend-to-idle keeps it.
+ * back first, as at shutdown, and allocate again after. T8132 also flushes and powers off its
+ * SLC planes across suspend-to-idle while keeping DCS dynamic power gating active.
  */
 static int apple_mcc_suspend_locked(struct device *dev)
 {
 	struct apple_mcc *mcc = dev_get_drvdata(dev);
+	bool via_fw = pm_suspend_via_firmware();
+	bool s2idle_slc;
 	int ret;
 
 	if (mcc->dcs_lp)
 		return 0;
-	if (!pm_suspend_via_firmware())
+	s2idle_slc = !via_fw && mcc->retained && mcc->enabled &&
+		     pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	if (!via_fw && !s2idle_slc)
 		return 0;
 	/* T8132's cache is written back even if probe left it alone: nothing else does. */
 	if (mcc->retained) {
-		bool dcs_was_active = mcc->dcs_pg_active;
+		bool dcs_was_active = via_fw && mcc->dcs_pg_active;
 
-		apple_mcc_dcs_pg_restore(mcc);
+		if (dcs_was_active)
+			apple_mcc_dcs_pg_restore(mcc);
 		ret = apple_mcc_disable_t8132(mcc);
 		if (ret) {
 			if (dcs_was_active)
@@ -723,6 +736,7 @@ static int apple_mcc_suspend_locked(struct device *dev)
 		}
 		mcc->dcs_pg_sleep_restored = dcs_was_active;
 		mcc->sleep_disabled = mcc->enabled;
+		mcc->s2idle_disabled = s2idle_slc;
 		mcc->enabled = false;
 		return 0;
 	}
@@ -745,8 +759,10 @@ static int apple_mcc_suspend_locked(struct device *dev)
 static int apple_mcc_resume_locked(struct device *dev)
 {
 	struct apple_mcc *mcc = dev_get_drvdata(dev);
+	bool was_s2idle = mcc->s2idle_disabled;
 	int ret;
 
+	mcc->s2idle_disabled = false;
 	if (mcc->dcs_lp) {
 		if (pm_suspend_via_firmware())
 			apple_mcc_t8103_enable_lp(mcc, false);
@@ -765,7 +781,7 @@ static int apple_mcc_resume_locked(struct device *dev)
 	if (ret)
 		dev_warn(dev, "system level cache allocation stays off after the sleep: %d\n", ret);
 restore_dcs:
-	if (mcc->dcs_pg_sleep_restored) {
+	if (mcc->dcs_pg_sleep_restored || (was_s2idle && mcc->dcs_pg_active)) {
 		mcc->dcs_pg_sleep_restored = false;
 		apple_mcc_dcs_pg_enable(mcc, false);
 	}
