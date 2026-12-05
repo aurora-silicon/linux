@@ -452,9 +452,11 @@ impl Backend {
             return None;
         }
         // Full effort is applied by the device-mutex path when it is not already.
-        let mut direct = Some(port.begin_direct_submission()?);
+        let started = port.begin_direct_submission()?;
+        let started_ns = started.started_ns();
+        let mut direct = Some(started);
         self.shared.note_submitter();
-        self.shared.note_gpu_activity();
+        self.shared.note_gpu_activity_at(started_ns);
         match packet.completion.work_state().ok()?.acquire(crate::g17::job::Engine::Render) {
             Ok(_) => {}
             Err(error) if error == EBUSY => return None,

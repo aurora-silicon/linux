@@ -264,6 +264,8 @@ pub(super) struct Registry {
     render: render::RenderState,
     identities: queue::Identities,
     compute: KVec<Option<ComputeEntry>>,
+    /// Bit `slot` is set while `compute[slot]` is `Some(_)`.
+    compute_occupied_mask: u128,
     pub(super) compute_building: bool,
     compute_scheduler_building: bool,
     replay_outer_wait: Option<u64>,
@@ -322,6 +324,7 @@ impl Registry {
                 }
                 compute
             },
+            compute_occupied_mask: 0,
             compute_building: false,
             compute_scheduler_building: false,
             replay_outer_wait: None,
@@ -1148,6 +1151,7 @@ impl Registry {
             reservation,
             queue: ComputeSlot::new()?,
         });
+        self.compute_occupied_mask |= 1u128 << slot;
         Ok(reservation)
     }
 
@@ -1200,6 +1204,7 @@ impl Registry {
         self.reserved(reservation)?;
         self.qids.cancel_unpublished(reservation.id)?;
         self.compute[reservation.slot] = None;
+        self.compute_occupied_mask &= !(1u128 << reservation.slot);
         self.note_build_room();
         Ok(())
     }
@@ -1303,6 +1308,7 @@ impl Registry {
                 if unpublished {
                     self.qids.cancel_unpublished(entry.reservation.id)?;
                     self.compute[slot] = None;
+                    self.compute_occupied_mask &= !(1u128 << slot);
                     self.note_build_room();
                 }
             }
@@ -2658,8 +2664,8 @@ impl compute::Host for ComputeHost<'_> {
     fn note_submission(&mut self) -> Result {
         let now = super::now_ns();
         self.shared.note_submitter();
-        self.port.note_gpu_activity();
-        self.shared.note_gpu_activity();
+        self.port.note_gpu_activity_at(now);
+        self.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, super::fence::waiters());
         self.effort.note_compute_waiters(now, super::fence::compute_waiters());
@@ -3085,6 +3091,10 @@ impl super::Firmware {
         masks: Option<[u64; 2]>,
         deferred: &mut DeferredBatch,
     ) -> Result<ComputeScan> {
+        let mut occupied = self.queues.compute_occupied_mask;
+        if occupied == 0 {
+            return Ok(ComputeScan::default());
+        }
         let state = super::recovery::Memory::recovery_state(&self.init)?;
         let generation = self.recovery.generation();
         let registry = &mut self.queues;
@@ -3099,11 +3109,16 @@ impl super::Firmware {
         // Every queue's pending identities are staged, not only the ones this batch
         // retires: the scan passes each new record once, and a queue retired by a later
         // batch finds its observation already latched.
-        for (index, entry) in registry.compute.iter().enumerate() {
-            let Some(queue) = entry.as_ref().and_then(|entry| entry.queue.as_deref()) else {
+        while occupied != 0 {
+            let index = occupied.trailing_zeros() as usize;
+            let bit = 1u128 << index;
+            occupied &= !bit;
+            let Some(queue) = registry.compute[index]
+                .as_ref()
+                .and_then(|entry| entry.queue.as_deref())
+            else {
                 continue;
             };
-            let bit = 1u128.checked_shl(index as u32).unwrap_or(0);
             let slot_requested = queue.request_observations(&mut registry.observations)?;
             requested |= slot_requested;
             if slot_requested || queue.needs_scan_retire(masks) {
@@ -3539,7 +3554,7 @@ impl Backend {
         // Full effort is applied by the device-mutex path when it is not already.
         let direct = port.begin_direct_submission()?;
         self.shared.note_submitter();
-        self.shared.note_gpu_activity();
+        self.shared.note_gpu_activity_at(direct.started_ns());
         match packet.completion.work_state().ok()?.acquire(crate::g17::job::Engine::Compute) {
             Ok(_) => {}
             Err(error) if error == EBUSY => return None,
