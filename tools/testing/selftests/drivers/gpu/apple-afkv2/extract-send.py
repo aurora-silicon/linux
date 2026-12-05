@@ -552,6 +552,21 @@ int main(void)
  assert(frees==before_abort_frees && s.cmd_map[0]==1 && s.cmds[0].free_on_ack && !s.cmds[0].completion && !s.cmds[0].aborted);
  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&answer,sizeof(answer));
  assert(!s.cmd_map[0] && frees==before_abort_frees+2);
+ /* On ext26, an aborted command keeps its DMA buffers pinned (free_on_ack=false), but a matching
+  * reply still releases the command slot so 16+ aborts never exhaust cmd_map with -ENOSPC. */
+ dcp.ext26=true;
+ before_abort_frees=frees;
+ for(int i=0;i<MAX_PENDING_CMDS+1;i++) {
+  abort_in_flight=true;
+  assert(SEND(low)==-ENODEV);
+  assert(!dcp.crashed && frees==before_abort_frees && s.cmd_map[0]==1 && !s.cmds[0].free_on_ack && !s.cmds[0].completion);
+  void *kept_tx=s.cmds[0].txbuf,*kept_rx=s.cmds[0].rxbuf;
+  afk_recv_handle_reply(&ep,4,s.cmds[0].tag,&answer,sizeof(answer));
+  assert(!s.cmd_map[0] && frees==before_abort_frees);
+  /* Release mock backing allocations after verifying dma_free_coherent was not called. */
+  free(kept_tx);free(kept_rx);
+ }
+ dcp.ext26=false;
  puts("PASS: the repeat of an unread call rings again and takes no second slot");
  puts("PASS: extracted production sender, transport boundary lock assertions, overflow injection, failed doorbell after publication, and ext26 budget");
 }

@@ -2321,6 +2321,14 @@ static void afk_recv_handle_reply(struct apple_dcp_afkep *ep, u32 channel,
 	} else {
 		rxbuf = txbuf = NULL;
 		rxlen = txlen = 0;
+		/*
+		 * Abandoned ext26 commands keep their DMA buffers pinned
+		 * (free_on_ack == false, completion == NULL), but a matching
+		 * reply still frees the command slot so the service does not
+		 * leak all MAX_PENDING_CMDS slots and hit -ENOSPC.
+		 */
+		if (!service->cmds[idx].completion)
+			bitmap_release_region(service->cmd_map, idx, 0);
 	}
 	if (service->cmds[idx].completion)
 		complete(service->cmds[idx].completion);
