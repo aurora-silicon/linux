@@ -46,6 +46,8 @@ struct asahi_g17_scope {
 	/* Identifies the exact anchor point this scope replaced. */
 	u64 anchor_context;
 	u64 anchor_point;
+	bool covers_chain;
+	bool chain_cumulative;
 };
 
 static const struct dma_fence_ops scope_ops;
@@ -315,9 +317,11 @@ static const struct dma_fence_ops scope_ops = {
 	.set_deadline = scope_set_deadline,
 };
 
-void asahi_g17_scope_bind(struct dma_fence *fence, struct dma_fence *root)
+void asahi_g17_scope_bind(struct dma_fence *fence, struct dma_fence *root,
+			  struct dma_fence *expected_prev)
 {
 	struct asahi_g17_scope *scope = to_scope(fence);
+	struct dma_fence_chain *chain;
 	/* A concurrent raw syncobj reset is invalid for the private queue anchor,
 	 * but must not turn a hostile userspace race into a kernel dereference.
 	 */
@@ -326,6 +330,34 @@ void asahi_g17_scope_bind(struct dma_fence *fence, struct dma_fence *root)
 	/* Written once before the submit returns; an unmatched snapshot takes fallback. */
 	WRITE_ONCE(scope->anchor_point, root->seqno);
 	WRITE_ONCE(scope->anchor_context, root->context);
+	/* Only mark chain-cumulative if this scope covers its chain prefix and
+	 * no concurrent edit raced in between sampling @expected_prev and
+	 * installing @fence into a monotonic @chain node.
+	 */
+	if (!scope->covers_chain)
+		return;
+	chain = to_dma_fence_chain(root);
+	if (!chain || chain->fence != fence || root->seqno != fence->seqno)
+		return;
+	if (rcu_access_pointer(chain->prev) != expected_prev)
+		return;
+	smp_store_release(&scope->chain_cumulative, true);
+}
+
+struct dma_fence *asahi_g17_scope_for_chain(struct dma_fence *fence)
+{
+	struct dma_fence_chain *chain = to_dma_fence_chain(fence);
+	struct asahi_g17_scope *scope;
+
+	if (!chain || !asahi_g17_is_scope(chain->fence))
+		return NULL;
+	scope = to_scope(chain->fence);
+	if (!smp_load_acquire(&scope->chain_cumulative))
+		return NULL;
+	if (READ_ONCE(scope->anchor_context) != fence->context ||
+	    READ_ONCE(scope->anchor_point) != fence->seqno)
+		return NULL;
+	return chain->fence;
 }
 
 struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
@@ -335,6 +367,7 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 	struct dma_fence *contained = previous ? dma_fence_chain_contained(previous) : NULL;
 	struct dma_fence *parent = NULL;
 	struct asahi_g17_scope *scope, *prior = NULL;
+	bool covers_chain = false;
 	u64 context;
 	unsigned int i;
 
@@ -347,6 +380,7 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 	}
 	if (prior) {
 		context = contained->context;
+		covers_chain = smp_load_acquire(&prior->chain_cumulative);
 		/* A prior scope that already succeeded has no pending work or
 		 * error to propagate; skip retaining it or arming a callback.
 		 */
@@ -356,7 +390,15 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 		/* Empty submissions or external edits may insert a foreign timeline point.
 		 * Flatten that boundary once; the ordinary path retains just the prior scope.
 		 */
-		if (previous) {
+		if (!previous) {
+			covers_chain = true;
+		} else if (!dma_fence_is_container(previous) &&
+			   asahi_g17_fence_status(previous) > 0) {
+			/* Initial signaled stub (e.g. DRM_SYNCOBJ_CREATE_SIGNALED) has
+			 * no pending work or error to retain or unwrap.
+			 */
+			covers_chain = true;
+		} else {
 			parent = dma_fence_unwrap_merge(previous);
 			if (!parent)
 				return NULL;
@@ -375,6 +417,7 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 	dma_fence_init64(&scope->base, &scope_ops, NULL, context, point);
 	init_irq_work(&scope->work, scope_work);
 	scope->compute_only = compute_only;
+	scope->covers_chain = covers_chain;
 	scope->children[0] = parent;
 	scope->children[1] = dma_fence_get(submitted);
 	/* The constructor guard prevents completion while callbacks are being installed. */
