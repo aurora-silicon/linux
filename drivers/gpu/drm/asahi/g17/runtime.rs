@@ -767,6 +767,28 @@ impl Registry {
             self.give_back_foreign(qid)?;
             return Err(ENOSPC);
         }
+        // Without a foreign released channel or fresh QID, vacate an undersized
+        // same-VM released channel so it can be re-armed for `required`.
+        let undersized = self
+            .compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .filter(|queue| queue.reusable() && !queue.pool_vacant() && !queue.pool_fits(required))
+            .filter(|queue| !queue.context().is_some_and(|bound| teardown.releasing(bound)))
+            .map(|queue| (queue.released_at(), queue.qid()))
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, qid)| qid);
+        if let Some(qid) = undersized {
+            self.compute
+                .iter_mut()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref_mut())
+                .find(|queue| queue.qid() == qid)
+                .ok_or(EIO)?
+                .require_fresh_backing();
+            return Err(ENOSPC);
+        }
         // Preserve a multi-channel owner's primary channel while any sibling stays bound:
         // steal idle siblings first, and drop each cell guard before scanning for siblings.
         let mut best: Option<((bool, bool, u64), u8)> = None;
@@ -812,8 +834,9 @@ impl Registry {
             if !queue.share_idle()? {
                 return Err(ENOSPC);
             }
-            if !queue.pool_serves(vm) {
-                // Its backing holds another VM's scratch: vacate it, then re-arm fresh.
+            if !queue.pool_serves(vm) || !queue.pool_fits(required) {
+                // Its backing holds another VM's scratch or is too small for this
+                // submission: vacate it, then re-arm fresh.
                 queue.require_fresh_backing();
                 return Err(ENOSPC);
             }
@@ -2013,9 +2036,11 @@ impl Backend {
                 self.admission_open()?;
                 let rebound = match firmware.queues.rebind_compute(self.owner, &self.context, required, admission) {
                     Err(error) if error == ENOSPC => {
+                        // Channel-occupancy or forced-giveback wait, not a backing allocation
+                        // failure: publish any marked releases without evicting warm idle pools.
                         drop(state);
                         drop(lease);
-                        self.wait_channels(observed, admission, true, min_span)?;
+                        self.wait_channels(observed, admission, false, min_span)?;
                         continue;
                     }
                     result => result?,
@@ -4830,9 +4855,21 @@ impl Backend {
             if pools {
                 firmware.queues.reclaim_idle_render_pools(&firmware.init, &mut deferred)?;
             }
-            if reclaim_backing && !firmware.render_control_backpressured() {
-                let (published, _) = firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?;
-                if published != 0 { firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?; }
+            if !firmware.render_control_backpressured() {
+                let (published, _) = if reclaim_backing {
+                    firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?
+                } else {
+                    firmware.queues.vacate_idle_pools(
+                        &firmware.init,
+                        usize::MAX,
+                        now_ns(),
+                        u64::MAX,
+                    )?
+                };
+                if published != 0 {
+                    fence(Ordering::SeqCst);
+                    firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?;
+                }
             }
             Ok(())
         })();
