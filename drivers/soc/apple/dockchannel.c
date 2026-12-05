@@ -4,7 +4,6 @@
  * Copyright The Asahi Linux Contributors
  */
 
-#include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -57,6 +56,7 @@ struct dockchannel {
 	bool tx_irq_enabled;
 	bool rx_irq_enabled;
 	unsigned int rx_disarm_waiters;
+	unsigned int rx_rearm_waiters;
 	struct task_struct *rx_thread;
 
 	void __iomem *config_base;
@@ -327,10 +327,13 @@ int dockchannel_await(struct dockchannel *dockchannel,
 	}
 
 	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
-	if (dockchannel->rx_disarm_waiters) {
+	if (dockchannel->rx_disarm_waiters ||
+	    (in_rx_thread && dockchannel->rx_rearm_waiters)) {
 		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 		return 0;
 	}
+	if (!in_rx_thread)
+		dockchannel->rx_rearm_waiters++;
 	was_enabled = dockchannel->rx_irq_enabled;
 	if (was_enabled) {
 		dockchannel->rx_irq_enabled = false;
@@ -343,15 +346,23 @@ int dockchannel_await(struct dockchannel *dockchannel,
 	else if (was_enabled)
 		synchronize_hardirq(dockchannel->rx_irq);
 
+	/*
+	 * Write CONFIG_RX_THRESH outside raw irq_lock while rx_irq is disabled
+	 * (KUnit static stubs take a regular spinlock inside dockchannel_writel).
+	 */
+	dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
+
 	raw_spin_lock_irqsave(&dockchannel->irq_lock, flags);
-	if (dockchannel->rx_disarm_waiters) {
+	if (!in_rx_thread)
+		dockchannel->rx_rearm_waiters--;
+	if (dockchannel->rx_disarm_waiters ||
+	    (in_rx_thread && dockchannel->rx_rearm_waiters)) {
 		raw_spin_unlock_irqrestore(&dockchannel->irq_lock, flags);
 		return 0;
 	}
 	dockchannel->data_available = callback;
 	dockchannel->cookie = cookie;
 	WRITE_ONCE(dockchannel->awaiting, true);
-	dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
 	if (!dockchannel->rx_irq_enabled) {
 		dockchannel->rx_irq_enabled = true;
 		enable_irq(dockchannel->rx_irq);
