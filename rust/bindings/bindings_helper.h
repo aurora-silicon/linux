@@ -31,6 +31,7 @@
 #include <linux/acpi.h>
 #include <linux/gpu_buddy.h>
 #include <drm/drm_auth.h>
+#include <drm/drm_debugfs.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -69,7 +70,12 @@
 #include <linux/fwctl.h>
 #include <linux/fs.h>
 #include <linux/i2c.h>
+#include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
+#include <linux/iio/kfifo_buf.h>
+#include <linux/iio/trigger.h>
+#include <linux/iio/trigger_consumer.h>
+#include <linux/iio/triggered_buffer.h>
 #include <linux/iio/types.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
@@ -107,6 +113,8 @@
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/pmp.h>
+#include <linux/soc/apple/pmp-report.h>
+#include <linux/suspend.h>
 #include <linux/sys_soc.h>
 #include <linux/task_work.h>
 #include <linux/tracepoint.h>
@@ -154,8 +162,11 @@ const blk_features_t RUST_CONST_HELPER_BLK_FEAT_ROTATIONAL = BLK_FEAT_ROTATIONAL
 const fop_flags_t RUST_CONST_HELPER_FOP_UNSIGNED_OFFSET = FOP_UNSIGNED_OFFSET;
 const u32 RUST_CONST_HELPER_APPLE_RTKIT_COPROC_PLACES_BUFFERS = APPLE_RTKIT_COPROC_PLACES_BUFFERS;
 const u32 RUST_CONST_HELPER_APPLE_RTKIT_NEEDS_COREANALYTICS = APPLE_RTKIT_NEEDS_COREANALYTICS;
+const u32 RUST_CONST_HELPER_APPLE_RTKIT_FIRMWARE_OWNED_CRASHLOG = APPLE_RTKIT_FIRMWARE_OWNED_CRASHLOG;
+const u32 RUST_CONST_HELPER_APPLE_RTKIT_EARLY_CRASHLOG = APPLE_RTKIT_EARLY_CRASHLOG;
 
 const u64 BINDINGS_SNDRV_PCM_FMTBIT_FLOAT_LE = SNDRV_PCM_FMTBIT_FLOAT_LE;
+const u64 BINDINGS_SNDRV_PCM_FMTBIT_S16_LE = SNDRV_PCM_FMTBIT_S16_LE;
 const u64 BINDINGS_SNDRV_PCM_FMTBIT_S32_LE = SNDRV_PCM_FMTBIT_S32_LE;
 const u64 BINDINGS_SNDRV_PCM_FMTBIT_S24_LE = SNDRV_PCM_FMTBIT_S24_LE;
 const u32 BINDINGS_SNDRV_PCM_SUBFMTBIT_STD = SNDRV_PCM_SUBFMTBIT_STD;
@@ -166,6 +177,22 @@ const u32 BINDINGS_IIO_CHAN_INFO_PROCESSED = IIO_CHAN_INFO_PROCESSED;
 const u32 BINDINGS_IIO_CHAN_INFO_SCALE = IIO_CHAN_INFO_SCALE;
 const u32 BINDINGS_IIO_ANGL = IIO_ANGL;
 const u32 BINDINGS_IIO_LIGHT = IIO_LIGHT;
+const u32 BINDINGS_IIO_COLORTEMP = IIO_COLORTEMP;
+const u32 BINDINGS_IIO_INTENSITY = IIO_INTENSITY;
+const u32 BINDINGS_IIO_MOD_LIGHT_RED = IIO_MOD_LIGHT_RED;
+const u32 BINDINGS_IIO_MOD_LIGHT_GREEN = IIO_MOD_LIGHT_GREEN;
+const u32 BINDINGS_IIO_MOD_LIGHT_BLUE = IIO_MOD_LIGHT_BLUE;
+const u32 BINDINGS_IIO_MOD_LIGHT_CLEAR = IIO_MOD_LIGHT_CLEAR;
+const u32 BINDINGS_IIO_ACCEL = IIO_ACCEL;
+const u32 BINDINGS_IIO_ANGL_VEL = IIO_ANGL_VEL;
+const u32 BINDINGS_IIO_ROT = IIO_ROT;
+const u32 BINDINGS_IIO_TEMP = IIO_TEMP;
+const u32 BINDINGS_IIO_TIMESTAMP = IIO_TIMESTAMP;
+const u32 BINDINGS_IIO_MOD_X = IIO_MOD_X;
+const u32 BINDINGS_IIO_MOD_Y = IIO_MOD_Y;
+const u32 BINDINGS_IIO_MOD_Z = IIO_MOD_Z;
+const u32 BINDINGS_IIO_MOD_QUATERNION = IIO_MOD_QUATERNION;
+const u32 BINDINGS_IIO_CHAN_INFO_SAMP_FREQ = IIO_CHAN_INFO_SAMP_FREQ;
 
 const xa_mark_t RUST_CONST_HELPER_XA_PRESENT = XA_PRESENT;
 
@@ -200,6 +227,7 @@ const vm_flags_t RUST_CONST_HELPER_VM_NOHUGEPAGE = VM_NOHUGEPAGE;
 
 const u32 RUST_CONST_HELPER_DRM_EXEC_INTERRUPTIBLE_WAIT = DRM_EXEC_INTERRUPTIBLE_WAIT;
 const u32 RUST_CONST_HELPER_DRM_EXEC_IGNORE_DUPLICATES = DRM_EXEC_IGNORE_DUPLICATES;
+const unsigned long RUST_CONST_HELPER_DRM_SCHED_FENCE_DONT_PIPELINE = DRM_SCHED_FENCE_DONT_PIPELINE;
 
 #if IS_ENABLED(CONFIG_GPU_BUDDY)
 const unsigned long RUST_CONST_HELPER_GPU_BUDDY_RANGE_ALLOCATION = GPU_BUDDY_RANGE_ALLOCATION;
@@ -209,6 +237,15 @@ const unsigned long RUST_CONST_HELPER_GPU_BUDDY_CONTIGUOUS_ALLOCATION =
 const unsigned long RUST_CONST_HELPER_GPU_BUDDY_CLEAR_ALLOCATION = GPU_BUDDY_CLEAR_ALLOCATION;
 const unsigned long RUST_CONST_HELPER_GPU_BUDDY_CLEARED = GPU_BUDDY_CLEARED;
 const unsigned long RUST_CONST_HELPER_GPU_BUDDY_TRIM_DISABLE = GPU_BUDDY_TRIM_DISABLE;
+#endif
+
+#if IS_ENABLED(CONFIG_KUNIT)
+/*
+ * struct bus_dma_region, for KUnit tests that give a test device a
+ * dma_range_map. Not for drivers or abstractions: the header is the DMA
+ * layer's own.
+ */
+#include <linux/dma-direct.h>
 #endif
 
 #if IS_ENABLED(CONFIG_ANDROID_BINDER_IPC_RUST)

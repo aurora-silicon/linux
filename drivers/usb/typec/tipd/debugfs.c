@@ -8,12 +8,23 @@
  *	       executed as a whole under the driver's lock. Only a small set
  *	       of commands used to talk to a connected Apple device (as
  *	       tuxvdmtool does) is accepted.
+ *	       "Gaid" restarts the controller, which detaches the partner, and
+ *	       returns once its firmware runs again; the driver then sets the
+ *	       port up. It is refused with -EBUSY in "DBMa".
  *	read:  the 64 bytes of DATA1 that the last completed command of this
- *	       open file left behind.
+ *	       open file left behind. There is none after a "Gaid".
  *
  * /sys/kernel/debug/usb/tipd/<device>/regs
  *	read-only register access: pread() with the register as offset
  *	(0x00..0x7f) and the length (1..64 bytes) as count.
+ * /sys/kernel/debug/usb/tipd/<device>/replug
+ *	Only on a port tipd can replug its partner on (an SN201202x or CD321x
+ *	with a connector, whose LOCK key is known from apple,debug-lock-key
+ *	or from the board number in the machine's compatible).
+ *	write: the seconds (1..10) the partner is disconnected for. One replug,
+ *	       queued as the driver queues its own after a sleep (see
+ *	       tipd_port_replug()); -EBUSY while one is queued and not yet
+ *	       running. A write while one runs queues another after it.
  *
  * An open "command" file that put the controller into "DBMa" leaves that
  * mode (DBMa 0, then LOCK 0000) when it is released, unless the controller
@@ -22,7 +33,9 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/export.h>
 #include <linux/fs.h>
+#include <linux/kstrtox.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -33,11 +46,18 @@
 
 #define TPS_REG_MAX	0x7f
 
-struct tipd_debugfs {
-	struct dentry *dentry;
-	/* Open "command" files that entered "DBMa"; protected by tps->lock */
-	unsigned int dbma_holders;
-};
+/*
+ * Whether an open "command" file holds the controller in "DBMa". Read
+ * without tps->lock, by runtime suspend: remove unregisters only once the
+ * bus has woken the controller, so no runtime suspend runs then.
+ */
+bool tipd_debugfs_dbma_held(struct tps6598x *tps)
+{
+	struct tipd_debugfs *debugfs = READ_ONCE(tps->debugfs);
+
+	return debugfs && READ_ONCE(debugfs->dbma_holders);
+}
+EXPORT_SYMBOL_GPL(tipd_debugfs_dbma_held);
 
 struct tipd_debugfs_cmd {
 	char cmd[4];
@@ -52,6 +72,7 @@ static const struct tipd_debugfs_cmd tipd_debugfs_cmds[] = {
 	{ "VDMs", 5, 29, 200 },		/* SOP type/count + 1..7 VDOs */
 	{ "DVEn", 4, 28, 1000 },	/* local end of a serial/debug route */
 	{ "DISC", 0, 1, 1000 },		/* simulated disconnect */
+	{ "Gaid", 0, 0, 0 },		/* cold reset, see cd321x_cold_reset() */
 };
 
 struct tipd_debugfs_file {
@@ -177,6 +198,12 @@ static ssize_t tipd_debugfs_command_write(struct file *file,
 	     (tps->dbma_at_probe || tps->debugfs->dbma_holders)))
 		return -EBUSY;
 
+	if (!memcmp(cmd->cmd, "Gaid", 4)) {
+		f->have_result = false;
+		ret = cd321x_cold_reset(tps);
+		return ret ?: count;
+	}
+
 	ret = tps6598x_exec_cmd_tmo(tps, cmd->cmd, len, len ? &buf[4] : NULL,
 				    sizeof(out), out, cmd->timeout_ms, 0);
 
@@ -248,6 +275,31 @@ static ssize_t tipd_debugfs_regs_read(struct file *file, char __user *ubuf,
 	return count;
 }
 
+#define TIPD_DEBUGFS_REPLUG_MAX_S	10
+
+static ssize_t tipd_debugfs_replug_write(struct file *file, const char __user *ubuf,
+					 size_t count, loff_t *ppos)
+{
+	struct tps6598x *tps = file->private_data;
+	u8 seconds;
+	int ret;
+
+	ret = kstrtou8_from_user(ubuf, count, 0, &seconds);
+	if (ret)
+		return ret;
+	if (!seconds || seconds > TIPD_DEBUGFS_REPLUG_MAX_S)
+		return -EINVAL;
+	ret = tipd_replug_request(tps, seconds);
+	return ret ? ret : count;
+}
+
+static const struct file_operations tipd_debugfs_replug_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = tipd_debugfs_replug_write,
+	.llseek = noop_llseek,
+};
+
 static const struct file_operations tipd_debugfs_regs_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
@@ -275,6 +327,9 @@ void tipd_debugfs_register(struct tps6598x *tps)
 				    &tipd_debugfs_command_fops);
 	debugfs_create_file("regs", 0400, dbg->dentry, tps,
 			    &tipd_debugfs_regs_fops);
+	if (tipd_replug_supported(tps))
+		debugfs_create_file("replug", 0200, dbg->dentry, tps,
+				    &tipd_debugfs_replug_fops);
 }
 
 void tipd_debugfs_unregister(struct tps6598x *tps)

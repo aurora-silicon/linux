@@ -4,7 +4,7 @@
 from pathlib import Path
 import os, re, shlex, shutil, subprocess
 import phy
-from common import block, tipd_pm_header, atc_function, ATC_RPM
+from common import block, tipd_pm_header, atc_function, atc_mux_noop, ATC_RPM
 
 def ownership(root, usb_unreachable=False):
     ns=phy.parking(root)
@@ -56,7 +56,10 @@ struct lock_guard { int *lock; };
 static struct lock_guard lock_take(int *lock) { assert(!*lock); *lock=1; return (struct lock_guard){lock}; }
 static void lock_release(struct lock_guard *g) { if(g->lock) { assert(*g->lock==1); *g->lock=0; } }
 #define guard(kind) struct lock_guard __attribute__((cleanup(lock_release))) _guard = lock_take
-#define scoped_guard(kind, ptr) for (struct lock_guard __attribute__((cleanup(lock_release))) _scope = lock_take(ptr); _scope.lock; lock_release(&_scope), _scope.lock=NULL)
+#define scoped_guard(kind, ptr) \
+    for (bool once = true; once; once = false) \
+        for (struct lock_guard _scope __attribute__((cleanup(lock_release))) = lock_take(ptr); \
+             once; once = false)
 ''')
     # Basic USB/device APIs are modeled, but get/put/wrapper and all parking/
     # restoration bodies are extracted verbatim from the chosen public source.
@@ -110,6 +113,7 @@ static void node_put(struct device_node **n) { if(*n) node_refs--; }
 #define __free(x) __attribute__((cleanup(node_put)))
 static struct device_node *of_graph_get_endpoint_by_regs(struct device_node *n,int p,int e) { (void)n; assert(p==1&&e==-1); if(graph_missing)return NULL;node_refs++;return &ep_node; }
 static struct device_node *of_graph_get_remote_port_parent(struct device_node *n) { assert(n==&ep_node);node_refs++;return &ctrl_node; }
+static __attribute__((unused)) struct device_node *atcphy_find_usb3_controller(struct apple_atcphy *a) { struct device_node *ep __free(device_node)=of_graph_get_endpoint_by_regs(a->np,1,-1); return ep?of_graph_get_remote_port_parent(ep):NULL; }
 static struct platform_device *of_find_device_by_node(struct device_node *n) { assert(n==&ctrl_node);if(controller_missing)return NULL;controller.dev.refs++;return &controller; }
 static struct device *get_device(struct device *d) { assert(d);d->refs++;return d; }
 static void device_lock(struct device *d) {
@@ -424,10 +428,14 @@ int main(void)
      # delayed work functions themselves are left to the KUnit tests.
      helpers+=''.join(atc_function(s,name) for name in
        ('atcphy_usb3_port_off','atcphy_usb3_port_on','atcphy_usb3_port_retry_delay',
-        'atcphy_usb3_port_retry','atcphy_mux_in_mode'))
-     helpers+=ns['function'](s,'atcphy_mux_is_noop')+'\n'
+        'atcphy_usb3_port_retry'))
+     # Unless the lane fixture's atcphy_mux_set_locked() already needed them.
+     if not atc_mux_noop(s):
+      helpers+=atc_function(s,'atcphy_mux_in_mode')+ns['function'](s,'atcphy_mux_is_noop')+'\n'
      helpers+=''.join(atc_function(s,name) for name in
        ('atcphy_park_retry_delay','atcphy_park_retry','atcphy_park_due','atcphy_mux_change'))
+     # The mux callback's body, split out so the wake can set the mode it had.
+     helpers+=''.join(atc_function(s,name) for name in ('atcphy_mux_done','atcphy_mux_update_to'))
      helpers+=ns['function'](s,'atcphy_mux_update')+'\n'
      # Lane fixtures provide the target mapping and locked body; use the real callback here.
      # The mux callback powers an idle-power-off PHY first; this PHY is not one.
@@ -489,13 +497,13 @@ struct fwnode_handle { int refs; };
 struct typec_mux_state { void *alt,*data; unsigned long mode; };
 struct device;
 struct tps6598x { int lock; void *port; struct device *dev; };
-struct notifier_block { int (*notifier_call)(struct notifier_block *,unsigned long,void *); };
+struct notifier_block { int (*notifier_call)(struct notifier_block *,unsigned long,void *); int priority; };
 '''
     pm = tipd_pm_header(root)
     mocks = r'''
 struct cd321x {
  struct tps6598x tps;
- struct work update_work,resume_work;
+ struct work update_work,resume_work,rearm_work;
  int link_event,ready_event,restore_event;
  struct cd321x_pm_state pm;
  void *mux,*tbt_switch,*port_altmode_dp,*port_altmode_tbt;
@@ -507,7 +515,8 @@ struct cd321x {
 static struct fwnode_handle connector;
 static int mux_error, notifier_error, switch_error;
 static bool mux_transient;
-static int ports,altmodes,muxes,switches,notifiers,stop_calls;
+static int ports,altmodes,muxes,switches,notifiers;
+static int stop_calls __attribute__((unused));
 struct typec_thunderbolt_switch;
 static bool keep_waiting=true;
 static bool cd321x_tbt_switch_keep_waiting(struct device *d) { (void)d;return keep_waiting; }
@@ -521,8 +530,6 @@ static void *fwnode_typec_mux_get(struct fwnode_handle *f) { (void)f;muxes++;ret
 static struct fwnode_handle *fwnode_find_reference(struct fwnode_handle *f,const char *s,int n) {
  (void)f;(void)s;(void)n;connector.refs++;return &connector;
 }
-static bool fwnode_property_present(struct fwnode_handle *f,const char *s) { (void)f;(void)s;return true; }
-static struct fwnode_handle *fwnode_handle_get(struct fwnode_handle *f) { assert(!"connector is a displayport reference");return f; }
 static void __attribute__((unused)) fwnode_handle_put(struct fwnode_handle *f) {
  if(f){assert(f->refs>0);f->refs--;}
 }
@@ -558,6 +565,28 @@ static void cd321x_stop_work(struct cd321x *c) {
     init_mux = block(core, 'VISIBLE_IF_KUNIT int cd321x_init_mux(')
     production += init_mux.replace('VISIBLE_IF_KUNIT', 'static', 1) + '\n'
     production += function(core, 'cd321x_register_port') + '\n' + function(core, 'cd321x_unregister_port')
+    # A port that probed without its USB4/Thunderbolt router keeps watching for it.
+    if 'cd321x_tbt_watch_late(' in core:
+        mocks = mocks.replace(' bool state_valid,tbt_notifier_registered;\n',
+                              ' bool state_valid,tbt_notifier_registered;\n'
+                              ' struct work tbt_attach_work;\n struct fwnode_handle *tbt_fwnode;\n'
+                              ' struct notifier_block tbt_watch;\n bool tbt_watch_registered;\n', 1)
+        mocks = mocks.replace('static void cd321x_stop_work(struct cd321x *c) {\n', r'''#define INIT_WORK(p,fn) ((p)->pending=false)
+#define dev_warn(...) ((void)0)
+#define dev_info(...) ((void)0)
+static int watches, watch_error;
+/* Like the real watch, hold the port fwnode until the port is unregistered. */
+static int cd321x_tbt_watch_late(struct cd321x *c,struct fwnode_handle *f) {
+ if(watch_error)return watch_error;
+ f->refs++;c->tbt_fwnode=f;c->tbt_watch_registered=true;watches++;return 0;
+}
+static void cd321x_stop_work(struct cd321x *c) {
+ if(c->tbt_watch_registered){assert(watches>0);watches--;c->tbt_watch_registered=false;}
+''', 1)
+        assert 'cd321x_tbt_watch_late(struct cd321x' in mocks and 'tbt_watch_registered;' in mocks
+        late_watch = True
+    else:
+        late_watch = False
     controls = r'''
 static void reset(struct cd321x *c) {
  memset(c,0,sizeof(*c));connector.refs=0;
@@ -642,6 +671,19 @@ int main(void) {
 }
 '''
 
+    # Newer trees report an occupied pipeline as -ENOSPC on every SoC.
+    # Keep the old two-argument contract covered when testing an older tree.
+    if re.search(r'cd321x_display_taken\(int ret\)', pm):
+        old = ' assert(cd321x_display_taken(-ENOSPC,true)&&!cd321x_display_taken(-EBUSY,true)&&!cd321x_display_taken(0,true)&&cd321x_display_taken(-EBUSY,false)&&!cd321x_display_taken(-ENOSPC,false)&&!cd321x_display_taken(0,false));'
+        assert controls.count(old) == 1
+        controls = controls.replace(old, r'''
+ /* An occupied display permits USB progress; transient/other errors retry. */
+ assert(cd321x_display_taken(-ENOSPC));
+ assert(!cd321x_display_taken(-EBUSY)&&!cd321x_display_taken(-EAGAIN));
+ assert(!cd321x_display_taken(-ETIMEDOUT)&&!cd321x_display_taken(-EIO));
+ assert(!cd321x_display_taken(0));
+''')
+
     # A mux that holds a change up is retried outside the cable-state budget.
     if 'cd321x_pm_mux_held(' in pm:
         lost = ' puts("PASS actual lost events reopen a stale port; unacknowledged events keep their budget with capped backoff");\n'
@@ -694,6 +736,74 @@ int main(void) {
 #endif
  puts("PASS actual held mux gives up after its retries until an event; other failures end the hold-up");
 ''')
+
+    if late_watch:
+        quiet = ' mux_error=notifier_error=switch_error=0;'
+        assert controls.count(quiet) == 1
+        controls = controls.replace(quiet, ' assert(!watches);watch_error=0;\n' + quiet, 1)
+        even = ' assert(!ports&&!altmodes&&!muxes&&!switches&&!notifiers&&!connector.refs);\n}'
+        assert controls.count(even) == 1
+        controls = controls.replace(even, even[:-2] + '\n assert(!watches);\n}', 1)
+        optional = ' assert(cd321x_register_port(&c.tps,&connector)==0&&c.state_valid&&!c.tbt_switch);\n cd321x_unregister_port(&c.tps);balanced();\n'
+        assert controls.count(optional) == 1
+        controls = controls.replace(optional, r''' assert(cd321x_register_port(&c.tps,&connector)==0&&c.state_valid&&!c.tbt_switch);
+ /* ...and the port keeps watching for a router that binds later. */
+ assert(watches==1&&c.tbt_watch_registered&&c.tbt_fwnode==&connector);
+ cd321x_unregister_port(&c.tps);balanced();
+ /* A watch that cannot start leaves the port probed without it. */
+ reset(&c);switch_error=-EPROBE_DEFER;keep_waiting=false;watch_error=-ENOMEM;
+ assert(cd321x_register_port(&c.tps,&connector)==0&&c.state_valid&&!c.tbt_switch);
+ assert(!watches&&!c.tbt_watch_registered&&!c.tbt_fwnode);
+ cd321x_unregister_port(&c.tps);balanced();
+ /* A router present at probe is watched too: it can unbind and bind again with a new switch. */
+ reset(&c);assert(cd321x_register_port(&c.tps,&connector)==0&&c.tbt_switch);
+ assert(watches==1&&c.tbt_watch_registered&&c.tbt_fwnode==&connector);
+ cd321x_unregister_port(&c.tps);balanced();
+ /* Without that watch the port still probes with the router it has. */
+ reset(&c);watch_error=-ENOMEM;
+ assert(cd321x_register_port(&c.tps,&connector)==0&&c.tbt_switch);
+ assert(!watches&&!c.tbt_watch_registered&&!c.tbt_fwnode);
+ cd321x_unregister_port(&c.tps);balanced();
+''', 1)
+
+    # A port that closes its USB4 session before a reboot registers a reboot notifier at probe.
+    if 'register_reboot_notifier(' in core:
+        member = ' bool state_valid,tbt_notifier_registered;\n'
+        assert mocks.count(member) == 1
+        mocks = mocks.replace(member, member + ' struct notifier_block reboot_nb;\n bool reboot_nb_registered;\n', 1)
+        mocks += r'''
+#ifndef INT_MAX
+#define INT_MAX 0x7fffffff
+#endif
+static int reboots;
+static int cd321x_reboot_notify(struct notifier_block *n,unsigned long a,void *d) { (void)n;(void)a;(void)d;return 0; }
+static int register_reboot_notifier(struct notifier_block *n) { (void)n;reboots++;return 0; }
+static void unregister_reboot_notifier(struct notifier_block *n) { (void)n;assert(reboots>0);reboots--; }
+'''
+        idle = ' assert(!ports&&!altmodes&&!muxes&&!switches&&!notifiers);\n}'
+        assert controls.count(idle) == 1
+        controls = controls.replace(idle, idle[:-2] + '\n assert(!reboots);\n}', 1)
+        probed = '  reset(&c);assert(cd321x_register_port(&c.tps,&connector)==0&&c.state_valid);\n'
+        assert controls.count(probed) == 1
+        controls = controls.replace(probed, probed + '  assert(reboots==1&&c.reboot_nb_registered&&c.reboot_nb.notifier_call==cd321x_reboot_notify);\n', 1)
+
+    # Newer trees do not wait for the driver core to give up on a missing router.
+    if 'cd321x_tbt_switch_keep_waiting(' not in core:
+        assert late_watch
+        stub = 'static bool keep_waiting=true;\nstatic bool cd321x_tbt_switch_keep_waiting(struct device *d) { (void)d;return keep_waiting; }\n'
+        assert mocks.count(stub) == 1
+        mocks = mocks.replace(stub, '', 1)
+        wait = r''' /* Missing router defers while suppliers may still bind, then is optional. */
+ reset(&c);switch_error=-EPROBE_DEFER;
+ assert(cd321x_register_port(&c.tps,&connector)==-EPROBE_DEFER);balanced();
+ reset(&c);switch_error=-EPROBE_DEFER;keep_waiting=false;
+'''
+        assert controls.count(wait) == 1
+        controls = controls.replace(wait, ''' /* A missing router is optional at once. */
+ reset(&c);switch_error=-EPROBE_DEFER;
+''', 1)
+        controls = controls.replace('keep_waiting=true;', '').replace('keep_waiting=false;', '')
+        assert 'keep_waiting' not in controls
 
     return prefix + pm + mocks + production + '\n#define TEST_DEFER 1\n#define TEST_FWNODE 1\n' + controls
 

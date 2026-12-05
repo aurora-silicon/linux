@@ -19,10 +19,17 @@
 #define AVE_MBOX_TIME_LO		AVE_MBOX_SCRATCH(4)
 #define AVE_MBOX_TIME_HI		AVE_MBOX_SCRATCH(5)
 #define AVE_MBOX_TIMEOUT_US		5000000
+/* A firmware that already missed a deadline gets less time to confirm a Halt. */
+#define AVE_HUNG_HALT_TIMEOUT_US	500000
 
 /* Coprocessor window */
 #define AVE_COPROC_VCBAR		0x50000
 #define AVE_COPROC_VCBAR_VALID		BIT(0)
+/*
+ * Bits the M1's 27.2 loader sets in the code base next to VALID. The driver
+ * never writes the register; it only checks that the value is still there.
+ */
+#define AVE_COPROC_VCBAR_M1_LOADER	(BIT_ULL(56) | BIT_ULL(49))
 #define AVE_COPROC_TIMEBASE_FREQ	0x360020
 #define AVE_COPROC_TIMEBASE		0x378000
 #define AVE_COPROC_CTRL			0x600044
@@ -31,6 +38,19 @@
 #define AVE_COPROC_BOOT_ARG		0x600400
 #define AVE_COPROC_BOOT_ARG_VALUE	0x10000
 #define AVE_COPROC_KEEP_MAPPINGS	0x600808
+
+/*
+ * Address filter of the encoder's CPU DART (its "dapf" register window):
+ * entries 0x40 apart, each a control word and an inclusive address range.
+ * The driver only reads it.
+ */
+#define AVE_DAPF_ENTRIES		16
+#define AVE_DAPF_STRIDE			0x40
+#define AVE_DAPF_CTRL			0x00
+/* The control bits a deep sleep clears; an entry without them admits nothing. */
+#define AVE_DAPF_CTRL_ENABLE		GENMASK(3, 0)
+#define AVE_DAPF_START			0x08
+#define AVE_DAPF_END			0x10
 
 /* Boot request and the configuration block it points at */
 #define AVE_BOOT_MAGIC			0x08042006
@@ -74,7 +94,7 @@
 #define AVE_CHAN_DESC_ADDR		0x4c
 #define AVE_RING_SLOT_BYTES		64
 
-/* Common command header */
+/* 9003 command header (also used by the frozen regression oracle). */
 #define AVE_CMD_OPCODE			0x00
 #define AVE_CMD_TOKEN			0x08
 #define AVE_CMD_CLIENT			0x10
@@ -97,19 +117,7 @@
 /* Halt is never answered; give the firmware this long before power-off. */
 #define AVE_HALT_SETTLE_MS		20
 
-enum ave_opcode {
-	AVE_OP_CONFIG = 1,
-	AVE_OP_HALT = 2,
-	AVE_OP_OPEN = 3,
-	AVE_OP_CLOSE = 4,
-	AVE_OP_START = 6,
-	AVE_OP_STOP = 7,
-	AVE_OP_PROCESS = 8,
-	AVE_OP_COMPLETE = 9,
-	AVE_OP_PRIORITY = 10,
-};
-
-/* Firmware-to-host messages */
+/* 9003 firmware-to-host messages */
 #define AVE_REPLY_ID			0x00
 #define AVE_REPLY_CLIENT		0x10
 #define AVE_REPLY_SUBTYPE		0x20

@@ -38,9 +38,13 @@ struct apple_connector {
 	/* The pipeline currently driving this connector, NULL if unrouted. */
 	struct platform_device *dcp;
 
+	/* An external display's DDC bus (dcp-ddc.c), NULL for a panel. */
+	struct i2c_adapter *ddc;
+
 	/*
-	 * A Type-C connector is a physical port rather than a fixed pipeline,
-	 * and it has one encoder covering every pipeline that can drive it.
+	 * A Type-C connector has one encoder covering its allowed pipelines.
+	 * T6050 has a connector per port/pipeline pair with a single CRTC;
+	 * other platforms have a connector per port or USB4 stream.
 	 * One encoder per pipeline would describe the same hardware, but
 	 * userspace takes the CRTCs a connector can use to be what all of its
 	 * encoders have in common, and single-pipeline encoders have nothing
@@ -58,10 +62,19 @@ struct apple_connector {
 	bool edid_live;
 	u64 drm_edid_generation;
 	u64 drm_edid_service_epoch;
+	/* The published EDID's identity, for the link report: maker, product, block 0's CRC */
+	u16 edid_maker, edid_product;
+	u32 edid_crc;
 
 	/* Workqueue for sending hotplug events to the associated device */
 	struct work_struct hotplug_wq;
 	atomic_t hotplug_reasons;
+
+	/*
+	 * Dropping this connector's CRTC after its Type-C cable is gone.  Out
+	 * of line because the cable path cannot take the modeset locks.
+	 */
+	struct work_struct release_crtc_wq;
 
 	struct mutex chunk_lock;
 
@@ -85,6 +98,12 @@ struct apple_connector {
 	 * chosen one; -1 until then, and nothing is sent.
 	 */
 	int bl_level;
+	/*
+	 * The height limit of the probe in progress (fill_modes(), under
+	 * mode_config.mutex): a client whose surface is shorter than the panel,
+	 * the console's, is offered the notch-free modes (dcp-notch.h).
+	 */
+	u32 probe_max_y;
 };
 
 #define to_apple_connector(x) container_of(x, struct apple_connector, base)
@@ -99,4 +118,7 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 
 void dcp_connector_update_dict(struct apple_connector *connector, const char *key,
 			       struct dcp_chunks *chunks);
+void apple_connector_release_crtc(struct work_struct *work);
+void apple_connector_queue_release_crtc(struct apple_connector *apple_connector);
+
 #endif

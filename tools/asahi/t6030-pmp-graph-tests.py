@@ -27,7 +27,12 @@ def main():
     p.add_argument('--mutations', action='store_true')
     p.add_argument('--output', required=True, type=Path)
     args = p.parse_args(); args.output.mkdir(parents=True, exist_ok=False)
-    source = subprocess.check_output(['git', '-C', str(ROOT), 'show', args.ref + ':' + extract.REPORT], text=True) if args.ref else (ROOT / extract.REPORT).read_text()
+    def read_source(path):
+        if args.ref:
+            return subprocess.check_output(['git', '-C', str(ROOT), 'show', args.ref + ':' + path], text=True)
+        return (ROOT / path).read_text()
+
+    source = read_source(extract.REPORT)
     overlay = (ROOT / 'drivers/soc/apple/t6030-pmp.dtso').read_text()
     entries = []
     for node in re.findall(r'report@[0-9a-f]+\s*\{(.*?)\n\s*\};', overlay, re.S):
@@ -36,22 +41,46 @@ def main():
                         'apple,irq-safe;' in node))
     assert len(entries) == 4
     entry_data = ',\n'.join('{%d, %d, %d, %d, %d}' % e for e in entries)
-    names = ['static int apple_pmp_report_bit(', 'static int apple_pmp_start_check_layout(',
+    names = ['static int apple_pmp_report_record(', 'static int apple_pmp_report_bit(', 'static int apple_pmp_start_check_layout(',
              'static int apple_pmp_start_describe(', 'static void apple_pmp_start_finish(',
              'static bool apple_pmp_start_stopping(', 'static void apple_pmp_start_work(',
              'static void apple_pmp_start_drain(', 'static int apple_pmp_start_init(',
              'static int apple_pmp_start_wait(', 'int apple_pmp_report_wait_ready(',
-             'static int apple_pmp_report_set_state(', 'static int apple_pmp_report_entry_set_state(',
+             'static int apple_pmp_report_set_state(', 'static void apple_pmp_report_dvfs_write(',
+             'static int apple_pmp_report_entry_set_state(',
              'static int apple_pmp_report_entry_power_on(', 'static int apple_pmp_report_entry_power_off(',
              'static void apple_pmp_report_entry_free(', 'static int apple_pmp_report_entry_probe(',
              'static int apple_pmp_report_probe(', 'static struct device_node *apple_pmp_report_t6030_entry(',
              'static int apple_pmp_report_wait_t6030_14(', 'int apple_pmp_report_wait_supplier_ready(']
     if 'static bool apple_pmp_report_running(' in source:
         names.insert(0, 'static bool apple_pmp_report_running(')
+    # Deferred-request acknowledgement (T8112), where the source has it.
+    if 'static int apple_pmp_report_defer_ready(' in source:
+        names.insert(names.index('int apple_pmp_report_wait_ready('), 'static int apple_pmp_report_defer_ready(')
     if 'static int apple_pmp_report_wait_t6030_bound(' in source:
         names.insert(names.index('static struct device_node *apple_pmp_report_t6030_entry('), 'static int apple_pmp_report_wait_t6030_bound(')
+    # System sleep (apple,release-for-sleep), where the source has it.
+    sleep = 'static int apple_pmp_report_entry_sleep(' in source
+    if sleep:
+        at = names.index('static int apple_pmp_report_entry_power_on(')
+        names[at:at] = ['static int apple_pmp_report_entry_sleep(',
+                        'static int apple_pmp_report_entry_suspend_noirq(',
+                        'static int apple_pmp_report_entry_resume_noirq(']
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', source, re.S)[0]
-    functions = '\n'.join(extract.function(source, n) for n in names)
+    handoff = ''
+    handoff_fn = 'static bool apple_pmp_report_pmp_handed_over('
+    if handoff_fn in source:
+        names.insert(names.index('static int apple_pmp_report_probe('), handoff_fn)
+        header = read_source('drivers/pmdomain/apple/pmp-handoff.h')
+        handoff = ('#define HOST_HAS_PMP_HANDOFF 1\n' +
+                   extract.function(header, 'static inline bool apple_pmp_has_board_values('))
+    functions = handoff + '\n'.join(extract.function(source, n) for n in names)
+    # The T8122 14.x wait (CONFIG_APPLE_T8122_GPU_PMP_LINK=0 here) precedes the dispatch; it is
+    # added after the mutations are placed, so they target the T6030 path only.
+    t8122 = extract.function(source, 'static int apple_pmp_report_wait_t8122_14(') + '\n'
+    dispatch = 'int apple_pmp_report_wait_supplier_ready('
+    def with_t8122(text):
+        return text.replace(dispatch, t8122 + dispatch, 1)
     validation = re.sub(r'^#include .*\n', '', (ROOT / 'drivers/pmdomain/apple/pmp-report-validation.h').read_text(), flags=re.M)
     dram_type = re.search(r'struct apple_pmp_dram \{.*?\n\};',
                           (ROOT / 'drivers/pmdomain/apple/pmp-dram.h').read_text(), re.S)[0]
@@ -66,10 +95,11 @@ def main():
     dram_attrs = ('#pragma GCC diagnostic push\n'
                   '#pragma GCC diagnostic ignored "-Wunused-parameter"\n' +
                   dram_attrs + '#pragma GCC diagnostic pop\n')
-    code = offsets + '\n' + validation + '\n' + dram_attrs + '\n' + functions
+    code = (('#define HAVE_SLEEP_RELEASE 1\n' if sleep else '') + offsets + '\n' + validation +
+            '\n' + dram_attrs + '\n' + functions)
     # The actual overlay must still describe a halted supplier and disabled DMA/mailbox.
     assert overlay.count('status = \"disabled\";') >= 3
-    (args.output / 'production.h').write_text(code)
+    (args.output / 'production.h').write_text(with_t8122(code))
     (args.output / 'overlay.h').write_text('static const struct overlay_entry overlay_entries[] = {\n' + entry_data + '\n};\n')
     compiler = shlex.split(os.environ.get('CC', 'clang'))
     command = compiler + ['-std=gnu11', '-g', '-O1', '-Wall', '-Wextra', '-Werror',
@@ -102,8 +132,8 @@ def main():
         controls = (dram_controls if has_dram else []) + [
             ('no-managed-owner', '.starts_pmp = IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK)', '.starts_pmp = false'),
             ('no-managed-probe', 'ret = apple_pmp_start_init(rep);', 'ret = 0; (void)apple_pmp_start_init;'),
-            ('no-child-seeding', 'apple_pmp_report_entry_set_state(&ent->genpd, true);', '(void)0;'),
-            ('no-storage-policy', 'ent->no_ack = of_property_read_bool(node, "apple,no-ack");', 'ent->no_ack = false;'),
+            ('no-child-seeding', 'apple_pmp_report_entry_set_state(&ent->genpd, true);', '0;'),
+            ('no-storage-policy', 'ent->no_ack = of_property_read_bool(node, "apple,no-ack");\n\t}', 'ent->no_ack = false;\n\t}'),
             ('external-startup-ack', '!of_property_read_bool(child, "apple,defer-startup-ack")', 'true'),
             ('ignore-seeded-state', 'status || request != st->seed', 'status'),
             ('ignore-halted-state', 'status || request != st->seed', 'request != st->seed'),
@@ -115,15 +145,22 @@ def main():
             ('irq-safe-without-property', 'of_property_read_bool(node, "apple,irq-safe")', 'true'),
             ('skip-supplier-wait', 'apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms))', '((void)timeout_ms, 0)'),
         ]
+        if sleep:
+            controls += [
+                ('sleep-releases-unacked', '!(readq(rep->base + rep->offsets->actual) & BIT_ULL(ent->id))', 'false'),
+                ('sleep-not-reasserted', 'ret = apple_pmp_report_entry_sleep(ent, false);', 'ret = 0;'),
+                ('sleep-ignores-mark', '!ent->sleep_release ||', ''),
+                ('sleep-not-rewritten', '++tries < 3', '++tries < 1'),
+            ]
         for name, old, new in controls:
             assert code.count(old) == 1, (name, code.count(old))
-            (args.output / 'production.h').write_text(code.replace(old, new))
+            (args.output / 'production.h').write_text(with_t8122(code.replace(old, new)))
             built = subprocess.run(command, capture_output=True, text=True)
             # A mutant must compile; compilation failure is not regression evidence.
             ran = subprocess.run([str(args.output / 'graph')], capture_output=True, text=True) if not built.returncode else None
             (args.output / (name + '.log')).write_text(built.stdout + built.stderr + (ran.stdout + ran.stderr if ran else ''))
             mutations.append({'name': name, 'build_rc': built.returncode, 'run_rc': ran.returncode if ran else None})
-        (args.output / 'production.h').write_text(code)
+        (args.output / 'production.h').write_text(with_t8122(code))
         assert all(m['build_rc'] == 0 and m['run_rc'] != 0 for m in mutations), mutations
     (args.output / 'receipt.json').write_text(json.dumps({'source_ref': args.ref, 'source_sha256': hashlib.sha256(code.encode()).hexdigest(),
          'overlay_sha256': hashlib.sha256(overlay.encode()).hexdigest(), 'overlay_entries': entries,

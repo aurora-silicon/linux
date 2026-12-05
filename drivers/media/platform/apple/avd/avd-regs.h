@@ -3,9 +3,6 @@
 #ifndef AVD_REGS_H_
 #define AVD_REGS_H_
 
-#define AVD_PIODMA_SRAM_BASE	0x24
-#define AVD_PIODMA_VERSION	0xb4
-
 #define AVD_REG_RUN_CTRL	0x08
 #define AVD_RUN_CTRL_UNK_RUN	BIT(0)
 #define AVD_RUN_CTRL_UNK_STOP	BIT(1) | BIT(2) | BIT(3)
@@ -16,6 +13,8 @@
 #define AVD_MBOX1_NOT_EMPTY	BIT(3)
 
 #define AVD_REG_MBOX1_STATUS	0x5c
+/* Read side: bits 8-11 write pointer, bits 12-15 read pointer, bit 17 empty. */
+#define AVD_MBOX1_STATUS_EMPTY	BIT(17)
 #define AVD_REG_MBOX1_RETRIEVE	0x64
 #define AVD_MBOX_ENABLE	BIT(0)
 

@@ -23,9 +23,9 @@ use kernel::{
         hrtimer::{
             HrTimerCallback, HrTimerCallbackContext, HrTimerPointer, HrTimerRestart, RelativeMode,
         },
-        Delta, Jiffies, Monotonic,
+        msecs_to_jiffies, Delta, Jiffies, Monotonic,
     },
-    workqueue::RawWorkItem,
+    workqueue::{self, RawWorkItem},
 };
 
 use super::channel::Channel;
@@ -85,7 +85,16 @@ impl Shared {
                 let evented = self.evented.swap(false, Ordering::AcqRel);
                 match firmware.poll(evented, &mut done) {
                     Ok(true) => self.rearm(firmware.engine.chan_wait),
-                    Ok(false) => {}
+                    // Idle: nothing polls until new work arrives, so a PB reclaim that comes
+                    // due with more idle time gets one more pass then. A job's arrival brings
+                    // the poll work forward (the `resnap` timer's `poll_now`), which replaces
+                    // this expiry.
+                    Ok(false) => {
+                        if let Some(ns) = firmware.reclaim_delay_ns() {
+                            let ms = ns.div_ceil(1_000_000).min(u32::MAX as u64) as u32;
+                            self.mod_poll(msecs_to_jiffies(ms) + 1);
+                        }
+                    }
                     Err(error) => self.fail_stop(error),
                 }
             }
@@ -109,7 +118,7 @@ impl Shared {
                 if let Err(error) = firmware.publish(&mut done) {
                     self.fail_stop(error);
                 }
-                if !firmware.engine.flights.is_empty() {
+                if !firmware.engine.flights.is_empty() || firmware.engine.slot_wait {
                     self.rearm(firmware.engine.chan_wait);
                 }
             }
@@ -144,7 +153,8 @@ impl Shared {
     }
 
     /// Re-checks a published command soon: hrtimer, with a one-jiffy backup; sooner while a
-    /// ready prefix waits for a channel record's consumption.
+    /// ready prefix waits for a channel record's consumption. The backup leaves a poll that is
+    /// already queued alone, so one a `kick` queued to run now is not pushed out a jiffy.
     pub(crate) fn rearm(self: &Arc<Self>, chan_wait: bool) {
         let mut us = params::resnap_us();
         if chan_wait && module_parameters::g15_repoll_us.value() != 0 {
@@ -157,7 +167,10 @@ impl Shared {
             drop(handle.take());
             *handle = Some(self.clone().start(Delta::from_micros(us as i64)));
         }
-        self.mod_poll(1);
+        // Already queued if this fails. One queued to run now needs no backup, and a later one
+        // (the idle PB reclaim) is brought forward by the timer above.
+        let _ =
+            workqueue::system_highpri().enqueue_delayed::<Arc<Self>, POLL_WORK>(self.clone(), 1);
     }
 
     /// Starts what the engine needs besides the firmware state: the `aurora-g15/stats` and
@@ -181,10 +194,7 @@ impl Shared {
     }
 }
 
-/// Stamp cell `obs` reached its own target, bounded by the newest published target `tail`.
-pub(crate) fn stamp_reached(obs: u32, own: u32, tail: u32) -> bool {
-    obs != 0 && obs & 0xff == 0 && obs.wrapping_sub(own) <= tail.wrapping_sub(own)
-}
+pub(crate) use super::recovery::logic::stamp_reached;
 
 /// Cursor `c` of a ring of `m` entries passed end `h` of entries from `b`, within tail `t`.
 pub(crate) fn ring_passed(c: u32, b: u32, h: u32, t: u32, m: u32) -> bool {
@@ -207,7 +217,10 @@ impl Firmware {
         // prefixes published the retirement loop below drains first.
         if self.engine.flights.is_empty() {
             self.drain_rings()?;
-            if self.recovery_idle() {
+            // Idle bookkeeping of the PB: when the idle began, and the reclaim once it is due.
+            self.note_idle();
+            self.reclaim_check();
+            if self.recovery_idle() && self.engine.pending.is_empty() {
                 return Ok(false);
             }
         }
@@ -228,8 +241,14 @@ impl Firmware {
             self.engine.prof.polls += 1;
             self.engine.prof.poll_ns += now_ns().wrapping_sub(start);
         }
+        // The pass that retired the last flight is not re-armed: note the idle here, not only
+        // at the start of a pass that finds the flights empty.
+        self.note_idle();
         published?;
-        Ok(!self.engine.flights.is_empty() || self.recovery.needs_repoll() || self.engine.frozen)
+        Ok(!self.engine.flights.is_empty()
+            || self.engine.slot_wait
+            || self.recovery.needs_repoll()
+            || self.engine.frozen)
     }
 
     /// Drains the rings and retires finished flights, with up to four trailing 5 us polls
@@ -448,6 +467,10 @@ impl Firmware {
                 p.count.store(p.sent(), Ordering::Relaxed);
             }
         }
+        if result.is_ok() && p.next() == p.sent() {
+            // All published prefixes retired; another VM may run before this job resumes.
+            job.release_binding();
+        }
         if p.next() < p.sent() || p.sent() < p.count() {
             return; // more of it published or still to publish
         }
@@ -465,6 +488,7 @@ impl Firmware {
             match result {
                 Err(error) => complete(done, j2, Err(error)),
                 Ok(()) => {
+                    j2.release_binding();
                     s.jobs += 1;
                     s.job_cmds += p2.count() as u64;
                     s.job_max = s.job_max.max(p2.count() as u64);
@@ -484,23 +508,25 @@ impl Firmware {
             return;
         };
         let (g, r, e) = (&self.graph.compute, &self.graph.render, &self.engine);
-        let (mut c, mut ta, mut fs) = (0, 0, 0);
+        let pending = super::recovery::logic::pending_stamp;
+        let (mut c, mut ta, mut fs) = (None, None, None);
 
         if f.computes != 0 {
-            c = g.fw_stamp.r32(0).unwrap_or(0);
-            if stamp_reached(c, f.target, e.target) {
-                c = 0; // its computes are done: later work does not count
-            }
+            c = g
+                .fw_stamp
+                .r32(0)
+                .ok()
+                .and_then(|v| pending(v, f.target, e.target));
         }
         if f.renders != 0 {
-            ta = r.fw_stamp[0].r32(0).unwrap_or(0);
-            fs = r.fw_stamp[1].r32(0).unwrap_or(0);
-            if stamp_reached(ta, f.ta_target, e.ta_target) {
-                ta = 0;
-            }
-            if stamp_reached(fs, f.fs_target, e.fs_target) {
-                fs = 0;
-            }
+            ta = r.fw_stamp[0]
+                .r32(0)
+                .ok()
+                .and_then(|v| pending(v, f.ta_target, e.ta_target));
+            fs = r.fw_stamp[1]
+                .r32(0)
+                .ok()
+                .and_then(|v| pending(v, f.fs_target, e.fs_target));
         }
         let moved = e.progress_flight == f.published_ns && [c, ta, fs] != e.progress;
         let published = f.published_ns;
@@ -516,6 +542,9 @@ impl Firmware {
     fn stat_retire(&mut self, f: &Flight) {
         let now = now_ns();
         let d = now.wrapping_sub(f.published_ns);
+        let avg = &f.job.vm.prefix_ns;
+        let old = avg.load(Ordering::Relaxed);
+        avg.store(if old == 0 { d } else { old - old / 4 + d / 4 }, Ordering::Relaxed);
         let kind = if f.computes != 0 && f.renders != 0 {
             2
         } else if f.renders != 0 {
@@ -606,7 +635,7 @@ impl Firmware {
             self.graph.dev.as_ref(),
             "G15: {}: ctx={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
             what,
-            f.map_or(0, |f| f.job.vm.slot),
+            f.map_or(0, |f| f.job.slot()),
             e.flights.len(),
             e.ordinal,
             e.target,
@@ -676,11 +705,12 @@ impl Firmware {
         }
         writeln!(
             f,
-            "gaps {} gap_us {} yields {} overlaps {}",
+            "gaps {} gap_us {} yields {} overlaps {} affine {}",
             s.gaps,
             us(s.gap_ns),
             s.yields,
-            s.overlaps
+            s.overlaps,
+            s.affine
         )?;
         writeln!(
             f,
@@ -716,6 +746,16 @@ impl Firmware {
             s.hz_ahead
         )?;
         self.pools.write_stats(f)?;
+        // What is left before the stamps wrap, and the renumbering margins.
+        let (compute_left, render_left) = self.stamps_left();
+        writeln!(
+            f,
+            "stamps: compute_left {} compute_margin {} render_left {} render_margin {}",
+            compute_left,
+            params::compute_reseed_margin(),
+            render_left,
+            params::stamp_reseed_margin()
+        )?;
         writeln!(
             f,
             "stage: ta_us {} fs_us {} cdm_us {} span_us {}",

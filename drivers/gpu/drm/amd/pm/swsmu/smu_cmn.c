@@ -1129,7 +1129,8 @@ int smu_cmn_update_table_read_arg(struct smu_context *smu,
 	table_size = smu_table->tables[table_index].size;
 
 	if (drv2smu) {
-		memcpy(table->cpu_addr, table_data, table_size);
+		amdgpu_bo_memcpy_to(table->bo, table->cpu_addr, table_data,
+				    table_size);
 		/*
 		 * Flush hdp cache: to guard the content seen by
 		 * GPU is consitent with CPU.
@@ -1151,7 +1152,8 @@ int smu_cmn_update_table_read_arg(struct smu_context *smu,
 
 	if (!drv2smu) {
 		amdgpu_hdp_invalidate(adev, NULL);
-		memcpy(table_data, table->cpu_addr, table_size);
+		amdgpu_bo_memcpy_from(table->bo, table_data, table->cpu_addr,
+				      table_size);
 	}
 
 	return 0;
@@ -1160,7 +1162,25 @@ int smu_cmn_update_table_read_arg(struct smu_context *smu,
 int smu_cmn_vram_cpy(struct smu_context *smu, void *dst, const void *src,
 		     size_t len)
 {
-	memcpy(dst, src, len);
+	if (pci_resource_flags(smu->adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED)
+		memcpy_fromio(dst, (const void __iomem *)src, len);
+	else
+		memcpy(dst, src, len);
+
+	/* Don't trust the copy operation if RAS fatal error happened. */
+	if (amdgpu_ras_get_fed_status(smu->adev))
+		return -EHWPOISON;
+
+	return 0;
+}
+
+int smu_cmn_vram_cpy_to(struct smu_context *smu, void *dst, const void *src,
+			size_t len)
+{
+	if (pci_resource_flags(smu->adev->pdev, 0) & IORESOURCE_MEM_NONPOSTED)
+		memcpy_toio((void __iomem *)dst, src, len);
+	else
+		memcpy(dst, src, len);
 
 	/* Don't trust the copy operation if RAS fatal error happened. */
 	if (amdgpu_ras_get_fed_status(smu->adev))

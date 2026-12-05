@@ -34,7 +34,7 @@ use kernel::{prelude::*, sync::Arc, xarray};
 use super::wire as uapi;
 
 use super::{gate, hw};
-use crate::{file, mmu, util::AnyBitPattern, util::Reader};
+use crate::{file, mmu, timestamp, util::AnyBitPattern, util::Reader};
 
 /// Largest command buffer.
 pub(crate) const MAX_CMDBUF: usize = 4 << 20;
@@ -135,7 +135,7 @@ pub(crate) struct Submission {
     /// Render and compute commands, for the queue's EXACT_PRIOR ordinals.
     pub(crate) counts: [u64; 2],
     /// The timestamp buffers the commands name, retained with the job.
-    pub(crate) timestamps: KVec<Arc<mmu::KernelMapping>>,
+    pub(crate) timestamps: KVec<Arc<timestamp::Bound>>,
 }
 
 /// What the per-command checks need.
@@ -146,6 +146,11 @@ pub(crate) struct Context<'a> {
     pub(crate) usc_base: u64,
 }
 
+struct CheckedContext<'a, 'b> {
+    vm: &'a mut mmu::VmReadGuard<'b>,
+    usc_base: u64,
+}
+
 /// A stream whose timestamps and ordinals are resolved ([`prepare`]), before its spans are
 /// checked ([`Prepared::validate`]).
 pub(crate) struct Prepared<'a> {
@@ -153,7 +158,7 @@ pub(crate) struct Prepared<'a> {
     /// Arena VAs of each command's timestamp slots.
     resolved: KVec<[u64; 4]>,
     counts: [u64; 2],
-    timestamps: KVec<Arc<mmu::KernelMapping>>,
+    timestamps: KVec<Arc<timestamp::Bound>>,
 }
 
 /// One command of the stream.
@@ -344,7 +349,7 @@ pub(crate) fn check_stream(bytes: &[u8], early_tiling: bool) -> Result {
 /// The timestamp buffers named by a submission, resolved to firmware arena VAs.
 struct Timestamps<'a> {
     objects: Pin<&'a xarray::XArray<KBox<file::Object>>>,
-    held: KVec<Arc<mmu::KernelMapping>>,
+    held: KVec<Arc<timestamp::Bound>>,
 }
 
 impl Timestamps<'_> {
@@ -360,15 +365,15 @@ impl Timestamps<'_> {
             .get(timestamp.handle.try_into()?)
             .ok_or(ENOENT)?
             .clone();
-        let file::Object::TimestampBuffer(mapping) = object;
-        let mapping = mapping.firmware_mapping()?;
+        let file::Object::TimestampBuffer(buffer) = object;
+        let mapping = buffer.firmware_mapping()?;
         let offset = timestamp.offset as usize;
         if offset % 8 != 0 || offset >= mapping.size() || mapping.size() - offset < 8 {
             return Err(EINVAL);
         }
         let va = mapping.iova() + offset as u64;
-        if !self.held.iter().any(|held| Arc::ptr_eq(held, &mapping)) {
-            self.held.push(mapping, GFP_KERNEL)?;
+        if !self.held.iter().any(|held| Arc::ptr_eq(held, &buffer)) {
+            self.held.push(buffer, GFP_KERNEL)?;
         }
         Ok(va)
     }
@@ -377,7 +382,13 @@ impl Timestamps<'_> {
 /// Checks that `[start, end)` (rounded out to pages) is user memory mapped with the requested
 /// GPU access: a driver range ENOENT, outside the user range EINVAL, an unmapped page ENOENT, a
 /// page without the access EACCES.
-pub(crate) fn cover(vm: &mmu::Vm, start: u64, end: u64, read: bool, write: bool) -> Result {
+pub(crate) fn cover(
+    vm: &mut mmu::VmReadGuard<'_>,
+    start: u64,
+    end: u64,
+    read: bool,
+    write: bool,
+) -> Result {
     let mask = mmu::UAT_PGMSK as u64;
     if end <= start {
         return Err(EINVAL);
@@ -407,7 +418,11 @@ pub(crate) fn cover(vm: &mmu::Vm, start: u64, end: u64, read: bool, write: bool)
 }
 
 /// Attachment spans, 128-byte granular, actually mapped with `write` or read access.
-fn check_attachments(vm: &mmu::Vm, list: &[uapi::drm_asahi_attachment], write: bool) -> Result {
+fn check_attachments(
+    vm: &mut mmu::VmReadGuard<'_>,
+    list: &[uapi::drm_asahi_attachment],
+    write: bool,
+) -> Result {
     for attachment in list {
         let end = attachment
             .pointer
@@ -467,8 +482,8 @@ fn geometry_bytes(cmd: &uapi::drm_asahi_cmd_render) -> (u64, u64) {
 }
 
 /// Per-command render admission.
-fn check_render(context: &Context<'_>, cmd: &uapi::drm_asahi_cmd_render) -> Result {
-    let vm = context.vm;
+fn check_render(context: &mut CheckedContext<'_, '_>, cmd: &uapi::drm_asahi_cmd_render) -> Result {
+    let vm = &mut *context.vm;
     let allowed = PROCESS_EMPTY_TILES
         | NO_VERTEX_CLUSTERING
         | RSRC_SPEC_HI
@@ -552,11 +567,11 @@ fn check_render(context: &Context<'_>, cmd: &uapi::drm_asahi_cmd_render) -> Resu
 
 /// Per-command compute admission.
 fn check_compute(
-    context: &Context<'_>,
+    context: &mut CheckedContext<'_, '_>,
     cmd: &uapi::drm_asahi_cmd_compute,
     attachments: &[uapi::drm_asahi_attachment],
 ) -> Result {
-    let vm = context.vm;
+    let vm = &mut *context.vm;
     let (base, end) = (cmd.cdm_ctrl_stream_base, cmd.cdm_ctrl_stream_end);
     if cmd.flags != 0
         || cmd.sampler_count != 0
@@ -650,6 +665,12 @@ impl Prepared<'_> {
             counts,
             timestamps,
         } = self;
+        // On error, unlock before the last timestamp mapping can drop and unmap.
+        let mut access = context.vm.read_lock()?;
+        let mut context = CheckedContext {
+            vm: &mut access,
+            usc_base: context.usc_base,
+        };
         let mut commands = KVec::with_capacity(resolved.len(), GFP_KERNEL)?;
         let mut compute = KVec::new();
         let mut index = 0;
@@ -658,12 +679,12 @@ impl Prepared<'_> {
             match entry.kind {
                 SET_VERTEX_ATTACHMENTS | SET_FRAGMENT_ATTACHMENTS => {
                     // Validated readable, never serialized on G15.
-                    check_attachments(context.vm, &attachment_list(entry.payload)?, false)?;
+                    check_attachments(&mut *context.vm, &attachment_list(entry.payload)?, false)?;
                 }
                 SET_COMPUTE_ATTACHMENTS => compute = attachment_list(entry.payload)?,
                 CMD_RENDER => {
                     let cmd: uapi::drm_asahi_cmd_render = payload(entry.payload)?;
-                    check_render(context, &cmd)?;
+                    check_render(&mut context, &cmd)?;
                     commands.push(
                         Command::Render(KBox::new(
                             RenderCommand {
@@ -678,7 +699,7 @@ impl Prepared<'_> {
                 }
                 CMD_COMPUTE => {
                     let cmd: uapi::drm_asahi_cmd_compute = payload(entry.payload)?;
-                    check_compute(context, &cmd, &compute)?;
+                    check_compute(&mut context, &cmd, &compute)?;
                     let slots = resolved.get(index).ok_or(EINVAL)?;
                     commands.push(
                         Command::Compute(KBox::new(

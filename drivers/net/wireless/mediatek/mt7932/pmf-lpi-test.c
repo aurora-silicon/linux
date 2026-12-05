@@ -47,7 +47,16 @@ static void mt_pmf_admission_test(struct kunit *test)
 	request.crypto.n_akm_suites = 2;
 	request.crypto.akm_suites[0] = WLAN_AKM_SUITE_PSK;
 	request.crypto.akm_suites[1] = WLAN_AKM_SUITE_PSK_SHA256;
+	/* AKM 2 takes every MFP request; the AP's RSN decides at admission. */
+	for (i = NL80211_MFP_NO; i <= NL80211_MFP_OPTIONAL; i++) {
+		request.mfp = i;
+		KUNIT_EXPECT_EQ(test, mt7932_connect_auth(&request),
+				WLAN_AKM_SUITE_PSK);
+	}
+	request.mfp = NL80211_MFP_REQUIRED;
+	request.crypto.psk = NULL;
 	KUNIT_EXPECT_LT(test, mt7932_connect_auth(&request), 0);
+	request.crypto.psk = pmk;
 	KUNIT_EXPECT_LT(test,
 			mt7932_connect_admit(pmf_rsn, sizeof(pmf_rsn),
 					     WLAN_AKM_SUITE_PSK_SHA256,
@@ -92,21 +101,115 @@ static void mt_pmf_admission_test(struct kunit *test)
 			mt7932_connect_admit(ies, 22, WLAN_AKM_SUITE_PSK_SHA256,
 					     NL80211_MFP_REQUIRED, &pmf),
 			0);
-	ies[19] = 2; /* legacy PSK cannot satisfy required PMF */
+	/* AKM 2 on an MFPC AP: firmware negotiates PMF for every request. */
+	ies[19] = 2;
+	for (i = NL80211_MFP_NO; i <= NL80211_MFP_OPTIONAL; i++) {
+		pmf = false;
+		KUNIT_EXPECT_EQ(test,
+				mt7932_connect_admit(ies, 22, WLAN_AKM_SUITE_PSK,
+						     i, &pmf),
+				0);
+		KUNIT_EXPECT_TRUE(test, pmf);
+	}
+	/* AKM 2 on an MFPR AP: PMF is mandatory, so it cannot be refused. */
+	ies[20] |= 64;
+	for (i = NL80211_MFP_REQUIRED; i <= NL80211_MFP_OPTIONAL; i++) {
+		KUNIT_EXPECT_EQ(test,
+				mt7932_connect_admit(ies, 22, WLAN_AKM_SUITE_PSK,
+						     i, &pmf),
+				0);
+		KUNIT_EXPECT_TRUE(test, pmf);
+	}
+	KUNIT_EXPECT_LT(test,
+			mt7932_connect_admit(ies, 22, WLAN_AKM_SUITE_PSK,
+					     NL80211_MFP_NO, &pmf),
+			0);
+	/* AKM 2 on an AP without MFPC: no PMF, and required cannot join. */
+	ies[20] = 0;
 	KUNIT_EXPECT_LT(test,
 			mt7932_connect_admit(ies, 22, WLAN_AKM_SUITE_PSK,
 					     NL80211_MFP_REQUIRED, &pmf),
 			0);
-	KUNIT_EXPECT_EQ(test,
-			mt7932_connect_admit(ies, 22, WLAN_AKM_SUITE_PSK,
-					     NL80211_MFP_OPTIONAL, &pmf),
-			0);
-	KUNIT_EXPECT_FALSE(test, pmf);
-	ies[20] |= 64;
+	for (i = NL80211_MFP_NO; i <= NL80211_MFP_OPTIONAL;
+	     i += NL80211_MFP_OPTIONAL) {
+		pmf = true;
+		KUNIT_EXPECT_EQ(test,
+				mt7932_connect_admit(ies, 22, WLAN_AKM_SUITE_PSK,
+						     i, &pmf),
+				0);
+		KUNIT_EXPECT_FALSE(test, pmf);
+	}
+	ies[20] = 64; /* MFPR without MFPC stays malformed */
 	KUNIT_EXPECT_LT(test,
 			mt7932_connect_admit(ies, 22, WLAN_AKM_SUITE_PSK,
 					     NL80211_MFP_OPTIONAL, &pmf),
 			0);
+}
+
+/* WPA/WPA2 mixed mode: TKIP group, CCMP and TKIP pairwise, AKMs 2, 6 and 8,
+ * MFPC set so that only the group cipher decides admission.
+ */
+static const u8 mixed_rsn[] = {
+	48, 32, 1, 0, 0, 15, 172, 2, 2, 0, 0, 15, 172, 4, 0, 15, 172, 2,
+	3, 0, 0, 15, 172, 2, 0, 15, 172, 6, 0, 15, 172, 8, 128, 0,
+};
+
+static void mt_tkip_group_admission_test(struct kunit *test)
+{
+	static const u32 akms[] = { WLAN_AKM_SUITE_PSK_SHA256,
+				    WLAN_AKM_SUITE_SAE };
+	u8 ies[sizeof(mixed_rsn)];
+	unsigned int i;
+	bool pmf;
+
+	KUNIT_EXPECT_EQ(test,
+			mt7932_connect_admit(mixed_rsn, sizeof(mixed_rsn),
+					     WLAN_AKM_SUITE_PSK,
+					     NL80211_MFP_OPTIONAL, &pmf),
+			0);
+	KUNIT_EXPECT_TRUE(test, pmf);
+	memcpy(ies, mixed_rsn, sizeof(ies));
+	ies[32] = 0; /* no MFPC, as most mixed-mode APs */
+	KUNIT_EXPECT_EQ(test,
+			mt7932_connect_admit(ies, sizeof(ies),
+					     WLAN_AKM_SUITE_PSK,
+					     NL80211_MFP_NO, &pmf),
+			0);
+	KUNIT_EXPECT_FALSE(test, pmf);
+	/* A TKIP group stays refused for every other AKM; with a CCMP group
+	 * the same element admits them, so the group cipher is the reason.
+	 */
+	for (i = 0; i < ARRAY_SIZE(akms); i++) {
+		KUNIT_EXPECT_EQ(test,
+				mt7932_connect_admit(mixed_rsn,
+						     sizeof(mixed_rsn), akms[i],
+						     NL80211_MFP_OPTIONAL,
+						     &pmf),
+				-EINVAL);
+		memcpy(ies, mixed_rsn, sizeof(ies));
+		ies[7] = 4; /* CCMP group */
+		KUNIT_EXPECT_EQ(test,
+				mt7932_connect_admit(ies, sizeof(ies), akms[i],
+						     NL80211_MFP_OPTIONAL,
+						     &pmf),
+				0);
+	}
+	/* The pairwise list must still offer CCMP. */
+	memcpy(ies, mixed_rsn, sizeof(ies));
+	ies[13] = 2;
+	KUNIT_EXPECT_EQ(test,
+			mt7932_connect_admit(ies, sizeof(ies),
+					     WLAN_AKM_SUITE_PSK,
+					     NL80211_MFP_OPTIONAL, &pmf),
+			-EINVAL);
+	/* WEP-40 and other group suites stay refused on AKM 2. */
+	memcpy(ies, mixed_rsn, sizeof(ies));
+	ies[7] = 1;
+	KUNIT_EXPECT_EQ(test,
+			mt7932_connect_admit(ies, sizeof(ies),
+					     WLAN_AKM_SUITE_PSK,
+					     NL80211_MFP_OPTIONAL, &pmf),
+			-EINVAL);
 }
 
 static void mt_pmf_body_test(struct kunit *test)
@@ -375,14 +478,44 @@ static void mt_6g_legacy_vlp_finite_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ap.mode, MT7932_6G_LPI);
 }
 
+static void mt_6g_tpe_golden_test(struct kunit *test)
+{
+	/* Default-client EIRP: 20/40/80 MHz caps, including a signed cap and
+	 * the no-limit sentinel. The unrelated subordinate envelope is ignored.
+	 */
+	static const u8 eirp[] = { 18, 40, 0xf6, 127 };
+	static const u8 subordinate[] = { 82, 0x80, 0x80, 0x80 };
+	static const u8 expected[60] = {
+		[1] = 2, [2] = 60, [4] = 1, 3, 1, 3,
+		[44] = 1, 3, 5, 3,
+		[48] = 24, 0xe6, 127, 127,
+		24, 0xe6, 127, 127, 30, 0xec, 127, 127,
+	};
+	struct mt7932_6g_ap ap = {
+		.mode = MT7932_6G_LPI, .primary = 5,
+		.limit = { 127, 127, 127, 127 },
+	};
+	s8 gain[3][4];
+	u8 body[60];
+
+	KUNIT_ASSERT_EQ(test, mt7932_6g_tpe(&ap, eirp, sizeof(eirp)), 0);
+	KUNIT_ASSERT_EQ(test,
+			mt7932_6g_tpe(&ap, subordinate, sizeof(subordinate)), 0);
+	KUNIT_ASSERT_EQ(test, mt7932_j700_6g_gains(&ap, gain), 0);
+	KUNIT_ASSERT_EQ(test, mt7932_6g_tpe_body(body, 60, &ap, gain), 60);
+	KUNIT_EXPECT_MEMEQ(test, body, expected, sizeof(expected));
+}
+
 static struct kunit_case mt_pmf_lpi_cases[] = {
 	KUNIT_CASE(mt_pmf_admission_test),
+	KUNIT_CASE(mt_tkip_group_admission_test),
 	KUNIT_CASE(mt_pmf_body_test),
 	KUNIT_CASE(mt_6g_ap_test),
 	KUNIT_CASE(mt_6g_tpe_body_test),
 	KUNIT_CASE(mt_6g_j700_gain_test),
 	KUNIT_CASE(mt_6g_finite_projection_test),
 	KUNIT_CASE(mt_6g_legacy_vlp_finite_test),
+	KUNIT_CASE(mt_6g_tpe_golden_test),
 	{}
 };
 

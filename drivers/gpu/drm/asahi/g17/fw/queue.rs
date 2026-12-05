@@ -267,8 +267,10 @@ pub(crate) struct QueueRecordArgs {
 /// Description of one hardware queue, named by its work-ring slots.
 ///
 /// The host writes it whole at queue creation and changes the owner fields of
-/// an idle queue with [`QueueRecord::set_compute_owner`] or, for render
-/// queues, field by field (`render/memory.rs`).
+/// an idle compute queue with [`QueueRecord::set_compute_owner`]. Render
+/// queue records are never retargeted: another owner gets new records, and
+/// G17P writes the work slot (`unk_38`) only before the records' first kick
+/// (`render/memory.rs`).
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct QueueRecord {
@@ -325,6 +327,23 @@ impl QueueRecord {
             scheduler_va: args.scheduler_va,
             unk_a4: [0; 0x1c],
         }
+    }
+
+    /// Whether the record names this owner with this profile.
+    pub(crate) fn names_owner(
+        &self,
+        job_list_va: u64,
+        scheduler_va: u64,
+        owner_pid: u32,
+        policy: Policy,
+    ) -> bool {
+        let (job_list, scheduler, pid, priority, current) =
+            (self.job_list_va, self.scheduler_va, self.owner_pid, self.priority, self.policy);
+        job_list == job_list_va
+            && scheduler == scheduler_va
+            && pid == owner_pid
+            && priority == [u32::from(policy.priority()); 2]
+            && current == u32::from(policy.policy())
     }
 
     /// Hands an idle compute queue to a new owner.
@@ -386,8 +405,8 @@ pub(crate) struct TilingBinding {
 /// Queue whose configuration a [`QueueConfig`] carries.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QueueConfigTarget {
-    /// A tiling queue and its parameter-buffer binding.
-    Tiling(TilingBinding),
+    /// A tiling queue, optionally carrying a parameter-buffer binding.
+    Tiling(Option<TilingBinding>),
     /// A fragment queue.
     Fragment,
     /// A compute queue.
@@ -513,7 +532,7 @@ impl QueueConfig {
             return Err(EINVAL);
         }
         let (data_master, pb_va, pb_token, pb_slot, fragment_qid) = match args.target {
-            QueueConfigTarget::Tiling(binding) => {
+            QueueConfigTarget::Tiling(Some(binding)) => {
                 if binding.fragment_qid > QID_MAX {
                     return Err(EINVAL);
                 }
@@ -525,6 +544,8 @@ impl QueueConfig {
                     u32::from(binding.fragment_qid),
                 )
             }
+            QueueConfigTarget::Tiling(None) =>
+                (DataMaster::Tiling, 0, u64::MAX, u32::MAX, u32::MAX),
             QueueConfigTarget::Fragment => (DataMaster::Fragment, 0, u64::MAX, u32::MAX, u32::MAX),
             QueueConfigTarget::Compute => (DataMaster::Compute, 0, u64::MAX, u32::MAX, u32::MAX),
         };

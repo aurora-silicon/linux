@@ -107,6 +107,7 @@ pub(crate) struct HwDataArgs25G83<'a> {
     pub(crate) cs_opps: &'a [Opp],
     /// Operating points of the AFR clock domain.
     pub(crate) afr_opps: &'a [Opp],
+    pub(crate) chip: Option<&'a Chip>,
 }
 
 /// The hardware data of the 25G83 build, at the base of the bundle.
@@ -290,6 +291,7 @@ impl HwData25G83 {
         self.unk_10 = 0x10_0000_0000;
         self.unk_18 = 0x10_0000_0000;
         self.unk_20 = 0x2ff_ffff_8000;
+        // hw::t8140::dynamic::TIMESTAMP_WINDOW.start; a literal so the host tests build this file alone.
         self.unk_28 = 0xffff_fc21_8140_0000;
 
         let mut used = [false; REGISTER_MAP_SLOTS];
@@ -300,8 +302,12 @@ impl HwData25G83 {
             }
             self.register_map[window.slot] = RegisterMapEntry::window(window);
         }
-        if !args.reserved_slots.is_empty() {
-            return Err(EINVAL);
+        for &slot in args.reserved_slots {
+            match used.get_mut(slot) {
+                Some(used) if !*used => *used = true,
+                _ => return Err(EINVAL),
+            }
+            self.register_map[slot] = RegisterMapEntry::reserved();
         }
 
         self.chip_id = args.chip_id;
@@ -336,6 +342,9 @@ impl HwData25G83 {
         }
         self.perf_a.fill(&states_a, 1);
         self.perf_b.fill(&states_b, 1);
+        if ext.chip.is_some_and(|chip| chip.perf_a_replicate_lanes) {
+            self.perf_a.replicate_first_lane(states_a[0].cells);
+        }
         for (index, state) in states_b.iter().enumerate() {
             self.perf_b_freq_mhz[index] = state.freq_mhz;
             self.perf_a_states[index] = perf.states_a[index].into();
@@ -344,7 +353,9 @@ impl HwData25G83 {
         self.perf_a_relative = perf.relative_a;
         self.perf_b_relative = perf.relative_b;
         self.unk_1848 = [0x3f82_8f5c; 11];
-        self.cs_perf.fill(ext.cs_opps, perf.sram_min_mv)?;
+        if ext.chip.is_none_or(|chip| chip.cs_perf_table) {
+            self.cs_perf.fill(ext.cs_opps, perf.sram_min_mv)?;
+        }
         self.afr_perf.fill(ext.afr_opps, perf.sram_min_mv)?;
 
         self.unk_2544 = 5;
@@ -375,14 +386,61 @@ impl HwData25G83 {
         self.unk_26c0 = 1;
         self.unk_26c4 = 1;
         self.unk_26f4 = 1;
+        // SAFETY: `HwData25G83` consists of integers only and has no padding, so any bytes are a
+        // valid value.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut((self as *mut Self).cast::<u8>(), size_of::<Self>())
+        };
+        if let Some(chip) = ext.chip {
+            overlay_words(bytes, chip.hw_data_words)?;
+        }
         Ok(())
     }
+}
+
+fn overlay_words(bytes: &mut [u8], words: Words) -> Result {
+    for &(offset, value, repeat) in words {
+        for index in 0..repeat {
+            let at = offset + 4 * index;
+            bytes
+                .get_mut(at..at + 4)
+                .ok_or(EINVAL)?
+                .copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(())
 }
 
 /// Power configuration control period, in 24 MHz clocks (8 ms).
 const PERIOD_CLOCKS: u32 = 200_000;
 /// Temperature sensors read by the die and MTR temperature limiters.
 const TEMP_SENSOR_MASK: u32 = 0x2a22_2aa2;
+
+pub(crate) struct Chip {
+    /// Static power limit for measured captures; `None` requires loader calibration from DT.
+    pub(crate) max_power_mw: Option<u32>,
+    /// Static leakage coefficients for measured captures; `None` requires loader calibration.
+    pub(crate) leakage: Option<[u32; 56]>,
+    /// Whether this 25G83 profile populates the AON table from calibration; `false` leaves
+    /// `aon_va = 0` (as on the 40-core J614C 25G83 capture).
+    pub(crate) aon_table: bool,
+    pub(crate) hw_data_words: Words,
+    pub(crate) power_config_words: Words,
+    pub(crate) perf_a_replicate_lanes: bool,
+    pub(crate) cs_perf_table: bool,
+    /// The SoC's values for the 26B123 graph; `None` where it does not run that build.
+    pub(crate) v26b123: Option<&'static super::v26b123::Chip>,
+}
+
+impl Chip {
+    /// Whether this static profile supplies its own measured power ceiling and leakage model.
+    pub(crate) const fn has_static_power(&self) -> bool {
+        self.max_power_mw.is_some() && self.leakage.is_some()
+    }
+}
+
+/// Offset of the power-limit scaling slope (`-1000.0 / max_power_mw`, IEEE-754 binary32).
+const POWER_SCALE_OFFSET: usize = 0x9ec;
 
 /// Offset of the per-chip leakage coefficients in the power configuration.
 const LEAKAGE_OFFSET: usize = 0x642c;
@@ -418,7 +476,6 @@ const POWER_CONFIG_WORDS: Words = &[
     (0x9cc, 0x3b516154, 1),
     (0x9d4, 0x3ca59586, 1),
     (0x9e4, 0x40a90fdb, 1),
-    (0x9ec, 0xbc6d0cfe, 1),
     (0x9f0, 0x64, 1),
     (0x9f4, 0x3e8, 2),
     (0xa38, 0x3e8, 1),
@@ -588,14 +645,28 @@ impl PowerConfig25G83 {
         for offset in [0xa04, 0xabc, 0x28c8, 0x28cc, 0x28d0, 0x2a08] {
             self.0[offset..offset + 4].copy_from_slice(&max_power_mw.to_le_bytes());
         }
-        let power = crate::float::F32::from(max_power_mw).to_bits();
+        let power = crate::float::F32::from(max_power_mw);
+        let power_bits = power.to_bits();
         for offset in [0x9e0, 0x2a04] {
-            self.0[offset..offset + 4].copy_from_slice(&power.to_le_bytes());
+            self.0[offset..offset + 4].copy_from_slice(&power_bits.to_le_bytes());
         }
+        let neg_inv_kw = (-crate::f32!(1000.0) / power).to_bits();
+        self.0[POWER_SCALE_OFFSET..POWER_SCALE_OFFSET + 4]
+            .copy_from_slice(&neg_inv_kw.to_le_bytes());
         self.0[CONFIG_STATUS_POINTER..CONFIG_STATUS_POINTER + 8]
             .copy_from_slice(&(config_va + 0x80).to_le_bytes());
         self.0[AON_POINTER..AON_POINTER + 8].copy_from_slice(&aon_va.to_le_bytes());
         self.0[ENTROPY..ENTROPY + 4].copy_from_slice(&entropy.to_le_bytes());
+    }
+
+    pub(crate) fn apply_chip(&mut self, chip: &Chip) -> Result {
+        for &(offset, _, repeat) in chip.power_config_words {
+            let end = offset.checked_add(4 * repeat).ok_or(EINVAL)?;
+            if offset <= POWER_SCALE_OFFSET && POWER_SCALE_OFFSET < end {
+                return Err(EINVAL);
+            }
+        }
+        overlay_words(&mut self.0, chip.power_config_words)
     }
 }
 

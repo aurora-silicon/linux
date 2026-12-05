@@ -19,6 +19,7 @@
 
 	aliases {
 		ethernet0 = &ethernet0;
+		sep = &sep;
 	};
 };
 
@@ -97,22 +98,6 @@
 	};
 };
 
-&aop_mbox {
-       status = "okay";
-};
-
-&aop_dart {
-       status = "okay";
-};
-
-&aop_admac {
-       status = "okay";
-};
-
-&aop {
-	status = "okay";
-};
-
 &sep {
 	status = "okay";
 };
@@ -150,3 +135,8 @@
 &isp {
 	apple,platform-id = <2>;
 };
+
+/* One fan on the 2-port model, from the product spec, not an ADT. */
+#include "hwmon-fan.dtsi"
+
+#include "t8103-j457-control.dtsi"

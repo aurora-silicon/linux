@@ -46,10 +46,10 @@ static void start(struct ave_ctx *ctx)
 
 static void frame(struct ave_ctx *ctx, unsigned int slot, bool force)
 {
-	struct vb2_v4l2_buffer src;
+	struct vb2_v4l2_buffer src = {};
 
 	assert(ave_cmd_process(ctx, slot, &src, 0x10012340000ULL,
-			       ctx->sess->p.bitrate, force) == 0);
+			       ctx->sess->p.bitrate, force, false) == 0);
 }
 
 #ifndef TEST_BASELINE
@@ -65,9 +65,9 @@ static void facts(void)
 	assert(!ave_layout_for_crc(0xffffffff));
 	assert(!ave_layout_for_crc(0x2ce7359e));
 	assert(ave_layout_for_crc(0x69c54454) == &ave_layout_9003_78_0);
-	assert(ave_fw_check_build(&dev) == -ENOTSUPP);
+	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
 	dev.text_crc = 0x69c54454;
-	assert(ave_fw_check_build(&dev) == -ENOTSUPP);
+	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(ave_fw_check_build(&dev) == 0);
 	struct ave_variant probe_only = test_variant;
@@ -75,7 +75,7 @@ static void facts(void)
 	probe_only.boot_qualified = false;
 	probe_only.regs = NULL;
 	dev.variant = &probe_only;
-	assert(ave_fw_check_build(&dev) == -ENOTSUPP);
+	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
 	dev.variant = &test_variant;
 	dev.layout = &ave_layout_26a428;
 
@@ -138,23 +138,64 @@ static void facts(void)
 		unsigned int before = submissions;
 
 		assert(ave_cmd_process(&ctx, session.p.slots, NULL, 0,
-				       session.p.bitrate, false) == -EINVAL);
+				       session.p.bitrate, false, false) == -EINVAL);
 
 		assert(ave_cmd_process(&ctx, 0, NULL, 0, session.p.bitrate,
-				       true) == -EOPNOTSUPP);
-		assert(ave_cmd_process(&ctx, 0, NULL, 0, 12000000, false) ==
+				       true, false) == -EOPNOTSUPP);
+		assert(ave_cmd_process(&ctx, 0, NULL, 0, 12000000, false, false) ==
 		       -EOPNOTSUPP);
 		assert(submissions == before);
 		dev.sessions[0] = &ctx;
 		put_unaligned_le64(session.client, reply + 0x10);
 		put_unaligned_le32(0x17, reply + 0x20);
-		ave_sess_reply(&dev, reply, sizeof(reply));
+		struct ave_reply decoded;
+
+		assert(dev.layout->abi->parse_reply(dev.layout->abi, reply,
+						    sizeof(reply),
+						    &decoded) == 0);
+		ave_sess_reply(&dev, &decoded);
 		assert(!session.slot[4].busy && session.slot[4].done);
 		assert(ctx.ready == (int)codec);
 		dev.sessions[0] = NULL;
 		ave_sess_free_bufs(&dev, &session);
 		memset(&session, 0, sizeof(session));
 	}
+	dev.layout = &ave_layout_26b123;
+	for (unsigned int codec = 1; codec <= 2; codec++) {
+		u32 d = codec == 1 ? 0 : 0x7a8;
+		struct vb2_v4l2_buffer src = {};
+
+		params(&session.p, codec, 1280, 720);
+		session.p.bframes = false;
+		session.p.reorder_off = true;
+		session.p.refs = 2;
+		session.p.slots = 3;
+		session.p.bitrate = 8000000;
+		session.p.limit_bytes = 2000000;
+		start(&ctx);
+		frame(&ctx, 0, true);
+		assert(wire_len == (codec == 1 ? 0x6e08U : 0x78c8U));
+		assert(get_unaligned_le32(wire + 0x1338 + d) == 8000000U);
+		assert(get_unaligned_le32(wire + 0x1340 + d) == 1U);
+		assert(get_unaligned_le64(wire + 0x1348 + d) == 0x416e848000000000ULL);
+		assert(get_unaligned_le64(wire + 0x1350 + d) == 0x3ff0000000000000ULL);
+		assert(get_unaligned_le32(wire + 0x1370 + d) == 1U);
+		assert(get_unaligned_le32(wire + 0x29d8 + d) == 2U);
+		assert(get_unaligned_le32(wire + 0x29dc + d) == 0xffffffffU);
+		assert(ave_cmd_process(&ctx, 1, &src, 0x8f0000000ULL,
+				       2000000U, false, false) == 0);
+		assert(session.slot[1].src == &src);
+		assert(session.slot[1].bitrate == 2000000U);
+		assert(get_unaligned_le32(wire + 0x1338 + d) == 2000000U);
+		assert(get_unaligned_le32(wire + 0x1340 + d) == 1U);
+		assert(get_unaligned_le64(wire + 0x1348 + d) == 0x414e848000000000ULL);
+		assert(get_unaligned_le32(wire + 0x1370 + d) == 0U);
+		assert(get_unaligned_le32(wire + 0x29d8 + d) == 0U);
+		assert(get_unaligned_le32(wire + 0x29dc + d) == 0xffffffffU);
+		ave_sess_free_bufs(&dev, &session);
+		memset(&session, 0, sizeof(session));
+	}
+	dev.layout = &ave_layout_26a428;
 	for (unsigned int codec = 1; codec <= 2; codec++) {
 		params(&session.p, codec, 1920, 1080);
 		session.p.rc_mode = 3;
@@ -236,7 +277,7 @@ int main(int argc, char **argv)
 {
 	struct ave_dev dev = {
 		.variant = &test_variant,
-#ifndef TEST_BASELINE
+#ifdef TEST_LAYOUT
 		.layout = &ave_layout_9003_78_0,
 #endif
 	};
@@ -326,8 +367,10 @@ int main(int argc, char **argv)
 			session.p.coded_cap = session.p.coded_cap * 5 / 4;
 		if (session.p.rc_mode == 3) {
 			session.p.max_qp = 48;
-			session.p.coded_cap = session.p.initial_qp == 40 ? 0x3a4000 :
-					     session.p.initial_qp == 28 ? 0x458000 : 0x5fc000;
+			session.p.coded_cap =
+				session.p.initial_qp == 40 ? 0x3a4000 :
+				session.p.initial_qp == 28 ? 0x458000 :
+							     0x5fc000;
 		}
 #endif
 		start(&ctx);

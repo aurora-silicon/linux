@@ -91,6 +91,8 @@ static ssize_t iommu_map_sgtable(void *domain,u64 dva,struct sg_table *map,int f
 {assert(domain && dva==0x8000 && map->sgl && flags==3);maps++;return SZ_16K;}
 static size_t iommu_unmap(void *domain,u64 dva,size_t size)
 {assert(domain && dva==0x8000 && size==SZ_16K);unmaps++;return size;}
+/* No thread waits for the channels to go idle in this single-threaded control. */
+static void iomfb_channels_idle_wake(struct apple_dcp *d){(void)d;}
 '''
     # dev logging in the DMA helper has no local 'dev', unlike the dispatcher.
     unmap = block(template, 'static bool dcpep_unmap_piodma(')
@@ -203,9 +205,17 @@ def brightness_takeover(root):
     prefix = prefix.replace('static inline ', 'static inline __attribute__((unused)) ')
     functions = '\n'.join(block(source, marker) for marker in (
         'static bool dcp_backlight_desktop(', 'static int dcp_get_brightness(',
-        'static void dcp_backlight_sync_hint(',
+        'void dcp_backlight_presented(', 'static void dcp_backlight_sync_hint(',
         'int dcp_backlight_register(', 'static int dcp_set_brightness(',
         'static bool dcp_backlight_controls_device('))
+    # The 14.7 panel's nits policy and class operations (an M3 internal
+    # panel) never run on the desktop panel.
+    if 'static bool dcp_backlight_presents_nits(' in source:
+        functions = ('static bool iomfb_v14_7_panel_nits(struct apple_dcp *d) '
+                     '{(void)d;return false;}\n'
+                     'static const int dcp_backlight_ops_v14;\n' +
+                     block(source, 'static bool dcp_backlight_presents_nits(') +
+                     '\n' + functions)
     return prefix + r'''
 #include <stddef.h>
 #include <string.h>
@@ -213,7 +223,10 @@ def brightness_takeover(root):
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
 #define DCP_FIRMWARE_H17P 1
+#define DCP_FIRMWARE_V_27_0 6
 #define DCP_IOMFB_METHODS_H17G 7
+static bool v27_keep_level = true;
+static bool pm_suspend_via_firmware(void) {return false;}
 #define MAX_BRIGHTNESS_PART2 510U
 #define BACKLIGHT_PLATFORM 1
 #define BACKLIGHT_SCALE_LINEAR 1
@@ -231,9 +244,11 @@ struct device {int unused;};
 struct backlight_properties {int type,brightness,max_brightness,scale,state;};
 struct backlight_device {struct backlight_properties props;void *data;bool ops_lock;};
 struct apple_dcp {
-    int fw_compat;bool quiescing;
+    int fw_compat;bool quiescing,crashed;
     struct {int iomfb_method_profile;} hw;
-    struct {u32 maximum,nits,dac;bool update;struct backlight_device *bl_dev;} brightness;
+    struct {u32 maximum,nits,dac;bool update;struct backlight_device *bl_dev;
+        u32 level,fade_from,fade_to;bool fading;unsigned long fade_start;int fade_work;
+        struct dcp_bl_presented presented;} brightness;
     struct {bool lock;struct dcp_backlight_state state;unsigned long fade_start;
         int fade_work;void (*kick)(struct apple_dcp *);} backlight;
     struct {bool inherited_brightness_valid;u32 inherited_brightness;} *desktop;
@@ -259,8 +274,7 @@ static const int dcp_backlight_ops;
 static void *bl_get_data(struct backlight_device *bd) {return bd->data;}
 static bool iomfb_is_m4(struct apple_dcp *d) {(void)d;return false;}
 bool dcp_backlight_active(struct apple_dcp *d) {(void)d;return false;}
-static unsigned notify_count;
-static void dcp_backlight_notify(struct apple_dcp *d) {(void)d;notify_count++;}
+static void dcp_backlight_notify(struct apple_dcp *d) {(void)d;}
 static void dcp_backlight_desktop_kick(struct apple_dcp *d) {(void)d;}
 static void dcp_backlight_kick(struct apple_dcp *d) {(void)d;}
 static unsigned fades;
@@ -280,6 +294,10 @@ static u32 calculate_dac(struct apple_dcp *d,int nits) {(void)d;(void)nits;asser
 static int drm_modeset_lock_single_interruptible(int *p) {(void)p;assert(false);return 0;}
 static void drm_modeset_unlock(int *p) {(void)p;assert(false);}
 static int dcp_backlight_update(struct apple_dcp *d) {(void)d;assert(false);return 0;}
+/* The DAC fade (M1/M2 firmware) never runs on the desktop panel. */
+#define system_freezable_wq NULL
+static bool dcp_dac_fade_starts(struct apple_dcp *d,u32 nits) {(void)d;(void)nits;assert(false);return false;}
+static void mod_delayed_work(void *q,int *w,unsigned delay) {(void)q;(void)w;(void)delay;assert(false);}
 ''' + functions + r'''
 int main(void)
 {
@@ -320,6 +338,31 @@ int main(void)
     inject_user=true;dcp_backlight_sync_hint(&d);
     assert(d.backlight.state.controlled && d.backlight.state.target==450);
     assert(registered.props.brightness==450 && !registered.ops_lock);
+    /*
+     * DAC firmware (J414s, 13.5): the report of the loader's level until a
+     * present, then the presented level, through a display power cycle whose
+     * power-off report of 0 is not followed by one for the lit panel.
+     */
+    struct apple_dcp dac={.fw_compat=0,.brightness={.maximum=500,.nits=140}};
+    struct backlight_device dac_bl={.data=&dac};
+    assert(dcp_get_brightness(&dac_bl)==140);
+    dcp_backlight_presented(&dac,500);
+    assert(dcp_get_brightness(&dac_bl)==500);
+    dcp_backlight_presented(&dac,0);dac.brightness.nits=0;
+    assert(dcp_get_brightness(&dac_bl)==0);
+    dcp_backlight_presented(&dac,500);
+    assert(dcp_get_brightness(&dac_bl)==500 && !dac.backlight.lock);
+    /*
+     * A crashed processor discards every present: no level is reported, and
+     * a new level is refused without changing the requested one.
+     */
+    struct dcp_backlight_state before=d.backlight.state;
+    d.crashed=true;registered.props.brightness=200;
+    assert(dcp_get_brightness(&registered)==-EIO);
+    assert(dcp_set_brightness(&registered)==-EIO);
+    assert(!memcmp(&before,&d.backlight.state,sizeof(before)) && !d.backlight.lock);
+    d.crashed=false;
+    assert(!dcp_set_brightness(&registered) && d.backlight.state.target==200);
     return 0;
 }
 '''
@@ -384,7 +427,8 @@ def panel_identity(root, output=None):
     backend = (root / 'drivers/gpu/drm/apple/iomfb_v26_6_desktop.c').read_text()
     dictionary = block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'static int parse_panel_edid_value(')
     dictionary += block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'int parse_panel_edid_data(')
-    dictionary += block(backend, 'struct dcp_dict_passthrough_req_v26_6 {')+';\n'
+    # The dictionary record is shared with firmware 27's analytics event.
+    dictionary += block((root/'drivers/gpu/drm/apple/iomfb.h').read_text(), 'struct dcp_dict_passthrough_req {')+';\n'
     dictionary += block(backend, 'static bool trampoline_panel_dictionary_v26_6(')
     dictionary += block(backend, 'static bool iomfb_check_callback_exact_v26_6_desktop(')
     dictionary += '\n#define iomfb_check_callback_v26_6_desktop iomfb_check_callback_exact_v26_6_desktop\n'
@@ -401,13 +445,16 @@ def panel_identity(root, output=None):
 #ifndef READ_ONCE
 #define READ_ONCE(x) (x)
 #endif
+''' + block((root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text(), 'struct dcp_panel_identity {') + r''';
 struct apple_dcp {
-    int fw_compat;bool has_panel;struct {bool lock;} metadata;
-    struct {struct dcp_display_metadata panel_metadata, panel_adt_identity;u64 panel_metadata_generation;bool panel_metadata_valid;u8 panel_raw_edid[4096];size_t panel_raw_edid_size;} *desktop;
-    struct {u32 width_mm,height_mm,peak_nits;} panel;void *connector;
+    int fw_compat;bool has_panel;struct {bool no_fw27_panel_pq;} hw;struct {bool lock;} metadata;
+    struct dcp_panel_identity *panel_identity;
+    struct {u32 width_mm,height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
 };
-static unsigned notifications;
+static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}
+/* 27 stands for DCP_FIRMWARE_V_27_0 here. */
+static bool dcp_fw_panel_decodes_pq(struct apple_dcp *d) {return !(d->fw_compat == 27 && d->hw.no_fw27_panel_pq);}
 static void dcp_queue_hotplug(void *con) {assert(con);notifications++;}
 ''' + helpers + dictionary + '\nstatic const u8 attributes[]={'+','.join(map(str,raw))+'};\n' + 'static const u8 product[]={'+','.join(map(str,product))+'};\n' + 'static const u8 minimal[]={'+','.join(map(str,minimal))+'};\n' + r'''
 int main(int argc, char **argv)
@@ -420,7 +467,7 @@ int main(int argc, char **argv)
     assert(!strcmp(metadata.name,"Synthetic Int"));
     /* Optional color/date fields are absent; timings come from the catalog. */
     struct apple_dcp d={.fw_compat=5,.has_panel=true,.panel={345,223},.connector=&d};
-    __typeof__(*d.desktop) desktop={0};d.desktop=&desktop;
+    __typeof__(*d.panel_identity) desktop={0};d.panel_identity=&desktop;
     struct dcp_display_mode modes[3]={0};
     for(unsigned i=0;i<3;i++)modes[i].mode=(struct drm_display_mode){.clock=i==0?1080005:i==1?540005:432000,
         .hdisplay=3456,.hsync_start=3500,.hsync_end=3550,.htotal=4000,
@@ -428,13 +475,24 @@ int main(int argc, char **argv)
         .flags=DRM_MODE_FLAG_PHSYNC|DRM_MODE_FLAG_PVSYNC,.type=i==0?DRM_MODE_TYPE_PREFERRED:0};
     modes[0].vrr=true;modes[0].min_vrr=24U<<16;modes[0].max_vrr=120U<<16;
     u64 generation=99;
-    desktop.panel_adt_identity=(struct dcp_display_metadata){.manufacturer="APP",.product=0x616};
+    desktop.adt=(struct dcp_display_metadata){.manufacturer="APP",.product=0x616};
     /* A peak above the SDR range adds the HDR block: 1600 cd/m2 is code 160. */
     d.panel.peak_nits=1600;
     const struct drm_edid *hdr=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(hdr) && drm_edid_valid(hdr) && hdr->size==256);
     assert(!memcmp(hdr->cta,"\x02\x03\x0f\x00\xe3\x05\x80\x00\xe6\x06\x05\x01\xa0\xa0\x00",15));
     drm_edid_free(hdr);
+    /* Firmware 27 with no_fw27_panel_pq omits the HDR block; without the quirk it stays. */
+    d.fw_compat=27;
+    const struct drm_edid *fw27_ok=dcp_panel_edid_snapshot(&d,modes,3,&generation);
+    assert(!IS_ERR(fw27_ok) && drm_edid_valid(fw27_ok) && fw27_ok->size==256);
+    drm_edid_free(fw27_ok);
+    d.hw.no_fw27_panel_pq=true;
+    const struct drm_edid *nopq=dcp_panel_edid_snapshot(&d,modes,3,&generation);
+    assert(!IS_ERR(nopq) && drm_edid_valid(nopq) && nopq->size==128);
+    drm_edid_free(nopq);
+    d.hw.no_fw27_panel_pq=false;
+    d.fw_compat=5;
     d.panel.peak_nits=0;
     const struct drm_edid *fallback=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(fallback) && drm_edid_valid(fallback) && fallback->size==128);
@@ -448,7 +506,7 @@ int main(int argc, char **argv)
     };
     for(unsigned form=0;form<3;form++) {
         desktop=(__typeof__(desktop)){0};notifications=0;
-        struct dcp_dict_passthrough_req_v26_6 wire={0};u32 result=0;
+        struct dcp_dict_passthrough_req wire={0};u32 result=0;
         strcpy((char *)wire.key,form?"ProductAttributes":"DisplayAttributes");
         const u8 *data=form==2?minimal:form?product:attributes;
         size_t size=form==2?sizeof(minimal):form?sizeof(product):sizeof(attributes);
@@ -465,9 +523,9 @@ int main(int argc, char **argv)
         assert(iomfb_check_callback_v26_6_desktop(413,sizeof(service),4));
         assert(!iomfb_check_callback_v26_6_desktop(413,sizeof(service)-1,4));
         assert(handlers[413](&d,413,&result,service) && result==1);
-        assert(desktop.panel_metadata_valid && notifications==1);
-        assert(desktop.panel_metadata.serial==(form==2?0:metadata.serial));
-        assert(!strcmp(desktop.panel_metadata.manufacturer,"TST"));
+        assert(desktop.metadata_valid && notifications==1);
+        assert(desktop.metadata.serial==(form==2?0:metadata.serial));
+        assert(!strcmp(desktop.metadata.manufacturer,"TST"));
         if(form==2) {
             const struct drm_edid *minimal_edid=dcp_panel_edid_snapshot(&d,modes,3,&generation);
             assert(!IS_ERR(minimal_edid) && drm_edid_valid(minimal_edid));
@@ -483,7 +541,7 @@ int main(int argc, char **argv)
     }
     desktop=(__typeof__(desktop)){0};notifications=0;
     dcp_panel_metadata_replace(&d,&metadata);
-    assert(notifications==1 && desktop.panel_metadata_valid);
+    assert(notifications==1 && desktop.metadata_valid);
     const struct drm_edid *edid=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(edid) && drm_edid_valid(edid) && dcp_panel_metadata_current(&d,generation));
     const u8 *bytes=(const void *)&edid->raw;
@@ -506,7 +564,7 @@ int main(int argc, char **argv)
     /* A real EDID replaces the fallback; invalid replacement preserves it. */
     u8 real[128];memcpy(real,bytes,128);real[12]^=1;real[127]^=1;
     dcp_panel_edid_receive(&d,real,sizeof(real));
-    assert(desktop.panel_raw_edid_size==128);
+    assert(desktop.raw_edid_size==128);
     u8 nested[148]={0};u32 word;
     word=0xd3;memcpy(nested,&word,4);word=0x01000001;memcpy(nested+4,&word,4);
     word=0x09000004;memcpy(nested+8,&word,4);memcpy(nested+12,"EDID",4);
@@ -515,7 +573,7 @@ int main(int argc, char **argv)
     assert(!parse_panel_edid_data(nested,sizeof(nested),&nested_raw,&nested_size));
     assert(nested_size==128 && !memcmp(nested_raw,real,128));
     dcp_panel_edid_receive(&d,nested,sizeof(nested));
-    generation=desktop.panel_metadata_generation;
+    generation=desktop.generation;
     const struct drm_edid *copied=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(copied) && !memcmp(&copied->raw,real,128));drm_edid_free(copied);
     unsigned previous=notifications;
@@ -526,7 +584,7 @@ int main(int argc, char **argv)
     for(unsigned j=0;j<127;j++)real[127]-=real[j];
     assert(!dcp_panel_edid_has_identity(real));
     dcp_panel_edid_receive(&d,real,sizeof(real));assert(notifications==previous);
-    desktop.panel_raw_edid_size=0;notifications=1;
+    desktop.raw_edid_size=0;notifications=1;
     drm_edid_free(edid);
     /* Repeated and partial dictionaries cannot trigger monitor/brightness restore loops. */
     for(unsigned repeat=0;repeat<32;repeat++) {
@@ -537,17 +595,20 @@ int main(int argc, char **argv)
     struct dcp_display_metadata partial={.manufacturer="TST",.product=42};
     dcp_panel_metadata_replace(&d,&partial);
     assert(dcp_panel_metadata_current(&d,generation) && notifications==1);
-    assert(desktop.panel_metadata.serial==metadata.serial);
+    assert(desktop.metadata.serial==metadata.serial);
     metadata.serial++;
     dcp_panel_metadata_replace(&d,&metadata);
     assert(!dcp_panel_metadata_current(&d,generation) && notifications==2);
     edid=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(edid) && dcp_panel_metadata_current(&d,generation));
     drm_edid_free(edid);
-    /* Another firmware/profile cannot publish a desktop panel identity. */
+    /* Any firmware's internal panel takes its identity; no identity, nothing published. */
     desktop=(__typeof__(desktop)){0};d.fw_compat=2;dcp_panel_metadata_replace(&d,&metadata);
-    assert(!desktop.panel_metadata_valid);
-    metadata.manufacturer[0]='?';assert(IS_ERR(dcp_panel_edid(&metadata,modes,3,345,223)));
+    assert(desktop.metadata_valid && !strcmp(desktop.metadata.manufacturer,"TST"));
+    desktop=(__typeof__(desktop)){0};d.panel_identity=NULL;dcp_panel_metadata_replace(&d,&metadata);
+    assert(!desktop.metadata_valid && !dcp_panel_metadata_current(&d,0));
+    assert(PTR_ERR(dcp_panel_edid_snapshot(&d,modes,3,&generation))==-ENODEV);
+    metadata.manufacturer[0]='?';assert(IS_ERR(dcp_panel_edid(&metadata,NULL,modes,3,345,223)));
     return 0;
 }
 '''
@@ -570,22 +631,28 @@ def powerlog_framing(root):
     system = (root / 'drivers/gpu/drm/apple/systemep.c').read_text()
     prefix = f['prefix'] + f['metadata'] + f['epoch'].replace('static inline ', 'static inline __attribute__((unused)) ') + f['header'] + f['edid_header'] + f['parser']
     prefix += block(header, 'struct dcp_system_ev_mnits {') + ';\n'
+    prefix += '#define __le64 u64\n#define EPIC_SERVICE_CALL_MAGIC 0x69706378\n'
     prefix += block(afkh, 'struct epic_compact_sub_hdr {') + ';\n'
     prefix += block(afkh, 'struct epic_compact_desc {') + ';\n'
+    prefix += block(afkh, 'struct epic_service_call {') + ' __attribute__((packed));\n'
     prefix += '#undef kfree\n#define kfree(p) free((void *)(p))\n#define pr_err(...) ((void)0)\n'
     prefix += block(parser, 'int parse_system_log_mnits(')
+    prefix += block(parser, 'int parse_system_log_mnits_pairs(')
     prefix += r'''
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
+#define DCP_FIRMWARE_V_27_0 6
 #define DCP_IOMFB_METHODS_H17G 7
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define dev_dbg(...) ((void)0)
+#define dev_info(...) ((void)0)
 #define dev_warn(...) ((void)0)
-#define __le64 u64
 #define EPIC_SUBTYPE_STD_SERVICE 0xc0
 enum epic_subtype { REPORT = 0xc0 };
-struct apple_dcp {void *dev;int fw_compat;struct {int iomfb_method_profile;} hw;struct {u32 nits;} brightness;};
+struct work_struct { unsigned scheduled; };
+static void __attribute__((unused)) schedule_work(struct work_struct *w) { w->scheduled++; }
+struct apple_dcp {void *dev;int fw_compat;struct {int iomfb_method_profile;} hw;struct {u32 nits,maximum;void *bl_dev;} brightness;struct work_struct bl_register_wq;};
 struct apple_epic_service;
 struct apple_dcp_afkep {struct apple_dcp *dcp;unsigned endpoint;struct apple_epic_service *service;};
 struct apple_epic_service_ops {int (*report)(struct apple_epic_service *,enum epic_subtype,const void *,size_t);};
@@ -605,10 +672,20 @@ static void afk_recv_handle_compact_call(struct apple_dcp_afkep *e,u16 id,const 
 {(void)e;(void)id;(void)p;(void)n;assert(false);}
 static void afk_recv_handle_compact_reply(struct apple_dcp_afkep *e,u16 id,u8 t,const void *p,size_t n)
 {(void)e;(void)id;(void)t;(void)p;(void)n;assert(false);}
+static unsigned call_reports;static u32 call_magic,call_cmd;
+static int call_report_cb(struct apple_epic_service *s,enum epic_subtype t,const void *p,size_t n)
+{
+    const struct epic_service_call *c=p;
+    (void)s;(void)t;
+    assert(n==sizeof(*c)+0x10);
+    call_reports++;call_magic=get_unaligned_le32(&c->magic);call_cmd=get_unaligned_le32(&c->command);
+    return 0;
+}
 '''
     functions = '\n'.join(block(source, name) for source, name in (
         (system, 'static int powerlog_report('),
         (afk, 'static bool afk_compact_report_dictionary('),
+        (afk, 'static bool afk_compact_report_service_call('),
         (afk, 'static void afk_recv_compact_message(')))
     return prefix + '\n' + functions + '\nstatic const u8 report[]={'+','.join(map(str,raw))+'};\n' + r'''
 int main(void)
@@ -632,6 +709,46 @@ int main(void)
     memcpy(wire+16,report,8);
     afk_recv_compact_message(&ep,3,wire,23);
     assert(hints==2 && !service.users);
+    /* Headerless pairs, after the descriptor, on the desktop firmware only. */
+    struct dcp_system_ev_mnits mnits;
+    assert(!parse_system_log_mnits_pairs(report+8,sizeof(report)-8,&mnits));
+    assert(mnits.millinits==123000 && mnits.idac==42 && mnits.timestamp==1234);
+    hint=0;memset(wire+16,0,8);memcpy(wire+24,report+8,sizeof(report)-8);
+    afk_recv_compact_message(&ep,3,wire,sizeof(wire)-8);
+    assert(hints==3 && hint==123000 && !service.users);
+    d.fw_compat=DCP_FIRMWARE_H17P;
+    afk_recv_compact_message(&ep,3,wire,sizeof(wire)-8);
+    assert(hints==3 && !service.users);
+    d.fw_compat=DCP_FIRMWARE_V_27_0;
+    afk_recv_compact_message(&ep,3,wire,sizeof(wire)-8);
+    assert(hints==3 && !service.users);
+    d.fw_compat=DCP_FIRMWARE_V_26_6_DESKTOP;
+    /* The first key without its value gives no reading. */
+    afk_recv_compact_message(&ep,3,wire,24+12);
+    assert(hints==3 && !service.users);
+    /* Firmware 27 takes a framed report's hint as H17P does. */
+    d.fw_compat=DCP_FIRMWARE_V_27_0;hint=0;
+    memcpy(wire+16,report,sizeof(report));
+    afk_recv_compact_message(&ep,3,wire,16+sizeof(report));
+    assert(hints==4 && hint==123000 && !service.users);
+    /* Bare and descriptor-wrapped EPIC service-call reports both preserve their header. */
+    {
+        u8 cwire[16+sizeof(struct epic_compact_desc)+sizeof(struct epic_service_call)+0x10]={0};
+        struct epic_compact_sub_hdr *csub=(void *)(cwire+8);
+        struct epic_service_call *ccall=(void *)(cwire+16);
+        csub->category=0;csub->type=EPIC_SUBTYPE_STD_SERVICE;
+        ops.report=call_report_cb;
+        ccall->group=2;ccall->command=3;ccall->data_len=0x10;
+        ccall->magic=EPIC_SERVICE_CALL_MAGIC;
+        afk_recv_compact_message(&ep,3,cwire,16+sizeof(*ccall)+0x10);
+        assert(call_reports==1 && call_magic==EPIC_SERVICE_CALL_MAGIC && call_cmd==3 && !service.users);
+        memset(cwire+16,0,sizeof(cwire)-16);
+        ccall=(void *)(cwire+16+sizeof(struct epic_compact_desc));
+        ccall->group=2;ccall->command=4;ccall->data_len=0x10;
+        ccall->magic=EPIC_SERVICE_CALL_MAGIC;
+        afk_recv_compact_message(&ep,3,cwire,sizeof(cwire));
+        assert(call_reports==2 && call_magic==EPIC_SERVICE_CALL_MAGIC && call_cmd==4 && !service.users);
+    }
     return 0;
 }
 '''
@@ -741,8 +858,12 @@ def adt_identity(root):
         return bytes(out)+b''.join(children)
     panel=node({'product-id':42,'vendor-id':0x5274,'width-mm':345,'height-mm':223,
                 'serial-number':b'SYNTHETIC-PANEL','name':b'panel\0'})
+    # A synthetic potential headroom of 6.5; a nested node of that name is no
+    # panel backlight and must not override it.
+    backlight=node({'name':b'backlight\0','EDRPotentialHeadroom':0x68000},
+                   [node({'name':b'backlight\0','EDRPotentialHeadroom':0x10000})])
     data=node({'name':b'device-tree\0'},[node({'name':b'product\0'},[panel]),
-              node({'name':b'chosen\0','serial-number':b'PRIVATE-MACHINE'})])
+              node({'name':b'chosen\0','serial-number':b'PRIVATE-MACHINE'}),backlight])
     base=root/'drivers/gpu/drm/apple'
     source=(base/'dcp-panel-adt.c').read_text()
     source='\n'.join(l for l in source.splitlines() if not l.startswith('#include'))
@@ -754,8 +875,9 @@ def adt_identity(root):
 #include <stddef.h>
 #include <string.h>
 #include <errno.h>
-typedef uint8_t u8;typedef uint32_t u32;
+typedef uint8_t u8;typedef uint32_t u32;typedef int32_t s32;typedef int64_t s64;
 #define U16_MAX UINT16_MAX
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define SZ_16M (16U<<20)
 #define ALIGN(x,n) (((x)+(n)-1)&~((n)-1))
 #define ERR_PTR(x) ((void *)(intptr_t)(x))
@@ -763,7 +885,9 @@ typedef uint8_t u8;typedef uint32_t u32;
 #define IS_ERR(x) ((uintptr_t)(x)>(uintptr_t)-4096)
 static u32 get_unaligned_le32(const void *p) {u32 n;memcpy(&n,p,4);return n;}
 '''
-    code+=block((base/'dcp-display-metadata.h').read_text(),'struct dcp_display_metadata {')+';\n'
+    metadata=(base/'dcp-display-metadata.h').read_text()
+    code+=block(metadata,'struct dcp_display_metadata {')+';\n'
+    code+=block(metadata,'enum dcp_panel_gamut {')+';\n'
     code+=block(header,'struct dcp_panel_adt {')+';\n'+source
     code+='static const u8 fixture[]={'+','.join(map(str,data))+'};\n'
     return code+r'''
@@ -774,6 +898,7 @@ int main(void)
     assert(panel.found && panel.width_mm==345 && panel.height_mm==223);
     assert(!strcmp(panel.identity.manufacturer,"TST") && panel.identity.product==42);
     assert(panel.identity.serial && panel.identity.serial==dcp_adt_serial((const u8 *)"SYNTHETIC-PANEL",15));
+    assert(panel.edr_potential_headroom==0x68000);
     for(unsigned n=0;n<sizeof(fixture);n++) {
         struct dcp_panel_adt old=panel;
         assert(dcp_panel_adt_parse(fixture,n,&panel)<0);
@@ -793,7 +918,8 @@ def brightness_notifications(root):
     source=(root/'drivers/gpu/drm/apple/dcp_backlight.c').read_text()
     functions='\n'.join(block(source,name) for name in (
         'static void dcp_backlight_notify_work(', 'static void dcp_backlight_notify_release(', 'static void dcp_backlight_notify(',
-        'static bool dcp_backlight_desktop(', 'void dcp_backlight_desktop_finish(',
+        'static bool dcp_backlight_desktop(', 'static unsigned int dcp_backlight_retry_delay_locked(',
+        'void dcp_backlight_desktop_finish(',
         'void dcp_backlight_stop('))
     return prefix+r'''
 #include <stddef.h>
@@ -807,15 +933,18 @@ def brightness_notifications(root):
 #define KOBJ_CHANGE 1
 #define system_dfl_wq NULL
 #define msecs_to_jiffies(x) (x)
+#define lockdep_assert_held(p) assert(*(p))
+static unsigned warned;
+#define dev_warn_ratelimited(dev,...) do {(void)(dev);warned++;} while(0)
 struct work_struct {int unused;};
 struct backlight_device {struct {int kobj;} dev;struct {u32 brightness;} props;};
 struct apple_dcp {
-    int fw_compat;bool quiescing,crashed;
-    struct {struct backlight_device *bl_dev;} brightness;
+    int fw_compat;bool quiescing,crashed;void *dev;
+    struct {struct backlight_device *bl_dev;int fade_work;} brightness;
     struct {bool lock;struct dcp_backlight_state state;struct work_struct notify_work;int fade_work,retry_work;} backlight;
     struct {struct dcp_backlight_swap backlight;} *desktop;
 };
-static unsigned events,brightness,actual,kicks,cancelled,delayed_cancelled;
+static unsigned events,brightness,actual,kicks,cancelled,delayed_cancelled,scheduled,retry_delay;
 static void cancel_delayed_work_sync(int *work) {(void)work;delayed_cancelled++;}
 static void cancel_work_sync(struct work_struct *w) {(void)w;cancelled++;}
 static void kobject_uevent_env(int *k,int action,char **env)
@@ -825,7 +954,7 @@ static void sysfs_notify(int *k,void *dir,const char *name)
 static void dcp_backlight_notify_work(struct work_struct *);
 static void schedule_work(struct work_struct *w) {dcp_backlight_notify_work(w);}
 static void dcp_backlight_kick(struct apple_dcp *d) {assert(!d->backlight.lock);kicks++;}
-static void mod_delayed_work(void *q,int *w,unsigned delay) {(void)q;(void)w;assert(delay);}
+static void mod_delayed_work(void *q,int *w,unsigned delay) {(void)q;(void)w;assert(delay);retry_delay=delay;scheduled++;}
 '''+functions+r'''
 int main(void)
 {
@@ -845,12 +974,31 @@ int main(void)
     assert(!dcp_bl_request(&d.backlight.state,250,false,false));
     assert(!dcp_bl_swap_prepare(&d.backlight.state,&desktop.backlight,9,true));
     dcp_backlight_desktop_finish(&d,9,true,false);assert(events==1);
+    /* A refused present is presented again after the base delay, without a warning. */
+    assert(scheduled==1 && retry_delay==DCP_BL_RETRY_BASE_MS && !warned && !kicks);
+    /* Each refusal doubles the delay. The one that ends the budget warns; later ones do not. */
+    for(unsigned n=1;n<=DCP_BL_RETRY_MAX+2;n++) {
+        assert(!dcp_bl_swap_prepare(&d.backlight.state,&desktop.backlight,9+n,true));
+        retry_delay=0;dcp_backlight_desktop_finish(&d,9+n,true,false);
+        assert(retry_delay==(n<DCP_BL_RETRY_MAX?DCP_BL_RETRY_BASE_MS<<n:0));
+        assert(warned==(n>=DCP_BL_RETRY_MAX));
+    }
+    assert(scheduled==DCP_BL_RETRY_MAX && d.backlight.state.refused==DCP_BL_RETRY_MAX+3);
+    assert(events==1 && !kicks && d.backlight.state.dirty);
+    /* A new request has its own budget and its own warning. */
+    assert(!dcp_bl_request(&d.backlight.state,300,false,false));
+    for(unsigned n=0;n<=DCP_BL_RETRY_MAX;n++) {
+        assert(warned==1);
+        assert(!dcp_bl_swap_prepare(&d.backlight.state,&desktop.backlight,20+n,true));
+        dcp_backlight_desktop_finish(&d,20+n,true,false);
+    }
+    assert(warned==2 && scheduled==2*DCP_BL_RETRY_MAX && events==1);
     d.quiescing=true;dcp_backlight_notify(&d);assert(events==1);
     d.quiescing=false;d.fw_compat=1;dcp_backlight_notify(&d);assert(events==1);
-    dcp_backlight_stop(&d);assert(!cancelled && delayed_cancelled==2);
+    dcp_backlight_stop(&d);assert(!cancelled && delayed_cancelled==3);
     d.fw_compat=5;dcp_backlight_notify_release(&d);
     assert(!d.brightness.bl_dev && cancelled==1);dcp_backlight_notify(&d);assert(events==1);
-    dcp_backlight_stop(&d);assert(cancelled==2 && delayed_cancelled==4);
+    dcp_backlight_stop(&d);assert(cancelled==2 && delayed_cancelled==6);
     return 0;
 }
 '''

@@ -20,13 +20,19 @@ typedef uint8_t u8;
 #define BIT(n) (1U << (n))
 #define IS_ENABLED(x) (x)
 #define CONFIG_APPLE_T6030_GPU_PMP_LINK 1
+#define CONFIG_APPLE_T8122_GPU_PMP_LINK 0
 #define PMP_REPORT_READY 1
 #define GFP_KERNEL 0
 #define GENPD_FLAG_ACTIVE_WAKEUP 1
 #define GENPD_FLAG_IRQ_SAFE 2
+#define GENPD_FLAG_ALWAYS_ON 4
 #define MAX_PHANDLE_ARGS 4
 #define EPROBE_DEFER 517
 #define SZ_4K 4096
+#define SZ_16K 16384
+#define SZ_128K 131072
+#define IORESOURCE_MEM 0x200
+#define PMP_ANE_ID 10
 #define __iomem
 #define __force
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
@@ -46,7 +52,8 @@ static void host_log(const char *format, ...)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 struct device_node {
 	const char *name, *compatible;
-	bool available, always_on, no_ack, deferred, irq_safe, uuid, soc_record;
+	bool available, always_on, no_ack, deferred, irq_safe, uuid, soc_record, release_sleep;
+	bool has_board_id, has_dram_vendor_id;
 	u32 reg;
 	int refs;
 	struct device_node *parent, *child, *sibling, *pmp;
@@ -95,7 +102,9 @@ struct generic_pm_domain {
 };
 struct apple_pmp_report_offsets {
 	u32 tgt_read, tgt_write, actual, status, fast_die, fast_die_lanes;
-	bool starts_pmp;
+	u32 update, dvfs_first, dvfs_count;
+	u64 sleep_keep;
+	bool starts_pmp, start_at_probe;
 	const char *name, *fallback, *pwrstate;
 	bool devices_ordered;
 	/* Request deferral (unused by T6030): any status bit means running. */
@@ -133,6 +142,15 @@ struct work_struct {
 struct delayed_work {
 	struct work_struct work;
 };
+/* The T600x ANE window; T6030 reports never name one. */
+struct apple_pmp_ane {
+	void __iomem *dvfs;
+	void __iomem *report;
+	unsigned int level;
+	unsigned int timeouts;
+	bool owned;
+	bool reserved;
+};
 struct apple_pmp_report {
 	struct device *dev;
 	struct apple_pmp_dram dram;
@@ -144,9 +162,19 @@ struct apple_pmp_report {
 	struct apple_pmp_start *start;
 	/* Requests held until the PMP runs; T6030 does not defer them. */
 	u64 shadow, known;
+	/* Always-on entries: a sleep doesn't wait for their acknowledgment. */
+	u64 always_on;
+	/* Entries the PMP never acknowledges: a wake doesn't wait for them. */
+	u64 no_ack;
 	bool defer;
+	/* Firmware-driven sleep: the request word at its start, the DVFS words kept. */
+	u64 sleep_request;
+	u64 *dvfs_shadow;
 	unsigned int polls;
 	struct delayed_work ready_work;
+	struct apple_pmp_ane ane;
+	struct device_node *native_pmp;
+	u64 native_claimed;
 };
 struct completion {
 	bool done;
@@ -181,8 +209,14 @@ struct apple_pmp_report_entry {
 	struct generic_pm_domain genpd;
 	struct device_node *node, *report_node;
 	u32 id;
-	bool no_ack, removed;
+	bool no_ack, dvfs, removed;
+	bool sleep_release, released;
+	u32 dvfs_entry;
+	u64 dvfs_off;
+	u64 dvfs_on;
+	struct apple_pmp_report *native_owner;
 };
+#define PMP_DVFS_VALID BIT_ULL(61)
 #define genpd_to_apple_pmp_report_entry(p) \
 	container_of(p, struct apple_pmp_report_entry, genpd)
 struct of_phandle_iterator {
@@ -329,7 +363,7 @@ static void complete_all(struct completion *c)
 }
 #define complete complete_all
 #define INIT_WORK(w, f) ((w)->func = (f), (w)->pending = false)
-#define system_unbound_wq NULL
+#define system_dfl_wq NULL
 /* Deferred requests are not part of the T6030 graph: never queued here. */
 #define INIT_DELAYED_WORK(w, f) INIT_WORK(&(w)->work, f)
 #define system_freezable_power_efficient_wq NULL
@@ -376,15 +410,28 @@ static void cancel_work_sync(struct work_struct *w)
 		pending = NULL;
 	w->pending = false;
 }
+
+static inline bool apple_sleep_pmp_sram_ok(void)
+{
+	return true;
+}
+
 static u64 readq(const void *a)
 {
 	return *(const u64 *)a;
 }
+/* The sleep cases: the PMP acknowledges the requests it is given, ack_late writes late. */
+static bool ack_follows;
+static unsigned int ack_late;
 static void writeq(u64 v, void *a)
 {
 	assert(a == (char *)regs + 0x108c0);
 	*(u64 *)a = v;
 	regs[0x1180 / 8] = v;
+	if (ack_follows && ack_late)
+		ack_late--;
+	else if (ack_follows)
+		regs[0x11c0 / 8] = v;
 }
 #define readq_poll_timeout(address, value, condition, delay, timeout) \
 	({                                                            \
@@ -449,6 +496,8 @@ static bool of_property_read_bool(const struct device_node *n, const char *p)
 		return n->irq_safe;
 	if (!strcmp(p, "apple,soc-device-record"))
 		return n->soc_record;
+	if (!strcmp(p, "apple,release-for-sleep"))
+		return n->release_sleep;
 	return false;
 }
 static bool of_property_present(const struct device_node *n, const char *p)
@@ -462,9 +511,24 @@ static bool of_property_present(const struct device_node *n, const char *p)
 static int of_property_read_u32(const struct device_node *n, const char *p,
 				u32 *v)
 {
+	if (!strcmp(p, "apple,board-id") || !strcmp(p, "apple,dram-vendor-id")) {
+		bool present = !strcmp(p, "apple,board-id") ? n->has_board_id : n->has_dram_vendor_id;
+
+		if (!present)
+			return -EINVAL;
+		*v = 0;
+		return 0;
+	}
 	assert(!strcmp(p, "reg"));
 	*v = n->reg;
 	return 0;
+}
+/* No T6030 graph node carries an array property the probe reads. */
+static int of_property_read_u32_array(const struct device_node *n,
+				      const char *p, u32 *v, size_t count)
+{
+	(void)n; (void)p; (void)v; (void)count;
+	return -EINVAL;
 }
 static int of_property_count_u32_elems(const struct device_node *n,
 				       const char *p)
@@ -581,6 +645,11 @@ static void *devm_kzalloc(struct device *d, size_t n, int g)
 	allocations[allocation_count++] = v;
 	return v;
 }
+
+static void *devm_kcalloc(struct device *d, size_t n, size_t size, int g)
+{
+	return devm_kzalloc(d, n * size, g);
+}
 #define kzalloc_obj(v) calloc(1, sizeof(v))
 #define kfree free
 static char *kstrdup(const char *s, int g)
@@ -595,6 +664,40 @@ static int devm_add_action_or_reset(struct device *d, void (*f)(void *),
 	assert(action_count < 8);
 	actions[action_count++] = (struct action){ f, p };
 	return 0;
+}
+struct resource {
+	u64 start, end;
+};
+static int of_property_match_string(const struct device_node *n,
+				    const char *p, const char *s)
+{
+	(void)n; (void)p; (void)s;
+	return -EINVAL;
+}
+static struct resource *platform_get_resource(struct platform_device *p,
+					      unsigned int t, unsigned int i)
+{
+	(void)p; (void)t; (void)i;
+	assert(!"T6030 reports have no ANE window");
+	return NULL;
+}
+static struct resource *platform_get_resource_byname(struct platform_device *p,
+						     unsigned int t,
+						     const char *n)
+{
+	(void)p; (void)t; (void)n;
+	assert(!"T6030 reports have no ANE window");
+	return NULL;
+}
+static u64 resource_size(const struct resource *r)
+{
+	return r->end - r->start + 1;
+}
+static void *devm_ioremap_resource(struct device *d, struct resource *r)
+{
+	(void)d; (void)r;
+	assert(!"T6030 reports have no ANE window");
+	return NULL;
 }
 static void *devm_platform_ioremap_resource(struct platform_device *p, int i)
 {
@@ -659,6 +762,24 @@ static const struct apple_pmp_start_ops apple_pmp_start_hw_ops = { hw_check,
 								   hw_bound };
 static const struct apple_pmp_start_timing apple_pmp_start_timing = { 2, 0, 2,
 								      2 };
+/* Native26 table admission is exercised by its separate actual-body fixture. */
+static int apple_pmp_native_records(struct apple_pmp_report *rep)
+{
+	assert(!rep->native_pmp);
+	return 0;
+}
+
+/* The extracted probe compares rep->offsets with the T6001 table and tells the AGX vote that a report came back. This harness has neither: the table is empty and
+ * never matches, and the call does nothing. */
+static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x;
+static void apple_pmp_agx_activity_resume(void) {}
+/* Floor admission is covered independently by the pmp-floor fixture. */
+static int pmp_floor_probe(struct apple_pmp_report *rep)
+{
+	(void)rep;
+	return 0;
+}
+
 #include "production.h"
 #if HOST_HAS_DRAM
 static int devm_device_add_group(struct device *dev, const struct attribute_group *group)
@@ -784,6 +905,8 @@ static struct apple_pmp_report *setup(void)
 			put32(devices + i * 0x7c + 8, 2);
 	}
 	ack_polls = 0;
+	ack_follows = false;
+	ack_late = 0;
 	check_error = enable_error = 0;
 	hw_binds = hw_ready = true;
 	hw_ack = BIT_ULL(7);
@@ -806,8 +929,35 @@ static int g15_vote(void)
 		commands++;
 	return ret;
 }
+#if HOST_HAS_PMP_HANDOFF
+static void test_pmp_handoff(void)
+{
+	struct device_node pmp = {};
+	struct device_node report = {};
+	struct device dev = { .of_node = &report };
+	struct apple_pmp_report rep = { .dev = &dev };
+
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	report.pmp = &pmp;
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	pmp.available = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = false;
+	pmp.has_dram_vendor_id = true;
+	assert(!apple_pmp_report_pmp_handed_over(&rep));
+	pmp.has_board_id = true;
+	assert(apple_pmp_report_pmp_handed_over(&rep));
+	assert(pmp.refs == 0);
+}
+#endif
+
 int main(void)
 {
+#if HOST_HAS_PMP_HANDOFF
+	test_pmp_handoff();
+#endif
 	unsigned int cases = 0;
 	(void)apple_pmp_start_init;
 	(void)apple_pmp_report_wait_t6030_14;
@@ -836,6 +986,9 @@ int main(void)
 		       overlay_entries[i].always_on);
 		assert(!!(e->genpd.flags & GENPD_FLAG_IRQ_SAFE) ==
 		       overlay_entries[i].irq_safe);
+		/* A sleep doesn't wait for an always-on entry's acknowledgment. */
+		assert(!!(r->always_on & BIT_ULL(e->id)) ==
+		       overlay_entries[i].always_on);
 	}
 	assert(apple_pmp_report_wait_ready(&entries[0], 30000) == 0 &&
 	       enables == 1 && pmp_node.available);
@@ -979,6 +1132,49 @@ int main(void)
 	assert(dram_parse_calls == 1 && dram_group_calls == 1 && !registered_group);
 	assert(!action_count && !enables && !commands && !pending);
 	assert(!regs[0x1180 / 8] && !pmp_node.available);
+	cases++;
+	cleanup();
+#endif
+
+#ifdef HAVE_SLEEP_RELEASE
+	/* System sleep withdraws an acknowledged request marked for it, then asserts it again. */
+	setup();
+	entries[1].release_sleep = true;
+	assert(apple_pmp_report_probe(&report_dev) == 0);
+	assert(apple_pmp_report_wait_ready(&entries[0], 30000) == 0);
+	struct apple_pmp_report_entry *disp = entry_devs[0].dev.data;
+	struct apple_pmp_report_entry *ext = entry_devs[1].dev.data;
+
+	assert(ext->sleep_release && !disp->sleep_release);
+	ack_follows = true;
+	regs[0x11c0 / 8] = regs[0x1180 / 8];
+	u64 target = regs[0x1180 / 8];
+
+	assert(target & BIT_ULL(8));
+	assert(apple_pmp_report_entry_suspend_noirq(&entry_devs[0].dev) == 0 &&
+	       !disp->released && regs[0x1180 / 8] == target);
+	assert(apple_pmp_report_entry_suspend_noirq(&entry_devs[1].dev) == 0);
+	assert(ext->released && regs[0x1180 / 8] == (target & ~BIT_ULL(8)));
+	assert(apple_pmp_report_entry_resume_noirq(&entry_devs[1].dev) == 0);
+	assert(!ext->released && regs[0x1180 / 8] == target);
+	cases++;
+	/* A request the PMP has not acknowledged is left as it is. */
+	regs[0x11c0 / 8] &= ~BIT_ULL(8);
+	assert(apple_pmp_report_entry_suspend_noirq(&entry_devs[1].dev) == 0);
+	assert(!ext->released && regs[0x1180 / 8] == target);
+	assert(apple_pmp_report_entry_resume_noirq(&entry_devs[1].dev) == 0 &&
+	       regs[0x1180 / 8] == target);
+	cases++;
+	/* A re-assert the PMP acknowledges late is written again, three times at most. */
+	regs[0x11c0 / 8] = target;
+	assert(apple_pmp_report_entry_suspend_noirq(&entry_devs[1].dev) == 0 && ext->released);
+	ack_late = 2;
+	assert(apple_pmp_report_entry_resume_noirq(&entry_devs[1].dev) == 0 &&
+	       !ack_late && regs[0x11c0 / 8] == target);
+	assert(apple_pmp_report_entry_suspend_noirq(&entry_devs[1].dev) == 0 && ext->released);
+	ack_late = 5;
+	assert(apple_pmp_report_entry_resume_noirq(&entry_devs[1].dev) == -ETIMEDOUT &&
+	       ack_late == 2 && regs[0x1180 / 8] == target);
 	cases++;
 	cleanup();
 #endif

@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J714s internal panel and GPU (G17S), for the boot loader's display and GPU
+ * handoff: the chip-level nodes shared with the J716s, and this board's panel.
+ */
+
+#include "t6050-j714s-j716s-gpu.dtsi"
+
+&dcp {
+	/*
+	 * The 14.2-inch 3024x1964 mini-LED panel of J314/J414/J514. The OS takes
+	 * the dimensions from the ADT when it has them; this J714s ADT does not.
+	 */
+	panel {
+		compatible = "apple,panel-j714", "apple,panel-mini-led", "apple,panel";
+		width-mm = <302>;
+		height-mm = <196>;
+		adj-height-mm = <189>;
+	};
+};
+
+#include "t6050-g17s-gpu-opp.dtsi"

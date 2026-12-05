@@ -12,110 +12,162 @@ description:
 maintainers:
   - Sofus <sofus.c@icloud.com>
 
-properties:
-  compatible:
-    oneOf:
-      - items:
-          - enum:
-              - apple,t6030-avd
-              - apple,t6031-avd
-          - const: apple,t8122-avd
-      - items:
-          - const: apple,t6041-avd
-          - const: apple,t8132-avd
-      - enum:
-          - apple,t8103-avd
+select:
+  properties:
+    compatible:
+      contains:
+        enum:
           - apple,t6000-avd
-          - apple,t8112-avd
           - apple,t6020-avd
+          - apple,t6030-avd
+          - apple,t6031-avd
+          - apple,t6041-avd
+          - apple,t6041-max-avd
+          - apple,t8103-avd
+          - apple,t8112-avd
           - apple,t8122-avd
           - apple,t8132-avd
           - apple,t8140-avd
+          - apple,t8142-avd
+  required:
+    - compatible
 
-  reg:
-    minItems: 4
-    items:
-      - description: cm3 code
-      - description: cm3 sram
-      - description: mbox registers
-      - description: decode ctrl registers
-      - description: PIODMA registers
-
-  reg-names:
-    minItems: 4
-    items:
-      - const: code
-      - const: sram
-      - const: mbox
-      - const: ctrl
-      - const: piodma
-
-  iommus:
-    description:
-      Decode, PIODMA DMA controller, and optional ADS buffer streams, in that
-      order. Legacy nodes without a PIODMA register range may describe only
-      the decode stream.
-    minItems: 1
-    items:
-      - description: Decode stream
-      - description: PIODMA DMA controller stream
-      - description: ADS buffer stream
-
-  power-domains:
-    maxItems: 1
-
-  resets:
-    maxItems: 1
-
-  interrupts:
-    minItems: 2
-    items:
-      - description: mailbox 0
-      - description: mailbox 1
-      - description: mailbox 2
-      - description: mailbox 3
-      - description: flag 0
-      - description: flag 1
-      - description: PIODMA
-
-  interrupt-names:
-    minItems: 2
-    items:
-      - const: mbox0
-      - const: mbox1
-      - const: mbox2
-      - const: mbox3
-      - const: flag0
-      - const: flag1
-      - const: piodma
+properties:
+  compatible: true
 
 allOf:
   - if:
       properties:
-        reg-names:
+        compatible:
           contains:
-            const: piodma
+            const: apple,avd
+      required:
+        - compatible
     then:
       properties:
+        compatible:
+          items:
+            - const: apple,t8132-avd
+            - const: apple,avd
+
         reg:
-          minItems: 5
-        iommus:
+          maxItems: 1
+          description: Complete decoder register aperture.
+
+        interrupts:
           minItems: 2
+          maxItems: 2
+
+        iommus:
+          minItems: 3
+          maxItems: 3
+          description: Decoder, PIODMA and auxiliary-data streams, in that order.
+
+        power-domains:
+          maxItems: 1
+
+        clocks:
+          maxItems: 1
+
+        status:
+          const: disabled
+
+      required:
+        - compatible
+        - reg
+        - interrupts
+        - iommus
+        - power-domains
+        - clocks
+        - status
     else:
       properties:
+        compatible:
+          oneOf:
+            - items:
+                - enum:
+                    - apple,t6030-avd
+                    - apple,t6031-avd
+                - const: apple,t8122-avd
+            - items:
+                - const: apple,t6041-max-avd
+                - const: apple,t6041-avd
+                - const: apple,t8132-avd
+            - items:
+                - const: apple,t6041-avd
+                - const: apple,t8132-avd
+            - items:
+                - const: apple,t6050-avd
+                - const: apple,t8142-avd
+            - enum:
+                - apple,t8103-avd
+                - apple,t6000-avd
+                - apple,t8112-avd
+                - apple,t6020-avd
+                - apple,t8122-avd
+                - apple,t8132-avd
+                - apple,t8140-avd
+                - apple,t8142-avd
+
         reg:
-          maxItems: 4
+          items:
+            - description: cm3 code
+            - description: cm3 sram
+            - description: mbox registers
+            - description: decode ctrl registers
 
-required:
-  - compatible
-  - reg
-  - interrupts
-  - reg-names
-  - iommus
-  - power-domains
-  - resets
+        reg-names:
+          items:
+            - const: code
+            - const: sram
+            - const: mbox
+            - const: ctrl
 
-additionalProperties: false
+        iommus:
+          minItems: 1
+          maxItems: 3
+
+        power-domains:
+          minItems: 1
+          items:
+            - description: decoder power state
+            - description: >
+                performance floor (PMC rail or PMP device level) engaged on
+                demand during high-load decoding
+
+        power-domain-names:
+          minItems: 1
+          items:
+            - const: core
+            - const: perf
+
+        resets:
+          maxItems: 1
+
+        dma-coherent: true
+
+        interrupts:
+          minItems: 2
+          items:
+            - description: mailbox 0
+            - description: mailbox 1
+            - description: mailbox 2
+            - description: mailbox 3
+            - description: flag 0
+            - description: flag 1
+
+      required:
+        - compatible
+        - reg
+        - interrupts
+        - reg-names
+        - iommus
+        - power-domains
+        - resets
+
+      additionalProperties: false
+
+unevaluatedProperties: false
 
 examples:
   - |
@@ -136,9 +188,8 @@ examples:
             reg = <0x2 0x89080000 0x0 0x12000>,
                   <0x2 0x89092000 0x0 0x12000>,
                   <0x2 0x890a4000 0x0 0x4000>,
-                  <0x2 0x89100000 0x0 0x10000>,
-                  <0x2 0x89070000 0x0 0x4000>;
-            reg-names = "code", "sram", "mbox", "ctrl", "piodma";
-            iommus = <&avd_dart 0>, <&avd_dart 1>;
+                  <0x2 0x89100000 0x0 0x10000>;
+            reg-names = "code", "sram", "mbox", "ctrl";
+            iommus = <&avd_dart 0>;
         };
     };

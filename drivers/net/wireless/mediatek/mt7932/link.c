@@ -28,13 +28,33 @@ static bool mt_channel_event(struct mt7932 *m, const u8 *body, size_t length)
 		NL80211_CHAN_WIDTH_40 : NL80211_CHAN_WIDTH_20;
 	def.center_freq1 = ieee80211_channel_to_frequency(center, m->connect_band);
 	if (!def.chan || !cfg80211_chandef_valid(&def) ||
-	    !cfg80211_chandef_usable(m->wiphy, &def, IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_RADAR))
+	    !cfg80211_chandef_usable(m->wiphy, &def, IEEE80211_CHAN_DISABLED))
 		return false;
 	if (m->connect_center && (m->connect_center != center || m->connect_chandef.width != def.width))
 		return false;
 	m->connect_center = center;
 	m->connect_chandef = def;
 	return true;
+}
+
+/* iwd keeps its reassociation mark for the life of a connection made by one,
+ * and meanwhile drops any disconnect that isn't from the AP. Nothing else would
+ * tell it the connection has gone, so report these as from the AP. iwd ignores
+ * the report of a disconnect it asked for either way.
+ *
+ * This works around iwd, not cfg80211. As of iwd 3.12, netdev_reassociate()
+ * sets in_reassoc and only netdev_associate_event() clears it, on
+ * NL80211_CMD_ASSOCIATE, which cfg80211 never sends for a driver that reports
+ * through cfg80211_connect_done(). Every nl80211 listener sees the changed
+ * flag, and wpa_supplicant treats a disconnect from the AP differently from a
+ * local one. Drop roam_landed once iwd clears in_reassoc on a successful
+ * connect event.
+ */
+void mt_report_disconnected(struct mt7932 *m, u16 reason, bool local, gfp_t gfp)
+{
+	cfg80211_disconnected(m->netdev, reason, NULL, 0,
+			      mt7932_disconnect_local(local, READ_ONCE(m->roam_landed)),
+			      gfp);
 }
 
 void mt_rf_fail_locked(struct mt7932 *m, int error)
@@ -66,6 +86,12 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 		spin_lock(&m->data_lock);
 	netif_carrier_off(m->netdev);
 	netif_stop_queue(m->netdev);
+#if IS_ENABLED(CONFIG_MT7932_AWDL)
+	if (m->awdl.netdev) {
+		netif_carrier_off(m->awdl.netdev);
+		netif_stop_queue(m->awdl.netdev);
+	}
+#endif
 	if (data_ready)
 		spin_unlock(&m->data_lock);
 	if (m->connecting) {
@@ -77,15 +103,17 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 	} else if (m->connected) {
 		/* Hardware ownership is uncertain: report failure, retain the peer.
 		 * A connect worker still publishing the connection reports this
-		 * after it, so that cfg80211 sees the two in order.
+		 * after it, so that cfg80211 sees the two in order. A move that
+		 * mt_connect() has just started leaves it to that: its admission
+		 * check sees link_failed and reports the end of the connection,
+		 * after joining any such worker.
 		 */
 		m->connected = false;
 		m->disconnecting = true;
-		if (m->connect_publishing)
+		if (m->connect_publishing && !m->roam_moving)
 			m->connect_lost = true;
-		else
-			cfg80211_disconnected(m->netdev, WLAN_REASON_UNSPECIFIED,
-					      NULL, 0, true, GFP_ATOMIC);
+		else if (!m->roam_moving)
+			mt_report_disconnected(m, WLAN_REASON_UNSPECIFIED, true, GFP_ATOMIC);
 	}
 	if (m->scan_request) {
 		m->scan_aborted = true;
@@ -93,21 +121,39 @@ void mt_rf_fail_locked(struct mt7932 *m, int error)
 	}
 }
 
-/* One owned station and firmware handshake; no host key fabrication. */
+/*
+ * One owned station and firmware handshake; no host key fabrication.
+ *
+ * The infrastructure connection takes its station and WTBL indices from one
+ * index space, as it did before AWDL, so none of its WTBL entries reuses one
+ * of its station indices; the firmware refuses such a connect with -EINVAL.
+ * Each index is still recorded in its own allocator, so AWDL peers keep
+ * their per-table release.
+ */
 static int mt_peer_reserve(struct mt7932 *m)
 {
-	u8 *ids = (u8 *)&m->peer_ids;
-	unsigned long allocation = m->peer_alloc;
+	unsigned long station = m->station_alloc, wtbl = m->wtbl_alloc;
+	unsigned long used = station | wtbl;
 	unsigned int i, id;
 
-	for (i = 0; i < 6; i++) {
-		id = find_first_zero_bit(&allocation, i < 2 ? 15 : 14);
-		if (id >= (i < 2 ? 15 : 14))
+	for (i = 0; i < ARRAY_SIZE(m->peer_ids.station); i++) {
+		id = find_first_zero_bit(&used, 15);
+		if (id >= 15)
 			return -ENOSPC;
-		__set_bit(id, &allocation);
-		ids[i] = id;
+		__set_bit(id, &used);
+		__set_bit(id, &station);
+		m->peer_ids.station[i] = id;
 	}
-	m->peer_alloc = allocation;
+	for (i = 0; i < ARRAY_SIZE(m->peer_ids.wtbl); i++) {
+		id = find_first_zero_bit(&used, 14);
+		if (id >= 14)
+			return -ENOSPC;
+		__set_bit(id, &used);
+		__set_bit(id, &wtbl);
+		m->peer_ids.wtbl[i] = id;
+	}
+	m->station_alloc = station;
+	m->wtbl_alloc = wtbl;
 	return 0;
 }
 
@@ -283,11 +329,12 @@ static int mt_association_calibration(struct mt7932 *m)
 /* command_mutex and response_lock held; all old DMA/readers already retired. */
 static void mt_peer_release(struct mt7932 *m)
 {
-	const u8 *ids = (const u8 *)&m->peer_ids;
 	unsigned int i;
 
-	for (i = 0; i < sizeof(m->peer_ids); i++)
-		__clear_bit(ids[i], &m->peer_alloc);
+	for (i = 0; i < ARRAY_SIZE(m->peer_ids.station); i++)
+		__clear_bit(m->peer_ids.station[i], &m->station_alloc);
+	for (i = 0; i < ARRAY_SIZE(m->peer_ids.wtbl); i++)
+		__clear_bit(m->peer_ids.wtbl[i], &m->wtbl_alloc);
 	memset(&m->peer_ids, 0, sizeof(m->peer_ids));
 	memset(m->duplicates, 0, sizeof(m->duplicates));
 	memzero_explicit(m->connect_pmk, sizeof(m->connect_pmk));
@@ -322,7 +369,11 @@ static int mt_retire_connection(struct mt7932 *m)
 
 	if (READ_ONCE(m->stopping))
 		return -ESHUTDOWN;
-	netif_carrier_off(m->netdev);
+	/* A move keeps the carrier, or NetworkManager would restart DHCP and the
+	 * address could change under open connections. Its failure drops it.
+	 */
+	if (!READ_ONCE(m->roam_moving))
+		netif_carrier_off(m->netdev);
 	netif_tx_disable(m->netdev);
 	/* ndo_start_xmit rechecks the closed admission gate under data_lock.
 	 * The queue may have stopped in the middle of a burst; hand the device
@@ -389,10 +440,12 @@ static int mt_retire_connection(struct mt7932 *m)
 	spin_lock_irqsave(&m->response_lock, flags);
 	if (!ret && (m->cal_state.active || m->cal_state.error || m->cal_request_count || m->waiting))
 		ret = -EPROTO;
-	if (!ret)
+	if (!ret) {
 		mt_peer_release(m);
-	else
+	} else {
 		m->link_failed = true; /* uncertain ownership: recovery required */
+		mt_request_recovery(m, "the firmware didn't confirm the connection's end");
+	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	mutex_unlock(&m->command_mutex);
 	dev_dbg(&m->pdev->dev, "CONNECTION_RETIRED: status=%d%s\n", ret,
@@ -401,25 +454,39 @@ static int mt_retire_connection(struct mt7932 *m)
 	return ret;
 }
 
+static struct cfg80211_bss *mt_connect_get_bss(struct mt7932 *m,
+					       struct ieee80211_channel *channel,
+					       const u8 *bssid)
+{
+	enum ieee80211_privacy privacy = m->connect_open ?
+		IEEE80211_PRIVACY_OFF : IEEE80211_PRIVACY_ON;
+	struct cfg80211_bss *bss;
+
+	bss = cfg80211_get_bss(m->wiphy, channel, bssid, m->connect_ssid,
+			       m->connect_ssid_length, IEEE80211_BSS_TYPE_ESS, privacy);
+	if (bss && !mt7932_bss_heard(bss->channel->flags, bss->ts_boottime,
+				     m->connect_heard_since)) {
+		cfg80211_put_bss(m->wiphy, bss);
+		return NULL;
+	}
+	return bss;
+}
+
 /* Hints affect preference, not admission. Only real cfg80211 scan entries
- * supply channel/BSSID and the reference passed to connect_done().
+ * supply channel/BSSID and the reference passed to connect_done(). A radar or
+ * no-IR entry not heard during this attempt is not returned, so the connect
+ * worker listens for it again through mt_connect_discover().
  */
 struct cfg80211_bss *mt_connect_find_bss(struct mt7932 *m)
 {
 	const u8 *bssid = is_valid_ether_addr(m->connect_bssid_req) ? m->connect_bssid_req : NULL;
 	struct cfg80211_bss *bss;
-	enum ieee80211_privacy privacy = m->connect_open ?
-		IEEE80211_PRIVACY_OFF : IEEE80211_PRIVACY_ON;
 
-	bss = cfg80211_get_bss(m->wiphy, m->connect_channel_req ?: m->connect_channel_hint,
-			       bssid ?: (is_valid_ether_addr(m->connect_bssid_hint) ?
-					 m->connect_bssid_hint : NULL),
-			       m->connect_ssid, m->connect_ssid_length,
-			       IEEE80211_BSS_TYPE_ESS, privacy);
+	bss = mt_connect_get_bss(m, m->connect_channel_req ?: m->connect_channel_hint,
+				 bssid ?: (is_valid_ether_addr(m->connect_bssid_hint) ?
+					   m->connect_bssid_hint : NULL));
 	if (!bss && (m->connect_channel_hint || is_valid_ether_addr(m->connect_bssid_hint)))
-		bss = cfg80211_get_bss(m->wiphy, m->connect_channel_req, bssid,
-				       m->connect_ssid, m->connect_ssid_length,
-				       IEEE80211_BSS_TYPE_ESS, privacy);
+		bss = mt_connect_get_bss(m, m->connect_channel_req, bssid);
 	return bss;
 }
 
@@ -455,8 +522,15 @@ static int mt_connect_prepare(struct mt7932 *m, bool *peer_owned)
 		if (ret)
 			return ret;
 	}
-	if (m->connect_bss->channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
-					    IEEE80211_CHAN_NO_20MHZ | IEEE80211_CHAN_RADAR)) {
+	/* A station joins an AP it has heard on a radar or no-IR channel during
+	 * this attempt (mt_connect_find_bss): the AP owns radar detection.
+	 * Leaving on its switch announcement is in RX. 6 GHz keeps its no-IR
+	 * rule, which its power class depends on.
+	 */
+	if ((m->connect_bss->channel->flags & (IEEE80211_CHAN_DISABLED |
+					       IEEE80211_CHAN_NO_20MHZ)) ||
+	    (m->connect_bss->channel->band == NL80211_BAND_6GHZ &&
+	     (m->connect_bss->channel->flags & IEEE80211_CHAN_NO_IR))) {
 		return -EINVAL;
 	}
 	spin_lock_irqsave(&m->response_lock, flags);
@@ -678,9 +752,10 @@ void mt_connect_work(struct work_struct *work)
 {
 	struct mt7932 *m = container_of(work, struct mt7932, connect_work);
 	struct cfg80211_connect_resp_params response = {};
+	struct mt7932_connect_report outcome;
 	unsigned long flags;
 	bool submitted = false, peer_owned = false, cancelled, retry = false;
-	bool retirement_attempted = false, auth_submitted = false;
+	bool retirement_attempted = false, auth_submitted = false, roam;
 	u16 reason;
 	int ret;
 
@@ -753,10 +828,15 @@ report:
 	}
 	/* Serialize the final outcome with cancellation. In particular, a late
 	 * firmware success must not publish carrier/authorization after .deauth.
-	 * The cfg80211 calls may take bottom-half locks, so they are made after
-	 * response_lock is dropped. command_mutex keeps the disconnect worker,
-	 * which retires the connection before reporting its end, behind them;
-	 * an RF failure in the meantime leaves its report to this worker.
+	 * The connect result, the port authorization and the disconnect that
+	 * follows a failed or cancelled move are reported after response_lock is
+	 * dropped, since cfg80211_connect_done() may sleep. Only the connect_lost
+	 * report below calls cfg80211_disconnected() under the lock, with
+	 * GFP_ATOMIC, as the RF failure path, the disconnect worker and a move
+	 * that mt_connect() refuses do; that call only queues an event.
+	 * command_mutex keeps the disconnect worker, which retires the
+	 * connection before reporting its end, behind them; an RF failure in
+	 * the meantime leaves its report to this worker.
 	 */
 	spin_lock_irqsave(&m->response_lock, flags);
 	if (!ret && (m->connect_error || !mt_rf_allowed(m))) {
@@ -789,6 +869,7 @@ report:
 		m->station_tx_bytes = m->station_rx_bytes = 0;
 		m->station_tx_packets = m->station_rx_packets = 0;
 		m->station_connected = jiffies;
+		m->station_beacon_tu = response.links[0].bss->beacon_interval;
 		m->station_signal_valid = false;
 		m->station_rx_rate_valid = false;
 		spin_unlock(&m->data_lock);
@@ -796,8 +877,16 @@ report:
 	}
 	m->connected = !ret;
 	m->disconnecting = false;
+	roam = m->roam_moving;
 	cancelled = m->connect_cancelled;
 	reason = m->disconnect_reason;
+	outcome = mt7932_connect_report(roam, cancelled, ret, reason);
+	WRITE_ONCE(m->roam_moving, false);
+	WRITE_ONCE(m->roam_landed, outcome.landed);
+	if (roam && ret) {
+		netif_carrier_off(m->netdev);
+		mt_reg_apply_deferred_locked(m);
+	}
 	m->connect_publishing = true;
 	if (!ret) {
 		schedule_work(&m->power_work);
@@ -808,13 +897,12 @@ report:
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 
-	if (cancelled) {
-		if (response.links[0].bss)
-			cfg80211_put_bss(m->wiphy, response.links[0].bss);
-		cfg80211_disconnected(m->netdev, reason, NULL, 0, true, GFP_KERNEL);
-	} else {
+	if (outcome.result)
 		cfg80211_connect_done(m->netdev, &response, GFP_KERNEL);
-	}
+	else if (response.links[0].bss)
+		cfg80211_put_bss(m->wiphy, response.links[0].bss);
+	if (outcome.disconnect)
+		mt_report_disconnected(m, outcome.reason, true, GFP_KERNEL);
 	if (!ret && !m->connect_open)
 		cfg80211_port_authorized(m->netdev, m->connect_bssid, NULL, 0, GFP_KERNEL);
 
@@ -822,8 +910,7 @@ report:
 	m->connect_publishing = false;
 	if (m->connect_lost) {
 		m->connect_lost = false;
-		cfg80211_disconnected(m->netdev, WLAN_REASON_UNSPECIFIED,
-				      NULL, 0, true, GFP_ATOMIC);
+		mt_report_disconnected(m, WLAN_REASON_UNSPECIFIED, true, GFP_ATOMIC);
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	if (!ret && m->connect_open)
@@ -871,29 +958,64 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 {
 	struct mt7932 *m = mt_from_wiphy(wiphy);
 	unsigned long flags;
-	bool open = mt_open_request(params);
+	bool open = mt_open_request(params), roam;
 	int auth, ret = 0;
 
 	if (netdev == m->netdev)
 		mt_retry_missing_policy(m);
-	if (!mt_rf_allowed(m) || !m->bss_active || netdev != m->netdev)
+	if (!mt_rf_allowed(m) || !m->bss_active || netdev != m->netdev) {
+		if (netdev == m->netdev && params->prev_bssid)
+			mt_disconnect(wiphy, netdev, WLAN_REASON_DEAUTH_LEAVING);
 		return -EAGAIN;
+	}
 	dev_dbg(&m->pdev->dev,
 		"CONNECT_REQUEST: WPA=%u pairwise-count=%d group=%08x AKM-count=%d PMK-present=%u MFP=%u IE-bytes=%zu\n",
 		params->crypto.wpa_versions, params->crypto.n_ciphers_pairwise,
 		params->crypto.cipher_group, params->crypto.n_akm_suites,
 		!!params->crypto.psk, params->mfp, params->ie_len);
-	if (!params->ssid_len || params->ssid_len > 32)
-		return -EINVAL;
 	auth = open ? 0 : mt7932_connect_auth(params);
-	if (auth < 0)
-		return auth;
-	if (params->bssid && !is_valid_ether_addr(params->bssid))
-		return -EINVAL;
+	if (!params->ssid_len || params->ssid_len > 32 ||
+	    (params->bssid && !is_valid_ether_addr(params->bssid)))
+		ret = -EINVAL;
+	else if (auth < 0)
+		ret = auth;
+	/* The driver can't reassociate. Honour iwd's roam by leaving the current
+	 * AP and joining the requested one: the worker reports the end of this
+	 * move through the connect result, so cfg80211 and iwd see one roam. A
+	 * roam we can't start still ends the connection, or cfg80211 and iwd
+	 * would disagree about it.
+	 */
+	spin_lock_irqsave(&m->response_lock, flags);
+	roam = params->prev_bssid && m->connected;
+	if (roam && !ret)
+		WRITE_ONCE(m->roam_moving, true);
+	/* The link went first and cfg80211 hasn't processed its end: joining now
+	 * would be overtaken by that report, and iwd would miss the connection.
+	 */
+	if (params->prev_bssid && !m->connected && !ret)
+		ret = -EBUSY;
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	/* Leaving the old AP waits for a scan in progress to finish
+	 * (mt_scan_quiesce(), about 7 s at most). A scan that is still running
+	 * after that makes the admission check below refuse the join, so the
+	 * move ends as a disconnect and iwd connects again.
+	 */
+	if (roam) {
+		dev_info(&m->pdev->dev, "ROAM_MOVE: %d; from %pM to %pM\n", ret,
+			 params->prev_bssid, params->bssid ?: params->bssid_hint);
+		mt_disconnect(wiphy, netdev, WLAN_REASON_DEAUTH_LEAVING);
+	}
+	if (ret)
+		return ret;
+	mt_scan_settle_retired(m);
 	mutex_lock(&m->command_mutex);
 	spin_lock_irqsave(&m->response_lock, flags);
 	if (!mt_rf_allowed(m) || m->link_failed || m->connecting || m->connected || m->disconnecting || m->scan_request || m->retired_scan_seq) {
 		ret = m->link_failed ? -EIO : -EBUSY;
+		dev_info_ratelimited(&m->pdev->dev,
+				     "CONNECT_REFUSED: %d; rf=%u connecting=%u connected=%u disconnecting=%u scan=%u retired=%u\n",
+				     ret, mt_rf_allowed(m), m->connecting, m->connected, m->disconnecting,
+				     !!m->scan_request, !!m->retired_scan_seq);
 		goto unlock;
 	}
 	reinit_completion(&m->assoc_start);
@@ -942,8 +1064,21 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 	m->connection_generation++;
 	m->connect_cancelled = false;
 	m->peer_valid = false;
+	m->connect_heard_since = ktime_get_boottime_ns();
 	m->connecting = true;
 unlock:
+	if (ret && roam) {
+		/* mt_disconnect() does nothing once the host is stopping, so the
+		 * old connection may still be marked here. Clear it, or
+		 * mt_stop_host() would report its end a second time.
+		 */
+		m->connected = false;
+		WRITE_ONCE(m->roam_moving, false);
+		netif_carrier_off(m->netdev);
+		cfg80211_disconnected(m->netdev, WLAN_REASON_DEAUTH_LEAVING, NULL, 0, true,
+				      GFP_ATOMIC);
+		mt_reg_apply_deferred_locked(m);
+	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	if (!ret) {
 		m->connect_bss = mt_connect_find_bss(m);
@@ -961,20 +1096,87 @@ void mt_disconnect_work(struct work_struct *work)
 	unsigned long flags;
 	int ret = mt_scan_quiesce(m);
 
-	if (!ret)
+	if (!ret) {
 		ret = mt_retire_connection(m);
-	else
+	} else {
 		WRITE_ONCE(m->link_failed, true);
+		mt_request_recovery(m, "a scan didn't end before the connection did");
+	}
 
 	/* Clear admission and queue its terminal event before a new connect can
 	 * start; both paths are serialized by response_lock.
 	 */
 	spin_lock_irqsave(&m->response_lock, flags);
 	m->disconnecting = false;
-	cfg80211_disconnected(m->netdev, reason, NULL, 0, local, GFP_ATOMIC);
-	mt_reg_apply_deferred_locked(m);
+	/* A roam reports its end through the connect that follows. A deferred
+	 * regulatory pass would close RF admission under it, so the connect
+	 * worker applies that once the move has failed, and a move that lands
+	 * keeps it for the end of the new connection.
+	 */
+	if (!m->roam_moving) {
+		mt_report_disconnected(m, reason, local, GFP_ATOMIC);
+		mt_reg_apply_deferred_locked(m);
+	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	dev_dbg(&m->pdev->dev, "DISCONNECTED: teardown=%d local=%u\n", ret, local);
+}
+
+/*
+ * response_lock held, connected. The host ends the connection: the worker asks the
+ * firmware to leave the AP and reports the end once the firmware has let go of it.
+ */
+static void mt_end_connection_locked(struct mt7932 *m, u16 reason, bool local)
+{
+	m->connected = false;
+	m->disconnecting = true;
+	m->disconnect_seen = false;
+	m->disconnect_event_received = false;
+	m->disconnect_local = local;
+	m->disconnect_reason = reason;
+	if (!m->roam_moving)
+		netif_carrier_off(m->netdev);
+	netif_stop_queue(m->netdev);
+	reinit_completion(&m->disconnect_done);
+	schedule_work(&m->disconnect_work);
+}
+
+/*
+ * response_lock held. The firmware doesn't end a connection whose AP it lost, so
+ * the host does. Left alone, the station would stay associated in name and pass
+ * nothing until user space gave up on it. A frame from the AP within the beacon
+ * loss span of its beacon interval shows the AP is still there, and keeps the
+ * link. The end is reported as from the AP, like the firmware's own disconnect,
+ * with the reason mac80211 gives a lost connection, so that the supplicant tries
+ * the same AP again first.
+ */
+void mt_beacon_timeout_event(struct mt7932 *m, const struct mt7932_event *event)
+{
+	const u8 *body = event->packet + 36;
+	bool rx_recent = false;
+
+	if (event->length < 36 + MT7932_BEACON_TIMEOUT_LENGTH || !m->netdev)
+		return;
+	/* BSS 0 is the station's. */
+	if (body[0] || !m->connected || m->disconnecting || m->stopping)
+		return;
+	/* Pairs with the release that publishes the data path and its lock. */
+	if (smp_load_acquire(&m->data_ready)) {
+		unsigned long span;
+
+		spin_lock(&m->data_lock);
+		span = msecs_to_jiffies(mt7932_beacon_loss_ms(m->station_beacon_tu));
+		rx_recent = m->station_rx_packets && span &&
+			    time_before(jiffies, m->station_rx_time + span);
+		spin_unlock(&m->data_lock);
+	}
+	if (rx_recent) {
+		dev_dbg(&m->pdev->dev, "beacon timeout %u: the AP was just heard from, link kept\n",
+			body[1]);
+		return;
+	}
+	dev_info(&m->pdev->dev, "connection lost: the firmware lost the AP (reason %u, deauthentication %u)\n",
+		 body[1], get_unaligned_le16(body + 2));
+	mt_end_connection_locked(m, WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY, false);
 }
 
 int mt_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason)
@@ -999,16 +1201,7 @@ int mt_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason)
 		complete(&m->assoc_done);
 		complete(&m->discovery_done);
 	} else if (m->connected) {
-		m->connected = false;
-		m->disconnecting = true;
-		m->disconnect_seen = false;
-		m->disconnect_event_received = false;
-		m->disconnect_local = true;
-		m->disconnect_reason = reason;
-		netif_carrier_off(m->netdev);
-		netif_stop_queue(m->netdev);
-		reinit_completion(&m->disconnect_done);
-		schedule_work(&m->disconnect_work);
+		mt_end_connection_locked(m, reason, true);
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	/* iwd may issue its next connect as soon as this command is ACKed.

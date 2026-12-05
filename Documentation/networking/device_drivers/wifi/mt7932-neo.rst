@@ -30,8 +30,11 @@ bootstrap DMA ownership is active. Kernels may still support kexec elsewhere.
 The station uses 2.4 GHz channels 1-13 and the 5 GHz channels 36-64,
 100-144 and 149-165 that the cfg80211 regulatory domain permits. Radar (DFS)
 channels stay passive: the firmware listens on them while the station is not
-associated, but never probes or joins an access point there, and scans made
-while associated skip them. A channel whose restrictions the driver cannot
+associated and never probes there, and scans made while associated skip them.
+An access point heard on a radar channel may be joined, since the access point
+owns radar detection. A beacon from it that carries a Channel Switch
+Announcement or an Extended one ends the connection, or the join in progress,
+and logs RADAR_CHANNEL_SWITCH. A channel whose restrictions the driver cannot
 apply (reduced power, no OFDM, PSD limits) is disabled rather than used, and
 so is a channel the country package does not permit: every power limit of
 that channel in the applied country package is left undefined.
@@ -110,7 +113,8 @@ Station security
 ----------------
 
 The driver advertises PSK, PSK-SHA256, SAE and OWE with CCMP, plus
-BIP-CMAC-128 for management protection. Firmware performs SAE
+BIP-CMAC-128 for management protection. PSK also accepts a TKIP group key,
+described below. Firmware performs SAE
 authentication and the four-way handshake and owns PTK, GTK and IGTK;
 there is no host key-install interface or external-auth exchange.
 
@@ -122,21 +126,27 @@ permit security fallback.
 For SAE, userspace supplies SAE authentication, an 8-63 byte password and
 required or optional management frame protection (MFP). Firmware uses required
 MFP for the SAE arm. On a PSK+SAE transition network, the first AKM supplied
-by userspace selects the arm: PSK keeps the existing binary-PMK request and
-disables MFP, while SAE uses the password and required MFP. PSK with required
-MFP is rejected on legacy AKM 2. WPA2 PMF uses the explicitly selected
-PSK-SHA256 AKM (6), with a binary 32-byte PMK and optional or required MFP.
-The only EA/40 security delta is little-endian 0x0400 at body +0x14. The
-host retains the MFP policy; there is no standalone optional/required field.
+by userspace selects the arm: PSK keeps the binary-PMK request, while SAE
+uses the password and required MFP. On the PSK (AKM 2) arm the firmware sets
+MFPC in its own RSN element and negotiates PMF with any AP that sets MFPC, so
+a WPA2 network with optional or required PMF is joined with PMF on. iwd and
+wpa_supplicant both ask for required MFP once they have negotiated PMF with
+such an AP, and wpa_supplicant asks for optional MFP when either outcome will
+do; every MFP setting is accepted on this arm. WPA2 PMF with the PSK-SHA256 AKM (6)
+also takes a binary 32-byte PMK and optional or required MFP; its only EA/40
+security delta is little-endian 0x0400 at body +0x14. There is no standalone
+optional/required field.
 
 Before any association command, the host validates the candidate's RSN IE,
-selected AKM, CCMP and MFPC/MFPR. A required request cannot downgrade to
-AKM 2 or a non-MFPC AP. Only BIP-CMAC-128 is accepted as an explicit group
+selected AKM, CCMP and MFPC/MFPR. A request for PMF cannot join an AP
+without MFPC, and a request with MFP disabled cannot join an AP that sets
+MFPR. With MFP disabled, the AKM 2 arm still negotiates PMF when the AP
+offers it, because the firmware always sets MFPC there. Only BIP-CMAC-128
+is accepted as an explicit group
 management suite; the standard omitted-suite default is also CMAC-128.
 Firmware owns IGTK extraction, install/removal and BIP verification. No
-add_key or set_default_mgmt_key operation is added. iwd's BIP gate is now
-satisfied, but WPA2-PMF and iwd behavior still require hardware qualification.
-The admitted PMF state is host policy, not a firmware readback. Selectors
+add_key or set_default_mgmt_key operation is added. The admitted PMF state
+follows the AP's RSN capabilities; it is not a firmware readback. Selectors
 0x40/0x42 retain their normal completion contract; neither reports PMF state.
 
 The standard SAE PWE settings (unspecified, hunting-and-pecking,
@@ -145,6 +155,20 @@ a host PWE field. Exact PWE policy behavior on 2.4 and 5 GHz still needs
 qualification. SAE-PK, SAE-EXT-KEY and additional ciphers are not advertised. OWE and
 6 GHz support are described below.
 
+TKIP is registered so that WPA2-PSK can join a WPA/WPA2 mixed-mode access point,
+which pairs a CCMP unicast key with a TKIP group key. Pairwise TKIP, WPA1, and a
+TKIP group key with SAE or OWE are refused. Because TKIP is in the cipher list,
+a supplicant may offer a TKIP-only or WPA1 network as selectable; the connect
+request then fails with ``-EOPNOTSUPP``. Firmware owns the TKIP group key like
+any other. MIC failure reporting and TKIP countermeasures are left to firmware and
+have not been verified: firmware runs the four-way handshake, so the host has no
+KCK and calling ``cfg80211_michael_mic_failure()`` would do nothing.
+
+J700 hardware testing joined one mixed-mode router on 2.4 and 5 GHz, and stayed
+connected to a hostapd access point through 14 group rekeys at 60 second intervals
+with ARP and mDNS still received. DHCP renewal, IPv6 router advertisements and a
+commercial access point's own rekey still need qualification.
+
 J700 hardware testing with NetworkManager and wpa_supplicant on a PSK+SAE
 transition network has confirmed, on 2.4 GHz channel 6 and 5 GHz channel 149:
 
@@ -152,6 +176,14 @@ transition network has confirmed, on 2.4 GHz channel 6 and 5 GHz channel 149:
 * PSK with MFP disabled, and a ``wpa-psk`` profile with optional MFP, which
   joins the transition network as PSK;
 * repeated reconnection through NetworkManager after each change of profile.
+
+With iwd 3.12 and with NetworkManager and wpa_supplicant, against hostapd
+access points, every network that offers PMF is joined with it (hostapd
+lists the station with MFP): WPA2 with optional PMF and with required PMF on
+AKM 2, WPA2 with required PMF on AKM 6, the WPA2/WPA3 transition network and
+WPA3-only networks on 5 GHz, and WPA3 on 6 GHz. OWE with iwd needs an iwd
+that knows ``NL80211_EXT_FEATURE_OWE_OFFLOAD``; iwd 3.12 runs its own OWE
+exchange, which a firmware-offload device cannot serve.
 
 The request layout, transition admission and PMK derivation also have
 automated tests. A pure WPA3 network, exact PWE policy behavior, WPA2
@@ -201,8 +233,14 @@ OWE layers without another crypto or authentication implementation.
 Legacy VLP channels retain directed hidden-SSID probing and the original
 connect discovery sequence. Channels added only by class packages listen
 passively until the target supplies its class/TPE. RNR-only requests remain
-passive until target-list serialization is implemented. Full-band scans are split into bounded
-32-channel commands. Firmware event channel layout is checked before OCA
+passive until target-list serialization is implemented. cfg80211 splits the
+lower-band and 6 GHz phases, selects PSCs and expands cached RNR entries.
+The driver keeps the supplied channel list, including non-PSC RNR targets,
+and never treats ``psc_no_listen`` as permission for an unconstrained probe.
+Full-band scans are split into bounded 32-channel commands. Internal
+discovery allows the entire passive batch's serialized dwell budget plus
+the existing five-second completion margin; 32 channels with a 233 ms
+budget require a 12456 ms wait. Firmware event channel layout is checked before OCA
 association calibration, queue binding and the two association power pages.
 
 J7RP version 1 remains valid and never authorizes 6 GHz. Version 2 packages
@@ -578,6 +616,65 @@ and command sequence, including ordinary finite or absent TPE and AP-wide
 pre-association class/TPE SET is inserted on this compatibility path. Generic runtime D7
 requests for band 2 (6 GHz) remain rejected by the raw planner. RF behavior,
 rate accounting and calibration still require hardware qualification.
+
+6 GHz software proof and qualification boundary
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The association-start OCA group selector and power-on fragments are separate
+from runtime D7. The raw planner rejects every runtime band-2 request before
+reading a container or producing a partial fragment plan. The runtime worker
+latches that error and closes RF admission. Association success does not
+prove that firmware will never issue such a request, and the 2.4/5 GHz D7
+layouts must not be reused by changing only the band number.
+
+The public producer constructs the 32-byte CID5d header pad from
+``one_ss_pad()`` and copies it unchanged through J7RP and class publication.
+Its bits index channel numbers. It is independent of the primary permission
+mask and does not generate the separate unsupported-rate accounting data.
+Neither a zero pad nor numeric per-rate cells prove that firmware excludes
+unsupported rates. The channel pad must not be relabelled or populated with
+guessed rate bits. Synthetic tests check a nonzero pad, class isolation and
+the exact first-page header without distributing power-table inputs.
+
+The strict class path parses default-client EIRP and PSD TPEs, intersects
+applicable limits, preserves ``0x7f``, deducts the J700 antenna gains and
+submits the separate 60-byte CID5d body before EA/40. A changed or invalid
+home beacon envelope disconnects the strict-class link; disconnect and
+country/reset handling invalidate its decision. This does not establish
+firmware readback or radiated power. The legacy v2 VLP compatibility path
+above still bypasses the new class/TPE submission and beacon comparison;
+tests preserving that sequence are not proof of AP TPE enforcement there.
+
+The software regressions can be exercised without a radio::
+
+  python3 tools/asahi/mt7932-scan-tests.py --out /tmp/mt7932-scan-tests
+  python3 tools/asahi/run-host-tests.py --only mt7932 --jobs 8
+
+The KUnit ``mt7932-six-ghz``, ``mt7932-regulatory`` and
+``mt7932-pmf-lpi`` suites also cover runtime D7 rejection, the header pad,
+and complete passive-scan/TPE golden bodies. The host scan test executes
+the production batcher and internal discovery worker with synthetic
+32/27-channel batches, and requires compiling RNR-probe and short-wait
+mutants to fail their runtime assertions.
+
+Before claiming RF qualification, retain failures as well as successful
+cells and run this AP matrix with an explicitly approved device identity:
+
+* PSC and non-PSC targets, with and without lower-band RNR; wildcard and
+  hidden SSIDs; connected and disconnected scans. Check matching completion,
+  bounded 32/27-channel batches and no probes from RNR-derived passive scans.
+* LPI and VLP at 20/40/80 MHz, both PSD and EIRP TPE, finite and ``0x7f``
+  limits, and changed envelopes. Distinguish strict-class operation from the
+  legacy v2 bypass. Check class pages and TPE precede association, and measure
+  power against country, AP, SAR and board limits.
+* LPI/VLP reconnects, country changes and firmware resets; confirm fresh
+  policy publication and no stale AP envelope after rollback.
+* Calibration events during discovery, association and sustained traffic.
+  Record only band/channel, procedure outcome and nonsecret body hashes;
+  band-2 D7 remains unsupported until its own procedure ABI is established.
+* Rate/NSS/MCS and bandwidth accounting under each class, including rates
+  represented by unsupported or unpopulated cells. Static serialization
+  tests cannot establish the firmware's default rate-selection behavior.
 
 6 GHz LPI table archive (J7RP v3, unbound)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

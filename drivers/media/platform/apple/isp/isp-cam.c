@@ -2,88 +2,132 @@
 /* Copyright 2023 Eileen Yoon <eyn@gmx.com> */
 
 #include <linux/firmware.h>
+#include <linux/gcd.h>
+#include <linux/of_platform.h>
 #include <linux/unaligned.h>
+#include <linux/soc/apple/display.h>
 #include <kunit/static_stub.h>
 
 #include "isp-cam.h"
 #include "isp-cmd.h"
 #include "isp-fw.h"
 #include "isp-iommu.h"
+#include "isp-ipc.h"
 #include "isp-regs.h"
+
+/*
+ * How the ISP's own temporal noise filter is set up for a sensor. macOS
+ * picks this per sensor on the H17 interface: the IMX558 (J700) runs
+ * without it and the IMX958 (J616s) runs it with explicit strength
+ * controls. Everything else keeps the original start sequence.
+ */
+enum isp_temporal_filter {
+	ISP_TEMPORAL_FILTER_START,
+	ISP_TEMPORAL_FILTER_OFF,
+	ISP_TEMPORAL_FILTER_BAND0,
+};
 
 struct isp_setfile {
 	u32 version;
+	const char *sensor;
 	u32 magic;
 	const char *path;
 	size_t size;
 	/* bytes present in the file if fewer than size; the rest is zero */
 	size_t file_size;
+	enum isp_temporal_filter temporal_filter;
+	/*
+	 * Optical centre, in shading-frame pixels below the frame's, for the
+	 * noise filter gains. The setfile does not carry it.
+	 */
+	int snf_centre_dy;
 };
 
 // clang-format off
 static const struct isp_setfile isp_setfiles[] = {
-	[ISP_IMX248_1820_01] = {0x248, 0x18200103, "apple/isp_1820_01XX.dat", 0x442c},
-	[ISP_IMX248_1822_02] = {0x248, 0x18220201, "apple/isp_1822_02XX.dat", 0x442c},
-	[ISP_IMX343_5221_02] = {0x343, 0x52210211, "apple/isp_5221_02XX.dat", 0x4870},
-	[ISP_IMX354_9251_02] = {0x354, 0x92510208, "apple/isp_9251_02XX.dat", 0xa5ec},
-	[ISP_IMX356_4820_01] = {0x356, 0x48200107, "apple/isp_4820_01XX.dat", 0x9324},
-	[ISP_IMX356_4820_02] = {0x356, 0x48200206, "apple/isp_4820_02XX.dat", 0x9324},
-	[ISP_IMX364_8720_01] = {0x364, 0x87200103, "apple/isp_8720_01XX.dat", 0x36ac},
-	[ISP_IMX364_8723_01] = {0x364, 0x87230101, "apple/isp_8723_01XX.dat", 0x361c},
-	[ISP_IMX372_3820_01] = {0x372, 0x38200108, "apple/isp_3820_01XX.dat", 0xfdb0},
-	[ISP_IMX372_3820_02] = {0x372, 0x38200205, "apple/isp_3820_02XX.dat", 0xfdb0},
-	[ISP_IMX372_3820_11] = {0x372, 0x38201104, "apple/isp_3820_11XX.dat", 0xfdb0},
-	[ISP_IMX372_3820_12] = {0x372, 0x38201204, "apple/isp_3820_12XX.dat", 0xfdb0},
-	[ISP_IMX405_9720_01] = {0x405, 0x97200102, "apple/isp_9720_01XX.dat", 0x92c8},
-	[ISP_IMX405_9721_01] = {0x405, 0x97210102, "apple/isp_9721_01XX.dat", 0x9818},
-	[ISP_IMX405_9723_01] = {0x405, 0x97230101, "apple/isp_9723_01XX.dat", 0x92c8},
-	[ISP_IMX414_2520_01] = {0x414, 0x25200102, "apple/isp_2520_01XX.dat", 0xa444},
-	[ISP_IMX503_7820_01] = {0x503, 0x78200109, "apple/isp_7820_01XX.dat", 0xb268},
-	[ISP_IMX503_7820_02] = {0x503, 0x78200206, "apple/isp_7820_02XX.dat", 0xb268},
-	[ISP_IMX505_3921_01] = {0x505, 0x39210102, "apple/isp_3921_01XX.dat", 0x89b0},
-	[ISP_IMX514_2820_01] = {0x514, 0x28200108, "apple/isp_2820_01XX.dat", 0xa198},
-	[ISP_IMX514_2820_02] = {0x514, 0x28200205, "apple/isp_2820_02XX.dat", 0xa198},
-	[ISP_IMX514_2820_03] = {0x514, 0x28200305, "apple/isp_2820_03XX.dat", 0xa198},
-	[ISP_IMX514_2820_04] = {0x514, 0x28200405, "apple/isp_2820_04XX.dat", 0xa198},
-	[ISP_IMX558_1921_01] = {0x558, 0x19210106, "apple/isp_1921_01XX.dat", 0xad40},
-	[ISP_IMX558_1922_02] = {0x558, 0x19220201, "apple/isp_1922_02XX.dat", 0xad40},
-	[ISP_IMX558_1925_03] = {0x558, 0x19250306, "apple/isp_1925_03XX.dat", 0xcbc0, 0xcba6},
-	[ISP_IMX603_7920_01] = {0x603, 0x79200109, "apple/isp_7920_01XX.dat", 0xad2c},
-	[ISP_IMX603_7920_02] = {0x603, 0x79200205, "apple/isp_7920_02XX.dat", 0xad2c},
-	[ISP_IMX603_7921_01] = {0x603, 0x79210104, "apple/isp_7921_01XX.dat", 0xad90},
-	[ISP_IMX613_4920_01] = {0x613, 0x49200108, "apple/isp_4920_01XX.dat", 0x9324},
-	[ISP_IMX613_4920_02] = {0x613, 0x49200204, "apple/isp_4920_02XX.dat", 0x9324},
-	[ISP_IMX614_2921_01] = {0x614, 0x29210107, "apple/isp_2921_01XX.dat", 0xed6c},
-	[ISP_IMX614_2921_02] = {0x614, 0x29210202, "apple/isp_2921_02XX.dat", 0xed6c},
-	[ISP_IMX614_2922_02] = {0x614, 0x29220201, "apple/isp_2922_02XX.dat", 0xed6c},
-	[ISP_IMX633_3622_01] = {0x633, 0x36220111, "apple/isp_3622_01XX.dat", 0x100d4},
-	[ISP_IMX703_7721_01] = {0x703, 0x77210106, "apple/isp_7721_01XX.dat", 0x936c},
-	[ISP_IMX703_7722_01] = {0x703, 0x77220106, "apple/isp_7722_01XX.dat", 0xac20},
-	[ISP_IMX713_4721_01] = {0x713, 0x47210107, "apple/isp_4721_01XX.dat", 0x936c},
-	[ISP_IMX713_4722_01] = {0x713, 0x47220109, "apple/isp_4722_01XX.dat", 0x9218},
-	[ISP_IMX714_2022_01] = {0x714, 0x20220107, "apple/isp_2022_01XX.dat", 0xa198},
-	[ISP_IMX772_3721_01] = {0x772, 0x37210106, "apple/isp_3721_01XX.dat", 0xfdf8},
-	[ISP_IMX772_3721_11] = {0x772, 0x37211106, "apple/isp_3721_11XX.dat", 0xfe14},
-	[ISP_IMX772_3722_01] = {0x772, 0x37220104, "apple/isp_3722_01XX.dat", 0xfca4},
-	[ISP_IMX772_3723_01] = {0x772, 0x37230106, "apple/isp_3723_01XX.dat", 0xfca4},
-	[ISP_IMX814_2123_01] = {0x814, 0x21230101, "apple/isp_2123_01XX.dat", 0xed54},
-	[ISP_IMX853_7622_01] = {0x853, 0x76220112, "apple/isp_7622_01XX.dat", 0x247f8},
-	[ISP_IMX913_7523_01] = {0x913, 0x75230107, "apple/isp_7523_01XX.dat", 0x247f8},
-	[ISP_IMX958_2224_01] = {0x958, 0x22240106, "apple/isp_2224_01XX.dat", 0x6ff4},
-	[ISP_VD56G0_6221_01] = {0xd56, 0x62210102, "apple/isp_6221_01XX.dat", 0x1b80},
-	[ISP_VD56G0_6222_01] = {0xd56, 0x62220102, "apple/isp_6222_01XX.dat", 0x1b80},
+	[ISP_IMX248_1820_01] = {0x248, "imx248", 0x18200103, "apple/isp_1820_01XX.dat", 0x442c},
+	[ISP_IMX248_1822_02] = {0x248, "imx248", 0x18220201, "apple/isp_1822_02XX.dat", 0x442c},
+	[ISP_IMX343_5221_02] = {0x343, "imx343", 0x52210211, "apple/isp_5221_02XX.dat", 0x4870},
+	[ISP_IMX354_9251_02] = {0x354, "imx354", 0x92510208, "apple/isp_9251_02XX.dat", 0xa5ec},
+	[ISP_IMX356_4820_01] = {0x356, "imx356", 0x48200107, "apple/isp_4820_01XX.dat", 0x9324},
+	[ISP_IMX356_4820_02] = {0x356, "imx356", 0x48200206, "apple/isp_4820_02XX.dat", 0x9324},
+	[ISP_IMX364_8720_01] = {0x364, "imx364", 0x87200103, "apple/isp_8720_01XX.dat", 0x36ac},
+	[ISP_IMX364_8723_01] = {0x364, "imx364", 0x87230101, "apple/isp_8723_01XX.dat", 0x361c},
+	[ISP_IMX372_3820_01] = {0x372, "imx372", 0x38200108, "apple/isp_3820_01XX.dat", 0xfdb0},
+	[ISP_IMX372_3820_02] = {0x372, "imx372", 0x38200205, "apple/isp_3820_02XX.dat", 0xfdb0},
+	[ISP_IMX372_3820_11] = {0x372, "imx372", 0x38201104, "apple/isp_3820_11XX.dat", 0xfdb0},
+	[ISP_IMX372_3820_12] = {0x372, "imx372", 0x38201204, "apple/isp_3820_12XX.dat", 0xfdb0},
+	[ISP_IMX405_9720_01] = {0x405, "imx405", 0x97200102, "apple/isp_9720_01XX.dat", 0x92c8},
+	[ISP_IMX405_9721_01] = {0x405, "imx405", 0x97210102, "apple/isp_9721_01XX.dat", 0x9818},
+	[ISP_IMX405_9723_01] = {0x405, "imx405", 0x97230101, "apple/isp_9723_01XX.dat", 0x92c8},
+	[ISP_IMX414_2520_01] = {0x414, "imx414", 0x25200102, "apple/isp_2520_01XX.dat", 0xa444},
+	[ISP_IMX503_7820_01] = {0x503, "imx503", 0x78200109, "apple/isp_7820_01XX.dat", 0xb268},
+	[ISP_IMX503_7820_02] = {0x503, "imx503", 0x78200206, "apple/isp_7820_02XX.dat", 0xb268},
+	[ISP_IMX505_3921_01] = {0x505, "imx505", 0x39210102, "apple/isp_3921_01XX.dat", 0x89b0},
+	[ISP_IMX514_2820_01] = {0x514, "imx514", 0x28200108, "apple/isp_2820_01XX.dat", 0xa198},
+	[ISP_IMX514_2820_02] = {0x514, "imx514", 0x28200205, "apple/isp_2820_02XX.dat", 0xa198},
+	[ISP_IMX514_2820_03] = {0x514, "imx514", 0x28200305, "apple/isp_2820_03XX.dat", 0xa198},
+	[ISP_IMX514_2820_04] = {0x514, "imx514", 0x28200405, "apple/isp_2820_04XX.dat", 0xa198},
+	[ISP_IMX558_1921_01] = {0x558, "imx558", 0x19210106, "apple/isp_1921_01XX.dat", 0xad40,
+				0, ISP_TEMPORAL_FILTER_OFF},
+	[ISP_IMX558_1922_02] = {0x558, "imx558", 0x19220201, "apple/isp_1922_02XX.dat", 0xad40,
+				0, ISP_TEMPORAL_FILTER_OFF},
+	[ISP_IMX558_1925_03] = {0x558, "imx558", 0x19250306, "apple/isp_1925_03XX.dat", 0xcbc0,
+				0xcba6, ISP_TEMPORAL_FILTER_OFF},
+	[ISP_IMX603_7920_01] = {0x603, "imx603", 0x79200109, "apple/isp_7920_01XX.dat", 0xad2c},
+	[ISP_IMX603_7920_02] = {0x603, "imx603", 0x79200205, "apple/isp_7920_02XX.dat", 0xad2c},
+	[ISP_IMX603_7921_01] = {0x603, "imx603", 0x79210104, "apple/isp_7921_01XX.dat", 0xad90},
+	[ISP_IMX613_4920_01] = {0x613, "imx613", 0x49200108, "apple/isp_4920_01XX.dat", 0x9324},
+	[ISP_IMX613_4920_02] = {0x613, "imx613", 0x49200204, "apple/isp_4920_02XX.dat", 0x9324},
+	[ISP_IMX614_2921_01] = {0x614, "imx614", 0x29210107, "apple/isp_2921_01XX.dat", 0xed6c},
+	[ISP_IMX614_2921_02] = {0x614, "imx614", 0x29210202, "apple/isp_2921_02XX.dat", 0xed6c},
+	[ISP_IMX614_2922_02] = {0x614, "imx614", 0x29220201, "apple/isp_2922_02XX.dat", 0xed6c},
+	[ISP_IMX633_3622_01] = {0x633, "imx633", 0x36220111, "apple/isp_3622_01XX.dat", 0x100d4},
+	[ISP_IMX703_7721_01] = {0x703, "imx703", 0x77210106, "apple/isp_7721_01XX.dat", 0x936c},
+	[ISP_IMX703_7722_01] = {0x703, "imx703", 0x77220106, "apple/isp_7722_01XX.dat", 0xac20},
+	[ISP_IMX713_4721_01] = {0x713, "imx713", 0x47210107, "apple/isp_4721_01XX.dat", 0x936c},
+	[ISP_IMX713_4722_01] = {0x713, "imx713", 0x47220109, "apple/isp_4722_01XX.dat", 0x9218},
+	[ISP_IMX714_2022_01] = {0x714, "imx714", 0x20220107, "apple/isp_2022_01XX.dat", 0xa198},
+	[ISP_IMX772_3721_01] = {0x772, "imx772", 0x37210106, "apple/isp_3721_01XX.dat", 0xfdf8},
+	[ISP_IMX772_3721_11] = {0x772, "imx772", 0x37211106, "apple/isp_3721_11XX.dat", 0xfe14},
+	[ISP_IMX772_3722_01] = {0x772, "imx772", 0x37220104, "apple/isp_3722_01XX.dat", 0xfca4},
+	[ISP_IMX772_3723_01] = {0x772, "imx772", 0x37230106, "apple/isp_3723_01XX.dat", 0xfca4},
+	[ISP_IMX814_2123_01] = {0x814, "imx814", 0x21230101, "apple/isp_2123_01XX.dat", 0xed54,
+				.snf_centre_dy = -156},
+	[ISP_IMX853_7622_01] = {0x853, "imx853", 0x76220112, "apple/isp_7622_01XX.dat", 0x247f8},
+	[ISP_IMX913_7523_01] = {0x913, "imx913", 0x75230107, "apple/isp_7523_01XX.dat", 0x247f8},
+	[ISP_IMX958_2224_01] = {0x958, "imx958-uw", 0x22240106, "apple/isp_2224_01XX.dat", 0x6ff4,
+				0, ISP_TEMPORAL_FILTER_BAND0, -156},
+	[ISP_IMX958_2226_01] = {0x958, "imx958-uw", 0x22260101, "apple/isp_2226_01XX.dat", 0x7024,
+				0, ISP_TEMPORAL_FILTER_BAND0, -156},
+	[ISP_VD56G0_6221_01] = {0xd56, "vd56g0", 0x62210102, "apple/isp_6221_01XX.dat", 0x1b80},
+	[ISP_VD56G0_6222_01] = {0xd56, "vd56g0", 0x62220102, "apple/isp_6222_01XX.dat", 0x1b80},
 };
 // clang-format on
+
+/*
+ * Base setfile to try when a platform-specific variant is absent from an
+ * older firmware extraction on disk.
+ */
+static enum isp_sensor_id isp_setfile_fallback(enum isp_sensor_id id)
+{
+	switch (id) {
+	case ISP_IMX558_1922_02:
+		return ISP_IMX558_1921_01;
+	case ISP_IMX958_2226_01:
+		return ISP_IMX958_2224_01;
+	default:
+		return id;
+	}
+}
 
 static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
+	u32 platform = isp->platform_id;
 	enum isp_sensor_id id;
 	int err = 0;
 
-	/* TODO need more datapoints to figure out the sub-versions
-	 * Defaulting to 1st release for now, the calib files aren't too different.
-	 */
 	switch (fmt->version) {
 	case 0x248:
 		id = ISP_IMX248_1820_01;
@@ -122,6 +166,9 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		/* The H17 firmware only parses header version 0x21 setfiles. */
 		if (isp->hw->fw_abi == ISP_FW_ABI_H17)
 			id = ISP_IMX558_1925_03;
+		/* M2 Air: measured better on 1922_02XX. */
+		else if (platform == 0x0e)
+			id = ISP_IMX558_1922_02;
 		else
 			id = ISP_IMX558_1921_01;
 		break;
@@ -159,8 +206,11 @@ static int isp_ch_get_sensor_id(struct apple_isp *isp, u32 ch)
 		id = ISP_IMX913_7523_01;
 		break;
 	case 0x958:
-		/* Section 0x50f of 2224 names sensor 0x958; 2924's names 0x614. */
-		id = ISP_IMX958_2224_01;
+		/* M5 Pro: measured better on 2226_01XX. */
+		if (platform == 0xba)
+			id = ISP_IMX958_2226_01;
+		else
+			id = ISP_IMX958_2224_01;
 		break;
 	case 0xd56:
 		id = ISP_VD56G0_6221_01;
@@ -191,6 +241,23 @@ static int isp_check_presets(struct apple_isp *isp, u32 num_fw_presets)
 	/* Nothing to check against */
 	if (!num_fw_presets)
 		return 0;
+
+	/*
+	 * A deferred start detects the camera after the presets were
+	 * advertised: keep them, and refuse a stream on one the firmware
+	 * lacks instead.
+	 */
+	if (isp->hw->deferred_start) {
+		isp->num_fw_presets = num_fw_presets;
+		for (int i = 0; i < isp->num_presets; i++)
+			if (isp->presets[i].index >= num_fw_presets)
+				dev_warn(isp->dev,
+					 "%ux%u preset: config %u, firmware has %u\n",
+					 isp->presets[i].output_dim.x,
+					 isp->presets[i].output_dim.y,
+					 isp->presets[i].index, num_fw_presets);
+		return 0;
+	}
 
 	for (int i = 0; i < isp->num_presets; i++) {
 		struct isp_preset *preset = &isp->presets[i];
@@ -245,7 +312,7 @@ static int isp_ch_cache_sensor_configs(struct apple_isp *isp, u32 ch, u32 count)
 	if (!count || count > ISP_MAX_SENSOR_CONFIGS)
 		return -EINVAL;
 
-	presets = devm_kcalloc(isp->dev, num + count, sizeof(*presets), GFP_KERNEL);
+	presets = devm_kcalloc(isp->dev, num, sizeof(*presets), GFP_KERNEL);
 	if (!presets)
 		return -ENOMEM;
 	memcpy(presets, isp->presets, num * sizeof(*presets));
@@ -256,7 +323,6 @@ static int isp_ch_cache_sensor_configs(struct apple_isp *isp, u32 ch, u32 count)
 	for (u32 i = 0; i < count; i++) {
 		struct cmd_ch_camera_config *config = &args.config;
 		struct isp_sensor_config *cached = &configs[i];
-		bool duplicate = false;
 
 		err = isp_cmd_ch_camera_config_get(isp, ch, i, &args);
 		if (err)
@@ -295,31 +361,12 @@ static int isp_ch_cache_sensor_configs(struct apple_isp *isp, u32 ch, u32 count)
 			    preset->input_dim.x == config->in_width &&
 			    preset->input_dim.y == config->in_height &&
 			    !preset->crop_offset.x && !preset->crop_offset.y &&
-			    preset->crop_size.x == preset->output_dim.x &&
-			    preset->crop_size.y == preset->output_dim.y)
+			    /* Same aspect ratio, never enlarged: the scaler may shrink it. */
+			    preset->crop_size.x >= preset->output_dim.x &&
+			    preset->crop_size.x * preset->output_dim.y ==
+			    preset->crop_size.y * preset->output_dim.x)
 				preset->p010 = preview || reported;
 		}
-		if (!cached->usable)
-			continue;
-
-		/* Keep the board's config-5 presets, including the default, first. */
-		for (unsigned int j = 0; j < num; j++) {
-			if (presets[j].output_dim.x == config->out_width &&
-			    presets[j].output_dim.y == config->out_height) {
-				duplicate = true;
-				break;
-			}
-		}
-		if (duplicate)
-			continue;
-
-		presets[num++] = (struct isp_preset){
-			.index = i,
-			.input_dim = cached->input_dim,
-			.output_dim = cached->output_dim,
-			.crop_size = cached->output_dim,
-			.p010 = true,
-		};
 	}
 	isp->sensor_configs = configs;
 	isp->num_sensor_configs = count;
@@ -330,6 +377,143 @@ static int isp_ch_cache_sensor_configs(struct apple_isp *isp, u32 ch, u32 count)
 free_configs:
 	kfree(configs);
 	return err;
+}
+
+/* Common call sizes, offered only when a known processed crop contains them. */
+static const struct coord isp_call_sizes[] = {
+	{ 640, 480 }, { 1280, 720 }, { 1920, 1080 }, { 1080, 1920 },
+	{ 1760, 1328 }, { 1328, 1760 }, { 1552, 1552 },
+	{ 1280, 960 }, { 960, 1280 },
+};
+
+/*
+ * CH_CROP[_SCL1]_SET takes x/y/width/height independently of the output
+ * dimensions in CH_OUTPUT_CONFIG[_SCL1]_SET. Stay within an established
+ * processed crop, rather than the sensor input (which may contain stacked
+ * rows). Use the largest exact-aspect crop, centred on the chroma grid,
+ * with no upscaling. Neither command reports a scaler limit or rotation.
+ */
+static bool isp_size_from_crop(const struct isp_preset *source,
+			       struct coord size, struct isp_preset *preset)
+{
+	u32 divisor, x, y, scale;
+
+	if (!size.x || !size.y || (size.x | size.y) & 1 ||
+	    !source->crop_size.x || !source->crop_size.y ||
+	    (source->crop_offset.x | source->crop_offset.y) & 1 ||
+	    source->crop_size.x > 16384 || source->crop_size.y > 16384 ||
+	    source->crop_offset.x > source->input_dim.x ||
+	    source->crop_size.x > source->input_dim.x - source->crop_offset.x ||
+	    source->crop_offset.y > source->input_dim.y ||
+	    source->crop_size.y > source->input_dim.y - source->crop_offset.y)
+		return false;
+
+	divisor = gcd(size.x, size.y);
+	x = size.x / divisor;
+	y = size.y / divisor;
+	scale = round_down(min(source->crop_size.x / x,
+			       source->crop_size.y / y), 2);
+	if (scale < divisor)
+		return false;
+
+	*preset = *source;
+	preset->output_dim = size;
+	preset->crop_size = (struct coord){ x * scale, y * scale };
+	preset->crop_offset.x += round_down((source->crop_size.x - x * scale) / 2, 2);
+	preset->crop_offset.y += round_down((source->crop_size.y - y * scale) / 2, 2);
+	return true;
+}
+
+static unsigned int isp_append_size(struct isp_preset *presets, unsigned int num,
+				    unsigned int sources, struct coord size)
+{
+	struct isp_preset candidate, best;
+	u32 area, best_area = 0;
+
+	for (unsigned int i = 0; i < num; i++)
+		if (presets[i].output_dim.x == size.x &&
+		    presets[i].output_dim.y == size.y)
+			return num;
+
+	/* Never use a generated size as evidence for another generated size. */
+	for (unsigned int i = 0; i < sources; i++) {
+		if (!isp_size_from_crop(&presets[i], size, &candidate))
+			continue;
+		area = candidate.crop_size.x * candidate.crop_size.y;
+		if (area > best_area) {
+			best = candidate;
+			best_area = area;
+		}
+	}
+	if (best_area)
+		presets[num++] = best;
+	return num;
+}
+
+static int isp_add_call_sizes(struct apple_isp *isp)
+{
+	unsigned int sources = isp->num_presets, num = sources;
+	struct isp_preset *presets;
+	struct isp_preset candidate;
+	u32 square = 0;
+
+	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 1,
+			       sizeof(*presets), GFP_KERNEL);
+	if (!presets)
+		return -ENOMEM;
+	memcpy(presets, isp->presets, sources * sizeof(*presets));
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(isp_call_sizes); i++)
+		num = isp_append_size(presets, num, sources, isp_call_sizes[i]);
+
+	/* A smaller sensor can still offer a square without enlarging pixels. */
+	for (unsigned int i = 0; i < sources; i++) {
+		u32 side = round_down(min(presets[i].crop_size.x,
+					  presets[i].crop_size.y), 2);
+
+		if (isp_size_from_crop(&presets[i], (struct coord){ side, side }, &candidate))
+			square = max(square, side);
+	}
+	num = isp_append_size(presets, num, sources, (struct coord){ square, square });
+	isp->presets = presets;
+	isp->num_presets = num;
+	return 0;
+}
+
+static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
+{
+	struct isp_permodule_lsc *lsc = &isp->lsc;
+	u8 num_x, num_y, bit_depth;
+	u16 data_size;
+	int err;
+
+	lsc->valid = false;
+	devm_kfree(isp->dev, lsc->data);
+	lsc->data = NULL;
+
+	err = isp_cmd_ch_sensor_lsc_info_get(isp, ch, &num_x, &num_y,
+					     &data_size, &bit_depth);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: no per-module LSC info (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	lsc->num_x = num_x;
+	lsc->num_y = num_y;
+	lsc->data_size = data_size;
+	lsc->bit_depth = bit_depth;
+
+	err = isp_cmd_ch_sensor_lsc_grid_get(isp, ch, lsc);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: per-module LSC grid unavailable (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	dev_info(isp->dev, "ch %u: per-module LSC %ux%u (%u-bit)\n",
+		 ch, lsc->num_x, lsc->num_y, lsc->bit_depth);
+	return 0;
 }
 
 static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
@@ -369,8 +553,9 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 	err = isp_ch_get_sensor_id(isp, ch);
 	if (err ||
 	    (fmt->id != ISP_IMX248_1820_01 && fmt->id != ISP_IMX558_1921_01 &&
-	     fmt->id != ISP_IMX558_1925_03 && fmt->id != ISP_IMX364_8720_01 &&
-	     fmt->id != ISP_IMX958_2224_01)) {
+	     fmt->id != ISP_IMX558_1922_02 && fmt->id != ISP_IMX558_1925_03 &&
+	     fmt->id != ISP_IMX364_8720_01 && fmt->id != ISP_IMX958_2224_01 &&
+	     fmt->id != ISP_IMX958_2226_01)) {
 		dev_err(isp->dev,
 			"ch %d: unsupported sensor. Please file a bug report with hardware info & dmesg trace.\n",
 			ch);
@@ -378,9 +563,18 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 		goto exit;
 	}
 
+	/* Once, when the camera is detected: which one it is, and its setfile. */
+	dev_info(isp->dev, "ch %u: sensor 0x%x, %u configs, platform 0x%x, setfile %s\n",
+		 ch, fmt->version, args->num_presets, isp->platform_id,
+		 isp_setfiles[fmt->id].path);
+
 	err = isp_check_presets(isp, args->num_presets);
 	if (!err)
 		err = isp_ch_cache_sensor_configs(isp, ch, args->num_presets);
+	if (!err)
+		err = isp_add_call_sizes(isp);
+	if (!err)
+		err = isp_ch_cache_permodule_lsc(isp, ch);
 
 exit:
 	kfree(args);
@@ -438,16 +632,25 @@ int apple_isp_detect_camera(struct apple_isp *isp)
 		dev_err(isp->dev,
 			"failed to boot firmware for initial sensor detection: %d\n",
 			err);
-		/* Resident firmware would fail a deferred retry the same way. */
-		return isp->hw->resident_fw ? err : -EPROBE_DEFER;
+		/*
+		 * Resident firmware would fail a deferred retry the same way,
+		 * and a deferred start is not a probe to defer.
+		 */
+		return isp->hw->resident_fw || isp->hw->deferred_start ?
+		       err : -EPROBE_DEFER;
 	}
 
 	err = isp_detect_camera(isp);
 
-	/* Resident firmware stays up; the channel is set up per stream. */
+	/*
+	 * Resident firmware stays up, the channel set up per stream, unless it starts
+	 * again: then it's off until the first stream, as on macOS.
+	 */
 	if (isp->hw->resident_fw) {
-		if (err)
+		if (err || isp->hw->fw_restart)
 			apple_isp_firmware_halt(isp);
+		if (!err)
+			isp->camera_detected = true;
 		return err;
 	}
 
@@ -458,7 +661,25 @@ int apple_isp_detect_camera(struct apple_isp *isp)
 
 	apple_isp_firmware_shutdown(isp);
 
+	if (!err)
+		isp->camera_detected = true;
 	return err;
+}
+
+const char *apple_isp_sensor_name(struct apple_isp *isp)
+{
+	const struct isp_format *fmt;
+	const char *sensor = NULL;
+
+	mutex_lock(&isp->video_lock);
+	if (isp->camera_detected) {
+		fmt = isp_get_current_format(isp);
+		if ((unsigned int)fmt->id < ARRAY_SIZE(isp_setfiles))
+			sensor = isp_setfiles[fmt->id].sensor;
+	}
+	mutex_unlock(&isp->video_lock);
+
+	return sensor;
 }
 
 /*
@@ -504,10 +725,154 @@ static void isp_setfile_fixup_h17(void *data, size_t len)
 	}
 }
 
+/* Section payload offset of the first section with this tag, or 0. */
+static size_t isp_setfile_find(const void *data, size_t len, u32 tag, u32 *size)
+{
+	size_t off = 0x14;
+
+	while (off + 12 <= len) {
+		u32 sz = get_unaligned_le32(data + off);
+
+		if (sz < 8 || off + 4 + sz > len)
+			return 0;
+		if (get_unaligned_le32(data + off + 8) == tag) {
+			*size = sz - 8;
+			return off + 12;
+		}
+		off += 4 + sz;
+	}
+	return 0;
+}
+
+#define SNF_POINTS	257
+#define SNF_ONE		4096	/* Q12, as the lens shading and SNF gains */
+
+/*
+ * The spatial noise filter (section 0xc404: u32 0, u16 log2 radius step,
+ * 257 Q12 gains by radius) ships flat. Replace it with the inverse of the
+ * lens shading gain at each radius, averaged over the four colour tables
+ * and the four directions to the frame corners, so that the filter
+ * follows the noise that shading correction amplifies towards the edges.
+ * With the flat table the filter barely acts and a dim scene is several
+ * times grainier.
+ *
+ * Only a flat 0xc404 is replaced, and only when there is no 0xc407
+ * section; a 0xc404 that a setfile ships tuned is kept.
+ *
+ * Section 0xc003 holds the shading header (frame width and height at
+ * +6), four 18-byte table records from +0xa ({ ?, step x, step y,
+ * offset lo, offset hi, 0, 0, width, height }; the offset counts u16
+ * entries, its high half cleared by the H17 fixup or absent) and the
+ * Q12 tables from +0x54. The centre is @centre_dy shading-frame pixels
+ * below the frame's.
+ */
+static void isp_setfile_snf_radial(struct apple_isp *isp, void *data,
+				   size_t len, int centre_dy)
+{
+	u32 lsc_size, snf_size, sz;
+	size_t lsc = isp_setfile_find(data, len, 0xc003, &lsc_size);
+	size_t snf = isp_setfile_find(data, len, 0xc404, &snf_size);
+	u16 gains[SNF_POINTS];
+	s64 cx, cy, rmax = 0, dist[4];
+	u32 w, h, step = 0;
+	int c, k, t;
+
+	if (!lsc || !snf || isp_setfile_find(data, len, 0xc407, &sz))
+		return;
+	if (snf_size != 6 + 2 * SNF_POINTS || lsc_size < 0x54)
+		goto bad;
+	for (k = 0; k < SNF_POINTS; k++)
+		if (get_unaligned_le16(data + snf + 6 + 2 * k) != SNF_ONE)
+			return;
+
+	w = get_unaligned_le16(data + lsc + 6);
+	h = get_unaligned_le16(data + lsc + 8);
+	/* centre and corners in 1/256 pixel */
+	cx = (s64)w * 128;
+	cy = (s64)h * 128 + (s64)centre_dy * 256;
+	/* The limits keep the products below within s64. */
+	if (!w || !h || w > 16384 || h > 16384 || cy <= 0 || cy >= (s64)h * 256)
+		goto bad;
+
+	/* Each table must cover its colour plane, half the frame. */
+	for (t = 0; t < 4; t++) {
+		const void *rec = data + lsc + 0xa + 18 * t;
+		u64 sx = get_unaligned_le16(rec + 2);
+		u64 sy = get_unaligned_le16(rec + 4);
+		u64 tab = 0x54 + 2ULL * get_unaligned_le16(rec + 6);
+		u64 gw = get_unaligned_le16(rec + 14);
+		u64 gh = get_unaligned_le16(rec + 16);
+
+		if (!sx || !sy || sx > 1024 || sy > 1024 || gw < 2 || gh < 2 ||
+		    tab + 2 * gw * gh > lsc_size ||
+		    (gw - 1) * sx * 2 < w || (gh - 1) * sy * 2 < h)
+			goto bad;
+	}
+
+	for (c = 0; c < 4; c++) {
+		s64 dx = ((c & 1) ? (s64)w * 256 : 0) - cx;
+		s64 dy = ((c & 2) ? (s64)h * 256 : 0) - cy;
+
+		dist[c] = int_sqrt64(dx * dx + dy * dy);
+		rmax = max(rmax, dist[c]);
+	}
+	while ((256LL << (8 + step)) < rmax)
+		step++;
+
+	for (k = 0; k < SNF_POINTS; k++) {
+		s64 r = min((s64)k << (8 + step), rmax);
+		s64 sum = 0;
+
+		for (t = 0; t < 4; t++) {
+			const void *rec = data + lsc + 0xa + 18 * t;
+			s64 sx = get_unaligned_le16(rec + 2) * 256;
+			s64 sy = get_unaligned_le16(rec + 4) * 256;
+			const void *tab = data + lsc + 0x54 +
+					  2 * get_unaligned_le16(rec + 6);
+			u32 gw = get_unaligned_le16(rec + 14);
+			u32 gh = get_unaligned_le16(rec + 16);
+
+			for (c = 0; c < 4; c++) {
+				s64 ex = ((c & 1) ? (s64)w * 256 : 0) - cx;
+				s64 ey = ((c & 2) ? (s64)h * 256 : 0) - cy;
+				/* the tables cover one colour plane: half size */
+				s64 px = (cx + div64_s64(r * ex, dist[c])) / 2;
+				s64 py = (cy + div64_s64(r * ey, dist[c])) / 2;
+				u32 ix = clamp_t(s64, div64_s64(px, sx), 0, gw - 2);
+				u32 iy = clamp_t(s64, div64_s64(py, sy), 0, gh - 2);
+				s64 fx = px - ix * sx, fy = py - iy * sy;
+				const void *v = tab + 2 * (iy * gw + ix);
+				s64 top = get_unaligned_le16(v) * (sx - fx) +
+					  get_unaligned_le16(v + 2) * fx;
+				s64 bot = get_unaligned_le16(v + 2 * gw) * (sx - fx) +
+					  get_unaligned_le16(v + 2 * gw + 2) * fx;
+
+				/* Q12 gain, interpolated */
+				sum += div64_s64(top * (sy - fy) + bot * fy, sx * sy);
+			}
+		}
+		/* A table falling outwards extrapolates below 0 past a corner. */
+		if (sum <= 0)
+			goto bad;
+		/* 16 samples: gain = 1 / mean shading gain, in Q12 */
+		gains[k] = min_t(s64, div64_s64(16LL * SNF_ONE * SNF_ONE, sum),
+				 U16_MAX);
+	}
+
+	put_unaligned_le32(0, data + snf);
+	put_unaligned_le16(step, data + snf + 4);
+	for (k = 0; k < SNF_POINTS; k++)
+		put_unaligned_le16(gains[k], data + snf + 6 + 2 * k);
+	return;
+bad:
+	dev_warn_once(isp->dev, "setfile: noise filter gains not computed, keeping the stock ones\n");
+}
+
 static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
-	const struct isp_setfile *setfile = &isp_setfiles[fmt->id];
+	enum isp_sensor_id id = fmt->id;
+	const struct isp_setfile *setfile = &isp_setfiles[id];
 	size_t len = setfile->file_size ?: setfile->size;
 	const struct firmware *fw;
 	u32 magic;
@@ -515,10 +880,17 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 
 	KUNIT_STATIC_STUB_REDIRECT(isp_ch_load_setfile, isp, ch);
 
-	if (WARN_ON_ONCE(setfile->size > isp->data_surf->size))
-		return -ENOSPC;
-
 	err = firmware_request_nowarn(&fw, setfile->path, isp->dev);
+	if (err == -ENOENT && isp_setfile_fallback(id) != id) {
+		enum isp_sensor_id fb = isp_setfile_fallback(id);
+
+		dev_warn_once(isp->dev,
+			      "setfile '%s' missing, falling back to '%s'\n",
+			      setfile->path, isp_setfiles[fb].path);
+		setfile = &isp_setfiles[fb];
+		len = setfile->file_size ?: setfile->size;
+		err = firmware_request_nowarn(&fw, setfile->path, isp->dev);
+	}
 	if (err) {
 		if (err == -ENOENT)
 			dev_warn_once(isp->dev,
@@ -528,6 +900,11 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 			dev_err(isp->dev, "failed to read setfile '%s': %d\n",
 				setfile->path, err);
 		return err;
+	}
+
+	if (WARN_ON_ONCE(setfile->size > isp->data_surf->size)) {
+		release_firmware(fw);
+		return -ENOSPC;
 	}
 
 	if (fw->size < len) {
@@ -548,9 +925,13 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	memcpy(isp->data_surf->virt, fw->data, len);
 	memset(isp->data_surf->virt + len, 0, setfile->size - len);
 	release_firmware(fw);
+
 	/* Seen on T6040 only; T8140 runs its setfiles as they are. */
-	if (isp->hw->gen == ISP_GEN_T6040)
+	if (isp->hw->gen == ISP_GEN_T6040 || isp->hw->setfile_stride_fixup)
 		isp_setfile_fixup_h17(isp->data_surf->virt, len);
+
+	isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
+			       setfile->snf_centre_dy);
 
 	err = isp_cmd_ch_set_file_load(isp, ch, isp->data_surf->iova,
 				       setfile->size);
@@ -582,6 +963,80 @@ static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
 		return err;
 
 	return isp_cmd_ch_ae_frame_rate_min_set(isp, ch, min_rate);
+}
+
+/*
+ * Tell auto exposure the mains frequency, so that it picks exposure times
+ * that do not beat with lights on that supply. The firmware takes it in Hz,
+ * 16.16 fixed point. macOS sends it on the H17 interface for every camera.
+ */
+static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
+{
+	u32 hz = 50;
+
+	if (isp->hw->fw_abi != ISP_FW_ABI_H17)
+		return 0;
+
+	if (isp->power_line_frequency &&
+	    v4l2_ctrl_g_ctrl(isp->power_line_frequency) ==
+		    V4L2_CID_POWER_LINE_FREQUENCY_60HZ)
+		hz = 60;
+
+	return isp_cmd_apple_ch_ae_flicker_freq_update_current_set(isp, ch,
+								    hz << 16);
+}
+
+static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
+{
+	struct isp_format *fmt = isp_get_format(isp, ch);
+	int err;
+
+	switch (isp_setfiles[fmt->id].temporal_filter) {
+	case ISP_TEMPORAL_FILTER_OFF:
+		/* The firmware keeps its state between streams; stop it. */
+		err = isp_cmd_apple_ch_temporal_filter_disable(isp, ch);
+		if (err)
+			return err;
+
+		err = isp_cmd_apple_ch_motion_history_stop(isp, ch);
+		if (err)
+			return err;
+
+		return isp_cmd_apple_ch_temporal_filter_stop(isp, ch);
+
+	case ISP_TEMPORAL_FILTER_BAND0:
+		err = isp_cmd_apple_ch_tnr_start_h17(isp, ch);
+		if (err)
+			return err;
+
+		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch, 0);
+		if (err)
+			return err;
+
+		err = isp_cmd_apple_ch_tnr_band0_mod_set(isp, ch, 0);
+		if (err)
+			return err;
+
+		/* 120 and 100, in 1/256 steps */
+		err = isp_cmd_apple_ch_tnr_band0_threshold_set(isp, ch, 120 << 8,
+							       100 << 8);
+		if (err)
+			return err;
+		break;
+
+	default:
+		err = isp_cmd_apple_ch_temporal_filter_start(isp, ch,
+							     isp->temporal_filter);
+		if (err)
+			return err;
+		break;
+	}
+
+	err = isp_cmd_apple_ch_motion_history_start(isp, ch);
+	if (err)
+		return err;
+
+	return isp_cmd_apple_ch_temporal_filter_enable(isp, ch);
 }
 
 static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
@@ -641,6 +1096,10 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 		if (err)
 			return err;
 	}
+
+	err = isp_ch_configure_power_line(isp, ch);
+	if (err)
+		return err;
 
 select_config:
 	err = isp_cmd_ch_sbs_enable(isp, ch, 1);
@@ -740,15 +1199,7 @@ select_config:
 			return err;
 	}
 
-	err = isp_cmd_apple_ch_temporal_filter_start(isp, ch, isp->temporal_filter);
-	if (err)
-		return err;
-
-	err = isp_cmd_apple_ch_motion_history_start(isp, ch);
-	if (err)
-		return err;
-
-	err = isp_cmd_apple_ch_temporal_filter_enable(isp, ch);
+	err = isp_ch_configure_temporal_filter(isp, ch);
 	if (err)
 		return err;
 
@@ -765,21 +1216,38 @@ static int isp_configure_capture(struct apple_isp *isp)
 
 int apple_isp_start_camera(struct apple_isp *isp)
 {
+	struct isp_format *fmt = isp_get_current_format(isp);
 	int err;
 
+	/*
+	 * A deferred start detects the camera now. Resident firmware is then
+	 * left running; firmware that starts again is stopped after the
+	 * detection like at probe, and booted again here.
+	 */
+	if (isp->hw->deferred_start && !isp->camera_detected) {
+		err = apple_isp_detect_camera(isp);
+		if (err < 0) {
+			dev_err(isp->dev, "failed to detect the camera: %d\n", err);
+			return err;
+		}
+	}
 	err = apple_isp_firmware_boot(isp);
 	if (err < 0) {
 		dev_err(isp->dev, "failed to boot firmware: %d\n", err);
 		return err;
 	}
 
+	if (isp->num_fw_presets && fmt->preset->index >= isp->num_fw_presets) {
+		dev_err(isp->dev, "preset config %u: firmware has %u\n",
+			fmt->preset->index, isp->num_fw_presets);
+		apple_isp_firmware_shutdown(isp);
+		return -EINVAL;
+	}
+
 	err = isp_configure_capture(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to configure capture: %d\n", err);
-		if (isp->ipc_failed)
-			apple_isp_firmware_halt(isp);
-		else
-			apple_isp_firmware_shutdown(isp);
+		apple_isp_stop_camera(isp);
 		return err;
 	}
 
@@ -788,7 +1256,12 @@ int apple_isp_start_camera(struct apple_isp *isp)
 
 void apple_isp_stop_camera(struct apple_isp *isp)
 {
-	if (isp->ipc_failed)
+	/*
+	 * A timed-out request is resolved before anything the firmware may
+	 * still use for it is released. Firmware that does not answer even
+	 * late is stopped first.
+	 */
+	if (isp_ipc_resync(isp))
 		apple_isp_firmware_halt(isp);
 	else
 		apple_isp_firmware_shutdown(isp);
@@ -847,29 +1320,81 @@ void apple_isp_wdt_stop(struct apple_isp *isp)
 	isp->wdt_running = false;
 }
 
+/*
+ * The DCP contract function is implemented by the DRM side. This wrapper is
+ * the seam the KUnit tests stub, and the only caller of the contract.
+ */
+static int apple_isp_dcp_indicator_set(struct device *dcp, bool on)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_dcp_indicator_set, dcp, on);
+	return apple_dcp_camera_indicator_set(dcp, on);
+}
+
+static struct platform_device *apple_isp_dcp_lookup(struct device_node *np)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_dcp_lookup, np);
+	return of_find_device_by_node(np);
+}
+
+/* The DCP may probe after the ISP, so it is looked up when a stream starts. */
+static void apple_isp_indicator_bind(struct apple_isp *isp)
+{
+	struct platform_device *pdev;
+
+	if (isp->dcp || !isp->dcp_np)
+		return;
+	pdev = apple_isp_dcp_lookup(isp->dcp_np);
+	if (!pdev) {
+		dev_warn_ratelimited(isp->dev,
+				     "camera indicator: its DCP is not probed, no indicator for this stream\n");
+		return;
+	}
+	isp->dcp = &pdev->dev;
+	dev_notice(isp->dev, "best-effort software camera indicator via the DCP; not a privacy guarantee, the camera does not depend on it\n");
+}
+
 int apple_isp_start_capture(struct apple_isp *isp)
 {
 	int err;
+
+	/*
+	 * Best-effort software indicator, not a privacy guarantee: the dot
+	 * is requested before the sensor may stream, but the camera does
+	 * not depend on it.
+	 */
+	apple_isp_indicator_bind(isp);
+	if (apple_isp_camera_indicator(isp)) {
+		err = apple_isp_dcp_indicator_set(isp->dcp, true);
+		if (err)
+			dev_warn_ratelimited(isp->dev, "camera indicator not shown: %d\n", err);
+	}
 
 	/* Serviced from before the channel starts... */
 	apple_isp_wdt_start(isp);
 
 	err = isp_cmd_ch_start(isp, 0); // TODO channel mask
-	if (err)
+	if (err) {
 		apple_isp_wdt_stop(isp);
+		if (apple_isp_camera_indicator(isp))
+			apple_isp_dcp_indicator_set(isp->dcp, false);
+	}
 
 	return err;
 }
 
 void apple_isp_stop_capture(struct apple_isp *isp)
 {
-	if (isp->ipc_failed || isp->fw_state == ISP_FW_DEAD)
-		return;
-	isp_cmd_ch_stop(isp, 0); // TODO channel mask
-	isp_cmd_ch_buffer_return(isp, isp->current_ch);
+	if (!isp->ipc_failed && isp->fw_state == ISP_FW_RUNNING) {
+		if (!isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */
+			isp_cmd_ch_buffer_return(isp, isp->current_ch);
 
-	/* ... until its buffers are back. */
-	apple_isp_wdt_stop(isp);
+		/* ... until its buffers are back. */
+		apple_isp_wdt_stop(isp);
+	}
+
+	/* The indicator follows the stream off, however the stream stopped. */
+	if (apple_isp_camera_indicator(isp))
+		apple_isp_dcp_indicator_set(isp->dcp, false);
 }
 
 #if IS_ENABLED(CONFIG_VIDEO_APPLE_ISP_KUNIT_TEST)

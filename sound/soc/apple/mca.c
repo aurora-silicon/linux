@@ -25,15 +25,19 @@
 #include <linux/dma-mapping.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_clk.h>
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -125,13 +129,15 @@
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
 
+/* Largest PCM buffer, and the playback preallocation: 3 MiB. */
+#define MCA_BUFFER_BYTES_MAX (512 * 1024 * 6)
+
 struct mca_cluster {
 	int no;
 	__iomem void *base;
 	struct mca_data *host;
 	struct device *pd_dev;
 	struct clk *clk_parent;
-	struct dma_chan *dma_chans[SNDRV_PCM_STREAM_LAST + 1];
 
 	bool clk_provider;
 
@@ -146,11 +152,35 @@ struct mca_cluster {
 
 	unsigned int bclk_ratio;
 
+	/* DAI format state cached from set_fmt and applied in hw_params */
+	bool fmt_set;
+	u32 serdes_bclk_pol;
+	u32 tx_bitstart;
+	u32 rx_bitstart;
+	/* BCLKs by which data received on this cluster's port arrives late */
+	u32 rx_delay;
+
 	/* Masks etc. picked up via the set_tdm_slot method */
 	int tdm_slots;
 	int tdm_slot_width;
 	unsigned int tdm_tx_mask;
 	unsigned int tdm_rx_mask;
+
+	/*
+	 * Capture: the byte offset in the buffer up to which the CPU's view
+	 * has been synced with what the DMA wrote, and when (see
+	 * mca_capture_sync()).
+	 */
+	size_t capture_synced;
+	ktime_t capture_synced_at;
+
+	/* Its registers across a sleep that cuts the power: mca_saved_regs, mca_saved_status */
+	u32 saved[32];
+	u32 saved_status[6];
+	u32 saved_dma[2];
+	u32 saved_port[3];
+	/* What was saved: 1 the port words only (a back end), 2 the whole cluster (a front end) */
+	u8 saved_kind;
 };
 
 struct mca_data {
@@ -444,6 +474,11 @@ static int mca_configure_serdes(struct mca_cluster *cl, int serdes_unit,
 		goto err;
 	}
 
+	if (cl->fmt_set) {
+		serdes_conf_mask |= SERDES_CONF_BCLK_POL;
+		serdes_conf |= cl->serdes_bclk_pol;
+	}
+
 	serdes_conf_mask |= SERDES_CONF_SYNC_SEL;
 	serdes_conf |= FIELD_PREP(SERDES_CONF_SYNC_SEL, cl->no + 1);
 
@@ -578,14 +613,10 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
-	mca_modify(cl, CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
-	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
-	writel_relaxed(bitstart,
-		       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
-	writel_relaxed(bitstart,
-		       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
+	cl->serdes_bclk_pol = serdes_conf;
+	cl->tx_bitstart = bitstart;
+	cl->rx_bitstart = bitstart;
+	cl->fmt_set = true;
 
 	return 0;
 
@@ -601,6 +632,19 @@ static int mca_set_bclk_ratio(struct snd_soc_dai *dai, unsigned int ratio)
 	cl->bclk_ratio = ratio;
 
 	return 0;
+}
+
+/* The largest apple,rx-delay-bclks of the ports in portmask */
+static u32 mca_ports_rx_delay(const struct mca_data *mca, int portmask)
+{
+	u32 delay = 0;
+	int port;
+
+	for (port = 0; port < mca->nclusters; port++)
+		if (portmask & BIT(port))
+			delay = max(delay, mca->clusters[port].rx_delay);
+
+	return delay;
 }
 
 static int mca_fe_hw_params(struct snd_pcm_substream *substream,
@@ -674,6 +718,16 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 				   tdm_slot_width, is_tx, portmask);
 	if (ret)
 		return ret;
+
+	if (cl->fmt_set) {
+		if (is_tx)
+			writel_relaxed(cl->tx_bitstart,
+				       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
+		else
+			/* Sample late data as late as the slowest port it comes from */
+			writel_relaxed(cl->rx_bitstart + mca_ports_rx_delay(mca, portmask),
+				       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
+	}
 
 	pad = 32 - params_width(params);
 
@@ -822,10 +876,23 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_cluster *fe_cl;
 	struct mca_data *mca = cl->host;
+	int ret;
 
 	if (!fe)
 		return -EINVAL;
 	fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
+
+	/*
+	 * If the port is already started in the other direction, make sure
+	 * there isn't a conflict with another cluster driving the port clocks.
+	 */
+	if (fe_cl->clk_provider && mca_be_clk_started(cl) &&
+	    cl->port_clk_driver != fe_cl->no)
+		return -EINVAL;
+
+	ret = pm_runtime_resume_and_get(mca->dev);
+	if (ret < 0)
+		return ret;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		writel_relaxed(PORT_DATA_SEL_TXA(fe_cl->no),
@@ -838,14 +905,6 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 		return 0;
 
 	if (mca_be_clk_started(cl)) {
-		/*
-		 * Port is already started in the other direction.
-		 * Make sure there isn't a conflict with another cluster
-		 * driving the port clocks.
-		 */
-		if (cl->port_clk_driver != fe_cl->no)
-			return -EINVAL;
-
 		cl->port_clk_started[substream->stream] = true;
 		return 0;
 	}
@@ -892,7 +951,7 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 	}
 
 	if (!fe)
-		return;
+		goto out;
 	fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
@@ -901,7 +960,7 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 	}
 
 	if (!fe_cl->clk_provider)
-		return;
+		goto out;
 
 	cl->port_clk_started[substream->stream] = false;
 	if (!mca_be_clk_started(cl)) {
@@ -913,8 +972,11 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 		writel_relaxed(0, cl->base + REG_PORT_CLOCK_SEL);
 		scoped_guard(mutex, &mca->port_mutex)
 			cl->port_clk_driver = -1;
-
 	}
+
+out:
+	pm_runtime_mark_last_busy(mca->dev);
+	pm_runtime_put_autosuspend(mca->dev);
 }
 
 static const struct snd_soc_dai_ops mca_be_ops = {
@@ -937,11 +999,30 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 
 	hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 		  SNDRV_PCM_INFO_INTERLEAVED;
+	/*
+	 * No SNDRV_PCM_INFO_EXPLICIT_SYNC for the cacheable capture buffer
+	 * (see mca_pcm_new()), though the core would set it for a managed
+	 * buffer allocated before the open. hw_ptr only ever moves through
+	 * mca_pointer(), which invalidates everything up to the position it
+	 * returns, and the whole buffer when the DMA may have lapped
+	 * (mca_capture_sync()). So a reader of the mmapped status page never
+	 * sees a frame before its lines were invalidated. The flag would add
+	 * a whole-buffer sync to every status query, which on a J316 costs
+	 * about 16% more CPU per 512-frame period of mmap capture.
+	 */
 	hw.periods_min = 2;
 	hw.periods_max = UINT_MAX;
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = dma_get_max_seg_size(dma_dev);
-	hw.buffer_bytes_max = SIZE_MAX;
+	/*
+	 * The capture buffer is not preallocated (see mca_pcm_new()), so the
+	 * core does not bound it by a preallocation: bound it here, at the size
+	 * the playback preallocation (and formerly the capture one) allows. An
+	 * unbounded maximum lets a client that sets no buffer size, such as
+	 * speakersafetyd on the speaker sense PCM, ask for gigabytes and fail
+	 * hw_params with -ENOMEM.
+	 */
+	hw.buffer_bytes_max = MCA_BUFFER_BYTES_MAX;
 	hw.fifo_size = 16;
 
 	ret = snd_dmaengine_pcm_refine_runtime_hwparams(substream, &dma_data,
@@ -953,22 +1034,58 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	return snd_soc_set_runtime_hwparams(substream, &hw);
 }
 
+static struct dma_chan *mca_request_dma_channel(struct mca_cluster *cl,
+						unsigned int stream)
+{
+	bool is_tx = (stream == SNDRV_PCM_STREAM_PLAYBACK);
+	char name[16];
+
+#ifndef USE_RXB_FOR_CAPTURE
+	snprintf(name, sizeof(name), is_tx ? "tx%da" : "rx%da", cl->no);
+#else
+	snprintf(name, sizeof(name), is_tx ? "tx%da" : "rx%db", cl->no);
+#endif
+	return of_dma_request_slave_channel(cl->host->dev->of_node, name);
+}
+
 static int mca_pcm_open(struct snd_soc_component *component,
 			struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct mca_cluster *cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0));
-	struct dma_chan *chan = cl->dma_chans[substream->stream];
+	struct mca_data *mca = cl->host;
+	struct dma_chan *chan;
 	int ret;
 
 	if (rtd->dai_link->no_pcm)
 		return 0;
 
-	ret = mca_set_runtime_hwparams(component, substream, chan);
-	if (ret)
+	ret = pm_runtime_resume_and_get(mca->dev);
+	if (ret < 0)
 		return ret;
 
-	return snd_dmaengine_pcm_open(substream, chan);
+	chan = mca_request_dma_channel(cl, substream->stream);
+	if (IS_ERR_OR_NULL(chan)) {
+		ret = chan ? PTR_ERR(chan) : -EINVAL;
+		goto err_rpm_put;
+	}
+
+	ret = mca_set_runtime_hwparams(component, substream, chan);
+	if (ret)
+		goto err_release_chan;
+
+	ret = snd_dmaengine_pcm_open(substream, chan);
+	if (ret)
+		goto err_release_chan;
+
+	return 0;
+
+err_release_chan:
+	dma_release_channel(chan);
+err_rpm_put:
+	pm_runtime_mark_last_busy(mca->dev);
+	pm_runtime_put_autosuspend(mca->dev);
+	return ret;
 }
 
 static int mca_hw_params(struct snd_soc_component *component,
@@ -1003,20 +1120,163 @@ static int mca_close(struct snd_soc_component *component,
 		     struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct mca_cluster *cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0));
+	struct mca_data *mca = cl->host;
+	int ret;
 
 	if (rtd->dai_link->no_pcm)
 		return 0;
 
-	return snd_dmaengine_pcm_close(substream);
+	ret = snd_dmaengine_pcm_close_release_chan(substream);
+	pm_runtime_mark_last_busy(mca->dev);
+	pm_runtime_put_autosuspend(mca->dev);
+
+	return ret;
+}
+
+/*
+ * The STOP trigger only asks the DMA to stop: it may still write the burst in
+ * flight. ALSA calls this after a stop or a suspend, before it frees or
+ * reallocates the buffer (hw_free, hw_params) or prepares the stream again.
+ * Wait here until the DMA no longer touches the buffer.
+ */
+static int mca_sync_stop(struct snd_soc_component *component,
+			 struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	if (rtd->dai_link->no_pcm)
+		return 0;
+
+	return snd_dmaengine_pcm_sync_stop(substream);
+}
+
+/*
+ * A stream suspended while running keeps its transfer, paused, for RESUME.
+ * Dropped or prepared from the suspended state instead, it gets no STOP: the
+ * paused transfer would stay the channel's current one, still pointing into
+ * the old buffer, and the next START would queue behind it and never run.
+ * ALSA prepares before every START: end such a transfer here. After a stop
+ * the channel has no transfer left, and there is nothing to end.
+ */
+static int mca_pcm_prepare(struct snd_soc_component *component,
+			   struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	if (rtd->dai_link->no_pcm)
+		return 0;
+
+	return dmaengine_terminate_sync(snd_dmaengine_pcm_get_chan(substream));
+}
+
+/*
+ * The capture buffers are cacheable (SNDRV_DMA_TYPE_NONCOHERENT): reading
+ * them through an uncached mapping costs the reader several times the
+ * copy itself. The CPU's view of what the DMA wrote is made current here,
+ * before the position that covers it is returned and so before ALSA
+ * publishes it as hw_ptr: no reader can look at a frame before its cache
+ * lines were invalidated after the DMA wrote it. A line that is still being
+ * written at the reported position is invalidated again with the next
+ * range, which starts on it. The CPU never writes a capture buffer, so no
+ * dirty line can be written back over the DMA's data.
+ */
+static bool mca_capture_noncoherent(struct snd_pcm_substream *substream)
+{
+	return substream->stream == SNDRV_PCM_STREAM_CAPTURE && substream->runtime &&
+	       substream->runtime->dma_buffer_p &&
+	       substream->runtime->dma_buffer_p->dev.type == SNDRV_DMA_TYPE_NONCOHERENT;
+}
+
+/*
+ * The DMA may have gone once or more round the buffer in @elapsed_ns: the
+ * position alone cannot tell a lap from no advance, or two laps from one.
+ * It runs at the stream's rate, and its reported position lags it by less
+ * than a period, so a lap needs at least a buffer's time less a period.
+ */
+static bool mca_capture_may_lap(unsigned int rate, snd_pcm_uframes_t buffer_size,
+				snd_pcm_uframes_t period_size, s64 elapsed_ns)
+{
+	u64 lap_ns, slack_ns;
+
+	if (!rate || elapsed_ns < 0)
+		return true;
+	lap_ns = div_u64((u64)buffer_size * NSEC_PER_SEC, rate);
+	slack_ns = div_u64((u64)period_size * NSEC_PER_SEC, rate);
+	return (u64)elapsed_ns + slack_ns >= lap_ns;
+}
+
+/*
+ * The byte ranges of a @bytes buffer to sync when the DMA has moved from
+ * @from to @to: none, one, or two where it wrapped; the whole buffer when it
+ * may have lapped. Returns how many it put in @off and @len.
+ */
+static unsigned int mca_capture_ranges(size_t from, size_t to, size_t bytes, bool lap,
+				       size_t off[2], size_t len[2])
+{
+	unsigned int n = 0;
+
+	if (lap) {
+		off[0] = 0;
+		len[0] = bytes;
+		return 1;
+	}
+	if (to < from) {
+		off[n] = from;
+		len[n++] = bytes - from;
+		from = 0;
+	}
+	if (to > from) {
+		off[n] = from;
+		len[n++] = to - from;
+	}
+	return n;
+}
+
+static void mca_capture_sync(struct mca_cluster *cl, struct snd_pcm_substream *substream,
+			     size_t to)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct device *dev = runtime->dma_buffer_p->dev.dev;
+	size_t bytes = snd_pcm_lib_buffer_bytes(substream);
+	ktime_t now = ktime_get();
+	size_t off[2], len[2];
+	unsigned int i, n;
+	bool lap;
+
+	if (to >= bytes)
+		return;
+	lap = mca_capture_may_lap(runtime->rate, runtime->buffer_size, runtime->period_size,
+				  ktime_to_ns(ktime_sub(now, cl->capture_synced_at)));
+	n = mca_capture_ranges(cl->capture_synced, to, bytes, lap, off, len);
+	for (i = 0; i < n; i++)
+		dma_sync_single_for_cpu(dev, runtime->dma_addr + off[i], len[i],
+					DMA_FROM_DEVICE);
+	cl->capture_synced = to;
+	cl->capture_synced_at = now;
 }
 
 static int mca_trigger(struct snd_soc_component *component,
 		       struct snd_pcm_substream *substream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct mca_cluster *cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0));
 
 	if (rtd->dai_link->no_pcm)
 		return 0;
+
+	/*
+	 * The DMA starts again at the buffer's start: hand the whole buffer to
+	 * it, with no line the CPU may have cached from the previous run.
+	 */
+	if (cmd == SNDRV_PCM_TRIGGER_START && mca_capture_noncoherent(substream)) {
+		dma_sync_single_for_device(substream->runtime->dma_buffer_p->dev.dev,
+					   substream->runtime->dma_addr,
+					   snd_pcm_lib_buffer_bytes(substream),
+					   DMA_FROM_DEVICE);
+		cl->capture_synced = 0;
+		cl->capture_synced_at = ktime_get();
+	}
 
 	/*
 	 * Before we do the PCM trigger proper, insert an opportunity
@@ -1031,49 +1291,17 @@ static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
 				     struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	snd_pcm_uframes_t pos;
 
 	if (rtd->dai_link->no_pcm)
 		return -ENOTSUPP;
 
-	return snd_dmaengine_pcm_pointer(substream);
+	pos = snd_dmaengine_pcm_pointer(substream);
+	if (mca_capture_noncoherent(substream))
+		mca_capture_sync(mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0)), substream,
+				 frames_to_bytes(substream->runtime, pos));
+	return pos;
 }
-
-static struct dma_chan *mca_request_dma_channel(struct mca_cluster *cl, unsigned int stream)
-{
-	bool is_tx = (stream == SNDRV_PCM_STREAM_PLAYBACK);
-#ifndef USE_RXB_FOR_CAPTURE
-	char *name = devm_kasprintf(cl->host->dev, GFP_KERNEL,
-				    is_tx ? "tx%da" : "rx%da", cl->no);
-#else
-	char *name = devm_kasprintf(cl->host->dev, GFP_KERNEL,
-				    is_tx ? "tx%da" : "rx%db", cl->no);
-#endif
-	return of_dma_request_slave_channel(cl->host->dev->of_node, name);
-
-}
-
-static void mca_pcm_free(struct snd_soc_component *component,
-			 struct snd_pcm *pcm)
-{
-	struct snd_soc_pcm_runtime *rtd = snd_pcm_chip(pcm);
-	struct mca_cluster *cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0));
-	unsigned int i;
-
-	if (rtd->dai_link->no_pcm)
-		return;
-
-	for_each_pcm_streams(i) {
-		struct snd_pcm_substream *substream =
-			rtd->pcm->streams[i].substream;
-
-		if (!substream || !cl->dma_chans[i])
-			continue;
-
-		dma_release_channel(cl->dma_chans[i]);
-		cl->dma_chans[i] = NULL;
-	}
-}
-
 
 static int mca_pcm_new(struct snd_soc_component *component,
 		       struct snd_soc_pcm_runtime *rtd)
@@ -1093,10 +1321,7 @@ static int mca_pcm_new(struct snd_soc_component *component,
 			continue;
 
 		chan = mca_request_dma_channel(cl, i);
-
 		if (IS_ERR_OR_NULL(chan)) {
-			mca_pcm_free(component, rtd->pcm);
-
 			if (chan && PTR_ERR(chan) == -EPROBE_DEFER)
 				return PTR_ERR(chan);
 
@@ -1108,10 +1333,19 @@ static int mca_pcm_new(struct snd_soc_component *component,
 			return PTR_ERR(chan);
 		}
 
-		cl->dma_chans[i] = chan;
-		snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV_IRAM,
-					   chan->device->dev, 512 * 1024 * 6,
-					   SIZE_MAX);
+		/*
+		 * Capture is read by the CPU: cacheable, synced in mca_pointer().
+		 * Allocated at hw_params to the buffer's own size, as ALSA syncs
+		 * the whole allocation on every read.
+		 */
+		if (i == SNDRV_PCM_STREAM_CAPTURE)
+			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_NONCOHERENT,
+						   chan->device->dev, 0, SIZE_MAX);
+		else
+			snd_pcm_set_managed_buffer(substream, SNDRV_DMA_TYPE_DEV_IRAM,
+						   chan->device->dev, MCA_BUFFER_BYTES_MAX,
+						   SIZE_MAX);
+		dma_release_channel(chan);
 	}
 
 	return 0;
@@ -1122,10 +1356,11 @@ static const struct snd_soc_component_driver mca_component = {
 	.open = mca_pcm_open,
 	.close = mca_close,
 	.hw_params = mca_hw_params,
+	.prepare = mca_pcm_prepare,
 	.trigger = mca_trigger,
+	.sync_stop = mca_sync_stop,
 	.pointer = mca_pointer,
 	.pcm_new = mca_pcm_new,
-	.pcm_free = mca_pcm_free,
 };
 
 static void apple_mca_release(struct mca_data *mca)
@@ -1195,9 +1430,24 @@ static int apple_mca_probe(struct platform_device *pdev)
 	if (!dai_drivers)
 		return -ENOMEM;
 
+	pm_runtime_get_noresume(&pdev->dev);
+	pm_runtime_set_active(&pdev->dev);
+	pm_runtime_set_autosuspend_delay(&pdev->dev, 200);
+	pm_runtime_use_autosuspend(&pdev->dev);
+	ret = devm_pm_runtime_enable(&pdev->dev);
+	if (ret) {
+		pm_runtime_dont_use_autosuspend(&pdev->dev);
+		pm_runtime_put_noidle(&pdev->dev);
+		return ret;
+	}
+
 	mca->pd_dev = dev_pm_domain_attach_by_id(&pdev->dev, 0);
-	if (IS_ERR(mca->pd_dev))
-		return -EINVAL;
+	if (IS_ERR(mca->pd_dev)) {
+		ret = -EINVAL;
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		goto err_release;
+	}
 
 	mca->pd_link = device_link_add(&pdev->dev, mca->pd_dev,
 				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
@@ -1221,6 +1471,13 @@ static int apple_mca_probe(struct platform_device *pdev)
 		cl->no = i;
 		cl->base = base + CLUSTER_STRIDE * i;
 		cl->port_clk_driver = -1;
+		of_property_read_u32_index(pdev->dev.of_node, "apple,rx-delay-bclks",
+					   i, &cl->rx_delay);
+		if (cl->rx_delay > 1) {
+			dev_warn(&pdev->dev, "port %d: RX delay %u not supported, using 0\n",
+				 i, cl->rx_delay);
+			cl->rx_delay = 0;
+		}
 		cl->clk_parent = of_clk_get(pdev->dev.of_node, i);
 		if (IS_ERR(cl->clk_parent)) {
 			dev_err(&pdev->dev, "unable to obtain clock %d: %ld\n",
@@ -1299,10 +1556,15 @@ static int apple_mca_probe(struct platform_device *pdev)
 		goto err_release;
 	}
 
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
+
 	return 0;
 
 err_release:
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	apple_mca_release(mca);
+	pm_runtime_put_noidle(&pdev->dev);
 	return ret;
 }
 
@@ -1311,6 +1573,8 @@ static void apple_mca_remove(struct platform_device *pdev)
 	struct mca_data *mca = platform_get_drvdata(pdev);
 
 	snd_soc_unregister_component(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_barrier(&pdev->dev);
 	apple_mca_release(mca);
 }
 
@@ -1321,10 +1585,150 @@ static const struct of_device_id apple_mca_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_mca_of_match);
 
+/*
+ * hw_params, startup and prepare are the only places a stream's cluster, serdes, port and
+ * DMA adapter setup is written; an open stream (speakersafetyd keeps the sense capture open)
+ * keeps it across a sleep. A sleep that cuts the power (suspend-to-RAM through the
+ * platform's firmware path) takes the registers, so each cluster's are saved here, after
+ * ASoC suspended every stream, and written back before anything resumes them: the
+ * configuration first, then the port routing, the enables last. The NCO channels feeding the
+ * clusters come back in their own resume_early, which runs first (probe order). A sleep that
+ * kept the power writes the same values again.
+ */
+static const u16 mca_saved_regs[] = {
+	/* configuration */
+	REG_MCLK_CONF, REG_SYNCGEN_HI_PERIOD, REG_SYNCGEN_LO_PERIOD, REG_SYNCGEN_MCLK_SEL,
+	CLUSTER_RXA_OFF + 0x4, CLUSTER_RXA_OFF + 0x8, CLUSTER_RXA_OFF + 0xc,
+	CLUSTER_RXA_OFF + 0x10, CLUSTER_RXA_OFF + 0x14, CLUSTER_RXA_OFF + 0x18,
+	CLUSTER_TXA_OFF + 0x4, CLUSTER_TXA_OFF + 0x8, CLUSTER_TXA_OFF + 0xc,
+	CLUSTER_TXA_OFF + 0x10, CLUSTER_TXA_OFF + 0x14, CLUSTER_TXA_OFF + 0x18,
+	CLUSTER_RXB_OFF + 0x4, CLUSTER_RXB_OFF + 0x8, CLUSTER_RXB_OFF + 0xc,
+	CLUSTER_RXB_OFF + 0x10, CLUSTER_RXB_OFF + 0x14, CLUSTER_RXB_OFF + 0x18,
+	CLUSTER_TXB_OFF + 0x4, CLUSTER_TXB_OFF + 0x8, CLUSTER_TXB_OFF + 0xc,
+	CLUSTER_TXB_OFF + 0x10, CLUSTER_TXB_OFF + 0x14, CLUSTER_TXB_OFF + 0x18,
+	REG_INTMASK,
+	/* routing, then the enables */
+	REG_PORT_CLOCK_SEL, REG_PORT_DATA_SEL, REG_PORT_ENABLES,
+};
+
+static_assert(ARRAY_SIZE(mca_saved_regs) <= 32);
+
+/* After the list above: the clock enable, the sync generator, each serdes unit's status. */
+static const u16 mca_saved_status[] = {
+	REG_STATUS, REG_SYNCGEN_STATUS,
+	CLUSTER_RXA_OFF, CLUSTER_TXA_OFF, CLUSTER_RXB_OFF, CLUSTER_TXB_OFF,
+};
+
+static_assert(ARRAY_SIZE(mca_saved_status) == 6);
+
+/* Port words, the only ones a back end writes (startup), on a block its front end powers. */
+static const u16 mca_saved_port[] = { REG_PORT_CLOCK_SEL, REG_PORT_DATA_SEL, REG_PORT_ENABLES };
+
+/*
+ * 2: a front end holding its cluster's power domain (pd_link: clocks or sync generator on),
+ * every register the driver writes there. 1: a back end in use, only its port words, as the
+ * driver touches no other there. 0: neither.
+ */
+static u8 mca_cluster_saved_kind(struct mca_cluster *cl)
+{
+	if (cl->pd_link || cl->syncgen_in_use)
+		return 2;
+	if (cl->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] ||
+	    cl->clocks_in_use[SNDRV_PCM_STREAM_CAPTURE] ||
+	    cl->port_clk_started[SNDRV_PCM_STREAM_PLAYBACK] ||
+	    cl->port_clk_started[SNDRV_PCM_STREAM_CAPTURE])
+		return 1;
+	return 0;
+}
+
+static int __maybe_unused apple_mca_suspend_late(struct device *dev)
+{
+	struct mca_data *mca = dev_get_drvdata(dev);
+	int i, j, n = 0;
+
+	if (!pm_suspend_via_firmware() || pm_runtime_status_suspended(dev))
+		return 0;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+
+		cl->saved_kind = mca_cluster_saved_kind(cl);
+		if (!cl->saved_kind)
+			continue;
+		n++;
+		if (cl->saved_kind == 1) {
+			for (j = 0; j < ARRAY_SIZE(mca_saved_port); j++)
+				cl->saved_port[j] = readl_relaxed(cl->base + mca_saved_port[j]);
+			continue;
+		}
+		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
+			cl->saved[j] = readl_relaxed(cl->base + mca_saved_regs[j]);
+		for (j = 0; j < ARRAY_SIZE(mca_saved_status); j++)
+			cl->saved_status[j] = readl_relaxed(cl->base + mca_saved_status[j]);
+		cl->saved_dma[0] = readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
+		cl->saved_dma[1] = readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+	}
+	if (n)
+		dev_info(dev, "%d cluster(s) in use: registers saved for the sleep\n", n);
+
+	return 0;
+}
+
+static int __maybe_unused apple_mca_resume_early(struct device *dev)
+{
+	struct mca_data *mca = dev_get_drvdata(dev);
+	int i, j, n = 0;
+
+	if (!pm_resume_via_firmware() || pm_runtime_status_suspended(dev))
+		return 0;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+		const u32 *st = cl->saved_status;
+		u8 kind = cl->saved_kind;
+
+		if (!kind)
+			continue;
+		n++;
+		if (kind == 1)
+			continue;	/* after every front end, below */
+		writel_relaxed(cl->saved_dma[0], mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
+		writel_relaxed(cl->saved_dma[1], mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+		for (j = 0; j < ARRAY_SIZE(mca_saved_regs); j++)
+			writel_relaxed(cl->saved[j], cl->base + mca_saved_regs[j]);
+		/* Serdes units held in reset or off as they were; their enables after the clock. */
+		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
+			writel_relaxed(st[j] & ~SERDES_STATUS_EN, cl->base + mca_saved_status[j]);
+		writel_relaxed(st[1], cl->base + REG_SYNCGEN_STATUS);
+		writel_relaxed(st[0], cl->base + REG_STATUS);
+		for (j = 2; j < ARRAY_SIZE(mca_saved_status); j++)
+			if (st[j] & SERDES_STATUS_EN)
+				writel_relaxed(st[j], cl->base + mca_saved_status[j]);
+	}
+	/* The back ends' ports, once the front ends driving them are back. */
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+
+		if (cl->saved_kind == 1)
+			for (j = 0; j < ARRAY_SIZE(mca_saved_port); j++)
+				writel_relaxed(cl->saved_port[j], cl->base + mca_saved_port[j]);
+		cl->saved_kind = 0;
+	}
+	if (n)
+		dev_info(dev, "%d cluster(s) in use: registers back after the sleep\n", n);
+
+	return 0;
+}
+
+static const struct dev_pm_ops apple_mca_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_mca_suspend_late, apple_mca_resume_early)
+};
+
 static struct platform_driver apple_mca_driver = {
 	.driver = {
 		.name = "apple-mca",
 		.of_match_table = apple_mca_of_match,
+		.pm = pm_sleep_ptr(&apple_mca_pm_ops),
 	},
 	.probe = apple_mca_probe,
 	.remove = apple_mca_remove,
@@ -1334,3 +1738,7 @@ module_platform_driver(apple_mca_driver);
 MODULE_AUTHOR("Martin Povišer <povik+lin@cutebit.org>");
 MODULE_DESCRIPTION("ASoC Apple MCA driver");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#include "mca-test.h"
+#endif
