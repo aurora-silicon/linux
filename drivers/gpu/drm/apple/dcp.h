@@ -98,6 +98,7 @@ bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
 bool dcp_caches_scanout(struct platform_device *pdev);
 bool dcp_panel_edr(struct platform_device *pdev);
 bool dcp_ext_color_props_supported(struct platform_device *pdev);
+bool dcp_pdev_scaling_supported(struct platform_device *pdev);
 unsigned int dcp_gamma_lut_size(struct platform_device *pdev);
 /* Whether a DCP reporting firmware-compat @compat runs the firmware-27 instance. */
 enum dcp_v27_admission {
@@ -154,6 +155,18 @@ bool dcp_crtc_needs_route_start(struct apple_dcp *dcp);
 bool dcp_crtc_route_ready(struct drm_crtc *crtc, struct drm_atomic_commit *commit,
 			  bool fresh);
 bool dcp_has_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode);
+bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
+				     const struct drm_display_mode *mode,
+				     unsigned int scaling_mode,
+				     enum dcp_notch_policy notch_policy,
+				     struct drm_display_mode *out_phys);
+bool dcp_resolve_phys_mode(struct apple_dcp *dcp,
+			   const struct drm_display_mode *mode,
+			   unsigned int scaling_mode,
+			   struct drm_display_mode *out_phys);
+unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp,
+				     struct drm_crtc *crtc,
+				     struct drm_atomic_commit *commit);
 bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 			 const struct drm_display_mode *mode,
 			 struct drm_display_mode *adjusted_mode);

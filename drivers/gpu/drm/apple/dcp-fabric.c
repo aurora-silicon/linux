@@ -4634,7 +4634,7 @@ int dcp_typec_follow_crtc(struct drm_crtc *crtc, struct drm_atomic_commit *state
 		if (!ret && follow.action != DCP_FABRIC_FOLLOW_STAY) {
 			struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 
-			if (!dcp_has_mode(follow.from->dcp, &new->mode))
+			if (!dcp_has_mode(follow.from->dcp, dcp_crtc_phys_mode(new)))
 				ret = -EINVAL;
 			else
 				ret = dcp_typec_follow_move(&follow, state);

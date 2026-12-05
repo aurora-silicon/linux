@@ -14,6 +14,7 @@
 
 #include "connector.h"
 #include "dcp-internal.h"
+#include "dcp-scale.h"
 #include "dcp-property.h"
 #include "iomfb_internal.h"
 #include "parser.h"
@@ -2481,6 +2482,28 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, lookup_mode(dcp, &catalog[1].mode, &found));
 	KUNIT_EXPECT_EQ(test, found.timing_mode_id, 2);
 	KUNIT_EXPECT_TRUE(test, dcp_paced_fastset(dcp, &catalog[0].mode, &catalog[1].mode));
+	{
+		struct drm_display_mode synth = {}, phys = {};
+
+		KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth, &catalog[1].mode,
+							     1512, 992));
+		dcp->iomfb_template_pq = true;
+		KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &synth,
+							      DRM_MODE_SCALE_ASPECT,
+							      &phys));
+		KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 120);
+		KUNIT_EXPECT_EQ(test, phys.hdisplay, catalog[0].mode.hdisplay);
+		KUNIT_EXPECT_EQ(test, phys.vdisplay, catalog[0].mode.vdisplay);
+		KUNIT_EXPECT_TRUE(test, dcp_paced_fastset(dcp, &catalog[1].mode, &phys));
+		/* Also verify iBoot-left-at-60-Hz resolves synthetic 60 Hz onto 60 Hz. */
+		dcp->boot_rate = 60;
+		KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &synth,
+							      DRM_MODE_SCALE_ASPECT,
+							      &phys));
+		KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 60);
+		dcp->boot_rate = 0;
+		dcp->iomfb_template_pq = false;
+	}
 	/* Left at 60 Hz by iBoot: no pacing, its own 60 Hz timing only. */
 	dcp->boot_rate = 60;
 	KUNIT_EXPECT_FALSE(test, dcp_paced_fastset(dcp, &catalog[0].mode, &catalog[1].mode));
@@ -2495,6 +2518,142 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 	dcp->hw.only_120hz_modes = false;
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_OK);
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
+	dcp->modes = NULL;
+	dcp->nr_modes = 0;
+	dcp_modes_release(dcp);
+}
+
+static void parser_resolve_phys_mode_policy(struct kunit *test)
+{
+	struct dcp_display_mode *ext_modes = kunit_kcalloc(test, 4, sizeof(*ext_modes), GFP_KERNEL);
+	struct dcp_display_mode *tv_modes = kunit_kcalloc(test, 2, sizeof(*tv_modes), GFP_KERNEL);
+	struct dcp_display_mode *int_modes = kunit_kcalloc(test, 2, sizeof(*int_modes), GFP_KERNEL);
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct drm_display_mode synth = {}, phys = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, ext_modes);
+	KUNIT_ASSERT_NOT_NULL(test, tv_modes);
+	KUNIT_ASSERT_NOT_NULL(test, int_modes);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	parser_modes_init(dcp);
+	mutex_init(&dcp->dcpavserv.lock);
+	mutex_init(&dcp->hpd_mutex);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->iomfb_template_pq = true;
+	dcp->modes_admitted = true;
+
+	/* External 4K 120 Hz monitor with DCI-4K 4096x2160@120 in CTA block. */
+	ext_modes[0].mode = (struct drm_display_mode){
+		.clock = 594000, .hdisplay = 3840, .hsync_start = 4016,
+		.hsync_end = 4104, .htotal = 4400, .vdisplay = 2160,
+		.vsync_start = 2168, .vsync_end = 2178, .vtotal = 2250,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	ext_modes[1].mode = (struct drm_display_mode){
+		.clock = 1188000, .hdisplay = 3840, .hsync_start = 4016,
+		.hsync_end = 4104, .htotal = 4400, .vdisplay = 2160,
+		.vsync_start = 2168, .vsync_end = 2178, .vtotal = 2250,
+		.type = DRM_MODE_TYPE_DRIVER,
+	};
+	ext_modes[2].mode = (struct drm_display_mode){
+		.clock = 1188000, .hdisplay = 4096, .hsync_start = 4184,
+		.hsync_end = 4272, .htotal = 4400, .vdisplay = 2160,
+		.vsync_start = 2168, .vsync_end = 2178, .vtotal = 2250,
+		.type = DRM_MODE_TYPE_DRIVER,
+	};
+	ext_modes[3].mode = (struct drm_display_mode){
+		.clock = 297000, .hdisplay = 1920, .hsync_start = 2008,
+		.hsync_end = 2052, .htotal = 2200, .vdisplay = 1080,
+		.vsync_start = 1084, .vsync_end = 1089, .vtotal = 1125,
+		.type = DRM_MODE_TYPE_DRIVER,
+	};
+	dcp->modes = ext_modes;
+	dcp->nr_modes = 4;
+
+	/* Native UHD 3840x2160@120 must stay on 3840x2160@120, not DCI-4K. */
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &ext_modes[1].mode,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+	KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 120);
+
+	/* Synthesized 5120x2880@120 must prefer native UHD 3840x2160@120 over 4096x2160@120. */
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth, &ext_modes[1].mode, 5120, 2880));
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &synth,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+	KUNIT_EXPECT_EQ(test, drm_mode_vrefresh(&phys), 120);
+
+	/* Smaller 1080p@120 upscales onto UHD 3840x2160@120 under ASPECT, 1:1 under NONE. */
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &ext_modes[3].mode,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &ext_modes[3].mode,
+						      DRM_MODE_SCALE_NONE, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 1920);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 1080);
+
+	/* External 4K HDMI TV marking 1080p@60 preferred and 3840x2160@60 non-preferred. */
+	tv_modes[0].mode = (struct drm_display_mode){
+		.clock = 148500, .hdisplay = 1920, .hsync_start = 2008,
+		.hsync_end = 2052, .htotal = 2200, .vdisplay = 1080,
+		.vsync_start = 1084, .vsync_end = 1089, .vtotal = 1125,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	tv_modes[1].mode = ext_modes[0].mode;
+	tv_modes[1].mode.type = DRM_MODE_TYPE_DRIVER;
+	dcp->modes = tv_modes;
+	dcp->nr_modes = 2;
+
+	/* Selecting exact 3840x2160@60 with ASPECT/FULL must never downgrade to 1080p@60. */
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &tv_modes[1].mode,
+						      DRM_MODE_SCALE_ASPECT, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode(dcp, &tv_modes[1].mode,
+						      DRM_MODE_SCALE_FULLSCREEN, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 3840);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 2160);
+
+	/* Internal notched panel: pending atomic notch policy overrides stale dcp->notch_policy. */
+	int_modes[0].mode = (struct drm_display_mode){
+		.clock = 264440, .hdisplay = 2560, .hsync_start = 2568,
+		.hsync_end = 2576, .htotal = 2600, .vdisplay = 1664,
+		.vsync_start = 1672, .vsync_end = 1680, .vtotal = 1696,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	int_modes[0].notch_twin = true;
+	int_modes[1].mode = int_modes[0].mode;
+	int_modes[1].mode.vdisplay = 1600;
+	int_modes[1].mode.type = DRM_MODE_TYPE_DRIVER;
+	int_modes[1].notch_free = true;
+	int_modes[1].notch_twin = true;
+	dcp->modes = int_modes;
+	dcp->nr_modes = 2;
+	dcp->panel.width_mm = 290;
+	dcp->notch_rows = 64;
+	dcp->notch_owned = true;
+	dcp->notch_policy = DCP_NOTCH_HIDDEN;
+
+	KUNIT_ASSERT_TRUE(test, dcp_scale_build_mode(&synth, &int_modes[0].mode, 2944, 1912));
+	/* Stale dcp->notch_policy is HIDDEN, but pending atomic state asks for SHOWN. */
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode_for_notch(dcp, &synth,
+								DRM_MODE_SCALE_ASPECT,
+								DCP_NOTCH_SHOWN, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 2560);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 1664);
+
+	/* Conversely, stale dcp->notch_policy is SHOWN, pending asks for HIDDEN. */
+	dcp->notch_policy = DCP_NOTCH_SHOWN;
+	KUNIT_EXPECT_TRUE(test, dcp_resolve_phys_mode_for_notch(dcp, &synth,
+								DRM_MODE_SCALE_ASPECT,
+								DCP_NOTCH_HIDDEN, &phys));
+	KUNIT_EXPECT_EQ(test, phys.hdisplay, 2560);
+	KUNIT_EXPECT_EQ(test, phys.vdisplay, 1600);
+
 	dcp->modes = NULL;
 	dcp->nr_modes = 0;
 	dcp_modes_release(dcp);
@@ -2816,6 +2975,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_unsafe_preferred_dsc),
 	KUNIT_CASE(parser_unsafe_external_sdr),
 	KUNIT_CASE(parser_unsafe_preferred_usable_wins),
+	KUNIT_CASE(parser_resolve_phys_mode_policy),
 	{}
 };
 

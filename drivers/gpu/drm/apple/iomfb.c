@@ -2476,7 +2476,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
 		ret = 0;
 	} else if (dcp_t6040_relinks() && crtc && crtc->state && crtc->state->active &&
-		   !dcp_mode_settable(dcp, &crtc->state->mode) &&
+		   !dcp_mode_settable(dcp, dcp_crtc_phys_mode(crtc->state)) &&
 		   !dcp_typec_follows_crtc(dcp)) {
 		/*
 		 * The display's mode list lacks the CRTC's mode: a sink just woken
@@ -4184,14 +4184,16 @@ static int dcp_desktop_modeset(struct apple_dcp *dcp,
 	const struct dcp_display_mode *matched;
 
 	if (d->trial_modeset_ok) {
+		const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
+
 		d->trial_modeset_ok = false;
 		/* The trial installed a VRR timing variable too (see the mode set). */
 		if (d->mode_live &&
-		    (matched = dcp_find_mode(dcp, &crtc_state->mode)) &&
+		    (matched = dcp_find_mode(dcp, phys)) &&
 		    matched->timing_mode_id == d->trial_timing_mode_id &&
 		    matched->color_mode_id == d->trial_color_mode_id) {
 			dev_dbg(dcp->dev, "keeping the takeover mode " DRM_MODE_FMT "\n",
-				DRM_MODE_ARG(&crtc_state->mode));
+				DRM_MODE_ARG(phys));
 			return 0;
 		}
 	}
@@ -4404,6 +4406,24 @@ dcp_crtc_connector_state(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	    dcp->connector->base.state->crtc == crtc)
 		conn_state = dcp->connector->base.state;
 	return conn_state;
+}
+
+unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp,
+				     struct drm_crtc *crtc,
+				     struct drm_atomic_commit *commit)
+{
+	if (commit) {
+		struct drm_connector *conn;
+		struct drm_connector_state *conn_state;
+		int i;
+
+		for_each_new_connector_in_state(commit, conn, conn_state, i) {
+			if (conn_state->crtc == crtc &&
+			    conn->scaling_mode_property)
+				return conn_state->scaling_mode;
+		}
+	}
+	return dcp ? READ_ONCE(dcp->scaling_mode) : DRM_MODE_SCALE_NONE;
 }
 
 /* The EOTF the compositor asks of the display on @crtc, an HDMI_EOTF_* value. */
@@ -4715,7 +4735,7 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			return 0;
 		return -EINVAL;
 	}
-	mode = dcp_find_mode(dcp, &crtc_state->mode);
+	mode = dcp_find_mode(dcp, dcp_crtc_phys_mode(crtc_state));
 	if (!mode)
 		return -EINVAL;
 	return dcp_select_color_mode(mode, &req, &selected);
@@ -4945,6 +4965,226 @@ static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp,
 	/* A timing with an uncompressed SDR element stays: the mode set picks it (no_dsc). */
 	dcp_mode = dcp_find_mode(dcp, mode);
 	return dcp_mode && !dcp_mode_has_dsc_free_sdr(dcp_mode);
+}
+
+static bool dcp_phys_mode_admissible(struct apple_dcp *dcp,
+				     const struct dcp_display_mode *cand)
+{
+	if (dcp->fw_compat == DCP_FIRMWARE_H17P && !dcp_is_ext26(dcp) &&
+	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL &&
+	    !(cand->mode.type & DRM_MODE_TYPE_PREFERRED))
+		return false;
+
+	if (dcp->hw.only_120hz_modes && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    drm_mode_vrefresh(&cand->mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
+		return false;
+
+	if (dcp_peer_mode_limited_v27(dcp, cand->mode.clock))
+		return false;
+
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->num_firmware_clocks &&
+	    dcp->firmware_clocks && dcp->firmware_clocks[0].clk &&
+	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP) {
+		unsigned long rate = clk_get_rate(dcp->firmware_clocks[0].clk);
+
+		if (dcp_provider_clock_limits(cand->mode.clock, rate,
+					      READ_ONCE(dcp->pmp_display_acked)))
+			return false;
+	}
+
+	if (dcp_ext_unclocked(dcp) && !dcp_mode_has_dsc_free_sdr(cand))
+		return false;
+
+	if (cand->automatic_rgb8_quirk) {
+		unsigned long flags;
+		bool eligible;
+
+		mutex_lock(&dcp->hpd_mutex);
+		mutex_lock(&dcp->dcpavserv.lock);
+		spin_lock_irqsave(&dcp->metadata.lock, flags);
+		eligible = dcp_exception_mode_current_locked(dcp, cand);
+		spin_unlock_irqrestore(&dcp->metadata.lock, flags);
+		mutex_unlock(&dcp->dcpavserv.lock);
+		mutex_unlock(&dcp->hpd_mutex);
+		if (!eligible)
+			return false;
+	}
+
+	return true;
+}
+
+struct dcp_scale_cand {
+	bool exact_vrefresh;
+	bool fills_phys;
+	bool notch_match;
+	bool preferred;
+	bool native_dims;
+	u64 area;
+};
+
+static bool dcp_scale_cand_better(const struct dcp_scale_cand *a,
+				  const struct dcp_scale_cand *b,
+				  bool internal)
+{
+	if (a->exact_vrefresh != b->exact_vrefresh)
+		return a->exact_vrefresh;
+	if (internal) {
+		if (a->fills_phys != b->fills_phys)
+			return a->fills_phys;
+		if (a->notch_match != b->notch_match)
+			return a->notch_match;
+		if (a->preferred != b->preferred)
+			return a->preferred;
+		return a->area > b->area;
+	}
+	if (a->preferred != b->preferred)
+		return a->preferred;
+	if (a->native_dims != b->native_dims)
+		return a->native_dims;
+	if (a->area != b->area)
+		return a->area > b->area;
+	return a->fills_phys && !b->fills_phys;
+}
+
+bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
+				     const struct drm_display_mode *mode,
+				     unsigned int scaling_mode,
+				     enum dcp_notch_policy notch_policy,
+				     struct drm_display_mode *out_phys)
+{
+	const struct dcp_display_mode *exact, *modes, *best = NULL;
+	struct dcp_scale_cand best_score = {};
+	enum dcp_notch_policy effective;
+	bool internal, notch_dyn, notch_free_pref;
+	unsigned int count, i;
+	int target_vrefresh, pref_w = 0, pref_h = 0;
+
+	if (!dcp || !mode || !mode->hdisplay || !mode->vdisplay)
+		return false;
+
+	internal = dcp_has_panel(dcp);
+	modes = dcp_modes_snapshot(dcp, NULL, &count);
+	if (!internal) {
+		for (i = 0; i < count; i++) {
+			if ((modes[i].mode.type & DRM_MODE_TYPE_PREFERRED) &&
+			    dcp_phys_mode_admissible(dcp, &modes[i])) {
+				pref_w = modes[i].mode.hdisplay;
+				pref_h = modes[i].mode.vdisplay;
+				break;
+			}
+		}
+	}
+
+	exact = dcp_find_mode(dcp, mode);
+	if (exact) {
+		u64 exact_area = (u64)exact->mode.hdisplay * exact->mode.vdisplay;
+		u64 pref_area = (u64)pref_w * pref_h;
+
+		if (!dcp_phys_mode_admissible(dcp, exact))
+			return false;
+		/*
+		 * Never downgrade an exact admissible external timing to a
+		 * smaller or non-native resolution; only upscale a smaller
+		 * exact mode onto a strictly larger preferred native timing.
+		 */
+		if (scaling_mode == DRM_MODE_SCALE_NONE ||
+		    !dcp_scaling_supported(dcp) || internal ||
+		    (exact->mode.type & DRM_MODE_TYPE_PREFERRED) ||
+		    !pref_w || exact_area >= pref_area) {
+			if (out_phys)
+				*out_phys = exact->mode;
+			return true;
+		}
+	}
+
+	target_vrefresh = drm_mode_vrefresh(mode);
+	if (!dcp_scaling_supported(dcp) || mode->clock <= 0 ||
+	    target_vrefresh <= 0)
+		return false;
+
+	effective = dcp_notch_effective(notch_policy,
+					READ_ONCE(dcp->notch_owned));
+	notch_dyn = dcp->notch_rows && dcp_notch_dynamic(dcp);
+	notch_free_pref = notch_dyn && dcp_notch_free_only(effective, true);
+
+	for (i = 0; i < count; i++) {
+		const struct dcp_display_mode *cand = &modes[i];
+		const struct dcp_display_mode *phys;
+		struct dcp_scale_limits lim;
+		struct dcp_scale_viewport vp;
+		struct dcp_rect src, dst;
+		struct dcp_scale_cand score;
+		bool native_dims;
+		int cand_vrefresh;
+
+		cand_vrefresh = drm_mode_vrefresh(&cand->mode);
+		if (cand_vrefresh <= 0 ||
+		    abs(cand_vrefresh - target_vrefresh) > 1)
+			continue;
+
+		phys = dcp_paced_base(dcp, modes, count, cand);
+		native_dims = pref_w && phys->mode.hdisplay == pref_w &&
+			      phys->mode.vdisplay == pref_h;
+		/* When upscaling a smaller exact external mode, target only native dims. */
+		if (exact && !internal && !native_dims)
+			continue;
+		if (notch_free_pref && !phys->notch_free && phys->notch_twin)
+			continue;
+
+		lim = dcp_scale_limits_for_mode(dcp, &phys->mode);
+		if (dcp_scale_compute_viewport(mode->hdisplay, mode->vdisplay,
+					       phys->mode.hdisplay,
+					       phys->mode.vdisplay,
+					       scaling_mode, &vp))
+			continue;
+		src = (struct dcp_rect){ .w = mode->hdisplay, .h = mode->vdisplay };
+		dst = (struct dcp_rect){ .x = vp.x, .y = vp.y, .w = vp.w, .h = vp.h };
+		if (dcp_scale_validate_hw_rect(&src, &dst, phys->mode.hdisplay,
+					       phys->mode.vdisplay, &lim))
+			continue;
+		if (!dcp_phys_mode_admissible(dcp, phys))
+			continue;
+
+		score = (struct dcp_scale_cand){
+			.exact_vrefresh = cand_vrefresh == target_vrefresh,
+			.fills_phys = vp.w == phys->mode.hdisplay &&
+				      vp.h == phys->mode.vdisplay,
+			.notch_match = !notch_dyn ||
+				       (!phys->notch_free && !phys->notch_twin) ||
+				       phys->notch_free == notch_free_pref,
+			.preferred = !!(phys->mode.type & DRM_MODE_TYPE_PREFERRED),
+			.native_dims = native_dims,
+			.area = (u64)phys->mode.hdisplay * phys->mode.vdisplay,
+		};
+		if (!best || dcp_scale_cand_better(&score, &best_score, internal)) {
+			best = phys;
+			best_score = score;
+		}
+	}
+
+	if (!best) {
+		if (exact) {
+			if (out_phys)
+				*out_phys = exact->mode;
+			return true;
+		}
+		return false;
+	}
+	if (out_phys)
+		*out_phys = best->mode;
+	return true;
+}
+
+bool dcp_resolve_phys_mode(struct apple_dcp *dcp,
+			   const struct drm_display_mode *mode,
+			   unsigned int scaling_mode,
+			   struct drm_display_mode *out_phys)
+{
+	if (!dcp)
+		return false;
+	return dcp_resolve_phys_mode_for_notch(dcp, mode, scaling_mode,
+					       READ_ONCE(dcp->notch_policy),
+					       out_phys);
 }
 
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
@@ -5267,6 +5507,7 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc,
 				    struct drm_atomic_commit *commit)
 {
+	const struct drm_display_mode *phys;
 	struct drm_crtc_state *cs;
 
 	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
@@ -5275,11 +5516,14 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	    !READ_ONCE(dcp->connector->connected))
 		return;
 	cs = drm_atomic_get_new_crtc_state(commit, crtc);
-	if (!cs || !cs->active || !cs->mode.hdisplay)
+	if (!cs || !cs->active)
 		return;
-	if (!dcp_mode_settable(dcp, &cs->mode)) {
+	phys = dcp_crtc_phys_mode(cs);
+	if (!phys->hdisplay)
+		return;
+	if (!dcp_mode_settable(dcp, phys)) {
 		dev_dbg(dcp->dev, "external pipe stays off until " DRM_MODE_FMT " is listed\n",
-			DRM_MODE_ARG(&cs->mode));
+			DRM_MODE_ARG(phys));
 		return;
 	}
 	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
