@@ -364,6 +364,140 @@ static void color_no_dsc_survives_full_cache(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, out.id, 99);
 }
 
+/*
+ * When a clockless T6050 external engine (no_dsc) requests PQ HDR and the
+ * cached PQ pick needs DSC, default/12-bpc requests must scan the colour
+ * catalogue and select an uncompressed PQ element instead of failing with
+ * -EINVAL.
+ */
+static void color_no_dsc_picks_uncompressed_pq(struct kunit *test)
+{
+	struct dcp_display_mode mode = {
+		.color_mode_id = 83,
+		.sdr_rgb = { .id = 83, .score = 1, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .id = 113, .score = 10, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			.format = DCP_COLOR_FORMAT_RGB,
+			.colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+			.range = DCP_COLOR_YCBCR_RANGE_FULL },
+		.pq_dsc = true,
+		.nr_colors = 3,
+		.colors = {
+			{ .id = 113, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			  .format = DCP_COLOR_FORMAT_RGB,
+			  .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL,
+			  .flags = DCP_COLOR_FLAG_DSC },
+			{ .id = 105, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			  .format = DCP_COLOR_FORMAT_YCBCR422,
+			  .colorimetry = DCP_COLORIMETRY_BT2020_YCC,
+			  .range = DCP_COLOR_YCBCR_RANGE_LIMITED },
+			{ .id = 83, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB,
+			  .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_SMPTE_ST2084,
+		.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+		.allow_hdr = true,
+		.allow_dsc = true,
+	};
+	struct dcp_color_mode out;
+
+	/* Engines with DSC keep the cached 10-bit RGB PQ element. */
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 113);
+
+	/* Clockless engines scan the catalogue for uncompressed YCbCr 4:2:2 PQ. */
+	req.no_dsc = true;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 105);
+	KUNIT_EXPECT_EQ(test, out.format, DCP_COLOR_FORMAT_YCBCR422);
+
+	/* Compositor default max_bpc=12 and DEFAULT colorspace both match. */
+	req.max_bpc = 12;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 105);
+	req.colorspace = DRM_MODE_COLORIMETRY_DEFAULT;
+	req.max_bpc = 0;
+	KUNIT_ASSERT_EQ(test, dcp_select_color_mode(&mode, &req, &out), 0);
+	KUNIT_EXPECT_EQ(test, out.id, 105);
+
+	/* HDR gate still holds on the fallback path. */
+	req.allow_hdr = false;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+
+	/* When every PQ element requires DSC, reject cleanly. */
+	req.allow_hdr = true;
+	mode.colors[1].flags = DCP_COLOR_FLAG_DSC;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &out), -EINVAL);
+}
+
+/*
+ * The iomfb_modeset() fallback must never hand a clockless engine a
+ * DSC-required PQ element or leave it on a DSC-required SDR default.
+ */
+static void color_modeset_fallback_respects_no_dsc(struct kunit *test)
+{
+	struct dcp_display_mode mode = {
+		.color_mode_id = 88,
+		.color_mode_dsc = true,
+		.sdr_rgb = { .id = 88, .score = 1, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+			     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+		.sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+		.pq = { .id = 113, .score = 10, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			.format = DCP_COLOR_FORMAT_RGB,
+			.colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+			.range = DCP_COLOR_YCBCR_RANGE_FULL },
+		.pq_dsc = true,
+		.nr_colors = 3,
+		.colors = {
+			{ .id = 88, .depth = 10, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+			  .flags = DCP_COLOR_FLAG_DSC },
+			{ .id = 83, .depth = 8, .eotf = DCP_EOTF_SDR_GAMMA,
+			  .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB },
+			{ .id = 113, .depth = 10, .eotf = DCP_EOTF_ST_2084,
+			  .format = DCP_COLOR_FORMAT_RGB,
+			  .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+			  .range = DCP_COLOR_YCBCR_RANGE_FULL,
+			  .flags = DCP_COLOR_FLAG_DSC },
+		},
+	};
+	struct dcp_color_request req = {
+		.eotf = HDMI_EOTF_SMPTE_ST2084,
+		.colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB,
+		.color_format = DRM_CONNECTOR_COLOR_FORMAT_AUTO,
+		.broadcast_rgb = DRM_HDMI_BROADCAST_RGB_AUTO,
+		.allow_hdr = true,
+		.allow_dsc = true,
+		.no_dsc = true,
+	};
+	struct dcp_color_mode selected = { .score = -1 };
+	const struct dcp_color_mode *cmode;
+
+	/* No uncompressed PQ exists: skip DSC PQ and DSC SDR, pick uncompressed SDR 83. */
+	cmode = dcp_resolve_modeset_color(&mode, &req, true, &selected);
+	KUNIT_ASSERT_NOT_NULL(test, cmode);
+	KUNIT_EXPECT_EQ(test, cmode->id, 83);
+	KUNIT_EXPECT_EQ(test, mode.color_mode_id, 83);
+	KUNIT_EXPECT_EQ(test, cmode->eotf, DCP_EOTF_SDR_GAMMA);
+
+	/* Engines with DSC keep the cached PQ fallback when selection fails. */
+	mode.color_mode_id = 88;
+	req.no_dsc = false;
+	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR420;
+	cmode = dcp_resolve_modeset_color(&mode, &req, true, &selected);
+	KUNIT_ASSERT_NOT_NULL(test, cmode);
+	KUNIT_EXPECT_EQ(test, cmode->id, 113);
+	KUNIT_EXPECT_EQ(test, mode.color_mode_id, 113);
+}
+
 static void parser_score_presence(struct kunit *test)
 {
 	struct parser_record records[] = { valid_record(7, 100), valid_record(8, 0) };
@@ -2587,6 +2721,8 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),
 	KUNIT_CASE(color_no_dsc_survives_full_cache),
+	KUNIT_CASE(color_no_dsc_picks_uncompressed_pq),
+	KUNIT_CASE(color_modeset_fallback_respects_no_dsc),
 	KUNIT_CASE(parser_score_presence),
 	KUNIT_CASE(parser_legacy_ties),
 	KUNIT_CASE(parser_color_presence),
