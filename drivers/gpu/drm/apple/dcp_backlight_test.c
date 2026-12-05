@@ -164,6 +164,61 @@ static void backlight_floor_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 10, false, false), 0);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 10U);
+
+	/*
+	 * Firmware 27 wake clears blank/suspend early: the matching backlight
+	 * core resume keeps a loader level below the floor, and only a later
+	 * request raises it.
+	 */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, true), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 4);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 4U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 4U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+
+	/* Same wake path when only core_blank was set (v27_keep_level=1). */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 4);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+
+	/* wake_lit while already unblanked does not exempt a later request. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 4);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 10U);
+
+	/*
+	 * An uninherited default below the floor (e.g. M4 120-nit default
+	 * with a higher floor) is raised before the first present.
+	 */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 500, false, 0, true, 120), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 150), 0);
+	KUNIT_EXPECT_EQ(test, state.target, 150U);
+	KUNIT_EXPECT_EQ(test, state.actual, 150U);
+	dcp_bl_jump(&state);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 150U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	/* A late loader hint below the floor still overrides the default. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 500, false, 0, true, 120), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 150), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_report(&state, 40));
+	KUNIT_EXPECT_EQ(test, state.target, 40U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 40U);
 }
 
 static void backlight_dpms_cycles_test(struct kunit *test)
