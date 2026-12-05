@@ -122,6 +122,8 @@ ASAHI_TESTS = {
     'pmp-native26-tests.py': [([], PASS)],
 
 
+    'm3-empty-packet-order-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('early-empty-retire', 'coalesce-past-empty'), out()),
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
@@ -427,7 +429,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('dead-render-ebusy', 'poison-vm-on-fail-pub',
                                    'poison-vm-on-deferred-fail-pub', 'no-ebusy-retry-arm',
                                    'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
-                                   'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring'), out()),
+                                   'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
+                                   'early-empty-retire'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],

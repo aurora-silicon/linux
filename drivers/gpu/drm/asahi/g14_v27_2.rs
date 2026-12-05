@@ -1054,11 +1054,6 @@ impl Runtime {
         let state = Option::as_mut(&mut *guard).ok_or(ENODEV)?;
         if !self.healthy() { return Err(EIO); }
         if !state.accepting { return Err(ENODEV); }
-        if packet.commands.is_empty() {
-            drop(guard);
-            packet.retired();
-            return Ok(());
-        }
         let start = usize::from(
             state.pending.first().is_some_and(|(_, idx)| *idx != 0)
                 || state.waiting_bind.is_some(),
@@ -1265,6 +1260,16 @@ impl Runtime {
                 state.waiting_bind = None;
                 state.waiting_ring = None;
                 state.fail_publication(&packet, EIO);
+                continue;
+            }
+            if packet.commands.is_empty() {
+                if state.running() {
+                    return;
+                }
+                state.waiting_bind = None;
+                state.waiting_ring = None;
+                let _ = state.pending.remove(0);
+                packet.retired();
                 continue;
             }
             let command = packet.commands[index];
