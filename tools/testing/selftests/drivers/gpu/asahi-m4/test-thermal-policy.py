@@ -303,3 +303,70 @@ assert 'apple_pmp_hold_nodata(' in (G16/'glue.c').read_text()
 assert '#include "apple-pmp-hold.h"' in (ROOT/'drivers/thermal/apple-pmp-thermal.c').read_text()
 assert 'apple_pmp_hold_nodata(' in (ROOT/'drivers/thermal/apple-pmp-hold.h').read_text()
 print('Shared -ENODATA hold masks brief PMP refresh glitches below passive trip and fails closed above')
+
+# Validate G16 OPP-backed thermal power-actor arithmetic (T8122/G15G 8-state table + 9/10-state tables).
+power_actor_source = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include "@HEADER@"
+
+int main(void) {
+    /* T8122 8-state OPP table (S1..S8, mW). */
+    const u32 t8122[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
+        0, 3444, 5725, 7658, 9798, 12427, 15965, 18857, 21022, 0, 0
+    };
+    u32 bad_zero[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
+        0, 3444, 0, 7658, 9798, 12427, 15965, 18857, 21022, 0, 0
+    };
+    u32 bad_order[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
+        0, 3444, 8000, 7658, 9798, 12427, 15965, 18857, 21022, 0, 0
+    };
+    assert(asahi_g16_power_table_valid(t8122, 8));
+    assert(!asahi_g16_power_table_valid(bad_zero, 8));
+    assert(!asahi_g16_power_table_valid(bad_order, 8));
+    assert(!asahi_g16_power_table_valid(t8122, 1));
+    assert(!asahi_g16_power_table_valid(t8122, ASAHI_G16_POWER_MAX_PSTATES + 1));
+
+    assert(asahi_g16_power_max_state(8) == 7);
+    assert(asahi_g16_power_max_state(9) == 8);
+    assert(asahi_g16_power_max_state(10) == 8);
+    for (unsigned long s = 0; s <= 7; s++)
+        assert(asahi_g16_power_cooling_pstate(8, s) == 8 - s);
+    assert(asahi_g16_power_cooling_pstate(8, 8) == 1);
+    assert(asahi_g16_power_cooling_pstate(10, 0) == 10);
+    assert(asahi_g16_power_cooling_pstate(10, 7) == 3);
+    assert(asahi_g16_power_cooling_pstate(10, 8) == 1);
+
+    /* Idle timeout expires cleanly to 0% load while active/recent load is preserved. */
+    const u64 t0 = 10000000000ULL;
+    assert(asahi_g16_power_effective_load(true, 85, t0, t0 + 1000000000ULL) == 85);
+    assert(asahi_g16_power_effective_load(false, 85, 0, t0) == 0);
+    assert(asahi_g16_power_effective_load(false, 85, t0, t0 + ASAHI_G16_POWER_IDLE_NS - 1) == 85);
+    assert(asahi_g16_power_effective_load(false, 85, t0, t0 + ASAHI_G16_POWER_IDLE_NS) == 0);
+    assert(asahi_g16_power_effective_load(true, 150, t0, t0) == 100);
+
+    /* Requested power scales monotonically with load and clamps pstate. */
+    assert(asahi_g16_power_requested_mw(t8122, 8, 8, 100) == 21022);
+    assert(asahi_g16_power_requested_mw(t8122, 8, 8, 50) == 10511);
+    assert(asahi_g16_power_requested_mw(t8122, 8, 8, 0) == 0);
+    assert(asahi_g16_power_requested_mw(t8122, 8, 0, 100) == 3444);
+    assert(asahi_g16_power_requested_mw(t8122, 8, 99, 100) == 21022);
+
+    /* power2state selects the highest performance state within normalized budget. */
+    assert(asahi_g16_power_to_state(t8122, 8, 21022, 100) == 0); /* S8 */
+    assert(asahi_g16_power_to_state(t8122, 8, 18000, 100) == 2); /* S6 (15965 mW) */
+    assert(asahi_g16_power_to_state(t8122, 8, 6000, 100) == 6);  /* S2 (5725 mW) */
+    assert(asahi_g16_power_to_state(t8122, 8, 3000, 100) == 7);  /* S1 (3444 mW floor) */
+    assert(asahi_g16_power_to_state(t8122, 8, 3000, 50) == 6);   /* norm=6000 -> S2 */
+    assert(asahi_g16_power_to_state(t8122, 8, 0, 0) == 7);       /* idle hot -> S1 */
+    assert(asahi_g16_power_to_state(t8122, 8, 500, 0) == 0);     /* idle surplus -> S8 */
+    assert(asahi_g16_power_to_state(t8122, 8, 0xffffffffU, 1) == 0);
+    return 0;
+}
+'''.replace('@HEADER@', str(G16 / 'power_actor.h'))
+power_actor_unit = OUT / 'power-actor.c'
+power_actor_unit.write_text(power_actor_source)
+power_actor_bin = build(ROOT, OUT, power_actor_unit)
+run([str(power_actor_bin)])
+assert 'asahi_g16_power_cooling_ops' in (G16 / 'glue.c').read_text()
+print('G16 OPP-backed thermal power-actor arithmetic verified')
