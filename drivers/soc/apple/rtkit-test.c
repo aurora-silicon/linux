@@ -805,27 +805,28 @@ static void rtk_test_kdebug(struct kunit *test)
 
 static void rtk_test_coreanalytics_encoding(struct kunit *test)
 {
-	u64 reply;
+	u64 req, expected, reply;
+	u32 count;
 
-	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(APPLE_RTKIT_CA_UNIT_4K |
-							     FIELD_PREP(APPLE_RTKIT_CA_COUNT, 3)),
-			0x3000);
-	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(APPLE_RTKIT_CA_UNIT_1M |
-							     FIELD_PREP(APPLE_RTKIT_CA_COUNT, 2)),
-			0x200000);
+	req = APPLE_RTKIT_CA_UNIT_4K | FIELD_PREP(APPLE_RTKIT_CA_COUNT, 3);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(req), 0x3000);
+	req = APPLE_RTKIT_CA_UNIT_1M | FIELD_PREP(APPLE_RTKIT_CA_COUNT, 2);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(req), 0x200000);
 	/* Without a unit there is no size. */
-	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(FIELD_PREP(APPLE_RTKIT_CA_COUNT, 2)),
-			0);
+	req = FIELD_PREP(APPLE_RTKIT_CA_COUNT, 2);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_coreanalytics_size(req), 0);
 
 	KUNIT_ASSERT_EQ(test, apple_rtkit_coreanalytics_reply(0x3000, 0x40000, &reply), 0);
-	KUNIT_EXPECT_EQ(test, reply,
-			FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_BUFFER_REPLY) |
-			FIELD_PREP(APPLE_RTKIT_CA_COUNT, 3) | APPLE_RTKIT_CA_UNIT_4K | 0x40000);
+	expected = FIELD_PREP(APPLE_RTKIT_CA_TYPE, APPLE_RTKIT_CA_BUFFER_REPLY) |
+		   FIELD_PREP(APPLE_RTKIT_CA_COUNT, 3) | APPLE_RTKIT_CA_UNIT_4K | 0x40000;
+	KUNIT_EXPECT_EQ(test, reply, expected);
 	/* A partial unit rounds up; a megabyte or more counts in megabytes. */
 	KUNIT_ASSERT_EQ(test, apple_rtkit_coreanalytics_reply(0x2001, 0, &reply), 0);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_RTKIT_CA_COUNT, reply), 3);
+	count = FIELD_GET(APPLE_RTKIT_CA_COUNT, reply);
+	KUNIT_EXPECT_EQ(test, count, 3U);
 	KUNIT_ASSERT_EQ(test, apple_rtkit_coreanalytics_reply(0x180000, 0, &reply), 0);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_RTKIT_CA_COUNT, reply), 2);
+	count = FIELD_GET(APPLE_RTKIT_CA_COUNT, reply);
+	KUNIT_EXPECT_EQ(test, count, 2U);
 	KUNIT_EXPECT_TRUE(test, reply & APPLE_RTKIT_CA_UNIT_1M);
 	KUNIT_EXPECT_FALSE(test, reply & APPLE_RTKIT_CA_UNIT_4K);
 
