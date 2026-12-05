@@ -1016,6 +1016,7 @@ struct apple_dcp {
 	spinlock_t relink_lock;
 	struct dcp_relink_state relink;
 	struct delayed_work typec_relink_wq;
+	struct delayed_work typec_dropped_wq;
 	/* The driver holds the sink HPD low itself; hpd_mutex. */
 	bool typec_hpd_held;
 	bool use_timestamps;

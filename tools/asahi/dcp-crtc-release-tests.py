@@ -167,7 +167,7 @@ struct apple_dcp {
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready, mode_state;
 	void *avep, *hdmi_hpd, *tb_dpin_ctx, *tb_dpin_set_active;
 	struct { bool ext_pipe_off; } *desktop;
-	struct delayed_work typec_relink_wq, link_recovery_wq, typec_reconnect_wq;
+	struct delayed_work typec_relink_wq, typec_dropped_wq, link_recovery_wq, typec_reconnect_wq;
 	struct delayed_work placeholder_edid_wq, external_retry_wq;
 };
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)

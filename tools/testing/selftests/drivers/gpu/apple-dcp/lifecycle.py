@@ -286,7 +286,7 @@ struct apple_dcp {
  struct { int lock; bool presentation_paused; } iomfb;
  struct { bool connected; void *service; } dptxport[1];
  struct apple_connector *connector;
- struct delayed_work typec_reconnect_wq, placeholder_edid_wq;
+ struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
  struct work_struct external_stop_work;
  bool external_running, external_stopped, external_power_attempted;
  unsigned int afk_power_gen;
@@ -1014,7 +1014,7 @@ struct apple_dcp {
  struct { int iomfb_method_profile; } hw;
  void *dev, *avep, *hdmi_hpd;
  int external_lock, hpd_mutex;
- struct delayed_work typec_reconnect_wq, placeholder_edid_wq, swap_watchdog_wq;
+ struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq, swap_watchdog_wq;
  struct completion typec_iomfb_hpd_ready;
  struct dptx_port dptxport[2];
  struct apple_connector *connector;
