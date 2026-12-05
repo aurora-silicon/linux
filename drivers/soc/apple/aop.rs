@@ -1939,9 +1939,9 @@ impl AopData {
         }
     }
 
-    /// The AOP keeps running through a firmware-driven suspend. It stops its
-    /// endpoints and hears the AP's power state, then the reverse after a wake,
-    /// with no firmware restart. Measured on T8140, unverified on other SoCs.
+    /// The AOP keeps running through a firmware-driven suspend or suspend-to-idle.
+    /// It stops its endpoints and hears the AP's power state, then the reverse after
+    /// a wake, with no firmware restart.
     fn sleep_enter(&self) -> Result<()> {
         if !self.cpu_started.load(Acquire) {
             return Ok(());
@@ -3657,12 +3657,19 @@ unsafe fn aop_from_dev<'a>(dev: *mut bindings::device) -> &'a AopData {
     unsafe { &*data.cast::<AopData>() }
 }
 
+fn should_sleep_enter(via_firmware: bool, no_platform: bool) -> bool {
+    via_firmware || no_platform
+}
+
 /// # Safety
 ///
 /// Called by the PM core with a bound AOP device.
 unsafe extern "C" fn aop_suspend_late(dev: *mut bindings::device) -> c_int {
-    // SAFETY: only reads a flag.
-    if !unsafe { bindings::pm_suspend_via_firmware() } {
+    // SAFETY: these helpers only read PM flags.
+    let via_fw = unsafe { bindings::pm_suspend_via_firmware() };
+    // SAFETY: these helpers only read PM flags.
+    let no_platform = unsafe { bindings::pm_suspend_no_platform() };
+    if !should_sleep_enter(via_fw, no_platform) {
         return 0;
     }
     // SAFETY: by this function's contract.
@@ -3973,4 +3980,17 @@ module_platform_driver! {
     name: "apple_aop",
     description: "AOP driver",
     license: "Dual MIT/GPL",
+}
+
+#[kunit_tests(apple_aop_s2idle)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_sleep_enter() {
+        assert!(should_sleep_enter(true, false));
+        assert!(should_sleep_enter(false, true));
+        assert!(should_sleep_enter(true, true));
+        assert!(!should_sleep_enter(false, false));
+    }
 }

@@ -155,6 +155,8 @@ pub(crate) trait Host {
     /// Serializes hazard-record state transitions (parking for replay, normal
     /// execution retirement) against direct render publication's barrier
     /// selection and commit.
+    /// Records whether `slot` runs sustained heavy renders for sibling fan-out.
+    fn note_render_sustained(&mut self, _slot: u8, _sustained: bool) {}
     fn with_render_lock(&self, f: impl FnOnce()) {
         f();
     }
@@ -300,6 +302,8 @@ pub(crate) struct Pair {
     replay: Tracker<ParkedReplay>,
     /// Recovery generation of this pair's last executed retirement.
     executed_generation: Option<u64>,
+    /// Consecutive retired renders running at least [`crate::g17::pairs::RENDER_SIBLING_EXECUTION_NS`].
+    heavy_run: u8,
     /// When the oldest parked group was parked or the last one republished.
     replay_since: Option<u64>,
     /// Scheduler page of the context of the last published command: the
@@ -458,6 +462,7 @@ impl Pair {
             displaced: None,
             replay,
             executed_generation: None,
+            heavy_run: 0,
             replay_since: None,
             context_update: true,
             executed: 0,
@@ -2508,6 +2513,16 @@ impl Pair {
             front.flist_completed = true;
         }
         crate::g17::recovery::note_retired(front.published);
+        let was_sustained = crate::g17::pairs::sustained(self.heavy_run);
+        self.heavy_run = crate::g17::pairs::render_heavy_run(
+            self.heavy_run,
+            timestamps[0],
+            timestamps[3],
+        );
+        let now_sustained = crate::g17::pairs::sustained(self.heavy_run);
+        if now_sustained != was_sustained {
+            host.note_render_sustained(self.slot, now_sustained);
+        }
         crate::g17::trace::complete(
             crate::g17::trace::RENDER,
             qids[1],
@@ -3620,6 +3635,7 @@ impl Pair {
     /// Logical close leaves the physical channel identity and backing retained.
     pub(crate) fn release_owner(&mut self) {
         self.owner = None;
+        self.heavy_run = 0;
     }
     #[inline(never)]
     #[expect(
@@ -3804,7 +3820,11 @@ impl Pair {
         self.memory.context = binding.context.clone();
         // The pair is reused in place: the collateral mark of a previous owner, which may have
         // closed without retiring anything, must not make the next owner's first blame its second.
-        self.collateral_at = rebound_collateral(self.collateral_at, self.owner == Some(binding.owner));
+        let same_owner = self.owner == Some(binding.owner);
+        self.collateral_at = rebound_collateral(self.collateral_at, same_owner);
+        if !same_owner {
+            self.heavy_run = 0;
+        }
         self.owner = Some(binding.owner);
         self.initial_packet = binding.initial_packet;
         if foreign {

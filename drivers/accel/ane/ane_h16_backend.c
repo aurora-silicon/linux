@@ -588,7 +588,7 @@ static int ane_h16_genpd_event(struct notifier_block *nb, unsigned long action, 
 	struct ane_h16_genpd *g = container_of(nb, struct ane_h16_genpd, nb);
 	u64 now = ktime_get_boottime_ns();
 
-	if (g == &g->h->genpd[0] && g->h->pwgate) {
+	if (g == &g->h->genpd[g->h->boot.soc->pwgate_domain] && g->h->pwgate) {
 		int ret = ane_h16_pwgate_event(g->h, action);
 
 		if (ret != NOTIFY_OK && ret != NOTIFY_DONE)
@@ -2271,7 +2271,7 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 		if (h->pwgate) {
 			h->genpd[h->powered].added =
 				!dev_pm_genpd_add_notifier(pd, &h->genpd[h->powered].nb);
-			if (!i && !h->genpd[h->powered].added) {
+			if (i == h->boot.soc->pwgate_domain && !h->genpd[h->powered].added) {
 				dev_pm_domain_detach(pd, true);
 				return -EBUSY;
 			}

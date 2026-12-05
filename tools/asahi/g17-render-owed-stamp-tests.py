@@ -260,6 +260,10 @@ mod module_parameters {
 
 mod g17 {
     pub(crate) fn now_ns() -> u64 { crate::now_ns() }
+    pub(crate) mod pairs {
+        pub(crate) fn render_heavy_run(run: u8, _start: u64, _end: u64) -> u8 { run }
+        pub(crate) fn sustained(_run: u8) -> bool { false }
+    }
     pub(crate) mod completion {
 ''' + line(completion_src, 'pub(crate) const MAX_REPLAYS:') + r'''
     }
@@ -527,6 +531,7 @@ use observation::snapshot;
 
 pub trait Host {
 ''' + render_lock_fn + r'''
+    fn note_render_sustained(&mut self, _slot: u8, _sustained: bool) {}
     fn epoch(&self) -> Result<(u64, u32)>;
     fn generation(&self) -> u64;
     fn stamps(&self, qids: [u8; 2]) -> Result<[u32; 2]>;
@@ -640,6 +645,7 @@ pub struct Pair {
     free_list: FreeList,
     terminal: Option<(Arc<VmStatus>, Error)>,
     executed_generation: Option<u64>,
+    heavy_run: u8,
     drain_failures: u32,
     drain_retry_at: u64,
     context_update: bool,
@@ -845,6 +851,7 @@ mod tests {
             free_list: FreeList { id: 1, counters: Cell::new([0, 0]) },
             terminal: None,
             executed_generation: None,
+            heavy_run: 0,
             drain_failures: 0,
             drain_retry_at: 0,
             context_update: false,

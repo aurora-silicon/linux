@@ -651,4 +651,19 @@ int apple_rtkit_hib_handoff_put(const char *tag, const void *data, size_t len);
 int apple_rtkit_hib_handoff_take(const char *tag, void *data, size_t len);
 void apple_rtkit_hib_handoff_drop(const char *tag);
 
+/*
+ * Return the size in bytes of the mapped IOReport shared buffer, or 0 if
+ * none has been allocated for this session.
+ */
+size_t apple_rtkit_ioreport_size(struct apple_rtkit *rtk);
+
+/*
+ * Trigger an on-demand IOReport sample refresh on APPLE_RTKIT_EP_IOREPORT
+ * and copy the shared buffer into @dst. Returns 0 on success with the byte
+ * count stored in @out_size, -ETIMEDOUT if firmware does not reply in time,
+ * or -EBUSY while an earlier timed-out request has not yet drained.
+ */
+int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
+				  size_t max_size, size_t *out_size);
+
 #endif /* _LINUX_APPLE_RTKIT_H_ */
