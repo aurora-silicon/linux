@@ -1698,6 +1698,34 @@ static int apple_connector_notch_fastset(struct drm_connector *conn,
 	return drm_atomic_add_affected_planes(state, new->crtc);
 }
 
+/*
+ * The panel's paced rates (dcp_paced_rates()) are one timing to the DCP:
+ * switching between them changes only how the swaps are paced, so it is no
+ * mode set (a mode set away from that timing crashes the T6050 DCP).
+ */
+static void apple_connector_rate_fastset(struct drm_connector *conn,
+					 struct drm_atomic_commit *state,
+					 struct drm_connector_state *new)
+{
+	struct platform_device *pdev;
+	struct drm_crtc_state *old_cs, *new_cs;
+
+	if (conn->funcs != &apple_connector_funcs || !new->crtc)
+		return;
+	pdev = READ_ONCE(to_apple_connector(conn)->dcp);
+	if (!pdev)
+		return;
+	old_cs = drm_atomic_get_old_crtc_state(state, new->crtc);
+	new_cs = drm_atomic_get_new_crtc_state(state, new->crtc);
+	if (!old_cs || !new_cs || !new_cs->mode_changed || new_cs->active_changed ||
+	    new_cs->connectors_changed || !old_cs->active || !new_cs->active ||
+	    old_cs->enable != new_cs->enable ||
+	    !dcp_paced_fastset(platform_get_drvdata(pdev), &old_cs->mode, &new_cs->mode))
+		return;
+	new_cs->mode_changed = false;
+	drm_mode_copy(&new_cs->adjusted_mode, &new_cs->mode);
+}
+
 static int apple_connector_atomic_check(struct drm_connector *conn,
 					struct drm_atomic_commit *state)
 {
@@ -1711,6 +1739,7 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	ret = apple_connector_notch_fastset(conn, state, new);
 	if (ret)
 		return ret;
+	apple_connector_rate_fastset(conn, state, new);
 
 	if (blob && (blob->length != sizeof(struct hdr_output_metadata) ||
 		     !dcp_hdr_is_type1(blob->data)))
