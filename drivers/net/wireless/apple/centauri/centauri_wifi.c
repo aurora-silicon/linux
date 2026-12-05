@@ -5064,7 +5064,9 @@ static int alpha_transport_state(struct centauri_wifi *wifi, bool asleep,
 	if (readl(wifi->a.bar + 8) != 2)
 		ret = -EIO;
 	if (ret)
-		dev_warn(&wifi->control->pdev->dev,
+		/* KUnit's fixture has no PCI device behind the control function. */
+		dev_warn(wifi->control && wifi->control->pdev ?
+			 &wifi->control->pdev->dev : NULL,
 			 "Alpha ACIPC host %s failed: ret=%d status=%u exec=%u ipc=%u\n",
 			 asleep ? "sleep" : "wake", ret, status,
 			 readl(wifi->a.bar + 8), readl(wifi->a.bar + 0xc));
