@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
+#include <linux/property.h>
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
 #include <linux/suspend.h>
@@ -3685,7 +3686,8 @@ out:
 /*
  * WoWLAN "any": keep the association through a deep sleep. The firmware runs
  * on through it, and is told the host sleeps while associated, so it goes on
- * reporting the connection's loss. No packet patterns are programmed.
+ * reporting the connection's loss. No packet patterns are programmed. Offered
+ * only with wakeup-source on the control function's node (centauri_wifi_register()).
  */
 static const struct wiphy_wowlan_support centauri_wowlan_support = {
 	.flags = WIPHY_WOWLAN_ANY,
@@ -4836,7 +4838,12 @@ int centauri_wifi_register(struct centauri *c)
 	wifi->wiphy->max_num_akm_suites = CFG80211_MAX_NUM_AKM_SUITES;
 	wiphy_ext_feature_set(wifi->wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
 #ifdef CONFIG_PM
-	wifi->wiphy->wowlan = &centauri_wowlan_support;
+	/*
+	 * "any" is a host wake trigger, so it is offered only where the board
+	 * describes a working wake path from the N1.
+	 */
+	if (device_property_read_bool(&c->pdev->dev, "wakeup-source"))
+		wifi->wiphy->wowlan = &centauri_wowlan_support;
 #endif
 	wiphy_ext_feature_set(wifi->wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
 	centauri_wifi_set_address(wifi);
