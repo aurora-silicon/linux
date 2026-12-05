@@ -976,3 +976,6 @@
 
 /* The GPU and the internal panel, for the boot loader's handoff */
 #include "t6050-j716s-gpu-panel.dtsi"
+
+/* The SD card reader DART's power states (t6050-sdreader.dtsi) */
+#include "t6050-sdreader-power.dtsi"

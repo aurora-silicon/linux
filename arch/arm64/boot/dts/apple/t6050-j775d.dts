@@ -600,3 +600,6 @@
 &pinctrl_aop {
 	gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
 };
+
+/* The SD card reader DART's power states (t6050-sdreader.dtsi) */
+#include "t6050-sdreader-power.dtsi"

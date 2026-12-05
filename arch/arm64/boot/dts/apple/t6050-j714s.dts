@@ -812,3 +812,6 @@
 &isp0 {
 	apple,camera-indicator = <&dcp>;
 };
+
+/* The SD card reader DART's power states (t6050-sdreader.dtsi) */
+#include "t6050-sdreader-power.dtsi"

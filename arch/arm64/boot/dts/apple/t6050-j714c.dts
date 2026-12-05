@@ -574,3 +574,6 @@
 &clpc {
 	apple,high-power-mode;
 };
+
+/* The SD card reader DART's power states (t6050-sdreader.dtsi) */
+#include "t6050-sdreader-power.dtsi"

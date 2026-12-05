@@ -59,8 +59,15 @@
 	};
 };
 
-/* It answers only once port 1's root complex is up: pcie-apple then enables it */
+/*
+ * It answers only once port 1's root complex is up: pcie-apple then enables it.
+ * It sits in the same apcie block as port 0's DART and takes the same
+ * APCIE_SYS_GP, as on the K boards and the T6040's apcie1_dart. The board
+ * enables that state at its end with t6050-sdreader-power.dtsi.
+ */
 &dart_apcie1 {
+	power-domains = <&ps_apcie_sys_gp>;
 	apple,manual-availability;
 	status = "okay";
 };
+
