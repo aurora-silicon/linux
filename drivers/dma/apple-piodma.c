@@ -96,6 +96,12 @@ struct apple_piodma {
 	 * source and write its destination.
 	 */
 	bool stopping;
+	/*
+	 * Runtime suspend has confirmed the engine idle and released the PCIe
+	 * L1SS hold: reset_work must not re-initialise or restart the queue
+	 * until runtime resume brings the link and engine back.
+	 */
+	bool suspended;
 
 	bool allocated;
 };
@@ -440,20 +446,31 @@ static bool apple_piodma_stopping(struct apple_piodma *piodma)
 	return stopping;
 }
 
+static void apple_piodma_resume_queue_locked(struct apple_piodma *piodma)
+{
+	lockdep_assert_held(&piodma->vc.lock);
+
+	/* A chunk cut off by suspend is copied again from the start. */
+	if (piodma->active)
+		apple_piodma_start_locked(piodma);
+	else
+		apple_piodma_start_next_locked(piodma);
+}
+
 static void apple_piodma_reset_work(struct work_struct *work)
 {
 	struct apple_piodma *piodma =
 		container_of(to_delayed_work(work), struct apple_piodma,
 			     reset_work);
 	unsigned long flags;
-	bool halted;
+	bool run;
 	int ret;
 
 	mutex_lock(&piodma->reset_lock);
 	spin_lock_irqsave(&piodma->vc.lock, flags);
-	halted = piodma->halted;
+	run = piodma->halted && !piodma->suspended;
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
-	if (!halted)
+	if (!run)
 		goto out;
 
 	ret = apple_piodma_hw_init(piodma);
@@ -467,8 +484,10 @@ static void apple_piodma_reset_work(struct work_struct *work)
 	}
 
 	spin_lock_irqsave(&piodma->vc.lock, flags);
-	apple_piodma_restart_locked(piodma);
-	apple_piodma_start_next_locked(piodma);
+	if (!piodma->suspended) {
+		apple_piodma_restart_locked(piodma);
+		apple_piodma_resume_queue_locked(piodma);
+	}
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
 out:
 	mutex_unlock(&piodma->reset_lock);
@@ -692,25 +711,26 @@ static int apple_piodma_runtime_resume(struct device *dev)
 	unsigned long flags;
 	int ret;
 
+	mutex_lock(&piodma->reset_lock);
+
 	ret = apple_piodma_link_hold(piodma);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = apple_piodma_hw_init(piodma);
 	if (ret) {
 		apple_piodma_link_release(piodma);
-		return ret;
+		goto out;
 	}
 
 	spin_lock_irqsave(&piodma->vc.lock, flags);
+	piodma->suspended = false;
 	apple_piodma_restart_locked(piodma);
-	/* A chunk cut off by system suspend is copied again from the start. */
-	if (piodma->active)
-		apple_piodma_start_locked(piodma);
-	else
-		apple_piodma_start_next_locked(piodma);
+	apple_piodma_resume_queue_locked(piodma);
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
-	return 0;
+out:
+	mutex_unlock(&piodma->reset_lock);
+	return ret;
 }
 
 static int apple_piodma_runtime_suspend(struct device *dev)
@@ -721,11 +741,14 @@ static int apple_piodma_runtime_suspend(struct device *dev)
 	int ret;
 
 	/*
-	 * Stop any in-flight request before releasing the PCIe L1SS hold so a
-	 * forced system suspend never lets the link drop into L1 substates
-	 * while the engine is still running. Keep piodma->active intact so
-	 * resume replays a cut-off chunk from the start.
+	 * Serialise with apple_piodma_reset_work() and mark suspended under
+	 * reset_lock so a queued worker on system_dfl_wq cannot re-initialise
+	 * the engine or restart the queue after we confirm idle and drop the
+	 * PCIe L1SS hold. Keep piodma->active intact so resume (or timeout
+	 * recovery) replays a cut-off chunk from the start.
 	 */
+	mutex_lock(&piodma->reset_lock);
+
 	spin_lock_irqsave(&piodma->vc.lock, flags);
 	in_flight = piodma->active || piodma->stopping;
 	piodma->halted = true;
@@ -740,12 +763,19 @@ static int apple_piodma_runtime_suspend(struct device *dev)
 			spin_unlock_irqrestore(&piodma->vc.lock, flags);
 		}
 		mod_delayed_work(system_dfl_wq, &piodma->reset_work, 0);
+		mutex_unlock(&piodma->reset_lock);
 		return -EBUSY;
 	}
+
+	spin_lock_irqsave(&piodma->vc.lock, flags);
+	piodma->suspended = true;
+	spin_unlock_irqrestore(&piodma->vc.lock, flags);
 
 	writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 	apple_piodma_ack_irqs(piodma);
 	apple_piodma_link_release(piodma);
+	mutex_unlock(&piodma->reset_lock);
+	cancel_delayed_work_sync(&piodma->reset_work);
 	return 0;
 }
 

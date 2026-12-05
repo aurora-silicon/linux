@@ -103,10 +103,14 @@ static struct piodma_test *piodma_test_alloc(struct kunit *test)
 static void piodma_test_exit(struct kunit *test)
 {
 	struct piodma_test *t = test->priv;
+	unsigned long flags;
 
 	if (!t)
 		return;
 	piodma_test_set_stuck(t, false);
+	spin_lock_irqsave(&t->piodma.vc.lock, flags);
+	t->piodma.suspended = false;
+	spin_unlock_irqrestore(&t->piodma.vc.lock, flags);
 	if (t->sync_started)
 		wait_for_completion(&t->synchronized);
 	apple_piodma_terminate_all(&t->piodma.vc.chan);
@@ -289,9 +293,11 @@ static void piodma_failed_terminate_test(struct kunit *test)
 
 struct piodma_link_mock {
 	struct device dev;
+	struct apple_piodma *piodma;
 	int holds;
 	int gets;
 	int puts;
+	int running_on_put;
 	int fail_ret;
 };
 
@@ -310,6 +316,10 @@ static void piodma_test_link_put(struct device *host)
 {
 	struct piodma_link_mock *m = container_of(host, struct piodma_link_mock, dev);
 
+	if (m->piodma &&
+	    (readl(m->piodma->engine + APPLE_PIODMA_REG_COMMAND) &
+	     APPLE_PIODMA_COMMAND_RUN))
+		m->running_on_put++;
 	m->puts++;
 	m->holds--;
 }
@@ -408,6 +418,7 @@ static void piodma_pcie_link_hold_test(struct kunit *test)
 
 	mock = kunit_kzalloc(test, sizeof(*mock), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, mock);
+	mock->piodma = piodma;
 	dev_set_drvdata(piodma->dev, piodma);
 	piodma->pcie_host = &mock->dev;
 	piodma->link_get = piodma_test_link_get;
@@ -486,7 +497,158 @@ static void piodma_pcie_link_hold_test(struct kunit *test)
 		piodma->active = NULL;
 		writel(0, piodma->engine + APPLE_PIODMA_REG_COMMAND);
 		KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), 0);
+		KUNIT_EXPECT_EQ(test, mock->running_on_put, 0);
 	}
+}
+
+/*
+ * Forced suspend timeout with an active request returns -EBUSY, keeps the L1SS
+ * hold, and queues reset_work. Once the engine stops and reset_work succeeds,
+ * the retained active chunk is replayed instead of stalling with active set.
+ */
+static void piodma_suspend_timeout_replay_test(struct kunit *test)
+{
+	struct piodma_test *t = piodma_test_alloc(test);
+	struct apple_piodma *piodma = &t->piodma;
+	struct piodma_link_mock *mock;
+	struct apple_piodma_desc *active;
+	u8 initial_tag;
+
+	mock = kunit_kzalloc(test, sizeof(*mock), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mock);
+	mock->piodma = piodma;
+	dev_set_drvdata(piodma->dev, piodma);
+	piodma->pcie_host = &mock->dev;
+	piodma->link_get = piodma_test_link_get;
+	piodma->link_put = piodma_test_link_put;
+
+	KUNIT_ASSERT_EQ(test, apple_piodma_runtime_resume(piodma->dev), 0);
+	piodma_test_submit(test, t, SZ_8K, SZ_4K);
+	apple_piodma_issue_pending(&piodma->vc.chan);
+	active = piodma->active;
+	KUNIT_ASSERT_NOT_NULL(test, active);
+	initial_tag = piodma->tag;
+	KUNIT_EXPECT_TRUE(test, piodma_test_reg(t, APPLE_PIODMA_REG_COMMAND) &
+			  APPLE_PIODMA_COMMAND_RUN);
+
+	/* Stuck engine: suspend refuses (-EBUSY), keeps hold, queues reset_work. */
+	piodma_test_set_stuck(t, true);
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, piodma->link_held);
+	KUNIT_EXPECT_EQ(test, mock->holds, 1);
+	KUNIT_EXPECT_FALSE(test, piodma->suspended);
+	KUNIT_EXPECT_TRUE(test, piodma->halted);
+	KUNIT_EXPECT_TRUE(test, piodma->stopping);
+	KUNIT_EXPECT_PTR_EQ(test, piodma->active, active);
+
+	/* Engine becomes idle: reset_work re-inits and replays the retained chunk. */
+	piodma_test_set_stuck(t, false);
+	flush_delayed_work(&piodma->reset_work);
+	KUNIT_EXPECT_FALSE(test, piodma->halted);
+	KUNIT_EXPECT_FALSE(test, piodma->stopping);
+	KUNIT_EXPECT_PTR_EQ(test, piodma->active, active);
+	KUNIT_EXPECT_TRUE(test, piodma_test_reg(t, APPLE_PIODMA_REG_COMMAND) &
+			  APPLE_PIODMA_COMMAND_RUN);
+	KUNIT_EXPECT_NE(test, piodma->tag, initial_tag);
+
+	/* Completion IRQ for the replayed chunk completes the descriptor normally. */
+	writel(FIELD_PREP(APPLE_PIODMA_TAG, piodma->tag),
+	       piodma->engine + APPLE_PIODMA_REG_COMPLETED_TAG);
+	writel(0, piodma->engine + APPLE_PIODMA_REG_COMMAND);
+	writel(APPLE_PIODMA_IRQ_COMPLETION,
+	       piodma->engine + APPLE_PIODMA_REG_IRQ_STATUS);
+	KUNIT_EXPECT_EQ(test, apple_piodma_irq(0, piodma), IRQ_HANDLED);
+	writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_STATUS);
+	KUNIT_EXPECT_NULL(test, piodma->active);
+	KUNIT_EXPECT_TRUE(test, piodma_test_wait(&t->callbacks, 1));
+	KUNIT_EXPECT_EQ(test, t->result, DMA_TRANS_NOERROR);
+	KUNIT_EXPECT_TRUE(test, piodma_test_wait(&t->freed, 1));
+	KUNIT_EXPECT_EQ(test, mock->running_on_put, 0);
+}
+
+/*
+ * Reset work queued behind a failed request must not restart a queued
+ * descriptor during or after a successful suspend window before resume
+ * re-acquires the PCIe L1SS hold.
+ */
+static void piodma_suspend_reset_interleaving_test(struct kunit *test)
+{
+	struct piodma_test *t = piodma_test_alloc(test);
+	struct apple_piodma *piodma = &t->piodma;
+	struct piodma_link_mock *mock;
+	struct apple_piodma_desc *first;
+
+	mock = kunit_kzalloc(test, sizeof(*mock), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, mock);
+	mock->piodma = piodma;
+	dev_set_drvdata(piodma->dev, piodma);
+	piodma->pcie_host = &mock->dev;
+	piodma->link_get = piodma_test_link_get;
+	piodma->link_put = piodma_test_link_put;
+
+	KUNIT_ASSERT_EQ(test, apple_piodma_runtime_resume(piodma->dev), 0);
+	piodma_test_submit(test, t, SZ_8K, SZ_4K);
+	piodma_test_submit(test, t, SZ_16K, SZ_4K);
+	apple_piodma_issue_pending(&piodma->vc.chan);
+	first = piodma->active;
+	KUNIT_ASSERT_NOT_NULL(test, first);
+
+	/*
+	 * Error IRQ fails the first request and queues reset_work while a
+	 * second descriptor is waiting. Keep stuck briefly so reset_work
+	 * reschedules, then make the engine idle before suspend runs.
+	 */
+	piodma_test_set_stuck(t, true);
+	writel(BIT(1), piodma->engine + APPLE_PIODMA_REG_IRQ_STATUS);
+	KUNIT_EXPECT_EQ(test, apple_piodma_irq(0, piodma), IRQ_HANDLED);
+	writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_STATUS);
+	KUNIT_EXPECT_PTR_EQ(test, piodma->failed, first);
+	KUNIT_EXPECT_NULL(test, piodma->active);
+	flush_delayed_work(&piodma->reset_work);
+
+	/* Suspend observes idle, marks suspended, releases L1SS, cancels work. */
+	piodma_test_set_stuck(t, false);
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_suspend(piodma->dev), 0);
+	KUNIT_EXPECT_TRUE(test, piodma->suspended);
+	KUNIT_EXPECT_TRUE(test, piodma->halted);
+	KUNIT_EXPECT_FALSE(test, piodma->link_held);
+	KUNIT_EXPECT_EQ(test, mock->holds, 0);
+	KUNIT_EXPECT_EQ(test, mock->running_on_put, 0);
+	KUNIT_EXPECT_NULL(test, piodma->active);
+	KUNIT_EXPECT_FALSE(test, piodma_test_reg(t, APPLE_PIODMA_REG_COMMAND) &
+			   APPLE_PIODMA_COMMAND_RUN);
+
+	/*
+	 * Even if an already-dispatched reset_work callback executes after
+	 * suspend released L1SS, the suspended gate prevents re-init or queue
+	 * restart while the link hold is dropped.
+	 */
+	apple_piodma_reset_work(&piodma->reset_work.work);
+	KUNIT_EXPECT_TRUE(test, piodma->suspended);
+	KUNIT_EXPECT_TRUE(test, piodma->halted);
+	KUNIT_EXPECT_FALSE(test, piodma->link_held);
+	KUNIT_EXPECT_NULL(test, piodma->active);
+	KUNIT_EXPECT_PTR_EQ(test, piodma->failed, first);
+	KUNIT_EXPECT_FALSE(test, piodma_test_reg(t, APPLE_PIODMA_REG_COMMAND) &
+			   APPLE_PIODMA_COMMAND_RUN);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->callbacks), 0);
+
+	/* Resume re-acquires L1SS, completes the failed request, and runs the second. */
+	KUNIT_EXPECT_EQ(test, apple_piodma_runtime_resume(piodma->dev), 0);
+	KUNIT_EXPECT_FALSE(test, piodma->suspended);
+	KUNIT_EXPECT_FALSE(test, piodma->halted);
+	KUNIT_EXPECT_FALSE(test, piodma->stopping);
+	KUNIT_EXPECT_TRUE(test, piodma->link_held);
+	KUNIT_EXPECT_EQ(test, mock->holds, 1);
+	KUNIT_EXPECT_NULL(test, piodma->failed);
+	KUNIT_EXPECT_NOT_NULL(test, piodma->active);
+	KUNIT_EXPECT_PTR_NE(test, piodma->active, first);
+	KUNIT_EXPECT_TRUE(test, piodma_test_reg(t, APPLE_PIODMA_REG_COMMAND) &
+			  APPLE_PIODMA_COMMAND_RUN);
+	KUNIT_EXPECT_TRUE(test, piodma_test_wait(&t->callbacks, 1));
+	KUNIT_EXPECT_EQ(test, t->result, DMA_TRANS_ABORTED);
+	KUNIT_EXPECT_TRUE(test, piodma_test_wait(&t->freed, 1));
+	KUNIT_EXPECT_EQ(test, mock->running_on_put, 0);
 }
 
 static struct kunit_case apple_piodma_stop_test_cases[] = {
@@ -496,6 +658,8 @@ static struct kunit_case apple_piodma_stop_test_cases[] = {
 	KUNIT_CASE_SLOW(piodma_failed_terminate_test),
 	KUNIT_CASE(piodma_aperture_validation_test),
 	KUNIT_CASE(piodma_pcie_link_hold_test),
+	KUNIT_CASE(piodma_suspend_timeout_replay_test),
+	KUNIT_CASE_SLOW(piodma_suspend_reset_interleaving_test),
 	{}
 };
 
