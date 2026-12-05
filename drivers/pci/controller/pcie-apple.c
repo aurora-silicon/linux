@@ -5883,15 +5883,17 @@ static int apple_pcie_t8132_port_restore(struct apple_pcie_port *port)
 /*
  * The endpoint goes back into reset, and nothing reads the port or what's behind it any more:
  * their state didn't survive, and a port without its clocks doesn't answer. It stays so, with
- * its interrupt off, until a restart. The other ports are not affected.
+ * its interrupt off, until a restart. The other ports are not affected. Skip port MMIO when
+ * @touch_mmio is false (shared APCIe domain/clock raise failed).
  */
-static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err)
+static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, bool touch_mmio)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(port->pcie);
 	struct pci_dev *rp;
 
 	gpiod_direction_output(port->sleep_perst, 1);
-	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+	if (touch_mmio)
+		apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	WRITE_ONCE(port->link_failed, true);
 	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
 	if (rp) {
@@ -5901,35 +5903,83 @@ static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err)
 		pci_dev_put(rp);
 	}
 	dev_err(port->pcie->dev,
-		"port %d: not back after deep sleep: %d; its functions are out of reach until a restart\n",
-		port->idx, err);
+		"port %d: not back after %s: %d; its functions are out of reach until a restart\n",
+		port->idx, touch_mmio ? "sleep" : "s2idle APCIe raise failure", err);
 }
 
 static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
+	bool s2idle_lowered = !pm_resume_via_firmware() &&
+			      apple_sleep_s2idle_apcie_lowered();
 	int ret;
 
 	pcie->t8132_sleep_down = false;
 
+	if (s2idle_lowered && apple_sleep_s2idle_ans_failed()) {
+		list_for_each_entry(port, &pcie->ports, entry)
+			if (!READ_ONCE(port->link_failed))
+				apple_pcie_t8132_port_failed(port, -EIO, false);
+		return 0;
+	}
+
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (READ_ONCE(port->link_failed))
 			continue;
-		/* A refused sleep took nothing. */
-		if (!pm_resume_via_firmware()) {
+		/* A refused sleep (or s2idle that kept APCIe up) took nothing. */
+		if (!pm_resume_via_firmware() && !s2idle_lowered) {
 			apple_pcie_port_enable_irq(port);
 			continue;
 		}
 		ret = apple_pcie_t8132_port_restore(port);
 		if (ret) {
-			apple_pcie_t8132_port_failed(port, ret);
+			apple_pcie_t8132_port_failed(port, ret, true);
 			continue;
 		}
 		/* Only a port that's up is apple-sleep's to stop in the next sleep. */
 		apple_sleep_apcie_port_up(port->idx);
-		dev_info(pcie->dev, "port %d: link restored after deep sleep\n", port->idx);
+		dev_info(pcie->dev, "port %d: link restored after %s\n",
+			 port->idx, s2idle_lowered ? "s2idle" : "deep sleep");
 	}
 	return 0;
+}
+
+static int apple_pcie_dev_wakeup_check(struct pci_dev *pdev, void *data)
+{
+	bool *wake = data;
+
+	if (device_may_wakeup(&pdev->dev)) {
+		*wake = true;
+		return 1;
+	}
+	return 0;
+}
+
+static bool apple_pcie_t8132_s2idle_ports_ok(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct apple_pcie_port *port;
+
+	if (!bridge || !bridge->bus)
+		return false;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		struct pci_dev *rp;
+		bool wake = false;
+
+		if (READ_ONCE(port->link_failed))
+			continue;
+		rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+		if (!rp)
+			continue;
+		if (device_may_wakeup(&rp->dev))
+			wake = true;
+		else if (rp->subordinate)
+			pci_walk_bus(rp->subordinate, apple_pcie_dev_wakeup_check, &wake);
+		pci_dev_put(rp);
+		if (wake)
+			return false;
+	}
+	return true;
 }
 
 #include "pcie-apple-radio.c"
@@ -8076,6 +8126,14 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 	}
 	if (pcie->t8132_sleep && pm_suspend_via_firmware())
 		return apple_pcie_t8132_suspend_noirq(pcie);
+	if (pcie->t8132_sleep && pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    apple_sleep_s2idle_ans_armed() && apple_pcie_t8132_s2idle_ports_ok(pcie)) {
+		int ret = apple_pcie_t8132_suspend_noirq(pcie);
+
+		if (!ret)
+			apple_sleep_s2idle_pcie_ready(true);
+		return ret;
+	}
 	if (!pcie->hw->tunneled) {
 		bool s2r_reinit = apple_pcie_s2r_reinit(pcie) && pm_suspend_via_firmware();
 

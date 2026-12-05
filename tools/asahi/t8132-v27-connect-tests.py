@@ -414,7 +414,7 @@ struct apple_dcp {
 	unsigned int typec_reconnect_tries, typec_reconnect_generation;
 	bool typec_reconnect_recovery;
 	struct dcp_fabric_session typec_reconnect_session;
-	struct delayed_work typec_reconnect_wq, placeholder_edid_wq;
+	struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
 	struct afk_ticket t8132_release;
 	struct work_struct t8132_port_work;
 	/* What dcp_disable_typec_work() and dcp_enable_typec_work() also stop and start */
@@ -692,11 +692,16 @@ static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }
 static int dcp_peer_unplug_v27(struct apple_dcp *d) { (void)d; return 0; }
 static void disconnected_hpd_event(struct apple_connector *c) { (void)c; }
 static void apple_connector_queue_release_crtc(struct apple_connector *c) { (void)c; }
+static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *d)
+{
+	cancel_delayed_work_sync(&d->typec_dropped_wq);
+}
 /* The detach keeps the watchdog of a present taken for the display that goes. */
 static unsigned int presents_lost;
 static bool iomfb_present_lost(struct apple_dcp *d, bool poweroff)
 {
-	(void)d; assert(!poweroff); presents_lost++; return false;
+	assert(!d->typec_dropped_wq.pending);
+	assert(!poweroff); presents_lost++; return false;
 }
 static int dcp_desktop_dptx_disconnect_oob(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
 static int dcp_external_disconnect(struct apple_dcp *d, bool oob) { (void)d; (void)oob; abort(); }
@@ -865,6 +870,7 @@ static void connect_cases(void)
 	setup(&j713_27);
 	dcp_typec_attach_deferred(dcp);
 	link_comes = false;
+	dcp->typec_dropped_wq.pending = true;
 	at_link_wait = detach;
 	run_work();
 	assert(link_wait_spent == 0);
