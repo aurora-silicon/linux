@@ -946,18 +946,36 @@ impl Firmware {
     }
 
     /// Commits accounting and advances an installed M5 render pair directly through the
-    /// host command port without writing to the shared outer work ring.
+    /// host command port. Reserves the two outer work-ring slots upfront so that if the
+    /// post-MMIO SGX power and fragment-stamp confirmation shows hardware may have drained
+    /// or power-gated during the window, fallback prepares the reserved slots without
+    /// failing or repeating the host-port write.
     fn advance_m5_render_pair(
         &mut self,
-        fragment_qid: u8,
-        tiling_qid: u8,
+        priority: u8,
+        records: &[fw::channels::WorkSlot; 2],
+        previous_published: u64,
         commit_accounting: impl FnOnce() -> Result,
-    ) -> Result {
+        cursors: Option<[u32; 3]>,
+    ) -> Result<Option<[u32; 2]>> {
+        let pair = self
+            .init
+            .m5_work_pair(priority, &records[0], &records[1], cursors)?;
         let submission =
-            fw::m5::queue::HardwareSubmission::advance_pair(fragment_qid, tiling_qid)?;
+            fw::m5::queue::HardwareSubmission::advance_pair(records[0].qid, records[1].qid)?;
+        let stamp_word = self.init.stamp(records[0].qid)?;
         commit_accounting()?;
         core::sync::atomic::fence(Ordering::SeqCst);
-        self.bridge.regs.submit_m5_work(&submission)
+        self.bridge.regs.submit_m5_work(&submission)?;
+        let powered = self.bridge.regs.m5_host_powered()?;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let frag_stamp = stamp_word.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if powered && !queue::render::retirement::stamp_covers(frag_stamp, previous_published) {
+            return Ok(None);
+        }
+        pair.prepare();
+        Ok(Some(pair.next()))
     }
 
     /// Called at actual submission publication, not while a queued job is merely being built.

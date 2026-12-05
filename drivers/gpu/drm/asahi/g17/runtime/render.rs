@@ -1052,15 +1052,23 @@ impl crate::g17::queue::render::Host for Host<'_> {
     }
     fn advance_host_only_pair(
         &mut self,
-        fragment_qid: u8,
-        tiling_qid: u8,
+        priority: u8,
+        fragment: &crate::g17::fw::channels::WorkSlot,
+        tiling: &crate::g17::fw::channels::WorkSlot,
+        previous_published: u64,
         commit: impl FnOnce() -> Result,
-    ) -> Result {
-        if !self.firmware.init.is_m5() {
+    ) -> Result<Option<[u32; 2]>> {
+        if !self.firmware.init.is_m5() || self.m5_registration.is_some() {
             return Err(EINVAL);
         }
-        self.firmware
-            .advance_m5_render_pair(fragment_qid, tiling_qid, commit)
+        let cursors = self.room_cursors(priority);
+        self.firmware.advance_m5_render_pair(
+            priority,
+            &[copy_slot(fragment), copy_slot(tiling)],
+            previous_published,
+            commit,
+            cursors,
+        )
     }
     fn publish_configuration_pair(
         &mut self,

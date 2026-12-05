@@ -132,17 +132,29 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
     }
     fn advance_host_only_pair(
         &mut self,
-        fragment_qid: u8,
-        tiling_qid: u8,
+        priority: u8,
+        fragment: &crate::g17::fw::channels::WorkSlot,
+        tiling: &crate::g17::fw::channels::WorkSlot,
+        previous_published: u64,
         commit: impl FnOnce() -> Result,
-    ) -> Result {
-        let DirectTarget::M5(_) = &self.target else {
+    ) -> Result<Option<[u32; 2]>> {
+        let DirectTarget::M5(room) = &self.target else {
             return Err(EINVAL);
         };
+        if priority != room.priority() {
+            return Err(EINVAL);
+        }
         let render = self.render.as_ref().ok_or(EIO)?;
         let m5_outer = self.m5_outer.as_ref().ok_or(EIO)?;
-        self.port
-            .advance_m5_render_pair(render, m5_outer, fragment_qid, tiling_qid, commit)
+        self.port.advance_m5_render_pair(
+            render,
+            m5_outer,
+            room,
+            fragment,
+            tiling,
+            previous_published,
+            commit,
+        )
     }
     fn publish_configuration_pair(
         &mut self,

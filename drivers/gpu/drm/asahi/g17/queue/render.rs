@@ -129,14 +129,21 @@ pub(crate) trait Host {
         late_tiling: impl FnOnce(),
     ) -> Result<[u32; 2]>;
     /// Advances an installed M5 render pair directly through the host command
-    /// port without writing outer work-ring slots. Used only when
-    /// `host_only_render_kicks` holds and no item-ring record is needed.
+    /// port, then confirms the GPU stayed powered and `previous_published`
+    /// still had not completed on hardware after the host-port write reached
+    /// SGX. Returns `Ok(None)` when the host-only kick suffices (skipping the
+    /// outer work ring and mailbox doorbell), or `Ok(Some(next))` after
+    /// preparing the two reserved fallback outer work-ring slots (without
+    /// repeating the host-port write) when hardware may have drained or
+    /// power-gated mid-race.
     fn advance_host_only_pair(
         &mut self,
-        _fragment_qid: u8,
-        _tiling_qid: u8,
+        _priority: u8,
+        _fragment: &crate::g17::fw::channels::WorkSlot,
+        _tiling: &crate::g17::fw::channels::WorkSlot,
+        _previous_published: u64,
         _commit: impl FnOnce() -> Result,
-    ) -> Result {
+    ) -> Result<Option<[u32; 2]>> {
         Err(EINVAL)
     }
     fn publish_configuration_pair(
@@ -1322,23 +1329,17 @@ impl Pair {
             && !self.identity_update
             && !present.into_iter().any(|value| value)
             && !leads.into_iter().any(|value| value);
-        // When the previous active pass has not yet completed on hardware
-        // (its fragment stamp still lags its published ordinal), the pair can
-        // also skip the redundant outer work-ring slots and mailbox doorbell
-        // and advance solely through the host command port. If hardware stamps
-        // already caught up before host retirement ran, keep `sparse_inner`
-        // (no inner item-ring records) but still take the outer-ring and
-        // doorbell wake path.
-        let host_only_kick = sparse_inner
-            && self.active.back().is_some_and(|back| {
-                back.ticket
-                    .ordinal
-                    .checked_add(1)
-                    .zip(host.stamps(qids).ok())
-                    .is_some_and(|(published, stamps)| {
-                        !retirement::stamp_covers(stamps[1], published)
-                    })
-            });
+        // Capture the previous active pass's published ordinal before pushing
+        // the new Active entry so the host-only kick path can verify hardware
+        // fragment-stamp lag both immediately before and after submitting
+        // through the host command port.
+        let previous_published = sparse_inner
+            .then(|| {
+                self.active
+                    .back()
+                    .and_then(|back| back.ticket.ordinal.checked_add(1))
+            })
+            .flatten();
         let lanes = [
             publication::Lane::new(
                 &memory.graph,
@@ -1376,26 +1377,20 @@ impl Pair {
             (None, Some(cursors)) => cursors,
             (None, None) => return Err(EIO),
         };
-        let outer_slots = if host_only_kick {
-            None
-        } else {
-            Some((
-                WorkSlot::new(
-                    DataMaster::Fragment,
-                    queues[1],
-                    qids[1],
-                    windows[1].target().try_into()?,
-                    self.outer_started & ring == 0,
-                )?,
-                WorkSlot::new(
-                    DataMaster::Tiling,
-                    queues[0],
-                    qids[0],
-                    windows[0].target().try_into()?,
-                    self.outer_started & ring == 0,
-                )?,
-            ))
-        };
+        let fragment_slot = WorkSlot::new(
+            DataMaster::Fragment,
+            queues[1],
+            qids[1],
+            windows[1].target().try_into()?,
+            self.outer_started & ring == 0,
+        )?;
+        let tiling_slot = WorkSlot::new(
+            DataMaster::Tiling,
+            queues[0],
+            qids[0],
+            windows[0].target().try_into()?,
+            self.outer_started & ring == 0,
+        )?;
         // M5 graphs keep no G17P event and inner-producer words.
         let legacy_state = if m5 {
             None
@@ -1472,11 +1467,35 @@ impl Pair {
                 host.install_pair(&registration)?;
                 self.registered = Some(policy.priority());
             }
-            if let Some((fragment_slot, tiling_slot)) = outer_slots.as_ref() {
+            // When the previous active pass has not yet completed on hardware
+            // (its fragment stamp still lags `previous_published`), attempt the
+            // host-only command-port advance; `advance_host_only_pair` re-checks
+            // SGX power and the fragment stamp after the MMIO write reaches SGX
+            // and falls back to preparing the reserved outer slots if hardware
+            // finished or gated during the window.
+            let try_host_only = previous_published.filter(|&published| {
+                host.stamps(qids)
+                    .ok()
+                    .is_some_and(|stamps| !retirement::stamp_covers(stamps[1], published))
+            });
+            if let Some(published) = try_host_only {
+                host.advance_host_only_pair(
+                    policy.priority(),
+                    &fragment_slot,
+                    &tiling_slot,
+                    published,
+                    || {
+                        work.add_submitted_kicks(2)?;
+                        flist_submission.commit();
+                        pm_submission.commit();
+                        Ok(())
+                    },
+                )
+            } else {
                 host.publish_outer_pair(
                     policy.priority(),
-                    fragment_slot,
-                    tiling_slot,
+                    &fragment_slot,
+                    &tiling_slot,
                     || {
                         work.add_submitted_kicks(2)?;
                         flist_submission.commit();
@@ -1494,14 +1513,6 @@ impl Pair {
                     },
                 )
                 .map(Some)
-            } else {
-                host.advance_host_only_pair(qids[1], qids[0], || {
-                    work.add_submitted_kicks(2)?;
-                    flist_submission.commit();
-                    pm_submission.commit();
-                    Ok(())
-                })
-                .map(|()| None)
             }
         })();
         let outer_next = match result {
@@ -1565,10 +1576,7 @@ impl Pair {
         }
         self.executed = scheduler;
         packet.context.mark_published();
-        let outer = outer_slots
-            .as_ref()
-            .zip(outer_next)
-            .map(|((fragment_slot, tiling_slot), next)| (fragment_slot, tiling_slot, next));
+        let outer = outer_next.map(|next| (&fragment_slot, &tiling_slot, next));
         self.announce_publication(
             host,
             outer,
