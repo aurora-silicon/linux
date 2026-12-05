@@ -666,7 +666,7 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 }
 
 extern const struct ave_variant ave_t6000, ave_t6030, ave_t6041, ave_t6050,
-	ave_t8103, ave_t8112, ave_t8132, ave_m3;
+	ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
