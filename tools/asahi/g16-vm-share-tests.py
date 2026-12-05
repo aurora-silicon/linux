@@ -202,10 +202,31 @@ def run(mutation, work):
     return result.returncode, result.stdout + result.stderr
 
 
+def check_queue_new_binds_vm_last():
+    queue = (ASAHI / 'g16/queue.rs').read_text()
+    body = item(queue, 'pub(crate) fn new(')
+    lookup_pos = body.index('vm::lookup(gpu, &vm)?')
+    for step in (
+        'QueueCredit::acquire(&usage)?',
+        'Timeline::new()?',
+        'Scheduler::new(&gpu.shared.dev)?',
+        'command::SpanProof::new_boxed()?',
+    ):
+        pos = body.index(step)
+        assert pos < lookup_pos, (
+            f'FAIL: {step} must precede vm::lookup() so failed queue creation leaves an idle VM unbound'
+        )
+    tail = body[lookup_pos:]
+    assert tail.count('?') == 1, (
+        'FAIL: no fallible step may follow vm::lookup() in Queue::new()'
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mutations', action='store_true')
     args = parser.parse_args()
+    check_queue_new_binds_vm_last()
     with tempfile.TemporaryDirectory(prefix='g16-vm-share-') as work:
         code, output = run(None, work)
         print(output.strip())

@@ -395,7 +395,7 @@ fn copy_record(bytes: &[u8]) -> apfs_read::Read<KVVec<u8>> {
 /// boot's volume group; `root_key` adds the signed root key.
 fn read_factory_records(root_key: bool) -> FactoryRecords {
     let group = dt::preboot_uuid().ok_or(apfs_read::Refusal::Unbound)?;
-    let file = shim::StoreFile::open_block(xart_store::OWNER_PATH, false)
+    let file = shim::StoreFile::open_internal_block(xart_store::OWNER_LABEL, false)
         .map_err(|_| apfs_read::Refusal::Unavailable)?;
     let sha256 = |bytes: &[u8]| image::sha256(bytes).map_err(|_| apfs_read::Refusal::NoMemory);
     sensor_factory::read(&FactoryDisk(file), &group, root_key, &sha256)
@@ -774,6 +774,9 @@ struct SepData {
     templates_restored: Atomic<bool>,
     // Provisional cold restore; COMPLETE_INIT must still prove the device view.
     cold_restore_candidate: Atomic<bool>,
+    // The enclave answered the stored master Catacomb with a refusal this
+    // boot: the stored enrolment cannot be restored.
+    stored_set_refused: Atomic<bool>,
 
     sensor_calibrated: Atomic<bool>,
     sensor_key_loaded: Atomic<bool>,
@@ -1318,6 +1321,7 @@ impl SepData {
                 factory_records <- new_mutex!(None),
                 templates_restored: Atomic::new(false),
                 cold_restore_candidate: Atomic::new(false),
+                stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
@@ -2580,7 +2584,11 @@ impl SepData {
             }
         }
 
-        self.send_xarm_reply(&done.reply);
+        if self.send_xarm_reply(&done.reply).is_ok() {
+            if let Some(key) = done.read_key {
+                self.with_store(|store| store.note_read_delivered(&key));
+            }
+        }
     }
 
     fn ool_read(&self, slot: &Mutex<Option<OolPair>>, off: usize, len: usize) -> Result<KVec<u8>> {
@@ -2672,7 +2680,7 @@ impl SepData {
     }
 
     fn fail_xarm(&self, tag: u8) {
-        self.send_xarm_reply(&crate::xarm::XarmReply {
+        let _ = self.send_xarm_reply(&crate::xarm::XarmReply {
             tag,
             status: xarm::STATUS_FAILED,
             length: 0,
@@ -2680,7 +2688,7 @@ impl SepData {
         });
     }
 
-    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) {
+    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {
@@ -2691,7 +2699,7 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        let _ = self.send_reply(msg);
+        self.send_reply(msg)
     }
 
     fn release_deferred_query(&self) {
@@ -2705,7 +2713,7 @@ impl SepData {
             args: [0; 3],
         };
         reply.args[0] = u8::from(PROTECTED_DATA_AVAILABLE);
-        self.send_xarm_reply(&reply);
+        let _ = self.send_xarm_reply(&reply);
     }
 
 

@@ -4,9 +4,9 @@
 
 The harness compiles from drivers/gpu/drm/asahi/pgtable.rs the page-table walk (walk(),
 walk_inner(), free_table()) with alloc_pages(), prepare_map(), prepare_driver_map(), charge_to()
-and Drop; from memacct.rs Ledger::reserve(), Usage, try_add_within() and sub(); and from mmu.rs
-VmInner::map_node(), which makes every mapping of the driver in a client's address space. They run
-against a model of the page allocator that counts live pages.
+and Drop; from memacct.rs Ledger::reserve() with what it calls, Usage, try_add_within() and
+sub(); and from mmu.rs VmInner::map_node(), which makes every mapping of the driver in a
+client's address space. They run against a model of the page allocator that counts live pages.
 
 What it shows:
 - at the client's limit and at the device's, map_node() succeeds: its tables are allocated and
@@ -137,9 +137,11 @@ unsafe fn with_table<T>(_: Option<&ReservedTables>, phys: u64, offset: usize, le
                         f: impl FnOnce(*mut u8) -> Result<T>) -> Result<T> {
     std::mem::ManuallyDrop::new(Page(phys)).with_pointer_into_page(offset, len, f)
 }
-struct Client { committed: AtomicU64, resident: AtomicU64 }
+struct Client { committed: AtomicU64, unreclaimable: AtomicU64, resident: AtomicU64 }
 impl Client {
-    fn new() -> Arc<Self> { Arc::new(Self { committed: AtomicU64::new(0), resident: AtomicU64::new(0) }) }
+    fn new() -> Arc<Self> {
+        Arc::new(Self { committed: AtomicU64::new(0), unreclaimable: AtomicU64::new(0), resident: AtomicU64::new(0) })
+    }
     fn committed(&self) -> u64 { self.committed.load(Ordering::Relaxed) }
     fn resident(&self) -> u64 { self.resident.load(Ordering::Relaxed) }
 }
@@ -311,10 +313,15 @@ def harness(text):
                item(pt, 'pub(crate) fn ensure_unmapped('), item(pt, 'pub(crate) fn discard_partial_map('),
                optional(pt, 'pub(crate) fn prepare_driver_map('), optional(pt, 'fn prepare_tables(')]
     methods = '\n'.join(methods).replace('crate::memacct::', '').replace('crate::mem::sync()', 'mem::sync()')
+    # Ledger::reserve() and what it calls; a tree with limits on what idle reclaim never releases
+    # (linux#3685) has more of them.
     ledger = item(acct, 'pub(crate) struct Ledger {') + '\nimpl Ledger {\n' + '\n'.join(
-        item(acct, s) for s in ('pub(crate) const fn new() -> Self {', 'pub(crate) fn set_limits(',
-                                'fn reserve(&self')) + '\n}\n'
-    ledger += '\n'.join(item(acct, s) for s in ('pub(crate) struct Limits {', 'fn try_add_within(', 'fn sub('))
+        [item(acct, s) for s in ('pub(crate) const fn new() -> Self {', 'pub(crate) fn set_limits(',
+                                 'fn reserve(&self')] +
+        [optional(acct, s) for s in ('fn limits(&self)', 'fn unreclaimable_limits(&self)',
+                                     'fn release(&self')]) + '\n}\n'
+    ledger += '\n'.join([item(acct, s) for s in ('pub(crate) struct Limits {', 'fn try_add_within(', 'fn sub(')] +
+                         [optional(acct, 'fn try_add_both(')])
     usage = '\n'.join(item(acct, s) for s in ('pub(crate) struct Usage {', 'impl Usage {', 'impl Drop for Usage {'))
     return '\n'.join([
         PRELUDE, consts, 'type Pte = AtomicU64;', missing, ledger, usage, table,

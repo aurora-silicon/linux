@@ -949,8 +949,8 @@ impl Firmware {
     fn note_submission(&mut self) -> Result {
         let now = now_ns();
         self.primary.state.shared.note_submitter();
-        self.port.note_gpu_activity();
-        self.primary.state.shared.note_gpu_activity();
+        self.port.note_gpu_activity_at(now);
+        self.primary.state.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, fence::waiters());
         self.effort.note_compute_waiters(now, fence::compute_waiters());
@@ -1290,10 +1290,10 @@ fn compute_channel_features(channels: u8) -> u64 {
     }
 }
 
-/// Whether the firmware and queue barrier promotion keep partial renders (tiler-heap overflow
-/// fragment passes) strictly ordered behind earlier fragment work: advertised where
-/// `fragment_busy` drains an outstanding fragment pass on the same physical render pair and
-/// `render_barriers` orders tiling behind any cross-pair fragment dependency.
+/// Whether a render's fragment work, partial renders (tiler-heap overflow fragment passes)
+/// included, stays strictly ordered behind the renders its fragment barriers name: advertised
+/// where the tiling descriptor reports an outstanding fragment pass (`fragment_busy`), and kept
+/// by `render_barriers`, which orders tiling behind every such render's fragment completion.
 fn ordered_partial_renders_feature(fragment_busy: bool) -> u64 {
     if fragment_busy {
         uapi::DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS as u64
@@ -1996,7 +1996,13 @@ impl Shared {
     /// context.
     pub(super) fn note_gpu_activity(self: &Arc<Self>) {
         if self.governs && thermal::requested() {
-            self.governor_activity_ns.store(now_ns().max(1), Ordering::Release);
+            self.note_gpu_activity_at(now_ns());
+        }
+    }
+
+    pub(super) fn note_gpu_activity_at(self: &Arc<Self>, now: u64) {
+        if self.governs && thermal::requested() {
+            self.governor_activity_ns.store(now.max(1), Ordering::Release);
             self.queue_governor();
         }
     }
@@ -3119,6 +3125,8 @@ impl gpu::Gpu for Gpu {
                 | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
+                | crate::mmu::idle_vm_reclaim_feature()
+                | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
         let variant = self.shared.variant;

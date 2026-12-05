@@ -232,7 +232,10 @@ struct drm_asahi_params_global {
 	/**
 	 * @memory_limit: Device-wide limit on user committed plus kernel
 	 * resident bytes. Zero means no driver limit. This is a capacity,
-	 * not current free memory; other clients share it.
+	 * not current free memory; other clients share it. With
+	 * DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM, this and @client_memory_limit
+	 * are the limits on the objects that idle reclaim can release (those
+	 * private to a VM); all other memory has limits of its own.
 	 */
 	__u64 memory_limit;
 
@@ -642,6 +645,41 @@ enum drm_asahi_feature {
  * enum drm_asahi_feature, defined here like bit 32.
  */
 #define DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH ((1ULL) << 47)
+
+/*
+ * DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED: ENOMEM (no memory) and ENOSPC
+ * (no GPU capacity) from DRM_IOCTL_ASAHI_SUBMIT mean that the ioctl queued no
+ * command and changed no output sync object: userspace may report the error
+ * and submit again. A failure after the ioctl queued a command or changed an
+ * output returns another errno and leaves a failed fence on every output.
+ * Without this bit, any failure may leave a failed fence on the outputs. A
+ * feature bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED ((1ULL) << 48)
+
+/*
+ * DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM: before populating new user backing past
+ * the device's held-memory threshold, the kernel attempts to reclaim idle GPU
+ * VM backing. The threshold itself never refuses an allocation; a per-client
+ * or device allocation limit set by the administrator, the limits on memory
+ * that idle reclaim never releases (such as GEM_USERPTR and shareable
+ * objects), or the caller's memory cgroup, still can. Reclaim is best effort
+ * and may release no pages. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM ((1ULL) << 49)
+
+/*
+ * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES: G18: compute commands accept
+ * DRM_ASAHI_COMPUTE_G18_RESOURCES. The payload is a complete struct
+ * drm_asahi_cmd_compute_g18: the 200-byte compute command followed by the
+ * versioned struct drm_asahi_g18_compute_resources suffix, from which the
+ * kernel sizes the shared compute private-memory pool and SMA launch pair.
+ * Without this bit, userspace sends the plain compute command without the
+ * flag or suffix. A feature bit like those of enum drm_asahi_feature,
+ * defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES ((1ULL) << 52)
 
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
@@ -2404,7 +2442,8 @@ enum drm_asahi_compute_flags {
 	DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE = (1L << 18),
 
 	/**
-	 * @DRM_ASAHI_COMPUTE_G18_RESOURCES: G18 only. The payload is a complete
+	 * @DRM_ASAHI_COMPUTE_G18_RESOURCES: G18 only; requires
+	 * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES. The payload is a complete
 	 * struct drm_asahi_cmd_compute_g18: the compute command, with
 	 * @scs_layout zero, followed by a struct drm_asahi_g18_compute_resources.
 	 * Any bytes after it are zero.

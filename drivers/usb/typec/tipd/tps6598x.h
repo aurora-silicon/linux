@@ -549,6 +549,7 @@ struct cd321x {
 	unsigned int rearm_resets;
 	bool dp_sink_reported;
 	bool dp_irq_hpd;
+	bool ssps_s3_sent;
 	/* A plug was in when the sleep began, and a wake's first port state is still to be applied */
 	bool sleep_plug;
 	bool wake_apply;
@@ -685,6 +686,9 @@ static inline void tipd_debugfs_exit(void) { }
 #if IS_ENABLED(CONFIG_KUNIT)
 struct device_node;
 int tipd_board_lock_key(const char *compatible, u8 key[4]);
+int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
+		     u32 cmd_timeout_ms, u32 settle_timeout_us, u32 poll_us);
+int tps6598x_pr_set(struct typec_port *port, enum typec_role role);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);

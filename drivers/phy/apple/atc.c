@@ -946,9 +946,9 @@ struct atcphy_cio_sleep {
  * @idle_rpm: An idle PHY runtime-suspends, see atcphy_rpm_get()
  * @rpm_held: A runtime PM reference is held while busy, see atcphy_rpm_busy();
  *            under @lock
- * @pd_hold: Second, syscore, consumer of the PHY's own power domain (T8132), so
- *           that a CIO-mode port can keep the domain on across suspend-to-idle,
- *           see atcphy_cio_can_hold()
+ * @pd_hold: Second, syscore, consumer of the PHY's own power domain, so that a
+ *           CIO-mode port can keep the domain on across suspend-to-idle and
+ *           hibernation freeze/thaw, see atcphy_cio_can_hold()
  * @pd_hold_sleep: This suspend-to-idle keeps the domain on through @pd_hold;
  *                 under @lock
  * @pd_hold_released: @pd_hold is counted as suspended for this system sleep;
@@ -3431,11 +3431,14 @@ static void atcphy_configure_post_tunable_all_modes(struct apple_atcphy *atcphy,
  * without touching the lane mux. Based on Oliver Lukschander's t6020 tunnel
  * clock patch (asahi-j416s-display).
  */
-/* t600x (M1 Pro/Max) has the t8103 generation ATC. */
-static bool apple_atc_tunnel_is_t600x(void)
+/*
+ * t600x (M1 Pro/Max) has the t8103 generation ATC, with a second pixel clock
+ * for the DP IN streams; its PHY says so with its own compatible.
+ */
+static bool apple_atc_tunnel_is_t600x(const struct apple_atcphy *atcphy)
 {
-	return of_machine_is_compatible("apple,t6000") ||
-	       of_machine_is_compatible("apple,t6001");
+	return atcphy->hw->gen == ATCPHY_GENERATION_T8103 &&
+	       of_device_is_compatible(atcphy->np, "apple,t6000-atcphy");
 }
 
 /*
@@ -3669,7 +3672,7 @@ static void atc_tunnel_pclk_t8103(struct apple_atcphy *atcphy, u32 selector)
 {
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N);
 	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N_OV);
-	if (apple_atc_tunnel_is_t600x()) {
+	if (apple_atc_tunnel_is_t600x(atcphy)) {
 		core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_ENABLE);
 		core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK2_ENABLE);
 		core_mask32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_SELECT,
@@ -4110,14 +4113,14 @@ static int atc_tunnel_set_t602x(struct apple_atcphy *atcphy, unsigned int dpin,
 }
 
 /*
- * T6030 (M3 Pro) uses T8122-generation PHYs for both DP IN clock outputs.
- * The T8132 (M4) PHY has the same tunnel clock: AUSPLL descriptor, APB
- * handshake, lock bit and TX_DP_CTRL0 selects are at the same offsets.
+ * T8122-generation PHYs (T8122, T6030) feed both DP IN clock outputs from
+ * their AUSPLL. The T8132 (M4) PHY has the same tunnel clock: AUSPLL
+ * descriptor, APB handshake, lock bit and TX_DP_CTRL0 selects are at the
+ * same offsets.
  */
 static bool apple_atc_tunnel_t8122_clock(struct apple_atcphy *atcphy)
 {
-	return (of_machine_is_compatible("apple,t6030") &&
-		atcphy->hw->gen == ATCPHY_GENERATION_T8122) ||
+	return atcphy->hw->gen == ATCPHY_GENERATION_T8122 ||
 	       atcphy->hw->gen == ATCPHY_GENERATION_T8132;
 }
 
@@ -4760,8 +4763,7 @@ static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
 	/* Keep failed transitions retryable even when the requested mode is unchanged. */
 	atcphy->mode_dirty = true;
 	/* the mode change below may power the PHY down: stop the tunnel clock first */
-	if (of_machine_is_compatible("apple,t6030") &&
-	    atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8122) {
 		ret = atc_t8122_tunnel_stop(atcphy);
 		if (ret)
 			return ret;
@@ -5280,6 +5282,16 @@ static int atcphy_usb3_route(struct apple_atcphy *atcphy, bool host)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * A USB2-only device role runs off the USB2 PHY (DEV_FORCE_20_CLK_FOR_30_CLK)
+	 * and never uses the SuperSpeed PIPE, even when USB4/TBT owns the high-speed
+	 * lanes. Keep the PIPE parked on the dummy backend.
+	 */
+	if (!host && atcphy->hw->no_ss_device) {
+		if (atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY)
+			return atcphy_park_pipehandler(atcphy, false);
+		return 0;
+	}
 	if (atcphy->pipe_state == atcphy_pipe_state_for(atcphy, atcphy->mode) &&
 	    !atcphy->pipe_pending)
 		return 0;
@@ -5617,8 +5629,15 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 	if (atcphy->hw->has_t8140_dp)
 		return j700_dp_configure(atcphy, opts);
 
-	if (atcphy->hw->dp_t8122)
-		return atcphy_dpphy_configure_t8122(atcphy, opts);
+	if (atcphy->hw->dp_t8122) {
+		int ret = atcphy_rpm_get(atcphy);
+
+		if (ret < 0)
+			return ret;
+		ret = atcphy_dpphy_configure_t8122(atcphy, opts);
+		atcphy_rpm_put(atcphy);
+		return ret;
+	}
 
 	/*
 	 * These PHYs have no drive level control: the lanes keep the levels
@@ -5687,13 +5706,15 @@ static const struct phy_ops apple_atc_dp_phy_ops = {
  * Thunderbolt DP IN adapter @dpin (rate is the DP link rate code, 0 = stop).
  */
 /*
- * t600x (M1 Pro/Max) and t8112 (M2, whose ATC PHY is t8103-compatible) run
- * the t8103 tunnel clock sequence unchanged.
+ * t8103-generation PHYs run the t8103 tunnel clock sequence: t8103, t8112
+ * (whose ATC PHY is t8103-compatible) and t600x (M1 Pro/Max). The t602x
+ * (M2 Pro/Max) PHY, also t8103-compatible, says so with its own compatible
+ * and runs the t602x sequence.
  */
-static bool apple_atc_tunnel_is_t8103_style(void)
+static bool apple_atc_tunnel_is_t8103_style(const struct apple_atcphy *atcphy)
 {
-	return of_machine_is_compatible("apple,t8103") ||
-	       of_machine_is_compatible("apple,t8112") || apple_atc_tunnel_is_t600x();
+	return atcphy->hw->gen == ATCPHY_GENERATION_T8103 &&
+	       !of_device_is_compatible(atcphy->np, "apple,t6020-atcphy");
 }
 
 int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
@@ -5810,7 +5831,7 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 	 */
 	if (apple_atc_tunnel_t8122_clock(atcphy))
 		return apple_atc_dp_tunnel_rate_source(phy, 0, dpin, rate);
-	if (!apple_atc_tunnel_is_t8103_style()) {
+	if (!apple_atc_tunnel_is_t8103_style(atcphy)) {
 		bool valid_core = apple_atc_t602x_core_valid(atcphy->np, atcphy->res.core->start,
 							     resource_size(atcphy->res.core));
 
@@ -5830,7 +5851,7 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 		return -EBUSY;
 	}
 	if (!rate) {
-		if (apple_atc_tunnel_is_t8103_style()) {
+		if (apple_atc_tunnel_is_t8103_style(atcphy)) {
 			/*
 			 * One pixel clock feeds both DP IN adapters: a stream
 			 * that ends must not stop the other one's clock.
@@ -5845,7 +5866,7 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 	}
 	if (atcphy->mode != APPLE_ATCPHY_MODE_USB4 && atcphy->mode != APPLE_ATCPHY_MODE_TBT)
 		return -EBUSY;
-	if (apple_atc_tunnel_is_t8103_style()) {
+	if (apple_atc_tunnel_is_t8103_style(atcphy)) {
 		ret = atc_tunnel_start_t8103(atcphy, rate);
 		if (!ret)
 			atcphy->tunnel_users |= BIT(dpin);
@@ -5871,11 +5892,11 @@ int apple_atc_dp_tunnel_open(struct phy *phy)
 	 * the PHY: T6050's tunnel clocks belong to atc-t6050-dp.c, whose PHY
 	 * this driver does not know, and start from the link rate alone.
 	 */
-	if (!apple_atc_tunnel_is_t600x())
-		return -EOPNOTSUPP;
 	if (phy->ops != &apple_atc_dp_phy_ops)
-		return -EINVAL;
+		return -EOPNOTSUPP;
 	atcphy = phy_get_drvdata(phy);
+	if (!apple_atc_tunnel_is_t600x(atcphy))
+		return -EOPNOTSUPP;
 	guard(mutex)(&atcphy->lock);
 	if (atcphy->mode != APPLE_ATCPHY_MODE_USB4 && atcphy->mode != APPLE_ATCPHY_MODE_TBT)
 		return -EBUSY;
@@ -8166,6 +8187,58 @@ static void atcphy_put_device(void *dev)
 	put_device(dev);
 }
 
+static bool atcphy_pd_label_has_role(const char *label, const char *role)
+{
+	size_t rlen = strlen(role);
+	const char *p = label;
+
+	while ((p = strstr(p, role))) {
+		p += rlen;
+		if (!*p || strstarts(p, "_die"))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Find the parent power domain of @pd matching @role ("_common" or "_usb_aon").
+ * A power domain may list fabric parents alongside its ATC parent (for example
+ * atc0_common listing both afisocni2 and atc0_usb_aon), so index 0 is not
+ * guaranteed to be the ATC parent. A single unlabeled parent is accepted for
+ * older device trees; a labeled non-matching parent is never taken.
+ */
+static struct device_node *atcphy_find_parent_pd(const struct device_node *pd,
+						 const char *role)
+{
+	struct of_phandle_iterator it;
+	struct device_node *unlabeled = NULL;
+	unsigned int count = 0;
+	int err;
+
+	if (!pd)
+		return NULL;
+
+	of_for_each_phandle(&it, err, pd, "power-domains", "#power-domain-cells", -1) {
+		const char *label;
+
+		count++;
+		if (!of_property_read_string(it.node, "label", &label)) {
+			if (atcphy_pd_label_has_role(label, role)) {
+				of_node_put(unlabeled);
+				return it.node;
+			}
+			continue;
+		}
+		if (count == 1)
+			unlabeled = of_node_get(it.node);
+	}
+	if (err != -ENOENT || count != 1) {
+		of_node_put(unlabeled);
+		return NULL;
+	}
+	return unlabeled;
+}
+
 /*
  * The pieces of a sleep that keeps the controller's power, from the device tree: the
  * bridge bits (apple,axi2af-gate), the PHY's power domain and its parent, and the
@@ -8206,13 +8279,13 @@ static int atcphy_probe_sleep_power(struct apple_atcphy *atcphy)
 	ret = devm_add_action_or_reset(dev, atcphy_put_node, atcphy->pd_usb);
 	if (ret)
 		return ret;
-	atcphy->pd_common = of_parse_phandle(atcphy->pd_usb, "power-domains", 0);
+	atcphy->pd_common = atcphy_find_parent_pd(atcphy->pd_usb, "_common");
 	ret = devm_add_action_or_reset(dev, atcphy_put_node, atcphy->pd_common);
 	if (ret)
 		return ret;
 	if (!atcphy->pd_common)
 		return 0;
-	atcphy->pd_aon = of_parse_phandle(atcphy->pd_common, "power-domains", 0);
+	atcphy->pd_aon = atcphy_find_parent_pd(atcphy->pd_common, "_usb_aon");
 	ret = devm_add_action_or_reset(dev, atcphy_put_node, atcphy->pd_aon);
 	if (ret)
 		return ret;
@@ -8469,20 +8542,31 @@ static void atcphy_pd_hold_remove(void *data)
 	dev_pm_domain_detach(data, false);
 }
 
+static bool atcphy_needs_pd_hold(const struct apple_atcphy *atcphy)
+{
+	if (atcphy->t8132_ss && atcphy->cio_tunables)
+		return true;
+	return atcphy->hw->has_usb4 && atcphy->hw->restore_after_pd_off &&
+	       !atcphy->dp_only && !atcphy->fixed_usb3;
+}
+
 /*
  * The PHY's own domain, ATCn_USB, is held by nothing else across system sleep
- * while it runs a USB4 link: the ACIO holds the CIO and PCIe states and, through
- * them, ATCn_COMMON, and DWC3, held in reset, lets its domain go. So attach a
- * second consumer to it, as the ACIO does for its own states: a syscore device
- * the system sleep leaves alone, whose share of the domain the PHY gives up in
- * its noirq suspend unless it keeps the domain on, see atcphy_sleep_suspend_noirq().
- * Runtime suspended, it leaves runtime PM of the domain to the PHY.
+ * or hibernation freeze/thaw while it runs a USB4 link: the ACIO holds the CIO
+ * and PCIe states and, through them, ATCn_COMMON, and DWC3, held in reset, lets
+ * its domain go. Without a hold, genpd switches ATCn_USB off in the noirq phase
+ * and atcphy_resume() runs atcphy_restore_after_pd_off() under the live router,
+ * hanging subsequent MMIO to the ACIO DART. Attach a second consumer to it, as
+ * the ACIO does for its own states: a syscore device the system sleep leaves
+ * alone, whose share of the domain the PHY gives up in its noirq suspend unless
+ * it keeps the domain on, see atcphy_sleep_suspend_noirq(). Runtime suspended,
+ * it leaves runtime PM of the domain to the PHY.
  */
 static int atcphy_probe_pd_hold(struct apple_atcphy *atcphy)
 {
 	struct device *hold;
 
-	if (!atcphy->t8132_ss || !atcphy->cio_tunables)
+	if (!atcphy_needs_pd_hold(atcphy))
 		return 0;
 	hold = genpd_dev_pm_attach_by_id(atcphy->dev, 0);
 	if (IS_ERR(hold) && PTR_ERR(hold) == -EPROBE_DEFER)
@@ -9574,8 +9658,13 @@ static int atcphy_suspend(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 
-	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 || !atcphy->t8132_ss)
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T8132 || !atcphy->t8132_ss) {
+		guard(mutex)(&atcphy->lock);
+		atcphy->pd_hold_sleep = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+					!atcphy->cio_sleep.prepared &&
+					atcphy_cio_can_hold(atcphy);
 		return 0;
+	}
 
 	guard(mutex)(&atcphy->lock);
 	atcphy->pd_hold_sleep = false;
@@ -9739,6 +9828,7 @@ static const struct atcphy_hw atcphy_hw_t8103 = {
 
 static const struct atcphy_hw atcphy_hw_t8122 = {
 	.gen = ATCPHY_GENERATION_T8122,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8122,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8122,
 	.configure_post_tunable = atcphy_configure_post_tunable_t8122,
@@ -9749,6 +9839,7 @@ static const struct atcphy_hw atcphy_hw_t8122 = {
 	.park_pipe_unlocked = true,
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
 };
 
 static const struct atcphy_hw atcphy_hw_t6030 = {
