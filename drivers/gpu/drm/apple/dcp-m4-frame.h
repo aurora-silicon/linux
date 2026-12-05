@@ -231,7 +231,8 @@ static inline int dcp_m4_swap_encode_on(void *output, size_t length, u32 swap_id
 	u8 *data = output;
 	u32 mask = 0;
 
-	if (length != DCP_M4_SWAP_SIZE || !swap_id || (brightness_change && nits > 500) ||
+	if (length != DCP_M4_SWAP_SIZE || !swap_id ||
+	    (brightness_change && nits > dcp_m4_pf->brightness_max) ||
 	    (!primary && !upper) || (keep & ~0xeU))
 		return -EINVAL;
 	if (primary && frame && check(frame))
