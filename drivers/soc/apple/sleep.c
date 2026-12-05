@@ -707,6 +707,11 @@ struct apple_sleep_soc {
 	 * it. A dry run leaves it running and doesn't count it among the refusals.
 	 */
 	bool display_no_restart;
+	/*
+	 * Legacy (< 14) internal display firmware has no deep-sleep wake restart path on this SoC:
+	 * keep s2idle as the default when DCP reports apple,firmware-compat major < 14.
+	 */
+	bool display_legacy_no_wake;
 	bool strict_gate_inventory;
 	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
 	bool gate_fail_closed;
@@ -1010,6 +1015,7 @@ struct apple_sleep {
 		bool bound;
 		bool quiesced;
 	} display[SLEEP_DISPLAYS_MAX];
+	struct device_node *gpu_np;
 
 	/* Filled in for the report after a return. */
 	u32 wake_status[WAKE_WORDS];
@@ -8768,6 +8774,7 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	struct device_node *disp = s->soc->ndisp ? s->display[0].np : NULL;
 	struct device_node *host, *port, *radio = NULL;
 	unsigned int missing = 0;
+	u32 fw[3];
 
 	/*
 	 * An internal display coprocessor that is available needs its driver bound and its
@@ -8779,6 +8786,31 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	    !of_property_present(disp, "apple,display-power")) {
 		dev_warn(s->dev, "deep sleep: %pOF has no apple,display-power, its firmware keeps running\n",
 			 disp);
+		missing++;
+	}
+
+	/*
+	 * On SoCs whose legacy 12.x/13.x display firmware has no deep-sleep wake restart path,
+	 * the commit stops the coprocessor cold and the panel stays off until reboot.
+	 */
+	if (disp && of_device_is_available(disp) && s->soc->display_legacy_no_wake &&
+	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
+	    fw[0] < 14) {
+		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",
+			 disp, fw[0], fw[1], fw[2]);
+		missing++;
+	}
+
+	/*
+	 * On SoCs whose GPU driver supports deep sleep only on the 27.2 firmware handoff,
+	 * older firmware-compat routes to the legacy backend which refuses every deep sleep
+	 * with -EBUSY in prepare.
+	 */
+	if (s->gpu_np && of_device_is_available(s->gpu_np) &&
+	    !of_property_read_u32_array(s->gpu_np, "apple,firmware-compat", fw, 3) &&
+	    fw[0] < 27) {
+		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep GPU backend\n",
+			 s->gpu_np, fw[0], fw[1], fw[2]);
 		missing++;
 	}
 
