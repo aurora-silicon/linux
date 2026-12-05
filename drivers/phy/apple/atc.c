@@ -4195,13 +4195,16 @@ static void atcphy_dp_aux_on_t8122(struct apple_atcphy *atcphy)
 
 	lockdep_assert_held(&atcphy->lock);
 	atc_t8122_dp_aux_on(core);
-	atcphy->dp_t8122.aux = true;
-	if (atc_t8122_dp_aux_is_on(core))
+	if (atc_t8122_dp_aux_is_on(core)) {
+		atcphy->dp_t8122.aux = true;
 		dev_dbg(atcphy->dev, "DP AUX on (mode %d, swapped %d)\n", atcphy->mode,
 			atcphy->swap_lanes);
-	else
+	} else {
+		atcphy->dp_t8122.aux = false;
 		dev_warn(atcphy->dev, "DP AUX did not power up (ctrl=%08x pwr=%08x)\n",
 			 readl(core + ATC_T8122_AUX_CTRL), readl(core + ATC_T8122_AUX_PWR));
+		atc_t8122_dp_aux_off(core);
+	}
 }
 
 static int atcphy_dp_link_stop_t8122(struct apple_atcphy *atcphy)
@@ -4956,6 +4959,7 @@ static void atcphy_rpm_release(void *data)
 /* What a power-down of the common block takes: the DisplayPort side and a tunnel clock. */
 static void atcphy_forget_common_state(struct apple_atcphy *atcphy)
 {
+	atcphy->t8132_common_owned = false;
 	atcphy->dp_t8122.aux = false;
 	atcphy->dp_t8122.pll = false;
 	atcphy->dp_t8122.pairs = 0;
@@ -5118,9 +5122,29 @@ static int atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	ret = atcphy_restore_after_pd_off(atcphy);
-	if (ret)
-		return ret;
+	if (mode == PHY_MODE_USB_DEVICE && atcphy->hw->no_ss_device &&
+	    !atcphy->usb_off_pending && !atcphy->t8132_failed &&
+	    (!atcphy->t8132_common_owned || !READ_ONCE(atcphy->pd_state_forgotten)) &&
+	    atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off) &&
+	    atcphy_usb2_device_mode(atcphy->mode) != atcphy->mode) {
+		enum atcphy_mode prev_mode = atcphy->mode;
+
+		/*
+		 * Device startup on a port without SuperSpeed device mode does not
+		 * need to replay an obsolete SuperSpeed mode before dwc3 leaves reset.
+		 */
+		atcphy->mode = atcphy_usb2_device_mode(prev_mode);
+		ret = atcphy_restore_after_pd_off(atcphy);
+		if (ret) {
+			atcphy->mode = prev_mode;
+			return ret;
+		}
+		atcphy->usb2_device = true;
+	} else {
+		ret = atcphy_restore_after_pd_off(atcphy);
+		if (ret)
+			return ret;
+	}
 
 	if (mode != PHY_MODE_USB_HOST && mode != PHY_MODE_USB_DEVICE)
 		return -EINVAL;
@@ -5256,7 +5280,8 @@ static int atcphy_usb3_power_off(struct phy *phy)
 	keep_mode = (atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty) ||
 		    (atcphy_modes[atcphy->mode].enable_dp_aux &&
 		     atcphy->hw->gen != ATCPHY_GENERATION_T8132);
-	if (!keep_mode && !atcphy->t8132_common_owned &&
+	if (!keep_mode && !atcphy->t8132_failed &&
+	    (!atcphy->t8132_common_owned || !READ_ONCE(atcphy->pd_state_forgotten)) &&
 	    atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off)) {
 		enum atcphy_mode prev_mode = atcphy->mode;
 
@@ -5383,24 +5408,22 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
 	const bool usb2_device = atcphy->hw->no_ss_device && mode == PHY_MODE_USB_DEVICE;
-	enum atcphy_mode usb2_fallback = APPLE_ATCPHY_MODE_OFF;
-	bool skipped_ss_replay = false;
 	int ret;
 
 	guard(mutex)(&atcphy->lock);
-	if (usb2_device && !atcphy->usb_off_pending && !atcphy->t8132_common_owned &&
+	if (usb2_device && !atcphy->usb_off_pending && !atcphy->t8132_failed &&
+	    (!atcphy->t8132_common_owned || !READ_ONCE(atcphy->pd_state_forgotten)) &&
 	    atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off) &&
 	    atcphy_usb2_device_mode(atcphy->mode) != atcphy->mode) {
 		enum atcphy_mode prev_mode = atcphy->mode;
 
-		usb2_fallback = atcphy_usb2_device_mode(prev_mode);
-		atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+		atcphy->mode = atcphy_usb2_device_mode(prev_mode);
 		ret = atcphy_restore_after_pd_off(atcphy);
 		if (ret) {
 			atcphy->mode = prev_mode;
 			return ret;
 		}
-		skipped_ss_replay = true;
+		atcphy->usb2_device = true;
 	} else {
 		ret = atcphy_restore_after_pd_off(atcphy);
 		if (ret)
@@ -5436,8 +5459,7 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 		break;
 	case PHY_MODE_USB_DEVICE:
 		if (usb2_device) {
-			enum atcphy_mode usb2 = skipped_ss_replay ? usb2_fallback :
-				atcphy_usb2_device_mode(atcphy->mode);
+			enum atcphy_mode usb2 = atcphy_usb2_device_mode(atcphy->mode);
 
 			/*
 			 * No SuperSpeed device mode: serve the device role on
@@ -5858,10 +5880,18 @@ int apple_atc_dp_tunnel_rate_source(struct phy *phy, unsigned int source,
 		atcphy->tunnel_dpin_rate[dpin] = 0;
 		return 0;
 	}
+	if (!rate && atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off)) {
+		if ((atcphy->tunnel_users & BIT(dpin)) &&
+		    atcphy->tunnel_source[dpin] != source)
+			return -ESTALE;
+		atcphy->tunnel_users &= ~BIT(dpin);
+		atcphy->tunnel_dpin_rate[dpin] = 0;
+		return 0;
+	}
 	ret = atcphy_restore_after_pd_off(atcphy);
 	if (ret)
 		return ret;
-	if (atcphy->mode_dirty || atcphy->pipe_pending)
+	if (rate && (atcphy->mode_dirty || atcphy->pipe_pending))
 		return -EBUSY;
 	/* A stale source must not retune or stop another source's clock. */
 	if ((atcphy->tunnel_users & BIT(dpin)) &&
@@ -5963,10 +5993,15 @@ int apple_atc_dp_tunnel_rate(struct phy *phy, unsigned int dpin, u8 rate)
 		}
 		return -EBUSY;
 	}
+	if (!rate && atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off)) {
+		atcphy->tunnel_users &= ~BIT(dpin);
+		atcphy->tunnel_dpin_rate[dpin] = 0;
+		return 0;
+	}
 	ret = atcphy_restore_after_pd_off(atcphy);
 	if (ret)
 		return ret;
-	if (atcphy->mode_dirty || atcphy->pipe_pending)
+	if (rate && (atcphy->mode_dirty || atcphy->pipe_pending))
 		return -EBUSY;
 	if (!rate) {
 		if (apple_atc_tunnel_is_t8103_style()) {
@@ -6016,6 +6051,8 @@ int apple_atc_dp_tunnel_open(struct phy *phy)
 		return -EINVAL;
 	atcphy = phy_get_drvdata(phy);
 	guard(mutex)(&atcphy->lock);
+	if (atcphy->mode != APPLE_ATCPHY_MODE_USB4 && atcphy->mode != APPLE_ATCPHY_MODE_TBT)
+		return -EBUSY;
 	{
 		int ret = atcphy_restore_after_pd_off(atcphy);
 
@@ -7271,7 +7308,8 @@ static int atcphy_mux_update_to(struct apple_atcphy *atcphy, enum atcphy_mode ta
 
 		if (atcphy->cio_sleep.prepared)
 			return atcphy_mux_is_noop(atcphy, target_mode) ? 0 : -EBUSY;
-		if (eff_mode != atcphy->mode && !atcphy->t8132_common_owned &&
+		if (eff_mode != atcphy->mode && !atcphy->t8132_failed &&
+		    (!atcphy->t8132_common_owned || !READ_ONCE(atcphy->pd_state_forgotten)) &&
 		    atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off) &&
 		    !atcphy_mux_check(atcphy, eff_mode)) {
 			enum atcphy_mode prev_mode = atcphy->mode;

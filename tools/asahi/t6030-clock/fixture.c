@@ -30,6 +30,7 @@ typedef uint64_t u64;
 /* REGISTER_DEFINES */
 struct atcphy_hw {
 	enum atcphy_generation gen;
+	bool restore_after_pd_off;
 };
 struct apple_atcphy {
 	const struct atcphy_hw *hw;
@@ -38,7 +39,7 @@ struct apple_atcphy {
 	struct {
 		u8 *core;
 	} regs;
-	bool idle_rpm, mode_dirty, pipe_pending;
+	bool idle_rpm, mode_dirty, pipe_pending, pd_was_off;
 	bool tunnel_clock_on;
 	u8 tunnel_rate, tunnel_users, tunnel_dpin_rate[2];
 	unsigned tunnel_source[2];

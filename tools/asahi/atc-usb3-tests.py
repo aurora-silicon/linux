@@ -105,7 +105,7 @@ struct apple_atcphy {
     /* T8132 ownership is tested without entering its lane-setup backend. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
     /* Device role on a PHY without SuperSpeed device mode (hw->no_ss_device). */
-    bool usb2_device, pd_was_off;
+    bool usb2_device, pd_was_off, pd_state_forgotten;
     struct { void *usb3_dp; } tunables;
 };
 struct phy { struct apple_atcphy *data; };
