@@ -642,7 +642,6 @@ int tipd_usbw_locked(struct tps6598x *tps, u8 mode);
 #define TIPD_USBW_HIGH_SPEED	0x09
 #define TIPD_USBW_HAND_BACK	0x80
 #define TIPD_USBW_OFF		0x00
-void tipd_shutdown(struct tps6598x *tps);
 /*
  * The longest limit this driver gives a command (LDCM; SSPS S0 outside the sleep's rules). A
  * command still running after that does not end on its own.
@@ -709,6 +708,7 @@ int cd321x_reboot_close(struct cd321x *cd321x);
 int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
 			 void *data);
 int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused);
+void tipd_shutdown_usb4(struct tps6598x *tps);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);

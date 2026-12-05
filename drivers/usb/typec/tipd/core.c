@@ -4766,7 +4766,8 @@ err_reset_controller:
 }
 EXPORT_SYMBOL_GPL(tipd_init);
 
-void tipd_shutdown(struct tps6598x *tps)
+/* Stop a USB4 session first when its switch asks for a PD-ordered stop. */
+VISIBLE_IF_KUNIT void tipd_shutdown_usb4(struct tps6598x *tps)
 {
 	struct cd321x *cd;
 	bool ordered;
@@ -4785,7 +4786,7 @@ void tipd_shutdown(struct tps6598x *tps)
 	if (ret)
 		dev_err(tps->dev, "USB4 shutdown incomplete: %d\n", ret);
 }
-EXPORT_SYMBOL_GPL(tipd_shutdown);
+EXPORT_SYMBOL_IF_KUNIT(tipd_shutdown_usb4);
 
 void tipd_remove(struct tps6598x *tps)
 {
@@ -4927,6 +4928,8 @@ void tipd_shutdown(struct tps6598x *tps)
 	u32 busy;
 	int ret;
 
+	/* While the interrupt and the workers still run: the stop sends commands. */
+	tipd_shutdown_usb4(tps);
 	if (tps->irq)
 		disable_irq(tps->irq);
 	else
