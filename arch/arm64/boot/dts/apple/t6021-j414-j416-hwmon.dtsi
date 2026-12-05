@@ -387,55 +387,6 @@
 	};
 };
 
-/* The zones below throttle the clusters through cpufreq. */
-&cpu_e00 {
-	#cooling-cells = <2>;
-};
-
-&cpu_e01 {
-	#cooling-cells = <2>;
-};
-
-&cpu_e02 {
-	#cooling-cells = <2>;
-};
-
-&cpu_e03 {
-	#cooling-cells = <2>;
-};
-
-&cpu_p00 {
-	#cooling-cells = <2>;
-};
-
-&cpu_p01 {
-	#cooling-cells = <2>;
-};
-
-&cpu_p02 {
-	#cooling-cells = <2>;
-};
-
-&cpu_p03 {
-	#cooling-cells = <2>;
-};
-
-&cpu_p10 {
-	#cooling-cells = <2>;
-};
-
-&cpu_p11 {
-	#cooling-cells = <2>;
-};
-
-&cpu_p12 {
-	#cooling-cells = <2>;
-};
-
-&cpu_p13 {
-	#cooling-cells = <2>;
-};
-
 / {
 	/*
 	 * One zone per sensor site on its hotspot key, throttling only the
