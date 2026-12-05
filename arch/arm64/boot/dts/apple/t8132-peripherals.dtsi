@@ -182,6 +182,11 @@
 		reg = <0x5 0x01810000 0x0 0x4000>;
 	};
 
+	/*
+	 * Keep disabled while dart_apcie0 places its DMA window above 1 TiB:
+	 * the four-word request packet carries 36-bit addresses even though
+	 * ADT piodma-num-address-bits is 42 (#3345).
+	 */
 	apcie0_piodma: dma-controller@490030000 {
 		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x4 0x90030000 0x0 0x4000>,
@@ -189,8 +194,10 @@
 		      <0x4 0x90038000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1233 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 		iommus = <&dart_apcie0 17>;
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
+		status = "disabled";
 	};
 
 	atc0_dpin0: displayport@401e50000 {
@@ -397,7 +404,8 @@
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
 				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&dart_ave0 0>, <&dart_ave1 0>;
+		iommus = <&dart_ave0 0>, <&dart_ave0 15>,
+			 <&dart_ave1 0>, <&dart_ave1 15>;
 		clocks = <&peripheral_clocks 430>;
 		status = "disabled";
 	};

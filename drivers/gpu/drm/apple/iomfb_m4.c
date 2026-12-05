@@ -50,6 +50,7 @@
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmc.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
+#include <linux/soc/apple/t8132.h>
 
 #include "afk.h"
 #include "dcp.h"
@@ -2890,16 +2891,15 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	struct resource *res;
 	const struct dcp_m4_abi *abi;
 	const struct dcp_m4_panel *panel = NULL;
-	u32 ready = 0;
 	unsigned int i;
 	int ret;
 	/* An external DCP the boot loader handed over: same firmware, no panel. */
 	bool external = of_device_is_compatible(dev->of_node, "apple,t8132-dcpext");
 
-	if (external &&
-	    (of_property_read_u32(dev->of_node, "apple,t8132-dcpext-firmware-ready", &ready) ||
-	     ready != 1))
+	if (external && !apple_t8132_dcpext_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "external DCP not handed over\n");
+	if (!external && !apple_t8132_dcp_m4_ready(dev->of_node))
+		return dev_err_probe(dev, -ENODEV, "internal DCP not handed over\n");
 	abi = iomfb_m4_firmware_abi(dev->of_node);
 	if (!abi || (!external && !of_device_is_compatible(dev->of_node, "apple,t8132-dcp")))
 		return dev_err_probe(dev, -ENODEV, "unqualified firmware 26.6.2 handoff\n");

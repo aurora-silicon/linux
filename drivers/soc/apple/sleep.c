@@ -1163,6 +1163,15 @@ struct apple_sleep {
 	u32 s2idle_aon_auto_saved[SLEEP_S2IDLE_AON_MAX];
 	u32 s2idle_apcie_gp_saved;
 	bool s2idle_apcie_gp_set;
+	struct device *s2idle_ans_dev;
+	bool s2idle_ans_armed;
+	bool s2idle_pcie_ready;
+	bool s2idle_ans_lowered;
+	u32 s2idle_apcie_ps_saved[6];
+	u32 s2idle_ans_ps_after;
+	int s2idle_ans_stop_ret;
+	int s2idle_ans_off_ret;
+	int s2idle_ans_on_ret;
 	u32 s2idle_cpm_saved[2];
 	unsigned int s2idle_cpm_set;
 	/* The sleep bus's queue, by its SPMI generation */
@@ -8065,18 +8074,165 @@ static const struct platform_suspend_ops apple_sleep_early_ops = {
 	.deep_vetoed = apple_sleep_deep_vetoed,
 };
 
+bool apple_sleep_s2idle_can_power_off_ans(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+	const struct apple_sleep_domains *d;
+
+	if (!s || !s->apcie_phy_tunable || s->soc->apcie_gen4 ||
+	    sleep_apcie_ports_orphaned(s))
+		return false;
+	d = &s->soc->ps;
+	return d->ans && d->apcie_gp && d->apcie_sys_gp &&
+	       d->apcie_st && d->apcie_sys_st && d->apcie_phy_sw;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_can_power_off_ans);
+
+void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	if (!s)
+		return;
+	if (armed) {
+		s->s2idle_ans_dev = dev;
+		WRITE_ONCE(s->s2idle_pcie_ready, false);
+		WRITE_ONCE(s->s2idle_ans_lowered, false);
+		WRITE_ONCE(s->s2idle_ans_on_ret, 0);
+		WRITE_ONCE(s->s2idle_ans_armed, true);
+	} else {
+		WRITE_ONCE(s->s2idle_ans_armed, false);
+		if (s->s2idle_ans_dev == dev)
+			s->s2idle_ans_dev = NULL;
+	}
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_arm_ans);
+
+bool apple_sleep_s2idle_ans_armed(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && READ_ONCE(s->s2idle_ans_armed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_ans_armed);
+
+void apple_sleep_s2idle_pcie_ready(bool ready)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	if (s)
+		WRITE_ONCE(s->s2idle_pcie_ready, ready);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_pcie_ready);
+
+bool apple_sleep_s2idle_apcie_lowered(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && READ_ONCE(s->s2idle_ans_lowered);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_apcie_lowered);
+
+bool apple_sleep_s2idle_ans_failed(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && READ_ONCE(s->s2idle_ans_lowered) && READ_ONCE(s->s2idle_ans_on_ret);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_ans_failed);
+
+static void apple_sleep_s2idle_lower_ans(struct apple_sleep *s)
+{
+	const struct apple_sleep_domains *d = &s->soc->ps;
+	struct apple_sleep_coproc *c = NULL;
+	unsigned long flags;
+	int i;
+
+	if (!s->apcie_phy_tunable || s->soc->apcie_gen4 || pm_wakeup_pending())
+		return;
+	for (i = 0; i < SLEEP_COPROCS; i++) {
+		if (apple_sleep_coprocs[i].dev == s->s2idle_ans_dev &&
+		    apple_sleep_coprocs[i].pcie_ans) {
+			c = &apple_sleep_coprocs[i];
+			break;
+		}
+	}
+	if (!c || c->stopped)
+		return;
+
+	local_irq_save(flags);
+	if (c->last_check && c->last_check(c->data)) {
+		local_irq_restore(flags);
+		return;
+	}
+	s->s2idle_apcie_ps_saved[0] = readl(s->ps + d->ans);
+	s->s2idle_apcie_ps_saved[1] = readl(s->ps + d->apcie_gp);
+	s->s2idle_apcie_ps_saved[2] = readl(s->ps + d->apcie_sys_gp);
+	s->s2idle_apcie_ps_saved[3] = readl(s->ps + d->apcie_st);
+	s->s2idle_apcie_ps_saved[4] = readl(s->ps + d->apcie_sys_st);
+	s->s2idle_apcie_ps_saved[5] = readl(s->ps + d->apcie_phy_sw);
+
+	s->s2idle_ans_stop_ret = c->last_stop ? c->last_stop(c->data) : 0;
+	apple_sleep_coproc_run_off(c);
+	dsb(sy);
+
+	s->apcie_port_stopped = false;
+	apple_sleep_lower_apcie(s);
+	s->s2idle_ans_off_ret = sleep_ps_wait_off(s, d->ans);
+	s->s2idle_ans_ps_after = readl(s->ps + d->ans);
+	WRITE_ONCE(s->s2idle_ans_lowered, true);
+	local_irq_restore(flags);
+}
+
+static void apple_sleep_s2idle_raise_ans(struct apple_sleep *s)
+{
+	const struct apple_sleep_domains *d = &s->soc->ps;
+	const u32 ps_offs[6] = {
+		d->ans, d->apcie_gp, d->apcie_sys_gp,
+		d->apcie_st, d->apcie_sys_st, d->apcie_phy_sw,
+	};
+	unsigned long flags;
+	unsigned int p;
+	int i;
+
+	local_irq_save(flags);
+	WRITE_ONCE(s->s2idle_ans_on_ret, apple_sleep_raise_apcie(s));
+	if (!s->s2idle_ans_on_ret) {
+		for (i = 0; i < ARRAY_SIZE(ps_offs); i++) {
+			u32 saved = s->s2idle_apcie_ps_saved[i];
+
+			if (FIELD_GET(PS_TARGET, saved) == FIELD_MAX(PS_TARGET) &&
+			    !(saved & PS_AUTO_ENABLE))
+				sleep_ps_restore(s->ps + ps_offs[i], saved);
+		}
+	}
+	s->apcie_port_stopped = false;
+	for (p = 0; p < s->napcie_ports; p++)
+		WRITE_ONCE(s->apcie_ports[p].down, true);
+	for (i = 0; i < SLEEP_COPROCS; i++) {
+		if (apple_sleep_coprocs[i].dev == s->s2idle_ans_dev &&
+		    apple_sleep_coprocs[i].pcie_ans) {
+			apple_sleep_coprocs[i].stopped = false;
+			break;
+		}
+	}
+	local_irq_restore(flags);
+}
+
 static int apple_sleep_s2idle_prepare_late(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 	const struct apple_sleep_soc *soc;
+	bool ans_want;
 	int i;
 
 	if (!s)
 		return 0;
 
 	soc = s->soc;
+	ans_want = READ_ONCE(s->s2idle_ans_armed) && READ_ONCE(s->s2idle_pcie_ready);
 	if (!soc->s2idle_aon_auto.count && !soc->s2idle_ps_off.count &&
-	    !soc->s2idle_ps_extra.count && !soc->s2idle_aon_off.count)
+	    !soc->s2idle_ps_extra.count && !soc->s2idle_aon_off.count && !ans_want)
 		return 0;
 
 	s->s2idle_active = false;
@@ -8085,6 +8241,11 @@ static int apple_sleep_s2idle_prepare_late(void)
 	s->s2idle_aon_lowered = 0;
 	s->s2idle_aon_auto_set = 0;
 	s->s2idle_apcie_gp_set = false;
+	WRITE_ONCE(s->s2idle_ans_lowered, false);
+	s->s2idle_ans_stop_ret = 0;
+	s->s2idle_ans_off_ret = 0;
+	WRITE_ONCE(s->s2idle_ans_on_ret, 0);
+	s->s2idle_ans_ps_after = 0;
 	s->s2idle_cpm_set = 0;
 
 	for (i = 0; i < soc->s2idle_aon_auto.count && i < SLEEP_S2IDLE_AON_MAX; i++) {
@@ -8134,7 +8295,10 @@ static int apple_sleep_s2idle_prepare_late(void)
 		s->s2idle_aon_lowered |= BIT(i);
 	}
 
-	if (soc->ps.apcie_sys_gp) {
+	if (ans_want)
+		apple_sleep_s2idle_lower_ans(s);
+
+	if (!s->s2idle_ans_lowered && soc->ps.apcie_sys_gp) {
 		void __iomem *reg = s->ps + soc->ps.apcie_sys_gp;
 		u32 val = readl(reg);
 
@@ -8173,7 +8337,7 @@ static void apple_sleep_s2idle_restore_early(void)
 	const struct apple_sleep_soc *soc;
 	int i;
 
-	if (!s || !s->s2idle_active)
+	if (!s || (!s->s2idle_active && !s->s2idle_ans_lowered))
 		return;
 
 	soc = s->soc;
@@ -8189,6 +8353,9 @@ static void apple_sleep_s2idle_restore_early(void)
 		sleep_ps_restore(s->ps + soc->ps.apcie_sys_gp, s->s2idle_apcie_gp_saved);
 		s->s2idle_apcie_gp_set = false;
 	}
+
+	if (s->s2idle_ans_lowered)
+		apple_sleep_s2idle_raise_ans(s);
 
 	for (i = soc->s2idle_aon_off.count - 1; i >= 0; i--) {
 		if (i >= SLEEP_S2IDLE_AON_MAX || !(s->s2idle_aon_lowered & BIT(i)))
@@ -8220,12 +8387,35 @@ static void apple_sleep_s2idle_restore_early(void)
 				 s->s2idle_aon_auto_saved[i]);
 	}
 	s->s2idle_aon_auto_set = 0;
+	if (s->s2idle_ans_lowered) {
+		if (s->s2idle_ans_on_ret)
+			dev_crit(s->dev, "s2idle: APCIe/ANS raise failed: %d\n",
+				 s->s2idle_ans_on_ret);
+		else
+			dev_info(s->dev, "s2idle: ANS/APCIe power-cycled (stop=%d off=%d ans=%#x)\n",
+				 s->s2idle_ans_stop_ret, s->s2idle_ans_off_ret,
+				 s->s2idle_ans_ps_after);
+	}
 	s->s2idle_active = false;
+}
+
+static void apple_sleep_s2idle_end(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	if (!s)
+		return;
+	WRITE_ONCE(s->s2idle_ans_armed, false);
+	WRITE_ONCE(s->s2idle_pcie_ready, false);
+	WRITE_ONCE(s->s2idle_ans_lowered, false);
+	WRITE_ONCE(s->s2idle_ans_on_ret, 0);
+	s->s2idle_ans_dev = NULL;
 }
 
 static const struct platform_s2idle_ops apple_sleep_s2idle_ops = {
 	.prepare_late = apple_sleep_s2idle_prepare_late,
 	.restore_early = apple_sleep_s2idle_restore_early,
+	.end = apple_sleep_s2idle_end,
 };
 
 static int apple_sleep_read_wake_sources(struct apple_sleep *s)
@@ -9408,7 +9598,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	 */
 	suspend_set_ops(s->soc->early_context ? &apple_sleep_early_ops : &apple_sleep_ops);
 	if (s->soc->s2idle_aon_auto.count || s->soc->s2idle_ps_off.count ||
-	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count)
+	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count ||
+	    s->apcie_phy_tunable)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
 	/*
 	 * Off on a binned part: there a wake has been seen to leave the SD reader and the PMP

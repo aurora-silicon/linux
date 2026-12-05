@@ -679,9 +679,7 @@ static void set_slice(struct avd_ctx *ctx, struct avd_hevc_run *run,
 {
 	dma_addr_t slc_addr =
 		run->base.coded_in + offset + sl->data_byte_offset;
-	push(AVD_OP_CODED_DATA | flags | AVD_OP_CODED_DATA_ADDR(slc_addr >> 32),
-	     "cm3_cmd_set_coded_slice");
-	push((u32)(slc_addr & 0xffffffff), "slc_bd8_slice_addr");
+	push_coded_data(ctx, slc_addr, flags);
 	push(size, "slc_bdc_slice_size");
 }
 

@@ -592,11 +592,7 @@ static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 	const struct v4l2_ctrl_h264_sps *sps = run->sps;
 	const struct v4l2_ctrl_h264_slice_params *sl = run->slice_params;
 
-	push(AVD_OP_CODED_DATA |
-		     AVD_OP_CODED_DATA_BIT_OFF(bit_off) |
-		     AVD_OP_CODED_DATA_ADDR(data_dma >> 32),
-	     "slc_a7c_cmd_set_coded_slice");
-	push((u32)(data_dma & 0xffffffff), "slc_a84_slice_addr_low");
+	push_coded_data(ctx, data_dma, AVD_OP_CODED_DATA_BIT_OFF(bit_off));
 
 	/* should not include trailing 0? */
 	push(data_len, "slc_a88_slice_hdr_size");
