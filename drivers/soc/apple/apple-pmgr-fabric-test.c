@@ -19,7 +19,7 @@
 
 struct pf_test {
 	struct apple_pmgr_misc misc;	/* first: test->priv is both */
-	u32 *fabric, *dcs;
+	void __iomem *fabric, *dcs;
 	u32 *votes;
 	bool cpus_min;
 	bool published;
@@ -71,6 +71,7 @@ static int pf_test_init(struct kunit *test)
 	struct apple_pmgr_misc *misc;
 	struct regmap *map;
 	struct pf_test *f;
+	void *fabric, *dcs;
 	unsigned int i;
 
 	/*
@@ -89,15 +90,17 @@ static int pf_test_init(struct kunit *test)
 	WRITE_ONCE(idle_fabric_pstate, 0);
 	WRITE_ONCE(idle_fabric_pstate_explicit, false);
 	pf_gpu_reset();
-	f->fabric = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
-	f->dcs = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	fabric = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	dcs = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
 	f->votes = kunit_kzalloc(test, 8 * sizeof(u32), GFP_KERNEL);
-	if (!f->fabric || !f->dcs || !f->votes)
+	if (!fabric || !dcs || !f->votes)
 		return -ENOMEM;
+	f->fabric = (__force void __iomem *)fabric;
+	f->dcs = (__force void __iomem *)dcs;
 	misc->dev = kunit_device_register(test, "pmgr-fabric-test");
 	if (IS_ERR(misc->dev))
 		return PTR_ERR(misc->dev);
-	map = devm_regmap_init_mmio(misc->dev, (void __iomem *)f->votes,
+	map = devm_regmap_init_mmio(misc->dev, (__force void __iomem *)f->votes,
 				    &pf_vote_regmap_config);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
@@ -105,10 +108,10 @@ static int pf_test_init(struct kunit *test)
 	/* t602x layout: plain read-modify-write of both desired fields. */
 	writel(PF_DEFAULT, f->fabric);
 	writel(0xa5000099, f->dcs);
-	misc->devices[DEV_FABRIC].base = (void __iomem *)f->fabric;
+	misc->devices[DEV_FABRIC].base = f->fabric;
 	misc->devices[DEV_FABRIC].active_state = 7;
 	misc->devices[DEV_FABRIC].suspend_state = SYS_DEV_PSTATE_SUSPEND;
-	misc->devices[DEV_DCS].base = (void __iomem *)f->dcs;
+	misc->devices[DEV_DCS].base = f->dcs;
 	misc->devices[DEV_DCS].active_state = 9;
 	misc->devices[DEV_DCS].suspend_state = SYS_DEV_PSTATE_SUSPEND;
 	mutex_init(&misc->lock);
@@ -1531,7 +1534,8 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 {
 	struct pf_test *f = test->priv;
 	struct apple_pmgr_misc *misc = &f->misc;
-	u32 *disp = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	void *disp_buf = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	void __iomem *disp;
 	static const u32 v0[] = { 0 };
 	static const u32 v2[] = { 2 };
 	static const u32 v3[] = { 3 };
@@ -1539,7 +1543,8 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 	static const u32 v16[] = { 16 };
 	static const u32 vpair[] = { 2, 3 };
 
-	KUNIT_ASSERT_NOT_NULL(test, disp);
+	KUNIT_ASSERT_NOT_NULL(test, disp_buf);
+	disp = (__force void __iomem *)disp_buf;
 	pf_step_cnt = 0;
 	pf_step_inject_busy = false;
 	pf_step_inject_bad_desired = false;
@@ -1559,7 +1564,7 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pf_dt_disp_floor(test, misc, v2, 1), -EINVAL);
 
 	writel(0x00000333, disp);
-	misc->devices[DEV_DISP].base = (void __iomem *)disp;
+	misc->devices[DEV_DISP].base = disp;
 	misc->devices[DEV_DISP].active_state = 3;
 	misc->devices[DEV_DISP].suspend_state = 3;
 	misc->disp_now = 3;

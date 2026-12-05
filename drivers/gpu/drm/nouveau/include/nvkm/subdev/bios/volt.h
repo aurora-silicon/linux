@@ -47,6 +47,7 @@ struct nvbios_volt_psv {
 	u32 rel_min_uv;
 	u32 rel_max_uv;
 	u32 vmin_uv;
+	u8 rel_vfe_idx;
 };
 
 int nvbios_volt_psv_parse(struct nvkm_bios *bios, struct nvbios_volt_psv *info);

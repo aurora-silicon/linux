@@ -149,6 +149,13 @@ void apple_sleep_coproc_unregister(struct device *dev);
 bool apple_sleep_request_deep_once(void);
 
 /*
+ * Until @dev's driver unbinds: a deep sleep would be refused for @dev, as @vetoes says when
+ * asked before each one starts (always when NULL). Such a sleep goes to s2idle instead.
+ * @vetoes runs under a lock that the unbind also takes: it must not take device_lock(@dev).
+ */
+int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
+
+/*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run
  * with interrupts off before any coprocessor's @last_stop. A negative return refuses, and the
  * coprocessor must still be able to carry on.
@@ -167,6 +174,8 @@ void apple_sleep_enclave_unregister(struct device *dev);
 
 /* Its driver has quiesced it for that last step, or has taken it back. */
 void apple_sleep_coproc_set_ready(struct device *dev, bool ready);
+/* Already stopped and powered down (e.g. runtime-suspended): skip commit MMIO. */
+void apple_sleep_coproc_set_quiesced(struct device *dev);
 void apple_sleep_coproc_set_early(struct device *dev);
 
 /* Whether the last step stopped it: after a refused sleep, false means it still runs. */
@@ -357,15 +366,29 @@ int apple_sleep_engine_reset(struct device *dev);
 
 /*
  * Watchdog handoff over a firmware-driven suspend. Between .begin and .end the
- * sleep driver owns WD2 as its suspend/resume safety net; at .end it clears WD2
- * and invokes @restore so a watchdog driver sharing that WD2 block can re-arm
- * its active timer. Registration matches @wdt against any available sleep node's
- * "wdt" region; watchdogs without a matching sleep node return 0 without registering.
+ * sleep driver owns its suspend/resume safety net, WD2, or WD1 on a SoC whose
+ * sleep uses WD1; while apple_sleep_wdt_active() the watchdog driver leaves that
+ * timer alone. At .end the sleep driver puts WD1 back as it was at .begin, or
+ * clears WD2 and invokes @restore so the watchdog driver can re-arm its active
+ * timer. Registration matches @wdt against any available sleep node's "wdt"
+ * region whose safety net is the timer the watchdog drives: WD2 if its node has
+ * a "reconfig" region, WD1 otherwise. Others return 0 without registering.
  */
 int apple_sleep_wdt_register(struct device *dev, const struct resource *wdt,
 			     void (*restore)(void *data), void *data);
 void apple_sleep_wdt_unregister(struct device *dev);
 bool apple_sleep_wdt_active(struct device *dev);
+
+/*
+ * T8132 s2idle ANS + APCIe power-off coordination between nvme-apple,
+ * pcie-apple, apple-dart, and apple-sleep.
+ */
+bool apple_sleep_s2idle_can_power_off_ans(void);
+void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed);
+bool apple_sleep_s2idle_ans_armed(void);
+void apple_sleep_s2idle_pcie_ready(bool ready);
+bool apple_sleep_s2idle_apcie_lowered(void);
+bool apple_sleep_s2idle_ans_failed(void);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -402,6 +425,12 @@ static inline bool apple_sleep_request_deep_once(void)
 	return false;
 }
 
+static inline int devm_apple_sleep_deep_veto(struct device *dev,
+					     bool (*vetoes)(struct device *dev))
+{
+	return 0;
+}
+
 static inline void apple_sleep_coproc_unregister(struct device *dev)
 {
 }
@@ -427,6 +456,10 @@ static inline void apple_sleep_coproc_set_early(struct device *dev)
 }
 
 static inline void apple_sleep_coproc_set_ready(struct device *dev, bool ready)
+{
+}
+
+static inline void apple_sleep_coproc_set_quiesced(struct device *dev)
 {
 }
 
@@ -667,6 +700,34 @@ static inline void apple_sleep_wdt_unregister(struct device *dev)
 }
 
 static inline bool apple_sleep_wdt_active(struct device *dev)
+{
+	return false;
+}
+
+static inline bool apple_sleep_s2idle_can_power_off_ans(void)
+{
+	return false;
+}
+
+static inline void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed)
+{
+}
+
+static inline bool apple_sleep_s2idle_ans_armed(void)
+{
+	return false;
+}
+
+static inline void apple_sleep_s2idle_pcie_ready(bool ready)
+{
+}
+
+static inline bool apple_sleep_s2idle_apcie_lowered(void)
+{
+	return false;
+}
+
+static inline bool apple_sleep_s2idle_ans_failed(void)
 {
 	return false;
 }

@@ -15,7 +15,9 @@ int asahi_g17_completion_fence_status(struct dma_fence *fence);
 struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 					 struct dma_fence *submitted, u64 point,
 					 bool compute_only);
-void asahi_g17_scope_bind(struct dma_fence *scope, struct dma_fence *root);
+void asahi_g17_scope_bind(struct dma_fence *scope, struct dma_fence *root,
+			  struct dma_fence *expected_prev);
+struct dma_fence *asahi_g17_scope_for_chain(struct dma_fence *fence);
 bool asahi_g17_is_scope(struct dma_fence *fence);
 /* Returns owned child references, or zero once the scope is signalled. */
 unsigned int asahi_g17_scope_children(struct dma_fence *fence,

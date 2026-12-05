@@ -233,6 +233,12 @@ struct apple_soc_cpufreq_info {
 	bool needs_thermal_policy;
 	bool needs_thermal_owner;
 	bool needs_firmware_thermal_control;
+	/*
+	 * Map the fast die-temperature limit on the frequency axis even when
+	 * the OPPs carry power, so an energy model added for the scheduler
+	 * does not move the limits that were qualified on frequency.
+	 */
+	bool fast_die_freq_axis;
 	u32 transition_timeout_us;
 	/* Highest P-state allowed without a thermal policy; 0 if not capped. */
 	u32 max_unmanaged_pstate;
@@ -427,6 +433,7 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 static const struct apple_soc_cpufreq_info soc_t6050_info = {
 	.verify_transition = true,
 	.needs_firmware_thermal_control = true,
+	.fast_die_freq_axis = true,
 	.transition_timeout_us = 2000,
 	.max_pstate = 31,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
@@ -2128,7 +2135,7 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 			have_power = false;
 	}
 	/* Without an energy model, frequency stands in for power. */
-	if (!have_power)
+	if (!have_power || priv->info->fast_die_freq_axis)
 		for (i = 0; i < n; i++)
 			fd->power[i] = policy->freq_table[i].frequency;
 

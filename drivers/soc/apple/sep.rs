@@ -30,6 +30,7 @@ mod keybag_identity;
 mod os_identity;
 mod pm;
 mod pnon;
+mod pnon_dev;
 mod profile;
 mod proto;
 mod ready;
@@ -394,7 +395,7 @@ fn copy_record(bytes: &[u8]) -> apfs_read::Read<KVVec<u8>> {
 /// boot's volume group; `root_key` adds the signed root key.
 fn read_factory_records(root_key: bool) -> FactoryRecords {
     let group = dt::preboot_uuid().ok_or(apfs_read::Refusal::Unbound)?;
-    let file = shim::StoreFile::open_block(xart_store::OWNER_PATH, false)
+    let file = shim::StoreFile::open_internal_block(xart_store::OWNER_LABEL, false)
         .map_err(|_| apfs_read::Refusal::Unavailable)?;
     let sha256 = |bytes: &[u8]| image::sha256(bytes).map_err(|_| apfs_read::Refusal::NoMemory);
     sensor_factory::read(&FactoryDisk(file), &group, root_key, &sha256)
@@ -773,6 +774,9 @@ struct SepData {
     templates_restored: Atomic<bool>,
     // Provisional cold restore; COMPLETE_INIT must still prove the device view.
     cold_restore_candidate: Atomic<bool>,
+    // The enclave answered the stored master Catacomb with a refusal this
+    // boot: the stored enrolment cannot be restored.
+    stored_set_refused: Atomic<bool>,
 
     sensor_calibrated: Atomic<bool>,
     sensor_key_loaded: Atomic<bool>,
@@ -919,6 +923,19 @@ struct SepData {
     pnon_named: Atomic<bool>,
     pnon_layout: Atomic<u32>,
     pnon_done: Atomic<bool>,
+    /// One request at a time on the endpoint (see `pnon::pnon_call`).
+    #[pin]
+    pnon_serial: Mutex<()>,
+    // /dev/sep-pnon (see `pnon_dev`): the registration, whether it is open,
+    // whether that file holds a nonce transaction and its owner context.
+    #[pin]
+    pnon_dev: Mutex<Option<shim::BioChardev>>,
+    pnon_open: Atomic<bool>,
+    pnon_txn: Atomic<bool>,
+    /// A policy create or re-sign got result 0 in the open transaction.
+    pnon_signed: Atomic<bool>,
+    #[pin]
+    pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
 
     // What discovery said about the endpoints the driver checks and sends
     // nothing to (see `sse`, `hibe`, `skdl`).
@@ -1304,6 +1321,7 @@ impl SepData {
                 factory_records <- new_mutex!(None),
                 templates_restored: Atomic::new(false),
                 cold_restore_candidate: Atomic::new(false),
+                stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
@@ -1350,6 +1368,12 @@ impl SepData {
                 pnon_named: Atomic::new(false),
                 pnon_layout: Atomic::new(0),
                 pnon_done: Atomic::new(false),
+                pnon_serial <- new_mutex!(()),
+                pnon_dev <- new_mutex!(None),
+                pnon_open: Atomic::new(false),
+                pnon_txn: Atomic::new(false),
+                pnon_signed: Atomic::new(false),
+                pnon_owner <- new_mutex!(None),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
@@ -2560,7 +2584,11 @@ impl SepData {
             }
         }
 
-        self.send_xarm_reply(&done.reply);
+        if self.send_xarm_reply(&done.reply).is_ok() {
+            if let Some(key) = done.read_key {
+                self.with_store(|store| store.note_read_delivered(&key));
+            }
+        }
     }
 
     fn ool_read(&self, slot: &Mutex<Option<OolPair>>, off: usize, len: usize) -> Result<KVec<u8>> {
@@ -2652,7 +2680,7 @@ impl SepData {
     }
 
     fn fail_xarm(&self, tag: u8) {
-        self.send_xarm_reply(&crate::xarm::XarmReply {
+        let _ = self.send_xarm_reply(&crate::xarm::XarmReply {
             tag,
             status: xarm::STATUS_FAILED,
             length: 0,
@@ -2660,7 +2688,7 @@ impl SepData {
         });
     }
 
-    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) {
+    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {
@@ -2671,7 +2699,7 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        let _ = self.send_reply(msg);
+        self.send_reply(msg)
     }
 
     fn release_deferred_query(&self) {
@@ -2685,7 +2713,7 @@ impl SepData {
             args: [0; 3],
         };
         reply.args[0] = u8::from(PROTECTED_DATA_AVAILABLE);
-        self.send_xarm_reply(&reply);
+        let _ = self.send_xarm_reply(&reply);
     }
 
 
@@ -3361,9 +3389,14 @@ impl SepData {
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
         let mut store = self.store.lock();
-        // Drop the read-only block handle before reopening the owner writable.
-        // Failure leaves a usable read-only store when it can be reopened.
-        *store = None;
+        // Drop the read-only block handle before reopening the owner writable,
+        // preserving enclave-delivered reads so xart_guard's setup window still
+        // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
+        // usable read-only store when it can be reopened.
+        let prior_reads = match store.take() {
+            Some(mut existing) => existing.take_delivered_reads(),
+            None => xart_guard::DeliveredReads::new(),
+        };
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
                 true,
@@ -3377,16 +3410,21 @@ impl SepData {
                     new.set_guard(level)?;
                 }
             }
+            new.replay_delivered_reads(&prior_reads);
             Ok(new)
         })();
         let new = match reopened {
             Ok(new) => new,
             Err(e) => {
-                *store = xart_store::Store::open_owner(
+                let mut ro = xart_store::Store::open_owner(
                     false,
                     module_parameters::xart_start_sector.value(),
                 )
                 .ok();
+                if let Some(ro_store) = ro.as_mut() {
+                    ro_store.replay_delivered_reads(&prior_reads);
+                }
+                *store = ro;
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
                 diag::xart_state(false, None);
@@ -3584,6 +3622,10 @@ impl SepData {
 
 
     fn remove(&self) {
+        // While the mailbox still takes requests: a boot-policy transaction
+        // an open /dev/sep-pnon left behind is reset, its owner context
+        // deleted.
+        self.pnon_unbind();
         self.shutting_down.store(true, Relaxed);
         {
             let _guard = self.endpoints.lock();

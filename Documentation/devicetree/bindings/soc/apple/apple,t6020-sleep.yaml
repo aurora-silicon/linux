@@ -4,14 +4,14 @@
 $id: http://devicetree.org/schemas/soc/apple/apple,t6020-sleep.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple T6020 system sleep controls
+title: Apple T6020 and T6021 system sleep controls
 
 maintainers:
   - Diljit Singh <hey@djdev.me>
 
 description: |
   The registers a kernel running directly at EL2 on the Apple T6020 (M2 Pro)
-  writes to enter and return from suspend-to-RAM and to power its secondary
+  and T6021 (M2 Max) writes to enter and return from suspend-to-RAM and to power its secondary
   CPUs off. They belong to several hardware blocks, some of which other drivers
   also use, so this node overlaps those drivers' register ranges and the driver
   does not claim them. Every range comes from the ADT's /arm-io/pmgr, wdt,
@@ -19,9 +19,14 @@ description: |
 
 properties:
   compatible:
-    const: apple,t6020-sleep
+    oneOf:
+      - const: apple,t6020-sleep
+      - items:
+          - const: apple,t6021-sleep
+          - const: apple,t6020-sleep
 
   reg:
+    minItems: 15
     items:
       - description: PMGR power states, west block
       - description: PMGR power states, east block
@@ -38,8 +43,10 @@ properties:
       - description: SoC clock generator words parked for the sleep
       - description: PLL off-mode control
       - description: always-on configuration word that keeps AFR powered
+      - description: PMGR power states, south block (T6021)
 
   reg-names:
+    minItems: 15
     items:
       - const: ps
       - const: ps-east
@@ -56,6 +63,7 @@ properties:
       - const: clk-mux
       - const: pll
       - const: aon-cfg
+      - const: ps-south
 
   apple,pinctrl:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -74,11 +82,40 @@ properties:
       the ADT's /arm-io/pmgr ap-wake-sources lists them for the board. The
       PMU's RTC alarm (54) must be among them.
 
+  apple,sleep-tested:
+    type: boolean
+    description:
+      This machine, with the firmware the devicetree describes, has been
+      through full sleeps and wakes on its SoC's sleep path. On a SoC whose
+      sleep data the driver still marks untested, deep sleep is then offered,
+      is the default and commits, with no opt-in. Without it, such a SoC's
+      deep sleep is offered only on request and stops before the commit
+      unless that is requested too.
+
 required:
   - compatible
   - reg
   - reg-names
   - apple,wake-enable
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6021-sleep
+    then:
+      properties:
+        reg:
+          minItems: 16
+        reg-names:
+          minItems: 16
+    else:
+      properties:
+        reg:
+          maxItems: 15
+        reg-names:
+          maxItems: 15
 
 additionalProperties: false
 

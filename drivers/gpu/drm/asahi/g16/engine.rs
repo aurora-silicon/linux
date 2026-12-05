@@ -24,7 +24,7 @@ use super::encode::{self, ComputeRefs, ComputeRt, Geometry, RenderRefs, StageRt}
 use super::fw::channels::{SubmitRecord, RING_SLOTS};
 use super::fw::graph::{notifier_page, qstate, sched_ctx};
 use super::fw::work::{self, BarrierType};
-use super::hw::{engine as engine_ids, sizes};
+use super::hw::sizes;
 use super::job::{Completions, Job};
 use super::slots::Claims;
 use super::{params, Firmware, Shared};
@@ -233,7 +233,6 @@ struct RenderBarrierPlan {
 fn plan_render_barriers(
     flags: u32,
     class_behind: bool,
-    early_tiling: bool,
     prev_fs: u32,
     fs_wait_render: Option<u32>,
     ta_wait_fs: Option<u32>,
@@ -245,7 +244,6 @@ fn plan_render_barriers(
         flags & kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS != 0;
     let no_render_barrier = fs_wait_render.is_none();
     let early = class_behind
-        && early_tiling
         && if staged {
             ta_wait_fs != Some(prev_fs)
         } else {
@@ -254,9 +252,7 @@ fn plan_render_barriers(
     let ta_fs_wait = if !class_behind {
         None
     } else if !early {
-        if !early_tiling {
-            Some(prev_fs)
-        } else if staged {
+        if staged {
             ta_wait_fs.or(Some(prev_fs))
         } else {
             fs_wait_render.or(Some(prev_fs))
@@ -532,7 +528,7 @@ impl HoldCause {
 }
 
 /// Engine statistics, printed by `aurora-g16/stats`.
-#[derive(Zeroable)]
+#[derive(Copy, Clone, Zeroable)]
 pub(crate) struct Stats {
     pub(crate) pub_ns: u64,
     pub(crate) idle_from_ns: u64,
@@ -605,7 +601,7 @@ pub(crate) struct Stats {
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
 /// (`Debug1`); printed as the `prof:` line of `aurora-g16/stats`. A measurement aid: nothing is
 /// timed while the flag is off.
-#[derive(Zeroable)]
+#[derive(Copy, Clone, Zeroable)]
 pub(crate) struct Prof {
     /// Published prefixes timed.
     pub(crate) prefixes: u64,
@@ -1000,17 +996,19 @@ impl Firmware {
 
     /// Authenticate one firmware affected-work snapshot entry against its retained owner.
     /// The pre-acknowledgement TPC cleanup is required only for an unfinished TA.
+    /// Returns the guilty VM's status when the entry names a live flight, or `None` when
+    /// it resolves only to a recently retired stamp.
     pub(crate) fn recovery_prepare(
         &mut self,
         flags: u32,
         event: u32,
         target: u32,
         stage: [u32; sizes::STAGES],
-    ) -> Result {
+    ) -> Result<Option<Arc<crate::g17::status::VmStatus>>> {
         if flags & 1 != 0 && self.recovery.last_retired.contains(event, target) {
             // A notification may follow the full receipt. It names the retained old
             // owner, not the next command that happens to occupy the flight list.
-            return Ok(());
+            return Ok(None);
         }
         // The named owner: the oldest flight, or with compute/render queued behind it a later one.
         let compute_pipe = work::compute::pipe_of_event(event);
@@ -1073,16 +1071,23 @@ impl Firmware {
         f.recovery_started_ns = now_ns();
         f.gate_passed_ns = None;
         f.unsettled_polls = 0;
-        Ok(())
+        Ok(Some(f.job.vm.status.clone()))
     }
 
     /// A command unfinished when recovery started may have been aborted without appearing
     /// in the snapshot. Keep it until either its full receipt or its passed-abort proof.
+    ///
+    /// A render unfinished at the halt on a failed render's queue pair fails as well,
+    /// whatever its VM. While it recovers, the firmware completes the notifier records of the
+    /// render work it aborts as if that work had finished, and moves the service stamps to its
+    /// targets, so no later receipt proves that the render ran. Only flights matched by
+    /// `fault_asid` are reported to `note_guilty`; collateral renders on `failed_pairs` are not.
     pub(crate) fn recovery_prepare_suspects(
         &mut self,
         stage: [u32; sizes::STAGES],
         _event: u32,
         fault_asid: Option<u32>,
+        mut note_guilty: impl FnMut(Arc<crate::g17::status::VmStatus>),
     ) -> Result {
         let reached = super::recovery::logic::stamp_reached;
         let (target, ta_target, fs_target) = (
@@ -1090,21 +1095,21 @@ impl Firmware {
             self.engine.ta_target,
             self.engine.fs_target,
         );
+        let render_unfinished = |renders: u32, ta: u32, fs: u32, pair: usize| {
+            renders != 0
+                && (!reached(stage[sizes::render_stage(pair, 0)], ta, ta_target[pair])
+                    || !reached(stage[sizes::render_stage(pair, 1)], fs, fs_target[pair]))
+        };
+        // The queue pairs of the renders this recovery fails.
+        let mut failed_pairs = 0u32;
         // Every unfinished flight, including compute queued behind the oldest on either pipe.
         for f in self.engine.flights.iter_mut() {
             let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
             let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
+            // `recovery_prepare` failed the flights the snapshot names.
+            let mut failed = f.doomed && f.recovery_suspect;
             let unfinished = (f.computes != 0 && !reached(stage[2 + pipe], f.target, target[pipe]))
-                || (f.renders != 0
-                    && (!reached(
-                        stage[sizes::render_stage(pair, 0)],
-                        f.ta_target,
-                        ta_target[pair],
-                    ) || !reached(
-                        stage[sizes::render_stage(pair, 1)],
-                        f.fs_target,
-                        fs_target[pair],
-                    )));
+                || render_unfinished(f.renders, f.ta_target, f.fs_target, pair);
             if unfinished {
                 f.recovery_suspect = true;
                 f.recovery_started_ns = now_ns();
@@ -1112,7 +1117,20 @@ impl Firmware {
                 f.unsettled_polls = 0;
                 if fault_asid.is_some_and(|asid| asid >= 1 && asid == f.job.vm.slot) {
                     f.doomed = true;
+                    failed = true;
+                    note_guilty(f.job.vm.status.clone());
                 }
+            }
+            if failed && f.renders != 0 {
+                failed_pairs |= 1 << pair;
+            }
+        }
+        for f in self.engine.flights.iter_mut() {
+            let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
+            if failed_pairs & (1 << pair) != 0
+                && render_unfinished(f.renders, f.ta_target, f.fs_target, pair)
+            {
+                f.doomed = true;
             }
         }
         Ok(())
@@ -1322,28 +1340,44 @@ impl Firmware {
                 complete(done, &job, Err(ECANCELED));
                 continue;
             }
-            // A VM whose render pass slots were all quarantined, or that cannot acquire a
-            // physical PB allocator slot because the alternate slot is quarantined and the
-            // active slot belongs to another VM, cannot render again: cancel its queue
-            // immediately instead of spinning on EAGAIN and stalling unrelated compute.
+            // A VM whose render pass slots were all quarantined cannot render again: cancel its
+            // queue immediately instead of spinning on EAGAIN and stalling unrelated compute.
+            // One left without a physical PB allocator slot it can take (its alternate slot
+            // quarantined, its active slot not yet displaced) first gets a recovery slot, also
+            // for a render accepted before the quarantine; it is cancelled if none can be added.
             if class_error.is_none()
                 && matches!(command(&job, job.progress.sent()), Some(Command::Render(_)))
-                && (job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
-                    self.pools.exhausted_for_mask_mode(
-                        &job.vm,
-                        mask,
-                        home,
-                        job.resources.render_scs(),
-                    )
-                }) || job
+            {
+                let passes_gone = job
                     .resources
                     .render_passes()
-                    .is_ok_and(|n| self.slots.render_exhausted_within(n)))
-            {
-                self.engine.unpend(&job);
-                let _ = job.mark_terminal_retired();
-                complete(done, &job, Err(ECANCELED));
-                continue;
+                    .is_ok_and(|n| self.slots.render_exhausted_within(n));
+                let pb_stranded = !passes_gone
+                    && job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
+                        self.pools.exhausted_for_mask_mode(
+                            &job.vm,
+                            mask,
+                            home,
+                            job.resources.render_scs(),
+                        )
+                    });
+                if pb_stranded {
+                    match job.resources.pb_stranded(&job.vm) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            self.engine.handoff_avoid_pipes = 0;
+                            self.engine.handoff_avoid_pairs = 0;
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if passes_gone || pb_stranded {
+                    self.engine.unpend(&job);
+                    let _ = job.mark_terminal_retired();
+                    complete(done, &job, Err(ECANCELED));
+                    continue;
+                }
             }
             if let Some((class, error)) = class_error {
                 self.mark_class_unavailable(class, error);
@@ -1368,6 +1402,7 @@ impl Firmware {
                     continue;
                 }
             }
+            self.power.report_publishing();
             let pub_res = self.publish_prefix(&job, done, &mut pending_rings);
             self.engine.handoff_avoid_pipes = 0;
             self.engine.handoff_avoid_pairs = 0;
@@ -2270,19 +2305,20 @@ impl Firmware {
         Ok(waits)
     }
 
-    /// Once per publication pass, before anything is posted. A compute UMA manager left bound
-    /// under the in-flight hold keeps its allocator cursors only in the hardware
-    /// (`Slots::bind_compute_uma`), so a GPU power-off drops them.
+    /// Once per publication pass, before anything is posted. The firmware saves a compute UMA
+    /// manager's allocator cursors into its record when it drains (`Slots::bind_compute_uma`).
+    /// A GPU power-off between its jobs still makes the host rebuild the record rather than rely
+    /// on that save.
     ///
-    /// Under the boot policy that holds the GPU powered (`Session::idle_power_off` false),
-    /// the GPU cannot lose a bound manager while idle: nothing is invalidated here, and only a
-    /// system sleep or a recovery invalidates. When the firmware may power the GPU off on its
-    /// own, there is no qualified witness of a power loss yet (such as a firmware power-loss
-    /// generation, or a power hold spanning this check through the firmware's consumption of
-    /// the next kick). So every pass that finds nothing in flight, after retiring what it can,
-    /// with a shared manager held, invalidates them all, and their next commands rebuild their
-    /// records. A flight in flight keeps the GPU busy, so a pass with work in flight
-    /// invalidates nothing, nor does one while no shared manager is held (render-only work).
+    /// Under the boot policy that holds the GPU powered (`Session::idle_power_off` false)
+    /// nothing is invalidated here, and only a system sleep or a recovery invalidates. When the
+    /// firmware may power the GPU off on its own, there is no qualified witness of a power loss
+    /// yet (such as a firmware power-loss generation, or a power hold spanning this check through
+    /// the firmware's consumption of the next kick). So every pass that finds nothing in flight,
+    /// after retiring what it can, with a shared manager used since the last invalidation,
+    /// invalidates them all, and their next commands rebuild their records. A flight in flight
+    /// keeps the GPU busy, so a pass with work in flight invalidates nothing, nor does one
+    /// without shared compute (render-only work).
     fn note_gpu_idle_if_any(&mut self) {
         if !self.session.idle_power_off()
             || !self.engine.flights.is_empty()
@@ -3301,7 +3337,6 @@ impl Firmware {
                                 )
                                 .is_err()
                             || (staged2
-                                && params::early_tiling()
                                 && self
                                     .wait_stamp_for_with(
                                         job,
@@ -3446,7 +3481,6 @@ impl Firmware {
                                         .is_err()
                                     || !render_wait_ok(o2.wait_through[super::command::RENDER])
                                     || (staged2
-                                        && params::early_tiling()
                                         && !render_wait_ok(
                                             o2.ta_wait_through[super::command::RENDER],
                                         ))
@@ -3559,15 +3593,15 @@ impl Firmware {
                     if f.claims.slot_count != 0 {
                         let tail_sub = f.csubmitted[(f.claims.slot_count - 1) as usize];
                         shared.submitted.store(tail_sub, Ordering::Release);
-                        // The in-flight hold keeps the manager bound between its jobs: *counter
-                        // stays one past the submissions, so the firmware does not save and
-                        // unbind the manager when this command finishes, and its next job finds
-                        // the cursors still in the hardware (`Slots::bind_compute_uma`).
-                        // `retire_oldest` writes the counter back once the manager drained, so
-                        // an idle manager's counter equals COMPLETED, as in the macOS 26B123
-                        // procs-d8 snapshot (all eight managers). `prefix_compute` reserved the
-                        // count.
-                        shared.counter.w64(0, tail_sub.saturating_add(1))?;
+                        // *counter is the submission count. A later queued command keeps the
+                        // manager bound; its last command completes with COMPLETED equal to
+                        // *counter, so the firmware saves and unbinds it. Never hold the counter
+                        // past the submissions: that leaves a drained manager bound after its VM
+                        // is idle or gone, and the slot's next user (a private SCS unit, or
+                        // another VM) then displaces it without a save (linux#3707). An idle
+                        // manager's counter equals COMPLETED on macOS 26B123 too (procs-d8
+                        // snapshot, all eight managers).
+                        shared.counter.w64(0, tail_sub)?;
                     }
                 } else {
                     for m in 0..f.claims.slot_count as usize {
@@ -3803,8 +3837,6 @@ impl Firmware {
             let base = shared.submitted.load(Ordering::Acquire);
             pf.uma_delta = pf.uma_delta.checked_add(1).ok_or(EOVERFLOW)?;
             let submitted = base.checked_add(pf.uma_delta).ok_or(EOVERFLOW)?;
-            // Room for the in-flight hold on top of this submission (publication below).
-            submitted.checked_add(1).ok_or(EOVERFLOW)?;
             (
                 base,
                 submitted,
@@ -4082,7 +4114,7 @@ impl Firmware {
         } else {
             None
         };
-        let ta_wait_fs = if has_prior_render && staged && params::early_tiling() {
+        let ta_wait_fs = if has_prior_render && staged {
             self.wait_stamp_for_with(
                 job,
                 super::command::RENDER,
@@ -4113,7 +4145,6 @@ impl Firmware {
         let plan = plan_render_barriers(
             plan_flags,
             has_prior_render,
-            params::early_tiling(),
             prev_fs,
             fs_wait_render.map(|w| w.stamp),
             ta_wait_fs.map(|w| w.stamp),

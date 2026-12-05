@@ -44,7 +44,6 @@ const FRAGMENT_JOB_PARAMETERS2: usize = 0x3c8;
 pub(crate) const INITBUF_AT: usize = 0xf00;
 pub(crate) const OWN_BARRIER_AT: usize = 0xf40;
 pub(crate) const OWN_BARRIER_SIZE: usize = 0x40;
-
 /// G14 stamp dependency queued on FS immediately before RunFragment.
 pub(crate) fn encode_own_barrier(
     record: &mut [u8],
@@ -147,9 +146,10 @@ impl QueueRender {
         })
     }
 
-    /// Called with the render data masters idle, so making a fresh binding cannot free memory
-    /// which a previous flight still owns.
-    pub(crate) fn prepare(&self, r: &UapiRenderCommand, usc: u64) -> Result<Prep> {
+    /// A new parameter buffer binding or producer update waits for existing scenes to retire.
+    pub(crate) fn prepare(&self, r: &UapiRenderCommand, usc: u64, buffer_busy: bool)
+        -> Result<Option<Prep>>
+    {
         let clusters =
             <crate::gpu::GpuManagerG14V13_5 as crate::gpu::GpuManager>::get_dyncfg(&self.graph)
                 .id
@@ -157,10 +157,16 @@ impl QueueRender {
         let cfg = <crate::gpu::GpuManagerG14V13_5 as crate::gpu::GpuManager>::get_cfg(&self.graph);
         let render = &crate::g14_v27_2::family_layout(cfg)?.render;
         let tile = crate::queue::QueueInnerG14V13_5::get_tiling_params(&to_cmdbuf(r), clusters)?;
+        if buffer_busy && !self.binding.lock().as_ref().is_some_and(|binding| {
+            binding.initialized && binding.blocks == self.buffer.block_count()
+                && binding.blocks as usize >= tile.min_tvb_blocks
+        }) {
+            return Ok(None);
+        }
         self.buffer.ensure_parameter_blocks(tile.min_tvb_blocks)?;
         let mut alloc =
             <crate::gpu::GpuManagerG14V13_5 as crate::gpu::GpuManager>::alloc(&self.graph);
-        let scene = self.buffer.new_scene(&mut alloc, &tile)?;
+        let (_, scene) = self.buffer.new_scene(&mut alloc, &tile, None)?;
         let mut scene27 = alloc.shared.array_empty::<u8>(render.scene_bytes)?;
         let aux_fb = self.ualloc.lock().array_empty_tagged(0x8000, b"AXFB")?;
         let (user_buffer, stats) = scene.render_addresses();
@@ -229,7 +235,7 @@ impl QueueRender {
             *dyncfg.id.core_masks_packed.first().unwrap_or(&0),
             *dyncfg.id.core_masks_packed.get(1).unwrap_or(&0),
         ];
-        Ok(Prep {
+        Ok(Some(Prep {
             scene,
             aux_fb,
             tile,
@@ -242,7 +248,7 @@ impl QueueRender {
             tiling_control: cfg.render.tiling_control | TILECTL_DISABLE_CLUSTERING,
             core_masks,
             buffer_op,
-        })
+        }))
     }
 
     pub(crate) fn published(&self) {
