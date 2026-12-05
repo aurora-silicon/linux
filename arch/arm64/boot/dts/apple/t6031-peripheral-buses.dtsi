@@ -2,6 +2,12 @@
 /* Unclaimed T6031 peripheral buses. */
 
 &soc {
+	/*
+	 * Touch ID (M3 Max ADT /arm-io/spi2/mesa, sensor-id 0x3352): power on
+	 * NUB GPIO 53 (active high), data-ready IRQ on AP GPIO 34 (rising edge),
+	 * native chip select only. iBoot leaves the pads muxed, so there is no
+	 * pinctrl here. Kept disabled until T6031/T6034 SEP enablement lands.
+	 */
 	spi2: spi@391108000 {
 		compatible = "apple,t6031-spi", "apple,t8103-spi";
 		reg = <0x3 0x91108000 0 0x4000>;
@@ -12,6 +18,19 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		mesa: fingerprint@0 {
+			compatible = "apple,mesa-fingerprint";
+			reg = <0>;
+			spi-max-frequency = <8000000>;
+			spi-cpha;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+			enable-gpios = <&pinctrl_nub 53 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <34 IRQ_TYPE_EDGE_RISING>;
+			status = "disabled";
+		};
 	};
 
 	spi4: spi@391110000 {
