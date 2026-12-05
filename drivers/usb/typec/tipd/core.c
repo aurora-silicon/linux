@@ -417,11 +417,11 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 			return -EINVAL;
 
 		/*
-		 * Under the sleep's rules a command that has ended has ended, whatever the time
-		 * its last read was made at. Elsewhere a read made past the limit is a timeout,
-		 * as before.
+		 * A command that has already cleared CMD1 has completed, even
+		 * if the read landed past the deadline; continue to check
+		 * DATA1 instead of reporting a false timeout.
 		 */
-		if ((val || !tipd_sleep_ssps_rules(tps)) && time_is_before_jiffies(timeout))
+		if (val && time_is_before_jiffies(timeout))
 			return -ETIMEDOUT;
 		/* A command with a long limit is not waited for in silence: a line each second */
 		if (val && cmd_timeout_ms > 1000 && time_is_before_jiffies(note) &&
@@ -519,47 +519,66 @@ out_unlock:
  * After a PR_Swap is accepted, the initial sink waits up to tPSSourceOff
  * (920 ms) for the initial source's PS_RDY, and the initial source then
  * waits up to tPSSourceOn (480 ms) for the new source's PS_RDY (USB Power
- * Delivery, PR_Swap timers).
+ * Delivery, PR_Swap timers). Give the swap command enough time to cover the
+ * full transition, and if it still times out, keep polling STATUS for the
+ * requested role before reporting -ETIMEDOUT.
  */
-#define TPS_PR_SWAP_TIMEOUT_US	(1400 * USEC_PER_MSEC)
-#define TPS_PR_SWAP_POLL_US	(10 * USEC_PER_MSEC)
+#define TPS_PR_SWAP_CMD_TIMEOUT_MS	2000
+#define TPS_PR_SWAP_TIMEOUT_US		(1400 * USEC_PER_MSEC)
+#define TPS_PR_SWAP_POLL_US		(10 * USEC_PER_MSEC)
 
-static int tps6598x_pr_set(struct typec_port *port, enum typec_role role)
+VISIBLE_IF_KUNIT int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
+				      u32 cmd_timeout_ms, u32 settle_timeout_us,
+				      u32 poll_us)
 {
 	const char *cmd = (role == TYPEC_SINK) ? "SWSk" : "SWSr";
-	struct tps6598x *tps = typec_get_drvdata(port);
 	u32 status;
-	int ret, err;
+	int cmd_ret, ret, err;
 
 	mutex_lock(&tps->lock);
 
-	ret = tps6598x_exec_cmd(tps, cmd, 0, NULL, 0, NULL);
-	if (ret)
+	cmd_ret = tps6598x_exec_cmd_tmo(tps, cmd, 0, NULL, 0, NULL,
+					cmd_timeout_ms, 0);
+	if (cmd_ret && cmd_ret != -ETIMEDOUT) {
+		ret = cmd_ret;
 		goto out_unlock;
+	}
 
 	/*
-	 * The task completes once the swap has been accepted, but the port
-	 * role in STATUS changes only after the power supply transition that
-	 * follows, so wait for it before calling the swap a failure.
+	 * The task completes once the swap has been accepted (or may time out
+	 * while the swap is still finishing on the wire), but the port role in
+	 * STATUS changes only after the power supply transition that follows,
+	 * so wait for it before calling the swap a failure.
 	 */
 	err = read_poll_timeout(tps6598x_read32, ret,
 				ret || TPS_STATUS_TO_TYPEC_PORTROLE(status) == role,
-				TPS_PR_SWAP_POLL_US, TPS_PR_SWAP_TIMEOUT_US, false,
+				poll_us, settle_timeout_us, false,
 				tps, TPS_REG_STATUS, &status);
 	if (ret)
 		goto out_unlock;
 	if (err) {
-		ret = -EPROTO;
+		ret = cmd_ret ? cmd_ret : -EPROTO;
 		goto out_unlock;
 	}
 
-	typec_set_pwr_role(tps->port, role);
+	if (tps->port)
+		typec_set_pwr_role(tps->port, role);
 
 out_unlock:
 	mutex_unlock(&tps->lock);
 
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_pr_swap);
+
+VISIBLE_IF_KUNIT int tps6598x_pr_set(struct typec_port *port, enum typec_role role)
+{
+	struct tps6598x *tps = typec_get_drvdata(port);
+
+	return tps6598x_pr_swap(tps, role, TPS_PR_SWAP_CMD_TIMEOUT_MS,
+				TPS_PR_SWAP_TIMEOUT_US, TPS_PR_SWAP_POLL_US);
+}
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_pr_set);
 
 static const struct typec_operations tps6598x_ops = {
 	.dr_set = tps6598x_dr_set,
