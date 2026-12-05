@@ -5248,6 +5248,7 @@ int centauri_wifi_resume(struct centauri *c)
 	if (wifi->wowlan_sleep)
 		dev_info(&c->pdev->dev,
 			 "Wi-Fi slept associated (WoWLAN): resume rc=%d, %s\n", ret,
+			 ret ? "wake failed, recovering" :
 			 wifi->connected && !wifi->disconnect_event ?
 				 "association kept" : "disconnected");
 	wifi->wowlan_armed = false;
