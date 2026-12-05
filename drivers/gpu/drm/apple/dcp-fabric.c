@@ -1352,6 +1352,18 @@ static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
 	dcp_hdmi_sample(dcp, generation, gpiod_get_value_cansleep(dcp->hdmi_hpd));
 	/* A Type-C display that gave its pipes to this one takes them back. */
 	dcp_fabric_hybrid_kick(dcp, 0);
+	dcp_ext_idle_kick(dcp);
+}
+
+void dcp_fabric_release_fixed_xbar_idle(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (READ_ONCE(dcp->ext_idle_state) != DCP_EXT_IDLE_OFF ||
+	    !dcp->fixed_route_selected || !dcp->fixed_xbar ||
+	    dcp->active_typec_route)
+		return;
+	mux_control_deselect(dcp->fixed_xbar);
+	dcp->fixed_route_selected = false;
 }
 
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp)
@@ -5640,7 +5652,15 @@ static void dcp_hdmi_connect_failed(struct apple_dcp *dcp, int ret)
 static void dcp_hdmi_connect_fixed(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
-	int ret = dcp_fixed_output_select(dcp);
+	int ret;
+
+	ret = dcp_ext_idle_wake(dcp);
+	if (ret) {
+		dcp_hdmi_connect_failed(dcp, ret);
+		return;
+	}
+
+	ret = dcp_fixed_output_select(dcp);
 
 	/*
 	 * A new HDMI attach gets its own retries. The converter's HPD pulses
@@ -5651,10 +5671,12 @@ static void dcp_hdmi_connect_fixed(void *ctx)
 		atomic_set(&dcp->external_retries, 0);
 		cancel_delayed_work(&dcp->external_retry_wq);
 	}
-	if (ret)
+	if (ret) {
 		dev_err(dcp->dev, "could not select the HDMI output: %d\n", ret);
-	else
+		dcp_ext_idle_kick(dcp);
+	} else {
 		ret = dcp_dptx_connect(dcp, 0);
+	}
 	dcp_hdmi_connect_failed(dcp, ret);
 }
 

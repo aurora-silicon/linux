@@ -2998,3 +2998,16 @@
 &jpeg1 {
 	status = "okay";
 };
+
+/*
+ * Allow ps_atc3_common and ps_atc3_usb_aon to power off when dcpext0, atcphy3,
+ * and atcphy3_xbar are all idle-suspended. On J614c/J616c ATC3 is HDMI-only
+ * (no USB controller), and HDMI HPD/power rails live on AOP pinctrl and SMC.
+ */
+&ps_atc3_common {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc3_usb_aon {
+	/delete-property/ apple,always-on;
+};
