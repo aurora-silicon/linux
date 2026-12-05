@@ -3347,7 +3347,7 @@ impl Backend {
         // Device memory: installed, they serve every client until processor stop.
         let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
         let (mut shared, mut scheduler) = crate::memacct::device_memory(|| -> Result<_> {
-            Ok((shared.then(|| super::initdata::ComputeShared::new(&alloc)).transpose()?,
+            Ok((shared.then(super::initdata::ComputeShared::new).transpose()?,
                 scheduler.then(|| super::initdata::ComputeScheduler::new(&alloc)).transpose()?))
         })?;
         let mut state = self.shared.state.lock();
