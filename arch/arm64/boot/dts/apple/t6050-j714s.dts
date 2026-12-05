@@ -841,3 +841,7 @@
 &isp0 {
 	apple,camera-indicator = <&dcp>;
 };
+
+&aop_accel {
+	label = "accel-base";
+};
