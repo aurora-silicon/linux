@@ -497,10 +497,17 @@ impl Pages {
     }
 }
 
+/// What one NEO free-list pool of `blocks` 1-MiB blocks takes of the shared
+/// lower window, with its guard page.
+pub(crate) const fn pool_span(blocks: usize) -> u64 {
+    TABLE_SIZE
+        .saturating_add(blocks.saturating_mul(FREE_LIST_BLOCK_SIZE))
+        .saturating_add(mmu::UAT_PGSZ) as u64
+}
+
 /// What one render pool of the smallest size takes of the shared lower
 /// window, with its guard.
-pub(crate) const RENDER_POOL_SPAN: u64 =
-    (TABLE_SIZE + RENDER_BLOCKS * FREE_LIST_BLOCK_SIZE + mmu::UAT_PGSZ) as u64;
+pub(crate) const RENDER_POOL_SPAN: u64 = pool_span(RENDER_BLOCKS);
 
 // The A18 Pro's shared pool window holds the smallest render pool for every execution context.
 const _: () = assert!(

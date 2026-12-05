@@ -12,9 +12,6 @@
  * Copyright The Asahi Linux Contributors
  */
 
-/* The Neural Engine (t6050-ane.dtsi, through t6050-peripherals.dtsi) */
-#define T6050_ANE
-
 /dts-v1/;
 
 #define T6050_J714C
@@ -218,7 +215,8 @@
  * 107 their shutdown line.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 25>, <108 113>;
+	/* AP pin 138 is the Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). */
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 30>, <139 82>;
 };
 
 /*
@@ -336,6 +334,10 @@
 };
 
 #include "t6050-peripherals.dtsi"
+
+/* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
+#include "t6050-touchid.dtsi"
 #include "t6050-media.dtsi"
 
 /*
@@ -547,4 +549,8 @@
 /* macOS offers High Power mode on this machine */
 &clpc {
 	apple,high-power-mode;
+};
+
+&aop_accel {
+	label = "accel-base";
 };

@@ -151,6 +151,13 @@ pub(super) struct Port {
 /// is between admission and publication (or abort).
 pub(super) struct DirectSubmissionGuard<'a> {
     port: &'a Port,
+    now: u64,
+}
+
+impl DirectSubmissionGuard<'_> {
+    pub(super) fn started_ns(&self) -> u64 {
+        self.now
+    }
 }
 
 /// Snapshot of lockless direct-submission state taken before scanning queues.
@@ -1008,8 +1015,9 @@ impl Port {
         self.direct_publishers.fetch_add(1, Ordering::SeqCst);
         self.submissions.fetch_add(1, Ordering::SeqCst);
         if self.effort_full.load(Ordering::SeqCst) {
-            self.note_gpu_activity();
-            Some(DirectSubmissionGuard { port: self })
+            let now = super::now_ns();
+            self.note_gpu_activity_at(now);
+            Some(DirectSubmissionGuard { port: self, now })
         } else {
             self.direct_publishers.fetch_sub(1, Ordering::SeqCst);
             None
@@ -1087,7 +1095,7 @@ impl Port {
     pub(super) fn set_effort_full(&self, full: bool) {
         self.effort_full.store(full, Ordering::SeqCst);
         if full {
-            self.resume_busy_if_inactive(super::now_ns());
+            self.resume_busy_if_inactive(0);
             self.demand.set_active(true);
         } else {
             let now = super::now_ns();
@@ -1201,7 +1209,10 @@ impl Port {
     }
 
     pub(super) fn note_gpu_activity(&self) {
-        let now = super::now_ns();
+        self.note_gpu_activity_at(super::now_ns());
+    }
+
+    pub(super) fn note_gpu_activity_at(&self, now: u64) {
         // The firmware gates the cores only after they idled for its idle-off delay, which
         // follows the last job, so a publication within that delay of the previous one cannot
         // follow a gating: skip the power register read (a few hundred ns) on back-to-back work.

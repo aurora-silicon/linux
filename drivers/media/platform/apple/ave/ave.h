@@ -568,9 +568,8 @@ struct ave_session {
 	dma_addr_t mctf_iova[AVE_MCTF_BUFS];
 	struct ave_buf mctf_in[AVE_MCTF_IN_BUFS];
 	struct ave_buf mctf_out[AVE_MCTF_OUT_BUFS];
-	/* CPU copies of one picture surface and one NV12 picture */
+	/* Geometry of the lossless compressed 4:2:0 picture surface */
 	struct ave_cmp420_geom mctf_geom;
-	u8 *mctf_surf, *mctf_lin;
 	bool mctf_borrowed; /* mctf_buf/in/out are the device pool's */
 	unsigned int mctf_last_input; /* input surface of the last new picture */
 	/* Header words; zero means the encoder's values */
@@ -675,7 +674,7 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 }
 
 extern const struct ave_variant ave_t6000, ave_t6022, ave_t6030, ave_t6041,
-	ave_t6050, ave_t8103, ave_t8112, ave_t8132, ave_m3;
+	ave_t6050, ave_t8103, ave_t8112, ave_t8122, ave_t8132, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
@@ -810,6 +809,7 @@ enum ave_codec ave_ctx_codec(struct ave_ctx *ctx);
 int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx);
 int ave_session_reopen(struct ave_ctx *ctx);
 void ave_job_fail(struct ave_ctx *ctx, int err);
+void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence);
 
 /* ave-mctf.c, ave-mctf-v4l2.c */
 int ave_mctf_check_build(struct ave_dev *ave);
@@ -819,6 +819,7 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 			 struct vb2_v4l2_buffer *dst, bool same_input);
 int ave_mctf_register(struct ave_dev *ave);
 void ave_mctf_unregister(struct ave_dev *ave);
+extern const struct v4l2_ioctl_ops ave_mctf_ioctl_ops;
 bool ave_mctf_input_fits(size_t plane_size, u32 data_offset, size_t bytes);
 size_t ave_mctf_input_bytes(const struct v4l2_pix_format_mplane *f);
 

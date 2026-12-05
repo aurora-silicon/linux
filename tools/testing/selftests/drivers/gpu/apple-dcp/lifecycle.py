@@ -286,7 +286,7 @@ struct apple_dcp {
  struct { int lock; bool presentation_paused; } iomfb;
  struct { bool connected; void *service; } dptxport[1];
  struct apple_connector *connector;
- struct delayed_work typec_reconnect_wq, placeholder_edid_wq;
+ struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
  struct work_struct external_stop_work;
  bool external_running, external_stopped, external_power_attempted;
  unsigned int afk_power_gen;
@@ -341,6 +341,7 @@ static void dcp_firmware_metadata_hotplug(struct apple_dcp *d, bool c) { (void)d
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c)
 { (void)d; (void)g; (void)c; }
 static void dcp_firmware_metadata_announced(struct apple_dcp *d) { (void)d; }
+static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
 static void dcp_announce_end(struct dcp_announce *a) { a->ends++; }
 static int dcp_external_disconnect(struct apple_dcp *, bool);
 static struct apple_dcp display;
@@ -656,6 +657,10 @@ static int dcp_dptx_connect_attached(struct apple_dcp *d, u32 port)
 { (void)d; (void)port; assert(!"legacy Type-C connect in an H17P scenario"); return -EINVAL; }
 static void dcp_relink_attach(int *s, u64 generation)
 { (void)s; (void)generation; assert(!"legacy relink in an H17P scenario"); }
+static void __attribute__((unused)) dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *d)
+{ (void)d; assert(!"legacy dropped-probe cancel in an H17P scenario"); }
+static void __attribute__((unused)) dcp_typec_cancel_dropped_probe_locked(struct apple_dcp *d)
+{ (void)d; assert(!"legacy dropped-probe cancel in an H17P scenario"); }
 static void __attribute__((unused)) dcp_relink_link_up(int *s, u64 generation, unsigned long now)
 { (void)s; (void)generation; (void)now; assert(!"legacy relink timestamp in an H17P scenario"); }
 """
@@ -755,7 +760,7 @@ def bounce(root):
         unit = unit.replace(old, new)
 
     swap(' struct { bool connected; void *service; } dptxport[1];',
-         ' struct { bool connected, closed, tile_hint; void *service, *atcphy; int linkcfg_completion; u32 tunnel_drive_count; } dptxport[1];\n'
+         ' struct { bool connected, closed, tile_hint; void *service, *atcphy; int linkcfg_completion; u32 tunnel_drive_count, link_rate, pending_link_rate; } dptxport[1];\n'
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted;\n'
@@ -854,9 +859,15 @@ int main(void)
  /* The unplug's teardown (OOB disconnect, then SAFE) succeeds. */
  CHECK(dcp_external_disconnect(&display, true) == 0 && !display.external_error);
  /* The next plug connects: the display recovers without a reboot. */
+ display.dptxport[0].tunnel_drive_count = 4;
+ display.dptxport[0].link_rate = 0x82;
+ display.dptxport[0].pending_link_rate = 0x82;
  link_trains = true;
  CHECK(dcp_dptx_connect_oob(&device, 0) == 0);
  CHECK(display.dptxport[0].connected && fw_hpd && fw_display && connects == 3);
+ CHECK(display.dptxport[0].tunnel_drive_count == 0);
+ CHECK(display.dptxport[0].link_rate == 0);
+ CHECK(display.dptxport[0].pending_link_rate == 0);
  printf("case withdrawn-link complete\n");
 
  /*
@@ -1014,13 +1025,17 @@ struct apple_dcp {
  struct { int iomfb_method_profile; } hw;
  void *dev, *avep, *hdmi_hpd;
  int external_lock, hpd_mutex;
- struct delayed_work typec_reconnect_wq, placeholder_edid_wq, swap_watchdog_wq;
+ struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq, swap_watchdog_wq;
  struct completion typec_iomfb_hpd_ready;
  struct dptx_port dptxport[2];
  struct apple_connector *connector;
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, t6040_relinking;
+ /* The fixed-HDMI standby hold; these Type-C cases never take it. */
+ bool hdmi_off_ready, hdmi_crtc_off;
+ int hdmi_off_lock;
+ void *active_typec_route;
  u64 external_crtc_generation, typec_unplugs, crtc_unplugs;
 };
 struct platform_device { struct apple_dcp *data; };
@@ -1786,6 +1801,10 @@ static bool __attribute__((unused)) dcp_t6041_ext_enabled(void)
 /* Nor a T8132 processor of either backend. */
 static bool __attribute__((unused)) apple_t8132_firmware_path(void)
 { assert(!"T8132 DCP in a J700 scenario"); return false; }
+static bool __attribute__((unused)) apple_t8132_dcp_m4_ready(const struct device_node *n)
+{ (void)n; assert(!"T8132 DCP in a J700 scenario"); return false; }
+static bool __attribute__((unused)) apple_t8132_dcpext_m4_ready(const struct device_node *n)
+{ (void)n; assert(!"T8132 dcpext in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcpext_v27_2(const struct device_node *n)
 { (void)n; assert(!"T8132 dcpext in a J700 scenario"); return false; }
 static bool __attribute__((unused)) apple_t8132_dcp_v27_2(const struct device_node *n)

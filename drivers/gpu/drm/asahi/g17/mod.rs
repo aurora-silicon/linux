@@ -951,8 +951,8 @@ impl Firmware {
     fn note_submission(&mut self) -> Result {
         let now = now_ns();
         self.primary.state.shared.note_submitter();
-        self.port.note_gpu_activity();
-        self.primary.state.shared.note_gpu_activity();
+        self.port.note_gpu_activity_at(now);
+        self.primary.state.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, fence::waiters());
         self.effort.note_compute_waiters(now, fence::compute_waiters());
@@ -2032,7 +2032,13 @@ impl Shared {
     /// context.
     pub(super) fn note_gpu_activity(self: &Arc<Self>) {
         if self.governs && thermal::requested() {
-            self.governor_activity_ns.store(now_ns().max(1), Ordering::Release);
+            self.note_gpu_activity_at(now_ns());
+        }
+    }
+
+    pub(super) fn note_gpu_activity_at(self: &Arc<Self>, now: u64) {
+        if self.governs && thermal::requested() {
+            self.governor_activity_ns.store(now.max(1), Ordering::Release);
             self.queue_governor();
         }
     }
