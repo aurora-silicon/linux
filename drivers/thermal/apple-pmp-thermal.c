@@ -473,7 +473,9 @@ static int apple_pmp_sample(bool cpus_idle)
 	ret = apple_pmp_sample_all(&snapshot, &value);
 	ret = apple_pmp_gated_hold_sample(&pmp_thermal.hold,
 					  snapshot.finished_ns, &value, ret,
-					  cpus_idle);
+					  apple_pmp_die_idle(cpus_idle,
+							     pmp_thermal.power_error,
+							     pmp_thermal.rail_mw[2]));
 	was_confirmed = pmp_thermal.critical.confirmed;
 	apple_pmp_confirmation_sample(&pmp_thermal.critical, value, ret,
 				      snapshot.finished_ns);

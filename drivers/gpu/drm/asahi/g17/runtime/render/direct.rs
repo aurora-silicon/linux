@@ -53,7 +53,6 @@ struct DirectHost<'a> {
     port: &'a Port,
     render: Option<MutexGuard<'a, ()>>,
     m5_outer: Option<MutexGuard<'a, Option<(u32, u64, u64)>>>,
-    m5_claim: Option<&'a mut crate::g17::initdata::OuterClaim>,
     target: DirectTarget,
     generation: u64,
     activation: Option<(u16, u64)>,
@@ -168,9 +167,8 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
                 }
                 let render = self.render.as_ref().ok_or(EIO)?;
                 let m5_outer = self.m5_outer.as_ref().ok_or(EIO)?;
-                let claim = self.m5_claim.as_deref_mut().ok_or(EIO)?;
                 self.port
-                    .expose_m5_render_pair(render, m5_outer, room, claim, next)
+                    .expose_m5_render_pair(render, m5_outer, room, next)
             }
         }
     }
@@ -480,9 +478,6 @@ impl Backend {
         };
         let mut activation = None;
         let mut recovery_started = false;
-        // Declared outside the publication closure so any unspent M5 outer claim drops
-        // after `m5_outer` and `render` are released (dropping an unspent claim can wake fences).
-        let mut m5_claim = None;
         let result = (|| {
             let pair = loan.pair.as_mut().ok_or(EIO)?;
             let alloc = Allocator {
@@ -501,8 +496,7 @@ impl Backend {
             }
             let m5_outer = m5.then(|| port.m5_outer_lock());
             let target = if let Some(guard) = m5_outer.as_ref() {
-                let (room, claim) = port.reserve_m5_render_locked(guard, priority)?;
-                m5_claim = Some(claim);
+                let room = port.observe_m5_render_locked(guard, priority)?;
                 DirectTarget::M5(room)
             } else {
                 DirectTarget::Legacy(port.observe_render_room(&render, priority)?.ok_or(EBUSY)?)
@@ -529,7 +523,6 @@ impl Backend {
                 port,
                 render: Some(render),
                 m5_outer,
-                m5_claim: m5_claim.as_mut(),
                 target,
                 generation,
                 activation: None,
@@ -557,7 +550,6 @@ impl Backend {
             }
             Ok(())
         })();
-        drop(m5_claim);
         // The collector of the observation the return may owe, taken without waiting.
         let mut collector = None;
         let returned = {

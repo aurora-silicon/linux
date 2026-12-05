@@ -6,12 +6,14 @@ Runs the production `render_barriers()` through the arguments `Pair::publish()` 
 (`queue/render.rs`), with the production pair count (`pairs::select_board()`,
 `pairs::per_owner()`), for a board of each cluster count and for one without an M5 board.
 
-`fragment_busy` drains only the fragment work of the pair a partial render runs on. A fragment
-wait for a render of another pair therefore also holds the tiling kick. With several pairs per
-queue a compute wait or a same-VM attachment overlap can stand for such a render while one of the
-queue's other pairs holds a render that has not retired, and they hold it as well. With one pair
-per queue (A18 Pro, one- and two-cluster M5), or while the other pairs are idle, they stay on the
-fragment kick, so that tiling overlaps them, and without `fragment_busy` nothing is promoted.
+`fragment_busy` drains only the fragment work of the pair a partial render runs on, and a pair's
+fragment ring is pipelined: a fragment kick starts while its ring predecessor's last tiles still
+run. A fragment wait for a render therefore also holds the tiling kick, on the render's own pair
+as on another. With several pairs per queue a compute wait or a same-VM attachment overlap can
+stand for a render of another pair while one of the queue's other pairs holds a render that has
+not retired, and they hold it as well. With one pair per queue (A18 Pro, one- and two-cluster M5),
+or while the other pairs are idle, they stay on the fragment kick, so that tiling overlaps them,
+and without `fragment_busy` nothing is promoted.
 
 Each `--mutation` widens or drops one of these promotions and must fail.
 """
@@ -146,7 +148,8 @@ fn main() {
             let mut dependencies = indirect();
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
             assert_eq!(fragment, [TILING, FRAGMENT, FRAGMENT_COMPUTE], "the fragment kick keeps every wait");
-            let mut expected = vec![(COMPUTE, class)];
+            // The earlier render of its own pair holds tiling whatever the count.
+            let mut expected = vec![(FRAGMENT, 2), (COMPUTE, class)];
             if several { expected.push((FRAGMENT_COMPUTE, class)); }
             assert_eq!(tiling, expected, "fragment-only compute wait, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
@@ -162,26 +165,29 @@ fn main() {
             dependencies.sibling_in_flight = false;
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
             assert_eq!(fragment, [TILING, FRAGMENT, FRAGMENT_COMPUTE, OTHER_OWNER]);
-            assert_eq!(tiling, [(COMPUTE, class)], "idle other pairs, {clusters:?} clusters");
+            assert_eq!(tiling, [(FRAGMENT, 2), (COMPUTE, class)], "idle other pairs, {clusters:?} clusters");
             dependencies.sibling_in_flight = true;
             // A fragment wait that names a render of another pair: every count promotes it.
             dependencies.render[1] = kick(OTHER_FRAGMENT);
             dependencies.render_count = 2;
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
             assert_eq!(fragment, [TILING, FRAGMENT, OTHER_FRAGMENT, FRAGMENT_COMPUTE, OTHER_OWNER]);
-            expected.insert(0, (OTHER_FRAGMENT, 2));
+            expected.insert(1, (OTHER_FRAGMENT, 2));
             assert_eq!(tiling, expected, "another pair's render, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
             // And whatever the other pairs hold.
             dependencies.sibling_in_flight = false;
-            assert_eq!(waits(&pair, pass, &dependencies).0, [(OTHER_FRAGMENT, 2), (COMPUTE, class)],
+            assert_eq!(waits(&pair, pass, &dependencies).0, [(FRAGMENT, 2), (OTHER_FRAGMENT, 2), (COMPUTE, class)],
                 "another pair's render beside idle other pairs, {clusters:?} clusters");
         }
     }
-    println!("PASS g17-render-partial-order: one pair per queue, or idle other pairs, tile beside compute waits and attachment overlaps");
+    println!("PASS g17-render-partial-order: tiling waits for every render a fragment wait names; one pair per queue, or idle other pairs, tile beside compute waits and attachment overlaps");
 }
 '''
 
+
+# The promotion of a render a fragment wait names, by its position in `render_barriers()`.
+RENDER_PROMOTION = 'if ordered_partial {'
 
 # name -> [(old, new)], each applied exactly once.
 MUTATIONS = {
@@ -200,11 +206,10 @@ MUTATIONS = {
     'compute-dropped': [('queue is busy.\n        if ordered_indirect {', 'queue is busy.\n        if false {')],
     'hazard-dropped': [('        fragment_count += 1;\n        if ordered_indirect {',
                         '        fragment_count += 1;\n        if false {')],
-    'render-dropped': [('if ordered_partial && dependency.qid() != own_fragment_qid {', 'if false {')],
-    'render-several-only': [('if ordered_partial && dependency.qid() != own_fragment_qid {',
-                             'if ordered_indirect && dependency.qid() != own_fragment_qid {')],
-    # The pair's own renders hold tiling, or boards whose firmware does not drain promote.
-    'own-pair-promoted': [('if ordered_partial && dependency.qid() != own_fragment_qid {', 'if ordered_partial {')],
+    'render-dropped': [(RENDER_PROMOTION, 'if false {')],
+    'render-several-only': [(RENDER_PROMOTION, 'if ordered_indirect {')],
+    # The pair's own renders no longer hold tiling, or boards whose firmware does not drain promote.
+    'own-pair-dropped': [(RENDER_PROMOTION, 'if ordered_partial && dependency.qid() != FRAGMENT {')],
     'undrained-promoted': [('            self.variant.fragment_busy,', '            true,')],
 }
 

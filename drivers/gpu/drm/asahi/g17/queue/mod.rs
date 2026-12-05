@@ -7,7 +7,7 @@ pub(crate) mod compute;
 pub(crate) mod render;
 
 use super::{
-    command::{Parser, UscWindow, Validated},
+    command::{Attachments, Parser, UscWindow, Validated, ATTACHMENT_KINDS},
     completion::{Completion, Destinations, PreparedPublication, Publication},
     context::{Context, WorkStateLease},
     dependency::{FailureLog, FailureRecord},
@@ -142,19 +142,29 @@ pub(crate) struct Queue<B: Backend> {
     /// The commands and VM pins of the ioctl being submitted, kept empty between
     /// ioctls so their room is allocated once ([`Self::prepare_submission`]).
     scratch: Scratch,
+    /// Persistent parser attachment lists, cleared by count on every submit ioctl
+    /// rather than zeroed on the stack.
+    attachments: [Attachments; ATTACHMENT_KINDS],
     // Closing the userspace queue releases admission even if firmware still
     // retains one of its execution contexts or installed physical graphs.
     _slot: admission::QueueSlot,
 }
 
-/// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. A validated command is over a kilobyte,
-/// so `pending` would need a high-order block of contiguous pages; neither needs them. Each
-/// userspace queue keeps its own, so they are charged to the caller.
+struct Pending {
+    command: Option<Validated>,
+    order: Order,
+    destinations: Option<Destinations>,
+    footprint: Option<Arc<super::hazard::Footprint>>,
+}
+
+/// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. Keeping each entry behind
+/// `Pending` lets `submit` and `enqueue` borrow it in place until `Packet::new`
+/// moves the command directly into the packet allocation.
 ///
 /// [`MAX_COMMANDS_PER_SUBMISSION`]: crate::file::MAX_COMMANDS_PER_SUBMISSION
 #[derive(Default)]
 struct Scratch {
-    pending: KVVec<(Validated, Order, Destinations)>,
+    pending: KVVec<Pending>,
     guards: KVVec<mmu::VmJobGuard>,
 }
 
@@ -204,6 +214,7 @@ impl<B: Backend> Queue<B> {
                 failures: [FailureRecord::new(), FailureRecord::new()],
                 failure_logs: [FailureLog::new()?, FailureLog::new()?],
                 scratch: Scratch::default(),
+                attachments <- Attachments::init_array(),
                 _slot: slot,
             }),
             GFP_KERNEL,
@@ -250,20 +261,20 @@ impl<B: Backend> Queue<B> {
     fn enqueue(
         &mut self,
         id: u64,
-        command: Validated,
-        order: Order,
+        entry: &mut Pending,
         guard: mmu::VmJobGuard,
         aggregate: &super::fence::Aggregate,
         work: Option<Arc<ChunkWork>>,
         inputs: &[file::SyncItem],
         shared_inputs: Option<&Arc<Inputs>>,
-        destinations: Destinations,
         batch_renders: u16,
     ) -> Result {
-        let engine = Engine::of(&command);
+        let command = entry.command.as_ref().ok_or(EIO)?;
+        let order = entry.order;
+        let engine = Engine::of(command);
         let index = engine.index();
         let other = 1 - index;
-        if let Validated::Render { ray_query, .. } = &command {
+        if let Validated::Render { ray_query, .. } = command {
             let blocks = self
                 .backend
                 .render_scs_blocks(ray_query.map(|stage| stage.scratch.pages()))?;
@@ -271,10 +282,15 @@ impl<B: Backend> Queue<B> {
                 return Err(EINVAL);
             }
         }
+        let query_access = match command {
+            Validated::Compute { query_access, .. } => *query_access,
+            Validated::Render { .. } => true,
+        };
         self.prune_frontier(index);
         self.prune_frontier(other);
         if engine == Engine::Compute {
-            self.ensure_compute(&command)?;
+            let command = entry.command.as_ref().ok_or(EIO)?;
+            self.ensure_compute(command)?;
         }
         // Only convert inputs when no independent host-prefix wait could keep
         // the retained source bookkeeping queued behind an external signal.
@@ -284,11 +300,8 @@ impl<B: Backend> Queue<B> {
         // Ring order completes a converted input only if a kick waits for its
         // ring predecessor; without that, keep the input's completion wait.
         let host_waits = self.backend.host_producer_waits();
+        let destinations = entry.destinations.take().ok_or(EIO)?;
         let has_outputs = destinations.has_outputs();
-        let query_access = match &command {
-            Validated::Compute { query_access, .. } => *query_access,
-            Validated::Render { .. } => true,
-        };
         let sources = if !host_waits
             && engine == Engine::Compute
             && !inputs.is_empty()
@@ -468,9 +481,10 @@ impl<B: Backend> Queue<B> {
         let packet = Packet::new(
             id,
             self.context.clone(),
-            command,
+            &mut entry.command,
             order,
             completion,
+            entry.footprint.take(),
             batch_renders,
             checked_inputs,
             command_inputs,
@@ -522,7 +536,7 @@ impl<B: Backend> Queue<B> {
             .vm()
             .retain_first_job()
             .map_err(|error| refused("pinning the VM", error))?;
-        let mut parser = Parser::new(bytes);
+        let mut parser = Parser::new(bytes, &mut self.attachments);
         // All historical ordinals use the same entry counters; publication
         // starts only after the entire ioctl has been validated and pinned.
         let base = self.sequence;
@@ -560,14 +574,27 @@ impl<B: Backend> Queue<B> {
                     .map_err(|error| refused("narrowing to its tiling prefixes", error))?;
             }
             preceding[engine.index()] += 1;
-            let destinations = match &payload {
-                Validated::Render { timestamps, .. } => Destinations::resolve(objects, timestamps),
-                Validated::Compute { timestamps, .. } => {
-                    Destinations::resolve(objects, core::slice::from_ref(timestamps))
-                }
-            }
-            .map_err(|error| refused("its timestamp destinations", error))?;
-            pending.push((payload, order, destinations), GFP_KERNEL_ACCOUNT)?;
+            let destinations = command
+                .payload
+                .resolve_timestamps(objects)
+                .map_err(|error| refused("its timestamp destinations", error))?;
+            let footprint = match (&payload, command.payload.fragment_attachments()) {
+                (Validated::Render { pass, .. }, Some(attachments)) => self
+                    .context
+                    .vm()
+                    .render_footprint(attachments, pass.whole_attachments)
+                    .map_err(|error| refused("its render footprint", error))?,
+                _ => None,
+            };
+            pending.push(
+                Pending {
+                    command: Some(payload),
+                    order,
+                    destinations: Some(destinations),
+                    footprint,
+                },
+                GFP_KERNEL_ACCOUNT,
+            )?;
         }
         parser.finish()?;
         // Every accepted command pins the VM before any command is enqueued.
@@ -655,23 +682,31 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let batch_renders = u16::try_from(
                 pending
                     .iter()
-                    .filter(|(command, _, _)| matches!(command, Validated::Render { .. }))
+                    .filter(|entry| matches!(entry.command, Some(Validated::Render { .. })))
                     .count(),
             )
             .unwrap_or(u16::MAX);
             let has_render = batch_renders != 0;
             let compute_only = !has_render && !pending.is_empty();
-            if super::timeout::select_submission(pending.iter().map(|(cmd, _, _)| cmd.long_job())) {
-                for (command, _, _) in pending.iter_mut() {
-                    command.allow_long_job();
+            if super::timeout::select_submission(
+                pending
+                    .iter()
+                    .filter_map(|entry| entry.command.as_ref().map(Validated::long_job)),
+            ) {
+                for entry in pending.iter_mut() {
+                    if let Some(command) = &mut entry.command {
+                        command.allow_long_job();
+                    }
                 }
             }
             // Room for every command's frontier entry, so that running out of memory fails
             // the submission before any of it is queued. Userspace sets the frontier's
             // length, so its memory is charged to the caller.
             let mut room = [0; 2];
-            for (command, _, _) in pending.iter() {
-                room[Engine::of(command).index()] += 1;
+            for entry in pending.iter() {
+                if let Some(command) = &entry.command {
+                    room[Engine::of(command).index()] += 1;
+                }
             }
             for (frontier, room) in self.frontiers.iter_mut().zip(room) {
                 frontier.reserve(room)?;
@@ -688,9 +723,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 let mut current: Option<Arc<ChunkWork>> = None;
                 let mut chunk_len = 0usize;
                 let mut prev_has_outputs = false;
-                for (command, _, destinations) in pending.iter() {
-                    let query_access =
-                        matches!(command, Validated::Compute { query_access: true, .. });
+                for entry in pending.iter() {
+                    let query_access = matches!(
+                        entry.command,
+                        Some(Validated::Compute { query_access: true, .. })
+                    );
                     if current.is_none() {
                         let lease = Arc::new(
                             WorkStateLease::deferred(self.context.clone())?,
@@ -711,7 +748,10 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     }
                     work_states.push(current.as_ref().ok_or(EIO)?.clone(), GFP_KERNEL)?;
                     chunk_len += 1;
-                    prev_has_outputs = destinations.has_outputs();
+                    prev_has_outputs = entry
+                        .destinations
+                        .as_ref()
+                        .is_some_and(Destinations::has_outputs);
                 }
                 if has_render {
                     self.context.note_render();
@@ -726,10 +766,16 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 // visible, only a command that declares a visible completion is waited for there.
                 let visible_required = self.backend.firmware_sources_need_visible_completion();
                 let firmware_source = pending.len() == 1
-                    && matches!(&pending[0].0, Validated::Compute { visible_completion, .. }
-                        if *visible_completion || !visible_required)
-                    && !pending[0].2.has_outputs()
-                    && !self.has_pending_publication(&pending[0].1);
+                    && matches!(
+                        &pending[0].command,
+                        Some(Validated::Compute { visible_completion, .. })
+                            if *visible_completion || !visible_required
+                    )
+                    && !pending[0]
+                        .destinations
+                        .as_ref()
+                        .is_some_and(Destinations::has_outputs)
+                    && !self.has_pending_publication(&pending[0].order);
                 let work = Arc::new(
                     WorkStateLease::deferred(self.context.clone())?,
                     GFP_KERNEL,
@@ -742,18 +788,16 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let shared_inputs =
                 Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()))?;
             let mut work_states = work_states.into_iter();
-            for (command, order, destinations) in pending.drain_all() {
+            for entry in pending.iter_mut() {
                 let guard = guards.next().ok_or(EIO)?;
                 self.enqueue(
                     id,
-                    command,
-                    order,
+                    entry,
                     guard,
                     &aggregate,
                     work_states.next(),
                     outputs.inputs(),
                     shared_inputs.as_ref(),
-                    destinations,
                     batch_renders,
                 )?;
                 enqueued += 1;

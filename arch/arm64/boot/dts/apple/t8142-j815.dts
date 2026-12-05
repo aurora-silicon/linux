@@ -417,6 +417,44 @@
 	status = "okay";
 };
 
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0x56-0x59). Only its peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+	status = "okay";
+};
+
+/*
+ * ADT /arm-io/aop-spmi0/stockholm-spmi (nfccModel 0x60, USID 9): Stockholm NFC
+ * controller. Interrupts 224-230 sit on aop-spmi0 (error 227, host-wake 229,
+ * data-ready 230) and VEN is controlled through SMC low-pin gp0e (0x00800000).
+ */
+&smc {
+	smc_gpio_low: gpio-low {
+		compatible = "apple,smc-low-gpio";
+		gpio-controller;
+		#gpio-cells = <2>;
+		apple,output-templates = <0xe 0x00800000>;
+	};
+};
+
+&aop_spmi0 {
+	status = "okay";
+
+	stockholm: nfc@9 {
+		compatible = "apple,stockholm-nci";
+		reg = <9 SPMI_USID>;
+		interrupt-parent = <&aop_spmi0>;
+		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+			     <230 IRQ_TYPE_EDGE_RISING>,
+			     <227 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "host-wake", "data-ready", "error";
+		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+	};
+};
+
 /* The port controllers follow the sleep's command rules (tipd: woken first, read at intervals) */
 &hpm0 {
 	apple,sleep-ssps-rules;

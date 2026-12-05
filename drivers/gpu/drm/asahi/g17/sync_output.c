@@ -44,11 +44,17 @@ asahi_g17_signals_new(const struct asahi_g17_signal_spec *syncs,
 		     size_t count, size_t anchor, int *error)
 {
 	struct asahi_g17_signal_bundle *bundle;
+	struct drm_syncobj *anchor_syncobj;
 	size_t i;
 
 	*error = -EINVAL;
 	if (!count || anchor >= count || !syncs[anchor].point)
 		return NULL;
+	anchor_syncobj = syncs[anchor].syncobj;
+	if (!anchor_syncobj) {
+		*error = -ENOENT;
+		return NULL;
+	}
 	*error = -ENOMEM;
 	bundle = kzalloc(struct_size(bundle, targets, count), GFP_KERNEL);
 	if (!bundle)
@@ -58,10 +64,13 @@ asahi_g17_signals_new(const struct asahi_g17_signal_spec *syncs,
 	for (i = 0; i < count; ++i) {
 		struct asahi_g17_signal_target *target = &bundle->targets[i];
 		target->syncobj = syncs[i].syncobj;
-		if (target->syncobj)
-			drm_syncobj_get(target->syncobj);
 		if (!target->syncobj) {
 			*error = -ENOENT;
+			goto fail;
+		}
+		drm_syncobj_get(target->syncobj);
+		if (i != anchor && target->syncobj == anchor_syncobj) {
+			*error = -EINVAL;
 			goto fail;
 		}
 		target->point = syncs[i].point;
@@ -69,17 +78,6 @@ asahi_g17_signals_new(const struct asahi_g17_signal_spec *syncs,
 			target->chain = dma_fence_chain_alloc();
 			if (!target->chain)
 				goto fail;
-		}
-		if (i != anchor && target->syncobj == bundle->targets[anchor].syncobj) {
-			*error = -EINVAL;
-			goto fail;
-		}
-	}
-	/* The anchor may follow the other outputs. Reject aliases in either order. */
-	for (i = 0; i < count; ++i) {
-		if (i != anchor && bundle->targets[i].syncobj == bundle->targets[anchor].syncobj) {
-			*error = -EINVAL;
-			goto fail;
 		}
 	}
 	*error = 0;

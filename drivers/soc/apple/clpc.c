@@ -81,6 +81,8 @@ enum apple_clpc_rail {
  */
 #define APPLE_CLPC_GPU_CAP_STEPS	8
 #define APPLE_CLPC_GPU_CAP_MIN_DIV	4
+#define APPLE_CLPC_GPU_CAP_MAX_LEVEL \
+	(APPLE_CLPC_GPU_CAP_STEPS - APPLE_CLPC_GPU_CAP_STEPS / APPLE_CLPC_GPU_CAP_MIN_DIV)
 
 /* Why the last vote was cast, for debugfs */
 #define APPLE_CLPC_REASON_CPU		BIT(0)
@@ -103,7 +105,9 @@ enum apple_clpc_rail {
  * @gpu_demand: streaming GPU work requests @gpu
  * @gpu: state of each rail for streaming GPU work
  * @gpu_max: optional per-rail ceiling for DT GPU busy-share ladders when
- *	higher than @map top and @gpu; 0 uses @map/@gpu
+ *	higher than @map top and @gpu; 0 uses @map/@gpu. Its fabric state is
+ *	also the fabric floor while reported GPU work and ANE work are both in
+ *	flight
  * @gpu_sustain_ms: time graphics stays powered without a break before it
  *	counts as streaming, see apple_clpc_gpu_streaming(); 0 counts it at once
  * @pmp_backoff: release that GPU floor while the PMP, voter agent
@@ -205,6 +209,12 @@ struct apple_clpc_gpu {
 	struct delayed_work *wake;
 	/* Power cap in mW for the GPU's own budget, 0 for none (READ_ONCE) */
 	unsigned int cap_mw;
+	/*
+	 * Reduction steps taken below the target (0 when uncapped or at the
+	 * target, up to APPLE_CLPC_GPU_CAP_MAX_LEVEL at the minimum cap), for
+	 * GPU drivers that cap by discrete P-state ceiling (READ_ONCE).
+	 */
+	unsigned int cap_level;
 };
 
 /* One ANE publisher, with storage surviving provider removal. */
@@ -332,6 +342,7 @@ struct apple_clpc {
 
 /* Protect publication/removal of provider drvdata, never a submission path. */
 static DEFINE_MUTEX(apple_clpc_clients_lock);
+static bool apple_clpc_driver_probed;
 
 static void apple_clpc_gpu_free(struct kref *ref)
 {
@@ -414,6 +425,27 @@ unsigned int apple_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu)
 }
 EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap);
 
+/**
+ * apple_clpc_gpu_power_cap_level() - Low-power GPU cap reduction level
+ * @gpu: the GPU input, from apple_clpc_gpu_get()
+ * @max_level: receives the maximum reduction level when non-NULL
+ *
+ * For GPU drivers that regulate performance by discrete state ceilings rather
+ * than a firmware milliwatt budget: returns 0 when the GPU is not reduced
+ * (outside the low-power profile or at the initial target), rising up to
+ * *@max_level as the low-power loop steps the GPU cap down to its minimum.
+ *
+ * Return: the current reduction level (0..*@max_level).
+ */
+unsigned int apple_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
+					    unsigned int *max_level)
+{
+	if (max_level)
+		*max_level = APPLE_CLPC_GPU_CAP_MAX_LEVEL;
+	return gpu ? READ_ONCE(gpu->cap_level) : 0;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_gpu_power_cap_level);
+
 void apple_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	if (gpu) {
@@ -431,6 +463,7 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	struct apple_clpc *clpc;
 	struct device_link *link;
 	bool fallback = false;
+	bool standalone;
 	int ret = -EPROBE_DEFER;
 
 	*out = NULL;
@@ -448,13 +481,15 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 	if (!np)
 		return of_find_property(dev->of_node, "apple,clpc", NULL) ? -EINVAL : 0;
+	standalone = of_device_is_compatible(np, "apple,clpc");
 	if (!of_device_is_compatible(np, "apple,t6041-max-clpc") &&
 	    !of_device_is_compatible(np, "apple,t6041-clpc") &&
 	    !of_device_is_compatible(np, "apple,t6050-clpc") &&
 	    !of_device_is_compatible(np, "apple,t8132-clpc") &&
 	    !of_device_is_compatible(np, "apple,t8140-clpc") &&
 	    !of_device_is_compatible(np, "apple,t8142-clpc") &&
-	    !of_device_is_compatible(np, "apple,t8152-clpc")) {
+	    !of_device_is_compatible(np, "apple,t8152-clpc") &&
+	    !standalone) {
 		of_node_put(np);
 		return -EINVAL;
 	}
@@ -463,13 +498,54 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 		of_node_put(np);
 		return 0;
 	}
+	/*
+	 * A standalone CLPC node ("apple,clpc") only provides an optional
+	 * low-power GPU cap when apple,low-power-gpu-cap and a low-power
+	 * platform profile (populated via apple,low-power-frequency-max-mhz)
+	 * are available and the provider binds. Never turn an unavailable
+	 * standalone profile into a GPU probe dependency.
+	 */
+	if (standalone) {
+		u32 mhz = 0;
+
+		if (!IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE) ||
+		    !of_property_read_bool(np, "apple,low-power-gpu-cap") ||
+		    of_property_read_u32(np, "apple,low-power-frequency-max-mhz", &mhz) ||
+		    !mhz) {
+			of_node_put(np);
+			return 0;
+		}
+	}
 	provider = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!provider)
-		return ret;
+		return standalone ? 0 : ret;
 	if (fallback && !device_is_bound(&provider->dev)) {
 		put_device(&provider->dev);
 		return 0;
+	}
+	if (standalone) {
+		bool available;
+
+		if (!device_is_bound(&provider->dev)) {
+			put_device(&provider->dev);
+			return READ_ONCE(apple_clpc_driver_probed) ? 0 : -EPROBE_DEFER;
+		}
+		/*
+		 * Verify a bound standalone provider carries a usable GPU
+		 * handle before creating a managed device link; the driver
+		 * core owns teardown of DL_FLAG_AUTOREMOVE_CONSUMER links.
+		 */
+		mutex_lock(&apple_clpc_clients_lock);
+		clpc = dev_get_drvdata(&provider->dev);
+		available = clpc && clpc->gpu &&
+			    refcount_read(&clpc->gpu->ref.refcount) == 1;
+		mutex_unlock(&apple_clpc_clients_lock);
+		if (!available) {
+			put_device(&provider->dev);
+			return 0;
+		}
+		ret = 0;
 	}
 	link = device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
 	if (!link) {
@@ -478,10 +554,14 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 	mutex_lock(&apple_clpc_clients_lock);
 	clpc = dev_get_drvdata(&provider->dev);
-	if (clpc && clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
-		kref_get(&clpc->gpu->ref);
-		*out = clpc->gpu;
-		ret = 0;
+	if (clpc) {
+		if (clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
+			kref_get(&clpc->gpu->ref);
+			*out = clpc->gpu;
+			ret = 0;
+		} else if (!clpc->gpu) {
+			ret = 0;
+		}
 	}
 	mutex_unlock(&apple_clpc_clients_lock);
 	put_device(&provider->dev);
@@ -643,17 +723,24 @@ static void apple_clpc_ane_detach(struct apple_clpc_ane *ane)
 	spin_unlock_irqrestore(&ane->lock, flags);
 }
 
-/* Called under sample_lock, like the CPU and GPU demand inputs. */
-static bool apple_clpc_ane_input_demand(struct apple_clpc *clpc, unsigned int *demand)
+/*
+ * Called under sample_lock, like the CPU and GPU demand inputs. Returns
+ * whether ANE work ran since the last sample; *@running says whether a
+ * request is still in flight now.
+ */
+static bool apple_clpc_ane_input_demand(struct apple_clpc *clpc, unsigned int *demand,
+					bool *running)
 {
 	struct apple_clpc_ane *ane = clpc->ane;
 	unsigned long flags;
 	unsigned int rail;
 	bool active;
 
+	*running = false;
 	if (!ane)
 		return false;
 	spin_lock_irqsave(&ane->lock, flags);
+	*running = ane->active;
 	active = ane->active || ane->pending;
 	ane->pending = false;
 	spin_unlock_irqrestore(&ane->lock, flags);
@@ -1263,6 +1350,21 @@ static unsigned int apple_clpc_gpu_cap_delta(const struct apple_clpc *clpc)
 	return max(clpc->low_power_mw / APPLE_CLPC_GPU_CAP_STEPS, 1U);
 }
 
+static unsigned int apple_clpc_gpu_cap_level_of(const struct apple_clpc *clpc,
+						unsigned int cap)
+{
+	unsigned int target = clpc->low_power_mw;
+	unsigned int min_cap, span;
+
+	if (!cap || !target || cap >= target)
+		return 0;
+	min_cap = max(target / APPLE_CLPC_GPU_CAP_MIN_DIV, 1U);
+	if (cap <= min_cap)
+		return APPLE_CLPC_GPU_CAP_MAX_LEVEL;
+	span = target - min_cap;
+	return DIV_ROUND_CLOSEST((target - cap) * APPLE_CLPC_GPU_CAP_MAX_LEVEL, span);
+}
+
 /*
  * The GPU's share of a new reading's @step (see apple_clpc_gpu_power_cap()):
  * without apple,low-power-gpu-cap or outside the power-limited low-power
@@ -1278,6 +1380,7 @@ static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 		return step;
 	if (!clpc->gpu_power_cap || !apple_clpc_power_limited(clpc)) {
 		WRITE_ONCE(gpu->cap_mw, 0);
+		WRITE_ONCE(gpu->cap_level, 0);
 		return step;
 	}
 	cap = READ_ONCE(gpu->cap_mw) ?: clpc->low_power_mw;
@@ -1288,6 +1391,7 @@ static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 		step = 0;
 	}
 	WRITE_ONCE(gpu->cap_mw, cap);
+	WRITE_ONCE(gpu->cap_level, apple_clpc_gpu_cap_level_of(clpc, cap));
 	return step;
 }
 
@@ -1295,14 +1399,16 @@ static int apple_clpc_gpu_cap_down(struct apple_clpc *clpc, int step)
 static void apple_clpc_gpu_cap_up(struct apple_clpc *clpc)
 {
 	struct apple_clpc_gpu *gpu = clpc->gpu;
-	unsigned int cap;
+	unsigned int cap, next;
 
 	if (!gpu)
 		return;
 	cap = READ_ONCE(gpu->cap_mw);
-	if (cap && cap < clpc->low_power_mw)
-		WRITE_ONCE(gpu->cap_mw, min(cap + apple_clpc_gpu_cap_delta(clpc),
-					    clpc->low_power_mw));
+	if (cap && cap < clpc->low_power_mw) {
+		next = min(cap + apple_clpc_gpu_cap_delta(clpc), clpc->low_power_mw);
+		WRITE_ONCE(gpu->cap_mw, next);
+		WRITE_ONCE(gpu->cap_level, apple_clpc_gpu_cap_level_of(clpc, next));
+	}
 }
 
 /*
@@ -1435,6 +1541,7 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	unsigned long now = jiffies;
 	unsigned int i, rail;
 	u32 reason = 0, floor = 0;
+	bool ane_running = false;
 
 	atomic_set(&clpc->idle_armed, 0);
 	clpc->samples++;
@@ -1457,8 +1564,19 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 				reason |= APPLE_CLPC_REASON_CPU;
 		if (apple_clpc_gpu_input_demand(clpc->hw, clpc->gpu, demand))
 			reason |= APPLE_CLPC_REASON_HOST_GPU;
-		if (apple_clpc_ane_input_demand(clpc, demand))
+		if (apple_clpc_ane_input_demand(clpc, demand, &ane_running))
 			reason |= APPLE_CLPC_REASON_ANE;
+		/*
+		 * GPU and ANE work in flight together share the fabric: outside
+		 * the low-power profile, lift it to the top state the GPU ladder
+		 * may use, whatever share of the GPU is busy. A request that
+		 * finished before this sample does not overlap the GPU work.
+		 */
+		if ((reason & APPLE_CLPC_REASON_HOST_GPU) && ane_running &&
+		    !READ_ONCE(clpc->low_power))
+			demand[APPLE_CLPC_SOC] =
+				max(demand[APPLE_CLPC_SOC],
+				    (unsigned int)clpc->hw->gpu_max[APPLE_CLPC_SOC]);
 		apple_clpc_ane_cluster(clpc, reason & APPLE_CLPC_REASON_ANE, now);
 		if (clpc->gpu_pmgr) {
 			/* Both run every sample: each tracks state across samples. */
@@ -1819,8 +1937,10 @@ static void apple_clpc_stop(void *data)
 	 * The GPU's reference outlives this device: with the loop halted nothing
 	 * steps the cap again, so drop it rather than leave the last one held.
 	 */
-	if (clpc->gpu)
+	if (clpc->gpu) {
 		WRITE_ONCE(clpc->gpu->cap_mw, 0);
+		WRITE_ONCE(clpc->gpu->cap_level, 0);
+	}
 	/* The SMC keeps this mode after the driver's profile state is gone. */
 	mutex_lock(&clpc->sample_lock);
 	if ((clpc->high_power && clpc->high_power_sent) ||
@@ -2011,7 +2131,9 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 	struct apple_clpc *clpc = dev_get_drvdata(dev);
 	bool high = clpc->high_power && profile == PLATFORM_PROFILE_PERFORMANCE;
 	bool low = clpc->low_power_notice && profile == PLATFORM_PROFILE_LOW_POWER;
+	bool low_profile = profile == PLATFORM_PROFILE_LOW_POWER;
 	bool need_work;
+	unsigned int i;
 
 	mutex_lock(&clpc->sample_lock);
 	/*
@@ -2029,7 +2151,12 @@ static int apple_clpc_profile_set(struct device *dev, enum platform_profile_opti
 		}
 	}
 	WRITE_ONCE(clpc->profile, profile);
-	WRITE_ONCE(clpc->low_power, profile == PLATFORM_PROFILE_LOW_POWER);
+	if (low_profile != clpc->low_power) {
+		WRITE_ONCE(clpc->low_power, low_profile);
+		for (i = 0; i < clpc->nr_clusters; i++)
+			clpc->clusters[i].max_khz = 0;
+		clpc->power_mw = -1;
+	}
 	/* Apply profile ceilings right away so userspace sees the change immediately. */
 	clpc->power_next = jiffies;
 	if (!READ_ONCE(clpc->stopped) && clpc->low_power_khz) {
@@ -2262,23 +2389,24 @@ static int apple_clpc_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV,
 				     "parent is not a PMC and no platform profile is available\n");
 
+	/*
+	 * Allocate the GPU handle for PMC-backed GPU demand or a standalone
+	 * low-power GPU cap (apple,low-power-gpu-cap).
+	 */
+	if ((clpc->has_pmc && (clpc->hw->gpu_input || clpc->hw->gpu_dense)) ||
+	    clpc->gpu_power_cap) {
+		clpc->gpu = kzalloc_obj(*clpc->gpu);
+		if (!clpc->gpu)
+			return -ENOMEM;
+		kref_init(&clpc->gpu->ref);
+		spin_lock_init(&clpc->gpu->lock);
+		ret = devm_add_action_or_reset(dev, apple_clpc_gpu_owner_put, clpc->gpu);
+		if (ret)
+			return ret;
+	}
+
 	if (clpc->has_pmc) {
 		apple_clpc_cpu_top_init(clpc);
-		/* T6040 firmware keeps GFX powered for its whole lifetime. A separate
-		 * host publication/idle input, not that supplier state, drives demand;
-		 * the T8132 and M5 (T8142) GPU drivers report through the same input.
-		 * On T8140 the same input counts submissions for dense light work.
-		 */
-		if (clpc->hw->gpu_input || clpc->hw->gpu_dense) {
-			clpc->gpu = kzalloc_obj(*clpc->gpu);
-			if (!clpc->gpu)
-				return -ENOMEM;
-			kref_init(&clpc->gpu->ref);
-			spin_lock_init(&clpc->gpu->lock);
-			ret = devm_add_action_or_reset(dev, apple_clpc_gpu_owner_put, clpc->gpu);
-			if (ret)
-				return ret;
-		}
 		if (clpc->hw->ane[APPLE_CLPC_DCS] || clpc->hw->ane[APPLE_CLPC_SOC]) {
 			clpc->ane = kzalloc_obj(*clpc->ane);
 			if (!clpc->ane)
@@ -2398,7 +2526,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	 * Dense counting needs no extra sample, and one taken as each frame of a
 	 * frame-paced client starts finds its CPUs busy and votes their fabric.
 	 */
-	if (clpc->gpu && !clpc->hw->gpu_demand)
+	if (clpc->has_pmc && clpc->gpu && !clpc->hw->gpu_demand)
 		clpc->gpu->wake = &clpc->work;
 
 	if (clpc->ane)
@@ -2494,8 +2622,10 @@ static int apple_clpc_resume(struct device *dev)
 	clpc->power_mw = -1;
 	for (i = 0; i < clpc->nr_clusters; i++)
 		clpc->clusters[i].max_khz = 0;
-	if (clpc->gpu && READ_ONCE(clpc->gpu->cap_mw))
+	if (clpc->gpu && READ_ONCE(clpc->gpu->cap_mw)) {
 		WRITE_ONCE(clpc->gpu->cap_mw, clpc->low_power_mw);
+		WRITE_ONCE(clpc->gpu->cap_level, 0);
+	}
 	clpc->power_next = jiffies;
 	WRITE_ONCE(clpc->stopped, false);
 	apple_clpc_queue(clpc, true);
@@ -2906,6 +3036,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	struct apple_clpc_cluster cl = {};
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
 	struct apple_clpc_ane ane = {};
+	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
@@ -2977,7 +3108,7 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 
 	apple_clpc_ane_set_active(&ane, true);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 5u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 2u);
 
@@ -2999,6 +3130,7 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
 	unsigned long now = 100, hold = msecs_to_jiffies(APPLE_CLPC_HOLD_MS);
+	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	spin_lock_init(&ane.lock);
@@ -3006,19 +3138,19 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	clpc->hw = &apple_clpc_hw_t8140;
 	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
-	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	apple_clpc_ane_set_active(&ane, true);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 4u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS], now), 4u);
 	/* Demand continues across samples, without another publication. */
 	now += hold;
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS], now), 4u);
 	apple_clpc_ane_set_active(&ane, false);
 	memset(demand, 0, sizeof(demand));
-	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS],
 					      now + hold - 1), 4u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_vote(&vote, demand[APPLE_CLPC_DCS],
@@ -3026,9 +3158,9 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	/* A request completing before the worker runs still earns the hold. */
 	apple_clpc_ane_set_active(&ane, true);
 	apple_clpc_ane_set_active(&ane, false);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 4u);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_GT(test, ane.updated_ns, 0ull);
 	KUNIT_EXPECT_EQ(test, ane.sequence, 4ull);
 	/*
@@ -3050,7 +3182,7 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
 	memset(demand, 0, sizeof(demand));
 	apple_clpc_ane_set_active(&ane, true);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 7u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
 	apple_clpc_ane_set_active(&ane, false);
@@ -3062,12 +3194,12 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
 	memset(demand, 0, sizeof(demand));
 	apple_clpc_ane_set_active(&ane, true);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 6u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 2u);
 	apple_clpc_ane_set_active(&ane, false);
 	memset(demand, 0, sizeof(demand));
-	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	/* T8152 holds DCS 7 and fabric 4 while ANE work is in flight. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_DCS], 7);
 	KUNIT_EXPECT_EQ(test, apple_clpc_hw_t8152.ane[APPLE_CLPC_SOC], 4);
@@ -3076,12 +3208,12 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
 	memset(demand, 0, sizeof(demand));
 	apple_clpc_ane_set_active(&ane, true);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 7u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 4u);
 	apple_clpc_ane_set_active(&ane, false);
 	memset(demand, 0, sizeof(demand));
-	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 }
 
 static void apple_clpc_ane_cluster_test(struct kunit *test)
@@ -3113,6 +3245,7 @@ static void apple_clpc_ane_states_test(struct kunit *test)
 	struct apple_clpc_ane ane = {};
 	unsigned int demand[APPLE_CLPC_RAILS] = { 5, 2 };
 	int states[APPLE_CLPC_RAILS] = { 4, 3 };
+	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	clpc->hw = &apple_clpc_hw_t8140;
@@ -3120,7 +3253,7 @@ static void apple_clpc_ane_states_test(struct kunit *test)
 	spin_lock_init(&ane.lock);
 	apple_clpc_ane_states_set(clpc, states);
 	apple_clpc_ane_set_active(&ane, true);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	/* ANE cannot lower a concurrent CPU/GPU request. */
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 5u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
@@ -3137,6 +3270,7 @@ static void apple_clpc_ane_no_provider_test(struct kunit *test)
 	struct apple_clpc_ane *ane = NULL;
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
 	struct device dev = {};
+	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_EXPECT_EQ(test, apple_clpc_ane_get(&dev, &ane), 0);
@@ -3144,7 +3278,7 @@ static void apple_clpc_ane_no_provider_test(struct kunit *test)
 	apple_clpc_ane_set_active(ane, true);
 	apple_clpc_ane_set_active(ane, false);
 	apple_clpc_ane_put(ane);
-	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 0u);
 }
@@ -3288,7 +3422,7 @@ static void apple_clpc_gpu_cap_test(struct kunit *test)
 	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
 	struct apple_clpc_gpu *gpu = kunit_kzalloc(test, sizeof(*gpu), GFP_KERNEL);
 	struct device_node smc_np = {};
-	unsigned int i;
+	unsigned int i, max_level = 0;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
@@ -3300,44 +3434,55 @@ static void apple_clpc_gpu_cap_test(struct kunit *test)
 	clpc->low_power = true;
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, &max_level), 0u);
+	KUNIT_EXPECT_EQ(test, max_level, (unsigned int)APPLE_CLPC_GPU_CAP_MAX_LEVEL);
 
 	clpc->smc_np = &smc_np;
 	/* Without apple,low-power-gpu-cap the steps stay the CPU's. */
 	gpu->active = true;
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, gpu->cap_level, 0u);
 	gpu->active = false;
 
 	clpc->gpu_power_cap = true;
 	/* An idle GPU keeps the cap at the target and leaves the step. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 5000u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 0u);
 
 	gpu->active = true;
 	for (i = 1; i <= 6; i++) {
 		KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), 0);
 		KUNIT_EXPECT_EQ(test, gpu->cap_mw, 5000u - i * 625u);
+		KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), i);
 	}
 	/* At a quarter of the target the step goes to the CPU clusters. */
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, -1), -1);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 1250u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 6u);
 	/* A step up or no step leaves the cap to apple_clpc_gpu_cap_up(). */
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 1), 1);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 1250u);
+	KUNIT_EXPECT_EQ(test, gpu->cap_level, 6u);
 	for (i = 1; i <= 6; i++) {
 		apple_clpc_gpu_cap_up(clpc);
 		KUNIT_EXPECT_EQ(test, gpu->cap_mw, 1250u + i * 625u);
+		KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(gpu, NULL), 6u - i);
 	}
 	apple_clpc_gpu_cap_up(clpc);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 5000u);
+	KUNIT_EXPECT_EQ(test, gpu->cap_level, 0u);
 
 	/* Leaving the low-power profile drops the cap. */
 	clpc->low_power = false;
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_cap_down(clpc, 0), 0);
 	KUNIT_EXPECT_EQ(test, gpu->cap_mw, 0u);
+	KUNIT_EXPECT_EQ(test, gpu->cap_level, 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(gpu), 0u);
 	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap(NULL), 0u);
+	KUNIT_EXPECT_EQ(test, apple_clpc_gpu_power_cap_level(NULL, NULL), 0u);
 	clpc->smc_np = NULL;
 }
 
@@ -3415,6 +3560,7 @@ static void apple_clpc_t8142_policy_test(struct kunit *test)
 	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
 	struct apple_clpc_ane ane = {};
+	bool running;
 
 	KUNIT_ASSERT_NOT_NULL(test, clpc);
 	KUNIT_ASSERT_NOT_NULL(test, gpu);
@@ -3442,7 +3588,7 @@ static void apple_clpc_t8142_policy_test(struct kunit *test)
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
 
 	apple_clpc_ane_set_active(&ane, true);
-	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand));
+	KUNIT_EXPECT_TRUE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_DCS], 7u);
 	KUNIT_EXPECT_EQ(test, demand[APPLE_CLPC_SOC], 3u);
 
@@ -3794,6 +3940,56 @@ static void apple_clpc_t6050_gpu_fabric_test(struct kunit *test)
 	kref_put(&gpu->ref, apple_clpc_gpu_free);
 }
 
+static void apple_clpc_profile_reset_test(struct kunit *test)
+{
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_TRUE(test, zalloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	mutex_init(&clpc->sample_lock);
+	clpc->profile = PLATFORM_PROFILE_BALANCED;
+	clpc->nr_clusters = 2;
+	clpc->stopped = true;
+	dev_set_drvdata(&dev, clpc);
+
+	/* Entering low-power resets stale ceilings and cached power reading. */
+	clpc->clusters[0].max_khz = 3936000;
+	clpc->clusters[1].max_khz = 2808000;
+	clpc->power_mw = 15800;
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER), 0);
+	KUNIT_EXPECT_TRUE(test, clpc->low_power);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
+
+	/* Redundant low-power set preserves active stepped ceiling and power reading. */
+	clpc->clusters[0].max_khz = 1800000;
+	clpc->power_mw = 15500;
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_LOW_POWER), 0);
+	KUNIT_EXPECT_TRUE(test, clpc->low_power);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 1800000u);
+	KUNIT_EXPECT_EQ(test, clpc->power_mw, 15500);
+
+	/* Leaving low-power clears ceilings and cached power reading. */
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_BALANCED), 0);
+	KUNIT_EXPECT_FALSE(test, clpc->low_power);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[1].max_khz, 0u);
+	KUNIT_EXPECT_EQ(test, clpc->power_mw, -1);
+
+	/* Switching between non-low-power profiles leaves state untouched. */
+	clpc->clusters[0].max_khz = 3936000;
+	clpc->power_mw = 14000;
+	KUNIT_EXPECT_EQ(test, apple_clpc_profile_set(&dev, PLATFORM_PROFILE_PERFORMANCE), 0);
+	KUNIT_EXPECT_FALSE(test, clpc->low_power);
+	KUNIT_EXPECT_EQ(test, clpc->clusters[0].max_khz, 3936000u);
+	KUNIT_EXPECT_EQ(test, clpc->power_mw, 14000);
+
+	free_cpumask_var(clpc->covered);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -3802,6 +3998,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_profile_step_busy_test),
 	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
 	KUNIT_CASE(apple_clpc_t6050_gpu_fabric_test),
+	KUNIT_CASE(apple_clpc_profile_reset_test),
 	{}
 };
 static struct kunit_suite apple_clpc_policy_suite = {
@@ -3922,11 +4119,14 @@ static int __init apple_clpc_driver_init(void)
 				      "soc/apple/clpc:online",
 				      apple_clpc_cpu_online,
 				      apple_clpc_cpu_down);
-	if (ret < 0)
+	if (ret < 0) {
+		WRITE_ONCE(apple_clpc_driver_probed, true);
 		return ret;
+	}
 	apple_clpc_cpuhp_state = ret;
 
 	ret = platform_driver_register(&apple_clpc_driver);
+	WRITE_ONCE(apple_clpc_driver_probed, true);
 	if (ret) {
 		cpuhp_remove_multi_state(apple_clpc_cpuhp_state);
 		apple_clpc_cpuhp_state = 0;
@@ -3937,6 +4137,7 @@ module_init(apple_clpc_driver_init);
 
 static void __exit apple_clpc_driver_exit(void)
 {
+	WRITE_ONCE(apple_clpc_driver_probed, false);
 	platform_driver_unregister(&apple_clpc_driver);
 	if (apple_clpc_cpuhp_state > 0) {
 		cpuhp_remove_multi_state(apple_clpc_cpuhp_state);

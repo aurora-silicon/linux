@@ -81,6 +81,34 @@ impl Backend {
         }
     }
 
+    /// Same settlement contract as [`Self::finish_publication`] for inline ioctl
+    /// publishers, without cloning and immediately dropping the scheduler fence.
+    pub(super) fn finish_publication_inline(
+        &self,
+        packet: &Arc<Packet>,
+        result: Result,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
+        if let Err(error) = result {
+            if [EIO, ETIMEDOUT, ENODEV].contains(&error) || packet.completion.status().get() != 0 {
+                <Self as job::Backend>::fail_vm(self, error);
+            }
+            deferred.finish();
+            if !packet.is_published() {
+                if packet.engine() == Engine::Compute {
+                    if self.rollback_unpublished_compute().is_err() {
+                        self.stop_after_error();
+                    }
+                }
+                packet.completion.fail_unpublished(error);
+            }
+            Err(error)
+        } else {
+            deferred.finish();
+            Ok(())
+        }
+    }
+
     fn release_queue(&self) -> Result {
         // A builder may own only an off-lock reservation when close arrives.
         // Record intent before scanning queues; every later install/rearm checks it.
