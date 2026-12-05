@@ -139,6 +139,7 @@
  * @usb3_pipe_reset: The USB3 PIPE is reset after the role is set
  * @ss_port: The SuperSpeed device of a Type-C host is looked for after a sleep
  * @shutdown_exit: A shutdown tears the core down
+ * @sleep_cio_wait: Wait for the Type-C controller to set CIO back up after sleep (-ENOLINK)
  */
 struct dwc3_apple_hw {
 	bool hibernation;
@@ -152,7 +153,15 @@ struct dwc3_apple_hw {
 	bool sleep_cio_wait;
 };
 
-/**
+enum dwc3_apple_sleep_phase {
+	DWC3_APPLE_SLEEP_IDLE,
+	DWC3_APPLE_SLEEP_PREPARING,
+	DWC3_APPLE_SLEEP_PREPARED,
+	DWC3_APPLE_SLEEP_FINISHING,
+	DWC3_APPLE_SLEEP_REMOVING,
+};
+
+/*
  * struct dwc3_apple - Apple-specific DWC3 USB controller
  * @dwc: Core DWC3 structure
  * @dev: Pointer to the device structure
@@ -183,14 +192,6 @@ struct dwc3_apple_hw {
  *	      mapped for their tunables
  * @tunables: Controller tunables from the device tree, see dwc3_apple_tunable_list
  */
-enum dwc3_apple_sleep_phase {
-	DWC3_APPLE_SLEEP_IDLE,
-	DWC3_APPLE_SLEEP_PREPARING,
-	DWC3_APPLE_SLEEP_PREPARED,
-	DWC3_APPLE_SLEEP_FINISHING,
-	DWC3_APPLE_SLEEP_REMOVING,
-};
-
 struct dwc3_apple {
 	struct dwc3 dwc;
 

@@ -4479,7 +4479,7 @@ static int apple_pcie_config_read(struct pci_bus *bus, unsigned int devfn, int w
 	    !PCI_SLOT(devfn) && PCI_FUNC(devfn) <= 1) {
 		pm_cap = pcie->neo_fn_pm_cap[PCI_FUNC(devfn)];
 		if (pm_cap && where == pm_cap + PCI_PM_CTRL && size == 2) {
-			*val = PCI_D0;
+			*val = (__force u16)PCI_D0;
 			return PCIBIOS_SUCCESSFUL;
 		}
 	}
@@ -7942,7 +7942,7 @@ static int apple_pcie_check_d0(struct pci_dev *pdev, void *data)
 		*error = -ENODEV;
 	} else if (pdev->pm_cap &&
 		   (pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &value) ||
-		    (value & PCI_PM_CTRL_STATE_MASK) != PCI_D0)) {
+		    (value & PCI_PM_CTRL_STATE_MASK) != (__force u16)PCI_D0)) {
 		*error = -EBUSY;
 	}
 	if (*error)

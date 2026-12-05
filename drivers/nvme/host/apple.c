@@ -409,7 +409,7 @@ static inline void apple_nvme_writeq(struct apple_nvme *anv, u64 value,
 		writeq(value, addr);
 }
 
-unsigned int flush_interval = 1000;
+static unsigned int flush_interval = 1000;
 module_param(flush_interval, uint, 0644);
 MODULE_PARM_DESC(flush_interval,
 		 "Grace period in msecs between flushes (ignored on post-M4 ANS)");
