@@ -37,6 +37,9 @@ select:
 properties:
   compatible: true
 
+  '#dma-cells':
+    const: 0
+
   apple,pcie-host:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
@@ -44,9 +47,9 @@ properties:
       substates while the PIODMA engine is active.
 
   apple,address-bits:
-    $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 36
     maximum: 42
+    default: 36
     description:
       Hardware DMA address width reported by the platform description
       (ADT piodma-num-address-bits). Defaults to 36 when omitted.
@@ -146,6 +149,7 @@ allOf:
               iommus:
                 maxItems: 1
 
+              '#dma-cells': true
               apple,pcie-host: true
               apple,address-bits: true
 
