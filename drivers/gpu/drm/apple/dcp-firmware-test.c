@@ -374,6 +374,17 @@ static void dcp_firmware_27_t6030_boot_rate(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, hw);
 	KUNIT_EXPECT_FALSE(test, hw->only_120hz_modes);
 
+	/* T6031 exposes all fixed ProMotion rates after the 5-window ADT layout fix. */
+	{
+		static const char t6031[] = "apple,t6031-dcp";
+
+		compatible.length = sizeof(t6031);
+		compatible.value = (void *)t6031;
+		hw = of_device_get_match_data(&dev);
+		KUNIT_ASSERT_NOT_NULL(test, hw);
+		KUNIT_EXPECT_FALSE(test, hw->only_120hz_modes);
+	}
+
 	/* The catalogue is the test's. */
 	dcp->modes = NULL;
 	dcp->nr_modes = 0;
