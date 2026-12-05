@@ -108,6 +108,13 @@ FUNCTIONS = [
 
 # name -> (source, old, new)
 MUTATIONS = {
+    'deferred-probe-not-cancelled': (
+        'dcp', '\t\tdcp_typec_cancel_dropped_probe_locked(dcp);\n'
+        '\t\tdcp_relink_attach(&dcp->relink, dcp->typec_generation);\n\t}\n\t/*\n'
+        '\t * The session started here',
+        '\t\tdcp_relink_attach(&dcp->relink, dcp->typec_generation);\n\t}\n\t/*\n'
+        '\t * The session started here',
+    ),
     # The connect checks the session alone, not the provider's admission.
     'no-admission': ('dcp', 'return !session || !session->cookie || !dcp_tb_tunnel_withdrawn(dcp, 0);',
                      'return true;'),
@@ -694,6 +701,11 @@ static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }
 static int dcp_peer_unplug_v27(struct apple_dcp *d) { (void)d; return 0; }
 static void disconnected_hpd_event(struct apple_connector *c) { (void)c; }
 static void apple_connector_queue_release_crtc(struct apple_connector *c) { (void)c; }
+static void dcp_typec_cancel_dropped_probe_locked(struct apple_dcp *d)
+{
+	assert(spin_dummy.held);
+	d->typec_dropped_wq.pending = false;
+}
 static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *d)
 {
 	cancel_delayed_work_sync(&d->typec_dropped_wq);
@@ -838,7 +850,9 @@ static void connect_cases(void)
 
 	/* Revoked during the link wait, its link come: no success reported. */
 	setup(&j713_27);
+	dcp->typec_dropped_wq.pending = true;
 	dcp_typec_attach_deferred(dcp);
+	assert(!dcp->typec_dropped_wq.pending);
 	at_link_wait = revoke;
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_reconnect_session = dcp_session_locked(dcp);

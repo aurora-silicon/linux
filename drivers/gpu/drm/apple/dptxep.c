@@ -657,6 +657,13 @@ static int dptxport_call_set_link_rate(struct apple_epic_service *service,
 	if (data_size < sizeof(*request))
 		return -EINVAL;
 
+	if (!dcp_is_t8132_ext(service->ep->dcp) &&
+	    dcp_t8132_link_report_late(service->ep->dcp, "SetLinkRate")) {
+		reply->retcode = cpu_to_le32(0);
+		reply->link_rate = request->link_rate;
+		return 0;
+	}
+
 	link_rate = le32_to_cpu(request->link_rate);
 	trace_dptxport_call_set_link_rate(dptx, link_rate);
 	dev_dbg(service->ep->dcp->dev, "DPTXPort: SET_LINK_RATE 0x%x\n",

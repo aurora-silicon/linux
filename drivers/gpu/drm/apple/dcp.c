@@ -5146,8 +5146,10 @@ void dcp_typec_attach_deferred(struct apple_dcp *dcp)
 	cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
 	guard(mutex)(&dcp->hpd_mutex);
 	dcp_typec_attach_locked(dcp);
-	scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+	scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
+		dcp_typec_cancel_dropped_probe_locked(dcp);
 		dcp_relink_attach(&dcp->relink, dcp->typec_generation);
+	}
 	/*
 	 * The session started here is the one the work connects, unless the
 	 * CRTC is turned off before (dcp_poweroff()): dcp_poweron() connects
@@ -11956,6 +11958,20 @@ static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
 	int hpd_ret, ret;
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (!port && dcp_t8132_fw27(dcp)) {
+			dcp_t8132_settle_locked(dcp);
+			if (dcp_t8132_port_held_locked(dcp))
+				return -EBUSY;
+			if (dcp->dptxport[0].release_owed) {
+				if (!dptx_service_available(&dcp->dptxport[0]))
+					return -EBUSY;
+				ret = dcp_dptx_release_locked(dcp, 0);
+				if (!ret && (dcp_t8132_port_held_locked(dcp) ||
+					     dcp->dptxport[0].release_owed))
+					ret = -EBUSY;
+				return ret;
+			}
+		}
 		if (!dptx_service_available(&dcp->dptxport[port]) ||
 		    !dcp->dptxport[port].connected)
 			return 0;
@@ -11969,6 +11985,12 @@ static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
 			 port, hpd_ms, hpd_ret);
 
 	ret = dcp_dptx_disconnect(dcp, port);
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (!ret && !port && dcp_t8132_fw27(dcp) &&
+		    (dcp_t8132_port_held_locked(dcp) ||
+		     dcp->dptxport[0].release_owed))
+			ret = -EBUSY;
+	}
 	if (ret)
 		dev_warn(dcp->dev,
 			 "DPTX port %u display release failed before sleep: %d\n",
@@ -12820,6 +12842,12 @@ static int dcp_s2r_ext_start(struct apple_dcp *dcp, bool cycled)
 	if (ret)
 		return ret;
 	dcp->ext_idle_domains_off = false;
+	if (dcp_t8132_fw27(dcp)) {
+		/* The stopped firmware cannot complete the previous release. */
+		guard(mutex)(&dcp->hpd_mutex);
+		WRITE_ONCE(dcp->t8132_release_late, false);
+		dcp->dptxport[0].release_owed = false;
+	}
 	return dcp_s2r_ext_rtkit_wake(dcp, control, cycled);
 }
 
@@ -13428,7 +13456,10 @@ static void dcp_ext_idle_off_work(struct work_struct *work)
 		    READ_ONCE(dcp->typec_hpd_held) ||
 		    READ_ONCE(dcp->active_typec_route))
 			return;
-		if (work_busy(&dcp->typec_reconnect_wq.work) ||
+		if (dcp_t8132_port_held_locked(dcp) ||
+		    dcp->dptxport[0].release_owed ||
+		    work_busy(&dcp->t8132_port_work) ||
+		    work_busy(&dcp->typec_reconnect_wq.work) ||
 		    work_busy(&dcp->placeholder_edid_wq.work) ||
 		    work_busy(&dcp->typec_relink_wq.work) ||
 		    work_busy(&dcp->typec_dropped_wq.work) ||
