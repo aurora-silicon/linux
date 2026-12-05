@@ -2018,7 +2018,7 @@ static __maybe_unused int apple_isp_restore(struct device *dev)
 	 * as the first stream would, takes the ISP over and powers its domains down
 	 * in genpd's order.
 	 */
-	if (isp->hw->fw_restart && kept && pm_hibernate_restored_cold() == 1) {
+	if (isp->hw->fw_restart && kept && pm_hibernate_restored_cold()) {
 		mutex_lock(&isp->video_lock);
 		isp->fw_restore_cycle = isp->fw_state == ISP_FW_OFF;
 		mutex_unlock(&isp->video_lock);
