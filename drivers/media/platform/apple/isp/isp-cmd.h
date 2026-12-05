@@ -103,6 +103,7 @@
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_DISABLE	     0xc114
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_BAND0_MODULATION   0xc11c
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_BAND0_THRESHOLD    0xc11d
+#define CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET		     0xc11f
 #define CISP_CMD_APPLE_CH_TEMPORAL_FILTER_HIGH_STRENGTH	     0xc120
 
 /* Opcodes of the DEBUG channel, which has its own numbering */
@@ -689,6 +690,24 @@ struct cmd_apple_ch_temporal_filter_start_h17 {
 } __packed;
 static_assert(sizeof(struct cmd_apple_ch_temporal_filter_start_h17) == 0x18);
 
+/*
+ * MLVNR, the firmware's ML noise reduction on the ANE (the firmware echoes
+ * the words with these names): mode 2 is automatic, entering at a total gain
+ * of enter_gain and at most enter_fps, leaving below exit_gain or above
+ * exit_fps, fading out over ramp_frames.
+ */
+struct cmd_apple_ch_mlvnr_mode_config_set {
+	u64 opcode;
+	u32 chan;
+	u32 mode;
+	u32 enter_gain;
+	u32 exit_gain;
+	u32 enter_fps;
+	u32 exit_fps;
+	u32 ramp_frames;
+} __packed;
+static_assert(sizeof(struct cmd_apple_ch_mlvnr_mode_config_set) == 0x24);
+
 /* High-strength filtering (0xc120) and band 0 modulation (0xc11c) */
 struct cmd_apple_ch_temporal_filter_enable_set {
 	u64 opcode;
@@ -736,6 +755,10 @@ struct cmd_apple_ch_temporal_filter_disable {
 static_assert(sizeof(struct cmd_apple_ch_temporal_filter_disable) == 0xc);
 
 int isp_cmd_apple_ch_temporal_filter_start(struct apple_isp *isp, u32 chan, u32 arg);
+int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
+					   u32 mode, u32 enter_gain,
+					   u32 exit_gain, u32 fps,
+					   u32 ramp_frames);
 int isp_cmd_apple_ch_temporal_filter_stop(struct apple_isp *isp, u32 chan);
 int isp_cmd_apple_ch_motion_history_start(struct apple_isp *isp, u32 chan);
 int isp_cmd_apple_ch_motion_history_stop(struct apple_isp *isp, u32 chan);

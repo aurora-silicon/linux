@@ -8,6 +8,7 @@
 #include <linux/soc/apple/display.h>
 #include <kunit/static_stub.h>
 
+#include "isp-ane.h"
 #include "isp-cam.h"
 #include "isp-cmd.h"
 #include "isp-fw.h"
@@ -1350,6 +1351,20 @@ static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
 								    hz << 16);
 }
 
+/*
+ * With a working ANE endpoint, MLVNR for the whole stream: automatic mode
+ * (2) from a total gain of 0 and at the stream's frame rate or below, so it
+ * never leaves and has nothing to fade out. On the J616s in room light this
+ * is as clean as with higher gain thresholds, which only take MLVNR away.
+ */
+static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch)
+{
+	if (!isp_ane_mlvnr_usable(isp))
+		return 0;
+	return isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
+						      isp->frame_rate, 0);
+}
+
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
@@ -1564,6 +1579,10 @@ select_config:
 	}
 
 	err = isp_ch_configure_temporal_filter(isp, ch);
+	if (err)
+		return err;
+
+	err = isp_ch_configure_mlvnr(isp, ch);
 	if (err)
 		return err;
 

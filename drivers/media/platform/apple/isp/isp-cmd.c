@@ -652,6 +652,24 @@ int isp_cmd_ch_buffer_pool_return(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
+					   u32 mode, u32 enter_gain,
+					   u32 exit_gain, u32 fps,
+					   u32 ramp_frames)
+{
+	struct cmd_apple_ch_mlvnr_mode_config_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET),
+		.chan = chan,
+		.mode = mode,
+		.enter_gain = enter_gain,
+		.exit_gain = exit_gain,
+		.enter_fps = fps,
+		.exit_fps = fps,
+		.ramp_frames = ramp_frames,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
 int isp_cmd_apple_ch_temporal_filter_start(struct apple_isp *isp, u32 chan, u32 arg)
 {
 	struct cmd_apple_ch_temporal_filter_start args = {
