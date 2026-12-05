@@ -211,6 +211,11 @@ ASAHI_TESTS = {
                                    'no-peer-release', 'no-forget-peer-release',
                                    'no-forget-owner-release'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
+    'apple-dart-pciec-iova32-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-offset', 'drop-doorbell-clamp',
+                                   'allow-empty-clamped', 'ignore-bad-offset',
+                                   'drop-legacy-t8112',
+                                   'always-32bit-absent'), out()),
     'apple-dart-range-tests.py': [([], PASS)],
     'asahi-residency-accounting-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ignore-before-floor', 'drop-overhead-subtract',
