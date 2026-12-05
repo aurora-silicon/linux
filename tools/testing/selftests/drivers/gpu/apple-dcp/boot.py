@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 # Copyright 2026 Ryan Murray
 """RTKit event dispatch and ACK policies with public synthetic messages."""
+import re
+
 from common import block
 
 def oslog(root):
@@ -139,7 +141,11 @@ static void apple_rtkit_memcpy(struct apple_rtkit *rtk, void *out,
 { (void)rtk; assert(off + len <= b->size); copies++; memcpy(out, b->buffer+off, len); }
 static int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 msg, void *c, bool atomic)
 { (void)rtk; assert(ep==2 && msg==0 && c==NULL && !atomic); acks++; return 0; }
-''' + helper + '\n' + block(dcp, 'static bool dcp_rtk_syslog_is_debug(') + r'''
+typedef uint32_t u32;
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+struct apple_dcp { struct { bool only_120hz_modes; } hw; u32 boot_rate; };
+''' + helper + '\n' + block(dcp, 'static void dcp_rtk_syslog_boot_rate(') + '\n' + block(dcp, 'static bool dcp_rtk_syslog_is_debug(') + r'''
 static bool policy(void *cookie, const char *context, const char *message)
 { calls++; return dcp_rtk_syslog_is_debug(cookie, context, message); }
 ''' + block(source, 'static bool should_crop_syslog_char(') + '\n' + block(source, 'static void apple_rtkit_syslog_rx_log(') + r'''
@@ -154,7 +160,8 @@ int main(void)
 {
     unsigned char ring[288]; char decoded[256];
     struct apple_rtkit_ops ops={.syslog_is_debug=policy};
-    struct apple_rtkit rtk={.ops=&ops, .syslog_msg_buffer=decoded,
+    struct apple_dcp dcp={.hw={.only_120hz_modes=true}};
+    struct apple_rtkit rtk={.ops=&ops, .cookie=&dcp, .syslog_msg_buffer=decoded,
         .syslog_msg_size=256, .syslog_n_entries=1,
         .syslog_buffer={.size=sizeof(ring),.buffer=ring}};
     const char *messages[]={
@@ -191,6 +198,22 @@ int main(void)
     reset(); apple_rtkit_syslog_rx_log(&rtk,0);
     assert(warnings==1 && !calls && !copies && acks==1);
     puts("PASS default info, trimming, inherited and invalid records retain transport behavior");
+    rtk.syslog_n_entries=1;
+    /* The rate iBoot left the T6050 panel at: the first one counts, the line stays at info. */
+    record(&rtk,"PBlock_PDC_v17.cpp:1954","IOMFB update_rr_index syncrate 60");
+    reset(); apple_rtkit_syslog_rx_log(&rtk,0);
+    assert(dcp.boot_rate==60 && infos==1 && !debugs && acks==1);
+    record(&rtk,"PBlock_PDC_v17.cpp:1954","IOMFB update_rr_index syncrate 120");
+    reset(); apple_rtkit_syslog_rx_log(&rtk,0);
+    assert(dcp.boot_rate==60 && infos==1);
+    dcp.boot_rate=0; dcp.hw.only_120hz_modes=false;
+    reset(); apple_rtkit_syslog_rx_log(&rtk,0);
+    assert(dcp.boot_rate==0 && infos==1);
+    dcp.hw.only_120hz_modes=true;
+    record(&rtk,"PBlock_PDC_v17.cpp:1954","IOMFB update_rr_index syncrate 7");
+    reset(); apple_rtkit_syslog_rx_log(&rtk,0);
+    assert(dcp.boot_rate==0 && infos==1);
+    puts("PASS T6050 boot rate: first rate latched, later and out-of-range rates ignored, other panels untouched");
     return 0;
 }
 '''
@@ -200,15 +223,19 @@ def _v27_prelude(root):
     """Host stand-ins for OF and legacy board checks, then the live selector."""
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
     uuid_defines = [line for line in display_h.splitlines()
-                    if line.startswith(('#define APPLE_T6041_DCP_26B123_UUID ',
+                    if line.startswith(('#define APPLE_T6031_DCP_26B123_UUID ',
+                                        '#define APPLE_T6041_DCP_26B123_UUID ',
                                         '#define APPLE_T8122_DCP_26B123_UUID ',
                                         '#define APPLE_T8132_DCP_26B123_UUID '))]
-    assert len(uuid_defines) == 3
+    assert len(uuid_defines) == 4
     helpers = ('static inline bool apple_dcp_image_v27_2(',
                'static inline bool apple_t8132_dcp_v27_2(',
                'static inline bool apple_t6041_dcp_any_v27_2(',
                'static inline bool apple_t6041_dcp_v27_2(',
                'static inline bool apple_t6041_dcpext_v27_2(',
+               'static inline bool apple_t6031_dcp_v27_2(',
+               'static inline bool\napple_t6031_dcpext_v27_2_for_internal(',
+               'static inline bool apple_t6031_dcpext_v27_2(',
                'static inline bool apple_t8122_dcp_v27_2(',
                'static inline bool\napple_t8122_dcpext_v27_2_for_internal(',
                'static inline bool apple_t8122_dcpext_v27_2(')
@@ -238,6 +265,7 @@ def _v27_prelude(root):
         'static enum dcp_firmware_version dcp_v27_method_table(',
         'enum dcp_v27_admission dcp_v27_admission(',
         'static bool dcp_firmware_27(',
+        'static bool dcp_ext272_admitted(',
         'static enum dcp_firmware_version dcp_check_firmware_version(',
     ))
     return r'''
@@ -378,6 +406,10 @@ def v27_panel_handoff(root):
     match = '\n'.join(block(source, f'static const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
                       + ';' for soc in profiles)
     profile = block(source, 'static void dcp_apply_dt_profile(')
+    internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
+    layouts = block(internal, 'struct dcp_s2r_layout {') + ';\n' + ''.join(
+        block(source, f'static const struct dcp_s2r_layout {name} =') + ';\n'
+        for name in sorted(set(re.findall(r'\.s2r_layout = &(\w+),', match))))
     return r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -397,6 +429,10 @@ struct apple_dcp_hw_data {
     const char *iboot_handoff;
     unsigned num_dptx_ports;
     u8 firmware_dma_bits;
+    /* Set in the T6030/T6031/T8122 profiles, not read by dcp_apply_dt_profile(). */
+    bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
+    bool no_fw27_panel_pq;
+    const struct dcp_s2r_layout *s2r_layout;
 };
 struct apple_dcp {
     struct device *dev;
@@ -420,7 +456,7 @@ static int of_property_read_variable_u32_array(struct device_node *np, const cha
 /* All probes see the same DART aperture and panel-only topology. */
 static u8 dcp_dart_dma_bits(struct device_node *np) { return 41; }
 static bool dcp_is_internal_panel_only(struct apple_dcp *dcp) { return true; }
-''' + match + '\n' + profile + r'''
+''' + layouts + match + '\n' + profile + r'''
 static void check(struct apple_dcp_hw_data hw, struct device_node node, bool live)
 {
     struct device dev = { .of_node = &node };
@@ -597,9 +633,9 @@ int main(void)
     }
 
     /*
-     * A T8132 dcpext handed over with the T8132 27.2 image (first the Mac
-     * mini's, J773g) runs the 27.2 table, whatever the firmware path and on
-     * any board: the selection is by processor and image.
+     * A T8132 dcpext handed over with the T8132 27.2 image runs the 27.2
+     * table on any board (the J773g's HDMI dcpext0, the J713's USB-C
+     * dcpexts) and on either firmware path.
      */
     reset_t6041_26b123(true);
     node.compatible = "apple,t8132-dcpext";

@@ -145,7 +145,7 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 	u32 cur_off;
 
-	if (wdt->reconfig && apple_sleep_wdt_active(wdd->parent))
+	if (apple_sleep_wdt_active(wdd->parent))
 		return 0;
 
 	cur_off = wdt->reconfig ? APPLE_WDT_WD2_CUR_TIME : APPLE_WDT_WD1_CUR_TIME;
@@ -175,16 +175,32 @@ static int apple_wdt_set_timeout(struct watchdog_device *wdd, unsigned int s)
 static unsigned int apple_wdt_get_timeleft(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
-	u32 cur_time, reset_time;
+	u32 ctrl, cur_time, reset_time;
 
+	/*
+	 * Without the reset armed the counter runs freely and wraps every
+	 * 2^32 ticks (about 179 s at 24 MHz), so its distance to the reset
+	 * time means nothing: no reset is coming. WD1 resets through
+	 * RESET_EN; with reconfig, the WD2 bark IRQ_EN is what resets.
+	 */
 	if (wdt->reconfig) {
+		ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD2_CTRL);
+		if (!(ctrl & APPLE_WDT_CTRL_IRQ_EN))
+			return 0;
 		cur_time = readl_relaxed(wdt->regs + APPLE_WDT_WD2_CUR_TIME);
 		reset_time = readl_relaxed(wdt->regs + APPLE_WDT_WD2_BARK_TIME);
 	} else {
+		ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD1_CTRL);
+		if (!(ctrl & APPLE_WDT_CTRL_RESET_EN))
+			return 0;
 		cur_time = readl_relaxed(wdt->regs + APPLE_WDT_WD1_CUR_TIME);
 		reset_time = readl_relaxed(wdt->regs + APPLE_WDT_WD1_BITE_TIME);
 	}
 
+	/*
+	 * Armed, the counter can read past the reset time while the reset
+	 * is on its way; the unsigned difference would wrap.
+	 */
 	if (cur_time >= reset_time)
 		return 0;
 
@@ -301,22 +317,21 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	watchdog_set_nowayout(&wdt->wdd, WATCHDOG_NOWAYOUT);
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
 
+	/*
+	 * Register the sleep handoff before touching watchdog registers so a
+	 * registration failure cannot leave the watchdog armed, and so devm
+	 * unwinds watchdog_unregister_device() before unregistering here.
+	 */
+	ret = apple_sleep_wdt_register(dev, wdt_res, apple_wdt_sleep_restore, wdt);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);
+	if (ret)
+		return ret;
+
 	if (wdt->reconfig) {
 		u32 wd1_ctrl, wd2_ctrl;
 		bool armed;
-
-		/*
-		 * Register the sleep handoff before touching watchdog registers
-		 * so a registration failure cannot leave WD2 armed, and so devm
-		 * unwinds watchdog_unregister_device() before unregistering here.
-		 */
-		ret = apple_sleep_wdt_register(dev, wdt_res,
-					       apple_wdt_sleep_restore, wdt);
-		if (ret)
-			return ret;
-		ret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);
-		if (ret)
-			return ret;
 
 		wd1_ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD1_CTRL);
 		wd2_ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD2_CTRL);
@@ -369,7 +384,7 @@ static int apple_wdt_resume(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
-	if (wdt->reconfig && apple_sleep_wdt_active(dev))
+	if (apple_sleep_wdt_active(dev))
 		return 0;
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
@@ -382,7 +397,8 @@ static int apple_wdt_suspend(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
-	if (wdt->reconfig && apple_sleep_wdt_active(dev))
+	/* The sleep's safety net: a hang in a later .suspend still resets. */
+	if (apple_sleep_wdt_active(dev))
 		return 0;
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
@@ -413,3 +429,7 @@ module_platform_driver(apple_wdt_driver);
 MODULE_DESCRIPTION("Apple SoC watchdog driver");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");
 MODULE_LICENSE("Dual MIT/GPL");
+
+#if IS_ENABLED(CONFIG_APPLE_WATCHDOG_KUNIT_TEST)
+#include "apple_wdt-test.c"
+#endif

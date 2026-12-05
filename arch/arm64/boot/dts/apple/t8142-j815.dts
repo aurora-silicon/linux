@@ -113,10 +113,6 @@
 	status = "okay";
 };
 
-&cpu_pmu {
-	status = "okay";
-};
-
 &dockchannel {
 	status = "okay";
 };
@@ -126,10 +122,12 @@
 #include "t8142-j813-peripherals.dtsi"
 #include "t8142-j813-j815.dtsi"
 #include "t8142-j813-usb.dtsi"
+#include "t8142-j813-usb4.dtsi"
 #include "t8142-j813-avd.dtsi"
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
+#include "t8142-hwmon.dtsi"
 
 &mtp_hid {
 	multi-touch {
@@ -162,6 +160,27 @@
 	apple,chassis-name = "J815";
 	/* ADT iop-audio-controller/audio-speaker: 6 slots, 12 sense words. */
 	apple,speaker-amps = <6>;
+};
+
+&aop {
+	/*
+	 * The inertial sensor: ADT iop-aop-nub accel and gyro. The boot loader
+	 * copies their calibration from the ADT into these nodes; without it
+	 * the services stay off. devmotion6 gets a device only if the firmware
+	 * announces it.
+	 */
+	aop_accel: accel {
+		compatible = "apple,t8142-aop-accel", "apple,aop-accel";
+		label = "accel-base";
+	};
+
+	aop_gyro: gyro {
+		compatible = "apple,t8142-aop-gyro", "apple,aop-gyro";
+	};
+
+	aop_devmotion: devmotion6 {
+		compatible = "apple,t8142-aop-devmotion6", "apple,aop-devmotion6";
+	};
 };
 
 /* Names as in speakersafetyd's j815.conf; slots from ADT speaker-config. */
@@ -201,8 +220,11 @@
 	sound {
 		compatible = "apple,j815-macaudio", "apple,macaudio";
 		model = "MacBook Air J815";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@1 {
+			reg = <1>;
 			/*
 			 * ADT speaker-config order: macaudio gives codec k playback
 			 * slot k (left in 0, 2, 4; right in 1, 3, 5) as macOS does.
@@ -256,6 +278,7 @@
 		n1_control: control@0,0 {
 			compatible = "apple,t8142-centauri-control", "pci106b,1900";
 			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			firmware-name = "apple/centauri/j815-ftab.bin";
 		};
 
 		n1_alpha: wifi@0,1 {
@@ -270,56 +293,6 @@
 			reg = <0x10200 0x0 0x0 0x0 0x0>;
 			/* Filled by the loader */
 			local-bd-address = [00 00 00 00 00 00];
-		};
-	};
-};
-
-/*
- * SMC sensors beyond the discovered temperatures. Only non-temperature nodes
- * may be added here: a temperature-* node would stop
- * apple,discover-temperatures. Keys the SMC lacks are skipped at probe. The
- * die key list is J704's (same T8142): the listed keys form the SoC die
- * thermal zone.
- */
-&smc {
-	hwmon {
-		apple,discover-temperatures;
-		apple,soc-die-keys = "Te04", "Te08", "Te0C", "Te0R",
-				     "Tp00", "Tp04", "Tp0C", "Tp0G", "Tp0O",
-				     "Tp0R", "Tp0X", "Tp0a", "Tp0p", "Tp0u",
-				     "Tp0y", "Tp12", "Tp16", "Tp1E",
-				     "Tg0U", "Tg0X", "Tg0d", "Tg0g", "Tg0j",
-				     "Tg1Y", "Tg1c", "Tg1g";
-		apple,thermal-pressure-key = "mTPL";
-
-		power-PSTR {
-			apple,key-id = "PSTR";
-			label = "Total System Power";
-		};
-
-		power-PDTR {
-			apple,key-id = "PDTR";
-			label = "AC Input Power";
-		};
-
-		power-PMVR {
-			apple,key-id = "PMVR";
-			label = "3.8 V Rail Power";
-		};
-
-		voltage-VD0R {
-			apple,key-id = "VD0R";
-			label = "AC Input Voltage";
-		};
-
-		voltage-SBAV {
-			apple,key-id = "SBAV";
-			label = "Battery Voltage";
-		};
-
-		current-ID0R {
-			apple,key-id = "ID0R";
-			label = "AC Input Current";
 		};
 	};
 };
@@ -447,6 +420,44 @@
 	status = "okay";
 };
 
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0x56-0x59). Only its peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+	status = "okay";
+};
+
+/*
+ * ADT /arm-io/aop-spmi0/stockholm-spmi (nfccModel 0x60, USID 9): Stockholm NFC
+ * controller. Interrupts 224-230 sit on aop-spmi0 (error 227, host-wake 229,
+ * data-ready 230) and VEN is controlled through SMC low-pin gp0e (0x00800000).
+ */
+&smc {
+	smc_gpio_low: gpio-low {
+		compatible = "apple,smc-low-gpio";
+		gpio-controller;
+		#gpio-cells = <2>;
+		apple,output-templates = <0xe 0x00800000>;
+	};
+};
+
+&aop_spmi0 {
+	status = "okay";
+
+	stockholm: nfc@9 {
+		compatible = "apple,stockholm-nci";
+		reg = <9 SPMI_USID>;
+		interrupt-parent = <&aop_spmi0>;
+		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+			     <230 IRQ_TYPE_EDGE_RISING>,
+			     <227 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "host-wake", "data-ready", "error";
+		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+	};
+};
+
 /* The port controllers follow the sleep's command rules (tipd: woken first, read at intervals) */
 &hpm0 {
 	apple,sleep-ssps-rules;
@@ -468,7 +479,8 @@
 		compatible = "apple,sn201202x";
 		reg = <0x8 SPMI_USID>;
 		apple,no-liquid-detection;
-		/* The same sleep rules as hpm0 and hpm1, as the J714s's hpm5 has them. */
+		/* Follow the system's sleep and its rules, as on hpm0/hpm1 and J714s's hpm5. */
+		apple,sleep-ssps;
 		apple,sleep-ssps-rules;
 	};
 };
@@ -482,3 +494,10 @@
  * them; without its hand-off they stay disabled.
  */
 #include "t8142-j813-dcpext.dtsi"
+
+/*
+ * DisplayPort/HDMI audio of the two USB-C display engines: dp-audio1 feeds
+ * dcpext0 (front port) and dp-audio2 dcpext1 (rear port) from their own
+ * display ADMACs, as on the J813, whose ADT these blocks match.
+ */
+#include "t8142-j813-dpaudio.dtsi"

@@ -15,6 +15,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/log2.h>
+#include <linux/math64.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -126,6 +127,7 @@ u32 ave_cq_initial_qp(u32 quality)
 
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
+	const struct ave_fw_layout *layout = ctx->ave->layout;
 	bool baseline = false;
 	int level;
 
@@ -140,6 +142,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->fps_num = ctx->timeperframe.denominator;
 	p->fps_den = ctx->timeperframe.numerator;
 	p->fps_int = max(DIV_ROUND_CLOSEST(p->fps_num, p->fps_den), 1U);
+	p->h264_inter = layout->h264_inter;
+	p->rate_control = layout->rate_control;
 
 	if (p->codec == AVE_CODEC_H264) {
 		switch (ctx->h264_profile) {
@@ -240,10 +244,12 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		 * control on hardware. A peak of 0 means that default.
 		 */
 		p->rc_mode = AVE_RC_VBR;
+		p->bitrate_peak = ctx->bitrate_peak;
 		p->limit_bytes = (ctx->bitrate_peak ? max(ctx->bitrate_peak, ctx->bitrate) :
 				  2ULL * ctx->bitrate) / 8;
 	}
-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->rc_mode != AVE_RC_CQ)
+	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && !p->rate_control &&
+	    p->rc_mode != AVE_RC_CQ)
 		return -EOPNOTSUPP;
 
 	level = ave_pick_level(p, p->codec == AVE_CODEC_H264 ? ctx->h264_level :
@@ -950,6 +956,8 @@ void ave_sess_destroy(struct ave_ctx *ctx)
 		sess->mctf_surf = NULL;
 		kvfree(sess->mctf_lin);
 		sess->mctf_lin = NULL;
+		if (!sess->mctf_borrowed)
+			ave->failed_count++;
 		sess->failed_next = ave->failed_sessions;
 		ave->failed_sessions = sess;
 	} else {
@@ -987,6 +995,7 @@ void ave_sess_reap(struct ave_dev *ave)
 		kfree(sess);
 		freed = true;
 	}
+	ave->failed_count = 0;
 	domain = freed ? iommu_get_domain_for_dev(ave->dev) : NULL;
 	if (domain)
 		iommu_flush_iotlb_all(domain);
@@ -1335,19 +1344,25 @@ static void ave_sess_dump(struct ave_ctx *ctx, struct ave_slot *s, const char *w
  */
 #define AVE_FILLER_OVERHEAD 7 /* start code, NAL header, trailing bits */
 
-static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u8 *out, size_t len, size_t room,
-				bool fw_filler)
+static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u32 bitrate, u8 *out,
+				size_t len, size_t room, bool fw_filler)
 {
 	struct ave_session *sess = ctx->sess;
 	const struct ave_params *p = &sess->p;
 	bool hevc = p->codec == AVE_CODEC_HEVC;
-	s64 budget = div_u64((u64)p->bitrate * p->fps_den, 8ULL * p->fps_num);
-	s64 vbv = p->bitrate / 16;	/* 0.5 s of bit rate, in bytes */
-	s64 excess, pad;
+	u32 rate = bitrate ?: p->bitrate;
+	u32 fps_num = p->fps_num, fps_den = p->fps_den;
+	s64 budget, vbv, excess, pad;
 	u8 *f;
 
 	if (p->rc_mode != AVE_RC_CBR)
 		return len;
+	if (p->rate_control)
+		ave_live_fps(ctx, &fps_num, &fps_den);
+	budget = mul_u64_u64_div_u64(rate, fps_den, 8ULL * fps_num);
+	vbv = rate / 16;	/* 0.5 s of bit rate, in bytes */
+	if (p->rate_control && sess->cbr_surplus > vbv)
+		sess->cbr_surplus = vbv;
 	if (fw_filler && !sess->fw_fills) {
 		sess->fw_fills = true;
 		dev_dbg(ctx->ave->dev, "CBR: the firmware writes filler data\n");
@@ -1528,7 +1543,7 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	s->bframe = ave_au_bframe(out, len, hevc, *keyframe, &sess->hevc_extra_bits);
 	if (!ctx->dst_sequence && !params)
 		ave_sess_dump(ctx, s, "first frame has no parameter sets");
-	len = ave_sess_cbr_fill(ctx, out, len, room, filler);
+	len = ave_sess_cbr_fill(ctx, s->bitrate, out, len, room, filler);
 	vb2_set_plane_payload(&dst->vb2_buf, 0, len);
 	return 0;
 }
