@@ -10027,6 +10027,18 @@ static void t8142_alarm_prepare(struct apple_sleep *s)
 		t8142_alarm_ok = true;
 	}
 	t6050_sleep_pmu_drain(s);
+	/*
+	 * A compare at or before the counter is an alarm that already went off (a timed wake
+	 * from an earlier sleep or boot stays in the PMU). Armed again it fires at once and the
+	 * sleep ends within a second (J815: woken by NUB.SPMI0.SW3 after 0.3 s, counter 21934583,
+	 * compare 21932395). Leave the RTC as it is for this sleep, as with pmu_alarm=0: a key,
+	 * the trackpad, the lid or the power button still wake it.
+	 */
+	if (t8142_alarm_ok && get_unaligned_le32(t8142_alarm) <= t8142_alarm_counter) {
+		pr_info("apple-sleep: T8142 PMU alarm %u already passed (counter %llu): not re-armed\n",
+			get_unaligned_le32(t8142_alarm), t8142_alarm_counter);
+		t8142_alarm_ok = false;
+	}
 }
 
 static void t8142_post_timer(struct apple_sleep *s)
