@@ -109,6 +109,10 @@
 	status = "okay";
 };
 
+&dart_mtp_companion1 {
+	status = "okay";
+};
+
 &mtp_dockchannel {
 	status = "okay";
 };
@@ -155,6 +159,11 @@
 &aop_audio {
 	apple,chassis-name = "J504";
 	apple,machine-kind = "MacBook Pro";
+};
+
+/* The sensor is on the logic board, in the base. */
+&aop_accel {
+	label = "accel-base";
 };
 
 &i2c1 {
