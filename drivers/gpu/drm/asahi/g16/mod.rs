@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
 //! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S (26B123) and T8122 G15G
-//! (26B123).
+//! (26B123). T6031 G15C (26B123) is admitted and not started yet (see [`hw::t6031`]).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -15,9 +15,10 @@
 //!
 //! # Plugging into the shared driver
 //!
-//! - [`Driver`] matches `apple,agx-t8132`, `apple,agx-t6030` and `apple,agx-t8122`. T6030 and
-//!   T8122 select this backend through the boot loader's handoff (marker, layout and, on
-//!   T8122, `apple,firmware-compat` 27.2; see [`adt::claims`]). Probe links a handed-over
+//! - [`Driver`] matches `apple,agx-t8132`, `apple,agx-t6030`, `apple,agx-t6031` and
+//!   `apple,agx-t8122`. T6030, T6031 and T8122 select this backend through the boot loader's
+//!   handoff (marker, layout and, on T6031 and T8122, `apple,firmware-compat` 27.2; see
+//!   [`adt::claims`]). Probe links a handed-over
 //!   native display and, on T8132, the PMP supplier before booting firmware. It calls
 //!   [`crate::driver::AsahiPlatformDriver::probe_g16`].
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
@@ -103,7 +104,7 @@ pub(crate) const DRIVER_NAME: &CStr = c_str!("aurora-g16");
 pub(crate) use hw::Config;
 
 /// OF match table of the G16 platform driver.
-const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 3> =
+const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 4> =
     kernel::device_id::IdArray::new([
         (
             of::DeviceId::new(c_str!("apple,agx-t8132")),
@@ -112,6 +113,10 @@ const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 3> =
         (
             of::DeviceId::new(c_str!("apple,agx-t6030")),
             &&hw::t6030::CONFIG,
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,agx-t6031")),
+            &&hw::t6031::CONFIG,
         ),
         (
             of::DeviceId::new(c_str!("apple,agx-t8122")),
@@ -127,6 +132,7 @@ kernel::of_device_table!(
     [
         of::DeviceId::new(c_str!("apple,agx-t8132")),
         of::DeviceId::new(c_str!("apple,agx-t6030")),
+        of::DeviceId::new(c_str!("apple,agx-t6031")),
         of::DeviceId::new(c_str!("apple,agx-t8122")),
     ]
 );
@@ -203,6 +209,8 @@ const SCRUB_WORK: u64 = 2;
 const FEED_WORK: u64 = 3;
 /// Work item ID of the unbound fast event poll work used when pipelined (`active_flights >= 2`).
 const UNBOUND_POLL_WORK: u64 = 4;
+/// Work item ID of the idle render UMA pool shrink work (`5000` ms).
+const UMA_SHRINK_WORK: u64 = 5;
 /// Capacity hint for `drm_syncobj_wait` during active submit bursts (mirroring G17's wait hint).
 const WAIT_UTIL_MIN: u32 = 512;
 const WAIT_HINT_MS: u32 = 8;
@@ -300,15 +308,15 @@ pub(crate) struct Shared {
     /// Whether any base compute unit (`0..BASE_COMPUTE_UNITS`) has been quarantined.
     pub(crate) base_compute_quarantined: AtomicBool,
     /// Bitmask of permanently quarantined device-wide compute units (`0..COMPUTE_UNITS`).
-    pub(crate) quarantined_compute_mask: AtomicU32,
+    pub(crate) quarantined_compute_mask: AtomicU64,
     /// Bitmask of permanently quarantined device-wide compute UMA slots (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) quarantined_compute_uma_mask: AtomicU32,
     /// Round-robin cursor assigning each non-SCS compute VM a slot in `0..COMPUTE_UMA_SLOTS`.
     pub(crate) next_compute_uma_slot: AtomicU32,
     /// Live open VMs currently holding each hardware compute UMA slot (`0..COMPUTE_UMA_SLOTS`).
     pub(crate) compute_uma_slot_users: Arc<[AtomicU32; hw::sizes::COMPUTE_UMA_SLOTS]>,
-    /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) has been quarantined.
-    pub(crate) base_render_quarantined: AtomicBool,
+    /// Bitmask of permanently quarantined device-wide render pass slots (`0..RENDER_SLOTS`).
+    pub(crate) quarantined_render_mask: AtomicU64,
     /// Bitmask of permanently quarantined device-wide PB/UMA allocator slots (`0..PB_SLOTS`).
     pub(crate) quarantined_pb_mask: AtomicU32,
     /// Round-robin cursor assigning each rendering VM a `[home, alt]` pair in `0..WARM_PB_SLOTS`.
@@ -334,6 +342,8 @@ pub(crate) struct Shared {
     #[pin]
     pub(crate) poll: DelayedWork<Shared, POLL_WORK>,
     #[pin]
+    pub(crate) uma_shrink: DelayedWork<Shared, UMA_SHRINK_WORK>,
+    #[pin]
     pub(crate) fast_poll: Work<Shared, FAST_POLL_WORK>,
     #[pin]
     pub(crate) fast_poll_unbound: Work<Shared, UNBOUND_POLL_WORK>,
@@ -356,6 +366,7 @@ pub(crate) struct Shared {
 
 impl_has_delayed_work! {
     impl HasDelayedWork<Shared, POLL_WORK> for Shared { self.poll }
+    impl HasDelayedWork<Shared, UMA_SHRINK_WORK> for Shared { self.uma_shrink }
 }
 
 impl_has_work! {
@@ -421,7 +432,88 @@ impl WorkItem<UNBOUND_POLL_WORK> for Shared {
     }
 }
 
+impl WorkItem<UMA_SHRINK_WORK> for Shared {
+    type Pointer = Arc<Shared>;
+    fn run(this: Arc<Shared>) {
+        this.run_uma_shrink();
+    }
+}
+
 impl Shared {
+    /// Runs `f` under `self.state` if the device is healthy and firmware can't reach `unit`'s
+    /// render UMA descriptor (`Pools::uma_slot_fw_safe()`). The lock keeps every publication out
+    /// until `f` is done. `Ok(None)`, without running `f`, otherwise.
+    pub(crate) fn with_uma_fw_safe<T>(
+        &self,
+        unit: &pools::Allocator,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let state = self.state.lock();
+        let Some(fw) = state.as_deref() else {
+            return Ok(None);
+        };
+        if self.crashed.load(Ordering::Acquire) || fw.recovery.failed().is_some() {
+            return Ok(None);
+        }
+        let (slot, lease) = (unit.id() as usize, unit.uma_lease());
+        if !fw.pools.uma_slot_fw_safe(slot, &lease, unit.published()) {
+            return Ok(None);
+        }
+        f().map(Some)
+    }
+
+    /// Arms the idle UMA shrink delayed work item on `system_unbound` after `delay_ms` ms
+    /// (no-op if already pending, keeping the earlier expiry).
+    pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
+        if delay_ms == 0
+            || self.sleeping.load(Ordering::Acquire)
+            || self.crashed.load(Ordering::Acquire)
+            || self.orphaned.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let delay = kernel::time::msecs_to_jiffies(delay_ms.max(1));
+        let _ = kernel::workqueue::system_unbound()
+            .enqueue_delayed::<_, UMA_SHRINK_WORK>(self.clone(), delay);
+    }
+
+    /// Runs on `system_unbound` outside `self.state`: shrinks the base UMA pools of every open VM
+    /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
+    /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
+    /// for the rest, so an idle GPU runs it at most once more.
+    #[inline(never)]
+    fn run_uma_shrink(self: Arc<Self>) {
+        let shrink_ms = pools::uma_shrink::IDLE_SHRINK_MS;
+        if self.sleeping.load(Ordering::Acquire)
+            || self.crashed.load(Ordering::Acquire)
+            || self.orphaned.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let registry = {
+            let state = self.state.lock();
+            state.as_deref().map(|fw| fw.vms.clone())
+        };
+        let Some(registry) = registry else {
+            return;
+        };
+        let Ok(vms) = registry.snapshot() else {
+            return;
+        };
+        let now = engine::now_ns();
+        let mut next_ms: Option<u32> = None;
+        for vm in vms.iter() {
+            let Some(cache) = vm.resources.as_ref() else {
+                continue;
+            };
+            if let Some(ms) = cache.shrink_idle_uma(vm, &self, now, shrink_ms) {
+                next_ms = Some(next_ms.map_or(ms, |cur| cur.min(ms)));
+            }
+        }
+        if let Some(delay_ms) = next_ms {
+            self.arm_uma_shrink(delay_ms);
+        }
+    }
     /// Records the submitting CPU and burst cadence for completion placement and wait hints.
     /// Runs in process context during SUBMIT; keeps `events_unbound` pinned to the submitter's
     /// CPU cluster so pipelined completion polls stay on the same cluster (avoiding E-core
@@ -647,8 +739,9 @@ impl Gpu {
         res: shared_regs::G16Resources,
     ) -> Result<Arc<Gpu>> {
         // Admission (probe-time checks), then the firmware start to READY.
-        let power = power::Power::new(dev.as_ref().as_ref())?;
+        let mut power = power::Power::new(dev.as_ref().as_ref())?;
         let admitted = boot::admit(pdev, dev, cfg, res)?;
+        let sample_at_startup = admitted.adt.layout.powered.is_some() && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
         // the platform-device field. Retain the typed DRM device before that point.
@@ -694,11 +787,11 @@ impl Gpu {
                 sleep_dark_held: AtomicBool::new(false),
                 recovering: AtomicBool::new(false),
                 base_compute_quarantined: AtomicBool::new(false),
-                quarantined_compute_mask: AtomicU32::new(0),
+                quarantined_compute_mask: AtomicU64::new(0),
                 quarantined_compute_uma_mask: AtomicU32::new(0),
                 next_compute_uma_slot: AtomicU32::new(0),
                 compute_uma_slot_users,
-                base_render_quarantined: AtomicBool::new(false),
+                quarantined_render_mask: AtomicU64::new(0),
                 quarantined_pb_mask: AtomicU32::new(0),
                 next_pb_slot: AtomicU32::new(0),
                 active_render_vms,
@@ -711,6 +804,7 @@ impl Gpu {
                 feed_wq,
                 orphan <- new_mutex!(None, "g16::Shared::orphan"),
                 poll <- new_delayed_work!("g16::Shared::poll"),
+                uma_shrink <- new_delayed_work!("g16::Shared::uma_shrink"),
                 fast_poll <- new_work!("g16::Shared::fast_poll"),
                 fast_poll_unbound <- new_work!("g16::Shared::fast_poll_unbound"),
                 scrub_queue <- new_spinlock!(scrub_queue, "g16::Shared::scrub_queue"),
@@ -751,6 +845,9 @@ impl Gpu {
             GFP_KERNEL,
         )?;
         gpu.retain()?;
+        if sample_at_startup {
+            gpu.shared.poll_now();
+        }
         if cfg.deep_sleep {
             if let Err(error) = sleep::register_pm_notify(&gpu.shared) {
                 dev_warn!(dev.as_ref(), "G16: no sleep PM notifier ({:?})\n", error);
@@ -863,6 +960,10 @@ impl Firmware {
 }
 
 impl gpu::Gpu for Gpu {
+    fn supports_high_priority(&self) -> bool {
+        true
+    }
+
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
         self.shared.syncobj_wait_hint()
     }

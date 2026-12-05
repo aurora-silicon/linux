@@ -65,7 +65,7 @@ struct apple_smc { int unused; };
 struct device_node { int unused; };
 struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw; };
 struct apple_clpc_ane { struct delayed_work *wake; };
-struct cluster { struct freq_qos_request max_qos; };
+struct cluster { struct freq_qos_request max_qos; unsigned max_khz; };
 struct vote { unsigned state; };
 struct apple_clpc {
     struct device *dev;
@@ -89,7 +89,7 @@ struct apple_clpc {
     struct cluster clusters[2];
     struct vote vote[APPLE_CLPC_RAILS];
     void *pmc, *debugfs, *covered;
-    int policy_nb;
+    int policy_nb, power_mw;
 };
 static void __attribute__((unused)) *cpu_possible_mask;
 static bool __attribute__((unused)) cpumask_equal(void *a, void *b) { return a == b; }

@@ -355,6 +355,7 @@ if '--resume-after-detach' in sys.argv:
 MPRE = r"""
 #define __iomem
 #define MCC_MAX_PLANES 64
+#define MCC_MAX_DCS_CH 8
 #define MCC_CACHE_WAYS 0x2800
 #define T8103_DCS_NCHAN 8
 #define FIELD_GET(m, v) (v)
@@ -380,6 +381,8 @@ static int apple_mcc_enable(struct apple_mcc *mcc) { assert(locked); alloc_on = 
 static int apple_mcc_enable_t8132(struct apple_mcc *mcc) { alloc_on = true; return 0; }
 static int apple_mcc_set_ways(struct apple_mcc *mcc, u32 ways) { return 0; }
 static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save) { }
+static void apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save) { }
+static void apple_mcc_dcs_pg_restore(struct apple_mcc *mcc) { }
 """
 PMAIN = r"""
 static struct device_node pmcc = { .phandle = 1, .boot = { 2 }, .nboot = 1 };
