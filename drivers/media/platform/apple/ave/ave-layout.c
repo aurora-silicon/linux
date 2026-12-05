@@ -1055,9 +1055,11 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	 * The M5's macOS 27.2 build (9013.55.1), between 26A428 and the 27.3
 	 * beta, speaks 26A428's layout: on the J815's 27.2 stub, H.264
 	 * Baseline (ffmpeg), H.264 and HEVC with B-frames (v4l2-ctl) encode
-	 * with it.
+	 * with it. The A18 Pro's build of the same firmware version takes the
+	 * same ordinary-encode command layout.
 	 */
-	if (crc == AVE_FW_TEXT_CRC_T8142_26B123)
+	if (crc == AVE_FW_TEXT_CRC_T8142_26B123 ||
+	    crc == AVE_FW_TEXT_CRC_T8140_26B123)
 		return &ave_layout_26a428;
 	return NULL;
 }

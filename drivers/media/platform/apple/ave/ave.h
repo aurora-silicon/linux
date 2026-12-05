@@ -232,6 +232,11 @@ enum ave_opcode {
  * AppleAVE2FW 9013.55.1: TEXT 0x154000, DATA 0x12c000, as 26A428's.
  */
 #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
+/*
+ * The A18 Pro (T8140) build of macOS 27.2 (26B123), encoder firmware
+ * 9013.55.1: TEXT 0x154000, DATA 0x130000.
+ */
+#define AVE_FW_TEXT_CRC_T8140_26B123 0xa945c267
 
 struct ave_ctx;
 
@@ -639,7 +644,7 @@ static inline struct ave_ctx *ave_file_to_ctx(struct file *file)
 }
 
 extern const struct ave_variant ave_t6000, ave_t6030, ave_t6041, ave_t6050,
-	ave_t8103, ave_t8112, ave_t8132, ave_m3;
+	ave_t8103, ave_t8112, ave_t8132, ave_t8140, ave_m3;
 
 /* ave-fw.c */
 u64 ave_fw_vcbar(const struct ave_variant *variant, u64 text_iova);
