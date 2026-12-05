@@ -554,10 +554,14 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 	mutex_lock(&apple_clpc_clients_lock);
 	clpc = dev_get_drvdata(&provider->dev);
-	if (clpc && clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
-		kref_get(&clpc->gpu->ref);
-		*out = clpc->gpu;
-		ret = 0;
+	if (clpc) {
+		if (clpc->gpu && refcount_read(&clpc->gpu->ref.refcount) == 1) {
+			kref_get(&clpc->gpu->ref);
+			*out = clpc->gpu;
+			ret = 0;
+		} else if (!clpc->gpu) {
+			ret = 0;
+		}
 	}
 	mutex_unlock(&apple_clpc_clients_lock);
 	put_device(&provider->dev);
@@ -4115,8 +4119,10 @@ static int __init apple_clpc_driver_init(void)
 				      "soc/apple/clpc:online",
 				      apple_clpc_cpu_online,
 				      apple_clpc_cpu_down);
-	if (ret < 0)
+	if (ret < 0) {
+		WRITE_ONCE(apple_clpc_driver_probed, true);
 		return ret;
+	}
 	apple_clpc_cpuhp_state = ret;
 
 	ret = platform_driver_register(&apple_clpc_driver);

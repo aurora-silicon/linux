@@ -21,12 +21,21 @@ ROOT = Path(__file__).resolve().parents[2]
 DRIVER = 'drivers/soc/apple/clpc.c'
 
 
-def extract_gpu_get(source):
-    match = re.search(r'^int apple_clpc_gpu_get\([^;]*?\n\{', source, re.M)
+def extract_fn(source, pattern, name):
+    match = re.search(pattern, source, re.M)
     if not match:
-        raise ValueError('missing production function: apple_clpc_gpu_get')
+        raise ValueError(f'missing production function: {name}')
     end = source.index('\n}', match.end()) + 2
     return source[match.start():end]
+
+
+def extract_gpu_get(source):
+    return extract_fn(source, r'^int apple_clpc_gpu_get\([^;]*?\n\{', 'apple_clpc_gpu_get')
+
+
+def extract_driver_init(source):
+    return extract_fn(source, r'^static int __init apple_clpc_driver_init\([^;]*?\n\{',
+                      'apple_clpc_driver_init')
 
 
 PREFIX = r'''
@@ -42,6 +51,9 @@ typedef uint32_t u32;
 #define EPROBE_DEFER 517
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1u
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define __init
+#define CPUHP_AP_ONLINE_DYN 1
 #define CONFIG_ACPI_PLATFORM_PROFILE 1
 #define IS_REACHABLE(option) (platform_profile_reachable && (option))
 
@@ -79,6 +91,11 @@ struct apple_clpc {
 
 static struct mutex apple_clpc_clients_lock;
 static bool apple_clpc_driver_probed;
+static int apple_clpc_cpuhp_state;
+static int apple_clpc_driver;
+static int stub_cpuhp_ret = 42;
+static int stub_pdrv_reg_ret;
+static unsigned cpuhp_removed;
 static bool platform_profile_reachable = true;
 static struct platform_device *found_provider;
 static struct device_node *compat_fallback_node;
@@ -175,6 +192,40 @@ static struct device_link *device_link_add(struct device *consumer, struct devic
     return &stub_link;
 }
 
+struct hlist_node;
+
+static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
+{
+    (void)cpu; (void)node;
+    return 0;
+}
+
+static int apple_clpc_cpu_down(unsigned int cpu, struct hlist_node *node)
+{
+    (void)cpu; (void)node;
+    return 0;
+}
+
+static int cpuhp_setup_state_multi(int state, const char *name,
+                                   int (*startup)(unsigned int, struct hlist_node *),
+                                   int (*teardown)(unsigned int, struct hlist_node *))
+{
+    (void)state; (void)name; (void)startup; (void)teardown;
+    return stub_cpuhp_ret;
+}
+
+static void cpuhp_remove_multi_state(int state)
+{
+    assert(state > 0);
+    cpuhp_removed++;
+}
+
+static int platform_driver_register(int *drv)
+{
+    (void)drv;
+    return stub_pdrv_reg_ret;
+}
+
 static void __attribute__((unused)) device_link_del(struct device_link *link)
 {
     /* Managed DL_FLAG_AUTOREMOVE_CONSUMER links must be torn down by the driver core. */
@@ -210,6 +261,10 @@ static void reset(void)
     compat_fallback_node = NULL;
     platform_profile_reachable = true;
     apple_clpc_driver_probed = true;
+    apple_clpc_cpuhp_state = 0;
+    stub_cpuhp_ret = 42;
+    stub_pdrv_reg_ret = 0;
+    cpuhp_removed = 0;
     fail_link_add = false;
     links_added = links_deleted = last_link_flags = node_puts = dev_puts = 0;
 }
@@ -334,6 +389,51 @@ int main(void)
     clpc_np.compats[0] = "apple,unknown-clpc";
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EINVAL && out == NULL && links_added == 0);
 
+    /* 10. Bound PMC provider with driver data and no GPU handle returns 0 with NULL handle
+     * and leaves managed-link teardown to the driver core. */
+    reset();
+    clpc_np.compats[0] = "apple,t6050-clpc";
+    clpc_pdev.dev.bound = true;
+    clpc_obj.gpu = NULL;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
+    assert(out == NULL && links_added == 1 && last_link_flags == DL_FLAG_AUTOREMOVE_CONSUMER);
+    assert(links_deleted == 0 && clpc_pdev.dev.refcnt == 0);
+
+    /* 11. cpuhp_setup_state_multi() failure in apple_clpc_driver_init() still publishes
+     * registration completion so standalone lookups return 0 rather than persistent defer. */
+    reset();
+    clpc_np.compats[0] = "apple,t8122-clpc";
+    clpc_np.compats[1] = "apple,clpc";
+    clpc_np.low_power_gpu_cap = true;
+    clpc_np.has_low_power_mhz = true;
+    clpc_np.low_power_mhz = 1960;
+    apple_clpc_driver_probed = false;
+    clpc_pdev.dev.bound = false;
+    clpc_pdev.dev.drvdata = NULL;
+    stub_cpuhp_ret = -ENOMEM;
+    assert(apple_clpc_driver_init() == -ENOMEM);
+    assert(apple_clpc_driver_probed);
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
+    assert(out == NULL && links_added == 0 && links_deleted == 0 && clpc_pdev.dev.refcnt == 0);
+
+    /* 12. platform_driver_register() failure in apple_clpc_driver_init() cleans up cpuhp,
+     * publishes registration completion, and leaves standalone lookups returning 0. */
+    reset();
+    clpc_np.compats[0] = "apple,t8122-clpc";
+    clpc_np.compats[1] = "apple,clpc";
+    clpc_np.low_power_gpu_cap = true;
+    clpc_np.has_low_power_mhz = true;
+    clpc_np.low_power_mhz = 1960;
+    apple_clpc_driver_probed = false;
+    clpc_pdev.dev.bound = false;
+    stub_cpuhp_ret = 42;
+    stub_pdrv_reg_ret = -ENOMEM;
+    assert(apple_clpc_driver_init() == -ENOMEM);
+    assert(apple_clpc_driver_probed && cpuhp_removed == 1 && apple_clpc_cpuhp_state == 0);
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
+    assert(out == NULL && links_added == 0 && links_deleted == 0 && clpc_pdev.dev.refcnt == 0);
+
     puts("CLPC gpu_get: standalone optionality, managed link ownership, and PMC ordering passed");
     return 0;
 }
@@ -346,7 +446,7 @@ def main():
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     source = (ROOT / DRIVER).read_text()
-    body = extract_gpu_get(source)
+    body = extract_gpu_get(source) + '\n\n' + extract_driver_init(source)
     with tempfile.TemporaryDirectory(prefix='clpc-gpu-get-') as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
