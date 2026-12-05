@@ -76,6 +76,7 @@ static unsigned reports;
 #define WARN_ON_ONCE(cond) do { if (cond) warnings++; } while (0)
 #define container_of(ptr,type,member) ((type *)((char *)(ptr) - offsetof(type,member)))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 '''
 
 STUBS = r'''
