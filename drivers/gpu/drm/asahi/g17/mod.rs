@@ -940,7 +940,7 @@ impl Firmware {
         let pair = self.init.m5_work_pair(priority, &records[0], &records[1], cursors)?;
         pair.prepare();
         commit_accounting()?;
-        self.bridge.regs.submit_m5_work(submission)?;
+        self.bridge.regs.submit_m5_work_held(submission)?;
         publish_inner();
         Ok(if deferred { pair.next() } else { pair.publish() })
     }

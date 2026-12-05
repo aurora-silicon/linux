@@ -693,7 +693,7 @@ impl Port {
             }
         }
         commit_accounting()?;
-        regs.submit_m5_work(&submission)?;
+        regs.submit_m5_work_held(&submission)?;
         publish_inner();
         Ok(room.next)
     }

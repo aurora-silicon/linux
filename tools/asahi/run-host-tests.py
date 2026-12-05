@@ -532,6 +532,10 @@ ASAHI_TESTS = {
     'g17-m5-event-placement-tests.py': [([], PASS)]
         + mutations('--mutation', ('percpu-always', 'unbound-always', 'aim-local',
                                    'record-never', 'not-reclaim', 'split-flag'), []),
+    'g17-m5-render-gating-hold-tests.py': [([], PASS)]
+        + mutations('--mutation', ('ungated-device-mutex-render',
+                                   'ungated-direct-render',
+                                   'gating-after-submit'), []),
     'g17-m5-render-fast-done-tests.py': [([], PASS)]
         + mutations('--mutation', ('hold-m5-outer-across-doorbell',
                                    'hold-render-lock-across-doorbell',
