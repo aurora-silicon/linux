@@ -1072,8 +1072,6 @@
 /* The SIO firmware drives the SPI, UART and DP audio shims: keep their parents on while active. */
 &ps_sio_cpu {
 	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>, <&ps_dpa_p>;
-	/delete-property/ apple,always-on;
-	apple,sleep-wakeup-path;
 	status = "okay";
 };
 

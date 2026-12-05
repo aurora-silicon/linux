@@ -1007,7 +1007,7 @@
 
 /*
  * The SIO firmware drives the SPI, UART and DP audio shims, so keep their
- * parents on while it runs, as on T6000, T8112 and T8140. The ADT lists
+ * parents on while active, as on T6000, T8112, T8140 and T6041. The ADT lists
  * only SIO as SIO_CPU's parent. Without this, SPI_P stays on only because
  * the QSPI controller never runtime-suspends, and UART_P is left as iBoot
  * set it; a T8140 SIO with SPI_P/UART_P off crashes at boot.
