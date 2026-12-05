@@ -227,6 +227,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('admit-driver-map', 'map-node-admits', 'commit-prepared-bind',
                                    'commit-bind', 'uncharged-driver-map'), out()),
     'asahi-stats-raw-tests.py': [([], PASS)],
+    'user-subpage-rmap-gfp-tests.py': [([], PASS)]
+        + mutations('--mutation', ('force-nowait', 'prepare-nowait',
+                                   'add-blocking', 'move-blocking'), []),
     'agx-stats-busy-tests.py': [([], PASS), (['--negative-control'], PASS)],
     'atc-cio-sleep-tests.py': [(out('--output'), PASS)],
     'pcie-apple-msi-slice-tests.py': [([], PASS)],
