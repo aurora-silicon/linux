@@ -1358,9 +1358,14 @@ static int ane_h16_test_rpm_wake(void *ctx, bool *held)
 	atomic_inc(&w->rpm_refs);
 	WRITE_ONCE(w->s->parked, false);
 	race = xchg(&w->race_sleep_once, false);
-	if (race && w->pause_after_xchg && w->resume_after_xchg) {
-		complete(w->pause_after_xchg);
-		wait_for_completion(w->resume_after_xchg);
+	if (race) {
+		struct completion *pause = READ_ONCE(w->pause_after_xchg);
+		struct completion *resume = READ_ONCE(w->resume_after_xchg);
+
+		if (pause && resume) {
+			complete(pause);
+			wait_for_completion(resume);
+		}
 	}
 	spin_lock_irqsave(&w->state_lock, flags);
 	if (w->cancelling) {
@@ -1665,6 +1670,7 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	{
 		DECLARE_COMPLETION_ONSTACK(paused);
 		DECLARE_COMPLETION_ONSTACK(resume);
+		unsigned long paused_waited, done_waited;
 
 		reinit_completion(&w->wake_done);
 		reinit_completion(&w->sleep_put);
@@ -1672,22 +1678,22 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 		eh->ret = -EINVAL;
 		eh->held = false;
 		w->cancelling = false;
-		w->pause_after_xchg = &paused;
-		w->resume_after_xchg = &resume;
+		WRITE_ONCE(w->pause_after_xchg, &paused);
+		WRITE_ONCE(w->resume_after_xchg, &resume);
 		WRITE_ONCE(w->race_sleep_once, true);
 		thread = kthread_run(ane_h16_test_enter_hold_thread, eh,
 				     "ane-h16-test-hold");
 		KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
 		eh->task = thread;
-		waited = wait_for_completion_timeout(&paused, HZ * 5);
+		paused_waited = wait_for_completion_timeout(&paused, HZ * 5);
 		ane_h16_test_enter_hold_cancel(eh);
 		complete(&resume);
-		w->pause_after_xchg = NULL;
-		w->resume_after_xchg = NULL;
-		KUNIT_ASSERT_GT(test, waited, 0UL);
-		waited = wait_for_completion_timeout(&eh->done, HZ * 5);
+		done_waited = wait_for_completion_timeout(&eh->done, HZ * 5);
 		ane_h16_test_enter_hold_stop(eh);
-		KUNIT_ASSERT_GT(test, waited, 0UL);
+		WRITE_ONCE(w->pause_after_xchg, NULL);
+		WRITE_ONCE(w->resume_after_xchg, NULL);
+		KUNIT_ASSERT_GT(test, paused_waited, 0UL);
+		KUNIT_ASSERT_GT(test, done_waited, 0UL);
 		KUNIT_EXPECT_EQ(test, eh->ret, 0);
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.wake_blocked));
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.asleep));
