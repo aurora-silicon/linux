@@ -789,6 +789,7 @@ static void edr_ceiling_test(struct kunit *test)
 static void edr_target_test(struct kunit *test)
 {
 	u32 ceiling = dcp_edr_ceiling(EDR_TEST_CEILING);
+	u32 zero_sdr = 0;
 
 	/* Bright SDR white: the peak sets the headroom. */
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 400, ceiling), 3000U);
@@ -800,7 +801,7 @@ static void edr_target_test(struct kunit *test)
 	/* No headroom above the peak, and none to give with no SDR white. */
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 1200, ceiling), 1000U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 1500, ceiling), 1000U);
-	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 0, ceiling), 1000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, READ_ONCE(zero_sdr), ceiling), 1000U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(10000, 1, 0), 10000000U);
 }
 
