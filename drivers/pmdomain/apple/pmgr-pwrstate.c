@@ -662,19 +662,10 @@ static int apple_pmgr_ps_resume_early(struct device *dev)
 	return 0;
 }
 
-/* T8140's always-on PMGR, the block the AOP shares */
-#define APPLE_PMGR_T8140_AON_BASE 0x308280000ULL
-/* T8142's always-on ("nub") PMGR, /arm-io/pmgr reg[1] in the J704/J813/J815 ADTs */
-#define APPLE_PMGR_T8142_AON_BASE 0x388280000ULL
-
+/* In the always-on PMGR, the block the AOP shares (T8140 "mini", T8142 "nub"). */
 static bool apple_pmgr_ps_in_aon(struct device_node *node)
 {
-	struct resource res;
-
-	return node->parent && !of_address_to_resource(node->parent, 0, &res) &&
-	       (res.start == APPLE_PMGR_T8140_AON_BASE ||
-		(res.start == APPLE_PMGR_T8142_AON_BASE &&
-		 of_device_is_compatible(node, "apple,t8142-pmgr-pwrstate")));
+	return node->parent && of_property_read_bool(node->parent, "apple,aon-pmgr");
 }
 
 /*
