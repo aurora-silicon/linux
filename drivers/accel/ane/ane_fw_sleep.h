@@ -8,17 +8,6 @@
 #define ANE_FW_SLEEP_REFUSED "ANE: system sleep not supported yet, suspend refused\n"
 
 /*
- * System sleep while the H16/H17 firmware runs. Hibernation and restore are
- * always refused while the firmware is retained: the image would carry a
- * firmware state the restored kernel cannot match. Suspend passes only for a
- * backend that cycles the engine across it: the H17 backend (ane_fw_cold.c)
- * and the H16 backend (ane_h16_backend.c) power it off and, after resume,
- * boot the firmware again from the preload and replay every open program
- * behind its handle. A platform without a sleep path refuses suspend up
- * front, before any device suspends. Without retained firmware nothing is
- * refused.
- */
-/*
  * A hibernation pm_test dry run, the only hibernation that reaches the
  * notifiers while hibernation_available() is false, makes no image and keeps
  * the power on. A backend that cycles the engine handles it as a suspend:
@@ -35,6 +24,17 @@ static inline unsigned long ane_fw_sleep_dry_run_event(unsigned long event)
 	return event;
 }
 
+/*
+ * System sleep while the H16/H17 firmware runs. Hibernation and restore are
+ * always refused while the firmware is retained: the image would carry a
+ * firmware state the restored kernel cannot match. Suspend passes only for a
+ * backend that cycles the engine across it: the H17 backend (ane_fw_cold.c)
+ * and the H16 backend (ane_h16_backend.c) power it off and, after resume,
+ * boot the firmware again from the preload and replay every open program
+ * behind its handle. A platform without a sleep path refuses suspend up
+ * front, before any device suspends. Without retained firmware nothing is
+ * refused.
+ */
 static inline bool ane_fw_sleep_refused_cycle(unsigned long event, bool retained, bool cycles)
 {
 	if (!retained)
