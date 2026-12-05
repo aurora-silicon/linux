@@ -7,6 +7,8 @@
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
+	#thermal-sensor-cells = <1>;
+
 	/*
 	 * CPU sensors respond to loads pinned to each cluster. The GPU keys
 	 * follow the M5 macOS sensor group; numbers identify sensors, not cores.
