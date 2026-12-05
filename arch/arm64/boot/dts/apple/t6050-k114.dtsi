@@ -12,12 +12,6 @@
  */
 
 /*
- * The Neural Engine (ADT ane0, "ane,t8132exclave", firmware pre-loaded by iBoot), started only
- * after the boot loader's preload hand-off
- */
-#include "t6050-j714s-ane.dtsi"
-
-/*
  * ANE_SYS's declared suppliers are the fabric domains: enabled the way
  * the J714s enables them (t6050-j714s.dts for fab8/fab0,
  * t6050-isp.dtsi for fab9). Left disabled they never register a

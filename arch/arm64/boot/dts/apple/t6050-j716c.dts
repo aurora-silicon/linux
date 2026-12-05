@@ -59,6 +59,8 @@
 	};
 };
 
+#include "t6050-kbd-backlight.dtsi"
+
 /*
  * The shared T6050 inventory sits in die 0's soc node on this board (the unit-less /soc
  * is not created here), so die 0's bus also needs the die's second MMIO window, which
@@ -320,16 +322,10 @@
 
 #include "t6050-j716c-display.dtsi"
 #include "t6050-j716c-left-usb4.dtsi"
+#include "t6050-magsafe.dtsi"
 
 #include "t6050-j716c-sleep.dtsi"
 #include "t6050-j716c-sleep-full.dtsi"
-
-/*
- * The Neural Engine, started only after the boot loader's preload hand-off.
- * ANE_SYS sits behind FAB8_SOC (kept on for the SEP above) and FAB9_SOC (on for
- * the camera).
- */
-#include "t6050-j714s-ane.dtsi"
 
 /* The port controllers follow the sleep's command rules and use SPMI event/sleep/wake IRQs. */
 &hpm0 {
@@ -640,4 +636,8 @@
 /* macOS offers High Power mode on this machine */
 &clpc {
 	apple,high-power-mode;
+};
+
+&aop_accel {
+	label = "accel-base";
 };

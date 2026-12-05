@@ -1089,6 +1089,9 @@ impl Runtime {
             .pending
             .insert_within_capacity(at, (packet, 0))
             .map_err(|_| ENOMEM)?;
+        if at == 0 {
+            state.waiting_ring = None;
+        }
         self.pump(state);
         Ok(())
     }
@@ -1458,7 +1461,7 @@ impl Runtime {
         let stamps = [tiler_stamp.next(), predecessor.unwrap_or(fragment_stamp).next()];
         let with_buffer = scene.buffer_op.is_some();
         let timestamps = packet.render_timestamp_addresses(index);
-        let attachments = &packet.render_attachments[index];
+        let attachments = packet.render_attachments(index);
         let ta = state.pool.encode_with(slots[TILER], context, state.sequence, stamps[TILER].raw(),
             |cmd, stream, common| {
                 render::encode_vertex(cmd, stream, &common, &tiler, tiler.compute_state,
@@ -2809,9 +2812,9 @@ impl gpu::Gpu for Backend {
     }
     fn supports_vm_status(&self) -> bool { true }
     fn supports_high_priority(&self) -> bool { true }
-    fn feature_flags(&self) -> u64 {
-        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_VM_STATUS as u64
-            | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64
+    fn soft_faults(&self) -> bool { false }
+    fn backend_feature_flags(&self) -> u64 {
+        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64
             | uapi::DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH as u64
             | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS as u64
             | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
