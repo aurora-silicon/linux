@@ -1167,7 +1167,13 @@ impl Firmware {
         if self.init.is_m5() {
             return None;
         }
-        let hold_ms = power::IDLE_HOLD_MS.load(Ordering::Relaxed);
+        let (configured_ms, user_overridden) = power::idle_hold_policy();
+        let hold_ms = power::effective_idle_hold_ms(
+            configured_ms,
+            self.init.uses_base_for_light_work() && !user_overridden,
+            self.effort.bound(),
+            self.effort.compute_waited(),
+        );
         for _ in 0..2 {
             match self
                 .hold
@@ -1283,10 +1289,10 @@ fn compute_channel_features(channels: u8) -> u64 {
     }
 }
 
-/// Whether the firmware and queue barrier promotion keep partial renders (tiler-heap overflow
-/// fragment passes) strictly ordered behind earlier fragment work: advertised where
-/// `fragment_busy` drains an outstanding fragment pass on the same physical render pair and
-/// `render_barriers` orders tiling behind any cross-pair fragment dependency.
+/// Whether a render's fragment work, partial renders (tiler-heap overflow fragment passes)
+/// included, stays strictly ordered behind the renders its fragment barriers name: advertised
+/// where the tiling descriptor reports an outstanding fragment pass (`fragment_busy`), and kept
+/// by `render_barriers`, which orders tiling behind every such render's fragment completion.
 fn ordered_partial_renders_feature(fragment_busy: bool) -> u64 {
     if fragment_busy {
         uapi::DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS as u64
@@ -2619,7 +2625,9 @@ impl Gpu {
                     shared.variant.telemetry_protocol,
                     shared.max_pstate,
                 )?,
-                recovery: recovery::State::new(),
+                recovery: recovery::State::with_forgive_limit(
+                    pairs::render_depth_for_device(shared.variant.m5_commands),
+                ),
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
@@ -2826,7 +2834,9 @@ impl Gpu {
                     shared.variant.telemetry_protocol,
                     shared.max_pstate,
                 )?,
-                recovery: recovery::State::new(),
+                recovery: recovery::State::with_forgive_limit(
+                    pairs::render_depth_for_device(shared.variant.m5_commands),
+                ),
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
@@ -3071,6 +3081,7 @@ impl gpu::Gpu for Gpu {
                 | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
+                | crate::mmu::idle_vm_reclaim_feature()
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
         let variant = self.shared.variant;
@@ -3253,7 +3264,7 @@ impl gpu::Gpu for Gpu {
                 return Err(error);
             }
         };
-        Ok(KBox::new(frontend, GFP_KERNEL)?)
+        Ok(frontend)
     }
 
     fn timestamp_window_size(&self) -> u64 {

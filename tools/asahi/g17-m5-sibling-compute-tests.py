@@ -386,6 +386,7 @@ impl Queue {{
         self.channel_index = 0;
         Ok(self.unpublished)
     }}
+    fn acknowledge_context_kill(&self, _cookie: u64) {{}}
     fn acknowledge_exit(&mut self, cookie: u64) -> bool {{
         if self.exit_cookie == Some(cookie) {{
             self.exit_acked = true;

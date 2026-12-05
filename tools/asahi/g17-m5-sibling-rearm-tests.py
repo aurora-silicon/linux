@@ -276,7 +276,11 @@ impl Context {
     fn new(id: u32, vm: u32) -> Arc<Self> { Arc::new(Self { id, vm: Vm(vm), current: true }) }
     fn vm(&self) -> &Vm { &self.vm }
     fn is_current(&self) -> bool { self.current }
+    fn kill_unfinished(&self) -> bool { false }
 }
+/// The pages an exited owner leaves with its detached queue.
+pub struct FirmwarePages;
+impl FirmwarePages { fn kill_unfinished(&self) -> bool { false } }
 
 #[derive(Debug)]
 pub struct Pages(u32);
@@ -327,10 +331,12 @@ pub struct Queue {
     previous: Option<()>, source_hint: SourceHint, source_readers: AtomicU32, rearm_for: Option<u64>,
     pool: Pool, graph: Graph, binding: Option<Binding>, release_sent_ns: Option<u64>,
     free_list_generation: u64, released_at: u64, claims: u32, awaiting_witness: bool,
-    channel_index: u8, sustained: bool, backing_owner: Option<u64>,
+    channel_index: u8, sustained: bool, retained_owner: Option<FirmwarePages>, backing_owner: Option<u64>,
 }
 impl Queue {
 @@QUEUE@@
+    // No context of these cases has a kill pending (`Queue::kill_unfinished`).
+    fn kill_unfinished(&self) -> bool { false }
     fn qid(&self) -> u8 { self.qid }
     fn sustained(&self) -> bool { self.sustained }
     /// The production entry check of bind_owner_channel(); the views of the new VM are not modelled.
@@ -406,7 +412,7 @@ fn bound(qid: u8, owner: u64, context: &Arc<Context>, active: usize) -> Queue {
         graph: Graph { ring: Some(DescriptorRing), m5: true },
         binding: Some(Binding { context: context.clone(), pool_alias: None, descriptors: None }),
         release_sent_ns: None, free_list_generation: 1, released_at: 0, claims: 0, awaiting_witness: false,
-        channel_index: 0, sustained: true, backing_owner: Some(owner),
+        channel_index: 0, sustained: true, retained_owner: None, backing_owner: Some(owner),
     }
 }
 /// An idle queue whose owner released it at `released_at`; its pool still serves `vm`.
