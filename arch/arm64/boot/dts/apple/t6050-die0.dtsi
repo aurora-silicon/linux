@@ -757,6 +757,19 @@
 		aop_las: las {
 			compatible = "apple,t6050-aop-las", "apple,aop-las";
 		};
+
+		/*
+		 * Inertial sensors (ADT /arm-io/aop/iop-aop-nub/{accel,gyro}): the boot loader
+		 * copies their calibration from the ADT into these nodes; without it the
+		 * services stay off.
+		 */
+		aop_accel: accel {
+			compatible = "apple,t6050-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6050-aop-gyro", "apple,aop-gyro";
+		};
 	};
 };
 
