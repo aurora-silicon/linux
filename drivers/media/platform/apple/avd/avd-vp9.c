@@ -582,12 +582,7 @@ static int set_tiles(struct avd_ctx *ctx, struct avd_vp9_run *run)
 				return ret;
 
 			ctx->job.num++;
-			push(AVD_OP_CODED_DATA |
-				     AVD_OP_CODED_DATA_ADDR(
-					     run->base.coded_in >> 32),
-			     "cm3_cmd_set_slice_data");
-			push((u32)((run->base.coded_in + offset) & 0xffffffff),
-			     "til_ab4_tile_addr_low");
+			push_coded_data(ctx, run->base.coded_in + offset, 0);
 			push(tile_size, "til_ab8_tile_size");
 			push(AVD_OP_SL_DIM_START |
 				     AVD_OP_SL_DIM_START_Y((row * sb_64_rows) /

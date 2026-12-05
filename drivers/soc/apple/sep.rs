@@ -2584,7 +2584,11 @@ impl SepData {
             }
         }
 
-        self.send_xarm_reply(&done.reply);
+        if self.send_xarm_reply(&done.reply).is_ok() {
+            if let Some(key) = done.read_key {
+                self.with_store(|store| store.note_read_delivered(&key));
+            }
+        }
     }
 
     fn ool_read(&self, slot: &Mutex<Option<OolPair>>, off: usize, len: usize) -> Result<KVec<u8>> {
@@ -2676,7 +2680,7 @@ impl SepData {
     }
 
     fn fail_xarm(&self, tag: u8) {
-        self.send_xarm_reply(&crate::xarm::XarmReply {
+        let _ = self.send_xarm_reply(&crate::xarm::XarmReply {
             tag,
             status: xarm::STATUS_FAILED,
             length: 0,
@@ -2684,7 +2688,7 @@ impl SepData {
         });
     }
 
-    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) {
+    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {
@@ -2695,7 +2699,7 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        let _ = self.send_reply(msg);
+        self.send_reply(msg)
     }
 
     fn release_deferred_query(&self) {
@@ -2709,7 +2713,7 @@ impl SepData {
             args: [0; 3],
         };
         reply.args[0] = u8::from(PROTECTED_DATA_AVAILABLE);
-        self.send_xarm_reply(&reply);
+        let _ = self.send_xarm_reply(&reply);
     }
 
 

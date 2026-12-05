@@ -71,6 +71,8 @@ def main():
         ('display', 'panel-takeover-registration', desktop.brightness_takeover, ((),), ()),
         ('display', 'panel-brightness-commit', display.brightness_commit, ((),), ()),
         ('display', 'camera-indicator-dpms', display.indicator_dpms, ((),), ()),
+        ('display', 'camera-indicator-non-h17-desktop26', lambda r: display.indicator_non_h17(r, True), ((),), ('-Wno-unused-function',)),
+        ('display', 'camera-indicator-non-h17-classic', lambda r: display.indicator_non_h17(r, False), ((),), ('-Wno-unused-function',)),
         ('display', 'panel-brightness-takeover', display.takeover, ((),), ()),
         ('display', 'panel-mode-catalog', display.modes, ((),), ()),
         ('display', 'panel-notch-geometry', display.notch, ((),), ()),

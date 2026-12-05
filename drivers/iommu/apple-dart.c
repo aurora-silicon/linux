@@ -3700,6 +3700,51 @@ static bool apple_dart_dma_window_aligned(u64 base, u64 last, u32 pgsize)
 	return IS_ALIGNED(base, pgsize) && IS_ALIGNED(~last, pgsize);
 }
 
+static bool apple_dart_dma_window_fits_32bit(u64 base, u64 size, u64 offset)
+{
+	u64 last, translated_last;
+
+	if (apple_dart_dma_window(base, size, &last))
+		return false;
+	if (check_add_overflow(last, offset, &translated_last))
+		return false;
+	return translated_last <= DMA_BIT_MASK(32);
+}
+
+static bool apple_dart_pciec_iova32(const struct device_node *np)
+{
+	u64 dma_range[2];
+	u64 dma_offset = 0;
+	int ret;
+
+	ret = of_property_read_u64(np, "apple,dma-offset", &dma_offset);
+	if (ret == -EINVAL)
+		dma_offset = 0;
+	else if (ret)
+		return false;
+
+	ret = of_property_read_u64_array(np, "apple,dma-range", dma_range, 2);
+	if (ret == -EINVAL)
+		return !dma_offset && of_machine_is_compatible("apple,t8112");
+	if (ret)
+		return false;
+
+	return apple_dart_dma_window_fits_32bit(dma_range[0], dma_range[1],
+						dma_offset);
+}
+
+static int apple_dart_pciec_clamp_doorbell(dma_addr_t dma_min,
+					   dma_addr_t *dma_max, u32 pgsize)
+{
+	dma_addr_t limit = SZ_4G - pgsize - 1;
+
+	if (*dma_max > limit)
+		*dma_max = limit;
+	if (dma_min > *dma_max)
+		return -EINVAL;
+	return 0;
+}
+
 static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 				      struct apple_dart_master_cfg *cfg)
 {
@@ -6720,15 +6765,15 @@ static int apple_dart_probe(struct platform_device *pdev)
 		 * pages, a 32-bit IOVA, a 36-bit PA and as many streams as its
 		 * register block describes.
 		 *
-		 * The T8110 PCIe-C DARTs on T8112 (M2) are 32-bit IOVA spaces
-		 * (vm-base 0, vm-size 4 GiB in the ADT; M3 and later start at
-		 * 1 TiB + 2 MiB).  A four-level, 42-bit table there leaves
-		 * every upstream DMA read to be Completer-Aborted without a
-		 * DART fault.  Use the three-level, 32-bit profile on T8112.
-		 * T600x (M1 Pro/Max/Ultra) also has 32-bit PCIe-C DARTs, but
-		 * needs its t600x-pciec.dtsi apple,dma-range updated in the
-		 * same change so the DT window does not override the MSI
-		 * doorbell clamp.
+		 * The T8110 PCIe-C DARTs on T8112 (M2) and T600x (M1
+		 * Pro/Max/Ultra) are 32-bit IOVA spaces (vm-base 0, vm-size
+		 * <= 4 GiB in the ADT; T602x aliases at 1 TiB via
+		 * apple,dma-offset, and M3 and later start at 1 TiB + 2 MiB).
+		 * A four-level, 42-bit table there leaves every upstream DMA
+		 * read to be Completer-Aborted without a DART fault.  Select
+		 * the three-level, 32-bit profile when the DT's DMA window
+		 * (with any apple,dma-offset) fits within 32 bits, or when
+		 * apple,dma-range is omitted on a legacy T8112 DT.
 		 */
 		if (dart->cold_gen3_pcie) {
 			dart->pgsize = SZ_16K;
@@ -6739,7 +6784,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 			dart->four_level = false;
 			dart->version = 0x300;
 		} else if (dart->hw->type == DART_T8110) {
-			bool iova32 = of_machine_is_compatible("apple,t8112");
+			bool iova32 = apple_dart_pciec_iova32(dev->of_node);
 
 			dart->pgsize = 1 << DART_PCIEC_PAGE_SHIFT;
 			dart->supports_bypass = true;
@@ -6815,13 +6860,6 @@ params_done:
 	dart->dma_min = 0;
 	dart->dma_max = DMA_BIT_MASK(dart->ias);
 	dart->dma_offset = 0;
-	/*
-	 * A 32-bit PCIe-C DART shares bus space with the host bridge's MSI
-	 * doorbell at 0xfffff000: an endpoint write there is an MSI, not DMA.
-	 * Keep the last page out of the IOVA space, as the ADT does.
-	 */
-	if (tunneled && dart->ias == 32)
-		dart->dma_max = SZ_4G - dart->pgsize - 1;
 
 	ret = of_property_read_u64_array(dev->of_node, "apple,dma-range", dma_range, 2);
 	if (ret == -EINVAL) {
@@ -6846,6 +6884,20 @@ params_done:
 		}
 		dev_dbg(&pdev->dev, "Limiting DMA range to %pad..%pad\n",
 			 &dart->dma_min, &dart->dma_max);
+	}
+
+	/*
+	 * A 32-bit PCIe-C DART shares bus space with the host bridge's MSI
+	 * doorbell at 0xfffff000: an endpoint write there is an MSI, not DMA.
+	 * Keep the last page out of the IOVA space even if apple,dma-range
+	 * spans all 4 GiB.
+	 */
+	if (tunneled && dart->ias == 32) {
+		ret = apple_dart_pciec_clamp_doorbell(dart->dma_min,
+						      &dart->dma_max,
+						      dart->pgsize);
+		if (ret)
+			goto err_clk_disable;
 	}
 
 	ret = of_property_read_u64(dev->of_node, "apple,dma-offset",
@@ -8370,10 +8422,12 @@ static __maybe_unused int apple_dart_resume_noirq(struct device *dev)
 		return pm_runtime_force_resume(dev);
 
 	/*
-	 * After a real sleep a DART clocked by its host's port reads nothing until the host
-	 * sets the port up again. Gate it, so that nothing touches it, until then.
+	 * After a real sleep (or s2idle that lowered APCIe) a DART clocked by its
+	 * host's port reads nothing until the host sets the port up again. Gate it,
+	 * so that nothing touches it, until then.
 	 */
-	if (dart->host_resumes && pm_resume_via_firmware()) {
+	if (dart->host_resumes &&
+	    (pm_resume_via_firmware() || apple_sleep_s2idle_apcie_lowered())) {
 		scoped_guard(spinlock_irqsave, &dart->lock)
 			WRITE_ONCE(dart->commands_gated, true);
 		return pm_runtime_force_resume(dev);

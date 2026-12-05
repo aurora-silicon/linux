@@ -269,6 +269,24 @@ const struct ave_variant ave_t6041 = {
 };
 
 /*
+ * The M3 (T8122) with the macOS 26.6.2 (25G83) stub, as on the MacBook Air
+ * (J613): the bootloader preloads TEXT 0x128000 and DATA 0x128000. Its boot
+ * device IDs and command layout are not qualified yet, so this build binds
+ * probe-only: it checks the handoff and releases the encoder's power domains
+ * at runtime suspend while refusing to start the coprocessor or encode.
+ */
+static const struct ave_fw_build ave_t8122_25g83_builds[] = {
+	{ "25G83", 0x128000, 0x128000, 0 },
+};
+
+static const struct ave_variant ave_t8122_25g83 = {
+	.regs = &ave_coproc_6070,
+	.builds = ave_t8122_25g83_builds,
+	.build_count = ARRAY_SIZE(ave_t8122_25g83_builds),
+	.lfs_ref_scale = 2,
+};
+
+/*
  * The M3 (T8122) with the macOS 27.2 (26B123) stub, as on the MacBook Air
  * (J615): the bootloader preloads TEXT 0x134000 and DATA 0x128000, TEXT CRC
  * 918d70d3, the same on every boot. The coprocessor registers and their start
@@ -277,8 +295,9 @@ const struct ave_variant ave_t6041 = {
  * and speaks the 26B123 command layout. Its codec clocks stay gated until the
  * mailbox idle word is cleared, and the bootloader's code base (marked valid)
  * is left as it is. DATA is restored from the boot snapshot before every start.
+ * The 26.6.2 stub's build, selected by its segment sizes, is ave_t8122_25g83.
  */
-static const struct ave_variant ave_t8122 = {
+const struct ave_variant ave_t8122 = {
 	.regs = &ave_coproc_6070,
 	.fw_text_size = 0x134000,
 	.fw_data_size = 0x128000,
@@ -293,6 +312,7 @@ static const struct ave_variant ave_t8122 = {
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
+	.next_build = &ave_t8122_25g83,
 };
 
 /*
