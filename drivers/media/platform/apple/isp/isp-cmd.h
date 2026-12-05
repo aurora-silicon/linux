@@ -66,6 +66,7 @@
 #define CISP_CMD_CH_CROP_SCL1_GET			     0x080b
 #define CISP_CMD_CH_CROP_SCL1_SET			     0x080c
 #define CISP_CMD_CH_SCALER_CROP_SCL1_SET		     0x080d
+#define CISP_CMD_CH_SHARPNESS_SET			     0x0a09
 #define CISP_CMD_CH_ALS_ENABLE				     0x0a1c
 #define CISP_CMD_CH_ALS_DISABLE				     0x0a1d
 #define CISP_CMD_CH_CNR_START				     0x0a2f
@@ -748,12 +749,25 @@ struct cmd_apple_ch_temporal_filter_enable {
 } __packed;
 static_assert(sizeof(struct cmd_apple_ch_temporal_filter_enable) == 0xc);
 
+/*
+ * Edge sharpening of the channel's output, 0x80 unless set. The word before
+ * the strength reads back as 0.
+ */
+struct cmd_ch_sharpness_set {
+	u64 opcode;
+	u32 chan;
+	u32 unk_0c;
+	u32 strength;
+} __packed;
+static_assert(sizeof(struct cmd_ch_sharpness_set) == 0x14);
+
 struct cmd_apple_ch_temporal_filter_disable {
 	u64 opcode;
 	u32 chan;
 } __packed;
 static_assert(sizeof(struct cmd_apple_ch_temporal_filter_disable) == 0xc);
 
+int isp_cmd_ch_sharpness_set(struct apple_isp *isp, u32 chan, u32 strength);
 int isp_cmd_apple_ch_temporal_filter_start(struct apple_isp *isp, u32 chan, u32 arg);
 int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
 					   u32 mode, u32 enter_gain,

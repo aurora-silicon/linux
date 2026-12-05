@@ -1356,13 +1356,27 @@ static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
  * (2) from a total gain of 0 and at the stream's frame rate or below, so it
  * never leaves and has nothing to fade out. On the J616s in room light this
  * is as clean as with higher gain thresholds, which only take MLVNR away.
+ *
+ * With the noise gone, sharpen more than the firmware's 0x80: on the J616s
+ * 0xc0 gives clearly crisper edges for little noise, 0xff turns gritty.
+ * Without MLVNR the sharpening is mostly grain, so it stays as it is.
  */
+#define ISP_MLVNR_SHARPNESS 0xc0
+#define ISP_DEFAULT_SHARPNESS 0x80
+
 static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch)
 {
+	int err;
+
+	/* Firmware that kept running after the endpoint failed still has 0xc0. */
 	if (!isp_ane_mlvnr_usable(isp))
-		return 0;
-	return isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
-						      isp->frame_rate, 0);
+		return isp->ane_failed ?
+			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
+	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
+						     isp->frame_rate, 0);
+	if (err)
+		return err;
+	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
