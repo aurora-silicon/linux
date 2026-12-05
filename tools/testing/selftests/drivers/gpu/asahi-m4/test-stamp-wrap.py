@@ -30,7 +30,7 @@ const EINVAL:Error=Error(-22);const EAGAIN:Error=Error(-11);type Result<T=()> = 
 #[path="__LOGIC__"]mod logic;
 use logic::{Retirement, ABORT_GRACE_NS};
 mod encode { __STAMP_SEED__ __STAMP__ }
-mod hw { pub mod sizes { pub const COMPUTE_PIPES: usize = 8; pub const RENDER_PAIRS: usize = 2; } }
+mod hw { pub mod sizes { pub const COMPUTE_PIPES: usize = 16; pub const RENDER_PAIRS: usize = 2; } }
 struct Object{cells:BTreeMap<usize,u64>,va:u64,unstable:bool,reads:Cell<u32>,syncs:Cell<u32>}
 impl Default for Object{fn default()->Self{Self{cells:BTreeMap::new(),va:0x1234,unstable:false,reads:Cell::new(0),syncs:Cell::new(0)}}}
 impl Object {
@@ -154,9 +154,9 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
         f.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(n+1)));
         f.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(n+1)));
         assert_eq!(f.retired(),Ok(Retirement::Full));
-        f.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(n-1)));
+        f.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(n-1)));
         assert_eq!(f.retired(),Ok(Retirement::Pending));
-        f.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(n)));
+        f.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(n)));
         assert_eq!(f.retired(),Ok(Retirement::Full));
         f.queue_passed=false;assert_eq!(f.retired(),Ok(Retirement::Pending));
         f.queue_passed=true;f.engine.flights[0].job.resources.compute[0].descriptor.set(manager::COMPLETED,n-1);
@@ -230,7 +230,7 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
     for stage in 0..2 { f2.graph.render[0].fw_stamp[stage].set(0,u64::from(encode::stamp(40))); }
     f2.graph.render[0].user_stamp[0].set(0,u64::from(encode::stamp(40)));
     f2.graph.render[0].user_stamp[1].set(0,u64::from(encode::stamp(40)));
-    f2.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(29)));
+    f2.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(29)));
     assert_eq!(f2.retired_flight(),Ok(Some((1,Retirement::Full))));
 }
 #[test]fn multi_compute_horizon_requires_every_claimed_unit_receipt(){
@@ -275,9 +275,9 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
     assert_eq!(fr.retired_flight(),Ok(Some((0,Retirement::Full))));
     assert_eq!(fr.graph.render[0].notifier.reads.get(),0);
     assert_eq!(fr.graph.compute[0].fw_stamp.reads.get(),0);
-    assert_eq!(fr.graph.compute[0].notifier.reads.get(),0);
+    assert_eq!(fr.graph.compute[0].user_stamp.reads.get(),0);
     assert_eq!(fr.graph.compute[1].fw_stamp.reads.get(),0);
-    assert_eq!(fr.graph.compute[1].notifier.reads.get(),0);
+    assert_eq!(fr.graph.compute[1].user_stamp.reads.get(),0);
     // In-progress render (TA done, FS still running) fails fast on FS stamp without reading TA or scene.
     let mut fp=firmware(true,7);
     fp.graph.render[0].user_stamp[1].set(0,u64::from(encode::stamp(6)));
@@ -294,9 +294,10 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
     // Mixed flight pending is polled once, not twice.
     let mut fm=firmware(false,9);
     fm.engine.flights[0].renders=1;
-    fm.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(8)));
+    fm.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(8)));
     assert_eq!(fm.retired_flight(),Ok(None));
-    assert_eq!(fm.graph.compute[0].fw_stamp.reads.get(),1);
+    assert_eq!(fm.graph.compute[0].user_stamp.reads.get(),1);
+    assert_eq!(fm.graph.compute[0].fw_stamp.reads.get(),0);
     assert_eq!(fm.graph.render[0].notifier.reads.get(),0);
     // Pending compute class is not re-polled while retiring a burst of render flights.
     let mut fmix=firmware(false,30);
@@ -309,7 +310,7 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
     for stage in 0..2 { fmix.graph.render[0].fw_stamp[stage].set(0,u64::from(encode::stamp(41))); }
     fmix.graph.render[0].user_stamp[0].set(0,u64::from(encode::stamp(41)));
     fmix.graph.render[0].user_stamp[1].set(0,u64::from(encode::stamp(41)));
-    fmix.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(29)));
+    fmix.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(29)));
     let (mut check_c,mut check_r)=([true;hw::sizes::COMPUTE_PIPES],[true;hw::sizes::RENDER_PAIRS]);
     assert_eq!(fmix.retired_flight_classes(&mut check_c,&mut check_r),Ok(Some((1,Retirement::Full))));
     assert!(!check_c[0] && !check_c[1] && check_r[0] && !check_r[1]);
@@ -317,7 +318,7 @@ fn firmware(render:bool,ordinal:u64)->Firmware{
     assert_eq!(fmix.retired_flight_classes(&mut check_c,&mut check_r),Ok(Some((1,Retirement::Full))));
     fmix.engine.flights.remove(1);
     assert_eq!(fmix.retired_flight_classes(&mut check_c,&mut check_r),Ok(None));
-    assert_eq!(fmix.graph.compute[0].fw_stamp.reads.get(),1);
+    assert_eq!(fmix.graph.compute[0].user_stamp.reads.get(),1);
 }
 /// A render flight of ordinal `n` on render pair 1 whose pair-1 cells show it done.
 fn pair1_render(f:&mut Firmware,n:u64){
@@ -545,6 +546,103 @@ fn pair1_render(f:&mut Firmware,n:u64){
     assert_eq!(ok.graph.render[0].fw_stamp[0].syncs.get(),0);
     assert_eq!(ok.graph.render[0].fw_stamp[1].syncs.get(),0);
 }
+#[test]fn suspect_compute_with_passed_queues_and_stale_service_stamp_aborts_after_grace(){
+    // Single suspect compute: stage stamp and queue receipts passed, service stamp still stale.
+    let mut f=firmware(false,23);
+    f.engine.flights[0].recovery_suspect=true;
+    f.engine.flights[0].recovery_started_ns=10_000_000;
+    f.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(22)));
+    CLOCK.with(|c| c.set(100_000_000));
+    assert_eq!(f.retired(),Ok(Retirement::Pending));
+    assert!(!f.engine.flights[0].doomed);
+    assert_eq!(f.engine.flights[0].gate_passed_ns,Some(100_000_000));
+    assert_eq!(f.engine.flights[0].unsettled_polls,1);
+    assert!(f.graph.compute[0].fw_stamp.syncs.get()>=1);
+    CLOCK.with(|c| c.set(100_000_000 + ABORT_GRACE_NS - 1));
+    assert_eq!(f.retired(),Ok(Retirement::Pending));
+    assert!(!f.engine.flights[0].doomed);
+    CLOCK.with(|c| c.set(100_000_000 + ABORT_GRACE_NS));
+    assert_eq!(f.retired(),Ok(Retirement::Aborted));
+    assert!(f.engine.flights[0].doomed);
+
+    // Same suspect compute when the queue has NOT passed stays Pending and never starts the grace.
+    let mut q=firmware(false,24);
+    q.engine.flights[0].recovery_suspect=true;
+    q.engine.flights[0].recovery_started_ns=10_000_000;
+    q.queue_passed=false;
+    q.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(23)));
+    CLOCK.with(|c| c.set(100_000_000));
+    assert_eq!(q.retired(),Ok(Retirement::Pending));
+    CLOCK.with(|c| c.set(100_000_000 + ABORT_GRACE_NS * 2));
+    assert_eq!(q.retired(),Ok(Retirement::Pending));
+    assert!(!q.engine.flights[0].doomed);
+    assert_eq!(q.engine.flights[0].gate_passed_ns,None);
+
+    // Innocent suspect compute whose stale service stamp settles within the grace retires Full.
+    let mut s=firmware(false,25);
+    s.engine.flights[0].recovery_suspect=true;
+    s.engine.flights[0].recovery_started_ns=10_000_000;
+    s.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(24)));
+    CLOCK.with(|c| c.set(100_000_000));
+    assert_eq!(s.retired(),Ok(Retirement::Pending));
+    assert_eq!(s.engine.flights[0].gate_passed_ns,Some(100_000_000));
+    CLOCK.with(|c| c.set(100_500_000));
+    s.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(25)));
+    assert_eq!(s.retired(),Ok(Retirement::Full));
+    assert!(!s.engine.flights[0].doomed);
+
+    // Pipelined suspect compute (a later flight on the same pipe) aborts the same way.
+    let mut b=firmware(false,26);
+    b.engine.flights[0].recovery_suspect=true;
+    b.engine.flights[0].recovery_started_ns=10_000_000;
+    let later=firmware(false,27).engine.flights.remove(0);
+    b.engine.flights.push(later);
+    b.engine.target[0]=encode::stamp(27);
+    b.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(25)));
+    CLOCK.with(|c| c.set(100_000_000));
+    assert_eq!(b.retired(),Ok(Retirement::Pending));
+    assert_eq!(b.engine.flights[0].gate_passed_ns,Some(100_000_000));
+    assert!(b.graph.compute[0].fw_stamp.syncs.get()>=1);
+    CLOCK.with(|c| c.set(100_000_000 + ABORT_GRACE_NS));
+    assert_eq!(b.retired(),Ok(Retirement::Aborted));
+    assert!(b.engine.flights[0].doomed);
+}
+#[test]fn suspect_compute_with_unreached_stage_and_stale_service_stamp_stays_pending(){
+    // Queues passed, but BOTH the stage stamp and the service stamp are one target behind: a
+    // still-running suspect compute never arms the abort grace.
+    for behind in [false,true] {
+        let mut f=firmware(false,28);
+        f.engine.flights[0].recovery_suspect=true;
+        f.engine.flights[0].recovery_started_ns=10_000_000;
+        if behind {
+            let later=firmware(false,29).engine.flights.remove(0);
+            f.engine.flights.push(later);
+            f.engine.target[0]=encode::stamp(29);
+        }
+        f.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(27)));
+        f.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(27)));
+        for now in [100_000_000,100_000_000 + ABORT_GRACE_NS] {
+            CLOCK.with(|c| c.set(now));
+            assert_eq!(f.retired(),Ok(Retirement::Pending));
+            assert!(!f.engine.flights[0].doomed);
+            assert_eq!(f.engine.flights[0].gate_passed_ns,None);
+            assert_eq!(f.engine.flights[0].unsettled_polls,0);
+        }
+        assert!(f.graph.compute[0].fw_stamp.syncs.get()>=2);
+    }
+    // A compute that is no suspect never reads or syncs the ASC-cached stage stamp, served or not,
+    // and a suspect whose service stamp settled retires Full even if the stage stamp lags.
+    let mut n=firmware(false,30);
+    n.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(29)));
+    assert_eq!(n.retired(),Ok(Retirement::Pending));
+    n.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(30)));
+    assert_eq!(n.retired(),Ok(Retirement::Full));
+    n.engine.flights[0].recovery_suspect=true;
+    n.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(29)));
+    assert_eq!(n.retired(),Ok(Retirement::Full));
+    assert_eq!(n.graph.compute[0].fw_stamp.syncs.get(),0);
+    assert_eq!(n.graph.compute[0].fw_stamp.reads.get(),0);
+}
 #[test]fn same_tick_stage_timestamps_retire_full_while_zero_or_reversed_stay_pending(){
     // 24 MHz (41.67 ns) stage timestamps can legitimately record end == start on tiny draws
     // or dispatches; accept end >= start while still rejecting 0 or reversed intervals.
@@ -637,7 +735,7 @@ fn pair1_render(f:&mut Firmware,n:u64){
     f.engine.flights.push(c1);
     f.engine.target[0]=encode::stamp(10);f.engine.target[1]=encode::stamp(11);
     f.channels.compute_producer=2;
-    f.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(9)));
+    f.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(9)));
     f.graph.compute[1].fw_stamp.set(0,u64::from(encode::stamp(11)));
     f.graph.compute[1].user_stamp.set(0,u64::from(encode::stamp(11)));
     assert_eq!(f.retired_flight(),Ok(Some((1,Retirement::Full))));
@@ -646,7 +744,7 @@ fn pair1_render(f:&mut Firmware,n:u64){
     assert_eq!(f.retired_flight(),Ok(None));
     // Now finish pipe 0: rec[2]=1 != producer=2 still sets chan_behind=true.
     f.last_chan_passed.set(None);
-    f.graph.compute[0].fw_stamp.set(0,u64::from(encode::stamp(10)));
+    f.graph.compute[0].user_stamp.set(0,u64::from(encode::stamp(10)));
     assert_eq!(f.retired_flight(),Ok(Some((0,Retirement::Full))));
     assert_eq!(f.last_chan_passed.get(),Some(true));
 }
@@ -889,13 +987,13 @@ mod queue_proof {
         descriptor.set(manager::COUNTER,counter.va);
         SharedComputeUma{counter,descriptor}
     };
-    // Two flights of one manager across pipes 0 and 1 (counter 3 under the hold, COMPLETED
+    // Two flights of one manager across pipes 0 and 1 (counter 2, COMPLETED
     // lagging at 1 as a cached record can): the pipe-1 flight retires Full while pipe 0 runs.
     let mut f=firmware(false,1);
-    f.engine.flights[0].job.resources.compute_uma=Some(mk_uma(3,1));
+    f.engine.flights[0].job.resources.compute_uma=Some(mk_uma(2,1));
     let mut second=firmware(false,2).engine.flights.pop().unwrap();
     second.compute_pipe=1;
-    second.job.resources.compute_uma=Some(mk_uma(3,1));
+    second.job.resources.compute_uma=Some(mk_uma(2,1));
     f.graph.compute[1].fw_stamp.set(0,u64::from(second.target));
     f.graph.compute[1].user_stamp.set(0,u64::from(second.target));
     f.engine.target[1]=second.target;

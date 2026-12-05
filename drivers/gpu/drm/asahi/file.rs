@@ -638,11 +638,8 @@ impl File {
             return Err(ENODEV);
         }
 
-        let memory_limits = memacct::LEDGER.limits();
         let mut params = uapi::drm_asahi_params_global {
             features: 0,
-            memory_limit: memory_limits.device,
-            client_memory_limit: memory_limits.client,
 
             vm_start: file.inner().user_range.start,
             vm_end: file.inner().user_range.end,
@@ -658,6 +655,10 @@ impl File {
 
         gpu.get_params(&mut params)?;
 
+        let memory_limits = memacct::LEDGER
+            .exported_limits(params.features & uapi::DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM as u64 != 0);
+        params.memory_limit = memory_limits.device;
+        params.client_memory_limit = memory_limits.client;
         params.features |= gpu.feature_flags();
         // Every backend admits the USC cache invalidate in the VDM root barrier.
         params.features |= uapi::DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE as u64;
@@ -948,15 +949,18 @@ impl File {
         };
 
         let size = gem::checked_object_size(data.size.try_into()?)?;
-        let commit = memacct::LEDGER
-            .admit(&file.inner().mem, size as u64)
-            .inspect_err(|_| {
-                cls_pr_debug!(
-                    Errors,
-                    "gem_create: {:#x} bytes refused by the GPU memory limits\n",
-                    size
-                );
-            })?;
+        let admitted = if reclaim_cpu {
+            memacct::LEDGER.admit_reclaimable(&file.inner().mem, size as u64)
+        } else {
+            memacct::LEDGER.admit(&file.inner().mem, size as u64)
+        };
+        let commit = admitted.inspect_err(|_| {
+            cls_pr_debug!(
+                Errors,
+                "gem_create: {:#x} bytes refused by the GPU memory limits\n",
+                size
+            );
+        })?;
         // Large G17 user objects are populated in full by the first VM_BIND.
         // Let them release clean page cache, but do not swap out the rest of
         // the system for them folio by folio. Userspace can evict its BO
@@ -1920,7 +1924,8 @@ impl File {
         let cmdbuf_size = data.cmdbuf_size as usize;
         let guarded = gpu.as_any().is::<crate::g17::Gpu>() || gpu.tracked_submission();
         // Once G17 output syncobjs are resolved, its queue must install a fence
-        // on every failure. Take the fallible userspace snapshot before that point,
+        // on every failure but a refusal (ENOMEM, ENOSPC), which leaves them
+        // untouched (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED). Take the fallible userspace snapshot before that point,
         // staging into a buffer taken from the queue's reusable cache so user
         // copies never execute under `queue.lock()`.
         let mut cmdbuf = if guarded {

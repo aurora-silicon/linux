@@ -88,7 +88,7 @@ struct dwc3 {
 	int num_usb2_ports, num_usb3_ports, usb2_phy, usb3_phy;
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
-	bool dis_u3_susphy_quirk;
+	bool dis_u3_susphy_quirk, gadget_suspended;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
@@ -128,6 +128,8 @@ struct dwc3_apple {
 	enum dwc3_apple_sleep_phase sleep_phase;
 	bool sleep_syscore, sleep_role_pending;
 	enum dwc3_apple_state sleep_role;
+	/* A device role taken off its host for suspend-to-idle; never set here. */
+	bool sleep_gadget_off;
 	/*
 	 * J714s only: a host kept suspended on its USB4 router's USB3 tunnel through the
 	 * router's sleep, and the role its port controller asked for meanwhile.
@@ -146,9 +148,8 @@ static void __attribute__((unused)) apple_sleep_usb_slp_ddr(bool on)
 }
 static unsigned int polls, fail_poll, reset_calls, reset_writes, core_writes;
 static unsigned int host_exits, clocks_disabled, callback_calls;
-static unsigned int gadget_exits, event_cleanups, legacy_suspends,
-	core_mode_exits, free_buffers;
-static unsigned int starts, deasserts, setup_cio, root_refs;
+static unsigned int gadget_exits, event_cleanups, core_mode_exits, free_buffers;
+static unsigned int starts, deasserts, root_refs;
 static int host_init_error, gadget_init_error, core_init_error, reset_error,
 	other_off_error;
 static bool init_cleanup_fault;
@@ -337,7 +338,6 @@ static void usb_phy_set_suspend(int p, int s)
 {
 	(void)p;
 	(void)s;
-	legacy_suspends++;
 }
 static void usb_phy_shutdown(int p)
 {
@@ -398,7 +398,6 @@ static int dwc3_core_init(struct dwc3 *d);
 static void dwc3_apple_setup_cio(struct dwc3_apple *a)
 {
 	(void)a;
-	setup_cio++;
 }
 /* The check after a sleep is only for a fixed hub or a J714s SuperSpeed device; neither here. */
 static void dwc3_apple_check_hub_later(struct dwc3_apple *a)

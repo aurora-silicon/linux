@@ -364,10 +364,9 @@ report:
 				    "PS %s: Failed to reach power state 0x%x (requested 0x%x, now: 0x%x)\n",
 				    genpd->name, pstate, reg, cur);
 
-	if (auto_enable) {
-		if (ps->auto_pm_opt_in && (ret < 0 || !FIELD_GET(APPLE_PMGR_PS_AUTO, cur))) {
-			if (!ret)
-				ps->no_auto_enable = true;
+	if (!ret && auto_enable) {
+		if (ps->auto_pm_opt_in && !FIELD_GET(APPLE_PMGR_PS_AUTO, cur)) {
+			ps->no_auto_enable = true;
 		} else {
 			/* Not all devices implement this; this is a no-op where not implemented. */
 			reg |= APPLE_PMGR_AUTO_ENABLE;
@@ -469,7 +468,9 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 	 * Its driver took it down for the sleep and raises it in its own order. Gating it
 	 * here would take its parents too, and genpd would raise them all first at the wake.
 	 */
-	if (ps->system_sleep && apple_sleep_domain_is_down(ps->dev->of_node))
+	if (ps->system_sleep &&
+	    (apple_sleep_domain_is_down(ps->dev->of_node) ||
+	     apple_sleep_domain_kept(ps->dev->of_node)))
 		return -EBUSY;
 
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);

@@ -16,6 +16,7 @@
 #include <linux/device.h>
 #include <linux/hid.h>
 #include <linux/input/mt.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -410,6 +411,8 @@ struct effect_job {
  * @haptic_lock: Serializes input queueing with system-sleep state changes.
  * @haptic_force: Filtered Force Touch click and deep-click state machine.
  * @haptic_suspended: The transport is suspending or suspended; send nothing.
+ * @haptic_motion: Finger motion state used to raise the press threshold during
+ *                 gliding and multi-finger gestures.
  * @fw_click: The MTP actuator firmware's own press and release waveforms
  *            (apple_taptic_get_waveform()), read on first use and again after
  *            resume; @len 0 when the firmware has none.
@@ -461,6 +464,7 @@ struct magicmouse_sc {
 	spinlock_t haptic_lock;
 	struct magicmouse_force_state haptic_force;
 	bool haptic_suspended;
+	struct magicmouse_haptic_motion haptic_motion;
 	struct {
 		bool read;
 		u8 len;
@@ -574,10 +578,17 @@ err_close:
 	return ret;
 }
 
+static void magicmouse_haptic_note_motion(struct magicmouse_sc *msc,
+					  const struct magicmouse_haptic_contact *contacts,
+					  unsigned int count);
+static void magicmouse_haptic_reset_motion(struct magicmouse_sc *msc);
+
 static void magicmouse_close(struct input_dev *dev)
 {
 	struct hid_device *hdev = input_get_drvdata(dev);
+	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 
+	magicmouse_haptic_reset_motion(msc);
 	hid_hw_close(hdev);
 }
 
@@ -1180,54 +1191,79 @@ static bool magicmouse_tp26_touching(const struct tp26_contact *c)
 	       c->state <= MAGICMOUSE_TP26_STATE_LIFTING;
 }
 
+static void magicmouse_haptic_push_contact(struct magicmouse_haptic_contact *contacts,
+					   unsigned int *n_contacts, int slot,
+					   s32 x, s32 y, u32 pressure)
+{
+	if (slot < 0 || slot >= MAGICMOUSE_HAPTIC_MAX_SLOTS ||
+	    *n_contacts >= MAX_CONTACTS)
+		return;
+
+	contacts[*n_contacts].slot = slot;
+	contacts[*n_contacts].x = x;
+	contacts[*n_contacts].y = y;
+	contacts[*n_contacts].pressure = pressure;
+	(*n_contacts)++;
+}
+
 static void magicmouse_tp26_report_contact(struct magicmouse_sc *msc,
-					   const struct tp26_contact *c)
+					   const struct tp26_contact *c,
+					   struct magicmouse_haptic_contact *contacts,
+					   unsigned int *n_contacts,
+					   struct magicmouse_force_sample *force_sample)
 {
 	struct input_dev *input = msc->input;
 	int slot, orientation;
-	s32 x, y;
+	s32 x, y, major, minor, force;
+	bool palm;
 
 	slot = input_mt_get_slot_by_key(input, c->id);
 	if (slot < 0)
 		return;
 
-	x = magicmouse_tp26_float(c->x, 1) / MAGICMOUSE_TP26_UM_PER_UNIT;
-	y = magicmouse_tp26_float(c->y, 1) / MAGICMOUSE_TP26_UM_PER_UNIT;
+	x = clamp(magicmouse_tp26_float(c->x, 1) / MAGICMOUSE_TP26_UM_PER_UNIT,
+		  -MAGICMOUSE_TP26_MAX_X, MAGICMOUSE_TP26_MAX_X);
+	/* y grows towards the top edge; the Y axis is inverted as above. */
+	y = clamp(-(magicmouse_tp26_float(c->y, 1) / MAGICMOUSE_TP26_UM_PER_UNIT),
+		  -MAGICMOUSE_TP26_MAX_Y, 0);
+	major = magicmouse_tp26_float(c->major, 1) / MAGICMOUSE_TP26_UM_PER_UNIT;
+	minor = magicmouse_tp26_float(c->minor, 1) / MAGICMOUSE_TP26_UM_PER_UNIT;
 	/* Radians to degrees, with 0 along y. */
 	orientation = (magicmouse_tp26_float(c->orientation, 1000) - 1571) * 180 / 3142;
+	force = clamp(magicmouse_tp26_float(c->force, 1), 0,
+		      MAGICMOUSE_TP26_MAX_FORCE);
+	palm = c->class == MAGICMOUSE_TP26_CLASS_PALM;
 
 	input_mt_slot(input, slot);
-	input_mt_report_slot_state(input,
-				   c->class == MAGICMOUSE_TP26_CLASS_PALM ?
-				   MT_TOOL_PALM : MT_TOOL_FINGER, true);
-	input_report_abs(input, ABS_MT_POSITION_X,
-			 clamp(x, -MAGICMOUSE_TP26_MAX_X, MAGICMOUSE_TP26_MAX_X));
-	/* y grows towards the top edge; the Y axis is inverted as above. */
-	input_report_abs(input, ABS_MT_POSITION_Y,
-			 clamp(-y, -MAGICMOUSE_TP26_MAX_Y, 0));
-	input_report_abs(input, ABS_MT_TOUCH_MAJOR,
-			 magicmouse_tp26_float(c->major, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
-	input_report_abs(input, ABS_MT_TOUCH_MINOR,
-			 magicmouse_tp26_float(c->minor, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
-	input_report_abs(input, ABS_MT_WIDTH_MAJOR,
-			 magicmouse_tp26_float(c->major, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
-	input_report_abs(input, ABS_MT_WIDTH_MINOR,
-			 magicmouse_tp26_float(c->minor, 1) / MAGICMOUSE_TP26_UM_PER_UNIT);
+	input_mt_report_slot_state(input, palm ? MT_TOOL_PALM : MT_TOOL_FINGER,
+				   true);
+	input_report_abs(input, ABS_MT_POSITION_X, x);
+	input_report_abs(input, ABS_MT_POSITION_Y, y);
+	input_report_abs(input, ABS_MT_TOUCH_MAJOR, major);
+	input_report_abs(input, ABS_MT_TOUCH_MINOR, minor);
+	input_report_abs(input, ABS_MT_WIDTH_MAJOR, major);
+	input_report_abs(input, ABS_MT_WIDTH_MINOR, minor);
 	input_report_abs(input, ABS_MT_ORIENTATION,
 			 clamp(orientation, -MAGICMOUSE_TP26_MAX_ORIENTATION,
 			       MAGICMOUSE_TP26_MAX_ORIENTATION));
-	input_report_abs(input, ABS_MT_PRESSURE,
-			 clamp(magicmouse_tp26_float(c->force, 1), 0,
-			       MAGICMOUSE_TP26_MAX_FORCE));
+	input_report_abs(input, ABS_MT_PRESSURE, force);
+
+	if (!magicmouse_haptic_contact_is_palm(palm, major, minor)) {
+		magicmouse_force_sample_add(force_sample, force);
+		magicmouse_haptic_push_contact(contacts, n_contacts, slot,
+					       x, y, force);
+	}
 }
 
 static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size)
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
+	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
 	const u8 *contacts = NULL;
 	struct magicmouse_force_sample force = {};
 	u32 ncontacts = 0;
+	unsigned int n_haptic = 0;
 	bool button = msc->tp26_button;
 	int pos, i;
 
@@ -1278,13 +1314,12 @@ static int magicmouse_raw_event_tp26(struct hid_device *hdev, u8 *data, int size
 
 		if (!magicmouse_tp26_touching(c))
 			continue;
-		magicmouse_tp26_report_contact(msc, c);
-		if (c->class != MAGICMOUSE_TP26_CLASS_PALM)
-			magicmouse_force_sample_add(&force,
-						    magicmouse_tp26_float(c->force, 1));
+		magicmouse_tp26_report_contact(msc, c, haptic_contacts,
+					       &n_haptic, &force);
 	}
 
 	input_mt_sync_frame(input);
+	magicmouse_haptic_note_motion(msc, haptic_contacts, n_haptic);
 	msc->tp26_button = button;
 	input_report_key(input, BTN_MOUSE,
 			 magicmouse_haptic_click(msc, &force, button));
@@ -1301,8 +1336,10 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
+	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
 	struct tp_finger *f;
 	struct magicmouse_force_sample force = {};
+	unsigned int n_haptic = 0;
 	int i, n, ret;
 	u8 num_fingers, buttons;
 	size_t hdr_sz = sizeof(struct tp_header);
@@ -1380,6 +1417,9 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			report_c1fe_finger_data(input, msc->tracking_ids[i], &msc->pos[i]);
 		} else {
 			int tool = MT_TOOL_FINGER;
+			int touch_major = magicmouse_mtp_scale_area(le16_to_int(f->touch_major));
+			int touch_minor = magicmouse_mtp_scale_area(le16_to_int(f->touch_minor));
+			bool palm;
 
 			if (magicmouse_mtp_palms_enabled(&msc->mtp_palm) &&
 			    test_bit(magicmouse_mtp_contact_id(f), msc->mtp_palm_ids))
@@ -1387,19 +1427,34 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			report_finger_data(input, msc->tracking_ids[i], &msc->pos[i],
 					   f, tool);
 			/*
-			 * A resting palm can press hard enough to reach the
-			 * click threshold on its own. Exclude palm force from
-			 * host click derivation under every palm rule while
-			 * letting a finger of the other hand click normally.
+			 * A resting palm presses hard enough to reach the host
+			 * click threshold on its own. As on macOS, a resting
+			 * hand neither clicks nor deepens a click, while a
+			 * finger of the other hand still does: leave out
+			 * contacts excluded by the DT palm rules or wider than
+			 * libinput's palm touch-size threshold.
 			 */
-			if (!magicmouse_mtp_excludes_click(&msc->mtp_palm,
-							   msc->mtp_palm_ids, f))
-				magicmouse_force_sample_add(&force,
-							    le16_to_int(f->pressure));
+			palm = tool == MT_TOOL_PALM ||
+			       magicmouse_mtp_excludes_click(&msc->mtp_palm,
+							     msc->mtp_palm_ids, f);
+			if (!magicmouse_haptic_contact_is_palm(palm, touch_major,
+							       touch_minor)) {
+				u16 p = magicmouse_mtp_clamp_pressure(le16_to_int(f->pressure));
+
+				magicmouse_force_sample_add(&force, p);
+				magicmouse_haptic_push_contact(haptic_contacts,
+							       &n_haptic,
+							       msc->tracking_ids[i],
+							       msc->pos[i].x,
+							       msc->pos[i].y,
+							       p);
+			}
 		}
 	}
 
 	input_mt_sync_frame(input);
+	if (!msc->mtp_c1fe)
+		magicmouse_haptic_note_motion(msc, haptic_contacts, n_haptic);
 	/* The C1FE report carries no pressure to derive a click from. */
 	input_report_key(input, BTN_MOUSE,
 			 msc->mtp_c1fe ? buttons & 1 :
@@ -1457,7 +1512,9 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 {
 	struct magicmouse_sc *msc = hid_get_drvdata(hdev);
 	struct input_dev *input = msc->input;
+	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
 	int count, i, n = 0;
+	unsigned int n_haptic = 0;
 	int major[MAX_CONTACTS], minor[MAX_CONTACTS], force[MAX_CONTACTS];
 	struct magicmouse_force_sample force_sample = {};
 
@@ -1492,18 +1549,27 @@ static int magicmouse_raw_event_mtp_v2(struct hid_device *hdev, u8 *data, int si
 	input_mt_assign_slots(input, msc->tracking_ids, msc->pos, n, 0);
 
 	for (i = 0; i < n; i++) {
+		u16 p = magicmouse_mtp_clamp_pressure(force[i]);
+
 		input_mt_slot(input, msc->tracking_ids[i]);
 		input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
 		input_report_abs(input, ABS_MT_TOUCH_MAJOR, major[i]);
 		input_report_abs(input, ABS_MT_TOUCH_MINOR, minor[i]);
-		input_report_abs(input, ABS_MT_PRESSURE,
-				 magicmouse_mtp_clamp_pressure(force[i]));
+		input_report_abs(input, ABS_MT_PRESSURE, p);
 		input_report_abs(input, ABS_MT_POSITION_X, msc->pos[i].x);
 		input_report_abs(input, ABS_MT_POSITION_Y, msc->pos[i].y);
-		magicmouse_force_sample_add(&force_sample, force[i]);
+		if (!magicmouse_haptic_contact_is_palm(false, major[i], minor[i])) {
+			magicmouse_force_sample_add(&force_sample, p);
+			magicmouse_haptic_push_contact(haptic_contacts, &n_haptic,
+						       msc->tracking_ids[i],
+						       msc->pos[i].x,
+						       msc->pos[i].y,
+						       p);
+		}
 	}
 
 	input_mt_sync_frame(input);
+	magicmouse_haptic_note_motion(msc, haptic_contacts, n_haptic);
 	input_report_key(input, BTN_MOUSE,
 			 magicmouse_haptic_click(msc, &force_sample,
 						 data[MTP_V2_BUTTONS] & MTP_V2_BUTTON_MASK));
@@ -2249,6 +2315,38 @@ static void magicmouse_release_worker(struct work_struct *ws)
 				 max_t(u8, haptic_release_pulses, 1));
 }
 
+static void magicmouse_haptic_note_motion(struct magicmouse_sc *msc,
+					  const struct magicmouse_haptic_contact *contacts,
+					  unsigned int count)
+{
+	unsigned int res_x, res_y;
+
+	if (!msc->haptics || !msc->input)
+		return;
+	if (!READ_ONCE(haptic_press) &&
+	    READ_ONCE(msc->haptics->mode) != HID_HAPTIC_MODE_HOST)
+		return;
+
+	res_x = input_abs_get_res(msc->input, ABS_MT_POSITION_X);
+	res_y = input_abs_get_res(msc->input, ABS_MT_POSITION_Y);
+
+	guard(spinlock_irqsave)(&msc->haptic_lock);
+	if (msc->haptic_suspended)
+		return;
+
+	magicmouse_haptic_update_motion(&msc->haptic_motion, contacts, count,
+					res_x, res_y, ktime_get_ns());
+}
+
+static void magicmouse_haptic_reset_motion(struct magicmouse_sc *msc)
+{
+	if (!msc->haptics)
+		return;
+
+	guard(spinlock_irqsave)(&msc->haptic_lock);
+	magicmouse_haptic_motion_reset(&msc->haptic_motion);
+}
+
 /*
  * Decide whether the pad is clicked from the filtered per-contact and
  * top-two collective pressure, and queue the feedback for it: in
@@ -2274,6 +2372,7 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
 	u16 deep_release_thr = magicmouse_haptic_threshold(
 		READ_ONCE(haptic_deep_release_threshold),
 		READ_ONCE(haptic_deep_release_threshold_set), level);
+	u16 eff_press_thr;
 	enum magicmouse_click_event ev;
 	bool host_mode, was_deep;
 
@@ -2292,6 +2391,7 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
 		if (msc->haptic_force.deep_down)
 			magicmouse_force_key(msc, false);
 		magicmouse_force_reset(&msc->haptic_force);
+		magicmouse_haptic_motion_reset(&msc->haptic_motion);
 		return firmware_button;
 	}
 
@@ -2307,15 +2407,18 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
 		queue_work(msc->haptics->wq, &msc->haptic_release_work);
 
 	was_deep = msc->haptic_force.deep_down;
+	eff_press_thr = msc->haptic_force.button_down ? press_thr :
+			magicmouse_haptic_motion_press_threshold(press_thr,
+								 &msc->haptic_motion);
 	ev = magicmouse_haptic_force_step(&msc->haptic_force, sample,
-					  press_thr, release_thr,
+					  eff_press_thr, release_thr,
 					  deep_thr, deep_release_thr);
 
 	switch (ev) {
 	case MAGICMOUSE_CLICK_PRESS:
-		hid_dbg(msc->hdev, "click at max=%u second=%u fingers=%u\n",
+		hid_dbg(msc->hdev, "click at max=%u second=%u fingers=%u (threshold %u)\n",
 			sample->max_pressure, sample->second_pressure,
-			sample->active_fingers);
+			sample->active_fingers, eff_press_thr);
 		queue_work(msc->haptics->wq, &msc->haptic_press_work);
 		break;
 	case MAGICMOUSE_CLICK_RELEASE:
@@ -2397,6 +2500,7 @@ static void magicmouse_haptic_resume(struct magicmouse_sc *msc)
 		if (msc->haptic_force.deep_down)
 			magicmouse_force_key(msc, false);
 		magicmouse_force_reset(&msc->haptic_force);
+		magicmouse_haptic_motion_reset(&msc->haptic_motion);
 		msc->haptic_suspended = false;
 	}
 	/* The firmware may have been restarted with other strengths. */
@@ -2430,6 +2534,16 @@ static int param_set_haptic_press(const char *val,
 				  const struct kernel_param *kp)
 {
 	return param_set_bool(val, kp);
+}
+
+static void magicmouse_haptic_note_motion(struct magicmouse_sc *msc,
+					  const struct magicmouse_haptic_contact *contacts,
+					  unsigned int count)
+{
+}
+
+static void magicmouse_haptic_reset_motion(struct magicmouse_sc *msc)
+{
 }
 
 static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
