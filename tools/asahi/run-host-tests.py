@@ -819,6 +819,13 @@ ASAHI_TESTS = {
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
     'tb-dp-repair-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    'tbnet-lifecycle-tests.py': [(out(), PASS)]
+        + mutations('--mutant', (
+            'suspend-late-unregister',
+            'suspend-no-cancel-disconnect',
+            'shutdown-no-unregister',
+            'remove-no-stop-login',
+        ), out()),
     'tbnet-refill-tests.py': [(out(), PASS)]
         + mutations('--mutant', ('refill-count', 'no-retry', 'no-cancel', 'worker-allocation'), out()),
     'tiled-split-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
