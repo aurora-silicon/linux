@@ -209,6 +209,8 @@ const SCRUB_WORK: u64 = 2;
 const FEED_WORK: u64 = 3;
 /// Work item ID of the unbound fast event poll work used when pipelined (`active_flights >= 2`).
 const UNBOUND_POLL_WORK: u64 = 4;
+/// Work item ID of the idle render UMA pool shrink work (`5000` ms).
+const UMA_SHRINK_WORK: u64 = 5;
 /// Capacity hint for `drm_syncobj_wait` during active submit bursts (mirroring G17's wait hint).
 const WAIT_UTIL_MIN: u32 = 512;
 const WAIT_HINT_MS: u32 = 8;
@@ -340,6 +342,8 @@ pub(crate) struct Shared {
     #[pin]
     pub(crate) poll: DelayedWork<Shared, POLL_WORK>,
     #[pin]
+    pub(crate) uma_shrink: DelayedWork<Shared, UMA_SHRINK_WORK>,
+    #[pin]
     pub(crate) fast_poll: Work<Shared, FAST_POLL_WORK>,
     #[pin]
     pub(crate) fast_poll_unbound: Work<Shared, UNBOUND_POLL_WORK>,
@@ -362,6 +366,7 @@ pub(crate) struct Shared {
 
 impl_has_delayed_work! {
     impl HasDelayedWork<Shared, POLL_WORK> for Shared { self.poll }
+    impl HasDelayedWork<Shared, UMA_SHRINK_WORK> for Shared { self.uma_shrink }
 }
 
 impl_has_work! {
@@ -427,7 +432,88 @@ impl WorkItem<UNBOUND_POLL_WORK> for Shared {
     }
 }
 
+impl WorkItem<UMA_SHRINK_WORK> for Shared {
+    type Pointer = Arc<Shared>;
+    fn run(this: Arc<Shared>) {
+        this.run_uma_shrink();
+    }
+}
+
 impl Shared {
+    /// Runs `f` under `self.state` if the device is healthy and firmware can't reach `unit`'s
+    /// render UMA descriptor (`Pools::uma_slot_fw_safe()`). The lock keeps every publication out
+    /// until `f` is done. `Ok(None)`, without running `f`, otherwise.
+    pub(crate) fn with_uma_fw_safe<T>(
+        &self,
+        unit: &pools::Allocator,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let state = self.state.lock();
+        let Some(fw) = state.as_deref() else {
+            return Ok(None);
+        };
+        if self.crashed.load(Ordering::Acquire) || fw.recovery.failed().is_some() {
+            return Ok(None);
+        }
+        let (slot, lease) = (unit.id() as usize, unit.uma_lease());
+        if !fw.pools.uma_slot_fw_safe(slot, &lease, unit.published()) {
+            return Ok(None);
+        }
+        f().map(Some)
+    }
+
+    /// Arms the idle UMA shrink delayed work item on `system_unbound` after `delay_ms` ms
+    /// (no-op if already pending, keeping the earlier expiry).
+    pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
+        if delay_ms == 0
+            || self.sleeping.load(Ordering::Acquire)
+            || self.crashed.load(Ordering::Acquire)
+            || self.orphaned.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let delay = kernel::time::msecs_to_jiffies(delay_ms.max(1));
+        let _ = kernel::workqueue::system_unbound()
+            .enqueue_delayed::<_, UMA_SHRINK_WORK>(self.clone(), delay);
+    }
+
+    /// Runs on `system_unbound` outside `self.state`: shrinks the base UMA pools of every open VM
+    /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
+    /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
+    /// for the rest, so an idle GPU runs it at most once more.
+    #[inline(never)]
+    fn run_uma_shrink(self: Arc<Self>) {
+        let shrink_ms = pools::uma_shrink::IDLE_SHRINK_MS;
+        if self.sleeping.load(Ordering::Acquire)
+            || self.crashed.load(Ordering::Acquire)
+            || self.orphaned.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let registry = {
+            let state = self.state.lock();
+            state.as_deref().map(|fw| fw.vms.clone())
+        };
+        let Some(registry) = registry else {
+            return;
+        };
+        let Ok(vms) = registry.snapshot() else {
+            return;
+        };
+        let now = engine::now_ns();
+        let mut next_ms: Option<u32> = None;
+        for vm in vms.iter() {
+            let Some(cache) = vm.resources.as_ref() else {
+                continue;
+            };
+            if let Some(ms) = cache.shrink_idle_uma(vm, &self, now, shrink_ms) {
+                next_ms = Some(next_ms.map_or(ms, |cur| cur.min(ms)));
+            }
+        }
+        if let Some(delay_ms) = next_ms {
+            self.arm_uma_shrink(delay_ms);
+        }
+    }
     /// Records the submitting CPU and burst cadence for completion placement and wait hints.
     /// Runs in process context during SUBMIT; keeps `events_unbound` pinned to the submitter's
     /// CPU cluster so pipelined completion polls stay on the same cluster (avoiding E-core
@@ -718,6 +804,7 @@ impl Gpu {
                 feed_wq,
                 orphan <- new_mutex!(None, "g16::Shared::orphan"),
                 poll <- new_delayed_work!("g16::Shared::poll"),
+                uma_shrink <- new_delayed_work!("g16::Shared::uma_shrink"),
                 fast_poll <- new_work!("g16::Shared::fast_poll"),
                 fast_poll_unbound <- new_work!("g16::Shared::fast_poll_unbound"),
                 scrub_queue <- new_spinlock!(scrub_queue, "g16::Shared::scrub_queue"),

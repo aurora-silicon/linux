@@ -107,7 +107,7 @@ def check(files):
         fail('g17/mod.rs', 'boot does not split the lower range by split_lower')
     if 'max_queues: kick::queue_limit(self.shared.variant.qid_floor),' not in (fn_body(boot, 'queue_limits') or ''):
         fail('g17/mod.rs', 'QUEUE_LIMITS is not the variant\'s queue limit')
-    if 'kick::queue_limit(variant.qid_floor), queues, renders' not in code['g17/runtime.rs']:
+    if not re.search(r'admission: admission::Pool::\w+\(\s*kick::queue_limit\(variant\.qid_floor\),', code['g17/runtime.rs']):
         fail('g17/runtime.rs', 'admission is not the variant\'s queue limit')
 
     runtime = code['g17/runtime.rs']

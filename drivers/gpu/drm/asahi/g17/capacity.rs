@@ -83,6 +83,13 @@ impl kernel::debugfs::Writer for View {
             "g17_render_template full={} patched={} verified={} mismatched={} unmapped={}",
             t_full, t_patched, t_verified, t_mismatched, t_unmapped
         )?;
+        let [m_full, m_patched, m_verified, m_mismatched, m_unmapped] =
+            super::fw::m5::render_template::counters();
+        writeln!(
+            f,
+            "g17_m5_render_template full={} patched={} verified={} mismatched={} unmapped={}",
+            m_full, m_patched, m_verified, m_mismatched, m_unmapped
+        )?;
         if let Some((floor, spare, windows, fragmented)) = uat.lower_ledger() {
             let range = uat.kernel_lower_dynamic_range();
             writeln!(f, "lower_band bytes={} spare={} window_bytes={} refused_fragmented={}",
