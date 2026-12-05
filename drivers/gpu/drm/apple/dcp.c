@@ -5742,6 +5742,68 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	}
 }
 
+/*
+ * An HDMI unplug held while the CRTC was off (dcpep_cb_hotplug()): HPD is still low, so the
+ * display is gone. Report it as the firmware's unplug would have been.
+ */
+static void dcp_hdmi_off_unplug_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_off_unplug_wq);
+	struct apple_connector *hdmi;
+	int hpd;
+
+	/* Against dcp_hdmi_off_hold_end(): a wake or a new attachment wins outright. */
+	guard(mutex)(&dcp->hdmi_off_lock);
+	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd)
+		return;
+	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	if (hpd < 0) {
+		/* HPD unknown is not HPD high: look again rather than lose the held unplug. */
+		dev_dbg(dcp->dev, "held HDMI unplug: HPD read failed (%d), checking again\n", hpd);
+		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
+				   msecs_to_jiffies(DCP_HDMI_OFF_RETRY_MS));
+		return;
+	}
+	if (hpd)
+		return;
+	/* The hold belongs to the HDMI attachment, never to whatever dcp->connector is now. */
+	hdmi = dcp->fixed_connector;
+	WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	if (!hdmi)
+		return;
+	dev_info(dcp->dev, "HDMI display unplugged while its CRTC was off\n");
+	disconnected_hpd_event(hdmi);
+}
+
+/*
+ * The held HDMI unplug is over: DPMS wake reconnects the link, or the DCP leaves its HDMI
+ * attachment (dcp_hdmi_drop_hold()). A worker already past its check has reported under
+ * hdmi_off_lock before this returns; one that runs later finds nothing held.
+ */
+void dcp_hdmi_off_hold_end(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_off_ready)
+		return;
+	scoped_guard(mutex, &dcp->hdmi_off_lock)
+		WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+}
+
+/*
+ * Unbind and remove: firmware callbacks still arrive until RTKit is released, and
+ * dcpep_cb_hotplug() must not queue the timeout past this point. dcp_comp_bind_pipe()
+ * enables it again.
+ */
+static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
+{
+	if (!dcp->hdmi_off_ready || dcp->hdmi_off_unplug_disabled)
+		return;
+	WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	disable_delayed_work_sync(&dcp->hdmi_off_unplug_wq);
+	dcp->hdmi_off_unplug_disabled = true;
+}
+
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	if (dcp_is_typec_output(dcp)) {
@@ -5915,6 +5977,9 @@ void dcp_poweron(struct platform_device *pdev)
 	/* T6040 S2R: powered once the link is back (dcp_t6040_ext_link_down()). */
 	if (READ_ONCE(dcp->t6040_relinking))
 		return;
+
+	/* The link comes back below: an HDMI unplug held meanwhile is over. */
+	dcp_hdmi_off_hold_end(dcp);
 
 	/* The takeover trial powered it on before the eviction. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP &&
@@ -6341,6 +6406,15 @@ void dcp_poweroff(struct platform_device *pdev)
 			WRITE_ONCE(dcp->typec_crtc_off, true);
 		/* dcp_poweron() reconnects the link on DPMS wake. */
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
+	}
+	/*
+	 * The fixed HDMI output: a display left without a signal goes to standby, and some
+	 * drop HPD for about a second as they do. Hold that unplug (see dcpep_cb_hotplug()).
+	 */
+	if (dcp->hdmi_off_ready && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
+	    !READ_ONCE(dcp->active_typec_route)) {
+		guard(mutex)(&dcp->hdmi_off_lock);
+		WRITE_ONCE(dcp->hdmi_crtc_off, true);
 	}
 
 	_dcp_poweroff(dcp, false);
@@ -7930,6 +8004,12 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		return dev_err_probe(dev, -EBUSY,
 				     "Live DCP session cannot be rebound; reboot required\n");
 
+	/* Disabled by the last unbind (dcp_hdmi_off_hold_stop()). */
+	if (dcp->hdmi_off_unplug_disabled) {
+		enable_delayed_work(&dcp->hdmi_off_unplug_wq);
+		dcp->hdmi_off_unplug_disabled = false;
+	}
+
 	if (iomfb_is_m4(dcp)) {
 		ret = dcp_pin_live_session(dcp);
 		if (ret)
@@ -8335,6 +8415,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 
 	if (!dcp)
 		return;
+	/* Before any return below: late firmware hotplugs must not queue the HDMI timeout. */
+	dcp_hdmi_off_hold_stop(dcp);
 	/* The touch screen goes back to the whole panel (panel-notch.h). */
 	if (dcp->notch_rows)
 		apple_panel_notch_publish(0, 0);
@@ -9455,6 +9537,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	init_completion(&dcp->typec_iomfb_hpd_ready);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq,
 			  dcp_typec_reconnect_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_off_unplug_wq, dcp_hdmi_off_unplug_work);
+	mutex_init(&dcp->hdmi_off_lock);
+	dcp->hdmi_off_ready = true;
 	INIT_DELAYED_WORK(&dcp->link_recovery_wq, dcp_link_recovery_work);
 	mutex_init(&dcp->tb_event_lock);
 	INIT_WORK(&dcp->tb_event_work, dcp_tb_event_work);
@@ -10053,6 +10138,7 @@ static void dcp_platform_remove(struct platform_device *pdev)
 		cancel_work_sync(&dcp->t6040_link_work);
 		cancel_delayed_work_sync(&dcp->t6040_plug_wq);
 		cancel_delayed_work_sync(&dcp->s2r_prewarm_off_wq);
+		dcp_hdmi_off_hold_stop(dcp);
 		if (system_state == SYSTEM_RUNNING && dcp->sleep_host_stop &&
 		    dcp->dpms_powered_off)
 			dcp_dpms_power_on(dcp);
@@ -15134,12 +15220,19 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp)
 
 static int dcp_t6041_internal_start_locked(struct apple_dcp *host)
 {
+	int ret;
+
 	lockdep_assert_held(&host->s2r_prewarm_lock);
 	dcp_t6041_s2idle_down = false;
-	if (!READ_ONCE(dcp_t6041_internal_down))
+	if (!READ_ONCE(dcp_t6041_internal_down)) {
+		host->dpms_powered_off = false;
 		return 0;
+	}
 
-	return dcp_t6041_start_internal_hw(host);
+	ret = dcp_t6041_start_internal_hw(host);
+	if (!ret || !READ_ONCE(dcp_t6041_internal_down))
+		host->dpms_powered_off = false;
+	return ret;
 }
 
 static bool dcp_t6041_internal_capable(struct apple_dcp *dcp)
@@ -15217,7 +15310,7 @@ static int dcp_t6041_start_one(struct device *dev, void *data)
 		return 0;
 
 	scoped_guard(mutex, &dcp->s2r_prewarm_lock) {
-		if (dcp->dpms_powered_off) {
+		if (dcp->dpms_powered_off && !READ_ONCE(dcp->crashed)) {
 			dcp_t6041_s2idle_down = false;
 			dev_info(dev,
 				 "T6041 S2R: panel off by DPMS before sleep, staying off\n");
@@ -15604,8 +15697,11 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 	{
 		bool internal_down;
 
-		scoped_guard(mutex, &host->s2r_prewarm_lock)
+		scoped_guard(mutex, &host->s2r_prewarm_lock) {
 			internal_down = READ_ONCE(dcp_t6041_internal_down);
+			if (!internal_down)
+				host->dpms_powered_off = false;
+		}
 		if (!internal_down) {
 			external = false;
 			ret = driver_for_each_device(&apple_platform_driver.driver, NULL, &external,
@@ -15672,19 +15768,26 @@ int dcp_t6041_s2idle(bool start)
 
 	guard(mutex)(&host->s2r_prewarm_lock);
 	if (start) {
-		if (!dcp_t6041_s2idle_down || host->dpms_powered_off) {
+		if (!dcp_t6041_s2idle_down ||
+		    (host->dpms_powered_off && !READ_ONCE(host->crashed))) {
 			dcp_t6041_s2idle_down = false;
 			return 0;
 		}
 		dcp_t6041_s2idle_down = false;
 		return dcp_t6041_internal_start_locked(host);
 	}
-	if (!dcp_t6041_internal_capable(host) || READ_ONCE(dcp_t6041_down) ||
-	    (READ_ONCE(dcp_t6041_internal_down) && dcp_t6041_internal_words))
+	if (!dcp_t6041_internal_capable(host) || READ_ONCE(dcp_t6041_down))
 		return 0;
+	if (READ_ONCE(dcp_t6041_internal_down) && dcp_t6041_internal_words) {
+		if (READ_ONCE(host->crashed))
+			dcp_t6041_s2idle_down = true;
+		return 0;
+	}
 	ret = dcp_t6041_internal_stop_locked(host, false);
-	if (!ret)
+	if (!ret) {
+		host->dpms_powered_off = false;
 		dcp_t6041_s2idle_down = true;
+	}
 	return ret;
 }
 

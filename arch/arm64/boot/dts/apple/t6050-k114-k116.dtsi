@@ -512,3 +512,7 @@
 &clpc {
 	apple,high-power-mode;
 };
+
+&aop_accel {
+	label = "accel-base";
+};

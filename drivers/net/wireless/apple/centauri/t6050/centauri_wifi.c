@@ -112,7 +112,7 @@ struct centauri_t6050_wifi {
 	bool scan_abort, connect_abort;
 	u8 scan_sequence;
 	bool connecting, connected, connect_event, disconnect_event;
-	bool disconnect_pending, connect_open;
+	bool disconnect_pending, connect_open, roam_moving;
 	/* PM callbacks and the normal disconnect producer serialize on lock. */
 	bool pm_prepared, pm_wowlan_armed;
 	struct centauri_wifi_disconnect_receipt pm_disconnect;
@@ -205,6 +205,9 @@ struct centauri_t6050_wifi {
 };
 
 static int query_link_status(struct centauri_t6050_wifi *wifi);
+static int wifi_roam_disconnect(struct wiphy *wiphy, struct net_device *netdev);
+static int roam_leave_locked(struct centauri_t6050_wifi *wifi,
+			     struct net_device *netdev);
 
 static const u32 rx_buffer[5] = { 0, 0, 0x620000, 0x680000, 0x700000 };
 static const u16 ring_size[5] = { 0, 64, 192, 96, 192 };
@@ -2077,16 +2080,53 @@ static void cancel_scan(struct centauri_t6050_wifi *wifi)
 		cfg80211_scan_done(request, &info);
 }
 
+static bool connect_needs_disconnect(bool roam_moving, u16 status)
+{
+	return roam_moving && status != WLAN_STATUS_SUCCESS;
+}
+
+static int connect_state_check(bool stopping, bool configured, bool connecting,
+			       bool connected, bool scan_pending,
+			       bool disconnect_pending, bool roam,
+			       bool *leave_first)
+{
+	*leave_first = false;
+	if (stopping)
+		return -ENODEV;
+	if (connected) {
+		if (!roam)
+			return -EALREADY;
+		if (!configured || connecting || disconnect_pending)
+			return -EBUSY;
+		*leave_first = true;
+		return 0;
+	}
+	if (roam)
+		return -EBUSY;
+	if (!configured || connecting || scan_pending || disconnect_pending)
+		return -EBUSY;
+	return 0;
+}
+
 static void cancel_connect_locked(struct centauri_t6050_wifi *wifi)
 {
+	bool roam;
+
 	if (!wifi->connecting)
 		return;
+	roam = wifi->roam_moving;
 	wifi->connecting = false;
+	wifi->roam_moving = false;
 	WRITE_ONCE(wifi->connected, false);
 	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
 	cfg80211_connect_timeout(wifi->netdev, wifi->bssid, wifi->request_ie,
 				 wifi->request_ie_size, GFP_KERNEL,
 				 NL80211_TIMEOUT_UNSPECIFIED);
+	if (connect_needs_disconnect(roam, WLAN_STATUS_UNSPECIFIED_FAILURE)) {
+		netif_carrier_off(wifi->netdev);
+		cfg80211_disconnected(wifi->netdev, WLAN_REASON_DEAUTH_LEAVING,
+				      NULL, 0, true, GFP_KERNEL);
+	}
 }
 
 static int rsn_caps_offset(const u8 *body, size_t size)
@@ -2335,21 +2375,25 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	struct ieee80211_channel *channel =
 		params->channel ?: params->channel_hint;
 	struct cfg80211_bss *bss;
-	struct device *dev = &wifi->control->pdev->dev;
+	struct device *dev = wifi->control ? &wifi->control->pdev->dev : NULL;
 	const u8 *rsn = NULL;
 	u8 rsn_body[255], target[255], ssid[35];
 	u8 *payload = wifi->connect_payload;
 	size_t size = 130, rsn_size = 0, rsn_prefix, rsn_tail;
 	int ret = 0, offset, band;
-	bool sae = false, mfpc = false, open;
+	bool sae = false, mfpc = false, open = false;
+	bool roam = !!params->prev_bssid, leave_first = false;
+	bool abort_roam = false;
 	u8 password[2 + SAE_PASSWORD_MAX_LEN];
 	u32 akm = 0;
 
 	ret = connect_classify(params);
 	if (ret < 0) {
-		dev_dbg(dev, "connect refused: contradictory request, privacy %d, auth type %d, key %zu bytes\n",
-			params->privacy, params->auth_type, (size_t)params->key_len);
-		return ret;
+		if (dev)
+			dev_dbg(dev, "connect refused: contradictory request, privacy %d, auth type %d, key %zu bytes\n",
+				params->privacy, params->auth_type,
+				(size_t)params->key_len);
+		goto validate_done;
 	}
 	open = ret;
 	ret = 0;
@@ -2360,20 +2404,24 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	      params->crypto.n_ciphers_pairwise != 1 ||
 	      params->crypto.ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
 	      params->crypto.cipher_group != WLAN_CIPHER_SUITE_CCMP))) {
-		dev_dbg(dev, "connect refused: privacy %d, %d pairwise ciphers, first %08x, group %08x, %d AKMs, auth type %d, %zu bytes of elements\n",
-			params->privacy, params->crypto.n_ciphers_pairwise,
-			params->crypto.ciphers_pairwise[0],
-			params->crypto.cipher_group,
-			params->crypto.n_akm_suites, params->auth_type,
-			params->ie_len);
-		return -EOPNOTSUPP;
+		if (dev)
+			dev_dbg(dev, "connect refused: privacy %d, %d pairwise ciphers, first %08x, group %08x, %d AKMs, auth type %d, %zu bytes of elements\n",
+				params->privacy, params->crypto.n_ciphers_pairwise,
+				params->crypto.ciphers_pairwise[0],
+				params->crypto.cipher_group,
+				params->crypto.n_akm_suites, params->auth_type,
+				params->ie_len);
+		ret = -EOPNOTSUPP;
+		goto validate_done;
 	}
 	if (open)
-		goto security_done;
+		goto validate_done;
 	rsn = cfg80211_find_ie(WLAN_EID_RSN, params->ie, params->ie_len);
 	if (!rsn) {
-		dev_dbg(dev, "connect refused: no RSN element\n");
-		return -EINVAL;
+		if (dev)
+			dev_dbg(dev, "connect refused: no RSN element\n");
+		ret = -EINVAL;
+		goto validate_done;
 	}
 	/*
 	 * The station's own RSN element carries its management frame
@@ -2381,43 +2429,91 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	 */
 	offset = rsn_caps_offset(rsn + 2, rsn[1]);
 	if (offset < 0) {
-		dev_dbg(dev, "connect refused: RSN element %*ph\n", rsn[1], rsn + 2);
-		return -EINVAL;
+		if (dev)
+			dev_dbg(dev, "connect refused: RSN element %*ph\n",
+				rsn[1], rsn + 2);
+		ret = -EINVAL;
+		goto validate_done;
 	}
 	mfpc = get_unaligned_le16(rsn + 2 + offset) & BIT(7);
 	akm = connect_akm(&params->crypto, rsn + 2, rsn[1], target,
 			  target_rsn(wiphy, params, target), mfpc);
 	ret = akm ? select_rsn(rsn + 2, rsn[1], akm, rsn_body) : -EOPNOTSUPP;
 	if (ret < 0) {
-		dev_dbg(dev, "connect refused (%d): AKM %08x of %d offered (%08x %08x ...), PMK %d, SAE password %d, RSN element %*ph\n",
-			ret, akm, params->crypto.n_akm_suites,
-			params->crypto.akm_suites[0], params->crypto.akm_suites[1],
-			!!params->crypto.psk, !!params->crypto.sae_pwd_len,
-			rsn[1], rsn + 2);
-		return ret;
+		if (dev)
+			dev_dbg(dev, "connect refused (%d): AKM %08x of %d offered (%08x %08x ...), PMK %d, SAE password %d, RSN element %*ph\n",
+				ret, akm, params->crypto.n_akm_suites,
+				params->crypto.akm_suites[0],
+				params->crypto.akm_suites[1],
+				!!params->crypto.psk, !!params->crypto.sae_pwd_len,
+				rsn[1], rsn + 2);
+		goto validate_done;
 	}
 	rsn_size = ret;
 	sae = akm == WLAN_AKM_SUITE_SAE;
 	ret = 0;
-security_done:
+validate_done:
+	if (ret < 0) {
+		/*
+		 * A roam request that cannot be admitted still tears down the
+		 * current link so cfg80211 and iwd agree the station left.
+		 */
+		if (roam) {
+			mutex_lock(&wifi->lock);
+			abort_roam = wifi->connected && !READ_ONCE(wifi->stopping);
+			mutex_unlock(&wifi->lock);
+			if (abort_roam)
+				wifi_roam_disconnect(wiphy, netdev);
+		}
+		return ret;
+	}
 	mutex_lock(&wifi->lock);
-	if (READ_ONCE(wifi->stopping)) {
-		ret = -ENODEV;
+	ret = connect_state_check(READ_ONCE(wifi->stopping), wifi->configured,
+				  wifi->connecting, wifi->connected,
+				  !!wifi->scan_request,
+				  wifi->disconnect_pending, roam, &leave_first);
+	if (ret < 0) {
+		abort_roam = roam && wifi->connected && !READ_ONCE(wifi->stopping);
+		if (dev)
+			dev_info_ratelimited(dev,
+					     "Wi-Fi connect refused (%d): configured=%d connecting=%d connected=%d scan=%d disconnect_pending=%d prev_bssid=%d\n",
+					     ret, wifi->configured,
+					     wifi->connecting, wifi->connected,
+					     !!wifi->scan_request,
+					     wifi->disconnect_pending, roam);
 		goto out;
 	}
 	/*
-	 * The firmware cannot reassociate in place. -EALREADY makes
-	 * wpa_supplicant disconnect and retry the same BSS, rather than
-	 * fail the roam and fall back to another one.
+	 * The firmware cannot reassociate in place. Honor a roam (prev_bssid)
+	 * by leaving the current AP first and joining the requested BSS while
+	 * keeping carrier up; connect_worker reports the move via the connect
+	 * result (and disconnects on failure) so cfg80211 and iwd stay in sync.
 	 */
-	if (wifi->connected) {
-		ret = -EALREADY;
-		goto out;
-	}
-	if (!wifi->configured || wifi->connecting ||
-	    wifi->scan_request || wifi->disconnect_pending) {
-		ret = -EBUSY;
-		goto out;
+	if (leave_first) {
+		mutex_unlock(&wifi->lock);
+		if (dev)
+			dev_info(dev, "Wi-Fi roam: leaving %pM for %pM\n",
+				 params->prev_bssid, bssid);
+		cancel_scan(wifi);
+		cancel_work_sync(&wifi->link_work);
+		mutex_lock(&wifi->lock);
+		ret = connect_state_check(READ_ONCE(wifi->stopping),
+					  wifi->configured, wifi->connecting,
+					  wifi->connected, !!wifi->scan_request,
+					  wifi->disconnect_pending, true,
+					  &leave_first);
+		if (ret < 0) {
+			abort_roam = wifi->connected && !READ_ONCE(wifi->stopping);
+			if (dev)
+				dev_info_ratelimited(dev,
+						     "Wi-Fi roam refused (%d): configured=%d connecting=%d connected=%d scan=%d disconnect_pending=%d\n",
+						     ret, wifi->configured,
+						     wifi->connecting,
+						     wifi->connected,
+						     !!wifi->scan_request,
+						     wifi->disconnect_pending);
+			goto out;
+		}
 	}
 
 	if (bssid && channel) {
@@ -2429,6 +2525,7 @@ security_done:
 					      IEEE80211_PRIVACY_ON);
 		if (!bss) {
 			ret = -ENOENT;
+			abort_roam = leave_first;
 			goto out;
 		}
 		memcpy(wifi->bssid, bss->bssid, ETH_ALEN);
@@ -2436,15 +2533,31 @@ security_done:
 		cfg80211_put_bss(wiphy, bss);
 	}
 	ret = firmware_band(channel->band);
-	if (ret < 0)
+	if (ret < 0) {
+		abort_roam = leave_first;
 		goto out;
+	}
 	band = ret;
 	ret = 0;
 	if (!connect_band_allowed(channel->band, sae, mfpc)) {
-		dev_dbg(dev, "connect refused: 6 GHz with AKM %08x, MFPC %d\n",
-			akm, mfpc);
+		if (dev)
+			dev_dbg(dev, "connect refused: 6 GHz with AKM %08x, MFPC %d\n",
+				akm, mfpc);
 		ret = -EOPNOTSUPP;
+		abort_roam = leave_first;
 		goto out;
+	}
+	if (leave_first) {
+		ret = roam_leave_locked(wifi, netdev);
+		if (ret < 0 || READ_ONCE(wifi->stopping)) {
+			wifi->disconnect_pending = false;
+			netif_carrier_off(netdev);
+			cfg80211_disconnected(netdev, WLAN_REASON_DEAUTH_LEAVING,
+					      NULL, 0, true, GFP_KERNEL);
+			if (!ret)
+				ret = -ENODEV;
+			goto out;
+		}
 	}
 	wifi->connect_channel = channel;
 	memcpy(wifi->ssid, params->ssid, params->ssid_len);
@@ -2512,12 +2625,15 @@ security_done:
 	}
 	WRITE_ONCE(wifi->connect_abort, false);
 	wifi->connecting = true;
+	wifi->roam_moving = leave_first;
 	wifi->connect_status = 0;
 	wifi->connect_event = false;
 	WRITE_ONCE(wifi->disconnect_event, false);
 	schedule_work(&wifi->connect_work);
 out:
 	mutex_unlock(&wifi->lock);
+	if (abort_roam)
+		wifi_roam_disconnect(wiphy, netdev);
 	return ret;
 }
 
@@ -2754,7 +2870,10 @@ static void connect_worker(struct work_struct *work)
 	    ((!ret && wifi->connect_status) || ret == -ETIMEDOUT ||
 	     ret == -ENOTCONN))
 		join_avoid_6ghz(wifi);
+	bool roam = wifi->roam_moving;
+
 	wifi->connecting = false;
+	wifi->roam_moving = false;
 	/*
 	 * The station counters start before the data paths see the link, so
 	 * that no frame counted after the publish lands in the baseline.
@@ -2790,6 +2909,11 @@ static void connect_worker(struct work_struct *work)
 				     wifi->request_ie, wifi->request_ie_size,
 				     NULL, 0, status, GFP_KERNEL,
 				     NL80211_TIMEOUT_UNSPECIFIED);
+	if (connect_needs_disconnect(roam, status)) {
+		netif_carrier_off(wifi->netdev);
+		cfg80211_disconnected(wifi->netdev, WLAN_REASON_DEAUTH_LEAVING,
+				      NULL, 0, true, GFP_KERNEL);
+	}
 	if (status == WLAN_STATUS_SUCCESS && !READ_ONCE(wifi->stopping)) {
 		/* The firmware ran the handshake; without security there is none. */
 		if (!wifi->connect_open)
@@ -2960,6 +3084,46 @@ static void drain_tx_in_flight(struct centauri_t6050_wifi *wifi)
 		drain(wifi);
 }
 
+/*
+ * Leave the current AP in firmware without dropping netdev carrier or emitting
+ * cfg80211_disconnected(): wifi_connect() immediately follows with a join to
+ * the roam target and connect_worker() reports the move (or disconnects on
+ * failure). Caller holds wifi->lock.
+ */
+static int roam_leave_locked(struct centauri_t6050_wifi *wifi,
+			     struct net_device *netdev)
+{
+	u8 payload[16] = {};
+	bool submitted = false, replied;
+	u16 status = 0;
+	int ret;
+
+	put_unaligned_le16(WLAN_REASON_DEAUTH_LEAVING, payload);
+	put_unaligned_le16(328, payload + 8);
+	put_unaligned_le16(4, payload + 10);
+	put_unaligned_le32(10, payload + 12);
+	if (READ_ONCE(wifi->stopping))
+		return -ENODEV;
+	wifi->disconnect_pending = true;
+	ret = command_reply(wifi, 131073, payload, sizeof(payload), NULL, NULL,
+			    &submitted);
+	replied = submitted && (!ret || ret == -EREMOTEIO);
+	if (replied)
+		status = wifi->reply_status;
+	if (!ret && wifi->disconnect_pending && (wifi->reply_command & BIT(30)))
+		ret = wait_disconnect(wifi);
+	else if (ret != -EIO && ret != -ETIMEDOUT)
+		wifi->disconnect_pending = false;
+
+	WRITE_ONCE(wifi->connected, false);
+	ps_invalidate(wifi);
+	netif_stop_queue(netdev);
+	data_tx_flush(wifi);
+	if (!READ_ONCE(wifi->stopping))
+		drain_tx_in_flight(wifi);
+	return ret == -EREMOTEIO && status == 326 ? 0 : ret;
+}
+
 static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 			   u16 reason)
 {
@@ -3015,6 +3179,11 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 	mutex_unlock(&wifi->lock);
 	cancel_work_sync(&wifi->link_work);
 	return receipt.error;
+}
+
+static int wifi_roam_disconnect(struct wiphy *wiphy, struct net_device *netdev)
+{
+	return wifi_disconnect(wiphy, netdev, WLAN_REASON_DEAUTH_LEAVING);
 }
 
 /* Control PM callbacks hold the bound control instance alive. */

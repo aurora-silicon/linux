@@ -681,8 +681,6 @@ impl Context {
 
     /// A kill of this context was published and the firmware acknowledged it (its own
     /// ContextKilled event). The scheduler page's killed word does not prove this kill finished.
-    // No caller yet: for ending a closed context's pending kill on its acknowledgement.
-    #[allow(dead_code)]
     pub(crate) fn kill_acknowledged(&self) -> bool {
         self.kill.finished()
     }
@@ -698,6 +696,14 @@ impl Context {
     /// This context's queue closed already ([`Self::note_closed`]). Under the device mutex.
     pub(crate) fn is_closed(&self) -> bool {
         self.closed_generation.load(Ordering::Acquire) != u64::MAX
+    }
+
+    /// Its client closed it and the firmware has not acknowledged its kill yet (none published
+    /// counts as not acknowledged). Until then its published work stays on the GPU
+    /// (`timeout::Head::kill_pending`). Not the scheduler page's killed word: the page word does
+    /// not prove this kill finished.
+    pub(crate) fn kill_pending(&self) -> bool {
+        self.is_closed() && !self.kill_acknowledged()
     }
 
     /// The kernel closed this context's queue for its still open client (`true`), or the client

@@ -212,7 +212,7 @@ fn crowded(closed: &[usize]) -> State {
     // A full queue table: no new graph is built in an unowned slot.
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = 1000 + slot as u64;
+        state.set_owner(slot, 1000 + slot as u64);
     }
     for (age, slot) in closed.iter().enumerate() {
         state.released |= bit(*slot);
@@ -240,7 +240,7 @@ fn new_owners() {
     // released slot: slot 5 is the oldest release and stays held.
     let mut spare = crowded(&[5, 9, 2]);
     assert!(!spare.set_held(5, true));
-    spare.owners[9] = 1;
+    spare.set_owner(9, 1);
     spare.released &= !bit(9);
     spare.render_capacity = SLOTS;
     spare.claim_sibling(1, cfg::RENDER_PAIRS_MAX, 0);
@@ -264,7 +264,7 @@ fn new_owners() {
 fn own_owner() {
     // An open owner whose idle pair owes stamps keeps rendering on it.
     let mut state = crowded(&[]);
-    state.owners[12] = 7;
+    state.set_owner(12, 7);
     state.set_held(12, true);
     assert_eq!(state.refusal(7), Ok(()));
     assert!(state.can_pick(7, Plan::Any), "the owner's own held pair stays usable");
@@ -278,7 +278,7 @@ fn own_owner() {
     }
     assert_eq!(state.active, 0);
     // An open owner gives up a spare only while it keeps another usable pair; a held one is not.
-    state.owners[13] = 7;
+    state.set_owner(13, 7);
     assert!(!state.reassign_unused_spare(13, Some(7), Some(4)), "a held pair is not the usable pair an open owner keeps");
     state.refs[12] = 1;
     assert!(!state.cancel_empty_slot(12, 7), "a held slot is not given back as unowned");
@@ -335,7 +335,8 @@ HELD_MUTATIONS = {
     'no-held-free': ('& !self.kill_hold & !self.held;\n        let eligible', '& !self.kill_hold;\n        let eligible'),
     'no-held-sibling': ('& !self.killed & !self.held;', '& !self.killed;'),
     'no-held-refusal': ('& !self.kill_hold\n                    & !self.held\n', '& !self.kill_hold\n'),
-    'no-held-pick': ('& !self.kill_hold & !self.held;\n                (0..cfg', '& !self.kill_hold;\n                (0..cfg'),
+    'no-held-pick': ('& !self.kill_hold & !self.held;\n                free & (self.released | !self.occupied) != 0',
+                     '& !self.kill_hold;\n                free & (self.released | !self.occupied) != 0'),
     'no-held-spare': ('(self.active | self.quarantined | self.kill_hold | self.held) & bit != 0',
                       '(self.active | self.quarantined | self.kill_hold) & bit != 0'),
     'no-held-other': ('(self.quarantined | self.kill_hold | self.held) & (1u64 << other) == 0',
@@ -347,8 +348,8 @@ HELD_MUTATIONS = {
     'no-held-wake': ('if cleared {\n            self.returned();', 'if false {\n            self.returned();'),
     'wake-on-every-clear': ('was && !held', '!held'),
     'no-held-stop': ('state.held = 0;', ''),
-    'released-owner-retakes': ('.any(|slot| self.owners[slot] == owner && closed & (1u64 << slot) != 0)',
-                               '.any(|_| false)'),
+    'released-owner-retakes': ('if self.owners[slot] == owner && closed & (1u64 << slot) != 0 {',
+                               'if false {'),
     'detached-sibling-cancels-owner': ('let closed = self.released & !self.detached;',
                                        'let closed = self.released;'),
     'held-blocks-owner': ('&& (self.quarantined | self.kill_hold) & (1u64 << slot) == 0\n            && self.refs[slot] < self.render_depth',
@@ -639,7 +640,7 @@ fn device(pairs: &[(usize, &Arc<Context>)]) -> Arc<Shared> {
     let mut state = State::new();
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = owner(slot);
+        state.set_owner(slot, owner(slot));
         state.epochs[slot] = 100 + slot as u64;
     }
     let admission = Arc::new(Pool {
@@ -881,7 +882,7 @@ fn spare_detach_keeps_exit_kill_ownership() {
     let old_owner = owner(1);
     with(&shared, |firmware| {
         let mut state = firmware.queues.admission.state.lock();
-        state.owners[2] = old_owner;
+        state.set_owner(2, old_owner);
         state.refs[1] = 1;
         state.active |= bit(1);
         state.published |= bit(1) | bit(2);
