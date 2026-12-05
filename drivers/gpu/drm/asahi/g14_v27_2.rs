@@ -2676,9 +2676,9 @@ impl gpu::Gpu for Backend {
     }
     fn supports_vm_status(&self) -> bool { true }
     fn supports_high_priority(&self) -> bool { true }
-    fn feature_flags(&self) -> u64 {
-        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_VM_STATUS as u64
-            | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64
+    fn soft_faults(&self) -> bool { false }
+    fn backend_feature_flags(&self) -> u64 {
+        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64
             | uapi::DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH as u64
     }
     fn tracked_submission(&self) -> bool { true }
