@@ -387,6 +387,7 @@ struct dptx_port {
 	struct apple_epic_service *service;
 	bool connected, release_owed, closed, tile_hint;
 	u32 tunnel_drive_count;
+	u32 link_rate, pending_link_rate;
 	void *atcphy;
 	struct completion linkcfg_completion;
 };
@@ -682,6 +683,7 @@ static void dcp_relink_attach(void *r, u64 g) { (void)r; (void)g; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c) { (void)d; (void)g; (void)c; }
 static bool dcp_j714s_ext(struct device *d) { (void)d; return false; }
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
+static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
 static int dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d) { (void)d; return 0; }
 static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 port, const char *what, int ret)
