@@ -13,6 +13,7 @@
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -319,14 +320,22 @@ EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_event_log_status);
 
 static void apple_soc_edac_irq_enable(struct apple_soc_edac_irq *irq_data)
 {
-	if (!atomic_xchg(&irq_data->irq_enabled, 1))
+	mutex_lock(&irq_data->irq_lock);
+	if (!irq_data->irq_enabled) {
+		irq_data->irq_enabled = true;
 		enable_irq(irq_data->irq);
+	}
+	mutex_unlock(&irq_data->irq_lock);
 }
 
 static void apple_soc_edac_irq_disable_nosync(struct apple_soc_edac_irq *irq_data)
 {
-	if (atomic_xchg(&irq_data->irq_enabled, 0))
+	mutex_lock(&irq_data->irq_lock);
+	if (irq_data->irq_enabled) {
+		irq_data->irq_enabled = false;
 		disable_irq_nosync(irq_data->irq);
+	}
+	mutex_unlock(&irq_data->irq_lock);
 }
 
 VISIBLE_IF_KUNIT void apple_soc_edac_rearm(struct work_struct *work)
@@ -747,6 +756,9 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 		ret = apple_soc_edac_map_ni(pdev, irq_data);
 		if (ret)
 			goto err_del_device;
+		ret = devm_mutex_init(&pdev->dev, &irq_data->irq_lock);
+		if (ret)
+			goto err_del_device;
 		INIT_DELAYED_WORK(&irq_data->rearm, apple_soc_edac_rearm);
 	}
 
@@ -803,14 +815,14 @@ VISIBLE_IF_KUNIT void apple_soc_edac_irq_teardown(struct apple_soc_edac_irq *irq
 	/* Permanently prevent any in-flight handler from scheduling rearm. */
 	disable_delayed_work_sync(&irq_data->rearm);
 	/*
-	 * Disable the line if still armed, or wait for an in-flight threaded
-	 * handler that already called disable_irq_nosync() to finish using
-	 * edac->dci before remove() frees it.
+	 * Mask the line together with irq_enabled under irq_lock so a racing
+	 * threaded handler cannot observe irq_enabled == false while
+	 * desc->depth is still 0 and unmask a sticky level line on return.
+	 * Synchronize outside irq_lock so an in-flight threaded handler
+	 * waiting on irq_lock can finish before remove() frees edac->dci.
 	 */
-	if (atomic_xchg(&irq_data->irq_enabled, 0))
-		disable_irq(irq_data->irq);
-	else
-		synchronize_irq(irq_data->irq);
+	apple_soc_edac_irq_disable_nosync(irq_data);
+	synchronize_irq(irq_data->irq);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_irq_teardown);
 

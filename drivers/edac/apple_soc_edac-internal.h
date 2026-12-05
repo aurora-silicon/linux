@@ -2,9 +2,9 @@
 #ifndef _APPLE_SOC_EDAC_INTERNAL_H
 #define _APPLE_SOC_EDAC_INTERNAL_H
 
-#include <linux/atomic.h>
 #include <linux/interrupt.h>
 #include <linux/mod_devicetable.h>
+#include <linux/mutex.h>
 #include <linux/workqueue.h>
 
 #define APPLE_SOC_EDAC_NAME	"apple_soc_edac"
@@ -75,7 +75,9 @@ struct apple_soc_edac_irq {
 	unsigned int retries;
 	unsigned int backoff_ms;
 	unsigned long armed_jiffies;
-	atomic_t irq_enabled;
+	/* Protects irq_enabled and serializes enable_irq / disable_irq_nosync. */
+	struct mutex irq_lock;
+	bool irq_enabled;
 	struct delayed_work rearm;
 	/* The DT lists this source as latched by a wake from system sleep. */
 	bool wake_latched;
