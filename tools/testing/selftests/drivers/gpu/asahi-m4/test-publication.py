@@ -239,8 +239,10 @@ impl Progress {
     fn set_pending(&self,v:bool){self.pending.store(v,Ordering::Relaxed)}
 }
 #[derive(Copy,Clone)]struct Resources{uma_mask:u32}
+// A stranded render's recovery slot is being added (`Ok(false)`); otherwise none can be added.
+std::thread_local!{static STRANDED_WAITS:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 #[allow(non_upper_case_globals)]const Resources:Resources=Resources{uma_mask:1};
-impl Resources{fn compute_units(&self)->Result<usize>{Ok(64)}fn compute_slot_mask(&self)->Result<u64>{Ok(u64::MAX)}fn compute_uma_mask(&self)->u32{self.uma_mask}fn compute_scs(&self)->bool{false}fn render_passes(&self)->Result<usize>{Ok(8)}fn render_scs(&self)->bool{false}fn pb_slots(&self)->Result<usize>{Ok(2)}fn pb_slot_mask(&self)->Result<(u32,usize)>{Ok((0b11,0))}fn pb_heap_blocks(&self)->Result<u32>{Ok(512)}}
+impl Resources{fn compute_units(&self)->Result<usize>{Ok(64)}fn compute_slot_mask(&self)->Result<u64>{Ok(u64::MAX)}fn compute_uma_mask(&self)->u32{self.uma_mask}fn compute_scs(&self)->bool{false}fn render_passes(&self)->Result<usize>{Ok(8)}fn render_scs(&self)->bool{false}fn pb_slots(&self)->Result<usize>{Ok(2)}fn pb_slot_mask(&self)->Result<(u32,usize)>{Ok((0b11,0))}fn pb_stranded(&self,_vm:&Arc<Vm>)->Result<bool>{if STRANDED_WAITS.with(|w|w.get()){Ok(false)}else{Err(EIO)}}fn pb_heap_blocks(&self)->Result<u32>{Ok(512)}}
 struct Job { id:u32,vm:Arc<Vm>,queue:Arc<Queue>,progress:Progress,commands:Vec<Command>,dependency:Result,terminal_marked:AtomicBool,resources:Resources }
 impl Job {
     fn check_command_dependencies(&self,_index:u32)->Result{self.dependency}
@@ -488,6 +490,13 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         assert!(!f.engine.chan_wait);
         assert_eq!(f.recovery.publication_wait_deadline,None);
         assert_eq!(f.attempted,[2]);assert_eq!(f.fail_stops,0);
+    }
+    #[test]fn stranded_render_waits_for_its_recovery_slot(){
+        let mut f=firmware(vec![job(1,true,0,Ok(())),job(2,false,0,Ok(()))],vec![(Ok(()),true)]);
+        f.pools.exhausted_vm=Some(1);STRANDED_WAITS.with(|w|w.set(true));
+        let mut done=vec![];assert_eq!(f.publish(&mut done),Ok(()));STRANDED_WAITS.with(|w|w.set(false));
+        assert!(done.is_empty());assert!(f.unavailable.is_empty());
+        assert!(f.attempted.is_empty());assert_eq!(f.fail_stops,0);
     }
     #[test]fn logical_u64_overflow_is_explicit_and_class_local(){
         let mut f=firmware(vec![job(1,false,0,Ok(())),job(2,true,0,Ok(()))],vec![(Ok(()),true)]);
@@ -2885,7 +2894,9 @@ mod compute_horizon_scope {
         assert!(!fw.engine.flights[1].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
 
-        // Two co-resident cross-VM renders: VM 1 faults on FS 0x100 while VM 2 has live render 0x200.
+        // Two co-resident cross-VM renders: VM 1 faults on FS 0x100 while VM 2 has live render
+        // 0x200 on the same queue pair. The firmware may complete VM 2's unfinished render
+        // without running it, so that render fails as well.
         let mut r2_ta = [0u32; 16];
         let mut r2_fs = [0u32; 16];
         r2_ta[0] = 0x200; r2_fs[0] = 0x200;
@@ -2911,6 +2922,37 @@ mod compute_horizon_scope {
         };
         fw.engine.ta_target[0] = 0x200;
         fw.engine.fs_target[0] = 0x200;
+        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1)), Ok(()));
+        assert!(fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[1].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect);
+        let reset = |fw: &mut RecFirmware| for f in fw.engine.flights.iter_mut() {
+            f.doomed = false;
+            f.recovery_suspect = false;
+        };
+        // The same with no fault latched (a hang): the snapshot names VM 1's render.
+        reset(&mut fw);
+        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, None), Ok(()));
+        assert!(fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[1].doomed);
+        // A render of another VM that finished before the halt is neither suspect nor failed.
+        reset(&mut fw);
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0x200, 0, 0), 0x71, Some(1)), Ok(()));
+        assert!(!fw.engine.flights[0].recovery_suspect);
+        assert!(!fw.engine.flights[1].recovery_suspect);
+        assert!(!fw.engine.flights[1].doomed);
+        // No render failed: an unfinished render stays suspect until its receipt.
+        reset(&mut fw);
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 15, None), Ok(()));
+        assert!(fw.engine.flights[0].recovery_suspect && !fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect && !fw.engine.flights[1].doomed);
+        // An unfinished render on another queue pair stays suspect too.
+        reset(&mut fw);
+        fw.engine.flights[1].render_pair = 1;
+        fw.engine.ta_target[1] = 0x200;
+        fw.engine.fs_target[1] = 0x200;
         assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
         assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1)), Ok(()));
         assert!(fw.engine.flights[0].doomed);

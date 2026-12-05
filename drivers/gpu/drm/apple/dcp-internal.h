@@ -437,6 +437,8 @@ struct apple_dcp_hw_data {
 	bool external_processor;
 	/* The firmware crashes on any mode but the 120 Hz boot timing, see dcp_mode_settable(). */
 	bool only_120hz_modes;
+	/* Firmware 27 panel path decodes PQ with sRGB*100 saturation (#4171). */
+	bool no_fw27_panel_pq;
 	/* A firmware 27 sleep in progress, and how it ended */
 	bool v27_sleep_protocol;
 	bool v27_sleep_recovery;
@@ -1834,6 +1836,20 @@ static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+}
+
+/*
+ * Whether the firmware decodes PQ surfaces on its EDR panel path.
+ * On T6030 firmware 27.2, ST 2084 surfaces are decoded with the sRGB curve
+ * scaled by ~100x (clipping PQ >= 100 nits to full panel brightness), even
+ * after UPPipe A007 colour-manager mode updates. Gate panel PQ/EDR only on
+ * SoCs marked with no_fw27_panel_pq so working firmware 27 panels (e.g. T6050)
+ * and firmware 26.x panels are unaffected.
+ */
+static inline bool dcp_fw_panel_decodes_pq(struct apple_dcp *dcp)
+{
+	return !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+		 dcp->hw.no_fw27_panel_pq);
 }
 
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)

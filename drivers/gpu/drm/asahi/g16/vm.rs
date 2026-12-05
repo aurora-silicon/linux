@@ -430,6 +430,17 @@ impl Registry {
             .map(|state| state.id)
     }
 
+    /// Snapshot of currently open VMs for out-of-lock idle maintenance.
+    /// Pre-allocates before taking the registry lock so no allocation occurs under `vms`.
+    pub(crate) fn snapshot(&self) -> Result<KVec<Arc<VmState>>> {
+        let mut out = KVec::with_capacity(hw::sizes::MAX_VMS as usize, GFP_KERNEL)?;
+        let vms = self.vms.lock();
+        for state in vms.iter() {
+            let _ = out.push_within_capacity(state.clone());
+        }
+        Ok(out)
+    }
+
     /// Latches `error` on every VM whose client handle is open. The fail-stop path calls it under
     /// the device lock.
     pub(crate) fn fail_all(&self, error: Error) {

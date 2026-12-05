@@ -1994,8 +1994,7 @@ static bool apr_take_done(struct apr_dev *apr, struct apr_job *out,
 			  unsigned int *n)
 {
 	u32 ring_bytes = apr->variant->ring_bytes;
-	u32 status, tail, st0, st1, st2;
-	u32 detail[6];
+	u32 status, tail;
 	enum apr_done_id state;
 	unsigned int i;
 	u16 done_id;
@@ -2006,17 +2005,20 @@ static bool apr_take_done(struct apr_dev *apr, struct apr_job *out,
 	status = apr_read(apr, APR_REG_IRQ_STATUS);
 	if (!(status & (APR_IRQ_DONE | APR_IRQ_ERROR)))
 		return false;
-	/* Snapshot before the W1C, as for a single job. */
-	st0 = apr_read(apr, APR_REG_ST0);
-	st1 = apr_read(apr, APR_REG_ST1);
-	st2 = apr_read(apr, APR_REG_ST2);
-	detail[0] = apr_read(apr, APR_REG_DETAIL0);
-	detail[1] = apr_read(apr, APR_REG_DETAIL1_LO);
-	detail[2] = apr_read(apr, APR_REG_DETAIL1_HI);
-	detail[3] = apr_read(apr, APR_REG_DETAIL2_LO);
-	detail[4] = apr_read(apr, APR_REG_DETAIL2_HI);
-	detail[5] = apr_read(apr, APR_REG_DETAIL3);
-	if (status & APR_IRQ_ERROR) {
+	if (unlikely(status & APR_IRQ_ERROR)) {
+		/* Snapshot before the W1C, as for a single job. */
+		u32 st0 = apr_read(apr, APR_REG_ST0);
+		u32 st1 = apr_read(apr, APR_REG_ST1);
+		u32 st2 = apr_read(apr, APR_REG_ST2);
+		u32 detail[6] = {
+			apr_read(apr, APR_REG_DETAIL0),
+			apr_read(apr, APR_REG_DETAIL1_LO),
+			apr_read(apr, APR_REG_DETAIL1_HI),
+			apr_read(apr, APR_REG_DETAIL2_LO),
+			apr_read(apr, APR_REG_DETAIL2_HI),
+			apr_read(apr, APR_REG_DETAIL3),
+		};
+
 		dev_err_ratelimited(apr->dev,
 				    "job failed: irq %#x head %#x done %#x jobs %u st %#x/%#x/%#x detail %#x/%#x/%#x/%#x/%#x/%#x\n",
 				    status, apr->head, apr->done, apr->njobs,
@@ -3542,6 +3544,7 @@ static void apr_remove(struct platform_device *pdev)
 
 static const struct of_device_id apr_of_match[] = {
 	{ .compatible = "apple,t6000-prores", .data = &apr_t6000 },
+	{ .compatible = "apple,t6030-prores", .data = &apr_t8122 },
 	{ .compatible = "apple,t6041-prores", .data = &apr_t6041 },
 	{ .compatible = "apple,t6050-prores", .data = &apr_t6050 },
 	{ .compatible = "apple,t8112-prores", .data = &apr_t8112 },

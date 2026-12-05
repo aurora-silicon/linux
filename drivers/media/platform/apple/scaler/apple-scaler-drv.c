@@ -2175,6 +2175,12 @@ static const struct apple_scaler_variant apple_scaler_t8122 = {
 	.num_reg = 3,
 };
 
+/* M3 Pro/Max/Ultra: 0x30000 MSR aperture, four register ranges, pre-MSR20 control block. */
+static const struct apple_scaler_variant apple_scaler_t6030 = {
+	.hw_version = 17,
+	.num_reg = 4,
+};
+
 /* M4: the first engine with the MSR20 control block. */
 static const struct apple_scaler_variant apple_scaler_t8132 = {
 	.hw_version = 20,
@@ -2205,15 +2211,34 @@ static const struct apple_scaler_variant apple_scaler_t8142 = {
 	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),
 };
 
+/*
+ * M5 Pro/Max: MSR hardware-version 24, two engines with T8142's register layout
+ * and firmware interface. The pre-loaded core starts after T8142's power-up
+ * writes, and jobs built for MSR23 run unchanged.
+ */
+static const struct apple_scaler_variant apple_scaler_t6050 = {
+	.hw_version = 24,
+	.num_reg = 10,
+	.msr20 = true,
+	.fw_fronted = true,
+	.fw_name = "apple/msr-t6050.bin",
+	.powerup = msr23_t8142_powerup,
+	.num_powerup = ARRAY_SIZE(msr23_t8142_powerup),
+};
+
 static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8103-scaler", .data = &apple_scaler_t8103 },
 	{ .compatible = "apple,t6000-scaler", .data = &apple_scaler_t6000 },
 	{ .compatible = "apple,t8112-scaler", .data = &apple_scaler_t8112 },
 	{ .compatible = "apple,t8122-scaler", .data = &apple_scaler_t8122 },
+	{ .compatible = "apple,t6030-scaler", .data = &apple_scaler_t6030 },
+	{ .compatible = "apple,t6031-scaler", .data = &apple_scaler_t6030 },
+	{ .compatible = "apple,t6032-scaler", .data = &apple_scaler_t6030 },
 	{ .compatible = "apple,t8132-scaler", .data = &apple_scaler_t8132 },
 	{ .compatible = "apple,t6041-scaler", .data = &apple_scaler_t6041 },
 	{ .compatible = "apple,t8140-scaler", .data = &apple_scaler_t8140 },
 	{ .compatible = "apple,t8142-scaler", .data = &apple_scaler_t8142 },
+	{ .compatible = "apple,t6050-scaler", .data = &apple_scaler_t6050 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, asc_of_match);
@@ -2232,3 +2257,4 @@ module_platform_driver(asc_driver);
 MODULE_DESCRIPTION("Apple silicon scaler and colour-space converter");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("apple/msr-t8142.bin");
+MODULE_FIRMWARE("apple/msr-t6050.bin");

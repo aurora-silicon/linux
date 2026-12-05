@@ -827,11 +827,22 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 	struct typec_thunderbolt_switch_data tbt_switch_data = {
 		.state = TYPEC_THUNDERBOLT_SWITCH_OFF,
 	};
+	u32 data_links = TPS_DATA_STATUS_USB2_CONNECTION |
+			 TPS_DATA_STATUS_USB3_CONNECTION |
+			 TPS_DATA_STATUS_DP_CONNECTION |
+			 TPS_DATA_STATUS_TBT_CONNECTION |
+			 CD321X_DATA_STATUS_USB4_CONNECTION;
 	int ret = 0;
 
 	*display_busy = false;
 	*held = false;
-	if (!(st->data_status & TPS_DATA_STATUS_DATA_CONNECTION)) {
+	/*
+	 * A power-only charger can set DATA_CONNECTION with no USB, DP, TBT
+	 * or USB4 link bits. Keep the mux in SAFE so the PHY can power down
+	 * while the controller keeps power delivery and partner state.
+	 */
+	if (!(st->data_status & TPS_DATA_STATUS_DATA_CONNECTION) ||
+	    !(st->data_status & data_links)) {
 		if (cd321x->state_valid && cd321x->state.mode == TYPEC_STATE_SAFE)
 			return 0;
 		cd321x->state.alt = NULL;
@@ -1916,6 +1927,7 @@ static int cd321x_prepare(struct tps6598x *tps)
 		tipd_boot_order_done(tps);
 		cd321x->state_valid = false;
 		cd321x->wake_apply = false;
+		cd321x->ssps_s3_sent = false;
 		cd321x->sleep_plug = tps->status & TPS_STATUS_PLUG_PRESENT;
 	}
 	/* Gate scheduling first; no worker may be drained under its mutex. */
@@ -1924,11 +1936,14 @@ static int cd321x_prepare(struct tps6598x *tps)
 	cancel_delayed_work_sync(&cd321x->rearm_work);
 
 	/* As macOS does a second or so before the commit, measured on the same controller. */
-	if (pm_suspend_via_firmware() && device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
+	if ((pm_suspend_via_firmware() || pm_suspend_target_state == PM_SUSPEND_TO_IDLE) &&
+	    device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
 		ktime_t start = ktime_get();
 
 		guard(mutex)(&tps->lock);
 		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
+		if (!ret)
+			cd321x->ssps_s3_sent = true;
 		/* Without the rules: the lines and their levels as they were */
 		if (!tipd_sleep_ssps_rules(tps) && ret)
 			dev_warn(tps->dev, "didn't take system power state S3: %d\n", ret);
@@ -2127,7 +2142,8 @@ static void cd321x_complete(struct tps6598x *tps)
 		cd321x->pm.setup_pending = true;
 		cd321x->reset_by_cut = true;
 	}
-	if (pm_suspend_via_firmware() && device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
+	if ((cd321x->ssps_s3_sent || pm_suspend_via_firmware()) &&
+	    device_property_read_bool(tps->dev, "apple,sleep-ssps")) {
 		ktime_t start = ktime_get();
 		int ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 
@@ -2143,6 +2159,7 @@ static void cd321x_complete(struct tps6598x *tps)
 		if (ret)
 			cd321x->pm.setup_pending = true;
 	}
+	cd321x->ssps_s3_sent = false;
 	/*
 	 * A link still down from an earlier sleep isn't cut again, so it stays pending. A dark
 	 * wake sleeps again at once: the link stays down for it, and the full wake rearms it.
