@@ -89,6 +89,9 @@ pub(crate) struct Store {
     repaired_records: usize,
     /// Set with `xart_guard`: refuses writes to records Linux did not create.
     guard: Option<crate::xart_guard::Guard>,
+    /// Live keys whose reads were delivered to the enclave through this store
+    /// (retained even before `guard` is attached during read-only initrd boot).
+    delivered_reads: crate::xart_guard::DeliveredReads,
 }
 
 fn le32(bytes: &[u8], off: usize) -> u32 {
@@ -184,6 +187,7 @@ impl Store {
             duplicate_records: 0,
             repaired_records: 0,
             guard: None,
+            delivered_reads: crate::xart_guard::DeliveredReads::new(),
         };
         store.scan()?;
         // Serving an empty or unrelated 6 MiB mapping is the failure mode that
@@ -349,8 +353,23 @@ impl Store {
     }
 
     pub(crate) fn note_read_delivered(&mut self, key: &Key) {
+        let live = self.find(key).is_some();
+        self.delivered_reads.record(key, live);
         if let Some(guard) = self.guard.as_mut() {
             guard.note_read(key);
+        }
+    }
+
+    /// Returns and clears the keys whose reads were delivered through this
+    /// store, so `finish_attach()` can preserve them across a writable reopen.
+    pub(crate) fn take_delivered_reads(&mut self) -> crate::xart_guard::DeliveredReads {
+        self.delivered_reads.take()
+    }
+
+    /// Replays keys whose reads were delivered before this store was reopened.
+    pub(crate) fn replay_delivered_reads(&mut self, prior: &crate::xart_guard::DeliveredReads) {
+        for key in prior.as_slice() {
+            self.note_read_delivered(key);
         }
     }
 
@@ -473,7 +492,9 @@ impl Store {
     /// create. See [`crate::xart_guard`].
     pub(crate) fn set_guard(&mut self, level: u8) -> Result<()> {
         let keys = self.live_keys()?;
-        self.guard = Some(crate::xart_guard::Guard::open(level, keys));
+        let mut guard = crate::xart_guard::Guard::open(level, keys);
+        guard.note_reads(self.delivered_reads.as_slice());
+        self.guard = Some(guard);
         Ok(())
     }
 
