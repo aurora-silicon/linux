@@ -175,8 +175,10 @@ impl InitData {
     }
 
     /// M5 only: publishes the fast status-config power target (mW) and policy reason.
-    /// Writes target and reason before re-arming the enable word, then cleans both
-    /// cache lines and drains with a full barrier.
+    /// The reason sits on another cache line than the target and enable words, so it is
+    /// written, cleaned and drained first: the firmware never sees the new enable and
+    /// target with the old reason. Then the target, then the enable, each cleaned and
+    /// drained before the next store.
     pub(in crate::g17) fn publish_m5_power_target(&self, target_mw: u32, reason: u32) -> Result {
         if !self.m5 {
             return Err(EINVAL);
@@ -195,25 +197,26 @@ impl InitData {
         let enable_word = private.word(enable_at)?;
         let target_word = private.word(target_at)?;
         let reason_word = private.word(reason_at)?;
+        let enable_line = private.pointer(enable_at, 4)?;
         let target_line = private.pointer(target_at, 4)?;
         let reason_line = private.pointer(reason_at, 4)?;
-        target_word.store(target_mw, Ordering::Relaxed);
-        reason_word.store(reason, Ordering::Relaxed);
-        fence(Ordering::Release);
-        enable_word.store(1, Ordering::Relaxed);
-        // SAFETY: both pointers lie inside the retained host mapping of the
-        // private cluster; cleaning their cache lines and draining publishes
-        // the naturally aligned stores to the firmware.
-        unsafe {
+        // SAFETY: the pointer lies inside the retained host mapping of the
+        // private cluster; cleaning its cache line and draining publishes the
+        // naturally aligned store before it to the firmware.
+        let publish = |line: *mut u8| unsafe {
             core::arch::asm!(
-                "dc cvac, {tline}",
-                "dc cvac, {rline}",
+                "dc cvac, {line}",
                 "dsb sy",
-                tline = in(reg) target_line,
-                rline = in(reg) reason_line,
+                line = in(reg) line,
                 options(nostack, preserves_flags)
             )
         };
+        reason_word.store(reason, Ordering::Relaxed);
+        publish(reason_line);
+        target_word.store(target_mw, Ordering::Relaxed);
+        publish(target_line);
+        enable_word.store(1, Ordering::Relaxed);
+        publish(enable_line);
         Ok(())
     }
 
