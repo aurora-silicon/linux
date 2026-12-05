@@ -1774,6 +1774,28 @@ static void parser_panel_identity(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.max_vfreq, 120);
 	KUNIT_EXPECT_EQ(test, modes[0].mode.clock, 540005);
 	drm_edid_free(edid);
+
+	/*
+	 * A firmware 27 panel: fixed 60 and 120 Hz timings, paced down to 24 Hz
+	 * (vrr_min_hz).  Its range starts there, not at its lowest timing.
+	 */
+	modes[1].vrr = false;
+	modes[1].min_vrr = 0;
+	modes[1].max_vrr = 0;
+	metadata.vrr_min_hz = 24;
+	edid = dcp_panel_edid(&metadata, NULL, modes, 2, 345, 223);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	raw = drm_edid_raw(edid);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.min_vfreq, 24);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.max_vfreq, 121);
+	drm_edid_free(edid);
+	/* Without it the lowest timing (60 Hz) is the floor, as before. */
+	metadata.vrr_min_hz = 0;
+	edid = dcp_panel_edid(&metadata, NULL, modes, 2, 345, 223);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(edid));
+	raw = drm_edid_raw(edid);
+	KUNIT_EXPECT_EQ(test, raw->detailed_timings[3].data.other_data.data.range.min_vfreq, 60);
+	drm_edid_free(edid);
 }
 
 static const struct dcp_display_mode panel_color_mode = {
@@ -2395,7 +2417,8 @@ static void parser_desktop_metadata_timing(struct kunit *test)
 /*
  * The M5 internal DCP (firmware 27) crashes on any set_digital_out_mode that
  * is not the 120 Hz boot timing (3024x1986@60 killed the co-processor).  The
- * connector must refuse every other mode of the internal panel.
+ * connector must refuse every other timing of the internal panel; its other
+ * rates are offered only as paced modes of the 120 Hz timing.
  */
 static void parser_internal_v27_only_120hz(struct kunit *test)
 {
@@ -2403,6 +2426,7 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 	struct platform_device *pipeline = kunit_kzalloc(test, sizeof(*pipeline), GFP_KERNEL);
 	struct apple_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct dcp_display_mode found;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, catalog);
@@ -2446,6 +2470,26 @@ static void parser_internal_v27_only_120hz(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_OK);
 	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+
+	/*
+	 * The panel's other rates are paced (dcp_paced_rates()): offered, run on
+	 * the 120 Hz timing, and switched to without a mode set.
+	 */
+	dcp->panel.width_mm = 302;
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_OK);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
+	KUNIT_EXPECT_TRUE(test, lookup_mode(dcp, &catalog[1].mode, &found));
+	KUNIT_EXPECT_EQ(test, found.timing_mode_id, 2);
+	KUNIT_EXPECT_TRUE(test, dcp_paced_fastset(dcp, &catalog[0].mode, &catalog[1].mode));
+	/* Left at 60 Hz by iBoot: no pacing, its own 60 Hz timing only. */
+	dcp->boot_rate = 60;
+	KUNIT_EXPECT_FALSE(test, dcp_paced_fastset(dcp, &catalog[0].mode, &catalog[1].mode));
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[0].mode), MODE_BAD);
+	KUNIT_EXPECT_EQ(test, dcp_mode_valid(&connector->base, &catalog[1].mode), MODE_OK);
+	KUNIT_EXPECT_TRUE(test, lookup_mode(dcp, &catalog[1].mode, &found));
+	KUNIT_EXPECT_EQ(test, found.timing_mode_id, 3);
+	dcp->boot_rate = 0;
+	dcp->panel.width_mm = 0;
 
 	/* The T8142 Air internal DCP (60 Hz panel, firmware 27.0) and the T6050 dcpext keep every mode. */
 	dcp->hw.only_120hz_modes = false;
