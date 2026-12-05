@@ -653,6 +653,12 @@ ASAHI_TESTS = {
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
+    'g17-render-submit-fastpath-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-occupied-set', 'drop-occupied-clear',
+                                   'try-acquire-skips-quarantine',
+                                   'dep-status-uses-fence-clone',
+                                   'status-ignores-terminal',
+                                   'programs-always-heap'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',

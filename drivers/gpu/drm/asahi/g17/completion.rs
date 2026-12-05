@@ -23,6 +23,7 @@ use core::sync::atomic::{
     fence as barrier, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
 use kernel::{
+    bindings,
     dma_fence::{Fence, FenceContexts, RawDmaFence, UserFence},
     new_mutex,
     prelude::*,
@@ -594,6 +595,17 @@ impl Completion {
         self.terminal
             .as_ref()
             .map_or_else(|| self.fence(), |fence| Fence::from_fence(fence))
+    }
+    /// Lock-free status of [`Self::scheduler_fence`], avoiding a `dma_fence_get`/`dma_fence_put`
+    /// round-trip when the caller only inspects readiness or failure.
+    pub(crate) fn scheduler_fence_status(&self) -> i32 {
+        unsafe extern "C" {
+            fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
+        }
+        let fence = self.terminal.as_ref().unwrap_or(&self.output.output().fence);
+        // SAFETY: `self` owns the live private `CompletionFence` throughout this read, and
+        // `CompletionFence` has no polling `signaled` callback.
+        unsafe { asahi_g17_completion_fence_status(fence.raw()) }
     }
     pub(crate) fn publication(&self) -> Option<Arc<Publication>> {
         self.output.publication()
