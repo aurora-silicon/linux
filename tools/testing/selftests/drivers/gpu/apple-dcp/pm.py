@@ -613,7 +613,7 @@ int main(void) {
  cd321x_pm_snapshot_ready(&budget);cd321x_pm_complete(&budget);
  assert(cd321x_pm_can_update(&budget));cd321x_pm_prepare(&budget);
  assert(!cd321x_pm_can_update(&budget)&&cd321x_pm_resume(&budget));
- assert(cd321x_pm_link_event(&budget));
+ assert(cd321x_pm_link_event(&budget, 0));
  puts("PASS actual retry budget becomes stale without a fresh event");
  struct cd321x_pm_state lost={0};
  cd321x_pm_init(&lost);assert(!cd321x_pm_event_lost(&lost)&&cd321x_pm_ready(&lost));

@@ -4,8 +4,10 @@
  * Firmware fills RAM and CPU release addresses. Keep new devices disabled;
  * CPU harvesting, firmware handoff and enables need separate qualification.
  */
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/spmi/spmi.h>
 
 / {
 	#address-cells = <2>;

@@ -339,16 +339,10 @@ impl Context {
         let status = execution.vm().status().ok_or(EINVAL)?.clone();
         let hold = execution.hold(super::channel::control_fence)?;
         let qos = qos.acquire()?;
-        // On M5 only the firmware reads and writes the scheduler and work-state pages; the GPU
-        // has no access to them.
-        let kernel_prot = if alloc.uat.is_m5() {
-            mmu::PROT_FW_SHARED_RW
-        } else {
-            mmu::PROT_GPU_FW_SHARED_RW
-        };
         let exposure = Arc::new(Exposure::new(), GFP_KERNEL)?;
-        // The scheduler page sits in the upper half, which every execution context includes,
-        // and only the firmware reads and writes it: it is firmware-only.
+        // The scheduler and work-state pages sit in the upper half, which every execution
+        // context includes. Only the firmware reads and writes them, and the host takes a
+        // drained work-state node as evidence for retirement: they are firmware-only.
         let mut scheduler = if alloc.uat.is_m5() {
             let mut object = pool.allocate(
                 alloc,
@@ -388,7 +382,7 @@ impl Context {
             Family::WorkState,
             2 * UAT_PGSZ,
             if alloc.uat.is_m5() { 0 } else { UAT_PGSZ },
-            kernel_prot,
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
         object.defer_once_exposed(&exposure);
@@ -687,8 +681,6 @@ impl Context {
 
     /// A kill of this context was published and the firmware acknowledged it (its own
     /// ContextKilled event). The scheduler page's killed word does not prove this kill finished.
-    // No caller yet: for ending a closed context's pending kill on its acknowledgement.
-    #[allow(dead_code)]
     pub(crate) fn kill_acknowledged(&self) -> bool {
         self.kill.finished()
     }
@@ -704,6 +696,14 @@ impl Context {
     /// This context's queue closed already ([`Self::note_closed`]). Under the device mutex.
     pub(crate) fn is_closed(&self) -> bool {
         self.closed_generation.load(Ordering::Acquire) != u64::MAX
+    }
+
+    /// Its client closed it and the firmware has not acknowledged its kill yet (none published
+    /// counts as not acknowledged). Until then its published work stays on the GPU
+    /// (`timeout::Head::kill_pending`). Not the scheduler page's killed word: the page word does
+    /// not prove this kill finished.
+    pub(crate) fn kill_pending(&self) -> bool {
+        self.is_closed() && !self.kill_acknowledged()
     }
 
     /// The kernel closed this context's queue for its still open client (`true`), or the client
