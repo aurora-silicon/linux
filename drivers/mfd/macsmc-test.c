@@ -543,6 +543,51 @@ static void macsmc_wktp_quarantined_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->calls, 0U);
 }
 
+static void macsmc_saved_late_notice_test(struct kunit *test)
+{
+	static const char t8132_compat[] = "apple,t8132-smc\0apple,t8103-smc";
+	static const char t8103_compat[] = "apple,t8103-smc\0apple,smc";
+	static const char t8112_compat[] = "apple,t8112-smc\0apple,smc";
+	static const char t6020_compat[] = "apple,t6020-smc\0apple,t8103-smc";
+	struct property prop_late = {
+		.name = "apple,sleep-late-notice",
+	};
+	struct property prop_compat = {
+		.name = "compatible",
+		.value = (void *)t8132_compat,
+		.length = sizeof(t8132_compat),
+	};
+	struct device_node np = {
+		.properties = &prop_compat,
+	};
+
+	/* Fallback apple,t8103-smc alone must not select the saved transport. */
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	/* T8103/T8112/T6020 without the property do not select it either. */
+	prop_compat.value = (void *)t8103_compat;
+	prop_compat.length = sizeof(t8103_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8112_compat;
+	prop_compat.length = sizeof(t8112_compat);
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(&np));
+
+	/* Any SMC node carrying apple,sleep-late-notice selects it. */
+	prop_compat.next = &prop_late;
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t8103_compat;
+	prop_compat.length = sizeof(t8103_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	prop_compat.value = (void *)t6020_compat;
+	prop_compat.length = sizeof(t6020_compat);
+	KUNIT_EXPECT_TRUE(test, apple_smc_saved_late_notice(&np));
+
+	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(NULL));
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_key_info_lock_test),
 	KUNIT_CASE(macsmc_key_index_test),
@@ -565,6 +610,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_wktp_full_wake_test),
 	KUNIT_CASE(macsmc_wktp_dark_wake_test),
 	KUNIT_CASE(macsmc_wktp_quarantined_test),
+	KUNIT_CASE(macsmc_saved_late_notice_test),
 	{}
 };
 

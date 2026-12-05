@@ -739,6 +739,11 @@ static void apple_smc_sleep_pmvc_report(struct apple_smc *smc)
 
 static atomic64_t apple_smc_bind_gen;
 
+static bool apple_smc_saved_late_notice(const struct device_node *np)
+{
+	return of_property_read_bool(np, "apple,sleep-late-notice");
+}
+
 static int apple_smc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -767,12 +772,10 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (smc->saved_enabled)
 		smc->dark_wake_mask = apple_smc_dt_dark_wakes(smc);
 	/*
-	 * A late notice (apple,sleep-late-notice) needs the bounded, IRQ-independent transport
-	 * too, as does T8103's: the SMC hears last, after SEP and the other coprocessors stopped.
+	 * A late notice (apple,sleep-late-notice) needs the bounded, IRQ-independent
+	 * transport too: the SMC hears last, after SEP and the other coprocessors stopped.
 	 */
-	if (of_property_read_bool(dev->of_node, "apple,sleep-late-notice") ||
-	    of_device_is_compatible(dev->of_node, "apple,t8103-smc") ||
-	    of_device_is_compatible(dev->of_node, "apple,t8112-smc"))
+	if (apple_smc_saved_late_notice(dev->of_node))
 		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
