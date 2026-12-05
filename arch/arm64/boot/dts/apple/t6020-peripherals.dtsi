@@ -297,6 +297,8 @@
 		interrupts = <AIC_IRQ 0 1558 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr0_0 1>;
 		power-domains = <&ps_scodec>, <&ps_afr>;
+		resets = <&ps_scodec>;
+		status = "disabled";
 	};
 
 	m2_dart_apr0_0: iommu@311028000 {
