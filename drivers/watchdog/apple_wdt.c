@@ -825,6 +825,28 @@ static int apple_wdt_freeze(struct device *dev)
 }
 
 /*
+ * The snapshot is taken and the devices thaw to write it: keep the WD2 backstop
+ * ticking, refreshed to its full timeout, so a hang in a later .thaw, in the
+ * image write or in the power-down still resets the machine. The hibernation
+ * core disarms it on exit when the image was not written (and the reboot
+ * re-arms WD2 itself). The SMC deadline path keeps its old behaviour.
+ */
+static int apple_wdt_thaw(struct device *dev)
+{
+	struct apple_wdt *wdt = dev_get_drvdata(dev);
+
+	if (!apple_wdt_use_smc_deadline(wdt) && wdt->hib_backstop &&
+	    apple_wdt_hw_armed(wdt)) {
+		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+		if (!apple_wdt_hib_arm())
+			dev_info(dev, "hibernation thaw: WD2 backstop kept armed for the image write\n");
+		return 0;
+	}
+
+	return apple_wdt_resume(dev);
+}
+
+/*
  * The image is back in memory and every device has been restored: the SMC AP
  * deadline armed on hibernation entry (and refreshed by the restore kernel) has
  * done its job. Left armed it resets the machine at its original expiry, so a
@@ -867,7 +889,7 @@ static const struct dev_pm_ops apple_wdt_pm_ops = {
 	.suspend = pm_sleep_ptr(apple_wdt_suspend),
 	.resume = pm_sleep_ptr(apple_wdt_resume),
 	.freeze = pm_sleep_ptr(apple_wdt_freeze),
-	.thaw = pm_sleep_ptr(apple_wdt_resume),
+	.thaw = pm_sleep_ptr(apple_wdt_thaw),
 	.poweroff = pm_sleep_ptr(apple_wdt_freeze),
 	.restore = pm_sleep_ptr(apple_wdt_restore),
 };
