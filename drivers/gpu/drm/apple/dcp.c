@@ -13436,13 +13436,49 @@ static int dcp_s2r_13_5_a500(struct apple_dcp *dcp)
 					   msecs_to_jiffies(2000)) ? 0 : -ETIMEDOUT;
 }
 
-static bool dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
+/*
+ * The DCP's DARTs are in DISP_CPU, which the resume power-cycles. Dark while
+ * still powered, so nothing reaches their registers until a cycle that worked
+ * lights them again (dcp_s2r_13_5_darts_lit()); after one that failed they
+ * stay dark.
+ */
+static void dcp_s2r_13_5_darts_dark(struct apple_dcp *dcp)
+{
+	struct device *darts[2];
+	int i;
+
+	dcp_s2r_find_darts(dcp);
+	darts[0] = dcp->s2r_disp_dart;
+	darts[1] = dcp->s2r_dcp_dart;
+	for (i = 0; i < ARRAY_SIZE(darts); i++)
+		if (darts[i] && dcp_s2r_dart_power_dark(darts[i], true))
+			dev_warn(dcp->dev, "13.5 S2R: %s DART not dark for the sleep\n",
+				 i ? "DCP" : "display");
+}
+
+static void dcp_s2r_13_5_darts_lit(struct apple_dcp *dcp)
+{
+	struct device *darts[2] = { dcp->s2r_dcp_dart, dcp->s2r_disp_dart };
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(darts); i++)
+		if (darts[i] && dcp_s2r_dart_power_dark(darts[i], false))
+			dev_warn(dcp->dev, "13.5 S2R: %s DART not lit after the restart\n",
+				 i ? "display" : "DCP");
+}
+
+/*
+ * 0: stopped for the sleep. 1: not this path. -EBUSY: the firmware refused to
+ * idle; it is running, and the sleep is refused, since the sleep would cut its
+ * power anyway.
+ */
+static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 {
 	void __iomem *ctl;
 	int ret, a500;
 
 	if (!dcp_s2r_13_5_wanted(dcp))
-		return false;
+		return 1;
 	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 
 	/*
@@ -13452,8 +13488,14 @@ static bool dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 	 * the link back first, as the 27.x stop does (dcp_s2r_ext_suspend());
 	 * the resume connects it again. A failed release is restarted over.
 	 */
-	if (dcp->hw.external_processor && dcp_s2r_ext_disconnect(dcp))
-		dev_warn(dcp->dev, "13.5 S2R: DPTX link not released before the stop\n");
+	if (dcp->hw.external_processor) {
+		if (dcp_s2r_ext_disconnect(dcp))
+			dev_warn(dcp->dev, "13.5 S2R: DPTX link not released before the stop\n");
+		/* What the release set off is answered before the stop. */
+		dcp_s2r_ext_quiesce_endpoints(dcp);
+		/* The sleep takes the crossbar output down: parked, as dcp_s2r_ext_suspend(). */
+		dcp_typec_route_park(dcp);
+	}
 
 	/* A busy channel can't be sent on: the calls before it are answered first. */
 	if (iomfb_wait_channels_idle(dcp, 100))
@@ -13467,31 +13509,37 @@ static bool dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 	ret = apple_rtkit_idle(dcp->rtk);
 	if (ret) {
 		/* Still running: AP power back on, then left as for s2idle. */
-		dev_warn(dcp->dev, "13.5 S2R: firmware idle failed (%d)\n", ret);
+		dev_warn(dcp->dev, "13.5 S2R: firmware idle failed (%d), refusing the sleep\n", ret);
 		dcp_s2r_idle_undo(dcp);
-		/* It runs through the sleep after all: its link back, as dcp_hdmi_suspend() keeps it. */
-		if (dcp->hw.external_processor && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
-		    !READ_ONCE(dcp->active_typec_route))
-			dcp_fixed_hdmi_reconnect(dcp, false);
-		return false;
+		if (dcp->hw.external_processor) {
+			dcp_typec_route_unpark(dcp);
+			if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
+			    !READ_ONCE(dcp->active_typec_route))
+				dcp_fixed_hdmi_reconnect(dcp, false);
+		}
+		return -EBUSY;
 	}
 	/* No RX from here: the mailbox is detached and its work flushed. */
 	apple_rtkit_mailbox_off(dcp->rtk);
-	if (a500 == -ETIMEDOUT) {
-		/* A call left without its answer: the restart starts these channels empty. */
-		dcp->ch_cmd.depth = 0;
-		dcp->ch_oobcmd.depth = 0;
-		dcp->ch_cb.depth = 0;
-		dcp->ch_oobcb.depth = 0;
-		dcp->ch_async.depth = 0;
-		dcp->ch_oobasync.depth = 0;
-	}
+	/*
+	 * A call still unanswered (A500 timed out, or a settle above gave up) never
+	 * will be: the restart starts every channel empty.
+	 */
+	if (a500)
+		dev_warn(dcp->dev, "13.5 S2R: no reply to A500 (%d)\n", a500);
+	dcp->ch_cmd.depth = 0;
+	dcp->ch_oobcmd.depth = 0;
+	dcp->ch_cb.depth = 0;
+	dcp->ch_oobcb.depth = 0;
+	dcp->ch_async.depth = 0;
+	dcp->ch_oobasync.depth = 0;
 	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+	dcp_s2r_13_5_darts_dark(dcp);
 	dcp->s2r_13_5_stopped = true;
 	/* As dcp_s2r_suspend(): genpd leaves its domains to the resume's power cycle. */
 	device_set_wakeup_path(dcp->dev);
 	dev_info(dcp->dev, "13.5 S2R: firmware idled and stopped for the sleep\n");
-	return true;
+	return 0;
 }
 
 static int dcp_s2r_13_5_ps_set(void __iomem *p, u32 val, u32 actual)
@@ -13565,14 +13613,19 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 	ret = dcp_s2r_13_5_cycle(dcp);
 	if (ret) {
 		/*
-		 * DISP_CPU may be off: no coprocessor access. The suspend already
-		 * cleared RUN and took the mailbox off.
+		 * DISP_CPU may be off: no coprocessor access, and its DARTs stay
+		 * dark. The suspend already cleared RUN and took the mailbox off.
 		 */
 		dev_err(dcp->dev, "13.5 S2R: restart failed (%d); the panel stays off until reboot\n",
 			ret);
+		dcp_s2r_put_darts(dcp);
 		WRITE_ONCE(dcp->crashed, true);
+		WRITE_ONCE(dcp->sleep_cold_stopped, true);
 		return false;
 	}
+	/* Powered again: the invalidations held while they were dark run before the firmware does. */
+	dcp_s2r_13_5_darts_lit(dcp);
+	dcp_s2r_put_darts(dcp);
 	WRITE_ONCE(dcp->crashed, false);
 	apple_rtkit_set_oslog_echo(dcp->rtk, true);
 	ret = apple_rtkit_warm_restart(dcp->rtk);
@@ -13587,6 +13640,7 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 		apple_rtkit_mailbox_off(dcp->rtk);
 		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
 		WRITE_ONCE(dcp->crashed, true);
+		WRITE_ONCE(dcp->sleep_cold_stopped, true);
 		return false;
 	}
 	dev_info(dcp->dev, "13.5 S2R: firmware warm-restarted%s\n",
@@ -13594,9 +13648,27 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 	return true;
 }
 
+/*
+ * The steps the platform suspend takes before dcp_s2r_13_5_suspend(), given
+ * back when that refuses the sleep, the same way the resume's restore does.
+ */
+static void dcp_s2r_13_5_unwind(struct apple_dcp *dcp)
+{
+	dcp_enable_typec_work(dcp);
+	if (dcp->hdmi_hpd_irq) {
+		dcp_hdmi_unplugged_in_sleep(dcp);
+		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+	}
+	if (dcp->external_native)
+		enable_work(&dcp->external_audio_work);
+	if (dcp->avep)
+		av_service_connect(dcp);
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	int stop;
 
 	dcp->sleep_fw_runs = false;
 	/*
@@ -13831,8 +13903,13 @@ static int dcp_platform_suspend(struct device *dev)
 		dcp_hdmi_suspend(dcp);
 	}
 	/* Its block may power down: the firmware is stopped and warm-restarted at resume. */
-	if (dcp_s2r_13_5_suspend(dcp))
-		return 0;
+	stop = dcp_s2r_13_5_suspend(dcp);
+	if (stop <= 0) {
+		/* Refused: the firmware runs on, with what the steps above took down given back. */
+		if (stop)
+			dcp_s2r_13_5_unwind(dcp);
+		return stop;
+	}
 	/*
 	 * Set the device as a wakeup device, which forces its power
 	 * domains to stay on. We need this as we do not support full
@@ -13878,7 +13955,12 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_v27_early_resume(dcp);
 
 	if (dcp->s2r_13_5_stopped) {
-		if (!dcp_s2r_13_5_resume(dcp))
+		bool restarted = dcp_s2r_13_5_resume(dcp);
+
+		/* Its crossbar output back, whether or not the firmware is (dcp_s2r_restart_done()). */
+		if (dcp->hw.external_processor)
+			dcp_typec_route_unpark(dcp);
+		if (!restarted)
 			return 0;
 		/*
 		 * A restarted firmware has no DPTX link, and the sleep took the
