@@ -2095,15 +2095,18 @@ static void atcphy_test_t8152_cio_idle(struct kunit *test)
 static void atcphy_test_t8152_usb2_hotplug_reset(struct kunit *test)
 {
 	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void *usb2phy_buf, *usb2evt_buf;
 	void __iomem *usb2phy;
 	void __iomem *usb2evt;
 	u32 sig_host = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
 		       USB2PHY_SIG_VBUSDET_FORCE_EN;
 
-	usb2phy = kunit_kzalloc(test, 0x40, GFP_KERNEL);
-	usb2evt = kunit_kzalloc(test, 0x40, GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, usb2phy);
-	KUNIT_ASSERT_NOT_NULL(test, usb2evt);
+	usb2phy_buf = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	usb2evt_buf = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, usb2phy_buf);
+	KUNIT_ASSERT_NOT_NULL(test, usb2evt_buf);
+	usb2phy = (__force void __iomem *)usb2phy_buf;
+	usb2evt = (__force void __iomem *)usb2evt_buf;
 	atcphy->cio_only = true;
 	atcphy->regs.usb2phy = usb2phy;
 	atcphy->regs.usb2evt = usb2evt;
@@ -2431,7 +2434,11 @@ static void atcphy_test_t8103_dp_stop(struct kunit *test)
 			DP_PMA_BYTECLK_RESET, (u32)DP_PMA_BYTECLK_RESET);
 	KUNIT_EXPECT_EQ(test, readl(core + AUSPLL_CLKOUT_MASTER), 0U);
 	apb = readl(core + AUSPLL_APB_CMD_OVERRIDE);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(AUSPLL_APB_CMD_OVERRIDE_CMD, apb), 3U);
+	{
+		u32 cmd = FIELD_GET(AUSPLL_APB_CMD_OVERRIDE_CMD, apb);
+
+		KUNIT_EXPECT_EQ(test, cmd, 3U);
+	}
 	KUNIT_EXPECT_EQ(test, apb & AUSPLL_APB_CMD_OVERRIDE_REQ, 0U);
 	atcphy_test_t8103_dp_expect_stopped(test, core, APPLE_ATCPHY_LANE_0, false);
 	atcphy_test_t8103_dp_expect_stopped(test, core, APPLE_ATCPHY_LANE_1, true);
