@@ -395,8 +395,10 @@ static int dcp_t6041_desktop_stop_stub(struct apple_dcp *host, bool dpms)
 		dcp_t6041_internal_words = true;
 		return 0;
 	}
-	if (ctx->stop_leave_fw_down)
+	if (ctx->stop_leave_fw_down) {
 		WRITE_ONCE(host->s2r_fw_down, true);
+		WRITE_ONCE(dcp_t6041_internal_down, true);
+	}
 	return ctx->stop_ret;
 }
 
@@ -581,7 +583,30 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx.pipe_off_calls, 3U);
 	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->s2r_fw_down));
-	WRITE_ONCE(host->s2r_fw_down, false);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->crashed));
+
+	/*
+	 * Next DPMS on after a failed stop unwind must still route through
+	 * dcp_t6041_internal_start_locked() and never reach
+	 * _dcp_poweron() while firmware is down (both on retry failure and on
+	 * eventual recovery).
+	 */
+	ctx.start_ret = -ETIMEDOUT;
+	ctx.start_clear_internal_down = false;
+	dcp_poweron(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->s2r_fw_down));
+
+	ctx.start_ret = 0;
+	dcp_poweron(&pdev);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
 	ctx.stop_ret = 0;
 	ctx.stop_leave_fw_down = false;
 
@@ -591,7 +616,7 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	ctx.start_ret = -ETIMEDOUT;
 	ctx.start_clear_internal_down = false;
 	dcp_poweron(&pdev);
-	KUNIT_EXPECT_EQ(test, ctx.start_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 4U);
 	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->crashed));
 	KUNIT_EXPECT_TRUE(test, host->dpms_powered_off);
@@ -603,7 +628,7 @@ static void dcp_t6041_v26_6_desktop_dpms(struct kunit *test)
 	WRITE_ONCE(host->crashed, false);
 	ctx.start_clear_internal_down = true;
 	dcp_poweron(&pdev);
-	KUNIT_EXPECT_EQ(test, ctx.start_calls, 3U);
+	KUNIT_EXPECT_EQ(test, ctx.start_calls, 5U);
 	KUNIT_EXPECT_EQ(test, ctx.pipe_on_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->crashed));
 	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);

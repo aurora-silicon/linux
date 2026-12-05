@@ -13266,7 +13266,8 @@ static bool dcp_dpms_power_on(struct apple_dcp *dcp)
 		dcp_v27_dpms_on_locked(dcp, true);
 		return true;
 	}
-	if (!dcp->dpms_powered_off)
+	if (!dcp->dpms_powered_off &&
+	    !(dcp_t6041_dpms_capable(dcp) && READ_ONCE(dcp->s2r_fw_down)))
 		return false;
 	if (!READ_ONCE(dcp->s2r_fw_down)) {
 		dcp->dpms_powered_off = false;
@@ -15224,7 +15225,7 @@ static int dcp_t6041_internal_start_locked(struct apple_dcp *host)
 
 	lockdep_assert_held(&host->s2r_prewarm_lock);
 	dcp_t6041_s2idle_down = false;
-	if (!READ_ONCE(dcp_t6041_internal_down)) {
+	if (!READ_ONCE(dcp_t6041_internal_down) && !READ_ONCE(host->s2r_fw_down)) {
 		host->dpms_powered_off = false;
 		return 0;
 	}
