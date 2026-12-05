@@ -93,9 +93,12 @@ def fixture():
     timeout_src = (G17 / 'timeout.rs').read_text()
     depth = re.search(r'pub\(crate\) const RENDER_DEPTH: u8 = (\d+);',
                       (ROOT / 'hw/t8140.rs').read_text()).group(1)
+    depth_max = re.search(r'pub\(crate\) const RENDER_DEPTH_MAX: u8 = (\d+);',
+                          (ROOT / 'hw/t8140.rs').read_text()).group(1)
 
     retired = '\n'.join([
-        f'const DEPTH: usize = {depth};',
+        f'pub(crate) const DEPTH: usize = {depth};',
+        f'const DEPTH_MAX: usize = {depth_max};',
         line(retirement_src, 'const MAX_GROUP_ITEMS:'),
         item(retirement_src, 'pub(crate) struct Cursors {', True),
         item(retirement_src, 'impl Cursors {'),
@@ -216,6 +219,16 @@ pub const ETIMEDOUT: Error = Error(-110);
 pub const ECANCELED: Error = Error(-125);
 pub const ENODATA: Error = Error(-61);
 
+pub struct Flags;
+pub const GFP_KERNEL: Flags = Flags;
+pub struct KVec<T>(Vec<T>);
+impl<T> KVec<T> {
+    pub fn with_capacity(capacity: usize, _: Flags) -> Result<Self> { Ok(KVec(Vec::with_capacity(capacity))) }
+    pub fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) }
+}
+impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &Vec<T> { &self.0 } }
+impl<T> std::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
+
 thread_local! {
     static NOW: Cell<u64> = Cell::new(1_000_000_000);
     static WARNS: RefCell<Vec<String>> = RefCell::new(Vec::new());
@@ -247,6 +260,10 @@ mod module_parameters {
 
 mod g17 {
     pub(crate) fn now_ns() -> u64 { crate::now_ns() }
+    pub(crate) mod pairs {
+        pub(crate) fn render_heavy_run(run: u8, _start: u64, _end: u64) -> u8 { run }
+        pub(crate) fn sustained(_run: u8) -> bool { false }
+    }
     pub(crate) mod completion {
 ''' + line(completion_src, 'pub(crate) const MAX_REPLAYS:') + r'''
     }
@@ -282,7 +299,7 @@ mod qos {
 
 mod retirement {
     use core::sync::atomic::{fence, Ordering};
-    use crate::{Result, EIO, EINVAL, EOVERFLOW};
+    use crate::{Result, EIO, EINVAL, EOVERFLOW, KVec, GFP_KERNEL};
 ''' + retired + r'''
 }
 
@@ -514,6 +531,7 @@ use observation::snapshot;
 
 pub trait Host {
 ''' + render_lock_fn + r'''
+    fn note_render_sustained(&mut self, _slot: u8, _sustained: bool) {}
     fn epoch(&self) -> Result<(u64, u32)>;
     fn generation(&self) -> u64;
     fn stamps(&self, qids: [u8; 2]) -> Result<[u32; 2]>;
@@ -627,6 +645,7 @@ pub struct Pair {
     free_list: FreeList,
     terminal: Option<(Arc<VmStatus>, Error)>,
     executed_generation: Option<u64>,
+    heavy_run: u8,
     drain_failures: u32,
     drain_retry_at: u64,
     context_update: bool,
@@ -816,8 +835,8 @@ mod tests {
             guilty_released: false,
             collateral_at: None,
             prepared: None,
-            active: Tracker::new(),
-            replay: Tracker::new(),
+            active: Tracker::with_capacity(retirement::DEPTH).unwrap(),
+            replay: Tracker::with_capacity(retirement::DEPTH).unwrap(),
             replay_since: None,
             published_completions: None,
             memory: RenderMemory {
@@ -832,6 +851,7 @@ mod tests {
             free_list: FreeList { id: 1, counters: Cell::new([0, 0]) },
             terminal: None,
             executed_generation: None,
+            heavy_run: 0,
             drain_failures: 0,
             drain_retry_at: 0,
             context_update: false,

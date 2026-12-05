@@ -846,6 +846,7 @@ pub mod now {
         pub mod mmu { pub struct ContextHold; }
         pub struct QosLease;
         pub struct WorkStorage { pub object: PooledObject }
+        pub struct Kill;
 @PAGES@
         pub struct Context {
             work: Arc<Mutex<WorkStorage>>,
@@ -855,6 +856,7 @@ pub mod now {
             scheduler: Arc<SchedulerStorage>,
             hold: Arc<mmu::ContextHold>,
             qos: Arc<QosLease>,
+            kill: Arc<Kill>,
             /// The work-list head the firmware left.
             head: Cell<[u64; 2]>,
         }
@@ -875,7 +877,7 @@ pub mod now {
             let (id, work_base, work_mark) = (object.id, object.gpu_va(), object.return_mark());
             let context = Arc::new(Context {
                 work: Arc::new(Mutex::new(WorkStorage { object })), work_base, work_mark, exposure,
-                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease),
+                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease), kill: Arc::new(Kill),
                 head: Cell::new([0, work_base + (UAT_PGSZ + 0x400) as u64]),
             });
             (context, id)
@@ -1099,7 +1101,7 @@ def cache_policy(context, compute, memory, render, prepare):
     if 'Family::QueueState' in compute:
         failures.append('compute graph not pooled')
     # Render queue records: uncached on M5, the record pages cached on G17P.
-    need(memory, r'Family::QueueState,\s*GRAPH_SIZE,\s*if m5 \{ 0 \} else \{ RECORD_BYTES \},\s*prot,',
+    need(memory, r'Family::QueueState,\s*graph_size,\s*if m5 \{ 0 \} else \{ RECORD_BYTES \},\s*prot,',
          'render queue records: M5 uncached, G17P cached')
     # A G17P record is never stored to after a kick named it. The work slot is stored only
     # while the graph has none, and a different one is refused.
