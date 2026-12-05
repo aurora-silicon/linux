@@ -94,7 +94,9 @@ impl Queue {
     /// traversal the firmware reported failed no longer runs (see `fault_pending`).
     fn active_traversal(&self) -> bool {
         self.active.iter().any(|active| {
-            matches!(
+            // A command whose stamp is owed finished: it no longer runs.
+            !active.stamps_owed
+                && matches!(
                 &active.packet.command,
                 crate::g17::command::Validated::Compute { scratch, .. } if scratch.enabled()
             )
@@ -106,13 +108,30 @@ impl Queue {
             && self.active.len != 0
             && self.exit.is_none()
             && (!self.active_traversal() || self.fault_pending())
-            && (self.quarantined || self.retired_by_teardown)
+            && (self.quarantined || self.retired_by_teardown || self.holds_only_owed_stamp())
             && age
                 >= if self.quarantined {
                     QUARANTINED_DELAY_NS
                 } else {
                     CANCELLED_DELAY_NS
                 }
+    }
+    /// The owner closed and every retained command retired on its completion record without
+    /// a completion stamp (`Active::stamps_owed`): each was reported to its client, and only
+    /// the stamp holds its descriptor. No later command of the closed owner can bring that
+    /// stamp, so without a kill of the context the queue, its QID and its pool backing stay
+    /// held until the processors stop. After the acknowledged kill the firmware no longer
+    /// walks the context's work, as for the render pairs a kill releases.
+    fn holds_only_owed_stamp(&self) -> bool {
+        self.released && self.active.len != 0 && self.active.iter().all(|active| active.stamps_owed)
+    }
+    /// Commands of this queue may still run: it is in flight (`Queue::in_flight`), and not only
+    /// with its closed owner's commands that all retired on their completion records and wait
+    /// for stamps that no later command brings (`holds_only_owed_stamp`). Such a queue stays in
+    /// flight until its own context is killed. An open owner's queue counts as long as it holds
+    /// a command.
+    pub(crate) fn running_commands(&self) -> bool {
+        self.in_flight() && !self.holds_only_owed_stamp()
     }
     /// M5: the watchdog failed this queue's command, and nothing has killed it yet. Its
     /// commands may never retire on their own (a dispatch that does not terminate), so a kill
@@ -128,6 +147,12 @@ impl Queue {
     /// how long ago the watchdog failed it. The owner's VM has already failed, so it loses
     /// nothing it could still use; without the kill a command that never terminates keeps
     /// running, and keeps this queue, until the owner closes.
+    ///
+    /// That holds for a command whose allowance another VM's waiting work took
+    /// ([`crate::g17::recovery::Class::Forfeited`]) too: only spared work keeps its VM through
+    /// [`Self::timeout`], so the timeout of a forfeited command fails its VM as it does any
+    /// command past its allowance. The kill names every queue of the context, sibling
+    /// channels included, so it must not reach a VM that can still submit to them.
     pub(crate) fn open_timeout_kill(&self, now: u64) -> Option<(Arc<Context>, u64)> {
         if self.released || self.timed_out_at == 0 || !self.timed_out() {
             return None;
@@ -204,6 +229,17 @@ impl Queue {
             exit.phase == Phase::Published
                 && now.saturating_sub(exit.announced.unwrap_or(exit.published)) < POLL_NS
         })
+    }
+    /// The firmware acknowledged ContextKill `cookie`. If it is the kill of the context this
+    /// queue's record names, bound or retained after its owner exited, that kill is finished
+    /// (`Context::kill_unfinished`): every kill's acknowledgement passes every compute queue.
+    pub(crate) fn acknowledge_context_kill(&self, cookie: u64) {
+        if let Some(context) = self.context() {
+            context.acknowledge_kill(cookie);
+        }
+        if let Some(pages) = &self.retained_owner {
+            pages.acknowledge_kill(cookie);
+        }
     }
     /// Event consumption and record_exit are serialized by the device mutex.
     /// A kill pins this exact queue transaction through its final witness;
@@ -291,14 +327,17 @@ impl Queue {
                 self.active.iter_mut().next().ok_or(EIO)?.qos_pending = false;
             }
             let active = self.active.front().ok_or(EIO)?;
-            defer(Deferred::Retired(
-                active.packet.completion.clone(),
-                Err(if self.spared_deferred {
-                    ENODATA
-                } else {
-                    ECANCELED
-                }),
-            ))?;
+            // A command whose stamp was owed was reported when it retired.
+            if !active.stamps_owed {
+                defer(Deferred::Retired(
+                    active.packet.completion.clone(),
+                    Err(if self.spared_deferred {
+                        ENODATA
+                    } else {
+                        ECANCELED
+                    }),
+                ))?;
+            }
             drop(self.active.pop());
         }
         // The acknowledged kill and command settlement replace the ordinary

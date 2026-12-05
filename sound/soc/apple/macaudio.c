@@ -183,6 +183,29 @@ struct macaudio_platform_cfg {
 	 * front-end owns the DMA channel of one serializer (AOP-fed models).
 	 */
 	bool spk_secondary_only;
+	/*
+	 * No voltage or current sense reaches the AP, so no protection daemon
+	 * can govern the speakers, and there is no sense PCM. "Speaker Volume
+	 * Unlock" does not apply: the SN012776 volumes stay at the floor until
+	 * the interface is on the "Speaker Protection" lease, and playback
+	 * starts only after a grant, which runs them at safe_vol, its
+	 * operating gain and their ceiling.
+	 */
+	bool spk_fixed_ceiling;
+	/*
+	 * With spk_fixed_ceiling: the amp level safe_vol was computed for. At
+	 * any other level the same volume drives the speaker differently, so
+	 * the speakers stay off.
+	 */
+	int spk_ceiling_level;
+	/*
+	 * Only the "Speaker Protection" lease may own the speakers: legacy
+	 * "Speaker Volume Unlock" and "Speaker Protection Interface" are not
+	 * exposed, the card binds directly in lease mode (muted at the hardware
+	 * floor until an owner grants a lease), and losing the owner never
+	 * reverts to the legacy interface.
+	 */
+	bool spk_v2_only;
 };
 
 static const char *volume_control_names[] = {
@@ -281,10 +304,22 @@ struct macaudio_snd_data {
 	/* The lease ran out: the owner's next write is refused with -ETIMEDOUT */
 	bool spk_lapsed;
 	/*
+	 * Another file wrote the speaker route since the last grant decision,
+	 * so the next grant is refused (macaudio_route_check()). Under the
+	 * card's controls_rwsem, which every control write holds.
+	 */
+	bool spk_route_moved;
+	/*
 	 * Between PM_SUSPEND_PREPARE and PM_POST_SUSPEND: no grant. Set
 	 * without spk_mutex (macaudio_pm_notify()), cleared under it.
 	 */
 	bool pm_quiesced;
+	/*
+	 * System sleeps begun since bind ("Speaker Protection Sleeps"): bumped
+	 * at PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE, before any task
+	 * freezes, aborted sleeps included. READ_ONCE/WRITE_ONCE, no lock.
+	 */
+	unsigned int pm_sleeps;
 	/* The card is being removed: no grant, no amp access */
 	bool spk_dead;
 	/*
@@ -350,6 +385,14 @@ struct macaudio_snd_data {
 	struct snd_kcontrol *speaker_sample_rate_kctl;
 
 	struct mutex volume_lock_mutex;
+	/*
+	 * A CAP_SYS_ADMIN process wrote "Speaker Volume Unlock" to "Speaker
+	 * Protection Interface" since the card bound, and no write of "Speaker
+	 * Protection" came after it: only then may a daemon take the volume
+	 * lock (see macaudio_slk_selected()). Never set by the kernel itself.
+	 * Written under spk_mutex and volume_lock_mutex.
+	 */
+	bool spk_legacy_selected;
 	bool speaker_volume_unlocked;
 	bool speaker_volume_was_locked;
 	struct snd_kcontrol *speaker_lock_kctl;
@@ -367,6 +410,8 @@ struct macaudio_snd_data {
 	 */
 	struct macaudio_pm_volume *pm_volumes;
 	unsigned int pm_nr_volumes;
+	/* The system-sleep lock clipped the volumes and its unlock has not come */
+	bool pm_lock_taken;
 	/* Allocated with them, so that setting them again cannot fail */
 	struct snd_ctl_elem_value *pm_uval;
 
@@ -399,6 +444,29 @@ MODULE_PARM_DESC(please_blow_up_my_speakers, "Deprecated: cannot bypass speaker 
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma)
 {
 	return READ_ONCE(ma->spk_iface) == MACAUDIO_SPK_IFACE_LEASE;
+}
+
+/* Only a "Speaker Protection" lease may lift these speakers */
+static bool macaudio_spk_lease_only(const struct macaudio_platform_cfg *cfg)
+{
+	return cfg->spk_fixed_ceiling || cfg->spk_v2_only;
+}
+
+/*
+ * The SN012776 volumes' limit: the floor while locked; unlocked, 0 dB, or
+ * on a fixed-ceiling machine safe_vol, and on a lease-only machine only
+ * under the lease.
+ */
+static int macaudio_sn012776_vlimit(const struct macaudio_platform_cfg *cfg,
+				    bool unlock, bool leased)
+{
+	if (cfg->spk_fixed_ceiling)
+		return unlock && leased ? SN012776_DB(cfg->safe_vol) : 1;
+	if (cfg->spk_v2_only)
+		return unlock && leased ? SN012776_0DB : 1;
+	if (unlock)
+		return SN012776_0DB;
+	return 1; //SN012776_DB(cfg->safe_vol);
 }
 
 
@@ -502,6 +570,11 @@ static struct macaudio_link_props macaudio_fe_link_props[] = {
  * speakers play. While it does, the volumes may go up to the amps' 0 dB;
  * otherwise they are held at the lock's ceiling. The daemon governs them
  * from its thermal model.
+ *
+ * Only once an administrator has selected it, though: a CAP_SYS_ADMIN write
+ * of "Speaker Volume Unlock" to "Speaker Protection Interface" since the
+ * card bound. Until then, and after a write of "Speaker Protection", the
+ * lock and the ping fail with -EPERM (see macaudio_slk_refused()).
  */
 
 static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
@@ -510,6 +583,7 @@ static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
 	const char *name = volume_control_names[ma->cfg->amp];
 	struct snd_kcontrol *kctl;
 	bool failed = false;
+	unsigned int i;
 
 	if (!name) {
 		WARN_ON_ONCE(1);
@@ -527,10 +601,7 @@ static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
 			max = 1; //TAS5770_DB(ma->cfg->safe_vol);
 		break;
 	case AMP_SN012776:
-		if (unlock)
-			max = SN012776_0DB;
-		else
-			max = 1; //SN012776_DB(ma->cfg->safe_vol);
+		max = macaudio_sn012776_vlimit(ma->cfg, unlock, macaudio_spk_leased(ma));
 		break;
 	case AMP_SSM3515:
 		if (unlock)
@@ -549,12 +620,11 @@ static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
 	/*
 	 * One control at a time: snd_soc_limit_volume() stops at the first
 	 * control it cannot clip, which would leave the rest at their old
-	 * limit and value.
+	 * limit and value. Only the driver's own volume controls, taken before
+	 * the card registered (macaudio_spk_take_volumes()).
 	 */
-	list_for_each_entry(kctl, &ma->card.snd_card->controls, list) {
-		if (!snd_soc_control_matches(kctl, name))
-			continue;
-
+	for (i = 0; i < ma->spk_nr_vols; i++) {
+		kctl = ma->spk_vols[i];
 		hits++;
 		ret = snd_soc_limit_volume(&ma->card, kctl->id.name, max);
 		if (ret < 0) {
@@ -563,6 +633,7 @@ static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
 			failed = true;
 		}
 	}
+	/* None kept (not taken yet, or dropped with the card): fail closed. */
 	if (!hits)
 		dev_err(ma->card.dev, "Failed to %slock volume %s: %d\n",
 			unlock ? "un" : "", name, -EINVAL);
@@ -641,6 +712,7 @@ static void macaudio_pm_volumes_drop(struct macaudio_snd_data *ma)
 	ma->pm_volumes = NULL;
 	ma->pm_nr_volumes = 0;
 	ma->pm_uval = NULL;
+	ma->pm_lock_taken = false;
 }
 
 /*
@@ -671,9 +743,8 @@ static void macaudio_pm_volumes_save(struct macaudio_snd_data *ma)
 		return;
 	macaudio_pm_volumes_drop(ma);
 
-	list_for_each_entry(kctl, &ma->card.snd_card->controls, list)
-		if (snd_soc_control_matches(kctl, name))
-			nr++;
+	/* The driver's own volume controls, which live as long as the card */
+	nr = ma->spk_nr_vols;
 	if (!nr)
 		return;
 
@@ -682,9 +753,8 @@ static void macaudio_pm_volumes_save(struct macaudio_snd_data *ma)
 	if (!vols || !uval)
 		goto out;
 
-	list_for_each_entry(kctl, &ma->card.snd_card->controls, list) {
-		if (!snd_soc_control_matches(kctl, name))
-			continue;
+	for (i = 0; i < nr; i++) {
+		kctl = ma->spk_vols[i];
 		memset(uval, 0, sizeof(*uval));
 		uval->id = kctl->id;
 		ret = kctl->get(kctl, uval);
@@ -696,12 +766,12 @@ static void macaudio_pm_volumes_save(struct macaudio_snd_data *ma)
 		vols[i].kctl = kctl;
 		vols[i].value[0] = uval->value.integer.value[0];
 		vols[i].value[1] = uval->value.integer.value[1];
-		i++;
 	}
 
 	ma->pm_volumes = vols;
 	ma->pm_nr_volumes = i;
 	ma->pm_uval = uval;
+	dev_dbg(ma->card.dev, "Kept %u speaker volumes for the system sleep\n", i);
 	return;
 out:
 	kfree(uval);
@@ -721,7 +791,7 @@ static void macaudio_pm_volumes_restore(struct macaudio_snd_data *ma)
 	int ret;
 
 	if (!ma->pm_volumes)
-		return;
+		goto out;
 
 	for (i = 0; i < ma->pm_nr_volumes; i++) {
 		struct snd_kcontrol *kctl = ma->pm_volumes[i].kctl;
@@ -738,13 +808,17 @@ static void macaudio_pm_volumes_restore(struct macaudio_snd_data *ma)
 			snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
 				       &kctl->id);
 	}
+	dev_dbg(ma->card.dev, "Set %u speaker volumes again after the system sleep\n",
+		ma->pm_nr_volumes);
+out:
 	macaudio_pm_volumes_drop(ma);
 }
 
 static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 {
-	int i;
+	unsigned int i, j;
 	bool unlock = true;
+	bool quiesced;
 	struct snd_kcontrol *kctl;
 	const char *reason;
 
@@ -758,6 +832,23 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 	 */
 	if (macaudio_spk_leased(ma))
 		return;
+
+	/* No protection daemon can hold these speakers: nothing to unlock */
+	if (macaudio_spk_lease_only(ma->cfg))
+		return;
+
+	/*
+	 * macaudio_pm_notify() writes pm_quiesced without volume_lock_mutex:
+	 * read it once, so the lock reason, the lost-lease flag and the kept
+	 * volumes below all see the same value.
+	 */
+	quiesced = READ_ONCE(ma->pm_quiesced);
+
+	/* Only after an explicit selection of the volume lock */
+	if (!ma->spk_legacy_selected) {
+		reason = "Speaker Volume Unlock not selected";
+		unlock = false;
+	}
 
 	/* Check that someone is holding the main lock */
 	if (!ma->speaker_lock_owner) {
@@ -778,16 +869,14 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 	 * Lock the volumes before the freeze instead of when the frozen daemon's
 	 * lease runs out.
 	 */
-	if (ma->pm_quiesced) {
+	if (quiesced) {
 		reason = "System suspend";
 		unlock = false;
 	}
 
 	/* Check that *every* limited control is locked by the same owner */
-	list_for_each_entry(kctl, &ma->card.snd_card->controls, list) {
-		if(!snd_soc_control_matches(kctl, volume_control_names[ma->cfg->amp]))
-			continue;
-
+	for (j = 0; j < ma->spk_nr_vols; j++) {
+		kctl = ma->spk_vols[j];
 		for (i = 0; i < kctl->count; i++) {
 			if (kctl->vd[i].owner != ma->speaker_lock_owner) {
 				reason = "Not all child controls locked by the same process";
@@ -803,11 +892,33 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 		} else  {
 			dev_info(ma->card.dev, "Speaker volumes locked: %s\n", reason);
 			/* The system-sleep lock is the kernel's own, not a lease the daemon lost */
-			if (!ma->pm_quiesced)
+			if (!quiesced)
 				ma->speaker_volume_was_locked = true;
 		}
 
+		/*
+		 * The system-sleep lock keeps the volumes wherever it is taken.
+		 * With a speaker stream running at suspend-prepare, the stop
+		 * that macaudio_spk_close_gate() queues reaches here through
+		 * lock_update_work before macaudio_vlimit_pm() does; keeping
+		 * them only there left nothing to set again at the unlock, and
+		 * the volumes stayed at the lock's ceiling for the whole boot.
+		 */
+		if (!unlock && quiesced) {
+			macaudio_pm_volumes_save(ma);
+			ma->pm_lock_taken = true;
+		}
 		macaudio_vlimit_unlock(ma, unlock);
+		if (unlock && ma->pm_lock_taken && !ma->pm_volumes) {
+			/*
+			 * Nothing kept: the daemon does not set volumes it
+			 * believes unchanged, so tell it the lock was lost; it
+			 * sets them again from its model.
+			 */
+			dev_warn(ma->card.dev,
+				 "No speaker volumes kept for the system sleep: the daemon sets them again\n");
+			ma->speaker_volume_was_locked = true;
+		}
 		if (unlock)
 			macaudio_pm_volumes_restore(ma);
 		if (!unlock && ma->cfg->amp == AMP_MAX98360A) {
@@ -816,8 +927,9 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 			schedule_work(&ma->sw_gain_stop_work);
 		}
 		ma->speaker_volume_unlocked = unlock;
-		snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
-			       &ma->speaker_lock_kctl->id);
+		if (ma->speaker_lock_kctl)
+			snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
+				       &ma->speaker_lock_kctl->id);
 	}
 }
 
@@ -842,7 +954,6 @@ static void macaudio_vlimit_pm(struct macaudio_snd_data *ma, bool quiesce)
 	if (quiesce) {
 		cancel_delayed_work(&ma->lock_timeout_work);
 		ma->speaker_lock_remain = 0;
-		macaudio_pm_volumes_save(ma);
 	}
 	macaudio_vlimit_update(ma);
 	mutex_unlock(&ma->volume_lock_mutex);
@@ -907,6 +1018,11 @@ static void macaudio_vlimit_timeout_work(struct work_struct *wrk)
 						    struct macaudio_snd_data, lock_timeout_work);
 	ktime_t now, left;
 
+	/*
+	 * An expiry with pm_quiesced set keeps the volumes, which walks the
+	 * card's controls: hold them as macaudio_vlimit_update_work() does.
+	 */
+	down_read(&ma->card.snd_card->controls_rwsem);
 	mutex_lock(&ma->volume_lock_mutex);
 
 	/*
@@ -931,6 +1047,7 @@ static void macaudio_vlimit_timeout_work(struct work_struct *wrk)
 
 out:
 	mutex_unlock(&ma->volume_lock_mutex);
+	up_read(&ma->card.snd_card->controls_rwsem);
 }
 
 static void macaudio_vlimit_update_work(struct work_struct *wrk)
@@ -1003,6 +1120,16 @@ static void macaudio_sw_gain_stop_work(struct work_struct *work)
  * return 1 while protection is granted, 0 otherwise, and every change is
  * notified.
  *
+ * The owner grants for the front-end its engine drives, which it reads on
+ * "Speaker Playback Mux". Under a grant the mux cannot be written. Before
+ * one, any file may write it (the seat's UCM sets it), and a write by
+ * another file between the owner's read and its grant would put another
+ * front-end on the speakers under that grant. Such a write still goes
+ * through, but the next grant is refused with -EBUSY and grants nothing:
+ * the owner reads the route again before it grants again. The kernel cannot
+ * tell when the owner read it, so every such write since the last grant
+ * decision counts.
+ *
  * On machines that open the tweeters' playback high-pass while granted, a
  * grant opens it only for an owner that has declared, on the boolean
  * "Speaker Protection Crossover", that its engine passes every speaker
@@ -1026,7 +1153,11 @@ static long macaudio_spk_gain(const struct macaudio_snd_data *ma, bool granted)
 	case AMP_TAS5770:
 		return granted ? TAS5770_0DB : 0;
 	case AMP_SN012776:
-		return granted ? SN012776_0DB : 0;
+		if (!granted)
+			return 0;
+		/* The volumes' limit is the ceiling, so is the operating gain */
+		return ma->cfg->spk_fixed_ceiling ? SN012776_DB(ma->cfg->safe_vol) :
+						    SN012776_0DB;
 	case AMP_MAX98360A:
 		return granted ? MAX98360A_0DB : MAX98360A_DB(ma->cfg->safe_vol);
 	default:
@@ -1034,7 +1165,6 @@ static long macaudio_spk_gain(const struct macaudio_snd_data *ma, bool granted)
 	}
 }
 
-#define MACAUDIO_TWEETER_HPF_SAFE	"800 Hz"
 #define MACAUDIO_TWEETER_HPF_NAME	"* Tweeter HPF Corner Frequency"
 
 /*
@@ -1156,6 +1286,10 @@ static void macaudio_spk_ramp_down(struct macaudio_snd_data *ma, ktime_t deadlin
 	lockdep_assert_held(&ma->spk_mutex);
 
 	for (i = 0; i < ARRAY_SIZE(macaudio_spk_ramp_db); i++) {
+		/* A fixed ceiling is the operating gain: start below it */
+		if (ma->cfg->spk_fixed_ceiling &&
+		    macaudio_spk_ramp_db[i] >= ma->cfg->safe_vol)
+			continue;
 		if (!ktime_before(ktime_get(), deadline))
 			return;
 		/* A failure here is the floor's to catch; it notifies the end */
@@ -1540,7 +1674,9 @@ static int macaudio_spk_init(struct macaudio_snd_data *ma)
  *
  * The owner was frozen with the rest of userspace, so the state of its
  * engine is unknown: its first write after the resume fails with
- * -ETIMEDOUT, as after any stall, and the one after it grants.
+ * -ETIMEDOUT, as after any stall, and the one after it grants. The sleep
+ * is counted first ("Speaker Protection Sleeps"), so the owner can tell
+ * this lapse from a stall.
  */
 static int macaudio_pm_notify(struct notifier_block *nb, unsigned long action,
 			      void *data)
@@ -1556,6 +1692,12 @@ static int macaudio_pm_notify(struct notifier_block *nb, unsigned long action,
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+		/*
+		 * Counted first: the owner reads the count after the thaw and
+		 * must see this sleep whatever else the chain does (see
+		 * macaudio_spk_sleeps_get()).
+		 */
+		WRITE_ONCE(ma->pm_sleeps, READ_ONCE(ma->pm_sleeps) + 1);
 		/*
 		 * Before anything that can wait, spk_mutex included: a writer
 		 * that holds it may be stuck behind the sleep itself. No grant
@@ -1604,6 +1746,11 @@ static int macaudio_pm_notify(struct notifier_block *nb, unsigned long action,
  * the volumes stay at the safe level under the lock's ceiling, and go up
  * only once a daemon holds the lock and pings it, as after a cold bind. Its
  * first ping after the switch fails with -ETIMEDOUT: the lock was lost.
+ *
+ * A daemon may hold the lock at all only after an explicit CAP_SYS_ADMIN
+ * write of "Speaker Volume Unlock" during this bind, also where it is the
+ * interface already. The kernel's own returns to it (no owner of the lease)
+ * select nothing, and a write of "Speaker Protection" deselects it.
  *
  * While leased the lock's ping fails with -EBUSY, and the speaker volumes
  * and amp gains are the driver's: userspace writes fail with -EPERM.
@@ -1770,7 +1917,7 @@ static void macaudio_spk_leave_lease(struct macaudio_snd_data *ma, const char *w
 {
 	lockdep_assert_held(&ma->spk_mutex);
 
-	if (!macaudio_spk_leased(ma))
+	if (ma->cfg->spk_v2_only || !macaudio_spk_leased(ma))
 		return;
 	cancel_delayed_work(&ma->spk_unowned_work);
 
@@ -1825,6 +1972,26 @@ static void macaudio_spk_unowned_work(struct work_struct *work)
 	up_write(&ma->card.snd_card->controls_rwsem);
 }
 
+/*
+ * Select or deselect the volume lock for daemons (spk_legacy_selected). A
+ * deselection relocks whatever a daemon had unlocked.
+ *
+ * Context: the card's controls_rwsem and spk_mutex held.
+ */
+static void macaudio_slk_select(struct macaudio_snd_data *ma, bool selected)
+{
+	lockdep_assert_held(&ma->spk_mutex);
+
+	mutex_lock(&ma->volume_lock_mutex);
+	if (ma->spk_legacy_selected != selected) {
+		ma->spk_legacy_selected = selected;
+		dev_info(ma->card.dev, "Speaker Volume Unlock %s by the administrator\n",
+			 selected ? "selected" : "deselected");
+		macaudio_vlimit_update(ma);
+	}
+	mutex_unlock(&ma->volume_lock_mutex);
+}
+
 static int macaudio_spk_iface_info(struct snd_kcontrol *kcontrol,
 				   struct snd_ctl_elem_info *uinfo)
 {
@@ -1852,11 +2019,16 @@ static int macaudio_spk_iface_put(struct snd_kcontrol *kcontrol,
 
 	if (item >= ARRAY_SIZE(macaudio_spk_iface_texts))
 		return -EINVAL;
+	if (ma->cfg->spk_v2_only && item != MACAUDIO_SPK_IFACE_LEASE)
+		return -EOPNOTSUPP;
 	/* The speakers are not a seat user's to hand over */
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 
 	mutex_lock(&ma->spk_mutex);
+	/* A write of "Speaker Protection" deselects the volume lock, at once */
+	if (item == MACAUDIO_SPK_IFACE_LEASE)
+		macaudio_slk_select(ma, false);
 	if (item == READ_ONCE(ma->spk_iface)) {
 		ret = 0;
 	} else if (item == MACAUDIO_SPK_IFACE_LEASE) {
@@ -1867,6 +2039,12 @@ static int macaudio_spk_iface_put(struct snd_kcontrol *kcontrol,
 		macaudio_spk_leave_lease(ma, "switched by the administrator");
 		ret = 1;
 	}
+	/*
+	 * An explicit write of "Speaker Volume Unlock", even where it is the
+	 * interface already (as from the bind), selects the volume lock.
+	 */
+	if (item == MACAUDIO_SPK_IFACE_UNLOCK)
+		macaudio_slk_select(ma, true);
 	mutex_unlock(&ma->spk_mutex);
 	return ret;
 }
@@ -1936,6 +2114,13 @@ static int macaudio_spk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	}
 
 	if (!ma->spk_active) {
+		/* Another file re-routed since the owner could have read the route */
+		if (ma->spk_route_moved) {
+			ma->spk_route_moved = false;
+			dev_dbg(ma->card.dev, "Speaker protection not granted: re-routed since the last decision\n");
+			ret = -EBUSY;
+			goto out;
+		}
 		ret = macaudio_spk_grant(ma, ms);
 		goto out;
 	}
@@ -2012,7 +2197,7 @@ static void macaudio_spk_unlock(struct snd_kcontrol *kcontrol)
 	if (macaudio_spk_leased(ma)) {
 		macaudio_spk_floor_ramped(ma, "owner gone");
 		/* A restarting engine takes it back in time; a dead one does not */
-		if (!ma->spk_dead)
+		if (!ma->spk_dead && !ma->cfg->spk_v2_only)
 			mod_delayed_work(system_percpu_wq, &ma->spk_unowned_work,
 					 msecs_to_jiffies(SPEAKER_LEASE_UNOWNED_MS));
 	}
@@ -2120,19 +2305,25 @@ static int macaudio_sense_write_check(struct snd_kcontrol *kctl, struct snd_ctl_
  * The speaker route may not change under a grant: the owner admitted the
  * front-end its engine drives, and another one routed to the speakers would
  * reach the amps without protection until the owner noticed. Re-route only
- * while protection is withdrawn.
+ * while protection is withdrawn. A re-route then by any file but the owner's
+ * refuses the next grant (macaudio_spk_put()): the owner may have read the
+ * route before it.
  */
-static int macaudio_route_check(struct macaudio_snd_data *ma)
+static int macaudio_route_check(struct macaudio_snd_data *ma, struct snd_ctl_file *file)
 {
-	/* Pairs with the release in macaudio_spk_grant() */
-	return smp_load_acquire(&ma->spk_granted) ? -EBUSY : 0;
+	/* Under a grant: pairs with the release in macaudio_spk_grant() */
+	if (smp_load_acquire(&ma->spk_granted))
+		return -EBUSY;
+	if (!file || file != ma->spk_owner)
+		ma->spk_route_moved = true;
+	return 0;
 }
 
 static int macaudio_route_write_check(struct snd_kcontrol *kctl, struct snd_ctl_file *file)
 {
 	struct snd_soc_card *card = snd_soc_dapm_to_card(snd_soc_dapm_kcontrol_to_dapm(kctl));
 
-	return macaudio_route_check(snd_soc_card_get_drvdata(card));
+	return macaudio_route_check(snd_soc_card_get_drvdata(card), file);
 }
 
 /*
@@ -2168,6 +2359,52 @@ static int macaudio_spk_owned_write_check(struct snd_kcontrol *kctl,
 }
 
 /*
+ * Forget the speaker controls the take helpers below keep. They belong to
+ * one binding of the card: its controls go with it, and a later late_probe
+ * takes the new ones afresh.
+ */
+static void macaudio_spk_drop_volumes(struct macaudio_snd_data *ma)
+{
+	struct device *dev = ma->card.dev;
+
+	if (ma->spk_vols)
+		devm_kfree(dev, ma->spk_vols);
+	if (ma->spk_uval)
+		devm_kfree(dev, ma->spk_uval);
+	ma->spk_vols = NULL;
+	ma->spk_uval = NULL;
+	ma->spk_nr_vols = 0;
+}
+
+static void macaudio_spk_drop_amp_gains(struct macaudio_snd_data *ma)
+{
+	if (ma->spk_amp_gains)
+		devm_kfree(ma->card.dev, ma->spk_amp_gains);
+	ma->spk_amp_gains = NULL;
+	ma->spk_nr_amp_gains = 0;
+}
+
+static void macaudio_spk_drop_hpfs(struct macaudio_snd_data *ma)
+{
+	struct device *dev = ma->card.dev;
+
+	if (ma->spk_hpfs)
+		devm_kfree(dev, ma->spk_hpfs);
+	if (ma->spk_hpf_granted)
+		devm_kfree(dev, ma->spk_hpf_granted);
+	ma->spk_hpfs = NULL;
+	ma->spk_hpf_granted = NULL;
+	ma->spk_nr_hpfs = 0;
+}
+
+static void macaudio_spk_drop_controls(struct macaudio_snd_data *ma)
+{
+	macaudio_spk_drop_volumes(ma);
+	macaudio_spk_drop_amp_gains(ma);
+	macaudio_spk_drop_hpfs(ma);
+}
+
+/*
  * Keep the speaker volumes, which the lease sets, and refuse userspace
  * writes to them while leased (macaudio_spk_owned_write_check()).
  *
@@ -2189,6 +2426,7 @@ static int macaudio_spk_take_volumes(struct macaudio_snd_data *ma)
 	if (!nr)
 		return -ENOENT;
 
+	macaudio_spk_drop_volumes(ma);
 	ma->spk_vols = devm_kcalloc(dev, nr, sizeof(*ma->spk_vols), GFP_KERNEL);
 	ma->spk_uval = devm_kzalloc(dev, sizeof(*ma->spk_uval), GFP_KERNEL);
 	if (!ma->spk_vols || !ma->spk_uval)
@@ -2227,9 +2465,11 @@ static int macaudio_spk_take_amp_gains(struct macaudio_snd_data *ma)
 	list_for_each_entry(kctl, &ma->card.snd_card->controls, list)
 		if (macaudio_is_amp_gain(ma, kctl))
 			nr++;
+	macaudio_spk_drop_amp_gains(ma);
 	if (!nr)
 		return 0;
 
+	ma->spk_nr_amp_gains = 0;
 	ma->spk_amp_gains = devm_kcalloc(dev, nr, sizeof(*ma->spk_amp_gains), GFP_KERNEL);
 	if (!ma->spk_amp_gains)
 		return -ENOMEM;
@@ -2242,11 +2482,17 @@ static int macaudio_spk_take_amp_gains(struct macaudio_snd_data *ma)
 	return 0;
 }
 
-/* The item of enum control @kctl named @text, or a negative error */
-static int macaudio_enum_item(struct snd_kcontrol *kctl, const char *text)
+/*
+ * The highest corner frequency ("<N> Hz") of a codec's playback high-pass enum,
+ * derived from the codec control's advertised items rather than a hard-coded
+ * frequency string.
+ */
+static int macaudio_hpf_safe_item(struct snd_kcontrol *kctl)
 {
 	struct snd_ctl_elem_info *uinfo;
 	unsigned int i, items;
+	unsigned long hz, best_hz = 0;
+	int best = -ENOENT;
 	int ret;
 
 	uinfo = kzalloc_obj(*uinfo);
@@ -2257,18 +2503,28 @@ static int macaudio_enum_item(struct snd_kcontrol *kctl, const char *text)
 	if (!ret && uinfo->type != SNDRV_CTL_ELEM_TYPE_ENUMERATED)
 		ret = -EINVAL;
 	items = ret ? 0 : uinfo->value.enumerated.items;
-	ret = -ENOENT;
 	for (i = 0; i < items; i++) {
+		const char *name;
+		char *end;
+
 		uinfo->value.enumerated.item = i;
-		if (kctl->info(kctl, uinfo))
+		if (kctl->info(kctl, uinfo)) {
+			ret = -EIO;
 			break;
-		if (!strcmp(uinfo->value.enumerated.name, text)) {
-			ret = i;
-			break;
+		}
+		name = uinfo->value.enumerated.name;
+		if (name[0] < '0' || name[0] > '9')
+			continue;
+		hz = simple_strtoul(name, &end, 10);
+		if (!hz || strcmp(end, " Hz"))
+			continue;
+		if (hz > best_hz) {
+			best_hz = hz;
+			best = i;
 		}
 	}
 	kfree(uinfo);
-	return ret;
+	return ret ?: best;
 }
 
 /*
@@ -2294,6 +2550,7 @@ static int macaudio_spk_take_hpfs(struct macaudio_snd_data *ma)
 	if (!nr)
 		return -ENOENT;
 
+	macaudio_spk_drop_hpfs(ma);
 	ma->spk_hpfs = devm_kcalloc(dev, nr, sizeof(*ma->spk_hpfs), GFP_KERNEL);
 	ma->spk_hpf_granted = devm_kcalloc(dev, nr, sizeof(*ma->spk_hpf_granted), GFP_KERNEL);
 	if (!ma->spk_hpfs || !ma->spk_hpf_granted)
@@ -2306,7 +2563,7 @@ static int macaudio_spk_take_hpfs(struct macaudio_snd_data *ma)
 	list_for_each_entry(kctl, &ma->card.snd_card->controls, list) {
 		if (!snd_soc_control_matches(kctl, MACAUDIO_TWEETER_HPF_NAME))
 			continue;
-		safe = macaudio_enum_item(kctl, MACAUDIO_TWEETER_HPF_SAFE);
+		safe = macaudio_hpf_safe_item(kctl);
 		if (safe < 0) {
 			ret = safe;
 			goto out;
@@ -2357,8 +2614,17 @@ static int macaudio_copy_link(struct device *dev, struct snd_soc_dai_link *targe
 /* A Speaker DT link alone does not establish a protected backend. */
 static bool macaudio_speakers_allowed(const struct macaudio_platform_cfg *cfg)
 {
-	/* Every admitted backend must have a configured, enforced safe level. */
-	return cfg->enable_speakers && cfg->safe_vol < 0 &&
+	/*
+	 * Every admitted backend must have a configured, enforced safe floor:
+	 * either an explicit negative safe_vol, or a v2-only digital-gain amp
+	 * whose ungranted floor is hardware mute (0) and which never unlocks
+	 * without an active protection lease.
+	 */
+	bool has_safe_floor = cfg->safe_vol < 0 ||
+		(cfg->spk_v2_only && !cfg->spk_fixed_ceiling &&
+		 (cfg->amp == AMP_TAS5770 || cfg->amp == AMP_SN012776));
+
+	return cfg->enable_speakers && has_safe_floor &&
 		cfg->speakers != SPKR_NONE &&
 		(cfg->amp == AMP_TAS5770 || cfg->amp == AMP_SN012776 ||
 		 cfg->amp == AMP_MAX98360A);
@@ -2389,10 +2655,23 @@ static int macaudio_sn012776_level(struct device_node *amp)
 }
 
 /*
+ * A fixed ceiling holds only at the amp level it was computed for.
+ */
+static bool macaudio_sn012776_level_allowed(const struct macaudio_platform_cfg *cfg,
+					    int level)
+{
+	return level >= 0 && (!cfg->spk_fixed_ceiling || level == cfg->spk_ceiling_level);
+}
+
+/*
  * Speakers on SN012776 amps run only when every amp has its level from the
- * Mac; a boot loader that does not pass it leaves them off.
+ * Mac, and under a fixed ceiling only at the level that ceiling was computed
+ * for; on a v2-only machine every amp also requires its DC-blocker setting
+ * from the boot loader. Otherwise the speakers stay off while the jack stays
+ * available.
  */
 static bool macaudio_sn012776_levels_present(struct device *dev,
+					     const struct macaudio_platform_cfg *cfg,
 					     struct device_node *codec)
 {
 	struct of_phandle_args args;
@@ -2400,15 +2679,27 @@ static bool macaudio_sn012776_levels_present(struct device *dev,
 
 	n = of_count_phandle_with_args(codec, "sound-dai", "#sound-dai-cells");
 	for (i = 0; i < n; i++) {
+		bool ok;
+
 		if (of_parse_phandle_with_args(codec, "sound-dai",
 					       "#sound-dai-cells", i, &args))
 			return false;
 		level = macaudio_sn012776_level(args.np);
+		ok = macaudio_sn012776_level_allowed(cfg, level);
 		if (level < 0)
 			dev_err(dev, "%pOF: %s amp level from the boot loader\n", args.np,
 				level == -ENOENT ? "no" : "out-of-range");
+		else if (!ok)
+			dev_err(dev, "%pOF: amp level %d, the fixed ceiling holds only at %d\n",
+				args.np, level, cfg->spk_ceiling_level);
+		else if (cfg->spk_v2_only &&
+			 of_property_count_u8_elems(args.np, "apple,amp-dcblocker-config") < 2) {
+			dev_err(dev, "%pOF: no DC blocker config from the boot loader\n", args.np);
+			ok = false;
+		} else if (cfg->spk_fixed_ceiling)
+			dev_info(dev, "%pOF: amp level %d from the boot loader\n", args.np, level);
 		of_node_put(args.np);
-		if (level < 0)
+		if (!ok)
 			return false;
 	}
 	return n > 0;
@@ -2648,17 +2939,16 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 			if (ma->cfg->amp == AMP_SN012776) {
 				struct device_node *spk_codec = of_get_child_by_name(np, "codec");
 				bool levels = spk_codec &&
-					macaudio_sn012776_levels_present(card->dev, spk_codec);
+					macaudio_sn012776_levels_present(card->dev, ma->cfg,
+									 spk_codec);
 
 				of_node_put(spk_codec);
 				if (!levels) {
-					dev_err(card->dev, "the boot loader passed no amp levels, disabling speakers\n");
+					dev_err(card->dev, "no usable amp configuration from the boot loader, disabling speakers\n");
 					continue;
 				}
 			}
 			ma->has_speakers = 1;
-			if (ma->cfg->amp != AMP_SSM3515 && ma->cfg->safe_vol != 0)
-				ma->has_sense = 1;
 		}
 
 		cpu = of_get_child_by_name(np, "cpu");
@@ -2738,6 +3028,15 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 
 			link_props->is_speakers = speakers;
 			link_props->is_headphones = !speakers;
+			if (speakers && ma->cfg->amp != AMP_SSM3515 &&
+			    (ma->cfg->safe_vol != 0 || ma->cfg->spk_v2_only) &&
+			    !ma->cfg->spk_fixed_ceiling) {
+				if (of_property_match_string(link->cpus->of_node,
+							     "dma-names", "spkr") < 0 ||
+				    of_property_match_string(link->cpus->of_node,
+							     "dma-names", "sense") >= 0)
+					ma->has_sense = 1;
+			}
 			if (speakers && ma->cfg->spk_dai_fmt)
 				link->dai_fmt = ma->cfg->spk_dai_fmt;
 
@@ -3452,19 +3751,38 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 	}
 
 	/*
-	 * The volume lock's floor holds from here on, before userspace sees the
-	 * card: "Speaker Volume Unlock" is in charge at every bind.
+	 * Put the speakers at the hardware floor before userspace sees the card:
+	 * on dual-interface cards "Speaker Volume Unlock" starts in charge; on
+	 * v2-only cards "Speaker Protection" starts in charge directly.
 	 */
 	if (ma->has_speakers) {
+		/* Reset per-bind protection state so ASoC component rebind starts clean. */
+		mutex_lock(&ma->spk_mutex);
+		ma->spk_dead = false;
+		ma->spk_owner = NULL;
+		ma->spk_active = false;
+		ma->spk_lapsed = false;
+		WRITE_ONCE(ma->spk_granted, false);
+		WRITE_ONCE(ma->spk_xover, false);
+		WRITE_ONCE(ma->spk_iface, ma->cfg->spk_v2_only ?
+			   MACAUDIO_SPK_IFACE_LEASE : MACAUDIO_SPK_IFACE_UNLOCK);
+		ma->sw_gain_component = NULL;
+		ma->speaker_lock_kctl = NULL;
+		ma->spk_iface_kctl = NULL;
+		ma->spk_xover_kctl = NULL;
+		mutex_unlock(&ma->spk_mutex);
+
 		ma->speaker_sample_rate_kctl = snd_soc_card_get_kcontrol(card,
 									 "Speaker Sample Rate");
-		ma->speaker_lock_kctl = snd_soc_card_get_kcontrol(card,
-								  "Speaker Volume Unlock");
 		ma->spk_kctl = snd_soc_card_get_kcontrol(card, "Speaker Protection");
-		ma->spk_iface_kctl = snd_soc_card_get_kcontrol(card,
-							       "Speaker Protection Interface");
-		if (!ma->speaker_sample_rate_kctl || !ma->speaker_lock_kctl ||
-		    !ma->spk_kctl || !ma->spk_iface_kctl)
+		if (!ma->cfg->spk_v2_only) {
+			ma->speaker_lock_kctl = snd_soc_card_get_kcontrol(card,
+									  "Speaker Volume Unlock");
+			ma->spk_iface_kctl = snd_soc_card_get_kcontrol(card,
+								       "Speaker Protection Interface");
+		}
+		if (!ma->speaker_sample_rate_kctl || !ma->spk_kctl ||
+		    (!ma->cfg->spk_v2_only && (!ma->speaker_lock_kctl || !ma->spk_iface_kctl)))
 			return -EINVAL;
 		ret = macaudio_spk_take_volumes(ma);
 		if (ret)
@@ -3482,17 +3800,38 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 			    ma->link_props[rtd->dai_link->id].sw_gain)
 				ma->sw_gain_component = snd_soc_rtd_to_cpu(rtd, 0)->component;
 		}
-		/* The volume table's top under the lock: the legacy ceiling */
-		ret = macaudio_sw_gain_full_scale(ma, false);
-		if (ret < 0)
-			return dev_err_probe(card->dev, ret, "software gain ceiling not set\n");
+		if (ma->cfg->spk_v2_only) {
+			ret = macaudio_sw_gain_full_scale(ma, true);
+			if (ret < 0)
+				return dev_err_probe(card->dev, ret,
+						     "software gain full scale not set\n");
+			mutex_lock(&ma->spk_mutex);
+			macaudio_spk_floor(ma, "card bound");
+			ret = READ_ONCE(ma->spk_floor_failed) ? -EIO : 0;
+			mutex_unlock(&ma->spk_mutex);
+			if (ret)
+				return dev_err_probe(card->dev, ret,
+						     "speaker protection floor not set\n");
+			mutex_lock(&ma->volume_lock_mutex);
+			macaudio_vlimit_unlock(ma, true);
+			mutex_unlock(&ma->volume_lock_mutex);
+		} else {
+			/* The volume table's top under the lock: the legacy ceiling */
+			ret = macaudio_sw_gain_full_scale(ma, false);
+			if (ret < 0)
+				return dev_err_probe(card->dev, ret,
+						     "software gain ceiling not set\n");
 
-		mutex_lock(&ma->volume_lock_mutex);
-		macaudio_vlimit_unlock(ma, false);
-		ret = READ_ONCE(ma->speaker_lock_failed) ? -EIO : 0;
-		mutex_unlock(&ma->volume_lock_mutex);
-		if (ret)
-			return dev_err_probe(card->dev, ret, "speaker volume lock not set\n");
+			mutex_lock(&ma->volume_lock_mutex);
+			/* Every bind starts unselected: only an administrator selects it */
+			ma->spk_legacy_selected = false;
+			macaudio_vlimit_unlock(ma, false);
+			ret = READ_ONCE(ma->speaker_lock_failed) ? -EIO : 0;
+			mutex_unlock(&ma->volume_lock_mutex);
+			if (ret)
+				return dev_err_probe(card->dev, ret,
+						     "speaker volume lock not set\n");
+		}
 #ifdef CONFIG_DEBUG_FS
 		debugfs_create_atomic_t("speaker_starts_refused", 0444, card->debugfs_card_root,
 					&ma->spk_refused);
@@ -3550,7 +3889,31 @@ static int macaudio_card_remove(struct snd_soc_card *card)
 	cancel_delayed_work_sync(&ma->lock_timeout_work);
 	mutex_lock(&ma->volume_lock_mutex);
 	macaudio_pm_volumes_drop(ma);
+	/* The controls they point to go with this binding of the card. */
+	macaudio_spk_drop_controls(ma);
 	mutex_unlock(&ma->volume_lock_mutex);
+
+	/* Clear per-bind control references before any subsequent ASoC rebind. */
+	mutex_lock(&ma->spk_mutex);
+	ma->spk_owner = NULL;
+	ma->spk_active = false;
+	ma->spk_lapsed = false;
+	WRITE_ONCE(ma->spk_xover, false);
+	ma->spk_vols = NULL;
+	ma->spk_nr_vols = 0;
+	ma->spk_hpfs = NULL;
+	ma->spk_hpf_granted = NULL;
+	ma->spk_nr_hpfs = 0;
+	ma->spk_amp_gains = NULL;
+	ma->spk_nr_amp_gains = 0;
+	ma->spk_uval = NULL;
+	ma->sw_gain_component = NULL;
+	ma->speaker_sample_rate_kctl = NULL;
+	ma->speaker_lock_kctl = NULL;
+	ma->spk_kctl = NULL;
+	ma->spk_iface_kctl = NULL;
+	ma->spk_xover_kctl = NULL;
+	mutex_unlock(&ma->spk_mutex);
 	return 0;
 }
 
@@ -3587,6 +3950,54 @@ static int macaudio_set_fixed_enum(struct snd_soc_card *card, const char *name,
 
 	/* INACTIVE only hides controls; direct ALSA writes require WRITE. */
 	macaudio_deny_write(card, name);
+	return ret;
+}
+
+/*
+ * Called during control fixup, before the card is exposed to userspace.
+ * When @set_safe is true, sets each matching HPF enum control to its highest
+ * frequency corner before deactivating it and denying userspace writes.
+ */
+static int macaudio_set_fixed_hpf(struct snd_soc_card *card, const char *name,
+				  bool set_safe)
+{
+	struct snd_ctl_elem_value *uval = NULL;
+	struct snd_kcontrol *kctl;
+	int hits = 0, ret = 0;
+
+	if (set_safe) {
+		uval = kzalloc_obj(*uval);
+		if (!uval)
+			return -ENOMEM;
+	}
+
+	list_for_each_entry(kctl, &card->snd_card->controls, list) {
+		if (!snd_soc_control_matches(kctl, name))
+			continue;
+		if (set_safe) {
+			int safe = macaudio_hpf_safe_item(kctl);
+
+			if (safe < 0) {
+				ret = safe;
+				goto out;
+			}
+			memset(uval, 0, sizeof(*uval));
+			uval->id = kctl->id;
+			uval->value.enumerated.item[0] = safe;
+			ret = kctl->put(kctl, uval);
+			if (ret < 0)
+				goto out;
+		}
+		hits++;
+	}
+
+	ret = snd_soc_deactivate_kctl(card, name, 0);
+	if (ret < 0)
+		goto out;
+	macaudio_deny_write(card, name);
+	ret = hits;
+out:
+	kfree(uval);
 	return ret;
 }
 
@@ -3632,11 +4043,10 @@ static int macaudio_set_speaker(struct snd_soc_card *card, const char *prefix, b
 		/*
 		 * Each amp's gain ends at its level from the Mac's ADT
 		 * (macaudio_limit_sn012776_levels()). The tweeters' playback
-		 * high-pass starts at the protection floor; the woofers keep
-		 * the corner the amps were given from the ADT.
+		 * high-pass starts at the codec's highest corner frequency;
+		 * the woofers keep the corner the amps were given from the ADT.
 		 */
-		CHECK_CONCAT(macaudio_set_fixed_enum, "HPF Corner Frequency",
-			     tweeter ? MACAUDIO_TWEETER_HPF_SAFE : NULL);
+		CHECK_CONCAT(macaudio_set_fixed_hpf, "HPF Corner Frequency", tweeter);
 
 		CHECK_CONCAT(macaudio_set_fixed_enum, "OCE Handling", "Retry");
 		break;
@@ -3726,6 +4136,23 @@ static int macaudio_fixup_controls(struct snd_soc_card *card)
 		break;
 	}
 
+	/*
+	 * On a v2-only card the amps start in lease mode: fix their operating
+	 * gains at the ADT-derived limits just installed above before the card
+	 * is exposed to userspace.
+	 */
+	if (ma->cfg->spk_v2_only) {
+		int ret;
+
+		mutex_lock(&ma->spk_mutex);
+		ret = macaudio_spk_fix_amp_gains(ma);
+		if (ret)
+			WRITE_ONCE(ma->spk_floor_failed, true);
+		mutex_unlock(&ma->spk_mutex);
+		if (ret)
+			return ret;
+	}
+
 	return 0;
 }
 
@@ -3790,6 +4217,19 @@ static int macaudio_sss_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	return 0;
 }
 
+/*
+ * The volume lock lifts the speakers only for a daemon an administrator
+ * chose: a CAP_SYS_ADMIN write of "Speaker Volume Unlock" to "Speaker
+ * Protection Interface" since the card bound (spk_legacy_selected). Without
+ * it the lock and the ping are refused, so a daemon started on its own fails
+ * at once instead of believing it guards the speakers.
+ */
+static void macaudio_slk_refused(struct macaudio_snd_data *ma)
+{
+	dev_info_once(ma->card.dev,
+		      "Speaker Volume Unlock refused: not selected on Speaker Protection Interface\n");
+}
+
 static int macaudio_slk_info(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_info *uinfo)
 {
 	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
@@ -3805,6 +4245,9 @@ static int macaudio_slk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 	long val = uvalue->value.integer.value[0];
+
+	if (ma->cfg->spk_v2_only)
+		return -EOPNOTSUPP;
 
 	/*
 	 * Reads return the lock state (0 or 1), so a saved mixer state holds
@@ -3831,6 +4274,13 @@ static int macaudio_slk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 		return -EBUSY;
 	}
 
+	/* Deselected since the daemon took the lock */
+	if (!ma->spk_legacy_selected) {
+		mutex_unlock(&ma->volume_lock_mutex);
+		macaudio_slk_refused(ma);
+		return -EPERM;
+	}
+
 	/* Serves as a notification that the lock was lost at some point */
 	if (ma->speaker_volume_was_locked) {
 		ma->speaker_volume_was_locked = false;
@@ -3839,7 +4289,7 @@ static int macaudio_slk_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_v
 	}
 
 	/* Between suspend-prepare and the freeze: the lease starts again after the resume */
-	if (ma->pm_quiesced) {
+	if (READ_ONCE(ma->pm_quiesced)) {
 		mutex_unlock(&ma->volume_lock_mutex);
 		return 0;
 	}
@@ -3877,6 +4327,12 @@ static int macaudio_slk_lock(struct snd_kcontrol *kcontrol, struct snd_ctl_file 
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 
 	mutex_lock(&ma->volume_lock_mutex);
+
+	if (!ma->spk_legacy_selected) {
+		mutex_unlock(&ma->volume_lock_mutex);
+		macaudio_slk_refused(ma);
+		return -EPERM;
+	}
 
 	/*
 	 * A lease belongs to the owner that pinged for it. Whatever the
@@ -3919,13 +4375,54 @@ static void macaudio_slk_unlock(struct snd_kcontrol *kcontrol)
 	mutex_unlock(&ma->volume_lock_mutex);
 }
 
-/* The speaker controls go last: a card without speakers drops them. */
-#define MACAUDIO_NUM_SPEAKER_CONTROLS 4
+/*
+ * The speaker controls go last: a card without speakers drops all five, and a
+ * v2-only card drops the final two legacy controls. The controls before them
+ * are the ones every card has; the platform probe checks at build time that
+ * the counts match the array.
+ */
+#define MACAUDIO_NUM_COMMON_CONTROLS 3
+#define MACAUDIO_NUM_SPEAKER_CONTROLS 5
+#define MACAUDIO_NUM_LEGACY_SPEAKER_CONTROLS 2
+
+/*
+ * "Speaker Protection Sleeps": how many system sleeps have begun since the
+ * card bound, read-only, wrapping at INT_MAX.
+ *
+ * A lease that a sleep ends and one whose owner stalled both fail the
+ * owner's next write with -ETIMEDOUT, and the suspend counters userspace
+ * can read move only after the thaw and the PM_POST_SUSPEND chain, with no
+ * bound on how long after. This count moves at PM_SUSPEND_PREPARE, before
+ * the freezer, so by the time the owner runs again it has moved for every
+ * sleep that began, an aborted one too. An owner that reads it before a
+ * renewal and again at a lapse knows the lapse was a stall when it has not
+ * changed. Only equality is meaningful.
+ */
+static int macaudio_spk_sleeps_info(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = INT_MAX;
+	return 0;
+}
+
+static int macaudio_spk_sleeps_get(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *uvalue)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
+
+	uvalue->value.integer.value[0] = READ_ONCE(ma->pm_sleeps) & INT_MAX;
+	return 0;
+}
 
 static const struct snd_kcontrol_new macaudio_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Speaker"),
 	SOC_DAPM_PIN_SWITCH("Headphone"),
 	SOC_DAPM_PIN_SWITCH("Headset Mic"),
+	/* Speaker-only from here (MACAUDIO_NUM_SPEAKER_CONTROLS) */
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.access = SNDRV_CTL_ELEM_ACCESS_READ |
@@ -3935,6 +4432,23 @@ static const struct snd_kcontrol_new macaudio_controls[] = {
 	},
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = MACAUDIO_SPK_OWNERSHIP_ACCESS,
+		.name = "Speaker Protection",
+		.info = macaudio_spk_info,
+		.put = macaudio_spk_put, .get = macaudio_spk_get,
+		.lock = macaudio_spk_lock, .unlock = macaudio_spk_unlock,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READ |
+			SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.name = "Speaker Protection Sleeps",
+		.info = macaudio_spk_sleeps_info,
+		.get = macaudio_spk_sleeps_get,
+	},
+	/* Legacy volume-lock only from here (MACAUDIO_NUM_LEGACY_SPEAKER_CONTROLS) */
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.access = SNDRV_CTL_ELEM_ACCESS_READ |
 			SNDRV_CTL_ELEM_ACCESS_WRITE |
 			SNDRV_CTL_ELEM_ACCESS_VOLATILE,
@@ -3942,14 +4456,6 @@ static const struct snd_kcontrol_new macaudio_controls[] = {
 		.info = macaudio_slk_info,
 		.put = macaudio_slk_put, .get = macaudio_slk_get,
 		.lock = macaudio_slk_lock, .unlock = macaudio_slk_unlock,
-	},
-	{
-		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-		.access = MACAUDIO_SPK_OWNERSHIP_ACCESS,
-		.name = "Speaker Protection",
-		.info = macaudio_spk_info,
-		.put = macaudio_spk_put, .get = macaudio_spk_get,
-		.lock = macaudio_spk_lock, .unlock = macaudio_spk_unlock,
 	},
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
@@ -4034,21 +4540,49 @@ struct macaudio_platform_cfg macaudio_j700_cfg = {
  * both serializers run on the firmware's clocks. The speaker frame is 250
  * BCLKs of 12 MHz (the amp is told so by its ti,bclk-ratio), with the data
  * sampled on the rising edge, as macOS programs the amp.
+ *
+ * The ADT's audio-speaker stream has speaker-protection = 0 and no RX sense
+ * slots, so the audio node omits "sense" from dma-names and ma->has_sense
+ * stays false (no sense PCM). The speaker is governed under a "Speaker
+ * Protection" lease by a feed-forward protection daemon (speakerguardd v2,
+ * AID48 atsp), running at 0 dB under grant and returning to the muted floor
+ * when unowned or if the lease lapses. The amp level comes from the boot
+ * loader's apple,speaker-config.
  */
 struct macaudio_platform_cfg macaudio_j873_cfg = {
-	/*
-	 * No qualified speaker protection exists for J873 yet (no verified
-	 * sense path, thermal model or power budget), and there is no safe
-	 * level: macaudio_speakers_allowed() keeps the speaker off. The jack
-	 * is unaffected.
-	 */
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W,
+	.stereo = false,
+	.safe_vol = -20,
+	.fe_dai_names = { "j873-pcm-0", "j873-pcm-1", "j873-pcm-2" },
+	/* jack: a one-BCLK sync pulse, data launched on the rising edge */
+	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
+	.spk_dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
+		       SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
+	.spk_secondary_only = true,
+};
+
+/*
+ * J775c and J775d (T6050, Mac Studio M5 Max and M5 Ultra): as on J714s, the
+ * AOP firmware owns the audio fabric and the CPU component is the AOP audio
+ * driver. The jack is a CS42L84 on "cout", the speaker one SN012776 on
+ * "spkr" in a frame of 250 BCLKs of 12 MHz.
+ *
+ * The speaker stays off. The ADT's audio-speaker stream lists one TX slot and
+ * no RX (sense) slot, so the speaker can only be run under a protection lease
+ * held by speakerguardd with a no-sense model, as on the J773g; that model
+ * does not exist for these machines yet. Until it does there is no safe
+ * level: macaudio_speakers_allowed() keeps the speaker off, as on the J873.
+ * The jack is unaffected.
+ */
+struct macaudio_platform_cfg macaudio_j775_cfg = {
 	.enable_speakers = false,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
 	.stereo = false,
 	.safe_vol = 0,
 	.fe_dai_names = { "j873-pcm-0", "j873-pcm-1", "j873-pcm-2" },
-	/* jack: a one-BCLK sync pulse, data launched on the rising edge */
 	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
 	.spk_dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
 		       SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
@@ -4081,6 +4615,30 @@ struct macaudio_platform_cfg macaudio_j813_cfg = {
 };
 
 /*
+ * J704 (T8142, MacBook Pro 14" M5): J813's audio fabric (the AOP firmware,
+ * the T8152-style AOP audio driver, the CS42L84 jack on "cout") with the
+ * J714s's speaker system: six SN012776, two woofers and a tweeter per side,
+ * in ADT speaker-config order (left woofer 1, right woofer 1, left woofer 2,
+ * right woofer 2, left tweeter, right tweeter: left in even slots, right in
+ * odd), and twelve V/I sense words on the same stream. Locked to the safe
+ * level until a protection owner holds the volume, as on J815. Each amp's
+ * level is its apple,speaker-config from the boot loader (15 on all six in
+ * the J704 ADT).
+ */
+struct macaudio_platform_cfg macaudio_j704_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_2W1T,
+	.stereo = true,
+	.safe_vol = -20,
+	.fe_dai_names = { "j873-pcm-0", "j873-pcm-1", "j873-pcm-2" },
+	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
+	.spk_dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
+		       SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
+	.spk_secondary_only = true,
+};
+
+/*
  * J714s (T6050, MacBook Pro 14" M5 Pro): as on J813, the AOP firmware owns
  * the audio fabric and the CPU component is the T8152-style AOP audio
  * driver. The jack is a CS42L84 on "cout"; the speakers are six SN012776
@@ -4101,6 +4659,29 @@ struct macaudio_platform_cfg macaudio_j714_cfg = {
 	.spk_secondary_only = true,
 	/* Granted, the tweeters restore their DT corner, as on the J616s */
 	.tweeter_hpf_granted = true,
+};
+
+/*
+ * J716 (T6050, MacBook Pro 16" M5 Pro/Max): AOP-fed CS42L84 jack and six
+ * SN012776 speaker amps (two woofers and a tweeter per side) with twelve V/I
+ * sense slots in the 250-BCLK 12 MHz frame. All per-amp operating levels and
+ * DC-blocker settings come from the boot loader's DT properties, and speakers
+ * run behind the v2 "Speaker Protection" lease only (spk_v2_only): without a
+ * live lease owner, volumes stay locked at the hardware mute floor and speaker
+ * PCM starts are refused, with no legacy unlock fallback or guessed safe_vol.
+ */
+struct macaudio_platform_cfg macaudio_j716_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_2W1T,
+	.stereo = true,
+	.fe_dai_names = { "j873-pcm-0", "j873-pcm-1", "j873-pcm-2" },
+	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
+	.spk_dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
+		       SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
+	.spk_secondary_only = true,
+	.tweeter_hpf_granted = true,
+	.spk_v2_only = true,
 };
 
 /*
@@ -4208,12 +4789,13 @@ struct macaudio_platform_cfg macaudio_j614_cfg = {
 };
 
 /*
- * J604 (T8132, MacBook Pro 14" M4): the J614s's amps, frame and chassis,
- * but its speakers have not been brought up. Keep them off entirely: the
- * speaker link is not bound, so no stream ever reaches the amps.
+ * J604 (T8132, MacBook Pro 14" M4): the J614s's six amps, two woofers and a
+ * tweeter per side, on all six playback and twelve sense slots of the same
+ * frame. The speakers stay at their safe level until speakersafetyd takes
+ * them with the J604 profile.
  */
 struct macaudio_platform_cfg macaudio_j604_cfg = {
-	.enable_speakers = false,
+	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
 	.stereo = true,
@@ -4391,7 +4973,7 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j575c-macaudio-jack", .data = &macaudio_j616_jack_cfg },
 	/* j613    AID20   sn012776    15      2x 1W+1T Compat: apple,j413-macaudio */
 	/* j615    AID21   sn012776    15      2x 2W+1T Compat: apple,j415-macaudio */
-	/* j604    -       sn012776    15      2x 2W+1T (AOP-fed; speakers off until bring-up) */
+	/* j604    -       sn012776    15      2x 2W+1T (AOP-fed) */
 	{ .compatible = "apple,j604-macaudio", .data = &macaudio_j604_cfg },
 	/* j604    -       cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j604-macaudio-jack", .data = &macaudio_j616_jack_cfg },
@@ -4411,6 +4993,12 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j700-macaudio", .data = &macaudio_j700_cfg },
 	/* j714    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense) */
 	{ .compatible = "apple,j714-macaudio", .data = &macaudio_j714_cfg },
+	/* j716    AID41   sn012776    -       2x 2W+1T (AOP-fed, V/I sense, v2 lease only) */
+	{ .compatible = "apple,j716-macaudio", .data = &macaudio_j716_cfg },
+	/* k116    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense; the 16" PROLED chassis, J714's amps and frame) */
+	{ .compatible = "apple,k116-macaudio", .data = &macaudio_j714_cfg },
+	/* k114    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense; the 14" PROLED chassis, J714's amps and frame) */
+	{ .compatible = "apple,k114-macaudio", .data = &macaudio_j714_cfg },
 	/* j713    -       sn012776    15      2x 1W+1T (AOP-fed, one serializer) */
 	{ .compatible = "apple,j713-macaudio", .data = &macaudio_j713_cfg },
 	/* The J713 jack runs on the AOP like the J616s one. */
@@ -4422,8 +5010,14 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j773-macaudio", .data = &macaudio_j575c_j773_cfg },
 	/* j773    -       cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j773-macaudio-jack", .data = &macaudio_j616_jack_cfg },
-	/* j873    AID48   sn012776    15      1x 1W    (AOP-fed, no protection) */
+	/* j873    AID48   sn012776    15      1x 1W    (AOP-fed, no V/I sense) */
 	{ .compatible = "apple,j873-macaudio", .data = &macaudio_j873_cfg },
+	/* j775c   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */
+	{ .compatible = "apple,j775c-macaudio", .data = &macaudio_j775_cfg },
+	/* j775d   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */
+	{ .compatible = "apple,j775d-macaudio", .data = &macaudio_j775_cfg },
+	/* j704    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense) */
+	{ .compatible = "apple,j704-macaudio", .data = &macaudio_j704_cfg },
 	/* j813    AID?    sn012776    15      2x 1W+1T (AOP-fed, V/I sense) */
 	{ .compatible = "apple,j813-macaudio", .data = &macaudio_j813_cfg },
 	/* j815    AID43   sn012776    15      2x 2W+1T (AOP-fed, V/I sense) */
@@ -4501,10 +5095,17 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	if (!data->has_sense)
 		card->num_dapm_routes--;
 
-	/* Admitted speakers always have a safe level (macaudio_speakers_allowed()) */
+	/* Admitted speakers always have a safe floor (macaudio_speakers_allowed()) */
+	/* A speaker control added or removed without its count fails here */
+	BUILD_BUG_ON(ARRAY_SIZE(macaudio_controls) !=
+		     MACAUDIO_NUM_COMMON_CONTROLS + MACAUDIO_NUM_SPEAKER_CONTROLS);
+	BUILD_BUG_ON(MACAUDIO_NUM_LEGACY_SPEAKER_CONTROLS >
+		     MACAUDIO_NUM_SPEAKER_CONTROLS);
 	if (!data->has_speakers) {
 		card->num_controls -= MACAUDIO_NUM_SPEAKER_CONTROLS;
 	} else {
+		if (data->cfg->spk_v2_only)
+			card->num_controls -= MACAUDIO_NUM_LEGACY_SPEAKER_CONTROLS;
 		data->has_safety = true;
 		macaudio_quiet_refusals(card);
 	}
@@ -4527,7 +5128,8 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	atomic_set(&data->sw_gain_lock_epoch, 0);
 	atomic_set(&data->sw_gain_prepared_epoch, -1);
 	atomic_set(&data->sw_gain_limit_failed, 0);
-	data->spk_iface = MACAUDIO_SPK_IFACE_UNLOCK;
+	data->spk_iface = data->cfg->spk_v2_only ?
+			  MACAUDIO_SPK_IFACE_LEASE : MACAUDIO_SPK_IFACE_UNLOCK;
 
 	ret = macaudio_spk_init(data);
 	if (ret)
@@ -4572,6 +5174,7 @@ MODULE_LICENSE("GPL");
 #include "macaudio-protection-test.h"
 #include "macaudio-hpf-test.h"
 #include "macaudio-pm-volumes-test.h"
+#include "macaudio-vlimit-test.h"
 #include "macaudio-iface-test.h"
 #if IS_ENABLED(CONFIG_OF_OVERLAY)
 #include "macaudio-amp-level-test.h"

@@ -783,6 +783,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	} else {
 		ave_start_put32(cmd, l->fps.numerator, p->fps_int);
 	}
+	/* A second copy of the integer rate: macOS 27.2.1 writes 60 at 60 fps (M5). */
+	ave_start_put32(cmd, l->fps_int_copy, p->fps_int);
 
 	/* Rate control */
 	/*
@@ -843,6 +845,9 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->codec_flags, hevc ? 0x2000002 : 2);
 	ave_start_put32(cmd, l->bit_depth, depth);
 	ave_start_put8(cmd, l->ref_compression, 1);
+	/* A reordered 6070 picture has two active references and needs both MEs. */
+	ave_start_put16(cmd, l->multi_me,
+			p->bframes && fw->kind == AVE_LAYOUT_6070 ? 1 : 0);
 
 	if (!hevc) {
 		u32 profile_idc = p->high ? 100 : (p->profile == 2 ? 66 : 77);
@@ -861,6 +866,16 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		ave_start_put32(cmd, l->h264_transform_mode, p->high ? 2 : 0);
 		if (l->h264_skip_mode)
 			ave_put16(cmd, l->h264_skip_mode, AVE_AVC_RECON_SKIP_MODE);
+		/*
+		 * With these left zero, most of each P picture is coded as
+		 * 8x8 partitions. They weight the full-pel search and the
+		 * inter and intra decisions.
+		 */
+		if (p->h264_inter) {
+			ave_start_put32(cmd, l->h264_me_fullpel_lambda, 64);
+			ave_start_put32(cmd, l->h264_md_inter_lambda, 256);
+			ave_start_put32(cmd, l->h264_md_intra_lambda, 64);
+		}
 		ave_start_put32(cmd, l->h264_input_bit_depth, depth);
 		ave_start_put32(cmd, l->h264_parameter_set_count, 1);
 		ave_start_put32(cmd, l->h264_slice_map_count, 1);
@@ -885,7 +900,6 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 				ave_put16(cmd, l->h264_scaling_8x8 + 2 * i,
 					  AVE_AVC_FLAT_SCALING_WEIGHT);
 		ave_start_put32(cmd, l->h264_sve_count, 1);
-		ave_start_put16(cmd, l->h264_multi_me, p->bframes ? 1 : 0);
 		ave_start_put32(cmd, l->h264_profile,
 				fw->kind == AVE_LAYOUT_6070 ? profile_idc : p->profile);
 		ave_start_put32(cmd, l->h264_level,
@@ -1246,18 +1260,37 @@ int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 	if (l->bitrate)
 		ave_put32(cmd, l->bitrate,
 			  p->rc_mode == 3 && fw->kind == AVE_LAYOUT_6070 ? 0 : bitrate);
-	if (l->limits)
-		ave_put32(cmd, l->limits, p->limit_bytes ? 1 : 0);
-	if (l->limit_bytes && p->limit_bytes) {
-		ave_put64(cmd, l->limit_bytes, ave_f64(p->limit_bytes, 1));
-		ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
+	{
+		u32 limit_bytes = p->limit_bytes;
+
+		if (fw->counted && p->rc_mode == AVE_RC_VBR && limit_bytes &&
+		    bitrate != p->bitrate)
+			limit_bytes = (p->bitrate_peak ?
+				       max(p->bitrate_peak, bitrate) :
+				       2ULL * bitrate) / 8;
+		if (l->limits)
+			ave_put32(cmd, l->limits, limit_bytes ? 1 : 0);
+		if (l->limit_bytes && limit_bytes) {
+			ave_put64(cmd, l->limit_bytes,
+				  ave_f64((u64)limit_bytes *
+					  (fw->counted ? 8 : 1), 1));
+			ave_put64(cmd, l->limit_secs, ave_f64(1, 1));
+		}
 	}
 	if (l->frame_type)
 		ave_put32(cmd, l->frame_type, pic.type);
 	else
 		ave_put32(cmd, l->const5, 5);
 	ave_put64(cmd, l->fps, ave_f64(p->fps_num, p->fps_den));
-	ave_put64(cmd, l->timescale, AVE_PROC_TIMESCALE);
+	/*
+	 * With a nonzero timescale every H.264 P picture is coded with
+	 * nal_ref_idc 0. Zero keeps them references; the PTS below still
+	 * counts in AVE_PROC_TIMESCALE.
+	 */
+	if (p->h264_inter && p->codec == AVE_CODEC_H264)
+		ave_put64(cmd, l->timescale, 0);
+	else
+		ave_put64(cmd, l->timescale, AVE_PROC_TIMESCALE);
 	if (l->crop)
 		ave_put32(cmd, l->crop,
 			  p->cw != p->width || p->ch != p->height);
