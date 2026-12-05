@@ -151,6 +151,13 @@ void apple_sleep_coproc_unregister(struct device *dev);
 bool apple_sleep_request_deep_once(void);
 
 /*
+ * Until @dev's driver unbinds: a deep sleep would be refused for @dev, as @vetoes says when
+ * asked before each one starts (always when NULL). Such a sleep goes to s2idle instead.
+ * @vetoes runs under a lock that the unbind also takes: it must not take device_lock(@dev).
+ */
+int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device *dev));
+
+/*
  * For a registered coprocessor: the last of its stop that may still refuse the sleep, run
  * with interrupts off before any coprocessor's @last_stop. A negative return refuses, and the
  * coprocessor must still be able to carry on.
@@ -359,10 +366,13 @@ int apple_sleep_engine_reset(struct device *dev);
 
 /*
  * Watchdog handoff over a firmware-driven suspend. Between .begin and .end the
- * sleep driver owns WD2 as its suspend/resume safety net; at .end it clears WD2
- * and invokes @restore so a watchdog driver sharing that WD2 block can re-arm
- * its active timer. Registration matches @wdt against any available sleep node's
- * "wdt" region; watchdogs without a matching sleep node return 0 without registering.
+ * sleep driver owns its suspend/resume safety net, WD2, or WD1 on a SoC whose
+ * sleep uses WD1; while apple_sleep_wdt_active() the watchdog driver leaves that
+ * timer alone. At .end the sleep driver puts WD1 back as it was at .begin, or
+ * clears WD2 and invokes @restore so the watchdog driver can re-arm its active
+ * timer. Registration matches @wdt against any available sleep node's "wdt"
+ * region whose safety net is the timer the watchdog drives: WD2 if its node has
+ * a "reconfig" region, WD1 otherwise. Others return 0 without registering.
  */
 int apple_sleep_wdt_register(struct device *dev, const struct resource *wdt,
 			     void (*restore)(void *data), void *data);
@@ -404,6 +414,12 @@ static inline int apple_sleep_coproc_register_first(struct device *dev,
 static inline bool apple_sleep_request_deep_once(void)
 {
 	return false;
+}
+
+static inline int devm_apple_sleep_deep_veto(struct device *dev,
+					     bool (*vetoes)(struct device *dev))
+{
+	return 0;
 }
 
 static inline void apple_sleep_coproc_unregister(struct device *dev)

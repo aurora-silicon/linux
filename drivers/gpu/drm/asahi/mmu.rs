@@ -139,7 +139,9 @@ pub(crate) use t8152::G18ExecutionContext;
 pub(crate) type T8140VmJobGuard = VmJobGuard;
 #[cfg(CONFIG_DRM_ASAHI_M5)]
 pub(crate) use m5_context::M5ExecutionContext;
-pub(crate) use residency::{Gate as ResidencyGate, VmShrinker};
+pub(crate) use residency::{
+    evict_idle, idle_vm_reclaim_feature, init as residency_init, Gate as ResidencyGate, VmShrinker,
+};
 
 /// PPL magic number for the handoff region
 const PPL_MAGIC: u64 = 0x4b1d000000000002;
@@ -1254,7 +1256,7 @@ impl VmInner {
         let _mutation = self.mapping_mutation();
         // Allocate detached RAM tables before excluding the firmware. The shadow L2 is not
         // the reserved shared-L2; only final leaf stores below already linked L3s are live.
-        self.page_table.prepare_map(node.start()..end)?;
+        self.page_table.prepare_driver_map(node.start()..end)?;
         let uat_inner = self.uat_inner.clone();
         let handoff = uat_inner.lock_m4_upper(self.is_kernel)?;
         // Refuse a range holding another mapping's leaves before writing anything: the

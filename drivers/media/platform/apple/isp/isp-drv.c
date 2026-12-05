@@ -982,6 +982,8 @@ static int apple_isp_probe(struct platform_device *pdev)
 	/* the sensor connection layout, for firmware that takes it at boot */
 	of_property_read_u32(dev->of_node, "apple,cam-connections-scheme",
 			     &isp->cam_connections_scheme);
+	isp->center_stage = of_property_read_bool(dev->of_node,
+						  "apple,center-stage");
 
 	err = apple_isp_init_presets(isp);
 	if (err) {

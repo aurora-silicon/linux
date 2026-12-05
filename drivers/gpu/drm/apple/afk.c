@@ -1746,7 +1746,14 @@ out:
 static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 			       enum epic_type etype, enum epic_category ecat, u8 stype,
 			       const void *payload, size_t payload_len, u64 token,
-			       bool *published);
+			       u64 *published);
+
+/* The TX write pointer has moved from @old to @new, which is another place in the ring. */
+static void afk_tx_published_locked(struct apple_dcp_afkep *ep, u32 old, u32 new)
+{
+	lockdep_assert_held(&ep->lock);
+	ep->tx_published += new > old ? new - old : ep->txbfr.bufsz - old + new;
+}
 
 /* Caller has closed host publication and settled ordinary commands first. */
 int afk_v27_sleep_check(struct apple_dcp_afkep *ep)
@@ -1873,6 +1880,7 @@ int afk_v27_sleep_control(struct apple_dcp_afkep *ep, bool open)
 	ep->sleep_waiting = true;
 	dma_wmb();
 	WRITE_ONCE(*ep->txbfr.wptr, cpu_to_le32(next));
+	afk_tx_published_locked(ep, old, next);
 	dma_wmb();
 	/* Return the transport's send error; a published entry still poisons it. */
 	ret = apple_rtkit_send_message(ep->dcp->rtk, ep->endpoint,
@@ -3263,9 +3271,9 @@ int afk_receive_message(struct apple_dcp_afkep *ep, u64 message)
 static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 			       enum epic_type etype, enum epic_category ecat, u8 stype,
 			       const void *payload, size_t payload_len, u64 token,
-			       bool *published)
+			       u64 *published)
 {
-	u32 rptr, wptr;
+	u32 rptr, wptr, old;
 	struct afk_qe *hdr, *hdr2;
 	struct epic_hdr *ehdr;
 	struct epic_sub_hdr *eshdr;
@@ -3278,7 +3286,7 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	bool panel_resume;
 
 	if (published)
-		*published = false;
+		*published = 0;
 
 	/* External H17P services use AFKV2; the internal profile has no EPIC sender. */
 	if (ep->dcp->fw_compat == DCP_FIRMWARE_H17P && !ep->wire_v2) {
@@ -3359,6 +3367,7 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	dma_rmb();
 	rptr = le32_to_cpu(*ep->txbfr.rptr);
 	wptr = le32_to_cpu(*ep->txbfr.wptr);
+	old = wptr;
 	if (rptr >= ep->txbfr.bufsz || wptr >= ep->txbfr.bufsz ||
 	    !IS_ALIGNED(rptr, ep->txbfr.stride) ||
 	    !IS_ALIGNED(wptr, ep->txbfr.stride)) {
@@ -3528,8 +3537,9 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	if (!ret) {
 		dma_wmb();
 		*ep->txbfr.wptr = cpu_to_le32(wptr);
+		afk_tx_published_locked(ep, old, wptr);
 		if (published)
-			*published = true;
+			*published = ep->tx_published;
 		if (!afk_send_may_sleep(ep))
 			ret = afk_send_raw_locked(ep, FIELD_PREP(RBEP_TYPE, RBEP_SEND) |
 						      FIELD_PREP(SEND_WPTR, wptr));
@@ -3557,7 +3567,7 @@ out:
 static int afk_send_epic_published(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 				   enum epic_type etype, enum epic_category ecat, u8 stype,
 				   const void *payload, size_t payload_len,
-				   bool *published)
+				   u64 *published)
 {
 	return afk_send_epic_token(ep, channel, tag, etype, ecat, stype,
 				   payload, payload_len, 0, published);
@@ -3604,6 +3614,85 @@ static u16 afk_command_tag(struct apple_epic_service *service, u8 slot)
 	tag = afkv2_command_id(ep->command_tags[service->channel]++, slot);
 	spin_unlock_irqrestore(&ep->lock, flags);
 	return tag;
+}
+
+/**
+ * afk_service_call_ring_unread - ring again for a call the firmware has not read
+ * @service: the service the call is for
+ * @group: the call's group
+ * @command: the call's command
+ * @data: the call's input
+ * @data_len: the length of @data
+ *
+ * When the command queued last on @service is this call, with the same input,
+ * it has gone unanswered and the firmware has not read its entry in the TX ring,
+ * only ring the doorbell again and return true: the call itself waits. A copy would
+ * queue behind it to the same effect, and keep a command slot of its own until
+ * answered, so a caller that repeats a call to firmware that has stopped reading
+ * takes every slot, and the service then refuses all of its calls with -ENOSPC.
+ *
+ * A call the sender would refuse gets its error from there. Compact EPIC keeps
+ * its timed-out commands apart, and is not covered.
+ */
+bool afk_service_call_ring_unread(struct apple_epic_service *service, u16 group,
+				  u32 command, const void *data, size_t data_len)
+{
+	const struct epic_service_call *call;
+	const struct epic_cmd_info *cmd;
+	struct apple_dcp_afkep *ep;
+	u32 rptr, wptr = 0, unread;
+	unsigned long flags;
+	bool waits;
+	u64 end;
+
+	if (!service || !service->ep || READ_ONCE(service->ep->compact))
+		return false;
+	ep = service->ep;
+
+	spin_lock_irqsave(&service->lock, flags);
+	cmd = &service->cmds[service->last_slot];
+	call = cmd->txbuf;
+	/* A set slot bit keeps the buffers: the reply clears it before freeing them. */
+	waits = service->enabled && !service->torndown &&
+		test_bit(service->last_slot, service->cmd_map) &&
+		!cmd->done && !cmd->completion &&
+		cmd->type == EPIC_SUBTYPE_STD_SERVICE &&
+		cmd->txlen >= sizeof(*call) + data_len &&
+		le32_to_cpu(call->magic) == EPIC_SERVICE_CALL_MAGIC &&
+		le16_to_cpu(call->group) == group &&
+		le32_to_cpu(call->command) == command &&
+		!memcmp(call + 1, data, data_len);
+	/* Its sender writes this without the lock until it gives its slot up. */
+	end = waits ? cmd->tx_end : 0;
+	spin_unlock_irqrestore(&service->lock, flags);
+	if (!waits)
+		return false;
+
+	mutex_lock(&ep->tx_lock);
+	spin_lock_irqsave(&ep->lock, flags);
+	waits = !READ_ONCE(ep->dcp->quiescing) && !afk_tx_admit_locked(ep) &&
+		READ_ONCE(ep->dcp->sleep_v27_closed) == DCP_V27_TX_LIVE &&
+		ep->txbfr.ready;
+	if (waits) {
+		dma_rmb();
+		rptr = le32_to_cpu(READ_ONCE(*ep->txbfr.rptr));
+		wptr = le32_to_cpu(READ_ONCE(*ep->txbfr.wptr));
+		unread = wptr >= rptr ? wptr - rptr : ep->txbfr.bufsz - rptr + wptr;
+		/* Fewer bytes follow its entry than the firmware has not read: it's unread. */
+		waits = ep->tx_published - end < unread;
+	}
+	if (waits)
+		ep->tx_active++;
+	spin_unlock_irqrestore(&ep->lock, flags);
+	if (waits) {
+		afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_SEND) |
+			     FIELD_PREP(SEND_WPTR, wptr));
+		spin_lock_irqsave(&ep->lock, flags);
+		ep->tx_active--;
+		spin_unlock_irqrestore(&ep->lock, flags);
+	}
+	mutex_unlock(&ep->tx_lock);
+	return waits;
 }
 
 static int afk_send_command_common(struct apple_epic_service *service, u8 type,
@@ -3656,7 +3745,7 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	void *rxbuf, *txbuf;
 	dma_addr_t rxbuf_dma, txbuf_dma;
 	unsigned long flags;
-	bool published = false;
+	u64 published = 0;
 	int ret, idx;
 	u16 tag;
 	struct apple_dcp_afkep *ep;
@@ -3805,7 +3894,9 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	service->cmds[idx].txlen = payload_len;
 	service->cmds[idx].free_on_ack = false;
 	service->cmds[idx].done = false;
+	service->cmds[idx].tx_end = 0;
 	service->cmds[idx].completion = &completion;
+	service->last_slot = idx;
 	init_completion(&completion);
 	spin_unlock_irqrestore(&service->lock, flags);
 
@@ -3828,6 +3919,8 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 	}
 	kfree(inline_command);
 	inline_command = NULL;
+	/* Read only once this call has given its slot up, under the lock. */
+	service->cmds[idx].tx_end = published;
 	if (ret) {
 		if (!published)
 			goto err_free_cmd;
@@ -3869,7 +3962,7 @@ static int afk_send_command_common(struct apple_epic_service *service, u8 type,
 				 "AFK[ep:%02x]: %s (chan:%u) command type 0x%x tag 0x%04x timed out after %u ms\n",
 				 ep->endpoint, service->ops->name, service->channel,
 				 type, tag, timeout_ms);
-			if (ep->dcp->external && ep->txbfr.ready && ep->rxbfr.ready) {
+			if (ep->txbfr.ready && ep->rxbfr.ready) {
 				/* Diagnostic snapshot of shared RAM, not coprocessor MMIO.
 				 * Unequal TX pointers mean firmware has not drained the queue.
 				 */
