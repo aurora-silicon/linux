@@ -67,11 +67,11 @@ MUTATIONS = {
         '\t\t       bitmap_empty(service->cmd_map, MAX_PENDING_CMDS);\n'
         '\t\tspin_unlock_irqrestore(&service->lock, flags);\n'
         '\t\tif (free) {\n'
-        '\t\t\tservice->power_gen = gen;\n'
+        '\t\t\tWRITE_ONCE(service->power_gen, gen);\n'
         '\t\t\treturn service;\n'
         '\t\t}\n'
         '\t\tbreak;',
-        '\t\tservice->power_gen = gen;\n'
+        '\t\tWRITE_ONCE(service->power_gen, gen);\n'
         '\t\treturn service;',
     ),
     'discard-clears-pinned-ops': (
@@ -260,11 +260,19 @@ struct apple_dcp_afkep {
 	struct apple_dcp *dcp;
 	u32 endpoint;
 	bool compact;
+	spinlock_t lock;
+	unsigned int tx_active;
 	const struct apple_epic_service_ops *ops;
 	struct apple_epic_service services[AFK_MAX_CHANNEL];
 	u32 num_channels;
 	unsigned int service_wq;
 };
+
+static int afk_tx_admit_locked(struct apple_dcp_afkep *ep)
+{
+	(void)ep;
+	return 0;
+}
 
 static bool dcp_has_panel(struct apple_dcp *dcp)
 {

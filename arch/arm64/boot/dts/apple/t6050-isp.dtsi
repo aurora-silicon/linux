@@ -37,6 +37,7 @@
 			<&ps_ispsens0>, <&ps_isp_dprx>, <&ps_isp_secure>,
 			<&ps_isp_be>, <&ps_isp_clr>;
 	apple,dart-vm-size = /bits/ 64 <0xde000000>;
+	apple,center-stage;
 	status = "disabled";
 	sensor-presets {
 		preset0 {

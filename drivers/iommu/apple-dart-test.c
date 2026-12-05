@@ -115,9 +115,10 @@ static void apple_dart_test_consumer_window(struct kunit *test)
 	dev->of_node = &node;
 
 	/*
-	 * J613's common scanout alias survives both DART defaults, but only
-	 * inside each stream's own window: the external DART excludes its top
-	 * 64 KiB, so the shared aperture must too.
+	 * On a 36-bit DART the 1 TiB scanout alias lies above the translated
+	 * bits. It survives both DART defaults, but only inside each stream's
+	 * own window: the second DART excludes its top 64 KiB, so the shared
+	 * aperture must too.
 	 */
 	for (i = 0; i < 2; i++) {
 		dart->dma_min = i ? 0 : 0x10000000000;
@@ -153,6 +154,64 @@ static void apple_dart_test_consumer_window(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, dma_min, (dma_addr_t)0);
 	KUNIT_EXPECT_EQ(test, dma_max, (dma_addr_t)0xffffeffff);
+}
+
+/*
+ * The T8122 display DARTs translate 42 bits, so the 1 TiB scanout window is no
+ * alias there: it is disjoint from a low window on the DART, and a DART that
+ * serves both must have none, with each consumer naming its own.
+ */
+static void apple_dart_test_t8122_consumer_window(struct kunit *test)
+{
+	static const struct {
+		u64 dart_min, dart_max, base, size;
+		int ret;
+		u64 min, max;
+	} windows[] = {
+		/* Scanout: the panel's DART, the external one with a low window. */
+		{ 0x10000000000, 0x10fffffffff, 0x10000000000, 0x1000000000,
+		  0, 0x10000000000, 0x10fffffffff },
+		{ 0, 0xffffeffff, 0x10000000000, 0x1000000000, -EINVAL },
+		/* The external DART without one: scanout, then PIODMA. */
+		{ 0, DMA_BIT_MASK(42), 0x10000000000, 0x1000000000,
+		  0, 0x10000000000, 0x10fffffffff },
+		{ 0, DMA_BIT_MASK(42), 0, 0xfffff0000, 0, 0, 0xffffeffff },
+	};
+	__be64 value[2];
+	struct property property = {
+		.name = "apple,dma-range",
+		.length = sizeof(value),
+		.value = value,
+	};
+	struct device_node node = { .properties = &property };
+	struct of_phandle_args args = { .args_count = 1 };
+	struct apple_dart *dart;
+	struct device *dev;
+	dma_addr_t dma_min, dma_max;
+	int i;
+
+	dev = kunit_device_register(test, "apple-dart-t8122-window-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->ias = 42;
+	dart->pgsize = SZ_16K;
+	dev->of_node = &node;
+
+	for (i = 0; i < ARRAY_SIZE(windows); i++) {
+		value[0] = cpu_to_be64(windows[i].base);
+		value[1] = cpu_to_be64(windows[i].size);
+		dart->dma_min = windows[i].dart_min;
+		dart->dma_max = windows[i].dart_max;
+		KUNIT_EXPECT_EQ_MSG(test, apple_dart_parse_dma_window(dev, dart, &args, &dma_min,
+								      &dma_max),
+				    windows[i].ret, "window %d", i);
+		if (windows[i].ret)
+			continue;
+		KUNIT_EXPECT_EQ_MSG(test, dma_min, (dma_addr_t)windows[i].min, "window %d", i);
+		KUNIT_EXPECT_EQ_MSG(test, dma_max, (dma_addr_t)windows[i].max, "window %d", i);
+	}
+	dev->of_node = NULL;
 }
 
 static void apple_dart_test_disjoint_consumer_window(struct kunit *test)
@@ -1705,20 +1764,23 @@ static u64 *apple_dart_test_reserved_table(struct kunit *test)
  */
 static void apple_dart_test_t8132_fw_mirror_selection(struct kunit *test)
 {
-	struct apple_dart dart = { .locked = true };
+	/* struct apple_dart is larger than a kernel stack: allocate it. */
+	struct apple_dart *dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
 
-	KUNIT_EXPECT_TRUE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->locked = true;
+	KUNIT_EXPECT_TRUE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
 	/* A locked T8132 DART no display processor names: the PMP's. */
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, false));
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, false));
 
-	dart.locked = false;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
-	dart.locked = true;
-	dart.fw_handoff = true;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
-	dart.fw_handoff = false;
-	dart.preserve_display = true;
-	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(&dart, NULL, true));
+	dart->locked = false;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
+	dart->locked = true;
+	dart->fw_handoff = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
+	dart->fw_handoff = false;
+	dart->preserve_display = true;
+	KUNIT_EXPECT_FALSE(test, apple_dart_selects_fw_mirror(dart, NULL, true));
 }
 
 /*
@@ -1834,6 +1896,118 @@ static void apple_dart_test_fw_mirror_prot(struct kunit *test)
 	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
 	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_CACHE);
 	pm_runtime_disable(dart->dev);
+}
+
+struct apple_dart_test_t8020_inv {
+	bool dark;
+	u32 tcr0;
+	u32 ttbr0;
+};
+
+struct apple_dart_test_t8020_ctx {
+	struct apple_dart_test_t8020_inv inv[8];
+	unsigned int count;
+};
+
+static int apple_dart_test_t8020_record_inv(struct apple_dart_stream_map *stream_map)
+{
+	struct apple_dart *dart = stream_map->dart;
+	struct kunit *test = kunit_get_current_test();
+	struct apple_dart_test_t8020_ctx *ctx = test ? test->priv : NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_LT(test, ctx->count, (unsigned int)ARRAY_SIZE(ctx->inv));
+	ctx->inv[ctx->count++] = (struct apple_dart_test_t8020_inv){
+		.dark = READ_ONCE(dart->display_dark),
+		.tcr0 = readl(dart->regs + DART_TCR(dart, 0)),
+		.ttbr0 = readl(dart->regs + DART_TTBR(dart, 0, 0)),
+	};
+	return 0;
+}
+
+/*
+ * T8020 display DARTs marked dark before stream stop (dcp_ext_idle_off_work())
+ * must still save TTBR/TCR/enable state, and on wake must restore TTBR/TCR
+ * before display_dark exits so the post-restore TLB invalidation runs.
+ */
+static void apple_dart_test_t8020_display_streams_dark_order(struct kunit *test)
+{
+	const u32 streams = BIT(0) | BIT(4);
+	const u32 saved_tcr = DART_T8020_TCR_TRANSLATE_ENABLE;
+	const u32 saved_ttbr = DART_T8020_TTBR_VALID | 0x4200;
+	struct apple_dart_test_t8020_ctx *ctx;
+	struct apple_dart_hw hw = apple_dart_hw_t8103;
+	struct apple_dart *dart;
+	void *regs;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-t8020-dark-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+
+	hw.invalidate_tlb = apple_dart_test_t8020_record_inv;
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &hw;
+	dart->num_streams = 8;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	dev_set_drvdata(dart->dev, dart);
+	test->priv = ctx;
+
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 0));
+	writel(saved_ttbr, dart->regs + DART_TTBR(dart, 0, 0));
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 4));
+	writel(saved_ttbr | 0x10, dart->regs + DART_TTBR(dart, 4, 0));
+	writel(streams, dart->regs + dart->hw->enable_streams);
+
+	/* Mark dark before stopping streams (as dcp_ext_idle_off_work() does). */
+	KUNIT_ASSERT_EQ(test, apple_dart_power_dark(dart->dev, true), 0);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(dart->display_dark));
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	KUNIT_EXPECT_TRUE(test, dart->display_saved);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_EQ(test, dart->display_enable, streams);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams), 0U);
+	KUNIT_EXPECT_EQ(test, ctx->count, 1U);
+
+	/* Power loss clears registers; wake must restore TTBR/TCR before dark exit. */
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	ctx->count = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_dark));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_tlb_stale));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_FALSE(test, dart->display_saved);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), saved_tcr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)), saved_ttbr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams) & streams, streams);
+	/* First invalidation is hw_reset() (pre-restore); second is dark exit (post-restore). */
+	KUNIT_ASSERT_EQ(test, ctx->count, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->inv[0].tcr0, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->inv[0].ttbr0, 0U);
+	KUNIT_EXPECT_TRUE(test, ctx->inv[1].dark);
+	KUNIT_EXPECT_EQ(test, ctx->inv[1].tcr0, saved_tcr);
+	KUNIT_EXPECT_EQ(test, ctx->inv[1].ttbr0, saved_ttbr);
+
+	/*
+	 * Clearing display_dark prematurely before display_streams(..., true, false)
+	 * would skip the post-restore invalidation and leave display_tlb_stale set.
+	 */
+	KUNIT_ASSERT_EQ(test, apple_dart_power_dark(dart->dev, true), 0);
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	ctx->count = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_power_dark(dart->dev, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_dark));
+	KUNIT_EXPECT_EQ(test, ctx->count, 0U);
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), 0);
+	KUNIT_EXPECT_EQ(test, ctx->count, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->display_tlb_stale));
 }
 
 /* A locked four-level stream with one firmware page, as a T6050 boot loader hands it over. */
@@ -2226,6 +2400,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_topology),
 	KUNIT_CASE(apple_dart_test_iommu_specifiers),
 	KUNIT_CASE(apple_dart_test_consumer_window),
+	KUNIT_CASE(apple_dart_test_t8122_consumer_window),
 	KUNIT_CASE(apple_dart_test_disjoint_consumer_window),
 	KUNIT_CASE(apple_dart_test_invalid_consumer_window),
 	KUNIT_CASE(apple_dart_test_independent_remap_roots),
@@ -2257,6 +2432,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_resume_reset_retry),
 	KUNIT_CASE(apple_dart_test_resume_retained_bypass_t8103),
 	KUNIT_CASE(apple_dart_test_resume_retained_bypass_t8110),
+	KUNIT_CASE(apple_dart_test_t8020_display_streams_dark_order),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),
