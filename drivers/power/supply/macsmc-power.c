@@ -13,6 +13,8 @@
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/limits.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/mutex.h>
@@ -69,6 +71,8 @@
 #define CHLS_MAX_HOLD_LIMIT		99
 /* CH0J: 1 cuts external power inflow, the system runs from the battery */
 #define CH0J_INFLOW_OFF			1
+/* CHIE: bit 3 (0x08) cuts external power inflow on modern Apple Silicon SMC */
+#define CHIE_INFLOW_OFF			BIT(3)
 #define CHWA_FIXED_END_THRESHOLD	80
 #define CHWA_PROP_WRITE_THRESHOLD	95
 
@@ -102,10 +106,15 @@ struct macsmc_power {
 	bool has_ch0c; /* Inhibit charge (Older firmware) */
 	bool has_chte; /* Inhibit charge (Modern firmware) */
 	bool has_ch0j; /* Inflow off: force discharge where CH0I is absent */
+	bool has_chie; /* External inflow enable/disable key (0x08 cuts inflow) */
 	/*
 	 * Where neither CHTE nor CH0C exists, inhibit-charge holds the charge
 	 * at the current level with CHLS_HOLD; the user's own CHLS limit is
-	 * kept here meanwhile and restored when the hold ends.
+	 * kept here meanwhile and restored when the hold ends. It is kept in
+	 * RAM only: the SMC has no spare key for it. If the driver binds while
+	 * a hold from an earlier boot or binding is still set, the earlier
+	 * limit is unknown, so the end threshold reads 100 and ending the hold
+	 * leaves no limit. Userspace that sets both should set the limit again.
 	 */
 	u8 chls_user_limit;
 	/* Battery critical key (BCF0) is 1 byte (Modern firmware) */
@@ -116,7 +125,7 @@ struct macsmc_power {
 	 * firmware, but J700 firmware has a native B0RM and a 4-byte BCF0.
 	 */
 	bool b0rm_native;
-	/* Charging with a negative battery current is discharging (J700) */
+	/* B0AC is a signed 16-bit current: a negative one while charging is net discharge */
 	bool status_from_current;
 
 	u8 num_cells;
@@ -228,9 +237,12 @@ static void macsmc_do_dbg(struct macsmc_power *power)
 }
 
 /*
- * The status to report where the SMC flags say the battery is charging. On
- * J700 a charge-capable adapter can be online while the system draws more
- * than it supplies, and the battery then drains.
+ * The status to report where the SMC flags say the battery is charging. A
+ * charge-capable adapter can be online while the system draws more than it
+ * supplies (a low-power USB-C source, or a heavy load on a small adapter),
+ * and the battery then drains: B0AC, the battery current, is negative.
+ * CHCE and CHCC describe the adapter, not the battery, so the battery
+ * current decides.
  */
 static int macsmc_battery_charging_status(struct macsmc_power *power)
 {
@@ -368,9 +380,10 @@ static unsigned int macsmc_battery_charge_behaviours(struct macsmc_power *power)
 {
 	unsigned int behaviours = 0;
 
-	if (power->has_ch0i || power->has_ch0c || power->has_chte || power->has_chls)
+	if (power->has_ch0i || power->has_ch0c || power->has_chte ||
+	    power->has_chls || power->has_chie)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
-	if (power->has_ch0i || power->has_ch0j)
+	if (power->has_ch0i || power->has_ch0j || power->has_chie)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
 	if (power->has_chte || power->has_ch0c || power->has_chls)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
@@ -388,6 +401,14 @@ static int macsmc_battery_get_charge_behaviour(struct macsmc_power *power)
 	u16 vu16;
 
 	guard(mutex)(&power->charge_lock);
+
+	if (power->has_chie) {
+		ret = apple_smc_read_u8(power->smc, SMC_KEY(CHIE), &val8);
+		if (ret)
+			return ret;
+		if (val8 & CHIE_INFLOW_OFF)
+			return POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
+	}
 
 	if (power->has_ch0i) {
 		ret = apple_smc_read_u8(power->smc, SMC_KEY(CH0I), &val8);
@@ -440,6 +461,40 @@ static int macsmc_battery_get_charge_behaviour(struct macsmc_power *power)
 }
 
 /*
+ * Let external power in again: clear every key that can cut it. Try them all,
+ * so that a fault on one does not leave another set, and report the first error.
+ */
+static int macsmc_battery_inflow_on(struct macsmc_power *power)
+{
+	int ret, err = 0;
+
+	lockdep_assert_held(&power->charge_lock);
+
+	if (power->has_chie) {
+		ret = apple_smc_write_u8(power->smc, SMC_KEY(CHIE), 0);
+		if (ret < 0)
+			err = ret;
+	}
+	if (power->has_ch0i) {
+		ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 0);
+		if (ret < 0 && !err)
+			err = ret;
+	} else if (power->has_ch0j) {
+		ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0J), 0);
+		if (ret < 0 && !err)
+			err = ret;
+	}
+	return err;
+}
+
+static bool macsmc_chie_key_usable(const struct apple_smc_key_info *info)
+{
+	return info->size == sizeof(u8) &&
+	       (info->flags & (APPLE_SMC_READABLE | APPLE_SMC_WRITABLE)) ==
+	       (APPLE_SMC_READABLE | APPLE_SMC_WRITABLE);
+}
+
+/*
  * Stop charging where the SMC has no plain inhibit key: hold the charge at
  * its current level (CHLS limit = the reported charge, CHLS_HOLD set, no
  * drain). The user's own limit is kept and restored when the hold ends.
@@ -458,11 +513,9 @@ static int macsmc_battery_hold_charge(struct macsmc_power *power)
 	ret = apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &level);
 	if (ret)
 		return ret;
-	if (power->has_ch0j) {
-		ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0J), 0);
-		if (ret < 0)
-			return ret;
-	}
+	ret = macsmc_battery_inflow_on(power);
+	if (ret < 0)
+		return ret;
 	if (!(chls & CHLS_HOLD))
 		power->chls_user_limit = chls & CHLS_LIMIT_MASK;
 	level = clamp_t(u8, level, CHLS_MIN_END_THRESHOLD, CHLS_MAX_HOLD_LIMIT);
@@ -504,15 +557,9 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 		 * reply carries the SMC's response size, which may echo the
 		 * request length: only a negative value is a failure.
 		 */
-		if (power->has_ch0i) {
-			ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 0);
-			if (ret < 0)
-				return ret;
-		} else if (power->has_ch0j) {
-			ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0J), 0);
-			if (ret < 0)
-				return ret;
-		}
+		ret = macsmc_battery_inflow_on(power);
+		if (ret < 0)
+			return ret;
 
 		if (power->has_chte) {
 			ret = apple_smc_write_u32(power->smc, SMC_KEY(CHTE), 0);
@@ -535,6 +582,11 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 		return 0;
 
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		if (power->has_chte || power->has_ch0c) {
+			ret = macsmc_battery_inflow_on(power);
+			if (ret < 0)
+				return ret;
+		}
 		if (power->has_chte)
 			return apple_smc_write_u32(power->smc, SMC_KEY(CHTE), 1);
 		else if (power->has_ch0c)
@@ -545,6 +597,19 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 			return -EOPNOTSUPP;
 
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
+		if (power->has_chie) {
+			if (power->has_ch0i) {
+				ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 0);
+				if (ret < 0)
+					return ret;
+			} else if (power->has_ch0j) {
+				ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0J), 0);
+				if (ret < 0)
+					return ret;
+			}
+			return apple_smc_write_u8(power->smc, SMC_KEY(CHIE),
+						  CHIE_INFLOW_OFF);
+		}
 		if (power->has_ch0i)
 			return apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 1);
 		if (power->has_ch0j)
@@ -560,7 +625,7 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 static int macsmc_battery_get_date(const char *s, int *out)
 {
 	if (!isdigit(s[0]) || !isdigit(s[1]))
-		return -EOPNOTSUPP;
+		return -ENODATA;
 
 	*out = (s[0] - '0') * 10 + s[1] - '0';
 	return 0;
@@ -615,6 +680,33 @@ static u16 macsmc_b0rm_to_mah(struct macsmc_power *power, u16 b0rm)
 	return power->b0rm_native ? b0rm : swab16(b0rm);
 }
 
+/*
+ * BAAC is an accumulated battery current counter in mA*s (millicoulombs),
+ * while POWER_SUPPLY_PROP_CHARGE_COUNTER is in uAh (1 mA*s = 5/18 uAh).
+ */
+static int macsmc_baac_to_uah(s64 baac)
+{
+	s32 rem;
+	s64 q = div_s64_rem(baac, 18, &rem);
+	s64 uah = q * 5 + (rem * 5) / 18;
+
+	return clamp_t(s64, uah, INT_MIN, INT_MAX);
+}
+
+static int macsmc_battery_read_charge_counter(struct macsmc_power *power,
+					      int *uah)
+{
+	s64 vs64;
+	int ret;
+
+	ret = apple_smc_read_s64(power->smc, SMC_KEY(BAAC), &vs64);
+	if (ret < 0)
+		return ret;
+
+	*uah = macsmc_baac_to_uah(vs64);
+	return 0;
+}
+
 static int macsmc_battery_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -625,7 +717,6 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 	u16 vu16;
 	s16 vs16;
 	s32 vs32;
-	s64 vs64;
 	bool flag;
 
 	switch (psp) {
@@ -736,8 +827,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		val->intval = vu16 - 2732; /* Kelvin x10 to Celsius x10 */
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		ret = apple_smc_read_s64(power->smc, SMC_KEY(BAAC), &vs64);
-		val->intval = vs64;
+		ret = macsmc_battery_read_charge_counter(power, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0CT), &vu16);
@@ -760,7 +850,8 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_MANUFACTURE_YEAR:
 		ret = macsmc_battery_get_date(&power->mfg_date[0], &val->intval);
 		/* The SMC reports the manufacture year as an offset from 1992. */
-		val->intval += 1992;
+		if (!ret)
+			val->intval += 1992;
 		break;
 	case POWER_SUPPLY_PROP_MANUFACTURE_MONTH:
 		ret = macsmc_battery_get_date(&power->mfg_date[2], &val->intval);
@@ -895,6 +986,16 @@ static const struct power_supply_desc macsmc_battery_desc_template = {
 	.property_is_writeable	= macsmc_battery_property_is_writeable,
 };
 
+/*
+ * PDTR is the power the system takes from the adapter (DC in) now, in watts.
+ * With ACPW (what the adapter may deliver) it tells how much of the adapter is
+ * in use; the battery's own power_now tells how much of that goes to charging.
+ */
+static int macsmc_ac_read_power_now(struct macsmc_power *power, int *uw)
+{
+	return apple_smc_read_f32_scaled(power->smc, SMC_KEY(PDTR), uw, 1000000);
+}
+
 static int macsmc_ac_get_property(struct power_supply *psy,
 				  enum power_supply_property psp,
 				  union power_supply_propval *val)
@@ -920,6 +1021,9 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_POWER_LIMIT:
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(ACPW), &vu32);
 		val->intval = vu32 * 1000;
+		break;
+	case POWER_SUPPLY_PROP_POWER_NOW:
+		ret = macsmc_ac_read_power_now(power, &val->intval);
 		break;
 	default:
 		return -EINVAL;
@@ -1102,10 +1206,10 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		return ret;
 	dev_set_drvdata(dev, power);
 
-	INIT_WORK(&power->critical_work, macsmc_power_critical_work);
 	ret = devm_work_autocancel(dev, &power->critical_work, macsmc_power_critical_work);
 	if (ret)
 		return ret;
+	INIT_DELAYED_WORK(&power->dbg_log_work, macsmc_dbg_work);
 
 	/*
 	 * Check for battery presence.
@@ -1154,6 +1258,14 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		 * J700 it does not follow that layout (it decodes to 2082) and
 		 * macOS reports no manufacture date for the battery: leave the
 		 * date out there rather than report a wrong one.
+		 *
+		 * This is the battery's data format, not a driver policy. On
+		 * the J700 BMDT still reads as six ASCII digits, the same form
+		 * as on other Macs, so the value does not tell the layouts
+		 * apart, and no difference in the key's reported type or size
+		 * has been recorded: the J700 stays matched by machine. If the
+		 * SMC key inventory (hwmon debugfs "keys") shows BMDT with a
+		 * different type or size there, key it on that instead.
 		 */
 		if (!of_machine_is_compatible("apple,j700")) {
 			props[nprops++] = POWER_SUPPLY_PROP_MANUFACTURE_YEAR;
@@ -1192,6 +1304,10 @@ static int macsmc_power_probe(struct platform_device *pdev)
 			power->has_ch0i = true;
 		else if (apple_smc_key_exists(smc, SMC_KEY(CH0J)))
 			power->has_ch0j = true;
+		if (!power->has_ch0i &&
+		    apple_smc_get_key_info(smc, SMC_KEY(CHIE), &info) >= 0 &&
+		    macsmc_chie_key_usable(&info))
+			power->has_chie = true;
 
 		ret = apple_smc_get_key_info(power->smc, SMC_KEY(BCF0), &info);
 		if (ret) {
@@ -1209,9 +1325,21 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 		power->b0rm_native = power->fw_ge_27 ||
 				     of_machine_is_compatible("apple,j700");
-		power->status_from_current = of_machine_is_compatible("apple,j700");
+		/*
+		 * CURRENT_NOW reports B0AC as a signed 16-bit mA value, negative
+		 * while the battery discharges. Let its sign decide the
+		 * charging status wherever the SMC reports B0AC with that type.
+		 */
+		power->status_from_current =
+			!apple_smc_get_key_info(power->smc, SMC_KEY(B0AC), &info) &&
+			info.type_code == __SMC_KEY('s', 'i', '1', '6') &&
+			info.size == sizeof(s16);
 
-		/* Preserve firmware charge policy until userspace changes it. */
+		/*
+		 * Preserve firmware charge policy until userspace changes it:
+		 * the inhibitors (CHTE, CH0C, CH0I) and CH0K/CH0B persist in the
+		 * SMC, and binding the driver is not a request to reset them.
+		 */
 		/* Detect charge limit method (CHWA vs CHLS) */
 		if (apple_smc_read_flag(power->smc, SMC_KEY(CHWA), &flag) == 0)
 			power->has_chwa = true;
@@ -1221,6 +1349,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		if (power->has_chls && (vu16 & CHLS_FORCE_DISCHARGE) &&
 		    !macsmc_chls_has_limit(vu16))
 			dev_warn(dev, "CHLS force-discharge without a limit; select charge_behaviour=auto to clear\n");
+		if (power->has_chls && macsmc_chls_holds(power, vu16))
+			dev_info(dev, "CHLS holds the charge from an earlier boot; the charge limit before it is not known\n");
 
 		/*
 		 * CHLS carries auto-discharge, so a CHLS-only Mac can select auto
@@ -1283,6 +1413,9 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		if (apple_smc_key_exists(power->smc, SMC_KEY(ACPW)))
 			props[nprops++] = POWER_SUPPLY_PROP_INPUT_POWER_LIMIT;
 
+		if (apple_smc_key_exists(power->smc, SMC_KEY(PDTR)))
+			props[nprops++] = POWER_SUPPLY_PROP_POWER_NOW;
+
 		/* macOS 15.4+ firmware dropped legacy AC keys (AC-n, AC-i) */
 		if (apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &vu16) >= 0) {
 			props[nprops++] = POWER_SUPPLY_PROP_VOLTAGE_NOW;
@@ -1308,11 +1441,9 @@ static int macsmc_power_probe(struct platform_device *pdev)
 	if (!power->batt && !power->ac)
 		return -ENODEV;
 
+	/* Both work items were set up above, before anything can queue them. */
 	power->nb.notifier_call = macsmc_power_event;
 	blocking_notifier_chain_register(&smc->event_handlers, &power->nb);
-
-	INIT_WORK(&power->critical_work, macsmc_power_critical_work);
-	INIT_DELAYED_WORK(&power->dbg_log_work, macsmc_dbg_work);
 
 	g_power = power;
 
@@ -1326,12 +1457,16 @@ static void macsmc_power_remove(struct platform_device *pdev)
 {
 	struct macsmc_power *power = dev_get_drvdata(&pdev->dev);
 
-	cancel_work(&power->critical_work);
-	cancel_delayed_work(&power->dbg_log_work);
-
+	/*
+	 * Stop new work first: the notifier queues the critical work and the
+	 * log_power parameter queues the log through g_power. The debug work
+	 * re-arms itself, so disable it and wait, as devm frees power next.
+	 */
+	blocking_notifier_chain_unregister(&power->smc->event_handlers, &power->nb);
 	g_power = NULL;
 
-	blocking_notifier_chain_unregister(&power->smc->event_handlers, &power->nb);
+	disable_delayed_work_sync(&power->dbg_log_work);
+	cancel_work_sync(&power->critical_work);
 }
 
 /*
