@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// KUnit tests for the clock switching in cs42l84_mute_stream(), and for
-// writing the registers back after a firmware sleep.
+// KUnit tests for the clock switching in cs42l84_mute_stream(), for
+// writing the registers back after a firmware sleep, and for holding back
+// headset remote buttons until the plug has stayed in.
 //
 // This file is included at the end of cs42l84.c when
 // CONFIG_SND_SOC_CS42L84_TEST is enabled, so the tests can reach the
@@ -836,4 +837,127 @@ static struct kunit_suite cs42l84_sleep_test_suite = {
 	.test_cases = cs42l84_sleep_test_cases,
 };
 
-kunit_test_suites(&cs42l84_test_suite, &cs42l84_sleep_test_suite);
+/*
+ * Headset remote buttons: cs42l84_remote_poll() hands each poll's button
+ * edges and the plug sense to cs42l84_remote_update(), which holds them back
+ * for CS42L84_REMOTE_HOLD_MS and drops them if the plug leaves meanwhile (a
+ * plug on its way out shorts the mic ring, which reads as play/pause).
+ */
+
+static unsigned long cs42l84_test_hold(void)
+{
+	return msecs_to_jiffies(CS42L84_REMOTE_HOLD_MS);
+}
+
+/* A press is reported once, after the hold, while the plug stays in */
+static void cs42l84_test_remote_press_after_hold(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, SND_JACK_BTN_0, true, t0), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, 0, true,
+						    t0 + cs42l84_test_hold() - 1), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, 0, true,
+						    t0 + cs42l84_test_hold()),
+			SND_JACK_BTN_0);
+	/* Reported once */
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, 0, true,
+						    t0 + 2 * cs42l84_test_hold()), 0);
+}
+
+/* The unplug path: the short reads as play/pause, then the sense falls */
+static void cs42l84_test_remote_dropped_on_unplug(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, SND_JACK_BTN_0, true, t0), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, 0, false, t0 + 1), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, 0, true,
+						    t0 + cs42l84_test_hold()), 0);
+}
+
+/* The unplug IRQ stops the remote before the sense was seen falling */
+static void cs42l84_test_remote_dropped_on_stop(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long t0 = jiffies;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, SND_JACK_BTN_0, true, t0), 0);
+	cs42l84_remote_stop(cs42l84);
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, 0, true,
+						    t0 + cs42l84_test_hold()), 0);
+}
+
+/* Edges during a hold are reported with the first one, at its deadline */
+static void cs42l84_test_remote_edges_join_hold(struct kunit *test)
+{
+	struct cs42l84_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned long poll = msecs_to_jiffies(CS42L84_REMOTE_POLL_MS);
+	unsigned long t0 = jiffies;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, SND_JACK_BTN_1, true, t0), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, SND_JACK_BTN_2, true, t0 + poll), 0);
+	KUNIT_EXPECT_EQ(test, cs42l84_remote_update(cs42l84, 0, true,
+						    t0 + cs42l84_test_hold()),
+			SND_JACK_BTN_1 | SND_JACK_BTN_2);
+}
+
+struct cs42l84_test_sense_param {
+	const char *desc;
+	bool ring_detect;
+	unsigned int status;
+	bool plugged;
+};
+
+static const struct cs42l84_test_sense_param cs42l84_test_senses[] = {
+	{ "tip plugged", false, CS42L84_TS_PLUG | CS42L84_TS_UNPLUG, true },
+	{ "tip debouncing", false, CS42L84_TS_PLUG, false },
+	{ "tip empty", false, 0, false },
+	{ "tip empty, ring plugged", false, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG, false },
+	{ "ring plugged", true, CS42L84_RS_PLUG | CS42L84_RS_UNPLUG, true },
+	{ "ring debouncing", true, CS42L84_RS_PLUG, false },
+	{ "ring empty, tip plugged", true, CS42L84_TS_PLUG | CS42L84_TS_UNPLUG, false },
+};
+
+static void cs42l84_test_sense_desc(const struct cs42l84_test_sense_param *param, char *desc)
+{
+	strscpy(desc, param->desc, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(cs42l84_test_senses, cs42l84_test_senses, cs42l84_test_sense_desc);
+
+/* The sense in use (tip, or ring with cirrus,ring-sense-detect) decides */
+static void cs42l84_test_remote_sense(struct kunit *test)
+{
+	const struct cs42l84_test_sense_param *param = test->param_value;
+	struct cs42l84_test_priv *priv = test->priv;
+
+	priv->cs42l84.ring_detect = param->ring_detect;
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = param->status;
+
+	KUNIT_EXPECT_EQ(test, cs42l84_sense_plugged(&priv->cs42l84), param->plugged);
+}
+
+static struct kunit_case cs42l84_remote_test_cases[] = {
+	KUNIT_CASE(cs42l84_test_remote_press_after_hold),
+	KUNIT_CASE(cs42l84_test_remote_dropped_on_unplug),
+	KUNIT_CASE(cs42l84_test_remote_dropped_on_stop),
+	KUNIT_CASE(cs42l84_test_remote_edges_join_hold),
+	KUNIT_CASE_PARAM(cs42l84_test_remote_sense, cs42l84_test_senses_gen_params),
+	{ } /* terminator */
+};
+
+static struct kunit_suite cs42l84_remote_test_suite = {
+	.name = "snd-soc-cs42l84-remote-test",
+	.init = cs42l84_test_case_init,
+	.test_cases = cs42l84_remote_test_cases,
+};
+
+kunit_test_suites(&cs42l84_test_suite, &cs42l84_sleep_test_suite,
+		  &cs42l84_remote_test_suite);

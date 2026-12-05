@@ -60,6 +60,9 @@ struct cs42l84_private {
 	bool ring_detect;
 	unsigned int remote_btn1_prev;
 	unsigned int remote_short_prev;
+	/* SND_JACK_BTN_* edges seen but not reported yet, and since when */
+	int remote_pending;
+	unsigned long remote_pending_since;
 	struct delayed_work remote_poll_work;
 	bool hp_adc_up_pending;
 	bool sleep_reset;
@@ -851,16 +854,93 @@ static const struct cs42l84_irq_params irq_params_table[] = {
  * attached. CS42L84 has no known interrupt source for these (the only
  * entry in irq_params_table is TSRS plug/unplug), so this polls the two
  * empirically-discovered status bits at CS42L84_REMOTE_POLL_MS cadence and
- * reports a press/release pair on each rising edge, matching how the
+ * reports a press/release pair for each rising edge, matching how the
  * CS42L83 reports its volume pulses. The work is freezable so it does not
  * touch the codec across system suspend.
+ *
+ * A plug on its way out shorts the microphone ring, which reads as the
+ * play/pause (short) button, about 100 ms before the plug sense has
+ * debounced the removal and the IRQ reports the jack gone. Reporting the
+ * edge at once would toggle playback on every unplug (and start paused
+ * music). So an edge is held back for CS42L84_REMOTE_HOLD_MS and reported
+ * only if the plug sense still reads plugged then; a removal in between
+ * stops the remote (cs42l84_remote_stop()) and drops it.
  */
+static bool cs42l84_sense_plugged(struct cs42l84_private *cs42l84)
+{
+	unsigned int reg;
+	u8 state;
+
+	if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+		return false;
+
+	if (cs42l84->ring_detect)
+		state = (reg & (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
+			CS42L84_RS_PLUG_SHIFT;
+	else
+		state = (reg & (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
+			CS42L84_TS_PLUG_SHIFT;
+
+	return state == CS42L84_PLUG;
+}
+
+/*
+ * Called with irq_lock held. Adds this poll's button @edges to the held-back
+ * ones and returns the buttons to report now: none while the hold runs, none
+ * if the plug sense no longer reads @plugged (and the held edges are
+ * dropped), all held ones once they have been held CS42L84_REMOTE_HOLD_MS.
+ */
+static int cs42l84_remote_update(struct cs42l84_private *cs42l84, int edges,
+				 bool plugged, unsigned long now)
+{
+	int report;
+
+	if (edges && !cs42l84->remote_pending)
+		cs42l84->remote_pending_since = now;
+	cs42l84->remote_pending |= edges;
+
+	if (!cs42l84->remote_pending)
+		return 0;
+
+	if (!plugged) {
+		/* The plug is leaving: the edges were the plug, not a press. */
+		dev_dbg(cs42l84->dev, "Dropped remote buttons %#x on unplug\n",
+			cs42l84->remote_pending);
+		cs42l84->remote_pending = 0;
+		return 0;
+	}
+
+	if (time_before(now, cs42l84->remote_pending_since +
+			msecs_to_jiffies(CS42L84_REMOTE_HOLD_MS)))
+		return 0;
+
+	report = cs42l84->remote_pending;
+	cs42l84->remote_pending = 0;
+	return report;
+}
+
+static void cs42l84_remote_report(struct cs42l84_private *cs42l84, int buttons)
+{
+	static const int order[] = {
+		SND_JACK_BTN_0, SND_JACK_BTN_1, SND_JACK_BTN_2,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(order); i++) {
+		if (!(buttons & order[i]))
+			continue;
+		snd_soc_jack_report(cs42l84->jack, order[i], order[i]);
+		snd_soc_jack_report(cs42l84->jack, 0, order[i]);
+	}
+}
+
 static void cs42l84_remote_poll(struct work_struct *work)
 {
 	struct cs42l84_private *cs42l84 = container_of(to_delayed_work(work),
 							struct cs42l84_private,
 							remote_poll_work);
 	unsigned int btn1 = 0, short_status = 0, short_bit;
+	int edges = 0;
 	int ret;
 
 	mutex_lock(&cs42l84->irq_lock);
@@ -879,22 +959,22 @@ static void cs42l84_remote_poll(struct work_struct *work)
 	short_bit = short_status & CS42L84_HS_DET_STATUS2_SHORT_TRUE;
 
 	if ((btn1 & CS42L84_REMOTE_VOLUME_DOWN) &&
-	    !(cs42l84->remote_btn1_prev & CS42L84_REMOTE_VOLUME_DOWN)) {
-		snd_soc_jack_report(cs42l84->jack, SND_JACK_BTN_2, SND_JACK_BTN_2);
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_BTN_2);
-	}
+	    !(cs42l84->remote_btn1_prev & CS42L84_REMOTE_VOLUME_DOWN))
+		edges |= SND_JACK_BTN_2;
 	if ((btn1 & CS42L84_REMOTE_VOLUME_UP) &&
-	    !(cs42l84->remote_btn1_prev & CS42L84_REMOTE_VOLUME_UP)) {
-		snd_soc_jack_report(cs42l84->jack, SND_JACK_BTN_1, SND_JACK_BTN_1);
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_BTN_1);
-	}
-	if (short_bit && !cs42l84->remote_short_prev) {
-		snd_soc_jack_report(cs42l84->jack, SND_JACK_BTN_0, SND_JACK_BTN_0);
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_BTN_0);
-	}
+	    !(cs42l84->remote_btn1_prev & CS42L84_REMOTE_VOLUME_UP))
+		edges |= SND_JACK_BTN_1;
+	if (short_bit && !cs42l84->remote_short_prev)
+		edges |= SND_JACK_BTN_0;
 
 	cs42l84->remote_btn1_prev = btn1;
 	cs42l84->remote_short_prev = short_bit;
+
+	if (edges || cs42l84->remote_pending)
+		cs42l84_remote_report(cs42l84,
+				      cs42l84_remote_update(cs42l84, edges,
+							    cs42l84_sense_plugged(cs42l84),
+							    jiffies));
 
 reschedule:
 	queue_delayed_work(system_freezable_wq, &cs42l84->remote_poll_work,
@@ -913,6 +993,7 @@ static void cs42l84_remote_start(struct cs42l84_private *cs42l84)
 	 */
 	cs42l84->remote_btn1_prev = CS42L84_REMOTE_VOLUME_DOWN | CS42L84_REMOTE_VOLUME_UP;
 	cs42l84->remote_short_prev = CS42L84_HS_DET_STATUS2_SHORT_TRUE;
+	cs42l84->remote_pending = 0;
 	queue_delayed_work(system_freezable_wq, &cs42l84->remote_poll_work,
 			   msecs_to_jiffies(CS42L84_REMOTE_POLL_MS));
 }
@@ -921,6 +1002,8 @@ static void cs42l84_remote_start(struct cs42l84_private *cs42l84)
 static void cs42l84_remote_stop(struct cs42l84_private *cs42l84)
 {
 	cs42l84->remote_active = false;
+	/* Edges still held back belong to the plug that is going away. */
+	cs42l84->remote_pending = 0;
 }
 
 static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
@@ -1188,13 +1271,13 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 			CS42L84_RING_SENSE_CTL_RISETIME | CS42L84_RING_SENSE_CTL_FALLTIME,
 			CS42L84_RING_SENSE_CTL_INV | CS42L84_RING_SENSE_CTL_UNK1 |
 			FIELD_PREP(CS42L84_RING_SENSE_CTL_RISETIME, CS42L84_DEBOUNCE_TIME_125MS) |
-			FIELD_PREP(CS42L84_RING_SENSE_CTL_FALLTIME, CS42L84_DEBOUNCE_TIME_125MS));
+			FIELD_PREP(CS42L84_RING_SENSE_CTL_FALLTIME, CS42L84_SENSE_FALL_DEBOUNCE));
 	regmap_update_bits(cs42l84->regmap, CS42L84_TIP_SENSE_CTL,
 			CS42L84_TIP_SENSE_CTL_INV |
 			CS42L84_TIP_SENSE_CTL_RISETIME | CS42L84_TIP_SENSE_CTL_FALLTIME,
 			CS42L84_TIP_SENSE_CTL_INV |
 			FIELD_PREP(CS42L84_TIP_SENSE_CTL_RISETIME, CS42L84_DEBOUNCE_TIME_500MS) |
-			FIELD_PREP(CS42L84_TIP_SENSE_CTL_FALLTIME, CS42L84_DEBOUNCE_TIME_125MS));
+			FIELD_PREP(CS42L84_TIP_SENSE_CTL_FALLTIME, CS42L84_SENSE_FALL_DEBOUNCE));
 	regmap_update_bits(cs42l84->regmap, CS42L84_MSM_BLOCK_EN3,
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE,
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE);
