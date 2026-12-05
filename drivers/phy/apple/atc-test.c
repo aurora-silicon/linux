@@ -1366,6 +1366,88 @@ static void atcphy_test_t8132_system_suspend(struct kunit *test)
 
 	pm_suspend_target_state = target;
 }
+
+static void atcphy_test_cio_pd_hold_eligibility(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+
+	atcphy->hw = &atcphy_hw_t8142;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+
+	atcphy->dp_only = true;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->dp_only = false;
+
+	atcphy->fixed_usb3 = true;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->fixed_usb3 = false;
+
+	atcphy->hw = &atcphy_hw_t8103;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->hw = &atcphy_hw_t8122;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->hw = &atcphy_hw_t6030;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+
+	atcphy->hw = &atcphy_hw_t8140;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->hw = &atcphy_hw_t8152;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+
+	atcphy->hw = &atcphy_hw_t8132;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->t8132_ss = true;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->cio_tunables = true;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+}
+
+static void atcphy_test_usb4_cio_pd_hold_suspend(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	suspend_state_t target = pm_suspend_target_state;
+
+	atcphy->hw = &atcphy_hw_t8142;
+	dev_set_drvdata(atcphy->dev, atcphy);
+
+	/* Without a hold device, CIO mode cannot arm pd_hold_sleep */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	/* With a hold device, s2idle in USB4/TBT keeps the domain held */
+	atcphy->pd_hold = atcphy->dev;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_hold_sleep);
+	scoped_guard(mutex, &atcphy->lock)
+		atcphy_pd_hold_release(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_released);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	atcphy->mode = APPLE_ATCPHY_MODE_TBT;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_hold_sleep);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+
+	/* Non-CIO modes, deep sleep, and router-managed CIO sleep release it */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	atcphy->cio_sleep.prepared = true;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	pm_suspend_target_state = target;
+}
 #endif
 
 /* The hold follows the busy state, with one reference at most. */
@@ -1745,6 +1827,8 @@ static struct kunit_case atcphy_t8132_pm_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t6030_restore_dp_mode_fail),
 #ifdef CONFIG_SUSPEND
 	KUNIT_CASE(atcphy_test_t8132_system_suspend),
+	KUNIT_CASE(atcphy_test_cio_pd_hold_eligibility),
+	KUNIT_CASE(atcphy_test_usb4_cio_pd_hold_suspend),
 #endif
 	{}
 };

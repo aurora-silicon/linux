@@ -346,7 +346,7 @@ static bool has_broken_gic_v3_seis(const struct arm64_cpu_capabilities *entry, i
 		(read_sysreg_s(SYS_ICH_VTR_EL2) & ICH_VTR_EL2_SEIS));
 }
 
-static void cpu_enable_impdef_pmuv3_traps(const struct arm64_cpu_capabilities *__unused)
+void cpu_enable_impdef_pmuv3_traps(const struct arm64_cpu_capabilities *__unused)
 {
 	sysreg_clear_set_s(SYS_HACR_EL2, 0, BIT(56));
 }

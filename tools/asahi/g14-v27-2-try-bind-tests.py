@@ -102,6 +102,7 @@ def build_harness(mutation=None):
         extract_line(g14_src, 'const RETIRE_WAIT_US:'),
         extract_line(g14_src, 'const RESOURCE_RETRY_MS:'),
         extract_line(g14_src, 'const EVENT_HISTORY:'),
+        extract_line(g14_src, 'const RENDER_DATA_MASTERS:'),
     ])
     vm_failed_fn = extract_item(g14_src, 'fn vm_failed(packet: &Packet) -> bool {')
     # The fabric/DCS busy hooks: their apple-pmgr-misc calls are configured out on the host.
@@ -137,6 +138,7 @@ def build_harness(mutation=None):
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
+        'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
         'service_locked': extract_item(rt_impl, '    fn service_locked(&self, state: &mut State) {'),
@@ -187,13 +189,12 @@ def build_harness(mutation=None):
         assert old in state_impl
         state_impl = state_impl.replace(old, 'packet.finish(Err(ENOSPC));', 1)
     elif mutation == 'prepare-before-bind':
-        old = '        let bind = self.try_bind_vm(&packet.vm)?;\n        let scene = queue.prepare(command, usc)?;'
+        bind = '        let bind = self.try_bind_vm(&packet.vm)?;\n'
+        scene = ('        let scene = queue.prepare(command, usc, predecessor.is_some())?\n'
+                 '            .ok_or(PublishError::RenderDrain)?;\n')
+        old = bind + scene
         assert old in rt_methods['publish_render']
-        rt_methods['publish_render'] = rt_methods['publish_render'].replace(
-            old,
-            '        let scene = queue.prepare(command, usc)?;\n        let bind = self.try_bind_vm(&packet.vm)?;',
-            1,
-        )
+        rt_methods['publish_render'] = rt_methods['publish_render'].replace(old, scene + bind, 1)
     elif mutation == 'keep-waiting-bind-on-withdraw':
         old = '                state.waiting_bind = None;\n'
         assert old in rt_methods['withdraw']
@@ -392,6 +393,10 @@ impl<T> KVec<T> {{
     pub fn len(&self) -> usize {{ self.0.len() }}
     pub fn is_empty(&self) -> bool {{ self.0.is_empty() }}
     pub fn first(&self) -> Option<&T> {{ self.0.first() }}
+    pub fn last(&self) -> Option<&T> {{ self.0.last() }}
+    pub fn push_within_capacity(&mut self, value: T) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        self.insert_within_capacity(self.len(), value)
+    }}
     pub fn first_mut(&mut self) -> Option<&mut T> {{ self.0.first_mut() }}
     pub fn iter(&self) -> core::slice::Iter<'_, T> {{ self.0.iter() }}
     pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {{ self.0.iter_mut() }}
@@ -840,12 +845,12 @@ mod render {{
                 fail_prepare: StdMutex::new(None),
             }})
         }}
-        pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64) -> Result<Prep> {{
+        pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64, _buffer_busy: bool) -> Result<Option<Prep>> {{
             self.prepare_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(err) = *self.fail_prepare.lock().unwrap() {{
                 return Err(err);
             }}
-            Ok(Prep {{ buffer_op: None }})
+            Ok(Some(Prep {{ buffer_op: None }}))
         }}
         pub fn published(&self) {{
             self.published_calls.fetch_add(1, Ordering::SeqCst);
@@ -882,11 +887,15 @@ mod m3 {{
     }}
     pub mod agx_uapi {{
         #[derive(Copy, Clone, Default)]
-        pub struct UapiRenderCommand;
+        pub struct UapiRenderCommand {{ pub flags: u32 }}
     }}
 }}
 
 use gpu::{{CommandPool, ComputeJob, GpuManagerG14V13_5, QueueInfo, RootV27_2, FRAGMENT, POOL_SLOTS, TILER}};
+
+mod uapi {{
+    pub const drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS: u32 = 1 << 20;
+}}
 
 #[derive(Copy, Clone)]
 enum Command {{
@@ -952,6 +961,9 @@ impl Packet {{
     }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
     fn render_timestamp_addresses(&self, _idx: usize) -> [[u64; 2]; 2] {{ [[0, 0], [0, 0]] }}
+    fn render_attachments(&self, index: usize) -> &[(); 2] {{
+        &self.render_attachments[index]
+    }}
     fn mark_published(&self) {{ self.published.store(true, Ordering::SeqCst); }}
     fn release_guard(&self) {{ self.guard_released.store(true, Ordering::SeqCst); }}
     fn retired(&self) {{ self.release_guard(); self.finish(Ok(())); }}
@@ -1106,14 +1118,22 @@ struct Inflight {{
     _bind: mmu::VmBind,
 }}
 
+#[derive(Clone, Copy)]
+enum FragmentFlight {{
+    Pending([u64; 2]),
+    Published(u32),
+}}
+
 struct RenderFlight {{
     packet: Arc<Packet>,
+    publication_error: Option<Error>,
     last: bool,
     bind: mmu::VmBind,
     scene: render::Prep,
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
-    targets: [u32; 2],
+    tiler_target: u32,
+    fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
 }}
@@ -1142,7 +1162,7 @@ struct State {{
     retired_raw: u32,
     capacity: u32,
     inflight: KVec<Inflight>,
-    rendering: Option<RenderFlight>,
+    rendering: KVec<RenderFlight>,
     pending: KVec<(Arc<Packet>, usize)>,
     accepting: bool,
     submitted: u64,
@@ -1219,7 +1239,7 @@ impl Runtime {{
                 retired_raw: 0,
                 capacity: 64,
                 inflight: KVec::new(),
-                rendering: None,
+                rendering: KVec::new(),
                 pending: KVec::new(),
                 accepting: true,
                 submitted: 0,
@@ -1409,7 +1429,7 @@ fn test_render_bind_busy_does_not_prepare_or_mutate() {{
         let s = g.as_ref().unwrap();
         assert_eq!(rq.prepare_calls.load(Ordering::SeqCst), 0, "queue.prepare() must not run on ENOSPC");
         assert_eq!(s.pool.encode_calls, 0, "render must not encode before bind succeeds");
-        assert!(s.rendering.is_none());
+        assert!(s.rendering.is_empty());
         assert_eq!(s.pending.len(), 1);
         assert!(s.waiting_bind.is_some());
         assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 1);
@@ -1424,7 +1444,7 @@ fn test_render_bind_busy_does_not_prepare_or_mutate() {{
         let s = g.as_ref().unwrap();
         assert_eq!(rq.prepare_calls.load(Ordering::SeqCst), 1);
         assert_eq!(rq.published_calls.load(Ordering::SeqCst), 1);
-        assert!(s.rendering.is_some());
+        assert!(!s.rendering.is_empty());
         assert!(s.pending.is_empty());
         assert!(s.waiting_bind.is_none());
         s.root.render_done_flags.clone()
@@ -1723,7 +1743,7 @@ fn test_urgency_reordering_and_fifo_order() {{
         rt.service();
         let g = rt.state.lock();
         let s = g.as_ref().unwrap();
-        let cur = &s.rendering.as_ref().expect("next render should be in flight").packet;
+        let cur = &s.rendering.first().expect("next render should be in flight").packet;
         assert!(Arc::ptr_eq(cur, next_pkt), "step {{step}} published wrong packet");
     }}
     render_done[0].store(true, Ordering::SeqCst);
@@ -1822,7 +1842,7 @@ fn test_cross_entity_dont_pipeline_low_to_medium_and_medium_to_high() {{
         render_done[0].store(true, Ordering::SeqCst);
         render_done[1].store(true, Ordering::SeqCst);
         rt.service();
-        assert!(Arc::ptr_eq(&rt.state.lock().as_ref().unwrap().rendering.as_ref().unwrap().packet, &producer));
+        assert!(Arc::ptr_eq(&rt.state.lock().as_ref().unwrap().rendering.first().unwrap().packet, &producer));
 
         // Retire producer -> producer.finished signals -> drm_sched now submits consumer.
         render_done[0].store(true, Ordering::SeqCst);
@@ -1830,7 +1850,7 @@ fn test_cross_entity_dont_pipeline_low_to_medium_and_medium_to_high() {{
         rt.service();
         assert_eq!(producer.outcome(), Some(Ok(())));
         assert_eq!(rt.submit(consumer.clone()), Ok(()));
-        assert!(Arc::ptr_eq(&rt.state.lock().as_ref().unwrap().rendering.as_ref().unwrap().packet, &consumer));
+        assert!(Arc::ptr_eq(&rt.state.lock().as_ref().unwrap().rendering.first().unwrap().packet, &consumer));
 
         render_done[0].store(true, Ordering::SeqCst);
         render_done[1].store(true, Ordering::SeqCst);

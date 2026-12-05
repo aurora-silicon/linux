@@ -1264,10 +1264,25 @@ static bool iomfb_v27_idle_surface_span(const struct dcp_surface *surf,
 	if (surf->plane_cnt > DCP_SURF_MAX_PLANES ||
 	    surf->plane_cnt2 > DCP_SURF_MAX_PLANES)
 		return false;
-	if (check_mul_overflow((u64)surf->stride, (u64)surf->height, &end) ||
-	    check_add_overflow((u64)surf->offset, end, &end))
-		return false;
-	max_end = max_t(u64, surf->buf_size, end);
+	/*
+	 * A surface spans stride * height bytes when its stride is a pixel
+	 * row, as for linear surfaces and for RGB and NV12 Interchange. A
+	 * compressed p420 surface, dense 10-bit Interchange, gives DCP the
+	 * stride of a row of tiles instead, so stride * height overstates
+	 * it by the tile height. Bound that one by buf_size, the extent of
+	 * its tiles and metadata that the plane check bounded, and by its
+	 * plane and compression extents below.
+	 */
+	max_end = surf->buf_size;
+	if (!surf->has_compr_info ||
+	    (surf->format != DCP_FORMAT_P420 &&
+	     surf->format != DCP_FORMAT_PF20)) {
+		if (check_mul_overflow((u64)surf->stride, (u64)surf->height,
+				       &end) ||
+		    check_add_overflow((u64)surf->offset, end, &end))
+			return false;
+		max_end = max(max_end, end);
+	}
 
 	planes = max(surf->plane_cnt, surf->plane_cnt2);
 	if (surf->has_planes) {
@@ -2366,6 +2381,13 @@ static int dcp_set_crtc_active(struct drm_crtc *crtc,
 static bool dcp_mode_settable(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode);
 
+static int dcp_release_crtc(struct drm_crtc *crtc, struct drm_modeset_acquire_ctx *ctx)
+{
+	struct drm_mode_set set = { .crtc = crtc };
+
+	return drm_atomic_helper_set_config(&set, ctx);
+}
+
 /*
  * @power_cycle: the firmware powered the pipe down with the lost link, so a
  * modeset alone cannot bring it back. Turn the CRTC off and on instead, which
@@ -2400,9 +2422,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		 * with the pipeline that now drives it, and this pipeline's
 		 * own display with this CRTC.
 		 */
-		struct drm_mode_set set = { .crtc = crtc };
-
-		ret = drm_atomic_helper_set_config(&set, &ctx);
+		ret = dcp_release_crtc(crtc, &ctx);
 	} else if (dcp_is_ext26(dcp) && crtc && crtc->state &&
 		   (READ_ONCE(dcp->mode_state.valid) ||
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
@@ -2782,6 +2802,39 @@ static void dcp_notify_hotplug(struct apple_connector *connector)
 	if (!(connector->base.polled & DRM_CONNECTOR_POLL_HPD) ||
 	    !drm_connector_helper_hpd_irq_event(&connector->base))
 		drm_kms_helper_connector_hotplug_event(&connector->base);
+}
+
+void apple_connector_release_crtc(struct work_struct *work)
+{
+	struct apple_connector *connector =
+		container_of(work, struct apple_connector, release_crtc_wq);
+	struct drm_connector *conn = &connector->base;
+	struct drm_device *dev = conn->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc *crtc = NULL;
+	struct platform_device *pdev;
+	struct apple_dcp *dcp;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
+
+	pdev = READ_ONCE(connector->dcp);
+	dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+	crtc = NULL;
+	if (!READ_ONCE(connector->connected) &&
+	    !(dcp && READ_ONCE(dcp->connector) == connector &&
+	      READ_ONCE(dcp->typec_cable_connected)) && conn->state)
+		crtc = conn->state->crtc;
+	if (crtc)
+		ret = dcp_release_crtc(crtc, &ctx);
+
+	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+
+	if (ret)
+		drm_dbg_kms(dev, "[CONNECTOR:%d:%s] could not release its CRTC: %d\n",
+			    conn->base.id, conn->name, ret);
+	else if (crtc)
+		dcp_notify_hotplug(connector);
 }
 
 enum dcp_hotplug_reason {
@@ -4518,6 +4571,25 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	afk_service_put(service);
 }
 
+/*
+ * A T6050 external engine leaves a mode black when its firmware compresses it
+ * with DSC: on the J716s a USB-C display at 2560x1600@240 and @260, which the
+ * firmware lists as DSC required for every color element, while the same
+ * display runs uncompressed up to 180 Hz. The J716s ADT gives these engines no
+ * clock-ids, so the driver has no provider clock to answer the firmware with.
+ * Until that is solved, such an engine never selects a color element the
+ * firmware lists in DSCRequiredColorElementIDs, the list it sends with each
+ * timing of the connected display (dcp_color_request.no_dsc), and offers a
+ * timing only when one of its SDR elements is not on it. Over HDMI at
+ * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
+ * DSC; no link rate, lane count or port type is assumed.
+ */
+static bool dcp_ext_unclocked(struct apple_dcp *dcp)
+{
+	return !dcp->num_firmware_clocks && dcp->hw.external_processor &&
+	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+}
+
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
 				   struct drm_atomic_commit *commit,
 				   struct dcp_color_request *req)
@@ -4539,6 +4611,7 @@ static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		.allow_unsafe_sdr = dcp->hw.iomfb_method_profile !=
 				    DCP_IOMFB_METHODS_H17P_EXTERNAL,
 		.default_rgb = dcp_sdr_default_rgb(dcp),
+		.no_dsc = dcp_ext_unclocked(dcp),
 	};
 }
 
@@ -4675,7 +4748,7 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
 		return dcp_mode->mode.type & DRM_MODE_TYPE_PREFERRED;
 
 	/*
-	 * The T6050 (M5 Max, K114s) and firmware-27 T6031 (M3 Max) internal
+	 * The T6050 (M5 Max, K114s) and firmware-27 T6030 (M3 Pro) internal
 	 * DCPs crash on a mode set away from the timing iBoot left the panel
 	 * at: 120 -> 60 Hz, and 60 -> 120 Hz when macOS left it at 60 Hz.
 	 * Offer only the rate the firmware reported at start
@@ -4726,6 +4799,18 @@ static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 					 READ_ONCE(dcp->pmp_display_acked));
 }
 
+static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp,
+					     const struct drm_display_mode *mode)
+{
+	const struct dcp_display_mode *dcp_mode;
+
+	if (!dcp_ext_unclocked(dcp))
+		return false;
+	/* A timing with an uncompressed SDR element stays: the mode set picks it (no_dsc). */
+	dcp_mode = dcp_find_mode(dcp, mode);
+	return dcp_mode && !dcp_mode_has_dsc_free_sdr(dcp_mode);
+}
+
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 				    const struct drm_display_mode *mode)
 {
@@ -4754,7 +4839,8 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	 */
 	if (dcp_peer_mode_limited_v27(dcp, mode->clock))
 		return MODE_CLOCK_HIGH;
-	if (dcp_mode_beyond_provider_clock(dcp, connector, mode))
+	if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
+	    dcp_ext_mode_needs_unclocked_dsc(dcp, mode))
 		return MODE_CLOCK_HIGH;
 	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 }
@@ -5280,8 +5366,29 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (!dcp_backlight_active(dcp)) {
-		if (!dcp_has_panel(dcp))
+		if (!dcp_has_panel(dcp)) {
+			u64 nits;
+
+			if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+				return true;
+			wire->swap[0x354] = 0;
+			put_unaligned_le64(0, wire->swap + 0x35e);
+			if (!iomfb_present_has_surface_h17p(request))
+				return true;
+			if (xchg(&dcp->brightness.update, false)) {
+				if (dcp_ext_backlight_nits(dcp, &nits)) {
+					wire->swap[0x354] = 1;
+					put_unaligned_le64(nits,
+							   wire->swap + 0x35e);
+				} else if (dcp->connector &&
+					   READ_ONCE(dcp->connector->bl_level) >= 0) {
+					/* DisplayAttributes may still be on their way. */
+					smp_store_release(&dcp->brightness.update,
+							  true);
+				}
+			}
 			return true;
+		}
 		if (!dcp->brightness.maximum)
 			return false;
 		dcp->edr_present_sdr = 0;

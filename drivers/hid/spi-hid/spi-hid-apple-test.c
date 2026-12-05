@@ -13,6 +13,7 @@ struct spihid_test {
 	struct kunit *test;
 	unsigned int writes;
 	unsigned int bad_status;
+	const u8 *bad_status_bytes;
 	unsigned int corrupt_replies;
 	int spi_error;
 	bool stale_first;
@@ -59,9 +60,9 @@ static int spihid_test_transfer(struct spi_controller *ctlr,
 	}
 
 	if (ctx->writes <= ctx->bad_status) {
-		static const u8 bad[] = { 0x9c, 0x17, 0xe5, 0xf8 };
+		const u8 *bad = ctx->bad_status_bytes ?: spi_hid_apple_status_unavailable;
 
-		memcpy(spihid->status_buf, bad, sizeof(bad));
+		memcpy(spihid->status_buf, bad, sizeof(spi_hid_apple_status_unavailable));
 	} else {
 		memcpy(spihid->status_buf, spi_hid_apple_status_ok,
 		       sizeof(spi_hid_apple_status_ok));
@@ -544,9 +545,42 @@ static void spihid_test_remove_irq_first(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, spihid->tp.hid);
 }
 
+static void spihid_test_status_classification(struct kunit *test)
+{
+	static const u8 unknown_bad[4] = { 0xde, 0xad, 0xbe, 0xef };
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	u8 buf[32];
+	int ret;
+
+	KUNIT_EXPECT_TRUE(test,
+			  spihid_status_unavailable(spi_hid_apple_status_unavailable));
+	KUNIT_EXPECT_FALSE(test,
+			   spihid_status_unavailable(spi_hid_apple_status_ok));
+	KUNIT_EXPECT_FALSE(test, spihid_status_unavailable(unknown_bad));
+
+	/* Transient report-not-available (9c 17 e5 f8) recovers and counts. */
+	ctx->bad_status = 1;
+	ctx->bad_status_bytes = spi_hid_apple_status_unavailable;
+	ret = spihid_get_report(spihid, &spihid->tp, 0xd9, buf, sizeof(buf));
+	KUNIT_ASSERT_EQ(test, ret, sizeof(spihid_test_dimensions));
+	KUNIT_EXPECT_EQ(test, ctx->writes, 2);
+	KUNIT_EXPECT_EQ(test, spihid->get_report_recovered, 1);
+
+	/* Other bad status words remain replayable within the same budget. */
+	ctx->writes = 0;
+	ctx->bad_status = 1;
+	ctx->bad_status_bytes = unknown_bad;
+	ret = spihid_get_report(spihid, &spihid->tp, 0xd9, buf, sizeof(buf));
+	KUNIT_ASSERT_EQ(test, ret, sizeof(spihid_test_dimensions));
+	KUNIT_EXPECT_EQ(test, ctx->writes, 2);
+	KUNIT_EXPECT_EQ(test, spihid->get_report_recovered, 2);
+}
+
 static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_bad_status),
 	KUNIT_CASE(spihid_test_later_get_bad_status),
+	KUNIT_CASE(spihid_test_status_classification),
 	KUNIT_CASE(spihid_test_crc_timeout_retry),
 	KUNIT_CASE(spihid_test_stale_reply),
 	KUNIT_CASE(spihid_test_retry_limit),
