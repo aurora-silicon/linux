@@ -153,13 +153,15 @@ struct apple_pmp_report {
 	struct pmp_floor *floor;
 	/* T6050: the boot-time PTD entries (apple,ptd-boot) are written */
 	bool t6050_boot_done;
+	/* Set when apple_pmp reports a firmware crash; SRAM status may stay stale. */
+	bool crashed;
 };
 
 static bool apple_pmp_report_running(const struct apple_pmp_report *rep)
 {
 	u64 status;
 
-	if (!apple_sleep_pmp_sram_ok())
+	if (READ_ONCE(rep->crashed) || !apple_sleep_pmp_sram_ok())
 		return false;
 	status = readq(rep->base + rep->offsets->status);
 
@@ -617,8 +619,9 @@ void apple_pmp_report_sleep(struct device *pmp, bool at_commit)
 
 		/* The boot CPU's own cluster stays acknowledged while it runs this. */
 		withdrawn &= ~rep->always_on;
-		if (withdrawn && readq_poll_timeout(rep->base + offs->actual, val,
-						    !(val & withdrawn), 100, 50000))
+		if (withdrawn && !READ_ONCE(rep->crashed) &&
+		    readq_poll_timeout(rep->base + offs->actual, val,
+				       !(val & withdrawn), 100, 50000))
 			dev_warn(rep->dev, "PMP still acknowledges withdrawn requests %#llx (ack %#llx)\n",
 				 withdrawn, val);
 	}
@@ -659,8 +662,9 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 		WRITE_ONCE(rep->defer, false);
 		spin_unlock_irqrestore(&rep->lock, flags);
 
-		if (want && readq_poll_timeout(rep->base + offs->actual, val,
-					       (val & want) == want, 1000, 1000000))
+		if (want && !READ_ONCE(rep->crashed) &&
+		    readq_poll_timeout(rep->base + offs->actual, val,
+				       (val & want) == want, 1000, 1000000))
 			dev_warn(rep->dev, "PMP did not acknowledge requests %#llx (ack %#llx)\n",
 				 want, val);
 	}
@@ -668,6 +672,31 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_wake);
+
+/**
+ * apple_pmp_report_mark_crashed() - record that a report's PMP firmware crashed
+ * @pmp: the PMP device that crashed
+ *
+ * The report SRAM keeps its last status word after a PMP firmware crash, so
+ * consumers would otherwise keep polling for acknowledgments that will never
+ * arrive (50 ms atomic busy-waits per vote). Marking the report crashed makes
+ * apple_pmp_report_running() return false immediately. Safe from any context.
+ */
+void apple_pmp_report_mark_crashed(struct device *pmp)
+{
+	struct apple_pmp_report *rep;
+
+	if (!pmp)
+		return;
+	rcu_read_lock();
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
+		if (!apple_pmp_report_of(rep, pmp))
+			continue;
+		WRITE_ONCE(rep->crashed, true);
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_mark_crashed);
 
 /* The unique, enabled and acknowledged T6030 display request (DISP, reg 7). */
 static struct device_node *apple_pmp_report_t6030_entry(struct device_node *report)

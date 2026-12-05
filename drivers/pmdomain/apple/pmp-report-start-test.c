@@ -640,11 +640,45 @@ static void pmp_fast_die_t8142_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, offs->starts_pmp);
 }
 
+/*
+ * After apple_pmp_report_mark_crashed() marks a bound report crashed,
+ * apple_pmp_report_running() returns false even while the SRAM status word
+ * still reads ready, and apple_pmp_report_set_state() returns without polling
+ * the unacknowledged actual word.
+ */
+static void pmp_report_mark_crashed_test(struct kunit *test)
+{
+	struct pfd *t = pfd_new(test, 0);
+	struct device pmp_dev = {};
+
+	t->offsets.tgt_read = 0x00;
+	t->offsets.tgt_write = 0x00;
+	t->offsets.actual = 0x18;
+	t->regs[t->offsets.actual / sizeof(u64)] = 0;
+
+	KUNIT_EXPECT_TRUE(test, apple_pmp_report_running(&t->rep));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 9), -EIO);
+
+	/* Mark the PMP crashed while SRAM status still reads ready. */
+	apple_pmp_report_mark_crashed(&pmp_dev);
+	KUNIT_EXPECT_FALSE(test, apple_pmp_report_running(&t->rep));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_defer_ready(&t->rep, 9), -EIO);
+
+	/* Votes update shadow/request and return 0 without waiting for ack. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 9, true, false), 0);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, t->regs[0], BIT_ULL(9));
+	KUNIT_EXPECT_EQ(test, apple_pmp_report_set_state(&t->rep, 9, false, false), 0);
+	KUNIT_EXPECT_EQ(test, t->rep.shadow, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->regs[0], 0ULL);
+}
+
 static struct kunit_case pmp_fast_die_cases[] = {
 	KUNIT_CASE(pmp_fast_die_lanes_test),
 	KUNIT_CASE(pmp_fast_die_running_test),
 	KUNIT_CASE(pmp_fast_die_lookup_test),
 	KUNIT_CASE(pmp_fast_die_t8142_test),
+	KUNIT_CASE(pmp_report_mark_crashed_test),
 	{}
 };
 
