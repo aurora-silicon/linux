@@ -20,6 +20,7 @@
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/soc/apple/clpc.h>
@@ -94,7 +95,8 @@ struct asahi_g16_cooling {
 	atomic_t util_pct;
 	atomic_t gpu_active;
 	atomic64_t last_active_ns;
-	atomic_t last_load;
+	spinlock_t sample_lock; /* protects per-caller power-actor samples */
+	struct asahi_g16_power_samples samples;
 };
 
 struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev);
@@ -142,20 +144,28 @@ static int asahi_g16_cooling_set(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
+static u32 asahi_g16_cooling_live_load(struct asahi_g16_cooling *cooling)
+{
+	bool active = atomic_read(&cooling->gpu_active) != 0;
+	u32 util_pct = atomic_read(&cooling->util_pct);
+	u64 last_active_ns = atomic64_read(&cooling->last_active_ns);
+
+	return asahi_g16_power_effective_load(active, util_pct, last_active_ns,
+					      ktime_get_ns());
+}
+
 static int
 asahi_g16_cooling_get_requested_power(struct thermal_cooling_device *cdev,
 				      u32 *power)
 {
 	struct asahi_g16_cooling *cooling = cdev->devdata;
-	bool active = atomic_read(&cooling->gpu_active) != 0;
-	u32 util_pct = atomic_read(&cooling->util_pct);
 	u32 cur_pstate = atomic_read(&cooling->cur_pstate);
-	u64 last_active_ns = atomic64_read(&cooling->last_active_ns);
-	u32 load;
+	u32 load = asahi_g16_cooling_live_load(cooling);
 
-	load = asahi_g16_power_effective_load(active, util_pct, last_active_ns,
-					      ktime_get_ns());
-	atomic_set(&cooling->last_load, load);
+	spin_lock(&cooling->sample_lock);
+	asahi_g16_power_sample_record(&cooling->samples, current, load);
+	spin_unlock(&cooling->sample_lock);
+
 	*power = asahi_g16_power_requested_mw(cooling->power_mw,
 					      cooling->top_pstate, cur_pstate,
 					      load);
@@ -179,7 +189,15 @@ static int asahi_g16_cooling_power2state(struct thermal_cooling_device *cdev,
 					 u32 power, unsigned long *state)
 {
 	struct asahi_g16_cooling *cooling = cdev->devdata;
-	u32 load = atomic_read(&cooling->last_load);
+	u32 load;
+	bool have_sample;
+
+	spin_lock(&cooling->sample_lock);
+	have_sample = asahi_g16_power_sample_take(&cooling->samples, current,
+						  &load);
+	spin_unlock(&cooling->sample_lock);
+	if (!have_sample)
+		load = asahi_g16_cooling_live_load(cooling);
 
 	*state = asahi_g16_power_to_state(cooling->power_mw,
 					  cooling->top_pstate, power, load);
@@ -371,6 +389,7 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 		return ERR_PTR(-ENOMEM);
 	apple_pmp_cooling_init(&cooling->policy);
 	spin_lock_init(&cooling->zone_lock);
+	spin_lock_init(&cooling->sample_lock);
 	INIT_DELAYED_WORK(&cooling->zone_poll, asahi_g16_zone_poll_fn);
 	cooling->zone_err = -ENODATA;
 	cooling->pmp_node = of_parse_phandle(dev->of_node, "apple,pmp", 0);

@@ -361,6 +361,55 @@ int main(void) {
     assert(asahi_g16_power_to_state(t8122, 8, 0, 0) == 7);       /* idle hot -> S1 */
     assert(asahi_g16_power_to_state(t8122, 8, 500, 0) == 0);     /* idle surplus -> S8 */
     assert(asahi_g16_power_to_state(t8122, 8, 0xffffffffU, 1) == 0);
+
+    /*
+     * Multi-zone interleaving: a concurrent zone (or allow_maximum_power())
+     * sampling 20% load must not perturb an earlier zone's 100% grant-to-state
+     * conversion.
+     */
+    const u32 synth[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
+        0, 2000, 5000, 10000, 16000, 0, 0, 0, 0, 0, 0
+    };
+    struct asahi_g16_power_samples samples = {};
+    int zone1_owner = 0, zone2_owner = 0;
+    u32 z1_load = 0, z2_load = 0;
+
+    /* Single-zone baseline: 100% load with 5 W grant selects the 5 W level (state 2). */
+    unsigned long single_state = asahi_g16_power_to_state(synth, 4, 5000, 100);
+    assert(single_state == 2);
+
+    /* Interleaved: zone 1 samples 100%, zone 2 samples 20%, then zone 1 applies 5 W. */
+    asahi_g16_power_sample_record(&samples, &zone1_owner, 100);
+    asahi_g16_power_sample_record(&samples, &zone2_owner, 20);
+    assert(asahi_g16_power_sample_take(&samples, &zone1_owner, &z1_load));
+    assert(z1_load == 100);
+    assert(asahi_g16_power_to_state(synth, 4, 5000, z1_load) == single_state);
+    /* Second take without a fresh sample returns false (falls back to live load). */
+    assert(!asahi_g16_power_sample_take(&samples, &zone1_owner, &z1_load));
+    /* Zone 2's own sample stays intact. */
+    assert(asahi_g16_power_sample_take(&samples, &zone2_owner, &z2_load));
+    assert(z2_load == 20);
+
+    /* Same interleaving on the 8-state T8122 OPP table (5725 mW = S2 -> state 6). */
+    asahi_g16_power_sample_record(&samples, &zone1_owner, 100);
+    asahi_g16_power_sample_record(&samples, &zone2_owner, 20);
+    assert(asahi_g16_power_sample_take(&samples, &zone1_owner, &z1_load));
+    assert(asahi_g16_power_to_state(t8122, 8, 5725, z1_load) == 6);
+    assert(asahi_g16_power_sample_take(&samples, &zone2_owner, &z2_load));
+    assert(z2_load == 20);
+
+    /* Overflow and u32 sequence wrap evict only the oldest unused caller. */
+    struct asahi_g16_power_samples wrap = { .next_seq = 0xffffffffU - 2U };
+    int callers[ASAHI_G16_POWER_SAMPLE_SLOTS + 4];
+    for (u32 i = 0; i < ASAHI_G16_POWER_SAMPLE_SLOTS; i++)
+        asahi_g16_power_sample_record(&wrap, &callers[i], i % 101);
+    /* Updating caller 0 refreshes its seq so caller 1 becomes oldest. */
+    asahi_g16_power_sample_record(&wrap, &callers[0], 77);
+    asahi_g16_power_sample_record(&wrap, &callers[ASAHI_G16_POWER_SAMPLE_SLOTS], 91);
+    assert(!asahi_g16_power_sample_take(&wrap, &callers[1], &z1_load));
+    assert(asahi_g16_power_sample_take(&wrap, &callers[0], &z1_load) && z1_load == 77);
+    assert(asahi_g16_power_sample_take(&wrap, &callers[ASAHI_G16_POWER_SAMPLE_SLOTS], &z1_load) && z1_load == 91);
+    assert(!asahi_g16_power_sample_take(&wrap, NULL, &z1_load));
     return 0;
 }
 '''.replace('@HEADER@', str(G16 / 'power_actor.h'))
@@ -368,5 +417,9 @@ power_actor_unit = OUT / 'power-actor.c'
 power_actor_unit.write_text(power_actor_source)
 power_actor_bin = build(ROOT, OUT, power_actor_unit)
 run([str(power_actor_bin)])
-assert 'asahi_g16_power_cooling_ops' in (G16 / 'glue.c').read_text()
+glue_text = (G16 / 'glue.c').read_text()
+assert 'asahi_g16_power_cooling_ops' in glue_text
+assert 'last_load' not in glue_text
+assert 'asahi_g16_power_sample_record(&cooling->samples, current, load)' in glue_text
+assert 'asahi_g16_power_sample_take(&cooling->samples, current,' in glue_text
 print('G16 OPP-backed thermal power-actor arithmetic verified')

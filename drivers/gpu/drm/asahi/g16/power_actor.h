@@ -7,6 +7,67 @@
 #define ASAHI_G16_POWER_MAX_PSTATES	10U
 #define ASAHI_G16_POWER_COOLING_MAX	8U
 #define ASAHI_G16_POWER_IDLE_NS		250000000ULL
+#define ASAHI_G16_POWER_SAMPLE_SLOTS	32U
+
+struct asahi_g16_power_sample_slot {
+	const void *owner;
+	u32 load;
+	u32 seq;
+};
+
+struct asahi_g16_power_samples {
+	struct asahi_g16_power_sample_slot slots[ASAHI_G16_POWER_SAMPLE_SLOTS];
+	u32 next_seq;
+};
+
+static inline void
+asahi_g16_power_sample_record(struct asahi_g16_power_samples *samples,
+			      const void *owner, u32 load)
+{
+	u32 i, victim = 0, free_idx = ASAHI_G16_POWER_SAMPLE_SLOTS;
+	u32 clamped = load > 100 ? 100 : load;
+	u32 seq = ++samples->next_seq;
+
+	if (!owner)
+		return;
+	for (i = 0; i < ASAHI_G16_POWER_SAMPLE_SLOTS; i++) {
+		if (samples->slots[i].owner == owner) {
+			samples->slots[i].load = clamped;
+			samples->slots[i].seq = seq;
+			return;
+		}
+		if (!samples->slots[i].owner) {
+			if (free_idx == ASAHI_G16_POWER_SAMPLE_SLOTS)
+				free_idx = i;
+		} else if (samples->slots[victim].owner &&
+			   (s32)(samples->slots[i].seq -
+				 samples->slots[victim].seq) < 0) {
+			victim = i;
+		}
+	}
+	i = free_idx < ASAHI_G16_POWER_SAMPLE_SLOTS ? free_idx : victim;
+	samples->slots[i].owner = owner;
+	samples->slots[i].load = clamped;
+	samples->slots[i].seq = seq;
+}
+
+static inline bool
+asahi_g16_power_sample_take(struct asahi_g16_power_samples *samples,
+			    const void *owner, u32 *load)
+{
+	u32 i;
+
+	if (!owner)
+		return false;
+	for (i = 0; i < ASAHI_G16_POWER_SAMPLE_SLOTS; i++) {
+		if (samples->slots[i].owner == owner) {
+			*load = samples->slots[i].load;
+			samples->slots[i].owner = NULL;
+			return true;
+		}
+	}
+	return false;
+}
 
 static inline u32 asahi_g16_power_max_state(u32 top_pstate)
 {
