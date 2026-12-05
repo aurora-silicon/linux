@@ -361,8 +361,8 @@ mod boundary {
 }
 struct Stage{result:Result,visible:bool}
 // Record the CLPC work boundary without running the power governor or transport.
-#[derive(Default)]struct Power{work:Vec<bool>}
-impl Power{fn report_work(&mut self,in_flight:bool){self.work.push(in_flight);}}
+#[derive(Default)]struct Power{work:Vec<bool>,publications:usize}
+impl Power{fn report_work(&mut self,in_flight:bool){self.work.push(in_flight);}fn report_publishing(&mut self){self.publications+=1;}}
 struct Firmware{
     session:Session,objects:Checks,recovery:Recovery,engine:Engine,slots:Slots,pools:Pools,power:Power,
     unavailable:Vec<(usize,Error)>,stages:VecDeque<Stage>,retained:Vec<u32>,attempted:Vec<u32>,fail_stops:u32,
@@ -544,8 +544,9 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
     #[test]fn nothing_is_published_during_a_system_sleep(){
         let mut f=firmware(vec![job(1,false,0,Ok(()))],vec![(Ok(()),true)]);f.session.shared.sleeping.store(true,Ordering::Relaxed);
         let mut done=vec![];assert_eq!(f.publish(&mut done),Ok(()));
-        assert!(done.is_empty());assert!(f.attempted.is_empty());assert_eq!(f.engine.pending.len(),1);assert!(f.power.work.is_empty());
+        assert!(done.is_empty());assert!(f.attempted.is_empty());assert_eq!(f.engine.pending.len(),1);assert!(f.power.work.is_empty());assert_eq!(f.power.publications,0);
         f.session.shared.sleeping.store(false,Ordering::Relaxed);assert_eq!(f.publish(&mut done),Ok(()));assert_eq!(f.attempted,[1]);
+        assert_eq!(f.power.publications,1);
     }
     #[test]fn batched_compute_publications_coalesce_to_one_doorbell(){
         let vm1=mk_vm(1);
@@ -1784,7 +1785,7 @@ mod queue_behind_scope {
         // 1. Cold InitBM / empty render pipe (`class_behind = false`): zero render barriers,
         //    compute->FS-only wait routes directly to fs_compute_barrier.
         assert_eq!(
-            plan_render_barriers(STAGED, false, true, 0, None, None, [NO_C1, c8(Some(0x700), None)]),
+            plan_render_barriers(STAGED, false, 0, None, None, [NO_C1, c8(Some(0x700), None)]),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1800,7 +1801,7 @@ mod queue_behind_scope {
         //    ZERO FS->FS barriers (only own_barrier on FS).
         for flags in [0u32, FRAG, STAGED] {
             assert_eq!(
-                plan_render_barriers(flags, true, true, 0x200, None, None, NO_C),
+                plan_render_barriers(flags, true, 0x200, None, None, NO_C),
                 RenderBarrierPlan {
                     early: true,
                     ta_prev_wait: true,
@@ -1816,7 +1817,6 @@ mod queue_behind_scope {
         assert_eq!(
             plan_render_barriers(
                 STAGED,
-                true,
                 true,
                 0x200,
                 Some(0x200),
@@ -1838,7 +1838,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 None,
                 None,
@@ -1859,7 +1858,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 None,
                 None,
@@ -1879,7 +1877,6 @@ mod queue_behind_scope {
         assert_eq!(
             plan_render_barriers(
                 STAGED,
-                true,
                 true,
                 0x200,
                 Some(0x200),
@@ -1902,7 +1899,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 Some(0x100),
                 Some(0x100),
@@ -1924,7 +1920,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 Some(0x200),
                 Some(0x200),
@@ -1945,7 +1940,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 FRAG,
                 true,
-                true,
                 0x200,
                 Some(0x200),
                 None,
@@ -1963,7 +1957,7 @@ mod queue_behind_scope {
         // 9. Legacy dependent render (flags = 0, fs_wait_render = Some(0x200)):
         //    TA waits on 0x200 (FS->TA, dominating prev_ta); prev_barrier and fs_dep omitted.
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x200), None, NO_C),
+            plan_render_barriers(0, true, 0x200, Some(0x200), None, NO_C),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1976,24 +1970,11 @@ mod queue_behind_scope {
         // 10. Legacy dependent render waiting on an older FS (0x100 != prev_fs 0x200):
         //     TA still needs prev_barrier on the shared PB in addition to ta_fs_wait(0x100).
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x100), None, NO_C),
+            plan_render_barriers(0, true, 0x200, Some(0x100), None, NO_C),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: true,
                 ta_fs_wait: Some(0x100),
-                fs_render_wait: None,
-                ta_compute_wait: NO_C1,
-                fs_compute_wait: NO_C1,
-            }
-        );
-        // 11. Conservative `early_tiling = false` serializes TA behind prev_fs even when
-        //     fs_wait_render is None, dominating prev_ta and omitting fs_dep.
-        assert_eq!(
-            plan_render_barriers(FRAG, true, false, 0x200, None, None, NO_C),
-            RenderBarrierPlan {
-                early: false,
-                ta_prev_wait: false,
-                ta_fs_wait: Some(0x200),
                 fs_render_wait: None,
                 ta_compute_wait: NO_C1,
                 fs_compute_wait: NO_C1,

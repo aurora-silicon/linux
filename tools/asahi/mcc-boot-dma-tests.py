@@ -343,7 +343,9 @@ int main(void)
 """
 
 # A deep sleep with a detach in between, through mcc.c's PM callbacks and the real notifier.
+h = SRC.index('struct apple_mcc_hw {')
 a = SRC.index('struct apple_mcc {')
+HWDATA = SRC[h:a]
 MSTRUCT = SRC[a:SRC.index('\n};\n', a) + 4]
 PMCODE = ''.join(function(n) for n in ('apple_mcc_turn_off', 'apple_mcc_boot_dma_lost',
                                        'apple_mcc_suspend_locked', 'apple_mcc_resume_locked',
@@ -364,8 +366,11 @@ MPRE = r"""
 typedef uint64_t resource_size_t;
 static u32 readl(void *p) { return 0; }
 static bool alloc_on;
-static bool pm_suspend_via_firmware(void) { return true; }
-""" + MSTRUCT + r"""
+enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE, PM_SUSPEND_MEM };
+static int pm_suspend_target_state = PM_SUSPEND_MEM;
+static bool suspend_via_fw = true;
+static bool pm_suspend_via_firmware(void) { return suspend_via_fw; }
+""" + HWDATA + MSTRUCT + r"""
 static void *drvdata;
 static void *dev_get_drvdata(struct device *d) { return drvdata; }
 static void apple_mcc_quiesce(struct apple_mcc *mcc)
@@ -430,6 +435,40 @@ int main(void)
 	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on);
 	detach(&pdcp);
 	assert(m.sleep_disabled && !list_empty(&m.boot_dma.link));
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	assert(!locked);
+
+	/* T8132 disables and re-enables SLC across s2idle. */
+	probe();
+	m.retained = apple_mcc_t8132_hw.retained;
+	m.s2idle_slc_off = apple_mcc_t8132_hw.s2idle_slc_off;
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.sleep_disabled && m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.s2idle_disabled);
+	assert(!locked);
+
+	/* T8122 keeps SLC on across s2idle, and keeps shared retained-cache handling for deep sleep. */
+	probe();
+	m.retained = apple_mcc_t8122_hw.retained;
+	m.s2idle_slc_off = apple_mcc_t8122_hw.s2idle_slc_off;
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled && !m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	suspend_via_fw = true;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.sleep_disabled && !m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	assert(!locked);
+
+	/* Non-retained controller keeps SLC allocation on across s2idle. */
+	probe();
+	m.retained = apple_mcc_t8140_hw.retained;
+	m.s2idle_slc_off = apple_mcc_t8140_hw.s2idle_slc_off;
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled && !m.s2idle_disabled);
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
 	assert(!locked);
 	return 0;
