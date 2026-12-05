@@ -385,7 +385,6 @@ struct pasemi_irq_race_worker {
 	struct pasemi_smbus *smbus;
 	struct task_struct *task;
 	struct completion started;
-	atomic_t stop;
 	irqreturn_t spurious_ret;
 	irqreturn_t real_ret;
 };
@@ -394,26 +393,36 @@ static int pasemi_irq_race_fn(void *data)
 {
 	struct pasemi_irq_race_worker *w = data;
 	unsigned long deadline = jiffies + msecs_to_jiffies(500);
+	bool armed = false;
 
 	complete(&w->started);
-	while (!kthread_should_stop() && !atomic_read(&w->stop)) {
-		if (ioread32(w->smbus->ioaddr + REG_IMASK))
+	while (!kthread_should_stop()) {
+		if (ioread32(w->smbus->ioaddr + REG_IMASK)) {
+			armed = true;
 			break;
+		}
 		if (time_after(jiffies, deadline))
-			return 0;
+			break;
 		usleep_range(100, 200);
 	}
-	if (kthread_should_stop() || atomic_read(&w->stop))
-		return 0;
 
-	/* Inject a spurious IRQ while the transfer is still in progress. */
-	iowrite32(SMSTA_XIP | SMSTA_MTE, w->smbus->ioaddr + REG_SMSTA);
-	w->spurious_ret = pasemi_irq_handler(0, w->smbus);
-	usleep_range(3000, 5000);
+	if (armed && !kthread_should_stop()) {
+		/* Inject a spurious IRQ while the transfer is still in progress. */
+		iowrite32(SMSTA_XIP | SMSTA_MTE, w->smbus->ioaddr + REG_SMSTA);
+		w->spurious_ret = pasemi_irq_handler(0, w->smbus);
+		usleep_range(3000, 5000);
 
-	/* Now complete the transfer with XEN asserted. */
-	iowrite32(SMSTA_XEN | SMSTA_MTE, w->smbus->ioaddr + REG_SMSTA);
-	w->real_ret = pasemi_irq_handler(0, w->smbus);
+		/* Now complete the transfer with XEN asserted. */
+		iowrite32(SMSTA_XEN | SMSTA_MTE, w->smbus->ioaddr + REG_SMSTA);
+		w->real_ret = pasemi_irq_handler(0, w->smbus);
+	}
+
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (!kthread_should_stop())
+			schedule();
+		__set_current_state(TASK_RUNNING);
+	}
 	return 0;
 }
 
@@ -421,8 +430,8 @@ static void pasemi_irq_race_cleanup(void *data)
 {
 	struct pasemi_irq_race_worker *w = data;
 
-	atomic_set(&w->stop, 1);
 	kthread_stop(w->task);
+	put_task_struct(w->task);
 }
 
 static void pasemi_irq_concurrent_spurious_waitready_test(struct kunit *test)
@@ -446,12 +455,14 @@ static void pasemi_irq_concurrent_spurious_waitready_test(struct kunit *test)
 	w->spurious_ret = IRQ_HANDLED;
 	w->real_ret = IRQ_NONE;
 	init_completion(&w->started);
-	w->task = kthread_run(pasemi_irq_race_fn, w, "pasemi-irq-race");
+	w->task = kthread_create(pasemi_irq_race_fn, w, "pasemi-irq-race");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, w->task);
+	get_task_struct(w->task);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, pasemi_irq_race_cleanup,
 						  w),
 			0);
+	wake_up_process(w->task);
 	KUNIT_ASSERT_NE(test,
 			wait_for_completion_timeout(&w->started,
 						    msecs_to_jiffies(500)),
