@@ -188,7 +188,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 1185 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ DIE_NO 1186 IRQ_TYPE_LEVEL_HIGH>;
-		#if defined(APPLE_USE_PMP)
+		#if defined(APPLE_USE_PMP) && DIE_NO == 0
 		power-domains = <&pmp_report_avd_sys>;
 		#else
 		power-domains = <&DIE_NODE(ps_avd_sys)>;

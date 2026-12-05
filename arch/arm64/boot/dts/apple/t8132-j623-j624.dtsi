@@ -79,19 +79,6 @@
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 
-/*
- * Keep APCIE_SYS_GP always-on while pcie0 has no explicit power-domains
- * reference (matching t8132-j773g.dts), and wire dart_apcie0 to it so the
- * DART shares the block's power domain.
- */
-&ps_apcie_sys_gp {
-	apple,always-on;
-};
-
-&dart_apcie0 {
-	power-domains = <&ps_apcie_sys_gp>;
-};
-
 &avd_dart {
 	status = "okay";
 };
