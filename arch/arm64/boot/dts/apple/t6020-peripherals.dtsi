@@ -351,7 +351,7 @@
 
 	m2_jpeg0: jpeg@38d000000 {
 		compatible = "apple,t6020-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d000000 0x0 0x8000>;
+		reg = <0x3 0x8d000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1177 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg0 0>;
@@ -369,7 +369,7 @@
 
 	m2_jpeg1: jpeg@38d008000 {
 		compatible = "apple,t6020-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d008000 0x0 0x8000>;
+		reg = <0x3 0x8d008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1182 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg1 0>;
@@ -549,6 +549,7 @@
 			<AIC_IRQ 0 216 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 217 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_gfx>;
+		status = "disabled";
 	};
 
 	m2_aes: aes@39b070000 {

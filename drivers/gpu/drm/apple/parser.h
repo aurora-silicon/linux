@@ -184,6 +184,13 @@ struct dcp_display_mode {
 	 * only, outside the external SDR path
 	 */
 	bool sdr_unsafe;
+	/*
+	 * The timing's DSCRequiredColorElementIDs lists its default SDR element
+	 * (color_mode_id) or its PQ element. Taken from the timing's own list:
+	 * colors[] keeps only the best DCP_MAX_COLOR_ENTRIES and can drop either.
+	 */
+	bool color_mode_dsc;
+	bool pq_dsc;
 	/* The firmware score of the timing */
 	s64 score;
 	/* The sync polarity flags of the timing, if it reports them */

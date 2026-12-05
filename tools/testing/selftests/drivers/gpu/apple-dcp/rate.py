@@ -703,7 +703,7 @@ struct apple_dcp {
     struct { int iomfb_method_profile; bool fw_14_7_endpoints, link_report; } hw;
     struct { bool lock, attributes_valid, timing_valid, hpd_seen; struct dcp_metadata_epoch epoch; struct dcp_metadata_ticket catalog_ticket;
         u64 catalog_connection_sequence; } metadata;
-    struct { bool lock, enabled; void *service; u64 epoch; } dcpavserv;
+    struct { bool lock, enabled, late_notify; void *service; u64 epoch; } dcpavserv;
     struct dcp_180hz_proof rate_proof;
     struct dptx_port dptxport[1];
     struct apple_connector *connector;
@@ -878,7 +878,7 @@ struct apple_connector {''')
     state = state.replace('struct apple_epic_service { struct apple_epic *ep; void *cookie; bool enabled; };', '''struct apple_epic_service { struct apple_epic *ep; void *cookie; bool enabled,torndown;
     unsigned users,channel; struct { u64 generation,epoch; } admission;
 };''')
-    state = state.replace('struct { bool lock, enabled; void *service; u64 epoch; } dcpavserv;', 'struct { bool lock, enabled; void *service, *opened; u64 epoch,opened_epoch; int enable_completion; struct work_struct close_wq; } dcpavserv;')
+    state = state.replace('struct { bool lock, enabled, late_notify; void *service; u64 epoch; } dcpavserv;', 'struct { bool lock, enabled, late_notify; void *service, *opened; u64 epoch,opened_epoch; int enable_completion; struct work_struct close_wq; } dcpavserv;')
     # Catalogue/EDID ownership: modes are admitted per attachment under modes_lock.
     state = state.replace('    struct work_struct hotplug_wq, bl_sync_wq;\n};', '    struct work_struct hotplug_wq, bl_sync_wq;\n    bool edid_live; unsigned hotplug_reasons;\n};', 1)
     state = state.replace('u64 typec_generation; unsigned int nr_modes;', '''u64 typec_generation; unsigned int nr_modes;
@@ -1080,8 +1080,10 @@ static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,
     if 'dcp_edid_sdr(' in publication:
         # Keep extracting the real publication path, including its SDR helper.
         # Model only kernel allocation/DRM ownership at the host boundary.
+        # dcp_edid_sdr_native() is the M4 outputs', not this path's.
         sdr = '\n'.join(line for line in (base / 'dcp-sdr-edid.h').read_text().splitlines()
-                        if not line.startswith('#include'))
+                        if not line.startswith('#include')).replace(
+                            'static inline ', 'static inline __attribute__((unused)) ')
         publication = sdr + r"""
 static void *kmemdup(const void *data,size_t size,int gfp) {
     (void)gfp;void *copy=malloc(size);if(copy)memcpy(copy,data,size);return copy;
@@ -1457,7 +1459,7 @@ static int dcp_tunnel_set_rate(struct apple_dcp *d,void *phy,...) {
     struct work_struct external_stop_work,vblank_wq;
     bool external_physically_absent,main_display,typec_crtc_off,external_cable,external_error,external_power_attempted,external_stopped;
     bool external_hotplug_pending,external_hotplug_connected,typec_poweron_hpd;
-    bool t6040_relinking,t6040_plug_wait;
+    bool t6040_relinking,t6040_plug_wait,hdmi_crtc_off;
     u64 external_stop_generation,external_rx_generation,external_crtc_generation;
     unsigned swap_watchdog_retrains;int typec_iomfb_hpd_ready,typec_display_ready;''')
     stubs = r'''
@@ -1473,6 +1475,9 @@ static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(
 /* No built-in HDMI port: no power-up blink holds an unplug. */
 static bool dcp_hdmi_hold_unplug(struct apple_dcp *d) { (void)d;return false; }
 static bool dcp_hdmi_replugged(struct apple_dcp *d) { (void)d;return false; }
+/* The fixed-HDMI standby hold (hdmi_crtc_off) is never armed on this Type-C display. */
+#define queue_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
+#define cancel_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
 /* No T6040 sleep link work runs in this H17P scenario. */
 static void dcp_t6040_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''
