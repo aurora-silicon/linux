@@ -482,17 +482,31 @@ static void color_modeset_fallback_respects_no_dsc(struct kunit *test)
 	const struct dcp_color_mode *cmode;
 
 	/* No uncompressed PQ exists: skip DSC PQ and DSC SDR, pick uncompressed SDR 83. */
-	cmode = dcp_resolve_modeset_color(&mode, &req, true, &selected);
+	KUNIT_ASSERT_EQ(test, dcp_resolve_modeset_color(&mode, &req, true,
+							&selected, &cmode), 0);
 	KUNIT_ASSERT_NOT_NULL(test, cmode);
 	KUNIT_EXPECT_EQ(test, cmode->id, 83);
 	KUNIT_EXPECT_EQ(test, mode.color_mode_id, 83);
 	KUNIT_EXPECT_EQ(test, cmode->eotf, DCP_EOTF_SDR_GAMMA);
 
+	/*
+	 * When no uncompressed SDR candidate exists either, fail with -EINVAL
+	 * instead of falling back to the cached DSC-required SDR entry.
+	 */
+	mode.color_mode_id = 88;
+	mode.colors[1].flags |= DCP_COLOR_FLAG_DSC;
+	KUNIT_EXPECT_EQ(test, dcp_select_color_mode(&mode, &req, &selected), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_resolve_modeset_color(&mode, &req, true,
+							&selected, &cmode), -EINVAL);
+	KUNIT_EXPECT_NULL(test, cmode);
+	mode.colors[1].flags &= ~DCP_COLOR_FLAG_DSC;
+
 	/* Engines with DSC keep the cached PQ fallback when selection fails. */
 	mode.color_mode_id = 88;
 	req.no_dsc = false;
 	req.color_format = DRM_CONNECTOR_COLOR_FORMAT_YCBCR420;
-	cmode = dcp_resolve_modeset_color(&mode, &req, true, &selected);
+	KUNIT_ASSERT_EQ(test, dcp_resolve_modeset_color(&mode, &req, true,
+							&selected, &cmode), 0);
 	KUNIT_ASSERT_NOT_NULL(test, cmode);
 	KUNIT_EXPECT_EQ(test, cmode->id, 113);
 	KUNIT_EXPECT_EQ(test, mode.color_mode_id, 113);

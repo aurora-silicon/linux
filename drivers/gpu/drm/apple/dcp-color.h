@@ -414,21 +414,26 @@ static inline int dcp_select_color_mode(const struct dcp_display_mode *mode,
  * Resolve the color element programmed during iomfb_modeset(). Falls back to
  * the cached PQ or timing default when the request cannot be matched, while
  * preserving req->no_dsc so a clockless engine never gets a DSC-required pick.
+ * Returns -EINVAL if req->no_dsc is set, the timing default needs DSC, and no
+ * uncompressed fallback candidate exists.
  */
-static inline const struct dcp_color_mode *
+static inline int
 dcp_resolve_modeset_color(struct dcp_display_mode *mode,
 			  const struct dcp_color_request *req,
 			  bool pq_requested,
-			  struct dcp_color_mode *selected)
+			  struct dcp_color_mode *selected,
+			  const struct dcp_color_mode **cmode_out)
 {
 	if (!dcp_select_color_mode(mode, req, selected)) {
 		mode->color_mode_id = selected->id;
-		return selected;
+		*cmode_out = selected;
+		return 0;
 	}
 	if (pq_requested && mode->pq.score >= 0 &&
 	    !(req->no_dsc && mode->pq_dsc)) {
 		mode->color_mode_id = mode->pq.id;
-		return &mode->pq;
+		*cmode_out = &mode->pq;
+		return 0;
 	}
 	if (req->no_dsc && mode->color_mode_dsc) {
 		struct dcp_color_request sdr = {
@@ -443,18 +448,23 @@ dcp_resolve_modeset_color(struct dcp_display_mode *mode,
 
 		if (!dcp_select_color_mode(mode, &sdr, selected)) {
 			mode->color_mode_id = selected->id;
-			return selected;
+			*cmode_out = selected;
+			return 0;
 		}
+		*cmode_out = NULL;
+		return -EINVAL;
 	}
 	if (mode->color_mode_id == mode->sdr_rgb.id)
-		return &mode->sdr_rgb;
-	if (mode->color_mode_id == mode->sdr_444.id)
-		return &mode->sdr_444;
-	if (mode->color_mode_id == mode->sdr.id)
-		return &mode->sdr;
-	if (mode->color_mode_id == mode->best.id)
-		return &mode->best;
-	return NULL;
+		*cmode_out = &mode->sdr_rgb;
+	else if (mode->color_mode_id == mode->sdr_444.id)
+		*cmode_out = &mode->sdr_444;
+	else if (mode->color_mode_id == mode->sdr.id)
+		*cmode_out = &mode->sdr;
+	else if (mode->color_mode_id == mode->best.id)
+		*cmode_out = &mode->best;
+	else
+		*cmode_out = NULL;
+	return 0;
 }
 
 #endif /* __APPLE_DCP_COLOR_H__ */

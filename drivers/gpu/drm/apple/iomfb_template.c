@@ -4277,8 +4277,15 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return -EIO;
 	}
 
-	cmode = dcp_resolve_modeset_color(mode, &dcp->color_req,
-					  dcp->pq_requested, &selected_color);
+	ret = dcp_resolve_modeset_color(mode, &dcp->color_req,
+					dcp->pq_requested, &selected_color,
+					&cmode);
+	if (ret) {
+		dev_err(dcp->dev,
+			"no uncompressed color mode for " DRM_MODE_FMT "\n",
+			DRM_MODE_ARG(&crtc_state->mode));
+		return ret;
+	}
 
 	dev_dbg(dcp->dev,
 		"set_digital_out_mode(color:%d timing:%d) " DRM_MODE_FMT "\n",
@@ -4564,8 +4571,15 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return -EIO;
 	}
 
-	cmode = dcp_resolve_modeset_color(mode, &dcp->color_req,
-					  dcp->pq_requested, &selected_color);
+	ret = dcp_resolve_modeset_color(mode, &dcp->color_req,
+					dcp->pq_requested, &selected_color,
+					&cmode);
+	if (ret) {
+		dev_err(dcp->dev,
+			"no uncompressed color mode for " DRM_MODE_FMT "\n",
+			DRM_MODE_ARG(&crtc_state->mode));
+		return ret;
+	}
 
 	/* The connection's audio link runs through the mode set. */
 	av_audio_before_modeset(dcp);

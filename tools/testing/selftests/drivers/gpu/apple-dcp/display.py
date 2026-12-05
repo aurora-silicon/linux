@@ -1676,8 +1676,14 @@ int main(void)
     assert(!dcp_select_color_mode(&nodsc_pq, &req, &out) && out.id == 105);
     nodsc_pq.colors[3].flags |= DCP_COLOR_FLAG_DSC;
     assert(dcp_select_color_mode(&nodsc_pq, &req, &out) == -EINVAL);
-    const struct dcp_color_mode *resolved = dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out);
+    const struct dcp_color_mode *resolved = NULL;
+    assert(dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out, &resolved) == 0);
     assert(resolved && resolved->id == 83 && nodsc_pq.color_mode_id == 83);
+    nodsc_pq.color_mode_id = 88;
+    nodsc_pq.colors[1].flags |= DCP_COLOR_FLAG_DSC;
+    assert(dcp_select_color_mode(&nodsc_pq, &req, &out) == -EINVAL);
+    assert(dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out, &resolved) == -EINVAL);
+    assert(resolved == NULL);
 
     puts("PASS: colour mode selection across RGB/YCbCr 444/422/420, 8/10/12 bpc, Full/Limited, wide gamut, PQ/HLG, and -EINVAL rejection");
     return 0;
