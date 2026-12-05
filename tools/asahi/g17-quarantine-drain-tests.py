@@ -194,6 +194,8 @@ impl Completion {
     fn report(&self, _: Error) {}
     fn signal_terminal(&self, result: Result<[u64; 4]>) { *self.result.lock() = Some(result); }
     fn work_state(&self) -> Result<Arc<WorkStateLease>> { Ok(self.work.clone()) }
+    /// The real one also notes a failure in the engine's failure log around the signals.
+    fn signal_result(&self, result: Result<[u64; 4]>) { self.signal_terminal(result); }
     /// The lease handling of the real complete_with_compute (checked against it above).
     fn complete(&self, result: Result<[u64; 4]>) -> bool { self.complete_with_compute(result, None) }
     fn complete_with_compute(&self, result: Result<[u64; 4]>, _: Option<[u64; 2]>) -> bool {
@@ -225,6 +227,7 @@ pub struct Ticket { ordinal: u64 }
 pub struct Active {
     packet: Arc<Packet>,
     ticket: Ticket,
+    context_update: bool,
     stamps_owed: bool,
     stamps_owed_work: Option<Arc<WorkStateLease>>,
     failed: bool,
@@ -242,16 +245,28 @@ impl<T> Ring<T> {
     fn len(&self) -> usize { self.0.len() }
 }
 pub struct Memory { retired: Vec<u64> }
-impl Memory { fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) } }
+impl Memory {
+    fn retire(&mut self, ordinal: u64) -> Result { self.retired.push(ordinal); Ok(()) }
+    fn mark_auxiliary_dirty(&mut self) {}
+}
+mod retirement {
+    pub(crate) fn stamp_covers(stamp: u32, published: u64) -> bool {
+        (stamp.wrapping_sub(published as u32) as i32) >= 0
+    }
+}
 /// The firmware state behind `Pair::firmware_drained`: cursors done == write, free-list
 /// blocks returned, and stamps covering the last publication or the context's kill acknowledged.
 pub trait Host {
     fn drained(&self) -> bool;
     /// No restart in progress (recovery generation, state).
     fn epoch(&self) -> Result<(u64, u32)> { Ok((1, 0)) }
+    fn stamps(&self, _qids: [u8; 2]) -> Result<[u32; 2]>;
 }
-pub struct FakeHost { drained: bool }
-impl Host for FakeHost { fn drained(&self) -> bool { self.drained } }
+pub struct FakeHost { drained: bool, stamps: [u32; 2] }
+impl Host for FakeHost {
+    fn drained(&self) -> bool { self.drained }
+    fn stamps(&self, _qids: [u8; 2]) -> Result<[u32; 2]> { Ok(self.stamps) }
+}
 pub struct Pair {
     quarantined: bool,
     active: Ring<Active>,
@@ -263,10 +278,12 @@ pub struct Pair {
     slot: u8,
 }
 impl Pair {
+    fn qids(&self) -> [u8; 2] { [0, 1] }
     fn firmware_drained(&self, host: &impl Host) -> Result<bool> { Ok(host.drained()) }
     // This fixture models no killed guilty context (`Pair::guilty_killed`).
     fn guilty_killed(&self, _generation: u64, _state: u32) -> bool { false }
     fn resync(&mut self) {}
+    fn note_retirement(&mut self, _ordinal: u64, _context_update: bool) {}
     // The cross-pair task-stage order is not modelled here (KUnit asahi_g17_render_cross_pair_order).
     fn release_task_order_if_held(&self) {}
 ''' + pair + r'''
@@ -304,9 +321,9 @@ fn pool() -> Arc<Pool> {
     let mut state = State::new();
     state.build_room = false;
     for slot in 1..SLOTS {
-        state.owners[slot] = 1000 + slot as u64;
+        state.set_owner(slot, 1000 + slot as u64);
     }
-    state.owners[19] = OWNER;
+    state.set_owner(19, OWNER);
     Arc::new(Pool { state: Mutex::new(state), wakes: AtomicUsize::new(0) })
 }
 fn lease(pool: &Arc<Pool>, owner: u64) -> RenderLease {
@@ -334,12 +351,12 @@ fn firmware(pool: &Arc<Pool>, commands: &[(&Command, u64)]) -> Firmware {
     let active = commands.iter().map(|(command, ordinal)| Active {
         packet: Arc::new(Packet { completion: command.completion.clone(), context: command.completion.work.context.clone() }),
         ticket: Ticket { ordinal: *ordinal },
-        stamps_owed: false, stamps_owed_work: None, failed: false, flist_completed: false, drained_result: None,
+        context_update: false, stamps_owed: false, stamps_owed_work: None, failed: false, flist_completed: false, drained_result: None,
     }).collect();
     let pair = Pair { quarantined: false, active: Ring(active), terminal: None, memory: Memory { retired: Vec::new() },
                       drain_failures: 0, drain_retry_at: 0, guilty_released: false,
                       slot: 0 };
-    Firmware { queues: Queues { admission: pool.clone() }, pair: Some(Box::new(pair)), host: FakeHost { drained: false } }
+    Firmware { queues: Queues { admission: pool.clone() }, pair: Some(Box::new(pair)), host: FakeHost { drained: false, stamps: [0, 0] } }
 }
 fn batch() -> DeferredBatch { DeferredBatch { values: Vec::new() } }
 /// retire_front_command's stampless branch: the front retires on its pass record.
@@ -488,10 +505,32 @@ fn unquarantined_witness() {
     assert!(!quarantined(&pool, slot));
 }
 
+/// A drain whose stamps already cover the group does not pin its work-state slot.
+fn stamped_drain_does_not_pin() {
+    let pool = pool();
+    let command = command(&pool, lease(&pool, OWNER));
+    let slot = command.completion.render.lock().as_ref().unwrap().slot();
+    let mut firmware = firmware(&pool, &[(&command, 413)]);
+    let mut deferred = batch();
+    stampless_retirement(&mut firmware, &mut deferred);
+    quarantine(&mut firmware, ETIMEDOUT, &mut deferred);
+    pool.release_owner(OWNER);
+    firmware.host.drained = true;
+    firmware.host.stamps = [414, 414];
+    firmware.release_drained_render(usize::from(slot), &mut deferred).unwrap();
+    assert!(!command.completion.work.pinned.load(Ordering::Acquire),
+            "covering stamps prove cache writeback; do not pin innocent work-state slots");
+    assert!(!command.completion.work.context.stampless_drained.load(Ordering::Acquire),
+            "covering stamps do not mark the context stampless-drained");
+    deferred.finish();
+    assert!(!quarantined(&pool, slot));
+}
+
 fn main() {
     watchdog_expiry();
     drained_command();
     witness_before_the_retirement();
+    stamped_drain_does_not_pin();
     failure_after_the_witness();
     unquarantined_witness();
     // The KUnit case of the same rule.

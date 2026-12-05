@@ -25,13 +25,20 @@ this is not GPU execution. Checks:
   BASE's reuse limited to met fences.
 - Source & recovery rules: every accessor that hands the address to the
   firmware marks it; only the clean release path of `retain_linked_work` marks
-  it released; a killed context or failed VM retains its work state until
-  firmware stop even with an empty work list; a compute queue recycled after a
-  kill or quarantine retains its descriptor ring until firmware stop.
-- Cache policy (linux#3170 and follow-ups): records the host rewrites
-  in place (render queue records, the compute graph, M5 scheduler pages) stay
-  uncached on every G17; work nodes and compute descriptors keep their
-  firmware-cached prefix on every G17 (G17P and M5).
+  it released; a killed context, stampless-drained context, or failed VM retains
+  a firmware-cached work state until firmware stop even with an empty work list;
+  a compute queue recycled after a kill or quarantine retains a firmware-cached
+  descriptor ring until firmware stop.
+- Cache policy (linux#3170 and follow-ups): records the host rewrites in place
+  (the compute graph, M5 scheduler pages) stay uncached on every G17; work nodes
+  keep their firmware-cached prefix on every G17 (G17P and M5); compute
+  descriptors and render queue records are uncached on M5 and firmware-cached on
+  G17P, where the host never stores to a render queue record after a kick named
+  it: another context gets a new graph instead of a retargeted one, the work
+  slot is written only before the graph's first kick, and the context's render
+  channel keeps that slot. Cached queue-state backing stays mapped until
+  firmware stop under either release policy; a full family falls back to fresh
+  uncached allocations.
 
 `--mutation` applies one known-bad change to the compiled copy; the run must
 then fail.
@@ -79,13 +86,14 @@ MUTATIONS = {
     'no-release': ('context', 'mark.released(super::channel::control_witnessed());', 'let _ = mark;'),
     # A killed context with an empty list returns its cached work state to the pool.
     'reuse-killed-work-state': ('context',
-                                '            || self.kill_published()\n', ''),
+                                '        let dirty = self.kill_published()\n',
+                                '        let dirty = false\n'),
     # A stampless-drained context with an empty list returns its cached work state to the pool.
     'reuse-stampless-drained-work-state': ('context',
                                            '            || self.stampless_drained()\n', ''),
     # A failed VM with an empty list returns its cached work state to the pool.
     'reuse-failed-work-state': ('context',
-                                '            || self.status.get() != 0\n', ''),
+                                '            || self.status.get() != 0;\n', ';\n'),
     # Stampless render drops its WorkStateLease before completion stamps arrive.
     'drop-stampless-work-lease': (
         'policy-render',
@@ -95,12 +103,12 @@ MUTATIONS = {
     # Pair-wide drain of a stampless render group fails to pin its work-state lease.
     'drop-stampless-drain-pin': (
         'policy-render',
-        '                if let Some(work) = &active.stamps_owed_work {\n'
-        '                    work.pin_until_stop();\n'
-        '                } else {\n'
-        '                    active.packet.context.note_stampless_drain();\n'
-        '                }\n',
-        '                active.packet.context.note_stampless_drain();\n',
+        '                    if let Some(work) = &active.stamps_owed_work {\n'
+        '                        work.pin_until_stop();\n'
+        '                    } else {\n'
+        '                        active.packet.context.note_stampless_drain();\n'
+        '                    }\n',
+        '                    active.packet.context.note_stampless_drain();\n',
     ),
     # WorkStates::used reads the pin mask before the live words (or the shared claims), so a slot
     # a concurrent pin just freed counts as free and may_take lets an engine take its peer's last
@@ -127,11 +135,21 @@ MUTATIONS = {
                        'Family::WorkState,\n            2 * UAT_PGSZ,\n            0,'),
     # M5 compute descriptors are firmware-cached again (slower light compute at depth 4, linux#3389).
     'm5-cached-descriptors': ('policy-compute', 'if alloc.uat.is_m5() { 0 } else { size }', 'size'),
-    # Render queue records, which the host retargets in place, are firmware-cached again.
-    'cached-queue-records': ('policy-memory', 'GRAPH_SIZE,\n            0,\n', 'GRAPH_SIZE,\n            0x8000,\n'),
     # M5 scheduler pages, which are zeroed and reinitialised on reuse, are firmware-cached again.
     'cached-scheduler': ('policy-context', 'Family::Scheduler,\n                UAT_PGSZ,\n                0,',
                          'Family::Scheduler,\n                UAT_PGSZ,\n                UAT_PGSZ,'),
+    # M5 render queue records are firmware-cached.
+    'm5-cached-queue-records': ('policy-memory', 'if m5 { 0 } else { RECORD_BYTES }', 'RECORD_BYTES'),
+    # G17P render queue records lose their cached records (the linux#3170 q4 cost on J700).
+    'uncached-g17p-queue-records': ('policy-memory', 'if m5 { 0 } else { RECORD_BYTES }', '0'),
+    # The G17P work slot is stored again on every publication.
+    'rebound-work-slot': ('policy-memory', 'Some(bound) if bound != slot => return Err(EINVAL),\n'
+                          '            Some(_) => {}\n            None => {', '_ => {'),
+    # A context of the same VM keeps the pair's graph, so its records are retargeted.
+    'retarget-same-vm': ('policy-prepare', 'let foreign = !Arc::ptr_eq(pair.context(), &self.context);',
+                         'let foreign = !Arc::ptr_eq(pair.context().status(), self.context.status());'),
+    # The render channel ignores the work slot the records carry.
+    'unbound-channel': ('policy-render', 'let required = self.memory.graph.work_slot;', 'let required = None;'),
 }
 
 
@@ -382,9 +400,11 @@ pub fn ops(seed: u64, steps: usize) -> Vec<Op> {
 pub fn geometry(family: usize, variant: usize) -> (usize, usize) {
     let page = mmu::UAT_PGSZ;
     match family {
-        0 if variant == 3 => (2 * page, 0),
-        1 => (2 * page, 0),
-        _ => (page, 0),
+        0 if variant == 3 => (2 * page, page),
+        1 => (2 * page, page),
+        // Compare reusable queue state with BASE. cached_queue_lifetimes covers cached records.
+        2 => (page, 0),
+        _ => (page, page),
     }
 }
 
@@ -496,7 +516,8 @@ pub mod now {
     fn fence(pool: &Pool, family: Family, id: u64) -> Option<u64> {
         let inner = pool.inner.lock();
         let begin = family as usize * POOL_SLOTS;
-        inner.returned[begin..begin + POOL_SLOTS].iter().flatten().find(|e| e.object.id == id).map(|e| e.fence)
+        inner.returned[begin..begin + POOL_SLOTS].iter().flatten()
+            .find(|e| e.object.id == id).and_then(|e| e.fence)
     }
 
     fn returns(pool: &Pool) -> [u64; 3] {
@@ -552,6 +573,41 @@ pub mod now {
                        "set_fw_cached_prefix must not be called for prefix == 0");
         }
         println!("uncached pooled: prefix == 0 skips firmware caching while keeping fencing, reuse and retention");
+    }
+
+    /// A new graph gets fresh backing even after the previous owner's control fence.
+    pub fn cached_queue_lifetimes() {
+        for after_release in [true, false] {
+            crate::forget_unmapped();
+            crate::channel::set(0, 0);
+            let next = Cell::new(1);
+            let alloc = Allocator { next: &next };
+            let pool = Pool::new(after_release).unwrap();
+            let mut cached = Vec::new();
+            let page = mmu::UAT_PGSZ;
+            for generation in 0..=POOL_SLOTS {
+                let queues = pool.allocate(&alloc, Family::QueueState, 2 * page, page,
+                                           0, CpuMap::WriteCombined).unwrap();
+                for &(id, va) in &cached {
+                    assert!(!unmapped(id), "cached queue unmapped before firmware stop");
+                    assert_ne!(id, queues.id,
+                               "cached queue backing reused, after_release={after_release}");
+                    assert_ne!(va, queues.gpu_va(), "cached queue address reused");
+                }
+                if generation < POOL_SLOTS {
+                    assert!(queues.lease.is_some());
+                    cached.push((queues.id, queues.gpu_va()));
+                } else {
+                    assert!(queues.lease.is_none(), "capacity must fall back to uncached queues");
+                }
+                drop(queues);
+                crate::channel::publish();
+                crate::channel::consume(1);
+            }
+            pool.stop_after_firmware();
+            assert!(cached.iter().all(|&(id, _)| unmapped(id)));
+        }
+        println!("cached queues: distinct backing until firmware stop under both fence policies");
     }
 
     /// Each return class decides the fence; reuse never waits on a met fence.
@@ -782,7 +838,7 @@ pub mod now {
                         let inner = pool.inner.lock();
                         let begin = Family::WorkState as usize * POOL_SLOTS;
                         (inner.reserved[1], inner.returned[begin..begin + POOL_SLOTS].iter().flatten()
-                            .any(|e| e.fence <= witnessed))
+                            .any(|e| e.ready(witnessed)))
                     };
                     let object = work_state(&pool, &alloc);
                     match expected.remove(&object.id) {
@@ -879,6 +935,7 @@ pub mod now {
             fn fail(&self, err: i32) { self.0.store(err, Ordering::Release); }
         }
         pub struct WorkStorage { pub object: PooledObject }
+        pub struct Kill;
 @PAGES@
         pub struct Context {
             work: Arc<Mutex<WorkStorage>>,
@@ -888,6 +945,7 @@ pub mod now {
             scheduler: Arc<SchedulerStorage>,
             hold: Arc<mmu::ContextHold>,
             qos: Arc<QosLease>,
+            kill: Arc<Kill>,
             kill_published: core::sync::atomic::AtomicBool,
             stampless_drained: core::sync::atomic::AtomicBool,
             status: Arc<VmStatus>,
@@ -913,7 +971,7 @@ pub mod now {
             let (id, work_base, work_mark) = (object.id, object.gpu_va(), object.return_mark());
             let context = Arc::new(Context {
                 work: Arc::new(Mutex::new(WorkStorage { object })), work_base, work_mark, exposure,
-                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease),
+                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease), kill: Arc::new(Kill),
                 kill_published: core::sync::atomic::AtomicBool::new(false),
                 stampless_drained: core::sync::atomic::AtomicBool::new(false),
                 status: Arc::new(VmStatus::new()),
@@ -1169,6 +1227,7 @@ fn work_states_pin_prevents_same_context_reuse() {
 fn main() {
     work_states_pin_prevents_same_context_reuse();
     work_states_used_sees_concurrent_pin();
+    now::cached_queue_lifetimes();
     now::uncached_pooled();
     now::return_classes();
     now::full_family();
@@ -1212,10 +1271,13 @@ def source_rules(context, observation, tree):
     assert 'fw::WorkNode::new(self.object.gpu_va() + counter as u64, word)' in context
     # A release is marked only where retain_linked_work found a clean, unkilled, empty-list context.
     linked = block(context, '    pub(crate) fn retain_linked_work(')
-    assert re.search(r'if linked\s+\|\| self\.kill_published\(\)\s+\|\| self\.stampless_drained\(\)\s+\|\| self\.status\.get\(\) != 0\s+\{\n'
-                     r'\s+self\.work\.lock\(\)\.object\.retain_until_stop\(pool\);\n'
-                     r'\s+\} else if let Some\(mark\) = &self\.work_mark \{\n'
-                     r'\s+mark\.released\(super::channel::control_witnessed\(\)\);', linked), linked
+    assert re.search(r'let dirty = self\.kill_published\(\)\s+\|\| self\.stampless_drained\(\)\s+\|\| self\.status\.get\(\) != 0;\s+'
+                     r'let mut work = self\.work\.lock\(\);\s+'
+                     r'if linked \|\| \(dirty && work\.object\.cached_prefix\(\) != 0\) \{\s+'
+                     r'work\.object\.retain_until_stop\(pool\);\s+'
+                     r'\} else if !dirty \{\s+'
+                     r'if let Some\(mark\) = &self\.work_mark \{\s+'
+                     r'mark\.released\(super::channel::control_witnessed\(\)\);', linked), linked
     assert context.count('.released(') == 1 and context.count('.retain()') == 1
     # The non-marking address only feeds comparisons with the host's own reads.
     users = []
@@ -1242,8 +1304,8 @@ def source_rules(context, observation, tree):
     print('source: records and commands mark the work state; only a consumed empty-list release releases it')
 
 
-def cache_policy(context, compute, memory, runtime, render):
-    """The firmware-cached prefix and recovery retention policy each pooled G17 object family gets."""
+def cache_policy(context, compute, memory, runtime, render, prepare):
+    """The firmware-cached prefix and recovery retention policy each pooled G17 object family gets. Returns the failures."""
     failures = []
 
     def need(text, pattern, what):
@@ -1258,9 +1320,10 @@ def cache_policy(context, compute, memory, runtime, render):
     # Compute descriptors: uncached on M5, cached on G17P.
     need(compute, r'Family::Descriptor,\s*size,\s*if alloc\.uat\.is_m5\(\) \{ 0 \} else \{ size \},',
          'compute descriptors: M5 uncached, G17P cached')
-    # A compute queue recycled after kill or quarantine retains its descriptor ring until stop.
+    # A compute queue recycled after kill or quarantine retains a cached descriptor ring until stop.
     need(compute, r'pub\(crate\) fn retain_ring_until_stop\(&mut self, pool: &Arc<Pool>\) \{\s*'
          r'if let Some\(ring\) = self\.graph\.ring\.as_mut\(\) \{\s*'
+         r'if ring\.object\.cached_prefix\(\) != 0 \{\s*'
          r'ring\.object\.retain_until_stop\(pool\);', 'compute retain_ring_until_stop helper')
     need(runtime, r'if queue\.recycle_killed\(\)\? \|\| queue\.recycle_quarantined_idle\(\)\? \{\s*'
          r'queue\.retain_ring_until_stop\(&self\.pool\);', 'recycled compute queues retain descriptor ring until stop')
@@ -1269,20 +1332,30 @@ def cache_policy(context, compute, memory, runtime, render):
          'compute graph uncached')
     if 'Family::QueueState' in compute:
         failures.append('compute graph not pooled')
-    # Render queue records, retargeted and bound to work slots in place, stay uncached.
-    need(memory, r'Family::QueueState,\s*GRAPH_SIZE,\s*0,\s*prot,', 'render queue records uncached')
+    # Render queue records: uncached on M5, the record pages cached on G17P.
+    need(memory, r'Family::QueueState,\s*graph_size,\s*if m5 \{ 0 \} else \{ RECORD_BYTES \},\s*prot,',
+         'render queue records: M5 uncached, G17P cached')
+    # A G17P record is never stored to after a kick named it. The work slot is stored only
+    # while the graph has none, and a different one is refused.
+    slot = block(memory, 'pub(super) fn bind_work_slot(')
+    need(slot, r'Some\(bound\) if bound != slot => return Err\(EINVAL\),\s*Some\(_\) => \{\}\s*None => \{'
+         r'[^}]*\+ WORK_SLOT\)\?\s*\.store\(slot, Ordering::Relaxed\);\s*\}\s*'
+         r'self\.graph\.work_slot = Some\(slot\);',
+         'render work slot stored only before the first kick')
+    if len(re.findall(r'WORK_SLOT\)', memory)) != 1 or 'write_unaligned' in memory:
+        failures.append('render queue records stored outside the first work-slot binding')
+    # Only the same context keeps a graph; any other gets new records.
+    need(prepare, r'let foreign = !Arc::ptr_eq\(pair\.context\(\), &self\.context\);', 'new graph per context')
+    need(render, r'let keep_graph = Arc::ptr_eq\(self\.context\(\), &context\);', 'graph kept per context')
+    # The render channel of a pair keeps the slot its records carry.
+    need(render, r'let required = self\.memory\.graph\.work_slot;\s*'
+         r'let work_slot = work\.render_channel\(self\.slot, required,', 'render channel keeps the work slot')
     # Stampless render retains its WorkStateLease until post-maintenance stamps arrive,
-    # and every unstamped drain path pins the slot via pin_until_stop() (same-context + cross-context).
-    need(render, r'if stampless \{[^}]*front\.stamps_owed_work = Some\(front\.packet\.completion\.work_state\(\)\?\);[^}]*\}\s*defer\(Deferred::Retired\(',
+    # and pair-wide drain without covering stamps pins the slot via pin_until_stop().
+    need(render, r'if stampless \|\| at != 0 \{[^}]*front\.stamps_owed_work = Some\(front\.packet\.completion\.work_state\(\)\?\);[^}]*\}\s*host\.with_render_lock\(\|\| front\.packet\.completion\.note_render_executed\(\)\);\s*defer\(Deferred::Retired\(',
          'stampless render retains WorkStateLease across stamps_owed')
-    need(render, r'if active\.stamps_owed \{\s*if let Some\(work\) = &active\.stamps_owed_work \{\s*work\.pin_until_stop\(\);',
-         'stampless render drain pins WorkStateLease until stop')
-    need(render, r'fn fail_dropped\([\s\S]*?work\.pin_until_stop\(\);',
-         'fail_dropped pins WorkStateLease until stop')
-    need(render, r'fn settle_interrupted_front\([\s\S]*?work\.pin_until_stop\(\);',
-         'settle_interrupted_front pins WorkStateLease until stop')
-    need(render, r'fn fail_after_observation\([\s\S]*?work\.pin_until_stop\(\);',
-         'fail_after_observation pins WorkStateLease until stop')
+    need(render, r'if lagging \{\s*if owed \{\s*if let Some\(work\) = &active\.stamps_owed_work \{\s*work\.pin_until_stop\(\);',
+         'stampless render drain pins WorkStateLease until stop when stamps lag')
     need(context, r'pub\(crate\) fn pin_until_stop\(&self\) \{\s*self\.pinned\.store\(true, Ordering::Release\);\s*self\.context\.note_stampless_drain\(\);\s*\}',
          'WorkStateLease::pin_until_stop sets pinned and stampless_drained')
     need(context, r'if self\.pinned\.load\(Ordering::Acquire\) \{\s*self\.context\.pin_state\(word, engine\);',
@@ -1305,23 +1378,27 @@ def main():
                           check=True, capture_output=True, text=True).stdout
     # BASE's decisions with reuse limited to met fences: a full family never overruns.
     base = replace(base_text, 'Some((index, _, ready)) if ready || !room => {', 'Some((index, _, ready)) if ready => {')
+    # BASE predates uncached queue state. A zero prefix keeps its lease and needs no conversion.
+    base = replace(base, 'if !reserved {\n            return Ok(result);',
+                   'if !reserved || prefix == 0 {\n            return Ok(result);')
     source_rules(ctx, observation, DRIVER)
 
     policy = {'context': ctx, 'compute': (DRIVER / 'g17/queue/compute.rs').read_text(),
               'memory': (DRIVER / 'g17/queue/render/memory.rs').read_text(),
               'runtime': (DRIVER / 'g17/runtime.rs').read_text(),
-              'render': (DRIVER / 'g17/queue/render.rs').read_text()}
+              'render': (DRIVER / 'g17/queue/render.rs').read_text(),
+              'prepare': (DRIVER / 'g17/runtime/render/prepare.rs').read_text()}
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         where, old, new = MUTATIONS[args.mutation]
         policy[where[len('policy-'):]] = replace(policy[where[len('policy-'):]], old, new)
     failures = cache_policy(policy['context'], policy['compute'], policy['memory'],
-                            policy['runtime'], policy['render'])
+                            policy['runtime'], policy['render'], policy['prepare'])
     for failure in failures:
         print(f'FAIL line 0: cache policy: {failure}')
     if failures:
         return 1
     print('cache policy: in-place rewritten records uncached everywhere; work nodes cached on every G17; '
-          'compute descriptors cached on G17P only')
+          'compute descriptors and render queue records uncached on M5 and cached on G17P, render records never rewritten')
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         return 0
 

@@ -33,8 +33,341 @@ static void dcp_t6041_wake_shown_swap(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_wake_swap_shown(dcp, &mark, &swap));
 }
 
+/*
+ * Verify T6041 s2idle no-op guards when host-stop is disabled or when the
+ * internal DCP is already down, ensuring no double-stop or state corruption.
+ */
+static void dcp_t6041_s2idle_guards(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	bool saved_stop = dcp_sleep_host_stop;
+	struct apple_dcp *saved_host = dcp_t6041_host;
+	bool saved_down = dcp_t6041_down;
+	bool saved_words = dcp_t6041_words;
+	bool saved_int_down = dcp_t6041_internal_down;
+	bool saved_int_words = dcp_t6041_internal_words;
+	bool saved_s2idle = dcp_t6041_s2idle_down;
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	mutex_init(&host->s2r_prewarm_lock);
+	host->sleep_host_stop = true;
+
+	/* Without host-stop enabled, s2idle start/stop are clean no-ops. */
+	WRITE_ONCE(dcp_sleep_host_stop, false);
+	WRITE_ONCE(dcp_t6041_host, NULL);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(true), 0);
+
+	/* Missing main_chain or fw-27 A500 tag must bail out before stopping firmware. */
+	WRITE_ONCE(dcp_sleep_host_stop, true);
+	WRITE_ONCE(dcp_t6041_host, host);
+	WRITE_ONCE(dcp_t6041_down, false);
+	WRITE_ONCE(dcp_t6041_internal_down, false);
+	dcp_t6041_internal_words = false;
+	dcp_t6041_s2idle_down = false;
+	host->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(false), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_s2idle_down);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+
+	/* When internal DCP and power words are already down, s2idle stop skips. */
+	WRITE_ONCE(dcp_sleep_host_stop, true);
+	WRITE_ONCE(dcp_t6041_host, host);
+	WRITE_ONCE(dcp_t6041_down, false);
+	dcp_t6041_words = false;
+	WRITE_ONCE(dcp_t6041_internal_down, true);
+	dcp_t6041_internal_words = true;
+	dcp_t6041_s2idle_down = false;
+
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(false), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_s2idle_down);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_internal_words);
+
+	/* Resume when s2idle did not take internal down leaves it untouched. */
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(true), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_internal_words);
+
+	/* Host release resets all T6041 power-state flags cleanly. */
+	dcp_t6041_s2idle_down = true;
+	WRITE_ONCE(dcp_t6041_down, true);
+	dcp_t6041_words = true;
+	dcp_t6041_host_release(host);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_sleep_host_stop));
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(dcp_t6041_host), NULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_down));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_words);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_internal_words);
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_s2idle_down);
+
+	WRITE_ONCE(dcp_sleep_host_stop, saved_stop);
+	WRITE_ONCE(dcp_t6041_host, saved_host);
+	WRITE_ONCE(dcp_t6041_down, saved_down);
+	dcp_t6041_words = saved_words;
+	WRITE_ONCE(dcp_t6041_internal_down, saved_int_down);
+	dcp_t6041_internal_words = saved_int_words;
+	dcp_t6041_s2idle_down = saved_s2idle;
+}
+
+static void dcp_t6041_wake_test_noop_work(struct work_struct *work)
+{
+}
+
+struct dcp_t6041_start_hw_stub_ctx {
+	unsigned int calls;
+	int ret;
+	bool clear_internal_down;
+};
+
+static struct dcp_t6041_start_hw_stub_ctx *dcp_t6041_start_hw_stub_cur;
+
+static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp)
+{
+	struct dcp_t6041_start_hw_stub_ctx *ctx = dcp_t6041_start_hw_stub_cur;
+
+	ctx->calls++;
+	if (!ctx->ret || ctx->clear_internal_down) {
+		WRITE_ONCE(dcp->crashed, false);
+		WRITE_ONCE(dcp->ext_dead, false);
+		WRITE_ONCE(dcp->s2r_fw_down, false);
+		WRITE_ONCE(dcp_t6041_internal_down, false);
+		dcp_t6041_internal_words = false;
+	}
+	return ctx->ret;
+}
+
+/*
+ * Verify T6041 runtime DPMS gating and suspend/resume serialization:
+ * - dcp_t6041_dpms_capable() requires sleep_host_stop, main_chain, and on
+ *   firmware 27.x a method table containing dcpep_unnamed_500.
+ * - dcp_dpms_power_cycles() refuses while a system sleep target is active.
+ * - Suspending and resuming (s2idle or deep) while dpms_powered_off stays set
+ *   keeps internal DCP down until DPMS on, unless crashed is set.
+ * - Runtime DPMS on clears dpms_powered_off so a later sleep does not skip
+ *   resume with crashed left set.
+ */
+static void dcp_t6041_dpms_policy(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct dcp_t6041_chain main_chain = { .is_main = true, .name = "disp0" };
+	struct device dev = {};
+	const struct dcp_method_entry *methods = iomfb_v27_methods("27.2.0");
+	struct dcp_t6041_start_hw_stub_ctx stub_ctx = {};
+	bool saved_stop = dcp_sleep_host_stop;
+	struct apple_dcp *saved_host = dcp_t6041_host;
+	bool saved_down = dcp_t6041_down;
+	bool saved_words = dcp_t6041_words;
+	bool saved_int_down = dcp_t6041_internal_down;
+	bool saved_int_words = dcp_t6041_internal_words;
+	bool saved_s2idle = dcp_t6041_s2idle_down;
+#ifdef CONFIG_SUSPEND
+	suspend_state_t saved_pm = pm_suspend_target_state;
+#endif
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, methods);
+	mutex_init(&host->s2r_prewarm_lock);
+	INIT_WORK(&host->s2r_prewarm_work, dcp_t6041_wake_test_noop_work);
+	INIT_DELAYED_WORK(&host->s2r_prewarm_off_wq, dcp_t6041_wake_test_noop_work);
+	dev_set_drvdata(&dev, host);
+	host->dev = &dev;
+	host->rtk = (struct apple_rtkit *)0x1;
+	host->fw_compat = DCP_FIRMWARE_V_27_0;
+
+	dcp_t6041_start_hw_stub_cur = &stub_ctx;
+	kunit_activate_static_stub(test, dcp_t6041_start_internal_hw,
+				   dcp_t6041_start_internal_hw_stub);
+
+	WRITE_ONCE(dcp_sleep_host_stop, true);
+	WRITE_ONCE(dcp_t6041_host, host);
+	WRITE_ONCE(dcp_t6041_down, false);
+	dcp_t6041_words = false;
+#ifdef CONFIG_SUSPEND
+	pm_suspend_target_state = PM_SUSPEND_ON;
+#endif
+
+	/* Missing sleep_host_stop, main_chain, or v27_methods -> not capable. */
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
+	host->sleep_host_stop = true;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
+	host->t6041_power.main_chain = &main_chain;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dpms_capable(host));
+	host->v27_methods = methods;
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
+	/* T6040 (M4 Pro) has the same display-power block: capable too. */
+	host->t6041_power.t6040 = true;
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
+	host->t6041_power.t6040 = false;
+	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_cycles(host));
+
+#ifdef CONFIG_SUSPEND
+	/* Active system suspend target suppresses runtime DPMS power cycling. */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_FALSE(test, dcp_dpms_power_cycles(host));
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_FALSE(test, dcp_dpms_power_cycles(host));
+	pm_suspend_target_state = PM_SUSPEND_ON;
+#endif
+
+	/* Deep-sleep and s2idle keep a healthy DPMS-off panel powered off. */
+	WRITE_ONCE(host->crashed, false);
+	host->dpms_powered_off = true;
+	WRITE_ONCE(host->s2r_fw_down, true);
+	WRITE_ONCE(dcp_t6041_internal_down, true);
+	dcp_t6041_internal_words = true;
+	dcp_t6041_s2idle_down = false;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(false), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_s2idle_down);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(true), 0);
+	KUNIT_EXPECT_EQ(test, stub_ctx.calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_s2idle_down);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_internal_words);
+	KUNIT_EXPECT_TRUE(test, host->dpms_powered_off);
+
+	dcp_t6041_s2idle_down = true;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(true), 0);
+	KUNIT_EXPECT_EQ(test, stub_ctx.calls, 0U);
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_s2idle_down);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_internal_words);
+	KUNIT_EXPECT_TRUE(test, host->dpms_powered_off);
+
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start_one(&dev, NULL), 0);
+	KUNIT_EXPECT_EQ(test, stub_ctx.calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_internal_words);
+	KUNIT_EXPECT_TRUE(test, host->dpms_powered_off);
+
+	/*
+	 * Firmware-27 soft DPMS must be a no-op once T6041 DPMS has powered
+	 * the coprocessor off, even with crashed clear so DPMS-on can pass
+	 * dcp_crtc_atomic_check().
+	 */
+	WRITE_ONCE(host->crashed, false);
+	WRITE_ONCE(host->ext_dead, false);
+	WRITE_ONCE(host->pipe_enabled_h17p, true);
+	host->hw.adopt_live_session = true;
+	scoped_guard(mutex, &host->s2r_prewarm_lock)
+		dcp_v27_dpms_off_locked(host);
+	KUNIT_EXPECT_FALSE(test, host->v27_dpms_soft_off);
+
+	/*
+	 * Runtime DPMS on restarts internal hardware and clears dpms_powered_off
+	 * so a later system sleep does not stop with dpms=false (setting
+	 * crashed=true) and then skip resume.
+	 */
+	stub_ctx.calls = 0;
+	stub_ctx.ret = 0;
+	stub_ctx.clear_internal_down = false;
+	host->dpms_powered_off = true;
+	WRITE_ONCE(host->s2r_fw_down, true);
+	WRITE_ONCE(dcp_t6041_internal_down, true);
+	dcp_t6041_internal_words = true;
+	dcp_dpms_power_on(host);
+	KUNIT_EXPECT_EQ(test, stub_ctx.calls, 1U);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->s2r_fw_down));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->crashed));
+
+	/*
+	 * If a previous DPMS on failed after warm restart (internal_down clear,
+	 * ret != 0), dpms_powered_off must be cleared so the next sleep stops
+	 * and restarts the running firmware instead of skipping resume.
+	 */
+	stub_ctx.calls = 0;
+	stub_ctx.ret = -ETIMEDOUT;
+	stub_ctx.clear_internal_down = true;
+	host->dpms_powered_off = true;
+	WRITE_ONCE(host->s2r_fw_down, true);
+	WRITE_ONCE(dcp_t6041_internal_down, true);
+	dcp_dpms_power_on(host);
+	KUNIT_EXPECT_EQ(test, stub_ctx.calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+
+	/*
+	 * If crashed is set alongside dpms_powered_off and internal_down
+	 * (e.g. an earlier DPMS on failed before warm restart), deep-sleep and
+	 * s2idle resume must restart internal hardware and clear crashed so
+	 * dcp_crtc_mode_fixup() does not reject every later modeset.
+	 */
+	stub_ctx.calls = 0;
+	stub_ctx.ret = 0;
+	stub_ctx.clear_internal_down = false;
+	WRITE_ONCE(host->crashed, true);
+	WRITE_ONCE(host->ext_dead, true);
+	host->dpms_powered_off = true;
+	WRITE_ONCE(host->s2r_fw_down, true);
+	WRITE_ONCE(dcp_t6041_internal_down, true);
+	dcp_t6041_internal_words = true;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start_one(&dev, NULL), 0);
+	KUNIT_EXPECT_EQ(test, stub_ctx.calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->ext_dead));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+
+	/*
+	 * Simulate an early DPMS-on timeout that leaves internal_down,
+	 * internal_words, dpms_powered_off, and crashed set while
+	 * dcp_t6041_internal_start_locked() cleared s2idle_down: the next
+	 * s2idle suspend must arm recovery so s2idle resume restarts internal
+	 * hardware and clears crashed.
+	 */
+	stub_ctx.calls = 0;
+	stub_ctx.ret = -ETIMEDOUT;
+	stub_ctx.clear_internal_down = false;
+	WRITE_ONCE(host->crashed, false);
+	WRITE_ONCE(host->ext_dead, false);
+	host->dpms_powered_off = true;
+	WRITE_ONCE(host->s2r_fw_down, true);
+	WRITE_ONCE(dcp_t6041_internal_down, true);
+	dcp_t6041_internal_words = true;
+	dcp_t6041_s2idle_down = false;
+	dcp_dpms_power_on(host);
+	KUNIT_EXPECT_EQ(test, stub_ctx.calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_internal_words);
+	KUNIT_EXPECT_TRUE(test, host->dpms_powered_off);
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_s2idle_down);
+
+	stub_ctx.calls = 0;
+	stub_ctx.ret = 0;
+	WRITE_ONCE(host->ext_dead, true);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(false), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_s2idle_down);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_s2idle(true), 0);
+	KUNIT_EXPECT_EQ(test, stub_ctx.calls, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_s2idle_down);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->crashed));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(host->ext_dead));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp_t6041_internal_down));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_internal_words);
+	KUNIT_EXPECT_FALSE(test, host->dpms_powered_off);
+
+	dcp_t6041_start_hw_stub_cur = NULL;
+#ifdef CONFIG_SUSPEND
+	pm_suspend_target_state = saved_pm;
+#endif
+	WRITE_ONCE(dcp_sleep_host_stop, saved_stop);
+	WRITE_ONCE(dcp_t6041_host, saved_host);
+	WRITE_ONCE(dcp_t6041_down, saved_down);
+	dcp_t6041_words = saved_words;
+	WRITE_ONCE(dcp_t6041_internal_down, saved_int_down);
+	dcp_t6041_internal_words = saved_int_words;
+	dcp_t6041_s2idle_down = saved_s2idle;
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
+	KUNIT_CASE(dcp_t6041_s2idle_guards),
+	KUNIT_CASE(dcp_t6041_dpms_policy),
 	{}
 };
 
