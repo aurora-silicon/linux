@@ -1470,16 +1470,41 @@ static int isp_test_fd_cmd_stub(struct apple_isp *isp, void *args, u32 insize,
 	return 0;
 }
 
+static void isp_test_free_ctrl_handler(void *ptr)
+{
+	v4l2_ctrl_handler_free(ptr);
+}
+
 static void isp_test_face_detection_gate(struct kunit *test)
 {
 	static const struct apple_isp_hw hw_legacy = {
 		.fw_abi = ISP_FW_ABI_LEGACY,
 	};
+	static const struct v4l2_ctrl_config cfg = {
+		.id = V4L2_CID_APPLE_ISP_FACE_DETECTION,
+		.name = "Face Detection",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.max = 1,
+		.step = 1,
+		.def = 1,
+	};
 	struct apple_isp *isp = isp_test_capture_alloc(test);
 	unsigned int enables = 0;
 
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 1);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_free_ctrl_handler,
+							&isp->ctrl_handler), 0);
 	test->priv = &enables;
 	kunit_activate_static_stub(test, isp_cmd_send, isp_test_fd_cmd_stub);
+
+	/* Without the control (no ANE link possible), it stays off. */
+	isp->ane_set = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 0);
+
+	isp->face_detect = v4l2_ctrl_new_custom(&isp->ctrl_handler, &cfg, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->face_detect);
 
 	/* No ANE endpoint: the firmware has no networks to find faces with. */
 	isp->ane_set = false;
@@ -1498,6 +1523,13 @@ static void isp_test_face_detection_gate(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
 	KUNIT_EXPECT_EQ(test, enables, 1);
 	isp->ane_failed = false;
+
+	/* Turned off from userspace. */
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 0), 0);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 1), 0);
 
 	/* Older firmware is left as it was. */
 	isp->hw = &hw_legacy;

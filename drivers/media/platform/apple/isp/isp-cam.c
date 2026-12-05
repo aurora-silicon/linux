@@ -1457,15 +1457,16 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
 /*
  * The H17 firmware finds faces with networks it runs on the ANE, from the
  * same ispane file as MLVNR, and its AE weighs them. It needs the ANE
- * endpoint; it is enabled with the channel's setup and started once the
- * channel runs.
+ * endpoint and the face detection control (on by default); it is enabled
+ * with the channel's setup and started once the channel runs.
  */
 static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 {
 	int err;
 
 	isp->face_detection = false;
-	if (isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp))
+	if (isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp) ||
+	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
 		return 0;
 
 	err = isp_cmd_ch_face_detection_enable(isp, ch);
