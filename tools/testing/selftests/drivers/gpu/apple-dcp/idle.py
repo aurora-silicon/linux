@@ -39,8 +39,6 @@ typedef uint64_t u64; typedef int64_t s64; typedef int64_t ktime_t;
 #define lock_map_acquire_try(x) ((void)0)
 #define lock_map_release(x) ((void)0)
 #define trace_suspend_resume(...) ((void)0)
-#define WARN_ON(x) ((x)?(warnings++,1):0)
-#define WARN_ON_ONCE(x) WARN_ON(x)
 #define pr_err(...) ((void)0)
 #define for_each_cpu(cpu,mask) for(cpu=0;cpu<(mask)->count;cpu++)
 #define per_cpu(v,cpu) v[cpu]
@@ -53,6 +51,13 @@ struct cpuidle_device {int cpu; ktime_t next_hrtimer; struct cpuidle_state_usage
 static struct cpumask possible={6}; static const struct cpumask *cpu_possible_mask=&possible;
 static struct cpuidle_device cpuidle_dev[6];
 static int current, irq[6], warnings, wfi, deep, pm, pm_fail, reg_fail=-1, drv_fail;
+static bool warn_on(bool condition)
+{
+    warnings += condition;
+    return condition;
+}
+#define WARN_ON(x) warn_on(x)
+#define WARN_ON_ONCE(x) WARN_ON(x)
 static int registered[6], unregistered, rcu[6], frozen, stopped[6], online=6;
 static int tick_freeze_depth, tick_freeze_lock, tick_freeze_map, system_state;
 static int tk_suspend, tk_resume, local_suspend, local_resume, sched_suspend, sched_resume;
@@ -133,7 +138,7 @@ int main(void){
     check(apple_idle_driver.state_count==(EXPECT_FIXED?2:1));
     check(find_deepest_state(&apple_idle_driver,&cpuidle_dev[0],100000,0,true)==expected);
     check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==expected);
-    check(tick_freeze_depth==0&&!frozen);check(deep==0&&pm==0);
+    check(tick_freeze_depth==0&&!frozen&&system_state==SYSTEM_RUNNING);check(deep==0&&pm==0);
     check(local_suspend==expected&&local_resume==expected);
     if(EXPECT_FIXED){
         check(apple_idle_driver.states[1].enter==apple_enter_wfi_park);
