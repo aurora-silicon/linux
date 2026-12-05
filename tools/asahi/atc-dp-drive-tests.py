@@ -77,8 +77,9 @@ enum { ATCPHY_GENERATION_T8103, ATCPHY_GENERATION_T8122, ATCPHY_GENERATION_T8132
 enum { APPLE_ATCPHY_MODE_OFF, APPLE_ATCPHY_MODE_DP, APPLE_ATCPHY_MODE_USB3_DP };
 struct phy_configure_opts_dp { u32 link_rate, lanes, voltage[4], pre[4]; bool set_rate, set_lanes, set_voltages; };
 union phy_configure_opts { struct phy_configure_opts_dp dp; };
-struct hw { int gen; bool has_t8140_dp, dp_t8122; };
-struct apple_atcphy { const struct hw *hw; void *dev; int mode; int lock; };
+#define READ_ONCE(x) (x)
+struct hw { int gen; bool has_t8140_dp, dp_t8122, restore_after_pd_off; };
+struct apple_atcphy { const struct hw *hw; void *dev; int mode; int lock; bool pd_was_off; struct { bool prepared; } cio_sleep; struct { u32 rate, pairs; bool pll; } dp_t8122; };
 struct phy { struct apple_atcphy *a; };
 static struct apple_atcphy *phy_get_drvdata(struct phy *p) { return p->a; }
 static bool dp_on;
