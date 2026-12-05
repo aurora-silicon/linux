@@ -2016,6 +2016,17 @@
 				<&ps_ane_base>, <&ps_ane_set1>, <&ps_ane_set2>,
 				<&ps_ane_set3>, <&ps_ane_set4>;
 			mboxes = <&ane_mbox>;
+			/*
+			 * For a boot loader preload hand-off (macOS 27.2 stubs),
+			 * from the J473 27.2 ADT: ane-type and dart-ane
+			 * dapf-instance-0, inclusive CPU addresses, in record
+			 * order. The legacy disk loader ignores them.
+			 */
+			apple,ane-type = <0x80>;
+			apple,dapf-ranges = /bits/ 64 <0x22b45c000 0x22b45c003>,
+					    /bits/ 64 <0x23b70c000 0x23b70c03b>,
+					    /bits/ 64 <0x23b7004a8 0x23b7004ab>,
+					    /bits/ 64 <0x206468000 0x206468003>;
 		};
 
 		dispext0_dart: iommu@271304000 {

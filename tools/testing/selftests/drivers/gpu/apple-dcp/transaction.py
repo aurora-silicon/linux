@@ -88,7 +88,7 @@ def controls(ROOT):
     static int dcp_dpxbar_preselect(struct mux_control *m,int s) { (void)m;(void)s;return 0; }
     static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { (void)m;(void)s;return 0; }
     static int __attribute__((unused)) apple_atc_dp_tunnel_rate(void *p,unsigned n,unsigned rate) { (void)p;(void)n;(void)rate;return 0; }
-    static int xbar_error,xbar_calls;
+    static int xbar_error __attribute__((unused)),xbar_calls;
 static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar_calls++;return xbar_error; }
     static int mux_control_select(struct mux_control *m,unsigned n) { (void)m;(void)n;return 0; }
     static void dpavservep_detach(struct apple_dcp *d) { (void)d; }
@@ -98,7 +98,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static unsigned int __attribute__((unused)) dcp_hybrid_fails;
     static void dcp_firmware_metadata_connection(struct apple_dcp *d,unsigned n,bool c) { (void)d;(void)n;(void)c; }
     static bool dcp_typec_keep_order(void) { return false; }
-    static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
+    static __attribute__((unused)) struct apple_dcp_typec_route *dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_free_route(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static int connect_calls;
     static int dcp_dptx_connect_oob(void *dev,unsigned n) { (void)dev;(void)n;connect_calls++;display.external_cable=true;display.dptxport[0].connected=true;display.typec_cable_connected=true;connector.connected=true;return 0; }
@@ -123,6 +123,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int sink_irqs;
     static void __attribute__((unused)) dcp_dptx_sink_irq(struct apple_dcp *d) { (void)d;sink_irqs++; }
     static bool __attribute__((unused)) iomfb_v14_7_external_failed(struct apple_dcp *d) { (void)d;assert(!"T6030 external state");return false; }
+    static void __attribute__((unused)) iomfb_m4_ext_idle_release(struct apple_dcp *d) { (void)d; }
     /* fw_compat is UNKNOWN here: never H17P, 14.7 or 26.6. */
     #ifndef DCP_FIRMWARE_H17P
     #define DCP_FIRMWARE_H17P 5
@@ -456,6 +457,8 @@ def probe(root):
 #define TPS_MODE_DBMA 3
 #define TPS_REG_VID 0
 #define TPS_REG_INT_MASK1 1
+#define APPLE_CD_REG_INT_POWER_STATUS_UPDATE (1ULL << 9)
+#define APPLE_CD_REG_INT_STATUS_UPDATE (1ULL << 8)
 #define TPS_STATUS_PLUG_PRESENT 1
 #define GPIOD_OUT_LOW 0
 #include <stdint.h>

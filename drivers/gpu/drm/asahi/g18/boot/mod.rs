@@ -37,9 +37,8 @@
 //! The GFX/GFX1 mailbox providers exist only when the loader enabled their
 //! nodes, which it does together with the firmware receipt. A missing
 //! provider is reported and turned into ENODEV, never EPROBE_DEFER, so the
-//! driver core cannot re-run a stage in a deferral loop. The providers
-//! receive by polling unless `apple_mailbox.ascwrap_v8_rx_irq=1` (REQUIRES
-//! USER APPROVAL), so no GPU mailbox interrupt is enabled by default.
+//! driver core cannot re-run a stage in a deferral loop. Like the other
+//! ASC mailboxes, a provider receives by interrupt while it is started.
 //!
 //! Safety rules this module follows:
 //! - Every SGX or ASC wrapper MMIO read follows a PSD read of that block that
@@ -1893,6 +1892,53 @@ fn stage_psd_power_on(pdev: &platform::Device<Core<'_>>, probe: &T8152Probe, ser
     }
     dev_info!(dev, "G18_PSD stage {} done; service {} left in state {}, no firmware touched; ENODEV\n",
         probe.stage, service.service_id(), active_state);
+    Ok(())
+}
+
+/// Power on any GPU PMGR2 PSD services still in cold idle, in native order
+/// (sgx 3, gfx1-asc 82, gfx-asc 81), for the default DRM stage (stage 10).
+/// Already-active services are left untouched; any service in an unexpected
+/// state, or a disabled/refused mailbox provider, fails before any PSD write.
+pub(crate) fn ensure_psd_powered(pdev: &platform::Device<Core<'_>>) -> Result {
+    let dev: &kernel::device::Device<Core<'_>> = pdev.as_ref();
+    let blocks = map_psd_blocks(pdev)?;
+    let mut samples = [regs::T8152PsdSample { service: regs::T8152PsdService::Sgx, state: 0, ack: 0 }; 3];
+    for (slot, block) in samples.iter_mut().zip(blocks.iter()) {
+        *slot = block.sample()?;
+    }
+    if samples.iter().all(|sample| sample.powered()) {
+        return Ok(());
+    }
+    for sample in samples.iter() {
+        if !sample.powered() && sample.power_state() != PSD_STATE_IDLE {
+            dev_err!(dev, "G18_PSD refused: service {} is neither active nor cold idle (state {})\n",
+                sample.service.service_id(), sample.power_state());
+            return Err(EBUSY);
+        }
+    }
+    for role in G18Role::ALL {
+        let provider = G18Provider::get(dev, role)
+            .map_err(|error| no_probe_defer(dev, role.name(), "mailbox", error))?;
+        let lifecycle = provider.validate(dev)?;
+        if lifecycle.missing != 0 || provider.require_safe_cpu_lifecycle().is_err() {
+            dev_err!(dev, "G18 {} provider lifecycle missing={:#x}: CPU control refused before PSD power-on\n",
+                role.name(), lifecycle.missing);
+            return Err(EPERM);
+        }
+    }
+    // Native power-on order: sgx (3), gfx1-asc (82), gfx-asc (81).
+    for index in [0, 2, 1] {
+        let block = &blocks[index];
+        let service = block.service;
+        if samples[index].powered() {
+            continue;
+        }
+        claim_psd_request(dev, psd_request_bit(service))?;
+        let active_state = service.active_state();
+        dev_info!(dev, "G18_PSD stage 10: powering on service {} (request={})\n",
+            service.service_id(), active_state);
+        block.request(active_state).and_then(|()| wait_psd_state(pdev, block, active_state))?;
+    }
     Ok(())
 }
 

@@ -424,6 +424,12 @@ impl Factory {
         }
     }
 
+    /// Initializes a private [`Objects`] set directly into `dst` so large callers never stage it
+    /// on the kernel stack.
+    pub(crate) fn objects_into(&self, vm: &mmu::Vm, dst: &mut core::mem::MaybeUninit<Objects>) {
+        dst.write(self.objects(vm));
+    }
+
     /// Allocates firmware-only and context-0 lower-alias objects with no client VM binding.
     pub(crate) fn fw_objects(&self) -> Objects {
         Objects {
@@ -501,6 +507,15 @@ impl Factory {
 
     pub(crate) fn pb_record_pool(&self) -> &Arc<super::resources::PbRecordPool> {
         &self.pb_record_pool
+    }
+
+    /// The device-lifetime UMA manager records of hardware compute UMA slot `k`, shared by every
+    /// VM whose shared compute UMA uses slot `k`.
+    pub(crate) fn compute_uma_records(
+        &self,
+        k: usize,
+    ) -> Result<[Arc<FwObject>; super::slots::UMA_RECORDS]> {
+        self.compute_cmds.uma_records(self, k)
     }
 }
 

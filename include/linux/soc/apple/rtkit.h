@@ -350,6 +350,7 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
  * goes. Safe with interrupts off, and apple_rtkit_warm_restart() sets it again.
  */
 void apple_rtkit_mailbox_recv_off(struct apple_rtkit *rtk);
+u32 apple_rtkit_mailbox_status(struct apple_rtkit *rtk);
 
 /*
  * Prepare for a firmware being restarted with its buffers kept.
@@ -427,6 +428,12 @@ int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control);
  * @cpu_control: the ASC's CPU control register.
  */
 int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
+/*
+ * Same as apple_rtkit_sleep_return() for a coprocessor whose RX was held
+ * across the sleep (via apple_rtkit_hold_rx()): arms warm restart and I2A
+ * receive without writing CPU_CONTROL_RUN, then completes the handshake.
+ */
+int apple_rtkit_sleep_return_held(struct apple_rtkit *rtk);
 
 /*
  * A start as after a real sleep, for a co-processor its driver power-cycled without one:
@@ -536,6 +543,12 @@ int apple_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min);
 void apple_rtkit_flush_rx(struct apple_rtkit *rtk);
 
 /*
+ * Return the Linux IRQ number of the mailbox receive interrupt backing this
+ * RTKit instance, or 0 if unavailable.
+ */
+unsigned int apple_rtkit_rx_irq(struct apple_rtkit *rtk);
+
+/*
  * Checks if an endpoint with a given index exists
  *
  * @rtk:            RTKit reference
@@ -563,5 +576,20 @@ struct apple_rtkit *devm_apple_rtkit_init_m5_saved(struct device *dev, void *coo
  * @ep:             endpoint to register
  */
 void apple_rtkit_adopt_ep(struct apple_rtkit *rtk, u8 ep);
+
+/*
+ * Return the size in bytes of the mapped IOReport shared buffer, or 0 if
+ * none has been allocated for this session.
+ */
+size_t apple_rtkit_ioreport_size(struct apple_rtkit *rtk);
+
+/*
+ * Trigger an on-demand IOReport sample refresh on APPLE_RTKIT_EP_IOREPORT
+ * and copy the shared buffer into @dst. Returns 0 on success with the byte
+ * count stored in @out_size, -ETIMEDOUT if firmware does not reply in time,
+ * or -EBUSY while an earlier timed-out request has not yet drained.
+ */
+int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
+				  size_t max_size, size_t *out_size);
 
 #endif /* _LINUX_APPLE_RTKIT_H_ */

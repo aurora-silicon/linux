@@ -373,6 +373,8 @@ struct avd_ctx {
 	dma_addr_t job_fifo;
 	struct avd_job job;
 	struct avd_buf inst;
+	/* Size of every VP to PP FIFO of this stream, set at STREAMON. */
+	u32 fifo_size;
 };
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);
