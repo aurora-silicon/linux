@@ -209,6 +209,9 @@ ASAHI_TESTS = {
                                    'no-forget-owner-release'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
     'apple-dart-range-tests.py': [([], PASS)],
+    'asahi-residency-accounting-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-before-floor', 'drop-overhead-subtract',
+                                   'allow-underflow'), out()),
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
     # every-dart mutation waits it out on every locked DART, not just the display's.
     'apple-dart-tlb-stall-tests.py': [(['--dtc', '{dtc}'], PASS),
