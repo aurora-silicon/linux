@@ -30,7 +30,7 @@
 
 /* DCP rejects blended surfaces smaller than 32x32 (see plane.c). */
 #define IND_SIDE		48
-#define IND_MARGIN		12
+#define IND_MARGIN		DCP_INDICATOR_MARGIN
 #define IND_BORDER		3
 #define IND_FILL		0xff34c759
 #define IND_EDGE		0xff000000
