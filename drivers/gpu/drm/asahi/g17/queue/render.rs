@@ -1010,86 +1010,21 @@ impl Pair {
                 data_master: DataMaster::Fragment as u8,
             },
         ];
-        // M5 carries the identity update bits only on a changed identity.
-        let identity_update = if m5 { self.identity_update } else { self.context_update };
-        let mut configs = [None; 2];
-        for stage in 0..2 {
-            let args = QueueConfigArgs {
-                target: if stage == 0 {
-                    QueueConfigTarget::Tiling(Some(TilingBinding {
-                        pb_va: self.memory.manager.state_va(),
-                        pb_token: lease.buffer_token,
-                        pb_slot: self.buffer_id().into(),
-                        fragment_qid: qids[1],
-                    }))
-                } else {
-                    QueueConfigTarget::Fragment
-                },
-                kick_ring_va: self.kicks[stage].low_va(),
-                kick_ring_fw_va: self.kicks[stage].firmware_va(),
-                qid: qids[stage],
-                install: !self.installed[stage],
-                completion_seed: (covered[stage]
-                    && (!m5 || !self.installed[stage] || self.context_update))
-                    .then(|| {
-                        // The predecessor's timestamp with the stage's scratch payload: the
-                        // previous pass's on fragment; with the G17D forms 0 on tiling, as the
-                        // G17D's tiling queues are seeded (its fragment checks read the paired
-                        // fragment queue's payload, not this one).
-                        let tiling_zero = stage == 0 && m5 && self.g17d_forms();
-                        kicks[stage].prev().completion_value(if tiling_zero {
-                            0
-                        } else {
-                            payload.wrapping_sub(1)
-                        })
-                    }),
-                context_id: context.id().try_into()?,
-                free_list: FreeListBinding {
-                    va: self.free_list.control_va(),
-                    generation: lease.free_list_generation,
-                    slot: self.free_list.id().into(),
-                },
-                scheduler_va: context.scheduler_va(),
-                policy,
-                qos_slot: qos,
-                qos_update: identity_update,
-                owner_pid: context.owner_pid(),
-                context_update: identity_update,
-            };
-            configs[stage] = Some(if m5 {
-                crate::g17::fw::m5::queue::config(
-                    &args,
-                    crate::g17::fw::m5::queue::ConfigProfile {
-                        soft_fault_enabled: true,
-                        extended: false,
-                        // macOS 27.0's J813 TA configuration names the paired 3D queue at
-                        // +0x82 (qid 1 beside pb_slot 0), not the parameter manager.
-                        parameter_manager: (stage == 0
-                            && !crate::g17::J813_FORMS.load(Ordering::Relaxed))
-                        .then(|| u32::from(self.buffer_id())),
-                    },
-                )?
-            } else {
-                QueueConfig::new(&args)?
-            });
-        }
-        let configs = [configs[0].ok_or(EIO)?, configs[1].ok_or(EIO)?];
         // The J813's (common 26A428) items carry configuration, descriptor and announcement in
         // one publication; macOS 27.0 never publishes a configuration alone there.
         let j813 = crate::g17::J813_FORMS.load(Ordering::Relaxed);
         let host_only_render_kicks =
             m5 && !j813 && self.board.is_some_and(|board| board.host_only_render_kicks);
-        if m5 && !j813 && self.registered.is_none() {
-            if self.installed == [true; 2] {
-                // The cold-install configuration pair must be consumed first.
-                let cursors = self.memory.graph.cursors()?;
-                if cursors.iter().zip(self.cursors).any(|(c, end)| c.read != end) {
-                    return Err(EBUSY);
-                }
-            } else {
-                return self.publish_m5_configuration(&packet, configs, kicks, policy, ring, host);
+        let cold_m5_config = m5 && !j813 && self.registered.is_none();
+        if cold_m5_config && self.installed == [true; 2] {
+            // The cold-install configuration pair must be consumed first.
+            let cursors = self.memory.graph.cursors()?;
+            if cursors.iter().zip(self.cursors).any(|(c, end)| c.read != end) {
+                return Err(EBUSY);
             }
         }
+        // M5 carries the identity update bits only on a changed identity.
+        let identity_update = if m5 { self.identity_update } else { self.context_update };
         let cache = if self.recovery_generation == epoch {
             self.configs
         } else {
@@ -1099,27 +1034,128 @@ impl Pair {
         // previous publication of this pair in this recovery epoch, the seed would reload the
         // value already held, so the configuration record is needed only for its identity.
         // Each record costs the firmware time before it starts the kick.
-        let held = self
-            .published_completions
-            .take()
-            .filter(|_| self.recovery_generation == epoch);
-        let present = [0, 1].map(|stage| {
-            let mut config = configs[stage];
+        let held = if cold_m5_config && self.installed != [true; 2] {
+            None
+        } else {
+            self.published_completions
+                .take()
+                .filter(|_| self.recovery_generation == epoch)
+        };
+        let config_context_id: u16 = context.id().try_into()?;
+        let free_list_binding = FreeListBinding {
+            va: self.free_list.control_va(),
+            generation: lease.free_list_generation,
+            slot: self.free_list.id().into(),
+        };
+        let tiling_binding = TilingBinding {
+            pb_va: self.memory.manager.state_va(),
+            pb_token: lease.buffer_token,
+            pb_slot: self.buffer_id().into(),
+            fragment_qid: qids[1],
+        };
+        let parameter_manager = (m5 && !j813).then(|| u32::from(self.buffer_id()));
+        let scheduler_va = context.scheduler_va();
+        let owner_pid = context.owner_pid();
+        let mut configs = [None; 2];
+        let mut present = [false; 2];
+        for stage in 0..2 {
+            let need_install = !self.installed[stage];
+            let completion_seed = (covered[stage]
+                && (!m5 || need_install || self.context_update))
+                .then(|| {
+                    // The predecessor's timestamp with the stage's scratch payload: the
+                    // previous pass's on fragment; with the G17D forms 0 on tiling, as the
+                    // G17D's tiling queues are seeded (its fragment checks read the paired
+                    // fragment queue's payload, not this one).
+                    let tiling_zero = stage == 0 && m5 && self.g17d_forms();
+                    kicks[stage].prev().completion_value(if tiling_zero {
+                        0
+                    } else {
+                        payload.wrapping_sub(1)
+                    })
+                });
             let reload = kicks[stage]
                 .prev()
                 .completion_value(payload.wrapping_sub(1));
-            if config.completion_seed_valid != 0
+            let need_seed = completion_seed.is_some()
+                && !(self.installed[stage] && held.is_some_and(|h| h[stage] == reload));
+            let skip_steady = !cold_m5_config
+                && !j813
+                && !need_install
+                && !identity_update
+                && !need_seed
+                && cache[stage].as_ref().is_some_and(|cached| {
+                    cached.matches_steady_render_identity(
+                        config_context_id,
+                        &free_list_binding,
+                        scheduler_va,
+                        policy,
+                        qos,
+                        owner_pid,
+                        (stage == 0).then_some((&tiling_binding, parameter_manager)),
+                    )
+                });
+            if skip_steady {
+                continue;
+            }
+            let args = QueueConfigArgs {
+                target: if stage == 0 {
+                    QueueConfigTarget::Tiling(Some(tiling_binding))
+                } else {
+                    QueueConfigTarget::Fragment
+                },
+                kick_ring_va: self.kicks[stage].low_va(),
+                kick_ring_fw_va: self.kicks[stage].firmware_va(),
+                qid: qids[stage],
+                install: need_install,
+                completion_seed,
+                context_id: config_context_id,
+                free_list: free_list_binding,
+                scheduler_va,
+                policy,
+                qos_slot: qos,
+                qos_update: identity_update,
+                owner_pid,
+                context_update: identity_update,
+            };
+            let config = if m5 {
+                crate::g17::fw::m5::queue::config(
+                    &args,
+                    crate::g17::fw::m5::queue::ConfigProfile {
+                        soft_fault_enabled: true,
+                        extended: false,
+                        // macOS 27.0's J813 TA configuration names the paired 3D queue at
+                        // +0x82 (qid 1 beside pb_slot 0), not the parameter manager.
+                        parameter_manager: if stage == 0 { parameter_manager } else { None },
+                    },
+                )?
+            } else {
+                QueueConfig::new(&args)?
+            };
+            if cold_m5_config && self.installed != [true; 2] {
+                configs[stage] = Some(config);
+                continue;
+            }
+            let mut check = config;
+            if check.completion_seed_valid != 0
                 && self.installed[stage]
-                && held.is_some_and(|held| held[stage] == reload)
+                && held.is_some_and(|h| h[stage] == reload)
             {
-                config.completion_seed_valid = 0;
-                config.completion_seed = 0;
+                check.completion_seed_valid = 0;
+                check.completion_seed = 0;
             }
             // macOS 27.0 sends a configuration with every J813 kick, so the firmware always
             // runs a kick under the context its own record names; leaving it out let a fragment
             // run under another client's (or no) context under parallel load.
-            j813 || publication::required(cache[stage], config)
-        });
+            if j813 || publication::required(cache[stage], check) {
+                present[stage] = true;
+                configs[stage] = Some(config);
+            }
+        }
+        if cold_m5_config && self.installed != [true; 2] {
+            let cold = [configs[0].ok_or(EIO)?, configs[1].ok_or(EIO)?];
+            return self.publish_m5_configuration(&packet, cold, kicks, policy, ring, host);
+        }
         // An idle pair's next command starts from the rings' cursors; behind a command in
         // flight it starts from that command's windows, and only the producers are checked.
         let cursors = match self.active.front() {
@@ -1308,8 +1344,9 @@ impl Pair {
                 0,
                 ordinal,
                 self.cursors[0],
-                configs[0],
-                present[0],
+                qids[0],
+                policy.priority(),
+                configs[0].as_ref(),
                 kicks[0],
                 leads[0],
                 sparse_inner,
@@ -1319,8 +1356,9 @@ impl Pair {
                 1,
                 ordinal,
                 self.cursors[1],
-                configs[1],
-                present[1],
+                qids[1],
+                policy.priority(),
+                configs[1].as_ref(),
                 kicks[1],
                 leads[1],
                 sparse_inner,
@@ -1487,8 +1525,8 @@ impl Pair {
         }
         self.cursors = windows.map(|window| window.target());
         for stage in 0..2 {
-            if present[stage] {
-                self.configs[stage] = Some(configs[stage]);
+            if let Some(config) = configs[stage] {
+                self.configs[stage] = Some(config);
             }
         }
         self.recovery_generation = epoch;
@@ -1545,8 +1583,9 @@ impl Pair {
                 0,
                 ordinal,
                 self.cursors[0],
-                configs[0],
-                true,
+                qids[0],
+                policy.priority(),
+                Some(&configs[0]),
                 kicks[0],
                 false,
                 false,
@@ -1556,8 +1595,9 @@ impl Pair {
                 1,
                 ordinal,
                 self.cursors[1],
-                configs[1],
-                true,
+                qids[1],
+                policy.priority(),
+                Some(&configs[1]),
                 kicks[1],
                 false,
                 false,

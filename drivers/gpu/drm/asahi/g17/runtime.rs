@@ -3392,45 +3392,47 @@ impl Backend {
         if let Err(error) = packet.check_firmware_producers() {
             return Some(Err(error));
         }
-        let cells = self.direct.lock().clone();
-        let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
-        if cached_count != bound_count || cells[0].is_none() {
-            return None;
-        }
-        let target_qid = cells[0].as_ref()?.qid()?;
         let lease = self.shared.preparations.try_enter().ok()?;
         let port = self.shared.port(&lease)?;
         if self.shared.crashed.load(Ordering::Acquire) || port.recovery_state().ok()? != 0 {
             return None;
         }
         let generation = port.generation();
+        // Mixed-engine contexts resolve any active render prefix briefly under the device mutex
+        // before locking `self.direct` (preserving `shared.state -> direct` lock order), then keep
+        // compute descriptor encoding, cache maintenance, and doorbell rings off the device mutex.
+        let render_frontier = if self.context.render_seen()
+            && packet.order.wait_through[0].is_some()
+            && self.context.render_active() != 0
+        {
+            let state = self.shared.state.lock();
+            let firmware = (*state).as_deref()?;
+            if !lease.is_current()
+                || firmware.recovery.pending()
+                || firmware.queues.render.replay_parked()
+            {
+                return None;
+            }
+            match firmware.queues.render_prefix(self.owner, packet) {
+                Ok(frontier) => Some(frontier),
+                Err(error) => return Some(Err(error)),
+            }
+        } else {
+            None
+        };
+        let cells = self.direct.lock();
+        let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
+        if cached_count != bound_count || cells[0].is_none() {
+            return None;
+        }
+        let target_qid = cells[0].as_ref()?.qid()?;
         let (mut direct_frontier, direct_native, direct_holds, cross_qid_mask) =
             if let Some(sources) = packet.completion.sources() {
                 self.resolve_direct_sources(port, generation, target_qid, m5, sources)?
             } else {
                 (super::dependency::Frontier::new(), KVec::new(), KVec::new(), 0)
             };
-        // Mixed-engine contexts resolve any active render prefix briefly under the device mutex
-        // (and skip the mutex altogether when no render of this context is in flight), then keep
-        // compute descriptor encoding, cache maintenance, and doorbell rings off the device mutex.
-        if self.context.render_seen()
-            && packet.order.wait_through[0].is_some()
-            && self.context.render_active() != 0
-        {
-            let render_frontier = {
-                let state = self.shared.state.lock();
-                let firmware = (*state).as_deref()?;
-                if !lease.is_current()
-                    || firmware.recovery.pending()
-                    || firmware.queues.render.replay_parked()
-                {
-                    return None;
-                }
-                match firmware.queues.render_prefix(self.owner, packet) {
-                    Ok(frontier) => frontier,
-                    Err(error) => return Some(Err(error)),
-                }
-            };
+        if let Some(render_frontier) = render_frontier {
             for dep in render_frontier.as_slice() {
                 if direct_frontier.insert(0, *dep).is_err() {
                     return None;
@@ -3574,6 +3576,7 @@ impl Backend {
                 )
             })
         })();
+        drop(cells);
         drop(direct);
         if packet.is_published() {
             if let Some(sources) = packet.completion.sources() {
@@ -3791,63 +3794,70 @@ impl Backend {
         if bound_count != 0
             && bound_count <= super::pairs::COMPUTE_CHANNELS_MAX
         {
-            let cells = self.direct.lock().clone();
-            let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
-            if cached_count == bound_count {
-                if let Some(primary) = cells[0].clone() {
-                    // Validate siblings first so primary is claimed only once every channel passes.
-                    let mut all_ok = true;
-                    let mut outer_slots = 1u32;
-                    for cell in cells[1..].iter().flatten() {
-                        match cell.lock() {
-                            Some(queue)
-                                if queue.installed()
+            let bound = {
+                let cells = self.direct.lock();
+                let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
+                if cached_count == bound_count {
+                    if let Some(primary) = cells[0].as_ref() {
+                        // Validate siblings first so primary is claimed only once every channel passes.
+                        let mut all_ok = true;
+                        let mut outer_slots = 1u32;
+                        for cell in cells[1..].iter().flatten() {
+                            match cell.lock() {
+                                Some(queue)
+                                    if queue.installed()
+                                        && !queue.spared_pending()
+                                        && queue.pool_fits(required)
+                                        && matches!(
+                                            queue.matches(self.owner, queue.qid(), &self.context),
+                                            Ok(true)
+                                        ) =>
+                                {
+                                    outer_slots = outer_slots.max(queue.outer_slots());
+                                }
+                                _ => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_ok {
+                            primary.lock().and_then(|mut queue| {
+                                let ok = queue.installed()
                                     && !queue.spared_pending()
                                     && queue.pool_fits(required)
                                     && matches!(
                                         queue.matches(self.owner, queue.qid(), &self.context),
                                         Ok(true)
-                                    ) =>
-                            {
-                                outer_slots = outer_slots.max(queue.outer_slots());
-                            }
-                            _ => {
-                                all_ok = false;
-                                break;
-                            }
+                                    )
+                                    && self.context.compute_binding_count() as usize
+                                        == cached_count;
+                                if ok {
+                                    queue.claim();
+                                    Some((primary.clone(), outer_slots.max(queue.outer_slots())))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
                         }
-                    }
-                    let bound = if all_ok {
-                        primary.lock().and_then(|mut queue| {
-                            let ok = queue.installed()
-                                && !queue.spared_pending()
-                                && queue.pool_fits(required)
-                                && matches!(
-                                    queue.matches(self.owner, queue.qid(), &self.context),
-                                    Ok(true)
-                                )
-                                && self.context.compute_binding_count() as usize == cached_count;
-                            if ok {
-                                queue.claim();
-                                Some(outer_slots.max(queue.outer_slots()))
-                            } else {
-                                None
-                            }
-                        })
                     } else {
                         None
-                    };
-                    if let Some(outer_slots) = bound {
-                        self.hold_claim(Some(primary));
-                        if !self.context.is_m5() {
-                            return Readiness::Ready;
-                        }
-                        return match self.claim_compute_outer_direct(outer_slots) {
-                            Ok(false) => Readiness::Outer,
-                            _ => Readiness::Ready,
-                        };
                     }
+                } else {
+                    None
                 }
+            };
+            if let Some((primary, outer_slots)) = bound {
+                self.hold_claim(Some(primary));
+                if !self.context.is_m5() {
+                    return Readiness::Ready;
+                }
+                return match self.claim_compute_outer_direct(outer_slots) {
+                    Ok(false) => Readiness::Outer,
+                    _ => Readiness::Ready,
+                };
             }
         }
         if !sources_checked {
