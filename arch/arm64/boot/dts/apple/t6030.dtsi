@@ -2305,6 +2305,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc0_usb>;
 		};
 
@@ -2481,6 +2482,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc1_usb>;
 		};
 
@@ -2657,6 +2659,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc2_usb>;
 		};
 
@@ -2679,6 +2682,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc3_common>;
 			status = "disabled";
 		};
