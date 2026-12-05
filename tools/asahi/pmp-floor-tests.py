@@ -619,7 +619,7 @@ int main(void)
         'online-not-armed': ('if (READ_ONCE(f->enabled) && !READ_ONCE(f->stopped)',
                              'if (0 && READ_ONCE(f->enabled) && !READ_ONCE(f->stopped)'),
         'offline-kept': ('cancel_delayed_work(&per_cpu_ptr(f->idle, cpu)->work);\n\treturn 0;',
-                         'return 0;'),
+                         '(void)cpu;\n\treturn 0;'),
     }
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
