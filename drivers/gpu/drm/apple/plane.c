@@ -381,9 +381,9 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *new_plane_state;
 	struct drm_crtc_state *crtc_state;
-	struct drm_rect *dst;
+	struct drm_rect *dst, src;
 	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
-	u32 buf_size;
+	u32 buf_size, src_w, src_h, dst_w, dst_h;
 	int ret;
 
 	new_plane_state = drm_atomic_get_new_plane_state(commit, plane);
@@ -463,8 +463,8 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	 * hardware will fill in zeroes (black).
 	 */
 	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
-						  FRAC_16_16(1, 2),
-						  FRAC_16_16(4, 1),
+						  FRAC_16_16(1, 4),
+						  FRAC_16_16(2, 1),
 						  true, true);
 	if (ret < 0)
 		return ret;
@@ -502,6 +502,24 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 			crtc_state->mode.hdisplay, crtc_state->mode.vdisplay);
 		return -EINVAL;
 	}
+
+	/*
+	 * Validate the post-clip integer pixel rectangles that
+	 * drm_to_dcp_rect_fp() submits on the wire: clipping or fractional
+	 * source coordinates can truncate src below dst / 4 after the helper's
+	 * fixed-point scaling check.
+	 */
+	drm_rect_fp_to_int(&src, &new_plane_state->src);
+	if (drm_rect_width(&src) <= 0 || drm_rect_height(&src) <= 0)
+		return -ERANGE;
+
+	src_w = drm_rect_width(&src);
+	src_h = drm_rect_height(&src);
+	dst_w = drm_rect_width(dst);
+	dst_h = drm_rect_height(dst);
+	if ((u64)dst_w > (u64)src_w * 4 || (u64)dst_h > (u64)src_h * 4 ||
+	    (u64)src_w > (u64)dst_w * 2 || (u64)src_h > (u64)dst_h * 2)
+		return -ERANGE;
 
 	return 0;
 }
