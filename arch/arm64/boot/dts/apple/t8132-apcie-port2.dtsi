@@ -33,8 +33,14 @@
 	      <0x4 0x90028000 0x0 0x8000>,     /* port 0 */
 	      <0x4 0x97020000 0x0 0x4000>,     /* port 0 PHY glue */
 	      <0x4 0x92028000 0x0 0x8000>,     /* port 2 */
-	      <0x4 0x97028000 0x0 0x4000>;     /* port 2 PHY glue */
-	reg-names = "config", "rc", "port0", "phy0", "port2", "phy2";
+	      <0x4 0x97028000 0x0 0x4000>,     /* port 2 PHY glue */
+	      <0x4 0x96000000 0x0 0x1000000>,  /* axi2af */
+	      <0x4 0x95046200 0x0 0x4000>,     /* cio3pll */
+	      <0x4 0x95044000 0x0 0x4000>,     /* clkgen */
+	      <0x4 0x97000000 0x0 0x40000>,    /* phy-block */
+	      <0x4 0x97040000 0x0 0x20000>;    /* phy-ip */
+	reg-names = "config", "rc", "port0", "phy0", "port2", "phy2",
+		    "axi2af", "cio3pll", "clkgen", "phy-block", "phy-ip";
 
 	/* One per port, in port order; port 1 is unused. */
 	interrupts = <AIC_IRQ 1231 IRQ_TYPE_LEVEL_HIGH>,

@@ -351,8 +351,8 @@ HELD_MUTATIONS = {
                                '.any(|_| false)'),
     'detached-sibling-cancels-owner': ('let closed = self.released & !self.detached;',
                                        'let closed = self.released;'),
-    'held-blocks-owner': ('&& (self.quarantined | self.kill_hold) & (1u64 << slot) == 0\n            && self.refs[slot] < cfg::RENDER_DEPTH',
-                          '&& (self.quarantined | self.kill_hold | self.held) & (1u64 << slot) == 0\n            && self.refs[slot] < cfg::RENDER_DEPTH'),
+    'held-blocks-owner': ('&& (self.quarantined | self.kill_hold) & (1u64 << slot) == 0\n            && self.refs[slot] < self.render_depth',
+                          '&& (self.quarantined | self.kill_hold | self.held) & (1u64 << slot) == 0\n            && self.refs[slot] < self.render_depth'),
 }
 
 

@@ -510,3 +510,8 @@
 		};
 	};
 };
+
+/* macOS offers High Power mode on all 14- and 16-inch M5 Pro/Max MacBook Pros */
+&clpc {
+	apple,high-power-mode;
+};
