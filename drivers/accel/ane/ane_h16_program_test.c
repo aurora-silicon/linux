@@ -2188,6 +2188,51 @@ static void program_add128_dma_test(struct kunit *test)
 			-ENOEXEC);
 }
 
+/*
+ * A kernel-less program that binds BAR slot 1 to ANE_H16_RESOURCE_KERNEL
+ * validates against __TEXT,__const (matching ane_h16_load_slots()), while
+ * a slot base that does not match constants.vm is still refused.
+ */
+static void program_const_slot_operation_test(struct kunit *test)
+{
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES], scratch = {};
+	struct ane_h16_hwx_snapshot *snapshot = kunit_kzalloc(test, sizeof(*snapshot),
+							      GFP_KERNEL);
+	u8 *hwx = sparse_bytes(test, add128_hwx_runs, ARRAY_SIZE(add128_hwx_runs),
+			       ADD128_HWX_SIZE);
+	u8 *generic = sparse_bytes(test, add128_generic_runs, ARRAY_SIZE(add128_generic_runs),
+				   ADD128_GENERIC_SIZE);
+	u8 *operation = sparse_bytes(test, add128_operation_runs,
+				     ARRAY_SIZE(add128_operation_runs), ADD128_OPERATION_SIZE);
+	unsigned int count;
+	u32 refs;
+
+	KUNIT_ASSERT_NOT_NULL(test, snapshot);
+	KUNIT_ASSERT_NOT_NULL(test, hwx);
+	KUNIT_ASSERT_NOT_NULL(test, generic);
+	KUNIT_ASSERT_NOT_NULL(test, operation);
+	KUNIT_ASSERT_EQ(test, ane_h16_hwx_snapshot_create(hwx, ADD128_HWX_SIZE, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, snapshot_free, snapshot), 0);
+	KUNIT_ASSERT_EQ(test, snapshot->info.kernel.size, 0ULL);
+	KUNIT_ASSERT_GT(test, snapshot->info.constants.size, 0ULL);
+	KUNIT_ASSERT_EQ(test, ane_h16_process_bindings(&snapshot->info, generic,
+						       ADD128_GENERIC_SIZE, bindings,
+						       &count, &scratch), 0);
+	/* Append (slot 1 -> RESOURCE_KERNEL) to the first operation record. */
+	refs = get_unaligned_le32(operation + 4 + 0x08);
+	put_unaligned_le32(refs + 1, operation + 4 + 0x08);
+	put_unaligned_le32(1, operation + 4 + 0x0c + refs * 8);
+	put_unaligned_le32(ANE_H16_RESOURCE_KERNEL, operation + 4 + 0x10 + refs * 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 ADD128_OPERATION_SIZE, bindings,
+							 count, &scratch), 0);
+	/* Slot 2 does not hold constants.vm and must still be refused. */
+	put_unaligned_le32(2, operation + 4 + 0x0c + refs * 8);
+	KUNIT_EXPECT_EQ(test, ane_h16_operation_validate(snapshot, &snapshot->info, operation,
+							 ADD128_OPERATION_SIZE, bindings,
+							 count, &scratch), -ENOEXEC);
+}
+
 static u8 *fw_sparse_large(struct kunit *test, const struct ane_h16_sparse_run *runs,
 			   unsigned int count, size_t size)
 {
@@ -4954,6 +4999,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_h14_chain_hwx_test),
 	KUNIT_CASE(program_h14_add_refused_test),
 	KUNIT_CASE(program_add128_dma_test),
+	KUNIT_CASE(program_const_slot_operation_test),
 	KUNIT_CASE(program_sections_exact_test),
 	KUNIT_CASE(program_load_reply_logged_test),
 	KUNIT_CASE(program_replies_test),

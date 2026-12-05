@@ -1585,6 +1585,7 @@ static void ave_26b123_layout(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, a->any_gop);
 	KUNIT_EXPECT_TRUE(test, b->any_gop);
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T8122_26B123), b);
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6030_26B123), b);
 }
 
 /*
@@ -2113,7 +2114,7 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	/*
 	 * T6050 26A428 sets the per-boot TEXT word; 26B123, 26C5035, and
 	 * 26B8125 have none set, share the larger TEXT segment, and speak
-	 * the 26A428 command layout.
+	 * the 26A428 command layout (26B123 with per-frame rate control).
 	 */
 	KUNIT_ASSERT_EQ(test, ave_t6050.build_count, 4U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[0].text_boot_word, off);
@@ -2124,7 +2125,7 @@ static void ave_t6041_text_boot_word(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[1].text_crc, AVE_FW_TEXT_CRC_T6050_26B123);
 	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6050_26B123));
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123),
-			    &ave_layout_26a428);
+			    &ave_layout_t6050_26b123);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[2].text_size, 0x158000U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[2].data_size, 0x134000U);
 	KUNIT_EXPECT_EQ(test, ave_t6050.builds[2].text_boot_word, 0U);
@@ -2236,6 +2237,29 @@ static void ave_6070_h264_inter(struct kunit *test)
  * is never started, and nothing is encoded, whatever layout a TEXT CRC
  * might select.
  */
+static void ave_t6030_26b123_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_EXPECT_TRUE(test, ave_t6030.boot_qualified);
+	KUNIT_EXPECT_NOT_NULL(test, ave_t6030.regs);
+	KUNIT_EXPECT_EQ(test, ave_t6030.fw_text_size, 0x154000U);
+	KUNIT_EXPECT_EQ(test, ave_t6030.fw_data_size, 0x12c000U);
+	KUNIT_EXPECT_EQ(test, ave_t6030.boot_device_id, 18U);
+	KUNIT_EXPECT_EQ(test, ave_t6030.device_type, 18U);
+	KUNIT_EXPECT_EQ(test, ave_t6030.lfs_ref_scale, 2U);
+	KUNIT_EXPECT_EQ(test, ave_t6030.mbox_idle, 0x38U);
+	KUNIT_EXPECT_TRUE(test, ave_t6030.restore_data_first);
+	KUNIT_EXPECT_EQ(test, ave_t6030.text_crc, AVE_FW_TEXT_CRC_T6030_26B123);
+
+	ave->variant = &ave_t6030;
+	ave->text_crc = AVE_FW_TEXT_CRC_T6030_26B123;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_ASSERT_NOT_NULL(test, ave->layout);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
+}
+
 static void ave_m3_probe_only(struct kunit *test)
 {
 	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
@@ -2272,6 +2296,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_6070_gate),	    KUNIT_CASE(ave_6070_channels),
 	KUNIT_CASE(ave_6070_variants),	    KUNIT_CASE(ave_6070_text_id),
 	KUNIT_CASE(ave_6070_smalloc),
+	KUNIT_CASE(ave_t6030_26b123_build),
 	KUNIT_CASE(ave_m3_probe_only),
 	KUNIT_CASE(ave_26b123_layout),
 	KUNIT_CASE(ave_26b123_process_dyn_rc),

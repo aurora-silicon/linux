@@ -83,6 +83,10 @@ const _: () = {
     assert!(eight.bytes == 0x14000 && eight.status == 0x8000 && eight.auxiliary == 0xc000);
 };
 
+/// M5 stage status page holds two 64-bit status words at +0 (TA) and +8 (fragment);
+/// clear the first 64-byte cache line rather than all 16 KiB of WC storage.
+const STATUS_CLEAR_BYTES: usize = 64;
+
 enum Views {
     Neo {
         deflake: mmu::KernelMapping,
@@ -90,7 +94,7 @@ enum Views {
         fragment_client: mmu::KernelMapping,
         fragment: KernelObject,
     },
-    M5 { status_fw: mmu::KernelMapping, board: &'static Board },
+    M5 { status_fw: mmu::KernelMapping, layout: Layout },
 }
 
 pub(in crate::g17) struct Generation {
@@ -118,7 +122,7 @@ impl Generation {
                 layout.status..layout.status + mmu::UAT_PGSZ,
                 alloc.uat.kernel_dynamic_range(), mmu::UAT_PGSZ as u64,
                 mmu::PROT_FW_SHARED_RW, 0)?;
-            Views::M5 { status_fw, board }
+            Views::M5 { status_fw, layout }
         } else {
             let deflake = buffer::compact_alias(&state, vm,
                 storage::DEFLAKE..storage::DEFLAKE + mmu::UAT_PGSZ,
@@ -142,9 +146,9 @@ impl Generation {
                 fragment.bytes_mut().fill(0);
                 Layout::NEO
             }
-            Views::M5 { board, .. } => {
-                let layout = Layout::m5(board);
-                self.state.bytes_mut()[layout.status..layout.status + mmu::UAT_PGSZ].fill(0);
+            Views::M5 { layout, .. } => {
+                let layout = *layout;
+                self.state.bytes_mut()[layout.status..layout.status + STATUS_CLEAR_BYTES].fill(0);
                 layout
             }
         };
@@ -159,9 +163,8 @@ impl Generation {
                 deflake.iova(), self.state.gpu_va() + storage::TA_STATUS as u64,
                 fragment_client.iova(), fragment.gpu_va(), auxiliary.iova(),
             ],
-            Views::M5 { status_fw, board } => {
+            Views::M5 { status_fw, layout } => {
                 let base = self.state.gpu_va();
-                let layout = Layout::m5(board);
                 [base + layout.deflake as u64, base + layout.status as u64,
                     base + layout.status as u64 + 8, status_fw.iova() + 8,
                     base + layout.auxiliary as u64]

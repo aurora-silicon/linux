@@ -364,30 +364,42 @@ static int apple_dpxbar_t6030_dpin_set(struct mux_control *mux, int state)
 }
 
 /*
- * A crossbar in an ATC power domain that switches off at runtime (T8132): the
- * domain is held on while an output is selected, and only then are its
- * registers touched. The mux core serialises the calls for one output.
+ * A crossbar in an ATC power domain that switches off at runtime (T8122,
+ * T8132, T6041): the domain is held on while an output is selected, and only
+ * then are its registers touched. The mux core serialises the calls for one
+ * output.
  */
+static int apple_dpxbar_t602x_select(struct mux_control *mux, int state);
+
 static int apple_dpxbar_rpm_set(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *xbar = mux_chip_priv(mux->chip);
 	unsigned int index = mux_control_get_index(mux);
 	int ret;
 
+	if (state != MUX_IDLE_DISCONNECT && (state < 0 || state >= 9))
+		return -EINVAL;
+	if (state == MUX_IDLE_DISCONNECT && !test_bit(index, &xbar->rpm_held)) {
+		xbar->selected_dispext[index] = MUX_IDLE_DISCONNECT;
+		return 0;
+	}
 	if (state >= 0 && !test_bit(index, &xbar->rpm_held)) {
 		ret = pm_runtime_resume_and_get(xbar->dev);
 		if (ret)
 			return ret;
 		set_bit(index, &xbar->rpm_held);
 	}
-	ret = apple_dpxbar_t6030_dpin_set(mux, state);
+	if (xbar->t6030_dpin)
+		ret = apple_dpxbar_t6030_dpin_set(mux, state);
+	else
+		ret = apple_dpxbar_t602x_select(mux, state);
 	if (xbar->selected_dispext[index] < 0 &&
 	    test_and_clear_bit(index, &xbar->rpm_held))
 		pm_runtime_put(xbar->dev);
 	return ret;
 }
 
-static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
+static int apple_dpxbar_t602x_select(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
 	unsigned int index = mux_control_get_index(mux);
@@ -400,14 +412,6 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 	/* J700 physical DP retains the original T602x clock-gate sequence. */
 	bool j700_physical = index == MUX_DPPHY && of_machine_is_compatible("apple,j700");
 	int ret = 0;
-
-	if (index >= MUX_MAX)
-		return -EINVAL;
-	if (dpxbar->hw->runtime_pm)
-		return apple_dpxbar_rpm_set(mux, state);
-	/* T6030 routes every output on select and clocks it on link up. */
-	if (dpxbar->t6030_dpin)
-		return apple_dpxbar_t6030_dpin_set(mux, state);
 
 	if (state == MUX_IDLE_DISCONNECT) {
 		mux_state = 0;
@@ -548,6 +552,21 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 	t602x_dump(dpxbar, enable ? apple_dpxbar_names[index] : "idle");
 
 	return ret;
+}
+
+static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
+{
+	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
+	unsigned int index = mux_control_get_index(mux);
+
+	if (index >= MUX_MAX)
+		return -EINVAL;
+	if (dpxbar->hw->runtime_pm)
+		return apple_dpxbar_rpm_set(mux, state);
+	/* T6030 routes every output on select and clocks it on link up. */
+	if (dpxbar->t6030_dpin)
+		return apple_dpxbar_t6030_dpin_set(mux, state);
+	return apple_dpxbar_t602x_select(mux, state);
 }
 
 /* Warn if the clock gates of an output did not release. Diagnostic only. */
@@ -1612,6 +1631,18 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {
 };
 
 /*
+ * T8122 (M3): uses the T602X register map and clock sequence, while letting
+ * the ATC USB power domain switch off at runtime when no output is selected;
+ * probe touches no register.
+ */
+static const struct apple_dpxbar_hw apple_dpxbar_hw_t8122 = {
+	.n_mux = MUX_MAX,
+	.n_ufp = 9,
+	.ops = &apple_dpxbar_t602x_ops,
+	.runtime_pm = true,
+};
+
+/*
  * T6040/T6041 (M4 Pro/Max): one crossbar per ATC (ADT atcN-dpxbar,
  * "atc-dpxbar,t604x"), 0x4000 bytes, no tunable. The block uses the T6030
  * compact register map and flow: the status mirrors at 0x804/0x810/0x81c
@@ -1675,6 +1706,10 @@ static const struct of_device_id apple_dpxbar_ids[] = {
 	{
 		.compatible = "apple,t6000-display-crossbar",
 		.data = &apple_dpxbar_hw_t6000,
+	},
+	{
+		.compatible = "apple,t8122-display-crossbar",
+		.data = &apple_dpxbar_hw_t8122,
 	},
 	{
 		.compatible = "apple,t6020-display-crossbar",
