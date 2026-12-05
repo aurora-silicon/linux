@@ -23,7 +23,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 885 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_pmp>;
+		power-domains = <&ps_ane_sys>;
 		status = "disabled";
 	};
 
@@ -105,6 +105,22 @@
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		/*
+		 * PMP soc-device "GFX_" (position 10 of /arm-io/pmp/iop-pmp-nub
+		 * soc-device on T6020, T6021 and T6022). The PMP grants the GPU clusters
+		 * only while it is requested; the G14S 27.2 firmware waits for them, so
+		 * on T6020 the boot loader moves the GPU from ps_gfx to this entry (by
+		 * its label) when it hands over that firmware.
+		 */
+		pmp_report_gfx: report@a {
+			compatible = "apple,t6020-pmp-v2-report-entry",
+				"apple,t6000-pmp-v2-report-entry";
+			reg = <0xa>;
+			label = "pmp-gfx";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_gfx>;
+		};
 
 		pmp_report_ane_sys: report@b {
 			compatible = "apple,t6020-pmp-v2-report-entry",
@@ -586,9 +602,34 @@
 
 	};
 
+	/*
+	 * The address filter the loader programs from the ADT's dart-isp0
+	 * dapf-instance-0, the same on T6020 and T6021. It admits the ISP
+	 * firmware's MMIO, among it the ISP's PMU, the four AMCCs and the clock
+	 * and bandwidth scratch. A deep sleep clears it, and the firmware's
+	 * first access to its PMU then faults in this DART and the firmware
+	 * never starts. The third entry's config word is 0x33.
+	 */
 	isp_dart0: iommu@3860e8000 {
 		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x3 0x860e8000 0x0 0x4000>;
+		reg = <0x3 0x860e8000 0x0 0x4000>,
+		      <0x3 0x860ec000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
+		apple,dapf-ranges = /bits/ 64 <0x290284000 0x290284033
+					     0x28e0a0000 0x28e0a7fff
+					     0x000000000 0x0a0000000
+					     0x28ec3c000 0x28ec3c003
+					     0x2a642c000 0x2a642c003
+					     0x2a6448000 0x2a6448003
+					     0x285460000 0x285460003
+					     0x200004000 0x2000d62fc
+					     0x201004000 0x2010d62fc
+					     0x202004000 0x2020d62fc
+					     0x203004000 0x2030d62fc
+					     0x28e3d0000 0x28e3d3ffc
+					     0x28e3d0000 0x28e3d3ffc>;
+		apple,dapf-r0 = <0x31 0x31 0x33 0x31 0x31 0x31 0x31
+				 0x31 0x31 0x31 0x31 0x31 0x31>;
 		#iommu-cells = <5>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 574 IRQ_TYPE_LEVEL_HIGH>;
@@ -676,8 +717,15 @@
 		power-domains = <&ps_disp0_cpu0>;
 	};
 
+	dcp_power: display-power@290280000 {
+		compatible = "apple,t6020-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x90280000 0x0 0xc000>;
+		reg-names = "ps";
+	};
+
 	dcp: dcp@389c00000 {
 		compatible = "apple,t6020-dcp", "apple,dcp";
+		apple,display-power = <&dcp_power>;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 5 0x100 0x0 0x10 0x0>;

@@ -23,7 +23,13 @@ description:
   yet established. T8132 has a single H16 engine, two interrupts, six
   register windows (no second-engine aux-3), and five DAPF records. Its
   virtual ANE-SYS-V gate resolves to the ANE system domain; ANE-SYS-V-PMP
-  is a firmware notification gate with no physical PMGR power state. T8122
+  is a firmware notification gate with no physical PMGR power state.
+  The M3 generation (H15, that is T8122, T6030 and T6031, the T6031 engine also on
+  T6034 and on both dies of T6032) has an RTKit coprocessor behind an ASC
+  wrapper whose ASC mailbox is a separate node, one interrupt of its own,
+  the five ANE power domains and, after the engine and PMGR windows, the
+  auxiliary windows the hardware description lists for it, named after the
+  M4 windows of the same location and size. T8122
   has a single H15 engine, one interrupt, three register windows (engine,
   pmgr, aux-0), five ANE power domains, five DAPF records, and preloaded
   firmware. On T8112 the boot loader may also hand over the firmware iBoot
@@ -40,6 +46,8 @@ properties:
           - apple,t6020-ane
           - apple,t6021-ane
           - apple,t6022-ane
+          - apple,t6030-ane
+          - apple,t6031-ane
           - apple,t6041-ane
           - apple,t6050-ane
           - apple,t8112-ane
@@ -116,7 +124,7 @@ properties:
     description:
       The power states the engine needs, five on T8103, six on T6000 with
       ANE level control (including PMP report SRAM), eight on
-      T602x, seven on T8112, five on T6041 and T8132 (system, CPU, MPM, TD
+      T602x, seven on T8112, five on T6041, T8132 and H15 (system, CPU, MPM, TD
       and base) and one system domain on T8140.
       T6041 may add a sixth, "perf", a performance floor (such as the SoC rail floor)
       that the driver holds only while requests are in flight.
@@ -140,11 +148,12 @@ properties:
     maxItems: 2
     description:
       On T602x, the IOVA-only reservation of the firmware entry alias.
-      On T6041, T6050, T8132 and T8140, and on T8112 when the bootloader
-      hands the preload over, bootloader-provided physical TEXT
-      and DATA preload reservations in that order. Each reservation must have no-map, must
-      not be reusable, and must remain reserved until reboot. Physical
-      addresses vary per boot and must not be hard-coded in a board DTS.
+      On T6030, T6041, T6050, T8132 and T8140, and on T8112 when the
+      bootloader hands the preload over, bootloader-provided physical TEXT
+      and DATA preload reservations in that order. Each reservation must
+      have no-map, must not be reusable, and must remain reserved until
+      reboot. Physical addresses vary per boot and must not be hard-coded
+      in a board DTS.
 
   memory-region-names:
     items:
@@ -155,12 +164,13 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint64-array
     items:
       - enum: [0x800000000, 0x10000000000]
-      - enum: [0x8000d8000, 0x100000bc000, 0x100000c0000, 0x100000c8000]
+      - enum: [0x8000d8000, 0x100000b0000, 0x100000bc000, 0x100000c0000, 0x100000c8000]
     description:
       Device addresses of the preloaded TEXT and DATA segments. The bootloader
       supplies the physical reservations. The device addresses are fixed by the
-      firmware layout (TEXT at 0x10000000000; DATA at 0x100000bc000 on T8132
-      27.2, 0x100000c0000 on H16/H17 26.x, or 0x100000c8000 on T8122 27.2;
+      firmware layout (TEXT at 0x10000000000; DATA at 0x100000b0000 on T6030
+      14.7, 0x100000bc000 on T8132 27.2, 0x100000c0000 on H16/H17 26.x, or
+      0x100000c8000 on T8122 27.2;
       on T8112 27.2 TEXT at 0x800000000 and DATA at 0x8000d8000) and may be
       described statically.
 
@@ -193,7 +203,7 @@ properties:
 
   apple,ane-type:
     $ref: /schemas/types.yaml#/definitions/uint32
-    enum: [0x80, 0xb0, 0x100, 0x110, 0x200, 0x210, 0x220]
+    enum: [0x80, 0xb0, 0xc0, 0xe0, 0x100, 0x110, 0x200, 0x210, 0x220]
     description: Firmware generation identifier supplied by the bootloader
 
   dma-coherent:
@@ -488,13 +498,14 @@ allOf:
               - apple,t8122-ane
               - apple,t8142-ane
               - apple,t8132-ane
+              - apple,t6030-ane
+              - apple,t6031-ane
     then:
       properties:
         interrupt-names: false
         iommus:
           minItems: 3
         resets: false
-        mboxes: false
     else:
       properties:
         interrupts:
@@ -525,6 +536,8 @@ allOf:
                 - apple,t8122-ane
                 - apple,t8142-ane
                 - apple,t8132-ane
+                - apple,t6030-ane
+                - apple,t6031-ane
     then:
       properties:
         memory-region:
@@ -533,6 +546,90 @@ allOf:
         apple,firmware-iovas: false
         apple,ane-type: false
         apple,firmware-preloaded: false
+        apple,dapf-ranges: false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t8140-ane
+              - apple,t6041-ane
+              - apple,t6050-ane
+              - apple,t8122-ane
+              - apple,t8142-ane
+              - apple,t8132-ane
+    then:
+      properties:
+        mboxes: false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,t6030-ane
+              - apple,t6031-ane
+    then:
+      properties:
+        reg:
+          minItems: 5
+          maxItems: 6
+        reg-names:
+          minItems: 5
+          maxItems: 6
+          items:
+            enum: [engine, pmgr, aux-0, aux-1, aux-2, aux-3, aux-4]
+        interrupts:
+          maxItems: 1
+        power-domains:
+          minItems: 5
+          maxItems: 5
+        apple,exclave-assigned: false
+      required:
+        - mboxes
+        - apple,ane-type
+        - apple,firmware-preloaded
+  - if:
+      properties:
+        compatible:
+          const: apple,t6030-ane
+    then:
+      properties:
+        reg:
+          minItems: 6
+        apple,ane-type:
+          const: 0xc0
+        apple,dapf-ranges:
+          minItems: 5
+        memory-region:
+          minItems: 2
+      required:
+        - apple,dapf-ranges
+      if:
+        anyOf:
+          - required:
+              - memory-region
+          - required:
+              - memory-region-names
+      then:
+        required:
+          - memory-region
+          - memory-region-names
+          - apple,firmware-iovas
+  - if:
+      properties:
+        compatible:
+          const: apple,t6031-ane
+    then:
+      properties:
+        reg:
+          minItems: 5
+        apple,ane-type:
+          const: 0xe0
+        memory-region: false
+        memory-region-names: false
+        apple,firmware-iovas: false
         apple,dapf-ranges: false
 
   - if:

@@ -81,4 +81,7 @@ obj-$(CONFIG_APPLE_REGVIEW) += apple-regview.o
 apple-regview-y := regview.o
 obj-$(CONFIG_APPLE_REGVIEW_KUNIT_TEST) += regview-test.o
 
+obj-$(CONFIG_APPLE_ADT_SYSFS) += adt-sysfs.o
+obj-$(CONFIG_APPLE_ADT_SYSFS_KUNIT_TEST) += adt-sysfs-test.o
+
 obj-$(CONFIG_APPLE_AURORA_BOOT_SECURITY) += aurora-boot-security.o
