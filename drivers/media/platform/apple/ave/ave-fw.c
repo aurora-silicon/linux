@@ -580,16 +580,17 @@ static int ave_fw_map_extra0(struct ave_dev *ave)
 	if (!res)
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
 	/*
-	 * The window need not be 16 KiB aligned: dma_map_resource maps the
-	 * pages that contain it and returns the IOVA of its base.
+	 * The window need not be 16 KiB aligned: check that the resource
+	 * covers the required register span and pass only that span to
+	 * dma_map_resource(), which aligns the IOVA mapping once after
+	 * accounting for res->start's page offset.
 	 */
 	if (!res || resource_size(res) < ave->variant->extra0_size)
 		return dev_err_probe(
 			ave->dev, -EINVAL,
 			"missing or invalid extra0 register resource\n");
 	/* The platform resource supplies the translated physical address. */
-	ave->extra0_map_size = max_t(size_t, resource_size(res),
-				     ALIGN(ave->variant->extra0_size, SZ_16K));
+	ave->extra0_map_size = ave->variant->extra0_size;
 	ave->extra0_dma = dma_map_resource(ave->dev, res->start,
 					   ave->extra0_map_size,
 					   DMA_BIDIRECTIONAL, 0);
