@@ -1977,10 +1977,12 @@ impl Pair {
     }
 
     /// Evidence for a group whose watchdog expired: whether the firmware consumed its ring
-    /// entries (the cursors) and whether its halves ran (the pass record, which the tiler and
-    /// fragment processing write). It separates work the firmware never picked up from work it
-    /// started and never finished, which the error alone does not say. The first few groups of a
-    /// boot report; the rest would repeat them.
+    /// entries (the cursors), whether its halves ran (the pass record, which the tiler and
+    /// fragment processing write), and whether its ioctl's work-state node drained, its outer
+    /// work-ring entry was published, and its free-list completed. It separates work the
+    /// firmware never picked up, work held behind another kick on the same work-state node,
+    /// and work it started or finished without stamping, which the error alone does not say.
+    /// The first few groups of a boot report; the rest would repeat them.
     pub(crate) fn report_timeout(&self, stamps: [u32; 2], state: u32) {
         /// Timeouts reported per boot: enough for every client of a parallel batch; the rest repeat them.
         const REPORTS: u32 = 8;
@@ -2008,8 +2010,18 @@ impl Pair {
             );
             return;
         };
+        let work_state = match front
+            .packet
+            .completion
+            .work_state()
+            .and_then(|work| work.drained())
+        {
+            Ok(true) => "drained",
+            Ok(false) => "pending",
+            Err(_) => "unreadable",
+        };
         pr_warn!(
-            "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}\n",
+            "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}, work state {}, outer {}, flist {}\n",
             self.slot,
             ordinal,
             self.qids(),
@@ -2024,7 +2036,10 @@ impl Pair {
             stages[3],
             snapshot.cursors[0],
             snapshot.cursors[1],
-            if snapshot.job_list_empty { "empty" } else { "not empty" }
+            if snapshot.job_list_empty { "empty" } else { "not empty" },
+            work_state,
+            if front.outer_published { "published" } else { "unpublished" },
+            if front.flist_completed { "done" } else { "pending" }
         );
     }
 

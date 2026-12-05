@@ -138,8 +138,7 @@ MODULE_PARM_DESC(s2idle_stop,
  *		 enable, see dwc3_apple_setup_hibernation()
  * @host_first: A host role may be brought up before the core, and only that path sets up
  *		the CIO registers
- * @usb2_host_latch: The host role is latched while the USB2 PHY is stopped, and a failure to
- *		     set its mode is fatal
+ * @usb2_host_latch: The host role is latched while the USB2 PHY is stopped
  * @usb3_setup_strict: A failed USB3 PHY setup must not start xHCI
  * @usb3_no_u3: The USB3 PHY does not bring a SuperSpeed link back from U3 in a host
  * @usb3_pipe_reset: The USB3 PIPE is reset after the role is set
@@ -960,12 +959,10 @@ static int dwc3_apple_core_start(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	if (mode != PHY_MODE_INVALID) {
 		ret = phy_set_mode(appledwc->usb2_phy, mode);
 		if (ret) {
-			if (appledwc->hw->usb2_host_latch)
-				return ret;
 			dev_warn(appledwc->dev, "Failed to set the USB2 PHY mode, err=%d\n", ret);
-		} else {
-			usb2_device_selected = mode == PHY_MODE_USB_DEVICE;
+			return ret;
 		}
+		usb2_device_selected = mode == PHY_MODE_USB_DEVICE;
 	}
 
 	/*
@@ -1010,6 +1007,13 @@ static int dwc3_apple_core_start(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	dwc3_apple_syscore(appledwc, true);
 	ret = dwc3_apple_core_init(appledwc, state);
 	if (ret) {
+		if (usb2_device_selected) {
+			ret_reset = phy_set_mode(appledwc->usb2_phy, PHY_MODE_USB_HOST);
+			if (ret_reset)
+				dev_warn(appledwc->dev,
+					 "Failed to restore USB2 PHY host mode, err=%d\n",
+					 ret_reset);
+		}
 		ret_reset = dwc3_apple_core_stop(appledwc);
 		if (ret_reset)
 			dev_warn(appledwc->dev, "Failed to finish core shutdown, err=%d\n", ret_reset);
