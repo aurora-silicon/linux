@@ -1784,7 +1784,7 @@ mod queue_behind_scope {
         // 1. Cold InitBM / empty render pipe (`class_behind = false`): zero render barriers,
         //    compute->FS-only wait routes directly to fs_compute_barrier.
         assert_eq!(
-            plan_render_barriers(STAGED, false, true, 0, None, None, [NO_C1, c8(Some(0x700), None)]),
+            plan_render_barriers(STAGED, false, 0, None, None, [NO_C1, c8(Some(0x700), None)]),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1800,7 +1800,7 @@ mod queue_behind_scope {
         //    ZERO FS->FS barriers (only own_barrier on FS).
         for flags in [0u32, FRAG, STAGED] {
             assert_eq!(
-                plan_render_barriers(flags, true, true, 0x200, None, None, NO_C),
+                plan_render_barriers(flags, true, 0x200, None, None, NO_C),
                 RenderBarrierPlan {
                     early: true,
                     ta_prev_wait: true,
@@ -1816,7 +1816,6 @@ mod queue_behind_scope {
         assert_eq!(
             plan_render_barriers(
                 STAGED,
-                true,
                 true,
                 0x200,
                 Some(0x200),
@@ -1838,7 +1837,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 None,
                 None,
@@ -1859,7 +1857,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 None,
                 None,
@@ -1879,7 +1876,6 @@ mod queue_behind_scope {
         assert_eq!(
             plan_render_barriers(
                 STAGED,
-                true,
                 true,
                 0x200,
                 Some(0x200),
@@ -1902,7 +1898,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 Some(0x100),
                 Some(0x100),
@@ -1924,7 +1919,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 Some(0x200),
                 Some(0x200),
@@ -1945,7 +1939,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 FRAG,
                 true,
-                true,
                 0x200,
                 Some(0x200),
                 None,
@@ -1963,7 +1956,7 @@ mod queue_behind_scope {
         // 9. Legacy dependent render (flags = 0, fs_wait_render = Some(0x200)):
         //    TA waits on 0x200 (FS->TA, dominating prev_ta); prev_barrier and fs_dep omitted.
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x200), None, NO_C),
+            plan_render_barriers(0, true, 0x200, Some(0x200), None, NO_C),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1976,24 +1969,11 @@ mod queue_behind_scope {
         // 10. Legacy dependent render waiting on an older FS (0x100 != prev_fs 0x200):
         //     TA still needs prev_barrier on the shared PB in addition to ta_fs_wait(0x100).
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x100), None, NO_C),
+            plan_render_barriers(0, true, 0x200, Some(0x100), None, NO_C),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: true,
                 ta_fs_wait: Some(0x100),
-                fs_render_wait: None,
-                ta_compute_wait: NO_C1,
-                fs_compute_wait: NO_C1,
-            }
-        );
-        // 11. Conservative `early_tiling = false` serializes TA behind prev_fs even when
-        //     fs_wait_render is None, dominating prev_ta and omitting fs_dep.
-        assert_eq!(
-            plan_render_barriers(FRAG, true, false, 0x200, None, None, NO_C),
-            RenderBarrierPlan {
-                early: false,
-                ta_prev_wait: false,
-                ta_fs_wait: Some(0x200),
                 fs_render_wait: None,
                 ta_compute_wait: NO_C1,
                 fs_compute_wait: NO_C1,
