@@ -3559,7 +3559,9 @@ static void __iomem *sleep_map_pmgr_domain(struct device_node *pd, void __iomem 
 		return NULL;
 
 	parent = of_get_parent(pd);
-	if (!parent || !of_device_is_compatible(parent, "apple,pmgr") ||
+	if (!parent ||
+	    !(of_device_is_compatible(parent, "apple,pmgr") ||
+	      of_device_is_compatible(parent, "apple,t8103-pmgr")) ||
 	    of_address_to_resource(parent, 0, &res) ||
 	    resource_size(&res) < sizeof(u32) ||
 	    offset > resource_size(&res) - sizeof(u32)) {
