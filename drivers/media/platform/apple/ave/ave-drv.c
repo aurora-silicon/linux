@@ -146,6 +146,33 @@ const struct ave_variant ave_t8112 = {
 };
 
 /*
+ * The M2 Ultra (T6022, J475d, macOS 13.5): dual-die M2 with four encoders
+ * sharing one 0xf0000 TEXT (CRC c74f7bcc with link cell 0x423c zeroed) and
+ * per-encoder 0x134000 DATA. Registers and boot parameters are T8112's with
+ * its own device ID and type. extra0_size is 0x24 so die-1 ave2 (0x24-byte
+ * power-control resource) and the other encoders' sub-page windows map via
+ * ave_fw_map_extra0().
+ */
+const struct ave_variant ave_t6022 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.device_type = 17,
+	.lfs_ref_scale = 1,
+	.text_crc = AVE_FW_TEXT_CRC_T6022_6070,
+	.boot_arg_value = 0x10000,
+	.timebase_multiplier = 1,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+
+	.extra0_size = 0x24,
+	.boot_qualified = true,
+	.config_shared = true,
+};
+
+/*
  * The M1 (T8103) with the macOS 27.2 stub, as on the MacBook Air (J313): the
  * bootloader preloads TEXT 0x114000 and DATA 0x128000 and, as it does for the
  * M1 Pro's and M2's 6070 builds, fills the 64-bit cell at TEXT 0x423c with
@@ -925,6 +952,7 @@ static const struct dev_pm_ops ave_pm_ops = {
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6000-ave", .data = &ave_t6000 },
+	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },
 	{ .compatible = "apple,t6032-ave", .data = &ave_m3 },

@@ -2352,6 +2352,43 @@ static void ave_t6030_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
 }
 
+static void ave_t6022_6070_build(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	const struct ave_fw_abi *abi = ave_layout_6070_11_1.abi;
+	u8 actual[0x70] = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_EXPECT_TRUE(test, ave_t6022.boot_qualified);
+	KUNIT_EXPECT_TRUE(test, ave_t6022.config_shared);
+	KUNIT_EXPECT_NOT_NULL(test, ave_t6022.regs);
+	KUNIT_EXPECT_EQ(test, ave_t6022.fw_text_size, 0xf0000U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.fw_data_size, 0x134000U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.boot_device_id, 20U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.device_type, 17U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.lfs_ref_scale, 1U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.text_link_cell, 0x423cU);
+	KUNIT_EXPECT_EQ(test, ave_t6022.mbox_idle, 0x38U);
+	KUNIT_EXPECT_EQ(test, ave_t6022.extra0_size, 0x24U);
+	KUNIT_EXPECT_TRUE(test, ave_t6022.restore_data_first);
+	KUNIT_EXPECT_EQ(test, ave_t6022.text_crc, AVE_FW_TEXT_CRC_T6022_6070);
+
+	ave->variant = &ave_t6022;
+	ave->text_crc = AVE_FW_TEXT_CRC_T6022_6070;
+	ave->layout = ave_layout_for_crc(ave->text_crc);
+	KUNIT_ASSERT_PTR_EQ(test, ave->layout, &ave_layout_6070_11_1);
+	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), 0);
+
+	ave->extra0_dma = 0x876540000ULL;
+	ave->config_shared.cpu = (void *)1;
+	ave->config_shared.dma = 0x876580000ULL;
+	ave->config_shared.size = SZ_64K;
+	abi->write_config(ave, actual);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(actual + 0x48), 0x876540000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(actual + 0x60), 0x876580000ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(actual + 0x68), (u32)SZ_64K);
+}
+
 static void ave_m3_probe_only(struct kunit *test)
 {
 	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
@@ -2389,6 +2426,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_6070_gate),	    KUNIT_CASE(ave_6070_channels),
 	KUNIT_CASE(ave_6070_variants),	    KUNIT_CASE(ave_6070_text_id),
 	KUNIT_CASE(ave_6070_smalloc),
+	KUNIT_CASE(ave_t6022_6070_build),
 	KUNIT_CASE(ave_t6030_26b123_build),
 	KUNIT_CASE(ave_m3_probe_only),
 	KUNIT_CASE(ave_26b123_layout),
