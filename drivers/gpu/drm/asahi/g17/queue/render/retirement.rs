@@ -385,6 +385,9 @@ impl<T> Tracker<T> {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
+    pub(crate) fn capacity(&self) -> usize {
+        self.entries.len()
+    }
     pub(crate) fn room(&self) -> bool {
         self.len < self.entries.len()
     }

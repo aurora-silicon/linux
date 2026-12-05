@@ -125,6 +125,14 @@ def test_compact_window_accounts_for_depth() -> None:
 
 def test_compiled_recovery_storm_forgive_budgets(mutation: str | None) -> None:
     """Compile production pairs::render_depth_for and recovery::safety::Storm on host."""
+    require("fn capacity(&self) -> usize" in read("drivers/gpu/drm/asahi/g17/queue/render/retirement.rs"),
+            "Tracker::capacity() missing in retirement.rs")
+    render_src = read("drivers/gpu/drm/asahi/g17/queue/render.rs")
+    require("ta_notify: ta_notify_for_depth(" in render_src,
+            "Pair::prepare() must call ta_notify_for_depth()")
+    require("self.active.capacity()" in render_src,
+            "Pair::prepare() must pass self.active.capacity() to ta_notify_for_depth()")
+
     pairs_src = read("drivers/gpu/drm/asahi/g17/pairs.rs")
     safety_src = read("drivers/gpu/drm/asahi/g17/recovery/safety.rs")
 
@@ -138,6 +146,7 @@ def test_compiled_recovery_storm_forgive_budgets(mutation: str | None) -> None:
         pairs_src = pairs_src.replace(old, "RENDER_DEPTH\n    } else {")
 
     depth_fn = extract_block(pairs_src, "pub(crate) const fn render_depth_for(")
+    ta_notify_fn = extract_block(render_src, "pub(crate) const fn ta_notify_for_depth(")
     storm_struct = extract_block(safety_src, "pub(super) struct Storm")
     storm_impl = extract_block(safety_src, "impl Storm")
 
@@ -152,8 +161,11 @@ mod hw {{
     }}
 }}
 use hw::t8140::queues::{{RENDER_DEPTH, RENDER_DEPTH_MAX}};
+const TA_NOTIFY_STRIDE: u64 = 4;
 
 {depth_fn}
+
+{ta_notify_fn}
 
 mod safety {{
     use crate::hw::t8140::queues::RENDER_DEPTH;
@@ -215,6 +227,24 @@ fn main() {{
 
     check_budget(dual_pair);
     check_budget(single_pair_m5);
+
+    // 32 successive decisions at 31..62 in-flight renders (batch=64, backlog=32):
+    // depth 32 hits the full-ring rule every step (32), while depth 64 uses the
+    // 64-slot floor/stride policy (7 notifications).
+    let mut notify_32 = 0usize;
+    let mut notify_64 = 0usize;
+    for step in 0..32usize {{
+        let ordinal = 100 + step as u64;
+        let in_flight = 31 + step;
+        if ta_notify_for_depth(ordinal, in_flight, 64, 32, usize::from(dual_pair)) {{
+            notify_32 += 1;
+        }}
+        if ta_notify_for_depth(ordinal, in_flight, 64, 32, usize::from(single_pair_m5)) {{
+            notify_64 += 1;
+        }}
+    }}
+    assert_eq!(notify_32, 32, "32-slot pair should preserve full-ring notifications");
+    assert_eq!(notify_64, 7, "64-slot pair should use 64-slot stride policy");
     println!("PASS compiled render depth and Storm forgiveness budgets (32 & 64)");
 }}
 """

@@ -1201,7 +1201,7 @@ pub(crate) struct TaDescriptor {
     /// pass's tiling stage completes. That is a retirement policy, not a descriptor layout, so
     /// every firmware build that uses [`TaDescriptor::write`] (25G83, 25F84, 26B123, and 26A428;
     /// M5 uses `write_m5_commands` and is unaffected) follows [`RenderArgs::ta_notify`]
-    /// (`crate::g17::queue::render::ta_notify`).
+    /// (`crate::g17::queue::render::ta_notify_for_depth`).
     ///
     /// Setting it on every kick eliminated multi-pass poll stalls past the 32-render in-flight
     /// window (J616C HZ=250 100-pass 8.8 -> 1.6 ms; M4 Pro HZ=1000 32-200 passes -36 to -39%;

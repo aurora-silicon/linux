@@ -663,7 +663,13 @@ impl Pair {
             ray_query: *ray_query,
             resources: &resources,
             ordinal,
-            ta_notify: ta_notify(ordinal, self.active.len(), packet.batch_renders, backlog),
+            ta_notify: ta_notify_for_depth(
+                ordinal,
+                self.active.len(),
+                packet.batch_renders,
+                backlog,
+                self.active.capacity(),
+            ),
             ta: abi::RenderStage {
                 qid: qids[0],
                 descriptor_va: self.memory.graph.descriptor_client(0, ordinal)?,
@@ -3853,6 +3859,7 @@ pub(crate) const fn ta_notify_for_depth(
 }
 
 /// Tiling-completion notification policy for [`queues::RENDER_DEPTH`].
+#[cfg(any(test, CONFIG_KUNIT = "y"))]
 pub(crate) const fn ta_notify(
     ordinal: u64,
     in_flight: usize,
