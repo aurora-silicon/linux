@@ -163,6 +163,9 @@ struct apple_pmc {
  *	and restores its bits (apple_pmc_interface_consumer_off())
  * @consumer_off: with @consumer_switched, cleared by its consumer, and the
  *	bits it had then (@consumer_bwr, @consumer_boost); protected by pmc->lock
+ * @disp0_bwr: with @consumer_switched, BWR enable bit was set by probe and
+ *	must be restored across deep sleep when not @consumer_off; protected
+ *	by pmc->lock
  */
 struct apple_pmc_domain {
 	struct generic_pm_domain genpd;
@@ -183,6 +186,7 @@ struct apple_pmc_domain {
 	bool consumer_off;
 	bool consumer_bwr;
 	bool consumer_boost;
+	bool disp0_bwr;
 	bool provider;
 };
 
@@ -811,11 +815,55 @@ static int apple_pmc_interface_set(struct apple_pmc_domain *dom, bool on)
 	return ret;
 }
 
+static struct apple_pmc_domain *apple_pmc_find_disp0_interface(struct apple_pmc *pmc)
+{
+	struct apple_pmc_domain *dom;
+
+	list_for_each_entry(dom, &pmc->domains, list)
+		if (dom->interface && dom->consumer_switched &&
+		    dom->bwr_bit == 0 && dom->boost_bit == 0)
+			return dom;
+	return NULL;
+}
+
+/*
+ * On T8132 (M4), iBoot hands over an active internal display pipe with
+ * boost_enable bit 0 set but bwr_enable bit 0 clear, so the PMC ignores
+ * disp0 realtime bandwidth requests until bit 0 is set. Enable it at probe
+ * when the pipe is already powered at boot (saved_boost bit 0 set), leaving
+ * saved_bwr untouched so driver teardown restores the bootloader state.
+ */
+static int apple_pmc_disp0_init_bwr(struct apple_pmc *pmc)
+{
+	const struct apple_pmc_hw *hw = pmc->hw;
+	struct apple_pmc_domain *dom;
+	unsigned long flags;
+	int ret = 0;
+
+	if (!hw->bwr_enable || !hw->boost_enable)
+		return 0;
+
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	dom = apple_pmc_find_disp0_interface(pmc);
+	if (dom && !dom->consumer_off &&
+	    (pmc->saved_boost & BIT(dom->boost_bit))) {
+		ret = apple_pmc_interface_update(pmc, hw->bwr_enable,
+						 dom->bwr_bit, true);
+		if (!ret)
+			dom->disp0_bwr = true;
+	}
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+
+	return ret;
+}
+
 /*
  * Caller holds pmc->lock. Restore the BWR and boost interface enables of
  * powered genpd interface domains after deep sleep, which clears them while
- * genpd still tracks the domains as on. Consumer-switched interfaces are
- * managed by their consumer and left alone.
+ * genpd still tracks the domains as on. For a consumer-switched interface
+ * whose BWR bit was enabled at probe (T8132 disp0), restore that BWR bit
+ * when the consumer has not gated the pipe; leave other consumer-switched
+ * interfaces and boost bits alone.
  */
 static int apple_pmc_interfaces_restore(struct apple_pmc *pmc)
 {
@@ -826,7 +874,18 @@ static int apple_pmc_interfaces_restore(struct apple_pmc *pmc)
 		return 0;
 
 	list_for_each_entry(dom, &pmc->domains, list) {
-		if (!dom->interface || dom->consumer_switched || !dom->on)
+		if (!dom->interface)
+			continue;
+		if (dom->consumer_switched) {
+			if (dom->disp0_bwr && !dom->consumer_off) {
+				err = apple_pmc_interface_update(pmc,
+								 pmc->hw->bwr_enable,
+								 dom->bwr_bit, true);
+				ret = ret ?: err;
+			}
+			continue;
+		}
+		if (!dom->on)
 			continue;
 		err = apple_pmc_interface_apply(dom, true);
 		ret = ret ?: err;
@@ -841,7 +900,8 @@ static int apple_pmc_interfaces_restore(struct apple_pmc *pmc)
  * they had then. If the BWR enable does not take the change on the way off,
  * the boost enable gets its old value back; if that rollback fails too, keep
  * consumer_off set with the saved bits so callers must verify restoration
- * before resuming the pipe. Nothing is retried.
+ * before resuming the pipe. On the way on, a BWR failure puts the boost
+ * enable back to what it had before. Nothing is retried.
  */
 static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool on)
 {
@@ -854,11 +914,18 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
 	if (on != dom->consumer_off) {
 		ret = -EALREADY;
 	} else if (on) {
+		bool boost = apple_pmc_interface_read(pmc, hw->boost_enable) &
+			     BIT(dom->boost_bit);
+
 		ret = apple_pmc_interface_update(pmc, hw->boost_enable, dom->boost_bit,
 						 dom->consumer_boost);
-		if (!ret)
+		if (!ret) {
 			ret = apple_pmc_interface_update(pmc, hw->bwr_enable, dom->bwr_bit,
 							 dom->consumer_bwr);
+			if (ret)
+				apple_pmc_interface_update(pmc, hw->boost_enable,
+							   dom->boost_bit, boost);
+		}
 		if (!ret)
 			dom->consumer_off = false;
 	} else {
@@ -1143,17 +1210,36 @@ out:
 	return found;
 }
 
+static int apple_pmc_interface_consumer_state(struct apple_pmc_domain *dom)
+{
+	struct apple_pmc *pmc = dom->pmc;
+	const struct apple_pmc_hw *hw = pmc->hw;
+	unsigned long flags;
+	int ret;
+
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	if (dom->consumer_off) {
+		if ((apple_pmc_interface_read(pmc, hw->bwr_enable) & BIT(dom->bwr_bit)) ||
+		    (apple_pmc_interface_read(pmc, hw->boost_enable) & BIT(dom->boost_bit)))
+			ret = -EIO;
+		else
+			ret = -EALREADY;
+	} else {
+		ret = 0;
+	}
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+
+	return ret;
+}
+
 static int apple_pmc_interface_check_dom(struct apple_pmc_domain *dom,
 					 struct platform_device *pdev)
 {
-	unsigned long flags;
 	int ret;
 
 	if (IS_ERR(dom))
 		return PTR_ERR(dom);
-	raw_spin_lock_irqsave(&dom->pmc->lock, flags);
-	ret = dom->consumer_off ? -EALREADY : 0;
-	raw_spin_unlock_irqrestore(&dom->pmc->lock, flags);
+	ret = apple_pmc_interface_consumer_state(dom);
 	put_device(&pdev->dev);
 	return ret;
 }
@@ -1792,6 +1878,10 @@ static int apple_pmc_probe(struct platform_device *pdev)
 			return ret;
 		}
 	}
+
+	ret = apple_pmc_disp0_init_bwr(pmc);
+	if (ret)
+		dev_warn(dev, "failed to enable disp0 BWR interface: %d\n", ret);
 
 	ret = apple_pmc_dcs_init(pmc);
 	if (ret)
