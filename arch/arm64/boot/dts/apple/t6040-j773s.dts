@@ -23,8 +23,6 @@
 	aliases {
 		nvram = &nvram;
 		spi0 = &qspi;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		wifi0 = "/pcie@1cb0000000/pci@0,0/wifi@0,0";
 		bluetooth0 = "/pcie@1cb0000000/pci@0,0/bluetooth@0,1";
 		ethernet0 = &ethernet0;
@@ -193,6 +191,11 @@
 	status = "okay";
 };
 
+/* Mac mini desktop has no battery. */
+&battery_monitor {
+	status = "disabled";
+};
+
 &pinctrl {
 	status = "okay";
 
@@ -322,6 +325,7 @@
 			/* ADT /amfm reg_on gP13 */
 			pwren-gpios = <&smc_gpio 0x13 GPIO_ACTIVE_HIGH>;
 			reset-gpios = <&pinctrl 4 GPIO_ACTIVE_LOW>;
+			supports-clkreq;
 			device_type = "pci";
 
 			bluetooth0: bluetooth@0,1 {
@@ -916,3 +920,25 @@
  * driver. The SEP stays off: its driver only runs on boards whose Touch ID
  * wiring was read.
  */
+
+&t6040_sleep {
+	apple,gp-pcie = <&pcie0>;
+};
+
+/*
+ * USB4/Thunderbolt on the three back ports: typec0 (back middle, hpm0, ACIO0), typec1 (back left,
+ * hpm1, ACIO1) and typec2 (back right, hpm2, ACIO2). The J773s ADT has acio0-2, dart-acio0-2,
+ * acio-cpu0-2 and apciec0-2, with hpm0-2's acio-parent and acio0-2's atc-phy-parent pairing them
+ * this way. The PCIe tunnels are already described (t6040-usb4.dtsi); without the routers they
+ * cannot come up.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"
+
+/*
+ * The routers' LSTX pins (AOP GPIO 49, 51, 53) are in the AOP pin controller. No display gate
+ * chain uses it on this board, so it is enabled here.
+ */
+&pinctrl_aop {
+	status = "okay";
+};
