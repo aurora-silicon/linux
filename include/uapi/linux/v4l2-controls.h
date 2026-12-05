@@ -234,6 +234,18 @@ enum v4l2_colorfx {
  */
 #define V4L2_CID_USER_MALI_C55_BASE		(V4L2_CID_USER_BASE + 0x1230)
 
+/*
+ * The base for the Apple ISP camera driver controls.
+ * We reserve 16 controls for this driver.
+ */
+#define V4L2_CID_USER_APPLE_ISP_BASE		(V4L2_CID_USER_BASE + 0x1250)
+
+/*
+ * Face detection: the ISP firmware finds faces in the stream and its auto
+ * exposure weighs them. On by default. Takes effect when a stream starts.
+ */
+#define V4L2_CID_APPLE_ISP_FACE_DETECTION	(V4L2_CID_USER_APPLE_ISP_BASE + 0)
+
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls
  * and the 'MPEG' part of the define is historical */
