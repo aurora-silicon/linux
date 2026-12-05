@@ -799,3 +799,7 @@
 	       <&admac_ec_proxy 1>;
 	dma-names = "cout", "cin", "spkr", "sense", "hpai";
 };
+
+&aop_accel {
+	label = "accel-base";
+};
