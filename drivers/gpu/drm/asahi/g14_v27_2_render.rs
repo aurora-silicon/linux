@@ -166,7 +166,7 @@ impl QueueRender {
         self.buffer.ensure_parameter_blocks(tile.min_tvb_blocks)?;
         let mut alloc =
             <crate::gpu::GpuManagerG14V13_5 as crate::gpu::GpuManager>::alloc(&self.graph);
-        let scene = self.buffer.new_scene(&mut alloc, &tile)?;
+        let (_, scene) = self.buffer.new_scene(&mut alloc, &tile, None)?;
         let mut scene27 = alloc.shared.array_empty::<u8>(render.scene_bytes)?;
         let aux_fb = self.ualloc.lock().array_empty_tagged(0x8000, b"AXFB")?;
         let (user_buffer, stats) = scene.render_addresses();
