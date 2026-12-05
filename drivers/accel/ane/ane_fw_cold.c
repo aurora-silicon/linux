@@ -1905,6 +1905,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 	 */
 	if (!retained)
 		return NOTIFY_DONE;
+	event = ane_fw_sleep_dry_run_event(event);
 	if (event == PM_POST_SUSPEND) {
 		ane_fw_sleep_resume(b);
 		WRITE_ONCE(b->in_sleep, false);

@@ -8,6 +8,23 @@
 #define ANE_FW_SLEEP_REFUSED "ANE: system sleep not supported yet, suspend refused\n"
 
 /*
+ * A hibernation pm_test dry run, the only hibernation that reaches the
+ * notifiers while hibernation_available() is false, makes no image and keeps
+ * the power on. A backend that cycles the engine handles it as a suspend:
+ * the engine is powered off for the freeze and booted again afterwards.
+ */
+static inline unsigned long ane_fw_sleep_dry_run_event(unsigned long event)
+{
+	if (hibernation_available())
+		return event;
+	if (event == PM_HIBERNATION_PREPARE)
+		return PM_SUSPEND_PREPARE;
+	if (event == PM_POST_HIBERNATION)
+		return PM_POST_SUSPEND;
+	return event;
+}
+
+/*
  * System sleep while the H16/H17 firmware runs. Hibernation and restore are
  * always refused while the firmware is retained: the image would carry a
  * firmware state the restored kernel cannot match. Suspend passes only for a
