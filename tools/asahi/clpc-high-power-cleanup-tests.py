@@ -87,6 +87,8 @@ struct apple_clpc {
     unsigned long power_next, ane_until;
     unsigned low_power_khz, low_power_mw, ane_qos_khz, nr_clusters, agent, mask, saved_floor;
     unsigned nr_energy_regs;
+    /* the SMC's last power reading, -1 = none yet (reset on a low-power profile change) */
+    int smc_power_mw;
     struct freq_qos_request ane_qos;
     struct cluster clusters[2];
     struct vote vote[APPLE_CLPC_RAILS];
