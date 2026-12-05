@@ -1209,11 +1209,26 @@ static void isp_test_unit_shading(struct kunit *test)
 		u8 *data = isp_test_us_setfile(test, &len, turned);
 		u8 *sec = data + 0x14 + 12;
 		u16 stock_ref[4];
+		u32 stock_sum[ISP_TEST_US_N] = {};
 
-		for (int t = 0; t < 4; t++)
+		for (int t = 0; t < 4; t++) {
 			stock_ref[t] = get_unaligned_le16(sec + 0x54 +
 					2 * (t * ISP_TEST_US_N + ref));
+			for (int k = 0; k < ISP_TEST_US_N; k++)
+				stock_sum[k] += get_unaligned_le16(sec + 0x54 +
+						2 * (t * ISP_TEST_US_N + k));
+		}
 		KUNIT_ASSERT_TRUE(test, isp_setfile_unit_shading(isp, data, len, &lsc, 0));
+
+		for (int k = 0; k < ISP_TEST_US_N; k++) {
+			u32 sum = 0;
+
+			for (int t = 0; t < 4; t++)
+				sum += get_unaligned_le16(sec + 0x54 +
+						2 * (t * ISP_TEST_US_N + k));
+			KUNIT_EXPECT_EQ_MSG(test, sum, stock_sum[k],
+					    "turned %d point %d", turned, k);
+		}
 
 		for (int t = 0; t < 4; t++) {
 			u16 top = 0;

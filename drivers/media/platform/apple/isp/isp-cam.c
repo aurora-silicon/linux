@@ -966,11 +966,12 @@ static u64 isp_lsc_ratio(u64 m, u64 sum, u64 ref)
  *
  * Keep the stock brightness curve (the sum of the four gains at each
  * point) and replace the stock colour ratios with this module's: plane t
- * gets
+ * gets a weight
  *
- *   g_t(k) = g_t(ref) * S(k) / S(ref) * r_t(k) / r_t(ref)
+ *   weight_t(k) = g_t(ref) * r_t(k) / r_t(ref)
  *
- * where S is the sum of the stock gains, r_t = (sum of NVM planes) /
+ * Normalize the weights at each point to the sum of the stock gains.
+ * Here r_t = (sum of NVM planes) /
  * (NVM plane t), and ref is the table point at the shading centre,
  * @centre_dy shading-frame pixels below the frame's centre. Every plane
  * then leaves the same shape, so a grey scene stays grey to the corners,
@@ -1090,19 +1091,36 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	}
 
 	for (u32 k = 0; k < n; k++) {
-		u64 s = 0;
+		u64 weight[4], total = 0, prefix = 0;
+		u32 gain[4], allocated = 0, stock = 0;
+
+		if (k == ref)
+			continue;
 
 		isp_lsc_point(lsc, xq, yq, k, gw, sx, sy, plane_w, plane_h,
 			      flip, m, &sum);
-		for (t = 0; t < 4; t++)
-			s += get_unaligned_le16(tab[t] + 2 * k);
 		for (t = 0; t < 4; t++) {
-			u64 base = div64_u64(ref_s[t] * s, ref_stock);
-			u64 g = (base * isp_lsc_ratio(m[t], sum, ref_r[t])) >> 16;
-
-			put_unaligned_le16(min_t(u64, g, U16_MAX),
-					   tab[t] + 2 * k);
+			stock += get_unaligned_le16(tab[t] + 2 * k);
+			weight[t] = ref_s[t] * isp_lsc_ratio(m[t], sum, ref_r[t]);
+			total += weight[t];
 		}
+
+		/* Round cumulative shares so the four integer gains sum to stock. */
+		for (t = 0; t < 4; t++) {
+			u32 next;
+
+			prefix += weight[t];
+			next = div64_u64(prefix * stock + total / 2, total);
+			gain[t] = next - allocated;
+			if (!gain[t] || gain[t] > U16_MAX)
+				break;
+			allocated = next;
+		}
+		if (t != 4)
+			continue;
+
+		for (t = 0; t < 4; t++)
+			put_unaligned_le16(gain[t], tab[t] + 2 * k);
 	}
 
 	/* Each record starts with its table's largest gain. */
