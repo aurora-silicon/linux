@@ -255,6 +255,61 @@ impl Drop for ComputeSlot {
     }
 }
 
+/// A logical queue's spare compute backing ([`compute::reserve`]): pool pages and descriptor rings
+/// charged to its client, and a kit of device memory for a fresh queue.
+pub(super) struct OwnerReserve {
+    owner: u64,
+    context: Arc<Context>,
+    spares: compute::reserve::Spares<super::freelist::Pages, compute::DescriptorRing, compute::Kit>,
+    /// A sibling channel found no backing: the next SUBMIT provisions some, if it can.
+    wants_sibling: bool,
+}
+
+impl OwnerReserve {
+    pub(super) fn new(owner: u64, context: Arc<Context>) -> Self {
+        Self { owner, context, spares: compute::reserve::Spares::new(), wants_sibling: false }
+    }
+}
+
+/// What an owner's publication at some capacity would lack ([`Registry::compute_lacks`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Lacks {
+    pages: bool,
+    ring: bool,
+    kit: bool,
+    /// A sibling's backing, provisioned if it can be.
+    sibling: bool,
+}
+
+impl Lacks {
+    fn any(&self) -> bool {
+        self.pages || self.ring || self.kit || self.sibling
+    }
+}
+
+/// Keeps the pages and ring a queue gave back for their owner while it has compute commands
+/// ([`Context::compute_claimed`]); what is not kept stays in `vacated`, to be freed with it. An
+/// owner without commands is idle: its backing is freed, as before it had a reserve.
+fn keep_backing(reserves: &mut KVec<KBox<OwnerReserve>>, vacated: &mut compute::Vacated) {
+    let Some(owner) = vacated.returns_to() else { return };
+    let Some(reserve) = reserves.iter_mut().find(|reserve| reserve.owner == owner) else { return };
+    if !reserve.context.compute_claimed() {
+        return;
+    }
+    let (pages, ring) = vacated.backing();
+    if let Some(mut returned) = pages.take() {
+        // Unreset tables would hand the firmware the old free list.
+        *pages = match returned.reset() {
+            Ok(()) => reserve.spares.put_pages(returned),
+            Err(_) => Some(returned),
+        };
+    }
+    if let Some(mut returned) = ring.take() {
+        returned.clear();
+        *ring = reserve.spares.put_ring(returned);
+    }
+}
+
 pub(super) struct Registry {
     pub(super) qids: kick::QueueIds,
     pub(super) buffers: BufferIds,
@@ -264,8 +319,14 @@ pub(super) struct Registry {
     render: render::RenderState,
     identities: queue::Identities,
     compute: KVec<Option<ComputeEntry>>,
-    pub(super) compute_building: bool,
-    compute_scheduler_building: bool,
+    /// G17P's device-wide compute aperture and scheduler, allocated by a compute SUBMIT while
+    /// not installed ([`Backend::provision_compute`]) and installed by the first publication that
+    /// needs them: a publication never allocates them.
+    prepared_shared: Option<super::initdata::ComputeShared>,
+    prepared_scheduler: Option<super::initdata::ComputeScheduler>,
+    /// The spare compute backing of each logical queue that submitted compute work, from its
+    /// first compute SUBMIT until it closes ([`compute::reserve`]).
+    reserves: KVec<KBox<OwnerReserve>>,
     replay_outer_wait: Option<u64>,
     /// A compute replay waits for its owner's renders to park or idle (compute_replay).
     replay_consumer_wait: Option<u64>,
@@ -322,8 +383,9 @@ impl Registry {
                 }
                 compute
             },
-            compute_building: false,
-            compute_scheduler_building: false,
+            prepared_shared: None,
+            prepared_scheduler: None,
+            reserves: KVec::with_capacity(kick::queue_limit(variant.qid_floor) as usize, GFP_KERNEL)?,
             replay_outer_wait: None,
             replay_consumer_wait: None,
             observations: compute::retirement::Batch::new()?,
@@ -437,7 +499,7 @@ impl Registry {
                     continue;
                 }
                 &mut vacant
-            } else if queue.pool_serves(vm) {
+            } else if queue.pool_serves(vm) && queue.backing_free_for(owner) {
                 if queue.needs_fresh_backing() || !queue.pool_fits(required) || !queue.has_ring() {
                     continue;
                 }
@@ -564,6 +626,162 @@ impl Registry {
     fn give_back_foreign(&mut self, qid: u8) -> Result {
         self.compute_queue_mut(qid).ok_or(EIO)?.require_fresh_backing();
         Ok(())
+    }
+
+    fn owner_reserve(&mut self, owner: u64) -> Option<&mut OwnerReserve> {
+        self.reserves.iter_mut().find(|reserve| reserve.owner == owner).map(|reserve| &mut **reserve)
+    }
+
+    fn spares(&self, owner: u64) -> Option<&compute::reserve::Spares<super::freelist::Pages,
+        compute::DescriptorRing, compute::Kit>> {
+        self.reserves.iter().find(|reserve| reserve.owner == owner).map(|reserve| &reserve.spares)
+    }
+
+    /// What a publication of `owner` at `required` would lack: its spares, and the backing its
+    /// queues hold (also while they give it back), serve it otherwise.
+    pub(super) fn compute_lacks(&self, owner: u64, required: super::freelist::ComputeCapacity) -> Lacks {
+        let spares = self.spares(owner);
+        let queues = || self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref());
+        let held = || queues().filter(|queue| queue.backing_owner() == Some(owner));
+        let pages = !spares.is_some_and(|spares| spares.fits(required))
+            && !held().any(|queue| queue.backing_fits(required));
+        let ring = !spares.is_some_and(|spares| spares.has_ring()) && !held().any(|queue| queue.has_ring());
+        // A kit for an owner without a queue of its own: a QID that frees up later is built on
+        // without allocating. One with a queue gets a channel through an existing queue, which
+        // stays until processor stop.
+        let kit = !spares.is_some_and(|spares| spares.has_kit())
+            && !queues().any(|queue| queue.backing_owner() == Some(owner) || queue.owner() == Some(owner));
+        let sibling = self.reserves.iter().any(|reserve| reserve.owner == owner && reserve.wants_sibling);
+        Lacks { pages, ring, kit, sibling }
+    }
+
+    /// Keeps what `owner`'s SUBMIT provisioned, in `reserve` if the owner has none yet. Returns
+    /// what is not kept, to free off the device mutex.
+    pub(super) fn stock(
+        &mut self,
+        owner: u64,
+        mut reserve: Option<KBox<OwnerReserve>>,
+        pages: Option<super::freelist::Pages>,
+        ring: Option<compute::DescriptorRing>,
+        kit: Option<compute::Kit>,
+    ) -> (compute::Vacated, Option<KBox<OwnerReserve>>) {
+        if self.owner_reserve(owner).is_none() {
+            if let Some(new) = reserve.take() {
+                if let Err(rejected) = self.reserves.push_within_capacity(new) {
+                    reserve = Some(rejected.0);
+                }
+            }
+        }
+        let Some(target) = self.owner_reserve(owner) else {
+            return (compute::Vacated::spares(pages, ring, kit), reserve);
+        };
+        target.wants_sibling = false;
+        let pages = pages.and_then(|pages| target.spares.put_pages(pages));
+        let ring = ring.and_then(|ring| target.spares.put_ring(ring));
+        let kit = kit.and_then(|kit| target.spares.put_kit(kit));
+        (compute::Vacated::spares(pages, ring, kit), reserve)
+    }
+
+    /// Takes `owner`'s spare pages that serve `required` and a ring, for a queue it re-arms:
+    /// both or neither.
+    fn take_set(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
+        -> Option<(super::freelist::Pages, compute::DescriptorRing)> {
+        let spares = &mut self.owner_reserve(owner)?.spares;
+        if !spares.fits(required) || !spares.has_ring() {
+            return None;
+        }
+        Some((spares.take_pages(required)?, spares.take_ring()?))
+    }
+
+    fn has_kit(&self, owner: u64) -> bool {
+        self.spares(owner).is_some_and(|spares| spares.has_kit())
+    }
+
+    /// Whether `owner`'s spares build a fresh queue at `required` ([`Self::take_fresh`]).
+    fn can_build_fresh(&self, owner: u64, required: super::freelist::ComputeCapacity) -> bool {
+        self.spares(owner)
+            .is_some_and(|spares| spares.has_kit() && spares.has_ring() && spares.fits(required))
+    }
+
+    fn take_fresh(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
+        -> Option<(compute::Kit, super::freelist::Pages, compute::DescriptorRing)> {
+        if !self.can_build_fresh(owner, required) {
+            return None;
+        }
+        let spares = &mut self.owner_reserve(owner)?.spares;
+        Some((spares.take_kit()?, spares.take_pages(required)?, spares.take_ring()?))
+    }
+
+    fn take_pages(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
+        -> Option<super::freelist::Pages> {
+        self.owner_reserve(owner)?.spares.take_pages(required)
+    }
+
+    /// Gives `owner` back what one of its publications took and did not use. Returns what is
+    /// not kept, to free off the device mutex.
+    fn put_back(
+        &mut self,
+        owner: u64,
+        pages: Option<super::freelist::Pages>,
+        ring: Option<compute::DescriptorRing>,
+        kit: Option<compute::Kit>,
+    ) -> compute::Vacated {
+        match self.owner_reserve(owner) {
+            Some(reserve) => compute::Vacated::spares(
+                pages.and_then(|pages| reserve.spares.put_pages(pages)),
+                ring.and_then(|ring| reserve.spares.put_ring(ring)),
+                kit.and_then(|kit| reserve.spares.put_kit(kit)),
+            ),
+            None => compute::Vacated::spares(pages, ring, kit),
+        }
+    }
+
+    /// A sibling channel of `owner` found no backing: its next SUBMIT provisions some.
+    fn want_sibling(&mut self, owner: u64) {
+        if let Some(reserve) = self.owner_reserve(owner) {
+            reserve.wants_sibling = true;
+        }
+    }
+
+    /// Keeps what a queue gave back for its owner ([`keep_backing`]).
+    fn keep_returned(&mut self, vacated: &mut compute::Vacated) {
+        keep_backing(&mut self.reserves, vacated);
+    }
+
+    /// Asks the idle queues holding `owner`'s backing that serves `required` to give it back: a
+    /// pool pass releases them, and the owner keeps the backing. Whether any does.
+    fn recall_backing(&mut self, owner: u64, required: super::freelist::ComputeCapacity) -> bool {
+        let mut recalled = false;
+        for mut queue in self.compute.iter_mut().flatten()
+            .filter_map(|entry| entry.queue.as_deref_mut())
+            .filter(|queue| queue.backing_owner() == Some(owner) && queue.reusable()
+                && !queue.pool_vacant() && queue.backing_fits(required))
+        {
+            queue.require_fresh_backing();
+            recalled = true;
+        }
+        recalled
+    }
+
+    /// `owner` closed: the backing its queues hold is no longer kept for it, and its spares are
+    /// returned, to be freed off the device mutex.
+    pub(super) fn close_reserve(&mut self, owner: u64) -> Option<KBox<OwnerReserve>> {
+        for mut queue in self.compute.iter_mut().flatten().filter_map(|entry| entry.queue.as_deref_mut()) {
+            queue.untag_backing(owner);
+        }
+        let index = self.reserves.iter().position(|reserve| reserve.owner == owner)?;
+        Some(self.reserves.swap_remove(index))
+    }
+
+    /// The spares of owners without compute commands go to `deferred`, to be freed: an idle
+    /// owner's next SUBMIT provisions again.
+    fn trim_reserves(&mut self, deferred: &mut DeferredBatch) {
+        for reserve in self.reserves.iter_mut().filter(|reserve| !reserve.context.compute_claimed()) {
+            while deferred.vacated_room() {
+                let Some((pages, ring, kit)) = reserve.spares.take_any() else { break };
+                deferred.defer_vacated(compute::Vacated::spares(pages, ring, kit));
+            }
+        }
     }
 
     /// Picks the bound compute channel of `owner` for `packet`. A command with cross-queue input
@@ -728,7 +946,8 @@ impl Registry {
         if let Some(rebind) = self.bind_reusable(owner, context, required, admission)? {
             return Ok(rebind);
         }
-        if self.compute_qid_fits() {
+        // A fresh queue is built from the kit the owner's SUBMIT provisioned.
+        if self.compute_qid_fits() && self.has_kit(owner) {
             return Ok(Rebind::Fresh);
         }
         if self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref())
@@ -745,7 +964,8 @@ impl Registry {
             .iter()
             .flatten()
             .filter_map(|entry| entry.queue.as_deref())
-            .filter(|queue| queue.reusable() && !queue.pool_vacant() && !queue.pool_serves(vm))
+            .filter(|queue| queue.reusable() && !queue.pool_vacant()
+                && (!queue.pool_serves(vm) || !queue.backing_free_for(owner)))
             .filter(|queue| !queue.context().is_some_and(|bound| teardown.releasing(bound)))
             .map(|queue| (queue.released_at(), queue.qid()))
             .min_by_key(|(key, _)| *key)
@@ -762,7 +982,8 @@ impl Registry {
             .filter(|queue| queue.shareable())
             .filter(|queue| !queue.context().is_some_and(|bound| teardown.releasing(bound)))
             // A channel serving the requester's VM first, then the best fit, then the longest idle.
-            .map(|queue| ((!queue.pool_serves(vm), !queue.pool_fits(required), queue.last_published()), queue.qid()))
+            .map(|queue| ((!queue.pool_serves(vm) || !queue.backing_free_for(owner),
+                !queue.pool_fits(required), queue.last_published()), queue.qid()))
             .min_by_key(|(key, _)| *key)
             .map(|(_, qid)| qid);
         let Some(qid) = idle else { return Err(ENOSPC); };
@@ -778,8 +999,9 @@ impl Registry {
             if !queue.share_idle()? {
                 return Err(ENOSPC);
             }
-            if !queue.pool_serves(vm) {
-                // Its backing holds another VM's scratch: vacate it, then re-arm fresh.
+            if !queue.pool_serves(vm) || !queue.backing_free_for(owner) {
+                // Its backing holds another VM's scratch, or another open owner's backing,
+                // which goes back to it: vacate it, then re-arm fresh.
                 queue.require_fresh_backing();
                 return Err(ENOSPC);
             }
@@ -863,7 +1085,11 @@ impl Registry {
                 }
                 continue;
             }
-            if !queue.pool_fits(required) || !queue.pool_serves(context.vm()) { continue; }
+            if !queue.pool_fits(required) || !queue.pool_serves(context.vm())
+                || !queue.backing_free_for(owner)
+            {
+                continue;
+            }
             queue.bind_owner(owner, context.clone())?;
             return Ok(Some(Rebind::Done));
         }
@@ -883,6 +1109,7 @@ impl Registry {
     pub(super) fn rearm_compute(
         &mut self,
         qid: u8,
+        owner: u64,
         pages: crate::g17::freelist::Pages,
         ring: compute::DescriptorRing,
     ) -> Result<(super::freelist::PoolDescriptor, Option<compute::Vacated>)> {
@@ -893,7 +1120,7 @@ impl Registry {
             .filter_map(|entry| entry.queue.as_deref_mut())
             .find(|queue| queue.qid() == qid)
             .ok_or(EAGAIN)?;
-        queue.rearm(pages, ring)
+        queue.rearm(owner, pages, ring)
     }
 
     /// Reserves the vacant queue `qid` for `owner`'s re-arm, as [`Self::bind_reusable`] does for a
@@ -1033,7 +1260,8 @@ impl Registry {
             .filter_map(|entry| entry.queue.as_deref_mut())
         {
             if !deferred.vacated_room() { break; }
-            if let Some(vacated) = queue.observe_vacancy(consumer, producer)? {
+            if let Some(mut vacated) = queue.observe_vacancy(consumer, producer)? {
+                keep_backing(&mut self.reserves, &mut vacated);
                 deferred.defer_vacated(vacated);
                 freed += 1;
             }
@@ -1131,22 +1359,6 @@ impl Registry {
             return Err(EIO);
         }
         Ok(entry)
-    }
-
-    /// The caller checked its preparation epoch and retained the same device
-    /// session before placing this graph where publication can find it.
-    pub(super) fn install_compute(
-        &mut self,
-        reservation: ComputeReservation,
-        queue: &mut Option<KBox<compute::Queue>>,
-    ) -> Result {
-        let built = queue.as_ref().ok_or(EINVAL)?;
-        if built.qid() != reservation.id.qid() || built.owner() != Some(reservation.owner) {
-            return Err(EIO);
-        }
-        let entry = self.reserved(reservation)?;
-        entry.queue.put(queue.take());
-        Ok(())
     }
 
     pub(super) fn cancel_compute(&mut self, reservation: ComputeReservation) -> Result {
@@ -1529,9 +1741,12 @@ impl Backend {
             }
         };
         let dev = shared.drm()?;
+        // QUEUE_CREATE builds the context here, in the client's ioctl: a failure comes back from
+        // it, so the context's objects are charged to the client.
         let alloc = super::object::Allocator {
             dev: &dev,
             uat: &uat,
+            client: vm.memory_client(),
         };
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
@@ -1606,146 +1821,51 @@ impl Backend {
         })
     }
 
-    /// The shared aperture has exactly one builder. Other queues sleep without
-    /// holding the device mutex; recovery joins its lease before closing roots.
+    /// Installs the shared aperture this owner's SUBMIT prepared, if no publication did yet, and
+    /// maps it into the owner's VM. Recovery joins the lease before closing roots.
     fn shared_compute(&self, admission: &Admission<'_>) -> Result {
         // The shared aperture is G17P compute state. M5 compute queues need only
         // their own pools, and the objects it would install are not M5's.
-        if self.context.is_m5() {
+        if !self.shared.variant.compute.needs_shared_aperture() {
             return Ok(());
         }
-        loop {
-            admission.check()?;
-            let lease = self.shared.preparations.enter_until(admission)?;
-            {
-                let mut state = self.shared.state.lock();
-                loop {
-                    admission.check()?;
-                    let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                    if self
-                        .shared
-                        .crashed
-                        .load(core::sync::atomic::Ordering::Acquire)
-                    {
-                        return Err(EIO);
-                    }
-                    if !lease.is_current() {
-                        return Err(EAGAIN);
-                    }
-                    if firmware.init.has_compute_shared() {
-                        return firmware.init.cache_compute_vm(self.context.vm());
-                    }
-                    if !firmware.queues.compute_building {
-                        firmware.queues.compute_building = true;
-                        break;
-                    }
-                    let _ = self.shared.changed.wait_timeout(
-                        &mut state, kernel::time::msecs_to_jiffies(admission.slice_ms()?)
-                    );
-                }
-            }
-            let mut built = Some(super::initdata::ComputeShared::new());
-            let result = {
-                let mut state = self.shared.state.lock();
-                let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                if let Err(error) = admission.check() {
-                    Err(error)
-                } else if !lease.is_current() {
-                    Err(EAGAIN)
-                } else {
-                    built
-                        .take()
-                        .ok_or(EIO)?
-                        .and_then(|built| firmware.init.install_compute_shared(built))
-                        .and_then(|()| firmware.init.cache_compute_vm(self.context.vm()))
-                }
-            };
-            drop(built);
-            {
-                let mut state = self.shared.state.lock();
-                (*state)
-                    .as_deref_mut()
-                    .ok_or(ENODEV)?
-                    .queues
-                    .compute_building = false;
-            }
-            self.shared.note_changed();
-            drop(lease);
-            if result != Err(EAGAIN) {
-                return result;
-            }
+        admission.check()?;
+        let lease = self.shared.preparations.enter_until(admission)?;
+        let mut state = self.shared.state.lock();
+        admission.check()?;
+        let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
+        if self.shared.crashed.load(Ordering::Acquire) {
+            return Err(EIO);
         }
-    }
-
-    /// Uses the queue builder's existing lease. Entering another closed epoch
-    /// here would make recovery wait for the very builder blocked on reopening.
-    fn compute_scheduler(
-        &self,
-        alloc: &super::object::Allocator<'_>,
-        lease: &super::preparation::Lease,
-        admission: &Admission<'_>,
-    ) -> Result {
-        {
-            let mut state = self.shared.state.lock();
-            loop {
-                admission.check()?;
-                let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                if !lease.is_current() {
-                    return Err(EAGAIN);
-                }
-                if firmware.init.has_compute_scheduler() {
-                    return Ok(());
-                }
-                if !firmware.queues.compute_scheduler_building {
-                    firmware.queues.compute_scheduler_building = true;
-                    break;
-                }
-                let _ = self.shared.changed.wait_timeout(
-                    &mut state, kernel::time::msecs_to_jiffies(admission.slice_ms()?)
-                );
-            }
+        if !lease.is_current() {
+            return Err(EAGAIN);
         }
-        let mut built = Some(super::initdata::ComputeScheduler::new(alloc));
-        let result = {
-            let mut state = self.shared.state.lock();
-            let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-            if let Err(error) = admission.check() {
-                Err(error)
-            } else if !lease.is_current() {
-                Err(EAGAIN)
-            } else {
-                built
-                    .take()
-                    .ok_or(EIO)?
-                    .and_then(|built| firmware.init.install_compute_scheduler(built))
-            }
-        };
-        drop(built);
-        {
-            let mut state = self.shared.state.lock();
-            (*state)
-                .as_deref_mut()
-                .ok_or(ENODEV)?
-                .queues
-                .compute_scheduler_building = false;
+        if !firmware.init.has_compute_shared() {
+            // This command's SUBMIT left it prepared; only an install takes it.
+            let shared = firmware.queues.prepared_shared.take().ok_or(EIO)?;
+            firmware.init.install_compute_shared(shared)?;
         }
-        self.shared.note_changed();
-        result
+        firmware.init.cache_compute_vm(self.context.vm())
     }
 
     /// The caller keeps its preparation lease through this two-phase rollback.
     /// An empty registry entry prevents reusing the QID/free-list identity while
     /// its old aliases still occupy canonical or client addresses. Recovery joins
     /// this lease before removing the session, even if its epoch was invalidated.
+    /// The queue's backing goes back to its owner ([`keep_backing`]).
     fn finish_uninstalled_compute(
         &self, retired: Option<(ComputeReservation, KBox<compute::Queue>)>,
     ) -> Result {
-        let Some((reservation, queue)) = retired else { return Ok(()); };
+        let Some((reservation, mut queue)) = retired else { return Ok(()); };
+        let mut backing = queue.take_backing();
         drop(queue);
+        backing.drop_aliases();
         let mut state = self.shared.state.lock();
         let firmware = state.as_deref_mut().ok_or(ENODEV)?;
         firmware.queues.cancel_compute(reservation)?;
+        firmware.queues.keep_returned(&mut backing);
         drop(state);
+        drop(backing);
         // The slot and its never-published QID are free again.
         self.shared.channels.notify();
         Ok(())
@@ -1758,6 +1878,53 @@ impl Backend {
             let finished = self.finish_uninstalled_compute(item.take());
             result.and(finished)
         })
+    }
+
+    /// Builds and installs a fresh compute queue for `reservation` as this owner's channel
+    /// `channel_index`, from the kit and backing its SUBMIT provisioned: under the device mutex,
+    /// allocating no device memory. Publish the pool row only after the channel and aliases
+    /// are ready. On failure, cancel the QID and restore all three spares to the owner.
+    fn install_fresh(
+        &self,
+        firmware: &mut super::Firmware,
+        reservation: ComputeReservation,
+        required: super::freelist::ComputeCapacity,
+        channel_index: u8,
+    ) -> (Result, Option<Uninstalled>, compute::Vacated) {
+        let none = || compute::Vacated::spares(None, None, None);
+        let mut backing = firmware.queues.take_fresh(self.owner, required);
+        let installed = (|| {
+            if backing.is_none() { return Err(ENOSPC); }
+            if self.shared.variant.compute.needs_shared_aperture() && !firmware.init.has_compute_scheduler() {
+                let scheduler = firmware.queues.prepared_scheduler.take().ok_or(EIO)?;
+                firmware.init.install_compute_scheduler(scheduler)?;
+            }
+            let entry = firmware.queues.reserved(reservation)?;
+            let queue = compute::Queue::new_channel(
+                &mut backing,
+                reservation.id,
+                self.owner,
+                self.context.clone(),
+                self.shared.variant.pointers,
+                self.shared.operand_state,
+                self.shared.m5_board,
+                self.shared.variant.compute,
+                self.context.is_m5(),
+                self.shared.variant.mcache,
+                channel_index,
+                |row| firmware.init.install_compute_pool(row),
+            )?;
+            entry.queue.put(Some(queue));
+            Ok(())
+        })();
+        if installed.is_err() {
+            let _ = firmware.queues.cancel_compute(reservation);
+            if let Some((kit, pages, ring)) = backing {
+                let unused = firmware.queues.put_back(self.owner, Some(pages), Some(ring), Some(kit));
+                return (installed, None, unused);
+            }
+        }
+        (installed, None, none())
     }
 
     fn grow_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
@@ -1783,12 +1950,10 @@ impl Backend {
             }
         }
         let lease = self.shared.preparations.enter_until(admission)?;
-        let dev = self.shared.drm()?;
-        let uat = self.shared.state.lock().as_ref().ok_or(ENODEV)?.uat.clone();
-        let alloc = super::object::Allocator { dev: &dev, uat: &uat };
-        let mut pages = Some(super::freelist::Pages::for_compute(&alloc, required,
-            self.context.vm().memory_client())?);
-        let mut alias = Some(pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?);
+        // This owner's own pages, which its SUBMIT provisioned or a queue gave back, taken once
+        // growth needs them.
+        let mut pages = None;
+        let mut alias = None;
         let mut deferred = DeferredBatch::publication()?;
         let mut growth = None;
         // Set when the owner holds no queue any more. Until growth begins, its queue is an idle
@@ -1798,7 +1963,8 @@ impl Backend {
         let mut unbound = false;
         let result = (|| loop {
             // Growth waits for this queue's retirement and for firmware to consume the pool
-            // release; both are progress the event worker reports.
+            // release; both are progress the event worker reports. So does the return of this
+            // owner's pages from a queue that gives them back.
             let observed = self.shared.progress.observe();
             let mut retired_siblings: PerChannel<Uninstalled> = Default::default();
             let result = (|| {
@@ -1811,11 +1977,31 @@ impl Backend {
                 // Release sibling channels before growing the primary channel so undersized
                 // sibling pools are detached and later re-acquired at the grown capacity.
                 firmware.queues.drain_compute_siblings(self.owner, &mut retired_siblings)?;
+                let fits = match firmware.queues.compute_primary(self.owner) {
+                    Some(queue) => queue.pool_fits(required),
+                    None => {
+                        unbound = true;
+                        return Err(EAGAIN);
+                    }
+                };
+                if fits {
+                    return Ok(None);
+                }
+                if pages.is_none() {
+                    pages = firmware.queues.take_pages(self.owner, required);
+                    if pages.is_none() {
+                        // An idle queue holds them: the next pool pass gives them back.
+                        firmware.queues.recall_backing(self.owner, required);
+                        return Err(EAGAIN);
+                    }
+                }
+                if alias.is_none() {
+                    alias = Some(pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?);
+                }
                 let Some(mut queue) = firmware.queues.compute_primary(self.owner) else {
                     unbound = true;
                     return Err(EAGAIN);
                 };
-                if queue.pool_fits(required) { return Ok(None); }
                 if growth.is_none() {
                     let notify = queue.begin_growth(&firmware.init, required)?;
                     // Capture physical identity before any following fallible
@@ -1826,7 +2012,11 @@ impl Backend {
                         firmware.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;
                     }
                 }
-                queue.finish_growth(&firmware.init, &mut pages, &mut alias).map(Some)
+                let mut old = queue.finish_growth(&firmware.init, &mut pages, &mut alias)?;
+                drop(queue);
+                // The smaller pages stay this owner's while it has compute commands.
+                firmware.queues.keep_returned(&mut old);
+                Ok(Some(old))
             })();
             self.finish_retired_compute(&mut retired_siblings)?;
             deferred.finish();
@@ -1841,9 +2031,9 @@ impl Backend {
                 Err(error) => return Err(error),
             }
         })();
+        let mut retired = None;
         if result.is_err() {
             if let Some(token) = growth {
-                let mut retired = None;
                 let mut state = self.shared.state.lock();
                 if let Some(firmware) = state.as_deref_mut() {
                     for index in 0..firmware.queues.compute.len() {
@@ -1858,42 +2048,39 @@ impl Backend {
                         }
                     }
                 }
-                drop(state);
-                // Tentative replacement mappings also belong to this builder.
-                // Discard them before a fresh QID can acquire a successor.
-                drop(alias.take());
-                drop(pages.take());
-                self.finish_uninstalled_compute(retired)?;
-                self.shared.queue_events();
             }
+        }
+        // Tentative replacement mappings also belong to this builder. Discard them before a
+        // fresh QID can acquire a successor; unused pages stay this owner's.
+        drop(alias.take());
+        if let Some(unused) = pages.take() {
+            let mut state = self.shared.state.lock();
+            let unused = state.as_deref_mut()
+                .map(|firmware| firmware.queues.put_back(self.owner, Some(unused), None, None));
+            drop(state);
+            drop(unused);
+        }
+        if growth.is_some() && result.is_err() {
+            self.finish_uninstalled_compute(retired)?;
+            self.shared.queue_events();
         }
         result
     }
 
-    /// Re-arms the vacant queue `qid` reserved for this owner with fresh zeroed backing, built
-    /// without the device mutex, and binds it as compute channel `channel_index` (0: the primary;
-    /// a sibling only while that index is still the owner's next free one). Some(true): bound;
-    /// Some(false): retry (the preparation epoch changed, the queue is no longer re-armable or
-    /// the sibling index was taken); None: no memory for the backing now.
+    /// Re-arms the vacant queue `qid` reserved for this owner with its own spare backing, and
+    /// binds it as compute channel `channel_index` (0: the primary; a sibling only while that
+    /// index is still the owner's next free one). Allocates nothing: the owner's SUBMIT
+    /// provisioned the backing, or a queue gave it back. Some(true): bound; Some(false): retry
+    /// (the preparation epoch changed, the queue is no longer re-armable or the sibling index
+    /// was taken); None: the owner's backing is not back yet, or a sibling has none.
     fn rearm_vacant(
         &self,
         qid: u8,
         channel_index: u8,
         required: super::freelist::ComputeCapacity,
-        alloc: &super::object::Allocator<'_>,
-        objects: &Arc<super::object::Pool>,
         lease: &super::preparation::Lease,
         admission: &Admission<'_>,
     ) -> Result<Option<bool>> {
-        let built = (|| -> Result<_> {
-            let pages = crate::g17::freelist::Pages::for_compute(alloc, required,
-                self.context.vm().memory_client())?;
-            Ok((pages, compute::DescriptorRing::new(alloc, objects)?))
-        })();
-        let (pages, ring) = match built {
-            Err(error) if error == ENOSPC => return Ok(None),
-            result => result?,
-        };
         let mut state = self.shared.state.lock();
         admission.check()?;
         let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -1901,8 +2088,6 @@ impl Backend {
             return Ok(Some(false));
         }
         if let Err(error) = self.admission_open() { drop(state); return Err(error); }
-        // Leave rejected backing local so it is dropped after the device guard, not in
-        // rearm().
         let ready = firmware.queues.compute.iter().flatten()
             .filter_map(|entry| entry.queue.as_deref())
             .any(|queue| queue.qid() == qid && queue.can_rearm() && queue.rearm_open(self.owner))
@@ -1910,10 +2095,21 @@ impl Backend {
                 || firmware.queues.next_sibling_index(self.owner, self.compute_channels)
                     == Some(channel_index));
         if !ready { drop(state); return Ok(Some(false)); }
-        let (descriptor, vacated) = match firmware.queues.rearm_compute(qid, pages, ring) {
+        let Some((pages, ring)) = firmware.queues.take_set(self.owner, required) else {
+            if channel_index != 0 {
+                firmware.queues.want_sibling(self.owner);
+            }
+            return Ok(None);
+        };
+        let (descriptor, mut vacated) = match firmware.queues.rearm_compute(qid, self.owner, pages, ring) {
             Err(error) if error == EAGAIN => return Ok(Some(false)),
             result => result?,
         };
+        // A ring the queue still held goes back to its owner; the rest is dropped after the
+        // device guard.
+        if let Some(vacated) = vacated.as_mut() {
+            firmware.queues.keep_returned(vacated);
+        }
         // The firmware consumed this slot's release before the backing
         // was dropped; the row is rewritten before the queue is kicked.
         firmware.init.install_compute_pool(descriptor)?;
@@ -1940,9 +2136,8 @@ impl Backend {
             // Sampled before any capacity check of this attempt.
             let observed = self.shared.channels.observe();
             let lease = self.shared.preparations.enter_until(admission)?;
-            let dev = self.shared.drm()?;
             let mut reclaimed = None;
-            let (uat, objects, reservation) = {
+            let built = {
                 let mut state = self.shared.state.lock();
                 admission.check()?;
                 let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -1966,8 +2161,15 @@ impl Backend {
                 match rebound {
                     Rebind::Done => return Ok(()),
                     Rebind::Grow => { drop(state); drop(lease); return self.grow_compute(required, admission); }
-                    Rebind::Rearm(qid) => (firmware.uat.clone(), firmware.pool.clone(), Err(qid)),
+                    Rebind::Rearm(qid) => Err(qid),
                     Rebind::Fresh => {
+                        // This owner's backing may still be on its way back from a queue.
+                        if !firmware.queues.can_build_fresh(self.owner, required) {
+                            drop(state);
+                            drop(lease);
+                            self.wait_channels(observed, admission, true)?;
+                            continue;
+                        }
                         let reservation = match firmware
                             .queues
                             .reserve_compute_reclaiming(self.owner, &mut reclaimed)
@@ -1999,22 +2201,17 @@ impl Backend {
                             }
                             Err(error) => return Err(error),
                         };
-                        (firmware.uat.clone(), firmware.pool.clone(), Ok(reservation))
+                        Ok(self.install_fresh(firmware, reservation, required, 0))
                     }
                 }
             };
             drop(reclaimed);
-            let alloc = super::object::Allocator {
-                dev: &dev,
-                uat: &uat,
-            };
-            let reservation = match reservation {
-                Ok(reservation) => reservation,
+            let (result, retired, unused) = match built {
+                Ok(built) => built,
                 Err(qid) => {
                     // bind_reusable reserved `qid` for this owner: any outcome but binding it
                     // ends the reservation, so another owner may re-arm it.
-                    let result =
-                        self.rearm_vacant(qid, 0, required, &alloc, &objects, &lease, admission);
+                    let result = self.rearm_vacant(qid, 0, required, &lease, admission);
                     if !matches!(result, Ok(Some(true))) {
                         if let Some(firmware) = self.shared.state.lock().as_deref_mut() {
                             firmware.queues.release_rearm(qid, self.owner);
@@ -2031,71 +2228,11 @@ impl Backend {
                     }
                 }
             };
-            let built = (|| {
-                let pool = compute::PoolBacking::new(&alloc, reservation.id, required,
-                    self.context.vm().memory_client())?;
-                {
-                    let mut state = self.shared.state.lock();
-                    admission.check()?;
-                    let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                    if !lease.is_current() {
-                        return Err(EAGAIN);
-                    }
-                    self.admission_open()?;
-                    firmware.queues.reserved(reservation)?;
-                    firmware.init.install_compute_pool(pool.pool_descriptor()?)?;
-                }
-                let backing = compute::Backing::new(&alloc, pool)?;
-                // The global scheduler is created after pool/kick backing and
-                // retained even if this queue's later descriptor graph fails.
-                // It is G17P compute state; M5 has none.
-                if !self.context.is_m5() {
-                    self.compute_scheduler(&alloc, &lease, admission)?;
-                }
-                let queue = compute::Queue::new(
-                    &alloc,
-                    &objects,
-                    backing,
-                    self.owner,
-                    self.context.clone(),
-                    self.shared.variant.pointers,
-                    self.shared.operand_state,
-                    self.shared.m5_board,
-                    self.shared.variant.compute,
-                    alloc.uat.is_m5(),
-                    self.shared.variant.mcache,
-                )?;
-                Ok(KBox::new(queue, GFP_KERNEL)?)
-            })();
-            let (mut built, build_error) = match built {
-                Ok(queue) => (Some(queue), None),
-                Err(error) => (None, Some(error)),
-            };
-            let result = {
-                let mut state = self.shared.state.lock();
-                let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                if let Err(error) = admission.check() {
-                    Err(error)
-                } else if !lease.is_current() {
-                    Err(EAGAIN)
-                } else if let Some(error) = build_error {
-                    Err(error)
-                } else {
-                    admission.check().and_then(|()| firmware.queues.install_compute(reservation, &mut built))
-                }
-            };
+            drop(unused);
             // The old aliases must disappear before a waiting constructor can
             // reuse the QID and its queue-local free-list identity. Keep the
             // preparation lease until both mappings and reservation are gone.
-            drop(built);
-            if result.is_err() {
-                let mut state = self.shared.state.lock();
-                (*state)
-                    .as_mut()
-                    .ok_or(ENODEV)?
-                    .queues
-                    .cancel_compute(reservation)?;
-            }
+            self.finish_uninstalled_compute(retired)?;
             drop(lease);
             if result == Err(ENOSPC) {
                 self.wait_channels(observed, admission, true)?;
@@ -2107,11 +2244,12 @@ impl Backend {
 
     /// Best-effort acquisition of an additional compute channel with its own dedicated compute
     /// pool for a multi-channel M5 owner, from the source [`Registry::sibling_source`] names: a
-    /// warm reusable queue is bound at once, a vacant one is re-armed with fresh backing and
-    /// bound as [`Self::rearm_vacant`] re-arms a primary's, a fresh QID gets a new queue, and an
-    /// idle queue still holding another VM's pool is given back for the next attempt. An owner
-    /// waiting for its first channel goes first. Never blocks or fails the submission if no
-    /// sibling is available.
+    /// warm reusable queue is bound at once, a vacant one is re-armed with the owner's spare
+    /// backing and bound as [`Self::rearm_vacant`] re-arms a primary's, a fresh QID gets a new
+    /// queue from the owner's spares, and an idle queue still holding another VM's (or another
+    /// owner's) pool is given back for the next attempt. An owner waiting for its first channel
+    /// goes first. Never blocks or fails the submission if no sibling is available; without
+    /// spare backing, the owner's next SUBMIT provisions some.
     fn try_add_compute_sibling(
         &self,
         required: super::freelist::ComputeCapacity,
@@ -2122,8 +2260,7 @@ impl Backend {
         }
         admission.check()?;
         let lease = self.shared.preparations.enter_until(admission)?;
-        let dev = self.shared.drm()?;
-        let (uat, objects, source, channel_index) = {
+        let (source, channel_index) = {
             let mut state = self.shared.state.lock();
             admission.check()?;
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -2168,35 +2305,32 @@ impl Backend {
                     firmware.queues.reserve_rearm(qid, self.owner)?;
                     Err(qid)
                 }
-                Some(SiblingSource::Fresh) => match firmware
-                    .queues
-                    .reserve_compute_channel(self.owner, self.compute_channels)
-                {
-                    Ok(reservation) => Ok(reservation),
-                    Err(_) => return Ok(false),
-                },
+                Some(SiblingSource::Fresh) => {
+                    if !firmware.queues.can_build_fresh(self.owner, required) {
+                        firmware.queues.want_sibling(self.owner);
+                        return Ok(false);
+                    }
+                    match firmware
+                        .queues
+                        .reserve_compute_channel(self.owner, self.compute_channels)
+                    {
+                        Ok(reservation) => {
+                            Ok(self.install_fresh(firmware, reservation, required, channel_index))
+                        }
+                        Err(_) => return Ok(false),
+                    }
+                }
             };
-            (
-                firmware.uat.clone(),
-                firmware.pool.clone(),
-                source,
-                channel_index,
-            )
+            (source, channel_index)
         };
-        let alloc = super::object::Allocator {
-            dev: &dev,
-            uat: &uat,
-        };
-        let reservation = match source {
-            Ok(reservation) => reservation,
+        let (result, retired, unused) = match source {
+            Ok(built) => built,
             Err(qid) => {
                 // The reservation ends with any outcome but binding the queue.
                 let result = self.rearm_vacant(
                     qid,
                     channel_index,
                     required,
-                    &alloc,
-                    &objects,
                     &lease,
                     admission,
                 );
@@ -2212,65 +2346,9 @@ impl Backend {
                 return Ok(bound);
             }
         };
-        let built = (|| {
-            let pool = compute::PoolBacking::new(
-                &alloc,
-                reservation.id,
-                required,
-                self.context.vm().memory_client(),
-            )?;
-            {
-                let mut state = self.shared.state.lock();
-                admission.check()?;
-                let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                if !lease.is_current() {
-                    return Err(EAGAIN);
-                }
-                self.admission_open()?;
-                firmware.queues.reserved(reservation)?;
-                firmware.init.install_compute_pool(pool.pool_descriptor()?)?;
-            }
-            let backing = compute::Backing::new(&alloc, pool)?;
-            let queue = compute::Queue::new_channel(
-                &alloc,
-                &objects,
-                backing,
-                self.owner,
-                self.context.clone(),
-                self.shared.variant.pointers,
-                self.shared.operand_state,
-                self.shared.m5_board,
-                self.shared.variant.compute,
-                true,
-                self.shared.variant.mcache,
-                channel_index,
-            )?;
-            Ok(KBox::new(queue, GFP_KERNEL)?)
-        })();
-        let (mut built, build_error) = match built {
-            Ok(queue) => (Some(queue), None),
-            Err(error) => (None, Some(error)),
-        };
-        let result = {
-            let mut state = self.shared.state.lock();
-            let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-            if let Err(error) = admission.check() {
-                Err(error)
-            } else if !lease.is_current() || self.admission_open().is_err() {
-                Err(EAGAIN)
-            } else if let Some(error) = build_error {
-                Err(error)
-            } else {
-                firmware.queues.install_compute(reservation, &mut built)
-            }
-        };
-        drop(built);
-        if result.is_err() {
-            let mut state = self.shared.state.lock();
-            if let Some(firmware) = (*state).as_deref_mut() {
-                let _ = firmware.queues.cancel_compute(reservation);
-            }
-        }
+        drop(unused);
+        // Best effort, as the sibling itself.
+        let _ = self.finish_uninstalled_compute(retired);
         drop(lease);
         Ok(result.is_ok())
     }
@@ -2280,6 +2358,7 @@ impl Backend {
 /// The physical namespace bounds the batch independently of open logical queues.
 /// Collection failure leaves the engine's Active owner intact for a stopped retry.
 pub(super) struct DeferredBatch {
+    object_pool: Option<Arc<super::object::Pool>>,
     has_source_completions: bool,
     values: KVVec<super::completion::Deferred>,
     /// Exited owners detached from idle retained compute queues and the backing
@@ -2320,6 +2399,7 @@ impl DeferredBatch {
     /// No room at all: allocates nothing.
     fn empty() -> Self {
         Self {
+            object_pool: None,
             has_source_completions: false,
             values: KVVec::new(),
             bindings: KVVec::new(),
@@ -2330,7 +2410,8 @@ impl DeferredBatch {
     }
     /// Holds nothing: finished, or never used.
     pub(super) fn is_idle(&self) -> bool {
-        !self.has_source_completions
+        self.object_pool.is_none()
+            && !self.has_source_completions
             && self.values.is_empty()
             && self.bindings.is_empty()
             && self.vacated.is_empty()
@@ -2344,6 +2425,7 @@ impl DeferredBatch {
             0
         };
         Ok(Self {
+            object_pool: None,
             has_source_completions: false,
             values: KVVec::with_capacity(capacity, GFP_KERNEL)?,
             bindings: KVVec::with_capacity(detached, GFP_KERNEL)?,
@@ -2472,6 +2554,9 @@ impl DeferredBatch {
         }
         for release in self.tvb.drain_all() {
             drop(release);
+        }
+        if let Some(pool) = self.object_pool.take() {
+            pool.reap_deferred(super::channel::control_witnessed());
         }
     }
 }
@@ -3221,6 +3306,121 @@ impl Backend {
         }
         super::fw::compute_pool::required_blocks(self.shared.compute_blocks, self.shared.active_cores, scratch.pages())
             .map(ComputeCapacity::Blocks)
+    }
+
+    /// In the SUBMIT ioctl of a compute command: allocates what its publication will install
+    /// and must not allocate, so that a refusal is this ioctl's error (ENOMEM, or ENOSPC for
+    /// address space). The caller holds the command's [`super::context::ComputeClaim`].
+    pub(super) fn provision_compute(&self, required: super::freelist::ComputeCapacity) -> Result {
+        self.provision_shared()?;
+        self.provision_backing(required)
+    }
+
+    /// G17P's device-wide compute aperture and scheduler, until installed.
+    fn provision_shared(&self) -> Result {
+        if !self.shared.variant.compute.needs_shared_aperture() {
+            return Ok(());
+        }
+        let needed = |firmware: &super::Firmware| (
+            !firmware.init.has_compute_shared() && firmware.queues.prepared_shared.is_none(),
+            !firmware.init.has_compute_scheduler() && firmware.queues.prepared_scheduler.is_none(),
+        );
+        {
+            let state = self.shared.state.lock();
+            if needed(state.as_deref().ok_or(ENODEV)?) == (false, false) {
+                return Ok(());
+            }
+        }
+        // No device mutex is held across allocation. Recovery joins this
+        // lease before replacing the firmware or tearing down its roots.
+        let _builder = self.shared.compute_provision.lock();
+        let lease = self.shared.preparations.enter(true)?;
+        let (uat, (shared, scheduler)) = {
+            let state = self.shared.state.lock();
+            let firmware = state.as_deref().ok_or(ENODEV)?;
+            (firmware.uat.clone(), needed(firmware))
+        };
+        if !shared && !scheduler {
+            return Ok(());
+        }
+        let dev = self.shared.drm()?;
+        // Device memory: installed, they serve every client until processor stop.
+        let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
+        let (mut shared, mut scheduler) = crate::memacct::device_memory(|| -> Result<_> {
+            Ok((shared.then(super::initdata::ComputeShared::new).transpose()?,
+                scheduler.then(|| super::initdata::ComputeScheduler::new(&alloc)).transpose()?))
+        })?;
+        let mut state = self.shared.state.lock();
+        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+        if !lease.is_current() { return Err(EAGAIN); }
+        let (want_shared, want_scheduler) = needed(firmware);
+        if want_shared {
+            firmware.queues.prepared_shared = shared.take();
+        }
+        if want_scheduler {
+            firmware.queues.prepared_scheduler = scheduler.take();
+        }
+        drop(state);
+        // Drop any unused allocation off the device mutex.
+        drop((shared, scheduler));
+        Ok(())
+    }
+
+    /// This owner's compute backing for a publication at `required`, unless its spares or its
+    /// queues hold some ([`Registry::compute_lacks`]): pool pages and a descriptor ring charged
+    /// to its client, and for an owner without a queue of its own a kit of device memory. A
+    /// sibling channel that found none gets a set too, if it can be allocated.
+    fn provision_backing(&self, required: super::freelist::ComputeCapacity) -> Result {
+        let (uat, objects, lacks, reserved) = {
+            let state = self.shared.state.lock();
+            let firmware = state.as_deref().ok_or(ENODEV)?;
+            let reserved = firmware.queues.reserves.iter().any(|reserve| reserve.owner == self.owner);
+            (firmware.uat.clone(), firmware.pool.clone(),
+                firmware.queues.compute_lacks(self.owner, required), reserved)
+        };
+        if !lacks.any() && reserved {
+            return Ok(());
+        }
+        let dev = self.shared.drm()?;
+        let client = self.context.vm().memory_client();
+        let charged = super::object::Allocator { dev: &dev, uat: &uat, client };
+        let device = super::object::Allocator { dev: &dev, uat: &uat, client: None };
+        let reserve = (!reserved)
+            .then(|| KBox::new(OwnerReserve::new(self.owner, self.context.clone()), GFP_KERNEL))
+            .transpose()?;
+        let mut pages = lacks.pages
+            .then(|| super::freelist::Pages::for_compute(&charged, required, client)).transpose()?;
+        let mut ring = lacks.ring
+            .then(|| compute::DescriptorRing::new(&charged, &objects)).transpose()?;
+        // A kit outlives the owner in the queue it builds: device memory.
+        let new_kit = || crate::memacct::device_memory(|| compute::Kit::new(
+            &device, &objects, self.shared.operand_state, self.context.is_m5()));
+        let mut kit = lacks.kit.then(&new_kit).transpose()?;
+        if lacks.sibling && !lacks.pages && !lacks.ring {
+            // Best effort, as the sibling: a refusal fails nothing.
+            pages = super::freelist::Pages::for_compute(&charged, required, client).ok();
+            ring = compute::DescriptorRing::new(&charged, &objects).ok();
+            kit = kit.or_else(|| new_kit().ok());
+        }
+        let mut state = self.shared.state.lock();
+        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+        // A queue that closed meanwhile keeps nothing.
+        let closed = self.closed.load(Ordering::Acquire);
+        let (unused, reserve) = if closed {
+            (compute::Vacated::spares(pages, ring, kit), reserve)
+        } else {
+            firmware.queues.stock(self.owner, reserve, pages, ring, kit)
+        };
+        let stocked = closed || firmware.queues.reserves.iter().any(|reserve| reserve.owner == self.owner);
+        drop(state);
+        drop((unused, reserve));
+        // Every logical queue has room for a reserve; without one, the command must not be queued.
+        if !stocked {
+            return Err(ENOSPC);
+        }
+        // A publication of this owner may be waiting for its backing.
+        self.shared.channels.notify();
+        Ok(())
     }
 
     fn ensure_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
@@ -4514,7 +4714,8 @@ impl super::Firmware {
             queue.recycle_killed()?;
             queue.recycle_quarantined_idle()?;
             if deferred.vacated_room() {
-                if let Some(vacated) = queue.take_recycled_ring() {
+                if let Some(mut vacated) = queue.take_recycled_ring() {
+                    keep_backing(&mut self.queues.reserves, &mut vacated);
                     deferred.defer_vacated(vacated);
                     freed = true;
                 }
@@ -4525,7 +4726,9 @@ impl super::Firmware {
             freed |= busy && queue.channel_free();
             releasing |= queue.pool_release_pending();
         }
+        deferred.object_pool = Some(self.pool.clone());
         freed |= self.queues.observe_pool_releases(&self.init, deferred)? != 0;
+        self.queues.trim_reserves(deferred);
         let shared = &self.primary.state.shared;
         // Edge notifications cover the transitions this driver makes; every
         // event pass also rechecks the level, so capacity that appeared through
