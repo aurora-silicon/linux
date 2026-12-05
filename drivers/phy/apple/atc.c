@@ -2676,6 +2676,8 @@ static int atcphy_disable_dp_aux(struct apple_atcphy *atcphy)
 	if (atcphy->hw->has_t8140_dp) {
 		int ret = j700_dp_stop(atcphy);
 
+		if (!ret)
+			ret = j700_dp_idle_pending(atcphy);
 		return ret ? ret : j700_aux_disable(atcphy);
 	}
 
@@ -5326,6 +5328,8 @@ static int atcphy_usb3_power_off(struct phy *phy)
 	guard(mutex)(&atcphy->lock);
 	keep_mode = (atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty) ||
 		    (atcphy_modes[atcphy->mode].enable_dp_aux &&
+		     (!atcphy->mode_dirty ||
+		      atcphy_modes[atcphy->typec_mode].enable_dp_aux) &&
 		     atcphy->hw->gen != ATCPHY_GENERATION_T8132);
 	if (!keep_mode && !atcphy->t8132_failed &&
 	    atcphy->hw->restore_after_pd_off && READ_ONCE(atcphy->pd_was_off)) {
@@ -5394,6 +5398,8 @@ static int atcphy_usb3_power_off(struct phy *phy)
 	 * when the alt mode actually ends, so leave a DP mode alone here.
 	 */
 	if (atcphy_modes[atcphy->mode].enable_dp_aux &&
+	    (!atcphy->mode_dirty ||
+	     atcphy_modes[atcphy->typec_mode].enable_dp_aux) &&
 	    atcphy->hw->gen != ATCPHY_GENERATION_T8132)
 		return 0;
 
