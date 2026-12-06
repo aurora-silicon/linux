@@ -114,7 +114,9 @@ impl KernelObject {
     /// Write-combined [`Self::backing`] that a client's commands size, charged to that client
     /// (`client`) as a user buffer of the same size would be: admitted against its and the
     /// device's memory limits before it is allocated, failing with ENOMEM over either, and then
-    /// counted as its held memory instead of kernel memory, until the object is dropped.
+    /// counted as its held memory instead of kernel memory, and its pages charged to the client's
+    /// memory cgroup, until the object is dropped. Callers run in workers too (tiler heap growth at
+    /// publication), so the pages go to the client's cgroup whatever task populates them.
     /// Without a client (a kernel VM's object) it is kernel memory, as [`Self::backing`].
     pub(crate) fn client_backing(
         dev: &AsahiDrmDevice,
@@ -126,8 +128,39 @@ impl KernelObject {
         };
         let bytes = gem::checked_object_size(size)? as u64;
         let commit = crate::memacct::LEDGER.admit(client, bytes)?;
-        let mut object =
-            Self::with_object(gem::new_kernel_object_wc_user_charged(dev, size)?, size)?;
+        Self::charged(dev, size, CpuMap::WriteCombined, client, commit)
+    }
+
+    /// [`Self::backing`] that `client`'s queues need, charged to it whatever the limits: counted
+    /// as its held memory instead of kernel memory, and its pages charged to the client's memory
+    /// cgroup, until the object is dropped, also after the client is gone. Without a client it is
+    /// kernel memory, as [`Self::backing`].
+    pub(crate) fn queue_backing(
+        dev: &AsahiDrmDevice,
+        size: usize,
+        cpu: CpuMap,
+        client: Option<&kernel::sync::Arc<crate::memacct::Client>>,
+    ) -> Result<Self> {
+        let Some(client) = client else {
+            return Self::backing(dev, size, cpu);
+        };
+        let bytes = gem::checked_object_size(size)? as u64;
+        Self::charged(dev, size, cpu, client, crate::memacct::LEDGER.commit_kernel(client, bytes))
+    }
+
+    fn charged(
+        dev: &AsahiDrmDevice,
+        size: usize,
+        cpu: CpuMap,
+        client: &kernel::sync::Arc<crate::memacct::Client>,
+        commit: crate::memacct::Commit,
+    ) -> Result<Self> {
+        let obj = match cpu {
+            CpuMap::WriteBack => gem::new_kernel_object_user_charged(dev, size)?,
+            CpuMap::WriteCombined => gem::new_kernel_object_wc_user_charged(dev, size)?,
+        };
+        // `with_object()` populates the pages.
+        let mut object = client.charging(|| Self::with_object(obj, size))?;
         let charge = crate::memacct::Charge::user(commit, None);
         charge.set_held(true);
         object.charge = Some(charge);
@@ -402,12 +435,32 @@ impl KernelObject {
 
 /// Allocation domains shared by the G17 resource builders. Dynamic objects
 /// retain a guard page; aliases keep the existing backing and its exact VA.
+/// `client`, if there is one, is the client whose queues the objects are for; they are charged
+/// to it ([`KernelObject::queue_backing`]).
 pub(crate) struct Allocator<'a> {
     pub(crate) dev: &'a AsahiDrmDevice,
     pub(crate) uat: &'a mmu::Uat,
+    pub(crate) client: Option<&'a kernel::sync::Arc<crate::memacct::Client>>,
 }
 
 impl Allocator<'_> {
+    /// Allocates fresh backing, charged to the allocator's client.
+    pub(crate) fn backing(&self, size: usize, cpu: CpuMap) -> Result<KernelObject> {
+        KernelObject::queue_backing(self.dev, size, cpu, self.client)
+    }
+
+    /// [`KernelObject::new`] with backing charged to the allocator's client.
+    pub(crate) fn object(
+        &self,
+        vm: &mmu::Vm,
+        placement: Placement,
+        size: usize,
+        prot: mmu::Prot,
+        cpu: CpuMap,
+    ) -> Result<KernelObject> {
+        self.backing(size, cpu)?.placed(vm, placement, prot)
+    }
+
     /// Allocates in the dynamic part of the firmware's upper address space.
     pub(crate) fn kernel(
         &self,
@@ -417,14 +470,7 @@ impl Allocator<'_> {
         cpu: CpuMap,
     ) -> Result<KernelObject> {
         let range = self.uat.kernel_dynamic_range();
-        KernelObject::new(
-            self.dev,
-            self.uat.kernel_vm(),
-            Placement::In(range, align),
-            size,
-            prot,
-            cpu,
-        )
+        self.object(self.uat.kernel_vm(), Placement::In(range, align), size, prot, cpu)
     }
 
     /// Allocates a canonical low mapping, which can be aliased at the same
@@ -436,8 +482,7 @@ impl Allocator<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
-        KernelObject::new(
-            self.dev,
+        self.object(
             self.uat.kernel_lower_vm(),
             Placement::In(self.uat.kernel_lower_dynamic_range(), align),
             size,
@@ -476,7 +521,7 @@ impl Allocator<'_> {
         if size == 0 || size % mmu::UAT_PGSZ != 0 {
             return Err(EINVAL);
         }
-        let mut object = KernelObject::backing(self.dev, size, cpu)?;
+        let mut object = self.backing(size, cpu)?;
         let mut range = self.uat.kernel_lower_dynamic_range();
         let mut searching = false;
         loop {
@@ -851,6 +896,8 @@ impl Pool {
             for (index, entry) in inner.returned[begin..begin + POOL_SLOTS].iter().enumerate() {
                 let Some(entry) = entry.as_ref().filter(|entry| {
                     !entry.poisoned
+                        && alloc.client.is_none()
+                        && entry.object.charge.is_none()
                         && entry.object.size() == size
                         && entry.prefix == prefix
                         && entry.cpu == cpu
@@ -921,7 +968,10 @@ impl Pool {
             result.defer = Some(self.clone());
             return Ok(result);
         }
-        if prefix == 0 {
+        // Converted mappings can retain firmware cache state until processor stop.
+        // Keep client pages uncached so a release witness suffices to unmap them
+        // and drop both their ledger charge and their physical memcg charge.
+        if prefix == 0 || alloc.client.is_some() {
             return Ok(result);
         }
         let (proof, mutated) = match result.mapping.as_ref() {
@@ -1000,6 +1050,8 @@ impl Pool {
                     fence,
                     flush,
                 });
+                drop(inner);
+                self.reap_deferred(super::channel::control_witnessed());
                 return;
             }
         }
@@ -1070,7 +1122,21 @@ impl Pool {
     }
 
     /// Unmaps the deferred objects whose fence the firmware has met.
-    fn reap_deferred(&self, witnessed: u64) {
+    pub(super) fn reap_deferred(&self, witnessed: u64) {
+        let released = super::channel::release_witnessed();
+        loop {
+            let mut inner = self.inner.lock();
+            let Some(index) = inner.returned.iter().position(|slot| {
+                slot.as_ref().is_some_and(|entry| {
+                    entry.object.charge.is_some() && entry.ready(witnessed, released)
+                })
+            }) else { break };
+            let entry = inner.returned[index].take().unwrap();
+            inner.reserved[index / POOL_SLOTS] -= 1;
+            inner.bytes -= entry.object.size();
+            drop(inner);
+            drop(entry);
+        }
         loop {
             let entry = {
                 let mut inner = self.inner.lock();

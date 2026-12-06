@@ -752,6 +752,9 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
+    'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
+                       'root-populate'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(

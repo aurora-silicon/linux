@@ -120,8 +120,7 @@ impl Generation {
         let (placement, layout) = if alloc.uat.is_m5() {
             (PairObject::SlotState.placement()?, Layout::m5(board.ok_or(EINVAL)?))
         } else { (Placement::In(vm.client_private_range(), cfg::TVB_PAGE), Layout::NEO) };
-        KernelObject::new(alloc.dev, vm, placement, layout.bytes,
-            mmu::PROT_GPU_FW_SHARED_RW, CpuMap::WriteCombined)
+        alloc.object(vm, placement, layout.bytes, mmu::PROT_GPU_FW_SHARED_RW, CpuMap::WriteCombined)
     }
 
     #[inline(never)]
