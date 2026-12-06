@@ -9,6 +9,7 @@
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/crc32.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
@@ -17,6 +18,7 @@
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/ratelimit.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/soc/apple/dp-tunnel.h>
@@ -29,6 +31,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include "dcp-sdr-edid.h"
+#include "dcp-m4-ioreport.h"
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -2140,6 +2143,76 @@ err_unlock_flag:
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	dcp->v27_idle_in_flight = false;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+}
+
+static int iomfb_v27_ioreport_show(struct seq_file *m, void *unused)
+{
+	struct apple_dcp *dcp = m->private;
+	struct dcp_m4_ioreport_sample sample;
+	void *buf;
+	size_t size, len = 0;
+	unsigned int i;
+	int ret;
+
+	if (!dcp)
+		return -ENODEV;
+
+	mutex_lock(&dcp->s2r_prewarm_lock);
+	if (!dcp->rtk) {
+		mutex_unlock(&dcp->s2r_prewarm_lock);
+		return -ENODEV;
+	}
+
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->pipe_off) ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->quiescing) ||
+	    dcp->dpms_powered_off || READ_ONCE(dcp->v27_dpms_soft_off)) {
+		mutex_unlock(&dcp->s2r_prewarm_lock);
+		return -EAGAIN;
+	}
+
+	size = apple_rtkit_ioreport_size(dcp->rtk);
+	if (size < DCP_M4_IOREPORT_HDR_SIZE || size > SZ_1M) {
+		mutex_unlock(&dcp->s2r_prewarm_lock);
+		return -ENODEV;
+	}
+
+	buf = kvmalloc(size, GFP_KERNEL);
+	if (!buf) {
+		mutex_unlock(&dcp->s2r_prewarm_lock);
+		return -ENOMEM;
+	}
+
+	ret = apple_rtkit_ioreport_snapshot(dcp->rtk, buf, size, &len);
+	mutex_unlock(&dcp->s2r_prewarm_lock);
+	if (!ret)
+		ret = dcp_m4_ioreport_parse(buf, len, &sample);
+	kvfree(buf);
+	if (ret)
+		return ret;
+
+	seq_printf(m, "timestamp=%llu\n", sample.timestamp);
+	seq_printf(m, "channels=%u\n", sample.channels);
+	seq_printf(m, "frame_count=%llu\n", sample.frame_count);
+	seq_printf(m, "bl_frame_count=%llu\n", sample.bl_frame_count);
+	seq_printf(m, "duration_exp=%llu\n", sample.duration_exp);
+	seq_puts(m, "scanout_subframes=");
+	for (i = 0; i < sample.scanout_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.scanout_subframes[i]);
+	seq_putc(m, '\n');
+	seq_puts(m, "swap_subframes=");
+	for (i = 0; i < sample.swap_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.swap_subframes[i]);
+	seq_putc(m, '\n');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(iomfb_v27_ioreport);
+
+void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root)
+{
+	if (!dcp || !root)
+		return;
+	debugfs_create_file("dcp_ioreport", 0400, root, dcp,
+			    &iomfb_v27_ioreport_fops);
 }
 
 struct iomfb_crc_transaction {
