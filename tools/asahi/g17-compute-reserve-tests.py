@@ -29,7 +29,8 @@ owner's spares, and what a queue gives back returns to its owner:
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
 claim-after-provision / free-returned / bind-other-owner / kit-needs-qid /
-keep-idle / return-before-unmap / submit-no-reclaim inject a fault and must be caught.
+keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
+must be caught.
 """
 import os
 import subprocess
@@ -103,6 +104,9 @@ def sources(mutation):
     elif mutation == 'submit-no-reclaim':
         files['runtime.rs'] = files['runtime.rs'].replace(
             'self.wait_channels(observed, &admission, true, min_span)', 'Err::<(), _>(EBUSY)', 1)
+    elif mutation == 'reclaim-unbounded':
+        files['runtime.rs'] = files['runtime.rs'].replace(
+            'Err(error) if error == EBUSY => return Err(ENOSPC),', 'Err(error) if error == EBUSY => {}', 1)
     elif mutation == 'keep-idle':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '    if !reserve.context.compute_claimed() {\n        return;\n    }\n', '', 1)
@@ -373,8 +377,80 @@ fn main() {
     return []
 
 
+def provision_loop(files):
+    """Runs the production SUBMIT provisioning loop against scripted allocation results."""
+    loop = item(files['runtime.rs'], '    fn provision_backing(')
+    loop = loop.replace('kernel::current!().signal_pending()', 'SIGNAL.load(Ordering::SeqCst)')
+    source = r'''
+#![allow(dead_code)]
+use std::{cell::{Cell, RefCell}, collections::VecDeque, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
+type Result<T = ()> = std::result::Result<T, i32>;
+const ENOMEM: i32 = -12; const EAGAIN: i32 = -11; const EBUSY: i32 = -16; const ENOSPC: i32 = -28;
+const ERESTARTSYS: i32 = -512;
+const PROVISION_RECLAIM_NS: u64 = 1_000_000_000;
+static NOW: AtomicU64 = AtomicU64::new(0);
+static SIGNAL: AtomicBool = AtomicBool::new(false);
+fn now_ns() -> u64 { NOW.load(Ordering::SeqCst) }
+mod super_ { pub mod freelist { #[derive(Clone, Copy)] pub enum ComputeCapacity { Blocks(usize) } } }
+use super_ as sup;
+struct Admission<'a> { deadline: u64, check: &'a dyn Fn() -> Result }
+impl<'a> Admission<'a> {
+    fn new(deadline: u64, check: &'a dyn Fn() -> Result) -> Self { Self { deadline, check } }
+    fn check(&self) -> Result { (self.check)()?; if now_ns() >= self.deadline { Err(EBUSY) } else { Ok(()) } }
+}
+struct Channels;
+impl Channels { fn observe(&self) -> u64 { 0 } }
+struct Shared { channels: Channels }
+struct Backend { shared: Shared, tries: RefCell<VecDeque<Result>>, waits: Cell<usize> }
+impl Backend {
+    fn compute_lower_span(&self, _: sup::freelist::ComputeCapacity) -> u64 { 0 }
+    fn try_provision_backing(&self, _: sup::freelist::ComputeCapacity) -> Result {
+        self.tries.borrow_mut().pop_front().unwrap_or(Err(ENOSPC))
+    }
+    /// The production wait checks its admission (deadline, signal) before reclaiming.
+    fn wait_channels(&self, _: u64, admission: &Admission<'_>, reclaim_backing: bool, _: u64) -> Result {
+        assert!(reclaim_backing, "a SUBMIT short of lower range must reclaim idle pools");
+        self.waits.set(self.waits.get() + 1);
+        assert!(self.waits.get() < 100, "the reclaim must end at its deadline");
+        NOW.fetch_add(300_000_000, Ordering::SeqCst);
+        admission.check()
+    }
+''' + loop.replace('super::freelist::', 'sup::freelist::') + r'''
+}
+fn run(tries: &[Result]) -> (Result, usize) {
+    let backend = Backend { shared: Shared { channels: Channels }, tries: RefCell::new(tries.iter().copied().collect()),
+        waits: Cell::new(0) };
+    let result = backend.provision_backing(sup::freelist::ComputeCapacity::Blocks(21));
+    (result, backend.waits.get())
+}
+fn main() {
+    assert_eq!(run(&[Err(ENOSPC), Ok(())]), (Ok(()), 1), "a SUBMIT short of lower range must retry after reclaim");
+    let (result, waits) = run(&[]);
+    assert_eq!(result, Err(ENOSPC), "a range that stays short must refuse with ENOSPC");
+    assert!(waits <= 4, "the reclaim must end at its deadline");
+    assert_eq!(run(&[Err(EAGAIN), Ok(())]), (Ok(()), 0), "a stale lease must provision again at once");
+    assert_eq!(run(&[Err(ENOMEM)]), (Err(ENOMEM), 0), "other failures are the SUBMIT's own");
+    SIGNAL.store(true, Ordering::SeqCst);
+    assert_eq!(run(&[]).0, Err(ERESTARTSYS), "a signal ends the reclaim wait");
+    println!("PASS SUBMIT provisioning: reclaims and retries when short of lower range, refuses with ENOSPC at its deadline, provisions again after a recovery, and stops on a signal");
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='g17-provision-loop-') as tmp:
+        path = Path(tmp) / 'loop.rs'
+        path.write_text(source)
+        build = subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', '-Awarnings', str(path),
+                                '-o', str(path.with_suffix(''))], capture_output=True, text=True)
+        if build.returncode != 0:
+            return [f'FAIL line 0: compiled provisioning loop does not build:\n{build.stderr}']
+        run = subprocess.run([str(path.with_suffix(''))], capture_output=True, text=True, timeout=30)
+        if run.returncode != 0:
+            return [f'FAIL line 0: compiled provisioning loop: {run.stderr.strip()}']
+        print(run.stdout.strip())
+    return []
+
+
 def check(files):
-    failures = structure(files) + compiled(files)
+    failures = structure(files) + compiled(files) + provision_loop(files)
     for name, signature, why in BINDS:
         text = files[name]
         if signature not in text:
@@ -395,7 +471,7 @@ def main():
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
                                                'claim-after-provision', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
-                                               'submit-no-reclaim'])
+                                               'submit-no-reclaim', 'reclaim-unbounded'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:
