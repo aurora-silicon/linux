@@ -101,6 +101,7 @@ struct Cfg {
     num_cores_per_cluster: u32,
     gpu_hal_generation: u32,
     max_tile_buffer: u32,
+    pub supports_few_primitives: bool,
 }
 
 struct Abi(bool);
@@ -137,6 +138,7 @@ fn mock_gpu(gen: u32) -> Gpu {
             num_cores_per_cluster: 10,
             gpu_hal_generation: 2,
             max_tile_buffer: hw::sizes::TILE_BUFFER_48K,
+            supports_few_primitives: gen >= 16,
         },
         abi: Abi(false),
         id: Id { core_masks: [0x3ff, 0] },
