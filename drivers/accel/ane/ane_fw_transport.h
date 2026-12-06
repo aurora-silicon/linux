@@ -103,6 +103,15 @@ struct ane_fw_transport_ops {
 	/* Optional: a shared allocation was freed ("FREE") or served again ("reuse"). */
 	void (*shared_note)(void *ctx, const char *event, u64 dva, u64 size, u32 tag);
 	/*
+	 * Optional: a peer coprocessor's surface, which the firmware names by
+	 * the ID the peer's firmware got for it (SHAREDMALLOC with zero DVA
+	 * and size). peer_map maps it and returns its DVA and size;
+	 * peer_unmap gives back a DVA peer_map returned, and -ENOENT means it
+	 * is not a peer surface (an ordinary FREE then).
+	 */
+	int (*peer_map)(void *ctx, u32 id, u64 *dva, u64 *size);
+	int (*peer_unmap)(void *ctx, u64 dva);
+	/*
 	 * Optional: true once the firmware's CPU no longer runs, so no reply can
 	 * come. A wait then ends at once with -ESHUTDOWN instead of at its
 	 * deadline.
@@ -832,6 +841,20 @@ static inline int ane_fw_transport_shared_reserve(struct ane_fw_transport *t, si
 
 static inline int ane_fw_transport_irq(struct ane_fw_transport *t, u32 *pending);
 
+/* Answer a peer surface map (DVA|1, size, ID) or unmap (1, 0, 0) in place. */
+static inline int ane_fw_transport_peer_reply(struct ane_fw_transport *t, void *slot,
+					      u64 word0, u64 word1, u64 word2)
+{
+	t->ops->store64(t->ctx, (u8 *)slot + 8, word1);
+	t->ops->store64(t->ctx, (u8 *)slot + 16, word2);
+	t->ops->write_barrier(t->ctx);
+	t->ops->store64(t->ctx, slot, word0);
+	t->ops->write_barrier(t->ctx);
+	ane_fw_transport_doorbell(t, ANE_FW_SHAREDMALLOC);
+	ane_fw_transport_advance(t, ANE_FW_SHAREDMALLOC);
+	return 0;
+}
+
 static inline int ane_fw_transport_shared(struct ane_fw_transport *t)
 {
 	u64 word0, word1, word2;
@@ -870,10 +893,27 @@ static inline int ane_fw_transport_shared(struct ane_fw_transport *t)
 	if (!word0 && !word1 && !word2)
 		return -EAGAIN;
 	if (word0) {
+		if (t->ops->peer_unmap && !word1 && !word2) {
+			ret = t->ops->peer_unmap(t->ctx, word0);
+			if (!ret)
+				return ane_fw_transport_peer_reply(t, p, 1, 0, 0);
+			if (ret != -ENOENT)
+				goto refused;
+		}
 		ret = ane_fw_transport_free(t, p, word0, word1, word2);
 		if (ret)
 			goto refused;
 		return 0;
+	}
+	if (!word1 && t->ops->peer_map) {
+		u64 dva, bytes;
+
+		ret = word2 > U32_MAX ? -E2BIG : t->ops->peer_map(t->ctx, word2, &dva, &bytes);
+		if (!ret && (!dva || (dva & 1) || !bytes))
+			ret = -EPROTO;
+		if (ret)
+			goto refused;
+		return ane_fw_transport_peer_reply(t, p, dva | 1, bytes, word2);
 	}
 	ret = ane_fw_shared_size(word0, word1, word2, &size);
 	if (ret)
