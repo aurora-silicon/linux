@@ -874,6 +874,12 @@ impl Context {
     pub(crate) fn take_render_pool(&self) -> Option<Arc<RenderPool>> {
         self.render.lock().take()
     }
+    /// Gives back a closed context's render pool window: compute bindings may retain the context
+    /// itself until they are replaced. The span is free once its pool and backings are gone too.
+    pub(crate) fn release_render_window(&self) {
+        let window = self.render_window.lock().take();
+        drop(window);
+    }
     /// Gives back the identity a closed context took at creation and never used: compute
     /// bindings may retain the context itself until they are replaced.
     pub(crate) fn release_render_id(&self) {
