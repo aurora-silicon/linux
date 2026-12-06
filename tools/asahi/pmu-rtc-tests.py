@@ -67,7 +67,9 @@ typedef uint64_t __le64;
 #define kfree free
 #define guard(x) (void)
 #define dev_err(...) ((void)0)
+#define PM_SUSPEND_ON 0
 #define PM_SUSPEND_TO_IDLE 1
+#define PM_SUSPEND_MEM 3
 #define RTC_IRQF 0x80
 #define RTC_AF 0x20
 #define IRQ_HANDLED 1
@@ -532,7 +534,13 @@ static void run_variant(int v) {
         assert(apple_pmu_rtc_prepare(&dev) == -EBUSY);
     }
     reset(v); assert(!apple_pmu_rtc_prepare(&dev));
+    /* Hibernation keeps the target at PM_SUSPEND_ON and needs no alarm. */
+    pm_suspend_target_state = PM_SUSPEND_ON;
+    assert(!apple_pmu_rtc_prepare(&dev));
     pm_suspend_target_state = 2;
+    assert(apple_pmu_rtc_prepare(&dev) == -EBUSY);
+    /* Deep without firmware still has no way to bring the alarm back. */
+    pm_suspend_target_state = PM_SUSPEND_MEM;
     assert(apple_pmu_rtc_prepare(&dev) == -EBUSY);
     /* A firmware-driven suspend programs the wake itself. */
     firmware_suspend = true;

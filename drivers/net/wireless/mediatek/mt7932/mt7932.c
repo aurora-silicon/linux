@@ -1438,11 +1438,14 @@ static int mt_hif_restart(struct mt7932 *m)
  * stops its host interface and is given ownership, and keeps running. PERST# then resets
  * the link, not the firmware.
  *
- * Trouble here costs Wi-Fi at the wake, never the machine its sleep.
+ * Returns the first failure to stop the host interface (the firmware did not stop
+ * it, DMA did not stop, or the firmware did not take ownership). The
+ * suspend path logs it and goes on: trouble there costs Wi-Fi at the wake,
+ * never the machine its sleep. Hibernation's freeze returns it (mt_freeze()).
  */
 static int mt_hif_suspend(struct mt7932 *m)
 {
-	int ret;
+	int ret, err = 0;
 
 	if (!READ_ONCE(m->ready) || READ_ONCE(m->stopping) || READ_ONCE(m->hif_suspended))
 		return 0;
@@ -1468,23 +1471,29 @@ static int mt_hif_suspend(struct mt7932 *m)
 	if (!ret)
 		ret = mt_hif_ctrl(m, true);
 	mutex_unlock(&m->command_mutex);
-	if (ret)
+	if (ret) {
 		dev_err(&m->pdev->dev, "firmware did not stop its host interface: %d\n", ret);
+		err = ret;
+	}
 	WRITE_ONCE(m->running, false);
 	mt_write(m, W + 0x204, 0);
 	synchronize_irq(pci_irq_vector(m->pdev, 0));
 	mt_write(m, W + 0x204, 0);
 	m->hif_glo = mt_read(m, W + 0x208) & ~(BIT(1) | BIT(3));
 	ret = mt_dma_stop(m);
-	if (ret)
+	if (ret) {
 		dev_err(&m->pdev->dev, "DMA did not stop for the sleep: %d\n", ret);
+		err = err ?: ret;
+	}
 	mt_write(m, 0xe0010, 1);
 	ret = mt_poll(m, 0xe0010, BIT(2), BIT(2), 50000);
-	if (ret)
+	if (ret) {
 		dev_err(&m->pdev->dev, "firmware did not take ownership for the sleep: %d\n", ret);
-	else
+		err = err ?: ret;
+	} else {
 		dev_dbg(&m->pdev->dev, "host interface stopped for the sleep, firmware kept\n");
-	return 0;
+	}
+	return err;
 }
 
 /*
@@ -1495,8 +1504,11 @@ static int mt_hif_suspend(struct mt7932 *m)
  */
 static int mt_suspend(struct device *dev)
 {
-	if (!pm_suspend_no_platform())
-		return mt_hif_suspend(pci_get_drvdata(to_pci_dev(dev)));
+	if (!pm_suspend_no_platform()) {
+		/* Logged in mt_hif_suspend(); the wake restarts or recovers the radio. */
+		mt_hif_suspend(pci_get_drvdata(to_pci_dev(dev)));
+		return 0;
+	}
 	pci_save_state(to_pci_dev(dev));
 	device_set_awake_path(dev);
 	return 0;
@@ -1527,24 +1539,40 @@ static int mt_resume(struct device *dev)
 }
 
 /*
- * Hibernation is refused. Its freeze phase does not call .suspend, so without
- * this the firmware would keep writing to memory while the image is saved,
- * and the restored kernel would resume with ring state the firmware of the
- * booting kernel does not have. Supporting it needs DMA retirement and a full
- * reinitialisation on restore. Returning an error here has no side effect to
- * undo: the PM core aborts hibernation before this device changes state.
+ * Hibernation freeze and poweroff stop the host interface as for
+ * suspend-to-RAM: the firmware stops its DMA and takes ownership before the
+ * image is made, so nothing writes to memory while it is saved. The freeze
+ * phase does not call .suspend, so without this the firmware would keep its
+ * rings live through the snapshot. If the firmware did not stop its DMA or
+ * take ownership, that guarantee is gone: bring the host interface back and
+ * fail the freeze, so the PM core aborts the hibernation. A device whose
+ * freeze fails gets no .thaw, so the restart happens here.
  */
 static int mt_freeze(struct device *dev)
 {
-	dev_err(dev, "hibernation is not supported\n");
-	return -EOPNOTSUPP;
+	int ret = mt_hif_suspend(pci_get_drvdata(to_pci_dev(dev)));
+
+	if (ret) {
+		mt_resume(dev);
+		return ret;
+	}
+	return 0;
 }
 
+/*
+ * After a dry run or an aborted hibernation the firmware kept running and
+ * mt_resume() restarts the host interface. After a restored image the chip
+ * has been through a power cycle: mt_hif_restart() finds the rings gone and
+ * mt_resume() hands the radio to the platform radio recovery, as it does after
+ * a failed suspend-to-RAM.
+ */
 static const struct dev_pm_ops mt_pm_ops = {
 	.suspend = mt_suspend,
 	.resume = mt_resume,
 	.freeze = mt_freeze,
+	.thaw = mt_resume,
 	.poweroff = mt_freeze,
+	.restore = mt_resume,
 };
 
 static const struct pci_device_id mt_ids[] = {
