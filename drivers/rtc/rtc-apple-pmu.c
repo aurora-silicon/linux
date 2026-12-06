@@ -22,10 +22,9 @@
 #define APPLE_PMU_RTC_MAX_DELAY	3600
 /*
  * Firmware leaves unscheduled comparators near the end of 32-bit time.
- * Disarm comparators in that top window at probe when they are more than
- * APPLE_PMU_RTC_MAX_DELAY ahead of the live clock (or already passed),
- * while preserving real pending alarms within rtc->hw->max_delay across
- * reprobe/kexec.
+ * Cap validation to APPLE_PMU_RTC_MAX_DELAY inside this top window on
+ * PMUs with a wider max_delay so probe disarms boot sentinels and
+ * set_alarm()/alarm_enable() enforce the exact same reserved range.
  */
 #define APPLE_PMU_RTC_SENTINEL_MIN	(U32_MAX - APPLE_PMU_RTC_MAX_DELAY)
 
@@ -278,13 +277,17 @@ static int apple_pmu_rtc_start_alarm(struct apple_pmu_rtc *rtc)
 	return error;
 }
 
-static int apple_pmu_rtc_validate_alarm_limit(struct apple_pmu_rtc *rtc, u64 comparator,
-					      const s64 *epoch, u32 max_delay)
+static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator,
+					const s64 *epoch)
 {
 	u64 counter, delta;
 	s64 off = 0, now, alarm_sec;
+	u32 max_delay = rtc->hw->max_delay;
 	int error;
 
+	if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN &&
+	    max_delay > APPLE_PMU_RTC_MAX_DELAY)
+		max_delay = APPLE_PMU_RTC_MAX_DELAY;
 	error = apple_pmu_rtc_counter(rtc, &counter);
 	if (error)
 		return error;
@@ -313,12 +316,6 @@ static int apple_pmu_rtc_validate_alarm_limit(struct apple_pmu_rtc *rtc, u64 com
 	if (alarm_sec - now > max_delay)
 		return -ERANGE;
 	return 0;
-}
-
-static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator,
-					const s64 *epoch)
-{
-	return apple_pmu_rtc_validate_alarm_limit(rtc, comparator, epoch, rtc->hw->max_delay);
 }
 
 static int apple_pmu_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
@@ -458,12 +455,7 @@ static int apple_pmu_rtc_init_alarm(struct apple_pmu_rtc *rtc)
 	if (error)
 		return error;
 	if ((control & APPLE_PMU_RTC_ARM) && !(mask & APPLE_PMU_RTC_ALARM)) {
-		u32 cmp = le32_to_cpu(comparator);
-		u32 max_delay = cmp >= APPLE_PMU_RTC_SENTINEL_MIN &&
-				rtc->hw->max_delay > APPLE_PMU_RTC_MAX_DELAY ?
-				APPLE_PMU_RTC_MAX_DELAY : rtc->hw->max_delay;
-
-		error = apple_pmu_rtc_validate_alarm_limit(rtc, cmp, NULL, max_delay);
+		error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), NULL);
 		if (!error)
 			return 0;
 		if (error != -ETIME && error != -ERANGE)
