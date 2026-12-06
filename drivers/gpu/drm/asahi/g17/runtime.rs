@@ -2369,7 +2369,7 @@ pub(super) struct DeferredBatch {
     vacated: KVVec<super::queue::compute::Vacated>,
     /// Backing of render pools vacated for evicted idle clients, or given back
     /// by a capacity wait's reclaim.
-    render: KVVec<super::freelist::RenderBacking>,
+    render: KVVec<super::freelist::VacatedRender>,
     /// Tiler-heap extensions removed from idle heaps, with their aliases.
     tvb: KVVec<super::buffer::TvbRelease>,
 }
@@ -2447,7 +2447,7 @@ impl DeferredBatch {
     pub(super) fn render_backing_room(&self) -> bool {
         self.render.len() < self.render.capacity()
     }
-    pub(super) fn defer_render_backing(&mut self, backing: super::freelist::RenderBacking) {
+    pub(super) fn defer_render_backing(&mut self, backing: super::freelist::VacatedRender) {
         if let Err(backing) = self.render.push_within_capacity(backing) {
             drop(backing);
         }
