@@ -3816,7 +3816,10 @@ void centauri_t6050_wifi_s2idle_resume(struct centauri_t6050 *c)
 		mutex_unlock(&wifi->lock);
 		return;
 	}
-	wifi->station_signal_valid = false;
+	if (wifi->scan_request)
+		wifi->station_signal_at = jiffies - HZ;
+	else
+		wifi->station_signal_valid = false;
 	if (READ_ONCE(wifi->rx_napi_on))
 		data_rx_schedule(wifi);
 	if (wifi->connected && !wifi->disconnect_event &&
