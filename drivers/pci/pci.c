@@ -124,6 +124,23 @@ unsigned long pci_hotplug_bus_size = DEFAULT_HOTPLUG_BUS_SIZE;
 /* PCIe MPS/MRRS strategy; can be overridden by kernel command-line param */
 enum pcie_bus_config_types pcie_bus_config = PCIE_BUS_DEFAULT;
 
+/**
+ * pci_host_mps_performance - whether a hierarchy uses its host's MPS policy
+ * @bus: any bus of the hierarchy
+ *
+ * True when no "pci=pcie_bus_*" option was given and the host bridge asked
+ * for the "performance" Max Payload Size policy for its own hierarchy.
+ */
+bool pci_host_mps_performance(struct pci_bus *bus)
+{
+	struct pci_host_bridge *host;
+
+	if (pcie_bus_config != PCIE_BUS_DEFAULT)
+		return false;
+	host = pci_find_host_bridge(bus);
+	return host && host->mps_performance;
+}
+
 /*
  * The default CLS is used if arch didn't set CLS explicitly and not
  * all pci devices agree on the same value.  Arch can override either
@@ -6011,7 +6028,8 @@ int pcie_set_readrq(struct pci_dev *dev, int rq)
 	 * size to the max packet size to keep the host bridge from
 	 * generating requests larger than we can cope with.
 	 */
-	if (pcie_bus_config == PCIE_BUS_PERFORMANCE) {
+	if (pcie_bus_config == PCIE_BUS_PERFORMANCE ||
+	    pci_host_mps_performance(dev->bus)) {
 		int mps = pcie_get_mps(dev);
 
 		if (mps < rq)
