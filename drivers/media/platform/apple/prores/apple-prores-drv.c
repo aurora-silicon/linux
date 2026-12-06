@@ -2155,20 +2155,22 @@ static void apr_watchdog(struct work_struct *work)
 	unsigned long flags;
 	unsigned int n = 0;
 	bool hw_active;
-	int pm_ret;
+	int pm_ret = 0;
 
-	/*
-	 * Pin the power domain across register reads and reset when active;
-	 * pm_ret == 0 means runtime PM is suspending or suspended, so the
-	 * power domain transition resets the engine without MMIO access.
-	 */
-	pm_ret = pm_runtime_get_if_active(apr->dev);
 	spin_lock_irqsave(&apr->hw_lock, flags);
 	/* A hung ring is reset even when no job is left in it. */
 	if (!apr->njobs && !apr->hung) {
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
-		goto out_put_pm;
+		return;
 	}
+	/*
+	 * Pin the power domain under hw_lock so we cannot observe a stale
+	 * RPM_SUSPENDED state before apr_device_run() powers the engine on and
+	 * submits a live job; pm_ret == 0 means runtime PM is suspending or
+	 * suspended, so the power domain transition resets the engine without
+	 * MMIO access.
+	 */
+	pm_ret = pm_runtime_get_if_active(apr->dev);
 	hw_active = apr->ring_ready && pm_ret != 0;
 	if (!apr->hung && hw_active && apr_take_done(apr, done, &n) && n)
 		dev_warn_once(apr->dev, "completion found without an interrupt\n");
@@ -3398,8 +3400,15 @@ VISIBLE_IF_KUNIT int apr_suspend(struct device *dev)
 	}
 	cancel_delayed_work_sync(&apr->watchdog);
 	ret = pm_runtime_force_suspend(dev);
-	if (ret)
+	if (ret) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&apr->hw_lock, flags);
+		if (apr->hung)
+			schedule_delayed_work(&apr->watchdog, 0);
+		spin_unlock_irqrestore(&apr->hw_lock, flags);
 		v4l2_m2m_resume(apr->m2m_dev);
+	}
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_suspend);

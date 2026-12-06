@@ -1839,6 +1839,22 @@ static void apr_test_watchdog_unpowered_no_mmio(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, hung);
 	KUNIT_EXPECT_FALSE(test, broken);
 	KUNIT_EXPECT_FALSE(test, resetting);
+
+	/*
+	 * Case 3: idle watchdog (!njobs && !hung) must exit under hw_lock
+	 * without touching MMIO or waking/bumping runtime PM.
+	 */
+	*counts = (struct apr_test_mmio_counts){};
+	apr_kunit_set_watchdog_state(apr, false, false, false);
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
+
+	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
+	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_FALSE(test, hung);
+	KUNIT_EXPECT_FALSE(test, broken);
+	KUNIT_EXPECT_FALSE(test, resetting);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
 }
 
 static void apr_test_suspend_cancels_watchdog(struct kunit *test)
