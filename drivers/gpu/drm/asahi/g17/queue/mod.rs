@@ -34,12 +34,17 @@ use kernel::{
 /// firmware flushes completion stamps before the ring can fill and stall publication.
 const WORK_STATE_BATCH_LIMIT: usize = (crate::hw::t8140::queues::RENDER_DEPTH as usize) / 8;
 
+fn work_state_batch_limit(render_depth: u32) -> usize {
+    ((render_depth as usize) / 8).max(WORK_STATE_BATCH_LIMIT)
+}
+
 fn work_state_split_before(
     chunk_len: usize,
+    batch_limit: usize,
     prev_has_outputs: bool,
     query_access: bool,
 ) -> bool {
-    chunk_len > 0 && (chunk_len >= WORK_STATE_BATCH_LIMIT || prev_has_outputs || query_access)
+    chunk_len > 0 && (chunk_len >= batch_limit || prev_has_outputs || query_access)
 }
 
 static FENCE_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
@@ -725,6 +730,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 let mut chunks = KVec::new();
                 chunks.reserve(pending.len(), GFP_KERNEL)?;
                 let mut current: Option<Arc<ChunkWork>> = None;
+                let batch_limit = work_state_batch_limit(self.backend.render_depth());
                 let mut chunk_len = 0usize;
                 let mut prev_has_outputs = false;
                 for entry in pending.iter() {
@@ -741,7 +747,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                         chunks.push(chunk.clone(), GFP_KERNEL)?;
                         current = Some(chunk);
                         chunk_len = 0;
-                    } else if work_state_split_before(chunk_len, prev_has_outputs, query_access) {
+                    } else if work_state_split_before(chunk_len, batch_limit, prev_has_outputs, query_access) {
                         if let Some(lease) = WorkStateLease::deferred_split(self.context.clone()) {
                             let lease = Arc::new(lease, GFP_KERNEL)?;
                             let chunk = ChunkWork::new(lease)?;
@@ -1929,11 +1935,13 @@ mod tests {
 
     #[test]
     fn multi_command_work_state_splits_on_limit_timestamps_and_query_access() {
-        assert!(!work_state_split_before(0, true, true));
-        assert!(!work_state_split_before(WORK_STATE_BATCH_LIMIT - 1, false, false));
-        assert!(work_state_split_before(WORK_STATE_BATCH_LIMIT, false, false));
-        assert!(work_state_split_before(1, true, false));
-        assert!(work_state_split_before(1, false, true));
+        assert!(!work_state_split_before(0, WORK_STATE_BATCH_LIMIT, true, true));
+        assert!(!work_state_split_before(WORK_STATE_BATCH_LIMIT - 1, WORK_STATE_BATCH_LIMIT, false, false));
+        assert!(work_state_split_before(WORK_STATE_BATCH_LIMIT, WORK_STATE_BATCH_LIMIT, false, false));
+        assert!(work_state_split_before(1, WORK_STATE_BATCH_LIMIT, true, false));
+        assert!(work_state_split_before(1, WORK_STATE_BATCH_LIMIT, false, true));
+        assert_eq!(work_state_batch_limit(32), 4);
+        assert_eq!(work_state_batch_limit(64), 8);
     }
 
     #[test]
