@@ -556,7 +556,7 @@ static enum hrtimer_restart iomfb_pace_fire(struct hrtimer *timer)
 {
 	struct apple_dcp *dcp = container_of(timer, struct apple_dcp, iomfb.pace_timer);
 
-	schedule_work(&dcp->iomfb.work);
+	queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
 	return HRTIMER_NORESTART;
 }
 
