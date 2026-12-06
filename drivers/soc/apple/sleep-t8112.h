@@ -217,6 +217,9 @@ module_param_named(lab_dump, t8112_lab_dump, bool, 0444);
 static unsigned int t8112_lab_observe_ms;
 module_param_named(lab_observe_ms, t8112_lab_observe_ms, uint, 0444);
 
+static bool t8112_lab_perf;
+module_param_named(lab_perf, t8112_lab_perf, bool, 0444);
+
 static void t8112_lab_pmu(struct apple_sleep *s, u16 reg, u8 v)
 {
 	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, reg, v);
@@ -416,6 +419,31 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 		apple_sleep_coproc_slp_ddr(true);
 	dev_info(s->dev, "T8112 LAB: lab_slp_ddr=%d SLP_DDR word %#x\n", t8112_lab_slp_ddr,
 		 readl(s->wake + WAKE_SLP_DDR));
+	/*
+	 * LAB (linux#4226) lab_perf: log the PMGR perf-vote blocks (ADT pmgr perf-regs[0] = always-on
+	 * PMGR + 0x34000, holding the MTP_* clock votes idx 18-23, and perf-regs[1] = PMGR + 0x58000,
+	 * MCC/DCS idx 10-18), 0x100 bytes each, read-only, to compare the boards' boot-loader votes.
+	 */
+	if (t8112_lab_perf) {
+		static const phys_addr_t blk[] = { 0x23d2b4000ULL, 0x23b758000ULL };
+		int b;
+
+		for (b = 0; b < ARRAY_SIZE(blk); b++) {
+			void __iomem *p = ioremap_np(blk[b], 0x100);
+			u32 w[64];
+			int i;
+
+			if (!p)
+				continue;
+			for (i = 0; i < 64; i++)
+				w[i] = readl(p + 4 * i);
+			iounmap(p);
+			for (i = 0; i < 64; i += 8)
+				dev_info(s->dev, "T8112 LAB perf %llx+%02x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+					 (unsigned long long)blk[b], 4 * i, w[i], w[i + 1], w[i + 2], w[i + 3],
+					 w[i + 4], w[i + 5], w[i + 6], w[i + 7]);
+		}
+	}
 
 	{
 		int ret = apple_sleep_read_wake_sources(s);
