@@ -9388,6 +9388,31 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.v27_idle_cache = true,
 };
 
+/*
+ * Which primaries see XRGB's X byte blended as alpha (dcp->xrgb_alpha_only,
+ * dcp->xrgb_x_alpha), from the final method profile, the firmware and the
+ * match data (hw.fw27_xrgb_alpha_only, hw.fw27_xrgb_x_alpha).
+ *
+ * T8142 and T6041 run firmware 27 outside the H17G profile and blend
+ * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
+ * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
+ * and cyans black on the panel): their primaries offer alpha formats only.
+ * The T6050 panel blends it as alpha too but offers XRGB: the K114s blend
+ * CRC of X = 0 is opaque black (linux#4453). These are the DCPs that send
+ * the opaque-X property (iomfb_v27_opaque_x_id()).
+ */
+VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
+					 enum dcp_firmware_version fw_compat)
+{
+	bool fw27 = fw_compat == DCP_FIRMWARE_V_27_0;
+
+	dcp->xrgb_alpha_only =
+		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
+		(fw27 && dcp->hw.fw27_xrgb_alpha_only);
+	dcp->xrgb_x_alpha = dcp->xrgb_alpha_only ||
+		(fw27 && dcp->hw.fw27_xrgb_x_alpha);
+}
+
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
 	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
@@ -9634,6 +9659,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
+	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/*
 	 * A stop needs power words: a static layout, or the device tree's (see
 	 * dcp_s2r_layout_from_dt(), offered by default). A SoC whose static words are only
@@ -12611,6 +12637,8 @@ static int dcp_s2r_warm_restart(struct apple_dcp *dcp)
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
+	/* The restarted firmware has lost the opaque-X property. */
+	iomfb_opaque_x_restarted(dcp);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->s2r_test_ops) {
@@ -13392,6 +13420,8 @@ static void dcp_s2r_light_running(struct apple_dcp *dcp)
 {
 	int ret;
 
+	/* A pipe powered on outside iomfb_poweron(): the property is sent again. */
+	iomfb_opaque_x_restarted(dcp);
 	dcp_s2r_find_darts(dcp);
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
@@ -14562,6 +14592,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142 = {
 	.s2r_untested = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8142,
+	.fw27_xrgb_alpha_only = true,
 };
 
 /* T8103's DCP: the firmware stop around DPMS off and system sleep, with its own power words */
@@ -14666,12 +14697,14 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,
+	.fw27_xrgb_alpha_only = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.sink_metadata_edid = true,
+	.fw27_xrgb_alpha_only = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
@@ -14688,6 +14721,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 	 * and swap_intent = 8 into setup state 2 with zero transitions to active
 	 * replay state 4.
 	 */
+	.fw27_xrgb_x_alpha = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {

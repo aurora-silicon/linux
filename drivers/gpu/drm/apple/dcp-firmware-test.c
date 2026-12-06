@@ -696,8 +696,75 @@ static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_audio_dma_get(&dev), -ENODEV);
 }
 
+/*
+ * The probe flags behind the opaque-X property: which primaries offer only
+ * alpha formats and which panels send it, per SoC and firmware, and the id
+ * that follows from them (0x4f on 27.2, none on 27.0).
+ */
+static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		const struct apple_dcp_hw_data *hw;
+		enum dcp_iomfb_method_profile profile;
+		enum dcp_firmware_version fw;
+		const char *table;
+		bool alpha_only, x_alpha;
+		u32 id;
+	} rows[] = {
+#define DEF DCP_IOMFB_METHODS_DEFAULT
+#define V27 DCP_FIRMWARE_V_27_0
+		/* T8142 on firmware 27 runs the default profile. */
+		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.2.0", true, true, 0x4f },
+		{ "t8142", &apple_dcp_hw_t8142, DEF, V27, "27.0.0", true, true, 0 },
+		/* T8142 on its H17P 26.x firmware: H17G, alpha only, no property. */
+		{ "t8142", &apple_dcp_hw_t8142, DCP_IOMFB_METHODS_H17G,
+		  DCP_FIRMWARE_H17P, NULL, true, true, 0 },
+		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.2.0", true, true, 0x4f },
+		{ "t6041", &apple_dcp_hw_t6041, DEF, V27, "27.0.0", true, true, 0 },
+		/* T6041 on its desktop 26.x firmware: neither. */
+		{ "t6041", &apple_dcp_hw_t6041, DEF, DCP_FIRMWARE_V_26_6_DESKTOP, NULL,
+		  false, false, 0 },
+		/* T6050: XRGB offered, property sent on 27.2. */
+		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.2.0", false, true, 0x4f },
+		{ "t6050", &apple_dcp_hw_t6050, DEF, V27, "27.0.0", false, true, 0 },
+		/* Other 27.2 panels: untouched. */
+		{ "t8122", &apple_dcp_hw_t8122, DEF, V27, "27.2.0", false, false, 0 },
+		{ "t8112", &apple_dcp_hw_t8112, DEF, V27, "27.2.0", false, false, 0 },
+#undef V27
+#undef DEF
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, dcp);
+		dcp->hw = *rows[i].hw;
+		dcp->hw.iomfb_method_profile = rows[i].profile;
+		dcp->fw_compat = rows[i].fw;
+		dcp->v27_methods = rows[i].table ? iomfb_v27_methods(rows[i].table) : NULL;
+		dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
+						    GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
+		dcp_set_xrgb_alpha(dcp, rows[i].fw);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->xrgb_alpha_only, rows[i].alpha_only,
+				    "%s row %u", rows[i].name, i);
+		KUNIT_EXPECT_EQ_MSG(test, dcp->xrgb_x_alpha, rows[i].x_alpha,
+				    "%s row %u", rows[i].name, i);
+		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_id(dcp), rows[i].id,
+				    "%s row %u", rows[i].name, i);
+		/* Sent where the id is known, XRGB offered nowhere until verified. */
+		KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+		/* The panel is what sends it. */
+		dcp->panel_identity = NULL;
+		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
+	}
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
+	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
