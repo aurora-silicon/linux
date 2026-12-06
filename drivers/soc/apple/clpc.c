@@ -2838,6 +2838,11 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
  * which with the panel off nothing else holds up. Two or more submissions in
  * each of four sampling periods in a row (16 ms, one 60 Hz frame) get the
  * floor too; a frame-paced load leaves a quieter period in every frame.
+ *
+ * Idle sampling uses per-CPU deferrable timers (idle_on_time), matching
+ * T8132, T6041, T6050, and T8142, so idle NO_HZ CPUs take zero CLPC wakeups
+ * while active cores still sample on time without waiting on an idle CPU's
+ * timer.
  */
 static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 	.rail = { [APPLE_CLPC_DCS] = 0, [APPLE_CLPC_SOC] = 1 },
@@ -2857,6 +2862,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 	 * streaming floor) to 1.25-1.31 ms.
 	 */
 	.ane = { [APPLE_CLPC_DCS] = 4, [APPLE_CLPC_SOC] = 3 },
+	.idle_on_time = true,
 };
 
 /*
@@ -3271,6 +3277,7 @@ static void apple_clpc_ane_demand_hold_test(struct kunit *test)
 	spin_lock_init(&ane.lock);
 	clpc->ane = &ane;
 	clpc->hw = &apple_clpc_hw_t8140;
+	KUNIT_EXPECT_TRUE(test, apple_clpc_hw_t8140.idle_on_time);
 	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
 	KUNIT_EXPECT_FALSE(test, apple_clpc_ane_input_demand(clpc, demand, &running));
