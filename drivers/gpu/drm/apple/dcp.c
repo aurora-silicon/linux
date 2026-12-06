@@ -9387,7 +9387,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 
 /*
  * Which primaries see XRGB's X byte blended as alpha (dcp->xrgb_alpha_only,
- * dcp->xrgb_x_alpha), from the final method profile and firmware.
+ * dcp->xrgb_x_alpha), from the final method profile, the firmware and the
+ * match data (hw.fw27_xrgb_alpha_only, hw.fw27_xrgb_x_alpha).
  *
  * T8142 and T6041 run firmware 27 outside the H17G profile and blend
  * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
@@ -9398,18 +9399,15 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
  * the opaque-X property (iomfb_v27_opaque_x_id()).
  */
 VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
-					 const struct device_node *np,
 					 enum dcp_firmware_version fw_compat)
 {
+	bool fw27 = fw_compat == DCP_FIRMWARE_V_27_0;
+
 	dcp->xrgb_alpha_only =
 		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
-		(fw_compat == DCP_FIRMWARE_V_27_0 &&
-		 (of_device_is_compatible(np, "apple,t8142-dcp") ||
-		  of_device_is_compatible(np, "apple,t6041-dcp") ||
-		  of_device_is_compatible(np, "apple,t6041-dcpext")));
+		(fw27 && dcp->hw.fw27_xrgb_alpha_only);
 	dcp->xrgb_x_alpha = dcp->xrgb_alpha_only ||
-		(fw_compat == DCP_FIRMWARE_V_27_0 &&
-		 of_device_is_compatible(np, "apple,t6050-dcp"));
+		(fw27 && dcp->hw.fw27_xrgb_x_alpha);
 }
 
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
@@ -9658,7 +9656,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
-	dcp_set_xrgb_alpha(dcp, dev->of_node, fw_compat);
+	dcp_set_xrgb_alpha(dcp, fw_compat);
 	/*
 	 * A stop needs power words: a static layout, or the device tree's (see
 	 * dcp_s2r_layout_from_dt(), offered by default). A SoC whose static words are only
@@ -14250,6 +14248,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142 = {
 	.s2r_untested = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8142,
+	.fw27_xrgb_alpha_only = true,
 };
 
 /* T8103's DCP: the firmware stop around DPMS off and system sleep, with its own power words */
@@ -14354,12 +14353,14 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,
+	.fw27_xrgb_alpha_only = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.sink_metadata_edid = true,
+	.fw27_xrgb_alpha_only = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
@@ -14376,6 +14377,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050 = {
 	 * and swap_intent = 8 into setup state 2 with zero transitions to active
 	 * replay state 4.
 	 */
+	.fw27_xrgb_x_alpha = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {

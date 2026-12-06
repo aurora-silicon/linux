@@ -911,8 +911,8 @@ static void v27_older_firmware_not_v27_test(struct kunit *test)
 
 /*
  * The opaque-X property id comes with the build's method table: 0x4f on
- * 27.3 (measured, linux#1878) and on 27.2 (assumed to number it the same),
- * none on 27.0.
+ * 27.3 (measured, linux#1878) and on 27.2 (measured on the K114s,
+ * linux#4663), none on 27.0.
  */
 static void v27_opaque_x_property_test(struct kunit *test)
 {

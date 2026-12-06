@@ -664,8 +664,8 @@ static void iomfb_queue_timeout(struct work_struct *work)
  * Record the firmware's answer to the opaque-X property. H17P accepts it on
  * every panel, so a refusal there is fatal.
  *
- * On firmware 27 the id is inferred for 27.2: a non-zero status leaves the
- * pipe as it was, with XRGB's X byte blended as alpha, until the next
+ * On firmware 27 (0x4f, measured on the K114s at 27.2) a non-zero status
+ * leaves the pipe as it was, with XRGB's X byte blended as alpha, until the next
  * power-on or firmware restart (REFUSED). A call that ends without a
  * status (the transport went away) is tried again (WAITING). Only the
  * send this answers moves the state: a restart in between has already put
@@ -774,10 +774,13 @@ void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp)
  * iomfb_poweron() (warm restart, sleep wake, DPMS on the running
  * firmware): the property it had is gone, so it is sent again. A send
  * still out is left to its reply, which then no longer moves the state
- * (iomfb_opaque_x_complete()).
+ * (iomfb_opaque_x_complete()). Only firmware 27 panels that send the
+ * property: H17P keeps its resend on iomfb_poweron() alone.
  */
 void iomfb_opaque_x_restarted(struct apple_dcp *dcp)
 {
+	if (!iomfb_v27_opaque_x_id(dcp))
+		return;
 	iomfb_opaque_x_reset_h17p(dcp);
 }
 
