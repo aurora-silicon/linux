@@ -855,3 +855,13 @@
 		iommus = <&apciec1_dart 15>;
 	};
 };
+
+/*
+ * Standard SPI chip-select setup/hold timing for the disabled Touch ID
+ * sensor node, matching t8103-j293.dts and t8103-j313.dts. mesa stays
+ * disabled on desktop boards without a built-in Touch ID sensor.
+ */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+};

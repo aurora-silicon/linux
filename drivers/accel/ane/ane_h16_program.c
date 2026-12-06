@@ -261,6 +261,86 @@ int ane_h16_gate_encode(void *command, size_t length, u32 value)
 }
 EXPORT_SYMBOL_GPL(ane_h16_gate_encode);
 
+/* MCACHE_SIZE_GET: the firmware answers with the mcache size it wants at +0x08. */
+int ane_h16_mcache_encode(void *command, size_t length)
+{
+	if (!command || length != ANE_H16_MCACHE_SIZE)
+		return -EINVAL;
+	memset(command, 0, length);
+	return ane_h16_command_prepare(command, length, ANE_H16_MCACHE_SIZE_GET, ANE_FW_IO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_mcache_encode);
+
+/*
+ * LOAD_AFPP and UNLOAD_AFPP: the peer's network file as one buffer, its
+ * DVA and size, behind two words that macOS sets to 1 (a descriptor and a
+ * valid flag). UNLOAD names the same buffer.
+ */
+int ane_h16_afpp_encode(void *command, size_t length, bool load, u64 dva, u64 size)
+{
+	u8 *p = command;
+
+	if (!p || length != ANE_H16_AFPP_SIZE || !dva || !size)
+		return -EINVAL;
+	memset(p, 0, length);
+	put_unaligned_le32(1, p + 0x08);
+	put_unaligned_le32(1, p + 0x18);
+	put_unaligned_le64(dva, p + 0x20);
+	put_unaligned_le64(size, p + 0x28);
+	return ane_h16_command_prepare(p, length, load ? ANE_H16_LOAD_AFPP : ANE_H16_UNLOAD_AFPP,
+				       ANE_FW_IO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_afpp_encode);
+
+/*
+ * MCACHE_DSID_SET: a count, then (kind, DSID) pairs, kind 3 the networks'
+ * prefetch and kind 4 their intermediate spill. macOS sends it after
+ * MCACHE_SIZE_GET with prefetch 0 and the spill DSID it granted the size to.
+ */
+int ane_h16_dsid_set_encode(void *command, size_t length, u32 prefetch, u32 spill)
+{
+	u8 *p = command;
+
+	if (!p || length != ANE_H16_DSID_SET_SIZE)
+		return -EINVAL;
+	memset(p, 0, length);
+	put_unaligned_le32(2, p + 0x08);
+	put_unaligned_le32(3, p + 0x10);
+	put_unaligned_le32(prefetch, p + 0x14);
+	put_unaligned_le32(4, p + 0x18);
+	put_unaligned_le32(spill, p + 0x1c);
+	return ane_h16_command_prepare(p, length, ANE_H16_MCACHE_DSID_SET, ANE_FW_IO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_dsid_set_encode);
+
+/*
+ * IPC_ENDPOINT_SET2 and UNSET2 carry the same packed body: the endpoint
+ * index, the ring the engine reads (the peer writes it) and the ring the
+ * engine writes (DVA, then length), and the peer's doorbell with its value.
+ * The two u64 at +0x0c and +0x24 are only 4-byte aligned. With the rings the
+ * other way round, the J616s firmware takes the peer's doorbell but never
+ * reads the peer's ring; with them this way it serves the ISP.
+ */
+int ane_h16_endpoint_encode(void *command, size_t length, bool set,
+			    const struct ane_h16_endpoint *e)
+{
+	u8 *p = command;
+
+	if (!p || !e || length != ANE_H16_ENDPOINT_SIZE)
+		return -EINVAL;
+	memset(p, 0, length);
+	put_unaligned_le32(e->index, p + 0x08);
+	put_unaligned_le64(e->rx_dva, p + 0x0c);
+	put_unaligned_le32(e->rx_size, p + 0x14);
+	put_unaligned_le64(e->tx_dva, p + 0x18);
+	put_unaligned_le32(e->tx_size, p + 0x20);
+	put_unaligned_le64(e->doorbell, p + 0x24);
+	put_unaligned_le32(e->doorbell_value, p + 0x2c);
+	return ane_h16_command_prepare(p, length, set ? ANE_H16_IPC_ENDPOINT_SET2 :
+				       ANE_H16_IPC_ENDPOINT_UNSET2, ANE_FW_IO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_endpoint_encode);
+
 /*
  * Short commands (0x002d, TERMINATE, UNLOAD) have no recorded reply body, so
  * only the transport reply shape is a predicate: same length and command,
@@ -1643,7 +1723,7 @@ static int h16_gate_release(struct ane_h16_session *s)
 {
 	int ret;
 
-	if (!s->gate_held)
+	if (!s->gate_held || s->peer)
 		return 0;
 	s->gate_held = false;
 	if (s->quarantined)
@@ -1708,6 +1788,207 @@ static void h16_gate_work(struct work_struct *work)
 						       h16_gate_delay(s)));
 	mutex_unlock(s->lock);
 }
+
+static unsigned int h16_dump_fwlog(struct ane_h16_session *s);
+
+/*
+ * Send one command that the firmware answers in place, with a reply of the
+ * same length. As for every command, a refusal (nonzero status) fails the
+ * transport, and the session quarantines for the backend to recover.
+ */
+static int h16_call(struct ane_h16_session *s, void *command, size_t length,
+		    const u8 **reply)
+{
+	u16 id = get_unaligned_le16((u8 *)command + 4);
+	int ret = h16_send(s, ANE_FW_IO, command, length, reply);
+
+	if (!ret)
+		ret = h16_reply_header(*reply, length, length, id);
+	if (!ret)
+		return 0;
+	/* The firmware's own account, before recovery boots it again. */
+	s->ops->log(s->ctx, "command failed", id, (u64)-ret);
+	h16_dump_fwlog(s);
+	return h16_fail(s, ret);
+}
+
+/*
+ * Give the firmware a peer's endpoint, as macOS does when the camera starts:
+ * the mcache size first (returned in mcache_size), then IPC_ENDPOINT_SET2.
+ * Gating goes off and stays off until the endpoint is unset, since the peer
+ * submits work on its own. Caller holds the session lock with the engine up.
+ */
+int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_endpoint *e,
+			     u32 *mcache_size)
+{
+	size_t mark = ane_fw_transport_mark(s->transport);
+	/* The largest of MCACHE_SIZE_GET, LOAD_AFPP and SET2. */
+	u8 command[ANE_H16_AFPP_SIZE];
+	const u8 *reply;
+	int ret;
+
+	if (s->quarantined)
+		return s->error ?: -EIO;
+	if (s->asleep || s->parked)
+		return -EAGAIN;
+	if (s->peer)
+		return -EBUSY;
+	if (!s->gate_held) {
+		ret = h16_gate(s, 0);
+		if (ret) {
+			s->ops->log(s->ctx, "peer gate failed", (u64)-ret, 0);
+			return h16_fail(s, ret);
+		}
+		s->gate_held = true;
+	}
+	ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
+	if (!ret)
+		ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
+	if (!ret)
+		*mcache_size = get_unaligned_le32(reply + 8);
+	if (!ret)
+		s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
+	if (!ret && e->spill_dsid)
+		ret = ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0, e->spill_dsid);
+	if (!ret && e->spill_dsid)
+		ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
+	/* The networks go first: the firmware takes none once the endpoint is set. */
+	if (!ret && e->afpp_size)
+		ret = ane_h16_afpp_encode(command, ANE_H16_AFPP_SIZE, true, e->afpp_dva,
+					  e->afpp_size);
+	if (!ret && e->afpp_size)
+		ret = h16_call(s, command, ANE_H16_AFPP_SIZE, &reply);
+	if (!ret)
+		ret = ane_h16_endpoint_encode(command, ANE_H16_ENDPOINT_SIZE, true, e);
+	if (!ret)
+		ret = h16_call(s, command, ANE_H16_ENDPOINT_SIZE, &reply);
+	if (!s->quarantined)
+		h16_pool_release(s, mark);
+	if (ret) {
+		if (!s->running && !s->gate_hold_ns)
+			h16_gate_release(s);
+		return ret;
+	}
+	s->peer = true;
+	s->ops->log(s->ctx, "peer endpoint set", e->index, *mcache_size);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_peer_set);
+
+/*
+ * IPC_ENDPOINT_UNSET2, then serve what the firmware sends right after (it
+ * asks to unmap the peer's surfaces). Gating goes back on when idle.
+ */
+int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_endpoint *e)
+{
+	size_t mark = ane_fw_transport_mark(s->transport);
+	/* The largest of MCACHE_SIZE_GET, LOAD_AFPP and SET2. */
+	u8 command[ANE_H16_AFPP_SIZE];
+	const u8 *reply;
+	int ret;
+
+	if (!s->peer)
+		return 0;
+	s->peer = false;
+	/* The engine may still hold a BAR context of the peer's programs. */
+	s->executed = 0;
+	s->transport->bar_known = false;
+	if (s->quarantined)
+		return s->error ?: -EIO;
+	/* The firmware is suspended or off: it lost the endpoint with it. */
+	if (s->asleep || s->parked)
+		return 0;
+	ret = ane_h16_endpoint_encode(command, ANE_H16_ENDPOINT_SIZE, false, e);
+	if (!ret)
+		ret = h16_call(s, command, ANE_H16_ENDPOINT_SIZE, &reply);
+	if (!s->quarantined)
+		h16_pool_release(s, mark);
+	if (!ret) {
+		ret = ane_fw_transport_settle(s->transport, s->settle_ns,
+					      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
+		ret = ret < 0 ? h16_fail(s, ret) : 0;
+	}
+	/* The networks go after the endpoint, as macOS unloads them. */
+	if (!ret && e->afpp_size) {
+		mark = ane_fw_transport_mark(s->transport);
+		ret = ane_h16_afpp_encode(command, ANE_H16_AFPP_SIZE, false, e->afpp_dva,
+					  e->afpp_size);
+		if (!ret)
+			ret = h16_call(s, command, ANE_H16_AFPP_SIZE, &reply);
+		if (!s->quarantined)
+			h16_pool_release(s, mark);
+		/* It frees the networks' buffers (SHAREDMALLOC FREE) after the reply. */
+		if (!ret) {
+			ret = ane_fw_transport_settle(s->transport, s->settle_ns,
+						      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
+			ret = ret < 0 ? h16_fail(s, ret) : 0;
+		}
+	}
+	/*
+	 * A firmware that did not let go of the endpoint may still ring the
+	 * peer: it is quarantined, and recovered before it runs anything again.
+	 */
+	if (ret)
+		ret = h16_fail(s, ret);
+	if (!s->running && !s->gate_hold_ns && !s->quarantined)
+		h16_gate_release(s);
+	else if (s->gate_held && !s->running && s->lock)
+		mod_delayed_work(system_dfl_wq, &s->gate_work,
+				 nsecs_to_jiffies(s->gate_hold_ns));
+	s->ops->log(s->ctx, "peer endpoint unset", e->index, (u64)-ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_peer_unset);
+
+static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size);
+
+/*
+ * Serve the firmware outside any request. With a peer endpoint set it asks
+ * the host to map the peer's surfaces (SHAREDMALLOC) and posts reports on
+ * IO_T2H while nothing waits; an unread report holds one of its command
+ * slots, and with all of them held it asserts ("CRPCClient.cpp, 303: out of
+ * command cache", a few seconds into an MLVNR stream). Reports go to a waiting
+ * request as in
+ * h16_wait_report(), the others are taken and dropped. Caller holds the
+ * session lock.
+ */
+int ane_h16_session_service(struct ane_h16_session *s)
+{
+	struct ane_fw_transport *t = s->transport;
+	u8 report[ANE_H16_REPORT_MAX];
+	u32 pending;
+	size_t size;
+	int ret;
+
+	if (s->asleep || s->parked || s->quarantined)
+		return 0;
+	ret = ane_fw_transport_irq(t, &pending);
+	while (!ret)
+		ret = ane_fw_transport_shared(t);
+	if (ret == -EAGAIN)
+		ret = 0;
+	while (!ret) {
+		ret = ane_fw_transport_consume(t, report, sizeof(report), &size);
+		if (ret)
+			break;
+		ret = h16_report(s, report, size);
+		if (ret == -ENOENT || ret == -ENOMSG) {
+			s->peer_reports++;
+			ret = 0;
+		}
+		/*
+		 * Progress or the end of a request whose waiter is in its pause
+		 * (it reads the result once it has the lock), as in
+		 * h16_wait_report(): not a failure of the session.
+		 */
+		if (ret > 0)
+			ret = 0;
+	}
+	if (ret == -EAGAIN)
+		ret = ane_fw_transport_terminal(t);
+	return ret ? h16_fail(s, ret) : 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_service);
 
 /*
  * One firmware log record: a 2-byte header, then NUL-terminated text in the
@@ -2048,7 +2329,11 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	 * request carries every descriptor-declared custom BAR, including both
 	 * mixed-descriptor mcache streams, on the queued and direct paths.
 	 */
-	if (s->running > 1 || s->executed != p->generation)
+	/*
+	 * With a peer endpoint set the firmware runs the peer's programs in
+	 * between, each with its own BAR context: queue every request then.
+	 */
+	if (s->running > 1 || s->executed != p->generation || s->peer)
 		call.flags = ANE_H16_EXECUTE_FLAG_QUEUED;
 	s->executed = p->generation;
 	call.bars = p->bars;
@@ -2625,6 +2910,8 @@ void ane_h16_session_restart(struct ane_h16_session *s)
 	bitmap_zero(s->records, ANE_H16_RECORDS);
 	/* A firmware booted again from the preload starts with gating on. */
 	s->gate_held = false;
+	/* And without a peer endpoint: unsetting it would assert. */
+	s->peer = false;
 	s->executed = 0;
 	memset(s->pending.slots, 0, sizeof(s->pending.slots));
 	s->pending.error = 0;

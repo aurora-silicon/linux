@@ -2834,11 +2834,25 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t602x = {
 	.status = 0x10,
 };
 
+/*
+ * T6030 (M3 Pro): the PMP node's ptd-range table names PTD entries 0x1
+ * (PMP-STATUS), 0x118 (SOC-DEV-PS-REQ), 0x11c (SOC-DEV-PS-ACK), 0x120..0x12f
+ * (SOC-DEV-DVFS), and 0x151 (FAST-DIE-CE, two lanes: EACC on lane 0 and
+ * PACC/ANE on lane 1 per fast-die-ctrl-ce-map). Reads are 16 bytes per entry
+ * from the base and writes 8 bytes per entry from base + 0x10000; PTD words
+ * are read 64 bits wide.
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	.tgt_read = 0x1180,
 	.tgt_write = 0x108c0,
+	.update = 0x10000,
+	.dvfs_first = 0x120,
+	.dvfs_count = 16,
 	.actual = 0x11c0,
 	.status = 0x10,
+	.fast_die = 0x1510,
+	.fast_die_lanes = 2,
+	.fast_die_wide = true,
 	/* Native G15 explicitly opts into the gate's halted-PMP handoff. */
 	.starts_pmp = IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK),
 	.name = "T6030",

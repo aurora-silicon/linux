@@ -1035,6 +1035,7 @@
 /* macOS offers High Power mode on this machine */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
 };
 
 /* The GPU and the internal panel, for the boot loader's handoff */

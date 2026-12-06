@@ -728,7 +728,8 @@ static void afk_compact_tx_desync(struct apple_dcp_afkep *ep, int error)
 }
 
 static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
-				     const void *body, size_t size, u32 total)
+				     const void *body, size_t size, u32 total,
+				     bool allow_closed)
 {
 	struct epic_compact_hdr *chdr;
 	struct afk_qe *qhdr;
@@ -756,7 +757,9 @@ static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
 	memcpy(message + offsetof(struct epic_compact_hdr, timestamp), body, size);
 
 	spin_lock_irqsave(&ep->lock, flags);
-	if (ep->compact_shutting_down || ep->stopping) {
+	if (ep->compact_shutting_down || ep->stopping ||
+	    (!allow_closed &&
+	     READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)) {
 		ret = -ESHUTDOWN;
 		goto out_unlock;
 	}
@@ -900,7 +903,8 @@ static int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type,
 	while (offset < total) {
 		chunk = min_t(size_t, total - offset, AFK_COMPACT_FRAGMENT_SIZE);
 		ret = afk_send_compact_fragment(ep, intf_id, body + offset,
-						chunk, total);
+						chunk, total,
+						category == 2 || offset > 0);
 		if (ret == -EAGAIN) {
 			if (!waiting_for_space) {
 				ret = afk_send_ret(ep, FIELD_PREP(RBEP_TYPE,
@@ -1676,9 +1680,14 @@ static int afk_send_compact_command(struct apple_epic_service *service, u8 type,
 	}
 
 	spin_lock_irqsave(&ep->lock, flags);
-	if (ep->compact_shutting_down || ep->stopping || ep->tx_paused || ep->rx_paused) {
+	ret = 0;
+	if (ep->compact_shutting_down || ep->stopping ||
+	    READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)
+		ret = -ESHUTDOWN;
+	else if (ep->tx_paused || ep->rx_paused)
+		ret = -EBUSY;
+	if (ret) {
 		spin_unlock_irqrestore(&ep->lock, flags);
-		ret = (ep->compact_shutting_down || ep->stopping) ? -ESHUTDOWN : -EBUSY;
 		goto out;
 	}
 	list_add_tail(&pending.node, &ep->compact_cmds);
@@ -2062,7 +2071,7 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			 * for powerlog-service. J716c's sleep transport
 			 * admits only md-manager by name here.
 			 * hw.afk_name_fallback covers firmware-27 internal DCPs
-			 * (T6030, T6031, T8122, T6041).
+			 * (T6030, T6031, T8122, T8132, T6041).
 			 */
 			epic_name = NULL;
 			epic_class = NULL;
@@ -2189,7 +2198,27 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	for (ch_idx = 0; ch_idx < ep->num_channels; ch_idx++) {
 		struct apple_epic_service *old = &ep->services[ch_idx];
 
-		if (old != service && afk_service_supersede(old, ops, channel)) {
+		if (old == service)
+			continue;
+		if (afk_service_held(old, ops)) {
+			dev_info(ep->dcp->dev,
+				 "AFK[ep:%02x]: %s on channel %u: channel %u is still open, left to its owner\n",
+				 ep->endpoint, service_name, channel, old->channel);
+			/*
+			 * A command waiting on it, such as the owner's Close,
+			 * may not be answered now: wake its waiter, as a
+			 * supersede does. A Close not yet queued is still sent.
+			 */
+			afk_service_abort_waiters(old);
+			/*
+			 * The owner keeps its pin until it has closed the old
+			 * instance, but the successor's debugfs directory below
+			 * has the same name: unlink the old one now.
+			 */
+			afk_remove_service_debugfs(old);
+			continue;
+		}
+		if (afk_service_supersede(old, ops, channel)) {
 			dev_info(ep->dcp->dev,
 				 "AFK[ep:%02x]: %s on channel %u supersedes channel %u\n",
 				 ep->endpoint, service_name, channel, old->channel);
@@ -3381,8 +3410,6 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	total_size = sizeof(*hdr) + total_epic_size;
 
 	if (ep->wire_v2) {
-		u32 available, needed;
-
 		if (!ep->txbfr.ready || !ep->txbfr.stride ||
 		    (ep->txbfr.stride & (ep->txbfr.stride - 1)) ||
 		    rptr >= ep->txbfr.bufsz || wptr >= ep->txbfr.bufsz ||
@@ -3392,15 +3419,16 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 			ret = -EPROTO;
 			goto out;
 		}
-		available = rptr > wptr ? rptr - wptr : ep->txbfr.bufsz - wptr + rptr;
-		needed = ALIGN(total_size, ep->txbfr.stride);
-		if (total_size > ep->txbfr.bufsz - wptr)
-			needed += ep->txbfr.bufsz - wptr;
 		/* Retain an empty slot; equal read/write pointers mean empty. */
-		if (needed >= available) {
+		if (!afk_ring_tx_has_space(rptr, wptr, total_size,
+					   ep->txbfr.bufsz, ep->txbfr.stride)) {
 			ret = -ENOSPC;
 			goto out;
 		}
+	} else if (!afk_ring_tx_has_space(rptr, wptr, total_size,
+					  ep->txbfr.bufsz, ep->txbfr.stride)) {
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	hdr = hdr2 = NULL;
