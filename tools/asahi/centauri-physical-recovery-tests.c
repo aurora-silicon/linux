@@ -71,8 +71,10 @@ struct centauri_t6050_rewake {
 	bool host_reset_used;
  const struct apple_centauri_sleep_ops *ops;
 };
+
 struct notifier_block {
-	int (*notifier_call)(struct notifier_block *, unsigned long, void *);
+	int (*notifier_call)(struct notifier_block *nb, unsigned long action,
+			     void *data);
 	int priority;
 };
 struct centauri_t6050_irqs { struct pci_dev *pdev; int count; };
