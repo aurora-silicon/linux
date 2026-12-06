@@ -2895,12 +2895,19 @@ impl compute::Host for ComputeHost<'_> {
         )
     }
     fn submit_m5(&mut self, submission: &super::fw::m5::queue::HardwareSubmission) -> Result {
-        // Compute only (publication and installation); render pairs submit through
+        // Compute only (publication); render pairs submit through
         // Firmware::submit_m5_render_pair, which keeps its own order.
         if let Some(guard) = self.m5_outer.as_ref() {
             self.port.submit_m5_work_held_locked(guard, submission)
         } else {
             self.port.submit_m5_work_held(submission)
+        }
+    }
+    fn configure_m5(&mut self, submission: &super::fw::m5::queue::HardwareSubmission) -> Result {
+        if let Some(guard) = self.m5_outer.as_ref() {
+            self.port.submit_m5_work_transient_locked(guard, submission)
+        } else {
+            self.port.submit_m5_work_transient(submission)
         }
     }
 }
@@ -2988,6 +2995,15 @@ impl compute::Host for DirectHost<'_> {
             .m5_outer_guard
             .get_or_insert_with(|| self.port.m5_outer_lock());
         self.port.submit_m5_work_held_locked(guard, submission)
+    }
+    fn configure_m5(&mut self, submission: &super::fw::m5::queue::HardwareSubmission) -> Result {
+        if !self.m5 {
+            return Err(EINVAL);
+        }
+        let guard = self
+            .m5_outer_guard
+            .get_or_insert_with(|| self.port.m5_outer_lock());
+        self.port.submit_m5_work_transient_locked(guard, submission)
     }
 }
 

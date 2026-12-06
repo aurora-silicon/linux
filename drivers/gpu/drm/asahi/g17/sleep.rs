@@ -343,6 +343,7 @@ impl Shared {
                     let _ = firmware.release_registration_power();
                 }
                 if firmware.sleep_quiet(now)? {
+                    let _ = firmware.port.release_m5_gating();
                     return Ok(());
                 }
             }
@@ -507,7 +508,12 @@ impl Shared {
         self.sleep_gate.store(true, Ordering::Release);
         self.preparations.close();
         let result = self.preparations.wait_drained_until(deadline).map_err(|_| EBUSY)
-            .and_then(|_| self.wait_quiet(deadline))
+            .and_then(|_| {
+                if let Some(firmware) = (*self.state.lock()).as_deref_mut() {
+                    let _ = firmware.port.release_m5_gating();
+                }
+                self.wait_quiet(deadline)
+            })
             .and_then(|_| {
                 self.sleeping.store(true, Ordering::Release);
                 self.join_event_workers();
@@ -516,6 +522,7 @@ impl Shared {
                 if !firmware.sleep_quiet(super::now_ns())? {
                     return Err(EBUSY);
                 }
+                firmware.port.release_m5_gating()?;
                 self.sleep_leave_for_commit(firmware)
             });
         match result {

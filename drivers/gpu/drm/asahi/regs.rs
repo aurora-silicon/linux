@@ -727,6 +727,28 @@ impl G17Resources {
         Self::write_m5_submission(&*sgx, submission)
     }
 
+    /// Publishes one M5 host-port transaction with core power gating held off
+    /// only for that transaction, restoring dynamic gating before returning.
+    pub(crate) fn submit_m5_work_with_gating(
+        &self,
+        submission: &crate::g17::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        if crate::g17::J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        let view = (&*sgx).as_view();
+        let gating = view.try_read32(G17_GATING_CONTROL)?;
+        view.try_write32(gating | G17_GATING_HOLD, G17_GATING_CONTROL)?;
+        view.try_read32(G17_GATING_CONTROL)?;
+        let result = Self::write_m5_submission(&*sgx, submission);
+        let release = view
+            .try_read32(G17_GATING_CONTROL)
+            .and_then(|cur| view.try_write32(cur & !G17_GATING_HOLD, G17_GATING_CONTROL))
+            .and_then(|()| view.try_read32(G17_GATING_CONTROL).map(|_| ()));
+        result.and(release)
+    }
+
     /// Whether the SGX host register block currently reports powered cores.
     /// The ordered MMIO read on the same SGX view also guarantees preceding
     /// [`Self::submit_m5_work`] writes reached SGX before the caller re-checks

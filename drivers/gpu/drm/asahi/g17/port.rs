@@ -616,6 +616,32 @@ impl Port {
         self.submit_m5_work_held_locked(&guard, submission)
     }
 
+    /// Issues a non-submitting M5 host-port transaction (such as cold compute queue
+    /// configuration) without acquiring a persistent gating hold that would outlive a
+    /// configure-only `EAGAIN` return. If the persistent hold is already active, reuses it
+    /// with no extra MMIO; otherwise balances the hold within the single transaction.
+    pub(super) fn submit_m5_work_transient_locked(
+        &self,
+        _guard: &MutexGuard<'_, Option<(u32, u64, u64)>>,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let regs = self.regs.as_ref().ok_or(ENODEV)?;
+        if self.m5_gating_held.load(Ordering::Relaxed) {
+            regs.submit_m5_work(submission)
+        } else {
+            regs.submit_m5_work_with_gating(submission)
+        }
+    }
+
+    /// Issues a non-submitting M5 host-port transaction, taking `m5_outer` when not held.
+    pub(super) fn submit_m5_work_transient(
+        &self,
+        submission: &super::fw::m5::queue::HardwareSubmission,
+    ) -> Result {
+        let guard = self.m5_outer.lock();
+        self.submit_m5_work_transient_locked(&guard, submission)
+    }
+
     /// Counts `submissions` in the M5 submission-history table without taking the device mutex,
     /// while the caller holds `m5_outer`.
     pub(super) fn note_m5_submission_history_locked(
