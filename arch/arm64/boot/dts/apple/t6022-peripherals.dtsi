@@ -752,6 +752,7 @@
 			<AIC_IRQ 0 240 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 241 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_gfx>;
+		status = "disabled";
 	};
 };
 
@@ -978,6 +979,8 @@
 		interrupts = <AIC_IRQ 0 1558 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr0_0 1>;
 		power-domains = <&ps_scodec>, <&ps_afr>;
+		resets = <&ps_scodec>;
+		status = "disabled";
 	};
 
 	m2_dart_apr0_0: iommu@311028000 {
@@ -1032,7 +1035,7 @@
 
 	m2_jpeg0: jpeg@38d000000 {
 		compatible = "apple,t6022-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d000000 0x0 0x8000>;
+		reg = <0x3 0x8d000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1177 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg0 0>;
@@ -1050,7 +1053,7 @@
 
 	m2_jpeg1: jpeg@38d008000 {
 		compatible = "apple,t6022-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d008000 0x0 0x8000>;
+		reg = <0x3 0x8d008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1182 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg1 0>;
@@ -1085,6 +1088,8 @@
 		interrupts = <AIC_IRQ 0 1605 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr1 0>;
 		power-domains = <&ps_prores>, <&ps_afr>;
+		resets = <&ps_prores>;
+		status = "disabled";
 	};
 
 	m2_dart_apr1: iommu@409008000 {
@@ -1117,14 +1122,13 @@
 		#iommu-cells = <1>;
 	};
 
-	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
-	m2_dart_ave0_2: iommu@40d020000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x4 0xd020000 0x0 0x4000>;
+	m2_ave0_dma: dma-controller@40d020000 {
+		compatible = "apple,t6000-ave-dma", "apple,ave-dma";
+		reg = <0x4 0xd020000 0x0 0x4000>,
+			<0x4 0xd044000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1107 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys>;
-		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
@@ -1146,17 +1150,6 @@
 		#iommu-cells = <1>;
 	};
 
-	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
-	m2_dart_ave0_3: iommu@40d044000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x4 0xd044000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1107 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_venc_sys>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
 	m2_ave0: video-codec@40d100000 {
 		compatible = "apple,t6022-ave", "apple,ave";
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
@@ -1172,9 +1165,9 @@
 			<AIC_IRQ 0 1103 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1106 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1105 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&m2_dart_ave0_0 0>, <&m2_dart_ave0_1 0>, <&m2_dart_ave0_2 0>, <&m2_dart_ave0_3 0>;
+		iommus = <&m2_dart_ave0_0 0>, <&m2_dart_ave0_1 0>;
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>, <&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>, <&ps_afr>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
@@ -1275,14 +1268,13 @@
 		#iommu-cells = <1>;
 	};
 
-	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
-	m2_dart_ave1_2: iommu@507020000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x5 0x7020000 0x0 0x4000>;
+	m2_ave1_dma: dma-controller@507020000 {
+		compatible = "apple,t6000-ave-dma", "apple,ave-dma";
+		reg = <0x5 0x7020000 0x0 0x4000>,
+			<0x5 0x7044000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1119 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
-		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
@@ -1304,17 +1296,6 @@
 		#iommu-cells = <1>;
 	};
 
-	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
-	m2_dart_ave1_3: iommu@507044000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x5 0x7044000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 0 1119 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_venc1_sys>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
 	m2_ave1: video-codec@507100000 {
 		compatible = "apple,t6022-ave", "apple,ave";
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
@@ -1330,9 +1311,9 @@
 			<AIC_IRQ 0 1115 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1118 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 1117 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&m2_dart_ave1_0 0>, <&m2_dart_ave1_1 0>, <&m2_dart_ave1_2 0>, <&m2_dart_ave1_3 0>;
+		iommus = <&m2_dart_ave1_0 0>, <&m2_dart_ave1_1 0>;
 		power-domains = <&ps_venc1_dma>, <&ps_venc1_pipe4>, <&ps_venc1_pipe5>, <&ps_venc1_me0>, <&ps_venc1_me1>, <&ps_afr>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
@@ -1500,6 +1481,7 @@
 			<&ps_ane_set3_die1>,
 			<&ps_ane_set4_die1>,
 			<&ps_ane_cpu_die1>;
+		memory-region = <&ane_alias_iova>;
 		status = "disabled";
 	};
 
@@ -1513,13 +1495,12 @@
 		status = "disabled";
 	};
 
-	m2_dart_ane1_3: iommu@285804000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
+	m2_ane1_dma: dma@285804000 {
+		compatible = "apple,t6020-ane-dma", "apple,ane-dma";
 		reg = <0x2 0x85804000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 885 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_die1>;
-		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
@@ -1528,7 +1509,7 @@
 		reg = <0x2 0x85810000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 885 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ane_sys_die1>;
+		power-domains = <&ps_ane_cpu_die1>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -1538,7 +1519,7 @@
 		reg = <0x2 0x85820000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 885 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ane_sys_die1>;
+		power-domains = <&ps_ane_cpu_die1>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -1721,6 +1702,8 @@
 		interrupts = <AIC_IRQ 1 1558 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr2_0 1>;
 		power-domains = <&ps_scodec_die1>, <&ps_afr_die1>;
+		resets = <&ps_scodec_die1>;
+		status = "disabled";
 	};
 
 	m2_dart_apr2_0: iommu@311028000 {
@@ -1775,7 +1758,7 @@
 
 	m2_jpeg2: jpeg@38d000000 {
 		compatible = "apple,t6022-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d000000 0x0 0x8000>;
+		reg = <0x3 0x8d000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1177 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg2 0>;
@@ -1793,7 +1776,7 @@
 
 	m2_jpeg3: jpeg@38d008000 {
 		compatible = "apple,t6022-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d008000 0x0 0x8000>;
+		reg = <0x3 0x8d008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1182 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg3 0>;
@@ -1818,6 +1801,8 @@
 		interrupts = <AIC_IRQ 1 1605 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_apr3 0>;
 		power-domains = <&ps_prores_die1>, <&ps_afr_die1>;
+		resets = <&ps_prores_die1>;
+		status = "disabled";
 	};
 
 	m2_dart_apr3: iommu@409008000 {
@@ -1850,14 +1835,13 @@
 		#iommu-cells = <1>;
 	};
 
-	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
-	m2_dart_ave2_2: iommu@40d020000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x4 0xd020000 0x0 0x4000>;
+	m2_ave2_dma: dma-controller@40d020000 {
+		compatible = "apple,t6000-ave-dma", "apple,ave-dma";
+		reg = <0x4 0xd020000 0x0 0x4000>,
+			<0x4 0xd044000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1107 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys_die1>;
-		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
@@ -1879,17 +1863,6 @@
 		#iommu-cells = <1>;
 	};
 
-	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
-	m2_dart_ave2_3: iommu@40d044000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x4 0xd044000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1107 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_venc_sys_die1>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
 	m2_ave2: video-codec@40d100000 {
 		compatible = "apple,t6022-ave", "apple,ave";
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
@@ -1905,9 +1878,9 @@
 			<AIC_IRQ 1 1103 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 1 1106 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 1 1105 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&m2_dart_ave2_0 0>, <&m2_dart_ave2_1 0>, <&m2_dart_ave2_2 0>, <&m2_dart_ave2_3 0>;
+		iommus = <&m2_dart_ave2_0 0>, <&m2_dart_ave2_1 0>;
 		power-domains = <&ps_venc_dma_die1>, <&ps_venc_pipe4_die1>, <&ps_venc_pipe5_die1>, <&ps_venc_me0_die1>, <&ps_venc_me1_die1>, <&ps_afr_die1>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
@@ -2008,14 +1981,13 @@
 		#iommu-cells = <1>;
 	};
 
-	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
-	m2_dart_ave3_2: iommu@507020000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x5 0x7020000 0x0 0x4000>;
+	m2_ave3_dma: dma-controller@507020000 {
+		compatible = "apple,t6000-ave-dma", "apple,ave-dma";
+		reg = <0x5 0x7020000 0x0 0x4000>,
+			<0x5 0x7044000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1119 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys_die1>;
-		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
@@ -2037,17 +2009,6 @@
 		#iommu-cells = <1>;
 	};
 
-	/* Companion non-translation DART window; apple-dart probes -ENODEV. */
-	m2_dart_ave3_3: iommu@507044000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
-		reg = <0x5 0x7044000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1 1119 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_venc1_sys_die1>;
-		#iommu-cells = <1>;
-		status = "disabled";
-	};
-
 	m2_ave3: video-codec@507100000 {
 		compatible = "apple,t6022-ave", "apple,ave";
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
@@ -2063,9 +2024,9 @@
 			<AIC_IRQ 1 1115 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 1 1118 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 1 1117 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&m2_dart_ave3_0 0>, <&m2_dart_ave3_1 0>, <&m2_dart_ave3_2 0>, <&m2_dart_ave3_3 0>;
+		iommus = <&m2_dart_ave3_0 0>, <&m2_dart_ave3_1 0>;
 		power-domains = <&ps_venc1_dma_die1>, <&ps_venc1_pipe4_die1>, <&ps_venc1_pipe5_die1>, <&ps_venc1_me0_die1>, <&ps_venc1_me1_die1>, <&ps_afr_die1>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* Companion non-translation DART window; apple-dart probes -ENODEV. */

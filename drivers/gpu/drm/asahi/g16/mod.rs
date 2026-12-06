@@ -337,6 +337,9 @@ pub(crate) struct Shared {
     pub(crate) feed: Arc<feed::Feed>,
     /// Dedicated unbound workqueue for cpufreq `FREQ_QOS_MIN` updates outside `Shared::state`.
     pub(crate) feed_wq: OwnedQueue,
+    /// Live VM registry, published once at probe so VM create/lookup/close and idle UMA
+    /// shrink never contend on `Shared::state`.
+    pub(crate) vms: Arc<vm::Registry>,
     #[pin]
     pub(crate) orphan: Mutex<Option<Retained>>,
     #[pin]
@@ -462,7 +465,7 @@ impl Shared {
         f().map(Some)
     }
 
-    /// Arms the idle UMA shrink delayed work item on `system_unbound` after `delay_ms` ms
+    /// Arms the idle UMA shrink delayed work item on `system_dfl` after `delay_ms` ms
     /// (no-op if already pending, keeping the earlier expiry).
     pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
         if delay_ms == 0
@@ -473,11 +476,11 @@ impl Shared {
             return;
         }
         let delay = kernel::time::msecs_to_jiffies(delay_ms.max(1));
-        let _ = kernel::workqueue::system_unbound()
+        let _ = kernel::workqueue::system_dfl()
             .enqueue_delayed::<_, UMA_SHRINK_WORK>(self.clone(), delay);
     }
 
-    /// Runs on `system_unbound` outside `self.state`: shrinks the base UMA pools of every open VM
+    /// Runs on `system_dfl` outside `self.state`: shrinks the base UMA pools of every open VM
     /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
     /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
     /// for the rest, so an idle GPU runs it at most once more.
@@ -490,14 +493,7 @@ impl Shared {
         {
             return;
         }
-        let registry = {
-            let state = self.state.lock();
-            state.as_deref().map(|fw| fw.vms.clone())
-        };
-        let Some(registry) = registry else {
-            return;
-        };
-        let Ok(vms) = registry.snapshot() else {
+        let Ok(vms) = self.vms.snapshot() else {
             return;
         };
         let now = engine::now_ns();
@@ -684,7 +680,6 @@ pub(crate) struct Firmware {
     pub(crate) init: initdata::InitData,
     /// Firmware objects: the firmware VA allocator and the retained objects.
     pub(crate) objects: object::Objects,
-    pub(crate) private_factory: object::Factory,
     /// Submit channels, the device-control ring and the receive rings.
     pub(crate) channels: channel::Channels,
     /// Decoded firmware events (stage counters, last error, growth requests).
@@ -722,9 +717,10 @@ pub(crate) struct Gpu {
     pub(crate) shared: Arc<Shared>,
     /// The adopted UAT, for creating and binding user VMs without the device lock.
     pub(crate) uat: Arc<mmu::Uat>,
-    /// Live VM registry, kept directly on `Gpu` so `vm_closed()` still breaks resource-cache
-    /// cycles even if `shared.state` is absent (fail-stop or teardown).
-    vms: Arc<vm::Registry>,
+    /// Immutable private firmware-object factory published once at probe for queue/VM binding.
+    pub(crate) private_factory: object::Factory,
+    /// Immutable validated client aliases mapped into every new user VM without locking `Shared::state`.
+    pub(crate) client_aliases: KVec<vm::ClientAlias>,
 }
 
 impl Gpu {
@@ -741,6 +737,18 @@ impl Gpu {
         // Admission (probe-time checks), then the firmware start to READY.
         let mut power = power::Power::new(dev.as_ref().as_ref())?;
         let admitted = boot::admit(pdev, dev, cfg, res)?;
+        let (performance, _) = board::data::select_named(&admitted.adt.performance).map_err(|e| {
+            dev_err!(
+                dev.as_ref(),
+                "GPU original ADT performance layout rejected: {:?}\n",
+                e
+            );
+            EINVAL
+        })?;
+        power.bind_cooling(
+            dev.as_ref().as_ref(),
+            &performance.frequency[..performance.count],
+        )?;
         let sample_at_startup = admitted.adt.layout.powered.is_some() && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
@@ -757,6 +765,8 @@ impl Gpu {
             [const { AtomicU32::new(0) }; hw::sizes::COMPUTE_UMA_SLOTS],
             GFP_KERNEL,
         )?;
+        let vms = vm::Registry::new()?;
+        let vms_shared = vms.clone();
         let scrub_queue = slots::ScrubQueue::new_boxed()?;
         let shared = Arc::pin_init(
             pin_init!(Shared {
@@ -802,6 +812,7 @@ impl Gpu {
                 scrub_wq,
                 feed,
                 feed_wq,
+                vms: vms_shared,
                 orphan <- new_mutex!(None, "g16::Shared::orphan"),
                 poll <- new_delayed_work!("g16::Shared::poll"),
                 uma_shrink <- new_delayed_work!("g16::Shared::uma_shrink"),
@@ -821,8 +832,8 @@ impl Gpu {
         let (id, max_frequency_khz) = (booted.id, booted.max_frequency_khz);
         let abi = booted.init.abi;
         // The backend: graphs, slots, pools, engine, recovery and VM registry.
-        let firmware = Firmware::start_backend(dev, cfg, booted, &shared, power)?;
-        let vms = firmware.vms.clone();
+        let (firmware, private_factory, client_aliases) =
+            Firmware::start_backend(dev, cfg, booted, &shared, power, vms)?;
         *shared.state.lock() = Some(firmware);
         // The PMP's request for the GPU while its firmware runs, where the device tree names
         // one: macOS holds it from its GPU's start (T6030 PTD request bit 4).
@@ -840,7 +851,8 @@ impl Gpu {
                 ids: Default::default(),
                 shared,
                 uat,
-                vms,
+                private_factory,
+                client_aliases,
             },
             GFP_KERNEL,
         )?;
@@ -879,7 +891,8 @@ impl Firmware {
         mut booted: KBox<boot::Booted>,
         shared: &Arc<Shared>,
         mut power: power::Power,
-    ) -> Result<KBox<Firmware>> {
+        vms: Arc<vm::Registry>,
+    ) -> Result<(KBox<Firmware>, object::Factory, KVec<vm::ClientAlias>)> {
         dev_info!(
             dev.as_ref(),
             "G16: firmware at READY, starting the backend\n"
@@ -887,9 +900,10 @@ impl Firmware {
         power.set_table(booted.init.rows);
         let backend = (|| -> Result<_> {
             let graph_session = graph::Graphs::prepare(&mut booted.objects)?;
+            let mut client_aliases = KVec::with_capacity(hw::sizes::MAX_CLIENT, GFP_KERNEL)?;
+            vm::ClientAlias::collect(&booted.objects, &mut client_aliases)?;
             let slots = slots::Slots::new()?;
             let pools = pools::Pools::new_boxed(dev)?;
-            let vms = vm::Registry::new()?;
             let engine = engine::Engine::new()?;
             let recovery = recovery::Recovery::new()?;
             let render_cmds = resources::RenderCmds::new()?;
@@ -904,9 +918,19 @@ impl Firmware {
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
-            Ok((graph, private_factory, slots, pools, vms, engine, recovery, slot))
+            Ok((
+                graph,
+                private_factory,
+                client_aliases,
+                slots,
+                pools,
+                engine,
+                recovery,
+                slot,
+            ))
         })();
-        let (graph, private_factory, slots, pools, vms, engine, recovery, slot) = match backend {
+        let (graph, private_factory, client_aliases, slots, pools, engine, recovery, slot) =
+            match backend {
             Ok(backend) => backend,
             Err(error) => {
                 dev_err!(
@@ -931,7 +955,6 @@ impl Firmware {
                 cfg,
                 session,
                 init,
-                private_factory,
                 objects,
                 channels,
                 events,
@@ -955,7 +978,7 @@ impl Firmware {
             shared.retain_failed(Retained::Firmware(firmware));
             return Err(error);
         }
-        Ok(firmware)
+        Ok((firmware, private_factory, client_aliases))
     }
 }
 
@@ -1060,7 +1083,7 @@ impl gpu::Gpu for Gpu {
         vm::new_vm(self, kernel_range, file_id, Some(memory.clone()))
     }
     fn vm_closed(&self, vm: &mmu::Vm) {
-        self.vms.close(vm.id());
+        self.shared.vms.close(vm.id());
         self.shared.wake_closed_vm_reclaim();
     }
 

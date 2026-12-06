@@ -447,22 +447,14 @@ mod tests {
             pressure: 96,
             stages: None,
         };
-        // SAFETY: `Attachments` and `drm_asahi_timestamps` contain only integers
-        // for which the all-zero representation is valid.
-        let empty_att: crate::g17::command::Attachments = unsafe { core::mem::zeroed() };
-        // SAFETY: `drm_asahi_timestamps` contains only integers.
-        let empty_ts: kernel::uapi::drm_asahi_timestamps = unsafe { core::mem::zeroed() };
-        let ray_query = crate::g17::fw::render_rt::RayQueryStage::parse_pair(&[]).unwrap();
         for few in [false, true] {
             let mut cmd = Validated::Render {
                 long_job: false,
                 pass: pass(1024, 1, 32, few),
-                ray_query,
+                ray_query: None,
                 resources: None,
                 plan: Some(plan),
                 pair_window: None,
-                attachments: [empty_att; 2],
-                timestamps: [empty_ts; 2],
             };
             let (full, window) =
                 layout_and_window(&cmd, 4, RegisterPrograms::G17P, Some(board)).unwrap();

@@ -18,10 +18,16 @@
 #include <linux/page-flags.h>
 #include <linux/pfn.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #include <linux/soc/apple/pmp.h>
 #include <linux/soc/apple/display.h>
+#include <linux/string.h>
 
 void asahi_g15_sha256(const u8 *data, size_t len, u8 *out);
+void asahi_g15_sha256_update(void *sctx, const u8 *data, size_t len);
+void asahi_g15_sha256_stream(void (*feed)(void *sctx, void *arg),
+			     void *arg, u8 *out);
+void asahi_g15_current_comm(char *buf, size_t len);
 bool asahi_g15_machine(const char *compatible);
 void asahi_g15_hold_power(struct device *dev);
 void asahi_g15_release_power(struct device *dev);
@@ -199,6 +205,22 @@ void asahi_g15_sha256(const u8 *data, size_t len, u8 *out)
 	sha256(data, len, out);
 }
 
+void asahi_g15_sha256_update(void *sctx, const u8 *data, size_t len)
+{
+	sha256_update(sctx, data, len);
+}
+
+/* Streaming SHA-256 for boot-filled TEXT normalization without a second copy. */
+void asahi_g15_sha256_stream(void (*feed)(void *sctx, void *arg),
+			     void *arg, u8 *out)
+{
+	struct sha256_ctx sctx;
+
+	sha256_init(&sctx);
+	feed(&sctx, arg);
+	sha256_final(&sctx, out);
+}
+
 /* Whether the machine carries this compatible (of_machine_is_compatible()). */
 bool asahi_g15_machine(const char *compatible)
 {
@@ -298,4 +320,19 @@ void asahi_g15_reprobe(void)
 	ret = driver_attach(drv);
 	if (ret)
 		pr_err("aurora-g15: activation attach failed: %d\n", ret);
+}
+
+/*
+ * Copy the thread-group leader's comm into a caller-owned buffer via
+ * get_task_comm() instead of reading task_struct::comm through a raw pointer.
+ * A concurrent rename can still yield a mixed name.
+ */
+void asahi_g15_current_comm(char *buf, size_t len)
+{
+	char comm[TASK_COMM_LEN];
+
+	if (!len)
+		return;
+	get_task_comm(comm, current->group_leader);
+	strscpy(buf, comm, len);
 }
