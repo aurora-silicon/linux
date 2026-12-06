@@ -289,6 +289,7 @@ struct apple_nvme {
 	bool final_shutdown;
 	/* This suspend is firmware-driven: ANS will lose power at its end. */
 	bool sleep_stop;
+	bool s2idle_power_off;
 	bool sleep_idled;
 	u32 sleep_csts;
 	/* ANS came back across a sleep, or failed to. reset_work picks these up. */
@@ -409,10 +410,16 @@ static inline void apple_nvme_writeq(struct apple_nvme *anv, u64 value,
 		writeq(value, addr);
 }
 
-unsigned int flush_interval = 1000;
+/*
+ * A non-zero grace period completes a flush that arrives within it at once,
+ * before the data reaches the drive, and sends one flush when the period
+ * ends. A power loss in between loses data the filesystem was told is safe,
+ * so every flush goes to the drive unless the user opts in.
+ */
+static unsigned int flush_interval;
 module_param(flush_interval, uint, 0644);
 MODULE_PARM_DESC(flush_interval,
-		 "Grace period in msecs between flushes (ignored on post-M4 ANS)");
+		 "Grace period in msecs between flushes; a non-zero value acknowledges flushes before they reach the drive (default 0, read when the controller probes, ignored on post-M4 ANS)");
 
 /*
  * Stop ANS for a deep sleep on a controller whose sleep path was never run. Off by default:
@@ -422,6 +429,11 @@ static bool sleep_untested;
 module_param(sleep_untested, bool, 0444);
 MODULE_PARM_DESC(sleep_untested,
 		 "Stop ANS for a deep sleep where that path is untested (default 0)");
+
+static bool s2idle_power_off = true;
+module_param(s2idle_power_off, bool, 0644);
+MODULE_PARM_DESC(s2idle_power_off,
+		 "Post-M4: full ANS + APCIe power-off during s2idle after CC.SHN (default Y; 0644 opt-out)");
 
 static_assert(sizeof(struct nvme_command) == 64);
 static_assert(sizeof(struct apple_nvmmu_tcb) == 128);
@@ -1148,6 +1160,11 @@ bad_sgl:
 	WARN(DO_ONCE(apple_nvme_print_sgl, iod->sg, iod->nents),
 	     "Invalid SGL for payload:%d nents:%d\n", blk_rq_payload_bytes(req),
 	     iod->nents);
+	if (iod->npages == 0)
+		dma_pool_free(anv->prp_small_pool, list[0], iod->first_dma);
+	else if (iod->npages > 0)
+		apple_nvme_free_prps(anv, req);
+	iod->npages = -1;
 	return BLK_STS_IOERR;
 }
 
@@ -3409,9 +3426,18 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 		anv->crypto_profile.dev = dev;
 	}
 
+	/*
+	 * ANS acknowledges a Write with FUA set while the data is still only in
+	 * its volatile cache: on T8112 FUA writes acknowledged up to ~360 ms
+	 * before an abrupt reset were gone after it, and on T8140 an fsynced
+	 * overwrite reverted the same way, as on T8132. Every ANS is treated
+	 * the same, so the block layer follows each FUA write with a flush.
+	 * The T6050 sleep checks for this quirk in ctrl.quirks.
+	 */
 	ret = nvme_init_ctrl(&anv->ctrl, anv->dev, &nvme_ctrl_ops,
 			     NVME_QUIRK_SKIP_CID_GEN | NVME_QUIRK_IDENTIFY_CNS |
-			     NVME_QUIRK_ADMIN_PAGE_ALIGN | anv->hw->quirks);
+			     NVME_QUIRK_ADMIN_PAGE_ALIGN | NVME_QUIRK_BROKEN_FUA |
+			     anv->hw->quirks);
 	if (ret) {
 		dev_err_probe(dev, ret, "Failed to initialize nvme_ctrl");
 		goto out_detach_genpd;
@@ -3689,6 +3715,15 @@ static int apple_nvme_resume_early(struct device *dev)
 	anv->sleep_idled = false;
 	if (anv->sleep_stop)
 		apple_sleep_coproc_set_ready(dev, false);
+	if (!pm_resume_via_firmware()) {
+		if (apple_sleep_s2idle_ans_failed()) {
+			dev_crit(dev, "ANS restart skipped: APCIe/ANS power-up failed\n");
+			anv->sleep_failed = true;
+			return 0;
+		}
+		if (anv->sart)
+			apple_sart_restore(anv->sart);
+	}
 	/* Its link doesn't come up with the pins as the sleep left them. */
 	apple_sleep_restore_pins();
 	/* macOS writes the SART's entries back again right before the run bit. */
@@ -3697,7 +3732,10 @@ static int apple_nvme_resume_early(struct device *dev)
 
 	dev_dbg(dev, "ANS: restarting after the sleep, CPU control %#x\n", readl(control));
 	anv->sleep_run_time = ktime_get();
-	ret = apple_rtkit_sleep_return_start(anv->rtk, control);
+	if (pm_resume_via_firmware())
+		ret = apple_rtkit_sleep_return_start(anv->rtk, control);
+	else
+		ret = apple_rtkit_power_cycled_return_start(anv->rtk, control);
 	if (ret) {
 		dev_crit(dev, "ANS restart after sleep failed: %d\n", ret);
 		anv->sleep_failed = true;
@@ -3757,6 +3795,10 @@ static int apple_nvme_resume(struct device *dev)
 			return 0;
 		if (anv->sleep_stop)
 			apple_sleep_coproc_set_ready(dev, false);
+		if (anv->s2idle_power_off) {
+			apple_sleep_s2idle_arm_ans(dev, false);
+			anv->s2idle_power_off = false;
+		}
 		anv->sleep_idled = false;
 		anv->sleep_stop = false;
 		/*
@@ -3850,6 +3892,16 @@ static bool apple_nvme_sleep_wanted(struct apple_nvme *anv)
 	       apple_rtkit_is_running(anv->rtk);
 }
 
+static bool apple_nvme_s2idle_power_off_wanted(struct apple_nvme *anv)
+{
+	return READ_ONCE(s2idle_power_off) && anv->sleep_registered &&
+	       anv->hw->sleep_traced && anv->hw->sleep_shn &&
+	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE && !pm_suspend_via_firmware() &&
+	       nvme_ctrl_state(&anv->ctrl) == NVME_CTRL_LIVE && anv->owns_rtkit &&
+	       apple_rtkit_is_running(anv->rtk) &&
+	       apple_sleep_s2idle_can_power_off_ans();
+}
+
 /*
  * As macOS sends it, from its power-state change during the device suspend: the shutdown
  * notification, waited for with interrupts on for as long as macOS allows (35 s). The
@@ -3883,6 +3935,8 @@ static int apple_nvme_sleep_send_shn(struct apple_nvme *anv)
 static int apple_nvme_suspend(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
+	bool s2idle_pwroff = false;
+	bool do_shn = false;
 	int ret;
 
 	if (anv->hw->m5_sleep && pm_suspend_target_state == PM_SUSPEND_MEM &&
@@ -3893,10 +3947,13 @@ static int apple_nvme_suspend(struct device *dev)
 		/* A sleep right after a wake, as from a dark wake: let that reset finish first. */
 		flush_work(&anv->ctrl.reset_work);
 		anv->sleep_stop = apple_nvme_sleep_wanted(anv);
+		anv->s2idle_power_off = false;
+		s2idle_pwroff = !anv->sleep_stop && apple_nvme_s2idle_power_off_wanted(anv);
+		do_shn = anv->sleep_stop || s2idle_pwroff;
 		anv->sleep_idled = false;
 		anv->sleep_failed = false;
 		anv->sleep_restarted = false;
-		if (anv->sleep_stop) {
+		if (do_shn) {
 			ret = apple_nvme_sleep_flush(anv);
 			if (ret) {
 				dev_err(dev, "refusing to sleep: flush failed: %d\n", ret);
@@ -3910,7 +3967,7 @@ static int apple_nvme_suspend(struct device *dev)
 		}
 		WRITE_ONCE(anv->suspended, true);
 	}
-	if (anv->sleep_stop) {
+	if (do_shn) {
 		anv->sleep_failed = apple_nvme_sleep_quiesce(anv);
 	} else {
 		ret = apple_nvme_disable(anv, true);
@@ -3933,7 +3990,7 @@ static int apple_nvme_suspend(struct device *dev)
 			nvme_try_sched_reset(&anv->ctrl);
 			return -EIO;
 		}
-		if (anv->sleep_stop && apple_nvme_sleep_send_shn(anv)) {
+		if (do_shn && apple_nvme_sleep_send_shn(anv)) {
 			dev_err(dev, "refusing to sleep: NVMe shutdown notification didn't complete\n");
 			anv->sleep_stop = false;
 			WRITE_ONCE(anv->suspended, false);
@@ -3943,6 +4000,12 @@ static int apple_nvme_suspend(struct device *dev)
 		if (anv->sleep_stop) {
 			apple_sleep_coproc_set_ready(dev, true);
 			dev_dbg(dev, "NVMe suspended for a sleep\n");
+		} else if (s2idle_pwroff) {
+			if (anv->sart)
+				apple_sart_save_now(anv->sart);
+			anv->s2idle_power_off = true;
+			apple_sleep_s2idle_arm_ans(dev, true);
+			dev_dbg(dev, "NVMe armed for s2idle ANS power-off\n");
 		}
 		return 0;
 	}
@@ -4051,8 +4114,6 @@ static const struct apple_nvme_hw apple_nvme_t8132_hw = {
 	.sleep_epmap_last_mask = BIT(0),
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
-	/* Explicit flushes are required for writes to survive a reset on J713. */
-	.quirks = NVME_QUIRK_BROKEN_FUA,
 };
 
 static const struct apple_nvme_hw apple_nvme_t8140_hw = {
@@ -4064,12 +4125,6 @@ static const struct apple_nvme_hw apple_nvme_t8140_hw = {
 	.sleep_epmap_last_mask = BIT(0),
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
-	/*
-	 * An fsynced overwrite completed and later reverted after an abrupt
-	 * reset; explicit flushes persisted the preceding data. Let the block
-	 * layer follow each FUA write with a flush.
-	 */
-	.quirks = NVME_QUIRK_BROKEN_FUA,
 };
 
 /*
@@ -4086,7 +4141,6 @@ static const struct apple_nvme_hw apple_nvme_t8142_hw = {
 	.sleep_epmap_last_mask = BIT(0),
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
-	.quirks = NVME_QUIRK_BROKEN_FUA,
 };
 
 /*
@@ -4121,8 +4175,7 @@ static const struct apple_nvme_hw apple_nvme_t6050_hw = {
 	.lsq_in_nvmmu = true,
 	.reset_optional = true,
 	.max_queue_depth = 64,
-	/* FUA is not shown durable on this ANS: flush instead. */
-	.quirks = NVME_QUIRK_NO_APST | NVME_QUIRK_BROKEN_FUA,
+	.quirks = NVME_QUIRK_NO_APST,
 };
 
 /*
@@ -4138,7 +4191,6 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 	.secure_reg_layout = true,
 	.shutdown_notify = true,
 	.max_queue_depth = 64,
-	.quirks = NVME_QUIRK_BROKEN_FUA,
 };
 
 static const struct of_device_id apple_nvme_of_match[] = {
