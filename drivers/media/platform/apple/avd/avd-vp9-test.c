@@ -223,12 +223,44 @@ static void avd_vp9_inter_prob_adapt_test(struct kunit *test)
 	KUNIT_EXPECT_NE(test, tx16[0][0], 0);
 }
 
+static void avd_vp9_error_done_preserves_last_test(struct kunit *test)
+{
+	bool last_preserved = false, seg_reset_preserved = false;
+	bool done_updates_last = false;
+
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_error_done_preserves_last(&last_preserved,
+								&seg_reset_preserved,
+								&done_updates_last),
+			0);
+	KUNIT_EXPECT_TRUE(test, last_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_reset_preserved);
+	KUNIT_EXPECT_TRUE(test, done_updates_last);
+}
+
+static void avd_vp9_bad_tiles_preserves_state_test(struct kunit *test)
+{
+	bool fctx_preserved = false, seg_preserved = false;
+	int run_ret = 0;
+
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_bad_tiles_preserves_state(&run_ret,
+								&fctx_preserved,
+								&seg_preserved),
+			0);
+	KUNIT_EXPECT_EQ(test, run_ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, fctx_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_preserved);
+}
+
 static struct kunit_case avd_vp9_test_cases[] = {
 	KUNIT_CASE(avd_vp9_frame_fits_test),
 	KUNIT_CASE(avd_vp9_try_frame_size_test),
 	KUNIT_CASE_PARAM(avd_vp9_tiling_test, avd_vp9_tiling_gen_params),
 	KUNIT_CASE_PARAM(avd_vp9_tiles_test, avd_vp9_tiles_gen_params),
 	KUNIT_CASE(avd_vp9_inter_prob_adapt_test),
+	KUNIT_CASE(avd_vp9_error_done_preserves_last_test),
+	KUNIT_CASE(avd_vp9_bad_tiles_preserves_state_test),
 	{}
 };
 
