@@ -922,13 +922,16 @@ void pm_system_cancel_wakeup(void)
  * Only for suspend-to-RAM and standby, from the platform's suspend callbacks
  * (struct platform_suspend_ops, .prepare onwards): suspend-to-idle leaves
  * s2idle_loop() only once pm_wakeup_pending() returns true, so a hold is
- * refused there. The PM core lets go at the end of suspend_devices_and_enter(),
- * after .end, should the platform not have done so.
+ * refused there. Should the platform not have let go, the PM core does after
+ * .finish, before it decides whether the wake may stay dark, and again after
+ * .end.
  *
- * The flag is not under events_lock: the platform sets and clears it on the
- * CPU that runs the transition, and it is read with READ_ONCE(). A check on
- * another CPU that still reads it held just after the release returns false,
- * as it would have while held; the event stays registered for the next check.
+ * The flag is not under events_lock. The platform lets go in .enter, with the
+ * other CPUs offline and interrupts off, so no check on another CPU comes
+ * between its release and its own check; or on a path where the suspend has
+ * already failed, and the wake is a full one anyway. A check on another CPU
+ * that still reads it held just after the release returns false, as it would
+ * have while held; the event stays registered for the next check.
  * After letting go, the platform calls pm_wakeup_pending() itself, on the same
  * CPU, to see what came meanwhile.
  *

@@ -520,6 +520,8 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
  Platform_finish:
 	platform_resume_finish(state);
+	/* Held wakeup events count again before the dark-wake check. */
+	pm_wakeup_hold(false);
 	return error;
 }
 
