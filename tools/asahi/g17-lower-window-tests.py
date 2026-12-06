@@ -66,10 +66,10 @@ def sources(mutation):
             '        let backing = alloc.lower_in(\n            window.range(),',
             '        let backing = alloc.lower_in(\n            alloc.uat.kernel_lower_dynamic_range(),')
     elif mutation == 'window-in-band':
-        sub('mmu.rs', '(), size, UAT_PGSZ as u64, 0, start, floor, mm::InsertMode::Low)',
-            '(), size, UAT_PGSZ as u64, 0, start, self.kernel_lower_dynamic_range().end, mm::InsertMode::Low)')
+        sub('mmu.rs', '(), size, UAT_PGSZ as u64, 0, self.start, floor, mm::InsertMode::Low)',
+            '(), size, UAT_PGSZ as u64, 0, self.start, u64::MAX, mm::InsertMode::Low)')
     elif mutation == 'band-over-window':
-        sub('mmu.rs', '        if ledger.windows.first_overlap(floor..ledger.floor)?.is_some() {', '        if false {')
+        sub('mmu.rs', '        if self.windows.first_overlap(floor..self.floor)?.is_some() {', '        if false {')
     elif mutation == 'create-reserves':
         sub('g17/runtime.rs', '        let context = Arc::new(\n            Context::new(',
             '        let _budget = uat.reserve_lower_budget(1)?;\n        let context = Arc::new(\n            Context::new(')
@@ -125,11 +125,11 @@ def check(files):
     guard, take = budget_fn.find('if budget.is_none()'), budget_fn.find('reserve_lower_budget(')
     if guard < 0 or take < 0 or guard > take:
         fail('g17/context.rs', 'an owner\'s band budget can be replaced')
-    window_fn = fn_body(code['mmu.rs'], 'reserve_lower_window') or ''
-    if 'start, floor, mm::InsertMode::Low' not in window_fn:
+    window_fn = fn_body(code['mmu.rs'], 'reserve_window') or ''
+    if 'self.start, floor, mm::InsertMode::Low' not in window_fn:
         fail('mmu.rs', 'a window can be placed in the band of small objects')
-    band_fn = fn_body(code['mmu.rs'], 'reserve_lower_budget') or ''
-    if 'ledger.windows.first_overlap(floor..ledger.floor)?.is_some()' not in band_fn:
+    band_fn = fn_body(code['mmu.rs'], 'reserve_budget') or ''
+    if 'self.windows.first_overlap(floor..self.floor)?.is_some()' not in band_fn:
         fail('mmu.rs', 'the band can grow over a window')
 
     submit = fn_body(code['g17/queue/mod.rs'], 'submit') or ''

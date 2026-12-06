@@ -270,14 +270,14 @@ enum PageLayout {
 
 /// A span of the lower pool region that one free-list backing is placed in
 /// ([`mmu::Uat::reserve_lower_window`]). Giving one back may let a refused
-/// placement fit ([`lower_pressure`]).
-pub(crate) struct Window(mmu::LowerWindow);
+/// placement fit ([`lower_pressure`]). `None` only while it is dropped.
+pub(crate) struct Window(Option<mmu::LowerWindow>);
 
 impl Window {
     /// The span for backing of `size` bytes and its guard page.
     pub(crate) fn reserve(uat: &mmu::Uat, size: usize) -> Result<Self> {
         let span = size.checked_add(mmu::UAT_PGSZ).ok_or(EOVERFLOW)? as u64;
-        uat.reserve_lower_window(span).map(Self).map_err(|error| {
+        uat.reserve_lower_window(span).map(|window| Self(Some(window))).map_err(|error| {
             if error == ENOSPC { super::capacity::refused(super::capacity::Site::LowerVa) } else { error }
         })
     }
@@ -289,12 +289,14 @@ impl Window {
         blocks.checked_mul(FREE_LIST_BLOCK_SIZE).and_then(|bytes| bytes.checked_add(TABLE_SIZE)).ok_or(EOVERFLOW)
     }
     pub(crate) fn range(&self) -> core::ops::Range<u64> {
-        self.0.range()
+        self.0.as_ref().map_or(0..0, mmu::LowerWindow::range)
     }
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
+        // Free the span first: a refused placement that sees this may retry into it.
+        drop(self.0.take());
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
 }
