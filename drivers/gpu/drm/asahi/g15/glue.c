@@ -18,10 +18,16 @@
 #include <linux/page-flags.h>
 #include <linux/pfn.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #include <linux/soc/apple/pmp.h>
 #include <linux/soc/apple/display.h>
+#include <linux/string.h>
 
 void asahi_g15_sha256(const u8 *data, size_t len, u8 *out);
+void asahi_g15_sha256_update(void *sctx, const u8 *data, size_t len);
+void asahi_g15_sha256_stream(void (*feed)(void *sctx, void *arg),
+			     void *arg, u8 *out);
+void asahi_g15_current_comm(char *buf, size_t len);
 bool asahi_g15_board(void);
 bool asahi_g15_machine(const char *compatible);
 void asahi_g15_hold_power(struct device *dev);
@@ -161,7 +167,7 @@ int asahi_g15_display_prepare(struct device *dev)
 		return ret;
 	np = of_find_compatible_node(NULL, NULL, "apple,t6031-display-subsystem");
 	if (!np || !of_device_is_available(np))
-		dev_info_once(dev, "G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff, and apple_t6031_display.enable=1 except on the J516C)\n");
+		dev_info_once(dev, "G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff)\n");
 	else
 		dev_info_once(dev, "G15: waiting for the T6031 native display to come up: the GPU firmware starts only after the display is published\n");
 	of_node_put(np);
@@ -200,6 +206,22 @@ void asahi_g15_pmp_put(struct device *dev)
 void asahi_g15_sha256(const u8 *data, size_t len, u8 *out)
 {
 	sha256(data, len, out);
+}
+
+void asahi_g15_sha256_update(void *sctx, const u8 *data, size_t len)
+{
+	sha256_update(sctx, data, len);
+}
+
+/* Streaming SHA-256 for boot-filled TEXT normalization without a second copy. */
+void asahi_g15_sha256_stream(void (*feed)(void *sctx, void *arg),
+			     void *arg, u8 *out)
+{
+	struct sha256_ctx sctx;
+
+	sha256_init(&sctx);
+	feed(&sctx, arg);
+	sha256_final(&sctx, out);
 }
 
 /* Whether this is a J514S/J516S T6030 board. */
@@ -309,4 +331,19 @@ void asahi_g15_reprobe(void)
 	ret = driver_attach(drv);
 	if (ret)
 		pr_err("aurora-g15: activation attach failed: %d\n", ret);
+}
+
+/*
+ * Copy the thread-group leader's comm into a caller-owned buffer via
+ * get_task_comm() instead of reading task_struct::comm through a raw pointer.
+ * A concurrent rename can still yield a mixed name.
+ */
+void asahi_g15_current_comm(char *buf, size_t len)
+{
+	char comm[TASK_COMM_LEN];
+
+	if (!len)
+		return;
+	get_task_comm(comm, current->group_leader);
+	strscpy(buf, comm, len);
 }

@@ -244,7 +244,7 @@
 	};
 };
 
-&typec2 {
+&atc0_typec {
 	ports {
 		port@2 {
 			reg = <2>;

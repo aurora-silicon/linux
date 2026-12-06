@@ -293,16 +293,20 @@ impl super::QueueInner::ver {
         let buffer = &self.buffer;
         let notifier = self.notifier.clone();
 
-        let scene = buffer.new_scene(kalloc, &tile_info)?;
+        let (scratch_done, scene) = buffer.new_scene(kalloc, &tile_info, Some(&self.scene_pool))?;
         // `new_scene()` records `last_token` when binding a fresh slot, so a later failure in this
         // function would drop the scene and hide `rebind()` from the next render. Latch the init
         // requirement now; `Queue::submit()` clears it only once the job is pushed.
         if scene.rebind() {
             *tvb_init_pending = true;
         }
+        // Unpack completion handles ahead of `Arc::new(scene, ...)` so an early error drops the
+        // scene while its handles are still alive and does not close the pool.
+        let (vtx_scratch_done, frag_scratch_done) =
+            scratch_done.expect("pooled scene without completion handles");
         let scene = Arc::new(scene, GFP_KERNEL)?;
 
-        let vm_bind = job.vm_bind.clone();
+        let vm_bind = job.vm_bind.as_ref().clone();
 
         mod_dev_dbg!(
             self.dev,
@@ -457,6 +461,13 @@ impl super::QueueInner::ver {
         // Always allow preemption at the UAPI level
         let no_preemption = false;
 
+        // Bind `aux_fb_done` ahead of `aux_fb` and `frag` so an early error before
+        // `frag_job.add_cb()` drops `aux_fb` while its completion handle is still alive.
+        let (aux_fb_done, aux_fb) = {
+            let (buf, done) = self.aux_fb_pool.get(&self.ualloc, 0x8000, b"AXFB")?;
+            (done, buf)
+        };
+
         mod_dev_dbg!(self.dev, "[Submission {}] Create Frag\n", id);
         let frag = GpuObject::new_init_prealloc(
             kalloc.gpu_ro.alloc_object()?,
@@ -595,7 +606,7 @@ impl super::QueueInner::ver {
                     notifier,
                     scene,
                     vm_bind,
-                    aux_fb: self.ualloc.lock().array_empty_tagged(0x8000, b"AXFB")?,
+                    aux_fb,
                     timestamps,
                     user_timestamps: frg_user_timestamps,
                 })
@@ -937,6 +948,8 @@ impl super::QueueInner::ver {
             if let Some(err) = error {
                 fence.set_error(err.into());
             } else {
+                aux_fb_done.completed();
+                frag_scratch_done.completed();
                 usage_timestamps.with(|raw, _| {
                     usage.add(
                         crate::usage::Engine::Fragment,
@@ -1383,6 +1396,7 @@ impl super::QueueInner::ver {
             if let Some(err) = error {
                 fence.set_error(err.into())
             } else {
+                vtx_scratch_done.completed();
                 usage_timestamps.with(|raw, _| {
                     usage.add(
                         crate::usage::Engine::Vertex,
