@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * J813 USB-C ports: the ACIO0 (front) and ACIO1 (rear) routers and their
+ * PCIe-C tunnels.
+ */
+
+#include "t8142-usb4.dtsi"
+
+&{/soc} {
+	pinctrl_aop: pinctrl@390824000 {
+		compatible = "apple,t8142-pinctrl", "apple,t8140-pinctrl", "apple,t8103-pinctrl";
+		reg = <0x3 0x90824000 0x0 0x4000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_aop 0 0 77>;
+		apple,npins = <77>;
+
+		/* Only LSTX pins 19 and 21 are ours; the AOP owns the rest of this bank. */
+		gpio-reserved-ranges = <0 19>, <20 1>, <22 55>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 483 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 484 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 485 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 486 IRQ_TYPE_LEVEL_HIGH>;
+		apple,irq-group-base = <3>;
+
+		acio0_lstx_pins: acio0-lstx-pins {
+			pinmux = <0x10013>;
+		};
+
+		acio1_lstx_pins: acio1-lstx-pins {
+			pinmux = <0x10015>;
+		};
+	};
+};
+
+&acio0 {
+	pinctrl-0 = <&acio0_lstx_pins>;
+	pinctrl-names = "lstx";
+	lstx-gpios = <&pinctrl_aop 19 GPIO_ACTIVE_HIGH>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			acio0_tbt: endpoint {
+				remote-endpoint = <&typec0_usb4>;
+			};
+		};
+	};
+};
+
+&acio1 {
+	pinctrl-0 = <&acio1_lstx_pins>;
+	pinctrl-names = "lstx";
+	lstx-gpios = <&pinctrl_aop 21 GPIO_ACTIVE_HIGH>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			acio1_tbt: endpoint {
+				remote-endpoint = <&typec1_usb4>;
+			};
+		};
+	};
+};
+
+/* Port 3 of each connector is the board's DisplayPort alternate-mode route. */
+&typec0 {
+	ports {
+		port@4 {
+			reg = <4>;
+			typec0_usb4: endpoint {
+				remote-endpoint = <&acio0_tbt>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@4 {
+			reg = <4>;
+			typec1_usb4: endpoint {
+				remote-endpoint = <&acio1_tbt>;
+			};
+		};
+	};
+};
+
+/*
+ * SoC-invariant ATC3 USB PMGR chain and DART wiring for dwc3_3_dart,
+ * matching t8142-j704-usb.dtsi and ADT /arm-io/pmgr (ATC3_COMMON 0x2e0,
+ * ATC3_USB_AON 0xf8, ATC3_USB 0x100). All four nodes stay disabled on
+ * J813/J815.
+ */
+&pmgr {
+	ps_atc3_common: power-controller@2e0 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x2e0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc3-common";
+		status = "disabled";
+	};
+};
+
+&pmgr_nub {
+	ps_atc3_usb_aon: power-controller@f8 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xf8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc3-usb-aon";
+		status = "disabled";
+	};
+
+	ps_atc3_usb: power-controller@100 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x100 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_atc3_common>, <&ps_atc3_usb_aon>;
+		label = "atc3-usb";
+		status = "disabled";
+	};
+};
+
+&dwc3_3_dart {
+	power-domains = <&ps_atc3_usb>;
+	apple,dma-range = <0x100 0x4000 0 0xffff0000>;
+};

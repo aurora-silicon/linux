@@ -3,6 +3,8 @@
 
 #include <linux/math.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 
 #include <media/media-device.h>
@@ -74,7 +76,8 @@ static bool isp_p010_buffer_matches(const struct isp_format *fmt,
  * the fourth section opens with the frame's exposure: the integration time in
  * microseconds (le32 at 0) and the total sensor gain in 1/256 steps, 256 for
  * unity (le16 at 6). Observed on T6040 and T8140 with AE converging under a
- * fixed scene and with the frame rate capping the integration time.
+ * fixed scene and with the frame rate capping the integration time, and the
+ * same on the T8122 running 27.2 firmware.
  */
 #define ISP_META_SECTIONS		0x10
 #define ISP_META_SECTION_EXPOSURE	3
@@ -772,12 +775,68 @@ static struct isp_preset *isp_select_preset(struct apple_isp *isp, u32 width,
 }
 
 /*
+ * macOS labels older FaceTime HD cameras "FaceTime HD Camera" and newer
+ * Center Stage cameras "<Mac model> Camera" (for example "MacBook Pro
+ * Camera" or "MacBook Air Camera"), derived from the machine's model family.
+ */
+static void apple_isp_format_card_name(const char *model, bool center_stage,
+				       char *out, size_t len)
+{
+	static const char prefix[] = "Apple ";
+	static const char suffix[] = " Camera";
+	const char *paren;
+	size_t n;
+
+	if (!center_stage || !model || !*model) {
+		strscpy(out, APPLE_ISP_CARD_NAME, len);
+		return;
+	}
+
+	if (!strncmp(model, prefix, sizeof(prefix) - 1))
+		model += sizeof(prefix) - 1;
+	while (*model == ' ')
+		model++;
+
+	paren = strchr(model, '(');
+	n = paren ? (size_t)(paren - model) : strlen(model);
+	while (n > 0 && model[n - 1] == ' ')
+		n--;
+
+	if (!n || n + sizeof(suffix) > len) {
+		strscpy(out, APPLE_ISP_CARD_NAME, len);
+		return;
+	}
+
+	snprintf(out, len, "%.*s%s", (int)n, model, suffix);
+}
+
+static bool apple_isp_is_center_stage(struct apple_isp *isp)
+{
+	return isp->center_stage ||
+	       (isp->camera_detected &&
+		isp_get_current_format(isp)->version == 0x958);
+}
+
+/*
  * V4L2 ioctl section
  */
 static int isp_vidioc_querycap(struct file *file, void *priv,
 			       struct v4l2_capability *cap)
 {
-	strscpy(cap->card, APPLE_ISP_CARD_NAME, sizeof(cap->card));
+	struct apple_isp *isp = video_drvdata(file);
+	struct device_node *root = NULL;
+	const char *model = NULL;
+	bool center_stage = apple_isp_is_center_stage(isp);
+
+	if (center_stage) {
+		root = of_find_node_by_path("/");
+		if (root)
+			of_property_read_string(root, "model", &model);
+	}
+
+	apple_isp_format_card_name(model, center_stage,
+				   cap->card, sizeof(cap->card));
+	of_node_put(root);
 	strscpy(cap->driver, APPLE_ISP_DEVICE_NAME, sizeof(cap->driver));
 
 	return 0;
@@ -1242,12 +1301,12 @@ int apple_isp_setup_video(struct apple_isp *isp)
 		}
 	}
 
-	media_device_init(&isp->mdev);
-	isp->v4l2_dev.mdev = &isp->mdev;
-	isp->mdev.ops = &isp_media_device_ops;
 	isp->mdev.dev = isp->dev;
 	strscpy(isp->mdev.model, APPLE_ISP_DEVICE_NAME,
 		sizeof(isp->mdev.model));
+	media_device_init(&isp->mdev);
+	isp->v4l2_dev.mdev = &isp->mdev;
+	isp->mdev.ops = &isp_media_device_ops;
 
 	err = media_device_register(&isp->mdev);
 	if (err) {

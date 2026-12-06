@@ -21,6 +21,10 @@
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
 enum {
 	APPLE_RTKIT_PWR_STATE_OFF = 0x00, /* power off, cannot be restarted */
 	APPLE_RTKIT_PWR_STATE_SLEEP = 0x01, /* sleeping, can be restarted */
@@ -83,9 +87,11 @@ enum {
 
 #define APPLE_RTKIT_SYSLOG_TYPE GENMASK_ULL(59, 52)
 
-/* unknown ioreport messages, must be ACKed or the co-processor will hang */
+/* IOReport message types: sample trigger/reply (0x4), legend/init notifications (0x8/0xc) */
+#define APPLE_RTKIT_IOREPORT_SAMPLE 0x4
 #define APPLE_RTKIT_IOREPORT_UNKNOWN1 0x8
 #define APPLE_RTKIT_IOREPORT_UNKNOWN2 0xc
+#define APPLE_RTKIT_IOREPORT_TIMEOUT_MS 1000
 
 #define APPLE_RTKIT_SYSLOG_LOG 5
 
@@ -143,6 +149,17 @@ enum {
 /* Default wait for each handshake reply, see apple_rtkit_set_handshake_timeout() */
 #define APPLE_RTKIT_HANDSHAKE_TIMEOUT_MS 1000
 
+/* Keep the sleep RX hold with the RTKit allocation. */
+struct apple_rtkit_private {
+	struct apple_rtkit rtk;
+	bool rx_held;
+};
+
+static struct apple_rtkit_private *apple_rtkit_private(struct apple_rtkit *rtk)
+{
+	return container_of(rtk, struct apple_rtkit_private, rtk);
+}
+
 struct apple_rtkit_rx_work {
 	struct apple_rtkit *rtk;
 	u8 ep;
@@ -179,10 +196,34 @@ static bool apple_rtkit_needs_coreanalytics(struct apple_rtkit *rtk)
 	return rtk->ops->flags & APPLE_RTKIT_NEEDS_COREANALYTICS;
 }
 
+/*
+ * Endpoint 7 carries CoreAnalytics, or the auxiliary buffer of registry-v2 PMP
+ * firmware. The endpoint map starts it, and the dispatcher serves it, only then.
+ */
+static bool apple_rtkit_ep7_served(struct apple_rtkit *rtk)
+{
+	return rtk->pmp_registry_v2 || apple_rtkit_needs_coreanalytics(rtk);
+}
+
 static bool apple_rtkit_firmware_owns_crashlog(struct apple_rtkit *rtk)
 {
 	return rtk->ops->flags & APPLE_RTKIT_FIRMWARE_OWNED_CRASHLOG;
 }
+
+/*
+ * Whether RTKit maps a crash log the firmware placed at its own address: one rule for
+ * the buffer request on an endpoint the firmware announced and for the crash report on
+ * one it left out of its map. Not when the client says the firmware owns that buffer
+ * (taken unmapped) or sets placed buffers up itself (shmem_setup); otherwise it is
+ * mapped if apple_dart_fw_range() accepts it (apple_rtkit_crashlog_map()).
+ */
+static bool apple_rtkit_maps_placed_crashlog(struct apple_rtkit *rtk)
+{
+	return !apple_rtkit_firmware_owns_crashlog(rtk) &&
+	       !rtk->ops->shmem_setup && !rtk->ops->shmem_setup_ep;
+}
+
+static int apple_rtkit_crashlog_map(struct apple_rtkit *rtk, u64 msg);
 
 /* The crashlog endpoint is started while the endpoint map is handled. */
 static bool apple_rtkit_early_crashlog(struct apple_rtkit *rtk)
@@ -426,7 +467,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 			break;
 
 		case APPLE_RTKIT_EP_COREANALYTICS:
-			if (!rtk->pmp_registry_v2 && !apple_rtkit_needs_coreanalytics(rtk))
+			if (!apple_rtkit_ep7_served(rtk))
 				break;
 			fallthrough;
 
@@ -481,7 +522,7 @@ static void apple_rtkit_management_rx_iop_pwr_ack(struct apple_rtkit *rtk,
 
 	dev_dbg(rtk->dev, "RTKit: IOP power state transition: 0x%x -> 0x%x\n",
 		rtk->iop_power_state, new_state);
-	rtk->iop_power_state = new_state;
+	WRITE_ONCE(rtk->iop_power_state, new_state);
 
 	/*
 	 * A retained wake: a co-processor may report QUIESCED when it starts
@@ -551,18 +592,16 @@ static void apple_rtkit_management_rx(struct apple_rtkit *rtk, u64 msg)
 		dev_dbg(rtk->dev, "RTKit: co-processor idle: 0x%llx\n", msg);
 		break;
 	default:
-		dev_warn(
+		dev_warn_ratelimited(
 			rtk->dev,
 			"RTKit: unknown management message: 0x%llx (type: 0x%02x)\n",
 			msg, type);
 	}
 }
 
-static int apple_rtkit_alloc_shmem(struct apple_rtkit *rtk, u8 ep,
-				   struct apple_rtkit_shmem *buffer)
+static int apple_rtkit_alloc_first_shmem(struct apple_rtkit *rtk, u8 ep,
+					 struct apple_rtkit_shmem *buffer)
 {
-	if (READ_ONCE(rtk->ans_hold))
-		return apple_rtkit_ans_fail(rtk, -EBUSY);
 	/* The crash log's buffer is asked for only at a crash: serve it after a strict restart too. */
 	if (READ_ONCE(rtk->strict_retained_buffers) && ep != APPLE_RTKIT_EP_CRASHLOG)
 		return -EPROTO;
@@ -575,6 +614,14 @@ static int apple_rtkit_alloc_shmem(struct apple_rtkit *rtk, u8 ep,
 	buffer->buffer = dma_alloc_coherent(rtk->dev, buffer->size,
 					    &buffer->iova, GFP_KERNEL);
 	return buffer->buffer ? 0 : -ENOMEM;
+}
+
+static int apple_rtkit_alloc_shmem(struct apple_rtkit *rtk, u8 ep,
+				   struct apple_rtkit_shmem *buffer)
+{
+	if (READ_ONCE(rtk->ans_hold))
+		return apple_rtkit_ans_fail(rtk, -EBUSY);
+	return apple_rtkit_alloc_first_shmem(rtk, ep, buffer);
 }
 
 static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
@@ -636,6 +683,14 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 		return apple_rtkit_send_message(rtk, ep, msg, NULL, false);
 	}
 
+	if (ep == APPLE_RTKIT_EP_CRASHLOG && request.iova &&
+	    apple_rtkit_maps_placed_crashlog(rtk)) {
+		err = apple_rtkit_crashlog_map(rtk, msg);
+		if (err)
+			goto error;
+		return 0;
+	}
+
 	if ((rtk->ops->flags & APPLE_RTKIT_FIRMWARE_OWNED_LOGS) && request.iova &&
 	    (ep == APPLE_RTKIT_EP_SYSLOG || ep == APPLE_RTKIT_EP_OSLOG)) {
 		*buffer = request;
@@ -650,7 +705,8 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 		goto error;
 	}
 
-	err = apple_rtkit_alloc_shmem(rtk, ep, &request);
+	/* The endpoint has no buffer yet: a first one replaces nothing the ANS hold protects */
+	err = apple_rtkit_alloc_first_shmem(rtk, ep, &request);
 	if (err)
 		goto error;
 	*buffer = request;
@@ -911,7 +967,7 @@ static void apple_rtkit_coreanalytics_rx(struct apple_rtkit *rtk, u64 msg)
 					       reply, NULL, false);
 		break;
 	default:
-		dev_warn(rtk->dev, "RTKit: Unknown CoreAnalytics message: %llx\n", msg);
+		dev_warn_ratelimited(rtk->dev, "RTKit: Unknown CoreAnalytics message: %llx\n", msg);
 		return;
 	}
 	if (ret)
@@ -937,51 +993,31 @@ static void apple_rtkit_memcpy(struct apple_rtkit *rtk, void *dst,
 }
 
 /*
- * Where a DVA of the crash buffer lands: in a mapping Linux made, or else in one the
- * firmware kept from the bootloader in a root its DART inherited (the T8140 AOP's own
- * slot). 0 when neither translates it.
- */
-static phys_addr_t apple_rtkit_crashlog_phys(struct apple_rtkit *rtk,
-					     struct iommu_domain *domain, dma_addr_t iova)
-{
-	phys_addr_t phys = iommu_iova_to_phys(domain, iova);
-
-	if (!phys && IS_REACHABLE(CONFIG_APPLE_DART) &&
-	    apple_dart_fw_remote(rtk->dev, iova, false, &phys))
-		phys = 0;
-
-	return phys;
-}
-
-/*
  * The buffer a crashing firmware placed at its own address, mapped if its IOMMU
- * translates every page of it to one contiguous range, and acknowledged as a placed
+ * translates every page of it, through Linux's mappings or those the firmware kept
+ * from the boot loader (the T8140 AOP's own slot), to one contiguous range of DRAM
+ * that nothing else claims (apple_dart_fw_range()), and acknowledged as a placed
  * buffer is. The firmware doesn't run again until a reboot.
+ *
+ * Write-combined, not cacheable: the co-processor isn't coherent with the CPU's
+ * caches, and apple_rtkit_crashlog_late() polls the buffer for a log written after
+ * the request, with no cache maintenance for a placed buffer, so a cacheable
+ * mapping could keep returning the header it read first.
  */
 static int apple_rtkit_crashlog_map(struct apple_rtkit *rtk, u64 msg)
 {
 	struct apple_rtkit_shmem *bfr = &rtk->crashlog_buffer;
-	struct iommu_domain *domain = iommu_get_domain_for_dev(rtk->dev);
 	dma_addr_t iova = FIELD_GET(APPLE_RTKIT_BUFFER_REQUEST_IOVA, msg);
 	size_t size = FIELD_GET(APPLE_RTKIT_BUFFER_REQUEST_SIZE, msg) << 12;
-	phys_addr_t phys, page;
-	size_t off;
+	phys_addr_t phys;
 	void *va;
+	int ret;
 
-	if (!domain || !iova || !size)
-		return -ENODEV;
-	phys = apple_rtkit_crashlog_phys(rtk, domain, iova);
-	for (off = 0; phys && off < size; off += PAGE_SIZE) {
-		page = apple_rtkit_crashlog_phys(rtk, domain, iova + off);
-		if (page != phys + off) {
-			dev_err(rtk->dev, "RTKit: crash log at %pad isn't contiguous at +%#zx\n",
-				&iova, off);
-			return -EINVAL;
-		}
-	}
-	if (!phys)
-		return -ENOENT;
-	va = memremap(phys, size, MEMREMAP_WB);
+	ret = apple_dart_fw_range(rtk->dev, iova, size,
+				  APPLE_DART_FW_LINUX | APPLE_DART_FW_RETAINED, &phys);
+	if (ret)
+		return ret;
+	va = memremap(phys, size, MEMREMAP_WC);
 	if (!va)
 		return -ENOMEM;
 	bfr->buffer = va;
@@ -1071,8 +1107,8 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 	bool await_log = false;
 
 	if (type != APPLE_RTKIT_CRASHLOG_CRASH) {
-		dev_warn(rtk->dev, "RTKit: Unknown crashlog message: %llx\n",
-			 msg);
+		dev_warn_ratelimited(rtk->dev, "RTKit: Unknown crashlog message: %llx\n",
+				     msg);
 		return;
 	}
 
@@ -1080,10 +1116,11 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 	 * A firmware that never announced this endpoint asks for its buffer only when
 	 * it crashes, so there's no handshake to take the request for. Report the
 	 * crash now, as the log may never come. A client that sets such a buffer up
-	 * itself takes the path below, which also reads a log written later.
+	 * itself, or whose firmware owns it, takes the path below, which also reads a
+	 * log written later (apple_rtkit_maps_placed_crashlog()).
 	 */
 	if (!rtk->crashlog_buffer.size && !test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints) &&
-	    !rtk->ops->shmem_setup && !rtk->ops->shmem_setup_ep) {
+	    apple_rtkit_maps_placed_crashlog(rtk)) {
 		int ret = apple_rtkit_crashlog_map(rtk, msg);
 
 		dev_err(rtk->dev, "RTKit: co-processor has crashed: crash log buffer at %#llx %s (%d)\n",
@@ -1208,6 +1245,26 @@ crashed:
 	}
 }
 
+static void apple_rtkit_ioreport_sample_rx(struct apple_rtkit *rtk)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	switch (rtk->ioreport_state) {
+	case APPLE_RTKIT_IOREPORT_WAITING:
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+		complete(&rtk->ioreport_completion);
+		break;
+	case APPLE_RTKIT_IOREPORT_TIMED_OUT:
+		/* Drain the late reply to an earlier timed-out request. */
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+		break;
+	case APPLE_RTKIT_IOREPORT_IDLE:
+		break;
+	}
+	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+}
+
 static void apple_rtkit_ioreport_rx(struct apple_rtkit *rtk, u64 msg)
 {
 	u8 type = FIELD_GET(APPLE_RTKIT_SYSLOG_TYPE, msg);
@@ -1217,14 +1274,17 @@ static void apple_rtkit_ioreport_rx(struct apple_rtkit *rtk, u64 msg)
 		apple_rtkit_common_rx_get_buffer(rtk, &rtk->ioreport_buffer,
 						 APPLE_RTKIT_EP_IOREPORT, msg);
 		break;
+	case APPLE_RTKIT_IOREPORT_SAMPLE:
+		apple_rtkit_ioreport_sample_rx(rtk);
+		break;
 	case APPLE_RTKIT_IOREPORT_UNKNOWN1:
 	case APPLE_RTKIT_IOREPORT_UNKNOWN2:
 		apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_IOREPORT, msg,
 					 NULL, false);
 		break;
 	default:
-		dev_warn(rtk->dev, "RTKit: Unknown ioreport message: %llx\n",
-			 msg);
+		dev_warn_ratelimited(rtk->dev, "RTKit: Unknown ioreport message: %llx\n",
+				     msg);
 	}
 }
 
@@ -1345,8 +1405,8 @@ static void apple_rtkit_syslog_rx(struct apple_rtkit *rtk, u64 msg)
 		apple_rtkit_syslog_rx_log(rtk, msg);
 		break;
 	default:
-		dev_warn(rtk->dev, "RTKit: Unknown syslog message: %llx\n",
-			 msg);
+		dev_warn_ratelimited(rtk->dev, "RTKit: Unknown syslog message: %llx\n",
+				     msg);
 	}
 }
 
@@ -1397,7 +1457,8 @@ static void apple_rtkit_oslog_rx(struct apple_rtkit *rtk, u64 msg)
 		if (apple_rtkit_oslog_unanswered(rtk))
 			dev_dbg(rtk->dev, "RTKit: oslog notification: %016llx\n", msg);
 		else
-			dev_warn(rtk->dev, "RTKit: invalid oslog notification: %llx\n", msg);
+			dev_warn_ratelimited(rtk->dev, "RTKit: invalid oslog notification: %llx\n",
+					     msg);
 		return;
 	}
 
@@ -1429,8 +1490,8 @@ static void apple_rtkit_oslog_rx(struct apple_rtkit *rtk, u64 msg)
 		dev_dbg(rtk->dev, "RTKit: oslog notification: %016llx\n", msg);
 		break;
 	default:
-		dev_warn(rtk->dev, "RTKit: Unknown oslog message: %llx\n",
-			 msg);
+		dev_warn_ratelimited(rtk->dev, "RTKit: Unknown oslog message: %llx\n",
+				     msg);
 	}
 }
 
@@ -1462,11 +1523,25 @@ static void apple_rtkit_pmp_aux_rx(struct apple_rtkit *rtk, u64 msg)
 	    msg != (FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE,
 			       APPLE_RTKIT_BUFFER_REQUEST) |
 		    FIELD_PREP(APPLE_RTKIT_BUFFER_REQUEST_SIZE, 2))) {
-		dev_err(rtk->dev, "RTKit: refused auxiliary buffer request\n");
+		dev_err_ratelimited(rtk->dev, "RTKit: refused auxiliary buffer request %016llx\n",
+				    msg);
 		return;
 	}
 	apple_rtkit_common_rx_get_buffer(rtk, &rtk->pmp_aux_buffer,
 					 APPLE_RTKIT_EP_PMP_AUX, msg);
+}
+
+/*
+ * A message to an endpoint this client doesn't serve. How often one arrives is
+ * up to the firmware, which may send its events periodically, so the warning
+ * is rate-limited, as every warning the receive path prints for a firmware
+ * message is.
+ */
+static void apple_rtkit_unserved_ep_msg(struct apple_rtkit *rtk, u8 ep, u64 msg)
+{
+	dev_warn_ratelimited(rtk->dev,
+			     "RTKit: message to unknown endpoint %02x: %llx\n",
+			     ep, msg);
 }
 
 static void apple_rtkit_rx_dispatch(struct apple_rtkit *rtk, u8 ep, u64 msg,
@@ -1498,12 +1573,12 @@ static void apple_rtkit_rx_dispatch(struct apple_rtkit *rtk, u8 ep, u64 msg,
 		if (rtk->sync_syslog_ack)
 			apple_rtkit_kdebug_rx(rtk, msg);
 		else
-			dev_warn(rtk->dev,
-				 "RTKit: message to unknown endpoint %02x: %llx\n",
-				 ep, msg);
+			apple_rtkit_unserved_ep_msg(rtk, ep, msg);
 		break;
 	case APPLE_RTKIT_EP_COREANALYTICS:
-		if (rtk->pmp_registry_v2)
+		if (!apple_rtkit_ep7_served(rtk))
+			apple_rtkit_unserved_ep_msg(rtk, ep, msg);
+		else if (rtk->pmp_registry_v2)
 			apple_rtkit_pmp_aux_rx(rtk, msg);
 		else
 			apple_rtkit_coreanalytics_rx(rtk, msg);
@@ -1520,15 +1595,13 @@ static void apple_rtkit_rx_dispatch(struct apple_rtkit *rtk, u8 ep, u64 msg,
 		else if (rtk->ops->recv_message_timed)
 			rtk->ops->recv_message_timed(rtk->cookie, ep, msg, 0);
 		else
-			dev_warn(
+			dev_warn_ratelimited(
 				rtk->dev,
 				"Received unexpected message to EP%02d: %llx\n",
 				ep, msg);
 		break;
 	default:
-		dev_warn(rtk->dev,
-			 "RTKit: message to unknown endpoint %02x: %llx\n",
-			 ep, msg);
+		apple_rtkit_unserved_ep_msg(rtk, ep, msg);
 	}
 }
 
@@ -1698,9 +1771,9 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 	 * Warning about it here too reads as if the AP sent the message.
 	 */
 	if (!test_bit(ep, rtk->endpoints) && ep != APPLE_RTKIT_EP_CRASHLOG)
-		dev_warn(rtk->dev,
-			 "RTKit: Message from undiscovered endpoint 0x%02x\n",
-			 ep);
+		dev_warn_ratelimited(rtk->dev,
+				     "RTKit: Message from undiscovered endpoint 0x%02x\n",
+				     ep);
 
 	if (ep >= APPLE_RTKIT_APP_ENDPOINT_START &&
 	    rtk->ops->recv_message_early &&
@@ -1752,6 +1825,10 @@ int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 message,
 	 */
 	dma_wmb();
 
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_send_message, rtk, ep, message,
+				   completion, atomic);
+#endif
 	return apple_mbox_send(rtk->mbox, msg, atomic);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_send_message);
@@ -1880,28 +1957,23 @@ int apple_rtkit_m5_saved_poll(struct apple_rtkit *rtk)
 EXPORT_SYMBOL_GPL(apple_rtkit_m5_saved_poll);
 
 /*
- * AP IDLE's post and its ack in the saved scope. On the J714s, in a sleep entered some 40 s after
- * a Type-C event, the SMC took more than 816 ms to take or ack AP IDLE in the committed SMC notice:
- * at the 500 ms bound that was -ETIMEDOUT, then the notice's panic, a silent halt with the consoles
- * suspended until the sleep watchdog's reset, which is armed at the sleep's begin for 120 s. On a
- * clean sleep the step takes ~0.2 ms. The post and the ack of AP IDLE each get up to
- * APPLE_RTKIT_M5_AP_IDLE_LOOPS steps (10 s nominal, ~16 s as measured), so an SMC that answers late
- * gives a slow sleep instead. AP ON, sent at the wake with interrupts on, keeps the
- * APPLE_RTKIT_M5_LOOPS bound, as does every other saved-scope message. A post or an ack that takes
- * more than APPLE_RTKIT_M5_AP_SLOW_LOOPS steps (5 ms) is logged.
+ * The AP power state's post and its ack in the saved scope have the APPLE_RTKIT_M5_LOOPS bound of
+ * every other saved-scope message. Past it the call returns -ETIMEDOUT, which a committed SMC
+ * notice treats as fatal. A post or an ack that takes more than APPLE_RTKIT_M5_AP_SLOW_LOOPS steps
+ * (5 ms nominal) is logged with its count, so an SMC that answers late shows in the log well
+ * before the bound.
  */
-#define APPLE_RTKIT_M5_AP_IDLE_LOOPS	1000000
 #define APPLE_RTKIT_M5_AP_SLOW_LOOPS	500
 
-static int apple_rtkit_m5_saved_tx_loops(struct apple_rtkit *rtk, struct apple_mbox_msg msg,
-				       u64 *sent, unsigned int loops, unsigned int *tries)
+static int apple_rtkit_m5_saved_tx_tries(struct apple_rtkit *rtk, struct apple_mbox_msg msg,
+				       u64 *sent, unsigned int *tries)
 {
 	int i, ret;
 
 	*tries = 0;
 	if (!rtk->m5_saved.active)
 		return -EINVAL;
-	for (i = 0; i < loops; i++) {
+	for (i = 0; i < APPLE_RTKIT_M5_LOOPS; i++) {
 		*tries = i;
 		if (rtk->m5_saved.error)
 			return rtk->m5_saved.error;
@@ -1921,7 +1993,7 @@ static int apple_rtkit_m5_saved_tx_loops(struct apple_rtkit *rtk, struct apple_m
 		 */
 		udelay(APPLE_RTKIT_M5_STEP_US);
 	}
-	*tries = loops;
+	*tries = APPLE_RTKIT_M5_LOOPS;
 	return -ETIMEDOUT;
 }
 
@@ -1930,7 +2002,7 @@ static int apple_rtkit_m5_saved_tx(struct apple_rtkit *rtk, struct apple_mbox_ms
 {
 	unsigned int tries;
 
-	return apple_rtkit_m5_saved_tx_loops(rtk, msg, sent, APPLE_RTKIT_M5_LOOPS, &tries);
+	return apple_rtkit_m5_saved_tx_tries(rtk, msg, sent, &tries);
 }
 
 int apple_rtkit_m5_saved_send(struct apple_rtkit *rtk, u64 message)
@@ -1945,11 +2017,11 @@ int apple_rtkit_m5_saved_send(struct apple_rtkit *rtk, u64 message)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_m5_saved_send);
 
-static int apple_rtkit_m5_saved_wait_ap(struct apple_rtkit *rtk, u64 *ack, unsigned int loops)
+static int apple_rtkit_m5_saved_wait_ap(struct apple_rtkit *rtk, u64 *ack)
 {
 	int i, ret;
 
-	for (i = 0; i < loops; i++) {
+	for (i = 0; i < APPLE_RTKIT_M5_LOOPS; i++) {
 		ret = apple_rtkit_m5_saved_poll(rtk);
 		if (ret < 0) {
 			dev_err(rtk->dev, "RTKit: AP power state %u: poll error %d after %d polls\n",
@@ -1975,7 +2047,6 @@ int apple_rtkit_m5_saved_ap_power(struct apple_rtkit *rtk, bool on,
 				u64 *sent, u64 *ack)
 {
 	unsigned int target = on ? APPLE_RTKIT_PWR_STATE_ON : APPLE_RTKIT_PWR_STATE_IDLE;
-	unsigned int loops = on ? APPLE_RTKIT_M5_LOOPS : APPLE_RTKIT_M5_AP_IDLE_LOOPS;
 	struct apple_mbox_msg msg = {
 		.msg0 = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE) |
 			FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, target),
@@ -1988,13 +2059,13 @@ int apple_rtkit_m5_saved_ap_power(struct apple_rtkit *rtk, bool on,
 		return -EINVAL;
 	/* A timeout is not cancellation. Reconcile the old target first. */
 	if (rtk->m5_saved.ap_pending) {
-		ret = apple_rtkit_m5_saved_wait_ap(rtk, NULL, loops);
+		ret = apple_rtkit_m5_saved_wait_ap(rtk, NULL);
 		if (ret)
 			return ret;
 	}
 	rtk->m5_saved.ap_target = target;
 	smp_store_release(&rtk->m5_saved.ap_pending, true);
-	ret = apple_rtkit_m5_saved_tx_loops(rtk, msg, sent, loops, &tries);
+	ret = apple_rtkit_m5_saved_tx_tries(rtk, msg, sent, &tries);
 	if (ret || tries >= APPLE_RTKIT_M5_AP_SLOW_LOOPS)
 		dev_warn(rtk->dev, "RTKit: AP power state %u: posted %d after %u tries\n", target, ret,
 			 tries);
@@ -2003,7 +2074,7 @@ int apple_rtkit_m5_saved_ap_power(struct apple_rtkit *rtk, bool on,
 		smp_store_release(&rtk->m5_saved.ap_pending, false);
 		return ret;
 	}
-	return apple_rtkit_m5_saved_wait_ap(rtk, ack, loops);
+	return apple_rtkit_m5_saved_wait_ap(rtk, ack);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_m5_saved_ap_power);
 
@@ -2086,6 +2157,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_port_idle);
 void apple_rtkit_hold_rx(struct apple_rtkit *rtk)
 {
 	apple_mbox_hold_rx(rtk->mbox);
+	apple_rtkit_private(rtk)->rx_held = true;
 	if (rtk->sync_syslog_ack)
 		flush_work(&rtk->sync_ack_work);
 }
@@ -2093,6 +2165,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_hold_rx);
 
 void apple_rtkit_resume_rx(struct apple_rtkit *rtk)
 {
+	apple_rtkit_private(rtk)->rx_held = false;
 	apple_mbox_release_rx(rtk->mbox);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_resume_rx);
@@ -2130,6 +2203,133 @@ bool apple_rtkit_v27_rx_drained(struct apple_rtkit *rtk)
 		kfifo_is_empty(&rtk->m5_saved.deferred) && !READ_ONCE(rtk->oslog_owed);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_v27_rx_drained);
+
+/*
+ * A co-processor adopted from the bootloader has already sent its endpoint
+ * map. A client that starts one of its application endpoints by hand
+ * registers it here, so its messages are not reported as undiscovered.
+ */
+void apple_rtkit_adopt_ep(struct apple_rtkit *rtk, u8 ep)
+{
+	if (ep >= APPLE_RTKIT_APP_ENDPOINT_START)
+		set_bit(ep, rtk->endpoints);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_adopt_ep);
+
+size_t apple_rtkit_ioreport_size(struct apple_rtkit *rtk)
+{
+	size_t size = 0;
+
+	if (!rtk || READ_ONCE(rtk->crashed) || READ_ONCE(rtk->shutting_down))
+		return 0;
+
+	mutex_lock(&rtk->ioreport_lock);
+	if (!READ_ONCE(rtk->crashed) && !READ_ONCE(rtk->shutting_down) &&
+	    (rtk->ioreport_buffer.buffer || rtk->ioreport_buffer.iomem))
+		size = rtk->ioreport_buffer.size;
+	mutex_unlock(&rtk->ioreport_lock);
+
+	return size;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_ioreport_size);
+
+int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
+				  size_t max_size, size_t *out_size)
+{
+	u64 msg;
+	size_t len;
+	unsigned long flags, left;
+	unsigned int timeout_ms;
+	int ret;
+
+	if (!rtk || !dst || !out_size || !max_size)
+		return -EINVAL;
+	if (!apple_rtkit_is_running(rtk) || READ_ONCE(rtk->crashed) ||
+	    READ_ONCE(rtk->shutting_down))
+		return -EAGAIN;
+
+	mutex_lock(&rtk->ioreport_lock);
+	if (!apple_rtkit_is_running(rtk) || READ_ONCE(rtk->crashed) ||
+	    READ_ONCE(rtk->shutting_down)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+
+	if (!rtk->ioreport_buffer.size ||
+	    (!rtk->ioreport_buffer.buffer && !rtk->ioreport_buffer.iomem)) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	if (rtk->ioreport_state != APPLE_RTKIT_IOREPORT_IDLE) {
+		spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+		ret = -EBUSY;
+		goto unlock;
+	}
+	reinit_completion(&rtk->ioreport_completion);
+	rtk->ioreport_state = APPLE_RTKIT_IOREPORT_WAITING;
+	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+
+	msg = FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE, APPLE_RTKIT_IOREPORT_SAMPLE);
+	ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_IOREPORT, msg,
+				       NULL, false);
+	if (ret) {
+		spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+		if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING)
+			rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+		spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+		goto unlock;
+	}
+
+	timeout_ms = rtk->ioreport_timeout_ms ?: APPLE_RTKIT_IOREPORT_TIMEOUT_MS;
+	left = wait_for_completion_timeout(&rtk->ioreport_completion,
+					   msecs_to_jiffies(timeout_ms));
+	if (!left) {
+		bool arrived;
+
+		spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+		if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING) {
+			/*
+			 * Keep the timed-out request pending until its late
+			 * reply arrives so the next caller cannot accept a
+			 * stale sample.
+			 */
+			rtk->ioreport_state = APPLE_RTKIT_IOREPORT_TIMED_OUT;
+			arrived = false;
+		} else {
+			arrived = try_wait_for_completion(&rtk->ioreport_completion);
+		}
+		spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+
+		if (!arrived) {
+			ret = -ETIMEDOUT;
+			goto unlock;
+		}
+	}
+
+	if (!apple_rtkit_is_running(rtk) || READ_ONCE(rtk->crashed) ||
+	    READ_ONCE(rtk->shutting_down)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+
+	if (!rtk->ioreport_buffer.size ||
+	    (!rtk->ioreport_buffer.buffer && !rtk->ioreport_buffer.iomem)) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	len = min(rtk->ioreport_buffer.size, max_size);
+	apple_rtkit_memcpy(rtk, dst, &rtk->ioreport_buffer, 0, len);
+	*out_size = len;
+	ret = 0;
+
+unlock:
+	mutex_unlock(&rtk->ioreport_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_ioreport_snapshot);
 
 int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint)
 {
@@ -2295,13 +2495,63 @@ static int apple_rtkit_inherit_buffers(
 	return 0;
 }
 
+/*
+ * The endpoint map the previous owner received for this session. Management
+ * is always present; system endpoints are limited to those RTKit implements
+ * here, so that an unknown one is not silently ignored.
+ */
+static int apple_rtkit_inherit_endpoints(
+	struct apple_rtkit *rtk, const struct apple_rtkit_adopted_session *session)
+{
+	static const u8 system_endpoints[] = {
+		APPLE_RTKIT_EP_MGMT,	 APPLE_RTKIT_EP_CRASHLOG,
+		APPLE_RTKIT_EP_SYSLOG,	 APPLE_RTKIT_EP_DEBUG,
+		APPLE_RTKIT_EP_IOREPORT, APPLE_RTKIT_EP_COREANALYTICS,
+		APPLE_RTKIT_EP_OSLOG,	 APPLE_RTKIT_EP_TRACEKIT,
+	};
+	DECLARE_BITMAP(known, APPLE_RTKIT_APP_ENDPOINT_START) = {};
+	DECLARE_BITMAP(map, APPLE_RTKIT_MAX_ENDPOINTS);
+	unsigned int i;
+
+	BUILD_BUG_ON(APPLE_RTKIT_ADOPTED_EPMAP_WORDS * 32 !=
+		     APPLE_RTKIT_MAX_ENDPOINTS);
+
+	if (session->protocol_version < APPLE_RTKIT_MIN_SUPPORTED_VERSION ||
+	    session->protocol_version > APPLE_RTKIT_MAX_SUPPORTED_VERSION ||
+	    (rtk->ops->protocol_version &&
+	     session->protocol_version != rtk->ops->protocol_version))
+		return -EINVAL;
+
+	bitmap_from_arr32(map, session->epmap, APPLE_RTKIT_MAX_ENDPOINTS);
+	for (i = 0; i < ARRAY_SIZE(system_endpoints); i++)
+		set_bit(system_endpoints[i], known);
+	if (!test_bit(APPLE_RTKIT_EP_MGMT, map))
+		return -EINVAL;
+	for (i = 0; i < APPLE_RTKIT_APP_ENDPOINT_START; i++)
+		if (test_bit(i, map) && !test_bit(i, known))
+			return -EINVAL;
+	/* A retained buffer belongs to an endpoint the session has. */
+	if ((rtk->crashlog_buffer.size && !test_bit(APPLE_RTKIT_EP_CRASHLOG, map)) ||
+	    (rtk->syslog_buffer.size && !test_bit(APPLE_RTKIT_EP_SYSLOG, map)) ||
+	    (rtk->ioreport_buffer.size && !test_bit(APPLE_RTKIT_EP_IOREPORT, map)) ||
+	    (rtk->oslog_buffer.size && !test_bit(APPLE_RTKIT_EP_OSLOG, map)))
+		return -EINVAL;
+
+	bitmap_copy(rtk->endpoints, map, APPLE_RTKIT_MAX_ENDPOINTS);
+	rtk->version = session->protocol_version;
+	return 0;
+}
+
 static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
+					      const char *mbox_prop,
 					      const char *mbox_name, int mbox_idx,
 					      const struct apple_rtkit_ops *ops,
 					      bool adopted,
 					      const struct apple_rtkit_inherited_buffer *buffers,
-					      unsigned int count, bool track_saved)
+					      unsigned int count, bool track_saved,
+					      const struct apple_rtkit_adopted_session *session)
 {
+	struct apple_rtkit_private *priv;
 	struct apple_rtkit *rtk;
 	int ret;
 
@@ -2314,10 +2564,11 @@ static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
 	if (ops->shmem_setup && ops->shmem_setup_ep)
 		return ERR_PTR(-EINVAL);
 
-	rtk = kzalloc_obj(*rtk);
-	if (!rtk)
+	priv = kzalloc_obj(*priv);
+	if (!priv)
 		return ERR_PTR(-ENOMEM);
 
+	rtk = &priv->rtk;
 	rtk->dev = dev;
 	rtk->cookie = cookie;
 	rtk->ops = ops;
@@ -2346,21 +2597,27 @@ static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
 		goto free_rtk;
 	rtk->pmp_registry_v2 =
 		of_device_is_compatible(dev->of_node, "apple,t6050-pmp-v2");
-	rtk->pmp_ca_event_ack = rtk->pmp_registry_v2 &&
-				of_machine_is_compatible("apple,j714s");
+	rtk->pmp_ca_event_ack = rtk->pmp_registry_v2;
 
 	init_completion(&rtk->epmap_completion);
 	init_completion(&rtk->coreanalytics_completion);
+	init_completion(&rtk->ioreport_completion);
 	init_completion(&rtk->iop_pwr_ack_completion);
 	init_completion(&rtk->ap_pwr_ack_completion);
 	init_completion(&rtk->strict_idle_done);
+	mutex_init(&rtk->ioreport_lock);
+	spin_lock_init(&rtk->ioreport_state_lock);
+	rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+	rtk->ioreport_timeout_ms = APPLE_RTKIT_IOREPORT_TIMEOUT_MS;
 	INIT_DELAYED_WORK(&rtk->crashlog_late_work, apple_rtkit_crashlog_late);
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->started);
 
-	if (mbox_name)
+	if (mbox_prop)
+		rtk->mbox = apple_mbox_get_prop(dev, mbox_prop, 0);
+	else if (mbox_name)
 		rtk->mbox = apple_mbox_get_byname(dev, mbox_name);
 	else
 		rtk->mbox = apple_mbox_get(dev, mbox_idx);
@@ -2382,6 +2639,12 @@ static struct apple_rtkit *__apple_rtkit_init(struct device *dev, void *cookie,
 	/* Inherited system traffic may arrive as soon as mailbox RX is armed. */
 	if (adopted)
 		apple_rtkit_mark_running(rtk);
+	/* The firmware's own endpoint map replaces the assumed one. */
+	if (session) {
+		ret = apple_rtkit_inherit_endpoints(rtk, session);
+		if (ret)
+			goto destroy_wq;
+	}
 
 	ret = apple_rtkit_claim_rx(rtk);
 	if (ret)
@@ -2400,7 +2663,7 @@ stop_rx:
 destroy_wq:
 	destroy_workqueue(rtk->wq);
 free_rtk:
-	kfree(rtk);
+	kfree(priv);
 	return ERR_PTR(ret);
 }
 
@@ -2408,17 +2671,26 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 					    const char *mbox_name, int mbox_idx,
 					    const struct apple_rtkit_ops *ops)
 {
-	return __apple_rtkit_init(dev, cookie, mbox_name, mbox_idx, ops, false,
-				  NULL, 0, false);
+	return __apple_rtkit_init(dev, cookie, NULL, mbox_name, mbox_idx, ops, false,
+				  NULL, 0, false, NULL);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_init);
+
+struct apple_rtkit *apple_rtkit_init_mbox_prop(struct device *dev, void *cookie,
+					       const char *mbox_prop,
+					       const struct apple_rtkit_ops *ops)
+{
+	return __apple_rtkit_init(dev, cookie, mbox_prop, NULL, 0, ops, false,
+				  NULL, 0, false, NULL);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_init_mbox_prop);
 
 struct apple_rtkit *apple_rtkit_init_adopted(struct device *dev, void *cookie,
 					     const char *mbox_name, int mbox_idx,
 					     const struct apple_rtkit_ops *ops)
 {
-	return __apple_rtkit_init(dev, cookie, mbox_name, mbox_idx, ops, true,
-				  NULL, 0, false);
+	return __apple_rtkit_init(dev, cookie, NULL, mbox_name, mbox_idx, ops, true,
+				  NULL, 0, false, NULL);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_init_adopted);
 
@@ -2445,6 +2717,23 @@ static long apple_rtkit_wait_timeout(struct apple_rtkit *rtk, struct completion 
  * messages queued without another interrupt during bootstrap, so poll it
  * while waiting. Everyone else waits as before.
  */
+/*
+ * How long one handshake wait may take: the handshake timeout, cut short by
+ * the deadline of apple_rtkit_boot_by().
+ */
+static unsigned long apple_rtkit_handshake_jiffies(struct apple_rtkit *rtk)
+{
+	unsigned long t = msecs_to_jiffies(rtk->handshake_timeout_ms);
+	long left;
+
+	if (!rtk->handshake_deadline_set)
+		return t;
+	left = (long)(rtk->handshake_deadline - jiffies);
+	if (left <= 0)
+		return 0;
+	return min_t(unsigned long, t, left);
+}
+
 static int apple_rtkit_wait(struct apple_rtkit *rtk, struct completion *c)
 {
 	unsigned long timeout;
@@ -2454,7 +2743,7 @@ static int apple_rtkit_wait(struct apple_rtkit *rtk, struct completion *c)
 	if (!rtk->sync_syslog_ack && !rtk->poll_waits)
 		return apple_rtkit_wait_for_completion(rtk, c);
 
-	timeout = jiffies + msecs_to_jiffies(rtk->handshake_timeout_ms);
+	timeout = jiffies + apple_rtkit_handshake_jiffies(rtk);
 	do {
 		ret = apple_rtkit_poll(rtk);
 		if (ret < 0)
@@ -2476,17 +2765,34 @@ struct apple_rtkit *apple_rtkit_init_adopted_with_buffers(
 	const struct apple_rtkit_ops *ops,
 	const struct apple_rtkit_inherited_buffer *buffers, unsigned int count)
 {
-	return __apple_rtkit_init(dev, cookie, mbox_name, mbox_idx, ops, true,
-				  buffers, count, false);
+	return __apple_rtkit_init(dev, cookie, NULL, mbox_name, mbox_idx, ops, true,
+				  buffers, count, false, NULL);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_init_adopted_with_buffers);
+
+struct apple_rtkit *apple_rtkit_init_adopted_with_session(
+	struct device *dev, void *cookie, const char *mbox_name, int mbox_idx,
+	const struct apple_rtkit_ops *ops,
+	const struct apple_rtkit_adopted_session *session)
+{
+	if (!session)
+		return ERR_PTR(-EINVAL);
+
+	return __apple_rtkit_init(dev, cookie, NULL, mbox_name, mbox_idx, ops, true,
+				  session->buffers, session->num_buffers, false,
+				  session);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_init_adopted_with_session);
 
 static int apple_rtkit_wait_for_completion(struct apple_rtkit *rtk,
 					   struct completion *c)
 {
+	unsigned long timeout = apple_rtkit_handshake_jiffies(rtk);
 	long t;
 
-	t = apple_rtkit_wait_timeout(rtk, c, msecs_to_jiffies(rtk->handshake_timeout_ms));
+	if (!timeout)
+		return try_wait_for_completion(c) ? 0 : -ETIME;
+	t = apple_rtkit_wait_timeout(rtk, c, timeout);
 	if (t < 0)
 		return t;
 	else if (t == 0)
@@ -2559,8 +2865,11 @@ int apple_rtkit_port_restart(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_port_restart);
 
-/* Everything of a firmware session but the mailbox hardware. */
-static void apple_rtkit_reset_session(struct apple_rtkit *rtk)
+/*
+ * Everything of a firmware session but the mailbox hardware and, with
+ * @keep_buffers, the shared buffers and the syslog geometry.
+ */
+static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers)
 {
 	unsigned long flags;
 
@@ -2569,23 +2878,40 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk)
 	flush_workqueue(rtk->wq);
 	cancel_delayed_work_sync(&rtk->crashlog_late_work);
 
-	apple_rtkit_free_buffer(rtk, &rtk->coreanalytics_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->crashlog_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->oslog_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->pmp_aux_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->syslog_buffer);
-	apple_rtkit_free_buffer(rtk, &rtk->kdebug_buffer0);
-	apple_rtkit_free_buffer(rtk, &rtk->kdebug_buffer1);
+	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	if (rtk->ioreport_state == APPLE_RTKIT_IOREPORT_WAITING) {
+		rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+		complete(&rtk->ioreport_completion);
+	}
+	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
 
-	kfree(rtk->syslog_msg_buffer);
+	mutex_lock(&rtk->ioreport_lock);
+	if (!keep_buffers)
+		apple_rtkit_free_buffer(rtk, &rtk->ioreport_buffer);
+	spin_lock_irqsave(&rtk->ioreport_state_lock, flags);
+	rtk->ioreport_state = APPLE_RTKIT_IOREPORT_IDLE;
+	reinit_completion(&rtk->ioreport_completion);
+	spin_unlock_irqrestore(&rtk->ioreport_state_lock, flags);
+	mutex_unlock(&rtk->ioreport_lock);
 
-	rtk->syslog_msg_buffer = NULL;
-	rtk->syslog_n_entries = 0;
-	rtk->syslog_msg_size = 0;
-	rtk->syslog_inherited = false;
-	rtk->crashlog_inherited = false;
-	rtk->oslog_inherited = false;
+	if (!keep_buffers) {
+		apple_rtkit_free_buffer(rtk, &rtk->coreanalytics_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->crashlog_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->oslog_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->pmp_aux_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->syslog_buffer);
+		apple_rtkit_free_buffer(rtk, &rtk->kdebug_buffer0);
+		apple_rtkit_free_buffer(rtk, &rtk->kdebug_buffer1);
+
+		kfree(rtk->syslog_msg_buffer);
+
+		rtk->syslog_msg_buffer = NULL;
+		rtk->syslog_n_entries = 0;
+		rtk->syslog_msg_size = 0;
+		rtk->syslog_inherited = false;
+		rtk->crashlog_inherited = false;
+		rtk->oslog_inherited = false;
+	}
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
@@ -2614,7 +2940,7 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 {
 	int ret;
 
-	apple_rtkit_reset_session(rtk);
+	apple_rtkit_reset_session(rtk, false);
 	ret = apple_mbox_start(rtk->mbox);
 	if (ret) {
 		apple_rtkit_detach_rx(rtk);
@@ -2623,6 +2949,20 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_reinit);
+
+int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	apple_rtkit_reset_session(rtk, true);
+	ret = apple_mbox_start(rtk->mbox);
+	if (ret) {
+		apple_rtkit_detach_rx(rtk);
+		flush_workqueue(rtk->wq);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_reinit_retaining_buffers);
 
 static int apple_rtkit_set_ap_power_state(struct apple_rtkit *rtk,
 					  unsigned int state)
@@ -2738,6 +3078,23 @@ int apple_rtkit_boot(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_boot);
 
+/*
+ * apple_rtkit_boot(), with no handshake wait running past @deadline (jiffies):
+ * a caller with an overall budget doesn't overrun it by a handshake timeout
+ * at every step. Returns -ETIME once the deadline has passed.
+ */
+int apple_rtkit_boot_by(struct apple_rtkit *rtk, unsigned long deadline)
+{
+	int ret;
+
+	rtk->handshake_deadline = deadline;
+	rtk->handshake_deadline_set = true;
+	ret = apple_rtkit_boot(rtk);
+	rtk->handshake_deadline_set = false;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_boot_by);
+
 int apple_rtkit_boot_with(struct apple_rtkit *rtk, void (*before_ap)(void *data), void *data)
 {
 	return apple_rtkit_boot_common(rtk, false, before_ap, data);
@@ -2850,6 +3207,16 @@ static int apple_rtkit_strict_idle_state(struct apple_rtkit *rtk, bool ap)
 
 int apple_rtkit_idle_strict(struct apple_rtkit *rtk)
 {
+	return apple_rtkit_idle_strict_with(rtk, NULL, NULL);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_idle_strict);
+
+/*
+ * As apple_rtkit_idle_strict(), with a step between the AP state's and the IOP state's.
+ * A failed step fails the idle: the IOP state is not sent.
+ */
+int apple_rtkit_idle_strict_with(struct apple_rtkit *rtk, int (*after_ap)(void *data), void *data)
+{
 	int ret;
 
 	if (rtk->strict_idle_poisoned || rtk->crashed ||
@@ -2859,6 +3226,8 @@ int apple_rtkit_idle_strict(struct apple_rtkit *rtk)
 	reinit_completion(&rtk->strict_idle_done);
 	WRITE_ONCE(rtk->strict_idle_waiting, true);
 	ret = apple_rtkit_strict_idle_state(rtk, true);
+	if (!ret && after_ap)
+		ret = after_ap(data);
 	if (!ret)
 		ret = apple_rtkit_strict_idle_state(rtk, false);
 	if (!ret && !wait_for_completion_timeout(&rtk->strict_idle_done,
@@ -2871,7 +3240,7 @@ int apple_rtkit_idle_strict(struct apple_rtkit *rtk)
 		rtk->strict_idle_poisoned = true;
 	return ret;
 }
-EXPORT_SYMBOL_GPL(apple_rtkit_idle_strict);
+EXPORT_SYMBOL_GPL(apple_rtkit_idle_strict_with);
 
 int apple_rtkit_warm_restart_strict(struct apple_rtkit *rtk)
 {
@@ -2938,7 +3307,7 @@ int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void
 	int ret;
 
 	/* A fresh boot: no warm or port-only restart may answer its endpoint map. */
-	apple_rtkit_reset_session(rtk);
+	apple_rtkit_reset_session(rtk, false);
 	rtk->warm_restart = false;
 	rtk->port_only = false;
 	rtk->warm_last_mask = U32_MAX;
@@ -2980,7 +3349,8 @@ int apple_rtkit_quiesce(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_quiesce);
 
-static int apple_rtkit_wake_common(struct apple_rtkit *rtk, bool early_ap_power)
+static int apple_rtkit_wake_common(struct apple_rtkit *rtk, bool early_ap_power,
+				   bool reinit_iop_ack)
 {
 	u64 msg;
 	int ret;
@@ -2988,7 +3358,8 @@ static int apple_rtkit_wake_common(struct apple_rtkit *rtk, bool early_ap_power)
 	if (apple_rtkit_is_running(rtk))
 		return -EINVAL;
 
-	reinit_completion(&rtk->iop_pwr_ack_completion);
+	if (reinit_iop_ack)
+		reinit_completion(&rtk->iop_pwr_ack_completion);
 
 	/*
 	 * Use open-coded apple_rtkit_set_iop_power_state since apple_rtkit_boot
@@ -3005,13 +3376,79 @@ static int apple_rtkit_wake_common(struct apple_rtkit *rtk, bool early_ap_power)
 
 int apple_rtkit_wake(struct apple_rtkit *rtk)
 {
-	return apple_rtkit_wake_common(rtk, false);
+	return apple_rtkit_wake_common(rtk, false, true);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_wake);
 
+/* Wait up to @ms for @c, polling the mailbox where waits poll it: true once it is done. */
+static int apple_rtkit_done_within(struct apple_rtkit *rtk, struct completion *c,
+				   unsigned int ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(ms);
+	long t;
+
+	do {
+		if ((rtk->sync_syslog_ack || rtk->poll_waits) && apple_rtkit_poll(rtk) < 0)
+			break;
+		t = apple_rtkit_wait_timeout(rtk, c, msecs_to_jiffies(1));
+		if (t < 0)
+			return t;
+		if (t > 0)
+			return 1;
+	} while (time_before(jiffies, deadline));
+
+	return try_wait_for_completion(c);
+}
+
+/*
+ * Some firmware reports in by itself once its CPU runs and then acknowledges
+ * IOP power on by itself, answering no request for it after that; other
+ * firmware waits to be asked. Give the firmware up to @self_ack_ms to report in
+ * (its endpoint map, and CoreAnalytics where the ops need it) and again to
+ * acknowledge IOP power on; ask for IOP power as apple_rtkit_wake() does if it
+ * does neither.
+ */
+int apple_rtkit_boot_or_wake(struct apple_rtkit *rtk, unsigned int self_ack_ms)
+{
+	int ret;
+
+	if (apple_rtkit_is_running(rtk))
+		return -EINVAL;
+	if (rtk->crashed)
+		return -EINVAL;
+
+	ret = apple_rtkit_done_within(rtk, &rtk->epmap_completion, self_ack_ms);
+	if (ret < 0)
+		return ret;
+	if (!ret || rtk->boot_result)
+		return apple_rtkit_wake(rtk);
+	if (apple_rtkit_needs_coreanalytics(rtk) &&
+	    test_bit(APPLE_RTKIT_EP_COREANALYTICS, rtk->endpoints)) {
+		ret = apple_rtkit_wait_for_completion(rtk, &rtk->coreanalytics_completion);
+		if (ret) {
+			dev_err(rtk->dev, "RTKit: CoreAnalytics readiness failed: %d\n", ret);
+			return ret;
+		}
+	}
+
+	ret = apple_rtkit_done_within(rtk, &rtk->iop_pwr_ack_completion, self_ack_ms);
+	if (ret < 0)
+		return ret;
+	if (READ_ONCE(rtk->iop_power_state) == APPLE_RTKIT_PWR_STATE_ON) {
+		dev_dbg(rtk->dev, "RTKit: the IOP acknowledged power on by itself\n");
+		return apple_rtkit_boot(rtk);
+	}
+	/*
+	 * When !ret, iop_pwr_ack_completion was not signaled; keep it intact so
+	 * a late self-ACK arriving before SET_IOP_PWR_STATE is not lost.
+	 */
+	return apple_rtkit_wake_common(rtk, false, ret != 0);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_boot_or_wake);
+
 int apple_rtkit_wake_early_ap(struct apple_rtkit *rtk)
 {
-	return apple_rtkit_wake_common(rtk, true);
+	return apple_rtkit_wake_common(rtk, true, true);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_wake_early_ap);
 
@@ -3247,7 +3684,7 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
 			dev_err(rtk->dev, "RTKit: idle status %#x after the idle pair\n", status);
 			ret = -ETIMEDOUT;
 		}
-	} else if (!ret) {
+	} else if (!ret && cpu_control) {
 		ret = readl_poll_timeout_atomic(cpu_control + APPLE_ASC_CPU_STATUS, status,
 						(status & APPLE_ASC_CPU_STATUS_DOWN) ==
 						APPLE_ASC_CPU_STATUS_DOWN,
@@ -3267,6 +3704,12 @@ void apple_rtkit_mailbox_recv_off(struct apple_rtkit *rtk)
 	apple_mbox_set_recv_enabled(rtk->mbox, false);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_mailbox_recv_off);
+
+u32 apple_rtkit_mailbox_status(struct apple_rtkit *rtk)
+{
+	return apple_mbox_read_status(rtk->mbox);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_mailbox_status);
 
 int apple_rtkit_sleep_stop(struct apple_rtkit *rtk, void __iomem *cpu_control)
 {
@@ -3295,7 +3738,9 @@ int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
 	 * and stays down until the next sleep restarts it. One whose idle failed still runs.
 	 */
 	if (!pm_resume_via_firmware()) {
-		if (!(readl(cpu_control) & APPLE_ASC_CPU_CONTROL_RUN) ||
+		if (apple_rtkit_private(rtk)->rx_held)
+			apple_rtkit_resume_rx(rtk);
+		if ((cpu_control && !(readl(cpu_control) & APPLE_ASC_CPU_CONTROL_RUN)) ||
 		    (rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
 			return -EAGAIN;
 		/* Its AP idle took and its IOP idle didn't: endpoints stay shut until AP on. */
@@ -3305,14 +3750,37 @@ int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
 	}
 
 	ret = apple_rtkit_warm_restart(rtk);
+	if (apple_rtkit_private(rtk)->rx_held)
+		apple_rtkit_resume_rx(rtk);
 	if (ret)
 		return ret;
 
-	writel(readl(cpu_control) | APPLE_ASC_CPU_CONTROL_RUN, cpu_control);
+	if (cpu_control) {
+		u32 ctl = readl(cpu_control);
+
+		if (!(ctl & APPLE_ASC_CPU_CONTROL_RUN)) {
+			dev_info(rtk->dev, "RTKit: sleep return: ASC control %#x, setting RUN\n",
+				 ctl);
+			writel(ctl | APPLE_ASC_CPU_CONTROL_RUN, cpu_control);
+		}
+	}
 
 	return apple_rtkit_boot(rtk);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_sleep_return);
+
+int apple_rtkit_sleep_return_held(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_warm_restart(rtk);
+	apple_rtkit_resume_rx(rtk);
+	if (ret)
+		return ret;
+
+	return apple_rtkit_boot(rtk);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_sleep_return_held);
 
 int apple_rtkit_power_cycled_return(struct apple_rtkit *rtk, void __iomem *cpu_control)
 {
@@ -3325,6 +3793,21 @@ int apple_rtkit_power_cycled_return(struct apple_rtkit *rtk, void __iomem *cpu_c
 	return apple_rtkit_boot(rtk);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_power_cycled_return);
+
+int apple_rtkit_power_cycled_return_start(struct apple_rtkit *rtk, void __iomem *cpu_control)
+{
+	int ret = apple_rtkit_warm_restart(rtk);
+
+	if (ret)
+		return ret;
+	if (READ_ONCE(rtk->ans_hold) && READ_ONCE(rtk->ans_error))
+		return READ_ONCE(rtk->ans_error);
+
+	writel(readl(cpu_control) | APPLE_ASC_CPU_CONTROL_RUN, cpu_control);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_power_cycled_return_start);
 
 void apple_rtkit_set_oslog_echo(struct apple_rtkit *rtk, bool echo)
 {
@@ -3462,6 +3945,30 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_wake_retained);
 
+/*
+ * After a sleep that took the co-processor's power, its mailbox's enables are gone with
+ * it: set them again before the co-processor is started, or its messages never arrive.
+ * The receive enable is one the boot loader sets on M1, which Linux doesn't set otherwise.
+ */
+int apple_rtkit_mbox_restore(struct apple_rtkit *rtk)
+{
+	int ret = apple_mbox_restore(rtk->mbox);
+
+	if (!ret)
+		apple_mbox_set_recv_enabled(rtk->mbox, true);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_mbox_restore);
+
+unsigned int apple_rtkit_rx_irq(struct apple_rtkit *rtk)
+{
+	if (!rtk || !rtk->mbox || rtk->mbox->irq_recv_not_empty <= 0)
+		return 0;
+
+	return rtk->mbox->irq_recv_not_empty;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_rx_irq);
+
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
 	apple_rtkit_stop_rx(rtk);
@@ -3477,7 +3984,7 @@ void apple_rtkit_free(struct apple_rtkit *rtk)
 
 	kfree(rtk->syslog_msg_buffer);
 	apple_rtkit_release_rx(rtk);
-	kfree(rtk);
+	kfree(apple_rtkit_private(rtk));
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_free);
 
@@ -3498,7 +4005,7 @@ void apple_rtkit_free_retaining_buffers(struct apple_rtkit *rtk)
 		rtk->oslog_buffer.size, rtk->syslog_buffer.size);
 	kfree(rtk->syslog_msg_buffer);
 	apple_rtkit_release_rx(rtk);
-	kfree(rtk);
+	kfree(apple_rtkit_private(rtk));
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_free_retaining_buffers);
 
@@ -3533,8 +4040,8 @@ struct apple_rtkit *devm_apple_rtkit_init_m5_saved(struct device *dev, void *coo
 	struct apple_rtkit *rtk;
 	int ret;
 
-	rtk = __apple_rtkit_init(dev, cookie, mbox_name, mbox_idx, ops, false,
-				NULL, 0, true);
+	rtk = __apple_rtkit_init(dev, cookie, NULL, mbox_name, mbox_idx, ops, false,
+				NULL, 0, true, NULL);
 	if (IS_ERR(rtk))
 		return rtk;
 	ret = devm_add_action_or_reset(dev, apple_rtkit_free_wrapper, rtk);
@@ -3544,14 +4051,12 @@ struct apple_rtkit *devm_apple_rtkit_init_m5_saved(struct device *dev, void *coo
 }
 EXPORT_SYMBOL_GPL(devm_apple_rtkit_init_m5_saved);
 
-void devm_apple_rtkit_free(struct device *dev, struct apple_rtkit *rtk)
-{
-	devm_release_action(dev, apple_rtkit_free_wrapper, rtk);
-}
-EXPORT_SYMBOL_GPL(devm_apple_rtkit_free);
-
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("Sven Peter <sven@svenpeter.dev>");
 MODULE_DESCRIPTION("Apple RTKit driver");
 
 #include "rtkit-v27-late.inc"
+
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_KUNIT_TEST)
+#include "rtkit-test.c"
+#endif

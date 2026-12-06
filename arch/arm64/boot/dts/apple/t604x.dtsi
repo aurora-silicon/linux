@@ -821,7 +821,6 @@
 		power-domains = <&ps_i2c4>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c6: i2c@429028000 {
@@ -835,7 +834,6 @@
 		power-domains = <&ps_i2c6>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	i2c8: i2c@429030000 {
@@ -849,7 +847,6 @@
 		power-domains = <&ps_i2c8>;
 		#address-cells = <1>;
 		#size-cells = <0>;
-		status = "disabled";
 	};
 
 	fpwm0: pwm@429040000 {
@@ -1089,6 +1086,8 @@
 		clpc: performance-controller@1 {
 			compatible = "apple,t6041-clpc";
 			reg = <1>;
+			/* High Power mode goes to the SMC on boards with apple,high-power-mode */
+			apple,smc = <&smc>;
 		};
 	};
 
@@ -1163,6 +1162,13 @@
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+		};
+
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <0xe 0x00800000>;
 		};
 
 		smc_hwmon: hwmon {
@@ -1248,6 +1254,8 @@
 	aop_mbox: mailbox@510608000 {
 		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
 		reg = <0x5 0x10608000 0x0 0x4000>;
+		/* A periodic report need not wake the system. */
+		apple,hold-rx-in-sleep;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 710 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 711 IRQ_TYPE_LEVEL_HIGH>,
@@ -1858,10 +1866,10 @@
 	};
 
 	/*
-	 * Disabled until the H16 firmware path is proven on hardware. The
-	 * loader fills the preload reservations and the firmware IOVAs from
-	 * the ADT, so enabling it then only takes status = "okay" here and on
-	 * the three DARTs.
+	 * Off here; each board enables it with its memory-region
+	 * (t6041.dtsi for J575c/J614c/J616c, t604x-j614-j616.dtsi for
+	 * J614s/J616s, and t6040-j773s.dts for J773s). The loader fills
+	 * the preload reservations and firmware IOVAs from the ADT.
 	 */
 	ane: ane@484000000 {
 		compatible = "apple,t6041-ane";
@@ -2059,7 +2067,8 @@
 		power-domains = <&ps_venc0_dma>, <&ps_venc0_pipe4>,
 				<&ps_venc0_pipe5>, <&ps_venc0_me0>, <&ps_venc0_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&ave0_dart0 0>, <&ave0_dart1 0>;
+		iommus = <&ave0_dart0 0>, <&ave0_dart0 12>,
+			 <&ave0_dart1 0>, <&ave0_dart1 12>;
 		status = "disabled";
 	};
 };

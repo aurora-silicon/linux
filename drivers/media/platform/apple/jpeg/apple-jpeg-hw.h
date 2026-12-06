@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Apple Silicon JPEG engine: register map and encode job programming.
+ * Apple Silicon JPEG engine: register map, encode and decode job programming.
  *
  * Offsets follow the public m1n1 map (proxyclient/m1n1/hw/jpeg.py, MIT) for
  * the control and 0x1000 blocks. T8140 widens every DMA address to a 64-bit
@@ -15,6 +15,7 @@
 #include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
 
@@ -28,6 +29,7 @@
 #define  AJ_MODE_OPEN			0x17f
 #define  AJ_MODE_IDLE			0x743
 #define  AJ_MODE_ENCODE			0x74f
+#define  AJ_MODE_DECODE			0x757
 #define AJ_DEBUG_STATUS			0x00c
 #define AJ_IRQ_MASK			0x020
 #define AJ_STATUS			0x024
@@ -36,9 +38,15 @@
 #define AJ_CODEC			0x028
 #define  AJ_CODEC_422			1
 #define  AJ_CODEC_420			3
+#define  AJ_CODEC_444			0
+#define  AJ_CODEC_GREY			4
 #define AJ_CODEC_MODE			0x02c	/* 1 encode */
 #define AJ_DECODE_ENABLE		0x034
 #define AJ_ENCODE_ENABLE		0x038
+#define AJ_CHROMA_HALVE_H		0x03c
+#define AJ_CHROMA_HALVE_V		0x044
+#define AJ_CHROMA_DOUBLE_H		0x04c
+#define AJ_CHROMA_DOUBLE_V		0x054
 #define AJ_PX_USE_PLANE1		0x058
 #define AJ_PX_MCUS_W			0x05c
 #define AJ_PX_MCUS_H			0x060
@@ -52,16 +60,32 @@
 #define AJ_PX_PLANE1_TILE_H		0x080
 #define AJ_PX_PLANE1_TILE_V		0x084
 #define AJ_PX_PLANE1_STRIDE		0x088
-#define AJ_T6050_PX_MODE		0x08c	/* T6050: the CODEC value for 4:2:0 */
+#define AJ_T6050_PX_MODE		0x08c	/* T6050: the input's chroma layout */
 #define AJ_PIXEL_FORMAT_YUV_PLANES	4
 #define AJ_T6050_PRE_ENCODE		0x1dc	/* T6050: cleared before MODE_ENCODE */
 #define AJ_T6050_ENC_CTRL		0x334
 #define  AJ_T6050_ENC_CTRL_ENCODE	0x35
+/* Decode geometry and output format, from layout->decode_block_base. */
+#define AJ_DEC_MCUS_W			0x00
+#define AJ_DEC_MCUS_H			0x04
+#define AJ_DEC_RIGHT_PIXELS		0x08
+#define AJ_DEC_BOTTOM_PIXELS		0x0c
+#define AJ_DEC_RIGHT_SAMPLES		0x10
+#define AJ_DEC_BOTTOM_SAMPLES		0x14
+#define AJ_DEC_SCALE			0x18
+#define AJ_DEC_PIXEL_FORMAT		0x1c
+#define  AJ_DEC_FMT_444			0	/* Y plane, CbCr plane */
+#define  AJ_DEC_FMT_422			1
+#define  AJ_DEC_FMT_420			2
 #define AJ_JPEG_IO_FLAGS		0x1000
 #define  AJ_IO_FLAGS_ORDER		(BIT(4) | BIT(5))
 #define  AJ_IO_FLAGS_422		1
 #define  AJ_IO_FLAGS_420		2
+#define  AJ_IO_FLAGS_444		0
+#define  AJ_IO_FLAGS_GREY		3
 #define  AJ_IO_FLAGS_T6050		BIT(7)
+#define  AJ_IO_FLAGS_DECODE		BIT(3)
+#define  AJ_IO_FLAGS_FROM_STREAM	7	/* decode: sampling from the frame header */
 #define AJ_COMMAND			0x1004
 #define AJ_QTBL_SEL			0x100c
 #define  AJ_QTBL_SEL_LUMA_CHROMA	0x14	/* Y: table 0, Cb and Cr: table 1 */
@@ -74,6 +98,8 @@
 #define AJ_JPEG_WIDTH			0x101c
 #define AJ_COMPRESSED_BYTES		0x1020
 #define AJ_OUTPUT_FLAGS			0x1024
+#define AJ_DEC_STREAM_CTRL		0x1028
+#define  AJ_DEC_STREAM_CTRL_BASELINE	0x400
 #define AJ_INT_STATUS			0x102c
 #define  AJ_INT_STATUS_DONE		BIT(31)
 #define AJ_BITSTREAM_CORRUPTION		0x1030
@@ -130,6 +156,7 @@ struct apple_jpeg_variant {
 	u32 hwrev_mask;
 	u32 hwrev;
 	u32 int_done_mask;
+	bool decode;		/* decode verified on this engine */
 };
 
 extern const struct apple_jpeg_variant apple_jpeg_t6000;
@@ -139,10 +166,21 @@ extern const struct apple_jpeg_variant apple_jpeg_t8112;
 extern const struct apple_jpeg_variant apple_jpeg_t8122;
 extern const struct apple_jpeg_variant apple_jpeg_t8140;
 
-/* T6050's 4:2:2 job programming is not known yet. */
-static inline bool apple_jpeg_has_422(const struct apple_jpeg_reg_layout *layout)
+/* Chroma subsampling of the raw input, which the JPEG keeps. */
+enum apple_jpeg_subsampling {
+	AJ_SUBSAMPLING_420,	/* NV12 */
+	AJ_SUBSAMPLING_422,	/* NV16 */
+	AJ_SUBSAMPLING_444,	/* NV24, T6050 job layout only */
+	AJ_SUBSAMPLING_GREY,	/* GREY, T6050 job layout only */
+};
+
+bool apple_jpeg_has_subsampling(const struct apple_jpeg_reg_layout *layout,
+				enum apple_jpeg_subsampling s);
+
+/* MCU height: 16 rows for 4:2:0, 8 for the others. */
+static inline u32 apple_jpeg_mcu_rows(enum apple_jpeg_subsampling s)
 {
-	return !layout->t6050_job;
+	return s == AJ_SUBSAMPLING_420 ? 16 : 8;
 }
 
 static inline bool
@@ -156,7 +194,7 @@ apple_jpeg_hwrev_supported(const struct apple_jpeg_variant *variant, u32 hwrev)
 struct apple_jpeg_job {
 	u32 width;
 	u32 height;
-	bool is422;		/* NV16: 4:2:2; NV12: 4:2:0 */
+	enum apple_jpeg_subsampling subsampling;
 	u32 luma_stride;
 	u32 chroma_stride;
 	u64 luma;
@@ -169,41 +207,82 @@ struct apple_jpeg_job {
 };
 
 /*
- * Raw input: one buffer, the luma rows, then the interleaved CbCr rows at
- * the same stride (V4L2 NV12/NV16). The engine prefetches its input up to
- * AJ_INPUT_END, so both planes must sit in one buffer that ends there: with
- * separate plane buffers it read past the end of whichever plane lies lower
- * and faulted. It also fetches whole MCU rows (16 for 4:2:0, 8 for 4:2:2);
- * the luma overrun lands in the chroma rows, and the buffer carries the
- * chroma rows up to the MCU boundary after the visible ones.
+ * Raw input: one buffer, the luma rows, then the interleaved CbCr rows
+ * (V4L2 NV12/NV16/NV24; GREY has no chroma). The CbCr rows have the luma
+ * stride, twice it for NV24, whose chroma is full width. The engine
+ * prefetches its input up to AJ_INPUT_END, so both planes must sit in one
+ * buffer that ends there: with separate plane buffers it read past the end
+ * of whichever plane lies lower and faulted. It also fetches whole MCU rows
+ * (16 for 4:2:0, 8 otherwise); the luma overrun lands in the chroma rows, and
+ * the buffer carries the chroma rows up to the MCU boundary after the
+ * visible ones. Without chroma, the luma rows themselves are padded to it.
  */
 struct apple_jpeg_layout {
 	u32 bytesperline;
+	u32 chroma_stride;
 	u32 chroma_offset;
 	u32 sizeimage;
 };
 
-static inline void apple_jpeg_raw_layout(u32 width, u32 height, bool is422,
+static inline void apple_jpeg_raw_layout(u32 width, u32 height,
+					 enum apple_jpeg_subsampling s,
 					 struct apple_jpeg_layout *l)
 {
-	u32 rows = ALIGN(height, is422 ? 8 : 16);
+	u32 rows = ALIGN(height, apple_jpeg_mcu_rows(s));
 
 	l->bytesperline = ALIGN(width, 16);
 	l->chroma_offset = l->bytesperline * height;
-	l->sizeimage = l->chroma_offset + l->bytesperline * (is422 ? rows : rows / 2);
+	switch (s) {
+	case AJ_SUBSAMPLING_420:
+		l->chroma_stride = l->bytesperline;
+		l->sizeimage = l->chroma_offset + l->chroma_stride * (rows / 2);
+		break;
+	case AJ_SUBSAMPLING_422:
+		l->chroma_stride = l->bytesperline;
+		l->sizeimage = l->chroma_offset + l->chroma_stride * rows;
+		break;
+	case AJ_SUBSAMPLING_444:
+		l->chroma_stride = 2 * l->bytesperline;
+		l->sizeimage = l->chroma_offset + l->chroma_stride * rows;
+		break;
+	default:
+		l->chroma_stride = 0;
+		l->sizeimage = l->bytesperline * rows;
+		break;
+	}
 }
 
 /* A kept CAPTURE size above the worst case is honoured up to this. */
 #define APPLE_JPEG_CODED_LIMIT		SZ_64M
 
 /*
- * JPEG buffer size: the worst case at quality 100 plus headers, or @keep, a
- * size already agreed with the client, when that is larger (bounded).
+ * Budget two bytes per sample in the MCU-padded image, including the
+ * chroma blocks (as in TurboJPEG's output sizing). Restart intervals can
+ * change between jobs. Allow one marker and one possibly stuffed padding
+ * byte per MCU, plus the existing header allowance.
  */
-static inline u32 apple_jpeg_coded_size(u32 width, u32 height, u32 keep)
+static inline u32 apple_jpeg_coded_size(u32 width, u32 height,
+					enum apple_jpeg_subsampling s, u32 keep)
 {
-	u64 need = PAGE_ALIGN((u64)width * height * 3 + SZ_16K);
-	u64 limit = max_t(u64, need, APPLE_JPEG_CODED_LIMIT);
+	u32 mcu_width = s < AJ_SUBSAMPLING_444 ? 16 : 8;
+	u32 mcu_height = apple_jpeg_mcu_rows(s);
+	u32 samples = mcu_width * mcu_height;
+	u64 mcus_w = DIV_ROUND_UP_ULL(width, mcu_width);
+	u64 mcus_h = DIV_ROUND_UP_ULL(height, mcu_height);
+	u64 cap = ALIGN_DOWN((u64)U32_MAX, PAGE_SIZE);
+	u64 mcus, bytes, need, limit;
+
+	if (s != AJ_SUBSAMPLING_GREY)
+		samples += 2 * 8 * 8;
+
+	if (check_mul_overflow(mcus_w, mcus_h, &mcus) ||
+	    check_mul_overflow(mcus, (u64)(2 * samples + 4), &bytes) ||
+	    check_add_overflow(bytes, (u64)SZ_16K, &bytes) ||
+	    bytes > cap)
+		need = cap;
+	else
+		need = PAGE_ALIGN(bytes);
+	limit = max_t(u64, need, APPLE_JPEG_CODED_LIMIT);
 
 	if (keep > need)
 		need = min_t(u64, PAGE_ALIGN((u64)keep), limit);
@@ -222,5 +301,61 @@ int apple_jpeg_defaults(const struct apple_jpeg_reg_layout *layout, bool encode,
 int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 			 const struct apple_jpeg_job *job, struct apple_jpeg_write *w,
 			 unsigned int max);
+
+/*
+ * Decode: the engine parses the whole baseline JPEG (tables, restart
+ * markers) from the input buffer itself; the driver only checks the
+ * envelope and programs the geometry. Output is Y then interleaved CbCr in
+ * one buffer, as for the encoder's input.
+ */
+struct apple_jpeg_dec_job {
+	u32 width;
+	u32 height;
+	enum apple_jpeg_subsampling coded;	/* the JPEG's sampling */
+	enum apple_jpeg_subsampling out;	/* the raw output's */
+	u64 input;
+	u32 input_size;		/* the whole input buffer, not just the payload */
+	u64 luma;
+	u64 chroma;
+	u32 luma_stride;
+	u32 chroma_stride;
+	u64 output_end;		/* inclusive */
+};
+
+/* MCU width of a JPEG's sampling: 16 for 4:2:0 and 4:2:2, else 8. */
+static inline u32 apple_jpeg_mcu_cols(enum apple_jpeg_subsampling s)
+{
+	return s < AJ_SUBSAMPLING_444 ? 16 : 8;
+}
+
+/*
+ * Raw decode output. The engine writes whole MCUs, so the buffer carries
+ * the MCU-padded image: @coded_height rows of luma, then the chroma rows.
+ */
+struct apple_jpeg_dec_layout {
+	u32 coded_width;
+	u32 coded_height;
+	u32 bytesperline;
+	u32 chroma_stride;
+	u32 chroma_offset;
+	u32 sizeimage;
+};
+
+/* What a decode needs from a JPEG's headers. */
+struct apple_jpeg_dec_header {
+	u16 width;
+	u16 height;
+	enum apple_jpeg_subsampling coded;
+};
+
+int apple_jpeg_parse_header(void *buf, size_t len, struct apple_jpeg_dec_header *hdr);
+void apple_jpeg_dec_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
+			   enum apple_jpeg_subsampling out, struct apple_jpeg_dec_layout *l);
+bool apple_jpeg_can_decode(const struct apple_jpeg_variant *variant,
+			   enum apple_jpeg_subsampling coded,
+			   enum apple_jpeg_subsampling out);
+int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
+			    const struct apple_jpeg_dec_job *job,
+			    struct apple_jpeg_write *w, unsigned int max);
 
 #endif /* APPLE_JPEG_HW_H */

@@ -1736,7 +1736,7 @@ early_param("arm64.user16k_deny_late_cpu", user16k_deny_late_cpu_setup);
 static bool has_user4k_granule(const struct arm64_cpu_capabilities *entry,
 			     int scope)
 {
-	/* Without user4k=on no alternative granule is offered or reported. */
+	/* With user4k=off no alternative granule is offered or reported. */
 	if (!user4k_enabled())
 		return false;
 #ifdef CONFIG_ARM64_USER4K_KUNIT_TEST
@@ -2420,6 +2420,20 @@ static bool can_trap_icv_dir_el1(const struct arm64_cpu_capabilities *entry,
 		MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE_PRO),
 		MIDR_ALL_VERSIONS(MIDR_APPLE_M2_BLIZZARD_MAX),
 		MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE_MAX),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6040_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6040_P),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_TAHITI_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_TAHITI_P),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T8142_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T8142_P),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_064),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_065),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_068),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_069),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_06C),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T6050_06D),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T8152_E),
+		MIDR_ALL_VERSIONS(MIDR_APPLE_T8152_P),
 		{},
 	};
 	struct arm_smccc_res res = {};
@@ -2625,40 +2639,6 @@ test_has_gicv5_legacy(const struct arm64_cpu_capabilities *entry, int scope)
 		return false;
 
 	return !!(read_sysreg_s(SYS_ICC_IDR0_EL1) & ICC_IDR0_EL1_GCIE_LEGACY);
-}
-
-/*
- * Apple T8152 (M6) cores clear architectural state across WFIT, the FP/SIMD
- * registers included. __delay() would execute it from any context, including
- * the cpufreq transition polling that load-driven governors run on a CPU
- * whose current task still has live FP/SIMD state: on J873 (M6) 25-56% of
- * SHA-256 runs gave wrong results under schedutil. Treat WFxT as absent
- * there, as arm64.nowfxt does, so __delay() uses WFE. T8142 (M5) was not
- * measured; it is included because apple_m5_needs_wait_save() groups its
- * cores with T8152 for this state loss.
- *
- * T6050 (M5 Pro and Max, parts 0x064 and 0x065) was not measured for the WFIT
- * state loss either. On the K116s, at EL1 under the boot loader's monitor,
- * ID_AA64ISAR2_EL1.WFxT reads 0, so the capability is not set there today
- * with or without these entries, and __delay() already avoids WFIT on these
- * cores by MIDR. The entries are a precaution for a kernel started at EL2,
- * where the field may read as implemented.
- */
-static bool has_wfxt(const struct arm64_cpu_capabilities *entry, int scope)
-{
-	static const struct midr_range apple_wfxt_loses_state[] = {
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8142_E)),
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8142_P)),
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6050_064)),
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6050_065)),
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8152_E)),
-		MIDR_ALL_VERSIONS(MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8152_P)),
-		{}
-	};
-
-	if (is_midr_in_range_list(apple_wfxt_loses_state))
-		return false;
-	return has_cpuid_feature(entry, scope);
 }
 
 static const struct arm64_cpu_capabilities arm64_features[] = {
@@ -3165,7 +3145,7 @@ static const struct arm64_cpu_capabilities arm64_features[] = {
 		.desc = "WFx with timeout",
 		.capability = ARM64_HAS_WFXT,
 		.type = ARM64_CPUCAP_SYSTEM_FEATURE,
-		.matches = has_wfxt,
+		.matches = has_cpuid_feature,
 		ARM64_CPUID_FIELDS(ID_AA64ISAR2_EL1, WFxT, IMP)
 	},
 	{
@@ -3529,8 +3509,7 @@ static const struct arm64_cpu_capabilities arm64_elf_hwcaps[] = {
 	HWCAP_CAP(ID_AA64ISAR2_EL1, CSSC, CMPBR, CAP_HWCAP, KERNEL_HWCAP_CMPBR),
 	HWCAP_CAP(ID_AA64ISAR2_EL1, RPRFM, IMP, CAP_HWCAP, KERNEL_HWCAP_RPRFM),
 	HWCAP_CAP(ID_AA64ISAR2_EL1, RPRES, IMP, CAP_HWCAP, KERNEL_HWCAP_RPRES),
-	/* WFxT loses state on apple_wfxt_loses_state parts; hide the hwcap there too. */
-	HWCAP_CAP_MATCH_ID(has_wfxt, ID_AA64ISAR2_EL1, WFxT, IMP, CAP_HWCAP, KERNEL_HWCAP_WFXT),
+	HWCAP_CAP(ID_AA64ISAR2_EL1, WFxT, IMP, CAP_HWCAP, KERNEL_HWCAP_WFXT),
 	HWCAP_CAP(ID_AA64ISAR2_EL1, MOPS, IMP, CAP_HWCAP, KERNEL_HWCAP_MOPS),
 	HWCAP_CAP(ID_AA64ISAR2_EL1, BC, IMP, CAP_HWCAP, KERNEL_HWCAP_HBC),
 #ifdef CONFIG_ARM64_SME

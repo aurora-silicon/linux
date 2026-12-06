@@ -5,6 +5,7 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/input.h>
@@ -12,6 +13,7 @@
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
@@ -28,13 +30,17 @@
 #define LOAD_COMMAND_SEND_BLOB           1
 #define LOAD_COMMAND_SEND_CALIBRATION    2
 #define CAL_PROP_NAME                    "apple,z2-cal-blob"
+#define APPLE_Z2_RX_BUF_SIZE             4000
 
 struct apple_z2 {
 	struct spi_device *spidev;
 	struct gpio_desc *reset_gpio;
 	struct input_dev *input_dev;
 	struct completion boot_irq;
+	/* Serializes packet reads and shared tx_buf/rx_buf access */
+	struct mutex io_lock;
 	bool booted;
+	bool irq_enabled;
 	int index_parity;
 	struct touchscreen_properties props;
 	const char *fw_name;
@@ -86,11 +92,16 @@ static void apple_z2_parse_touches(struct apple_z2 *z2,
 	int nfingers;
 	int slot;
 	int slot_valid;
+	size_t max_fingers = 0;
 	struct apple_z2_finger *fingers;
 
 	if (msg_len <= APPLE_Z2_NUM_FINGERS_OFFSET)
 		return;
-	nfingers = msg[APPLE_Z2_NUM_FINGERS_OFFSET];
+	/* Only trust the finger records that the report has room for */
+	if (msg_len > APPLE_Z2_FINGERS_OFFSET)
+		max_fingers = (msg_len - APPLE_Z2_FINGERS_OFFSET) /
+			      sizeof(*fingers);
+	nfingers = min_t(size_t, msg[APPLE_Z2_NUM_FINGERS_OFFSET], max_fingers);
 	fingers = (struct apple_z2_finger *)(msg + APPLE_Z2_FINGERS_OFFSET);
 	for (i = 0; i < nfingers; i++) {
 		slot = input_mt_get_slot_by_key(z2->input_dev, fingers[i].finger);
@@ -129,6 +140,8 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 	int error;
 	size_t pkt_len;
 
+	guard(mutex)(&z2->io_lock);
+
 	memset(&xfer, 0, sizeof(xfer));
 	len_cmd->cmd = APPLE_Z2_CMD_READ_INTERRUPT_DATA;
 	len_cmd->counter = z2->index_parity + 1;
@@ -147,6 +160,17 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 		return 0;
 
 	pkt_len = (get_unaligned_le16(z2->rx_buf + 1) + 8) & 0xfffffffc;
+	/*
+	 * No valid packet is this long. Drop it unread rather than read it in
+	 * pieces: a controller that sends one is misbehaving, and touch input
+	 * stopping is the safe outcome.
+	 */
+	if (pkt_len > APPLE_Z2_RX_BUF_SIZE) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "dropping oversized packet (%zu bytes)\n",
+				     pkt_len);
+		return -EMSGSIZE;
+	}
 
 	error = spi_read(z2->spidev, z2->rx_buf, pkt_len);
 	if (error)
@@ -161,7 +185,8 @@ static irqreturn_t apple_z2_irq(int irq, void *data)
 {
 	struct apple_z2 *z2 = data;
 
-	if (unlikely(!z2->booted))
+	/* Pairs with smp_store_release() in apple_z2_load_firmware() */
+	if (unlikely(!smp_load_acquire(&z2->booted)))
 		complete(&z2->boot_irq);
 	else
 		apple_z2_read_packet(z2);
@@ -253,7 +278,8 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	return 0;
 }
 
-static int apple_z2_upload_firmware(struct apple_z2 *z2)
+static int apple_z2_load_firmware(struct apple_z2 *z2,
+				  const struct firmware *fw)
 {
 	const struct apple_z2_fw_hdr *fw_hdr;
 	size_t fw_idx = sizeof(struct apple_z2_fw_hdr);
@@ -263,15 +289,9 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	bool init;
 	size_t size;
 
-	const struct firmware *fw __free(firmware) = NULL;
-	error = request_firmware(&fw, z2->fw_name, &z2->spidev->dev);
-	if (error) {
-		dev_err(&z2->spidev->dev, "unable to load firmware\n");
-		return error;
-	}
-
 	fw_hdr = (const struct apple_z2_fw_hdr *)fw->data;
-	if (le32_to_cpu(fw_hdr->magic) != APPLE_Z2_FW_MAGIC || le32_to_cpu(fw_hdr->version) != 1) {
+	if (fw->size < sizeof(*fw_hdr) ||
+	    le32_to_cpu(fw_hdr->magic) != APPLE_Z2_FW_MAGIC || le32_to_cpu(fw_hdr->version) != 1) {
 		dev_err(&z2->spidev->dev, "invalid firmware header\n");
 		return -EINVAL;
 	}
@@ -324,29 +344,56 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	}
 
 
-	z2->booted = true;
+	/* Publish booted state before the IRQ thread may call read_packet() */
+	smp_store_release(&z2->booted, true);
 	apple_z2_read_packet(z2);
 	return 0;
+}
+
+static int apple_z2_upload_firmware(struct apple_z2 *z2)
+{
+	int error;
+
+	const struct firmware *fw __free(firmware) = NULL;
+	error = request_firmware(&fw, z2->fw_name, &z2->spidev->dev);
+	if (error) {
+		dev_err(&z2->spidev->dev, "unable to load firmware\n");
+		return error;
+	}
+
+	return apple_z2_load_firmware(z2, fw);
 }
 
 static int apple_z2_boot(struct apple_z2 *z2)
 {
 	int error;
 
+	WRITE_ONCE(z2->booted, false);
 	reinit_completion(&z2->boot_irq);
-	enable_irq(z2->spidev->irq);
-	gpiod_set_value(z2->reset_gpio, 0);
-	if (!wait_for_completion_timeout(&z2->boot_irq, msecs_to_jiffies(20)))
-		return -ETIMEDOUT;
-
-	error = apple_z2_upload_firmware(z2);
-	if (error) {
-		gpiod_set_value(z2->reset_gpio, 1);
-		disable_irq(z2->spidev->irq);
-		return error;
+	if (!z2->irq_enabled) {
+		enable_irq(z2->spidev->irq);
+		z2->irq_enabled = true;
+	}
+	gpiod_set_value_cansleep(z2->reset_gpio, 0);
+	if (!wait_for_completion_timeout(&z2->boot_irq, msecs_to_jiffies(20))) {
+		error = -ETIMEDOUT;
+		goto err_reset;
 	}
 
+	error = apple_z2_upload_firmware(z2);
+	if (error)
+		goto err_reset;
+
 	return 0;
+
+err_reset:
+	if (z2->irq_enabled) {
+		disable_irq(z2->spidev->irq);
+		z2->irq_enabled = false;
+	}
+	WRITE_ONCE(z2->booted, false);
+	gpiod_set_value_cansleep(z2->reset_gpio, 1);
+	return error;
 }
 
 static int apple_z2_probe(struct spi_device *spi)
@@ -363,12 +410,15 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (!z2->tx_buf)
 		return -ENOMEM;
 	/* 4096 will end up being rounded up to 8192 due to devres header */
-	z2->rx_buf = devm_kzalloc(dev, 4000, GFP_KERNEL);
+	z2->rx_buf = devm_kzalloc(dev, APPLE_Z2_RX_BUF_SIZE, GFP_KERNEL);
 	if (!z2->rx_buf)
 		return -ENOMEM;
 
 	z2->spidev = spi;
 	init_completion(&z2->boot_irq);
+	error = devm_mutex_init(dev, &z2->io_lock);
+	if (error)
+		return error;
 	spi_set_drvdata(spi, z2);
 
 	/* Reset the device on boot */
@@ -427,9 +477,12 @@ static void apple_z2_shutdown(struct spi_device *spi)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(spi);
 
-	disable_irq(z2->spidev->irq);
+	if (z2->irq_enabled) {
+		disable_irq(z2->spidev->irq);
+		z2->irq_enabled = false;
+	}
 	gpiod_direction_output(z2->reset_gpio, 1);
-	z2->booted = false;
+	WRITE_ONCE(z2->booted, false);
 }
 
 static int apple_z2_suspend(struct device *dev)
@@ -479,3 +532,7 @@ module_spi_driver(apple_z2_driver);
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("apple/dfrmtfw-*.bin");
 MODULE_DESCRIPTION("Apple Z2 touchscreens driver");
+
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_APPLE_Z2_KUNIT_TEST)
+#include "apple_z2-test.c"
+#endif

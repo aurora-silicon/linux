@@ -16,6 +16,7 @@
  *	Tomasz Figa <tfiga@chromium.org>
  */
 
+#include <kunit/visibility.h>
 #include <media/videobuf2-dma-contig.h>
 
 #include "avd.h"
@@ -42,17 +43,17 @@
 
 #define AV1_DIV_ROUND_UP_POW2(value, n)			\
 ({							\
-	typeof(n) _n  = n;				\
-	typeof(value) _value = value;			\
-	(_value + (BIT(_n) >> 1)) >> _n;		\
+	typeof(n) _n  = (n);				\
+	u64 _value = (value);				\
+	(_value + (BIT_ULL(_n) >> 1)) >> _n;		\
 })
 
 #define AV1_DIV_ROUND_UP_POW2_SIGNED(value, n)				\
 ({									\
-	typeof(n) _n_  = n;						\
-	typeof(value) _value_ = value;					\
-	(((_value_) < 0) ? -AV1_DIV_ROUND_UP_POW2(-(_value_), (_n_))	\
-		: AV1_DIV_ROUND_UP_POW2((_value_), (_n_)));		\
+	typeof(n) _n_  = (n);						\
+	s64 _value_ = (value);						\
+	(((_value_) < 0) ? -(s64)AV1_DIV_ROUND_UP_POW2(-(u64)_value_, _n_) \
+		: (s64)AV1_DIV_ROUND_UP_POW2((u64)_value_, _n_));	\
 })
 
 #define AV1_REF_SCALE_SHIFT	14
@@ -220,13 +221,19 @@ struct avd_av1_run {
 
 	const struct v4l2_ctrl_av1_sequence *seq;
 	const struct v4l2_ctrl_av1_frame *frame;
-	const struct v4l2_ctrl_av1_tile_group_entry *tile_group;
+	/* Private copy of the tile-group control, freed by avd_av1_run(). */
+	struct v4l2_ctrl_av1_tile_group_entry *tile_group;
+	unsigned int tile_group_entries;
+	/* The tile grid tile_group was checked against */
+	unsigned int tile_rows;
+	unsigned int tile_cols;
 	const struct v4l2_ctrl_av1_film_grain *grain;
 };
 
 struct avd_av1_ctx {
 	struct avd_av1_stream *stream;
-	u8 submit_num;
+	/* PP kicks for the frame: one per tile, up to V4L2_AV1_MAX_TILE_COUNT */
+	u32 submit_num;
 	struct {
 		struct avd_buf inst;
 		struct avd_buf pipe_state;
@@ -251,6 +258,8 @@ struct avd_av1_ctx {
 };
 
 #define AVD_AV1_BANKS AVD_MAX_FRAMES
+/* Three motion field sources and the previous segmentation map */
+#define AVD_AV1_TAIL_REFS 4
 
 struct avd_av1_bank {
 	struct avd_av1_ctx codec;
@@ -258,6 +267,9 @@ struct avd_av1_bank {
 	bool prepared;
 	bool vp_done;
 	struct avd_decoded_buffer *dst;
+	/* References whose CAPTURE tail the picture reads, see avd_av1_tail_busy() */
+	struct avd_decoded_buffer *tail_refs[AVD_AV1_TAIL_REFS];
+	unsigned int num_tail_refs;
 	u64 timestamp;
 	u32 flags;
 	u8 seg_flags;
@@ -267,6 +279,13 @@ struct avd_av1_stream {
 	unsigned int nbanks;
 	struct avd_av1_bank bank[AVD_AV1_BANKS];
 	struct avd_av1_bank *b;
+
+	/* What the run being built took from the controls, see avd_ctrl_copy(). */
+	struct {
+		struct v4l2_ctrl_av1_sequence seq;
+		struct v4l2_ctrl_av1_frame frame;
+		struct v4l2_ctrl_av1_film_grain grain;
+	} params;
 };
 
 /*
@@ -298,18 +317,22 @@ static bool avd_av1_writes_seg(u8 flags)
 
 /*
  * Queued CDF output is private coherent VP storage, published by the tagged
- * VP callback after the queue's dma_rmb(). CAPTURE maps and motion fields
- * retain their PP boundary. Slot timestamps, not refresh order, select inputs.
+ * VP callback after the queue's dma_rmb(). The motion field is written by VP,
+ * so a named reference only needs its VP_DONE before another picture reads it;
+ * CAPTURE segmentation maps retain their PP boundary. Slot timestamps, not
+ * refresh order, select inputs.
  */
 static bool avd_av1_depends(const struct v4l2_ctrl_av1_frame *frame,
 			   const struct avd_av1_bank *bank)
 {
 	/* Preserve same-VP ordering for named references when engines differ. */
-	for (unsigned int i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++)
-		if (avd_av1_ref_ts(frame, frame->ref_frame_idx[i]) == bank->timestamp &&
-		    (!smp_load_acquire(&bank->vp_done) ||
-		     (frame->flags & V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS)))
+	for (unsigned int i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
+		if (avd_av1_ref_ts(frame, frame->ref_frame_idx[i]) != bank->timestamp)
+			continue;
+		/* Pairs with the release of vp_done in avd_av1_vp_done(). */
+		if (!smp_load_acquire(&bank->vp_done))
 			return true;
+	}
 
 	if (frame->primary_ref_frame >= AV1_PRIMARY_REF_NONE ||
 	    avd_av1_ref_ts(frame, frame->ref_frame_idx[frame->primary_ref_frame]) !=
@@ -323,11 +346,59 @@ static bool avd_av1_depends(const struct v4l2_ctrl_av1_frame *frame,
 		       DIV_ROUND_UP(frame->frame_height_minus_1 + 1, 8);
 }
 
+/*
+ * A client may queue a CAPTURE buffer as the destination of a new picture
+ * while earlier pictures still read it as a reference. The firmware starts PP
+ * in submission order on its single PP engine, so the new picture's PP writes
+ * the pixels only after every earlier PP has read them. The tail behind the
+ * pixels has no such order: prepare fills the CDFs and segmentation map from
+ * the host, and VP may write the motion field and map while earlier pictures
+ * are still in PP. Hold the new picture while a busy bank reads that tail.
+ */
+static bool avd_av1_tail_busy(const struct avd_av1_stream *av1_ctx,
+			      const struct avd_decoded_buffer *dst)
+{
+	/* Two CAPTURE indices may share one DMA-BUF, and so one tail. */
+	const struct dma_buf *dbuf = dst->base.vb.vb2_buf.planes[0].dbuf;
+
+	for (unsigned int i = 0; i < av1_ctx->nbanks; i++) {
+		const struct avd_av1_bank *bank = &av1_ctx->bank[i];
+
+		if (!READ_ONCE(bank->busy))
+			continue;
+		for (unsigned int j = 0; j < bank->num_tail_refs; j++) {
+			const struct avd_decoded_buffer *ref = bank->tail_refs[j];
+
+			if (ref == dst ||
+			    (dbuf && ref->base.vb.vb2_buf.planes[0].dbuf == dbuf))
+				return true;
+		}
+	}
+	return false;
+}
+
+/* Record a reference whose CAPTURE tail the picture being built reads by DMA. */
+static void avd_av1_note_tail_ref(struct avd_ctx *ctx,
+				  const struct avd_decoded_buffer *dst,
+				  struct avd_decoded_buffer *ref)
+{
+	struct avd_av1_stream *av1_ctx = ((struct avd_av1_ctx *)ctx->priv)->stream;
+	struct avd_av1_bank *bank = av1_ctx->b;
+
+	if (av1_ctx->nbanks < 2 || ref == dst)
+		return;
+	for (unsigned int i = 0; i < bank->num_tail_refs; i++)
+		if (bank->tail_refs[i] == ref)
+			return;
+	if (bank->num_tail_refs < AVD_AV1_TAIL_REFS)
+		bank->tail_refs[bank->num_tail_refs++] = ref;
+}
+
 static bool avd_av1_ready(struct avd_ctx *ctx)
 {
 	struct avd_av1_ctx *codec = smp_load_acquire(&ctx->priv);
 	struct avd_av1_stream *av1_ctx;
-	struct vb2_v4l2_buffer *src;
+	struct vb2_v4l2_buffer *src, *dst;
 	struct v4l2_ctrl_handler *hdl;
 	struct v4l2_ctrl_ref *ref;
 	const struct v4l2_ctrl_av1_frame *frame = NULL;
@@ -368,6 +439,11 @@ static bool avd_av1_ready(struct avd_ctx *ctx)
 			if (READ_ONCE(av1_ctx->bank[i].busy) &&
 			    avd_av1_depends(frame, &av1_ctx->bank[i]))
 				ready = false;
+		/* m2m pairs the next OUTPUT with the next CAPTURE buffer. */
+		dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+		if (ready && dst &&
+		    avd_av1_tail_busy(av1_ctx, vb2_to_avd_decoded_buf(&dst->vb2_buf)))
+			ready = false;
 	}
 	v4l2_ctrl_request_hdl_put(hdl);
 	return ready;
@@ -442,31 +518,60 @@ static short avd_av1_dec_resolve_divisor_32(u32 d, short *shift)
 	return div_lut[f];
 }
 
-static void
-avd_av1_dec_get_shear_params(const u32 *params, s64 *alpha,
-					 s64 *beta, s64 *gamma, s64 *delta)
+/*
+ * Compute round_div(prod * y, 2^shift) without signed 64-bit overflow.
+ * Callers ensure |prod| <= 2^62, y <= BIT(DIV_LUT_PREC_BITS), and
+ * shift >= DIV_LUT_PREC_BITS.
+ */
+static s64 avd_av1_mul_div_pow2_signed(s64 prod, u32 y, unsigned int shift)
 {
-	const int *mat = params;
+	const u64 p = prod < 0 ? -(u64)prod : (u64)prod;
+	const u64 q_hi = (p >> DIV_LUT_PREC_BITS) * y;
+	const u64 rem = (p & (BIT_ULL(DIV_LUT_PREC_BITS) - 1)) * y;
+	const unsigned int k = shift - DIV_LUT_PREC_BITS;
+	u64 mag;
+
+	if (!k)
+		mag = q_hi + ((rem + BIT_ULL(DIV_LUT_PREC_BITS - 1)) >>
+			      DIV_LUT_PREC_BITS);
+	else
+		mag = (q_hi + (rem >> DIV_LUT_PREC_BITS) + BIT_ULL(k - 1)) >> k;
+
+	return prod < 0 ? -(s64)mag : (s64)mag;
+}
+
+VISIBLE_IF_KUNIT void
+avd_av1_dec_get_shear_params(const s32 *params, s64 *alpha,
+			     s64 *beta, s64 *gamma, s64 *delta)
+{
+	const s32 *mat = params;
 	short shift;
 	short y;
-	long long gv, dv;
+	s64 gv_q, dv_q;
+
+	*alpha = 0;
+	*beta = 0;
+	*gamma = 0;
+	*delta = 0;
 
 	if (mat[2] <= 0)
 		return;
 
-	*alpha = clamp_val(mat[2] - (1 << WARPEDMODEL_PREC_BITS), S16_MIN, S16_MAX);
-	*beta = clamp_val(mat[3], S16_MIN, S16_MAX);
+	y = avd_av1_dec_resolve_divisor_32((u32)mat[2], &shift);
+	if (y < 0)
+		return;
 
-	y = avd_av1_dec_resolve_divisor_32(abs(mat[2]), &shift) * (mat[2] < 0 ? -1 : 1);
+	*alpha = clamp_val((s64)mat[2] - (1LL << WARPEDMODEL_PREC_BITS),
+			   (s64)S16_MIN, (s64)S16_MAX);
+	*beta = clamp_val((s64)mat[3], (s64)S16_MIN, (s64)S16_MAX);
 
-	gv = ((long long)mat[4] * (1 << WARPEDMODEL_PREC_BITS)) * y;
+	gv_q = avd_av1_mul_div_pow2_signed((s64)mat[4] * (1LL << WARPEDMODEL_PREC_BITS),
+					   (u32)y, shift);
+	*gamma = clamp_val(gv_q, (s64)S16_MIN, (s64)S16_MAX);
 
-	*gamma = clamp_val((int)AV1_DIV_ROUND_UP_POW2_SIGNED(gv, shift), S16_MIN, S16_MAX);
-
-	dv = ((long long)mat[3] * mat[4]) * y;
-	*delta = clamp_val(mat[5] -
-		(int)AV1_DIV_ROUND_UP_POW2_SIGNED(dv, shift) - (1 << WARPEDMODEL_PREC_BITS),
-		S16_MIN, S16_MAX);
+	dv_q = avd_av1_mul_div_pow2_signed((s64)mat[3] * mat[4], (u32)y, shift);
+	*delta = clamp_val((s64)mat[5] - dv_q - (1LL << WARPEDMODEL_PREC_BITS),
+			   (s64)S16_MIN, (s64)S16_MAX);
 
 	*alpha = AV1_DIV_ROUND_UP_POW2_SIGNED(*alpha, WARP_PARAM_REDUCE_BITS)
 		 * (1 << WARP_PARAM_REDUCE_BITS);
@@ -477,6 +582,7 @@ avd_av1_dec_get_shear_params(const u32 *params, s64 *alpha,
 	*delta = AV1_DIV_ROUND_UP_POW2_SIGNED(*delta, WARP_PARAM_REDUCE_BITS)
 		* (1 << WARP_PARAM_REDUCE_BITS);
 }
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_dec_get_shear_params);
 
 static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
@@ -569,21 +675,21 @@ static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 	}
 }
 
-static int avd_av1_get_dist(struct avd_av1_run *run, int a, int b)
+VISIBLE_IF_KUNIT int avd_av1_get_dist(const struct v4l2_ctrl_av1_sequence *seq,
+				      int a, int b)
 {
-	const struct v4l2_ctrl_av1_sequence *seq = run->seq;
-	int bits = seq->order_hint_bits - 1;
 	int diff, m;
 
-	if (!seq->order_hint_bits)
+	if (!seq->order_hint_bits || seq->order_hint_bits > 8)
 		return 0;
 
 	diff = a - b;
-	m = 1 << bits;
+	m = 1 << (seq->order_hint_bits - 1);
 	diff = (diff & (m - 1)) - (diff & m);
 
 	return diff;
 }
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_get_dist);
 
 static bool is_valid_ref_frame(struct avd_ctx *ctx, struct avd_av1_run *run,
 			       struct avd_decoded_buffer *dst, int mi_cols,
@@ -636,7 +742,8 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 		}
 
 		if (avd_av1_get_dist(
-			    run, frame->order_hints[V4L2_AV1_REF_BWDREF_FRAME],
+			    run->seq,
+			    frame->order_hints[V4L2_AV1_REF_BWDREF_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
 				       V4L2_AV1_REF_BWDREF_FRAME)) {
@@ -645,7 +752,8 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 		}
 
 		if (avd_av1_get_dist(
-			    run, frame->order_hints[V4L2_AV1_REF_ALTREF2_FRAME],
+			    run->seq,
+			    frame->order_hints[V4L2_AV1_REF_ALTREF2_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
 				       V4L2_AV1_REF_ALTREF2_FRAME)) {
@@ -655,7 +763,8 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 
 		if (ref_stamp >= 0 &&
 		    avd_av1_get_dist(
-			    run, frame->order_hints[V4L2_AV1_REF_ALTREF_FRAME],
+			    run->seq,
+			    frame->order_hints[V4L2_AV1_REF_ALTREF_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
 				       V4L2_AV1_REF_ALTREF_FRAME)) {
@@ -732,7 +841,7 @@ static void set_ref_hdr(struct avd_ctx *ctx, struct avd_av1_run *run)
 	for (i = 0; i < 7; i++) {
 		sign_bias |= AV1_SIGN_BIAS(
 			avd_av1_get_dist(
-				run,
+				run->seq,
 				frame->order_hints[i + V4L2_AV1_REF_LAST_FRAME],
 				frame->order_hint) > 0,
 			6 - i);
@@ -977,6 +1086,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 					ref->av1.color_size);
 
 			pusha(ref_addr, "r_color", ref_idx);
+			avd_av1_note_tail_ref(ctx, dst, ref);
 		}
 	}
 
@@ -1138,24 +1248,18 @@ static void set_tiles(struct avd_ctx *ctx, struct avd_av1_run *run)
 		seq->flags & V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK ? 5 :
 									     4;
 
-	av1_ctx->submit_num = tile_info->tile_cols * tile_info->tile_rows;
+	av1_ctx->submit_num = run->tile_cols * run->tile_rows;
 
-	for (row = 0; row < tile_info->tile_rows; row++) {
-		for (col = 0; col < tile_info->tile_cols; col++) {
+	for (row = 0; row < run->tile_rows; row++) {
+		for (col = 0; col < run->tile_cols; col++) {
 			ctx->job.num++;
-			tile_id = row * tile_info->tile_cols + col;
+			tile_id = row * run->tile_cols + col;
 			tile_group = &run->tile_group[tile_id];
 
-			push(AVD_OP_CODED_DATA |
-				     AVD_OP_CODED_DATA_ADDR(
-					     (run->base.coded_in +
-					      tile_group->tile_offset) >>
-					     32),
-			     "tile_start");
-			push((u32)((run->base.coded_in +
-				    tile_group->tile_offset) &
-				   0xffffffff),
-			     "tile_addr");
+			push_coded_data(ctx,
+					run->base.coded_in +
+					tile_group->tile_offset,
+					0);
 			push(tile_group->tile_size, "tile_size");
 
 			sb_row =
@@ -1275,6 +1379,7 @@ static void avd_av1_set_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
 			vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
 			off;
 		prev_seg = vb2_plane_vaddr(&ref->base.vb.vb2_buf, 0) + off;
+		avd_av1_note_tail_ref(ctx, dst, ref);
 	} else {
 		run->addresses.prev_seg = av1_ctx->bufs.no_prev_seg.addr;
 	}
@@ -1396,34 +1501,129 @@ static void update_dec_buf_info(struct avd_decoded_buffer *buf,
 		buf->av1.ref_frame_idx[i] = frame->ref_frame_idx[i];
 }
 
-/* The engine fetches each tile from these: bad values make it read wild addresses. */
-static int avd_av1_check_tiles(struct avd_ctx *ctx, struct avd_av1_run *run,
-			       unsigned int entries)
+/*
+ * The engine fetches each tile from these: bad values make it read wild
+ * addresses. set_tiles() also looks each entry's tile_row and tile_col up in
+ * the frame's tile_info arrays; in a conformant stream they are below
+ * TileRows and TileCols (AV1 5.11.1, tile_group_obu()), and TileRows and
+ * TileCols are at most MAX_TILE_ROWS and MAX_TILE_COLS (AV1 section 3).
+ */
+VISIBLE_IF_KUNIT int
+avd_av1_check_tiles(struct device *dev, unsigned int tile_rows,
+		    unsigned int tile_cols,
+		    const struct v4l2_ctrl_av1_tile_group_entry *tile_group,
+		    unsigned int entries, size_t payload)
 {
-	unsigned int tiles = run->frame->tile_info.tile_cols *
-			     run->frame->tile_info.tile_rows;
+	unsigned int tiles = tile_cols * tile_rows;
 	unsigned int t;
-	size_t payload;
 
+	if (tile_rows > V4L2_AV1_MAX_TILE_ROWS ||
+	    tile_cols > V4L2_AV1_MAX_TILE_COLS)
+		return -EINVAL;
 	if (entries < tiles) {
-		dev_err_ratelimited(ctx->dev->dev, "AV1: %u tiles but %u tile entries\n",
+		dev_err_ratelimited(dev, "AV1: %u tiles but %u tile entries\n",
 				    tiles, entries);
 		return -EINVAL;
 	}
-	if (!tiles)
-		return 0;
-	payload = vb2_get_plane_payload(&run->base.bufs.src->vb2_buf, 0);
 	for (t = 0; t < tiles; t++) {
-		const struct v4l2_ctrl_av1_tile_group_entry *e = &run->tile_group[t];
+		const struct v4l2_ctrl_av1_tile_group_entry *e = &tile_group[t];
 
 		if ((u64)e->tile_offset + e->tile_size > payload) {
-			dev_err_ratelimited(ctx->dev->dev, "AV1: tile %u at %u+%u past %zu bytes\n",
+			dev_err_ratelimited(dev, "AV1: tile %u at %u+%u past %zu bytes\n",
 					    t, e->tile_offset, e->tile_size, payload);
+			return -EINVAL;
+		}
+		if (e->tile_row >= tile_rows || e->tile_col >= tile_cols) {
+			dev_err_ratelimited(dev, "AV1: tile %u at row %u col %u of %ux%u\n",
+					    t, e->tile_row, e->tile_col,
+					    tile_rows, tile_cols);
 			return -EINVAL;
 		}
 	}
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_check_tiles);
+
+/*
+ * The tiles of one dimension must cover the frame's superblocks the way
+ * tile_info() lays them out (AV1 5.9.15): at least one tile, tile i starting
+ * at the superblocks of the tiles before it, << sbShift, in MI units, and
+ * the tile sizes adding up to the frame's superblocks. set_tiles() programs
+ * each tile's start and end from these, and the work buffers are sized from
+ * the tile sizes.
+ */
+static int avd_av1_check_tile_dim(const u32 *mi_starts, const u32 *sbs_minus_1,
+				  unsigned int tiles, unsigned int max_tiles,
+				  u32 mi_size, unsigned int sb_shift)
+{
+	u32 sbs = (mi_size + (1 << sb_shift) - 1) >> sb_shift;
+	u32 start = 0;
+	unsigned int i;
+
+	if (!tiles || tiles > max_tiles)
+		return -EINVAL;
+	for (i = 0; i < tiles; i++) {
+		if (start >= sbs || mi_starts[i] != start << sb_shift ||
+		    sbs_minus_1[i] >= sbs - start)
+			return -EINVAL;
+		start += sbs_minus_1[i] + 1;
+	}
+	return start == sbs ? 0 : -EINVAL;
+}
+
+/*
+ * The frame is MiCols x MiRows 4x4 blocks (AV1 5.9.9, compute_image_size()),
+ * in superblocks of 16 or 32 of them (sbShift 4 or 5, AV1 5.9.15). The tile
+ * whose CDFs are kept is one of the frame's tiles (AV1 6.8.14).
+ */
+VISIBLE_IF_KUNIT int
+avd_av1_check_tile_info(struct device *dev,
+			const struct v4l2_ctrl_av1_sequence *seq,
+			const struct v4l2_ctrl_av1_frame *frame)
+{
+	const struct v4l2_av1_tile_info *t = &frame->tile_info;
+	unsigned int sb_shift =
+		seq->flags & V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK ? 5 : 4;
+	u32 mi_cols = 2 * (((u32)frame->frame_width_minus_1 + 1 + 7) >> 3);
+	u32 mi_rows = 2 * (((u32)frame->frame_height_minus_1 + 1 + 7) >> 3);
+
+	if (avd_av1_check_tile_dim(t->mi_col_starts, t->width_in_sbs_minus_1,
+				   t->tile_cols, V4L2_AV1_MAX_TILE_COLS,
+				   mi_cols, sb_shift) ||
+	    avd_av1_check_tile_dim(t->mi_row_starts, t->height_in_sbs_minus_1,
+				   t->tile_rows, V4L2_AV1_MAX_TILE_ROWS,
+				   mi_rows, sb_shift)) {
+		dev_err_ratelimited(dev, "AV1: %ux%u tiles do not cover the %ux%u frame\n",
+				    t->tile_cols, t->tile_rows,
+				    frame->frame_width_minus_1 + 1,
+				    frame->frame_height_minus_1 + 1);
+		return -EINVAL;
+	}
+	if (t->context_update_tile_id >= t->tile_cols * t->tile_rows)
+		return -EINVAL;
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_check_tile_info);
+
+/*
+ * Setting a larger tile-group array reallocates the control's storage and
+ * frees the old one under the control lock, which the run does not otherwise
+ * hold. Copy the entries under that lock; the run checks and uses the copy.
+ */
+VISIBLE_IF_KUNIT struct v4l2_ctrl_av1_tile_group_entry *
+avd_av1_copy_tile_group(struct v4l2_ctrl *ctrl, unsigned int *entries)
+{
+	struct v4l2_ctrl_av1_tile_group_entry *copy;
+
+	v4l2_ctrl_lock(ctrl);
+	*entries = ctrl->elems;
+	copy = kmemdup_array(ctrl->p_cur.p, ctrl->elems, ctrl->elem_size,
+			     GFP_KERNEL);
+	v4l2_ctrl_unlock(ctrl);
+	return copy;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_copy_tile_group);
 
 /*
  * Only the AV1 Main profile at 4:2:0 (8 and 10 bits) decodes. A High
@@ -1433,6 +1633,14 @@ static int avd_av1_check_tiles(struct avd_ctx *ctx, struct avd_av1_run *run,
  * when the sequence is set and again when a frame runs, so it never
  * reaches the decoder.
  */
+static enum avd_image_fmt
+avd_av1_seq_image_fmt(const struct v4l2_ctrl_av1_sequence *seq)
+{
+	/* avd_av1_validate_sequence() admits only Main profile 4:2:0. */
+	return seq->bit_depth == 8 ? AVD_IMG_FMT_420_8BIT :
+				     AVD_IMG_FMT_420_10BIT;
+}
+
 static int avd_av1_validate_sequence(struct avd_ctx *ctx,
 				     const struct v4l2_ctrl_av1_sequence *seq)
 {
@@ -1447,12 +1655,56 @@ static int avd_av1_validate_sequence(struct avd_ctx *ctx,
 		return -EINVAL; /* monochrome (4:0:0) is refused */
 	if ((seq->flags & subsampling) != subsampling)
 		return -EINVAL;
+	if (seq->flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT) {
+		if (!seq->order_hint_bits || seq->order_hint_bits > 8)
+			return -EINVAL;
+	} else if (seq->order_hint_bits) {
+		return -EINVAL;
+	}
 
 	return 0;
 }
 
+/*
+ * The map, CDFs and color data sit at the end of the CAPTURE buffer, sized by
+ * the frame, so the frame must fit the CAPTURE format. So must the width it
+ * is upscaled to, which goes into the header as it is and divides the scale
+ * factors: superres only widens the frame, from frame_width to upscaled_width
+ * (AV1 7.16), and without it the two are equal (AV1 5.9.8, superres_params()).
+ */
+VISIBLE_IF_KUNIT int
+avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame, u32 width,
+			 u32 height)
+{
+	u32 frame_width;
+
+	if (frame->frame_width_minus_1 >= width ||
+	    frame->frame_height_minus_1 >= height)
+		return -EINVAL;
+
+	frame_width = frame->frame_width_minus_1 + 1;
+	if (frame->upscaled_width < frame_width ||
+	    frame->upscaled_width > width)
+		return -EINVAL;
+	if (!(frame->flags & V4L2_AV1_FRAME_FLAG_USE_SUPERRES) &&
+	    frame->upscaled_width != frame_width)
+		return -EINVAL;
+	/*
+	 * With superres the denominator goes into the header less one; the
+	 * stream codes it as 9 to 16 (AV1 5.9.8), the control core only
+	 * bounds it from above.
+	 */
+	if ((frame->flags & V4L2_AV1_FRAME_FLAG_USE_SUPERRES) &&
+	    frame->superres_denom < 9)
+		return -EINVAL;
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_check_frame_size);
+
 static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
+	struct avd_av1_stream *av1_ctx = ((struct avd_av1_ctx *)ctx->priv)->stream;
 	struct v4l2_ctrl *ctrl;
 	int dst_len, ret, tlb_len;
 
@@ -1460,25 +1712,50 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	if (run->base.setup_err)
 		return run->base.setup_err;
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_AV1_SEQUENCE);
-	if (WARN_ON(!ctrl))
-		return -EINVAL;
-	run->seq = ctrl->p_cur.p;
+	/*
+	 * The checks below and the builders must see the same parameters, and
+	 * the controls can be set again at any time: use copies.
+	 */
+	ret = avd_ctrl_copy(ctx, V4L2_CID_STATELESS_AV1_SEQUENCE,
+			    &av1_ctx->params.seq, sizeof(av1_ctx->params.seq));
+	if (!ret)
+		ret = avd_ctrl_copy(ctx, V4L2_CID_STATELESS_AV1_FRAME,
+				    &av1_ctx->params.frame,
+				    sizeof(av1_ctx->params.frame));
+	if (!ret)
+		ret = avd_ctrl_copy(ctx, V4L2_CID_STATELESS_AV1_FILM_GRAIN,
+				    &av1_ctx->params.grain,
+				    sizeof(av1_ctx->params.grain));
+	if (WARN_ON(ret))
+		return ret;
+	run->seq = &av1_ctx->params.seq;
+	run->frame = &av1_ctx->params.frame;
+	run->grain = &av1_ctx->params.grain;
 
 	/* The sequence may have been set, unchecked, while another codec was selected. */
 	ret = avd_av1_validate_sequence(ctx, run->seq);
+	if (!ret)
+		ret = avd_check_run_image_fmt(ctx,
+					      avd_av1_seq_image_fmt(run->seq));
 	if (ret)
 		return ret;
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_AV1_FRAME);
-	if (WARN_ON(!ctrl))
-		return -EINVAL;
-	run->frame = ctrl->p_cur.p;
-
-	/* The map, CDFs and color data sit at the buffer's end, sized by the frame. */
-	if (run->frame->frame_width_minus_1 + 1 > ctx->decoded_fmt.fmt.pix_mp.width ||
-	    run->frame->frame_height_minus_1 + 1 > ctx->decoded_fmt.fmt.pix_mp.height)
-		return -EINVAL;
+	ret = avd_av1_check_frame_size(run->frame,
+				       ctx->decoded_fmt.fmt.pix_mp.width,
+				       ctx->decoded_fmt.fmt.pix_mp.height);
+	/*
+	 * The upscaled frame is the stored picture. Until the reference grid
+	 * of a superres frame is known, its coded width must also fall on
+	 * the same Interchange tile columns.
+	 */
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run->frame->upscaled_width,
+					run->frame->frame_height_minus_1 + 1);
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, run->frame->frame_width_minus_1 + 1,
+					run->frame->frame_height_minus_1 + 1);
+	if (ret)
+		return ret;
 
 	/*
 	 * The CDF and segmentation map loads index the reference arrays with
@@ -1493,20 +1770,24 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 			return -EINVAL;
 	}
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY);
-	if (WARN_ON(!ctrl))
-		return -EINVAL;
-	run->tile_group = ctrl->p_cur.p;
-	ret = avd_av1_check_tiles(ctx, run, ctrl->elems);
+	ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);
 	if (ret)
 		return ret;
 
 	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_AV1_FILM_GRAIN);
+			      V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY);
 	if (WARN_ON(!ctrl))
 		return -EINVAL;
-	run->grain = ctrl->p_cur.p;
+	run->tile_group = avd_av1_copy_tile_group(ctrl, &run->tile_group_entries);
+	if (!run->tile_group)
+		return -ENOMEM;
+	run->tile_rows = run->frame->tile_info.tile_rows;
+	run->tile_cols = run->frame->tile_info.tile_cols;
+	ret = avd_av1_check_tiles(ctx->dev->dev, run->tile_rows, run->tile_cols,
+				  run->tile_group, run->tile_group_entries,
+				  vb2_get_plane_payload(&run->base.bufs.src->vb2_buf, 0));
+	if (ret)
+		return ret;
 
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
 	tlb_len = avd_color_size(run->frame->frame_width_minus_1 + 1,
@@ -1665,7 +1946,7 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 
 static int avd_av1_run(struct avd_ctx *ctx)
 {
-	struct avd_av1_run run;
+	struct avd_av1_run run = {};
 	struct avd_av1_stream *av1_ctx = ((struct avd_av1_ctx *)ctx->priv)->stream;
 	struct avd_decoded_buffer *dst, *ref;
 	int ret;
@@ -1673,7 +1954,7 @@ static int avd_av1_run(struct avd_ctx *ctx)
 	ret = avd_av1_run_preamble(ctx, &run);
 	if (ret) {
 		avd_run_postamble(ctx, &run.base);
-		return ret;
+		goto out;
 	}
 
 	/* The CDF and segmentation map copies need the CPU mappings. */
@@ -1687,7 +1968,8 @@ static int avd_av1_run(struct avd_ctx *ctx)
 	if (!vb2_plane_vaddr(&dst->base.vb.vb2_buf, 0) ||
 	    !vb2_plane_vaddr(&ref->base.vb.vb2_buf, 0)) {
 		avd_run_postamble(ctx, &run.base);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out;
 	}
 	if (av1_ctx->nbanks > 1) {
 		struct avd_av1_bank *bank = NULL;
@@ -1699,7 +1981,8 @@ static int avd_av1_run(struct avd_ctx *ctx)
 			}
 		if (!bank) {
 			avd_run_postamble(ctx, &run.base);
-			return -EBUSY;
+			ret = -EBUSY;
+			goto out;
 		}
 		av1_ctx->b = bank;
 		smp_store_release(&ctx->priv, &bank->codec);
@@ -1707,6 +1990,7 @@ static int avd_av1_run(struct avd_ctx *ctx)
 		WRITE_ONCE(bank->vp_done, false);
 		WRITE_ONCE(bank->busy, true);
 		bank->dst = dst;
+		bank->num_tail_refs = 0;
 		bank->timestamp = run.base.bufs.src->vb2_buf.timestamp;
 		bank->flags = run.frame->flags;
 		bank->seg_flags = run.frame->segmentation.flags;
@@ -1714,18 +1998,16 @@ static int avd_av1_run(struct avd_ctx *ctx)
 	}
 
 	ret = avd_init_job(ctx, AVD_CODEC_AV1,
-			   run.frame->tile_info.tile_cols *
-					   run.frame->tile_info.tile_rows +
-				   1);
+			   run.tile_cols * run.tile_rows + 1);
 	if (ret) {
 		avd_run_postamble(ctx, &run.base);
-		return ret;
+		goto out;
 	}
 
 	ret = avd_av1_alloc_work_bufs(ctx, &run);
 	if (ret) {
 		avd_run_postamble(ctx, &run.base);
-		return ret;
+		goto out;
 	}
 
 	update_dec_buf_info(dst, run.seq, run.frame);
@@ -1742,7 +2024,10 @@ static int avd_av1_run(struct avd_ctx *ctx)
 
 	avd_run_postamble(ctx, &run.base);
 
-	return avd_submit_job(ctx);
+	ret = avd_submit_job(ctx);
+out:
+	kfree(run.tile_group);
+	return ret;
 }
 
 
@@ -1789,7 +2074,7 @@ static int avd_av1_alloc_bufs(struct avd_ctx *ctx, struct avd_av1_bank *bank)
 	struct avd_dev *avd = ctx->dev;
 	int ret;
 
-	ret = avd_buf_alloc(avd, &bank->codec.bufs.inst, fifo_size());
+	ret = avd_buf_alloc(avd, &bank->codec.bufs.inst, ctx->fifo_size);
 	if (ret)
 		return ret;
 
@@ -1881,25 +2166,17 @@ err_free_ctx:
 static enum avd_image_fmt avd_av1_get_image_fmt(struct avd_ctx *ctx,
 						struct v4l2_ctrl *ctrl)
 {
-#define BIT_DEPTH(chroma)                                    \
-	(seq->bit_depth == 8 ? AVD_IMG_FMT_##chroma##_8BIT : \
-			       AVD_IMG_FMT_##chroma##_10BIT)
-
-	const struct v4l2_ctrl_av1_sequence *seq = ctrl->p_new.p_av1_sequence;
-
 	if (ctrl->id != V4L2_CID_STATELESS_AV1_SEQUENCE)
 		return AVD_IMG_FMT_ANY;
 
-	/* avd_av1_validate_sequence() admits only Main profile 4:2:0. */
-	return BIT_DEPTH(420);
-#undef BIT_DEPTH
+	return avd_av1_seq_image_fmt(ctrl->p_new.p_av1_sequence);
 }
 
 static unsigned int avd_av1_pp_kicks(struct avd_ctx *ctx)
 {
 	struct avd_av1_ctx *priv = ctx->priv;
 
-	return max_t(int, priv->submit_num, 1);
+	return max_t(u32, priv->submit_num, 1);
 }
 
 static void avd_av1_submit(struct avd_ctx *ctx)
@@ -1913,7 +2190,7 @@ static void avd_av1_submit(struct avd_ctx *ctx)
 		       AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx) |
 		       AVD_OP_EXEC_FIFO_MASK(avd->variant->fifo_slots),
 	       avd->ctrl + avd->variant->submit_offset);
-	for (int i = 0; i < av1_ctx->submit_num - 1; i++) {
+	for (u32 i = 1; i < av1_ctx->submit_num; i++) {
 		writel(AVD_OP_EXEC | AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx) |
 			       AVD_OP_EXEC_FIFO_MASK(avd->variant->fifo_slots),
 		       avd->ctrl + avd->variant->submit_offset);
@@ -1933,12 +2210,43 @@ static void avd_av1_adjust_decoded_fmt(struct avd_ctx *ctx,
 		avd_av1_seg_size(pix_mp->width, pix_mp->height);
 }
 
+/*
+ * Frames in flight may still read @dst as a reference. With banks, PP writes
+ * its pixels after theirs, in submission order, and avd_av1_ready() holds the
+ * picture while a busy bank reads its tail. Check the tail again here: the
+ * job may be a retry, and the pin wait still covers a busy tail.
+ */
+static bool avd_av1_dst_reuse_ordered(struct avd_ctx *ctx,
+				      const struct avd_decoded_buffer *dst)
+{
+	/* Pairs with the release of ctx->priv in avd_av1_run() and _start(). */
+	struct avd_av1_ctx *codec = smp_load_acquire(&ctx->priv);
+
+	return codec && codec->stream->nbanks > 1 &&
+	       !avd_av1_tail_busy(codec->stream, dst);
+}
+
 static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
+	struct vb2_queue *vq;
+
 	if (ctrl->id == V4L2_CID_STATELESS_AV1_SEQUENCE)
 		return avd_av1_validate_sequence(ctx,
 						 ctrl->p_new.p_av1_sequence);
 	/* width should also be > 8 */
+	if (ctrl->id != V4L2_CID_STATELESS_AV1_FRAME)
+		return 0;
+
+	/*
+	 * The CAPTURE format is fixed while its buffers are allocated: a frame
+	 * that does not fit them cannot be decoded, as the run finds too.
+	 * Before that the format may still be set to the stream's.
+	 */
+	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	if (vb2_is_busy(vq))
+		return avd_av1_check_frame_size(ctrl->p_new.p_av1_frame,
+						ctx->decoded_fmt.fmt.pix_mp.width,
+						ctx->decoded_fmt.fmt.pix_mp.height);
 	return 0;
 }
 
@@ -1950,6 +2258,7 @@ const struct avd_coded_fmt_ops avd_av1_fmt_ops = {
 	.done = avd_av1_done,
 	.vp_done = avd_av1_vp_done,
 	.ready = avd_av1_ready,
+	.dst_reuse_ordered = avd_av1_dst_reuse_ordered,
 	.submit = avd_av1_submit,
 	.pp_kicks = avd_av1_pp_kicks,
 	.try_ctrl = avd_av1_try_ctrl,
