@@ -64,6 +64,7 @@ struct apple_rtkit {
 
 	unsigned int iop_power_state;
 	unsigned int ap_power_state;
+	bool pwrgate_wake_pending;
 	bool crashed;
 	bool shutting_down;
 	/*

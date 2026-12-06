@@ -59,6 +59,7 @@ struct apple_rtkit {
  bool v27_rx_failed;
  int boot_result;
  unsigned iop_power_state, ap_power_state;
+ bool pwrgate_wake_pending;
  unsigned long endpoints[4], started[4];
  char *syslog_msg_buffer;
  size_t syslog_n_entries, syslog_msg_size;
