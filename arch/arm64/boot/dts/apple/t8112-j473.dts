@@ -93,6 +93,122 @@
 };
 
 /*
+ * The MTP's power states. On the laptops the MTP runs them itself (no AP
+ * power-state register), but on the Mac mini, which has no MTP user, they
+ * are plain registers in the always-on PMGR (ADT pmgr ps-regs[4], 11 states)
+ * and the boot loader leaves them on. Nothing uses them here, so genpd turns
+ * them off as unused, as macOS does. Left on, they keep the SoC from
+ * finishing a deep sleep: the commit runs to the end and the Mac never
+ * comes back, until the sleep watchdog resets it.
+ */
+&{/soc} {
+	pmgr_mtp: power-management@23d28c000 {
+		compatible = "apple,t8112-pmgr", "apple,pmgr", "syscon", "simple-mfd";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		reg = <0x2 0x3d28c000 0 0x4000>;
+
+		ps_mtp_fabric: power-controller@0 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x0 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_fabric";
+		};
+
+		ps_mtp_gpio: power-controller@8 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x8 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_gpio";
+			power-domains = <&ps_mtp_fabric>;
+		};
+
+		ps_mtp_base: power-controller@10 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x10 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_base";
+			power-domains = <&ps_mtp_fabric>;
+		};
+
+		ps_mtp_periph: power-controller@18 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x18 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_periph";
+			power-domains = <&ps_mtp_fabric>;
+		};
+
+		ps_mtp_uart0: power-controller@20 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x20 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_uart0";
+			power-domains = <&ps_mtp_fabric>;
+		};
+
+		ps_mtp_cpu: power-controller@28 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x28 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_cpu";
+			power-domains = <&ps_mtp_fabric>;
+		};
+
+		ps_mtp_scm_fabric: power-controller@30 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x30 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_scm_fabric";
+			power-domains = <&ps_mtp_periph>;
+		};
+
+		ps_mtp_spi0: power-controller@38 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x38 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_spi0";
+			power-domains = <&ps_mtp_fabric>;
+		};
+
+		ps_mtp_i2cm0: power-controller@40 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x40 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_i2cm0";
+			power-domains = <&ps_mtp_fabric>;
+		};
+
+		ps_mtp_sram: power-controller@48 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x48 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_sram";
+			power-domains = <&ps_mtp_fabric>;
+		};
+
+		ps_mtp_dma: power-controller@50 {
+			compatible = "apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate";
+			reg = <0x50 4>;
+			#power-domain-cells = <0>;
+			#reset-cells = <0>;
+			label = "mtp_dma";
+			power-domains = <&ps_mtp_fabric>;
+		};
+	};
+};
+
+/*
  * Keep the power-domains used for the HDMI port on (disp0 stays always-on
  * from t8112.dtsi).
  */
