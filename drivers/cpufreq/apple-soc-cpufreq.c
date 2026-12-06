@@ -435,9 +435,9 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 };
 
 /*
- * T6030 uses 5-bit PS1 state IDs starting at 1 with lazy fast-switch
- * verification and T8112-layout status readback. M3 uses CYC_OVRD CPU PD in
- * cpuidle-apple, so cluster idle parking stays inert.
+ * T6030, T6031 and T8122 (M3 family) use 5-bit PS1 state IDs starting at 1
+ * with lazy fast-switch verification and T8112-layout status readback. M3
+ * uses CYC_OVRD CPU PD in cpuidle-apple, so cluster idle parking stays inert.
  */
 static const struct apple_soc_cpufreq_info soc_t6030_info = {
 	.verify_transition = true,
@@ -496,6 +496,14 @@ static const struct of_device_id apple_soc_cpufreq_of_match[] __maybe_unused = {
 	},
 	{
 		.compatible = "apple,t6030-cluster-cpufreq",
+		.data = &soc_t6030_info,
+	},
+	{
+		.compatible = "apple,t6031-cluster-cpufreq",
+		.data = &soc_t6030_info,
+	},
+	{
+		.compatible = "apple,t8122-cluster-cpufreq",
 		.data = &soc_t6030_info,
 	},
 	{

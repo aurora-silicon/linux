@@ -193,6 +193,8 @@ static const struct cft_layout cft_layouts[] = {
 	{ "apple,s5l8960x-cluster-cpufreq", GENMASK(24, 22), GENMASK(5, 3), 0, 7, false },
 	{ "apple,t8103-cluster-cpufreq", GENMASK(4, 0), GENMASK(7, 4), 0, 15, true },
 	{ "apple,t6030-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
+	{ "apple,t6031-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
+	{ "apple,t8122-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
 	{ "apple,t8112-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 0, 31, false },
 	{ "apple,t8132-cluster-cpufreq", GENMASK(4, 0), 0, 1, 31, false },
 	{ "apple,cluster-cpufreq", GENMASK(4, 0), 0, 0, 15, false },
@@ -1421,6 +1423,10 @@ static void cft_test_t6030_lazy_fast_switch(struct kunit *test)
 	unsigned int freq;
 
 	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t6030-cluster-cpufreq"),
+			    &soc_t6030_info);
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t6031-cluster-cpufreq"),
+			    &soc_t6030_info);
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t8122-cluster-cpufreq"),
 			    &soc_t6030_info);
 	KUNIT_EXPECT_TRUE(test, soc_t6030_info.verify_transition);
 	KUNIT_EXPECT_EQ(test, soc_t6030_info.transition_timeout_us, 2000U);
