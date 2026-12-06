@@ -355,7 +355,8 @@ EXPORT_SYMBOL_GPL(apple_pmp_telemetry_supported);
 static bool apple_pmp_hwmon_supported(const struct device_node *np)
 {
 	return apple_pmp_telemetry_supported(np) ||
-	       of_device_is_compatible(np, "apple,t8122-pmp-v2");
+	       of_device_is_compatible(np, "apple,t8122-pmp-v2") ||
+	       of_device_is_compatible(np, "apple,t6030-pmp-v2");
 }
 
 static void apple_pmp_thermal_unregister(void *data)
