@@ -9,7 +9,7 @@
 //! Copyright (C) The Asahi Linux Contributors
 
 use core::mem;
-use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use core::sync::atomic::{fence, AtomicI32, AtomicPtr, Ordering};
 
 mod pmp_alloc;
 mod pmp_bootargs;
@@ -257,8 +257,10 @@ impl PmpData {
         let rtk = self.rtkit.lock().take();
         if let Some(mut rtk) = rtk {
             // The PMP CPU was started and stays running on retained buffers, so
-            // block any later reprobe before releasing the mailbox RX cookie.
-            RETIRED.store(true, Ordering::Release);
+            // persist retirement in built-in pmp-report before releasing the
+            // mailbox RX cookie (surviving modular apple-pmp unload/reload).
+            // SAFETY: built-in atomic retirement flag with release ordering.
+            unsafe { bindings::apple_pmp_report_mark_retired() };
             rtk.retain_shared_buffers_on_drop();
             drop(rtk);
         }
@@ -1190,10 +1192,6 @@ const HW_CFG_T6030: PmpHwConfig = PmpHwConfig {
     commit_cpu_down: false,
 };
 
-/// Set once an instance is torn down while PMP firmware stays running on
-/// retained DMA buffers; prevents reprobing into an active coprocessor.
-static RETIRED: AtomicBool = AtomicBool::new(false);
-
 impl Drop for PmpDriver {
     fn drop(&mut self) {
         self.0.teardown(ENODEV);
@@ -1239,7 +1237,8 @@ impl platform::Driver for PmpDriver {
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
-        if RETIRED.load(Ordering::Acquire) {
+        // SAFETY: read-only acquire load of built-in atomic retirement flag.
+        if unsafe { bindings::apple_pmp_report_is_retired() } {
             dev_err!(
                 pdev.as_ref(),
                 "PMP firmware still running from earlier instance; reboot to reprobe\n"
@@ -1256,6 +1255,12 @@ impl platform::Driver for PmpDriver {
         let data = PmpData::new(pdev, cfg)?;
         let pmp_mmio = data.pmp_mmio.access(pdev.as_ref())?.as_view();
         let asc_mmio = data.asc_mmio.access(pdev.as_ref())?.as_view();
+        // Independently detect an already-running PMP CPU from hardware before
+        // touching SRAM boot arguments, even if the module was reloaded.
+        if asc_mmio.relaxed().read(ASC_CPU_CONTROL).cpu_run() != 0 {
+            dev_err!(dev, "PMP CPU is already running; reboot to reprobe\n");
+            return Err(ENODEV);
+        }
         // The firmware's own header describes what a sleep keeps; refuse an image it doesn't.
         data.sram_range(&pmp_mmio)?;
         let node = dev.fwnode().ok_or(EIO)?;

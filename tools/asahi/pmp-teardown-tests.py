@@ -25,6 +25,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 PMP_RS = ROOT / 'drivers/soc/apple/pmp.rs'
 TELEMETRY_C = ROOT / 'drivers/soc/apple/pmp-telemetry.c'
+REPORT_C = ROOT / 'drivers/pmdomain/apple/pmp-report.c'
+REPORT_KCONFIG = ROOT / 'drivers/pmdomain/apple/Kconfig'
 
 
 def extract_block(source: str, signature: str) -> str:
@@ -66,10 +68,16 @@ fn take_events() -> Vec<&'static str> {
 
 mod bindings {
     use std::ffi::c_void;
-    use super::push_event;
+    use std::sync::atomic::Ordering;
+    use super::{push_event, RETIRED};
 
     pub unsafe fn apple_pmp_unregister(_data: *const c_void) {
         push_event("apple_pmp_unregister");
+    }
+
+    pub unsafe fn apple_pmp_report_mark_retired() {
+        RETIRED.store(true, Ordering::Release);
+        push_event("apple_pmp_report_mark_retired");
     }
 
     pub unsafe fn apple_pmp_telemetry_unregister(_dev: *mut c_void) {
@@ -208,6 +216,7 @@ fn teardown_orders_unregister_stop_and_telemetry_and_retains_dma() {
         vec![
             "fail_display",
             "apple_pmp_unregister",
+            "apple_pmp_report_mark_retired",
             "rtkit_drop",
             "apple_pmp_telemetry_unregister",
         ]
@@ -238,6 +247,8 @@ def main() -> int:
             'skip-retain-dma',
             'unregister-after-stop',
             'skip-retired-store',
+            'skip-cpu-run-check',
+            'cpu-run-after-bootargs',
             'skip-telemetry-unregister',
             'skip-drop-teardown',
         ),
@@ -246,6 +257,8 @@ def main() -> int:
 
     src = PMP_RS.read_text(encoding='utf-8')
     tel_src = TELEMETRY_C.read_text(encoding='utf-8')
+    rep_src = REPORT_C.read_text(encoding='utf-8')
+    rep_kconfig = REPORT_KCONFIG.read_text(encoding='utf-8')
     stop_fn = extract_block(src, 'fn stop_rtkit(&self)')
     teardown_fn = extract_block(src, 'fn teardown(&self, err: Error)')
     drop_impl = extract_block(src, 'impl Drop for PmpDriver')
@@ -275,10 +288,27 @@ def main() -> int:
         teardown_fn = teardown_fn.replace(old_s, old_u, 1)
         teardown_fn = teardown_fn.replace('PLACEHOLDER_UNREG', old_s, 1)
     elif args.mutation == 'skip-retired-store':
-        old = 'RETIRED.store(true, Ordering::Release);'
+        old = 'unsafe { bindings::apple_pmp_report_mark_retired() };'
         if old not in stop_fn:
             raise RuntimeError('mutation site missing: skip-retired-store')
         stop_fn = stop_fn.replace(old, '', 1)
+    elif args.mutation == 'skip-cpu-run-check':
+        old = 'if asc_mmio.relaxed().read(ASC_CPU_CONTROL).cpu_run() != 0 {'
+        if old not in probe_fn:
+            raise RuntimeError('mutation site missing: skip-cpu-run-check')
+        probe_fn = probe_fn.replace(old, 'if false {', 1)
+    elif args.mutation == 'cpu-run-after-bootargs':
+        old_c = (
+            '        if asc_mmio.relaxed().read(ASC_CPU_CONTROL).cpu_run() != 0 {\n'
+            '            dev_err!(dev, "PMP CPU is already running; reboot to reprobe\\n");\n'
+            '            return Err(ENODEV);\n'
+            '        }'
+        )
+        old_p = '        data.patch_bootargs(&pmp_mmio, &patches, cfg.check_bootargs_uuid)?;'
+        if old_c not in probe_fn or old_p not in probe_fn:
+            raise RuntimeError('mutation site missing: cpu-run-after-bootargs')
+        probe_fn = probe_fn.replace(old_c, '', 1)
+        probe_fn = probe_fn.replace(old_p, old_p + '\n' + old_c, 1)
     elif args.mutation == 'skip-telemetry-unregister':
         old = 'unsafe { bindings::apple_pmp_telemetry_unregister(self.dev.as_raw()) };'
         if old not in teardown_fn:
@@ -290,6 +320,23 @@ def main() -> int:
             raise RuntimeError('mutation site missing: skip-drop-teardown')
         drop_impl = drop_impl.replace(old, '', 1)
 
+    if 'static RETIRED' in src:
+        print('FAIL line 0: retirement state must not live in modular pmp.rs')
+        return 1
+    if 'config APPLE_PMP_REPORT\n\tbool ' not in rep_kconfig:
+        print('FAIL line 0b: APPLE_PMP_REPORT must remain built-in bool')
+        return 1
+    for required in (
+        'void apple_pmp_report_mark_retired(void)',
+        'atomic_set_release(&apple_pmp_retired, 1);',
+        'EXPORT_SYMBOL_GPL(apple_pmp_report_mark_retired);',
+        'bool apple_pmp_report_is_retired(void)',
+        'atomic_read_acquire(&apple_pmp_retired)',
+        'EXPORT_SYMBOL_GPL(apple_pmp_report_is_retired);',
+    ):
+        if required not in rep_src:
+            print(f'FAIL line 0c: pmp-report.c missing {required}')
+            return 1
     if 'data.teardown(err);' not in probe_fn:
         print('FAIL line 1: probe() error path must call data.teardown(err)')
         return 1
@@ -299,10 +346,15 @@ def main() -> int:
     if 'self.0.teardown(ENODEV);' not in drop_impl:
         print('FAIL line 3: Drop for PmpDriver must call self.0.teardown(ENODEV)')
         return 1
-    r_pos = probe_fn.find('RETIRED.load(Ordering::Acquire)')
+    r_pos = probe_fn.find('bindings::apple_pmp_report_is_retired()')
     d_pos = probe_fn.find('PmpData::new(')
     if r_pos < 0 or d_pos < 0 or r_pos >= d_pos:
-        print('FAIL line 4: probe() must check RETIRED before initializing PmpData')
+        print('FAIL line 4: probe() must check built-in retirement before initializing PmpData')
+        return 1
+    c_pos = probe_fn.find('asc_mmio.relaxed().read(ASC_CPU_CONTROL).cpu_run() != 0')
+    b_pos = probe_fn.find('data.patch_bootargs(')
+    if c_pos < 0 or b_pos < 0 or c_pos >= b_pos:
+        print('FAIL line 4b: probe() must check ASC_CPU_CONTROL.cpu_run before patch_bootargs()')
         return 1
     tel_fn = extract_block(tel_src, 'static void apple_pmp_telemetry_teardown(')
     for required in (
