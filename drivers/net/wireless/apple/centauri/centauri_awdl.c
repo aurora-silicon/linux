@@ -2312,51 +2312,90 @@ void centauri_awdl_drain_tx(struct centauri_awdl *awdl)
 {
 	struct cen_alpha_resources *a;
 	bool posted_any = false;
-	unsigned int budget = CEN_AWDL_TX_SLOTS - 1;
+	unsigned int budget = 128;
+	unsigned int full_mask = 0;
 
 	if (!awdl || !awdl->active || !netif_running(awdl->netdev))
 		return;
 	a = centauri_wifi_alpha(awdl->wifi);
 
 	while (budget--) {
-		struct sk_buff *skb = skb_peek(&awdl->tx_queue);
-		struct cen_awdl_tx_ring *ring = &awdl->rings[0];
-		u8 dst[ETH_ALEN];
-		u16 post, next;
+		struct sk_buff *skb = NULL, *cand, *tmp;
+		struct cen_awdl_tx_ring *ring = NULL;
+		u8 dst[ETH_ALEN] = { 0 };
+		bool unicast = false;
+		bool need_peer = false;
+		unsigned long qflags;
+		u16 post = 0, next = 0;
 		u32 buffer;
 		u8 *descriptor;
 		size_t wire_len;
 		u64 metadata = (6ULL << 27) | (CEN_AWDL_TX_PROTO_CLASS << 15);
 
+		/*
+		 * Pick the first queued frame whose target ring has room,
+		 * preserving strict per-ring FIFO order while avoiding
+		 * head-of-line blocking across concurrent peers and MCBC.
+		 */
+		spin_lock_irqsave(&awdl->tx_queue.lock, qflags);
+		skb_queue_walk_safe(&awdl->tx_queue, cand, tmp) {
+			struct cen_awdl_tx_ring *r = &awdl->rings[0];
+			u8 cdst[ETH_ALEN];
+			bool is_uc = false;
+			bool miss_ring = false;
+			unsigned int ridx;
+			u16 rpost, rnext;
+
+			if (!skb_copy_bits(cand, 0, cdst, ETH_ALEN) &&
+			    !is_multicast_ether_addr(cdst)) {
+				struct cen_awdl_tx_ring *peer =
+					cen_awdl_find_peer_ring(awdl, cdst);
+
+				is_uc = true;
+				if (peer)
+					r = peer;
+				else
+					miss_ring = true;
+			}
+			ridx = (unsigned int)(r - awdl->rings);
+			if (full_mask & BIT(ridx))
+				continue;
+			if (!r->opened) {
+				full_mask |= BIT(ridx);
+				continue;
+			}
+			rpost = centauri_wifi_index_read(awdl->wifi, 3, r->tr_id);
+			if (rpost >= CEN_AWDL_TX_SLOTS) {
+				r->bad++;
+				full_mask |= BIT(ridx);
+				continue;
+			}
+			rnext = (rpost + 1) % CEN_AWDL_TX_SLOTS;
+			if (r->tx_busy[rpost] ||
+			    rnext == centauri_wifi_index_read(awdl->wifi, 1, r->tr_id)) {
+				full_mask |= BIT(ridx);
+				continue;
+			}
+			__skb_unlink(cand, &awdl->tx_queue);
+			skb = cand;
+			ring = r;
+			post = rpost;
+			next = rnext;
+			unicast = is_uc;
+			need_peer = miss_ring;
+			if (is_uc)
+				ether_addr_copy(dst, cdst);
+			break;
+		}
+		spin_unlock_irqrestore(&awdl->tx_queue.lock, qflags);
+
 		if (!skb)
 			break;
-		if (!skb_copy_bits(skb, 0, dst, ETH_ALEN) &&
-		    !is_multicast_ether_addr(dst)) {
-			struct cen_awdl_tx_ring *peer =
-				cen_awdl_find_peer_ring(awdl, dst);
-
+		if (unicast) {
 			cen_awdl_data_seen(awdl, dst);
-			if (peer)
-				ring = peer;
-			else
+			if (need_peer)
 				cen_awdl_queue_peer(awdl, dst, true);
 		}
-		if (!ring->opened)
-			break;
-
-		post = centauri_wifi_index_read(awdl->wifi, 3, ring->tr_id);
-		if (post >= CEN_AWDL_TX_SLOTS) {
-			ring->bad++;
-			break;
-		}
-		next = (post + 1) % CEN_AWDL_TX_SLOTS;
-		if (ring->tx_busy[post] ||
-		    next == centauri_wifi_index_read(awdl->wifi, 1, ring->tr_id))
-			break;
-
-		skb = skb_dequeue(&awdl->tx_queue);
-		if (!skb)
-			break;
 
 		buffer = ring->buf_offset + post * CEN_AWDL_TX_BUF_SIZE;
 		if (!awdl->general_cfg.fw_llc_encap) {

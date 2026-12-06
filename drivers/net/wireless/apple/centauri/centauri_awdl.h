@@ -51,7 +51,7 @@ struct centauri_awdl;
 #define CEN_AWDL_VHT_IE_MAX		16U
 #define CEN_AWDL_SVC_TLVS_MAX		220U
 #define CEN_AWDL_ARPA_MAX		63U
-#define CEN_AWDL_PENDING_PEERS_MAX	4U
+#define CEN_AWDL_PENDING_PEERS_MAX	8U
 #define CEN_AWDL_RECENT_PEERS		8U
 /* A peer given to the firmware is not given again for this long. */
 #define CEN_AWDL_PEER_RETRY		(5 * HZ)
@@ -121,14 +121,17 @@ struct centauri_awdl;
 #define CEN_AWDL_DATA_HDR_MAGIC		0x0403U
 #define CEN_AWDL_TX_PROTO_CLASS		6ULL
 
-/* ACIPC TX transfer rings dedicated to AWDL (completing on shared CR 76 / vector 192). */
-#define CEN_AWDL_MCBC_TR_ID		26U
-#define CEN_AWDL_PEER_TR_BASE		27U
-/* One unicast ring: opening a second has faulted the firmware. */
-#define CEN_AWDL_MAX_PEER_RINGS		1U
+/*
+ * ACIPC TX transfer rings dedicated to AWDL on CR 78 (interface 1).
+ * TR 25..29 belong to station interface 0 on CR 76; AWDL uses TR 31 for MCBC
+ * and TR 32..35 for up to four concurrent unicast peers.
+ */
+#define CEN_AWDL_MCBC_TR_ID		31U
+#define CEN_AWDL_PEER_TR_BASE		32U
+#define CEN_AWDL_MAX_PEER_RINGS		4U
 #define CEN_AWDL_TOTAL_TX_RINGS		(1U + CEN_AWDL_MAX_PEER_RINGS)
 #define CEN_AWDL_TX_SLOTS		64U
-#define CEN_AWDL_TX_QUEUE_LIMIT		64U
+#define CEN_AWDL_TX_QUEUE_LIMIT		256U
 
 /* Non-overlapping DMA offsets inside the 16 MiB Alpha window. */
 #define CEN_AWDL_TR_BASE		0x560000U
