@@ -4174,6 +4174,41 @@ static bool apple_pcie_adopted_link_trained_by(struct apple_pcie *pcie,
 	return false;
 }
 
+/*
+ * Default LTR Max Snoop / No-Snoop ceiling (scale=4 [1,048,576 ns], value=3
+ * => 3,145,728 ns = 3.146 ms, matching drivers/pci/controller/vmd.c).
+ * On DT platforms without ACPI _DSM LTR guidance, iBoot leaves the endpoint
+ * LTR Extended Capability registers at 0 ns, which clamps outgoing LTR below
+ * the 20 us ASPM L1.2 threshold.
+ */
+#define APPLE_PCIE_DEFAULT_LTR		0x1003
+
+static int apple_pcie_configure_default_ltr(struct pci_dev *pdev, void *data)
+{
+	u32 ltr_reg;
+	int pos;
+
+	if (!pdev->ltr_path)
+		return 0;
+
+	pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_LTR);
+	if (!pos)
+		return 0;
+
+	if (pci_read_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, &ltr_reg) !=
+	    PCIBIOS_SUCCESSFUL)
+		return 0;
+	if (ltr_reg & (PCI_LTR_VALUE_MASK | PCI_LTR_SCALE_MASK |
+		       PCI_LTR_NOSNOOP_VALUE | PCI_LTR_NOSNOOP_SCALE))
+		return 0;
+
+	ltr_reg = ((u32)APPLE_PCIE_DEFAULT_LTR << 16) | APPLE_PCIE_DEFAULT_LTR;
+	pci_write_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, ltr_reg);
+	pci_info(pdev, "default LTR max snoop/no-snoop set to 3.146 ms (%#010x)\n",
+		 ltr_reg);
+	return 0;
+}
+
 static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_dev *pdev)
 {
 	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
@@ -4221,6 +4256,9 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 		return 0;
 	if (port->sleep_clock_failed)
 		return -ENODEV;
+
+	if (!pcie->hw->adopt_link && !pcie->hw->tunneled)
+		apple_pcie_configure_default_ltr(pdev, NULL);
 
 	dev_dbg(&pdev->dev, "added to bus %s, index %d\n",
 		pci_name(pdev->bus->self), port->idx);
@@ -4877,7 +4915,7 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 	raw_spin_lock_init(&pcie->cio_cfg_lock);
 	ret = -EOPNOTSUPP;
 	if (cio_s2r && pcie->hw == &t8132_pciec_hw &&
-	    of_machine_is_compatible("apple,j713")) {
+	    apple_t8132_cio_sleep()) {
 		ret = apple_dart_cio_bind(pcie->dev, &dart_pdev->dev, &pcie->cio_dart);
 		/* An older DT gives the DART no sleep path: keep the tunnel without one. */
 		if (ret == -EOPNOTSUPP)
@@ -6830,8 +6868,12 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 		bridge->no_reassign_bus = true;
 
 	ret = pci_host_common_init(pdev, bridge, &apple_pcie_cfg_ecam_ops);
-	if (!ret && pcie->hw->adopt_link)
-		pci_walk_bus(bridge->bus, apple_pcie_adopted_no_clkpm_walk, NULL);
+	if (!ret) {
+		if (pcie->hw->adopt_link)
+			pci_walk_bus(bridge->bus, apple_pcie_adopted_no_clkpm_walk, NULL);
+		else if (!pcie->hw->tunneled)
+			pci_walk_bus(bridge->bus, apple_pcie_configure_default_ltr, NULL);
+	}
 	return ret;
 }
 

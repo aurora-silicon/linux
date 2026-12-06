@@ -69,6 +69,13 @@
 
 	dcp: dcp@30ae00000 {
 		compatible = "apple,t8132-dcp";
+		/*
+		 * Required by of_dma_region_cells() when apple-dart parses
+		 * bootloader-injected reserved-memory iommu-addresses for
+		 * the disp0_piodma child node.
+		 */
+		#address-cells = <2>;
+		#size-cells = <2>;
 		reg = <0x3 0x0ae00000 0x0 0x4000>,
 		      <0x3 0x08000000 0x0 0xc20000>,
 		      <0x3 0x0a240000 0x0 0x10000>,
@@ -86,6 +93,7 @@
 		apple,bw-scratch = <&pmgr_dcp 0 4 0>;
 		apple,pmc-interface = <&pmc_disp0>;
 		apple,display-power = <&dcp_power>;
+		apple,camera-indicator-surface = <3>;
 		status = "disabled";
 
 		disp0_piodma: piodma {

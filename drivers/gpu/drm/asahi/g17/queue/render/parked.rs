@@ -76,7 +76,9 @@ impl Pair {
     /// The registry also checks the shared free-list release and scheduler-release witness.
     /// Drain displaced owners before this preflight; they have their own logical releases.
     pub(crate) fn can_park(&self, context: &Arc<Context>) -> Result<bool> {
-        Ok(self.owner.is_none() && self.can_park_backing(context)?)
+        // A parked pair may be reclaimed, and its queues with it: not while a consumer kick of
+        // another queue may still name one of its fragment kicks.
+        Ok(self.owner.is_none() && self.no_source_readers() && self.can_park_backing(context)?)
     }
 
     fn can_park_backing(&self, context: &Arc<Context>) -> Result<bool> {
@@ -314,6 +316,9 @@ impl ParkedPair {
         if !candidate.installed || !self.matches(candidate) {
             return Err(EBUSY);
         }
+        // A pair parks only without source readers: the next owner starts a fresh count.
+        // Allocated before anything is taken out of the parked pair.
+        let source_readers = Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?;
         let kicks = self.kicks.take().ok_or(EIO)?;
         // The candidate was validated above and cannot change through the exclusive borrow.
         let Some(prepared) = prepared.take() else {
@@ -381,6 +386,8 @@ impl ParkedPair {
             drain_failures: 0,
             drain_retry_at: 0,
             channel_error: false,
+            source_readers,
+            source_hint: crate::g17::sync_input::ReaderHint::new(),
         }))
     }
 }

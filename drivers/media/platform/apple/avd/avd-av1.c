@@ -878,6 +878,35 @@ static void calc_upscale(int frame_width, int upscaled_width, int sub_x,
 	*initial_subpel_x &= SUPERRES_SCALE_MASK;
 }
 
+VISIBLE_IF_KUNIT u32
+avd_av1_hdr_common(const struct v4l2_ctrl_av1_sequence *seq,
+		   const struct v4l2_ctrl_av1_frame *frame)
+{
+	u32 flags = seq->flags;
+	u32 order_hint_bits =
+		(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT) &&
+		seq->order_hint_bits ? seq->order_hint_bits - 1 : 0;
+
+	return AVD_HDR_COMMON_CHROMA_FORMAT(1) |
+	       AVD_HDR_COMMON_BIT_DEPTH_C(seq->bit_depth - 8) |
+	       AVD_HDR_COMMON_BIT_DEPTH_L(seq->bit_depth - 8) |
+	       AV1_HDR_JNT_COMP(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_JNT_COMP) |
+	       AV1_HDR_DUAL_FILTER(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_DUAL_FILTER) |
+	       AV1_HDR_ORDER_HINT_BITS(order_hint_bits) |
+	       AV1_HDR_ORDER_HINT(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT) |
+	       AV1_HDR_MASKED_COMPOUND(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_MASKED_COMPOUND) |
+	       AV1_HDR_INTERINTRA_COMPOUND(flags &
+					   V4L2_AV1_SEQUENCE_FLAG_ENABLE_INTERINTRA_COMPOUND) |
+	       AV1_HDR_INTRA_EDGE_FILTER(flags &
+					 V4L2_AV1_SEQUENCE_FLAG_ENABLE_INTRA_EDGE_FILTER) |
+	       AV1_HDR_FILTER_INTRA(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_FILTER_INTRA) |
+	       AV1_HDR_128X128_SUPERBLOCK(flags &
+					  V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK) |
+	       AV1_HDR_SCREEN_CONTENT_TOOLS(frame->flags &
+					    V4L2_AV1_FRAME_FLAG_ALLOW_SCREEN_CONTENT_TOOLS);
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_hdr_common);
+
 static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_ctx *av1_ctx = ctx->priv;
@@ -924,37 +953,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		     AVD_HDR_WIDTH(frame->frame_width_minus_1),
 	     "height_width_2");
 
-	push(AVD_HDR_COMMON_CHROMA_FORMAT(1) |
-		     AVD_HDR_COMMON_BIT_DEPTH_C(seq->bit_depth - 8) |
-		     AVD_HDR_COMMON_BIT_DEPTH_L(seq->bit_depth - 8) |
-		     AV1_HDR_JNT_COMP(seq->flags &
-				      V4L2_AV1_SEQUENCE_FLAG_ENABLE_JNT_COMP) |
-		     AV1_HDR_DUAL_FILTER(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_DUAL_FILTER) |
-		     AV1_HDR_ORDER_HINT_BITS((seq->order_hint_bits - 1)) |
-		     AV1_HDR_ORDER_HINT(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT) |
-		     AV1_HDR_MASKED_COMPOUND(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_MASKED_COMPOUND) |
-		     AV1_HDR_INTERINTRA_COMPOUND(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_INTERINTRA_COMPOUND) |
-		     AV1_HDR_INTRA_EDGE_FILTER(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_INTRA_EDGE_FILTER) |
-		     AV1_HDR_FILTER_INTRA(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_FILTER_INTRA) |
-		     AV1_HDR_128X128_SUPERBLOCK(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK) |
-		     AV1_HDR_SCREEN_CONTENT_TOOLS(
-			     frame->flags &
-			     V4L2_AV1_FRAME_FLAG_ALLOW_SCREEN_CONTENT_TOOLS),
-	     "hdr_common");
+	push(avd_av1_hdr_common(seq, frame), "hdr_common");
 
 	push(AV1_FLAGS_TX_MODE_LARGEST(frame->tx_mode ==
 				       V4L2_AV1_TX_MODE_LARGEST) |
@@ -1702,11 +1701,43 @@ avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame, u32 width,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_av1_check_frame_size);
 
+static int avd_av1_validate_frame(const struct v4l2_ctrl_av1_frame *frame)
+{
+	const struct v4l2_av1_loop_restoration *lr = &frame->loop_restoration;
+	unsigned int i;
+
+	if (frame->primary_ref_frame > AV1_PRIMARY_REF_NONE)
+		return -EINVAL;
+	if (frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
+		s8 idx = frame->ref_frame_idx[frame->primary_ref_frame];
+
+		if (idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME)
+			return -EINVAL;
+	}
+	if (frame->flags & V4L2_AV1_FRAME_FLAG_SKIP_MODE_ALLOWED) {
+		for (i = 0; i < ARRAY_SIZE(frame->skip_mode_frame); i++)
+			if (frame->skip_mode_frame[i] < V4L2_AV1_REF_LAST_FRAME ||
+			    frame->skip_mode_frame[i] > V4L2_AV1_REF_ALTREF_FRAME)
+				return -EINVAL;
+	}
+	if (lr->flags & V4L2_AV1_LOOP_RESTORATION_FLAG_USES_LR) {
+		if (lr->lr_unit_shift > 2 || lr->lr_uv_shift > 1)
+			return -EINVAL;
+	}
+	for (i = 0; i < ARRAY_SIZE(lr->frame_restoration_type); i++)
+		if (lr->frame_restoration_type[i] >
+		    V4L2_AV1_FRAME_RESTORE_SWITCHABLE)
+			return -EINVAL;
+
+	return 0;
+}
+
 static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_stream *av1_ctx = ((struct avd_av1_ctx *)ctx->priv)->stream;
 	struct v4l2_ctrl *ctrl;
-	int dst_len, ret, tlb_len;
+	size_t dst_len, seg_len, tail_len, tlb_len;
+	int ret;
 
 	avd_run_preamble(ctx, &run->base);
 	if (run->base.setup_err)
@@ -1758,17 +1789,13 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 		return ret;
 
 	/*
-	 * The CDF and segmentation map loads index the reference arrays with
-	 * these, and the control framework does not range-check them.
+	 * The CDF, segmentation, skip-mode and loop-restoration builders index
+	 * reference arrays and pack fixed-width bitfields from these fields,
+	 * and the control framework does not range-check them.
 	 */
-	if (run->frame->primary_ref_frame > AV1_PRIMARY_REF_NONE)
-		return -EINVAL;
-	if (run->frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
-		s8 idx = run->frame->ref_frame_idx[run->frame->primary_ref_frame];
-
-		if (idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME)
-			return -EINVAL;
-	}
+	ret = avd_av1_validate_frame(run->frame);
+	if (ret)
+		return ret;
 
 	ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);
 	if (ret)
@@ -1792,6 +1819,12 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
 	tlb_len = avd_color_size(run->frame->frame_width_minus_1 + 1,
 				 run->frame->frame_height_minus_1 + 1);
+	seg_len = avd_av1_seg_size(run->frame->frame_width_minus_1 + 1,
+				   run->frame->frame_height_minus_1 + 1);
+	tail_len = ALIGN(tlb_len, AVD_ALIGN) +
+		   ALIGN(AVD_CDFS_SIZE, AVD_ALIGN) + seg_len;
+	if (ALIGN_DOWN(dst_len, AVD_ALIGN) < tail_len)
+		return -EINVAL;
 
 	run->addresses.color =
 		run->base.y_out + AVD_AV1_COLOR_OFFSET(dst_len, tlb_len);
@@ -1800,10 +1833,7 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 		run->base.y_out + AVD_AV1_CDFS_OFFSET(dst_len, tlb_len);
 
 	run->addresses.seg =
-		run->base.y_out +
-		AVD_AV1_SEG_OFFSET(dst_len, tlb_len,
-				   avd_av1_seg_size(run->frame->frame_width_minus_1 + 1,
-						    run->frame->frame_height_minus_1 + 1));
+		run->base.y_out + AVD_AV1_SEG_OFFSET(dst_len, tlb_len, seg_len);
 	return 0;
 }
 
@@ -2229,6 +2259,7 @@ static bool avd_av1_dst_reuse_ordered(struct avd_ctx *ctx,
 static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
 	struct vb2_queue *vq;
+	int ret;
 
 	if (ctrl->id == V4L2_CID_STATELESS_AV1_SEQUENCE)
 		return avd_av1_validate_sequence(ctx,
@@ -2236,6 +2267,10 @@ static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 	/* width should also be > 8 */
 	if (ctrl->id != V4L2_CID_STATELESS_AV1_FRAME)
 		return 0;
+
+	ret = avd_av1_validate_frame(ctrl->p_new.p_av1_frame);
+	if (ret)
+		return ret;
 
 	/*
 	 * The CAPTURE format is fixed while its buffers are allocated: a frame
@@ -2264,3 +2299,191 @@ const struct avd_coded_fmt_ops avd_av1_fmt_ops = {
 	.try_ctrl = avd_av1_try_ctrl,
 	.get_image_fmt = avd_av1_get_image_fmt,
 };
+
+#if IS_ENABLED(CONFIG_KUNIT)
+struct avd_av1_kunit_mem {
+	dma_addr_t dma;
+	void *vaddr;
+};
+
+static void *avd_av1_kunit_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	struct avd_av1_kunit_mem *mem = buf_priv;
+
+	return &mem->dma;
+}
+
+static void *avd_av1_kunit_vaddr(struct vb2_buffer *vb, void *buf_priv)
+{
+	struct avd_av1_kunit_mem *mem = buf_priv;
+
+	return mem->vaddr;
+}
+
+static const struct vb2_mem_ops avd_av1_kunit_mem_ops = {
+	.cookie = avd_av1_kunit_cookie,
+	.vaddr = avd_av1_kunit_vaddr,
+};
+
+int avd_av1_kunit_preamble_addrs(u32 dst_len, dma_addr_t y_out,
+				 dma_addr_t *color, dma_addr_t *probs_out,
+				 dma_addr_t *seg)
+{
+	static const struct v4l2_ctrl_config seq_cfg = {
+		.id = V4L2_CID_STATELESS_AV1_SEQUENCE,
+	};
+	static const struct v4l2_ctrl_config frame_cfg = {
+		.id = V4L2_CID_STATELESS_AV1_FRAME,
+	};
+	static const struct v4l2_ctrl_config tile_cfg = {
+		.id = V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY,
+		.dims = { V4L2_AV1_MAX_TILE_COUNT },
+	};
+	static const struct v4l2_ctrl_config grain_cfg = {
+		.id = V4L2_CID_STATELESS_AV1_FILM_GRAIN,
+	};
+	static const struct avd_variant variant = {
+		.revision = 4,
+		.quirks = AVD_QUIRK_LSR,
+		.capabilities = BIT(AVD_CODEC_AV1),
+	};
+	struct avd_av1_kunit_mem src_mem, dst_mem;
+	struct avd_decoded_buffer *dst = NULL;
+	struct v4l2_m2m_buffer *src = NULL;
+	struct v4l2_m2m_ctx *m2m = NULL;
+	struct avd_av1_stream *stream = NULL;
+	struct avd_av1_ctx *av1_ctx = NULL;
+	struct avd_dev *avd = NULL;
+	struct avd_ctx *ctx = NULL;
+	struct avd_av1_run run = {};
+	struct v4l2_ctrl *sctrl, *fctrl, *tctrl, *gctrl;
+	struct v4l2_ctrl_av1_sequence *seq;
+	struct v4l2_ctrl_av1_frame *frame;
+	struct v4l2_ctrl_av1_tile_group_entry *tiles;
+	u8 payload[4] = {};
+	int ret;
+
+	avd = kzalloc_obj(*avd);
+	ctx = kzalloc_obj(*ctx);
+	m2m = kzalloc_obj(*m2m);
+	stream = kzalloc_obj(*stream);
+	av1_ctx = kzalloc_obj(*av1_ctx);
+	src = kzalloc_obj(*src);
+	dst = kzalloc_obj(*dst);
+	if (!avd || !ctx || !m2m || !stream || !av1_ctx || !src || !dst) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	avd->variant = &variant;
+	avd->capabilities = BIT(AVD_CODEC_AV1);
+	av1_ctx->stream = stream;
+	ctx->dev = avd;
+	ctx->priv = av1_ctx;
+	ctx->fh.m2m_ctx = m2m;
+	ctx->coded_fmt_desc = avd_find_coded_fmt_desc(ctx,
+						      V4L2_PIX_FMT_AV1_FRAME);
+	if (!ctx->coded_fmt_desc) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ctx->coded_fmt.fmt.pix_mp.width = 1920;
+	ctx->coded_fmt.fmt.pix_mp.height = 1080;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->decoded_fmt.fmt.pix_mp.width = 1920;
+	ctx->decoded_fmt.fmt.pix_mp.height = 1080;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = 1920;
+	ctx->image_fmt = AVD_IMG_FMT_420_8BIT;
+	fill_comp(&ctx->comp, AVD_IMG_FMT_420_8BIT, 1920, 1080);
+	ctx->fifo_size = avd_fifo_size(1920, 1080);
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+
+	INIT_LIST_HEAD(&m2m->out_q_ctx.rdy_queue);
+	INIT_LIST_HEAD(&m2m->cap_q_ctx.rdy_queue);
+	spin_lock_init(&m2m->out_q_ctx.rdy_spinlock);
+	spin_lock_init(&m2m->cap_q_ctx.rdy_spinlock);
+	m2m->out_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	m2m->out_q_ctx.q.mem_ops = &avd_av1_kunit_mem_ops;
+	m2m->cap_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	m2m->cap_q_ctx.q.mem_ops = &avd_av1_kunit_mem_ops;
+
+	src_mem = (struct avd_av1_kunit_mem){
+		.dma = 0x110000000ULL,
+		.vaddr = payload,
+	};
+	dst_mem = (struct avd_av1_kunit_mem){
+		.dma = y_out,
+		.vaddr = NULL,
+	};
+
+	src->vb.vb2_buf.vb2_queue = &m2m->out_q_ctx.q;
+	src->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb.vb2_buf.num_planes = 1;
+	src->vb.vb2_buf.planes[0].mem_priv = &src_mem;
+	src->vb.vb2_buf.planes[0].length = sizeof(payload);
+	src->vb.vb2_buf.planes[0].bytesused = sizeof(payload);
+
+	dst->base.vb.vb2_buf.vb2_queue = &m2m->cap_q_ctx.q;
+	dst->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dst_mem;
+	dst->base.vb.vb2_buf.planes[0].length = dst_len;
+
+	v4l2_m2m_buf_queue(m2m, &src->vb);
+	v4l2_m2m_buf_queue(m2m, &dst->base.vb);
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 4);
+	sctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &seq_cfg, NULL);
+	fctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &frame_cfg, NULL);
+	tctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &tile_cfg, NULL);
+	gctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &grain_cfg, NULL);
+	if (ctx->ctrl_hdl.error || !sctrl || !fctrl || !tctrl || !gctrl) {
+		ret = ctx->ctrl_hdl.error ?: -EINVAL;
+		goto out_ctrls;
+	}
+
+	seq = sctrl->p_cur.p_av1_sequence;
+	seq->bit_depth = 8;
+	seq->flags = V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_X |
+		     V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y;
+
+	frame = fctrl->p_cur.p_av1_frame;
+	frame->frame_width_minus_1 = 1919;
+	frame->frame_height_minus_1 = 1079;
+	frame->upscaled_width = 1920;
+	frame->primary_ref_frame = AV1_PRIMARY_REF_NONE;
+	frame->tile_info.tile_cols = 1;
+	frame->tile_info.tile_rows = 1;
+	frame->tile_info.width_in_sbs_minus_1[0] = 29;
+	frame->tile_info.height_in_sbs_minus_1[0] = 16;
+
+	tiles = tctrl->p_cur.p_av1_tile_group_entry;
+	tiles[0].tile_offset = 0;
+	tiles[0].tile_size = sizeof(payload);
+	tiles[0].tile_row = 0;
+	tiles[0].tile_col = 0;
+
+	ret = avd_av1_run_preamble(ctx, &run);
+	if (!ret) {
+		*color = run.addresses.color;
+		*probs_out = run.addresses.probs_out;
+		*seg = run.addresses.seg;
+	}
+	kfree(run.tile_group);
+
+out_ctrls:
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+out:
+	kfree(dst);
+	kfree(src);
+	kfree(av1_ctx);
+	kfree(stream);
+	kfree(m2m);
+	kfree(ctx);
+	kfree(avd);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_kunit_preamble_addrs);
+#endif

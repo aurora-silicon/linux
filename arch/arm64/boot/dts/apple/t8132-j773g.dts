@@ -33,6 +33,27 @@
 		gpios = <&pinctrl_ap 15 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 	};
+
+	/* The headphone jack, a card of its own as on the J773s. */
+	sound_jack: sound-jack {
+		compatible = "apple,j773-macaudio-jack", "apple,macaudio";
+		model = "Mac mini J773 Jack";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 4>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
 };
 
 /*
@@ -330,12 +351,25 @@
 };
 
 /*
- * The AOP audio component always runs a microphone stream, and this Mac
- * has no microphones (ADT iop-audio-controller has no audio-hp) and no
- * speaker sense, so it has no sound card yet. The AOP registers its audio
- * service by itself: without the node, no driver binds it.
+ * No internal microphones (ADT iop-audio-controller has no audio-hp), so
+ * override the microphone DMA and expose only the headphone jack (ADMAC1
+ * base-ns TX2/RX2, ADT audio-codec-output and audio-codec-input).
  */
-/delete-node/ &aop_audio;
+&aop_audio {
+	dmas = <&admac1 4>, <&admac1 5>;
+	dma-names = "cout", "cin";
+	apple,chassis-name = "J773";
+	apple,machine-kind = "Mac mini";
+};
+
+/*
+ * The headset jack reports the plug on ring sense (ADT audio-codec-output
+ * has enable-ringsense = 1, ringsense-inverted = 1); tip sense keeps
+ * re-asserting with nothing plugged in.
+ */
+&jack_codec {
+	cirrus,ring-sense-detect;
+};
 
 /*
  * The SN012776 speaker amp (ADT /arm-io/i2c3/audio-speaker at 0x38, mono,
@@ -438,6 +472,13 @@
 					reg = <1>;
 					typec3_connector_ss: endpoint {
 						remote-endpoint = <&atcphy3_typec_lanes>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					typec3_connector_tbt: endpoint {
+						remote-endpoint = <&usb4_3_acio_tbt>;
 					};
 				};
 
@@ -733,3 +774,57 @@
 	/delete-node/ panel-timing-controller@0;
 };
 
+#include "t8132-j713-j715-dpaudio.dtsi"
+#include "t8132-j773g-atcphy-tunables.dtsi"
+#include "t8132-j713-usb4.dtsi"
+#include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j773g-usb4-tunables.dtsi"
+
+/*
+ * Rear port 3 (USB-C Back Right, hpm3, ATC3) USB4/Thunderbolt host router
+ * (ADT acio3 / apciec3). ACIO0 and ACIO1 come from t8132-j713-usb4.dtsi.
+ */
+/ {
+	aliases {
+		usb4-3-acio = &usb4_3_acio;
+		usb4-3-nhi = &usb4_3_nhi;
+		usb4-3-pcie-adapter = &usb4_3_acio;
+	};
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&usb4_3_mbox {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* 1: USB4 port */
+		port@1 {
+			reg = <1>;
+			usb4_3_acio_tbt: endpoint {
+				remote-endpoint = <&typec3_connector_tbt>;
+			};
+		};
+	};
+};

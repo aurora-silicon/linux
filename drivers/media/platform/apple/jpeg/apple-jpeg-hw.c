@@ -816,7 +816,7 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 	u32 width, height, mcu_h, crows, min_cstride;
 	bool is422;
 	u8 luma[64], chroma[64];
-	u64 output_end, addr_mask;
+	u64 output_end, addr_mask, rows, luma_bytes, chroma_bytes, luma_end, chroma_end = 0;
 	int ret;
 
 	if (!layout || !job || (!w && max))
@@ -833,15 +833,23 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 	if (!apple_jpeg_has_subsampling(layout, job->subsampling) ||
 	    job->subsampling > AJ_SUBSAMPLING_GREY)
 		return -EOPNOTSUPP;
+	rows = ALIGN((u64)height, mcu_h);
 	switch (job->subsampling) {
 	case AJ_SUBSAMPLING_444:
 		min_cstride = 2 * width;
+		chroma_bytes = (u64)job->chroma_stride * rows;
+		break;
+	case AJ_SUBSAMPLING_422:
+		min_cstride = ALIGN(width, 2);
+		chroma_bytes = (u64)job->chroma_stride * rows;
 		break;
 	case AJ_SUBSAMPLING_GREY:
 		min_cstride = 0;
+		chroma_bytes = 0;
 		break;
 	default:
 		min_cstride = ALIGN(width, 2);
+		chroma_bytes = (u64)job->chroma_stride * (rows / 2);
 		break;
 	}
 	if (job->luma_stride < width || job->chroma_stride < min_cstride)
@@ -852,11 +860,17 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 	    job->restart_interval > U16_MAX)
 		return -EINVAL;
 
+	luma_bytes = (u64)job->luma_stride *
+		     (job->subsampling == AJ_SUBSAMPLING_GREY ? rows : height);
 	/* Validate every inclusive boundary before emitting any address word. */
 	if (check_add_overflow(job->output, (u64)job->output_size - 1, &output_end) ||
+	    check_add_overflow(job->luma, luma_bytes - 1, &luma_end) ||
+	    (chroma_bytes && check_add_overflow(job->chroma, chroma_bytes - 1, &chroma_end)) ||
 	    ((job->luma | job->chroma | (job->input_end | 7) | job->output |
 	      output_end) & ~addr_mask))
 		return -ERANGE;
+	if (luma_end > job->input_end || (chroma_bytes && chroma_end > job->input_end))
+		return -EINVAL;
 
 	if (layout->t6050_job) {
 		ret = aj_build_t6050(&l, layout, job, output_end);
@@ -1084,24 +1098,41 @@ EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_can_decode);
 void apple_jpeg_dec_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
 			   enum apple_jpeg_subsampling out, struct apple_jpeg_dec_layout *l)
 {
-	l->coded_width = ALIGN(width, 16);
-	l->coded_height = ALIGN(height, apple_jpeg_mcu_rows(coded));
+	u64 cw = ALIGN((u64)width, 16);
+	u64 ch = ALIGN((u64)height, apple_jpeg_mcu_rows(coded));
+	u64 coff, cstride, cbytes, size;
+
+	if (!l)
+		return;
+	l->coded_width = min_t(u64, cw, U32_MAX);
+	l->coded_height = min_t(u64, ch, U32_MAX);
 	l->bytesperline = l->coded_width;
-	l->chroma_offset = l->bytesperline * l->coded_height;
+	if (check_mul_overflow(cw, ch, &coff) || coff > U32_MAX)
+		coff = U32_MAX;
+	l->chroma_offset = coff;
 	switch (out) {
 	case AJ_SUBSAMPLING_420:
-		l->chroma_stride = l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * l->coded_height / 2;
+		cstride = cw;
+		if (check_mul_overflow(cstride, ch / 2, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	case AJ_SUBSAMPLING_444:
-		l->chroma_stride = 2 * l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * l->coded_height;
+		if (check_mul_overflow(cw, 2ULL, &cstride))
+			cstride = U32_MAX;
+		if (check_mul_overflow(cstride, ch, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	default:
-		l->chroma_stride = l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * l->coded_height;
+		cstride = cw;
+		if (check_mul_overflow(cstride, ch, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	}
+	l->chroma_stride = min_t(u64, cstride, U32_MAX);
+	l->sizeimage = min_t(u64, size, U32_MAX);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_layout);
 
@@ -1112,7 +1143,7 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 {
 	const struct apple_jpeg_reg_layout *layout;
 	u32 width, height, base;
-	u64 addr_mask, input_end;
+	u64 addr_mask, input_end, coded_h, luma_bytes, chroma_bytes, luma_next, chroma_end;
 	struct aj_list l = { .w = w, .max = max };
 	const struct aj_dec_mode *m;
 	u32 mcu_w, mcu_h, mcus_w, mcus_h, right, bottom, cwidth, crows;
@@ -1138,6 +1169,7 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	bottom = height - (mcus_h - 1) * mcu_h;
 	cwidth = job->out == AJ_SUBSAMPLING_444 ? 2 * width : ALIGN(width, 2);
 	crows = job->out == AJ_SUBSAMPLING_420 ? DIV_ROUND_UP(height, 2) : height;
+	coded_h = ALIGN((u64)height, mcu_h);
 
 	if (job->luma_stride < ALIGN(width, 16) || job->chroma_stride < cwidth)
 		return -EINVAL;
@@ -1145,9 +1177,16 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 		return -EINVAL;
 	if (job->output_end < job->chroma || job->chroma < job->luma)
 		return -EINVAL;
+	luma_bytes = (u64)job->luma_stride * coded_h;
+	chroma_bytes = (u64)job->chroma_stride *
+		       (job->out == AJ_SUBSAMPLING_420 ? coded_h / 2 : coded_h);
 	if (check_add_overflow(job->input, (u64)job->input_size - 1, &input_end) ||
+	    check_add_overflow(job->luma, luma_bytes, &luma_next) ||
+	    check_add_overflow(job->chroma, chroma_bytes - 1, &chroma_end) ||
 	    ((job->input | input_end | job->luma | job->chroma | job->output_end) & ~addr_mask))
 		return -ERANGE;
+	if (job->chroma < luma_next || job->output_end < chroma_end)
+		return -EINVAL;
 
 	aj_put(&l, AJ_MODE, AJ_MODE_SETUP);
 	aj_put(&l, AJ_MAIN_RUN, 0);

@@ -297,24 +297,33 @@ static unsigned int dcuart_tx_chars(struct dcuart_port *dcuart, bool tick)
 {
 	struct uart_port *port = &dcuart->port;
 	struct tty_port *tport = &port->state->port;
-	unsigned int queued = kfifo_len(&tport->xmit_fifo), pending;
+	bool stopped = uart_tx_stopped(port);
+	unsigned int queued = (stopped ? 0 : kfifo_len(&tport->xmit_fifo)) +
+			      !!port->x_char;
+	unsigned int left;
 	u8 ch;
 
-	if (!queued && !port->x_char)
-		return 0;
-
-	pending = uart_port_tx_limited(port, ch, dcuart_tx_free(dcuart),
-				       true, dcuart_tx_put(dcuart, ch), ({}));
-	if (!pending || pending < queued) {
+	if (!queued) {
 		dcuart->tx_stuck_ticks = 0;
-		return pending;
+		return 0;
+	}
+
+	left = uart_port_tx_limited(port, ch, dcuart_tx_free(dcuart),
+				    true, dcuart_tx_put(dcuart, ch), ({}));
+	left = (stopped ? 0 : left) + !!port->x_char;
+	if (!left || left < queued) {
+		dcuart->tx_stuck_ticks = 0;
+		return left;
 	}
 	if (!tick || ++dcuart->tx_stuck_ticks < TX_STUCK_TICKS)
-		return pending;
+		return left;
 
-	kfifo_reset_out(&tport->xmit_fifo);
+	if (!stopped)
+		kfifo_reset_out(&tport->xmit_fifo);
+	port->x_char = 0;
 	dcuart->tx_stuck_ticks = 0;
-	uart_write_wakeup(port);
+	if (!stopped)
+		uart_write_wakeup(port);
 	return 0;
 }
 
@@ -452,13 +461,9 @@ static void dcuart_start_tx(struct uart_port *port)
 	unsigned long flags;
 
 	if (!dcuart->never_wait) {
-		struct tty_port *tport = &port->state->port;
-		char ch;
+		u8 ch;
 
-		while (kfifo_get(&tport->xmit_fifo, &ch)) {
-			dcuart_putc(port, ch);
-			port->icount.tx++;
-		}
+		uart_port_tx(port, ch, true, dcuart_putc(port, ch));
 		dcuart_kick_drain_timer(dcuart);
 		return;
 	}
@@ -507,7 +512,8 @@ static void dcuart_stop_rx(struct uart_port *port)
 	dcuart->rx_stopped = true;
 	dcuart_irq_disable(dcuart, dcuart->irq_rx);
 	if (dcuart->sw_drain &&
-	    (!dcuart->never_wait || kfifo_is_empty(&port->state->port.xmit_fifo)))
+	    (!dcuart->never_wait ||
+	     (kfifo_is_empty(&port->state->port.xmit_fifo) && !port->x_char)))
 		timer_delete(&dcuart->drain_timer);
 	spin_unlock_irqrestore(&dcuart->lock, flags);
 }

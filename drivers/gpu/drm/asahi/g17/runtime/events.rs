@@ -639,28 +639,7 @@ impl crate::g17::Shared {
                 // Render completions that found nothing to retire here (Idle) are owed to the
                 // borrowers of their pairs, which observe them on return.
                 if render_clean && (compute_scan.is_some() || render_changed || masks != [0; 2]) {
-                    let scan = match compute_scan {
-                        Some(scan) => scan,
-                        None => {
-                            let mut scan = super::ComputeScan::default();
-                            for queue in firmware
-                                .queues
-                                .compute
-                                .iter()
-                                .flatten()
-                                .filter_map(|entry| entry.queue.as_deref())
-                            {
-                                scan.in_flight |= queue.in_flight();
-                                scan.replay |= queue.replay_commands() != 0;
-                                scan.polling |=
-                                    queue.retirement_polling() || queue.pool_release_pending();
-                            }
-                            scan
-                        }
-                    };
                     let now = super::now_ns();
-                    let in_flight = scan.in_flight || firmware.queues.render_in_flight();
-                    let no_replay = !scan.replay && !firmware.queues.render.replay_parked();
                     let last_hk = self
                         .housekeeping_ns
                         .load(core::sync::atomic::Ordering::Relaxed);
@@ -679,7 +658,28 @@ impl crate::g17::Shared {
                     );
                     let no_outer_or_grow =
                         !firmware.init.outer_waiting() && !firmware.render_grow_ready();
-                    if no_replay && no_housekeeping && no_outer_or_grow {
+                    if no_housekeeping && no_outer_or_grow && !firmware.queues.render.replay_parked() {
+                        let scan = match compute_scan {
+                            Some(scan) => scan,
+                            None => {
+                                let mut scan = super::ComputeScan::default();
+                                for queue in firmware
+                                    .queues
+                                    .compute
+                                    .iter()
+                                    .flatten()
+                                    .filter_map(|entry| entry.queue.as_deref())
+                                {
+                                    scan.in_flight |= queue.in_flight();
+                                    scan.replay |= queue.replay_commands() != 0;
+                                    scan.polling |=
+                                        queue.retirement_polling() || queue.pool_release_pending();
+                                }
+                                scan
+                            }
+                        };
+                        let in_flight = scan.in_flight || firmware.queues.render_in_flight();
+                        if !scan.replay {
                         if let Some(delay) = firmware.idle_check(now, in_flight, direct)? {
                             self.queue_idle(delay);
                         }
@@ -706,6 +706,7 @@ impl crate::g17::Shared {
                             self.queue_event_records();
                         }
                         fast_done = true;
+                        }
                     }
                 }
             }
@@ -764,6 +765,9 @@ impl crate::g17::Shared {
             firmware.drain_render_deferred(masks, deferred)?;
             drop(state);
             self.observe_renders(deferred)?;
+            // Signal all observed render completions immediately while unlocked so userspace
+            // and drm_sched wake before idle_check(), drain_reports(), and housekeeping run.
+            deferred.flush();
             state = self.state.lock();
             if self.crashed.load(core::sync::atomic::Ordering::Acquire) {
                 return Err(EIO);

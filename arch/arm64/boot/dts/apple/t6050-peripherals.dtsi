@@ -621,6 +621,7 @@
 		power-domains = <&ps_aphy_gp_aus5_a>;
 		status = "disabled";
 	};
+	/* Parent of SEP and ANE fabrics: firmware-owned, never switched off by Linux. */
 	ps_fab8_soc: power-controller@288 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x288 4>;
@@ -628,8 +629,10 @@
 		#reset-cells = <0>;
 		label = "fab8-soc";
 		power-domains = <&ps_fab0_piogw>;
-		status = "disabled";
+		apple,firmware-owned;
+		status = "okay";
 	};
+	/* Active SIO peripherals (fpwm0, i2c1/2, spi_p/qspi) omit power-domains = <&ps_sio>. */
 	ps_sio: power-controller@290 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
 		reg = <0x290 4>;
@@ -637,7 +640,8 @@
 		#reset-cells = <0>;
 		label = "sio";
 		power-domains = <&ps_fab8_soc>;
-		status = "disabled";
+		apple,always-on;
+		status = "okay";
 	};
 	/* The enclave runs from iBoot and gates its own domain: never Linux's to change. */
 	ps_sep: power-controller@298 {
@@ -738,7 +742,7 @@
 		#reset-cells = <0>;
 		label = "aes";
 		power-domains = <&ps_sio>;
-		status = "disabled";
+		status = "okay";
 	};
 	ps_spi2: power-controller@330 {
 		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
@@ -2098,7 +2102,7 @@
 		interrupts = <AIC_IRQ 0 1374 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&sio_dart 1>;
 		power-domains = <&ps_aes>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	auss_cpu0: phy-coproc@395d08000 {
@@ -2353,8 +2357,9 @@
 		reg = <0x5 0x5060000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 0 1387 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_sio>;
+		apple,dma-range = <0x100 0x1c000 0x2ff 0xfffe4000>;
 		#iommu-cells = <1>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* ADT pmp0 reg[2] (firmware SRAM) and reg[0] (ASC); iBoot loads the firmware, the OS starts it */
@@ -2633,15 +2638,41 @@
 	};
 
 
+	/*
+	 * ADT /arm-io/aop-spmi0 (gen 4, AIC IRQ 620, as T8142's at 532). Boards
+	 * whose ADT lists the Stockholm follower enable it.
+	 */
 	aop_spmi0: spmi@290914000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
 		reg = <0x2 0x90914000 0x0 0x4000>,
 		      <0x2 0x90904000 0x0 0x4000>,
 		      <0x2 0x90900000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 620 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 620 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
+
+		/*
+		 * ADT aop-spmi0/stockholm-spmi: nfccModel 96 at follower 9,
+		 * follower interrupts 224-230, as on T8142 and T6040. Its
+		 * function-enable is the SMC pcIO template (0x800000,
+		 * 0x10e0000), the same line as SMC GPIO gp0e, which T8142 and
+		 * T6040 name directly (pKW4('gp0e', 0x800000)); compare the
+		 * trackpad AFE reset, pcIO (0x10000, 0x11c0000) = gp1c.
+		 */
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	dptx0_aux: aux@29c260000 {
@@ -3416,8 +3447,9 @@
 		compatible = "apple,t6050-ane";
 		reg = <0x5 0x8000000 0x0 0x2000000>,
 		      <0x2 0x80900000 0x0 0x18000>,
-		      <0x2 0x80921590 0x0 0x34>;
-		reg-names = "engine", "pmgr", "pwgate";
+		      <0x2 0x80921590 0x0 0x34>,
+		      <0x5 0x84000000 0x0 0x2000000>;
+		reg-names = "engine", "pmgr", "pwgate", "xl";
 		interrupts = <AIC_IRQ 0 954 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 967 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane0_dart 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;

@@ -623,13 +623,18 @@
 			      <0x3 0x803d0bc8 0x0 0x10>,
 			      <0x3 0x80058000 0x0 0x10004>,
 			      <0x3 0x80780010 0x0 0x4>,
-			      <0x3 0x8079c000 0x0 0x4000>;
+			      <0x3 0x8079c000 0x0 0x4000>,
+			      <0x2 0x22024000 0x0 0x1000>,
+			      <0x2 0x22064000 0x0 0x1000>,
+			      <0x2 0x22400580 0x0 0x10>,
+			      <0x2 0x22800580 0x0 0x10>;
 			reg-names = "ps", "pwrgate", "cpu-start", "cllt", "cluster",
 				    "commit", "wdt", "aon-misc", "wake",
 				    "amcc0", "amcc1", "pmc-dcp",
 				    "dvfm-e", "dvfm-p", "spmi", "pmc-voters", "dcs",
 				    "ps-aon", "spmi-a0", "clk-mux", "mcc0", "mcc1",
-				    "ptd", "clk-perf", "cluster-dcs", "ps-prot";
+				    "ptd", "clk-perf", "cluster-dcs", "ps-prot",
+				    "amcc2", "amcc3", "mcc2", "mcc3";
 			/*
 			 * The same sources as T8140's, by name, from the J713 ADT's
 			 * /arm-io/pmgr ap-wake-sources: NUB.SPMI0.SW3, ATC0.USBWakeup,

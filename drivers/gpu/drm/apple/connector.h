@@ -105,6 +105,9 @@ struct apple_connector {
 	 * the console's, is offered the notch-free modes (dcp-notch.h).
 	 */
 	u32 probe_max_y;
+
+	/* Committed DRM scaling mode; read locklessly during mode probing. */
+	u8 scaling_mode;
 };
 
 #define to_apple_connector(x) container_of(x, struct apple_connector, base)
@@ -121,5 +124,11 @@ void dcp_connector_update_dict(struct apple_connector *connector, const char *ke
 			       struct dcp_chunks *chunks);
 void apple_connector_release_crtc(struct work_struct *work);
 void apple_connector_queue_release_crtc(struct apple_connector *apple_connector);
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+struct drm_connector_helper_funcs;
+int apple_test_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state);
+const struct drm_connector_helper_funcs *apple_test_connector_helper_funcs(void);
+#endif
 
 #endif

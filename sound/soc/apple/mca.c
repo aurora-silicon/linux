@@ -31,6 +31,7 @@
 #include <linux/of.h>
 #include <linux/of_clk.h>
 #include <linux/of_dma.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -44,7 +45,7 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/dmaengine_pcm.h>
-#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
 #include <kunit/static_stub.h>
 #endif
 
@@ -145,6 +146,7 @@ struct mca_cluster {
 	bool clk_provider;
 
 	bool port_clk_started[SNDRV_PCM_STREAM_LAST + 1];
+	bool port_data_started;
 	int port_clk_driver; /* The cluster driving this cluster's port */
 
 	bool clocks_in_use[SNDRV_PCM_STREAM_LAST + 1];
@@ -320,7 +322,7 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 	struct mca_data *mca = cl->host;
 	int ret;
 
-#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
 	KUNIT_STATIC_STUB_REDIRECT(mca_fe_enable_clocks, cl);
 #endif
 	if (!cl->clk_provider)
@@ -360,7 +362,7 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 
 static void mca_fe_disable_clocks(struct mca_cluster *cl)
 {
-#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
 	KUNIT_STATIC_STUB_REDIRECT(mca_fe_disable_clocks, cl);
 #endif
 	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
@@ -437,7 +439,7 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 
-	if (cl->clk_provider)
+	if (!(cl->syncgen_in_use & (1 << substream->stream)))
 		return 0;
 
 	cl->syncgen_in_use &= ~(1 << substream->stream);
@@ -603,17 +605,18 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_data *mca = cl->host;
+	bool clk_provider;
 	bool fpol_inv = false;
 	u32 serdes_conf = 0;
 	u32 bitstart;
 
 	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
 	case SND_SOC_DAIFMT_BP_FP:
-		cl->clk_provider = true;
+		clk_provider = true;
 		break;
 
 	case SND_SOC_DAIFMT_BC_FC:
-		cl->clk_provider = false;
+		clk_provider = false;
 		break;
 
 	default:
@@ -650,6 +653,7 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
+	cl->clk_provider = clk_provider;
 	cl->serdes_bclk_pol = serdes_conf;
 	cl->tx_bitstart = bitstart;
 	cl->rx_bitstart = bitstart;
@@ -952,6 +956,7 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 				       cl->base + REG_PORT_DATA_SEL);
 			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA,
 				   PORT_ENABLES_TX_DATA);
+			cl->port_data_started = true;
 		}
 
 		if (!fe_cl->clk_provider)
@@ -982,10 +987,7 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 static void mca_be_shutdown(struct snd_pcm_substream *substream,
 			    struct snd_soc_dai *dai)
 {
-	struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(substream);
-	struct snd_soc_pcm_runtime *fe = mca_be_get_fe(be, substream->stream);
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
-	struct mca_cluster *fe_cl;
 	struct mca_data *mca = cl->host;
 
 	scoped_guard(mutex, &mca->port_mutex) {
@@ -1006,29 +1008,25 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 				mca_fe_disable_clocks(fe_clk_cl);
 		}
 
-		if (!fe)
-			break;
-		fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
-
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA,
 				   0);
 			writel_relaxed(0, cl->base + REG_PORT_DATA_SEL);
+			cl->port_data_started = false;
 		}
 
-		if (!fe_cl->clk_provider)
-			break;
-
-		cl->port_clk_started[substream->stream] = false;
-		if (!mca_be_clk_started(cl)) {
-			/*
-			 * Were we the last direction to shutdown?
-			 * Turn off the lights (clocks).
-			 */
-			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_CLOCKS,
-				   0);
-			writel_relaxed(0, cl->base + REG_PORT_CLOCK_SEL);
-			cl->port_clk_driver = -1;
+		if (cl->port_clk_started[substream->stream]) {
+			cl->port_clk_started[substream->stream] = false;
+			if (!mca_be_clk_started(cl)) {
+				/*
+				 * Were we the last direction to shutdown?
+				 * Turn off the lights (clocks).
+				 */
+				mca_modify(cl, REG_PORT_ENABLES,
+					   PORT_ENABLES_CLOCKS, 0);
+				writel_relaxed(0, cl->base + REG_PORT_CLOCK_SEL);
+				cl->port_clk_driver = -1;
+			}
 		}
 	}
 
@@ -1254,13 +1252,18 @@ static bool mca_capture_noncoherent(struct snd_pcm_substream *substream)
 static bool mca_capture_may_lap(unsigned int rate, snd_pcm_uframes_t buffer_size,
 				snd_pcm_uframes_t period_size, s64 elapsed_ns)
 {
-	u64 lap_ns, slack_ns;
+	u64 lap_ns, slack_ns, buf_ns, per_ns, total_ns;
 
 	if (!rate || elapsed_ns < 0)
 		return true;
-	lap_ns = div_u64((u64)buffer_size * NSEC_PER_SEC, rate);
-	slack_ns = div_u64((u64)period_size * NSEC_PER_SEC, rate);
-	return (u64)elapsed_ns + slack_ns >= lap_ns;
+	if (check_mul_overflow((u64)buffer_size, (u64)NSEC_PER_SEC, &buf_ns) ||
+	    check_mul_overflow((u64)period_size, (u64)NSEC_PER_SEC, &per_ns))
+		return true;
+	lap_ns = div_u64(buf_ns, rate);
+	slack_ns = div_u64(per_ns, rate);
+	if (check_add_overflow((u64)elapsed_ns, slack_ns, &total_ns))
+		return true;
+	return total_ns >= lap_ns;
 }
 
 /*
@@ -1273,7 +1276,9 @@ static unsigned int mca_capture_ranges(size_t from, size_t to, size_t bytes, boo
 {
 	unsigned int n = 0;
 
-	if (lap) {
+	if (!bytes)
+		return 0;
+	if (lap || from >= bytes || to >= bytes) {
 		off[0] = 0;
 		len[0] = bytes;
 		return 1;
@@ -1301,6 +1306,9 @@ static void mca_capture_sync(struct mca_cluster *cl, struct snd_pcm_substream *s
 	unsigned int i, n;
 	bool lap;
 
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_capture_sync, cl, substream, to);
+#endif
 	if (to >= bytes)
 		return;
 	lap = mca_capture_may_lap(runtime->rate, runtime->buffer_size, runtime->period_size,
@@ -1344,6 +1352,14 @@ static int mca_trigger(struct snd_soc_component *component,
 	return snd_dmaengine_pcm_trigger(substream, cmd);
 }
 
+static snd_pcm_uframes_t mca_dmaengine_pcm_pointer(struct snd_pcm_substream *substream)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_dmaengine_pcm_pointer, substream);
+#endif
+	return snd_dmaengine_pcm_pointer(substream);
+}
+
 static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
 				     struct snd_pcm_substream *substream)
 {
@@ -1353,8 +1369,8 @@ static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
 	if (rtd->dai_link->no_pcm)
 		return -ENOTSUPP;
 
-	pos = snd_dmaengine_pcm_pointer(substream);
-	if (mca_capture_noncoherent(substream))
+	pos = mca_dmaengine_pcm_pointer(substream);
+	if (pos != SNDRV_PCM_POS_XRUN && mca_capture_noncoherent(substream))
 		mca_capture_sync(mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0)), substream,
 				 frames_to_bytes(substream->runtime, pos));
 	return pos;
@@ -1693,7 +1709,8 @@ static u8 mca_cluster_saved_kind(struct mca_cluster *cl)
 	if (cl->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] ||
 	    cl->clocks_in_use[SNDRV_PCM_STREAM_CAPTURE] ||
 	    cl->port_clk_started[SNDRV_PCM_STREAM_PLAYBACK] ||
-	    cl->port_clk_started[SNDRV_PCM_STREAM_CAPTURE])
+	    cl->port_clk_started[SNDRV_PCM_STREAM_CAPTURE] ||
+	    cl->port_data_started)
 		return 1;
 	return 0;
 }
@@ -1796,6 +1813,6 @@ MODULE_AUTHOR("Martin Povišer <povik+lin@cutebit.org>");
 MODULE_DESCRIPTION("ASoC Apple MCA driver");
 MODULE_LICENSE("GPL");
 
-#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
 #include "mca-test.h"
 #endif
