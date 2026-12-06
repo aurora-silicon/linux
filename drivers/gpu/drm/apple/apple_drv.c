@@ -29,6 +29,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_client_event.h>
 #include <drm/clients/drm_client_setup.h>
@@ -116,6 +117,7 @@ to_apple_connector_state(const struct drm_connector_state *state)
 }
 
 static const struct drm_connector_funcs apple_connector_funcs;
+static const struct drm_connector_helper_funcs apple_connector_helper_funcs;
 
 /* The panel pipeline behind @connector if its panel has notch rows, else NULL. */
 static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
@@ -1084,6 +1086,62 @@ err:
 	return ret;
 }
 
+/* A Type-C port connector whose display went: it has no pipeline behind it. */
+static bool apple_connector_unplugged(struct drm_connector *conn)
+{
+	struct apple_connector *apple_connector;
+
+	if (conn->helper_private != &apple_connector_helper_funcs)
+		return false;
+	apple_connector = to_apple_connector(conn);
+	return apple_connector->port_encoder && !READ_ONCE(apple_connector->dcp) &&
+	       !READ_ONCE(apple_connector->connected);
+}
+
+/*
+ * A Type-C port whose display went keeps its CRTC until userspace takes it
+ * away (see apple_connector_atomic_best_encoder()). A commit that gives that
+ * CRTC to another connector, such as the port the pipeline drives now, takes
+ * it from the unplugged port, as the atomic helper takes an encoder from
+ * another CRTC. Otherwise both connectors stay on the CRTC and the clone check
+ * refuses the commit. A connector the commit names itself is left as asked.
+ */
+static int apple_drm_take_unplugged_crtcs(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *new_conn_state, *cs;
+	struct drm_connector_list_iter iter;
+	struct drm_connector *conn, *other;
+	int i, ret = 0;
+
+	for_each_new_connector_in_state(state, conn, new_conn_state, i) {
+		if (!new_conn_state->crtc)
+			continue;
+		drm_connector_list_iter_begin(state->dev, &iter);
+		drm_for_each_connector_iter(other, &iter) {
+			/* connection_mutex is held: @conn's state was taken. */
+			if (other == conn || !apple_connector_unplugged(other) ||
+			    drm_atomic_get_new_connector_state(state, other) ||
+			    !other->state || other->state->crtc != new_conn_state->crtc)
+				continue;
+			cs = drm_atomic_get_connector_state(state, other);
+			ret = PTR_ERR_OR_ZERO(cs);
+			if (!ret)
+				ret = drm_atomic_set_crtc_for_connector(cs, NULL);
+			if (ret)
+				break;
+			drm_dbg_atomic(state->dev,
+				       "[CONNECTOR:%d:%s] unplugged, gives [CRTC:%d:%s] to [CONNECTOR:%d:%s]\n",
+				       other->base.id, other->name,
+				       new_conn_state->crtc->base.id, new_conn_state->crtc->name,
+				       conn->base.id, conn->name);
+		}
+		drm_connector_list_iter_end(&iter);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int apple_atomic_check(struct drm_device *dev,
 			      struct drm_atomic_commit *state)
 {
@@ -1092,6 +1150,10 @@ static int apple_atomic_check(struct drm_device *dev,
 	struct drm_crtc *crtc;
 	struct drm_crtc_state *crtc_state;
 	int i, ret;
+
+	ret = apple_drm_take_unplugged_crtcs(state);
+	if (ret)
+		return ret;
 
 	ret = drm_atomic_helper_check_modeset(dev, state);
 	if (ret)
@@ -1321,6 +1383,16 @@ static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+int apple_test_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+{
+	return apple_atomic_check(dev, state);
+}
+
+const struct drm_connector_helper_funcs *apple_test_connector_helper_funcs(void)
+{
+	return &apple_connector_helper_funcs;
+}
+
 struct drm_framebuffer *
 apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
 		     const struct drm_format_info *info,
@@ -1636,10 +1708,23 @@ apple_connector_atomic_best_encoder(struct drm_connector *conn,
 	 */
 	if (apple_connector->port_encoder) {
 		struct platform_device *pdev = READ_ONCE(apple_connector->dcp);
+		struct drm_connector_state *old;
 
 		conn_state = drm_atomic_get_new_connector_state(state, conn);
-		if (!conn_state || !conn_state->crtc || !pdev)
+		if (!conn_state || !conn_state->crtc)
 			return NULL;
+		/*
+		 * A port whose display went has no pipeline, but keeps the CRTC
+		 * userspace gave it until userspace takes it away. A commit that
+		 * leaves it there, such as one made before the compositor saw the
+		 * hotplug, must not fail for it; the port gets no other CRTC.
+		 */
+		if (!pdev) {
+			old = drm_atomic_get_old_connector_state(state, conn);
+			return old && old->crtc == conn_state->crtc &&
+			       old->best_encoder == apple_connector->port_encoder ?
+			       apple_connector->port_encoder : NULL;
+		}
 		if (pdev != to_apple_crtc(conn_state->crtc)->dcp &&
 		    !dcp_typec_follows_crtc(platform_get_drvdata(pdev)))
 			return NULL;
