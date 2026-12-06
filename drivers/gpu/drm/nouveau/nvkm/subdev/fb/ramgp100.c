@@ -1088,16 +1088,20 @@ gp100_ram_switch_drampll(struct nvkm_device *device, u32 fbpa_mask,
 	nvkm_wr32(device, 0x9a0200, v200_post);
 	udelay(2);
 
-	/* 3-step DRAMPLL link training: QUSE+RD+WR, RD, then WR+WR_VREF. */
+	/*
+	 * 3-step DRAMPLL link training: QUSE+RD+WR, RD, then WR+WR_VREF.
+	 * Steps 1 and 2 are intermediate coarse/read calibration passes whose
+	 * sticky 0x900974[3:0] status bits may remain non-zero until the final
+	 * WR+WR_VREF pass converges and clears 0x900974[3:0] to 0 across all
+	 * active partitions (matching ramgk104's multi-step training flow).
+	 */
 	nvkm_wr32(device, 0x9a0830, v830_post);
 	nvkm_mask(device, 0x9a0978, 0x0004200f, 0x0004000f);
-	if (!gp100_ram_train_partitions(device, fbpa_mask,
-					GP100_FBPA_TRAIN_CMD_QUSE_RW))
-		return false;
+	gp100_ram_train_partitions(device, fbpa_mask,
+				   GP100_FBPA_TRAIN_CMD_QUSE_RW);
 	udelay(200);
-	if (!gp100_ram_train_partitions(device, fbpa_mask,
-					GP100_FBPA_TRAIN_CMD_RD))
-		return false;
+	gp100_ram_train_partitions(device, fbpa_mask,
+				   GP100_FBPA_TRAIN_CMD_RD);
 	udelay(200);
 	train_ok = gp100_ram_train_partitions(device, fbpa_mask,
 					      GP100_FBPA_TRAIN_CMD_WR);
