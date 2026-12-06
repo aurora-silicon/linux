@@ -5418,6 +5418,20 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		slot = dcp_tb_slot(port, dpin);
 		if (*slot != route)
 			return -EBUSY;
+		/*
+		 * The suspend's CRTC power-off releases the link but keeps the
+		 * display attached (dcp_poweroff()): the cable stays connected
+		 * and would refuse the sleep. Drop the attachment as a DP IN
+		 * detach does during a system sleep (dcp_tb_release_locked()),
+		 * while the route still makes this a Type-C output.
+		 */
+		if (READ_ONCE(dcp->typec_cable_connected)) {
+			start = ktime_get();
+			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+			ms[0] = ktime_ms_delta(ktime_get(), start);
+			if (ret)
+				return ret;
+		}
 		dcp_tb_binding_retire(dcp, route);
 		start = ktime_get();
 		ret = dcp_typec_route_deactivate(route);
