@@ -638,7 +638,7 @@ config APPLE_AURORA_BOOT_SECURITY_LOCKDOWN
 
 config APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST
 	tristate "KUnit tests for the Aurora boot security record" if !KUNIT_ALL_TESTS
-	depends on APPLE_AURORA_BOOT_SECURITY && KUNIT && OF_DYNAMIC
+	depends on APPLE_AURORA_BOOT_SECURITY=y && KUNIT && OF_DYNAMIC
 	default KUNIT_ALL_TESTS
 	help
 	  Build boot records in the live device tree and check what the
@@ -651,6 +651,9 @@ config APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST
 	  and skips when APPLE_AURORA_BOOT_SECURITY_LOCKDOWN is set. Both
 	  suites skip while the boot-security state is in use. The IMA
 	  submission case skips when IMA is enabled. No hardware is touched.
+
+	  The suites need the driver built in: a modular driver without a
+	  boot record does not load, and with one its state is in use.
 
 	  If unsure, say N.
 
