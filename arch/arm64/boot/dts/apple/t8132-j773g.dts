@@ -728,6 +728,10 @@
 	status = "okay";
 };
 
+#include "t8132-j773g-atcphy-tunables.dtsi"
+#include "t8132-j773g-usb4.dtsi"
+#include "t8132-j773g-usb4-tunables.dtsi"
+
 /* The J773g ADT has no DP855 on spi4. */
 &spi4 {
 	/delete-node/ panel-timing-controller@0;
