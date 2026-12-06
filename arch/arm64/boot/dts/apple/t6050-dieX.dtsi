@@ -270,6 +270,7 @@
 		reg = <DIE_HI(0x2) 0xaaf00000 0x0 0xc000>;
 		interrupts = <AIC_IRQ DIE_NO 1455 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&DIE_NODE(ps_atc1_usb)>;
+		apple,keep-live-across-sleep;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x4000 0x0 0xffff0000>;
 	};
@@ -279,6 +280,7 @@
 		reg = <DIE_HI(0x2) 0xaaf80000 0x0 0xc000>;
 		interrupts = <AIC_IRQ DIE_NO 1455 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&DIE_NODE(ps_atc1_usb)>;
+		apple,keep-live-across-sleep;
 		#iommu-cells = <1>;
 		apple,dma-range = <0x100 0x4000 0x0 0xffff0000>;
 	};

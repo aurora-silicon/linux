@@ -2222,6 +2222,7 @@
 			reg = <0x02 0xaaf00000 0x00 0xc000>;
 			interrupts = <0x00 0x00 0x5af 0x04>;
 			power-domains = <&ps_atc1_usb>;
+			apple,keep-live-across-sleep;
 			#iommu-cells = <0x01>;
 			apple,dma-range = <0x100 0x4000 0x00 0xffff0000>;
 			status = "okay";
@@ -2232,6 +2233,7 @@
 			reg = <0x02 0xaaf80000 0x00 0xc000>;
 			interrupts = <0x00 0x00 0x5af 0x04>;
 			power-domains = <&ps_atc1_usb>;
+			apple,keep-live-across-sleep;
 			#iommu-cells = <0x01>;
 			apple,dma-range = <0x100 0x4000 0x00 0xffff0000>;
 			status = "okay";
@@ -2276,6 +2278,7 @@
 			reg = <0x03 0x82f00000 0x00 0xc000>;
 			interrupts = <0x00 0x00 0x5cf 0x04>;
 			power-domains = <&ps_atc2_usb>;
+			apple,keep-live-across-sleep;
 			#iommu-cells = <0x01>;
 			apple,dma-range = <0x100 0x4000 0x00 0xffff0000>;
 			status = "okay";
@@ -2286,6 +2289,7 @@
 			reg = <0x03 0x82f80000 0x00 0xc000>;
 			interrupts = <0x00 0x00 0x5cf 0x04>;
 			power-domains = <&ps_atc2_usb>;
+			apple,keep-live-across-sleep;
 			#iommu-cells = <0x01>;
 			apple,dma-range = <0x100 0x4000 0x00 0xffff0000>;
 			status = "okay";
@@ -3509,6 +3513,7 @@
 			reg = <0x02 0xa2f00000 0x00 0xc000>;
 			interrupts = <0x00 0x00 0x58f 0x04>;
 			power-domains = <&ps_atc0_usb>;
+			apple,keep-live-across-sleep;
 			#iommu-cells = <0x01>;
 			status = "okay";
 		};
@@ -3518,6 +3523,7 @@
 			reg = <0x02 0xa2f80000 0x00 0xc000>;
 			interrupts = <0x00 0x00 0x58f 0x04>;
 			power-domains = <&ps_atc0_usb>;
+			apple,keep-live-across-sleep;
 			#iommu-cells = <0x01>;
 			status = "okay";
 		};

@@ -464,6 +464,8 @@ struct apple_dart {
 	u32 power_retained : 1;
 	/* State a consumer saved for a firmware-driven suspend and will restore. */
 	u32 sleep_saved : 1;
+	/* apple,keep-live-across-sleep: its consumer stays running through sleep. */
+	u32 keep_live : 1;
 	/* Its prepare list stopped the streams, and TLB commands wait for the restore. */
 	u32 sleep_gated : 1;
 	/* Locked roots may hold firmware slots that mirror Linux mappings. */
@@ -6952,6 +6954,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 	dart->restore_on_power_up = cold_ane_gen3 ||
 				    of_property_read_bool(dev->of_node,
 							  "apple,restore-on-power-up");
+	dart->keep_live =
+		of_property_read_bool(dev->of_node, "apple,keep-live-across-sleep");
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
@@ -8937,12 +8941,25 @@ EXPORT_SYMBOL_GPL(apple_dart_set_pmp_sleep);
  * their early resume, and its first DMA has to find the DART already restored. Any other
  * sleep keeps the normal phase, which the PCIe-C tunnel DARTs need: their host stops and
  * restarts the port clock in its own noirq callbacks. The adopted J613 MTP stays live:
- * system s2idle must retain, never reset it.
+ * system s2idle must retain, never reset it. A DART marked
+ * apple,keep-live-across-sleep is left alone either way: its consumer keeps
+ * running through the sleep, and force-suspending under it reset a J714s
+ * (the T6050 USB DARTs, found by aborting pm_test=devices at each device).
  */
 static int apple_dart_system_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (dart->keep_live) {
+		/*
+		 * Keep the DART's supplier domain on with it: without the
+		 * awake path genpd can still suspend the device and power the
+		 * domain off once its consumers are suspended, and the DART
+		 * would come back from a power-off unprogrammed.
+		 */
+		device_set_awake_path(dev);
+		return 0;
+	}
 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 	if (!dart->live_mtp)
@@ -8967,6 +8984,8 @@ static int apple_dart_system_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (dart->keep_live)
+		return 0;
 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 	if (!dart->live_mtp)

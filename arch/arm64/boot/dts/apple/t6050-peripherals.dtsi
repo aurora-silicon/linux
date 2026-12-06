@@ -2558,6 +2558,7 @@
 		reg = <0x2 0xa2f00000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1423 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_atc0_usb>;
+		apple,keep-live-across-sleep;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -2567,6 +2568,7 @@
 		reg = <0x2 0xa2f80000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 0 1423 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_atc0_usb>;
+		apple,keep-live-across-sleep;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
