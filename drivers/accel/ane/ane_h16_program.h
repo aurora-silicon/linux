@@ -204,9 +204,18 @@ struct ane_h16_session_ops {
 	void (*busy)(void *ctx, bool busy);
 	/*
 	 * Optional. The engine is parked (off, no firmware) until a request needs
-	 * it: bring it up, or return an error if it can't come up now.
+	 * it: bring it up, or return an error if it can't come up now. When
+	 * @held is non-NULL and the backend wakes the engine under a runtime-PM
+	 * reference, it keeps that reference through admission and sets *@held
+	 * true; the caller drops it with wake_put() once admitted or when
+	 * giving up.
 	 */
-	int (*wake)(void *ctx);
+	int (*wake)(void *ctx, bool *held);
+	/*
+	 * Optional. Release the runtime-PM reference that wake() handed over
+	 * via *@held.
+	 */
+	void (*wake_put)(void *ctx);
 	/*
 	 * Optional. Called once when the session quarantines (a request hung
 	 * or the firmware answered something it cannot have meant), possibly
@@ -376,8 +385,16 @@ struct ane_h16_session {
 	 */
 	struct list_head held;
 	wait_queue_head_t wake;
-	/* The accel node lock the sleep gate serializes on. */
+	/*
+	 * Session-owned mutex: outlives the DRM accel object so retained PM
+	 * notifiers and asynchronous export cleanup keep a valid lock after
+	 * device removal.
+	 */
+	struct mutex own_lock;
+	/* Serializing lock pointer (set to &own_lock by accel registration). */
 	struct mutex *lock;
+	/* Active DRM accel node for early unplug from .remove() / unbind. */
+	void *accel;
 	/* Serializes LOAD allocations performed outside lock (load_lock -> lock). */
 	struct mutex load_lock;
 	/* Generation of the last loaded program, and of the last one executed. */
@@ -476,6 +493,17 @@ void ane_h16_export_get(struct ane_h16_export *e);
 void ane_h16_export_put(struct ane_h16_export *e);
 void ane_h16_session_flush_exports(struct ane_h16_session *s);
 int ane_h16_session_enter(struct ane_h16_session *s, bool nonblock);
+int ane_h16_session_enter_hold(struct ane_h16_session *s, bool nonblock,
+			       bool *wake_held);
+static inline void ane_h16_session_wake_put(struct ane_h16_session *s,
+					    bool *held)
+{
+	if (held && *held) {
+		*held = false;
+		if (s->ops && s->ops->wake_put)
+			s->ops->wake_put(s->ctx);
+	}
+}
 unsigned int ane_h16_session_dump_fwlog(struct ane_h16_session *s);
 void ane_h16_session_sleep(struct ane_h16_session *s, bool asleep);
 int ane_h16_session_gate_expire(struct ane_h16_session *s);
