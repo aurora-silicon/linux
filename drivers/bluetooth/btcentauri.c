@@ -782,6 +782,45 @@ static void cen_fixup_event(struct cen_bt *bt, struct sk_buff *skb)
 	}
 }
 
+static bool cen_rx_pending(struct cen_bt *bt)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cen_aux_specs); i++) {
+		if (!bt->aux[i].opened || !cen_aux_specs[i].receive)
+			continue;
+		if (bt->aux[i].head != cen_tail(bt, cen_aux_specs[i].id))
+			return true;
+	}
+	if (bt->le_rx_head != cen_tail(bt, 10))
+		return true;
+	return bt->rx_head != cen_tail(bt, 7);
+}
+
+static bool cen_tx_ready(struct cen_bt *bt, struct sk_buff_head *queue,
+			 u16 ring, u16 slots, u16 head)
+{
+	if (skb_queue_empty(queue))
+		return false;
+	return (head + 1) % slots != cen_tail(bt, ring);
+}
+
+static bool cen_work_pending(struct cen_bt *bt)
+{
+	return cen_rx_pending(bt) ||
+	       cen_tx_ready(bt, &bt->txq, 1, CEN_TX_SLOTS, bt->tx_head) ||
+	       (bt->aux[0].opened &&
+		cen_tx_ready(bt, &bt->acl_txq, 2, cen_aux_specs[0].slots,
+			     bt->acl_tx_head)) ||
+	       cen_tx_ready(bt, &bt->le_txq, 4, CEN_LE_SLOTS, bt->le_tx_head) ||
+	       (bt->aux[1].opened &&
+		cen_tx_ready(bt, &bt->sco_txq, 3, cen_aux_specs[1].slots,
+			     bt->sco_tx_head)) ||
+	       (bt->aux[2].opened &&
+		cen_tx_ready(bt, &bt->iso_txq, 5, cen_aux_specs[2].slots,
+			     bt->iso_tx_head));
+}
+
 static void cen_poll(struct work_struct *work)
 {
 	struct cen_bt *bt = container_of(to_delayed_work(work), struct cen_bt, poll);
@@ -942,7 +981,8 @@ static void cen_poll(struct work_struct *work)
 	 * vector the PCI core hands out (see cen_resume_noirq()), so the rings
 	 * are polled.
 	 */
-	mod_delayed_work(system_percpu_wq, &bt->poll, msecs_to_jiffies(1));
+	mod_delayed_work(system_percpu_wq, &bt->poll,
+			 cen_work_pending(bt) ? 0 : msecs_to_jiffies(1));
 	goto unlock;
 protocol_error:
 	bt->running = false;
