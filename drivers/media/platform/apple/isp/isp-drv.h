@@ -20,6 +20,7 @@
 
 #define APPLE_ISP_DEVICE_NAME "apple-isp"
 #define APPLE_ISP_CARD_NAME "FaceTime HD Camera"
+#define APPLE_ISP_DESK_CARD_NAME "Desk View Camera"
 
 #define ISP_MAX_CHANNELS      6
 #define ISP_IPC_MESSAGE_SIZE  64
@@ -94,6 +95,8 @@ struct isp_surf {
 	dma_addr_t iova;
 	void *virt;
 	refcount_t refcount;
+	/* The ID the firmware got for a SHAREDMALLOC surface, 0 for none. */
+	u32 id;
 	bool gc;
 	bool submitted;
 	bool iova_reserved; /* @iova comes from &apple_isp.iovas */
@@ -213,6 +216,13 @@ struct apple_isp_hw {
 	 */
 	u32 coproc_quiesce;
 
+	/*
+	 * The ISP doorbell the ANE rings for the ANE peer endpoint (see
+	 * isp-ane.c), and the value it writes; 0 without the endpoint.
+	 */
+	u64 peer_doorbell;
+	u32 peer_doorbell_value;
+
 	/* windows mapped 1:1 for the firmware */
 	const struct isp_mmio_window *fw_mmio;
 	unsigned int num_fw_mmio;
@@ -292,6 +302,9 @@ struct apple_isp_hw {
 	 * reopen the camera, does not wait for another firmware start.
 	 */
 	unsigned int fw_idle_ms;
+
+	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
+	bool desk_view;
 };
 
 enum isp_sensor_id {
@@ -411,6 +424,7 @@ struct apple_isp {
 	unsigned int current_ch;
 
 	struct video_device vdev;
+	struct video_device desk_vdev;
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_ctrl_handler ctrl_handler;
@@ -423,6 +437,15 @@ struct apple_isp {
 	u32 frame_gain;
 	u32 frame_exposure_us;
 	struct vb2_queue vbq;
+	struct vb2_queue desk_vbq;
+	/* Active streaming queue (main or Desk View), under video_lock */
+	struct vb2_queue *active_vbq;
+	struct isp_preset desk_preset;
+	struct isp_format desk_fmt;
+	unsigned int desk_frame_rate;
+	bool has_desk_view;
+	bool desk_registered;
+	bool fw_desk_dirty;
 	struct mutex video_lock;
 	unsigned int sequence;
 	/* capture rate in frames per second, changes under video_lock */
@@ -469,6 +492,12 @@ struct apple_isp {
 	/* firmware that starts again, idling until fw_idle_work stops it */
 	bool fw_idle;
 	struct delayed_work fw_idle_work;
+	/*
+	 * Firmware that crashed cannot power the camera module down (its
+	 * status light stays on): it is started once more and stopped cleanly.
+	 */
+	struct delayed_work fw_recover_work;
+	bool fw_recovering;
 	/* the camera was detected; until then a deferred start is pending */
 	bool camera_detected;
 	/* configurations the firmware has, once a deferred start detected them */
@@ -476,6 +505,10 @@ struct apple_isp {
 
 	/* stops idle resident firmware before a system sleep */
 	struct notifier_block pm_nb;
+	/* After the ANE's own PM_POST_SUSPEND: see apple_isp_pm_notify(). */
+	struct notifier_block pm_post_nb;
+	/* pm_post_nb got this sleep's prepare, so it gets its post too. */
+	bool pm_post_armed;
 
 	/* stopped for system sleep, to start again on resume */
 	bool fw_sleep_stopped;
@@ -506,7 +539,35 @@ struct apple_isp {
 	 */
 	struct list_head gc;
 	struct list_head gc_released;
-	struct mutex gc_lock; /* protects @gc and @gc_released */
+	struct mutex gc_lock; /* protects @gc, @gc_released and @surf_id */
+	/* the last SHAREDMALLOC surface ID given to the firmware */
+	u32 surf_id;
+	/*
+	 * The ANE the firmware runs its networks on (isp-ane.c): its rings,
+	 * whether the ANE side is attached, and whether the firmware has the
+	 * endpoint.
+	 */
+	struct apple_ane *ane;
+	struct isp_surf *ane_rings[2];
+	/*
+	 * The ANE networks file (isp-ane.c), read once; no pages: not read yet.
+	 * ane_net_missing: its absence was reported.
+	 */
+	struct page **ane_net_pages;
+	unsigned int ane_net_npages;
+	struct sg_table ane_net_sgt;
+	size_t ane_net_size;
+	bool ane_net_missing;
+	phys_addr_t ane_doorbell;
+	u32 ane_doorbell_value;
+	bool ane_attached;
+	bool ane_set;
+	/*
+	 * ane_untested: the endpoint was set and no stream has started since.
+	 * ane_failed: a stream failed that way, so no endpoint until reload.
+	 */
+	bool ane_untested;
+	bool ane_failed;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;
@@ -607,9 +668,39 @@ static inline bool isp_has_p010(struct apple_isp *isp)
 	return false;
 }
 
+static inline bool isp_is_desk_queue(const struct apple_isp *isp,
+				     const struct vb2_queue *vq)
+{
+	return vq == &isp->desk_vbq;
+}
+
+static inline bool isp_stream_is_desk(const struct apple_isp *isp)
+{
+	return isp->active_vbq == &isp->desk_vbq;
+}
+
+static inline struct isp_format *isp_get_stream_format(struct apple_isp *isp)
+{
+	return isp_stream_is_desk(isp) ? &isp->desk_fmt :
+					 isp_get_current_format(isp);
+}
+
+static inline struct isp_format *isp_get_queue_format(struct apple_isp *isp,
+						      const struct vb2_queue *vq)
+{
+	return isp_is_desk_queue(isp, vq) ? &isp->desk_fmt :
+					    isp_get_current_format(isp);
+}
+
+static inline unsigned int isp_get_stream_frame_rate(const struct apple_isp *isp)
+{
+	return isp_stream_is_desk(isp) ? isp->desk_frame_rate :
+					 isp->frame_rate;
+}
+
 static inline bool isp_is_p010(struct apple_isp *isp)
 {
-	return isp_get_current_format(isp)->pixelformat == V4L2_PIX_FMT_P010;
+	return isp_get_stream_format(isp)->pixelformat == V4L2_PIX_FMT_P010;
 }
 
 static inline unsigned int isp_num_rendered(struct apple_isp *isp)

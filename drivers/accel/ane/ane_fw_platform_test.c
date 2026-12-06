@@ -299,7 +299,7 @@ static void ane_t6050_builds_test(struct kunit *test)
 /*
  * T8142: both firmware builds carry the AXI2AF bridge register updates with
  * aligned offsets inside the engine window, disjoint clear/set masks, and
- * non-empty transitions; other H17 platforms stay untouched.
+ * non-empty transitions; the T8140 platform stays untouched.
  */
 static void ane_t8142_bridge_ops_test(struct kunit *test)
 {
@@ -309,8 +309,8 @@ static void ane_t8142_bridge_ops_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, b27_2);
 	KUNIT_EXPECT_NULL(test, b27_2->next_build);
+	KUNIT_EXPECT_EQ(test, ane_h17_platform.irq_role, ANE_FW_IRQ_CHANNELS);
 	KUNIT_EXPECT_EQ(test, ane_h17_platform.bridge_op_count, 0U);
-	KUNIT_EXPECT_EQ(test, ane_t6050_platform.bridge_op_count, 0U);
 	for (i = 0; i < ARRAY_SIZE(builds); i++) {
 		const struct ane_fw_platform *b = builds[i];
 

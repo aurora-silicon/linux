@@ -14,7 +14,7 @@
 		interrupts = <AIC_IRQ 0 884 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-names = "recv-not-empty";
 		#mbox-cells = <0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart0: iommu@285800000 {
@@ -24,7 +24,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 885 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@285810000 {
@@ -34,7 +34,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 885 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@285820000 {
@@ -44,7 +44,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 885 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane: ane@284000000 {
@@ -63,7 +63,7 @@
 		resets = <&ps_ane_cpu>;
 		mboxes = <&ane_mbox>;
 		memory-region = <&ane_alias_iova>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	nco: clock-controller@28e03c000 {
@@ -419,6 +419,8 @@
 			<0x2 0xa3e00000 0x0 0x100000>;
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
+		/* Told of a deep sleep last, after SEP and the other coprocessors stop. */
+		apple,sleep-late-notice;
 
 		smc_gpio: gpio {
 			compatible = "apple,smc-gpio";
@@ -525,6 +527,14 @@
 
 		las {
 			compatible = "apple,t6020-aop-las", "apple,aop-las";
+		};
+
+		aop_accel: accel {
+			compatible = "apple,t6020-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6020-aop-gyro", "apple,aop-gyro";
 		};
 	};
 
@@ -746,7 +756,11 @@
 		resets = <&ps_disp0_cpu0>;
 		clocks = <&clk_disp0>;
 		phandle = <&dcp>;
-		// required bus properties for 'piodma' subdevice
+		/*
+		 * Required by of_dma_region_cells() when apple-dart parses
+		 * bootloader-injected reserved-memory iommu-addresses for
+		 * the disp0_piodma child node.
+		 */
 		#address-cells = <2>;
 		#size-cells = <2>;
 
@@ -765,13 +779,6 @@
 				};
 			};
 		};
-	};
-
-	display: display-subsystem {
-		compatible = "apple,display-subsystem";
-		iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>;
-		/* generate phandle explicitly for use in loader */
-		phandle = <&display>;
 	};
 
 	sep_dart: iommu@394ac0000 {
@@ -1322,5 +1329,15 @@
 		interrupts = <AIC_IRQ 0 1353 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_apcie_gp_sys>;
 		status = "disabled";
+	};
+};
+
+/ {
+	/* Component master without MMIO, outside the simple-bus. */
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>;
+		/* generate phandle explicitly for use in loader */
+		phandle = <&display>;
 	};
 };

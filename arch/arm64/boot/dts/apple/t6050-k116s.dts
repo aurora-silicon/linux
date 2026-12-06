@@ -93,27 +93,6 @@
 	};
 };
 
-/* The USB-C ports ATC1 and ATC2, as on the other K boards */
-#include "t6050-k114-k116-usb.dtsi"
-#include "t6050-k114-usb.dtsi"
-
-/*
- * The 16-inch boards' left-front CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy1
- * tunable_LN0/LN1_RX_TOP_CIO_DFLT, not the 14-inch boards' 0x200.
- */
-&atc1_phy {
-	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
-	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
-};
-
-/*
- * Right port (ATC2): nub-spmi-a1 takes the first register window only, as on
- * J714s.
- */
-&nub_spmi_a1 {
-	reg = <0x2 0x8a1a8000 0x0 0x4000>;
-};
-
 /*
  * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the J714s: iBoot loads its firmware and
  * the driver starts it with these boot arguments and the firmware properties in the tunables
@@ -483,6 +462,32 @@
 #include "t6050-touchid.dtsi"
 
 /*
+ * The USB-C ports ATC1 and ATC2, the USB4 routers and the HDMI port (ATC3 on dcpext0), as on
+ * the other K boards. Included after t6050-k114-k116-display.dtsi so its cleanup of
+ * t6050-die0.dtsi's static Type-C route runs before t6050-atc3-hdmi.dtsi attaches the fixed
+ * HDMI PHY and crossbar to dcpext0.
+ */
+#include "t6050-k114-k116-usb.dtsi"
+#include "t6050-k114-usb.dtsi"
+
+/*
+ * The 16-inch boards' left-front CIO80 RX_TOP tunables: 0x0, the K116sAP ADT's atc-phy1
+ * tunable_LN0/LN1_RX_TOP_CIO_DFLT, not the 14-inch boards' 0x200.
+ */
+&atc1_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
+};
+
+/*
+ * Right port (ATC2): nub-spmi-a1 takes the first register window only, as on
+ * J714s.
+ */
+&nub_spmi_a1 {
+	reg = <0x2 0x8a1a8000 0x0 0x4000>;
+};
+
+/*
  * Deep sleep: the sleep controller's description and the J714s's SoC values, then what differs
  * on this board (firmware 27.2).
  */
@@ -526,4 +531,9 @@
  */
 &dcp {
 	apple,panel-video-open-delay-us = <10000>;
+};
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
 };

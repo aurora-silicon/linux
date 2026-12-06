@@ -919,12 +919,14 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 		usleep_range(1000, 2000);
 
 	/*
-	 * ASCWrap v8 cannot acknowledge a receive at the mailbox, so a level
-	 * line that fires with nothing read (PSD not powered, or an empty
-	 * FIFO) fires again at once. Report it unhandled, so that the IRQ
-	 * core disables a line that keeps doing that.
+	 * An ASCWrap mailbox without IRQ controls cannot acknowledge a
+	 * receive at the mailbox, so a level line that fires with nothing
+	 * read (PSD not powered, or an empty FIFO) fires again at once.
+	 * Report it unhandled, so that the IRQ core disables a line that
+	 * keeps doing that.
 	 */
-	if (mbox->hw->is_ascwrap_v8 && consumed <= 0)
+	if ((mbox->hw->is_ascwrap_v8 || mbox->hw->is_ascwrap_v6) &&
+	    !mbox->hw->has_irq_controls && consumed <= 0)
 		return IRQ_NONE;
 
 	return IRQ_HANDLED;
@@ -1516,16 +1518,25 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		 * clamp applies to.
 		 */
 		mbox->rx_threaded = apple_mbox_is_g17(mbox);
-		if (mbox->rx_threaded)
+		if (mbox->rx_threaded) {
 			ret = devm_request_threaded_irq(dev, mbox->irq_recv_not_empty, NULL,
 							apple_mbox_recv_irq,
 							IRQF_ONESHOT | IRQF_NO_AUTOEN |
 							IRQF_NO_SUSPEND,
 							irqname, mbox);
-		else
+		} else {
+			/*
+			 * T8152 GPU ASCWrap v8 mailboxes are not wake sources
+			 * and must be masked across s2idle so idle firmware
+			 * telemetry does not wake the CPUs.
+			 */
+			unsigned long irqflags = IRQF_NO_AUTOEN |
+				(mbox->hw->is_ascwrap_v8 ? 0 : IRQF_NO_SUSPEND);
+
 			ret = devm_request_irq(dev, mbox->irq_recv_not_empty,
 					       apple_mbox_recv_irq,
-					       IRQF_NO_AUTOEN | IRQF_NO_SUSPEND, irqname, mbox);
+					       irqflags, irqname, mbox);
+		}
 		if (ret)
 			return ret;
 	}
