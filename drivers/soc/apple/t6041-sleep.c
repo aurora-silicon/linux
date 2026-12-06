@@ -1101,7 +1101,9 @@ static void t6041_gpio_restore(struct t6041_sleep *s)
 
 /*
  * AOP island MiniPMGR power words (ps-aop). Walked backwards (parents first)
- * on wake so every previously-on domain returns to manual target f.
+ * on wake so every previously-on domain returns to manual target f, then
+ * forwards (children first) to restore PS_AUTO_ENABLE on domains that had
+ * hardware auto-PM active before sleep.
  */
 static const u16 t6041_aop_ps_order[] = {
 	0x0b0, 0x128, 0x120, 0x158, 0x150, 0x148, 0x140, 0x138, 0x130, 0x0c0, 0x0c8,
@@ -1120,14 +1122,34 @@ static void t6041_aop_wake(struct t6041_sleep *s)
 	for (k = ARRAY_SIZE(t6041_aop_ps_order) - 1; k >= 0; k--) {
 		u16 off = t6041_aop_ps_order[k];
 		void __iomem *r = s->aop_ps + off;
+		u32 pre = s->aop_pre[off / 8];
 		u32 now = readl(r);
 
-		if (!FIELD_GET(PS_ACTUAL, s->aop_pre[off / 8]))
+		if (!FIELD_GET(PS_ACTUAL, pre) &&
+		    !((pre & PS_AUTO_ENABLE) && FIELD_GET(PS_TARGET, pre)))
 			continue;
 		if (FIELD_GET(PS_ACTUAL, now) == 0xf && !(now & PS_AUTO_ENABLE))
 			continue;
-		writel((now & ~(PS_AUTO_ENABLE | PS_TARGET)) | PS_TARGET, r);
+		writel((now & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) |
+		       PS_TARGET, r);
 		readl_poll_timeout_atomic(r, v, FIELD_GET(PS_ACTUAL, v), 1, 2000);
+	}
+
+	for (k = 0; k < ARRAY_SIZE(t6041_aop_ps_order); k++) {
+		u16 off = t6041_aop_ps_order[k];
+		void __iomem *r = s->aop_ps + off;
+		u32 pre = s->aop_pre[off / 8];
+		u32 now;
+
+		if (!(pre & PS_AUTO_ENABLE) || !FIELD_GET(PS_TARGET, pre) ||
+		    !FIELD_GET(PS_AUTO_STATE, pre))
+			continue;
+		now = readl(r);
+		if ((now & PS_AUTO_ENABLE) &&
+		    (now & PS_AUTO_STATE) == (pre & PS_AUTO_STATE))
+			continue;
+		writel((now & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+		       (pre & PS_AUTO_STATE) | PS_AUTO_ENABLE, r);
 	}
 }
 
@@ -1278,9 +1300,17 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 				late++;
 			cur = readl(reg);
 		}
-		if (pt == (cur & PS_TARGET) && ((pre ^ cur) & PS_AUTO_ENABLE))
-			writel((cur & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS)) |
-			       (pre & PS_AUTO_ENABLE), reg);
+		if (pt == (cur & PS_TARGET) &&
+		    (((pre ^ cur) & PS_AUTO_ENABLE) ||
+		     ((pre & PS_AUTO_ENABLE) &&
+		      (pre & PS_AUTO_STATE) != (cur & PS_AUTO_STATE)))) {
+			if (pre & PS_AUTO_ENABLE)
+				writel((cur & ~(PS_AUTO_ENABLE | PS_AUTO_STATE |
+						PS_BUSY | PS_FLAGS)) |
+				       (pre & (PS_AUTO_ENABLE | PS_AUTO_STATE)), reg);
+			else
+				writel(cur & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), reg);
+		}
 	}
 	for (i = s->n_restore; i-- > 0;) {
 		void __iomem *reg = s->ps_restore[i];
@@ -1297,8 +1327,9 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 		writel((cur & keep) | pt | PS_FLAGS, reg);
 		if (readl_poll_timeout_atomic(reg, v, FIELD_GET(PS_ACTUAL, v) == pt, 1, 3000))
 			late++;
-		if (pre & PS_AUTO_ENABLE)
-			writel((readl(reg) & ~(PS_BUSY | PS_FLAGS)) | PS_AUTO_ENABLE, reg);
+		if ((pre & PS_AUTO_ENABLE) && FIELD_GET(PS_AUTO_STATE, pre))
+			writel((readl(reg) & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+			       (pre & PS_AUTO_STATE) | PS_AUTO_ENABLE, reg);
 	}
 	return late;
 }
