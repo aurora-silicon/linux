@@ -3931,16 +3931,22 @@ impl Backend {
         let required = self.compute_capacity(&packet.command).ok()?;
         let outer = self.outer_domain();
         loop {
-            let channels = self.shared.channels.observe();
-            let progress = self.shared.progress.observe();
-            let claimed = outer.as_ref().map(|domain| domain.observe());
-            let (domain, observed) = match (self.compute_readiness(packet, required), &outer, claimed) {
+            let initial = self.compute_readiness(packet, required);
+            let domain = match (initial, &outer) {
                 (Readiness::Ready, ..) => return None,
-                (Readiness::Channel, ..) => (&self.shared.channels, channels),
-                (Readiness::Progress, ..) => (&self.shared.progress, progress),
-                (Readiness::Outer, Some(domain), Some(observed)) => (domain, observed),
-                (Readiness::Outer, ..) => return None,
+                (Readiness::Channel, ..) => &self.shared.channels,
+                (Readiness::Progress, ..) => &self.shared.progress,
+                (Readiness::Outer, Some(domain)) => domain.as_ref(),
+                (Readiness::Outer, None) => return None,
             };
+            let observed = domain.observe();
+            let recheck = self.compute_readiness(packet, required);
+            if recheck == Readiness::Ready {
+                return None;
+            }
+            if recheck != initial {
+                continue;
+            }
             match domain.wait(observed) {
                 Ok(Some(fence)) => {
                     // Registered first: the event worker polls outer consumption only for waiters.
