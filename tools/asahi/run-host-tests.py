@@ -682,7 +682,7 @@ ASAHI_TESTS = {
         '--mutation', ['submit-unreserved', 'late-reserve', 'window-replaced', 'blocks-after-window', 'count-cap',
                        'rearm-anywhere', 'pool-drops-window', 'pages-before-window', 'misc-in-pools',
                        'window-in-band', 'band-over-window', 'create-reserves', 'unbudgeted-owner',
-                       'budget-replaced'], []),
+                       'budget-replaced', 'window-kept-at-close'], []),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
                        'not-reported'], []),
