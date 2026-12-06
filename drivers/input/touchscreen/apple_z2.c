@@ -123,7 +123,7 @@ static void apple_z2_parse_touches(struct apple_z2 *z2,
 		input_report_abs(z2->input_dev, ABS_MT_WIDTH_MINOR,
 				 le16_to_cpu(fingers[i].tool_minor));
 		input_report_abs(z2->input_dev, ABS_MT_ORIENTATION,
-				 le16_to_cpu(fingers[i].orientation));
+				 (s16)le16_to_cpu(fingers[i].orientation));
 		input_report_abs(z2->input_dev, ABS_MT_TOUCH_MAJOR,
 				 le16_to_cpu(fingers[i].touch_major));
 		input_report_abs(z2->input_dev, ABS_MT_TOUCH_MINOR,
@@ -200,6 +200,7 @@ static const u8 *apple_z2_build_cal_blob(struct apple_z2 *z2,
 {
 	u8 *cal_data;
 	int cal_size;
+	size_t padded_size;
 	size_t blob_size;
 	u32 checksum;
 	u16 checksum_hdr;
@@ -213,15 +214,18 @@ static const u8 *apple_z2_build_cal_blob(struct apple_z2 *z2,
 	cal_size = device_property_count_u8(&z2->spidev->dev, CAL_PROP_NAME);
 	if (cal_size < 0)
 		return ERR_PTR(cal_size);
+	if (!cal_size || (size_t)cal_size > (size_t)U16_MAX * 4)
+		return ERR_PTR(-EINVAL);
 
-	blob_size = sizeof(struct apple_z2_hbpp_blob_hdr) + cal_size + sizeof(__le32);
+	padded_size = round_up((size_t)cal_size, 4);
+	blob_size = sizeof(struct apple_z2_hbpp_blob_hdr) + padded_size + sizeof(__le32);
 	u8 *blob_data __free(kfree) = kzalloc(blob_size, GFP_KERNEL);
 	if (!blob_data)
 		return ERR_PTR(-ENOMEM);
 
 	hdr = (struct apple_z2_hbpp_blob_hdr *)blob_data;
 	hdr->cmd = cpu_to_le16(APPLE_Z2_HBPP_CMD_BLOB);
-	hdr->len = cpu_to_le16(round_up(cal_size, 4) / 4);
+	hdr->len = cpu_to_le16(padded_size / 4);
 	hdr->addr = cpu_to_le32(address);
 
 	checksum_hdr = 0;
@@ -238,7 +242,7 @@ static const u8 *apple_z2_build_cal_blob(struct apple_z2 *z2,
 	checksum = 0;
 	for (i = 0; i < cal_size; i++)
 		checksum += cal_data[i];
-	put_unaligned_le32(checksum, cal_data + cal_size);
+	put_unaligned_le32(checksum, cal_data + padded_size);
 
 	*size = blob_size;
 	return no_free_ptr(blob_data);

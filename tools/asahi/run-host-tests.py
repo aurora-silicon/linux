@@ -170,6 +170,8 @@ ASAHI_TESTS = {
     'test-j613-dcp-power.py': [([], PASS)],
     'aop-als-channel-tests.py': [([], PASS)],
     'aop-als-calibration-tests.py': [([], PASS)],
+    'aop-audio-open-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
     'aop-bootargs-tests.py': [([], PASS)],
     # 24dc422773c9 registers another child device for each repeated service announcement.
     'aop-service-tests.py': [([], PASS),
@@ -345,7 +347,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('bound-guard-reverted', 'owner-guard-reverted',
                                    'missing-control-firmware', 'missing-control-descriptor',
                                    'missing-owner-ipc', 'missing-owner-firmware',
-                                   'missing-owner-descriptor', 'missing-owner-arena'), out()),
+                                   'missing-owner-descriptor', 'missing-owner-arena',
+                                   'host-reset-reused', 'host-reset-not-recorded',
+                                   'sleep-keeps-reset-used', 'unordered-pm-notifier'), out()),
     # A DP audio PCM open reads a replaced service's successor; a gone service opens unplugged.
     'dcpaud-open-fallback-tests.py': [([], PASS)] + mutations('--mutation', ('no-retry', 'wait-any', 'gone-fails', 'keep-cookie', 'mask-all', 'drop-put-dma', 'void-lib-free', 'void-alloc-lib-free', 'managed-in-init-dma', 'void-free-runtime-dmab', 'stale-managed-on-unplug', 'no-rearm-managed-on-plug'), []),
     # a7638d51880c, the parent of the fix, ran pm_runtime_force_suspend in the late
@@ -474,6 +478,16 @@ ASAHI_TESTS = {
     'g15-stats-drain-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-zero-words-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-late-pb-spare-tests.py': [([], PASS), (['--mutations'], PASS)],
+    'g16-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
+    'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
+    'g16-t8132-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t8132', 'drop-forward'), []),
+    'g17-t8140-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t8140', 'drop-forward'), []),
+    'g17-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ('drop-g17-sparse-tiles', 'drop-g17-route', 'allow-non-single-page'), out()),
     'g16-vm-share-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g18-client-handoff-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g18-job-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
@@ -504,6 +518,15 @@ ASAHI_TESTS = {
     'g17-chunk-work-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
+    'g17-m5-compute-poll-tests.py': [([], PASS)]
+        + mutations('--mutation', ('poll-on-observed', 'poll-on-consumed'), []),
+    'g17-render-rescan-storm-tests.py': [([], PASS)]
+        + mutations('--mutation', ('never-clear-inflight', 'clear-before-grace',
+                                      'clear-while-stamp-waiting', 'clear-during-recovery'), []),
+    'g17-work-turn-domain-tests.py': [([], PASS)]
+        + mutations('--mutation', ('fixed-batch-limit', 'order-uses-returns', 'compute-work-queues-events'), []),
+    'g17-host-wait-preacquire-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-headroom', 'preacquire-external-waits', 'observe-before-ready'), []),
     'g17-compute-owed-stamp-tests.py': [([], PASS)]
         + mutations('--mutation', ('own-finished', 'no-retire-glue', 'retire-unchecked', 'no-expiry',
                                    'no-step-past', 'pop-owed', 'head-includes-owed', 'held-stamped-pops',
@@ -666,7 +689,9 @@ ASAHI_TESTS = {
                                    'm5-cached-nodes', 'm5-cached-descriptors', 'm5-cached-queue-records',
                                    'uncached-g17p-queue-records', 'rebound-work-slot', 'retarget-same-vm',
                                    'unbound-channel', 'uncached-g17p-nodes', 'defer-unexposed',
-                                   'unexposed-head'), []),
+                                   'unexposed-head', 'queue-records-no-flush', 'queue-records-early-flush',
+                                   'queue-records-until-stop', 'channel-unconsumed-release',
+                                   'client-uncached', 'client-skips-reuse', 'client-charged-pages'), []),
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
                                    'check-outside-lock'), []),
@@ -683,7 +708,7 @@ ASAHI_TESTS = {
                                    'expire-front-only', 'report-timeout-front-only',
                                    'retire-no-step-past', 'retire-no-step-second-owed',
                                    'retire-pops-behind-owed', 'retire-observed-rejects-step',
-                                   'replay-abandoned-owed-front', 'settle-fails-retired',
+                                   'replay-abandoned-owed-front',
                                    'fail-after-obs-includes-owed', 'oldest-includes-owed',
                                    'untouched-includes-owed', 'oldest-spared-includes-owed',
                                    'quarantine-spared-check-includes-owed',
@@ -744,7 +769,8 @@ ASAHI_TESTS = {
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['skip-populate', 'no-unregister', 'late-unregister', 'every-bind-looks',
+        '--mutation', ['skip-populate', 'skip-g16-ledger', 'no-unregister',
+                       'late-unregister', 'every-bind-looks',
                        'unlocked-look-check', 'refuse', 'mem-pct-refuses'], []),
     'asahi-drop-mappings-cleanup-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
@@ -801,7 +827,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
-                                   'set-no-round', 'set-negative'), out()),
+                                   'abbey-limit', 'set-no-round', 'set-negative',
+                                   'init-sentinel'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
     'radio-pm-tests.py': [([], PASS)],
@@ -820,7 +847,7 @@ ASAHI_TESTS = {
     'rtkit-crashlog-map-tests.py': [(out(), PASS),
                                     (out() + ['--old-ref', 'cacf35543b4d534fccef3033bd2ddbb415a325b2'], PASS)],
     'rtkit-oslog-tests.py': [(out(), PASS)]
-        + mutations('--mutate', ('admission', 'channel', 'counter', 'reset', 'buffer'), out()),
+        + mutations('--mutate', ('owed', 'policy', 'counter', 'reset', 'buffer'), out()),
     'rtkit-adopted-session-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-management', 'any-system', 'any-version',
                                    'ignore-ops-version', 'any-buffer-endpoint'), out()),
@@ -897,11 +924,15 @@ ASAHI_RUST.append('g14-v27-2-abi-tests.rs')
 ASAHI_RUST.append('pmp-alloc-tests.rs')
 # Legacy compute preemption buffer reuse policy.
 ASAHI_RUST.append('preempt-pool-tests.rs')
+# Syncobj wait hint arming (legacy backend).
+ASAHI_RUST.append('wait-hint-tests.rs')
 
 # Python that runs on the host but imports its neighbours, so it keeps the
 # script directory on sys.path (-E -s instead of -I).
 SUITES = [
     ('apple-dcp', GPU / 'apple-dcp', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
+    ('apple-dcp-plane-layout', GPU / 'apple-dcp',
+     ['python3', '-E', '-s', '-B', 'plane-layout.py', '--mutations', '--output', '{out}']),
     ('dcp-backlight-retry', ROOT / 'tools/testing/apple',
      ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),

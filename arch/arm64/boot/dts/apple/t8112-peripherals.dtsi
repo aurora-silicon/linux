@@ -459,3 +459,13 @@
 	interrupt-controller;
 	#interrupt-cells = <2>;
 };
+
+/*
+ * Standard SPI chip-select setup/hold timing for the disabled Touch ID
+ * sensor node, matching t8112-j413.dts, t8112-j415.dts, and t8112-j493.dts.
+ * mesa stays disabled on J473 (Mac mini).
+ */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+};

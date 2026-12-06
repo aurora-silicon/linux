@@ -25,6 +25,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_plane.h>
 
+#include <kunit/visibility.h>
 #include <linux/align.h>
 #include <linux/math.h>
 #include <linux/minmax.h>
@@ -381,9 +382,9 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *new_plane_state;
 	struct drm_crtc_state *crtc_state;
-	struct drm_rect *dst;
+	struct drm_rect *dst, src;
 	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
-	u32 buf_size;
+	u32 buf_size, src_w, src_h, dst_w, dst_h;
 	int ret;
 
 	new_plane_state = drm_atomic_get_new_plane_state(commit, plane);
@@ -463,8 +464,8 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	 * hardware will fill in zeroes (black).
 	 */
 	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
-						  FRAC_16_16(1, 2),
-						  FRAC_16_16(4, 1),
+						  FRAC_16_16(1, 4),
+						  FRAC_16_16(2, 1),
 						  true, true);
 	if (ret < 0)
 		return ret;
@@ -502,6 +503,24 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 			crtc_state->mode.hdisplay, crtc_state->mode.vdisplay);
 		return -EINVAL;
 	}
+
+	/*
+	 * Validate the post-clip integer pixel rectangles that
+	 * drm_to_dcp_rect_fp() submits on the wire: clipping or fractional
+	 * source coordinates can truncate src below dst / 4 after the helper's
+	 * fixed-point scaling check.
+	 */
+	drm_rect_fp_to_int(&src, &new_plane_state->src);
+	if (drm_rect_width(&src) <= 0 || drm_rect_height(&src) <= 0)
+		return -ERANGE;
+
+	src_w = drm_rect_width(&src);
+	src_h = drm_rect_height(&src);
+	dst_w = drm_rect_width(dst);
+	dst_h = drm_rect_height(dst);
+	if ((u64)dst_w > (u64)src_w * 4 || (u64)dst_h > (u64)src_h * 4 ||
+	    (u64)src_w > (u64)dst_w * 2 || (u64)src_h > (u64)dst_h * 2)
+		return -ERANGE;
 
 	return 0;
 }
@@ -919,12 +938,43 @@ static const u32 dcp_primary_formats_h17p[] = {
 #if defined(DRM_FORMAT_P410)
 	DRM_FORMAT_P410,
 #endif
+	DRM_FORMAT_P030,
 };
 
 static const u32 dcp_overlay_formats[] = {
 	DRM_FORMAT_ABGR16161616F,
 	DRM_FORMAT_ARGB2101010,
 	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_NV12,
+	DRM_FORMAT_NV16,
+	DRM_FORMAT_NV24,
+	DRM_FORMAT_P010,
+	DRM_FORMAT_P210,
+#if defined(DRM_FORMAT_P410)
+	DRM_FORMAT_P410,
+#endif
+	DRM_FORMAT_P030,
+	DRM_FORMAT_P230,
+#if defined(DRM_FORMAT_P430)
+	DRM_FORMAT_P430,
+#endif
+};
+
+/*
+ * Firmware 27 that blends XRGB's X byte as alpha, on a panel whose pipe
+ * takes it as opaque once the opaque-X property is set, with the id
+ * verified for the build (iomfb_v27_opaque_x_offers_xrgb()): the alpha
+ * formats, and XRGB8888 and XBGR8888
+ * for compositors that ask for them first. What the 2-bit X of 10-bit
+ * XRGB does there is unmeasured, so XRGB2101010 stays out.
+ */
+static const u32 dcp_primary_formats_opaque_x[] = {
+	DRM_FORMAT_ABGR16161616F,
+	DRM_FORMAT_ARGB2101010,
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_ABGR8888,
 	DRM_FORMAT_NV12,
 	DRM_FORMAT_NV16,
@@ -983,18 +1033,64 @@ static u64 format_modifiers_no_ix[] = {
 	DRM_FORMAT_MOD_INVALID
 };
 
+/* The formats a primary plane offers; see apple_plane_init(). */
+VISIBLE_IF_KUNIT const u32 *apple_plane_primary_formats(bool supports_l10r,
+							bool supports_xrgb2101010,
+							bool xrgb_is_alpha,
+							bool xrgb_opaque_x,
+							bool native26,
+							u32 *num_fmts)
+{
+	static const u32 native_formats[] = { DRM_FORMAT_XRGB8888 };
+
+	if (native26) {
+		*num_fmts = ARRAY_SIZE(native_formats);
+		return native_formats;
+	}
+	if (xrgb_is_alpha && xrgb_opaque_x) {
+		*num_fmts = ARRAY_SIZE(dcp_primary_formats_opaque_x);
+		return dcp_primary_formats_opaque_x;
+	}
+	if (xrgb_is_alpha) {
+		/*
+		 * The firmware blends the X byte as alpha and this pipe has no
+		 * opaque-X property: offer only formats with alpha, so that
+		 * compositors write it instead of leaving whatever the
+		 * renderer stored there.
+		 */
+		*num_fmts = ARRAY_SIZE(dcp_overlay_formats);
+		return dcp_overlay_formats;
+	}
+	if (supports_l10r && supports_xrgb2101010) {
+		*num_fmts = ARRAY_SIZE(dcp_primary_formats);
+		return dcp_primary_formats;
+	}
+	if (supports_l10r) {
+		*num_fmts = ARRAY_SIZE(dcp_primary_formats_h17p);
+		return dcp_primary_formats_h17p;
+	}
+	*num_fmts = ARRAY_SIZE(dcp_primary_formats_12_x);
+	return dcp_primary_formats_12_x;
+}
+
+/*
+ * @xrgb_is_alpha: the firmware blends XRGB's X byte as alpha.
+ * @xrgb_opaque_x: the DCP sends the property that makes its pipe take X as
+ * opaque, verified for its build (iomfb_v27_opaque_x_offers_xrgb()), so
+ * XRGB is offered all the same.
+ */
 struct drm_plane *apple_plane_init(struct drm_device *dev,
 				   unsigned long possible_crtcs,
 				   u32 iomfb_surf,
 				   bool supports_l10r,
 				   bool supports_xrgb2101010,
 				   bool xrgb_is_alpha,
+				   bool xrgb_opaque_x,
 				   enum drm_plane_type type,
 				   bool interchange,
 				   bool premultiplied, bool native26,
 				   bool element_geometry)
 {
-	static const u32 native_formats[] = { DRM_FORMAT_XRGB8888 };
 	const struct drm_plane_funcs *funcs = element_geometry ?
 		&apple_plane_funcs_eg : &apple_plane_funcs;
 	struct apple_plane *plane;
@@ -1005,28 +1101,10 @@ struct drm_plane *apple_plane_init(struct drm_device *dev,
 
 	switch (type) {
 	case DRM_PLANE_TYPE_PRIMARY:
-		if (native26) {
-			fmts = native_formats;
-			num_fmts = ARRAY_SIZE(native_formats);
-		} else if (xrgb_is_alpha) {
-			/*
-			 * The firmware blends the X byte as alpha and ignores the
-			 * opaque-X property: offer only formats with alpha, so that
-			 * compositors write it instead of leaving whatever the
-			 * renderer stored there.
-			 */
-			fmts = dcp_overlay_formats;
-			num_fmts = ARRAY_SIZE(dcp_overlay_formats);
-		} else if (supports_l10r && supports_xrgb2101010) {
-			fmts = dcp_primary_formats;
-			num_fmts = ARRAY_SIZE(dcp_primary_formats);
-		} else if (supports_l10r) {
-			fmts = dcp_primary_formats_h17p;
-			num_fmts = ARRAY_SIZE(dcp_primary_formats_h17p);
-		} else {
-			fmts = dcp_primary_formats_12_x;
-			num_fmts = ARRAY_SIZE(dcp_primary_formats_12_x);
-		}
+		fmts = apple_plane_primary_formats(supports_l10r,
+						   supports_xrgb2101010,
+						   xrgb_is_alpha, xrgb_opaque_x,
+						   native26, &num_fmts);
 		plane = drmm_universal_plane_alloc(dev, struct apple_plane, base, possible_crtcs,
 				       funcs, fmts, num_fmts,
 				       interchange ? format_modifiers : format_modifiers_no_ix,
