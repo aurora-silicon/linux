@@ -746,6 +746,11 @@ static void cen_normalize_ext_adv(struct sk_buff *skb)
 	}
 }
 
+static u16 cen_clamp_mtu(u16 reported, u16 max_mtu)
+{
+	return reported > max_mtu ? max_mtu : reported;
+}
+
 /*
  * When a paired LE device is put on the accept list and hci_sync scans
  * passively with filter policy 1, the N1 sends no advertising report and no
@@ -769,7 +774,15 @@ static void cen_fixup_event(struct cen_bt *bt, struct sk_buff *skb)
 	    get_unaligned_le16(skb->data + 3) == HCI_OP_READ_BUFFER_SIZE &&
 	    !skb->data[5]) {
 		struct hci_rp_read_buffer_size *rp = (void *)(skb->data + 5);
+		u16 max_acl = cen_aux_specs[0].footer - HCI_ACL_HDR_SIZE;
+		u16 acl_mtu = le16_to_cpu(rp->acl_mtu);
 
+		if (acl_mtu > max_acl) {
+			bt_dev_warn(bt->hdev,
+				    "Clamping ACL MTU from %u to ring slot limit %u",
+				    acl_mtu, max_acl);
+			rp->acl_mtu = cpu_to_le16(cen_clamp_mtu(acl_mtu, max_acl));
+		}
 		if (!rp->sco_mtu || !le16_to_cpu(rp->sco_max_pkt)) {
 			bt_dev_info(bt->hdev,
 				    "Controller reported SCO buffers %u:%u; using ring defaults 60:8",
@@ -778,6 +791,44 @@ static void cen_fixup_event(struct cen_bt *bt, struct sk_buff *skb)
 				rp->sco_mtu = 60;
 			if (!le16_to_cpu(rp->sco_max_pkt))
 				rp->sco_max_pkt = cpu_to_le16(8);
+		}
+	}
+	if (skb->len >= HCI_EVENT_HDR_SIZE + 3 + sizeof(struct hci_rp_le_read_buffer_size) &&
+	    skb->data[0] == HCI_EV_CMD_COMPLETE &&
+	    get_unaligned_le16(skb->data + 3) == HCI_OP_LE_READ_BUFFER_SIZE &&
+	    !skb->data[5]) {
+		struct hci_rp_le_read_buffer_size *rp = (void *)(skb->data + 5);
+		u16 max_le = CEN_LE_FOOTER - HCI_ACL_HDR_SIZE;
+		u16 le_mtu = le16_to_cpu(rp->le_mtu);
+
+		if (le_mtu > max_le) {
+			bt_dev_warn(bt->hdev,
+				    "Clamping LE ACL MTU from %u to ring slot limit %u",
+				    le_mtu, max_le);
+			rp->le_mtu = cpu_to_le16(cen_clamp_mtu(le_mtu, max_le));
+		}
+	}
+	if (skb->len >= HCI_EVENT_HDR_SIZE + 3 + sizeof(struct hci_rp_le_read_buffer_size_v2) &&
+	    skb->data[0] == HCI_EV_CMD_COMPLETE &&
+	    get_unaligned_le16(skb->data + 3) == HCI_OP_LE_READ_BUFFER_SIZE_V2 &&
+	    !skb->data[5]) {
+		struct hci_rp_le_read_buffer_size_v2 *rp = (void *)(skb->data + 5);
+		u16 max_le = CEN_LE_FOOTER - HCI_ACL_HDR_SIZE;
+		u16 max_iso = cen_aux_specs[2].footer - 1 - HCI_ISO_HDR_SIZE;
+		u16 le_mtu = le16_to_cpu(rp->acl_mtu);
+		u16 iso_mtu = le16_to_cpu(rp->iso_mtu);
+
+		if (le_mtu > max_le) {
+			bt_dev_warn(bt->hdev,
+				    "Clamping LE ACL MTU from %u to ring slot limit %u",
+				    le_mtu, max_le);
+			rp->acl_mtu = cpu_to_le16(cen_clamp_mtu(le_mtu, max_le));
+		}
+		if (iso_mtu > max_iso) {
+			bt_dev_warn(bt->hdev,
+				    "Clamping LE ISO MTU from %u to ring slot limit %u",
+				    iso_mtu, max_iso);
+			rp->iso_mtu = cpu_to_le16(cen_clamp_mtu(iso_mtu, max_iso));
 		}
 	}
 }
