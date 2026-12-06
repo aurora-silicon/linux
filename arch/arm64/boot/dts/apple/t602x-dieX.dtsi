@@ -163,7 +163,7 @@
 		compatible = "apple,t6020-pmgr", "apple,t8103-pmgr", "syscon", "simple-mfd";
 		#address-cells = <1>;
 		#size-cells = <1>;
-		reg = <0x2 0x90280000 0 0xc000>;
+		reg = <0x2 0x90280000 0 0x10000>;
 	};
 
 	DIE_NODE(pinctrl_nub): pinctrl@29e1f0000 {

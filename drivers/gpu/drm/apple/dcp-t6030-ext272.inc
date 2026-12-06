@@ -419,7 +419,7 @@ static int dcp_ext272_probe(struct apple_dcp *dcp)
 	dcp_ext272_gates_log(dcp, "at probe");
 	if (READ_ONCE(ext272_win5) && (dcp->index == 1 || dcp->index == 2)) {
 		/* Only window 5: dcpep_cb_map_reg() refuses the others, as before */
-		x->win5 = (struct resource)DEFINE_RES_MEM(EXT272_WIN5_PA, EXT272_WIN5_SIZE);
+		x->win5 = DEFINE_RES_MEM(EXT272_WIN5_PA, EXT272_WIN5_SIZE);
 		dcp->disp_registers[EXT272_WIN5] = &x->win5;
 		dcp->disp_firmware_base[EXT272_WIN5] = EXT272_WIN5_PA;
 		dcp->nr_disp_registers = EXT272_WIN5 + 1;

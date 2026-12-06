@@ -677,6 +677,61 @@ static void __init gate_t6030_enabled_again(struct kunit *test)
 	gt_expect_enabled(test);
 }
 
+static void __init gate_t6030_fast_die_effort(struct kunit *test)
+{
+	struct device_node *cpufreq_e, *cpufreq_p, *report;
+	struct of_phandle_args args;
+
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	cpufreq_e = gt_node(test, "/soc/cpufreq@210e20000");
+	cpufreq_p = gt_node(test, "/soc/cpufreq@211e20000");
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK)) {
+		KUNIT_EXPECT_FALSE(test, of_property_present(cpufreq_e, "apple,fast-die-effort"));
+		KUNIT_EXPECT_FALSE(test, of_property_present(cpufreq_p, "apple,fast-die-effort"));
+		return;
+	}
+
+	report = of_find_compatible_node(NULL, NULL, gt_t6030.report_compat);
+	KUNIT_ASSERT_NOT_NULL(test, report);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_e,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, report);
+	KUNIT_EXPECT_EQ(test, args.args[0], 0U);
+	of_node_put(args.np);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_p,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, report);
+	KUNIT_EXPECT_EQ(test, args.args[0], 1U);
+	of_node_put(args.np);
+
+	of_node_put(report);
+}
+
+static void __init gate_t6030_fast_die_preserves_existing(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	struct device_node *cpufreq_e = gt_node(test, "/soc/cpufreq@210e20000");
+	struct device_node *aic = gt_node(test, gt_t6030.aic);
+	u32 existing[2] = { aic->phandle, 7 };
+	struct of_phandle_args args;
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&t->cs, cpufreq_e,
+			"apple,fast-die-effort", existing, ARRAY_SIZE(existing)), 0);
+
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_e,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, aic);
+	KUNIT_EXPECT_EQ(test, args.args[0], 7U);
+	of_node_put(args.np);
+}
+
 /* T8122: on by default, with the device tree's own PMP */
 
 static void __init gate_t8122_default_on(struct kunit *test)
@@ -1163,6 +1218,8 @@ static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_other_pmp_image),
 	KUNIT_CASE(gate_t6030_pmp_image_27_2),
 	KUNIT_CASE(gate_t6030_enabled_again),
+	KUNIT_CASE(gate_t6030_fast_die_effort),
+	KUNIT_CASE(gate_t6030_fast_die_preserves_existing),
 	{}
 };
 
@@ -1288,8 +1345,12 @@ static int __init gt_max_suite_init(struct kunit_suite *suite)
 
 static int __init gt_max_init(struct kunit *test)
 {
-	int ret = gt_init(test, &gt_t6041_max);
+	unsigned int i;
+	int ret;
 
+	for (i = 0; i < ARRAY_SIZE(t6041_max_cs); i++)
+		of_changeset_init(&t6041_max_cs[i]);
+	ret = gt_init(test, &gt_t6041_max);
 	if (!ret && gt_max_live)
 		kunit_skip(test, "the booted device tree has its own display subsystem");
 	return ret;
@@ -1609,6 +1670,78 @@ static void __init gate_t6041_max_v27_2(struct kunit *test)
 	gt_max_expect_display(test, BIT(0) | BIT(1));
 }
 
+/*
+ * T6040 HDMI stage selection (shared across dcpext0 + dcpext1 and
+ * dcpext1 + dcpext2 harvesting layouts such as J614s): picks the HDMI
+ * processor whose firmware memory the boot loader filled, without gating
+ * on a board compatible.
+ */
+static void __init gate_t6041_hdmi_select_dcpext0(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 1);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
+	KUNIT_EXPECT_STREQ(test, hdmi->dart, "/iommu@3a2300000");
+	KUNIT_EXPECT_STREQ(test, hdmi->nodes[hdmi->nr - 1], "/dcp@3a2e00000");
+}
+
+static void __init gate_t6041_hdmi_select_dcpext2(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 1);
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
+	KUNIT_EXPECT_STREQ(test, hdmi->dart, "/iommu@606300000");
+	KUNIT_EXPECT_STREQ(test, hdmi->nodes[hdmi->nr - 1], "/dcp@606e00000");
+}
+
+static void __init gate_t6041_hdmi_select_none(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+
+	gt_max_fill(test, 1);
+	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	KUNIT_EXPECT_NULL(test, t6041_select_hdmi_stage());
+}
+
+static void __init gate_t6041_hdmi_select_partial_dcpext0_falls_back(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
+}
+
+static void __init gate_t6041_hdmi_select_both_prefers_dcpext0(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
+}
+
 static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_enabled),
 	KUNIT_CASE(gate_t6041_max_no_memory),
@@ -1624,6 +1757,11 @@ static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_no_display),
 	KUNIT_CASE(gate_t6041_max_unapproved_firmware27),
 	KUNIT_CASE(gate_t6041_max_v27_2),
+	KUNIT_CASE(gate_t6041_hdmi_select_dcpext0),
+	KUNIT_CASE(gate_t6041_hdmi_select_dcpext2),
+	KUNIT_CASE(gate_t6041_hdmi_select_none),
+	KUNIT_CASE(gate_t6041_hdmi_select_partial_dcpext0_falls_back),
+	KUNIT_CASE(gate_t6041_hdmi_select_both_prefers_dcpext0),
 	{}
 };
 

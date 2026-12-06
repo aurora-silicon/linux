@@ -11,8 +11,10 @@ int gp100_clk_set_gpc_khz(struct nvkm_clk *base, u32 gpc2_khz, u32 *actual_khz);
 bool gp100_clk_is_pinned(struct nvkm_clk *base);
 void gp100_clk_enforce_guard(struct nvkm_clk *base);
 u32 gp100_clk_boot_gpc_khz(struct nvkm_clk *base);
+u32 gp100_clk_base_gpc_khz(struct nvkm_clk *base);
 u32 gp100_clk_sppll0_khz(struct nvkm_clk *base);
 u32 gp100_clk_max_gpc_khz(struct nvkm_clk *base);
+u32 gp100_clk_snap_gpcpll_khz(struct nvkm_clk *base, u32 target_khz);
 struct gp100_devfreq *gp100_clk_get_devfreq(struct nvkm_clk *base);
 
 #if IS_ENABLED(CONFIG_PM_DEVFREQ)

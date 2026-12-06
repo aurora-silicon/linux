@@ -273,7 +273,7 @@ static struct ieee80211_channel __wl_6ghz_channels[] = {
 	CHAN6G(217),	CHAN6G(221), CHAN6G(225), CHAN6G(229), CHAN6G(233),
 };
 
-struct ieee80211_sband_iftype_data sdata[NUM_NL80211_BANDS];
+static struct ieee80211_sband_iftype_data sdata[NUM_NL80211_BANDS];
 
 /* Band templates duplicated per wiphy. The channel info
  * above is added to the band during setup.
@@ -5332,6 +5332,10 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	/* Radio stayed off across a dark wake; do not touch dead firmware. */
+	if (cfg->pub->bus_if->dark_held)
+		return 0;
+
 	if (cfg->wowl.active) {
 		if (cfg->wowl.lpas) {
 			cfg80211_report_wowlan_wakeup(&ifp->vif->wdev, NULL,
@@ -5561,6 +5565,10 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 
 	/* LPAS owns pm2_sleep_ret until resume re-arms the nap sampler. */
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
+
+	/* Still suspended from before a dark wake; keep firmware untouched. */
+	if (cfg->pub->bus_if->dark_held)
+		goto exit;
 
 	/* if the primary net_device is not READY there is nothing
 	 * we can do but pray resume goes smoothly.
@@ -9047,8 +9055,7 @@ static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
 				  IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454);
 		he_6ghz_capa->capa = cpu_to_le16(capa);
 	}
-	band->n_iftype_data = idx;
-	band->iftype_data = data;
+	_ieee80211_set_sband_iftype_data(band, data, idx);
 }
 
 static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)

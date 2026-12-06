@@ -134,7 +134,8 @@ struct apple_mbox_hw {
     bool is_ascwrap_v8, counted_fifo, has_irq_controls; unsigned i2a_control;
 };
 struct apple_mbox {
-    void *regs; struct apple_mbox_hw *hw; bool removing; int rx_lock;
+    void *regs; struct apple_mbox_hw *hw; bool removing; int rx_lock, rx_hw_lock;
+    struct apple_mbox_msg rx_deferred; bool rx_deferred_valid;
     void (*rx)(struct apple_mbox *, struct apple_mbox_msg, void *); void *cookie;
 };
 static struct device_node parent, node = { &parent };
@@ -204,6 +205,8 @@ static void lock_rx(void) {
 static void unlock_rx(void) { assert(lock_depth == 1); lock_depth--; message_in_lock = false; }
 #define spin_lock_irqsave(lock, flags) do { (flags) = 0; lock_rx(); } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); unlock_rx(); } while (0)
+#define raw_spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define raw_spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 static void foreign_rx(struct apple_mbox *m, struct apple_mbox_msg msg, void *cookie) {
     assert(cookie == &device); ++forwarded;
 }

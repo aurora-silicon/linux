@@ -102,7 +102,7 @@ while i < n:
 				j += 1
 		i = j
 
-	if schema_id != CHOSEN_SCHEMA_ID:
+	if schema_id is None or schema_id.removesuffix("#") != CHOSEN_SCHEMA_ID.removesuffix("#"):
 		sys.stdout.write(raw)
 		for c in cont:
 			sys.stdout.write(c)
