@@ -911,6 +911,8 @@ ASAHI_RUST.append('wait-hint-tests.rs')
 # script directory on sys.path (-E -s instead of -I).
 SUITES = [
     ('apple-dcp', GPU / 'apple-dcp', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
+    ('apple-dcp-plane-layout', GPU / 'apple-dcp',
+     ['python3', '-E', '-s', '-B', 'plane-layout.py', '--mutations', '--output', '{out}']),
     ('dcp-backlight-retry', ROOT / 'tools/testing/apple',
      ['python3', '-I', '-B', 'check-backlight-retry.py', '--output', '{out}']),
     ('asahi-g15', GPU / 'asahi-g15', ['python3', '-E', '-s', '-B', 'run.py', '--output', '{out}']),
