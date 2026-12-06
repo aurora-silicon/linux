@@ -9,6 +9,8 @@
 
 /dts-v1/;
 
+#include <dt-bindings/thermal/thermal.h>
+
 #include "t6031.dtsi"
 #include "t6031-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
@@ -252,6 +254,74 @@
 
 			typec2_dcpext0: endpoint {
 				remote-endpoint = <&dcpext0_typec2>;
+			};
+		};
+	};
+};
+
+/ {
+	/*
+	 * SoC die CPU passive thermal zone backed by the macsmc-hwmon die-max
+	 * sensor (channel 1000). Scoped to J516c, whose live ADT
+	 * (/arm-io/pmp/iop-pmp-nub) verifies fast-die-ctrl-ts-avg-temp (100 C)
+	 * and fast-die-ctrl-loop target (110 C), and whose measured CPU EM in
+	 * t6031-base.dtsi totals 83.1 W (2.76 W E-cluster + 80.34 W across
+	 * both P-clusters). No critical shutdown trip is declared here without
+	 * a verified J516c ADT sochot limit.
+	 */
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <5000>;
+			integral-time-constant-ms = <20000>;
+			sustainable-power = <84000>;
+			thermal-sensors = <&smc_hwmon 1000>;
+
+			trips {
+				soc_die_switch_on: soc-die-switch-on {
+					temperature = <100000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				soc_die_passive: soc-die-passive {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_e00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-p0 {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_p00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p01 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p02 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p03 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p04 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p05 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-p1 {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu_p10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p12 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p13 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p14 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p15 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 	};
