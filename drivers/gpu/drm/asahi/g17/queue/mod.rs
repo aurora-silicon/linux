@@ -454,6 +454,7 @@ impl<B: Backend> Queue<B> {
             checked_inputs.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
             dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
         }
+        let has_ordering_host_waits = !ordering_host_waits.is_empty();
         for fence in ordering_host_waits {
             dependencies.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
             checked_inputs.push(fence, GFP_KERNEL_ACCOUNT)?;
@@ -487,6 +488,7 @@ impl<B: Backend> Queue<B> {
         // The backend falls back to the scheduler behind any backlog or on any
         // capacity miss, so submission order is preserved.
         let early = dependencies.is_empty();
+        let no_external_waits = input_dependencies.is_empty() && source_waits == 0;
         let packet = Packet::new(
             id,
             self.context.clone(),
@@ -499,6 +501,11 @@ impl<B: Backend> Queue<B> {
             command_inputs,
             producers,
         )?;
+        if !early && has_ordering_host_waits && no_external_waits {
+            if let Ok(work) = packet.completion.work_state() {
+                work.try_preacquire(engine);
+            }
+        }
         let scheduler = match engine {
             Engine::Render => &mut self.render,
             Engine::Compute => &mut self.compute,
@@ -1142,14 +1149,16 @@ impl<'a> EnqueueOrdering<'a> {
             }
         }
 
-        for (_, entry) in other_covered {
+        let mut other_wait_covered = [0u64; 2];
+        for (sequence, entry) in other_covered.rev() {
             // Successful completion includes host timestamp publication. Its
             // ready fence adds no ordering and would prevent shallow inline
             // publication. Failed and pending producers still need checking.
-            if entry.status() > 0 {
+            let status = entry.status();
+            if status > 0 {
                 continue;
             }
-            if entry.status() < 0 {
+            if status < 0 {
                 push_unique_fence(&mut host, entry.completed())?;
                 continue;
             }
@@ -1168,21 +1177,35 @@ impl<'a> EnqueueOrdering<'a> {
                     || publication.is_some_and(|publication| publication.has_outputs())
                 {
                     push_unique_fence(&mut host, entry.completed())?;
+                    if let Some(publication) = publication {
+                        for (reach, slot) in other_wait_covered.iter_mut().enumerate() {
+                            *slot = (*slot).max(publication.reach(reach));
+                        }
+                    }
                 } else if let Some(publication) = publication {
-                    // A timestamp-free producer chained behind an earlier timestamp
-                    // writer does not write host timestamps itself: wait on the host
-                    // only for the actual pending timestamp writer(s) and order behind
-                    // this producer in firmware so the GPU pipeline does not drain.
-                    collect_timestamp_waits(entry, publication, &mut host)?;
+                    if sequence > other_wait_covered[other] {
+                        // A timestamp-free producer chained behind an earlier timestamp
+                        // writer does not write host timestamps itself: wait on the host
+                        // only for the actual pending timestamp writer(s) and order behind
+                        // this producer in firmware so the GPU pipeline does not drain.
+                        collect_timestamp_waits(entry, publication, &mut host)?;
+                        for (reach, slot) in other_wait_covered.iter_mut().enumerate() {
+                            *slot = (*slot).max(publication.reach(reach));
+                        }
+                    }
                     has_firmware_waits = true;
-                    if !entry.inline_published() {
-                        firmware_sched_wait = Some(entry.scheduled());
+                    if firmware_sched_wait.is_none() {
+                        if !entry.inline_published() {
+                            firmware_sched_wait = Some(entry.scheduled());
+                        }
                     }
                 }
             } else {
                 has_firmware_waits = true;
-                if !entry.inline_published() {
-                    firmware_sched_wait = Some(entry.scheduled());
+                if firmware_sched_wait.is_none() {
+                    if !entry.inline_published() {
+                        firmware_sched_wait = Some(entry.scheduled());
+                    }
                 }
             }
         }

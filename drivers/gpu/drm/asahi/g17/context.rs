@@ -1039,6 +1039,43 @@ impl WorkStateLease {
         self.context.notify_turn(wake);
         Ok(Ok(candidate))
     }
+    /// Speculatively acquires a work-state node at enqueue time for a command deferred only by
+    /// same-queue host timestamp waits (never external sync inputs), advancing `order.turn` so
+    /// independent subsequent commands can publish inline while ample nodes remain free.
+    pub(crate) fn try_preacquire(&self, engine: Engine) -> bool {
+        if self.word() != FREE {
+            return true;
+        }
+        if !self.context.states.has_headroom(24) {
+            return false;
+        }
+        let mut work = self.context.work.lock();
+        if self.word() != FREE {
+            return true;
+        }
+        if !self.context.states.has_headroom(24) {
+            return false;
+        }
+        let mut order = self.context.order.lock();
+        if !order.admits(self.ordinal) {
+            return false;
+        }
+        let engine = engine.index();
+        let Some(candidate) = self.context.states.allocate(engine) else {
+            return false;
+        };
+        if work.initialize(candidate).is_err() {
+            self.context.release_state(candidate, engine);
+            return false;
+        }
+        self.engine.store(engine as u8, Ordering::Relaxed);
+        self.word.store(candidate, Ordering::Release);
+        let wake = order.admit(self.ordinal);
+        drop(order);
+        drop(work);
+        self.context.notify_turn(wake);
+        true
+    }
     pub(crate) fn acquire(&self, engine: Engine) -> Result<u32> {
         match self.acquire_detailed(engine)? {
             Ok(word) => Ok(word),
