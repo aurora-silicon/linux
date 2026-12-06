@@ -141,8 +141,10 @@ struct ane_fw_transport {
 	bool native_free;
 	bool allow_free;
 	u32 free_count;
-	/* H17: program and process of the last published EXECUTE. */
+	/* H16/H17: program and process of the last published EXECUTE. */
 	bool bar_known;
+	/* Peer coprocessor submits work of its own and can overwrite BAR state. */
+	bool peer_active;
 	u32 bar_program, bar_process;
 	struct ane_fw_channel channels[ANE_FW_CHANNELS];
 	struct ane_fw_transaction pending[ANE_FW_CHANNELS];
@@ -376,10 +378,11 @@ ane_fw_transport_bar_context(struct ane_fw_transport *t, u8 *copy, size_t size)
 	}
 	program = get_unaligned_le32(copy + 8);
 	process = get_unaligned_le32(copy + 0xc);
-	if (!t->bar_known || t->bar_program != program || t->bar_process != process)
+	if (t->peer_active || !t->bar_known || t->bar_program != program ||
+	    t->bar_process != process)
 		put_unaligned_le32(get_unaligned_le32(copy + ANE_H16_EXECUTE_FLAGS) |
 				   ANE_H16_EXECUTE_FLAG_QUEUED, copy + ANE_H16_EXECUTE_FLAGS);
-	t->bar_known = true;
+	t->bar_known = !t->peer_active;
 	t->bar_program = program;
 	t->bar_process = process;
 }

@@ -1870,6 +1870,9 @@ int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_end
 		return ret;
 	}
 	s->peer = true;
+	s->executed = 0;
+	s->transport->peer_active = true;
+	s->transport->bar_known = false;
 	s->ops->log(s->ctx, "peer endpoint set", e->index, *mcache_size);
 	return 0;
 }
@@ -1890,6 +1893,9 @@ int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_e
 	if (!s->peer)
 		return 0;
 	s->peer = false;
+	s->executed = 0;
+	s->transport->peer_active = false;
+	s->transport->bar_known = false;
 	if (s->quarantined)
 		return s->error ?: -EIO;
 	/* The firmware is suspended or off: it lost the endpoint with it. */
@@ -2307,7 +2313,7 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	 * request carries every descriptor-declared custom BAR, including both
 	 * mixed-descriptor mcache streams, on the queued and direct paths.
 	 */
-	if (s->running > 1 || s->executed != p->generation)
+	if (s->running > 1 || s->peer || s->executed != p->generation)
 		call.flags = ANE_H16_EXECUTE_FLAG_QUEUED;
 	s->executed = p->generation;
 	call.bars = p->bars;
@@ -2857,6 +2863,10 @@ void ane_h16_session_restart(struct ane_h16_session *s)
 	/* And without a peer endpoint: unsetting it would assert. */
 	s->peer = false;
 	s->executed = 0;
+	if (s->transport) {
+		s->transport->peer_active = false;
+		s->transport->bar_known = false;
+	}
 	memset(s->pending.slots, 0, sizeof(s->pending.slots));
 	s->pending.error = 0;
 	s->error = 0;

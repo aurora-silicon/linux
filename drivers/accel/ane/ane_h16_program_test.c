@@ -1614,6 +1614,8 @@ static void program_peer_restart_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
 	ane_h16_session_restart(&f->s);
 	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	KUNIT_EXPECT_FALSE(test, f->t.peer_active);
+	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
 	count = f->count;
 	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
 	KUNIT_EXPECT_EQ(test, f->count, count);

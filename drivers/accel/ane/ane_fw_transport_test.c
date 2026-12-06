@@ -1718,6 +1718,33 @@ static void ane_transport_bar_context_h16_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), ANE_H16_EXECUTE_FLAG_QUEUED);
 }
 
+static void ane_transport_bar_context_peer_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+	const u32 q = ANE_H16_EXECUTE_FLAG_QUEUED;
+
+	f->soc.chip_family = 16;
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	/* Without a peer, repeated same-(program, process) jobs take the direct path. */
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), q);
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), 0U);
+	KUNIT_EXPECT_TRUE(test, f->t.bar_known);
+
+	/* Peer active: back-to-back same-(program, process) jobs must both be queued. */
+	f->t.peer_active = true;
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), q);
+	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), q);
+	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
+
+	/* After peer detach: first job reinstalls BAR context, second resumes direct path. */
+	f->t.peer_active = false;
+	f->t.bar_known = false;
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), q);
+	KUNIT_EXPECT_TRUE(test, f->t.bar_known);
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), 0U);
+}
+
 /* Each relax() learns how long its wait has run, and every call is counted. */
 static void ane_transport_wait_polls_test(struct kunit *test)
 {
@@ -1825,6 +1852,7 @@ static struct kunit_case ane_transport_cases[] = {
 	KUNIT_CASE(ane_transport_second_load_test),
 	KUNIT_CASE(ane_transport_bar_context_test),
 	KUNIT_CASE(ane_transport_bar_context_h16_test),
+	KUNIT_CASE(ane_transport_bar_context_peer_test),
 	KUNIT_CASE(ane_transport_deny_test),
 	KUNIT_CASE(ane_transport_free_test),
 	KUNIT_CASE(ane_transport_pool_reuse_test),
