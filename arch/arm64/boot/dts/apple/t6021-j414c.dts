@@ -64,17 +64,10 @@
 	enable-gpios = <&pinctrl_ap 122 GPIO_ACTIVE_HIGH>;
 	interrupt-parent = <&pinctrl_ap>;
 	interrupts = <121 IRQ_TYPE_EDGE_RISING>;
-	spi-cs-setup-delay-ns = <20>;
-	spi-cs-hold-delay-ns = <20>;
 };
 
-/*
- * The wake sources this board sleeps and wakes with, the numbers J414s's ADT lists: AOP, NUB
- * (the PMU's RTC alarm is 54), SMC, ATC, MTP
- */
 &sleep {
-	apple,wake-enable = <12 14 26 27 40 43 49 50 51 52 54 85 90
-			     126 127 128 129 130 131 132 133 223>;
+	apple,sleep-tested;
 	status = "okay";
 };
 

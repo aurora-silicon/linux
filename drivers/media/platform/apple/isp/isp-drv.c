@@ -20,7 +20,9 @@
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
+#include <kunit/static_stub.h>
 
+#include "isp-ane.h"
 #include "isp-cam.h"
 #include "isp-fw.h"
 #include "isp-iommu.h"
@@ -908,18 +910,67 @@ static void apple_isp_resume_work(struct work_struct *work)
 	apple_isp_video_resume(isp);
 }
 
+/* Start a stream that a system sleep stopped again, from process context. */
+static void apple_isp_pm_restart(struct apple_isp *isp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_pm_restart, isp);
+	if (test_bit(ISP_STATE_SLEEPING, &isp->state))
+		queue_work(system_freezable_wq, &isp->resume_work);
+}
+
 /*
  * Idle firmware that starts again from its own memory is stopped before a
  * system sleep begins, as macOS's camera service powers an idle ISP off
  * before the kernel sleeps: the sleep then finds it off, as after a stream.
+ *
+ * With an ANE peer, a stream stops here too: the ANE powers off at its own
+ * PM_SUSPEND_PREPARE, which runs after this one (pm_nb.priority 1), and the
+ * ISP firmware must have let go of its endpoint by then. The stream starts
+ * again only after the ANE's PM_POST_SUSPEND (pm_post_nb.priority -1): until
+ * then the ANE refuses a new endpoint.
+ *
+ * A notifier that refuses the sleep gets the post event sent only to the
+ * notifiers before it (pm_notifier_call_chain_robust()). When that refusal
+ * came before pm_post_nb, this one restarts the stream. A slept ANE gets its
+ * post right after this one, in the same walk; the restart boots the ISP
+ * firmware before it asks for the endpoint, and an ANE still asleep then
+ * would only leave that stream without MLVNR (it refuses with -EAGAIN).
  */
 static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 			       void *unused)
 {
 	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_nb);
 
-	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE)
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		if (READ_ONCE(isp->ane))
+			apple_isp_video_suspend(isp);
+		fallthrough;
+	case PM_HIBERNATION_PREPARE:
 		apple_isp_firmware_flush(isp);
+		break;
+	case PM_POST_SUSPEND:
+		if (!isp->pm_post_armed)
+			apple_isp_pm_restart(isp);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long event,
+				    void *unused)
+{
+	struct apple_isp *isp = container_of(nb, struct apple_isp, pm_post_nb);
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		isp->pm_post_armed = true;
+		break;
+	case PM_POST_SUSPEND:
+		isp->pm_post_armed = false;
+		apple_isp_pm_restart(isp);
+		break;
+	}
 	return NOTIFY_DONE;
 }
 
@@ -1133,7 +1184,12 @@ static int apple_isp_probe(struct platform_device *pdev)
 
 	if (isp->hw->fw_idle_ms && isp->hw->resident_fw) {
 		isp->pm_nb.notifier_call = apple_isp_pm_notify;
+		/* Around the ANE's notifier, see apple_isp_pm_notify(). */
+		isp->pm_nb.priority = 1;
 		register_pm_notifier(&isp->pm_nb);
+		isp->pm_post_nb.notifier_call = apple_isp_pm_post_notify;
+		isp->pm_post_nb.priority = -1;
+		register_pm_notifier(&isp->pm_post_nb);
 	}
 
 	pm_runtime_put_sync(dev);
@@ -1143,10 +1199,14 @@ static int apple_isp_probe(struct platform_device *pdev)
 halt_firmware:
 	apple_isp_firmware_halt(isp);
 disable_rpm:
+	/* A forced stop, also in the camera detection, schedules a restart. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 	pm_runtime_disable(dev);
 	pm_runtime_set_suspended(dev);
 	pm_runtime_put_noidle(dev);
 free_surface:
+	/* The camera detection may have taken the ANE peer. */
+	isp_ane_put(isp);
 	apple_isp_free_firmware_surface(isp);
 free_iommu:
 	apple_isp_free_iommu(isp);
@@ -1167,13 +1227,18 @@ static void apple_isp_remove(struct platform_device *pdev)
 {
 	struct apple_isp *isp = platform_get_drvdata(pdev);
 
-	if (isp->pm_nb.notifier_call)
+	if (isp->pm_nb.notifier_call) {
 		unregister_pm_notifier(&isp->pm_nb);
+		unregister_pm_notifier(&isp->pm_post_nb);
+	}
 	cancel_work_sync(&isp->resume_work);
 	apple_isp_remove_video(isp);
 	/* Stop resident firmware before freeing what it may still use. */
 	apple_isp_firmware_flush(isp);
 	apple_isp_firmware_halt(isp);
+	/* A forced stop schedules a restart: none after the last halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
+	isp_ane_put(isp);
 	apple_isp_free_video(isp);
 	pm_runtime_disable(isp->dev);
 	apple_isp_free_firmware_surface(isp);
@@ -1337,6 +1402,7 @@ static const struct apple_isp_hw apple_isp_hw_t6030 = {
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T6031,
+	.meta_exposure = true,
 };
 
 static const struct apple_isp_hw apple_isp_hw_t6031 = {
@@ -1422,75 +1488,6 @@ static const struct apple_isp_hw apple_isp_hw_t8140 = {
 	.meta_exposure = true,
 };
 
-/* The same for T6040, from the J616s ADT's DART address filter. */
-static const struct isp_mmio_window apple_isp_fw_mmio_t6040[] = {
-	{ 0x220004000, 0x1d4000 },	/* DSID broadcast-clear windows */
-	{ 0x222004000, 0x1d4000 },
-	{ 0x224004000, 0x1d4000 },
-	{ 0x226004000, 0x1d4000 },
-	{ 0x485660000, 0x4000 },
-	{ 0x5003c0000, 0x28000 },	/* PMGR, with the PMP clock scratch */
-	{ 0x500e3c000, 0x4000 },
-	{ 0x502284000, 0x4000 },	/* PMGR, ISP power states */
-	{ 0x502880000, 0x8000 },
-	{ 0x504824000, 0x4000 },	/* PMP bandwidth scratch */
-	{ 0x51062c000, 0x20000 },
-};
-
-/*
- * T6040 runs the same coprocessor and firmware interface as T8140, booted
- * as macOS boots it on the J616s (macOS 26.6.2 camera log, kext register
- * map) and as aurora's m1n1 proxy captures with it: no coprocessor reset,
- * four broadcast-clear windows in eight slots, the scaler 1 output path and
- * no capture metadata pool or watchdog.
- *
- * Its firmware starts again from its own memory, as T8140's does, so the
- * ISP is powered only while the camera is in use: the firmware starts at
- * probe to detect the camera and stops again, and each stream starts it.
- * It stays up for 5 s after a stream, as on T8140, and the coprocessor is
- * quiesced before its domains go off.
- */
-static const struct apple_isp_hw apple_isp_hw_t6040 = {
-	.gen = ISP_GEN_T6040,
-	.fw_abi = ISP_FW_ABI_H17,
-	.pmu_base = 0x0,
-
-	.dsid_count = 4,
-	.dsid_slots = 8,
-	.dsid_clr_base0 = 0x2201d4000,
-	.dsid_clr_base1 = 0x2221d4000,
-	.dsid_clr_base2 = 0x2241d4000,
-	.dsid_clr_base3 = 0x2261d4000,
-	.dsid_clr_range0 = 0x2fc,
-
-	/* the PMGR and PMP scratch words of the ISP's DAPF windows */
-	.clock_scratch = 0x5003d0fa8,
-	.clock_base = 0x0,
-	.clock_bit = 0x0,
-	.clock_size = 0x8,
-	.bandwidth_scratch = 0x504824000,
-	.bandwidth_base = 0x0,
-	.bandwidth_bit = 0x0,
-	.bandwidth_size = 0x8,
-	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
-
-	.scl1 = true,
-	.lpdp = false,
-	.meta_size = ISP_META_SIZE_T8140,
-	.fw_mmio = apple_isp_fw_mmio_t6040,
-	.num_fw_mmio = ARRAY_SIZE(apple_isp_fw_mmio_t6040),
-
-	.coproc_control = ISP_COPROC_CONTROL_T8140,
-	.coproc_status = ISP_COPROC_STATUS_T8140,
-	.coproc_quiesce = ISP_COPROC_QUIESCE_T8140,
-	.boot_mode = 1,
-	.shared_size = 0xde600000,
-	.resident_fw = true,
-	.fw_restart = true,
-	.fw_idle_ms = 5000,
-	.meta_exposure = true,
-};
-
 /*
  * T6041: the seven PMGR/PMP/fabric windows of J616c's dart-isp0 filter
  * followed by up to eight AMCC DSID broadcast-clear windows (six on binned
@@ -1546,6 +1543,10 @@ static const struct apple_isp_hw apple_isp_hw_t6041 = {
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* The J616s's macOS camera start; the ANE may write it (t604x.dtsi). */
+	.peer_doorbell = 0x581668000,
+	.peer_doorbell_value = 0x10,
+
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T8140,
@@ -1597,6 +1598,7 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.shared_size = 0xdec00000,
 	.fw_restore = true,
 	.deferred_start = true,
+	.desk_view = true,
 };
 
 /*
@@ -1850,6 +1852,8 @@ static __maybe_unused int apple_isp_freeze(struct device *dev)
 	 * then unavailable until the next system boot.
 	 */
 	apple_isp_stop_resident(isp, false);
+	/* A forced stop schedules a restart: none in the image. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 
 	return 0;
 }
@@ -1865,7 +1869,9 @@ static __maybe_unused int apple_isp_resume(struct device *dev)
 	 * the firmware starts at the next stream.
 	 */
 	if (isp->fw_sleep_stopped) {
-		queue_work(system_freezable_wq, &isp->resume_work);
+		/* With an ANE, after its own resume: apple_isp_pm_post_notify(). */
+		if (!READ_ONCE(isp->ane))
+			queue_work(system_freezable_wq, &isp->resume_work);
 		return 0;
 	}
 	apple_isp_video_resume(isp);
@@ -1899,6 +1905,8 @@ static void apple_isp_shutdown(struct platform_device *pdev)
 	mutex_lock(&isp->video_lock);
 	apple_isp_firmware_halt(isp);
 	mutex_unlock(&isp->video_lock);
+	/* A forced stop schedules a restart: none after the last halt. */
+	cancel_delayed_work_sync(&isp->fw_recover_work);
 }
 
 static ssize_t sensor_show(struct device *dev, struct device_attribute *attr,
