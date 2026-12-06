@@ -1159,7 +1159,8 @@ static int apple_isp_probe(struct platform_device *pdev)
 		goto halt_firmware;
 	}
 
-	if (isp->hw->fw_idle_ms && isp->hw->resident_fw) {
+	if ((isp->hw->fw_idle_ms && isp->hw->resident_fw) ||
+	    isp->hw->peer_doorbell) {
 		isp->pm_nb.notifier_call = apple_isp_pm_notify;
 		isp->pm_nb.priority = 1;
 		register_pm_notifier(&isp->pm_nb);
@@ -1910,6 +1911,13 @@ static __maybe_unused int apple_isp_resume(struct device *dev)
 		queue_work(system_freezable_wq, &isp->resume_work);
 		return 0;
 	}
+	/*
+	 * Starting a stream attaches the ANE endpoint, which waits for the
+	 * ANE to wake at PM_POST_SUSPEND: that comes after this resume, so
+	 * restart from apple_isp_pm_notify() instead.
+	 */
+	if (isp->hw->peer_doorbell && test_bit(ISP_STATE_SLEEPING, &isp->state))
+		return 0;
 	apple_isp_video_resume(isp);
 
 	return 0;
