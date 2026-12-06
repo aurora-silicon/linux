@@ -75,6 +75,16 @@ static inline void put_unaligned_le64(u64 v, void *p)
 #define BIT(n) (1UL << (n))
 #define U32_MAX (~(u32)0)
 #define U64_MAX (~(u64)0)
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
+#define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define DRM_FORMAT_MOD_APPLE_INTERCHANGE ((0x0cULL << 56) | 3)
+
+static inline unsigned long roundup_pow_of_two(unsigned long n)
+{
+	return n <= 1 ? 1 : 1UL << ((int)(sizeof(unsigned long) * 8) - __builtin_clzl(n - 1));
+}
 
 struct dcp_m4_abi {
 	u32 swap_size;
@@ -343,6 +353,7 @@ def strip_kernel_includes(text):
     return '\n'.join(
         line for line in text.splitlines()
         if not line.startswith('#include <linux/')
+        and not line.startswith('#include <drm/')
         and not line.startswith('#include "dcp-peer-v26_6.h"')
         and not line.startswith('#include "dcp-m4-profile.h"')
         and not line.startswith('#include "dcp-m4-protocol.h"')
