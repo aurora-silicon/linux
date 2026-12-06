@@ -1405,6 +1405,7 @@
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 1>;
 			#helper-cells = <0>;
+			apple,rtkit-keep-running;
 
 			status = "disabled";
 		};
