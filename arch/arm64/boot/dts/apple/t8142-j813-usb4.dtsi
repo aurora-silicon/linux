@@ -96,9 +96,44 @@
 };
 
 /*
- * USB3 DART DMA window for dwc3_3_dart, matching t8142-j704-usb.dtsi and
- * dwc3_0_dart/dwc3_1_dart. dwc3_3_dart stays disabled on J813/J815.
+ * SoC-invariant ATC3 USB PMGR chain and DART wiring for dwc3_3_dart,
+ * matching t8142-j704-usb.dtsi and ADT /arm-io/pmgr (ATC3_COMMON 0x2e0,
+ * ATC3_USB_AON 0xf8, ATC3_USB 0x100). All four nodes stay disabled on
+ * J813/J815.
  */
+&pmgr {
+	ps_atc3_common: power-controller@2e0 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x2e0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc3-common";
+		status = "disabled";
+	};
+};
+
+&pmgr_nub {
+	ps_atc3_usb_aon: power-controller@f8 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0xf8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "atc3-usb-aon";
+		status = "disabled";
+	};
+
+	ps_atc3_usb: power-controller@100 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x100 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_atc3_common>, <&ps_atc3_usb_aon>;
+		label = "atc3-usb";
+		status = "disabled";
+	};
+};
+
 &dwc3_3_dart {
+	power-domains = <&ps_atc3_usb>;
 	apple,dma-range = <0x100 0x4000 0 0xffff0000>;
 };

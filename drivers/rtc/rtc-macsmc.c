@@ -258,6 +258,9 @@ static int macsmc_rtc_offset_secs(struct macsmc_rtc *rtc, s64 *secs)
  * Arm the alarm at counter second @secs, or disarm it if @secs is 0. The
  * other bits of the control byte are kept. A latched event is cleared by
  * writing it back, so the event bit is written as 1 only to clear it.
+ * When reprogramming an already-armed alarm, mask and disarm before updating
+ * the 4-byte compare register so intermediate writes cannot trigger a
+ * spurious match or leave the hardware armed at a rejected value on error.
  */
 static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 {
@@ -275,13 +278,14 @@ static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 	}
 	ctrl &= ~RTC_CTRL_ALARM_EVENT;
 
-	if (!secs) {
+	if (!secs || (ctrl & RTC_CTRL_ALARM_EN)) {
 		ret = macsmc_rtc_write_u8(rtc->alarm_mask, 1);
 		if (ret)
 			return ret;
-		return macsmc_rtc_write_u8(rtc->alarm_ctrl,
-					   (ctrl & ~RTC_CTRL_ALARM_EN) |
-					   RTC_CTRL_MONITOR);
+		ctrl = (ctrl & ~RTC_CTRL_ALARM_EN) | RTC_CTRL_MONITOR;
+		ret = macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl);
+		if (ret || !secs)
+			return ret;
 	}
 
 	ret = nvmem_cell_write(rtc->alarm_value, &val, sizeof(val));
@@ -290,8 +294,11 @@ static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 	ret = macsmc_rtc_write_u8(rtc->alarm_mask, 0);
 	if (ret)
 		return ret;
-	return macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl | RTC_CTRL_ALARM_EN |
-				   RTC_CTRL_MONITOR);
+	ret = macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl | RTC_CTRL_ALARM_EN |
+				  RTC_CTRL_MONITOR);
+	if (ret)
+		macsmc_rtc_write_u8(rtc->alarm_mask, 1);
+	return ret;
 }
 
 static int macsmc_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)

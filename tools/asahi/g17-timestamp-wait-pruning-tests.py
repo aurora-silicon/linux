@@ -274,8 +274,8 @@ struct EnqueueOrdering<'a> {{
     predecessors: KVec<&'a Arc<Publication>>,
     reach: [u64; 2],
     host_waits: KVec<Fence>,
-    firmware_waits: KVec<(Fence, Fence)>,
-    firmware_published: KVec<bool>,
+    has_firmware_waits: bool,
+    firmware_sched_wait: Option<&'a Fence>,
     inherited_timestamp_waits: KVec<Fence>,
 }}
 
@@ -430,7 +430,7 @@ fn main() {{
         ).unwrap();
         assert_eq!(plan.host_waits.len(), 1);
         assert_eq!(plan.host_waits[0].raw(), fr1.raw());
-        assert_eq!(plan.firmware_waits.len(), 1);
+        assert!(plan.has_firmware_waits && plan.firmware_sched_wait.is_some());
         // R1 and R2 probed once each (not 2x or 3x!).
         assert_eq!(PENDING_PROBES.load(Ordering::Relaxed), 2, "other_covered query_access must probe each entry at most once");
         assert_eq!(FENCE_STATUS_CALLS.load(Ordering::Relaxed), 0);

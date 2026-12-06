@@ -12,6 +12,20 @@ import sys
 source = pathlib.Path(sys.argv[1]).read_text()
 
 
+header = pathlib.Path(sys.argv[1]).with_name("afk.h").read_text()
+
+
+def header_inline(name):
+    match = re.search(r"^static inline \w+ " + name + r"\([^;]*?\)\n\{", header, re.M)
+    if not match:
+        raise RuntimeError("production " + name + " not found in afk.h")
+    end, depth = match.end(), 1
+    while depth:
+        depth += (header[end] == "{") - (header[end] == "}")
+        end += 1
+    return header[match.start():end] + "\n"
+
+
 def function(pattern, what):
     match = re.search(r"^" + pattern + r"\([^;]*?\)\n\{", source, re.M)
     if not match:
@@ -100,11 +114,7 @@ struct epic_sub_hdr {
 struct epic_sub_hdr_h17p {
  u8 type, category; u16 flags; u32 tag;
 } __attribute__((packed));
-static inline u32 afk_ring_advance(u32 ptr, u32 bytes, u32 bufsz, u32 stride)
-{
- u32 next = roundup(ptr + bytes, stride);
- return next == bufsz ? 0 : next;
-}
+@@RING_HELPERS@@
 #define DECLARE_COMPLETION_ONSTACK(n) int n=0
 #define init_completion(p) (*(p)=0)
 #define msecs_to_jiffies(x) (x)
@@ -633,4 +643,5 @@ bodies = [function(r"static bool afk_send_may_sleep", "sleepability check"),
           function(r"static int afk_send_command_timeout_len", "length-aware sender"),
           function(r"int afk_send_command_with_reply_len", "legacy reply-length sender"),
           function(r"static void afk_recv_handle_reply", "reply completer")]
+prefix = prefix.replace("@@RING_HELPERS@@", header_inline("afk_ring_advance") + header_inline("afk_ring_tx_has_space"))
 pathlib.Path(sys.argv[2]).write_text(prefix + "".join(bodies) + suffix)

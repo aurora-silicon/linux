@@ -471,16 +471,23 @@ impl rtkit::Operations for RoleOps {
     type Buffer = CrashLog;
 
     const COPROC_PLACES_BUFFERS: bool = true;
+    const RECV_MESSAGE_EARLY_RAW: bool = true;
+
+    fn recv_message(
+        data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
+        ep: u8,
+        msg: u64,
+    ) {
+        if ep == EP_FIRMWARE && msg >> MSG_TYPE_SHIFT == MSG_INITDATA_ACK {
+            data.signal(false);
+        }
+    }
 
     fn recv_message_early(
         data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
         ep: u8,
         msg: u64,
     ) -> bool {
-        if ep == EP_FIRMWARE && msg >> MSG_TYPE_SHIFT == MSG_INITDATA_ACK {
-            data.signal(false);
-            return true;
-        }
         if !is_events_message(ep, msg) {
             return false;
         }
@@ -648,11 +655,7 @@ impl Coprocessor {
     ) -> Result<rtkit::RtKit<RoleOps>> {
         for attempt in 0..RECEIVER_ATTEMPTS {
             match rtkit::RtKit::<RoleOps>::new(dev.as_ref().as_ref(), None, index, state.clone()) {
-                Ok(receiver) => {
-                    // Its OSLOG counters stay unanswered until a soak shows echoing them is safe.
-                    receiver.set_oslog_echo(false);
-                    return Ok(receiver);
-                }
+                Ok(receiver) => return Ok(receiver),
                 Err(error) if error == EINVAL || error == ETIMEDOUT => {
                     if attempt + 1 < RECEIVER_ATTEMPTS {
                         fsleep(Delta::from_millis(RECEIVER_RETRY_MS));
@@ -940,7 +943,7 @@ impl Firmware {
         let pair = self.init.m5_work_pair(priority, &records[0], &records[1], cursors)?;
         pair.prepare();
         commit_accounting()?;
-        self.bridge.regs.submit_m5_work(submission)?;
+        self.port.submit_m5_work_held_with_outer(submission)?;
         publish_inner();
         Ok(if deferred { pair.next() } else { pair.publish() })
     }
@@ -966,7 +969,7 @@ impl Firmware {
         let stamp_word = self.init.stamp(records[0].qid)?;
         commit_accounting()?;
         core::sync::atomic::fence(Ordering::SeqCst);
-        self.bridge.regs.submit_m5_work(&submission)?;
+        self.port.submit_m5_work_held_with_outer(&submission)?;
         let powered = self.bridge.regs.m5_host_powered()?;
         core::sync::atomic::fence(Ordering::SeqCst);
         let frag_stamp = stamp_word.load(Ordering::Relaxed);
@@ -1173,6 +1176,7 @@ impl Firmware {
                 }
                 self.primary.state.shared.feed.end_busy_run();
                 self.apply_effort(0)?;
+                self.port.release_m5_gating()?;
                 None
             }
             power::IdleAction::Recheck(delay) => Some(delay),
@@ -1296,7 +1300,6 @@ const M5_FEATURES: u64 = (uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_RESO
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RESOURCES
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2) as u64
-    | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
     | crate::file::DRM_ASAHI_FEATURE_COMPUTE_MATRIX
     | crate::file::DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES
     | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2
@@ -1840,6 +1843,7 @@ impl Shared {
     fn note_changed(&self) {
         self.changed.notify_all();
         self.renders.notify();
+        self.progress.notify();
     }
 
     /// The session's port, valid while `lease` is held: shutdown and device loss join every
@@ -2428,7 +2432,7 @@ impl Gpu {
             },
             GFP_KERNEL,
         )?;
-        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.id, &gpu.shared)?;
+        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared)?;
         gpu.shared
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
@@ -2614,7 +2618,6 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
-        id: &regs::G17Id,
         shared: &Arc<Shared>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile != FirmwareProfile::M5PublishedRoots {
@@ -2764,7 +2767,7 @@ impl Gpu {
             .inspect_err(at("root adoption"))?;
         session
             .init
-            .build_m5(dev, &session.uat, id, board, shared.variant)
+            .build_m5(dev, &session.uat, board, shared.active_cores, shared.variant)
             .inspect_err(at("M5 graph"))?;
         session
             .init
@@ -2840,11 +2843,10 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
-        id: &regs::G17Id,
         shared: &Arc<Shared>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile.is_m5() {
-            return Self::boot_m5(pdev, dev, cfg, regs, geometry, id, shared);
+            return Self::boot_m5(pdev, dev, cfg, regs, geometry, shared);
         }
         let uat = Arc::new(
             mmu::Uat::new(
@@ -3082,6 +3084,7 @@ impl Gpu {
         self.shared.disable_timer(&self.shared.governor);
         if let Some(firmware) = (*self.shared.state.lock()).as_deref_mut() {
             firmware.governor_restore();
+            let _ = firmware.port.release_m5_gating();
         }
         self.shared.actuators.lock().release();
         self.shared.disable_work(&self.shared.grow);
@@ -3101,6 +3104,10 @@ impl gpu::Gpu for Gpu {
 
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_STREAM
+    }
+
+    fn max_syncs(&self) -> usize {
+        crate::file::MAX_SYNCS_PER_SUBMISSION
     }
 
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
@@ -3160,6 +3167,7 @@ impl gpu::Gpu for Gpu {
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
                 | crate::mmu::idle_vm_reclaim_feature()
                 | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
+                | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
         let variant = self.shared.variant;
@@ -3178,6 +3186,9 @@ impl gpu::Gpu for Gpu {
         // The M5 command set reports it with M5_FEATURES.
         if !variant.m5_commands && variant.render_stage_prefixes {
             params.features |= crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+        }
+        if !variant.m5_commands && variant.max_tile_buffer >= command::TILE_BUFFER_48K {
+            params.features |= crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
         }
         if variant.render_ray_query {
             params.features |=

@@ -1687,10 +1687,14 @@
 
 	multi-touch {
 		apple,power-method = <2>;
-		/* Fingers reach a tool area of about 1010 (J616c records). */
-		apple,palm-classes;
-		apple,palm-class-tool-major = <1400>;
-		apple,palm-tool-major = <2200>;
+		/* Touch states and path IDs (1/2/5/6 hover/approach, 3/4 touching). */
+		apple,touch-states;
+		/*
+		 * Fingers reach a tool area of ~1010 (J616c records); hand classes
+		 * (6, 7, 8, 12) past 1100 on two reports, or any surface contact
+		 * past 2200 at once, mark a palm.
+		 */
+		apple,palm-tool-area = <1100 2200>;
 	};
 
 	keyboard: keyboard {
@@ -2739,25 +2743,9 @@
 	apple,cam-connections-scheme = <0x10>;
 	apple,center-stage;
 	status = "okay";
-
-	/* The front camera, an IMX958: firmware configuration 5. */
-	sensor-presets {
-		/* 1920x1080 */
-		preset0 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1920 1080>;
-			apple,crop = <0 0 1920 1080>;
-		};
-		/* 1280x720 */
-		preset1 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1280 720>;
-			apple,crop = <0 0 1920 1080>;
-		};
-	};
 };
+
+#include "isp-imx958.dtsi"
 
 &isp_dart0 {
 	status = "okay";

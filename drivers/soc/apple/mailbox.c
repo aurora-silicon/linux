@@ -658,7 +658,14 @@ int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg)
 	else if (mbox->hw->is_ascwrap_v8)
 		ret = -EOPNOTSUPP;
 	else {
-		if (!apple_mbox_rx_empty(mbox,
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		if (mbox->rx_deferred_valid) {
+			*msg = mbox->rx_deferred;
+			mbox->rx_deferred_valid = false;
+			ret = 1;
+		} else if (!apple_mbox_rx_empty(mbox,
 		    readl_relaxed(mbox->regs + mbox->hw->i2a_control))) {
 			*msg = apple_mbox_read_msg(mbox);
 			ret = 1;
@@ -666,6 +673,7 @@ int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg)
 		if (mbox->hw->has_irq_controls)
 			writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 				       mbox->regs + mbox->hw->irq_ack);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 	}
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 	return ret;
@@ -837,14 +845,28 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 			return ret;
 		}
 	}
-	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	while (budget--) {
+		unsigned long hw_flags;
+		bool got = false;
 
-	while (!apple_mbox_rx_empty(mbox, mbox_ctrl) && budget--) {
-		msg = apple_mbox_read_msg(mbox);
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		if (mbox->rx_deferred_valid) {
+			msg = mbox->rx_deferred;
+			mbox->rx_deferred_valid = false;
+			got = true;
+		} else {
+			mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+			if (!apple_mbox_rx_empty(mbox, mbox_ctrl)) {
+				msg = apple_mbox_read_msg(mbox);
+				got = true;
+			}
+		}
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
+		if (!got)
+			break;
 
 		mbox->rx(mbox, msg, mbox->cookie);
 		ret++;
-		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
 	}
 
 	/*
@@ -856,8 +878,12 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 	 * ack since it's level triggered.
 	 */
 	if (mbox->hw->has_irq_controls) {
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
 		writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 			       mbox->regs + mbox->hw->irq_ack);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 	}
 
 	return ret;
@@ -896,15 +922,92 @@ int apple_mbox_set_rx_util_min(struct apple_mbox *mbox, int util_min)
 }
 EXPORT_SYMBOL_GPL(apple_mbox_set_rx_util_min);
 
+static irqreturn_t apple_mbox_recv_hardirq(int irq, void *data)
+{
+	struct apple_mbox *mbox = data;
+	struct apple_mbox_msg msg;
+	unsigned long flags;
+	u32 mbox_ctrl;
+	u32 budget = APPLE_G17_MBOX_RX_BUDGET;
+	int consumed = 0;
+	bool need_thread = false;
+
+	if (READ_ONCE(mbox->rx_util_min) != mbox->rx_util_min_applied)
+		return IRQ_WAKE_THREAD;
+
+	raw_spin_lock_irqsave(&mbox->rx_hw_lock, flags);
+	if (unlikely(READ_ONCE(mbox->removing)) || !mbox->rx_fast ||
+	    mbox->rx_deferred_valid || mbox->rx_flooded) {
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+		return IRQ_WAKE_THREAD;
+	}
+
+	mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	while (!apple_mbox_rx_empty(mbox, mbox_ctrl) && budget--) {
+		msg = apple_mbox_read_msg(mbox);
+		if (!mbox->rx_fast(mbox, msg, mbox->cookie)) {
+			mbox->rx_deferred = msg;
+			mbox->rx_deferred_valid = true;
+			need_thread = true;
+			break;
+		}
+		consumed++;
+		mbox_ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	}
+
+	if (need_thread) {
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+		return IRQ_WAKE_THREAD;
+	}
+
+	if (consumed == APPLE_G17_MBOX_RX_BUDGET) {
+		mbox->rx_flooded = true;
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+		return IRQ_WAKE_THREAD;
+	}
+
+	if (mbox->hw->has_irq_controls)
+		writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
+			       mbox->regs + mbox->hw->irq_ack);
+	raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+
+	if ((mbox->hw->is_ascwrap_v8 || mbox->hw->is_ascwrap_v6) &&
+	    !mbox->hw->has_irq_controls && consumed <= 0)
+		return IRQ_NONE;
+
+	return IRQ_HANDLED;
+}
+
 static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 {
 	struct apple_mbox *mbox = data;
 	unsigned long flags;
 	int consumed = 0;
+	bool flooded = false;
+	bool applied = false;
 
 	/* Only the G17 receive handler is threaded (see apple_mbox_probe()). */
-	if (mbox->rx_threaded)
-		apple_mbox_apply_rx_util_min(mbox);
+	if (mbox->rx_threaded) {
+		if (READ_ONCE(mbox->rx_util_min) != mbox->rx_util_min_applied) {
+			apple_mbox_apply_rx_util_min(mbox);
+			applied = true;
+		}
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, flags);
+		if (mbox->rx_flooded && !mbox->rx_deferred_valid) {
+			mbox->rx_flooded = false;
+			flooded = true;
+		}
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, flags);
+		if (flooded) {
+			/*
+			 * The primary handler already drained a full budget:
+			 * back off immediately so the per-cycle flood bound is
+			 * not doubled. The level IRQ stays masked during sleep.
+			 */
+			usleep_range(1000, 2000);
+			return IRQ_HANDLED;
+		}
+	}
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
 	if (likely(!READ_ONCE(mbox->removing)))
@@ -926,7 +1029,7 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 	 * keeps doing that.
 	 */
 	if ((mbox->hw->is_ascwrap_v8 || mbox->hw->is_ascwrap_v6) &&
-	    !mbox->hw->has_irq_controls && consumed <= 0)
+	    !mbox->hw->has_irq_controls && consumed <= 0 && !applied)
 		return IRQ_NONE;
 
 	return IRQ_HANDLED;
@@ -985,11 +1088,27 @@ int apple_mbox_poll_one(struct apple_mbox *mbox)
 	}
 	if (!mbox->rx)
 		goto out;
-	control = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
-	if (!apple_mbox_rx_empty(mbox, control)) {
-		msg = apple_mbox_read_msg(mbox);
-		mbox->rx(mbox, msg, mbox->cookie);
-		ret = 1;
+	{
+		unsigned long hw_flags;
+		bool got = false;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		if (mbox->rx_deferred_valid) {
+			msg = mbox->rx_deferred;
+			mbox->rx_deferred_valid = false;
+			got = true;
+		} else {
+			control = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+			if (!apple_mbox_rx_empty(mbox, control)) {
+				msg = apple_mbox_read_msg(mbox);
+				got = true;
+			}
+		}
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
+		if (got) {
+			mbox->rx(mbox, msg, mbox->cookie);
+			ret = 1;
+		}
 	}
 out:
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
@@ -1206,9 +1325,18 @@ static void apple_mbox_quiesce(void *data)
 		synchronize_irq(mbox->irq_recv_not_empty);
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
-	had_rx = mbox->rx;
-	mbox->rx = NULL;
-	mbox->cookie = NULL;
+	{
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		had_rx = mbox->rx;
+		mbox->rx = NULL;
+		mbox->rx_fast = NULL;
+		mbox->rx_deferred_valid = false;
+		mbox->rx_flooded = false;
+		mbox->cookie = NULL;
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
+	}
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 
 	if (WARN_ON_ONCE(had_rx))
@@ -1502,6 +1630,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	mbox->rx_util_min = -1;
 	mbox->rx_util_min_applied = -1;
 	spin_lock_init(&mbox->rx_lock);
+	raw_spin_lock_init(&mbox->rx_hw_lock);
 	spin_lock_init(&mbox->tx_lock);
 	mutex_init(&mbox->lifecycle_lock);
 	init_completion(&mbox->tx_empty);
@@ -1518,16 +1647,26 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		 * clamp applies to.
 		 */
 		mbox->rx_threaded = apple_mbox_is_g17(mbox);
-		if (mbox->rx_threaded)
-			ret = devm_request_threaded_irq(dev, mbox->irq_recv_not_empty, NULL,
+		if (mbox->rx_threaded) {
+			ret = devm_request_threaded_irq(dev, mbox->irq_recv_not_empty,
+							apple_mbox_recv_hardirq,
 							apple_mbox_recv_irq,
 							IRQF_ONESHOT | IRQF_NO_AUTOEN |
 							IRQF_NO_SUSPEND,
 							irqname, mbox);
-		else
+		} else {
+			/*
+			 * T8152 GPU ASCWrap v8 mailboxes are not wake sources
+			 * and must be masked across s2idle so idle firmware
+			 * telemetry does not wake the CPUs.
+			 */
+			unsigned long irqflags = IRQF_NO_AUTOEN |
+				(mbox->hw->is_ascwrap_v8 ? 0 : IRQF_NO_SUSPEND);
+
 			ret = devm_request_irq(dev, mbox->irq_recv_not_empty,
 					       apple_mbox_recv_irq,
-					       IRQF_NO_AUTOEN | IRQF_NO_SUSPEND, irqname, mbox);
+					       irqflags, irqname, mbox);
+		}
 		if (ret)
 			return ret;
 	}

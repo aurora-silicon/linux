@@ -2251,3 +2251,15 @@
 &ane_dart2 {
 	status = "okay";
 };
+
+/*
+ * The low-power profile reads PPSM (SoC power, live under Linux; PHPC is
+ * absent and PZC0/PZC1 read 0 on J700) when the boot loader supplies
+ * apple,low-power-mw from the ADT.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PPSM";
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
+};

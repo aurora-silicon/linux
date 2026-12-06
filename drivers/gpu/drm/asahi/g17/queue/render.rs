@@ -37,6 +37,10 @@ pub(crate) use dependencies::Dependencies;
 use kernel::{prelude::*, sync::Arc};
 use retirement::{Ticket, Tracker};
 
+/// Leave room for both stage prefixes, compute waits, attachment hazards and CrossPairOrder.
+pub(crate) const RENDER_INPUT_SOURCES_MAX: usize = crate::g17::fw::kick::KICK_BARRIERS_MAX
+    - (7 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS);
+
 /// Firmware dependencies of one render, kept by origin until the kick entries
 /// are built: the covered earlier renders (their fragment completions) and the
 /// covered compute completion. Which kick waits for the render prefix is the
@@ -64,6 +68,11 @@ pub(crate) struct RenderDependencies {
     /// or an attachment overlap can stand for (`render_barriers`). Publication clears it when
     /// the owner's other pairs are idle.
     pub(crate) sibling_in_flight: bool,
+    /// Cross-queue same-execution firmware input sources resolved onto the tiling kick (M5 Hop B).
+    pub(crate) input_sources: [KickDependency; RENDER_INPUT_SOURCES_MAX],
+    /// Whether each entry in `input_sources` is a render fragment kick (`true`) or compute kick.
+    pub(crate) input_source_render: [bool; RENDER_INPUT_SOURCES_MAX],
+    pub(crate) input_source_count: usize,
 }
 
 impl RenderDependencies {
@@ -81,9 +90,32 @@ impl RenderDependencies {
         hazards: [KickDependency::ZERO; crate::g17::hazard::PUBLICATION_BARRIERS],
         hazard_count: 0,
         sibling_in_flight: true,
+        input_sources: [KickDependency::ZERO; RENDER_INPUT_SOURCES_MAX],
+        input_source_render: [false; RENDER_INPUT_SOURCES_MAX],
+        input_source_count: 0,
     };
     pub(crate) fn render(&self) -> &[KickDependency] {
         &self.render[..self.render_count]
+    }
+    /// Inserts one cross-queue input source dependency, coalescing same-QID waits to the later
+    /// kick timestamp in modular 40-bit kick order.
+    pub(crate) fn push_input_source(&mut self, dep: KickDependency, is_render: bool) -> Result {
+        if let Some(slot) = (0..self.input_source_count)
+            .find(|&i| self.input_sources[i].qid() == dep.qid())
+        {
+            if dep.timestamp().is_later_than(self.input_sources[slot].timestamp()) {
+                self.input_sources[slot] = dep;
+                self.input_source_render[slot] = is_render;
+            }
+            return Ok(());
+        }
+        if self.input_source_count >= RENDER_INPUT_SOURCES_MAX {
+            return Err(ENOSPC);
+        }
+        self.input_sources[self.input_source_count] = dep;
+        self.input_source_render[self.input_source_count] = is_render;
+        self.input_source_count += 1;
+        Ok(())
     }
 }
 
@@ -196,6 +228,9 @@ struct Prepared {
 struct Active {
     /// Publication number, shared with compute (crate::g17::timeout).
     published: u64,
+    /// Recovery epoch the group was published in ([`Host::epoch`]): a source lookup names its
+    /// fragment kick only in that epoch.
+    epoch: u64,
     qos_completed: bool,
     flist_completed: bool,
     outer_published: bool,
@@ -215,6 +250,40 @@ struct Active {
     /// descriptor slot stays held until stamps cover the group. Also set for a group that
     /// retired behind such groups: it leaves the pair after them.
     stamps_owed: bool,
+}
+
+/// A kick's dependency list as its ring entry now holds it, for a timeout report: each valid
+/// word as `class:qid:timestamp`, with the named queue's completion stamp as it now reads.
+impl kernel::fmt::Display for DependencyList<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        const TIMESTAMP_MASK: u64 = (1 << 40) - 1;
+        let Some((control, words, types)) = self.entry else {
+            return write!(f, "?");
+        };
+        write!(f, "control {:#x} [", control)?;
+        let mut first = true;
+        for (index, word) in words.iter().enumerate() {
+            if control & (1 << index) == 0 {
+                continue;
+            }
+            let qid = ((word >> 40) & 0x7f) as u8;
+            if !first {
+                write!(f, ", ")?;
+            }
+            first = false;
+            write!(f, "{}:{}:{:#x}", (types >> (2 * index)) & 3, qid, word & TIMESTAMP_MASK)?;
+            match (self.stamp_of)(qid) {
+                Some(stamp) => write!(f, " stamp {:#x} (seq {:#x})", stamp, stamp >> 8)?,
+                None => write!(f, " stamp ?")?,
+            }
+        }
+        write!(f, "]")
+    }
+}
+
+struct DependencyList<'a> {
+    entry: Option<(u64, [u64; crate::g17::fw::kick::KICK_DEPENDENCIES], u64)>,
+    stamp_of: &'a dyn Fn(u8) -> Option<u32>,
 }
 
 impl Drop for Active {
@@ -354,6 +423,11 @@ pub(crate) struct Pair {
     /// attempt is due (host ns); see [`Pair::note_drain_failure`].
     drain_failures: u32,
     drain_retry_at: u64,
+    /// Consumer kicks of other queues that name a fragment kick of this pair
+    /// ([`crate::g17::sync_input::Hold`]). While any may still be unretired, the pair is neither
+    /// detached, rebound to another owner nor parked: its queues keep their kick timestamps.
+    source_readers: Arc<core::sync::atomic::AtomicU32>,
+    source_hint: crate::g17::sync_input::ReaderHint,
 }
 
 /// First delay after a failed settlement of a drained pair; each further failure doubles it up
@@ -450,6 +524,7 @@ impl Pair {
             board,
             depth,
         )?;
+        let source_readers = Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?;
         storage.write_init(kernel::try_init!(Self {
             pool_pin,
             kick_aliases: Some([ta_alias, fragment_alias]),
@@ -497,6 +572,8 @@ impl Pair {
             drain_failures: 0,
             drain_retry_at: 0,
             channel_error: false,
+            source_readers,
+            source_hint: crate::g17::sync_input::ReaderHint::new(),
         }))
     }
     pub(crate) fn qids(&self) -> [u8; 2] {
@@ -766,14 +843,12 @@ impl Pair {
 /// 1 the tiling encoder, 2 a full channel or compute completion, 3 the
 /// fragment encoder; the last class is the implicit parent's.
 struct RenderBarriers {
-    tiling: [KickDependency;
-        7 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
+    tiling: [KickDependency; crate::g17::fw::kick::KICK_BARRIERS_MAX],
     tiling_count: usize,
     fragment: [KickDependency;
         3 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
     fragment_count: usize,
-    tiling_types: [u8;
-        8 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
+    tiling_types: [u8; crate::g17::fw::kick::KICK_DEPENDENCIES],
     fragment_types: [u8;
         4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS],
 }
@@ -840,9 +915,11 @@ fn render_barriers(
     fragment_stage: bool,
     stage_prefixes: bool,
     ordered_partial: bool,
+    typed_kicks: bool,
     render_pairs: u8,
     dependencies: &RenderDependencies,
     own_tiling: KickDependency,
+    own_fragment_qid: u8,
     compute_class: u8,
 ) -> RenderBarriers {
     let fragment_stage = fragment_stage || stage_prefixes;
@@ -852,14 +929,12 @@ fn render_barriers(
     // not retired; with one pair per queue, or with the other pairs idle, the tiling kick keeps
     // overlapping compute waits and other queues' attachments.
     let ordered_indirect = ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;
-    let mut tiling_barriers = [KickDependency::ZERO;
-        7 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
+    let mut tiling_barriers = [KickDependency::ZERO; crate::g17::fw::kick::KICK_BARRIERS_MAX];
     let mut tiling_count = 0;
     let mut fragment_barriers = [own_tiling;
         3 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     let mut fragment_count = 1;
-    let mut tiling_types =
-        [1; 8 + 2 * crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
+    let mut tiling_types = [1; crate::g17::fw::kick::KICK_DEPENDENCIES];
     let mut fragment_types =
         [3; 4 + crate::g17::pairs::COMPUTE_CHANNELS_MAX + crate::g17::hazard::PUBLICATION_BARRIERS];
     fragment_types[0] = 1;
@@ -871,15 +946,15 @@ fn render_barriers(
     for dependency in dependencies.render() {
         if fragment_stage {
             fragment_barriers[fragment_count] = *dependency;
+            // An explicit completion wait on this fragment ring replaces its implicit parent
+            // when the timestamps match. Class 1 on that same-DM wait stalls the ring.
+            fragment_types[fragment_count] = if dependency.qid() == own_fragment_qid { 2 } else { 1 };
             fragment_count += 1;
-            // The fragment kick's own wait does not keep this render's fragment work behind
-            // the dependency's. On another physical pair `fragment_busy` does not drain the
-            // dependency before a tiler-heap overflow partial render. On this pair the fragment
-            // ring is pipelined: a fragment kick starts while its ring predecessor's last tiles
-            // still run (up to 96 us before the predecessor's end stamp on the J716c), so a
-            // render that loads the tiles its predecessor stores read some of them too early.
-            // Order the tiling kick behind the dependency's fragment completion wherever it runs.
-            if ordered_partial {
+            // `fragment_busy` drains this physical pair's fragment ring before a partial render.
+            // With typed kicks, same-pair fragment dependencies use class 2 on the fragment kick
+            // so TA keeps overlapping 3D, while cross-pair dependencies still need a tiling wait.
+            // Untyped kicks encode no class bits, so preserve the tiling wait for both.
+            if ordered_partial && (!typed_kicks || dependency.qid() != own_fragment_qid) {
                 tiling_barriers[tiling_count] = *dependency;
                 tiling_types[tiling_count] = 2;
                 tiling_count += 1;
@@ -908,6 +983,30 @@ fn render_barriers(
         tiling_types[tiling_count] = compute_class;
         tiling_count += 1;
     }
+    // Cross-queue same-execution firmware input sources (M5 Hop B) gate the tiling kick so both
+    // vertex/tiling and fragment stages wait for every converted producer. Compute sources take
+    // `compute_class` (completion class 1 on J714/J813); render fragment sources take class 2
+    // (full channel barrier on J714, overridden to class 1 on J813).
+    for idx in 0..dependencies.input_source_count {
+        let dep = dependencies.input_sources[idx];
+        let kind = if dependencies.input_source_render[idx] {
+            2
+        } else {
+            compute_class
+        };
+        if let Some(slot) = (0..tiling_count).find(|&i| {
+            tiling_barriers[i].qid() == dep.qid() && tiling_types[i] == kind
+        }) {
+            if dep.timestamp().is_later_than(tiling_barriers[slot].timestamp()) {
+                tiling_barriers[slot] = dep;
+                tiling_types[slot] = kind;
+            }
+            continue;
+        }
+        tiling_barriers[tiling_count] = dep;
+        tiling_types[tiling_count] = kind;
+        tiling_count += 1;
+    }
     for compute in &dependencies.fragment_compute[..dependencies.fragment_compute_count] {
         fragment_barriers[fragment_count] = *compute;
         fragment_types[fragment_count] = compute_class;
@@ -924,11 +1023,13 @@ fn render_barriers(
     // Only tile stores overlap: the tiling kick stays concurrent unless ordered partial
     // rendering is advertised and another pair of the queue is busy, where a tiler-heap overflow
     // partial render can touch the overlapping attachment before that pair's fragment pass
-    // completes.
+    // completes. With typed kicks, a same-pair hazard uses class 2 on the fragment kick and
+    // `fragment_busy` drains this pair's fragment ring before a partial render.
     for hazard in &dependencies.hazards[..dependencies.hazard_count] {
         fragment_barriers[fragment_count] = *hazard;
+        fragment_types[fragment_count] = if hazard.qid() == own_fragment_qid { 2 } else { 1 };
         fragment_count += 1;
-        if ordered_indirect {
+        if ordered_indirect && (!typed_kicks || hazard.qid() != own_fragment_qid) {
             tiling_barriers[tiling_count] = *hazard;
             tiling_types[tiling_count] = 2;
             tiling_count += 1;
@@ -1226,9 +1327,11 @@ impl Pair {
             pass.fragment_barriers,
             pass.stage_prefixes,
             self.variant.fragment_busy,
+            m5,
             crate::g17::pairs::per_owner(),
             dependencies,
             own_tiling,
+            qids[1],
             self.board.map_or(2, crate::g17::fw::m5::compute::explicit_dependency),
         );
         // On the J813 a tiling kick also waits for the last fragment kick published, on any
@@ -1244,7 +1347,14 @@ impl Pair {
         if let Some(source) = order.source(task) {
             let last = order.dependency(source.load(core::sync::atomic::Ordering::Acquire), qids);
             if let Some(last) = last {
-                if barriers.tiling_count < barriers.tiling.len() {
+                if let Some(slot) =
+                    (0..barriers.tiling_count).find(|&i| barriers.tiling[i].qid() == last.qid())
+                {
+                    if last.timestamp().is_later_than(barriers.tiling[slot].timestamp()) {
+                        barriers.tiling[slot] = last;
+                    }
+                    cross_pair_slot = Some(slot);
+                } else if barriers.tiling_count < barriers.tiling.len() {
                     cross_pair_slot = Some(barriers.tiling_count);
                     barriers.tiling[barriers.tiling_count] = last;
                     barriers.tiling_types[barriers.tiling_count] = 2;
@@ -1278,6 +1388,14 @@ impl Pair {
                 barriers.tiling_types[slot] = 2;
             }
             fragment_types[..fragment_typed].fill(1);
+            for (dep, kind) in barriers.fragment[..barriers.fragment_count]
+                .iter()
+                .zip(&mut fragment_types)
+            {
+                if dep.qid() == qids[1] {
+                    *kind = 2;
+                }
+            }
         }
         let barrier_types = [
             &barriers.tiling_types[..barriers.tiling_count + 1],
@@ -1467,6 +1585,7 @@ impl Pair {
         self.active
             .push(Active {
                 published,
+                epoch,
                 qos_completed: false,
                 flist_completed: false,
                 outer_published: false,
@@ -1602,7 +1721,8 @@ impl Pair {
             }
         };
         self.ordinal = next_ordinal;
-        if let Some(fragment) = KickDependency::new(qids[1], kicks[1]) {
+        let fragment = KickDependency::new(qids[1], kicks[1]);
+        if let Some(fragment) = fragment {
             packet.completion.note_render_publication(fragment);
             LAST_FRAGMENT.store(fragment.word(), core::sync::atomic::Ordering::Release);
             if task {
@@ -1643,7 +1763,27 @@ impl Pair {
             policy.priority(),
             &packet,
             defer,
-        )
+        )?;
+        // Publish a single-render firmware-source snapshot only after `announce_publication`
+        // has exposed the retained pair and rung the doorbell (matching compute publication),
+        // so a direct consumer never observes a kick before outer exposure or after an error.
+        if m5 && !packet.cancel_requested() {
+            if let Some(fragment) = fragment {
+                packet.completion.note_source_published(crate::g17::fence::PublishedSource {
+                    epoch,
+                    published,
+                    dependency: fragment,
+                    stamp_va: 0,
+                    execution_share: packet.context.execution_share_id(),
+                    readers: self.source_readers.clone(),
+                    render: true,
+                });
+                if packet.cancel_requested() {
+                    packet.completion.clear_source_published();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// M5 cold install: the queues consume their initial configuration
@@ -2007,20 +2147,21 @@ impl Pair {
     /// firmware never picked up, work held behind another kick on the same work-state node,
     /// and work it started or finished without stamping, which the error alone does not say.
     /// The first few groups of a boot report; the rest would repeat them.
-    pub(crate) fn report_timeout(&self, stamps: [u32; 2], state: u32) {
+    pub(crate) fn report_timeout(
+        &self,
+        stamps: [u32; 2],
+        state: u32,
+        stamp_of: &dyn Fn(u8) -> Option<u32>,
+    ) -> Option<u32> {
         /// Timeouts reported per boot: enough for every client of a parallel batch; the rest repeat them.
         const REPORTS: u32 = 8;
         static REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        if REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= REPORTS {
-            return;
+        let index = REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if index >= REPORTS {
+            return None;
         }
-        let Some(front) = self
-            .active
-            .iter()
-            .find(|active| !active.stamps_owed)
-            .or_else(|| self.active.front())
-        else {
-            return;
+        let Some(front) = self.timeout_front() else {
+            return None;
         };
         let ordinal = front.ticket.ordinal;
         // M5: tiling start and end, fragment start and end; which of them were written says
@@ -2032,7 +2173,7 @@ impl Pair {
                 self.slot,
                 ordinal
             );
-            return;
+            return None;
         };
         let work_state = match front
             .packet
@@ -2065,6 +2206,102 @@ impl Pair {
             if front.outer_published { "published" } else { "unpublished" },
             if front.flist_completed { "done" } else { "pending" }
         );
+        self.report_timeout_publication(front, stamp_of);
+        Some(index)
+    }
+
+    /// The second line of a timeout report, and what a later sample repeats: what each kick
+    /// was published to wait for, each named queue's completion stamp now, the completion
+    /// links and configuration the pair published, and the ioctl's work-state node.
+    fn report_timeout_publication(&self, front: &Active, stamp_of: &dyn Fn(u8) -> Option<u32>) {
+        let ordinal = front.ticket.ordinal;
+        let deps = |stage: usize| DependencyList {
+            entry: self.kicks[stage].report_dependencies(front.kicks[stage]).ok(),
+            stamp_of,
+        };
+        let links = self.memory.m5_link_words(ordinal).ok();
+        let node = front
+            .packet
+            .completion
+            .work_state()
+            .ok()
+            .map(|work| (work.progress().ok(), work.older_node()));
+        // One line per kick and one for the rest: a long dependency list must not push the
+        // links and the node past the printk record limit.
+        for (stage, name) in [(0, "tiling"), (1, "fragment")] {
+            pr_warn!(
+                "G17: render timeout slot {} ordinal {} {} kick {:#x} waits {}\n",
+                self.slot,
+                ordinal,
+                name,
+                front.kicks[stage].get(),
+                deps(stage)
+            );
+        }
+        pr_warn!(
+            "G17: render timeout slot {} ordinal {}: pair now: context update {}, identity update {}; links (hex) {:x?}; node {:?}\n",
+            self.slot,
+            ordinal,
+            self.context_update,
+            self.identity_update,
+            links,
+            node
+        );
+    }
+
+    /// A later sample of a group a timeout report described: whether anything moved since.
+    pub(crate) fn report_timeout_resample(
+        &self,
+        ordinal: u64,
+        after_ms: u32,
+        stamps: [u32; 2],
+        stamp_of: &dyn Fn(u8) -> Option<u32>,
+    ) {
+        let Some(front) = self.timeout_front().filter(|front| front.ticket.ordinal == ordinal) else {
+            pr_warn!(
+                "G17: render timeout slot {} ordinal {} {} ms later: no longer the front\n",
+                self.slot,
+                ordinal,
+                after_ms
+            );
+            return;
+        };
+        let stages = self.memory.stage_timestamps(ordinal).unwrap_or_default();
+        let cursors = self.memory.graph.cursors().ok();
+        pr_warn!(
+            "G17: render timeout slot {} ordinal {} {} ms later: stamps [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], cursors {:?}\n",
+            self.slot,
+            ordinal,
+            after_ms,
+            stamps[0],
+            stamps[1],
+            stages[0],
+            stages[1],
+            stages[2],
+            stages[3],
+            cursors
+        );
+        self.report_timeout_publication(front, stamp_of);
+    }
+
+    /// The group a timeout report describes: the oldest one not just owed its stamps (that one
+    /// already finished on the GPU), else the front.
+    fn timeout_front(&self) -> Option<&Active> {
+        self.active
+            .iter()
+            .find(|active| !active.stamps_owed)
+            .or_else(|| self.active.front())
+    }
+
+    /// Whether `packet`'s group is the one a timeout report describes ([`Self::timeout_front`]).
+    pub(crate) fn front_is(&self, packet: &Arc<Packet>) -> bool {
+        self.timeout_front()
+            .is_some_and(|front| Arc::ptr_eq(&front.packet, packet))
+    }
+
+    /// The ordinal of that group, for a timeout report's later sample.
+    pub(crate) fn front_ordinal(&self) -> Option<u64> {
+        self.timeout_front().map(|front| front.ticket.ordinal)
     }
 
     fn selected(&self, masks: Option<[u64; 2]>) -> bool {
@@ -3758,7 +3995,94 @@ impl Pair {
         Ok(!self.channel_error
             && self.displaced.is_none()
             && previous_ready
+            && self.no_source_readers()
             && self.idle_for_context(self.context())?)
+    }
+    /// No consumer kick of another queue may still name a fragment kick of this pair.
+    pub(crate) fn no_source_readers(&self) -> bool {
+        !self.source_hint.has_readers(&self.source_readers)
+    }
+    /// Number of active renders of `source` (in `status`'s VM) whose fragment kicks this pair
+    /// published in `epoch` and still holds.
+    pub(crate) fn count_input_sources(
+        &self,
+        source: &Arc<crate::g17::fence::Submission>,
+        status: &Arc<VmStatus>,
+        epoch: u64,
+    ) -> usize {
+        if self.quarantined || self.replay.len() != 0 {
+            return 0;
+        }
+        self.active
+            .iter()
+            .filter(|active| {
+                !active.stamps_owed
+                    && active.epoch == epoch
+                    && !active.failed
+                    && Arc::ptr_eq(active.packet.completion.status(), status)
+                    && active.packet.completion.is_input_source(source)
+            })
+            .count()
+    }
+    /// The newest fragment kick of all active renders of `source` on this pair, along with how
+    /// many active members matched, for a compute consumer of the same VM. Takes one reader hold
+    /// that keeps the pair's queues and their kick timestamps until the consumer retires. `None`
+    /// if no member of `source` is on this pair. Errors across any matching member are observed
+    /// before any hold is taken: another VM's render is refused, and a quarantined, replaying or
+    /// failed pair, or a group of an earlier epoch, waits for the host (`EAGAIN`).
+    pub(crate) fn source_dependency_counted(
+        &mut self,
+        source: &crate::g17::sync_input::Source,
+        status: &Arc<VmStatus>,
+        epoch: u64,
+        consumer: &Context,
+    ) -> Result<Option<(usize, crate::g17::queue::compute::SourceDependency)>> {
+        let qid = self.qids()[1];
+        let m5 = self.memory.graph.is_m5();
+        let mut matched: usize = 0;
+        let mut newest: Option<(u64, KickTimestamp, bool)> = None;
+        for active in self.active.iter() {
+            if active.stamps_owed || !active.packet.completion.is_input_source(&source.submission) {
+                continue;
+            }
+            if !Arc::ptr_eq(active.packet.completion.status(), status)
+                || !m5
+                || !active.packet.context.shares_execution(consumer)
+            {
+                return Err(EINVAL);
+            }
+            if self.quarantined || self.replay.len() != 0 || active.failed || active.epoch != epoch {
+                return Err(EAGAIN);
+            }
+            if active.packet.cancel_requested() {
+                return Err(ECANCELED);
+            }
+            source.submission.source_status()?;
+            matched += 1;
+            if newest.is_none_or(|(published, _, _)| active.published > published) {
+                newest = Some((
+                    active.published,
+                    active.kicks[1],
+                    active.packet.context.shares_execution(consumer),
+                ));
+            }
+        }
+        let Some((published, kick, same_execution)) = newest else {
+            return Ok(None);
+        };
+        let dependency = KickDependency::new(qid, kick).ok_or(EIO)?;
+        let hold = self.source_hint.hold(&self.source_readers)?;
+        Ok(Some((
+            matched,
+            (
+                published,
+                dependency,
+                0,
+                u32::from(qid),
+                hold,
+                same_execution,
+            ),
+        )))
     }
     pub(crate) fn reusable(&self) -> Result<bool> {
         Ok(self.owner.is_none() && self.detachable()?)
@@ -4117,129 +4441,52 @@ mod ordered_partial_tests {
     }
 
     #[test]
-    fn tiling_waits_for_fragment_deps_on_either_pair() {
+    fn typed_kicks_overlap_same_pair_tiling_while_untyped_promote_both() {
         let own_tiling = dep(4);
-        let same_pair_frag = dep(5);
-        let other_pair_frag = dep(7);
-
+        let own_fragment = dep(5);
+        let other_fragment = dep(7);
+        let hazard = dep(9);
+        let compute = dep(12);
         let mut deps = RenderDependencies::EMPTY;
-        deps.render[0] = same_pair_frag;
-        deps.render_count = 1;
-        // The pair's own fragment ring is pipelined: the tiling kick waits for a dependency
-        // on it too, on a queue of one pair as of two.
-        for pairs in [1, 2] {
-            let b = render_barriers(false, true, true, pairs, &deps, own_tiling, 2);
-            assert_eq!(b.tiling_count, 1);
-            assert_eq!(b.tiling[0].word(), same_pair_frag.word());
-            assert_eq!(b.tiling_types[0], 2);
-            assert_eq!(b.tiling_types[1], 1);
-            assert_eq!(b.fragment_count, 2);
-            assert_eq!(b.fragment[1].word(), same_pair_frag.word());
-        }
-
-        deps.render[1] = other_pair_frag;
+        deps.render[..2].copy_from_slice(&[own_fragment, other_fragment]);
         deps.render_count = 2;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 2);
-        assert_eq!(b.tiling_count, 2);
-        assert_eq!(b.tiling[0].word(), same_pair_frag.word());
-        assert_eq!(b.tiling[1].word(), other_pair_frag.word());
-        assert_eq!(b.tiling_types[..3], [2, 2, 1]);
-        assert_eq!(b.fragment_count, 3);
+        deps.fragment_compute[0] = compute;
+        deps.fragment_compute_count = 1;
+        deps.hazards[0] = own_fragment;
+        deps.hazards[1] = hazard;
+        deps.hazard_count = 2;
 
-        // When render_tiling already carries the cross-pair fragment dependency, dedup keeps one.
-        deps.render_tiling[0] = other_pair_frag;
-        deps.render_tiling_count = 1;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 2);
-        assert_eq!(b.tiling_count, 2);
-        assert_eq!(b.tiling[0].word(), other_pair_frag.word());
-        assert_eq!(b.tiling[1].word(), same_pair_frag.word());
-        assert_eq!(b.tiling_types[..3], [2, 2, 1]);
+        // Typed kicks (M5): same-pair fragment dep and hazard stay on fragment kick (class 2)
+        // while TA overlaps prior 3D; cross-pair deps still hold TA.
+        let busy = render_barriers(false, true, true, true, 2, &deps, own_tiling, 5, 1);
+        assert_eq!(&busy.tiling[..busy.tiling_count], &[other_fragment, compute, hazard]);
+        assert_eq!(busy.fragment_types[1], 2);
+        assert_eq!(busy.fragment_types[2], 1);
+        assert_eq!(busy.fragment_types[4], 2);
+        assert_eq!(busy.fragment_types[5], 1);
+        let single = render_barriers(false, true, true, true, 1, &deps, own_tiling, 5, 1);
+        assert_eq!(&single.tiling[..single.tiling_count], &[other_fragment]);
+
+        deps.sibling_in_flight = false;
+        let idle = render_barriers(false, true, true, true, 2, &deps, own_tiling, 5, 1);
+        assert_eq!(&idle.tiling[..idle.tiling_count], &[other_fragment]);
+        assert_eq!(idle.tiling_types[..2], [2, 1]);
+        assert_eq!(
+            &idle.fragment[..idle.fragment_count],
+            &[own_tiling, own_fragment, other_fragment, compute, own_fragment, hazard]
+        );
+
+        // Untyped kicks (G17P): no class bits, so same-pair fragment deps promote to TA too.
+        deps.sibling_in_flight = true;
+        let untyped = render_barriers(false, true, true, false, 2, &deps, own_tiling, 5, 2);
+        assert_eq!(
+            &untyped.tiling[..untyped.tiling_count],
+            &[own_fragment, other_fragment, compute, hazard]
+        );
 
         // Without ordered_partial (no fragment_busy), fragment-only deps stay off TA.
-        deps.render_tiling_count = 0;
-        let b = render_barriers(false, true, false, 2, &deps, own_tiling, 2);
-        assert_eq!(b.tiling_count, 0);
-
-        // Hazards and fragment_compute waits also promote to tiling under ordered_partial,
-        // deduplicating against existing tiling barriers and staying off tiling without it.
-        let haz = dep(9);
-        let fcomp = dep(12);
-        deps.hazards[0] = haz;
-        deps.hazards[1] = other_pair_frag;
-        deps.hazard_count = 2;
-        deps.fragment_compute[0] = fcomp;
-        deps.fragment_compute_count = 1;
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
-        assert_eq!(b.tiling_count, 4);
-        assert_eq!(b.tiling[0].word(), same_pair_frag.word());
-        assert_eq!(b.tiling[1].word(), other_pair_frag.word());
-        assert_eq!(b.tiling[2].word(), fcomp.word());
-        assert_eq!(b.tiling[3].word(), haz.word());
-        assert_eq!(b.tiling_types[..5], [2, 2, 3, 2, 1]);
-
-        let b_off = render_barriers(false, true, false, 2, &deps, own_tiling, 3);
-        assert_eq!(b_off.tiling_count, 0);
-    }
-
-    #[test]
-    fn a_one_pair_queue_tiles_beside_its_compute_waits_and_hazards() {
-        let own_tiling = dep(4);
-        let mut deps = RenderDependencies::EMPTY;
-        deps.render[0] = dep(5);
-        deps.render_count = 1;
-        deps.fragment_compute[0] = dep(12);
-        deps.fragment_compute_count = 1;
-        deps.hazards[0] = dep(9);
-        deps.hazard_count = 1;
-        // It tiles behind the render it names alone.
-        let one = render_barriers(false, true, true, 1, &deps, own_tiling, 3);
-        assert_eq!(one.tiling_count, 1);
-        assert_eq!(one.tiling[0].word(), dep(5).word());
-        assert_eq!(one.tiling_types[..2], [2, 1]);
-        // The fragment kick keeps every wait, and a queue of two pairs tiles behind all three.
-        assert_eq!(one.fragment_count, 4);
-        let two = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
-        assert_eq!(two.tiling_count, 3);
-        assert_eq!(two.fragment_count, 4);
-        // A named render on another pair is ordered whatever the count.
-        deps.render[0] = dep(7);
-        let one = render_barriers(false, true, true, 1, &deps, own_tiling, 3);
-        assert_eq!(one.tiling_count, 1);
-        assert_eq!(one.tiling[0].word(), dep(7).word());
-        assert_eq!(one.tiling_types[0], 2);
-    }
-
-    #[test]
-    fn a_two_pair_queue_with_idle_siblings_tiles_beside_its_compute_waits_and_hazards() {
-        let own_tiling = dep(4);
-        let mut deps = RenderDependencies::EMPTY;
-        deps.render[0] = dep(5);
-        deps.render_count = 1;
-        deps.fragment_compute[0] = dep(12);
-        deps.fragment_compute_count = 1;
-        deps.hazards[0] = dep(9);
-        deps.hazard_count = 1;
-        deps.sibling_in_flight = false;
-        // It tiles behind the render it names alone.
-        let idle = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
-        assert_eq!(idle.tiling_count, 1);
-        assert_eq!(idle.tiling[0].word(), dep(5).word());
-        assert_eq!(idle.tiling_types[..2], [2, 1]);
-        assert_eq!(idle.fragment_count, 4);
-        // A render in flight on another pair of the queue holds tiling behind the other two too.
-        deps.sibling_in_flight = true;
-        let busy = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
-        assert_eq!(busy.tiling_count, 3);
-        assert_eq!(busy.tiling[0].word(), dep(5).word());
-        assert_eq!(busy.tiling[1].word(), dep(12).word());
-        assert_eq!(busy.tiling[2].word(), dep(9).word());
-        // A named render on another pair is ordered either way.
-        deps.sibling_in_flight = false;
-        deps.render[0] = dep(7);
-        let named = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
-        assert_eq!(named.tiling_count, 1);
-        assert_eq!(named.tiling[0].word(), dep(7).word());
-        assert_eq!(named.tiling_types[0], 2);
+        let off = render_barriers(false, true, false, true, 2, &deps, own_tiling, 5, 1);
+        assert_eq!(off.tiling_count, 0);
     }
 
     #[test]
@@ -4277,7 +4524,7 @@ mod ordered_partial_tests {
         }
         deps.hazard_count = deps.hazards.len();
 
-        let b = render_barriers(false, true, true, 2, &deps, own_tiling, 3);
+        let b = render_barriers(false, true, true, true, 2, &deps, own_tiling, 5, 3);
         // Reserve one slot for CrossPairOrder and one for the implicit self-parent.
         assert!(b.tiling_count < b.tiling.len());
         assert!(b.tiling_count + 2 <= 32);

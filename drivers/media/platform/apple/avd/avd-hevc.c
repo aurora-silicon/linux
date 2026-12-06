@@ -964,7 +964,7 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 			col = pos % num_cols;
 			/* More tiles than the boundary tables describe */
 			if (tiles_enabled && (slice_flag & NEW_TILE_ID) &&
-			    row + 1 >= ARRAY_SIZE(tile_info->row_bd))
+			    row > pps->num_tile_rows_minus1)
 				return -EINVAL;
 
 			/*
@@ -1150,10 +1150,12 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 		      u32 num_entry_points, u32 payload)
 {
 	bool tiles = pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED;
+	u32 num_tiles = (u32)(pps->num_tile_columns_minus1 + 1) *
+			(pps->num_tile_rows_minus1 + 1);
 	u32 width, height, ep = 0, s, i, to;
 	s64 offset = 0, seg_offset, size, next;
 
-	if (payload > INT_MAX)
+	if (!num_slices || payload > INT_MAX)
 		return -EINVAL;
 	avd_hevc_pic_in_ctbs(sps, &width, &height);
 
@@ -1180,8 +1182,9 @@ avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 		}
 
 		to = tiles ? sl->num_entry_point_offsets + 1 : 1;
-		if (tiles && sl->num_entry_point_offsets >
-				     num_entry_points - ep)
+		if (tiles && (sl->num_entry_point_offsets >
+				      num_entry_points - ep ||
+			      sl->num_entry_point_offsets >= num_tiles - ep))
 			return -EINVAL;
 
 		seg_offset = 0;

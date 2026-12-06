@@ -490,6 +490,11 @@ pub(crate) trait Gpu: Send + Sync {
         usize::MAX
     }
 
+    /// Admission bound on a submission's input plus output syncs, checked before parsing them.
+    fn max_syncs(&self) -> usize {
+        usize::MAX
+    }
+
     /// The firmware statistics snapshot of this GPU, if its firmware reports any.
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>>;
 
@@ -545,6 +550,11 @@ pub(crate) trait Gpu: Send + Sync {
     }
     /// Temporary capacity hint and validity in milliseconds for subsequent syncobj waits.
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Like [`Gpu::syncobj_wait_hint`], with the arming state kept per client: called once per
+    /// successful submission with the submitting client's state (see `crate::wait_hint`).
+    fn client_wait_hint(&self, _client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
         None
     }
     /// The VA range that user VMs may use (`vm_start..vm_end` of GET_PARAMS).
@@ -1787,10 +1797,6 @@ impl GpuManager::ver {
     }
 }
 
-extern "C" {
-    fn asahi_min_cpu_capacity() -> u32;
-}
-
 #[versions(AGX)]
 impl Gpu for GpuManager::ver {
     /// Render commands may make only their fragment half wait for earlier
@@ -1805,22 +1811,11 @@ impl Gpu for GpuManager::ver {
     /// sleeps briefly between submissions and the CPU scheduler places and
     /// clocks it like idle work: on G13/G14 a single client then spends more
     /// time waking, recording and submitting than the GPU spends executing.
-    /// Give its blocking syncobj waits the G17 feed's expiring capacity hint
-    /// (half of the capacity scale, valid for 8 ms after each submission) when
-    /// that fits on every CPU, so the hint only raises the clock of the core
-    /// the waiter wakes on. Where the smallest cores are below half scale the
-    /// hint would move the waiter to another cluster instead, so none is given.
-    /// The hint changes no task attribute or affinity.
-    fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
-        /// Half of the CPU capacity scale (0..1024), as for the G17 feed.
-        const WAIT_UTIL_MIN: u32 = 512;
-        const WAIT_HINT_MS: u32 = 8;
-        if !cfg!(CONFIG_UCLAMP_TASK) {
-            return None;
-        }
-        // SAFETY: The helper only reads the per-CPU capacity table.
-        let smallest = unsafe { asahi_min_cpu_capacity() };
-        (smallest >= WAIT_UTIL_MIN).then_some((WAIT_UTIL_MIN, WAIT_HINT_MS))
+    /// Give the blocking syncobj waits of a client that submits back to back
+    /// an expiring capacity hint (see `wait_hint`), armed by that client's own
+    /// submissions. The hint changes no task attribute or affinity.
+    fn client_wait_hint(&self, client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
+        client.after_submit()
     }
 
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> {

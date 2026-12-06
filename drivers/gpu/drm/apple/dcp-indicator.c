@@ -226,14 +226,20 @@ retry:
 	if (ret)
 		goto out;
 	if (on) {
+		const struct drm_display_mode *phys;
 		struct dcp_ind_geometry g;
 
 		if (!cs->active) {
 			ret = -ENODEV;
 			goto out;
 		}
-		/* The panel's width in millimetres: the board's panel node or the ADT. */
-		ret = dcp_ind_geometry(cs->mode.hdisplay, cs->mode.vdisplay,
+		/*
+		 * The panel's width in millimetres: the board's panel node or the ADT.
+		 * Sized on the physical timing: plane.c shows the indicator 1:1 on
+		 * the panel when a scaled virtual mode drives it.
+		 */
+		phys = dcp_crtc_phys_mode(cs);
+		ret = dcp_ind_geometry(phys->hdisplay, phys->vdisplay,
 				       dcp->panel.width_mm, &g);
 		if (ret)
 			goto out;

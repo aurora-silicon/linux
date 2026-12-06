@@ -158,8 +158,3 @@
 	mboxes = <&sio_mbox>;
 	status = "disabled";
 };
-
-&sio_dart {
-	power-domains = <&ps_sio_cpu>;
-	status = "disabled";
-};

@@ -443,7 +443,39 @@ pub(crate) struct Allocator<'a> {
     pub(crate) client: Option<&'a kernel::sync::Arc<crate::memacct::Client>>,
 }
 
+/// A client's charge for holding a pooled object ([`Allocator::lease_charge`]).
+pub(crate) type LeaseCharge = crate::memacct::Lease;
+
 impl Allocator<'_> {
+    /// [`Self::kernel`] for the object pool: memory that belongs to no client. It is kernel
+    /// memory for the device's totals, and its pages are charged to no memory cgroup, whichever
+    /// client's ioctl populates them, since the pool recycles them across clients.
+    pub(crate) fn pool_kernel(
+        &self,
+        size: usize,
+        align: u64,
+        prot: mmu::Prot,
+        cpu: CpuMap,
+    ) -> Result<KernelObject> {
+        let pool = Allocator {
+            dev: self.dev,
+            uat: self.uat,
+            client: None,
+        };
+        crate::memacct::device_memory(|| pool.kernel(size, align, prot, cpu))
+    }
+
+    /// The charge of `size` bytes of a pooled object to the allocator's client while it holds
+    /// the object: its held memory, whatever the limits, counted for the client alone, as the
+    /// object's own kernel charge already counts it for the device.
+    pub(crate) fn lease_charge(&self, size: usize) -> Result<Option<LeaseCharge>> {
+        let Some(client) = self.client else {
+            return Ok(None);
+        };
+        let bytes = gem::checked_object_size(size)? as u64;
+        Ok(Some(crate::memacct::Lease::new(client, bytes)))
+    }
+
     /// Allocates fresh backing, charged to the allocator's client.
     pub(crate) fn backing(&self, size: usize, cpu: CpuMap) -> Result<KernelObject> {
         KernelObject::queue_backing(self.dev, size, cpu, self.client)
@@ -691,13 +723,16 @@ struct Retained {
     /// Return order: reuse takes the object returned longest ago.
     order: u64,
     /// Firmware progress after which the previous owner's references are gone
-    /// (see [`super::channel::control_fence`]). None waits for firmware stop.
-    fence: Option<u64>,
+    /// (see [`super::channel::control_fence`]).
+    fence: u64,
+    /// Cached queue records: reused only once a scheduler release published after `fence`
+    /// is consumed (see [`super::channel::release_witnessed`]).
+    flush: bool,
 }
 
 impl Retained {
-    fn ready(&self, witnessed: u64) -> bool {
-        self.fence.is_some_and(|fence| fence <= witnessed)
+    fn ready(&self, witnessed: u64, released: u64) -> bool {
+        if self.flush { released > self.fence } else { self.fence <= witnessed }
     }
 }
 
@@ -768,6 +803,9 @@ pub(crate) struct PooledObject {
     defer: Option<kernel::sync::Arc<Pool>>,
     /// Whether the owner exposed this uncached object to the firmware; none counts as exposed.
     exposure: Option<kernel::sync::Arc<Exposure>>,
+    /// The holder's client charged for a pooled object while it holds it
+    /// ([`Allocator::lease_charge`]); dropped with this, when the object goes back to the pool.
+    _charge: Option<LeaseCharge>,
 }
 
 impl core::ops::Deref for PooledObject {
@@ -874,10 +912,13 @@ impl Pool {
         let family_index = family as usize;
         let begin = family_index * POOL_SLOTS;
         let witnessed = super::channel::control_witnessed();
+        let released = super::channel::release_witnessed();
         self.reap_deferred(witnessed);
         // On the A18 Pro a cached work state carries a ReturnMark, allocated before an entry is
         // taken so that a failure loses no returned object, and is never reused before its fence.
         let marked = self.after_release && family == Family::WorkState;
+        // The client's charge for holding a pooled object (see the slot reservation below).
+        let mut charge = alloc.lease_charge(size)?;
         let mark = if marked {
             Some(kernel::sync::Arc::new(ReturnMark::new(), GFP_KERNEL)?)
         } else {
@@ -892,15 +933,13 @@ impl Pool {
             for (index, entry) in inner.returned[begin..begin + POOL_SLOTS].iter().enumerate() {
                 let Some(entry) = entry.as_ref().filter(|entry| {
                     !entry.poisoned
-                        && alloc.client.is_none()
-                        && entry.object.charge.is_none()
                         && entry.object.size() == size
                         && entry.prefix == prefix
                         && entry.cpu == cpu
                 }) else {
                     continue;
                 };
-                let ready = entry.ready(witnessed);
+                let ready = entry.ready(witnessed, released);
                 if oldest.is_none_or(|(_, order, best_ready)| {
                     (ready && !best_ready) || (ready == best_ready && entry.order < order)
                 }) {
@@ -929,9 +968,13 @@ impl Pool {
                 keep: None,
                 exposure: None,
                 defer: None,
+                _charge: charge,
             });
         }
-        let object = alloc.kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)?;
+        // The slot is taken before the object is allocated: a pooled object is the pool's
+        // memory, recycled across clients and firmware-cached, and its client is charged only
+        // while it holds it. One the pool has no room for is the client's own, charged to it and
+        // to its memory cgroup until it is unmapped at its fence.
         let reserved = {
             let mut inner = self.inner.lock();
             if inner.stopped {
@@ -951,12 +994,33 @@ impl Pool {
                 true
             }
         };
+        let allocated = if reserved {
+            alloc.pool_kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)
+        } else {
+            // The object carries its own charge.
+            charge = None;
+            alloc.kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)
+        };
+        let object = match allocated {
+            Ok(object) => object,
+            Err(error) => {
+                let mut inner = self.inner.lock();
+                if reserved {
+                    inner.reserved[family_index] -= 1;
+                    inner.bytes -= size;
+                } else {
+                    inner.uncached[family_index] -= 1;
+                }
+                return Err(error);
+            }
+        };
         let mut result = PooledObject {
             object: core::mem::ManuallyDrop::new(object),
             lease: reserved.then(lease),
             keep: None,
             exposure: None,
             defer: None,
+            _charge: charge,
         };
         if !reserved {
             // Nothing names the object yet: a failed reservation just frees it.
@@ -964,10 +1028,7 @@ impl Pool {
             result.defer = Some(self.clone());
             return Ok(result);
         }
-        // Converted mappings can retain firmware cache state until processor stop.
-        // Keep client pages uncached so a release witness suffices to unmap them
-        // and drop both their ledger charge and their physical memcg charge.
-        if prefix == 0 || alloc.client.is_some() {
+        if prefix == 0 {
             return Ok(result);
         }
         let (proof, mutated) = match result.mapping.as_ref() {
@@ -1013,10 +1074,11 @@ impl Pool {
         let begin = family * POOL_SLOTS;
         inner.returns += 1;
         let order = inner.returns;
+        // The firmware writes cached queue records, and meeting their fence does not show that
+        // it no longer holds their lines. A release published after the fence does: it flushes
+        // the firmware data cache.
+        let flush = lease.family == Family::QueueState && lease.prefix != 0;
         let fence = match lease.family {
-            // Consuming a scheduler release does not invalidate firmware-cached queue
-            // records. Keep their mapping and pool reservation until both processors stop.
-            Family::QueueState if lease.prefix != 0 => None,
             // On the A18 Pro a work state's owner records how far its address reached the
             // firmware: one never named needs no fence, and one whose owner's release was
             // consumed with an empty work list is reused at once. One a record or command may
@@ -1024,15 +1086,15 @@ impl Pool {
             Family::WorkState if self.after_release => {
                 let (class, fence) = ReturnMark::fence(lease.mark.as_deref());
                 inner.work_returns[class] += 1;
-                Some(fence)
+                fence
             }
             // These families come back only after their owner's release was consumed, or
             // unseen by the firmware.
             Family::Descriptor | Family::QueueState | Family::QueueConfig if self.after_release => {
-                Some(super::channel::control_published())
+                super::channel::control_published()
             }
             // Scheduler pages, and every family on the other GPUs.
-            _ => Some(super::channel::control_fence()),
+            _ => super::channel::control_fence(),
         };
         for slot in &mut inner.returned[begin..begin + POOL_SLOTS] {
             if slot.is_none() {
@@ -1043,9 +1105,8 @@ impl Pool {
                     poisoned: lease.poisoned,
                     order,
                     fence,
+                    flush,
                 });
-                drop(inner);
-                self.reap_deferred(super::channel::control_witnessed());
                 return;
             }
         }
@@ -1117,17 +1178,6 @@ impl Pool {
 
     /// Unmaps the deferred objects whose fence the firmware has met.
     pub(super) fn reap_deferred(&self, witnessed: u64) {
-        loop {
-            let mut inner = self.inner.lock();
-            let Some(index) = inner.returned.iter().position(|slot| {
-                slot.as_ref().is_some_and(|entry| entry.object.charge.is_some() && entry.ready(witnessed))
-            }) else { break };
-            let entry = inner.returned[index].take().unwrap();
-            inner.reserved[index / POOL_SLOTS] -= 1;
-            inner.bytes -= entry.object.size();
-            drop(inner);
-            drop(entry);
-        }
         loop {
             let entry = {
                 let mut inner = self.inner.lock();
@@ -1226,18 +1276,20 @@ impl Pool {
     pub(crate) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         let inner = self.inner.lock();
         let witnessed = super::channel::control_witnessed();
+        let released = super::channel::release_witnessed();
+        let waiting = |entry: &&Retained| !entry.ready(witnessed, released);
         for family in 0..POOL_FAMILIES {
             let entries = &inner.returned[family * POOL_SLOTS..(family + 1) * POOL_SLOTS];
             writeln!(f, concat!("cached_objects_{} used={} total={} returned={} poisoned={} ",
                                 "waiting={} overruns={} uncached={}"),
                      family, inner.reserved[family], POOL_SLOTS, entries.iter().flatten().count(),
                      entries.iter().flatten().filter(|entry| entry.poisoned).count(),
-                     entries.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
+                     entries.iter().flatten().filter(waiting).count(),
                      inner.fence_overruns[family], inner.uncached[family])?;
         }
         writeln!(f, "cached_object_bytes used={} total={}", inner.bytes, POOL_BYTES)?;
         writeln!(f, "cached_objects_fenced waiting={} overruns={}",
-                 inner.returned.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
+                 inner.returned.iter().flatten().filter(waiting).count(),
                  inner.fence_overruns.iter().sum::<u64>())?;
         writeln!(f, "workstate_returns unseen={} released={} strict={}",
                  inner.work_returns[RETURN_UNSEEN], inner.work_returns[RETURN_RELEASED],

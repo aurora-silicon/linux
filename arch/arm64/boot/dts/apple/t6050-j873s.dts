@@ -198,3 +198,8 @@
 &pinctrl_aop {
 	gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
 };
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};

@@ -8,6 +8,7 @@
 #include <linux/soc/apple/display.h>
 #include <kunit/static_stub.h>
 
+#include "isp-ane.h"
 #include "isp-cam.h"
 #include "isp-cmd.h"
 #include "isp-fw.h"
@@ -298,6 +299,41 @@ static bool isp_sensor_config_usable(const struct cmd_ch_camera_config *config)
 	       config->out_height == config->out_height2;
 }
 
+/*
+ * A configuration of two stacked sensor frames reports the size of one frame
+ * in its second input size: the full input width and half its height. The
+ * ISP processes the first of the two frames.
+ */
+static bool isp_sensor_config_frame(const struct cmd_ch_camera_config *config,
+				    struct coord *frame)
+{
+	if (!config->in_width2 || !config->in_height2 ||
+	    (config->in_width2 | config->in_height2) & 1 ||
+	    config->in_width2 != config->in_width ||
+	    (u64)config->in_height2 * 2 != config->in_height)
+		return false;
+
+	*frame = (struct coord){ config->in_width2, config->in_height2 };
+	return true;
+}
+
+/*
+ * A preset's window qualifies for P010 when it lies inside the frame the
+ * firmware processes, on the chroma grid, with the output's aspect ratio and
+ * without enlarging: the scaler then only shrinks a part of that frame.
+ */
+static bool isp_preset_in_frame(const struct isp_preset *preset,
+				struct coord frame)
+{
+	const struct coord *off = &preset->crop_offset, *size = &preset->crop_size;
+
+	return !((off->x | off->y | size->x | size->y) & 1) &&
+	       size->x >= preset->output_dim.x &&
+	       size->x <= frame.x && off->x <= frame.x - size->x &&
+	       size->y <= frame.y && off->y <= frame.y - size->y &&
+	       size->x * preset->output_dim.y == size->y * preset->output_dim.x;
+}
+
 static int isp_ch_cache_sensor_configs(struct apple_isp *isp, u32 ch, u32 count)
 {
 	struct cmd_ch_camera_config_h17 args;
@@ -356,16 +392,23 @@ static int isp_ch_cache_sensor_configs(struct apple_isp *isp, u32 ch, u32 count)
 			bool reported = cached->usable &&
 				preset->output_dim.x == config->out_width &&
 				preset->output_dim.y == config->out_height;
+			struct coord frame;
 
-			if (preset->index == i &&
-			    preset->input_dim.x == config->in_width &&
-			    preset->input_dim.y == config->in_height &&
-			    !preset->crop_offset.x && !preset->crop_offset.y &&
+			if (preset->index != i ||
+			    preset->input_dim.x != config->in_width ||
+			    preset->input_dim.y != config->in_height)
+				continue;
+
+			if (!preset->crop_offset.x && !preset->crop_offset.y &&
 			    /* Same aspect ratio, never enlarged: the scaler may shrink it. */
 			    preset->crop_size.x >= preset->output_dim.x &&
 			    preset->crop_size.x * preset->output_dim.y ==
 			    preset->crop_size.y * preset->output_dim.x)
 				preset->p010 = preview || reported;
+			/* A window anywhere inside the processed frame. */
+			if (isp_sensor_config_frame(config, &frame) &&
+			    isp_preset_in_frame(preset, frame))
+				preset->p010 = true;
 		}
 	}
 	isp->sensor_configs = configs;
@@ -478,6 +521,54 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	isp->presets = presets;
 	isp->num_presets = num;
 	return 0;
+}
+
+/*
+ * Desk View: macOS exposes it as a second 1920x1440 camera taken from the
+ * lower 4:3 window of T8132 IMX958 sensor configuration 6 (2560x1920 at
+ * 240,960 of its 3040x2880 active array) and dewarped by the ISP firmware's
+ * tile GDC from the module's distortion data.
+ */
+static const struct isp_preset isp_desk_source = {
+	.index = 6,
+	.input_dim = { 3040, 5760 },
+	.crop_offset = { 240, 960 },
+	.crop_size = { 2560, 1920 },
+	.output_dim = { 1920, 1440 },
+};
+
+bool apple_isp_init_desk_view(struct apple_isp *isp)
+{
+	struct isp_preset cut;
+
+	if (!isp->hw->desk_view)
+		return false;
+	if (!isp_size_from_crop(&isp_desk_source, isp_desk_source.output_dim,
+				&cut))
+		return false;
+
+	isp->desk_preset = cut;
+	return true;
+}
+
+static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
+{
+	u32 strength[2] = {};
+	int err;
+
+	if (!isp_stream_is_desk(isp))
+		return;
+
+	isp->fw_desk_dirty = true;
+	err = isp_cmd_ch_deskview_mode_set(isp, ch, 1);
+	if (!err)
+		err = isp_cmd_ch_tile_gdc_enable(isp, ch, 1);
+	if (!err)
+		err = isp_cmd_ch_max_gdc_strength_get(isp, ch, strength);
+	if (!err)
+		err = isp_cmd_ch_gdc_strength_set(isp, ch, strength);
+	if (err)
+		dev_warn_once(isp->dev, "desk view setup refused: %d\n", err);
 }
 
 static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
@@ -1221,7 +1312,7 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 
 static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
 {
-	u32 rate = isp->frame_rate * ISP_FRAME_RATE_SCALE;
+	u32 rate = isp_get_stream_frame_rate(isp) * ISP_FRAME_RATE_SCALE;
 	u32 min_rate = rate;
 	int err;
 
@@ -1258,6 +1349,34 @@ static int isp_ch_configure_power_line(struct apple_isp *isp, u32 ch)
 
 	return isp_cmd_apple_ch_ae_flicker_freq_update_current_set(isp, ch,
 								    hz << 16);
+}
+
+/*
+ * With a working ANE endpoint, MLVNR for the whole stream: automatic mode
+ * (2) from a total gain of 0 and at the stream's frame rate or below, so it
+ * never leaves and has nothing to fade out. On the J616s in room light this
+ * is as clean as with higher gain thresholds, which only take MLVNR away.
+ *
+ * With the noise gone, sharpen more than the firmware's 0x80: on the J616s
+ * 0xc0 gives clearly crisper edges for little noise, 0xff turns gritty.
+ * Without MLVNR the sharpening is mostly grain, so it stays as it is.
+ */
+#define ISP_MLVNR_SHARPNESS 0xc0
+#define ISP_DEFAULT_SHARPNESS 0x80
+
+static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch)
+{
+	int err;
+
+	/* Firmware that kept running after the endpoint failed still has 0xc0. */
+	if (!isp_ane_mlvnr_usable(isp))
+		return isp->ane_failed ?
+			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
+	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
+						     isp->frame_rate, 0);
+	if (err)
+		return err;
+	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
@@ -1315,7 +1434,7 @@ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 
 static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
 {
-	struct isp_format *fmt = isp_get_format(isp, ch);
+	struct isp_format *fmt = isp_get_stream_format(isp);
 	int err;
 
 	err = isp_cmd_ch_buffer_pool_config_set(isp, ch, CISP_POOL_TYPE_META);
@@ -1344,7 +1463,7 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
 
 static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 {
-	struct isp_format *fmt = isp_get_format(isp, ch);
+	struct isp_format *fmt = isp_get_stream_format(isp);
 	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
 	int err;
 
@@ -1477,6 +1596,12 @@ select_config:
 	if (err)
 		return err;
 
+	err = isp_ch_configure_mlvnr(isp, ch);
+	if (err)
+		return err;
+
+	isp_ch_desk_view(isp, ch);
+
 	if (h17)
 		return isp_cmd_ch_master_slave_sync_mode_set(isp, ch, 0);
 
@@ -1490,7 +1615,8 @@ static int isp_configure_capture(struct apple_isp *isp)
 
 int apple_isp_start_camera(struct apple_isp *isp)
 {
-	struct isp_format *fmt = isp_get_current_format(isp);
+	struct isp_format *fmt = isp_get_stream_format(isp);
+	bool reused;
 	int err;
 
 	/*
@@ -1505,11 +1631,17 @@ int apple_isp_start_camera(struct apple_isp *isp)
 			return err;
 		}
 	}
+	/* An idling firmware that ran Desk View is restarted for a main stream. */
+	if (isp->fw_idle && isp->fw_desk_dirty && !isp_stream_is_desk(isp))
+		apple_isp_firmware_halt(isp);
+	reused = isp->fw_idle;
 	err = apple_isp_firmware_boot(isp);
 	if (err < 0) {
 		dev_err(isp->dev, "failed to boot firmware: %d\n", err);
 		return err;
 	}
+	if (!reused)
+		isp->fw_desk_dirty = false;
 
 	if (isp->num_fw_presets && fmt->preset->index >= isp->num_fw_presets) {
 		dev_err(isp->dev, "preset config %u: firmware has %u\n",

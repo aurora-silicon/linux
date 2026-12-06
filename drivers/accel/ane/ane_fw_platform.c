@@ -293,6 +293,11 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* macOS gives the ISP 0x485660000 and 1 on the J616s. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	/* The DSID macOS grants the J616s camera's spill (0x300000 bytes). */
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.power_words = ane_h16_power_words,
@@ -383,6 +388,8 @@ const struct ane_fw_platform ane_h17_platform = {
 	.hwx_subtype = 9,
 	.task_generation = 19,
 	.interrupt_count = 2,
+	/* T8140 IRQ 0 drains replies and events from all F2H channels. */
+	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_EXCLAVE,
 	.reg_names = ane_h17_reg_names,
 	.reg_sizes = ane_h17_reg_sizes,
@@ -420,6 +427,59 @@ const struct ane_fw_platform ane_h17_platform = {
 };
 
 /*
+ * T6050 engine bus-bridge setup, written after CE bring-up and before the
+ * ANE CPU is released on every power-up: 14 words at +0x0000..0x0034 of the
+ * engine window (ane_t6050_bridge_ops), then 11 at +0x0000..0x0028 of the
+ * "xl" window (ane_t6050_xl_bridge_ops). Left at their reset values, the
+ * engine runs MobileNetV1 about 4x slower on J714s (EXECUTE p50 2.49 ms,
+ * against 0.59 ms with these words; outputs identical).
+ *
+ * The target words are the ones the macOS 27.2 host power-up sequence
+ * writes there for ane-type 0x220. As for T8142, each entry holds only the
+ * bits that change from the reset value read on J714s (clear = R & ~W,
+ * set = W & ~R); the reset values read the same on 11 power-ups. Bit 31 of
+ * +0x002c and +0x0034 (engine) and of +0x0020 and +0x0028 (xl) reads back 0
+ * after the write.
+ *
+ * macOS writes 91 words to the two bridges. On J714s the full sequence
+ * was written with one part left out per power-up, and MobileNetV1 timed
+ * (3 runs, p50 of 20 EXECUTEs each): all 91 words 0.59 ms; only these 25,
+ * 0.59 ms, so the other 66 are left out. Without the 14 engine words
+ * 0.78 ms, without the 11 xl words 3.75 ms, and these 25 without the four
+ * bit-31 writes 2.48 ms, the same as no setup.
+ */
+static const struct ane_fw_bridge_op ane_t6050_bridge_ops[] = {
+	{ 0x0000, 0x00000000, 0x80000028 },
+	{ 0x0004, 0x00000000, 0x80280000 },
+	{ 0x0008, 0x00000000, 0x80280015 },
+	{ 0x000c, 0x00000000, 0x80280000 },
+	{ 0x0010, 0x00000000, 0x80280000 },
+	{ 0x0014, 0x00000000, 0x80280000 },
+	{ 0x0018, 0x00000000, 0x80000017 },
+	{ 0x001c, 0x00000000, 0x80000028 },
+	{ 0x0020, 0x00000000, 0x80280000 },
+	{ 0x0024, 0x00000000, 0x80280000 },
+	{ 0x0028, 0x00000000, 0x80280000 },
+	{ 0x002c, 0x00000000, 0x8000000f },
+	{ 0x0030, 0x00000000, 0x80000017 },
+	{ 0x0034, 0x00000008, 0x80000022 },
+};
+
+static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
+	{ 0x0000, 0x00000000, 0x8000001c },
+	{ 0x0004, 0x00000000, 0x801c0000 },
+	{ 0x0008, 0x00000000, 0x801a0004 },
+	{ 0x000c, 0x00000000, 0x801c0000 },
+	{ 0x0010, 0x00000008, 0x80000013 },
+	{ 0x0014, 0x00000000, 0x8000001c },
+	{ 0x0018, 0x00000000, 0x801c0000 },
+	{ 0x001c, 0x00000000, 0x801c0000 },
+	{ 0x0020, 0x00000000, 0x80000003 },
+	{ 0x0024, 0x00000008, 0x80000013 },
+	{ 0x0028, 0x00000008, 0x80000016 },
+};
+
+/*
  * The M5 Pro and Max (J714s, J716c) ANE: the H17 engine and firmware protocol
  * (ADT "ane,t8132exclave", ane-type 0x220), exclave-assigned and preloaded by
  * iBoot. From the ADT and macOS's own bring-up on this machine: ANE_SYS at
@@ -428,6 +488,11 @@ const struct ane_fw_platform ane_h17_platform = {
  * records. System sleep cycles the engine cold, as on T8140.
  */
 #define ANE_T6050_PLATFORM						\
+	.bridge_ops = ane_t6050_bridge_ops,				\
+	.bridge_op_count = ARRAY_SIZE(ane_t6050_bridge_ops),		\
+	.xl_bridge_ops = ane_t6050_xl_bridge_ops,			\
+	.xl_bridge_op_count = ARRAY_SIZE(ane_t6050_xl_bridge_ops),	\
+	.xl_reg_size = 0x2000000,					\
 	.soc = 0x6050,							\
 	.chip_family = 17,						\
 	.ane_type = 0x220,						\
