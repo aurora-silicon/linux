@@ -1301,12 +1301,12 @@ int apple_isp_setup_video(struct apple_isp *isp)
 		}
 	}
 
-	media_device_init(&isp->mdev);
-	isp->v4l2_dev.mdev = &isp->mdev;
-	isp->mdev.ops = &isp_media_device_ops;
 	isp->mdev.dev = isp->dev;
 	strscpy(isp->mdev.model, APPLE_ISP_DEVICE_NAME,
 		sizeof(isp->mdev.model));
+	media_device_init(&isp->mdev);
+	isp->v4l2_dev.mdev = &isp->mdev;
+	isp->mdev.ops = &isp_media_device_ops;
 
 	err = media_device_register(&isp->mdev);
 	if (err) {

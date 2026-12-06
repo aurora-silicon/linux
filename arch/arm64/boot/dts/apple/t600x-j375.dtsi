@@ -610,8 +610,11 @@
 / {
 	sound: sound {
 		/* compatible is set per machine */
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speaker";
 
 			cpu {
@@ -623,6 +626,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {

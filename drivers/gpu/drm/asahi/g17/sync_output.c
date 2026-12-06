@@ -18,6 +18,8 @@ struct asahi_g17_signal_bundle {
 	bool published;
 	/* The anchor's scope, prepared and not committed yet. */
 	struct dma_fence *scope;
+	/* The anchor's fence the scope was created over, which commit binds it to. */
+	struct dma_fence *previous;
 	struct asahi_g17_signal_target targets[];
 };
 
@@ -28,6 +30,7 @@ void asahi_g17_signals_free(struct asahi_g17_signal_bundle *bundle)
 	if (!bundle)
 		return;
 	dma_fence_put(bundle->scope);
+	dma_fence_put(bundle->previous);
 	for (i = 0; i < bundle->count; ++i) {
 		struct asahi_g17_signal_target *target = &bundle->targets[i];
 		if (target->chain)
@@ -114,24 +117,30 @@ int asahi_g17_signals_prepare(struct asahi_g17_signal_bundle *bundle,
 	bundle->scope = asahi_g17_scope_create(previous, submitted,
 					       bundle->targets[bundle->anchor].point,
 					       compute_only);
-	dma_fence_put(previous);
-	return bundle->scope ? 0 : -ENOMEM;
+	if (!bundle->scope) {
+		dma_fence_put(previous);
+		return -ENOMEM;
+	}
+	bundle->previous = previous;
+	return 0;
 }
 
 /* Install the prepared scope in every output. Cannot fail. */
 void asahi_g17_signals_commit(struct asahi_g17_signal_bundle *bundle)
 {
-	struct dma_fence *previous, *scope = bundle->scope;
+	struct dma_fence *previous = bundle->previous, *root, *scope = bundle->scope;
 	size_t i;
 
 	if (bundle->published || !scope)
 		return;
 	bundle->scope = NULL;
+	bundle->previous = NULL;
 	asahi_g17_scope_arm(scope);
 	/* Only exported completion includes earlier work. GPU execution gets no new wait. */
 	asahi_g17_signal_install(&bundle->targets[bundle->anchor], scope);
-	previous = drm_syncobj_fence_get(bundle->targets[bundle->anchor].syncobj);
-	asahi_g17_scope_bind(scope, previous);
+	root = drm_syncobj_fence_get(bundle->targets[bundle->anchor].syncobj);
+	asahi_g17_scope_bind(scope, root, previous);
+	dma_fence_put(root);
 	dma_fence_put(previous);
 	for (i = 0; i < bundle->count; ++i)
 		if (i != bundle->anchor)

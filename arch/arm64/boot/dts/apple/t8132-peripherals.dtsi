@@ -63,6 +63,7 @@
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x21094000 0x0 0x4000>;
 		power-domains = <&ps_venc_sys>;
+		status = "disabled";
 	};
 
 	dart_ave3: filter@4210b0000 {
@@ -77,7 +78,7 @@
 		interrupts = <AIC_IRQ 1146 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_scodec>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_sio0: iommu@3ad060000 {
@@ -109,30 +110,35 @@
 	dart_disp0_companion1: iommu@30a314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x0a314000 0x0 0x4000>;
+		power-domains = <&ps_disp_cpu>;
 		status = "disabled";
 	};
 
 	dart_dispext0_companion1: iommu@286314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x86314000 0x0 0x4000>;
+		power-domains = <&ps_dispext0_cpu>;
 		status = "disabled";
 	};
 
 	dart_dispext1_companion1: iommu@48a314000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8a314000 0x0 0x4000>;
+		power-domains = <&ps_dispext1_cpu>;
 		status = "disabled";
 	};
 
 	dart_isp_companion3: iommu@48e8f4000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8e8f4000 0x0 0x4000>;
+		power-domains = <&ps_isp_sys>;
 		status = "disabled";
 	};
 
 	dart_isp_companion4: iommu@48e914000 {
 		compatible = "apple,t8132-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x8e914000 0x0 0x4000>;
+		power-domains = <&ps_isp_sys>;
 		status = "disabled";
 	};
 
@@ -151,7 +157,7 @@
 		power-domains = <&ps_ane_sys>;
 		/* Include firmware identity MMIO pages below the preload DVAs. */
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@501820000 {
@@ -162,7 +168,7 @@
 		interrupts = <AIC_IRQ 630 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@501840000 {
@@ -173,7 +179,7 @@
 		interrupts = <AIC_IRQ 630 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_ane_companion3: filter@501810000 {
@@ -181,6 +187,11 @@
 		reg = <0x5 0x01810000 0x0 0x4000>;
 	};
 
+	/*
+	 * Keep disabled while dart_apcie0 places its DMA window above 1 TiB:
+	 * the four-word request packet carries 36-bit addresses even though
+	 * ADT piodma-num-address-bits is 42 (#3345).
+	 */
 	apcie0_piodma: dma-controller@490030000 {
 		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x4 0x90030000 0x0 0x4000>,
@@ -188,8 +199,10 @@
 		      <0x4 0x90038000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1233 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
 		iommus = <&dart_apcie0 17>;
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
+		status = "disabled";
 	};
 
 	atc0_dpin0: displayport@401e50000 {
@@ -234,6 +247,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1071 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm0>;
+		status = "disabled";
 	};
 
 	aes: crypto@3ad00c000 {
@@ -310,8 +324,9 @@
 	};
 
 	/*
-	 * ADT-derived only: keep disabled until an M4 owner qualifies the H16
-	 * backend and the loader hands off reserved TEXT/DATA preloads.
+	 * Every M4 has the engine. The driver runs it only when the loader
+	 * hands off the reserved TEXT/DATA preloads (memory-region and
+	 * apple,firmware-iovas); without them it refuses to bind.
 	 */
 	ane: ane@500000000 {
 		compatible = "apple,t8132-ane";
@@ -340,7 +355,7 @@
 				    /bits/ 64 <0x302668000 0x302668003>;
 		/* Default layout; the loader supplies per-boot physical reservations. */
 		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c0000>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	scaler0: scaler@505000000 {
@@ -395,7 +410,8 @@
 		power-domains = <&ps_venc_dma>, <&ps_venc_pipe4>,
 				<&ps_venc_pipe5>, <&ps_venc_me0>, <&ps_venc_me1>;
 		power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1";
-		iommus = <&dart_ave0 0>, <&dart_ave1 0>;
+		iommus = <&dart_ave0 0>, <&dart_ave0 15>,
+			 <&dart_ave1 0>, <&dart_ave1 15>;
 		clocks = <&peripheral_clocks 430>;
 		status = "disabled";
 	};
@@ -411,7 +427,7 @@
 		             <AIC_IRQ 1184 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_scodec>;
 		iommus = <&dart_apr0 1>;
-		status = "disabled";
+		status = "okay";
 	};
 
 };

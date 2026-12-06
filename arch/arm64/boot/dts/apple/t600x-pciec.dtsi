@@ -18,7 +18,12 @@
 			interrupts = <AIC_IRQ DIE_NO 1198 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&DIE_NODE(ps_atc0_pcie)>;
-			apple,dma-range = <0x0 0x0 0x1 0x0>;
+			/*
+			 * 32-bit IOVA space (ADT vm-base 0, vm-size 0xffe00000,
+			 * vm-reserve 0x4000..0x80000000): the tunnel's 32-bit
+			 * MMIO window occupies the lower 2 GiB of bus space.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
 #include "t600x-pciec-dart-tunables.dtsi"
 		};
 
@@ -101,7 +106,12 @@
 			interrupts = <AIC_IRQ DIE_NO 1215 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&DIE_NODE(ps_atc1_pcie)>;
-			apple,dma-range = <0x0 0x0 0x1 0x0>;
+			/*
+			 * 32-bit IOVA space (ADT vm-base 0, vm-size 0xffe00000,
+			 * vm-reserve 0x4000..0x80000000): the tunnel's 32-bit
+			 * MMIO window occupies the lower 2 GiB of bus space.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
 #include "t600x-pciec-dart-tunables.dtsi"
 		};
 
@@ -184,7 +194,12 @@
 			interrupts = <AIC_IRQ DIE_NO 1232 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&DIE_NODE(ps_atc2_pcie)>;
-			apple,dma-range = <0x0 0x0 0x1 0x0>;
+			/*
+			 * 32-bit IOVA space (ADT vm-base 0, vm-size 0xffe00000,
+			 * vm-reserve 0x4000..0x80000000): the tunnel's 32-bit
+			 * MMIO window occupies the lower 2 GiB of bus space.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
 #include "t600x-pciec-dart-tunables.dtsi"
 		};
 
@@ -267,7 +282,13 @@
 			interrupts = <AIC_IRQ DIE_NO 1249 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&DIE_NODE(ps_atc3_pcie)>;
-			apple,dma-range = <0x0 0x0 0x1 0x0>;
+			/*
+			 * 32-bit IOVA space: matches apciec0..2, keeping DMA
+			 * above the lower 2 GiB 32-bit MMIO window and below
+			 * the 0xffe00000 ADT vm-size / MSI doorbell.
+			 */
+			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
+#include "t600x-pciec-dart-tunables.dtsi"
 		};
 
 		DIE_NODE(apciec3): pcie@1330000000 {

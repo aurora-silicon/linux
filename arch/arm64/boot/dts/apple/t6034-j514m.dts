@@ -22,6 +22,11 @@
 	firmware-name = "apple/tpmtfw-j514m.bin";
 };
 
+&mesa {
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j514m.bin";
+};
+
 &port00 {
 	/* CLKREQ# routed on AP GPIO 0 (periph1); enables L1SS and Clock PM. */
 	supports-clkreq;

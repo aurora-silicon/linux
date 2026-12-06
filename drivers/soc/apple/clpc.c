@@ -32,6 +32,8 @@
 #include <linux/spinlock.h>
 #include <linux/soc/apple/clpc.h>
 #include <linux/debugfs.h>
+#include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -49,9 +51,13 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/static_stub.h>
+#endif
 
 #define APPLE_CLPC_MAX_CLUSTERS	8
 #define APPLE_CLPC_LEVELS	4
+#define APPLE_CLPC_CPG_PERF_BIT	BIT_ULL(0)
 
 enum apple_clpc_rail {
 	APPLE_CLPC_DCS,
@@ -338,6 +344,11 @@ struct apple_clpc {
 	/* Per-CPU baselines for power_busy, taken at each package power reading */
 	u64 *power_idle;
 	u64 *power_wall;
+	void __iomem *cpg_regs[APPLE_CLPC_MAX_CLUSTERS];
+	unsigned int nr_cpg_regs;
+	bool cpg_keepalive_active;
+	bool cpg_keepalive_synced;
+	u64 cpg_keepalive_transitions;
 };
 
 /* Protect publication/removal of provider drvdata, never a submission path. */
@@ -1534,6 +1545,115 @@ static void apple_clpc_profile_limit(struct apple_clpc *clpc)
 	}
 }
 
+static int apple_clpc_floor_update(struct apple_clpc *clpc, u32 floor)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_floor_update, clpc, floor);
+#endif
+	return apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask, floor);
+}
+
+static u64 apple_clpc_cpg_readq(void __iomem *reg)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_cpg_readq, reg);
+#endif
+	return readq(reg);
+}
+
+static void apple_clpc_cpg_writeq(u64 val, void __iomem *reg)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(apple_clpc_cpg_writeq, val, reg);
+#endif
+	writeq(val, reg);
+}
+
+static void apple_clpc_cpg_keepalive_set(struct apple_clpc *clpc,
+					 bool active, bool force)
+{
+	u64 want = active ? APPLE_CLPC_CPG_PERF_BIT : 0;
+	bool changed = false;
+	unsigned int i;
+
+	if (!clpc->nr_cpg_regs)
+		return;
+	if (!force && clpc->cpg_keepalive_synced &&
+	    clpc->cpg_keepalive_active == active)
+		return;
+
+	for (i = 0; i < clpc->nr_cpg_regs; i++) {
+		u64 val = apple_clpc_cpg_readq(clpc->cpg_regs[i]);
+
+		if ((val & APPLE_CLPC_CPG_PERF_BIT) != want) {
+			apple_clpc_cpg_writeq((val & ~APPLE_CLPC_CPG_PERF_BIT) | want,
+					      clpc->cpg_regs[i]);
+			changed = true;
+		}
+	}
+
+	if (changed)
+		WRITE_ONCE(clpc->cpg_keepalive_transitions,
+			   clpc->cpg_keepalive_transitions + 1);
+	WRITE_ONCE(clpc->cpg_keepalive_active, active);
+	clpc->cpg_keepalive_synced = true;
+}
+
+static void apple_clpc_cpg_keepalive_sync(struct apple_clpc *clpc,
+					  unsigned int dcs_state)
+{
+	apple_clpc_cpg_keepalive_set(clpc, dcs_state >= 1, false);
+}
+
+static void apple_clpc_cpg_unmap(void *data)
+{
+	iounmap((__force void __iomem *)data);
+}
+
+static void apple_clpc_cpg_init(struct apple_clpc *clpc)
+{
+	struct device_node *np = clpc->dev->of_node;
+	int count, i;
+
+	count = of_property_count_elems_of_size(np, "apple,cpg-keepalive-regs",
+						sizeof(u64));
+	if (count <= 0)
+		return;
+	if (count & 1) {
+		dev_warn(clpc->dev,
+			 "apple,cpg-keepalive-regs must contain address/size pairs\n");
+		return;
+	}
+
+	for (i = 0; i < count && clpc->nr_cpg_regs < APPLE_CLPC_MAX_CLUSTERS; i += 2) {
+		u64 addr, size;
+		void __iomem *reg;
+
+		if (of_property_read_u64_index(np, "apple,cpg-keepalive-regs",
+					       i, &addr) ||
+		    of_property_read_u64_index(np, "apple,cpg-keepalive-regs",
+					       i + 1, &size))
+			break;
+		if (!addr || !IS_ALIGNED(addr, sizeof(u64)) || size < sizeof(u64)) {
+			dev_warn(clpc->dev,
+				 "ignoring invalid CPG keep-alive entry %d (%#llx, %#llx)\n",
+				 i / 2, addr, size);
+			continue;
+		}
+		reg = ioremap_np(addr, size) ?: ioremap(addr, size);
+		if (!reg) {
+			dev_warn(clpc->dev,
+				 "failed to map CPG keep-alive register %#llx\n",
+				 addr);
+			continue;
+		}
+		if (devm_add_action_or_reset(clpc->dev, apple_clpc_cpg_unmap,
+					     (__force void *)reg))
+			continue;
+		clpc->cpg_regs[clpc->nr_cpg_regs++] = reg;
+	}
+}
+
 static void apple_clpc_sample(struct apple_clpc *clpc)
 {
 	unsigned int demand[APPLE_CLPC_RAILS] = {};
@@ -1614,8 +1734,10 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 		clpc->last_floor = floor;
 		clpc->last_reason = reason;
 		clpc->last_vote_ns = ktime_get_mono_fast_ns();
-		if (apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask, floor))
+		if (apple_clpc_floor_update(clpc, floor))
 			clpc->update_errors++;
+		else
+			apple_clpc_cpg_keepalive_sync(clpc, state[APPLE_CLPC_DCS]);
 	}
 
 	apple_clpc_profile_limit(clpc);
@@ -1626,8 +1748,8 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	 * ceiling is applied synchronously on profile change and a High Power
 	 * only profile has nothing to poll at idle, so both stay deferrable.
 	 */
-	apple_clpc_queue(clpc, !floor && !clpc->gpu_on &&
-			 !clpc->ane_qos_khz &&
+	apple_clpc_queue(clpc, !floor && !clpc->cpg_keepalive_active &&
+			 !clpc->gpu_on && !clpc->ane_qos_khz &&
 			 !apple_clpc_power_limited(clpc));
 }
 
@@ -1742,6 +1864,10 @@ static int apple_clpc_status_show(struct seq_file *s, void *unused)
 	}
 	seq_printf(s, "samples: %lu update errors: %lu\n", clpc->samples,
 		   clpc->update_errors);
+	if (clpc->nr_cpg_regs)
+		seq_printf(s, "cpg_keepalive: active=%u transitions=%llu\n",
+			   READ_ONCE(clpc->cpg_keepalive_active),
+			   READ_ONCE(clpc->cpg_keepalive_transitions));
 	if (clpc->low_power_khz) {
 		int power_mw = clpc->power_mw;
 
@@ -1898,6 +2024,8 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	if (clpc->has_pmc)
 		apple_pmc_floor_update(clpc->pmc, clpc->agent, clpc->mask,
 				       clpc->saved_floor);
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
+	clpc->cpg_keepalive_synced = false;
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
 		clpc->vote[rail].state = 0;
 	if (clpc->ane_qos_khz &&
@@ -2532,6 +2660,11 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	if (clpc->ane)
 		clpc->ane->wake = &clpc->work;
 
+	if (clpc->has_pmc) {
+		apple_clpc_cpg_init(clpc);
+		apple_clpc_cpg_keepalive_set(clpc, false, true);
+	}
+
 	clpc->debugfs = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file("status", 0400, clpc->debugfs, clpc,
 			    &apple_clpc_status_fops);
@@ -2627,6 +2760,8 @@ static int apple_clpc_resume(struct device *dev)
 		WRITE_ONCE(clpc->gpu->cap_level, 0);
 	}
 	clpc->power_next = jiffies;
+	clpc->cpg_keepalive_synced = false;
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
 	WRITE_ONCE(clpc->stopped, false);
 	apple_clpc_queue(clpc, true);
 	mutex_unlock(&clpc->sample_lock);
@@ -3601,8 +3736,274 @@ static void apple_clpc_t8142_policy_test(struct kunit *test)
 	apple_clpc_gpu_put(gpu);
 }
 
+struct apple_clpc_cpg_test_state {
+	u64 regs[2];
+	unsigned int reads;
+	unsigned int writes;
+	int floor_ret;
+	u32 last_floor;
+	unsigned int floor_calls;
+};
+
+static struct apple_clpc_cpg_test_state *apple_clpc_cpg_test_ctx;
+
+static int apple_clpc_cpg_fake_floor_update(struct apple_clpc *clpc, u32 floor)
+{
+	struct apple_clpc_cpg_test_state *st = apple_clpc_cpg_test_ctx;
+
+	st->floor_calls++;
+	st->last_floor = floor;
+	return st->floor_ret;
+}
+
+static u64 apple_clpc_cpg_fake_readq(void __iomem *reg)
+{
+	struct apple_clpc_cpg_test_state *st = apple_clpc_cpg_test_ctx;
+
+	st->reads++;
+	return *(u64 *)(__force void *)reg;
+}
+
+static void apple_clpc_cpg_fake_writeq(u64 val, void __iomem *reg)
+{
+	struct apple_clpc_cpg_test_state *st = apple_clpc_cpg_test_ctx;
+
+	st->writes++;
+	*(u64 *)(__force void *)reg = val;
+}
+
+static void apple_clpc_cpg_keepalive_transitions_test(struct kunit *test)
+{
+	struct apple_clpc_cpg_test_state st = {
+		.regs = { 0x056000fcULL, 0x056000fcULL },
+	};
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	apple_clpc_cpg_test_ctx = &st;
+	kunit_activate_static_stub(test, apple_clpc_cpg_readq,
+				   apple_clpc_cpg_fake_readq);
+	kunit_activate_static_stub(test, apple_clpc_cpg_writeq,
+				   apple_clpc_cpg_fake_writeq);
+
+	clpc->nr_cpg_regs = 2;
+	clpc->cpg_regs[0] = (__force void __iomem *)&st.regs[0];
+	clpc->cpg_regs[1] = (__force void __iomem *)&st.regs[1];
+
+	/* Boot init: hardware already has BIT(0)=0 -> reads both, writes 0. */
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
+	KUNIT_EXPECT_EQ(test, st.reads, 2U);
+	KUNIT_EXPECT_EQ(test, st.writes, 0U);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_synced);
+	KUNIT_EXPECT_EQ(test, clpc->cpg_keepalive_transitions, 0ULL);
+
+	/* dcs == 0 while already synced inactive -> idempotent no-op. */
+	apple_clpc_cpg_keepalive_sync(clpc, 0);
+	KUNIT_EXPECT_EQ(test, st.reads, 2U);
+	KUNIT_EXPECT_EQ(test, st.writes, 0U);
+
+	/* dcs 0 -> 1 asserts BIT(0) on both clusters, preserving [63:1]. */
+	apple_clpc_cpg_keepalive_sync(clpc, 1);
+	KUNIT_EXPECT_EQ(test, st.reads, 4U);
+	KUNIT_EXPECT_EQ(test, st.writes, 2U);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fdULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fdULL);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_active);
+	KUNIT_EXPECT_EQ(test, clpc->cpg_keepalive_transitions, 1ULL);
+
+	/* dcs 1 -> 5 -> 5 stays active with zero MMIO accesses. */
+	apple_clpc_cpg_keepalive_sync(clpc, 5);
+	apple_clpc_cpg_keepalive_sync(clpc, 5);
+	KUNIT_EXPECT_EQ(test, st.reads, 4U);
+	KUNIT_EXPECT_EQ(test, st.writes, 2U);
+	KUNIT_EXPECT_EQ(test, clpc->cpg_keepalive_transitions, 1ULL);
+
+	/* Simulate hardware upper status bits changing while active. */
+	st.regs[0] = 0x078000fdULL;
+	st.regs[1] = 0x078000fdULL;
+
+	/* dcs 5 -> 0 clears BIT(0) while preserving live upper [63:1]. */
+	apple_clpc_cpg_keepalive_sync(clpc, 0);
+	KUNIT_EXPECT_EQ(test, st.reads, 6U);
+	KUNIT_EXPECT_EQ(test, st.writes, 4U);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x078000fcULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x078000fcULL);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+	KUNIT_EXPECT_EQ(test, clpc->cpg_keepalive_transitions, 2ULL);
+
+	/* Re-asserting under dcs=5 restores BIT(0) on the updated upper bits. */
+	apple_clpc_cpg_keepalive_sync(clpc, 5);
+	KUNIT_EXPECT_EQ(test, st.reads, 8U);
+	KUNIT_EXPECT_EQ(test, st.writes, 6U);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x078000fdULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x078000fdULL);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_active);
+	KUNIT_EXPECT_EQ(test, clpc->cpg_keepalive_transitions, 3ULL);
+
+	apple_clpc_cpg_test_ctx = NULL;
+}
+
+static void apple_clpc_cpg_keepalive_suspend_resume_test(struct kunit *test)
+{
+	struct apple_clpc_cpg_test_state st = {
+		.regs = { 0x056000fcULL, 0x056000fcULL },
+	};
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	apple_clpc_cpg_test_ctx = &st;
+	kunit_activate_static_stub(test, apple_clpc_cpg_readq,
+				   apple_clpc_cpg_fake_readq);
+	kunit_activate_static_stub(test, apple_clpc_cpg_writeq,
+				   apple_clpc_cpg_fake_writeq);
+
+	clpc->nr_cpg_regs = 2;
+	clpc->cpg_regs[0] = (__force void __iomem *)&st.regs[0];
+	clpc->cpg_regs[1] = (__force void __iomem *)&st.regs[1];
+
+	/* Active load sets BIT(0) = 1. */
+	apple_clpc_cpg_keepalive_sync(clpc, 5);
+	KUNIT_EXPECT_EQ(test, st.regs[0] & APPLE_CLPC_CPG_PERF_BIT, 1ULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1] & APPLE_CLPC_CPG_PERF_BIT, 1ULL);
+
+	/* Suspend/halt clears BIT(0) = 0 and invalidates shadow. */
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
+	clpc->cpg_keepalive_synced = false;
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fcULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fcULL);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_synced);
+
+	/* Simulate S2R resume where hardware comes back with stale BIT(0)=1. */
+	st.regs[0] = 0x056000fdULL;
+	st.regs[1] = 0x056000fdULL;
+	clpc->cpg_keepalive_synced = false;
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fcULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fcULL);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_synced);
+
+	/* Post-resume load cleanly re-asserts BIT(0)=1. */
+	apple_clpc_cpg_keepalive_sync(clpc, 2);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fdULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fdULL);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_active);
+
+	apple_clpc_cpg_test_ctx = NULL;
+}
+
+static void apple_clpc_cpg_keepalive_absent_test(struct kunit *test)
+{
+	struct apple_clpc_cpg_test_state st = {};
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	apple_clpc_cpg_test_ctx = &st;
+	kunit_activate_static_stub(test, apple_clpc_cpg_readq,
+				   apple_clpc_cpg_fake_readq);
+	kunit_activate_static_stub(test, apple_clpc_cpg_writeq,
+				   apple_clpc_cpg_fake_writeq);
+
+	/* Absent DT property (nr_cpg_regs == 0): 100% no-op everywhere. */
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
+	apple_clpc_cpg_keepalive_sync(clpc, 0);
+	apple_clpc_cpg_keepalive_sync(clpc, 1);
+	apple_clpc_cpg_keepalive_sync(clpc, 5);
+	apple_clpc_cpg_keepalive_sync(clpc, 0);
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
+	KUNIT_EXPECT_EQ(test, st.reads, 0U);
+	KUNIT_EXPECT_EQ(test, st.writes, 0U);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_synced);
+	KUNIT_EXPECT_EQ(test, clpc->cpg_keepalive_transitions, 0ULL);
+
+	apple_clpc_cpg_test_ctx = NULL;
+}
+
+static void apple_clpc_cpg_keepalive_floor_reject_test(struct kunit *test)
+{
+	struct apple_clpc_cpg_test_state st = {
+		.regs = { 0x056000fcULL, 0x056000fcULL },
+	};
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_ane ane = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	KUNIT_ASSERT_TRUE(test, alloc_cpumask_var(&clpc->covered, GFP_KERNEL));
+	cpumask_copy(clpc->covered, cpu_possible_mask);
+	spin_lock_init(&ane.lock);
+
+	clpc->hw = &apple_clpc_hw_t8132;
+	clpc->has_pmc = true;
+	clpc->stopped = true;
+	clpc->ane = &ane;
+	clpc->ane_states[APPLE_CLPC_DCS] = 1;
+	clpc->nr_cpg_regs = 2;
+	clpc->cpg_regs[0] = (__force void __iomem *)&st.regs[0];
+	clpc->cpg_regs[1] = (__force void __iomem *)&st.regs[1];
+
+	apple_clpc_cpg_test_ctx = &st;
+	kunit_activate_static_stub(test, apple_clpc_cpg_readq,
+				   apple_clpc_cpg_fake_readq);
+	kunit_activate_static_stub(test, apple_clpc_cpg_writeq,
+				   apple_clpc_cpg_fake_writeq);
+	kunit_activate_static_stub(test, apple_clpc_floor_update,
+				   apple_clpc_cpg_fake_floor_update);
+
+	apple_clpc_cpg_keepalive_set(clpc, false, true);
+
+	/* Rejected 0 -> 1 floor write leaves keep-alive bits clear. */
+	apple_clpc_ane_set_active(&ane, true);
+	st.floor_ret = -EIO;
+	apple_clpc_sample(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 1U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fcULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fcULL);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+
+	/* Subsequent accepted 0 -> 1 floor write asserts both bits. */
+	st.floor_ret = 0;
+	apple_clpc_sample(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 2U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 1UL);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fdULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fdULL);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_active);
+
+	/* Rejected 1 -> 0 floor write keeps both bits asserted. */
+	apple_clpc_ane_set_active(&ane, false);
+	clpc->vote[APPLE_CLPC_DCS].last_demand =
+		jiffies - msecs_to_jiffies(APPLE_CLPC_HOLD_MS) - 1;
+	st.floor_ret = -EIO;
+	apple_clpc_sample(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 3U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 2UL);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fdULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fdULL);
+	KUNIT_EXPECT_TRUE(test, clpc->cpg_keepalive_active);
+
+	/* Subsequent accepted 1 -> 0 floor write clears both bits. */
+	st.floor_ret = 0;
+	apple_clpc_sample(clpc);
+	KUNIT_EXPECT_EQ(test, st.floor_calls, 4U);
+	KUNIT_EXPECT_EQ(test, clpc->update_errors, 2UL);
+	KUNIT_EXPECT_EQ(test, st.regs[0], 0x056000fcULL);
+	KUNIT_EXPECT_EQ(test, st.regs[1], 0x056000fcULL);
+	KUNIT_EXPECT_FALSE(test, clpc->cpg_keepalive_active);
+
+	apple_clpc_cpg_test_ctx = NULL;
+	free_cpumask_var(clpc->covered);
+}
+
 static struct kunit_case apple_clpc_cases[] = {
 	KUNIT_CASE(apple_clpc_cpu_busy_floor_test),
+	KUNIT_CASE(apple_clpc_cpg_keepalive_transitions_test),
+	KUNIT_CASE(apple_clpc_cpg_keepalive_suspend_resume_test),
+	KUNIT_CASE(apple_clpc_cpg_keepalive_absent_test),
+	KUNIT_CASE(apple_clpc_cpg_keepalive_floor_reject_test),
 	KUNIT_CASE(apple_clpc_ane_demand_hold_test),
 	KUNIT_CASE(apple_clpc_ane_states_test),
 	KUNIT_CASE(apple_clpc_ane_cluster_test),

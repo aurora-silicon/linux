@@ -228,6 +228,7 @@ nvbios_volt_psv_parse(struct nvkm_bios *bios, struct nvbios_volt_psv *info)
 	bool found = false;
 
 	memset(info, 0x00, sizeof(*info));
+	info->rel_vfe_idx = 0xff;
 
 	if (bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
 	    bit_P.length < 0x70)
@@ -292,6 +293,7 @@ nvbios_volt_psv_parse(struct nvkm_bios *bios, struct nvbios_volt_psv *info)
 		}
 	}
 
+	info->rel_vfe_idx = rel_idx;
 	nvbios_vfe_3x_equ_bounds(bios, rel_idx, &info->rel_min_uv,
 				 &info->rel_max_uv);
 	if (vmin_idx != 0xff) {
