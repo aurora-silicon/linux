@@ -23,14 +23,14 @@ Verifies:
    `Firmware::advance_m5_render_pair()` (`mod.rs`):
    - Reserve/validate the outer ring slots, `HardwareSubmission::advance_pair`,
      and the fragment stamp view BEFORE `commit_accounting()`.
-   - Issue `fence(Ordering::SeqCst)` then `submit_m5_work(&submission)`.
-   - After `submit_m5_work`, perform an ordered `m5_host_powered()` readback,
+   - Issue `fence(Ordering::SeqCst)` then `submit_m5_work_held(&submission)`.
+   - After `submit_m5_work_held`, perform an ordered `m5_host_powered()` readback,
      `fence(Ordering::SeqCst)`, and re-read the fragment completion stamp:
      - If `powered && !stamp_covers(frag_stamp, previous_published)` -> return
        `Ok(None)` without touching the outer ring.
      - Otherwise (hardware finished `previous_published` or power-gated in the
        race window) -> prepare the two reserved outer slots WITHOUT calling
-       `submit_m5_work` again and return `Ok(Some(next))`.
+       `submit_m5_work_held` again and return `Ok(Some(next))`.
 4. `DirectHost::finish_host_only_pair()` (`runtime/render/direct.rs`) and
    `Host::finish_host_only_pair()` (`runtime/render.rs`) record M5 submission
    history and release locks/registration without calling `.notify(`.
@@ -176,7 +176,7 @@ def build_harness(mutation=None):
             'HardwareSubmission::advance_pair(',
             'let _ = self.stamp(fragment.qid)?;',
             'commit_accounting()?;',
-            'regs.submit_m5_work(&submission)?;',
+            'regs.submit_m5_work_held(&submission)?;',
             'let powered = regs.m5_host_powered()?;',
             'let frag_stamp = self.stamp(fragment.qid)?;',
             '!super::queue::render::retirement::stamp_covers(frag_stamp, previous_published)',
@@ -185,7 +185,8 @@ def build_harness(mutation=None):
             'Ok(Some(room.next))',
         )
         and port_adv.count('fence(Ordering::SeqCst);') == 2
-        and port_adv.count('submit_m5_work(') == 1
+        and port_adv.count('submit_m5_work_held(') == 1
+        and 'submit_m5_work(' not in port_adv
         and 'ring.producer' not in port_adv
     )
 
@@ -196,7 +197,7 @@ def build_harness(mutation=None):
             'HardwareSubmission::advance_pair(records[0].qid, records[1].qid)?;',
             'let stamp_word = self.init.stamp(records[0].qid)?;',
             'commit_accounting()?;',
-            'self.bridge.regs.submit_m5_work(&submission)?;',
+            'self.bridge.regs.submit_m5_work_held(&submission)?;',
             'let powered = self.bridge.regs.m5_host_powered()?;',
             'let frag_stamp = stamp_word.load(Ordering::Relaxed);',
             'core::sync::atomic::fence(Ordering::Acquire);',
@@ -206,7 +207,8 @@ def build_harness(mutation=None):
             'Ok(Some(pair.next()))',
         )
         and mod_adv.count('core::sync::atomic::fence(Ordering::SeqCst);') == 2
-        and mod_adv.count('submit_m5_work(') == 1
+        and mod_adv.count('submit_m5_work_held(') == 1
+        and 'submit_m5_work(' not in mod_adv
     )
 
     direct_ok = (
@@ -324,8 +326,8 @@ fn main() {{
     assert!({str(powered_ok).lower()}, "G17Resources::m5_host_powered must use ordered try_read32 on G17_HOST_IRQ_SUMMARY");
     assert!({str(publish_guard_ok).lower()}, "Pair::publish must separate sparse_inner from try_host_only and pass previous_published");
     assert!({str(announce_ok).lower()}, "Pair::announce_publication must expose+notify on Some(outer) and finish_host_only_pair on None");
-    assert!({str(port_adv_ok).lower()}, "Port::advance_m5_render_pair must validate upfront, submit_m5_work once, recheck m5_host_powered+stamp, and fall back to reserved outer slots");
-    assert!({str(mod_adv_ok).lower()}, "Firmware::advance_m5_render_pair must reserve m5_work_pair upfront, submit_m5_work once, recheck m5_host_powered+stamp, and fall back via pair.prepare()");
+    assert!({str(port_adv_ok).lower()}, "Port::advance_m5_render_pair must validate upfront, submit_m5_work_held once, recheck m5_host_powered+stamp, and fall back to reserved outer slots");
+    assert!({str(mod_adv_ok).lower()}, "Firmware::advance_m5_render_pair must reserve m5_work_pair upfront, submit_m5_work_held once, recheck m5_host_powered+stamp, and fall back via pair.prepare()");
     assert!({str(direct_ok).lower()}, "DirectHost host-only path must forward room+previous_published and skip port.notify on host-only finish");
     assert!({str(rt_ok).lower()}, "Firmware Host host-only path must guard m5_registration, forward cursors+previous_published, and skip primary.notify on host-only finish");
 

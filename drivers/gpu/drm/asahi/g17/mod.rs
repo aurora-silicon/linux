@@ -924,9 +924,10 @@ impl Firmware {
     }
 
     /// Both outer slots and their capacity are checked before any host-port
-    /// write. The host command port needs no core power, and its transaction
-    /// fails only once the register mapping is gone; the error propagates.
-    /// After a successful transaction, publication is infallible.
+    /// write. Core gating is held off across the host-port transaction via
+    /// `submit_m5_work_held`, which fails only once the register mapping is
+    /// gone; the error propagates. After a successful transaction, publication
+    /// is infallible.
     fn submit_m5_render_pair(
         &mut self,
         priority: u8,
@@ -940,16 +941,16 @@ impl Firmware {
         let pair = self.init.m5_work_pair(priority, &records[0], &records[1], cursors)?;
         pair.prepare();
         commit_accounting()?;
-        self.bridge.regs.submit_m5_work(submission)?;
+        self.bridge.regs.submit_m5_work_held(submission)?;
         publish_inner();
         Ok(if deferred { pair.next() } else { pair.publish() })
     }
 
     /// Commits accounting and advances an installed M5 render pair directly through the
-    /// host command port. Reserves the two outer work-ring slots upfront so that if the
-    /// post-MMIO SGX power and fragment-stamp confirmation shows hardware may have drained
-    /// or power-gated during the window, fallback prepares the reserved slots without
-    /// failing or repeating the host-port write.
+    /// host command port, holding off core gating across the transaction. Reserves the two
+    /// outer work-ring slots upfront so that if the post-MMIO SGX power and fragment-stamp
+    /// confirmation shows hardware may have drained or power-gated during the window,
+    /// fallback prepares the reserved slots without failing or repeating the host-port write.
     fn advance_m5_render_pair(
         &mut self,
         priority: u8,
@@ -966,7 +967,7 @@ impl Firmware {
         let stamp_word = self.init.stamp(records[0].qid)?;
         commit_accounting()?;
         core::sync::atomic::fence(Ordering::SeqCst);
-        self.bridge.regs.submit_m5_work(&submission)?;
+        self.bridge.regs.submit_m5_work_held(&submission)?;
         let powered = self.bridge.regs.m5_host_powered()?;
         core::sync::atomic::fence(Ordering::SeqCst);
         let frag_stamp = stamp_word.load(Ordering::Relaxed);
