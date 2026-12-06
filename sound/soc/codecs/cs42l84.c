@@ -70,6 +70,7 @@ struct cs42l84_private {
 	struct cs42l84_remote_edge remote_held[CS42L84_REMOTE_HELD_MAX];
 	unsigned int remote_held_count;
 	struct delayed_work remote_poll_work;
+	struct work_struct resume_work;
 	bool hp_adc_up_pending;
 	bool sleep_reset;
 };
@@ -351,6 +352,8 @@ static const struct snd_soc_dapm_route cs42l84_audio_map[] = {
 	{"SDOUT1", NULL, "BCLK"},
 };
 
+static void cs42l84_sync_plug(struct cs42l84_private *cs42l84);
+
 static int cs42l84_set_jack(struct snd_soc_component *component, struct snd_soc_jack *jk, void *d)
 {
 	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
@@ -358,6 +361,8 @@ static int cs42l84_set_jack(struct snd_soc_component *component, struct snd_soc_
 	/* Prevent race with interrupt handler */
 	guard(mutex)(&cs42l84->irq_lock);
 	cs42l84->jack = jk;
+	if (jk && !cs42l84->sleep_reset)
+		cs42l84_sync_plug(cs42l84);
 	snd_soc_jack_report(jk, cs42l84->hs_type, SND_JACK_HEADSET);
 
 	return 0;
@@ -1146,6 +1151,81 @@ static void cs42l84_set_interrupt_masks(struct cs42l84_private *cs42l84,
 			val);
 }
 
+/* The caller holds irq_lock. Ring-detect boards leave tip sense masked. */
+static u8 cs42l84_plug_state(struct cs42l84_private *cs42l84, unsigned int reg)
+{
+	if (cs42l84->ring_detect)
+		return FIELD_GET(CS42L84_RS_PLUG | CS42L84_RS_UNPLUG, reg);
+
+	return FIELD_GET(CS42L84_TS_PLUG | CS42L84_TS_UNPLUG, reg);
+}
+
+static void cs42l84_clear_jack(struct cs42l84_private *cs42l84)
+{
+	cs42l84_revert_hs(cs42l84);
+	cs42l84->hs_type = 0;
+	snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
+	cs42l84_set_interrupt_masks(cs42l84, cs42l84->ring_detect ?
+			CS42L84_TS_PLUG | CS42L84_TS_UNPLUG :
+			CS42L84_RS_PLUG | CS42L84_RS_UNPLUG);
+}
+
+static void cs42l84_detect_stable_plug(struct cs42l84_private *cs42l84)
+{
+	unsigned int reg;
+	u8 state = CS42L84_TRANS;
+
+	cs42l84_detect_hs(cs42l84);
+	if (!regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+		state = cs42l84_plug_state(cs42l84, reg);
+
+	if (state != CS42L84_PLUG) {
+		cs42l84->tip_state = state;
+		cs42l84->ring_state = cs42l84->ring_detect ? state : CS42L84_UNPLUG;
+		cs42l84_clear_jack(cs42l84);
+		return;
+	}
+
+	if (!cs42l84->ring_detect)
+		cs42l84_set_interrupt_masks(cs42l84, 0);
+}
+
+/* Reconcile an attach or wake even when no interrupt was delivered. */
+static void cs42l84_sync_plug(struct cs42l84_private *cs42l84)
+{
+	unsigned int reg;
+	u8 state;
+
+	if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+		return;
+
+	state = cs42l84_plug_state(cs42l84, reg);
+	if (state == CS42L84_TRANS)
+		return;
+
+	if (cs42l84->ring_detect)
+		cs42l84->ring_state = state;
+	if (state == CS42L84_PLUG &&
+	    (cs42l84->tip_state != state || !cs42l84->hs_type)) {
+		cs42l84->tip_state = state;
+		cs42l84_detect_stable_plug(cs42l84);
+	} else if (state == CS42L84_UNPLUG &&
+		   (cs42l84->tip_state != state || cs42l84->hs_type)) {
+		cs42l84->tip_state = state;
+		cs42l84->ring_state = state;
+		cs42l84_clear_jack(cs42l84);
+	}
+}
+
+static void cs42l84_resume_work(struct work_struct *work)
+{
+	struct cs42l84_private *cs42l84 =
+		container_of(work, struct cs42l84_private, resume_work);
+
+	guard(mutex)(&cs42l84->irq_lock);
+	cs42l84_sync_plug(cs42l84);
+}
+
 static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 {
 	struct cs42l84_private *cs42l84 = (struct cs42l84_private *)data;
@@ -1175,7 +1255,8 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 		 * asserted for good.
 		 */
 		regmap_read(cs42l84->regmap, CS42L84_REMOTE_BUTTON_STATUS1, &reg);
-		regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
+		if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+			return IRQ_HANDLED;
 		current_ring_state = (((char)reg) &
 		      (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
 		      CS42L84_RS_PLUG_SHIFT;
@@ -1186,7 +1267,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 		case CS42L84_PLUG:
 			dev_dbg(cs42l84->dev, "Plug event (ring sense)\n");
 			cs42l84->tip_state = CS42L84_PLUG;
-			cs42l84_detect_hs(cs42l84);
+			cs42l84_detect_stable_plug(cs42l84);
 			break;
 		case CS42L84_UNPLUG:
 			dev_dbg(cs42l84->dev, "Unplug event (ring sense)\n");
@@ -1209,7 +1290,8 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 	 */
 
 	if ((~masks[0]) & irq_params_table[0].mask) {
-		regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
+		if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+			return IRQ_HANDLED;
 
 		current_tip_state = (((char) reg) &
 		      (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
@@ -1220,28 +1302,7 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 			switch (current_tip_state) {
 			case CS42L84_PLUG:
 				dev_dbg(cs42l84->dev, "Plug event\n");
-
-				cs42l84_detect_hs(cs42l84);
-
-				/*
-				 * Check the tip sense status again, and possibly invalidate
-				 * the detection result
-				 *
-				 * Thanks to debounce, this should reliably indicate if the tip
-				 * was disconnected at any point during the detection procedure.
-				 */
-				regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg);
-				current_tip_state = (((char) reg) &
-				      (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
-				      CS42L84_TS_PLUG_SHIFT;
-				if (current_tip_state != CS42L84_PLUG) {
-					dev_dbg(cs42l84->dev, "Wobbly connection, detection invalidated\n");
-					cs42l84->tip_state = CS42L84_UNPLUG;
-					cs42l84_revert_hs(cs42l84);
-				}
-
-				/* Unmask ring sense interrupts */
-				cs42l84_set_interrupt_masks(cs42l84, 0);
+				cs42l84_detect_stable_plug(cs42l84);
 				break;
 			case CS42L84_UNPLUG:
 				cs42l84->ring_state = CS42L84_UNPLUG;
@@ -1269,7 +1330,8 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 		      (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
 		      CS42L84_RS_PLUG_SHIFT;
 
-		if (current_ring_state != cs42l84->ring_state) {
+		if (cs42l84->tip_state == CS42L84_PLUG &&
+		    current_ring_state != cs42l84->ring_state) {
 			cs42l84->ring_state = current_ring_state;
 			if (current_ring_state == CS42L84_PLUG)
 				cs42l84_detect_hs(cs42l84);
@@ -1412,6 +1474,11 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	if (ret)
 		return ret;
 
+	ret = devm_work_autocancel(&i2c_client->dev, &cs42l84->resume_work,
+				   cs42l84_resume_work);
+	if (ret)
+		return ret;
+
 	/* Reset the Device */
 	cs42l84->reset_gpio = devm_gpiod_get_optional(&i2c_client->dev,
 		"reset", GPIOD_OUT_LOW);
@@ -1544,6 +1611,7 @@ static void cs42l84_i2c_remove(struct i2c_client *i2c_client)
 	if (i2c_client->irq)
 		free_irq(i2c_client->irq, cs42l84);
 
+	cancel_work_sync(&cs42l84->resume_work);
 	cancel_delayed_work_sync(&cs42l84->remote_poll_work);
 
 	gpiod_set_value_cansleep(cs42l84->reset_gpio, 0);
@@ -1726,6 +1794,7 @@ static int cs42l84_suspend(struct device *dev)
 	struct i2c_client *i2c_client = to_i2c_client(dev);
 	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
 
+	cancel_work_sync(&cs42l84->resume_work);
 	if (!pm_suspend_via_firmware() &&
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return 0;
@@ -1757,8 +1826,10 @@ static int cs42l84_resume(struct device *dev)
 	unsigned int reg;
 	int ret, devid;
 
-	if (!cs42l84->sleep_reset)
+	if (!cs42l84->sleep_reset) {
+		queue_work(system_freezable_wq, &cs42l84->resume_work);
 		return 0;
+	}
 
 	mutex_lock(&cs42l84->irq_lock);
 
