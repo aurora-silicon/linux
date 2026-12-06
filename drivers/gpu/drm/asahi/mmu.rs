@@ -1748,6 +1748,125 @@ impl TimestampMapping {
 /// An object mapping into a [`Vm`], which reserves the address range from use by other mappings.
 pub(crate) struct KernelMapping(ManuallyDrop<mm::Node<(), KernelMappingInner>>);
 
+/// A NEO GPU's lower dynamic range once split ([`Uat::split_lower_window`]). Pool windows are
+/// placed from its start upward; the small canonical lower objects from its end downward, in a
+/// band that only grows: by the queue-identity objects at boot and by each computing owner's
+/// budget ([`Uat::reserve_lower_budget`]). No window enters the band.
+struct LowerLedger {
+    windows: mm::Allocator<(), ()>,
+    /// Where the range starts: windows go up from here.
+    start: u64,
+    /// Where the band starts: windows end at or below it.
+    floor: u64,
+    /// Band bytes no budget holds (given back by closed owners), used before the band grows.
+    spare: u64,
+    window_bytes: u64,
+    /// Requests refused for lack of a contiguous hole while enough bytes were free.
+    refused_fragmented: u64,
+}
+
+/// A span of the lower range below the band ([`Uat::reserve_lower_window`]) that only its owner
+/// places into, in the kernel lower VM and at the same addresses in its aliases' VMs. Dropping it
+/// gives the span back; the owner drops its mappings there first. The node is `None` only while
+/// it is dropped.
+pub(crate) struct LowerWindow(Option<mm::Node<(), ()>>, Arc<UatInner>);
+
+impl LowerWindow {
+    pub(crate) fn range(&self) -> Range<u64> {
+        self.0.as_ref().map_or(0..0, |node| node.start()..node.start() + node.size())
+    }
+}
+
+impl Drop for LowerWindow {
+    fn drop(&mut self) {
+        // Under the ledger lock, as a reservation: see LowerLedger::release_window.
+        let mut lower = self.1.lower.lock();
+        let Some(node) = self.0.take() else { return };
+        match Option::as_mut(&mut *lower) {
+            Some(ledger) => ledger.release_window(node),
+            None => drop(node),
+        }
+    }
+}
+
+impl LowerLedger {
+    /// `range` split with a band of `fixed_bytes` at its end.
+    fn new(range: Range<u64>, fixed_bytes: u64) -> Result<Self> {
+        let floor = range.end.checked_sub(fixed_bytes).filter(|&floor| floor > range.start).ok_or(EINVAL)?;
+        Ok(Self {
+            windows: mm::Allocator::new(range.start, range.end - range.start, ())?,
+            start: range.start,
+            floor,
+            spare: 0,
+            window_bytes: 0,
+            refused_fragmented: 0,
+        })
+    }
+
+    /// A window of `size` bytes below the band, lowest hole first: ENOSPC when no hole is left,
+    /// counted as fragmentation when enough bytes are free.
+    fn reserve_window(&mut self, size: u64) -> Result<mm::Node<(), ()>> {
+        let floor = self.floor;
+        match self.windows.insert_node_in_range((), size, UAT_PGSZ as u64, 0, self.start, floor, mm::InsertMode::Low) {
+            Ok(node) => {
+                self.window_bytes += size;
+                Ok(node)
+            }
+            Err(error) => {
+                if floor - self.start - self.window_bytes >= size {
+                    self.refused_fragmented += 1;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Gives a window back: its node and its bytes together, so a reservation never sees the
+    /// bytes free while the node still holds the span, which it would refuse and count as
+    /// fragmentation.
+    fn release_window(&mut self, node: mm::Node<(), ()>) {
+        let size = node.size();
+        drop(node);
+        self.window_bytes -= size;
+    }
+
+    /// `bytes` of the band for an owner, from spare band bytes first, else grown down into space
+    /// no window holds: ENOSPC when a window sits there or the range is used up. Returns the
+    /// band's new start if it grew.
+    fn reserve_budget(&mut self, bytes: u64) -> Result<Option<u64>> {
+        if self.spare >= bytes {
+            self.spare -= bytes;
+            return Ok(None);
+        }
+        let floor = self.floor.checked_sub(bytes - self.spare).filter(|&floor| floor >= self.start).ok_or(ENOSPC)?;
+        if self.windows.first_overlap(floor..self.floor)?.is_some() {
+            if floor - self.start >= self.window_bytes {
+                self.refused_fragmented += 1;
+            }
+            return Err(ENOSPC);
+        }
+        self.spare = 0;
+        self.floor = floor;
+        Ok(Some(floor))
+    }
+
+    /// A closed owner's budget stays in the band, for the next owner.
+    fn release_budget(&mut self, bytes: u64) {
+        self.spare += bytes;
+    }
+}
+
+/// A computing owner's share of the band ([`Uat::reserve_lower_budget`]), held until it closes.
+pub(crate) struct LowerBudget(u64, Arc<UatInner>);
+
+impl Drop for LowerBudget {
+    fn drop(&mut self) {
+        if let Some(ledger) = Option::as_mut(&mut *self.1.lower.lock()) {
+            ledger.release_budget(self.0);
+        }
+    }
+}
+
 impl KernelMapping {
     /// Returns the IOVA base of this mapping
     pub(crate) fn iova(&self) -> u64 {
@@ -2304,6 +2423,11 @@ struct UatInner {
     quirks: UatQuirks,
     /// No-map reserved regions holding firmware tables (`UatQuirks::reserved_tables`).
     reserved: Option<Arc<pgtable::ReservedTables>>,
+    /// The lower dynamic range once split ([`Uat::split_lower_window`]).
+    #[pin]
+    lower: Mutex<Option<LowerLedger>>,
+    /// Where its band of small objects starts ([`LowerLedger::floor`]); zero before the split.
+    lower_floor: AtomicU64,
     #[pin]
     shared: Mutex<UatShared>,
     #[pin]
@@ -3921,6 +4045,8 @@ impl Uat {
                 clean_poc: true,
                 reserved: None,
                 quirks: UatQuirks::DEFAULT,
+                lower <- new_mutex!(None, "lower_ledger"),
+                lower_floor: AtomicU64::new(0),
                 handoff_flush <- pin_init::pin_init_array_from_fn(|i| {
                     new_mutex!(HandoffFlush(&handoff.flush[i]), "handoff_flush")
                 }),
@@ -4385,6 +4511,63 @@ impl Uat {
         pool_window(self.is_m5(), self.inner.quirks.narrow_pool_window)
     }
 
+    /// Splits the lower dynamic range once, before any client: a band of `fixed_bytes` at its end
+    /// takes the small canonical lower objects bound to queue identities
+    /// ([`Self::kernel_lower_misc_range`]); windows ([`Self::reserve_lower_window`]) and computing
+    /// owners' budgets ([`Self::reserve_lower_budget`]) share the rest as they come.
+    pub(crate) fn split_lower_window(&self, fixed_bytes: u64) -> Result {
+        let ledger = LowerLedger::new(self.kernel_lower_dynamic_range(), fixed_bytes)?;
+        let floor = ledger.floor;
+        let mut lower = self.inner.lower.lock();
+        if lower.is_some() {
+            return Err(EBUSY);
+        }
+        *lower = Some(ledger);
+        self.inner.lower_floor.store(floor, Ordering::Release);
+        Ok(())
+    }
+
+    /// Where the small canonical lower objects go: the band at the end of the lower dynamic range
+    /// once it is split ([`Self::split_lower_window`]), all of it before. The band only grows.
+    pub(crate) fn kernel_lower_misc_range(&self) -> Range<u64> {
+        let range = self.kernel_lower_dynamic_range();
+        match self.inner.lower_floor.load(Ordering::Acquire) {
+            0 => range,
+            floor => floor..range.end,
+        }
+    }
+
+    /// Reserves `size` bytes below the band for one owner, lowest hole first, without mapping
+    /// anything: ENOSPC when no hole is left. Nothing else is placed there while the window lives.
+    pub(crate) fn reserve_lower_window(&self, size: u64) -> Result<LowerWindow> {
+        if size == 0 || size % UAT_PGSZ as u64 != 0 {
+            return Err(EINVAL);
+        }
+        let mut lower = self.inner.lower.lock();
+        let ledger = Option::as_mut(&mut *lower).ok_or(ENODEV)?;
+        Ok(LowerWindow(Some(ledger.reserve_window(size)?), self.inner.clone()))
+    }
+
+    /// Takes `bytes` of the band for a computing owner's small objects, growing the band down into
+    /// space no window holds: ENOSPC when a window sits there or the range is used up. Given back
+    /// to the band (not to windows) when dropped.
+    pub(crate) fn reserve_lower_budget(&self, bytes: u64) -> Result<LowerBudget> {
+        let mut lower = self.inner.lower.lock();
+        let ledger = Option::as_mut(&mut *lower).ok_or(ENODEV)?;
+        if let Some(floor) = ledger.reserve_budget(bytes)? {
+            self.inner.lower_floor.store(floor, Ordering::Release);
+        }
+        Ok(LowerBudget(bytes, self.inner.clone()))
+    }
+
+    /// The split's state for the capacity snapshot: band start, spare band bytes, window bytes and
+    /// fragmentation refusals.
+    pub(crate) fn lower_ledger(&self) -> Option<(u64, u64, u64, u64)> {
+        self.inner.lower.lock().as_ref().map(|ledger| {
+            (ledger.floor, ledger.spare, ledger.window_bytes, ledger.refused_fragmented)
+        })
+    }
+
     /// Where client VMs of this UAT place their private aliases ([`Vm::client_private_range`]).
     pub(crate) fn client_private_range(&self) -> Range<u64> {
         client_private_range(self.is_m5(), self.inner.quirks.narrow_pool_window)
@@ -4551,6 +4734,8 @@ impl Uat {
                 clean_poc: quirks.clean_tables,
                 quirks,
                 reserved,
+                lower <- new_mutex!(None, "lower_ledger"),
+                lower_floor: AtomicU64::new(0),
                 handoff_flush <- pin_init::pin_init_array_from_fn(|i| {
                     new_mutex!(HandoffFlush(&handoff.flush[i]), "handoff_flush")
                 }),
@@ -4804,6 +4989,87 @@ pub(crate) fn pick_returned(
         }
     }
     best.map(|id| (id, true)).or(waiting.map(|id| (id, false)))
+}
+
+#[kernel::macros::kunit_tests(asahi_mmu_lower_ledger)]
+mod lower_ledger_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+    const BASE: u64 = 1 << 30;
+
+    /// 100 MiB from `BASE`, with a 10 MiB band at its end.
+    fn ledger() -> Result<LowerLedger> {
+        LowerLedger::new(BASE..BASE + 100 * MIB, 10 * MIB)
+    }
+
+    #[test]
+    fn windows_go_lowest_first_and_never_into_the_band() -> Result {
+        assert_eq!(LowerLedger::new(BASE..BASE + 10 * MIB, 10 * MIB).err(), Some(EINVAL));
+        let mut ledger = ledger()?;
+        assert_eq!(ledger.floor, BASE + 90 * MIB);
+        let a = ledger.reserve_window(40 * MIB)?;
+        let b = ledger.reserve_window(40 * MIB)?;
+        assert_eq!((a.start(), b.start()), (BASE, BASE + 40 * MIB));
+        // 10 MiB are left below the band: no 20 MiB window, and not for want of a hole.
+        assert_eq!(ledger.reserve_window(20 * MIB).err(), Some(ENOSPC));
+        assert_eq!(ledger.refused_fragmented, 0);
+        let c = ledger.reserve_window(10 * MIB)?;
+        assert_eq!(c.start() + c.size(), ledger.floor);
+        assert_eq!(ledger.window_bytes, 90 * MIB);
+        Ok(())
+    }
+
+    #[test]
+    fn a_given_back_window_is_reused_and_holes_count_as_fragmentation() -> Result {
+        let mut ledger = ledger()?;
+        let a = ledger.reserve_window(30 * MIB)?;
+        let b = ledger.reserve_window(30 * MIB)?;
+        let c = ledger.reserve_window(30 * MIB)?;
+        let start = b.start();
+        // Node and bytes go back together: the span is free for the next reservation at once.
+        ledger.release_window(b);
+        assert_eq!(ledger.window_bytes, 60 * MIB);
+        let again = ledger.reserve_window(30 * MIB)?;
+        assert_eq!(again.start(), start);
+        assert_eq!(ledger.refused_fragmented, 0);
+        // 60 MiB free in two 30 MiB holes: a 40 MiB window is refused for fragmentation.
+        ledger.release_window(a);
+        ledger.release_window(c);
+        assert_eq!(ledger.reserve_window(40 * MIB).err(), Some(ENOSPC));
+        assert_eq!(ledger.refused_fragmented, 1);
+        ledger.release_window(again);
+        assert_eq!(ledger.window_bytes, 0);
+        assert_eq!(ledger.reserve_window(90 * MIB)?.start(), BASE);
+        Ok(())
+    }
+
+    #[test]
+    fn the_band_grows_only_into_free_space_and_reuses_closed_budgets() -> Result {
+        let mut ledger = ledger()?;
+        // The band grows down into space no window holds.
+        assert_eq!(ledger.reserve_budget(5 * MIB)?, Some(BASE + 85 * MIB));
+        // A window ends where the band now starts.
+        let window = ledger.reserve_window(85 * MIB)?;
+        assert_eq!(window.start() + window.size(), ledger.floor);
+        // No room below: refused, and it is not fragmentation (no bytes are free).
+        assert_eq!(ledger.reserve_budget(MIB).err(), Some(ENOSPC));
+        assert_eq!(ledger.refused_fragmented, 0);
+        // A closed owner's budget stays in the band for the next owner, which grows nothing.
+        ledger.release_budget(5 * MIB);
+        assert_eq!(ledger.reserve_budget(3 * MIB)?, None);
+        assert_eq!(ledger.reserve_budget(2 * MIB)?, None);
+        assert_eq!(ledger.floor, BASE + 85 * MIB);
+        // A window in the way refuses growth; with enough bytes free that is fragmentation.
+        ledger.release_window(window);
+        let low = ledger.reserve_window(10 * MIB)?;
+        let high = ledger.reserve_window(70 * MIB)?;
+        ledger.release_window(low);
+        assert_eq!(ledger.reserve_budget(10 * MIB).err(), Some(ENOSPC));
+        assert_eq!(ledger.refused_fragmented, 1);
+        ledger.release_window(high);
+        Ok(())
+    }
 }
 
 #[kernel::macros::kunit_tests(asahi_mmu_execution_context)]

@@ -482,13 +482,19 @@ impl Allocator<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
-        self.object(
-            self.uat.kernel_lower_vm(),
-            Placement::In(self.uat.kernel_lower_dynamic_range(), align),
-            size,
-            prot,
-            cpu,
-        )
+        self.lower_in(self.uat.kernel_lower_misc_range(), size, align, prot, cpu)
+    }
+
+    /// [`Self::lower`] within `range`, such as a free-list backing's own window.
+    pub(crate) fn lower_in(
+        &self,
+        range: core::ops::Range<u64>,
+        size: usize,
+        align: u64,
+        prot: mmu::Prot,
+        cpu: CpuMap,
+    ) -> Result<KernelObject> {
+        self.object(self.uat.kernel_lower_vm(), Placement::In(range, align), size, prot, cpu)
     }
 
     /// [`Self::lower`] write-combined backing that is not counted as kernel memory: the
@@ -502,16 +508,17 @@ impl Allocator<'_> {
         KernelObject::with_object(gem::new_kernel_object_wc_user_charged(self.dev, size)?, size)?
             .placed(
                 self.uat.kernel_lower_vm(),
-                Placement::In(self.uat.kernel_lower_dynamic_range(), align),
+                Placement::In(self.uat.kernel_lower_misc_range(), align),
                 prot,
             )
     }
 
-    /// Place fresh backing at one address in the canonical and both alias VMs.
+    /// Place fresh backing at one address within `range` in the canonical and both alias VMs.
     /// A client may retain mappings after their canonical reservation is freed.
     /// Retry only address collisions, keeping the same backing throughout.
     pub(crate) fn lower_with_aliases(
         &self,
+        range: core::ops::Range<u64>,
         size: usize,
         align: u64,
         prot: mmu::Prot,
@@ -522,7 +529,7 @@ impl Allocator<'_> {
             return Err(EINVAL);
         }
         let mut object = self.backing(size, cpu)?;
-        let mut range = self.uat.kernel_lower_dynamic_range();
+        let mut range = range;
         let mut searching = false;
         loop {
             // Keep ordinary best-fit placement on the uncontended path. A

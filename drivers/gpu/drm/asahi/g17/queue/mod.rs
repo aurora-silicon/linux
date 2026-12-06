@@ -274,7 +274,7 @@ impl<B: Backend> Queue<B> {
         let engine = Engine::of(command);
         let index = engine.index();
         let other = 1 - index;
-        if let Validated::Render { ray_query, .. } = command {
+        let render_claim = if let Validated::Render { ray_query, .. } = command {
             let pages = ray_query
                 .as_deref()
                 .map_or([0, 0], |stages| stages.map(|stage| stage.scratch.pages()));
@@ -282,13 +282,22 @@ impl<B: Backend> Queue<B> {
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
-        }
+            // The submission re-armed the pool before queueing any command; the packet's own
+            // claim keeps it armed until this command is published.
+            self.backend.claim_render()
+        } else {
+            None
+        };
         let query_access = match command {
             Validated::Compute { query_access, .. } => *query_access,
             Validated::Render { .. } => true,
         };
         self.prune_frontier(index);
         self.prune_frontier(other);
+        // Claimed before the SUBMIT provisions this command's compute backing, so nothing it was
+        // given back for it is freed before the command is dropped.
+        let claim = (engine == Engine::Compute)
+            .then(|| super::context::ComputeClaim::new(&self.context));
         if engine == Engine::Compute {
             let command = entry.command.as_ref().ok_or(EIO)?;
             self.ensure_compute(command)?;
@@ -493,6 +502,8 @@ impl<B: Backend> Queue<B> {
             checked_inputs,
             command_inputs,
             producers,
+            claim,
+            render_claim,
         )?;
         let scheduler = match engine {
             Engine::Render => &mut self.render,
@@ -718,6 +729,16 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             for (publishers, room) in self.publishers.iter_mut().zip(room) {
                 publishers.reserve(room)?;
             }
+            // The context's lower VA from its first render on, and its pool re-armed if pressure
+            // vacated it, before any command of the submission is queued: a full range or the
+            // client's cgroup limit refuses the submission, not a publication. The claim is held
+            // until every command is queued with its own.
+            let _armed = if room[Engine::Render.index()] != 0 {
+                self.backend.reserve_render_window()?;
+                self.backend.provision_render()?
+            } else {
+                None
+            };
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
             let aggregate = if pending.len() > 1 {

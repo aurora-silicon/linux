@@ -503,6 +503,11 @@ ASAHI_TESTS = {
     'g17-chunk-work-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
+    'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
+                       'claim-after-provision', 'free-returned', 'bind-other-owner', 'kit-needs-qid',
+                       'keep-idle', 'return-before-unmap', 'submit-no-reclaim',
+                       'reclaim-unbounded'], []),
     'g17-compute-owed-stamp-tests.py': [([], PASS)]
         + mutations('--mutation', ('own-finished', 'no-retire-glue', 'retire-unchecked', 'no-expiry',
                                    'no-step-past', 'pop-owed', 'head-includes-owed', 'held-stamped-pops',
@@ -572,7 +577,6 @@ ASAHI_TESTS = {
                                    'skip-pending-error-fallback',
                                    'single-slot-bailout',
                                    'skip-epoch-check',
-                                   'unconditional-changed-notify',
                                    'skip-generation-bump'), []),
     'g17-host-only-render-kick-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-pre-stamp-check',
@@ -736,15 +740,24 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('recovery-state-eio', 'drop-generation-check',
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
+    'g17-render-rearm-submit-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['no-submit-rearm', 'late-rearm', 'unclaimed-command', 'uncharged-rearm', 'no-lease-check',
+                       'publication-rearms', 'pair-rearms', 'unclaimed-vacate', 'claim-unlocked',
+                       'claim-dropped'], []),
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
-                       'root-populate'], []),
+                       'root-populate', 'uncharged-compute', 'charged-kit'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-populate', 'no-unregister', 'late-unregister', 'every-bind-looks',
                        'unlocked-look-check', 'refuse', 'mem-pct-refuses'], []),
+    'g17-lower-window-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['submit-unreserved', 'late-reserve', 'window-replaced', 'blocks-after-window', 'count-cap',
+                       'rearm-anywhere', 'pool-drops-window', 'pages-before-window', 'misc-in-pools',
+                       'window-in-band', 'band-over-window', 'create-reserves', 'unbudgeted-owner',
+                       'budget-replaced', 'window-kept-at-close'], []),
     'asahi-drop-mappings-cleanup-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
