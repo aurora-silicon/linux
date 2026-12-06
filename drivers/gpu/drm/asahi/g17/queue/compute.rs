@@ -1140,7 +1140,8 @@ impl Queue {
         self.configuration.is_some()
             || (!self.quarantined
                 && (self.retire_pending
-                    || self.active.front().is_some_and(|a| a.observed.is_some())))
+                    || (!self.graph.m5
+                        && self.active.front().is_some_and(|a| a.observed.is_some()))))
     }
 
     /// A release has no completion event: keep observing the control consumer
@@ -1229,13 +1230,24 @@ impl Queue {
     }
     fn front_finished(&self) -> bool {
         self.active.front().is_some_and(|active| {
-            active.observed.is_some()
-                || active.ticket.is_some_and(|ticket| {
+            if self.graph.m5 {
+                // M5 never retires on completion record alone (`record_aged && !m5`):
+                // only poll when the completion stamp already covers the front kick
+                // while its completion record or ring consumer cursor lags behind.
+                active.ticket.is_some_and(|ticket| {
                     self.graph
-                        .cursors()
-                        .and_then(|c| c.consumed(ticket.item_producer, ticket.item_count))
-                        .unwrap_or(false)
+                        .stamp()
+                        .is_ok_and(|stamp| retirement::stamp_covers(stamp, ticket.kick))
                 })
+            } else {
+                active.observed.is_some()
+                    || active.ticket.is_some_and(|ticket| {
+                        self.graph
+                            .cursors()
+                            .and_then(|c| c.consumed(ticket.item_producer, ticket.item_count))
+                            .unwrap_or(false)
+                    })
+            }
         })
     }
     fn valid_ticket(&self, active: &Active, ticket: &Ticket) -> Result {
