@@ -46,7 +46,9 @@
 //! Imported dma-bufs are charged to their exporter and are not counted here.
 //! Kernel objects a client's queue creation builds (on G17, its context) are charged to
 //! that client as its held memory, whatever the limits, and their pages to its memory
-//! cgroup ([`Client::charging`]). Kernel objects built later, when a submission is
+//! cgroup ([`Client::charging`]). The G17 object pool's objects are the exception: their
+//! pages stay the pool's, which recycles them across clients, and a client is charged its
+//! held memory only while it holds one. Kernel objects built later, when a submission is
 //! published, and global kernel objects (firmware heaps and boot structures) count
 //! towards the device total and its limit, but are attributed to no process: a failure
 //! after a submission was accepted would lose the device.

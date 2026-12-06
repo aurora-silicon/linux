@@ -680,7 +680,8 @@ ASAHI_TESTS = {
                                    'uncached-g17p-queue-records', 'rebound-work-slot', 'retarget-same-vm',
                                    'unbound-channel', 'uncached-g17p-nodes', 'defer-unexposed',
                                    'unexposed-head', 'queue-records-no-flush', 'queue-records-early-flush',
-                                   'queue-records-until-stop', 'channel-unconsumed-release'), []),
+                                   'queue-records-until-stop', 'channel-unconsumed-release',
+                                   'client-uncached', 'client-skips-reuse', 'client-charged-pages'), []),
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
                                    'check-outside-lock'), []),

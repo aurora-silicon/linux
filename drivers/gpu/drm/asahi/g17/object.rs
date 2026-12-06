@@ -443,7 +443,33 @@ pub(crate) struct Allocator<'a> {
     pub(crate) client: Option<&'a kernel::sync::Arc<crate::memacct::Client>>,
 }
 
+/// A client's charge for holding a pooled object ([`Allocator::lease_charge`]).
+pub(crate) type LeaseCharge = crate::memacct::Charge;
+
 impl Allocator<'_> {
+    /// This allocator for memory charged to no client: the object pool's own objects.
+    pub(crate) fn uncharged(&self) -> Allocator<'_> {
+        Allocator {
+            dev: self.dev,
+            uat: self.uat,
+            client: None,
+        }
+    }
+
+    /// The charge of `size` bytes of a pooled object to the allocator's client while it holds
+    /// the object: its held memory, whatever the limits, as [`KernelObject::queue_backing`]
+    /// would charge an object of its own. The pages stay the pool's, which recycles them across
+    /// clients, so no memory cgroup is charged for them.
+    pub(crate) fn lease_charge(&self, size: usize) -> Result<Option<LeaseCharge>> {
+        let Some(client) = self.client else {
+            return Ok(None);
+        };
+        let bytes = gem::checked_object_size(size)? as u64;
+        let charge = crate::memacct::Charge::user(crate::memacct::LEDGER.commit_kernel(client, bytes), None);
+        charge.set_held(true);
+        Ok(Some(charge))
+    }
+
     /// Allocates fresh backing, charged to the allocator's client.
     pub(crate) fn backing(&self, size: usize, cpu: CpuMap) -> Result<KernelObject> {
         KernelObject::queue_backing(self.dev, size, cpu, self.client)
@@ -771,6 +797,9 @@ pub(crate) struct PooledObject {
     defer: Option<kernel::sync::Arc<Pool>>,
     /// Whether the owner exposed this uncached object to the firmware; none counts as exposed.
     exposure: Option<kernel::sync::Arc<Exposure>>,
+    /// The holder's client charged for a pooled object while it holds it
+    /// ([`Allocator::lease_charge`]); dropped with this, when the object goes back to the pool.
+    _charge: Option<LeaseCharge>,
 }
 
 impl core::ops::Deref for PooledObject {
@@ -882,6 +911,8 @@ impl Pool {
         // On the A18 Pro a cached work state carries a ReturnMark, allocated before an entry is
         // taken so that a failure loses no returned object, and is never reused before its fence.
         let marked = self.after_release && family == Family::WorkState;
+        // The client's charge for holding a pooled object (see the slot reservation below).
+        let mut charge = alloc.lease_charge(size)?;
         let mark = if marked {
             Some(kernel::sync::Arc::new(ReturnMark::new(), GFP_KERNEL)?)
         } else {
@@ -896,8 +927,6 @@ impl Pool {
             for (index, entry) in inner.returned[begin..begin + POOL_SLOTS].iter().enumerate() {
                 let Some(entry) = entry.as_ref().filter(|entry| {
                     !entry.poisoned
-                        && alloc.client.is_none()
-                        && entry.object.charge.is_none()
                         && entry.object.size() == size
                         && entry.prefix == prefix
                         && entry.cpu == cpu
@@ -933,9 +962,13 @@ impl Pool {
                 keep: None,
                 exposure: None,
                 defer: None,
+                _charge: charge,
             });
         }
-        let object = alloc.kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)?;
+        // The slot is taken before the object is allocated: a pooled object is the pool's
+        // memory, recycled across clients and firmware-cached, and its client is charged only
+        // while it holds it. One the pool has no room for is the client's own, charged to it and
+        // to its memory cgroup until it is unmapped at its fence.
         let reserved = {
             let mut inner = self.inner.lock();
             if inner.stopped {
@@ -955,12 +988,33 @@ impl Pool {
                 true
             }
         };
+        let allocated = if reserved {
+            alloc.uncharged().kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)
+        } else {
+            // The object carries its own charge.
+            charge = None;
+            alloc.kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)
+        };
+        let object = match allocated {
+            Ok(object) => object,
+            Err(error) => {
+                let mut inner = self.inner.lock();
+                if reserved {
+                    inner.reserved[family_index] -= 1;
+                    inner.bytes -= size;
+                } else {
+                    inner.uncached[family_index] -= 1;
+                }
+                return Err(error);
+            }
+        };
         let mut result = PooledObject {
             object: core::mem::ManuallyDrop::new(object),
             lease: reserved.then(lease),
             keep: None,
             exposure: None,
             defer: None,
+            _charge: charge,
         };
         if !reserved {
             // Nothing names the object yet: a failed reservation just frees it.
@@ -968,10 +1022,7 @@ impl Pool {
             result.defer = Some(self.clone());
             return Ok(result);
         }
-        // Converted mappings can retain firmware cache state until processor stop.
-        // Keep client pages uncached so a release witness suffices to unmap them
-        // and drop both their ledger charge and their physical memcg charge.
-        if prefix == 0 || alloc.client.is_some() {
+        if prefix == 0 {
             return Ok(result);
         }
         let (proof, mutated) = match result.mapping.as_ref() {
@@ -1050,8 +1101,6 @@ impl Pool {
                     fence,
                     flush,
                 });
-                drop(inner);
-                self.reap_deferred(super::channel::control_witnessed());
                 return;
             }
         }
@@ -1123,20 +1172,6 @@ impl Pool {
 
     /// Unmaps the deferred objects whose fence the firmware has met.
     pub(super) fn reap_deferred(&self, witnessed: u64) {
-        let released = super::channel::release_witnessed();
-        loop {
-            let mut inner = self.inner.lock();
-            let Some(index) = inner.returned.iter().position(|slot| {
-                slot.as_ref().is_some_and(|entry| {
-                    entry.object.charge.is_some() && entry.ready(witnessed, released)
-                })
-            }) else { break };
-            let entry = inner.returned[index].take().unwrap();
-            inner.reserved[index / POOL_SLOTS] -= 1;
-            inner.bytes -= entry.object.size();
-            drop(inner);
-            drop(entry);
-        }
         loop {
             let entry = {
                 let mut inner = self.inner.lock();
