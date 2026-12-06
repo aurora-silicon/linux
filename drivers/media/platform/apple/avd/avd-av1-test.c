@@ -9,6 +9,7 @@
 #include <media/v4l2-mem2mem.h>
 
 #include "avd.h"
+#include "avd-av1-entropymode.h"
 
 #define AVD_TEST_PAYLOAD	4096
 
@@ -367,6 +368,155 @@ static void avd_av1_tile_info_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, avd_av1_check_tile_info(NULL, &seq, frame), c->ret);
 }
 
+static void avd_av1_shear_params_reset_test(struct kunit *test)
+{
+	static const s32 nonpos_mat[6] = { 0, 0, 0, 128, 256, 65536 };
+	static const s32 neg_mat[6] = { 0, 0, -65536, 128, 256, 65536 };
+	s64 alpha = 640, beta = -320, gamma = 128, delta = -64;
+
+	avd_av1_dec_get_shear_params(nonpos_mat, &alpha, &beta, &gamma, &delta);
+	KUNIT_EXPECT_EQ(test, alpha, 0);
+	KUNIT_EXPECT_EQ(test, beta, 0);
+	KUNIT_EXPECT_EQ(test, gamma, 0);
+	KUNIT_EXPECT_EQ(test, delta, 0);
+
+	alpha = 128;
+	beta = 256;
+	gamma = -128;
+	delta = -256;
+	avd_av1_dec_get_shear_params(neg_mat, &alpha, &beta, &gamma, &delta);
+	KUNIT_EXPECT_EQ(test, alpha, 0);
+	KUNIT_EXPECT_EQ(test, beta, 0);
+	KUNIT_EXPECT_EQ(test, gamma, 0);
+	KUNIT_EXPECT_EQ(test, delta, 0);
+}
+
+static void avd_av1_shear_params_overflow_test(struct kunit *test)
+{
+	/* Identity affine matrix produces zero shear parameters. */
+	static const s32 ident[6] = { 0, 0, 1 << 16, 0, 0, 1 << 16 };
+	/*
+	 * mat[2] = 1, mat[4] = 0x10000 -> gv >> 14 == 2^32, which truncates
+	 * to 0 if cast to int before clamping to [S16_MIN, S16_MAX].
+	 */
+	static const s32 gamma_wrap_zero[6] = { 0, 0, 1, 0, 0x10000, 1 << 16 };
+	/*
+	 * mat[2] = 1, mat[4] = 0x8000 -> gv >> 14 == 2^31, which truncates
+	 * to S32_MIN (negative) if cast to int before clamping.
+	 */
+	static const s32 gamma_wrap_sign[6] = { 0, 0, 1, 0, 0x8000, 1 << 16 };
+	/*
+	 * mat[3] * mat[4] * y == 2^64 overflows s64 to 0 when multiplied
+	 * directly, masking a large negative delta.
+	 */
+	static const s32 delta_mul_ovf[6] = {
+		0, 0, 1 << 16, 1 << 25, 1 << 25, 1 << 16
+	};
+	/* Extreme negative inputs must saturate cleanly without UB. */
+	static const s32 extreme_min[6] = {
+		0, 0, S32_MAX, S32_MIN, S32_MIN, S32_MIN
+	};
+	s64 alpha, beta, gamma, delta;
+
+	avd_av1_dec_get_shear_params(ident, &alpha, &beta, &gamma, &delta);
+	KUNIT_EXPECT_EQ(test, alpha, 0);
+	KUNIT_EXPECT_EQ(test, beta, 0);
+	KUNIT_EXPECT_EQ(test, gamma, 0);
+	KUNIT_EXPECT_EQ(test, delta, 0);
+
+	avd_av1_dec_get_shear_params(gamma_wrap_zero, &alpha, &beta, &gamma,
+				     &delta);
+	KUNIT_EXPECT_EQ(test, gamma, 32768);
+
+	avd_av1_dec_get_shear_params(gamma_wrap_sign, &alpha, &beta, &gamma,
+				     &delta);
+	KUNIT_EXPECT_EQ(test, gamma, 32768);
+
+	avd_av1_dec_get_shear_params(delta_mul_ovf, &alpha, &beta, &gamma,
+				     &delta);
+	KUNIT_EXPECT_EQ(test, delta, -32768);
+
+	avd_av1_dec_get_shear_params(extreme_min, &alpha, &beta, &gamma,
+				     &delta);
+	KUNIT_EXPECT_EQ(test, alpha, 32768);
+	KUNIT_EXPECT_EQ(test, beta, -32768);
+	KUNIT_EXPECT_EQ(test, gamma, -32768);
+	KUNIT_EXPECT_EQ(test, delta, -32768);
+}
+
+static void avd_av1_try_sequence_order_hint_test(struct kunit *test)
+{
+	static const struct v4l2_ctrl_config cfg = {
+		.id = V4L2_CID_STATELESS_AV1_SEQUENCE,
+	};
+	const u32 base_flags = V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_X |
+			       V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y;
+	struct v4l2_ctrl_av1_sequence *seq;
+	struct v4l2_ctrl *ctrl;
+	struct avd_ctx *ctx;
+	u8 bits;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 1);
+	ctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &cfg, NULL);
+	KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+	seq = ctrl->p_new.p_av1_sequence;
+
+	seq->seq_profile = 0;
+	seq->bit_depth = 8;
+	seq->flags = base_flags;
+	seq->order_hint_bits = 0;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+
+	/* Order hint disabled must carry order_hint_bits == 0. */
+	seq->order_hint_bits = 8;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+
+	/* Order hint enabled requires order_hint_bits in 1..8 (AV1 5.5.1). */
+	seq->flags = base_flags | V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT;
+	seq->order_hint_bits = 0;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+
+	for (bits = 1; bits <= 8; bits++) {
+		seq->order_hint_bits = bits;
+		KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+	}
+
+	seq->order_hint_bits = 9;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	seq->order_hint_bits = 32;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	seq->order_hint_bits = 255;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+}
+
+static void avd_av1_get_dist_test(struct kunit *test)
+{
+	struct v4l2_ctrl_av1_sequence seq = {};
+
+	/* Disabled or out-of-range bit widths must return 0 safely. */
+	seq.order_hint_bits = 0;
+	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 10, 5), 0);
+
+	seq.order_hint_bits = 8;
+	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 10, 5), 5);
+	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 5, 10), -5);
+	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 2, 254), 4);
+	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 254, 2), -4);
+
+	seq.order_hint_bits = 9;
+	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 10, 5), 0);
+	seq.order_hint_bits = 32;
+	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 10, 5), 0);
+	seq.order_hint_bits = 255;
+	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 10, 5), 0);
+}
+
 static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_tiles_valid_test),
 	KUNIT_CASE(avd_av1_tiles_count_test),
@@ -376,6 +526,10 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE_PARAM(avd_av1_frame_size_test, avd_av1_size_gen_params),
 	KUNIT_CASE(avd_av1_try_frame_size_test),
 	KUNIT_CASE_PARAM(avd_av1_tile_info_test, avd_av1_tile_gen_params),
+	KUNIT_CASE(avd_av1_shear_params_reset_test),
+	KUNIT_CASE(avd_av1_shear_params_overflow_test),
+	KUNIT_CASE(avd_av1_try_sequence_order_hint_test),
+	KUNIT_CASE(avd_av1_get_dist_test),
 	{}
 };
 

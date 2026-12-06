@@ -125,9 +125,10 @@ pub(crate) struct Variant {
     /// Cached descriptor storage, queue records and queue configuration that come back
     /// after their owner's release was consumed are reused once the firmware has consumed
     /// every control record published before they came back, not only after a later one.
-    /// Set for the A18 Pro and the M4 Pro 25G83 (measured with create/destroy-heavy queue
-    /// churn on the J616s). 25F84 and 26B123 keep the stricter fence of 34b438de, which
-    /// fixed an M4 Pro crash on a recycled work state, until measured there.
+    /// Set for the A18 Pro, the M4 Pro 25G83 (measured with create/destroy-heavy queue
+    /// churn on the J616s), and T6041 26B123 (measured on the J616c). 25F84 keeps the
+    /// stricter fence of 34b438de, which fixed an M4 Pro crash on a recycled work state,
+    /// until measured there.
     pub(crate) objects_after_release: bool,
     /// What the firmware reports in its statistics ring beyond utilisation
     /// ([`crate::g17::telemetry::Protocol`]).
@@ -275,11 +276,11 @@ pub(crate) const V25F84: Variant = Variant {
     compute: super::compute::ComputeProgram::V25F84,
     opening_record: false,
     split_firmware_area: true,
-    // Not measured on 25F84 or on 26B123, which inherits this.
+    // Not measured on 25F84.
     render_stage_prefixes: false,
     render_id_at_create: false,
     objects_after_release: false,
-    // Not measured on 25F84 or 26B123.
+    // Not measured on 25F84.
     telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     ..V25G83
 };
@@ -288,6 +289,11 @@ pub(crate) const V25F84: Variant = Variant {
 pub(crate) const V26B123: Variant = Variant {
     split_firmware_area: false,
     v26b123: true,
+    // Measured on 32-core J616c (26B123): staged renders, create/destroy queue churn,
+    // and PSTATE_8MS (tags 0x13/0x19/0x1b, with tag-32 statistics admission).
+    render_stage_prefixes: true,
+    objects_after_release: true,
+    telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     ..V25F84
 };
 

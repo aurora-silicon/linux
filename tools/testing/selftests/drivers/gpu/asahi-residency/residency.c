@@ -20,8 +20,9 @@
  * kept_objects_stay_purgeable and requests_serialize_with_reclaim, which
  * write to the memory.reclaim file of the root memory cgroup.
  *
- * ASAHI_RESIDENCY_DROP_CACHES=1 runs kept_objects_go_under_urgent_pressure,
- * which writes 2 to /proc/sys/vm/drop_caches. That runs every shrinker of
+ * ASAHI_RESIDENCY_DROP_CACHES=1 runs reclaim_revokes_cpu_faulted_pages and
+ * kept_objects_go_under_urgent_pressure, which write 2 to
+ * /proc/sys/vm/drop_caches. That runs every shrinker of
  * the system at the last reclaim priority: it drops the dentry and inode
  * caches, with the page cache of the files they stood for, and the idle
  * memory of every GPU client.
@@ -197,6 +198,22 @@ static long long rss_shmem(void)
 		return -1;
 	while (fgets(line, sizeof(line), f))
 		if (sscanf(line, "RssShmem: %lld kB", &kb) == 1)
+			break;
+	fclose(f);
+	return kb < 0 ? -1 : kb << 10;
+}
+
+/* Unevictable in bytes: the memory on the system's unevictable LRU lists. */
+static long long unevictable(void)
+{
+	char line[256];
+	long long kb = -1;
+	FILE *f = fopen("/proc/meminfo", "r");
+
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, "Unevictable: %lld kB", &kb) == 1)
 			break;
 	fclose(f);
 	return kb < 0 ? -1 : kb << 10;
@@ -1079,14 +1096,42 @@ static void note_kept(struct own_vm *vm, double before, int intact)
 }
 
 /*
- * What the client behind @fd holds. Its kept objects are all resident while
- * that is @resident or @kept, which is noted for the record.
+ * Unreclaimable client-resident overhead (VM page tables and GPUVA mapping
+ * records) once objects totalling @objects bytes have been bound into a VM
+ * that previously held @before bytes. Reclaim releases only the objects'
+ * backing pages, so the client stays at this floor when all objects are
+ * evicted. Returns -1 if @before or @after could not be read or if the
+ * client holds less than @before + @objects.
  */
-static long long watch_resident(struct pressure *p, int fd, long long resident,
-				long long kept)
+static long long bound_overhead(long long before, long long after,
+				long long objects)
+{
+	if (before < 0 || after < 0 || objects < 0 || after - objects < before)
+		return -1;
+	return after - objects;
+}
+
+/*
+ * Object backing bytes resident in a client that holds @total bytes in all,
+ * above its unreclaimable VM @overhead, or -1 if @total could not be read
+ * or fell below @overhead.
+ */
+static long long resident_objects_bytes(long long total, long long overhead)
+{
+	if (total < 0 || overhead < 0 || total < overhead)
+		return -1;
+	return total - overhead;
+}
+
+/*
+ * What the client behind @fd holds above @overhead. Its kept objects are all
+ * resident while that is @resident or @kept, which is noted for the record.
+ */
+static long long watch_resident(struct pressure *p, int fd, long long overhead,
+				long long resident, long long kept)
 {
 	double before = seconds();
-	long long now = client_resident(fd);
+	long long now = resident_objects_bytes(client_resident(fd), overhead);
 
 	note_kept(&p->vm, before, now == resident || now == kept);
 	return now;
@@ -1094,23 +1139,24 @@ static long long watch_resident(struct pressure *p, int fd, long long resident,
 
 /*
  * Makes reclaim requests, at most @most, for as long as the client behind
- * @fd holds @resident bytes. @kept is what it holds once everything but its
- * kept objects has gone. Returns what it holds then, or a negative value:
- * -errno of a request that failed, or -1 where what the client holds could
- * not be read. The callers assert that it is not negative before they take
- * the result for a sign of anything.
+ * @fd holds @resident bytes above @overhead. @kept is what it holds above
+ * @overhead once everything but its kept objects has gone. Returns what it
+ * holds above @overhead then, or a negative value: -errno of a request that
+ * failed, or -1 where what the client holds could not be read. The callers
+ * assert that it is not negative before they take the result for a sign of
+ * anything.
  */
-static long long reclaim_while(struct pressure *p, int fd, long long resident,
-			       long long kept, int most)
+static long long reclaim_while(struct pressure *p, int fd, long long overhead,
+			       long long resident, long long kept, int most)
 {
-	long long now = watch_resident(p, fd, resident, kept);
+	long long now = watch_resident(p, fd, overhead, resident, kept);
 
 	for (int i = 0; i < most && now == resident; i++) {
 		int ret = reclaim_some(p);
 
 		if (ret)
 			return ret;
-		now = watch_resident(p, fd, resident, kept);
+		now = watch_resident(p, fd, overhead, resident, kept);
 	}
 	return now;
 }
@@ -1325,6 +1371,39 @@ TEST_F(objects, foreign_imports_hold_the_backing)
 }
 
 /*
+ * The CPU mappings of a VM-private object can be revoked: without a device
+ * mapping that holds all of its pages, each CPU fault holds one page. The
+ * object's client and creating process are charged for those pages, until
+ * the last mapping goes.
+ */
+TEST_F(asahi, cpu_faults_charge_their_pages)
+{
+	const uint64_t size = 64 * PAGE;
+	struct drm_asahi_gem_create bo = {
+		.size = size, .flags = DRM_ASAHI_GEM_VM_PRIVATE, .vm_id = self->vm,
+	};
+	long long resident0 = client_resident(self->fd), rss0 = rss_shmem();
+	char *map;
+
+	ASSERT_GE(resident0, 0);
+	ASSERT_GE(rss0, 0);
+	ASSERT_EQ(0, ioc(self->fd, DRM_IOCTL_ASAHI_GEM_CREATE, &bo));
+	map = map_object(self->fd, bo.handle, size);
+	ASSERT_NE(MAP_FAILED, map);
+	EXPECT_EQ(resident0, client_resident(self->fd));
+	map[0] = 1;
+	map[8 * PAGE] = 2;
+	map[8 * PAGE + 1] = 3;
+	map[63 * PAGE] = 4;
+	EXPECT_EQ(resident0 + 3 * (long long)PAGE, client_resident(self->fd));
+	EXPECT_EQ(rss0 + 3 * (long long)PAGE, rss_shmem());
+	ASSERT_EQ(0, munmap(map, size));
+	EXPECT_EQ(resident0, client_resident(self->fd));
+	EXPECT_EQ(rss0, rss_shmem());
+	close_handle(self->fd, bo.handle);
+}
+
+/*
  * Of two idle objects, reclaim releases the one that is not kept first, at
  * any priority. Reclaim that does not come to the kept objects (see the top
  * of this file for how the case knows) leaves the kept one resident; once
@@ -1338,7 +1417,7 @@ TEST_F_TIMEOUT(asahi, light_reclaim_spares_kept_objects, 180)
 	const long long both = kept_size + size;
 	struct pressure p;
 	const char *why = reclaim_setup(&p, both, &self->cold);
-	long long resident;
+	long long resident0, overhead, resident;
 	char reason[320];
 	uint32_t a, b;
 	int first;
@@ -1346,23 +1425,27 @@ TEST_F_TIMEOUT(asahi, light_reclaim_spares_kept_objects, 180)
 	if (why)
 		SKIP(return, "%s", why);
 	p.vm.counts[0] = p.vm.counts[1] = kept_size / sysconf(_SC_PAGESIZE);
+	resident0 = client_resident(self->fd);
+	ASSERT_GE(resident0, 0);
 	a = bound_object(self->fd, self->vm, &self->va, self->va_end, kept_size);
 	b = bound_object(self->fd, self->vm, &self->va, self->va_end, size);
 	ASSERT_NE(0, a);
 	ASSERT_NE(0, b);
-	ASSERT_EQ(both, client_resident(self->fd));
+	overhead = bound_overhead(resident0, client_resident(self->fd), both);
+	ASSERT_GE(overhead, 0);
 	ASSERT_EQ(0, residency(self->fd, a, DRM_ASAHI_GEM_RESIDENCY_KEEP));
 
 	sleep(IDLE_SECONDS);
-	resident = reclaim_while(&p, self->fd, both, kept_size, MAX_REQUESTS);
+	resident = reclaim_while(&p, self->fd, overhead, both, kept_size,
+				 MAX_REQUESTS);
 	first = p.requests;
 	ASSERT_GE(resident, 0);
 	/* The shrinkers ran: something went, and never the kept object alone. */
 	ASSERT_NE(both, resident);
 	ASSERT_NE((long long)size, resident);
 	if (resident == (long long)kept_size) {
-		resident = reclaim_while(&p, self->fd, kept_size, kept_size,
-					 SPARED_REQUESTS);
+		resident = reclaim_while(&p, self->fd, overhead, kept_size,
+					 kept_size, SPARED_REQUESTS);
 		ASSERT_GE(resident, 0);
 	}
 	if (resident != (long long)kept_size) {
@@ -1380,7 +1463,7 @@ TEST_F_TIMEOUT(asahi, light_reclaim_spares_kept_objects, 180)
 
 	ASSERT_EQ(0, residency(self->fd, a, 0));
 	first = p.requests;
-	resident = reclaim_while(&p, self->fd, kept_size, kept_size,
+	resident = reclaim_while(&p, self->fd, overhead, kept_size, kept_size,
 				 MAX_REQUESTS);
 	ASSERT_GE(resident, 0);
 	EXPECT_EQ(0, resident);
@@ -1394,18 +1477,22 @@ TEST_F_TIMEOUT(asahi, kept_objects_stay_purgeable, 180)
 	const uint64_t size = RECLAIM_PAGES * sysconf(_SC_PAGESIZE);
 	struct pressure p;
 	const char *why = reclaim_setup(&p, size, &self->cold);
-	long long resident;
+	long long resident0, overhead, resident;
 	uint32_t a;
 
 	if (why)
 		SKIP(return, "%s", why);
+	resident0 = client_resident(self->fd);
+	ASSERT_GE(resident0, 0);
 	a = bound_object(self->fd, self->vm, &self->va, self->va_end, size);
 	ASSERT_NE(0, a);
+	overhead = bound_overhead(resident0, client_resident(self->fd), size);
+	ASSERT_GE(overhead, 0);
 	ASSERT_EQ(0, residency(self->fd, a, DRM_ASAHI_GEM_RESIDENCY_KEEP));
 	ASSERT_EQ(1, madvise_object(self->fd, a, DRM_ASAHI_GEM_MADV_DONTNEED));
 
 	sleep(IDLE_SECONDS);
-	resident = reclaim_while(&p, self->fd, size, size, MAX_REQUESTS);
+	resident = reclaim_while(&p, self->fd, overhead, size, size, MAX_REQUESTS);
 	ASSERT_GE(resident, 0);
 	EXPECT_EQ(0, resident);
 	TH_LOG("purged after %d requests", p.requests);
@@ -1477,6 +1564,7 @@ TEST_F_TIMEOUT(asahi, requests_serialize_with_reclaim, 180)
 	};
 	struct toggler t = { .fd = self->fd };
 	long long kept0 = gpu_memory_field("user_kept");
+	long long resident0, overhead;
 	struct pressure p;
 	const char *why = reclaim_setup(&p, sizes[0] + sizes[1] + sizes[2],
 					&self->cold);
@@ -1492,12 +1580,17 @@ TEST_F_TIMEOUT(asahi, requests_serialize_with_reclaim, 180)
 	/* The kept object alone, or with the toggled one while that is kept. */
 	p.vm.counts[0] = sizes[2] / sysconf(_SC_PAGESIZE);
 	p.vm.counts[1] = (sizes[0] + sizes[2]) / sysconf(_SC_PAGESIZE);
+	resident0 = client_resident(self->fd);
+	ASSERT_GE(resident0, 0);
 	t.handle = bound_object(self->fd, self->vm, &self->va, self->va_end, sizes[0]);
 	control = bound_object(self->fd, self->vm, &self->va, self->va_end, sizes[1]);
 	kept = bound_object(self->fd, self->vm, &self->va, self->va_end, sizes[2]);
 	ASSERT_NE(0, t.handle);
 	ASSERT_NE(0, control);
 	ASSERT_NE(0, kept);
+	overhead = bound_overhead(resident0, client_resident(self->fd),
+				  sizes[0] + sizes[1] + sizes[2]);
+	ASSERT_GE(overhead, 0);
 	ASSERT_EQ(0, residency(self->fd, kept, DRM_ASAHI_GEM_RESIDENCY_KEEP));
 	kept0 += sizes[2];
 	ASSERT_EQ(0, pthread_create(&thread, NULL, toggle_residency, &t));
@@ -1510,7 +1603,9 @@ TEST_F_TIMEOUT(asahi, requests_serialize_with_reclaim, 180)
 	while (seconds() < end && !error && resident >= 0 && (resident & KEPT)) {
 		error = reclaim_some(&p);
 		before = seconds();
-		resident = resident_objects(client_resident(self->fd), sizes);
+		resident = resident_objects(resident_objects_bytes(client_resident(self->fd),
+								   overhead),
+					    sizes);
 		note_kept(&p.vm, before, resident >= 0 && (resident & KEPT));
 		if (resident >= 0 && !(resident & CONTROL) && !control_gone) {
 			control_gone = p.requests;
@@ -1529,13 +1624,17 @@ TEST_F_TIMEOUT(asahi, requests_serialize_with_reclaim, 180)
 	/* The toggled object is kept from here on, resident or not. */
 	ASSERT_EQ(0, residency(self->fd, t.handle, DRM_ASAHI_GEM_RESIDENCY_KEEP));
 	before = seconds();
-	found = resident_objects(client_resident(self->fd), sizes);
+	found = resident_objects(resident_objects_bytes(client_resident(self->fd),
+							overhead),
+				 sizes);
 	note_kept(&p.vm, before, found >= 0 && (found & KEPT));
 	resident = found;
 	for (int i = 0; i < SPARED_REQUESTS && resident == found; i++) {
 		ASSERT_EQ(0, reclaim_some(&p));
 		before = seconds();
-		resident = resident_objects(client_resident(self->fd), sizes);
+		resident = resident_objects(resident_objects_bytes(client_resident(self->fd),
+								   overhead),
+					    sizes);
 		note_kept(&p.vm, before, (found & KEPT) &&
 			  (resident | CONTROL) == (found | CONTROL));
 	}
@@ -1567,6 +1666,57 @@ TEST_F_TIMEOUT(asahi, requests_serialize_with_reclaim, 180)
 }
 
 /*
+ * Reclaim releases the backing of an idle object, which leaves the
+ * unevictable LRU: the system counts it there, which moves by more than
+ * the per-CPU counter drift for an object this size. CPU faults in the
+ * object then hold their pages one at a time, until reclaim revokes them
+ * as well. The contents stay and fault back in.
+ */
+TEST_F_TIMEOUT(asahi, reclaim_revokes_cpu_faulted_pages, 60)
+{
+	const uint64_t size = 16384 * PAGE;
+	const char *run = getenv("ASAHI_RESIDENCY_DROP_CACHES");
+	long long resident0 = client_resident(self->fd), overhead, held;
+	uint32_t bo;
+	char *map;
+
+	if (!run || strcmp(run, "1"))
+		SKIP(return, "set ASAHI_RESIDENCY_DROP_CACHES=1 to drop the system's caches");
+	if (geteuid())
+		SKIP(return, "dropping caches needs root");
+	if (mem_available() < (long long)(4 * size))
+		SKIP(return, "not enough available memory for the test object");
+	ASSERT_GE(resident0, 0);
+	bo = bound_object(self->fd, self->vm, &self->va, self->va_end, size);
+	ASSERT_NE(0, bo);
+	overhead = bound_overhead(resident0, client_resident(self->fd), size);
+	ASSERT_GE(overhead, 0);
+	map = map_object(self->fd, bo, size);
+	ASSERT_NE(MAP_FAILED, map);
+	map[0] = 0x5a;
+
+	sleep(IDLE_SECONDS);
+	held = unevictable();
+	ASSERT_GE(held, (long long)size / 2);
+	ASSERT_EQ(0, write_string("/proc/sys/vm/drop_caches", "2"));
+	ASSERT_EQ(overhead, client_resident(self->fd));
+	EXPECT_LE(unevictable(), held - (long long)size / 2);
+	EXPECT_EQ(0x5a, map[0]);
+	map[8 * PAGE] = 0x3c;
+	EXPECT_EQ(overhead + 2 * (long long)PAGE, client_resident(self->fd));
+
+	sleep(IDLE_SECONDS);
+	ASSERT_EQ(0, write_string("/proc/sys/vm/drop_caches", "2"));
+	EXPECT_EQ(overhead, client_resident(self->fd));
+	EXPECT_EQ(0x5a, map[0]);
+	EXPECT_EQ(0x3c, map[8 * PAGE]);
+	EXPECT_EQ(overhead + 2 * (long long)PAGE, client_resident(self->fd));
+	ASSERT_EQ(0, munmap(map, size));
+	EXPECT_EQ(overhead, client_resident(self->fd));
+	close_handle(self->fd, bo);
+}
+
+/*
  * Urgent reclaim (here: every shrinker run at the last priority) releases
  * kept objects too. Where the shrinker passes can be recorded, the record
  * has to show a pass that called the shrinker of this VM's kept objects
@@ -1583,25 +1733,31 @@ TEST_F(asahi, kept_objects_go_under_urgent_pressure)
 			    kept_size / sysconf(_SC_PAGESIZE) },
 	};
 	struct kept_record r;
-	long long resident;
+	long long resident0, overhead, resident;
 	uint32_t a, b;
 
 	if (!run || strcmp(run, "1"))
 		SKIP(return, "set ASAHI_RESIDENCY_DROP_CACHES=1 to drop the system's caches");
 	if (geteuid())
 		SKIP(return, "dropping caches needs root");
+	resident0 = client_resident(self->fd);
+	ASSERT_GE(resident0, 0);
 	a = bound_object(self->fd, self->vm, &self->va, self->va_end, kept_size);
 	b = bound_object(self->fd, self->vm, &self->va, self->va_end, size);
 	ASSERT_NE(0, a);
 	ASSERT_NE(0, b);
+	overhead = bound_overhead(resident0, client_resident(self->fd),
+				  kept_size + size);
+	ASSERT_GE(overhead, 0);
 	ASSERT_EQ(0, residency(self->fd, a, DRM_ASAHI_GEM_RESIDENCY_KEEP));
 
 	sleep(IDLE_SECONDS);
 	trace_start();
 	vm.held_at = seconds();
-	ASSERT_EQ((long long)(kept_size + size), client_resident(self->fd));
+	ASSERT_EQ((long long)(kept_size + size),
+		  resident_objects_bytes(client_resident(self->fd), overhead));
 	ASSERT_EQ(0, write_string("/proc/sys/vm/drop_caches", "2"));
-	resident = client_resident(self->fd);
+	resident = resident_objects_bytes(client_resident(self->fd), overhead);
 	vm.gone_at = seconds();
 	EXPECT_EQ(0, resident);
 	if (!resident && !read_record(&vm, &r) && r.others) {

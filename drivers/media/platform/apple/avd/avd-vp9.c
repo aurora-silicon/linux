@@ -66,7 +66,8 @@
 #define VP9_SEG_ENABLED(v)	FIELD_PREP(BIT(25), !!(v))
 #define VP9_SEG_RESET(v)	FIELD_PREP(BIT(26), !!(v))
 
-#define VP9_MAX_TILE_COLS	(1 << 4)
+#define VP9_MAX_TILE_COLS_LOG2	4
+#define VP9_MAX_TILE_COLS	BIT(VP9_MAX_TILE_COLS_LOG2)
 #define VP9_REF_SCALE_SHIFT	14
 #define VP9_LAST_FRAME		1
 #define VP9_GOLDEN_FRAME	2
@@ -376,6 +377,14 @@ static u32 seg_features(struct avd_ctx *ctx, struct avd_vp9_run *run,
 	u32 feature_val = 0;
 	int feature_id = 0;
 
+	/*
+	 * Feature data persists while segmentation is off, but only applies
+	 * while it is on (VP9 seg_feature_active()). The hardware applies
+	 * whatever it is given, so send none for an unsegmented frame.
+	 */
+	if (!(seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED))
+		return 0;
+
 	feature_id = V4L2_VP9_SEG_LVL_ALT_Q;
 	feature_val |= VP9_FEAT_LVL_ALT_Q_EN(v4l2_vp9_seg_feat_enabled(
 		seg->feature_enabled, feature_id, segid));
@@ -582,12 +591,7 @@ static int set_tiles(struct avd_ctx *ctx, struct avd_vp9_run *run)
 				return ret;
 
 			ctx->job.num++;
-			push(AVD_OP_CODED_DATA |
-				     AVD_OP_CODED_DATA_ADDR(
-					     run->base.coded_in >> 32),
-			     "cm3_cmd_set_slice_data");
-			push((u32)((run->base.coded_in + offset) & 0xffffffff),
-			     "til_ab4_tile_addr_low");
+			push_coded_data(ctx, run->base.coded_in + offset, 0);
 			push(tile_size, "til_ab8_tile_size");
 			push(AVD_OP_SL_DIM_START |
 				     AVD_OP_SL_DIM_START_Y((row * sb_64_rows) /
@@ -657,7 +661,7 @@ static void copy_vp9_frame_mv(struct avd_vp9_probs *avd_probs,
 		       sizeof(avd_probs->mv_comp[i].bits));
 		avd_probs->mv_comp[i].class0_bit = probs->mv.class0_bit[i];
 		memcpy(avd_probs->mv_comp[i].classes, probs->mv.classes[i],
-		       sizeof(avd_probs->mv_comp[i].bits));
+		       sizeof(avd_probs->mv_comp[i].classes));
 
 		memcpy(avd_probs->mv_fr[i].class0_fr, probs->mv.class0_fr[i],
 		       sizeof(avd_probs->mv_fr[i].class0_fr));
@@ -760,6 +764,10 @@ static int validate_dec_params(struct avd_ctx *ctx,
 			       const struct v4l2_ctrl_vp9_frame *dec_params)
 {
 	unsigned int aligned_width, aligned_height, width, height;
+	/* Interchange images are laid out on 32-pixel tile columns. */
+	unsigned int width_align =
+		avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat) ?
+		AVD_IX_TILE : 64;
 
 	/*
 	 * The CAPTURE format is at least 64x64, the minimum of the VP9 frame
@@ -778,7 +786,8 @@ static int validate_dec_params(struct avd_ctx *ctx,
 		return -EINVAL;
 
 	aligned_width = max_t(unsigned int,
-			      round_up(dec_params->frame_width_minus_1 + 1, 64),
+			      round_up(dec_params->frame_width_minus_1 + 1,
+				       width_align),
 			      64);
 	aligned_height = max_t(unsigned int,
 			       round_up(dec_params->frame_height_minus_1 + 1, 16),
@@ -817,7 +826,7 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx, struct avd_vp9_bank *bank)
 			    10 :
 			    8;
 
-	ret = avd_buf_alloc(avd, &bank->bufs.inst, fifo_size());
+	ret = avd_buf_alloc(avd, &bank->bufs.inst, ctx->fifo_size);
 	if (ret)
 		return ret;
 
@@ -880,8 +889,11 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx, struct avd_vp9_bank *bank)
 /*
  * VP9 6.2.13 tile_info(): tile_rows_log2 is 0, 1 or 2, and tile_cols_log2
  * lies between calc_min_log2_tile_cols() and calc_max_log2_tile_cols() of
- * 6.2.14, which follow from the frame width. The job has one segment per
- * tile and the per-column scratch is sized for the column count this allows.
+ * 6.2.14, which follow from the frame width. The hardware slice descriptor
+ * encodes the tile column in 4 bits and per-column scratch is sized for
+ * VP9_MAX_TILE_COLS, so cap tile_cols_log2 at VP9_MAX_TILE_COLS_LOG2. Each
+ * tile row must also span at least one 64x64 superblock so set_tiles() does
+ * not underflow the inclusive end-row coordinate.
  */
 #define VP9_MIN_TILE_WIDTH_B64	4
 #define VP9_MAX_TILE_WIDTH_B64	64
@@ -892,9 +904,11 @@ avd_vp9_check_tiling(const struct v4l2_ctrl_vp9_frame *frame)
 {
 	/* 6.2.6 Compute image size syntax */
 	u32 sb_64_cols = (((frame->frame_width_minus_1 + 8) >> 3) + 7) >> 3;
+	u32 sb_64_rows = (((frame->frame_height_minus_1 + 8) >> 3) + 7) >> 3;
 	u32 min_log2 = 0, max_log2 = 1;
 
-	if (frame->tile_rows_log2 > VP9_MAX_TILE_ROWS_LOG2)
+	if (frame->tile_rows_log2 > VP9_MAX_TILE_ROWS_LOG2 ||
+	    (1U << frame->tile_rows_log2) > sb_64_rows)
 		return -EINVAL;
 
 	while ((VP9_MAX_TILE_WIDTH_B64 << min_log2) < sb_64_cols)
@@ -902,6 +916,8 @@ avd_vp9_check_tiling(const struct v4l2_ctrl_vp9_frame *frame)
 	while ((sb_64_cols >> max_log2) >= VP9_MIN_TILE_WIDTH_B64)
 		max_log2++;
 	max_log2--;
+	if (max_log2 > VP9_MAX_TILE_COLS_LOG2)
+		max_log2 = VP9_MAX_TILE_COLS_LOG2;
 
 	if (frame->tile_cols_log2 < min_log2 ||
 	    frame->tile_cols_log2 > max_log2)
@@ -971,6 +987,9 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	if (!ret)
 		ret = avd_check_run_image_fmt(ctx,
 					      avd_vp9_frame_image_fmt(dec_params));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, dec_params->frame_width_minus_1 + 1,
+					dec_params->frame_height_minus_1 + 1);
 	if (ret)
 		return ret;
 
@@ -1153,7 +1172,7 @@ static void avd_vp9_update_probs(struct avd_ctx *ctx,
 		if (!frame_is_intra) {
 			const struct avd_vp9_frame_symbol_counts *cnts;
 			int i;
-			u32 tx16p[2][4];
+			u32 tx16p[2][4] = {};
 			u32 sign[2][2];
 			u32 classes[2][11];
 			u32 class0[2][2];
@@ -1167,7 +1186,7 @@ static void avd_vp9_update_probs(struct avd_ctx *ctx,
 
 			for (i = 0; i < ARRAY_SIZE(cnts->tx16p); ++i)
 				memcpy(tx16p[i], cnts->tx16p[i],
-				       sizeof(tx16p[0]));
+				       sizeof(cnts->tx16p[0]));
 
 			for (i = 0; i < 2; i++) {
 				memcpy(sign[i], cnts->mv_comp[i].sign,
@@ -1202,6 +1221,16 @@ static void avd_vp9_update_probs(struct avd_ctx *ctx,
 				bank->cur.reference_mode,
 				bank->cur.interpolation_filter,
 				bank->cur.tx_mode, bank->cur.flags);
+
+			counts->tx16p = NULL;
+			counts->sign = NULL;
+			counts->classes = NULL;
+			counts->class0 = NULL;
+			counts->bits = NULL;
+			counts->class0_fp = NULL;
+			counts->fp = NULL;
+			counts->class0_hp = NULL;
+			counts->hp = NULL;
 		}
 	}
 
@@ -1434,3 +1463,59 @@ const struct avd_coded_fmt_ops avd_vp9_fmt_ops = {
 	.try_ctrl = avd_vp9_try_ctrl,
 	.get_image_fmt = avd_vp9_get_image_fmt,
 };
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int avd_vp9_kunit_update_inter_probs(u8 tx16[2][2], bool *dangling_ptrs)
+{
+	struct v4l2_ctrl_vp9_frame key = {
+		.flags = V4L2_VP9_FRAME_FLAG_KEY_FRAME,
+	};
+	struct avd_vp9_frame_symbol_counts *hw_cnts;
+	struct avd_vp9_ctx *vp9_ctx;
+	struct avd_ctx ctx = {};
+	struct avd_vp9_bank *bank;
+
+	vp9_ctx = kzalloc_obj(*vp9_ctx);
+	if (!vp9_ctx)
+		return -ENOMEM;
+	hw_cnts = kzalloc_obj(*hw_cnts);
+	if (!hw_cnts) {
+		kfree(vp9_ctx);
+		return -ENOMEM;
+	}
+
+	ctx.priv = vp9_ctx;
+	vp9_ctx->nbanks = 1;
+	bank = &vp9_ctx->bank[0];
+	vp9_ctx->b = bank;
+	bank->bufs.counts.cpu = hw_cnts;
+	avd_init_v4l2_vp9_count_tbl(bank);
+	v4l2_vp9_reset_frame_ctx(&key, vp9_ctx->frame_context);
+
+	bank->cur.flags = V4L2_VP9_FRAME_FLAG_REFRESH_FRAME_CTX;
+	bank->cur.tx_mode = V4L2_VP9_TX_MODE_SELECT;
+	bank->cur.frame_context_idx = 0;
+
+	hw_cnts->tx16p[0][0] = 64;
+	hw_cnts->tx16p[0][1] = 8;
+	hw_cnts->tx16p[0][2] = 4;
+	hw_cnts->tx16p[1][0] = 12;
+	hw_cnts->tx16p[1][1] = 48;
+	hw_cnts->tx16p[1][2] = 6;
+	hw_cnts->tx32p[0][0] = 99;
+
+	avd_vp9_update_probs(&ctx, bank, VB2_BUF_STATE_DONE);
+
+	*dangling_ptrs = bank->cnts.tx16p || bank->cnts.sign ||
+			 bank->cnts.classes || bank->cnts.class0 ||
+			 bank->cnts.bits || bank->cnts.class0_fp ||
+			 bank->cnts.fp || bank->cnts.class0_hp ||
+			 bank->cnts.hp;
+	memcpy(tx16, vp9_ctx->frame_context[0].tx16, sizeof(vp9_ctx->frame_context[0].tx16));
+
+	kfree(hw_cnts);
+	kfree(vp9_ctx);
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_vp9_kunit_update_inter_probs);
+#endif

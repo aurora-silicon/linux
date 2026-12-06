@@ -59,6 +59,8 @@
 	};
 };
 
+#include "t6050-kbd-backlight.dtsi"
+
 /*
  * The shared T6050 inventory sits in die 0's soc node on this board (the unit-less /soc
  * is not created here), so die 0's bus also needs the die's second MMIO window, which
@@ -136,7 +138,7 @@
 	};
 };
 
-/* ATC1, ATC3 and the PD controller buses nub-spmi-a0 and -a2: not yet described for this board */
+/* ATC1, ATC3 and the PD controller bus nub-spmi-a2: not yet described for this board */
 &nub_spmi_a0 {
 	status = "disabled";
 };
@@ -214,6 +216,26 @@
 	fan-F1Ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
+	};
+
+	power-PSTR {
+		apple,key-id = "PSTR";
+		label = "Total System Power";
+	};
+
+	power-PHPC {
+		apple,key-id = "PHPC";
+		label = "Heatpipe Power";
+	};
+
+	power-PDTR {
+		apple,key-id = "PDTR";
+		label = "AC Input Power";
+	};
+
+	voltage-SBAV {
+		apple,key-id = "SBAV";
+		label = "Battery Voltage";
 	};
 };
 
@@ -300,32 +322,86 @@
 
 #include "t6050-j716c-display.dtsi"
 #include "t6050-j716c-left-usb4.dtsi"
+#include "t6050-magsafe.dtsi"
 
 #include "t6050-j716c-sleep.dtsi"
 #include "t6050-j716c-sleep-full.dtsi"
 
-/*
- * The Neural Engine, started only after the boot loader's preload hand-off.
- * ANE_SYS sits behind FAB8_SOC (kept on for the SEP above) and FAB9_SOC (on for
- * the camera).
- */
-#include "t6050-j714s-ane.dtsi"
-
-/* The port controllers follow the sleep's command rules (tipd: woken first, read at intervals) */
+/* The port controllers follow the sleep's command rules and use SPMI event/sleep/wake IRQs. */
 &hpm0 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 };
 
 &hpm1 {
+	interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+		     <43 IRQ_TYPE_EDGE_RISING>,
+		     <45 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 };
 
 &hpm2 {
+	interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+		     <17 IRQ_TYPE_EDGE_RISING>,
+		     <19 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
 };
 
 &hpm5 {
+	interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+		     <69 IRQ_TYPE_EDGE_RISING>,
+		     <71 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "irq", "sleep", "wake";
 	apple,sleep-ssps-rules;
+};
+
+/*
+ * The PMP (ADT pmp0). The boot loader fills apple,board-id,
+ * apple,dram-vendor-id, apple,pmc, apple,pmc-pmgr and apple,tunable-* onto
+ * pmp0 from the running machine's ADT. Once it runs, the PMP report hands it
+ * the devices' requests and the PMP votes through the PMC as agent 0 (ADT
+ * voter-agent). Without the board ID or the DRAM vendor ID the PMP does not
+ * start, and neither the PMC nor the report waits for it.
+ */
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	status = "okay";
+};
+
+&pmp0_report {
+	apple,pmp = <&pmp0>;
+	status = "okay";
+};
+
+&pmc {
+	/* PMP, CLPC and AP agents, once the PMP runs */
+	apple,static-voters = <0 1 3>;
+	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
 };
 
 /*
@@ -555,4 +631,13 @@
 	       <&admac_base_ns 0>, <&admac_base_ns 1>,
 	       <&admac_ec_proxy 1>;
 	dma-names = "cout", "cin", "spkr", "sense", "hpai";
+};
+
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+};
+
+&aop_accel {
+	label = "accel-base";
 };

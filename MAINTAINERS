@@ -2057,10 +2057,15 @@ M:	Janne Grunau <j@jannau.net>
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 T:	git git://anongit.freedesktop.org/drm/drm-misc
+F:	Documentation/ABI/testing/sysfs-driver-apple-dcp
 F:	Documentation/devicetree/bindings/display/apple,dcp-typec-routes.yaml
 F:	Documentation/gpu/apple-dcp-*.rst
 F:	drivers/gpu/drm/apple/
 F:	drivers/gpu/drm/apple/dcp-fabric*
+F:	drivers/soc/apple/panel-notch*
+F:	include/linux/soc/apple/panel-notch.h
+F:	tools/asahi/afk-compact-start-tests.py
+F:	tools/asahi/dcp-tunnel-prepare-tests.py
 F:	tools/testing/selftests/drivers/gpu/apple-afkv2/
 F:	tools/testing/selftests/drivers/gpu/apple-dcp/
 
@@ -2116,6 +2121,7 @@ F:	Documentation/devicetree/bindings/rtc/apple,j700-pmu-rtc.yaml
 F:	Documentation/devicetree/bindings/serial/apple,dockchannel-uart.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,dockchannel.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,rtk-helper-asc4.yaml
+F:	Documentation/devicetree/bindings/soc/apple/apple,t6020-sleep.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t6040-sleep.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t6041-aop.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t8140-aop.yaml
@@ -2135,6 +2141,7 @@ F:	arch/arm64/include/asm/apple-idle.h
 F:	arch/arm64/kernel/idle-apple.S
 F:	drivers/hid/dockchannel-hid/dockchannel-hid-parser-test.c
 F:	drivers/hid/dockchannel-hid/dockchannel-hid-protocol*
+F:	drivers/hid/dockchannel-hid/dockchannel-hid.kunitconfig
 F:	drivers/iio/common/aop_sensors/
 F:	drivers/net/wireless/mediatek/mt7932/
 F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
@@ -2721,6 +2728,7 @@ F:	drivers/dma/apple-sio-probe-test.dtso
 F:	drivers/dma/apple-sio-t6030-test.dtso
 F:	drivers/dma/apple-sio-test.c
 F:	drivers/dma/apple-sio.c
+F:	drivers/dma/apple-sio.kunitconfig
 F:	include/linux/dma/apple-sio.h
 F:	sound/soc/apple/*
 F:	sound/soc/codecs/cs42l83-i2c.c
@@ -4622,6 +4630,7 @@ L:	linux-wireless@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/net/wireless/apple,centauri.yaml
 F:	Documentation/devicetree/bindings/net/bluetooth/apple,centauri.yaml
+F:	Documentation/networking/device_drivers/wifi/apple/
 F:	drivers/bluetooth/btcentauri.c
 F:	include/linux/apple-centauri.h
 F:	drivers/net/wireless/apple/
