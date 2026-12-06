@@ -2085,11 +2085,12 @@ static int apple_probe_per_dcp(struct device *dev,
 			/*
 			 * Primaries whose firmware blends XRGB's X byte as
 			 * alpha offer only alpha formats (dcp->xrgb_alpha_only),
-			 * unless the DCP sends the property that makes X opaque:
-			 * the same predicate as the send (iomfb_v27_opaque_x_id()).
+			 * unless the DCP sends the property that makes X opaque
+			 * and its id is verified for the build
+			 * (iomfb_v27_opaque_x_offers_xrgb()).
 			 */
 			bool xrgb_is_alpha = dcp_data->xrgb_alpha_only;
-			bool xrgb_opaque_x = iomfb_v27_opaque_x_id(dcp_data) != 0;
+			bool xrgb_opaque_x = iomfb_v27_opaque_x_offers_xrgb(dcp_data);
 
 			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
 							supports_l10r,

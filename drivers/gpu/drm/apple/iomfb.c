@@ -437,24 +437,16 @@ u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp)
 }
 
 /*
- * Whether a primary commit that changes its format from @old_format (0 for
- * no framebuffer) to @new_format must be refused on this DCP: an alpha-only
- * primary offers XRGB8888 and XBGR8888 only on the strength of the opaque-X
- * property, so once the firmware has refused it, a change to them is
- * refused, and a compositor with an ARGB fallback takes that, as it would
- * from the alpha-only list. A plane that keeps the format it scans out is
- * never refused: the refusal only comes after the first present of a power-
- * on, after the compositor's own test passed, and refusing its next flips
- * would freeze the display.
+ * Whether this DCP's alpha-only primary offers XRGB8888 and XBGR8888 on the
+ * strength of the opaque-X property: only where the property is sent and
+ * its id is verified for the build (iomfb_v27_opaque_x_verified()). Until
+ * then the property is sent all the same, so its "set" or "refused" line
+ * is there to verify it with.
  */
-bool iomfb_opaque_x_rejects(const struct apple_dcp *dcp, u32 old_format,
-			    u32 new_format)
+bool iomfb_v27_opaque_x_offers_xrgb(const struct apple_dcp *dcp)
 {
-	return new_format != old_format && dcp->xrgb_alpha_only &&
-	       (new_format == DRM_FORMAT_XRGB8888 ||
-		new_format == DRM_FORMAT_XBGR8888) &&
-	       iomfb_v27_opaque_x_id(dcp) &&
-	       atomic_read(&dcp->iomfb.opaque_x_state) == IOMFB_OPAQUE_X_REFUSED;
+	return iomfb_v27_opaque_x_id(dcp) &&
+	       iomfb_v27_opaque_x_verified(dcp->v27_methods);
 }
 
 VISIBLE_IF_KUNIT int iomfb_enqueue_opaque_x(struct apple_dcp *dcp)

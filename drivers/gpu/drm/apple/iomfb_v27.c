@@ -337,6 +337,21 @@ u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods)
 }
 
 /*
+ * Whether the id above is verified for the build of @methods, so that an
+ * alpha-only primary (T8142, T6041) offers XRGB8888 and XBGR8888 on its
+ * strength (iomfb_v27_opaque_x_offers_xrgb()). Not for any build yet: 27.2
+ * flips to true only after a 27.2 hardware row shows the property accepted
+ * ("opaque X property 0x4f set") and XRGB scanned out correctly, both on
+ * the K114s (blend CRC, linux#4453) and on a T8142. The property itself is
+ * sent either way.
+ */
+bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods)
+{
+	(void)methods;
+	return false;
+}
+
+/*
  * Translate @tag, a 27.0 ID named directly by sleep or paired-mode callers,
  * into the build of @methods (4 bytes in @out). On 27.0 (including the J714s
  * copy) the tag is sent unchanged. On a renumbered build every ID must come

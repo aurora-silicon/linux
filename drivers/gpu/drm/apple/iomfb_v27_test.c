@@ -1016,42 +1016,48 @@ static void v27_opaque_x_refusal_not_fatal_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 }
 
+static bool v27_has_format(const u32 *fmts, u32 n, u32 format)
+{
+	for (u32 i = 0; i < n; i++)
+		if (fmts[i] == format)
+			return true;
+	return false;
+}
+
 /*
- * After a refusal, atomic_check refuses a change to XRGB on an alpha-only
- * primary, never a flip that keeps the format the plane scans out.
+ * The property is sent while its id is unverified for the build, but an
+ * alpha-only primary offers XRGB only once it is verified: 27.2 is not yet.
  */
-static void v27_opaque_x_rejects_test(struct kunit *test)
+static void v27_opaque_x_unverified_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
 						 DCP_IOMFB_METHODS_DEFAULT);
-	const u32 xr24 = DRM_FORMAT_XRGB8888, xb24 = DRM_FORMAT_XBGR8888;
-	const u32 ar24 = DRM_FORMAT_ARGB8888;
+	const u32 *fmts;
+	u32 n;
 
-	/* Before the answer and after an acceptance: nothing refused. */
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, 0, xr24));
-	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.2.0")));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.0.0")));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(NULL));
+	/* Sent, not offered. */
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 
-	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_REFUSED);
-	/* A compositor already flipping XR24 keeps flipping. */
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, xr24, xr24));
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, xb24, xb24));
-	/* A change to XR24 or XB24, or a first XR24 frame, is refused. */
-	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
-	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, 0, xr24));
-	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, xr24, xb24));
-	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, ar24, xb24));
-	/* Alpha formats always pass. */
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, xr24, ar24));
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, 0, DRM_FORMAT_ABGR8888));
-	/* The T6050 primary offered XRGB before the property: unchanged. */
+	/* What apple_drv.c builds the T8142/T6041 primary with: alpha only. */
+	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
+					   iomfb_v27_opaque_x_offers_xrgb(dcp),
+					   false, &n);
+	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB8888));
+
+	/* The T6050 primary keeps XRGB, as before this change. */
 	dcp->xrgb_alpha_only = false;
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
-	/* A restart sends it again, and XRGB is taken again meanwhile. */
-	dcp->xrgb_alpha_only = true;
-	iomfb_opaque_x_restarted(dcp);
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
+	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
+					   iomfb_v27_opaque_x_offers_xrgb(dcp),
+					   false, &n);
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
 }
 
 /*
@@ -1192,10 +1198,6 @@ static void v27_opaque_x_queue_path_test(struct kunit *test)
 	v27_ox_wire_present(w);
 	v27_ox_wire_ack(w);
 	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_REFUSED);
-	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_ARGB8888,
-						       DRM_FORMAT_XRGB8888));
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XRGB8888,
-							DRM_FORMAT_XRGB8888));
 	v27_ox_wire_present(w);
 	KUNIT_EXPECT_EQ(test, w->sends, 3U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
@@ -1221,13 +1223,6 @@ static void v27_opaque_x_queue_send_failure_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_READY);
 }
 
-static bool v27_has_format(const u32 *fmts, u32 n, u32 format)
-{
-	for (u32 i = 0; i < n; i++)
-		if (fmts[i] == format)
-			return true;
-	return false;
-}
 
 /*
  * XRGB on the primary: offered where X is opaque or made so, never on an
@@ -1238,7 +1233,7 @@ static void v27_opaque_x_primary_formats_test(struct kunit *test)
 	const u32 *fmts;
 	u32 n;
 
-	/* X as alpha, property sent: alpha formats plus XR24 and XB24. */
+	/* X as alpha, property sent and verified: alpha formats plus XR24 and XB24. */
 	fmts = apple_plane_primary_formats(true, true, true, true, false, &n);
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
@@ -1247,7 +1242,7 @@ static void v27_opaque_x_primary_formats_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB2101010));
 	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB2101010));
 
-	/* X as alpha, no property: alpha only, as before. */
+	/* X as alpha, no property or unverified: alpha only, as before. */
 	fmts = apple_plane_primary_formats(true, true, true, false, false, &n);
 	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
@@ -1572,7 +1567,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_opaque_x_id_gate_test),
 	KUNIT_CASE(v27_opaque_x_refusal_not_fatal_test),
 	KUNIT_CASE(v27_opaque_x_primary_formats_test),
-	KUNIT_CASE(v27_opaque_x_rejects_test),
+	KUNIT_CASE(v27_opaque_x_unverified_test),
 	KUNIT_CASE(v27_opaque_x_queue_path_test),
 	KUNIT_CASE(v27_opaque_x_queue_send_failure_test),
 	KUNIT_CASE(v27_rt_bw_short_reply_test),

@@ -756,6 +756,8 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 				    "%s row %u", rows[i].compat, i);
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_id(dcp), rows[i].id,
 				    "%s row %u", rows[i].compat, i);
+		/* Sent where the id is known, XRGB offered nowhere until verified. */
+		KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 		/* The panel is what sends it. */
 		dcp->panel_identity = NULL;
 		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);

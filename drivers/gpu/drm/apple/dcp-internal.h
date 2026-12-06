@@ -1745,8 +1745,7 @@ void iomfb_apply_opaque_x_h17p(struct apple_dcp *dcp, dcp_callback_t callback,
 			       void *cookie);
 void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp);
 u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp);
-bool iomfb_opaque_x_rejects(const struct apple_dcp *dcp, u32 old_format,
-			    u32 new_format);
+bool iomfb_v27_opaque_x_offers_xrgb(const struct apple_dcp *dcp);
 void iomfb_opaque_x_restarted(struct apple_dcp *dcp);
 int iomfb_configure_backlight_h17p(struct apple_dcp *dcp, u32 maximum,
 				   bool inherited_valid, u32 inherited,
