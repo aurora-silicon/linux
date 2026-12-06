@@ -146,6 +146,8 @@ ASAHI_TESTS = {
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
     'j613-mtp-s2idle-tests.py': [([], PASS)],
+    'legacy-probe-compat-tests.py': [([], PASS)]
+        + mutations('--mutation', ('start-cpu-before-select', 'accept-g14x-27-2'), []),
     'legacy-wq-prepub-abort-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-job-drop-rollback',
                                    'old-submission-drop-last-submitted',

@@ -164,6 +164,30 @@ pub(crate) enum ProbeConfig {
     M5,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LegacyGpuManagerKind {
+    G13V12_3,
+    G14V12_4,
+    G13V13_5,
+    G14V13_5,
+    G14XV13_5,
+}
+
+fn select_legacy_gpu_manager(
+    gpu_gen: hw::GpuGen,
+    gpu_variant: hw::GpuVariant,
+    compat: &[u32],
+) -> Option<LegacyGpuManagerKind> {
+    match (gpu_gen, gpu_variant, compat) {
+        (hw::GpuGen::G13, _, &[12, 3, 0]) => Some(LegacyGpuManagerKind::G13V12_3),
+        (hw::GpuGen::G14, hw::GpuVariant::G, &[12, 4, 0]) => Some(LegacyGpuManagerKind::G14V12_4),
+        (hw::GpuGen::G13, _, &[13, 5, 0]) => Some(LegacyGpuManagerKind::G13V13_5),
+        (hw::GpuGen::G14, hw::GpuVariant::G, &[13, 5, 0]) => Some(LegacyGpuManagerKind::G14V13_5),
+        (hw::GpuGen::G14, _, &[13, 5, 0]) => Some(LegacyGpuManagerKind::G14XV13_5),
+        _ => None,
+    }
+}
+
 // OF Device ID table. Linux 7.3's of_device_table!() takes no attributes on
 // its entries, so the entries that the native G15 backend owns when it is
 // built are passed in by configuration.
@@ -501,6 +525,19 @@ impl platform::Driver for AsahiPlatformDriver {
             return Err(ENODEV);
         }
 
+        let Some(manager_kind) =
+            select_legacy_gpu_manager(cfg.gpu_gen, cfg.gpu_variant, compat.as_slice())
+        else {
+            dev_info!(
+                pdev.as_ref(),
+                "Unsupported GPU/firmware combination ({:?}, {:?}, {:?})\n",
+                cfg.gpu_gen,
+                cfg.gpu_variant,
+                compat
+            );
+            return Err(ENODEV);
+        };
+
         // SAFETY: The selected SoC's UAT output width bounds all device DMA.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
 
@@ -518,31 +555,21 @@ impl platform::Driver for AsahiPlatformDriver {
         // probe errors drop this local owner while the bound callback is live.
         let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
 
-        let gpu = match (cfg.gpu_gen, cfg.gpu_variant, compat.as_slice()) {
-            (hw::GpuGen::G13, _, &[12, 3, 0]) => {
+        let gpu = match manager_kind {
+            LegacyGpuManagerKind::G13V12_3 => {
                 gpu::GpuManagerG13V12_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
             }
-            (hw::GpuGen::G14, hw::GpuVariant::G, &[12, 4, 0]) => {
+            LegacyGpuManagerKind::G14V12_4 => {
                 gpu::GpuManagerG14V12_4::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
             }
-            (hw::GpuGen::G13, _, &[13, 5, 0]) => {
+            LegacyGpuManagerKind::G13V13_5 => {
                 gpu::GpuManagerG13V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
             }
-            (hw::GpuGen::G14, hw::GpuVariant::G, &[13, 5, 0]) => {
+            LegacyGpuManagerKind::G14V13_5 => {
                 gpu::GpuManagerG14V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
             }
-            (hw::GpuGen::G14, _, &[13, 5, 0]) => {
+            LegacyGpuManagerKind::G14XV13_5 => {
                 gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
-            }
-            _ => {
-                dev_info!(
-                    pdev.as_ref(),
-                    "Unsupported GPU/firmware combination ({:?}, {:?}, {:?})\n",
-                    cfg.gpu_gen,
-                    cfg.gpu_variant,
-                    compat
-                );
-                return Err(ENODEV);
             }
         };
         gpu.init()?;
