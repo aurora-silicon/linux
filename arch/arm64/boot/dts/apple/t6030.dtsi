@@ -34,6 +34,7 @@
 		compatible = "apple,t6030-clpc", "apple,clpc";
 		apple,smc = <&smc>;
 		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
 		apple,low-power-smc-notice;
 	};
 
