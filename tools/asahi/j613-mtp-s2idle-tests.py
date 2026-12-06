@@ -13,17 +13,17 @@ pre=r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <errno.h>
+#define READ_ONCE(x) (x)
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define DART_TCR(d,s) (s)
 #define APPLE_ASC_CPU_CONTROL 0x44
 #define APPLE_ASC_CPU_CONTROL_RUN 16
 #define PM_SUSPEND_TO_IDLE 1
-#define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
 static int pm_suspend_target_state=1;
 struct device {void *data;bool awake;};
 struct hw {unsigned tcr_bypass;};
-struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated;struct hw *hw;unsigned tcr;};
+struct apple_dart {bool live_mtp,live_mtp_sleep,pmp_sleep_managed,pmp_wake_gated,keep_live;struct hw *hw;unsigned tcr;};
 struct apple_rtkit_helper {bool adopted;unsigned char *asc_base;};
 static void *dev_get_drvdata(struct device *d){return d->data;}
 static unsigned apple_dart_readl(struct apple_dart *d,unsigned sid){assert(sid==1);return d->tcr;}
@@ -57,6 +57,10 @@ int main(void){
  a.pmp_wake_gated=false;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
  a.pmp_sleep_managed=false;a.pmp_wake_gated=true;assert(apple_dart_system_suspend(&d)==7&&apple_dart_system_resume(&d)==8);
  a.pmp_wake_gated=false;
+ // apple,keep-live-across-sleep: a marked DART is left alone in both directions, unmarked is not.
+ a.keep_live=true;forced_suspend=forced_resume=0;
+ assert(!apple_dart_system_suspend(&d)&&!apple_dart_system_resume(&d)&&!forced_suspend&&!forced_resume);
+ a.keep_live=false;
  unsigned regs[32]={0};struct apple_rtkit_helper h={.adopted=true,.asc_base=(void *)regs};d.data=&h;d.awake=false;
  regs[0x44/4]=16;assert(!apple_rtkit_helper_suspend(&d)&&d.awake);assert(!apple_rtkit_helper_resume(&d));
  regs[0x44/4]=0;assert(apple_rtkit_helper_resume(&d)==-EHOSTDOWN&&!regs[0x44/4]);
