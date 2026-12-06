@@ -376,6 +376,14 @@ static u32 seg_features(struct avd_ctx *ctx, struct avd_vp9_run *run,
 	u32 feature_val = 0;
 	int feature_id = 0;
 
+	/*
+	 * Feature data persists while segmentation is off, but only applies
+	 * while it is on (VP9 seg_feature_active()). The hardware applies
+	 * whatever it is given, so send none for an unsegmented frame.
+	 */
+	if (!(seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED))
+		return 0;
+
 	feature_id = V4L2_VP9_SEG_LVL_ALT_Q;
 	feature_val |= VP9_FEAT_LVL_ALT_Q_EN(v4l2_vp9_seg_feat_enabled(
 		seg->feature_enabled, feature_id, segid));
