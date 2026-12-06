@@ -1691,14 +1691,14 @@ impl SepData {
         this.control_wq.notify_all();
 
         let Some(sep_node) = dt::sep_node() else {
-            dev_err!(
+            dev_err_ratelimited!(
                 this.dev,
                 "hibernation: the enclave node is gone; the enclave stays unused\n"
             );
             return;
         };
         if let Err(e) = dt::clear_registration_sent(&sep_node) {
-            dev_err!(
+            dev_err_ratelimited!(
                 this.dev,
                 "hibernation: the registration marker stays ({:?}); the enclave stays unused\n",
                 e
@@ -1706,14 +1706,14 @@ impl SepData {
             return;
         }
         if let Err(e) = pm::rebind(&this.dev) {
-            dev_err!(
+            dev_err_ratelimited!(
                 this.dev,
                 "hibernation: the driver could not be bound again ({:?}); the enclave stays unused\n",
                 e
             );
             return;
         }
-        dev_info!(
+        dev_info_ratelimited!(
             this.dev,
             "hibernation: the enclave was started again; binding the driver again\n"
         );

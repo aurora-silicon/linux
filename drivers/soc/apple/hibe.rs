@@ -259,7 +259,7 @@ impl SepData {
         // the hibernation sleep-type; a prepare asked outside that flow is
         // not serviced and wedges the endpoint. Drive it in-flow only.
         if !self.hibernating.load(Relaxed) {
-            dev_warn!(self.dev, "hibe: prepare refused outside a hibernation flow\n");
+            dev_warn_ratelimited!(self.dev, "hibe: prepare refused outside a hibernation flow\n");
             return Err(EAGAIN);
         }
         self.hibe_register()?;
@@ -267,11 +267,11 @@ impl SepData {
         let word = self.hibe_exchange(prepare_request())?.ok_or(ETIMEDOUT)?;
         let f = decode(&Message { msg0: word, msg1: 0 });
         if !hibe_reply_ok(&f) {
-            dev_warn!(self.dev, "hibe: prepare refused (msg0 {:#018x})\n", word);
+            dev_warn_ratelimited!(self.dev, "hibe: prepare refused (msg0 {:#018x})\n", word);
             return Err(EIO);
         }
         if !self.ool_await_written(&self.ool_hibe, 0, PREPARE_REPLY_LEN) {
-            dev_warn!(self.dev, "hibe: prepare reply not written (msg0 {:#018x})\n", word);
+            dev_warn_ratelimited!(self.dev, "hibe: prepare reply not written (msg0 {:#018x})\n", word);
             return Err(EIO);
         }
         let mut bytes = self.ool_read(&self.ool_hibe, 0, PREPARE_REPLY_LEN)?;
@@ -291,7 +291,7 @@ impl SepData {
         let _ = self.ool_write(&self.ool_hibe, 0, &[0u8; RESUME_AUTH_LEN]);
         let word = word?.ok_or(ETIMEDOUT)?;
         if !hibe_reply_ok(&decode(&Message { msg0: word, msg1: 0 })) {
-            dev_warn!(self.dev, "hibe: resume refused (msg0 {:#018x})\n", word);
+            dev_warn_ratelimited!(self.dev, "hibe: resume refused (msg0 {:#018x})\n", word);
             return Err(EIO);
         }
         Ok(word)
