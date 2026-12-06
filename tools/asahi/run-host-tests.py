@@ -737,7 +737,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('every-count', 'sibling-only', 'compute-every-count',
                                    'hazard-every-count', 'count-ignored', 'idle-siblings-promoted',
                                    'no-count', 'compute-dropped', 'hazard-dropped',
-                                   'render-dropped', 'render-several-only', 'own-pair-dropped',
+                                   'render-dropped', 'render-several-only', 'own-pair-promoted',
+                                   'own-pair-untyped-dropped', 'own-pair-hazard-promoted',
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
