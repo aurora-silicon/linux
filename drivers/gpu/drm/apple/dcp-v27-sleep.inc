@@ -1670,6 +1670,25 @@ static bool dcp_v27_peer_released(struct apple_dcp *dcp)
 	return !dcp->peer_reserved && !dcp->peer_owner;
 }
 
+static int dcp_v27_release_ports(struct apple_dcp *dcp)
+{
+	int hdmi_released = 0;
+	s64 edges;
+	int ret;
+
+	if (dcp_hdmi_qualify_low(dcp, true, &edges)) {
+		hdmi_released = dcp_hdmi_release_low(dcp, true, edges);
+		if (hdmi_released < 0)
+			return hdmi_released;
+	}
+
+	ret = dcp_v27_ext_release(dcp);
+	if (ret < 0 || (!ret && !hdmi_released))
+		return ret;
+
+	return dcp_v27_step(dcp->sleep_v27, "quiesce", dcp_v27_ext_quiesce(dcp));
+}
+
 static int dcp_v27_prepare_firmware(struct apple_dcp *dcp);
 
 static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
@@ -1754,34 +1773,30 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
 	if (dcp_v27_external(dcp) && t6050_ext_sleep) {
-		int hdmi_released = 0;
-		s64 edges;
+		s64 edges = atomic64_read_acquire(&dcp->hdmi_hpd_edges);
 
-		/* Keep recording edges through the final locked GPIO and ownership check. */
-		if (dcp_hdmi_qualify_low(dcp, true, &edges))
-			hdmi_released = dcp_hdmi_release_low(dcp, true, edges);
+		if (dcp->hdmi_hpd_irq) {
+			/* Count edges without starting link work while either port settles. */
+			WRITE_ONCE(dcp->hdmi_hpd_count_only, true);
+			if (dcp->s2r_hdmi_irq_disabled) {
+				/* Dark re-entry inherits the mask from the preceding suspend. */
+				enable_irq(dcp->hdmi_hpd_irq);
+				WRITE_ONCE(dcp->s2r_hdmi_irq_disabled, false);
+			} else {
+				synchronize_irq(dcp->hdmi_hpd_irq);
+			}
+		}
 
-		/*
-		 * The pulse timer can wake the IRQ thread even after disable_irq().
-		 * Leave the freezable HDMI work pending until firmware preparation:
-		 * an attached sink can still refuse sleep and need its held unplug.
-		 */
-		if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
+		ret = dcp_v27_release_ports(dcp);
+		if (dcp->hdmi_hpd_irq) {
 			dcp_s2r_hdmi_irq_disable(dcp);
+			/* The pulse timer can wake the thread even after disable_irq(). */
 			dcp_hdmi_drain_pulse(dcp);
+			WRITE_ONCE(dcp->hdmi_hpd_count_only, false);
 		}
-		if (hdmi_released < 0)
-			return hdmi_released;
-		ret = dcp_v27_ext_release(dcp);
-		if (ret < 0)
+		if (ret)
 			return ret;
-		if (ret || hdmi_released) {
-			ret = dcp_v27_step(s, "quiesce", dcp_v27_ext_quiesce(dcp));
-			if (ret)
-				return ret;
-		}
-		/* A replug before the mask can already be pulsing low again. */
-		if (hdmi_released && atomic64_read(&dcp->hdmi_hpd_edges) != edges)
+		if (dcp->hdmi_hpd_irq && atomic64_read(&dcp->hdmi_hpd_edges) != edges)
 			return dcp_v27_refuse(dcp, "HDMI edge during port release");
 	}
 	/* What is still connected after that, or with the release switched off, refuses. */

@@ -5434,6 +5434,8 @@ int dcp_fabric_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 	ktime_t start;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_fabric_sleep_release, dcp, ms);
+
 	ms[0] = ms[1] = 0;
 	guard(mutex)(&dcp_typec_fabric_lock);
 	route = dcp->active_typec_route;
@@ -5604,7 +5606,7 @@ irqreturn_t dcp_dp2hdmi_hpd_edge(int irq, void *data)
 	struct apple_dcp *dcp = data;
 
 	atomic64_inc(&dcp->hdmi_hpd_edges);
-	if (dcp_hdmi_hpd_edge(dcp))
+	if (READ_ONCE(dcp->hdmi_hpd_count_only) || dcp_hdmi_hpd_edge(dcp))
 		return IRQ_HANDLED;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
@@ -6102,6 +6104,10 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 {
 	struct apple_dcp *dcp = data;
+
+	/* A pulse timer or software replay can also wake this thread. */
+	if (READ_ONCE(dcp->hdmi_hpd_count_only))
+		return IRQ_HANDLED;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		return dcp_desktop_dp2hdmi_hpd(dcp);

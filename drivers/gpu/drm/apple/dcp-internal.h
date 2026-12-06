@@ -1579,6 +1579,7 @@ struct apple_dcp {
 	struct apple_connector *typec_connector;
 	int hdmi_hpd_irq;
 	atomic64_t hdmi_hpd_edges;
+	bool hdmi_hpd_count_only;
 
 	/* H17P policy shared by backlight, commit, and reply workers. */
 	struct {
