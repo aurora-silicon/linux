@@ -1430,16 +1430,15 @@ unwind:
 static int cs42l84_dcid_measure_locked(struct cs42l84_private *cs42l84,
 				       bool poll_ring)
 {
-	static const u8 ranges[] = {
-		CS42L84_DCID_RANGE_3,
-		CS42L84_DCID_RANGE_2,
-	};
 	struct regmap *regmap = cs42l84->regmap;
 	struct cs42l84_dcid_result res = {};
 	unsigned int reg, saved_irq_mask, saved_autoctl;
 	u8 gnd_sel = cs42l84->hs_gnd_sel ?: CS42L84_DCID_GND_HS3;
 	u8 stat[4], trims[3];
-	int ret, uret = 0, i;
+	u16 dac_code, u_code, d_code;
+	s16 delta;
+	u32 r_pd = 0, r_par = 0, r_hp = 0;
+	int ret, uret = 0, calc_ret;
 
 	res.generation = ++cs42l84->dcid_generation;
 	res.timestamp = ktime_get_boottime();
@@ -1517,58 +1516,52 @@ static int cs42l84_dcid_measure_locked(struct cs42l84_private *cs42l84,
 	if (ret)
 		goto restore_outer;
 
-	for (i = 0; i < ARRAY_SIZE(ranges); i++) {
-		u16 dac_code, u_code, d_code;
-		s16 delta;
-		u32 r_pd = 0, r_par = 0, r_hp = 0;
-		int calc_ret;
+	/*
+	 * Acquire on range 2 directly, which matches the factory offset and
+	 * gradient trim registers (0x1207 / 0x120a) and transfer scaling used
+	 * by cs42l84_dcid_calc_ohms().
+	 */
+	ret = cs42l84_dcid_attempt_locked(cs42l84, CS42L84_DCID_RANGE_2,
+					  gnd_sel, stat, trims);
+	if (ret)
+		goto restore_outer;
 
-		ret = cs42l84_dcid_attempt_locked(cs42l84, ranges[i], gnd_sel,
-						  stat, trims);
-		if (ret)
-			goto restore_outer;
+	cs42l84_dcid_decode_raw(stat, &dac_code, &u_code, &d_code, &delta);
 
-		cs42l84_dcid_decode_raw(stat, &dac_code, &u_code, &d_code, &delta);
+	res.range = CS42L84_DCID_RANGE_2;
+	res.dac_code = dac_code;
+	res.u_code = u_code;
+	res.d_code = d_code;
+	res.delta = delta;
+	res.off_trim = trims[0];
+	res.gain_trim = trims[1];
+	res.pd_trim = trims[2];
 
-		res.range = ranges[i];
-		res.dac_code = dac_code;
-		res.u_code = u_code;
-		res.d_code = d_code;
-		res.delta = delta;
-		res.off_trim = trims[0];
-		res.gain_trim = trims[1];
-		res.pd_trim = trims[2];
-
-		calc_ret = cs42l84_dcid_calc_ohms(dac_code, res.off_trim,
-						  res.gain_trim, res.pd_trim,
-						  &r_pd, &r_par, &r_hp);
-		/*
-		 * Retry once on range 2 if range 3 hits 10-bit full-scale
-		 * saturation or fails conversion bounds.
-		 */
-		if (i == 0 && (dac_code == 0x3ff || calc_ret))
-			continue;
-
-		if (calc_ret) {
-			res.status = CS42L84_DCID_INVALID;
-			ret = calc_ret;
-		} else {
-			res.r_pd_ohms = r_pd;
-			res.r_parallel_ohms = r_par;
-			res.r_headphone_ohms = r_hp;
-			res.status = CS42L84_DCID_OK;
-			ret = 0;
-		}
-		break;
+	calc_ret = cs42l84_dcid_calc_ohms(dac_code, res.off_trim,
+					  res.gain_trim, res.pd_trim,
+					  &r_pd, &r_par, &r_hp);
+	if (calc_ret) {
+		res.status = CS42L84_DCID_INVALID;
+		ret = calc_ret;
+	} else {
+		res.r_pd_ohms = r_pd;
+		res.r_parallel_ohms = r_par;
+		res.r_headphone_ohms = r_hp;
+		res.status = CS42L84_DCID_OK;
+		ret = 0;
 	}
 
 restore_outer:
 	uret |= regmap_update_bits(regmap, CS42L84_HSBIAS_SC_AUTOCTL,
 				   CS42L84_HSBIAS_SC_AUTOCTL_TIP_SENSE_EN,
 				   saved_autoctl);
+	/*
+	 * Clear sticky plug edges latched during DCID switching before
+	 * unmasking so a real unplug after unmasking is never swallowed.
+	 */
+	uret |= regmap_read(regmap, CS42L84_TSRS_PLUG_INT_STATUS, &reg);
 	uret |= regmap_update_bits(regmap, CS42L84_TSRS_PLUG_INT_MASK,
 				   CS42L84_TSRS_PLUG_VAL_MASK, saved_irq_mask);
-	uret |= regmap_read(regmap, CS42L84_TSRS_PLUG_INT_STATUS, &reg);
 
 	if (ret == -ETIMEDOUT)
 		res.status = CS42L84_DCID_TIMEOUT;
@@ -1594,6 +1587,8 @@ restore_outer:
 
 	return ret;
 }
+
+static void cs42l84_revert_hs(struct cs42l84_private *cs42l84);
 
 static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 {
@@ -1658,13 +1653,6 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	case 0b10: /* load */
 		dev_dbg(cs42l84->dev, "Detected mic\n");
 		cs42l84->hs_type = SND_JACK_HEADSET;
-		cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
-		cs42l84_dcid_measure_locked(cs42l84,
-					    cs42l84->tip_state == CS42L84_PLUG ||
-					    cs42l84->ring_state == CS42L84_PLUG);
-		snd_soc_jack_report(cs42l84->jack, SND_JACK_HEADSET,
-				SND_JACK_HEADSET);
-		cs42l84_remote_start(cs42l84);
 		break;
 
 	case 0b00: /* open */
@@ -1673,15 +1661,32 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	case 0b11: /* shorted */
 	default:
 		cs42l84->hs_type = SND_JACK_HEADPHONE;
-		cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
-		cs42l84_dcid_measure_locked(cs42l84,
-					    cs42l84->tip_state == CS42L84_PLUG ||
-					    cs42l84->ring_state == CS42L84_PLUG);
-		snd_soc_jack_report(cs42l84->jack, SND_JACK_HEADPHONE,
-				SND_JACK_HEADSET);
 		dev_dbg(cs42l84->dev, "Detected bare headphone (no mic)\n");
 		break;
 	}
+
+	cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
+	cs42l84_dcid_measure_locked(cs42l84,
+				    cs42l84->tip_state == CS42L84_PLUG ||
+				    cs42l84->ring_state == CS42L84_PLUG);
+
+	/*
+	 * Plug IRQs were masked during DCID; re-check live plug sense so an
+	 * unplug during detection never leaves the jack stuck reported as in.
+	 */
+	if (!cs42l84_sense_plugged(cs42l84)) {
+		dev_dbg(cs42l84->dev, "Unplugged during detection, reverting\n");
+		cs42l84->tip_state = CS42L84_UNPLUG;
+		cs42l84->ring_state = CS42L84_UNPLUG;
+		cs42l84->hs_type = 0;
+		cs42l84_revert_hs(cs42l84);
+		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_HEADSET);
+		return;
+	}
+
+	snd_soc_jack_report(cs42l84->jack, cs42l84->hs_type, SND_JACK_HEADSET);
+	if (cs42l84->hs_type == SND_JACK_HEADSET)
+		cs42l84_remote_start(cs42l84);
 }
 
 static void cs42l84_revert_hs(struct cs42l84_private *cs42l84)
@@ -1811,11 +1816,15 @@ static irqreturn_t cs42l84_irq_thread(int irq, void *data)
 				if (current_tip_state != CS42L84_PLUG) {
 					dev_dbg(cs42l84->dev, "Wobbly connection, detection invalidated\n");
 					cs42l84->tip_state = CS42L84_UNPLUG;
+					cs42l84->ring_state = CS42L84_UNPLUG;
+					cs42l84->hs_type = 0;
 					cs42l84_revert_hs(cs42l84);
+					snd_soc_jack_report(cs42l84->jack, 0,
+							    SND_JACK_HEADSET);
+				} else {
+					/* Unmask ring sense interrupts */
+					cs42l84_set_interrupt_masks(cs42l84, 0);
 				}
-
-				/* Unmask ring sense interrupts */
-				cs42l84_set_interrupt_masks(cs42l84, 0);
 				break;
 			case CS42L84_UNPLUG:
 				cs42l84->ring_state = CS42L84_UNPLUG;
