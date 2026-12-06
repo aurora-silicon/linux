@@ -2461,6 +2461,58 @@ static const struct {
 	{ "wake",      offsetof(struct t6041_sleep, wake),    0xc + 4 * WAKE_WORDS },
 };
 
+/*
+ * Enable cold-boot AXI2AF idle clock-gating on apcie_sys_gp (plus its
+ * bootloader-supplied axi2af tunable) and axi2af-ans so cold boot matches
+ * post-wake power state. Never touch live PHY/PLL/clkgen tunables here.
+ */
+static void t6041_apcie_cold_axi2af(struct t6041_sleep *s)
+{
+	bool gp_done = false, ans_done = false;
+
+	if (s->ap_axi && s->ps_apcie[T6041_APCIE_SYS_GP]) {
+		void __iomem *ps = s->ps_apcie[T6041_APCIE_SYS_GP];
+		u32 val = readl(ps);
+		bool was_auto = !!(val & PS_AUTO_ENABLE);
+
+		if (was_auto)
+			t6041_ps_clear_auto(ps);
+		if (FIELD_GET(PS_ACTUAL, readl(ps)) == 0xf) {
+			writel(readl(s->ap_axi + 0x104) | 1, s->ap_axi + 0x104);
+			writel(readl(s->ap_axi + 0x108) | 1, s->ap_axi + 0x108);
+			if (s->tun_axi2af)
+				apple_tunable_apply(s->ap_axi, s->tun_axi2af);
+			dsb(sy);
+			gp_done = true;
+		}
+		if (was_auto)
+			writel((readl(ps) & ~(PS_BUSY | PS_FLAGS)) | PS_AUTO_ENABLE, ps);
+	}
+
+	if (s->axi2af[AXI2AF_ANS] && s->ps_apcie[T6041_APCIE_ANS]) {
+		void __iomem *ps = s->ps_apcie[T6041_APCIE_ANS];
+		u32 val = readl(ps);
+		bool was_auto = !!(val & PS_AUTO_ENABLE);
+
+		if (was_auto)
+			t6041_ps_clear_auto(ps);
+		if (FIELD_GET(PS_ACTUAL, readl(ps)) == 0xf) {
+			writel(readl(s->axi2af[AXI2AF_ANS] + 0x4) | 1,
+			       s->axi2af[AXI2AF_ANS] + 0x4);
+			writel(readl(s->axi2af[AXI2AF_ANS] + 0x8) | 1,
+			       s->axi2af[AXI2AF_ANS] + 0x8);
+			dsb(sy);
+			ans_done = true;
+		}
+		if (was_auto)
+			writel((readl(ps) & ~(PS_BUSY | PS_FLAGS)) | PS_AUTO_ENABLE, ps);
+	}
+
+	if (gp_done || ans_done)
+		dev_info(s->dev, "cold-boot AXI2AF idle-gating enabled (apcie_sys_gp=%d ans=%d)\n",
+			 gp_done, ans_done);
+}
+
 static int t6041_sleep_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2533,6 +2585,8 @@ static int t6041_sleep_probe(struct platform_device *pdev)
 		dev_info(dev, "no PCIe tunables for ANS: no deep sleep\n");
 		return -ENODEV;
 	}
+
+	t6041_apcie_cold_axi2af(s);
 
 	t6041_sleep = s;
 	ret = spin_table_set_power_ops(&t6041_cpu_power_ops);
