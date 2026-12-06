@@ -49,15 +49,15 @@ static struct sn201202x sn;
 static u8 selected, advertised;
 static unsigned polls, busy_cycles, writes, length_reads, payload_reads, bytes;
 static int select_error, status_error, length_error, payload_error;
-static bool wrong, forever, completed, length_checked;
+static bool wrong, forever, completed, length_checked, select_irq_done, t8132_compat;
 static struct tps6598x *spmi_device_get_drvdata(struct spmi_device *s) { return &s->tps; }
 static struct sn201202x *tps_to_sn(struct tps6598x *t) { (void)t; return &sn; }
 static void reinit_completion(struct completion *c) { (void)c; }
 static bool wait_for_completion_timeout(struct completion *c,unsigned n)
-{ (void)c; (void)n; return false; }
+{ (void)c; (void)n; return select_irq_done; }
 static void msleep(unsigned n) { (void)n; }
 static bool of_device_is_compatible(void *node,const char *name)
-{ assert(!strcmp(name,"apple,t8132-sn201202x")); return node != NULL; }
+{ assert(!strcmp(name,"apple,t8132-sn201202x")); return node != NULL && t8132_compat; }
 static int spmi_register_zero_write(struct spmi_device *s,u8 reg)
 { (void)s; selected=reg; writes++; return select_error; }
 static int spmi_register_read(struct spmi_device *s,u8 reg,u8 *value)
@@ -77,7 +77,8 @@ static int spmi_register_read(struct spmi_device *s,u8 reg,u8 *value)
 static int spmi_ext_register_read(struct spmi_device *s,unsigned off,void *val,size_t len)
 {
     assert(completed);
-    if(s->dev.of_node) assert(length_checked);
+    if(sn.select_polled || (sn.polled && s->dev.of_node && t8132_compat))
+        assert(length_checked);
     assert(len>0 && len<=16 && off==0x20+bytes && off+len<=0x60);
     payload_reads++;
     if(payload_error) return payload_error;
@@ -87,12 +88,16 @@ static int spmi_ext_register_read(struct spmi_device *s,unsigned off,void *val,s
 }
 #define read_poll_timeout(op,ret,condition,delay,bound,sleep_before,...) ({ \
     int poll_ret=-ETIMEDOUT; \
+    (void)(delay); (void)(bound); (void)(sleep_before); \
     for(unsigned attempt=0;attempt<8;attempt++) { \
         (ret)=op(__VA_ARGS__); if(condition) { poll_ret=0; break; } \
     } poll_ret; })
+#define SN201202X_SELECT_TIMEOUT_US 100000
 #define SN201202X_ATOMIC_SELECT_MS 10
+#define usecs_to_jiffies(x) (x)
+#define max(a,b) ((a)>(b) ? (a) : (b))
 #define read_poll_timeout_atomic read_poll_timeout
-''' + function(source, "regmap_sn201202x_select_reg") + function(source, "__regmap_sn201202x_read") + r'''
+''' + function(source, "sn201202x_select_reg") + function(source, "regmap_sn201202x_select_reg") + function(source, "__regmap_sn201202x_read") + r'''
 #define regmap_sn201202x_read __regmap_sn201202x_read
 static void clean(struct spmi_device *s)
 {
@@ -101,7 +106,7 @@ static void clean(struct spmi_device *s)
     selected=0; advertised=4; busy_cycles=2;
     polls=writes=length_reads=payload_reads=bytes=0;
     select_error=status_error=length_error=payload_error=0;
-    wrong=forever=completed=length_checked=false;
+    wrong=forever=completed=length_checked=select_irq_done=t8132_compat=false;
 }
 int main(void)
 {
@@ -148,24 +153,41 @@ int main(void)
     reg=0x80;
     assert(regmap_sn201202x_read(&s,&reg,1,out,4)==-EINVAL && !writes);
     puts("ok 4 - transport errors and invalid transfer bounds propagate");
-    clean(&s); s.dev.of_node=NULL; reg=0x5f; advertised=0;
+    clean(&s); sn.polled=true; sn.select_polled=false; reg=0x5f; advertised=0;
     assert(!regmap_sn201202x_read(&s,&reg,1,out,4) && !length_reads && bytes==4);
-    puts("ok 5 - older SN201202x transport behavior preserved");
+    clean(&s); sn.polled=true; sn.select_polled=false; s.dev.of_node=NULL; t8132_compat=true;
+    reg=0x5f; advertised=0;
+    assert(!regmap_sn201202x_read(&s,&reg,1,out,4) && !length_reads && bytes==4);
+    clean(&s); sn.polled=false; sn.select_polled=false; select_irq_done=true;
+    busy_cycles=0; t8132_compat=true; reg=0x5f; advertised=0;
+    assert(!regmap_sn201202x_read(&s,&reg,1,out,4) && !length_reads && bytes==4);
+    puts("ok 5 - older SN201202x and IRQ-backed select transport behavior preserved");
+    clean(&s); sn.polled=true; sn.select_polled=false; t8132_compat=true; reg=0x5f; advertised=4;
+    memset(out,0xa5,sizeof(out));
+    assert(!regmap_sn201202x_read(&s,&reg,1,out,4) && length_reads==1 && length_checked && bytes==4);
+    clean(&s); sn.polled=true; sn.select_polled=false; t8132_compat=true; reg=0x5f; advertised=3;
+    assert(regmap_sn201202x_read(&s,&reg,1,out,4)==-EIO && length_reads==1 && !payload_reads);
+    clean(&s); sn.polled=true; sn.select_polled=false; t8132_compat=true; reg=0x5f; advertised=65;
+    assert(regmap_sn201202x_read(&s,&reg,1,out,4)==-EIO && length_reads==1 && !payload_reads);
+    puts("ok 6 - legacy fully polled T8132 payload-length check preserved");
     return 0;
 }
 '''
     busy = program.replace("err || val == reg", "err || (val & 0x7f) == reg")
-    unchecked = program.replace(
-        'if (of_device_is_compatible(sdev->dev.of_node, "apple,t8132-sn201202x"))',
-        'if (false)', 1)
+    unchecked = program.replace("sn->select_polled ||", "false &&", 1)
+    polled_t8132_unchecked = program.replace("sn->polled &&", "false &&", 1)
+    irq_select_compat = program.replace("sn->polled &&", "true &&", 1)
     oversized = program.replace("size > TPS_MAX_LEN", "false", 1)
-    assert all(text != program for text in [busy, unchecked, oversized])
+    assert all(text != program for text in [busy, unchecked, polled_t8132_unchecked, irq_select_compat, oversized])
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    print("TAP version 13\n1..6", flush=True)
+    print("TAP version 13\n1..7", flush=True)
     with tempfile.TemporaryDirectory(prefix="sn201202x-transport-") as directory:
         tmp = Path(directory)
         for name, text in [("production", program), ("busy", busy),
-                           ("unchecked", unchecked), ("oversized", oversized)]:
+                           ("unchecked", unchecked),
+                           ("polled_t8132_unchecked", polled_t8132_unchecked),
+                           ("irq_select_compat", irq_select_compat),
+                           ("oversized", oversized)]:
             c, binary = tmp / (name + ".c"), tmp / name
             c.write_text(text)
             options = [] if name == "production" else ["-Wno-unused-function"]
@@ -176,7 +198,7 @@ int main(void)
                 result.check_returncode()
             elif result.returncode == 0:
                 raise RuntimeError(f"negative control passed: {name}")
-    print("ok 6 - busy, missing-length and oversize negative controls rejected")
+    print("ok 7 - busy, missing-length, polled-T8132, IRQ-compat and oversize negative controls rejected")
     return 0
 
 

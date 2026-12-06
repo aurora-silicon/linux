@@ -55,12 +55,14 @@ config MT7932_AWDL_KUNIT_TEST
 config MT7932_RF_KUNIT_TEST
 	bool "KUnit tests for MT7932 terminal RF failure" if !KUNIT_ALL_TESTS
 	depends on KUNIT=y && MT7932_FULLMAC
+	select IRQ_SIM
 	default KUNIT_ALL_TESTS
 	help
 	  Exercise the driver's terminal calibration failure and startup
 	  admission paths with synthetic devices, without radio hardware.
 	  Check association wakeups, retained peer ownership and refusal to
 	  reopen RF admission after a terminal calibration error.
+	  Check that a connection whose AP the firmware lost is ended.
 
 config MT7932_KUNIT_TEST
 	bool "KUnit tests for MT7932 firmware input validation" if !KUNIT_ALL_TESTS

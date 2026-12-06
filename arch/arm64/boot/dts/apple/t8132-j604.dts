@@ -83,6 +83,46 @@
 &dcp {
 	apple,panel-width-mm = <302>;
 	apple,panel-height-mm = <196>;
+	apple,pmc-interface = <&pmc_disp0>;
+
+	panel: panel {
+		compatible = "apple,panel-j604", "apple,panel-mini-led", "apple,panel";
+		/* 3024x1964 at 254 ppi; 74 notch rows above the desktop. */
+		width-mm = <302>;
+		height-mm = <196>;
+		adj-height-mm = <189>;
+		apple,max-brightness = <1000>;
+	};
+};
+
+/*
+ * The DCP powers its display domains down while blanked
+ * (appledrm.power_gate_ms): the clock protection slices of its DARTs, as the
+ * J604 ADT has them (42 and 8), and the consumer-switched display power states.
+ */
+&ps_disp_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+};
+
+&ps_disp_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+};
+
+&ps_disp_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x2504c 0x3 0x3>, <0x25070 0x1 0x0>;
+};
+
+&dcp_dart {
+	apple,clock-protection = <&ps_prot 42>;
+};
+
+&disp0_dart {
+	apple,clock-protection = <&ps_prot 8>;
 };
 
 /*
@@ -199,7 +239,7 @@
 	label = "USB-C Left Rear";
 };
 
-/* hpm3 is ATC3's port controller; hpm5, the MagSafe port's, is not wired. */
+/* hpm3 is ATC3's port controller. The MagSafe port's, hpm5, is in t8132-laptop.dtsi. */
 &nub_spmi_a1 {
 	status = "okay";
 
@@ -266,7 +306,6 @@
 };
 
 &dwc3_3 {
-	dr_mode = "host";
 	maximum-speed = "super-speed";
 	phys = <&atcphy3 PHY_TYPE_USB2>, <&atcphy3 PHY_TYPE_USB3>;
 	phy-names = "usb2-phy", "usb3-phy";
@@ -294,10 +333,74 @@
 &wifi0 {
 	/* ADT /arm-io/wlan module-instance */
 	brcm,board-type = "apple,guam";
+	wakeup-source;
 };
 
 &bluetooth0 {
 	brcm,board-type = "apple,guam";
+};
+
+/* Native radio sleep recovery needs CLKREQ# (ADT pci-bridge0 function-clkreq 0xa0). */
+&port00 {
+	clkreq-gpios = <&pinctrl_ap 160 GPIO_ACTIVE_LOW>;
+};
+
+/*
+ * External DCP deep-sleep power-off: consumer-switched power states and
+ * ADT-verified clock-protection slices (5, 4, 30, 29), matching the J713.
+ */
+&ps_dispext0_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext0 4 0x800104>;
+};
+
+&ps_dispext0_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	power-domains = <&ps_dispext0_sys>, <&pmc_dispext0>;
+};
+
+&ps_dispext0_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x256cc 0x3 0x3>, <0x256f0 0x3 0x0>;
+};
+
+&ps_dispext1_sys {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	apple,bridge-link = <&dcpext1 4 0x800104>;
+};
+
+&ps_dispext1_fe {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	power-domains = <&ps_dispext1_sys>, <&pmc_dispext1>;
+};
+
+&ps_dispext1_cpu {
+	apple,firmware-owned;
+	apple,consumer-switched;
+	/* Power-gate retention workaround, as macOS sets it while off. */
+	apple,retention-workaround = <0x25b4c 0x3 0x3>, <0x25b70 0x3 0x0>;
+};
+
+&dcpext0_dart {
+	apple,clock-protection = <&ps_prot 5>;
+};
+
+&dispext0_dart {
+	apple,clock-protection = <&ps_prot 4>;
+};
+
+&dcpext1_dart {
+	apple,clock-protection = <&ps_prot 30>;
+};
+
+&dispext1_dart {
+	apple,clock-protection = <&ps_prot 29>;
 };
 
 /*
@@ -327,10 +430,6 @@
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j604.bin";
 	};
-
-	/* J604 ADT /arm-io/dockchannel-mtp/mtp-transport/actuator: Force Touch */
-	actuator {
-	};
 };
 
 /*
@@ -351,7 +450,7 @@
 
 #include "hwmon-common.dtsi"
 #include "hwmon-laptop.dtsi"
-#include "hwmon-fan-dual.dtsi"
+#include "hwmon-fan.dtsi"
 #include "t8132-j604-hwmon-rails.dtsi"
 
 /*
@@ -375,6 +474,42 @@
 };
 
 &avd {
+	status = "okay";
+};
+
+&ps_venc_sys {
+	status = "okay";
+};
+
+&ps_venc_dma {
+	status = "okay";
+};
+
+&ps_venc_pipe4 {
+	status = "okay";
+};
+
+&ps_venc_pipe5 {
+	status = "okay";
+};
+
+&ps_venc_me0 {
+	status = "okay";
+};
+
+&ps_venc_me1 {
+	status = "okay";
+};
+
+&dart_ave0 {
+	status = "okay";
+};
+
+&dart_ave1 {
+	status = "okay";
+};
+
+&ave {
 	status = "okay";
 };
 
@@ -620,3 +755,27 @@
 		};
 	};
 };
+
+/*
+ * Keyboard backlight on macOS's scale: its levels 0.0625..1.0 drive
+ * 69..336 of 960 PWM cycles, on = 52 + 284 * level, so the top level is
+ * 35 % duty and the line starts at 5.42 %.
+ */
+&kbd_led {
+	min-duty-cycle-bp = <542>;
+	max-duty-cycle-bp = <3500>;
+};
+
+/*
+ * The headset jack reports the plug on ring sense; tip sense keeps
+ * re-asserting with nothing plugged in.
+ */
+&jack_codec {
+	cirrus,ring-sense-detect;
+};
+
+&aop_spmi1 {
+	status = "okay";
+};
+
+#include "t8132-j713-j715-dpaudio.dtsi"

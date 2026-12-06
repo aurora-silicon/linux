@@ -97,8 +97,122 @@ static void isp_test_dapf_program_t6050(struct kunit *test)
 	isp_test_dapf_program_mask(test, 0xcc3);
 }
 
+/* The J713 ADT's ISP DART address filter, as the boot loader copies it */
+static const struct isp_dapf_window isp_test_dapf_j713[] = {
+	{ 0x380704000, 0x380704063 },
+	{ 0x380730000, 0x380733fff },
+	{ 0x380e3c000, 0x380e3c003 },
+	{ 0x39062c000, 0x390648003 },
+	{ 0x501660000, 0x501660003 },
+	{ 0x220004000, 0x2200162fc },
+	{ 0x220044000, 0x2200562fc },
+	{ 0x2201c4000, 0x2201d62fc },
+	{ 0x222004000, 0x2220162fc },
+	{ 0x222044000, 0x2220562fc },
+	{ 0x2221c4000, 0x2221d62fc },
+	{ 0x3803c0000, 0x3803e4000 },
+	{ 0x382824000, 0x382824004 },
+};
+
+/*
+ * The MMIO windows made from the address filter are whole 16 KiB pages,
+ * sorted and apart from each other, and hold every filter window.
+ */
+static void isp_test_dapf_mmio_windows(struct kunit *test)
+{
+	const unsigned int num = ARRAY_SIZE(isp_test_dapf_j713);
+	struct isp_mmio_window mmio[ARRAY_SIZE(isp_test_dapf_j713)];
+	unsigned int used = isp_dapf_mmio_windows(isp_test_dapf_j713, num, mmio);
+
+	/* None of the J713's windows share a page. */
+	KUNIT_EXPECT_EQ(test, used, num);
+	for (unsigned int i = 0; i < used; i++) {
+		KUNIT_EXPECT_EQ(test, mmio[i].base % SZ_16K, 0);
+		KUNIT_EXPECT_EQ(test, mmio[i].size % SZ_16K, 0);
+		KUNIT_EXPECT_GT(test, mmio[i].size, 0);
+		if (i)
+			KUNIT_EXPECT_GT(test, mmio[i].base,
+					mmio[i - 1].base + mmio[i - 1].size);
+	}
+	for (unsigned int i = 0; i < num; i++) {
+		const struct isp_dapf_window *w = &isp_test_dapf_j713[i];
+		bool inside = false;
+
+		for (unsigned int j = 0; j < used; j++)
+			if (w->start >= mmio[j].base &&
+			    w->end < mmio[j].base + mmio[j].size)
+				inside = true;
+		KUNIT_EXPECT_TRUE_MSG(test, inside, "window %u 0x%llx-0x%llx",
+				      i, w->start, w->end);
+	}
+	/* The PMGR window ends on a page boundary, inclusively. */
+	KUNIT_EXPECT_EQ(test, mmio[6].base, 0x3803c0000);
+	KUNIT_EXPECT_EQ(test, mmio[6].size, 0x28000);
+}
+
+/* Windows in one page, or in adjacent pages, are mapped as one. */
+static void isp_test_dapf_mmio_merge(struct kunit *test)
+{
+	static const struct isp_dapf_window dapf[] = {
+		{ 0x108000, 0x108003 },
+		{ 0x101000, 0x101003 },
+		{ 0x103ffc, 0x104003 },
+		{ 0x200000, 0x200003 },
+	};
+	struct isp_mmio_window mmio[ARRAY_SIZE(dapf)];
+	unsigned int used = isp_dapf_mmio_windows(dapf, ARRAY_SIZE(dapf), mmio);
+
+	KUNIT_ASSERT_EQ(test, used, 2);
+	KUNIT_EXPECT_EQ(test, mmio[0].base, 0x100000);
+	KUNIT_EXPECT_EQ(test, mmio[0].size, 0xc000);
+	KUNIT_EXPECT_EQ(test, mmio[1].base, 0x200000);
+	KUNIT_EXPECT_EQ(test, mmio[1].size, 0x4000);
+}
+
+/*
+ * J516s ISP DART DAPF entries derive the seven 16 KiB-aligned MMIO windows and
+ * exclude the broad 0x0..0xa0000000 non-MMIO record (ctrl 0x33).
+ */
+static void isp_test_dart_dapf_mmio(struct kunit *test)
+{
+	static const u64 ranges[] = {
+		0x350704000ULL, 0x35070402bULL,
+		0x350730000ULL, 0x350733fffULL,
+		0x350c3c000ULL, 0x350c3c003ULL,
+		0x37442c000ULL, 0x37442c003ULL,
+		0x374448000ULL, 0x374448003ULL,
+		0x309460000ULL, 0x309460003ULL,
+		0x000000000ULL, 0x0a0000000ULL,
+		0x3503c0000ULL, 0x3503e0000ULL,
+	};
+	static const u32 ctrl[] = { 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x33, 0x31 };
+	static const struct isp_mmio_window expect[] = {
+		{ 0x309460000ULL, SZ_16K },
+		{ 0x3503c0000ULL, 0x24000 },
+		{ 0x350704000ULL, SZ_16K },
+		{ 0x350730000ULL, SZ_16K },
+		{ 0x350c3c000ULL, SZ_16K },
+		{ 0x37442c000ULL, SZ_16K },
+		{ 0x374448000ULL, SZ_16K },
+	};
+	static const u64 bad[] = { 0x35070402bULL, 0x350704000ULL };
+	struct isp_mmio_window mmio[ARRAY_SIZE(ctrl)];
+	int used;
+
+	used = isp_dart_dapf_mmio_windows(ranges, ctrl, ARRAY_SIZE(ctrl), mmio);
+	KUNIT_ASSERT_EQ(test, used, (int)ARRAY_SIZE(expect));
+	for (unsigned int i = 0; i < ARRAY_SIZE(expect); i++) {
+		KUNIT_EXPECT_EQ(test, mmio[i].base, expect[i].base);
+		KUNIT_EXPECT_EQ(test, mmio[i].size, expect[i].size);
+	}
+	KUNIT_EXPECT_EQ(test, isp_dart_dapf_mmio_windows(bad, ctrl, 1, mmio), -EINVAL);
+}
+
 static struct kunit_case isp_dapf_test_cases[] = {
 	KUNIT_CASE(isp_test_dapf_in_fw_mmio),
+	KUNIT_CASE(isp_test_dapf_mmio_windows),
+	KUNIT_CASE(isp_test_dapf_mmio_merge),
+	KUNIT_CASE(isp_test_dart_dapf_mmio),
 	KUNIT_CASE(isp_test_dapf_program),
 	KUNIT_CASE(isp_test_dapf_program_t6050),
 	{}
@@ -142,8 +256,88 @@ static void isp_test_firmware_lifetime(struct kunit *test)
 	}
 }
 
+static void isp_test_sensor_sysfs(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-isp-sensor-test");
+	struct apple_isp *isp;
+	/* sysfs_emit() wants the page-aligned buffer sysfs hands to show(). */
+	char *buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_EXPECT_EQ(test, sensor_show(dev, &dev_attr_sensor, buf), -ENODATA);
+
+	isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	mutex_init(&isp->video_lock);
+	dev_set_drvdata(dev, isp);
+
+	/* Before detection on deferred-start hardware, report -ENODATA. */
+	KUNIT_EXPECT_EQ(test, sensor_show(dev, &dev_attr_sensor, buf), -ENODATA);
+
+	isp_get_current_format(isp)->id = ISP_IMX958_2224_01;
+	isp->camera_detected = true;
+	KUNIT_EXPECT_EQ(test, sensor_show(dev, &dev_attr_sensor, buf),
+			(ssize_t)strlen("imx958-uw\n"));
+	KUNIT_EXPECT_STREQ(test, buf, "imx958-uw\n");
+}
+
+static unsigned int isp_test_restarts;
+
+static void isp_test_pm_restart(struct apple_isp *isp)
+{
+	isp_test_restarts++;
+}
+
+/*
+ * A refused system sleep sends PM_POST_SUSPEND only to the notifiers before
+ * the one that refused (pm_notifier_call_chain_robust()). Replay the ISP's
+ * two notifiers, before (priority 1) and after (priority -1) the ANE's, for
+ * a sleep that went through and for refusals before and after the late one:
+ * the stream a prepare stopped restarts exactly once in each.
+ */
+static void isp_test_pm_refused_sleep(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	static const struct {
+		const char *name;
+		/* +1/-1: that notifier gets prepare or post, in chain order. */
+		int prepare[2], post[2];
+	} runs[] = {
+		{ "sleep", { 1, -1 }, { 1, -1 } },
+		{ "refused between the two", { 1, 0 }, { 1, 0 } },
+		{ "refused after the late one", { 1, -1 }, { 1, -1 } },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &hw;
+	apple_isp_firmware_init(isp);
+	kunit_activate_static_stub(test, apple_isp_pm_restart, isp_test_pm_restart);
+	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
+		isp_test_restarts = 0;
+		for (unsigned int i = 0; i < 2; i++) {
+			if (runs[r].prepare[i] > 0)
+				apple_isp_pm_notify(&isp->pm_nb, PM_SUSPEND_PREPARE, NULL);
+			else if (runs[r].prepare[i] < 0)
+				apple_isp_pm_post_notify(&isp->pm_post_nb,
+							 PM_SUSPEND_PREPARE, NULL);
+		}
+		for (unsigned int i = 0; i < 2; i++) {
+			if (runs[r].post[i] > 0)
+				apple_isp_pm_notify(&isp->pm_nb, PM_POST_SUSPEND, NULL);
+			else if (runs[r].post[i] < 0)
+				apple_isp_pm_post_notify(&isp->pm_post_nb, PM_POST_SUSPEND, NULL);
+		}
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_restarts, 1, "%s", runs[r].name);
+		KUNIT_EXPECT_FALSE_MSG(test, isp->pm_post_armed, "%s", runs[r].name);
+	}
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_firmware_lifetime),
+	KUNIT_CASE(isp_test_sensor_sysfs),
+	KUNIT_CASE(isp_test_pm_refused_sleep),
 	{}
 };
 

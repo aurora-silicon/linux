@@ -16,9 +16,11 @@
 #include <linux/refcount.h>
 #include <linux/gpio/consumer.h>
 #include <linux/regulator/consumer.h>
+#include <linux/suspend.h>
 #include <linux/regmap.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <sound/soc.h>
@@ -71,6 +73,7 @@ struct tas2764_priv {
 
 	bool dac_powered;
 	bool unmuted;
+	bool sdz_reg_disabled;
 	struct tas2764_sdz_group *sdz_group;
 
 	struct {
@@ -357,6 +360,29 @@ static int tas2764_apply_init_quirks(struct tas2764_priv *tas2764);
  * Amps outside a group keep the earlier behaviour (SDZ low across sleep) until the change has run
  * on the machines that use them.
  */
+/* BOP_SRC plus software shutdown (0x82), leaving the SDZ line high. */
+#define TAS2764_SLEEP_PWR		(TAS2764_PWR_CTRL_BOP_SRC | TAS2764_PWR_CTRL_SHUTDOWN)
+
+static bool tas2764_sleep_keep_sdz(struct tas2764_priv *tas2764)
+{
+	unsigned int v = 0xff;
+	int ret;
+
+	if (tas2764->sdz_group ||
+	    !device_property_read_bool(tas2764->dev, "ti,sleep-keep-sdz"))
+		return false;
+	regcache_cache_bypass(tas2764->regmap, true);
+	ret = regmap_write(tas2764->regmap, TAS2764_PWR_CTRL, TAS2764_SLEEP_PWR);
+	if (!ret)
+		ret = regmap_read(tas2764->regmap, TAS2764_PWR_CTRL, &v);
+	regcache_cache_bypass(tas2764->regmap, false);
+	if (ret || v != TAS2764_SLEEP_PWR) {
+		dev_warn(tas2764->dev, "sleep shutdown did not latch: %#x (%d)\n", v, ret);
+		return false;
+	}
+	return true;
+}
+
 static int tas2764_codec_suspend(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
@@ -371,10 +397,15 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 	 * cache is live again; disable_irq() nests across the amps sharing it.
 	 * ASoC resumes every suspended component, even after a failed suspend.
 	 */
+	tas2764->sdz_reg_disabled = false;
+
 	if (tas2764->irq_requested)
 		disable_irq(tas2764->irq);
 
 	tas2764_flush_shutdown(tas2764);
+
+	if (tas2764_sleep_keep_sdz(tas2764))
+		goto cache_only;
 
 	ret = snd_soc_component_update_bits(component, TAS2764_PWR_CTRL,
 					    TAS2764_PWR_CTRL_MASK,
@@ -387,10 +418,13 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 		if (tas2764->sdz_gpio)
 			gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
 
-		if (tas2764->sdz_reg)
+		if (tas2764->sdz_reg) {
 			regulator_disable(tas2764->sdz_reg);
+			tas2764->sdz_reg_disabled = true;
+		}
 	}
 
+cache_only:
 	regcache_cache_only(tas2764->regmap, true);
 	regcache_mark_dirty(tas2764->regmap);
 
@@ -399,16 +433,69 @@ static int tas2764_codec_suspend(struct snd_soc_component *component)
 	return 0;
 }
 
+/*
+ * Whether the amp came back from a power-on reset, read from the amp itself:
+ * PWR_CTRL resets to 0x1a with BOP_SRC clear, and the probe sets BOP_SRC on
+ * every SN012776. A failed read counts as lost too. Bypasses the cache, which
+ * still holds the probe's value.
+ */
+static bool tas2764_lost_state(struct tas2764_priv *tas2764)
+{
+	unsigned int val;
+	int ret;
+
+	if (tas2764->devid != DEVID_SN012776)
+		return false;
+	regcache_cache_bypass(tas2764->regmap, true);
+	ret = regmap_read(tas2764->regmap, TAS2764_PWR_CTRL, &val);
+	regcache_cache_bypass(tas2764->regmap, false);
+	return ret || !(val & TAS2764_PWR_CTRL_BOP_SRC);
+}
+
+/*
+ * An amp back from a power-on reset that could not be restored keeps its
+ * reset defaults (gain, brownout, interrupt masks, no quirk page), while the
+ * cache holds the restored values. ASoC ignores the resume's error, so a
+ * later unmute would set it active as it is. Fail the group closed, as for a
+ * latched fault: its supply goes off and every stream is refused. For an amp
+ * driven directly by an SDZ GPIO (no shared group), drive SDZ low and keep
+ * regcache cache-only so the amp stays in hardware shutdown.
+ */
+static void tas2764_restore_failed(struct tas2764_priv *tas2764)
+{
+	if (tas2764->sdz_group) {
+		if (!tas2764_group_failed(tas2764))
+			tas2764_group_shutdown(tas2764, 0);
+		return;
+	}
+	if (tas2764->sdz_gpio) {
+		gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
+		regcache_cache_only(tas2764->regmap, true);
+		regcache_mark_dirty(tas2764->regmap);
+	}
+}
+
 static int tas2764_codec_resume(struct snd_soc_component *component)
 {
 	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
+	/*
+	 * A firmware-driven (deep) sleep powers the SoC's pin controller off,
+	 * so the group's SDZ line drops while asleep and every amp comes back
+	 * from a power-on reset when the pin controller restores the line
+	 * (its resume_noirq, before this). s2idle keeps the line and the
+	 * amps' registers and stays on the path below.
+	 */
+	bool power_on = (tas2764->sdz_group || tas2764->sdz_gpio) && pm_resume_via_firmware();
 	int ret;
 
 	if (!tas2764->sdz_group) {
-		ret = tas2764->sdz_reg ? regulator_enable(tas2764->sdz_reg) : 0;
-		if (ret) {
-			dev_err(tas2764->dev, "Failed to enable regulator\n");
-			goto out_irq;
+		if (tas2764->sdz_reg_disabled) {
+			ret = regulator_enable(tas2764->sdz_reg);
+			if (ret) {
+				dev_err(tas2764->dev, "Failed to enable regulator\n");
+				goto out_irq;
+			}
+			tas2764->sdz_reg_disabled = false;
 		}
 
 		if (tas2764->sdz_gpio)
@@ -419,6 +506,37 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 
 	regcache_cache_only(tas2764->regmap, false);
 
+	/*
+	 * Any other sleep that cut the line or the supply (an s2idle wake
+	 * after a deep sleep that failed half way) leaves the same reset
+	 * state without the firmware saying so; a stream started on it
+	 * latches an over-current on a woofer amp. Check the amp itself.
+	 */
+	if (tas2764->sdz_group && !power_on && tas2764_lost_state(tas2764)) {
+		dev_warn(tas2764->dev, "registers lost in a sleep: restoring as from power-on\n");
+		power_on = true;
+	}
+
+	if (power_on) {
+		/* SDZ high to the first I2C access, as at probe */
+		usleep_range(1000, 2000);
+		/*
+		 * Start from the reset state the cache sync assumes. The page
+		 * register is back at 0 while the cache may hold another page:
+		 * drop it, so the next page switch is read from the amp.
+		 */
+		ret = regmap_write(tas2764->regmap, TAS2764_SW_RST, TAS2764_RST);
+		if (ret) {
+			dev_err(tas2764->dev,
+				"no answer on I2C after a deep sleep (%d): SDZ or supply not back\n",
+				ret);
+			tas2764_restore_failed(tas2764);
+			goto out_irq;
+		}
+		usleep_range(1000, 2000);
+		regcache_drop_region(tas2764->regmap, TAS2764_PAGE, TAS2764_PAGE);
+	}
+
 	ret = regcache_sync(tas2764->regmap);
 	/*
 	 * An amp whose SDZ went low came back from a power-on reset, and the
@@ -428,8 +546,13 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 	 * over-current at the first stream after a resume. Apply them again,
 	 * as the probe does.
 	 */
-	if (ret >= 0 && !tas2764->sdz_group && tas2764->devid == DEVID_SN012776)
+	if (ret >= 0 && (!tas2764->sdz_group || power_on) &&
+	    tas2764->devid == DEVID_SN012776)
 		ret = tas2764_apply_init_quirks(tas2764);
+	if (ret < 0 && power_on) {
+		dev_err(tas2764->dev, "restore after a deep sleep failed: %d\n", ret);
+		tas2764_restore_failed(tas2764);
+	}
 	if (ret >= 0)
 		ret = tas2764_update_pwr_ctrl(tas2764);
 
@@ -981,6 +1104,13 @@ static int tas2764_read_die_temp(struct tas2764_priv *tas2764, long *result)
 	int ret, reg;
 
 	ret = regmap_read(tas2764->regmap, TAS2764_TEMP, &reg);
+	/*
+	 * The regmap is cache-only while the amp cannot be reached (SDZ low
+	 * before the component probe and after its removal, system sleep):
+	 * there is no reading then, as in software shutdown below.
+	 */
+	if (ret == -EBUSY)
+		return -ENODATA;
 	if (ret)
 		return ret;
 	/*
@@ -1108,6 +1238,9 @@ static int tas2764_codec_probe(struct snd_soc_component *component)
 
 	usleep_range(1000, 2000);
 
+	/* SDZ is high: the amp answers on the bus from here on */
+	regcache_cache_only(tas2764->regmap, false);
+
 	tas2764_reset(tas2764);
 	regmap_reinit_cache(tas2764->regmap, &tas2764_i2c_regmap);
 
@@ -1230,6 +1363,7 @@ static int tas2764_codec_probe(struct snd_soc_component *component)
 
 err_sdz:
 	/* Undo the power-up: ASoC doesn't call the remove after a failed probe */
+	regcache_cache_only(tas2764->regmap, true);
 	if (tas2764->sdz_gpio)
 		gpiod_set_value_cansleep(tas2764->sdz_gpio, 0);
 	/* As in the remove: no supply to drop with a GPIO SDZ, none left in a failed group */
@@ -1248,6 +1382,9 @@ static void tas2764_codec_remove(struct snd_soc_component *component)
 	}
 
 	tas2764_flush_shutdown(tas2764);
+
+	/* As before the probe: nothing reaches the amp once its SDZ vote is gone */
+	regcache_cache_only(tas2764->regmap, true);
 
 	/* A failed group's supply was forced off: there is no enable left to balance. */
 	if (tas2764_group_failed(tas2764))
@@ -1657,6 +1794,14 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 					result);
 		return result;
 	}
+
+	/*
+	 * The amp is held in hardware shutdown (SDZ low) until the component
+	 * probe and does not acknowledge its address: keep everything that can
+	 * run before that, such as a read of the hwmon device registered below,
+	 * off the bus.
+	 */
+	regcache_cache_only(tas2764->regmap, true);
 
 	if (client->dev.of_node) {
 		result = tas2764_parse_dt(&client->dev, tas2764);
