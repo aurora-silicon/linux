@@ -234,8 +234,31 @@
 		clpc: performance-controller@1 {
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
+			/*
+			 * The low-power profile holds PHPC (Heatpipe Power,
+			 * live at ~1 Hz under Linux on J704; PZC0/PZC1 read 0)
+			 * at the boot loader's apple,low-power-mw (9000 mW
+			 * from the J704 ADT). A GPU load takes the limit on
+			 * the GPU's budget first.
+			 */
+			apple,smc = <&smc>;
+			apple,power-key-id = "PHPC";
+			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
 			/* The ANE engine clock follows the P cluster's frequency */
 			apple,ane-cpu-opp = <&pcluster_opp_4176>;
+			/*
+			 * T8142 GPU busy-share memory-state ladder (matching
+			 * t8142-j813-j815.dtsi): DCS 1, 2, 5, 7 and fabric
+			 * 0, 0, 1, 4 at 160, 500 and 800 permille. The top
+			 * column matches apple_clpc_hw_t8142's DCS 7 / fabric 4
+			 * GPU floor so saturated GPU workloads keep full memory
+			 * bandwidth while light paced workloads drop to
+			 * DCS 1 / fabric 0.
+			 */
+			apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+			apple,gpu-busy-permille = <160 500 800>;
 		};
 	};
 };

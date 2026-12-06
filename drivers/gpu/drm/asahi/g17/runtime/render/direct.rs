@@ -523,6 +523,7 @@ impl Backend {
             let alloc = Allocator {
                 dev: &dev,
                 uat: &loan.uat,
+                client: None,
             };
             pair.prepare(
                 &alloc,

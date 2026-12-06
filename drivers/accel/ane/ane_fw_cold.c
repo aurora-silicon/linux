@@ -75,6 +75,8 @@ struct ane_fw_backend {
 	struct platform_device *pdev;
 	const struct ane_fw_platform *soc;
 	void __iomem *engine, *pmgr, *gate, *dart[ANE_FW_DARTS];
+	/* The optional "xl" window (soc->xl_reg_size), or NULL. */
+	void __iomem *xl;
 	/* Mapped register windows, for the MMIO trace hook. */
 	struct {
 		void __iomem *base;
@@ -2316,16 +2318,31 @@ static int ane_fw_power(struct ane_fw_backend *b, bool raw_boot)
 	return ret;
 }
 
-static void ane_fw_apply_bridge_ops(struct ane_fw_backend *b)
+static void ane_fw_apply_bridge_table(struct ane_fw_backend *b, void __iomem *base,
+				      const struct ane_fw_bridge_op *ops, unsigned int count)
 {
 	unsigned int i;
 
-	for (i = 0; i < b->soc->bridge_op_count; i++) {
-		const struct ane_fw_bridge_op *op = &b->soc->bridge_ops[i];
-		void __iomem *reg = b->engine + op->offset;
+	for (i = 0; i < count; i++) {
+		void __iomem *reg = base + ops[i].offset;
 
-		ane_wr32(b, ane_fw_bridge_op_apply(ane_rd32(b, reg), op), reg);
+		ane_wr32(b, ane_fw_bridge_op_apply(ane_rd32(b, reg), &ops[i]), reg);
 	}
+}
+
+/*
+ * The engine window's rows, then the xl window's. A SoC with xl rows gets
+ * neither without the xl window: on T6050, leaving the xl rows out made
+ * MobileNetV1 slower than no bridge setup at all.
+ */
+static void ane_fw_apply_bridge_ops(struct ane_fw_backend *b)
+{
+	if (b->soc->xl_bridge_op_count && !b->xl)
+		return;
+	ane_fw_apply_bridge_table(b, b->engine, b->soc->bridge_ops, b->soc->bridge_op_count);
+	if (b->xl)
+		ane_fw_apply_bridge_table(b, b->xl, b->soc->xl_bridge_ops,
+					  b->soc->xl_bridge_op_count);
 }
 
 /*
@@ -3286,6 +3303,8 @@ static void ane_fw_observer_free(struct ane_fw_backend *b)
 		free_irq(b->irq, b);
 	if (b->gate)
 		iounmap(b->gate);
+	if (b->xl)
+		iounmap(b->xl);
 	apple_clpc_ane_put(b->clpc);
 	put_device(&b->pdev->dev);
 	kfree(b);
@@ -3314,7 +3333,7 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	struct ane_fw_backend *b;
 	unsigned int i;
 	u32 dart_phandles[ANE_FW_DARTS];
-	int ret = -EINVAL;
+	int ret = -EINVAL, regs;
 
 	if (ane_backend || !ane_fw_platform_staged(soc) || soc->dapf_count > ANE_FW_DAPF_MAX)
 		return -EOPNOTSUPP;
@@ -3336,7 +3355,9 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 	mutex_init(&b->window_lock);
 	mutex_init(&b->lock);
 	INIT_LIST_HEAD(&b->mappings);
-	if (of_property_count_strings(np, "reg-names") != soc->reg_count ||
+	/* The required windows, and on some SoCs an optional "xl" one after them. */
+	regs = of_property_count_strings(np, "reg-names");
+	if ((regs != soc->reg_count && !(soc->xl_reg_size && regs == soc->reg_count + 1)) ||
 	    of_irq_count(np) != soc->interrupt_count ||
 	    of_count_phandle_with_args(np, "power-domains", "#power-domain-cells") != 1)
 		goto fail;
@@ -3348,6 +3369,17 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 		    resource_size(&res) != soc->reg_sizes[i] ||
 		    of_property_read_string_index(np, "reg-names", i, &name) ||
 		    strcmp(name, soc->reg_names[i]))
+			goto fail;
+	}
+	if (regs > soc->reg_count) {
+		struct resource res;
+		const char *name;
+
+		/* Exactly one reg entry per name: none past the "xl" one. */
+		if (of_address_to_resource(np, soc->reg_count, &res) ||
+		    resource_size(&res) != soc->xl_reg_size ||
+		    of_property_read_string_index(np, "reg-names", soc->reg_count, &name) ||
+		    strcmp(name, "xl") || !of_address_to_resource(np, regs, &res))
 			goto fail;
 	}
 	if (of_property_count_u64_elems(np, "apple,dapf-ranges") != soc->dapf_count * 2 ||
@@ -3397,6 +3429,13 @@ int ane_fw_staged_init(struct platform_device *pdev, const struct ane_fw_platfor
 		ret = ane_fw_window(b, 2, b->gate, np, 2);
 	if (ret)
 		goto fail;
+	if (regs > soc->reg_count) {
+		b->xl = of_iomap(np, soc->reg_count);
+		if (!b->xl) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+	}
 	/*
 	 * The marker survives a kexec. Read PMGR (safe in any power state) and
 	 * start only if the ANE CPU and sub-block are still off, never in a
@@ -3511,6 +3550,9 @@ void ane_fw_staged_unbind(struct platform_device *pdev)
 	struct ane_fw_backend *b = ane_backend;
 
 	if (b && b->pdev == pdev) {
+		cancel_work_sync(&b->start);
+		cancel_delayed_work_sync(&b->recover);
+		ane_h16_accel_unplug(&b->session);
 		ane_fw_bind_release(b);
 		if (ane_fw_rpm(b))
 			pm_runtime_dont_use_autosuspend(&pdev->dev);

@@ -2633,15 +2633,41 @@
 	};
 
 
+	/*
+	 * ADT /arm-io/aop-spmi0 (gen 4, AIC IRQ 620, as T8142's at 532). Boards
+	 * whose ADT lists the Stockholm follower enable it.
+	 */
 	aop_spmi0: spmi@290914000 {
 		compatible = "apple,t6050-spmi", "apple,t8142-spmi";
 		reg = <0x2 0x90914000 0x0 0x4000>,
 		      <0x2 0x90904000 0x0 0x4000>,
 		      <0x2 0x90900000 0x0 0x4000>;
-		interrupts = <AIC_IRQ 0 620 IRQ_TYPE_LEVEL_HIGH>;
 		#address-cells = <2>;
 		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 0 620 IRQ_TYPE_LEVEL_HIGH>;
 		status = "disabled";
+
+		/*
+		 * ADT aop-spmi0/stockholm-spmi: nfccModel 96 at follower 9,
+		 * follower interrupts 224-230, as on T8142 and T6040. Its
+		 * function-enable is the SMC pcIO template (0x800000,
+		 * 0x10e0000), the same line as SMC GPIO gp0e, which T8142 and
+		 * T6040 name directly (pKW4('gp0e', 0x800000)); compare the
+		 * trackpad AFE reset, pcIO (0x10000, 0x11c0000) = gp1c.
+		 */
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	dptx0_aux: aux@29c260000 {
@@ -3416,8 +3442,9 @@
 		compatible = "apple,t6050-ane";
 		reg = <0x5 0x8000000 0x0 0x2000000>,
 		      <0x2 0x80900000 0x0 0x18000>,
-		      <0x2 0x80921590 0x0 0x34>;
-		reg-names = "engine", "pmgr", "pwgate";
+		      <0x2 0x80921590 0x0 0x34>,
+		      <0x5 0x84000000 0x0 0x2000000>;
+		reg-names = "engine", "pmgr", "pwgate", "xl";
 		interrupts = <AIC_IRQ 0 954 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 967 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane0_dart 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;

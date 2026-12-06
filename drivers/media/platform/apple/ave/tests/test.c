@@ -53,6 +53,20 @@ static void frame(struct ave_ctx *ctx, unsigned int slot, bool force)
 }
 
 #ifndef TEST_BASELINE
+static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
+{
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+	struct ave_session session = {};
+
+	params(&session.p, AVE_CODEC_H264, width, height);
+	assert(ave_sess_alloc(&dev, &session) == 0);
+	assert(session.ref_b[0].size == luma);
+	assert(session.ref_b[0].alloc == luma * 5 / 4);
+	assert(session.ref_f[0].size == luma / 4);
+	ave_sess_free_bufs(&dev, &session);
+}
+
 static void facts(void)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -400,6 +414,9 @@ int main(int argc, char **argv)
 		return 0;
 	}
 #ifndef TEST_BASELINE
+	t6050_avc_metadata(1152, 640, 65536);
+	t6050_avc_metadata(1920, 1080, 131072);
+	t6050_avc_metadata(1152, 2048, 262144);
 	facts();
 #else
 	(void)test_regs;

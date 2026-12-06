@@ -56,6 +56,9 @@ struct Entry {
     /// nothing, so the snapshot can only be stale towards an older switch.
     borrowed_switch: Option<u64>,
     event_masks: [u64; 2],
+    /// Monotonic timestamp (ns) when the fragment QID (`ids[1]`) was last latched into
+    /// `event_masks`; zero when no fragment completion is pending.
+    event_noted_ns: u64,
     /// A completion event for this pair arrived while it was borrowed. Event
     /// passes skip borrowed pairs, so the returning borrower requests another.
     missed_event: bool,
@@ -725,6 +728,7 @@ impl Registry {
                 borrowed_replay: None,
                 borrowed_switch: None,
                 event_masks: [0; 2],
+                event_noted_ns: 0,
                 missed_event: false,
                 closed: false,
                 pending_error: None,
@@ -1731,12 +1735,21 @@ impl Registry {
                 continue;
             };
             let mut hit = false;
-            for id in entry.reservation.ids {
+            let mut frag_hit = false;
+            for (stage, id) in entry.reservation.ids.into_iter().enumerate() {
                 let qid = usize::from(id.qid());
                 let bit = masks[qid / 64] & (1u64 << (qid % 64));
                 entry.event_masks[qid / 64] |= bit;
                 matched[qid / 64] |= bit;
-                hit |= bit != 0;
+                if bit != 0 {
+                    hit = true;
+                    if stage == 1 {
+                        frag_hit = true;
+                    }
+                }
+            }
+            if frag_hit {
+                entry.event_noted_ns = crate::g17::now_ns().max(1);
             }
             // Event passes skip a pair while preparation, growth or an
             // observation has borrowed it. Without a record, a completion

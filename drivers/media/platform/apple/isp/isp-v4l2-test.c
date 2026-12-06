@@ -601,6 +601,68 @@ static void isp_test_select_preset_large_dims(struct kunit *test)
 			    &presets[2]);
 }
 
+static void isp_test_desk_view_queue(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_format *main_fmt = isp_get_current_format(isp);
+	struct isp_preset main_preset = { .output_dim = { 640, 480 } };
+	unsigned int sizes[VB2_MAX_PLANES] = {};
+	unsigned int nbuffers = VB2_MAX_FRAME, num_planes = 0;
+
+	isp->dev = kunit_device_register(test, "apple-isp-desk-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, isp->dev);
+	isp->hw = &isp_test_t6040;
+	isp->has_desk_view = true;
+	isp->desk_preset = (struct isp_preset){
+		.index = 6,
+		.input_dim = { 3040, 5760 },
+		.crop_offset = { 240, 960 },
+		.crop_size = { 2560, 1920 },
+		.output_dim = { 1920, 1440 },
+	};
+	isp->frame_rate = 30;
+	isp->desk_frame_rate = 25;
+
+	KUNIT_ASSERT_EQ(test, isp_set_preset(isp, main_fmt, &main_preset,
+					     V4L2_PIX_FMT_NV12), 0);
+	KUNIT_ASSERT_EQ(test, isp_set_preset(isp, &isp->desk_fmt,
+					     &isp->desk_preset,
+					     V4L2_PIX_FMT_NV12), 0);
+	KUNIT_ASSERT_EQ(test, isp_vb2_queue_init(isp), 0);
+	KUNIT_ASSERT_EQ(test, isp_vb2_init_queue(isp, &isp->desk_vbq), 0);
+
+	/* Desk queue uses its own 1920x1440 NV12 format without touching main. */
+	KUNIT_EXPECT_PTR_EQ(test, isp_get_queue_format(isp, &isp->vbq), main_fmt);
+	KUNIT_EXPECT_PTR_EQ(test, isp_get_queue_format(isp, &isp->desk_vbq),
+			    &isp->desk_fmt);
+	KUNIT_EXPECT_PTR_EQ(test, isp_other_vbq(isp, &isp->vbq), &isp->desk_vbq);
+	KUNIT_EXPECT_PTR_EQ(test, isp_other_vbq(isp, &isp->desk_vbq), &isp->vbq);
+
+	KUNIT_ASSERT_EQ(test, isp_vb2_queue_setup(&isp->desk_vbq, &nbuffers,
+						  &num_planes, sizes, NULL), 0);
+	KUNIT_EXPECT_EQ(test, nbuffers, ISP_MAX_BUFFERS);
+	KUNIT_EXPECT_EQ(test, num_planes, 1);
+	KUNIT_EXPECT_EQ(test, sizes[0], 1920U * 1440U * 3U / 2U);
+	KUNIT_EXPECT_EQ(test, main_fmt->total_size, (size_t)(640U * 480U * 3U / 2U));
+
+	/* Active queue selects stream format/rate and excludes the other node. */
+	isp->active_vbq = &isp->vbq;
+	KUNIT_EXPECT_FALSE(test, isp_stream_is_desk(isp));
+	KUNIT_EXPECT_PTR_EQ(test, isp_get_stream_format(isp), main_fmt);
+	KUNIT_EXPECT_EQ(test, isp_get_stream_frame_rate(isp), 30U);
+	KUNIT_EXPECT_EQ(test, isp_vb2_start_streaming(&isp->desk_vbq, 2), -EBUSY);
+
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_TRUE(test, isp_stream_is_desk(isp));
+	KUNIT_EXPECT_PTR_EQ(test, isp_get_stream_format(isp), &isp->desk_fmt);
+	KUNIT_EXPECT_EQ(test, isp_get_stream_frame_rate(isp), 25U);
+	KUNIT_EXPECT_EQ(test, isp_vb2_start_streaming(&isp->vbq, 2), -EBUSY);
+
+	isp->active_vbq = NULL;
+	vb2_queue_release(&isp->desk_vbq);
+	vb2_queue_release(&isp->vbq);
+}
+
 static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
@@ -618,6 +680,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_queue_init),
 	KUNIT_CASE(isp_test_reqbufs_limit),
 	KUNIT_CASE(isp_test_create_bufs_limit),
+	KUNIT_CASE(isp_test_desk_view_queue),
 	{}
 };
 

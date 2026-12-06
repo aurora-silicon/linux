@@ -201,6 +201,26 @@ static void guards(void){
  assert(tiles(29,17,0)==-EINVAL);assert(tiles(30,16,0)==-EINVAL);assert(tiles(0,17,0)==-EINVAL);
  assert(tiles(30,17,1)==-EINVAL);
  frame.tile_info.tile_cols=0;assert(avd_av1_check_tile_info(NULL,&sequence,&frame)==-EINVAL);
+ /* Large (>= 2 GiB) CAPTURE planes must not sign-extend tail offsets, and undersized planes must fail. */
+ {
+  const u32 lens[]={0x80000000U,0x81000000U,UINT32_MAX};
+  for(size_t i=0;i<ARRAY_SIZE(lens);i++){
+   struct avd_decoded_buffer dst={0};struct avd_av1_ctx av1={0};struct avd_ctx ctx={.priv=&av1};struct avd_av1_run run={0};set_frame_ctx(&ctx);
+   dst.base.vb.vb2_buf.planes[0].length=lens[i];memset(&frame,0,sizeof(frame));
+   frame.frame_width_minus_1=1919;frame.upscaled_width=1920;frame.frame_height_minus_1=1079;frame.primary_ref_frame=7;one_tile(30,17);
+   run.base.bufs.dst=&dst.base.vb;run.base.y_out=0x120000000UL;
+   assert(avd_av1_run_preamble(&ctx,&run)==0);
+   size_t cdf=aligned_cdf(lens[i],138240);
+   assert(run.addresses.probs_out==run.base.y_out+cdf);
+   assert(run.addresses.color==run.base.y_out+cdf+9216);
+   assert(run.addresses.seg==run.base.y_out+cdf-seg_bytes(1920,1080));
+  }
+  struct avd_decoded_buffer dst={0};struct avd_av1_ctx av1={0};struct avd_ctx ctx={.priv=&av1};struct avd_av1_run run={0};set_frame_ctx(&ctx);
+  dst.base.vb.vb2_buf.planes[0].length=4096;memset(&frame,0,sizeof(frame));
+  frame.frame_width_minus_1=1919;frame.upscaled_width=1920;frame.frame_height_minus_1=1079;frame.primary_ref_frame=7;one_tile(30,17);
+  run.base.bufs.dst=&dst.base.vb;run.base.y_out=0x120000000UL;
+  assert(avd_av1_run_preamble(&ctx,&run)==-EINVAL);
+ }
 }
 /* Segmentation map kept with each frame: expect 0 zeroes it, 1 copies the reference's, 2 leaves the AVD's map. */
 static void segmap(unsigned char flags,unsigned char primary,unsigned int ref_w,unsigned int ref_h,bool missing,int expect){

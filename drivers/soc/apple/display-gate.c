@@ -993,6 +993,48 @@ static int __init gate_gpu_auto_pm(struct of_changeset *cs, struct device_node *
 }
 
 /*
+ * Wire T6030 CPU clusters to the PMP fast die-temperature effort report
+ * (lane 0 for EACC, lane 1 for PACC/ANE per fast-die-ctrl-ce-map) when
+ * CONFIG_APPLE_T6030_GPU_PMP_LINK opts the PMP into starting at probe.
+ */
+static int __init gate_cpufreq_fast_die(struct of_changeset *cs, struct device_node *report)
+{
+	struct device_node *np;
+	int ret = 0;
+
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) || gate_soc != &gate_t6030 ||
+	    !report || !report->phandle)
+		return 0;
+
+	for_each_compatible_node(np, NULL, "apple,t6030-cluster-cpufreq") {
+		u64 addr;
+		u32 spec[2];
+
+		if (!of_device_is_available(np) ||
+		    of_property_present(np, "apple,fast-die-effort"))
+			continue;
+		if (of_property_read_reg(np, 0, &addr, NULL))
+			continue;
+
+		if (addr == 0x210e20000ULL)
+			spec[1] = 0;
+		else if (addr == 0x211e20000ULL)
+			spec[1] = 1;
+		else
+			continue;
+
+		spec[0] = report->phandle;
+		ret = of_changeset_add_prop_u32_array(cs, np, "apple,fast-die-effort",
+						      spec, ARRAY_SIZE(spec));
+		if (ret) {
+			of_node_put(np);
+			break;
+		}
+	}
+	return ret;
+}
+
+/*
  * The T6030 GPU's own PMP request (AGX, report@4), for a GPU linked to the PMP above: the GPU
  * driver holds it while its firmware runs and withdraws it before GFX goes off, as macOS does.
  */
@@ -1140,6 +1182,8 @@ static int __init gate_pmp_apply(struct device_node *dcp, struct device_node **p
 		ret = gate_gpu_pmp_link(&gate_pmp_cs, pmp);
 	if (!ret)
 		ret = gate_gpu_agx_entry(&gate_pmp_cs, report);
+	if (!ret)
+		ret = gate_cpufreq_fast_die(&gate_pmp_cs, report);
 	/* The DART and mailbox interrupt parent lives in the base tree. */
 	if (!ret)
 		ret = of_changeset_add_prop_u32(&gate_pmp_cs, dart, "interrupt-parent",

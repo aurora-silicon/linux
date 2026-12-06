@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <kunit/test.h>
 #include <kunit/static_stub.h>
+#include <net/sch_generic.h>
 
 #include "mt7932.h"
 
@@ -201,11 +202,29 @@ struct mt_awdl_control_test {
 	struct mt7932 m;
 	unsigned int requests;
 	unsigned int fail_request;
+	unsigned int slot_open_on_request;
+	bool slot_open_enable_sync;
 	unsigned long station_owned, wtbl_owned, wmm_owned;
 	u8 own_mac[2][ETH_ALEN];
 	u8 fail_cid;
 	int fail_errno;
 };
+
+static void mt_awdl_test_deliver_event(struct mt7932 *m, u32 subtype)
+{
+	u8 packet[52] = {};
+	struct mt7932_event event = {
+		.eid = 0xf7,
+		.packet = packet,
+		.length = sizeof(packet),
+	};
+	unsigned long flags;
+
+	put_unaligned_le32(subtype, packet + 40);
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_awdl_event(m, &event);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+}
 
 static int mt_awdl_test_request(struct mt7932 *m, u8 cid, bool runtime,
 				bool set, bool wait, const void *payload,
@@ -272,6 +291,12 @@ static int mt_awdl_test_request(struct mt7932 *m, u8 cid, bool runtime,
 	default:
 		KUNIT_FAIL(test, "unexpected AWDL CID %02x", cid);
 	}
+	if (ctx->slot_open_on_request &&
+	    ctx->requests == ctx->slot_open_on_request) {
+		if (ctx->slot_open_enable_sync)
+			WRITE_ONCE(m->awdl.sync_enabled, true);
+		mt_awdl_test_deliver_event(m, 0);
+	}
 	return cid == ctx->fail_cid || ctx->requests == ctx->fail_request ?
 		(ctx->fail_errno ?: -ENOSPC) : 0;
 }
@@ -301,15 +326,19 @@ static struct mt_awdl_control_test *mt_awdl_control_init(struct kunit *test)
 	ret = kunit_add_action_or_reset(test, mt_awdl_test_free_wiphy, m->wiphy);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 	*(struct mt7932 **)wiphy_priv(m->wiphy) = m;
-	m->awdl.netdev = alloc_etherdev(0);
+	m->awdl.netdev = alloc_etherdev(sizeof(m));
 	KUNIT_ASSERT_NOT_NULL(test, m->awdl.netdev);
 	ret = kunit_add_action_or_reset(test, mt_awdl_test_free_netdev, m->awdl.netdev);
 	KUNIT_ASSERT_EQ(test, ret, 0);
+	*(struct mt7932 **)netdev_priv(m->awdl.netdev) = m;
+	rcu_assign_pointer(netdev_get_tx_queue(m->awdl.netdev, 0)->qdisc,
+			   &noop_qdisc);
 	eth_hw_addr_set(m->awdl.netdev, test_mac);
 	m->wdev.iftype = NL80211_IFTYPE_STATION;
 	m->awdl.wdev.iftype = NL80211_IFTYPE_STATION;
 	mutex_init(&m->command_mutex);
 	spin_lock_init(&m->response_lock);
+	spin_lock_init(&m->data_lock);
 	m->phy_cap[4] = 2;
 	/* Synthetic infrastructure ownership must survive all AWDL operations. */
 	m->peer_ids.station[0] = 1;
@@ -335,9 +364,16 @@ static void mt7932_awdl_routing_test(struct kunit *test)
 {
 	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
 	struct mt7932 *m = &ctx->m;
-	struct wireless_dev other = { .iftype = NL80211_IFTYPE_STATION };
-	struct wireless_dev *wdevs[] = { &m->wdev, &other, &m->awdl.wdev };
+	struct wireless_dev *other = kunit_kzalloc(test, sizeof(*other),
+						   GFP_KERNEL);
+	struct wireless_dev *wdevs[3];
 	unsigned int state, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	other->iftype = NL80211_IFTYPE_STATION;
+	wdevs[0] = &m->wdev;
+	wdevs[1] = other;
+	wdevs[2] = &m->awdl.wdev;
 
 	for (state = 0; state < 4; state++) {
 		m->awdl.interface_up = state & 1;
@@ -670,6 +706,103 @@ static void mt7932_awdl_bounds_test(struct kunit *test)
 			-EINVAL);
 }
 
+static void mt_awdl_test_init_tx_ring(struct kunit *test, struct mt7932 *m)
+{
+	struct mt7932_desc *descs;
+	u8 *bar;
+
+	descs = kunit_kcalloc(test, 4, sizeof(*descs), GFP_KERNEL);
+	bar = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, descs);
+	KUNIT_ASSERT_NOT_NULL(test, bar);
+	m->bar = (__force void __iomem *)bar;
+	m->tx[0].desc = descs;
+	m->tx[0].count = 4;
+	m->data_ready = true;
+}
+
+static void mt7932_awdl_open_early_slot_test(struct kunit *test)
+{
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+
+	mt_awdl_test_init_tx_ring(test, m);
+	m->rf_ready = true;
+	/* Firmware raises availability slot start during activation. */
+	ctx->slot_open_on_request = 6;
+	ctx->slot_open_enable_sync = true;
+
+	KUNIT_ASSERT_EQ(test, mt_awdl_net_open(m->awdl.netdev), 0);
+	KUNIT_EXPECT_TRUE(test, m->awdl.active);
+	KUNIT_EXPECT_TRUE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(m->awdl.netdev));
+}
+
+static void mt7932_awdl_deactivate_event_race_test(struct kunit *test)
+{
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+
+	mt_awdl_test_init_tx_ring(test, m);
+	m->awdl.interface_up = true;
+	KUNIT_ASSERT_EQ(test, mt_awdl_activate(m), 0);
+	WRITE_ONCE(m->awdl.sync_enabled, true);
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_ASSERT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_ASSERT_FALSE(test, netif_queue_stopped(m->awdl.netdev));
+
+	/* An in-flight slot-open event arriving during teardown must be ignored. */
+	ctx->slot_open_on_request = ctx->requests + 1;
+	KUNIT_ASSERT_EQ(test, mt_awdl_deactivate(m), 0);
+	KUNIT_EXPECT_FALSE(test, m->awdl.active);
+	KUNIT_EXPECT_FALSE(test, m->awdl.sync_enabled);
+	KUNIT_EXPECT_FALSE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+}
+
+static void mt7932_awdl_event_ring_and_kick_test(struct kunit *test)
+{
+	struct mt_awdl_control_test *ctx = mt_awdl_control_init(test);
+	struct mt7932 *m = &ctx->m;
+
+	mt_awdl_test_init_tx_ring(test, m);
+	m->awdl.interface_up = true;
+	KUNIT_ASSERT_EQ(test, mt_awdl_activate(m), 0);
+	WRITE_ONCE(m->awdl.sync_enabled, true);
+
+	/* Slot start with a full TX0 ring must not wake the TX queue. */
+	netif_stop_queue(m->awdl.netdev);
+	m->tx[0].queued = m->tx[0].count - 1;
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_EXPECT_TRUE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+
+	/* Freeing ring space and delivering slot start wakes the TX queue. */
+	m->tx[0].queued = 0;
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(m->awdl.netdev));
+
+	/* Slot end stops the queue and kicks batched TX0 descriptors. */
+	m->data_unkicked = 1;
+	mt_awdl_test_deliver_event(m, 1);
+	KUNIT_EXPECT_FALSE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+	KUNIT_EXPECT_EQ(test, m->data_unkicked, 0U);
+
+	/* Suspend event drops carrier, stops queue, and kicks pending TX0. */
+	mt_awdl_test_deliver_event(m, 0);
+	KUNIT_ASSERT_TRUE(test, netif_carrier_ok(m->awdl.netdev));
+	m->data_unkicked = 1;
+	mt_awdl_test_deliver_event(m, 9);
+	KUNIT_EXPECT_FALSE(test, m->awdl.slot_open);
+	KUNIT_EXPECT_FALSE(test, netif_carrier_ok(m->awdl.netdev));
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->awdl.netdev));
+	KUNIT_EXPECT_EQ(test, m->data_unkicked, 0U);
+}
+
 static struct kunit_case mt7932_awdl_cases[] = {
 	KUNIT_CASE(mt7932_awdl_routing_test),
 	KUNIT_CASE(mt7932_awdl_lifecycle_test),
@@ -682,6 +815,9 @@ static struct kunit_case mt7932_awdl_cases[] = {
 	KUNIT_CASE(mt7932_awdl_activate_bssid_einval_test),
 	KUNIT_CASE(mt7932_awdl_flush_stations_failure_test),
 	KUNIT_CASE(mt7932_awdl_bounds_test),
+	KUNIT_CASE(mt7932_awdl_open_early_slot_test),
+	KUNIT_CASE(mt7932_awdl_deactivate_event_race_test),
+	KUNIT_CASE(mt7932_awdl_event_ring_and_kick_test),
 	KUNIT_CASE(mt7932_awdl_queue_test),
 	KUNIT_CASE(mt7932_awdl_active_test),
 	KUNIT_CASE(mt7932_awdl_bss_test),
