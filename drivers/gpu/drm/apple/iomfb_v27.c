@@ -310,6 +310,49 @@ const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
 }
 
 /*
+ * The A352 applyProperty id that makes a firmware 27 panel pipe take the
+ * fourth byte of an XRGB surface as opaque, for the build of @methods; 0 if
+ * not known. Sent with value 0.
+ *
+ * 27.3: 0x4f. With it sent, an XRGB8888 surface with X = 0 kept the K114c
+ * panel lit with the current frame in 41 of 41 camera samples, where
+ * 0x49, accepted with status 0, left it dark (linux#1878). The 27.3 table
+ * here has no A352 entry, so this driver never sends it on 27.3
+ * (iomfb_v27_opaque_x_id()); the id is kept as the measured reference.
+ *
+ * 27.2, the only build this driver sends it on: 0x4f, as on 27.3. macOS
+ * 27.2.1 on the K114s uses A352 0x49 as 27.3 does, not as opaque-X: it
+ * sets it to 1 on entering a PQ mode and back to 0 on leaving it (our HV
+ * trace of its DCP calls, traces/display/20261129-hv-dcp). Measured on the
+ * K114s (T6050) eDP: the firmware accepts it, and XRGB8888/XBGR8888 with
+ * X = 0, 0xff or mixed then give the opaque ARGB blend CRC, also after
+ * DPMS and s2idle (linux#4663, linux#4453).
+ *
+ * 27.0 (J714s) has no known id and keeps the alpha-only primary.
+ */
+u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2 || methods == dcp_methods_27_3)
+		return 0x4f;
+	return 0;
+}
+
+/*
+ * Whether the id above is verified for the build of @methods, so that an
+ * alpha-only primary (T8142, T6041) offers XRGB8888 and XBGR8888 on its
+ * strength (iomfb_v27_opaque_x_offers_xrgb()). Not for any build yet: 27.2
+ * flips to true only after a 27.2 hardware row shows the property accepted
+ * ("opaque X property 0x4f set") and XRGB scanned out correctly, both on
+ * the K114s (blend CRC, linux#4453) and on a T8142. The property itself is
+ * sent either way.
+ */
+bool iomfb_v27_opaque_x_verified(const struct dcp_method_entry *methods)
+{
+	(void)methods;
+	return false;
+}
+
+/*
  * Translate @tag, a 27.0 ID named directly by sleep or paired-mode callers,
  * into the build of @methods (4 bytes in @out). On 27.0 (including the J714s
  * copy) the tag is sent unchanged. On a renumbered build every ID must come

@@ -3794,6 +3794,21 @@ int apple_rtkit_power_cycled_return(struct apple_rtkit *rtk, void __iomem *cpu_c
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_power_cycled_return);
 
+int apple_rtkit_power_cycled_return_start(struct apple_rtkit *rtk, void __iomem *cpu_control)
+{
+	int ret = apple_rtkit_warm_restart(rtk);
+
+	if (ret)
+		return ret;
+	if (READ_ONCE(rtk->ans_hold) && READ_ONCE(rtk->ans_error))
+		return READ_ONCE(rtk->ans_error);
+
+	writel(readl(cpu_control) | APPLE_ASC_CPU_CONTROL_RUN, cpu_control);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_power_cycled_return_start);
+
 void apple_rtkit_set_oslog_echo(struct apple_rtkit *rtk, bool echo)
 {
 	rtk->oslog_echo = echo;

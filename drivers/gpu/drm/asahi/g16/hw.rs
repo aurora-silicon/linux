@@ -466,7 +466,7 @@ pub(crate) mod t6030 {
         // 400 acceleration-structure cases with render scratch, no fault or recovery.
         supports_render_scs: true,
         cross_engine_hold: true,
-        max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+        max_tile_buffer: super::sizes::TILE_BUFFER_48K,
     };
 
     const LAYOUT: FwLayout = FwLayout {

@@ -92,6 +92,7 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/of.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/of_address.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
@@ -234,8 +235,8 @@ static const struct apple_cio_hw apple_cio_t8112_hw = {
 /*
  * T8122 shares the T6030 MxWrap/PHY generation and uses strict power cycling,
  * while deep sleep removes the CIO power domains and shares the ATC PHY with
- * DWC3. DP IN stays disabled at runtime until apple,t8122 is qualified in
- * apple_dpin_qualified_soc.
+ * DWC3. Its DP IN adapters, display crossbar and tunnel pixel clock are the
+ * T6030 ones, so they take the M3 policy, see apple_dpin_m3.
  */
 static const struct apple_cio_hw apple_cio_t8122_hw = {
 	.sleep_removes_domains = true,
@@ -245,7 +246,7 @@ static const struct apple_cio_hw apple_cio_t8122_hw = {
 	.mxwrap = true,
 	.lstx_explicit = true,
 	.strict_fw_ready = true,
-	.dp = &apple_dpin_m1,
+	.dp = &apple_dpin_m3,
 };
 
 /*
@@ -405,6 +406,12 @@ static const struct apple_cio_hw apple_cio_t6040_hw = {
  * within about 0.5 s and restarts the port anyway.
  */
 #define APPLE_CIO_LINK_LOST_MS 3000
+/*
+ * Wait longer than normal host-to-host discovery (~7 s) after a link-lost
+ * restart before checking whether another cycle in the 3-cycle budget is
+ * needed.
+ */
+#define APPLE_CIO_LINK_RECHECK_MS 10000
 #define APPLE_CIO_LINK_LOST_CYCLES 3
 /*
  * Recovery policy: three automatic port cycles per one-minute window, even
@@ -558,7 +565,7 @@ MODULE_PARM_DESC(cio_s2r, "Enable J713 attached-dock system sleep (default: on)"
 
 struct apple_dpin_binding;
 
-/**
+/*
  * struct apple_cio - Apple Converged I/O host router complex
  * @dev: ACIO device
  * @np: ACIO device tree node
@@ -576,6 +583,7 @@ struct apple_dpin_binding;
  * @nhi_boot_completion: Signals completion of the NHI bringup
  * @nhi_boot_status: Status returned by the NHI bringup
  * @tbt_switch: USB4/Thunderbolt switch triggered by the Type-C PD driver
+ * @link_lost_recheck: Re-check for a peer after a link-lost port restart
  */
 struct apple_cio {
 	struct device *dev;
@@ -633,6 +641,7 @@ struct apple_cio {
 	struct ratelimit_state link_lost_limit; /* survives domain rebuilds */
 	u64 link_lost_cycle_activity; /* remote activity of this domain at the last cycle */
 	bool link_lost_restart; /* protected by lock: cycle requested */
+	bool link_lost_recheck; /* protected by lock: re-check after a restart */
 	struct notifier_block pm_notifier;
 	struct notifier_block pm_notifier_check;
 	struct notifier_block reboot_notifier;
@@ -751,37 +760,20 @@ static const u32 apple_dpin_offsets[APPLE_DPIN_MAX] = {
 
 static bool dp_display = true;
 module_param(dp_display, bool, 0444);
-MODULE_PARM_DESC(dp_display, "Drive displays behind qualified Thunderbolt DP tunnels (default: true)");
+MODULE_PARM_DESC(dp_display, "Drive displays behind Thunderbolt DP tunnels (default: true)");
 
 /*
- * The M1 Pro/Max ATC is the t8103 generation: same DP IN adapter registers,
- * same crossbar and the same tunnel pixel clock sequence.
+ * DP IN is a property of the hardware, not of the SoC name: the router's
+ * block (its compatible, as the boot loader's ADT names it) picks the DP IN
+ * policy, apple_cio_hw.dp, and routers whose DP IN is not known to work say
+ * apple_dpin_disabled there. A flow that pairs two DP IN streams with two
+ * display pipelines (APPLE_DPIN_PRE_POST) also needs the connector wired
+ * for both.
  */
-static const struct of_device_id apple_dpin_qualified_soc[] = {
-	{ .compatible = "apple,t8103" },
-	/* The M2 (t8112) ACIO, NHI and display crossbar are t8103-compatible. */
-	{ .compatible = "apple,t8112" },
-	{ .compatible = "apple,t6000" },
-	{ .compatible = "apple,t6001" },
-	{ .compatible = "apple,t6020" },
-	{ .compatible = "apple,t6021" },
-	/* The M2 Ultra's die-0 ACIO, ATC and display crossbar are t6021's. */
-	{ .compatible = "apple,t6022" },
-	{ .compatible = "apple,t6030" },
-	{ .compatible = "apple,t8132" },
-	/* T6040/T6041 (M4 Pro/Max): M4 DP IN flow, PHY tunnel pixel clock */
-	{ .compatible = "apple,t6040" },
-	{ .compatible = "apple,t6041" },
-	/* T6050: t8103 DP IN handshake, M3 flow, four DP IN adapters */
-	{ .compatible = "apple,t6050" },
-	{},
-};
-
 const struct apple_dpin_policy *
-apple_dpin_policy_select(const struct apple_dpin_policy *hw,
-			 const struct device_node *root, bool dual_stream)
+apple_dpin_policy_select(const struct apple_dpin_policy *hw, bool dual_stream)
 {
-	if (!of_match_node(apple_dpin_qualified_soc, root))
+	if (!hw)
 		return &apple_dpin_disabled;
 	if (hw->flow == APPLE_DPIN_PRE_POST && !dual_stream)
 		return &apple_dpin_disabled;
@@ -1562,7 +1554,7 @@ static int apple_cio_map_pcie_intr2axi(struct apple_cio *acio)
 	return -ENODEV;
 }
 
-/**
+/*
  * struct apple_nhi - Apple Native Host Interface
  * @dev: NHI device
  * @pdev: NHI platform device
@@ -3839,6 +3831,7 @@ static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 
 	acio->current_cable_info = 0;
 	acio->resume_link_failed = false;
+	acio->link_lost_recheck = acio->link_lost_restart;
 	acio->link_lost_restart = false;
 	return 0;
 }
@@ -4348,6 +4341,8 @@ static int apple_cio_prepare(struct device *dev)
 	scoped_guard(mutex, &acio->lock) {
 		WRITE_ONCE(acio->resume_link_pending, false);
 		acio->resume_link_failed = false;
+		acio->link_lost_restart = false;
+		acio->link_lost_recheck = false;
 		/* A cycle CD321x did not take up is not carried into this sleep. */
 		acio->resume_recovery_active = false;
 	}
@@ -4432,6 +4427,8 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 			acio->sleep_restart_owed = true;
 			apple_cio_stop(acio, APPLE_CIO_AWAKE_KEEP);
 		}
+		acio->link_lost_restart = false;
+		acio->link_lost_recheck = false;
 		acio->sleep_phase = APPLE_CIO_SLEEP_CLOSED;
 		return acio->reset_failed ? -EHOSTDOWN : 0;
 	}
@@ -4528,27 +4525,38 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 		int ret;
 
 		/* -EHOSTDOWN: CD321x stops retrying a port disabled for good. */
-		if (acio->resume_recovery_failed)
+		if (acio->resume_recovery_failed) {
+			acio->link_lost_recheck = false;
 			return -EHOSTDOWN;
-		ret = apple_cio_start(acio);
-		if (!ret)
-			WRITE_ONCE(acio->sleep_restart_owed, false);
-		/*
-		 * The port had a dock before its power-off for the sleep: one that is not
-		 * found again gets the port restarted, as a peer lost with the cable in.
-		 */
-		if (!ret && acio->sleep_peer_wanted) {
-			WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
-			mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
-					 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
 		}
-		if (ret && apple_cio_recovering(acio)) {
+		ret = apple_cio_start(acio);
+		if (!ret) {
+			bool recheck = acio->link_lost_recheck;
+
+			acio->link_lost_recheck = false;
+			WRITE_ONCE(acio->sleep_restart_owed, false);
+			/*
+			 * The port had a dock before its power-off for the sleep: one that is not
+			 * found again gets the port restarted, as a peer lost with the cable in.
+			 */
+			if (acio->sleep_peer_wanted) {
+				WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
+				mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+						 msecs_to_jiffies(APPLE_CIO_LINK_LOST_MS));
+			} else if (recheck && !acio->hw->strict_power_cycle) {
+				WRITE_ONCE(acio->link_lost_gen, READ_ONCE(acio->start_gen));
+				mod_delayed_work(system_freezable_wq, &acio->link_lost_work,
+						 msecs_to_jiffies(APPLE_CIO_LINK_RECHECK_MS));
+			}
+		} else if (apple_cio_recovering(acio)) {
 			acio->resume_recovery_failed = true;
 			acio->target_cable_info = 0;
 			dev_err(acio->dev,
 				"resume recovery start failed: %d; port disabled\n", ret);
 			ret = -EHOSTDOWN;
 		}
+		if (ret == -EHOSTDOWN)
+			acio->link_lost_recheck = false;
 		acio->resume_recovery_active = false;
 		return ret;
 	}
@@ -5391,8 +5399,8 @@ static int apple_cio_probe(struct platform_device *pdev)
 	acio->dpin_count = acio->hw->dpin_count ?: 2;
 	acio->connector_np = of_graph_get_remote_node(dev->of_node, 1, -1);
 	acio->dp_dual_stream = apple_dp_tunnel_dual_stream(acio->connector_np);
-	/* Register layout, root qualification and connector wiring are separate. */
-	acio->dp = apple_dpin_policy_select(acio->hw->dp, of_root, acio->dp_dual_stream);
+	/* The router's DP IN policy and the connector wiring are separate. */
+	acio->dp = apple_dpin_policy_select(acio->hw->dp, acio->dp_dual_stream);
 	if (acio->connector_np) {
 		ret = devm_add_action_or_reset(dev, apple_cio_of_node_put,
 					       acio->connector_np);
@@ -5491,8 +5499,11 @@ static void apple_cio_shutdown(struct platform_device *pdev)
 	if (!acio->hw->strict_power_cycle)
 		return;
 
-	scoped_guard(mutex, &acio->lock)
+	scoped_guard(mutex, &acio->lock) {
 		acio->removing = true;
+		acio->link_lost_restart = false;
+		acio->link_lost_recheck = false;
+	}
 	disable_delayed_work_sync(&acio->sleep_restart_work);
 	disable_delayed_work_sync(&acio->resume_link_work);
 	disable_delayed_work_sync(&acio->link_lost_work);
@@ -5509,8 +5520,11 @@ static void apple_cio_remove(struct platform_device *pdev)
 	if (acio->hw->stop_at_reboot)
 		unregister_reboot_notifier(&acio->reboot_notifier);
 	/* Refuse new activation before draining callbacks and workers. */
-	scoped_guard(mutex, &acio->lock)
+	scoped_guard(mutex, &acio->lock) {
 		acio->removing = true;
+		acio->link_lost_restart = false;
+		acio->link_lost_recheck = false;
+	}
 
 	apple_pcie_tunnel_unregister_notifier(&acio->pcie_notifier);
 	unregister_pm_notifier(&acio->pm_notifier_dp);
