@@ -2134,10 +2134,12 @@ static int apple_probe_per_dcp(struct device *dev,
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
 		dcp_data->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
 	/*
-	 * Interchange scanout has not been qualified with the H17P firmware
-	 * (T8140 and T8122): advertise linear framebuffers only there.
+	 * Interchange scanout is qualified on internal T8140 H17P firmware
+	 * (J700); other H17P firmware profiles stay on linear framebuffers
+	 * until qualified.
 	 */
-	supports_interchange = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
+	supports_interchange = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
+		of_device_is_compatible(dcp_data->dev->of_node, "apple,t8140-dcp");
 	/* The H17P swap surface has no is_premultiplied flag. */
 	supports_premultiplied = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
 	if (bitmap_empty(iomfb_surfaces, DCP_MAX_PLANES))
