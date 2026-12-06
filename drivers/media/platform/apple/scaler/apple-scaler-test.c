@@ -1541,6 +1541,83 @@ static void asc_test_job_stride_and_align_bounds(struct kunit *test)
 	asc_lossless_geom(1920, 1080, NULL);
 }
 
+static void asc_test_fill_al8v_yuv_colorimetry(struct kunit *test)
+{
+	static const u32 dst_fmts[] = {
+		V4L2_PIX_FMT_NV12,
+		V4L2_PIX_FMT_NV12M,
+		V4L2_PIX_FMT_P010,
+	};
+	struct v4l2_pix_format_mplane ref, pix;
+	unsigned int i;
+
+	/* AL8V (BT.601 + FULL) -> NV12/NV12M/P010 preserves YUV colorimetry. */
+	for (i = 0; i < ARRAY_SIZE(dst_fmts); i++) {
+		ref = (struct v4l2_pix_format_mplane){
+			.width = 640,
+			.height = 360,
+			.pixelformat = V4L2_PIX_FMT_APPLE_L8V0,
+			.colorspace = V4L2_COLORSPACE_SMPTE170M,
+			.ycbcr_enc = V4L2_YCBCR_ENC_601,
+			.quantization = V4L2_QUANTIZATION_FULL_RANGE,
+		};
+		pix = (struct v4l2_pix_format_mplane){
+			.width = 640,
+			.height = 360,
+			.pixelformat = dst_fmts[i],
+		};
+		KUNIT_ASSERT_EQ(test,
+				asc_fill_fmt_kunit(&pix, &ref, V4L2_PIX_FMT_NV12, false),
+				0);
+		KUNIT_EXPECT_EQ(test, pix.ycbcr_enc, (u8)V4L2_YCBCR_ENC_601);
+		KUNIT_EXPECT_EQ(test, pix.quantization, (u8)V4L2_QUANTIZATION_FULL_RANGE);
+	}
+
+	/* AL8V (BT.2020 + FULL) -> NV12/NV12M/P010 preserves BT.2020 + FULL. */
+	for (i = 0; i < ARRAY_SIZE(dst_fmts); i++) {
+		ref = (struct v4l2_pix_format_mplane){
+			.width = 640,
+			.height = 360,
+			.pixelformat = V4L2_PIX_FMT_APPLE_L8V0,
+			.colorspace = V4L2_COLORSPACE_REC709,
+			.ycbcr_enc = V4L2_YCBCR_ENC_BT2020,
+			.quantization = V4L2_QUANTIZATION_FULL_RANGE,
+		};
+		pix = (struct v4l2_pix_format_mplane){
+			.width = 640,
+			.height = 360,
+			.pixelformat = dst_fmts[i],
+		};
+		KUNIT_ASSERT_EQ(test,
+				asc_fill_fmt_kunit(&pix, &ref, V4L2_PIX_FMT_NV12, false),
+				0);
+		KUNIT_EXPECT_EQ(test, pix.ycbcr_enc, (u8)V4L2_YCBCR_ENC_BT2020);
+		KUNIT_EXPECT_EQ(test, pix.quantization, (u8)V4L2_QUANTIZATION_FULL_RANGE);
+	}
+
+	/* RGB source must not overwrite explicit destination YUV colorimetry. */
+	ref = (struct v4l2_pix_format_mplane){
+		.width = 640,
+		.height = 360,
+		.pixelformat = V4L2_PIX_FMT_ARGB32,
+		.colorspace = V4L2_COLORSPACE_REC709,
+		.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT,
+		.quantization = V4L2_QUANTIZATION_FULL_RANGE,
+	};
+	pix = (struct v4l2_pix_format_mplane){
+		.width = 640,
+		.height = 360,
+		.pixelformat = V4L2_PIX_FMT_NV12,
+		.ycbcr_enc = V4L2_YCBCR_ENC_601,
+		.quantization = V4L2_QUANTIZATION_LIM_RANGE,
+	};
+	KUNIT_ASSERT_EQ(test,
+			asc_fill_fmt_kunit(&pix, &ref, V4L2_PIX_FMT_NV12, false),
+			0);
+	KUNIT_EXPECT_EQ(test, pix.ycbcr_enc, (u8)V4L2_YCBCR_ENC_601);
+	KUNIT_EXPECT_EQ(test, pix.quantization, (u8)V4L2_QUANTIZATION_LIM_RANGE);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -1565,6 +1642,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_filter_coef_bounds),
 	KUNIT_CASE(asc_test_msr23_stride_and_region_bounds),
 	KUNIT_CASE(asc_test_job_stride_and_align_bounds),
+	KUNIT_CASE(asc_test_fill_al8v_yuv_colorimetry),
 	{}
 };
 

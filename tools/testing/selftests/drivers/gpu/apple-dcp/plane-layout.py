@@ -50,6 +50,7 @@ def unit(root, ref=None, mutation=None, callback_ref=None):
     surface = read(root, 'drivers/gpu/drm/apple/iomfb_plane.h', ref)
     plane_header = read(root, 'drivers/gpu/drm/apple/plane.h', ref)
     plane_core = read(root, 'drivers/gpu/drm/drm_plane.c', ref)
+    rect_core = read(root, 'drivers/gpu/drm/drm_rect.c', ref)
     dma_header = read(root, 'include/drm/drm_fb_dma_helper.h', ref)
     prefix = r'''
 #include <assert.h>
@@ -87,6 +88,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 #define PTR_ERR(p) (-EINVAL)
 static int warnings;
 #define WARN_ON_ONCE(x) ({ bool _x = !!(x); warnings += _x; _x; })
+#define WARN_ON(x) WARN_ON_ONCE(x)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 '''
     prefix += '\n'.join(line for line in uapi.splitlines()
@@ -153,11 +155,40 @@ static struct drm_plane_state *drm_atomic_get_old_plane_state(struct drm_atomic_
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(struct drm_atomic_commit *c,void *crtc) { abort(); }
 static struct drm_plane_state *drm_atomic_get_new_plane_state(struct drm_atomic_commit *c,struct drm_plane *p) { return p->state; }
 static struct drm_crtc_state *drm_atomic_get_crtc_state(struct drm_atomic_commit *c,void *crtc) { return &crtc_state; }
-static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct drm_crtc_state *c,int min,int max,bool pos,bool disable) { return 0; }
 static int drm_rect_width(const struct drm_rect *r) { return r->x2-r->x1; }
 static int drm_rect_height(const struct drm_rect *r) { return r->y2-r->y1; }
-static void drm_rect_fp_to_int(struct drm_rect *dst,const struct drm_rect *src) { *dst = (struct drm_rect){src->x1>>16,src->y1>>16,src->x2>>16,src->y2>>16}; }
+static void drm_rect_fp_to_int(struct drm_rect *dst,const struct drm_rect *src) {
+ dst->x1 = src->x1 >> 16;
+ dst->y1 = src->y1 >> 16;
+ dst->x2 = dst->x1 + (drm_rect_width(src) >> 16);
+ dst->y2 = dst->y1 + (drm_rect_height(src) >> 16);
+}
 #define FRAC_16_16(mult,div) (((mult)<<16)/(div))
+'''
+    for name in ('static int drm_calc_scale(',
+                 'int drm_rect_calc_hscale(',
+                 'int drm_rect_calc_vscale('):
+        prefix += block(rect_core, name) + '\n'
+    prefix += r'''
+static int last_min_scale, last_max_scale;
+static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct drm_crtc_state *c,int min,int max,bool pos,bool disable) {
+ int hscale, vscale;
+ last_min_scale = min;
+ last_max_scale = max;
+ if (!s->fb || !s->crtc) {
+  s->visible = false;
+  return 0;
+ }
+ if (!s->visible)
+  return 0;
+ hscale = drm_rect_calc_hscale(&s->src, &s->dst, min, max);
+ if (hscale < 0)
+  return hscale;
+ vscale = drm_rect_calc_vscale(&s->src, &s->dst, min, max);
+ if (vscale < 0)
+  return vscale;
+ return 0;
+}
 '''
     prefix += '\n'.join(line for line in plane.splitlines()
                         if re.match(r'#define APPLE_\w+\s', line)) + '\n'
@@ -248,7 +279,7 @@ static void init_eg(const struct drm_format_info *fmt,u32 w,u32 h,u64 modifier,b
  plane.modifiers=all_modifiers;plane.modifier_count=2;plane.funcs=eg?&plane_funcs_eg:&plane_funcs;
  fb.format=fmt;fb.width=w;fb.height=h;fb.modifier=modifier;
  gem.base.size=SIZE_MAX;gem.dma_addr=0x100000000;
- state.base=(struct drm_plane_state){.crtc=&crtc_state,.fb=&fb,.visible=true,.dst={0,0,64,64}};
+ state.base=(struct drm_plane_state){.crtc=&crtc_state,.fb=&fb,.visible=true,.src={0,0,64<<16,64<<16},.dst={0,0,64,64}};
  u64 next=128;
  for(u32 i=0;i<fmt->num_planes;i++) {
   u32 pw=drm_format_info_plane_width(fmt,w,i),ph=drm_format_info_plane_height(fmt,h,i);
@@ -379,6 +410,43 @@ int main(int argc,char **argv) {
 #endif
   return 0;
  }
+ if(!strcmp(test,"scale-bounds")) {
+  init(&fmt_XRGB8888,512,512,DRM_FORMAT_MOD_LINEAR);
+  /* Verify non-inverted DRM helper bounds (4x upscale, 2x downscale). */
+  state.base.src=(struct drm_rect){0,0,64<<16,64<<16};
+  state.base.dst=(struct drm_rect){0,0,256,256};
+  assert(check()==0);
+  assert(last_min_scale==FRAC_16_16(1,4)&&last_max_scale==FRAC_16_16(2,1));
+  /* >4x upscale rejected on X and Y. */
+  state.base.src=(struct drm_rect){0,0,63<<16,64<<16};
+  assert(check()==-ERANGE);
+  state.base.src=(struct drm_rect){0,0,64<<16,63<<16};
+  assert(check()==-ERANGE);
+  /* Exact 2x downscale accepted; >2x downscale rejected on X and Y. */
+  state.base.src=(struct drm_rect){0,0,128<<16,128<<16};
+  state.base.dst=(struct drm_rect){0,0,64,64};
+  assert(check()==0);
+  state.base.src=(struct drm_rect){0,0,129<<16,128<<16};
+  assert(check()==-ERANGE);
+  state.base.src=(struct drm_rect){0,0,128<<16,129<<16};
+  assert(check()==-ERANGE);
+  /* Fractional-borrow width 64.75 -> 259 passes real DRM helper (16384 == 1/4),
+   * while drm_rect_fp_to_int() truncates src to 64 so post-clip wire check rejects
+   * 259 > 64*4 with -ERANGE and accepts 256 on both X and Y.
+   */
+  state.base.src=(struct drm_rect){0x8000,0,(65<<16)+0x4000,64<<16};
+  state.base.dst=(struct drm_rect){0,0,259,64};
+  assert(check()==-ERANGE);
+  state.base.dst=(struct drm_rect){0,0,256,64};
+  assert(check()==0);
+  state.base.src=(struct drm_rect){0,0x8000,64<<16,(65<<16)+0x4000};
+  state.base.dst=(struct drm_rect){0,0,64,259};
+  assert(check()==-ERANGE);
+  state.base.dst=(struct drm_rect){0,0,64,256};
+  assert(check()==0);
+  puts("PASS plane hardware scaling bounds (4x upscale, 2x downscale, post-clip)");
+  return 0;
+ }
  init(&fmt_XRGB8888,33,33,DRM_FORMAT_MOD_APPLE_INTERCHANGE);
  if(!strcmp(test,"gem-short")) {
   assert(check()==0);update();gem.base.size=fb.offsets[0]+state.surf.planes[0].size-1;
@@ -427,7 +495,7 @@ CASES = ('matrix', 'format-advertisement', 'linear-only-framework', 'gem-short',
          'linear-short', 'p030-avd-128x64', 'p030-avd-4k', 'p030-avd-8k', 'p030-extent',
          'p030-no-element-geometry', 'p030-misaligned-plane', 'p030-misaligned-offset',
          'p030-misaligned-dma', 'p230-interchange', 'nonvisible-fractional',
-         'nonvisible-valid', 'invisible-disable')
+         'nonvisible-valid', 'invisible-disable', 'scale-bounds')
 MUTATIONS = {
     'callback-ignores-plane-modifiers': ('if (i == plane->modifier_count)', 'if (i == plane->modifier_count && false)'),
     'fractional-allowed': ('bits % block_pixels)', 'false)'),
@@ -445,6 +513,10 @@ MUTATIONS = {
     'p030-offset-align-removed': ('!IS_ALIGNED(offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-dma-align-removed': ('!IS_ALIGNED(first->dma_addr + fb->offsets[i], APPLE_IX_P030_ALIGN)', 'false'),
     'p030-pitch-as-stride': ('return planes[0].stride;', 'return fb->pitches[0];'),
+    'inverted-scale-bounds': ('FRAC_16_16(1, 4),\n\t\t\t\t\t\t  FRAC_16_16(2, 1),',
+                              'FRAC_16_16(1, 2),\n\t\t\t\t\t\t  FRAC_16_16(4, 1),'),
+    'post-clip-scale-removed': ('if ((u64)dst_w > (u64)src_w * 4 || (u64)dst_h > (u64)src_h * 4 ||\n\t    (u64)src_w > (u64)dst_w * 2 || (u64)src_h > (u64)dst_h * 2)',
+                                'if (((u64)dst_w > (u64)src_w * 4 || (u64)dst_h > (u64)src_h * 4 ||\n\t    (u64)src_w > (u64)dst_w * 2 || (u64)src_h > (u64)dst_h * 2) && false)'),
 }
 
 

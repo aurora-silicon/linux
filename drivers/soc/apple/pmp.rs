@@ -97,7 +97,7 @@ const MALLOC_SIZE_MASK: u64 = pmp_alloc::MALLOC_SIZE_MAX;
 const MSG_IOVA_MASK: u64 = 0xFFFFFFFFFFFF;
 const SET_IOREG_INDEX_MASK: u64 = 0xFFFF;
 const PIO_VM_BASE: u64 = 0xc0000000;
-const PIO_GRANULARITY: u64 = 0x1000000;
+const IOVA_TABLE_MAX_ENTRIES: usize = pmp_alloc::IOVA_TABLE_MAX_ENTRIES;
 
 const fn from_fourcc(b: &[u8; 4]) -> u32 {
     b[3] as u32 | (b[2] as u32) << 8 | (b[1] as u32) << 16 | (b[0] as u32) << 24
@@ -118,15 +118,21 @@ struct PmpAllocation {
     alloc: Coherent<[u8]>,
 }
 
+#[repr(C)]
 struct IovaTableEntry {
     _host_addr: u64,
     _pio_base: u64,
     _size: u64,
 }
 
-// SAFETY: TODO:
+const _: () =
+    assert!(mem::size_of::<IovaTableEntry>() == 24 && mem::align_of::<IovaTableEntry>() == 8);
+
+// SAFETY: `IovaTableEntry` is `#[repr(C)]` with three `u64` fields, so it contains
+// no padding bytes and every byte representation is valid.
 unsafe impl AsBytes for IovaTableEntry {}
-// SAFETY: TODO:
+// SAFETY: `IovaTableEntry` is `#[repr(C)]` with three `u64` fields, so any initialized
+// 24-byte sequence is a valid value.
 unsafe impl FromBytes for IovaTableEntry {}
 
 /// A range of the firmware's SRAM as it was when the firmware stopped.
@@ -312,37 +318,92 @@ impl PmpData {
         if !node.property_present(prop_name) {
             return Ok((OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT);
         }
-        let n_entries = node.property_count_elem::<u64>(prop_name)? / 2;
+        let n_elems = node.property_count_elem::<u64>(prop_name)?;
+        let Some(n_entries) = pmp_alloc::iova_table_entries(n_elems) else {
+            dev_err!(
+                self.dev,
+                "Invalid apple,pio-ranges element count: {} (max {} entries)\n",
+                n_elems,
+                IOVA_TABLE_MAX_ENTRIES
+            );
+            return Err(EINVAL);
+        };
+        if n_entries == 0 {
+            return Ok((OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT);
+        }
         let ranges = node
             .property_read_array_vec::<u64>(prop_name, n_entries * 2)?
             .required_by(&self.dev)?;
         // SAFETY: TODO: ensure self.dev is bound
         let bound_dev = unsafe { self.dev.as_bound() };
-        let mut table = CoherentBox::<[IovaTableEntry]>::zeroed_slice(bound_dev, 170, GFP_KERNEL)?;
+        let mut table = CoherentBox::<[IovaTableEntry]>::zeroed_slice(
+            bound_dev,
+            IOVA_TABLE_MAX_ENTRIES,
+            GFP_KERNEL,
+        )?;
 
+        // SAFETY: `self.dev.as_raw()` is a live bound `struct device *`.
         let domain = unsafe { bindings::iommu_get_domain_for_dev(self.dev.as_raw()) };
+        if domain.is_null() {
+            dev_err!(self.dev, "No IOMMU domain available for PMP PIO ranges\n");
+            return Err(ENODEV);
+        }
         for i in 0..n_entries {
             let host_addr = ranges[i * 2];
             let size = ranges[i * 2 + 1];
-            unsafe {
-                let err = bindings::iommu_map(
+            let next_base = pmp_alloc::pio_entry_next_base(pio_base, size);
+            let iova = usize::try_from(pio_base).ok();
+            let map_size = usize::try_from(size).ok();
+            let (Some(next_base), Some(iova), Some(map_size)) = (next_base, iova, map_size) else {
+                for entry in &table[..i] {
+                    // SAFETY: each prior entry was mapped into `domain` with valid `usize` bounds.
+                    unsafe {
+                        bindings::iommu_unmap(
+                            domain,
+                            entry._pio_base as usize,
+                            entry._size as usize,
+                        );
+                    }
+                }
+                dev_err!(
+                    self.dev,
+                    "Invalid PMP PIO range {}: base={:#x} size={:#x}\n",
+                    i,
+                    pio_base,
+                    size
+                );
+                return Err(EINVAL);
+            };
+            // SAFETY: `domain` is non-null for the bound device and `iova`/`map_size` are checked.
+            let err = unsafe {
+                bindings::iommu_map(
                     domain,
-                    pio_base as usize,
+                    iova,
                     host_addr,
-                    size as usize,
+                    map_size,
                     (bindings::IOMMU_READ | bindings::IOMMU_WRITE | bindings::IOMMU_MMIO) as i32,
                     bindings::GFP_KERNEL,
-                );
-                if err != 0 {
-                    return Err(Error::from_errno(err));
+                )
+            };
+            if err != 0 {
+                for entry in &table[..i] {
+                    // SAFETY: each prior entry was mapped into `domain` with valid `usize` bounds.
+                    unsafe {
+                        bindings::iommu_unmap(
+                            domain,
+                            entry._pio_base as usize,
+                            entry._size as usize,
+                        );
+                    }
                 }
+                return Err(Error::from_errno(err));
             }
             table[i] = IovaTableEntry {
                 _host_addr: host_addr,
                 _pio_base: pio_base,
                 _size: size,
             };
-            pio_base += PIO_GRANULARITY;
+            pio_base = next_base;
         }
         let table: Coherent<[IovaTableEntry]> = table.into();
         let msg = (OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT | table.dma_address();
@@ -415,7 +476,12 @@ impl PmpData {
             dev_err!(self.dev, "Buffer too small");
             return Err(EIO);
         }
-        let ptr = unsafe { *(ptr_buf.as_ptr() as *const u64) };
+        // SAFETY: Firmware finished writing `ptr_buf` before sending `OPC_SET_BUF`
+        // and waits for our acknowledgment before reusing it; `size >= 8` is checked above.
+        let ptr_bytes: [u8; 8] = unsafe { ptr_buf.as_ref() }[..8]
+            .try_into()
+            .map_err(|_| EIO)?;
+        let ptr = u64::from_le_bytes(ptr_bytes);
         state.value_buf = Some(ptr);
         let msg = (OPC_SET_BUF | OPC_ACK_MASK) << OPC_SHIFT;
         Ok(msg)
@@ -440,32 +506,28 @@ impl PmpData {
             dev_err!(self.dev, "Buffer too small");
             return Err(EIO);
         }
-        // SAFETY: TODO
-        let mut size = u32::from_le_bytes(unsafe {
-            <&[u8] as TryInto<[u8; 4]>>::try_into(&msg_buf.as_ref()[0x40..0x44]).unwrap()
-        });
-        let id = if msg_buf.size() >= 0x4c {
-            // SAFETY: TODO
-            u32::from_le_bytes(unsafe {
-                <&[u8] as TryInto<[u8; 4]>>::try_into(&msg_buf.as_ref()[0x48..0x4c]).unwrap()
-            })
+        // SAFETY: Firmware wrote the registration descriptor into `msg_buf` before
+        // sending `OPC_REGISTER_IOREG` and waits for our reply before modifying it.
+        let hdr = unsafe { msg_buf.as_ref() };
+        let size_bytes: [u8; 4] = hdr[0x40..0x44].try_into().map_err(|_| EIO)?;
+        let mut size = u32::from_le_bytes(size_bytes);
+        let id = if hdr.len() >= 0x4c {
+            let id_bytes: [u8; 4] = hdr[0x48..0x4c].try_into().map_err(|_| EIO)?;
+            u32::from_le_bytes(id_bytes)
         } else {
             u32::MAX
         };
         if size == 0 {
             let mut name_vec = KVec::with_capacity(0x31, GFP_KERNEL)?;
-            name_vec
-                .extend_from_slice(unsafe { &msg_buf.as_ref()[0..0x30] }, GFP_KERNEL)
-                .unwrap();
-            name_vec.push(0, GFP_KERNEL).unwrap();
-            let name_str = CStr::from_bytes_until_nul(&name_vec).unwrap();
+            name_vec.extend_from_slice(&hdr[0..0x30], GFP_KERNEL)?;
+            name_vec.push(0, GFP_KERNEL)?;
+            let name_str = CStr::from_bytes_until_nul(&name_vec).map_err(|_| EINVAL)?;
             let name_str = CString::try_from_fmt(fmt!("apple,tunable-{name_str}"))?;
             let node = self.dev.fwnode().ok_or(EIO)?;
-            if state.value_buf.is_none() {
+            let Some(val_buf_addr) = state.value_buf else {
                 dev_err!(self.dev, "Value buf not set");
                 return Err(EIO);
-            }
-            let val_buf_addr = state.value_buf.unwrap();
+            };
             let val_buf = if let Some(s) = state.get_buf(val_buf_addr) {
                 s
             } else {
@@ -484,13 +546,16 @@ impl PmpData {
                         val_buf.len()
                     );
                 } else {
+                    let len_u32 = u32::try_from(len).map_err(|_| EOVERFLOW)?;
                     let data = node
                         .property_read_array_vec::<u8>(&name_str, len)?
                         .required_by(&self.dev)?;
+                    // SAFETY: Firmware waits for our reply before reading `val_buf`, and
+                    // `len <= val_buf.len()` is checked above.
                     unsafe {
                         val_buf.as_mut()[0..len].copy_from_slice(&data);
                     }
-                    size = len as u32;
+                    size = len_u32;
                 }
             } else {
                 // Not every boot loader provides every tunable the firmware
@@ -498,6 +563,8 @@ impl PmpData {
                 dev_dbg!(self.dev, "unknown property {:?}", name_str);
             }
         }
+        state.ioreg_entries.reserve(1, GFP_KERNEL)?;
+        state.ioreg_ids.reserve(1, GFP_KERNEL)?;
         state.ioreg_entries.push(size, GFP_KERNEL)?;
         state.ioreg_ids.push(id, GFP_KERNEL)?;
         let index = if self.register_ack_index {
@@ -505,16 +572,19 @@ impl PmpData {
         } else {
             0
         };
-        let msg = (OPC_REGISTER_IOREG | OPC_ACK_MASK) << OPC_SHIFT | (index << 32) | size as u64;
+        let msg =
+            (OPC_REGISTER_IOREG | OPC_ACK_MASK) << OPC_SHIFT | (index << 32) | u64::from(size);
         Ok(msg)
     }
     fn set_ioreg(&self, index: u64) -> Result<u64> {
-        let len = *self
-            .state
-            .lock()
-            .ioreg_entries
-            .get(index as usize)
-            .ok_or(EIO)? as u64;
+        let len = u64::from(
+            *self
+                .state
+                .lock()
+                .ioreg_entries
+                .get(index as usize)
+                .ok_or(EIO)?,
+        );
         let msg = (OPC_SET_IOREG | OPC_ACK_MASK) << OPC_SHIFT | len;
         Ok(msg)
     }
@@ -748,15 +818,23 @@ impl PmpData {
     }
 }
 
+/// Send a whitelisted PMP display power vote through the serialized C bridge.
+///
+/// # Safety
+/// `cookie` must be the live foreign `Arc<PmpData>` pointer registered via
+/// `apple_pmp_display_register()`.
 unsafe extern "C" fn display_send(cookie: *const kernel::ffi::c_void, word: u64) -> i32 {
     // SAFETY: the C bridge holds this Arc's foreign reference until reboot.
     let _data = unsafe { Arc::<PmpData>::borrow(cookie.cast_mut()) };
     // Use the shared, serialized PMP command path for all power consumers.
     // It validates supplier readiness and consumes the exact untagged reply.
     match word {
+        // SAFETY: `apple_pmp_set_device_power()` serializes requests internally.
         0x0020f50100000000 => unsafe { bindings::apple_pmp_set_device_power(0x0f, 5, 1) },
+        // SAFETY: `apple_pmp_set_device_power()` serializes requests internally.
         0x0020f80100000000 => unsafe { bindings::apple_pmp_set_device_power(0x0f, 8, 1) },
         // DISP released while its DCP has powered the display domains down.
+        // SAFETY: `apple_pmp_set_device_power()` serializes requests internally.
         0x0020f80000000000 => unsafe { bindings::apple_pmp_set_device_power(0x0f, 8, 0) },
         _ => EINVAL.to_errno(),
     }
@@ -772,7 +850,6 @@ unsafe extern "C" fn apple_pmp_display_bound_owner(
 ) -> *mut bindings::apple_pmp_display {
     // SAFETY: guaranteed by the C caller under the supplier device lock.
     let dev = unsafe { device::Device::<device::Normal>::from_raw(raw) };
-    // SAFETY: the C caller checked the bound PMP driver and holds its device lock.
     let ptr = dev.get_drvdata::<PmpDriver>();
     if ptr.is_null() {
         return core::ptr::null_mut();
@@ -802,7 +879,11 @@ unsafe extern "C" fn apple_pmp_display_bound_owner(
     display
 }
 
+// SAFETY: All interior mutable fields of `PmpData` are protected by `Mutex` or
+// atomics, and the retained `apple_pmp_display` pointer is synchronized by the C bridge.
 unsafe impl Send for PmpData {}
+// SAFETY: All interior mutable fields of `PmpData` are protected by `Mutex` or
+// atomics, and the retained `apple_pmp_display` pointer is synchronized by the C bridge.
 unsafe impl Sync for PmpData {}
 
 /// Send a power request while the C bridge serializes the untagged reply stream.
