@@ -481,6 +481,7 @@ static int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp)
 static void iomfb_m4_ext_idle_release(struct apple_dcp *dcp)
 { (void)dcp; }
 static void dcp_peer_release_26_6(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why) { (void)dcp; (void)why; }
 static void dcp_modes_begin_attachment(struct apple_dcp *dcp)
 { (void)dcp; record(EV_COMMIT_MODES); }
 static void apple_connector_edid_set_live(struct apple_connector *c, bool live)

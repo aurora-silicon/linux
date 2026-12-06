@@ -32,6 +32,7 @@
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "dcp-edr.h"
+#include "dcp-hdmi.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
 #include "iomfb-dfb.h"
@@ -907,7 +908,13 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 	dcp->have_swap_complete = true;
 	dcp_swap_watchdog_complete(dcp);
 	if (retire) {
+		/* Where a paced rate's next swap is due from (iomfb_pace_hold()). */
+		if (shown)
+			WRITE_ONCE(dcp->iomfb.last_complete, now);
 		dcp_release_retained_framebuffers(dcp, id);
+#if !DCP_FW_H17(DCP_FW_VER)
+		dcp_indicator_swap_complete(dcp);
+#endif
 		dcp_drm_crtc_page_flip(dcp, now);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (shown && dcp_v27_idle_cache_supported(dcp))
@@ -1098,9 +1105,14 @@ static bool iomfbep_cb_create_dfb_surface(struct apple_dcp *dcp, int tag,
 				dcp->dfb_format, dcp->dfb_compression,
 				dcp->dfb_region_size, &format, &allocation);
 		if (ret) {
-			dev_err(dcp->dev, "unsupported DFB layout %ux%u format=%#x compression=%u (%d)\n",
-				dim.width, dim.height, dcp->dfb_format,
-				dcp->dfb_compression, ret);
+			if (!dcp->dfb_region_size)
+				dev_dbg(dcp->dev, "no boot framebuffer region for DFB %ux%u\n",
+					dim.width, dim.height);
+			else
+				dev_err(dcp->dev,
+					"unsupported DFB layout %ux%u format=%#x compression=%u (%d)\n",
+					dim.width, dim.height, dcp->dfb_format,
+					dcp->dfb_compression, ret);
 			*(u8 *)out = false;
 			kfree(req);
 			return true;
@@ -2456,6 +2468,13 @@ static void dcp_prepare_clear_swap(struct apple_dcp *dcp, void *request)
 
 	swap->swap.swap_enabled =
 		swap->swap.swap_completed = IOMFB_SET_BACKGROUND | 0x7;
+	if (dcp->camera_ind.has_surf) {
+		swap->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
+		swap->swap.swap_completed = swap->swap.swap_enabled;
+	}
+#if !DCP_FW_H17(DCP_FW_VER)
+	dcp_indicator_swap_prepare(dcp, true, NULL);
+#endif
 	swap->swap.bg_color = 0xFF000000;
 
 	/*
@@ -3193,6 +3212,9 @@ close_client:
 	}
 
 	kref_put(&poff_cookie->refcount, release_wait_cookie);
+#if !DCP_FW_H17(DCP_FW_VER)
+	dcp_indicator_swap_reset(dcp);
+#endif
 
 	dev_info(dcp->dev, "dcp_poweroff() done\n");
 }
@@ -3317,6 +3339,9 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 		dev_warn(dcp->dev, "setDCPPower(0) timeout %u ms\n", 1000);
 
 	kref_put(&cookie->refcount, release_wait_cookie);
+#if !DCP_FW_H17(DCP_FW_VER)
+	dcp_indicator_swap_reset(dcp);
+#endif
 	dev_info(dcp->dev, "dcp_sleep() done\n");
 }
 
@@ -3325,6 +3350,7 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	struct apple_connector *connector = dcp->connector;
 	/* sampled before complete_all() lets dcp_poweron() clear it */
 	bool poweron_hpd = READ_ONCE(dcp->typec_poweron_hpd);
+	bool hdmi_replug = false;
 	unsigned int action;
 
 	/* DCP issues hotplug_gated callbacks after SetPowerState() calls on
@@ -3356,6 +3382,26 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		return;
 	}
 	/*
+	 * The fixed HDMI output with its CRTC off: the display goes to standby, and some drop
+	 * HPD for about a second as they do. Reported, that unplug and the replug after it make
+	 * the desktop light the returning display, which then turns it off again, over and over.
+	 * Keep the connector as it is; dcp_poweron() connects the link again, and HPD still low
+	 * after DCP_HDMI_OFF_UNPLUG_MS is reported as the unplug (dcp_hdmi_off_unplug_work()).
+	 * A repeated unplug callback keeps the first one's deadline, so a display that keeps
+	 * reporting the unplug cannot postpone it; HPD coming back ends that hold, and the next
+	 * unplug starts its own.
+	 */
+	if (!(*connected) && READ_ONCE(dcp->hdmi_crtc_off)) {
+		dev_dbg(dcp->dev, "cb_hotplug() holding unplug of powered-off HDMI output\n");
+		dcp_mode_invalidate(&dcp->mode_state);
+		schedule_work(&dcp->vblank_wq);
+		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
+				   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+		return;
+	}
+	if (*connected && READ_ONCE(dcp->hdmi_crtc_off))
+		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+	/*
 	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
 	 * the sleep. The display is still there, and the link work after the wake brings it
 	 * back (see dcp_t6040_ext_link_down()).
@@ -3374,6 +3420,18 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
+	/*
+	 * DCP lost the fixed HDMI display after its converter's power-up HPD
+	 * blink: report the unplug only if HPD stays low, see struct
+	 * dcp_hdmi_blink. Its replug then retrains the mode.
+	 */
+	if (!(*connected) && dcp_hdmi_hold_unplug(dcp)) {
+		dcp_mode_invalidate(&dcp->mode_state);
+		schedule_work(&dcp->vblank_wq);
+		return;
+	}
+	if (*connected)
+		hdmi_replug = dcp_hdmi_replugged(dcp);
 	/* The firmware acted on a display change (dcp_typec_fw_display()). */
 	dcp_typec_fw_hotplug(dcp, !!(*connected));
 	if (dcp_is_typec_output(dcp) && *connected && dcp->nr_modes)
@@ -3383,8 +3441,10 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	 * example on the fixed output. Do not lend its capability to the next
 	 * sink while that sink's DisplayAttributes are still arriving.
 	 */
-	if (!*connected)
+	if (!*connected) {
 		WRITE_ONCE(dcp->ext_backlight, false);
+		av_service_unplug(dcp);
+	}
 
 	if (dcp_external_hotplug(dcp, !!(*connected)))
 		return;
@@ -3409,6 +3469,9 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		dcp->swap_watchdog_retrains = 0;
 		action |= DCP_HOTPLUG_NOTIFY;
 	}
+	/* The connector stayed connected through the held unplug. */
+	if (hdmi_replug)
+		action |= DCP_HOTPLUG_NOTIFY;
 	dcp_handle_hotplug_actions(dcp, action);
 	/* Fresh modes and positive firmware HPD, not lane-count negotiation,
 	 * make IOMFB ready for the resume modeset. */
@@ -3725,6 +3788,9 @@ static void dcp_swapped(struct apple_dcp *dcp, void *data, void *cookie)
 		if (ret != -ECANCELED)
 			dev_err(dcp->dev, "swap failed! status %u\n", status);
 		dcp_present_failed(dcp);
+#if !DCP_FW_H17(DCP_FW_VER)
+		dcp_indicator_swap_abort(dcp);
+#endif
 		if (dcp_present_retires(dcp)) {
 			dcp_unarm_retained_framebuffers(dcp, swap_id);
 			dcp_drm_crtc_vblank(dcp->crtc);
@@ -3757,6 +3823,9 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 
 	if (!resp || resp->ret || (dcp_is_ext26(dcp) && !resp->swap_id)) {
 		dcp_present_rejected(dcp);
+#if !DCP_FW_H17(DCP_FW_VER)
+		dcp_indicator_swap_abort(dcp);
+#endif
 		dev_err(dcp->dev, "swap_start was rejected\n");
 		if (dcp_present_retires(dcp))
 			dcp_drm_crtc_vblank(dcp->crtc);
@@ -3764,6 +3833,9 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 	}
 	if (!dcp_present_begin(dcp, resp->swap_id)) {
 		dcp_present_rejected(dcp);
+#if !DCP_FW_H17(DCP_FW_VER)
+		dcp_indicator_swap_abort(dcp);
+#endif
 		if (dcp_present_retires(dcp))
 			dcp_drm_crtc_vblank(dcp->crtc);
 		return;
@@ -3823,10 +3895,12 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 		dcp_swap_start_request(dcp);
 
 	if (READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
-	    READ_ONCE(dcp->connector->connected))
+	    READ_ONCE(dcp->connector->connected)) {
 		dcp_swap_start(dcp, false, &start_req, dcp_swap_started, NULL);
-	else
+	} else {
+		dcp_indicator_swap_abort(dcp);
 		dcp_drm_crtc_vblank(dcp->crtc);
+	}
 #else
 	struct DCP_FW_NAME(dcp_swap_start_req) start_req = { 0 };
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_SWAP(dcp);
@@ -3837,6 +3911,7 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 		 * external level only here, once the swap can be submitted.
 		 */
 		if (!dcp_has_panel(dcp) &&
+		    dcp->fw_compat != DCP_FIRMWARE_V_27_0 &&
 		    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL &&
 		    xchg(&dcp->brightness.update, false)) {
 			s32 bl = dcp_ext_backlight_value(dcp);
@@ -3862,6 +3937,9 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 #endif
 		dcp_swap_start(dcp, false, &start_req, dcp_swap_started, NULL);
 	} else {
+#if !DCP_FW_H17(DCP_FW_VER)
+		dcp_indicator_swap_abort(dcp);
+#endif
 		dcp_drm_crtc_vblank(dcp->crtc);
 	}
 #endif
@@ -4191,7 +4269,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	struct dcp_modeset_cookie *modeset;
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode selected_color = { .score = -1 };
-	struct dcp_color_mode *cmode = NULL;
+	const struct dcp_color_mode *cmode;
 	int ret;
 
 	if (!mode)
@@ -4209,20 +4287,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return -EIO;
 	}
 
-	if (!dcp_select_color_mode(mode, &dcp->color_req, &selected_color)) {
-		mode->color_mode_id = selected_color.id;
-		cmode = &selected_color;
-	} else if (dcp->pq_requested && mode->pq.score >= 0) {
-		mode->color_mode_id = mode->pq.id;
-		cmode = &mode->pq;
-	} else if (mode->color_mode_id == mode->sdr_rgb.id) {
-		cmode = &mode->sdr_rgb;
-	} else if (mode->color_mode_id == mode->sdr_444.id) {
-		cmode = &mode->sdr_444;
-	} else if (mode->color_mode_id == mode->sdr.id) {
-		cmode = &mode->sdr;
-	} else if (mode->color_mode_id == mode->best.id) {
-		cmode = &mode->best;
+	ret = dcp_resolve_modeset_color(mode, &dcp->color_req,
+					dcp->pq_requested, &selected_color,
+					&cmode);
+	if (ret) {
+		dev_err(dcp->dev,
+			"no uncompressed color mode for " DRM_MODE_FMT "\n",
+			DRM_MODE_ARG(&crtc_state->mode));
+		return ret;
 	}
 
 	dev_dbg(dcp->dev,
@@ -4465,7 +4537,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode selected_color = { .score = -1 };
-	struct dcp_color_mode *cmode = NULL;
+	const struct dcp_color_mode *cmode;
 	bool paired = false;
 	bool keep_mode = false;
 	int ret;
@@ -4509,20 +4581,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return -EIO;
 	}
 
-	if (!dcp_select_color_mode(mode, &dcp->color_req, &selected_color)) {
-		mode->color_mode_id = selected_color.id;
-		cmode = &selected_color;
-	} else if (dcp->pq_requested && mode->pq.score >= 0) {
-		mode->color_mode_id = mode->pq.id;
-		cmode = &mode->pq;
-	} else if (mode->color_mode_id == mode->sdr_rgb.id) {
-		cmode = &mode->sdr_rgb;
-	} else if (mode->color_mode_id == mode->sdr_444.id) {
-		cmode = &mode->sdr_444;
-	} else if (mode->color_mode_id == mode->sdr.id) {
-		cmode = &mode->sdr;
-	} else if (mode->color_mode_id == mode->best.id) {
-		cmode = &mode->best;
+	ret = dcp_resolve_modeset_color(mode, &dcp->color_req,
+					dcp->pq_requested, &selected_color,
+					&cmode);
+	if (ret) {
+		dev_err(dcp->dev,
+			"no uncompressed color mode for " DRM_MODE_FMT "\n",
+			DRM_MODE_ARG(&crtc_state->mode));
+		return ret;
 	}
 
 	/* The connection's audio link runs through the mode set. */
@@ -4800,6 +4866,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	struct drm_framebuffer *primary_fb = NULL;
 #endif
+#if !DCP_FW_H17(DCP_FW_VER)
+	struct drm_framebuffer *ind_slot_fb = NULL;
+	bool ind_slot_touched = false;
+#endif
 	struct drm_crtc_state *crtc_state;
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_SWAP(dcp);
 	int plane_idx, l;
@@ -4836,6 +4906,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	 */
 	if (!dcp->surfaces_cleared) {
 		req->swap.swap_enabled = IOMFB_SET_BACKGROUND | 0x7;
+		if (dcp->camera_ind.has_surf) {
+			req->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
+#if !DCP_FW_H17(DCP_FW_VER)
+			ind_slot_touched = true;
+#endif
+		}
 		req->swap.bg_color = 0xFF000000;
 		dcp->surfaces_cleared = true;
 	}
@@ -4850,6 +4926,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 		l = apl_plane->iomfb_surf;
 		req->swap.swap_enabled |= BIT(l);
+#if !DCP_FW_H17(DCP_FW_VER)
+		if (dcp->camera_ind.has_surf && l == (int)dcp->camera_ind.surf) {
+			ind_slot_touched = true;
+			ind_slot_fb = NULL;
+		}
+#endif
 
 		if (!new_state->fb || !new_state->visible)
 			continue;
@@ -4857,6 +4939,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		if (dcp_fb_mirror(dcp, new_state->fb))
 			continue;
 		req->surf_null[l] = false;
+#if !DCP_FW_H17(DCP_FW_VER)
+		if (dcp->camera_ind.has_surf && l == (int)dcp->camera_ind.surf)
+			ind_slot_fb = new_state->fb;
+#endif
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 		if (!l)
 			primary_fb = new_state->fb;
@@ -5011,6 +5097,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		trace_iomfb_vrr_timestamps(dcp, dcp->vrr_enabled, timestamp,
 					   submit_timestamp);
 	}
+#endif
+
+#if !DCP_FW_H17(DCP_FW_VER)
+	if (dcp_indicator_swap_prepare(dcp, ind_slot_touched || req->clear,
+				       ind_slot_fb))
+		req->swap.swap_enabled |= BIT(dcp->camera_ind.surf);
 #endif
 
 	/* These fields should be set together */
@@ -5399,4 +5491,7 @@ void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp)
 	else
 		dev_warn(dcp->dev, "shutdown scanout stop was not confirmed\n");
 	kref_put(&cookie->refcount, release_wait_cookie);
+#if !DCP_FW_H17(DCP_FW_VER)
+	dcp_indicator_swap_reset(dcp);
+#endif
 }

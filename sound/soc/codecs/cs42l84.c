@@ -40,6 +40,12 @@
 #include "cs42l84.h"
 #include "cirrus_legacy.h"
 
+/* A remote button edge held back since @since, see cs42l84_remote_hold() */
+struct cs42l84_remote_edge {
+	int button;
+	unsigned long since;
+};
+
 struct cs42l84_private {
 	struct regmap *regmap;
 	struct device *dev;
@@ -60,6 +66,9 @@ struct cs42l84_private {
 	bool ring_detect;
 	unsigned int remote_btn1_prev;
 	unsigned int remote_short_prev;
+	/* Edges seen but not reported yet, oldest first */
+	struct cs42l84_remote_edge remote_held[CS42L84_REMOTE_HELD_MAX];
+	unsigned int remote_held_count;
 	struct delayed_work remote_poll_work;
 	bool hp_adc_up_pending;
 	bool sleep_reset;
@@ -851,16 +860,105 @@ static const struct cs42l84_irq_params irq_params_table[] = {
  * attached. CS42L84 has no known interrupt source for these (the only
  * entry in irq_params_table is TSRS plug/unplug), so this polls the two
  * empirically-discovered status bits at CS42L84_REMOTE_POLL_MS cadence and
- * reports a press/release pair on each rising edge, matching how the
+ * reports a press/release pair for each rising edge, matching how the
  * CS42L83 reports its volume pulses. The work is freezable so it does not
  * touch the codec across system suspend.
+ *
+ * A plug on its way out shorts the microphone ring, which reads as the
+ * play/pause (short) button, about 100 ms before the plug sense has
+ * debounced the removal and the IRQ reports the jack gone. Reporting the
+ * edge at once would toggle playback on every unplug (and start paused
+ * music). So an edge is held back for CS42L84_REMOTE_HOLD_MS and reported
+ * only if the plug sense still reads plugged then; a removal in between
+ * stops the remote (cs42l84_remote_stop()) and drops it.
  */
+static bool cs42l84_sense_plugged(struct cs42l84_private *cs42l84)
+{
+	unsigned int reg;
+	u8 state;
+
+	if (regmap_read(cs42l84->regmap, CS42L84_TSRS_PLUG_STATUS, &reg))
+		return false;
+
+	if (cs42l84->ring_detect)
+		state = (reg & (CS42L84_RS_PLUG | CS42L84_RS_UNPLUG)) >>
+			CS42L84_RS_PLUG_SHIFT;
+	else
+		state = (reg & (CS42L84_TS_PLUG | CS42L84_TS_UNPLUG)) >>
+			CS42L84_TS_PLUG_SHIFT;
+
+	return state == CS42L84_PLUG;
+}
+
+static const int cs42l84_remote_buttons[] = {
+	SND_JACK_BTN_0, SND_JACK_BTN_1, SND_JACK_BTN_2,
+};
+
+/*
+ * Called with irq_lock held. Queues each of this poll's button @edges with
+ * its own timestamp, so every edge is held for the full CS42L84_REMOTE_HOLD_MS
+ * from when it was seen, and two presses of one button stay two pulses.
+ */
+static void cs42l84_remote_hold(struct cs42l84_private *cs42l84, int edges,
+				unsigned long now)
+{
+	struct cs42l84_remote_edge *edge;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cs42l84_remote_buttons); i++) {
+		if (!(edges & cs42l84_remote_buttons[i]))
+			continue;
+		if (cs42l84->remote_held_count == ARRAY_SIZE(cs42l84->remote_held)) {
+			dev_dbg(cs42l84->dev, "Remote queue full, dropped button %#x\n",
+				cs42l84_remote_buttons[i]);
+			continue;
+		}
+		edge = &cs42l84->remote_held[cs42l84->remote_held_count++];
+		edge->button = cs42l84_remote_buttons[i];
+		edge->since = now;
+	}
+}
+
+/*
+ * Called with irq_lock held. Returns the next held button to report now, or
+ * 0 if none is due: the oldest edge once it has been held
+ * CS42L84_REMOTE_HOLD_MS. If the plug sense no longer reads @plugged, every
+ * held edge is dropped.
+ */
+static int cs42l84_remote_next(struct cs42l84_private *cs42l84, bool plugged,
+			       unsigned long now)
+{
+	struct cs42l84_remote_edge *held = cs42l84->remote_held;
+	int button;
+
+	if (!cs42l84->remote_held_count)
+		return 0;
+
+	if (!plugged) {
+		/* The plug is leaving: the edges were the plug, not a press. */
+		dev_dbg(cs42l84->dev, "Dropped %u remote edges on unplug\n",
+			cs42l84->remote_held_count);
+		cs42l84->remote_held_count = 0;
+		return 0;
+	}
+
+	if (time_before(now, held[0].since +
+			msecs_to_jiffies(CS42L84_REMOTE_HOLD_MS)))
+		return 0;
+
+	button = held[0].button;
+	cs42l84->remote_held_count--;
+	memmove(&held[0], &held[1], cs42l84->remote_held_count * sizeof(held[0]));
+	return button;
+}
+
 static void cs42l84_remote_poll(struct work_struct *work)
 {
 	struct cs42l84_private *cs42l84 = container_of(to_delayed_work(work),
 							struct cs42l84_private,
 							remote_poll_work);
 	unsigned int btn1 = 0, short_status = 0, short_bit;
+	int edges = 0;
 	int ret;
 
 	mutex_lock(&cs42l84->irq_lock);
@@ -879,22 +977,28 @@ static void cs42l84_remote_poll(struct work_struct *work)
 	short_bit = short_status & CS42L84_HS_DET_STATUS2_SHORT_TRUE;
 
 	if ((btn1 & CS42L84_REMOTE_VOLUME_DOWN) &&
-	    !(cs42l84->remote_btn1_prev & CS42L84_REMOTE_VOLUME_DOWN)) {
-		snd_soc_jack_report(cs42l84->jack, SND_JACK_BTN_2, SND_JACK_BTN_2);
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_BTN_2);
-	}
+	    !(cs42l84->remote_btn1_prev & CS42L84_REMOTE_VOLUME_DOWN))
+		edges |= SND_JACK_BTN_2;
 	if ((btn1 & CS42L84_REMOTE_VOLUME_UP) &&
-	    !(cs42l84->remote_btn1_prev & CS42L84_REMOTE_VOLUME_UP)) {
-		snd_soc_jack_report(cs42l84->jack, SND_JACK_BTN_1, SND_JACK_BTN_1);
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_BTN_1);
-	}
-	if (short_bit && !cs42l84->remote_short_prev) {
-		snd_soc_jack_report(cs42l84->jack, SND_JACK_BTN_0, SND_JACK_BTN_0);
-		snd_soc_jack_report(cs42l84->jack, 0, SND_JACK_BTN_0);
-	}
+	    !(cs42l84->remote_btn1_prev & CS42L84_REMOTE_VOLUME_UP))
+		edges |= SND_JACK_BTN_1;
+	if (short_bit && !cs42l84->remote_short_prev)
+		edges |= SND_JACK_BTN_0;
 
 	cs42l84->remote_btn1_prev = btn1;
 	cs42l84->remote_short_prev = short_bit;
+
+	if (edges || cs42l84->remote_held_count) {
+		unsigned long now = jiffies;
+		bool plugged = cs42l84_sense_plugged(cs42l84);
+		int button;
+
+		cs42l84_remote_hold(cs42l84, edges, now);
+		while ((button = cs42l84_remote_next(cs42l84, plugged, now))) {
+			snd_soc_jack_report(cs42l84->jack, button, button);
+			snd_soc_jack_report(cs42l84->jack, 0, button);
+		}
+	}
 
 reschedule:
 	queue_delayed_work(system_freezable_wq, &cs42l84->remote_poll_work,
@@ -913,6 +1017,7 @@ static void cs42l84_remote_start(struct cs42l84_private *cs42l84)
 	 */
 	cs42l84->remote_btn1_prev = CS42L84_REMOTE_VOLUME_DOWN | CS42L84_REMOTE_VOLUME_UP;
 	cs42l84->remote_short_prev = CS42L84_HS_DET_STATUS2_SHORT_TRUE;
+	cs42l84->remote_held_count = 0;
 	queue_delayed_work(system_freezable_wq, &cs42l84->remote_poll_work,
 			   msecs_to_jiffies(CS42L84_REMOTE_POLL_MS));
 }
@@ -921,6 +1026,8 @@ static void cs42l84_remote_start(struct cs42l84_private *cs42l84)
 static void cs42l84_remote_stop(struct cs42l84_private *cs42l84)
 {
 	cs42l84->remote_active = false;
+	/* Edges still held back belong to the plug that is going away. */
+	cs42l84->remote_held_count = 0;
 }
 
 static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
@@ -1188,13 +1295,13 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 			CS42L84_RING_SENSE_CTL_RISETIME | CS42L84_RING_SENSE_CTL_FALLTIME,
 			CS42L84_RING_SENSE_CTL_INV | CS42L84_RING_SENSE_CTL_UNK1 |
 			FIELD_PREP(CS42L84_RING_SENSE_CTL_RISETIME, CS42L84_DEBOUNCE_TIME_125MS) |
-			FIELD_PREP(CS42L84_RING_SENSE_CTL_FALLTIME, CS42L84_DEBOUNCE_TIME_125MS));
+			FIELD_PREP(CS42L84_RING_SENSE_CTL_FALLTIME, CS42L84_SENSE_FALL_DEBOUNCE));
 	regmap_update_bits(cs42l84->regmap, CS42L84_TIP_SENSE_CTL,
 			CS42L84_TIP_SENSE_CTL_INV |
 			CS42L84_TIP_SENSE_CTL_RISETIME | CS42L84_TIP_SENSE_CTL_FALLTIME,
 			CS42L84_TIP_SENSE_CTL_INV |
 			FIELD_PREP(CS42L84_TIP_SENSE_CTL_RISETIME, CS42L84_DEBOUNCE_TIME_500MS) |
-			FIELD_PREP(CS42L84_TIP_SENSE_CTL_FALLTIME, CS42L84_DEBOUNCE_TIME_125MS));
+			FIELD_PREP(CS42L84_TIP_SENSE_CTL_FALLTIME, CS42L84_SENSE_FALL_DEBOUNCE));
 	regmap_update_bits(cs42l84->regmap, CS42L84_MSM_BLOCK_EN3,
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE,
 			CS42L84_MSM_BLOCK_EN3_TR_SENSE);
@@ -1608,18 +1715,19 @@ static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device
 }
 
 /*
- * A firmware-driven system sleep holds the codec in reset, so it comes back
- * with none of its registers and answers nothing until the reset is released.
- * Take it into reset ourselves once nothing uses it, and after the wake
- * release it as the probe does and write everything back from the cache.
- * Other sleep states leave the codec alone, as before.
+ * A firmware-driven system sleep or suspend-to-idle holds the codec in reset,
+ * so it comes back with none of its registers and answers nothing until the
+ * reset is released. Take it into reset ourselves once nothing uses it, and
+ * after the wake release it as the probe does and write everything back from
+ * the cache. Other sleep states leave the codec alone.
  */
 static int cs42l84_suspend(struct device *dev)
 {
 	struct i2c_client *i2c_client = to_i2c_client(dev);
 	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
 
-	if (!pm_suspend_via_firmware())
+	if (!pm_suspend_via_firmware() &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return 0;
 
 	/* Still down from a resume that failed. */

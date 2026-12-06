@@ -66,6 +66,7 @@ struct delayed_work { unsigned int scheduled; };
 
 struct apple_isp {
 	int ipc_error, wait, fw_state, irq, vbq, buf_lock, video_lock;
+	int *active_vbq;
 	unsigned long state;
 	bool ipc_quiescing;
 	bool fw_idle;

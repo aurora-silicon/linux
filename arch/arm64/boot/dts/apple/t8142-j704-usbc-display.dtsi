@@ -225,6 +225,9 @@
 };
 
 &dcpext0_dart {
+	reg = <5 0x06340000 0 0x20000>, <3 0x80717fe8 0 4>;
+	reg-names = "dart", "ps-wr-dis";
+	apple,ps-wr-dis-bit = <15>;
 	apple,dma-range = <0x100 0x0 0x10 0x0>;
 	power-domains = <&ps_dispext0_cpu>;
 };

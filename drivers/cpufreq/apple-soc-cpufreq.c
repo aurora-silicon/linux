@@ -233,6 +233,12 @@ struct apple_soc_cpufreq_info {
 	bool needs_thermal_policy;
 	bool needs_thermal_owner;
 	bool needs_firmware_thermal_control;
+	/*
+	 * Map the fast die-temperature limit on the frequency axis even when
+	 * the OPPs carry power, so an energy model added for the scheduler
+	 * does not move the limits that were qualified on frequency.
+	 */
+	bool fast_die_freq_axis;
 	u32 transition_timeout_us;
 	/* Highest P-state allowed without a thermal policy; 0 if not capped. */
 	u32 max_unmanaged_pstate;
@@ -423,10 +429,27 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
 };
 
+/*
+ * T6041 uses 5-bit PS1 state IDs starting at 1 with command-state readback,
+ * lazy fast-switch verification (enabling cluster idle parking), and
+ * T8112-layout status readback when unparked.
+ */
+static const struct apple_soc_cpufreq_info soc_t6041_info = {
+	.verify_transition = true,
+	.transition_timeout_us = 2000,
+	.min_pstate = 1,
+	.max_pstate = 31,
+	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
+	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8112,
+	.ps1_mask = APPLE_DVFS_CMD_PS1,
+	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
+};
+
 /* Command-state readback, not a measurement of the clock frequency. */
 static const struct apple_soc_cpufreq_info soc_t6050_info = {
 	.verify_transition = true,
 	.needs_firmware_thermal_control = true,
+	.fast_die_freq_axis = true,
 	.transition_timeout_us = 2000,
 	.max_pstate = 31,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
@@ -449,6 +472,10 @@ static const struct of_device_id apple_soc_cpufreq_of_match[] __maybe_unused = {
 	{
 		.compatible = "apple,t8103-cluster-cpufreq",
 		.data = &soc_t8103_info,
+	},
+	{
+		.compatible = "apple,t6041-cluster-cpufreq",
+		.data = &soc_t6041_info,
 	},
 	{
 		.compatible = "apple,t8112-cluster-cpufreq",
@@ -2128,7 +2155,7 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 			have_power = false;
 	}
 	/* Without an energy model, frequency stands in for power. */
-	if (!have_power)
+	if (!have_power || priv->info->fast_die_freq_axis)
 		for (i = 0; i < n; i++)
 			fd->power[i] = policy->freq_table[i].frequency;
 

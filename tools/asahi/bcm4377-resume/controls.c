@@ -240,10 +240,105 @@ int main(int argc,char **argv) {
 		assert(!bcm4377_suspend(&dev));
 		assert(reset_count == 1 && hci_resumes == 1 && !warnings && quiesces == 2);
 		break;
+	case 55:
+		/* Absent PCIe endpoint on s2idle/normal resume: skip BAR0 UNQUIESCE. */
+		assert(!bcm4377_suspend(&dev));
+		assert(b.quiesced && quiesces == 1);
+		pci_present = false;
+		assert(bcm4377_resume(&dev) == -ENODEV);
+		assert(!b.quiesced && !b.resume_powered && !unquiesces && !hci_resumes);
+		break;
+	case 56:
+		/* Memory decoding off on s2idle/normal resume: skip BAR0 UNQUIESCE. */
+		assert(!bcm4377_suspend(&dev));
+		assert(b.quiesced && quiesces == 1);
+		pci_command = 0;
+		assert(bcm4377_resume(&dev) == -ENODEV);
+		assert(!b.quiesced && !b.resume_powered && !unquiesces && !hci_resumes);
+		break;
+	case 57:
+		/* Absent PCIe endpoint on firmware resume: ROM registers are never read. */
+		firmware_resume = true;
+		pci_present = false;
+		assert(!bcm4377_suspend(&dev));
+		assert(bcm4377_resume(&dev) == -EIO);
+		assert(b.irq_blocked && !b.rom_ready && !b.power_lost_work.queued);
+		assert(!hci_resumes && !flr_count && !rom_cfg_calls && !rom_reads);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		break;
+	case 58:
+		/* s2idle with reset private windows on a low-window radio prepares ROM boot. */
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.windows_reset && b.needs_reset && b.rom_ready && !b.irq_blocked);
+		assert(b.power_lost_work.queued && !b.quiesced && !unquiesces && !hci_resumes);
+		assert(flr_count == 1 && rom_reads == 4 && rom_cfg_calls == 2);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		run_power_lost_work(&b);
+		assert(reset_count == 1 && hci_resumes == 1 && !b.needs_reset);
+		break;
+	case 59:
+		/* High-window radio in boot ROM after s2idle reset boots without FLR. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.windows_reset && b.needs_reset && b.rom_ready && !b.irq_blocked);
+		assert(b.power_lost_work.queued && !b.quiesced && !unquiesces && !hci_resumes);
+		assert(!flr_count && rom_reads == 2 && rom_cfg_calls == 1);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		run_power_lost_work(&b);
+		assert(reset_count == 1 && hci_resumes == 1 && !b.needs_reset);
+		break;
+	case 60:
+		/* High-window radio with reset windows but live firmware keeps retained path. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		rom_stage = 2;
+		rom_rti = 2;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.windows_reset && !b.needs_reset && !b.rom_ready && !b.irq_blocked);
+		assert(!b.power_lost_work.queued && !flr_count && rom_reads == 2);
+		assert(unquiesces == 1 && hci_resumes == 1 && !b.quiesced);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		break;
+	case 61:
+		/* High-window ROM check failure keeps irq_blocked and skips UNQUIESCE. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		pci_command = 0;
+		assert(bcm4377_resume(&dev) == -EIO);
+		assert(!b.windows_reset && b.irq_blocked && !b.rom_ready && !b.quiesced);
+		assert(!b.power_lost_work.queued && !flr_count && !unquiesces && !hci_resumes);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		break;
+	case 62:
+		/* High-window dark wake after s2idle power-loss resume finishes in suspend. */
+		b.dma_window_base = 1ULL << 40;
+		assert(!bcm4377_suspend(&dev));
+		b.windows_reset = true;
+		b.irq_blocked = true;
+		assert(!bcm4377_resume(&dev));
+		assert(b.power_lost_work.queued && !reset_count);
+		workqueues_frozen = true;
+		assert(!bcm4377_suspend(&dev));
+		assert(!b.power_lost_work.queued && reset_count == 1 && locked_resets == 1);
+		assert(hci_resumes == 1 && quiesces == 2 && b.quiesced && !warnings);
+		assert(!b.needs_reset && !b.reset_with_pci_lock && (h.flags & HCI_UP));
+		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
-	    (control >= 48 && control <= 50))
+	    (control >= 48 && control <= 50) || control == 57)
 		assert(rebind_count == 1);
 	else
 		assert(!rebind_count);

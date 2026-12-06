@@ -159,16 +159,15 @@ __setup("psi=", setup_psi);
 
 /* Running averages - we need to be higher-res than loadavg */
 #define PSI_FREQ	(2*HZ+1)	/* 2 sec intervals */
-#define EXP_10s		1677		/* 1/exp(2s/10s) as fixed-point */
-#define EXP_60s		1981		/* 1/exp(2s/60s) */
-#define EXP_300s	2034		/* 1/exp(2s/300s) */
+#define PSI_PERIOD_JIFFIES	ALIGN(PSI_FREQ, 64)
 
 /* PSI trigger definitions */
 #define WINDOW_MAX_US 10000000	/* Max window size is 10s */
 #define UPDATES_PER_WINDOW 10	/* 10 updates per window */
 
-/* Sampling frequency in nanoseconds */
+/* Sampling frequency in nanoseconds and 10s/60s/300s fixed-point decay factors */
 static u64 psi_period __read_mostly;
+static unsigned long psi_exp[3] __read_mostly;
 
 /* System-level pressure and stall tracking */
 static DEFINE_PER_CPU(struct psi_group_cpu, system_group_pcpu);
@@ -211,17 +210,54 @@ static inline struct workqueue_struct *psi_avgs_work_wq(void)
 	return wq ? wq : system_power_efficient_wq;
 }
 
-static unsigned long psi_avgs_align_delay(unsigned long delay)
+/*
+ * Align avgs_work expirations to a single timer-wheel bucket boundary across
+ * all active cgroups.  Choose the smallest multiple of LVL_GRAN(2) (64 jiffies)
+ * >= PSI_FREQ (256 jiffies = 2.56 s at HZ=100, 512 = 2.048 s at HZ=250,
+ * 640 = 2.133 s at HZ=300, 2048 = 2.048 s at HZ=1000), and always target the
+ * next (K * period - 1) at least 64 jiffies (LVL_SIZE) ahead of jiffies:
+ * calc_index() rounds ((expires >> LVL_SHIFT(lvl)) + 1) << LVL_SHIFT(lvl) for
+ * Levels 0..2, so every cgroup lands in the exact same K * period bucket
+ * without skipping a period when re-arming from psi_avgs_work().
+ *
+ * psi_period uses the same aligned period so update_averages() stays in
+ * lockstep with the timer cadence and never drifts into spurious
+ * missed_periods, while psi_exp[] recomputes the 10s/60s/300s fixed-point
+ * decay factors for psi_period so the time-based PSI decay is preserved across
+ * all HZ configurations.
+ */
+static unsigned long psi_avgs_align_delay(void)
 {
-	unsigned long period = 2 * HZ;
 	unsigned long j0 = jiffies;
-	unsigned long target = j0 + delay;
-	unsigned long rem = target % period;
-
-	if (rem)
-		target += period - rem;
+	unsigned long next = j0 + 64 + 1;
+	unsigned long rem = next % PSI_PERIOD_JIFFIES;
+	unsigned long target = next + (rem ? PSI_PERIOD_JIFFIES - rem : 0) - 1;
 
 	return target - j0;
+}
+
+/*
+ * Compute round(FIXED_1 * exp(-period_ns / (window_s * NSEC_PER_SEC))) using
+ * the alternating Taylor series scaled by NSEC_PER_SEC.  For all standard HZ
+ * values, period_ns < 3 s and window_s >= 10 s, so x < 0.3 and 12 terms
+ * converge well below 10^-9.
+ */
+static unsigned long __init psi_calc_exp(u64 period_ns, unsigned int window_s)
+{
+	u64 x = div_u64(period_ns, window_s);
+	u64 term = NSEC_PER_SEC;
+	s64 sum = NSEC_PER_SEC;
+	unsigned int i;
+
+	for (i = 1; i <= 12 && term; i++) {
+		term = div64_u64(term * x, (u64)i * NSEC_PER_SEC);
+		if (i & 1)
+			sum -= term;
+		else
+			sum += term;
+	}
+
+	return div_u64((u64)sum * FIXED_1 + NSEC_PER_SEC / 2, NSEC_PER_SEC);
 }
 
 static void group_init(struct psi_group *group)
@@ -231,7 +267,7 @@ static void group_init(struct psi_group *group)
 	group->enabled = true;
 	group->avg_last_update = now;
 	group->avg_next_update = psi_period ?
-		(div64_u64(now, psi_period) + 1) * psi_period :
+		now + jiffies_to_nsecs(psi_avgs_align_delay()) :
 		now + psi_period;
 	mutex_init(&group->avgs_lock);
 
@@ -262,7 +298,10 @@ void __init psi_init(void)
 	if (!cgroup_psi_enabled())
 		static_branch_disable(&psi_cgroups_enabled);
 
-	psi_period = jiffies_to_nsecs(PSI_FREQ);
+	psi_period = jiffies_to_nsecs(PSI_PERIOD_JIFFIES);
+	psi_exp[0] = psi_calc_exp(psi_period, 10);
+	psi_exp[1] = psi_calc_exp(psi_period, 60);
+	psi_exp[2] = psi_calc_exp(psi_period, 300);
 	group_init(&psi_system);
 }
 
@@ -388,17 +427,17 @@ static void calc_avgs(unsigned long avg[3], int missed_periods,
 
 	/* Fill in zeroes for periods of no activity */
 	if (missed_periods) {
-		avg[0] = calc_load_n(avg[0], EXP_10s, 0, missed_periods);
-		avg[1] = calc_load_n(avg[1], EXP_60s, 0, missed_periods);
-		avg[2] = calc_load_n(avg[2], EXP_300s, 0, missed_periods);
+		avg[0] = calc_load_n(avg[0], psi_exp[0], 0, missed_periods);
+		avg[1] = calc_load_n(avg[1], psi_exp[1], 0, missed_periods);
+		avg[2] = calc_load_n(avg[2], psi_exp[2], 0, missed_periods);
 	}
 
 	/* Sample the most recent active period */
 	pct = div_u64(time * 100, period);
 	pct *= FIXED_1;
-	avg[0] = calc_load(avg[0], EXP_10s, pct);
-	avg[1] = calc_load(avg[1], EXP_60s, pct);
-	avg[2] = calc_load(avg[2], EXP_300s, pct);
+	avg[0] = calc_load(avg[0], psi_exp[0], pct);
+	avg[1] = calc_load(avg[1], psi_exp[1], pct);
+	avg[2] = calc_load(avg[2], psi_exp[2], pct);
 }
 
 static void collect_percpu_times(struct psi_group *group,
@@ -644,13 +683,9 @@ static void psi_avgs_work(struct work_struct *work)
 		group->avg_next_update = update_averages(group, now);
 	}
 
-	if (changed_states & PSI_STATE_RESCHEDULE) {
-		unsigned long delay;
-
-		delay = nsecs_to_jiffies(group->avg_next_update - now) + 1;
+	if (changed_states & PSI_STATE_RESCHEDULE)
 		queue_delayed_work(psi_avgs_work_wq(), dwork,
-				   psi_avgs_align_delay(delay));
-	}
+				   psi_avgs_align_delay());
 
 	mutex_unlock(&group->avgs_lock);
 }
@@ -925,7 +960,7 @@ static void psi_group_change(struct psi_group *group, int cpu,
 
 	if (wake_clock && !delayed_work_pending(&group->avgs_work))
 		queue_delayed_work(psi_avgs_work_wq(), &group->avgs_work,
-				   psi_avgs_align_delay(PSI_FREQ));
+				   psi_avgs_align_delay());
 }
 
 static inline struct psi_group *task_psi_group(struct task_struct *task)

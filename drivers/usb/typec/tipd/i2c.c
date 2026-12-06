@@ -18,7 +18,7 @@ static int tps6598x_probe_i2c(struct i2c_client *client)
 	struct tps6598x *tps;
 	int ret;
 
-	variant = (enum tipd_hw_variant)i2c_get_match_data(client);
+	variant = (enum tipd_hw_variant)(uintptr_t)i2c_get_match_data(client);
 	if (!variant || variant >= TIPD_VARIANT_MAX)
 		return -EINVAL;
 	data = tipd_hw_variants[variant];

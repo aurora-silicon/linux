@@ -16,3 +16,8 @@ __rust_helper bool rust_helper_pm_dark_wake(void)
 {
 	return pm_dark_wake();
 }
+
+__rust_helper bool rust_helper_pm_suspend_no_platform(void)
+{
+	return pm_suspend_no_platform();
+}

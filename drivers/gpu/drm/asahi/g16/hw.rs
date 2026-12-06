@@ -105,6 +105,9 @@ pub(crate) struct Config {
     /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
     /// when it reaches [`sizes::TILE_BUFFER_48K`].
     pub(crate) max_tile_buffer: u32,
+    /// Whether this chip/firmware combination accepts DRM_ASAHI_RENDER_FEW_PRIMITIVES
+    /// (`isp_control |= 1`) without hanging. Reported as DRM_ASAHI_FEATURE_FEW_PRIMITIVES.
+    pub(crate) supports_few_primitives: bool,
 }
 
 /// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
@@ -284,6 +287,7 @@ pub(crate) mod t8132 {
         cross_engine_hold: false,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
+        supports_few_primitives: true,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -462,9 +466,13 @@ pub(crate) mod t6030 {
             save: 0x20000,
             restore: 0x14000,
         }),
-        supports_render_scs: false,
+        // Measured on the J516s (18 cores, 27.2): vertex, geometry and fragment ray queries and
+        // 400 acceleration-structure cases with render scratch, no fault or recovery.
+        supports_render_scs: true,
         cross_engine_hold: true,
-        max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+        max_tile_buffer: super::sizes::TILE_BUFFER_48K,
+        // Verified on J516s (T6030 / G15S B1): DRM_ASAHI_RENDER_FEW_PRIMITIVES runs clean.
+        supports_few_primitives: true,
     };
 
     const LAYOUT: FwLayout = FwLayout {
@@ -601,6 +609,7 @@ pub(crate) mod t6031 {
         supports_render_scs: false,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+        supports_few_primitives: false,
     };
 
     /// Only what identifies the handoff and the image: the rest of a start is not known.
@@ -754,6 +763,7 @@ pub(crate) mod t8122 {
         supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+        supports_few_primitives: false,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
@@ -1315,17 +1325,23 @@ pub(crate) mod client {
     }
     /// Kernel-placed client objects (PB page lists, `Objects::alloc_dynamic_client`).
     pub(crate) const DYNAMIC: Range<u64> = 0x7040000000..0x7060000000;
-    /// SCS pool windows, after [`DYNAMIC`] and up to the CT window: each holds one
-    /// SCS-capable UMA pool and, right after it, its freelist (`rt::window_bytes`). Windows 0
-    /// and 1 are the SCS compute units', 2 and 3 the SCS render allocators'.
+    /// SCS pool windows: each holds one SCS-capable UMA pool and, right after it, its freelist
+    /// (`rt::window_bytes`). The SCS compute units' two windows follow [`DYNAMIC`] up to the CT
+    /// window, the SCS render allocators' two follow the PB heap window
+    /// ([`SCS_RENDER_POOLS`]).
     pub(crate) const SCS_POOLS: u64 = 0x7060000000;
-    pub(crate) const SCS_POOL_WINDOW: u64 = 0x8000000;
-    pub(crate) const SCS_POOL_WINDOWS: u64 = 4;
+    /// One window holds a render pool for both stages of Mesa's ray-query layout
+    /// (`0x0130000060010070`, 989 pages per core) on the most cores of a configuration that
+    /// takes render scratch: the T6030's 20 core slots need 95 rows (190 MiB) and the 4-MiB
+    /// freelist. Two windows fit before the CT window, and two between the PB heap window and
+    /// the context-0 work range of lower aliases (0x70f1000000, `Objects::alloc_private_in`).
+    pub(crate) const SCS_POOL_WINDOW: u64 = 0x10000000;
+    pub(crate) const SCS_RENDER_POOLS: u64 = PB_HEAP + PB_HEAP_SIZE;
     pub(crate) const fn scs_compute_pool(k: u64) -> u64 {
         SCS_POOLS + k * SCS_POOL_WINDOW
     }
     pub(crate) const fn scs_render_pool(k: u64) -> u64 {
-        SCS_POOLS + (2 + k) * SCS_POOL_WINDOW
+        SCS_RENDER_POOLS + k * SCS_POOL_WINDOW
     }
     /// Offsets of a render allocator's records from its state.
     pub(crate) const RENDER_LIST_OFF: u64 = render_list(0) - render_state(0);
@@ -1335,7 +1351,6 @@ pub(crate) mod client {
     pub(crate) const fn pb_heap(k: u64) -> u64 {
         PB_HEAP + k * PB_HEAP_SIZE
     }
-    pub(crate) const PB_BLOCK_LIST: u64 = 0x70e0000000;
     pub(crate) const PB_PAGE_LIST: u64 = 0x7012040000;
     pub(crate) const PB_PAGE_LIST_SIZE: u64 = 0x8000;
 
@@ -1591,16 +1606,15 @@ pub(crate) mod sizes {
                 + 0x4000
                 <= super::client::render_base(BASE_PB_SLOTS as u64)
     );
-    // One window per SCS compute unit and render allocator, between the dynamic range and the
-    // CT window.
+    // One window per SCS compute unit, between the dynamic range and the CT window, and one per
+    // SCS render allocator, after the PB heap window in the client aperture (the ray-tracing host
+    // test checks they end below the context-0 work range of lower aliases).
     const _: () = assert!(
         super::client::DYNAMIC.end <= super::client::scs_compute_pool(0)
-            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64)
-                == super::client::scs_render_pool(0)
+            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64) <= super::client::CT
+            && super::client::pb_heap(1) <= super::client::scs_render_pool(0)
             && super::client::scs_render_pool(BASE_PB_SLOTS as u64)
-                == super::client::SCS_POOLS
-                    + super::client::SCS_POOL_WINDOWS * super::client::SCS_POOL_WINDOW
-            && super::client::scs_render_pool(BASE_PB_SLOTS as u64) <= super::client::CT
+                <= super::client::CLIENT_APERTURE.end
             && super::client::pass_base(RENDER_SLOTS as u64) <= super::client::DYNAMIC.start
     );
     /// Maximum jobs folded into one barrier-free compute horizon prefix.
