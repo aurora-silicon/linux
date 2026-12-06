@@ -517,6 +517,31 @@ static void typec_altmode_remove_links(struct altmode *alt)
 	sysfs_remove_link(&alt->adev.dev.kobj, "port");
 }
 
+/*
+ * A partner alternate mode holds one reference on its driver's module while
+ * it is both bound to the driver and active. Call with alt->lock held after
+ * either of the two changed.
+ */
+void typec_altmode_update_mod_ref(struct altmode *alt)
+{
+	bool want = alt->bound && alt->adev.active;
+	struct module *owner;
+
+	lockdep_assert_held(&alt->lock);
+
+	if (want == alt->mod_ref)
+		return;
+
+	owner = alt->adev.dev.driver->owner;
+	if (want) {
+		alt->mod_ref = try_module_get(owner);
+		WARN_ON(!alt->mod_ref);
+	} else {
+		module_put(owner);
+		alt->mod_ref = false;
+	}
+}
+
 static int typec_probe(struct device *dev)
 {
 	struct typec_altmode_driver *drv = to_altmode_driver(dev->driver);
@@ -540,12 +565,11 @@ static int typec_probe(struct device *dev)
 		return ret;
 	}
 
-	/*
-	 * A mode entered before its driver bound took no reference on the
-	 * driver's module, but leaving it drops one. Take it now.
-	 */
-	if (adev->active && !is_typec_port(adev->dev.parent))
-		WARN_ON(!try_module_get(drv->driver.owner));
+	/* The mode may already be active: take the module reference for it */
+	spin_lock(&altmode->lock);
+	altmode->bound = true;
+	typec_altmode_update_mod_ref(altmode);
+	spin_unlock(&altmode->lock);
 
 	return 0;
 }
@@ -565,6 +589,11 @@ static void typec_remove(struct device *dev)
 		WARN_ON(typec_altmode_set_state(adev, TYPEC_STATE_SAFE, NULL));
 		typec_altmode_update_active(adev, false);
 	}
+
+	spin_lock(&altmode->lock);
+	altmode->bound = false;
+	typec_altmode_update_mod_ref(altmode);
+	spin_unlock(&altmode->lock);
 
 	adev->desc = NULL;
 	adev->ops = NULL;
