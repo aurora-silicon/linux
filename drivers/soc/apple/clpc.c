@@ -2947,6 +2947,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 3, 4 },
 		[APPLE_CLPC_SOC] = { 0, 0, 0, 0 },
 	},
+	.sustain = 3,
 	.gpu_demand = true,
 	.gpu = { [APPLE_CLPC_DCS] = 4, [APPLE_CLPC_SOC] = 3 },
 	.gpu_sustain_ms = 64,
