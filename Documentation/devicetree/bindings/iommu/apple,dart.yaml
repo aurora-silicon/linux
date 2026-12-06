@@ -183,6 +183,15 @@ properties:
       SoC's sleep engine runs its consumer, but whose address filter only
       takes effect once written again.
 
+  apple,keep-live-across-sleep:
+    type: boolean
+    description: >
+      The DART's consumer keeps running through system sleep, so the DART
+      must too: the driver leaves it alone in its system suspend and resume
+      instead of saving and restoring it. For a DART in front of a device
+      whose power or clock is retained across sleep, such as the T6050 USB
+      controllers.
+
   apple,sleep-prepare:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
     items:
