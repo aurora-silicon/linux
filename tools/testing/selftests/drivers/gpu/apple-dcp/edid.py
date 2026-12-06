@@ -654,8 +654,8 @@ def admission(root):
         return source[start:end]
 
     av = (base / 'epic/dpavservep.c').read_text()
-    af = (base / 'afk.c').read_text()
-    announce = af[af.index('static void afk_recv_handle_init('):af.index('static void afk_recv_handle_init(') + 7000]
+    # The whole function: a fixed-size window stops short whenever the function grows.
+    announce = function('afk.c', 'static void afk_recv_handle_init(')
     assert announce.index('ops->prepare(service,') < announce.index('EPIC_CAT_REPORT, AFKV2_OPEN')
     assert '.prepare = dcpavserv_prepare,' in av and '.prepare = dcpdpserv_prepare,' in av
     prefix = r'''
