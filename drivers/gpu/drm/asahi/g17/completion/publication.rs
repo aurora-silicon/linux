@@ -172,6 +172,8 @@ struct State {
     deferred_links: Links,
     /// This publication's own links, owned from activation on.
     block: Option<LinkBlock>,
+    /// The queue budget units of `block` ([`Prepared::with_charges`]), given back with it.
+    block_charge: Option<crate::g17::queue::budget::Charge>,
     remaining: usize,
     result: Option<Result<[u64; 4]>>,
     predecessor_error: Option<Error>,
@@ -289,6 +291,7 @@ impl Publication {
                 state <- new_mutex!(State {
                     deferred_links: None,
                     block: None,
+                    block_charge: None,
                     // Acceptance installs deferred links before releasing this sentinel.
                     remaining: 1,
                     result: None,
@@ -725,6 +728,7 @@ impl Publication {
 pub(crate) struct Prepared {
     target: Arc<Publication>,
     block: LinkBlock,
+    charge: Option<crate::g17::queue::budget::Charge>,
 }
 
 impl Prepared {
@@ -753,7 +757,15 @@ impl Prepared {
                 }))
                 .map_err(|_| ENOMEM)?;
         }
-        Ok(Self { target, block })
+        Ok(Self { target, block, charge: None })
+    }
+
+    /// Charges `budget` one unit per link, held with the links' block: until the publication
+    /// goes, or with the block if setup fails first.
+    pub(crate) fn with_charges(mut self, budget: &Arc<crate::g17::queue::budget::Budget>) -> Self {
+        let links = self.block.0.len();
+        self.charge = (links != 0).then(|| budget.charge(links));
+        self
     }
 
     /// Called after all fallible scheduler setup and before any GPU publication.
@@ -767,6 +779,7 @@ impl Prepared {
             state.remaining -= 1;
             // Moving the vector leaves its buffer, and so every link, in place.
             state.block = Some(block);
+            state.block_charge = self.charge;
             if state.result.is_some() {
                 if links.is_none() {
                     let ready = self.target.claim_locked(&mut state);
@@ -841,6 +854,36 @@ mod tests {
             destinations: Destinations::empty(),
         };
         (Publication::new(output, status.clone(), has_outputs).unwrap(), handle)
+    }
+
+    #[test]
+    fn link_units_come_back_with_the_links_block() {
+        let contexts = FenceContexts::new(1, c_str!("asahi_pub_charge"), KEY).unwrap();
+        let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let budget = crate::g17::queue::budget::Budget::with_limit(1).unwrap();
+        let (producer, _producer_fence) = make_pub(&contexts, &status, true);
+        let (consumer, _consumer_fence) = make_pub(&contexts, &status, false);
+        Prepared::new(producer.clone(), core::iter::empty()).unwrap().activate();
+        Prepared::new(consumer.clone(), core::iter::once(&producer))
+            .unwrap()
+            .with_charges(&budget)
+            .activate();
+        assert!(budget.full());
+        consumer.finish(Ok([1, 2, 3, 4]));
+        producer.finish(Ok([5, 6, 0, 0]));
+        // Consumed, but the block is the publication's until it goes (its queue's frontier keeps
+        // the newest one until the next submission), and so are its units.
+        assert!(budget.full());
+        drop(consumer);
+        assert_eq!(budget.used(), 0);
+        // Setup that fails before activation gives them back with its block.
+        let (other, _other_fence) = make_pub(&contexts, &status, false);
+        let prepared = Prepared::new(other.clone(), core::iter::once(&producer))
+            .unwrap()
+            .with_charges(&budget);
+        assert!(budget.full());
+        drop(prepared);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

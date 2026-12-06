@@ -740,6 +740,9 @@ struct drm_asahi_vm_status {
  * and execution context, returning an allocation error if resources run out.
  * @max_in_flight_per_queue: Hardware scheduler credits per queue. Software
  * may enqueue additional jobs, which wait behind preceding work/dependencies.
+ * SUBMIT sleeps, interruptibly, while the queue's pending jobs already hold
+ * the state the kernel allows one queue (about 2048 jobs), and takes the
+ * submission once earlier jobs have finished.
  * @flags: Reserved, zero.
  * @pad: Reserved, zero.
  *

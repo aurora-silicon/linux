@@ -547,6 +547,14 @@ fn admit_bind(
     ledger.admit(client, BOUND_OBJECT_BYTES)
 }
 
+/// Closing the handle can wake a submitter independently of the queue's ioctl mutex.
+#[pin_data]
+struct QueueHandle {
+    admission: Option<Arc<dyn queue::Room>>,
+    #[pin]
+    state: Mutex<TableQueue>,
+}
+
 /// A queue in a file's table. Its count in the creating process's share of the device's
 /// queues is given back once the queue itself is gone.
 pub(crate) struct TableQueue {
@@ -562,7 +570,7 @@ impl TableQueue {
     const REUSE_CMDBUF_CAP: usize = 4096;
 
     /// Takes the cached command-buffer staging allocation so userspace copies run outside the
-    /// queue mutex (preventing `queue.lock()` -> `mmap_lock` lock-order inversion).
+    /// queue mutex (preventing `queue.state.lock()` -> `mmap_lock` lock-order inversion).
     fn take_cmdbuf(&mut self) -> KVVec<u8> {
         core::mem::take(&mut self.cmdbuf)
     }
@@ -610,7 +618,7 @@ pub(crate) struct File {
     // Fields drop in order: the queues go first, so that a closing client's submitted work
     // can finish before its VMs unmap the user ranges.
     // #[pin]
-    queues: xarray::XArray<Arc<Mutex<TableQueue>>>,
+    queues: xarray::XArray<Arc<QueueHandle>>,
     // #[pin]
     vms: xarray::XArray<KBox<Vm>>,
     // #[pin]
@@ -724,7 +732,7 @@ impl File {
                 let raw_queues = addr_of_mut!((*slot).queues);
                 pin_init::raw_try_init(
                     raw_queues,
-                    xarray::XArray::<Arc<Mutex<TableQueue>>>::new(
+                    xarray::XArray::<Arc<QueueHandle>>::new(
                         xarray::AllocKind::Alloc1,
                     ),
                 )?;
@@ -755,7 +763,7 @@ impl File {
     }
 
     #[allow(clippy::type_complexity)]
-    fn queues(self: Pin<&Self>) -> Pin<&xarray::XArray<Arc<Mutex<TableQueue>>>> {
+    fn queues(self: Pin<&Self>) -> Pin<&xarray::XArray<Arc<QueueHandle>>> {
         // SAFETY: Structural pinned projection for queues.
         // We never move out of this field.
         unsafe { self.map_unchecked(|s| &s.queues) }
@@ -1725,13 +1733,13 @@ impl File {
                     .queues()
                     .find(index, usize::MAX)
                     .map(|(idx, guard)| {
-                        let queue: Arc<Mutex<TableQueue>> = guard.borrow().into();
+                        let queue: Arc<QueueHandle> = guard.borrow().into();
                         (idx, queue)
                     })
             else {
                 break;
             };
-            queue.lock().drain();
+            queue.state.lock().drain();
             if idx == usize::MAX {
                 break;
             }
@@ -1745,10 +1753,10 @@ impl File {
         let mut index = 0;
         while let Some((idx, entry)) = this.vms().find(index, usize::MAX) {
             let vm: &Vm = entry.borrow();
-            if which(vm) {
-                if let Some(status) = vm.vm.status() {
-                    status.mark_client_closed();
-                }
+            let status = if which(vm) { vm.vm.status().cloned() } else { None };
+            drop(entry);
+            if let Some(status) = status {
+                status.mark_client_closed();
             }
             if idx == usize::MAX {
                 break;
@@ -2035,10 +2043,13 @@ impl File {
 
         data.queue_id = resv.index().try_into()?;
         resv.fill(Arc::pin_init(
-            new_mutex!(TableQueue {
-                queue,
-                cmdbuf: KVVec::new(),
-                _share: share,
+            pin_init!(QueueHandle {
+                admission: queue.admission(),
+                state <- new_mutex!(TableQueue {
+                    queue,
+                    cmdbuf: KVVec::new(),
+                    _share: share,
+                }),
             }),
             GFP_KERNEL,
         )?)?;
@@ -2055,11 +2066,9 @@ impl File {
     ) -> Result<u32> {
         // grab the queue so the xarray spinlock is dropped first
         let queue = file.inner().queues().remove(data.queue_id as usize);
-        if queue.is_none() {
-            Err(ENOENT)
-        } else {
-            Ok(0)
-        }
+        let queue = queue.ok_or(ENOENT)?;
+        if let Some(room) = &queue.admission { room.close(); }
+        Ok(0)
     }
 
     /// IOCTL: submit: Submit GPU work to a command submission queue.
@@ -2091,7 +2100,7 @@ impl File {
         }
 
         // Upgrade to Arc<T> to drop the XArray lock early
-        let queue: Arc<Mutex<TableQueue>> = file
+        let queue: Arc<QueueHandle> = file
             .inner()
             .queues()
             .lock()
@@ -2121,11 +2130,11 @@ impl File {
         // on every failure but a refusal (ENOMEM, ENOSPC), which leaves them
         // untouched (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED). Take the fallible userspace snapshot before that point,
         // staging into a buffer taken from the queue's reusable cache so user
-        // copies never execute under `queue.lock()`.
+        // copies never execute under `queue.state.lock()`.
         let mut cmdbuf = if guarded {
-            let mut buf = queue.lock().take_cmdbuf();
+            let mut buf = queue.state.lock().take_cmdbuf();
             if let Err(e) = copy_cmdbuf_from_user(&mut buf, data.cmdbuf, cmdbuf_size) {
-                queue.lock().return_cmdbuf(buf);
+                queue.state.lock().return_cmdbuf(buf);
                 return Err(e);
             }
             Some(buf)
@@ -2152,7 +2161,7 @@ impl File {
             Ok(syncs) => syncs,
             Err(e) => {
                 if let Some(buf) = cmdbuf {
-                    queue.lock().return_cmdbuf(buf);
+                    queue.state.lock().return_cmdbuf(buf);
                 }
                 return Err(e);
             }
@@ -2166,15 +2175,15 @@ impl File {
             id
         );
 
-        // Copy the command buffer into the kernel outside `queue.lock()`. Because we
+        // Copy the command buffer into the kernel outside `queue.state.lock()`. Because we
         // need to iterate the command buffer twice, we do this in one big copy_from_user
         // to avoid TOCTOU issues.
         let cmdbuf = match cmdbuf.take() {
             Some(buf) => buf,
             None => {
-                let mut buf = queue.lock().take_cmdbuf();
+                let mut buf = queue.state.lock().take_cmdbuf();
                 if let Err(e) = copy_cmdbuf_from_user(&mut buf, data.cmdbuf, cmdbuf_size) {
-                    queue.lock().return_cmdbuf(buf);
+                    queue.state.lock().return_cmdbuf(buf);
                     return Err(e);
                 }
                 buf
@@ -2182,7 +2191,24 @@ impl File {
         };
 
         let objects = file.inner().objects();
-        let mut guard = queue.lock();
+        // A full queue takes the submission once it has room. Sleep without its lock, which
+        // nothing that frees the room takes, and check again under it. Nothing is published yet,
+        // so a signal restarts the ioctl with the outputs untouched. The outputs are resolved,
+        // though: a wait that fails otherwise (EIO for a failed VM, ENOENT for a destroyed queue
+        // or a closed client) puts its error in them, as any later failure does.
+        let mut guard = loop {
+            let guard = queue.state.lock();
+            let Some(room) = queue.admission.as_ref().filter(|room| room.must_wait()) else {
+                break guard;
+            };
+            drop(guard);
+            if let Err(error) = room.wait() {
+                let mut guard = queue.state.lock();
+                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);
+                guard.return_cmdbuf(cmdbuf);
+                return Err(error);
+            }
+        };
         let ret = guard.queue.submit(
             reg_data,
             id,

@@ -66,13 +66,19 @@ struct Fence {{
     status: i32,
 }}
 
+/// The queue budget the lists are charged to; not modelled.
+struct Budget;
+
 /// A submission's input fences not yet signalled without error.
 struct Inputs {{
     fences: Vec<Fence>,
 }}
 
 impl Inputs {{
-    fn new<'a>(inputs: impl IntoIterator<Item = &'a Fence>) -> Result<Option<kernel::sync::Arc<Self>>> {{
+    fn new<'a>(
+        inputs: impl IntoIterator<Item = &'a Fence>,
+        _budget: Option<&kernel::sync::Arc<Budget>>,
+    ) -> Result<Option<kernel::sync::Arc<Self>>> {{
         let fences: Vec<Fence> = inputs.into_iter().filter(|fence| fence.status <= 0).copied().collect();
         Ok((!fences.is_empty()).then(|| kernel::sync::Arc::new(Self {{ fences }})))
     }}
@@ -94,25 +100,25 @@ fn main() {{
     let b = Fence {{ id: 2, status: 0 }};
     let done = Fence {{ id: 3, status: 1 }};
     let all = [a, b, done];
-    let shared = Inputs::new(all.iter()).unwrap();
+    let shared = Inputs::new(all.iter(), None).unwrap();
 
     // 1. No source covers an input: the command shares the submission's list.
-    let none = command_inputs(shared.as_ref(), all.iter(), |_| false).unwrap();
+    let none = command_inputs(shared.as_ref(), all.iter(), |_| false, None).unwrap();
     assert!(std::sync::Arc::ptr_eq(&none.as_ref().unwrap().0, shared.as_ref().unwrap()),
             "an uncovered command must share the submission's list");
     assert_eq!(ids(&none), vec![1, 2]);
 
     // 2. Sources cover a: the command waits on b only, in a list of its own.
-    let part = command_inputs(shared.as_ref(), all.iter(), |fence| fence.id == 1).unwrap();
+    let part = command_inputs(shared.as_ref(), all.iter(), |fence| fence.id == 1, None).unwrap();
     assert_eq!(ids(&part), vec![2], "a partly covered command must wait on its uncovered inputs only");
     assert!(!std::sync::Arc::ptr_eq(&part.as_ref().unwrap().0, shared.as_ref().unwrap()));
 
     // 3. Sources cover a and b; done has signalled: nothing to wait for.
-    let covered = command_inputs(shared.as_ref(), all.iter(), |fence| fence.id != 3).unwrap();
+    let covered = command_inputs(shared.as_ref(), all.iter(), |fence| fence.id != 3, None).unwrap();
     assert!(covered.is_none(), "a command its sources cover must wait on no input");
 
     // 4. Nothing unsignalled in the submission: nothing to wait for.
-    assert!(command_inputs(None, [done].iter(), |_| false).unwrap().is_none());
+    assert!(command_inputs(None, [done].iter(), |_| false, None).unwrap().is_none());
 
     println!("PASS g17 command inputs");
 }}

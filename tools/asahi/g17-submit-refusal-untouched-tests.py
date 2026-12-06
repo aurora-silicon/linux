@@ -13,6 +13,9 @@ reach without DRM sync objects:
   result through submit_result, so a late ENOMEM/ENOSPC is EIO;
 - drm_asahi_submit::flags stays MBZ;
 - only G17 reports DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
+- a queue-budget wait that fails after the outputs were resolved (EIO, ENOENT)
+  hands them to the queue, which fails them through fail_unsubmitted
+  (KUnit asahi_g17_aggregate_promise checks what that installs);
 - the submission's fence reaches the outputs only after the enqueue loop
   (Outputs::install), and is left out only while no command was queued;
 - creating the submission stores nothing in an output: the cumulative signal
@@ -20,8 +23,8 @@ reach without DRM sync objects:
 - a failure after a command was queued is never ENOMEM.
 
 --mutation new-installs / drop-installs / no-errno-map / flags-accepted /
-not-reported / install-early / ignore-queued / queued-enomem inject each fault
-and must be caught.
+not-reported / admission-untouched / install-early / ignore-queued /
+queued-enomem inject each fault and must be caught.
 """
 import argparse
 import re
@@ -54,6 +57,9 @@ def sources(mutation):
             'let result = super::fence::submit_result(outputs.published(), result);', '', 1)
     elif mutation == 'flags-accepted':
         files['file.rs'] = files['file.rs'].replace('if data.flags != 0 || data.pad != 0 {', 'if data.pad != 0 {', 1)
+    elif mutation == 'admission-untouched':
+        files['file.rs'] = files['file.rs'].replace(
+            '                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);\n', '', 1)
     elif mutation == 'install-early':
         files['g17/fence.rs'] = files['g17/fence.rs'].replace(
             'bundle.prepare(&submission.fence(), compute_only)?;\n        }\n        Ok(submission)',
@@ -109,6 +115,12 @@ def check(files):
         failures.append('FAIL line 5: drm_asahi_submit::flags is not MBZ')
     if 'DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED' not in item(files['g17/mod.rs'], 'fn get_params('):
         failures.append('FAIL line 6: G17 does not report the feature')
+    wait = item(ioctl, 'if let Err(error) = room.wait() {')
+    if 'guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);' not in wait:
+        failures.append('FAIL line 10: a failed queue-budget wait leaves the resolved outputs untouched')
+    g17 = item(item(queue, 'impl<B: Backend> crate::queue::Queue for Queue<B>'), 'fn fail_admission(')
+    if 'super::fence::fail_unsubmitted(' not in g17:
+        failures.append('FAIL line 11: G17 does not fail the outputs of a failed queue-budget wait')
     publish = '\n'.join(l.split('//')[0] for l in item(fence, 'fn publish_source(').split('\n'))
     if 'install(' in publish or 'commit(' in publish:
         failures.append('FAIL line 7: creating the submission stores it in the outputs')
@@ -131,8 +143,8 @@ def check(files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['new-installs', 'drop-installs', 'no-errno-map',
-                                               'flags-accepted', 'not-reported', 'install-early',
-                                               'ignore-queued', 'queued-enomem'])
+                                               'flags-accepted', 'not-reported', 'admission-untouched',
+                                               'install-early', 'ignore-queued', 'queued-enomem'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:
