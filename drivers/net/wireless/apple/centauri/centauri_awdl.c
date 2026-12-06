@@ -70,8 +70,10 @@ struct cen_awdl_tx_ring {
 	bool tx_busy[CEN_AWDL_TX_SLOTS];
 	u32 submitted;
 	u32 completed;
+	u32 inflight;
 	u32 failed;
 	u32 bad;
+	unsigned long completed_at;
 	unsigned long last_used;
 };
 
@@ -1444,6 +1446,7 @@ static void cen_awdl_close_ring_locked(struct centauri_awdl *awdl,
 			ring->tr_id, ret);
 	ring->opened = false;
 	ring->in_use = false;
+	ring->inflight = 0;
 	memset(ring->tx_busy, 0, sizeof(ring->tx_busy));
 	eth_zero_addr(ring->peer_mac);
 }
@@ -1474,6 +1477,8 @@ static int cen_awdl_open_ring_locked(struct centauri_awdl *awdl,
 		return ret;
 	ring->opened = true;
 	ring->in_use = true;
+	ring->inflight = 0;
+	ring->completed_at = jiffies;
 	memset(ring->tx_busy, 0, sizeof(ring->tx_busy));
 	if (mcbc)
 		eth_broadcast_addr(ring->peer_mac);
@@ -1753,6 +1758,13 @@ static int cen_awdl_add_peer_locked(struct centauri_awdl *awdl, const u8 *mac,
 	if (!is_valid_ether_addr(mac))
 		return -EINVAL;
 
+	/* Never re-add a peer whose TX ring is already active in firmware. */
+	ring = cen_awdl_find_peer_ring(awdl, mac);
+	if (ring) {
+		ring->last_used = jiffies;
+		return 0;
+	}
+
 	if (!known) {
 		struct cen_awdl_chanseq seq;
 
@@ -1774,11 +1786,6 @@ static int cen_awdl_add_peer_locked(struct centauri_awdl *awdl, const u8 *mac,
 	if (!want_ring)
 		return 0;
 
-	ring = cen_awdl_find_peer_ring(awdl, mac);
-	if (ring) {
-		ring->last_used = jiffies;
-		return 0;
-	}
 	ring = cen_awdl_pick_peer_ring_locked(awdl, &reused);
 	if (!ring)
 		return 0;
@@ -1809,14 +1816,14 @@ static int cen_awdl_del_peer_locked(struct centauri_awdl *awdl, const u8 *mac)
 	if (!is_valid_ether_addr(mac))
 		return -EINVAL;
 
-	ret = cen_awdl_cmd(awdl,
-			   CEN_AWDL_CMD_PEER_DEL,
-			   mac, ETH_ALEN, NULL, NULL);
 	ring = cen_awdl_find_peer_ring(awdl, mac);
 	if (ring) {
 		cen_awdl_close_ring_locked(awdl, ring);
 		cen_awdl_sync_active_rings(awdl);
 	}
+	ret = cen_awdl_cmd(awdl,
+			   CEN_AWDL_CMD_PEER_DEL,
+			   mac, ETH_ALEN, NULL, NULL);
 	return ret;
 }
 
@@ -1941,7 +1948,12 @@ static void cen_awdl_data_seen(struct centauri_awdl *awdl, const u8 *mac)
 static void cen_awdl_reset_peer_locked(struct centauri_awdl *awdl,
 				       const u8 *mac)
 {
+	struct cen_awdl_tx_ring *ring;
+
 	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
+	ring = cen_awdl_find_peer_ring(awdl, mac);
+	if (ring && !cen_awdl_ring_idle(ring))
+		return;
 	awdl->idle_del_rc = cen_awdl_del_peer_locked(awdl, mac);
 	/* also when the firmware had dropped the peer by itself */
 	awdl->idle_add_rc = cen_awdl_add_peer_locked(awdl, mac, false, false);
@@ -2141,6 +2153,32 @@ bool centauri_awdl_is_active(const struct centauri_awdl *awdl)
 	return awdl && READ_ONCE(awdl->active);
 }
 
+bool centauri_awdl_data_busy(struct centauri_awdl *awdl)
+{
+	unsigned long flags, now;
+	unsigned int i;
+	bool busy = false;
+
+	if (!awdl || !READ_ONCE(awdl->active))
+		return false;
+	for (i = 0; i < CEN_AWDL_TOTAL_TX_RINGS; i++) {
+		if (READ_ONCE(awdl->rings[i].inflight))
+			return true;
+	}
+	now = jiffies;
+	spin_lock_irqsave(&awdl->peer_lock, flags);
+	for (i = 0; i < CEN_AWDL_DATA_PEERS; i++) {
+		const struct cen_awdl_data_peer *p = &awdl->data_peers[i];
+
+		if (p->active && time_before(now, p->last + CEN_AWDL_PEER_IDLE)) {
+			busy = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&awdl->peer_lock, flags);
+	return busy;
+}
+
 void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			    unsigned int length)
 {
@@ -2296,6 +2334,9 @@ bool centauri_awdl_tx_complete(struct centauri_awdl *awdl, u16 ring_id,
 		if (!ring->tx_busy[slot])
 			continue;
 		ring->tx_busy[slot] = false;
+		if (ring->inflight)
+			ring->inflight--;
+		ring->completed_at = jiffies;
 		ring->completed++;
 		if (status == 0 || status == 0x83) {
 			awdl->netdev->stats.tx_packets++;
@@ -2361,6 +2402,11 @@ void centauri_awdl_drain_tx(struct centauri_awdl *awdl)
 			if (full_mask & BIT(ridx))
 				continue;
 			if (!r->opened) {
+				full_mask |= BIT(ridx);
+				continue;
+			}
+			if (r->inflight >= CEN_AWDL_TX_INFLIGHT_MAX &&
+			    time_before(jiffies, r->completed_at + HZ / 2)) {
 				full_mask |= BIT(ridx);
 				continue;
 			}
@@ -2434,8 +2480,11 @@ void centauri_awdl_drain_tx(struct centauri_awdl *awdl)
 		put_unaligned_le64(metadata, descriptor + 16);
 		put_unaligned_le64(2000000, descriptor + 24);
 
+		if (!ring->inflight)
+			ring->completed_at = jiffies;
 		ring->tx_length[post] = wire_len;
 		ring->tx_busy[post] = true;
+		ring->inflight++;
 		ring->submitted++;
 		ring->last_used = jiffies;
 		if (ring == &awdl->rings[0])
@@ -2629,8 +2678,14 @@ static ssize_t cen_awdl_peers_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
-	ret = add ? cen_awdl_add_peer_locked(awdl, mac, false, true) :
-		    cen_awdl_del_peer_locked(awdl, mac);
+	if (add) {
+		bool known = cen_awdl_peer_added_lately(awdl->recent_peers,
+							mac, jiffies);
+
+		ret = cen_awdl_add_peer_locked(awdl, mac, known, true);
+	} else {
+		ret = cen_awdl_del_peer_locked(awdl, mac);
+	}
 	mutex_unlock(centauri_wifi_lock_ptr(awdl->wifi));
 	return ret ?: count;
 }

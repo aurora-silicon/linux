@@ -131,6 +131,7 @@ struct centauri_awdl;
 #define CEN_AWDL_MAX_PEER_RINGS		4U
 #define CEN_AWDL_TOTAL_TX_RINGS		(1U + CEN_AWDL_MAX_PEER_RINGS)
 #define CEN_AWDL_TX_SLOTS		64U
+#define CEN_AWDL_TX_INFLIGHT_MAX	32U
 #define CEN_AWDL_TX_QUEUE_LIMIT		256U
 
 /* Non-overlapping DMA offsets inside the 16 MiB Alpha window. */
@@ -322,6 +323,7 @@ void centauri_awdl_suspend(struct centauri_awdl *awdl);
 void centauri_awdl_resume(struct centauri_awdl *awdl);
 void centauri_awdl_station_joined(struct centauri_awdl *awdl);
 bool centauri_awdl_is_active(const struct centauri_awdl *awdl);
+bool centauri_awdl_data_busy(struct centauri_awdl *awdl);
 void centauri_awdl_rx_frame(struct centauri_awdl *awdl, const u8 *frame,
 			    unsigned int length);
 void centauri_awdl_rx_mgmt(struct centauri_awdl *awdl, const u8 *payload,

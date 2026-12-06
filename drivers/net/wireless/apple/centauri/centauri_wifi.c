@@ -1671,8 +1671,8 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 		writel(1, wifi->a.bar + 0x1004);
 	if (!READ_ONCE(wifi->transport_paused)) {
 		drain_data_rx(wifi);
-		drain_data_tx(wifi);
 		drain_awdl_crs(wifi);
+		drain_data_tx(wifi);
 	}
 }
 
@@ -2461,7 +2461,8 @@ static int wifi_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 		ret = -ENODEV;
 	} else if (!wifi->configured) {
 		ret = -ENETDOWN;
-	} else if (wifi->scan_request || wifi->connecting || wifi->disconnect_pending) {
+	} else if (wifi->scan_request || wifi->connecting || wifi->disconnect_pending ||
+		   (wifi->connected && centauri_awdl_data_busy(wifi->awdl))) {
 		ret = -EBUSY;
 	} else {
 		WRITE_ONCE(wifi->scan_abort, false);
