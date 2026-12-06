@@ -1683,6 +1683,47 @@ static void apple_rtkit_sync_ack_work(struct work_struct *work)
 	apple_rtkit_saved_job_done(rtk);
 }
 
+static bool apple_rtkit_rx_fast(struct apple_mbox *mbox,
+				struct apple_mbox_msg msg, void *cookie)
+{
+	struct apple_rtkit *rtk = cookie;
+	u8 ep = msg.msg1;
+
+	if (READ_ONCE(rtk->shutting_down))
+		return true;
+	if (smp_load_acquire(&rtk->m5_saved.ap_pending))
+		return false;
+	dma_rmb();
+	if (ep >= APPLE_RTKIT_APP_ENDPOINT_START &&
+	    test_bit(ep, rtk->endpoints) &&
+	    rtk->ops->recv_message_early)
+		return rtk->ops->recv_message_early(rtk->cookie, ep, msg.msg0);
+	return false;
+}
+
+static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
+			   void *cookie);
+
+static void apple_rtkit_set_rx_locked(struct apple_rtkit *rtk,
+				      void (*rx)(struct apple_mbox *,
+						 struct apple_mbox_msg, void *))
+{
+	struct apple_mbox *mbox = rtk->mbox;
+	bool allow_fast = rx == apple_rtkit_rx &&
+			  (rtk->ops->flags & APPLE_RTKIT_RECV_EARLY_RAW) &&
+			  rtk->ops->recv_message_early;
+	unsigned long hw_flags;
+
+	raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+	mbox->rx = rx;
+	mbox->rx_fast = allow_fast ? apple_rtkit_rx_fast : NULL;
+	if (!rx) {
+		mbox->rx_deferred_valid = false;
+		mbox->rx_flooded = false;
+	}
+	raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
+}
+
 static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 			   void *cookie)
 {
@@ -2362,7 +2403,7 @@ static int apple_rtkit_claim_rx(struct apple_rtkit *rtk)
 		return -EBUSY;
 	}
 	mbox->cookie = rtk;
-	mbox->rx = apple_rtkit_rx;
+	apple_rtkit_set_rx_locked(rtk, apple_rtkit_rx);
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 
 	return 0;
@@ -2384,7 +2425,7 @@ static void apple_rtkit_detach_rx(struct apple_rtkit *rtk)
 	 */
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
 	if (rtk->mbox->cookie == rtk)
-		rtk->mbox->rx = NULL;
+		apple_rtkit_set_rx_locked(rtk, NULL);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 	/* A receive that raced with the first cancel may have queued it again. */
 	if (cancel_work_sync(&rtk->sync_ack_work))
@@ -2803,7 +2844,7 @@ int apple_rtkit_warm_restart(struct apple_rtkit *rtk)
 
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
 	WRITE_ONCE(rtk->shutting_down, false);
-	rtk->mbox->rx = apple_rtkit_rx;
+	apple_rtkit_set_rx_locked(rtk, apple_rtkit_rx);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 
 	ret = apple_mbox_start(rtk->mbox);
@@ -2901,7 +2942,7 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
 	WRITE_ONCE(rtk->shutting_down, false);
-	rtk->mbox->rx = apple_rtkit_rx;
+	apple_rtkit_set_rx_locked(rtk, apple_rtkit_rx);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 }
 
@@ -3551,7 +3592,7 @@ void apple_rtkit_polled_begin(struct apple_rtkit *rtk)
 	u64 owed;
 
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
-	rtk->mbox->rx = apple_rtkit_polled_rx;
+	apple_rtkit_set_rx_locked(rtk, apple_rtkit_polled_rx);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 
 	apple_mbox_poll(rtk->mbox);
@@ -3572,7 +3613,7 @@ void apple_rtkit_polled_end(struct apple_rtkit *rtk)
 
 	rtk->polled_mask = 0;
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
-	rtk->mbox->rx = apple_rtkit_rx;
+	apple_rtkit_set_rx_locked(rtk, apple_rtkit_rx);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_end);
@@ -3618,7 +3659,7 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
 
 	*us = 0;
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
-	rtk->mbox->rx = apple_rtkit_polled_rx;
+	apple_rtkit_set_rx_locked(rtk, apple_rtkit_polled_rx);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 
 	/* What's already waiting is answered first, or the firmware may not go idle. */
@@ -3685,7 +3726,7 @@ int apple_rtkit_sleep_idle_polled(struct apple_rtkit *rtk, void __iomem *cpu_con
 	}
 
 	spin_lock_irqsave(&rtk->mbox->rx_lock, flags);
-	rtk->mbox->rx = apple_rtkit_rx;
+	apple_rtkit_set_rx_locked(rtk, apple_rtkit_rx);
 	spin_unlock_irqrestore(&rtk->mbox->rx_lock, flags);
 
 	return ret;

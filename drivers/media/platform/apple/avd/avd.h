@@ -307,6 +307,8 @@ struct avd_dev {
 	struct dev_pm_domain_list *pd_list;
 
 	struct mutex vdev_lock;
+	/* Set under both req_queue_mutex and vdev_lock after registration. */
+	bool ready;
 
 	/* queue_lock protects slot state/tag and job_ready observations. */
 	spinlock_t queue_lock;

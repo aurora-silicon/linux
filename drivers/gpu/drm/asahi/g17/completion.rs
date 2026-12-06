@@ -179,6 +179,12 @@ impl Destinations {
         vas
     }
 
+    /// Whether the host publishes any timestamp of this command, firmware window stamps
+    /// included: [`Destination::write_window`] still confirms the value, or writes it after a
+    /// miss, before the command's fence signals, and only the fragment end stamp ever goes
+    /// through the window. A later command's fence, and a GPU query read or reset, must stay
+    /// ordered behind that host step, so a window stamp keeps the command an ordered
+    /// [`Publication`] like any other.
     pub(crate) fn has_outputs(&self) -> bool {
         self.stamps.iter().any(Option::is_some)
     }
@@ -379,7 +385,7 @@ impl ComputeTimestampCache {
     /// queued, so a smaller cache refills and frees a page for nearly every command.
     const RETAINED: usize = 256;
     /// The cache grows to `RETAINED` only in contexts that queue that deep.
-    const INITIAL: usize = 8;
+    const INITIAL: usize = 32;
 
     pub(crate) fn new() -> Result<Arc<Self>> {
         let pages = KVec::with_capacity(Self::INITIAL, GFP_KERNEL)?;
@@ -686,8 +692,8 @@ impl Completion {
     pub(crate) fn clear_source_published(&self) {
         self.output.output().member.clear_published();
     }
-    pub(super) fn set_source_ready(&self, ready: Fence) {
-        self.output.output().member.set_source_ready(ready);
+    pub(super) fn set_source_ready(&self, compute: bool, ready: Fence) {
+        self.output.output().member.set_source_ready(compute, ready);
     }
     pub(super) fn needs_source_ready(&self) -> bool {
         self.output.output().member.needs_source_ready()
@@ -784,6 +790,9 @@ impl Completion {
             .is_ok();
         if accepted {
             self.clear_source_published();
+            if let Some(sources) = &self.sources {
+                sources.release();
+            }
             self.replay_timeout.store(true, Ordering::Release);
             // Callers replay only work proven not to have started; the new
             // publication runs from the beginning and reports its own result.
@@ -803,6 +812,11 @@ impl Completion {
     pub(crate) fn has_firmware_consumer(&self) -> bool {
         self.firmware_consumer.load(Ordering::Acquire)
             || self.output.output().member.has_firmware_consumer()
+    }
+
+    /// Whether a consumer on another logical queue named this command's submission in firmware.
+    pub(crate) fn has_cross_queue_consumer(&self) -> bool {
+        self.output.output().member.has_firmware_consumer()
     }
 
     pub(crate) fn take_replay_timeout(&self) -> bool {
@@ -1194,5 +1208,11 @@ mod window_tests {
         assert!(!dest.allows_window());
         assert_eq!(dest.window_vas(), [0; 4]);
         assert!(!dest.handed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn compute_timestamp_cache_initial_covers_typical_pipeline() {
+        assert!(ComputeTimestampCache::INITIAL >= 32);
+        assert!(ComputeTimestampCache::INITIAL <= ComputeTimestampCache::RETAINED);
     }
 }

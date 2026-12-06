@@ -2260,4 +2260,6 @@
 &clpc {
 	apple,smc = <&smc>;
 	apple,power-key-id = "PPSM";
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
 };
