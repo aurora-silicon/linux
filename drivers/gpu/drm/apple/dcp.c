@@ -15215,6 +15215,39 @@ static void dcp_hib_ext27_close(struct apple_dcp *dcp)
 }
 
 /*
+ * Before any register of the processor or its DARTs is read: a loading kernel
+ * whose display driver bound powered the processor down for the image
+ * (dcp_hib_load_ext_idle_off()), and a power-gated block must not be touched.
+ * Only its CPU domain's power word, in the always-on PMGR, is read: on when the
+ * domain is up (actual state 0xf), or when the hardware's auto-enable runs it
+ * for a target of on (it may then show actual 0 while the CPU waits in WFI, as
+ * the boot loader leaves it). Nothing is powered up here: a restart onto a
+ * powered-down processor gives up, with its pipes left down.
+ */
+static int dcp_hib_ext27_powered(struct apple_dcp *dcp)
+{
+	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
+	void __iomem *ps, *pwrgate, *pmc;
+	u32 val = 0;
+	int ret;
+
+	ret = dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc);
+	if (!ret)
+		val = readl(ps + l->disp_cpu);
+	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
+	if (ret)
+		return ret;
+	if (!(val & BIT(11)) &&
+	    (FIELD_GET(GENMASK(7, 4), val) == 0xf ||
+	     ((val & BIT(28)) && FIELD_GET(GENMASK(3, 0), val) == 0xf)))
+		return 0;
+	dev_info(dcp->dev,
+		 "hibernation restore: processor powered down by the loading kernel (%#x), not restarted\n",
+		 val);
+	return -ENXIO;
+}
+
+/*
  * After the DARTs' deferred .restore: their image state may still be the idle
  * power-down's (dark, streams off), which the running firmware's DMA needs
  * open, as the idle wake opens them.
@@ -15274,6 +15307,13 @@ static void dcp_hib_restore_work(struct work_struct *work)
 		return;
 	}
 
+	if (ext27) {
+		ret = dcp_hib_ext27_powered(dcp);
+		if (ret) {
+			dcp_hib_give_up(dcp, "powered-down", ret);
+			return;
+		}
+	}
 	dcp_hib_log_coproc(dcp, "firmware restart");
 	/* Before the firmware's first DMA: the .restore deferred at .freeze. */
 	dcp_hib_darts(dcp, false);
