@@ -447,6 +447,14 @@ struct apple_dcp_hw_data {
 	bool external_processor;
 	/* The firmware crashes on any mode but the 120 Hz boot timing, see dcp_mode_settable(). */
 	bool only_120hz_modes;
+	/*
+	 * Firmware 27 blends the X byte of an XRGB primary as alpha
+	 * (linux#4453). fw27_xrgb_alpha_only: the primary offers alpha
+	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same. Either
+	 * sends the opaque-X property (iomfb_v27_opaque_x_id()).
+	 */
+	bool fw27_xrgb_alpha_only;
+	bool fw27_xrgb_x_alpha;
 	/* Firmware 27 panel path decodes PQ with sRGB*100 saturation (#4171). */
 	bool no_fw27_panel_pq;
 	/* A firmware 27 sleep in progress, and how it ended */
@@ -1817,7 +1825,7 @@ bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);
 int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
-void dcp_set_xrgb_alpha(struct apple_dcp *dcp, const struct device_node *np,
+void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
 #endif
 
