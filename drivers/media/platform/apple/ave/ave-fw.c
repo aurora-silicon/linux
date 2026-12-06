@@ -325,6 +325,18 @@ const struct ave_variant *ave_fw_select_build(const struct ave_variant *v,
 	return v;
 }
 
+static bool unqualified_fw;
+module_param(unqualified_fw, bool, 0444);
+MODULE_PARM_DESC(unqualified_fw,
+		 "Start firmware builds that are not qualified with their likely command layout (default: off)");
+
+/* Whether to try an unqualified build with the variant's candidate layout. */
+static bool ave_fw_unqualified(const struct ave_dev *ave)
+{
+	return unqualified_fw && !ave->variant->boot_qualified &&
+	       ave->variant->regs && ave->variant->unqualified_layout;
+}
+
 /*
  * Find the firmware, check that it is a build we speak to and that DATA is
  * still as the bootloader left it, and keep a copy of DATA for restarts.
@@ -424,6 +436,11 @@ int ave_fw_probe(struct ave_dev *ave)
 				     text_crc);
 	ave->text_crc = text_crc;
 	ave->layout = ave_layout_for_crc(text_crc);
+	if (!ave->layout && ave_fw_unqualified(ave)) {
+		ave->layout = ave->variant->unqualified_layout;
+		dev_warn(dev, "unqualified firmware (text CRC %08x): trying the %s command layout\n",
+			 text_crc, ave->layout->name);
+	}
 	if (build)
 		dev_info(dev, "firmware build %s (TEXT %#zx CRC %08x, DATA %#zx)\n",
 			 build->name, ave->text.size, text_crc, ave->data.size);
@@ -448,7 +465,8 @@ int ave_fw_probe(struct ave_dev *ave)
 
 	ave->data_crc = data_crc;
 	ave->fw_state = AVE_FW_OFF;
-	if (!ave->variant->boot_qualified || !ave->layout)
+	if ((!ave->variant->boot_qualified && !ave_fw_unqualified(ave)) ||
+	    !ave->layout)
 		dev_info(
 			dev,
 			"probe only: firmware TEXT %#zx CRC %08x, DATA %#zx CRC %08x needs qualification\n",
@@ -533,8 +551,13 @@ int ave_alloc(struct ave_dev *ave, struct ave_buf *b, size_t size,
  */
 int ave_fw_check_boot(struct ave_dev *ave)
 {
-	if (ave->variant->boot_qualified && ave->variant->regs && ave->layout &&
-	    ave->layout == ave_layout_for_crc(ave->text_crc))
+	const struct ave_fw_layout *want = NULL;
+
+	if (ave->variant->boot_qualified)
+		want = ave_layout_for_crc(ave->text_crc);
+	else if (ave_fw_unqualified(ave))
+		want = ave->variant->unqualified_layout;
+	if (ave->variant->regs && ave->layout && ave->layout == want)
 		return 0;
 	return -EOPNOTSUPP;
 }

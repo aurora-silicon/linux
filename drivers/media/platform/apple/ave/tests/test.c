@@ -76,6 +76,26 @@ static void facts(void)
 	probe_only.regs = NULL;
 	dev.variant = &probe_only;
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+#ifdef TEST_UNQUALIFIED_FW
+	/* An unqualified build gets its candidate layout only on request. */
+	struct ave_variant unqualified = test_variant;
+
+	unqualified.boot_qualified = false;
+	unqualified.unqualified_layout = &ave_layout_9003_78_0;
+	dev.variant = &unqualified;
+	dev.text_crc = 0;
+	dev.layout = &ave_layout_9003_78_0;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
+	unqualified_fw = true;
+	assert(ave_fw_check_boot(&dev) == 0);
+	dev.layout = &ave_layout_26a428;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
+	dev.layout = &ave_layout_9003_78_0;
+	unqualified.regs = NULL;
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
+	unqualified_fw = false;
+	dev.text_crc = 0x69c54454;
+#endif
 	dev.variant = &test_variant;
 	dev.layout = &ave_layout_26a428;
 
