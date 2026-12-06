@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* KUnit tests for Apple JPEG identity matching, encode and decode job programming. */
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/pm_runtime.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 
 #include "apple-jpeg-hw.h"
 
@@ -1189,6 +1195,308 @@ static void apple_jpeg_plane_bounds_and_layout_overflow_test(struct kunit *test)
 	apple_jpeg_dec_layout(1920, 1080, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420, NULL);
 }
 
+struct aj_test_wd_obs {
+	unsigned int writes;
+	unsigned int finishes;
+	struct apple_jpeg_ctx *finished_ctx;
+	int finish_err;
+};
+
+static void aj_test_stub_write(struct apple_jpeg *jpeg, u32 reg, u32 val)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aj_test_wd_obs *obs = test ? test->priv : NULL;
+
+	if (obs)
+		obs->writes++;
+}
+
+static void aj_test_stub_finish(struct apple_jpeg *jpeg,
+				struct apple_jpeg_ctx *ctx, int err)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aj_test_wd_obs *obs = test ? test->priv : NULL;
+
+	if (obs) {
+		obs->finishes++;
+		obs->finished_ctx = ctx;
+		obs->finish_err = err;
+	}
+}
+
+static int aj_test_stub_force_suspend_fail(struct device *dev)
+{
+	return -EBUSY;
+}
+
+static void aj_test_free_dev_action(void *data)
+{
+	aj_kunit_free_dev(data);
+}
+
+static void aj_test_release_m2m_action(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void aj_test_pm_disable_action(void *data)
+{
+	pm_runtime_disable(data);
+}
+
+struct aj_test_m2m_ctx {
+	struct device *dev;
+	struct mutex lock;	/* serialises test vb2 queues */
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	unsigned int pending;
+	unsigned int run_count;
+};
+
+static int aj_test_m2m_job_ready(void *priv)
+{
+	struct aj_test_m2m_ctx *tctx = priv;
+
+	return tctx->pending > 0;
+}
+
+static void aj_test_m2m_device_run(void *priv)
+{
+	struct aj_test_m2m_ctx *tctx = priv;
+
+	tctx->pending--;
+	tctx->run_count++;
+	v4l2_m2m_job_finish(tctx->m2m_dev, tctx->m2m_ctx);
+}
+
+static const struct v4l2_m2m_ops aj_test_m2m_ops = {
+	.device_run = aj_test_m2m_device_run,
+	.job_ready = aj_test_m2m_job_ready,
+};
+
+static int aj_test_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
+			       unsigned int *nplanes, unsigned int sizes[],
+			       struct device *alloc_devs[])
+{
+	return 0;
+}
+
+static void aj_test_buf_queue(struct vb2_buffer *vb)
+{
+}
+
+static const struct vb2_ops aj_test_vb2_ops = {
+	.queue_setup = aj_test_queue_setup,
+	.buf_queue = aj_test_buf_queue,
+};
+
+static int aj_test_queue_init(void *priv, struct vb2_queue *src,
+			      struct vb2_queue *dst)
+{
+	struct aj_test_m2m_ctx *tctx = priv;
+	int ret;
+
+	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->io_modes = VB2_MMAP;
+	src->drv_priv = tctx;
+	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src->ops = &aj_test_vb2_ops;
+	src->mem_ops = &vb2_dma_contig_memops;
+	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	src->lock = &tctx->lock;
+	src->dev = tctx->dev;
+	ret = vb2_queue_init(src);
+	if (ret)
+		return ret;
+
+	dst->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->io_modes = VB2_MMAP;
+	dst->drv_priv = tctx;
+	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	dst->ops = &aj_test_vb2_ops;
+	dst->mem_ops = &vb2_dma_contig_memops;
+	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	dst->lock = &tctx->lock;
+	dst->dev = tctx->dev;
+	return vb2_queue_init(dst);
+}
+
+static void aj_test_release_m2m_ctx_action(void *data)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = data;
+
+	v4l2_m2m_get_src_vq(m2m_ctx)->streaming = 0;
+	v4l2_m2m_get_dst_vq(m2m_ctx)->streaming = 0;
+	v4l2_m2m_ctx_release(m2m_ctx);
+}
+
+static void apple_jpeg_watchdog_unpowered_no_mmio_test(struct kunit *test)
+{
+	struct apple_jpeg_ctx *dummy_ctx = (struct apple_jpeg_ctx *)(uintptr_t)0x1234;
+	struct apple_jpeg_ctx *active = dummy_ctx;
+	struct aj_test_wd_obs *obs;
+	struct device *dev;
+	struct apple_jpeg *jpeg;
+	int ret;
+
+	obs = kunit_kzalloc(test, sizeof(*obs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, obs);
+
+	dev = kunit_device_register(test, "aj-watchdog-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	jpeg = aj_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	pm_runtime_enable(dev);
+	ret = kunit_add_action_or_reset(test, aj_test_pm_disable_action, dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	test->priv = obs;
+	kunit_activate_static_stub(test, aj_write, aj_test_stub_write);
+	kunit_activate_static_stub(test, aj_finish, aj_test_stub_finish);
+
+	/*
+	 * Case 1: runtime PM is enabled and the device is RPM_SUSPENDED.
+	 * Watchdog must retire the active job without touching engine MMIO.
+	 */
+	aj_kunit_set_watchdog_state(jpeg, dummy_ctx, jiffies - 1, false);
+	aj_kunit_run_watchdog(jpeg);
+	aj_kunit_get_watchdog_state(jpeg, &active, NULL);
+
+	KUNIT_EXPECT_EQ(test, obs->writes, 0U);
+	KUNIT_EXPECT_EQ(test, obs->finishes, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, obs->finished_ctx, dummy_ctx);
+	KUNIT_EXPECT_EQ(test, obs->finish_err, -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, active);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/*
+	 * Case 2: device is RPM_ACTIVE. Watchdog pins PM under hw_lock,
+	 * quiesces AJ_MAIN_RUN + AJ_IRQ_MASK, and releases its PM reference.
+	 */
+	*obs = (struct aj_test_wd_obs){};
+	pm_runtime_disable(dev);
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dev), 0);
+	pm_runtime_enable(dev);
+	aj_kunit_set_watchdog_state(jpeg, dummy_ctx, jiffies - 1, false);
+	aj_kunit_run_watchdog(jpeg);
+	aj_kunit_get_watchdog_state(jpeg, &active, NULL);
+
+	KUNIT_EXPECT_EQ(test, obs->writes, 2U);
+	KUNIT_EXPECT_EQ(test, obs->finishes, 1U);
+	KUNIT_EXPECT_EQ(test, obs->finish_err, -ETIMEDOUT);
+	KUNIT_EXPECT_NULL(test, active);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/*
+	 * Case 3: stale watchdog firing before current job's deadline must not
+	 * cancel the job or touch MMIO.
+	 */
+	*obs = (struct aj_test_wd_obs){};
+	aj_kunit_set_watchdog_state(jpeg, dummy_ctx,
+				    jiffies + msecs_to_jiffies(60000), false);
+	aj_kunit_run_watchdog(jpeg);
+	aj_kunit_get_watchdog_state(jpeg, &active, NULL);
+
+	KUNIT_EXPECT_EQ(test, obs->writes, 0U);
+	KUNIT_EXPECT_EQ(test, obs->finishes, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, active, dummy_ctx);
+	aj_kunit_set_watchdog_state(jpeg, NULL, 0, false);
+}
+
+static void apple_jpeg_suspend_cancels_watchdog_test(struct kunit *test)
+{
+	struct v4l2_m2m_dev *m2m_dev;
+	struct device *dev;
+	struct apple_jpeg *jpeg;
+	bool pending = true;
+	int ret;
+
+	dev = kunit_device_register(test, "aj-suspend-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&aj_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	aj_kunit_set_watchdog_state(jpeg, NULL, 0, true);
+	aj_kunit_get_watchdog_state(jpeg, NULL, &pending);
+	KUNIT_ASSERT_TRUE(test, pending);
+
+	KUNIT_EXPECT_EQ(test, aj_suspend(dev), 0);
+	aj_kunit_get_watchdog_state(jpeg, NULL, &pending);
+	KUNIT_EXPECT_FALSE(test, pending);
+}
+
+static void apple_jpeg_suspend_error_resumes_m2m_test(struct kunit *test)
+{
+	struct aj_test_m2m_ctx *tctx;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct device *dev;
+	struct apple_jpeg *jpeg;
+	bool pending = true;
+	int ret;
+
+	tctx = kunit_kzalloc(test, sizeof(*tctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tctx);
+
+	dev = kunit_device_register(test, "aj-suspend-err-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&aj_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	tctx->dev = dev;
+	mutex_init(&tctx->lock);
+	tctx->m2m_dev = m2m_dev;
+	m2m_ctx = v4l2_m2m_ctx_init(m2m_dev, tctx, aj_test_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_ctx));
+	tctx->m2m_ctx = m2m_ctx;
+	ret = kunit_add_action_or_reset(test, aj_test_release_m2m_ctx_action,
+					m2m_ctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	v4l2_m2m_set_src_buffered(m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(m2m_ctx, true);
+	v4l2_m2m_get_src_vq(m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(m2m_ctx)->streaming = 1;
+
+	jpeg = aj_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, jpeg);
+	ret = kunit_add_action_or_reset(test, aj_test_free_dev_action, jpeg);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	aj_kunit_set_watchdog_state(jpeg, NULL, 0, true);
+	kunit_activate_static_stub(test, aj_force_suspend,
+				   aj_test_stub_force_suspend_fail);
+
+	KUNIT_EXPECT_EQ(test, aj_suspend(dev), -EBUSY);
+	aj_kunit_get_watchdog_state(jpeg, NULL, &pending);
+	KUNIT_EXPECT_FALSE(test, pending);
+
+	/*
+	 * After a failed suspend, m2m_dev must have been resumed so new jobs
+	 * are not permanently wedged behind QUEUE_PAUSED.
+	 */
+	tctx->pending = 1;
+	v4l2_m2m_try_schedule(m2m_ctx);
+	KUNIT_EXPECT_EQ(test, tctx->run_count, 1U);
+}
+
 static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_hwrev_test),
 	KUNIT_CASE(apple_jpeg_layout_test),
@@ -1210,6 +1518,9 @@ static struct kunit_case apple_jpeg_cases[] = {
 	KUNIT_CASE(apple_jpeg_legacy_decode_job_test),
 	KUNIT_CASE(apple_jpeg_decode_reject_test),
 	KUNIT_CASE(apple_jpeg_plane_bounds_and_layout_overflow_test),
+	KUNIT_CASE(apple_jpeg_watchdog_unpowered_no_mmio_test),
+	KUNIT_CASE(apple_jpeg_suspend_cancels_watchdog_test),
+	KUNIT_CASE(apple_jpeg_suspend_error_resumes_m2m_test),
 	{ }
 };
 
