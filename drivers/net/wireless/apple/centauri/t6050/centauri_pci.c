@@ -23,6 +23,7 @@
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 
+#include "../centauri_ftab.h"
 #include "centauri_t6050.h"
 
 /* Registry owns one reference, registrations and queued work own additional ones. */
@@ -315,6 +316,7 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 {
 	const struct firmware *fw;
 	struct device *dev = &c->pdev->dev;
+	const char *reason = NULL;
 	u32 stage;
 	int ret;
 
@@ -323,8 +325,18 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 	if (!c->link_ready || c->boot_attempted)
 		return -EBUSY;
 	stage = readl(c->bar + 0x8000);
-	if (stage != 0)
-		return -EBUSY;
+	if (stage != 0) {
+		/*
+		 * Past the ROM: an earlier binding's firmware (a module reload)
+		 * still runs. Only a warm reset gets the ROM back, so hand this to
+		 * the fault recovery as a failed boot.
+		 */
+		if (!c->warm_reset)
+			return -EBUSY;
+		dev_info(dev, "N1 not in its ROM (stage %#x); warm reset\n", stage);
+		c->boot_hw_failed = true;
+		return -EIO;
+	}
 
 	ret = request_firmware_direct(&fw, c->firmware_name, dev);
 	if (ret) {
@@ -335,9 +347,9 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 		ret = -ECANCELED;
 		goto release;
 	}
-	if (fw->size < 0x30 || fw->size > SZ_64M ||
-	    memcmp(fw->data + 0x20, "rkosftab", 8)) {
-		ret = -EINVAL;
+	ret = centauri_ftab_validate(fw->data, fw->size, true, &reason);
+	if (ret) {
+		dev_err(dev, "ROM boot: %s: %s\n", c->firmware_name, reason);
 		goto release;
 	}
 	c->firmware_size = PAGE_ALIGN(fw->size);
@@ -385,8 +397,11 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 
 	if (!ret && stage != 4)
 		ret = -EIO;
-	if (ret == -EIO || ret == -ETIMEDOUT)
+	if (ret == -EIO || ret == -ETIMEDOUT) {
+		dev_err(dev, "ROM firmware failed: response=%#x stage=%#x ret=%d\n",
+			c->image_response, stage, ret);
 		c->boot_hw_failed = true;
+	}
 	goto release;
 free_buffers:
 	centauri_t6050_free_boot(c);
@@ -1621,8 +1636,17 @@ static int centauri_t6050_resume(struct device *dev)
 		return 0;
 	}
 
-	if (!c->firmware_sleep)
+	if (!c->firmware_sleep) {
+		/*
+		 * Across s2idle Alpha stays running while suspend_device_irqs()
+		 * disables its MSI vectors. Kick NAPI and the link worker on
+		 * wake so completions whose interrupts fired while masked are
+		 * drained promptly.
+		 */
+		if (READ_ONCE(c->boot_phase) == CEN_BOOT_READY && c->wifi)
+			centauri_t6050_wifi_s2idle_resume(c);
 		return 0;
+	}
 	ret = centauri_t6050_smc_writes(pdev->bus->self, "apple,endpoint-wake-smc-writes");
 	if (ret)
 		dev_warn(dev, "N1 after the sleep: SMC writes: %d\n", ret);

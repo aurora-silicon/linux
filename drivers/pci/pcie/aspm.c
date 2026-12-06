@@ -1222,7 +1222,8 @@ static void pcie_aspm_restore_l1ss_mask(struct pci_dev *parent,
 	if (aspm_disabled || !link || link->downstream != pdev)
 		return;
 
-	if (READ_ONCE(link->aspm_sleep_disable) & PCIE_LINK_STATE_L1SS) {
+	if (READ_ONCE(link->aspm_sleep_disable) &
+	    (PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L1SS)) {
 		*pl_ctl1 &= ~PCI_L1SS_CTL1_L1SS_MASK;
 		*cl_ctl1 &= ~PCI_L1SS_CTL1_L1SS_MASK;
 		return;
@@ -1258,7 +1259,7 @@ static void pcie_aspm_restore_l1ss_sync(struct pci_dev *parent,
 	if (pl_en != expected || cl_en != expected) {
 		WRITE_ONCE(parent->aspm_l1ss_resync, 1);
 		if (!(READ_ONCE(link->aspm_sleep_disable) &
-		      PCIE_LINK_STATE_L1SS)) {
+		      (PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L1SS))) {
 			WRITE_ONCE(parent->aspm_pcipm_deferred, 1);
 			/*
 			 * Pairs with smp_mb() in
@@ -1398,7 +1399,7 @@ static int pcie_config_aspm_link_locked(struct pcie_link_state *link, u32 state)
 		WRITE_ONCE(link->aspm_hw_l1ss, 0);
 		WRITE_ONCE(parent->aspm_l1ss_resync, 1);
 		if (!(READ_ONCE(link->aspm_sleep_disable) &
-		      PCIE_LINK_STATE_L1SS))
+		      (PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L1SS)))
 			WRITE_ONCE(parent->aspm_pcipm_deferred, 1);
 		return ret;
 	}
@@ -1408,7 +1409,8 @@ static int pcie_config_aspm_link_locked(struct pcie_link_state *link, u32 state)
 
 	/* Update latest ASPM configuration in saved context */
 	pci_save_aspm_l1ss_state_locked(link->downstream);
-	pci_update_aspm_saved_state(link->downstream);
+	list_for_each_entry(child, &linkbus->devices, bus_list)
+		pci_update_aspm_saved_state(child);
 	pci_save_aspm_l1ss_state_locked(parent);
 	pci_update_aspm_saved_state(parent);
 	return 0;
@@ -2241,6 +2243,91 @@ bool pcie_aspm_support_enabled(void)
 {
 	return aspm_support_enabled;
 }
+
+/**
+ * pcie_aspm_sleep_disable - Temporarily disable ASPM states across system sleep
+ * @pdev: PCI device whose upstream link should avoid @state during sleep
+ * @state: ASPM link states to suppress (PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1)
+ *
+ * Temporarily masks @state out of the link's active ASPM configuration via
+ * link->aspm_sleep_disable without altering link->aspm_disable,
+ * link->aspm_default, or sysfs overrides. Suppressing PCIE_LINK_STATE_L1 also
+ * disables L1 PM Substates per PCIe r6.2 sec 5.5.4 while preserving
+ * L1SS-only suppression owned by pcie_aspm_l1ss_sleep_begin_locked().
+ *
+ * Return: 0 on success (including when ASPM is disabled or unavailable),
+ * or a negative errno on hardware error.
+ */
+int pcie_aspm_sleep_disable(struct pci_dev *pdev, int state)
+{
+	struct pcie_link_state *link;
+	unsigned long flags;
+	u8 mask, added;
+	int ret = 0;
+
+	mask = state & (PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	if (!mask)
+		return 0;
+
+	down_read(&pci_bus_sem);
+	mutex_lock(&aspm_lock);
+	link = pcie_aspm_get_link(pdev);
+	if (aspm_disabled || !link || !link->downstream)
+		goto out_unlock;
+
+	spin_lock_irqsave(&aspm_l1ss_hw_lock, flags);
+	added = mask & ~READ_ONCE(link->aspm_sleep_disable);
+	WRITE_ONCE(link->aspm_sleep_disable,
+		   READ_ONCE(link->aspm_sleep_disable) | mask);
+	ret = pcie_config_aspm_link_locked(link, policy_to_aspm_state(link));
+	if (ret && added)
+		WRITE_ONCE(link->aspm_sleep_disable,
+			   READ_ONCE(link->aspm_sleep_disable) & ~added);
+	spin_unlock_irqrestore(&aspm_l1ss_hw_lock, flags);
+
+out_unlock:
+	mutex_unlock(&aspm_lock);
+	up_read(&pci_bus_sem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pcie_aspm_sleep_disable);
+
+/**
+ * pcie_aspm_sleep_restore - Restore ASPM states suppressed across system sleep
+ * @pdev: PCI device whose upstream link was suppressed
+ * @state: ASPM link states previously passed to pcie_aspm_sleep_disable()
+ *
+ * Clears @state from link->aspm_sleep_disable and re-applies the link's
+ * configured ASPM policy (including L1SS when permitted and both link ends
+ * are in PCI_D0).
+ */
+void pcie_aspm_sleep_restore(struct pci_dev *pdev, int state)
+{
+	struct pcie_link_state *link;
+	unsigned long flags;
+	u8 mask;
+
+	mask = state & (PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	if (!mask)
+		return;
+
+	down_read(&pci_bus_sem);
+	mutex_lock(&aspm_lock);
+	link = pcie_aspm_get_link(pdev);
+	if (aspm_disabled || !link || !link->downstream)
+		goto out_unlock;
+
+	spin_lock_irqsave(&aspm_l1ss_hw_lock, flags);
+	WRITE_ONCE(link->aspm_sleep_disable,
+		   READ_ONCE(link->aspm_sleep_disable) & ~mask);
+	pcie_config_aspm_link_locked(link, policy_to_aspm_state(link));
+	spin_unlock_irqrestore(&aspm_l1ss_hw_lock, flags);
+
+out_unlock:
+	mutex_unlock(&aspm_lock);
+	up_read(&pci_bus_sem);
+}
+EXPORT_SYMBOL_GPL(pcie_aspm_sleep_restore);
 
 #endif /* CONFIG_PCIEASPM */
 

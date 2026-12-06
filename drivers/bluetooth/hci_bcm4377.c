@@ -609,10 +609,16 @@ struct bcm4377_data {
 	const char *board_type;
 
 	bool needs_reset;
-	/* Fresh from a power loss: in reset already, the next reset skips the FLR */
-	bool power_lost;
-	/* Set while bcm4377_pci_reset() resets the function itself. */
+	/* The ROM was verified in system resume. Consumed on the next open. */
+	bool rom_ready;
+	/* Private BAR windows were reset during sleep; resume checks the ROM. */
+	bool windows_reset;
+	/* A failed system resume blocks interrupt MMIO until rebind. */
+	bool irq_blocked;
+	/* Set while this driver initiates the PCI function reset. */
 	bool own_reset;
+	/* Set under the HCI request lock while a PM callback holds the PCI lock. */
+	bool reset_with_pci_lock;
 	bool cal_needed;
 	bool cal_loaded;
 	bool setup_retry_used;
@@ -630,13 +636,15 @@ struct bcm4377_data {
 	struct work_struct resume_work;
 	/* Boots the firmware again after a sleep that took the function's power */
 	struct work_struct power_lost_work;
+	/* power_lost_work is booting the firmware, before the HCI core resumes */
+	bool power_lost_booting;
 	bdaddr_t bdaddr;
 
 	wait_queue_head_t event;
 	atomic_t irq_count;
 
-	/* Set once a recovery reprobe has been queued for this binding. */
-	unsigned long reset_pending;
+	struct bcm4377_reset_work *rebind_work;
+	unsigned long reboot_reported;
 
 	/* System sleep: firmware quiesced, or kept running to wake us. */
 	bool quiesced;
@@ -1034,6 +1042,9 @@ static irqreturn_t bcm4377_irq(int irq, void *data)
 {
 	struct bcm4377_data *bcm4377 = data;
 	u32 bootstage, rti_status;
+
+	if (READ_ONCE(bcm4377->irq_blocked))
+		return IRQ_HANDLED;
 
 	atomic_inc(&bcm4377->irq_count);
 	bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_BOOTSTAGE);
@@ -1502,8 +1513,13 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 	int ret;
 	int irq;
 
-	/* The shared high-window radio has no qualified function-reset boundary. */
-	if (bcm4377->dma_window_base) {
+	/*
+	 * The shared high-window radio has no qualified function-reset
+	 * boundary. A controller whose power a sleep cut is already out of
+	 * fundamental reset in its boot ROM (rom_ready set after verifying
+	 * bootstage == 0 and RTI == 0), so no FLR is needed and no DMA runs.
+	 */
+	if (bcm4377->dma_window_base && !bcm4377->rom_ready) {
 		dev_err_once(&bcm4377->pdev->dev,
 			     "controller recovery requires a platform reboot\n");
 		return -EIO;
@@ -1521,12 +1537,25 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 		bcm4377_disable_aspm(bcm4377);
 
 	/*
-	 * A function that lost its power came back from PERST#, with its port's settle
-	 * time behind it: the FLR, and the wait for the chip after it, add nothing.
+	 * System resume may already have established the boot ROM state.
+	 * If bootstage is nonzero, firmware is still live and must take an FLR
+	 * before bcm4377_boot() starts cleanly from bootstage 0.
 	 */
-	if (!bcm4377->power_lost) {
+	if (!bcm4377->rom_ready ||
+	    ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset +
+		     BCM4377_BAR2_BOOTSTAGE) != 0) {
+		if (bcm4377->dma_window_base) {
+			bcm4377->rom_ready = false;
+			dev_err_once(&bcm4377->pdev->dev,
+				     "controller recovery requires a platform reboot\n");
+			ret = -EIO;
+			goto out_irq;
+		}
 		WRITE_ONCE(bcm4377->own_reset, true);
-		ret = pci_reset_function(bcm4377->pdev);
+		if (bcm4377->reset_with_pci_lock)
+			ret = pci_reset_function_locked(bcm4377->pdev);
+		else
+			ret = pci_reset_function(bcm4377->pdev);
 		WRITE_ONCE(bcm4377->own_reset, false);
 		if (ret) {
 			dev_err(&bcm4377->pdev->dev,
@@ -1536,7 +1565,7 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 
 		msleep(100);
 	}
-	bcm4377->power_lost = false;
+	bcm4377->rom_ready = false;
 
 	pci_set_master(bcm4377->pdev);
 
@@ -2826,6 +2855,36 @@ static int bcm4377_probe_dmi(struct bcm4377_data *bcm4377)
 	return 0;
 }
 
+static void bcm4377_release_cal_fw(void *fw)
+{
+	release_firmware(fw);
+}
+
+/*
+ * The M3 and M4 Macs' ADT carries no Taurus calibration: the installer copies
+ * the machine's factory Bluetooth calibration into the vendor firmware. Load
+ * it from there when the loader put none in the device tree.
+ */
+static const void *bcm4377_request_cal_fw(struct bcm4377_data *bcm4377,
+					  const char *name, int *size)
+{
+	struct device *dev = &bcm4377->pdev->dev;
+	const struct firmware *fw;
+
+	if (firmware_request_nowarn(&fw, name, dev))
+		return NULL;
+	if (!fw->size || fw->size > INT_MAX) {
+		release_firmware(fw);
+		return NULL;
+	}
+	if (devm_add_action_or_reset(dev, bcm4377_release_cal_fw, (void *)fw))
+		return NULL;
+
+	*size = fw->size;
+	dev_info(dev, "using %s (%zu bytes)\n", name, fw->size);
+	return fw->data;
+}
+
 static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 {
 	struct device_node *np = bcm4377->pdev->dev.of_node;
@@ -2844,6 +2903,11 @@ static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 	bcm4377->taurus_beamforming_cal_blob =
 		of_get_property(np, "brcm,taurus-bf-cal-blob",
 				&bcm4377->taurus_beamforming_cal_size);
+	if (!bcm4377->taurus_beamforming_cal_blob)
+		bcm4377->taurus_beamforming_cal_blob =
+			bcm4377_request_cal_fw(bcm4377,
+					       "apple/bluetooth-taurus-calibration-bf.bin",
+					       &bcm4377->taurus_beamforming_cal_size);
 	if (!bcm4377->taurus_beamforming_cal_blob) {
 		dev_err(&bcm4377->pdev->dev,
 			"no brcm,taurus-bf-cal-blob property\n");
@@ -2902,6 +2966,13 @@ struct bcm4377_reset_work {
 	struct pci_dev *pdev;
 };
 
+static void bcm4377_free_rebind_work(void *data)
+{
+	struct bcm4377_data *bcm4377 = data;
+
+	kfree(xchg(&bcm4377->rebind_work, NULL));
+}
+
 static void bcm4377_reset_work(struct work_struct *work)
 {
 	struct bcm4377_reset_work *rw =
@@ -2937,26 +3008,23 @@ static void bcm4377_queue_rebind(struct bcm4377_data *bcm4377,
 	struct hci_dev *hdev = bcm4377->hdev;
 	struct bcm4377_reset_work *rw;
 
-	if (test_and_set_bit(0, &bcm4377->reset_pending))
-		return;
 	/*
 	 * The shared high-window radio has no qualified DMA-stop boundary.
 	 * Rebinding could fault its retained domain and quarantine Wi-Fi too.
 	 */
 	if (bcm4377->dma_window_base) {
-		bt_dev_err(hdev, "controller recovery requires a platform reboot");
+		if (!test_and_set_bit(0, &bcm4377->reboot_reported))
+			bt_dev_err(hdev, "controller recovery requires a platform reboot");
 		return;
 	}
 
-	rw = kzalloc_obj(*rw);
-	if (!rw) {
-		clear_bit(0, &bcm4377->reset_pending);
+	/* Transfer ownership to the worker once per binding. */
+	rw = xchg(&bcm4377->rebind_work, NULL);
+	if (!rw)
 		return;
-	}
 
 	bt_dev_err(hdev, "%s, rebinding the driver", why);
 	rw->pdev = pci_dev_get(bcm4377->pdev);
-	INIT_WORK(&rw->work, bcm4377_reset_work);
 	queue_work(bcm4377_reset_wq, &rw->work);
 }
 
@@ -2967,6 +3035,21 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 	/* A timeout while still setting up would only loop probe failures. */
 	if (hci_dev_test_flag(hdev, HCI_SETUP))
 		return;
+	/*
+	 * After a sleep that cut the controller's power, power_lost_work boots
+	 * the firmware again, which takes about 2.5 s. A command sent in the
+	 * meantime (bluetoothd's class of device, for one) times out after 2 s,
+	 * before that boot is done. A rebind then races the boot, and its
+	 * reprobe can fail with -EBUSY and leave the device without a driver.
+	 * Let the boot finish: if it fails, it asks for the rebind itself. A
+	 * timeout once the firmware is back (the HCI core's resume, say) still
+	 * rebinds.
+	 */
+	if (work_pending(&bcm4377->power_lost_work) ||
+	    READ_ONCE(bcm4377->power_lost_booting)) {
+		bt_dev_warn(hdev, "command timed out while the firmware boots after the sleep; not rebinding");
+		return;
+	}
 	bcm4377_queue_rebind(bcm4377, "controller not responding");
 }
 
@@ -3086,6 +3169,7 @@ static int bcm4377_setup_dma(struct bcm4377_data *bcm4377)
 static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct bcm4377_data *bcm4377;
+	struct bcm4377_reset_work *rw;
 	struct hci_dev *hdev;
 	int ret, irq;
 
@@ -3102,6 +3186,17 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = bcm4377_setup_dma(bcm4377);
 	if (ret)
 		return ret;
+	if (!bcm4377->dma_window_base) {
+		rw = kzalloc_obj(*rw);
+		if (!rw)
+			return -ENOMEM;
+		INIT_WORK(&rw->work, bcm4377_reset_work);
+		bcm4377->rebind_work = rw;
+		ret = devm_add_action_or_reset(&pdev->dev, bcm4377_free_rebind_work,
+					       bcm4377);
+		if (ret)
+			return ret;
+	}
 	init_waitqueue_head(&bcm4377->event);
 	atomic_set(&bcm4377->irq_count, 0);
 	INIT_DELAYED_WORK(&bcm4377->setup_retry_work, bcm4377_setup_retry_work);
@@ -3222,6 +3317,8 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_CODED);
 	if (bcm4377->hw->broken_le_ext_adv_report_phy)
 		hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY);
+	/* System sleep suspends and resumes HCI from bcm4377_suspend()/resume(). */
+	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
 
 	hci_set_brcm_capable(hdev);
 
@@ -3262,25 +3359,40 @@ static int bcm4377_resume(struct device *dev);
  * and sends the calibration again. Only then does the HCI core resume, with commands the
  * controller can answer. A controller that was off boots on its next open.
  */
-static void bcm4377_power_lost_work(struct work_struct *work)
+static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_locked)
 {
-	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
-						 power_lost_work);
 	struct hci_dev *hdev = bcm4377->hdev;
 	int ret = 0;
 
+	WRITE_ONCE(bcm4377->power_lost_booting, true);
 	hci_req_sync_lock(hdev);
+	/* A PM callback already holds the device lock that a PCI reset takes. */
+	bcm4377->reset_with_pci_lock = pci_locked;
 	if (test_bit(HCI_UP, &hdev->flags))
 		ret = hci_reset_dev_sync(hdev);
+	bcm4377->reset_with_pci_lock = false;
 	hci_req_sync_unlock(hdev);
+	WRITE_ONCE(bcm4377->power_lost_booting, false);
 	if (ret) {
 		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
-		return;
+		/* A timeout during this boot did not rebind (bcm4377_hci_reset()). */
+		if (!pci_locked)
+			bcm4377_queue_rebind(bcm4377, "firmware not back after the sleep");
+		return ret;
 	}
 	bt_dev_info(hdev, "firmware booted again after the sleep");
 	ret = hci_resume_dev(hdev);
 	if (ret)
 		bt_dev_err(hdev, "resume after the sleep failed: %d", ret);
+	return ret;
+}
+
+static void bcm4377_power_lost_work(struct work_struct *work)
+{
+	struct bcm4377_data *bcm4377 = container_of(work, struct bcm4377_data,
+						 power_lost_work);
+
+	bcm4377_recover_power_lost(bcm4377, false);
 }
 
 static int bcm4377_suspend(struct device *dev)
@@ -3295,8 +3407,20 @@ static int bcm4377_suspend(struct device *dev)
 	if (apple_radio_sleep_owned(dev) && device_may_wakeup(dev))
 		return -EBUSY;
 
-	/* A firmware boot after the last sleep finishes before this one. */
-	flush_work(&bcm4377->power_lost_work);
+	bcm4377->windows_reset = false;
+
+	/*
+	 * A dark wake suspends again with workqueues still frozen, so the
+	 * firmware boot queued by the last resume cannot run. Waiting for it
+	 * would block forever: finish it here, with the PCI device lock held.
+	 * A failed boot leaves the transport marked for reset and must not
+	 * cancel system sleep.
+	 */
+	if (cancel_work_sync(&bcm4377->power_lost_work)) {
+		ret = bcm4377_recover_power_lost(bcm4377, true);
+		if (ret)
+			dev_warn(dev, "recovery from the last sleep failed: %d\n", ret);
+	}
 	bcm4377_resume_recovery_stop(bcm4377);
 	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
 	cancel_delayed_work_sync(&bcm4377->setup_retry_work);
@@ -3352,10 +3476,109 @@ static int bcm4377_suspend(struct device *dev)
 	return ret;
 }
 
+static bool bcm4377_mmio_ready(struct pci_dev *pdev)
+{
+	u16 cmd = 0;
+
+	if (!pci_device_is_present(pdev))
+		return false;
+	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX)
+		return false;
+	return !!(cmd & PCI_COMMAND_MEMORY);
+}
+
+static int bcm4377_read_rom_ready(struct bcm4377_data *bcm4377,
+				  const char *phase, bool *ready)
+{
+	void __iomem *regs = bcm4377->bar2 + bcm4377->hw->bar2_offset;
+	u32 stage, rti;
+	int ret;
+
+	if (!bcm4377_mmio_ready(bcm4377->pdev))
+		return -EIO;
+
+	ret = bcm4377_init_cfg(bcm4377);
+	if (ret)
+		return pcibios_err_to_errno(ret);
+
+	stage = ioread32(regs + BCM4377_BAR2_BOOTSTAGE);
+	rti = ioread32(regs + BCM4377_BAR2_RTI_STATUS);
+	if (stage == U32_MAX || rti == U32_MAX)
+		return -EIO;
+
+	*ready = !stage && !rti;
+	dev_info(&bcm4377->pdev->dev, "post-sleep %s: bootstage %u, RTI %u\n",
+		 phase, stage, rti);
+	return 0;
+}
+
+/* Called with the PCI device lock held and HCI suspended. */
+static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377)
+{
+	struct pci_dev *pdev = bcm4377->pdev;
+	bool ready;
+	int irq, ret;
+
+	device_lock_assert(&pdev->dev);
+	WRITE_ONCE(bcm4377->irq_blocked, true);
+	irq = pci_irq_vector(pdev, 0);
+	if (irq < 0)
+		return irq;
+	disable_irq(irq);
+	ret = bcm4377_read_rom_ready(bcm4377, "before reset", &ready);
+	if (ret || ready)
+		goto out;
+
+	if (bcm4377->hw->disable_aspm)
+		bcm4377_disable_aspm(bcm4377);
+	WRITE_ONCE(bcm4377->own_reset, true);
+	ret = pci_reset_function_locked(pdev);
+	WRITE_ONCE(bcm4377->own_reset, false);
+	if (ret)
+		goto out;
+
+	/* The same post-reset BAR settling time as probe. */
+	msleep(100);
+	ret = bcm4377_read_rom_ready(bcm4377, "after reset", &ready);
+	if (!ret && !ready)
+		ret = -EIO;
+out:
+	if (!ret)
+		WRITE_ONCE(bcm4377->irq_blocked, false);
+	enable_irq(irq);
+	return ret;
+}
+
+/*
+ * Called with the PCI device lock held and HCI suspended. Check whether a
+ * high-window controller whose private PCI windows were reset during sleep
+ * came back in its boot ROM or kept its firmware live. Unlike low-window
+ * controllers, a live high-window radio cannot take an FLR; if firmware still
+ * runs, unmask interrupts and stay on the retained path.
+ */
+static int bcm4377_check_sleep_rom(struct bcm4377_data *bcm4377, bool *ready)
+{
+	struct pci_dev *pdev = bcm4377->pdev;
+	int irq, ret;
+
+	device_lock_assert(&pdev->dev);
+	WRITE_ONCE(bcm4377->irq_blocked, true);
+	irq = pci_irq_vector(pdev, 0);
+	if (irq < 0)
+		return irq;
+	disable_irq(irq);
+	ret = bcm4377_read_rom_ready(bcm4377, "after window reset", ready);
+	if (!ret)
+		WRITE_ONCE(bcm4377->irq_blocked, false);
+	enable_irq(irq);
+	return ret;
+}
+
 static int bcm4377_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+	bool windows_reset;
 	unsigned long flags;
 	int ret;
 
@@ -3363,28 +3586,75 @@ static int bcm4377_resume(struct device *dev)
 	if (ret)
 		return ret;
 
+	windows_reset = bcm4377->windows_reset;
+	bcm4377->windows_reset = false;
+
 	if (bcm4377->wake_armed) {
 		disable_irq_wake(pdev->irq);
 		bcm4377->wake_armed = false;
 	}
 
 	/*
-	 * A real sleep took the function's power: the firmware is gone, and every resume command
-	 * would only time out (two times 2 s inside the system resume). Restore the private BAR0
-	 * windows and mark needs_reset so that neither the close before the firmware boots again
-	 * nor a stray frame can write BAR0 through unconfigured reset windows. Skip the resume
-	 * commands here: bcm4377_power_lost_work() boots the firmware and then resumes the HCI
-	 * core, outside the system resume.
+	 * A cold link (firmware resume, or s2idle where the platform reset the
+	 * radio and cleared private BAR windows) can come back with either the
+	 * boot ROM or the previous firmware live. Establish the boot ROM before
+	 * replacing any rings. The work item uploads firmware and resumes HCI
+	 * after the thaw.
 	 */
-	if (pm_resume_via_firmware() && !bcm4377->dma_window_base) {
+	if ((pm_resume_via_firmware() || windows_reset) &&
+	    !bcm4377->dma_window_base) {
 		bcm4377->quiesced = false;
 		bcm4377->resume_powered = false;
 		bcm4377->needs_reset = true;
-		bcm4377->power_lost = true;
-		bcm4377_init_cfg(bcm4377);
+		bcm4377->rom_ready = false;
+		ret = bcm4377_prepare_sleep_boot(bcm4377);
+		if (ret) {
+			dev_err(dev, "cannot prepare Bluetooth boot ROM after sleep: %d\n", ret);
+			bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable");
+			return ret;
+		}
+		bcm4377->rom_ready = true;
 		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
 		queue_work(system_freezable_wq, &bcm4377->power_lost_work);
 		return 0;
+	}
+
+	/*
+	 * A high-window radio whose private PCI windows were reset during sleep
+	 * may have lost power into its boot ROM (bootstage == 0, RTI == 0) or
+	 * kept its firmware running under PERST. Reboot firmware without an FLR
+	 * when back in boot ROM; otherwise stay on the retained path.
+	 */
+	if (windows_reset) {
+		bool ready = false;
+
+		ret = bcm4377_check_sleep_rom(bcm4377, &ready);
+		if (ret) {
+			bcm4377->quiesced = false;
+			bcm4377->resume_powered = false;
+			dev_err(dev, "cannot check Bluetooth boot ROM after sleep: %d\n", ret);
+			apple_radio_sleep_endpoint_resumed(dev, ret);
+			return ret;
+		}
+		if (ready) {
+			bcm4377->quiesced = false;
+			bcm4377->resume_powered = false;
+			bcm4377->needs_reset = true;
+			bcm4377->rom_ready = true;
+			WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+			queue_work(system_freezable_wq, &bcm4377->power_lost_work);
+			apple_radio_sleep_endpoint_resumed(dev, 0);
+			return 0;
+		}
+	}
+
+	if (!bcm4377_mmio_ready(pdev)) {
+		bcm4377->quiesced = false;
+		bcm4377->resume_powered = false;
+		dev_err(dev,
+			"PCIe device absent or MMIO disabled on resume, skipping BAR0 access\n");
+		apple_radio_sleep_endpoint_resumed(dev, -ENODEV);
+		return -ENODEV;
 	}
 
 	if (bcm4377->quiesced) {
@@ -3420,22 +3690,66 @@ static int bcm4377_resume_noirq(struct device *dev)
 	u32 before, after;
 	int ret;
 
-	if (!apple_radio_sleep_owned(dev) || !pm_resume_via_firmware())
-		return 0;
+	if (pm_resume_via_firmware()) {
+		/* Keep pending MSIs out until normal resume verifies the ROM. */
+		if (!bcm4377->dma_window_base)
+			WRITE_ONCE(bcm4377->irq_blocked, true);
+
+		if (apple_radio_sleep_owned(dev)) {
+			/*
+			 * PERST resets the private BAR windows, which PCI's standard
+			 * saved state does not cover. Restore them before the IRQ
+			 * handler or UNQUIESCE can access the retained controller
+			 * through those windows.
+			 */
+			ret = pci_read_config_dword(bcm4377->pdev,
+						    BCM4377_PCIECFG_BAR0_WINDOW1,
+						    &before);
+			if (!ret)
+				ret = bcm4377_init_cfg(bcm4377);
+			if (!ret)
+				ret = pci_read_config_dword(bcm4377->pdev,
+							    BCM4377_PCIECFG_BAR0_WINDOW1,
+							    &after);
+			if (ret || after != bcm4377->hw->bar0_window1)
+				panic("J713 Bluetooth PCI window restore failed: %d", ret);
+			dev_info(dev, "private PCI windows restored after sleep (%#x -> %#x)\n",
+				 before, after);
+			return 0;
+		}
+
+		/* Low-window controllers restore private config in bcm4377_resume(). */
+		if (!bcm4377->dma_window_base)
+			return 0;
+	}
 
 	/*
-	 * PERST resets the private BAR windows, which PCI's standard saved state
-	 * does not cover. Restore them before the IRQ handler or UNQUIESCE can
-	 * access the retained controller through those windows.
+	 * A sleep that powered off or reset the radio (including s2idle when
+	 * the platform powers the radio off, or an unmanaged high-window
+	 * firmware sleep) clears the private BAR windows that PCI's standard
+	 * saved state does not cover. Leave retained s2idle untouched when
+	 * BAR0_WINDOW1 still holds its programmed value, and skip absent
+	 * endpoints so bcm4377_resume() handles -ENODEV cleanly.
 	 */
 	ret = pci_read_config_dword(bcm4377->pdev, BCM4377_PCIECFG_BAR0_WINDOW1, &before);
-	if (!ret)
-		ret = bcm4377_init_cfg(bcm4377);
+	if (ret || before == U32_MAX || before == bcm4377->hw->bar0_window1)
+		return 0;
+
+	WRITE_ONCE(bcm4377->irq_blocked, true);
+	ret = bcm4377_init_cfg(bcm4377);
 	if (!ret)
 		ret = pci_read_config_dword(bcm4377->pdev, BCM4377_PCIECFG_BAR0_WINDOW1,
 					    &after);
-	if (ret || after != bcm4377->hw->bar0_window1)
-		panic("J713 Bluetooth PCI window restore failed: %d", ret);
+	if (ret > 0)
+		ret = pcibios_err_to_errno(ret);
+	if (!ret && after != bcm4377->hw->bar0_window1)
+		ret = -EIO;
+	if (ret) {
+		dev_err(dev, "private PCI windows not restored after sleep: %d\n", ret);
+		return ret;
+	}
+
+	bcm4377->windows_reset = true;
 	dev_info(dev, "private PCI windows restored after sleep (%#x -> %#x)\n",
 		 before, after);
 	return 0;
@@ -3591,6 +3905,7 @@ MODULE_FIRMWARE("brcm/brcmbt4387*.bin");
 MODULE_FIRMWARE("brcm/brcmbt4387*.ptb");
 MODULE_FIRMWARE("brcm/brcmbt4388*.bin");
 MODULE_FIRMWARE("brcm/brcmbt4388*.ptb");
+MODULE_FIRMWARE("apple/bluetooth-taurus-calibration-bf.bin");
 
 #if IS_ENABLED(CONFIG_BT_HCIBCM4377_KUNIT_TEST)
 #include "hci_bcm4377_test.c"

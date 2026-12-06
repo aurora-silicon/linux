@@ -159,7 +159,7 @@
 			opp-level = <13>;
 		};
 
-		opp-4176000000 {
+		pcluster_opp_4176: opp-4176000000 {
 			opp-hz = /bits/ 64 <4176000000>;
 			opp-level = <14>;
 		};
@@ -234,6 +234,8 @@
 		clpc: performance-controller@1 {
 			compatible = "apple,t8142-clpc";
 			reg = <1>;
+			/* The ANE engine clock follows the P cluster's frequency */
+			apple,ane-cpu-opp = <&pcluster_opp_4176>;
 		};
 	};
 };
@@ -319,9 +321,11 @@
 };
 
 #include "t8142-j704-display.dtsi"
+#include "t8142-j813-gpu.dtsi"
 #include "t8142-j704-peripherals.dtsi"
 #include "t8142-j704-usb.dtsi"
 #include "t8142-j704-avd.dtsi"
+#include "t8142-j813-isp.dtsi"
 #include "t8142-j704-nvme.dtsi"
 #include "t8142-j704-pcie.dtsi"
 #include "t8142-j704-power.dtsi"
@@ -329,6 +333,7 @@
 #include "t8142-j704-hdmi.dtsi"
 #include "t8142-j704-audio.dtsi"
 #include "t8142-j704-usbc-display.dtsi"
+#include "t8142-j813-dpaudio.dtsi"
 
 /* Touch ID uses SPI2, with power on NUB GPIO 36 and data ready on AP GPIO 200. */
 &pmgr {
@@ -378,4 +383,30 @@
 
 &pinctrl_nub {
 	gpio-reserved-ranges = <0 18>, <19 17>, <37 3>;
+};
+
+/ {
+	reserved-memory {
+		/*
+		 * Firmware TEXT region; overwritten from the ADT by Aura Stage 2.
+		 */
+		gpu_fw_text: fw-text {
+			reg = <0x100 0x00e54000 0x0 0x9c000>;
+			no-map;
+		};
+	};
+};
+
+&gpu_opp {
+	/* J704 ADT advertises 14 GPU perf states (J813 has 13); filled by bootloader. */
+	opp13 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; opp-microvolt-sram = <0>; };
+};
+
+&gpu {
+	memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
+			<&uat_l2_pagetables>, <&gfx_data>, <&gfx1_data>,
+			<&gpu_fw_data>, <&gpu_fw_text>;
+	memory-region-names = "ttbs", "pagetables", "handoff",
+			      "shared-l2", "gfx-data", "gfx1-data", "fw-data",
+			      "fw-text";
 };

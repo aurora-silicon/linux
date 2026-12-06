@@ -93,6 +93,7 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 int dcp_get_connector_type(struct platform_device *pdev);
 bool dcp_fw_compat_is_12_x(struct platform_device *pdev);
 bool dcp_fw_compat_is_14_7(struct platform_device *pdev);
+bool dcp_v14_7_is_internal(struct platform_device *pdev);
 bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
 bool dcp_caches_scanout(struct platform_device *pdev);
 bool dcp_panel_edr(struct platform_device *pdev);
@@ -160,7 +161,8 @@ void dcp_set_dimensions(struct apple_dcp *dcp, u64 generation);
 void dcp_panel_read_dimensions(struct apple_dcp *dcp, struct device_node *panel_np);
 void dcp_update_connector_dimensions(struct apple_dcp *dcp,
 				     struct drm_connector *connector);
-/* Must be called from sleepable context; may sleep on 14.7/ext26 mailboxes. */
+/* May sleep on 14.7/ext26 mailboxes; uses atomic sends on other firmware. */
+int dcp_send_message_ret(struct apple_dcp *dcp, u8 endpoint, u64 message);
 void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message);
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
@@ -175,6 +177,9 @@ void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay);
 int dcp_dptx_recover_irq(struct apple_dcp *dcp);
 int dcp_dptx_park(struct apple_dcp *dcp);
 int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port);
+int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port);
+int dcp_fabric_pm_register(void);
+void dcp_fabric_pm_unregister(void);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
@@ -210,6 +215,7 @@ bool apple_t8122_25g83_board(void);
 
 void dcp_typec_hybrid_first_dt(void);
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp);
+void dcp_hdmi_suspend(struct apple_dcp *dcp);
 void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp);
 void dcp_hdmi_disconnect(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);

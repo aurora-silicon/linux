@@ -384,45 +384,81 @@ static int ane_h16_suspend_firmware(struct ane_h16_device *h)
 	return status & BIT(2) ? 0 : -ETIMEDOUT;
 }
 
-/* Reverse of acquisition: perf floor, DARTs, then base, td, mpm, cpu, sys. */
+/*
+ * On cold-sleep platforms, hold the ANE CPU before removing sub-domain power,
+ * power off base, td, mpm and cpu while the DARTs and sys stay powered so any
+ * in-flight DMA still has live translations, then suspend the DARTs and drop
+ * sys last.
+ */
 static void ane_h16_power_down(struct ane_h16_device *h)
 {
 	unsigned int i;
 
 	ane_h16_busy(h, false);
 	ane_h16_irq_wait_set(h, false);
+	if (h->engine_on && !h->boot.soc->sleep_warm && h->boot.build) {
+		h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
+				     h->boot.build->cpu_control, 0);
+		(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
+					  h->boot.build->cpu_control);
+		h->boot.transport_ops->write_barrier(h->boot.ctx);
+		usleep_range(50, 100);
+	}
+	for (i = h->powered; i-- > 1; )
+		pm_runtime_put_sync(h->power[i]);
 	for (i = ARRAY_SIZE(h->dart); i-- > 0; )
 		pm_runtime_put_sync(h->dart[i]);
-	for (i = h->powered; i-- > 0; )
-		pm_runtime_put_sync(h->power[i]);
+	if (h->powered)
+		pm_runtime_put_sync(h->power[0]);
 	WRITE_ONCE(h->engine_on, false);
 	dev_info(h->dev, "H16 ANE: powered down\n");
 }
 
-/* The five domains in order, then the DARTs (their resume restores SID0). */
+/*
+ * Raise sys and confirm it settled with BUSY clear before restoring the DARTs,
+ * then raise cpu, mpm, td and base and confirm each settled before engine MMIO.
+ */
 static int ane_h16_power_up(struct ane_h16_device *h)
 {
-	unsigned int i, j;
+	unsigned int i = 0, j = 0;
 	int ret;
 
-	for (i = 0; i < h->powered; i++) {
-		ret = pm_runtime_resume_and_get(h->power[i]);
-		if (ret < 0)
-			goto power;
+	if (!h->powered)
+		return -ENODEV;
+	ret = pm_runtime_resume_and_get(h->power[0]);
+	if (ret < 0)
+		return ret;
+	ret = apple_pmgr_ps_verify_state(h->power[0], true);
+	if (ret && ret != -EOPNOTSUPP) {
+		dev_err(h->dev, "H16 ANE: sys domain did not settle on (%d)\n", ret);
+		goto power0;
 	}
 	for (j = 0; j < ARRAY_SIZE(h->dart); j++) {
 		ret = pm_runtime_resume_and_get(h->dart[j]);
 		if (ret < 0)
 			goto dart;
 	}
+	for (i = 1; i < h->powered; i++) {
+		ret = pm_runtime_resume_and_get(h->power[i]);
+		if (ret < 0)
+			goto power;
+		ret = apple_pmgr_ps_verify_state(h->power[i], true);
+		if (ret && ret != -EOPNOTSUPP) {
+			dev_err(h->dev, "H16 ANE: domain %u did not settle on (%d)\n", i, ret);
+			i++;
+			goto power;
+		}
+	}
 	WRITE_ONCE(h->engine_on, true);
 	return 0;
+power:
+	while (i-- > 1)
+		pm_runtime_put_sync(h->power[i]);
 dart:
 	while (j--)
 		pm_runtime_put_sync(h->dart[j]);
-power:
-	while (i--)
-		pm_runtime_put_sync(h->power[i]);
+power0:
+	pm_runtime_put_sync(h->power[0]);
 	return ret;
 }
 
@@ -552,7 +588,7 @@ static int ane_h16_genpd_event(struct notifier_block *nb, unsigned long action, 
 	struct ane_h16_genpd *g = container_of(nb, struct ane_h16_genpd, nb);
 	u64 now = ktime_get_boottime_ns();
 
-	if (g == &g->h->genpd[0] && g->h->pwgate) {
+	if (g == &g->h->genpd[g->h->boot.soc->pwgate_domain] && g->h->pwgate) {
 		int ret = ane_h16_pwgate_event(g->h, action);
 
 		if (ret != NOTIFY_OK && ret != NOTIFY_DONE)
@@ -666,7 +702,7 @@ static int ane_h16_power_cycle(struct ane_h16_device *h, bool verify)
 			return ret ?: -EIO;
 		}
 	}
-	if (verify) {
+	if (verify && (!h->genpd[0].added || h->genpd[0].offs == offs[0])) {
 		ret = ane_h16_sys_cycle(h);
 		if (ret) {
 			ret = ane_h16_power_up(h) ?: ret;
@@ -788,16 +824,28 @@ static void ane_h16_unpark(struct ane_h16_device *h)
 		 h->resume_replayed, restarts);
 }
 
+static void ane_h16_wake_put(void *ctx)
+{
+	struct ane_h16_device *h = ctx;
+
+	pm_runtime_mark_last_busy(h->dev);
+	pm_runtime_put_autosuspend(h->dev);
+}
+
 /*
  * A request for a parked engine: runtime PM resumes the device (and its
  * DART suppliers) and its resume callback boots the engine. Called without
- * ane_h16_lock, which the callback takes.
+ * ane_h16_lock, which the callback takes. When @held is non-NULL, hand the
+ * runtime-PM reference to the caller so the engine cannot autosuspend again
+ * before admission completes.
  */
-static int ane_h16_session_wake(void *ctx)
+static int ane_h16_session_wake(void *ctx, bool *held)
 {
 	struct ane_h16_device *h = ctx;
 	int ret;
 
+	if (held)
+		*held = false;
 	if (!READ_ONCE(h->parked))
 		return 0;
 	/* The system is going to sleep or coming back: PM_POST_SUSPEND wakes waiters. */
@@ -820,9 +868,16 @@ static int ane_h16_session_wake(void *ctx)
 		pm_runtime_put_sync_suspend(h->dev);
 		return -EAGAIN;
 	}
-	pm_runtime_mark_last_busy(h->dev);
-	pm_runtime_put_autosuspend(h->dev);
-	return READ_ONCE(h->session.quarantined) ? -EIO : 0;
+	if (READ_ONCE(h->session.quarantined)) {
+		ane_h16_wake_put(h);
+		return -EIO;
+	}
+	if (held) {
+		*held = true;
+		return 0;
+	}
+	ane_h16_wake_put(h);
+	return 0;
 }
 
 /*
@@ -1974,6 +2029,7 @@ static const struct ane_h16_session_ops ane_h16_session_ops = {
 	.log = ane_h16_log,
 	.busy = ane_h16_busy,
 	.wake = ane_h16_session_wake,
+	.wake_put = ane_h16_wake_put,
 	.hung = ane_h16_hung,
 };
 
@@ -2211,7 +2267,7 @@ static int ane_h16_acquire(struct platform_device *pdev, struct ane_h16_device *
 		if (h->pwgate) {
 			h->genpd[h->powered].added =
 				!dev_pm_genpd_add_notifier(pd, &h->genpd[h->powered].nb);
-			if (!i && !h->genpd[h->powered].added) {
+			if (i == h->boot.soc->pwgate_domain && !h->genpd[h->powered].added) {
 				dev_pm_domain_detach(pd, true);
 				return -EBUSY;
 			}

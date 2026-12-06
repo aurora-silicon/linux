@@ -45,9 +45,13 @@ pub(crate) fn compute_units() -> usize {
     hw::sizes::COMPUTE_UNITS
 }
 
-/// Compute commands in flight at most.
+/// Compute commands in flight at most: bounded by retained compute units
+/// (`COMPUTE_UNITS - 1`, leaving one unit for displacement) and `FLIGHTS`.
 pub(crate) fn compute_flights() -> usize {
-    32usize.clamp(1, hw::sizes::FLIGHTS)
+    hw::sizes::COMPUTE_UNITS
+        .saturating_sub(1)
+        .min(hw::sizes::FLIGHTS)
+        .max(1)
 }
 
 /// Render commands in flight at most: bounded by both retained pass slots
@@ -77,16 +81,6 @@ pub(crate) fn resnap_us() -> u32 {
 /// Whether firmware halts are answered with the handshake (else fail-stop).
 pub(crate) fn recovery() -> bool {
     module_parameters::g16_recovery.value() != 0
-}
-
-/// Whether the CDM/VDM stream gates are on.
-pub(crate) fn stream_gate() -> bool {
-    module_parameters::g16_stream_gate.value() != 0
-}
-
-/// Fragment-only render barriers overlap a pipelined render's TA with the prior render's FS.
-pub(crate) fn early_tiling() -> bool {
-    true
 }
 
 /// Fills the generation part of GET_PARAMS group 0.

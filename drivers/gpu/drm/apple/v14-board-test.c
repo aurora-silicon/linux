@@ -238,7 +238,7 @@ static void v14_swap_timestamps_encoding(struct kunit *test)
 	plain = kunit_kzalloc(test, DCP_V14_SWAP_SIZE, GFP_KERNEL);
 	stamped = kunit_kzalloc(test, DCP_V14_SWAP_SIZE, GFP_KERNEL);
 	KUNIT_ASSERT_TRUE(test, plain && stamped);
-	dcp_v14_encode_surface(surface, 3456 * 4, 3456, 2160, true);
+	dcp_v14_encode_surface(surface, DCP_V14_FORMAT_BGRA, 3456 * 4, 3456, 2160, true);
 
 	for (pass = 0; pass < 2; pass++) {
 		const u8 *s = pass ? surface : NULL;
@@ -312,6 +312,21 @@ static void v14_board_j504(struct kunit *test)
 						&known));
 }
 
+static void v14_encode_surface_l10r(struct kunit *test)
+{
+	u8 opaque[DCP_V14_SURFACE_SIZE], alpha[DCP_V14_SURFACE_SIZE];
+
+	dcp_v14_encode_surface(opaque, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1964, true);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(opaque + DCP_V14_SURF_FORMAT),
+			(u32)DCP_V14_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, opaque[DCP_V14_SURF_OPAQUE], 1);
+
+	dcp_v14_encode_surface(alpha, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1964, false);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(alpha + DCP_V14_SURF_FORMAT),
+			(u32)DCP_V14_FORMAT_L10R);
+	KUNIT_EXPECT_EQ(test, alpha[DCP_V14_SURF_OPAQUE], 0);
+}
+
 /*
  * The panel behind the boot framebuffer. The T6030 record has no panel
  * size, so a kept notch (aura chosen.asahi,show-notch=1) is known only from
@@ -347,6 +362,7 @@ static struct kunit_case v14_board_cases[] = {
 	KUNIT_CASE(v14_board_unchanged),
 	KUNIT_CASE(v14_board_swap_timestamps),
 	KUNIT_CASE(v14_swap_timestamps_encoding),
+	KUNIT_CASE(v14_encode_surface_l10r),
 	{}
 };
 

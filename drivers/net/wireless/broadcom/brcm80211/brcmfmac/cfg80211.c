@@ -273,7 +273,7 @@ static struct ieee80211_channel __wl_6ghz_channels[] = {
 	CHAN6G(217),	CHAN6G(221), CHAN6G(225), CHAN6G(229), CHAN6G(233),
 };
 
-struct ieee80211_sband_iftype_data sdata[NUM_NL80211_BANDS];
+static struct ieee80211_sband_iftype_data sdata[NUM_NL80211_BANDS];
 
 /* Band templates duplicated per wiphy. The channel info
  * above is added to the band during setup.
@@ -1726,6 +1726,9 @@ static bool brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 	brcmf_dbg(TRACE, "Enter\n");
 
 	if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state)) {
+		if (vif->wdev.iftype == NL80211_IFTYPE_STATION ||
+		    vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT)
+			brcmf_net_setcarrier(vif->ifp, false);
 		if (bus_up) {
 			brcmf_dbg(INFO, "Call WLC_DISASSOC to stop excess roaming\n");
 			err = brcmf_fil_cmd_data_set(vif->ifp,
@@ -2846,6 +2849,7 @@ brcmf_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &ifp->vif->sme_state);
 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &ifp->vif->sme_state);
+	brcmf_net_setcarrier(ifp, false);
 	cfg80211_disconnected(ndev, reason_code, NULL, 0, true, GFP_KERNEL);
 
 	memcpy(&scbval.ea, &profile->bssid, ETH_ALEN);
@@ -9043,8 +9047,7 @@ static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
 				  IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454);
 		he_6ghz_capa->capa = cpu_to_le16(capa);
 	}
-	band->n_iftype_data = idx;
-	band->iftype_data = data;
+	_ieee80211_set_sband_iftype_data(band, data, idx);
 }
 
 static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)

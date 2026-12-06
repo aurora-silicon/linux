@@ -184,13 +184,6 @@ pub(crate) struct RenderCommand {
     pub(crate) fragment_attachments: KVec<uapi::drm_asahi_attachment>,
 }
 
-impl RenderCommand {
-    /// Whether this render pass is multisampled.
-    pub(crate) fn is_multisampled(&self) -> bool {
-        self.cmd.samples > 1
-    }
-}
-
 /// A validated compute command.
 pub(crate) struct ComputeCommand {
     pub(crate) cmd: uapi::drm_asahi_cmd_compute,
@@ -567,7 +560,7 @@ fn check_geometry(
         .validate_capacity(hw::client::TPC_SIZE, hw::client::TILEMAP_SIZE)
 }
 
-fn render_allowed_flags(early_tiling: bool, gpu_generation: u32) -> u32 {
+fn render_allowed_flags(gpu_generation: u32) -> u32 {
     let gen_flags = if gpu_generation >= 16 {
         FEW_PRIMITIVES
     } else {
@@ -576,12 +569,9 @@ fn render_allowed_flags(early_tiling: bool, gpu_generation: u32) -> u32 {
     PROCESS_EMPTY_TILES
         | DBIAS_IS_INT
         | RSRC_SPEC_HI
+        | FRAGMENT_BARRIERS
+        | STAGE_PREFIXES
         | gen_flags
-        | if early_tiling {
-            FRAGMENT_BARRIERS | STAGE_PREFIXES
-        } else {
-            0
-        }
 }
 
 fn validate_attachments_header(entry: &Entry<'_>) -> Result {
@@ -607,7 +597,6 @@ fn validate_attachment(attachment: &uapi::drm_asahi_attachment, range: &Range<u6
 fn validate_render_entry(
     entry: &Entry<'_>,
     counts: [u32; 2],
-    early_tiling: bool,
     num_clusters: u32,
     gpu_generation: u32,
 ) -> Result<(
@@ -635,7 +624,7 @@ fn validate_render_entry(
         }
     }
     check_render_helpers(cmd)?;
-    let allowed = render_allowed_flags(early_tiling, gpu_generation);
+    let allowed = render_allowed_flags(gpu_generation);
     if cmd.flags & !allowed != 0
         || !(1..=MAX_DIMENSION).contains(&cmd.width_px)
         || !(1..=MAX_DIMENSION).contains(&cmd.height_px)
@@ -1252,19 +1241,7 @@ fn check_render_for(
 ) -> Result {
     check_render_helpers(cmd)?;
     let vm = context.vm;
-    let allowed = PROCESS_EMPTY_TILES
-        | RSRC_SPEC_HI
-        | DBIAS_IS_INT
-        | if gpu_generation >= 16 {
-            FEW_PRIMITIVES
-        } else {
-            uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
-        }
-        | if super::params::early_tiling() {
-            FRAGMENT_BARRIERS | STAGE_PREFIXES
-        } else {
-            0
-        };
+    let allowed = render_allowed_flags(gpu_generation);
     let tile_buffer = u32::from(cmd.sample_size_B)
         * u32::from(cmd.utile_width_px)
         * u32::from(cmd.utile_height_px)
@@ -1499,14 +1476,8 @@ pub(crate) struct ParsedStream {
 
 /// Structurally validates and decodes a command stream in a single pass, before anything is
 /// looked up or device state is consulted.
-pub(crate) fn parse_stream(bytes: &[u8], early_tiling: bool) -> Result<ParsedStream> {
-    parse_stream_for(bytes, early_tiling, 1, 16)
-}
-
-/// [`parse_stream`] parameterized by the GPU's cluster count and hardware generation.
-pub(crate) fn parse_stream_for(
+pub(crate) fn parse_stream(
     bytes: &[u8],
-    early_tiling: bool,
     num_clusters: u32,
     gpu_generation: u32,
 ) -> Result<ParsedStream> {
@@ -1554,7 +1525,6 @@ pub(crate) fn parse_stream_for(
                 let (packet, prefixes, ray_query) = validate_render_entry(
                     &entry,
                     counts,
-                    early_tiling,
                     num_clusters,
                     gpu_generation,
                 )?;
@@ -1792,9 +1762,8 @@ impl Prepared {
                 }
             }
         }
-        let stream_gate = super::params::stream_gate();
-        let need_vdm = vdm_count != 0 && stream_gate;
-        let need_cdm = cdm_count != 0 && stream_gate;
+        let need_vdm = vdm_count != 0;
+        let need_cdm = cdm_count != 0;
         if need_vdm || need_cdm {
             if need_cdm {
                 kernel::task::might_sleep();

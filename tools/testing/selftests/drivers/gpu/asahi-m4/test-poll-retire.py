@@ -65,7 +65,8 @@ const AUX_DRAIN_NS: u64 = 10_000_000;
 const EVENT_RETIRE_POLLS: u32 = 11;
 mod hw {
     pub mod sizes {
-        pub const COMPUTE_PIPES: usize = 8;
+        pub const COMPUTE_PIPES: usize = 16;
+        pub const RENDER_PAIRS: usize = 2;
         pub const COALESCE_WINDOW_US: u32 = 18;
     }
 }
@@ -120,7 +121,7 @@ impl Cell32 {
 }
 
 struct ComputeGraph {
-    fw_stamp: Cell32,
+    user_stamp: Cell32,
 }
 // No `notifier`: the render notifier page is ASC-cached and the host never reads it.
 struct RenderGraph {
@@ -128,7 +129,7 @@ struct RenderGraph {
 }
 struct Graph {
     compute: [ComputeGraph; hw::sizes::COMPUTE_PIPES],
-    render: RenderGraph,
+    render: [RenderGraph; hw::sizes::RENDER_PAIRS],
 }
 
 #[derive(Default)]
@@ -147,6 +148,7 @@ struct Flight {
     computes: u32,
     compute_pipe: u8,
     renders: u32,
+    render_pair: u8,
     target: u32,
     fs_target: u32,
 }
@@ -156,7 +158,7 @@ struct Engine {
     flights: Vec<Flight>,
     pending: Vec<Arc<Job>>,
     target: [u32; hw::sizes::COMPUTE_PIPES],
-    fs_target: u32,
+    fs_target: [u32; hw::sizes::RENDER_PAIRS],
     chan_wait: bool,
     slot_wait: bool,
     short_repoll: bool,
@@ -176,6 +178,7 @@ impl Engine {
 #[derive(Default)]
 struct Events {
     stage_events: u32,
+    stats_events: u32,
     fs_events: u32,
     compute_events: u32,
 }
@@ -325,6 +328,7 @@ struct Firmware {
     retire_on_call: bool,
     unfreeze_on_hang_check: bool,
     drain_stage_delta: u32,
+    drain_stats_delta: u32,
     drain_fs_delta: u32,
     drain_compute_delta: u32,
     coalesce_us: Option<u32>,
@@ -345,18 +349,18 @@ impl Firmware {
             objects: Objects,
             graph: Graph {
                 compute: core::array::from_fn(|_| ComputeGraph {
-                    fw_stamp: Cell32::new(0),
+                    user_stamp: Cell32::new(0),
                 }),
-                render: RenderGraph {
+                render: core::array::from_fn(|_| RenderGraph {
                     user_stamp: [Cell32::new(0), Cell32::new(0)],
-                },
+                }),
             },
             engine: Engine {
                 shared: None,
                 flights: vec![],
                 pending: vec![],
                 target: [0; hw::sizes::COMPUTE_PIPES],
-                fs_target: 0,
+                fs_target: [0; hw::sizes::RENDER_PAIRS],
                 chan_wait: false,
                 slot_wait: false,
                 short_repoll: false,
@@ -377,6 +381,7 @@ impl Firmware {
             retire_on_call: false,
             unfreeze_on_hang_check: false,
             drain_stage_delta: 0,
+            drain_stats_delta: 0,
             drain_fs_delta: 0,
             drain_compute_delta: 0,
             coalesce_us: None,
@@ -433,6 +438,7 @@ impl Firmware {
     fn retire_once(&mut self, done: &mut Completions) -> Result<bool> {
         self.retire_calls += 1;
         self.events.stage_events += self.drain_stage_delta;
+        self.events.stats_events += self.drain_stats_delta;
         self.events.fs_events += self.drain_fs_delta;
         self.events.compute_events += self.drain_compute_delta;
         if self.retire_on_call && !self.engine.flights.is_empty() {
@@ -580,9 +586,10 @@ fn submit_locked_retires_inline_on_reached_stamp_without_full_housekeeping() {
         renders: 0,
         target: 0x100,
         fs_target: 0,
+        render_pair: 0,
     });
     fw.engine.target[0] = 0x100;
-    fw.graph.compute[0].fw_stamp.set(0x100);
+    fw.graph.compute[0].user_stamp.set(0x100);
     fw.retire_on_call = true;
 
     let mut done = vec![];
@@ -608,8 +615,9 @@ fn submit_locked_preserves_evented_when_irq_precedes_receipt() {
         renders: 1,
         target: 0,
         fs_target: 0x100,
+        render_pair: 0,
     });
-    fw.engine.fs_target = 0x100;
+    fw.engine.fs_target[0] = 0x100;
 
     let mut done = vec![];
     shared
@@ -630,8 +638,9 @@ fn submit_locked_preserves_evented_when_irq_precedes_receipt() {
         renders: 1,
         target: 0,
         fs_target: 0x100,
+        render_pair: 0,
     });
-    fw_ta.engine.fs_target = 0x100;
+    fw_ta.engine.fs_target[0] = 0x100;
     fw_ta.drain_stage_delta = 1;
     fw_ta.drain_fs_delta = 0;
     shared_ta
@@ -657,6 +666,7 @@ fn submit_locked_defers_housekeeping_and_arms_short_repoll_on_coalesced_event() 
         renders: 0,
         target: 0x100,
         fs_target: 0,
+        render_pair: 0,
     });
     fw.engine.flights.push(Flight {
         computes: 1,
@@ -664,6 +674,7 @@ fn submit_locked_defers_housekeeping_and_arms_short_repoll_on_coalesced_event() 
         renders: 0,
         target: 0x200,
         fs_target: 0,
+        render_pair: 0,
     });
     fw.engine.target[0] = 0x200;
 
@@ -708,6 +719,7 @@ fn poll_step_defers_active_housekeeping_until_five_ms_and_off_hot_lock() {
         renders: 0,
         target: 0x100,
         fs_target: 0,
+        render_pair: 0,
     });
     fw.engine.target[0] = 0x100;
     let mut retry_tail = false;
@@ -742,6 +754,7 @@ fn run_housekeeping_throttles_auxiliary_ring_drain_while_flights_active() {
         renders: 0,
         target: 0x100,
         fs_target: 0,
+        render_pair: 0,
     });
     let mut done = vec![];
 
@@ -779,8 +792,9 @@ fn ta_only_event_does_not_spin_or_arm_short_repoll() {
         renders: 1,
         target: 0,
         fs_target: 0x100,
+        render_pair: 0,
     });
-    fw.engine.fs_target = 0x100;
+    fw.engine.fs_target[0] = 0x100;
     // Simulate draining a TA (0x70) stage event with no FS (0x71) event and FS stamp unreached.
     fw.drain_stage_delta = 1;
     fw.drain_fs_delta = 0;
@@ -806,8 +820,9 @@ fn fs_event_without_settled_receipt_still_polls_tail_and_sets_short_repoll() {
         renders: 1,
         target: 0,
         fs_target: 0x100,
+        render_pair: 0,
     });
-    fw.engine.fs_target = 0x100;
+    fw.engine.fs_target[0] = 0x100;
     fw.drain_stage_delta = 1;
     fw.drain_fs_delta = 1;
 
@@ -839,6 +854,7 @@ fn concurrent_compute_completion_behind_pending_render_wakes_submit_retire() {
         renders: 1,
         target: 0,
         fs_target: 0x200,
+        render_pair: 0,
     });
     fw.engine.flights.push(Flight {
         computes: 1,
@@ -846,15 +862,16 @@ fn concurrent_compute_completion_behind_pending_render_wakes_submit_retire() {
         renders: 0,
         target: 0x100,
         fs_target: 0,
+        render_pair: 0,
     });
-    fw.engine.fs_target = 0x200;
+    fw.engine.fs_target[0] = 0x200;
     fw.engine.target[0] = 0x100;
     // Render still running, compute reached its stamp.
-    fw.graph.render.user_stamp[1].set(0x100);
-    fw.graph.compute[0].fw_stamp.set(0x100);
+    fw.graph.render[0].user_stamp[1].set(0x100);
+    fw.graph.compute[0].user_stamp.set(0x100);
     assert!(fw.oldest_stamp_reached());
-    assert_eq!(fw.graph.compute[0].fw_stamp.reads.get(), 1);
-    assert_eq!(fw.graph.render.user_stamp[1].reads.get(), 0);
+    assert_eq!(fw.graph.compute[0].user_stamp.reads.get(), 1);
+    assert_eq!(fw.graph.render[0].user_stamp[1].reads.get(), 0);
     assert_eq!(fw.oldest_terminal_events(), Some((Some(0), Some(0))));
 
     // Pipe 1 reaching its stamp behind a pending pipe 0 flight also wakes inline retirement.
@@ -865,6 +882,7 @@ fn concurrent_compute_completion_behind_pending_render_wakes_submit_retire() {
         renders: 0,
         target: 0x200,
         fs_target: 0,
+        render_pair: 0,
     });
     fw2.engine.flights.push(Flight {
         computes: 1,
@@ -872,15 +890,16 @@ fn concurrent_compute_completion_behind_pending_render_wakes_submit_retire() {
         renders: 0,
         target: 0x100,
         fs_target: 0,
+        render_pair: 0,
     });
     fw2.engine.target[0] = 0x200;
     fw2.engine.target[1] = 0x100;
-    fw2.graph.compute[0].fw_stamp.set(0x100);
-    fw2.graph.compute[1].fw_stamp.set(0x100);
+    fw2.graph.compute[0].user_stamp.set(0x100);
+    fw2.graph.compute[1].user_stamp.set(0x100);
     assert!(fw2.oldest_stamp_reached());
-    assert_eq!(fw2.graph.compute[0].fw_stamp.reads.get(), 1);
-    assert_eq!(fw2.graph.compute[1].fw_stamp.reads.get(), 1);
-    assert_eq!(fw2.graph.render.user_stamp[1].reads.get(), 0);
+    assert_eq!(fw2.graph.compute[0].user_stamp.reads.get(), 1);
+    assert_eq!(fw2.graph.compute[1].user_stamp.reads.get(), 1);
+    assert_eq!(fw2.graph.render[0].user_stamp[1].reads.get(), 0);
 }
 
 #[test]
@@ -893,13 +912,14 @@ fn oldest_stamp_reached_skips_inactive_class_wc_reads() {
         renders: 0,
         target: 0x200,
         fs_target: 0,
+        render_pair: 0,
     });
     fc.engine.target[0] = 0x200;
-    fc.graph.compute[0].fw_stamp.set(0x100);
+    fc.graph.compute[0].user_stamp.set(0x100);
     assert!(!fc.oldest_stamp_reached());
-    assert_eq!(fc.graph.compute[0].fw_stamp.reads.get(), 1);
-    assert_eq!(fc.graph.compute[1].fw_stamp.reads.get(), 0);
-    assert_eq!(fc.graph.render.user_stamp[1].reads.get(), 0);
+    assert_eq!(fc.graph.compute[0].user_stamp.reads.get(), 1);
+    assert_eq!(fc.graph.compute[1].user_stamp.reads.get(), 0);
+    assert_eq!(fc.graph.render[0].user_stamp[1].reads.get(), 0);
 
     // Render-only workload never reads compute fw_stamp.
     let mut fr = Firmware::new();
@@ -909,13 +929,14 @@ fn oldest_stamp_reached_skips_inactive_class_wc_reads() {
         renders: 1,
         target: 0,
         fs_target: 0x200,
+        render_pair: 0,
     });
-    fr.engine.fs_target = 0x200;
-    fr.graph.render.user_stamp[1].set(0x100);
+    fr.engine.fs_target[0] = 0x200;
+    fr.graph.render[0].user_stamp[1].set(0x100);
     assert!(!fr.oldest_stamp_reached());
-    assert_eq!(fr.graph.compute[0].fw_stamp.reads.get(), 0);
-    assert_eq!(fr.graph.compute[1].fw_stamp.reads.get(), 0);
-    assert_eq!(fr.graph.render.user_stamp[1].reads.get(), 1);
+    assert_eq!(fr.graph.compute[0].user_stamp.reads.get(), 0);
+    assert_eq!(fr.graph.compute[1].user_stamp.reads.get(), 0);
+    assert_eq!(fr.graph.render[0].user_stamp[1].reads.get(), 1);
 }
 
 #[test]
@@ -928,9 +949,10 @@ fn poll_step_skips_publish_when_pending_blocked_and_nothing_retired() {
         renders: 1,
         target: 0,
         fs_target: 0x100,
+        render_pair: 0,
     });
     fw.engine.pending.push(Arc::new(Job { id: 2 }));
-    fw.engine.fs_target = 0x100;
+    fw.engine.fs_target[0] = 0x100;
     fw.drain_stage_delta = 1;
     let mut retry_tail = false;
     let mut deferred = false;
@@ -997,8 +1019,9 @@ fn pending_slot_wait_arms_short_repoll_without_breaking_ta_only_or_frozen() {
         renders: 11,
         target: 0,
         fs_target: 0x100,
+        render_pair: 0,
     });
-    fw.engine.fs_target = 0x100;
+    fw.engine.fs_target[0] = 0x100;
     let mut retry_tail = false;
     let mut deferred = false;
     let mut done = vec![];
@@ -1052,8 +1075,9 @@ fn held_wait_spins_stage_events_and_repolls_soon_until_a_retirement() {
         renders: 2,
         target: 0,
         fs_target: 0x200,
+        render_pair: 0,
     });
-    fw.engine.fs_target = 0x200;
+    fw.engine.fs_target[0] = 0x200;
     fw.engine.pending.push(Arc::new(Job { id: 2 }));
     fw.drain_stage_delta = 1;
     let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
@@ -1097,8 +1121,9 @@ fn ta_only_irq_stays_non_terminal_without_a_held_job() {
         renders: 4,
         target: 0,
         fs_target: 0x400,
+        render_pair: 0,
     });
-    fw.engine.fs_target = 0x400;
+    fw.engine.fs_target[0] = 0x400;
     fw.engine.pending.push(Arc::new(Job { id: 2 }));
     fw.drain_stage_delta = 1;
     fw.drain_fs_delta = 0;
@@ -1112,6 +1137,172 @@ fn ta_only_irq_stays_non_terminal_without_a_held_job() {
     assert_eq!(fw.publish_checked_calls, 0);
     assert!(!retry_tail);
     assert!(!fw.engine.short_repoll);
+}
+
+#[test]
+fn non_recovery_stats_event_does_not_spin_or_arm_short_repoll() {
+    // Non-recovery statistics records on EP 0x20 carry no terminal completion and must not
+    // trigger the 45 us receipt-tail spin or 8 us short_repoll on either render or compute
+    // flights, nor restore `evented` / kick `poll_now()` from `submit_locked()`.
+    CLOCK.with(|c| c.set(100_000));
+    for (computes, renders) in [(0, 1), (1, 0)] {
+        let mut fw = Firmware::new();
+        fw.engine.flights.push(Flight {
+            computes,
+            compute_pipe: 0,
+            renders,
+            target: if computes != 0 { 0x100 } else { 0 },
+            fs_target: if renders != 0 { 0x100 } else { 0 },
+            render_pair: 0,
+        });
+        fw.engine.target[0] = if computes != 0 { 0x100 } else { 0 };
+        fw.engine.fs_target[0] = if renders != 0 { 0x100 } else { 0 };
+        fw.drain_stats_delta = 1;
+
+        let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+        assert!(fw
+            .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+            .unwrap());
+        assert!(!retry_tail);
+        assert!(!fw.engine.short_repoll);
+
+        // Recovery pending still disables non-terminal suppression.
+        fw.recovery.pending = true;
+        assert!(fw
+            .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+            .unwrap());
+        assert!(retry_tail);
+    }
+
+    let shared = Shared::new();
+    shared.evented.store(true, Ordering::Release);
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+    fw.drain_stats_delta = 1;
+    let mut done = vec![];
+    shared
+        .submit_locked(&mut fw, Arc::new(Job { id: 2 }), &mut done)
+        .unwrap();
+    assert!(!shared.evented.load(Ordering::Acquire));
+    assert_eq!(shared.rearm_soon.get(), 0);
+    assert_eq!(shared.poll_now_calls.get(), 0);
+}
+
+#[test]
+fn empty_ring_irq_after_non_evented_ta_drain_still_retries_receipt_tail() {
+    // An EP 0x20 kick carries only a boolean wake with no event-record correlation: if a
+    // non-evented timer poll drains TA while a render remains active and a terminal IRQ then
+    // arrives before its receipt/stamp become visible, both `poll_step()` and `submit_locked()`
+    // must preserve the receipt-tail retry rather than consuming an uncorrelated hint.
+    CLOCK.with(|c| c.set(100_000));
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+
+    // Pass 1: timer (!evented) drains TA (0x70) while the render remains active.
+    fw.drain_stage_delta = 1;
+    let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+
+    // Pass 2: an ambiguous empty-ring EP 0x20 kick arrives with receipt/stamp still pending ->
+    // must still enter the receipt-tail spin (step 0) and arm short_repoll on tail exhaustion.
+    fw.drain_stage_delta = 0;
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(retry_tail);
+
+    retry_tail = false;
+    assert!(fw
+        .poll_step(true, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(!retry_tail);
+    assert!(fw.engine.short_repoll);
+
+    // submit_locked() must likewise preserve `evented` on an empty-ring wake after a timer TA
+    // drain so `poll_now()` still runs the receipt-tail check.
+    fw.engine.short_repoll = false;
+    fw.drain_stage_delta = 1;
+    assert!(fw
+        .poll_step(false, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    fw.drain_stage_delta = 0;
+    let shared = Shared::new();
+    shared.evented.store(true, Ordering::Release);
+    shared
+        .submit_locked(&mut fw, Arc::new(Job { id: 2 }), &mut done)
+        .unwrap();
+    assert!(shared.evented.load(Ordering::Acquire));
+    assert_eq!(shared.poll_now_calls.get(), 1);
+}
+
+#[test]
+fn in_progress_terminal_tail_spin_is_not_aborted_by_concurrent_ta_or_stats() {
+    // Once step 0 commits to a terminal receipt-tail spin (`tail < EVENT_RETIRE_POLLS`), a
+    // pipelined flight's TA or non-recovery stats record arriving during the tail must neither
+    // cancel the remaining tail retries nor suppress `short_repoll` when the tail exhausts.
+    CLOCK.with(|c| c.set(100_000));
+    let mut fw = Firmware::new();
+    fw.engine.flights.push(Flight {
+        computes: 0,
+        compute_pipe: 0,
+        renders: 1,
+        target: 0,
+        fs_target: 0x100,
+        render_pair: 0,
+    });
+    fw.engine.fs_target[0] = 0x100;
+
+    // Step 0: FS event drained, receipt still settling -> enter tail spin.
+    fw.drain_stage_delta = 1;
+    fw.drain_fs_delta = 1;
+    let (mut retry_tail, mut deferred, mut done) = (false, false, vec![]);
+    assert!(fw
+        .poll_step(true, EVENT_RETIRE_POLLS, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(retry_tail);
+
+    // Step 1 (tail < EVENT_RETIRE_POLLS): concurrent TA event arrives -> keep spinning.
+    retry_tail = false;
+    fw.drain_stage_delta = 1;
+    fw.drain_fs_delta = 0;
+    assert!(fw
+        .poll_step(
+            true,
+            EVENT_RETIRE_POLLS - 1,
+            &mut retry_tail,
+            &mut deferred,
+            &mut done,
+        )
+        .unwrap());
+    assert!(retry_tail);
+
+    // Final step (tail == 0): concurrent non-recovery stats arrives -> still arm short_repoll.
+    retry_tail = false;
+    fw.drain_stage_delta = 0;
+    fw.drain_stats_delta = 1;
+    assert!(fw
+        .poll_step(true, 0, &mut retry_tail, &mut deferred, &mut done)
+        .unwrap());
+    assert!(!retry_tail);
+    assert!(fw.engine.short_repoll);
 }
 
 #[test]
@@ -1134,8 +1325,9 @@ fn submit_locked_repolls_soon_when_its_publication_leaves_a_paced_job() {
             renders: 1,
             target: 0,
             fs_target: 0x100,
+            render_pair: 0,
         });
-        fw.engine.fs_target = 0x100;
+        fw.engine.fs_target[0] = 0x100;
         fw.engine.frozen = frozen;
         fw.publish_waits = Some((slot_wait, held_wait));
         let mut done = vec![];
@@ -1161,6 +1353,7 @@ fn submit_locked_and_poll_step_micro_coalesce_busy_horizons() {
         renders: 0,
         target: 0x200,
         fs_target: 0,
+        render_pair: 0,
     });
     fw.engine.target[0] = 0x200;
     fw.coalesce_us = Some(18);
@@ -1217,12 +1410,25 @@ mod event_drain_test {
     const STATE_WRITE: usize = 0x40;
     const RING_SLOTS: u32 = 128;
     const RECORD_WORDS: usize = 18;
-    const COMPUTE_PIPES: usize = 8;
-    const STAGE_COUNT: usize = 2 + COMPUTE_PIPES;
+    const COMPUTE_PIPES: usize = 16;
+    mod sizes {
+        pub const COMPUTE_PIPES: usize = 16;
+        pub const RENDER_PAIRS: usize = 2;
+        pub const STAGES: usize = 2 + COMPUTE_PIPES + 2 * (RENDER_PAIRS - 1);
+        pub const fn render_stage(pair: usize, stage: usize) -> usize {
+            if pair == 0 { stage } else { 2 + COMPUTE_PIPES + 2 * (pair - 1) + stage }
+        }
+    }
+    const STAGE_COUNT: usize = sizes::STAGES;
     mod compute {
         pub const EVENT: u32 = 15;
     }
+    mod render_pair {
+        pub const TA_EVENT: u32 = 0x70;
+    }
     const COMPUTE_EVENT_MASK: u32 = ((1u32 << COMPUTE_PIPES) - 1) << compute::EVENT;
+    const RENDER_EVENT_MASK: u32 =
+        ((1u32 << (2 * sizes::RENDER_PAIRS)) - 1) << (render_pair::TA_EVENT % 32);
     mod rings {
         pub const EVENT_RECORD: usize = 0x48;
     }
@@ -1307,6 +1513,7 @@ mod event_drain_test {
     #[derive(Default)]
     struct Events {
         stage_events: u32,
+        stats_events: u32,
         ta_events: u32,
         fs_events: u32,
         compute_events: u32,
@@ -1387,6 +1594,37 @@ mod event_drain_test {
     }
 
     #[test]
+    fn event_drain_decodes_render_pair_1_events() {
+        // Render pair 1 posts TA 0x72 (word 4 bit 18) and FS 0x73 (bit 19); both land
+        // in their own stage cells after the compute pipes, and FS counts as a terminal event.
+        let ring = Ring::new();
+        let mut r0 = [0u32; RECORD_WORDS];
+        r0[0] = 1;
+        r0[4] = 1 << 18;
+        let mut r1 = [0u32; RECORD_WORDS];
+        r1[0] = 1;
+        r1[4] = (1 << 19) | (1 << 17);
+        let mut r2 = [0u32; RECORD_WORDS];
+        r2[0] = 1;
+        r2[4] = 1 << 20;
+        ring.put_record(0, &r0);
+        ring.put_record(1, &r1);
+        ring.put_record(2, &r2);
+        ring.set_indices(0, 3);
+        let mut ev = Events::default();
+        ev.drain(&device::Device, &ring).unwrap();
+        assert_eq!(sizes::render_stage(1, 0), 2 + COMPUTE_PIPES);
+        assert_eq!(ev.event_ns[0], 0);
+        assert_eq!(ev.event_ns[1], 12345);
+        assert_eq!(ev.event_ns[sizes::render_stage(1, 0)], 12345);
+        assert_eq!(ev.event_ns[sizes::render_stage(1, 1)], 12345);
+        // 0x74 names no configured pair.
+        assert_eq!(ev.stage_events, 3);
+        assert_eq!(ev.fs_events, 2);
+        assert_eq!(ev.compute_events, 0);
+    }
+
+    #[test]
     fn event_drain_flushes_progress_on_mid_burst_error() {
         let ring = Ring::new();
         let mut r0 = [0u32; RECORD_WORDS];
@@ -1421,6 +1659,7 @@ mod event_drain_test {
         let mut ev = Events::default();
         ev.drain_statistics(&device::Device, &ring).unwrap();
         assert_eq!(ev.recovery_statistics, 1);
+        assert_eq!(ev.stats_events, 2);
         assert!(ev.last_statistics.is_some());
         assert_eq!(ring.read_idx(), 3);
         assert_eq!(ring.state.writes.get(), 1);
@@ -1813,7 +2052,7 @@ for command in [
     json.dumps(
         {
             'passed': True,
-            'tests': 25,
+            'tests': 26,
             'cpu_only': True,
             'hardware_execution': False,
             'scope': 'Verbatim production submit_locked inline retirement and poll_step TA-only non-spin logic.',

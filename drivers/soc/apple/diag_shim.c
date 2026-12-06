@@ -426,6 +426,9 @@ static ssize_t restore_show(struct device *dev, struct device_attribute *attr,
 	case SEP_DIAG_RESTORE_UNPROVEN:
 		state = "unproven";
 		break;
+	case SEP_DIAG_RESTORE_REFUSED:
+		state = "refused";
+		break;
 	default:
 		state = "unknown";
 		break;

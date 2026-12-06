@@ -25,10 +25,16 @@ this is not GPU execution. Checks:
   BASE's reuse limited to met fences.
 - Source rules: every accessor that hands the address to the firmware marks it,
   and only the release path of `retain_linked_work` marks it released.
-- Cache policy (linux#3170 and its G17P follow-up): records the host rewrites
-  in place (render queue records, the compute graph, M5 scheduler pages) stay
-  uncached on every G17; work nodes and compute descriptors are uncached on M5
-  and keep their firmware-cached prefix on G17P.
+- Cache policy (linux#3170 and its G17P follow-ups): records the host rewrites
+  in place (the compute graph, M5 scheduler pages) stay uncached on every G17;
+  work nodes and compute descriptors are uncached on M5 and keep their
+  firmware-cached prefix on G17P. Render queue records are uncached on M5 and
+  firmware-cached on G17P, where the host never stores to one after a kick
+  named it: another context gets a new graph instead of a retargeted one, the
+  work slot is written only before the graph's first kick, and the context's
+  render channel keeps that slot. Cached queue-state backing stays mapped until
+  firmware stop under either release policy; a full family falls back to fresh
+  uncached allocations.
 
 `--mutation` applies one known-bad change to the compiled copy; the run must
 then fail.
@@ -78,8 +84,18 @@ MUTATIONS = {
     'm5-cached-nodes': ('policy-context', 'if alloc.uat.is_m5() { 0 } else { UAT_PGSZ }', 'UAT_PGSZ'),
     # M5 compute descriptors are firmware-cached again.
     'm5-cached-descriptors': ('policy-compute', 'if alloc.uat.is_m5() { 0 } else { size }', 'size'),
-    # Render queue records, which the host retargets in place, are firmware-cached again.
-    'cached-queue-records': ('policy-memory', 'GRAPH_SIZE,\n            0,\n', 'GRAPH_SIZE,\n            0x8000,\n'),
+    # M5 render queue records are firmware-cached.
+    'm5-cached-queue-records': ('policy-memory', 'if m5 { 0 } else { RECORD_BYTES }', 'RECORD_BYTES'),
+    # G17P render queue records lose their cached records (the linux#3170 q4 cost on J700).
+    'uncached-g17p-queue-records': ('policy-memory', 'if m5 { 0 } else { RECORD_BYTES }', '0'),
+    # The G17P work slot is stored again on every publication.
+    'rebound-work-slot': ('policy-memory', 'Some(bound) if bound != slot => return Err(EINVAL),\n'
+                          '            Some(_) => {}\n            None => {', '_ => {'),
+    # A context of the same VM keeps the pair's graph, so its records are retargeted.
+    'retarget-same-vm': ('policy-prepare', 'let foreign = !Arc::ptr_eq(pair.context(), &self.context);',
+                         'let foreign = !Arc::ptr_eq(pair.context().status(), self.context.status());'),
+    # The render channel ignores the work slot the records carry.
+    'unbound-channel': ('policy-render', 'let required = self.memory.graph.work_slot;', 'let required = None;'),
     # G17P work nodes lose their cached prefix (the linux#3170 light-submission cost).
     'uncached-g17p-nodes': ('policy-context', 'if alloc.uat.is_m5() { 0 } else { UAT_PGSZ }', '0'),
 }
@@ -200,7 +216,7 @@ thread_local! {
 }
 
 /// A firmware object: `id` is unique per allocation, the mapping is its address.
-pub struct KernelObject { pub id: u64, pub mapping: Option<mmu::KernelMapping>, bytes: Vec<u8> }
+pub struct KernelObject { pub charge: Option<u64>, pub id: u64, pub mapping: Option<mmu::KernelMapping>, bytes: Vec<u8> }
 impl KernelObject {
     pub fn size(&self) -> usize { self.bytes.len() }
     pub fn bytes_mut(&mut self) -> &mut [u8] { &mut self.bytes }
@@ -221,12 +237,12 @@ pub fn forget_unmapped() {
 /// The control-ring witness when `id` was unmapped.
 pub fn unmapped_at(id: u64) -> Option<u64> { UNMAPPED_AT.with(|u| u.borrow().get(&id).copied()) }
 
-pub struct Allocator<'a> { pub next: &'a Cell<u64> }
+pub struct Allocator<'a> { pub client: Option<u64>, pub next: &'a Cell<u64> }
 impl Allocator<'_> {
     pub fn kernel(&self, size: usize, _align: u64, _prot: mmu::Prot, _cpu: impl Sized) -> Result<KernelObject> {
         let id = self.next.get();
         self.next.set(id + 1);
-        Ok(KernelObject { id, mapping: Some(mmu::KernelMapping { iova: id << 20 }), bytes: vec![0xa5; size] })
+        Ok(KernelObject { charge: self.client, id, mapping: Some(mmu::KernelMapping { iova: id << 20 }), bytes: vec![0xa5; size] })
     }
 }
 
@@ -287,6 +303,8 @@ pub fn geometry(family: usize, variant: usize) -> (usize, usize) {
     match family {
         0 if variant == 3 => (2 * page, page),
         1 => (2 * page, page),
+        // Compare reusable queue state with BASE. cached_queue_lifetimes covers cached records.
+        2 => (page, 0),
         _ => (page, page),
     }
 }
@@ -330,7 +348,7 @@ macro_rules! driver {
         pub fn differential(ops: &[crate::Op], after_release: bool) -> Vec<String> {
             crate::channel::set(0, 0);
             let next = Cell::new(1);
-            let alloc = Allocator { next: &next };
+            let alloc = Allocator { client: None, next: &next };
             let pool = $new(after_release);
             let mut live: Vec<Vec<PooledObject>> = (0..5).map(|_| Vec::new()).collect();
             let mut trace = Vec::new();
@@ -399,7 +417,8 @@ pub mod now {
     fn fence(pool: &Pool, family: Family, id: u64) -> Option<u64> {
         let inner = pool.inner.lock();
         let begin = family as usize * POOL_SLOTS;
-        inner.returned[begin..begin + POOL_SLOTS].iter().flatten().find(|e| e.object.id == id).map(|e| e.fence)
+        inner.returned[begin..begin + POOL_SLOTS].iter().flatten()
+            .find(|e| e.object.id == id).and_then(|e| e.fence)
     }
 
     fn returns(pool: &Pool) -> [u64; 3] {
@@ -409,10 +428,28 @@ pub mod now {
 
     /// Uncached pooled objects (`prefix == 0`) skip `set_fw_cached_prefix` while keeping
     /// their pool lease, fence, return mark, reuse zeroing and retention until stop.
+    pub fn client_pool_retirement() {
+        let next = Cell::new(1);
+        let a = Allocator { client: Some(1), next: &next };
+        let b = Allocator { client: Some(2), next: &next };
+        let pool = Pool::new(false).unwrap();
+        crate::forget_unmapped();
+        crate::channel::set(3, 3);
+        let original = work_state(&pool, &a);
+        let id = original.id;
+        drop(original);
+        assert!(!unmapped(id));
+        crate::channel::set(4, 4);
+        let new = work_state(&pool, &b);
+        assert_eq!(new.charge, b.client);
+        assert_ne!(new.id, id);
+        assert!(unmapped(id));
+    }
+
     pub fn uncached_pooled() {
         for after_release in [true, false] {
             let next = Cell::new(1);
-            let alloc = Allocator { next: &next };
+            let alloc = Allocator { client: None, next: &next };
             let pool = Pool::new(after_release).unwrap();
             crate::forget_unmapped();
             crate::channel::set(5, 3);
@@ -455,10 +492,45 @@ pub mod now {
         println!("uncached pooled: prefix == 0 skips firmware caching while keeping fencing, reuse and retention");
     }
 
+    /// A new graph gets fresh backing even after the previous owner's control fence.
+    pub fn cached_queue_lifetimes() {
+        for after_release in [true, false] {
+            crate::forget_unmapped();
+            crate::channel::set(0, 0);
+            let next = Cell::new(1);
+            let alloc = Allocator { client: None, next: &next };
+            let pool = Pool::new(after_release).unwrap();
+            let mut cached = Vec::new();
+            let page = mmu::UAT_PGSZ;
+            for generation in 0..=POOL_SLOTS {
+                let queues = pool.allocate(&alloc, Family::QueueState, 2 * page, page,
+                                           0, CpuMap::WriteCombined).unwrap();
+                for &(id, va) in &cached {
+                    assert!(!unmapped(id), "cached queue unmapped before firmware stop");
+                    assert_ne!(id, queues.id,
+                               "cached queue backing reused, after_release={after_release}");
+                    assert_ne!(va, queues.gpu_va(), "cached queue address reused");
+                }
+                if generation < POOL_SLOTS {
+                    assert!(queues.lease.is_some());
+                    cached.push((queues.id, queues.gpu_va()));
+                } else {
+                    assert!(queues.lease.is_none(), "capacity must fall back to uncached queues");
+                }
+                drop(queues);
+                crate::channel::publish();
+                crate::channel::consume(1);
+            }
+            pool.stop_after_firmware();
+            assert!(cached.iter().all(|&(id, _)| unmapped(id)));
+        }
+        println!("cached queues: distinct backing until firmware stop under both fence policies");
+    }
+
     /// Each return class decides the fence; reuse never waits on a met fence.
     pub fn return_classes() {
         let next = Cell::new(1);
-        let alloc = Allocator { next: &next };
+        let alloc = Allocator { client: None, next: &next };
         let pool = Pool::new(true).unwrap();
         // Three records published, two of them consumed.
         crate::channel::set(3, 1);
@@ -546,7 +618,7 @@ pub mod now {
                 let what = format!("{family:?}, after_release {after_release}");
                 let line = format!("cached_objects_{} ", family as usize);
                 let next = Cell::new(1);
-                let alloc = Allocator { next: &next };
+                let alloc = Allocator { client: None, next: &next };
                 let pool = Pool::new(after_release).unwrap();
                 let get = || match family {
                     Family::WorkState => work_state(&pool, &alloc),
@@ -620,7 +692,7 @@ pub mod now {
 
             // An uncached object kept until stop leaves the deferred list alone.
             let next = Cell::new(1);
-            let alloc = Allocator { next: &next };
+            let alloc = Allocator { client: None, next: &next };
             let pool = Pool::new(after_release).unwrap();
             crate::forget_unmapped();
             crate::channel::set(10, 7);
@@ -653,7 +725,7 @@ pub mod now {
     pub fn model(seed: u64, steps: usize) {
         crate::channel::set(0, 0);
         let next = Cell::new(1);
-        let alloc = Allocator { next: &next };
+        let alloc = Allocator { client: None, next: &next };
         let pool = Pool::new(true).unwrap();
         crate::forget_unmapped();
         let mut rng = crate::Rng(seed);
@@ -683,7 +755,7 @@ pub mod now {
                         let inner = pool.inner.lock();
                         let begin = Family::WorkState as usize * POOL_SLOTS;
                         (inner.reserved[1], inner.returned[begin..begin + POOL_SLOTS].iter().flatten()
-                            .any(|e| e.fence <= witnessed))
+                            .any(|e| e.ready(witnessed)))
                     };
                     let object = work_state(&pool, &alloc);
                     match expected.remove(&object.id) {
@@ -774,6 +846,7 @@ pub mod now {
         pub mod mmu { pub struct ContextHold; }
         pub struct QosLease;
         pub struct WorkStorage { pub object: PooledObject }
+        pub struct Kill;
 @PAGES@
         pub struct Context {
             work: Arc<Mutex<WorkStorage>>,
@@ -783,6 +856,7 @@ pub mod now {
             scheduler: Arc<SchedulerStorage>,
             hold: Arc<mmu::ContextHold>,
             qos: Arc<QosLease>,
+            kill: Arc<Kill>,
             /// The work-list head the firmware left.
             head: Cell<[u64; 2]>,
         }
@@ -803,7 +877,7 @@ pub mod now {
             let (id, work_base, work_mark) = (object.id, object.gpu_va(), object.return_mark());
             let context = Arc::new(Context {
                 work: Arc::new(Mutex::new(WorkStorage { object })), work_base, work_mark, exposure,
-                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease),
+                scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease), kill: Arc::new(Kill),
                 head: Cell::new([0, work_base + (UAT_PGSZ + 0x400) as u64]),
             });
             (context, id)
@@ -812,7 +886,7 @@ pub mod now {
         pub fn accessors() {
             for after_release in [true, false] {
                 let next = Cell::new(1);
-                let alloc = Allocator { next: &next };
+                let alloc = Allocator { client: None, next: &next };
                 let pool = Pool::new(after_release).unwrap();
                 crate::forget_unmapped();
                 crate::channel::set(6, 4);
@@ -879,7 +953,7 @@ pub mod now {
             for after_release in [true, false] {
                 let what = format!("after_release {after_release}");
                 let next = Cell::new(1);
-                let alloc = Allocator { next: &next };
+                let alloc = Allocator { client: None, next: &next };
                 let pool = Pool::new(after_release).unwrap();
                 crate::forget_unmapped();
                 crate::channel::set(10, 7);
@@ -931,6 +1005,8 @@ pub mod now {
 }
 
 fn main() {
+    now::client_pool_retirement();
+    now::cached_queue_lifetimes();
     now::uncached_pooled();
     now::return_classes();
     now::full_family();
@@ -1003,7 +1079,7 @@ def source_rules(context, observation, tree):
     print('source: records and commands mark the work state; only a consumed empty-list release releases it')
 
 
-def cache_policy(context, compute, memory):
+def cache_policy(context, compute, memory, render, prepare):
     """The firmware-cached prefix each pooled G17 object family gets. Returns the failures."""
     failures = []
 
@@ -1024,8 +1100,24 @@ def cache_policy(context, compute, memory):
          'compute graph uncached')
     if 'Family::QueueState' in compute:
         failures.append('compute graph not pooled')
-    # Render queue records, retargeted and bound to work slots in place, stay uncached.
-    need(memory, r'Family::QueueState,\s*GRAPH_SIZE,\s*0,\s*prot,', 'render queue records uncached')
+    # Render queue records: uncached on M5, the record pages cached on G17P.
+    need(memory, r'Family::QueueState,\s*graph_size,\s*if m5 \{ 0 \} else \{ RECORD_BYTES \},\s*prot,',
+         'render queue records: M5 uncached, G17P cached')
+    # A G17P record is never stored to after a kick named it. The work slot is stored only
+    # while the graph has none, and a different one is refused.
+    slot = block(memory, 'pub(super) fn bind_work_slot(')
+    need(slot, r'Some\(bound\) if bound != slot => return Err\(EINVAL\),\s*Some\(_\) => \{\}\s*None => \{'
+         r'[^}]*\+ WORK_SLOT\)\?\s*\.store\(slot, Ordering::Relaxed\);\s*\}\s*'
+         r'self\.graph\.work_slot = Some\(slot\);',
+         'render work slot stored only before the first kick')
+    if len(re.findall(r'WORK_SLOT\)', memory)) != 1 or 'write_unaligned' in memory:
+        failures.append('render queue records stored outside the first work-slot binding')
+    # Only the same context keeps a graph; any other gets new records.
+    need(prepare, r'let foreign = !Arc::ptr_eq\(pair\.context\(\), &self\.context\);', 'new graph per context')
+    need(render, r'let keep_graph = Arc::ptr_eq\(self\.context\(\), &context\);', 'graph kept per context')
+    # The render channel of a pair keeps the slot its records carry.
+    need(render, r'let required = self\.memory\.graph\.work_slot;\s*'
+         r'let work_slot = work\.render_channel\(self\.slot, required,', 'render channel keeps the work slot')
     return failures
 
 
@@ -1042,20 +1134,26 @@ def main():
                           check=True, capture_output=True, text=True).stdout
     # BASE's decisions with reuse limited to met fences: a full family never overruns.
     base = replace(base_text, 'Some((index, _, ready)) if ready || !room => {', 'Some((index, _, ready)) if ready => {')
+    # BASE predates uncached queue state. A zero prefix keeps its lease and needs no conversion.
+    base = replace(base, 'if !reserved {\n            return Ok(result);',
+                   'if !reserved || prefix == 0 {\n            return Ok(result);')
     source_rules(ctx, observation, DRIVER)
 
     policy = {'context': ctx, 'compute': (DRIVER / 'g17/queue/compute.rs').read_text(),
-              'memory': (DRIVER / 'g17/queue/render/memory.rs').read_text()}
+              'memory': (DRIVER / 'g17/queue/render/memory.rs').read_text(),
+              'render': (DRIVER / 'g17/queue/render.rs').read_text(),
+              'prepare': (DRIVER / 'g17/runtime/render/prepare.rs').read_text()}
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         where, old, new = MUTATIONS[args.mutation]
         policy[where[len('policy-'):]] = replace(policy[where[len('policy-'):]], old, new)
-    failures = cache_policy(policy['context'], policy['compute'], policy['memory'])
+    failures = cache_policy(policy['context'], policy['compute'], policy['memory'], policy['render'],
+                            policy['prepare'])
     for failure in failures:
         print(f'FAIL line 0: cache policy: {failure}')
     if failures:
         return 1
-    print('cache policy: in-place rewritten records uncached everywhere; work nodes and compute descriptors '
-          'uncached on M5 and cached on G17P')
+    print('cache policy: in-place rewritten records uncached everywhere; work nodes, compute descriptors and '
+          'render queue records uncached on M5 and cached on G17P, render records never rewritten')
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         return 0
 

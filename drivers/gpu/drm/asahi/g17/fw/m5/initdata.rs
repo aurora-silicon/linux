@@ -2838,6 +2838,12 @@ pub(crate) fn encode_common26_bundle_policy(
     // The AON row the policy names: the board's first record (RT0g on J813 and J873).
     let record = board.aon_records.first().ok_or(InitdataError::BufferSize)?;
     put_u32(policy, 0x64e0, record[0]);
+    for &(offset, value) in board.policy_words {
+        if offset + 4 > COMMON26_POLICY_SIZE {
+            return Err(InitdataError::BufferSize);
+        }
+        put_u32(policy, offset, value);
+    }
     put_u64(policy, COMMON26_POLICY_STATE_PTR, bindings.state);
     put_u64(policy, COMMON26_POLICY_AON_PTD_PTR, bindings.aon_ptd);
     put_u64(policy, COMMON26_POLICY_BOOT_TIMESTAMP, bindings.boot_timestamp);
@@ -2932,6 +2938,12 @@ pub(crate) struct Board {
     /// The board's own 25G76 HW data words where the inherited ones are the M5 Pro's, at their
     /// offsets in the board's HW data.
     hw_words: &'static [(usize, u32)],
+    /// Power-policy words at their common 26A428 offsets where the board's own differ from the
+    /// common template's (J813's): its power limits, state counts and leakage inputs. Only boards
+    /// on the common 26A428 interface carry them; later builds' layouts are made from them.
+    policy_words: &'static [(usize, u32)],
+    /// Region C words where the board's own differ from the common template's.
+    pub(crate) region_c_words: &'static [(usize, u32)],
     /// The hotspot at which the thermal governor's fan curve starts, millidegrees C.
     pub(crate) fan_curve_start_mc: i32,
     /// Whether the host encodings are the G17D ones measured on the M5 Ultra
@@ -2969,6 +2981,8 @@ pub(crate) const J714: Board = Board {
     mcc_mask: None,
     topology_words: None,
     hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
     fan_curve_start_mc: 84_000,
     g17d_forms: false,
     host_only_render_kicks: false,
@@ -3003,6 +3017,8 @@ pub(crate) const J716C: Board = Board {
     mcc_mask: Some(0xff),
     topology_words: Some((16, 40)),
     hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
     fan_curve_start_mc: 84_000,
     g17d_forms: false,
     // Qualified on G17C's 26A428 image. G17S uses completion-class inputs,
@@ -3048,6 +3064,8 @@ pub(crate) const J775D: Board = Board {
     // The SMC raises the fans in its automatic mode from a 97 C hotspot under a sustained
     // full-chip load, with the CPU and GPU still at their top states: the curve starts there,
     // above the SMC's own start rather than below it.
+    policy_words: &[],
+    region_c_words: &[],
     fan_curve_start_mc: 97_000,
     g17d_forms: true,
     host_only_render_kicks: false,
@@ -3088,6 +3106,8 @@ pub(crate) const J813: Board = Board {
     // aura, that the inherited 25G76 template and the generic encoding leave different.
     hw_words: &[(0x0fa8, 0x8000), (0x0fb4, 2), (0x0fb8, 0), (0x1044, 0xc), (0x10a4, 0xa),
                 (0x10d4, 0x17), (0x1118, 0), (0x2660, 4), (0x2720, 1), (0x2724, 0)],
+    policy_words: &[],
+    region_c_words: &[],
     fan_curve_start_mc: 84_000,
     g17d_forms: false,
     host_only_render_kicks: false,
@@ -3100,10 +3120,120 @@ pub(crate) const J813_26B123: Board = Board {
     ..J813
 };
 
+/// The J704 (MacBook Pro 14-inch, M5): the J813's GPU (T8142 G17G, one cluster of ten cores) with
+/// thirteen performance states and the higher current limit. Every value that differs from the
+/// J813 follows from the J704's ADT (`/arm-io/sgx` `perf-states`, `perf-states-sram`,
+/// `gpu-num-perf-states` = 13, `gpu-supports-higher-mA`; `/arm-io/aon-ptd` `ptd_data_table`) and
+/// the GPU power model below; see the constants.
+pub(crate) const J704: Board = Board {
+    perf_state_count: J704_GPU_NUM_PERF_STATES,
+    perf_states: &J704_GPU_PERF_STATES,
+    relative_frequency: relative_frequency(&J704_GPU_PERF_STATES, 1),
+    relative_power: Some(&J704_GPU_RELATIVE_POWER),
+    aon_records: &J704_AON_RECORDS,
+    // The J813's words without its +0x1118 clear: with thirteen states that word is state 13's
+    // frequency, which the perf-state rows write.
+    hw_words: &[(0x0fa8, 0x8000), (0x0fb4, 2), (0x0fb8, 0), (0x1044, 0xc), (0x10a4, 0xa),
+                (0x10d4, 0x17), (0x2660, 4), (0x2720, 1), (0x2724, 0)],
+    policy_words: J704_POLICY_WORDS,
+    region_c_words: &J704_REGION_C_WORDS,
+    ..J813
+};
+
+/// The J704 on its macOS 27.2 (26B123) firmware.
+pub(crate) const J704_26B123: Board = Board {
+    graph: &COMMON26B123_GRAPH,
+    ..J704
+};
+
+/// `/arm-io/sgx` `gpu-num-perf-states` on the J704.
+const J704_GPU_NUM_PERF_STATES: u32 = 13;
+
+/// `/arm-io/sgx` `perf-states` (MHz, mV) and `perf-states-sram` (mV) of the J704. The boot loader
+/// replaces the voltages with the part's own ones from the same tables.
+const J704_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 770), (338, 610, 770), (486, 625, 770), (636, 655, 770),
+    (796, 700, 770), (888, 725, 770), (988, 745, 770), (1084, 775, 775),
+    (1182, 805, 805), (1278, 840, 840), (1374, 885, 885), (1470, 940, 940),
+    (1578, 1010, 1010), (1620, 1030, 1030),
+]);
+
+/// The J704's rows of `/arm-io/aon-ptd` `ptd_data_table` the firmware reads: RT0g first (the
+/// row the policy names), then LFCR, LFXG and PLXG, each as the table holds it (tag,
+/// `index << 16 | 1`, flags).
+const J704_AON_RECORDS: [[u32; 3]; 4] = [
+    [0x6730_5452, 0x0028_0001, 0x0000_1401],
+    [0x5243_464c, 0x00b1_0001, 0x0000_ff01],
+    [0x4758_464c, 0x014f_0001, 0x0000_ff01],
+    [0x4758_4c50, 0x014e_0001, 0x0000_ff01],
+];
+
+/// The J704's maximum GPU power, mW: the top state's voltage times the current limit,
+/// 1.030 V x 37000 mA (37000 mA with `gpu-supports-higher-mA`, 24000 mA without: the J813's
+/// 1.010 V x 24000 mA = 24240 mW).
+const J704_MAX_POWER_MW: u32 = 38110;
+/// `gpu-num-perf-states` x 100.
+const J704_PERF_LIMIT: u32 = J704_GPU_NUM_PERF_STATES * 100;
+
+/// Each state's power relative to the top state, percent (IEEE single), from the M5 GPU power
+/// model at 110 C: per state, the current is the dynamic part, 23.37 x V^1.28 x f(MHz) x
+/// cores / 10 mA, plus the leakage at V for the part's leakage input, held to the current limit;
+/// the power is V times that current. The leakage input is 1533, the sum of the two leakage
+/// efuse fields (below) of the J704 the other values were checked on; it moves the lower
+/// states by a few percent between parts, not the maximum power, which the current limit sets.
+const J704_GPU_RELATIVE_POWER: [u32; 14] = [
+    0, 0x4138_5b11, 0x4172_22f9, 0x41a0_41e5, 0x41d9_6af3, 0x41ff_232c, 0x4213_732e,
+    0x422d_41a8, 0x424a_568b, 0x426d_5038, 0x428e_b19f, 0x42ae_ef46, 0x42c4_1dd3, 0x42c8_0000,
+];
+
+/// The J704's power-policy words (common 26A428 offsets) where they differ from the J813's: the
+/// same quantities as the J813's from its own state count and maximum power. The J813 template
+/// has 1200 (12 x 100) where these have 1300, 1100 where 1200, 24240 where 38110.
+const J704_POLICY_WORDS: &[(usize, u32)] = &[
+    // gpu-num-perf-states x 100.
+    (0x0048, J704_PERF_LIMIT), (0x0088, J704_PERF_LIMIT), (0x0a04, J704_PERF_LIMIT),
+    (0x0a08, J704_PERF_LIMIT), (0x0a48, J704_PERF_LIMIT), (0x0abc, J704_PERF_LIMIT),
+    (0x0b8c, J704_PERF_LIMIT), (0x22d4, J704_PERF_LIMIT), (0x236c, J704_PERF_LIMIT),
+    (0x2370, J704_PERF_LIMIT), (0x23b0, J704_PERF_LIMIT), (0x2928, J704_PERF_LIMIT),
+    (0x2bd0, J704_PERF_LIMIT), (0x2bd4, J704_PERF_LIMIT), (0x2c14, J704_PERF_LIMIT),
+    (0x2d60, J704_PERF_LIMIT), (0x2e1c, J704_PERF_LIMIT), (0x2fb4, J704_PERF_LIMIT),
+    (0x2fb8, J704_PERF_LIMIT), (0x3020, J704_PERF_LIMIT), (0x3024, J704_PERF_LIMIT),
+    (0x3030, J704_PERF_LIMIT), (0x3064, J704_PERF_LIMIT),
+    // The same as a float and in 16.16.
+    (0x22b0, 0x44a2_8000), (0x2810, J704_PERF_LIMIT << 16), (0x2854, J704_PERF_LIMIT << 16),
+    // (gpu-num-perf-states - 1) x 100.
+    (0x301c, (J704_GPU_NUM_PERF_STATES - 1) * 100),
+    // The maximum power, mW, and as a float.
+    (0x0a14, J704_MAX_POWER_MW), (0x0acc, J704_MAX_POWER_MW), (0x2aa0, J704_MAX_POWER_MW),
+    (0x2aa4, J704_MAX_POWER_MW), (0x2aa8, J704_MAX_POWER_MW), (0x2be0, J704_MAX_POWER_MW),
+    (0x09f0, 0x4714_de00), (0x2bdc, 0x4714_de00),
+    // -(gpu-num-perf-states x 100) / maximum power: -1300 / 38110 (J813: -1200 / 24240).
+    (0x09fc, 0xbd0b_b8cc),
+    // (gpu-num-perf-states - 1) x 100 / 95: 1200 / 95 (J813: 1100 / 95).
+    (0x0b84, 0x414a_1af3),
+    // The top state's frequency, MHz.
+    (0x22b4, 1620),
+    // Leakage inputs: the GPU leakage efuse fields at 0x3882c8000 of that J704, as single-precision
+    // floats: (word 0xfc >> 14 & 0x1fff) x 0.2 = 561 x 0.2, (word 0x100 & 0x1fff) x 2 = 716 x 2 and
+    // (word 0x124 >> 18 & 0x1ff) = 101.
+    (0x6c6c, 0x42e0_6667), (0x6cac, 0x44b3_0000), (0x6cec, 0x42ca_0000),
+];
+
+/// Region C where the J704's differs from the J813's: the maximum power (+0x88) and the state
+/// limit (+0x8c, +0x90, +0x9c), as in the policy.
+const J704_REGION_C_WORDS: [(usize, u32); 4] = [
+    (0x088, J704_MAX_POWER_MW), (0x08c, J704_PERF_LIMIT), (0x090, J704_PERF_LIMIT),
+    (0x09c, J704_PERF_LIMIT),
+];
+
 // Every board runs at least one compute channel per command queue and no more than the per-owner
 // channel arrays hold.
 const _: () = {
-    let mut boards = [&J714, &J716C, &J775D, &J813, &J813_26B123].as_slice();
+    // Policy words are common 26A428 offsets: the M5 graph's boards have none.
+    assert!(J714.policy_words.is_empty() && J716C.policy_words.is_empty());
+    assert!(J775D.policy_words.is_empty());
+    assert!(J704.graph.profile.is_common26() && J704_26B123.graph.profile.is_common26());
+    let mut boards = [&J714, &J716C, &J775D, &J813, &J813_26B123, &J704, &J704_26B123].as_slice();
     while let [board, rest @ ..] = boards {
         assert!(board.compute_channels >= 1);
         assert!(board.compute_channels as usize <= crate::g17::pairs::COMPUTE_CHANNELS_MAX);
@@ -3984,6 +4114,18 @@ pub(crate) fn set_m5_region_idle_standby(out: &mut [u8], microseconds: u32)
 }
 
 /// Apply the calibrated maximum shared by the policy and host power input.
+/// Write a board's own region C words over the template's.
+pub(crate) fn set_m5_region_words(out: &mut [u8], words: &[(usize, u32)])
+    -> Result<(), InitdataError> {
+    for &(offset, value) in words {
+        if offset + 4 > REGION_C_SIZE || offset + 4 > out.len() {
+            return Err(InitdataError::BufferSize);
+        }
+        put_u32(out, offset, value);
+    }
+    Ok(())
+}
+
 pub(crate) fn set_m5_region_maximum_power(out: &mut [u8], maximum: u32)
     -> Result<(), InitdataError> {
     if out.len() < M5_REGION_C_ALLOCATION { return Err(InitdataError::BufferSize); }

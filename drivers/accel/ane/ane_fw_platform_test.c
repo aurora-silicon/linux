@@ -118,6 +118,40 @@ static void ane_t8122_platform_test(struct kunit *test)
 	platform_device_put(pdev);
 }
 
+/* M3 Pro (T6030) H15: six reg windows, aux-0 PWGATE on domain 1, five DAPF records, cold sleep. */
+static void ane_t6030_platform_test(struct kunit *test)
+{
+	const struct ane_fw_platform *p = &ane_t6030_platform;
+	struct platform_device *pdev = platform_device_alloc("ane-t6030", -1);
+	u64 phys[] = { 0x100000000, 0x200000000 };
+
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_EXPECT_EQ(test, p->soc, 0x6030U);
+	KUNIT_EXPECT_EQ(test, p->chip_family, 15U);
+	KUNIT_EXPECT_EQ(test, p->ane_type, 0xc0U);
+	KUNIT_EXPECT_EQ(test, p->hwx_subtype, 6U);
+	KUNIT_EXPECT_EQ(test, p->reg_count, 6U);
+	KUNIT_EXPECT_STREQ(test, p->reg_names[2], "aux-0");
+	KUNIT_EXPECT_STREQ(test, p->reg_names[5], "aux-4");
+	KUNIT_EXPECT_STREQ(test, p->pwgate_window, "aux-0");
+	KUNIT_EXPECT_EQ(test, p->pwgate_offset, 0x2b6cU);
+	KUNIT_EXPECT_EQ(test, p->pwgate_domain, 1U);
+	KUNIT_EXPECT_FALSE(test, p->has_xl);
+	KUNIT_EXPECT_EQ(test, p->dapf_dart, 0U);
+	KUNIT_EXPECT_EQ(test, p->dapf_offset, 0x4000U);
+	KUNIT_EXPECT_EQ(test, p->dapf_count, 5);
+	KUNIT_EXPECT_EQ(test, p->power_words[0], 0x498U);
+	KUNIT_EXPECT_TRUE(test, p->sleep_cold);
+	KUNIT_ASSERT_EQ(test, p->h16_profile_count, 1U);
+	KUNIT_EXPECT_STREQ(test, p->h16_profiles[0].identity, "H15 T6030 27.2 26B123 J516s");
+	KUNIT_EXPECT_TRUE(test, p->require_cold_boot);
+	KUNIT_EXPECT_TRUE(test, ane_fw_preload_ranges_valid(p, phys,
+							    p->preload_size,
+							    p->preload_dva));
+	KUNIT_EXPECT_EQ(test, ane_fw_platform_preflight(pdev, p), -ENODEV);
+	platform_device_put(pdev);
+}
+
 /*
  * M2 (T8112) 27.2: the legacy H14 windows and seven domains under ANE_SYS,
  * the "set" power gate, four DAPF records, the mailbox-owned interrupt line,
@@ -247,6 +281,7 @@ static void ane_t6050_builds_test(struct kunit *test)
 		const struct ane_fw_platform *b = builds[i];
 
 		KUNIT_EXPECT_EQ(test, b->soc, 0x6050U);
+		KUNIT_EXPECT_EQ(test, b->irq_role, ANE_FW_IRQ_CHANNELS);
 		KUNIT_EXPECT_NOT_NULL(test, b->text_code_pin);
 		KUNIT_EXPECT_NOT_NULL(test, b->build_name);
 		KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
@@ -308,6 +343,7 @@ static void ane_t8142_bridge_ops_test(struct kunit *test)
 static struct kunit_case ane_fw_platform_cases[] = {
 #if IS_BUILTIN(CONFIG_DRM_ACCEL_ANE) && IS_BUILTIN(CONFIG_DRM_ACCEL_ANE_FW_KUNIT_TEST)
 	KUNIT_CASE(ane_t8122_platform_test),
+	KUNIT_CASE(ane_t6030_platform_test),
 	KUNIT_CASE(ane_t8112_platform_test),
 	KUNIT_CASE(ane_t8132_platform_test),
 	KUNIT_CASE(ane_t8132_builds_test),

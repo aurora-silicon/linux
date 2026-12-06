@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * KUnit tests for the PMGR misc fabric controls: suspend/resume p-states
- * with and without PMP, the confirmed fabric raise, holds, the idle fabric
- * governor and its parameter, and the device tree lookup of its bandwidth
- * voters. The fabric and DCS controls are words in kernel memory and the
- * voters a regmap on a buffer; nothing touches MMIO.
+ * with and without PMP, the confirmed fabric raise, holds, the idle and
+ * tiered active fabric/DCS governors, GPU duty-cycle tracking, and the
+ * device tree lookup of bandwidth voters. The fabric and DCS controls are
+ * words in kernel memory and the voters a regmap on a buffer; nothing
+ * touches MMIO.
  */
 
 #include <kunit/device.h>
@@ -14,13 +15,16 @@
 #define PF_DEFAULT	0xa5000077	/* desired 7, actual 7, unknown upper bits */
 #define PF_VOTE_IDLE	0x0f		/* target on, hardware gated: idle */
 #define PF_VOTE_BUSY	0xff
+#define PF_MS(n)	((u64)(n) * NSEC_PER_MSEC)
 
 struct pf_test {
 	struct apple_pmgr_misc misc;	/* first: test->priv is both */
-	u32 *fabric, *dcs;
+	void __iomem *fabric, *dcs;
 	u32 *votes;
 	bool cpus_min;
 	bool published;
+	struct apple_pmgr_gov_sample sample;
+	bool sample_primed;
 	unsigned int saved_idle_pstate;
 	bool saved_idle_pstate_explicit;
 };
@@ -39,11 +43,35 @@ static bool pf_fake_cpus_at_min(void)
 	return f->cpus_min;
 }
 
+static bool pf_fake_sample_load(struct apple_pmgr_misc *misc, u64 now,
+				struct apple_pmgr_gov_sample *sample)
+{
+	struct pf_test *f = kunit_get_current_test()->priv;
+
+	*sample = f->sample;
+	return f->sample_primed;
+}
+
+static void pf_gpu_reset(void)
+{
+	unsigned long flags;
+
+	atomic_set(&apple_pmgr_gpu_tracked, 0);
+	spin_lock_irqsave(&apple_pmgr_gpu.lock, flags);
+	apple_pmgr_gpu.busy_count = 0;
+	apple_pmgr_gpu.busy_since_ns = 0;
+	apple_pmgr_gpu.busy_ns = 0;
+	apple_pmgr_gpu.sleeping = false;
+	apple_pmgr_gpu.wake = NULL;
+	spin_unlock_irqrestore(&apple_pmgr_gpu.lock, flags);
+}
+
 static int pf_test_init(struct kunit *test)
 {
 	struct apple_pmgr_misc *misc;
 	struct regmap *map;
 	struct pf_test *f;
+	void *fabric, *dcs;
 	unsigned int i;
 
 	/*
@@ -61,15 +89,18 @@ static int pf_test_init(struct kunit *test)
 	f->saved_idle_pstate_explicit = READ_ONCE(idle_fabric_pstate_explicit);
 	WRITE_ONCE(idle_fabric_pstate, 0);
 	WRITE_ONCE(idle_fabric_pstate_explicit, false);
-	f->fabric = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
-	f->dcs = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	pf_gpu_reset();
+	fabric = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	dcs = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
 	f->votes = kunit_kzalloc(test, 8 * sizeof(u32), GFP_KERNEL);
-	if (!f->fabric || !f->dcs || !f->votes)
+	if (!fabric || !dcs || !f->votes)
 		return -ENOMEM;
+	f->fabric = (__force void __iomem *)fabric;
+	f->dcs = (__force void __iomem *)dcs;
 	misc->dev = kunit_device_register(test, "pmgr-fabric-test");
 	if (IS_ERR(misc->dev))
 		return PTR_ERR(misc->dev);
-	map = devm_regmap_init_mmio(misc->dev, (void __iomem *)f->votes,
+	map = devm_regmap_init_mmio(misc->dev, (__force void __iomem *)f->votes,
 				    &pf_vote_regmap_config);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
@@ -77,15 +108,17 @@ static int pf_test_init(struct kunit *test)
 	/* t602x layout: plain read-modify-write of both desired fields. */
 	writel(PF_DEFAULT, f->fabric);
 	writel(0xa5000099, f->dcs);
-	misc->devices[DEV_FABRIC].base = (void __iomem *)f->fabric;
+	misc->devices[DEV_FABRIC].base = f->fabric;
 	misc->devices[DEV_FABRIC].active_state = 7;
 	misc->devices[DEV_FABRIC].suspend_state = SYS_DEV_PSTATE_SUSPEND;
-	misc->devices[DEV_DCS].base = (void __iomem *)f->dcs;
+	misc->devices[DEV_DCS].base = f->dcs;
 	misc->devices[DEV_DCS].active_state = 9;
 	misc->devices[DEV_DCS].suspend_state = SYS_DEV_PSTATE_SUSPEND;
 	mutex_init(&misc->lock);
 	misc->fabric_now = 7;
 	misc->dcs_now = 9;
+	misc->gov_cfg = apple_pmgr_gov_cfg_default;
+	misc->gov.tier = APPLE_PMGR_TIER_FULL;
 	INIT_DEFERRABLE_WORK(&misc->idle_work, apple_pmgr_idle_work);
 	INIT_DELAYED_WORK(&misc->idle_work_prompt, apple_pmgr_idle_work_prompt);
 	for (i = 0; i < ARRAY_SIZE(misc->votes); i++) {
@@ -96,6 +129,7 @@ static int pf_test_init(struct kunit *test)
 	misc->voters_ok = true;
 	dev_set_drvdata(misc->dev, misc);
 	f->cpus_min = true;
+	f->sample_primed = true;
 	test->priv = f;
 	kunit_activate_static_stub(test, apple_pmgr_cpus_at_min, pf_fake_cpus_at_min);
 	return 0;
@@ -107,8 +141,10 @@ static void pf_test_exit(struct kunit *test)
 
 	if (!f)
 		return;
+	apple_pmgr_gpu_sleep_set(NULL, false);
 	cancel_delayed_work_sync(&f->misc.idle_work);
 	cancel_delayed_work_sync(&f->misc.idle_work_prompt);
+	pf_gpu_reset();
 	WRITE_ONCE(idle_fabric_pstate, f->saved_idle_pstate);
 	WRITE_ONCE(idle_fabric_pstate_explicit, f->saved_idle_pstate_explicit);
 	if (f->published) {
@@ -120,6 +156,7 @@ static void pf_test_exit(struct kunit *test)
 static void pf_publish(struct pf_test *f)
 {
 	f->published = true;
+	apple_pmgr_gpu_sleep_set(&f->misc, false);
 	/* Pairs with the acquire in the driver's readers, as probe's release. */
 	smp_store_release(&apple_pmgr_misc_inst, &f->misc);
 }
@@ -300,7 +337,11 @@ static void pf_voters_active_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE_MSG(test, apple_pmgr_voters_active(misc), "voter %u", i);
 		f->votes[i] = PF_VOTE_IDLE;
 	}
-	/* An unreadable voter counts as busy. */
+	/* Absent optional voter (venc_dma) is skipped cleanly. */
+	misc->votes[3].regmap = NULL;
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_voters_active(misc));
+
+	/* An unreadable required voter counts as busy. */
 	misc->votes[2].reg = 0x100;
 	KUNIT_EXPECT_TRUE(test, apple_pmgr_voters_active(misc));
 }
@@ -475,13 +516,18 @@ static void pf_match_data_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8103->dev_min_ps[DEV_DCS], 0U);
 	KUNIT_EXPECT_EQ(test, t8103->dcs_valid_states, (u32)DCS_VALID_STATES_T8103);
 	KUNIT_EXPECT_TRUE(test, t8103->single_step);
+	KUNIT_EXPECT_TRUE(test, t8103->tiered_scaling);
+	KUNIT_EXPECT_EQ(test, t8103->light_fabric, 2U);
+	KUNIT_EXPECT_EQ(test, t8103->light_dcs, 0U);
 	KUNIT_EXPECT_EQ(test, t600x->dev_min_ps[DEV_FABRIC], 1U);
 	KUNIT_EXPECT_EQ(test, t600x->dev_min_ps[DEV_DCS], 7U);
 	KUNIT_EXPECT_EQ(test, t600x->dcs_valid_states, (u32)DCS_VALID_STATES_T600X);
+	KUNIT_EXPECT_FALSE(test, t600x->tiered_scaling);
 	KUNIT_EXPECT_EQ(test, t602x->dev_min_ps[DEV_FABRIC], 1U);
 	KUNIT_EXPECT_EQ(test, t602x->dev_min_ps[DEV_DCS], 1U);
 	/* No DCS state list: suspend uses the plain read-modify-write. */
 	KUNIT_EXPECT_EQ(test, t602x->dcs_valid_states, 0U);
+	KUNIT_EXPECT_FALSE(test, t602x->tiered_scaling);
 }
 
 static u32 pf_step_log[16];
@@ -507,11 +553,9 @@ static u32 pf_fake_perf_step(void __iomem *reg, u32 state)
 	return val;
 }
 
-static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
+static void pf_setup_t8103(struct kunit *test, struct pf_test *f, bool tiered)
 {
-	struct pf_test *f = test->priv;
 	struct apple_pmgr_misc *misc = &f->misc;
-	u32 last = 0;
 
 	pf_step_cnt = 0;
 	pf_step_inject_busy = false;
@@ -519,17 +563,30 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	kunit_activate_static_stub(test, apple_pmgr_perf_step, pf_fake_perf_step);
 
 	misc->single_step = true;
+	misc->tiered_scaling = tiered;
 	misc->dcs_valid_states = DCS_VALID_STATES_T8103;
+	misc->light_fabric = 2;
+	misc->light_dcs = 0;
 	misc->devices[DEV_FABRIC].active_state = 4;
 	misc->devices[DEV_DCS].active_state = 6;
-	/* Without DT floors, both fabric and DCS retain boot states untouched. */
-	misc->devices[DEV_FABRIC].suspend_state = 4;
-	misc->devices[DEV_DCS].suspend_state = 6;
-	misc->idle_dcs_pstate = 0;
+	misc->devices[DEV_FABRIC].suspend_state = tiered ? 1 : 4;
+	misc->devices[DEV_DCS].suspend_state = tiered ? 4 : 6;
+	misc->idle_dcs_pstate = tiered ? 4 : 0;
 	misc->fabric_now = 4;
 	misc->dcs_now = 6;
+	misc->gov.tier = APPLE_PMGR_TIER_FULL;
 	writel(0x00000444, f->fabric);
 	writel(0x00000666, f->dcs);
+}
+
+static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	u32 last = 0;
+
+	/* Without DT floors, both fabric and DCS retain boot states untouched. */
+	pf_setup_t8103(test, f, false);
 	pf_publish(f);
 
 	/* Parameter writes below the board fabric floor are rejected, and eval enforces it too. */
@@ -546,13 +603,14 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	writel(0x00000656, f->dcs);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_verify_active(misc, DEV_DCS), U32_MAX);
 	misc->dcs_now = U32_MAX;
-	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, atomic_read(&apple_pmgr_gpu_busy), 0);
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_EQ(test, apple_pmgr_raise_dcs(misc), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, U32_MAX);
 	writel(0x00000666, f->dcs);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_verify_active(misc, DEV_DCS), 6U);
-	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	scoped_guard(mutex, &misc->lock)
+		KUNIT_EXPECT_EQ(test, apple_pmgr_raise_dcs(misc), 0);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
-	apple_pmgr_gpu_busy_put();
 	writel(APPLE_CLKGEN_PSTATE_BUSY | 0x00000666, f->dcs);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_verify_active(misc, DEV_DCS), U32_MAX);
 	writel(0x00000666, f->dcs);
@@ -579,6 +637,9 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmgr_misc_prepare(misc->dev), -ETIMEDOUT);
 	KUNIT_EXPECT_FALSE(test, misc->sleeping);
 	cancel_delayed_work_sync(&misc->idle_work);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -EBUSY);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
 	pf_step_inject_busy = false;
 	writel(0x00000411, f->fabric);
 	misc->fabric_now = 1;
@@ -598,9 +659,11 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, U32_MAX);
 	writel(0x00000666, f->dcs);
-	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_fabric_hold(), 0);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
-	apple_pmgr_gpu_busy_put();
+	apple_pmgr_fabric_release();
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
 	/* Rollback on a failed DCS step also verifies an unfloored, unsettled fabric rail. */
 	misc->devices[DEV_FABRIC].suspend_state = 4;
@@ -632,20 +695,26 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_resume_noirq_target(misc, PM_SUSPEND_MEM), 0);
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, U32_MAX);
 	/* While PMGR owns the sleep transition, GPU busy acquisition defers (-EAGAIN). */
-	misc->sleeping = true;
+	apple_pmgr_gpu_sleep_set(NULL, true);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, atomic_read(&apple_pmgr_gpu_busy), 0);
-	/* Once complete clears sleeping, GPU acquisition raises and confirms fabric. */
-	misc->sleeping = false;
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	/* Once complete clears sleeping, GPU acquisition succeeds and eval confirms fabric. */
+	apple_pmgr_misc_complete(misc->dev);
+	cancel_delayed_work_sync(&misc->idle_work);
+	f->cpus_min = false;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	apple_pmgr_idle_eval(misc);
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
 	KUNIT_EXPECT_EQ(test, readl(f->fabric), 0x00000444U);
 	apple_pmgr_gpu_busy_put();
+	f->cpus_min = true;
 
 	/*
 	 * With a board floor of 4 and GPU tracking active, an always-on gfx
 	 * PMGR voter does not block idle while gpu_busy == 0, and single-step
-	 * walks 4->3->2->1 on fabric and 6->5->4 on DCS.
+	 * demotes DCS first (6->5->4) and then fabric (4->3->2->1).
 	 */
 	misc->devices[DEV_DCS].suspend_state = 4;
 	misc->idle_dcs_pstate = 4;
@@ -661,16 +730,94 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, 1U);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
 	KUNIT_EXPECT_EQ(test, pf_step_cnt, 5U);
-	KUNIT_EXPECT_EQ(test, pf_step_log[0], 3U);
-	KUNIT_EXPECT_EQ(test, pf_step_log[2], 1U);
-	KUNIT_EXPECT_EQ(test, pf_step_log[3], 5U);
-	KUNIT_EXPECT_EQ(test, pf_step_log[4], 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 5U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 3U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[3], 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[4], 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work_prompt));
+
+	/*
+	 * GPU busy 0 -> 1 edge never takes misc->lock or slams (4, 6)
+	 * synchronously; below FULL it pulls idle_work_prompt in immediately
+	 * while recording duty cycle.
+	 */
+	scoped_guard(mutex, &misc->lock) {
+		unsigned long sample = msecs_to_jiffies(APPLE_PMGR_TIER_SAMPLE_MS);
+		unsigned long before;
+
+		misc->tiered_scaling = true;
+		misc->gov.tier = APPLE_PMGR_TIER_IDLE;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
+		KUNIT_EXPECT_EQ(test, misc->fabric_now, 1U);
+		KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+		KUNIT_EXPECT_NE(test, work_busy(&misc->idle_work_prompt.work), 0U);
+		KUNIT_EXPECT_TRUE(test, apple_pmgr_voters_active(misc));
+
+		/* After the edge, both paths rearm at the busy sample interval. */
+		cancel_delayed_work(&misc->idle_work_prompt);
+		before = jiffies;
+		apple_pmgr_queue_work(misc, true, APPLE_PMGR_IDLE_POLL_MS);
+		KUNIT_EXPECT_TRUE(test, time_after_eq(misc->idle_work_prompt.timer.expires,
+						      before + sample));
+		KUNIT_EXPECT_TRUE(test, time_before_eq(misc->idle_work_prompt.timer.expires,
+						       jiffies + sample));
+		cancel_delayed_work(&misc->idle_work_prompt);
+		before = jiffies;
+		apple_pmgr_queue_work(misc, false, APPLE_PMGR_IDLE_POLL_MS);
+		KUNIT_EXPECT_TRUE(test, time_after_eq(misc->idle_work_prompt.timer.expires,
+						      before + sample));
+		KUNIT_EXPECT_TRUE(test, time_before_eq(misc->idle_work_prompt.timer.expires,
+						       jiffies + sample));
+		apple_pmgr_gpu_busy_put();
+		misc->gov.tier = APPLE_PMGR_TIER_FULL;
+		misc->tiered_scaling = false;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	}
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
-	/* Busy timeout on raise unwinds gpu_busy and returns error. */
+	/*
+	 * At FULL a busy edge cannot raise anything: it leaves the pending
+	 * deferrable poll alone, and work in flight keeps the delay the
+	 * governor asked for instead of the busy sample interval.
+	 */
+	scoped_guard(mutex, &misc->lock) {
+		unsigned long poll = msecs_to_jiffies(APPLE_PMGR_IDLE_POLL_MS);
+		unsigned long before;
+
+		misc->tiered_scaling = true;
+		apple_pmgr_queue_work(misc, true, APPLE_PMGR_IDLE_POLL_MS);
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 1U);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work));
+		KUNIT_EXPECT_EQ(test, work_busy(&misc->idle_work_prompt.work), 0U);
+
+		cancel_delayed_work(&misc->idle_work);
+		before = jiffies;
+		apple_pmgr_queue_work(misc, true, APPLE_PMGR_IDLE_POLL_MS);
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work));
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+		KUNIT_EXPECT_TRUE(test, time_after_eq(misc->idle_work.timer.expires,
+						      before + poll));
+		before = jiffies;
+		apple_pmgr_queue_work(misc, false, APPLE_PMGR_IDLE_POLL_MS);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+		KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work_prompt));
+		KUNIT_EXPECT_TRUE(test, time_after_eq(misc->idle_work_prompt.timer.expires,
+						      before + poll));
+		apple_pmgr_gpu_busy_put();
+		misc->tiered_scaling = false;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_count(), 0U);
+	}
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+
+	/* Busy timeout on step_to returns -ETIMEDOUT and leaves BUSY set. */
 	pf_step_inject_busy = true;
-	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, atomic_read(&apple_pmgr_gpu_busy), 0);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_step_to(f->fabric, 4, 0, &last), -ETIMEDOUT);
 	/* Subsequent write while BUSY is still set fails -EBUSY without stepping. */
 	KUNIT_EXPECT_EQ(test, apple_pmgr_step_to(f->fabric, 4, 0, &last), -EBUSY);
 	/* Clear injected busy and verify mismatched DESIRED after step fails -ETIMEDOUT. */
@@ -684,17 +831,12 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	pf_step_inject_bad_desired = false;
 	writel(0x00000111, f->fabric);
 
-	/* Normal raise succeeds and lifts both fabric and DCS synchronously. */
-	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	/* Missing required voter regmap counts as busy on tracking stop. */
+	misc->votes[2].regmap = NULL;
+	apple_pmgr_gpu_tracking_stop();
 	KUNIT_EXPECT_TRUE(test, apple_pmgr_voters_active(misc));
 	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
 	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
-
-	/* Missing voter regmap counts as busy (no NULL deref on tracking stop). */
-	misc->votes[2].regmap = NULL;
-	apple_pmgr_gpu_busy_put();
-	apple_pmgr_gpu_tracking_stop();
-	KUNIT_EXPECT_TRUE(test, apple_pmgr_voters_active(misc));
 
 	/* Path validation rejects unsettled ACTUAL!=DESIRED, off-range start, and bad steps. */
 	pf_step_cnt = 0;
@@ -709,6 +851,315 @@ static void pf_t8103_gpu_tracking_and_step_test(struct kunit *test)
 	writel(0x00000666, f->dcs);
 	KUNIT_EXPECT_EQ(test, apple_pmgr_step_to(f->dcs, 4, BIT(4) | BIT(6), &last), -EINVAL);
 	KUNIT_EXPECT_EQ(test, pf_step_cnt, 0U);
+}
+
+static void pf_gov_tiers_and_hysteresis_test(struct kunit *test)
+{
+	struct apple_pmgr_gov gov = { .tier = APPLE_PMGR_TIER_FULL };
+	const struct apple_pmgr_gov_cfg *cfg = &apple_pmgr_gov_cfg_default;
+	struct apple_pmgr_gov_sample idle_s = {
+		.e_max = 5, .e_sum = 12, .p_max = 5, .p_sum = 8, .gpu_pct = 4,
+	};
+	struct apple_pmgr_gov_sample light_s = { .e_max = 15, .e_sum = 30 };
+	struct apple_pmgr_gov_sample near_full_s = {
+		.e_max = 64, .e_sum = 249, .p_max = 64, .p_sum = 84,
+		.gpu_pct = 34, .gpu_inflight = true, .gpu_inflight_ms = 9,
+	};
+	struct apple_pmgr_gov_sample full_pmax = { .p_max = 65 };
+	struct apple_pmgr_gov_sample full_psum = { .p_max = 40, .p_sum = 85 };
+	struct apple_pmgr_gov_sample full_esum = { .e_max = 63, .e_sum = 250 };
+	struct apple_pmgr_gov_sample full_gpu = { .gpu_pct = 35 };
+
+	/* Prime at t=0 in FULL; 500 ms hold required for FULL -> LIGHT. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(0), &idle_s),
+			APPLE_PMGR_TIER_FULL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(460), &idle_s),
+			APPLE_PMGR_TIER_FULL);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(500), &idle_s),
+			APPLE_PMGR_TIER_LIGHT);
+
+	/* Another 500 ms hold in LIGHT required for LIGHT -> IDLE. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(960), &idle_s),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(1000), &idle_s),
+			APPLE_PMGR_TIER_IDLE);
+
+	/* Boundary idle sample keeps IDLE. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(1200), &idle_s),
+			APPLE_PMGR_TIER_IDLE);
+
+	/* Fast raise: 1 sample promotes IDLE -> LIGHT. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(1400), &light_s),
+			APPLE_PMGR_TIER_LIGHT);
+
+	/* Just below every FULL threshold stays at LIGHT indefinitely. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(1600), &near_full_s),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(1640), &near_full_s),
+			APPLE_PMGR_TIER_LIGHT);
+
+	/* Single-sample spike to FULL demand resets when followed by light load. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(1800), &full_pmax),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(1840), &light_s),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, gov.full_streak, 0U);
+
+	/* Two consecutive samples promote LIGHT -> FULL (p_max >= 65). */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(2000), &full_pmax),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(2040), &full_pmax),
+			APPLE_PMGR_TIER_FULL);
+
+	/* Verify p_sum >= 85, e_sum >= 250, and gpu_pct >= 35 each promote in 2 samples. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(2600), &light_s),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(2800), &full_psum),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(2840), &full_psum),
+			APPLE_PMGR_TIER_FULL);
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(3400), &light_s),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(3600), &full_esum),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(3640), &full_esum),
+			APPLE_PMGR_TIER_FULL);
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(4200), &light_s),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(4400), &full_gpu),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(4440), &full_gpu),
+			APPLE_PMGR_TIER_FULL);
+
+	/* Residency sums match elapsed time across all tiers. */
+	KUNIT_EXPECT_EQ(test, gov.residency_ns[APPLE_PMGR_TIER_IDLE], PF_MS(400));
+	KUNIT_EXPECT_EQ(test, gov.residency_ns[APPLE_PMGR_TIER_LIGHT], PF_MS(1860));
+	KUNIT_EXPECT_EQ(test, gov.residency_ns[APPLE_PMGR_TIER_FULL], PF_MS(2180));
+	KUNIT_EXPECT_EQ(test, gov.transitions, 10ULL);
+}
+
+static void pf_gov_gpu_inflight_and_ratelimit_test(struct kunit *test)
+{
+	struct apple_pmgr_gov gov = { .tier = APPLE_PMGR_TIER_IDLE };
+	const struct apple_pmgr_gov_cfg *cfg = &apple_pmgr_gov_cfg_default;
+	struct apple_pmgr_gov_sample frame_1ms = {
+		.gpu_pct = 6, .gpu_inflight = true, .gpu_inflight_ms = 1,
+	};
+	struct apple_pmgr_gov_sample gpu_long = {
+		.gpu_pct = 25, .gpu_inflight = true, .gpu_inflight_ms = 10,
+	};
+	struct apple_pmgr_gov_sample override_s = { .hard_override = true };
+
+	/* 1 ms compositor frame raises IDLE -> LIGHT in 1 sample and stays LIGHT. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(100), &frame_1ms),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(140), &frame_1ms),
+			APPLE_PMGR_TIER_LIGHT);
+
+	/* Continuous GPU job >= 10 ms within 100 ms min_interval is rate-limited. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(180), &gpu_long),
+			APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, gov.rate_limited, 1ULL);
+
+	/* Once min_interval (100 ms) elapses, GPU >= 10 ms promotes in 1 sample. */
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(200), &gpu_long),
+			APPLE_PMGR_TIER_FULL);
+
+	/* Hard override from IDLE bypasses both 2-sample streak and rate limit. */
+	gov = (struct apple_pmgr_gov){
+		.tier = APPLE_PMGR_TIER_IDLE,
+		.initialized = true,
+		.transitioned = true,
+		.last_transition_ns = PF_MS(1000),
+		.tier_since_ns = PF_MS(1000),
+	};
+	KUNIT_EXPECT_EQ(test, apple_pmgr_gov_step(&gov, cfg, PF_MS(1020), &override_s),
+			APPLE_PMGR_TIER_FULL);
+	KUNIT_EXPECT_EQ(test, gov.rate_limited, 0ULL);
+	KUNIT_EXPECT_EQ(test, gov.transitions, 1ULL);
+}
+
+static void pf_tiered_eval_order_and_timers_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+
+	pf_setup_t8103(test, f, true);
+	kunit_activate_static_stub(test, apple_pmgr_sample_load, pf_fake_sample_load);
+	WRITE_ONCE(idle_fabric_pstate, 1);
+
+	/* Prime at t=0 in FULL; quiet for 500 ms -> demote FULL (4,6) -> LIGHT (2,4). */
+	f->sample = (struct apple_pmgr_gov_sample){};
+	apple_pmgr_tiered_eval(misc, PF_MS(0));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work_prompt));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+
+	/* FULL -> LIGHT demotes DCS first (5, 4), then fabric (3, 2). */
+	pf_step_cnt = 0;
+	apple_pmgr_tiered_eval(misc, PF_MS(500));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 2U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 5U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 3U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[3], 2U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work_prompt));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+
+	/* Quiet another 500 ms -> demote LIGHT (2,4) -> IDLE (1,4); bounded prompt poll armed. */
+	pf_step_cnt = 0;
+	apple_pmgr_tiered_eval(misc, PF_MS(1000));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 1U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 1U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 1U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work_prompt));
+
+	/* Light E-core activity promotes IDLE (1,4) -> LIGHT (2,4) without touching DCS. */
+	f->sample = (struct apple_pmgr_gov_sample){ .e_max = 20, .e_sum = 35 };
+	pf_step_cnt = 0;
+	apple_pmgr_tiered_eval(misc, PF_MS(1200));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_LIGHT);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 2U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 1U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&misc->idle_work_prompt));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+
+	/* Heavy P-core load promotes LIGHT -> FULL: fabric first (3,4), then DCS (5,6). */
+	f->sample = (struct apple_pmgr_gov_sample){ .p_max = 75, .p_sum = 90 };
+	apple_pmgr_tiered_eval(misc, PF_MS(1400));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_LIGHT);
+	pf_step_cnt = 0;
+	apple_pmgr_tiered_eval(misc, PF_MS(1440));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 3U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 5U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[3], 6U);
+
+	/* Return to IDLE; venc_dma override promotes immediately (0-sample latency). */
+	f->sample = (struct apple_pmgr_gov_sample){};
+	apple_pmgr_tiered_eval(misc, PF_MS(2000));
+	apple_pmgr_tiered_eval(misc, PF_MS(2500));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+
+	f->votes[3] = PF_VOTE_BUSY;	/* venc_dma */
+	pf_step_cnt = 0;
+	apple_pmgr_tiered_eval(misc, PF_MS(2520));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
+	KUNIT_EXPECT_EQ(test, pf_step_cnt, 5U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[0], 2U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[1], 3U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[2], 4U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[3], 5U);
+	KUNIT_EXPECT_EQ(test, pf_step_log[4], 6U);
+	f->votes[3] = PF_VOTE_IDLE;
+
+	/* Verify avd_sys and holds overrides also promote immediately from IDLE. */
+	apple_pmgr_tiered_eval(misc, PF_MS(3100));
+	apple_pmgr_tiered_eval(misc, PF_MS(3600));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+	f->votes[1] = PF_VOTE_BUSY;	/* avd_sys */
+	apple_pmgr_tiered_eval(misc, PF_MS(3610));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	f->votes[1] = PF_VOTE_IDLE;
+
+	/* Deep sleep prepare() from IDLE raises to (4, 6), and complete() resumes cleanly. */
+	apple_pmgr_tiered_eval(misc, PF_MS(4200));
+	apple_pmgr_tiered_eval(misc, PF_MS(4700));
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_IDLE);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 1U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 4U);
+
+	KUNIT_ASSERT_EQ(test, apple_pmgr_misc_prepare(misc->dev), 0);
+	KUNIT_EXPECT_TRUE(test, misc->sleeping);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
+	KUNIT_EXPECT_EQ(test, misc->gov.tier, APPLE_PMGR_TIER_FULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
+
+	misc->gov_primed = true;
+	apple_pmgr_misc_complete(misc->dev);
+	KUNIT_EXPECT_FALSE(test, misc->sleeping);
+	KUNIT_EXPECT_TRUE(test, flush_delayed_work(&misc->idle_work));
+	cancel_delayed_work_sync(&misc->idle_work);
+	cancel_delayed_work_sync(&misc->idle_work_prompt);
+}
+
+static void pf_tiered_optout_and_dcs_floor_test(struct kunit *test)
+{
+	struct pf_test *f = test->priv;
+	struct apple_pmgr_misc *misc = &f->misc;
+	u32 fab = 0, dcs = 0;
+
+	pf_setup_t8103(test, f, true);
+	kunit_activate_static_stub(test, apple_pmgr_sample_load, pf_fake_sample_load);
+
+	/* idle_fabric_pstate=0 keeps fabric at 4 while DCS scales 4..6. */
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_IDLE, 0, 4, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 4U);
+	KUNIT_EXPECT_EQ(test, dcs, 4U);
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_LIGHT, 0, 4, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 4U);
+	KUNIT_EXPECT_EQ(test, dcs, 4U);
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_FULL, 0, 4, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 4U);
+	KUNIT_EXPECT_EQ(test, dcs, 6U);
+
+	/* idle_dcs_pstate=0 keeps DCS at 6 while fabric scales 1..2..4. */
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_IDLE, 1, 0, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 1U);
+	KUNIT_EXPECT_EQ(test, dcs, 6U);
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_LIGHT, 1, 0, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 2U);
+	KUNIT_EXPECT_EQ(test, dcs, 6U);
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_FULL, 1, 0, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 4U);
+	KUNIT_EXPECT_EQ(test, dcs, 6U);
+
+	/* Board floor invariant: targets below suspend_state or invalid fall back to active. */
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_IDLE, 1, 3, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 1U);
+	KUNIT_EXPECT_EQ(test, dcs, 6U);
+	misc->light_dcs = 3;
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_LIGHT, 1, 4, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 2U);
+	KUNIT_EXPECT_EQ(test, dcs, 4U);
+	misc->dcs_valid_states = BIT(4) | BIT(6);
+	misc->light_dcs = 5;
+	apple_pmgr_tier_targets(misc, APPLE_PMGR_TIER_LIGHT, 1, 4, &fab, &dcs);
+	KUNIT_EXPECT_EQ(test, fab, 2U);
+	KUNIT_EXPECT_EQ(test, dcs, 6U);
+	misc->dcs_valid_states = DCS_VALID_STATES_T8103;
+	misc->light_dcs = 0;
+
+	/* Both 0 disables scaling, raises to (4, 6), and arms no work. */
+	misc->fabric_now = 1;
+	misc->dcs_now = 4;
+	writel(0x00000111, f->fabric);
+	writel(0x00000444, f->dcs);
+	WRITE_ONCE(idle_fabric_pstate, 0);
+	misc->idle_dcs_pstate = 0;
+	apple_pmgr_tiered_eval(misc, PF_MS(100));
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
 }
 
 /*
@@ -822,6 +1273,12 @@ static void pf_dt_voters_test(struct kunit *test)
 		{ "power-controller@118", "isp_sys", 0x118 },
 		{ "clock@120", "isp_sys", 0x120, false, "apple,t6000-clkgen" },
 	};
+	static const struct pf_dt_child c_venc[] = {
+		{ "power-controller@100", "gfx", 0x100 },
+		{ "power-controller@110", "avd_sys", 0x110 },
+		{ "power-controller@118", "isp_sys", 0x118 },
+		{ "power-controller@128", "venc_dma", 0x128 },
+	};
 	struct pf_test *f = test->priv;
 	struct apple_pmgr_misc *misc = &f->misc;
 	struct regmap *map = syscon_node_to_regmap(pf_dt_pmgr);
@@ -829,6 +1286,7 @@ static void pf_dt_voters_test(struct kunit *test)
 	pf_dt_require_fixture_only(test);
 
 	KUNIT_ASSERT_FALSE(test, IS_ERR(map));
+	/* Optional venc_dma absent: voters_ok is still true. */
 	KUNIT_EXPECT_TRUE(test, pf_dt_find(test, misc, c, ARRAY_SIZE(c)));
 	/* Matched by label, in the order of apple_pmgr_fabric_voters. */
 	KUNIT_EXPECT_EQ(test, misc->votes[0].reg, 0x100U);
@@ -837,6 +1295,7 @@ static void pf_dt_voters_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, misc->votes[0].regmap, map);
 	KUNIT_EXPECT_PTR_EQ(test, misc->votes[1].regmap, map);
 	KUNIT_EXPECT_PTR_EQ(test, misc->votes[2].regmap, map);
+	KUNIT_EXPECT_NULL(test, misc->votes[3].regmap);
 
 	/* The voters read through the parent's register map. */
 	pf_dt_regs[0x110 / 4] = PF_VOTE_IDLE;
@@ -844,6 +1303,15 @@ static void pf_dt_voters_test(struct kunit *test)
 	pf_dt_regs[0x100 / 4] = PF_VOTE_BUSY;
 	KUNIT_EXPECT_TRUE(test, apple_pmgr_voters_active(misc));
 	pf_dt_regs[0x100 / 4] = PF_VOTE_IDLE;
+	KUNIT_EXPECT_FALSE(test, apple_pmgr_voters_active(misc));
+
+	/* When venc_dma is present, it is bound and active checks include it. */
+	KUNIT_EXPECT_TRUE(test, pf_dt_find(test, misc, c_venc, ARRAY_SIZE(c_venc)));
+	KUNIT_EXPECT_EQ(test, misc->votes[3].reg, 0x128U);
+	KUNIT_EXPECT_PTR_EQ(test, misc->votes[3].regmap, map);
+	pf_dt_regs[0x128 / 4] = PF_VOTE_BUSY;
+	KUNIT_EXPECT_TRUE(test, apple_pmgr_voters_active(misc));
+	pf_dt_regs[0x128 / 4] = PF_VOTE_IDLE;
 	KUNIT_EXPECT_FALSE(test, apple_pmgr_voters_active(misc));
 }
 
@@ -1066,7 +1534,8 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 {
 	struct pf_test *f = test->priv;
 	struct apple_pmgr_misc *misc = &f->misc;
-	u32 *disp = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	void *disp_buf = kunit_kzalloc(test, sizeof(u32), GFP_KERNEL);
+	void __iomem *disp;
 	static const u32 v0[] = { 0 };
 	static const u32 v2[] = { 2 };
 	static const u32 v3[] = { 3 };
@@ -1074,7 +1543,8 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 	static const u32 v16[] = { 16 };
 	static const u32 vpair[] = { 2, 3 };
 
-	KUNIT_ASSERT_NOT_NULL(test, disp);
+	KUNIT_ASSERT_NOT_NULL(test, disp_buf);
+	disp = (__force void __iomem *)disp_buf;
 	pf_step_cnt = 0;
 	pf_step_inject_busy = false;
 	pf_step_inject_bad_desired = false;
@@ -1094,7 +1564,7 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, pf_dt_disp_floor(test, misc, v2, 1), -EINVAL);
 
 	writel(0x00000333, disp);
-	misc->devices[DEV_DISP].base = (void __iomem *)disp;
+	misc->devices[DEV_DISP].base = disp;
 	misc->devices[DEV_DISP].active_state = 3;
 	misc->devices[DEV_DISP].suspend_state = 3;
 	misc->disp_now = 3;
@@ -1129,7 +1599,14 @@ static void pf_t8103_disp_scaling_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, misc->disp_now, 2U);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
 
+	/* Non-tiered admission confirms all host-managed rails. */
+	writel(0x00000411, f->fabric);
+	writel(0x00000644, f->dcs);
+	misc->fabric_now = 1;
+	misc->dcs_now = 4;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_gpu_busy_get(), 0);
+	KUNIT_EXPECT_EQ(test, misc->fabric_now, 4U);
+	KUNIT_EXPECT_EQ(test, misc->dcs_now, 6U);
 	KUNIT_EXPECT_EQ(test, misc->disp_now, 3U);
 	apple_pmgr_gpu_busy_put();
 
@@ -1222,6 +1699,10 @@ static struct kunit_case apple_pmgr_fabric_test_cases[] = {
 	KUNIT_CASE(pf_match_data_test),
 	KUNIT_CASE(pf_t8103_gpu_tracking_and_step_test),
 	KUNIT_CASE(pf_t8103_disp_scaling_test),
+	KUNIT_CASE(pf_gov_tiers_and_hysteresis_test),
+	KUNIT_CASE(pf_gov_gpu_inflight_and_ratelimit_test),
+	KUNIT_CASE(pf_tiered_eval_order_and_timers_test),
+	KUNIT_CASE(pf_tiered_optout_and_dcs_floor_test),
 	KUNIT_CASE(pf_dt_floors_test),
 	KUNIT_CASE(pf_dt_voters_test),
 	KUNIT_CASE(pf_dt_voters_missing_test),

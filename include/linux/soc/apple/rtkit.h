@@ -442,6 +442,12 @@ int apple_rtkit_sleep_return_held(struct apple_rtkit *rtk);
 int apple_rtkit_power_cycled_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
 
 /*
+ * The first half of apple_rtkit_power_cycled_return(): the warm restart and the run bit,
+ * with no wait. apple_rtkit_boot() then waits for the firmware to report on.
+ */
+int apple_rtkit_power_cycled_return_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
+/*
  * The first half of apple_rtkit_sleep_return() after a real sleep: the restart and the run
  * bit, with no wait. apple_rtkit_boot() then waits for the firmware to report on, so other
  * firmware can be started in between. -EOPNOTSUPP after a sleep that kept the power.
@@ -543,6 +549,12 @@ int apple_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min);
 void apple_rtkit_flush_rx(struct apple_rtkit *rtk);
 
 /*
+ * Return the Linux IRQ number of the mailbox receive interrupt backing this
+ * RTKit instance, or 0 if unavailable.
+ */
+unsigned int apple_rtkit_rx_irq(struct apple_rtkit *rtk);
+
+/*
  * Checks if an endpoint with a given index exists
  *
  * @rtk:            RTKit reference
@@ -570,5 +582,20 @@ struct apple_rtkit *devm_apple_rtkit_init_m5_saved(struct device *dev, void *coo
  * @ep:             endpoint to register
  */
 void apple_rtkit_adopt_ep(struct apple_rtkit *rtk, u8 ep);
+
+/*
+ * Return the size in bytes of the mapped IOReport shared buffer, or 0 if
+ * none has been allocated for this session.
+ */
+size_t apple_rtkit_ioreport_size(struct apple_rtkit *rtk);
+
+/*
+ * Trigger an on-demand IOReport sample refresh on APPLE_RTKIT_EP_IOREPORT
+ * and copy the shared buffer into @dst. Returns 0 on success with the byte
+ * count stored in @out_size, -ETIMEDOUT if firmware does not reply in time,
+ * or -EBUSY while an earlier timed-out request has not yet drained.
+ */
+int apple_rtkit_ioreport_snapshot(struct apple_rtkit *rtk, void *dst,
+				  size_t max_size, size_t *out_size);
 
 #endif /* _LINUX_APPLE_RTKIT_H_ */

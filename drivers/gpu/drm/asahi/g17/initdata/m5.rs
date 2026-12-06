@@ -401,6 +401,8 @@ impl InitData {
             m::set_m5_region_idle_standby(self.object_mut(self.region_c)?.bytes_mut(), microseconds)
                 .map_err(|_| EINVAL)?;
         }
+        m::set_m5_region_words(self.object_mut(self.region_c)?.bytes_mut(), board.region_c_words)
+            .map_err(|_| EINVAL)?;
         for (index, role) in [m::InstanceRole::Primary, m::InstanceRole::Secondary].into_iter().enumerate() {
             let instance = m::InstanceAddresses {
                 root: ROOTS + index as u64 * 0x8000,

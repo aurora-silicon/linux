@@ -537,6 +537,10 @@ pub(crate) trait Gpu: Send + Sync {
     /// Release the backend's handle owner after closing user mapping admission.
     /// Accepted jobs and firmware resource leases retain their own references.
     fn vm_closed(&self, _vm: &mmu::Vm) {}
+    /// Whether this GPU backend schedules `DRM_ASAHI_PRIORITY_HIGH` queues.
+    fn supports_high_priority(&self) -> bool {
+        false
+    }
     /// Create a new user command queue.
     fn new_queue(
         &self,
@@ -1453,7 +1457,7 @@ impl GpuManager::ver {
     /// full report, and `suppressed` is the number of reports dropped since the
     /// last emitted one (so the coalesced count can be surfaced). The fault is
     /// always handled and recovered regardless of whether it is logged.
-    fn fault_log_ratelimit(&self) -> (bool, u32) {
+    pub(crate) fn fault_log_ratelimit(&self) -> (bool, u32) {
         // Anyone debugging the GPU sets VerboseFaults and wants every report, so
         // never throttle in that case; just drain any coalesced count.
         if debug_enabled(DebugFlags::VerboseFaults) {

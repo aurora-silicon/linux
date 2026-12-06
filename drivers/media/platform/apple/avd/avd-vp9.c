@@ -582,12 +582,7 @@ static int set_tiles(struct avd_ctx *ctx, struct avd_vp9_run *run)
 				return ret;
 
 			ctx->job.num++;
-			push(AVD_OP_CODED_DATA |
-				     AVD_OP_CODED_DATA_ADDR(
-					     run->base.coded_in >> 32),
-			     "cm3_cmd_set_slice_data");
-			push((u32)((run->base.coded_in + offset) & 0xffffffff),
-			     "til_ab4_tile_addr_low");
+			push_coded_data(ctx, run->base.coded_in + offset, 0);
 			push(tile_size, "til_ab8_tile_size");
 			push(AVD_OP_SL_DIM_START |
 				     AVD_OP_SL_DIM_START_Y((row * sb_64_rows) /
@@ -760,6 +755,10 @@ static int validate_dec_params(struct avd_ctx *ctx,
 			       const struct v4l2_ctrl_vp9_frame *dec_params)
 {
 	unsigned int aligned_width, aligned_height, width, height;
+	/* Interchange images are laid out on 32-pixel tile columns. */
+	unsigned int width_align =
+		avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat) ?
+		AVD_IX_TILE : 64;
 
 	/*
 	 * The CAPTURE format is at least 64x64, the minimum of the VP9 frame
@@ -778,7 +777,8 @@ static int validate_dec_params(struct avd_ctx *ctx,
 		return -EINVAL;
 
 	aligned_width = max_t(unsigned int,
-			      round_up(dec_params->frame_width_minus_1 + 1, 64),
+			      round_up(dec_params->frame_width_minus_1 + 1,
+				       width_align),
 			      64);
 	aligned_height = max_t(unsigned int,
 			       round_up(dec_params->frame_height_minus_1 + 1, 16),
@@ -817,7 +817,7 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx, struct avd_vp9_bank *bank)
 			    10 :
 			    8;
 
-	ret = avd_buf_alloc(avd, &bank->bufs.inst, fifo_size());
+	ret = avd_buf_alloc(avd, &bank->bufs.inst, ctx->fifo_size);
 	if (ret)
 		return ret;
 
@@ -971,6 +971,9 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	if (!ret)
 		ret = avd_check_run_image_fmt(ctx,
 					      avd_vp9_frame_image_fmt(dec_params));
+	if (!ret)
+		ret = avd_check_ix_grid(ctx, dec_params->frame_width_minus_1 + 1,
+					dec_params->frame_height_minus_1 + 1);
 	if (ret)
 		return ret;
 

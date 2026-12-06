@@ -283,7 +283,7 @@
 			opp-level = <9>;
 			clock-latency-ns = <120000>;
 		};
-		opp10 {
+		t6050_p_opp_3648: opp10 {
 			opp-hz = /bits/ 64 <3648000000>;
 			opp-level = <10>;
 			clock-latency-ns = <120000>;

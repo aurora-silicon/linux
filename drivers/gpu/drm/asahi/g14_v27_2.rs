@@ -14,7 +14,7 @@
 //! consumes those rings (the firmware waits for space in them) and retires completed commands.
 //! Completion follows the queue's retired position, which the firmware advances in order. There
 //! is a delayed service run while waiting for firmware to free a pool slot or make room on
-//! the device-control ring. These changes need not generate a notification.
+//! a submission or device-control ring. These changes need not generate a notification.
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,6 +56,41 @@ const EP_DOORBELL: u8 = 0x21;
 /// ASC CPU control register and its run bit.
 const ASC_CPU_CONTROL: usize = 0x44;
 const ASC_RUN: u32 = 0x10;
+
+#[cfg(CONFIG_APPLE_PMGR_PWRSTATE)]
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    fn apple_pmgr_ps_set_auto_pm(
+        consumer: *mut kernel::bindings::device,
+        enable: bool,
+    ) -> core::ffi::c_int;
+}
+
+fn set_gpu_auto_pm(dev: &device::Device, enable: bool) -> Result {
+    #[cfg(CONFIG_APPLE_PMGR_PWRSTATE)]
+    {
+        // SAFETY: `dev` is a live bound GPU platform device.
+        let ret = unsafe { apple_pmgr_ps_set_auto_pm(dev.as_raw(), enable) };
+        if ret != 0 {
+            let err = Error::from_errno(ret);
+            if err != EOPNOTSUPP {
+                dev_warn!(
+                    dev,
+                    "GPU: apple_pmgr_ps_set_auto_pm({}) failed: {}\n",
+                    enable,
+                    ret
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(CONFIG_APPLE_PMGR_PWRSTATE))]
+    {
+        let _ = (dev, enable);
+        Err(EOPNOTSUPP)
+    }
+}
 
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
 #[allow(improper_ctypes)]
@@ -204,14 +239,15 @@ unsafe impl Send for AscControl {}
 unsafe impl Sync for AscControl {}
 
 impl AscControl {
-    fn new(phys: u64, sgx: u64) -> Result<Self> {
+    /// `fender` is the physical address of the family's Fender operating-point word.
+    fn new(phys: u64, fender: u64) -> Result<Self> {
         // SAFETY: `phys` is the ASC register window of this platform device. Apple SoC fabrics
         // require non-posted MMIO (`nonposted-mmio`); a posted write to ASC_CPU_CONTROL resets
         // T8103 immediately.
         let ptr = unsafe { kernel::bindings::ioremap_np(phys, 0x4000) };
         if ptr.is_null() { return Err(ENOMEM); }
-        // SAFETY: `sgx + 0xd01000` is the Fender operating-point register inside the SGX window.
-        let fender = unsafe { kernel::bindings::ioremap_np(sgx + 0xd01000, 0x1000) };
+        // SAFETY: `fender` is the Fender operating-point register inside the SGX window.
+        let fender = unsafe { kernel::bindings::ioremap_np(fender, 0x1000) };
         if fender.is_null() {
             // SAFETY: mapped above.
             unsafe { kernel::bindings::iounmap(ptr) };
@@ -439,6 +475,63 @@ fn try_set_idle_policy(
     .map_err(|e| (true, e))
 }
 
+/// Logs what a failed startup left behind: the time since the run bit and since initialization,
+/// the RTKit state, the shared status and device-control words, whether the firmware still
+/// advances its rings, and its newest log records.
+fn log_startup_failure(
+    dev: &device::Device,
+    root: &RootV27_2,
+    peer: &Peer,
+    run_at: Instant<Monotonic>,
+    initialized_ms: Option<i64>,
+) {
+    dev_err!(dev, "GPU firmware 27.2: failed {} ms after the run bit (initialized at {:?} ms); \
+                   RTKit running {}, crashed {}\n",
+             run_at.elapsed().as_millis(), initialized_ms, peer.is_running(), peer.is_crashed());
+    if let Ok((progress, acknowledged, generation, install)) = root.startup_words() {
+        dev_err!(dev, "GPU firmware 27.2: device control {:x?}, idle generation {:#x} \
+                       acknowledged {:#x}, handler installation request {}\n",
+                 progress, generation, acknowledged, install);
+    }
+    if let Ok(status) = root.status_words() {
+        dev_err!(dev, "GPU firmware 27.2: status {:x?}\n", status);
+    }
+    if let Ok(before) = root.ring_producers() {
+        fsleep(Delta::from_millis(100));
+        if let Ok(after) = root.ring_producers() {
+            dev_err!(dev, "GPU firmware 27.2: ring producers (log, statistics, trace) {:x?}, \
+                           100 ms later {:x?}\n", before, after);
+        }
+    }
+    let mut lines = 0;
+    let read = root.recent_log(8, |thread, sequence, text| {
+        lines += 1;
+        dev_err!(dev, "GPU firmware 27.2: fwlog[{}] seq {}: {}\n", thread, sequence, text);
+    });
+    if read.is_ok() && lines == 0 {
+        dev_err!(dev, "GPU firmware 27.2: no firmware log records\n");
+    }
+}
+
+#[cfg(CONFIG_APPLE_PMP)]
+unsafe extern "C" {
+    /// The PMP driver's T602x AGX device-power vote (drivers/soc/apple/pmp-export.c).
+    fn apple_pmp_t602x_agx_vote(enable: bool) -> core::ffi::c_int;
+}
+
+/// Makes the PMP's AGX device-power vote, which stays with this GPU.
+fn vote_pmp_agx() -> Result {
+    #[cfg(CONFIG_APPLE_PMP)]
+    {
+        // SAFETY: the PMP bridge serializes its own state.
+        kernel::error::to_result(unsafe { apple_pmp_t602x_agx_vote(true) })
+    }
+    #[cfg(not(CONFIG_APPLE_PMP))]
+    {
+        Err(ENODEV)
+    }
+}
+
 /// Publishes an idle-policy record and waits until the firmware has consumed and
 /// acknowledged it.
 fn set_idle_policy(root: &RootV27_2, peer: &mut Peer, allow_off: bool) -> Result {
@@ -506,19 +599,41 @@ pub(crate) struct Started<'a> {
     pub(crate) resources: crate::regs::Resources<'a>,
 }
 
+/// The 27.2 record layout of the GPU family. G13G and G14G share one; G14X (the
+/// multi-cluster G14S) has its own.
+pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi::Layout> {
+    match (cfg.gpu_gen, cfg.gpu_variant) {
+        (hw::GpuGen::G13, _) | (hw::GpuGen::G14, hw::GpuVariant::G) => {
+            Ok(&g14_v27_2_abi::LAYOUT_G14G)
+        }
+        (hw::GpuGen::G14, hw::GpuVariant::S) => Ok(&g14_v27_2_abi::LAYOUT_G14X),
+        _ => Err(ENODEV),
+    }
+}
+
 /// Starts the firmware and retires the boot job.
 pub(crate) fn start<'a>(
     pdev: &'a platform::Device<device::Core<'_>>,
     cfg: &'static hw::HwConfig,
-    registers: &'static [hw::RegisterV27_2],
-    writable: u64,
+    chip: &'static hw::HwConfigV27_2,
 ) -> Result<Started<'a>> {
     use kernel::dma::{Device as _, DmaMask};
     let dev: &device::Device = pdev.as_ref();
+    // Confirm PMGR auto-PM is cleared and ps_gfx is ACTIVE before any GPU MMIO or firmware
+    // bring-up, even if a prior unbind skipped teardown with `no_auto_pm = false`.
+    // Unsupported provider topologies (e.g. T8112 `pmp_report_gfx` or PMGR disabled) return
+    // `EOPNOTSUPP` and keep PMGR auto-PM unavailable without failing probe.
+    let auto_pm = g14_v27_2_abi::AutoPmState::probe_clear(
+        set_gpu_auto_pm(dev, false),
+        EOPNOTSUPP,
+    )?;
     let geometry = mmu::UatGeometry { ias: cfg.uat_ias, oas: cfg.uat_oas };
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
-    let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(), sgx.start())?;
+    let layout = family_layout(cfg)?;
+    if sgx.size() < layout.fender_state as u64 + 0x1000 { return Err(EINVAL); }
+    let asc = AscControl::new(pdev.resource_by_name(c"asc").ok_or(EINVAL)?.start(),
+                              sgx.start() + layout.fender_state as u64)?;
     let control = asc.read(ASC_CPU_CONTROL);
     if control & ASC_RUN != 0 { return Err(EBUSY); }
     let notify = Notify::new(dev)?;
@@ -526,11 +641,22 @@ pub(crate) fn start<'a>(
         rtkit::RtKit::<Firmware>::new(dev, None, 0, notify.clone())?,
         GFP_KERNEL)?;
     let resources = crate::regs::Resources::new(pdev)?;
+    if layout.pmp_agx_vote {
+        // The PMP grants the GPU clusters only on this vote, and the firmware waits for them
+        // without a timeout: do not start it without the vote.
+        if let Err(err) = vote_pmp_agx() {
+            if err != EPROBE_DEFER {
+                dev_err!(dev, "GPU firmware 27.2: PMP AGX vote failed: {:?}\n", err);
+            }
+            return Err(err);
+        }
+    }
     let fault = FaultStatus::new(sgx.start(), cfg)?;
     let copy_bytes: u32 = dev.fwnode().ok_or(ENODEV)?
         .property_read(c"apple,coredump-copy-buffer").required_by(dev)?;
     let board = gpu::BoardV27_2 {
-        sgx: sgx.start(), sgx_size: sgx.size() as u64, copy_bytes, registers, writable,
+        sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
+        id_unk18: resources.id_unk18(),
     };
 
     // SAFETY: the mask is the UAT's physical width.
@@ -542,7 +668,7 @@ pub(crate) fn start<'a>(
     let graph = GpuManagerG14V13_5::build_graph(&drm, &resources, cfg, KBox::new(uat, GFP_KERNEL)?,
                                                 gpu::GraphProfile::G14V27_2)?;
     let root = RootV27_2::build(&graph, &board)?;
-    let pool = CommandPool::new(&mut gpu::GpuManager::alloc(&*graph), cfg)?;
+    let pool = CommandPool::new(&mut gpu::GpuManager::alloc(&*graph), cfg, layout)?;
     // Pre-link the timestamp aperture's tables before the initial boot-time mirror; once
     // attached below, later kernel-window mappings mirror new L2 tables dynamically.
     graph.kernel_uat().prepare_kernel_tables(&[graph.timestamp_range()])?;
@@ -550,6 +676,8 @@ pub(crate) fn start<'a>(
     window.install()?;
     window.announce();
     asc.write(ASC_CPU_CONTROL, control | ASC_RUN);
+    let run_at = Instant::<Monotonic>::now();
+    let mut initialized_ms = None;
 
     // From here the firmware may read everything the window names: nothing is freed.
     let mut booted = false;
@@ -571,6 +699,7 @@ pub(crate) fn start<'a>(
         // The firmware sets status +0x14 when it has initialized; the first control record
         // waits for it.
         wait(&root, 2000, || root.initialized())?;
+        initialized_ms = Some(run_at.elapsed().as_millis());
         step = "keep-powered policy";
         set_idle_policy(&root, &mut peer, false)?;
         // Powered initialization installs the command handlers and then clears the
@@ -578,7 +707,7 @@ pub(crate) fn start<'a>(
         step = "command-handler installation";
         wait(&root, 500, || root.commands_installed())?;
         step = "boot job";
-        root.publish_boot_job(resources.operating_point())?;
+        root.publish_boot_job(asc.fender())?;
         peer.as_mut().send_message(EP_DOORBELL, gpu::COMPUTE_KICK)?;
         wait(&root, 3000, || root.boot_job_complete())?;
         step = "idle power-off policy";
@@ -588,6 +717,14 @@ pub(crate) fn start<'a>(
         Ok(allowed) => allowed,
         Err(e) => {
             dev_err!(dev, "GPU firmware 27.2 did not start: {}: {:?}\n", step, e);
+            log_startup_failure(dev, &root, &peer, run_at, initialized_ms);
+            if step == "boot job" {
+                root.log_boot_job(dev);
+                root.log_dispatch_state(dev);
+                if gpu_powered(asc.fender()) {
+                    fault.log(dev);
+                }
+            }
             halt_unowned(dev, peer, root, asc, booted);
             core::mem::forget(window);
             core::mem::forget(pool);
@@ -600,7 +737,7 @@ pub(crate) fn start<'a>(
     // retains `graph` for the life of the boot).
     graph.kernel_uat().attach_firmware_window(window);
     let backend = Backend::start(
-        &drm, dev, notify, peer, root, graph, pool, asc, fault, cfg, idle_off_allowed,
+        &drm, dev, notify, peer, root, graph, pool, asc, fault, cfg, idle_off_allowed, auto_pm,
     )?;
     Ok(Started { backend, drm, binding, resources })
 }
@@ -627,10 +764,18 @@ struct Inflight {
     slot: usize,
     /// Queue publications up to and including this command, counted from take-over.
     ordinal: u64,
+    /// When the command was published, and again when it reached the front of the queue: the
+    /// timeout bounds how long the front command runs, not how long work waits behind it.
     started: Instant<Monotonic>,
     /// Set when the firmware stopped this command: it fails its packet when it leaves the queue.
     doomed: Option<Error>,
     _bind: mmu::VmBind,
+}
+
+#[derive(Clone, Copy)]
+enum FragmentFlight {
+    Pending([u64; 2]),
+    Published(u32),
 }
 
 struct RenderFlight {
@@ -640,10 +785,16 @@ struct RenderFlight {
     scene: render::Prep,
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
-    targets: [u32; 2],
+    tiler_target: u32,
+    fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    publication_error: Option<Error>,
 }
+
+/// Keep one render for each active render data master. Only the tail's tiler can
+/// still be running; the preceding render has reached its tiler retirement.
+const RENDER_DATA_MASTERS: usize = 2;
 
 /// Who a recovery round blamed, for its log line: the client, and the stopped work's stamps
 /// (render: tiler and fragment; compute: the stopped command's and the queue's current one).
@@ -659,6 +810,8 @@ struct Blamed {
 enum PublishError {
     /// All UAT context slots are currently held; retry without blocking under `Runtime::state`.
     BindBusy,
+    /// Changing a parameter buffer binding needs both render data masters idle.
+    RenderDrain,
     /// Any other publication failure.
     Error(Error),
 }
@@ -688,6 +841,7 @@ struct State {
     waiting_unlink: Option<FirmwareWait>,
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
+    waiting_ring: Option<FirmwareWait>,
     /// Publications and retirements counted on the queue's position block.
     published: u64,
     /// Completion stamps seen before the retired position they precede.
@@ -705,7 +859,7 @@ struct State {
     retired_raw: u32,
     capacity: u32,
     inflight: KVec<Inflight>,
-    rendering: Option<RenderFlight>,
+    rendering: KVec<RenderFlight>,
     pending: KVec<(Arc<Packet>, usize)>,
     accepting: bool,
     submitted: u64,
@@ -713,6 +867,10 @@ struct State {
     /// Set when the DT power-controller calibration is present and runtime idle power-off is
     /// permitted (firmware powers the GPU off after `fender_idle_off_delay_ms` of inactivity).
     idle_off_allowed: bool,
+    /// Set while PMGR `ps_gfx` hardware automatic PM has been enabled via `set_gpu_auto_pm(true)`
+    /// and not yet cleared. Tracked separately from `idle_off_allowed` so startup/sleep/teardown
+    /// unwinds stay exact on partial failures.
+    auto_pm: g14_v27_2_abi::AutoPmState,
     /// Set while a PMGR fabric/DCS busy reference is held for active GPU work.
     gpu_busy_held: bool,
     /// A fault or timeout the firmware reported (error, named slot), answered by `recover`.
@@ -745,7 +903,11 @@ impl State {
     /// Stop publishing this packet. Report failure only once any published prefix retires.
     fn fail_publication(&mut self, packet: &Arc<Packet>, err: Error) {
         let _ = self.pending.remove(0);
-        if let Some(last) = self.inflight.iter_mut().rev()
+        if let Some(last) = self.rendering.iter_mut().rev()
+            .find(|flight| Arc::ptr_eq(&flight.packet, packet))
+        {
+            last.publication_error = Some(err);
+        } else if let Some(last) = self.inflight.iter_mut().rev()
             .find(|flight| Arc::ptr_eq(&flight.packet, packet))
         {
             last.publication_error = Some(err);
@@ -753,7 +915,7 @@ impl State {
             if g14_v27_2_abi::guard_releasable(false, self.kept(packet)) {
                 packet.release_guard();
             }
-            packet.finish(Err(err));
+            packet.fail_packet(err);
         }
     }
 
@@ -787,7 +949,7 @@ impl State {
     }
 
     fn running(&self) -> bool {
-        !self.inflight.is_empty() || self.rendering.is_some()
+        !self.inflight.is_empty() || !self.rendering.is_empty()
     }
 
     fn ensure_gpu_busy(&mut self) -> Result {
@@ -808,7 +970,7 @@ impl State {
     /// Whether a queue holds any of the packet's commands.
     fn live(&self, packet: &Arc<Packet>) -> bool {
         self.inflight.iter().any(|flight| Arc::ptr_eq(&flight.packet, packet))
-            || self.rendering.as_ref().is_some_and(|flight| Arc::ptr_eq(&flight.packet, packet))
+            || self.rendering.iter().any(|flight| Arc::ptr_eq(&flight.packet, packet))
     }
 
     /// Whether a recovery stopped a command of the packet: it stays owned for the boot.
@@ -903,9 +1065,6 @@ impl Runtime {
     /// notifications run the service, which retires it and publishes the rest.
     pub(crate) fn submit(self: &Arc<Self>, packet: Arc<Packet>) -> Result {
         if !self.healthy() { return Err(EIO); }
-        if packet.commands.is_empty() {
-            return Err(ENOTSUPP);
-        }
         // A VM that lost its context (a recovery found it guilty, or its work failed) runs
         // nothing more on the GPU.
         if vm_failed(&packet) { return Err(EIO); }
@@ -913,7 +1072,23 @@ impl Runtime {
         let state = Option::as_mut(&mut *guard).ok_or(ENODEV)?;
         if !self.healthy() { return Err(EIO); }
         if !state.accepting { return Err(ENODEV); }
-        state.pending.push((packet, 0), GFP_KERNEL)?;
+        let start = usize::from(
+            state.pending.first().is_some_and(|(_, idx)| *idx != 0)
+                || state.waiting_bind.is_some(),
+        );
+        let at = start
+            + state.pending[start..]
+                .iter()
+                .position(|(p, _)| p.urgency < packet.urgency)
+                .unwrap_or(state.pending.len() - start);
+        state.pending.reserve(1, GFP_KERNEL)?;
+        state
+            .pending
+            .insert_within_capacity(at, (packet, 0))
+            .map_err(|_| ENOMEM)?;
+        if at == 0 {
+            state.waiting_ring = None;
+        }
         self.pump(state);
         Ok(())
     }
@@ -932,10 +1107,12 @@ impl Runtime {
             }
             if front_removed {
                 state.waiting_bind = None;
+                state.waiting_ring = None;
             }
             if state.pending.is_empty() {
                 state.waiting_unlink = None;
                 state.waiting_bind = None;
+                state.waiting_ring = None;
                 if !state.running() {
                     self.idle.notify_all();
                 }
@@ -949,13 +1126,14 @@ impl Runtime {
         self.healthy.store(false, Ordering::Release);
         self.idle.notify_all();
         state.waiting_bind = None;
+        state.waiting_ring = None;
         while let Some((packet, _)) = state.pending.pop() {
             if !state.owns(&packet) {
                 packet.release_guard();
             }
             packet.finish(Err(error));
         }
-        if let Some(flight) = &state.rendering {
+        for flight in state.rendering.iter() {
             if let Some(status) = flight.packet.vm.status() { status.record(error); }
             flight.packet.finish(Err(error));
         }
@@ -1046,11 +1224,54 @@ impl Runtime {
         false
     }
 
-    /// Compute commands may pipeline. A render pair is a scheduling boundary so its buffer,
-    /// timestamps and dependencies remain owned until both data masters retire.
+    /// Handle transient `EBUSY` from submission-ring staging without failing the packet
+    /// immediately. Arms a bounded delayed retry capped at `COMMAND_TIMEOUT_MS`; returns `true`
+    /// once the wait expires and the front packet has been failed so `pump()` can continue.
+    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {
+        match FirmwareWait::kick_due(&mut state.waiting_ring) {
+            Ok(true) => {
+                let kick_err = if paired {
+                    [FRAGMENT, TILER]
+                        .into_iter()
+                        .filter(|&dm| state.root.render_queue_announced(dm))
+                        .try_for_each(|dm| {
+                            state
+                                .peer
+                                .as_mut()
+                                .send_message(EP_DOORBELL, RootV27_2::render_kick(dm))
+                        })
+                } else {
+                    state
+                        .peer
+                        .as_mut()
+                        .send_message(EP_DOORBELL, gpu::COMPUTE_KICK)
+                };
+                if let Err(err) = kick_err {
+                    self.fail_all(state, err);
+                    return false;
+                }
+            }
+            Ok(false) => {}
+            Err(_) => {
+                state.waiting_ring = None;
+                dev_err!(
+                    self.dev,
+                    "GPU: submission ring busy for {} ms\n",
+                    COMMAND_TIMEOUT_MS
+                );
+                state.fail_publication(packet, EBUSY);
+                return true;
+            }
+        }
+        self.notify.retry();
+        false
+    }
+
+    /// Overlap a render's tiler with the preceding fragment only on the same
+    /// DRM queue and when the command restricts render waits to its fragment.
     fn pump(&self, state: &mut State) {
         self.acknowledge(state);
-        if !self.healthy() || self.asleep.load(Ordering::Acquire) || state.rendering.is_some() {
+        if !self.healthy() || self.asleep.load(Ordering::Acquire) {
             return;
         }
         while state.inflight.len() < POOL_SLOTS - 1 && !state.pending.is_empty() {
@@ -1058,22 +1279,61 @@ impl Runtime {
             if vm_failed(&packet) {
                 // Queued before its VM failed: none of it is published from now on.
                 state.waiting_bind = None;
+                state.waiting_ring = None;
                 state.fail_publication(&packet, EIO);
+                continue;
+            }
+            if packet.commands.is_empty() {
+                if state.running() {
+                    return;
+                }
+                state.waiting_bind = None;
+                state.waiting_ring = None;
+                let _ = state.pending.remove(0);
+                packet.retired();
                 continue;
             }
             let command = packet.commands[index];
             let paired = matches!(command, Command::Render { .. });
-            if paired && state.running() { return; }
+            if paired && !state.inflight.is_empty() {
+                state.waiting_ring = None;
+                return;
+            }
+            let predecessor = if let Some(previous) = state.rendering.last() {
+                let Command::Render { command, .. } = command else { return; };
+                let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                let same_queue = previous.packet.render_queue.as_ref()
+                    .zip(packet.render_queue.as_ref())
+                    .is_some_and(|(previous, current)| Arc::ptr_eq(previous, current));
+                if state.rendering.len() >= RENDER_DATA_MASTERS
+                    || !same_queue
+                    || !matches!(previous.fragment, FragmentFlight::Published(_))
+                    || previous.doomed.is_some()
+                    || previous.publication_error.is_some()
+                    || command.flags & fragment_barriers == 0
+                {
+                    return;
+                }
+                match state.root.render_done(TILER, previous.tiler_target, previous.stamps[TILER]) {
+                    Ok(true) => Some(previous.stamps[FRAGMENT]),
+                    Ok(false) => return,
+                    Err(e) => {
+                        self.fail_all(state, e);
+                        return;
+                    }
+                }
+            } else { None };
             let count = if paired { 2 } else { 1 };
             let slots = match self.free_slots(state, count) {
                 Ok(Some(slots)) => slots,
                 Ok(None) => {
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     return;
                 }
                 Err(err) => {
                     dev_err!(self.dev, "GPU: command pool stalled: {:?} busy={:#x} unacked={:#x} inflight={} rendering={}\n",
-                             err, state.busy, state.unacked, state.inflight.len(), state.rendering.is_some());
+                             err, state.busy, state.unacked, state.inflight.len(), state.rendering.len());
                     for slot in 0..POOL_SLOTS {
                         if let Ok((count, cursor, linked)) = state.pool.describe(slot) {
                             if linked != 0 || count != cursor {
@@ -1091,30 +1351,40 @@ impl Runtime {
                 Command::Compute(control) =>
                     self.publish_compute(state, &packet, index, control, last, slots[0]),
                 Command::Render { command, usc } =>
-                    self.publish_render(state, &packet, index, &command, usc, last, slots),
+                    self.publish_render(state, &packet, index, &command, usc, last, slots, predecessor),
             };
             match result {
                 Ok(()) => {
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     if paired || !self.healthy() { return; }
                 }
                 Err(PublishError::BindBusy) => {
+                    state.waiting_ring = None;
                     if !self.handle_bind_busy(state, &packet) {
                         return;
                     }
                 }
+                Err(PublishError::RenderDrain) => {
+                    state.waiting_ring = None;
+                    return;
+                }
                 Err(PublishError::Error(EAGAIN)) => {
                     // Fabric/DCS bandwidth unavailable while the system sleeps.
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     self.notify.retry();
                     return;
                 }
-                Err(PublishError::Error(EBUSY)) if state.running() => {
+                Err(PublishError::Error(EBUSY)) => {
                     state.waiting_bind = None;
-                    return;
+                    if !self.handle_ring_busy(state, &packet, paired) {
+                        return;
+                    }
                 }
                 Err(PublishError::Error(err)) => {
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     dev_err!(self.dev, "GPU: command publication failed {:?}\n", err);
                     state.fail_publication(&packet, err);
                 }
@@ -1127,6 +1397,7 @@ impl Runtime {
         control: crate::m3::agx_compute::Control, last: bool, slot: usize,
     ) -> core::result::Result<(), PublishError> {
         let preempt = packet.preempt.as_ref().ok_or(EINVAL)?.gpu_va().get();
+        state.root.check_compute()?;
         let bind = self.try_bind_vm(&packet.vm)?;
         let stamp = state.last.next();
         let job = ComputeJob {
@@ -1183,17 +1454,21 @@ impl Runtime {
     fn publish_render(
         &self, state: &mut State, packet: &Arc<Packet>, index: usize,
         command: &crate::m3::agx_uapi::UapiRenderCommand, usc: u64, last: bool, slots: [usize; 2],
+        predecessor: Option<event::EventValue>,
     ) -> core::result::Result<(), PublishError> {
         let queue = packet.render_queue.as_ref().ok_or(EINVAL)?;
+        state.root.check_render()?;
         let bind = self.try_bind_vm(&packet.vm)?;
-        let scene = queue.prepare(command, usc)?;
+        let scene = queue.prepare(command, usc, predecessor.is_some())?
+            .ok_or(PublishError::RenderDrain)?;
+        state.rendering.reserve(1, GFP_KERNEL).map_err(|_| ENOMEM)?;
         let context = bind.slot();
         let (tiler, tiler_stamp) = state.root.render_queue(TILER);
         let (fragment, fragment_stamp) = state.root.render_queue(FRAGMENT);
-        let stamps = [tiler_stamp.next(), fragment_stamp.next()];
+        let stamps = [tiler_stamp.next(), predecessor.unwrap_or(fragment_stamp).next()];
         let with_buffer = scene.buffer_op.is_some();
         let timestamps = packet.render_timestamp_addresses(index);
-        let attachments = &packet.render_attachments[index];
+        let attachments = packet.render_attachments(index);
         let ta = state.pool.encode_with(slots[TILER], context, state.sequence, stamps[TILER].raw(),
             |cmd, stream, common| {
                 render::encode_vertex(cmd, stream, &common, &tiler, tiler.compute_state,
@@ -1208,7 +1483,8 @@ impl Runtime {
             |cmd, stream, common| {
                 render::encode_fragment(cmd, stream, &common, &fragment, fragment.compute_state,
                     command, &scene, timestamps[FRAGMENT], &attachments[FRAGMENT])?;
-                render::encode_own_barrier(&mut cmd[render::OWN_BARRIER_AT..][..render::OWN_BARRIER_SIZE],
+                render::encode_own_barrier(
+                    &mut cmd[render::OWN_BARRIER_AT..][..render::OWN_BARRIER_SIZE],
                     &tiler, stamps[TILER].raw(), stamps[FRAGMENT].raw());
                 Ok(())
             })?;
@@ -1223,35 +1499,53 @@ impl Runtime {
                 return Err(err.into());
             }
         };
-        let fs_post = match state.root.stage_render(FRAGMENT, &fs_work) {
-            Ok(p) => p,
-            Err(err) => {
-                drop(ta_post);
-                state.release_gpu_busy_if_idle();
-                return Err(err.into());
+        // A following tiler may run early. Its fragment stays private until its predecessor
+        // retires, since a stopped predecessor can leave without writing its completion stamp.
+        let fs_post = if predecessor.is_some() {
+            None
+        } else {
+            match state.root.stage_render(FRAGMENT, &fs_work) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    drop(ta_post);
+                    state.release_gpu_busy_if_idle();
+                    return Err(err.into());
+                }
             }
         };
-        state.rendering = Some(RenderFlight {
+        let flight = RenderFlight {
             packet: packet.clone(), last, bind, scene, slots, stamps,
-            targets: [ta_post.target(), fs_post.target()], started: Instant::now(), doomed: None,
-        });
+            tiler_target: ta_post.target(),
+            fragment: fs_post.as_ref().map_or(FragmentFlight::Pending(fs_work),
+                |post| FragmentFlight::Published(post.target())),
+            started: Instant::now(),
+            doomed: None, publication_error: None,
+        };
+        if state.rendering.push_within_capacity(flight).is_err() {
+            drop(ta_post);
+            drop(fs_post);
+            state.release_gpu_busy_if_idle();
+            return Err(ENOMEM.into());
+        }
         queue.published();
         packet.mark_published();
-        // Queue the fragment dependency before kicking the tiler that satisfies it.
-        fs_post.publish();
-        ta_post.publish();
-        for slot in slots {
-            state.pool.mark_published(slot);
+        // For an idle pair, queue the fragment dependency before kicking its tiler.
+        let fragment_published = fs_post.is_some();
+        if let Some(post) = fs_post {
+            post.publish();
+            state.pool.mark_published(slots[FRAGMENT]);
         }
+        ta_post.publish();
+        state.pool.mark_published(slots[TILER]);
         for slot in slots {
             state.busy |= 1 << slot;
             state.unacked &= !(1 << slot);
         }
         state.next_slot = (slots[FRAGMENT] + 1) % POOL_SLOTS;
         state.sequence += 2;
-        state.submitted += 2;
+        state.submitted += 1 + u64::from(fragment_published);
         state.advance_packet(last);
-        for dm in [FRAGMENT, TILER] {
+        for dm in [FRAGMENT, TILER].into_iter().skip(usize::from(!fragment_published)) {
             if let Err(err) = state.peer.as_mut().send_message(EP_DOORBELL, RootV27_2::render_kick(dm)) {
                 self.fail_all(state, err);
                 break;
@@ -1274,13 +1568,45 @@ impl Runtime {
     }
 
     fn retire_render(&self, state: &mut State) -> Result {
-        let Some(flight) = state.rendering.as_ref() else { return Ok(()); };
-        let (targets, stamps, doomed, started) =
-            (flight.targets, flight.stamps, flight.doomed, flight.started);
+        while self.retire_render_head(state)? {}
+        Ok(())
+    }
+
+    fn retire_render_head(&self, state: &mut State) -> Result<bool> {
+        let Some(flight) = state.rendering.first_mut() else { return Ok(false); };
+        if let FragmentFlight::Pending(work) = flight.fragment {
+            if flight.doomed.is_none() {
+                let post = match state.root.stage_render(FRAGMENT, &work) {
+                    Ok(post) => post,
+                    Err(EBUSY)
+                        if flight.started.elapsed() < Delta::from_millis(COMMAND_TIMEOUT_MS) =>
+                    {
+                        self.notify.retry();
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                };
+                flight.fragment = FragmentFlight::Published(post.target());
+                post.publish();
+                state.pool.mark_published(flight.slots[FRAGMENT]);
+                state.submitted += 1;
+                state.peer.as_mut().send_message(EP_DOORBELL, RootV27_2::render_kick(FRAGMENT))?;
+            }
+        }
+        let (tiler_target, fragment, stamps, doomed, started) =
+            (flight.tiler_target, flight.fragment, flight.stamps, flight.doomed, flight.started);
         let done = |root: &RootV27_2, dm: usize| -> Result<bool> {
+            let target = if dm == TILER {
+                tiler_target
+            } else if let FragmentFlight::Published(target) = fragment {
+                target
+            } else {
+                // Recovery withdrew this fragment before the firmware could see it.
+                return Ok(true);
+            };
             // A command the firmware stopped leaves its queue without reaching its stamp.
-            if doomed.is_some() { root.render_retired(dm, targets[dm]) }
-            else { root.render_done(dm, targets[dm], stamps[dm]) }
+            if doomed.is_some() { root.render_retired(dm, target) }
+            else { root.render_done(dm, target, stamps[dm]) }
         };
         let mut ta_done = done(&state.root, TILER)?;
         let mut fs_done = done(&state.root, FRAGMENT)?;
@@ -1298,18 +1624,28 @@ impl Runtime {
             }
         }
         if ta_done && fs_done {
-            let flight = state.rendering.take().ok_or(EIO)?;
-            for slot in flight.slots {
-                self.retire_slot(state, slot);
+            let flight = state.rendering.remove(0).map_err(|_| EIO)?;
+            if let Some(next) = state.rendering.first_mut() {
+                next.started = Instant::now();
+            }
+            self.retire_slot(state, flight.slots[TILER]);
+            if matches!(flight.fragment, FragmentFlight::Published(_)) {
+                self.retire_slot(state, flight.slots[FRAGMENT]);
+            } else {
+                state.busy &= !(1 << flight.slots[FRAGMENT]);
             }
             if let Some(err) = flight.doomed {
                 self.fail_doomed(state, &flight.packet, err);
                 self.keep(&mut state.kept_renders, flight);
+            } else if let Some(err) = flight.publication_error {
+                if !state.owns(&flight.packet) { flight.packet.release_guard(); }
+                flight.packet.fail_packet(err);
             } else if flight.last {
                 flight.packet.retired();
-            } else if !state.pending(&flight.packet) {
+            } else if !state.owns(&flight.packet) && !state.pending(&flight.packet) {
                 flight.packet.release_guard();
             }
+            return Ok(true);
         } else if started.elapsed() > Delta::from_millis(COMMAND_TIMEOUT_MS) {
             dev_err!(self.dev, "GPU: render timed out: TA retired={} fragment retired={}\n", ta_done, fs_done);
             if g14_v27_2_abi::command_timeout_action(state.root.recovery_phase()?)
@@ -1320,13 +1656,13 @@ impl Runtime {
                 // stopped render's fence is signalled and the queue behind it runs without
                 // waiting for another message; an innocent render got its clock restarted.
                 if self.recover(state, ETIMEDOUT, -1)? {
-                    return self.retire_render(state);
+                    return Ok(true);
                 }
             }
             self.log_silent_hang(state, "render");
             return Err(ETIMEDOUT);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Fails a packet the firmware stopped, once none of its commands is in a queue: its
@@ -1346,6 +1682,7 @@ impl Runtime {
             let _ = state.pending.remove(i);
             if i == 0 {
                 state.waiting_bind = None;
+                state.waiting_ring = None;
             }
         }
         // Record it even if a racing scheduler timeout already claimed the fence (as fail_all).
@@ -1385,14 +1722,18 @@ impl Runtime {
     /// Marks the work the firmware's snapshot named (`g14_v27_2_abi::Attribution`): the
     /// published render pair, or the compute command with that completion stamp and the rest of
     /// its packet. Err(EIO) if that work is no longer tracked: the caller then fails all work.
-    fn blame(&self, state: &mut State, error: Error, work: Stopped) -> Result<Blamed> {
+    fn blame(&self, state: &mut State, error: Error, work: Stopped,
+             render_index: Option<usize>) -> Result<Blamed> {
         let blamed = match work {
             Stopped::Render => {
-                let Some(packet) = state.rendering.as_ref().map(|f| f.packet.clone())
-                    else { return Err(EIO); };
-                self.reserve_kept(state, &packet)?;
-                let Some(flight) = state.rendering.as_mut() else { return Err(EIO); };
-                flight.doomed = Some(error);
+                // The active renders share a DRM queue and buffer. On error,
+                // retain both scenes and report loss of their shared VM.
+                for index in 0..state.rendering.len() {
+                    let packet = state.rendering[index].packet.clone();
+                    self.reserve_kept(state, &packet)?;
+                }
+                for flight in state.rendering.iter_mut() { flight.doomed.get_or_insert(error); }
+                let flight = state.rendering.get(render_index.ok_or(EIO)?).ok_or(EIO)?;
                 latch_guilty(&flight.packet, error);
                 Blamed { owner: flight.packet.owner,
                          stamps: [flight.stamps[TILER].raw(), flight.stamps[FRAGMENT].raw()],
@@ -1423,21 +1764,44 @@ impl Runtime {
     fn log_silent_hang(&self, state: &State, work: &str) {
         state.root.log_timeout(&self.dev);
         state.fault.log(&self.dev);
+        // The Fender performance state: the operating point index in bits 3:0, bit 4 while a
+        // change is pending.
+        dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work,
+                 state.asc.fender());
         let (events, seen) = state.recent_events();
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
                  work, &events[..seen], state.events_read, reports, answered, state.ledger.last());
     }
 
+    /// For a recovery that stopped the render in flight: what the firmware left of it in host
+    /// memory (`RootV27_2::log_render_recovery`, the render queue's `log_recovery`).
+    fn log_render_recovery(&self, state: &State) {
+        for flight in state.rendering.iter() {
+            state.root.log_render_recovery(&self.dev, [flight.stamps[TILER].raw(),
+                                                       flight.stamps[FRAGMENT].raw()]);
+            if let Some(queue) = flight.packet.render_queue.as_ref() {
+                queue.log_recovery(&self.dev, &flight.scene);
+            }
+        }
+    }
+
     /// Whether the stopped work has left its queue: the render pair, or the compute command at
     /// `stopped` (its packet's later commands run normally and are failed as they retire).
     fn doomed_retired(&self, state: &mut State, stopped: Option<u64>) -> Result<bool> {
-        if let Some(flight) = state.rendering.as_ref() {
-            if flight.doomed.is_some() {
-                return Ok(state.root.render_retired(TILER, flight.targets[TILER])?
-                    && state.root.render_retired(FRAGMENT, flight.targets[FRAGMENT])?);
+        let mut doomed_render = false;
+        for flight in state.rendering.iter().filter(|flight| flight.doomed.is_some()) {
+            doomed_render = true;
+            if !state.root.render_retired(TILER, flight.tiler_target)? {
+                return Ok(false);
+            }
+            if let FragmentFlight::Published(target) = flight.fragment {
+                if !state.root.render_retired(FRAGMENT, target)? {
+                    return Ok(false);
+                }
             }
         }
+        if doomed_render { return Ok(true); }
         let Some(ordinal) = stopped.or_else(||
             state.inflight.iter().rev().find(|f| f.doomed.is_some()).map(|f| f.ordinal))
             else { return Ok(true); };
@@ -1510,17 +1874,27 @@ impl Runtime {
             previous = Some(generation);
             // Retired work must not be blamed: refresh the retired position first.
             self.advance(state)?;
-            let render = state.rendering.as_ref()
-                .map(|f| [f.stamps[TILER].raw(), f.stamps[FRAGMENT].raw()]);
             let mut attribution = g14_v27_2_abi::Attribution::default();
             let mut entries = 0;
             let mut first = [(0u32, 0u32); 4];
-            let mut stopped_tiler = false;
+            let mut stopped_tiler = None;
+            let mut stopped_render = None;
             for i in 0..gpu::RECOVERY_SNAPSHOT_ENTRIES {
                 let (flags, target) = state.root.recovery_entry(i)?;
                 let Some(entry) = SnapshotEntry::decode(flags, target) else { break; };
                 entries += 1;
-                stopped_tiler |= gpu::stopped_tiler(entry.flags);
+                let tiler = gpu::stopped_tiler(entry.flags);
+                let dm = if tiler { TILER } else { FRAGMENT };
+                let render = state.rendering.iter().enumerate()
+                    .find(|(_, flight)| {
+                        (tiler || matches!(flight.fragment, FragmentFlight::Published(_)))
+                            && flight.stamps[dm].raw() == entry.target
+                    })
+                    .map(|(index, flight)| {
+                        stopped_render.get_or_insert(index);
+                        if tiler { stopped_tiler = Some(index); }
+                        [flight.stamps[TILER].raw(), flight.stamps[FRAGMENT].raw()]
+                    });
                 let retired = state.retired_total;
                 let inflight = &state.inflight;
                 attribution.add(entry.flags, entry.target, render, |stamp| {
@@ -1538,7 +1912,7 @@ impl Runtime {
                          generation, error, slot, entries, shown, &events[..seen]);
                 return Err(EIO);
             };
-            let blamed = self.blame(state, error, work)?;
+            let blamed = self.blame(state, error, work, stopped_render)?;
             let (what, second) = match work {
                 Stopped::Render => ("render, tiler", "fragment"),
                 Stopped::Compute(_) => ("compute", "queue at"),
@@ -1547,13 +1921,28 @@ impl Runtime {
                       generation, error, slot, &events[..seen], entries, shown, what,
                       blamed.stamps[0], second, blamed.stamps[1],
                       blamed.owner.process(), blamed.owner.pid);
-            if stopped_tiler {
-                if let Some(flight) = state.rendering.as_ref() {
-                    let ta_left = state.root.render_retired(TILER, flight.targets[TILER])?;
+            // Clients can cause recoveries: limit the reports that take several lines.
+            let (log, suppressed) = self.graph.fault_log_ratelimit();
+            if log {
+                if suppressed > 0 {
+                    dev_warn!(self.dev, "GPU: (+{} suppressed recovery reports)\n", suppressed);
+                }
+                for &(flags, target) in shown {
+                    dev_warn!(self.dev, "GPU: recovery {}: entry {:#x} -> {:?}, stamp {:#x}\n",
+                              generation, flags, g14_v27_2_abi::snapshot_detail(flags), target);
+                }
+                if work == Stopped::Render {
+                    self.log_render_recovery(state);
+                }
+            }
+            if let Some(index) = stopped_tiler {
+                if let Some(flight) = state.rendering.get(index) {
+                    let ta_left = state.root.render_retired(TILER, flight.tiler_target)?;
                     if !ta_left {
                         // SAFETY: the firmware is in recovery phase 1 with every queue stopped,
                         // so the GPU does not access the stopped tiler's TPC; the CPU reads it
-                        // nowhere, and the state lock (held) serializes every render flight.
+                        // nowhere. The state lock excludes a concurrent publication and
+                        // the predecessor's tiler retires before another tiler is published.
                         unsafe { flight.scene.clear_tpc()? };
                         dev_err!(self.dev, "GPU: cleared the stopped tiler's TPC storage\n");
                     }
@@ -1583,8 +1972,9 @@ impl Runtime {
                     // Work behind the stopped command waited out the recovery: restart its clocks.
                     let now = Instant::now();
                     state.waiting_bind = None;
+                    state.waiting_ring = None;
                     for flight in state.inflight.iter_mut() { flight.started = now; }
-                    if let Some(flight) = state.rendering.as_mut() { flight.started = now; }
+                    for flight in state.rendering.iter_mut() { flight.started = now; }
                     dev_err!(self.dev,
                              "GPU: recovered ({} so far): stopped work left the queue after {} ms\n",
                              state.recoveries, start.elapsed().as_millis());
@@ -1603,8 +1993,12 @@ impl Runtime {
                     }
                 }
                 if start.elapsed() > Delta::from_millis(RECOVERY_DRAIN_MS) {
+                    // Fails all work, so this is reported once.
                     dev_err!(self.dev, "GPU: stopped work did not leave the queue\n");
                     state.root.log_timeout(&self.dev);
+                    if work == Stopped::Render {
+                        self.log_render_recovery(state);
+                    }
                     return Err(ETIMEDOUT);
                 }
                 fsleep(Delta::from_millis(1));
@@ -1658,8 +2052,8 @@ impl Runtime {
                         self.notify.retry();
                         return Ok(());
                     };
-                    let granted = state.rendering.as_ref()
-                        .filter(|flight| flight.bind.slot() == request.vm && flight.scene.slot() == request.buffer)
+                    let granted = state.rendering.iter()
+                        .find(|flight| flight.bind.slot() == request.vm && flight.scene.slot() == request.buffer)
                         .and_then(|flight| flight.packet.render_queue.as_ref())
                         .is_some_and(|queue| queue.grow().unwrap_or(false));
                     reply.grow(request, granted)?;
@@ -1672,6 +2066,11 @@ impl Runtime {
                 }
                 FirmwareEvent::Timeout { slot } => {
                     dev_err!(self.dev, "GPU firmware timed out a command (slot {})\n", slot);
+                    // G14 27.2 reports page faults with this record too (it never posts kind
+                    // 0), so the fault status tells a stall from a fault.
+                    if gpu_powered(state.asc.fender()) {
+                        state.fault.log(&self.dev);
+                    }
                     state.firmware_error.get_or_insert((ETIMEDOUT, slot));
                     if !core::mem::replace(&mut reported, true) { state.ledger.report(); }
                 }
@@ -1746,13 +2145,23 @@ impl Runtime {
             let (ordinal, started, expected) = (front.ordinal, front.started, front.stamp.raw());
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
+                    // The next command only starts running now: compute commands run in
+                    // queue order, so a backlog of slow commands is progress, not a hang.
+                    if let Some(next) = state.inflight.first_mut() {
+                        next.started = Instant::now();
+                    }
                     self.retire_slot(state, done.slot);
                     if let Some(err) = done.doomed {
                         self.fail_doomed(state, &done.packet, err);
                         self.keep(&mut state.kept_compute, done);
                     } else if let Some(err) = done.publication_error {
-                        done.packet.release_guard();
-                        done.packet.finish(Err(err));
+                        if g14_v27_2_abi::guard_releasable(
+                            state.live(&done.packet),
+                            state.kept(&done.packet),
+                        ) {
+                            done.packet.release_guard();
+                        }
+                        done.packet.fail_packet(err);
                     } else if done.last {
                         done.packet.retired();
                     } else if !state.owns(&done.packet) && !state.pending(&done.packet) {
@@ -1798,6 +2207,13 @@ impl Runtime {
     /// failed rather than resuming with an unconfirmed idle policy.
     #[cfg(CONFIG_APPLE_SOC_SLEEP)]
     fn abort_deep_prepare(&self, state: &mut State, policy_published: bool, err: Error) -> Error {
+        if state.auto_pm.abort_action() == g14_v27_2_abi::DeepAbortAction::FailStop {
+            state.hardware_unreachable = true;
+            self.fail_all(state, err);
+            self.notify.set_deep_sleeping(self, false);
+            self.asleep.store(false, Ordering::Release);
+            return err;
+        }
         if policy_published {
             if let Err(rb_err) = set_idle_policy(&state.root, &mut state.peer, false) {
                 dev_err!(
@@ -1811,6 +2227,9 @@ impl Runtime {
                 return err;
             }
         }
+        state.auto_pm.ensure_enabled(state.idle_off_allowed, || {
+            set_gpu_auto_pm(self.dev.as_ref(), true)
+        });
         self.notify.set_deep_sleeping(self, false);
         self.asleep.store(false, Ordering::Release);
         if self.healthy() {
@@ -1838,6 +2257,7 @@ impl Runtime {
         self.asleep.store(true, Ordering::Release);
         if let Some(state) = Option::as_mut(&mut *guard) {
             state.waiting_bind = None;
+            state.waiting_ring = None;
         }
         let mut remaining = msecs_to_jiffies(STOP_DRAIN_MS);
         loop {
@@ -1858,7 +2278,7 @@ impl Runtime {
             }
             if remaining == 0 {
                 dev_err!(self.dev, "GPU: sleep refused, {} compute commands and {} render pairs still running\n",
-                         state.inflight.len(), usize::from(state.rendering.is_some()));
+                         state.inflight.len(), state.rendering.len());
                 self.asleep.store(false, Ordering::Release);
                 self.pump(state);
                 return Err(EBUSY);
@@ -1930,6 +2350,17 @@ impl Runtime {
                     self.dev,
                     "GPU: deep sleep refused, GPU did not power off (fender={:#x}): {:?}\n",
                     state.asc.fender(),
+                    err
+                );
+                return Err(self.abort_deep_prepare(state, policy_published, err));
+            }
+            if let Err(err) = state
+                .auto_pm
+                .clear_for_transition(|| set_gpu_auto_pm(self.dev.as_ref(), false))
+            {
+                dev_err!(
+                    self.dev,
+                    "GPU: deep sleep refused, failed to clear ps_gfx auto-PM: {:?}\n",
                     err
                 );
                 return Err(self.abort_deep_prepare(state, policy_published, err));
@@ -2014,11 +2445,15 @@ impl Runtime {
                     }
                 } else {
                     dev_info!(self.dev, "GPU: deep sleep refused before commit\n");
+                    state.auto_pm.ensure_enabled(state.idle_off_allowed, || {
+                        set_gpu_auto_pm(self.dev.as_ref(), true)
+                    });
                 }
                 self.notify.set_deep_sleeping(self, false);
                 self.asleep.store(false, Ordering::Release);
                 state.waiting_unlink = None;
                 state.waiting_bind = None;
+                state.waiting_ring = None;
                 if self.healthy() {
                     self.pump(state);
                     self.notify.wake();
@@ -2071,9 +2506,13 @@ impl Runtime {
             state.waiting_unlink = None;
             state.waiting_control = None;
             state.waiting_bind = None;
+            state.waiting_ring = None;
             match restart {
                 Ok(idle_off_allowed) => {
                     state.idle_off_allowed = idle_off_allowed;
+                    state.auto_pm.ensure_enabled(idle_off_allowed, || {
+                        set_gpu_auto_pm(self.dev.as_ref(), true)
+                    });
                     // No round crosses a sleep (sleep_prepare refuses one), and the restarted
                     // firmware may count generations again from its start: forget old rounds.
                     state.ledger = g14_v27_2_abi::RecoveryLedger::default();
@@ -2098,6 +2537,7 @@ impl Runtime {
                   state.root.firmware_running(), state.pending.len());
         state.waiting_unlink = None;
         state.waiting_bind = None;
+        state.waiting_ring = None;
         if self.healthy() { self.pump(state); }
     }
 
@@ -2145,6 +2585,17 @@ impl Runtime {
                 state.submitted,
                 state.retired,
                 self.notify.messages.load(Ordering::Relaxed)
+            );
+        } else if let Err(err) = state
+            .auto_pm
+            .clear_for_transition(|| set_gpu_auto_pm(self.dev.as_ref(), false))
+        {
+            dev_err!(
+                self.dev,
+                "GPU stopped: skip teardown after auto-PM clear fail: {:?} (sub={} done={})\n",
+                err,
+                state.submitted,
+                state.retired
             );
         } else {
             let allowed = if state.idle_off_allowed {
@@ -2210,6 +2661,7 @@ impl Backend {
         fault: FaultStatus,
         cfg: &'static hw::HwConfig,
         idle_off_allowed: bool,
+        auto_pm: g14_v27_2_abi::AutoPmState,
     ) -> Result<Arc<Self>> {
         // The runtime is created empty first, so no allocation failure can drop firmware-visible
         // state. Every failure after the state is moved in goes through Runtime::stop, which
@@ -2262,6 +2714,7 @@ impl Backend {
             waiting_unlink: None,
             waiting_control: None,
             waiting_bind: None,
+            waiting_ring: None,
             published: 0,
             late: 0,
             busy: 0,
@@ -2272,12 +2725,13 @@ impl Backend {
             retired_raw: head,
             capacity,
             inflight: KVec::new(),
-            rendering: None,
+            rendering: KVec::new(),
             pending: KVec::new(),
             accepting: true,
             submitted: 0,
             retired: 0,
             idle_off_allowed,
+            auto_pm,
             gpu_busy_held: false,
             firmware_error: None,
             recoveries: 0,
@@ -2307,11 +2761,34 @@ impl Backend {
             }
         };
         let preempt_bytes = cfg.compute_preempt1_size + 0x20;
-        match Arc::new(Self { graph, runtime: runtime.clone(), scheduler, ids: gpu::SequenceIDs::default(), preempt_bytes },
-                       GFP_KERNEL) {
-            Ok(backend) => Ok(backend),
-            Err(e) => { runtime.stop(); Err(e.into()) }
+        let backend = match Arc::new(
+            Self {
+                graph,
+                runtime: runtime.clone(),
+                scheduler,
+                ids: gpu::SequenceIDs::default(),
+                preempt_bytes,
+            },
+            GFP_KERNEL,
+        ) {
+            Ok(backend) => backend,
+            Err(e) => {
+                runtime.stop();
+                return Err(e.into());
+            }
+        };
+        // Defer PMGR auto-PM until teardown owns every failure path.
+        {
+            let mut guard = backend.runtime.state.lock();
+            if let Some(state) = Option::as_mut(&mut *guard) {
+                if backend.runtime.healthy() {
+                    state.auto_pm.ensure_enabled(state.idle_off_allowed, || {
+                        set_gpu_auto_pm(dev, true)
+                    });
+                }
+            }
         }
+        Ok(backend)
     }
 
     pub(crate) fn stop(&self) { self.runtime.stop(); }
@@ -2341,10 +2818,13 @@ impl gpu::Gpu for Backend {
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
-    fn feature_flags(&self) -> u64 {
-        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_VM_STATUS as u64
-            | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64
+    fn supports_high_priority(&self) -> bool { true }
+    fn soft_faults(&self) -> bool { false }
+    fn backend_feature_flags(&self) -> u64 {
+        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64
             | uapi::DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH as u64
+            | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
     }
     fn tracked_submission(&self) -> bool { true }
     fn base_clock_hz(&self) -> u32 { <GpuManagerG14V13_5 as gpu::Gpu>::base_clock_hz(&self.graph) }

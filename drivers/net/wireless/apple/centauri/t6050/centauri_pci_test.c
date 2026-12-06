@@ -67,11 +67,26 @@ static void centauri_t6050_sleep_buffers_retained(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, centauri_t6050_failed_sleep_ok(false, cen_fake_fence, &fn));
 }
 
+static void centauri_t6050_ftab_ticket_required(struct kunit *test)
+{
+	u8 buf[0x60] = {};
+	const char *reason = NULL;
+
+	memcpy(buf + CENTAURI_FTAB_MAGIC_OFF, "rkosftab", 8);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), -EINVAL);
+	KUNIT_EXPECT_STREQ(test, reason, "FTAB has no ticket");
+
+	put_unaligned_le32(0x40, buf + CENTAURI_FTAB_TICKET_OFF);
+	put_unaligned_le32(0x20, buf + CENTAURI_FTAB_TICKET_LEN);
+	KUNIT_EXPECT_EQ(test, centauri_ftab_validate(buf, sizeof(buf), true, &reason), 0);
+}
+
 static struct kunit_case centauri_t6050_sleep_cases[] = {
 	KUNIT_CASE(centauri_t6050_sleep_nothing_live),
 	KUNIT_CASE(centauri_t6050_sleep_released_and_drained),
 	KUNIT_CASE(centauri_t6050_sleep_drain_timeout_twice),
 	KUNIT_CASE(centauri_t6050_sleep_buffers_retained),
+	KUNIT_CASE(centauri_t6050_ftab_ticket_required),
 	{}
 };
 

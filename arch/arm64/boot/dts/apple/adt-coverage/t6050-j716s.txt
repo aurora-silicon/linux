@@ -1510,10 +1510,10 @@
 /arm-io/sgx/:sotra_h17s_0 - -> MISSING
 /arm-io/sgx/:sotra_h17cr1_0 - -> MISSING
 /arm-io/sgx/:sotra_h17cr2_0 - -> MISSING
-/arm-io/gfx-asc 0x2302600000 -> MISSING
+/arm-io/gfx-asc 0x2302600000 -> /soc/mailbox@2302600000
 /arm-io/gfx-asc/iop-gfx-nub - -> WAIVED: Firmware endpoint container; hosting coprocessor is inventoried separately.
-/arm-io/gfx1-asc 0x2302e00000 -> /soc/gpu-coproc@2302e00000
-/arm-io/gfx1-asc/iop-gfx1-nub - -> /soc/gpu-coproc@2302e00000
+/arm-io/gfx1-asc 0x2302e00000 -> /soc/mailbox@2302e00000
+/arm-io/gfx1-asc/iop-gfx1-nub - -> /soc/mailbox@2302e00000
 /arm-io/mapper-gfx-asc - -> WAIVED: GPU firmware IOMMU stream; represented by the GPU IOMMU relationship.
 /arm-io/sapt - -> WAIVED: Firmware audio performance policy, not an independent hardware block.
 /arm-io/sapt/:sotra_h17d_92 - -> MISSING

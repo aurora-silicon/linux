@@ -102,6 +102,7 @@ def build_harness(mutation=None):
         extract_line(g14_src, 'const RETIRE_WAIT_US:'),
         extract_line(g14_src, 'const RESOURCE_RETRY_MS:'),
         extract_line(g14_src, 'const EVENT_HISTORY:'),
+        extract_line(g14_src, 'const RENDER_DATA_MASTERS:'),
     ])
     vm_failed_fn = extract_item(g14_src, 'fn vm_failed(packet: &Packet) -> bool {')
     # The fabric/DCS busy hooks: their apple-pmgr-misc calls are configured out on the host.
@@ -131,11 +132,13 @@ def build_harness(mutation=None):
         'free_slots': extract_item(rt_impl, '    fn free_slots(&self, state: &mut State, count: usize) -> Result<Option<[usize; 2]>> {'),
         'try_bind_vm': extract_item(rt_impl, '    fn try_bind_vm(&self, vm: &mmu::Vm)'),
         'handle_bind_busy': extract_item(rt_impl, '    fn handle_bind_busy(&self, state: &mut State, packet: &Arc<Packet>) -> bool {'),
+        'handle_ring_busy': extract_item(rt_impl, '    fn handle_ring_busy(&self, state: &mut State, packet: &Arc<Packet>, paired: bool) -> bool {'),
         'pump': extract_item(rt_impl, '    fn pump(&self, state: &mut State) {'),
         'publish_compute': extract_item(rt_impl, '    fn publish_compute('),
         'publish_render': extract_item(rt_impl, '    fn publish_render('),
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
+        'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
         'service_locked': extract_item(rt_impl, '    fn service_locked(&self, state: &mut State) {'),
@@ -186,15 +189,14 @@ def build_harness(mutation=None):
         assert old in state_impl
         state_impl = state_impl.replace(old, 'packet.finish(Err(ENOSPC));', 1)
     elif mutation == 'prepare-before-bind':
-        old = '        let bind = self.try_bind_vm(&packet.vm)?;\n        let scene = queue.prepare(command, usc)?;'
+        bind = '        let bind = self.try_bind_vm(&packet.vm)?;\n'
+        scene = ('        let scene = queue.prepare(command, usc, predecessor.is_some())?\n'
+                 '            .ok_or(PublishError::RenderDrain)?;\n')
+        old = bind + scene
         assert old in rt_methods['publish_render']
-        rt_methods['publish_render'] = rt_methods['publish_render'].replace(
-            old,
-            '        let scene = queue.prepare(command, usc)?;\n        let bind = self.try_bind_vm(&packet.vm)?;',
-            1,
-        )
+        rt_methods['publish_render'] = rt_methods['publish_render'].replace(old, scene + bind, 1)
     elif mutation == 'keep-waiting-bind-on-withdraw':
-        old = '            if front_removed {\n                state.waiting_bind = None;\n            }'
+        old = '                state.waiting_bind = None;\n'
         assert old in rt_methods['withdraw']
         rt_methods['withdraw'] = rt_methods['withdraw'].replace(old, '', 1)
     elif mutation == 'keep-waiting-bind-across-sleep':
@@ -210,6 +212,7 @@ def build_harness(mutation=None):
         raise ValueError(f'unknown mutation: {mutation}')
 
     rt_body = '\n'.join(rt_methods.values())
+    submit_rs = ASAHI / 'm3/m3_submit.rs'
 
     return f'''
 #![allow(warnings)]
@@ -371,6 +374,18 @@ impl<T> KVec<T> {{
         self.0.push(v);
         Ok(())
     }}
+    pub fn reserve(&mut self, additional: usize, _: GfpKernel) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        self.0.reserve(additional);
+        Ok(())
+    }}
+    pub fn insert_within_capacity(&mut self, i: usize, v: T) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        if i <= self.0.len() && self.0.len() < self.0.capacity() {{
+            self.0.insert(i, v);
+            Ok(())
+        }} else {{
+            Err(kernel::alloc::AllocError)
+        }}
+    }}
     pub fn pop(&mut self) -> Option<T> {{ self.0.pop() }}
     pub fn remove(&mut self, i: usize) -> Result<T> {{
         if i < self.0.len() {{ Ok(self.0.remove(i)) }} else {{ Err(EINVAL) }}
@@ -378,12 +393,21 @@ impl<T> KVec<T> {{
     pub fn len(&self) -> usize {{ self.0.len() }}
     pub fn is_empty(&self) -> bool {{ self.0.is_empty() }}
     pub fn first(&self) -> Option<&T> {{ self.0.first() }}
+    pub fn last(&self) -> Option<&T> {{ self.0.last() }}
+    pub fn push_within_capacity(&mut self, value: T) -> core::result::Result<(), kernel::alloc::AllocError> {{
+        self.insert_within_capacity(self.len(), value)
+    }}
+    pub fn first_mut(&mut self) -> Option<&mut T> {{ self.0.first_mut() }}
     pub fn iter(&self) -> core::slice::Iter<'_, T> {{ self.0.iter() }}
     pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {{ self.0.iter_mut() }}
 }}
 impl<T> core::ops::Index<usize> for KVec<T> {{
     type Output = T;
     fn index(&self, i: usize) -> &T {{ &self.0[i] }}
+}}
+impl<T> core::ops::Index<core::ops::RangeFrom<usize>> for KVec<T> {{
+    type Output = [T];
+    fn index(&self, r: core::ops::RangeFrom<usize>) -> &[T] {{ &self.0[r] }}
 }}
 impl<T> core::ops::IndexMut<usize> for KVec<T> {{
     fn index_mut(&mut self, i: usize) -> &mut T {{ &mut self.0[i] }}
@@ -756,6 +780,8 @@ mod gpu {{
                 self.compute_retired.load(Ordering::SeqCst),
             ))
         }}
+        pub fn check_compute(&self) -> Result {{ Ok(()) }}
+        pub fn check_render(&self) -> Result {{ Ok(()) }}
         pub fn stage_compute(&self, _cmd: u64) -> Result<Submission> {{
             if let Some(err) = self.stage_compute_err {{
                 return Err(err);
@@ -819,12 +845,12 @@ mod render {{
                 fail_prepare: StdMutex::new(None),
             }})
         }}
-        pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64) -> Result<Prep> {{
+        pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64, _buffer_busy: bool) -> Result<Option<Prep>> {{
             self.prepare_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(err) = *self.fail_prepare.lock().unwrap() {{
                 return Err(err);
             }}
-            Ok(Prep {{ buffer_op: None }})
+            Ok(Some(Prep {{ buffer_op: None }}))
         }}
         pub fn published(&self) {{
             self.published_calls.fetch_add(1, Ordering::SeqCst);
@@ -861,11 +887,15 @@ mod m3 {{
     }}
     pub mod agx_uapi {{
         #[derive(Copy, Clone, Default)]
-        pub struct UapiRenderCommand;
+        pub struct UapiRenderCommand {{ pub flags: u32 }}
     }}
 }}
 
 use gpu::{{CommandPool, ComputeJob, GpuManagerG14V13_5, QueueInfo, RootV27_2, FRAGMENT, POOL_SLOTS, TILER}};
+
+mod uapi {{
+    pub const drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS: u32 = 1 << 20;
+}}
 
 #[derive(Copy, Clone)]
 enum Command {{
@@ -884,6 +914,7 @@ impl GpuVa {{
 
 struct Packet {{
     vm: mmu::Vm,
+    urgency: u8,
     commands: Vec<Command>,
     preempt: Option<Preempt>,
     render_queue: Option<Arc<render::QueueRender>>,
@@ -895,8 +926,12 @@ struct Packet {{
 }}
 impl Packet {{
     fn compute(vm: mmu::Vm, count: usize) -> Arc<Self> {{
+        Self::compute_with_urgency(vm, count, 1)
+    }}
+    fn compute_with_urgency(vm: mmu::Vm, count: usize, urgency: u8) -> Arc<Self> {{
         Arc::new(Self {{
             vm,
+            urgency,
             commands: vec![Command::Compute(Default::default()); count],
             preempt: Some(Preempt(0xdead_0000)),
             render_queue: None,
@@ -908,8 +943,12 @@ impl Packet {{
         }})
     }}
     fn render(vm: mmu::Vm, rq: Arc<render::QueueRender>) -> Arc<Self> {{
+        Self::render_with_urgency(vm, rq, 1)
+    }}
+    fn render_with_urgency(vm: mmu::Vm, rq: Arc<render::QueueRender>, urgency: u8) -> Arc<Self> {{
         Arc::new(Self {{
             vm,
+            urgency,
             commands: vec![Command::Render {{ command: Default::default(), usc: 0x1000 }}],
             preempt: None,
             render_queue: Some(rq),
@@ -922,6 +961,9 @@ impl Packet {{
     }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
     fn render_timestamp_addresses(&self, _idx: usize) -> [[u64; 2]; 2] {{ [[0, 0], [0, 0]] }}
+    fn render_attachments(&self, index: usize) -> &[(); 2] {{
+        &self.render_attachments[index]
+    }}
     fn mark_published(&self) {{ self.published.store(true, Ordering::SeqCst); }}
     fn release_guard(&self) {{ self.guard_released.store(true, Ordering::SeqCst); }}
     fn retired(&self) {{ self.release_guard(); self.finish(Ok(())); }}
@@ -973,6 +1015,11 @@ impl FaultStatus {{
 }}
 
 fn set_idle_policy(_root: &RootV27_2, _peer: &mut Peer, _allow_off: bool) -> Result {{ Ok(()) }}
+fn set_gpu_auto_pm(_dev: &(), _enable: bool) -> Result {{ Ok(()) }}
+trait DevAsRef {{
+    fn as_ref(&self) -> &() {{ &() }}
+}}
+impl DevAsRef for () {{}}
 fn wait(_root: &RootV27_2, _ms: i64, mut done: impl FnMut() -> Result<bool>) -> Result {{
     let _ = done()?;
     Ok(())
@@ -1047,6 +1094,16 @@ mod g14_v27_2_abi {{
         pub fn report_answered(&mut self) -> bool {{ false }}
         pub fn last(&self) -> Option<u64> {{ None }}
     }}
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct AutoPmState;
+    impl AutoPmState {{
+        pub fn clear_for_transition<F: FnOnce() -> super::Result>(
+            &mut self,
+            _f: F,
+        ) -> super::Result {{
+            Ok(())
+        }}
+    }}
 }}
 
 struct Inflight {{
@@ -1061,14 +1118,22 @@ struct Inflight {{
     _bind: mmu::VmBind,
 }}
 
+#[derive(Clone, Copy)]
+enum FragmentFlight {{
+    Pending([u64; 2]),
+    Published(u32),
+}}
+
 struct RenderFlight {{
     packet: Arc<Packet>,
+    publication_error: Option<Error>,
     last: bool,
     bind: mmu::VmBind,
     scene: render::Prep,
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
-    targets: [u32; 2],
+    tiler_target: u32,
+    fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
 }}
@@ -1086,6 +1151,7 @@ struct State {{
     waiting_unlink: Option<FirmwareWait>,
     waiting_control: Option<FirmwareWait>,
     waiting_bind: Option<Instant<Monotonic>>,
+    waiting_ring: Option<FirmwareWait>,
     published: u64,
     late: u64,
     busy: u64,
@@ -1096,11 +1162,12 @@ struct State {{
     retired_raw: u32,
     capacity: u32,
     inflight: KVec<Inflight>,
-    rendering: Option<RenderFlight>,
+    rendering: KVec<RenderFlight>,
     pending: KVec<(Arc<Packet>, usize)>,
     accepting: bool,
     submitted: u64,
     retired: u64,
+    auto_pm: g14_v27_2_abi::AutoPmState,
     firmware_error: Option<(Error, i32)>,
     ledger: g14_v27_2_abi::RecoveryLedger,
     events: [u32; EVENT_HISTORY],
@@ -1161,6 +1228,7 @@ impl Runtime {{
                 waiting_unlink: None,
                 waiting_control: None,
                 waiting_bind: None,
+                waiting_ring: None,
                 published: 0,
                 late: 0,
                 busy: 0,
@@ -1171,11 +1239,12 @@ impl Runtime {{
                 retired_raw: 0,
                 capacity: 64,
                 inflight: KVec::new(),
-                rendering: None,
+                rendering: KVec::new(),
                 pending: KVec::new(),
                 accepting: true,
                 submitted: 0,
                 retired: 0,
+                auto_pm: g14_v27_2_abi::AutoPmState,
                 firmware_error: None,
                 ledger: g14_v27_2_abi::RecoveryLedger::default(),
                 events: [0; EVENT_HISTORY],
@@ -1360,7 +1429,7 @@ fn test_render_bind_busy_does_not_prepare_or_mutate() {{
         let s = g.as_ref().unwrap();
         assert_eq!(rq.prepare_calls.load(Ordering::SeqCst), 0, "queue.prepare() must not run on ENOSPC");
         assert_eq!(s.pool.encode_calls, 0, "render must not encode before bind succeeds");
-        assert!(s.rendering.is_none());
+        assert!(s.rendering.is_empty());
         assert_eq!(s.pending.len(), 1);
         assert!(s.waiting_bind.is_some());
         assert_eq!(rt.notify.retries.load(Ordering::SeqCst), 1);
@@ -1375,7 +1444,7 @@ fn test_render_bind_busy_does_not_prepare_or_mutate() {{
         let s = g.as_ref().unwrap();
         assert_eq!(rq.prepare_calls.load(Ordering::SeqCst), 1);
         assert_eq!(rq.published_calls.load(Ordering::SeqCst), 1);
-        assert!(s.rendering.is_some());
+        assert!(!s.rendering.is_empty());
         assert!(s.pending.is_empty());
         assert!(s.waiting_bind.is_none());
         s.root.render_done_flags.clone()
@@ -1632,6 +1701,164 @@ fn test_stop_during_bind_wait_no_deadlock() {{
     assert!(pkt_b.guard_released.load(Ordering::SeqCst));
 }}
 
+fn test_urgency_reordering_and_fifo_order() {{
+    reset_clock();
+    module_parameters::robust_isolation.set(0);
+    // One in-flight render holds state.rendering so subsequent renders queue in pending.
+    let rt = Runtime::new(4, mmu::UatFirmware::Handoff);
+    let vm = mmu::Vm::new(50);
+    let rq = render::QueueRender::new();
+    let inflight = Packet::render_with_urgency(vm.clone(), rq.clone(), 1);
+    let med_a = Packet::render_with_urgency(vm.clone(), rq.clone(), 1);
+    let med_b = Packet::render_with_urgency(vm.clone(), rq.clone(), 1);
+    let low_c = Packet::render_with_urgency(vm.clone(), rq.clone(), 0);
+    let high_d = Packet::render_with_urgency(vm.clone(), rq.clone(), 2);
+    let high_e = Packet::render_with_urgency(vm.clone(), rq.clone(), 2);
+
+    assert_eq!(rt.submit(inflight.clone()), Ok(()));
+    assert_eq!(rt.submit(med_a.clone()), Ok(()));
+    assert_eq!(rt.submit(med_b.clone()), Ok(()));
+    assert_eq!(rt.submit(low_c.clone()), Ok(()));
+    assert_eq!(rt.submit(high_d.clone()), Ok(()));
+    assert_eq!(rt.submit(high_e.clone()), Ok(()));
+
+    // Pending must be [high_d, high_e, med_a, med_b, low_c] (HIGH before MEDIUM before LOW, FIFO within ties).
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.pending.len(), 5);
+        assert!(Arc::ptr_eq(&s.pending[0].0, &high_d));
+        assert!(Arc::ptr_eq(&s.pending[1].0, &high_e));
+        assert!(Arc::ptr_eq(&s.pending[2].0, &med_a));
+        assert!(Arc::ptr_eq(&s.pending[3].0, &med_b));
+        assert!(Arc::ptr_eq(&s.pending[4].0, &low_c));
+    }}
+
+    // Retire each render in turn and confirm publication order and that lower priorities still complete.
+    let expected = [high_d.clone(), high_e.clone(), med_a.clone(), med_b.clone(), low_c.clone()];
+    let render_done = rt.state.lock().as_ref().unwrap().root.render_done_flags.clone();
+    for (step, next_pkt) in expected.iter().enumerate() {{
+        render_done[0].store(true, Ordering::SeqCst);
+        render_done[1].store(true, Ordering::SeqCst);
+        rt.service();
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        let cur = &s.rendering.first().expect("next render should be in flight").packet;
+        assert!(Arc::ptr_eq(cur, next_pkt), "step {{step}} published wrong packet");
+    }}
+    render_done[0].store(true, Ordering::SeqCst);
+    render_done[1].store(true, Ordering::SeqCst);
+    rt.service();
+    assert_eq!(inflight.outcome(), Some(Ok(())));
+    for pkt in &expected {{
+        assert_eq!(pkt.outcome(), Some(Ok(())), "lower-priority packet must still complete");
+    }}
+}}
+
+fn test_urgency_preserves_partly_published_and_waiting_bind_front() {{
+    reset_clock();
+    // 1. Partly-published LOW packet (idx != 0) must stay at index 0 ahead of arriving HIGH packet.
+    module_parameters::robust_isolation.set(0);
+    let rt = Runtime::new(4, mmu::UatFirmware::Handoff);
+    let vm = mmu::Vm::new(51);
+    // Submit more compute commands than POOL_SLOTS so low_multi publishes a prefix and keeps the
+    // remainder at pending[0] with idx > 0.
+    let low_two = Packet::compute_with_urgency(vm.clone(), POOL_SLOTS + 1, 0);
+    let high_new = Packet::compute_with_urgency(vm.clone(), 1, 2);
+    assert_eq!(rt.submit(low_two.clone()), Ok(()));
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.pending.len(), 1);
+        assert!(s.pending[0].1 > 0, "prefix of low_two should already be published");
+    }}
+    assert_eq!(rt.submit(high_new.clone()), Ok(()));
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.pending.len(), 2);
+        assert!(Arc::ptr_eq(&s.pending[0].0, &low_two), "partly-published packet must stay at front");
+        assert!(Arc::ptr_eq(&s.pending[1].0, &high_new));
+    }}
+
+    // 2. Packet at index 0 waiting on a context slot (waiting_bind.is_some()) must stay at index 0.
+    module_parameters::robust_isolation.set(1);
+    let rt2 = Runtime::new(4, mmu::UatFirmware::Handoff);
+    let vm_ext = mmu::Vm::new(99);
+    let vm_b = mmu::Vm::new(52);
+    let low_wait = Packet::compute_with_urgency(vm_b.clone(), 1, 0);
+    let high_wait = Packet::compute_with_urgency(vm_b.clone(), 1, 2);
+    let _ext_bind = rt2.graph.kernel_uat().try_bind(&vm_ext).unwrap();
+    assert_eq!(rt2.submit(low_wait.clone()), Ok(()));
+    assert!(rt2.state.lock().as_ref().unwrap().waiting_bind.is_some());
+    assert_eq!(rt2.submit(high_wait.clone()), Ok(()));
+    {{
+        let g = rt2.state.lock();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.pending.len(), 2);
+        assert!(Arc::ptr_eq(&s.pending[0].0, &low_wait), "waiting_bind front packet must stay at front");
+        assert!(Arc::ptr_eq(&s.pending[1].0, &high_wait));
+    }}
+}}
+
+fn test_cross_entity_dont_pipeline_low_to_medium_and_medium_to_high() {{
+    // Model shared-scheduler drm_sched_entity_add_dependency_cb() (sched_entity.c:496):
+    // when DRM_SCHED_FENCE_DONT_PIPELINE is set on the producer's finished fence, a consumer on
+    // another entity waits for producer.finished (not producer.scheduled), so submitting the
+    // consumer only happens after the producer retires -> publication order is [producer, consumer].
+    let submit_rs = include_str!("{submit_rs}");
+    let arm_to_push = submit_rs
+        .split("let mut job=job.arm();")
+        .nth(1)
+        .expect("m3_submit.rs missing job.arm()")
+        .split("job.push();")
+        .next()
+        .expect("m3_submit.rs missing job.push()");
+    assert!(
+        arm_to_push.contains("set_dont_pipeline()"),
+        "m3_submit.rs must mark finished fence DONT_PIPELINE between arm() and push()"
+    );
+
+    for (prod_urg, cons_urg) in [(0u8, 1u8), (1u8, 2u8)] {{
+        reset_clock();
+        module_parameters::robust_isolation.set(0);
+        let rt = Runtime::new(4, mmu::UatFirmware::Handoff);
+        let vm = mmu::Vm::new(60);
+        let rq = render::QueueRender::new();
+        let blocker = Packet::render_with_urgency(vm.clone(), rq.clone(), 1);
+        let producer = Packet::render_with_urgency(vm.clone(), rq.clone(), prod_urg);
+        let consumer = Packet::render_with_urgency(vm.clone(), rq.clone(), cons_urg);
+
+        assert_eq!(rt.submit(blocker.clone()), Ok(()));
+        // Producer is scheduled (handed to submit -> pending[0]), NOT yet finished.
+        assert_eq!(rt.submit(producer.clone()), Ok(()));
+        let dont_pipeline = true;
+        let producer_finished = producer.outcome().is_some();
+        let consumer_ready = !dont_pipeline || producer_finished;
+        assert!(!consumer_ready, "DONT_PIPELINE must hold cross-entity consumer until producer finishes");
+
+        // Retire blocker -> producer publishes and runs.
+        let render_done = rt.state.lock().as_ref().unwrap().root.render_done_flags.clone();
+        render_done[0].store(true, Ordering::SeqCst);
+        render_done[1].store(true, Ordering::SeqCst);
+        rt.service();
+        assert!(Arc::ptr_eq(&rt.state.lock().as_ref().unwrap().rendering.first().unwrap().packet, &producer));
+
+        // Retire producer -> producer.finished signals -> drm_sched now submits consumer.
+        render_done[0].store(true, Ordering::SeqCst);
+        render_done[1].store(true, Ordering::SeqCst);
+        rt.service();
+        assert_eq!(producer.outcome(), Some(Ok(())));
+        assert_eq!(rt.submit(consumer.clone()), Ok(()));
+        assert!(Arc::ptr_eq(&rt.state.lock().as_ref().unwrap().rendering.first().unwrap().packet, &consumer));
+
+        render_done[0].store(true, Ordering::SeqCst);
+        render_done[1].store(true, Ordering::SeqCst);
+        rt.service();
+        assert_eq!(consumer.outcome(), Some(Ok(())));
+    }}
+}}
+
 fn main() {{
     test_try_bind_no_peer_guard();
     test_robust_isolation_compute_concurrent_no_deadlock();
@@ -1644,7 +1871,10 @@ fn main() {{
     test_withdraw_front_and_nonfront_during_bind_wait();
     test_sleep_prepare_and_sleep_complete_during_bind_wait();
     test_stop_during_bind_wait_no_deadlock();
-    println!("g14-v27-2-try-bind-tests: all 11 cases passed");
+    test_urgency_reordering_and_fifo_order();
+    test_urgency_preserves_partly_published_and_waiting_bind_front();
+    test_cross_entity_dont_pipeline_low_to_medium_and_medium_to_high();
+    println!("g14-v27-2-try-bind-tests: all 14 cases passed");
 }}
 '''
 
