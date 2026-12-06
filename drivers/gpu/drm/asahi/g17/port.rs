@@ -706,11 +706,11 @@ impl Port {
     }
 
     /// Commits accounting and advances an installed M5 render pair directly through the
-    /// host command port. After the host-port transaction reaches SGX, confirms that the
-    /// GPU stayed powered and `previous_published` still had not completed on hardware;
-    /// otherwise prepares the two reserved outer work-ring slots (without repeating the
-    /// host-port write) and returns `Some(room.next)` so the caller exposes them and rings
-    /// the mailbox doorbell.
+    /// host command port, holding off core gating across the transaction. After the
+    /// host-port transaction reaches SGX, confirms that the GPU stayed powered and
+    /// `previous_published` still had not completed on hardware; otherwise prepares the
+    /// two reserved outer work-ring slots (without repeating the host-port write) and
+    /// returns `Some(room.next)` so the caller exposes them and rings the mailbox doorbell.
     #[expect(
         clippy::too_many_arguments,
         reason = "Mirrors write_m5_render_pair with the held M5 outer lock and previous ordinal."
@@ -755,7 +755,7 @@ impl Port {
         let _ = self.stamp(fragment.qid)?;
         commit_accounting()?;
         fence(Ordering::SeqCst);
-        regs.submit_m5_work(&submission)?;
+        regs.submit_m5_work_held(&submission)?;
         // Confirm via an ordered readback on the same SGX MMIO mapping that the GPU
         // stayed powered when the advance landed, then re-read the hardware fragment
         // stamp. If hardware remained active on `previous_published`, the active queue
