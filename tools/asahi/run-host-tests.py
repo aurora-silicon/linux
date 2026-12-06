@@ -484,6 +484,8 @@ ASAHI_TESTS = {
         mutations('--mutation', ('drop-feature', 'always-refuse', 'no-eio-rewrite'), []),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
+    'g16-t8122-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t8122', 'drop-forward'), []),
     'g16-t8132-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t8132', 'drop-forward'), []),
     'g17-t8140-mesh-workgroups-tests.py': [([], PASS)] +
