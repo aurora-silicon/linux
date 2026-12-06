@@ -807,13 +807,6 @@ static void t8152_hdmi_owner_unbind_releases_port_test(struct kunit *test)
 	struct t8152_display *disp0, *disp1;
 	struct t8152_hdmi *hdmi0, *hdmi1;
 
-	drv = kunit_driver_create(test, "t8152-hdmi-test");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
-	dev0 = kunit_device_register_with_driver(test, "t8152-hdmi-0", drv);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev0);
-	dev1 = kunit_device_register_with_driver(test, "t8152-hdmi-1", drv);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev1);
-
 	disp0 = kunit_kzalloc(test, sizeof(*disp0), GFP_KERNEL);
 	disp1 = kunit_kzalloc(test, sizeof(*disp1), GFP_KERNEL);
 	hdmi0 = kunit_kzalloc(test, sizeof(*hdmi0), GFP_KERNEL);
@@ -822,6 +815,13 @@ static void t8152_hdmi_owner_unbind_releases_port_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, disp1);
 	KUNIT_ASSERT_NOT_NULL(test, hdmi0);
 	KUNIT_ASSERT_NOT_NULL(test, hdmi1);
+
+	drv = kunit_driver_create(test, "t8152-hdmi-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	dev0 = kunit_device_register_with_driver(test, "t8152-hdmi-0", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev0);
+	dev1 = kunit_device_register_with_driver(test, "t8152-hdmi-1", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev1);
 
 	disp0->dev = dev0;
 	disp0->hdmi_port = hdmi0;
@@ -871,13 +871,6 @@ static void t8152_hdmi_non_owner_unbind_keeps_owner_test(struct kunit *test)
 	struct t8152_display *disp0, *disp1;
 	struct t8152_hdmi *hdmi0, *hdmi1;
 
-	drv = kunit_driver_create(test, "t8152-hdmi-test");
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
-	dev0 = kunit_device_register_with_driver(test, "t8152-hdmi-owner", drv);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev0);
-	dev1 = kunit_device_register_with_driver(test, "t8152-hdmi-other", drv);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev1);
-
 	disp0 = kunit_kzalloc(test, sizeof(*disp0), GFP_KERNEL);
 	disp1 = kunit_kzalloc(test, sizeof(*disp1), GFP_KERNEL);
 	hdmi0 = kunit_kzalloc(test, sizeof(*hdmi0), GFP_KERNEL);
@@ -886,6 +879,13 @@ static void t8152_hdmi_non_owner_unbind_keeps_owner_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, disp1);
 	KUNIT_ASSERT_NOT_NULL(test, hdmi0);
 	KUNIT_ASSERT_NOT_NULL(test, hdmi1);
+
+	drv = kunit_driver_create(test, "t8152-hdmi-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	dev0 = kunit_device_register_with_driver(test, "t8152-hdmi-owner", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev0);
+	dev1 = kunit_device_register_with_driver(test, "t8152-hdmi-other", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev1);
 
 	disp0->dev = dev0;
 	disp0->hdmi_port = hdmi0;
