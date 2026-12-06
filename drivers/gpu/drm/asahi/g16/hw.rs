@@ -105,6 +105,9 @@ pub(crate) struct Config {
     /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
     /// when it reaches [`sizes::TILE_BUFFER_48K`].
     pub(crate) max_tile_buffer: u32,
+    /// Whether this chip/firmware combination accepts DRM_ASAHI_RENDER_FEW_PRIMITIVES
+    /// (`isp_control |= 1`) without hanging. Reported as DRM_ASAHI_FEATURE_FEW_PRIMITIVES.
+    pub(crate) supports_few_primitives: bool,
 }
 
 /// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
@@ -284,6 +287,7 @@ pub(crate) mod t8132 {
         cross_engine_hold: false,
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
+        supports_few_primitives: true,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -467,6 +471,8 @@ pub(crate) mod t6030 {
         supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
+        // Verified on J516s (T6030 / G15S B1): DRM_ASAHI_RENDER_FEW_PRIMITIVES runs clean.
+        supports_few_primitives: true,
     };
 
     const LAYOUT: FwLayout = FwLayout {
@@ -603,6 +609,7 @@ pub(crate) mod t6031 {
         supports_render_scs: false,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+        supports_few_primitives: false,
     };
 
     /// Only what identifies the handoff and the image: the rest of a start is not known.
@@ -756,6 +763,7 @@ pub(crate) mod t8122 {
         supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+        supports_few_primitives: false,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
