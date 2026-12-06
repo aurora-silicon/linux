@@ -667,9 +667,10 @@ static int dcuart_probe(struct platform_device *pdev)
 		       dcuart->irq_base + IRQ_FLAG);
 
 	if (!dcuart->sw_drain) {
-		dcuart->port.irq = platform_get_irq(pdev, 0);
-		if (dcuart->port.irq < 0)
-			return dcuart->port.irq;
+		ret = platform_get_irq(pdev, 0);
+		if (ret < 0)
+			return ret;
+		dcuart->port.irq = ret;
 
 		ret = devm_request_irq(&pdev->dev, dcuart->port.irq, dcuart_interrupt,
 				       IRQF_NO_AUTOEN, dev_name(&pdev->dev), dcuart);

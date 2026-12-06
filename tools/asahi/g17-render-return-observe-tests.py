@@ -121,7 +121,7 @@ MUTATIONS = {
     'borrowed-not-parked': [('replay', '                || entry.borrowed_replay.is_some()\n', '')],
     'return-keeps-frontier': [('render', '        entry.pair = pair.take();\n        entry.clear_dependencies();\n        entry.borrowed_replay = None;\n',
                                '        entry.pair = pair.take();\n        entry.clear_dependencies();\n')],
-    'own-slot-is-sibling': [('replay', '            .filter(|(index, _)| *index != slot)\n', '')],
+    'own-slot-is-sibling': [('replay', '        let mut mask = self.populated_mask & !(1u64 << slot);\n', '        let mut mask = self.populated_mask;\n')],
     'tiling-frontier-ignored': [('replay', '                    || Self::entry_parked_through(entry, owner, tiling_through)\n', '')],
     'owed-slow-path': [('events', 'if render_clean && (compute_scan.is_some() || render_changed || masks != [0; 2]) {',
                         'if render_clean && (compute_scan.is_some() || render_changed) {')],
@@ -322,9 +322,16 @@ impl Entry {
     fn snapshot_dependencies(&mut self) { self.borrowed_dependencies = Some(Dependencies); }
     fn clear_dependencies(&mut self) { self.borrowed_dependencies = None; }
 }
-pub struct RenderState { entries: Vec<Option<Entry>> }
+pub struct RenderState { entries: Vec<Option<Entry>>, populated_mask: u64 }
 impl RenderState {
 @@STATE@@
+    fn populated_in(&self, start: usize, end: usize) -> u64 {
+        let end = end.min(self.entries.len());
+        if start >= end { return 0; }
+        let low = !0u64 << start;
+        let high = if end >= 64 { !0u64 } else { (1u64 << end) - 1 };
+        self.populated_mask & low & high
+    }
     fn collect_retired(&mut self, _slot: usize) -> Result { Ok(()) }
 }
 pub struct Registry { render: RenderState }
@@ -375,7 +382,8 @@ fn entry(slot: u8, qids: [u8; 2], ordinals: &[u64]) -> Entry {
         closed: false, pending_error: None, pending_timeout: false, growing: false }
 }
 fn firmware(entries: Vec<Option<Entry>>) -> Firmware {
-    Firmware { recovery: Recovery { pending: false }, queues: Registry { render: RenderState { entries } },
+    let populated_mask = entries.iter().enumerate().fold(0u64, |m, (i, e)| if e.is_some() { m | (1u64 << i) } else { m });
+    Firmware { recovery: Recovery { pending: false }, queues: Registry { render: RenderState { entries, populated_mask } },
         init: Init { stamps: (0..128).map(|_| AtomicU32::new(0)).collect(), recovery_state: AtomicU32::new(0) },
         primary: Primary { state: StateStub { shared: SharedStub { event_records: AtomicUsize::new(0) } } },
         grow: false, settled: Vec::new() }

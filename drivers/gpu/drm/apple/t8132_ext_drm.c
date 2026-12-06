@@ -1187,11 +1187,19 @@ int t8132_ext_drm_init(struct drm_device *drm)
 {
 	struct device_node *np;
 	unsigned int count = 0;
+	bool any_ready = false;
 	int err;
 	bool mine;
 	int ret = 0;
 
-	if (!apple_t8132_firmware_path())
+	for_each_compatible_node(np, NULL, "apple,t8132-dcpext") {
+		if (of_device_is_available(np) && apple_t8132_dcpext_m4_ready(np)) {
+			any_ready = true;
+			of_node_put(np);
+			break;
+		}
+	}
+	if (!any_ready)
 		return 0;
 	/* Sleep handling for the outputs of one DRM device only. */
 	mutex_lock(&t8132_ext_reg_lock);
@@ -1203,12 +1211,10 @@ int t8132_ext_drm_init(struct drm_device *drm)
 		drm_warn(drm, "T8132 external outputs: sleep handled for another DRM device: none for these\n");
 	for_each_compatible_node(np, NULL, "apple,t8132-dcpext") {
 		struct platform_device *pdev;
-		u32 ready;
 
 		/* Only a DCP the boot loader handed over can ever be adopted. */
 		if (!of_device_is_available(np) || count >= T8132_EXT_MAX ||
-		    of_property_read_u32(np, "apple,t8132-dcpext-firmware-ready", &ready) ||
-		    ready != 1)
+		    !apple_t8132_dcpext_m4_ready(np))
 			continue;
 		pdev = of_find_device_by_node(np);
 		if (!pdev)

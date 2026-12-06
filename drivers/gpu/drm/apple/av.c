@@ -105,6 +105,8 @@ struct audiosrv_data {
 
 	struct apple_epic_service *srv;
 	struct rw_semaphore srv_rwsem;
+	/* Classic instance currently waiting on Close (plug_lock). */
+	struct apple_epic_service *closing_srv;
 	/* Workqueue for starting the audio service */
 	struct work_struct start_av_service_wq;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -1399,21 +1401,27 @@ static void __av_service_disconnect(struct apple_dcp *dcp, const u64 *gen)
 	/* Only the published instance's Open is closed, and only once. */
 	scoped_guard(mutex, &asrv->plug_lock) {
 		opened = asrv->is_open && av_audiosrv_published(asrv, service);
-		if (opened && asrv->audio_dev)
-			dcpaud_disconnect(asrv->audio_dev);
+		if (opened) {
+			asrv->closing_srv = service;
+			if (asrv->audio_dev)
+				dcpaud_disconnect(asrv->audio_dev);
+		}
 	}
 	if (!opened)
 		goto out;
 
 	ret = afk_service_call(service, 0, asrv->cmds.close, NULL, 0, 16,
 			       NULL, 0, 16);
-	if (ret) {
+	if (ret == -ENODEV)
+		dev_dbg(dcp->dev, "audio service already closed or unplugged\n");
+	else if (ret)
 		dev_err(dcp->dev, "error closing audio service: %d\n", ret);
-	}
 	if (service->torndown)
 		afk_service_disable(service);
 	/* A successor published meanwhile keeps its own state. */
 	scoped_guard(mutex, &asrv->plug_lock) {
+		if (asrv->closing_srv == service)
+			asrv->closing_srv = NULL;
 		if (av_audiosrv_published(asrv, service))
 			asrv->is_open = false;
 	}
@@ -1424,6 +1432,28 @@ out:
 void av_service_disconnect(struct apple_dcp *dcp)
 {
 	__av_service_disconnect(dcp, NULL);
+}
+
+/*
+ * The firmware reported the display unplugged. A classic Close already in
+ * flight on its audio interface may never be answered once the sink is gone,
+ * stalling the hotplug notification behind the caller's DRM modeset locks:
+ * wake that waiter now and leave its DMA buffers to any late reply or endpoint
+ * shutdown.
+ */
+void av_service_unplug(struct apple_dcp *dcp)
+{
+	struct audiosrv_data *asrv = dcp ? dcp->audiosrv : NULL;
+	struct apple_epic_service *service;
+
+	if (!asrv)
+		return;
+	scoped_guard(mutex, &asrv->plug_lock)
+		service = afk_service_pin(asrv->closing_srv);
+	if (!service)
+		return;
+	afk_service_abort_waiters(service);
+	afk_service_put(service);
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)

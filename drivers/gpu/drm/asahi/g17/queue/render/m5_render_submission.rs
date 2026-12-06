@@ -447,12 +447,11 @@ mod tests {
             pressure: 96,
             stages: None,
         };
-        let ray_query = crate::g17::fw::render_rt::RayQueryStage::parse_pair(&[]).unwrap();
         for few in [false, true] {
             let mut cmd = Validated::Render {
                 long_job: false,
                 pass: pass(1024, 1, 32, few),
-                ray_query,
+                ray_query: None,
                 resources: None,
                 plan: Some(plan),
                 pair_window: None,

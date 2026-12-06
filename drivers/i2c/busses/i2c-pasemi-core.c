@@ -234,6 +234,19 @@ static int pasemi_i2c_xfer_msg(struct i2c_adapter *adapter,
 
 	read = msg->flags & I2C_M_RD ? 1 : 0;
 
+	if (!msg->len) {
+		TXFIFO_WR(smbus, MTXFIFO_START | i2c_8bit_addr_from_msg(msg) |
+			  (stop ? MTXFIFO_STOP : 0));
+
+		if (stop) {
+			err = pasemi_smb_waitready(smbus);
+			if (err)
+				goto reset_out;
+		}
+
+		return 0;
+	}
+
 	TXFIFO_WR(smbus, MTXFIFO_START | i2c_8bit_addr_from_msg(msg));
 
 	if (read) {
@@ -278,6 +291,11 @@ static int pasemi_i2c_xfer(struct i2c_adapter *adapter,
 {
 	struct pasemi_smbus *smbus = adapter->algo_data;
 	int ret, i;
+
+	for (i = 0; i < num; i++) {
+		if ((msgs[i].flags & I2C_M_RD) && msgs[i].len > MTXFIFO_DATA_M)
+			return -EOPNOTSUPP;
+	}
 
 	if (smbus->runtime_pm) {
 		ret = pm_runtime_resume_and_get(smbus->dev);
@@ -495,6 +513,10 @@ static int pasemi_smb_xfer(struct i2c_adapter *adapter,
 	return ret;
 }
 
+static const struct i2c_adapter_quirks pasemi_i2c_quirks = {
+	.max_read_len = MTXFIFO_DATA_M,
+};
+
 static const struct i2c_algorithm smbus_algorithm = {
 	.xfer = pasemi_i2c_xfer,
 	.smbus_xfer = pasemi_smb_xfer,
@@ -520,6 +542,7 @@ int pasemi_i2c_register_adapter(struct pasemi_smbus *smbus)
 		 "PA Semi SMBus adapter (%s)", dev_name(smbus->dev));
 	smbus->adapter.algo = &smbus_algorithm;
 	smbus->adapter.algo_data = smbus;
+	smbus->adapter.quirks = &pasemi_i2c_quirks;
 
 	/* set up the sysfs linkage to our parent device */
 	smbus->adapter.dev.parent = smbus->dev;

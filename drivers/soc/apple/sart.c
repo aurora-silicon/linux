@@ -507,6 +507,25 @@ void apple_sart_restore_early(struct apple_sart *sart)
 EXPORT_SYMBOL_GPL(apple_sart_restore_early);
 
 /*
+ * After apple_sart_save_now() across a driver-initiated power cycle (such as s2idle
+ * ANS power-off): write all saved entries back, including bootloader-protected ones,
+ * and mark the snapshot valid for apple_sart_replay().
+ */
+void apple_sart_restore(struct apple_sart *sart)
+{
+	unsigned int restored;
+
+	sart->saved_early = false;
+	if (!sart->early_pending)
+		return;
+	sart->early_pending = false;
+	restored = apple_sart_write_saved(sart);
+	dev_dbg(sart->dev, "%u entries restored after sleep\n", restored);
+	sart->replay_valid = true;
+}
+EXPORT_SYMBOL_GPL(apple_sart_restore);
+
+/*
  * A SART in a domain that a firmware-driven suspend powers off comes back empty,
  * and its coprocessor can't reach its firmware or buffers until the entries are
  * back. This includes the bootloader's, which Linux otherwise never writes.

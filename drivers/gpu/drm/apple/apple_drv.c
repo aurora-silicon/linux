@@ -613,8 +613,11 @@ apple_connector_detect(struct drm_connector *connector, bool force)
 		return connector_status_connected;
 	if (connector->force == DRM_FORCE_OFF)
 		return connector_status_disconnected;
-	return dcp_connector_connected(apple_connector) ?
-		connector_status_connected : connector_status_disconnected;
+	if (dcp_connector_connected(apple_connector))
+		return connector_status_connected;
+	if (force)
+		dcp_typec_probe_dropped(apple_connector);
+	return connector_status_disconnected;
 }
 
 void apple_connector_queue_release_crtc(struct apple_connector *apple_connector)
@@ -1695,6 +1698,34 @@ static int apple_connector_notch_fastset(struct drm_connector *conn,
 	return drm_atomic_add_affected_planes(state, new->crtc);
 }
 
+/*
+ * The panel's paced rates (dcp_paced_rates()) are one timing to the DCP:
+ * switching between them changes only how the swaps are paced, so it is no
+ * mode set (a mode set away from that timing crashes the T6050 DCP).
+ */
+static void apple_connector_rate_fastset(struct drm_connector *conn,
+					 struct drm_atomic_commit *state,
+					 struct drm_connector_state *new)
+{
+	struct platform_device *pdev;
+	struct drm_crtc_state *old_cs, *new_cs;
+
+	if (conn->funcs != &apple_connector_funcs || !new->crtc)
+		return;
+	pdev = READ_ONCE(to_apple_connector(conn)->dcp);
+	if (!pdev)
+		return;
+	old_cs = drm_atomic_get_old_crtc_state(state, new->crtc);
+	new_cs = drm_atomic_get_new_crtc_state(state, new->crtc);
+	if (!old_cs || !new_cs || !new_cs->mode_changed || new_cs->active_changed ||
+	    new_cs->connectors_changed || !old_cs->active || !new_cs->active ||
+	    old_cs->enable != new_cs->enable ||
+	    !dcp_paced_fastset(platform_get_drvdata(pdev), &old_cs->mode, &new_cs->mode))
+		return;
+	new_cs->mode_changed = false;
+	drm_mode_copy(&new_cs->adjusted_mode, &new_cs->mode);
+}
+
 static int apple_connector_atomic_check(struct drm_connector *conn,
 					struct drm_atomic_commit *state)
 {
@@ -1708,6 +1739,7 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	ret = apple_connector_notch_fastset(conn, state, new);
 	if (ret)
 		return ret;
+	apple_connector_rate_fastset(conn, state, new);
 
 	if (blob && (blob->length != sizeof(struct hdr_output_metadata) ||
 		     !dcp_hdr_is_type1(blob->data)))
@@ -2462,13 +2494,13 @@ static bool apple_dcp_usable(struct device_node *np)
 	       (!of_device_is_compatible(np, "apple,t6041-dcpext") ||
 		dcp_t6041_ext_enabled()) &&
 	       /*
-		* The T8132 main DCP is the M4 backend's on its 26.6.2
-		* firmware path, and the firmware-27 backend's wherever the
-		* boot loader handed it over with the 27.2 image and its
-		* clocks, on any board (see dcp_check_firmware_version()).
+		* The T8132 main DCP is the M4 backend's when its own node
+		* carries an M4 retained handoff, and the firmware-27 backend's
+		* when the boot loader handed it over with the 27.2 image and
+		* its clocks, on any board (see dcp_check_firmware_version()).
 		*/
 	       (!of_device_is_compatible(np, "apple,t8132-dcp") ||
-		apple_t8132_firmware_path() || apple_t8132_dcp_v27_2(np)) &&
+		apple_t8132_dcp_m4_ready(np) || apple_t8132_dcp_v27_2(np)) &&
 	       /*
 		* A T8132 dcpext the M4 backend adopts is no component: its
 		* outputs are t8132_ext_drm.c's. One on the 27.2 image is a pipe.
