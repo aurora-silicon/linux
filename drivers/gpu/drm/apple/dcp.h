@@ -227,7 +227,9 @@ bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope rel
 int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope, s64 edges);
 void dcp_hdmi_suspend(struct apple_dcp *dcp);
 void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp);
-void dcp_hdmi_disconnect(struct apple_dcp *dcp);
+int dcp_hdmi_disconnect(struct apple_dcp *dcp);
+void dcp_hdmi_s2r_note_reported(struct apple_dcp *dcp);
+void dcp_hdmi_s2r_clear_reported(struct apple_dcp *dcp);
 void dcp_fabric_hybrid_kick(struct apple_dcp *dcp, unsigned int delay_ms);
 void dcp_hdmi_yield_link(struct apple_dcp *dcp);
 void dcp_link_recovery_schedule(struct apple_dcp *dcp);

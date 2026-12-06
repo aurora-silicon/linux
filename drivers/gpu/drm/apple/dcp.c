@@ -14603,10 +14603,10 @@ static int dcp_platform_suspend(struct device *dev)
 	return 0;
 }
 
-void dcp_hdmi_disconnect(struct apple_dcp *dcp)
+int dcp_hdmi_disconnect(struct apple_dcp *dcp)
 {
 	disconnected_hpd_event(dcp->connector);
-	dcp_dptx_disconnect(dcp, 0);
+	return dcp_dptx_disconnect(dcp, 0);
 }
 
 static int dcp_platform_resume(struct device *dev)

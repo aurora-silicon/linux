@@ -267,6 +267,9 @@ struct dcp_split {
 
 struct apple_dcp_typec_route;
 struct apple_dcp {
+	bool hdmi_s2r_reported;
+	bool hdmi_release_retry;
+	bool hdmi_unplug_notify_owed;
 	void *dev;
 	int fw_compat;
 	struct mutex tb_lock;
@@ -1230,6 +1233,7 @@ def main():
         function(session, 'dcp_fabric_callback_valid'),
         function(session, 'dcp_fabric_clock_refused'),
         function(effects, 'dcp_fabric_run_attach'),
+        function(fabric, 'dcp_hdmi_forget_attachment'),
         function(fabric, 'dcp_typec_route_activate'),
         function(fabric, 'dcp_tunnel_prepare'),
         function(fabric, 'dcp_tunnel_set_rate'),

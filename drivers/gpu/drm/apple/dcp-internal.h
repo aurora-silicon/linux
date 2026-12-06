@@ -1224,6 +1224,10 @@ struct apple_dcp {
 	bool s2r_active;
 	bool s2r_stopped;
 	bool s2r_hdmi_irq_disabled;
+	/* Fixed HDMI attachment state under dcp_typec_fabric_lock. */
+	bool hdmi_s2r_reported;		/* Reported before the sleep IRQ mask. */
+	bool hdmi_release_retry;	/* Firmware still owns the reported port. */
+	bool hdmi_unplug_notify_owed;	/* Notify the fabric after release. */
 	/* DPMS off stopped the firmware and lowered the domains; DPMS on brings them back. */
 	bool dpms_powered_off;
 	/* Firmware-27 internal panel soft-powered off on DPMS off via plain A484(0). */

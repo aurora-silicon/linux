@@ -50,12 +50,12 @@ MUTATIONS = {
                                 ''),
     # Leave the hybrid fabric thinking HDMI is still there.
     'no-fabric': ('release',
-                  '\tdcp_fabric_hdmi_unplugged_locked(dcp);\n',
-                  ''),
+                  '\tif (connected || dcp->hdmi_unplug_notify_owed)\n',
+                  '\tif (false)\n'),
     # Leave the hybrid fabric stale when an unplugged T6030 native HDMI suspends.
     'no-native-unplug-fabric': ('suspend',
-                                '\t\tif (unplugged)\n\t\t\tdcp_fabric_hdmi_unplugged_locked(dcp);\n',
-                                '\t\t(void)unplugged;\n'),
+                                '\t\tif (!ret && unplugged)\n',
+                                '\t\tif (false)\n'),
     # Treat a GPIO error as unplugged on a T6030 native output at suspend.
     'native-unplug-gpio-error': ('suspend',
                                  'gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0;',
@@ -74,8 +74,8 @@ MUTATIONS = {
     'no-suspend-check': ('dcp', '\t\tdcp_hdmi_suspend(dcp);\n', ''),
     # Leave a stale DPTX link connected when HPD is low without a DRM connector.
     'no-stale-dptx-release': ('release',
-                              '\tif (!connected)\n\t\treturn dcp_dptx_disconnect(dcp, 0) ?: 1;\n',
-                              '\tif (!connected)\n\t\treturn 0;\n'),
+                              '\t\tret = dcp_dptx_disconnect(dcp, 0);\n',
+                              '\t\treturn 0;\n'),
 }
 
 def block(text, start):
@@ -95,6 +95,7 @@ def function(text, name):
 
 HARNESS = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #define READ_ONCE(x) (x)
@@ -102,6 +103,7 @@ typedef long long s64;
 #define atomic64_read(p) (*(p))
 #define smp_rmb() ((void)0)
 #define dev_info(...) ((void)0)
+#define dev_warn(...) ((void)0)
 struct device { int unused; };
 struct gpio_desc { int level; };
 struct apple_connector { bool connected; };
@@ -115,8 +117,12 @@ struct apple_dcp {
 	int hdmi_hpd_irq;
 	s64 hdmi_hpd_edges;
 	bool external_native;
+	bool hdmi_s2r_reported;
+	bool hdmi_release_retry;
+	bool hdmi_unplug_notify_owed;
 };
 static unsigned hpd_events, disconnects, fabric_unplugs, irq_off;
+static int release_error;
 static int dcp_typec_fabric_lock;
 static int gpiod_get_value_cansleep(struct gpio_desc *g) { return g->level; }
 static void disable_irq(int irq)
@@ -134,8 +140,10 @@ static void disconnected_hpd_event(struct apple_connector *c)
 static int dcp_dptx_disconnect(struct apple_dcp *d, int port)
 {
 	assert(dcp_typec_fabric_lock);
-	d->dptxport[port].connected = false;
 	disconnects++;
+	if (release_error)
+		return release_error;
+	d->dptxport[port].connected = false;
 	return 0;
 }
 static int *hold_lock(int *lock)
@@ -147,12 +155,6 @@ static int *hold_lock(int *lock)
 static void release_lock(int **lock) { **lock = 0; }
 #define guard(kind) int *held_##kind __attribute__((cleanup(release_lock))) = hold_lock
 #define lockdep_assert_held(lock) assert(*(lock))
-static void dcp_hdmi_disconnect(struct apple_dcp *dcp)
-{
-	assert(dcp_typec_fabric_lock);
-	disconnected_hpd_event(dcp->connector);
-	dcp_dptx_disconnect(dcp, 0);
-}
 static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *d)
 {
 	assert(dcp_typec_fabric_lock);
@@ -194,6 +196,25 @@ int main(void)
 	hpd.level = 0;
 	dcp_hdmi_unplugged_in_sleep(&dcp);
 	CHECK(!con.connected && hpd_events == 1 && disconnects == 1 && fabric_unplugs == 1);
+
+	/* DRM loses the sink first. Notify the fabric once firmware releases it. */
+	SETUP("retry-release", 0, false);
+	release_error = -EIO;
+	CHECK(dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0) == -EIO);
+	CHECK(!con.connected && dcp.dptxport[0].connected && hpd_events == 1 &&
+	      dcp.hdmi_release_retry && dcp.hdmi_unplug_notify_owed && !fabric_unplugs);
+	release_error = 0;
+	hpd.level = 1;
+	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
+	hpd.level = 0;
+	dcp.active_typec_route = &route;
+	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
+	CHECK(disconnects == 1 && !fabric_unplugs);
+	dcp.active_typec_route = NULL;
+	CHECK(dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0) == 1);
+	CHECK(!dcp.dptxport[0].connected && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
+	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
+	CHECK(disconnects == 2 && hpd_events == 1 && fabric_unplugs == 1);
 
 	/* Gone before the sleep: released at suspend and fabric told, nothing on resume. */
 	SETUP("gone-before", 0, false);
@@ -272,7 +293,7 @@ int main(void)
 		return 1;
 	puts("PASS HDMI sleep: attached kept, unplugged-in-sleep released on resume, "
 	     "gone-before released and fabric notified at suspend, GPIO errors and borrowed "
-	     "pipelines untouched, T6030 native released");
+	     "pipelines untouched, T6030 native released, failed release retried and notified once");
 	return 0;
 }
 '''
@@ -309,7 +330,10 @@ def main():
 
     suspend = function(parts['dcp'], 'dcp_platform_suspend')
     hdmi = block(suspend, suspend.index('\tif (dcp->hdmi_hpd_irq) {\n\t\tdisable_irq'))
-    code = (HARNESS + scope + parts['low'] + '\n' + parts['matches'] + '\n' + parts['release'] +
+    code = (HARNESS + scope + function(source, 'dcp_hdmi_disconnect') + '\n' +
+            function(fabric, 'dcp_hdmi_forget_attachment') + '\n' + parts['low'] +
+            '\n' + parts['matches'] + '\n' + parts['release'] +
+            '\n' + function(fabric, 'dcp_hdmi_release_low') +
             '\n' + parts['suspend'] + '\n' + parts['resume'] + CHECKS.replace('SUSPEND', hdmi))
 
     with tempfile.TemporaryDirectory() as directory:

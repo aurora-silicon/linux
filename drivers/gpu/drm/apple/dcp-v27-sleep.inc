@@ -931,6 +931,7 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 		/* Catch either edge between the masked sample and enable_irq(). */
 		dcp_v27_hdmi_sample(dcp);
 	}
+	dcp_hdmi_s2r_clear_reported(dcp);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1795,6 +1796,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 			} else {
 				synchronize_irq(dcp->hdmi_hpd_irq);
 			}
+			dcp_hdmi_s2r_note_reported(dcp);
 		}
 
 		/* A plug thread may have finished connecting port 0 during the drain. */

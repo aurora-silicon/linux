@@ -294,6 +294,7 @@ int main(void)
 	static const struct event resample[] = {
 		{ 0, MASKED_SAMPLE }, { 1, UNMASKED_SAMPLE }, { 2500, UNPLUG },
 	};
+	static const struct event masked_low[] = { { 0, MASKED_SAMPLE }, { 1, UNMASKED_SAMPLE } };
 	static const struct event late_rise[] = {
 		{ 0, MASKED_SAMPLE }, { 1, UNMASKED_SAMPLE }, { 1000, HPD_EDGE },
 		{ 2500, HPD_EDGE }, { 2500, UNPLUG }, { 3500, HPD_EDGE },
@@ -315,6 +316,9 @@ int main(void)
 		     late_rise, N(late_rise) - 1, 6000, 1);
 	fails += RUN("rise after unmask sample, recovery at 3500 ms", hpd_late_recovery,
 		     late_rise, N(late_rise), -1, 0);
+	t6050_ext_sleep = 0;
+	fails += RUN("release disabled, standby unplug held through unmask", hpd_low,
+		     masked_low, N(masked_low), 3000, 1);
 	return fails ? 1 : 0;
 }
 '''
