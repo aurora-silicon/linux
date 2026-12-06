@@ -230,6 +230,34 @@ static void t8112_lab_pmu32(struct apple_sleep *s, u16 reg, u32 v)
 		t8112_lab_pmu(s, reg + i, v >> (8 * i));
 }
 
+/* LAB: power words to lower at the commit if on, after t8112_commit_off[] (offsets in "ps") */
+static u32 t8112_lab_lower[16];
+static int t8112_lab_nlower;
+module_param_array_named(lab_lower, t8112_lab_lower, uint, &t8112_lab_nlower, 0444);
+static u32 t8112_lab_lower_saved[16];
+static u32 t8112_lab_lowered;
+
+static void t8112_lab_dump_start(struct apple_sleep *s)
+{
+	const struct apple_sleep_words *all = &s->soc->ps_all;
+	u16 at = 0x8602;
+	u8 n = 0;
+	int i;
+
+	t8112_lab_pmu(s, 0x8600, 0);
+	for (i = 0; i < all->count && at < 0x86fe; i++) {
+		u32 v = s->ps_commit[i];
+
+		if (!FIELD_GET(PS_ACTUAL, v))
+			continue;
+		t8112_lab_pmu(s, at++, i);
+		t8112_lab_pmu(s, at++, v & 0xff);
+		n++;
+	}
+	t8112_lab_pmu(s, 0x8601, n);
+	t8112_lab_pmu(s, 0x8600, 0x5b);
+}
+
 static void t8112_lab_dump_ps(struct apple_sleep *s)
 {
 	const struct apple_sleep_words *all = &s->soc->ps_all, *aon = &s->soc->ps_aon_all;
@@ -729,6 +757,8 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	apple_sleep_set_wd2(s, T8103_WDT_COMMIT_SECS);
 
 	sleep_ps_save(s);
+	if (t8112_lab_dump)
+		t8112_lab_dump_start(s);
 
 	/* Wait for SEP to gate after its sleep message, as on T8103. */
 	if (apple_sleep_enclave.stop) {
@@ -789,6 +819,18 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 		t8112.commit_lowered |= BIT(i);
 		sleep_ps_lower(s, t8112_commit_off[i]);
 		sleep_ps_wait_off(s, t8112_commit_off[i]);
+	}
+
+	t8112_lab_lowered = 0;
+	for (i = 0; i < t8112_lab_nlower && i < ARRAY_SIZE(t8112_lab_lower); i++) {
+		u32 off = t8112_lab_lower[i];
+
+		if (off >= resource_size(&s->ps_res) || (off & 7) || !sleep_ps_on(s, off))
+			continue;
+		t8112_lab_lower_saved[i] = readl(s->ps + off);
+		t8112_lab_lowered |= BIT(i);
+		sleep_ps_lower(s, off);
+		sleep_ps_wait_off(s, off);
 	}
 
 	/* Enable disabled NCO channels so externally-clocked ps_mca0..5 don't hang BUSY. */
@@ -898,8 +940,16 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	/* Snapshot wake status before committing WFI (read-only). */
 	for (i = 0; i < s->soc->wake_words; i++)
 		t8112.wake_entry[i] = readl(s->wake + s->soc->wake_status + i * 4);
-	if (t8112_lab_dump)
+	if (t8112_lab_dump) {
 		t8112_lab_dump_ps(s);
+		t8112_lab_pmu(s, 0x8500, 0);
+		t8112_lab_pmu32(s, 0x8501, t8112.dcs_saved);
+		t8112_lab_pmu32(s, 0x8505, t8112.dcs_down_val);
+		t8112_lab_pmu(s, 0x8509, t8112.dcs_down_ok);
+		t8112_lab_pmu32(s, 0x850a, readl(t8112.clk_mux + T8112_DCS_PERF_OFF));
+		t8112_lab_pmu32(s, 0x850e, t8112_lab_lowered);
+		t8112_lab_pmu(s, 0x8500, 0x7c);
+	}
 	if (t8112_lab_observe_ms)
 		t8112_lab_pmu(s, 0x8380, 0);
 
@@ -1017,6 +1067,11 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 			val = readl(s->ps + T8112_PS_SEP);
 			writel((val & ~0x0f000700U) | (0xfU << 24) | BIT(9), s->ps + T8112_PS_SEP);
 		}
+
+		for (i = ARRAY_SIZE(t8112_lab_lower) - 1; i >= 0; i--)
+			if (t8112_lab_lowered & BIT(i))
+				sleep_ps_restore(s->ps + t8112_lab_lower[i], t8112_lab_lower_saved[i]);
+		t8112_lab_lowered = 0;
 
 		/*
 		 * Restore parent domains (GPIO, APCIE, PMP, RMX, ATC, GFX) parents-first;
