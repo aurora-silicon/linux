@@ -982,6 +982,12 @@ static int t8132_ext_sleep_prepare(struct t8132_ext_out *out)
 
 /* How long the replays wait, together, for displays released for the sleep (dcp.c) */
 #define T8132_EXT_RELINK_MS 3000
+/*
+ * The same for one on a Thunderbolt tunnel that is set up again: its DP sink
+ * starts with the display's router, and a Studio Display's was reported 6 s
+ * after the DCP's restart
+ */
+#define T8132_EXT_RELINK_TUNNEL_MS 10000
 
 /*
  * The hold of a display released for the sleep is over, and its replay, if
@@ -1022,13 +1028,14 @@ static void t8132_ext_hold_end(struct t8132_ext_out *out, bool hotplug)
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 }
 
-/* A display released for the sleep connected again, until @deadline at most. */
-static void t8132_ext_relink_wait(struct t8132_ext_out *out, unsigned long deadline)
+/* A display released for the sleep connected again, some time after @start at most. */
+static void t8132_ext_relink_wait(struct t8132_ext_out *out, unsigned long start)
 {
 	struct apple_dcp *owner = t8132_ext_owner(out);
 
 	if (owner)
-		iomfb_m4_ext_relink_wait(owner, deadline);
+		iomfb_m4_ext_relink_wait(owner, start + msecs_to_jiffies(T8132_EXT_RELINK_MS),
+					 start + msecs_to_jiffies(T8132_EXT_RELINK_TUNNEL_MS));
 }
 
 /* Not replayed: the hold of a display released for the sleep ends. */
@@ -1154,7 +1161,7 @@ static void t8132_ext_sleep_end(struct t8132_ext_out *out)
  */
 int t8132_ext_drm_pm_event(unsigned long event)
 {
-	unsigned long deadline;
+	unsigned long start;
 	unsigned int i;
 	int ret = 0;
 
@@ -1169,12 +1176,12 @@ int t8132_ext_drm_pm_event(unsigned long event)
 	}
 	/*
 	 * Displays released for the sleep are connected again side by side:
-	 * waited for together, against one deadline, before any replay.
+	 * waited for together, from one start, before any replay.
 	 */
 	if (event == PM_POST_SUSPEND) {
-		deadline = jiffies + msecs_to_jiffies(T8132_EXT_RELINK_MS);
+		start = jiffies;
 		for (i = 0; i < t8132_ext_nouts; i++)
-			t8132_ext_relink_wait(t8132_ext_outs[i], deadline);
+			t8132_ext_relink_wait(t8132_ext_outs[i], start);
 		for (i = 0; i < t8132_ext_nouts; i++)
 			t8132_ext_sleep_end(t8132_ext_outs[i]);
 	}

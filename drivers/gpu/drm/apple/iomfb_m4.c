@@ -302,6 +302,12 @@ struct iomfb_m4 {
 	 */
 	bool ext_relink_armed, ext_relink_lost;
 	/*
+	 * It is on a Thunderbolt tunnel: the sleep takes the tunnel down before
+	 * the DCP suspends, which releases the display, and the connection
+	 * manager connects it again with the tunnel it sets up after the wake.
+	 */
+	bool ext_relink_tunnel;
+	/*
 	 * From PM_SUSPEND_PREPARE, the DRM layer ends a hold for this sleep
 	 * at PM_POST_SUSPEND (iomfb_m4_ext_relink_own()); without that, no
 	 * hold starts.
@@ -6064,14 +6070,20 @@ void iomfb_m4_ext_sleep_wake(struct apple_dcp *owner)
 
 /*
  * PM_SUSPEND_PREPARE: the DRM layer ends a hold of this output's connector at
- * PM_POST_SUSPEND (iomfb_m4_ext_relink_end()), if this sleep starts one.
+ * PM_POST_SUSPEND (iomfb_m4_ext_relink_end()), if this sleep starts one. A
+ * display on a Thunderbolt tunnel is held from now on, as its tunnel goes down
+ * before the DCP's suspend; a sleep that leaves the tunnel up finds it still
+ * connected.
  */
 void iomfb_m4_ext_relink_own(struct apple_dcp *owner)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
 
-	if (dcp && dcp->external)
-		WRITE_ONCE(dcp->ext_relink_owned, true);
+	if (!dcp || !dcp->external)
+		return;
+	WRITE_ONCE(dcp->ext_relink_owned, true);
+	if (dcp_is_usb4_output(owner) && READ_ONCE(dcp->ext_sink))
+		iomfb_m4_ext_relink_expect(owner);
 }
 
 /*
@@ -6090,6 +6102,7 @@ void iomfb_m4_ext_relink_expect(struct apple_dcp *owner)
 	WRITE_ONCE(dcp->ext_hold_capacity, dcp_m4_ext_capacity(owner));
 	WRITE_ONCE(dcp->ext_relink_armed, false);
 	WRITE_ONCE(dcp->ext_relink_lost, false);
+	WRITE_ONCE(dcp->ext_relink_tunnel, dcp_is_usb4_output(owner));
 	WRITE_ONCE(dcp->ext_relink, true);
 }
 
@@ -6097,6 +6110,7 @@ void iomfb_m4_ext_relink_expect(struct apple_dcp *owner)
  * After the wake, its reconnect queued, under the owner's hpd_mutex with
  * @cable read under it: from now on, the display found gone (the cable
  * already gone, or iomfb_m4_ext_relink_lost()) ends the replay's wait for it.
+ * A tunnel's cable is not there yet: it comes with the tunnel.
  */
 void iomfb_m4_ext_relink_arm(struct apple_dcp *owner, bool cable)
 {
@@ -6106,7 +6120,7 @@ void iomfb_m4_ext_relink_arm(struct apple_dcp *owner, bool cable)
 	if (!dcp || !dcp->external || !READ_ONCE(dcp->ext_relink))
 		return;
 	WRITE_ONCE(dcp->ext_relink_armed, true);
-	if (!cable) {
+	if (!cable && !READ_ONCE(dcp->ext_relink_tunnel)) {
 		WRITE_ONCE(dcp->ext_relink_lost, true);
 		wake_up_all(&dcp->ext_settle_wq);
 	}
@@ -6154,20 +6168,28 @@ static bool dcp_m4_ext_relinked(struct iomfb_m4 *dcp)
 
 /*
  * PM_POST_SUSPEND, before the DRM replay: after iomfb_m4_ext_relink_expect(),
- * the display connected again (until @deadline at most, in jiffies), so that
+ * the display connected again (until @deadline at most, in jiffies, or until
+ * @tunnel_deadline if it is on a tunnel that is back by then), so that
  * the replay's enable finds a link instead of failing on one not up yet (and
  * leaving the compositor a hotplug to set the mode again); or found gone
  * (unplugged during the sleep), at once; or the session failed. Its
  * connector stays held: iomfb_m4_ext_relink_end() ends that.
  */
-void iomfb_m4_ext_relink_wait(struct apple_dcp *owner, unsigned long deadline)
+void iomfb_m4_ext_relink_wait(struct apple_dcp *owner, unsigned long deadline,
+			      unsigned long tunnel_deadline)
 {
 	struct iomfb_m4 *dcp = owner->v26_6;
 	long left = (long)(deadline - jiffies);
 
-	if (!dcp || !dcp->external || !READ_ONCE(dcp->ext_relink) || left <= 0)
+	if (!dcp || !dcp->external || !READ_ONCE(dcp->ext_relink))
 		return;
-	wait_event_timeout(dcp->ext_settle_wq, dcp_m4_ext_relinked(dcp), left);
+	if (left > 0 &&
+	    wait_event_timeout(dcp->ext_settle_wq, dcp_m4_ext_relinked(dcp), left))
+		return;
+	left = (long)(tunnel_deadline - jiffies);
+	if (left > 0 && READ_ONCE(dcp->ext_relink_tunnel) &&
+	    READ_ONCE(owner->typec_cable_connected))
+		wait_event_timeout(dcp->ext_settle_wq, dcp_m4_ext_relinked(dcp), left);
 }
 
 /*
