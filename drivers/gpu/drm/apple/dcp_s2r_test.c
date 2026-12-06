@@ -462,6 +462,7 @@ struct dcp_s2r_hdmi_test {
 	struct completion unplug_report;
 	struct completion service_request;
 	bool service_live;
+	bool connect_during_drain;
 	struct device_node node;
 	bool converter_pulse;
 	int pulse_pair_sample;
@@ -515,8 +516,17 @@ static irqreturn_t dcp_s2r_test_hotplug(int irq, void *data)
 {
 	struct dcp_s2r_hdmi_test *ctx = container_of(data, struct dcp_s2r_hdmi_test, dcp);
 
-	if (gpiod_get_value_cansleep(ctx->dcp.hdmi_hpd) > 0)
+	if (gpiod_get_value_cansleep(ctx->dcp.hdmi_hpd) > 0) {
 		complete(&ctx->hotplug);
+		if (ctx->connect_during_drain) {
+			bool count_only;
+
+			ctx->connect_during_drain = false;
+			if (!read_poll_timeout(READ_ONCE, count_only, count_only, 100, USEC_PER_SEC,
+					       false, ctx->dcp.hdmi_hpd_count_only))
+				WRITE_ONCE(ctx->dcp.dptxport[0].connected, true);
+		}
+	}
 	return IRQ_HANDLED;
 }
 
@@ -764,6 +774,7 @@ static int dcp_s2r_test_service_pulse(struct apple_dcp *dcp, s64 ms[2])
 	struct dcp_s2r_hdmi_test *ctx = test->priv;
 
 	KUNIT_EXPECT_TRUE(test, dcp->hdmi_hpd_count_only);
+	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
 	WRITE_ONCE(ctx->level, 0);
 	KUNIT_EXPECT_EQ(test, generic_handle_irq_safe(dcp->hdmi_hpd_irq), 0);
 	usleep_range(800, 850);
@@ -786,8 +797,15 @@ static void dcp_s2r_v27_hdmi_refused_service(struct kunit *test)
 	dcp->s2r_test_ops = &ops;
 	kunit_activate_static_stub(test, dcp_fabric_sleep_release, dcp_s2r_test_service_pulse);
 
+	/* Start suspend with a plug thread still bringing up the fixed link. */
+	dcp->dptxport[0].connected = false;
+	ctx->connect_during_drain = true;
+	KUNIT_ASSERT_EQ(test, generic_handle_irq_safe(dcp->hdmi_hpd_irq), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+	KUNIT_ASSERT_FALSE(test, READ_ONCE(dcp->dptxport[0].connected));
+
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
-	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 2);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 3);
 	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
 	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->service_request, HZ), 0UL);
 	KUNIT_EXPECT_TRUE(test, ctx->service_live);

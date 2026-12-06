@@ -1777,9 +1777,8 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 	}
 	if (dcp_v27_external(dcp) && t6050_ext_sleep) {
 		bool dark_reentry = READ_ONCE(dcp->s2r_hdmi_irq_disabled);
-		bool hdmi_connected = !READ_ONCE(dcp->active_typec_route) &&
-				      READ_ONCE(dcp->dptxport[0].connected);
 		s64 edges = atomic64_read_acquire(&dcp->hdmi_hpd_edges);
+		bool hdmi_connected;
 
 		if (dcp->hdmi_hpd_irq) {
 			/* Count edges without starting link work while either port settles. */
@@ -1793,6 +1792,9 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 			}
 		}
 
+		/* A plug thread may have finished connecting port 0 during the drain. */
+		hdmi_connected = !READ_ONCE(dcp->active_typec_route) &&
+				 READ_ONCE(dcp->dptxport[0].connected);
 		ret = dcp_v27_release_ports(dcp, dark_reentry, edges);
 		if (dcp->hdmi_hpd_irq) {
 			dcp_s2r_hdmi_irq_disable(dcp);
