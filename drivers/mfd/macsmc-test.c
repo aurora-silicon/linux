@@ -620,6 +620,42 @@ static void macsmc_saved_late_notice_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_smc_saved_late_notice(NULL));
 }
 
+static void macsmc_wifibt_wake_bit_test(struct kunit *test)
+{
+	static const struct apple_smc_wake_reason no_wifibt[] = {
+		{ 8, "lid" }, { }
+	};
+	static const struct apple_smc_wake_reason with_wifibt[] = {
+		{ 8, "lid" }, { 13, "wifibt" }, { }
+	};
+	struct macsmc_test_context *ctx = test->priv;
+
+	/* Missing "wifibt" entry must not shift by -1 or spuriously match bit 63. */
+	ctx->smc.wake_reasons = no_wifibt;
+	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_bit(&ctx->smc, "wifibt"), -1);
+	KUNIT_EXPECT_FALSE(test, apple_smc_wake_reason_set(&ctx->smc,
+							   BIT_ULL(63), "wifibt"));
+	KUNIT_EXPECT_FALSE(test, apple_smc_wake_reason_set(&ctx->smc,
+							   U64_MAX, "wifibt"));
+
+	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
+	ctx->result = 4;
+	ctx->record = BIT_ULL(63);
+	apple_smc_sleep_wake(&ctx->smc, false);
+	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		KUNIT_EXPECT_EQ(test, apple_sleep_radio_woke(), 0);
+
+	/* Present "wifibt" bit matches only when that bit is set. */
+	ctx->smc.wake_reasons = with_wifibt;
+	KUNIT_EXPECT_TRUE(test, apple_smc_wake_reason_set(&ctx->smc,
+							  BIT_ULL(13), "wifibt"));
+	KUNIT_EXPECT_FALSE(test, apple_smc_wake_reason_set(&ctx->smc,
+							   BIT_ULL(8), "wifibt"));
+	KUNIT_EXPECT_FALSE(test, apple_smc_wake_reason_set(&ctx->smc,
+							   BIT_ULL(63), "wifibt"));
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_key_info_lock_test),
 	KUNIT_CASE(macsmc_key_index_test),
@@ -636,6 +672,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_notice_test),
 	KUNIT_CASE(macsmc_lid_wake_test),
 	KUNIT_CASE(macsmc_wake_reason_test),
+	KUNIT_CASE(macsmc_wifibt_wake_bit_test),
 	KUNIT_CASE(macsmc_port_reasons_test),
 	KUNIT_CASE(macsmc_early_message_test),
 	KUNIT_CASE(macsmc_wktp_probe_test),
