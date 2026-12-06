@@ -36,6 +36,8 @@ MUTATIONS = {
     'drop-stop-gate': (
         MOD,
         '        if !self.primary.running || power::Control::crashed(self) {\n'
+        '            // No stale GPU power in CLPC\'s loop while the firmware is not running.\n'
+        '            self.port.set_power_mw(0);\n'
         '            return None;\n'
         '        }\n',
         ''),
