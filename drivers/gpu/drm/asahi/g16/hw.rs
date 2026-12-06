@@ -108,7 +108,8 @@ pub(crate) struct Config {
     /// Whether this chip/firmware combination accepts DRM_ASAHI_RENDER_FEW_PRIMITIVES
     /// (`isp_control |= 1`) without hanging. Reported as DRM_ASAHI_FEATURE_FEW_PRIMITIVES.
     pub(crate) supports_few_primitives: bool,
-    /// Maximum concurrent mesh shader workgroups (`max_mesh_workgroups`); 0 where unmeasured.
+    /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
+    /// (`max_mesh_workgroups`); 0 where nobody has measured it.
     pub(crate) max_mesh_workgroups: u32,
 }
 
@@ -479,7 +480,12 @@ pub(crate) mod t6030 {
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         // Verified on J516s (T6030 / G15S B1): DRM_ASAHI_RENDER_FEW_PRIMITIVES runs clean.
-        supports_few_primitives: true,        max_mesh_workgroups: 0,
+        supports_few_primitives: true,
+        // Measured on an 18-core M3 Pro (J516s, G15S B1, firmware 26B123): across 49 mesh-draw
+        // configurations (1000-8192 workgroups, 1-128 invocations, 0-28 KiB shared memory, and
+        // zero-output / 4096-iter spin draws) whose workgroups count themselves in and out with
+        // atomics, at most 128 ran at once (32 at 16 KiB shared, 16 at 28 KiB shared).
+        max_mesh_workgroups: 128,
     };
 
     const LAYOUT: FwLayout = FwLayout {
@@ -616,7 +622,8 @@ pub(crate) mod t6031 {
         supports_render_scs: false,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
-        supports_few_primitives: false,        max_mesh_workgroups: 0,
+        supports_few_primitives: false,
+        max_mesh_workgroups: 0,
     };
 
     /// Only what identifies the handoff and the image: the rest of a start is not known.
@@ -770,7 +777,8 @@ pub(crate) mod t8122 {
         supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
-        supports_few_primitives: false,        max_mesh_workgroups: 0,
+        supports_few_primitives: false,
+        max_mesh_workgroups: 0,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
