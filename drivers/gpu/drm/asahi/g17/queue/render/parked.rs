@@ -51,6 +51,8 @@ pub(crate) struct ParkedPair {
 pub(crate) struct Prepared {
     pool_pin: Option<crate::g17::freelist::PoolPin>,
     memory: Option<KBox<memory::Memory>>,
+    active: Option<Tracker<super::Active>>,
+    replay: Option<Tracker<super::ParkedReplay>>,
     pool: Arc<RenderPool>,
     aliases: Option<KVec<mmu::KernelMapping>>,
     kicks: Option<[Option<mmu::KernelMapping>; 2]>,
@@ -78,7 +80,24 @@ impl Pair {
     }
 
     fn can_park_backing(&self, context: &Arc<Context>) -> Result<bool> {
-        Ok(Arc::ptr_eq(context, self.context())
+        Ok(self.backing_detachable(context) && self.idle_for_context(context)?)
+    }
+
+    /// A killed guilty pair whose groups went on the guilty proof (`guilty_released`) but whose
+    /// rings the firmware has not consumed: the entries of the groups the kill unlinked may
+    /// never be read. It cannot park, since a parked pair's rings go to the next owner with
+    /// those entries naming freed descriptors, so `detach_context` keeps it, and its slot, out of
+    /// service until the processors stop.
+    pub(crate) fn can_keep(&self, context: &Arc<Context>) -> bool {
+        self.guilty_released
+            && self.owner.is_none()
+            && self.prepared.is_none()
+            && self.active.len() == 0
+            && self.backing_detachable(context)
+    }
+
+    fn backing_detachable(&self, context: &Arc<Context>) -> bool {
+        Arc::ptr_eq(context, self.context())
             && self
                 .previous
                 .as_ref()
@@ -86,7 +105,11 @@ impl Pair {
             && self.displaced.is_none()
             && self.pending_aliases.is_none()
             && self.kick_aliases.is_none()
-            && self.idle_for_context(context)?)
+    }
+
+    /// The pair's two ring cursors (`done`, `read`, `write`), for the detach log line.
+    pub(crate) fn ring_cursors(&self) -> Result<[crate::g17::queue::render::retirement::Cursors; 2]> {
+        self.memory.graph.cursors()
     }
 
     /// Consumes the pair only after can_park and all collector capacity checks succeeded
@@ -233,6 +256,9 @@ impl ParkedPair {
                 return Err(EFAULT);
             }
         }
+        let depth = usize::from(crate::g17::pairs::render_depth_for_device(alloc.uat.is_m5()));
+        let active = Tracker::with_capacity(depth)?;
+        let replay = Tracker::with_capacity(depth)?;
         let (memory, persistent) = memory::Memory::new(
             alloc,
             pool,
@@ -246,10 +272,13 @@ impl ParkedPair {
             word,
             self.variant,
             self.board,
+            depth,
         )?;
         Ok(Prepared {
             pool_pin,
             memory: Some(memory),
+            active: Some(active),
+            replay: Some(replay),
             pool: free_list,
             aliases: Some(persistent),
             kicks: Some(aliases),
@@ -292,7 +321,9 @@ impl ParkedPair {
             return Err(EIO);
         };
         let mut next = prepared;
-        let Some(memory) = next.memory.take() else {
+        let (Some(memory), Some(active), Some(replay)) =
+            (next.memory.take(), next.active.take(), next.replay.take())
+        else {
             self.kicks = Some(kicks);
             return Err(EIO);
         };
@@ -313,7 +344,7 @@ impl ParkedPair {
             free_list: next.pool.clone(),
             pending_aliases: None,
             prepared: None,
-            active: Tracker::new(),
+            active,
             slot: self.slot,
             owner: Some(next.owner),
             ordinal: self.ordinal,
@@ -330,11 +361,14 @@ impl ParkedPair {
             registered: self.registered,
             outer_started: self.outer_started,
             quarantined: false,
+            guilty_released: false,
+            collateral_at: None,
             terminal: None,
             previous: self.previous.take(),
             displaced: None,
-            replay: Tracker::new(),
+            replay,
             executed_generation: None,
+            heavy_run: 0,
             replay_since: None,
             context_update: true,
             executed: self.executed,

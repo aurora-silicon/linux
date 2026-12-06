@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
 # Copyright 2026 Ryan Murray
 """RTKit event dispatch and ACK policies with public synthetic messages."""
+import re
+
 from common import block
 
 def oslog(root):
@@ -139,7 +141,11 @@ static void apple_rtkit_memcpy(struct apple_rtkit *rtk, void *out,
 { (void)rtk; assert(off + len <= b->size); copies++; memcpy(out, b->buffer+off, len); }
 static int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 msg, void *c, bool atomic)
 { (void)rtk; assert(ep==2 && msg==0 && c==NULL && !atomic); acks++; return 0; }
-''' + helper + '\n' + block(dcp, 'static bool dcp_rtk_syslog_is_debug(') + r'''
+typedef uint32_t u32;
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+struct apple_dcp { struct { bool only_120hz_modes; } hw; u32 boot_rate; };
+''' + helper + '\n' + block(dcp, 'static void dcp_rtk_syslog_boot_rate(') + '\n' + block(dcp, 'static bool dcp_rtk_syslog_is_debug(') + r'''
 static bool policy(void *cookie, const char *context, const char *message)
 { calls++; return dcp_rtk_syslog_is_debug(cookie, context, message); }
 ''' + block(source, 'static bool should_crop_syslog_char(') + '\n' + block(source, 'static void apple_rtkit_syslog_rx_log(') + r'''
@@ -154,7 +160,8 @@ int main(void)
 {
     unsigned char ring[288]; char decoded[256];
     struct apple_rtkit_ops ops={.syslog_is_debug=policy};
-    struct apple_rtkit rtk={.ops=&ops, .syslog_msg_buffer=decoded,
+    struct apple_dcp dcp={.hw={.only_120hz_modes=true}};
+    struct apple_rtkit rtk={.ops=&ops, .cookie=&dcp, .syslog_msg_buffer=decoded,
         .syslog_msg_size=256, .syslog_n_entries=1,
         .syslog_buffer={.size=sizeof(ring),.buffer=ring}};
     const char *messages[]={
@@ -191,6 +198,22 @@ int main(void)
     reset(); apple_rtkit_syslog_rx_log(&rtk,0);
     assert(warnings==1 && !calls && !copies && acks==1);
     puts("PASS default info, trimming, inherited and invalid records retain transport behavior");
+    rtk.syslog_n_entries=1;
+    /* The rate iBoot left the T6050 panel at: the first one counts, the line stays at info. */
+    record(&rtk,"PBlock_PDC_v17.cpp:1954","IOMFB update_rr_index syncrate 60");
+    reset(); apple_rtkit_syslog_rx_log(&rtk,0);
+    assert(dcp.boot_rate==60 && infos==1 && !debugs && acks==1);
+    record(&rtk,"PBlock_PDC_v17.cpp:1954","IOMFB update_rr_index syncrate 120");
+    reset(); apple_rtkit_syslog_rx_log(&rtk,0);
+    assert(dcp.boot_rate==60 && infos==1);
+    dcp.boot_rate=0; dcp.hw.only_120hz_modes=false;
+    reset(); apple_rtkit_syslog_rx_log(&rtk,0);
+    assert(dcp.boot_rate==0 && infos==1);
+    dcp.hw.only_120hz_modes=true;
+    record(&rtk,"PBlock_PDC_v17.cpp:1954","IOMFB update_rr_index syncrate 7");
+    reset(); apple_rtkit_syslog_rx_log(&rtk,0);
+    assert(dcp.boot_rate==0 && infos==1);
+    puts("PASS T6050 boot rate: first rate latched, later and out-of-range rates ignored, other panels untouched");
     return 0;
 }
 '''
@@ -200,14 +223,19 @@ def _v27_prelude(root):
     """Host stand-ins for OF and legacy board checks, then the live selector."""
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
     uuid_defines = [line for line in display_h.splitlines()
-                    if line.startswith(('#define APPLE_T6041_DCP_26B123_UUID ',
+                    if line.startswith(('#define APPLE_T6031_DCP_26B123_UUID ',
+                                        '#define APPLE_T6041_DCP_26B123_UUID ',
                                         '#define APPLE_T8122_DCP_26B123_UUID ',
                                         '#define APPLE_T8132_DCP_26B123_UUID '))]
-    assert len(uuid_defines) == 3
+    assert len(uuid_defines) == 4
     helpers = ('static inline bool apple_dcp_image_v27_2(',
+               'static inline bool apple_t8132_dcp_v27_2(',
                'static inline bool apple_t6041_dcp_any_v27_2(',
                'static inline bool apple_t6041_dcp_v27_2(',
                'static inline bool apple_t6041_dcpext_v27_2(',
+               'static inline bool apple_t6031_dcp_v27_2(',
+               'static inline bool\napple_t6031_dcpext_v27_2_for_internal(',
+               'static inline bool apple_t6031_dcpext_v27_2(',
                'static inline bool apple_t8122_dcp_v27_2(',
                'static inline bool\napple_t8122_dcpext_v27_2_for_internal(',
                'static inline bool apple_t8122_dcpext_v27_2(')
@@ -215,7 +243,11 @@ def _v27_prelude(root):
     # of_machine_is_compatible() exists in these units, so neither it nor the display.h
     # helpers can depend on the machine.
     t8132_h = (root / 'include/linux/soc/apple/t8132.h').read_text()
-    t8132_admission = block(t8132_h, 'static inline bool apple_t8132_dcpext_v27_2(')
+    t8132_helpers = ('static inline bool apple_t8132_dcp_fw_26_6_2(',
+                     'static inline bool apple_t8132_dcp_m4_ready(',
+                     'static inline bool apple_t8132_dcpext_m4_ready(',
+                     'static inline bool apple_t8132_dcpext_v27_2(')
+    t8132_admission = '\n'.join(block(t8132_h, marker) for marker in t8132_helpers)
     assert 'of_machine_is_compatible' not in t8132_admission
     helper = '\n'.join((*uuid_defines, *(block(display_h, marker) for marker in helpers),
                         t8132_admission))
@@ -237,6 +269,7 @@ def _v27_prelude(root):
         'static enum dcp_firmware_version dcp_v27_method_table(',
         'enum dcp_v27_admission dcp_v27_admission(',
         'static bool dcp_firmware_27(',
+        'static bool dcp_ext272_admitted(',
         'static enum dcp_firmware_version dcp_check_firmware_version(',
     ))
     return r'''
@@ -259,6 +292,11 @@ struct device_node {
     int fw_cells;
     u32 compat[DCP_FW_VERSION_MAX_LEN];
     int compat_cells;
+    bool clock_ids;
+    bool has_dcp_ready;
+    u32 dcp_ready;
+    bool has_dcpext_ready;
+    u32 dcpext_ready;
 };
 struct device {
     struct device_node *of_node;
@@ -335,12 +373,7 @@ static int of_property_read_u32_array(const struct device_node *np, const char *
 #define IS_ERR(ptr) false
 static void dev_err(struct device *dev, const char *format, ...) {}
 #define dev_info(...) ((void)0)
-/* linux/soc/apple/t8132.h: the M4 backend's 26.6.2 firmware path (or an Air) */
-static bool t8132_firmware_path;
-static bool apple_t8132_firmware_path(void)
-{
-    return t8132_firmware_path;
-}
+/* No global T8132 firmware-path toggle: per-node handoff helpers decide. */
 static void *devm_kmemdup(struct device *dev, const void *src, size_t len, unsigned int gfp)
 {
     (void)dev; (void)src; (void)len; (void)gfp;
@@ -350,15 +383,29 @@ static const struct apple_dcp_hw_data *of_device_get_match_data(struct device *d
 {
     return dev->hw;
 }
-/* No internal board profile is present in these fixtures. */
-static bool of_property_present(struct device_node *np, const char *name)
+/* No internal board profile is present in these fixtures; handoff flags are per-node. */
+static bool of_property_present(const struct device_node *np, const char *name)
 {
+    if (!strcmp(name, "apple,clock-ids"))
+        return np && np->clock_ids;
+    if (!strcmp(name, "apple,t8132-dcp-firmware-ready"))
+        return np && np->has_dcp_ready;
+    if (!strcmp(name, "apple,t8132-dcpext-firmware-ready"))
+        return np && np->has_dcpext_ready;
     assert(!strcmp(name, "apple,j613-25g83-profile"));
     return false;
 }
 static bool apple_t8122_25g83_board(void) { return false; }
-static int of_property_read_u32(struct device_node *np, const char *name, u32 *out)
+static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
 {
+    if (np && !strcmp(name, "apple,t8132-dcp-firmware-ready") && np->has_dcp_ready) {
+        *out = np->dcp_ready;
+        return 0;
+    }
+    if (np && !strcmp(name, "apple,t8132-dcpext-firmware-ready") && np->has_dcpext_ready) {
+        *out = np->dcpext_ready;
+        return 0;
+    }
     return -ENOENT;
 }
 static const struct dcp_v14_board *iomfb_v14_7_board(struct device *dev) { return NULL; }
@@ -374,6 +421,10 @@ def v27_panel_handoff(root):
     match = '\n'.join(block(source, f'static const struct apple_dcp_hw_data apple_dcp_hw_{soc} =')
                       + ';' for soc in profiles)
     profile = block(source, 'static void dcp_apply_dt_profile(')
+    internal = (root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text()
+    layouts = block(internal, 'struct dcp_s2r_layout {') + ';\n' + ''.join(
+        block(source, f'static const struct dcp_s2r_layout {name} =') + ';\n'
+        for name in sorted(set(re.findall(r'\.s2r_layout = &(\w+),', match))))
     return r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -393,6 +444,10 @@ struct apple_dcp_hw_data {
     const char *iboot_handoff;
     unsigned num_dptx_ports;
     u8 firmware_dma_bits;
+    /* Set in the T6030/T6031/T8122 profiles, not read by dcp_apply_dt_profile(). */
+    bool afk_name_fallback, v27_early_stop, v27_idle_cache, only_120hz_modes;
+    bool no_fw27_panel_pq;
+    const struct dcp_s2r_layout *s2r_layout;
 };
 struct apple_dcp {
     struct device *dev;
@@ -416,7 +471,7 @@ static int of_property_read_variable_u32_array(struct device_node *np, const cha
 /* All probes see the same DART aperture and panel-only topology. */
 static u8 dcp_dart_dma_bits(struct device_node *np) { return 41; }
 static bool dcp_is_internal_panel_only(struct apple_dcp *dcp) { return true; }
-''' + match + '\n' + profile + r'''
+''' + layouts + match + '\n' + profile + r'''
 static void check(struct apple_dcp_hw_data hw, struct device_node node, bool live)
 {
     struct device dev = { .of_node = &node };
@@ -577,8 +632,10 @@ int main(void)
     assert(apple_t8122_dcp_v27_2(&node));
 
     /*
-     * A T8132 processor of the M4 backend keeps it on the M4 firmware path
-     * only; off it (a Mac mini booted from 27.2) nobody adopts or touches it.
+     * A T8132 processor selects the M4 backend solely from its own node's
+     * handoff properties (apple,t8132-dcp-firmware-ready / 26.6.2 fallback
+     * for internal; apple,t8132-dcpext-firmware-ready for external), never
+     * from a global firmware-path toggle.
      */
     static struct apple_dcp_hw_data hw_m4 = { .firmware_compat = DCP_FIRMWARE_M4 };
     dev.hw = &hw_m4;
@@ -586,28 +643,38 @@ int main(void)
         reset_t6041_26b123(ext);
         node.compatible = ext ? "apple,t8132-dcpext" : "apple,t8132-dcp";
         node.uuid = "other";
-        t8132_firmware_path = true;
+        node.fw[0] = 26; node.fw[1] = 6; node.fw[2] = 2;
+        if (ext) {
+            node.has_dcpext_ready = true;
+            node.dcpext_ready = 1;
+        } else {
+            node.has_dcp_ready = true;
+            node.dcp_ready = 1;
+        }
         assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_M4);
-        t8132_firmware_path = false;
+        /* Clockless 26.5.1 with ready=1 must still be refused. */
+        node.fw[1] = 5; node.fw[2] = 1;
+        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+        node.fw[1] = 6; node.fw[2] = 2;
+        if (ext)
+            node.dcpext_ready = 0;
+        else
+            node.dcp_ready = 0;
         assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
     }
 
     /*
-     * A T8132 dcpext handed over with the T8132 27.2 image (first the Mac
-     * mini's, J773g) runs the 27.2 table, whatever the firmware path and on
-     * any board: the selection is by processor and image.
+     * A T8132 dcpext handed over with the T8132 27.2 image runs the 27.2
+     * table on any board (the J773g's HDMI dcpext0, the J713's USB-C
+     * dcpexts), regardless of global state.
      */
     reset_t6041_26b123(true);
     node.compatible = "apple,t8132-dcpext";
     node.uuid = APPLE_T8132_DCP_26B123_UUID;
     assert(!apple_t6041_dcpext_v27_2(&node));
-    for (unsigned path = 0; path < 2; path++) {
-        t8132_firmware_path = path;
-        assert(apple_t8132_dcpext_v27_2(&node));
-        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
-    }
-    t8132_firmware_path = false;
-    /* The internal DCP is never admitted: macOS parks it; aura hands it to nobody. */
+    assert(apple_t8132_dcpext_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    /* The internal DCP without clocks or M4 handoff is refused. */
     node.compatible = "apple,t8132-dcp";
     assert(!apple_t8132_dcpext_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
@@ -625,10 +692,53 @@ int main(void)
     node.compat[1] = 2; node.fw[2] = 1; assert(!apple_t8132_dcpext_v27_2(&node));
     node.fw[2] = 0; assert(apple_t8132_dcpext_v27_2(&node));
 
+    /*
+     * The internal DCP handed over with the T8132 27.2 image and its
+     * firmware-27 clocks runs the 27.2 table even when ready=1 is also
+     * published; without clocks a 27.2 node is refused even if ready=1,
+     * while 26.6.2 selects M4 iff ready=1 (or absent).
+     */
+    reset_t6041_26b123(false);
+    node.compatible = "apple,t8132-dcp";
+    node.uuid = APPLE_T8132_DCP_26B123_UUID;
+    node.clock_ids = true;
+    for (unsigned m4 = 0; m4 < 2; m4++) {
+        node.has_dcp_ready = true;
+        node.dcp_ready = m4;
+        if (m4) {
+            assert(apple_t8132_dcp_v27_2(&node));
+            assert(!apple_t8132_dcpext_v27_2(&node));
+            assert(!apple_t6041_dcp_v27_2(&node));
+            assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+        } else {
+            assert(!apple_t8132_dcp_v27_2(&node));
+            assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+        }
+        node.clock_ids = false;
+        assert(!apple_t8132_dcp_v27_2(&node));
+        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+        node.clock_ids = true;
+    }
+    /* Not on a dcpext, nor with the T6041 image, a missing UUID or another release. */
+    node.has_dcp_ready = false;
+    node.compatible = "apple,t8132-dcpext"; assert(!apple_t8132_dcp_v27_2(&node));
+    node.compatible = "apple,t8132-dcp";
+    node.uuid = APPLE_T6041_DCP_26B123_UUID; assert(!apple_t8132_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+    node.uuid = APPLE_T8132_DCP_26B123_UUID;
+    node.uuid_count = 0; assert(!apple_t8132_dcp_v27_2(&node));
+    node.uuid_count = 1;
+    node.compat[1] = 0; assert(!apple_t8132_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
+    node.compat[1] = 2; assert(apple_t8132_dcp_v27_2(&node));
+    node.clock_ids = false;
+
     dev.hw = &hw;
     puts("PASS T6041 26B123 v27.2 internal/external admission, refusal controls, and desktop 26.x preservation");
     puts("PASS T8122 internal DCP needs its 27.2 image for the 27.2 table");
     puts("PASS T8132 M4 backend only on its firmware path; a T8132 dcpext on the 27.2 image runs the 27.2 table on any board");
+    puts("PASS T8132 internal DCP with the 27.2 image and its firmware-27 clocks runs the 27.2 table; without them nothing changes");
+    puts("PASS T8132 internal DCP on the 27.2 image joins the DRM device on any board; off the M4 path nothing else does");
     return 0;
 }
 '''
