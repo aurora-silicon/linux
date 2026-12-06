@@ -612,7 +612,7 @@ impl Submission {
             return;
         }
         let mut state = self.state.lock();
-        if state.work.is_none()
+        if (state.work.is_none() && self.vm_status.is_none())
             || state.released
             || self.error.load(Ordering::Acquire) != 0
             || self.retired.load(Ordering::Acquire)

@@ -554,6 +554,7 @@ struct SubState {{
 }}
 struct Submission {{
     state: Mutex<SubState>,
+    vm_status: Option<()>,
     firmware_source: bool,
     source_members: u8,
     has_render: bool,
@@ -581,6 +582,7 @@ impl Submission {{
                 published_multi: Vec::new(), published_multi_epoch: 0, published_multi_count: 0,
                 released: false,
             }}),
+            vm_status: Some(()),
             firmware_source,
             source_members,
             has_render,
@@ -990,7 +992,6 @@ fn main() {{
 
     // 2h. Phase 2: multi-member Submission lifecycle (complete multi-QID snapshot, enqueued gate, last-member retire).
     let sub2 = Submission::new_members(2);
-    sub2.state.lock().unwrap().work = Some(());
     let snap_readers = Arc::new(AtomicU32::new(0));
     let snap_readers_c = Arc::new(AtomicU32::new(0));
     sub2.set_published(PublishedSource {{
