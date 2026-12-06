@@ -361,6 +361,8 @@ struct isp_format {
 	u32 version;
 	u32 pixelformat;
 	struct isp_preset *preset;
+	/* The sensor window sent to the ISP: the preset's, or one inside it. */
+	struct v4l2_rect crop;
 	unsigned int num_planes;
 	u32 strides[VB2_MAX_PLANES];
 	size_t plane_size[VB2_MAX_PLANES];

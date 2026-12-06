@@ -126,6 +126,7 @@ static struct apple_isp *isp_test_capture_alloc(struct kunit *test)
 	fmt->version = 0x958;
 	fmt->pixelformat = V4L2_PIX_FMT_P010;
 	fmt->preset = &preset;
+	fmt->crop = (struct v4l2_rect){ 0, 0, 1280, 720 };
 	fmt->strides[0] = 2560;
 	fmt->strides[1] = 2560;
 	fmt->plane_size[0] = 1843200;

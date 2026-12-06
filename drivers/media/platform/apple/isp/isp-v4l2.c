@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright 2023 Eileen Yoon <eyn@gmx.com> */
 
+#include <linux/gcd.h>
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -13,6 +14,7 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mc.h>
+#include <media/v4l2-rect.h>
 #include <media/videobuf2-dma-sg.h>
 
 #include "isp-cam.h"
@@ -714,6 +716,117 @@ static const struct vb2_ops isp_vb2_ops = {
 	.stop_streaming = isp_vb2_stop_streaming,
 };
 
+static struct v4l2_rect isp_preset_crop(const struct isp_preset *preset)
+{
+	return (struct v4l2_rect){
+		.left = preset->crop_offset.x,
+		.top = preset->crop_offset.y,
+		.width = preset->crop_size.x,
+		.height = preset->crop_size.y,
+	};
+}
+
+/*
+ * Fit a requested crop rectangle inside the preset's window, for digital
+ * zoom and pan (the framing an auto-framing client steers). The result keeps
+ * the output's aspect ratio exactly, so the ISP scales both axes alike, and
+ * is never smaller than the output: the scaler only shrinks. Sizes and
+ * offsets stay even, on the chroma grid. The preset's own window is both the
+ * default and the bounds: it is the only region known to hold valid pixels.
+ * P010 keeps the preset window, the only geometry it was qualified with.
+ */
+static struct v4l2_rect isp_adjust_crop(const struct isp_format *fmt,
+					const struct v4l2_rect *req)
+{
+	const struct isp_preset *preset = fmt->preset;
+	struct v4l2_rect bounds = isp_preset_crop(preset);
+	struct v4l2_rect crop;
+	u32 out_x = preset->output_dim.x, out_y = preset->output_dim.y;
+	u32 divisor, unit_x, unit_y, step, min_scale, max_scale, scale;
+	s64 left, top;
+
+	if (fmt->pixelformat == V4L2_PIX_FMT_P010 || !out_x || !out_y ||
+	    (bounds.left | bounds.top) & 1)
+		return bounds;
+
+	divisor = gcd(out_x, out_y);
+	unit_x = out_x / divisor;
+	unit_y = out_y / divisor;
+	step = (unit_x | unit_y) & 1 ? 2 : 1;
+	min_scale = roundup(divisor, step);
+	max_scale = rounddown(min(bounds.width / unit_x,
+				  bounds.height / unit_y), step);
+	if (max_scale < min_scale)
+		return bounds;
+
+	/* The closest size covering the larger of the requested sides. */
+	scale = max(DIV_ROUND_CLOSEST(req->width, unit_x),
+		    DIV_ROUND_CLOSEST(req->height, unit_y));
+	scale = clamp(rounddown(scale, step), min_scale, max_scale);
+
+	crop.width = unit_x * scale;
+	crop.height = unit_y * scale;
+	left = clamp_t(s64, (s64)req->left - bounds.left, 0,
+		       bounds.width - crop.width);
+	top = clamp_t(s64, (s64)req->top - bounds.top, 0,
+		      bounds.height - crop.height);
+	crop.left = bounds.left + round_down((u32)left, 2);
+	crop.top = bounds.top + round_down((u32)top, 2);
+	return crop;
+}
+
+static int isp_vidioc_get_selection(struct file *file, void *fh,
+				    struct v4l2_selection *sel)
+{
+	struct apple_isp *isp = video_drvdata(file);
+	struct isp_format *fmt = isp_get_current_format(isp);
+
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+		sel->r = fmt->crop;
+		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		sel->r = isp_preset_crop(fmt->preset);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/*
+ * A new crop takes effect from the next stream, or at once while streaming:
+ * the ISP takes CH_CROP_SET with the channel running. If it refuses, the
+ * stream keeps the old window and the error is returned.
+ */
+static int isp_vidioc_set_selection(struct file *file, void *fh,
+				    struct v4l2_selection *sel)
+{
+	struct apple_isp *isp = video_drvdata(file);
+	struct isp_format *fmt = isp_get_current_format(isp);
+	struct v4l2_rect crop;
+	int err;
+
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_CAPTURE ||
+	    sel->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+
+	crop = isp_adjust_crop(fmt, &sel->r);
+	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
+	    !v4l2_rect_equal(&crop, &fmt->crop)) {
+		err = isp_cmd_ch_crop_set(isp, isp->current_ch, crop.left,
+					  crop.top, crop.width, crop.height);
+		if (err)
+			return err;
+	}
+
+	fmt->crop = crop;
+	sel->r = crop;
+	return 0;
+}
+
 static int isp_set_preset(struct apple_isp *isp, struct isp_format *fmt,
 			  struct isp_preset *preset, u32 pixelformat)
 {
@@ -722,6 +835,7 @@ static int isp_set_preset(struct apple_isp *isp, struct isp_format *fmt,
 	size_t total_size;
 
 	fmt->preset = preset;
+	fmt->crop = isp_preset_crop(preset);
 
 	/* P010 has MSB-aligned 10-bit samples in little-endian 16-bit words. */
 	fmt->pixelformat = pixelformat == V4L2_PIX_FMT_P010 &&
@@ -1118,6 +1232,8 @@ static const struct v4l2_ioctl_ops isp_v4l2_ioctl_ops = {
 	.vidioc_s_input = isp_vidioc_set_input,
 	.vidioc_g_parm = isp_vidioc_get_param,
 	.vidioc_s_parm = isp_vidioc_set_param,
+	.vidioc_g_selection = isp_vidioc_get_selection,
+	.vidioc_s_selection = isp_vidioc_set_selection,
 
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
 	.vidioc_querybuf = vb2_ioctl_querybuf,

@@ -1393,10 +1393,8 @@ select_config:
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_crop_set(isp, ch, fmt->preset->crop_offset.x,
-				  fmt->preset->crop_offset.y,
-				  fmt->preset->crop_size.x,
-				  fmt->preset->crop_size.y);
+	err = isp_cmd_ch_crop_set(isp, ch, fmt->crop.left, fmt->crop.top,
+				  fmt->crop.width, fmt->crop.height);
 	if (err)
 		return err;
 

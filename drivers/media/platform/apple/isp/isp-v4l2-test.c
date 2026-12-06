@@ -566,7 +566,71 @@ static void isp_test_card_name(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_isp_is_center_stage(isp));
 }
 
+static void isp_test_expect_rect(struct kunit *test, struct v4l2_rect r,
+				 s32 left, s32 top, u32 width, u32 height)
+{
+	KUNIT_EXPECT_EQ(test, r.left, left);
+	KUNIT_EXPECT_EQ(test, r.top, top);
+	KUNIT_EXPECT_EQ(test, r.width, width);
+	KUNIT_EXPECT_EQ(test, r.height, height);
+}
+
+/* Digital zoom and pan stay inside the preset window, at the output aspect. */
+static void isp_test_crop_selection(struct kunit *test)
+{
+	struct isp_preset p720 = {
+		.output_dim = { 1280, 720 },
+		.crop_size = { 1920, 1080 },
+	};
+	struct isp_preset p1080 = {
+		.output_dim = { 1920, 1080 },
+		.crop_size = { 1920, 1080 },
+	};
+	struct isp_preset wide = {
+		.output_dim = { 1920, 1080 },
+		.crop_offset = { 176, 684 },
+		.crop_size = { 2688, 1512 },
+	};
+	struct isp_format fmt = { .pixelformat = V4L2_PIX_FMT_NV12 };
+	struct v4l2_rect req;
+
+	fmt.preset = &p720;
+	req = (struct v4l2_rect){ 0, 0, 1920, 1080 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 0, 0, 1920, 1080);
+	/* Never smaller than the output: the scaler does not enlarge. */
+	req = (struct v4l2_rect){ 0, 0, 100, 100 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 0, 0, 1280, 720);
+	/* Clamped into the window, offsets on the chroma grid. */
+	req = (struct v4l2_rect){ 1001, 501, 1600, 900 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 320, 180, 1600, 900);
+	req = (struct v4l2_rect){ -40, 33, 1600, 900 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 0, 32, 1600, 900);
+	/* Oversized requests fall back to the whole window. */
+	req = (struct v4l2_rect){ 0, 0, 4000, 3000 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 0, 0, 1920, 1080);
+
+	/* A window the size of the output leaves nothing to zoom into. */
+	fmt.preset = &p1080;
+	req = (struct v4l2_rect){ 100, 100, 1280, 720 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 0, 0, 1920, 1080);
+
+	/* An offset window: exact 16:9, even sizes, relative to its origin. */
+	fmt.preset = &wide;
+	req = (struct v4l2_rect){ 300, 700, 2000, 1125 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 300, 700, 1984, 1116);
+	req = (struct v4l2_rect){ 0, 0, 1920, 1080 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 176, 684, 1920, 1080);
+	req = (struct v4l2_rect){ 5000, 5000, 1920, 1080 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 944, 1116, 1920, 1080);
+
+	/* P010 keeps the window it was qualified with. */
+	fmt.pixelformat = V4L2_PIX_FMT_P010;
+	req = (struct v4l2_rect){ 300, 700, 1920, 1080 };
+	isp_test_expect_rect(test, isp_adjust_crop(&fmt, &req), 176, 684, 2688, 1512);
+}
+
 static struct kunit_case isp_v4l2_test_cases[] = {
+	KUNIT_CASE(isp_test_crop_selection),
 	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
 	KUNIT_CASE(isp_test_exposure_control_gate),
