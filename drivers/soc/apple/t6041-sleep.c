@@ -119,9 +119,45 @@
 #define GPIO_PIN_DATA		BIT(0)
 
 #define WAKE_WORDS		9
+#define WAKE_MASK_OFF		0x0c
+#define WAKE_STATUS_OFF		0x30
 #define WAKE_LAST_MASK		0x00003fffU
 #define WAKE_MAX_ID		(32 * (WAKE_WORDS - 1) + 14)
 #define WAKE_SOURCES_MAX	64
+
+struct t6041_wake_name {
+	u32 id;
+	const char *name;
+};
+
+/* Confirmed from j616c ADT /arm-io/pmgr ap-wake-sources. */
+static const struct t6041_wake_name t6041_wake_names[] = {
+	{ 13,  "AOP.GPIO.IRQ4" },
+	{ 15,  "AOP.GPIO.IRQ6" },
+	{ 25,  "AOP.Outbox0_NotEmpty" },
+	{ 27,  "AOP.Outbox1_NotEmpty" },
+	{ 28,  "AOP.CPUWakeupAP" },
+	{ 41,  "NUB.WakeupAP" },
+	{ 44,  "NUB.GPIO.IRQ2" },
+	{ 48,  "NUB.GPIO.IRQ6" },
+	{ 50,  "NUB.APWatchdog" },
+	{ 51,  "NUB.APWakeupTime" },
+	{ 52,  "NUB.SPMI0Sw0IRQ" },
+	{ 53,  "NUB.SPMI0Sw1IRQ" },
+	{ 55,  "NUB.SPMI0Sw3IRQ" },
+	{ 101, "SMC.CPUWakeupAP" },
+	{ 106, "SMC.OutboxNotEmpty" },
+	{ 126, "ATC0.PMGRCIOWakeup" },
+	{ 127, "ATC1.PMGRCIOWakeup" },
+	{ 128, "ATC2.PMGRCIOWakeup" },
+	{ 129, "ATC3.PMGRCIOWakeup" },
+	{ 130, "ATC0.PMGRUSBWakeup" },
+	{ 131, "ATC1.PMGRUSBWakeup" },
+	{ 132, "ATC2.PMGRUSBWakeup" },
+	{ 133, "ATC3.PMGRUSBWakeup" },
+	{ 155, "MTP.DOCK.CHANNELS.AP0.IRQ" },
+	{ 167, "MTP.OutboxNotEmpty" },
+};
 
 #define AXI2AF_ATC_COUNT	4
 #define AXI2AF_DISP_FIRST	4
@@ -206,11 +242,14 @@ struct t6041_sleep {
 	unsigned int ngroups;	/* AMCCs of four planes: 8 on full T6041, 6 on binned */
 	void __iomem *dcs[4 * AMCC_MAX_GROUPS];
 	void __iomem *amccb[AMCC_MAX_GROUPS];
-	void __iomem *wake;	/* SLP_DDR +0, wake masks +0x0c..+0x2c */
+	void __iomem *wake;	/* SLP_DDR +0, wake masks +0x0c..+0x2c, wake status +0x30..+0x50 */
 	void __iomem *perf;	/* SoC perf +0, DCS perf +0x400 */
 	void __iomem *axi2af[AXI2AF_COUNT];
 	void __iomem *ptd;	/* PTD read (+0x0) and write (+0x10000) pages */
 	u32 wake_masks[WAKE_WORDS];
+	u32 wake_armed[WAKE_WORDS];
+	u32 wake_status[WAKE_WORDS];
+	bool returned;
 	int stop_ret;
 	int coproc_ret;
 	int apcie_ret;
@@ -629,7 +668,7 @@ static void t6041_wake_sep(struct t6041_sleep *s)
 	if (readl(s->wake + 0x0))
 		writel(0, s->wake + 0x0);
 	for (i = 0; i < WAKE_WORDS; i++)
-		writel(s->wake_masks[i], s->wake + 0xc + 4 * i);
+		writel(s->wake_masks[i], s->wake + WAKE_MASK_OFF + 4 * i);
 
 	v = readl(s->ps_sep);
 	if (!(v & BIT(10)))
@@ -1018,7 +1057,7 @@ static void t6041_save(struct t6041_sleep *s)
 	if (s->pre_a0)
 		s->pre_mask[1] = readl(s->spmi_a0 + SPMI_NOTIFY_MASK);
 	for (i = 0; i < WAKE_WORDS; i++)
-		s->pre_wake[i] = readl(s->wake + 0xc + 4 * i);
+		s->pre_wake[i] = readl(s->wake + WAKE_MASK_OFF + 4 * i);
 	for (i = 0; i < AOP_PS_WORDS; i++)
 		s->aop_pre[i] = readl(s->aop_ps + 8 * i);
 	for (i = 0; i < s->npins; i++) {
@@ -1308,9 +1347,12 @@ static void t6041_sleep_return(struct t6041_sleep *s)
 	if (v & BIT(10))
 		writel(v & ~BIT(10), s->ps_sep);
 	readl_poll_timeout_atomic(s->ps_sep, v, !(v & BIT(11)), 1, 5000);
+	/* Snapshot wake status before clearing S2R control and restoring masks. */
+	for (i = 0; i < WAKE_WORDS; i++)
+		s->wake_status[i] = readl(s->wake + WAKE_STATUS_OFF + 4 * i);
 	writel(0, s->wake + 0x0);
 	for (i = 0; i < WAKE_WORDS; i++)
-		writel(s->pre_wake[i], s->wake + 0xc + 4 * i);
+		writel(s->pre_wake[i], s->wake + WAKE_MASK_OFF + 4 * i);
 	/* Before t6041_mcc_active() touches the AMCC/DCS planes. */
 	s->ps_late = t6041_ps_restore(s);
 	t6041_mcc_active(s);
@@ -1343,6 +1385,7 @@ static void t6041_sleep_return(struct t6041_sleep *s)
 	writel(0, s->wdt + 0x2c);
 	/* PMU boot stage back from 0x50 (asleep) to 0x30 (OS running). */
 	t6041_pmu_write(s, 0xf801, 0x30);
+	s->returned = true;
 	t6041_ret_t1 = read_sysreg(cntpct_el0);
 }
 
@@ -1423,6 +1466,8 @@ static int t6041_sleep_enter(suspend_state_t state)
 	ret = apple_sleep_coprocs_stop_all();
 	s->coproc_ret = ret;
 	s->ans_stopped = apple_sleep_coprocs_ans_stopped();
+	s->returned = false;
+	memset(s->wake_status, 0, sizeof(s->wake_status));
 	pm_set_resume_via_firmware();
 	ret = cpu_suspend(0, t6041_sleep_commit);
 	if (!ret)
@@ -1469,8 +1514,74 @@ static void t6041_sleep_end(void)
 		dev_warn(s->dev, "GP PCIe ports %#x didn't come back\n", s->gp_late);
 }
 
+static bool t6041_smc_woke_alone(const struct t6041_sleep *s)
+{
+	u32 smc[WAKE_WORDS] = {};
+	bool any = false;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t6041_wake_names); i++) {
+		u32 id = t6041_wake_names[i].id;
+
+		if (strstarts(t6041_wake_names[i].name, "SMC.") && id < WAKE_MAX_ID)
+			smc[id / 32] |= BIT(id % 32);
+	}
+	for (i = 0; i < WAKE_WORDS; i++) {
+		u32 woke = s->wake_status[i] & s->wake_armed[i];
+
+		if (woke & ~smc[i])
+			return false;
+		any |= !!woke;
+	}
+
+	return any;
+}
+
+static const char *t6041_wake_source_name(u32 id)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t6041_wake_names); i++)
+		if (t6041_wake_names[i].id == id)
+			return t6041_wake_names[i].name;
+	return NULL;
+}
+
+static void t6041_sleep_wake(void)
+{
+	struct t6041_sleep *s = t6041_sleep;
+	unsigned int w;
+
+	apple_sleep_set_smc_woke_alone(false);
+	if (!s || !s->returned)
+		return;
+	s->returned = false;
+
+	apple_sleep_set_smc_woke_alone(t6041_smc_woke_alone(s));
+
+	for (w = 0; w < WAKE_WORDS; w++) {
+		unsigned long bits = s->wake_status[w] & s->wake_armed[w];
+		unsigned int bit;
+
+		for_each_set_bit(bit, &bits, 32) {
+			u32 id = w * 32 + bit;
+			const char *name = t6041_wake_source_name(id);
+
+			if (name)
+				dev_info(s->dev, "wake source: %s (%u)\n", name, id);
+			else
+				dev_info(s->dev, "wake source: %u\n", id);
+		}
+	}
+}
+
 static int t6041_sleep_begin(suspend_state_t state)
 {
+	struct t6041_sleep *s = t6041_sleep;
+
+	apple_sleep_reset_wake_state();
+	if (s)
+		s->returned = false;
 	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
@@ -1481,6 +1592,7 @@ static int t6041_sleep_begin(suspend_state_t state)
 static const struct platform_suspend_ops t6041_sleep_ops = {
 	.valid = suspend_valid_only_mem,
 	.begin = t6041_sleep_begin,
+	.wake = t6041_sleep_wake,
 	.end = t6041_sleep_end,
 	.enter = t6041_sleep_enter,
 };
@@ -2333,6 +2445,7 @@ static int t6041_parse_wake_sources(struct t6041_sleep *s)
 	if (n < 0)
 		return dev_err_probe(dev, n, "missing apple,wake-enable\n");
 
+	memset(s->wake_armed, 0, sizeof(s->wake_armed));
 	for (i = 0; i < WAKE_WORDS - 1; i++)
 		s->wake_masks[i] = U32_MAX;
 	s->wake_masks[WAKE_WORDS - 1] = WAKE_LAST_MASK;
@@ -2342,6 +2455,7 @@ static int t6041_parse_wake_sources(struct t6041_sleep *s)
 			return dev_err_probe(dev, -EINVAL,
 					     "wake source %u out of range\n", ids[i]);
 		s->wake_masks[ids[i] / 32] &= ~BIT(ids[i] % 32);
+		s->wake_armed[ids[i] / 32] |= BIT(ids[i] % 32);
 	}
 	return 0;
 }
@@ -2364,7 +2478,7 @@ static const struct {
 	{ "pmc",       offsetof(struct t6041_sleep, pmc),     0xac02c },
 	{ "ptd",       offsetof(struct t6041_sleep, ptd),     PTD_MIN_SIZE },
 	{ "perf",      offsetof(struct t6041_sleep, perf),    0x404 },
-	{ "wake",      offsetof(struct t6041_sleep, wake),    0xc + 4 * WAKE_WORDS },
+	{ "wake",      offsetof(struct t6041_sleep, wake),    WAKE_STATUS_OFF + 4 * WAKE_WORDS },
 };
 
 static int t6041_sleep_probe(struct platform_device *pdev)
