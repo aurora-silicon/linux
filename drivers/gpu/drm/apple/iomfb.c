@@ -2441,6 +2441,52 @@ static void iomfb_v27_idle_tx_release(struct iomfb_transaction *transaction)
 	kfree(tx);
 }
 
+static bool iomfb_v27_idle_build_linear_surface(struct dcp_surface *dst,
+						const struct dcp_surface *src)
+{
+	u32 width = src->width;
+	u32 height = src->height;
+	u8 is_premultiplied = src->is_premultiplied;
+	u8 xfer_func = src->xfer_func;
+	u8 colorspace = src->colorspace;
+	u64 row_bytes, size;
+	u32 stride;
+
+	if (!width || !height || width > U32_MAX / 4)
+		return false;
+	row_bytes = (u64)width * 4;
+	if (row_bytes > U32_MAX - 63)
+		return false;
+	stride = ALIGN((u32)row_bytes, 64);
+	if (check_mul_overflow((u64)stride, (u64)height, &size) ||
+	    size > U32_MAX)
+		return false;
+
+	memset(dst, 0, sizeof(*dst));
+	dst->is_premultiplied = is_premultiplied;
+	dst->plane_cnt = 1;
+	dst->plane_cnt2 = 1;
+	dst->format = DCP_FORMAT_BGRA;
+	dst->xfer_func = xfer_func;
+	dst->colorspace = colorspace;
+	dst->stride = stride;
+	dst->pix_size = 4;
+	dst->pel_w = 1;
+	dst->pel_h = 1;
+	dst->width = width;
+	dst->height = height;
+	dst->buf_size = (u32)size;
+	dst->has_planes = 1;
+	dst->planes[0] = (struct dcp_plane_info){
+		.width = width,
+		.height = height,
+		.stride = stride,
+		.size = (u32)size,
+		.address_fmt = DCP_ADDR_FMT_LINEAR,
+	};
+	return true;
+}
+
 void iomfb_v27_idle_cache_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
@@ -2555,7 +2601,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 		return;
 	}
 
-	if (!iomfb_v27_idle_surface_span(&surf, &needed))
+	if (!iomfb_v27_idle_build_linear_surface(&surf, &surf) ||
+	    !iomfb_v27_idle_surface_span(&surf, &needed))
 		goto err_unlock_flag;
 
 	/*
