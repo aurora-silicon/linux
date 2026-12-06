@@ -513,8 +513,12 @@ void avd_pm_disable(struct avd_dev *avd)
 		} else if (!list_empty(&avd->pm.deferred_unmaps)) {
 			struct avd_deferred_unmap *unmap, *next;
 
+			/*
+			 * Deliberately leak the backing buffers rather than
+			 * freeing pages without confirmed DART invalidation.
+			 */
 			dev_warn(avd->dev,
-				 "retaining deferred DMA buffers while DART is inactive\n");
+				 "leaking deferred DMA buffers while DART is inactive\n");
 			list_for_each_entry_safe(unmap, next,
 						 &avd->pm.deferred_unmaps, node)
 				list_del_init(&unmap->node);
