@@ -613,6 +613,7 @@ struct ave_ctx {
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *hevc_profile_ctrl;
 	bool hevc_profile_auto; /* Main 10 was set by S_FMT, not the client */
+	bool colorimetry_set; /* OUTPUT colorspace was set explicitly by client */
 	struct v4l2_pix_format_mplane src_fmt;
 	struct v4l2_pix_format_mplane dst_fmt;
 	struct v4l2_fract timeperframe;
@@ -778,6 +779,7 @@ void ave_vb2_put(void *buf_priv);
 
 /* ave-sess.c */
 u32 ave_cq_initial_qp(u32 quality);
+void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p);
 int ave_sess_decode_result(const struct ave_fw_layout *fw, enum ave_codec codec,
 			   const u8 *meta, size_t meta_bytes,
 			   struct ave_frame_result *result);

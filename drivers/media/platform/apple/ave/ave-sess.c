@@ -205,6 +205,31 @@ static u8 ave_vui_full_range(enum v4l2_colorspace colorspace,
 	return quantization == V4L2_QUANTIZATION_FULL_RANGE ? 1 : 0;
 }
 
+void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
+{
+	p->vui_color = false;
+	p->vui_primaries = 0;
+	p->vui_transfer = 0;
+	p->vui_matrix = 0;
+	p->vui_full_range = 0;
+
+	if (p->codec != AVE_CODEC_HEVC || !ctx->colorimetry_set ||
+	    ctx->src_fmt.colorspace == V4L2_COLORSPACE_DEFAULT)
+		return;
+
+	p->vui_primaries = ave_vui_primaries(ctx->src_fmt.colorspace);
+	p->vui_transfer = ave_vui_transfer(ctx->src_fmt.colorspace,
+					   ctx->src_fmt.xfer_func,
+					   p->bit_depth);
+	p->vui_matrix = ave_vui_matrix(ctx->src_fmt.colorspace,
+				       ctx->src_fmt.ycbcr_enc);
+	p->vui_full_range = ave_vui_full_range(ctx->src_fmt.colorspace,
+					       ctx->src_fmt.ycbcr_enc,
+					       ctx->src_fmt.quantization);
+	p->vui_color = p->vui_primaries != 2 || p->vui_transfer != 2 ||
+		       p->vui_matrix != 2 || p->vui_full_range;
+}
+
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -282,20 +307,7 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		p->bit_depth = 10;
 		p->min_qp -= AVE_QP_BD_OFFSET_10;
 	}
-	if (p->codec == AVE_CODEC_HEVC &&
-	    ctx->src_fmt.colorspace != V4L2_COLORSPACE_DEFAULT) {
-		p->vui_primaries = ave_vui_primaries(ctx->src_fmt.colorspace);
-		p->vui_transfer = ave_vui_transfer(ctx->src_fmt.colorspace,
-						   ctx->src_fmt.xfer_func,
-						   p->bit_depth);
-		p->vui_matrix = ave_vui_matrix(ctx->src_fmt.colorspace,
-					       ctx->src_fmt.ycbcr_enc);
-		p->vui_full_range = ave_vui_full_range(ctx->src_fmt.colorspace,
-						       ctx->src_fmt.ycbcr_enc,
-						       ctx->src_fmt.quantization);
-		p->vui_color = p->vui_primaries != 2 || p->vui_transfer != 2 ||
-			       p->vui_matrix != 2 || p->vui_full_range;
-	}
+	ave_sess_fill_vui(ctx, p);
 
 	/*
 	 * Reference structures as macOS sets them up: a B-frame pyramid,

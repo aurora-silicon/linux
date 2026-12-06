@@ -2544,11 +2544,30 @@ static void ave_hevc_vui_colorimetry(struct kunit *test)
 		}
 		sess->p.profile = 2;
 		sess->p.bit_depth = 10;
-		sess->p.vui_color = true;
-		sess->p.vui_primaries = 9;
-		sess->p.vui_transfer = 16;
-		sess->p.vui_matrix = 9;
-		sess->p.vui_full_range = 1;
+
+		/*
+		 * Default V4L2 state (ave_reset_fmts seeds Rec.709 limited,
+		 * colorimetry_set=false): must NOT emit VUI so default sessions
+		 * stay byte-identical when userspace leaves colorimetry unset.
+		 */
+		ctx->src_fmt.colorspace = V4L2_COLORSPACE_REC709;
+		ctx->src_fmt.xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		ctx->src_fmt.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		ctx->src_fmt.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+		ctx->colorimetry_set = false;
+		ave_sess_fill_vui(ctx, &sess->p);
+		KUNIT_EXPECT_FALSE_MSG(test, sess->p.vui_color, "layout %u", i);
+		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+		KUNIT_EXPECT_EQ_MSG(test, cmd[vui_off[i]], 0U, "layout %u", i);
+
+		/* Explicit BT.2020 + SMPTE ST 2084 PQ HDR10, full range. */
+		ctx->src_fmt.colorspace = V4L2_COLORSPACE_BT2020;
+		ctx->src_fmt.xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+		ctx->src_fmt.ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+		ctx->src_fmt.quantization = V4L2_QUANTIZATION_FULL_RANGE;
+		ctx->colorimetry_set = true;
+		ave_sess_fill_vui(ctx, &sess->p);
+		KUNIT_EXPECT_TRUE_MSG(test, sess->p.vui_color, "layout %u", i);
 
 		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
 		KUNIT_EXPECT_EQ_MSG(test, cmd[vui_off[i]], 1U, "layout %u", i);
