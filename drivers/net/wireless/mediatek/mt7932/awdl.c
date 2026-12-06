@@ -425,7 +425,7 @@ static int mt_awdl_configure_sync(struct mt7932 *m)
 	put_unaligned_le16(1, enable + 4);
 	ret = ret ?: mt_awdl_send_tlv(m, 0x08, enable, sizeof(enable));
 	if (!ret)
-		m->awdl.sync_enabled = true;
+		WRITE_ONCE(m->awdl.sync_enabled, true);
 	return ret;
 }
 
@@ -672,6 +672,7 @@ static int mt_awdl_clear_template(struct mt7932 *m, u32 tag)
 int mt_awdl_activate(struct mt7932 *m)
 {
 	u8 queue[32], bss[116], active[12], tag_bssid[10];
+	unsigned long flags;
 	int bmc, wmm, ret;
 
 	if (m->awdl.active || !m->awdl.interface_up)
@@ -705,7 +706,7 @@ int mt_awdl_activate(struct mt7932 *m)
 	ret = ret ?: mt_awdl_clear_template(m, 0x05);
 	if (ret)
 		goto rollback;
-	m->awdl.active = true;
+	WRITE_ONCE(m->awdl.active, true);
 	put_unaligned_le32(1, tag_bssid);
 	ether_addr_copy(tag_bssid + 4, m->awdl.bssid);
 	ret = mt_awdl_send_tlv(m, 0x00, tag_bssid, sizeof(tag_bssid));
@@ -721,28 +722,44 @@ int mt_awdl_activate(struct mt7932 *m)
 		return 0;
 	}
 rollback:
+	spin_lock_irqsave(&m->data_lock, flags);
+	WRITE_ONCE(m->awdl.active, false);
+	WRITE_ONCE(m->awdl.sync_enabled, false);
+	WRITE_ONCE(m->awdl.slot_open, false);
+	if (m->awdl.netdev) {
+		netif_carrier_off(m->awdl.netdev);
+		netif_stop_queue(m->awdl.netdev);
+	}
+	if (READ_ONCE(m->data_ready))
+		mt_data_kick_locked(m);
+	spin_unlock_irqrestore(&m->data_lock, flags);
 	mt7932_awdl_build_bss_active(active, m->awdl.netdev->dev_addr, bmc, false);
 	mt_request(m, 0x11, true, true, false, active, sizeof(active));
 	mt7932_awdl_build_queue(queue, 0, false, false);
 	mt_request(m, 0x6b, true, true, false, queue, sizeof(queue));
 	__clear_bit(bmc, &m->wtbl_alloc);
 	__clear_bit(wmm, &m->wmm_alloc);
-	m->awdl.active = false;
-	m->awdl.sync_enabled = false;
-	m->awdl.slot_open = false;
 	return ret;
 }
 
 int mt_awdl_deactivate(struct mt7932 *m)
 {
 	u8 body[116], active[12], queue[32], enable[6] = {};
+	unsigned long flags;
 	unsigned int i;
 	int err, ret = 0;
 
 	if (!m->awdl.active)
 		return 0;
+	spin_lock_irqsave(&m->data_lock, flags);
+	WRITE_ONCE(m->awdl.active, false);
+	WRITE_ONCE(m->awdl.sync_enabled, false);
+	WRITE_ONCE(m->awdl.slot_open, false);
 	netif_carrier_off(m->awdl.netdev);
 	netif_stop_queue(m->awdl.netdev);
+	if (READ_ONCE(m->data_ready))
+		mt_data_kick_locked(m);
+	spin_unlock_irqrestore(&m->data_lock, flags);
 	for (i = 0; i < ARRAY_SIZE(m->awdl.peers); i++)
 		if (is_valid_ether_addr(m->awdl.peers[i].addr)) {
 			err = mt_awdl_remove_peer(m, &m->awdl.peers[i]);
@@ -770,15 +787,13 @@ int mt_awdl_deactivate(struct mt7932 *m)
 		ret = err;
 	__clear_bit(m->awdl.bmc_wtbl, &m->wtbl_alloc);
 	__clear_bit(m->awdl.wmm, &m->wmm_alloc);
-	m->awdl.active = false;
-	m->awdl.sync_enabled = false;
-	m->awdl.slot_open = false;
 	return ret;
 }
 
-static int mt_awdl_net_open(struct net_device *netdev)
+VISIBLE_IF_KUNIT int mt_awdl_net_open(struct net_device *netdev)
 {
 	struct mt7932 *m = *(struct mt7932 **)netdev_priv(netdev);
+	unsigned long flags;
 	int ret = 0;
 
 	mutex_lock(&m->command_mutex);
@@ -787,6 +802,11 @@ static int mt_awdl_net_open(struct net_device *netdev)
 	} else if (m->link_failed || m->cal_state.error) {
 		ret = m->cal_state.error ?: -EIO;
 	} else {
+		spin_lock_irqsave(&m->data_lock, flags);
+		WRITE_ONCE(m->awdl.slot_open, false);
+		netif_carrier_off(netdev);
+		netif_stop_queue(netdev);
+		spin_unlock_irqrestore(&m->data_lock, flags);
 		m->awdl.interface_up = true;
 		if (m->rf_ready)
 			ret = mt_awdl_activate(m);
@@ -794,8 +814,6 @@ static int mt_awdl_net_open(struct net_device *netdev)
 			m->awdl.interface_up = false;
 	}
 	mutex_unlock(&m->command_mutex);
-	netif_carrier_off(netdev);
-	netif_stop_queue(netdev);
 	return ret;
 }
 
@@ -826,8 +844,9 @@ VISIBLE_IF_KUNIT netdev_tx_t mt_awdl_xmit(struct sk_buff *skb,
 	unsigned int slot, wtbl;
 	int length, ret;
 
-	if (!m->awdl.active || !m->awdl.sync_enabled || !m->awdl.slot_open ||
-	    !m->data_ready || skb->len < ETH_HLEN || skb->len > netdev->mtu + ETH_HLEN)
+	if (!READ_ONCE(m->awdl.active) || !READ_ONCE(m->awdl.sync_enabled) ||
+	    !READ_ONCE(m->awdl.slot_open) || !READ_ONCE(m->data_ready) ||
+	    skb->len < ETH_HLEN || skb->len > netdev->mtu + ETH_HLEN)
 		goto drop;
 	if (skb_linearize(skb))
 		goto drop;
@@ -845,9 +864,15 @@ VISIBLE_IF_KUNIT netdev_tx_t mt_awdl_xmit(struct sk_buff *skb,
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	spin_lock_irqsave(&m->data_lock, flags);
+	if (!READ_ONCE(m->awdl.active) || !READ_ONCE(m->awdl.sync_enabled) ||
+	    !READ_ONCE(m->data_ready)) {
+		spin_unlock_irqrestore(&m->data_lock, flags);
+		goto drop;
+	}
 	mt_data_clean_locked(m);
 	slot = q->head;
-	if (!m->awdl.slot_open || m->data_live[slot] || q->queued >= q->count - 1) {
+	if (!READ_ONCE(m->awdl.slot_open) || m->data_live[slot] ||
+	    q->queued >= q->count - 1) {
 		netif_stop_queue(netdev);
 		mt_data_kick_locked(m);
 		spin_unlock_irqrestore(&m->data_lock, flags);
@@ -1036,25 +1061,40 @@ void mt_awdl_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame)
 	netif_rx(skb);
 }
 
+/* response_lock held. */
 void mt_awdl_event(struct mt7932 *m, const struct mt7932_event *event)
 {
 	struct mt7932_awdl_event_info info;
+	unsigned long flags;
 
 	if (mt7932_awdl_event_parse(event, &info))
 		return;
 	if (info.subtype < ARRAY_SIZE(m->awdl.events))
 		m->awdl.events[info.subtype]++;
-	if (!m->awdl.netdev || !m->awdl.active || !m->awdl.sync_enabled)
+	if (!m->awdl.netdev)
 		return;
 	switch (info.subtype) {
 	case 0: /* availability slot start */
-		m->awdl.slot_open = true;
-		netif_carrier_on(m->awdl.netdev);
-		netif_wake_queue(m->awdl.netdev);
+		spin_lock_irqsave(&m->data_lock, flags);
+		if (READ_ONCE(m->awdl.active) &&
+		    READ_ONCE(m->awdl.sync_enabled)) {
+			WRITE_ONCE(m->awdl.slot_open, true);
+			netif_carrier_on(m->awdl.netdev);
+			if (READ_ONCE(m->data_ready))
+				mt_data_clean_locked(m);
+		}
+		spin_unlock_irqrestore(&m->data_lock, flags);
 		break;
 	case 1: /* availability slot end */
-		m->awdl.slot_open = false;
-		netif_stop_queue(m->awdl.netdev);
+		spin_lock_irqsave(&m->data_lock, flags);
+		if (READ_ONCE(m->awdl.active) &&
+		    READ_ONCE(m->awdl.sync_enabled)) {
+			WRITE_ONCE(m->awdl.slot_open, false);
+			netif_stop_queue(m->awdl.netdev);
+			if (READ_ONCE(m->data_ready))
+				mt_data_kick_locked(m);
+		}
+		spin_unlock_irqrestore(&m->data_lock, flags);
 		break;
 	case 2:
 		/* Intentionally not decoded: its static layout conflicts with the
@@ -1071,9 +1111,16 @@ void mt_awdl_event(struct mt7932 *m, const struct mt7932_event *event)
 	case 10: /* diagnostic trigger; accounted only */
 		break;
 	case 9: /* conservative suspend/resume handling without payload layout */
-		m->awdl.slot_open = false;
-		netif_stop_queue(m->awdl.netdev);
-		netif_carrier_off(m->awdl.netdev);
+		spin_lock_irqsave(&m->data_lock, flags);
+		if (READ_ONCE(m->awdl.active) &&
+		    READ_ONCE(m->awdl.sync_enabled)) {
+			WRITE_ONCE(m->awdl.slot_open, false);
+			netif_stop_queue(m->awdl.netdev);
+			netif_carrier_off(m->awdl.netdev);
+			if (READ_ONCE(m->data_ready))
+				mt_data_kick_locked(m);
+		}
+		spin_unlock_irqrestore(&m->data_lock, flags);
 		break;
 	default:
 		break;
