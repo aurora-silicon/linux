@@ -136,11 +136,11 @@ def build_and_run_rust_tests(mutation: str | None = None):
         )
     elif mutation == 'single_entry_cache':
         m5_render_template = m5_render_template.replace(
-            'pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 16;',
+            'pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 128;',
             'pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 1;',
             1,
         ).replace(
-            'const _: () = assert!(TEMPLATE_CACHE_ENTRIES == 16);',
+            'const _: () = assert!(TEMPLATE_CACHE_ENTRIES == 128);',
             '// mutated: allow 1-entry cache',
             1,
         )
@@ -762,7 +762,7 @@ mod tests {
         // 12 distinct passes per frame (simulating render.postfx 11-pass chain + 1)
         // cycling across 6 frames on a 32-slot ring (gcd(12, 32) = 4, exercising
         // both in-place cached patching and ring-slot wraparound).
-        let mut passes: Vec<(RenderPass, RenderResources)> = (0..12)
+        let mut passes: Vec<(RenderPass, RenderResources)> = (0..64)
             .map(|p| {
                 let (mut pass, res) = base_render(1, 0);
                 pass.width = 2560 >> (p % 5);
@@ -835,7 +835,7 @@ mod tests {
         // Fill the remaining 4 slots (12..16) and then insert a 17th pass, which
         // must evict pass 0 (the least-recently-used entry) while keeping passes
         // 1..12 admitted.
-        for extra_id in 12..17u64 {
+        for extra_id in 64..129u64 {
             let (mut pass, mut res) = base_render(1, 0);
             pass.ppp_control = 0x100 + extra_id;
             let ring_idx = (ordinal as usize) % RECORDS;
