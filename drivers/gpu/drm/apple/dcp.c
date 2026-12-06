@@ -9384,6 +9384,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.firmware_compat = DCP_FIRMWARE_V_27_0,
 	.s2r = true,
 	.s2r_no_secure_port = true,
+	.afk_name_fallback = true,
 	.v27_idle_cache = true,
 };
 
