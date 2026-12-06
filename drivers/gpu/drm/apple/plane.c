@@ -24,6 +24,7 @@
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_plane.h>
+#include <drm/drm_print.h>
 
 #include <kunit/visibility.h>
 #include <linux/align.h>
@@ -437,6 +438,14 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 
 		if (target && dcp_is_ext26(target) && fb && !iomfb_ext26_backing_fresh(target, fb))
 			return -EINVAL;
+		/* XRGB on an alpha-only primary whose firmware refused opaque X. */
+		if (target && fb && plane->type == DRM_PLANE_TYPE_PRIMARY &&
+		    iomfb_opaque_x_rejects(target, fb->format->format)) {
+			drm_dbg_atomic(plane->dev,
+				       "[PLANE:%d] %p4cc refused: firmware keeps X as alpha\n",
+				       plane->base.id, &fb->format->format);
+			return -EINVAL;
+		}
 		if (target && dcp_is_ext26(target) && fb &&
 		    (plane->type != DRM_PLANE_TYPE_PRIMARY || fb->format->format != DRM_FORMAT_XRGB8888 ||
 		     fb->modifier != DRM_FORMAT_MOD_LINEAR || fb->offsets[0] ||

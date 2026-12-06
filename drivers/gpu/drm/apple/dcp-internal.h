@@ -772,6 +772,18 @@ struct apple_dcp {
 	u32 afk_live_endpoints;
 	/* Firmware 27.x: the method IDs of this build (iomfb_v27_methods()). */
 	const struct dcp_method_entry *v27_methods;
+	/*
+	 * The primary plane offers only formats with alpha: the firmware blends
+	 * XRGB's X byte as alpha (H17G, and T8142/T6041 on firmware 27), unless
+	 * the opaque-X property is sent (iomfb_v27_opaque_x_id()).
+	 */
+	bool xrgb_alpha_only;
+	/*
+	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
+	 * alpha-only primaries above, and the T6050 panel on firmware 27
+	 * (linux#4453). Where the opaque-X property is sent on firmware 27.
+	 */
+	bool xrgb_x_alpha;
 	bool external;
 	/*
 	 * Any external processor, whatever its SoC; set at probe: apple,dcpext,
@@ -1581,6 +1593,8 @@ struct apple_dcp {
 		atomic_t opaque_x_state;
 		/* A firmware 27 H17G panel's swap step after its opaque-X property. */
 		dcp_callback_t opaque_x_next;
+		/* Runs opaque_x_next itself when the property gets no reply. */
+		struct delayed_work opaque_x_timeout;
 		struct iomfb_scanout_h17p *scanout;
 		struct iomfb_scanout_h17p *next_scanout;
 		/*
@@ -1736,6 +1750,10 @@ void iomfb_apply_opaque_x_h17p(struct apple_dcp *dcp, dcp_callback_t callback,
 void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp);
 u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp);
 bool iomfb_v27_opaque_x_before_swap(struct apple_dcp *dcp, dcp_callback_t next);
+bool iomfb_opaque_x_rejects(const struct apple_dcp *dcp, u32 format);
+void iomfb_opaque_x_restarted(struct apple_dcp *dcp);
+void iomfb_opaque_x_cancel(struct apple_dcp *dcp);
+bool iomfb_poweron_resets_opaque_x(const struct apple_dcp *dcp);
 int iomfb_configure_backlight_h17p(struct apple_dcp *dcp, u32 maximum,
 				   bool inherited_valid, u32 inherited,
 				   bool default_valid, u32 default_nits);
@@ -1805,6 +1823,7 @@ void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *sc
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);
 int iomfb_opaque_x_state(struct apple_dcp *dcp);
+int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

@@ -316,9 +316,12 @@ const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
  *
  * 27.3: 0x4f. With it sent, an XRGB8888 surface with X = 0 kept the K114c
  * panel lit with the current frame in 41 of 41 camera samples, where
- * 0x49, accepted with status 0, left it dark (linux#1878).
+ * 0x49, accepted with status 0, left it dark (linux#1878). The 27.3 table
+ * here has no A352 entry, so this driver never sends it on 27.3
+ * (iomfb_v27_opaque_x_id()); the id is kept as the measured reference.
  *
- * 27.2: 0x4f, assumed to number this property as 27.3 does. macOS 27.2.1
+ * 27.2, the only build this driver sends it on: 0x4f, assumed to number
+ * this property as 27.3 does. macOS 27.2.1
  * on the K114s uses A352 0x49 as 27.3 does, not as opaque-X: it sets it
  * to 1 on entering a PQ mode and back to 0 on leaving it (our HV trace of
  * its DCP calls, traces/display/20261129-hv-dcp). Not yet measured: the

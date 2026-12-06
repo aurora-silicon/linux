@@ -9632,6 +9632,23 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
 	/*
+	 * T8142 and T6041 run firmware 27 outside the H17G profile (above) and blend
+	 * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
+	 * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0
+	 * blues and cyans black on the panel). The T6050 panel does too, but
+	 * offers XRGB: the K114s blend CRC of X = 0 is opaque black
+	 * (linux#4453).
+	 */
+	dcp->xrgb_alpha_only =
+		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
+		(fw_compat == DCP_FIRMWARE_V_27_0 &&
+		 (of_device_is_compatible(dev->of_node, "apple,t8142-dcp") ||
+		  of_device_is_compatible(dev->of_node, "apple,t6041-dcp") ||
+		  of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")));
+	dcp->xrgb_x_alpha = dcp->xrgb_alpha_only ||
+		(fw_compat == DCP_FIRMWARE_V_27_0 &&
+		 of_device_is_compatible(dev->of_node, "apple,t6050-dcp"));
+	/*
 	 * A stop needs power words: a static layout, or the device tree's (see
 	 * dcp_s2r_layout_from_dt(), offered by default). A SoC whose static words are only
 	 * derived (hw.s2r_untested, T8142) is offered it only when asked for, and only on
@@ -12607,6 +12624,8 @@ static int dcp_s2r_warm_restart(struct apple_dcp *dcp)
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
+	/* The restarted firmware has lost the opaque-X property. */
+	iomfb_opaque_x_restarted(dcp);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->s2r_test_ops) {
@@ -13388,6 +13407,8 @@ static void dcp_s2r_light_running(struct apple_dcp *dcp)
 {
 	int ret;
 
+	/* A pipe powered on outside iomfb_poweron(): the property is sent again. */
+	iomfb_opaque_x_restarted(dcp);
 	dcp_s2r_find_darts(dcp);
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);

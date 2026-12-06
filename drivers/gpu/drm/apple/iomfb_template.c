@@ -2720,9 +2720,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->afk_power_gen, dcp->afk_power_gen + 1);
 
 #if DCP_FW_H17(DCP_FW_VER)
-	/* A firmware 27 H17G panel sends it again too (do_swap()). */
-	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G ||
-	    dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+	if (iomfb_poweron_resets_opaque_x(dcp))
 		iomfb_opaque_x_reset_h17p(dcp);
 #endif
 
