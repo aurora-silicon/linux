@@ -1658,7 +1658,6 @@ impl Backend {
                 owner_pid,
                 policy,
                 shared.renders.clone(),
-                shared.progress.clone(),
                 share,
                 render_id,
             )?,
@@ -3905,6 +3904,30 @@ impl Backend {
         {
             return None;
         }
+        let work = packet.completion.work_state().ok()?;
+        loop {
+            match work.acquire_detailed(crate::g17::job::Engine::Compute) {
+                Ok(Ok(_)) => break,
+                Ok(Err(busy)) => {
+                    let domain = match busy {
+                        crate::g17::context::WorkStateBusy::Order => work.turn_domain(),
+                        crate::g17::context::WorkStateBusy::Full => work.returns(),
+                    };
+                    let observed = domain.observe();
+                    match work.acquire_detailed(crate::g17::job::Engine::Compute) {
+                        Ok(Err(busy2)) if busy2 == busy => match domain.wait(observed) {
+                            Ok(Some(fence)) => return Some(fence),
+                            Ok(None) => continue,
+                            Err(_) => return None,
+                        },
+                        Ok(Err(_)) => continue,
+                        Ok(Ok(_)) => break,
+                        Err(_) => return None,
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
         let required = self.compute_capacity(&packet.command).ok()?;
         let outer = self.outer_domain();
         loop {
@@ -4444,19 +4467,28 @@ impl Backend {
                 let lease = admission.timed(AdmissionWait::Preparation, || {
                     self.shared.preparations.enter_until(&admission)
                 })?;
-                // Work states free as this context's earlier commands retire.
-                match packet.completion.work_state()?.acquire(crate::g17::job::Engine::Compute) {
-                    Err(error) if error == EBUSY => {
+                // Work states free as this context's earlier commands retire, and turns advance
+                // when older ordinals acquire or leave without waking the event worker.
+                let work = packet.completion.work_state()?;
+                match work.acquire_detailed(crate::g17::job::Engine::Compute)? {
+                    Err(busy) => {
                         drop(lease);
-                        self.shared.queue_events();
-                        admission.timed(AdmissionWait::WorkState, || {
-                            self.wait_release(progress, observed, &admission)
-                        })?;
+                        let domain = match busy {
+                            crate::g17::context::WorkStateBusy::Order => work.turn_domain(),
+                            crate::g17::context::WorkStateBusy::Full => work.returns(),
+                        };
+                        let sample = domain.observe();
+                        if matches!(
+                            work.acquire_detailed(crate::g17::job::Engine::Compute)?,
+                            Err(busy2) if busy2 == busy
+                        ) {
+                            admission.timed(AdmissionWait::WorkState, || {
+                                self.wait_release(domain, sample, &admission)
+                            })?;
+                        }
                         continue;
                     }
-                    result => {
-                        result?;
-                    }
+                    Ok(_) => {}
                 }
                 let mut state = self.shared.state.lock();
                 let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
