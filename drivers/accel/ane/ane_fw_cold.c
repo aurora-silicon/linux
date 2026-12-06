@@ -3511,6 +3511,9 @@ void ane_fw_staged_unbind(struct platform_device *pdev)
 	struct ane_fw_backend *b = ane_backend;
 
 	if (b && b->pdev == pdev) {
+		cancel_work_sync(&b->start);
+		cancel_delayed_work_sync(&b->recover);
+		ane_h16_accel_unplug(&b->session);
 		ane_fw_bind_release(b);
 		if (ane_fw_rpm(b))
 			pm_runtime_dont_use_autosuspend(&pdev->dev);
