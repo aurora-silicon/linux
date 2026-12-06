@@ -1328,18 +1328,7 @@ static void sdhci_gl9767_uhs2_phy_reset(struct sdhci_host *host, bool assert)
 
 static void __gl9767_uhs2_set_power(struct sdhci_host *host, unsigned char mode, unsigned short vdd)
 {
-	struct gl9755_host *gl9755 = gl9755_priv(host);
 	u8 pwr = 0;
-
-	/*
-	 * Power off with no card attached: the card left, so the next one
-	 * starts at the default clock again. Power cycles of an attached card
-	 * (reset, suspend) keep what was learned about it.
-	 */
-	if (mode == MMC_POWER_OFF && !host->mmc->card) {
-		gl9755->sdr104_no_ssc = false;
-		gl9755->sdr104_ssc_errs = 0;
-	}
 
 	if (mode != MMC_POWER_OFF) {
 		pwr = sdhci_get_vdd_value(vdd);
