@@ -76,16 +76,17 @@ struct apple_ptd {
 static int apple_ptd_record_offset(u32 id, u32 version, u32 start, u32 slots,
 				   resource_size_t window, u32 *offset)
 {
-	u64 end;
+	u64 off, end;
 
 	if (id != PTD_BATT_ID || version != PTD_BATT_VERSION)
 		return -ENODEV;
 	if (slots < PTD_BATT_MIN_SLOTS)
 		return -EINVAL;
+	off = (u64)start * PTD_SLOT_SIZE;
 	end = ((u64)start + slots) * PTD_SLOT_SIZE;
-	if (end > window)
+	if (end > window || off > U32_MAX)
 		return -EINVAL;
-	*offset = start * PTD_SLOT_SIZE;
+	*offset = off;
 	return 0;
 }
 
