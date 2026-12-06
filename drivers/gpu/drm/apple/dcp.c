@@ -747,6 +747,12 @@ module_param(t6050_ext_sleep, int, 0644);
 MODULE_PARM_DESC(t6050_ext_sleep,
 		 "T6050: release a USB-C display for a firmware sleep and plug it again after the wake (default 1; 0: refuse the sleep)");
 
+static bool dcp_v27_external(struct apple_dcp *dcp)
+{
+	/* dcp->external is a T6030 policy flag; a T6050 DCPEXT is known by its compatible. */
+	return of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+}
+
 /*
  * What a T6050 external display processor gained outside the firmware 27 sleep itself (the
  * Type-C reconnect skipped for a crashed one, a crashed one refusing a deep sleep before
@@ -5920,38 +5926,57 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	}
 }
 
+/* A rise during the firmware release can reach the IRQ while the port still looks live. */
+static void dcp_hdmi_replay_plug(struct apple_dcp *dcp)
+{
+	if (dcp->hdmi_hpd_irq && !READ_ONCE(dcp->s2r_hdmi_irq_disabled) &&
+	    !READ_ONCE(dcp->dptxport[0].connected) &&
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
+		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
+}
+
 /*
  * An HDMI unplug held while the CRTC was off (dcpep_cb_hotplug()): HPD is still low, so the
  * display is gone. Report it as the firmware's unplug would have been.
  */
-static void dcp_hdmi_off_unplug_work(struct work_struct *work)
+static bool dcp_hdmi_off_report_unplug(struct apple_dcp *dcp)
 {
-	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
-					     hdmi_off_unplug_wq);
 	struct apple_connector *hdmi;
 	int hpd;
 
 	/* Against dcp_hdmi_off_hold_end(): a wake or a new attachment wins outright. */
 	guard(mutex)(&dcp->hdmi_off_lock);
 	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd)
-		return;
+		return false;
 	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	if (hpd < 0) {
 		/* HPD unknown is not HPD high: look again rather than lose the held unplug. */
 		dev_dbg(dcp->dev, "held HDMI unplug: HPD read failed (%d), checking again\n", hpd);
 		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
 				   msecs_to_jiffies(DCP_HDMI_OFF_RETRY_MS));
-		return;
+		return false;
 	}
 	if (hpd)
-		return;
+		return false;
 	/* The hold belongs to the HDMI attachment, never to whatever dcp->connector is now. */
 	hdmi = dcp->fixed_connector;
 	WRITE_ONCE(dcp->hdmi_crtc_off, false);
 	if (!hdmi)
-		return;
+		return false;
 	dev_info(dcp->dev, "HDMI display unplugged while its CRTC was off\n");
 	disconnected_hpd_event(hdmi);
+	return true;
+}
+
+static void dcp_hdmi_off_unplug_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
+					     hdmi_off_unplug_wq);
+
+	/* Drop hdmi_off_lock before taking the fabric lock to release the port. */
+	if (dcp_hdmi_off_report_unplug(dcp) && dcp->v27_sleep_transport &&
+	    dcp_hdmi_release_stale(dcp) > 0)
+		dcp_hdmi_replay_plug(dcp);
 }
 
 /*
@@ -13499,7 +13524,9 @@ static int dcp_s2r_pm_register(struct apple_dcp *dcp)
 {
 	int ret;
 
-	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp->dev))
+	/* The sleep controller that selects the v27 transport may probe after this DCP. */
+	if (!dcp_s2r_ext_capable(dcp) && !dcp_j714s_ext(dcp->dev) &&
+	    !(dcp->v27_sleep_transport && dcp_v27_external(dcp)))
 		return 0;
 	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
 	ret = register_pm_notifier(&dcp->s2r_pm_nb);

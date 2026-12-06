@@ -55,7 +55,7 @@ def hotplug_branch(src):
 
 
 def function(src, name):
-    m = re.search(rf'^static void {name}\(struct work_struct \*work\)\n\{{\n.*?^\}}\n', src, re.M | re.S)
+    m = re.search(rf'^static (?:bool|void) {name}\([^;{{}}]+\)\n\{{\n.*?^\}}\n', src, re.M | re.S)
     if not m:
         sys.exit(f'{name}() not found in {DCP}')
     return m.group(0)
@@ -89,6 +89,7 @@ struct gpio_desc { int unused; };
 struct apple_dcp {
 	void *dev;
 	bool hdmi_crtc_off;
+	bool v27_sleep_transport;
 	void *active_typec_route;
 	struct gpio_desc *hdmi_hpd;
 	struct apple_connector *fixed_connector;
@@ -99,7 +100,7 @@ struct apple_dcp {
 
 static long now;
 static long reported = -1;
-static int reports;
+static int reports, releases;
 static int (*hpd_at)(long t);
 
 static struct delayed_work *to_delayed_work(struct work_struct *w)
@@ -147,6 +148,15 @@ static void disconnected_hpd_event(struct apple_connector *c)
 		reported = now;
 }
 
+static int dcp_hdmi_release_stale(struct apple_dcp *dcp)
+{
+	(void)dcp;
+	releases++;
+	return 1;
+}
+
+static void dcp_hdmi_replay_plug(struct apple_dcp *dcp) { (void)dcp; }
+
 static void dcp_mode_invalidate(int *s) { (void)s; }
 static void schedule_work(int *w) { (void)w; }
 
@@ -179,11 +189,13 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 
 	memset(&dcp, 0, sizeof(dcp));
 	dcp.hdmi_crtc_off = true;
+	dcp.v27_sleep_transport = true;
 	dcp.hdmi_hpd = &gpio;
 	dcp.fixed_connector = &hdmi;
 	hpd_at = hpd;
 	reported = -1;
 	reports = 0;
+	releases = 0;
 	for (now = 0; now <= 20000; now++) {
 		for (; i < nev && ev[i].t == now; i++) {
 			u64 c = ev[i].kind == 1;
@@ -200,9 +212,10 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 			dcp_hdmi_off_unplug_work(&dcp.hdmi_off_unplug_wq.work);
 		}
 	}
-	if (reported != want || reports != want_reports || dcp.hdmi_off_unplug_wq.pending) {
-		printf("FAIL line %d: %s: reported at %ld ms (%d times), want %ld ms (%d), pending %d\n",
-		       line, name, reported, reports, want, want_reports, dcp.hdmi_off_unplug_wq.pending);
+	if (reported != want || reports != want_reports || releases != want_reports ||
+	    dcp.hdmi_off_unplug_wq.pending) {
+		printf("FAIL line %d: %s: reported at %ld ms (%d times, %d releases), want %ld ms (%d), pending %d\n",
+		       line, name, reported, reports, releases, want, want_reports, dcp.hdmi_off_unplug_wq.pending);
 		return 1;
 	}
 	printf("ok %s\n", name);
@@ -249,7 +262,8 @@ def main():
 
     src = {p: (ROOT / p).read_text() for p in (IOMFB, DCP, INTERNAL)}
     branch = hotplug_branch(src[IOMFB])
-    worker = function(src[DCP], 'dcp_hdmi_off_unplug_work')
+    worker = (function(src[DCP], 'dcp_hdmi_off_report_unplug') +
+              function(src[DCP], 'dcp_hdmi_off_unplug_work'))
     if args.mutation:
         path, old, new = MUTATIONS[args.mutation]
         target = branch if path == IOMFB else worker

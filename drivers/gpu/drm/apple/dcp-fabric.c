@@ -1390,6 +1390,16 @@ static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp, bool stale_o
 
 int dcp_hdmi_release_stale(struct apple_dcp *dcp)
 {
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		if (dcp->active_typec_route || !READ_ONCE(dcp->dptxport[0].connected) ||
+		    (dcp->connector && READ_ONCE(dcp->connector->connected)))
+			return 0;
+	}
+	if (!dcp->hdmi_hpd || gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
+		return 0;
+
+	/* A converter IRQ_HPD pulse can arrive before DRM sees the sink. */
+	fsleep(DCP_HDMI_IRQ_HPD_MAX_NS / NSEC_PER_USEC);
 	guard(mutex)(&dcp_typec_fabric_lock);
 	return dcp_hdmi_release_unplugged_locked(dcp, true, NULL);
 }

@@ -63,7 +63,6 @@ MODULE_PARM_DESC(v27_cycle_disp_rewrite, "V27 wake: after each DCP cycle's power
  */
 
 static void dcp_v27_sessions(struct apple_dcp *dcp, bool open);
-static bool dcp_v27_external(struct apple_dcp *dcp);
 static int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp);
 static int dcp_v27_rtkit_cycle(struct apple_dcp *dcp, unsigned int pause_ms);
 
@@ -505,11 +504,6 @@ static bool dcp_v27_sleep_active(struct apple_dcp *dcp)
 {
 	return dcp->sleep_v27 && dcp->sleep_v27->phase != V27_LIVE;
 }
-static bool dcp_v27_external(struct apple_dcp *dcp)
-{
-	/* dcp->external is a T6030 policy flag; a T6050 DCPEXT is known by its compatible. */
-	return of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
-}
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp)
 {
 	apple_sleep_display_quiesced(dcp->dev, false);
@@ -892,21 +886,27 @@ static void dcp_v27_ext_watch_cancel(void *data)
 
 static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
 {
-	int level;
+	struct apple_connector *hdmi = dcp->fixed_connector;
 
 	if (!dcp->hdmi_hpd)
 		return;
 
-	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	if (level == 0) {
+	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0) {
+		/* A monitor entering standby can drop HPD for a full second. */
+		if (READ_ONCE(dcp->hdmi_crtc_off) && hdmi && READ_ONCE(hdmi->connected) &&
+		    !READ_ONCE(dcp->active_typec_route)) {
+			queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
+					   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+			return;
+		}
+
 		/* An active converter can pulse low. Recheck under the fabric lock. */
 		if (READ_ONCE(dcp->dptxport[0].connected))
 			fsleep(DCP_HDMI_IRQ_HPD_MAX_NS / NSEC_PER_USEC);
 		dcp_hdmi_unplugged_in_sleep(dcp);
-	} else if (level > 0 && !dcp->s2r_hdmi_irq_disabled &&
-		   !READ_ONCE(dcp->dptxport[0].connected)) {
-		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
 	}
+
+	dcp_hdmi_replay_plug(dcp);
 }
 
 /*

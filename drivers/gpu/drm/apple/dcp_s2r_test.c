@@ -460,6 +460,10 @@ struct dcp_s2r_hdmi_test {
 	struct completion hotplug;
 	struct completion unplug_report;
 	struct device_node node;
+	bool converter_pulse;
+	u64 pulse_start_ns;
+	bool release_in_standby_work;
+	bool replug_during_release;
 	bool unplug_while_masked;
 	bool unplug_after_sample;
 	int level;
@@ -472,6 +476,13 @@ static int dcp_s2r_test_hpd(struct gpio_chip *gc, unsigned int line)
 {
 	struct dcp_s2r_hdmi_test *ctx = gpiochip_get_data(gc);
 
+	if (ctx->converter_pulse) {
+		u64 now = ktime_get_ns();
+
+		if (!ctx->pulse_start_ns)
+			ctx->pulse_start_ns = now;
+		return now - ctx->pulse_start_ns >= NSEC_PER_MSEC;
+	}
 	if (ctx->unplug_while_masked && ctx->dcp.s2r_hdmi_irq_disabled) {
 		int sampled = ctx->level;
 
@@ -510,10 +521,12 @@ static int dcp_s2r_test_release_display(struct apple_epic_service *service)
 	struct dcp_s2r_hdmi_test *ctx = test->priv;
 
 	KUNIT_EXPECT_EQ(test, irqd_irq_disabled(irq_get_irq_data(ctx->dcp.hdmi_hpd_irq)),
-			!ctx->unplug_after_sample);
+			!ctx->unplug_after_sample && !ctx->release_in_standby_work);
 	KUNIT_EXPECT_EQ(test, ctx->level, 0);
 	KUNIT_EXPECT_PTR_EQ(test, service, &ctx->service);
 	ctx->releases++;
+	if (ctx->replug_during_release)
+		WRITE_ONCE(ctx->level, 1);
 	return 0;
 }
 
@@ -672,6 +685,55 @@ static void dcp_s2r_v27_fixed_hdmi(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->drains, 2U);
 }
 
+static void dcp_s2r_v27_hdmi_converter_pulse(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	ctx->converter_pulse = true;
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_NE(test, ctx->pulse_start_ns, 0ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0U);
+}
+
+static void dcp_s2r_v27_hdmi_standby(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+	struct delayed_work *dw = &dcp->hdmi_off_unplug_wq;
+	unsigned long start;
+
+	mutex_init(&dcp->hdmi_off_lock);
+	KUNIT_ASSERT_EQ(test, devm_delayed_work_autocancel(dcp->dev, dw,
+							   dcp_hdmi_off_unplug_work), 0);
+	dcp->hdmi_off_ready = true;
+	dcp->hdmi_crtc_off = true;
+	dcp->v27_sleep_transport = true;
+	ctx->connector.connected = true;
+	start = jiffies;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(dw));
+	KUNIT_EXPECT_TRUE(test, time_after_eq(dw->timer.expires,
+					      start + msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS)));
+	KUNIT_EXPECT_TRUE(test, ctx->connector.connected);
+	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
+	WRITE_ONCE(ctx->level, 1);
+	flush_delayed_work(dw);
+	KUNIT_EXPECT_TRUE(test, ctx->connector.connected);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0U);
+
+	/* Run the sustained-low deadline with the firmware stub in this task. */
+	WRITE_ONCE(ctx->level, 0);
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_ASSERT_TRUE(test, cancel_delayed_work_sync(dw));
+	ctx->release_in_standby_work = true;
+	dcp_hdmi_off_unplug_work(&dw->work);
+	KUNIT_EXPECT_FALSE(test, ctx->connector.connected);
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+}
+
 static void dcp_s2r_v27_hdmi_falling_hpd(struct kunit *test)
 {
 	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
@@ -693,11 +755,13 @@ static void dcp_s2r_v27_hdmi_falling_hpd(struct kunit *test)
 	ctx->level = 1;
 	ctx->unplug_while_masked = true;
 	ctx->unplug_after_sample = true;
+	ctx->replug_during_release = true;
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, ctx->connector.connected);
 	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 2U);
 	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq_get_irq_data(dcp->hdmi_hpd_irq)));
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
 }
 
 static void dcp_s2r_v27_hdmi_held_unplug(struct kunit *test)
@@ -741,9 +805,14 @@ static void dcp_s2r_v27_hdmi_dark_wake(struct kunit *test)
 	struct apple_dcp *dcp = &ctx->dcp;
 	struct irq_data *irq = irq_get_irq_data(dcp->hdmi_hpd_irq);
 
+	/* This external DCP has the v27 transport without a display-method sleep node. */
+	dcp->v27_sleep_transport = true;
+	KUNIT_ASSERT_EQ(test, dcp_s2r_pm_register(dcp), 0);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->s2r_pm_nb.notifier_call);
+
 	/* Another device vetoes re-entry before this one suspends. */
 	dcp_s2r_test_dark_resume(test, ctx);
-	dcp_s2r_pm_notify(&dcp->s2r_pm_nb, PM_POST_SUSPEND, NULL);
+	dcp->s2r_pm_nb.notifier_call(&dcp->s2r_pm_nb, PM_POST_SUSPEND, NULL);
 	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
 	KUNIT_EXPECT_FALSE(test, dcp->sleep_v27->ext_dark_owed);
 	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
@@ -770,6 +839,8 @@ static void dcp_s2r_v27_hdmi_dark_wake(struct kunit *test)
 static struct kunit_case dcp_s2r_cases[] = {
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && IS_ENABLED(CONFIG_GPIOLIB)
 	KUNIT_CASE(dcp_s2r_v27_fixed_hdmi),
+	KUNIT_CASE(dcp_s2r_v27_hdmi_converter_pulse),
+	KUNIT_CASE(dcp_s2r_v27_hdmi_standby),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_falling_hpd),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_held_unplug),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_dark_wake),
