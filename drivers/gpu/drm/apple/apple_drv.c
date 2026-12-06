@@ -37,6 +37,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
@@ -329,12 +330,21 @@ DEFINE_DRM_GEM_DMA_FOPS(apple_fops);
 
 #define DART_PAGE_SIZE 16384
 
-static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
-                            struct drm_device *drm,
-                            struct drm_mode_create_dumb *args)
+VISIBLE_IF_KUNIT int apple_drm_size_dumb(struct drm_device *drm,
+					 struct drm_mode_create_dumb *args)
 {
-        args->pitch = ALIGN(DIV_ROUND_UP(args->width * args->bpp, 8), 64);
-        args->size = round_up(args->pitch * args->height, DART_PAGE_SIZE);
+	return drm_mode_size_dumb(drm, args, 64, PAGE_ALIGN(DART_PAGE_SIZE));
+}
+
+static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
+				     struct drm_device *drm,
+				     struct drm_mode_create_dumb *args)
+{
+	int ret;
+
+	ret = apple_drm_size_dumb(drm, args);
+	if (ret)
+		return ret;
 
 	return drm_gem_dma_dumb_create_internal(file_priv, drm, args);
 }
