@@ -658,7 +658,9 @@ int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg)
 	else if (mbox->hw->is_ascwrap_v8)
 		ret = -EOPNOTSUPP;
 	else {
-		raw_spin_lock(&mbox->rx_hw_lock);
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
 		if (mbox->rx_deferred_valid) {
 			*msg = mbox->rx_deferred;
 			mbox->rx_deferred_valid = false;
@@ -671,7 +673,7 @@ int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg)
 		if (mbox->hw->has_irq_controls)
 			writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 				       mbox->regs + mbox->hw->irq_ack);
-		raw_spin_unlock(&mbox->rx_hw_lock);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 	}
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 	return ret;
@@ -844,9 +846,10 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 		}
 	}
 	while (budget--) {
+		unsigned long hw_flags;
 		bool got = false;
 
-		raw_spin_lock(&mbox->rx_hw_lock);
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
 		if (mbox->rx_deferred_valid) {
 			msg = mbox->rx_deferred;
 			mbox->rx_deferred_valid = false;
@@ -858,7 +861,7 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 				got = true;
 			}
 		}
-		raw_spin_unlock(&mbox->rx_hw_lock);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 		if (!got)
 			break;
 
@@ -875,10 +878,12 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 	 * ack since it's level triggered.
 	 */
 	if (mbox->hw->has_irq_controls) {
-		raw_spin_lock(&mbox->rx_hw_lock);
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
 		writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 			       mbox->regs + mbox->hw->irq_ack);
-		raw_spin_unlock(&mbox->rx_hw_lock);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 	}
 
 	return ret;
@@ -1084,9 +1089,10 @@ int apple_mbox_poll_one(struct apple_mbox *mbox)
 	if (!mbox->rx)
 		goto out;
 	{
+		unsigned long hw_flags;
 		bool got = false;
 
-		raw_spin_lock(&mbox->rx_hw_lock);
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
 		if (mbox->rx_deferred_valid) {
 			msg = mbox->rx_deferred;
 			mbox->rx_deferred_valid = false;
@@ -1098,7 +1104,7 @@ int apple_mbox_poll_one(struct apple_mbox *mbox)
 				got = true;
 			}
 		}
-		raw_spin_unlock(&mbox->rx_hw_lock);
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 		if (got) {
 			mbox->rx(mbox, msg, mbox->cookie);
 			ret = 1;
@@ -1319,14 +1325,18 @@ static void apple_mbox_quiesce(void *data)
 		synchronize_irq(mbox->irq_recv_not_empty);
 
 	spin_lock_irqsave(&mbox->rx_lock, flags);
-	raw_spin_lock(&mbox->rx_hw_lock);
-	had_rx = mbox->rx;
-	mbox->rx = NULL;
-	mbox->rx_fast = NULL;
-	mbox->rx_deferred_valid = false;
-	mbox->rx_flooded = false;
-	mbox->cookie = NULL;
-	raw_spin_unlock(&mbox->rx_hw_lock);
+	{
+		unsigned long hw_flags;
+
+		raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
+		had_rx = mbox->rx;
+		mbox->rx = NULL;
+		mbox->rx_fast = NULL;
+		mbox->rx_deferred_valid = false;
+		mbox->rx_flooded = false;
+		mbox->cookie = NULL;
+		raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
+	}
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 
 	if (WARN_ON_ONCE(had_rx))

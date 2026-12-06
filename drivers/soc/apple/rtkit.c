@@ -1712,15 +1712,16 @@ static void apple_rtkit_set_rx_locked(struct apple_rtkit *rtk,
 	bool allow_fast = rx == apple_rtkit_rx &&
 			  (rtk->ops->flags & APPLE_RTKIT_RECV_EARLY_RAW) &&
 			  rtk->ops->recv_message_early;
+	unsigned long hw_flags;
 
-	raw_spin_lock(&mbox->rx_hw_lock);
+	raw_spin_lock_irqsave(&mbox->rx_hw_lock, hw_flags);
 	mbox->rx = rx;
 	mbox->rx_fast = allow_fast ? apple_rtkit_rx_fast : NULL;
 	if (!rx) {
 		mbox->rx_deferred_valid = false;
 		mbox->rx_flooded = false;
 	}
-	raw_spin_unlock(&mbox->rx_hw_lock);
+	raw_spin_unlock_irqrestore(&mbox->rx_hw_lock, hw_flags);
 }
 
 static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
