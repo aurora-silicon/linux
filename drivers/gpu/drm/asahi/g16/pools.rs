@@ -151,7 +151,7 @@ pub(crate) struct Allocator {
     id: u32,
 }
 
-#[derive(Default)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct PbStats {
     pub(crate) requests: u64,
     #[allow(dead_code)]
@@ -1664,16 +1664,20 @@ impl Pools {
         *self.retained_pb.get_mut(k).ok_or(EINVAL)? = Some(epoch.records_lease());
         Ok(())
     }
-    pub(crate) fn write_stats(&self, f: &mut impl fmt::Write) -> fmt::Result {
+    pub(crate) fn stats(&self) -> PbStats {
+        self.stats
+    }
+
+    pub(crate) fn write_pb_stats(stats: &PbStats, f: &mut impl fmt::Write) -> fmt::Result {
         writeln!(
             f,
             "pb: M4 private allocators blocks {} requests {} bad {} reused {} fresh {} kept {}",
             buffer::MAX_BLOCKS,
-            self.stats.requests,
-            self.stats.bad,
-            self.stats.reused,
-            self.stats.fresh,
-            self.stats.kept
+            stats.requests,
+            stats.bad,
+            stats.reused,
+            stats.fresh,
+            stats.kept
         )
     }
 }

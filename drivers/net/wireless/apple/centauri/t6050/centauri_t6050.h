@@ -101,6 +101,7 @@ void centauri_t6050_wifi_mark_failed(struct centauri_t6050 *c);
 void centauri_t6050_wifi_pm_complete(struct centauri_t6050 *c);
 int centauri_t6050_wifi_suspend(struct centauri_t6050 *c);
 int centauri_t6050_wifi_resume(struct centauri_t6050 *c);
+void centauri_t6050_wifi_s2idle_resume(struct centauri_t6050 *c);
 #else
 static inline irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 {
@@ -154,6 +155,10 @@ static inline int centauri_t6050_wifi_suspend(struct centauri_t6050 *c)
 static inline int centauri_t6050_wifi_resume(struct centauri_t6050 *c)
 {
 	return 0;
+}
+
+static inline void centauri_t6050_wifi_s2idle_resume(struct centauri_t6050 *c)
+{
 }
 #endif
 #endif

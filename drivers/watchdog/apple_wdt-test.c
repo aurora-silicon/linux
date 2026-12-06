@@ -22,6 +22,8 @@ struct apple_wdt_test {
 	struct apple_wdt wdt;
 	struct device *dev;
 	u32 expect[APPLE_WDT_TEST_REGS / sizeof(u32)];
+	unsigned int sleep_owned_calls;
+	bool sleep_owned;
 };
 
 static void apple_wdt_test_set_rate(struct apple_wdt_test *ctx, unsigned long rate)
@@ -87,7 +89,7 @@ static void apple_wdt_test_check(struct kunit *test)
 				    "register %#x", reg);
 }
 
-/* Start rewinds the counter and arms the reset of WD1 only. */
+/* Start rewinds the counter, programs the bite time, and arms WD1 only. */
 static void apple_wdt_test_start(struct kunit *test)
 {
 	struct apple_wdt_test *ctx = test->priv;
@@ -95,6 +97,8 @@ static void apple_wdt_test_start(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, apple_wdt_ops.start(&ctx->wdt.wdd), 0);
 
 	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_BITE_TIME,
+			      APPLE_WDT_TIMEOUT_DEFAULT * APPLE_WDT_TEST_RATE);
 	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CTRL, APPLE_WDT_CTRL_RESET_EN);
 	apple_wdt_test_check(test);
 }
@@ -396,6 +400,234 @@ static void apple_wdt_test_sleep_hw_running(struct kunit *test)
 	apple_wdt_test_sleep_running(test, WDOG_HW_RUNNING);
 }
 
+/* Zero timeout must be rejected rather than programming an instant reset. */
+static void apple_wdt_test_set_timeout_zero(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct watchdog_device *wdd = &ctx->wdt.wdd;
+	u32 reconfig_reg = 0;
+
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.set_timeout(wdd, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, wdd->timeout, APPLE_WDT_TIMEOUT_DEFAULT);
+	apple_wdt_test_check(test);
+
+	ctx->wdt.reconfig = (void __iomem __force *)&reconfig_reg;
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.set_timeout(wdd, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, wdd->timeout, APPLE_WDT_TIMEOUT_DEFAULT);
+	apple_wdt_test_check(test);
+	ctx->wdt.reconfig = NULL;
+}
+
+/*
+ * Legacy WD1 start() and resume() must reprogram WD1_BITE_TIME so a zeroed
+ * register after power-off sleep or restart() cannot cause an immediate reset.
+ */
+static void apple_wdt_test_wd1_start_programs_bite_time(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct watchdog_device *wdd = &ctx->wdt.wdd;
+
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_CTRL, 0);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_BITE_TIME, 0);
+	KUNIT_ASSERT_EQ(test, apple_wdt_ops.start(wdd), 0);
+
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_BITE_TIME,
+			      APPLE_WDT_TIMEOUT_DEFAULT * APPLE_WDT_TEST_RATE);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CTRL, APPLE_WDT_CTRL_RESET_EN);
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.get_timeleft(wdd),
+			APPLE_WDT_TIMEOUT_DEFAULT);
+
+	/* Simulate losing WD1_BITE_TIME across suspend/resume. */
+	set_bit(WDOG_ACTIVE, &wdd->status);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_CTRL, 0);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_BITE_TIME, 0);
+	KUNIT_ASSERT_EQ(test, apple_wdt_resume(ctx->dev), 0);
+
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_BITE_TIME,
+			      APPLE_WDT_TIMEOUT_DEFAULT * APPLE_WDT_TEST_RATE);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CTRL, APPLE_WDT_CTRL_RESET_EN);
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.get_timeleft(wdd),
+			APPLE_WDT_TIMEOUT_DEFAULT);
+}
+
+/* Sleep handback must re-arm WD1 with the active timeout, not a stale 0. */
+static void apple_wdt_test_wd1_sleep_restore_programs_bite_time(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct watchdog_device *wdd = &ctx->wdt.wdd;
+
+	wdd->timeout = 45;
+	set_bit(WDOG_ACTIVE, &wdd->status);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_CTRL, 0);
+	apple_wdt_test_set(ctx, APPLE_WDT_WD1_BITE_TIME, 0);
+
+	apple_wdt_sleep_restore(&ctx->wdt);
+
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_BITE_TIME,
+			      45 * APPLE_WDT_TEST_RATE);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CTRL, APPLE_WDT_CTRL_RESET_EN);
+	apple_wdt_test_check(test);
+}
+
+static bool apple_wdt_test_sleep_owned_stub(struct device *dev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apple_wdt_test *ctx = test->priv;
+
+	KUNIT_EXPECT_PTR_EQ(test, dev, ctx->dev);
+	ctx->sleep_owned_calls++;
+	return ctx->sleep_owned;
+}
+
+static void apple_wdt_test_sleep_handoff_mode(struct kunit *test, bool reconfig)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct watchdog_device *wdd = &ctx->wdt.wdd;
+	u32 *reconfig_reg = NULL;
+	unsigned int calls_before;
+
+	if (reconfig) {
+		reconfig_reg = kunit_kzalloc(test, sizeof(*reconfig_reg), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, reconfig_reg);
+		*reconfig_reg = 0x123400c3;
+		ctx->wdt.reconfig = (void __iomem __force *)reconfig_reg;
+	}
+
+	ctx->sleep_owned = true;
+	ctx->sleep_owned_calls = 0;
+	kunit_activate_static_stub(test, apple_wdt_sleep_owned,
+				   apple_wdt_test_sleep_owned_stub);
+
+	set_bit(WDOG_ACTIVE, &wdd->status);
+
+	/*
+	 * While apple-sleep owns the timer, no watchdog op or PM hook may
+	 * clobber registers. set_timeout() validates and records the new
+	 * timeout for handback.
+	 */
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.start(wdd), 0);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.stop(wdd), 0);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.ping(wdd), 0);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.set_timeout(wdd, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, wdd->timeout, APPLE_WDT_TIMEOUT_DEFAULT);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.set_timeout(wdd, 60), 0);
+	KUNIT_EXPECT_EQ(test, wdd->timeout, 60);
+	KUNIT_EXPECT_EQ(test, apple_wdt_suspend(ctx->dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_wdt_resume(ctx->dev), 0);
+	apple_wdt_test_check(test);
+	if (reconfig_reg)
+		KUNIT_EXPECT_EQ(test, *reconfig_reg, 0x123400c3U);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_owned_calls, 6);
+
+	/*
+	 * Handback runs under apple_sleep_wdt_lock while sleep ownership is
+	 * still set: apple_wdt_sleep_restore() must arm hardware directly with
+	 * the deferred timeout without re-entering apple_wdt_sleep_owned().
+	 */
+	calls_before = ctx->sleep_owned_calls;
+	apple_wdt_sleep_restore(&ctx->wdt);
+	KUNIT_EXPECT_EQ(test, ctx->sleep_owned_calls, calls_before);
+
+	if (reconfig) {
+		apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BITE_TIME, U32_MAX);
+		apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CUR_TIME, 0);
+		apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BARK_TIME,
+				      60 * APPLE_WDT_TEST_RATE);
+		apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL,
+				      APPLE_WDT_CTRL_IRQ_EN);
+		KUNIT_EXPECT_EQ(test, *reconfig_reg,
+				(0x123400c3U & ~APPLE_WDT_RECONFIG_MASK) |
+				APPLE_WDT_RECONFIG_WD2);
+	} else {
+		apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CUR_TIME, 0);
+		apple_wdt_test_expect(ctx, APPLE_WDT_WD1_BITE_TIME,
+				      60 * APPLE_WDT_TEST_RATE);
+		apple_wdt_test_expect(ctx, APPLE_WDT_WD1_CTRL,
+				      APPLE_WDT_CTRL_RESET_EN);
+	}
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.get_timeleft(wdd), 60);
+
+	kunit_deactivate_static_stub(test, apple_wdt_sleep_owned);
+	ctx->wdt.reconfig = NULL;
+}
+
+static void apple_wdt_test_sleep_handoff_wd1(struct kunit *test)
+{
+	apple_wdt_test_sleep_handoff_mode(test, false);
+}
+
+static void apple_wdt_test_sleep_handoff_wd2(struct kunit *test)
+{
+	apple_wdt_test_sleep_handoff_mode(test, true);
+}
+
+/* Exercise WD2 simple-reconfig start, ping, timeout, timeleft, stop, restart. */
+static void apple_wdt_test_wd2_reconfig_ops(struct kunit *test)
+{
+	struct apple_wdt_test *ctx = test->priv;
+	struct watchdog_device *wdd = &ctx->wdt.wdd;
+	u32 *reconfig_reg;
+	u32 expected_restart_ticks;
+
+	reconfig_reg = kunit_kzalloc(test, sizeof(*reconfig_reg), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, reconfig_reg);
+	*reconfig_reg = 0xa000003f;
+	ctx->wdt.reconfig = (void __iomem __force *)reconfig_reg;
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_ops.set_timeout(wdd, 40), 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BARK_TIME,
+			      40 * APPLE_WDT_TEST_RATE);
+	apple_wdt_test_check(test);
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_ops.start(wdd), 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BITE_TIME, U32_MAX);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BARK_TIME,
+			      40 * APPLE_WDT_TEST_RATE);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN);
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_EQ(test, *reconfig_reg,
+			(0xa000003fU & ~APPLE_WDT_RECONFIG_MASK) |
+			APPLE_WDT_RECONFIG_WD2);
+
+	apple_wdt_test_set(ctx, APPLE_WDT_WD2_CUR_TIME, 15 * APPLE_WDT_TEST_RATE);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.get_timeleft(wdd), 25);
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_ops.ping(wdd), 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CUR_TIME, 0);
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.get_timeleft(wdd), 40);
+
+	/* Past bark time must clamp to 0 rather than wrapping. */
+	apple_wdt_test_set(ctx, APPLE_WDT_WD2_CUR_TIME, 41 * APPLE_WDT_TEST_RATE);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.get_timeleft(wdd), 0);
+
+	KUNIT_ASSERT_EQ(test, apple_wdt_ops.stop(wdd), 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL, 0);
+	apple_wdt_test_check(test);
+	KUNIT_EXPECT_EQ(test, apple_wdt_ops.get_timeleft(wdd), 0);
+
+	expected_restart_ticks = div_u64((u64)APPLE_WDT_TEST_RATE *
+					 APPLE_WDT_REBOOT_DELAY_MS,
+					 MSEC_PER_SEC);
+	KUNIT_ASSERT_EQ(test, apple_wdt_ops.restart(wdd, 0, NULL), 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BITE_TIME, U32_MAX);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CUR_TIME, 0);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_BARK_TIME,
+			      expected_restart_ticks);
+	apple_wdt_test_expect(ctx, APPLE_WDT_WD2_CTRL, APPLE_WDT_CTRL_IRQ_EN);
+	apple_wdt_test_check(test);
+
+	ctx->wdt.reconfig = NULL;
+}
+
 static struct kunit_case apple_wdt_test_cases[] = {
 	KUNIT_CASE(apple_wdt_test_start),
 	KUNIT_CASE(apple_wdt_test_stop),
@@ -409,6 +641,12 @@ static struct kunit_case apple_wdt_test_cases[] = {
 	KUNIT_CASE(apple_wdt_test_sleep_idle),
 	KUNIT_CASE(apple_wdt_test_sleep_active),
 	KUNIT_CASE(apple_wdt_test_sleep_hw_running),
+	KUNIT_CASE(apple_wdt_test_set_timeout_zero),
+	KUNIT_CASE(apple_wdt_test_wd1_start_programs_bite_time),
+	KUNIT_CASE(apple_wdt_test_wd1_sleep_restore_programs_bite_time),
+	KUNIT_CASE(apple_wdt_test_sleep_handoff_wd1),
+	KUNIT_CASE(apple_wdt_test_sleep_handoff_wd2),
+	KUNIT_CASE(apple_wdt_test_wd2_reconfig_ops),
 	{}
 };
 
