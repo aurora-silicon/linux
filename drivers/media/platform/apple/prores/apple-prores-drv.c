@@ -2875,19 +2875,26 @@ static int apr_stop_cmd(struct file *file, struct apr_ctx *ctx, void *cmd)
 	return ret;
 }
 
-static int apr_encoder_cmd(struct file *file, void *priv,
-			   struct v4l2_encoder_cmd *ec)
+VISIBLE_IF_KUNIT int apr_encoder_cmd(struct file *file, void *priv,
+				     struct v4l2_encoder_cmd *ec)
 {
-	struct apr_ctx *ctx = apr_file_to_ctx(file);
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
 	int ret;
 
 	ret = v4l2_m2m_ioctl_try_encoder_cmd(file, priv, ec);
 	if (ret)
 		return ret;
 	if (ec->cmd == V4L2_ENC_CMD_STOP)
-		return apr_stop_cmd(file, ctx, ec);
-	return v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
+		return apr_stop_cmd(file, apr_file_to_ctx(file), ec);
+	ret = v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
+	if (ret)
+		return ret;
+	/* START resumes after a drain: clear the previous LAST state and run. */
+	vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(fh->m2m_ctx));
+	v4l2_m2m_try_schedule(fh->m2m_ctx);
+	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(apr_encoder_cmd);
 
 static int apr_decoder_cmd(struct file *file, void *priv,
 			   struct v4l2_decoder_cmd *dc)
