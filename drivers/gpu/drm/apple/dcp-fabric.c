@@ -6115,9 +6115,11 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 {
 	struct apple_dcp *dcp = data;
 
-	/* A pulse timer or software replay can also wake this thread. */
-	if (READ_ONCE(dcp->hdmi_hpd_count_only))
+	/* Suspend clears the latch before publishing count-only mode. */
+	if (smp_load_acquire(&dcp->hdmi_hpd_count_only)) {
+		WRITE_ONCE(dcp->hdmi_hpd_suppressed, true);
 		return IRQ_HANDLED;
+	}
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		return dcp_desktop_dp2hdmi_hpd(dcp);
