@@ -111,6 +111,8 @@ pub(crate) struct Config {
     /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
     /// (`max_mesh_workgroups`); 0 where nobody has measured it.
     pub(crate) max_mesh_workgroups: u32,
+    /// Statistics-ring protocol decoded beyond utilisation (`agx_stats` / `gpu_freq`).
+    pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
 }
 
 /// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
@@ -296,6 +298,7 @@ pub(crate) mod t8132 {
         // with atomics never exceeded 128 concurrent workgroups across 1..256 invocations and
         // 0..28 KiB of shared memory.
         max_mesh_workgroups: 128,
+        telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -486,6 +489,7 @@ pub(crate) mod t6030 {
         // zero-output / 4096-iter spin draws) whose workgroups count themselves in and out with
         // atomics, at most 128 ran at once (32 at 16 KiB shared, 16 at 28 KiB shared).
         max_mesh_workgroups: 128,
+        telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
     const LAYOUT: FwLayout = FwLayout {
@@ -624,6 +628,7 @@ pub(crate) mod t6031 {
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         max_mesh_workgroups: 0,
+        telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
     /// Only what identifies the handoff and the image: the rest of a start is not known.
@@ -779,6 +784,7 @@ pub(crate) mod t8122 {
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
         max_mesh_workgroups: 0,
+        telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
