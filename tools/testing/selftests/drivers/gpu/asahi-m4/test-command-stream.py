@@ -54,7 +54,7 @@ if errors:
 command = SOURCE.read_text()
 queue_src = (SOURCE.parent / 'queue.rs').read_text()
 poll_src = (SOURCE.parent / 'poll.rs').read_text()
-assert 'command::parse_stream(bytes, self.cfg.num_clusters, self.cfg.gpu_generation)?' in queue_src
+assert 'self.cfg.supports_few_primitives,' in queue_src and 'command::parse_stream(' in queue_src
 assert 'parsed.prepare(self.accepted, objects)?' in queue_src
 assert 'command::check_stream(' not in queue_src
 parse_idx = command.index('pub(crate) fn parse_stream(')
@@ -140,7 +140,7 @@ PRODUCTION_CONSTANTS
 PARSE_TYPES
 PRODUCTION_PARSER
 fn check_stream(bytes: &[u8]) -> Result {
-    parse_stream(bytes, 1, 16).map(|_| ())
+    parse_stream(bytes, 1, 16, true).map(|_| ())
 }
 mod g17 {
     use core::mem::{align_of, MaybeUninit};
@@ -650,6 +650,7 @@ mod inline_submit_containers {
 mod render_admission_tests {
     use super::{
         check_render_helpers, hw, render_allowed_flags, uapi, Result, DBIAS_IS_INT, EINVAL, FEW_PRIMITIVES,
+        NO_VERTEX_CLUSTERING,
         FRAGMENT_BARRIERS, MAX_DIMENSION, MAX_LAYERS, PROCESS_EMPTY_TILES,
         RSRC_SPEC_HI, STAGE_PREFIXES, ZLS_METADATA_STRIDE,
     };
@@ -715,6 +716,7 @@ mod render_admission_tests {
         pub(crate) active_cores: u32,
         pub(crate) render_scs: [u16; 2],
         pub(crate) max_tile_buffer: u32,
+        supports_few_primitives: bool,
     }
     use super::MAX_COMMANDS;
     RENDER_ADMISSION
@@ -764,7 +766,7 @@ mod render_admission_tests {
     #[test]
     fn compressed_zls_1x_layered_and_2x_accepted() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
         // 1x compressed D32F depth + stencil.
         let mut cmd = base_cmd();
         cmd.zls_ctrl = Z_COMP | S_COMP;
@@ -797,7 +799,7 @@ mod render_admission_tests {
     #[test]
     fn tile_buffer_limit_follows_the_context() {
         let vm = base_vm();
-        let k32 = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
+        let k32 = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
         let k48 = Context { max_tile_buffer: 48 * 1024, ..k32 };
         // 8 B x 32x32 x 4 samples = 32 KiB: accepted by both.
         let mut k32_tile = base_cmd();
@@ -819,7 +821,7 @@ mod render_admission_tests {
     #[test]
     fn compressed_zls_invalid_ctrl_alignment_and_vm_spans_rejected() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
         let valid = || {
             let mut cmd = base_cmd();
             cmd.zls_ctrl = Z_COMP | S_COMP;
@@ -876,7 +878,7 @@ mod render_admission_tests {
     #[test]
     fn submit_wide_span_batch_dedups_and_flushes_once_across_passes() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
         let mut batch = SpanBatch::new();
         for pass in 0..4u64 {
             let mut cmd = base_cmd();
@@ -916,26 +918,53 @@ mod render_admission_tests {
     #[test]
     fn few_primitives_flag_admitted_in_parse_and_render_check() {
         let vm = base_vm();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
+        let ctx_on = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
+        let ctx_off = Context { supports_few_primitives: false, ..ctx_on };
+
         let mut r = super::render();
         r.flags = FEW_PRIMITIVES;
-        assert!(super::check_stream(
-            &super::entry(super::CMD_RENDER, &super::data(&r)[..256], [super::NONE; 2]),
-        )
-        .is_ok());
+        let few_stream = super::entry(super::CMD_RENDER, &super::data(&r)[..256], [super::NONE; 2]);
+        // Enabled chips (G16 T8132, G15 T6030) accept FEW_PRIMITIVES in parse_stream.
+        assert!(super::parse_stream(&few_stream, 1, 16, true).is_ok());
+        assert!(super::parse_stream(&few_stream, 2, 15, true).is_ok());
+        // Disabled chips (unverified G15 T8122/T6031, or any disabled G16) fail closed.
+        assert_eq!(super::parse_stream(&few_stream, 1, 16, false).err(), Some(EINVAL));
+        assert_eq!(super::parse_stream(&few_stream, 1, 15, false).err(), Some(EINVAL));
+
+        // NO_VERTEX_CLUSTERING stays admitted on G15 regardless of supports_few_primitives,
+        // and rejected on G16.
+        r.flags = NO_VERTEX_CLUSTERING;
+        let nvc_stream = super::entry(super::CMD_RENDER, &super::data(&r)[..256], [super::NONE; 2]);
+        assert!(super::parse_stream(&nvc_stream, 1, 15, false).is_ok());
+        assert!(super::parse_stream(&nvc_stream, 2, 15, true).is_ok());
+        assert_eq!(super::parse_stream(&nvc_stream, 1, 16, true).err(), Some(EINVAL));
+
         r.flags = FEW_PRIMITIVES | DBIAS_IS_INT;
         assert!(super::check_stream(
             &super::entry(super::CMD_RENDER, &super::data(&r)[..256], [super::NONE; 2]),
         )
         .is_ok());
+
         let mut cmd = base_cmd();
         cmd.flags |= FEW_PRIMITIVES;
-        assert_eq!(check_render_one(&ctx, &cmd, &[], &[]), Ok(()));
+        assert_eq!(check_render_one(&ctx_on, &cmd, &[], &[]), Ok(()));
+        assert_eq!(check_render_one(&ctx_off, &cmd, &[], &[]), Err(EINVAL));
+
+        // Also check G15 render admission directly (both enabled and disabled).
+        let mut batch = SpanBatch::new();
+        assert_eq!(check_render_for(&mut batch, &ctx_on, &cmd, &[], &[], 15), Ok(()));
+        batch.clear();
+        assert_eq!(check_render_for(&mut batch, &ctx_off, &cmd, &[], &[], 15), Err(EINVAL));
+        let mut nvc_cmd = base_cmd();
+        nvc_cmd.flags |= NO_VERTEX_CLUSTERING;
+        batch.clear();
+        assert_eq!(check_render_for(&mut batch, &ctx_off, &nvc_cmd, &[], &[], 15), Ok(()));
+
         cmd.isp_dbias_base = BASE_GVA + 0x200;
         cmd.flags |= DBIAS_IS_INT;
-        assert_eq!(check_render_one(&ctx, &cmd, &[], &[]), Ok(()));
+        assert_eq!(check_render_one(&ctx_on, &cmd, &[], &[]), Ok(()));
         cmd.flags |= 1 << 21;
-        assert_eq!(check_render_one(&ctx, &cmd, &[], &[]), Err(EINVAL));
+        assert_eq!(check_render_one(&ctx_on, &cmd, &[], &[]), Err(EINVAL));
     }
 
     #[test]
@@ -946,7 +975,7 @@ mod render_admission_tests {
 
         // First flush populates the proof for epoch 1.
         let mut batch = SpanBatch::new();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
         check_render(&mut batch, &ctx, &cmd, &[], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Ok(()));
         assert_eq!(vm.batch_calls.get(), 1);
@@ -992,7 +1021,7 @@ mod render_admission_tests {
         vm.maps.remove(1);
         vm.epoch.set(Some(2));
         let mut batch = SpanBatch::new();
-        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024 };
+        let ctx = Context { vm: &vm, usc_base: 1 << 40, active_cores: 10, render_scs: [0, 0], max_tile_buffer: 32 * 1024, supports_few_primitives: true };
         check_render(&mut batch, &ctx, &cmd, &[att], &[]).unwrap();
         assert_eq!(batch.flush_with_proof(&vm, &mut proof), Err(ENOENT));
 
