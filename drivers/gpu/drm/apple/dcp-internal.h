@@ -532,6 +532,18 @@ struct apple_dcp_hw_data {
 	 * obtaining replay.
 	 */
 	bool v27_idle_cache;
+	/*
+	 * Qualified for DRM_FORMAT_MOD_APPLE_INTERCHANGE scanout on
+	 * DCP_FIRMWARE_H17P profiles. Other H17P targets stay linear-only
+	 * until qualified on hardware.
+	 */
+	bool supports_interchange;
+	/*
+	 * Firmware reads per-element surface geometry (pix_size, pel_w, pel_h)
+	 * and compressed-only has_compr_info, as on firmware 27. Qualified on
+	 * internal T8140 H17P; see dcp_surface_element_geometry().
+	 */
+	bool surface_element_geometry;
 };
 
 enum dcp_test_point {
@@ -2026,8 +2038,7 @@ static inline bool dcp_ext_dptx_607(const struct apple_dcp *dcp)
 static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
-	       (dcp->dev &&
-		of_device_is_compatible(dcp->dev->of_node, "apple,t8140-dcp"));
+	       dcp->hw.surface_element_geometry;
 }
 
 /*

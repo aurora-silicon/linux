@@ -330,6 +330,10 @@ def main():
     t8142_dts = (ROOT / 'arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi').read_text()
     t8142_states, t8142_busy = parse_t8142_gpu_busy(t8142_dts)
     test_dt_negative_controls(t8142_dts, 't8142', parse_t8142_gpu_busy)
+    j704_dts = (ROOT / 'arch/arm64/boot/dts/apple/t8142-j704.dts').read_text()
+    j704_states, j704_busy = parse_t8142_gpu_busy(j704_dts)
+    assert j704_states == t8142_states and j704_busy == t8142_busy, \
+        f't8142-j704.dts ladder ({j704_states}, {j704_busy}) diverged from t8142-j813-j815.dtsi'
 
     t6041_dt = (
         'static const u32 t6041_gpu_states[] = {' + ', '.join(str(x) for x in gpu_states) + '};\n'
@@ -1091,6 +1095,19 @@ static void check_read_error(void) {
  assert(c.gpu_read_errors==1);
 }
 
+static void check_t8140_sustain(void) {
+ struct apple_clpc c={.hw=&apple_clpc_hw_t8140,.has_pmc=true,.agent=1,.mask=3};
+ struct apple_clpc_cluster cl={0};
+ assert(c.hw->sustain == 3);
+ /* Lower-half bursts need 3 consecutive busy samples to lift DCS. */
+ apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
+ apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 0);
+ apple_clpc_cluster_step(&c, &cl, 80, 25); assert(cl.request[APPLE_CLPC_DCS] == 2);
+ /* Upper-half burst outside low-power lifts on the first busy sample. */
+ cl.streak = 0;
+ apple_clpc_cluster_step(&c, &cl, 80, 75); assert(cl.request[APPLE_CLPC_DCS] == 4);
+}
+
 static void check_t8140(void) {
  struct apple_clpc c={.hw=&apple_clpc_hw_t8140,.has_pmc=true,.agent=1,.mask=3,.gpu_pmgr=(void *)1};
  read_error=vote_error=0; pmp_floor=4; pmgr_status=0xf0;
@@ -1350,6 +1367,7 @@ int main(void) {
  check_t6041(&apple_clpc_hw_t6041);
  check_t6041(&t6041_dt_hw);
  check_read_error();
+ check_t8140_sustain();
  check_t8140();
  check_t8140_dense();
  check_t8140_idle_gpu_wake();
@@ -1418,6 +1436,7 @@ int main(void) {
                                                'if (q >= APPLE_CLPC_LEVELS / 2)')),
             ('lift-never', code.replace('if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))',
                                         'if (false)')),
+            ('t8140-no-sustain', code.replace('\t.sustain = 3,\n\t.gpu_demand = true,', '\t.gpu_demand = true,')),
             ('t8140-no-idle-gpu-wake', code.replace('} else if (clpc->idle_timers) {', '} else if (false && clpc->idle_timers) {')),
             ('t8140-immediate-gpu-wake', code.replace('clpc->gpu->wake_delay = max_t(unsigned long,\n\t\t\t\t\t      msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 1);',
                                                       'clpc->gpu->wake_delay = 0;')),
