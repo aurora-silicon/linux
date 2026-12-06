@@ -372,6 +372,8 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 	}
 	ref_b = fw6070 ? ave_6070_colocated_size(w, h, hevc) :
 			   roundup_pow_of_two(w) * roundup_pow_of_two(h) / 32;
+	if (fw == &ave_layout_t6050_26b123 && !hevc)
+		ref_b = ave_6070_avc_recon_layout(w, h).luma_metadata;
 	ref_c = ave_lfs_ref_size(w, h, hevc, ave->variant->lfs_ref_scale);
 	ref_d = fw6070 ? ave_6070_lowres_result_size(w, h) :
 			   ALIGN(hevc ? 64 * w32 * h32 : 128 * p->mbs, SZ_16K);
