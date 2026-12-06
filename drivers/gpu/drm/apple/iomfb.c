@@ -1987,6 +1987,59 @@ static void iomfb_v27_idle_tx_release(struct iomfb_transaction *transaction)
 	kfree(tx);
 }
 
+static bool iomfb_v27_idle_build_linear_surface(struct dcp_surface *dst,
+						const struct dcp_surface *src)
+{
+	u32 width = src->width;
+	u32 height = src->height;
+	u32 format = src->format;
+	u32 ycbcr_matrix = src->ycbcr_matrix;
+	u16 pix_size = src->pix_size;
+	u8 pel_w = src->pel_w ?: 1;
+	u8 pel_h = src->pel_h ?: 1;
+	u8 is_premultiplied = src->is_premultiplied;
+	u8 xfer_func = src->xfer_func;
+	u8 colorspace = src->colorspace;
+	u64 row_bytes, size;
+	u32 stride;
+
+	if (!width || !height || !format || !pix_size || pix_size > 16 ||
+	    src->plane_cnt > 1)
+		return false;
+	if (check_mul_overflow((u64)width, (u64)pix_size, &row_bytes) ||
+	    row_bytes > U32_MAX - 63)
+		return false;
+	stride = ALIGN((u32)row_bytes, 64);
+	if (check_mul_overflow((u64)stride, (u64)height, &size) ||
+	    size > U32_MAX)
+		return false;
+
+	memset(dst, 0, sizeof(*dst));
+	dst->is_premultiplied = is_premultiplied;
+	dst->plane_cnt = 1;
+	dst->plane_cnt2 = 1;
+	dst->format = format;
+	dst->ycbcr_matrix = ycbcr_matrix;
+	dst->xfer_func = xfer_func;
+	dst->colorspace = colorspace;
+	dst->stride = stride;
+	dst->pix_size = pix_size;
+	dst->pel_w = pel_w;
+	dst->pel_h = pel_h;
+	dst->width = width;
+	dst->height = height;
+	dst->buf_size = (u32)size;
+	dst->has_planes = 1;
+	dst->planes[0] = (struct dcp_plane_info){
+		.width = width,
+		.height = height,
+		.stride = stride,
+		.size = (u32)size,
+		.address_fmt = DCP_ADDR_FMT_LINEAR,
+	};
+	return true;
+}
+
 void iomfb_v27_idle_cache_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
@@ -2034,7 +2087,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 	dcp->v27_idle_in_flight = true;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 
-	if (!iomfb_v27_idle_surface_span(&surf, &needed))
+	if (!iomfb_v27_idle_build_linear_surface(&surf, &surf) ||
+	    !iomfb_v27_idle_surface_span(&surf, &needed))
 		goto err_unlock_flag;
 
 	/*
