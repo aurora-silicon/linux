@@ -150,6 +150,7 @@ struct asc_image {
  * @dst: image written
  * @csc: colour conversion, or NULL to pass components through
  * @transform_id: tag the engine carries for this job
+ * @msr20: the engine has the MSR20-generation control block
  */
 struct asc_job {
 	struct asc_image src;

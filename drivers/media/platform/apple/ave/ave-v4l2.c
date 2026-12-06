@@ -1289,6 +1289,25 @@ static int ave_encode_one(struct ave_ctx *ctx)
 }
 
 /*
+ * Prepare an empty CAPTURE buffer to end a drain. A recycled buffer still
+ * carries the previous frame's timestamp, timecode and flags, so clear them
+ * before marking it LAST.
+ */
+void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence)
+{
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+	dst->vb2_buf.timestamp = 0;
+	dst->vb2_buf.copied_timestamp = 0;
+	memset(&dst->timecode, 0, sizeof(dst->timecode));
+	dst->field = V4L2_FIELD_NONE;
+	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+			V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
+	dst->flags |= V4L2_BUF_FLAG_LAST;
+	dst->sequence = sequence;
+}
+
+/*
  * End of a drain: flush and close the session, deliver what is left and
  * finish with a LAST buffer. Caller holds hw_lock; returns true once the
  * LAST buffer is out.
@@ -1313,9 +1332,7 @@ static bool ave_finish_drain(struct ave_ctx *ctx)
 	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 	if (!dst)
 		return false;
-	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
-	dst->flags |= V4L2_BUF_FLAG_LAST;
-	dst->sequence = ctx->dst_sequence++;
+	ave_v4l2_mark_empty_last(dst, ctx->dst_sequence++);
 	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
 	return true;
 }

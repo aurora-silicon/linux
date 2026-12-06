@@ -772,6 +772,12 @@ struct Inflight {
     _bind: mmu::VmBind,
 }
 
+#[derive(Clone, Copy)]
+enum FragmentFlight {
+    Pending([u64; 2]),
+    Published(u32),
+}
+
 struct RenderFlight {
     packet: Arc<Packet>,
     last: bool,
@@ -779,10 +785,16 @@ struct RenderFlight {
     scene: render::Prep,
     slots: [usize; 2],
     stamps: [event::EventValue; 2],
-    targets: [u32; 2],
+    tiler_target: u32,
+    fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+    publication_error: Option<Error>,
 }
+
+/// Keep one render for each active render data master. Only the tail's tiler can
+/// still be running; the preceding render has reached its tiler retirement.
+const RENDER_DATA_MASTERS: usize = 2;
 
 /// Who a recovery round blamed, for its log line: the client, and the stopped work's stamps
 /// (render: tiler and fragment; compute: the stopped command's and the queue's current one).
@@ -798,6 +810,8 @@ struct Blamed {
 enum PublishError {
     /// All UAT context slots are currently held; retry without blocking under `Runtime::state`.
     BindBusy,
+    /// Changing a parameter buffer binding needs both render data masters idle.
+    RenderDrain,
     /// Any other publication failure.
     Error(Error),
 }
@@ -845,7 +859,7 @@ struct State {
     retired_raw: u32,
     capacity: u32,
     inflight: KVec<Inflight>,
-    rendering: Option<RenderFlight>,
+    rendering: KVec<RenderFlight>,
     pending: KVec<(Arc<Packet>, usize)>,
     accepting: bool,
     submitted: u64,
@@ -889,7 +903,11 @@ impl State {
     /// Stop publishing this packet. Report failure only once any published prefix retires.
     fn fail_publication(&mut self, packet: &Arc<Packet>, err: Error) {
         let _ = self.pending.remove(0);
-        if let Some(last) = self.inflight.iter_mut().rev()
+        if let Some(last) = self.rendering.iter_mut().rev()
+            .find(|flight| Arc::ptr_eq(&flight.packet, packet))
+        {
+            last.publication_error = Some(err);
+        } else if let Some(last) = self.inflight.iter_mut().rev()
             .find(|flight| Arc::ptr_eq(&flight.packet, packet))
         {
             last.publication_error = Some(err);
@@ -931,7 +949,7 @@ impl State {
     }
 
     fn running(&self) -> bool {
-        !self.inflight.is_empty() || self.rendering.is_some()
+        !self.inflight.is_empty() || !self.rendering.is_empty()
     }
 
     fn ensure_gpu_busy(&mut self) -> Result {
@@ -952,7 +970,7 @@ impl State {
     /// Whether a queue holds any of the packet's commands.
     fn live(&self, packet: &Arc<Packet>) -> bool {
         self.inflight.iter().any(|flight| Arc::ptr_eq(&flight.packet, packet))
-            || self.rendering.as_ref().is_some_and(|flight| Arc::ptr_eq(&flight.packet, packet))
+            || self.rendering.iter().any(|flight| Arc::ptr_eq(&flight.packet, packet))
     }
 
     /// Whether a recovery stopped a command of the packet: it stays owned for the boot.
@@ -1047,9 +1065,6 @@ impl Runtime {
     /// notifications run the service, which retires it and publishes the rest.
     pub(crate) fn submit(self: &Arc<Self>, packet: Arc<Packet>) -> Result {
         if !self.healthy() { return Err(EIO); }
-        if packet.commands.is_empty() {
-            return Err(ENOTSUPP);
-        }
         // A VM that lost its context (a recovery found it guilty, or its work failed) runs
         // nothing more on the GPU.
         if vm_failed(&packet) { return Err(EIO); }
@@ -1071,6 +1086,9 @@ impl Runtime {
             .pending
             .insert_within_capacity(at, (packet, 0))
             .map_err(|_| ENOMEM)?;
+        if at == 0 {
+            state.waiting_ring = None;
+        }
         self.pump(state);
         Ok(())
     }
@@ -1115,7 +1133,7 @@ impl Runtime {
             }
             packet.finish(Err(error));
         }
-        if let Some(flight) = &state.rendering {
+        for flight in state.rendering.iter() {
             if let Some(status) = flight.packet.vm.status() { status.record(error); }
             flight.packet.finish(Err(error));
         }
@@ -1249,11 +1267,11 @@ impl Runtime {
         false
     }
 
-    /// Compute commands may pipeline. A render pair is a scheduling boundary so its buffer,
-    /// timestamps and dependencies remain owned until both data masters retire.
+    /// Overlap a render's tiler with the preceding fragment only on the same
+    /// DRM queue and when the command restricts render waits to its fragment.
     fn pump(&self, state: &mut State) {
         self.acknowledge(state);
-        if !self.healthy() || self.asleep.load(Ordering::Acquire) || state.rendering.is_some() {
+        if !self.healthy() || self.asleep.load(Ordering::Acquire) {
             return;
         }
         while state.inflight.len() < POOL_SLOTS - 1 && !state.pending.is_empty() {
@@ -1265,12 +1283,46 @@ impl Runtime {
                 state.fail_publication(&packet, EIO);
                 continue;
             }
+            if packet.commands.is_empty() {
+                if state.running() {
+                    return;
+                }
+                state.waiting_bind = None;
+                state.waiting_ring = None;
+                let _ = state.pending.remove(0);
+                packet.retired();
+                continue;
+            }
             let command = packet.commands[index];
             let paired = matches!(command, Command::Render { .. });
-            if paired && state.running() {
+            if paired && !state.inflight.is_empty() {
                 state.waiting_ring = None;
                 return;
             }
+            let predecessor = if let Some(previous) = state.rendering.last() {
+                let Command::Render { command, .. } = command else { return; };
+                let fragment_barriers = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                let same_queue = previous.packet.render_queue.as_ref()
+                    .zip(packet.render_queue.as_ref())
+                    .is_some_and(|(previous, current)| Arc::ptr_eq(previous, current));
+                if state.rendering.len() >= RENDER_DATA_MASTERS
+                    || !same_queue
+                    || !matches!(previous.fragment, FragmentFlight::Published(_))
+                    || previous.doomed.is_some()
+                    || previous.publication_error.is_some()
+                    || command.flags & fragment_barriers == 0
+                {
+                    return;
+                }
+                match state.root.render_done(TILER, previous.tiler_target, previous.stamps[TILER]) {
+                    Ok(true) => Some(previous.stamps[FRAGMENT]),
+                    Ok(false) => return,
+                    Err(e) => {
+                        self.fail_all(state, e);
+                        return;
+                    }
+                }
+            } else { None };
             let count = if paired { 2 } else { 1 };
             let slots = match self.free_slots(state, count) {
                 Ok(Some(slots)) => slots,
@@ -1281,7 +1333,7 @@ impl Runtime {
                 }
                 Err(err) => {
                     dev_err!(self.dev, "GPU: command pool stalled: {:?} busy={:#x} unacked={:#x} inflight={} rendering={}\n",
-                             err, state.busy, state.unacked, state.inflight.len(), state.rendering.is_some());
+                             err, state.busy, state.unacked, state.inflight.len(), state.rendering.len());
                     for slot in 0..POOL_SLOTS {
                         if let Ok((count, cursor, linked)) = state.pool.describe(slot) {
                             if linked != 0 || count != cursor {
@@ -1299,7 +1351,7 @@ impl Runtime {
                 Command::Compute(control) =>
                     self.publish_compute(state, &packet, index, control, last, slots[0]),
                 Command::Render { command, usc } =>
-                    self.publish_render(state, &packet, index, &command, usc, last, slots),
+                    self.publish_render(state, &packet, index, &command, usc, last, slots, predecessor),
             };
             match result {
                 Ok(()) => {
@@ -1312,6 +1364,10 @@ impl Runtime {
                     if !self.handle_bind_busy(state, &packet) {
                         return;
                     }
+                }
+                Err(PublishError::RenderDrain) => {
+                    state.waiting_ring = None;
+                    return;
                 }
                 Err(PublishError::Error(EAGAIN)) => {
                     // Fabric/DCS bandwidth unavailable while the system sleeps.
@@ -1398,18 +1454,21 @@ impl Runtime {
     fn publish_render(
         &self, state: &mut State, packet: &Arc<Packet>, index: usize,
         command: &crate::m3::agx_uapi::UapiRenderCommand, usc: u64, last: bool, slots: [usize; 2],
+        predecessor: Option<event::EventValue>,
     ) -> core::result::Result<(), PublishError> {
         let queue = packet.render_queue.as_ref().ok_or(EINVAL)?;
         state.root.check_render()?;
         let bind = self.try_bind_vm(&packet.vm)?;
-        let scene = queue.prepare(command, usc)?;
+        let scene = queue.prepare(command, usc, predecessor.is_some())?
+            .ok_or(PublishError::RenderDrain)?;
+        state.rendering.reserve(1, GFP_KERNEL).map_err(|_| ENOMEM)?;
         let context = bind.slot();
         let (tiler, tiler_stamp) = state.root.render_queue(TILER);
         let (fragment, fragment_stamp) = state.root.render_queue(FRAGMENT);
-        let stamps = [tiler_stamp.next(), fragment_stamp.next()];
+        let stamps = [tiler_stamp.next(), predecessor.unwrap_or(fragment_stamp).next()];
         let with_buffer = scene.buffer_op.is_some();
         let timestamps = packet.render_timestamp_addresses(index);
-        let attachments = &packet.render_attachments[index];
+        let attachments = packet.render_attachments(index);
         let ta = state.pool.encode_with(slots[TILER], context, state.sequence, stamps[TILER].raw(),
             |cmd, stream, common| {
                 render::encode_vertex(cmd, stream, &common, &tiler, tiler.compute_state,
@@ -1424,7 +1483,8 @@ impl Runtime {
             |cmd, stream, common| {
                 render::encode_fragment(cmd, stream, &common, &fragment, fragment.compute_state,
                     command, &scene, timestamps[FRAGMENT], &attachments[FRAGMENT])?;
-                render::encode_own_barrier(&mut cmd[render::OWN_BARRIER_AT..][..render::OWN_BARRIER_SIZE],
+                render::encode_own_barrier(
+                    &mut cmd[render::OWN_BARRIER_AT..][..render::OWN_BARRIER_SIZE],
                     &tiler, stamps[TILER].raw(), stamps[FRAGMENT].raw());
                 Ok(())
             })?;
@@ -1439,35 +1499,53 @@ impl Runtime {
                 return Err(err.into());
             }
         };
-        let fs_post = match state.root.stage_render(FRAGMENT, &fs_work) {
-            Ok(p) => p,
-            Err(err) => {
-                drop(ta_post);
-                state.release_gpu_busy_if_idle();
-                return Err(err.into());
+        // A following tiler may run early. Its fragment stays private until its predecessor
+        // retires, since a stopped predecessor can leave without writing its completion stamp.
+        let fs_post = if predecessor.is_some() {
+            None
+        } else {
+            match state.root.stage_render(FRAGMENT, &fs_work) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    drop(ta_post);
+                    state.release_gpu_busy_if_idle();
+                    return Err(err.into());
+                }
             }
         };
-        state.rendering = Some(RenderFlight {
+        let flight = RenderFlight {
             packet: packet.clone(), last, bind, scene, slots, stamps,
-            targets: [ta_post.target(), fs_post.target()], started: Instant::now(), doomed: None,
-        });
+            tiler_target: ta_post.target(),
+            fragment: fs_post.as_ref().map_or(FragmentFlight::Pending(fs_work),
+                |post| FragmentFlight::Published(post.target())),
+            started: Instant::now(),
+            doomed: None, publication_error: None,
+        };
+        if state.rendering.push_within_capacity(flight).is_err() {
+            drop(ta_post);
+            drop(fs_post);
+            state.release_gpu_busy_if_idle();
+            return Err(ENOMEM.into());
+        }
         queue.published();
         packet.mark_published();
-        // Queue the fragment dependency before kicking the tiler that satisfies it.
-        fs_post.publish();
-        ta_post.publish();
-        for slot in slots {
-            state.pool.mark_published(slot);
+        // For an idle pair, queue the fragment dependency before kicking its tiler.
+        let fragment_published = fs_post.is_some();
+        if let Some(post) = fs_post {
+            post.publish();
+            state.pool.mark_published(slots[FRAGMENT]);
         }
+        ta_post.publish();
+        state.pool.mark_published(slots[TILER]);
         for slot in slots {
             state.busy |= 1 << slot;
             state.unacked &= !(1 << slot);
         }
         state.next_slot = (slots[FRAGMENT] + 1) % POOL_SLOTS;
         state.sequence += 2;
-        state.submitted += 2;
+        state.submitted += 1 + u64::from(fragment_published);
         state.advance_packet(last);
-        for dm in [FRAGMENT, TILER] {
+        for dm in [FRAGMENT, TILER].into_iter().skip(usize::from(!fragment_published)) {
             if let Err(err) = state.peer.as_mut().send_message(EP_DOORBELL, RootV27_2::render_kick(dm)) {
                 self.fail_all(state, err);
                 break;
@@ -1490,13 +1568,45 @@ impl Runtime {
     }
 
     fn retire_render(&self, state: &mut State) -> Result {
-        let Some(flight) = state.rendering.as_ref() else { return Ok(()); };
-        let (targets, stamps, doomed, started) =
-            (flight.targets, flight.stamps, flight.doomed, flight.started);
+        while self.retire_render_head(state)? {}
+        Ok(())
+    }
+
+    fn retire_render_head(&self, state: &mut State) -> Result<bool> {
+        let Some(flight) = state.rendering.first_mut() else { return Ok(false); };
+        if let FragmentFlight::Pending(work) = flight.fragment {
+            if flight.doomed.is_none() {
+                let post = match state.root.stage_render(FRAGMENT, &work) {
+                    Ok(post) => post,
+                    Err(EBUSY)
+                        if flight.started.elapsed() < Delta::from_millis(COMMAND_TIMEOUT_MS) =>
+                    {
+                        self.notify.retry();
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                };
+                flight.fragment = FragmentFlight::Published(post.target());
+                post.publish();
+                state.pool.mark_published(flight.slots[FRAGMENT]);
+                state.submitted += 1;
+                state.peer.as_mut().send_message(EP_DOORBELL, RootV27_2::render_kick(FRAGMENT))?;
+            }
+        }
+        let (tiler_target, fragment, stamps, doomed, started) =
+            (flight.tiler_target, flight.fragment, flight.stamps, flight.doomed, flight.started);
         let done = |root: &RootV27_2, dm: usize| -> Result<bool> {
+            let target = if dm == TILER {
+                tiler_target
+            } else if let FragmentFlight::Published(target) = fragment {
+                target
+            } else {
+                // Recovery withdrew this fragment before the firmware could see it.
+                return Ok(true);
+            };
             // A command the firmware stopped leaves its queue without reaching its stamp.
-            if doomed.is_some() { root.render_retired(dm, targets[dm]) }
-            else { root.render_done(dm, targets[dm], stamps[dm]) }
+            if doomed.is_some() { root.render_retired(dm, target) }
+            else { root.render_done(dm, target, stamps[dm]) }
         };
         let mut ta_done = done(&state.root, TILER)?;
         let mut fs_done = done(&state.root, FRAGMENT)?;
@@ -1514,18 +1624,28 @@ impl Runtime {
             }
         }
         if ta_done && fs_done {
-            let flight = state.rendering.take().ok_or(EIO)?;
-            for slot in flight.slots {
-                self.retire_slot(state, slot);
+            let flight = state.rendering.remove(0).map_err(|_| EIO)?;
+            if let Some(next) = state.rendering.first_mut() {
+                next.started = Instant::now();
+            }
+            self.retire_slot(state, flight.slots[TILER]);
+            if matches!(flight.fragment, FragmentFlight::Published(_)) {
+                self.retire_slot(state, flight.slots[FRAGMENT]);
+            } else {
+                state.busy &= !(1 << flight.slots[FRAGMENT]);
             }
             if let Some(err) = flight.doomed {
                 self.fail_doomed(state, &flight.packet, err);
                 self.keep(&mut state.kept_renders, flight);
+            } else if let Some(err) = flight.publication_error {
+                if !state.owns(&flight.packet) { flight.packet.release_guard(); }
+                flight.packet.fail_packet(err);
             } else if flight.last {
                 flight.packet.retired();
-            } else if !state.pending(&flight.packet) {
+            } else if !state.owns(&flight.packet) && !state.pending(&flight.packet) {
                 flight.packet.release_guard();
             }
+            return Ok(true);
         } else if started.elapsed() > Delta::from_millis(COMMAND_TIMEOUT_MS) {
             dev_err!(self.dev, "GPU: render timed out: TA retired={} fragment retired={}\n", ta_done, fs_done);
             if g14_v27_2_abi::command_timeout_action(state.root.recovery_phase()?)
@@ -1536,13 +1656,13 @@ impl Runtime {
                 // stopped render's fence is signalled and the queue behind it runs without
                 // waiting for another message; an innocent render got its clock restarted.
                 if self.recover(state, ETIMEDOUT, -1)? {
-                    return self.retire_render(state);
+                    return Ok(true);
                 }
             }
             self.log_silent_hang(state, "render");
             return Err(ETIMEDOUT);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Fails a packet the firmware stopped, once none of its commands is in a queue: its
@@ -1602,14 +1722,18 @@ impl Runtime {
     /// Marks the work the firmware's snapshot named (`g14_v27_2_abi::Attribution`): the
     /// published render pair, or the compute command with that completion stamp and the rest of
     /// its packet. Err(EIO) if that work is no longer tracked: the caller then fails all work.
-    fn blame(&self, state: &mut State, error: Error, work: Stopped) -> Result<Blamed> {
+    fn blame(&self, state: &mut State, error: Error, work: Stopped,
+             render_index: Option<usize>) -> Result<Blamed> {
         let blamed = match work {
             Stopped::Render => {
-                let Some(packet) = state.rendering.as_ref().map(|f| f.packet.clone())
-                    else { return Err(EIO); };
-                self.reserve_kept(state, &packet)?;
-                let Some(flight) = state.rendering.as_mut() else { return Err(EIO); };
-                flight.doomed = Some(error);
+                // The active renders share a DRM queue and buffer. On error,
+                // retain both scenes and report loss of their shared VM.
+                for index in 0..state.rendering.len() {
+                    let packet = state.rendering[index].packet.clone();
+                    self.reserve_kept(state, &packet)?;
+                }
+                for flight in state.rendering.iter_mut() { flight.doomed.get_or_insert(error); }
+                let flight = state.rendering.get(render_index.ok_or(EIO)?).ok_or(EIO)?;
                 latch_guilty(&flight.packet, error);
                 Blamed { owner: flight.packet.owner,
                          stamps: [flight.stamps[TILER].raw(), flight.stamps[FRAGMENT].raw()],
@@ -1653,23 +1777,31 @@ impl Runtime {
     /// For a recovery that stopped the render in flight: what the firmware left of it in host
     /// memory (`RootV27_2::log_render_recovery`, the render queue's `log_recovery`).
     fn log_render_recovery(&self, state: &State) {
-        let Some(flight) = state.rendering.as_ref() else { return; };
-        state.root.log_render_recovery(&self.dev, [flight.stamps[TILER].raw(),
-                                                   flight.stamps[FRAGMENT].raw()]);
-        if let Some(queue) = flight.packet.render_queue.as_ref() {
-            queue.log_recovery(&self.dev, &flight.scene);
+        for flight in state.rendering.iter() {
+            state.root.log_render_recovery(&self.dev, [flight.stamps[TILER].raw(),
+                                                       flight.stamps[FRAGMENT].raw()]);
+            if let Some(queue) = flight.packet.render_queue.as_ref() {
+                queue.log_recovery(&self.dev, &flight.scene);
+            }
         }
     }
 
     /// Whether the stopped work has left its queue: the render pair, or the compute command at
     /// `stopped` (its packet's later commands run normally and are failed as they retire).
     fn doomed_retired(&self, state: &mut State, stopped: Option<u64>) -> Result<bool> {
-        if let Some(flight) = state.rendering.as_ref() {
-            if flight.doomed.is_some() {
-                return Ok(state.root.render_retired(TILER, flight.targets[TILER])?
-                    && state.root.render_retired(FRAGMENT, flight.targets[FRAGMENT])?);
+        let mut doomed_render = false;
+        for flight in state.rendering.iter().filter(|flight| flight.doomed.is_some()) {
+            doomed_render = true;
+            if !state.root.render_retired(TILER, flight.tiler_target)? {
+                return Ok(false);
+            }
+            if let FragmentFlight::Published(target) = flight.fragment {
+                if !state.root.render_retired(FRAGMENT, target)? {
+                    return Ok(false);
+                }
             }
         }
+        if doomed_render { return Ok(true); }
         let Some(ordinal) = stopped.or_else(||
             state.inflight.iter().rev().find(|f| f.doomed.is_some()).map(|f| f.ordinal))
             else { return Ok(true); };
@@ -1742,17 +1874,27 @@ impl Runtime {
             previous = Some(generation);
             // Retired work must not be blamed: refresh the retired position first.
             self.advance(state)?;
-            let render = state.rendering.as_ref()
-                .map(|f| [f.stamps[TILER].raw(), f.stamps[FRAGMENT].raw()]);
             let mut attribution = g14_v27_2_abi::Attribution::default();
             let mut entries = 0;
             let mut first = [(0u32, 0u32); 4];
-            let mut stopped_tiler = false;
+            let mut stopped_tiler = None;
+            let mut stopped_render = None;
             for i in 0..gpu::RECOVERY_SNAPSHOT_ENTRIES {
                 let (flags, target) = state.root.recovery_entry(i)?;
                 let Some(entry) = SnapshotEntry::decode(flags, target) else { break; };
                 entries += 1;
-                stopped_tiler |= gpu::stopped_tiler(entry.flags);
+                let tiler = gpu::stopped_tiler(entry.flags);
+                let dm = if tiler { TILER } else { FRAGMENT };
+                let render = state.rendering.iter().enumerate()
+                    .find(|(_, flight)| {
+                        (tiler || matches!(flight.fragment, FragmentFlight::Published(_)))
+                            && flight.stamps[dm].raw() == entry.target
+                    })
+                    .map(|(index, flight)| {
+                        stopped_render.get_or_insert(index);
+                        if tiler { stopped_tiler = Some(index); }
+                        [flight.stamps[TILER].raw(), flight.stamps[FRAGMENT].raw()]
+                    });
                 let retired = state.retired_total;
                 let inflight = &state.inflight;
                 attribution.add(entry.flags, entry.target, render, |stamp| {
@@ -1770,7 +1912,7 @@ impl Runtime {
                          generation, error, slot, entries, shown, &events[..seen]);
                 return Err(EIO);
             };
-            let blamed = self.blame(state, error, work)?;
+            let blamed = self.blame(state, error, work, stopped_render)?;
             let (what, second) = match work {
                 Stopped::Render => ("render, tiler", "fragment"),
                 Stopped::Compute(_) => ("compute", "queue at"),
@@ -1793,13 +1935,14 @@ impl Runtime {
                     self.log_render_recovery(state);
                 }
             }
-            if stopped_tiler {
-                if let Some(flight) = state.rendering.as_ref() {
-                    let ta_left = state.root.render_retired(TILER, flight.targets[TILER])?;
+            if let Some(index) = stopped_tiler {
+                if let Some(flight) = state.rendering.get(index) {
+                    let ta_left = state.root.render_retired(TILER, flight.tiler_target)?;
                     if !ta_left {
                         // SAFETY: the firmware is in recovery phase 1 with every queue stopped,
                         // so the GPU does not access the stopped tiler's TPC; the CPU reads it
-                        // nowhere, and the state lock (held) serializes every render flight.
+                        // nowhere. The state lock excludes a concurrent publication and
+                        // the predecessor's tiler retires before another tiler is published.
                         unsafe { flight.scene.clear_tpc()? };
                         dev_err!(self.dev, "GPU: cleared the stopped tiler's TPC storage\n");
                     }
@@ -1831,7 +1974,7 @@ impl Runtime {
                     state.waiting_bind = None;
                     state.waiting_ring = None;
                     for flight in state.inflight.iter_mut() { flight.started = now; }
-                    if let Some(flight) = state.rendering.as_mut() { flight.started = now; }
+                    for flight in state.rendering.iter_mut() { flight.started = now; }
                     dev_err!(self.dev,
                              "GPU: recovered ({} so far): stopped work left the queue after {} ms\n",
                              state.recoveries, start.elapsed().as_millis());
@@ -1909,8 +2052,8 @@ impl Runtime {
                         self.notify.retry();
                         return Ok(());
                     };
-                    let granted = state.rendering.as_ref()
-                        .filter(|flight| flight.bind.slot() == request.vm && flight.scene.slot() == request.buffer)
+                    let granted = state.rendering.iter()
+                        .find(|flight| flight.bind.slot() == request.vm && flight.scene.slot() == request.buffer)
                         .and_then(|flight| flight.packet.render_queue.as_ref())
                         .is_some_and(|queue| queue.grow().unwrap_or(false));
                     reply.grow(request, granted)?;
@@ -2135,7 +2278,7 @@ impl Runtime {
             }
             if remaining == 0 {
                 dev_err!(self.dev, "GPU: sleep refused, {} compute commands and {} render pairs still running\n",
-                         state.inflight.len(), usize::from(state.rendering.is_some()));
+                         state.inflight.len(), state.rendering.len());
                 self.asleep.store(false, Ordering::Release);
                 self.pump(state);
                 return Err(EBUSY);
@@ -2582,7 +2725,7 @@ impl Backend {
             retired_raw: head,
             capacity,
             inflight: KVec::new(),
-            rendering: None,
+            rendering: KVec::new(),
             pending: KVec::new(),
             accepting: true,
             submitted: 0,
@@ -2676,10 +2819,12 @@ impl gpu::Gpu for Backend {
     }
     fn supports_vm_status(&self) -> bool { true }
     fn supports_high_priority(&self) -> bool { true }
-    fn feature_flags(&self) -> u64 {
-        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_VM_STATUS as u64
-            | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64
+    fn soft_faults(&self) -> bool { false }
+    fn backend_feature_flags(&self) -> u64 {
+        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_SCHEDULED_QUEUES as u64
             | uapi::DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH as u64
+            | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
     }
     fn tracked_submission(&self) -> bool { true }
     fn base_clock_hz(&self) -> u32 { <GpuManagerG14V13_5 as gpu::Gpu>::base_clock_hz(&self.graph) }
