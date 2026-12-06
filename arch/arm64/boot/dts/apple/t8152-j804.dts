@@ -23,6 +23,8 @@
 	aurora,minimal-boot;
 
 	aliases {
+		rtc0 = &smc_rtc;
+		rtc1 = &pmu_rtc;
 		/* Filled by the loader from ADT /chosen mac-address-*. */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
@@ -139,7 +141,7 @@
 				   "boot_error_count", "panic_count";
 	};
 
-	rtc {
+	smc_rtc: rtc {
 		compatible = "apple,smc-rtc";
 		nvmem-cells = <&rtc_offset>;
 		nvmem-cell-names = "rtc_offset";
