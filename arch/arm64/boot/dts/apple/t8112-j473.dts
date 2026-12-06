@@ -381,3 +381,8 @@
 &hpm1 {
 	apple,sleep-ssps;
 };
+
+/* Through full sleeps and wakes: deep sleep by default on the J473. */
+&sleep {
+	apple,sleep-tested;
+};
