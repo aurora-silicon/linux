@@ -21,14 +21,13 @@
 		nfc@8 {
 			compatible = "apple,t6020-stockholm-spmi", "apple,stockholm-spmi";
 			reg = <0x8 SPMI_USID>;
-			interrupt-parent = <&m2_aop_spmi0>;
-			interrupts = <176 IRQ_TYPE_NONE>,
-				     <177 IRQ_TYPE_NONE>,
-				     <178 IRQ_TYPE_NONE>,
-				     <179 IRQ_TYPE_NONE>,
-				     <180 IRQ_TYPE_NONE>,
-				     <181 IRQ_TYPE_NONE>,
-				     <182 IRQ_TYPE_NONE>;
+			interrupts-extended = <&m2_aop_spmi0 176 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 177 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 178 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 179 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 180 IRQ_TYPE_NONE>,
+					      <&m2_aop_spmi0 181 IRQ_TYPE_NONE>,
+					      <&pinctrl_aop 30 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "event0", "event1", "event2", "error",
 					  "event4", "host-wake", "data-ready";
 			enable-gpios = <&smc_gpio_low 3 GPIO_ACTIVE_HIGH>;
