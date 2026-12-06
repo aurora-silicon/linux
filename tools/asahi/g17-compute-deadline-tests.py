@@ -91,9 +91,16 @@ impl Gate{
 struct Scratch;impl Scratch{fn pages(&self)->u16{0}}
 enum Validated{Compute{scratch:Scratch}}
 struct Status;impl Status{fn get(&self)->i32{if now_ns()>=STATUS.load(Ordering::SeqCst){-5}else{0}}}
-mod g17{pub mod job{#[derive(Clone,Copy,Debug,PartialEq)]pub enum Engine{Render,Compute}}}
+mod g17{pub mod job{#[derive(Clone,Copy,Debug,PartialEq)]pub enum Engine{Render,Compute}}pub mod context{#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum WorkStateBusy{Order,Full}}}
+use g17::context;
 // A work-state node is taken per engine: compute admission must ask for a compute one.
-struct Work;impl Work{fn acquire(&self,engine:g17::job::Engine)->Result<u32>{assert_eq!(engine,g17::job::Engine::Compute,"compute admission takes a compute work state");if MODE.load(Ordering::SeqCst)==4{Err(EBUSY)}else{Ok(1)}}}
+static WORK_AVAIL:Available=Available;
+struct Work;impl Work{
+ fn acquire_detailed(&self,engine:g17::job::Engine)->Result<std::result::Result<u32,context::WorkStateBusy>>{assert_eq!(engine,g17::job::Engine::Compute,"compute admission takes a compute work state");if MODE.load(Ordering::SeqCst)==4{Ok(Err(context::WorkStateBusy::Full))}else{Ok(Ok(1))}}
+ fn acquire(&self,engine:g17::job::Engine)->Result<u32>{match self.acquire_detailed(engine)?{Ok(w)=>Ok(w),Err(_)=>Err(EBUSY)}}
+ fn returns(&self)->&Available{&WORK_AVAIL}
+ fn turn_domain(&self)->&Available{&WORK_AVAIL}
+}
 struct Completion;impl Completion{fn status(&self)->Status{Status}fn work_state(&self)->Result<Work>{Ok(Work)}}
 struct Order{wait_through:[Option<u64>;2]}
 struct Packet{command:Validated,completion:Completion,order:Order}
@@ -278,7 +285,7 @@ def main():
         ('fixed', source, ''),
         ('renew-on-binding-loss', source.replace('            loop {\n                admission.check()?;', '            loop {\n                let admission = Admission::new(now_ns().saturating_add(QUEUE_WAIT_NS), &check);\n                admission.check()?;'), 'admission budget exceeded'),
         ('ignore-deadline', source.replace('if now_ns() >= self.deadline.get()', 'if false'), 'admission budget exceeded'),
-        ('render-work-state', source.replace('acquire(crate::g17::job::Engine::Compute)', 'acquire(crate::g17::job::Engine::Render)'), 'compute admission takes a compute work state'),
+        ('render-work-state', source.replace('acquire_detailed(crate::g17::job::Engine::Compute)', 'acquire_detailed(crate::g17::job::Engine::Render)'), 'compute admission takes a compute work state'),
         ('omit-gate-check', source.replace('            admission.check()?;\n            match self.try_enter()', '            match self.try_enter()').replace('admission.slice_ms()?', '10'), 'gate wake storm'),
         ('no-recovery-extension', source.replace('admission.extend_for_recovery();', ''), 'recovery extension'),
         ('report-every-error', source.replace('if matches!(result, Err(error) if error == EBUSY) && !packet.is_published() && admission.expired() {', 'if result.is_err() {'), 'only a spent budget is reported'),

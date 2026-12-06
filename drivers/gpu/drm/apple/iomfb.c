@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/align.h>
 #include <linux/bitfield.h>
@@ -407,13 +408,6 @@ int iomfb_wait_channels_idle(struct apple_dcp *dcp, unsigned int timeout_ms)
 	return 0;
 }
 
-enum iomfb_opaque_x_state {
-	IOMFB_OPAQUE_X_WAITING,
-	IOMFB_OPAQUE_X_NEEDED,
-	IOMFB_OPAQUE_X_QUEUED,
-	IOMFB_OPAQUE_X_READY,
-};
-
 struct iomfb_opaque_x_transaction {
 	struct iomfb_transaction transaction;
 };
@@ -422,7 +416,41 @@ static void iomfb_opaque_x_start(struct apple_dcp *dcp,
 				 struct iomfb_transaction *transaction);
 static void iomfb_opaque_x_release(struct iomfb_transaction *transaction);
 
-static int iomfb_enqueue_opaque_x(struct apple_dcp *dcp)
+/*
+ * The opaque-X property id of a firmware 27 panel DCP, 0 if this DCP does
+ * not send one. The one predicate for the send and for offering XRGB on an
+ * alpha-only primary (apple_drv.c): panels only, as on H17P, whose firmware
+ * is known to blend X as alpha (dcp->xrgb_x_alpha), on a build whose id is
+ * known (iomfb_v27_opaque_x_property()) and whose table names A352. It is
+ * sent on the IOMFB queue, so a queueless (H17G) pipe has none; no
+ * firmware 27 DCP runs H17G (T8142 takes the default profile there).
+ */
+u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->xrgb_x_alpha ||
+	    !dcp->panel_identity ||
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
+	    dcp_is_ext26(dcp) || !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_pipe_set_352].tag[0])
+		return 0;
+	return iomfb_v27_opaque_x_property(dcp->v27_methods);
+}
+
+/*
+ * Whether this DCP's alpha-only primary offers XRGB8888 and XBGR8888 on the
+ * strength of the opaque-X property: only where the property is sent and
+ * its id is verified for the build (iomfb_v27_opaque_x_verified()). Until
+ * then the property is sent all the same, so its "set" or "refused" line
+ * is there to verify it with.
+ */
+bool iomfb_v27_opaque_x_offers_xrgb(const struct apple_dcp *dcp)
+{
+	return iomfb_v27_opaque_x_id(dcp) &&
+	       iomfb_v27_opaque_x_verified(dcp->v27_methods);
+}
+
+VISIBLE_IF_KUNIT int iomfb_enqueue_opaque_x(struct apple_dcp *dcp)
 {
 	struct iomfb_opaque_x_transaction *opaque;
 
@@ -437,14 +465,19 @@ static int iomfb_enqueue_opaque_x(struct apple_dcp *dcp)
 	if (dcp->hw.iomfb_method_profile ==
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL || dcp_is_ext26(dcp))
 		return 0;
-	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+	/* Firmware 27 sends its own id, where one is known. */
+	if ((dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !iomfb_v27_opaque_x_id(dcp)) ||
 	    atomic_read(&dcp->iomfb.opaque_x_state) != IOMFB_OPAQUE_X_NEEDED)
 		return 0;
+	/*
+	 * Firmware 27 leaves the property NEEDED and tries again at the next
+	 * queue advance; H17P keeps failing the queue as before.
+	 */
 	if (dcp->iomfb.queued >= 32)
-		return -EBUSY;
+		return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ? 0 : -EBUSY;
 	opaque = kzalloc_obj(*opaque);
 	if (!opaque)
-		return -ENOMEM;
+		return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ? 0 : -ENOMEM;
 	if (atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_NEEDED,
 			   IOMFB_OPAQUE_X_QUEUED) != IOMFB_OPAQUE_X_NEEDED) {
 		kfree(opaque);
@@ -628,12 +661,46 @@ static void iomfb_queue_timeout(struct work_struct *work)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
-static void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out,
-				    void *cookie)
+/*
+ * Record the firmware's answer to the opaque-X property. H17P accepts it on
+ * every panel, so a refusal there is fatal.
+ *
+ * On firmware 27 (0x4f, measured on the K114s at 27.2) a non-zero status
+ * leaves the pipe as it was, with XRGB's X byte blended as alpha, until the next
+ * power-on or firmware restart (REFUSED). A call that ends without a
+ * status (the transport went away) is tried again (WAITING). Only the
+ * send this answers moves the state: a restart in between has already put
+ * it back to WAITING and wins.
+ */
+VISIBLE_IF_KUNIT void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out,
+					      void *cookie)
 {
 	u32 status = out ? *(u32 *)out : ~0U;
 
 	(void)cookie;
+
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		u32 id = iomfb_v27_opaque_x_id(dcp);
+		int next = !out ? IOMFB_OPAQUE_X_WAITING :
+			   status ? IOMFB_OPAQUE_X_REFUSED : IOMFB_OPAQUE_X_READY;
+
+		if (atomic_cmpxchg(&dcp->iomfb.opaque_x_state,
+				   IOMFB_OPAQUE_X_QUEUED, next) !=
+		    IOMFB_OPAQUE_X_QUEUED)
+			return;
+		if (!out)
+			dev_dbg(dcp->dev,
+				"opaque X property %#x: no status, sent again later\n",
+				id);
+		else if (status)
+			dev_warn(dcp->dev,
+				 "opaque X property %#x refused: %#x; XRGB X stays alpha\n",
+				 id, status);
+		else
+			/* Once per power-on: the line a hardware row looks for. */
+			dev_info(dcp->dev, "opaque X property %#x set\n", id);
+		return;
+	}
 
 	if (status) {
 		dev_err(dcp->dev, "opaque X property failed: %u\n", status);
@@ -645,11 +712,51 @@ static void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out,
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
 }
 
+static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
+			    const struct dcp_method_entry *call, u32 in_len,
+			    u32 out_len, void *data, dcp_callback_t cb,
+			    void *cookie, bool unwind_on_err);
+
+/*
+ * A352 applyProperty(id, 0) through this firmware 27 build's method table.
+ * A failed send is unwound from the channel (unwind_on_err): no reply and
+ * no callback follow it.
+ */
+static int iomfb_v27_apply_opaque_x(struct apple_dcp *dcp,
+				    dcp_callback_t callback, void *cookie)
+{
+	struct dcp_apply_property_h17p property = {
+		.property = iomfb_v27_opaque_x_id(dcp),
+		.value = 0,
+	};
+
+	return dcp_push_context(dcp, dcp_call_context(dcp, false),
+				&dcp->v27_methods[dcpep_pipe_set_352],
+				sizeof(property), sizeof(u32), &property,
+				callback, cookie, true);
+}
+
+/* A send that did not go out is tried again, after the next present. */
+static void iomfb_v27_opaque_x_send_failed(struct apple_dcp *dcp, int ret)
+{
+	dev_dbg(dcp->dev, "opaque X property send failed: %d, sent again later\n", ret);
+	atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_QUEUED,
+		       IOMFB_OPAQUE_X_WAITING);
+}
+
 static void iomfb_opaque_x_start(struct apple_dcp *dcp,
 				 struct iomfb_transaction *transaction)
 {
+	int ret;
+
 	(void)transaction;
-	iomfb_apply_opaque_x_h17p(dcp, iomfb_opaque_x_complete, NULL);
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0) {
+		iomfb_apply_opaque_x_h17p(dcp, iomfb_opaque_x_complete, NULL);
+		return;
+	}
+	ret = iomfb_v27_apply_opaque_x(dcp, iomfb_opaque_x_complete, NULL);
+	if (ret)
+		iomfb_v27_opaque_x_send_failed(dcp, ret);
 }
 
 static void iomfb_opaque_x_release(struct iomfb_transaction *transaction)
@@ -662,6 +769,28 @@ void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp)
 {
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
 }
+
+/*
+ * The firmware was restarted or the pipe powered on outside
+ * iomfb_poweron() (warm restart, sleep wake, DPMS on the running
+ * firmware): the property it had is gone, so it is sent again. A send
+ * still out is left to its reply, which then no longer moves the state
+ * (iomfb_opaque_x_complete()). Only firmware 27 panels that send the
+ * property: H17P keeps its resend on iomfb_poweron() alone.
+ */
+void iomfb_opaque_x_restarted(struct apple_dcp *dcp)
+{
+	if (!iomfb_v27_opaque_x_id(dcp))
+		return;
+	iomfb_opaque_x_reset_h17p(dcp);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int iomfb_opaque_x_state(struct apple_dcp *dcp)
+{
+	return atomic_read(&dcp->iomfb.opaque_x_state);
+}
+#endif
 
 static void iomfb_backlight_retry(struct work_struct *work)
 {
@@ -808,6 +937,7 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	dcp->present_state_h17p.accepted = false;
 	mutex_unlock(&dcp->iomfb.lock);
 	iomfb_v27_idle_cache_reset(dcp);
+	iomfb_opaque_x_restarted(dcp);
 	iomfb_channels_idle_wake(dcp);
 }
 
@@ -1135,6 +1265,8 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags);
 
 int iomfb_v27_sleep_rpc(struct apple_dcp *dcp, bool a500, bool on)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_rpc, dcp, a500, on);
+
 	return iomfb_v27_rpc(dcp, a500, on, true);
 }
 
@@ -1215,6 +1347,8 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
 int iomfb_v27_sleep_call(struct apple_dcp *dcp, const char *tag, const void *in,
 			 u32 in_len, u32 out_len)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_call, dcp, tag, in, in_len, out_len);
+
 	return iomfb_v27_call(dcp, tag, in, in_len, out_len, false, 0);
 }
 
@@ -1225,6 +1359,8 @@ int iomfb_v27_sleep_call(struct apple_dcp *dcp, const char *tag, const void *in,
  */
 int iomfb_v27_sleep_call_a442(struct apple_dcp *dcp, const char *tag, u32 out_len, u8 key)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_call_a442, dcp, tag, out_len, key);
+
 	return iomfb_v27_call(dcp, tag, NULL, 0, out_len, false, key);
 }
 
@@ -1235,6 +1371,8 @@ int iomfb_v27_sleep_call_a442(struct apple_dcp *dcp, const char *tag, u32 out_le
 int iomfb_v27_sleep_a115(struct apple_dcp *dcp, bool awake)
 {
 	u32 v = awake;
+
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_a115, dcp, awake);
 
 	return iomfb_v27_call(dcp, "A115", &v, 0, sizeof(v), true, 0);
 }
@@ -5599,7 +5737,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
 			return false;
 		}
 	}
-	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || iomfb_v27_opaque_x_id(dcp))
 		atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING,
 			       IOMFB_OPAQUE_X_NEEDED);
 	iomfb_scanout_complete_h17p(dcp);

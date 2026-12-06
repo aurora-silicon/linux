@@ -777,3 +777,5 @@
 &aop_spmi1 {
 	status = "okay";
 };
+
+#include "t8132-j713-j715-dpaudio.dtsi"

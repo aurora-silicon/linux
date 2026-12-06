@@ -24,6 +24,7 @@
 #include "avd-inst.h"
 #include "avd-h264-params.h"
 #include "avd-h264-parse.h"
+#include "avd-queue-internal.h"
 
 #define H264_SCL_DIMS	(0x1000000 | ((64 / 4) << 5) | (((16 / 4) << 5) - 1))
 
@@ -70,9 +71,10 @@ struct avd_h264_run {
 #define AVD_H264_BANKS	AVD_MAX_FRAMES
 
 struct avd_bank {
+	bool pending_intra;
 	bool monochrome;
 	bool busy;		/* a picture of this bank is not retired yet */
-	bool submitted;		/* ... and its last slice went to the hardware */
+	struct avd_frame *submitted; /* frame owning the final slice */
 	struct avd_buf *slices;
 	struct avd_buf *active_slice;
 	size_t slice_num;
@@ -584,6 +586,32 @@ static u32 avd_h264_header_len(const struct avd_h264_run *run)
 	return (run->slice_params->header_bit_size + (cabac ? 7 : 0)) / 8;
 }
 
+/* queue_mutex keeps the bank and its final slice's frame together until done(). */
+static bool avd_h264_ref_is_intra(struct avd_ctx *ctx, struct vb2_buffer *vb,
+				  u32 gen)
+{
+	struct avd_h264_ctx *h264 = ctx->priv;
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(vb);
+	const struct avd_bank *bank;
+	unsigned long flags;
+	bool valid;
+
+	if (buf->h264_intra)
+		return true;
+	if (!buf->bank || buf->bank > h264->nbanks)
+		return false;
+	bank = &h264->bank[buf->bank - 1];
+	if (!bank->busy || !bank->submitted || !bank->pending_intra ||
+	    bank->dst != buf || bank->dst_gen != gen)
+		return false;
+
+	/* An IRQ may already have reported failure ahead of retirement. */
+	spin_lock_irqsave(&ctx->dev->queue_lock, flags);
+	valid = !bank->submitted->status && !avd_slot_expired(bank->submitted, jiffies);
+	spin_unlock_irqrestore(&ctx->dev->queue_lock, flags);
+	return valid;
+}
+
 static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 			      dma_addr_t data_dma, u32 data_len, u8 bit_off)
 {
@@ -591,6 +619,20 @@ static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 	const struct v4l2_ctrl_h264_pps *pps = run->pps;
 	const struct v4l2_ctrl_h264_sps *sps = run->sps;
 	const struct v4l2_ctrl_h264_slice_params *sl = run->slice_params;
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct vb2_buffer *col = NULL;
+	bool b_slice = sl->slice_type == V4L2_H264_SLICE_TYPE_B;
+	bool col_intra = false;
+
+	if (sl->slice_type != V4L2_H264_SLICE_TYPE_I)
+		h264_ctx->b->pending_intra = false;
+	if (b_slice) {
+		u64 ts = decode->dpb[sl->ref_pic_list1[0].index].reference_ts;
+		u32 gen;
+
+		col = avd_find_ref_gen(ctx, ts, &gen);
+		col_intra = col && avd_h264_ref_is_intra(ctx, col, gen);
+	}
 
 	push_coded_data(ctx, data_dma, AVD_OP_CODED_DATA_BIT_OFF(bit_off));
 
@@ -650,6 +692,7 @@ static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 	}
 
 	push(AVD_OP_SL_REF | AVD_OP_SL_REF_FLAG_CABAC(sl->cabac_init_idc == 1) |
+		     AVD_OP_SL_REF_FLAG0(col_intra) |
 		     AVD_OP_SL_REF_FLAG1(sl->cabac_init_idc == 2) |
 		     AVD_OP_SL_REF_FLAG2(
 			     sl->slice_type == V4L2_H264_SLICE_TYPE_B &&
@@ -661,22 +704,15 @@ static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
 					   V4L2_H264_SLICE_TYPE_P) |
 		     AVD_OP_SL_REF_SLICE_I(sl->slice_type ==
 					   V4L2_H264_SLICE_TYPE_I) |
-		     AVD_OP_SL_REF_SLICE_B(sl->slice_type ==
-					   V4L2_H264_SLICE_TYPE_B)
-
-		     ,
+		     AVD_OP_SL_REF_SLICE_B(b_slice && !col_intra),
 	     "slc_6e4_cmd_ref_type");
 
-	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
-		/* bidirectional reference of previous mv */
-		struct vb2_buffer *vb = avd_find_ref(ctx,
-			decode->dpb[sl->ref_pic_list1[0].index].reference_ts);
+	if (b_slice && !col_intra) {
+		dma_addr_t mv_color_addr = run->addresses.mv_color;
 
-		dma_addr_t mv_color_addr =
-			vb ? vb2_dma_contig_plane_dma_addr(vb, 0) +
-					avd_h264_mv_offset(ctx,
-							   vb->planes[0].length) :
-			     run->addresses.mv_color;
+		if (col)
+			mv_color_addr = vb2_dma_contig_plane_dma_addr(col, 0) +
+					avd_h264_mv_offset(ctx, col->planes[0].length);
 
 		pusha(mv_color_addr, "slc_a78_sps_tile_addr2_lsb8", 0);
 	}
@@ -1244,7 +1280,8 @@ static int avd_h264_pick_bank(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst)
 		return -EBUSY;
 	avd_h264_drop_bank_slices(ctx, bank);
 	bank->busy = true;
-	bank->submitted = false;
+	bank->pending_intra = true;
+	bank->submitted = NULL;
 	bank->dst = vb2_to_avd_decoded_buf(&dst->vb2_buf);
 	bank->dst_gen = avd_ref_buf_gen(ctx, bank->dst);
 	h264_ctx->b = bank;
@@ -1520,7 +1557,7 @@ static int avd_h264_run(struct avd_ctx *ctx)
 			goto err_free_jobs;
 		avd_run_postamble(ctx, &run.base);
 		ctx->job_fifo = h264_ctx->b->bufs.inst.addr;
-		h264_ctx->b->submitted = true;
+		h264_ctx->b->submitted = ctx->dev->building;
 		return avd_submit_job(ctx);
 	}
 
@@ -1661,7 +1698,7 @@ static int avd_h264_run(struct avd_ctx *ctx)
 	}
 
 	ctx->job_fifo = h264_ctx->b->bufs.inst.addr;
-	h264_ctx->b->submitted = true;
+	h264_ctx->b->submitted = ctx->dev->building;
 	return avd_submit_job(ctx);
 
 err_free_jobs:
@@ -1687,10 +1724,12 @@ static void avd_h264_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	if (!buf->bank || buf->bank > h264_ctx->nbanks)
 		return;
 	bank = &h264_ctx->bank[buf->bank - 1];
+	buf->h264_intra = result == VB2_BUF_STATE_DONE && bank->submitted &&
+			  bank->pending_intra;
 	buf->bank = 0;
 	avd_h264_drop_bank_slices(ctx, bank);
 	bank->busy = false;
-	bank->submitted = false;
+	bank->submitted = NULL;
 
 	/* 4:0:0 has no chroma to decode; the picture is grey */
 	if (bank->monochrome && result == VB2_BUF_STATE_DONE) {

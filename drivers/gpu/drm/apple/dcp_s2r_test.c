@@ -69,6 +69,8 @@ static int dcp_s2r_test_ext_domains_on(struct apple_dcp *dcp)
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
 	dcp_s2r_test_push(ctx, DCP_S2R_TEST_EXT_DOMAINS_ON);
+	/* As the real power-on does once the CPU reads on. */
+	dcp->ext_idle_domains_off = false;
 	return 0;
 }
 
@@ -232,7 +234,14 @@ static void dcp_s2r_t8103_warm_restart_wake_order(struct kunit *test)
 {
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
 
+	/*
+	 * Only a firmware 27 panel sends the opaque-X property again after a
+	 * warm restart (iomfb_opaque_x_restarted()); this pipe keeps its state.
+	 */
+	atomic_set(&ctx->dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
 	KUNIT_ASSERT_EQ(test, dcp_s2r_warm_restart(ctx->dcp), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->dcp->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_READY);
 	KUNIT_EXPECT_EQ(test, ctx->nops, 4U);
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
 	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_DCP_STREAMS_ON);

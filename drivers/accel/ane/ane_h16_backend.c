@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/apple/ane.h>
 #include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/pmp-report.h>
@@ -54,8 +55,20 @@ struct ane_h16_mapping {
 	struct drm_mm_node range;
 };
 
+/* A peer's ring or surface mapped into the firmware domain (apple_ane_peer_attach()). */
+struct ane_h16_peer_map {
+	struct list_head node;
+	/* The peer's surface ID; 0 for its rings, which the firmware never frees. */
+	u32 id;
+	u64 dva;
+	size_t size;
+	struct drm_mm_node range;
+};
+
 struct ane_h16_device {
 	struct ane_h16_boot boot;
+	/* In ane_h16_devices, for apple_ane_get(); under ane_h16_lock. */
+	struct list_head node;
 	struct device *dev;
 	void __iomem *window[ANE_H16_WINDOWS];
 	struct device *power[ANE_FW_DOMAINS_MAX];
@@ -170,9 +183,22 @@ struct ane_h16_device {
 	u64 recover_failures;
 	struct ane_h16_session session;
 	struct work_struct start;
+	/*
+	 * The ISP's endpoint while it is attached: peer, peer_ep and peer_on
+	 * change under the session lock (peer_on is read by the IRQ handler);
+	 * peer_maps is under window_lock. peer_work serves SHAREDMALLOC on
+	 * the channel IRQ, since the peer's map requests come while nothing
+	 * waits.
+	 */
+	struct apple_ane_peer peer;
+	struct ane_h16_endpoint peer_ep;
+	struct list_head peer_maps;
+	struct work_struct peer_work;
+	bool peer_on;
 };
 
 static DEFINE_MUTEX(ane_h16_lock);
+static LIST_HEAD(ane_h16_devices);
 static bool ane_h16_released;
 /* <debugfs>/ane-h16, shared by bound devices; protected by ane_h16_lock. */
 static struct dentry *ane_h16_debugfs;
@@ -992,6 +1018,13 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
 	/* Parked: already off, with nothing to stop. */
 	if (h->parked)
 		return 0;
+	/*
+	 * A peer's firmware may still ring the engine: the ISP detaches at its
+	 * own PM_SUSPEND_PREPARE, which runs first. One that is still attached
+	 * refuses the sleep, as a request in flight does.
+	 */
+	if (READ_ONCE(h->peer_on))
+		return -EBUSY;
 	for (unsigned int i = 0; i < ARRAY_SIZE(h->genpd); i++) {
 		h->genpd[i].offs = 0;
 		h->genpd[i].ons = 0;
@@ -1018,6 +1051,15 @@ static int ane_h16_sleep_prepare(struct ane_h16_device *h)
 	if (!h->program_ready || (h->boot.quarantined && !ane_t6021_hung_stop))
 		return -EBUSY;
 	ane_h16_session_sleep(&h->session, true);
+	/*
+	 * Admission is closed now: a peer that attached after the check above
+	 * refuses the sleep too, and the service of one that left is over.
+	 */
+	if (READ_ONCE(h->peer_on)) {
+		ane_h16_session_sleep(&h->session, false);
+		return -EBUSY;
+	}
+	cancel_work_sync(&h->peer_work);
 	/* Without hung_stop a quarantined session stays so across the sleep. */
 	if (ane_t6021_hung_stop && (h->boot.quarantined || h->session.quarantined)) {
 		unsigned int held;
@@ -2023,6 +2065,335 @@ static void ane_h16_hung(void *ctx, int error)
 	queue_work(system_dfl_wq, &h->recover);
 }
 
+/*
+ * The ISP peer (<linux/soc/apple/ane.h>). On macOS the camera driver powers
+ * the engine, the engine's driver gives the firmware the ISP's rings
+ * (MCACHE_SIZE_GET, IPC_ENDPOINT_SET2) and the ISP firmware then runs its
+ * MLVNR networks here. The engine's firmware asks for the ISP's surfaces by
+ * ID on SHAREDMALLOC; they are mapped from the program window and unmapped
+ * when the firmware frees them or the peer detaches.
+ */
+static int ane_h16_peer_map_pages(struct ane_h16_device *h, u32 id, struct sg_table *sgt,
+				  size_t size, u64 *dva)
+{
+	struct ane_h16_peer_map *m;
+	ssize_t mapped;
+	int ret;
+
+	if (!size || !IS_ALIGNED(size, SZ_16K))
+		return -EINVAL;
+	m = kzalloc_obj(*m);
+	if (!m)
+		return -ENOMEM;
+	m->id = id;
+	m->size = size;
+	mutex_lock(&h->window_lock);
+	ret = drm_mm_insert_node_in_range(&h->program_window, &m->range, size, SZ_16K, 0, 0,
+					  ANE_H16_PROGRAM_WINDOW, DRM_MM_INSERT_LOW);
+	if (!ret) {
+		m->dva = h->program_start + m->range.start;
+		list_add_tail(&m->node, &h->peer_maps);
+	}
+	mutex_unlock(&h->window_lock);
+	if (ret) {
+		kfree(m);
+		return ret;
+	}
+	/* A failed call has already unmapped what it mapped. */
+	mapped = iommu_map_sgtable(h->domain, m->dva, sgt,
+				   IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE);
+	if (mapped != (ssize_t)size) {
+		if (mapped > 0)
+			iommu_unmap(h->domain, m->dva, mapped);
+		mutex_lock(&h->window_lock);
+		list_del(&m->node);
+		drm_mm_remove_node(&m->range);
+		mutex_unlock(&h->window_lock);
+		kfree(m);
+		return mapped < 0 ? mapped : -EIO;
+	}
+	*dva = m->dva;
+	return 0;
+}
+
+/* iommu_unmap() ends with the TLB invalidation: the engine can't reach it after. */
+static void ane_h16_peer_unmap_one(struct ane_h16_device *h, struct ane_h16_peer_map *m)
+{
+	iommu_unmap(h->domain, m->dva, m->size);
+	mutex_lock(&h->window_lock);
+	list_del(&m->node);
+	drm_mm_remove_node(&m->range);
+	mutex_unlock(&h->window_lock);
+	if (m->id && h->peer.ops->put_surface)
+		h->peer.ops->put_surface(h->peer.ctx, m->id);
+	kfree(m);
+}
+
+/* SHAREDMALLOC asks for the peer's surface id: under the session lock. */
+static int ane_h16_peer_map(void *ctx, u32 id, u64 *dva, u64 *size)
+{
+	struct ane_h16_device *h = ctx;
+	struct sg_table *sgt;
+	size_t bytes;
+	int ret;
+
+	if (!h->peer_on || !id)
+		return -ENODEV;
+	ret = h->peer.ops->get_surface(h->peer.ctx, id, &sgt, &bytes);
+	if (ret)
+		return ret;
+	ret = ane_h16_peer_map_pages(h, id, sgt, bytes, dva);
+	if (ret) {
+		if (h->peer.ops->put_surface)
+			h->peer.ops->put_surface(h->peer.ctx, id);
+		return ret;
+	}
+	*size = bytes;
+	dev_dbg(h->dev, "H16 peer surface %#x mapped at %#llx, %zx bytes\n", id, *dva, bytes);
+	return 0;
+}
+
+static int ane_h16_peer_unmap(void *ctx, u64 dva)
+{
+	struct ane_h16_device *h = ctx;
+	struct ane_h16_peer_map *m, *found = NULL;
+
+	mutex_lock(&h->window_lock);
+	list_for_each_entry(m, &h->peer_maps, node) {
+		if (m->id && m->dva == dva) {
+			found = m;
+			break;
+		}
+	}
+	mutex_unlock(&h->window_lock);
+	if (!found)
+		return -ENOENT;
+	dev_dbg(h->dev, "H16 peer surface %#x unmapped\n", found->id);
+	ane_h16_peer_unmap_one(h, found);
+	return 0;
+}
+
+static void ane_h16_peer_unmap_all(struct ane_h16_device *h)
+{
+	struct ane_h16_peer_map *m, *next;
+
+	list_for_each_entry_safe(m, next, &h->peer_maps, node)
+		ane_h16_peer_unmap_one(h, m);
+}
+
+/* With a peer attached the channel IRQ stays enabled between waits. */
+static void ane_h16_peer_arm(struct ane_h16_device *h)
+{
+	scoped_guard(spinlock_irqsave, &h->irq_lock) {
+		if (READ_ONCE(h->peer_on) && h->irq_wait && !h->irq_armed) {
+			h->irq_armed = true;
+			enable_irq(h->irq);
+		}
+	}
+}
+
+static void ane_h16_peer_work(struct work_struct *work)
+{
+	struct ane_h16_device *h = container_of(work, struct ane_h16_device, peer_work);
+	struct ane_h16_session *s = &h->session;
+	bool serviceable;
+	int ret = 0;
+
+	mutex_lock(s->lock);
+	/*
+	 * Only a session that can answer acknowledges the level IRQ: asleep,
+	 * parked, quarantined or restarted without the endpoint, it would
+	 * fire again at once. Leave it masked then.
+	 */
+	serviceable = h->peer_on && s->peer && !s->asleep && !s->parked &&
+		      !s->quarantined;
+	if (serviceable)
+		ret = ane_h16_session_service(s);
+	mutex_unlock(s->lock);
+	if (ret)
+		dev_err_ratelimited(h->dev, "H16 peer service failed, error %d\n", ret);
+	if (serviceable && !ret)
+		ane_h16_peer_arm(h);
+}
+
+/* A peer's hold on the engine: the device and, for system sleep order, a link. */
+struct apple_ane {
+	struct ane_h16_device *h;
+	struct device_link *link;
+};
+
+struct apple_ane *apple_ane_get(struct device *dev)
+{
+	struct device_node *np = of_parse_phandle(dev->of_node, "apple,ane", 0);
+	struct ane_h16_device *h, *found = NULL;
+	struct apple_ane *ane;
+
+	if (!np)
+		return NULL;
+	if (!of_device_is_available(np)) {
+		of_node_put(np);
+		return NULL;
+	}
+	scoped_guard(mutex, &ane_h16_lock) {
+		list_for_each_entry(h, &ane_h16_devices, node) {
+			if (h->dev->of_node == np && READ_ONCE(h->program_ready) &&
+			    h->session.lock) {
+				found = h;
+				get_device(h->dev);
+				break;
+			}
+		}
+	}
+	of_node_put(np);
+	if (!found)
+		return ERR_PTR(-EAGAIN);
+	ane = kzalloc_obj(*ane);
+	if (!ane) {
+		put_device(found->dev);
+		return ERR_PTR(-ENOMEM);
+	}
+	ane->h = found;
+	/* System sleep: the peer suspends first and resumes last. */
+	ane->link = device_link_add(dev, found->dev, DL_FLAG_STATELESS);
+	if (!ane->link)
+		dev_warn(dev, "no device link to %s\n", dev_name(found->dev));
+	return ane;
+}
+EXPORT_SYMBOL_GPL(apple_ane_get);
+
+void apple_ane_put(struct apple_ane *ane)
+{
+	if (IS_ERR_OR_NULL(ane))
+		return;
+	if (ane->link)
+		device_link_del(ane->link);
+	put_device(ane->h->dev);
+	kfree(ane);
+}
+EXPORT_SYMBOL_GPL(apple_ane_put);
+
+int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *peer,
+			  phys_addr_t *doorbell, u32 *doorbell_value)
+{
+	struct ane_h16_device *h = ane->h;
+	const struct ane_fw_platform *soc = h->boot.soc;
+	struct resource *res;
+	u64 tx, rx, afpp = 0;
+	u32 mcache = 0;
+	int ret;
+
+	if (!peer || !peer->ops || !peer->ops->get_surface || !peer->tx || !peer->rx ||
+	    !peer->ring_size || peer->ring_size > U32_MAX || !peer->doorbell)
+		return -EINVAL;
+	res = platform_get_resource_byname(to_platform_device(h->dev), IORESOURCE_MEM,
+					   "engine");
+	if (!soc->peer_doorbell || !res)
+		return -EOPNOTSUPP;
+	/*
+	 * Never wait for a system sleep here: the peer calls with its own locks
+	 * held (the ISP its video lock), and a task frozen in that wait would
+	 * keep them across the sleep. A peer that comes during one goes without.
+	 */
+	if (READ_ONCE(h->in_sleep))
+		return -EAGAIN;
+	/* The engine stays up (not parked) while the peer is attached. */
+	ret = pm_runtime_resume_and_get(h->dev);
+	if (ret < 0)
+		return ret;
+	mutex_lock(h->session.lock);
+	if (h->session.asleep || h->session.parked || READ_ONCE(h->in_sleep)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+	if (h->peer_on) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	h->peer = *peer;
+	ret = ane_h16_peer_map_pages(h, 0, peer->tx, peer->ring_size, &tx);
+	if (!ret)
+		ret = ane_h16_peer_map_pages(h, 0, peer->rx, peer->ring_size, &rx);
+	if (!ret && peer->networks)
+		ret = ane_h16_peer_map_pages(h, 0, peer->networks,
+					     ALIGN(peer->networks_size, SZ_16K), &afpp);
+	if (ret)
+		goto unmap;
+	h->peer_ep = (struct ane_h16_endpoint) {
+		.index = 0,
+		.tx_dva = tx,
+		.tx_size = peer->ring_size,
+		.rx_dva = rx,
+		.rx_size = peer->ring_size,
+		.doorbell = peer->doorbell,
+		.doorbell_value = peer->doorbell_value,
+		.afpp_dva = afpp,
+		.afpp_size = peer->networks ? peer->networks_size : 0,
+		.spill_dsid = peer->networks ? soc->peer_spill_dsid : 0,
+	};
+	/* Map requests may follow SET2 at once. */
+	WRITE_ONCE(h->peer_on, true);
+	ret = ane_h16_session_peer_set(&h->session, &h->peer_ep, &mcache);
+	if (ret) {
+		WRITE_ONCE(h->peer_on, false);
+		goto unmap;
+	}
+	mutex_unlock(h->session.lock);
+	ane_h16_peer_arm(h);
+	*doorbell = res->start + soc->peer_doorbell;
+	*doorbell_value = soc->peer_doorbell_value;
+	dev_info(h->dev, "H16 peer endpoint set: rings %#llx/%#llx, networks %#llx/%#zx, mcache %#x\n",
+		 tx, rx, afpp, peer->networks ? peer->networks_size : 0, mcache);
+	return 0;
+unmap:
+	ane_h16_peer_unmap_all(h);
+unlock:
+	mutex_unlock(h->session.lock);
+	pm_runtime_mark_last_busy(h->dev);
+	pm_runtime_put_autosuspend(h->dev);
+	dev_err(h->dev, "H16 peer endpoint refused, error %d\n", ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_ane_peer_attach);
+
+void apple_ane_peer_detach(struct apple_ane *ane)
+{
+	struct ane_h16_device *h = ane->h;
+	int ret;
+
+	mutex_lock(h->session.lock);
+	if (!h->peer_on) {
+		mutex_unlock(h->session.lock);
+		return;
+	}
+	/* The firmware asks to unmap the peer's surfaces while this settles. */
+	ret = ane_h16_session_peer_unset(&h->session, &h->peer_ep);
+	/*
+	 * A firmware that did not let go of the endpoint (quarantined now, to
+	 * be recovered) may still ring the peer, which powers down next: stop
+	 * its CPU first, as a recovery does.
+	 */
+	if (ret && h->engine_on)
+		ane_h16_rs_halt(h);
+	WRITE_ONCE(h->peer_on, false);
+	/*
+	 * What is left (the rings, and everything after a failed UNSET2) goes
+	 * too: a firmware still using it faults in the DART instead of
+	 * reaching memory the peer frees next.
+	 */
+	ane_h16_peer_unmap_all(h);
+	mutex_unlock(h->session.lock);
+	/* An IRQ that saw the peer may still queue the service. */
+	synchronize_irq(h->irq);
+	cancel_work_sync(&h->peer_work);
+	pm_runtime_mark_last_busy(h->dev);
+	pm_runtime_put_autosuspend(h->dev);
+	if (ret)
+		dev_err(h->dev, "H16 peer endpoint unset failed, error %d\n", ret);
+	else
+		dev_info(h->dev, "H16 peer endpoint unset\n");
+}
+EXPORT_SYMBOL_GPL(apple_ane_peer_detach);
+
 static const struct ane_h16_session_ops ane_h16_session_ops = {
 	.map = ane_h16_program_map,
 	.unmap = ane_h16_program_unmap,
@@ -2048,6 +2419,8 @@ static const struct ane_fw_transport_ops ane_h16_transport_ops = {
 	.refused = ane_h16_refused,
 	.shared_note = ane_h16_shared_note,
 	.stopped = ane_h16_cpu_stopped,
+	.peer_map = ane_h16_peer_map,
+	.peer_unmap = ane_h16_peer_unmap,
 };
 
 /* Pre-RUN rollback of everything a stage acquired. h itself stays. */
@@ -2144,6 +2517,8 @@ static irqreturn_t ane_h16_irq(int irq, void *data)
 		WRITE_ONCE(h->irq_seq, h->irq_seq + 1);
 	}
 	wake_up(&h->irq_wq);
+	if (READ_ONCE(h->peer_on))
+		queue_work(system_highpri_wq, &h->peer_work);
 	return IRQ_HANDLED;
 }
 
@@ -2711,6 +3086,8 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
 	init_waitqueue_head(&h->irq_wq);
 	mutex_init(&h->window_lock);
 	INIT_LIST_HEAD(&h->mappings);
+	INIT_LIST_HEAD(&h->peer_maps);
+	INIT_WORK(&h->peer_work, ane_h16_peer_work);
 	/* Offsets from program_start, which the preload's build decides. */
 	drm_mm_init(&h->program_window, 0, ANE_H16_PROGRAM_WINDOW);
 	h->boot.soc = soc;
@@ -2746,6 +3123,7 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
 	debugfs_create_u64("recoveries", 0400, h->debugfs, &h->recoveries);
 	debugfs_create_u64("recover_failures", 0400, h->debugfs, &h->recover_failures);
 	platform_set_drvdata(pdev, h);
+	list_add_tail(&h->node, &ane_h16_devices);
 	INIT_WORK(&h->recover, ane_h16_recover_work);
 	INIT_WORK(&h->start, ane_h16_start_work);
 	mutex_unlock(&ane_h16_lock);
@@ -2783,6 +3161,7 @@ err_notifier:
 		debugfs_remove_recursive(ane_h16_debugfs);
 		ane_h16_debugfs = NULL;
 	}
+	list_del(&h->node);
 	mutex_unlock(&ane_h16_lock);
 	platform_set_drvdata(pdev, NULL);
 	drm_mm_takedown(&h->program_window);
@@ -2807,12 +3186,16 @@ void ane_h16_backend_remove(struct platform_device *pdev)
 	/* Waits for the boot bring-up and any stage write in progress. */
 	cancel_work_sync(&h->start);
 	cancel_work_sync(&h->recover);
+	cancel_work_sync(&h->peer_work);
+	/* Remove debugfs before unplug so a stage write cannot re-register accel. */
+	debugfs_remove_recursive(h->debugfs);
+	/* Unplug the accel node before stopping session work or runtime PM. */
+	ane_h16_accel_unplug(&h->session);
 	if (READ_ONCE(h->program_ready)) {
 		cancel_delayed_work_sync(&h->session.gate_work);
 		/* Return released exports; mapped ones stay with their mappings. */
 		flush_work(&h->session.export_work);
 	}
-	debugfs_remove_recursive(h->debugfs);
 	/*
 	 * Stop runtime PM outside ane_h16_lock before touching state: waits for
 	 * any in-flight park or wake callback and prevents new ones. A parked
@@ -2849,6 +3232,7 @@ void ane_h16_backend_remove(struct platform_device *pdev)
 		debugfs_remove_recursive(ane_h16_debugfs);
 		ane_h16_debugfs = NULL;
 	}
+	list_del_init(&h->node);
 	if (keep) {
 		/* The module reference taken before RUN makes this unreachable by rmmod. */
 		dev_warn(h->dev, "H16 remove held; reboot reclaims firmware DMA\n");

@@ -31,6 +31,36 @@
 #define ANE_H16_TERMINATE_SIZE 0x10
 #define ANE_H16_UNLOAD_SIZE 0xc
 #define ANE_H16_GATE_SIZE 0xc
+#define ANE_H16_MCACHE_SIZE 0xc
+#define ANE_H16_ENDPOINT_SIZE 0x30
+#define ANE_H16_AFPP_SIZE 0x38
+#define ANE_H16_DSID_SET_SIZE 0x20
+
+/*
+ * A peer coprocessor's message endpoint (IPC_ENDPOINT_SET2): the ring the
+ * engine writes and the peer reads (tx), the ring the peer writes (rx), both
+ * as engine DVAs, and the peer's doorbell with the value that rings it.
+ */
+struct ane_h16_endpoint {
+	u32 index;
+	u64 tx_dva;
+	u32 tx_size;
+	u64 rx_dva;
+	u32 rx_size;
+	u64 doorbell;
+	u32 doorbell_value;
+	/*
+	 * The peer's networks (AFPP): the firmware asserts on SET2 unless
+	 * they are loaded first. Zero size for none.
+	 */
+	u64 afpp_dva;
+	u64 afpp_size;
+	/*
+	 * The mcache DSID the firmware spills the networks' intermediates to
+	 * (it asserts on the first frame without one); 0 for none.
+	 */
+	u32 spill_dsid;
+};
 #define ANE_H16_REPORT_MAX 0x100
 /*
  * One program's LOAD and CREATE, which stay in the command arena while the
@@ -150,6 +180,11 @@ int ane_h16_terminate_encode(void *command, size_t length, u32 program, u32 proc
 int ane_h16_unload_encode(void *command, size_t length, u32 program);
 int ane_h16_id_reply(const void *reply, size_t length, const void *request);
 int ane_h16_gate_encode(void *command, size_t length, u32 value);
+int ane_h16_mcache_encode(void *command, size_t length);
+int ane_h16_afpp_encode(void *command, size_t length, bool load, u64 dva, u64 size);
+int ane_h16_dsid_set_encode(void *command, size_t length, u32 prefetch, u32 spill);
+int ane_h16_endpoint_encode(void *command, size_t length, bool set,
+			    const struct ane_h16_endpoint *e);
 
 int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 			     size_t generic_size,
@@ -385,8 +420,16 @@ struct ane_h16_session {
 	 */
 	struct list_head held;
 	wait_queue_head_t wake;
-	/* The accel node lock the sleep gate serializes on. */
+	/*
+	 * Session-owned mutex: outlives the DRM accel object so retained PM
+	 * notifiers and asynchronous export cleanup keep a valid lock after
+	 * device removal.
+	 */
+	struct mutex own_lock;
+	/* Serializing lock pointer (set to &own_lock by accel registration). */
 	struct mutex *lock;
+	/* Active DRM accel node for early unplug from .remove() / unbind. */
+	void *accel;
 	/* Serializes LOAD allocations performed outside lock (load_lock -> lock). */
 	struct mutex load_lock;
 	/* Generation of the last loaded program, and of the last one executed. */
@@ -420,6 +463,13 @@ struct ane_h16_session {
 	 */
 	u64 gate_hold_ns;
 	bool gate_held;
+	/*
+	 * A peer endpoint is set (ane_h16_session_peer_set()): the peer hands
+	 * the firmware work of its own, so gating stays off until it is unset.
+	 */
+	bool peer;
+	/* Reports served outside any request with no request waiting for them. */
+	u64 peer_reports;
 	u64 gate_last_ns;
 	struct delayed_work gate_work;
 	/* Firmware phases of the last successful EXECUTE. */
@@ -504,6 +554,10 @@ void ane_h16_session_recovered(struct ane_h16_session *s);
 int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
 			   u64 *first_ns);
 bool ane_h16_program_lost(const struct ane_h16_session *s, const struct ane_h16_program *p);
+int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_endpoint *e,
+			     u32 *mcache_size);
+int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_endpoint *e);
+int ane_h16_session_service(struct ane_h16_session *s);
 
 void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 			  bool for_device);

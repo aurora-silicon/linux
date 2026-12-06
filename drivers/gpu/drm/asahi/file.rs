@@ -626,6 +626,8 @@ pub(crate) struct File {
     stats: Option<Arc<crate::stats::StatsSnapshot>>,
     /// An exiting task's close of this file began ([`File::close_on_exit`]).
     drained: AtomicBool,
+    /// This client's syncobj wait hint arming state ([`gpu::Gpu::client_wait_hint`]).
+    wait_hint: crate::wait_hint::WaitHint,
 }
 
 /// Convenience type alias for our DRM `File` type.
@@ -740,6 +742,7 @@ impl File {
                 addr_of_mut!((*slot).params_size).write(core::sync::atomic::AtomicU64::new(0));
                 addr_of_mut!((*slot).stats).write(stats);
                 addr_of_mut!((*slot).drained).write(AtomicBool::new(false));
+                addr_of_mut!((*slot).wait_hint).write(crate::wait_hint::WaitHint::new());
                 Ok(())
             })
         }
@@ -1182,11 +1185,15 @@ impl File {
 
     /// Whether this GPU takes objects over user memory (DRM_IOCTL_ASAHI_GEM_USERPTR).
     ///
-    /// The bindings of G17 user VMs are the only ones that admit such an object's pages. They
-    /// are GPU-only page-table entries, and the GPU's accesses through those are taken to be
-    /// coherent with the CPU caches, as they are for the cacheable CPU mappings of ordinary
-    /// objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
+    /// The bindings of G16 and G17 user VMs are the ones that admit such an object's pages. They
+    /// are GPU-only page-table entries (`mmu::PROT_GPU_SHARED_*`), and the GPU's accesses through
+    /// those are coherent with the CPU caches, as they are for the cacheable CPU mappings of
+    /// ordinary objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
     fn supports_user_memory(reg_data: &driver::AsahiDrmRegistrationData<'_>) -> bool {
+        #[cfg(CONFIG_DRM_ASAHI_G16)]
+        if reg_data.gpu.as_any().is::<crate::g16::Gpu>() {
+            return true;
+        }
         reg_data.gpu.as_any().is::<crate::g17::Gpu>()
     }
 
@@ -2188,7 +2195,10 @@ impl File {
         drop(guard);
 
         if ret.is_ok() {
-            if let Some((util_min, duration_ms)) = gpu.syncobj_wait_hint() {
+            if let Some((util_min, duration_ms)) = gpu
+                .client_wait_hint(&file.inner().wait_hint)
+                .or_else(|| gpu.syncobj_wait_hint())
+            {
                 file.set_syncobj_wait_hint(util_min, duration_ms);
             }
         }
