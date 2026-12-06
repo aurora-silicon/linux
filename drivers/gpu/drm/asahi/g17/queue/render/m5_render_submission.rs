@@ -262,7 +262,11 @@ pub(crate) fn controls(
     })
 }
 
-pub(crate) fn inputs(args: &RenderArgs<'_>, usage: [u64; 2]) -> Result<cmd::M5RenderCommandInputs> {
+pub(crate) fn inputs(
+    args: &RenderArgs<'_>,
+    usage: [u64; 2],
+    cluster_affinity: u32,
+) -> Result<cmd::M5RenderCommandInputs> {
     let r = args.resources;
     let mut fields = cmd::M5RenderCommandInputs::default();
     let token = crate::g17::fw::m5::render_tail::context_token(u32::from(r.context_id),
@@ -299,6 +303,7 @@ pub(crate) fn inputs(args: &RenderArgs<'_>, usage: [u64; 2]) -> Result<cmd::M5Re
     fields.ta.completion = completion(&args.ta, u64::from(r.ta_ids.current));
     fields.fragment.completion = completion(&args.fragment, u64::from(r.fragment_ids.current));
     fields.ta.pb_slot = r.pb_slot;
+    fields.ta.ta_word_a = cluster_affinity;
     fields.ta.pb_state = r.pb_va;
     fields.fragment.pm_state = r.pb_va;
     fields.ta.pm_scene = r.scene_va;
@@ -432,6 +437,88 @@ mod tests {
         // Each block takes its stride, guard included.
         assert_eq!(PairObject::ParameterBlock.window_bytes(geometry.block_bytes).unwrap(),
             geometry.stride);
+    }
+
+    #[test]
+    fn cluster_affinity_survives_full_and_patched_ta_commands() {
+        use crate::g17::fw::{
+            m5::{initdata::J714, render_assembly::COMMAND_STORAGE_BYTES, render_template},
+            render::{Deflake, RenderResources, RenderStage},
+            render_rt::RayQueryStage,
+        };
+
+        const USER_BASE: u64 = 0x10_0000_0000;
+        const LOW: u64 = USER_BASE + 0x90_0000;
+        const STATUS: u64 = 0xffff_f000_0003_0000;
+        let mut pass = pass(256, 1, 32, false);
+        pass.vdm_va = USER_BASE + 0x10_0000;
+        pass.usc_base = USER_BASE + 0x20_0000;
+        pass.sample_size = 8;
+        // SAFETY: RenderResources and TaExtra contain only integers and a bool.
+        let mut resources: RenderResources = unsafe { core::mem::zeroed() };
+        let extra: regs::TaExtra = unsafe { core::mem::zeroed() };
+        resources.context_id = 4;
+        resources.context_generation = 2;
+        resources.pb_slot = 1;
+        resources.pb_va = USER_BASE + 0x30_0000;
+        resources.scene_va = USER_BASE + 0x40_0000;
+        resources.scene_end_va = USER_BASE + 0x41_0000;
+        resources.pm_scratch = USER_BASE + 0x42_0000;
+        resources.pm_metric = USER_BASE + 0x43_0000;
+        resources.tilemap_va = USER_BASE + 0x50_0000;
+        resources.layermeta_va = USER_BASE + 0x51_0000;
+        resources.heapmeta_va = USER_BASE + 0x52_0000;
+        resources.tpc_va = USER_BASE + 0x53_0000;
+        resources.tpc_size = 0x1_0000;
+        resources.deflake_va = USER_BASE + 0x70_0000;
+        resources.aux_fb_va = USER_BASE + 0x80_0000;
+        resources.ta_status_va = STATUS;
+        resources.fragment_status_va = STATUS + 8;
+        resources.fragment_status_fw_va = STATUS + 8;
+        resources.timestamp_va = STATUS + 0x100;
+        let stage = RenderStage {
+            qid: 5, descriptor_va: LOW, state_word: 0,
+            stamp_va: STATUS + 0x200, aux_stamp_va: STATUS + 0x208,
+        };
+        let mut args = RenderArgs {
+            pass: &pass,
+            resources: &resources,
+            ray_query: RayQueryStage::parse_pair(&[]).unwrap(),
+            ordinal: 0,
+            ta_notify: false,
+            ta: stage,
+            fragment: RenderStage { qid: 6, descriptor_va: LOW + 0x4000, ..stage },
+            programs: RegisterPrograms::G17P,
+            ta_mode_1: false,
+            clusters: J714.clusters,
+            deflake: Deflake::FOUR_CLUSTERS,
+        };
+
+        let mut workspace = KBox::<regs::Workspace>::new_uninit(GFP_KERNEL).unwrap();
+        // SAFETY: The complete workspace contains only integer storage and is zeroed here.
+        let mut workspace = unsafe {
+            core::ptr::write_bytes(workspace.as_mut_ptr(), 0, 1);
+            workspace.assume_init()
+        };
+        let mut storage = KVVec::with_capacity(COMMAND_STORAGE_BYTES, GFP_KERNEL).unwrap();
+        storage.resize(COMMAND_STORAGE_BYTES, 0u8, GFP_KERNEL).unwrap();
+        let mut template = render_template::TemplateSlot::new_box().unwrap();
+        let controls = controls(&pass, &J714).unwrap();
+        use render_template::Path;
+        for (ordinal, (affinity, expected)) in
+            [(0, Path::Full), (0, Path::Verified), (0, Path::Patched),
+             (1, Path::Full), (1, Path::Verified), (1, Path::Patched)].into_iter().enumerate()
+        {
+            args.ordinal = ordinal as u64;
+            let mut fields = inputs(&args, [STATUS + 0x300, STATUS + 0x340], affinity).unwrap();
+            regs::apply_pass(&args, &controls, &mut fields).unwrap();
+            let (_, path) = render_template::encode(
+                &mut storage, LOW, 1, &args, &controls, extra,
+                regs::FragmentDispatch { words: [0; 2] }, &fields, &mut workspace, &mut template,
+            ).unwrap();
+            assert_eq!(path, expected);
+            assert_eq!(u32::from_le_bytes(storage[0x1c..0x20].try_into().unwrap()), affinity);
+        }
     }
 
     #[test]

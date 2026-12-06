@@ -611,6 +611,7 @@ impl Memory {
         metrics: buffer::MetricsLease,
         buffer_id: (u8, u64),
         pm_generation: u64,
+        cluster_affinity: u32,
         ordinal: u64,
         word: u32,
         variant: &'static fw::Variant,
@@ -671,6 +672,7 @@ impl Memory {
                 scratch: scratch.address,
                 discard: discard.address,
                 buffer_id: buffer_id.0,
+                cluster_affinity,
                 generation: pm_generation,
                 first_ordinal: ordinal,
                 normal_blocks: variant.tvb_normal_blocks,
@@ -961,7 +963,7 @@ impl Memory {
             controls.fragment.ptc_max = stages[1].ptc_max;
         }
         let usage = self.graph.m5_usage(args.ordinal)?;
-        let mut inputs = render_submission::inputs(args, usage)?;
+        let mut inputs = render_submission::inputs(args, usage, self.manager.cluster_affinity())?;
         inputs.ta.shifted_usage_hint = fw::m5::render::mesh_class_usage_hint(mesh_class);
         render_registers::apply_pass(args, &controls, &mut inputs)?;
         let extra = self.target.m5_extra(layout)?;
