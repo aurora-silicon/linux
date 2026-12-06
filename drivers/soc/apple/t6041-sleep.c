@@ -54,6 +54,7 @@
 
 #define PS_AUTO_ENABLE		BIT(28)
 #define PS_AUTO_STATE		GENMASK(27, 24)
+#define PS_BUSY			BIT(11)
 #define PS_FLAGS		GENMASK(9, 8)
 #define PS_ACTUAL		GENMASK(7, 4)
 #define PS_TARGET		GENMASK(3, 0)
@@ -682,6 +683,19 @@ static void t6041_ave_off(struct t6041_sleep *s)
 
 static void t6041_save(struct t6041_sleep *s);
 
+static void t6041_ps_clear_auto(void __iomem *reg)
+{
+	u32 val = readl(reg);
+	u32 target = FIELD_GET(PS_TARGET, val);
+
+	if (!(val & PS_AUTO_ENABLE))
+		return;
+	val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
+	writel(val, reg);
+	if (target)
+		t6041_poll_until_us(reg, val, FIELD_GET(PS_ACTUAL, val) == target, 5000);
+}
+
 /*
  * Lower a domain with two writes (AUTO off with target still f, then
  * target 0), only when it is currently on so bit 11 does not latch.
@@ -693,6 +707,12 @@ static void t6041_ps_lower_pair(void __iomem *reg, u32 first, u32 second)
 	if (!FIELD_GET(PS_TARGET, v) && !FIELD_GET(PS_ACTUAL, v))
 		return;
 	writel(first, reg);
+	if (v & PS_AUTO_ENABLE) {
+		u32 target = FIELD_GET(PS_TARGET, first);
+
+		if (target)
+			t6041_poll_until_us(reg, v, FIELD_GET(PS_ACTUAL, v) == target, 5000);
+	}
 	writel(second, reg);
 }
 
@@ -1026,6 +1046,14 @@ static void t6041_save(struct t6041_sleep *s)
 			continue;
 		s->gpio_pre[i] = readl(s->gpio + 4 * i);
 	}
+	/*
+	 * Take auto-PM APCIE domains back to full power (after ps_pre[] saved
+	 * their AUTO_ENABLE bit) so GP PCIe state save, port stop, and AXI2AF
+	 * disarm never skip or fault on an auto-gated domain.
+	 */
+	t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]);
+	t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_PHY_SW]);
+
 	/* Only with the GP PCIe block on: apcie_gp and apcie_sys_gp. */
 	s->gp_saved = s->gp_port[0] && s->gp_port[1] && s->gp_phy[0] && s->gp_phy[1] &&
 		      FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
