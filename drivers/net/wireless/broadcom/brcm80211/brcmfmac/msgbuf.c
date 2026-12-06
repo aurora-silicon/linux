@@ -2087,7 +2087,7 @@ int brcmf_msgbuf_h2d_mb_write(struct brcmf_pub *drvr, u32 data)
 	request->msg.ifidx = -1;
 	request->msg.flags = 0;
 	request->msg.request_id = 0;
-	request->data = data;
+	request->data = cpu_to_le32(data);
 
 	err = brcmf_commonring_write_complete(commonring);
 	brcmf_commonring_unlock(commonring);

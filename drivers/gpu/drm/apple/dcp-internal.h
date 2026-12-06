@@ -78,6 +78,8 @@ struct iomfb_transaction {
 	bool brightness_only;
 	bool presentation;
 	bool completed;
+	/* A paced rate's frame time (dcp_paced_rates()); 0 sends at once. */
+	u32 pace_ns;
 };
 struct apple_dcp_typec_port;
 
@@ -611,6 +613,7 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on);
 /* Kernel-owned software camera indicator; see dcp-indicator.c. */
 struct dcp_camera_indicator {
 	struct dcp_indicator state;
+	struct dcp_ind_slot slot;
 	spinlock_t lock;
 	struct mutex ctl;
 	struct delayed_work watch;
@@ -624,6 +627,11 @@ struct dcp_camera_indicator {
 };
 
 struct dcp_s2r_test_ops;
+
+/* How long HPD of a powered-off HDMI display may stay low before that is an unplug. */
+#define DCP_HDMI_OFF_UNPLUG_MS	3000
+/* After a failed HPD read in dcp_hdmi_off_unplug_work() */
+#define DCP_HDMI_OFF_RETRY_MS	500
 
 struct apple_dcp {
 	struct dcp_camera_indicator camera_ind;
@@ -1016,6 +1024,7 @@ struct apple_dcp {
 	spinlock_t relink_lock;
 	struct dcp_relink_state relink;
 	struct delayed_work typec_relink_wq;
+	struct delayed_work typec_dropped_wq;
 	/* The driver holds the sink HPD low itself; hpd_mutex. */
 	bool typec_hpd_held;
 	bool use_timestamps;
@@ -1455,6 +1464,18 @@ struct apple_dcp {
 	} split;
 	/* CRTC powered off while the Type-C cable stays attached */
 	bool typec_crtc_off;
+	/*
+	 * The fixed HDMI output's CRTC is off (DPMS) with its display attached: an HPD drop
+	 * meanwhile is held (dcpep_cb_hotplug()) until hdmi_off_unplug_wq finds it lasted.
+	 * hdmi_off_lock orders the worker's check and report against the hold's end (DPMS
+	 * wake, a new attachment); hdmi_off_unplug_disabled pairs unbind's disable with bind.
+	 * hdmi_off_ready: both are set up (probe), so the helpers may touch them.
+	 */
+	bool hdmi_crtc_off;
+	bool hdmi_off_ready;
+	bool hdmi_off_unplug_disabled;
+	struct mutex hdmi_off_lock;
+	struct delayed_work hdmi_off_unplug_wq;
 	bool typec_follow_start;
 	bool typec_follow_retiring;
 	u64 typec_follow_gen;
@@ -1534,6 +1555,13 @@ struct apple_dcp {
 		struct delayed_work backlight_retry;
 		/* A firmware 27 panel's EDR ramp on a still frame (iomfb_edr_tick()) */
 		struct delayed_work edr_tick;
+		/*
+		 * A paced rate's timeline (iomfb_pace_hold()): when the next
+		 * swap is due to be shown, and when the last one was.
+		 */
+		struct hrtimer pace_timer;
+		ktime_t pace_next;
+		ktime_t last_complete;
 		unsigned long deadline;
 		unsigned int queued;
 		bool stopped;
@@ -1781,6 +1809,9 @@ void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
 s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
 bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits);
 bool dcp_has_panel(struct apple_dcp *dcp);
+bool dcp_paced_rates(struct apple_dcp *dcp);
+bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
+		       const struct drm_display_mode *new);
 extern int fw27_panel_boot_mode;
 extern int notify_clients_form;
 
@@ -1966,6 +1997,11 @@ void dcp_indicator_release(struct apple_dcp *dcp);
 int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
 			       struct drm_plane *plane);
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
+bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
+				struct drm_framebuffer *slot_fb);
+void dcp_indicator_swap_complete(struct apple_dcp *dcp);
+void dcp_indicator_swap_abort(struct apple_dcp *dcp);
+void dcp_indicator_swap_reset(struct apple_dcp *dcp);
 void dcp_indicator_display_resumed(struct apple_dcp *dcp);
 extern const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
 

@@ -43,6 +43,8 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
+#include <kunit/visibility.h>
+
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-event.h>
@@ -1867,6 +1869,29 @@ static int apr_fill_raw_decode_frame(struct apr_ctx *ctx,
 	return 0;
 }
 
+static const struct v4l2_event apr_eos = {
+	.type = V4L2_EVENT_EOS,
+};
+
+/*
+ * Prepare an empty CAPTURE buffer to end a drain or resolution change.
+ * Because the queues use V4L2_BUF_FLAG_TIMESTAMP_COPY, vb2 does not clear
+ * timestamp, copied_timestamp, timecode, field, or previous frame flags on a
+ * recycled buffer.
+ */
+void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst)
+{
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+	dst->vb2_buf.timestamp = 0;
+	dst->vb2_buf.copied_timestamp = 0;
+	memset(&dst->timecode, 0, sizeof(dst->timecode));
+	dst->field = V4L2_FIELD_NONE;
+	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+			V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
+}
+EXPORT_SYMBOL_IF_KUNIT(apr_reset_empty_last_buf);
+
 /*
  * Give a job's buffers back to vb2. Safe in interrupt context. Not inlined,
  * so ftrace can time completions against apr_device_run and apr_irq.
@@ -1899,10 +1924,8 @@ static noinline void apr_complete(struct apr_dev *apr, struct apr_job *job)
 	dst->sequence = job->sequence;
 	dst->flags |= V4L2_BUF_FLAG_KEYFRAME;
 	if (v4l2_m2m_is_last_draining_src_buf(m2m, src)) {
-		static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
-
 		dst->flags |= V4L2_BUF_FLAG_LAST;
-		v4l2_event_queue_fh(&ctx->fh, &eos);
+		v4l2_event_queue_fh(&ctx->fh, &apr_eos);
 		v4l2_m2m_mark_stopped(m2m);
 	}
 	v4l2_m2m_buf_done(src, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
@@ -2236,8 +2259,7 @@ static void apr_decode_resolution_change(struct apr_ctx *ctx,
 	/* A query after the event sees the new format. */
 	v4l2_event_queue_fh(&ctx->fh, &apr_source_change);
 	if (!WARN_ON(!dst)) {
-		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
-		dst->field = V4L2_FIELD_NONE;
+		apr_reset_empty_last_buf(dst);
 		dst->flags |= V4L2_BUF_FLAG_LAST;
 		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
 	}
@@ -2824,7 +2846,9 @@ static int apr_stop_cmd(struct file *file, struct apr_ctx *ctx, void *cmd)
 {
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct apr_dev *apr = ctx->apr;
+	struct vb2_v4l2_buffer *dst;
 	unsigned long flags;
+	bool was_stopped, emit_eos;
 	int ret;
 
 	for (;;) {
@@ -2835,9 +2859,19 @@ static int apr_stop_cmd(struct file *file, struct apr_ctx *ctx, void *cmd)
 		spin_unlock_irqrestore(&apr->hw_lock, flags);
 		wait_event(apr->idle_wq, !atomic_read(&ctx->inflight));
 	}
+	was_stopped = v4l2_m2m_has_stopped(m2m);
+	if (!was_stopped && !m2m->is_draining &&
+	    !v4l2_m2m_num_src_bufs_ready(m2m)) {
+		dst = v4l2_m2m_next_dst_buf(m2m);
+		if (dst)
+			apr_reset_empty_last_buf(dst);
+	}
 	ret = ctx->decode ? v4l2_m2m_decoder_cmd(file, m2m, cmd) :
 			    v4l2_m2m_encoder_cmd(file, m2m, cmd);
+	emit_eos = !ret && !was_stopped && v4l2_m2m_has_stopped(m2m);
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
+	if (emit_eos)
+		v4l2_event_queue_fh(&ctx->fh, &apr_eos);
 	return ret;
 }
 
@@ -3067,35 +3101,45 @@ static void apr_decode_source_change(struct apr_ctx *ctx,
 static void apr_buf_queue(struct vb2_buffer *vb)
 {
 	struct apr_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+	unsigned long flags;
+	bool emit_eos = false;
 
 	if (ctx->decode && V4L2_TYPE_IS_OUTPUT(vb->type))
 		apr_decode_source_change(ctx, vbuf);
+	spin_lock_irqsave(&ctx->apr->hw_lock, flags);
 	if (!V4L2_TYPE_IS_OUTPUT(vb->type) &&
 	    vb2_is_streaming(vb->vb2_queue) &&
-	    v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx)) {
-		vb2_set_plane_payload(vb, 0, 0);
-		vbuf->field = V4L2_FIELD_NONE;
-		v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
-		return;
+	    v4l2_m2m_dst_buf_is_last(m2m)) {
+		apr_reset_empty_last_buf(vbuf);
+		v4l2_m2m_last_buffer_done(m2m, vbuf);
+		emit_eos = true;
+	} else {
+		v4l2_m2m_buf_queue(m2m, vbuf);
 	}
-	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
+	spin_unlock_irqrestore(&ctx->apr->hw_lock, flags);
+	if (emit_eos)
+		v4l2_event_queue_fh(&ctx->fh, &apr_eos);
 }
 
 static int apr_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct apr_ctx *ctx = vb2_get_drv_priv(q);
 
-	if (V4L2_TYPE_IS_OUTPUT(q->type) && !ctx->decode) {
-		if (ctx->raw->is444 != apr_profile_is_444(v4l2_ctrl_g_ctrl(ctx->profile))) {
-			struct vb2_v4l2_buffer *vbuf;
+	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+		if (!ctx->decode) {
+			if (ctx->raw->is444 !=
+			    apr_profile_is_444(v4l2_ctrl_g_ctrl(ctx->profile))) {
+				struct vb2_v4l2_buffer *vbuf;
 
-			while ((vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)))
-				v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_QUEUED);
-			return -EINVAL;
+				while ((vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)))
+					v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_QUEUED);
+				return -EINVAL;
+			}
+			ctx->stream_profile = v4l2_ctrl_g_ctrl(ctx->profile);
+			v4l2_ctrl_grab(ctx->profile, true);
 		}
-		ctx->stream_profile = v4l2_ctrl_g_ctrl(ctx->profile);
-		v4l2_ctrl_grab(ctx->profile, true);
 		ctx->sequence = 0;
 	}
 	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
@@ -3105,7 +3149,9 @@ static int apr_start_streaming(struct vb2_queue *q, unsigned int count)
 static void apr_stop_streaming(struct vb2_queue *q)
 {
 	struct apr_ctx *ctx = vb2_get_drv_priv(q);
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf;
+	bool was_stopped;
 
 	/*
 	 * The engine still owns this context's jobs in the ring. The m2m core
@@ -3115,8 +3161,8 @@ static void apr_stop_streaming(struct vb2_queue *q)
 	wait_event(ctx->apr->idle_wq, !atomic_read(&ctx->inflight));
 	for (;;) {
 		vbuf = V4L2_TYPE_IS_OUTPUT(q->type) ?
-			v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx) :
-			v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+			v4l2_m2m_src_buf_remove(m2m) :
+			v4l2_m2m_dst_buf_remove(m2m);
 		if (!vbuf)
 			break;
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
@@ -3124,14 +3170,18 @@ static void apr_stop_streaming(struct vb2_queue *q)
 	/* Restarting CAPTURE ends a resolution change. */
 	if (!V4L2_TYPE_IS_OUTPUT(q->type))
 		WRITE_ONCE(ctx->drc_pending, false);
-	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, q);
+	was_stopped = v4l2_m2m_has_stopped(m2m);
+	if (V4L2_TYPE_IS_OUTPUT(q->type) && m2m->is_draining) {
+		vbuf = v4l2_m2m_next_dst_buf(m2m);
+		if (vbuf)
+			apr_reset_empty_last_buf(vbuf);
+	}
+	v4l2_m2m_update_stop_streaming_state(m2m, q);
 	if (V4L2_TYPE_IS_OUTPUT(q->type) && !ctx->decode)
 		v4l2_ctrl_grab(ctx->profile, false);
-	if (V4L2_TYPE_IS_OUTPUT(q->type) && v4l2_m2m_has_stopped(ctx->fh.m2m_ctx)) {
-		static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
-
-		v4l2_event_queue_fh(&ctx->fh, &eos);
-	}
+	if (V4L2_TYPE_IS_OUTPUT(q->type) && !was_stopped &&
+	    v4l2_m2m_has_stopped(m2m))
+		v4l2_event_queue_fh(&ctx->fh, &apr_eos);
 }
 
 static const struct vb2_ops apr_qops = {

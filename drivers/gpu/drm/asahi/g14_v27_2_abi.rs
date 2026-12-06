@@ -34,6 +34,20 @@ pub(crate) fn queue_head(
     Ok((write + count) % capacity)
 }
 
+/// Whether the retired cursor has passed a tracked target before the head.
+/// Calls must track targets over fewer than `capacity` new entries.
+pub(crate) fn render_cursor_reached(capacity: u32, head: u32, retired: u32, target: u32)
+    -> Result<bool, QueueError>
+{
+    if !(2..=u32::from(u16::MAX)).contains(&capacity)
+        || head >= capacity || retired >= capacity || target >= capacity
+    {
+        return Err(QueueError::Geometry);
+    }
+    let to_head = |index| (head + capacity - index) % capacity;
+    Ok(to_head(retired) <= to_head(target))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GrowRequest {
     pub(crate) vm: u32,
@@ -2040,6 +2054,15 @@ mod tests {
         assert_eq!(queue_head(8, 7, 2, 2), Ok(1));
         assert_eq!(queue_head(8, 7, 2, 3), Err(QueueError::Full));
         assert_eq!(queue_head(8, 7, 0, 1), Err(QueueError::Full));
+    }
+
+    #[test]
+    fn render_retirement_can_pass_an_earlier_target_across_wrap() {
+        for (retired, reached) in [(5, false), (6, true), (7, true), (0, true), (1, true)] {
+            assert_eq!(render_cursor_reached(8, 1, retired, 6), Ok(reached));
+        }
+        assert_eq!(render_cursor_reached(8, 1, 7, 1), Ok(false));
+        assert_eq!(render_cursor_reached(8, 1, 8, 1), Err(QueueError::Geometry));
     }
 
     #[test]

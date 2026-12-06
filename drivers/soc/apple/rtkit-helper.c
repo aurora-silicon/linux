@@ -219,8 +219,8 @@ static void __iomem *apple_rtkit_helper_map_dram(struct apple_rtkit_helper *help
 #endif
 	/* DVA == PA is part of this retained-bypass handoff contract. */
 	if (!apple_rtkit_helper_reserved(helper->dev->of_node, res))
-		return ERR_PTR(-EINVAL);
-	return devm_ioremap(helper->dev, res->start, resource_size(res)) ?: ERR_PTR(-ENOMEM);
+		return IOMEM_ERR_PTR(-EINVAL);
+	return devm_ioremap(helper->dev, res->start, resource_size(res)) ?: IOMEM_ERR_PTR(-ENOMEM);
 }
 
 static int apple_rtkit_helper_inherit_buffers(

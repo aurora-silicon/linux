@@ -148,6 +148,9 @@ properties:
 
   operating-points-v2: true
 
+  "#cooling-cells":
+    const: 2
+
   apple,csafr-min-sram-microvolt:
     maxItems: 1
     description: Loader-filled SRAM voltage floor for the CS and AFR domains.
