@@ -439,3 +439,9 @@
 		status = "disabled";
 	};
 };
+
+/* Standard SPI chip-select timing for the Mesa Touch ID sensor (stays disabled on desktops). */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+};

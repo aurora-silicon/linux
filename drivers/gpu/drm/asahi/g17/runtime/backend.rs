@@ -142,10 +142,11 @@ impl Backend {
         // may have closed this queue on its client's behalf already (`Firmware::close_failed_owners`),
         // and its teardown entry may be released and reclaimed since. Closing it again would
         // release its scheduler twice.
+        let mut retained = false;
         if !self.context.is_closed() {
             // Retain a published scheduler before a never-kicked physical graph is
             // removed. The teardown entry owns its root until control consumption.
-            firmware
+            retained = firmware
                 .queues
                 .teardown
                 .close(&self.context, super::now_ns())?;
@@ -163,6 +164,12 @@ impl Backend {
         let reserve = firmware.queues.close_reserve(self.owner);
         drop(state);
         drop(reserve);
+        // Both schedulers are gone, so the firmware cannot see a context it has not seen yet.
+        // Its identities return with the queue's admission, not after the jobs that the
+        // closing entities cancelled: those wait for their inputs before they are freed.
+        if !retained {
+            self.context.release_unpublished();
+        }
         // Its idle channel, or its slot and never-published QID, is free.
         self.shared.channels.notify();
         self.shared.queue_events();

@@ -637,6 +637,8 @@
 				reg = <0>;
 				spi-max-frequency = <8000000>;
 				spi-cpha;
+				spi-cs-setup-delay-ns = <20>;
+				spi-cs-hold-delay-ns = <20>;
 				status = "disabled";
 			};
 		};

@@ -3197,10 +3197,21 @@ mod busy_coalesce_scope {
         assert_eq!(h.defer_busy_coalesce(425_000), None);
         h.engine.flights.pop();
 
+        // Same-queue interleaved render active alongside computes bypasses compute coalescing.
+        let r_same = mk_job(&vm1, &q1, true, 1, [None, None]);
+        h.engine.flights.push(Flight { job: r_same, computes: 0, renders: 1, compute_pipe: 0, published_ns: 415_000, doomed: false, recovery_suspect: false, initbm: false });
+        assert_eq!(h.defer_busy_coalesce(430_000), None);
+        h.engine.flights.pop();
+
         // A render with queue_active == 2 coalesces up to K=6 passes before flushing.
         let r1 = mk_job(&vm1, &q1, true, 1, [None, None]);
         h.engine.flights = vec![Flight { job: r1, computes: 0, renders: 2, compute_pipe: 0, published_ns: 490_000, doomed: false, recovery_suspect: false, initbm: false }];
         h.engine.pending = vec![mk_job(&vm1, &q1, true, 3, [Some(2), None])];
+        assert_eq!(h.defer_busy_coalesce(500_000), Some(18));
+        // Same-queue interleaved compute active alongside renders bypasses render coalescing.
+        h.engine.flights.push(Flight { job: c1.clone(), computes: 1, renders: 0, compute_pipe: 0, published_ns: 495_000, doomed: false, recovery_suspect: false, initbm: false });
+        assert_eq!(h.defer_busy_coalesce(501_000), None);
+        h.engine.flights.pop();
         assert_eq!(h.defer_busy_coalesce(500_000), Some(18));
         for seq in 4..=7 {
             h.engine.pending.push(mk_job(&vm1, &q1, true, seq, [Some(seq - 1), None]));
