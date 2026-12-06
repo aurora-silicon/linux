@@ -540,7 +540,6 @@ static int dcp_v27_step(struct dcp_v27_sleep *s, const char *what, int ret)
  * crossbar output). The processor then sleeps as an idle one. The port controller's state
  * brings the display back after the wake as a newly plugged one.
  *
- * Without a Type-C route, release a stale RemotePort left by a fixed HDMI unplug.
  * Returns 1 if a display was released, 0 if there was none, or the error that refuses the
  * sleep.
  */
@@ -575,7 +574,7 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 		return ret;
 	}
 	if (!ret)
-		return dcp->s2r_hdmi_irq_disabled ? dcp_hdmi_release_stale(dcp) : 0;
+		return 0;
 
 	dcp->sleep_v27->ext_torn = true;
 	WRITE_ONCE(dcp->sleep_v27_torn, true);
@@ -887,24 +886,25 @@ static void dcp_v27_ext_watch_cancel(void *data)
 static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
 {
 	struct apple_connector *hdmi = dcp->fixed_connector;
+	s64 edges;
+	int hpd;
 
 	if (!dcp->hdmi_hpd)
 		return;
 
-	if (gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0) {
-		/* A monitor entering standby can drop HPD for a full second. */
-		if (READ_ONCE(dcp->hdmi_crtc_off) && hdmi && READ_ONCE(hdmi->connected) &&
-		    !READ_ONCE(dcp->active_typec_route)) {
-			queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
-					   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+	scoped_guard(mutex, &dcp->hdmi_off_lock) {
+		hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		if (hpd > 0) {
+			dcp_hdmi_off_set_unplug(dcp, false);
+		} else if (!hpd && dcp->hdmi_crtc_off && hdmi && READ_ONCE(hdmi->connected) &&
+			   !READ_ONCE(dcp->active_typec_route)) {
+			dcp_hdmi_off_set_unplug(dcp, true);
 			return;
 		}
-
-		/* An active converter can pulse low. Recheck under the fabric lock. */
-		if (READ_ONCE(dcp->dptxport[0].connected))
-			fsleep(DCP_HDMI_IRQ_HPD_MAX_NS / NSEC_PER_USEC);
-		dcp_hdmi_unplugged_in_sleep(dcp);
 	}
+	/* The sample after unmask can distinguish two converter pulses. */
+	if (!hpd && dcp_hdmi_qualify_low(dcp, false, &edges))
+		dcp_hdmi_release_low(dcp, false, edges);
 
 	dcp_hdmi_replay_plug(dcp);
 }
@@ -1754,6 +1754,9 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
 	if (dcp_v27_external(dcp) && t6050_ext_sleep) {
+		s64 edges;
+		bool stale = dcp_hdmi_qualify_low(dcp, true, &edges);
+
 		/*
 		 * The pulse timer can wake the IRQ thread even after disable_irq().
 		 * Leave the freezable HDMI work pending until firmware preparation:
@@ -1764,6 +1767,8 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 			dcp_hdmi_drain_pulse(dcp);
 		}
 		ret = dcp_v27_ext_release(dcp);
+		if (!ret && stale)
+			ret = dcp_hdmi_release_low(dcp, true, edges);
 		if (ret < 0)
 			return ret;
 		if (ret) {

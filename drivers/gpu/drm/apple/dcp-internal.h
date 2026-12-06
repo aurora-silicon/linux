@@ -1533,6 +1533,7 @@ struct apple_dcp {
 	bool hdmi_crtc_off;
 	bool hdmi_off_ready;
 	bool hdmi_off_unplug_disabled;
+	bool hdmi_off_unplug_armed;
 	struct mutex hdmi_off_lock;
 	struct delayed_work hdmi_off_unplug_wq;
 	bool typec_follow_start;
@@ -1576,6 +1577,7 @@ struct apple_dcp {
 	struct apple_connector *fixed_connector;
 	struct apple_connector *typec_connector;
 	int hdmi_hpd_irq;
+	atomic64_t hdmi_hpd_edges;
 
 	/* H17P policy shared by backlight, commit, and reply workers. */
 	struct {
@@ -1848,6 +1850,7 @@ void dcp_platform_shutdown(struct platform_device *pdev);
 void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);
 void dcp_swap_watchdog(struct work_struct *work);
+bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected);
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);

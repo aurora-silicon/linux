@@ -5929,10 +5929,38 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 /* A rise during the firmware release can reach the IRQ while the port still looks live. */
 static void dcp_hdmi_replay_plug(struct apple_dcp *dcp)
 {
+	guard(mutex)(&dcp->hdmi_off_lock);
 	if (dcp->hdmi_hpd_irq && !READ_ONCE(dcp->s2r_hdmi_irq_disabled) &&
 	    !READ_ONCE(dcp->dptxport[0].connected) &&
 	    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
 		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
+}
+
+/* The first low owns the deadline. A high retires it even if its worker has started. */
+static void dcp_hdmi_off_set_unplug(struct apple_dcp *dcp, bool unplug)
+{
+	lockdep_assert_held(&dcp->hdmi_off_lock);
+	if (unplug == dcp->hdmi_off_unplug_armed)
+		return;
+
+	dcp->hdmi_off_unplug_armed = unplug;
+	if (unplug)
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_off_unplug_wq,
+				   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+	else
+		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+}
+
+bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected)
+{
+	if (!READ_ONCE(dcp->hdmi_crtc_off))
+		return false;
+
+	guard(mutex)(&dcp->hdmi_off_lock);
+	if (!dcp->hdmi_crtc_off)
+		return false;
+	dcp_hdmi_off_set_unplug(dcp, !connected);
+	return !connected;
 }
 
 /*
@@ -5946,16 +5974,22 @@ static bool dcp_hdmi_off_report_unplug(struct apple_dcp *dcp)
 
 	/* Against dcp_hdmi_off_hold_end(): a wake or a new attachment wins outright. */
 	guard(mutex)(&dcp->hdmi_off_lock);
-	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd)
+	/* A newer low can already have queued its own deadline behind this worker. */
+	if (!dcp->hdmi_off_unplug_armed || delayed_work_pending(&dcp->hdmi_off_unplug_wq))
 		return false;
+	if (!dcp->hdmi_crtc_off || READ_ONCE(dcp->active_typec_route) || !dcp->hdmi_hpd) {
+		dcp->hdmi_off_unplug_armed = false;
+		return false;
+	}
 	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	if (hpd < 0) {
 		/* HPD unknown is not HPD high: look again rather than lose the held unplug. */
 		dev_dbg(dcp->dev, "held HDMI unplug: HPD read failed (%d), checking again\n", hpd);
-		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
+		queue_delayed_work(system_freezable_wq, &dcp->hdmi_off_unplug_wq,
 				   msecs_to_jiffies(DCP_HDMI_OFF_RETRY_MS));
 		return false;
 	}
+	dcp->hdmi_off_unplug_armed = false;
 	if (hpd)
 		return false;
 	/* The hold belongs to the HDMI attachment, never to whatever dcp->connector is now. */
@@ -5972,10 +6006,11 @@ static void dcp_hdmi_off_unplug_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
 					     hdmi_off_unplug_wq);
+	s64 edges;
 
 	/* Drop hdmi_off_lock before taking the fabric lock to release the port. */
 	if (dcp_hdmi_off_report_unplug(dcp) && dcp->v27_sleep_transport &&
-	    dcp_hdmi_release_stale(dcp) > 0)
+	    dcp_hdmi_qualify_low(dcp, true, &edges) && dcp_hdmi_release_low(dcp, true, edges) > 0)
 		dcp_hdmi_replay_plug(dcp);
 }
 
@@ -5988,9 +6023,9 @@ void dcp_hdmi_off_hold_end(struct apple_dcp *dcp)
 {
 	if (!dcp->hdmi_off_ready)
 		return;
-	scoped_guard(mutex, &dcp->hdmi_off_lock)
-		WRITE_ONCE(dcp->hdmi_crtc_off, false);
-	cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+	guard(mutex)(&dcp->hdmi_off_lock);
+	WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	dcp_hdmi_off_set_unplug(dcp, false);
 }
 
 /*
@@ -6002,7 +6037,7 @@ static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
 {
 	if (!dcp->hdmi_off_ready || dcp->hdmi_off_unplug_disabled)
 		return;
-	WRITE_ONCE(dcp->hdmi_crtc_off, false);
+	dcp_hdmi_off_hold_end(dcp);
 	disable_delayed_work_sync(&dcp->hdmi_off_unplug_wq);
 	dcp->hdmi_off_unplug_disabled = true;
 }
@@ -11490,16 +11525,18 @@ static int dcp_s2r_stop_crashed(struct apple_dcp *dcp)
 static void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 {
 	if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
+		/* Finish any software replay before draining the IRQ thread. */
+		scoped_guard(mutex, &dcp->hdmi_off_lock)
+			WRITE_ONCE(dcp->s2r_hdmi_irq_disabled, true);
 		disable_irq(dcp->hdmi_hpd_irq);
-		dcp->s2r_hdmi_irq_disabled = true;
 	}
 }
 
 static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
 {
 	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled) {
-		dcp->s2r_hdmi_irq_disabled = false;
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
+		WRITE_ONCE(dcp->s2r_hdmi_irq_disabled, false);
 	}
 }
 

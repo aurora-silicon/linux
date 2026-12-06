@@ -36,7 +36,7 @@ MUTATIONS = {
                     '\tif (dcp->external_native) {\n',
                     '\tif (false && dcp->external_native) {\n'),
     # Release on a failed GPIO read, which cannot establish absence.
-    'gpio-error': ('release',
+    'gpio-error': ('low',
                    'gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)',
                    'gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)'),
     # Release the HDMI connector while a Type-C display owns the pipeline.
@@ -97,6 +97,9 @@ HARNESS = r'''
 #include <stdbool.h>
 #include <stdio.h>
 #define READ_ONCE(x) (x)
+typedef long long s64;
+#define atomic64_read(p) (*(p))
+#define smp_rmb() ((void)0)
 #define dev_info(...) ((void)0)
 struct device { int unused; };
 struct gpio_desc { int level; };
@@ -109,6 +112,7 @@ struct apple_dcp {
 	struct dptx_port dptxport[1];
 	struct gpio_desc *hdmi_hpd;
 	int hdmi_hpd_irq;
+	s64 hdmi_hpd_edges;
 	bool external_native;
 };
 static unsigned hpd_events, disconnects, fabric_unplugs, irq_off;
@@ -281,6 +285,7 @@ def main():
     fabric = (ROOT / FABRIC).read_text()
     parts = {
         'dcp': source,
+        'low': function(fabric, 'dcp_hdmi_low_unchanged'),
         'release': function(fabric, 'dcp_hdmi_release_unplugged_locked'),
         'suspend': function(fabric, 'dcp_hdmi_suspend'),
         'resume': function(fabric, 'dcp_hdmi_unplugged_in_sleep'),
@@ -300,7 +305,7 @@ def main():
 
     suspend = function(parts['dcp'], 'dcp_platform_suspend')
     hdmi = block(suspend, suspend.index('\tif (dcp->hdmi_hpd_irq) {\n\t\tdisable_irq'))
-    code = (HARNESS + parts['release'] + '\n' + parts['suspend'] + '\n' +
+    code = (HARNESS + parts['low'] + '\n' + parts['release'] + '\n' + parts['suspend'] + '\n' +
             parts['resume'] + CHECKS.replace('SUSPEND', hdmi))
 
     with tempfile.TemporaryDirectory() as directory:

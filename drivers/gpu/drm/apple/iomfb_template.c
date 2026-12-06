@@ -3391,16 +3391,12 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	 * reporting the unplug cannot postpone it; HPD coming back ends that hold, and the next
 	 * unplug starts its own.
 	 */
-	if (!(*connected) && READ_ONCE(dcp->hdmi_crtc_off)) {
+	if (dcp_hdmi_off_hotplug(dcp, *connected)) {
 		dev_dbg(dcp->dev, "cb_hotplug() holding unplug of powered-off HDMI output\n");
 		dcp_mode_invalidate(&dcp->mode_state);
 		schedule_work(&dcp->vblank_wq);
-		queue_delayed_work(system_dfl_wq, &dcp->hdmi_off_unplug_wq,
-				   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
 		return;
 	}
-	if (*connected && READ_ONCE(dcp->hdmi_crtc_off))
-		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
 	/*
 	 * T6040 S2R: the unplug an external output reports when its link and pipe go down for
 	 * the sleep. The display is still there, and the link work after the wake brings it
