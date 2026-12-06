@@ -206,6 +206,59 @@ static bool t8112_lab_slp_ddr;
 module_param_named(lab_slp_ddr, t8112_lab_slp_ddr, bool, 0444);
 MODULE_PARM_DESC(lab_slp_ddr, "LAB linux#4226: T8112 votes SLP_DDR (DRAM up) through every sleep");
 
+/*
+ * LAB (linux#4226): with lab_dump, the end of the commit writes every power word still on to
+ * PMU scratch 0x8400 (0x5a, count, then index + low byte per word; aon words index | 0x80).
+ * With lab_observe_ms, the boot core waits that long after the commit, then writes the
+ * clusters, the commit word, the CPU power gates and the wake status to 0x8380 (0x6b first).
+ */
+static bool t8112_lab_dump;
+module_param_named(lab_dump, t8112_lab_dump, bool, 0444);
+static unsigned int t8112_lab_observe_ms;
+module_param_named(lab_observe_ms, t8112_lab_observe_ms, uint, 0444);
+
+static void t8112_lab_pmu(struct apple_sleep *s, u16 reg, u8 v)
+{
+	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, reg, v);
+}
+
+static void t8112_lab_pmu32(struct apple_sleep *s, u16 reg, u32 v)
+{
+	int i;
+
+	for (i = 0; i < 4; i++)
+		t8112_lab_pmu(s, reg + i, v >> (8 * i));
+}
+
+static void t8112_lab_dump_ps(struct apple_sleep *s)
+{
+	const struct apple_sleep_words *all = &s->soc->ps_all, *aon = &s->soc->ps_aon_all;
+	u16 at = 0x8402;
+	u8 n = 0;
+	int i;
+	u32 v;
+
+	t8112_lab_pmu(s, 0x8400, 0);
+	for (i = 0; i < all->count && at < 0x84fe; i++) {
+		v = readl(s->ps + all->offset[i]);
+		if (!FIELD_GET(PS_ACTUAL, v))
+			continue;
+		t8112_lab_pmu(s, at++, i);
+		t8112_lab_pmu(s, at++, v & 0xff);
+		n++;
+	}
+	for (i = 0; i < aon->count && at < 0x84fe; i++) {
+		v = readl(s->ps_aon + aon->offset[i]);
+		if (!FIELD_GET(PS_ACTUAL, v))
+			continue;
+		t8112_lab_pmu(s, at++, 0x80 | i);
+		t8112_lab_pmu(s, at++, v & 0xff);
+		n++;
+	}
+	t8112_lab_pmu(s, 0x8401, n);
+	t8112_lab_pmu(s, 0x8400, 0x5a);
+}
+
 static void __iomem *t8112_map(struct apple_sleep *s, const char *name, struct resource *out)
 {
 	struct device_node *np = s->dev->of_node;
@@ -845,6 +898,10 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	/* Snapshot wake status before committing WFI (read-only). */
 	for (i = 0; i < s->soc->wake_words; i++)
 		t8112.wake_entry[i] = readl(s->wake + s->soc->wake_status + i * 4);
+	if (t8112_lab_dump)
+		t8112_lab_dump_ps(s);
+	if (t8112_lab_observe_ms)
+		t8112_lab_pmu(s, 0x8380, 0);
 
 	aic_sleep_ack();
 	dsb(sy);
@@ -852,8 +909,22 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 
 static void t8112_post_timer(struct apple_sleep *s)
 {
+	unsigned int ms = READ_ONCE(t8112_lab_observe_ms);
+	int i;
+
 	dsb(sy);
 	writel(1, s->commit);
+	if (!ms)
+		return;
+	mdelay(ms);
+	t8112_lab_pmu32(s, 0x8381, readl(s->cluster + T8112_CLUSTER_E));
+	t8112_lab_pmu32(s, 0x8385, readl(s->cluster + T8112_CLUSTER_P));
+	t8112_lab_pmu32(s, 0x8389, readl(s->commit));
+	t8112_lab_pmu32(s, 0x838d, readl(s->pwrgate + T8112_PWRGATE_E));
+	t8112_lab_pmu32(s, 0x8391, readl(s->pwrgate + T8112_PWRGATE_P));
+	for (i = 0; i < s->soc->wake_words && i < 8; i++)
+		t8112_lab_pmu32(s, 0x8395 + 4 * i, readl(s->wake + s->soc->wake_status + i * 4));
+	t8112_lab_pmu(s, 0x8380, 0x6b);
 }
 
 static void t8112_sleep_pre_commit(struct apple_sleep *s)
