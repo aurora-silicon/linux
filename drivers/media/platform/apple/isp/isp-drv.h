@@ -20,6 +20,7 @@
 
 #define APPLE_ISP_DEVICE_NAME "apple-isp"
 #define APPLE_ISP_CARD_NAME "FaceTime HD Camera"
+#define APPLE_ISP_DESK_CARD_NAME "Desk View Camera"
 
 #define ISP_MAX_CHANNELS      6
 #define ISP_IPC_MESSAGE_SIZE  64
@@ -292,6 +293,9 @@ struct apple_isp_hw {
 	 * reopen the camera, does not wait for another firmware start.
 	 */
 	unsigned int fw_idle_ms;
+
+	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
+	bool desk_view;
 };
 
 enum isp_sensor_id {
@@ -398,6 +402,7 @@ struct apple_isp {
 	u32 platform_id;
 	u32 temporal_filter;
 	u32 cam_connections_scheme;
+	bool center_stage;
 	struct isp_preset *presets;
 	int num_presets;
 	/* Read-only sensor configuration replies, cached before video registration. */
@@ -410,6 +415,7 @@ struct apple_isp {
 	unsigned int current_ch;
 
 	struct video_device vdev;
+	struct video_device desk_vdev;
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_ctrl_handler ctrl_handler;
@@ -422,6 +428,15 @@ struct apple_isp {
 	u32 frame_gain;
 	u32 frame_exposure_us;
 	struct vb2_queue vbq;
+	struct vb2_queue desk_vbq;
+	/* Active streaming queue (main or Desk View), under video_lock */
+	struct vb2_queue *active_vbq;
+	struct isp_preset desk_preset;
+	struct isp_format desk_fmt;
+	unsigned int desk_frame_rate;
+	bool has_desk_view;
+	bool desk_registered;
+	bool fw_desk_dirty;
 	struct mutex video_lock;
 	unsigned int sequence;
 	/* capture rate in frames per second, changes under video_lock */
@@ -606,9 +621,39 @@ static inline bool isp_has_p010(struct apple_isp *isp)
 	return false;
 }
 
+static inline bool isp_is_desk_queue(const struct apple_isp *isp,
+				     const struct vb2_queue *vq)
+{
+	return vq == &isp->desk_vbq;
+}
+
+static inline bool isp_stream_is_desk(const struct apple_isp *isp)
+{
+	return isp->active_vbq == &isp->desk_vbq;
+}
+
+static inline struct isp_format *isp_get_stream_format(struct apple_isp *isp)
+{
+	return isp_stream_is_desk(isp) ? &isp->desk_fmt :
+					 isp_get_current_format(isp);
+}
+
+static inline struct isp_format *isp_get_queue_format(struct apple_isp *isp,
+						      const struct vb2_queue *vq)
+{
+	return isp_is_desk_queue(isp, vq) ? &isp->desk_fmt :
+					    isp_get_current_format(isp);
+}
+
+static inline unsigned int isp_get_stream_frame_rate(const struct apple_isp *isp)
+{
+	return isp_stream_is_desk(isp) ? isp->desk_frame_rate :
+					 isp->frame_rate;
+}
+
 static inline bool isp_is_p010(struct apple_isp *isp)
 {
-	return isp_get_current_format(isp)->pixelformat == V4L2_PIX_FMT_P010;
+	return isp_get_stream_format(isp)->pixelformat == V4L2_PIX_FMT_P010;
 }
 
 static inline unsigned int isp_num_rendered(struct apple_isp *isp)

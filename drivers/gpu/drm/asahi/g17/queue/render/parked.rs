@@ -368,6 +368,7 @@ impl ParkedPair {
             displaced: None,
             replay,
             executed_generation: None,
+            heavy_run: 0,
             replay_since: None,
             context_update: true,
             executed: self.executed,

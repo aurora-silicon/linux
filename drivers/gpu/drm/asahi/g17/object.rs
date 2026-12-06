@@ -254,6 +254,23 @@ impl KernelObject {
         }
     }
 
+    /// Updates a typed view in place without clearing it first, before publishing the object to
+    /// the firmware.
+    ///
+    /// Every `KernelObject` starts zero-initialized, so callers that reuse a slot only need to
+    /// overwrite or clear fields that may hold data from an earlier publication or firmware write.
+    pub(crate) fn edit<T: kernel::transmute::FromBytes>(
+        &mut self,
+        offset: usize,
+        update: impl FnOnce(&mut T) -> Result,
+    ) -> Result {
+        let ptr = self.aligned::<T>(offset)?;
+        // SAFETY: The checked view lies within the exclusively borrowed object. `FromBytes`
+        // guarantees any bit pattern in the existing bytes is a valid `T` with no interior
+        // mutability, and the closure cannot retain the reference.
+        unsafe { update(&mut *ptr) }
+    }
+
     /// Returns a reference-counted kernel mapping of the object.
     pub(crate) fn kernel_map(&self) -> Result<shmem::VMapOwned<gem::AsahiObject>> {
         self.obj.gem.owned_vmap()
@@ -629,13 +646,16 @@ struct Retained {
     /// Return order: reuse takes the object returned longest ago.
     order: u64,
     /// Firmware progress after which the previous owner's references are gone
-    /// (see [`super::channel::control_fence`]). None waits for firmware stop.
-    fence: Option<u64>,
+    /// (see [`super::channel::control_fence`]).
+    fence: u64,
+    /// Cached queue records: reused only once a scheduler release published after `fence`
+    /// is consumed (see [`super::channel::release_witnessed`]).
+    flush: bool,
 }
 
 impl Retained {
-    fn ready(&self, witnessed: u64) -> bool {
-        self.fence.is_some_and(|fence| fence <= witnessed)
+    fn ready(&self, witnessed: u64, released: u64) -> bool {
+        if self.flush { released > self.fence } else { self.fence <= witnessed }
     }
 }
 
@@ -812,6 +832,7 @@ impl Pool {
         let family_index = family as usize;
         let begin = family_index * POOL_SLOTS;
         let witnessed = super::channel::control_witnessed();
+        let released = super::channel::release_witnessed();
         self.reap_deferred(witnessed);
         // On the A18 Pro a cached work state carries a ReturnMark, allocated before an entry is
         // taken so that a failure loses no returned object, and is never reused before its fence.
@@ -836,7 +857,7 @@ impl Pool {
                 }) else {
                     continue;
                 };
-                let ready = entry.ready(witnessed);
+                let ready = entry.ready(witnessed, released);
                 if oldest.is_none_or(|(_, order, best_ready)| {
                     (ready && !best_ready) || (ready == best_ready && entry.order < order)
                 }) {
@@ -946,10 +967,11 @@ impl Pool {
         let begin = family * POOL_SLOTS;
         inner.returns += 1;
         let order = inner.returns;
+        // The firmware writes cached queue records, and meeting their fence does not show that
+        // it no longer holds their lines. A release published after the fence does: it flushes
+        // the firmware data cache.
+        let flush = lease.family == Family::QueueState && lease.prefix != 0;
         let fence = match lease.family {
-            // Consuming a scheduler release does not invalidate firmware-cached queue
-            // records. Keep their mapping and pool reservation until both processors stop.
-            Family::QueueState if lease.prefix != 0 => None,
             // On the A18 Pro a work state's owner records how far its address reached the
             // firmware: one never named needs no fence, and one whose owner's release was
             // consumed with an empty work list is reused at once. One a record or command may
@@ -957,15 +979,15 @@ impl Pool {
             Family::WorkState if self.after_release => {
                 let (class, fence) = ReturnMark::fence(lease.mark.as_deref());
                 inner.work_returns[class] += 1;
-                Some(fence)
+                fence
             }
             // These families come back only after their owner's release was consumed, or
             // unseen by the firmware.
             Family::Descriptor | Family::QueueState | Family::QueueConfig if self.after_release => {
-                Some(super::channel::control_published())
+                super::channel::control_published()
             }
             // Scheduler pages, and every family on the other GPUs.
-            _ => Some(super::channel::control_fence()),
+            _ => super::channel::control_fence(),
         };
         for slot in &mut inner.returned[begin..begin + POOL_SLOTS] {
             if slot.is_none() {
@@ -976,6 +998,7 @@ impl Pool {
                     poisoned: lease.poisoned,
                     order,
                     fence,
+                    flush,
                 });
                 return;
             }
@@ -1146,18 +1169,20 @@ impl Pool {
     pub(crate) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         let inner = self.inner.lock();
         let witnessed = super::channel::control_witnessed();
+        let released = super::channel::release_witnessed();
+        let waiting = |entry: &&Retained| !entry.ready(witnessed, released);
         for family in 0..POOL_FAMILIES {
             let entries = &inner.returned[family * POOL_SLOTS..(family + 1) * POOL_SLOTS];
             writeln!(f, concat!("cached_objects_{} used={} total={} returned={} poisoned={} ",
                                 "waiting={} overruns={} uncached={}"),
                      family, inner.reserved[family], POOL_SLOTS, entries.iter().flatten().count(),
                      entries.iter().flatten().filter(|entry| entry.poisoned).count(),
-                     entries.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
+                     entries.iter().flatten().filter(waiting).count(),
                      inner.fence_overruns[family], inner.uncached[family])?;
         }
         writeln!(f, "cached_object_bytes used={} total={}", inner.bytes, POOL_BYTES)?;
         writeln!(f, "cached_objects_fenced waiting={} overruns={}",
-                 inner.returned.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
+                 inner.returned.iter().flatten().filter(waiting).count(),
                  inner.fence_overruns.iter().sum::<u64>())?;
         writeln!(f, "workstate_returns unseen={} released={} strict={}",
                  inner.work_returns[RETURN_UNSEEN], inner.work_returns[RETURN_RELEASED],

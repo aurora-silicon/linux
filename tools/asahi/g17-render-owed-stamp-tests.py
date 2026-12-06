@@ -181,6 +181,7 @@ def fixture():
         'pub(crate) fn take_retired_binding(',
     ])
 
+    front_untouched_fn = item(render_src, 'fn front_untouched_from(')
     settle_fn = item(settle_src, 'pub(super) fn fail_render_packet(').replace('pub(super) ', '', 1)
     registry_fns = '\n'.join(
         item(rt_render_src, sig).replace('pub(in crate::g17) ', '', 1)
@@ -260,6 +261,10 @@ mod module_parameters {
 
 mod g17 {
     pub(crate) fn now_ns() -> u64 { crate::now_ns() }
+    pub(crate) mod pairs {
+        pub(crate) fn render_heavy_run(run: u8, _start: u64, _end: u64) -> u8 { run }
+        pub(crate) fn sustained(_run: u8) -> bool { false }
+    }
     pub(crate) mod completion {
 ''' + line(completion_src, 'pub(crate) const MAX_REPLAYS:') + r'''
     }
@@ -442,6 +447,8 @@ impl Context {
     fn inc_render_active(&self) {}
     fn dec_render_active(&self) {}
     fn vm(&self) -> &Vm { &self.vm }
+    // No closed failed context awaits its kill in these cases (`Context::kill_pending`).
+    fn kill_pending(&self) -> bool { false }
     fn id(&self) -> u32 { self.id }
 }
 
@@ -508,6 +515,7 @@ impl RenderMemory {
         let [start, end] = self.pass(ordinal)?;
         Ok([start, start, start, end])
     }
+    fn mark_auxiliary_dirty(&mut self) {}
 }
 
 mod observation {
@@ -527,6 +535,7 @@ use observation::snapshot;
 
 pub trait Host {
 ''' + render_lock_fn + r'''
+    fn note_render_sustained(&mut self, _slot: u8, _sustained: bool) {}
     fn epoch(&self) -> Result<(u64, u32)>;
     fn generation(&self) -> u64;
     fn stamps(&self, qids: [u8; 2]) -> Result<[u32; 2]>;
@@ -640,6 +649,7 @@ pub struct Pair {
     free_list: FreeList,
     terminal: Option<(Arc<VmStatus>, Error)>,
     executed_generation: Option<u64>,
+    heavy_run: u8,
     drain_failures: u32,
     drain_retry_at: u64,
     context_update: bool,
@@ -665,6 +675,7 @@ impl Pair {
     }
 ''' + obs_methods + '\n' + pair_methods + r'''
 }
+''' + front_untouched_fn + r'''
 
 pub struct BorrowedDeps(Vec<Arc<Packet>>);
 impl BorrowedDeps {
@@ -845,6 +856,7 @@ mod tests {
             free_list: FreeList { id: 1, counters: Cell::new([0, 0]) },
             terminal: None,
             executed_generation: None,
+            heavy_run: 0,
             drain_failures: 0,
             drain_retry_at: 0,
             context_update: false,
@@ -986,7 +998,7 @@ mod tests {
             "executed-unstamped quarantined pair must not leak blocker_failed=1");
 
         // Cross-VM timeout attribution sees no blocker behind an executed-unstamped pair.
-        let own = Head { vm: 69959, published: 200, finished: false, failed: false, excused: false };
+        let own = Head { vm: 69959, published: 200, finished: false, failed: false, excused: false, kill_pending: false };
         let excuse = Excuse { used: 0, limit: 15 };
         let verdict = attribute(own, 0, excuse, pair.timeout_head().into_iter());
         assert_eq!(verdict.blocker, None);
@@ -1182,6 +1194,10 @@ mod tests {
             "fail_render_packet must exit on retired_held(p1) without a second timeout report: {:?}", warns);
         assert!(warns[0].contains("render timeout slot 5 ordinal 11"),
             "real report_timeout must inspect unretired ordinal 11, got: {:?}", warns);
+        assert!(warns[0].contains("work state pending"),
+            "real report_timeout must log undrained work state, got: {:?}", warns);
+        assert!(warns[0].contains("outer published, flist pending"),
+            "real report_timeout must log outer_published and flist_completed, got: {:?}", warns);
 
         // p1 retired on its pass record; pair is NOT quarantined; p2 is untouched; VM NOT poisoned!
         assert_eq!(p1.completion.result(), Some(Ok([210, 210, 210, 300])));
@@ -1210,6 +1226,14 @@ mod tests {
         assert_eq!(p2.completion.result(), Some(Err(ETIMEDOUT)));
         assert_eq!(p1.completion.signal_count(), 1, "owed p1 keeps its Ok result");
         assert_eq!(*status.recorded.borrow(), vec![ETIMEDOUT]);
+        let warns = take_warns();
+        assert_eq!(warns.len(), 1, "p2 timeout must report once: {:?}", warns);
+        assert!(warns[0].contains("render timeout slot 5 ordinal 12"),
+            "p2 timeout must inspect ordinal 12, got: {:?}", warns);
+        assert!(warns[0].contains("work state drained"),
+            "p2 timeout must log drained work state, got: {:?}", warns);
+        assert!(warns[0].contains("outer published, flist pending"),
+            "p2 timeout must log outer/flist state, got: {:?}", warns);
     }
 
     #[test]
@@ -1476,7 +1500,7 @@ mod tests {
         // Add an older live blocker of another VM (vm=99, published=150) between tp0 (100) and tp1 (200).
         fw.queues.compute.push(Some(ComputeEntry {
             queue: Some(Box::new(ComputeQueueStub {
-                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false }),
+                head: Some(Head { vm: 99, published: 150, finished: false, failed: false, excused: false, kill_pending: false }),
             })),
         }));
 
@@ -1703,12 +1727,16 @@ MUTATIONS = {
          '        self.active.front().map(|active| active.packet.clone())'),
     ],
     'untouched-includes-owed': [
-        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published && !active.stamps_owed)?;',
-         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n        let front = self\n'
-         '            .active\n            .iter()\n'
-         '            .find(|active| active.outer_published)?;'),
+        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published && !active.stamps_owed)',
+         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         '        front_untouched_from(\n'
+         '            self.active\n'
+         '                .iter()\n'
+         '                .filter(|active| active.outer_published)'),
     ],
     'oldest-spared-includes-owed': [
         ('pub(crate) fn oldest_spared(&self) -> Option<bool> {\n        self.active\n'

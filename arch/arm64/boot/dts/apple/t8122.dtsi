@@ -28,6 +28,19 @@
 		rtc1 = &pmu_rtc;
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t8122-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
+		apple,low-power-smc-notice;
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -392,6 +405,13 @@
 			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
 	};
 
+	cpu_pmu: pmu {
+		compatible = "apple,t8122-pmu";
+		interrupt-parent = <&aic>;
+		/* The AIC raises both clusters' PMU FIQs as this one. */
+		interrupts = <AIC_FIQ AIC_CPU_PMU_P IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	clkref: clock-ref {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -617,6 +637,8 @@
 				reg = <0>;
 				spi-max-frequency = <8000000>;
 				spi-cpha;
+				spi-cs-setup-delay-ns = <20>;
+				spi-cs-hold-delay-ns = <20>;
 				status = "disabled";
 			};
 		};
@@ -770,18 +792,6 @@
 				<0x2 0xd1040000 0x0 0x4>;
 			reg-names = "core", "event";
 			power-domains = <&ps_aic>;
-
-			affinities {
-				e-core-pmu-affinity {
-					apple,fiq-index = <AIC_CPU_PMU_E>;
-					cpus = <&cpu_e0 &cpu_e1 &cpu_e2 &cpu_e3>;
-				};
-
-				p-core-pmu-affinity {
-					apple,fiq-index = <AIC_CPU_PMU_P>;
-					cpus = <&cpu_p0 &cpu_p1 &cpu_p2 &cpu_p3>;
-				};
-			};
 		};
 
 		pmp_dart: iommu@2d0300000 {
@@ -1195,6 +1205,7 @@
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+				apple,output-templates = <0xf 0x00800000>;
 			};
 
 			smc_hwmon: hwmon {
@@ -1348,6 +1359,14 @@
 			las {
 				compatible = "apple,t8122-aop-las", "apple,aop-las";
 			};
+
+			aop_accel: accel {
+				compatible = "apple,t8122-aop-accel", "apple,aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8122-aop-gyro", "apple,aop-gyro";
+			};
 		};
 
 		pinctrl_aop: pinctrl@2f4824000 {
@@ -1388,6 +1407,7 @@
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 1>;
 			#helper-cells = <0>;
+			apple,rtkit-keep-running;
 
 			status = "disabled";
 		};
@@ -1837,6 +1857,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc0_usb>;
 		};
 
@@ -2017,6 +2038,7 @@
 
 			orientation-switch;
 			mode-switch;
+			apple,idle-power-off;
 			power-domains = <&ps_atc1_usb>;
 		};
 

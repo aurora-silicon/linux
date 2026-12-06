@@ -791,6 +791,8 @@ static void __init gate_t8122_enabled_again(struct kunit *test)
 #define GT_T8122_DISPEXT_DART	"/t8122-soc/iommu@319304000"
 #define GT_T8122_DCPEXT_MBOX	"/t8122-soc/mailbox@31ac08000"
 #define GT_T8122_DCPEXT_PS	"/t8122-soc/power-management@2d0700000/power-controller@488"
+#define GT_T8122_ATC0_COMMON	"/t8122-soc/power-management@2d0700000/power-controller@400"
+#define GT_T8122_XBAR0		"/t8122-soc/mux@70304c000"
 #define GT_T8122_DCPEXT_ENTRY	"/t8122-soc/pmp_report@2d03c0000/report@8"
 
 /* The device tree's 14.7 windows of the dcpext DARTs, and the panel's. */
@@ -874,6 +876,9 @@ static void __init gt_expect_dcpext_mode(struct kunit *test, bool enabled, bool 
 	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_DCPEXT_DART), enabled);
 	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_DISPEXT_DART), enabled);
 	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_DCPEXT_MBOX), enabled);
+	KUNIT_EXPECT_EQ(test, gt_okay(test, GT_T8122_XBAR0), enabled);
+	KUNIT_EXPECT_FALSE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
+						       "apple,always-on"));
 	KUNIT_EXPECT_EQ(test, of_property_read_bool(entry, "apple,always-on"), enabled);
 	KUNIT_EXPECT_EQ(test, of_property_read_bool(entry, "apple,soc-device-record"), enabled);
 	KUNIT_EXPECT_EQ(test, of_property_read_bool(entry, "apple,defer-startup-ack"), enabled);
@@ -1105,6 +1110,19 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 	of_changeset_destroy(&cs);
 }
 
+/* A legacy crossbar without T8122 runtime PM still pins ATC common on. */
+static void __init gate_t8122_dcpext_xbar_legacy_common(struct kunit *test)
+{
+	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
+	gt_set_string(test, GT_T8122_XBAR0, "compatible", "apple,t6020-display-crossbar");
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_DCPEXT));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_XBAR0));
+	KUNIT_EXPECT_TRUE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
+						      "apple,always-on"));
+}
+
 /* The case and suite structs outlive init: only the functions are init code. */
 static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_default_on),
@@ -1185,6 +1203,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_dcpext_other_firmware),
 	KUNIT_CASE(gate_t8122_dcpext_v27_2_no_panel_window),
 	KUNIT_CASE(gate_t8122_dcpext_alias_window),
+	KUNIT_CASE(gate_t8122_dcpext_xbar_legacy_common),
 	KUNIT_CASE(gate_t8122_enabled_again),
 	{}
 };
@@ -1269,8 +1288,12 @@ static int __init gt_max_suite_init(struct kunit_suite *suite)
 
 static int __init gt_max_init(struct kunit *test)
 {
-	int ret = gt_init(test, &gt_t6041_max);
+	unsigned int i;
+	int ret;
 
+	for (i = 0; i < ARRAY_SIZE(t6041_max_cs); i++)
+		of_changeset_init(&t6041_max_cs[i]);
+	ret = gt_init(test, &gt_t6041_max);
 	if (!ret && gt_max_live)
 		kunit_skip(test, "the booted device tree has its own display subsystem");
 	return ret;
@@ -1590,6 +1613,78 @@ static void __init gate_t6041_max_v27_2(struct kunit *test)
 	gt_max_expect_display(test, BIT(0) | BIT(1));
 }
 
+/*
+ * T6040 HDMI stage selection (shared across dcpext0 + dcpext1 and
+ * dcpext1 + dcpext2 harvesting layouts such as J614s): picks the HDMI
+ * processor whose firmware memory the boot loader filled, without gating
+ * on a board compatible.
+ */
+static void __init gate_t6041_hdmi_select_dcpext0(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 1);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
+	KUNIT_EXPECT_STREQ(test, hdmi->dart, "/iommu@3a2300000");
+	KUNIT_EXPECT_STREQ(test, hdmi->nodes[hdmi->nr - 1], "/dcp@3a2e00000");
+}
+
+static void __init gate_t6041_hdmi_select_dcpext2(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 1);
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
+	KUNIT_EXPECT_STREQ(test, hdmi->dart, "/iommu@606300000");
+	KUNIT_EXPECT_STREQ(test, hdmi->nodes[hdmi->nr - 1], "/dcp@606e00000");
+}
+
+static void __init gate_t6041_hdmi_select_none(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+
+	gt_max_fill(test, 1);
+	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	KUNIT_EXPECT_NULL(test, t6041_select_hdmi_stage());
+}
+
+static void __init gate_t6041_hdmi_select_partial_dcpext0_falls_back(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
+}
+
+static void __init gate_t6041_hdmi_select_both_prefers_dcpext0(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
+}
+
 static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_enabled),
 	KUNIT_CASE(gate_t6041_max_no_memory),
@@ -1605,6 +1700,11 @@ static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_no_display),
 	KUNIT_CASE(gate_t6041_max_unapproved_firmware27),
 	KUNIT_CASE(gate_t6041_max_v27_2),
+	KUNIT_CASE(gate_t6041_hdmi_select_dcpext0),
+	KUNIT_CASE(gate_t6041_hdmi_select_dcpext2),
+	KUNIT_CASE(gate_t6041_hdmi_select_none),
+	KUNIT_CASE(gate_t6041_hdmi_select_partial_dcpext0_falls_back),
+	KUNIT_CASE(gate_t6041_hdmi_select_both_prefers_dcpext0),
 	{}
 };
 

@@ -50,7 +50,7 @@ impl Backend {
     pub(in crate::g17) fn render_packet(
         &self,
         packet: &Arc<Packet>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut super::super::PublicationBatch<'_>,
     ) -> Result {
         self.render_with_lease(packet, None, deferred)
     }
@@ -75,9 +75,16 @@ impl Backend {
         // a refusal after that sample waits, so no release can be missed.
         let mut observed = None;
         let mut capacity = WaitClock::default();
+        let mut first = true;
         loop {
             self.admission_open()?;
-            if super::super::now_ns() >= deadline_ns {
+            let now = if first {
+                first = false;
+                started
+            } else {
+                super::super::now_ns()
+            };
+            if now >= deadline_ns {
                 if deadline_ns < recovery_deadline_ns && self.waiting_for_recovery()? {
                     deadline_ns = recovery_deadline_ns;
                 } else {
@@ -183,21 +190,26 @@ impl Backend {
         // case takes no domain lock and no return between check and wait is lost.
         let work = packet.completion.work_state().ok()?;
         loop {
-            match work.acquire(crate::g17::job::Engine::Render) {
-                Err(error) if error == EBUSY => {
-                    let states = work.returns().observe();
-                    match work.acquire(crate::g17::job::Engine::Render) {
-                        Err(error) if error == EBUSY => match work.returns().wait(states) {
+            match work.acquire_detailed(crate::g17::job::Engine::Render) {
+                Ok(Err(busy)) => {
+                    let domain = match busy {
+                        crate::g17::context::WorkStateBusy::Order => work.turn_domain(),
+                        crate::g17::context::WorkStateBusy::Full => work.returns(),
+                    };
+                    let states = domain.observe();
+                    match work.acquire_detailed(crate::g17::job::Engine::Render) {
+                        Ok(Err(busy2)) if busy2 == busy => match domain.wait(states) {
                             Ok(Some(fence)) => return Some(fence),
                             Ok(None) => continue,
                             Err(_) => return None,
                         },
+                        Ok(Err(_)) => continue,
                         Err(_) => return None,
-                        Ok(_) => {}
+                        Ok(Ok(_)) => {}
                     }
                 }
                 Err(_) => return None,
-                Ok(_) => {}
+                Ok(Ok(_)) => {}
             }
             let request = Request::of(packet);
             let pairs = self.render_pairs(packet).into();
@@ -378,7 +390,7 @@ impl Backend {
     fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
         // Idle pools go back only while the shared window is short.
-        let pools = self.lower_window_short();
+        let pools = self.lower_window_short(self.render_lower_span());
         let result: Result<bool> = (|| {
             let lease = self.shared.preparations.try_enter()?;
             let mut state = self.shared.state.lock();
@@ -412,7 +424,13 @@ impl Backend {
                 || !deferred.vacated.is_empty()
                 || !deferred.bindings.is_empty())
         })();
+        let freed = !deferred.render.is_empty()
+            || !deferred.vacated.is_empty()
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed {
+            self.shared.channels.notify();
+        }
         match result {
             Err(error) if error == EAGAIN => Ok(false),
             result => result,
@@ -423,7 +441,7 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         early: Option<RenderLease>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut super::super::PublicationBatch<'_>,
     ) -> Result {
         packet.check_dependencies()?;
         self.admission_open()?;
@@ -470,6 +488,7 @@ impl Backend {
                 return result;
             }
         }
+        let deferred = deferred.ensure()?;
         let mut busy = WaitClock::default();
         let mut capacity = WaitClock::default();
         let mut state_clock = WaitClock::default();
@@ -497,7 +516,7 @@ impl Backend {
                 } else {
                     self.enter_preparation(false)?
                 };
-                let result = packet.completion.work_state().and_then(|state| state.acquire(crate::g17::job::Engine::Render));
+                let result = packet.completion.work_state().and_then(|state| state.acquire_detailed(crate::g17::job::Engine::Render));
                 if preparation.is_current() {
                     result
                 } else {
@@ -506,27 +525,27 @@ impl Backend {
             };
             match work_state {
                 Err(error) if error == EAGAIN => continue,
-                Err(error) if error == EBUSY => {
+                Ok(Err(busy)) => {
                     if !sleep {
                         return Err(FALLBACK);
                     }
-                    // Every node of this context belongs to unretired work:
-                    // sample, retry once, then wait for the next returned one.
                     let work = packet.completion.work_state()?;
+                    let domain = match busy {
+                        crate::g17::context::WorkStateBusy::Order => work.turn_domain(),
+                        crate::g17::context::WorkStateBusy::Full => work.returns(),
+                    };
                     match states.take() {
-                        None => states = Some(work.returns().observe()),
-                        // Work states free as earlier, possibly spared, work retires.
-                        Some(sample) => {
+                        Some((prev, sample)) if prev == busy => {
                             let deadline = self
                                 .wait_deadline(&mut state_clock, super::super::WORK_RING_WAIT_NS)?;
-                            self.wait_domain(work.returns(), sample, deadline, packet)?
+                            self.wait_domain(domain, sample, deadline, packet)?
                         }
+                        _ => states = Some((busy, domain.observe())),
                     }
                     continue;
                 }
-                result => {
-                    result?;
-                }
+                Ok(Ok(_)) => {}
+                Err(error) => return Err(error),
             }
             // A pair found ready under the identity check needs no build; any
             // retry revalidates through ensure_render.
@@ -638,32 +657,20 @@ impl Backend {
             packet.set_early_result(Err(ECANCELED));
             return true;
         }
-        let mut deferred = match self.publication_batch() {
-            Ok(deferred) => deferred,
-            Err(error) => {
-                if packet.completion.status().get() != 0 {
-                    <Self as crate::g17::job::Backend>::fail_vm(self, error);
-                }
-                packet.completion.fail_unpublished(error);
-                packet.set_early_result(Err(error));
-                return true;
-            }
-        };
+        let mut deferred = self.publication_batch();
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             // Contention before anything became visible: the ioctl does not
             // sleep. Return the lease and the claim; the scheduler publishes
             // the command, and later ones wait behind it in the backlog.
             let lease = packet.completion.detach_render_lease();
-            deferred.finish();
+            deferred.finish_batch();
             drop(lease);
             packet.abandon_publication();
             return false;
         }
         self.release_outer(crate::g17::job::Engine::Render);
-        let result = self
-            .finish_publication(packet, result, &mut deferred)
-            .map(|_| ());
+        let result = self.finish_publication_inline(packet, result, &mut deferred);
         packet.set_early_result(result);
         true
     }

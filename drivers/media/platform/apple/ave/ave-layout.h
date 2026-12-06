@@ -392,6 +392,8 @@ struct ave_fw_layout {
 	 */
 	/* H.264 P pictures are references; inter decisions are weighted. */
 	bool h264_inter;
+	/* CBR and VBR run the 6070 firmware rate controller (mode 1). */
+	bool rate_control;
 	bool counted;
 	/*
 	 * A counted layout normally runs only 30 fps sessions with B-frames
@@ -406,6 +408,7 @@ extern const struct ave_fw_layout ave_layout_9003_78_0;
 extern const struct ave_fw_layout ave_layout_6070_11_1;
 /* Not selectable until its loader TEXT CRC is measured and qualified. */
 extern const struct ave_fw_layout ave_layout_26a428, ave_layout_26b123;
+extern const struct ave_fw_layout ave_layout_t6050_26b123;
 const struct ave_fw_layout *ave_layout_for_crc(u32 crc);
 
 #endif

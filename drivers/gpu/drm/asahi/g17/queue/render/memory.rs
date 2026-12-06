@@ -25,6 +25,8 @@ pub(super) const RECORDS: usize = 32;
 pub(super) const RECORDS_MAX: usize = queues::RENDER_DEPTH_MAX as usize;
 // The non-M5 render template tracks slots by ordinal % RING_SLOTS.
 const _: () = assert!(fw::render_template::RING_SLOTS == RECORDS);
+// The M5 render template tracks slots up to RECORDS_MAX.
+const _: () = assert!(fw::m5::render_template::RING_SLOTS_MAX == RECORDS_MAX);
 pub(super) const TA_BYTES: usize = 0x14000;
 pub(super) const FRAGMENT_BYTES: usize = 0x48000;
 pub(super) const GRAPH_SIZE: usize = 0x1c000;
@@ -175,14 +177,15 @@ impl Graph {
             context.vm(),
             TA_BYTES..TA_BYTES + FRAGMENT_BYTES,
         )?) };
-        // Firmware-cached G17 lines are not coherent with host stores and cannot be flushed, so
+        // Firmware-cached G17 lines are not coherent with host stores and have no targeted flush, so
         // the host never stores to a cached line the firmware may hold. On G17P the queue
         // records are cached: the host writes each record below, and its work slot before the
         // graph's first kick (`Memory::bind_work_slot`), never after a kick named it; another
         // context gets its own graph rather than a retargeted one. The firmware's copy of every
-        // host word is then the value in memory. The pool retains cached queue records until
-        // firmware stop and falls back to uncached allocations once full. The pointer blocks,
-        // job list and item rings stay uncached, as does the whole object on M5.
+        // host word is then the value in memory. The pool reuses cached queue records only after
+        // a scheduler release published after their return was consumed, which flushes the
+        // firmware data cache. The pointer blocks, job list and item rings stay uncached, as
+        // does the whole object on M5.
         let mut queues = pool.allocate(
             alloc,
             Family::QueueState,
@@ -430,6 +433,12 @@ impl Generation {
             Self::M5(generation) => generation.ordinal = None,
         }
     }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        match self {
+            Self::Neo(generation) => generation.mark_auxiliary_dirty(),
+            Self::M5(generation) => generation.mark_auxiliary_dirty(),
+        }
+    }
     /// `viewport` applies to the G17P deflake buffer ([`abi::Deflake::viewport`]).
     pub(super) fn prepare(&mut self, ordinal: u64, pass: &abi::RenderPass, viewport: bool) -> Result {
         match self {
@@ -455,6 +464,7 @@ pub(super) struct NeoGeneration {
     state: KernelObject,
     fragment: KernelObject,
     pub(super) ordinal: Option<u64>,
+    aux_dirty: bool,
 }
 impl NeoGeneration {
     fn allocate_state(alloc: &Allocator<'_>, vm: &mmu::Vm) -> Result<KernelObject> {
@@ -476,10 +486,13 @@ impl NeoGeneration {
             mmu::PROT_GPU_FW_SHARED_RW,
             mmu::UAT_PGSZ,
         )?;
+        // The fragment status page's kernel mapping, in the upper half every execution context
+        // includes, is the firmware's alone: the firmware reads the status there, and the GPU
+        // writes it through the client alias below.
         let fragment = alloc.kernel(
             mmu::UAT_PGSZ,
             mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
         let fragment_client = buffer::compact_alias(
@@ -497,10 +510,14 @@ impl NeoGeneration {
                 state,
                 fragment,
                 ordinal: None,
+                aux_dirty: true,
             },
             GFP_KERNEL,
         )
         .map_err(Into::into)
+    }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        self.aux_dirty = true;
     }
     /// With `viewport` false the deflake buffer has no room for the viewport words
     /// ([`abi::Deflake::viewport`]).
@@ -517,8 +534,11 @@ impl NeoGeneration {
             true => Some(storage::Viewport::new(pass.width, pass.height)?),
             false => None,
         };
-        self.state.bytes_mut()[storage::AUXILIARY..storage::AUXILIARY + storage::AUXILIARY_SIZE]
-            .fill(0);
+        if self.aux_dirty {
+            self.state.bytes_mut()
+                [storage::AUXILIARY..storage::AUXILIARY + storage::AUXILIARY_SIZE]
+                .fill(0);
+        }
         if let Some(viewport) = viewport {
             let destination = self
                 .state
@@ -533,6 +553,7 @@ impl NeoGeneration {
             unsafe { viewport.apply(&mut *destination) };
         }
         self.fragment.bytes_mut()[..FRAGMENT_STATUS_CLEAR_BYTES].fill(0);
+        self.aux_dirty = false;
         self.ordinal = Some(ordinal);
         Ok(())
     }
@@ -569,6 +590,7 @@ pub(super) struct Memory {
     // kick entries consume the register arrays embedded in the descriptors.
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
+    m5_render_template: Option<KVBox<fw::m5::render_template::TemplateSlot>>,
     render_template: Option<KBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
@@ -684,6 +706,11 @@ impl Memory {
             // SAFETY: The entire value was initialized above.
             Some(unsafe { workspace.assume_init() })
         } else { None };
+        let m5_render_template = if m5 {
+            Some(fw::m5::render_template::TemplateSlot::new_box()?)
+        } else {
+            None
+        };
         let render_template = if m5 {
             None
         } else {
@@ -713,6 +740,7 @@ impl Memory {
                 _fragment_view: fragment_view,
                 registers: registers,
                 m5_workspace,
+                m5_render_template,
                 render_template,
                 context,
                 installed_pool: None,
@@ -742,6 +770,17 @@ impl Memory {
         self.generations[ordinal as usize % self.generation_count]
             .as_mut()
             .ok_or(EIO)
+    }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        for generation in self.generations.iter_mut().flatten() {
+            generation.mark_auxiliary_dirty();
+        }
+    }
+    pub(super) fn mark_generation_auxiliary_dirty(&mut self, ordinal: u64) {
+        if let Some(generation) = self.generations[ordinal as usize % self.generation_count].as_mut()
+        {
+            generation.mark_auxiliary_dirty();
+        }
     }
     pub(super) fn owns(&self, ordinal: u64) -> bool {
         self.graph.owns(ordinal)
@@ -841,6 +880,11 @@ impl Memory {
     /// the preparation overlaps those transfers with it instead of stalling the writes one
     /// line at a time.
     pub(super) fn prefetch_descriptors(&self, ordinal: u64) {
+        // On M5 both command storage and queue configuration are mapped write-combined,
+        // where cache-line write-intent prefetches are no-ops.
+        if self.graph.is_m5() {
+            return;
+        }
         let config = size_of::<queue::QueueConfig>();
         let ranges = [
             (&self.graph.descriptors, self.graph.offset(0, ordinal), size_of::<abi::TaDescriptor>()),
@@ -869,17 +913,20 @@ impl Memory {
         args: &abi::RenderArgs<'_>,
         layout: &target::Layout,
         plan: Option<crate::g17::render_resources::Plan>,
+        stage_scs: Option<&[crate::g17::render_resources::StageScratch; 2]>,
         mesh_class: u8,
     ) -> Result<([[Option<fw::kick::RegisterArrayBinding>; 4]; 2], fw::kick::StageKickFlags)> {
         use super::m5_render_submission as render_submission;
-        use fw::m5::{render_assembly, render_registers};
+        use fw::m5::{render_registers, render_template};
         if !self.graph.m5 {
             return Err(EINVAL);
         }
         let mut controls = render_submission::controls(args.pass, self.board.ok_or(EINVAL)?)?;
         if let Some(stages) = plan.and_then(|p| p.stages) {
-            controls.ta.scs = stages[0].scs;
-            controls.fragment.scs = stages[1].scs;
+            if let Some(scs) = stage_scs {
+                controls.ta.scs = scs[0];
+                controls.fragment.scs = scs[1];
+            }
             controls.ta.resource_flags = stages[0].resource_flags;
             controls.ta.ptc_max = stages[0].ptc_max;
             controls.fragment.resource_flags = stages[1].resource_flags;
@@ -891,10 +938,28 @@ impl Memory {
         render_registers::apply_pass(args, &controls, &mut inputs)?;
         let extra = self.target.m5_extra(layout)?;
         let low = self.graph.descriptor_client(0, args.ordinal)?;
+        let records = self.graph.records();
         let workspace = self.m5_workspace.as_deref_mut().ok_or(EIO)?;
-        let encoded = render_assembly::encode_into(self.graph.m5_storage(args.ordinal)?, low,
-            args, &controls, extra, render_registers::FragmentDispatch { words: [0; 2] },
-            &inputs, workspace)?;
+        let template = self.m5_render_template.as_deref_mut().ok_or(EIO)?;
+        let (encoded, path) = render_template::encode(
+            self.graph.m5_storage(args.ordinal)?,
+            low,
+            records,
+            args,
+            &controls,
+            extra,
+            render_registers::FragmentDispatch { words: [0; 2] },
+            &inputs,
+            workspace,
+            template,
+        )?;
+        if let render_template::Path::Mismatch { stage, offset } = path {
+            kernel::pr_warn_once!(
+                "G17: an M5 render command template differed from the full encoding (stage {}, byte {:#x}); such renders encode in full\n",
+                stage,
+                offset
+            );
+        }
         Ok((encoded.rce, encoded.kick_flags))
     }
 

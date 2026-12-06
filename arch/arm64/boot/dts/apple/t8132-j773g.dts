@@ -595,15 +595,6 @@
 	/delete-property/ apple,dma-range;
 };
 
-&ps_apcie_gp {
-	status = "okay";
-};
-
-&ps_apcie_sys_gp {
-	apple,always-on;
-	status = "okay";
-};
-
 &pcie0 {
 	/delete-property/ apple,managed-sids;
 	/* ADT mapper-apcie2 maps the Ethernet requester to DART2 stream 1. */
@@ -742,15 +733,4 @@
 	/delete-node/ panel-timing-controller@0;
 };
 
-/*
- * ProRes: the engine and its DART, as on the J604. The driver binds the
- * T8132 engine whenever apple/prores-t8132-init.bin is installed and leaves
- * it off without it.
- */
-&dart_apr0 {
-	status = "okay";
-};
-
-&apr {
-	status = "okay";
-};
+#include "t8132-j713-j715-dpaudio.dtsi"

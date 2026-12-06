@@ -617,7 +617,7 @@
 			clock-latency-ns = <120000>;
 		};
 
-		opp10 {
+		t6050_p_opp_3648: opp10 {
 			opp-hz = /bits/ 64 <0xd9701000>;
 			opp-level = <0x0a>;
 			clock-latency-ns = <120000>;
@@ -1050,6 +1050,7 @@
 				compatible = "apple,t6050-clpc", "apple,t6041-clpc";
 				reg = <0x01>;
 				apple,smc = <&smc>;
+				apple,ane-cpu-opp = <&t6050_p_opp_3648>;
 				apple,cpu-busy-floor = <6 3>;
 				/*
 				 * GPU busy-share memory-state ladder split at 160, 500, and
@@ -3136,6 +3137,14 @@
 				dma-names = "cout", "cin", "spkr", "sense";
 				#sound-dai-cells = <0x01>;
 			};
+
+			aop_accel: accel {
+				compatible = "apple,t6050-aop-accel", "apple,aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t6050-aop-gyro", "apple,aop-gyro";
+			};
 		};
 
 		pmgr4: power-management@2380600000 {
@@ -3221,7 +3230,7 @@
 				#reset-cells = <0x00>;
 				label = "msr0";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1a8}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@1d0 {
@@ -3265,7 +3274,7 @@
 				#reset-cells = <0x00>;
 				label = "msr1";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1b8}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@200 {
@@ -3276,7 +3285,7 @@
 				#reset-cells = <0x00>;
 				label = "msr0-ase-core";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1c8}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@208 {
@@ -3287,7 +3296,7 @@
 				#reset-cells = <0x00>;
 				label = "msr1-ase-core";
 				power-domains = <&{/soc/power-management@2380600000/power-controller@1f8}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@8000 {
@@ -5323,16 +5332,17 @@
 				&{/soc/power-management@2380600000/power-controller@200}>;
 			clocks = <&{/soc/clock-controller@280600000} 0x1f0>;
 			resets = <&{/soc/power-management@2380600000/power-controller@1c8}>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		iommu@2285260000 {
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
 			reg = <0x22 0x85260000 0x00 0x20000 0x02 0x74000000 0x00 0x4000>;
+			reg-names = "dart", "auxiliary";
 			interrupts = <0x00 0x00 0x9a5 0x04>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@1c8}>;
 			#iommu-cells = <0x01>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		scaler@23a1000000 {
@@ -5354,16 +5364,17 @@
 				&{/soc/power-management@2380600000/power-controller@208}>;
 			clocks = <&{/soc/clock-controller@280600000} 0x1f1>;
 			resets = <&{/soc/power-management@2380600000/power-controller@1f8}>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		iommu@23a1260000 {
 			compatible = "apple,t6050-dart", "apple,t8110-dart";
 			reg = <0x23 0xa1260000 0x00 0x20000 0x02 0x74000000 0x00 0x4000>;
+			reg-names = "dart", "auxiliary";
 			interrupts = <0x00 0x00 0x9bd 0x04>;
 			power-domains = <&{/soc/power-management@2380600000/power-controller@1f8}>;
 			#iommu-cells = <0x01>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		video-encoder@2283100000 {
