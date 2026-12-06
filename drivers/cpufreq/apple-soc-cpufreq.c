@@ -414,16 +414,21 @@ static const struct apple_soc_cpufreq_info soc_t8152_info = {
 };
 
 /*
- * T8132 uses 5-bit PS1 state IDs and no PS2. The command register reads back
- * the last request: the status register's current-state field is not
- * established on this SoC. States above 4 (P 1800 / E 1860 MHz) are held back
- * until the board thermal policy takes ownership, see
+ * T8132 uses 5-bit PS1 state IDs starting at 1 and no PS2, with lazy
+ * fast-switch verification (enabling cluster idle parking and immediate
+ * fast die-temperature capping). The command register reads back the last
+ * request: the status register's current-state field is not established on
+ * this SoC. States above 4 (P 1800 / E 1860 MHz) are held back until the
+ * board thermal policy takes ownership, see
  * apple_soc_cpufreq_set_thermal_owner(). This bootstrap ceiling is an existing
  * Linux restriction, not a qualified firmware thermal or safety limit.
  */
 static const struct apple_soc_cpufreq_info soc_t8132_info = {
+	.verify_transition = true,
 	.needs_thermal_owner = true,
+	.transition_timeout_us = 2000,
 	.max_unmanaged_pstate = 4,
+	.min_pstate = 1,
 	.max_pstate = 31,
 	.ps1_mask = APPLE_DVFS_CMD_PS1,
 	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
