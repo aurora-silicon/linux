@@ -923,6 +923,44 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_admission_wait_fails_the_resolved_outputs() -> Result {
+        let contexts = contexts();
+        let allocation_failure = allocation_failure(&contexts)?;
+        let binary = |syncobj: kernel::drm::syncobj::SyncObj| SyncItem {
+            fence: None,
+            syncobj,
+            chain_fence: None,
+            timeline_value: 0,
+            cumulative: None,
+            timeline: false,
+        };
+        let timeline = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        // A failed VM (EIO), or a destroyed queue or closed client (ENOENT): a binary output
+        // carries the error, and a timeline output gets its point instead of a waiter waiting for
+        // one that never comes.
+        for (point, error) in [(1, EIO), (2, ENOENT)] {
+            let out = kernel::drm::syncobj::SyncObj::new_kunit()?;
+            let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
+            syncs.push(binary(out.clone()), GFP_KERNEL)?;
+            syncs.push(timeline_item(timeline.clone(), point)?, GFP_KERNEL)?;
+            fail_unsubmitted(&contexts, syncs, 0, &allocation_failure, error);
+            let fence = out.fence_get().unwrap();
+            assert_eq!(super::super::job::fence_status(&fence), error.to_errno());
+            let fence = timeline.fence_get().unwrap().chain_find_seqno(point)?.unwrap();
+            assert!(super::super::job::fence_status(&fence) != 0);
+        }
+        // An interrupted wait leaves the outputs for the restarted ioctl.
+        let out = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
+        syncs.push(binary(out.clone()), GFP_KERNEL)?;
+        syncs.push(timeline_item(timeline.clone(), 3)?, GFP_KERNEL)?;
+        fail_unsubmitted(&contexts, syncs, 0, &allocation_failure, ERESTARTSYS);
+        assert!(out.fence_get().is_none());
+        assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(3).err(), Some(EINVAL));
+        Ok(())
+    }
+
+    #[test]
     fn full_window_signal_leaves_timeline_untouched_for_restart() -> Result {
         unsafe extern "C" {
             fn asahi_g17_kunit_raise_sigterm();
@@ -1392,6 +1430,22 @@ fn install(outputs: impl Iterator<Item = SyncItem>, fence: &Fence) {
 /// (`DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED`).
 pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
     !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
+}
+
+/// Fails the resolved outputs of a submission its queue never took, with `error`: as
+/// [`Outputs`] does for any failure, every output gets a fence carrying it, unless it leaves them
+/// untouched (ERESTARTSYS, ENOMEM, ENOSPC). If the outputs cannot be set up, [`Outputs::new`]
+/// installs `allocation_failure` instead.
+pub(crate) fn fail_unsubmitted(
+    contexts: &FenceContexts,
+    syncs: KVVec<SyncItem>,
+    input_count: usize,
+    allocation_failure: &Fence,
+    error: Error,
+) {
+    if let Ok(mut outputs) = Outputs::new(contexts, syncs, input_count, allocation_failure) {
+        outputs.set_result(Err(error));
+    }
 }
 
 /// The result a submission returns. ENOMEM and ENOSPC promise that nothing changed, so the same

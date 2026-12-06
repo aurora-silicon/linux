@@ -633,6 +633,10 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         Some(self.budget.clone())
     }
 
+    fn fail_admission(&mut self, syncs: KVVec<file::SyncItem>, input_count: usize, error: Error) {
+        super::fence::fail_unsubmitted(&self.fences, syncs, input_count, &self.allocation_failure, error);
+    }
+
     fn set_compute_timeout(&mut self, requested_ms: u32) -> Result<u32> {
         // The compute scheduler takes the allowance when the first compute command creates it.
         if self.compute.is_some() {

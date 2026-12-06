@@ -1999,7 +1999,9 @@ impl File {
         let objects = file.inner().objects();
         // A full queue takes the submission once it has room. Sleep without its lock, which
         // nothing that frees the room takes, and check again under it. Nothing is published yet,
-        // so a signal restarts the ioctl.
+        // so a signal restarts the ioctl with the outputs untouched. The outputs are resolved,
+        // though: a wait that fails otherwise (EIO for a failed VM, ENOENT for a destroyed queue
+        // or a closed client) puts its error in them, as any later failure does.
         let mut guard = loop {
             let guard = queue.state.lock();
             let Some(room) = queue.admission.as_ref().filter(|room| room.must_wait()) else {
@@ -2007,7 +2009,9 @@ impl File {
             };
             drop(guard);
             if let Err(error) = room.wait() {
-                queue.state.lock().return_cmdbuf(cmdbuf);
+                let mut guard = queue.state.lock();
+                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);
+                guard.return_cmdbuf(cmdbuf);
                 return Err(error);
             }
         };
