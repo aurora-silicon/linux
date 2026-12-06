@@ -808,3 +808,12 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0xa4-0xa7). Only its peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0xa4 4>;
+	status = "okay";
+};
