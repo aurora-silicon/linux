@@ -522,6 +522,54 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	return 0;
 }
 
+/*
+ * Desk View: macOS exposes it as a second 1920x1440 camera taken from the
+ * lower 4:3 window of T8132 IMX958 sensor configuration 6 (2560x1920 at
+ * 240,960 of its 3040x2880 active array) and dewarped by the ISP firmware's
+ * tile GDC from the module's distortion data.
+ */
+static const struct isp_preset isp_desk_source = {
+	.index = 6,
+	.input_dim = { 3040, 5760 },
+	.crop_offset = { 240, 960 },
+	.crop_size = { 2560, 1920 },
+	.output_dim = { 1920, 1440 },
+};
+
+bool apple_isp_init_desk_view(struct apple_isp *isp)
+{
+	struct isp_preset cut;
+
+	if (!isp->hw->desk_view)
+		return false;
+	if (!isp_size_from_crop(&isp_desk_source, isp_desk_source.output_dim,
+				&cut))
+		return false;
+
+	isp->desk_preset = cut;
+	return true;
+}
+
+static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
+{
+	u32 strength[2] = {};
+	int err;
+
+	if (!isp_stream_is_desk(isp))
+		return;
+
+	isp->fw_desk_dirty = true;
+	err = isp_cmd_ch_deskview_mode_set(isp, ch, 1);
+	if (!err)
+		err = isp_cmd_ch_tile_gdc_enable(isp, ch, 1);
+	if (!err)
+		err = isp_cmd_ch_max_gdc_strength_get(isp, ch, strength);
+	if (!err)
+		err = isp_cmd_ch_gdc_strength_set(isp, ch, strength);
+	if (err)
+		dev_warn_once(isp->dev, "desk view setup refused: %d\n", err);
+}
+
 static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
 {
 	struct isp_permodule_lsc *lsc = &isp->lsc;
@@ -1263,7 +1311,7 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 
 static int isp_ch_configure_frame_rate(struct apple_isp *isp, u32 ch)
 {
-	u32 rate = isp->frame_rate * ISP_FRAME_RATE_SCALE;
+	u32 rate = isp_get_stream_frame_rate(isp) * ISP_FRAME_RATE_SCALE;
 	u32 min_rate = rate;
 	int err;
 
@@ -1357,7 +1405,7 @@ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 
 static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
 {
-	struct isp_format *fmt = isp_get_format(isp, ch);
+	struct isp_format *fmt = isp_get_stream_format(isp);
 	int err;
 
 	err = isp_cmd_ch_buffer_pool_config_set(isp, ch, CISP_POOL_TYPE_META);
@@ -1386,7 +1434,7 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
 
 static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 {
-	struct isp_format *fmt = isp_get_format(isp, ch);
+	struct isp_format *fmt = isp_get_stream_format(isp);
 	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
 	int err;
 
@@ -1519,6 +1567,8 @@ select_config:
 	if (err)
 		return err;
 
+	isp_ch_desk_view(isp, ch);
+
 	if (h17)
 		return isp_cmd_ch_master_slave_sync_mode_set(isp, ch, 0);
 
@@ -1532,7 +1582,8 @@ static int isp_configure_capture(struct apple_isp *isp)
 
 int apple_isp_start_camera(struct apple_isp *isp)
 {
-	struct isp_format *fmt = isp_get_current_format(isp);
+	struct isp_format *fmt = isp_get_stream_format(isp);
+	bool reused;
 	int err;
 
 	/*
@@ -1547,11 +1598,17 @@ int apple_isp_start_camera(struct apple_isp *isp)
 			return err;
 		}
 	}
+	/* An idling firmware that ran Desk View is restarted for a main stream. */
+	if (isp->fw_idle && isp->fw_desk_dirty && !isp_stream_is_desk(isp))
+		apple_isp_firmware_halt(isp);
+	reused = isp->fw_idle;
 	err = apple_isp_firmware_boot(isp);
 	if (err < 0) {
 		dev_err(isp->dev, "failed to boot firmware: %d\n", err);
 		return err;
 	}
+	if (!reused)
+		isp->fw_desk_dirty = false;
 
 	if (isp->num_fw_presets && fmt->preset->index >= isp->num_fw_presets) {
 		dev_err(isp->dev, "preset config %u: firmware has %u\n",
