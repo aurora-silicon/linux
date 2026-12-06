@@ -364,8 +364,8 @@ config APPLE_TOUCHID_BUSY_KUNIT_TEST
 	default KUNIT_ALL_TESTS
 	help
 	  Build tests for the window in which a power key press is ignored:
-	  while a Touch ID capture runs, for a second after the last one
-	  ends, and never before the first. They check the arithmetic only,
+	  received while a Touch ID capture runs or within a second after it
+	  ends, never received before it started. They check the arithmetic only,
 	  touch no global state and need no Apple hardware, so they are safe
 	  to run at any time.
 

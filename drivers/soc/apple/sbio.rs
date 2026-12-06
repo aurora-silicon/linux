@@ -2663,8 +2663,6 @@ impl SepData {
     }
 
     pub(crate) fn run_verify(&self) {
-        // A press on the sensor during the match must not reach the power key.
-        let _reading = crate::sensor::Reading::begin();
         // Asked to wait for the first password since boot, as macOS does
         // after a restart: nothing is wrong with the finger or the enclave,
         // so refuse at once, before any capture.
@@ -2747,6 +2745,9 @@ impl SepData {
         if !self.prepare_verify_sensor(token_bytes) {
             return;
         }
+        // From here the sensor captures: a press on it must not reach the
+        // power key. Not before, so a refusal opens no window.
+        let _reading = crate::sensor::Reading::begin();
 
         // Each verify matches under its own unlock evaluation: a context whose
         // preflight leaves a biometric match outstanding, carried in the image
@@ -3317,11 +3318,11 @@ impl SepData {
     }
 
     pub(crate) fn run_enrolment(&self) {
-        // A press on the sensor during enrolment must not reach the power key.
-        let _reading = crate::sensor::Reading::begin();
         if !self.prepare_enrolment_sensor() {
             return;
         }
+        // As in run_verify(): only once the sensor captures.
+        let _reading = crate::sensor::Reading::begin();
 
         let Some(open) = self.begin_enrolment_on_enclave() else {
             dev_err_ratelimited!(self.dev, "enrol: the enclave would not start an enrolment; see the preceding step\n");
