@@ -3220,6 +3220,13 @@ void apple_pmp_agx_activity_begin(void)
 	spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
 	v->enabled = READ_ONCE(agx_vote);
 	delay = agx_vote_begin(v, apple_pmp_agx_now_ms());
+	/*
+	 * The firmware 13.5 GPUs report their work only here: their first
+	 * operation in flight is also GPU demand for the CPU memory floor.
+	 * Under the vote lock, so that busy and idle edges stay in order.
+	 */
+	if (v->users == 1)
+		apple_pmp_floor_gpu_activity(true);
 	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
 	if (delay)
 		apple_pmp_agx_vote_kick(delay);
@@ -3236,6 +3243,8 @@ void apple_pmp_agx_activity_end(void)
 	v->enabled = READ_ONCE(agx_vote);
 	v->idle_ms = READ_ONCE(agx_vote_idle_ms);
 	delay = agx_vote_end(v, apple_pmp_agx_now_ms());
+	if (!v->users)
+		apple_pmp_floor_gpu_activity(false);
 	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
 	if (delay)
 		apple_pmp_agx_vote_kick(delay);
@@ -3253,6 +3262,8 @@ void apple_pmp_agx_activity_release(void)
 	cancel_delayed_work_sync(&apple_pmp_agx_vote_work);
 	guard(mutex)(&apple_pmp_agx_vote_mutex);
 	apple_pmp_agx_vote_stop();
+	/* An unbound or sleeping GPU leaves no demand behind. */
+	apple_pmp_floor_gpu_activity(false);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_release);
 
@@ -3266,6 +3277,8 @@ void apple_pmp_agx_activity_resume(void)
 	spin_lock_irqsave(&apple_pmp_agx_vote_lock, flags);
 	v->enabled = READ_ONCE(agx_vote);
 	kick = agx_vote_resume(v);
+	if (v->users)
+		apple_pmp_floor_gpu_activity(true);
 	spin_unlock_irqrestore(&apple_pmp_agx_vote_lock, flags);
 	if (kick)
 		apple_pmp_agx_vote_kick(0);
