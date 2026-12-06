@@ -22,6 +22,8 @@ struct apple_isp {struct hw *hw;int temporal_filter;};
 static struct preset preset;
 static struct isp_format fmt={.preset=&preset};
 static struct isp_format *isp_get_format(struct apple_isp *i,u32 ch){return &fmt;}
+static struct isp_format *isp_get_stream_format(struct apple_isp *i){return &fmt;}
+static void isp_ch_desk_view(struct apple_isp *i,u32 ch){}
 #define ISP_FW_ABI_H17 1
 #define ISP_MBNR_MODE_DISABLE 0
 #define ISP_MBNR_MODE_ENABLE 1

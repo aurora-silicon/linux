@@ -26,6 +26,29 @@ extern "C" {
     fn sep_sensor_irq_arm();
     fn sep_sensor_irq_wait(timeout_ms: c_uint) -> c_int;
     fn sep_sensor_firmware_name(index: c_uint) -> *const c_char;
+    fn apple_touchid_busy_begin();
+    fn apple_touchid_busy_end();
+}
+
+/// Marks the sensor as reading for as long as it lives (see
+/// `drivers/soc/apple/touchid_busy.c`): on MacBooks the sensor is the power
+/// key, and the SMC input driver ignores a power key press while one of these
+/// is alive and for a moment after the last one drops, as macOS does.
+pub(crate) struct Reading(());
+
+impl Reading {
+    pub(crate) fn begin() -> Reading {
+        // SAFETY: no arguments; the counter it bumps lives in built-in code.
+        unsafe { apple_touchid_busy_begin() };
+        Reading(())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // SAFETY: pairs with the `apple_touchid_busy_begin()` in `begin()`.
+        unsafe { apple_touchid_busy_end() };
+    }
 }
 
 /// The calibration blob's name from the board description, or `None` when the

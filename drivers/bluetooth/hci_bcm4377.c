@@ -120,9 +120,18 @@ enum bcm4377_chip {
 #define BCM4377_CONTROL_MSG_SIZE		   0x34
 #define BCM4377_XFER_RING_MAX_INPLACE_PAYLOAD_SIZE (4 * 0xff)
 
-#define MAX_ACL_PAYLOAD_SIZE   (HCI_MAX_FRAME_SIZE + HCI_ACL_HDR_SIZE)
+/*
+ * Modern controllers (such as BCM4388) advertise ACL MTUs above the legacy
+ * HCI_MAX_ACL_SIZE (1024). Size each mapped ACL ring slot to 4 KiB
+ * (128 * 4 KiB = 512 KiB exact) so controllers up to 4092-byte ACL MTU run
+ * without host fragmentation while preserving safe clamping above that bound.
+ */
+#define BCM4377_MAX_ACL_SIZE   (4096 - HCI_ACL_HDR_SIZE)
+#define MAX_ACL_PAYLOAD_SIZE   (BCM4377_MAX_ACL_SIZE + HCI_ACL_HDR_SIZE)
 #define MAX_SCO_PAYLOAD_SIZE   (HCI_MAX_SCO_SIZE + HCI_SCO_HDR_SIZE)
 #define MAX_EVENT_PAYLOAD_SIZE (HCI_MAX_EVENT_SIZE + HCI_EVENT_HDR_SIZE)
+
+static_assert(MAX_ACL_PAYLOAD_SIZE <= U16_MAX);
 
 enum bcm4377_otp_params_type {
 	BCM4377_OTP_BOARD_PARAMS,
@@ -636,6 +645,8 @@ struct bcm4377_data {
 	struct work_struct resume_work;
 	/* Boots the firmware again after a sleep that took the function's power */
 	struct work_struct power_lost_work;
+	/* power_lost_work is booting the firmware, before the HCI core resumes */
+	bool power_lost_booting;
 	bdaddr_t bdaddr;
 
 	wait_queue_head_t event;
@@ -2078,27 +2089,30 @@ static int bcm4377_hci_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 
 /*
  * The ACL transfer ring takes at most MAX_ACL_PAYLOAD_SIZE bytes per entry
- * (HCI_MAX_ACL_SIZE of data), and bcm4377_enqueue() refuses anything larger.
- * The core fragments ACL data to the MTUs the controller reports, so a
- * controller that reports more than the ring takes would have every larger
- * fragment dropped. Fragment to what the ring takes instead.
+ * (BCM4377_MAX_ACL_SIZE of data plus HCI_ACL_HDR_SIZE), and bcm4377_enqueue()
+ * refuses anything larger. The core fragments ACL data to the MTUs the
+ * controller reports, so a controller that reports more than the ring takes
+ * would have every larger fragment dropped. Fragment to what the ring takes
+ * instead.
  */
 static void bcm4377_clamp_acl_mtu(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
-	if (hdev->acl_mtu > HCI_MAX_ACL_SIZE) {
+	if (hdev->acl_mtu > BCM4377_MAX_ACL_SIZE) {
 		dev_info(&bcm4377->pdev->dev,
 			 "controller ACL MTU %u exceeds the ACL ring's %u, using %u\n",
-			 hdev->acl_mtu, HCI_MAX_ACL_SIZE, HCI_MAX_ACL_SIZE);
-		hdev->acl_mtu = HCI_MAX_ACL_SIZE;
+			 hdev->acl_mtu, BCM4377_MAX_ACL_SIZE,
+			 BCM4377_MAX_ACL_SIZE);
+		hdev->acl_mtu = BCM4377_MAX_ACL_SIZE;
 	}
 
-	if (hdev->le_mtu > HCI_MAX_ACL_SIZE) {
+	if (hdev->le_mtu > BCM4377_MAX_ACL_SIZE) {
 		dev_info(&bcm4377->pdev->dev,
 			 "controller LE MTU %u exceeds the ACL ring's %u, using %u\n",
-			 hdev->le_mtu, HCI_MAX_ACL_SIZE, HCI_MAX_ACL_SIZE);
-		hdev->le_mtu = HCI_MAX_ACL_SIZE;
+			 hdev->le_mtu, BCM4377_MAX_ACL_SIZE,
+			 BCM4377_MAX_ACL_SIZE);
+		hdev->le_mtu = BCM4377_MAX_ACL_SIZE;
 	}
 }
 
@@ -3033,6 +3047,21 @@ static void bcm4377_hci_reset(struct hci_dev *hdev)
 	/* A timeout while still setting up would only loop probe failures. */
 	if (hci_dev_test_flag(hdev, HCI_SETUP))
 		return;
+	/*
+	 * After a sleep that cut the controller's power, power_lost_work boots
+	 * the firmware again, which takes about 2.5 s. A command sent in the
+	 * meantime (bluetoothd's class of device, for one) times out after 2 s,
+	 * before that boot is done. A rebind then races the boot, and its
+	 * reprobe can fail with -EBUSY and leave the device without a driver.
+	 * Let the boot finish: if it fails, it asks for the rebind itself. A
+	 * timeout once the firmware is back (the HCI core's resume, say) still
+	 * rebinds.
+	 */
+	if (work_pending(&bcm4377->power_lost_work) ||
+	    READ_ONCE(bcm4377->power_lost_booting)) {
+		bt_dev_warn(hdev, "command timed out while the firmware boots after the sleep; not rebinding");
+		return;
+	}
 	bcm4377_queue_rebind(bcm4377, "controller not responding");
 }
 
@@ -3347,6 +3376,7 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 	struct hci_dev *hdev = bcm4377->hdev;
 	int ret = 0;
 
+	WRITE_ONCE(bcm4377->power_lost_booting, true);
 	hci_req_sync_lock(hdev);
 	/* A PM callback already holds the device lock that a PCI reset takes. */
 	bcm4377->reset_with_pci_lock = pci_locked;
@@ -3354,8 +3384,12 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 		ret = hci_reset_dev_sync(hdev);
 	bcm4377->reset_with_pci_lock = false;
 	hci_req_sync_unlock(hdev);
+	WRITE_ONCE(bcm4377->power_lost_booting, false);
 	if (ret) {
 		bt_dev_err(hdev, "firmware not back after the sleep: %d", ret);
+		/* A timeout during this boot did not rebind (bcm4377_hci_reset()). */
+		if (!pci_locked)
+			bcm4377_queue_rebind(bcm4377, "firmware not back after the sleep");
 		return ret;
 	}
 	bt_dev_info(hdev, "firmware booted again after the sleep");

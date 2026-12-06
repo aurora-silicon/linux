@@ -76,12 +76,14 @@ static unsigned reports;
 #define fallthrough __attribute__((fallthrough))
 #define WARN_ON_ONCE(cond) do { if (cond) warnings++; } while (0)
 #define container_of(ptr,type,member) ((type *)((char *)(ptr) - offsetof(type,member)))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 '''
 
 STUBS = r'''
 struct atcphy_hw { enum atcphy_generation gen;
     bool has_t8140_dp, dp_t8122, has_usb4, park_pipe_unlocked, park_dummy_phy, usb2_only;
-    bool clear_boot_hold, dp_banked_tunables, pipe_lock_unacked, no_ss_device; };
+    bool clear_boot_hold, dp_banked_tunables, pipe_lock_unacked, no_ss_device, restore_after_pd_off; };
 /* ACTUAL_ADMISSION */
 struct reset_controller_dev { int unused; };
 struct apple_atcphy {
@@ -98,7 +100,8 @@ struct apple_atcphy {
     /* T8132 ownership is tested without entering its lane-setup backend. */
     bool t8132_ss, t8132_common_owned, t8132_failed, cio_tunables, t8132_dp_alt;
     /* Device role on a PHY without SuperSpeed device mode (hw->no_ss_device). */
-    bool usb2_device;
+    bool usb2_device, pd_was_off, pd_state_forgotten;
+    struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp; } tunables;
 };
 struct phy { struct apple_atcphy *data; };
@@ -174,7 +177,7 @@ static void atcphy_pipehandler_set_mux(struct apple_atcphy *a, u32 data, u32 clk
 }
 static struct apple_atcphy *phy_get_drvdata(struct phy *f) { return f->data; }
 static struct apple_atcphy *typec_mux_get_drvdata(struct typec_mux_dev *m) { return m->data; }
-static void atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; restore_calls++; }
+static int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a; restore_calls++; return 0; }
 static int atcphy_usb2_power_off(struct apple_atcphy *a) {
     (void)a; usb2_power_off_calls++; return 0;
 }
@@ -838,7 +841,7 @@ def harness(source):
                block(source, "static enum atcphy_mode atcphy_usb2_device_mode("),
                block(source, "static enum atcphy_pipehandler_state\natcphy_pipe_state_for("),
                # atcphy_usb3_set_mode() moves a no-SuperSpeed-device role to USB2 through it.
-               "static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);"]
+               "static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode);\nstatic int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);"]
     functions = "\n".join(helpers + [block(source, "static " + kind + " " + name + "(")
                                       for kind, name in function_specs])
     configure = block(source, "static int atcphy_configure(")
@@ -853,17 +856,17 @@ def harness(source):
 
 
 MUTATIONS = {'usb-stop-keeps-dirty-cio': ('atcphy_usb3_power_off',
- 'atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty)', 'atcphy_mode_is_cio(atcphy->mode))'),
+ 'if (atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty)', 'if (atcphy_mode_is_cio(atcphy->mode))'),
  'usb-stop-drops-cio': ('atcphy_usb3_power_off',
- 'atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty', 'false'),
+ 'if (atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty)', 'if (false)'),
  'usb-stop-keeps-usb-too': ('atcphy_usb3_power_off',
- 'atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty', '!atcphy->mode_dirty'),
+ 'if (atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty)', 'if (!atcphy->mode_dirty)'),
  'usb-stop-keeps-cio-t8132-only': ('atcphy_usb3_power_off',
- 'atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty',
- 'atcphy->hw->gen == ATCPHY_GENERATION_T8132 && atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty'),
+ 'if (atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty)',
+ 'if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && atcphy_mode_is_cio(atcphy->mode) && !atcphy->mode_dirty)'),
  'usb4-stop-skips-pipe-park': ('atcphy_usb3_power_off',
- 'ret = atcphy_park_pipehandler(atcphy, true);',
- 'ret = atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB4 ? 0 : atcphy_park_pipehandler(atcphy, true);'),
+ '\tret = atcphy_park_pipehandler(atcphy, true);\n\tif (ret)',
+ '\tret = atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB4 ? 0 : atcphy_park_pipehandler(atcphy, true);\n\tif (ret)'),
  'cio-mux-disconnect-keeps-lanes': ('atcphy_mux_switch',
  'ret = atcphy_configure(atcphy, target_mode);\n\tif (ret)',
  'ret = target_mode == APPLE_ATCPHY_MODE_OFF && atcphy_mode_is_cio(atcphy->mode) ? 0 : atcphy_configure(atcphy, target_mode);\n\tif (ret)'),
@@ -880,12 +883,13 @@ MUTATIONS = {'usb-stop-keeps-dirty-cio': ('atcphy_usb3_power_off',
  'if (atcphy->usb2_device)\n\t\ttarget_mode = atcphy_usb2_device_mode(target_mode);',
  'if (false)\n\t\ttarget_mode = atcphy_usb2_device_mode(target_mode);'),
  't8132-device-role-sticks-after-poweroff': ('atcphy_usb3_power_off',
- 'atcphy->usb2_device = false;', '(void)0;'),
+ '\tatcphy->usb2_device = false;\n\tatcphy->usb3_port_off = false;\n',
+ '\t(void)0;\n\tatcphy->usb3_port_off = false;\n'),
  't8132-device-role-set-on-route-error': ('atcphy_usb3_set_mode',
  'if (!ret && usb2_device)\n\t\tatcphy->usb2_device = true;',
  'if (usb2_device)\n\t\tatcphy->usb2_device = true;'),
  't8132-device-to-host-stays-usb2': ('atcphy_usb3_set_mode',
- 'if (atcphy->mode == APPLE_ATCPHY_MODE_USB2 &&\n\t\t\t    atcphy_usb2_device_mode(target) != target) {',
+ 'if (atcphy->mode_dirty ||\n\t\t\t    (atcphy->mode == APPLE_ATCPHY_MODE_USB2 &&\n\t\t\t     atcphy_usb2_device_mode(target) != target)) {',
  'if (false) {'),
  't8132-pin-d-keeps-dp': ('enum atcphy_mode atcphy_usb2_device_mode',
  'mode == APPLE_ATCPHY_MODE_USB3 || mode == APPLE_ATCPHY_MODE_USB3_DP',

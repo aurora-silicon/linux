@@ -966,3 +966,50 @@ out:
 	kfree(buf);
 	return err;
 }
+
+int isp_cmd_ch_deskview_mode_set(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	struct cmd_ch_deskview_mode_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_DESKVIEW_MODE_SET),
+		.chan = chan,
+		.enable = enable,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_tile_gdc_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	struct cmd_ch_tile_gdc_enable args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_TILE_GDC_ENABLE),
+		.chan = chan,
+		.enable = enable,
+	};
+	return CISP_SEND_OUT(isp, &args);
+}
+
+int isp_cmd_ch_max_gdc_strength_get(struct apple_isp *isp, u32 chan,
+				    u32 strength[2])
+{
+	struct cmd_ch_gdc_strength args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MAX_GDC_STRENGTH_GET),
+		.chan = chan,
+	};
+	int err = CISP_SEND_OUT(isp, &args);
+
+	if (err)
+		return err;
+	strength[0] = args.strength[0];
+	strength[1] = args.strength[1];
+	return 0;
+}
+
+int isp_cmd_ch_gdc_strength_set(struct apple_isp *isp, u32 chan,
+				const u32 strength[2])
+{
+	struct cmd_ch_gdc_strength args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_GDC_STRENGTH_SET),
+		.chan = chan,
+		.strength = { strength[0], strength[1] },
+	};
+	return CISP_SEND_OUT(isp, &args);
+}
