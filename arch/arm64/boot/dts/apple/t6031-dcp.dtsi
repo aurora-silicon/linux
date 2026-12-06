@@ -6,6 +6,8 @@
  * on apple,t6031 machines, so they stay disabled on T6034.
  */
 
+#include <dt-bindings/phy/phy.h>
+
 / {
 	aliases {
 		/* The boot loader finds the display nodes through these. */
@@ -154,6 +156,19 @@
 	apple,bw-scratch = <&pmgr_dcp 0 4 0x1210>;
 	apple,pmp-report = <&pmp_report_dispext0>;
 	apple,dcp-index = <1>;
+	/*
+	 * External display on any of the three USB-C ports: dcpext0 is
+	 * crossbar state 0 of each ATC and its DPTX target is the ATC index.
+	 */
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>;
+	mux-control-names = "typec0", "typec1", "typec2";
+	apple,typec-mux-indices = <0 0 0>;
+	apple,typec-dptx-phys = <0 1 2>;
 
 	piodma {
 		iommus = <&dispext0_dart 4>;

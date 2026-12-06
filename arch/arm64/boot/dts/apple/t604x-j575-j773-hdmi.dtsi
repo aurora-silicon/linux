@@ -21,23 +21,34 @@
 		dcpext0 = &dcpext0;
 	};
 
+	/*
+	 * disp0's first clock in the boot loader's device tree, matching
+	 * sibling T6041 boards (t6041-j614c-j616c.dtsi) and T6040.
+	 */
+	clk_disp0: clock-disp0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <712000000>;
+		clock-output-names = "disp0";
+	};
+
 	reserved-memory {
 		/* Filled by the boot loader from this boot's ADT, as dcpext1's. */
-		dcpext0_text: dcpext0-text {
+		dcpext0_text: dcpext0-text@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext0_data: dcpext0-data {
+		dcpext0_data: dcpext0-data@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
 			status = "disabled";
 		};
 
-		dcpext0_heap: dcpext0-heap {
+		dcpext0_heap: dcpext0-heap@0 {
 			compatible = "apple,asc-mem";
 			reg = <0x0 0x0 0x0 0x4000>;
 			no-map;
@@ -94,4 +105,9 @@
 	apple,dptx-phy = <4>;
 	memory-region = <&dcpext0_text>, <&dcpext0_data>, <&dcpext0_heap>;
 	memory-region-names = "text", "data", "heap";
+};
+
+&dcp {
+	clocks = <&clk_disp0>;
+	apple,display-power = <&dcp_power>;
 };

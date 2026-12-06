@@ -28,8 +28,8 @@ spec.loader.exec_module(fixture)
 pre = fixture.PRELUDE
 pre = pre.replace('typedef uint8_t u8;', 'typedef uint8_t u8; typedef uint16_t u16;')
 pre = pre.replace('#define AVD_MAX_INST 512', '#define AVD_MAX_INST 512\n#define AVD_CODEC_HEVC 0')
-pre = pre.replace('struct vb2_buffer { struct { size_t length; } planes[1]; dma_addr_t dma; };',
-                  'struct vb2_buffer { struct { size_t length; } planes[1]; dma_addr_t dma; void *cpu; size_t payload; u64 timestamp; };')
+pre = pre.replace('struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; };',
+                  'struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; void *cpu; size_t payload; u64 timestamp; };')
 pre = pre.replace('struct avd_comp comp; unsigned int bank;', 'struct avd_comp comp; unsigned int bank; struct { unsigned int width,height,bit_depth; } vp9;')
 pre = pre.replace('struct vb2_v4l2_buffer *dst; } bufs;', 'struct vb2_v4l2_buffer *src,*dst; } bufs;')
 pre = pre.replace('unsigned int fifo_idx, pp_total;', 'unsigned int fifo_idx, pp_total, max_frames; int ctrl_hdl; bool scratch_sized; enum avd_image_fmt scratch_fmt;')
@@ -119,6 +119,7 @@ static int avd_init_job(struct avd_ctx *ctx,int codec,size_t segments) {
 }
 static int avd_submit_job(struct avd_ctx *ctx);
 '''
+pre += fixture.ix_grid_fixture(AVD)
 pre = pre.replace('dma_addr_t comp_out, y_out, uv_out;', 'dma_addr_t comp_out, y_out, uv_out, coded_in;')
 
 
@@ -334,6 +335,15 @@ int main(int argc,char **argv) {
  assert_seg_map(&frame, new_seg->addr);
  assert(!(make_flags1(&ctx, &keep) & VP9_SEG_RESET(1)));
  avd_vp9_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+ /* Kept feature data reaches the hardware only while segmentation is on. */
+ {struct v4l2_vp9_segmentation *seg = &p->b->cur.seg, saved = *seg;
+  seg->feature_enabled[0] = V4L2_VP9_SEGMENT_FEATURE_ENABLED(V4L2_VP9_SEG_LVL_ALT_Q);
+  seg->feature_data[0][V4L2_VP9_SEG_LVL_ALT_Q] = 50;
+  seg->flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+  assert(seg_features(&ctx, NULL, 0) == (VP9_FEAT_LVL_ALT_Q_EN(1) | VP9_FEAT_LVL_ALT_Q(50)));
+  seg->flags = 0;
+  assert(!seg_features(&ctx, NULL, 0));
+  *seg = saved;}
  params.seg.flags = 0;
  /* The firmware transport still needs the format's size: smaller and larger frames are refused. */
  params.frame_width_minus_1=959;params.frame_height_minus_1=539;
