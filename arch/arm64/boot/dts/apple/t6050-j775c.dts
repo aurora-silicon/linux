@@ -827,10 +827,26 @@
 				compatible = "apple,smc-hwmon";
 				apple,discover-temperatures;
 				apple,soc-die-keys = "TCMb";
+				apple,thermal-pressure-key = "mTPL";
 
 				power-PD0R {
 					apple,key-id = "PD0R";
 					label = "DC Input Power";
+				};
+
+				power-PSTR {
+					apple,key-id = "PSTR";
+					label = "Total System Power";
+				};
+
+				power-PHPC {
+					apple,key-id = "PHPC";
+					label = "Heatpipe Power";
+				};
+
+				power-PMVR {
+					apple,key-id = "PMVR";
+					label = "3.8 V Rail Power";
 				};
 
 				fan-F0Ac {
@@ -840,6 +856,7 @@
 					apple,fan-maximum = "F0Mx";
 					apple,fan-target = "F0Tg";
 					apple,fan-mode = "F0md";
+					apple,fan-manual-control;
 				};
 
 				fan-F1Ac {
@@ -849,6 +866,7 @@
 					apple,fan-maximum = "F1Mx";
 					apple,fan-target = "F1Tg";
 					apple,fan-mode = "F1md";
+					apple,fan-manual-control;
 				};
 			};
 
