@@ -147,7 +147,7 @@ impl crate::g17::Firmware {
             .flatten()
             .filter_map(|entry| entry.pair.as_ref())
             .find(|pair| pair.qids().contains(&qid))
-            .and_then(|pair| pair.oldest_packet());
+            .and_then(|pair| pair.oldest_unblamed_packet());
         if let Some(packet) = packet {
             // Unclassified work counts as innocent, and a blamed group must never be replayed.
             // Collateral work stays spared: its failure stays non-sticky, and with ECANCELED

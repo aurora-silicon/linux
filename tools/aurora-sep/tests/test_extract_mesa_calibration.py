@@ -490,6 +490,65 @@ class CalibrationExtractorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "more APFS extents"):
             self.scan_image(apfs_image(record, extents=(7, 9) * 6))
 
+    def test_discover_isc_inputs_ignores_usb_pcie_loop_decoys_and_partlabel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sys_bus = root / "sys/bus/platform"
+            (sys_bus / "drivers").mkdir(parents=True)
+            sys_block = root / "sys/class/block"
+            sys_block.mkdir(parents=True)
+            dev_root = root / "dev"
+            dev_root.mkdir(parents=True)
+
+            def add_part(name, rel_dev, plat_rel, driver, devtype="partition"):
+                dev_dir = root / "sys/devices" / rel_dev
+                dev_dir.mkdir(parents=True, exist_ok=True)
+                if plat_rel is not None:
+                    plat = root / "sys/devices" / plat_rel
+                    plat.mkdir(parents=True, exist_ok=True)
+                    if not (plat / "subsystem").exists():
+                        (plat / "subsystem").symlink_to(sys_bus)
+                    if driver is not None:
+                        drv = sys_bus / "drivers" / driver
+                        drv.mkdir(parents=True, exist_ok=True)
+                        if not (plat / "driver").exists():
+                            (plat / "driver").symlink_to(drv)
+                (dev_dir / "uevent").write_text(
+                    f"DEVNAME={name}\nDEVTYPE={devtype}\n"
+                    f"PARTNAME={extractor.ISC_PARTITION_NAME}\n"
+                )
+                (sys_block / name).symlink_to(dev_dir)
+                node = dev_root / name
+                node.write_bytes(b"")
+                return node
+
+            usb = add_part(
+                "sda1",
+                "platform/soc/382280000.usb/xhci-hcd.0.auto/usb1/block/sda/sda1",
+                "platform/soc/382280000.usb/xhci-hcd.0.auto",
+                "xhci-hcd",
+            )
+            add_part(
+                "nvme1n1p1",
+                "platform/soc/690000000.pcie/pci0000:00/nvme/nvme1/nvme1n1/nvme1n1p1",
+                "platform/soc/690000000.pcie",
+                "pcie-apple",
+            )
+            add_part("loop0p1", "virtual/block/loop0/loop0p1", None, None)
+            by_partlabel = dev_root / "disk/by-partlabel"
+            by_partlabel.mkdir(parents=True)
+            (by_partlabel / extractor.ISC_PARTITION_NAME).symlink_to(usb)
+
+            self.assertEqual(extractor.discover_isc_inputs(sys_block, dev_root), [])
+
+            ans = add_part(
+                "nvme0n1p1",
+                "platform/soc/27bcc0000.nvme/nvme/nvme0/nvme0n1/nvme0n1p1",
+                "platform/soc/27bcc0000.nvme",
+                "nvme-apple",
+            )
+            self.assertEqual(extractor.discover_isc_inputs(sys_block, dev_root), [ans])
+
 
 if __name__ == "__main__":
     unittest.main()

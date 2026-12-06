@@ -249,6 +249,10 @@
 #define CS42L84_DEBOUNCE_TIME_125MS		0b001
 #define CS42L84_DEBOUNCE_TIME_500MS		0b011
 
+/* The fall debounce cs42l84_setup_plug_detect() programs on tip and ring sense. */
+#define CS42L84_SENSE_FALL_DEBOUNCE		CS42L84_DEBOUNCE_TIME_125MS
+#define CS42L84_SENSE_FALL_DEBOUNCE_MS		125
+
 #define CS42L84_BOOT_TIME_US			3000
 #define CS42L84_CLOCK_SWITCH_DELAY_US		150
 #define CS42L84_PLL_LOCK_POLL_US		250
@@ -258,5 +262,18 @@
 
 /* Poll interval while a mic-equipped headset is attached, looking for remote button pulses. */
 #define CS42L84_REMOTE_POLL_MS			30
+/*
+ * How long a remote button edge is held back before it is reported. Pulling
+ * the plug out shorts the microphone ring (the play/pause signal) before the
+ * plug sense has debounced the removal; a press is only reported once the
+ * plug has stayed in for twice the sense fall debounce after it.
+ */
+#define CS42L84_REMOTE_HOLD_MS			(2 * CS42L84_SENSE_FALL_DEBOUNCE_MS)
+/*
+ * Edges that can be held back at once. A button needs a released poll between
+ * two rises, so each of the three rises at most every 2 polls: within one hold
+ * that is 3 * DIV_ROUND_UP(250, 2 * 30) = 15 edges.
+ */
+#define CS42L84_REMOTE_HELD_MAX			16
 
 #endif /* __CS42L84_H__ */
