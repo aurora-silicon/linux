@@ -309,7 +309,7 @@ static bool isp_sensor_config_frame(const struct cmd_ch_camera_config *config,
 	if (!config->in_width2 || !config->in_height2 ||
 	    (config->in_width2 | config->in_height2) & 1 ||
 	    config->in_width2 != config->in_width ||
-	    config->in_height2 * 2 != config->in_height)
+	    (u64)config->in_height2 * 2 != config->in_height)
 		return false;
 
 	*frame = (struct coord){ config->in_width2, config->in_height2 };
