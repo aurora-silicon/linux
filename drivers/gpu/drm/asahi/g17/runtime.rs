@@ -1643,9 +1643,12 @@ impl Backend {
             }
         };
         let dev = shared.drm()?;
+        // QUEUE_CREATE builds the context here, in the client's ioctl: a failure comes back from
+        // it, so the context's objects are charged to the client.
         let alloc = super::object::Allocator {
             dev: &dev,
             uat: &uat,
+            client: vm.memory_client(),
         };
         let owner_pid =
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
@@ -1889,7 +1892,7 @@ impl Backend {
         let lease = self.shared.preparations.enter_until(admission)?;
         let dev = self.shared.drm()?;
         let uat = self.shared.state.lock().as_ref().ok_or(ENODEV)?.uat.clone();
-        let alloc = super::object::Allocator { dev: &dev, uat: &uat };
+        let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
         let mut pages = Some(super::freelist::Pages::for_compute(&alloc, required,
             self.context.vm().memory_client())?);
         let mut alias = Some(pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?);
@@ -2114,6 +2117,7 @@ impl Backend {
             let alloc = super::object::Allocator {
                 dev: &dev,
                 uat: &uat,
+                client: None,
             };
             let reservation = match reservation {
                 Ok(reservation) => reservation,
@@ -2293,6 +2297,7 @@ impl Backend {
         let alloc = super::object::Allocator {
             dev: &dev,
             uat: &uat,
+            client: None,
         };
         let reservation = match source {
             Ok(reservation) => reservation,
@@ -2387,6 +2392,7 @@ impl Backend {
 /// The physical namespace bounds the batch independently of open logical queues.
 /// Collection failure leaves the engine's Active owner intact for a stopped retry.
 pub(super) struct DeferredBatch {
+    object_pool: Option<Arc<super::object::Pool>>,
     has_source_completions: bool,
     values: KVVec<super::completion::Deferred>,
     /// Exited owners detached from idle retained compute queues and the backing
@@ -2427,7 +2433,8 @@ impl DeferredBatch {
     }
     /// Holds nothing: finished, or never used.
     pub(super) fn is_idle(&self) -> bool {
-        !self.has_source_completions
+        self.object_pool.is_none()
+            && !self.has_source_completions
             && self.values.is_empty()
             && self.bindings.is_empty()
             && self.vacated.is_empty()
@@ -2441,6 +2448,7 @@ impl DeferredBatch {
             0
         };
         Ok(Self {
+            object_pool: None,
             has_source_completions: false,
             values: KVVec::with_capacity(capacity, GFP_KERNEL)?,
             bindings: KVVec::with_capacity(detached, GFP_KERNEL)?,
@@ -2580,6 +2588,9 @@ impl DeferredBatch {
         }
         for release in self.tvb.drain_all() {
             drop(release);
+        }
+        if let Some(pool) = self.object_pool.take() {
+            pool.reap_deferred(super::channel::control_witnessed());
         }
     }
 }
@@ -4845,6 +4856,7 @@ impl super::Firmware {
             freed |= busy && queue.channel_free();
             releasing |= queue.pool_release_pending();
         }
+        deferred.object_pool = Some(self.pool.clone());
         freed |= self.queues.observe_pool_releases(&self.init, deferred)? != 0;
         let shared = &self.primary.state.shared;
         // Edge notifications cover the transitions this driver makes; every

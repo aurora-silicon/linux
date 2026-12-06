@@ -392,6 +392,7 @@ impl KernelObject {
 }
 struct Allocator<'a> {dev:&'a Device,uat:&'a Uat}
 impl Allocator<'_> {
+ fn backing(&self,size:usize,cpu:CpuMap)->Result<KernelObject> {KernelObject::backing(self.dev,size,cpu)}
 '''+method+'''
 }
 fn case(obstacles:&[(usize,u64,u64)],fault:Option<usize>,size:usize,expected:std::result::Result<u64,i32>,attempts:usize) {
