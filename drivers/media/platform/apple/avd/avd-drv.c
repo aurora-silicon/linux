@@ -465,9 +465,7 @@ static __poll_t avd_poll(struct file *file, poll_table *wait)
 	struct video_device *vdev = fh->vdev;
 	__poll_t events;
 
-	if (mutex_lock_interruptible(vdev->lock))
-		return EPOLLERR;
-
+	mutex_lock(vdev->lock);
 	events = v4l2_m2m_poll(file, fh->m2m_ctx, wait);
 	/* Remove may have woken the queues before poll installed its waits. */
 	if (!video_is_registered(vdev))

@@ -256,6 +256,24 @@ static void avd_pm_disable_suspend_failure_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
 }
 
+static void avd_pm_disable_resume_failure_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test);
+	avd_pm_unmap(avd, &fixture->unmap);
+	/* Fail runtime resume before avd_pm_power_on() activates DART. */
+	avd->dev->power.runtime_error = -EIO;
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->unmap_step, 0U);
+	KUNIT_EXPECT_FALSE(test, fixture->unmapped_active);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 0U);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_TRUE(test, list_empty(&avd->pm.deferred_unmaps));
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
+}
+
 static void avd_pm_suspend_gate_test(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
@@ -803,6 +821,7 @@ static struct kunit_case avd_pm_test_cases[] = {
 	KUNIT_CASE(avd_pm_disable_forbidden_test),
 	KUNIT_CASE(avd_pm_disable_suspended_test),
 	KUNIT_CASE(avd_pm_disable_suspend_failure_test),
+	KUNIT_CASE(avd_pm_disable_resume_failure_test),
 	KUNIT_CASE(avd_pm_resume_order_test),
 	KUNIT_CASE(avd_pm_resume_failure_test),
 	KUNIT_CASE(avd_pm_suspend_failure_test),

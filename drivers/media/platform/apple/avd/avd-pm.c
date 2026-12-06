@@ -505,10 +505,20 @@ void avd_pm_disable(struct avd_dev *avd)
 	/* No queue_mutex is held here: let a woken handler thread finish. */
 	if (avd->pm.irq >= 0)
 		synchronize_irq(avd->pm.irq);
-	/* Release any remaining DMA allocations before the domain detaches. */
+	/* Only release deferred DMA allocations while DART can invalidate them. */
 	scoped_guard(mutex, &avd->pm.lock) {
-		avd_pm_drain_unmaps(avd);
-		avd->pm.dart_active = false;
+		if (avd->pm.dart_active) {
+			avd_pm_drain_unmaps(avd);
+			avd->pm.dart_active = false;
+		} else if (!list_empty(&avd->pm.deferred_unmaps)) {
+			struct avd_deferred_unmap *unmap, *next;
+
+			dev_warn(avd->dev,
+				 "retaining deferred DMA buffers while DART is inactive\n");
+			list_for_each_entry_safe(unmap, next,
+						 &avd->pm.deferred_unmaps, node)
+				list_del_init(&unmap->node);
+		}
 	}
 	avd_pm_perf_suspend(avd);
 	pm_runtime_set_suspended(avd->dev);
