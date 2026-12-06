@@ -7,6 +7,7 @@
  * This includes the lid open/close and power button notifications.
  */
 
+#include <linux/apple-touchid.h>
 #include <linux/device.h>
 #include <linux/input.h>
 #include <linux/mfd/core.h>
@@ -39,6 +40,8 @@ MODULE_PARM_DESC(lid_wake_settle_ms,
  * @lid_held: A lid-open report was held until a full resume
  * @power_wake_held: A waking power/Touch ID press was consumed during sleep;
  *                   suppress its matching post-resume release
+ * @touchid_dropped: A power/Touch ID press came in while Touch ID was reading
+ *                   and was dropped; drop its release too
  * @wake_end_ns: CLOCK_MONOTONIC timestamp when wakeup_mode last closed
  * @sleep_start: CLOCK_BOOTTIME at the start of the current sleep attempt
  * @dark: A dark wake must recheck the lid before sleeping again
@@ -50,11 +53,15 @@ struct macsmc_input {
 	struct notifier_block nb;
 	struct notifier_block pm_nb;
 	unsigned int lid_settle_ms;
-	/* protects wakeup_mode, lid_held, power_wake_held, wake_end_ns, sleep_start and dark */
+	/*
+	 * protects wakeup_mode, lid_held, power_wake_held, touchid_dropped,
+	 * wake_end_ns, sleep_start and dark
+	 */
 	struct mutex lid_lock;
 	bool wakeup_mode;
 	bool lid_held;
 	bool power_wake_held;
+	bool touchid_dropped;
 	u64 wake_end_ns;
 	ktime_t sleep_start;
 	bool dark;
@@ -118,6 +125,27 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 		}
 
 		pm_wakeup_dev_event(smcin->dev, 0, false);
+
+		/*
+		 * The Touch ID sensor is the power key's cap: like macOS,
+		 * ignore a press while it reads or just after, and that
+		 * press's release. A reported press always gets its release,
+		 * so the key is never left down.
+		 */
+		if (state) {
+			u64 at = received_ns && *received_ns ? *received_ns : ktime_get_ns();
+
+			smcin->touchid_dropped = apple_touchid_busy(at);
+			if (smcin->touchid_dropped) {
+				dev_info_ratelimited(smcin->dev,
+						     "power key pressed while Touch ID reads: ignored\n");
+				return;
+			}
+		} else if (smcin->touchid_dropped) {
+			smcin->touchid_dropped = false;
+			return;
+		}
+
 		input_report_key(smcin->input, KEY_POWER, state);
 		input_sync(smcin->input);
 		break;

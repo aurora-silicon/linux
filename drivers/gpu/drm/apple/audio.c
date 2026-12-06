@@ -541,10 +541,8 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		dcpaud->open_unplugged = !dcpaud->connected;
 		dcpaud->open_cookie = dcpaud->connection_cookie;
 		mutex_unlock(&dcpaud->data_lock);
-		if (dcpaud->open_unplugged) {
-			hw = dcp_pcm_hw_unplugged;
-			goto refine;
-		}
+		if (dcpaud->open_unplugged)
+			goto fallback_unplugged;
 		ret = dcpaud_read_remote_info(dcpaud);
 	}
 #endif
@@ -559,8 +557,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		dcpaud->open_unplugged = true;
 		dcpaud->open_cookie = dcpaud->connection_cookie - 1;
 		mutex_unlock(&dcpaud->data_lock);
-		hw = dcp_pcm_hw_unplugged;
-		goto refine;
+		goto fallback_unplugged;
 	}
 	if (ret < 0)
 		goto err_release_dma;
@@ -576,6 +573,13 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 			    SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_HW_PARAM_CHANNELS, -1);
 
 	hw = dcp_pcm_hw;
+	goto refine;
+
+fallback_unplugged:
+	dcpaud_release_dma(dcpaud);
+	dcp_audio_dma_put(dcpaud->dcp_dev);
+	have_dma = false;
+	hw = dcp_pcm_hw_unplugged;
 refine:
 	hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 			  SNDRV_PCM_INFO_INTERLEAVED;

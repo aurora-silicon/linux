@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright 2023 Eileen Yoon <eyn@gmx.com> */
 
+#include <linux/limits.h>
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -744,10 +745,11 @@ static int isp_set_preset(struct apple_isp *isp, struct isp_format *fmt,
 }
 
 static struct isp_preset *isp_select_preset(struct apple_isp *isp, u32 width,
-				     u32 height, u32 pixelformat)
+					    u32 height, u32 pixelformat)
 {
 	struct isp_preset *preset, *best = &isp->presets[0];
-	int i, score, best_score = INT_MAX;
+	u64 score, best_score = U64_MAX;
+	int i;
 
 	bool p010 = pixelformat == V4L2_PIX_FMT_P010 && isp_has_p010(isp);
 
@@ -763,8 +765,8 @@ static struct isp_preset *isp_select_preset(struct apple_isp *isp, u32 width,
 		preset = &isp->presets[i];
 		if (p010 && !preset->p010)
 			continue;
-		score = abs((int)preset->output_dim.x - (int)width) +
-		abs((int)preset->output_dim.y - (int)height);
+		score = abs_diff((u64)preset->output_dim.x, (u64)width) +
+			abs_diff((u64)preset->output_dim.y, (u64)height);
 		if (score < best_score) {
 			best = preset;
 			best_score = score;

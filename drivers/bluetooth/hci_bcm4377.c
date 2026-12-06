@@ -120,9 +120,18 @@ enum bcm4377_chip {
 #define BCM4377_CONTROL_MSG_SIZE		   0x34
 #define BCM4377_XFER_RING_MAX_INPLACE_PAYLOAD_SIZE (4 * 0xff)
 
-#define MAX_ACL_PAYLOAD_SIZE   (HCI_MAX_FRAME_SIZE + HCI_ACL_HDR_SIZE)
+/*
+ * Modern controllers (such as BCM4388) advertise ACL MTUs above the legacy
+ * HCI_MAX_ACL_SIZE (1024). Size each mapped ACL ring slot to 4 KiB
+ * (128 * 4 KiB = 512 KiB exact) so controllers up to 4092-byte ACL MTU run
+ * without host fragmentation while preserving safe clamping above that bound.
+ */
+#define BCM4377_MAX_ACL_SIZE   (4096 - HCI_ACL_HDR_SIZE)
+#define MAX_ACL_PAYLOAD_SIZE   (BCM4377_MAX_ACL_SIZE + HCI_ACL_HDR_SIZE)
 #define MAX_SCO_PAYLOAD_SIZE   (HCI_MAX_SCO_SIZE + HCI_SCO_HDR_SIZE)
 #define MAX_EVENT_PAYLOAD_SIZE (HCI_MAX_EVENT_SIZE + HCI_EVENT_HDR_SIZE)
+
+static_assert(MAX_ACL_PAYLOAD_SIZE <= U16_MAX);
 
 enum bcm4377_otp_params_type {
 	BCM4377_OTP_BOARD_PARAMS,
@@ -2080,27 +2089,30 @@ static int bcm4377_hci_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 
 /*
  * The ACL transfer ring takes at most MAX_ACL_PAYLOAD_SIZE bytes per entry
- * (HCI_MAX_ACL_SIZE of data), and bcm4377_enqueue() refuses anything larger.
- * The core fragments ACL data to the MTUs the controller reports, so a
- * controller that reports more than the ring takes would have every larger
- * fragment dropped. Fragment to what the ring takes instead.
+ * (BCM4377_MAX_ACL_SIZE of data plus HCI_ACL_HDR_SIZE), and bcm4377_enqueue()
+ * refuses anything larger. The core fragments ACL data to the MTUs the
+ * controller reports, so a controller that reports more than the ring takes
+ * would have every larger fragment dropped. Fragment to what the ring takes
+ * instead.
  */
 static void bcm4377_clamp_acl_mtu(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
-	if (hdev->acl_mtu > HCI_MAX_ACL_SIZE) {
+	if (hdev->acl_mtu > BCM4377_MAX_ACL_SIZE) {
 		dev_info(&bcm4377->pdev->dev,
 			 "controller ACL MTU %u exceeds the ACL ring's %u, using %u\n",
-			 hdev->acl_mtu, HCI_MAX_ACL_SIZE, HCI_MAX_ACL_SIZE);
-		hdev->acl_mtu = HCI_MAX_ACL_SIZE;
+			 hdev->acl_mtu, BCM4377_MAX_ACL_SIZE,
+			 BCM4377_MAX_ACL_SIZE);
+		hdev->acl_mtu = BCM4377_MAX_ACL_SIZE;
 	}
 
-	if (hdev->le_mtu > HCI_MAX_ACL_SIZE) {
+	if (hdev->le_mtu > BCM4377_MAX_ACL_SIZE) {
 		dev_info(&bcm4377->pdev->dev,
 			 "controller LE MTU %u exceeds the ACL ring's %u, using %u\n",
-			 hdev->le_mtu, HCI_MAX_ACL_SIZE, HCI_MAX_ACL_SIZE);
-		hdev->le_mtu = HCI_MAX_ACL_SIZE;
+			 hdev->le_mtu, BCM4377_MAX_ACL_SIZE,
+			 BCM4377_MAX_ACL_SIZE);
+		hdev->le_mtu = BCM4377_MAX_ACL_SIZE;
 	}
 }
 
