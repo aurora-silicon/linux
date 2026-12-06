@@ -2740,10 +2740,14 @@ static unsigned long apple_rtkit_handshake_jiffies(struct apple_rtkit *rtk)
 	return min_t(unsigned long, t, left);
 }
 
-/* Wait for @c up to @ms, or with @ms 0 up to apple_rtkit_handshake_jiffies(). */
+/*
+ * Wait for @c up to @ms, or with @ms 0 up to apple_rtkit_handshake_jiffies(). When
+ * polling, a wait of its own @ms ends at its deadline: each slice is cut to what is
+ * left, and nothing completed after it counts. @ms 0 keeps the handshake's slices.
+ */
 static int apple_rtkit_wait_ms(struct apple_rtkit *rtk, struct completion *c, unsigned int ms)
 {
-	unsigned long timeout;
+	unsigned long timeout, slice;
 	long t;
 	int ret;
 
@@ -2762,12 +2766,19 @@ static int apple_rtkit_wait_ms(struct apple_rtkit *rtk, struct completion *c, un
 		if (ret < 0)
 			return ret;
 
-		t = apple_rtkit_wait_timeout(rtk, c, msecs_to_jiffies(10));
+		slice = msecs_to_jiffies(10);
+		if (ms) {
+			t = (long)(timeout - jiffies);
+			if (t <= 0)
+				return -ETIME;
+			slice = min_t(unsigned long, slice, t);
+		}
+		t = apple_rtkit_wait_timeout(rtk, c, slice);
 		if (t < 0)
 			return t;
 		if (t > 0)
 			return 0;
-	} while (time_before(jiffies, timeout));
+	} while (ms || time_before(jiffies, timeout));
 
 	/* Completed after the last wait, before the deadline check. */
 	return try_wait_for_completion(c) ? 0 : -ETIME;
