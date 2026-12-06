@@ -54,10 +54,16 @@ impl Layout {
         Self::m5_for(ContextStore::selected(board), !board.g17d_forms())
     }
 
-    pub(in crate::g17) fn prepare(self, state: &mut [u8], pass: &RenderPass) -> Result {
+    pub(in crate::g17) fn prepare(
+        self,
+        state: &mut [u8],
+        width: u32,
+        height: u32,
+        clear_auxiliary: bool,
+    ) -> Result {
         if state.len() < self.bytes { return Err(EINVAL); }
         if let Some(viewport_offset) = self.viewport {
-            let viewport = storage::Viewport::new(pass.width, pass.height)?
+            let viewport = storage::Viewport::new(width, height)?
                 .with_control(self.viewport_control);
             let offset = self.deflake + viewport_offset;
             let view = state.get_mut(offset..offset + size_of::<storage::Viewport>())
@@ -67,7 +73,9 @@ impl Layout {
             // The caller exclusively owns this unpublished command generation.
             unsafe { viewport.apply(&mut *view) };
         }
-        state[self.auxiliary..self.auxiliary + storage::AUXILIARY_SIZE].fill(0);
+        if clear_auxiliary {
+            state[self.auxiliary..self.auxiliary + storage::AUXILIARY_SIZE].fill(0);
+        }
         Ok(())
     }
 }
@@ -101,6 +109,10 @@ pub(in crate::g17) struct Generation {
     views: Views,
     state: KernelObject,
     pub(super) ordinal: Option<u64>,
+    /// Whether the 32 KiB auxiliary framebuffer must be zeroed before the next pass.
+    /// Starts true on allocation and is set on quarantine, recovery resync, or prepare
+    /// failure/discard so clean same-context reuse skips rewriting 32 KiB of WC memory.
+    aux_dirty: bool,
 }
 impl Generation {
     pub(in crate::g17) fn allocate_state(alloc: &Allocator<'_>, vm: &mmu::Vm,
@@ -135,7 +147,11 @@ impl Generation {
                 mmu::UAT_PGSZ as u64, mmu::PROT_GPU_SHARED_RW, mmu::UAT_PGSZ)?;
             Views::Neo { deflake, auxiliary, fragment_client, fragment }
         };
-        Ok(KBox::new(Self { views, state, ordinal: None }, GFP_KERNEL)?)
+        Ok(KBox::new(Self { views, state, ordinal: None, aux_dirty: true }, GFP_KERNEL)?)
+    }
+
+    pub(in crate::g17) fn mark_auxiliary_dirty(&mut self) {
+        self.aux_dirty = true;
     }
 
     pub(in crate::g17) fn prepare(&mut self, ordinal: u64, pass: &RenderPass) -> Result {
@@ -151,7 +167,8 @@ impl Generation {
                 layout
             }
         };
-        layout.prepare(self.state.bytes_mut(), pass)?;
+        layout.prepare(self.state.bytes_mut(), pass.width, pass.height, self.aux_dirty)?;
+        self.aux_dirty = false;
         self.ordinal = Some(ordinal);
         Ok(())
     }
@@ -169,5 +186,44 @@ impl Generation {
                     base + layout.auxiliary as u64]
             }
         }
+    }
+}
+
+#[kunit_tests(asahi_g17_generation_aux_dirty)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_prepare_clears_auxiliary_only_when_dirty() {
+        let layout = Layout::m5(&crate::g17::fw::m5::initdata::J716C);
+        let mut state = KVec::with_capacity(layout.bytes, GFP_KERNEL).unwrap();
+        state.resize(layout.bytes, 0xa5, GFP_KERNEL).unwrap();
+
+        // Dirty prepare zeroes the entire 32 KiB auxiliary range and updates viewport.
+        assert!(layout.prepare(&mut state, 256, 128, true).is_ok());
+        assert!(state[layout.auxiliary..layout.auxiliary + storage::AUXILIARY_SIZE]
+            .iter()
+            .all(|&b| b == 0));
+
+        // Simulate same-context GPU pass data in auxiliary; clean prepare skips zeroing
+        // auxiliary while still rewriting the viewport for new dimensions.
+        let vp_off = layout.deflake + layout.viewport.unwrap();
+        let vp_len = size_of::<storage::Viewport>();
+        let mut vp_before = KVec::with_capacity(vp_len, GFP_KERNEL).unwrap();
+        vp_before
+            .extend_from_slice(&state[vp_off..vp_off + vp_len], GFP_KERNEL)
+            .unwrap();
+        state[layout.auxiliary] = 0x5a;
+        state[layout.auxiliary + storage::AUXILIARY_SIZE - 1] = 0x3c;
+        assert!(layout.prepare(&mut state, 512, 256, false).is_ok());
+        assert_eq!(state[layout.auxiliary], 0x5a);
+        assert_eq!(state[layout.auxiliary + storage::AUXILIARY_SIZE - 1], 0x3c);
+        assert_ne!(vp_before.as_slice(), &state[vp_off..vp_off + vp_len]);
+
+        // Marking dirty again scrubs the auxiliary range back to zero.
+        assert!(layout.prepare(&mut state, 512, 256, true).is_ok());
+        assert!(state[layout.auxiliary..layout.auxiliary + storage::AUXILIARY_SIZE]
+            .iter()
+            .all(|&b| b == 0));
     }
 }

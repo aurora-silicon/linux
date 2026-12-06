@@ -50,7 +50,7 @@ impl Backend {
     pub(in crate::g17) fn render_packet(
         &self,
         packet: &Arc<Packet>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut super::super::PublicationBatch<'_>,
     ) -> Result {
         self.render_with_lease(packet, None, deferred)
     }
@@ -75,9 +75,16 @@ impl Backend {
         // a refusal after that sample waits, so no release can be missed.
         let mut observed = None;
         let mut capacity = WaitClock::default();
+        let mut first = true;
         loop {
             self.admission_open()?;
-            if super::super::now_ns() >= deadline_ns {
+            let now = if first {
+                first = false;
+                started
+            } else {
+                super::super::now_ns()
+            };
+            if now >= deadline_ns {
                 if deadline_ns < recovery_deadline_ns && self.waiting_for_recovery()? {
                     deadline_ns = recovery_deadline_ns;
                 } else {
@@ -404,10 +411,17 @@ impl Backend {
             }
             Ok(published != 0
                 || !deferred.render.is_empty()
-                || !deferred.vacated.is_empty()
+                || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
                 || !deferred.bindings.is_empty())
         })();
+        // Backing that goes back to its owner, or client views alone, free nothing for others.
+        let freed = !deferred.render.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed {
+            self.shared.channels.notify();
+        }
         match result {
             Err(error) if error == EAGAIN => Ok(false),
             result => result,
@@ -418,7 +432,7 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         early: Option<RenderLease>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut super::super::PublicationBatch<'_>,
     ) -> Result {
         packet.check_dependencies()?;
         self.admission_open()?;
@@ -465,6 +479,7 @@ impl Backend {
                 return result;
             }
         }
+        let deferred = deferred.ensure()?;
         let mut busy = WaitClock::default();
         let mut capacity = WaitClock::default();
         let mut state_clock = WaitClock::default();
@@ -633,24 +648,14 @@ impl Backend {
             packet.set_early_result(Err(ECANCELED));
             return true;
         }
-        let mut deferred = match self.publication_batch() {
-            Ok(deferred) => deferred,
-            Err(error) => {
-                if packet.completion.status().get() != 0 {
-                    <Self as crate::g17::job::Backend>::fail_vm(self, error);
-                }
-                packet.completion.fail_unpublished(error);
-                packet.set_early_result(Err(error));
-                return true;
-            }
-        };
+        let mut deferred = self.publication_batch();
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             // Contention before anything became visible: the ioctl does not
             // sleep. Return the lease and the claim; the scheduler publishes
             // the command, and later ones wait behind it in the backlog.
             let lease = packet.completion.detach_render_lease();
-            deferred.finish();
+            deferred.finish_batch();
             drop(lease);
             packet.abandon_publication();
             return false;

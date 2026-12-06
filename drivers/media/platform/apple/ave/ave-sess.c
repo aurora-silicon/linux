@@ -638,10 +638,6 @@ int ave_sess_mctf_init(struct ave_ctx *ctx, struct ave_session *sess)
 		dev_err(ave->dev, "MCTF picture surface is not the compressed 4:2:0 form\n");
 		return -EINVAL;
 	}
-	sess->mctf_surf = kvmalloc(l->form.bytes, GFP_KERNEL);
-	sess->mctf_lin = kvmalloc((size_t)p->stride * p->height * 3 / 2, GFP_KERNEL);
-	if (!sess->mctf_surf || !sess->mctf_lin)
-		return -ENOMEM;
 	sess->mctf = l;
 	sess->unit = l->unit;
 	sess->arg1 = l->arg1;
@@ -731,10 +727,6 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->mctf_in[i]);
 	for (unsigned int i = 0; i < AVE_MCTF_OUT_BUFS; i++)
 		ave_free(ave, &sess->mctf_out[i]);
-	kvfree(sess->mctf_surf);
-	sess->mctf_surf = NULL;
-	kvfree(sess->mctf_lin);
-	sess->mctf_lin = NULL;
 	for (unsigned int s = 0; s < AVE_MAX_SLOTS; s++) {
 		ave_free(ave, &sess->slot[s].coded);
 		ave_free(ave, &sess->slot[s].meta);
@@ -952,10 +944,6 @@ void ave_sess_destroy(struct ave_ctx *ctx)
 			ave->mctf_pool_crc = ave_mctf_pool_crc(ave);
 			ave->mctf_pool_crc_valid = true;
 		}
-		kvfree(sess->mctf_surf);
-		sess->mctf_surf = NULL;
-		kvfree(sess->mctf_lin);
-		sess->mctf_lin = NULL;
 		if (!sess->mctf_borrowed)
 			ave->failed_count++;
 		sess->failed_next = ave->failed_sessions;
@@ -1062,6 +1050,11 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 	s = &sess->slot[slot];
 	sess->progress = jiffies;
 	s->status = reply->status;
+	if (apple_ave_dma_fault_sync(ave->dma_faults) != s->dma_faults) {
+		s->dma_faulted = true;
+		dev_dbg(ctx->ave->dev, "frame in slot %u: auxiliary DMA fault\n",
+			slot);
+	}
 	if (s->status)
 		dev_dbg(ctx->ave->dev, "frame in slot %u: status %#x\n", slot,
 			s->status);
@@ -1479,6 +1472,14 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	if (s->status) {
 		dev_warn_ratelimited(ctx->ave->dev, "frame %u: firmware status %#x\n",
 				     ctx->dst_sequence, s->status);
+		return -EIO;
+	}
+	if (s->dma_faulted ||
+	    apple_ave_dma_fault_sync(ctx->ave->dma_faults) != s->dma_faults) {
+		s->dma_faulted = true;
+		dev_warn_ratelimited(ctx->ave->dev,
+				     "frame %u: auxiliary DMA fault\n",
+				     ctx->dst_sequence);
 		return -EIO;
 	}
 

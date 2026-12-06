@@ -13,9 +13,9 @@ use super::object::{Allocator, CpuMap, KernelObject};
 use crate::mmu;
 use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use kernel::{
-    new_mutex,
+    new_condvar, new_mutex,
     prelude::*,
-    sync::{Arc, Mutex},
+    sync::{Arc, CondVar, CondVarTimeoutResult, Mutex},
 };
 
 mod render_ids;
@@ -62,20 +62,35 @@ struct RenderIdState {
 pub(crate) struct RenderIds {
     used: [AtomicU64; 2],
     available: Arc<super::availability::Availability>,
+    waiters: Option<Arc<super::availability::Availability>>,
     #[pin]
     state: Mutex<RenderIdState>,
 }
 impl RenderIds {
-    #[inline(never)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::with_waiters(None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn with_waiters(
+        waiters: Option<Arc<super::availability::Availability>>,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(try_pin_init!(Self {
             used: [AtomicU64::new(0), AtomicU64::new(1 << 63)],
             available: super::availability::Availability::new()?,
+            waiters,
             state <- new_mutex!(RenderIdState {
                 leases: render_ids::State::new(),
                 cells: [const { None }; render_ids::COUNT],
             }, "G17 render identities"),
         }), GFP_KERNEL)
+    }
+
+    /// Whether at least one fixed render pool identity is free, without claiming it.
+    pub(crate) fn has_room(&self) -> bool {
+        self.used[0].load(Ordering::Acquire) != u64::MAX
+            || self.used[1].load(Ordering::Acquire) != u64::MAX
     }
 
     fn pin(self: &Arc<Self>, cell: &Arc<RenderIdCell>, assigned: impl FnOnce()) -> Result<RenderIdPin> {
@@ -232,6 +247,30 @@ impl RenderId {
         }
         Err(super::capacity::refused(super::capacity::Site::RenderPoolIds))
     }
+
+    /// Gives back a fixed render pool identity that was never published,
+    /// waking other waiters without ending the creator's own wait against `observed`.
+    pub(super) fn cancel(self, observed: u64) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so both fields move out once.
+        let (kind, allocator) = unsafe {
+            (core::ptr::read(&this.kind), core::ptr::read(&this.allocator))
+        };
+        match kind {
+            RenderIdKind::Fixed(slot) => {
+                let bit = slot as usize - 129;
+                allocator.used[bit / 64].fetch_and(!(1u64 << (bit % 64)), Ordering::Release);
+                allocator
+                    .waiters
+                    .as_ref()
+                    .map_or(observed, |waiters| waiters.notify_own(observed))
+            }
+            RenderIdKind::Rebindable(cell) => {
+                allocator.close(&cell);
+                observed
+            }
+        }
+    }
 }
 impl Drop for RenderId {
     fn drop(&mut self) {
@@ -239,6 +278,9 @@ impl Drop for RenderId {
             RenderIdKind::Fixed(slot) => {
                 let bit = *slot as usize - 129;
                 self.allocator.used[bit / 64].fetch_and(!(1u64 << (bit % 64)), Ordering::Release);
+                if let Some(waiters) = &self.allocator.waiters {
+                    waiters.notify();
+                }
             }
             RenderIdKind::Rebindable(cell) => self.allocator.close(cell),
         }
@@ -270,14 +312,14 @@ enum PageLayout {
 
 /// A span of the lower pool region that one free-list backing is placed in
 /// ([`mmu::Uat::reserve_lower_window`]). Giving one back may let a refused
-/// placement fit ([`lower_pressure`]).
-pub(crate) struct Window(mmu::LowerWindow);
+/// placement fit ([`lower_pressure`]). `None` only while it is dropped.
+pub(crate) struct Window(Option<mmu::LowerWindow>);
 
 impl Window {
     /// The span for backing of `size` bytes and its guard page.
     pub(crate) fn reserve(uat: &mmu::Uat, size: usize) -> Result<Self> {
         let span = size.checked_add(mmu::UAT_PGSZ).ok_or(EOVERFLOW)? as u64;
-        uat.reserve_lower_window(span).map(Self).map_err(|error| {
+        uat.reserve_lower_window(span).map(|window| Self(Some(window))).map_err(|error| {
             if error == ENOSPC { super::capacity::refused(super::capacity::Site::LowerVa) } else { error }
         })
     }
@@ -289,12 +331,14 @@ impl Window {
         blocks.checked_mul(FREE_LIST_BLOCK_SIZE).and_then(|bytes| bytes.checked_add(TABLE_SIZE)).ok_or(EOVERFLOW)
     }
     pub(crate) fn range(&self) -> core::ops::Range<u64> {
-        self.0.range()
+        self.0.as_ref().map_or(0..0, mmu::LowerWindow::range)
     }
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
+        // Free the span first: a refused placement that sees this may retry into it.
+        drop(self.0.take());
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -676,6 +720,12 @@ struct RenderStorage {
     #[pin]
     spare: Mutex<Option<Pages>>,
     page_list: AtomicU64,
+    /// Vacated backings not unmapped yet ([`VacatedRender`]), changed under `backing`. A NEO
+    /// pool's window holds one backing, so a re-arm waits for them.
+    unmapping: AtomicU64,
+    /// Notified under `backing` as each vacated backing is unmapped.
+    #[pin]
+    unmapped: CondVar,
 }
 impl RenderStorage {
     fn new(backing: Option<RenderBacking>) -> Result<Arc<Self>> {
@@ -684,9 +734,47 @@ impl RenderStorage {
             backing <- new_mutex!(backing, "G17 render pool backing"),
             spare <- new_mutex!(None, "G17 render pool spare"),
             page_list: AtomicU64::new(address),
+            unmapping: AtomicU64::new(0),
+            unmapped <- new_condvar!("G17 render pool unmapped"),
         }), GFP_KERNEL)
     }
+
+    /// With `backing` (this storage's, locked) empty, waits until every backing vacated from it
+    /// is unmapped, until `deadline` (EBUSY).
+    fn wait_unmapped(&self, backing: &mut kernel::sync::MutexGuard<'_, Option<RenderBacking>>, deadline: u64) -> Result {
+        while backing.is_none() && self.unmapping.load(Ordering::Relaxed) != 0 {
+            let remaining = deadline.saturating_sub(super::now_ns());
+            if remaining == 0 {
+                return Err(EBUSY);
+            }
+            let jiffies = kernel::time::msecs_to_jiffies((remaining.div_ceil(1_000_000) as u32).clamp(1, 50));
+            if matches!(self.unmapped.wait_interruptible_timeout(backing, jiffies), CondVarTimeoutResult::Signal { .. }) {
+                return Err(ERESTARTSYS);
+            }
+        }
+        Ok(())
+    }
 }
+
+/// A render pool's backing that [`RenderPool::vacate`] gave back, to drop outside the device
+/// mutex. Dropping it unmaps the backing, then wakes a re-arm waiting for the pool's window.
+pub(crate) struct VacatedRender {
+    backing: Option<RenderBacking>,
+    storage: Arc<RenderStorage>,
+}
+
+impl Drop for VacatedRender {
+    fn drop(&mut self) {
+        drop(self.backing.take());
+        let _backing = self.storage.backing.lock();
+        self.storage.unmapping.fetch_sub(1, Ordering::Relaxed);
+        self.storage.unmapped.notify_all();
+    }
+}
+
+/// Bound for a re-arm waiting for a vacated backing to leave its window: the pass that vacated
+/// it drops it as soon as it leaves the device mutex.
+const UNMAP_WAIT_NS: u64 = 1_000_000_000;
 
 /// A render pool retained by a logical context and every graph referencing it.
 /// Its backing can be given back while the pool's free-list release has been
@@ -869,16 +957,15 @@ impl RenderPool {
     /// next staging requires a re-armed backing. The caller drops the result
     /// after releasing the device mutex.
     /// A claimed pool keeps its backing ([`RenderClaim`]).
-    pub(crate) fn vacate(&self) -> Option<RenderBacking> {
+    pub(crate) fn vacate(&self) -> Option<VacatedRender> {
         let mut backing = self.storage.backing.lock();
         if self.claims.load(Ordering::Acquire) != 0 {
             return None;
         }
-        let backing = backing.take();
-        if backing.is_some() {
-            self.storage.page_list.store(0, Ordering::Release);
-        }
-        backing
+        let vacated = backing.take()?;
+        self.storage.page_list.store(0, Ordering::Release);
+        self.storage.unmapping.fetch_add(1, Ordering::Relaxed);
+        Some(VacatedRender { backing: Some(vacated), storage: self.storage.clone() })
     }
     /// Claims the backing for a render command ([`RenderClaim`]). Taken under the backing lock,
     /// so a [`Self::vacate`] either finished before it, leaving the pool vacant for the caller to
@@ -888,20 +975,15 @@ impl RenderPool {
         self.claims.fetch_add(1, Ordering::AcqRel);
         RenderClaim(self.clone())
     }
-    /// Installs fresh backing into a vacant pool, unless another caller did.
-    /// The next staging rewrites the control header and descriptor row for it
-    /// (its run-list address changes the free-list owner identity).
-    pub(crate) fn rearm(&self, fresh: RenderBacking) -> Result {
-        let mut backing = self.storage.backing.lock();
-        if backing.is_some() {
-            return Ok(());
-        }
+    /// Installs fresh backing into the vacant pool whose `backing` lock the caller holds. The
+    /// next staging rewrites the control header and descriptor row for it (its run-list address
+    /// changes the free-list owner identity).
+    fn install(&self, backing: &mut Option<RenderBacking>, fresh: RenderBacking) {
         let address = fresh.pages.page_list_va();
         *backing = Some(fresh);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.served.store(true, Ordering::Release);
         self.storage.page_list.store(address, Ordering::Release);
-        Ok(())
     }
     /// Keep released physical storage for the incoming owner, without keeping
     /// the old VM alias or assigning backing to every logical context. Its
@@ -935,11 +1017,16 @@ impl RenderPool {
         let geometry = match self.layout {
             PageLayout::M5(geometry) => geometry,
             PageLayout::Neo { blocks, .. } => {
-                if !self.vacant() {
-                    return Ok(());
-                }
                 let window = self.window.as_ref().ok_or(EINVAL)?;
-                return self.rearm(RenderBacking::new(alloc, render_global, client, blocks, window)?);
+                // The window holds one backing: re-arm one caller at a time, once a backing
+                // vacated from it is unmapped.
+                let mut backing = self.storage.backing.lock();
+                self.storage.wait_unmapped(&mut backing, super::now_ns().saturating_add(UNMAP_WAIT_NS))?;
+                if backing.is_none() {
+                    let fresh = RenderBacking::new(alloc, render_global, client, blocks, window)?;
+                    self.install(&mut backing, fresh);
+                }
+                return Ok(());
             }
         };
         let mut backing = self.storage.backing.lock();
@@ -952,11 +1039,7 @@ impl RenderPool {
         } else {
             RenderBacking::m5(alloc, client, geometry)?
         };
-        let address = fresh.pages.page_list_va();
-        *backing = Some(fresh);
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.served.store(true, Ordering::Release);
-        self.storage.page_list.store(address, Ordering::Release);
+        self.install(&mut backing, fresh);
         Ok(())
     }
 
@@ -1306,12 +1389,13 @@ impl ComputePool {
     /// rewrites the page-pool descriptor row before the queue is kicked again.
     /// As render repopulation does, the firmware-completed counter is carried
     /// over so it stays consistent with the host submitted counter in `state`.
-    pub(crate) fn rearm(&mut self, pages: Pages) -> Result {
+    /// Takes `pages` only once they are written in: on failure they stay with the caller.
+    pub(crate) fn rearm(&mut self, pages: &mut Option<Pages>) -> Result {
         if self.pages.is_some() {
             return Err(EBUSY);
         }
-        self.write_pages(&pages)?;
-        self.pages = Some(pages);
+        self.write_pages(pages.as_ref().ok_or(EINVAL)?)?;
+        self.pages = pages.take();
         Ok(())
     }
     /// Preserve both sets of pages on failure. The caller owns the consumed
@@ -1638,6 +1722,23 @@ mod capacity_tests {
     /// Each split of the lower dynamic range keeps the band for the queue-identity objects and room
     /// for base render pool windows beside it, for GPU shapes that use it.
     #[test]
+    fn a_rearm_waits_for_a_vacated_backing_to_leave_its_window() -> Result {
+        let storage = RenderStorage::new(None)?;
+        // Nothing vacated: the window is free.
+        storage.wait_unmapped(&mut storage.backing.lock(), crate::g17::now_ns())?;
+        // A vacated backing not unmapped yet holds the window: the wait runs out.
+        storage.unmapping.fetch_add(1, Ordering::Relaxed);
+        let vacated = VacatedRender { backing: None, storage: storage.clone() };
+        let deadline = crate::g17::now_ns() + 20_000_000;
+        assert_eq!(storage.wait_unmapped(&mut storage.backing.lock(), deadline), Err(EBUSY));
+        // Unmapped: free at once.
+        drop(vacated);
+        assert_eq!(storage.unmapping.load(Ordering::Relaxed), 0);
+        storage.wait_unmapped(&mut storage.backing.lock(), crate::g17::now_ns())?;
+        Ok(())
+    }
+
+    #[test]
     fn lower_split_keeps_room_for_windows() {
         use crate::hw::t8140::dynamic::{LOWER, WIDE_LOWER};
         // (range, QID floor, active cores, clusters, operand state bytes, band bytes, base windows)
@@ -1674,6 +1775,33 @@ mod capacity_tests {
             drop(pools);
             assert_eq!(ids.used(), 0);
         }
+    }
+
+    #[test]
+    fn fixed_render_id_drop_wakes_queue_waiters_and_cancel_avoids_self_wake() {
+        let waiters = crate::g17::availability::Availability::new().unwrap();
+        let ids = RenderIds::with_waiters(Some(waiters.clone())).unwrap();
+        let mut pools = KVec::with_capacity(127, GFP_KERNEL).unwrap();
+        for _ in 0..127 {
+            assert!(ids.has_room());
+            pools.push(RenderId::new(&ids).unwrap(), GFP_KERNEL).unwrap();
+        }
+        assert!(!ids.has_room());
+        let observed = waiters.observe();
+        assert!(matches!(RenderId::new(&ids), Err(ENOSPC)));
+        assert_eq!(waiters.observe(), observed);
+
+        drop(pools.pop());
+        assert!(ids.has_room());
+        let after_drop = waiters.observe();
+        assert_ne!(after_drop, observed);
+
+        let peer = waiters.observe();
+        let id = RenderId::new(&ids).unwrap();
+        let next = id.cancel(after_drop);
+        assert_eq!(next, waiters.observe());
+        assert_ne!(waiters.observe(), peer);
+        drop(pools);
     }
 
     fn owner(slot: u32, serial: u64) -> Owner {

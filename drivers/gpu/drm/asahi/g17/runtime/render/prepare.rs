@@ -234,13 +234,12 @@ impl super::super::Backend {
         let dev = self.shared.drm()?;
         let alloc = Allocator { dev: &dev, uat: &resources.uat, client: None };
         let rearm = || claim.pool().ensure_backing(&alloc, &resources.global, self.context.vm());
-        // The backing goes in the context's own window: it is full only while the vacated
-        // backing is still being unmapped from it, so that ENOSPC is a retry.
+        // The backing goes in the context's own window, once the vacated backing has left it
+        // (RenderPool::ensure_backing() waits for that).
         match self.context.vm().memory_client() {
             Some(client) => client.charging(rearm),
             None => rearm(),
-        }
-        .map_err(|error| if error == ENOSPC { EAGAIN } else { error })?;
+        }?;
         Ok(Some(claim))
     }
 

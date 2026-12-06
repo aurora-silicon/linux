@@ -7,10 +7,18 @@
 //! owner is bound to it, and gives it back here when the queue is taken from the owner. A
 //! publication takes from here and never allocates. A fresh queue also takes a [`Kit`] from here.
 //!
+//! The spares are behind their own lock ([`Reserve`]), so backing a queue gives back returns to
+//! them off the device mutex, once its client views are gone: the same pages and ring map at the
+//! same client addresses again.
+//!
 //! [`Kit`]: super::Kit
 
 use crate::g17::freelist::ComputeCapacity;
-use kernel::prelude::*;
+use kernel::{
+    new_mutex,
+    prelude::*,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 /// Spare pages an owner keeps at most: with more, one is covered by another (pages of one family
 /// are ordered by size, and M5 has two block sizes), and the covered one is freed.
@@ -131,6 +139,70 @@ impl<P: Capacity, R, K> Spares<P, R, K> {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn take_all(&mut self) -> Self {
         core::mem::replace(self, Self::new())
+    }
+}
+
+/// The spares of one owner.
+pub(crate) type OwnerSpares = Spares<crate::g17::freelist::Pages, super::DescriptorRing, super::Kit>;
+
+impl Reserve {
+    /// The spares. Taken under the device mutex too; nothing takes the device mutex under it.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, OwnerSpares> {
+        self.spares.lock()
+    }
+
+    /// Keeps pages and a ring a queue gave back, off the device mutex and after their client
+    /// views are gone ([`super::Vacated`]), and wakes a publication that waits for them. Pages
+    /// whose tables cannot be written again are freed; the owner's next SUBMIT provisions.
+    pub(crate) fn give_back(
+        &self,
+        pages: Option<crate::g17::freelist::Pages>,
+        ring: Option<super::DescriptorRing>,
+    ) {
+        // Unreset tables would hand the firmware the old free list.
+        let pages = pages.and_then(|mut pages| pages.reset().is_ok().then_some(pages));
+        let ring = ring.map(|mut ring| {
+            ring.clear();
+            ring
+        });
+        let unused = {
+            let mut spares = self.lock();
+            (
+                pages.and_then(|pages| spares.put_pages(pages)),
+                ring.and_then(|ring| spares.put_ring(ring)),
+            )
+        };
+        drop(unused);
+        self.returned.notify();
+    }
+}
+
+/// An owner's spares behind their own lock, shared with the backing its queues give back.
+#[pin_data]
+pub(crate) struct Reserve {
+    #[pin]
+    spares: Mutex<OwnerSpares>,
+    /// Woken when backing comes back: the device's compute channel waiters.
+    returned: Arc<crate::g17::availability::Availability>,
+    /// The owner's context, dropped after the spares: its lower band budget covers their rings
+    /// and kit until they are unmapped, also when they outlive the owner's reserve on their way
+    /// back from a queue.
+    _owner: Arc<crate::g17::context::Context>,
+}
+
+impl Reserve {
+    pub(crate) fn new(
+        returned: Arc<crate::g17::availability::Availability>,
+        owner: Arc<crate::g17::context::Context>,
+    ) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                spares <- new_mutex!(Spares::new(), "g17::compute::Reserve"),
+                returned,
+                _owner: owner,
+            }),
+            GFP_KERNEL,
+        )
     }
 }
 

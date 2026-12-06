@@ -49,6 +49,8 @@ struct epic_cmd_info {
 	u32 retcode;
 	bool done;
 	bool free_on_ack;
+	bool keep_on_abort;
+	bool *aborted;
 	struct completion *completion;
 };
 
@@ -269,6 +271,41 @@ static inline void afk_service_retire_channel(struct apple_epic_service *service
 }
 
 /*
+ * Wake any caller waiting on an unanswered command of @service without
+ * releasing its slot or DMA buffers: the firmware may still touch them until
+ * a late reply (free_on_ack) or endpoint shutdown. The caller holds
+ * service->lock.
+ */
+static inline void afk_service_abort_waiters_locked(struct apple_epic_service *service)
+{
+	unsigned int idx;
+
+	for (idx = 0; idx < MAX_PENDING_CMDS; idx++) {
+		if (!test_bit(idx, service->cmd_map) || service->cmds[idx].done ||
+		    !service->cmds[idx].completion)
+			continue;
+		if (service->cmds[idx].aborted) {
+			*service->cmds[idx].aborted = true;
+			service->cmds[idx].aborted = NULL;
+		}
+		service->cmds[idx].free_on_ack = !service->cmds[idx].keep_on_abort;
+		complete(service->cmds[idx].completion);
+		service->cmds[idx].completion = NULL;
+	}
+}
+
+static inline void afk_service_abort_waiters(struct apple_epic_service *service)
+{
+	unsigned long flags;
+
+	if (!service)
+		return;
+	spin_lock_irqsave(&service->lock, flags);
+	afk_service_abort_waiters_locked(service);
+	spin_unlock_irqrestore(&service->lock, flags);
+}
+
+/*
  * A singleton service has one live instance per endpoint. The firmware
  * announces it again on a fresh channel when the display is attached again,
  * without closing the previous channel (as for compact services, see
@@ -293,6 +330,7 @@ static inline bool afk_service_supersede(struct apple_epic_service *service,
 	if (superseded) {
 		service->enabled = false;
 		service->torndown = true;
+		afk_service_abort_waiters_locked(service);
 	}
 	spin_unlock_irqrestore(&service->lock, flags);
 	return superseded;

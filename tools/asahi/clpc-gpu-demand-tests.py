@@ -446,6 +446,7 @@ struct apple_clpc {
  unsigned int ane_qos_khz;
  unsigned long ane_until;
  bool has_pmc;
+ bool cpg_keepalive_active;
  bool low_power;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
@@ -470,6 +471,12 @@ static u32 apple_pmc_floor_read(void *pmc, unsigned int agent) {
 }
 static int apple_pmc_floor_update(void *pmc, unsigned int agent, u32 mask, u32 floor) {
  (void)pmc; assert(agent==1 && mask==3); published=floor; return vote_error;
+}
+static int apple_clpc_floor_update(struct apple_clpc *c, u32 floor) {
+ return apple_pmc_floor_update(c->pmc, c->agent, c->mask, floor);
+}
+static void apple_clpc_cpg_keepalive_sync(struct apple_clpc *c, unsigned int dcs_state) {
+ (void)c; (void)dcs_state;
 }
 static void apple_clpc_queue(struct apple_clpc *c, bool idle) { (void)c; queued_idle=idle; }
 #define READ_ONCE(x) (x)

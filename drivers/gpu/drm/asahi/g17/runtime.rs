@@ -22,7 +22,7 @@ pub(super) mod traversal;
 pub(super) use super::now_ns;
 use super::{
     buffer::{BufferIds, MetricsIds},
-    context::{Context, QosIds},
+    context::{Context, QosIds, QosLease},
     fw::queue::DataMaster,
     kick, qos,
     queue::{self, admission, compute},
@@ -34,6 +34,10 @@ use kernel::{prelude::*, sync::Arc};
 const QIDS: usize = 128;
 const FIRST_COMPUTE_QID: u8 = 4;
 const WORK_RING_WAIT_NS: u64 = super::job::TIMEOUT_MS as u64 * 1_000_000;
+/// Bound for a compute SUBMIT whose backing found the lower range short: idle pools are given
+/// back, and the firmware consumes their releases, well within it; then the SUBMIT fails with
+/// ENOSPC.
+const PROVISION_RECLAIM_NS: u64 = 1_000_000_000;
 
 /// Pending admission keeps exactly retired compute backing available for reuse.
 /// The guard spans retries and disappears on publication, cancellation or error.
@@ -260,7 +264,7 @@ impl Drop for ComputeSlot {
 /// charged to its client, and a kit of device memory for a fresh queue.
 pub(super) struct OwnerReserve {
     owner: u64,
-    spares: compute::reserve::Spares<super::freelist::Pages, compute::DescriptorRing, compute::Kit>,
+    spares: Arc<compute::reserve::Reserve>,
     /// A sibling channel found no backing: the next SUBMIT provisions some, if it can.
     wants_sibling: bool,
     /// Dropped after the spares: the context's lower band budget covers them until they are unmapped.
@@ -268,8 +272,8 @@ pub(super) struct OwnerReserve {
 }
 
 impl OwnerReserve {
-    pub(super) fn new(owner: u64, context: Arc<Context>) -> Self {
-        Self { owner, context, spares: compute::reserve::Spares::new(), wants_sibling: false }
+    pub(super) fn new(owner: u64, context: Arc<Context>, spares: Arc<compute::reserve::Reserve>) -> Self {
+        Self { owner, context, spares, wants_sibling: false }
     }
 }
 
@@ -290,26 +294,16 @@ impl Lacks {
 }
 
 /// Keeps the pages and ring a queue gave back for their owner while it has compute commands
-/// ([`Context::compute_claimed`]); what is not kept stays in `vacated`, to be freed with it. An
-/// owner without commands is idle: its backing is freed, as before it had a reserve.
-fn keep_backing(reserves: &mut KVec<KBox<OwnerReserve>>, vacated: &mut compute::Vacated) {
+/// ([`Context::compute_claimed`]): they return to its spares when `vacated` is dropped, off the
+/// device mutex and after their client views ([`compute::Vacated`]). An owner without commands
+/// is idle: its backing is freed, as before it had a reserve.
+fn keep_backing(reserves: &KVec<KBox<OwnerReserve>>, vacated: &mut compute::Vacated) {
     let Some(owner) = vacated.returns_to() else { return };
-    let Some(reserve) = reserves.iter_mut().find(|reserve| reserve.owner == owner) else { return };
+    let Some(reserve) = reserves.iter().find(|reserve| reserve.owner == owner) else { return };
     if !reserve.context.compute_claimed() {
         return;
     }
-    let (pages, ring) = vacated.backing();
-    if let Some(mut returned) = pages.take() {
-        // Unreset tables would hand the firmware the old free list.
-        *pages = match returned.reset() {
-            Ok(()) => reserve.spares.put_pages(returned),
-            Err(_) => Some(returned),
-        };
-    }
-    if let Some(mut returned) = ring.take() {
-        returned.clear();
-        *ring = reserve.spares.put_ring(returned);
-    }
+    vacated.return_to(reserve.spares.clone());
 }
 
 pub(super) struct Registry {
@@ -329,6 +323,8 @@ pub(super) struct Registry {
     /// The spare compute backing of each logical queue that submitted compute work, from its
     /// first compute SUBMIT until it closes ([`compute::reserve`]).
     reserves: KVec<KBox<OwnerReserve>>,
+    /// Bit `slot` is set while `compute[slot]` is `Some(_)`.
+    compute_occupied_mask: u128,
     replay_outer_wait: Option<u64>,
     /// A compute replay waits for its owner's renders to park or idle (compute_replay).
     replay_consumer_wait: Option<u64>,
@@ -369,7 +365,7 @@ impl Registry {
             }),
             buffers <- BufferIds::new(),
             metrics: Arc::new(MetricsIds::for_firmware(variant.m5_commands)?, GFP_KERNEL)?,
-            qos_ids: QosIds::new()?,
+            qos_ids: QosIds::with_waiters(queues.clone())?,
             admission: admission::Pool::with_waiters_and_depth(
                 kick::queue_limit(variant.qid_floor),
                 super::pairs::render_depth_for_device(variant.m5_commands),
@@ -388,6 +384,7 @@ impl Registry {
             prepared_shared: None,
             prepared_scheduler: None,
             reserves: KVec::with_capacity(kick::queue_limit(variant.qid_floor) as usize, GFP_KERNEL)?,
+            compute_occupied_mask: 0,
             replay_outer_wait: None,
             replay_consumer_wait: None,
             observations: compute::retirement::Batch::new()?,
@@ -420,6 +417,16 @@ impl Registry {
             .flatten()
             .filter_map(|entry| entry.queue.as_deref())
             .find(|queue| queue.owner() == Some(owner) && queue.is_primary())
+    }
+
+    /// Whether `owner` currently holds any bound sibling compute channel (`!is_primary()`).
+    /// Callers must not hold any compute [`QueueGuard`].
+    fn owner_has_sibling(&self, owner: u64) -> bool {
+        self.compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.owner() == Some(owner) && !queue.is_primary())
     }
 
     pub(super) fn compute_for_packet(
@@ -634,24 +641,24 @@ impl Registry {
         self.reserves.iter_mut().find(|reserve| reserve.owner == owner).map(|reserve| &mut **reserve)
     }
 
-    fn spares(&self, owner: u64) -> Option<&compute::reserve::Spares<super::freelist::Pages,
-        compute::DescriptorRing, compute::Kit>> {
-        self.reserves.iter().find(|reserve| reserve.owner == owner).map(|reserve| &reserve.spares)
+    /// `owner`'s spares, under their own lock (inside the device mutex).
+    fn spares(&self, owner: u64) -> Option<kernel::sync::MutexGuard<'_, compute::reserve::OwnerSpares>> {
+        self.reserves.iter().find(|reserve| reserve.owner == owner).map(|reserve| reserve.spares.lock())
     }
 
     /// What a publication of `owner` at `required` would lack: its spares, and the backing its
     /// queues hold (also while they give it back), serve it otherwise.
     pub(super) fn compute_lacks(&self, owner: u64, required: super::freelist::ComputeCapacity) -> Lacks {
-        let spares = self.spares(owner);
+        let (spare_pages, spare_ring, spare_kit) = self.spares(owner).map_or((false, false, false),
+            |spares| (spares.fits(required), spares.has_ring(), spares.has_kit()));
         let queues = || self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref());
         let held = || queues().filter(|queue| queue.backing_owner() == Some(owner));
-        let pages = !spares.is_some_and(|spares| spares.fits(required))
-            && !held().any(|queue| queue.backing_fits(required));
-        let ring = !spares.is_some_and(|spares| spares.has_ring()) && !held().any(|queue| queue.has_ring());
+        let pages = !spare_pages && !held().any(|queue| queue.backing_fits(required));
+        let ring = !spare_ring && !held().any(|queue| queue.has_ring());
         // A kit for an owner without a queue of its own: a QID that frees up later is built on
         // without allocating. One with a queue gets a channel through an existing queue, which
         // stays until processor stop.
-        let kit = !spares.is_some_and(|spares| spares.has_kit())
+        let kit = !spare_kit
             && !queues().any(|queue| queue.backing_owner() == Some(owner) || queue.owner() == Some(owner));
         let sibling = self.reserves.iter().any(|reserve| reserve.owner == owner && reserve.wants_sibling);
         Lacks { pages, ring, kit, sibling }
@@ -678,9 +685,11 @@ impl Registry {
             return (compute::Vacated::spares(pages, ring, kit), reserve);
         };
         target.wants_sibling = false;
-        let pages = pages.and_then(|pages| target.spares.put_pages(pages));
-        let ring = ring.and_then(|ring| target.spares.put_ring(ring));
-        let kit = kit.and_then(|kit| target.spares.put_kit(kit));
+        let mut spares = target.spares.lock();
+        let pages = pages.and_then(|pages| spares.put_pages(pages));
+        let ring = ring.and_then(|ring| spares.put_ring(ring));
+        let kit = kit.and_then(|kit| spares.put_kit(kit));
+        drop(spares);
         (compute::Vacated::spares(pages, ring, kit), reserve)
     }
 
@@ -688,7 +697,7 @@ impl Registry {
     /// both or neither.
     fn take_set(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
         -> Option<(super::freelist::Pages, compute::DescriptorRing)> {
-        let spares = &mut self.owner_reserve(owner)?.spares;
+        let mut spares = self.spares(owner)?;
         if !spares.fits(required) || !spares.has_ring() {
             return None;
         }
@@ -710,13 +719,13 @@ impl Registry {
         if !self.can_build_fresh(owner, required) {
             return None;
         }
-        let spares = &mut self.owner_reserve(owner)?.spares;
+        let mut spares = self.spares(owner)?;
         Some((spares.take_kit()?, spares.take_pages(required)?, spares.take_ring()?))
     }
 
     fn take_pages(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
         -> Option<super::freelist::Pages> {
-        self.owner_reserve(owner)?.spares.take_pages(required)
+        self.spares(owner)?.take_pages(required)
     }
 
     /// Gives `owner` back what one of its publications took and did not use. Returns what is
@@ -728,11 +737,11 @@ impl Registry {
         ring: Option<compute::DescriptorRing>,
         kit: Option<compute::Kit>,
     ) -> compute::Vacated {
-        match self.owner_reserve(owner) {
-            Some(reserve) => compute::Vacated::spares(
-                pages.and_then(|pages| reserve.spares.put_pages(pages)),
-                ring.and_then(|ring| reserve.spares.put_ring(ring)),
-                kit.and_then(|kit| reserve.spares.put_kit(kit)),
+        match self.spares(owner) {
+            Some(mut spares) => compute::Vacated::spares(
+                pages.and_then(|pages| spares.put_pages(pages)),
+                ring.and_then(|ring| spares.put_ring(ring)),
+                kit.and_then(|kit| spares.put_kit(kit)),
             ),
             None => compute::Vacated::spares(pages, ring, kit),
         }
@@ -747,17 +756,20 @@ impl Registry {
 
     /// Keeps what a queue gave back for its owner ([`keep_backing`]).
     fn keep_returned(&mut self, vacated: &mut compute::Vacated) {
-        keep_backing(&mut self.reserves, vacated);
+        keep_backing(&self.reserves, vacated);
     }
 
-    /// Asks the idle queues holding `owner`'s backing that serves `required` to give it back: a
-    /// pool pass releases them, and the owner keeps the backing. Whether any does.
-    fn recall_backing(&mut self, owner: u64, required: super::freelist::ComputeCapacity) -> bool {
+    /// Asks the idle queues holding `owner`'s backing that serves `required` to give it back,
+    /// and with `ring`, while the owner has no spare ring, any that holds one of its rings,
+    /// smaller pages too: a pool pass releases them, and the owner keeps the backing. Whether
+    /// any does.
+    fn recall_backing(&mut self, owner: u64, required: super::freelist::ComputeCapacity, ring: bool) -> bool {
+        let ring = ring && !self.spares(owner).is_some_and(|spares| spares.has_ring());
         let mut recalled = false;
         for mut queue in self.compute.iter_mut().flatten()
             .filter_map(|entry| entry.queue.as_deref_mut())
             .filter(|queue| queue.backing_owner() == Some(owner) && queue.reusable()
-                && !queue.pool_vacant() && queue.backing_fits(required))
+                && !queue.pool_vacant() && (queue.backing_fits(required) || (ring && queue.has_ring())))
         {
             queue.require_fresh_backing();
             recalled = true;
@@ -778,9 +790,10 @@ impl Registry {
     /// The spares of owners without compute commands go to `deferred`, to be freed: an idle
     /// owner's next SUBMIT provisions again.
     fn trim_reserves(&mut self, deferred: &mut DeferredBatch) {
-        for reserve in self.reserves.iter_mut().filter(|reserve| !reserve.context.compute_claimed()) {
+        for reserve in self.reserves.iter().filter(|reserve| !reserve.context.compute_claimed()) {
+            let mut spares = reserve.spares.lock();
             while deferred.vacated_room() {
-                let Some((pages, ring, kit)) = reserve.spares.take_any() else { break };
+                let Some((pages, ring, kit)) = spares.take_any() else { break };
                 deferred.defer_vacated(compute::Vacated::spares(pages, ring, kit));
             }
         }
@@ -924,7 +937,7 @@ impl Registry {
     /// the requester waits for the vacant queue.
     pub(super) fn rebind_compute(&mut self, owner: u64, context: &Arc<Context>, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result<Rebind> {
         admission.check()?;
-        if let Some(queue) = self.compute(owner) {
+        if let Some(queue) = self.compute_primary(owner) {
             let matches = queue.matches(owner, queue.qid(), context)?;
             let fits = queue.pool_fits(required);
             drop(queue);
@@ -976,19 +989,62 @@ impl Registry {
             self.give_back_foreign(qid)?;
             return Err(ENOSPC);
         }
-        let idle = self
+        // Without a foreign released channel or fresh QID, vacate an undersized
+        // same-VM released channel so it can be re-armed for `required`.
+        let undersized = self
             .compute
             .iter()
             .flatten()
             .filter_map(|entry| entry.queue.as_deref())
-            .filter(|queue| queue.shareable())
+            .filter(|queue| queue.reusable() && !queue.pool_vacant() && !queue.pool_fits(required))
             .filter(|queue| !queue.context().is_some_and(|bound| teardown.releasing(bound)))
-            // A channel serving the requester's VM first, then the best fit, then the longest idle.
-            .map(|queue| ((!queue.pool_serves(vm) || !queue.backing_free_for(owner),
-                !queue.pool_fits(required), queue.last_published()), queue.qid()))
+            .map(|queue| (queue.released_at(), queue.qid()))
             .min_by_key(|(key, _)| *key)
             .map(|(_, qid)| qid);
-        let Some(qid) = idle else { return Err(ENOSPC); };
+        if let Some(qid) = undersized {
+            self.compute
+                .iter_mut()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref_mut())
+                .find(|queue| queue.qid() == qid)
+                .ok_or(EIO)?
+                .require_fresh_backing();
+            return Err(ENOSPC);
+        }
+        // Preserve a multi-channel owner's primary channel while any sibling stays bound:
+        // steal idle siblings first, and drop each cell guard before scanning for siblings.
+        let mut best: Option<((bool, bool, u64), u8)> = None;
+        for entry in self.compute.iter().flatten() {
+            let candidate = {
+                let Some(queue) = entry.queue.as_deref() else {
+                    continue;
+                };
+                if !queue.shareable()
+                    || queue.context().is_some_and(|bound| teardown.releasing(bound))
+                {
+                    continue;
+                }
+                (
+                    queue.is_primary(),
+                    queue.owner(),
+                    // Prefer a channel serving the requester's VM, then best fit,
+                    // then the longest idle.
+                    (!queue.pool_serves(vm) || !queue.backing_free_for(owner), !queue.pool_fits(required),
+                        queue.last_published()),
+                    queue.qid(),
+                )
+            };
+            if candidate.0
+                && candidate.1.is_some_and(|bound| self.owner_has_sibling(bound))
+            {
+                continue;
+            }
+            let item = (candidate.2, candidate.3);
+            if best.is_none_or(|current| item.0 < current.0) {
+                best = Some(item);
+            }
+        }
+        let Some((_, qid)) = best else { return Err(ENOSPC); };
         admission.check()?;
         {
             let mut queue = self
@@ -1001,9 +1057,10 @@ impl Registry {
             if !queue.share_idle()? {
                 return Err(ENOSPC);
             }
-            if !queue.pool_serves(vm) || !queue.backing_free_for(owner) {
-                // Its backing holds another VM's scratch, or another open owner's backing,
-                // which goes back to it: vacate it, then re-arm fresh.
+            if !queue.pool_serves(vm) || !queue.backing_free_for(owner) || !queue.pool_fits(required) {
+                // Its backing holds another VM's scratch or another open owner's backing, which
+                // goes back to it, or is too small for this submission: vacate it, then re-arm
+                // fresh.
                 queue.require_fresh_backing();
                 return Err(ENOSPC);
             }
@@ -1033,7 +1090,9 @@ impl Registry {
         {
             return Readiness::Progress;
         }
-        if let (Some((context, required)), Some(queue)) = (query, self.compute(owner).filter(|_| owner != 0)) {
+        if let (Some((context, required)), Some(queue)) =
+            (query, self.compute_primary(owner).filter(|_| owner != 0))
+        {
             return if queue.spared_pending() {
                 Readiness::Progress
             } else if !matches!(queue.matches(owner, queue.qid(), context), Ok(true)) {
@@ -1046,15 +1105,29 @@ impl Registry {
             };
         }
         let teardown = &self.teardown;
-        let available = self
-            .compute
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.queue.as_deref())
-            .any(|queue| {
-                (queue.reusable() || queue.shareable() || queue.can_rearm())
-                    && !queue.context().is_some_and(|bound| teardown.releasing(bound))
-            });
+        let mut available = false;
+        for entry in self.compute.iter().flatten() {
+            let check = {
+                let Some(queue) = entry.queue.as_deref() else {
+                    continue;
+                };
+                if queue.context().is_some_and(|bound| teardown.releasing(bound)) {
+                    continue;
+                }
+                if queue.reusable() || queue.can_rearm() {
+                    available = true;
+                    break;
+                }
+                if !queue.shareable() {
+                    continue;
+                }
+                (queue.is_primary(), queue.owner())
+            };
+            if !check.0 || !check.1.is_some_and(|bound| self.owner_has_sibling(bound)) {
+                available = true;
+                break;
+            }
+        }
         if available || self.compute_qid_fits() {
             Readiness::Ready
         } else {
@@ -1107,13 +1180,14 @@ impl Registry {
     }
 
     /// Installs fresh USC backing into the vacant queue `qid`; the caller writes
-    /// the returned descriptor row before binding. EAGAIN if the queue was taken.
+    /// the returned descriptor row before binding. EAGAIN if the queue was taken. Takes `pages`
+    /// and `ring` only on success.
     pub(super) fn rearm_compute(
         &mut self,
         qid: u8,
         owner: u64,
-        pages: crate::g17::freelist::Pages,
-        ring: compute::DescriptorRing,
+        pages: &mut Option<crate::g17::freelist::Pages>,
+        ring: &mut Option<compute::DescriptorRing>,
     ) -> Result<(super::freelist::PoolDescriptor, Option<compute::Vacated>)> {
         let mut queue = self
             .compute
@@ -1263,7 +1337,7 @@ impl Registry {
         {
             if !deferred.vacated_room() { break; }
             if let Some(mut vacated) = queue.observe_vacancy(consumer, producer)? {
-                keep_backing(&mut self.reserves, &mut vacated);
+                keep_backing(&self.reserves, &mut vacated);
                 deferred.defer_vacated(vacated);
                 freed += 1;
             }
@@ -1331,6 +1405,7 @@ impl Registry {
             reservation,
             queue: ComputeSlot::new()?,
         });
+        self.compute_occupied_mask |= 1u128 << slot;
         Ok(reservation)
     }
 
@@ -1367,6 +1442,7 @@ impl Registry {
         self.reserved(reservation)?;
         self.qids.cancel_unpublished(reservation.id)?;
         self.compute[reservation.slot] = None;
+        self.compute_occupied_mask &= !(1u128 << reservation.slot);
         self.note_build_room();
         Ok(())
     }
@@ -1470,6 +1546,7 @@ impl Registry {
                 if unpublished {
                     self.qids.cancel_unpublished(entry.reservation.id)?;
                     self.compute[slot] = None;
+                    self.compute_occupied_mask &= !(1u128 << slot);
                     self.note_build_room();
                 }
             }
@@ -1586,10 +1663,13 @@ pub(super) struct Backend {
     render_depth: u8,
     /// Physical compute channels this owner may hold (up to three on M5 Pro, one elsewhere).
     compute_channels: u8,
-    /// The publication batch of this owner's last publication, finished and kept for the
-    /// next one ([`Backend::publication_batch`]).
+    /// Preallocated deferred-work batches reused across publications, plus a
+    /// preallocated overflow collector used if all spare batches are lent at once.
+    /// Four slots cover concurrent direct and scheduler compute/render publishers
+    /// so `PublicationBatch::push` never allocates under publication locks;
+    /// the mutex is a strict leaf lock taken only on acquire, overflow, or return.
     #[pin]
-    spare_batch: kernel::sync::Mutex<Option<DeferredBatch>>,
+    spare_batch: kernel::sync::Mutex<SparePool>,
 }
 
 impl Backend {
@@ -1598,6 +1678,7 @@ impl Backend {
         vm: &crate::mmu::Vm,
         owner: u64,
         policy: super::fw::queue::Policy,
+        observed: &mut u64,
     ) -> Result<(Arc<Self>, admission::QueueSlot)> {
         // A closed queue keeps its application context until its scheduler
         // release is consumed and the context is returned. When only such
@@ -1606,8 +1687,8 @@ impl Backend {
         // sleeping, and nothing of the new queue is visible yet.
         const RETAINED_CONTEXT_WAIT_NS: u64 = 4 * WORK_RING_WAIT_NS;
         let started = now_ns();
-        let (lease, uat, pool, qos, execution, slot, share, render_id) = loop {
-            let observed = shared.queues.observe();
+        let (lease, uat, pool, qos_lease, execution, slot, share, render_id) = loop {
+            *observed = shared.queues.observe();
             let lease = shared.preparations.enter(true)?;
             let mut reclaimed = None;
             let mut state = shared.state.lock();
@@ -1632,6 +1713,12 @@ impl Backend {
                     .render_fits(firmware.queues.admission.render_demand(1))
             {
                 return Err(super::capacity::refused(super::capacity::Site::LogicalQueues));
+            }
+            if !firmware.queues.qos_ids.has_room() {
+                return Err(super::capacity::refused(super::capacity::Site::QosIds));
+            }
+            if shared.variant.render_id_at_create && !firmware.render_ids.has_room() {
+                return Err(super::capacity::refused(super::capacity::Site::RenderPoolIds));
             }
             let (mut reclaimable, mut installed) = firmware.queues.reclaimable_render_slots()?;
             let mut render_capacity = firmware.queues.qids.render_pair_capacity();
@@ -1658,57 +1745,86 @@ impl Backend {
                 }
             }
             let admission = &firmware.queues.admission;
-            // A context that takes its render pool identity now is refused here, holding
-            // nothing, when render graphs kept until the firmware stops hold the rest.
-            let render_id = if shared.variant.render_id_at_create {
-                Some(super::freelist::RenderId::new(&firmware.render_ids)?)
-            } else {
-                None
-            };
             // The new context may reuse a pooled scheduler page: clear released QoS rows first.
             firmware.queues.qos_ids.forget_released(|ids| firmware.port.qos_forget(ids));
             // Queues of one VM share its live execution context (super::exec_share)
             // so caches tagged by context ID stay coherent across queues of a client.
             let joined = super::exec_share::join(vm);
-            let attempt = if let Some((execution, share)) = joined {
-                Ok((
-                    execution,
-                    admission.try_reserve_queue_reclaiming(
-                        render_capacity,
-                        reclaimable,
-                        installed,
-                    )?,
-                    Some(share),
-                ))
-            } else if firmware.uat.execution_contexts_used() < crate::mmu::MAX_EXECUTION_CONTEXTS {
+            let attempt = if joined.is_none()
+                && firmware.uat.execution_contexts_used() >= crate::mmu::MAX_EXECUTION_CONTEXTS
+            {
+                Err(ENOSPC)
+            } else {
+                // A context that takes its render pool identity now is refused here, holding
+                // nothing, when render graphs kept until the firmware stops hold the rest.
+                let render_id = if shared.variant.render_id_at_create {
+                    Some(super::freelist::RenderId::new(&firmware.render_ids)?)
+                } else {
+                    None
+                };
+                let qos_lease = match firmware.queues.qos_ids.acquire() {
+                    Ok(qos_lease) => qos_lease,
+                    Err(error) => {
+                        if let Some(id) = render_id {
+                            *observed = id.cancel(*observed);
+                        }
+                        return Err(error);
+                    }
+                };
                 // Creators hold the device mutex, and try_reserve_queue_reclaiming
                 // reclaims unbuilt/parked/reusable siblings and re-checks demand
                 // atomically against render_capacity before taking a slot.
-                let slot = admission.try_reserve_queue_reclaiming(
+                let slot = match admission.try_reserve_queue_reclaiming(
                     render_capacity,
                     reclaimable,
                     installed,
-                )?;
-                match firmware.uat.new_execution_context(vm, super::channel::control_witnessed()) {
-                    Ok(execution) => match super::exec_share::offer(vm, &execution) {
-                        Ok(share) => Ok((execution, slot, Some(share))),
+                ) {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        *observed = QosLease::cancel(qos_lease, *observed);
+                        if let Some(id) = render_id {
+                            *observed = id.cancel(*observed);
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Some((execution, share)) = joined {
+                    Ok((execution, slot, qos_lease, Some(share), render_id))
+                } else {
+                    match firmware
+                        .uat
+                        .new_execution_context(vm, super::channel::control_witnessed())
+                    {
+                        Ok(execution) => match super::exec_share::offer(vm, &execution) {
+                            Ok(share) => Ok((execution, slot, qos_lease, Some(share), render_id)),
+                            Err(error) => {
+                                execution.release();
+                                *observed = slot.cancel(*observed);
+                                *observed = QosLease::cancel(qos_lease, *observed);
+                                if let Some(id) = render_id {
+                                    *observed = id.cancel(*observed);
+                                }
+                                Err(error)
+                            }
+                        },
                         Err(error) => {
-                            execution.release();
+                            *observed = slot.cancel(*observed);
+                            *observed = QosLease::cancel(qos_lease, *observed);
+                            if let Some(id) = render_id {
+                                *observed = id.cancel(*observed);
+                            }
                             Err(error)
                         }
-                    },
-                    Err(error) => Err(error),
+                    }
                 }
-            } else {
-                Err(ENOSPC)
             };
             match attempt {
-                Ok((execution, slot, share)) => {
+                Ok((execution, slot, qos_lease, share, render_id)) => {
                     let result = (
                         lease,
                         firmware.uat.clone(),
                         firmware.pool.clone(),
-                        firmware.queues.qos_ids.clone(),
+                        qos_lease,
                         execution,
                         slot,
                         share,
@@ -1725,7 +1841,6 @@ impl Backend {
                     if closing == 0 || now_ns().saturating_sub(started) >= RETAINED_CONTEXT_WAIT_NS {
                         return Err(super::capacity::refused(super::capacity::Site::ExecutionContexts));
                     }
-                    drop(render_id);
                     drop(state);
                     drop(reclaimed);
                     drop(lease);
@@ -1737,7 +1852,7 @@ impl Backend {
                     // A closing queue returns its context when its release
                     // is reclaimed; that reclaim wakes this creator.
                     let left = RETAINED_CONTEXT_WAIT_NS.saturating_sub(now_ns().saturating_sub(started));
-                    shared.queues.block(observed, left.div_ceil(1_000_000) as u32, true)?;
+                    shared.queues.block(*observed, left.div_ceil(1_000_000) as u32, true)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1756,7 +1871,7 @@ impl Backend {
             Context::new(
                 &alloc,
                 &pool,
-                &qos,
+                qos_lease,
                 execution,
                 owner_pid,
                 policy,
@@ -1772,6 +1887,7 @@ impl Backend {
             return Err(EAGAIN);
         }
         drop(state);
+        let spare_batches = SparePool::new()?;
         let admission = slot.pool().clone();
         Ok((
             Arc::pin_init(
@@ -1797,7 +1913,7 @@ impl Backend {
                     pairs: super::pairs::per_owner(),
                     render_depth: super::pairs::render_depth_for_device(shared.variant.m5_commands),
                     compute_channels: super::pairs::compute_channels_per_owner(),
-                    spare_batch <- kernel::new_mutex!(None, "g17::Backend::spare_batch"),
+                    spare_batch <- kernel::new_mutex!(spare_batches, "g17::Backend::spare_batch"),
                 }),
                 GFP_KERNEL,
             )?,
@@ -1805,32 +1921,17 @@ impl Backend {
         ))
     }
 
-    /// A publication batch: borrows the cached spare in place when uncontended, else allocates
-    /// a new one without blocking on the spare mutex.
-    pub(super) fn publication_batch(&self) -> Result<PublicationBatch<'_>> {
-        if let Some(guard) = self.spare_batch.try_lock() {
-            if guard.is_some() {
-                return Ok(PublicationBatch {
-                    storage: PublicationBatchStorage::Borrowed(guard),
-                    spare: &self.spare_batch,
-                });
-            }
-            drop(guard);
-        }
-        Ok(PublicationBatch {
-            storage: PublicationBatchStorage::Owned(DeferredBatch::publication()?),
-            spare: &self.spare_batch,
-        })
+    /// A lazy handle to this backend's preallocated publication batches.
+    /// Acquires no lock and performs no work unless a publication actually
+    /// defers events or enters a slow path.
+    #[inline]
+    pub(super) fn publication_batch(&self) -> PublicationBatch<'_> {
+        PublicationBatch::lazy(&self.spare_batch)
     }
 
     /// Installs the shared aperture this owner's SUBMIT prepared, if no publication did yet, and
     /// maps it into the owner's VM. Recovery joins the lease before closing roots.
     fn shared_compute(&self, admission: &Admission<'_>) -> Result {
-        // The shared aperture is G17P compute state. M5 compute queues need only
-        // their own pools, and the objects it would install are not M5's.
-        if !self.shared.variant.compute.needs_shared_aperture() {
-            return Ok(());
-        }
         admission.check()?;
         let lease = self.shared.preparations.enter_until(admission)?;
         let mut state = self.shared.state.lock();
@@ -1842,11 +1943,13 @@ impl Backend {
         if !lease.is_current() {
             return Err(EAGAIN);
         }
-        if !firmware.init.has_compute_shared() {
-            // This command's SUBMIT left it prepared; only an install takes it.
-            let shared = firmware.queues.prepared_shared.take().ok_or(EIO)?;
-            firmware.init.install_compute_shared(shared)?;
+        // The shared aperture is G17P compute state. M5 compute queues need only their own
+        // pools, and M5's InitData has nothing it would install into.
+        if !firmware.init.hosts_compute_aperture() {
+            return Ok(());
         }
+        // This command's SUBMIT left it prepared; only an install takes it.
+        firmware.init.install_compute_shared(&mut firmware.queues.prepared_shared)?;
         firmware.init.cache_compute_vm(self.context.vm())
     }
 
@@ -1897,7 +2000,7 @@ impl Backend {
         let mut backing = firmware.queues.take_fresh(self.owner, required);
         let installed = (|| {
             if backing.is_none() { return Err(ENOSPC); }
-            if self.shared.variant.compute.needs_shared_aperture() && !firmware.init.has_compute_scheduler() {
+            if firmware.init.hosts_compute_aperture() && !firmware.init.has_compute_scheduler() {
                 let scheduler = firmware.queues.prepared_scheduler.take().ok_or(EIO)?;
                 firmware.init.install_compute_scheduler(scheduler)?;
             }
@@ -1935,7 +2038,7 @@ impl Backend {
             let state = self.shared.state.lock();
             let firmware = state.as_ref().ok_or(ENODEV)?;
             // Drop the lookup guard before scanning the owner's cells.
-            if firmware.queues.compute(self.owner).is_none() {
+            if firmware.queues.compute_primary(self.owner).is_none() {
                 // Shared away already: build_compute binds a channel, so allocate nothing here.
                 return Err(EAGAIN);
             }
@@ -1993,7 +2096,7 @@ impl Backend {
                     pages = firmware.queues.take_pages(self.owner, required);
                     if pages.is_none() {
                         // An idle queue holds them: the next pool pass gives them back.
-                        firmware.queues.recall_backing(self.owner, required);
+                        firmware.queues.recall_backing(self.owner, required, false);
                         return Err(EAGAIN);
                     }
                 }
@@ -2100,12 +2203,24 @@ impl Backend {
         let Some((pages, ring)) = firmware.queues.take_set(self.owner, required) else {
             if channel_index != 0 {
                 firmware.queues.want_sibling(self.owner);
+            } else {
+                // Its set may sit on an idle queue, its ring on one with smaller pages: there it
+                // would wait out the admission.
+                firmware.queues.recall_backing(self.owner, required, true);
             }
             return Ok(None);
         };
-        let (descriptor, mut vacated) = match firmware.queues.rearm_compute(qid, self.owner, pages, ring) {
-            Err(error) if error == EAGAIN => return Ok(Some(false)),
-            result => result?,
+        let (mut pages, mut ring) = (Some(pages), Some(ring));
+        let (descriptor, mut vacated) = match firmware.queues.rearm_compute(qid, self.owner, &mut pages, &mut ring) {
+            Ok(rearmed) => rearmed,
+            Err(error) => {
+                // The set goes back to its owner for the retry; what it does not keep is
+                // freed after the device guard.
+                let unused = firmware.queues.put_back(self.owner, pages, ring, None);
+                drop(state);
+                drop(unused);
+                return if error == EAGAIN { Ok(Some(false)) } else { Err(error) };
+            }
         };
         // A ring the queue still held goes back to its owner; the rest is dropped after the
         // device guard.
@@ -2113,12 +2228,13 @@ impl Backend {
             firmware.queues.keep_returned(vacated);
         }
         // The firmware consumed this slot's release before the backing
-        // was dropped; the row is rewritten before the queue is kicked.
-        firmware.init.install_compute_pool(descriptor)?;
-        firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index)?;
+        // was dropped; the row is rewritten before the queue is kicked. Should either fail,
+        // the queue keeps the owner's set, tagged for it to recall.
+        let bound = firmware.init.install_compute_pool(descriptor)
+            .and_then(|()| firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index));
         drop(state);
         drop(vacated);
-        Ok(Some(true))
+        bound.map(|()| Some(true))
     }
 
     fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
@@ -2153,9 +2269,11 @@ impl Backend {
                 self.admission_open()?;
                 let rebound = match firmware.queues.rebind_compute(self.owner, &self.context, required, admission) {
                     Err(error) if error == ENOSPC => {
+                        // Channel-occupancy or forced-giveback wait, not a backing allocation
+                        // failure: publish any marked releases without evicting warm idle pools.
                         drop(state);
                         drop(lease);
-                        self.wait_channels(observed, admission, true)?;
+                        self.wait_channels(observed, admission, false)?;
                         continue;
                     }
                     result => result?,
@@ -2169,7 +2287,7 @@ impl Backend {
                         if !firmware.queues.can_build_fresh(self.owner, required) {
                             drop(state);
                             drop(lease);
-                            self.wait_channels(observed, admission, true)?;
+                            self.wait_channels(observed, admission, false)?;
                             continue;
                         }
                         let reservation = match firmware
@@ -2224,7 +2342,7 @@ impl Backend {
                         Some(false) => continue,
                         None => {
                             drop(lease);
-                            self.wait_channels(observed, admission, true)?;
+                            self.wait_channels(observed, admission, false)?;
                             continue;
                         }
                     }
@@ -2237,7 +2355,7 @@ impl Backend {
             self.finish_uninstalled_compute(retired)?;
             drop(lease);
             if result == Err(ENOSPC) {
-                self.wait_channels(observed, admission, true)?;
+                self.wait_channels(observed, admission, false)?;
                 continue;
             }
             if result != Err(EAGAIN) { return result; }
@@ -2369,7 +2487,7 @@ pub(super) struct DeferredBatch {
     vacated: KVVec<super::queue::compute::Vacated>,
     /// Backing of render pools vacated for evicted idle clients, or given back
     /// by a capacity wait's reclaim.
-    render: KVVec<super::freelist::RenderBacking>,
+    render: KVVec<super::freelist::VacatedRender>,
     /// Tiler-heap extensions removed from idle heaps, with their aliases.
     tvb: KVVec<super::buffer::TvbRelease>,
 }
@@ -2391,24 +2509,13 @@ impl DeferredBatch {
     fn publication() -> Result<Self> {
         Self::with_capacity(2 * Self::DEPTH, 0)
     }
-    /// The reclaim transaction of a capacity wait: also room for the backing of
-    /// every render pool it gives back, which `finish` frees off-lock.
+    /// The reclaim transaction of a capacity wait: also room for every vacated
+    /// compute pool and render pool it gives back, which `finish` frees off-lock.
     fn reclaim() -> Result<Self> {
         let mut batch = Self::publication()?;
+        batch.vacated = KVVec::with_capacity(QIDS, GFP_KERNEL)?;
         batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS, GFP_KERNEL)?;
         Ok(batch)
-    }
-    /// No room at all: allocates nothing.
-    fn empty() -> Self {
-        Self {
-            object_pool: None,
-            has_source_completions: false,
-            values: KVVec::new(),
-            bindings: KVVec::new(),
-            vacated: KVVec::new(),
-            render: KVVec::new(),
-            tvb: KVVec::new(),
-        }
     }
     /// Holds nothing: finished, or never used.
     pub(super) fn is_idle(&self) -> bool {
@@ -2447,7 +2554,7 @@ impl DeferredBatch {
     pub(super) fn render_backing_room(&self) -> bool {
         self.render.len() < self.render.capacity()
     }
-    pub(super) fn defer_render_backing(&mut self, backing: super::freelist::RenderBacking) {
+    pub(super) fn defer_render_backing(&mut self, backing: super::freelist::VacatedRender) {
         if let Err(backing) = self.render.push_within_capacity(backing) {
             drop(backing);
         }
@@ -2476,17 +2583,19 @@ impl DeferredBatch {
             .reserve(2 * commands + 2 * Self::DEPTH, GFP_KERNEL)?;
         Ok(())
     }
-    pub(super) fn push(&mut self, value: super::completion::Deferred) -> Result {
+    /// Applies lock-visible side effects of collecting `value` (poisoning VM
+    /// status and recording source-retirement/error state) before storing it.
+    fn prepare_push(value: &super::completion::Deferred) {
         use super::completion::Deferred;
         // Publishers may acquire the device mutex as soon as this pass drops
         // it. Expose terminal VM status now, before off-lock fence callbacks.
         // Recovery-spared and cancelled commands never poison their VM.
-        if let Deferred::FailedOwned(completion, error) = &value {
+        if let Deferred::FailedOwned(completion, error) = value {
             if completion.poisons(*error) {
                 completion.status().record(*error);
             }
         }
-        match &value {
+        match value {
             Deferred::Retired(completion, Err(error)) | Deferred::Drained(completion, Err(error))
             | Deferred::FailedOwned(completion, error) | Deferred::Unpublished(completion, error) =>
                 { completion.note_input_error(*error); },
@@ -2495,19 +2604,28 @@ impl DeferredBatch {
             | Deferred::Drained(completion, Ok(_)) => completion.note_source_retired(),
             _ => {},
         }
-        self.values.push_within_capacity(value).map_err(|_| EIO)?;
+    }
+    fn note_queued(value: &super::completion::Deferred) -> bool {
+        use super::completion::Deferred;
         // A later publisher can borrow this pair before finish signals its old
         // fence. Publish the exact completion's witness only after collection
         // succeeds; failure fences and rejected events are not retirement.
-        if let Some(
-            Deferred::Retired(completion, _)
+        if let Deferred::Retired(completion, _)
             | Deferred::RetiredCompute(completion, _, _)
             | Deferred::Drained(completion, _)
-            | Deferred::Release(completion),
-        ) = self.values.last()
+            | Deferred::Release(completion) = value
         {
             completion.note_retirement_queued();
-            self.has_source_completions |= completion.sources().is_some();
+            completion.sources().is_some()
+        } else {
+            false
+        }
+    }
+    pub(super) fn push(&mut self, value: super::completion::Deferred) -> Result {
+        Self::prepare_push(&value);
+        self.values.push_within_capacity(value).map_err(|_| EIO)?;
+        if let Some(last) = self.values.last() {
+            self.has_source_completions |= Self::note_queued(last);
         }
         Ok(())
     }
@@ -2563,58 +2681,218 @@ impl DeferredBatch {
     }
 }
 
-enum PublicationBatchStorage<'a> {
-    Borrowed(kernel::sync::MutexGuard<'a, Option<DeferredBatch>>),
-    Owned(DeferredBatch),
+struct OverflowEntry {
+    owner: u64,
+    deferred: super::completion::Deferred,
 }
 
-/// A [`DeferredBatch::publication`] lent by a [`Backend`]: borrows the cached batch in place
-/// under `spare` when uncontended (one lock, no moves), or owns a fresh batch that returns to
-/// `spare` on drop when idle and uncontended.
-pub(super) struct PublicationBatch<'a> {
-    storage: PublicationBatchStorage<'a>,
-    spare: &'a kernel::sync::Mutex<Option<DeferredBatch>>,
+/// Preallocated per-backend publication batches plus an allocation-free
+/// overflow collector used only when every spare batch is simultaneously lent.
+pub(super) struct SparePool {
+    slots: [Option<KBox<DeferredBatch>>; Self::SLOTS],
+    next_overflow_owner: u64,
+    overflow: KVVec<OverflowEntry>,
 }
-impl core::ops::Deref for PublicationBatch<'_> {
-    type Target = DeferredBatch;
-    fn deref(&self) -> &DeferredBatch {
-        match &self.storage {
-            PublicationBatchStorage::Borrowed(guard) => {
-                (**guard).as_ref().expect("borrowed PublicationBatch always holds Some")
+impl SparePool {
+    /// Four preallocated batches cover simultaneous compute/render scheduler
+    /// workers and direct ioctl publishers on the same backend.
+    const SLOTS: usize = 4;
+
+    fn new() -> Result<Self> {
+        Ok(Self {
+            slots: [
+                Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
+                Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
+                Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
+                Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
+            ],
+            next_overflow_owner: 0,
+            overflow: KVVec::with_capacity(2 * DeferredBatch::DEPTH, GFP_KERNEL)?,
+        })
+    }
+
+    fn alloc_overflow_owner(&mut self) -> u64 {
+        let next = self.next_overflow_owner.wrapping_add(1);
+        self.next_overflow_owner = if next == 0 { 1 } else { next };
+        self.next_overflow_owner
+    }
+
+    fn pop(&mut self) -> Option<KBox<DeferredBatch>> {
+        for slot in &mut self.slots {
+            if let Some(batch) = slot.take() {
+                return Some(batch);
             }
-            PublicationBatchStorage::Owned(batch) => batch,
         }
+        None
+    }
+
+    fn put(&mut self, batch: KBox<DeferredBatch>) -> Option<KBox<DeferredBatch>> {
+        for slot in &mut self.slots {
+            if slot.is_none() {
+                *slot = Some(batch);
+                return None;
+            }
+        }
+        Some(batch)
     }
 }
-impl core::ops::DerefMut for PublicationBatch<'_> {
-    fn deref_mut(&mut self) -> &mut DeferredBatch {
-        match &mut self.storage {
-            PublicationBatchStorage::Borrowed(guard) => {
-                (**guard).as_mut().expect("borrowed PublicationBatch always holds Some")
-            }
-            PublicationBatchStorage::Owned(batch) => batch,
+
+/// A lazy handle to a [`DeferredBatch::publication`] borrowed from a [`Backend`]'s
+/// leaf-locked [`SparePool`] only when a publication defers work or enters a slow path.
+/// Healthy direct publications never lock `spare`, scan `is_idle`, or run `finish`.
+pub(super) struct PublicationBatch<'a> {
+    spare: &'a kernel::sync::Mutex<SparePool>,
+    batch: Option<KBox<DeferredBatch>>,
+    overflow_owner: u64,
+}
+impl<'a> PublicationBatch<'a> {
+    #[inline]
+    fn lazy(spare: &'a kernel::sync::Mutex<SparePool>) -> Self {
+        Self { spare, batch: None, overflow_owner: 0 }
+    }
+
+    #[inline]
+    pub(super) fn is_untouched(&self) -> bool {
+        self.batch.is_none() && self.overflow_owner == 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn acquire_cold(&mut self) -> Result<&mut DeferredBatch> {
+        if self.overflow_owner != 0 {
+            self.drain_overflow_cold();
         }
+        let taken = self.spare.lock().pop();
+        let batch = match taken {
+            Some(batch) => batch,
+            None => KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?,
+        };
+        Ok(&mut **self.batch.insert(batch))
+    }
+
+    /// Acquires a mutable [`DeferredBatch`] off publication locks for slow-path
+    /// publishers that may wait or allocate.
+    #[inline]
+    pub(super) fn ensure(&mut self) -> Result<&mut DeferredBatch> {
+        if self.batch.is_none() {
+            return self.acquire_cold();
+        }
+        if self.overflow_owner != 0 {
+            self.drain_overflow_cold();
+        }
+        self.batch.as_mut().map(|batch| &mut **batch).ok_or(EINVAL)
+    }
+
+    /// Collects a deferred completion without ever allocating under publication
+    /// locks: borrows a preallocated spare batch when available, and otherwise
+    /// falls back to the preallocated pool overflow tagged with this handle's
+    /// owner id so mid-quarantine pushes cannot fail with `ENOMEM`, drop
+    /// failure settlement, or be drained before this publisher drops its locks.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn push(&mut self, value: super::completion::Deferred) -> Result {
+        if let Some(batch) = self.batch.as_mut() {
+            return batch.push(value);
+        }
+        if self.overflow_owner == 0 {
+            if let Some(batch) = self.spare.lock().pop() {
+                return self.batch.insert(batch).push(value);
+            }
+        }
+        DeferredBatch::prepare_push(&value);
+        let overflow_res = {
+            let mut guard = self.spare.lock();
+            let owner = if self.overflow_owner != 0 {
+                self.overflow_owner
+            } else {
+                guard.alloc_overflow_owner()
+            };
+            match guard.overflow.push_within_capacity(OverflowEntry {
+                owner,
+                deferred: value,
+            }) {
+                Ok(()) => {
+                    if let Some(last) = guard.overflow.last() {
+                        let _ = DeferredBatch::note_queued(&last.deferred);
+                    }
+                    Ok(owner)
+                }
+                Err(rejected) => Err(rejected.0.deferred),
+            }
+        };
+        match overflow_res {
+            Ok(owner) => {
+                self.overflow_owner = owner;
+                Ok(())
+            }
+            Err(rejected) => {
+                drop(rejected);
+                Err(EIO)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_overflow_cold(&mut self) {
+        use super::completion::Deferred;
+        let owner = core::mem::take(&mut self.overflow_owner);
+        if owner == 0 {
+            return;
+        }
+        loop {
+            let next = {
+                let mut guard = self.spare.lock();
+                guard
+                    .overflow
+                    .iter()
+                    .position(|entry| entry.owner == owner)
+                    .and_then(|idx| guard.overflow.remove(idx).ok())
+                    .map(|entry| entry.deferred)
+            };
+            let Some(value) = next else {
+                return;
+            };
+            if let Deferred::Retired(completion, Ok(_))
+                | Deferred::RetiredCompute(completion, _, _)
+                | Deferred::Drained(completion, Ok(_)) = &value
+            {
+                if let Err(error) = completion.check_source_inputs() {
+                    let _ = completion.note_input_error(error);
+                }
+            }
+            value.finish();
+        }
+    }
+
+    #[inline]
+    pub(super) fn finish_batch(&mut self) {
+        if self.overflow_owner != 0 {
+            self.drain_overflow_cold();
+        }
+        if let Some(batch) = self.batch.as_mut() {
+            batch.finish();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn return_cold(spare: &kernel::sync::Mutex<SparePool>, batch: KBox<DeferredBatch>) {
+        if !batch.is_idle() {
+            return;
+        }
+        let excess = spare.lock().put(batch);
+        drop(excess);
     }
 }
 impl Drop for PublicationBatch<'_> {
+    #[inline]
     fn drop(&mut self) {
-        match &mut self.storage {
-            PublicationBatchStorage::Borrowed(guard) => {
-                // A batch still holding work drops it here, as an unlent batch would.
-                if !(**guard).as_ref().is_some_and(DeferredBatch::is_idle) {
-                    let _ = (**guard).take();
-                }
-            }
-            PublicationBatchStorage::Owned(owned) => {
-                let batch = core::mem::replace(owned, DeferredBatch::empty());
-                if batch.is_idle() {
-                    if let Some(mut spare) = self.spare.try_lock() {
-                        if spare.is_none() {
-                            *spare = Some(batch);
-                        }
-                    }
-                }
-            }
+        if self.overflow_owner != 0 {
+            self.drain_overflow_cold();
+        }
+        if let Some(batch) = self.batch.take() {
+            Self::return_cold(self.spare, batch);
         }
     }
 }
@@ -2696,8 +2974,8 @@ impl compute::Host for ComputeHost<'_> {
     fn note_submission(&mut self) -> Result {
         let now = super::now_ns();
         self.shared.note_submitter();
-        self.port.note_gpu_activity();
-        self.shared.note_gpu_activity();
+        self.port.note_gpu_activity_at(now);
+        self.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, super::fence::waiters());
         self.effort.note_compute_waiters(now, super::fence::compute_waiters());
@@ -3123,6 +3401,10 @@ impl super::Firmware {
         masks: Option<[u64; 2]>,
         deferred: &mut DeferredBatch,
     ) -> Result<ComputeScan> {
+        let mut occupied = self.queues.compute_occupied_mask;
+        if occupied == 0 {
+            return Ok(ComputeScan::default());
+        }
         let state = super::recovery::Memory::recovery_state(&self.init)?;
         let generation = self.recovery.generation();
         let registry = &mut self.queues;
@@ -3137,11 +3419,16 @@ impl super::Firmware {
         // Every queue's pending identities are staged, not only the ones this batch
         // retires: the scan passes each new record once, and a queue retired by a later
         // batch finds its observation already latched.
-        for (index, entry) in registry.compute.iter().enumerate() {
-            let Some(queue) = entry.as_ref().and_then(|entry| entry.queue.as_deref()) else {
+        while occupied != 0 {
+            let index = occupied.trailing_zeros() as usize;
+            let bit = 1u128 << index;
+            occupied &= !bit;
+            let Some(queue) = registry.compute[index]
+                .as_ref()
+                .and_then(|entry| entry.queue.as_deref())
+            else {
                 continue;
             };
-            let bit = 1u128.checked_shl(index as u32).unwrap_or(0);
             let slot_requested = queue.request_observations(&mut registry.observations)?;
             requested |= slot_requested;
             if slot_requested || queue.needs_scan_retire(masks) {
@@ -3318,61 +3605,94 @@ impl Backend {
         self.provision_backing(required)
     }
 
-    /// G17P's device-wide compute aperture and scheduler, until installed.
+    /// G17P's device-wide compute aperture and scheduler, until installed. Firmware whose
+    /// InitData has nothing to install them into (M5) needs neither.
     fn provision_shared(&self) -> Result {
-        if !self.shared.variant.compute.needs_shared_aperture() {
-            return Ok(());
-        }
-        let needed = |firmware: &super::Firmware| (
-            !firmware.init.has_compute_shared() && firmware.queues.prepared_shared.is_none(),
-            !firmware.init.has_compute_scheduler() && firmware.queues.prepared_scheduler.is_none(),
-        );
-        {
-            let state = self.shared.state.lock();
-            if needed(state.as_deref().ok_or(ENODEV)?) == (false, false) {
+        let needed = |firmware: &super::Firmware| {
+            let hosts = firmware.init.hosts_compute_aperture();
+            (hosts && !firmware.init.has_compute_shared() && firmware.queues.prepared_shared.is_none(),
+                hosts && !firmware.init.has_compute_scheduler() && firmware.queues.prepared_scheduler.is_none())
+        };
+        loop {
+            {
+                let state = self.shared.state.lock();
+                if needed(state.as_deref().ok_or(ENODEV)?) == (false, false) {
+                    return Ok(());
+                }
+            }
+            // No device mutex is held across allocation. Recovery joins this
+            // lease before replacing the firmware or tearing down its roots.
+            let _builder = self.shared.compute_provision.lock();
+            let lease = self.shared.preparations.enter(true)?;
+            let (uat, (shared, scheduler)) = {
+                let state = self.shared.state.lock();
+                let firmware = state.as_deref().ok_or(ENODEV)?;
+                (firmware.uat.clone(), needed(firmware))
+            };
+            if !shared && !scheduler {
+                return Ok(());
+            }
+            let dev = self.shared.drm()?;
+            // Device memory: installed, they serve every client until processor stop.
+            let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
+            let (mut shared, mut scheduler) = crate::memacct::device_memory(|| -> Result<_> {
+                Ok((shared.then(super::initdata::ComputeShared::new).transpose()?,
+                    scheduler.then(|| super::initdata::ComputeScheduler::new(&alloc)).transpose()?))
+            })?;
+            let mut state = self.shared.state.lock();
+            let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+            // A recovery replaced the firmware meanwhile: prepare for the new one, once the
+            // gate reopens, instead of failing the SUBMIT.
+            let current = lease.is_current();
+            if current {
+                let (want_shared, want_scheduler) = needed(firmware);
+                if want_shared {
+                    firmware.queues.prepared_shared = shared.take();
+                }
+                if want_scheduler {
+                    firmware.queues.prepared_scheduler = scheduler.take();
+                }
+            }
+            drop(state);
+            // Drop any unused allocation off the device mutex.
+            drop((shared, scheduler));
+            if current {
                 return Ok(());
             }
         }
-        // No device mutex is held across allocation. Recovery joins this
-        // lease before replacing the firmware or tearing down its roots.
-        let _builder = self.shared.compute_provision.lock();
-        let lease = self.shared.preparations.enter(true)?;
-        let (uat, (shared, scheduler)) = {
-            let state = self.shared.state.lock();
-            let firmware = state.as_deref().ok_or(ENODEV)?;
-            (firmware.uat.clone(), needed(firmware))
-        };
-        if !shared && !scheduler {
-            return Ok(());
-        }
-        let dev = self.shared.drm()?;
-        // Device memory: installed, they serve every client until processor stop.
-        let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
-        let (mut shared, mut scheduler) = crate::memacct::device_memory(|| -> Result<_> {
-            Ok((shared.then(super::initdata::ComputeShared::new).transpose()?,
-                scheduler.then(|| super::initdata::ComputeScheduler::new(&alloc)).transpose()?))
-        })?;
-        let mut state = self.shared.state.lock();
-        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
-        if !lease.is_current() { return Err(EAGAIN); }
-        let (want_shared, want_scheduler) = needed(firmware);
-        if want_shared {
-            firmware.queues.prepared_shared = shared.take();
-        }
-        if want_scheduler {
-            firmware.queues.prepared_scheduler = scheduler.take();
-        }
-        drop(state);
-        // Drop any unused allocation off the device mutex.
-        drop((shared, scheduler));
-        Ok(())
     }
 
     /// This owner's compute backing for a publication at `required`, unless its spares or its
     /// queues hold some ([`Registry::compute_lacks`]): pool pages and a descriptor ring charged
     /// to its client, and for an owner without a queue of its own a kit of device memory. A
     /// sibling channel that found none gets a set too, if it can be allocated.
+    ///
+    /// Short of lower range (ENOSPC), it gives idle pools back as a publication's capacity
+    /// wait does and tries again, for at most [`PROVISION_RECLAIM_NS`]; a recovery that
+    /// replaced the firmware meanwhile provisions again for the new one.
     fn provision_backing(&self, required: super::freelist::ComputeCapacity) -> Result {
+        let check = || if kernel::current!().signal_pending() { Err(ERESTARTSYS) } else { Ok(()) };
+        let admission = Admission::new(now_ns().saturating_add(PROVISION_RECLAIM_NS), &check);
+        loop {
+            // Sampled before this attempt's allocation.
+            let observed = self.shared.channels.observe();
+            let error = match self.try_provision_backing(required) {
+                Err(error) if error == ENOSPC || error == EAGAIN => error,
+                result => return result,
+            };
+            if error == ENOSPC {
+                match self.wait_channels(observed, &admission, true) {
+                    Err(error) if error == EBUSY => return Err(ENOSPC),
+                    Err(error) if error != EAGAIN => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn try_provision_backing(&self, required: super::freelist::ComputeCapacity) -> Result {
+        // Recovery joins this lease before replacing the firmware or tearing down its roots.
+        let lease = self.shared.preparations.enter(true)?;
         let (uat, objects, lacks, reserved) = {
             let state = self.shared.state.lock();
             let firmware = state.as_deref().ok_or(ENODEV)?;
@@ -3392,9 +3712,12 @@ impl Backend {
         let client = self.context.vm().memory_client();
         let charged = super::object::Allocator { dev: &dev, uat: &uat, client };
         let device = super::object::Allocator { dev: &dev, uat: &uat, client: None };
-        let reserve = (!reserved)
-            .then(|| KBox::new(OwnerReserve::new(self.owner, self.context.clone()), GFP_KERNEL))
-            .transpose()?;
+        let reserve = if reserved {
+            None
+        } else {
+            let spares = compute::reserve::Reserve::new(self.shared.channels.clone(), self.context.clone())?;
+            Some(KBox::new(OwnerReserve::new(self.owner, self.context.clone(), spares), GFP_KERNEL)?)
+        };
         let mut pages = lacks.pages
             .then(|| super::freelist::Pages::for_compute(&charged, required, client)).transpose()?;
         let mut ring = lacks.ring
@@ -3410,17 +3733,25 @@ impl Backend {
             kit = kit.or_else(|| new_kit().ok());
         }
         let mut state = self.shared.state.lock();
-        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
-        // A queue that closed meanwhile keeps nothing.
+        // A queue that closed meanwhile keeps nothing, nor does firmware a recovery replaced.
         let closed = self.closed.load(Ordering::Acquire);
-        let (unused, reserve) = if closed {
-            (compute::Vacated::spares(pages, ring, kit), reserve)
-        } else {
-            firmware.queues.stock(self.owner, reserve, pages, ring, kit)
+        let current = lease.is_current();
+        let (unused, reserve, stocked) = match state.as_deref_mut() {
+            Some(firmware) if !closed && current => {
+                let (unused, reserve) = firmware.queues.stock(self.owner, reserve, pages, ring, kit);
+                (unused, reserve, firmware.queues.reserves.iter().any(|reserve| reserve.owner == self.owner))
+            }
+            _ => (compute::Vacated::spares(pages, ring, kit), reserve, closed),
         };
-        let stocked = closed || firmware.queues.reserves.iter().any(|reserve| reserve.owner == self.owner);
+        let lost = state.is_none();
         drop(state);
         drop((unused, reserve));
+        if lost {
+            return Err(ENODEV);
+        }
+        if !current && !closed {
+            return Err(EAGAIN);
+        }
         // Every logical queue has room for a reserve; without one, the command must not be queued.
         if !stocked {
             return Err(ENOSPC);
@@ -3577,7 +3908,7 @@ impl Backend {
         &self,
         packet: &Arc<super::job::Packet>,
         required: super::freelist::ComputeCapacity,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Option<Result> {
         let m5 = self.context.is_m5();
         let has_sources = packet.completion.sources().is_some();
@@ -3594,45 +3925,47 @@ impl Backend {
         if let Err(error) = packet.check_firmware_producers() {
             return Some(Err(error));
         }
-        let cells = self.direct.lock().clone();
-        let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
-        if cached_count != bound_count || cells[0].is_none() {
-            return None;
-        }
-        let target_qid = cells[0].as_ref()?.qid()?;
         let lease = self.shared.preparations.try_enter().ok()?;
         let port = self.shared.port(&lease)?;
         if self.shared.crashed.load(Ordering::Acquire) || port.recovery_state().ok()? != 0 {
             return None;
         }
         let generation = port.generation();
+        // Mixed-engine contexts resolve any active render prefix briefly under the device mutex
+        // before locking `self.direct` (preserving `shared.state -> direct` lock order), then keep
+        // compute descriptor encoding, cache maintenance, and doorbell rings off the device mutex.
+        let render_frontier = if self.context.render_seen()
+            && packet.order.wait_through[0].is_some()
+            && self.context.render_active() != 0
+        {
+            let state = self.shared.state.lock();
+            let firmware = (*state).as_deref()?;
+            if !lease.is_current()
+                || firmware.recovery.pending()
+                || firmware.queues.render.replay_parked()
+            {
+                return None;
+            }
+            match firmware.queues.render_prefix(self.owner, packet) {
+                Ok(frontier) => Some(frontier),
+                Err(error) => return Some(Err(error)),
+            }
+        } else {
+            None
+        };
+        let cells = self.direct.lock();
+        let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
+        if cached_count != bound_count || cells[0].is_none() {
+            return None;
+        }
+        let target_qid = cells[0].as_ref()?.qid()?;
         let (mut direct_frontier, direct_native, direct_holds, cross_qid_mask) =
             if let Some(sources) = packet.completion.sources() {
                 self.resolve_direct_sources(port, generation, target_qid, m5, sources)?
             } else {
                 (super::dependency::Frontier::new(), KVec::new(), KVec::new(), 0)
             };
-        // Mixed-engine contexts resolve any active render prefix briefly under the device mutex
-        // (and skip the mutex altogether when no render of this context is in flight), then keep
-        // compute descriptor encoding, cache maintenance, and doorbell rings off the device mutex.
-        if self.context.render_seen()
-            && packet.order.wait_through[0].is_some()
-            && self.context.render_active() != 0
-        {
-            let render_frontier = {
-                let state = self.shared.state.lock();
-                let firmware = (*state).as_deref()?;
-                if !lease.is_current()
-                    || firmware.recovery.pending()
-                    || firmware.queues.render.replay_parked()
-                {
-                    return None;
-                }
-                match firmware.queues.render_prefix(self.owner, packet) {
-                    Ok(frontier) => frontier,
-                    Err(error) => return Some(Err(error)),
-                }
-            };
+        if let Some(render_frontier) = render_frontier {
             for dep in render_frontier.as_slice() {
                 if direct_frontier.insert(0, *dep).is_err() {
                     return None;
@@ -3695,7 +4028,7 @@ impl Backend {
         // Full effort is applied by the device-mutex path when it is not already.
         let direct = port.begin_direct_submission()?;
         self.shared.note_submitter();
-        self.shared.note_gpu_activity();
+        self.shared.note_gpu_activity_at(direct.started_ns());
         match packet.completion.work_state().ok()?.acquire(crate::g17::job::Engine::Compute) {
             Ok(_) => {}
             Err(error) if error == EBUSY => return None,
@@ -3776,6 +4109,7 @@ impl Backend {
                 )
             })
         })();
+        drop(cells);
         drop(direct);
         if packet.is_published() {
             if let Some(sources) = packet.completion.sources() {
@@ -3993,63 +4327,70 @@ impl Backend {
         if bound_count != 0
             && bound_count <= super::pairs::COMPUTE_CHANNELS_MAX
         {
-            let cells = self.direct.lock().clone();
-            let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
-            if cached_count == bound_count {
-                if let Some(primary) = cells[0].clone() {
-                    // Validate siblings first so primary is claimed only once every channel passes.
-                    let mut all_ok = true;
-                    let mut outer_slots = 1u32;
-                    for cell in cells[1..].iter().flatten() {
-                        match cell.lock() {
-                            Some(queue)
-                                if queue.installed()
+            let bound = {
+                let cells = self.direct.lock();
+                let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
+                if cached_count == bound_count {
+                    if let Some(primary) = cells[0].as_ref() {
+                        // Validate siblings first so primary is claimed only once every channel passes.
+                        let mut all_ok = true;
+                        let mut outer_slots = 1u32;
+                        for cell in cells[1..].iter().flatten() {
+                            match cell.lock() {
+                                Some(queue)
+                                    if queue.installed()
+                                        && !queue.spared_pending()
+                                        && queue.pool_fits(required)
+                                        && matches!(
+                                            queue.matches(self.owner, queue.qid(), &self.context),
+                                            Ok(true)
+                                        ) =>
+                                {
+                                    outer_slots = outer_slots.max(queue.outer_slots());
+                                }
+                                _ => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_ok {
+                            primary.lock().and_then(|mut queue| {
+                                let ok = queue.installed()
                                     && !queue.spared_pending()
                                     && queue.pool_fits(required)
                                     && matches!(
                                         queue.matches(self.owner, queue.qid(), &self.context),
                                         Ok(true)
-                                    ) =>
-                            {
-                                outer_slots = outer_slots.max(queue.outer_slots());
-                            }
-                            _ => {
-                                all_ok = false;
-                                break;
-                            }
+                                    )
+                                    && self.context.compute_binding_count() as usize
+                                        == cached_count;
+                                if ok {
+                                    queue.claim();
+                                    Some((primary.clone(), outer_slots.max(queue.outer_slots())))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
                         }
-                    }
-                    let bound = if all_ok {
-                        primary.lock().and_then(|mut queue| {
-                            let ok = queue.installed()
-                                && !queue.spared_pending()
-                                && queue.pool_fits(required)
-                                && matches!(
-                                    queue.matches(self.owner, queue.qid(), &self.context),
-                                    Ok(true)
-                                )
-                                && self.context.compute_binding_count() as usize == cached_count;
-                            if ok {
-                                queue.claim();
-                                Some(outer_slots.max(queue.outer_slots()))
-                            } else {
-                                None
-                            }
-                        })
                     } else {
                         None
-                    };
-                    if let Some(outer_slots) = bound {
-                        self.hold_claim(Some(primary));
-                        if !self.context.is_m5() {
-                            return Readiness::Ready;
-                        }
-                        return match self.claim_compute_outer_direct(outer_slots) {
-                            Ok(false) => Readiness::Outer,
-                            _ => Readiness::Ready,
-                        };
                     }
+                } else {
+                    None
                 }
+            };
+            if let Some((primary, outer_slots)) = bound {
+                self.hold_claim(Some(primary));
+                if !self.context.is_m5() {
+                    return Readiness::Ready;
+                }
+                return match self.claim_compute_outer_direct(outer_slots) {
+                    Ok(false) => Readiness::Outer,
+                    _ => Readiness::Ready,
+                };
             }
         }
         if !sources_checked {
@@ -4139,23 +4480,16 @@ impl Backend {
             packet.set_early_result(Err(ECANCELED));
             return true;
         }
-        let mut deferred = match self.publication_batch() {
-            Ok(deferred) => deferred,
-            Err(error) => {
-                if packet.completion.status().get() != 0 {
-                    <Self as super::job::Backend>::fail_vm(self, error);
-                }
-                packet.completion.fail_unpublished(error);
-                packet.set_early_result(Err(error));
-                return true;
-            }
-        };
+        let mut deferred = self.publication_batch();
         let result = match self.compute_direct_packet(packet, &mut deferred) {
             Some(result) => result,
-            None => self.compute_inline(packet, &mut deferred),
+            None => match deferred.ensure() {
+                Ok(batch) => self.compute_inline(packet, batch),
+                Err(error) => Err(error),
+            },
         };
         if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
-            deferred.finish();
+            deferred.finish_batch();
             packet.abandon_publication();
             return false;
         }
@@ -4167,7 +4501,7 @@ impl Backend {
     fn compute_direct_packet(
         &self,
         packet: &Arc<super::job::Packet>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Option<Result> {
         let required = match self.compute_capacity(&packet.command) {
             Ok(required) => required,
@@ -4312,13 +4646,14 @@ impl Backend {
     fn compute_packet(
         &self,
         packet: &Arc<super::job::Packet>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Result {
         packet.check_dependencies()?;
         let required = self.compute_capacity(&packet.command)?;
         if let Some(result) = self.compute_direct(packet, required, deferred) {
             return result;
         }
+        let deferred = deferred.ensure()?;
         // A bound queue needs none of ensure_compute's admission passes. Try
         // without them; the publication section below checks the same state.
         // Every retry blocks on the release that ends its wait: retirement
@@ -4722,7 +5057,7 @@ impl super::Firmware {
             queue.recycle_quarantined_idle()?;
             if deferred.vacated_room() {
                 if let Some(mut vacated) = queue.take_recycled_ring() {
-                    keep_backing(&mut self.queues.reserves, &mut vacated);
+                    keep_backing(&self.queues.reserves, &mut vacated);
                     deferred.defer_vacated(vacated);
                     freed = true;
                 }
@@ -4816,10 +5151,18 @@ impl Registry {
 }
 
 impl Backend {
-    /// Compute admission without a channel: give back what pressure allows, then block until a
-    /// channel is released after `observed` (sampled before the failed check).
-    fn wait_channels(&self, observed: u64, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
-        self.reclaim_capacity(admission, reclaim_backing)?;
+    /// Compute admission without a channel: give back what pressure allows, then
+    /// retry immediately if backing was freed or block until a channel is released
+    /// after `observed` (sampled before the failed check).
+    fn wait_channels(
+        &self,
+        observed: u64,
+        admission: &Admission<'_>,
+        reclaim_backing: bool,
+    ) -> Result {
+        if self.reclaim_capacity(admission, reclaim_backing)? {
+            return Ok(());
+        }
         self.wait_release(&self.shared.channels, observed, admission)
     }
 
@@ -4850,8 +5193,9 @@ impl Backend {
     }
 
     /// Reclaim steps of a capacity wait that never sleep: observe consumed pool releases and,
-    /// under backing pressure, give idle compute pools back.
-    fn reclaim_capacity(&self, admission: &Admission<'_>, reclaim_backing: bool) -> Result {
+    /// under backing pressure, give idle compute pools back. Returns whether any backing was
+    /// freed.
+    fn reclaim_capacity(&self, admission: &Admission<'_>, reclaim_backing: bool) -> Result<bool> {
         admission.check()?;
         let mut deferred = DeferredBatch::reclaim()?;
         let result: Result = (|| {
@@ -4872,19 +5216,39 @@ impl Backend {
             // occupancy. Normal idle expiry and the retained-pool cap still run
             // in the event worker for either kind of admission wait. A render pool's
             // backing is placed in its own window, so vacating one frees no VA for others.
-            if reclaim_backing && !firmware.render_control_backpressured() {
-                let (published, _) = firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?;
-                if published != 0 { firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?; }
+            if !firmware.render_control_backpressured() {
+                let (published, _) = if reclaim_backing {
+                    firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?
+                } else {
+                    firmware.queues.vacate_idle_pools(
+                        &firmware.init,
+                        usize::MAX,
+                        now_ns(),
+                        u64::MAX,
+                    )?
+                };
+                if published != 0 {
+                    fence(Ordering::SeqCst);
+                    firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?;
+                }
             }
             Ok(())
         })();
+        // Backing that goes back to its owner, or client views alone, free no lower range.
+        let freed = !deferred.render.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed {
+            self.shared.channels.notify();
+        }
         self.shared.queue_events();
         match result {
             Err(error) if error == EAGAIN => {}
             result => result?,
         }
-        admission.check()
+        admission.check()?;
+        Ok(freed)
     }
 }
 
@@ -4925,51 +5289,145 @@ mod shared_capacity_tests {
 
     #[test]
     fn a_publication_batch_comes_back_only_when_idle() {
-        let spare = KBox::pin_init(kernel::new_mutex!(None::<DeferredBatch>), GFP_KERNEL).unwrap();
-        let lend = |batch| PublicationBatch {
-            storage: PublicationBatchStorage::Owned(batch),
-            spare: &spare,
+        let pool = SparePool::new().unwrap();
+        let ptrs: [_; SparePool::SLOTS] =
+            core::array::from_fn(|idx| pool.slots[idx].as_ref().unwrap().values.as_ptr());
+        let spare = KBox::pin_init(kernel::new_mutex!(pool), GFP_KERNEL).unwrap();
+
+        // An untouched batch never acquires the spare mutex (even while held) and drops as a no-op.
+        {
+            let _held = spare.lock();
+            let mut untouched = PublicationBatch::lazy(&spare);
+            assert!(untouched.is_untouched());
+            untouched.finish_batch();
+            drop(untouched);
+        }
+        for (idx, ptr) in ptrs.iter().enumerate() {
+            assert_eq!(spare.lock().slots[idx].as_ref().unwrap().values.as_ptr(), *ptr);
+        }
+
+        // Four simultaneous lazy handles pop all preallocated slots and return them when idle.
+        {
+            let mut a = PublicationBatch::lazy(&spare);
+            let mut b = PublicationBatch::lazy(&spare);
+            let mut c = PublicationBatch::lazy(&spare);
+            let mut d = PublicationBatch::lazy(&spare);
+            assert_eq!(a.ensure().unwrap().values.as_ptr(), ptrs[0]);
+            assert_eq!(b.ensure().unwrap().values.as_ptr(), ptrs[1]);
+            assert_eq!(c.ensure().unwrap().values.as_ptr(), ptrs[2]);
+            assert_eq!(d.ensure().unwrap().values.as_ptr(), ptrs[3]);
+            assert!(!a.is_untouched() && !b.is_untouched() && !c.is_untouched() && !d.is_untouched());
+            assert!(spare.lock().slots.iter().all(Option::is_none));
+            // A fifth concurrent off-lock ensure() allocates and drops when all slots are full.
+            let mut e = PublicationBatch::lazy(&spare);
+            let _ = e.ensure().unwrap();
+            drop(a);
+            drop(b);
+            drop(c);
+            drop(d);
+            drop(e);
+        }
+        for (idx, ptr) in ptrs.iter().enumerate() {
+            assert_eq!(spare.lock().slots[idx].as_ref().unwrap().values.as_ptr(), *ptr);
+        }
+
+        // A non-idle batch is dropped instead of returning to the spare pool.
+        {
+            let mut busy = PublicationBatch::lazy(&spare);
+            busy.ensure().unwrap().has_source_completions = true;
+        }
+        assert!(spare.lock().slots[0].is_none());
+        for (idx, ptr) in ptrs.iter().enumerate().skip(1) {
+            assert_eq!(spare.lock().slots[idx].as_ref().unwrap().values.as_ptr(), *ptr);
+        }
+    }
+
+    #[test]
+    fn exhausted_spare_pool_push_uses_overflow_without_dropping_failure() {
+        use crate::g17::{
+            completion::{Completion, Deferred},
+            job::fence_status,
+            status::VmStatus,
         };
-        let first = DeferredBatch::publication().unwrap();
-        let kept = first.values.as_ptr();
-        drop(lend(first));
-        // Uncontended borrow reuses the cached batch in place, and an idle owned
-        // fallback dropped while the borrow is held drops without blocking on `spare`.
-        {
-            let borrowed = PublicationBatch {
-                storage: PublicationBatchStorage::Borrowed(spare.try_lock().unwrap()),
-                spare: &spare,
-            };
-            assert_eq!(borrowed.values.as_ptr(), kept);
-            drop(lend(DeferredBatch::publication().unwrap()));
+        use kernel::{c_str, dma_fence::FenceContexts, sync::LockClassKey};
+
+        static TEST_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
+        let contexts = FenceContexts::new(1, c_str!("asahi_pub_overflow"), TEST_KEY).unwrap();
+        let spare = KBox::pin_init(kernel::new_mutex!(SparePool::new().unwrap()), GFP_KERNEL)
+            .unwrap();
+
+        // Lend every preallocated spare batch to concurrent publishers.
+        let mut a = PublicationBatch::lazy(&spare);
+        let mut b = PublicationBatch::lazy(&spare);
+        let mut c = PublicationBatch::lazy(&spare);
+        let mut d = PublicationBatch::lazy(&spare);
+        let _ = a.ensure().unwrap();
+        let _ = b.ensure().unwrap();
+        let _ = c.ensure().unwrap();
+        let _ = d.ensure().unwrap();
+        assert!(spare.lock().slots.iter().all(Option::is_none));
+
+        // A fifth and sixth publisher concurrently hitting quarantine under
+        // publication locks both use the preallocated overflow collector: no
+        // allocation, no ENOMEM, immediate VM-status poison, and each handle
+        // drains only its own entries at its own off-lock finish_batch().
+        let status_e = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (comp_e, fence_e) = Completion::test_pair(&contexts, &status_e).unwrap();
+        let mut e = PublicationBatch::lazy(&spare);
+        assert!(e.push(Deferred::FailedOwned(comp_e, EIO)).is_ok());
+        assert!(!e.is_untouched());
+        assert_eq!(status_e.get(), EIO.to_errno());
+        assert_eq!(fence_status(&fence_e), 0);
+
+        let status_f = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (comp_f, fence_f) = Completion::test_pair(&contexts, &status_f).unwrap();
+        let mut f = PublicationBatch::lazy(&spare);
+        assert!(f.push(Deferred::FailedOwned(comp_f, EIO)).is_ok());
+        assert_eq!(spare.lock().overflow.len(), 2);
+
+        // Finishing `f` settles only `f`'s completion and leaves `e`'s entry
+        // untouched until `e` reaches its own off-lock finish boundary.
+        f.finish_batch();
+        assert_eq!(fence_status(&fence_f), EIO.to_errno());
+        assert_eq!(fence_status(&fence_e), 0);
+        assert_eq!(spare.lock().overflow.len(), 1);
+
+        e.finish_batch();
+        assert_eq!(fence_status(&fence_e), EIO.to_errno());
+        assert!(spare.lock().overflow.is_empty());
+
+        // Even if overflow capacity itself is exhausted, VM status is poisoned
+        // and the returned error is EIO rather than ENOMEM.
+        let overflow_cap = spare.lock().overflow.capacity();
+        for _ in 0..overflow_cap {
+            let s = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+            let (comp, _) = Completion::test_pair(&contexts, &s).unwrap();
+            assert!(e.push(Deferred::FailedOwned(comp, EIO)).is_ok());
         }
-        assert_eq!(spare.lock().as_ref().unwrap().values.as_ptr(), kept);
-        // Holding work on a borrowed batch drops it instead of keeping it.
-        {
-            let mut busy = PublicationBatch {
-                storage: PublicationBatchStorage::Borrowed(spare.try_lock().unwrap()),
-                spare: &spare,
-            };
-            busy.has_source_completions = true;
-        }
-        assert!(spare.lock().is_none());
-        // Holding work on an owned batch drops it instead of keeping it.
-        let mut busy = lend(DeferredBatch::publication().unwrap());
-        busy.has_source_completions = true;
-        drop(busy);
-        assert!(spare.lock().is_none());
-        // Two owned batches lent at once: the first one back stays.
-        let (a, b) = (DeferredBatch::publication().unwrap(), DeferredBatch::publication().unwrap());
-        let kept = a.values.as_ptr();
-        drop(lend(a));
-        drop(lend(b));
-        assert_eq!(spare.lock().as_ref().unwrap().values.as_ptr(), kept);
+        let extra_status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
+        let (extra_comp, _) = Completion::test_pair(&contexts, &extra_status).unwrap();
+        assert_eq!(e.push(Deferred::FailedOwned(extra_comp, EIO)), Err(EIO));
+        assert_eq!(extra_status.get(), EIO.to_errno());
+        e.finish_batch();
+        assert!(spare.lock().overflow.is_empty());
+
+        drop(a);
+        drop(b);
+        drop(c);
+        drop(d);
+        drop(e);
+        drop(f);
+        assert!(spare.lock().slots.iter().all(Option::is_some));
     }
 
     #[test]
     fn a_reclaim_has_room_for_the_render_pools_it_gives_back() {
-        assert!(!DeferredBatch::publication().unwrap().render_backing_room());
-        assert!(DeferredBatch::reclaim().unwrap().render_backing_room());
+        let publication = DeferredBatch::publication().unwrap();
+        let reclaim = DeferredBatch::reclaim().unwrap();
+        assert!(!publication.render_backing_room());
+        assert!(!publication.vacated_room());
+        assert!(reclaim.render_backing_room());
+        assert!(reclaim.vacated_room());
     }
 
     #[test]

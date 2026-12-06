@@ -84,7 +84,7 @@ static void ane_h16_wake_work(struct work_struct *work)
 		return;
 	if (READ_ONCE(a->session->parked) && !READ_ONCE(a->session->wake_blocked) &&
 	    a->session->ops->wake) {
-		ret = a->session->ops->wake(a->session->ctx);
+		ret = a->session->ops->wake(a->session->ctx, NULL);
 		if (ret && ret != -EAGAIN)
 			atomic_set(&a->wake_err, ret);
 		else if (!ret)
@@ -130,7 +130,7 @@ static int ane_h16_enter(struct ane_h16_accel *a, bool nonblock, bool woken)
 		 */
 		if (mutex_lock_interruptible(s->lock))
 			return -ERESTARTSYS;
-		if (!s->asleep)
+		if (!s->asleep && !s->parked)
 			goto entered;
 		mutex_unlock(s->lock);
 		return -EINPROGRESS;
@@ -157,12 +157,18 @@ entered:
 
 /*
  * Wake a parked engine and wait out system sleep for a blocking request that
- * ane_h16_enter() turned away, with none of the request's locks held.
+ * ane_h16_enter() turned away, with none of the request's locks held. When
+ * @wake_held is non-NULL, any runtime-PM reference acquired by the wake stays
+ * held across the caller's re-entry and admission so the engine cannot park
+ * again in between; the caller drops it with ane_h16_session_wake_put() once
+ * no driver lock is held.
  */
-static int ane_h16_wait_awake(struct ane_h16_accel *a)
+static int ane_h16_wait_awake(struct ane_h16_accel *a, bool *wake_held)
 {
-	int ret = ane_h16_session_enter(a->session, false);
+	int ret;
 
+	ane_h16_session_wake_put(a->session, wake_held);
+	ret = ane_h16_session_enter_hold(a->session, false, wake_held);
 	if (ret)
 		return ret;
 	mutex_unlock(&a->lock);
@@ -173,9 +179,11 @@ static int ane_h16_wait_awake(struct ane_h16_accel *a)
  * ane_h16_enter() for a request that holds only f->lock: f->lock is held on
  * return, a->lock too on 0. A blocking request drops f->lock while it waits
  * for the engine, so the caller reads the file's state only after this.
+ * Any wake runtime-PM reference is returned in *@wake_held and must be
+ * released by the caller after dropping f->lock (and a->lock on 0).
  */
 static int ane_h16_enter_file(struct ane_h16_accel *a, struct ane_h16_accel_file *f,
-			      bool nonblock)
+			      bool nonblock, bool *wake_held)
 {
 	bool woken = false;
 	int ret;
@@ -185,7 +193,7 @@ static int ane_h16_enter_file(struct ane_h16_accel *a, struct ane_h16_accel_file
 		if (ret != -EINPROGRESS)
 			return ret;
 		mutex_unlock(&f->lock);
-		ret = ane_h16_wait_awake(a);
+		ret = ane_h16_wait_awake(a, wake_held);
 		mutex_lock(&f->lock);
 		if (ret)
 			return ret;
@@ -312,6 +320,7 @@ static int ane_h16_rpm_settle(struct ane_h16_accel *a)
 static int ane_h16_load_admit(struct ane_h16_accel *a, struct ane_h16_accel_file *f,
 			      bool nonblock)
 {
+	bool wake_held = false;
 	int ret;
 
 	ret = ane_h16_file_lock(f, nonblock);
@@ -321,7 +330,7 @@ static int ane_h16_load_admit(struct ane_h16_accel *a, struct ane_h16_accel_file
 		ret = -EBUSY;
 		goto unlock;
 	}
-	ret = ane_h16_enter_file(a, f, nonblock);
+	ret = ane_h16_enter_file(a, f, nonblock, &wake_held);
 	if (ret)
 		goto unlock;
 	/* Waiting for the engine dropped f->lock: check again. */
@@ -344,6 +353,7 @@ unlock_session:
 	mutex_unlock(&a->lock);
 unlock:
 	mutex_unlock(&f->lock);
+	ane_h16_session_wake_put(a->session, &wake_held);
 	return ret;
 }
 
@@ -357,7 +367,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	size_t aux_size[ANE_H16_AUX_COUNT] = {};
 	struct ane_h16_program *program = NULL;
 	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
-	bool rpm_held = false, woken = false;
+	bool rpm_held = false, wake_held = false, woken = false;
 	unsigned int i;
 	int ret;
 
@@ -391,7 +401,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		ret = ane_h16_enter(a, nonblock, woken);
 		if (ret == -EINPROGRESS) {
 			mutex_unlock(&f->lock);
-			ret = ane_h16_wait_awake(a);
+			ret = ane_h16_wait_awake(a, &wake_held);
 			if (ret) {
 				mutex_lock(&f->lock);
 				goto unlock;
@@ -406,6 +416,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 			break;
 		mutex_unlock(&a->lock);
 		mutex_unlock(&f->lock);
+		ane_h16_session_wake_put(a->session, &wake_held);
 		ret = ane_h16_rpm_settle(a);
 		if (ret) {
 			mutex_lock(&f->lock);
@@ -436,6 +447,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 unlock:
 	f->loading = false;
 	mutex_unlock(&f->lock);
+	ane_h16_session_wake_put(a->session, &wake_held);
 	if (rpm_held) {
 		pm_runtime_mark_last_busy(a->drm.dev);
 		pm_runtime_put_autosuspend(a->drm.dev);
@@ -643,6 +655,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	struct ane_h16_user_buffer user[ANE_H16_SURFACES] = {};
 	struct ane_h16_program *p;
 	u64 start, locked, copied, done;
+	bool wake_held = false;
 	unsigned int i;
 	int ret = 0;
 
@@ -695,7 +708,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 			goto unpin;
 		ret = ane_h16_exec_fits(f, args->count, in_place, buffers, user);
 		if (!ret)
-			ret = ane_h16_enter_file(a, f, nonblock);
+			ret = ane_h16_enter_file(a, f, nonblock, &wake_held);
 		if (ret)
 			goto unlock_file;
 		ret = ane_h16_exec_fits(f, args->count, in_place, buffers, user);
@@ -711,7 +724,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 			break;
 		mutex_unlock(&a->lock);
 		mutex_unlock(&f->lock);
-		ret = ane_h16_wait_awake(a);
+		ret = ane_h16_wait_awake(a, &wake_held);
 		if (ret)
 			goto unpin;
 	}
@@ -720,12 +733,8 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	locked = ktime_get_ns();
 	/* This program's shared surfaces are ours through the final copy-out. */
 	for (i = 0; i < args->count && !in_place; i++) {
-		void *cpu = p->surfaces[i]->cpu;
-
 		if (p->resources[i].permissions == 1)
-			ane_h16_user_copy(&user[i], cpu, false);
-		else
-			memset(cpu, 0xff, buffers[i].size);
+			ane_h16_user_copy(&user[i], p->surfaces[i]->cpu, false);
 	}
 	ane_h16_session_sync(a->session, p, true);
 	copied = ktime_get_ns();
@@ -765,6 +774,7 @@ unlock:
 unlock_file:
 	mutex_unlock(&f->lock);
 unpin:
+	ane_h16_session_wake_put(a->session, &wake_held);
 	for (i = 0; i < args->count && !in_place; i++) {
 		int put = ane_h16_user_put(&user[i]);
 
@@ -806,7 +816,7 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 	unsigned long n, i;
 	struct page **list;
 	unsigned int index;
-	bool input = false;
+	bool input = false, wake_held = false;
 	int ret;
 
 	/*
@@ -827,9 +837,10 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 		kfree(pre);
 		return ret;
 	}
-	ret = ane_h16_enter_file(a, f, filp->f_flags & O_NONBLOCK);
+	ret = ane_h16_enter_file(a, f, filp->f_flags & O_NONBLOCK, &wake_held);
 	if (ret) {
 		mutex_unlock(&f->lock);
+		ane_h16_session_wake_put(a->session, &wake_held);
 		kfree(pre);
 		return ret;
 	}
@@ -844,6 +855,7 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 	}
 	mutex_unlock(&a->lock);
 	mutex_unlock(&f->lock);
+	ane_h16_session_wake_put(a->session, &wake_held);
 	kfree(pre);
 	if (ret)
 		return ret;
@@ -879,23 +891,22 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 {
 	struct ane_h16_program *p;
 	u64 start, locked, copied, done;
+	bool wake_held = false;
 	int ret = 0;
 
 	start = ktime_get_ns();
 	for (;;) {
 		ret = ane_h16_file_lock(f, nonblock);
 		if (ret)
-			return ret;
+			goto out;
 		p = f->program;
 		if (!p || count != p->resource_count) {
-			mutex_unlock(&f->lock);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto unlock_file;
 		}
-		ret = ane_h16_enter_file(a, f, nonblock);
-		if (ret) {
-			mutex_unlock(&f->lock);
-			return ret;
-		}
+		ret = ane_h16_enter_file(a, f, nonblock, &wake_held);
+		if (ret)
+			goto unlock_file;
 		/* Entering may drop f->lock to wait: check the program again. */
 		p = f->program;
 		if (!p || p->closed || count != p->resource_count) {
@@ -908,9 +919,9 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 		/* System sleep: wait it out with no lock held, then start over. */
 		mutex_unlock(&a->lock);
 		mutex_unlock(&f->lock);
-		ret = ane_h16_wait_awake(a);
+		ret = ane_h16_wait_awake(a, &wake_held);
 		if (ret)
-			return ret;
+			goto out;
 	}
 	if (ret)
 		goto unlock;
@@ -928,7 +939,10 @@ release:
 	ane_h16_session_release(a->session, p);
 unlock:
 	mutex_unlock(&a->lock);
+unlock_file:
 	mutex_unlock(&f->lock);
+out:
+	ane_h16_session_wake_put(a->session, &wake_held);
 	return ret;
 }
 
@@ -1108,7 +1122,7 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 	struct ane_h16_program *p;
 	struct dma_buf *dmabuf;
 	size_t size = 0;
-	bool input = false;
+	bool input = false, wake_held = false;
 	int ret;
 
 	if ((flags & ~(DRM_CLOEXEC | DRM_RDWR)) || index >= ANE_H16_SURFACES)
@@ -1122,9 +1136,10 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 		kfree(pre);
 		return ERR_PTR(ret);
 	}
-	ret = ane_h16_enter_file(a, f, nonblock);
+	ret = ane_h16_enter_file(a, f, nonblock, &wake_held);
 	if (ret) {
 		mutex_unlock(&f->lock);
+		ane_h16_session_wake_put(a->session, &wake_held);
 		kfree(pre);
 		return ERR_PTR(ret);
 	}
@@ -1148,6 +1163,7 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 	}
 	mutex_unlock(&a->lock);
 	mutex_unlock(&f->lock);
+	ane_h16_session_wake_put(a->session, &wake_held);
 	kfree(pre);
 	if (ret)
 		return ERR_PTR(ret);
@@ -1382,7 +1398,7 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 	struct ane_h16_sync_job *job;
 	struct sync_file *sync_file = NULL;
 	unsigned long flags;
-	bool woken = false;
+	bool wake_held = false, woken = false;
 	int ret;
 
 	if (!a->sync_wq)
@@ -1442,7 +1458,7 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 		if (ret == -EINPROGRESS) {
 			mutex_unlock(&f->lock);
 			up_read(&f->sync_rwsem);
-			ret = ane_h16_wait_awake(a);
+			ret = ane_h16_wait_awake(a, &wake_held);
 			if (ret)
 				goto fail;
 			woken = true;
@@ -1459,6 +1475,7 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 		mutex_unlock(&a->lock);
 		mutex_unlock(&f->lock);
 		up_read(&f->sync_rwsem);
+		ane_h16_session_wake_put(a->session, &wake_held);
 		ret = ane_h16_rpm_settle(a);
 		if (ret)
 			goto fail;
@@ -1499,9 +1516,11 @@ unlock:
 		queue_work(a->sync_wq, &job->work);
 	}
 	up_read(&f->sync_rwsem);
+	ane_h16_session_wake_put(a->session, &wake_held);
 	return 0;
 
 fail:
+	ane_h16_session_wake_put(a->session, &wake_held);
 	if (sync_file)
 		fput(sync_file->file);
 	dma_fence_set_error(&job->fence, ret);

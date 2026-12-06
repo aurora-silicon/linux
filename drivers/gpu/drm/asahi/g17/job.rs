@@ -135,7 +135,7 @@ pub(crate) struct Packet {
     _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
-    inputs: KVec<Fence>,
+    inputs: KVVec<Fence>,
     /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
     /// take them over in firmware.
     shared_inputs: Option<super::sync_input::CommandInputs>,
@@ -174,7 +174,7 @@ impl Packet {
         completion: Arc<Completion>,
         footprint: Option<Arc<super::hazard::Footprint>>,
         batch_renders: u16,
-        inputs: KVec<Fence>,
+        inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
         claim: Option<super::context::ComputeClaim>,
@@ -396,6 +396,16 @@ pub(crate) struct Producers {
 
 pub(crate) fn fence_status(fence: &Fence) -> i32 {
     super::sync_input::fence_status(fence)
+}
+
+/// Lockless status query for explicitly signalled G17 completion fences
+/// (`CompletionFence`), which have no `ops->signaled` polling callback.
+pub(crate) fn completion_fence_status(fence: &Fence) -> i32 {
+    unsafe extern "C" {
+        fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
+    }
+    // SAFETY: The owned fence keeps the live private completion fence alive for this read.
+    unsafe { asahi_g17_completion_fence_status(fence.raw()) }
 }
 
 fn check_status(fence: &Fence) -> Result {
@@ -679,7 +689,7 @@ pub(crate) struct Fences {
     /// timestamp-free publication chaining. `None` for commands that write their
     /// own timestamps (covered by `completed`) or have no pending timestamp
     /// ancestors.
-    pub(crate) timestamp_waits: Option<Arc<KVec<Fence>>>,
+    pub(crate) timestamp_waits: Option<Arc<KVVec<Fence>>>,
     /// `(since, prefix)` of [`Producers`] when the command waits for the other engine's
     /// producers in firmware: what that engine's failure log must keep for it.
     pub(crate) producers: Option<(u64, Option<u64>)>,
@@ -707,11 +717,7 @@ impl Fences {
     /// Scheduler::enqueue always supplies our explicit completion fence here.
     /// It has no polling callback, so pending frontier checks need no lock.
     pub(crate) fn status(&self) -> i32 {
-        unsafe extern "C" {
-            fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
-        }
-        // SAFETY: completed owns the live private fence throughout this read.
-        unsafe { asahi_g17_completion_fence_status(self.completed.raw()) }
+        completion_fence_status(&self.completed)
     }
 }
 
@@ -759,7 +765,7 @@ impl<B: Backend> Scheduler<B> {
     pub(crate) fn enqueue(
         &mut self,
         packet: Arc<Packet>,
-        dependencies: KVec<Fence>,
+        dependencies: KVVec<Fence>,
         early: bool,
         publication: Option<super::completion::PreparedPublication>,
     ) -> Result<Fences> {

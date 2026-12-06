@@ -133,6 +133,8 @@ static void apple_sleep_test_words(struct kunit *test)
 					 &soc->ps_aon_wake_order);
 		apple_sleep_test_list_in(test, c, "s2idle_ps_off", all,
 					 &soc->s2idle_ps_off);
+		apple_sleep_test_list_in(test, c, "s2idle_ps_extra", all,
+					 &soc->s2idle_ps_extra);
 		apple_sleep_test_list_in(test, c, "s2idle_aon_off", aon,
 					 &soc->s2idle_aon_off);
 		apple_sleep_test_list_in(test, c, "s2idle_aon_auto", aon,
@@ -870,11 +872,94 @@ static void apple_sleep_test_coproc_lowers(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_lowers(0));
 }
 
+struct apple_sleep_test_quiesced_cb {
+	unsigned int checks;
+	unsigned int stops;
+};
+
+static int apple_sleep_test_quiesced_check(void *data)
+{
+	struct apple_sleep_test_quiesced_cb *cb = data;
+
+	cb->checks++;
+	return -EBUSY;
+}
+
+static int apple_sleep_test_quiesced_stop(void *data)
+{
+	struct apple_sleep_test_quiesced_cb *cb = data;
+
+	cb->stops++;
+	return -EIO;
+}
+
+/*
+ * A coprocessor already stopped and powered down (for example runtime-suspended
+ * SIO) passes readiness while skipping stray hold, last_check, last_stop, and
+ * commit-time ASC MMIO.
+ */
+static void apple_sleep_test_coproc_quiesced(struct kunit *test)
+{
+	static const struct apple_sleep_ops empty_ops = {};
+	struct apple_sleep_test_coproc_state *st;
+	struct apple_sleep_test_quiesced_cb cb = {};
+	struct apple_sleep_coproc *c;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		st->saved_sleep = apple_sleep;
+		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->soc.ops = &empty_ops;
+		st->sleep.soc = &st->soc;
+		apple_sleep = &st->sleep;
+
+		/*
+		 * Populate slot 0 directly (apple_sleep_coproc_register() checks EL2),
+		 * using an unmapped non-NULL ASC sentinel so any MMIO touch would fault.
+		 */
+		c = &apple_sleep_coprocs[0];
+		c->dev = &st->dummy_dev;
+		c->asc = (void __iomem *)0x1000;
+		c->last_check = apple_sleep_test_quiesced_check;
+		c->last_stop = apple_sleep_test_quiesced_stop;
+		c->data = &cb;
+		c->ps = T8122_PS_SIO_CPU;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
+
+	apple_sleep_coproc_set_quiesced(&st->dummy_dev);
+	KUNIT_EXPECT_TRUE(test, c->ready);
+	KUNIT_EXPECT_TRUE(test, c->stopped);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(&st->dummy_dev));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_lowers(T8122_PS_SIO_CPU));
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_coprocs_check(&st->sleep), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_coprocs_check_all(), 0);
+	apple_sleep_coprocs_stop(&st->sleep, false);
+	KUNIT_EXPECT_EQ(test, apple_sleep_coprocs_stop_all(), 0);
+	KUNIT_EXPECT_NULL(test, apple_sleep_coprocs_stop_failed());
+	KUNIT_EXPECT_EQ(test, cb.checks, 0U);
+	KUNIT_EXPECT_EQ(test, cb.stops, 0U);
+
+	/* Resuming clears both ready and stopped so the next sleep must re-arm. */
+	apple_sleep_coproc_set_ready(&st->dummy_dev, false);
+	KUNIT_EXPECT_FALSE(test, c->ready);
+	KUNIT_EXPECT_FALSE(test, c->stopped);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_stopped(&st->dummy_dev));
+}
+
 /* s2idle lists fit the driver's books, have no duplicates, and exclude wake/core domains. */
 static void apple_sleep_test_s2idle_safety(struct kunit *test)
 {
 	static const u32 core_ps[] = {
 		0x110, 0x120, 0x138, 0x538, 0x540, 0x548, 0xc00,
+	};
+	static const u32 t8132_active_ps[] = {
+		0x290, 0x2a0, 0x2e8, 0x380, 0x390,
 	};
 	static const u32 wake_aon[] = {
 		0x90, 0xb0, 0xc0,
@@ -886,6 +971,7 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 		int i, j;
 
 		KUNIT_EXPECT_LE(test, soc->s2idle_ps_off.count, SLEEP_S2IDLE_PS_MAX);
+		KUNIT_EXPECT_LE(test, soc->s2idle_ps_extra.count, SLEEP_S2IDLE_PS_EXTRA_MAX);
 		KUNIT_EXPECT_LE(test, soc->s2idle_aon_off.count, SLEEP_S2IDLE_AON_MAX);
 		KUNIT_EXPECT_LE(test, soc->s2idle_aon_auto.count, SLEEP_S2IDLE_AON_MAX);
 
@@ -898,6 +984,30 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 				KUNIT_EXPECT_NE_MSG(test, off, core_ps[j],
 						    "%s: core word %#x in s2idle_ps_off",
 						    id->compatible, off);
+		}
+		for (i = 0; i < soc->s2idle_ps_extra.count; i++) {
+			u32 off = soc->s2idle_ps_extra.offset[i];
+
+			for (j = 0; j < i; j++)
+				KUNIT_EXPECT_NE(test, soc->s2idle_ps_extra.offset[j], off);
+			for (j = 0; j < ARRAY_SIZE(core_ps); j++)
+				KUNIT_EXPECT_NE_MSG(test, off, core_ps[j],
+						    "%s: core word %#x in s2idle_ps_extra",
+						    id->compatible, off);
+			KUNIT_EXPECT_LT(test, sleep_ps_find(soc->s2idle_ps_off.offset,
+							    soc->s2idle_ps_off.count, off), 0);
+			KUNIT_EXPECT_GE(test, sleep_ps_find(soc->ps_macos_off.offset,
+							    soc->ps_macos_off.count, off), 0);
+		}
+		if (soc == &t8132_sleep_soc) {
+			for (i = 0; i < ARRAY_SIZE(t8132_active_ps); i++)
+				KUNIT_EXPECT_LT_MSG(test,
+						    sleep_ps_find(soc->s2idle_ps_extra.offset,
+								  soc->s2idle_ps_extra.count,
+								  t8132_active_ps[i]),
+						    0,
+						    "%s: active DT word %#x in s2idle_ps_extra",
+						    id->compatible, t8132_active_ps[i]);
 		}
 		for (i = 0; i < soc->s2idle_aon_off.count; i++) {
 			u32 off = soc->s2idle_aon_off.offset[i];
@@ -940,6 +1050,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
+	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	{}
 };

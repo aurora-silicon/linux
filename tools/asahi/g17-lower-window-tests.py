@@ -18,8 +18,8 @@
 - the small canonical lower objects are placed in `kernel_lower_misc_range`, never the whole range.
 
 --mutation submit-unreserved / late-reserve / window-replaced / blocks-after-window / count-cap /
-rearm-anywhere / pool-drops-window / pages-before-window / misc-in-pools inject each fault and must
-be caught.
+rearm-anywhere / pool-drops-window / pages-before-window / misc-in-pools / window-kept-at-close
+inject each fault and must be caught.
 """
 import argparse
 import re
@@ -28,10 +28,11 @@ from pathlib import Path
 
 ASAHI = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/asahi'
 FILES = ['g17/mod.rs', 'g17/runtime.rs', 'g17/freelist.rs', 'g17/object.rs', 'g17/context.rs', 'g17/kick.rs',
-         'g17/queue/mod.rs', 'g17/queue/compute.rs', 'g17/queue/render/memory.rs', 'g17/runtime/backend.rs', 'mmu.rs']
+         'g17/queue/mod.rs', 'g17/queue/compute.rs', 'g17/queue/render/memory.rs', 'g17/runtime/backend.rs', 'mmu.rs',
+         'g17/runtime/teardown.rs']
 MUTATIONS = ['submit-unreserved', 'late-reserve', 'window-replaced', 'blocks-after-window', 'count-cap',
              'rearm-anywhere', 'pool-drops-window', 'pages-before-window', 'misc-in-pools', 'window-in-band',
-             'band-over-window', 'create-reserves', 'unbudgeted-owner', 'budget-replaced']
+             'band-over-window', 'create-reserves', 'unbudgeted-owner', 'budget-replaced', 'window-kept-at-close']
 RESERVE = 'self.backend.reserve_render_window()?;'
 
 
@@ -66,10 +67,10 @@ def sources(mutation):
             '        let backing = alloc.lower_in(\n            window.range(),',
             '        let backing = alloc.lower_in(\n            alloc.uat.kernel_lower_dynamic_range(),')
     elif mutation == 'window-in-band':
-        sub('mmu.rs', '(), size, UAT_PGSZ as u64, 0, start, floor, mm::InsertMode::Low)',
-            '(), size, UAT_PGSZ as u64, 0, start, self.kernel_lower_dynamic_range().end, mm::InsertMode::Low)')
+        sub('mmu.rs', '(), size, UAT_PGSZ as u64, 0, self.start, floor, mm::InsertMode::Low)',
+            '(), size, UAT_PGSZ as u64, 0, self.start, u64::MAX, mm::InsertMode::Low)')
     elif mutation == 'band-over-window':
-        sub('mmu.rs', '        if ledger.windows.first_overlap(floor..ledger.floor)?.is_some() {', '        if false {')
+        sub('mmu.rs', '        if self.windows.first_overlap(floor..self.floor)?.is_some() {', '        if false {')
     elif mutation == 'create-reserves':
         sub('g17/runtime.rs', '        let context = Arc::new(\n            Context::new(',
             '        let _budget = uat.reserve_lower_budget(1)?;\n        let context = Arc::new(\n            Context::new(')
@@ -77,6 +78,8 @@ def sources(mutation):
         sub('g17/runtime.rs', '            self.context.reserve_compute_budget(', '            let _ = (')
     elif mutation == 'budget-replaced':
         sub('g17/context.rs', '        if budget.is_none() {\n            *budget = Some(', '        if true {\n            *budget = Some(')
+    elif mutation == 'window-kept-at-close':
+        sub('g17/runtime/teardown.rs', '                context.release_render_window();\n', '')
     elif mutation == 'misc-in-pools':
         sub('g17/kick.rs', 'alloc.uat.kernel_lower_misc_range()', 'alloc.uat.kernel_lower_dynamic_range()')
     return files
@@ -115,7 +118,7 @@ def check(files):
     create = create[:create.find('Context::new(')]
     if 'Window::render(' in create or 'reserve_lower_budget(' in create or 'reserve_compute_budget(' in create:
         fail('g17/runtime.rs', 'QUEUE_CREATE reserves lower VA')
-    backing = fn_body(runtime, 'provision_backing') or ''
+    backing = fn_body(runtime, 'try_provision_backing') or ''
     budget, ring = backing.find('self.context.reserve_compute_budget('), backing.find('DescriptorRing::new(')
     if budget < 0 or ring < 0 or budget > ring:
         fail('g17/runtime.rs', 'an owner\'s compute objects are allocated without its band budget')
@@ -125,11 +128,11 @@ def check(files):
     guard, take = budget_fn.find('if budget.is_none()'), budget_fn.find('reserve_lower_budget(')
     if guard < 0 or take < 0 or guard > take:
         fail('g17/context.rs', 'an owner\'s band budget can be replaced')
-    window_fn = fn_body(code['mmu.rs'], 'reserve_lower_window') or ''
-    if 'start, floor, mm::InsertMode::Low' not in window_fn:
+    window_fn = fn_body(code['mmu.rs'], 'reserve_window') or ''
+    if 'self.start, floor, mm::InsertMode::Low' not in window_fn:
         fail('mmu.rs', 'a window can be placed in the band of small objects')
-    band_fn = fn_body(code['mmu.rs'], 'reserve_lower_budget') or ''
-    if 'ledger.windows.first_overlap(floor..ledger.floor)?.is_some()' not in band_fn:
+    band_fn = fn_body(code['mmu.rs'], 'reserve_budget') or ''
+    if 'self.windows.first_overlap(floor..self.floor)?.is_some()' not in band_fn:
         fail('mmu.rs', 'the band can grow over a window')
 
     submit = fn_body(code['g17/queue/mod.rs'], 'submit') or ''
@@ -165,6 +168,10 @@ def check(files):
     if window < 0 or alloc < 0 or window > alloc or 'window.range()' not in pages:
         fail('g17/freelist.rs', 'a compute pool allocates pages before, or outside, its window')
 
+    # Compute bindings may keep a closed context alive: its window goes with its pool.
+    finish = fn_body(code['g17/runtime/teardown.rs'], 'finish') or ''
+    if 'context.release_render_window();' not in finish:
+        fail('g17/runtime/teardown.rs', 'a closed context keeps its render window')
     for name in ('g17/kick.rs', 'g17/queue/compute.rs', 'g17/queue/render/memory.rs'):
         if 'kernel_lower_dynamic_range()' in code[name]:
             fail(name, 'a small lower object is placed over the whole range, pool windows included')

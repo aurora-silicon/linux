@@ -74,17 +74,23 @@ def apply_mutation(body, t6050_helpers, mutation):
     if not mutation:
         return body, t6050_helpers
     if mutation == 'ignore-sleep-handoff':
-        needle = 'if (apple_sleep_wdt_active(wdd->parent))\n\t\treturn 0;'
+        needle = 'if (apple_wdt_sleep_owned(wdd->parent))\n\t\treturn 0;'
         if needle not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         return body.replace(needle, 'if (0)\n\t\treturn 0;'), t6050_helpers
     if mutation == 'wd1-suspend-stops':
-        needle = ('\t/* The sleep\'s safety net: a hang in a later .suspend still resets. */\n'
-                  '\tif (apple_sleep_wdt_active(dev))\n\t\treturn 0;')
-        if needle not in body:
+        susp_needle = ('\t/* The sleep\'s safety net: a hang in a later .suspend still resets. */\n'
+                       '\tif (apple_wdt_sleep_owned(dev))\n\t\treturn 0;')
+        stop_needle = ('\tu32 ctrl_off = wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL;\n\n'
+                       '\tif (apple_wdt_sleep_owned(wdd->parent))\n\t\treturn 0;')
+        if susp_needle not in body or stop_needle not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
-        return body.replace(needle, '\tif (wdt->reconfig && apple_sleep_wdt_active(dev))\n'
-                                    '\t\treturn 0;'), t6050_helpers
+        mut = body.replace(susp_needle, '\tif (wdt->reconfig && apple_wdt_sleep_owned(dev))\n'
+                                        '\t\treturn 0;')
+        mut = mut.replace(stop_needle,
+                          '\tu32 ctrl_off = wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL;\n\n'
+                          '\tif (wdt->reconfig && apple_wdt_sleep_owned(wdd->parent))\n\t\treturn 0;')
+        return mut, t6050_helpers
     if mutation == 'no-bark-in-start':
         needle = '\twritel_relaxed(bark_ticks, wdt->regs + APPLE_WDT_WD2_BARK_TIME);'
         if needle not in body:
@@ -122,13 +128,23 @@ def apply_mutation(body, t6050_helpers, mutation):
                      '\tret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);\n'
                      '\tif (ret)\n'
                      '\t\treturn ret;\n')
-        tail = '\treturn devm_watchdog_register_device(dev, &wdt->wdd);'
+        tail = ('\tret = devm_watchdog_register_device(dev, &wdt->wdd);\n'
+                '\tif (ret) {\n'
+                '\t\tif (is_kdump_kernel())\n'
+                '\t\t\tapple_wdt_stop(&wdt->wdd);\n'
+                '\t\treturn ret;\n'
+                '\t}\n\n'
+                '\treturn 0;')
         if reg_block not in body or tail not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         mut = body.replace(reg_block, '')
         mut = mut.replace(tail,
                           '\tret = devm_watchdog_register_device(dev, &wdt->wdd);\n'
-                          '\tif (ret)\n\t\treturn ret;\n' + reg_block + '\treturn 0;')
+                          '\tif (ret) {\n'
+                          '\t\tif (is_kdump_kernel())\n'
+                          '\t\t\tapple_wdt_stop(&wdt->wdd);\n'
+                          '\t\treturn ret;\n'
+                          '\t}\n' + reg_block + '\treturn 0;')
         return mut, t6050_helpers
     if mutation == 'hwrunning-after-arm':
         old = ('\t\t\tset_bit(WDOG_HW_RUNNING, &wdt->wdd.status);\n'
@@ -188,6 +204,7 @@ typedef uintptr_t resource_size_t;
 
 #define WDOG_ACTIVE 0
 #define WDOG_HW_RUNNING 1
+#define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
@@ -262,6 +279,7 @@ struct watchdog_device {
 	struct device *parent;
 	const struct watchdog_ops *ops;
 	const struct watchdog_info *info;
+	unsigned int min_timeout;
 	unsigned int timeout;
 	unsigned int max_hw_heartbeat_ms;
 	unsigned long status;
