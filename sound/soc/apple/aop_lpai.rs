@@ -117,7 +117,8 @@ const STREAM_STATUS_BYTES: u32 = 48;
 /// timebase; the architected counter may run at a different rate.
 const AOP_TIMEBASE_HZ: u64 = 24_000_000;
 
-/// The ALSA side: periods of 10 ms to 64 KiB, and a preallocated buffer that
+/// The ALSA side: periods of 10 ms to 64 KiB (and never shorter than one
+/// firmware report, see [`period_range`]), and a preallocated buffer that
 /// holds several seconds of the largest format the firmware describes.
 const PERIOD_MS_MIN: u32 = 10;
 const PERIOD_BYTES_MAX: usize = 0x10000;
@@ -454,6 +455,22 @@ pub(crate) fn ring_geometry(format: &StreamFormat, frames: u64, quantum: u64) ->
     Some(bytes)
 }
 
+/// The PCM's period range in bytes, `(min, max)`, for `format` when the
+/// firmware hands the samples over `report_bytes` at a time (0: in reports of
+/// any size, the inline stream).  A period is at least [`PERIOD_MS_MIN`] of
+/// frames and at least one report: the producer moves a whole report at once,
+/// so a buffer of [`PERIODS_MIN`] periods always has room for the next report
+/// while the application reads the last one.  A shorter buffer could never
+/// take a report and would overrun on every one.  `None` when no buffer of
+/// [`PERIODS_MIN`] periods fits [`BUFFER_BYTES_MAX`].
+pub(crate) fn period_range(format: &StreamFormat, report_bytes: usize) -> Option<(usize, usize)> {
+    let min = format.period_bytes_min()?.max(report_bytes);
+    if min.checked_mul(PERIODS_MIN as usize)? > BUFFER_BYTES_MAX {
+        return None;
+    }
+    Some((min, PERIOD_BYTES_MAX.max(min)))
+}
+
 /// A step of a full ALSA buffer or more is lost too: copying it would wrap
 /// the buffer over what was just copied, and the pointer would advance by
 /// less than the producer did.
@@ -537,8 +554,9 @@ unsafe impl Send for StreamState {}
 enum Source {
     /// In the sample reports themselves.
     Inline,
-    /// In a host ring of `ring_bytes` the firmware produces into.
-    Ring { ring: Arc<SourceRing>, ring_bytes: usize },
+    /// In a host ring of `ring_bytes` the firmware produces into,
+    /// `report_bytes` at a time.
+    Ring { ring: Arc<SourceRing>, ring_bytes: usize, report_bytes: usize },
 }
 
 /// The low-power microphone capture of one AOP audio device.
@@ -548,6 +566,8 @@ pub(crate) struct LpaiCapture {
     adata: Arc<dyn AOP>,
     service: EPICService,
     format: StreamFormat,
+    /// The PCM's period range in bytes, see [`period_range`].
+    periods: (usize, usize),
     source: Source,
     /// The report subtype the listener takes.
     subtype: u16,
@@ -684,6 +704,16 @@ impl LpaiCapture {
             dev_err!(dev, "invalid lpai ring geometry: {} frames, {} per report\n", frames, quantum);
             return Err(EIO);
         };
+        // A report is at most half the ring, which `ring_geometry` bounds.
+        let report_bytes = quantum as usize * format.frame_bytes();
+        if period_range(&format, report_bytes).is_none() {
+            dev_warn!(
+                dev,
+                "lpai: reports of {} bytes do not fit the PCM buffer, no low-power PCM\n",
+                report_bytes
+            );
+            return Ok(None);
+        }
         let ring = adata.bound_ring(bus, ring_bytes, &mut |iova, len| {
             let req = AudioSetDeviceProp::new(
                 AUDIO_DEV_IO_BUFFER,
@@ -715,7 +745,7 @@ impl LpaiCapture {
             adata,
             service,
             format,
-            Source::Ring { ring, ring_bytes },
+            Source::Ring { ring, ring_bytes, report_bytes },
             EPIC_SUBTYPE_PROPERTY_CHANGE,
             0,
         )
@@ -731,12 +761,20 @@ impl LpaiCapture {
         subtype: u16,
         power_dev_id: u32,
     ) -> Result<Arc<Self>> {
+        // The inline reports have no fixed size; `StreamFormat::parse` only
+        // yields formats with a period range, and `new_ring` checked its own.
+        let report_bytes = match &source {
+            Source::Inline => 0,
+            Source::Ring { report_bytes, .. } => *report_bytes,
+        };
+        let periods = period_range(&format, report_bytes).ok_or(EINVAL)?;
         let this = Arc::pin_init(
             try_pin_init!(Self {
                 dev: dev.clone(),
                 adata: adata.clone(),
                 service,
                 format,
+                periods,
                 source,
                 subtype,
                 power_dev_id,
@@ -836,9 +874,7 @@ impl LpaiCapture {
     }
 
     fn hw(&self) -> bindings::snd_pcm_hardware {
-        // `StreamFormat::new` only yields formats with a minimum period in
-        // 1..=PERIOD_BYTES_MAX.
-        let period_min = self.format.period_bytes_min().unwrap_or(PERIOD_BYTES_MAX);
+        let (period_min, period_max) = self.periods;
         bindings::snd_pcm_hardware {
             info: bindings::SNDRV_PCM_INFO_MMAP
                 | bindings::SNDRV_PCM_INFO_MMAP_VALID
@@ -854,7 +890,7 @@ impl LpaiCapture {
             channels_max: self.format.channels,
             buffer_bytes_max: BUFFER_BYTES_MAX,
             period_bytes_min: period_min,
-            period_bytes_max: PERIOD_BYTES_MAX,
+            period_bytes_max: period_max,
             periods_min: PERIODS_MIN,
             periods_max: (BUFFER_BYTES_MAX / period_min) as u32,
             fifo_size: 0,
@@ -949,7 +985,7 @@ impl LpaiCapture {
 
 impl ReportListener for LpaiCapture {
     fn process_report(&self, _subtype: u16, report: &[u8]) -> Result<()> {
-        if let Source::Ring { ring, ring_bytes } = &self.source {
+        if let Source::Ring { ring, ring_bytes, .. } = &self.source {
             return self.process_ring_report(ring, *ring_bytes, report);
         }
         let frame = self.format.frame_bytes();
@@ -1303,6 +1339,35 @@ mod tests {
         assert_eq!(ring_geometry(&f, 204800 * 12, 3200), None);
         // 10 ms of 204900 Hz is 2049 frames, a period above PERIOD_BYTES_MAX.
         assert!(StreamFormat::parse_ring(&format(204900, 8, 4)).is_none());
+    }
+
+    #[test]
+    fn a_period_holds_at_least_one_report() {
+        // Inline reports: 10 ms to 64 KiB.
+        let f = StreamFormat::parse(&format(16000, 3, 2)).unwrap();
+        assert_eq!(period_range(&f, 0), Some((960, PERIOD_BYTES_MAX)));
+        // T6041: 0.2 s reports of 16 kHz, three 4-byte channels.  A 20 ms
+        // (3840-byte) buffer is refused; two reports is the shortest.
+        let f = StreamFormat::parse_ring(&format(16000, 3, 4)).unwrap();
+        let (min, max) = period_range(&f, 3200 * 12).unwrap();
+        assert_eq!((min, max), (38400, PERIOD_BYTES_MAX));
+        assert!(min * PERIODS_MIN as usize > 3840);
+        // Reports shorter than 10 ms leave the 10 ms floor.
+        assert_eq!(period_range(&f, 120), Some((1920, PERIOD_BYTES_MAX)));
+        // A report above the longest period becomes the only period size.
+        assert_eq!(period_range(&f, 0x18000), Some((0x18000, 0x18000)));
+        // Two reports must fit the buffer.
+        let half = BUFFER_BYTES_MAX / 2;
+        assert_eq!(period_range(&f, half), Some((half, half)));
+        assert_eq!(period_range(&f, BUFFER_BYTES_MAX / 2 + 1), None);
+        // Every geometry `ring_geometry` takes has a non-empty period range
+        // or is refused here, never a range the buffer cannot hold.
+        for quantum in [1, 160, 3200, 6400, 21845, 21846, 32000] {
+            if let Some((min, max)) = period_range(&f, quantum * 12) {
+                assert!(min <= max && min >= quantum * 12);
+                assert!(min * PERIODS_MIN as usize <= BUFFER_BYTES_MAX);
+            }
+        }
     }
 
     fn change(last_frame: u64, cursor: u64, property: u32) -> [u8; CHANGE_REPORT_MIN] {
