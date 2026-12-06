@@ -2169,6 +2169,12 @@ static const struct apple_scaler_variant apple_scaler_t8112 = {
 	.num_reg = 3,
 };
 
+/* M2 Pro/Max/Ultra: 0x28000 MSR aperture, three register ranges, pre-MSR20 control block. */
+static const struct apple_scaler_variant apple_scaler_t6020 = {
+	.hw_version = 14,
+	.num_reg = 3,
+};
+
 /* M3: 0x30000 MSR aperture, three register ranges, pre-MSR20 control block. */
 static const struct apple_scaler_variant apple_scaler_t8122 = {
 	.hw_version = 16,
@@ -2230,6 +2236,9 @@ static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8103-scaler", .data = &apple_scaler_t8103 },
 	{ .compatible = "apple,t6000-scaler", .data = &apple_scaler_t6000 },
 	{ .compatible = "apple,t8112-scaler", .data = &apple_scaler_t8112 },
+	{ .compatible = "apple,t6020-scaler", .data = &apple_scaler_t6020 },
+	{ .compatible = "apple,t6021-scaler", .data = &apple_scaler_t6020 },
+	{ .compatible = "apple,t6022-scaler", .data = &apple_scaler_t6020 },
 	{ .compatible = "apple,t8122-scaler", .data = &apple_scaler_t8122 },
 	{ .compatible = "apple,t6030-scaler", .data = &apple_scaler_t6030 },
 	{ .compatible = "apple,t6031-scaler", .data = &apple_scaler_t6030 },

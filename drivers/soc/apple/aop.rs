@@ -1348,8 +1348,10 @@ struct AopData {
     rtkit: Mutex<Option<rtkit::RtKit<AopData>>>,
     #[pin]
     endpoints: [Mutex<AFKEndpoint>; AFK_ENDPOINT_COUNT as usize],
-    /// Version 4 firmware answers without the request tag, so an endpoint
-    /// carries one call at a time: callers queue here for their turn.
+    /// Serializes EPIC calls per endpoint so callers queue for their turn,
+    /// keeping version 4 tagless replies unambiguous, preventing concurrent
+    /// overlapping service requests on shared endpoints (such as audio), and
+    /// letting `sleep_enter()` drain in-flight calls on every hardware model.
     #[pin]
     call_turn: [Mutex<()>; AFK_ENDPOINT_COUNT as usize],
     #[pin]
@@ -2303,11 +2305,11 @@ impl AopData {
 }
 
 impl AopData {
-    /// On firmware whose replies carry no tag, takes the endpoint's turn: the
-    /// guard is held until the reply or the timeout, so that a reply can only
-    /// belong to the one call in flight.
-    fn take_call_turn(&self, ep_idx: usize) -> Option<MutexGuard<'_, ()>> {
-        self.epic_v4.then(|| self.call_turn[ep_idx].lock())
+    /// Takes the endpoint's turn: the guard is held until the reply or the
+    /// timeout, serializing calls on the endpoint and letting `sleep_enter()`
+    /// drain in-flight calls on all firmware versions.
+    fn take_call_turn(&self, ep_idx: usize) -> MutexGuard<'_, ()> {
+        self.call_turn[ep_idx].lock()
     }
 
     /// Waits a bounded time for the reply to `call` on endpoint `ep_idx`.

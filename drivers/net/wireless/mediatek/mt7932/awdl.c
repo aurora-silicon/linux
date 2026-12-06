@@ -6,7 +6,9 @@
  */
 #include "mt7932.h"
 
+#include <kunit/visibility.h>
 #include <linux/hex.h>
+#include <linux/overflow.h>
 
 #define MT7932_AWDL_STA_SLOTS	15
 #define MT7932_AWDL_WTBL_SLOTS	14
@@ -207,16 +209,18 @@ int mt7932_awdl_build_sta(u8 out[MT7932_AWDL_STA_RECORD_LEN], u8 station,
 int mt7932_awdl_build_tlv(u8 *out, size_t capacity, u32 tag,
 			  const void *body, size_t body_len)
 {
-	if (!out || body_len > U32_MAX || body_len + 12 > capacity ||
-	    (body_len && !body))
+	size_t total;
+
+	if (!out || check_add_overflow(body_len, (size_t)12, &total) ||
+	    total > INT_MAX || total > capacity || (body_len && !body))
 		return -EINVAL;
-	memset(out, 0, body_len + 12);
+	memset(out, 0, total);
 	put_unaligned_le16(1, out);
 	put_unaligned_le32(tag, out + 4);
 	put_unaligned_le32(body_len, out + 8);
 	if (body_len)
 		memcpy(out + 12, body, body_len);
-	return body_len + 12;
+	return total;
 }
 
 int mt7932_awdl_build_channel_sequence(u8 out[134], const u8 *channels,
@@ -249,18 +253,20 @@ int mt7932_awdl_event_parse(const struct mt7932_event *event,
 }
 
 int mt7932_awdl_encap(u8 *out, size_t capacity, const u8 *ethernet,
-			 size_t length, u16 sequence)
+		      size_t length, u16 sequence)
 {
+	size_t total;
+
 	if (!out || !ethernet || length < ETH_HLEN ||
-	    length + MT7932_AWDL_ENCAP_LEN > capacity ||
-	    length - ETH_HLEN + MT7932_AWDL_ENCAP_LEN > ETH_DATA_LEN)
+	    check_add_overflow(length, (size_t)MT7932_AWDL_ENCAP_LEN, &total) ||
+	    total > capacity || total - ETH_HLEN > ETH_DATA_LEN)
 		return -EMSGSIZE;
 	if (get_unaligned_be16(ethernet + 12) < ETH_P_802_3_MIN) {
 		memcpy(out, ethernet, length);
 		return length;
 	}
 	memcpy(out, ethernet, 2 * ETH_ALEN);
-	put_unaligned_be16(length - ETH_HLEN + MT7932_AWDL_ENCAP_LEN, out + 12);
+	put_unaligned_be16(total - ETH_HLEN, out + 12);
 	memcpy(out + ETH_HLEN, mt7932_awdl_snap, sizeof(mt7932_awdl_snap));
 	put_unaligned_le16(sequence, out + ETH_HLEN + sizeof(mt7932_awdl_snap));
 	out[ETH_HLEN + sizeof(mt7932_awdl_snap) + 2] = 0;
@@ -270,7 +276,7 @@ int mt7932_awdl_encap(u8 *out, size_t capacity, const u8 *ethernet,
 	 */
 	memcpy(out + 2 * ETH_ALEN + MT7932_AWDL_ENCAP_LEN,
 	       ethernet + 2 * ETH_ALEN, length - 2 * ETH_ALEN);
-	return length + MT7932_AWDL_ENCAP_LEN;
+	return total;
 }
 
 int mt7932_awdl_decap(u8 *frame, size_t *length)
@@ -289,13 +295,16 @@ int mt7932_awdl_decap(u8 *frame, size_t *length)
 static int mt_awdl_send_tlv(struct mt7932 *m, u32 tag, const void *body,
 			    size_t body_len)
 {
+	size_t total;
 	u8 *payload;
 	int length, ret;
 
-	payload = kmalloc(body_len + 12, GFP_KERNEL);
+	if (check_add_overflow(body_len, (size_t)12, &total) || total > INT_MAX)
+		return -EINVAL;
+	payload = kmalloc(total, GFP_KERNEL);
 	if (!payload)
 		return -ENOMEM;
-	length = mt7932_awdl_build_tlv(payload, body_len + 12, tag, body, body_len);
+	length = mt7932_awdl_build_tlv(payload, total, tag, body, body_len);
 	ret = length < 0 ? length : mt_request(m, 0xf7, true, true, false,
 					       payload, length);
 	kfree(payload);
@@ -560,18 +569,19 @@ static int mt_awdl_remove_peer(struct mt7932 *m, struct mt7932_awdl_peer *peer)
 {
 	u8 queue[32], sta[200];
 	unsigned long flags;
-	int ret;
+	int err, ret;
 
 	spin_lock_irqsave(&m->response_lock, flags);
 	peer->live = false;
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	mt7932_awdl_build_sta(sta, peer->station, peer->wtbl, peer->addr,
-			       &peer->caps, false, true);
+			      &peer->caps, false, true);
 	ret = mt_request(m, 0x13, true, true, true, sta, sizeof(sta));
 	mt7932_awdl_build_queue(queue, peer->station, true, false);
-	ret = ret ?: mt_request(m, 0x6b, true, true, true, queue, sizeof(queue));
+	err = mt_request(m, 0x6b, true, true, true, queue, sizeof(queue));
 	if (!ret)
-		mt_awdl_release_peer(m, peer);
+		ret = err;
+	mt_awdl_release_peer(m, peer);
 	return ret;
 }
 
@@ -590,12 +600,15 @@ int mt_awdl_del_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 		goto out;
 	for (i = 0; i < ARRAY_SIZE(m->awdl.peers); i++) {
 		struct mt7932_awdl_peer *peer = &m->awdl.peers[i];
+		int err;
 
 		if (!is_valid_ether_addr(peer->addr) ||
 		    (params->mac && !ether_addr_equal(params->mac, peer->addr)))
 			continue;
-		ret = mt_awdl_remove_peer(m, peer);
-		if (ret || params->mac)
+		err = mt_awdl_remove_peer(m, peer);
+		if (!ret)
+			ret = err;
+		if (params->mac)
 			break;
 	}
 out:
@@ -696,7 +709,9 @@ int mt_awdl_activate(struct mt7932 *m)
 	put_unaligned_le32(1, tag_bssid);
 	ether_addr_copy(tag_bssid + 4, m->awdl.bssid);
 	ret = mt_awdl_send_tlv(m, 0x00, tag_bssid, sizeof(tag_bssid));
-	ret = ret ?: mt_awdl_configure_sync(m);
+	if (ret)
+		goto rollback;
+	ret = mt_awdl_configure_sync(m);
 	if (!ret)
 		return 0;
 	/* A rejected optional sync policy must leave a safely created, disabled BSS. */
@@ -713,6 +728,8 @@ rollback:
 	__clear_bit(bmc, &m->wtbl_alloc);
 	__clear_bit(wmm, &m->wmm_alloc);
 	m->awdl.active = false;
+	m->awdl.sync_enabled = false;
+	m->awdl.slot_open = false;
 	return ret;
 }
 
@@ -720,7 +737,7 @@ int mt_awdl_deactivate(struct mt7932 *m)
 {
 	u8 body[116], active[12], queue[32], enable[6] = {};
 	unsigned int i;
-	int ret = 0;
+	int err, ret = 0;
 
 	if (!m->awdl.active)
 		return 0;
@@ -728,28 +745,34 @@ int mt_awdl_deactivate(struct mt7932 *m)
 	netif_stop_queue(m->awdl.netdev);
 	for (i = 0; i < ARRAY_SIZE(m->awdl.peers); i++)
 		if (is_valid_ether_addr(m->awdl.peers[i].addr)) {
-			ret = mt_awdl_remove_peer(m, &m->awdl.peers[i]);
-			if (ret)
-				return ret;
+			err = mt_awdl_remove_peer(m, &m->awdl.peers[i]);
+			if (!ret)
+				ret = err;
 		}
 	put_unaligned_le32(1, enable);
-	ret = mt_awdl_send_tlv(m, 0x08, enable, sizeof(enable));
+	err = mt_awdl_send_tlv(m, 0x08, enable, sizeof(enable));
+	if (!ret)
+		ret = err;
 	mt7932_awdl_build_bss_active(active, m->awdl.netdev->dev_addr,
-				       m->awdl.bmc_wtbl, false);
-	ret = ret ?: mt_request(m, 0x11, true, true, false, active, sizeof(active));
+				     m->awdl.bmc_wtbl, false);
+	err = mt_request(m, 0x11, true, true, false, active, sizeof(active));
+	if (!ret)
+		ret = err;
 	mt7932_awdl_build_bss(body, m->awdl.bmc_wtbl, m->awdl.wmm, 0x7a,
-			       clamp_t(u8, m->phy_cap[4], 1, 2));
+			      clamp_t(u8, m->phy_cap[4], 1, 2));
 	body[1] = 0;
-	ret = ret ?: mt_request(m, 0x12, true, true, false, body, sizeof(body));
+	err = mt_request(m, 0x12, true, true, false, body, sizeof(body));
+	if (!ret)
+		ret = err;
 	mt7932_awdl_build_queue(queue, 0, false, false);
-	ret = ret ?: mt_request(m, 0x6b, true, true, false, queue, sizeof(queue));
-	if (!ret) {
-		__clear_bit(m->awdl.bmc_wtbl, &m->wtbl_alloc);
-		__clear_bit(m->awdl.wmm, &m->wmm_alloc);
-		m->awdl.active = false;
-		m->awdl.sync_enabled = false;
-		m->awdl.slot_open = false;
-	}
+	err = mt_request(m, 0x6b, true, true, false, queue, sizeof(queue));
+	if (!ret)
+		ret = err;
+	__clear_bit(m->awdl.bmc_wtbl, &m->wtbl_alloc);
+	__clear_bit(m->awdl.wmm, &m->wmm_alloc);
+	m->awdl.active = false;
+	m->awdl.sync_enabled = false;
+	m->awdl.slot_open = false;
 	return ret;
 }
 
@@ -791,7 +814,8 @@ static int mt_awdl_net_stop(struct net_device *netdev)
 	return 0;
 }
 
-static netdev_tx_t mt_awdl_xmit(struct sk_buff *skb, struct net_device *netdev)
+VISIBLE_IF_KUNIT netdev_tx_t mt_awdl_xmit(struct sk_buff *skb,
+					  struct net_device *netdev)
 {
 	struct mt7932 *m = *(struct mt7932 **)netdev_priv(netdev);
 	struct mt7932_ring *q = &m->tx[0];
@@ -804,6 +828,8 @@ static netdev_tx_t mt_awdl_xmit(struct sk_buff *skb, struct net_device *netdev)
 
 	if (!m->awdl.active || !m->awdl.sync_enabled || !m->awdl.slot_open ||
 	    !m->data_ready || skb->len < ETH_HLEN || skb->len > netdev->mtu + ETH_HLEN)
+		goto drop;
+	if (skb_linearize(skb))
 		goto drop;
 	spin_lock_irqsave(&m->response_lock, flags);
 	if (is_multicast_ether_addr(skb->data)) {
@@ -919,6 +945,7 @@ int mt_awdl_register(struct mt7932 *m)
 	netdev->netdev_ops = &mt_awdl_net_ops;
 	netdev->min_mtu = ETH_MIN_MTU;
 	netdev->max_mtu = ETH_DATA_LEN - MT7932_AWDL_ENCAP_LEN;
+	netdev->mtu = netdev->max_mtu;
 	netdev->needed_headroom = MT7932_AWDL_ENCAP_LEN;
 	SET_NETDEV_DEV(netdev, &m->pdev->dev);
 	ether_addr_copy(mac, m->mac);

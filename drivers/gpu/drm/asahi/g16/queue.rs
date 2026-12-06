@@ -42,7 +42,6 @@ use super::{
     fence::{InputFences, Syncs, Timeline},
     hw,
     job::{Job, Scheduler},
-    params,
     vm::{self, VmState},
     Gpu, Shared,
 };
@@ -213,10 +212,6 @@ impl Queue {
         if gpu.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
-        let vm_state = vm::lookup(gpu, &vm)?;
-        if vm_state.status.get() != 0 {
-            return Err(EIO);
-        }
         let credit = QueueCredit::acquire(&usage)?;
         let timeline = Timeline::new()?;
         let scheduler = Scheduler::new(&gpu.shared.dev)?;
@@ -237,6 +232,12 @@ impl Queue {
             GFP_KERNEL,
         )?;
         let proof = command::SpanProof::new_boxed()?;
+        // Bind an idle VM only after every fallible queue resource check and
+        // allocation has succeeded so a refused first queue leaves the VM idle.
+        let vm_state = vm::lookup(gpu, &vm)?;
+        if vm_state.status.get() != 0 {
+            return Err(EIO);
+        }
         Ok(Self {
             scheduler,
             state,
@@ -264,16 +265,8 @@ impl Queue {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        let parsed = if self.cfg.gpu_generation < 16 {
-            command::parse_stream_for(
-                bytes,
-                params::early_tiling(),
-                self.cfg.num_clusters,
-                self.cfg.gpu_generation,
-            )?
-        } else {
-            command::parse_stream(bytes, params::early_tiling())?
-        };
+        let parsed =
+            command::parse_stream(bytes, self.cfg.num_clusters, self.cfg.gpu_generation)?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }

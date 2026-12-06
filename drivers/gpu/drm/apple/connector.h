@@ -19,6 +19,7 @@ bool dcp_connector_connected(struct apple_connector *connector);
 void dcp_queue_hotplug(struct apple_connector *connector);
 void dcp_route_failure_notify(struct apple_connector *connector);
 void dcp_retrain_oob(struct apple_connector *connector);
+void dcp_typec_probe_dropped(struct apple_connector *connector);
 enum drm_connector_status apple_connector_detect(struct drm_connector *connector, bool force);
 
 void apple_connector_backlight_init(struct apple_connector *connector);
@@ -120,5 +121,11 @@ void dcp_connector_update_dict(struct apple_connector *connector, const char *ke
 			       struct dcp_chunks *chunks);
 void apple_connector_release_crtc(struct work_struct *work);
 void apple_connector_queue_release_crtc(struct apple_connector *apple_connector);
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+struct drm_connector_helper_funcs;
+int apple_test_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state);
+const struct drm_connector_helper_funcs *apple_test_connector_helper_funcs(void);
+#endif
 
 #endif
