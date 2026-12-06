@@ -284,10 +284,13 @@
 /*
  * The SMC pcIO outputs this board drives, as pKW8('pcIO', lo, hi) templates written
  * (hi << 32) | lo with the level in the low bits. The AFE reset above uses gp1c.
- *   0 sd_pwr_en (0x0, 0x190000): ADT pcie-sdreader function-sd_pwr_en
+ *   0 sd_pwr_en      (0x0, 0x190000):      ADT pcie-sdreader function-sd_pwr_en
+ *   1 dp2hdmi_pwr_en (0x0, 0x1a0000):      ADT dp2hdmi-gpio0, the HDMI converter's power
+ *   2 hdmi_pwr_en    (0x800000, 0xf0000):  enables (t6050-atc3-hdmi.dtsi)
  */
 &smc_pcio {
-	apple,output-commands = /bits/ 64 <0x0019000000000000>;
+	apple,output-commands = /bits/ 64 <0x0019000000000000 0x001a000000000000
+					   0x000f000000800000>;
 };
 
 #include "t6050-peripherals.dtsi"
@@ -416,9 +419,12 @@
 /* Left-back port (ATC0) */
 #include "t6050-j714s-left-back.dtsi"
 
-/* Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. */
+/*
+ * Reserve ATC0 LSTX until aura hands it over; ATC1/2 retain their pins. Pin 14, the HDMI
+ * converter's hotplug, is exposed; pin 15, its force-dpfu, stays reserved.
+ */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 79>, <80 1>, <82 3>;
+	gpio-reserved-ranges = <0 14>, <15 64>, <80 1>, <82 3>;
 };
 
 /*
@@ -642,7 +648,17 @@
 /* The GPU and the internal panel, for the boot loader's handoff */
 #include "t6050-j714s-gpu-panel.dtsi"
 
-/* External displays, on the left-front and right ports */
+/*
+ * The HDMI port (ATC3, dcpext0's fixed output). Its converter's power enables are pcIO outputs
+ * 2 (hdmi_pwr_en) and 1 (dp2hdmi_pwr_en) above. dcpext0 also drives this board's Type-C routes,
+ * so t6050-j714s-display.dtsi, included after it, lists the fixed PHY and crossbar output first
+ * and the routes' after them (a hybrid pipeline).
+ */
+#define T6050_HDMI_PWREN_LINE		2
+#define T6050_DP2HDMI_PWREN_LINE	1
+#include "t6050-atc3-hdmi.dtsi"
+
+/* External displays: HDMI, and the left-front, left-back and right ports */
 #include "t6050-j714s-display.dtsi"
 
 /* DisplayPort audio of dcpext0's displays */
