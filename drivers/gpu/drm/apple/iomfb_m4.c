@@ -269,6 +269,9 @@ struct iomfb_m4 {
 	s64 adapt[9];
 	bool adapt_active, adapt_pending;
 	struct delayed_work idle_cache;
+	/* Standing-frame swaps remaining before idle_cache enters (dcp->lock) */
+	unsigned int idle_blm_rem;
+	u64 idle_blm_swaps;
 	/*
 	 * Framebuffer references a window let go of, put
 	 * by ext_put_work outside the session lock
@@ -3776,15 +3779,16 @@ static void iomfb_m4_idle_cache_kick(struct iomfb_m4 *dcp)
 		mod_delayed_work(dcp->runtime->wq, &dcp->idle_cache, msecs_to_jiffies(ms));
 }
 
-static void iomfb_m4_idle_cache_work(struct work_struct *work)
+/*
+ * Nominal panel frame period in ms, rounded up from the negotiated 16.16 Hz
+ * vertical refresh rate (fallback 17 ms if timing is unset).
+ */
+static unsigned int dcp_m4_idle_blm_step_ms(const struct dcp_m4_timing *timing)
 {
-	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4, idle_cache);
-
-	mutex_lock(&dcp->lock);
-	/* An RPC failure has already failed the session. */
-	if (!READ_ONCE(dcp->owner->quiescing) && dcp->runtime && READ_ONCE(idle_cache_ms))
-		dcp_m4_idle_cache_enter(dcp);
-	mutex_unlock(&dcp->lock);
+	if (!timing || !timing->refresh_16_16)
+		return 17;
+	return max_t(unsigned int,
+		     DIV_ROUND_UP_ULL(1000ULL << 16, timing->refresh_16_16), 1U);
 }
 
 /* dcp->lock is the single owner of swaps, active descriptors and brightness. */
@@ -3803,6 +3807,68 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 	if (!prepared)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
 	return ret;
+}
+
+/*
+ * Under dcp->lock: before parking a mini-LED internal panel in the idle cache
+ * after a client flip, re-present the standing frame for the profile's
+ * pcc_stability_threshold swaps (firmware RuntimeProperty 128,
+ * PCCStabilityThreshold) paced by one panel frame period so the DCP BLM/PCC2D
+ * sloper converges even when the client goes static after a single frame
+ * transition. The DCP keeps isr_pcc_stable internal to its BLM M3 and does not
+ * publish a PCC/BLM convergence signal to the AP.
+ *
+ * Returns true if a settle step ran or halted entry (caller must not enter
+ * idle_cache yet), false to proceed with idle_cache.
+ */
+static bool dcp_m4_idle_blm_settle(struct iomfb_m4 *dcp)
+{
+	struct dcp_m4_runtime *r = dcp->runtime;
+	struct dcp_m4_frame frame;
+	int ret;
+
+	lockdep_assert_held(&dcp->lock);
+	if (!dcp->idle_blm_rem)
+		return false;
+	if (dcp->external || r->idle_unavailable || dcp->powered_off || dcp->display_off ||
+	    dcp->gated || !dcp->active_fb || !dcp->active_frame.dva || dcp->uncertain_fb ||
+	    r->idle_state || r->idle_fences) {
+		dcp->idle_blm_rem = 0;
+		return false;
+	}
+	frame = dcp->active_frame;
+	ret = dcp_m4_runtime_live(r);
+	if (ret) {
+		dcp->idle_blm_rem = 0;
+		return true;
+	}
+	ret = iomfb_m4_swap(dcp, &frame);
+	if (ret) {
+		dcp->idle_blm_rem = 0;
+		dcp_m4_failed(dcp, ret);
+		return true;
+	}
+	dcp->idle_blm_swaps++;
+	dcp->idle_blm_rem--;
+	if (!READ_ONCE(dcp->owner->quiescing) && READ_ONCE(idle_cache_ms))
+		mod_delayed_work(r->wq, &dcp->idle_cache,
+				 msecs_to_jiffies(dcp_m4_idle_blm_step_ms(&r->timing)));
+	return true;
+}
+
+static void iomfb_m4_idle_cache_work(struct work_struct *work)
+{
+	struct iomfb_m4 *dcp = container_of(to_delayed_work(work), struct iomfb_m4, idle_cache);
+
+	mutex_lock(&dcp->lock);
+	/* An RPC failure has already failed the session. */
+	if (READ_ONCE(dcp->owner->quiescing) || !dcp->runtime || !READ_ONCE(idle_cache_ms) ||
+	    delayed_work_pending(&dcp->idle_cache))
+		goto out;
+	if (!dcp_m4_idle_blm_settle(dcp))
+		dcp_m4_idle_cache_enter(dcp);
+out:
+	mutex_unlock(&dcp->lock);
 }
 
 static s64 iomfb_m4_adapt_clamp(s64 v)
@@ -3985,7 +4051,6 @@ static struct attribute *iomfb_m4_adapt_attrs[] = {
 static const struct attribute_group iomfb_m4_adapt_group = {
 	.attrs = iomfb_m4_adapt_attrs,
 };
-
 /* As iomfb_m4_present(), @dst_y panel rows down: a notch-free frame. */
 int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 			dma_addr_t dva, size_t mapped, u32 dst_y)
@@ -4046,6 +4111,8 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	dcp->active_fb = fb;
 	dcp->active_frame = frame;
 	dcp->flips++;
+	if (!dcp->external && dcp_m4_pf)
+		dcp->idle_blm_rem = dcp_m4_pf->pcc_stability_threshold;
 	iomfb_m4_idle_cache_kick(dcp);
 out:
 	mutex_unlock(&dcp->lock);
@@ -4068,10 +4135,13 @@ int iomfb_m4_blank(struct apple_dcp *owner)
 
 	if (!dcp || !dcp->runtime)
 		return -ENODEV;
+	cancel_delayed_work_sync(&dcp->idle_cache);
 	mutex_lock(&dcp->lock);
 	ret = dcp_m4_runtime_live(dcp->runtime);
 	/* Already blanked and powered down: nothing to swap or power down */
 	if (!ret && dcp->display_off && !dcp->active_frame.dva) {
+		dcp->idle_blm_rem = 0;
+		cancel_delayed_work(&dcp->idle_cache);
 		mutex_unlock(&dcp->lock);
 		return 0;
 	}
@@ -4083,6 +4153,8 @@ int iomfb_m4_blank(struct apple_dcp *owner)
 		retire = dcp->active_fb;
 		dcp->active_fb = NULL;
 		memset(&dcp->active_frame, 0, sizeof(dcp->active_frame));
+		dcp->idle_blm_rem = 0;
+		cancel_delayed_work(&dcp->idle_cache);
 		dcp->blanks++;
 		/*
 		 * Nothing is scanned out until the next frame: power the display
@@ -7088,6 +7160,7 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 	if (!dcp || !dcp->runtime)
 		return -ENODEV;
 	cancel_delayed_work_sync(&dcp->gate_work);
+	cancel_delayed_work_sync(&dcp->idle_cache);
 	mutex_lock(&dcp->lock);
 	/* Also the startup surface, shown before the first frame */
 	if (dcp->active_fb || dcp->active_frame.dva) {
@@ -7111,6 +7184,10 @@ int iomfb_m4_suspend(struct apple_dcp *owner)
 		ret = dcp_m4_set_power_state(dcp, false);
 		if (!ret)
 			dcp->powered_off = true;
+	}
+	if (!ret) {
+		dcp->idle_blm_rem = 0;
+		cancel_delayed_work(&dcp->idle_cache);
 	}
 	mutex_unlock(&dcp->lock);
 	return ret;
@@ -7264,9 +7341,10 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
 		   dcp->display_off_us, dcp->display_off_us_max,
 		   dcp->display_on_us, dcp->display_on_us_max);
 	if (r)
-		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu\n",
+		seq_printf(s, "idle_cache=%u state=%u fences=%u registered=%u entries=%llu blm_swaps=%llu\n",
 			   !r->idle_unavailable && READ_ONCE(idle_cache_ms), r->idle_state,
-			   r->idle_fences, r->idle_registered, r->idle_entries);
+			   r->idle_fences, r->idle_registered, r->idle_entries,
+			   dcp->idle_blm_swaps);
 	mutex_unlock(&dcp->lock);
 	return 0;
 }

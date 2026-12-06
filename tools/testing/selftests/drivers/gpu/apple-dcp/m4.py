@@ -923,6 +923,8 @@ struct iomfb_m4 {
     struct drm_framebuffer *active_fb,*uncertain_fb;
     struct dcp_m4_frame active_frame;
     u64 flips,blanks;
+    int idle_cache;
+    unsigned int idle_blm_rem;
     struct work_struct adapt_work;
     s64 adapt[9];
     bool adapt_active,adapt_pending;
@@ -941,6 +943,7 @@ static unsigned long msecs_to_jiffies(unsigned ms) { return ms; }
 static bool mod_delayed_work(void *wq,int *work,unsigned long delay)
 { (void)wq; (void)work; assert(delay==power_gate_ms); scheduled++; return true; }
 static bool cancel_delayed_work(int *work) { (void)work; cancelled++; return false; }
+static bool cancel_delayed_work_sync(int *work) { (void)work; return false; }
 static bool queue_work(void *wq,struct work_struct *work)
 { (void)wq; (void)work; adapt_queued++; return true; }
 static void mutex_lock(int *lock) { assert(!*lock); *lock=1; }
