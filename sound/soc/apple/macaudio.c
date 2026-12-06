@@ -296,6 +296,12 @@ struct macaudio_snd_data {
 		bool is_sense;
 		/* the front-end that applies the software speaker gain */
 		bool sw_gain;
+		/*
+		 * The speaker back-ends (BIT_ULL of their link id) the start
+		 * this front-end's trigger admitted will start, while that
+		 * trigger runs and the stream plays (macaudio_fe_trigger())
+		 */
+		u64 spk_admitted_bes;
 
 		/* backend props */
 		bool is_speakers;
@@ -3616,7 +3622,7 @@ static int macaudio_fe_prepare(struct snd_pcm_substream *substream)
  * buffer holds samples converted at the old gain, so the start is refused
  * and the stream has to be prepared again.
  */
-static int macaudio_fe_trigger(struct snd_pcm_substream *substream, int cmd)
+static int macaudio_fe_check_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
@@ -3642,6 +3648,46 @@ static int macaudio_fe_trigger(struct snd_pcm_substream *substream, int cmd)
 	return 0;
 }
 
+/* The speaker back-ends of a front-end, under its stream lock */
+static u64 macaudio_fe_speaker_bes(struct macaudio_snd_data *ma,
+				   struct snd_soc_pcm_runtime *fe, int stream)
+{
+	struct snd_soc_dpcm *dpcm;
+	unsigned int id;
+	u64 bes = 0;
+
+	for_each_dpcm_be(fe, stream, dpcm) {
+		id = dpcm->be->dai_link->id;
+		if (ma->link_props[id].is_speakers && !WARN_ON_ONCE(id >= BITS_PER_TYPE(u64)))
+			bes |= BIT_ULL(id);
+	}
+	return bes;
+}
+
+/*
+ * The start check, and for a playback start it passes, the speaker
+ * back-ends it admits: DPCM starts them next, inside this trigger
+ * (macaudio_be_start_admitted()). Any other trigger clears them.
+ */
+static int macaudio_fe_trigger(struct snd_pcm_substream *substream, int cmd)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
+	int stream = substream->stream;
+	u64 *bes;
+	int ret;
+
+	if (!ma->has_speakers || stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return macaudio_fe_check_trigger(substream, cmd);
+
+	bes = &ma->link_props[rtd->dai_link->id].spk_admitted_bes;
+	WRITE_ONCE(*bes, 0);
+	ret = macaudio_fe_check_trigger(substream, cmd);
+	if (!ret && macaudio_trigger_starts(cmd))
+		WRITE_ONCE(*bes, macaudio_fe_speaker_bes(ma, rtd, stream));
+	return ret;
+}
+
 /* The gate's -EPERM on every link of a card with speakers is a quiet refusal */
 static void macaudio_quiet_refusals(struct snd_soc_card *card)
 {
@@ -3650,6 +3696,32 @@ static void macaudio_quiet_refusals(struct snd_soc_card *card)
 
 	for_each_card_prelinks(card, i, link)
 		link->quiet_trigger_eperm = 1;
+}
+
+/*
+ * A speaker back-end may start: protection is granted, or the front-end whose
+ * trigger starts it admitted this start a moment before, under the same
+ * stream lock (DPCM triggers front-ends first, see macaudio_fe_links). By
+ * then that front-end's DMA runs: refusing here would leave it started
+ * behind a back-end DPCM keeps in PREPARE and never prepares again, and the
+ * next start of the stream fails. A grant withdrawn since the front-end's
+ * check stops the stream through macaudio_stop_speaker_playback(), which
+ * waits for this stream lock, as it does for a withdrawal after this check.
+ *
+ * The card's runtimes are fixed once it is bound; the back-end's front-end
+ * list is not (another front-end connects and frees its entries under its
+ * own stream lock), so the front-ends are found on the card's list.
+ */
+static bool macaudio_be_start_admitted(struct macaudio_snd_data *ma, unsigned int id,
+				       int stream)
+{
+	struct snd_soc_pcm_runtime *fe;
+
+	for_each_card_rtds(&ma->card, fe)
+		if (READ_ONCE(fe->dpcm[stream].runtime_update) == SND_SOC_DPCM_UPDATE_FE &&
+		    READ_ONCE(ma->link_props[fe->dai_link->id].spk_admitted_bes) & BIT_ULL(id))
+			return true;
+	return macaudio_spk_admitted(ma);
 }
 
 /*
@@ -3674,7 +3746,8 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		if (macaudio_spk_leased(ma) && !macaudio_spk_admitted(ma))
+		if (macaudio_spk_leased(ma) &&
+		    !macaudio_be_start_admitted(ma, id, substream->stream))
 			return macaudio_spk_refuse(ma);
 		atomic64_or(BIT_ULL(id), &ma->bes_active);
 		break;
