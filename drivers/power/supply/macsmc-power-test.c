@@ -71,7 +71,22 @@ struct macsmc_log_test_ctx {
 	bool saved_log_power;
 	struct task_struct *toggler;
 	atomic_t stop;
+	atomic_t dbg_reads;
+	atomic_t disable_during_dbg;
 };
+
+static int macsmc_log_test_read(struct apple_smc *smc, smc_key key,
+				void *buf, size_t size)
+{
+	struct macsmc_log_test_ctx *lctx =
+		container_of(smc, struct macsmc_log_test_ctx, smc1);
+	struct kernel_param kp = { .arg = &log_power };
+
+	atomic_inc(&lctx->dbg_reads);
+	if (atomic_xchg(&lctx->disable_during_dbg, 0))
+		macsmc_log_power_set("0", &kp);
+	return -ENOENT;
+}
 
 static int macsmc_log_toggler_fn(void *data)
 {
@@ -139,11 +154,38 @@ static void macsmc_power_log_param_lifecycle_test(struct kunit *test)
 
 	/* Turning log_power off must cancel any pending delayed debug work. */
 	g_power = &lctx->power1;
-	log_power = true;
+	WRITE_ONCE(log_power, true);
 	schedule_delayed_work(&lctx->power1.dbg_log_work, 10 * HZ);
 	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
 	KUNIT_EXPECT_EQ(test, macsmc_log_power_set("0", &kp), 0);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+
+	/*
+	 * macsmc_dbg_work() must skip macsmc_do_dbg() when log_power is off,
+	 * serialize self-requeue against an in-flight off transition so no
+	 * follow-up poll is left queued, and re-arm normally while enabled.
+	 */
+	kunit_activate_static_stub(test, apple_smc_read, macsmc_log_test_read);
+	atomic_set(&lctx->dbg_reads, 0);
+	atomic_set(&lctx->disable_during_dbg, 0);
+	WRITE_ONCE(log_power, false);
+	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&lctx->dbg_reads), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+
+	WRITE_ONCE(log_power, true);
+	atomic_set(&lctx->disable_during_dbg, 1);
+	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
+	KUNIT_EXPECT_GT(test, atomic_read(&lctx->dbg_reads), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(log_power));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+
+	WRITE_ONCE(log_power, true);
+	macsmc_dbg_work(&lctx->power1.dbg_log_work.work);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+	KUNIT_EXPECT_EQ(test, macsmc_log_power_set("0", &kp), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&lctx->power1.dbg_log_work));
+	kunit_deactivate_static_stub(test, apple_smc_read);
 
 	/* Removing a non-active instance must not clear another instance's g_power. */
 	g_power = &lctx->power2;

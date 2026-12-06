@@ -1142,9 +1142,13 @@ static void macsmc_dbg_work(struct work_struct *wrk)
 	struct macsmc_power *power = container_of(to_delayed_work(wrk),
 						  struct macsmc_power, dbg_log_work);
 
+	if (!READ_ONCE(log_power))
+		return;
+
 	macsmc_do_dbg(power);
 
-	if (READ_ONCE(log_power))
+	guard(mutex)(&macsmc_power_dbg_lock);
+	if (READ_ONCE(log_power) && g_power == power)
 		schedule_delayed_work(&power->dbg_log_work, POWER_LOG_INTERVAL);
 }
 
