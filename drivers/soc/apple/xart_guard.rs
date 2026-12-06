@@ -1295,9 +1295,10 @@ mod tests {
     fn the_default_follows_the_platform() {
         use crate::profile;
 
-        // Off on M1, whose Touch ID setup rewrites a pre-Linux record.
-        assert_eq!(level(-1, profile::T8103.xart_guard), None);
-        assert_eq!(level(-1, profile::T6000.xart_guard), None);
+        // On for M1 now that KeybagSetupWindow + FirstActivationWindow cover
+        // first-time identity keybag provisioning with backup of pre-Linux records.
+        assert_eq!(level(-1, profile::T8103.xart_guard), Some(1));
+        assert_eq!(level(-1, profile::T6000.xart_guard), Some(1));
         // On where Linux shares the enclave with macOS.
         assert_eq!(level(-1, profile::T6020.xart_guard), Some(1));
         assert_eq!(level(-1, profile::T6020_SEPOS13.xart_guard), Some(1));
