@@ -681,6 +681,53 @@ static void cl_test_dump_footerless_decodes(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, cl_test_log_has(test, &mark, "no footer present"));
 }
 
+/*
+ * Sections longer than SHRT_MAX must clamp printf precision so kernel
+ * vsnprintf's set_precision() never emits WARN_ONCE (fatal with panic_on_warn).
+ */
+static void cl_test_dump_long_strings(struct kunit *test)
+{
+	struct cl_test_ctx *ctx = test->priv;
+	const size_t sec_size = 0x9000;
+	const size_t len = 0x20 + sec_size + CL_TEST_SECTION;
+	u8 *bfr, *p;
+
+	bfr = vzalloc(len);
+	KUNIT_ASSERT_NOT_NULL(test, bfr);
+
+	/* Newline-terminated Cstr line exceeding SHRT_MAX bytes. */
+	cl_test_log(bfr, len, 0);
+	p = bfr + 0x20;
+	cl_test_put32(p + 16, 1);
+	memset(p + 20, 'a', sec_size - 21);
+	p[sec_size - 1] = '\n';
+	p = cl_test_section(p, APPLE_RTKIT_CRASHLOG_STR, sec_size);
+	cl_test_section(p, APPLE_RTKIT_CRASHLOG_HEADER_FOURCC, CL_TEST_SECTION);
+	apple_rtkit_crashlog_dump(ctx->rtk, bfr, len);
+
+	/* Unterminated Cstr payload exceeding SHRT_MAX bytes. */
+	memset(bfr, 0, len);
+	cl_test_log(bfr, len, 0);
+	p = bfr + 0x20;
+	cl_test_put32(p + 16, 2);
+	memset(p + 20, 'b', sec_size - 20);
+	p = cl_test_section(p, APPLE_RTKIT_CRASHLOG_STR, sec_size);
+	cl_test_section(p, APPLE_RTKIT_CRASHLOG_HEADER_FOURCC, CL_TEST_SECTION);
+	apple_rtkit_crashlog_dump(ctx->rtk, bfr, len);
+
+	/* Unterminated Cver payload exceeding SHRT_MAX bytes. */
+	memset(bfr, 0, len);
+	cl_test_log(bfr, len, 0);
+	p = bfr + 0x20;
+	memset(p + 32, 'c', sec_size - 32);
+	p = cl_test_section(p, APPLE_RTKIT_CRASHLOG_VERSION, sec_size);
+	cl_test_section(p, APPLE_RTKIT_CRASHLOG_HEADER_FOURCC, CL_TEST_SECTION);
+	apple_rtkit_crashlog_dump(ctx->rtk, bfr, len);
+
+	vfree(bfr);
+	KUNIT_SUCCEED(test);
+}
+
 static struct kunit_case apple_rtkit_crashlog_test_cases[] = {
 	KUNIT_CASE(cl_test_locate_bare),
 	KUNIT_CASE(cl_test_locate_bare_invalid),
@@ -697,6 +744,7 @@ static struct kunit_case apple_rtkit_crashlog_test_cases[] = {
 	KUNIT_CASE(cl_test_dump_section_bounds),
 	KUNIT_CASE(cl_test_dump_short_payloads),
 	KUNIT_CASE(cl_test_dump_footerless_decodes),
+	KUNIT_CASE(cl_test_dump_long_strings),
 	{}
 };
 

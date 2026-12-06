@@ -156,8 +156,9 @@ static void apple_rtkit_crashlog_dump_str(struct apple_rtkit *rtk,
 		const u8 *newline = memchr(ptr, '\n', end - ptr);
 		size_t len = newline ? (size_t)(newline - ptr) : (size_t)(end - ptr);
 
-		if (len > INT_MAX)
-			len = INT_MAX;
+		/* Kernel vsnprintf stores precision in s16 and warns above SHRT_MAX. */
+		if (len > SHRT_MAX)
+			len = SHRT_MAX;
 
 		if (newline) {
 			dev_warn(rtk->dev, "RTKit: Message (id=%x): %.*s\n",
@@ -183,8 +184,8 @@ static void apple_rtkit_crashlog_dump_version(struct apple_rtkit *rtk,
 	}
 
 	len = size - 16;
-	if (len > INT_MAX)
-		len = INT_MAX;
+	if (len > SHRT_MAX)
+		len = SHRT_MAX;
 
 	/* The string need not be terminated inside the section. */
 	dev_warn(rtk->dev, "RTKit: Version: %.*s", (int)len, bfr + 16);
