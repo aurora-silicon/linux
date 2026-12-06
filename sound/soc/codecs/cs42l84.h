@@ -171,6 +171,28 @@
 #define CS42L84_HS_SWITCH_CTL_GNDHS_HS3		BIT(1)
 #define CS42L84_HS_SWITCH_CTL_GNDHS_HS4		BIT(0)
 
+/*
+ * Switch settings for the two pins of a 4-pole plug that carry the headset
+ * ground and microphone. Which pin is which depends on the plug (CTIA or
+ * OMTP) and on how the board wires the jack, so detection tries both. With
+ * no microphone on either, both pins are grounded, as when nothing is
+ * plugged in. These are the CS42L42 TYPE1, TYPE2 and TYPE3 switch settings.
+ */
+#define CS42L84_HS_SWITCH_GND_HS3	(CS42L84_HS_SWITCH_CTL_REF_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_HS4)
+#define CS42L84_HS_SWITCH_GND_HS4	(CS42L84_HS_SWITCH_CTL_REF_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_GNDHS_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_HS3)
+#define CS42L84_HS_SWITCH_GND_BOTH	(CS42L84_HS_SWITCH_CTL_REF_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_REF_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
+					 CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
+					 CS42L84_HS_SWITCH_CTL_GNDHS_HS4)
+
 #define CS42L84_HS_CLAMP_DISABLE		0x1813
 
 /*
