@@ -378,12 +378,11 @@
 };
 
 &ps_apcie_gp {
-	status = "okay";
+	status = "disabled";
 };
 
 &ps_apcie_sys_gp {
-	apple,always-on;
-	status = "okay";
+	status = "disabled";
 };
 
 &ps_dispext1_sys {

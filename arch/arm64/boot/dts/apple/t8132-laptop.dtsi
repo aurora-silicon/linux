@@ -198,23 +198,3 @@
 	cs-gpios = <&pinctrl_ap 76 GPIO_ACTIVE_LOW>;
 	status = "okay";
 };
-
-/*
- * Explicit status = "okay" is required on both APCIE GP power domains so
- * t8132_pmgr_policy() does not inject status = "disabled" against the J713
- * baseline. Keep ps_apcie_sys_gp always-on while pcie0 has no explicit
- * power-domains reference, and wire dart_apcie0 to it across all T8132
- * laptops (J604, J713, J715), matching t8132-desktop.dtsi.
- */
-&ps_apcie_gp {
-	status = "okay";
-};
-
-&ps_apcie_sys_gp {
-	apple,always-on;
-	status = "okay";
-};
-
-&dart_apcie0 {
-	power-domains = <&ps_apcie_sys_gp>;
-};
