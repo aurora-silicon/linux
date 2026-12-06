@@ -468,9 +468,10 @@ struct dcp_s2r_hdmi_test {
 		DCP_TEST_FINISH_EDGE,
 		DCP_TEST_RUN_HPD_THREAD,
 	} pending_hpd;
-	bool low_while_masked;
+	bool low_during_suspend;
 	struct device_node node;
 	bool converter_pulse;
+	bool pulse_rise_irq;
 	int pulse_pair_sample;
 	u64 pulse_start_ns;
 	bool pulse_during_release;
@@ -505,9 +506,17 @@ static int dcp_s2r_test_hpd(struct gpio_chip *gc, unsigned int line)
 
 		if (!ctx->pulse_start_ns)
 			ctx->pulse_start_ns = now;
-		return now - ctx->pulse_start_ns >= NSEC_PER_MSEC;
+		if (now - ctx->pulse_start_ns < NSEC_PER_MSEC)
+			return 0;
+		/* Deliver the modeled rise before returning the recovered level. */
+		if (ctx->pulse_rise_irq && smp_load_acquire(&ctx->dcp.hdmi_hpd_count_only)) {
+			ctx->pulse_rise_irq = false;
+			generic_handle_irq_safe(ctx->dcp.hdmi_hpd_irq);
+		}
+		return 1;
 	}
-	if (ctx->low_while_masked && READ_ONCE(ctx->dcp.s2r_hdmi_irq_disabled))
+	if (ctx->low_during_suspend && (READ_ONCE(ctx->dcp.hdmi_hpd_count_only) ||
+					READ_ONCE(ctx->dcp.s2r_hdmi_irq_disabled)))
 		return 0;
 	if (ctx->unplug_while_masked && ctx->dcp.s2r_hdmi_irq_disabled) {
 		int sampled = ctx->level;
@@ -784,22 +793,6 @@ static int dcp_s2r_test_converter_irq(struct apple_dcp *dcp)
 	return 0;
 }
 
-static int dcp_s2r_test_service_pulse(struct apple_dcp *dcp, s64 ms[2])
-{
-	struct kunit *test = kunit_get_current_test();
-	struct dcp_s2r_hdmi_test *ctx = test->priv;
-
-	KUNIT_EXPECT_TRUE(test, dcp->hdmi_hpd_count_only);
-	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
-	WRITE_ONCE(ctx->level, 0);
-	KUNIT_EXPECT_EQ(test, generic_handle_irq_safe(dcp->hdmi_hpd_irq), 0);
-	usleep_range(800, 850);
-	WRITE_ONCE(ctx->level, 1);
-	KUNIT_EXPECT_EQ(test, generic_handle_irq_safe(dcp->hdmi_hpd_irq), 0);
-	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->hdmi_hpd_suppressed));
-	return 0;
-}
-
 static const struct dcp_s2r_test_ops dcp_s2r_converter_ops = {
 	.hdmi_sink_irq = dcp_s2r_test_converter_irq,
 };
@@ -813,7 +806,6 @@ static void dcp_s2r_v27_hdmi_refused_service(struct kunit *test)
 	ctx->connector.connected = true;
 	init_completion(&ctx->service_request);
 	dcp->s2r_test_ops = &dcp_s2r_converter_ops;
-	kunit_activate_static_stub(test, dcp_fabric_sleep_release, dcp_s2r_test_service_pulse);
 
 	/* Start suspend with a plug thread still bringing up the fixed link. */
 	dcp->dptxport[0].connected = false;
@@ -822,11 +814,51 @@ static void dcp_s2r_v27_hdmi_refused_service(struct kunit *test)
 	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
 	KUNIT_ASSERT_FALSE(test, READ_ONCE(dcp->dptxport[0].connected));
 
+	/* HPD falls while the plug thread owns the oneshot IRQ and rises during qualification. */
+	ctx->converter_pulse = true;
+	ctx->pulse_rise_irq = true;
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
-	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 3);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 2);
 	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
 	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->service_request, HZ), 0UL);
 	KUNIT_EXPECT_TRUE(test, ctx->service_live);
+}
+
+static void dcp_s2r_v27_hdmi_idle_pulse(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+	struct irq_data *irq = irq_get_irq_data(dcp->hdmi_hpd_irq);
+
+	/* The falling IRQ and its thread have finished before ordinary suspend. */
+	dcp->dptxport[0].connected = false;
+	KUNIT_ASSERT_EQ(test, generic_handle_irq_safe(dcp->hdmi_hpd_irq), 0);
+	synchronize_irq(dcp->hdmi_hpd_irq);
+	KUNIT_ASSERT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 1);
+	KUNIT_ASSERT_FALSE(test, dcp->hdmi_hpd_suppressed);
+	KUNIT_ASSERT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_ASSERT_FALSE(test, completion_done(&ctx->hotplug));
+
+	ctx->converter_pulse = true;
+	ctx->pulse_rise_irq = true;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 2);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_hpd_suppressed);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_hpd_count_only);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+	synchronize_irq(dcp->hdmi_hpd_irq);
+
+	/* Both qualification samples read low around a counted rise and fall. */
+	ctx->converter_pulse = false;
+	ctx->pulse_pair_sample = 2;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 4);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_hpd_suppressed);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_hpd_count_only);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
 }
 
 static void dcp_s2r_v27_hdmi_suppressed_edge(struct kunit *test)
@@ -868,8 +900,8 @@ static void dcp_s2r_v27_hdmi_suppressed_thread(struct kunit *test)
 	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
 	KUNIT_ASSERT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 1);
 
-	/* The converter reads low at the masked cable check and high again on rollback. */
-	ctx->low_while_masked = true;
+	/* HPD stays low through both cable checks and recovers on rollback. */
+	ctx->low_during_suspend = true;
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
 	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 1);
 	KUNIT_EXPECT_FALSE(test, dcp->hdmi_hpd_suppressed);
@@ -1192,6 +1224,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_v27_fixed_hdmi),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_converter_pulse),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_refused_service),
+	KUNIT_CASE(dcp_s2r_v27_hdmi_idle_pulse),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_suppressed_edge),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_suppressed_thread),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_replug_before_mask),

@@ -1670,16 +1670,16 @@ static bool dcp_v27_peer_released(struct apple_dcp *dcp)
 	return !dcp->peer_reserved && !dcp->peer_owner;
 }
 
-static int dcp_v27_release_ports(struct apple_dcp *dcp, bool dark_reentry, s64 edges)
+static int dcp_v27_release_ports(struct apple_dcp *dcp, s64 edges)
 {
 	int hdmi_released = 0;
 	int ret;
 
-	/* A cable can arrive while dark wake keeps an idle port's IRQ masked. */
-	if (dark_reentry && !dcp_hdmi_wait_low(dcp, edges))
-		return dcp_v27_refuse(dcp, "HDMI HPD did not stay low on dark re-entry");
+	/* Even an idle port can read low during a converter pulse. */
+	if (dcp->hdmi_hpd) {
+		if (!dcp_hdmi_wait_low(dcp, edges))
+			return dcp_v27_refuse(dcp, "HDMI HPD did not stay low");
 
-	if (dark_reentry || dcp_hdmi_qualify_low(dcp, true, &edges)) {
 		hdmi_released = dcp_hdmi_release_low(dcp, true, edges);
 		if (hdmi_released < 0)
 			return hdmi_released;
@@ -1796,7 +1796,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 		/* A plug thread may have finished connecting port 0 during the drain. */
 		hdmi_connected = !READ_ONCE(dcp->active_typec_route) &&
 				 READ_ONCE(dcp->dptxport[0].connected);
-		ret = dcp_v27_release_ports(dcp, dark_reentry, edges);
+		ret = dcp_v27_release_ports(dcp, edges);
 		if (dcp->hdmi_hpd_irq) {
 			bool suppressed;
 
