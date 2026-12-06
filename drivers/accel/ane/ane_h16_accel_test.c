@@ -175,6 +175,8 @@ static void ane_h16_accel_fops_test(struct kunit *test)
 	/* No GEM offset manager: surfaces map through the driver's own mmap. */
 	KUNIT_EXPECT_TRUE(test, ane_h16_fops.mmap == ane_h16_mmap);
 	KUNIT_EXPECT_FALSE(test, ane_h16_drm_driver.driver_features & DRIVER_GEM);
+	KUNIT_EXPECT_TRUE(test, ane_h16_drm_driver.driver_features & DRIVER_SYNCOBJ);
+	KUNIT_EXPECT_TRUE(test, ane_h16_drm_driver.driver_features & DRIVER_SYNCOBJ_TIMELINE);
 	KUNIT_EXPECT_EQ(test, ane_h16_drm_driver.minor, 3);
 }
 
@@ -1827,6 +1829,7 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 	struct drm_ane_h16_exec exec = {};
 	struct drm_ane_h16_export_dmabuf exp = {};
 	struct drm_ane_h16_exec_sync sync = {};
+	struct drm_ane_h16_exec_timeline tl = {};
 	int ret;
 
 	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
@@ -1882,6 +1885,8 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&a->drm, &exp, filp->private_data),
 			-ENODEV);
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&a->drm, &sync, filp->private_data), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_timeline_ioctl(&a->drm, &tl, filp->private_data),
+			-ENODEV);
 
 	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
 	KUNIT_EXPECT_FALSE(test, prog->closed);
@@ -2174,6 +2179,209 @@ static void ane_h16_exec_sync_unplug_during_bank_wait_test(struct kunit *test)
 	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
 }
 
+struct ane_h16_test_tl_submit {
+	struct drm_syncobj *syncobj;
+	struct dma_fence_chain *chain;
+	struct dma_fence *fence;
+	u64 point;
+	struct completion done;
+};
+
+static int ane_h16_test_tl_submit_thread(void *arg)
+{
+	struct ane_h16_test_tl_submit *sub = arg;
+
+	msleep(20);
+	drm_syncobj_add_point(sub->syncobj, sub->chain, sub->fence, sub->point);
+	complete(&sub->done);
+	return 0;
+}
+
+static void ane_h16_exec_timeline_unsubmitted_wait_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s;
+	struct ane_h16_program *prog;
+	struct ane_h16_accel *a;
+	struct ane_h16_accel_file *af;
+	struct drm_file *file_priv;
+	struct platform_device *pdev;
+	struct inode *inode;
+	struct file *filp;
+	struct drm_syncobj *wait_so = NULL, *sig_so = NULL;
+	u32 wait_handle = 0, sig_handle = 0;
+	struct dma_fence *f_bin, *f_pt1, *f_pt2, *out_f;
+	struct dma_fence_chain *chain1, *chain2;
+	struct drm_ane_h16_exec_timeline args;
+	struct ane_h16_test_tl_submit *sub;
+	struct task_struct *sub_task;
+	u64 ctx = dma_fence_context_alloc(1);
+	ktime_t start;
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	prog = kunit_kzalloc(test, sizeof(*prog), GFP_KERNEL);
+	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
+	sub = kunit_kzalloc(test, sizeof(*sub), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, prog);
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, filp);
+	KUNIT_ASSERT_NOT_NULL(test, sub);
+	tr->soc = &soc;
+	s->transport = tr;
+	prog->resource_count = 1;
+	prog->bank_count = 2;
+
+	pdev = platform_device_register_simple("ane-h16-timeline",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+
+	/* Blocking fd (no O_NONBLOCK). */
+	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp->f_op = &ane_h16_fops;
+	filp->f_flags = O_RDWR;
+	filp->f_mode = FMODE_READ | FMODE_WRITE;
+	KUNIT_ASSERT_EQ(test, ane_h16_fops.open(inode, filp), 0);
+	file_priv = filp->private_data;
+	af = file_priv->driver_priv;
+	af->program = prog;
+
+	KUNIT_ASSERT_EQ(test, drm_syncobj_create(&wait_so, 0, NULL), 0);
+	KUNIT_ASSERT_EQ(test, drm_syncobj_get_handle(file_priv, wait_so, &wait_handle), 0);
+	KUNIT_ASSERT_EQ(test, drm_syncobj_create(&sig_so, 0, NULL), 0);
+	KUNIT_ASSERT_EQ(test, drm_syncobj_get_handle(file_priv, sig_so, &sig_handle), 0);
+
+	/*
+	 * 1. Blocking fd + signal_syncobj != 0 + empty wait_syncobj (point 1
+	 * and point 0) must return -EAGAIN immediately without waiting for
+	 * DRM's 5-second WAIT_FOR_SUBMIT timeout or touching signal_syncobj.
+	 */
+	memset(&args, 0, sizeof(args));
+	args.count = 1;
+	args.flags = DRM_ANE_H16_EXEC_IN_PLACE;
+	args.wait_syncobj = wait_handle;
+	args.wait_point = 1;
+	args.signal_syncobj = sig_handle;
+	args.signal_point = 1;
+	start = ktime_get();
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_timeline_ioctl(&a->drm, &args, file_priv), -EAGAIN);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 1000LL);
+	out_f = drm_syncobj_fence_get(sig_so);
+	KUNIT_EXPECT_NULL(test, out_f);
+	dma_fence_put(out_f);
+
+	args.wait_point = 0;
+	args.signal_point = 0;
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_timeline_ioctl(&a->drm, &args, file_priv), -EAGAIN);
+
+	/*
+	 * 2. Blocking fd + signal_syncobj != 0 + binary wait_syncobj given a
+	 * non-zero wait_point must fail -EINVAL (not -EAGAIN).
+	 */
+	f_bin = ane_h16_test_fence_create(test, ctx, 1);
+	drm_syncobj_replace_fence(wait_so, f_bin);
+	args.wait_point = 1;
+	args.signal_point = 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_timeline_ioctl(&a->drm, &args, file_priv), -EINVAL);
+	drm_syncobj_replace_fence(wait_so, NULL);
+	dma_fence_signal(f_bin);
+	dma_fence_put(f_bin);
+
+	/*
+	 * 3. Blocking fd + signal_syncobj != 0 + timeline chain at point 1
+	 * requesting unsubmitted point 2 must return -EAGAIN immediately.
+	 */
+	f_pt1 = ane_h16_test_fence_create(test, ctx, 2);
+	chain1 = dma_fence_chain_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, chain1);
+	drm_syncobj_add_point(wait_so, chain1, f_pt1, 1);
+
+	args.wait_point = 2;
+	args.signal_point = 5;
+	start = ktime_get();
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_timeline_ioctl(&a->drm, &args, file_priv), -EAGAIN);
+	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 1000LL);
+	out_f = drm_syncobj_fence_get(sig_so);
+	KUNIT_EXPECT_NULL(test, out_f);
+	dma_fence_put(out_f);
+
+	/*
+	 * 4. Blocking fd + signal_syncobj != 0 + materialized (unsignaled)
+	 * point 1 succeeds immediately, attaches the completion fence at
+	 * signal_point 5, and propagates point 1's error when signaled.
+	 */
+	args.wait_point = 1;
+	args.signal_point = 5;
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_timeline_ioctl(&a->drm, &args, file_priv), 0);
+	KUNIT_ASSERT_EQ(test, drm_syncobj_find_fence(file_priv, sig_handle, 5, 0, &out_f), 0);
+	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out_f));
+
+	dma_fence_set_error(f_pt1, -EPIPE);
+	dma_fence_signal(f_pt1);
+	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out_f, false, HZ * 2), 0L);
+	KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(out_f));
+	KUNIT_EXPECT_EQ(test, out_f->error, -EPIPE);
+	flush_workqueue(a->sync_wq);
+	dma_fence_put(out_f);
+	dma_fence_put(f_pt1);
+
+	/*
+	 * 5. Synchronous O_NONBLOCK (signal_syncobj == 0) on unsubmitted
+	 * point 2 returns -EAGAIN immediately.
+	 */
+	filp->f_flags = O_RDWR | O_NONBLOCK;
+	args.wait_point = 2;
+	args.signal_syncobj = 0;
+	args.signal_point = 0;
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_timeline_ioctl(&a->drm, &args, file_priv), -EAGAIN);
+
+	/*
+	 * 6. Synchronous blocking (signal_syncobj == 0) on unsubmitted point 2
+	 * still waits for submission and observes the fence once submitted.
+	 */
+	filp->f_flags = O_RDWR;
+	f_pt2 = ane_h16_test_fence_create(test, ctx, 3);
+	dma_fence_set_error(f_pt2, -EPIPE);
+	dma_fence_signal(f_pt2);
+	chain2 = dma_fence_chain_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, chain2);
+
+	sub->syncobj = wait_so;
+	sub->chain = chain2;
+	sub->fence = f_pt2;
+	sub->point = 2;
+	init_completion(&sub->done);
+	sub_task = kthread_run(ane_h16_test_tl_submit_thread, sub, "ane-h16-tl-sub");
+	if (IS_ERR(sub_task)) {
+		dma_fence_chain_free(chain2);
+		dma_fence_put(f_pt2);
+		drm_syncobj_put(wait_so);
+		drm_syncobj_put(sig_so);
+		ane_h16_fops.release(inode, filp);
+		KUNIT_FAIL(test, "kthread_run failed");
+		return;
+	}
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_timeline_ioctl(&a->drm, &args, file_priv), -EPIPE);
+	KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&sub->done, HZ * 2), 0UL);
+	dma_fence_put(f_pt2);
+
+	drm_syncobj_put(wait_so);
+	drm_syncobj_put(sig_so);
+	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
+}
+
 static void ane_h16_dmabuf_guard_test(struct kunit *test)
 {
 	struct ane_h16_export exp = {};
@@ -2365,6 +2573,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_accel_unplug_with_open_file_test),
 	KUNIT_CASE(ane_h16_exec_sync_unplug_during_wait_test),
 	KUNIT_CASE(ane_h16_exec_sync_unplug_during_bank_wait_test),
+	KUNIT_CASE(ane_h16_exec_timeline_unsubmitted_wait_test),
 	KUNIT_CASE(ane_h16_dmabuf_guard_test),
 	KUNIT_CASE(ane_h16_mmap_nonblocking_entry_test),
 	{}
