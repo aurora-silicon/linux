@@ -21,6 +21,11 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j616c.bin";
+		/*
+		 * Standard MTP records carry touch state and path ID in the
+		 * first word (firmware 6310.85.7, matching J813/J815).
+		 */
+		apple,touch-states;
 	};
 };
 
