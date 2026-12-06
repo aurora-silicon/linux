@@ -66,6 +66,10 @@
 
 #include "hwmon-fan-dual.dtsi"
 
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+};
+
 #include "t6001-j375c-peripherals.dtsi"
 
 #include "t6001-j375c-control.dtsi"

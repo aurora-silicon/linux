@@ -118,3 +118,7 @@
 };
 
 #include "hwmon-common.dtsi"
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+};
