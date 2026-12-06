@@ -704,6 +704,17 @@ mod tests {
     }
 
     #[test]
+    fn nothing_queued_and_restarted_leaves_outputs_untouched() {
+        for error in [ERESTARTSYS, EAGAIN, ENOMEM, ENOSPC] {
+            assert!(untouched(false, &Err(error)));
+            assert!(!untouched(true, &Err(error)));
+        }
+        assert!(!untouched(false, &Err(EIO)));
+        assert!(!untouched(false, &Err(EBUSY)));
+        assert!(!untouched(false, &Ok(())));
+    }
+
+    #[test]
     fn enomem_and_enospc_after_publication_become_eio() {
         assert_eq!(submit_result(true, Err(ENOMEM)), Err(EIO));
         assert_eq!(submit_result(true, Err(ENOSPC)), Err(EIO));
@@ -925,6 +936,68 @@ mod tests {
             cumulative: None,
             timeline: true,
         }
+    }
+
+    #[test]
+    fn a_restart_before_the_first_command_leaves_outputs_untouched() -> Result {
+        let contexts = contexts();
+        let allocation_failure = allocation_failure(&contexts)?;
+        // A binary syncobj with a completed fence, and timelines at point 1.
+        let binary = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let previous = independent(&contexts)?;
+        binary.replace_fence(Some(&Fence::from_fence(&previous)));
+        previous.signal();
+        let timeline = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let anchor = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        for syncobj in [&timeline, &anchor] {
+            let point1 = independent(&contexts)?;
+            syncobj.add_point(kernel::dma_fence::FenceChain::new()?, &Fence::from_fence(&point1), 1);
+            point1.signal();
+        }
+        let cumulative = || -> Result<KVVec<SyncItem>> {
+            let mut syncs = KVVec::with_capacity(3, GFP_KERNEL)?;
+            syncs.push(cumulative_item(anchor.clone(), 2), GFP_KERNEL)?;
+            syncs.push(timeline_item(timeline.clone(), 2)?, GFP_KERNEL)?;
+            let bundle = super::super::sync_output::SignalBundle::new(&syncs, 0)?;
+            syncs[0].cumulative = Some(bundle);
+            Ok(syncs)
+        };
+        let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
+        syncs.push(SyncItem { syncobj: binary.clone(), fence: None, chain_fence: None, timeline_value: 0,
+            cumulative: None, timeline: false }, GFP_KERNEL)?;
+        syncs.push(timeline_item(timeline.clone(), 2)?, GFP_KERNEL)?;
+        // The submission's fence is prepared before the first command, whose compute provisioning
+        // is interrupted: SUBMIT's install gate (queue/mod.rs) keeps the outputs as they were.
+        for (syncs, error) in [(syncs, ERESTARTSYS), (cumulative()?, ERESTARTSYS), (cumulative()?, EAGAIN)] {
+            let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure)?;
+            let aggregate = outputs.publish_with(None, false, false)?;
+            if !untouched(false, &Err(error)) {
+                outputs.install();
+            }
+            let result = submit_result(outputs.published(), Err(error));
+            assert_eq!(result, Err(error));
+            outputs.set_result(result);
+            drop(outputs);
+            drop(aggregate);
+        }
+        let kept = binary.fence_get().unwrap();
+        assert_eq!(kept.raw(), Fence::from_fence(&previous).raw());
+        assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+        assert_eq!(anchor.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+        // The restarted SUBMIT publishes point 2 once, chained on point 1, without error.
+        let mut retry = Outputs::new(&contexts, cumulative()?, 0, &allocation_failure)?;
+        let aggregate = retry.publish_with(None, false, false)?;
+        let member = aggregate.member();
+        retry.install();
+        retry.set_result(Ok(()));
+        drop(retry);
+        member.complete(Ok(()));
+        drop(member);
+        for syncobj in [&anchor, &timeline] {
+            let point2 = syncobj.fence_get().unwrap().chain_find_seqno(2)?.unwrap();
+            assert!(super::super::job::fence_status(&point2) > 0);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1413,6 +1486,21 @@ pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
     !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
 }
 
+/// Whether the ioctl returns `result` to be called again as it is: interrupted (ERESTARTSYS), or
+/// to retry (EAGAIN). libdrm's drmIoctl() restarts both.
+pub(crate) fn retried(result: &Result) -> bool {
+    matches!(result, Err(error) if *error == ERESTARTSYS || *error == EAGAIN)
+}
+
+/// Whether a submission's outputs stay untouched: none of its commands was queued (`queued`
+/// false), and it was refused ([`untouched_refusal`]) or is to be called again as it is
+/// ([`retried`]). A compute command's SUBMIT-time provisioning can wait interruptibly before the
+/// first command is queued; its fence in the outputs would carry an error for a submission the
+/// restart then queues, and be the previous point a cumulative timeline chains on.
+pub(crate) fn untouched(queued: bool, result: &Result) -> bool {
+    !queued && (untouched_refusal(false, result) || retried(result))
+}
+
 /// The result a submission returns. ENOMEM and ENOSPC promise that nothing changed, and
 /// ERESTARTSYS and EAGAIN have the ioctl called again as it is, so the same results after its
 /// outputs were published are returned as EIO: the outputs carry the failure, and a restart would
@@ -1498,7 +1586,7 @@ impl Outputs {
     }
     /// The fence installed, or about to be installed on error, in every output sync.
     pub(crate) fn output_fence(&self) -> Option<Fence> {
-        if self.submission.is_none() && self.result == Err(ERESTARTSYS) {
+        if self.submission.is_none() && retried(&self.result) {
             return None;
         }
         self.submission
@@ -1556,7 +1644,7 @@ impl Drop for Outputs {
             chunk.finish_enqueue(self.result);
         }
         if self.submission.is_some() {
-            if !self.installed && !untouched_refusal(false, &self.result) {
+            if !self.installed && !untouched(false, &self.result) {
                 self.install();
             }
             let Some(submission) = self.submission.take() else {
@@ -1575,7 +1663,7 @@ impl Drop for Outputs {
         if let Some(fallback) = self.fallback.take() {
             // No work was accepted and no fence was published; leave output
             // syncobjs untouched so a restarted ioctl can publish them once.
-            if self.result == Err(ERESTARTSYS) {
+            if retried(&self.result) {
                 return;
             }
             if let Err(error) = self.result {

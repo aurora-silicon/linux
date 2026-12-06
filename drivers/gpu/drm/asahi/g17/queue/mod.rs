@@ -813,9 +813,10 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             }
             Ok(())
         })();
-        // Queued commands need their outputs to carry the submission's fence. A refusal before
-        // the first one was queued leaves them untouched.
-        if !super::fence::untouched_refusal(enqueued != 0, &result) {
+        // Queued commands need their outputs to carry the submission's fence. A refusal, or a
+        // restart (a compute command's provisioning waits interruptibly), before the first one was
+        // queued leaves them untouched.
+        if !super::fence::untouched(enqueued != 0, &result) {
             outputs.install();
             if outputs.published() {
                 let output_fence = outputs.output_fence();
@@ -844,7 +845,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         }
         let result = super::fence::submit_result(outputs.published(), result);
         outputs.set_result(result);
-        let output_fence = if super::fence::untouched_refusal(outputs.published(), &result) {
+        let output_fence = if super::fence::untouched(outputs.published(), &result) {
             None
         } else {
             outputs.output_fence()

@@ -60,7 +60,7 @@ def sources(mutation):
             'bundle.prepare(&submission.fence(), compute_only)?;\n        }\n        self.install();\n        Ok(submission)', 1)
     elif mutation == 'ignore-queued':
         files['g17/queue/mod.rs'] = files['g17/queue/mod.rs'].replace(
-            'untouched_refusal(enqueued != 0, &result)', 'untouched_refusal(false, &result)', 1)
+            'untouched(enqueued != 0, &result)', 'untouched(false, &result)', 1)
     elif mutation == 'queued-enomem':
         files['g17/queue/mod.rs'] = files['g17/queue/mod.rs'].replace(
             '.push_within_capacity(order.sequence, fences).map_err(|_| EIO)?;',
@@ -91,9 +91,9 @@ def check(files):
     state = item(fence, 'pub(crate) fn published(')
     if ('self.installed' not in state
             or 'bundle.prepare(' not in publish or 'self.installed = true;' in publish
-            or 'if !self.installed && !untouched_refusal(false, &self.result)' not in drop):
+            or 'if !self.installed && !untouched(false, &self.result)' not in drop):
         failures.append('FAIL: cumulative allocation failure publishes the private aggregate')
-    if 'if super::fence::untouched_refusal(outputs.published(), &result)' not in submit:
+    if 'if super::fence::untouched(outputs.published(), &result)' not in submit:
         failures.append('FAIL: refusal trace exposes a private fence')
     scope = files['g17/sync_scope.c']
     create = item(scope, 'struct dma_fence *asahi_g17_scope_create(')
@@ -113,7 +113,7 @@ def check(files):
     if 'install(' in publish or 'commit(' in publish:
         failures.append('FAIL line 7: creating the submission stores it in the outputs')
     loop_end = submit.find('enqueued += 1;')
-    gate = submit.find('if !super::fence::untouched_refusal(enqueued != 0, &result) {\n            outputs.install();')
+    gate = submit.find('if !super::fence::untouched(enqueued != 0, &result) {\n            outputs.install();')
     if loop_end < 0 or gate < loop_end:
         failures.append('FAIL line 8: the outputs are not installed after the loop, gated on queued commands')
     install_trace = re.compile(r'super::trace::submit\(\s*1,')
