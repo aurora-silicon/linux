@@ -1956,12 +1956,7 @@ static void macsmc_hwmon_populate_fan_configs(u32 *configs, const struct macsmc_
  */
 #if IS_ENABLED(CONFIG_THERMAL)
 #define MACSMC_SOC_DIE_ZONE	"macsmc_soc_die"
-/*
- * The thermal sensor ID of the SoC die zone for a device tree thermal zone, on
- * a node that discovers its temperatures and is a thermal sensor provider. It
- * must stay above every temperature channel index the hwmon core registers;
- * discovered channels are not bounded at build time, so probe checks it.
- */
+/* Discovery reserves this DT sensor ID for the aggregate die temperature. */
 #define MACSMC_SOC_DIE_SENSOR_ID	1000
 
 static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
@@ -2060,12 +2055,15 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 	 * is registered either way: the GPU drivers' governors look it up by its name.
 	 */
 	if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells") &&
-	    hwmon->temp.count >= MACSMC_SOC_DIE_SENSOR_ID) {
+	    hwmon->register_thermal_zones && hwmon->temp.count > MACSMC_SOC_DIE_SENSOR_ID) {
 		dev_warn(hwmon->dev, "%u temperature channels reach the SoC die sensor ID %u\n",
 			 hwmon->temp.count, MACSMC_SOC_DIE_SENSOR_ID);
 	} else if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells")) {
-		tz = devm_thermal_of_zone_register(hwmon->dev, MACSMC_SOC_DIE_SENSOR_ID, hwmon,
-						   &macsmc_hwmon_die_ops);
+		/* A cpufreq cooling device can expose states without a power model. */
+		tz = devm_thermal_of_zone_register_with_governor(hwmon->dev,
+								 MACSMC_SOC_DIE_SENSOR_ID, hwmon,
+								 &macsmc_hwmon_die_ops,
+								 "step_wise");
 		if (!IS_ERR(tz))
 			dev_info(hwmon->dev, "SoC die zone %s (device tree): hottest of%s (%u of %u keys)\n",
 				 thermal_zone_device_type(tz), keys, hwmon->die_count,
@@ -2492,7 +2490,8 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 
 	hwmon->dev = &pdev->dev;
 	hwmon->smc = smc;
-	hwmon->register_thermal_zones = true;
+	hwmon->register_thermal_zones = !of_property_read_bool(pdev->dev.of_node,
+							       "apple,discover-temperatures");
 	platform_set_drvdata(pdev, hwmon);
 
 	ret = devm_mutex_init(&pdev->dev, &hwmon->fan.lock);

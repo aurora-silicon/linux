@@ -826,6 +826,7 @@
 			smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
 				apple,discover-temperatures;
+				apple,thermal-pressure-key = "mTPL";
 				apple,soc-die-keys = "TCMb";
 
 				power-PD0R {
@@ -6291,3 +6292,5 @@
 	compatible = "apple,j775c-macaudio", "apple,macaudio";
 	model = "Mac Studio J775";
 };
+
+#include "t6050-cpu-thermal.dtsi"
