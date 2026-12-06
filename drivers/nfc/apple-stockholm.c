@@ -78,6 +78,7 @@ struct stockholm_model {
 	u16 irq_reg;		/* follower IRQ base, side-effect-free read */
 	u16 standby_reg;	/* follower virtual command register */
 	u8 follower_id;		/* expected value of id_reg */
+	bool any_follower_id;	/* follower_id not known, accept any */
 	u8 irq_base;		/* expected value of irq_reg */
 	u8 standby_off;
 	u32 startup_delay_us;
@@ -109,8 +110,49 @@ static const struct stockholm_model stockholm_model_b2 = {
 	.startup_delay_us = 10000,
 };
 
+/*
+ * M2 Mac mini/Pro/Max/Ultra generation (ADT nfccModel 0xd2: T8112 J415 and
+ * J473, all T602x boards): the follower sits at USID 0x8 and its seven SPMI
+ * interrupts start at 0xb0. The register map and follower ID are taken to
+ * match the legacy follower until a bind row reads them back, so the ID is
+ * logged rather than checked; the IRQ base still identifies the follower.
+ */
+static const struct stockholm_model stockholm_model_d2 = {
+	.tx_reg = 0x1000,
+	.rx_reg = 0x80,
+	.id_reg = 0x100,
+	.irq_reg = 0x105,
+	.standby_reg = 0x0,
+	.any_follower_id = true,
+	.irq_base = 0xb0,
+	.standby_off = 0x14,
+	.startup_delay_us = 10000,
+};
+
+/*
+ * Match data: the controller models a compatible may carry, NULL terminated.
+ * All of them share id_reg and irq_reg, so the follower picks its own model.
+ */
+static const struct stockholm_model *const stockholm_models_96[] = {
+	&stockholm_model96, NULL
+};
+
+static const struct stockholm_model *const stockholm_models_b2[] = {
+	&stockholm_model_b2, NULL
+};
+
+/* T8112 carries both: J413/J493 the legacy follower, J415/J473 model 0xd2. */
+static const struct stockholm_model *const stockholm_models_t8112[] = {
+	&stockholm_model_b2, &stockholm_model_d2, NULL
+};
+
+static const struct stockholm_model *const stockholm_models_d2[] = {
+	&stockholm_model_d2, NULL
+};
+
 struct stockholm {
 	struct spmi_device *sdev;
+	const struct stockholm_model *const *models;
 	const struct stockholm_model *model;
 	struct gpio_desc *enable_gpio;
 	int data_irq;
@@ -430,24 +472,34 @@ static int stockholm_identify(struct stockholm *st)
 static int stockholm_check_follower(struct stockholm *st)
 {
 	struct device *dev = &st->sdev->dev;
-	u8 value;
+	const struct stockholm_model *const *m;
+	u8 id, irq_base;
 	int ret;
 
-	ret = spmi_ext_register_readl(st->sdev, st->model->id_reg, &value, 1);
+	ret = spmi_ext_register_readl(st->sdev, st->model->id_reg, &id, 1);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read follower ID\n");
-	if (value != st->model->follower_id)
-		return dev_err_probe(dev, -ENODEV,
-				     "unexpected follower ID %#04x\n", value);
 
-	ret = spmi_ext_register_readl(st->sdev, st->model->irq_reg, &value, 1);
+	ret = spmi_ext_register_readl(st->sdev, st->model->irq_reg,
+				      &irq_base, 1);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read IRQ base\n");
-	if (value != st->model->irq_base)
-		return dev_err_probe(dev, -ENODEV,
-				     "unexpected IRQ base %#04x\n", value);
 
-	return 0;
+	for (m = st->models; *m; m++) {
+		if ((*m)->irq_base != irq_base)
+			continue;
+		if (!(*m)->any_follower_id && (*m)->follower_id != id)
+			continue;
+		st->model = *m;
+		if ((*m)->any_follower_id)
+			dev_info(dev, "follower ID %#04x, IRQ base %#04x\n",
+				 id, irq_base);
+		return 0;
+	}
+
+	return dev_err_probe(dev, -ENODEV,
+			     "unexpected follower ID %#04x / IRQ base %#04x\n",
+			     id, irq_base);
 }
 
 static int stockholm_request_irq(struct stockholm *st, const char *name,
@@ -1256,9 +1308,10 @@ static int stockholm_probe(struct spmi_device *sdev)
 		return -ENOMEM;
 
 	st->sdev = sdev;
-	st->model = device_get_match_data(dev);
-	if (!st->model)
+	st->models = device_get_match_data(dev);
+	if (!st->models || !st->models[0])
 		return -ENODEV;
+	st->model = st->models[0];
 	mutex_init(&st->io_lock);
 	init_completion(&st->rx_done);
 	mutex_init(&st->se_lock);
@@ -1283,8 +1336,8 @@ static int stockholm_probe(struct spmi_device *sdev)
 		if (err)
 			return dev_err_probe(dev, err, "failed to park VEN low\n");
 		if (!ret)
-			dev_info(dev, "follower %#04x present, no interrupt path; parked off\n",
-				 st->model->follower_id);
+			dev_info(dev, "follower present (IRQ base %#04x), no interrupt path; parked off\n",
+				 st->model->irq_base);
 		return ret;
 	}
 
@@ -1323,10 +1376,11 @@ static int stockholm_probe(struct spmi_device *sdev)
 }
 
 static const struct of_device_id stockholm_of_match[] = {
-	{ .compatible = "apple,stockholm-nci", .data = &stockholm_model96 },
-	{ .compatible = "apple,t8103-stockholm-spmi", .data = &stockholm_model_b2 },
-	{ .compatible = "apple,t6000-stockholm-spmi", .data = &stockholm_model_b2 },
-	{ .compatible = "apple,t8112-stockholm-spmi", .data = &stockholm_model_b2 },
+	{ .compatible = "apple,stockholm-nci", .data = stockholm_models_96 },
+	{ .compatible = "apple,t8103-stockholm-spmi", .data = stockholm_models_b2 },
+	{ .compatible = "apple,t6000-stockholm-spmi", .data = stockholm_models_b2 },
+	{ .compatible = "apple,t8112-stockholm-spmi", .data = stockholm_models_t8112 },
+	{ .compatible = "apple,t6020-stockholm-spmi", .data = stockholm_models_d2 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, stockholm_of_match);
