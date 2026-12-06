@@ -196,7 +196,7 @@ static void v14_board_swap_timestamps(struct kunit *test)
 	j514c_b = board_for("apple,t6031-dcp", j514, &known);
 	t6030_b = board_for("apple,t6030-dcp", j516, &known);
 	j613_b = board_for("apple,t8122-dcp", j613, &known);
-	j504_b = board_for_panel("apple,t8122-dcp", j504, "apple,panel-j504", &known);
+	j504_b = board_for("apple,t8122-dcp", j504, &known);
 	KUNIT_ASSERT_TRUE(test, j516c_b && j514c_b && t6030_b && j613_b && j504_b);
 
 	KUNIT_EXPECT_TRUE(test, j516c_b->swap_timestamps);
