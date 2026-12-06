@@ -40,12 +40,12 @@ static struct ane_h16_load_node *ane_h16_load_node(struct kunit *test)
 
 	if (!n)
 		return NULL;
-	mutex_init(&n->a.lock);
+	mutex_init(&n->s.own_lock);
 	mutex_init(&n->s.load_lock);
 	init_waitqueue_head(&n->s.wake);
 	spin_lock_init(&n->s.export_lock);
 	INIT_LIST_HEAD(&n->s.exports_done);
-	n->s.lock = &n->a.lock;
+	n->s.lock = &n->s.own_lock;
 	n->a.session = &n->s;
 	mutex_init(&n->f.lock);
 	init_rwsem(&n->f.sync_rwsem);
@@ -100,7 +100,7 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, n->f.program);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 
 	n->s.asleep = true;
 	n->filp.f_flags = O_NONBLOCK;
@@ -155,7 +155,7 @@ static void ane_h16_load_size_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -ENOEXEC);
 	KUNIT_EXPECT_NULL(test, n->f.program);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 }
 
 static void ane_h16_accel_fops_test(struct kunit *test)
@@ -180,7 +180,6 @@ static void ane_h16_accel_open_test(struct kunit *test)
 	a = drm_kunit_helper_alloc_drm_device_with_driver(test, dev, struct ane_h16_accel, drm,
 							  &ane_h16_drm_driver);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
-	KUNIT_ASSERT_EQ(test, drmm_mutex_init(&a->drm, &a->lock), 0);
 	KUNIT_ASSERT_EQ(test, drm_dev_register(&a->drm, 0), 0);
 	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
 
@@ -501,7 +500,8 @@ static void ane_h16_test_init_surfaces(struct kunit *test, struct ane_h16_load_n
 	t->armed = true;
 	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&n->s, t, &ane_h16_test_dummy_ops,
 						   NULL, NSEC_PER_SEC), 0);
-	n->s.lock = &n->a.lock;
+	mutex_init(&n->s.own_lock);
+	n->s.lock = &n->s.own_lock;
 
 	*in_cpu = vmalloc(3 * PAGE_SIZE);
 	*out_cpu = vmalloc(2 * PAGE_SIZE);
@@ -1042,7 +1042,7 @@ static void ane_h16_exec_sync_parked_nonblock_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(n->f.sync_inflight), 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&n->f.sync_jobs));
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 	KUNIT_EXPECT_FALSE(test, rwsem_is_locked(&n->f.sync_rwsem));
 
 	/* The wake ran from wake_work, never in the submitting task. */
@@ -1172,7 +1172,7 @@ static void ane_h16_enter_wakes_unlocked_test(struct kunit *test)
 	if (waited) {
 		/* Mid-wake: neither lock is held. */
 		KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
-		KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+		KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 		/* An O_NONBLOCK request on this file does not wait for the wake. */
 		if (!mutex_is_locked(&n->f.lock))
 			KUNIT_EXPECT_EQ(test, ane_h16_load_admit(&n->a, &n->f, true), -EAGAIN);
@@ -1192,7 +1192,7 @@ static void ane_h16_enter_wakes_unlocked_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(w->wakes), 1U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.parked));
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 
 	/* That LOAD is done: an awake engine admits at once, with no wake. */
 	n->f.loading = false;
@@ -1729,14 +1729,17 @@ static void ane_h16_accel_register_teardown_test(struct kunit *test)
 						PLATFORM_DEVID_AUTO, NULL, 0);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev1);
 	KUNIT_ASSERT_EQ(test, ane_h16_accel_register_kunit(&pdev1->dev, s1), 0);
-	KUNIT_EXPECT_NOT_NULL(test, s1->lock);
+	KUNIT_EXPECT_PTR_EQ(test, s1->lock, &s1->own_lock);
 
 	/*
-	 * Device teardown must unplug/unregister the accel DRM device and
-	 * clear session->lock before freeing struct ane_h16_accel.
+	 * Device teardown must unplug/unregister the accel DRM device while
+	 * preserving the session-owned mutex for retained PM notifiers and
+	 * asynchronous export cleanup that outlive the DRM object.
 	 */
 	platform_device_unregister(pdev1);
-	KUNIT_EXPECT_NULL(test, s1->lock);
+	KUNIT_EXPECT_PTR_EQ(test, s1->lock, &s1->own_lock);
+	mutex_lock(s1->lock);
+	mutex_unlock(s1->lock);
 
 	/* Re-probing a second device must cleanly reuse the minor without -EEXIST. */
 	pdev2 = platform_device_register_simple("ane-h16-teardown",
@@ -1744,7 +1747,9 @@ static void ane_h16_accel_register_teardown_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev2);
 	KUNIT_EXPECT_EQ(test, ane_h16_accel_register_kunit(&pdev2->dev, s2), 0);
 	platform_device_unregister(pdev2);
-	KUNIT_EXPECT_NULL(test, s2->lock);
+	KUNIT_EXPECT_PTR_EQ(test, s2->lock, &s2->own_lock);
+	mutex_lock(s2->lock);
+	mutex_unlock(s2->lock);
 }
 
 static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
@@ -1774,10 +1779,9 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 	pdev = platform_device_register_simple("ane-h16-unplug-open",
 					       PLATFORM_DEVID_AUTO, NULL, 0);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
-	KUNIT_ASSERT_EQ(test, ane_h16_accel_register_kunit(&pdev->dev, s), 0);
-	KUNIT_ASSERT_NOT_NULL(test, s->lock);
-
-	a = container_of(s->lock, struct ane_h16_accel, lock);
+	a = ane_h16_accel_register_dev(&pdev->dev, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_PTR_EQ(test, s->lock, &s->own_lock);
 	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
 	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
 	filp->f_op = &ane_h16_fops;
@@ -1789,16 +1793,19 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 
 	/*
 	 * Unbind while a file is still open: the DRM device must unplug and
-	 * stop wake_work immediately, while keeping a->lock / session->lock
-	 * alive until the last open file finishes postclose().
+	 * stop wake_work immediately, and after the last open file releases
+	 * the DRM object, the session-owned mutex must remain valid for
+	 * retained PM notifiers and asynchronous export cleanup.
 	 */
 	platform_device_unregister(pdev);
 	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&a->drm));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(a->wake_work_ready));
-	KUNIT_EXPECT_PTR_EQ(test, s->lock, &a->lock);
+	KUNIT_EXPECT_PTR_EQ(test, s->lock, &s->own_lock);
 
 	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
-	KUNIT_EXPECT_NULL(test, s->lock);
+	KUNIT_EXPECT_PTR_EQ(test, s->lock, &s->own_lock);
+	mutex_lock(s->lock);
+	mutex_unlock(s->lock);
 }
 
 static struct kunit_case ane_h16_accel_cases[] = {

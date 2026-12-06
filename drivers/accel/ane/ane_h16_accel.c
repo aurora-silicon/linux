@@ -45,8 +45,6 @@
 struct ane_h16_accel {
 	struct drm_device drm;
 	struct ane_h16_session *session;
-	/* Serializes admission, transport traffic and completion dispatch. */
-	struct mutex lock;
 	/* Ordered queue for H16_EXEC_SYNC. */
 	struct workqueue_struct *sync_wq;
 	/* Async wake queued when an O_NONBLOCK request hits a parked engine. */
@@ -171,7 +169,7 @@ static int ane_h16_wait_awake(struct ane_h16_accel *a, bool *wake_held)
 	ret = ane_h16_session_enter_hold(a->session, false, wake_held);
 	if (ret)
 		return ret;
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 	return 0;
 }
 
@@ -350,7 +348,7 @@ static int ane_h16_load_admit(struct ane_h16_accel *a, struct ane_h16_accel_file
 	if (!ret && a->drm.dev && pm_runtime_enabled(a->drm.dev))
 		pm_runtime_mark_last_busy(a->drm.dev);
 unlock_session:
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock:
 	mutex_unlock(&f->lock);
 	ane_h16_session_wake_put(a->session, &wake_held);
@@ -414,7 +412,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		ret = ane_h16_rpm_pin(a, nonblock);
 		if (ret != -EINPROGRESS)
 			break;
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		mutex_unlock(&f->lock);
 		ane_h16_session_wake_put(a->session, &wake_held);
 		ret = ane_h16_rpm_settle(a);
@@ -424,7 +422,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		}
 	}
 	if (ret < 0) {
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		goto unlock;
 	}
 	rpm_held = ret > 0;
@@ -443,7 +441,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 				hwx->surfaces[i].direction : 0;
 		}
 	}
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock:
 	f->loading = false;
 	mutex_unlock(&f->lock);
@@ -722,7 +720,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		ret = ane_h16_session_acquire(a->session, p, nonblock);
 		if (ret != -EINPROGRESS)
 			break;
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		mutex_unlock(&f->lock);
 		ret = ane_h16_wait_awake(a, &wake_held);
 		if (ret)
@@ -770,7 +768,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 release:
 	ane_h16_session_release(a->session, p);
 unlock:
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock_file:
 	mutex_unlock(&f->lock);
 unpin:
@@ -854,7 +852,7 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 		input = p->resources[index].permissions == 1;
 		ret = ane_h16_session_export_with(a->session, p, index, &pre, &e);
 	}
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 	mutex_unlock(&f->lock);
 	ane_h16_session_wake_put(a->session, &wake_held);
 	kfree(pre);
@@ -928,7 +926,7 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 		if (ret != -EINPROGRESS)
 			break;
 		/* System sleep: wait it out with no lock held, then start over. */
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		mutex_unlock(&f->lock);
 		ret = ane_h16_wait_awake(a, &wake_held);
 		if (ret)
@@ -949,7 +947,7 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 release:
 	ane_h16_session_release(a->session, p);
 unlock:
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock_file:
 	mutex_unlock(&f->lock);
 out:
@@ -1177,7 +1175,7 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 				ret = ane_h16_session_export_with(a->session, p, index, &pre, &e);
 		}
 	}
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 	mutex_unlock(&f->lock);
 	ane_h16_session_wake_put(a->session, &wake_held);
 	kfree(pre);
@@ -1288,7 +1286,7 @@ static int ane_h16_exec_sync_run(struct ane_h16_accel *a,
 	int ret;
 
 	start = ktime_get_ns();
-	mutex_lock(&a->lock);
+	mutex_lock(a->session->lock);
 	if (s->asleep || s->parked) {
 		ret = -ECANCELED;
 		goto unlock;
@@ -1315,7 +1313,7 @@ static int ane_h16_exec_sync_run(struct ane_h16_accel *a,
 release:
 	ane_h16_session_release(s, p);
 unlock:
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 	return ret;
 }
 
@@ -1488,7 +1486,7 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 			ret = ane_h16_rpm_pin(a, nonblock);
 		if (ret != -EINPROGRESS)
 			break;
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		mutex_unlock(&f->lock);
 		up_read(&f->sync_rwsem);
 		ane_h16_session_wake_put(a->session, &wake_held);
@@ -1509,7 +1507,7 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 		}
 		spin_unlock_irqrestore(&f->sync_lock, flags);
 	}
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock:
 	mutex_unlock(&f->lock);
 	if (ret) {
@@ -1648,26 +1646,29 @@ static void ane_h16_postclose(struct drm_device *drm, struct drm_file *file)
 	int ret;
 
 	ane_h16_file_cancel_sync(a, f);
-	mutex_lock(&a->lock);
-	if (f->program) {
-		/* Quarantined before this close: nothing failed here. */
-		bool quarantined = a->session->quarantined;
+	if (a->session) {
+		mutex_lock(a->session->lock);
+		if (f->program) {
+			/* Quarantined before this close: nothing failed here. */
+			bool quarantined = a->session->quarantined;
 
-		ret = ane_h16_session_close(a->session, f->program);
-		/*
-		 * -EINPROGRESS: deferred to the end of system sleep. -EIO on an
-		 * already quarantined session: no firmware traffic was tried, and
-		 * the program's memory stays mapped with every other mapping
-		 * until reboot, since the quarantined firmware may still read it.
-		 */
-		if (ret == -EIO && quarantined)
-			drm_dbg(drm, "program kept until reboot: engine quarantined\n");
-		else if (ret && ret != -EINPROGRESS)
-			drm_err(drm, "program teardown failed %d; session quarantined\n", ret);
-		else if (!ret)
-			ane_h16_session_put(a->session, f->program);
+			ret = ane_h16_session_close(a->session, f->program);
+			/*
+			 * -EINPROGRESS: deferred to the end of system sleep. -EIO on an
+			 * already quarantined session: no firmware traffic was tried, and
+			 * the program's memory stays mapped with every other mapping
+			 * until reboot, since the quarantined firmware may still read it.
+			 */
+			if (ret == -EIO && quarantined)
+				drm_dbg(drm, "program kept until reboot: engine quarantined\n");
+			else if (ret && ret != -EINPROGRESS)
+				drm_err(drm,
+					"program teardown failed %d; session quarantined\n", ret);
+			else if (!ret)
+				ane_h16_session_put(a->session, f->program);
+		}
+		mutex_unlock(a->session->lock);
 	}
-	mutex_unlock(&a->lock);
 	mutex_destroy(&f->lock);
 	kfree(f);
 }
@@ -1772,14 +1773,6 @@ static void ane_h16_sync_wq_destroy(struct drm_device *drm, void *res)
 	destroy_workqueue(res);
 }
 
-static void ane_h16_session_lock_clear(struct drm_device *drm, void *res)
-{
-	struct ane_h16_accel *a = res;
-
-	if (a->session && a->session->lock == &a->lock)
-		a->session->lock = NULL;
-}
-
 static void ane_h16_accel_unplug(void *res)
 {
 	struct ane_h16_accel *a = res;
@@ -1789,41 +1782,44 @@ static void ane_h16_accel_unplug(void *res)
 	drm_dev_unplug(&a->drm);
 }
 
-int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
+static struct ane_h16_accel *
+ane_h16_accel_register_dev(struct device *dev, struct ane_h16_session *session)
 {
 	struct ane_h16_sysfs *sys;
 	struct ane_h16_accel *a;
 	int ret;
 
+	/*
+	 * The session's serializing mutex must outlive the DRM accel object:
+	 * retained backends keep their PM notifier and asynchronous export
+	 * release work active after device removal and DRM release.
+	 */
+	if (!session->lock) {
+		mutex_init(&session->own_lock);
+		session->lock = &session->own_lock;
+	}
+
 	a = devm_drm_dev_alloc(dev, &ane_h16_drm_driver, struct ane_h16_accel, drm);
 	if (IS_ERR(a))
-		return PTR_ERR(a);
+		return a;
 	a->session = session;
-	ret = drmm_mutex_init(&a->drm, &a->lock);
-	if (ret)
-		return ret;
-	/* The session's sleep gate serializes on the node lock. */
-	session->lock = &a->lock;
-	ret = drmm_add_action_or_reset(&a->drm, ane_h16_session_lock_clear, a);
-	if (ret)
-		return ret;
 	a->sync_wq = alloc_ordered_workqueue("ane-h16-sync", WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	if (!a->sync_wq)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	ret = drmm_add_action_or_reset(&a->drm, ane_h16_sync_wq_destroy, a->sync_wq);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 	INIT_WORK(&a->wake_work, ane_h16_wake_work);
 	ret = drmm_add_action_or_reset(&a->drm, ane_h16_wake_work_cancel, a);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 	WRITE_ONCE(a->wake_work_ready, true);
 	ret = drm_dev_register(&a->drm, 0);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 	ret = devm_add_action_or_reset(dev, ane_h16_accel_unplug, a);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 	/* The node works without them: report and go on. */
 	sys = ane_h16_sysfs_add(dev, session);
 	if (IS_ERR(sys))
@@ -1832,7 +1828,12 @@ int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
 		 session->transport->soc->chip_family,
 		 ane_fw_transport_switch_safe(session->transport) ?
 		 "programs switch within one firmware boot" : "one loaded program at a time");
-	return 0;
+	return a;
+}
+
+int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
+{
+	return PTR_ERR_OR_ZERO(ane_h16_accel_register_dev(dev, session));
 }
 
 MODULE_IMPORT_NS("DMA_BUF");

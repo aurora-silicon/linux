@@ -385,7 +385,13 @@ struct ane_h16_session {
 	 */
 	struct list_head held;
 	wait_queue_head_t wake;
-	/* The accel node lock the sleep gate serializes on. */
+	/*
+	 * Session-owned mutex: outlives the DRM accel object so retained PM
+	 * notifiers and asynchronous export cleanup keep a valid lock after
+	 * device removal.
+	 */
+	struct mutex own_lock;
+	/* Serializing lock pointer (set to &own_lock by accel registration). */
 	struct mutex *lock;
 	/* Serializes LOAD allocations performed outside lock (load_lock -> lock). */
 	struct mutex load_lock;
