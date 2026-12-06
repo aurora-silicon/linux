@@ -31,8 +31,8 @@ description: |
   that stopped; without them it never resets the chip.
 
   wakeup-source marks a board whose N1 can wake the host from system sleep.
-  Only then does the native driver offer WoWLAN, which keeps the station
-  associated through a deep sleep.
+  Only then does the native driver offer WoWLAN, keeping the station
+  associated across deep sleep and reporting disconnect and wake reasons.
 
 properties:
   compatible:
