@@ -335,13 +335,13 @@
 	/*
 	 * PMGR block 0 + 0x20000 (/arm-io/pmgr reg[0] 0x280600000 + 0x20000): the page of die 0's
 	 * CIO reconfiguration register (+0x60, request BIT(2n), busy BIT(2n + 1)), the routers'
-	 * CIOn_RECONFIG_V operations (ADT 601-604). Outside the 16 KiB pmgr0 maps.
+	 * CIOn_RECONFIG_V operations (ADT 601-604). Outside the 16 KiB pmgr0 maps. Every die-0
+	 * router takes its reset from here, so it is on wherever a board enables one.
 	 */
 	cio_reconfig0: reset-controller@280620000 {
 		compatible = "apple,t6050-cio-reset";
 		reg = <0x2 0x80620000 0x0 0x4000>;
 		#reset-cells = <1>;
-		status = "disabled";
 	};
 
 	/* /arm-io/acio-phy-cpu2 reg[0]: the PHY firmware's mailbox (it runs, pre-loaded by iBoot) */
@@ -805,7 +805,6 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		apple,always-on;
-		status = "disabled";
 	};
 
 	/*
