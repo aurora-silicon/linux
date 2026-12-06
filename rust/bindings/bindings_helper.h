@@ -108,6 +108,7 @@
 #include <linux/security.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/pmp-telemetry.h>
 #include <linux/soc/apple/pmp-display.h>

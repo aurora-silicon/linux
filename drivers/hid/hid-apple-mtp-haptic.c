@@ -144,6 +144,37 @@ int apple_taptic_switch_modes(struct hid_device *haptic_hdev,
 EXPORT_SYMBOL_GPL(apple_taptic_switch_modes);
 
 /*
+ * The firmware answers a read of report 0x21 with the mode it is in: 1 while the
+ * host plays the clicks, 0 while it plays them itself. A user of the actuator
+ * otherwise only knows the mode it last asked for, and a probe or a remove of
+ * the actuator changes it behind that. Returns the mode or a negative error.
+ */
+int apple_taptic_get_mode(struct hid_device *haptic_hdev)
+{
+	u8 *buf;
+	int ret;
+
+	if (haptic_hdev->bus == BUS_SPI &&
+	    !apple_taptic_has_report(haptic_hdev, HID_FEATURE_REPORT, 0x21))
+		return -EOPNOTSUPP;
+
+	buf = kzalloc(8, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	ret = hid_hw_raw_request(haptic_hdev, 0x21, buf, 8,
+				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+	if (ret >= 2 && buf[0] == 0x21)
+		ret = buf[1] ? 1 : 0;
+	else if (ret >= 0)
+		ret = -EIO;
+
+	kfree(buf);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_taptic_get_mode);
+
+/*
  * While the actuator is device-controlled, its firmware plays a click
  * waveform of its own on every press and release: feature report 0x22 on
  * press and 0x23 on release. Both begin with the report ID, a version byte

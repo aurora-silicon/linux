@@ -14,6 +14,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/soc/apple/dockchannel.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -60,6 +61,10 @@ struct dockchannel {
 	struct completion tx_comp;
 	struct completion rx_comp;
 
+	/* Receive threshold last programmed, and below-threshold interrupts in a row. */
+	u32 rx_thresh;
+	unsigned int rx_spurious;
+
 	void *cookie;
 	void (*data_available)(void *cookie, size_t avail);
 };
@@ -71,6 +76,9 @@ struct dockchannel_common {
 
 	void __iomem *irq_base;
 };
+
+/* Receive interrupts below the threshold in a row before they are handled anyway. */
+#define DOCKCHANNEL_RX_SPURIOUS_MAX	16
 
 /*
  * FIFO register accesses. They are functions so that the KUnit test can model
@@ -112,10 +120,41 @@ static irqreturn_t dockchannel_tx_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * An interrupt with less data than the threshold that was programmed means
+ * that the FIFO does not hold that threshold: after a resume from disk the
+ * configuration registers hold what the boot loader or the boot kernel left,
+ * while the restored interrupt state says that receive is armed. Program it
+ * again and keep waiting (the interrupt stays enabled), instead of waking a
+ * client to read data that is not there. Only a kernel restored from an image
+ * is in that position: any other takes every receive interrupt as it comes.
+ */
+static bool dockchannel_rx_spurious(struct dockchannel *dockchannel)
+{
+	u32 thresh = READ_ONCE(dockchannel->rx_thresh);
+
+	if (!pm_hibernate_is_restored())
+		return false;
+	if (dockchannel_readl(dockchannel->data_base + DATA_RX_COUNT) >= thresh)
+		goto real;
+	dockchannel_writel(thresh, dockchannel->config_base + CONFIG_RX_THRESH);
+	if (dockchannel_readl(dockchannel->data_base + DATA_RX_COUNT) >= thresh)
+		goto real;
+	if (++dockchannel->rx_spurious <= DOCKCHANNEL_RX_SPURIOUS_MAX)
+		return true;
+	dev_warn_once(dockchannel->dev,
+		      "receive interrupt keeps firing below its threshold (%u)\n", thresh);
+real:
+	dockchannel->rx_spurious = 0;
+	return false;
+}
+
 static irqreturn_t dockchannel_rx_irq(int irq, void *data)
 {
 	struct dockchannel *dockchannel = data;
 
+	if (dockchannel_rx_spurious(dockchannel))
+		return IRQ_HANDLED;
 	disable_irq_nosync(irq);
 
 	if (dockchannel->awaiting) {
@@ -192,6 +231,7 @@ int dockchannel_recv(struct dockchannel *dockchannel, void *buf, size_t count)
 		if (avail == 0) {
 			size_t threshold = min((size_t)(dockchannel->fifo_size / 2), left);
 
+			WRITE_ONCE(dockchannel->rx_thresh, threshold);
 			dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
 			reinit_completion(&dockchannel->rx_comp);
 			enable_irq(dockchannel->rx_irq);
@@ -238,6 +278,7 @@ int dockchannel_await(struct dockchannel *dockchannel,
 	dockchannel->data_available = callback;
 	dockchannel->cookie = cookie;
 	dockchannel->awaiting = true;
+	WRITE_ONCE(dockchannel->rx_thresh, threshold);
 	dockchannel_writel(threshold, dockchannel->config_base + CONFIG_RX_THRESH);
 	enable_irq(dockchannel->rx_irq);
 
@@ -449,6 +490,33 @@ static void dockchannel_remove(struct platform_device *pdev)
 	writel_relaxed(~0, dcc->irq_base + IRQ_FLAG);
 }
 
+/*
+ * After a resume from disk the interrupt mask register holds what the boot
+ * kernel left in it (nothing, if it never loaded this driver), while the
+ * restored interrupt descriptors still describe the image's state. Write the
+ * image's state back before the channel clients restore; an unmasked receive
+ * interrupt that the hardware has masked would never fire.
+ */
+static int dockchannel_restore_noirq(struct device *dev)
+{
+	struct dockchannel_common *dcc = dev_get_drvdata(dev);
+	u32 mask = 0;
+	int hwirq;
+
+	for (hwirq = 0; hwirq < DOCKCHANNEL_MAX_IRQ; hwirq++) {
+		unsigned int virq = irq_find_mapping(dcc->domain, hwirq);
+
+		if (virq && !irqd_irq_masked(irq_get_irq_data(virq)))
+			mask |= BIT(hwirq);
+	}
+	writel_relaxed(mask, dcc->irq_base + IRQ_MASK);
+	return 0;
+}
+
+static const struct dev_pm_ops dockchannel_pm_ops = {
+	.restore_noirq = pm_sleep_ptr(dockchannel_restore_noirq),
+};
+
 static const struct of_device_id dockchannel_of_match[] = {
 	{ .compatible = "apple,dockchannel" },
 	{},
@@ -459,6 +527,7 @@ static struct platform_driver dockchannel_driver = {
 	.driver = {
 		.name = "dockchannel",
 		.of_match_table = dockchannel_of_match,
+		.pm = pm_sleep_ptr(&dockchannel_pm_ops),
 	},
 	.probe = dockchannel_probe,
 	.remove = dockchannel_remove,

@@ -106,6 +106,33 @@ pub(crate) fn clean_poc(ptr: *const u8, len: usize) {
     }
 }
 
+/// Copies `len` bytes and cleans each destination cache line in one walk, so a non-snooping
+/// walker sees the new contents without a second pass over the range.
+pub(crate) unsafe fn copy_and_clean_poc(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let end = dst as usize + len;
+    let mut off = 0usize;
+    // Copy a line (or the leading/trailing fragment), then clean that line.
+    while (dst as usize + off) < end {
+        let addr = (dst as usize + off) & !(line - 1);
+        let next = core::cmp::min(addr + line, end);
+        let chunk = next - (dst as usize + off);
+        // SAFETY: `off + chunk` stays in `len`; src/dst do not overlap.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.add(off), dst.add(off), chunk);
+            core::arch::asm!(
+                "dc cvac, {addr}",
+                addr = in(reg) addr,
+                options(nostack, preserves_flags)
+            );
+        }
+        off += chunk;
+    }
+}
+
 /// Cleans and invalidates the CPU data cache lines covering `len` bytes at `ptr` to the point of
 /// coherency, so that later CPU reads observe what a non-snooping agent wrote. Lines the CPU wrote
 /// are written back first. [`poc_barrier`] completes the maintenance.
@@ -185,6 +212,11 @@ impl ReservedTables {
             }
         }
         None
+    }
+
+    /// The regions, in the order they were added.
+    pub(crate) fn regions(&self) -> impl Iterator<Item = &kernel::io::mem::Mem> {
+        self.regions.iter()
     }
 
     /// Whether `phys` is a page of one of the regions.
@@ -452,6 +484,14 @@ enum Missing {
     Commit,
 }
 
+/// The links the driver installed from the firmware-built kernel root and kernel-window L2 table
+/// down to its own tables, kept across a hibernation: a cold boot of an M5 firmware builds those
+/// two tables again, without them ([`UatPageTable::snapshot_reserved_links`]).
+pub(crate) struct ReservedLinkSnapshot {
+    l1_entries: KVec<(usize, u64)>,
+    l2_entries: KVec<(usize, u64)>,
+}
+
 pub(crate) struct UatPageTable {
     ttb: PhysicalAddr,
     ttb_owned: bool,
@@ -604,6 +644,134 @@ impl UatPageTable {
 
     pub(crate) fn ttb(&self) -> PhysicalAddr {
         self.ttb
+    }
+
+    /// Records every link to a driver-owned table in the root above the kernel window entry
+    /// (`kern_l1_idx`) and in the kernel-window L2 table that entry names.
+    pub(crate) fn snapshot_reserved_links(&self, kern_l1_idx: usize) -> Result<ReservedLinkSnapshot> {
+        let tables = self.driver_tables.as_ref().ok_or(EINVAL)?;
+        let reserved = self.reserved.as_deref();
+        let oas_mask = self.oas_mask;
+        let child = |val: u64| val & oas_mask & !(UAT_PGMSK as u64);
+        let mut l1_entries = KVec::new();
+        let mut l2_entries = KVec::new();
+
+        // SAFETY: `self.ttb` is this page table's live root.
+        let l2_phys = unsafe {
+            with_table(reserved, self.ttb, 0, UAT_PGSZ, |p| {
+                // SAFETY: `with_table` checked that the whole page is mapped and aligned.
+                let ptes = core::slice::from_raw_parts(p.cast_const().cast::<Pte>(), UAT_NPTE);
+                let l2_pte = ptes.get(kern_l1_idx).ok_or(EINVAL)?.load(Ordering::Relaxed);
+                if l2_pte & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
+                    return Err(EIO);
+                }
+                for (idx, pte) in ptes.iter().enumerate().skip(kern_l1_idx + 1) {
+                    let val = pte.load(Ordering::Relaxed);
+                    if val & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE && tables.contains(&child(val)) {
+                        l1_entries.push((idx, val), GFP_KERNEL)?;
+                    }
+                }
+                Ok(child(l2_pte))
+            })
+        }?;
+
+        // SAFETY: `l2_phys` is the live kernel-window L2 table the root names.
+        unsafe {
+            with_table(reserved, l2_phys, 0, UAT_PGSZ, |p| {
+                // SAFETY: `with_table` checked that the whole page is mapped and aligned.
+                let ptes = core::slice::from_raw_parts(p.cast_const().cast::<Pte>(), UAT_NPTE);
+                for (idx, pte) in ptes.iter().enumerate() {
+                    let val = pte.load(Ordering::Relaxed);
+                    if val & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE && tables.contains(&child(val)) {
+                        l2_entries.push((idx, val), GFP_KERNEL)?;
+                    }
+                }
+                Ok(())
+            })
+        }?;
+
+        Ok(ReservedLinkSnapshot { l1_entries, l2_entries })
+    }
+
+    /// Puts the links of [`Self::snapshot_reserved_links`] back into the root and kernel-window
+    /// L2 table a cold-booted firmware built. A slot holding the recorded value already is kept;
+    /// any slot holding another value fails it with `EIO` before anything is written.
+    pub(crate) fn restore_reserved_links(
+        &self,
+        kern_l1_idx: usize,
+        snap: &ReservedLinkSnapshot,
+    ) -> Result<usize> {
+        let reserved = self.reserved.as_deref();
+        let oas_mask = self.oas_mask;
+        let clean = self.cleans_poc();
+        let free_or_same = |ptes: &[Pte], entries: &KVec<(usize, u64)>| -> Result {
+            for &(idx, val) in entries.iter() {
+                let now = ptes.get(idx).ok_or(EINVAL)?.load(Ordering::Relaxed);
+                if now != 0 && now != val {
+                    return Err(EIO);
+                }
+            }
+            Ok(())
+        };
+        let write = |ptes: &[Pte], entries: &KVec<(usize, u64)>| -> usize {
+            let mut written = 0;
+            for &(idx, val) in entries.iter() {
+                if ptes[idx].swap(val, Ordering::Relaxed) != val {
+                    written += 1;
+                }
+            }
+            written
+        };
+
+        // SAFETY: `self.ttb` is this page table's live root.
+        let l2_phys = unsafe {
+            with_table(reserved, self.ttb, 0, UAT_PGSZ, |p| {
+                // SAFETY: `with_table` checked that the whole page is mapped and aligned.
+                let ptes = core::slice::from_raw_parts(p.cast_const().cast::<Pte>(), UAT_NPTE);
+                let l2_pte = ptes.get(kern_l1_idx).ok_or(EINVAL)?.load(Ordering::Relaxed);
+                if l2_pte & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
+                    return Err(EIO);
+                }
+                free_or_same(ptes, &snap.l1_entries)?;
+                Ok(l2_pte & oas_mask & !(UAT_PGMSK as u64))
+            })
+        }?;
+
+        let mut written = 0;
+        // SAFETY: `l2_phys` is the kernel-window L2 table the firmware just built.
+        unsafe {
+            with_table(reserved, l2_phys, 0, UAT_PGSZ, |p| {
+                // SAFETY: `with_table` checked that the whole page is mapped and aligned.
+                let ptes = core::slice::from_raw_parts(p.cast_const().cast::<Pte>(), UAT_NPTE);
+                free_or_same(ptes, &snap.l2_entries)?;
+                crate::mem::sync();
+                written += write(ptes, &snap.l2_entries);
+                if clean {
+                    clean_poc(p, UAT_PGSZ);
+                }
+                Ok(())
+            })
+        }?;
+        // SAFETY: `self.ttb` is this page table's live root.
+        unsafe {
+            with_table(reserved, self.ttb, 0, UAT_PGSZ, |p| {
+                // SAFETY: `with_table` checked that the whole page is mapped and aligned.
+                let ptes = core::slice::from_raw_parts(p.cast_const().cast::<Pte>(), UAT_NPTE);
+                crate::mem::sync();
+                written += write(ptes, &snap.l1_entries);
+                if clean {
+                    clean_poc(p, UAT_PGSZ);
+                }
+                Ok(())
+            })
+        }?;
+        if clean {
+            poc_barrier();
+        }
+        crate::mem::sync();
+        crate::mem::tlbi_all();
+        crate::mem::sync();
+        Ok(written)
     }
 
     /// Walks the leaves of `iova_range` without changing them.
@@ -1084,6 +1252,84 @@ impl UatPageTable {
             Ok(())
         })?;
         self.with_pages(range, missing, false, |_, _| Ok(()))
+    }
+
+    /// Walk IOVAs are masked by [`Self::ias_mask`]. Reassemble the canonical VA
+    /// so a comparison with a full drm_mm range is meaningful (0x2003124000 vs
+    /// 0xfffffc2003124000).
+    fn canonical_iova(ias_mask: u64, range: &Range<u64>, masked: u64) -> u64 {
+        (range.start & !ias_mask) | (masked & ias_mask)
+    }
+
+    /// Zero live leaves in `range` that do not fall inside any `tracked` VA interval.
+    /// After a hibernation restore, firmware-rebuilt reserved tables can leave
+    /// PTEs in VA ranges whose drm_mm nodes were already freed. Those leaves
+    /// make the next map fail with EBUSY.
+    pub(crate) fn clear_untracked_leaves(
+        &mut self,
+        range: Range<u64>,
+        tracked: &[Range<u64>],
+        clear: bool,
+    ) -> Result<(u32, Option<(u64, u64)>)> {
+        if range.is_empty() {
+            return Ok((0, None));
+        }
+        if (range.start | range.end) & UAT_PGMSK as u64 != 0 {
+            return Err(EINVAL);
+        }
+        let mut cleared = 0u32;
+        let mut first = None;
+        let ias_mask = self.ias_mask;
+        self.walk(range.clone(), Missing::Skip, false, clear, |iova, ptes| {
+            for (idx, pte) in ptes.iter().enumerate() {
+                let addr = Self::canonical_iova(ias_mask, &range, iova + (idx * UAT_PGSZ) as u64);
+                if addr < range.start || addr >= range.end {
+                    continue;
+                }
+                let val = pte.load(Ordering::Relaxed);
+                if val == 0 {
+                    continue;
+                }
+                let owned = tracked.iter().any(|r| addr >= r.start && addr < r.end);
+                if owned {
+                    continue;
+                }
+                if clear {
+                    pte.store(0, Ordering::Relaxed);
+                }
+                if first.is_none() {
+                    first = Some((addr, val));
+                }
+                cleared = cleared.saturating_add(1);
+            }
+            Ok(())
+        })?;
+        Ok((cleared, first))
+    }
+
+    /// First live leaf in `range`, as (canonical IOVA, PTE). Used to refuse
+    /// freeing a drm_mm node while its leaves are still set.
+    pub(crate) fn first_live_leaf(&mut self, range: Range<u64>) -> Result<Option<(u64, u64)>> {
+        if range.is_empty() {
+            return Ok(None);
+        }
+        if (range.start | range.end) & UAT_PGMSK as u64 != 0 {
+            return Err(EINVAL);
+        }
+        let mut found = None;
+        let ias_mask = self.ias_mask;
+        self.walk(range.clone(), Missing::Skip, false, false, |iova, ptes| {
+            if found.is_some() {
+                return Ok(());
+            }
+            if let Some(idx) = ptes.iter().position(|pte| pte.load(Ordering::Relaxed) != 0) {
+                let addr = Self::canonical_iova(ias_mask, &range, iova + (idx * UAT_PGSZ) as u64);
+                let val = ptes[idx].load(Ordering::Relaxed);
+                found = Some((addr, val));
+            }
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     fn pte_bits(&self) -> u64 {

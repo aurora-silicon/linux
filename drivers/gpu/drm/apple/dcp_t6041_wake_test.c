@@ -124,7 +124,7 @@ struct dcp_t6041_start_hw_stub_ctx {
 
 static struct dcp_t6041_start_hw_stub_ctx *dcp_t6041_start_hw_stub_cur;
 
-static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp)
+static int dcp_t6041_start_internal_hw_stub(struct apple_dcp *dcp, bool cold)
 {
 	struct dcp_t6041_start_hw_stub_ctx *ctx = dcp_t6041_start_hw_stub_cur;
 
@@ -198,9 +198,9 @@ static void dcp_t6041_dpms_policy(struct kunit *test)
 	host->v27_methods = methods;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
 	/* T6040 (M4 Pro) has the same display-power block: capable too. */
-	host->t6041_power.t6040 = true;
+	host->t6041_power.relink_ext = true;
 	KUNIT_EXPECT_TRUE(test, dcp_t6041_dpms_capable(host));
-	host->t6041_power.t6040 = false;
+	host->t6041_power.relink_ext = false;
 	KUNIT_EXPECT_TRUE(test, dcp_dpms_power_cycles(host));
 
 #ifdef CONFIG_SUSPEND

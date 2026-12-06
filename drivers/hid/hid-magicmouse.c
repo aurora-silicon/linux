@@ -369,7 +369,6 @@ struct effect_job {
 	struct magicmouse_sc *msc;
 	/* Protects effect parameters shared with the worker. */
 	spinlock_t lock;
-	struct hid_device *taptic_hdev;
 	u16 effect_type;
 	u8 strength;
 	u8 softness;
@@ -455,6 +454,11 @@ struct magicmouse_sc {
 	struct work_struct haptic_deep_work;
 	struct work_struct haptic_deep_release_work;
 	struct work_struct haptic_mode_work;
+	struct work_struct haptic_rebind_work;
+	/* Reads the actuator's mode back once it settles after a change. */
+	struct delayed_work haptic_verify_work;
+	/* An actuator being removed: not looked up again until a new one binds. */
+	struct hid_device *taptic_gone;
 	struct list_head haptic_list;
 	struct input_dev *force_input;
 	/* PM state and input queueing; auto_trigger_mutex nests outside this. */
@@ -2010,12 +2014,15 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc,
 #if IS_ENABLED(CONFIG_HID_APPLE_MTP_HAPTIC)
 static int match_actuator(struct device *dev, const void *data)
 {
+	const struct magicmouse_sc *msc = data;
 	struct hid_device *hdev;
 
 	if (dev->bus != &hid_bus_type)
 		return 0;
 
 	hdev = to_hid_device(dev);
+	if (hdev == READ_ONCE(msc->taptic_gone))
+		return 0;
 
 	return apple_taptic_is_actuator(hdev);
 }
@@ -2030,7 +2037,7 @@ static struct hid_device *magicmouse_get_actuator(struct magicmouse_sc *msc)
 	if (!msc->hdev->dev.parent)
 		return NULL;
 
-	dev = device_find_child(msc->hdev->dev.parent, NULL, match_actuator);
+	dev = device_find_child(msc->hdev->dev.parent, msc, match_actuator);
 	if (!dev)
 		return NULL;
 
@@ -2438,6 +2445,8 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc, u32 pressure,
 	return msc->haptic_button_down;
 }
 
+static void magicmouse_haptic_verify_later(struct magicmouse_sc *msc);
+
 #ifdef CONFIG_PM
 /*
  * The transport stops taking requests once its children have suspended, but
@@ -2457,6 +2466,8 @@ static void magicmouse_haptic_suspend(struct magicmouse_sc *msc)
 
 	/* Producers cannot queue after this flag; drain without their locks. */
 	cancel_work_sync(&msc->haptic_mode_work);
+	cancel_work_sync(&msc->haptic_rebind_work);
+	cancel_delayed_work_sync(&msc->haptic_verify_work);
 	cancel_work_sync(&msc->haptic_press_work);
 	cancel_work_sync(&msc->haptic_release_work);
 	cancel_work_sync(&msc->haptic_deep_work);
@@ -2498,6 +2509,7 @@ static void magicmouse_haptic_resume(struct magicmouse_sc *msc)
 	}
 	/* The firmware may have been restarted with other strengths. */
 	memset(msc->fw_click, 0, sizeof(msc->fw_click));
+	magicmouse_haptic_verify_later(msc);
 
 	if (haptic_press || magicmouse_haptic_effects_loaded(msc))
 		mode = HID_HAPTIC_MODE_HOST;
@@ -2522,6 +2534,149 @@ static void magicmouse_haptic_resume(struct magicmouse_sc *msc)
 	WRITE_ONCE(msc->haptics->mode, mode);
 }
 #endif
+
+/*
+ * The cached mode is only what this driver last asked for. An actuator's probe
+ * returns it to device-controlled mode, its remove does the same, and after a
+ * resume from disk the trackpad and the actuator are rebuilt in either order:
+ * a stale cache plays the host's pulse over the firmware's click, felt as a
+ * double click. The firmware reports its mode on request, so read it back once
+ * things settle after an actuator change or a resume, and assert the wanted one
+ * if it differs.
+ */
+#define MAGICMOUSE_HAPTIC_VERIFY_MS	1000
+
+static void magicmouse_haptic_verify_later(struct magicmouse_sc *msc)
+{
+	mod_delayed_work(msc->haptics->wq, &msc->haptic_verify_work,
+			 msecs_to_jiffies(MAGICMOUSE_HAPTIC_VERIFY_MS));
+}
+
+static void magicmouse_verify_worker(struct work_struct *ws)
+{
+	struct magicmouse_sc *msc = container_of(to_delayed_work(ws),
+						 struct magicmouse_sc,
+						 haptic_verify_work);
+	struct hid_device *actuator;
+	u32 mode;
+	int cur, ret;
+
+	guard(mutex)(&msc->haptics->auto_trigger_mutex);
+	if (msc->haptic_suspended)
+		return;
+	actuator = magicmouse_get_actuator(msc);
+	if (!actuator)
+		return;
+
+	cur = apple_taptic_get_mode(actuator);
+	if (cur < 0) {
+		hid_dbg(msc->hdev, "cannot read the haptic mode back (%d)\n", cur);
+		return;
+	}
+
+	if (READ_ONCE(haptic_press) || magicmouse_haptic_effects_loaded(msc))
+		mode = HID_HAPTIC_MODE_HOST;
+	else
+		mode = HID_HAPTIC_MODE_DEVICE;
+
+	if (cur == mode) {
+		WRITE_ONCE(msc->haptics->mode, mode);
+		return;
+	}
+
+	ret = apple_taptic_switch_modes(actuator, mode);
+	hid_info(msc->hdev,
+		 "actuator was %s-controlled: switching it to %s-controlled mode (%d)\n",
+		 cur ? "host" : "device",
+		 mode == HID_HAPTIC_MODE_HOST ? "host" : "device", ret);
+	WRITE_ONCE(msc->haptics->mode, ret ? (u32)cur : mode);
+}
+
+/*
+ * The MTP firmware announces its interfaces again after a resume from disk and
+ * dockchannel-hid rebuilds each HID device: the trackpad can come back before
+ * the actuator, take the old actuator still on the bus and switch that one to
+ * host mode. The new actuator then starts device-controlled and every press
+ * gives the firmware's click and the host pulse, felt as a double click.
+ * Forget an actuator when it goes away, and assert the wanted mode on a new one.
+ */
+static void magicmouse_forget_actuator(struct magicmouse_sc *msc,
+				       struct hid_device *actuator)
+{
+	scoped_guard(mutex, &msc->haptics->auto_trigger_mutex) {
+		if (msc->taptic_hdev != actuator)
+			return;
+		msc->taptic_hdev = NULL;
+		/* Unknown on the next actuator: makes a later press or the rebind assert it. */
+		WRITE_ONCE(msc->haptics->mode, HID_HAPTIC_MODE_HOST);
+	}
+	/* Work queued before still runs on the old device, which the reference keeps. */
+	flush_workqueue(msc->haptics->wq);
+	put_device(&actuator->dev);
+}
+
+static void magicmouse_rebind_worker(struct work_struct *ws)
+{
+	struct magicmouse_sc *msc =
+		container_of(ws, struct magicmouse_sc, haptic_rebind_work);
+	struct hid_device *actuator;
+	u32 mode;
+	int ret;
+
+	guard(mutex)(&msc->haptics->auto_trigger_mutex);
+	/* A suspended trackpad asserts the mode in its own resume. */
+	if (msc->haptic_suspended)
+		return;
+	actuator = magicmouse_get_actuator(msc);
+	if (!actuator)
+		return;
+	if (READ_ONCE(haptic_press) || magicmouse_haptic_effects_loaded(msc))
+		mode = HID_HAPTIC_MODE_HOST;
+	else
+		mode = HID_HAPTIC_MODE_DEVICE;
+	ret = apple_taptic_switch_modes(actuator, mode);
+	hid_dbg(msc->hdev, "actuator bound again: haptic mode %u (%d)\n", mode, ret);
+	if (ret)
+		mode = mode == HID_HAPTIC_MODE_HOST ? HID_HAPTIC_MODE_DEVICE :
+						      HID_HAPTIC_MODE_HOST;
+	WRITE_ONCE(msc->haptics->mode, mode);
+	magicmouse_haptic_verify_later(msc);
+}
+
+static int magicmouse_actuator_notify(struct notifier_block *nb,
+				      unsigned long action, void *data)
+{
+	struct device *dev = data;
+	struct magicmouse_sc *msc;
+	struct hid_device *hdev;
+
+	if (action != BUS_NOTIFY_DEL_DEVICE && action != BUS_NOTIFY_BOUND_DRIVER)
+		return NOTIFY_DONE;
+	hdev = to_hid_device(dev);
+	if (!apple_taptic_is_actuator(hdev))
+		return NOTIFY_DONE;
+
+	/* The list lock keeps each trackpad from being torn down meanwhile. */
+	guard(mutex)(&magicmouse_haptic_list_lock);
+	list_for_each_entry(msc, &magicmouse_haptic_devs, haptic_list) {
+		if (!msc->haptics || !msc->haptics->wq ||
+		    msc->hdev->dev.parent != dev->parent)
+			continue;
+		if (action == BUS_NOTIFY_BOUND_DRIVER) {
+			WRITE_ONCE(msc->taptic_gone, NULL);
+			queue_work(msc->haptics->wq, &msc->haptic_rebind_work);
+		} else {
+			/* Still a child of the parent until device_del() ends. */
+			WRITE_ONCE(msc->taptic_gone, hdev);
+			magicmouse_forget_actuator(msc, hdev);
+		}
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block magicmouse_actuator_nb = {
+	.notifier_call = magicmouse_actuator_notify,
+};
 #else
 static int param_set_haptic_press(const char *val,
 				  const struct kernel_param *kp)
@@ -2851,7 +3006,6 @@ static int apple_upload_effects(struct input_dev *trackpad_idev,
 	}
 
 	spin_lock_irqsave(&job->lock, flags);
-	job->taptic_hdev = actuator;
 	job->strength = strength;
 	job->softness = softness;
 	WRITE_ONCE(job->effect_type, effect->u.haptic.hid_usage & HID_USAGE);
@@ -2872,7 +3026,6 @@ static void haptic_playback_worker(struct work_struct *ws)
 	int ret;
 
 	spin_lock_irqsave(&job->lock, flags);
-	actuator = job->taptic_hdev;
 	type = READ_ONCE(job->effect_type);
 	strength = job->strength;
 	softness = job->softness;
@@ -2882,6 +3035,10 @@ static void haptic_playback_worker(struct work_struct *ws)
 		return;
 	guard(mutex)(&job->msc->haptics->auto_trigger_mutex);
 	if (job->msc->haptic_suspended)
+		return;
+	/* The actuator saved at upload may have been removed and bound again since. */
+	actuator = magicmouse_get_actuator(job->msc);
+	if (!actuator)
 		return;
 	if (READ_ONCE(job->msc->haptics->mode) != HID_HAPTIC_MODE_HOST) {
 		ret = apple_taptic_switch_modes(actuator, HID_HAPTIC_MODE_HOST);
@@ -3055,6 +3212,8 @@ static int apple_taptic_init_mtp(struct magicmouse_sc *msc,
 	INIT_WORK(&msc->haptic_deep_release_work,
 		  magicmouse_deep_release_worker);
 	INIT_WORK(&msc->haptic_mode_work, magicmouse_mode_worker);
+	INIT_WORK(&msc->haptic_rebind_work, magicmouse_rebind_worker);
+	INIT_DELAYED_WORK(&msc->haptic_verify_work, magicmouse_verify_worker);
 	INIT_LIST_HEAD(&msc->haptic_list);
 
 	/* FF_HAPTIC has to be in ffbit before the FF device is created. */
@@ -3144,6 +3303,7 @@ static int magicmouse_init_haptics(struct magicmouse_sc *msc, struct hid_device 
 		list_add_tail(&msc->haptic_list, &magicmouse_haptic_devs);
 	if (READ_ONCE(haptic_press))
 		queue_work(haptics->wq, &msc->haptic_mode_work);
+	magicmouse_haptic_verify_later(msc);
 
 	return 0;
 }
@@ -3157,6 +3317,8 @@ static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
 		list_del_init(&msc->haptic_list);
 
 	cancel_work_sync(&msc->haptic_mode_work);
+	cancel_work_sync(&msc->haptic_rebind_work);
+	cancel_delayed_work_sync(&msc->haptic_verify_work);
 	cancel_work_sync(&msc->haptic_press_work);
 	cancel_work_sync(&msc->haptic_release_work);
 	cancel_work_sync(&msc->haptic_deep_work);
@@ -3619,7 +3781,32 @@ static struct hid_driver magicmouse_driver = {
 	.reset_resume = magicmouse_reset_resume,
 #endif
 };
-module_hid_driver(magicmouse_driver);
+static int __init magicmouse_init(void)
+{
+	int ret;
+
+#if IS_ENABLED(CONFIG_HID_APPLE_MTP_HAPTIC)
+	ret = bus_register_notifier(&hid_bus_type, &magicmouse_actuator_nb);
+	if (ret)
+		return ret;
+#endif
+	ret = hid_register_driver(&magicmouse_driver);
+#if IS_ENABLED(CONFIG_HID_APPLE_MTP_HAPTIC)
+	if (ret)
+		bus_unregister_notifier(&hid_bus_type, &magicmouse_actuator_nb);
+#endif
+	return ret;
+}
+module_init(magicmouse_init);
+
+static void __exit magicmouse_exit(void)
+{
+	hid_unregister_driver(&magicmouse_driver);
+#if IS_ENABLED(CONFIG_HID_APPLE_MTP_HAPTIC)
+	bus_unregister_notifier(&hid_bus_type, &magicmouse_actuator_nb);
+#endif
+}
+module_exit(magicmouse_exit);
 
 MODULE_DESCRIPTION("Apple \"Magic\" Wireless Mouse driver");
 MODULE_LICENSE("GPL");

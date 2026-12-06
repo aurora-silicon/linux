@@ -799,6 +799,8 @@ static int apple_spi_probe(struct platform_device *pdev)
 	ctlr->use_gpio_descriptors = true;
 	ctlr->auto_runtime_pm = true;
 
+	platform_set_drvdata(pdev, ctlr);
+
 	pm_runtime_set_active(&pdev->dev);
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret < 0)
@@ -810,6 +812,48 @@ static int apple_spi_probe(struct platform_device *pdev)
 
 	return 0;
 }
+
+static int apple_spi_runtime_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+
+	apple_spi_init(spi);
+	return 0;
+}
+
+static int apple_spi_suspend(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	int ret;
+
+	ret = spi_controller_suspend(ctlr);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		spi_controller_resume(ctlr);
+
+	return ret;
+}
+
+static int apple_spi_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	return spi_controller_resume(ctlr);
+}
+
+static const struct dev_pm_ops apple_spi_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_spi_suspend, apple_spi_resume)
+	RUNTIME_PM_OPS(NULL, apple_spi_runtime_resume, NULL)
+};
 
 static const struct of_device_id apple_spi_of_match[] = {
 	{ .compatible = "apple,t8103-spi", },
@@ -823,6 +867,7 @@ static struct platform_driver apple_spi_driver = {
 	.driver = {
 		.name = "apple-spi",
 		.of_match_table = apple_spi_of_match,
+		.pm = pm_ptr(&apple_spi_pm_ops),
 	},
 };
 module_platform_driver(apple_spi_driver);
