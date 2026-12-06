@@ -919,6 +919,7 @@ static const u32 dcp_primary_formats_h17p[] = {
 #if defined(DRM_FORMAT_P410)
 	DRM_FORMAT_P410,
 #endif
+	DRM_FORMAT_P030,
 };
 
 static const u32 dcp_overlay_formats[] = {
