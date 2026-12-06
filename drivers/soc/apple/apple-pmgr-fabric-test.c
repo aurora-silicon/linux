@@ -145,16 +145,22 @@ static void pf_test_exit(struct kunit *test)
 
 	if (!f)
 		return;
-	apple_pmgr_gpu_sleep_set(NULL, false);
+	if (f->published) {
+		scoped_guard(rwsem_write, &apple_pmgr_inst_sem) {
+			/* Pairs with the acquire in the driver's readers. */
+			smp_store_release(&apple_pmgr_misc_inst, NULL);
+		}
+	}
+	scoped_guard(mutex, &f->misc.lock) {
+		f->misc.sleeping = true;
+		apple_pmgr_gpu_sleep_set(NULL, false);
+	}
 	cancel_delayed_work_sync(&f->misc.idle_work);
 	cancel_delayed_work_sync(&f->misc.idle_work_prompt);
+	cancel_delayed_work_sync(&f->misc.idle_work);
 	pf_gpu_reset();
 	WRITE_ONCE(idle_fabric_pstate, f->saved_idle_pstate);
 	WRITE_ONCE(idle_fabric_pstate_explicit, f->saved_idle_pstate_explicit);
-	if (f->published) {
-		/* Pairs with the acquire in the driver's readers. */
-		smp_store_release(&apple_pmgr_misc_inst, NULL);
-	}
 }
 
 static void pf_publish(struct pf_test *f)
@@ -1725,6 +1731,7 @@ static void pf_idle_stop_cross_requeue_race_test(struct kunit *test)
 	struct pf_stop_race_state *st;
 	bool running = false;
 	unsigned long deadline;
+	unsigned long rem;
 
 	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, st);
@@ -1768,11 +1775,11 @@ static void pf_idle_stop_cross_requeue_race_test(struct kunit *test)
 	}
 	mutex_unlock(&misc->lock);
 
+	rem = running ? wait_for_completion_timeout(&st->done,
+						    msecs_to_jiffies(2000)) : 0;
+	pf_stop_race_cleanup(st);
 	KUNIT_ASSERT_TRUE(test, running);
-	KUNIT_ASSERT_GT(test,
-			wait_for_completion_timeout(&st->done,
-						    msecs_to_jiffies(2000)),
-			0UL);
+	KUNIT_ASSERT_GT(test, rem, 0UL);
 	KUNIT_EXPECT_EQ(test, st->ret, 0);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work));
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&misc->idle_work_prompt));
