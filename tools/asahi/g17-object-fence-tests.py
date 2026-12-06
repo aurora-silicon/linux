@@ -23,16 +23,20 @@ this is not GPU execution. Checks:
 - Without `after_release` (M4, M5) every decision, and the snapshot counts,
   match the pool before linux#1978 (BASE) on the same random operations, with
   BASE's reuse limited to met fences.
-- Source rules: every accessor that hands the address to the firmware marks it,
-  and only the release path of `retain_linked_work` marks it released.
-- Cache policy (linux#3170 and its G17P follow-ups): records the host rewrites
-  in place (the compute graph, M5 scheduler pages) stay uncached on every G17;
-  work nodes and compute descriptors are uncached on M5 and keep their
-  firmware-cached prefix on G17P. Render queue records are uncached on M5 and
-  firmware-cached on G17P, where the host never stores to one after a kick
-  named it: another context gets a new graph instead of a retargeted one, the
-  work slot is written only before the graph's first kick, and the context's
-  render channel keeps that slot. Cached queue-state backing stays mapped until
+- Source & recovery rules: every accessor that hands the address to the
+  firmware marks it; only the clean release path of `retain_linked_work` marks
+  it released; a killed context, stampless-drained context, or failed VM retains
+  a firmware-cached work state until firmware stop even with an empty work list;
+  a compute queue recycled after a kill or quarantine retains a firmware-cached
+  descriptor ring until firmware stop.
+- Cache policy (linux#3170 and follow-ups): records the host rewrites in place
+  (the compute graph, M5 scheduler pages) stay uncached on every G17; work nodes
+  keep their firmware-cached prefix on every G17 (G17P and M5); compute
+  descriptors and render queue records are uncached on M5 and firmware-cached on
+  G17P, where the host never stores to a render queue record after a kick named
+  it: another context gets a new graph instead of a retargeted one, the work
+  slot is written only before the graph's first kick, and the context's render
+  channel keeps that slot. Cached queue-state backing stays mapped until
   firmware stop under either release policy; a full family falls back to fresh
   uncached allocations.
 
@@ -80,10 +84,60 @@ MUTATIONS = {
     'node-unmarked': ('context', '        self.context.expose_work();\n', ''),
     # A consumed release with an empty list does not mark the work state.
     'no-release': ('context', 'mark.released(super::channel::control_witnessed());', 'let _ = mark;'),
-    # M5 work nodes are firmware-cached again.
-    'm5-cached-nodes': ('policy-context', 'if alloc.uat.is_m5() { 0 } else { UAT_PGSZ }', 'UAT_PGSZ'),
-    # M5 compute descriptors are firmware-cached again.
+    # A killed context with an empty list returns its cached work state to the pool.
+    'reuse-killed-work-state': ('context',
+                                '        let dirty = self.kill_published()\n',
+                                '        let dirty = false\n'),
+    # A stampless-drained context with an empty list returns its cached work state to the pool.
+    'reuse-stampless-drained-work-state': ('context',
+                                           '            || self.stampless_drained()\n', ''),
+    # A failed VM with an empty list returns its cached work state to the pool.
+    'reuse-failed-work-state': ('context',
+                                '            || self.status.get() != 0;\n', ';\n'),
+    # Stampless render drops its WorkStateLease before completion stamps arrive.
+    'drop-stampless-work-lease': (
+        'policy-render',
+        '            front.stamps_owed_work = Some(front.packet.completion.work_state()?);\n',
+        '',
+    ),
+    # Pair-wide drain of a stampless render group fails to pin its work-state lease.
+    'drop-stampless-drain-pin': (
+        'policy-render',
+        '                    if let Some(work) = &active.stamps_owed_work {\n'
+        '                        work.pin_until_stop();\n'
+        '                    } else {\n'
+        '                        active.packet.context.note_stampless_drain();\n'
+        '                    }\n',
+        '                    active.packet.context.note_stampless_drain();\n',
+    ),
+    # WorkStates::used reads the pin mask before the live words (or the shared claims), so a slot
+    # a concurrent pin just freed counts as free and may_take lets an engine take its peer's last
+    # node (linux#3389 review).
+    'used-pin-first': ('identity', '        let live = self\n            .live\n            .iter()\n            .enumerate()\n            .filter(|&(i, word)| i != STATE_COUNT && word.load(Ordering::Acquire) != FREE)\n            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));\n        let pinned = crate::race::pinned_load(&self.pinned) & !(1u64 << STATE_COUNT);\n', '        let pinned = crate::race::pinned_load(&self.pinned) & !(1u64 << STATE_COUNT);\n        let live = self\n            .live\n            .iter()\n            .enumerate()\n            .filter(|&(i, word)| i != STATE_COUNT && word.load(Ordering::Acquire) != FREE)\n            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));\n'),
+    'used-pin-first-shared': ('identity', '            let claimed = claims.load(Ordering::Acquire);\n            return (claimed | crate::race::pinned_load(&self.pinned)).count_ones() as usize;\n', '            let pinned = crate::race::pinned_load(&self.pinned);\n            return (claims.load(Ordering::Acquire) | pinned).count_ones() as usize;\n'),
+    # WorkStates::pin forgets to record the pin bit, allowing same-context reuse after unstamped drain.
+    'same-context-reuse-pinned-slot': (
+        'identity',
+        '        self.pinned.fetch_or(mask, Ordering::AcqRel);\n',
+        '',
+    ),
+    # A compute queue recycled after kill/quarantine returns its cached descriptor ring to the pool.
+    'reuse-recycled-descriptor-ring': (
+        'policy-runtime',
+        '            if queue.recycle_killed()? || queue.recycle_quarantined_idle()? {\n'
+        '                queue.retain_ring_until_stop(&self.pool);\n'
+        '            }',
+        '            queue.recycle_killed()?;\n'
+        '            queue.recycle_quarantined_idle()?;',
+    ),
+    # Work nodes lose their firmware-cached prefix (the linux#3170 light-submission cost).
+    'uncached-nodes': ('policy-context', 'Family::WorkState,\n            2 * UAT_PGSZ,\n            UAT_PGSZ,',
+                       'Family::WorkState,\n            2 * UAT_PGSZ,\n            0,'),
+    # M5 compute descriptors are firmware-cached again (slower light compute at depth 4, linux#3389).
     'm5-cached-descriptors': ('policy-compute', 'if alloc.uat.is_m5() { 0 } else { size }', 'size'),
+    # M5 scheduler pages, which are zeroed and reinitialised on reuse, are firmware-cached again.
+    'cached-scheduler': ('policy-context', 'Family::Scheduler,\n                UAT_PGSZ,\n                0,',
+                         'Family::Scheduler,\n                UAT_PGSZ,\n                UAT_PGSZ,'),
     # M5 render queue records are firmware-cached.
     'm5-cached-queue-records': ('policy-memory', 'if m5 { 0 } else { RECORD_BYTES }', 'RECORD_BYTES'),
     # G17P render queue records lose their cached records (the linux#3170 q4 cost on J700).
@@ -96,8 +150,6 @@ MUTATIONS = {
                          'let foreign = !Arc::ptr_eq(pair.context().status(), self.context.status());'),
     # The render channel ignores the work slot the records carry.
     'unbound-channel': ('policy-render', 'let required = self.memory.graph.work_slot;', 'let required = None;'),
-    # G17P work nodes lose their cached prefix (the linux#3170 light-submission cost).
-    'uncached-g17p-nodes': ('policy-context', 'if alloc.uat.is_m5() { 0 } else { UAT_PGSZ }', '0'),
 }
 
 
@@ -140,6 +192,26 @@ def context_source(text):
         '    pub(crate) fn work_head_va(', '    pub(crate) fn work_head_address(', '    fn expose_work('])
     node = block(text, '    pub(crate) fn node_va(&self) -> Result<u64> {')
     return pages, methods, node
+
+
+def identity_source(text):
+    """Extract the real WorkStates allocator, pin, older_live, used, and may_take from context/identity.rs."""
+    consts = '\n'.join(re.search(r'^pub\(super\) const ' + name + r': [^;]+;', text, re.M).group(0)
+                        for name in ['FREE', 'STATE_COUNT', 'ENGINES'])
+    may_take = block(text, 'pub(super) const fn may_take(')
+    struct = block(text, 'pub(super) struct WorkStates {')
+    impl1 = block(text, 'impl WorkStates {')
+    impl2 = block(text, 'impl WorkStates {', text.index('impl WorkStates {') + 1)
+    return hook_used('\n'.join([consts, may_take, struct, impl1, impl2]))
+
+
+def hook_used(ident):
+    """Route used()'s pin-mask loads through crate::race, which can run a scheduled pin()
+    right after the load: a concurrent pin landing between used()'s reads."""
+    start = ident.index('    pub(super) fn used(&self) -> usize {')
+    end = ident.index('\n    }\n', start) + len('\n    }\n')
+    body = ident[start:end].replace('self.pinned.load(Ordering::Acquire)', 'crate::race::pinned_load(&self.pinned)')
+    return ident[:start] + body + ident[end:]
 
 
 PRELUDE = r'''
@@ -196,13 +268,19 @@ impl<T> core::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> 
 impl<T> core::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
 
 pub mod mmu {
+    use std::cell::Cell;
     pub type Prot = u8;
     pub const UAT_PGSZ: usize = 0x4000;
+    thread_local! {
+        pub static ZERO_PREFIX_CALLS: Cell<u64> = const { Cell::new(0) };
+    }
     pub struct KernelMapping { pub iova: u64 }
     impl KernelMapping {
         pub fn iova(&self) -> u64 { self.iova }
         pub unsafe fn set_fw_cached_prefix(&self, prefix: usize) -> (crate::Result<[u64; 2]>, bool) {
-            assert!(prefix > 0, "set_fw_cached_prefix must not be called for prefix == 0");
+            if prefix == 0 {
+                ZERO_PREFIX_CALLS.with(|c| c.set(c.get() + 1));
+            }
             (Ok([0; 2]), true)
         }
     }
@@ -246,7 +324,28 @@ impl Allocator<'_> {
     }
 }
 
-pub mod channel {
+pub mod race {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::cell::RefCell;
+    thread_local! { static AFTER: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None); }
+    /// Runs `f` once, right after the next pin-mask load in `WorkStates::used`.
+    pub fn after_next_pin_load(f: impl FnOnce() + 'static) {
+        AFTER.with(|a| *a.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn pinned_load(pinned: &AtomicU64) -> u64 {
+        let value = pinned.load(Ordering::Acquire);
+        if let Some(f) = AFTER.with(|a| a.borrow_mut().take()) {
+            f();
+        }
+        value
+    }
+}
+pub mod identity {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::Arc;
+@IDENTITY@
+}
+mod channel {
     use core::sync::atomic::{AtomicU64, Ordering};
 @CHANNEL@
     /// Sets the published and consumed control-record counts.
@@ -297,7 +396,7 @@ pub fn ops(seed: u64, steps: usize) -> Vec<Op> {
     ops
 }
 
-/// Size and cached prefix per family; `variant` 3 gives descriptors a second size.
+/// Size and uncached prefix per family for BASE parity; `variant` 3 gives descriptors a second size.
 pub fn geometry(family: usize, variant: usize) -> (usize, usize) {
     let page = mmu::UAT_PGSZ;
     match family {
@@ -488,6 +587,8 @@ pub mod now {
             pool.stop_after_firmware();
             assert!(unmapped(kept_id));
             assert!(unmapped(ws_id));
+            assert_eq!(mmu::ZERO_PREFIX_CALLS.with(|c| c.get()), 0,
+                       "set_fw_cached_prefix must not be called for prefix == 0");
         }
         println!("uncached pooled: prefix == 0 skips firmware caching while keeping fencing, reuse and retention");
     }
@@ -845,6 +946,12 @@ pub mod now {
         pub struct SchedulerStorage;
         pub mod mmu { pub struct ContextHold; }
         pub struct QosLease;
+        pub struct VmStatus(core::sync::atomic::AtomicI32);
+        impl VmStatus {
+            fn new() -> Self { Self(core::sync::atomic::AtomicI32::new(0)) }
+            fn get(&self) -> i32 { self.0.load(Ordering::Acquire) }
+            fn fail(&self, err: i32) { self.0.store(err, Ordering::Release); }
+        }
         pub struct WorkStorage { pub object: PooledObject }
         pub struct Kill;
 @PAGES@
@@ -857,11 +964,16 @@ pub mod now {
             hold: Arc<mmu::ContextHold>,
             qos: Arc<QosLease>,
             kill: Arc<Kill>,
+            kill_published: core::sync::atomic::AtomicBool,
+            stampless_drained: core::sync::atomic::AtomicBool,
+            status: Arc<VmStatus>,
             /// The work-list head the firmware left.
             head: Cell<[u64; 2]>,
         }
         impl Context {
             fn work_head(&self) -> Result<[u64; 2]> { Ok(self.head.get()) }
+            fn kill_published(&self) -> bool { self.kill_published.load(Ordering::Acquire) }
+            fn stampless_drained(&self) -> bool { self.stampless_drained.load(Ordering::Acquire) }
 @METHODS@
         }
         pub struct WorkStateLease { context: Arc<Context>, word: core::sync::atomic::AtomicU32 }
@@ -878,6 +990,9 @@ pub mod now {
             let context = Arc::new(Context {
                 work: Arc::new(Mutex::new(WorkStorage { object })), work_base, work_mark, exposure,
                 scheduler: Arc::new(SchedulerStorage), hold: Arc::new(mmu::ContextHold), qos: Arc::new(QosLease), kill: Arc::new(Kill),
+                kill_published: core::sync::atomic::AtomicBool::new(false),
+                stampless_drained: core::sync::atomic::AtomicBool::new(false),
+                status: Arc::new(VmStatus::new()),
                 head: Cell::new([0, work_base + (UAT_PGSZ + 0x400) as u64]),
             });
             (context, id)
@@ -940,8 +1055,51 @@ pub mod now {
                 drop(context);
                 assert_eq!(super::fence(&pool, Family::WorkState, id), None, "linked work is kept");
                 assert!(!unmapped(id));
+
+                // A killed context with an empty list keeps its cached work state until stop.
+                let (context, killed_id) = new_context(&pool, &alloc);
+                let _ = context.work_head_va();
+                context.kill_published.store(true, Ordering::Release);
+                assert!(!context.retain_linked_work(&pool));
+                drop(context);
+                assert_eq!(super::fence(&pool, Family::WorkState, killed_id), None,
+                           "a killed context's work state is kept out of reuse until stop");
+                assert!(!unmapped(killed_id));
+
+                // A stampless-drained render context with an empty list keeps its cached work state until stop.
+                let (context, stampless_id) = new_context(&pool, &alloc);
+                let _ = context.work_head_va();
+                context.stampless_drained.store(true, Ordering::Release);
+                assert!(!context.retain_linked_work(&pool));
+                drop(context);
+                assert_eq!(super::fence(&pool, Family::WorkState, stampless_id), None,
+                           "a stampless-drained context's work state is kept out of reuse until stop");
+                assert!(!unmapped(stampless_id));
+
+                // A failed VM (recovery/fault) with an empty list keeps its cached work state until stop.
+                let (context, failed_id) = new_context(&pool, &alloc);
+                let _ = context.work_head_va();
+                context.status.fail(-5);
+                assert!(!context.retain_linked_work(&pool));
+                drop(context);
+                assert_eq!(super::fence(&pool, Family::WorkState, failed_id), None,
+                           "a failed VM's work state is kept out of reuse until stop");
+                assert!(!unmapped(failed_id));
+
+                // Even after advancing the control fence, a fresh allocation never reuses kept work states.
+                crate::channel::set(100, 100);
+                let next_ws = super::work_state(&pool, &alloc);
+                assert_ne!(next_ws.id, id);
+                assert_ne!(next_ws.id, killed_id);
+                assert_ne!(next_ws.id, stampless_id);
+                assert_ne!(next_ws.id, failed_id);
+                drop(next_ws);
+
+                pool.stop_after_firmware();
+                assert!(unmapped(id) && unmapped(killed_id) && unmapped(failed_id),
+                        "kept work states are unmapped once firmware stops");
             }
-            println!("context: records, commands and retained records mark the work state; a consumed release with an empty list releases it");
+            println!("context: records, commands and retained records mark the work state; killed/failed/linked contexts retain until stop");
         }
 
         /// Queues created and closed without work publish no control record, so the control
@@ -1004,7 +1162,89 @@ pub mod now {
     }
 }
 
+/// A pin that lands between used()'s reads must not make its slot count as free: with
+/// one free slot and the requesting engine already holding a node, may_take must still
+/// refuse that engine the last node (the peer's), on a private and a shared context.
+fn work_states_used_sees_concurrent_pin() {
+    use crate::identity::{WorkStates, STATE_COUNT};
+    for shared in [false, true] {
+        let claims = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let states: &'static WorkStates =
+            Box::leak(Box::new(if shared { WorkStates::shared(claims) } else { WorkStates::new() }));
+        // Engine 0 holds its node and the fillers; engine 1 holds only the node it is about
+        // to pin. All slots but one are taken, so exactly one slot is free.
+        let mine = states.allocate(0).expect("engine 0 node");
+        let peer = states.allocate(1).expect("engine 1 node");
+        let mut rest = Vec::new();
+        for _ in 0..(STATE_COUNT - 3) {
+            rest.push(states.allocate(0).expect("filler"));
+        }
+        assert_eq!(states.used(), STATE_COUNT - 1, "one slot free (shared={shared})");
+        crate::race::after_next_pin_load(move || assert!(states.pin(peer, 1), "concurrent pin"));
+        assert!(states.allocate(0).is_none(),
+                "engine 0 must not take the last free node while holding one, even when a pin lands mid-count (shared={shared})");
+        assert_eq!(states.used(), STATE_COUNT - 1, "the pinned slot stays used (shared={shared})");
+        assert!(states.allocate(1).is_some(), "the peer can still take the last node (shared={shared})");
+        let _ = (mine, rest);
+    }
+    println!("WorkStates used(): a pin between its reads keeps the slot counted, so may_take still reserves the peer's node");
+}
+
+fn work_states_pin_prevents_same_context_reuse() {
+    use crate::identity::{WorkStates, STATE_COUNT};
+    let states = WorkStates::new();
+    let drained = states.allocate(0).expect("initial render slot");
+    let drained_slot = drained & 63;
+    let newer = states.allocate(0).expect("newer slot");
+    assert_eq!(states.older_live(newer), Some(drained));
+    assert!(states.pin(drained, 0), "pinning a live slot succeeds once");
+    assert!(!states.pin(drained, 0), "double pin is a no-op");
+    assert_eq!(states.older_live(newer), None, "pinned slot must not stall older_live");
+    assert_eq!(states.used(), 2, "pinned slot stays counted in used()");
+    assert!(states.release(newer, 0));
+    assert_eq!(states.used(), 1);
+    for _ in 0..(STATE_COUNT * 4) {
+        let w = states.allocate(0).expect("same-context submission");
+        assert_ne!(w & 63, drained_slot, "same-context submission re-acquired pinned slot");
+        assert!(states.release(w, 0));
+    }
+    for _ in 1..(STATE_COUNT - 2) {
+        let w = states.allocate(0).expect("slot to pin");
+        assert!(states.pin(w, 0));
+    }
+    let r = states.allocate(0).expect("render takes 1 of 2 remaining");
+    let c = states.allocate(1).expect("compute takes last remaining");
+    assert!(states.release(r, 0));
+    assert!(states.release(c, 1));
+    for _ in 0..2 {
+        let w = states.allocate(0).expect("final slot to pin");
+        assert!(states.pin(w, 0));
+    }
+    assert!(states.exhausted(), "all 63 slots pinned must report exhausted()");
+    assert!(states.allocate(0).is_none());
+    assert!(states.allocate(1).is_none());
+    let claims = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ctx_a = WorkStates::shared(claims.clone());
+    let ctx_b = WorkStates::shared(claims.clone());
+    let wa = ctx_a.allocate(0).expect("shared ctx_a slot");
+    let sa = wa & 63;
+    assert!(ctx_a.pin(wa, 0));
+    assert_eq!(claims.load(std::sync::atomic::Ordering::Acquire) & (1u64 << sa), 0,
+               "pinned slot releases shared work-key claim for sibling context");
+    assert_eq!(ctx_a.used(), 1, "pinning context still accounts for its pinned slot");
+    for _ in 0..(STATE_COUNT * 2) {
+        let w = ctx_a.allocate(0).expect("shared ctx_a retry");
+        assert_ne!(w & 63, sa, "shared context re-acquired its own pinned slot");
+        assert!(ctx_a.release(w, 0));
+    }
+    let wb = ctx_b.allocate(0).expect("sibling ctx_b slot");
+    assert!(ctx_b.release(wb, 0));
+    println!("same-context WorkStates pin: pinned slot never re-acquired, older_live unblocked, exhaustion clean");
+}
+
 fn main() {
+    work_states_pin_prevents_same_context_reuse();
+    work_states_used_sees_concurrent_pin();
     now::client_pool_retirement();
     now::cached_queue_lifetimes();
     now::uncached_pooled();
@@ -1048,11 +1288,15 @@ def source_rules(context, observation, tree):
     assert context.count('object.gpu_va()') == 2
     assert 'let work_base = object.gpu_va();' in context
     assert 'fw::WorkNode::new(self.object.gpu_va() + counter as u64, word)' in context
-    # A release is marked only where retain_linked_work found the list empty.
+    # A release is marked only where retain_linked_work found a clean, unkilled, empty-list context.
     linked = block(context, '    pub(crate) fn retain_linked_work(')
-    assert re.search(r'if linked \{\n\s+self\.work\.lock\(\)\.object\.retain_until_stop\(pool\);\n'
-                     r'\s+\} else if let Some\(mark\) = &self\.work_mark \{\n'
-                     r'\s+mark\.released\(super::channel::control_witnessed\(\)\);', linked), linked
+    assert re.search(r'let dirty = self\.kill_published\(\)\s+\|\| self\.stampless_drained\(\)\s+\|\| self\.status\.get\(\) != 0;\s+'
+                     r'let mut work = self\.work\.lock\(\);\s+'
+                     r'if linked \|\| \(dirty && work\.object\.cached_prefix\(\) != 0\) \{\s+'
+                     r'work\.object\.retain_until_stop\(pool\);\s+'
+                     r'\} else if !dirty \{\s+'
+                     r'if let Some\(mark\) = &self\.work_mark \{\s+'
+                     r'mark\.released\(super::channel::control_witnessed\(\)\);', linked), linked
     assert context.count('.released(') == 1 and context.count('.retain()') == 1
     # The non-marking address only feeds comparisons with the host's own reads.
     users = []
@@ -1079,22 +1323,29 @@ def source_rules(context, observation, tree):
     print('source: records and commands mark the work state; only a consumed empty-list release releases it')
 
 
-def cache_policy(context, compute, memory, render, prepare):
-    """The firmware-cached prefix each pooled G17 object family gets. Returns the failures."""
+def cache_policy(context, compute, memory, runtime, render, prepare):
+    """The firmware-cached prefix and recovery retention policy each pooled G17 object family gets. Returns the failures."""
     failures = []
 
     def need(text, pattern, what):
         if not re.search(pattern, text):
             failures.append(what)
 
-    # Work nodes: uncached on M5, the node page cached on G17P; the counter page stays uncached.
-    need(context, r'pool\.allocate\(\s*alloc,\s*Family::WorkState,\s*2 \* UAT_PGSZ,\s*'
-         r'if alloc\.uat\.is_m5\(\) \{ 0 \} else \{ UAT_PGSZ \},', 'work nodes: M5 uncached, G17P node page cached')
+    # Work nodes: the node page is cached on every G17; the counter page stays uncached.
+    need(context, r'pool\.allocate\(\s*alloc,\s*Family::WorkState,\s*2 \* UAT_PGSZ,\s*UAT_PGSZ,',
+         'work nodes: node page cached')
     # M5 scheduler pages, which are zeroed and reinitialised on reuse, stay uncached.
     need(context, r'Family::Scheduler,\s*UAT_PGSZ,\s*0,', 'M5 scheduler pages uncached')
     # Compute descriptors: uncached on M5, cached on G17P.
     need(compute, r'Family::Descriptor,\s*size,\s*if alloc\.uat\.is_m5\(\) \{ 0 \} else \{ size \},',
          'compute descriptors: M5 uncached, G17P cached')
+    # A compute queue recycled after kill or quarantine retains a cached descriptor ring until stop.
+    need(compute, r'pub\(crate\) fn retain_ring_until_stop\(&mut self, pool: &Arc<Pool>\) \{\s*'
+         r'if let Some\(ring\) = self\.graph\.ring\.as_mut\(\) \{\s*'
+         r'if ring\.object\.cached_prefix\(\) != 0 \{\s*'
+         r'ring\.object\.retain_until_stop\(pool\);', 'compute retain_ring_until_stop helper')
+    need(runtime, r'if queue\.recycle_killed\(\)\? \|\| queue\.recycle_quarantined_idle\(\)\? \{\s*'
+         r'queue\.retain_ring_until_stop\(&self\.pool\);', 'recycled compute queues retain descriptor ring until stop')
     # The compute graph, whose queue record is rebound in place, is an ordinary uncached allocation.
     need(compute, r'let mut graph = alloc\.kernel\(GRAPH_SIZE \+ mmu::UAT_PGSZ, page, prot, cpu\)\?;',
          'compute graph uncached')
@@ -1118,6 +1369,18 @@ def cache_policy(context, compute, memory, render, prepare):
     # The render channel of a pair keeps the slot its records carry.
     need(render, r'let required = self\.memory\.graph\.work_slot;\s*'
          r'let work_slot = work\.render_channel\(self\.slot, required,', 'render channel keeps the work slot')
+    # Stampless render retains its WorkStateLease until post-maintenance stamps arrive,
+    # and pair-wide drain without covering stamps pins the slot via pin_until_stop().
+    need(render, r'if stampless \|\| at != 0 \{[^}]*front\.stamps_owed_work = Some\(front\.packet\.completion\.work_state\(\)\?\);[^}]*\}\s*host\.with_render_lock\(\|\| front\.packet\.completion\.note_render_executed\(\)\);\s*defer\(Deferred::Retired\(',
+         'stampless render retains WorkStateLease across stamps_owed')
+    need(render, r'if lagging \{\s*if owed \{\s*if let Some\(work\) = &active\.stamps_owed_work \{\s*work\.pin_until_stop\(\);',
+         'stampless render drain pins WorkStateLease until stop when stamps lag')
+    need(context, r'pub\(crate\) fn pin_until_stop\(&self\) \{\s*self\.pinned\.store\(true, Ordering::Release\);\s*self\.context\.note_stampless_drain\(\);\s*\}',
+         'WorkStateLease::pin_until_stop sets pinned and stampless_drained')
+    need(context, r'if self\.pinned\.load\(Ordering::Acquire\) \{\s*self\.context\.pin_state\(word, engine\);',
+         'WorkStateLease::drop pins slot on unstamped drain')
+    need(context, r'if self\.context\.states\.exhausted\(\) \{\s*return Err\(EIO\);\s*\}',
+         'WorkStateLease::acquire fails cleanly when all slots are pinned')
     return failures
 
 
@@ -1141,35 +1404,39 @@ def main():
 
     policy = {'context': ctx, 'compute': (DRIVER / 'g17/queue/compute.rs').read_text(),
               'memory': (DRIVER / 'g17/queue/render/memory.rs').read_text(),
+              'runtime': (DRIVER / 'g17/runtime.rs').read_text(),
               'render': (DRIVER / 'g17/queue/render.rs').read_text(),
               'prepare': (DRIVER / 'g17/runtime/render/prepare.rs').read_text()}
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         where, old, new = MUTATIONS[args.mutation]
         policy[where[len('policy-'):]] = replace(policy[where[len('policy-'):]], old, new)
-    failures = cache_policy(policy['context'], policy['compute'], policy['memory'], policy['render'],
-                            policy['prepare'])
+    failures = cache_policy(policy['context'], policy['compute'], policy['memory'],
+                            policy['runtime'], policy['render'], policy['prepare'])
     for failure in failures:
         print(f'FAIL line 0: cache policy: {failure}')
     if failures:
         return 1
-    print('cache policy: in-place rewritten records uncached everywhere; work nodes, compute descriptors and '
-          'render queue records uncached on M5 and cached on G17P, render records never rewritten')
+    print('cache policy: in-place rewritten records uncached everywhere; work nodes cached on every G17; '
+          'compute descriptors and render queue records uncached on M5 and cached on G17P, render records never rewritten')
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         return 0
 
     now = pool_source(obj)
     pages, methods, node = context_source(ctx)
+    ident = identity_source((DRIVER / 'g17/context/identity.rs').read_text())
     if args.mutation:
         where, old, new = MUTATIONS[args.mutation]
         if where == 'object':
             now = replace(now, old, new)
+        elif where == 'identity':
+            ident = replace(ident, old, new)
         else:
             methods, node = (replace(methods, old, new), node) if old in methods else (methods, replace(node, old, new))
     channel = '\n'.join(re.search(r'(?ms)^(?:///[^\n]*\n)*static ' + name + r': AtomicU64 = AtomicU64::new\(0\);', chan).group(0)
                         for name in ['CONTROL_PUBLISHED', 'CONTROL_CONSUMED'])
     channel += '\n' + '\n'.join(block(chan, 'pub(crate) fn ' + name + '()')
                                 for name in ['control_fence', 'control_published', 'control_witnessed'])
-    code = (PRELUDE.replace('@CHANNEL@', channel).replace('@BASE@', pool_source(base)).replace('@NOW@', now)
+    code = (PRELUDE.replace('@CHANNEL@', channel).replace('@IDENTITY@', ident).replace('@BASE@', pool_source(base)).replace('@NOW@', now)
             .replace('@PAGES@', pages).replace('@METHODS@', methods).replace('@NODE@', node))
 
     with tempfile.TemporaryDirectory() as work:
