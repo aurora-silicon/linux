@@ -2807,6 +2807,8 @@ void ane_h16_backend_remove(struct platform_device *pdev)
 	/* Waits for the boot bring-up and any stage write in progress. */
 	cancel_work_sync(&h->start);
 	cancel_work_sync(&h->recover);
+	/* Unplug the accel node before stopping session work, debugfs, or runtime PM. */
+	ane_h16_accel_unplug(&h->session);
 	if (READ_ONCE(h->program_ready)) {
 		cancel_delayed_work_sync(&h->session.gate_work);
 		/* Return released exports; mapped ones stay with their mappings. */

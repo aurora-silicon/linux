@@ -17,8 +17,9 @@
 
 #include "ane_fw_platform.h"
 
-/* The node under test is this file's copy; keep its one global symbol apart. */
+/* The node under test is this file's copy; keep its global symbols apart. */
 #define ane_h16_accel_register ane_h16_accel_register_kunit
+#define ane_h16_accel_unplug ane_h16_accel_unplug_kunit
 #include "ane_h16_accel.c"
 
 /*
@@ -1706,6 +1707,11 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	}
 }
 
+static void ane_h16_test_pdev_unregister(void *res)
+{
+	platform_device_unregister(res);
+}
+
 static void ane_h16_accel_register_teardown_test(struct kunit *test)
 {
 	static const struct ane_fw_platform soc = {
@@ -1728,15 +1734,20 @@ static void ane_h16_accel_register_teardown_test(struct kunit *test)
 	pdev1 = platform_device_register_simple("ane-h16-teardown",
 						PLATFORM_DEVID_AUTO, NULL, 0);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev1);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev1), 0);
 	KUNIT_ASSERT_EQ(test, ane_h16_accel_register_kunit(&pdev1->dev, s1), 0);
 	KUNIT_EXPECT_PTR_EQ(test, s1->lock, &s1->own_lock);
+	KUNIT_EXPECT_NOT_NULL(test, READ_ONCE(s1->accel));
 
 	/*
-	 * Device teardown must unplug/unregister the accel DRM device while
-	 * preserving the session-owned mutex for retained PM notifiers and
-	 * asynchronous export cleanup that outlive the DRM object.
+	 * Early unplug (as called from .remove() / unbind) must be idempotent
+	 * with the devm fallback while preserving the session-owned mutex for
+	 * retained PM notifiers and asynchronous export cleanup.
 	 */
-	platform_device_unregister(pdev1);
+	ane_h16_accel_unplug_kunit(s1);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(s1->accel));
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev1);
 	KUNIT_EXPECT_PTR_EQ(test, s1->lock, &s1->own_lock);
 	mutex_lock(s1->lock);
 	mutex_unlock(s1->lock);
@@ -1745,8 +1756,10 @@ static void ane_h16_accel_register_teardown_test(struct kunit *test)
 	pdev2 = platform_device_register_simple("ane-h16-teardown",
 						PLATFORM_DEVID_AUTO, NULL, 0);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev2);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev2), 0);
 	KUNIT_EXPECT_EQ(test, ane_h16_accel_register_kunit(&pdev2->dev, s2), 0);
-	platform_device_unregister(pdev2);
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev2);
 	KUNIT_EXPECT_PTR_EQ(test, s2->lock, &s2->own_lock);
 	mutex_lock(s2->lock);
 	mutex_unlock(s2->lock);
@@ -1763,6 +1776,12 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 	struct platform_device *pdev;
 	struct inode *inode;
 	struct file *filp;
+	struct vm_area_struct vma = {};
+	struct drm_ane_get_caps caps = {};
+	struct drm_ane_h16_load load = {};
+	struct drm_ane_h16_exec exec = {};
+	struct drm_ane_h16_export_dmabuf exp = {};
+	struct drm_ane_h16_exec_sync sync = {};
 	int ret;
 
 	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
@@ -1779,6 +1798,8 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 	pdev = platform_device_register_simple("ane-h16-unplug-open",
 					       PLATFORM_DEVID_AUTO, NULL, 0);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
 	a = ane_h16_accel_register_dev(&pdev->dev, s);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
 	KUNIT_ASSERT_PTR_EQ(test, s->lock, &s->own_lock);
@@ -1791,21 +1812,62 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 	ret = ane_h16_fops.open(inode, filp);
 	KUNIT_ASSERT_EQ(test, ret, 0);
 
+	/* Positive control: GET_CAPS succeeds while plugged. */
+	KUNIT_EXPECT_EQ(test, ane_h16_get_caps_ioctl(&a->drm, &caps, filp->private_data), 0);
+	KUNIT_EXPECT_EQ(test, caps.chip_family, DRM_ANE_CHIP_H16);
+
 	/*
 	 * Unbind while a file is still open: the DRM device must unplug and
-	 * stop wake_work immediately, and after the last open file releases
-	 * the DRM object, the session-owned mutex must remain valid for
-	 * retained PM notifiers and asynchronous export cleanup.
+	 * stop wake_work immediately, reject mmap() and all 5 IOCTLs with
+	 * -ENODEV, and after the last open file releases the DRM object, the
+	 * session-owned mutex must remain valid for retained PM notifiers and
+	 * asynchronous export cleanup.
 	 */
-	platform_device_unregister(pdev);
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
 	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&a->drm));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(a->wake_work_ready));
 	KUNIT_EXPECT_PTR_EQ(test, s->lock, &s->own_lock);
+	KUNIT_EXPECT_EQ(test, ane_h16_mmap(filp, &vma), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_get_caps_ioctl(&a->drm, &caps, filp->private_data), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_load_ioctl(&a->drm, &load, filp->private_data), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_ioctl(&a->drm, &exec, filp->private_data), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&a->drm, &exp, filp->private_data),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&a->drm, &sync, filp->private_data), -ENODEV);
 
 	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
 	KUNIT_EXPECT_PTR_EQ(test, s->lock, &s->own_lock);
 	mutex_lock(s->lock);
 	mutex_unlock(s->lock);
+}
+
+static void ane_h16_dmabuf_guard_test(struct kunit *test)
+{
+	struct ane_h16_export exp = {};
+	struct ane_h16_dmabuf d = {
+		.export = &exp,
+		.size = SZ_16K,
+		.writable = true,
+	};
+	struct dma_buf dmabuf = { .priv = &d };
+	struct vm_area_struct vma = {
+		.vm_start = 0,
+		.vm_end = SZ_16K,
+		.vm_pgoff = 0,
+	};
+	char stack_buf[64] = {};
+
+	/* NULL surface.cpu and non-vmalloc pointers must be rejected cleanly. */
+	KUNIT_EXPECT_TRUE(test, IS_ERR(ane_h16_dmabuf_build_sgt(&d)));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(ane_h16_dmabuf_build_sgt(&d)), -EINVAL);
+	if (PAGE_SIZE == SZ_16K)
+		KUNIT_EXPECT_EQ(test, ane_h16_dmabuf_mmap(&dmabuf, &vma), -EINVAL);
+
+	exp.surface.cpu = stack_buf;
+	KUNIT_EXPECT_TRUE(test, IS_ERR(ane_h16_dmabuf_build_sgt(&d)));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(ane_h16_dmabuf_build_sgt(&d)), -EINVAL);
+	if (PAGE_SIZE == SZ_16K)
+		KUNIT_EXPECT_EQ(test, ane_h16_dmabuf_mmap(&dmabuf, &vma), -EINVAL);
 }
 
 static struct kunit_case ane_h16_accel_cases[] = {
@@ -1827,6 +1889,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_wake_rpm_handoff_test),
 	KUNIT_CASE(ane_h16_accel_register_teardown_test),
 	KUNIT_CASE(ane_h16_accel_unplug_with_open_file_test),
+	KUNIT_CASE(ane_h16_dmabuf_guard_test),
 	{}
 };
 

@@ -393,6 +393,8 @@ struct ane_h16_session {
 	struct mutex own_lock;
 	/* Serializing lock pointer (set to &own_lock by accel registration). */
 	struct mutex *lock;
+	/* Active DRM accel node for early unplug from .remove() / unbind. */
+	void *accel;
 	/* Serializes LOAD allocations performed outside lock (load_lock -> lock). */
 	struct mutex load_lock;
 	/* Generation of the last loaded program, and of the last one executed. */
