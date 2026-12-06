@@ -56,6 +56,7 @@
 	compatible = "apple,panel-k114", "apple,panel";
 	width-mm = <302>;
 	height-mm = <199>;
+	apple,min-brightness = <10>;
 };
 
 /* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
