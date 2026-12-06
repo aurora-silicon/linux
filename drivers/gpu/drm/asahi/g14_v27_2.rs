@@ -231,7 +231,6 @@ fn pmgr_gpu_busy_put() {
     unsafe { apple_pmgr_gpu_busy_put() };
 }
 
-/// The ASC control page and Fender operating-point page, kept mapped until the firmware is stopped.
 extern "C" {
     fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)
         -> core::ffi::c_int;
@@ -288,6 +287,7 @@ impl Drop for ClpcCap {
     }
 }
 
+/// The ASC control page and Fender operating-point page, kept mapped until the firmware is stopped.
 pub(crate) struct AscControl(*mut u8, *mut u8);
 // SAFETY: device register pages; accesses are single 32-bit MMIO operations.
 unsafe impl Send for AscControl {}
