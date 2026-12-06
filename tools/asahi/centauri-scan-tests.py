@@ -61,7 +61,15 @@ typedef uint64_t u64;
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define REPLY_SIZE 64
-#define STATS_CHIP_COUNTERS 1
+enum { STATS_CHIP_COUNTERS, STATS_TX_REPORT, STATS_FRAMES, STATS_PHY_DUMP, STATS_STA_INFO };
+#define DIV_ROUND_CLOSEST(n, d) (((n) + (d) / 2) / (d))
+#define SURVEY_INFO_IN_USE BIT(0)
+#define SURVEY_INFO_NOISE_DBM BIT(1)
+enum {
+	NL80211_STA_INFO_TX_FAILED = 6, NL80211_STA_INFO_TX_RETRIES,
+	NL80211_STA_INFO_BEACON_RX, NL80211_STA_INFO_TX_BITRATE,
+	NL80211_STA_INFO_RX_BITRATE, NL80211_STA_INFO_CHAIN_SIGNAL,
+};
 #define NL80211_BAND_2GHZ 0
 #define NL80211_BAND_5GHZ 1
 #define NL80211_BAND_6GHZ 2
@@ -91,13 +99,25 @@ struct net_device_stats {
 	u64 rx_bytes, tx_bytes, rx_packets, tx_packets;
 };
 struct net_device { struct net_device_stats stats; };
+struct rate_info { u32 legacy; };
+/* STATION_STATS */
+struct survey_info { struct ieee80211_channel *channel; u32 filled; s8 noise; };
+struct wiphy { struct centauri_t6050_wifi *wifi; };
+#define wiphy_priv(w) (&(w)->wifi)
 struct station_info {
+	struct rate_info txrate, rxrate;
+	u32 tx_failed, tx_retries, rx_beacon;
+	u8 chains;
+	s8 chain_signal[2];
 	u64 filled;
 	u32 connected_time;
 	u64 rx_bytes, tx_bytes, rx_packets, tx_packets;
 	s8 signal;
 };
 struct centauri_t6050_wifi {
+	struct centauri_t6050_station_stats st;
+	struct ieee80211_channel *connect_channel;
+	bool connected;
 	struct centauri_t6050 *control;
 	struct { u8 *bar; } a;
 	struct net_device *netdev;
@@ -176,17 +196,16 @@ static int command_reply(struct centauri_t6050_wifi *wifi, u32 id,
 	*reply_size = 0;
 	return 0;
 }
-/* The reports' parsing is not modelled; each one goes through stats_query(). */
-static void fill_station_stats(struct centauri_t6050_wifi *wifi,
-			       struct station_info *sinfo)
-{
-	size_t size;
+/* command_reply() returns an empty statistics report. */
+#define chip_sta_counters_read(...) false
+#define tx_rate_read(...) false
+#define beacon_stats_read(...) false
+#define phy_dump_read(reply, size, band, ...) ((void)(band), false)
+#define sta_info_noise_read(...) false
+#define stats_unusable(...) ((void)0)
 
-	(void)sinfo;
-	assert(wifi->lock);
-	stats_query(wifi, STATS_CHIP_COUNTERS, 2, 0, &size);
-	assert(!wifi->command_probe);
-}
+static int wifi_dump_survey(struct wiphy *wiphy, struct net_device *netdev,
+			    int idx, struct survey_info *survey);
 static int command(struct centauri_t6050_wifi *wifi, u32 id,
 		   const void *payload, size_t size)
 {
@@ -221,6 +240,31 @@ static void drain(struct centauri_t6050_wifi *wifi)
 			wifi->scans_done++;
 	}
 }
+static void check_cached_stats(void)
+{
+	struct station_info sinfo = {};
+	struct survey_info survey = {};
+	struct wiphy wiphy = { .wifi = g_wifi };
+	struct centauri_t6050_station_stats cached;
+	size_t size;
+
+	memcpy(&cached, &g_wifi->st, sizeof(cached));
+	mutex_lock(&g_wifi->lock);
+	assert(stats_query(g_wifi, STATS_CHIP_COUNTERS, 2, 0, &size) == -EBUSY);
+	fill_station(g_wifi, &sinfo);
+	mutex_unlock(&g_wifi->lock);
+	assert(!wifi_dump_survey(&wiphy, g_wifi->netdev, 0, &survey));
+	assert(sinfo.chains == 1 && sinfo.chain_signal[0] == -59);
+	assert(sinfo.tx_failed == 3 && sinfo.rx_beacon == 9);
+	assert(sinfo.txrate.legacy == 540 && sinfo.rxrate.legacy == 60);
+	assert((survey.filled & SURVEY_INFO_NOISE_DBM) && survey.noise == -95);
+	assert(!memcmp(&cached, &g_wifi->st, sizeof(cached)));
+	assert(link_queries == 0);
+	assert(stats_queries == 0);
+	assert(sinfo.filled & BIT_ULL(NL80211_STA_INFO_SIGNAL));
+	assert(sinfo.signal == -61);
+}
+
 static void usleep_range(unsigned long a, unsigned long b)
 {
 	(void)a; (void)b;
@@ -229,15 +273,7 @@ static void usleep_range(unsigned long a, unsigned long b)
 	/* Must not hold wifi->lock across scan wait sleeps. */
 	assert(!g_wifi->lock);
 	if (sleep_checks_station && !station_ran_in_sleep) {
-		struct station_info sinfo = {};
-
-		mutex_lock(&g_wifi->lock);
-		fill_station(g_wifi, &sinfo);
-		mutex_unlock(&g_wifi->lock);
-		assert(link_queries == 0);
-		assert(stats_queries == 0);
-		assert(sinfo.filled & BIT_ULL(NL80211_STA_INFO_SIGNAL));
-		assert(sinfo.signal == -61);
+		check_cached_stats();
 		station_ran_in_sleep = true;
 	}
 	if (sleep_sets_abort) {
@@ -272,7 +308,16 @@ static void reset_wifi(void)
 	wifi.control = &ctrl;
 	wifi.a.bar = fake_bar;
 	wifi.netdev = &ndev;
-	wifi.configured = true;
+	wifi.configured = wifi.connected = true;
+	wifi.connect_channel = &ch1;
+	wifi.st = (struct centauri_t6050_station_stats){
+		.session_valid = true, .chains = 1, .chain_signal = { -59 },
+		.tx_fail_valid = true, .tx_fail_base_valid = true, .tx_fail = 3,
+		.beacon_valid = true, .beacon_base_valid = true, .beacon_rx = 9,
+		.tx_rate_valid = true, .tx_rate.legacy = 540,
+		.rx_rate_valid = true, .rx_rate_kbps = 6000,
+		.phy_noise_valid = true, .phy_noise = -95,
+	};
 	req.n_channels = 1;
 	req.channels[0] = &ch1;
 	wifi.scan_request = &req;
@@ -306,8 +351,12 @@ int main(void)
 	mutex_unlock(&wifi.lock);
 	assert(sleep_calls >= 1 && station_ran_in_sleep && link_queries == 0);
 
-	/* Outside a scan, fill_station refreshes link status and statistics. */
 	wifi.scan_request = NULL;
+	wifi.transport_paused = true;
+	check_cached_stats();
+
+	/* The expired reports refresh as soon as the transport is available. */
+	wifi.transport_paused = false;
 	{
 		struct station_info sinfo = {};
 
@@ -315,7 +364,7 @@ int main(void)
 		fill_station(&wifi, &sinfo);
 		mutex_unlock(&wifi.lock);
 		assert(link_queries == 1 && sinfo.signal == -52);
-		assert(stats_queries == 1);
+		assert(stats_queries == 4);
 	}
 
 	/* 2. Scan abort sends 65537 and waits for 0x80000005 completion. */
@@ -822,13 +871,19 @@ def main():
     ).read_text()
     bt_src = (root / "drivers/bluetooth/btcentauri_t6050.c").read_text()
 
+    start = wifi_src.index("struct centauri_t6050_station_stats {")
+    wifi_prelude = WIFI_PRELUDE.replace(
+        "/* STATION_STATS */", wifi_src[start:wifi_src.index("};", start) + 2]
+    )
     wifi_prod = "\n\n".join(
         extract_fn(wifi_src, name)
         for name in (
             "scan_transport_stopped",
             "scan_stop_chunk",
             "scan_profile27",
-            "stats_query",
+            "stats_query", "stats_session", "stats_refresh_due",
+            "query_sta_counters", "query_tx_rate", "query_beacon_stats",
+            "query_phy_dump", "query_sta_noise", "fill_station_stats", "wifi_dump_survey",
             "fill_station",
         )
     )
@@ -848,7 +903,7 @@ def main():
                      "cen_io_work")
     )
 
-    wifi_variants = [("wifi-production", WIFI_PRELUDE + wifi_prod + WIFI_TESTS, 0, None)]
+    wifi_variants = [("wifi-production", wifi_prelude + wifi_prod + WIFI_TESTS, 0, None)]
     shared_variants = [
         ("shared-wifi-production", SHARED_WIFI_PRELUDE + shared_prod + SHARED_WIFI_TESTS, 0, None)
     ]
@@ -864,7 +919,7 @@ def main():
             ),
             (
                 "station-queries-fw-during-scan",
-                "if (!wifi->scan_request &&\n\t    time_after_eq(jiffies, wifi->station_signal_at + HZ))",
+                "if (stats_refresh_due(wifi, wifi->station_signal_at))",
                 "if (time_after_eq(jiffies, wifi->station_signal_at + HZ))",
                 "link_queries == 0",
             ),
@@ -872,7 +927,13 @@ def main():
                 "station-stats-during-scan",
                 "if (!wifi->configured || wifi->scan_request || wifi->command_failed ||",
                 "if (!wifi->configured || wifi->command_failed ||",
-                "stats_queries == 0",
+                "== -EBUSY",
+            ),
+            (
+                "survey-refresh-during-scan",
+                "!st->noise_valid && stats_refresh_due(wifi, st->phy_dump_at)",
+                "!st->noise_valid",
+                "survey.noise == -95",
             ),
             (
                 "timeout-skips-stop-wait",
@@ -897,7 +958,7 @@ def main():
             if old not in wifi_prod:
                 raise RuntimeError(f"missing pattern for {name}")
             wifi_variants.append(
-                (name, WIFI_PRELUDE + wifi_prod.replace(old, new, 1) + WIFI_TESTS,
+                (name, wifi_prelude + wifi_prod.replace(old, new, 1) + WIFI_TESTS,
                  -signal.SIGABRT, expected_msg)
             )
 
