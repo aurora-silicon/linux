@@ -215,7 +215,7 @@ static time64_t macsmc_rtc_test_now(struct kunit *test, struct macsmc_rtc_test *
 	int ret;
 
 	ret = macsmc_rtc_get_time(ctx->dev, &tm);
-	KUNIT_EXPECT_GE(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	if (ret < 0)
 		return S64_MIN;
 	return rtc_tm_to_time64(&tm);
@@ -303,13 +303,23 @@ static void macsmc_rtc_test_tick_negative(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_tick_offset(ctx),
 			((u64)-(1LL << RTC_SEC_SHIFT) - ctx->clkm) & RTC_TEST_MASK48);
 
-	KUNIT_EXPECT_GE(test, macsmc_rtc_get_time(ctx->dev, &tm), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_get_time(ctx->dev, &tm), 0);
 	KUNIT_EXPECT_EQ(test, tm.tm_year, 69);
 	KUNIT_EXPECT_EQ(test, tm.tm_mon, 11);
 	KUNIT_EXPECT_EQ(test, tm.tm_mday, 31);
 	KUNIT_EXPECT_EQ(test, tm.tm_hour, 23);
 	KUNIT_EXPECT_EQ(test, tm.tm_min, 59);
 	KUNIT_EXPECT_EQ(test, tm.tm_sec, 59);
+}
+
+/* An offset never written is not a time: reading it must fail. */
+static void macsmc_rtc_test_tick_unset(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, false, RTC_BYTES);
+	struct rtc_time tm;
+
+	ctx->clkm = 1234 * RTC_TEST_TICKS;
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_get_time(ctx->dev, &tm), -EINVAL);
 }
 
 /* Seconds offset: time = CLKM / 2^15 + offset, offset a LE64 at the cell. */
@@ -551,6 +561,7 @@ static struct kunit_case macsmc_rtc_test_cases[] = {
 	KUNIT_CASE(macsmc_rtc_test_tick_wrap),
 	KUNIT_CASE(macsmc_rtc_test_tick_set),
 	KUNIT_CASE(macsmc_rtc_test_tick_negative),
+	KUNIT_CASE(macsmc_rtc_test_tick_unset),
 	KUNIT_CASE(macsmc_rtc_test_secs_read),
 	KUNIT_CASE(macsmc_rtc_test_secs_unset),
 	KUNIT_CASE(macsmc_rtc_test_secs_short_cell),

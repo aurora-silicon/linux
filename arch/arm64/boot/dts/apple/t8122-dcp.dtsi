@@ -101,6 +101,7 @@
 		apple,bw-scratch = <&pmgr_dcp 0 5 0x908>;
 		/* The 14.x firmware runs once the PMP acknowledges this request. */
 		apple,pmp-report = <&pmp_report_disp>;
+		apple,display-power = <&dcp_power>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -116,6 +117,17 @@
 		reg = <0x2 0xd03d0000 0x0 0x4000>;
 		reg-names = "dcp-fw-pmgr";
 		#apple,bw-scratch-cells = <3>;
+	};
+
+	/*
+	 * Display power gates and PMGR power states for DCP and DCPext sleep
+	 * (DISP_CPU/FE/SYS and DISPEXT_CPU/FE/SYS).
+	 */
+	dcp_power: display-power@2d0724000 {
+		compatible = "apple,t8122-display-power";
+		reg = <0x2 0xd0724000 0x0 0x1000>,
+		      <0x2 0xd0700000 0x0 0x14000>;
+		reg-names = "pwrgate", "ps";
 	};
 
 	/*
@@ -181,6 +193,7 @@
 		clocks = <&clk_dispext0>;
 		/* Its first mode set completes only with this PMP request. */
 		apple,pmp-report = <&pmp_report_dispext>;
+		apple,display-power = <&dcp_power>;
 		apple,dcp-index = <1>;
 		status = "disabled";
 

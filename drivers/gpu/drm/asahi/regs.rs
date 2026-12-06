@@ -349,11 +349,11 @@ impl Resources<'_> {
             .expect("64-bit read failed!")
     }
 
-    /// The G14 Fender operating-point word: requested index in bits 3:0, request pending in
-    /// bit 4. Sampled while the firmware holds the GPU powered.
+    /// ID register +0x18: per-cluster engine counts in nibble pairs (see
+    /// `g14_v27_2_abi::g14x_kick_masks`).
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-    pub(crate) fn operating_point(&self) -> u32 {
-        self.sgx_read32::<0xd01000>()
+    pub(crate) fn id_unk18(&self) -> u32 {
+        self.sgx_read32::<ID_UNK18>()
     }
 
     /// Initialize the MMIO registers for the GPU.
@@ -705,6 +705,18 @@ impl G17Resources {
         }
         let sgx = self.sgx.try_access().ok_or(ENODEV)?;
         Self::write_m5_submission(&*sgx, submission)
+    }
+
+    /// Whether the SGX host register block currently reports powered cores.
+    /// The ordered MMIO read on the same SGX view also guarantees preceding
+    /// [`Self::submit_m5_work`] writes reached SGX before the caller re-checks
+    /// hardware completion stamps.
+    pub(crate) fn m5_host_powered(&self) -> Result<bool> {
+        if crate::g17::J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        Ok((&*sgx).as_view().try_read32(G17_HOST_IRQ_SUMMARY)? & G17_HOST_POWERED != 0)
     }
 
     /// [`Self::submit_m5_work`] with core gating held off across the transaction, reading the

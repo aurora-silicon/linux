@@ -283,3 +283,20 @@
 		/* 6: DP1 */
 	};
 };
+
+/* Keep die-0 ATC common domains always-on across all T6022 boards. */
+&ps_atc0_common {
+	apple,always-on;
+};
+
+&ps_atc1_common {
+	apple,always-on;
+};
+
+&ps_atc2_common {
+	apple,always-on;
+};
+
+&ps_atc3_common {
+	apple,always-on;
+};

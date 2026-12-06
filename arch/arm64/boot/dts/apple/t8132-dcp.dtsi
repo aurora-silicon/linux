@@ -16,6 +16,14 @@
 		dcp = &dcp;
 		disp0 = &display;
 	};
+
+	/* The scanout frontend; it has no registers of its own. */
+	display: display-subsystem {
+		compatible = "apple,t8132-display-subsystem", "apple,t8132-display-diagnostics";
+		iommus = <&disp0_dart 0>;
+		dma-noncoherent;
+		status = "disabled";
+	};
 };
 
 &soc {
@@ -90,13 +98,5 @@
 		reg = <0x3 0x82820000 0x0 0x8>;
 		reg-names = "dcp-bw-scratch";
 		#apple,bw-scratch-cells = <3>;
-	};
-
-	/* The scanout frontend; it has no registers of its own. */
-	display: display-subsystem {
-		compatible = "apple,t8132-display-subsystem", "apple,t8132-display-diagnostics";
-		iommus = <&disp0_dart 0>;
-		dma-noncoherent;
-		status = "disabled";
 	};
 };
