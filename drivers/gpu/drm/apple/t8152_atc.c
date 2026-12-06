@@ -21,7 +21,6 @@
  * the PHY is powered down, and a bootloader display's PHY stays on with it.
  */
 
-#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -32,6 +31,13 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/phy/phy.h>
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/static_stub.h>
+#define atc_kunit_redirect(...) KUNIT_STATIC_STUB_REDIRECT(__VA_ARGS__)
+#else
+#define atc_kunit_redirect(...) do { } while (0)
+#endif
 
 #include "dptxep.h"
 #include "t8152_display.h"
@@ -81,8 +87,15 @@ struct t8152_atc_port {
 	u32 hpd_seq;
 };
 
+struct t8152_atc_owners {
+	/* Serializes claims on the shared ATC ports. */
+	struct mutex lock;
+	struct device *owner[4];
+};
+
 struct t8152_atc {
 	struct device *dev;
+	struct t8152_atc_owners *owners;
 	struct t8152_aux aux;
 	struct t8152_atc_port port[4];
 	unsigned int nports;
@@ -91,13 +104,19 @@ struct t8152_atc {
 };
 
 /* J873 has one display crossbar. Claims outlive firmware PHY power cycles. */
-static DEFINE_MUTEX(atc_owner_lock);
-static struct device *atc_owner[4];
+static struct t8152_atc_owners atc_owners_live = {
+	.lock = __MUTEX_INITIALIZER(atc_owners_live.lock),
+};
 /* The bootloader's link from the main DCP, read once: t8152_atc_boot_link(). */
 static bool atc_boot_read;
 static int atc_boot_link;
 /* All three DCPs borrow the same AP AUX controller for EDID reads. */
 static DEFINE_MUTEX(atc_aux_lock);
+
+static struct t8152_atc_owners *atc_get_owners(const struct t8152_atc *atc)
+{
+	return atc->owners ?: &atc_owners_live;
+}
 
 static struct t8152_atc_port *atc_cur(struct t8152_display *disp)
 {
@@ -124,44 +143,44 @@ static bool atc_dp_register(struct t8152_atc_port *atc, u32 offset)
 
 static u32 atc_readl(struct t8152_atc_port *atc, u32 offset)
 {
-	KUNIT_STATIC_STUB_REDIRECT(atc_readl, atc, offset);
+	atc_kunit_redirect(atc_readl, atc, offset);
 	return readl(atc->base + offset);
 }
 
 static void atc_writel(struct t8152_atc_port *atc, u32 offset, u32 value)
 {
-	KUNIT_STATIC_STUB_REDIRECT(atc_writel, atc, offset, value);
+	atc_kunit_redirect(atc_writel, atc, offset, value);
 	writel(value, atc->base + offset);
 }
 
 static int atc_phy_power_on(struct phy *phy)
 {
-	KUNIT_STATIC_STUB_REDIRECT(atc_phy_power_on, phy);
+	atc_kunit_redirect(atc_phy_power_on, phy);
 	return phy_power_on(phy);
 }
 
 static int atc_phy_power_off(struct phy *phy)
 {
-	KUNIT_STATIC_STUB_REDIRECT(atc_phy_power_off, phy);
+	atc_kunit_redirect(atc_phy_power_off, phy);
 	return phy_power_off(phy);
 }
 
 static int atc_phy_set_mode_ext(struct phy *phy, enum phy_mode mode, int submode)
 {
-	KUNIT_STATIC_STUB_REDIRECT(atc_phy_set_mode_ext, phy, mode, submode);
+	atc_kunit_redirect(atc_phy_set_mode_ext, phy, mode, submode);
 	return phy_set_mode_ext(phy, mode, submode);
 }
 
 static int atc_typec_sink(struct t8152_display *disp, u32 index, bool *flipped,
 			  u32 *lanes)
 {
-	KUNIT_STATIC_STUB_REDIRECT(atc_typec_sink, disp, index, flipped, lanes);
+	atc_kunit_redirect(atc_typec_sink, disp, index, flipped, lanes);
 	return t8152_typec_sink(disp, index, flipped, lanes);
 }
 
 static u32 atc_typec_hpd_seq(struct t8152_display *disp, u32 index)
 {
-	KUNIT_STATIC_STUB_REDIRECT(atc_typec_hpd_seq, disp, index);
+	atc_kunit_redirect(atc_typec_hpd_seq, disp, index);
 	return t8152_typec_hpd_seq(disp, index);
 }
 
@@ -314,7 +333,7 @@ static int atc_dp_stop(struct t8152_display *disp, struct t8152_atc_port *atc)
 {
 	u32 reg;
 
-	KUNIT_STATIC_STUB_REDIRECT(atc_dp_stop, disp, atc);
+	atc_kunit_redirect(atc_dp_stop, disp, atc);
 	atc_route_stop(disp, atc);
 	atc_update(atc, ATC_CLKSW_SELECT, ATC_CLKSW_PCLK1_SEL | ATC_CLKSW_PCLK1_MODE,
 		   ATC_CLKSW_PCLK1_OFF);
@@ -363,7 +382,7 @@ static int atc_dp_start(struct t8152_display *disp, struct t8152_atc_port *atc, 
 	u32 reg;
 	int ret;
 
-	KUNIT_STATIC_STUB_REDIRECT(atc_dp_start, disp, atc, r);
+	atc_kunit_redirect(atc_dp_start, disp, atc, r);
 	if (readl(atc->dp_clock) & BIT(30))
 		return -EBUSY;
 	if (!r) {
@@ -497,10 +516,12 @@ static int atc_power_down_common(struct t8152_display *disp,
 /* Cold start: the PHY's power, the common block and AUX, then the lanes at HBR. */
 static int atc_activate(struct t8152_display *disp)
 {
-	struct t8152_atc_port *atc = atc_cur(disp);
+	struct t8152_atc *ctrl = disp->phy_priv;
+	struct t8152_atc_owners *owners = atc_get_owners(ctrl);
+	struct t8152_atc_port *atc = ctrl->cur;
 	int ret;
 
-	if (READ_ONCE(atc_owner[atc->index]) != disp->dev)
+	if (READ_ONCE(owners->owner[atc->index]) != disp->dev)
 		return -EBUSY;
 	if (atc->active)
 		return 0;
@@ -584,7 +605,9 @@ fail:
 /* Power the PHY down, its power included. */
 static int atc_deactivate(struct t8152_display *disp)
 {
-	struct t8152_atc_port *atc = atc_cur(disp);
+	struct t8152_atc *ctrl = disp->phy_priv;
+	struct t8152_atc_owners *owners = atc_get_owners(ctrl);
+	struct t8152_atc_port *atc = ctrl->cur;
 	int ret;
 
 	if (!atc->active)
@@ -605,9 +628,9 @@ static int atc_deactivate(struct t8152_display *disp)
 		u32 lanes;
 
 		if (!atc_typec_sink(disp, atc->index, &flipped, &lanes)) {
-			guard(mutex)(&atc_owner_lock);
-			if (atc_owner[atc->index] == disp->dev)
-				WRITE_ONCE(atc_owner[atc->index], NULL);
+			guard(mutex)(&owners->lock);
+			if (owners->owner[atc->index] == disp->dev)
+				WRITE_ONCE(owners->owner[atc->index], NULL);
 		}
 	}
 	dev_info(disp->dev, "ATC%u: powered down: %d\n", atc->index, ret);
@@ -756,11 +779,13 @@ out:
 static void atc_release_pending_next_locked(struct t8152_display *disp,
 					    struct t8152_atc *atc)
 {
-	lockdep_assert_held(&atc_owner_lock);
+	struct t8152_atc_owners *owners = atc_get_owners(atc);
+
+	lockdep_assert_held(&owners->lock);
 
 	if (atc->next && atc->next != atc->cur && !atc->next->active &&
-	    atc_owner[atc->next->index] == disp->dev)
-		WRITE_ONCE(atc_owner[atc->next->index], NULL);
+	    owners->owner[atc->next->index] == disp->dev)
+		WRITE_ONCE(owners->owner[atc->next->index], NULL);
 	atc->next = atc->cur;
 }
 
@@ -771,12 +796,13 @@ static void atc_release_pending_next_locked(struct t8152_display *disp,
 static int atc_detect(struct t8152_display *disp, bool *flipped)
 {
 	struct t8152_atc *atc = disp->phy_priv;
+	struct t8152_atc_owners *owners = atc_get_owners(atc);
 	int ret = 0;
 
-	mutex_lock(&atc_owner_lock);
+	mutex_lock(&owners->lock);
 	atc_release_pending_next_locked(disp, atc);
 	/* Keep a monitor on its controller, including while userspace blanks it. */
-	if (atc_owner[atc->cur->index] == disp->dev) {
+	if (owners->owner[atc->cur->index] == disp->dev) {
 		ret = atc_typec_sink(disp, atc->cur->index, flipped,
 				     &atc->cur->next_lanes);
 		/* The plug changed: a new sink */
@@ -796,15 +822,15 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 			goto out;
 		/* Unplug powers down in KMS; release on the next poll. */
 		if (!atc->cur->active)
-			WRITE_ONCE(atc_owner[atc->cur->index], NULL);
+			WRITE_ONCE(owners->owner[atc->cur->index], NULL);
 	}
 	for (unsigned int i = 0; i < atc->nports; i++) {
 		struct t8152_atc_port *port = &atc->port[i];
 
-		if (atc_owner[port->index] ||
+		if (owners->owner[port->index] ||
 		    atc_typec_sink(disp, port->index, flipped, &port->next_lanes) <= 0)
 			continue;
-		WRITE_ONCE(atc_owner[port->index], disp->dev);
+		WRITE_ONCE(owners->owner[port->index], disp->dev);
 		port->hpd_seq = atc_typec_hpd_seq(disp, port->index);
 		atc->next = port;
 		disp->hpd = 0;
@@ -813,7 +839,7 @@ static int atc_detect(struct t8152_display *disp, bool *flipped)
 		break;
 	}
 out:
-	mutex_unlock(&atc_owner_lock);
+	mutex_unlock(&owners->lock);
 	return ret;
 }
 
@@ -824,6 +850,7 @@ out:
 static int atc_select(struct t8152_display *disp)
 {
 	struct t8152_atc *atc = disp->phy_priv;
+	struct t8152_atc_owners *owners = atc_get_owners(atc);
 	struct t8152_atc_port *port = atc->next;
 	int ret;
 
@@ -834,10 +861,10 @@ static int atc_select(struct t8152_display *disp)
 		if (ret)
 			return ret;
 	}
-	mutex_lock(&atc_owner_lock);
-	if (atc_owner[atc->cur->index] == disp->dev)
-		WRITE_ONCE(atc_owner[atc->cur->index], NULL);
-	mutex_unlock(&atc_owner_lock);
+	mutex_lock(&owners->lock);
+	if (owners->owner[atc->cur->index] == disp->dev)
+		WRITE_ONCE(owners->owner[atc->cur->index], NULL);
+	mutex_unlock(&owners->lock);
 	dev_info(disp->dev, "USB-C display on ATC%u now, was ATC%u\n",
 		 port->index, atc->cur->index);
 	atc->cur = port;
@@ -852,14 +879,15 @@ static int atc_select(struct t8152_display *disp)
 bool t8152_atc_release(struct t8152_display *disp)
 {
 	struct t8152_atc *atc = disp->phy_priv;
+	struct t8152_atc_owners *owners = atc_get_owners(atc);
 	struct t8152_atc_port *cur = atc->cur;
 
 	if (cur->active)
 		return false;
-	guard(mutex)(&atc_owner_lock);
+	guard(mutex)(&owners->lock);
 	atc_release_pending_next_locked(disp, atc);
-	if (atc_owner[cur->index] == disp->dev)
-		WRITE_ONCE(atc_owner[cur->index], NULL);
+	if (owners->owner[cur->index] == disp->dev)
+		WRITE_ONCE(owners->owner[cur->index], NULL);
 	return true;
 }
 
@@ -947,7 +975,8 @@ static int atc_port_init(struct t8152_display *disp, struct t8152_atc *atc,
 		return 0;
 	}
 	/* A different DCP may already be driving this port. */
-	if (atc_owner[port->index] || !atc_routed(port->base, disp->dp_source))
+	if (atc_get_owners(atc)->owner[port->index] ||
+	    !atc_routed(port->base, disp->dp_source))
 		return 0;
 	cfg = readl(port->base + ATC_CFG);
 	port->active = atc_link_up(cfg);
@@ -1030,7 +1059,7 @@ int t8152_atc_boot_link(struct device *dev)
 	struct device_node *np = ports ?: dev->of_node;
 	bool children = false;
 
-	guard(mutex)(&atc_owner_lock);
+	guard(mutex)(&atc_owners_live.lock);
 	if (atc_boot_read)
 		return atc_boot_link;
 	atc_boot_read = true;
@@ -1074,19 +1103,22 @@ static void atc_power_off_ports(struct device *dev, struct t8152_atc *atc)
 static void atc_devm_release(void *data)
 {
 	struct t8152_atc *atc = data;
+	struct t8152_atc_owners *owners = atc_get_owners(atc);
 
 	atc_power_off_ports(atc->dev, atc);
 
-	scoped_guard(mutex, &atc_owner_lock) {
-		for (unsigned int i = 0; i < ARRAY_SIZE(atc_owner); i++)
-			if (atc_owner[i] == atc->dev)
-				WRITE_ONCE(atc_owner[i], NULL);
+	scoped_guard(mutex, &owners->lock) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(owners->owner); i++)
+			if (owners->owner[i] == atc->dev)
+				WRITE_ONCE(owners->owner[i], NULL);
 	}
 }
 
 static void atc_adopt_locked(struct t8152_display *disp, struct t8152_atc *atc)
 {
-	lockdep_assert_held(&atc_owner_lock);
+	struct t8152_atc_owners *owners = atc_get_owners(atc);
+
+	lockdep_assert_held(&owners->lock);
 
 	atc->dev = disp->dev;
 	/* Only adopt a bootloader route belonging to this DCP. */
@@ -1094,7 +1126,7 @@ static void atc_adopt_locked(struct t8152_display *disp, struct t8152_atc *atc)
 	for (unsigned int i = 0; i < atc->nports; i++) {
 		if (atc->port[i].active) {
 			atc->cur = &atc->port[i];
-			WRITE_ONCE(atc_owner[atc->cur->index], disp->dev);
+			WRITE_ONCE(owners->owner[atc->cur->index], disp->dev);
 			break;
 		}
 	}
@@ -1148,7 +1180,8 @@ int t8152_atc_init(struct t8152_display *disp)
 	if (!atc->aux.ps)
 		atc->aux.regs = NULL;
 
-	scoped_guard(mutex, &atc_owner_lock) {
+	atc->owners = &atc_owners_live;
+	scoped_guard(mutex, &atc->owners->lock) {
 		/* One child per USB-C port, or the node itself for ATC3 alone. */
 		for_each_child_of_node_scoped(np, child) {
 			if (!of_property_present(child, "apple,dfp-endpoint"))
@@ -1180,6 +1213,7 @@ int t8152_atc_init(struct t8152_display *disp)
 #include <kunit/test.h>
 
 struct t8152_atc_test_ctx {
+	struct t8152_atc_owners owners;
 	u32 reg_cfg;
 	u32 reg_cfg_status;
 	u32 reg_cfg_8;
@@ -1326,38 +1360,15 @@ static int atc_test_dp_stop(struct t8152_display *disp,
 	return 0;
 }
 
-static void atc_test_restore_owners(void *data)
-{
-	struct device **saved = data;
-
-	guard(mutex)(&atc_owner_lock);
-	for (unsigned int i = 0; i < ARRAY_SIZE(atc_owner); i++)
-		WRITE_ONCE(atc_owner[i], saved[i]);
-}
-
 static struct t8152_atc_test_ctx *atc_test_setup(struct kunit *test)
 {
 	struct t8152_atc_test_ctx *ctx;
-	struct device **saved;
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	mutex_init(&ctx->owners.lock);
 	ctx->reg_cfg = 4;
 	test->priv = ctx;
-
-	saved = kunit_kcalloc(test, ARRAY_SIZE(atc_owner), sizeof(*saved),
-			      GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, saved);
-	scoped_guard(mutex, &atc_owner_lock) {
-		for (unsigned int i = 0; i < ARRAY_SIZE(atc_owner); i++) {
-			saved[i] = atc_owner[i];
-			WRITE_ONCE(atc_owner[i], NULL);
-		}
-	}
-	KUNIT_ASSERT_EQ(test,
-			kunit_add_action_or_reset(test, atc_test_restore_owners,
-						  saved),
-			0);
 
 	kunit_activate_static_stub(test, atc_readl, atc_test_readl);
 	kunit_activate_static_stub(test, atc_writel, atc_test_writel);
@@ -1390,6 +1401,7 @@ static void t8152_atc_unbind_releases_owner_and_phy_test(struct kunit *test)
 
 	atc1 = devm_kzalloc(dev1, sizeof(*atc1), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, atc1);
+	atc1->owners = &ctx->owners;
 	atc1->nports = 2;
 	atc1->port[0].index = 0;
 	atc1->port[0].dfp = 0;
@@ -1400,10 +1412,10 @@ static void t8152_atc_unbind_releases_owner_and_phy_test(struct kunit *test)
 	atc1->port[1].lanes = 4;
 	disp1.dev = dev1;
 
-	scoped_guard(mutex, &atc_owner_lock)
+	scoped_guard(mutex, &ctx->owners.lock)
 		atc_adopt_locked(&disp1, atc1);
 	KUNIT_ASSERT_EQ(test, atc_finish_init(&disp1, atc1), 0);
-	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(atc_owner[0]), dev1);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(ctx->owners.owner[0]), dev1);
 
 	/* Simulate HDMI temporarily replacing disp->phy_priv before unbind. */
 	disp1.on_hdmi = true;
@@ -1412,13 +1424,14 @@ static void t8152_atc_unbind_releases_owner_and_phy_test(struct kunit *test)
 	/* Real driver unbind triggers devres_release_all(dev1). */
 	kunit_device_unregister(test, dev1);
 
-	KUNIT_EXPECT_NULL(test, READ_ONCE(atc_owner[0]));
+	KUNIT_EXPECT_NULL(test, READ_ONCE(ctx->owners.owner[0]));
 	KUNIT_EXPECT_EQ(test, ctx->phy_mode_invalid_calls, 1);
 	KUNIT_EXPECT_EQ(test, ctx->phy_power_off_calls, 1);
 
 	/* Another DCP must now be able to claim port 0 without lockout. */
 	atc2 = kunit_kzalloc(test, sizeof(*atc2), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, atc2);
+	atc2->owners = &ctx->owners;
 	atc2->nports = 2;
 	atc2->port[0].index = 0;
 	atc2->port[1].index = 1;
@@ -1429,7 +1442,7 @@ static void t8152_atc_unbind_releases_owner_and_phy_test(struct kunit *test)
 	ctx->sink[0] = 1;
 
 	KUNIT_EXPECT_EQ(test, atc_detect(&disp2, &flipped), 1);
-	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(atc_owner[0]), dev2);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(ctx->owners.owner[0]), dev2);
 }
 
 static void t8152_atc_pending_next_owner_release_test(struct kunit *test)
@@ -1448,6 +1461,7 @@ static void t8152_atc_pending_next_owner_release_test(struct kunit *test)
 
 	atc0 = kunit_kzalloc(test, sizeof(*atc0), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, atc0);
+	atc0->owners = &ctx->owners;
 	atc0->nports = 2;
 	atc0->port[0].index = 0;
 	atc0->port[1].index = 1;
@@ -1458,6 +1472,7 @@ static void t8152_atc_pending_next_owner_release_test(struct kunit *test)
 
 	atc1 = kunit_kzalloc(test, sizeof(*atc1), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, atc1);
+	atc1->owners = &ctx->owners;
 	atc1->nports = 2;
 	atc1->port[0].index = 0;
 	atc1->port[1].index = 1;
@@ -1470,20 +1485,20 @@ static void t8152_atc_pending_next_owner_release_test(struct kunit *test)
 	ctx->sink[1] = 1;
 	KUNIT_EXPECT_EQ(test, atc_detect(&disp0, &flipped), 1);
 	KUNIT_EXPECT_PTR_EQ(test, atc0->next, &atc0->port[1]);
-	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(atc_owner[1]), dev0);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(ctx->owners.owner[1]), dev0);
 
 	ctx->sink[1] = 0;
 	KUNIT_EXPECT_EQ(test, atc_detect(&disp0, &flipped), 0);
-	KUNIT_EXPECT_NULL(test, READ_ONCE(atc_owner[1]));
+	KUNIT_EXPECT_NULL(test, READ_ONCE(ctx->owners.owner[1]));
 
 	/* A second DCP can claim port 1 once a sink returns. */
 	ctx->sink[1] = 1;
 	KUNIT_EXPECT_EQ(test, atc_detect(&disp1, &flipped), 1);
-	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(atc_owner[1]), dev1);
+	KUNIT_EXPECT_PTR_EQ(test, READ_ONCE(ctx->owners.owner[1]), dev1);
 
 	/* Case B: t8152_atc_release() before select() must release pending next too. */
 	KUNIT_EXPECT_TRUE(test, t8152_atc_release(&disp1));
-	KUNIT_EXPECT_NULL(test, READ_ONCE(atc_owner[1]));
+	KUNIT_EXPECT_NULL(test, READ_ONCE(ctx->owners.owner[1]));
 	KUNIT_EXPECT_PTR_EQ(test, atc1->next, atc1->cur);
 }
 
@@ -1500,6 +1515,7 @@ static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 
 	atc = kunit_kzalloc(test, sizeof(*atc), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, atc);
+	atc->owners = &ctx->owners;
 	atc->nports = 1;
 	atc->port[0].index = 0;
 	atc->port[0].lanes = 4;
@@ -1509,8 +1525,8 @@ static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 	atc->next = atc->cur;
 	disp.dev = dev;
 	disp.phy_priv = atc;
-	scoped_guard(mutex, &atc_owner_lock)
-		WRITE_ONCE(atc_owner[0], dev);
+	scoped_guard(mutex, &ctx->owners.lock)
+		WRITE_ONCE(ctx->owners.owner[0], dev);
 
 	/* Subcase 1: atc_dp_start() fails once; must roll back active & PHY power. */
 	ctx->dp_start_fail_once = -ETIMEDOUT;
@@ -1532,8 +1548,8 @@ static void t8152_atc_activate_failure_rollback_test(struct kunit *test)
 	/* Bring down cleanly, then test Subcase 2: phy_set_mode_ext() fails. */
 	KUNIT_EXPECT_EQ(test, atc_deactivate(&disp), 0);
 	KUNIT_EXPECT_FALSE(test, atc->port[0].active);
-	scoped_guard(mutex, &atc_owner_lock)
-		WRITE_ONCE(atc_owner[0], dev);
+	scoped_guard(mutex, &ctx->owners.lock)
+		WRITE_ONCE(ctx->owners.owner[0], dev);
 
 	ctx->phy_mode_dp_ret = -EIO;
 	KUNIT_EXPECT_EQ(test, atc_activate(&disp), -EIO);
