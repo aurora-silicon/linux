@@ -219,15 +219,16 @@ static int edac_test_init(struct kunit *test)
 }
 
 static const char *const edac_test_error_compatibles[] = {
-	"apple,t6000-error-handler",
+	"apple,t6000-error-handler", "apple,t6030-error-handler",
 	"apple,t6041-error-handler", "apple,t8103-error-handler",
-	"apple,t8112-error-handler", "apple,t8132-error-handler",
-	"apple,t8140-error-handler",
+	"apple,t8112-error-handler", "apple,t8122-error-handler",
+	"apple,t8132-error-handler", "apple,t8140-error-handler",
 };
 
 static const char *const edac_test_event_compatibles[] = {
-	"apple,t6000-event-log",
-	"apple,t6041-event-log", "apple,t8112-event-log",
+	"apple,t6000-event-log", "apple,t6030-event-log",
+	"apple,t6031-event-log", "apple,t6041-event-log",
+	"apple,t8112-event-log", "apple,t8122-event-log",
 	"apple,t8132-event-log", "apple,t8140-event-log",
 };
 
@@ -282,6 +283,71 @@ static void edac_test_source_t6041(struct kunit *test)
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++)
 		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
+}
+
+static void edac_test_source_t6030(struct kunit *test)
+{
+	static const struct {
+		unsigned int index;
+		const char *name;
+	} cases[] = {
+		{ 0, "sep" }, { 7, "sep" },
+		{ 8, NULL }, { 9, NULL }, /* AMCC */
+		{ 10, "ioa" }, { 13, "ioa" },
+		{ 14, NULL }, { 37, NULL }, /* DCS */
+		{ 38, "ni0" }, { 44, "ni6" }, { 50, "ni12" },
+		{ 51, NULL }, { 53, NULL }, /* NSC/NSI */
+		{ 54, NULL }, { UINT_MAX, NULL },
+	};
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t6030-error-handler");
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
+}
+
+static void edac_test_source_t8122(struct kunit *test)
+{
+	static const struct {
+		unsigned int index;
+		const char *name;
+	} cases[] = {
+		{ 0, "sep" }, { 7, "sep" },
+		{ 8, NULL }, { 9, NULL }, /* AMCC */
+		{ 10, "ioa" }, { 11, "ioa" },
+		{ 12, NULL }, { 27, NULL }, /* DCS */
+		{ 28, "ni0" }, { 32, "ni4" }, { 36, "ni8" },
+		{ 37, NULL }, { 38, NULL }, /* NSC/NSI */
+		{ 39, NULL }, { UINT_MAX, NULL },
+	};
+	const struct apple_soc_edac_hw *hw =
+		edac_test_hw(test, "apple,t8122-error-handler");
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		edac_test_expect_source(test, hw, cases[i].index, cases[i].name);
+}
+
+static void edac_test_has_irq(struct kunit *test)
+{
+	struct apple_soc_edac_irq irqs[6] = {
+		[0] = { .source = "sep", .irq = 100 },
+		[2] = { .source = NULL, .irq = 101 },
+		[3] = { .source = "sep", .irq = 102 },
+		[5] = { .source = "ioa", .irq = 103 },
+	};
+	struct apple_soc_edac edac = { .irqs = irqs };
+
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_has_irq(&edac, 0, 100));
+	KUNIT_EXPECT_TRUE(test, apple_soc_edac_has_irq(&edac, 4, 100));
+	KUNIT_EXPECT_TRUE(test, apple_soc_edac_has_irq(&edac, 4, 102));
+	/* Unclaimed entries do not shadow a later claimed IRQ. */
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_has_irq(&edac, 4, 101));
+	/* Entries at or past @count are not inspected. */
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_has_irq(&edac, 3, 102));
+	KUNIT_EXPECT_FALSE(test, apple_soc_edac_has_irq(&edac, 5, 103));
+	KUNIT_EXPECT_TRUE(test, apple_soc_edac_has_irq(&edac, 6, 103));
 }
 
 static void edac_test_source_t8132(struct kunit *test)
@@ -444,7 +510,7 @@ static void edac_test_of_match(struct kunit *test)
 				    "%s", id->compatible);
 		n++;
 	}
-	KUNIT_EXPECT_EQ(test, n, 11U);
+	KUNIT_EXPECT_EQ(test, n, 16U);
 }
 
 static bool edac_test_t6041(struct edac_test_ctx *ctx, bool *error,
@@ -708,11 +774,16 @@ static void edac_test_irq_no_status(struct kunit *test)
 		{ "apple,t6041-error-handler", 3 },		/* sep */
 		{ "apple,t6041-error-handler", 27 },	/* sram */
 		{ "apple,t6000-error-handler", 33 },	/* ni0, no status on T6000 */
+		{ "apple,t6030-error-handler", 38 },	/* ni0, no status on T6030 */
 		{ "apple,t8103-error-handler", 2 },		/* sep */
 		{ "apple,t8112-error-handler", 2 },		/* sep */
+		{ "apple,t8122-error-handler", 28 },	/* ni0, no status on T8122 */
 		{ "apple,t8132-error-handler", 20 },	/* ni0, no status on T8132 */
 		{ "apple,t8140-error-handler", 24 },	/* nsi */
 		{ "apple,t6000-event-log", 0 },
+		{ "apple,t6030-event-log", 25 },
+		{ "apple,t6031-event-log", 25 },
+		{ "apple,t8122-event-log", 12 },
 		{ "apple,t8132-event-log", 11 },
 		{ "apple,t8140-event-log", 8 },
 	};
@@ -1664,7 +1735,10 @@ static struct kunit_case apple_soc_edac_test_cases[] = {
 	KUNIT_CASE(edac_test_irq_wake_window_closes),
 	KUNIT_CASE(edac_test_open_wake_windows),
 	KUNIT_CASE(edac_test_source_edges),
+	KUNIT_CASE(edac_test_source_t6030),
+	KUNIT_CASE(edac_test_source_t8122),
 	KUNIT_CASE(edac_test_source_t8132),
+	KUNIT_CASE(edac_test_has_irq),
 	KUNIT_CASE(edac_test_tables),
 	KUNIT_CASE(edac_test_t6041_status_lines),
 	KUNIT_CASE(edac_test_t8140_ni_table),

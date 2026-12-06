@@ -88,6 +88,52 @@ static const struct apple_soc_edac_range t8112_error_ranges[] = {
 };
 
 /*
+ * T6030: eight SEP lines (0-7, indices 3 and 4 share AIC IRQ 373),
+ * two AMCC lines (8-9), four IOA lines (10-13), twenty-four DCS lines
+ * (14-37), thirteen NI lines (38-50) and three NSC/NSI lines (51-53).
+ * PMGR has no interrupt line on this SoC. AMCC, DCS, NSC and NSI stay
+ * unclaimed, matching the T6000 and T6041 policy.
+ */
+static const struct apple_soc_edac_range t6030_error_ranges[] = {
+	{ 0, 8, "sep" },
+	{ 10, 4, "ioa" },
+	{ 38, 1, "ni0" },
+	{ 39, 1, "ni1" },
+	{ 40, 1, "ni2" },
+	{ 41, 1, "ni3" },
+	{ 42, 1, "ni4" },
+	{ 43, 1, "ni5" },
+	{ 44, 1, "ni6" },
+	{ 45, 1, "ni7" },
+	{ 46, 1, "ni8" },
+	{ 47, 1, "ni9" },
+	{ 48, 1, "ni10" },
+	{ 49, 1, "ni11" },
+	{ 50, 1, "ni12" },
+};
+
+/*
+ * T8122: eight SEP lines (0-7, indices 3 and 4 share AIC IRQ 325),
+ * two AMCC lines (8-9), two IOA lines (10-11), sixteen DCS lines (12-27),
+ * nine NI lines (28-36) and two NSC/NSI lines (37-38). PMGR has no
+ * interrupt line on this SoC. AMCC, DCS, NSC and NSI stay unclaimed,
+ * matching the T6000 and T6041 policy.
+ */
+static const struct apple_soc_edac_range t8122_error_ranges[] = {
+	{ 0, 8, "sep" },
+	{ 10, 2, "ioa" },
+	{ 28, 1, "ni0" },
+	{ 29, 1, "ni1" },
+	{ 30, 1, "ni2" },
+	{ 31, 1, "ni3" },
+	{ 32, 1, "ni4" },
+	{ 33, 1, "ni5" },
+	{ 34, 1, "ni6" },
+	{ 35, 1, "ni7" },
+	{ 36, 1, "ni8" },
+};
+
+/*
  * T8132: nine SEP lines (0-8), one PMGR line (9), two AMCC lines (10-11),
  * eight DCS lines (12-19), ten NI lines (20-29) and four NSI lines (30-33).
  * AMCC, DCS and NSI stay unclaimed, matching the T6041 policy.
@@ -136,6 +182,12 @@ static const struct apple_soc_edac_hw t6000_error_hw = {
 	.num_irqs = 76,
 };
 
+static const struct apple_soc_edac_hw t6030_error_hw = {
+	.ranges = t6030_error_ranges,
+	.nranges = ARRAY_SIZE(t6030_error_ranges),
+	.num_irqs = 54,
+};
+
 static const struct apple_soc_edac_hw t6041_error_hw = {
 	.ranges = t6041_error_ranges,
 	.nranges = ARRAY_SIZE(t6041_error_ranges),
@@ -153,6 +205,12 @@ static const struct apple_soc_edac_hw t8112_error_hw = {
 	.ranges = t8112_error_ranges,
 	.nranges = ARRAY_SIZE(t8112_error_ranges),
 	.num_irqs = 19,
+};
+
+static const struct apple_soc_edac_hw t8122_error_hw = {
+	.ranges = t8122_error_ranges,
+	.nranges = ARRAY_SIZE(t8122_error_ranges),
+	.num_irqs = 39,
 };
 
 static const struct apple_soc_edac_hw t8132_error_hw = {
@@ -174,8 +232,23 @@ static const struct apple_soc_edac_hw t6000_event_hw = {
 	.event_log = true,
 };
 
+static const struct apple_soc_edac_hw t6030_event_hw = {
+	.num_irqs = 26,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t6031_event_hw = {
+	.num_irqs = 26,
+	.event_log = true,
+};
+
 static const struct apple_soc_edac_hw t8112_event_hw = {
 	.num_irqs = 16,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t8122_event_hw = {
+	.num_irqs = 13,
 	.event_log = true,
 };
 
@@ -212,6 +285,19 @@ apple_soc_edac_source(const struct apple_soc_edac_hw *hw, unsigned int index)
 	return NULL;
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_source);
+
+VISIBLE_IF_KUNIT bool apple_soc_edac_has_irq(const struct apple_soc_edac *edac,
+					     unsigned int count, int irq)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		if (edac->irqs[i].source && edac->irqs[i].irq == irq)
+			return true;
+
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_has_irq);
 
 /* Status register accessors; KUnit redirects them to a fake register block. */
 VISIBLE_IF_KUNIT u32 apple_soc_edac_read(void __iomem *reg)
@@ -783,6 +869,19 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 			goto err_del_device;
 		}
 
+		/*
+		 * Some Apple DTs repeat an AIC IRQ across two indices of the
+		 * same source (for example SEP indices 3 and 4 on T8122 and
+		 * T6030). Claim each Linux IRQ once so request_irq does not
+		 * fail with -EBUSY.
+		 */
+		if (apple_soc_edac_has_irq(edac, i, irq)) {
+			dev_dbg(&pdev->dev,
+				"skipping duplicate %s IRQ %d at index %u\n",
+				source, irq, i);
+			continue;
+		}
+
 		irq_data->edac = edac;
 		irq_data->source = source;
 		irq_data->index = i;
@@ -879,14 +978,19 @@ static void apple_soc_edac_remove(struct platform_device *pdev)
 
 VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t6000-error-handler", .data = &t6000_error_hw },
+	{ .compatible = "apple,t6030-error-handler", .data = &t6030_error_hw },
 	{ .compatible = "apple,t6041-error-handler", .data = &t6041_error_hw },
 	{ .compatible = "apple,t8103-error-handler", .data = &t8103_error_hw },
 	{ .compatible = "apple,t8112-error-handler", .data = &t8112_error_hw },
+	{ .compatible = "apple,t8122-error-handler", .data = &t8122_error_hw },
 	{ .compatible = "apple,t8132-error-handler", .data = &t8132_error_hw },
 	{ .compatible = "apple,t8140-error-handler", .data = &t8140_error_hw },
 	{ .compatible = "apple,t6000-event-log", .data = &t6000_event_hw },
+	{ .compatible = "apple,t6030-event-log", .data = &t6030_event_hw },
+	{ .compatible = "apple,t6031-event-log", .data = &t6031_event_hw },
 	{ .compatible = "apple,t6041-event-log", .data = &t6041_event_hw },
 	{ .compatible = "apple,t8112-event-log", .data = &t8112_event_hw },
+	{ .compatible = "apple,t8122-event-log", .data = &t8122_event_hw },
 	{ .compatible = "apple,t8132-event-log", .data = &t8132_event_hw },
 	{ .compatible = "apple,t8140-event-log", .data = &t8140_event_hw },
 	{ }
