@@ -23,6 +23,7 @@
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb_iboot.h"
+#include "t8132_ext_drm.h"
 
 struct dcp_av_audio_cmds {
 	/* commands in group 0*/
@@ -892,7 +893,7 @@ int dcp_audio_sink_eld(struct device *dev, u8 *eld, size_t size)
 #endif
 	connector = READ_ONCE(dcp->connector);
 	if (!connector)
-		return -ENODEV;
+		return t8132_ext_drm_sink_eld(dev, eld, size);
 	guard(mutex)(&connector->base.eld_mutex);
 	memcpy(eld, connector->base.eld, min(size, sizeof(connector->base.eld)));
 	return 0;

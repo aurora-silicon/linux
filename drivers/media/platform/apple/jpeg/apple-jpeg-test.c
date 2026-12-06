@@ -156,6 +156,10 @@ static void apple_jpeg_job_reject_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
 	job = apple_jpeg_test_job();
 	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(layout, &job, w, 10), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(NULL, &job, w, APPLE_JPEG_MAX_WRITES), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(layout, NULL, w, APPLE_JPEG_MAX_WRITES),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_job(layout, &job, NULL, 1), -EINVAL);
 }
 
 static void apple_jpeg_layout_test(struct kunit *test)
@@ -250,6 +254,13 @@ static void apple_jpeg_t6050_layout_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w[6].value, 8);
 	KUNIT_EXPECT_EQ(test, w[11].value, 16);
 	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, 0, w, 11), -ENOSPC);
+	/* Stream index whose 8 * stream overflows u32 must not wrap to engine 0. */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, BIT(29), w, ARRAY_SIZE(w)), -ERANGE);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, U32_MAX, w, ARRAY_SIZE(w)), -ERANGE);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(NULL, 0, w, ARRAY_SIZE(w)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_dma_ids(l, 0, NULL, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_defaults(NULL, true, w, ARRAY_SIZE(w)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_defaults(l, true, NULL, 1), -EINVAL);
 	/* The T6050 job takes every subsampling; the older ones 4:2:0 and 4:2:2. */
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_TRUE(test, apple_jpeg_has_subsampling(l, AJ_SUBSAMPLING_422));
@@ -620,6 +631,17 @@ static void apple_jpeg_coded_size_test(struct kunit *test)
 	/* A mode that needs more than the client limit still gets its minimum. */
 	KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(16384, 16384, AJ_SUBSAMPLING_444, U32_MAX),
 			(u32)PAGE_ALIGN(1627406336));
+	/* Oversized dimensions must saturate instead of wrapping or truncating u32. */
+	{
+		u32 cap = ALIGN_DOWN((u64)U32_MAX, PAGE_SIZE);
+
+		KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(U32_MAX, 1080, AJ_SUBSAMPLING_420, 0),
+				cap);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(1920, U32_MAX, AJ_SUBSAMPLING_420, 0),
+				cap);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_coded_size(65535, 65535, AJ_SUBSAMPLING_444, 0),
+				cap);
+	}
 }
 
 /* ---- decode ------------------------------------------------------------ */
@@ -707,6 +729,34 @@ static void apple_jpeg_parse_test(struct kunit *test)
 	KUNIT_EXPECT_LT(test, apple_jpeg_parse_header(b, 21, &hdr), 0);
 	b[0] = 0;
 	KUNIT_EXPECT_LT(test, apple_jpeg_parse_header(b, n, &hdr), 0);
+
+	/* Non-baseline SOS spectral selection or successive approximation. */
+	n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 3, c420, 3, 0x11);
+	b[n - 7] = 1;	/* Ss = 1 */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EOPNOTSUPP);
+	n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 3, c420, 3, 0x11);
+	b[n - 6] = 62;	/* Se = 62 */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EOPNOTSUPP);
+	n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 3, c420, 3, 0x11);
+	b[n - 5] = 0x10;	/* Ah = 1 */
+	KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EOPNOTSUPP);
+
+	/* Greyscale sampling factors outside ITU-T T.81 range 1..4. */
+	{
+		static const u8 gzero[1][2] = { { 1, 0x00 } };
+		static const u8 ghigh[1][2] = { { 1, 0x51 } };
+		static const u8 dupid[3][2] = { { 1, 0x22 }, { 1, 0x11 }, { 3, 0x11 } };
+
+		n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 1, gzero, 1, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EINVAL);
+		n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 1, ghigh, 1, 0);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EINVAL);
+		/* Duplicate SOF0 component identifiers. */
+		n = apple_jpeg_test_hdr(b, 0xc0, 8, 640, 480, 3, dupid, 3, 0x11);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, &hdr), -EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(NULL, n, &hdr), -EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_jpeg_parse_header(b, n, NULL), -EINVAL);
+	}
 }
 
 static void apple_jpeg_dec_layout_test(struct kunit *test)
@@ -869,8 +919,15 @@ static void apple_jpeg_decode_reject_test(struct kunit *test)
 						       AJ_SUBSAMPLING_GREY));
 	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(&apple_jpeg_t6050, AJ_SUBSAMPLING_420,
 						       AJ_SUBSAMPLING_420));
+	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(NULL, AJ_SUBSAMPLING_420,
+						       AJ_SUBSAMPLING_420));
 
 	job = apple_jpeg_test_dec_job();
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(NULL, &job, w, APPLE_JPEG_MAX_WRITES),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, NULL, w,
+						      APPLE_JPEG_MAX_WRITES), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &job, NULL, 1), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t6050, &job, w,
 						      APPLE_JPEG_MAX_WRITES), -EOPNOTSUPP);
 	job.input |= 4;

@@ -493,6 +493,7 @@ int avd_vp9_next_tile(const u8 *data, u32 payload, bool last, u32 *offset,
 		      u32 *size);
 bool avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 			u32 height);
+int avd_vp9_kunit_update_inter_probs(u8 tx16[2][2], bool *dangling_ptrs);
 const struct avd_coded_fmt_desc *avd_find_coded_fmt_desc(struct avd_ctx *ctx,
 							 u32 fourcc);
 enum avd_image_fmt avd_stored_image_fmt(struct avd_ctx *ctx,

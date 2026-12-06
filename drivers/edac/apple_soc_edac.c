@@ -13,6 +13,7 @@
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -86,6 +87,26 @@ static const struct apple_soc_edac_range t8112_error_ranges[] = {
 	{ 1, 2, "sep" },
 };
 
+/*
+ * T8132: nine SEP lines (0-8), one PMGR line (9), two AMCC lines (10-11),
+ * eight DCS lines (12-19), ten NI lines (20-29) and four NSI lines (30-33).
+ * AMCC, DCS and NSI stay unclaimed, matching the T6041 policy.
+ */
+static const struct apple_soc_edac_range t8132_error_ranges[] = {
+	{ 0, 9, "sep" },
+	{ 9, 1, "pmgr" },
+	{ 20, 1, "ni0" },
+	{ 21, 1, "ni1" },
+	{ 22, 1, "ni2" },
+	{ 23, 1, "ni3" },
+	{ 24, 1, "ni4" },
+	{ 25, 1, "ni5" },
+	{ 26, 1, "ni6" },
+	{ 27, 1, "ni7" },
+	{ 28, 1, "ni8" },
+	{ 29, 1, "ni9" },
+};
+
 static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 4, 1, "pmgr" },
 	{ 5, 9, "sep" },
@@ -134,6 +155,12 @@ static const struct apple_soc_edac_hw t8112_error_hw = {
 	.num_irqs = 19,
 };
 
+static const struct apple_soc_edac_hw t8132_error_hw = {
+	.ranges = t8132_error_ranges,
+	.nranges = ARRAY_SIZE(t8132_error_ranges),
+	.num_irqs = 34,
+};
+
 static const struct apple_soc_edac_hw t8140_error_hw = {
 	.ranges = t8140_error_ranges,
 	.nranges = ARRAY_SIZE(t8140_error_ranges),
@@ -149,6 +176,11 @@ static const struct apple_soc_edac_hw t6000_event_hw = {
 
 static const struct apple_soc_edac_hw t8112_event_hw = {
 	.num_irqs = 16,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t8132_event_hw = {
+	.num_irqs = 12,
 	.event_log = true,
 };
 
@@ -317,14 +349,34 @@ apple_soc_edac_event_log_status(struct apple_soc_edac_irq *irq_data,
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_event_log_status);
 
+static void apple_soc_edac_irq_enable(struct apple_soc_edac_irq *irq_data)
+{
+	mutex_lock(&irq_data->irq_lock);
+	if (!irq_data->irq_enabled) {
+		irq_data->irq_enabled = true;
+		enable_irq(irq_data->irq);
+	}
+	mutex_unlock(&irq_data->irq_lock);
+}
+
+static void apple_soc_edac_irq_disable_nosync(struct apple_soc_edac_irq *irq_data)
+{
+	mutex_lock(&irq_data->irq_lock);
+	if (irq_data->irq_enabled) {
+		irq_data->irq_enabled = false;
+		disable_irq_nosync(irq_data->irq);
+	}
+	mutex_unlock(&irq_data->irq_lock);
+}
+
 VISIBLE_IF_KUNIT void apple_soc_edac_rearm(struct work_struct *work)
 {
 	struct apple_soc_edac_irq *irq_data =
 		container_of(to_delayed_work(work), struct apple_soc_edac_irq,
 			     rearm);
 
-	irq_data->armed_jiffies = jiffies;
-	enable_irq(irq_data->irq);
+	WRITE_ONCE(irq_data->armed_jiffies, jiffies);
+	apple_soc_edac_irq_enable(irq_data);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_rearm);
 
@@ -344,7 +396,7 @@ VISIBLE_IF_KUNIT void apple_soc_edac_open_wake_windows(struct apple_soc_edac *ed
 
 		if (!irq_data->source || !irq_data->wake_latched)
 			continue;
-		irq_data->armed_jiffies = jiffies;
+		WRITE_ONCE(irq_data->armed_jiffies, jiffies);
 		WRITE_ONCE(irq_data->wake_window, true);
 	}
 }
@@ -366,7 +418,7 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	 * window closes and it reports.
 	 */
 	expected = READ_ONCE(irq_data->wake_window);
-	if (expected && time_after(jiffies, irq_data->armed_jiffies +
+	if (expected && time_after(jiffies, READ_ONCE(irq_data->armed_jiffies) +
 					   msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS))) {
 		WRITE_ONCE(irq_data->wake_window, false);
 		expected = false;
@@ -427,7 +479,7 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	}
 
 	/* No status was pending, or this source has no clear contract. */
-	disable_irq_nosync(irq);
+	apple_soc_edac_irq_disable_nosync(irq_data);
 
 	if (expected) {
 		if (!reported) {
@@ -447,7 +499,7 @@ VISIBLE_IF_KUNIT irqreturn_t apple_soc_edac_irq_thread(int irq, void *data)
 	 * cleared: start the backoff again. One that fires straight after the
 	 * unmask is still asserted and keeps counting towards the limit.
 	 */
-	if (time_after(jiffies, irq_data->armed_jiffies +
+	if (time_after(jiffies, READ_ONCE(irq_data->armed_jiffies) +
 				msecs_to_jiffies(APPLE_SOC_EDAC_BACKOFF_MAX_MS))) {
 		irq_data->retries = 0;
 		irq_data->backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
@@ -735,6 +787,9 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 		ret = apple_soc_edac_map_ni(pdev, irq_data);
 		if (ret)
 			goto err_del_device;
+		ret = devm_mutex_init(&pdev->dev, &irq_data->irq_lock);
+		if (ret)
+			goto err_del_device;
 		INIT_DELAYED_WORK(&irq_data->rearm, apple_soc_edac_rearm);
 	}
 
@@ -771,7 +826,7 @@ static int apple_soc_edac_probe(struct platform_device *pdev)
 
 	for (i = 0; i < hw->num_irqs; i++) {
 		if (edac->irqs[i].source)
-			enable_irq(edac->irqs[i].irq);
+			apple_soc_edac_irq_enable(&edac->irqs[i]);
 	}
 
 	dev_info(&pdev->dev, "monitoring %u error sources\n", requested);
@@ -786,6 +841,22 @@ err_free_dci:
 	return ret;
 }
 
+VISIBLE_IF_KUNIT void apple_soc_edac_irq_teardown(struct apple_soc_edac_irq *irq_data)
+{
+	/* Permanently prevent any in-flight handler from scheduling rearm. */
+	disable_delayed_work_sync(&irq_data->rearm);
+	/*
+	 * Mask the line together with irq_enabled under irq_lock so a racing
+	 * threaded handler cannot observe irq_enabled == false while
+	 * desc->depth is still 0 and unmask a sticky level line on return.
+	 * Synchronize outside irq_lock so an in-flight threaded handler
+	 * waiting on irq_lock can finish before remove() frees edac->dci.
+	 */
+	apple_soc_edac_irq_disable_nosync(irq_data);
+	synchronize_irq(irq_data->irq);
+}
+EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_irq_teardown);
+
 static void apple_soc_edac_remove(struct platform_device *pdev)
 {
 	struct apple_soc_edac *edac = platform_get_drvdata(pdev);
@@ -794,9 +865,7 @@ static void apple_soc_edac_remove(struct platform_device *pdev)
 	for (i = 0; i < edac->hw->num_irqs; i++) {
 		if (!edac->irqs[i].source)
 			continue;
-		/* A pending rearm would unbalance the disable below. */
-		if (!cancel_delayed_work_sync(&edac->irqs[i].rearm))
-			disable_irq(edac->irqs[i].irq);
+		apple_soc_edac_irq_teardown(&edac->irqs[i]);
 	}
 
 	edac_device_del_device(&pdev->dev);
@@ -808,10 +877,12 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t6041-error-handler", .data = &t6041_error_hw },
 	{ .compatible = "apple,t8103-error-handler", .data = &t8103_error_hw },
 	{ .compatible = "apple,t8112-error-handler", .data = &t8112_error_hw },
+	{ .compatible = "apple,t8132-error-handler", .data = &t8132_error_hw },
 	{ .compatible = "apple,t8140-error-handler", .data = &t8140_error_hw },
 	{ .compatible = "apple,t6000-event-log", .data = &t6000_event_hw },
 	{ .compatible = "apple,t6041-event-log", .data = &t6041_event_hw },
 	{ .compatible = "apple,t8112-event-log", .data = &t8112_event_hw },
+	{ .compatible = "apple,t8132-event-log", .data = &t8132_event_hw },
 	{ .compatible = "apple,t8140-event-log", .data = &t8140_event_hw },
 	{ }
 };

@@ -1880,6 +1880,7 @@ impl Firmware {
                     || c.is_rt()
                     || head_order.wait_through != [None, None]
                     || !head.fw_waits.is_empty()
+                    || self.engine.flights.iter().any(|fl| fl.renders != 0)
                     || self.compute_queue_is_heavy(&head.queue, now)
                 {
                     return false;
@@ -1955,7 +1956,10 @@ impl Firmware {
                 cap > 1 && pending_cmds < cap
             }
             Some(Command::Render(_)) => {
-                if head.resources.render_scs() || !head.fw_waits.is_empty() {
+                if head.resources.render_scs()
+                    || !head.fw_waits.is_empty()
+                    || self.engine.flights.iter().any(|fl| fl.computes != 0)
+                {
                     return false;
                 }
                 let queue_active: usize = self

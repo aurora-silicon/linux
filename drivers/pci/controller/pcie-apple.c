@@ -3833,11 +3833,21 @@ static int apple_msi_init(struct apple_pcie *pcie)
 	} else if (pcie->hw == &t8122_pciec_hw || pcie->hw == &t6040_pciec_hw) {
 		struct resource ecam;
 		u32 expected_base, aic_base;
+		int irq_idx;
 
 		if (of_address_to_resource(to_of_node(fwnode), 0, &ecam))
 			goto invalid_slice;
+		irq_idx = apple_pciec_msi_irq_index(args.args_count,
+						    args.args[0], args.args[1],
+						    args.args[2], args.args[3],
+						    IRQ_TYPE_EDGE_RISING,
+						    pcie->hw == &t8122_pciec_hw);
+		if (irq_idx < 0)
+			goto invalid_slice;
 		/* These ECAM apertures identify the ADT bridges of each SoC. */
 		if (of_machine_is_compatible("apple,t6030")) {
+			if (irq_idx != 1)
+				goto invalid_slice;
 			aic_base = 1342;
 			switch (ecam.start) {
 			case 0x730000000ULL:
@@ -3869,11 +3879,10 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			}
 		} else if (pcie->hw == &t8122_pciec_hw) {
 			/* The node names its slice; check its shape, not the board. */
-			if (args.args_count != 3 ||
-			    of_property_read_u32(to_of_node(fwnode),
+			if (of_property_read_u32(to_of_node(fwnode),
 						 "apple,msi-vector-base", &expected_base))
 				goto invalid_slice;
-			ret = apple_t8122_msi_window(expected_base, args.args[1],
+			ret = apple_t8122_msi_window(expected_base, args.args[irq_idx],
 						     pcie->nvecs);
 			if (ret < 0)
 				goto invalid_slice;
@@ -3886,11 +3895,8 @@ static int apple_msi_init(struct apple_pcie *pcie)
 		} else {
 			goto invalid_slice;
 		}
-		if (args.args_count != 3 || args.args[0] != 0 ||
-		    args.args[2] != IRQ_TYPE_EDGE_RISING)
-			goto invalid_slice;
 		{
-			u32 base = 0, irq = args.args[1], nvecs = pcie->nvecs;
+			u32 base = 0, irq = args.args[irq_idx], nvecs = pcie->nvecs;
 			bool has_base = of_property_present(to_of_node(fwnode),
 							    "apple,msi-vector-base");
 
@@ -3912,7 +3918,7 @@ static int apple_msi_init(struct apple_pcie *pcie)
 					 irq);
 			pcie->msi_vector_base = expected_base;
 			pcie->nvecs = nvecs;
-			args.args[1] = irq;
+			args.args[irq_idx] = irq;
 		}
 	}
 

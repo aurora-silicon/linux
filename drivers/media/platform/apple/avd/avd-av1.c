@@ -43,17 +43,17 @@
 
 #define AV1_DIV_ROUND_UP_POW2(value, n)			\
 ({							\
-	typeof(n) _n  = n;				\
-	typeof(value) _value = value;			\
-	(_value + (BIT(_n) >> 1)) >> _n;		\
+	typeof(n) _n  = (n);				\
+	u64 _value = (value);				\
+	(_value + (BIT_ULL(_n) >> 1)) >> _n;		\
 })
 
 #define AV1_DIV_ROUND_UP_POW2_SIGNED(value, n)				\
 ({									\
-	typeof(n) _n_  = n;						\
-	typeof(value) _value_ = value;					\
-	(((_value_) < 0) ? -AV1_DIV_ROUND_UP_POW2(-(_value_), (_n_))	\
-		: AV1_DIV_ROUND_UP_POW2((_value_), (_n_)));		\
+	typeof(n) _n_  = (n);						\
+	s64 _value_ = (value);						\
+	(((_value_) < 0) ? -(s64)AV1_DIV_ROUND_UP_POW2(-(u64)_value_, _n_) \
+		: (s64)AV1_DIV_ROUND_UP_POW2((u64)_value_, _n_));	\
 })
 
 #define AV1_REF_SCALE_SHIFT	14
@@ -518,31 +518,60 @@ static short avd_av1_dec_resolve_divisor_32(u32 d, short *shift)
 	return div_lut[f];
 }
 
-static void
-avd_av1_dec_get_shear_params(const u32 *params, s64 *alpha,
-					 s64 *beta, s64 *gamma, s64 *delta)
+/*
+ * Compute round_div(prod * y, 2^shift) without signed 64-bit overflow.
+ * Callers ensure |prod| <= 2^62, y <= BIT(DIV_LUT_PREC_BITS), and
+ * shift >= DIV_LUT_PREC_BITS.
+ */
+static s64 avd_av1_mul_div_pow2_signed(s64 prod, u32 y, unsigned int shift)
 {
-	const int *mat = params;
+	const u64 p = prod < 0 ? -(u64)prod : (u64)prod;
+	const u64 q_hi = (p >> DIV_LUT_PREC_BITS) * y;
+	const u64 rem = (p & (BIT_ULL(DIV_LUT_PREC_BITS) - 1)) * y;
+	const unsigned int k = shift - DIV_LUT_PREC_BITS;
+	u64 mag;
+
+	if (!k)
+		mag = q_hi + ((rem + BIT_ULL(DIV_LUT_PREC_BITS - 1)) >>
+			      DIV_LUT_PREC_BITS);
+	else
+		mag = (q_hi + (rem >> DIV_LUT_PREC_BITS) + BIT_ULL(k - 1)) >> k;
+
+	return prod < 0 ? -(s64)mag : (s64)mag;
+}
+
+VISIBLE_IF_KUNIT void
+avd_av1_dec_get_shear_params(const s32 *params, s64 *alpha,
+			     s64 *beta, s64 *gamma, s64 *delta)
+{
+	const s32 *mat = params;
 	short shift;
 	short y;
-	long long gv, dv;
+	s64 gv_q, dv_q;
+
+	*alpha = 0;
+	*beta = 0;
+	*gamma = 0;
+	*delta = 0;
 
 	if (mat[2] <= 0)
 		return;
 
-	*alpha = clamp_val(mat[2] - (1 << WARPEDMODEL_PREC_BITS), S16_MIN, S16_MAX);
-	*beta = clamp_val(mat[3], S16_MIN, S16_MAX);
+	y = avd_av1_dec_resolve_divisor_32((u32)mat[2], &shift);
+	if (y < 0)
+		return;
 
-	y = avd_av1_dec_resolve_divisor_32(abs(mat[2]), &shift) * (mat[2] < 0 ? -1 : 1);
+	*alpha = clamp_val((s64)mat[2] - (1LL << WARPEDMODEL_PREC_BITS),
+			   (s64)S16_MIN, (s64)S16_MAX);
+	*beta = clamp_val((s64)mat[3], (s64)S16_MIN, (s64)S16_MAX);
 
-	gv = ((long long)mat[4] * (1 << WARPEDMODEL_PREC_BITS)) * y;
+	gv_q = avd_av1_mul_div_pow2_signed((s64)mat[4] * (1LL << WARPEDMODEL_PREC_BITS),
+					   (u32)y, shift);
+	*gamma = clamp_val(gv_q, (s64)S16_MIN, (s64)S16_MAX);
 
-	*gamma = clamp_val((int)AV1_DIV_ROUND_UP_POW2_SIGNED(gv, shift), S16_MIN, S16_MAX);
-
-	dv = ((long long)mat[3] * mat[4]) * y;
-	*delta = clamp_val(mat[5] -
-		(int)AV1_DIV_ROUND_UP_POW2_SIGNED(dv, shift) - (1 << WARPEDMODEL_PREC_BITS),
-		S16_MIN, S16_MAX);
+	dv_q = avd_av1_mul_div_pow2_signed((s64)mat[3] * mat[4], (u32)y, shift);
+	*delta = clamp_val((s64)mat[5] - dv_q - (1LL << WARPEDMODEL_PREC_BITS),
+			   (s64)S16_MIN, (s64)S16_MAX);
 
 	*alpha = AV1_DIV_ROUND_UP_POW2_SIGNED(*alpha, WARP_PARAM_REDUCE_BITS)
 		 * (1 << WARP_PARAM_REDUCE_BITS);
@@ -553,6 +582,7 @@ avd_av1_dec_get_shear_params(const u32 *params, s64 *alpha,
 	*delta = AV1_DIV_ROUND_UP_POW2_SIGNED(*delta, WARP_PARAM_REDUCE_BITS)
 		* (1 << WARP_PARAM_REDUCE_BITS);
 }
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_dec_get_shear_params);
 
 static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
@@ -645,21 +675,21 @@ static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 	}
 }
 
-static int avd_av1_get_dist(struct avd_av1_run *run, int a, int b)
+VISIBLE_IF_KUNIT int avd_av1_get_dist(const struct v4l2_ctrl_av1_sequence *seq,
+				      int a, int b)
 {
-	const struct v4l2_ctrl_av1_sequence *seq = run->seq;
-	int bits = seq->order_hint_bits - 1;
 	int diff, m;
 
-	if (!seq->order_hint_bits)
+	if (!seq->order_hint_bits || seq->order_hint_bits > 8)
 		return 0;
 
 	diff = a - b;
-	m = 1 << bits;
+	m = 1 << (seq->order_hint_bits - 1);
 	diff = (diff & (m - 1)) - (diff & m);
 
 	return diff;
 }
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_get_dist);
 
 static bool is_valid_ref_frame(struct avd_ctx *ctx, struct avd_av1_run *run,
 			       struct avd_decoded_buffer *dst, int mi_cols,
@@ -712,7 +742,8 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 		}
 
 		if (avd_av1_get_dist(
-			    run, frame->order_hints[V4L2_AV1_REF_BWDREF_FRAME],
+			    run->seq,
+			    frame->order_hints[V4L2_AV1_REF_BWDREF_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
 				       V4L2_AV1_REF_BWDREF_FRAME)) {
@@ -721,7 +752,8 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 		}
 
 		if (avd_av1_get_dist(
-			    run, frame->order_hints[V4L2_AV1_REF_ALTREF2_FRAME],
+			    run->seq,
+			    frame->order_hints[V4L2_AV1_REF_ALTREF2_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
 				       V4L2_AV1_REF_ALTREF2_FRAME)) {
@@ -731,7 +763,8 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 
 		if (ref_stamp >= 0 &&
 		    avd_av1_get_dist(
-			    run, frame->order_hints[V4L2_AV1_REF_ALTREF_FRAME],
+			    run->seq,
+			    frame->order_hints[V4L2_AV1_REF_ALTREF_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
 				       V4L2_AV1_REF_ALTREF_FRAME)) {
@@ -808,7 +841,7 @@ static void set_ref_hdr(struct avd_ctx *ctx, struct avd_av1_run *run)
 	for (i = 0; i < 7; i++) {
 		sign_bias |= AV1_SIGN_BIAS(
 			avd_av1_get_dist(
-				run,
+				run->seq,
 				frame->order_hints[i + V4L2_AV1_REF_LAST_FRAME],
 				frame->order_hint) > 0,
 			6 - i);
@@ -1622,6 +1655,12 @@ static int avd_av1_validate_sequence(struct avd_ctx *ctx,
 		return -EINVAL; /* monochrome (4:0:0) is refused */
 	if ((seq->flags & subsampling) != subsampling)
 		return -EINVAL;
+	if (seq->flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT) {
+		if (!seq->order_hint_bits || seq->order_hint_bits > 8)
+			return -EINVAL;
+	} else if (seq->order_hint_bits) {
+		return -EINVAL;
+	}
 
 	return 0;
 }

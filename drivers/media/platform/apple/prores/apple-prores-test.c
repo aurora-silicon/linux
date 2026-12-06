@@ -1354,7 +1354,9 @@ static void apr_test_empty_last_buf_reset(struct kunit *test)
 
 	/* Recycled CAPTURE buffer carrying metadata from a previous frame. */
 	dst->vb2_buf.num_planes = 1;
+	dst->vb2_buf.planes[0].length = 4096;
 	vb2_set_plane_payload(&dst->vb2_buf, 0, 4096);
+	KUNIT_ASSERT_EQ(test, vb2_get_plane_payload(&dst->vb2_buf, 0), 4096UL);
 	dst->vb2_buf.timestamp = 0x123456789abcdef0ULL;
 	dst->vb2_buf.copied_timestamp = 1;
 	dst->timecode = (struct v4l2_timecode){
@@ -1393,6 +1395,189 @@ static void apr_test_empty_last_buf_reset(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, &fresh->timecode, &zero_tc, sizeof(fresh->timecode));
 	KUNIT_EXPECT_EQ(test, fresh->field, (u32)V4L2_FIELD_NONE);
 	KUNIT_EXPECT_EQ(test, fresh->flags, 0U);
+}
+
+/*
+ * Large dimensions must saturate 32-bit budgets instead of wrapping *max below
+ * *target, and invalid slice shifts must return 0 rather than shifting >= 32.
+ */
+static void apr_test_budget_and_slice_bounds(struct kunit *test)
+{
+	u32 target = 0, max = 0;
+
+	/* 65535x58260 XQ: 9/8 * target exceeds U32_MAX and must saturate, not wrap. */
+	apr_frame_budget(APR_PROFILE_4444_XQ, 65535, 58260, &target, &max);
+	KUNIT_EXPECT_GE(test, max, target);
+	KUNIT_EXPECT_EQ(test, max, U32_MAX);
+
+	/* Very large dimensions saturate both target and max to U32_MAX. */
+	apr_frame_budget(APR_PROFILE_4444_XQ, 100000, 100000, &target, &max);
+	KUNIT_EXPECT_EQ(test, target, U32_MAX);
+	KUNIT_EXPECT_EQ(test, max, U32_MAX);
+
+	/* Invalid profile must zero outputs rather than reading policy OOB. */
+	target = 1;
+	max = 1;
+	apr_frame_budget(APR_PROFILES, 1920, 1080, &target, &max);
+	KUNIT_EXPECT_EQ(test, target, 0U);
+	KUNIT_EXPECT_EQ(test, max, 0U);
+	KUNIT_EXPECT_EQ(test, apr_qmat_reg(NULL, 0), 0U);
+
+	/* log2_slice >= 32 must not perform an out-of-range shift. */
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1920, 1080, 32), 0U);
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1920, 1080, 63), 0U);
+	KUNIT_EXPECT_EQ(test, apr_slice_count(U32_MAX, 16, 3), BIT(25));
+}
+
+/*
+ * apr_ring_write() must ignore out-of-bounds ring offsets and oversized
+ * descriptors instead of underflowing ring_bytes - offset and writing OOB.
+ */
+static void apr_test_ring_write_bounds(struct kunit *test)
+{
+	u8 *buf = kunit_kzalloc(test, 256, GFP_KERNEL);
+	u8 *desc = kunit_kzalloc(test, 160, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, desc);
+	memset(desc, 0x3c, 160);
+
+	/* Offset past ring_bytes must not underflow and corrupt past ring end. */
+	memset(buf, 0xaa, 256);
+	apr_ring_write(buf, 128, 136, desc, 16);
+	for (i = 0; i < 256; i++)
+		KUNIT_EXPECT_EQ_MSG(test, buf[i], (u8)0xaa, "byte %u corrupted", i);
+
+	/* Offset equal to ring_bytes must not silently write to offset 0. */
+	memset(buf, 0xaa, 256);
+	apr_ring_write(buf, 128, 128, desc, 16);
+	for (i = 0; i < 256; i++)
+		KUNIT_EXPECT_EQ_MSG(test, buf[i], (u8)0xaa, "byte %u corrupted", i);
+
+	/* Descriptor larger than the ring must be rejected without writing. */
+	memset(buf, 0xaa, 256);
+	apr_ring_write(buf, 128, 0, desc, 144);
+	for (i = 0; i < 256; i++)
+		KUNIT_EXPECT_EQ_MSG(test, buf[i], (u8)0xaa, "byte %u corrupted", i);
+
+	/* Zero ring_bytes must not divide by zero or report a valid tail. */
+	KUNIT_EXPECT_EQ(test, apr_ring_distance(0, 16, 0), 0U);
+	KUNIT_EXPECT_EQ(test, apr_ring_free(0, 0, 0), 0U);
+	KUNIT_EXPECT_FALSE(test, apr_ring_tail_valid(0, 0, 0, 0));
+	apr_ring_write(buf, 0, 0, desc, 16);
+}
+
+/*
+ * apr_parse_init() must reject layouts whose header is shorter than the
+ * 16-byte APRI header or whose block/entry counts exceed struct apr_init_data.
+ */
+static void apr_test_apri_layout_bounds(struct kunit *test)
+{
+	struct apr_init_data *init = kunit_kzalloc(test, sizeof(*init), GFP_KERNEL);
+	struct apri_layout bad_short = {
+		.soc = 0x6041,
+		.blocks = 0,
+		.size = 8,
+	};
+	struct apri_layout bad_entries = {
+		.soc = 0x6041,
+		.blocks = 1,
+		.size = 16 + 8 + (APRI_MAX_COUNT + 1) * 12,
+		.counts = { APRI_MAX_COUNT + 1 },
+		.limits = { 0x4000 },
+	};
+	u8 *buf;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, init);
+	buf = kunit_kzalloc(test, bad_entries.size, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	/*
+	 * Place a valid 16-byte header in buf, but pass size = 8: apr_parse_init
+	 * must reject size < 16 instead of reading past the 8-byte buffer.
+	 */
+	memcpy(buf, "APRI", 4);
+	put_unaligned_le32(1, buf + 4);
+	put_unaligned_le32(0x6041, buf + 8);
+	put_unaligned_le32(0, buf + 12);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&bad_short, buf, 8, init), -EINVAL);
+
+	/*
+	 * Entry count APRI_MAX_COUNT + 1 must be rejected instead of writing
+	 * past init->blocks[0].entries[] into init->blocks[1].
+	 */
+	memset(buf, 0, bad_entries.size);
+	memcpy(buf, "APRI", 4);
+	put_unaligned_le32(1, buf + 4);
+	put_unaligned_le32(0x6041, buf + 8);
+	put_unaligned_le32(1, buf + 12);
+	put_unaligned_le32(1, buf + 16);
+	put_unaligned_le32(APRI_MAX_COUNT + 1, buf + 20);
+	for (i = 0; i < APRI_MAX_COUNT + 1; i++) {
+		size_t pos = 24 + i * 12;
+
+		put_unaligned_le32(i * 4, buf + pos);
+		put_unaligned_le32(0xff, buf + pos + 4);
+		put_unaligned_le32(i & 0xff, buf + pos + 8);
+	}
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&bad_entries, buf, bad_entries.size, init),
+			-EINVAL);
+
+	/* Block count exceeding APRI_MAX_BLOCKS must be rejected up front. */
+	bad_short.size = 16;
+	bad_short.blocks = APRI_MAX_BLOCKS + 1;
+	put_unaligned_le32(APRI_MAX_BLOCKS + 1, buf + 12);
+	KUNIT_EXPECT_EQ(test, apr_parse_init(&bad_short, buf, 16, init), -EINVAL);
+}
+
+static void apr_test_budget_u64_overflow(struct kunit *test)
+{
+	u32 target, max;
+	unsigned int p;
+
+	/*
+	 * 0x80000000 x 0x80000000 HQ has m = 2^61; 8 * m wraps u64 to 0
+	 * unless multiplication overflow is checked before scaling.
+	 */
+	apr_frame_budget(APR_PROFILE_HQ, 0x80000000U, 0x80000000U, &target, &max);
+	KUNIT_EXPECT_EQ(test, target, U32_MAX);
+	KUNIT_EXPECT_EQ(test, max, U32_MAX);
+
+	/* Every profile must saturate to U32_MAX at extreme u32 dimensions. */
+	for (p = 0; p < APR_PROFILES; p++) {
+		apr_frame_budget(p, U32_MAX, U32_MAX, &target, &max);
+		KUNIT_EXPECT_EQ_MSG(test, target, U32_MAX, "profile %u target", p);
+		KUNIT_EXPECT_EQ_MSG(test, max, U32_MAX, "profile %u max", p);
+	}
+}
+
+static void apr_test_slice_count_u32_overflow(struct kunit *test)
+{
+	/* 65536 x 65536 macroblocks = 2^32 slices must saturate, not wrap to 0. */
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1048576, 1048576, 0), U32_MAX);
+	/* 65537 x 65536 macroblocks must not wrap modulo 2^32 below APR_MAX_SLICES. */
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1048592, 1048576, 0), U32_MAX);
+	KUNIT_EXPECT_EQ(test, apr_slice_count(U32_MAX, U32_MAX, 0), U32_MAX);
+}
+
+static void apr_test_ring_advance_wrap_and_bounds(struct kunit *test)
+{
+	const u32 r = APR_RING_BYTES;
+	const u32 g = APR_RING_GENERATION;
+
+	/* Multiple ring wraps must keep offset < ring_bytes and track generation parity. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 2 * r, r), 0x100U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 3 * r, r), g | 0x100U);
+
+	/* u32 addition overflow must not corrupt offset or drop generation toggles. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, U32_MAX - r + 1, r), g | 0x100U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, U32_MAX, r), 0xffU);
+
+	/* Invalid ring sizes must return 0 cleanly. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 0x100, 0), 0U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 0x100, g + 1), 0U);
 }
 
 static struct kunit_case apr_test_cases[] = {
@@ -1434,6 +1619,12 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_parse_raw_frame),
 	KUNIT_CASE(apr_test_raw_decode_desc),
 	KUNIT_CASE(apr_test_empty_last_buf_reset),
+	KUNIT_CASE(apr_test_budget_and_slice_bounds),
+	KUNIT_CASE(apr_test_ring_write_bounds),
+	KUNIT_CASE(apr_test_apri_layout_bounds),
+	KUNIT_CASE(apr_test_budget_u64_overflow),
+	KUNIT_CASE(apr_test_slice_count_u32_overflow),
+	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
 	{}
 };
 

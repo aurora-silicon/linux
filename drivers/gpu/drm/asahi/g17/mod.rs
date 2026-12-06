@@ -2428,7 +2428,7 @@ impl Gpu {
             },
             GFP_KERNEL,
         )?;
-        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.id, &gpu.shared)?;
+        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared)?;
         gpu.shared
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
@@ -2614,7 +2614,6 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
-        id: &regs::G17Id,
         shared: &Arc<Shared>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile != FirmwareProfile::M5PublishedRoots {
@@ -2764,7 +2763,7 @@ impl Gpu {
             .inspect_err(at("root adoption"))?;
         session
             .init
-            .build_m5(dev, &session.uat, id, board, shared.variant)
+            .build_m5(dev, &session.uat, board, shared.active_cores, shared.variant)
             .inspect_err(at("M5 graph"))?;
         session
             .init
@@ -2840,11 +2839,10 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
-        id: &regs::G17Id,
         shared: &Arc<Shared>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile.is_m5() {
-            return Self::boot_m5(pdev, dev, cfg, regs, geometry, id, shared);
+            return Self::boot_m5(pdev, dev, cfg, regs, geometry, shared);
         }
         let uat = Arc::new(
             mmu::Uat::new(
@@ -3101,6 +3099,10 @@ impl gpu::Gpu for Gpu {
 
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_STREAM
+    }
+
+    fn max_syncs(&self) -> usize {
+        crate::file::MAX_SYNCS_PER_SUBMISSION
     }
 
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {

@@ -2156,7 +2156,7 @@ static void cancel_connect_locked(struct centauri_t6050_wifi *wifi)
 	if (!wifi->connecting)
 		return;
 	roam = wifi->roam_moving;
-	wifi->connecting = false;
+	WRITE_ONCE(wifi->connecting, false);
 	wifi->roam_moving = false;
 	WRITE_ONCE(wifi->connected, false);
 	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
@@ -2665,7 +2665,7 @@ validate_done:
 		wifi->request_ie_size = params->ie_len - rsn[1] + rsn_size;
 	}
 	WRITE_ONCE(wifi->connect_abort, false);
-	wifi->connecting = true;
+	WRITE_ONCE(wifi->connecting, true);
 	wifi->roam_moving = leave_first;
 	wifi->connect_status = 0;
 	wifi->connect_event = false;
@@ -2913,8 +2913,6 @@ static void connect_worker(struct work_struct *work)
 		join_avoid_6ghz(wifi);
 	bool roam = wifi->roam_moving;
 
-	wifi->connecting = false;
-	wifi->roam_moving = false;
 	/*
 	 * The station counters start before the data paths see the link, so
 	 * that no frame counted after the publish lands in the baseline.
@@ -2923,6 +2921,10 @@ static void connect_worker(struct work_struct *work)
 		data_counters_read(wifi, &wifi->station_start);
 	ps_invalidate(wifi);
 	WRITE_ONCE(wifi->connected, status == WLAN_STATUS_SUCCESS);
+	/* Order connected visible before clearing connecting for wifi_deauth(). */
+	smp_wmb();
+	WRITE_ONCE(wifi->connecting, false);
+	wifi->roam_moving = false;
 	wifi->station_signal_valid = false;
 	if (wifi->connected) {
 		if (wifi->connect_channel->band == NL80211_BAND_6GHZ)
@@ -3220,6 +3222,62 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 	mutex_unlock(&wifi->lock);
 	cancel_work_sync(&wifi->link_work);
 	return receipt.error;
+}
+
+static int deauth_request_check(bool same_netdev, bool connecting,
+				bool connected, const u8 *cur_bssid,
+				const struct cfg80211_deauth_request *request)
+{
+	if (!same_netdev)
+		return -ENODEV;
+	if (request->ie_len || request->local_state_change)
+		return -EOPNOTSUPP;
+	if ((!connecting && !connected) ||
+	    !ether_addr_equal(request->bssid, cur_bssid))
+		return -ENOTCONN;
+	return 0;
+}
+
+/*
+ * iwd cancels an in-flight FullMAC NL80211_CMD_CONNECT with
+ * NL80211_CMD_DEAUTHENTICATE before the association event arrives. Route a
+ * matching cancel or teardown through wifi_disconnect() without advertising
+ * softmac auth/assoc.
+ */
+static int wifi_deauth(struct wiphy *wiphy, struct net_device *netdev,
+		       struct cfg80211_deauth_request *request)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+	bool connecting;
+	int ret;
+
+	/*
+	 * Called under wiphy_lock, which also serializes wifi_connect() writes
+	 * to wifi->bssid. Avoid taking wifi->lock here: connect_worker() holds
+	 * it while polling the firmware join, so wifi_disconnect() must set
+	 * connect_abort first.
+	 */
+	connecting = READ_ONCE(wifi->connecting);
+	/* Pairs with smp_wmb() in connect_worker() before clearing connecting. */
+	smp_rmb();
+	ret = deauth_request_check(netdev == wifi->netdev, connecting,
+				   READ_ONCE(wifi->connected), wifi->bssid,
+				   request);
+	if (ret == -ENOTCONN && ether_addr_equal(request->bssid, wifi->bssid)) {
+		/*
+		 * connect_worker() and link_worker() clear connecting/connected
+		 * before queuing their terminal cfg80211 notifications. Flush
+		 * both so cfg80211_mlme_deauth() drains any pending failure or
+		 * disconnect event before an immediate reconnect can race it.
+		 */
+		flush_work(&wifi->connect_work);
+		flush_work(&wifi->link_work);
+		return -ENOTCONN;
+	}
+	if (ret)
+		return ret;
+	return wifi_disconnect(wiphy, netdev, request->reason_code);
 }
 
 static int wifi_roam_disconnect(struct wiphy *wiphy, struct net_device *netdev)
@@ -3865,6 +3923,7 @@ static const struct cfg80211_ops wifi_ops = {
 	.abort_scan = wifi_abort_scan,
 	.connect = wifi_connect,
 	.disconnect = wifi_disconnect,
+	.deauth = wifi_deauth,
 	.set_power_mgmt = wifi_power_mgmt,
 	.get_station = wifi_get_station,
 	.dump_station = wifi_dump_station,
