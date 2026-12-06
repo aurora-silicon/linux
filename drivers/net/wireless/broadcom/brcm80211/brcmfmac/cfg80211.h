@@ -386,19 +386,27 @@ struct brcmf_cfg80211_wowl {
  *	power-save changes, interface up/down and resume.
  * @frames: rx + tx packets at the last sample.
  * @stamp: jiffies at the last sample.
+ * @applied_ret_ms: last pm2_sleep_ret value written to firmware (0 if unknown).
+ * @applied_bcn_ret_ms: last pm2_bcn_sleep_ret value written to firmware.
+ * @applied_dtim: last bcn_li_dtim value written to firmware.
+ * @idle_ticks: consecutive quiet samples at or below BRCMF_PS_NAP_IDLE_FPS.
+ * @dtim_unsupported: firmware rejected bcn_li_dtim/pm2_bcn_sleep_ret.
  * @armed: power save is on with no user timeout, so the sampler runs. Kept
  *	while the primary interface is down.
  * @up: the primary interface is up.
- * @busy: the firmware holds the long sleep return, not the nap.
  */
 struct brcmf_ps_nap {
 	struct delayed_work work;
 	struct mutex lock;
 	unsigned long frames;
 	unsigned long stamp;
+	u32 applied_ret_ms;
+	u32 applied_bcn_ret_ms;
+	u8 applied_dtim;
+	u8 idle_ticks;
+	bool dtim_unsupported;
 	bool armed;
 	bool up;
-	bool busy;
 };
 
 /**
