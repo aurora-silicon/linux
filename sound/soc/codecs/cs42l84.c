@@ -9,6 +9,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/bits.h>
 #include <linux/cleanup.h>
 #include <linux/debugfs.h>
@@ -106,6 +107,8 @@ struct cs42l84_private {
 	struct delayed_work remote_poll_work;
 	struct cs42l84_dcid_result dcid;
 	unsigned int dcid_generation;
+	unsigned long *written_regs;
+	bool sleep_quiescing;
 	bool hp_adc_up_pending;
 	bool sleep_reset;
 };
@@ -131,6 +134,64 @@ static bool cs42l84_volatile_register(struct device *dev, unsigned int reg)
 	}
 }
 
+static const struct regmap_config cs42l84_regmap;
+
+static void cs42l84_mark_reg_written(struct cs42l84_private *cs42l84,
+				     unsigned int reg)
+{
+	if (!cs42l84->written_regs || cs42l84->sleep_quiescing)
+		return;
+	if (reg <= cs42l84_regmap.max_register)
+		set_bit(reg, cs42l84->written_regs);
+}
+
+static int cs42l84_i2c_reg_read(void *context, unsigned int reg,
+				unsigned int *val)
+{
+	struct cs42l84_private *cs42l84 = context;
+	struct i2c_client *i2c = to_i2c_client(cs42l84->dev);
+	u8 reg_buf[2] = { reg >> 8, reg & 0xff };
+	u8 val_buf;
+	struct i2c_msg xfer[2] = {
+		{
+			.addr = i2c->addr,
+			.flags = 0,
+			.len = sizeof(reg_buf),
+			.buf = reg_buf,
+		},
+		{
+			.addr = i2c->addr,
+			.flags = I2C_M_RD,
+			.len = sizeof(val_buf),
+			.buf = &val_buf,
+		},
+	};
+	int ret;
+
+	ret = i2c_transfer(i2c->adapter, xfer, ARRAY_SIZE(xfer));
+	if (ret == ARRAY_SIZE(xfer)) {
+		*val = val_buf;
+		return 0;
+	}
+	return ret < 0 ? ret : -EIO;
+}
+
+static int cs42l84_i2c_reg_write(void *context, unsigned int reg,
+				 unsigned int val)
+{
+	struct cs42l84_private *cs42l84 = context;
+	struct i2c_client *i2c = to_i2c_client(cs42l84->dev);
+	u8 buf[3] = { reg >> 8, reg & 0xff, val & 0xff };
+	int ret;
+
+	ret = i2c_master_send(i2c, buf, sizeof(buf));
+	if (ret == sizeof(buf)) {
+		cs42l84_mark_reg_written(cs42l84, reg);
+		return 0;
+	}
+	return ret < 0 ? ret : -EIO;
+}
+
 static const struct regmap_config cs42l84_regmap = {
 	.reg_bits = 16,
 	.val_bits = 8,
@@ -141,6 +202,8 @@ static const struct regmap_config cs42l84_regmap = {
 
 	.cache_type = REGCACHE_MAPLE,
 
+	.reg_read = cs42l84_i2c_reg_read,
+	.reg_write = cs42l84_i2c_reg_write,
 	.use_single_read = true,
 	.use_single_write = true,
 };
@@ -1979,7 +2042,17 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	i2c_set_clientdata(i2c_client, cs42l84);
 	mutex_init(&cs42l84->irq_lock);
 
-	cs42l84->regmap = devm_regmap_init_i2c(i2c_client, &cs42l84_regmap);
+	if (!i2c_check_functionality(i2c_client->adapter, I2C_FUNC_I2C))
+		return -EOPNOTSUPP;
+
+	cs42l84->written_regs = devm_bitmap_zalloc(&i2c_client->dev,
+						   cs42l84_regmap.max_register + 1,
+						   GFP_KERNEL);
+	if (!cs42l84->written_regs)
+		return -ENOMEM;
+
+	cs42l84->regmap = devm_regmap_init(&i2c_client->dev, NULL, cs42l84,
+					   &cs42l84_regmap);
 	if (IS_ERR(cs42l84->regmap)) {
 		ret = PTR_ERR(cs42l84->regmap);
 		dev_err(&i2c_client->dev, "regmap_init() failed: %d\n", ret);
@@ -2170,13 +2243,16 @@ static int cs42l84_restore_reg(struct cs42l84_private *cs42l84, unsigned int reg
 }
 
 /*
- * Write the cache back after the codec's reset. Turning tip and ring sensing
- * on latches plug events at once, and so do some of the other writes; the
- * remote button sources also come up latched. With the interrupt off, nothing
- * reads them, and a codec left with a latched event stops answering the bus a
- * write or two later. So plug detection goes first, in the probe's order, then
- * every other register the cache holds, one at a time, with the status read
- * after each write to clear what it latched, as the interrupt thread does.
+ * Write back the registers the driver has written after the codec's reset.
+ * Turning tip and ring sensing on latches plug events at once, and so do some
+ * of the other writes; the remote button sources also come up latched. With
+ * the interrupt off, nothing reads them, and a codec left with a latched event
+ * stops answering the bus a write or two later. So plug detection goes first,
+ * in the probe's order, then every other register recorded in written_regs,
+ * one at a time, with the status read after each write to clear what it
+ * latched, as the interrupt thread does. Registers that only entered the cache
+ * through reads (such as REVID or a regmap debugfs dump) are never written
+ * back.
  */
 static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 {
@@ -2184,7 +2260,11 @@ static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 	int ret;
 
 	for (i = 0; i < ARRAY_SIZE(cs42l84_plug_detect_regs); i++) {
-		ret = cs42l84_restore_reg(cs42l84, cs42l84_plug_detect_regs[i]);
+		reg = cs42l84_plug_detect_regs[i];
+		if (!test_bit(reg, cs42l84->written_regs) ||
+		    !regcache_reg_cached(cs42l84->regmap, reg))
+			continue;
+		ret = cs42l84_restore_reg(cs42l84, reg);
 		if (ret)
 			return ret;
 	}
@@ -2192,7 +2272,7 @@ static int cs42l84_restore_regs(struct cs42l84_private *cs42l84)
 	if (ret)
 		return ret;
 
-	for (reg = 0; reg <= max; reg++) {
+	for_each_set_bit(reg, cs42l84->written_regs, max + 1) {
 		/* Plug detection is back already */
 		if (cs42l84_is_plug_detect_reg(reg) ||
 		    !regcache_reg_cached(cs42l84->regmap, reg))
@@ -2269,6 +2349,7 @@ static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device
 
 	if (!device_property_read_bool(dev, "cirrus,sleep-quiesce"))
 		return;
+	cs42l84->sleep_quiescing = true;
 	regcache_cache_bypass(cs42l84->regmap, true);
 	for (i = 0; i < ARRAY_SIZE(cs42l84_sleep_seq); i++) {
 		unsigned int reg = cs42l84_sleep_seq[i].reg;
@@ -2294,6 +2375,7 @@ static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device
 		}
 	}
 	regcache_cache_bypass(cs42l84->regmap, false);
+	cs42l84->sleep_quiescing = false;
 	if (bad || failed)
 		dev_warn(dev, "sleep quiesce: %u read-back mismatches, %u failures\n", bad, failed);
 }
@@ -2374,9 +2456,6 @@ static int cs42l84_resume(struct device *dev)
 		ret = devid < 0 ? devid : -ENODEV;
 		goto err;
 	}
-
-	/* The revision was read into the cache at probe; it isn't ours to write. */
-	regcache_drop_region(cs42l84->regmap, CS42L84_REVID, CS42L84_REVID);
 
 	/* The detect setup probe wrote, before the cache is written back. */
 	if (cs42l84->ring_detect) {

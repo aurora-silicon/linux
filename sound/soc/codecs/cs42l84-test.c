@@ -118,6 +118,7 @@ static int cs42l84_test_reg_write(void *context, unsigned int reg, unsigned int 
 	}
 
 	priv->regs[reg] = val;
+	cs42l84_mark_reg_written(&priv->cs42l84, reg);
 
 	return 0;
 }
@@ -666,6 +667,7 @@ static int cs42l84_sleep_test_reg_write(void *context, unsigned int reg, unsigne
 		return ret;
 
 	priv->regs[reg] = val;
+	cs42l84_mark_reg_written(&priv->cs42l84, reg);
 
 	return 0;
 }
@@ -792,6 +794,84 @@ static void cs42l84_test_restore_stops_at_error(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->num_dead_accesses, 0);
 }
 
+/*
+ * Reading unowned registers into the cache (for example via regmap debugfs)
+ * must not cause cs42l84_restore_regs() to write them back on resume.
+ */
+static void cs42l84_test_restore_skips_read_only_cached(struct kunit *test)
+{
+	struct cs42l84_sleep_test_priv *priv = test->priv;
+	unsigned int baseline_accesses, reg, val, i;
+
+	cs42l84_sleep_test_probe(priv);
+	cs42l84_sleep_test_sleep(priv);
+	KUNIT_ASSERT_EQ(test, cs42l84_restore_regs(&priv->cs42l84), 0);
+	baseline_accesses = priv->num_accesses;
+
+	/* Populate the cache with 256+ read-only / unowned addresses */
+	for (reg = 0x0010; reg < 0x0110; reg++) {
+		priv->num_accesses = 0;
+		priv->regs[reg] = 0x5a;
+		KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, reg, &val), 0);
+		KUNIT_ASSERT_TRUE(test, regcache_reg_cached(priv->cs42l84.regmap, reg));
+	}
+	priv->num_accesses = 0;
+	priv->regs[0x2500] = 0xa5;
+	KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, 0x2500, &val), 0);
+	priv->regs[CS42L84_REVID] = 0x36;
+	KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, CS42L84_REVID, &val), 0);
+	KUNIT_ASSERT_TRUE(test, regcache_reg_cached(priv->cs42l84.regmap, CS42L84_REVID));
+
+	cs42l84_sleep_test_sleep(priv);
+	KUNIT_ASSERT_EQ(test, cs42l84_restore_regs(&priv->cs42l84), 0);
+	KUNIT_EXPECT_EQ(test, priv->num_accesses, baseline_accesses);
+
+	for (i = 0; i < priv->num_accesses; i++) {
+		if (!priv->accesses[i].write)
+			continue;
+		reg = priv->accesses[i].reg;
+		KUNIT_EXPECT_FALSE(test, reg >= 0x0010 && reg < 0x0110);
+		KUNIT_EXPECT_NE(test, reg, 0x2500U);
+		KUNIT_EXPECT_NE(test, reg, (unsigned int)CS42L84_REVID);
+	}
+}
+
+/*
+ * Cache-bypassed quiesce writes before sleep must not be recorded in
+ * written_regs or written back on resume.
+ */
+static void cs42l84_test_restore_skips_sleep_quiesce_writes(struct kunit *test)
+{
+	struct cs42l84_sleep_test_priv *priv = test->priv;
+	unsigned int i;
+
+	cs42l84_sleep_test_probe(priv);
+
+	/* Ensure SLEEP_CTL and WAKE_CTL are cached via reads only */
+	priv->regs[CS42L84_SLEEP_CTL] = 0x00;
+	priv->regs[CS42L84_WAKE_CTL] = 0x00;
+	KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, CS42L84_SLEEP_CTL, &i), 0);
+	KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, CS42L84_WAKE_CTL, &i), 0);
+
+	/* Simulate cs42l84_sleep_quiesce() bypassed writes */
+	priv->cs42l84.sleep_quiescing = true;
+	regcache_cache_bypass(priv->cs42l84.regmap, true);
+	KUNIT_ASSERT_EQ(test, regmap_write(priv->cs42l84.regmap, CS42L84_WAKE_CTL, 0xe0), 0);
+	KUNIT_ASSERT_EQ(test, regmap_write(priv->cs42l84.regmap, CS42L84_SLEEP_CTL, 0x01), 0);
+	regcache_cache_bypass(priv->cs42l84.regmap, false);
+	priv->cs42l84.sleep_quiescing = false;
+
+	cs42l84_sleep_test_sleep(priv);
+	KUNIT_ASSERT_EQ(test, cs42l84_restore_regs(&priv->cs42l84), 0);
+
+	for (i = 0; i < priv->num_accesses; i++) {
+		if (!priv->accesses[i].write)
+			continue;
+		KUNIT_EXPECT_NE(test, priv->accesses[i].reg, (unsigned int)CS42L84_SLEEP_CTL);
+		KUNIT_EXPECT_NE(test, priv->accesses[i].reg, (unsigned int)CS42L84_WAKE_CTL);
+	}
+}
+
 static int cs42l84_sleep_test_case_init(struct kunit *test)
 {
 	/* The driver's cache and volatile registers, on the logging bus */
@@ -825,6 +905,10 @@ static int cs42l84_sleep_test_case_init(struct kunit *test)
 
 	priv->cs42l84.dev = dev;
 	priv->cs42l84.regmap = regmap;
+	priv->cs42l84.written_regs = devm_bitmap_zalloc(dev,
+							cs42l84_regmap.max_register + 1,
+							GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv->cs42l84.written_regs);
 
 	return 0;
 }
@@ -832,6 +916,8 @@ static int cs42l84_sleep_test_case_init(struct kunit *test)
 static struct kunit_case cs42l84_sleep_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_restore_order),
 	KUNIT_CASE(cs42l84_test_restore_stops_at_error),
+	KUNIT_CASE(cs42l84_test_restore_skips_read_only_cached),
+	KUNIT_CASE(cs42l84_test_restore_skips_sleep_quiesce_writes),
 	{ } /* terminator */
 };
 
