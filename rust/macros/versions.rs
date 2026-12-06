@@ -97,7 +97,6 @@ static AGX_VERSIONS: VersionConfig = VersionConfig {
     ],
     versions: &[
         &["G13", "V12_3"],
-        &["G14", "V12_4"],
         &["G13", "V13_5"],
         &["G14", "V13_5"],
         &["G14X", "V13_5"],
