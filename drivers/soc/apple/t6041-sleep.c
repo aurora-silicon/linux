@@ -367,11 +367,23 @@ static void t6041_ps_lower(void __iomem *reg)
 {
 	u32 val = readl(reg);
 
+	if (!FIELD_GET(PS_TARGET, val) && !FIELD_GET(PS_ACTUAL, val))
+		return;
 	if (val & PS_AUTO_ENABLE) {
-		val &= ~(PS_AUTO_ENABLE | PS_FLAGS);
+		if (!FIELD_GET(PS_ACTUAL, val)) {
+			writel((val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) |
+			       PS_FLAGS, reg);
+			return;
+		}
+		val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
 		writel(val, reg);
+		if (FIELD_GET(PS_TARGET, val))
+			t6041_poll_until_us(reg, val,
+					    FIELD_GET(PS_ACTUAL, val) ==
+					    FIELD_GET(PS_TARGET, val),
+					    5000);
 	}
-	writel((val & ~PS_TARGET) | PS_FLAGS, reg);
+	writel((val & ~(PS_TARGET | PS_BUSY)) | PS_FLAGS, reg);
 }
 
 /* One byte to a PMU register over nub-spmi0: command, then data. */
@@ -1247,7 +1259,7 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
  */
 static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 {
-	const u32 keep = ~(u32)(PS_AUTO_ENABLE | PS_FLAGS | PS_TARGET);
+	const u32 keep = ~(u32)(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET);
 	unsigned int i, late = 0;
 	u32 v;
 
@@ -1267,7 +1279,8 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 			cur = readl(reg);
 		}
 		if (pt == (cur & PS_TARGET) && ((pre ^ cur) & PS_AUTO_ENABLE))
-			writel((cur & ~(PS_AUTO_ENABLE | PS_FLAGS)) | (pre & PS_AUTO_ENABLE), reg);
+			writel((cur & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS)) |
+			       (pre & PS_AUTO_ENABLE), reg);
 	}
 	for (i = s->n_restore; i-- > 0;) {
 		void __iomem *reg = s->ps_restore[i];
@@ -1278,14 +1291,14 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 		if (pt >= (cur & PS_TARGET))
 			continue;
 		if (cur & PS_AUTO_ENABLE) {
-			cur &= ~(PS_AUTO_ENABLE | PS_FLAGS);
+			cur &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
 			writel(cur, reg);
 		}
 		writel((cur & keep) | pt | PS_FLAGS, reg);
 		if (readl_poll_timeout_atomic(reg, v, FIELD_GET(PS_ACTUAL, v) == pt, 1, 3000))
 			late++;
 		if (pre & PS_AUTO_ENABLE)
-			writel((readl(reg) & ~PS_FLAGS) | PS_AUTO_ENABLE, reg);
+			writel((readl(reg) & ~(PS_BUSY | PS_FLAGS)) | PS_AUTO_ENABLE, reg);
 	}
 	return late;
 }
