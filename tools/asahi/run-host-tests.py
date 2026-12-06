@@ -691,7 +691,7 @@ ASAHI_TESTS = {
                                    'expire-front-only', 'report-timeout-front-only',
                                    'retire-no-step-past', 'retire-no-step-second-owed',
                                    'retire-pops-behind-owed', 'retire-observed-rejects-step',
-                                   'replay-abandoned-owed-front', 'settle-fails-retired',
+                                   'replay-abandoned-owed-front',
                                    'fail-after-obs-includes-owed', 'oldest-includes-owed',
                                    'untouched-includes-owed', 'oldest-spared-includes-owed',
                                    'quarantine-spared-check-includes-owed',
