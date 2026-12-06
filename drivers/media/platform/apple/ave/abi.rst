@@ -15,6 +15,9 @@ at 1920x1080 with B-frames enabled/disabled, and 3840x2160 with B-frames enabled
 They compare both deterministic synthetic DART addresses and masked images.
 The constant image tables in ave-image.c are unchanged by this refactor.
 
+The T6001 (M1 Max) build with TEXT CRC 65d16c38 is admitted for probe.
+Firmware boot and streaming require a qualified command layout.
+
 6070.11.1 is selected only for T6000 TEXT CRC 460c7a7c or T8112 TEXT CRC 25bfd039,
 with the corresponding SoC identity. Boot, seven-channel discovery, Config,
 Open, Close and scratch-confirmed Halt are implemented from the clean derived
