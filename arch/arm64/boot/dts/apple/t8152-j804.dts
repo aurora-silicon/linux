@@ -616,9 +616,9 @@
 	 * reserved-memory regions, and enables dcp, display, disp0-piodma,
 	 * and both DARTs atomically.
 	 */
-	/* disp0 reg[4]: PMC metadata window holding DISP_INT BWR agent 0 scratch. */
-	dcp_pmc: pmc-metadata@302800000 {
-		reg = <0x3 0x02800000 0x0 0x1d4000>;
+	/* disp0 reg[4] + 0x20000: PMC BWR agent 0 (DISP_INT) scratch slot. */
+	dcp_pmc: pmc-metadata@302820000 {
+		reg = <0x3 0x02820000 0x0 0x8>;
 		#apple,bw-scratch-cells = <3>;
 	};
 
@@ -648,15 +648,13 @@
 		power-domains = <&ps_disp_cpu>;
 		dma-coherent;
 		/* ADT pmgr bwr-agent DISP_INT (BIRQ 0x2b, agent 0 -> +0x20000). */
-		apple,bw-scratch = <&dcp_pmc 0 5 0x20000>;
+		apple,bw-scratch = <&dcp_pmc 0 5 0>;
 		apple,clock-ids = <361 433>;
 		clocks = <&dcp_fw_clk361>, <&dcp_fw_clk433>;
 		clock-names = "firmware-0", "firmware-1";
 		apple,notch-height = <74>;
 		phandle = <&dcp>;
 		status = "disabled";
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		disp0_piodma: piodma {
 			iommus = <&disp0_dart 16>;
