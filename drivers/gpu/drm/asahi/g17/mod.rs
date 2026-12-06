@@ -3181,6 +3181,9 @@ impl gpu::Gpu for Gpu {
         if !variant.m5_commands && variant.render_stage_prefixes {
             params.features |= crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
         }
+        if !variant.m5_commands && variant.max_tile_buffer >= command::TILE_BUFFER_48K {
+            params.features |= crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
+        }
         if variant.render_ray_query {
             params.features |=
                 u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY);
