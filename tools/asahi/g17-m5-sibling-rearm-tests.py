@@ -289,7 +289,7 @@ pub struct DescriptorRing;
 pub struct PoolDescriptor(u32);
 pub struct InitData { control_cursor: std::cell::Cell<u32> }
 pub struct KernelMapping;
-pub struct Vacated { _alias: Option<KernelMapping>, pages: Option<Pages>, _descriptors: Option<KernelMapping>, ring: Option<DescriptorRing>, _kit: Option<()>, owner: Option<u64> }
+pub struct Vacated { _alias: Option<KernelMapping>, pages: Option<Pages>, _descriptors: Option<KernelMapping>, ring: Option<DescriptorRing>, _kit: Option<()>, owner: Option<u64>, returns: Option<()> }
 pub struct FreeListRelease;
 enum ControlRecord { FreeListRelease(FreeListRelease) }
 struct Rings;

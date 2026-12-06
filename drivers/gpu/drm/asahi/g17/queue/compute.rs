@@ -74,8 +74,8 @@ static_assert!(core::mem::offset_of!(GraphLayout, items) == ITEMS);
 
 /// Aliases are destroyed before the logical root they name. Superseded bindings remain owned
 /// until the first exact successful publication under their replacement has retired.
-/// Backing of a vacated pool and descriptor ring, freed outside the device
-/// mutex. Field order drops each client alias before the storage it names.
+/// Backing of a vacated pool and descriptor ring, freed or returned to its owner outside the
+/// device mutex. Field order drops each client alias before the storage it names.
 pub(crate) struct Vacated {
     _alias: Option<mmu::KernelMapping>,
     pages: Option<crate::g17::freelist::Pages>,
@@ -86,21 +86,37 @@ pub(crate) struct Vacated {
     /// The owner whose backing the pages and ring are, which they go back to while it has
     /// compute commands ([`reserve`]).
     owner: Option<u64>,
+    /// The owner's spares, which the pages and ring return to when this is dropped.
+    returns: Option<Arc<reserve::Reserve>>,
+}
+
+impl Drop for Vacated {
+    fn drop(&mut self) {
+        let Some(reserve) = self.returns.take() else { return };
+        // The pages and ring map at the same client addresses again: their views go first.
+        self.drop_aliases();
+        reserve.give_back(self.pages.take(), self.ring.take());
+    }
 }
 
 impl Vacated {
     /// Spare backing to free off the device mutex.
     pub(crate) fn spares(pages: Option<crate::g17::freelist::Pages>, ring: Option<DescriptorRing>,
         kit: Option<Kit>) -> Self {
-        Self { _alias: None, pages, _descriptors: None, ring, _kit: kit, owner: None }
+        Self { _alias: None, pages, _descriptors: None, ring, _kit: kit, owner: None, returns: None }
     }
     /// The owner the pages and ring go back to.
     pub(crate) fn returns_to(&self) -> Option<u64> {
         self.owner
     }
-    /// The pages and ring, to keep for their owner. Whatever is put back is freed with the rest.
-    pub(crate) fn backing(&mut self) -> (&mut Option<crate::g17::freelist::Pages>, &mut Option<DescriptorRing>) {
-        (&mut self.pages, &mut self.ring)
+    /// Returns the pages and ring to `reserve`, their owner's, when this is dropped.
+    pub(crate) fn return_to(&mut self, reserve: Arc<reserve::Reserve>) {
+        self.returns = Some(reserve);
+    }
+    /// Whether dropping this frees pool pages or a ring, rather than returning them to their
+    /// owner or freeing only client views.
+    pub(crate) fn frees_backing(&self) -> bool {
+        self.returns.is_none() && (self.pages.is_some() || self.ring.is_some())
     }
     /// Drops the client views of the backing now.
     pub(crate) fn drop_aliases(&mut self) {
@@ -2163,6 +2179,7 @@ impl Queue {
             ring: self.graph.vacate_ring(),
             _kit: None,
             owner: self.backing_owner.take(),
+            returns: None,
         }
     }
     /// Binds a reusable physical queue with its own dedicated compute pool as an additional
@@ -2367,6 +2384,7 @@ impl Queue {
             ring,
             _kit: None,
             owner: self.backing_owner.take(),
+            returns: None,
         })
     }
     /// An idle retained queue whose USC backing may be given back.
@@ -2564,6 +2582,7 @@ impl Queue {
             ring,
             _kit: None,
             owner: self.backing_owner.take(),
+            returns: None,
         }))
     }
     /// Installs fresh backing into a vacant pool; returns the descriptor row data
@@ -2602,6 +2621,7 @@ impl Queue {
             ring: old_ring,
             _kit: None,
             owner: self.backing_owner,
+            returns: None,
         });
         self.backing_owner = Some(owner);
         Ok((self.pool.descriptor()?, vacated))
@@ -2687,6 +2707,7 @@ impl Queue {
             ring: None,
             _kit: None,
             owner,
+            returns: None,
         })
     }
 

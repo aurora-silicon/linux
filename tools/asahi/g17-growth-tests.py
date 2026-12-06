@@ -93,9 +93,9 @@ impl Pool {
 enum ControlRecord {FreeListRelease(u64)}
 struct Rings;
 impl Rings {fn publish_control(_:&initdata::InitData,_:&ControlRecord)->Result<u32>{Ok(3)}}
-struct Vacated {_alias:Option<u64>,pages:Option<Pages>,_descriptors:Option<u64>,ring:Option<u64>,_kit:Option<()>,owner:Option<u64>}
+struct Vacated {_alias:Option<u64>,pages:Option<Pages>,_descriptors:Option<u64>,ring:Option<u64>,_kit:Option<()>,owner:Option<u64>,returns:Option<()>}
 // The owners' spare backing: what a queue gives back stays its owner's while it has commands.
-fn keep_backing(_:&mut (),_:&mut Vacated){}
+fn keep_backing(_:&(),_:&mut Vacated){}
 impl Graph {fn vacate_ring(&mut self)->Option<u64>{Some(1)}}
 ''' + '#[derive(Clone, Copy)]\n' + item(source, 'pub(crate) struct Growth') + r'''
 impl Queue {

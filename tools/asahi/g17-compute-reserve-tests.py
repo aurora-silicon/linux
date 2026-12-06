@@ -21,14 +21,15 @@ owner's spares, and what a queue gives back returns to its owner:
   `finish_uninstalled_compute`) allocate no device memory;
 - every place a queue gives backing back keeps it for its owner; close and the
   pool pass free spares; another open owner's backing is never bound;
-- compiled: the production `keep_backing`, `stock` and `trim_reserves` with the
-  production spare bookkeeping keep a claimed owner's backing, free an idle or
-  unknown owner's, and free every spare exactly once.
+- compiled: the production `keep_backing`, `Reserve::give_back`, `Vacated`'s drop,
+  `stock` and `trim_reserves` with the production spare bookkeeping keep a claimed
+  owner's backing, return it only once its client views are gone, free an idle or
+  unknown owner's and pages whose tables cannot be reset, and free every spare
+  exactly once.
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
 claim-after-provision / free-returned / bind-other-owner / kit-needs-qid /
-keep-idle inject a
-fault and must be caught.
+keep-idle / return-before-unmap inject a fault and must be caught.
 """
 import os
 import subprocess
@@ -87,7 +88,7 @@ def sources(mutation):
             '        }\n        let claim = claim.map(|()| super::context::ComputeClaim::new(&self.context));', 1)
     elif mutation == 'free-returned':
         files['runtime.rs'] = files['runtime.rs'].replace(
-            '                keep_backing(&mut self.reserves, &mut vacated);\n', '', 1)
+            '                keep_backing(&self.reserves, &mut vacated);\n', '', 1)
     elif mutation == 'bind-other-owner':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '            if !queue.pool_fits(required) || !queue.pool_serves(context.vm())\n'
@@ -96,6 +97,9 @@ def sources(mutation):
     elif mutation == 'kit-needs-qid':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '|| queue.owner() == Some(owner));', '|| queue.owner() == Some(owner))\n            && self.compute_qid_fits();', 1)
+    elif mutation == 'return-before-unmap':
+        files['queue/compute.rs'] = files['queue/compute.rs'].replace(
+            '        self.drop_aliases();\n        reserve.give_back(', '        reserve.give_back(', 1)
     elif mutation == 'keep-idle':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '    if !reserve.context.compute_claimed() {\n        return;\n    }\n', '', 1)
@@ -159,8 +163,11 @@ def structure(files):
         'the claim precedes the SUBMIT provision, and the command is queued after it': ordered(
             item(files['queue/mod.rs'], '    fn enqueue('), 'super::context::ComputeClaim::new(&self.context)',
             'self.ensure_compute(command)?;', 'Packet::new(', 'claim,', '.enqueue(packet'),
-        'given-back pools go to their owner': 'keep_backing(&mut self.reserves, &mut vacated);' in item(runtime, 'pub(super) fn observe_pool_releases('),
-        'recycled rings go to their owner': 'keep_backing(&mut self.queues.reserves, &mut vacated);' in item(runtime, 'pub(in crate::g17) fn service_compute_pools('),
+        'given-back pools go to their owner': 'keep_backing(&self.reserves, &mut vacated);' in item(runtime, 'pub(super) fn observe_pool_releases('),
+        'recycled rings go to their owner': 'keep_backing(&self.queues.reserves, &mut vacated);' in item(runtime, 'pub(in crate::g17) fn service_compute_pools('),
+        # Resetting may allocate, and the pages may still be mapped where they map again.
+        'returned backing goes back off the device mutex': 'return_to(' in item(runtime, 'fn keep_backing(')
+            and not re.search(r'reset\(|put_pages\(|put_ring\(', item(runtime, 'fn keep_backing(')),
         'the pool pass frees idle owners\' spares': 'self.queues.trim_reserves(deferred);' in item(runtime, 'pub(in crate::g17) fn service_compute_pools('),
         'growth keeps the smaller pages': 'firmware.queues.keep_returned(&mut old);' in item(runtime, '    fn grow_compute('),
         'a never-published queue gives its backing back': ordered(item(runtime, '    fn finish_uninstalled_compute('),
@@ -184,7 +191,8 @@ def compiled(files):
     """Runs the production give-back, stock and trim with the production spare bookkeeping."""
     runtime = files['runtime.rs']
     reserve = files['queue/compute/reserve.rs']
-    spares = reserve[reserve.index('const PAGES'):reserve.index('#[kunit_tests')]
+    spares = reserve[reserve.index('const PAGES'):reserve.index('/// An owner\'s spares behind their own lock')]
+    vacated_drop = item(files['queue/compute.rs'], 'impl Drop for Vacated {')
     owner = item(runtime, 'pub(super) struct OwnerReserve {') + '\n' + item(runtime, 'impl OwnerReserve {')
     methods = '\n'.join(item(runtime, sig) for sig in ['    fn owner_reserve(', '    pub(super) fn stock(',
                                                         '    fn trim_reserves('])
@@ -192,22 +200,41 @@ def compiled(files):
     replace = lambda text: (text.replace('pub(super) ', '').replace('super::freelist::Pages', 'Pages')
                             .replace('compute::reserve::Spares', 'Spares').replace('compute::DescriptorRing', 'Ring')
                             .replace('compute::Kit', 'Kit').replace('compute::Vacated', 'Vacated')
+                            .replace('compute::reserve::Reserve', 'Reserve').replace('crate::g17::freelist::Pages', 'Pages')
+                            .replace('super::DescriptorRing', 'Ring').replace('super::Kit', 'Kit')
                             .replace('crate::g17::pairs::COMPUTE_CHANNELS_MAX', '3')
                             .replace('self.reserves.push_within_capacity(new)', 'push_within(&mut self.reserves, new)'))
     source = r'''
 #![allow(dead_code)]
-use std::sync::{Arc, atomic::{AtomicUsize, AtomicU32, Ordering}};
+use std::sync::{Arc, MutexGuard, atomic::{AtomicBool, AtomicUsize, AtomicU32, Ordering}};
 type KVec<T> = Vec<T>;
 type KBox<T> = Box<T>;
 type Result<T = ()> = std::result::Result<T, i32>;
 #[derive(Clone, Copy)] enum ComputeCapacity { Blocks(usize) }
 static MADE: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicUsize = AtomicUsize::new(0);
+static ALIASES: AtomicUsize = AtomicUsize::new(0);
+static RESET_FAILS: AtomicBool = AtomicBool::new(false);
+static NOTIFIED: AtomicUsize = AtomicUsize::new(0);
 struct Pages(usize, bool);
 impl Pages {
     fn new(blocks: usize) -> Self { MADE.fetch_add(1, Ordering::SeqCst); Self(blocks, false) }
-    fn reset(&mut self) -> Result { self.1 = true; Ok(()) }
+    fn reset(&mut self) -> Result {
+        assert_eq!(ALIASES.load(Ordering::SeqCst), 0, "returned backing must lose its client views before reuse");
+        if RESET_FAILS.load(Ordering::SeqCst) { return Err(-12); }
+        self.1 = true; Ok(())
+    }
 }
+/// A client view of returned backing.
+struct Alias;
+impl Alias { fn new() -> Self { ALIASES.fetch_add(1, Ordering::SeqCst); Self } }
+impl Drop for Alias { fn drop(&mut self) { ALIASES.fetch_sub(1, Ordering::SeqCst); } }
+struct Mutex<T>(std::sync::Mutex<T>);
+impl<T> Mutex<T> { fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() } }
+struct Availability;
+impl Availability { fn notify(&self) { NOTIFIED.fetch_add(1, Ordering::SeqCst); } }
+struct Reserve { spares: Mutex<OwnerSpares>, returned: Arc<Availability> }
+fn reserve() -> Arc<Reserve> { Arc::new(Reserve { spares: Mutex(std::sync::Mutex::new(Spares::new())), returned: Arc::new(Availability) }) }
 impl Drop for Pages { fn drop(&mut self) { FREED.fetch_add(1, Ordering::SeqCst); } }
 struct Ring(bool);
 impl Ring {
@@ -230,11 +257,15 @@ impl Capacity for Pages {
 struct Context(AtomicU32);
 impl Context { fn compute_claimed(&self) -> bool { self.0.load(Ordering::SeqCst) != 0 } }
 /// What a queue gives back.
-struct Vacated { pages: Option<Pages>, ring: Option<Ring>, kit: Option<Kit>, owner: Option<u64> }
+struct Vacated { _alias: Option<Alias>, pages: Option<Pages>, ring: Option<Ring>, kit: Option<Kit>,
+    owner: Option<u64>, returns: Option<Arc<Reserve>> }
 impl Vacated {
-    fn spares(pages: Option<Pages>, ring: Option<Ring>, kit: Option<Kit>) -> Self { Self { pages, ring, kit, owner: None } }
+    fn spares(pages: Option<Pages>, ring: Option<Ring>, kit: Option<Kit>) -> Self {
+        Self { _alias: None, pages, ring, kit, owner: None, returns: None }
+    }
     fn returns_to(&self) -> Option<u64> { self.owner }
-    fn backing(&mut self) -> (&mut Option<Pages>, &mut Option<Ring>) { (&mut self.pages, &mut self.ring) }
+    fn return_to(&mut self, reserve: Arc<Reserve>) { self.returns = Some(reserve); }
+    fn drop_aliases(&mut self) { drop(self._alias.take()); }
 }
 struct DeferredBatch { vacated: Vec<Vacated>, room: usize }
 impl DeferredBatch {
@@ -242,31 +273,37 @@ impl DeferredBatch {
     fn defer_vacated(&mut self, vacated: Vacated) { self.vacated.push(vacated) }
 }
 struct Registry { reserves: KVec<KBox<OwnerReserve>> }
-''' + replace(owner) + '\n' + replace(keep) + '\nimpl Registry {\n' + replace(methods) + r'''
+''' + replace(owner) + '\n' + replace(keep) + '\n' + vacated_drop + '\nimpl Registry {\n' + replace(methods) + r'''
 }
 fn back(owner: u64, blocks: usize) -> Vacated {
-    Vacated { pages: Some(Pages::new(blocks)), ring: Some(Ring::new()), kit: None, owner: Some(owner) }
+    Vacated { _alias: Some(Alias::new()), pages: Some(Pages::new(blocks)), ring: Some(Ring::new()), kit: None,
+        owner: Some(owner), returns: None }
 }
 fn main() {
     let a = Arc::new(Context(AtomicU32::new(1)));
     let b = Arc::new(Context(AtomicU32::new(1)));
     let mut registry = Registry { reserves: Vec::with_capacity(2) };
     // SUBMIT stocks a new owner: its reserve and its first set.
-    let (unused, rest) = registry.stock(1, Some(Box::new(OwnerReserve::new(1, a.clone()))),
+    let (unused, rest) = registry.stock(1, Some(Box::new(OwnerReserve::new(1, a.clone(), reserve()))),
         Some(Pages::new(21)), Some(Ring::new()), Some(Kit::new()));
     assert!(rest.is_none() && unused.pages.is_none() && unused.ring.is_none() && unused.kit.is_none());
     drop(unused);
-    let (unused, _) = registry.stock(2, Some(Box::new(OwnerReserve::new(2, b.clone()))), Some(Pages::new(21)), None, None);
+    let (unused, _) = registry.stock(2, Some(Box::new(OwnerReserve::new(2, b.clone(), reserve()))), Some(Pages::new(21)), None, None);
     drop(unused);
     assert_eq!(FREED.load(Ordering::SeqCst), 0, "stocking frees nothing");
-    // A queue gives owner 1's backing back while it has commands: kept, reset, cleared.
+    // A queue gives owner 1's backing back while it has commands: kept, reset, cleared, and
+    // only once it is dropped, off the device mutex, after its client view.
     let mut returned = back(1, 30);
-    keep_backing(&mut registry.reserves, &mut returned);
-    assert!(returned.pages.is_none() && returned.ring.is_none(), "a claimed owner's backing must be kept");
+    keep_backing(&registry.reserves, &mut returned);
+    assert!(returned.returns.is_some(), "a claimed owner's backing must be kept");
+    assert!(!registry.owner_reserve(1).unwrap().spares.lock().fits(ComputeCapacity::Blocks(30)),
+        "backing must not return while its client view is mapped");
+    let notified = NOTIFIED.load(Ordering::SeqCst);
     drop(returned);
     assert_eq!(FREED.load(Ordering::SeqCst), 0);
+    assert_eq!(NOTIFIED.load(Ordering::SeqCst), notified + 1, "a returned set wakes its waiters");
     {
-        let spares = &mut registry.owner_reserve(1).unwrap().spares;
+        let mut spares = registry.owner_reserve(1).unwrap().spares.lock();
         let pages = spares.take_pages(ComputeCapacity::Blocks(30)).unwrap();
         assert!(pages.1, "kept pages are reset");
         let (first, second) = (spares.take_ring().unwrap(), spares.take_ring().unwrap());
@@ -276,25 +313,34 @@ fn main() {
     // Owner 2 has no commands: what comes back is freed, as is an unknown owner's.
     b.0.store(0, Ordering::SeqCst);
     let mut idle = back(2, 30);
-    keep_backing(&mut registry.reserves, &mut idle);
-    assert!(idle.pages.is_some() && idle.ring.is_some(), "an idle owner's backing must be freed");
+    keep_backing(&registry.reserves, &mut idle);
+    assert!(idle.returns.is_none(), "an idle owner's backing must be freed");
     drop(idle);
     let mut unknown = back(9, 21);
-    keep_backing(&mut registry.reserves, &mut unknown);
-    assert!(unknown.pages.is_some());
+    keep_backing(&registry.reserves, &mut unknown);
+    assert!(unknown.returns.is_none());
     drop(unknown);
+    // Pages whose tables cannot be written again are freed, never kept stale.
+    let before = FREED.load(Ordering::SeqCst);
+    RESET_FAILS.store(true, Ordering::SeqCst);
+    let mut stale = back(1, 40);
+    keep_backing(&registry.reserves, &mut stale);
+    drop(stale);
+    RESET_FAILS.store(false, Ordering::SeqCst);
+    assert_eq!(FREED.load(Ordering::SeqCst), before + 1, "unreset pages must be freed");
+    assert!(!registry.owner_reserve(1).unwrap().spares.lock().fits(ComputeCapacity::Blocks(40)));
     // The pool pass frees an idle owner's spares and keeps a claimed owner's.
     let mut deferred = DeferredBatch { vacated: Vec::new(), room: 8 };
     registry.trim_reserves(&mut deferred);
-    assert!(registry.owner_reserve(2).unwrap().spares.is_empty(), "the pool pass must free idle spares");
-    assert!(!registry.owner_reserve(1).unwrap().spares.is_empty(), "a claimed owner keeps its spares");
+    assert!(registry.owner_reserve(2).unwrap().spares.lock().is_empty(), "the pool pass must free idle spares");
+    assert!(!registry.owner_reserve(1).unwrap().spares.lock().is_empty(), "a claimed owner keeps its spares");
     drop(deferred);
     // Close: owner 1 exits with its reserve unused; everything was freed exactly once.
     let index = registry.reserves.iter().position(|reserve| reserve.owner == 1).unwrap();
     drop(registry.reserves.swap_remove(index));
     drop(registry);
     assert_eq!(MADE.load(Ordering::SeqCst), FREED.load(Ordering::SeqCst), "every spare is freed exactly once");
-    println!("PASS compute reserve: SUBMIT stocks, a claimed owner keeps what its queues give back (reset), an idle or unknown owner's backing and idle spares are freed, and close frees the rest, each once");
+    println!("PASS compute reserve: SUBMIT stocks, a claimed owner keeps what its queues give back (reset, after its client views, with a wake), an idle or unknown owner's backing, unresettable pages and idle spares are freed, and close frees the rest, each once");
 }
 '''
     with tempfile.TemporaryDirectory(prefix='g17-compute-reserve-') as tmp:
@@ -334,7 +380,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
                                                'claim-after-provision', 'free-returned', 'bind-other-owner',
-                                               'kit-needs-qid', 'keep-idle'])
+                                               'kit-needs-qid', 'keep-idle', 'return-before-unmap'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:

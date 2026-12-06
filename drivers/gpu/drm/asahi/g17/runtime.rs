@@ -260,14 +260,14 @@ impl Drop for ComputeSlot {
 pub(super) struct OwnerReserve {
     owner: u64,
     context: Arc<Context>,
-    spares: compute::reserve::Spares<super::freelist::Pages, compute::DescriptorRing, compute::Kit>,
+    spares: Arc<compute::reserve::Reserve>,
     /// A sibling channel found no backing: the next SUBMIT provisions some, if it can.
     wants_sibling: bool,
 }
 
 impl OwnerReserve {
-    pub(super) fn new(owner: u64, context: Arc<Context>) -> Self {
-        Self { owner, context, spares: compute::reserve::Spares::new(), wants_sibling: false }
+    pub(super) fn new(owner: u64, context: Arc<Context>, spares: Arc<compute::reserve::Reserve>) -> Self {
+        Self { owner, context, spares, wants_sibling: false }
     }
 }
 
@@ -288,26 +288,16 @@ impl Lacks {
 }
 
 /// Keeps the pages and ring a queue gave back for their owner while it has compute commands
-/// ([`Context::compute_claimed`]); what is not kept stays in `vacated`, to be freed with it. An
-/// owner without commands is idle: its backing is freed, as before it had a reserve.
-fn keep_backing(reserves: &mut KVec<KBox<OwnerReserve>>, vacated: &mut compute::Vacated) {
+/// ([`Context::compute_claimed`]): they return to its spares when `vacated` is dropped, off the
+/// device mutex and after their client views ([`compute::Vacated`]). An owner without commands
+/// is idle: its backing is freed, as before it had a reserve.
+fn keep_backing(reserves: &KVec<KBox<OwnerReserve>>, vacated: &mut compute::Vacated) {
     let Some(owner) = vacated.returns_to() else { return };
-    let Some(reserve) = reserves.iter_mut().find(|reserve| reserve.owner == owner) else { return };
+    let Some(reserve) = reserves.iter().find(|reserve| reserve.owner == owner) else { return };
     if !reserve.context.compute_claimed() {
         return;
     }
-    let (pages, ring) = vacated.backing();
-    if let Some(mut returned) = pages.take() {
-        // Unreset tables would hand the firmware the old free list.
-        *pages = match returned.reset() {
-            Ok(()) => reserve.spares.put_pages(returned),
-            Err(_) => Some(returned),
-        };
-    }
-    if let Some(mut returned) = ring.take() {
-        returned.clear();
-        *ring = reserve.spares.put_ring(returned);
-    }
+    vacated.return_to(reserve.spares.clone());
 }
 
 pub(super) struct Registry {
@@ -645,24 +635,24 @@ impl Registry {
         self.reserves.iter_mut().find(|reserve| reserve.owner == owner).map(|reserve| &mut **reserve)
     }
 
-    fn spares(&self, owner: u64) -> Option<&compute::reserve::Spares<super::freelist::Pages,
-        compute::DescriptorRing, compute::Kit>> {
-        self.reserves.iter().find(|reserve| reserve.owner == owner).map(|reserve| &reserve.spares)
+    /// `owner`'s spares, under their own lock (inside the device mutex).
+    fn spares(&self, owner: u64) -> Option<kernel::sync::MutexGuard<'_, compute::reserve::OwnerSpares>> {
+        self.reserves.iter().find(|reserve| reserve.owner == owner).map(|reserve| reserve.spares.lock())
     }
 
     /// What a publication of `owner` at `required` would lack: its spares, and the backing its
     /// queues hold (also while they give it back), serve it otherwise.
     pub(super) fn compute_lacks(&self, owner: u64, required: super::freelist::ComputeCapacity) -> Lacks {
-        let spares = self.spares(owner);
+        let (spare_pages, spare_ring, spare_kit) = self.spares(owner).map_or((false, false, false),
+            |spares| (spares.fits(required), spares.has_ring(), spares.has_kit()));
         let queues = || self.compute.iter().flatten().filter_map(|entry| entry.queue.as_deref());
         let held = || queues().filter(|queue| queue.backing_owner() == Some(owner));
-        let pages = !spares.is_some_and(|spares| spares.fits(required))
-            && !held().any(|queue| queue.backing_fits(required));
-        let ring = !spares.is_some_and(|spares| spares.has_ring()) && !held().any(|queue| queue.has_ring());
+        let pages = !spare_pages && !held().any(|queue| queue.backing_fits(required));
+        let ring = !spare_ring && !held().any(|queue| queue.has_ring());
         // A kit for an owner without a queue of its own: a QID that frees up later is built on
         // without allocating. One with a queue gets a channel through an existing queue, which
         // stays until processor stop.
-        let kit = !spares.is_some_and(|spares| spares.has_kit())
+        let kit = !spare_kit
             && !queues().any(|queue| queue.backing_owner() == Some(owner) || queue.owner() == Some(owner));
         let sibling = self.reserves.iter().any(|reserve| reserve.owner == owner && reserve.wants_sibling);
         Lacks { pages, ring, kit, sibling }
@@ -689,9 +679,11 @@ impl Registry {
             return (compute::Vacated::spares(pages, ring, kit), reserve);
         };
         target.wants_sibling = false;
-        let pages = pages.and_then(|pages| target.spares.put_pages(pages));
-        let ring = ring.and_then(|ring| target.spares.put_ring(ring));
-        let kit = kit.and_then(|kit| target.spares.put_kit(kit));
+        let mut spares = target.spares.lock();
+        let pages = pages.and_then(|pages| spares.put_pages(pages));
+        let ring = ring.and_then(|ring| spares.put_ring(ring));
+        let kit = kit.and_then(|kit| spares.put_kit(kit));
+        drop(spares);
         (compute::Vacated::spares(pages, ring, kit), reserve)
     }
 
@@ -699,7 +691,7 @@ impl Registry {
     /// both or neither.
     fn take_set(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
         -> Option<(super::freelist::Pages, compute::DescriptorRing)> {
-        let spares = &mut self.owner_reserve(owner)?.spares;
+        let mut spares = self.spares(owner)?;
         if !spares.fits(required) || !spares.has_ring() {
             return None;
         }
@@ -721,13 +713,13 @@ impl Registry {
         if !self.can_build_fresh(owner, required) {
             return None;
         }
-        let spares = &mut self.owner_reserve(owner)?.spares;
+        let mut spares = self.spares(owner)?;
         Some((spares.take_kit()?, spares.take_pages(required)?, spares.take_ring()?))
     }
 
     fn take_pages(&mut self, owner: u64, required: super::freelist::ComputeCapacity)
         -> Option<super::freelist::Pages> {
-        self.owner_reserve(owner)?.spares.take_pages(required)
+        self.spares(owner)?.take_pages(required)
     }
 
     /// Gives `owner` back what one of its publications took and did not use. Returns what is
@@ -739,11 +731,11 @@ impl Registry {
         ring: Option<compute::DescriptorRing>,
         kit: Option<compute::Kit>,
     ) -> compute::Vacated {
-        match self.owner_reserve(owner) {
-            Some(reserve) => compute::Vacated::spares(
-                pages.and_then(|pages| reserve.spares.put_pages(pages)),
-                ring.and_then(|ring| reserve.spares.put_ring(ring)),
-                kit.and_then(|kit| reserve.spares.put_kit(kit)),
+        match self.spares(owner) {
+            Some(mut spares) => compute::Vacated::spares(
+                pages.and_then(|pages| spares.put_pages(pages)),
+                ring.and_then(|ring| spares.put_ring(ring)),
+                kit.and_then(|kit| spares.put_kit(kit)),
             ),
             None => compute::Vacated::spares(pages, ring, kit),
         }
@@ -758,7 +750,7 @@ impl Registry {
 
     /// Keeps what a queue gave back for its owner ([`keep_backing`]).
     fn keep_returned(&mut self, vacated: &mut compute::Vacated) {
-        keep_backing(&mut self.reserves, vacated);
+        keep_backing(&self.reserves, vacated);
     }
 
     /// Asks the idle queues holding `owner`'s backing that serves `required` to give it back: a
@@ -789,9 +781,10 @@ impl Registry {
     /// The spares of owners without compute commands go to `deferred`, to be freed: an idle
     /// owner's next SUBMIT provisions again.
     fn trim_reserves(&mut self, deferred: &mut DeferredBatch) {
-        for reserve in self.reserves.iter_mut().filter(|reserve| !reserve.context.compute_claimed()) {
+        for reserve in self.reserves.iter().filter(|reserve| !reserve.context.compute_claimed()) {
+            let mut spares = reserve.spares.lock();
             while deferred.vacated_room() {
-                let Some((pages, ring, kit)) = reserve.spares.take_any() else { break };
+                let Some((pages, ring, kit)) = spares.take_any() else { break };
                 deferred.defer_vacated(compute::Vacated::spares(pages, ring, kit));
             }
         }
@@ -1334,7 +1327,7 @@ impl Registry {
         {
             if !deferred.vacated_room() { break; }
             if let Some(mut vacated) = queue.observe_vacancy(consumer, producer)? {
-                keep_backing(&mut self.reserves, &mut vacated);
+                keep_backing(&self.reserves, &mut vacated);
                 deferred.defer_vacated(vacated);
                 freed += 1;
             }
@@ -3666,9 +3659,12 @@ impl Backend {
         let client = self.context.vm().memory_client();
         let charged = super::object::Allocator { dev: &dev, uat: &uat, client };
         let device = super::object::Allocator { dev: &dev, uat: &uat, client: None };
-        let reserve = (!reserved)
-            .then(|| KBox::new(OwnerReserve::new(self.owner, self.context.clone()), GFP_KERNEL))
-            .transpose()?;
+        let reserve = if reserved {
+            None
+        } else {
+            let spares = compute::reserve::Reserve::new(self.shared.channels.clone())?;
+            Some(KBox::new(OwnerReserve::new(self.owner, self.context.clone(), spares), GFP_KERNEL)?)
+        };
         let mut pages = lacks.pages
             .then(|| super::freelist::Pages::for_compute(&charged, required, client)).transpose()?;
         let mut ring = lacks.ring
@@ -5000,7 +4996,7 @@ impl super::Firmware {
             queue.recycle_quarantined_idle()?;
             if deferred.vacated_room() {
                 if let Some(mut vacated) = queue.take_recycled_ring() {
-                    keep_backing(&mut self.queues.reserves, &mut vacated);
+                    keep_backing(&self.queues.reserves, &mut vacated);
                     deferred.defer_vacated(vacated);
                     freed = true;
                 }
