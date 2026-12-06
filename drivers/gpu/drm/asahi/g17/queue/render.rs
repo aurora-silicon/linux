@@ -573,6 +573,9 @@ impl Pair {
     pub(crate) fn published_in_flight(&self) -> bool {
         !self.quarantined && self.active.iter().any(|active| active.outer_published)
     }
+    pub(crate) fn quarantined(&self) -> bool {
+        self.quarantined
+    }
     pub(crate) fn room(&self) -> bool {
         !self.quarantined && self.owner.is_some() && self.prepared.is_none() && self.active.room()
     }

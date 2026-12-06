@@ -799,6 +799,7 @@ impl Dev { fn as_ref(&self) -> &Self { self } }
 pub struct State(RefCell<Option<Box<Firmware>>>);
 impl State { fn lock(&self) -> RefMut<'_, Option<Box<Firmware>>> { self.0.borrow_mut() } }
 pub struct Shared { state: State, dev: Dev }
+impl Shared { fn queue_events_for_quarantine(&self) {} }
 pub struct Backend { owner: u64, shared: Shared }
 impl Backend {
     fn defer_compute_timeout(&self, _: &Arc<Packet>, _: u8, _: u32) -> g17::timeout::Decision {

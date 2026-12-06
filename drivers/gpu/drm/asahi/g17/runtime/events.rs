@@ -570,6 +570,8 @@ impl crate::g17::Shared {
         crate::g17::trace::event(2);
         self.queue_feed();
         *self.worker_deferred.lock() = Some(deferred);
+        // A quarantine after this pass's idle check (or out of a completion it signalled).
+        self.queue_events_for_quarantine();
         if let Err(error) = result {
             dev_err!(self.dev.as_ref(), "GPU event service failed: {:?}\n", error);
             self.lose_device_quietly();

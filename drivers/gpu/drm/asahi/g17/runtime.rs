@@ -167,6 +167,9 @@ impl ComputeCell {
 pub(super) struct QueueGuard<'a> {
     cell: &'a ComputeCell,
     queue: core::ptr::NonNull<compute::Queue>,
+    /// The queue was quarantined when locked: dropping the guard notes a quarantine that began
+    /// under it ([`super::qos::note_quarantine`]).
+    quarantined: bool,
     _guard: kernel::sync::MutexGuard<'a, Option<KBox<compute::Queue>>>,
 }
 
@@ -175,8 +178,10 @@ impl<'a> QueueGuard<'a> {
         cell: &'a ComputeCell,
         mut guard: kernel::sync::MutexGuard<'a, Option<KBox<compute::Queue>>>,
     ) -> Option<Self> {
-        let queue = core::ptr::NonNull::from((*guard).as_deref_mut()?);
-        Some(Self { cell, queue, _guard: guard })
+        let queue = (*guard).as_deref_mut()?;
+        let quarantined = queue.quarantined();
+        let queue = core::ptr::NonNull::from(queue);
+        Some(Self { cell, queue, quarantined, _guard: guard })
     }
 }
 
@@ -184,6 +189,9 @@ impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: `_guard` drops after `Drop::drop`, so `self.queue` remains locked and valid.
         let queue = unsafe { self.queue.as_ref() };
+        if !self.quarantined && queue.quarantined() && queue.active_len() != 0 {
+            super::qos::note_quarantine();
+        }
         self.cell.sync_stats(Some(queue));
     }
 }
@@ -2501,6 +2509,9 @@ impl DeferredBatch {
             if completion.poisons(*error) {
                 completion.status().record(*error);
             }
+            // A render pair quarantined with work fails each command it has not failed yet
+            // through here. Compute queues note theirs when unlocked ([`QueueGuard`]).
+            super::qos::note_quarantine();
         }
         match value {
             Deferred::Retired(completion, Err(error)) | Deferred::Drained(completion, Err(error))
