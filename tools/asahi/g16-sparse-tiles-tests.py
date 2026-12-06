@@ -62,6 +62,7 @@ mod uapi {
         pub gpu_hal_generation: u32,
         pub max_commands_per_submission: u32,
         pub max_attachments: u32,
+        pub max_mesh_workgroups: u32,
         pub core_masks: [u64; 4],
     }
 }
@@ -102,6 +103,7 @@ struct Cfg {
     gpu_hal_generation: u32,
     max_tile_buffer: u32,
     pub supports_few_primitives: bool,
+    pub max_mesh_workgroups: u32,
 }
 
 struct Abi(bool);
@@ -139,6 +141,7 @@ fn mock_gpu(gen: u32) -> Gpu {
             gpu_hal_generation: 2,
             max_tile_buffer: hw::sizes::TILE_BUFFER_48K,
             supports_few_primitives: gen >= 16,
+            max_mesh_workgroups: 0,
         },
         abi: Abi(false),
         id: Id { core_masks: [0x3ff, 0] },

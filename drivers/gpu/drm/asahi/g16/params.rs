@@ -131,6 +131,7 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
     params.gpu_hal_generation = gpu.cfg.gpu_hal_generation;
     params.max_commands_per_submission = super::command::MAX_COMMANDS;
     params.max_attachments = hw::sizes::MAX_ATTACHMENTS as u32;
+    params.max_mesh_workgroups = gpu.cfg.max_mesh_workgroups;
     for (i, mask) in gpu.id.core_masks.iter().enumerate() {
         *(params.core_masks.get_mut(i).ok_or(EIO)?) = (*mask).into();
     }

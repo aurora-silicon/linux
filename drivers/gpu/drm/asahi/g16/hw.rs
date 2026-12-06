@@ -108,6 +108,8 @@ pub(crate) struct Config {
     /// Whether this chip/firmware combination accepts DRM_ASAHI_RENDER_FEW_PRIMITIVES
     /// (`isp_control |= 1`) without hanging. Reported as DRM_ASAHI_FEATURE_FEW_PRIMITIVES.
     pub(crate) supports_few_primitives: bool,
+    /// Maximum concurrent mesh shader workgroups (`max_mesh_workgroups`); 0 where unmeasured.
+    pub(crate) max_mesh_workgroups: u32,
 }
 
 /// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
@@ -288,6 +290,11 @@ pub(crate) mod t8132 {
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         supports_few_primitives: true,
+        // Measured on a 10-core M4 (J773g, G16G B0, firmware 26B123): Vulkan mesh draws of
+        // 1000..8192 workgroups (plus 64x64 task+mesh fanout) counting themselves in and out
+        // with atomics never exceeded 128 concurrent workgroups across 1..256 invocations and
+        // 0..28 KiB of shared memory.
+        max_mesh_workgroups: 128,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
@@ -472,7 +479,7 @@ pub(crate) mod t6030 {
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         // Verified on J516s (T6030 / G15S B1): DRM_ASAHI_RENDER_FEW_PRIMITIVES runs clean.
-        supports_few_primitives: true,
+        supports_few_primitives: true,        max_mesh_workgroups: 0,
     };
 
     const LAYOUT: FwLayout = FwLayout {
@@ -609,7 +616,7 @@ pub(crate) mod t6031 {
         supports_render_scs: false,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
-        supports_few_primitives: false,
+        supports_few_primitives: false,        max_mesh_workgroups: 0,
     };
 
     /// Only what identifies the handoff and the image: the rest of a start is not known.
@@ -763,7 +770,7 @@ pub(crate) mod t8122 {
         supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
-        supports_few_primitives: false,
+        supports_few_primitives: false,        max_mesh_workgroups: 0,
     };
 
     /// 26B123 G15G: __TEXT 0x64000 as on G16G, __DATA 0xb4000 and the 0x8000 __DATA_SHARED_RO
