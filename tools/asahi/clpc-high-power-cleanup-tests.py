@@ -63,7 +63,7 @@ struct freq_qos_request { bool active; };
 struct device { void *data; };
 struct apple_smc { int unused; };
 struct device_node { int unused; };
-struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw; };
+struct apple_clpc_gpu { int lock; struct delayed_work *wake; unsigned cap_mw, cap_level; };
 struct apple_clpc_ane { struct delayed_work *wake; };
 struct cluster { struct freq_qos_request max_qos; unsigned max_khz; };
 struct vote { unsigned state; };
@@ -80,6 +80,7 @@ struct apple_clpc {
     atomic_t idle_armed;
     bool has_pmc, stopped, high_power, high_power_sent, policy_nb_added, low_power, cpuhp_added;
     bool low_power_notice, low_power_sent;
+    bool cpg_keepalive_synced;
     /* the record counter: high_power_seq before the Low Power notice, zetm_seq after */
     u8 high_power_seq, zetm_seq;
     enum platform_profile_option profile;
@@ -95,6 +96,10 @@ static void __attribute__((unused)) *cpu_possible_mask;
 static bool __attribute__((unused)) cpumask_equal(void *a, void *b) { return a == b; }
 static void __attribute__((unused)) apple_clpc_find_clusters(struct apple_clpc *c) { (void)c; }
 static void __attribute__((unused)) apple_clpc_profile_limit(struct apple_clpc *c) { (void)c; }
+static void __attribute__((unused)) apple_clpc_cpg_keepalive_set(struct apple_clpc *c,
+                                                                 bool active, bool force) {
+    (void)c; (void)active; (void)force;
+}
 static struct mutex apple_clpc_clients_lock;
 static unsigned long jiffies = 123;
 static int system_freezable_power_efficient_wq;
@@ -240,8 +245,11 @@ int main(void) {
     reset(); c.high_power_sent = true; c.SEQ = 255;
     stop(); record(false, 0); assert(!c.high_power_sent);
     /* The GPU's reference outlives the device: stop drops a held low-power cap. */
-    reset(); c.low_power = true; gpu.cap_mw = 1250;
+    reset(); c.low_power = true; gpu.cap_mw = 1250; gpu.cap_level = 6;
     stop(); assert(gpu.cap_mw == 0);
+#ifdef GPU_CAP_LEVEL
+    assert(gpu.cap_level == 0);
+#endif
 #ifdef LOW_POWER_NOTICE
     /* The Low Power notice: byte 76 in the same record, advisory, and cleared on removal. */
     reset(); c.low_power_notice = true; c.low_power_khz = 2220000;
@@ -286,13 +294,15 @@ def main():
     # This is the action whose callback runs after devres removes the profile.
     assert source.index('devm_add_action_or_reset(dev, apple_clpc_stop, clpc)') < source.index(
         'devm_platform_profile_register(dev,')
-    defines = '\n'.join(re.findall(r'^#define APPLE_CLPC_(?:ZETM_\w+|FLOAT_ONE)\s+[^\n]+', source, re.M))
+    defines = '\n'.join(re.findall(r'^#define APPLE_CLPC_(?:ZETM_\w+|FLOAT_ONE|IDLE_OFF)\s+[^\n]+', source, re.M))
     # Older sources have one High Power writer; newer ones one writer for the whole mode.
     notice = 'static int apple_clpc_send_mode(' in source
     if notice:
         defines += '\n#define LOW_POWER_NOTICE 1\n#define SEQ zetm_seq'
     else:
         defines += '\n#define SEQ high_power_seq'
+    if 'apple_clpc_gpu_power_cap_level(' in source:
+        defines += '\n#define GPU_CAP_LEVEL 1'
     # Older sources (--old-ref) have no apple_clpc_power_limited(); newer profile_set calls it.
     names = (['apple_clpc_power_limited'] if 'static bool apple_clpc_power_limited(' in source else []) + [
         'apple_clpc_send_mode' if notice else 'apple_clpc_send_high_power',

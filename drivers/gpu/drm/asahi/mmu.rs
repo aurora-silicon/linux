@@ -535,7 +535,12 @@ impl VmReadGuard<'_> {
         self.0.epoch
     }
 
-    #[cfg(any(CONFIG_DRM_ASAHI_G15, CONFIG_DRM_ASAHI_G16))]
+    #[cfg(any(
+        CONFIG_DRM_ASAHI_G15,
+        CONFIG_DRM_ASAHI_G16,
+        CONFIG_DRM_ASAHI_M3_T8122,
+        CONFIG_DRM_ASAHI_G14_V27_2,
+    ))]
     pub(crate) fn covers_range(&mut self, address: u64, size: u64, read: bool, write: bool) -> bool {
         Vm::covers_range_locked(&mut self.0, address, size, read, write)
     }
@@ -3561,10 +3566,14 @@ impl Vm {
                 self.untrack_shared_object(gem);
             }
             mod_dev_dbg!(self.dev, "MMU: bo_unmap done\n");
-            // BO release can drain unrelated deferred GEMs, including on an
-            // unmap error. Always release reservations before dropping it.
+            // GpuVmBo::dec_ref() queues the BO on gpuvm->bo_defer via
+            // drm_gpuvm_bo_put_deferred(). Always release VM reservations
+            // before dropping the BO and draining deferred cleanup so the
+            // GEM object and its memacct charge are released immediately on
+            // GEM_CLOSE.
             core::mem::drop(vm_exec);
             core::mem::drop(bo);
+            self.bo_deferred_cleanup();
             if result == Err(ENOMEM) {
                 return self.drop_mappings_low_memory(gem);
             }
@@ -3606,6 +3615,7 @@ impl Vm {
         }
         drop(vm_exec);
         drop(bo);
+        self.bo_deferred_cleanup();
         if result == Err(ENOMEM) {
             return self.drop_mappings_filtered(gem, sequence);
         }

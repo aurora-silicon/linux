@@ -192,8 +192,9 @@ struct cft_layout {
 static const struct cft_layout cft_layouts[] = {
 	{ "apple,s5l8960x-cluster-cpufreq", GENMASK(24, 22), GENMASK(5, 3), 0, 7, false },
 	{ "apple,t8103-cluster-cpufreq", GENMASK(4, 0), GENMASK(7, 4), 0, 15, true },
+	{ "apple,t6030-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
 	{ "apple,t8112-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 0, 31, false },
-	{ "apple,t8132-cluster-cpufreq", GENMASK(4, 0), 0, 0, 31, false },
+	{ "apple,t8132-cluster-cpufreq", GENMASK(4, 0), 0, 1, 31, false },
 	{ "apple,cluster-cpufreq", GENMASK(4, 0), 0, 0, 15, false },
 	{ "apple,t8140-cluster-cpufreq", GENMASK(4, 0), 0, 1, 31, false },
 	{ "apple,t6050-cluster-cpufreq", GENMASK(4, 0), 0, 0, 31, false },
@@ -1414,6 +1415,41 @@ static void cft_test_lazy_policy_limits_and_handoff(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000U);
 }
 
+static void cft_test_t6030_lazy_fast_switch(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t6030_info, 1);
+	unsigned int freq;
+
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t6030-cluster-cpufreq"),
+			    &soc_t6030_info);
+	KUNIT_EXPECT_TRUE(test, soc_t6030_info.verify_transition);
+	KUNIT_EXPECT_EQ(test, soc_t6030_info.transition_timeout_us, 2000U);
+
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 3000000U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 15ULL);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 15U);
+}
+
+static void cft_test_t8132_lazy_fast_switch(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8132_info, 1);
+	unsigned int freq;
+
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t8132-cluster-cpufreq"),
+			    &soc_t8132_info);
+	KUNIT_EXPECT_TRUE(test, soc_t8132_info.verify_transition);
+	KUNIT_EXPECT_TRUE(test, soc_t8132_info.needs_thermal_owner);
+	KUNIT_EXPECT_EQ(test, soc_t8132_info.transition_timeout_us, 2000U);
+
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 3000000U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 15ULL);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 15U);
+}
+
 static void cft_test_t8142_lazy_fast_switch(struct kunit *test)
 {
 	struct cft_ctx *ctx = cft_setup(test, &soc_t8142_info, 1);
@@ -2344,6 +2380,8 @@ static void cft_test_park_debugfs(struct kunit *test)
 
 static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_lazy_policy_limits_and_handoff),
+	KUNIT_CASE(cft_test_t6030_lazy_fast_switch),
+	KUNIT_CASE(cft_test_t8132_lazy_fast_switch),
 	KUNIT_CASE(cft_test_t8142_lazy_fast_switch),
 	KUNIT_CASE_PARAM(cft_test_layout, cft_layout_gen_params),
 	KUNIT_CASE(cft_test_layout_invariants),
@@ -2581,6 +2619,7 @@ static void cft_test_get_parked(struct kunit *test)
 {
 	static const struct apple_soc_cpufreq_info *const park_socs[] = {
 		&soc_t6050_info,
+		&soc_t8132_info,
 		&soc_t8142_info,
 	};
 	unsigned int cpu = cpumask_first(cpu_online_mask);

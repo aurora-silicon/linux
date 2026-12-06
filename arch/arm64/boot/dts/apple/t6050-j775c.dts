@@ -3012,8 +3012,8 @@
 		ane: ane@508000000 {
 			compatible = "apple,t6050-ane";
 			reg = <0x05 0x8000000 0x00 0x2000000>, <0x02 0x80900000 0x00 0x18000>,
-				<0x02 0x80921590 0x00 0x34>;
-			reg-names = "engine", "pmgr", "pwgate";
+				<0x02 0x80921590 0x00 0x34>, <0x05 0x84000000 0x00 0x2000000>;
+			reg-names = "engine", "pmgr", "pwgate", "xl";
 			interrupt-parent = <&aic>;
 			interrupts = <0x00 0x00 0x3ba 0x04>, <0x00 0x00 0x3c7 0x04>;
 			iommus = <&ane_dart0 0x00>, <&ane_dart1 0x00>, <&ane_dart2 0x00>;
@@ -3136,6 +3136,14 @@
 					&admac_base_ns 0x01>;
 				dma-names = "cout", "cin", "spkr", "sense";
 				#sound-dai-cells = <0x01>;
+			};
+
+			aop_accel: accel {
+				compatible = "apple,t6050-aop-accel", "apple,aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t6050-aop-gyro", "apple,aop-gyro";
 			};
 		};
 

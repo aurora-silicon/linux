@@ -2,7 +2,7 @@
 
 //! Scheduler callbacks and the off-lock fence boundary of a logical queue.
 
-use super::{Backend, DeferredBatch, PerChannel, Uninstalled};
+use super::{Backend, DeferredBatch, PerChannel, PublicationBatch, Uninstalled};
 use crate::g17::{
     completion::Deferred,
     job::{self, Engine, Packet},
@@ -59,13 +59,13 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         result: Result,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Result<Fence> {
         if let Err(error) = result {
             if [EIO, ETIMEDOUT, ENODEV].contains(&error) || packet.completion.status().get() != 0 {
                 <Self as job::Backend>::fail_vm(self, error);
             }
-            deferred.finish();
+            deferred.finish_batch();
             if !packet.is_published() {
                 if packet.engine() == Engine::Compute {
                     if self.rollback_unpublished_compute().is_err() {
@@ -76,24 +76,39 @@ impl Backend {
             }
             Err(error)
         } else {
-            deferred.finish();
+            deferred.finish_batch();
             Ok(packet.completion.scheduler_fence())
         }
     }
 
     /// Same settlement contract as [`Self::finish_publication`] for inline ioctl
     /// publishers, without cloning and immediately dropping the scheduler fence.
+    #[inline]
     pub(super) fn finish_publication_inline(
         &self,
         packet: &Arc<Packet>,
         result: Result,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
+    ) -> Result {
+        if result.is_ok() && deferred.is_untouched() {
+            return Ok(());
+        }
+        self.finish_publication_inline_cold(packet, result, deferred)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_publication_inline_cold(
+        &self,
+        packet: &Arc<Packet>,
+        result: Result,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Result {
         if let Err(error) = result {
             if [EIO, ETIMEDOUT, ENODEV].contains(&error) || packet.completion.status().get() != 0 {
                 <Self as job::Backend>::fail_vm(self, error);
             }
-            deferred.finish();
+            deferred.finish_batch();
             if !packet.is_published() {
                 if packet.engine() == Engine::Compute {
                     if self.rollback_unpublished_compute().is_err() {
@@ -104,7 +119,7 @@ impl Backend {
             }
             Err(error)
         } else {
-            deferred.finish();
+            deferred.finish_batch();
             Ok(())
         }
     }
@@ -127,10 +142,11 @@ impl Backend {
         // may have closed this queue on its client's behalf already (`Firmware::close_failed_owners`),
         // and its teardown entry may be released and reclaimed since. Closing it again would
         // release its scheduler twice.
+        let mut retained = false;
         if !self.context.is_closed() {
             // Retain a published scheduler before a never-kicked physical graph is
             // removed. The teardown entry owns its root until control consumption.
-            firmware
+            retained = firmware
                 .queues
                 .teardown
                 .close(&self.context, super::now_ns())?;
@@ -145,6 +161,12 @@ impl Backend {
             firmware.queues.admission.release_owner(self.owner);
         }
         drop(state);
+        // Both schedulers are gone, so the firmware cannot see a context it has not seen yet.
+        // Its identities return with the queue's admission, not after the jobs that the
+        // closing entities cancelled: those wait for their inputs before they are freed.
+        if !retained {
+            self.context.release_unpublished();
+        }
         // Its idle channel, or its slot and never-published QID, is free.
         self.shared.channels.notify();
         self.shared.queue_events();
@@ -373,17 +395,7 @@ impl job::Backend for Backend {
         if let Some(result) = packet.early_result() {
             return result.map(|()| packet.completion.scheduler_fence());
         }
-        let mut deferred = match self.publication_batch() {
-            Ok(batch) => batch,
-            Err(error) => {
-                self.release_backlog(&packet);
-                if packet.completion.status().get() != 0 {
-                    <Self as job::Backend>::fail_vm(self, error);
-                }
-                packet.completion.fail_unpublished(error);
-                return Err(error);
-            }
-        };
+        let mut deferred = self.publication_batch();
         let result = if !packet.begin_publication() {
             Err(ECANCELED)
         } else if packet.completion.status().get() != 0 {

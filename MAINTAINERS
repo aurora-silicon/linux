@@ -2867,6 +2867,7 @@ F:	drivers/video/backlight/apple_dwi_bl.c
 F:	drivers/watchdog/apple_wdt.c
 F:	include/dt-bindings/interrupt-controller/apple-aic.h
 F:	include/dt-bindings/pinctrl/apple.h
+F:	include/linux/apple-touchid.h
 F:	include/linux/irqchip/irq-apple-aic.h
 F:	include/linux/mfd/macsmc.h
 F:	include/linux/phy/apple-atc.h
