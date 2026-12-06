@@ -173,6 +173,7 @@ struct Completion {{
 }}
 
 impl Completion {{
+    fn sources(&self) -> Option<()> {{ None }}
     fn fail_unpublished(&self, err: i32) {{
         self.failed_unpublished.set(Some(err));
     }}
@@ -228,6 +229,7 @@ struct Backend {{
 }}
 
 impl Backend {{
+    fn sources_published(&self, _: &Packet) -> Result<bool> {{ unreachable!() }}
     fn traversal_inline(&self, _packet: &Packet) -> bool {{
         self.traversal_ok
     }}
