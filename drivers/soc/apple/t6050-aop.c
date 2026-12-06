@@ -690,12 +690,12 @@ static void t6050_aop_restart(struct t6050_aop *aop)
 	for (i = 0; i < aop->sleep_len; i++) {
 		unsigned long flags;
 		u8 ep = aop->sleep_order[i];
-		bool closed;
+		bool is_closed;
 
 		spin_lock_irqsave(&aop->wake_lock, flags);
-		closed = aop->ring[ep - AOP_EP_FIRST].closed;
+		is_closed = aop->ring[ep - AOP_EP_FIRST].closed;
 		spin_unlock_irqrestore(&aop->wake_lock, flags);
-		if (!closed)
+		if (!is_closed)
 			continue;
 		closed++;
 		if (!aop->wake_msg_len)
