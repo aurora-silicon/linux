@@ -97,7 +97,7 @@ const MALLOC_SIZE_MASK: u64 = pmp_alloc::MALLOC_SIZE_MAX;
 const MSG_IOVA_MASK: u64 = 0xFFFFFFFFFFFF;
 const SET_IOREG_INDEX_MASK: u64 = 0xFFFF;
 const PIO_VM_BASE: u64 = 0xc0000000;
-const PIO_GRANULARITY: u64 = 0x1000000;
+const IOVA_TABLE_MAX_ENTRIES: usize = pmp_alloc::IOVA_TABLE_MAX_ENTRIES;
 
 const fn from_fourcc(b: &[u8; 4]) -> u32 {
     b[3] as u32 | (b[2] as u32) << 8 | (b[1] as u32) << 16 | (b[0] as u32) << 24
@@ -118,15 +118,21 @@ struct PmpAllocation {
     alloc: Coherent<[u8]>,
 }
 
+#[repr(C)]
 struct IovaTableEntry {
     _host_addr: u64,
     _pio_base: u64,
     _size: u64,
 }
 
-// SAFETY: TODO:
+const _: () =
+    assert!(mem::size_of::<IovaTableEntry>() == 24 && mem::align_of::<IovaTableEntry>() == 8);
+
+// SAFETY: `IovaTableEntry` is `#[repr(C)]` with three `u64` fields, so it contains
+// no padding bytes and every byte representation is valid.
 unsafe impl AsBytes for IovaTableEntry {}
-// SAFETY: TODO:
+// SAFETY: `IovaTableEntry` is `#[repr(C)]` with three `u64` fields, so any initialized
+// 24-byte sequence is a valid value.
 unsafe impl FromBytes for IovaTableEntry {}
 
 /// A range of the firmware's SRAM as it was when the firmware stopped.
@@ -312,37 +318,92 @@ impl PmpData {
         if !node.property_present(prop_name) {
             return Ok((OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT);
         }
-        let n_entries = node.property_count_elem::<u64>(prop_name)? / 2;
+        let n_elems = node.property_count_elem::<u64>(prop_name)?;
+        let Some(n_entries) = pmp_alloc::iova_table_entries(n_elems) else {
+            dev_err!(
+                self.dev,
+                "Invalid apple,pio-ranges element count: {} (max {} entries)\n",
+                n_elems,
+                IOVA_TABLE_MAX_ENTRIES
+            );
+            return Err(EINVAL);
+        };
+        if n_entries == 0 {
+            return Ok((OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT);
+        }
         let ranges = node
             .property_read_array_vec::<u64>(prop_name, n_entries * 2)?
             .required_by(&self.dev)?;
         // SAFETY: TODO: ensure self.dev is bound
         let bound_dev = unsafe { self.dev.as_bound() };
-        let mut table = CoherentBox::<[IovaTableEntry]>::zeroed_slice(bound_dev, 170, GFP_KERNEL)?;
+        let mut table = CoherentBox::<[IovaTableEntry]>::zeroed_slice(
+            bound_dev,
+            IOVA_TABLE_MAX_ENTRIES,
+            GFP_KERNEL,
+        )?;
 
+        // SAFETY: `self.dev.as_raw()` is a live bound `struct device *`.
         let domain = unsafe { bindings::iommu_get_domain_for_dev(self.dev.as_raw()) };
+        if domain.is_null() {
+            dev_err!(self.dev, "No IOMMU domain available for PMP PIO ranges\n");
+            return Err(ENODEV);
+        }
         for i in 0..n_entries {
             let host_addr = ranges[i * 2];
             let size = ranges[i * 2 + 1];
-            unsafe {
-                let err = bindings::iommu_map(
+            let next_base = pmp_alloc::pio_entry_next_base(pio_base, size);
+            let iova = usize::try_from(pio_base).ok();
+            let map_size = usize::try_from(size).ok();
+            let (Some(next_base), Some(iova), Some(map_size)) = (next_base, iova, map_size) else {
+                for entry in &table[..i] {
+                    // SAFETY: each prior entry was mapped into `domain` with valid `usize` bounds.
+                    unsafe {
+                        bindings::iommu_unmap(
+                            domain,
+                            entry._pio_base as usize,
+                            entry._size as usize,
+                        );
+                    }
+                }
+                dev_err!(
+                    self.dev,
+                    "Invalid PMP PIO range {}: base={:#x} size={:#x}\n",
+                    i,
+                    pio_base,
+                    size
+                );
+                return Err(EINVAL);
+            };
+            // SAFETY: `domain` is non-null for the bound device and `iova`/`map_size` are checked.
+            let err = unsafe {
+                bindings::iommu_map(
                     domain,
-                    pio_base as usize,
+                    iova,
                     host_addr,
-                    size as usize,
+                    map_size,
                     (bindings::IOMMU_READ | bindings::IOMMU_WRITE | bindings::IOMMU_MMIO) as i32,
                     bindings::GFP_KERNEL,
-                );
-                if err != 0 {
-                    return Err(Error::from_errno(err));
+                )
+            };
+            if err != 0 {
+                for entry in &table[..i] {
+                    // SAFETY: each prior entry was mapped into `domain` with valid `usize` bounds.
+                    unsafe {
+                        bindings::iommu_unmap(
+                            domain,
+                            entry._pio_base as usize,
+                            entry._size as usize,
+                        );
+                    }
                 }
+                return Err(Error::from_errno(err));
             }
             table[i] = IovaTableEntry {
                 _host_addr: host_addr,
                 _pio_base: pio_base,
                 _size: size,
             };
-            pio_base += PIO_GRANULARITY;
+            pio_base = next_base;
         }
         let table: Coherent<[IovaTableEntry]> = table.into();
         let msg = (OPC_GET_IOVA_TABLE | OPC_ACK_MASK) << OPC_SHIFT | table.dma_address();
