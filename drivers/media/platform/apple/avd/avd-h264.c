@@ -23,6 +23,7 @@
 #include "avd.h"
 #include "avd-inst.h"
 #include "avd-h264-params.h"
+#include "avd-h264-parse.h"
 
 #define H264_SCL_DIMS	(0x1000000 | ((64 / 4) << 5) | (((16 / 4) << 5) - 1))
 
@@ -53,6 +54,8 @@ struct avd_h264_run {
 		dma_addr_t mv_color;
 	} addresses;
 
+	s32 decode_mode;
+	s32 start_code;
 	s32 cur_poc;
 	u8 num_valid;
 	u32 slice_data_off;
@@ -77,6 +80,16 @@ struct avd_bank {
 	/* allocated size of the held slices */
 	size_t slice_bytes;
 	u32 last_mb;
+	/* the size of the held picture, set by its first slice */
+	struct avd_h264_pic_size pic;
+	/* destination of the held picture's first slice and its generation */
+	struct avd_decoded_buffer *dst;
+	u32 dst_gen;
+	/* DPB of the held picture's first slice, and the buffers it found */
+	u64 ref_ts[V4L2_H264_NUM_DPB_ENTRIES];
+	unsigned int ref_valid;
+	struct avd_decoded_buffer *ref_buf[V4L2_H264_NUM_DPB_ENTRIES];
+	u32 ref_gen[V4L2_H264_NUM_DPB_ENTRIES];
 
 	struct avd_h264_bufs {
 		/* VP to PP instruction FIFO for pictures of this bank */
@@ -135,6 +148,79 @@ static inline u32 mv_color_size(struct avd_ctx *ctx, u32 w, u32 h)
 	u32 per_mb = ctx->dev->variant->quirks & AVD_QUIRK_H264_MV_128 ? 128 : 64;
 
 	return (DIV_ROUND_UP(w, 16) + 1) * (DIV_ROUND_UP(h, 16) + 1) * per_mb;
+}
+
+/*
+ * The colocated MV table sits at the end of a CAPTURE buffer of @len bytes.
+ * Behind an Interchange image it starts on an AVD_ALIGN boundary, which
+ * avd_h264_adjust_decoded_fmt() reserves: the 128-byte aligned image can end
+ * inside a 256-byte block, and the LSR address form, which drops the low 8
+ * bits, would move the table back into the CbCr metadata.
+ */
+static u32 avd_h264_mv_offset(struct avd_ctx *ctx, u32 len)
+{
+	u32 mv_len = mv_color_size(ctx, fmt_width(ctx), fmt_height(ctx));
+
+	/* Callers check the length first, see avd_h264_cap_backed(). */
+	if (len < mv_len)
+		return 0;
+	if (avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		return round_down(len - mv_len, AVD_ALIGN);
+	return len - mv_len;
+}
+
+/*
+ * avd_find_ref() returns only mapped buffers. Use one as a reference only
+ * while its plane holds the picture, the compressed reference area and the
+ * MV table of the negotiated layout.
+ */
+static bool avd_h264_cap_backed(struct avd_ctx *ctx, struct vb2_buffer *vb)
+{
+	u32 min_len = ctx->comp.start_offset + ctx->comp.size;
+
+	if (avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		min_len = ALIGN(min_len, AVD_ALIGN);
+	min_len += mv_color_size(ctx, fmt_width(ctx), fmt_height(ctx));
+
+	return vb->planes[0].length >= min_len;
+}
+
+/*
+ * The header of a held picture keeps the reference addresses its first slice
+ * found, and each slice's colocated MV address is a DPB entry. The last
+ * slice submits them all but pins only the references it finds itself. Those
+ * are the same buffers, with the same memory, only while every slice names
+ * the DPB of the first one and finds each entry in the buffer, and the
+ * generation of its memory, that the first slice found.
+ */
+static bool avd_h264_held_refs_kept(struct avd_ctx *ctx, struct avd_bank *bank,
+				    const struct avd_h264_run *run, bool first)
+{
+	const struct v4l2_h264_dpb_entry *dpb = run->decode_params->dpb;
+	struct avd_decoded_buffer *buf;
+	struct vb2_buffer *vb;
+	unsigned int valid = 0;
+	u32 gen;
+
+	for (int i = 0; i < ARRAY_SIZE(run->decode_params->dpb); i++) {
+		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
+			continue;
+		valid |= 1U << i;
+		vb = avd_find_ref_gen(ctx, dpb[i].reference_ts, &gen);
+		buf = vb ? vb2_to_avd_decoded_buf(vb) : NULL;
+		if (first) {
+			bank->ref_ts[i] = dpb[i].reference_ts;
+			bank->ref_buf[i] = buf;
+			bank->ref_gen[i] = gen;
+		} else if (bank->ref_ts[i] != dpb[i].reference_ts ||
+			   bank->ref_buf[i] != buf || bank->ref_gen[i] != gen) {
+			return false;
+		}
+	}
+	if (first)
+		bank->ref_valid = valid;
+
+	return valid == bank->ref_valid;
 }
 
 /* sorry for the formatting */
@@ -498,29 +584,18 @@ static u32 avd_h264_header_len(const struct avd_h264_run *run)
 	return (run->slice_params->header_bit_size + (cabac ? 7 : 0)) / 8;
 }
 
-static void stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
+static void stream_slice_data(struct avd_ctx *ctx, struct avd_h264_run *run,
+			      dma_addr_t data_dma, u32 data_len, u8 bit_off)
 {
 	const struct v4l2_ctrl_h264_decode_params *decode = run->decode_params;
 	const struct v4l2_ctrl_h264_pps *pps = run->pps;
 	const struct v4l2_ctrl_h264_sps *sps = run->sps;
 	const struct v4l2_ctrl_h264_slice_params *sl = run->slice_params;
-	struct avd_h264_ctx *h264_ctx = ctx->priv;
-	u32 payload_len = h264_ctx->b->active_slice->size;
-	bool en_mode = (pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) ==
-		       0;
-	u32 off = run->slice_data_off;
 
-	dma_addr_t slc_a84 = h264_ctx->b->active_slice->addr + off;
-
-	push(AVD_OP_CODED_DATA |
-		     AVD_OP_CODED_DATA_BIT_OFF(
-			     en_mode ? (sl->header_bit_size % 8) : 0) |
-		     AVD_OP_CODED_DATA_ADDR(slc_a84 >> 32),
-	     "slc_a7c_cmd_set_coded_slice");
-	push((u32)(slc_a84 & 0xffffffff), "slc_a84_slice_addr_low");
+	push_coded_data(ctx, data_dma, AVD_OP_CODED_DATA_BIT_OFF(bit_off));
 
 	/* should not include trailing 0? */
-	push(payload_len - off, "slc_a88_slice_hdr_size");
+	push(data_len, "slc_a88_slice_hdr_size");
 
 	push(AVD_OP_SL_LOC |
 		     AVD_OP_SL_LOC_Y(sl->first_mb_in_slice /
@@ -594,19 +669,30 @@ static void stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 
 	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
 		/* bidirectional reference of previous mv */
-		struct vb2_buffer *vb = vb2_find_buffer(
-			&ctx->fh.m2m_ctx->cap_q_ctx.q,
+		struct vb2_buffer *vb = avd_find_ref(ctx,
 			decode->dpb[sl->ref_pic_list1[0].index].reference_ts);
 
 		dma_addr_t mv_color_addr =
 			vb ? vb2_dma_contig_plane_dma_addr(vb, 0) +
-					(vb->planes[0].length -
-					 mv_color_size(ctx, fmt_width(ctx),
-						       fmt_height(ctx))) :
+					avd_h264_mv_offset(ctx,
+							   vb->planes[0].length) :
 			     run->addresses.mv_color;
 
 		pusha(mv_color_addr, "slc_a78_sps_tile_addr2_lsb8", 0);
 	}
+}
+
+static void stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	u32 payload_len = h264_ctx->b->active_slice->size;
+	bool cavlc = !(run->pps->flags &
+		       V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE);
+	u32 off = run->slice_data_off;
+
+	stream_slice_data(ctx, run, h264_ctx->b->active_slice->addr + off,
+			  payload_len - off,
+			  cavlc ? (run->slice_params->header_bit_size % 8) : 0);
 }
 
 static int avd_h264_alloc_bufs(struct avd_ctx *ctx, struct avd_bank *bank)
@@ -619,7 +705,7 @@ static int avd_h264_alloc_bufs(struct avd_ctx *ctx, struct avd_bank *bank)
 			    10 :
 			    8;
 
-	ret = avd_buf_alloc(dev, &bank->bufs.inst, fifo_size());
+	ret = avd_buf_alloc(dev, &bank->bufs.inst, ctx->fifo_size);
 	if (ret) {
 		return ret;
 	}
@@ -749,6 +835,11 @@ VISIBLE_IF_KUNIT int avd_h264_validate_sps(struct avd_ctx *ctx,
 	if (!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY))
 		/* no interlaced support */
 		return -EINVAL;
+	if (sps->log2_max_frame_num_minus4 > 12 || sps->pic_order_cnt_type > 2)
+		return -EINVAL;
+	if (sps->pic_order_cnt_type == 0 &&
+	    sps->log2_max_pic_order_cnt_lsb_minus4 > 12)
+		return -EINVAL;
 
 	return 0;
 }
@@ -780,6 +871,37 @@ static void avd_h264_drop_bank_slices(struct avd_ctx *ctx, struct avd_bank *bank
 	bank->slice_num = 0;
 	bank->slice_bytes = 0;
 	bank->last_mb = 0;
+}
+
+/*
+ * CAPTURE stopped: vb2 returned the held picture's destination and forgot the
+ * timestamps of its references, so the slices still to come could not pin
+ * the references its header names. Drop the picture and its program.
+ */
+static void avd_h264_cap_stop(struct avd_ctx *ctx)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct vb2_queue *q = &ctx->fh.m2m_ctx->cap_q_ctx.q;
+	struct avd_bank *bank;
+	unsigned int i, id;
+
+	if (!h264_ctx)
+		return;
+	bank = h264_ctx->b;
+	if (!bank->busy || bank->submitted)
+		return;
+
+	id = bank - h264_ctx->bank + 1;
+	for (i = 0; i < q->max_num_buffers; i++) {
+		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+
+		if (vb && vb2_to_avd_decoded_buf(vb)->bank == id)
+			vb2_to_avd_decoded_buf(vb)->bank = 0;
+	}
+	avd_h264_drop_bank_slices(ctx, bank);
+	bank->busy = false;
+	kvfree(ctx->job.segments);
+	ctx->job.segments = NULL;
 }
 
 static void avd_h264_stop(struct avd_ctx *ctx)
@@ -876,15 +998,13 @@ err_free_ctx:
 static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
-	u32 dst_len, mv_color_len;
+	u32 dst_len;
 
 	avd_run_preamble(ctx, &run->base);
 
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
-
-	mv_color_len = mv_color_size(ctx, fmt_width(ctx), fmt_height(ctx));
-
-	run->addresses.mv_color = run->base.y_out + (dst_len - mv_color_len);
+	run->addresses.mv_color = run->base.y_out +
+				  avd_h264_mv_offset(ctx, dst_len);
 
 	if (run->base.setup_err)
 		return run->base.setup_err;
@@ -894,7 +1014,11 @@ static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 	 * parameters, and the controls can be set again at any time: use
 	 * copies.
 	 */
-	if (avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_DECODE_PARAMS,
+	if (avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_DECODE_MODE,
+			  &run->decode_mode, sizeof(run->decode_mode)) ||
+	    avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_START_CODE,
+			  &run->start_code, sizeof(run->start_code)) ||
+	    avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_DECODE_PARAMS,
 			  &h264_ctx->params.decode_params,
 			  sizeof(h264_ctx->params.decode_params)) ||
 	    avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_SPS,
@@ -903,15 +1027,18 @@ static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 	    avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_PPS,
 			  &h264_ctx->params.pps,
 			  sizeof(h264_ctx->params.pps)) ||
-	    avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_SLICE_PARAMS,
-			  &h264_ctx->params.slice_params,
-			  sizeof(h264_ctx->params.slice_params)) ||
 	    avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_SCALING_MATRIX,
 			  &h264_ctx->params.scaling_matrix,
-			  sizeof(h264_ctx->params.scaling_matrix)) ||
-	    avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_PRED_WEIGHTS,
-			  &h264_ctx->params.pred_weights,
-			  sizeof(h264_ctx->params.pred_weights)))
+			  sizeof(h264_ctx->params.scaling_matrix)))
+		return -EINVAL;
+
+	if (run->decode_mode == V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED &&
+	    (avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_SLICE_PARAMS,
+			   &h264_ctx->params.slice_params,
+			   sizeof(h264_ctx->params.slice_params)) ||
+	     avd_ctrl_copy(ctx, V4L2_CID_STATELESS_H264_PRED_WEIGHTS,
+			   &h264_ctx->params.pred_weights,
+			   sizeof(h264_ctx->params.pred_weights))))
 		return -EINVAL;
 
 	run->decode_params = &h264_ctx->params.decode_params;
@@ -920,6 +1047,11 @@ static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 	run->slice_params = &h264_ctx->params.slice_params;
 	run->scaling_matrix = &h264_ctx->params.scaling_matrix;
 	run->pred_weights = &h264_ctx->params.pred_weights;
+
+	/* The CPU fills 4:0:0 chroma into linear rows, which Interchange lacks. */
+	if (!run->sps->chroma_format_idc &&
+	    avd_fmt_is_interchange(ctx->decoded_fmt.fmt.pix_mp.pixelformat))
+		return -EINVAL;
 
 	return 0;
 }
@@ -1017,6 +1149,37 @@ static bool avd_h264_refs_valid(const struct avd_h264_run *run)
 }
 
 /*
+ * Pin and check the CAPTURE buffers that stream_refs() and the B slice
+ * colocated MV address take from the DPB timestamps, before any of their
+ * addresses is read. A timestamp with no buffer falls back to the
+ * destination buffer.
+ */
+static bool avd_h264_refs_backed(struct avd_ctx *ctx,
+				 const struct avd_h264_run *run)
+{
+	const struct v4l2_ctrl_h264_slice_params *sl = run->slice_params;
+	const struct v4l2_h264_dpb_entry *dpb = run->decode_params->dpb;
+	struct vb2_buffer *vb;
+
+	for (int i = 0; i < ARRAY_SIZE(run->decode_params->dpb); i++) {
+		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
+			continue;
+		vb = avd_find_ref(ctx, dpb[i].reference_ts);
+		if (vb && !avd_h264_cap_backed(ctx, vb))
+			return false;
+	}
+
+	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
+		vb = avd_find_ref(ctx,
+				  dpb[sl->ref_pic_list1[0].index].reference_ts);
+		if (vb && !avd_h264_cap_backed(ctx, vb))
+			return false;
+	}
+
+	return true;
+}
+
+/*
  * Every slice codes at least one macroblock, so a picture has no more slices
  * than macroblocks, counting both fields of a frame.
  */
@@ -1082,10 +1245,56 @@ static int avd_h264_pick_bank(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst)
 	avd_h264_drop_bank_slices(ctx, bank);
 	bank->busy = true;
 	bank->submitted = false;
+	bank->dst = vb2_to_avd_decoded_buf(&dst->vb2_buf);
+	bank->dst_gen = avd_ref_buf_gen(ctx, bank->dst);
 	h264_ctx->b = bank;
 	/* 0 means no bank, so a stale or missing value never frees one. */
-	vb2_to_avd_decoded_buf(&dst->vb2_buf)->bank = bank - h264_ctx->bank + 1;
+	bank->dst->bank = bank - h264_ctx->bank + 1;
 	return 0;
+}
+
+/*
+ * The header of a held picture holds the DMA addresses of its first slice's
+ * destination. A later slice continues that picture only while m2m still
+ * holds that destination, in the same memory: a flush returns a held
+ * destination without CAPTURE STREAMOFF, and the buffer can come back as
+ * the next destination, with its bank marker, in new memory.
+ */
+static bool avd_h264_held_dst_kept(struct avd_ctx *ctx, struct avd_bank *bank,
+				   struct vb2_v4l2_buffer *dst, bool first)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(&dst->vb2_buf);
+
+	if (!bank->busy || bank->submitted ||
+	    buf->bank != bank - h264_ctx->bank + 1 || buf != bank->dst)
+		return false;
+
+	return first || (dst->is_held &&
+			 avd_ref_buf_gen(ctx, buf) == bank->dst_gen);
+}
+
+/*
+ * Drop a held picture that can no longer be finished. CAPTURE buffers are
+ * freed only after STREAMOFF, whose cap_stop() drops the picture, so the
+ * destination of its first slice is still a valid buffer here.
+ */
+static void avd_h264_discard_held(struct avd_ctx *ctx,
+				  struct vb2_v4l2_buffer *dst)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct avd_bank *bank = h264_ctx->b;
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(&dst->vb2_buf);
+	unsigned int id = bank - h264_ctx->bank + 1;
+
+	if (!bank->busy || bank->submitted)
+		return;
+	if (bank->dst->bank == id)
+		bank->dst->bank = 0;
+	if (buf->bank == id)
+		buf->bank = 0;
+	avd_h264_drop_bank_slices(ctx, bank);
+	bank->busy = false;
 }
 
 /* A rejected slice must never release the other picture's DMA-owned bank. */
@@ -1104,11 +1313,178 @@ static void avd_h264_abort_picture(struct avd_ctx *ctx,
 	buf->bank = 0;
 }
 
+/*
+ * A held CAPTURE buffer never holds a decoded picture: a picture goes to the
+ * hardware only with its last slice, which clears HOLD, and frame-based mode
+ * rejects HOLD. Drop the picture of the buffer FLUSH returns, so its bank,
+ * slices and marker do not outlive it. The marker goes even when OUTPUT
+ * STREAMOFF already freed the banks, so a later done() of this buffer never
+ * takes a stale index for a bank it owns.
+ */
+static bool avd_h264_flush_held(struct avd_ctx *ctx,
+				struct vb2_v4l2_buffer *dst)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(&dst->vb2_buf);
+	struct avd_bank *bank;
+
+	if (h264_ctx) {
+		bank = h264_ctx->b;
+		if (bank->busy && !bank->submitted && bank->dst == buf) {
+			avd_h264_discard_held(ctx, dst);
+			kvfree(ctx->job.segments);
+			ctx->job.segments = NULL;
+		}
+	}
+	buf->bank = 0;
+	return true;
+}
+
+static int avd_h264_run_frame(struct avd_ctx *ctx, struct avd_h264_run *run)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct v4l2_h264_reflist_builder reflist_builder;
+	struct avd_h264_nalu nalu;
+	size_t max_slices, num_slices, slice_idx;
+	u32 payload_len, cursor, last_mb;
+	const u8 *data;
+	bool is_idr = false;
+	int ret;
+
+	/* Abort any stale unfinished slice-based picture if mode switched. */
+	if (h264_ctx->b->busy && !h264_ctx->b->submitted) {
+		struct avd_decoded_buffer *dst_buf =
+			vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+
+		if (dst_buf->bank == h264_ctx->b - h264_ctx->bank + 1)
+			dst_buf->bank = 0;
+		avd_h264_drop_bank_slices(ctx, h264_ctx->b);
+		h264_ctx->b->busy = false;
+	}
+	kvfree(ctx->job.segments);
+	ctx->job.segments = NULL;
+
+	if (run->base.bufs.src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "HOLD_CAPTURE_BUF is unsupported in frame-based H.264 mode\n");
+		return -EINVAL;
+	}
+
+	payload_len = vb2_get_plane_payload(&run->base.bufs.src->vb2_buf, 0);
+	data = vb2_plane_vaddr(&run->base.bufs.src->vb2_buf, 0);
+	if (!data || !payload_len)
+		return -EINVAL;
+
+	max_slices = avd_h264_max_slices(run->sps);
+	cursor = 0;
+	num_slices = 0;
+	while ((ret = avd_h264_next_frame_nalu(data, payload_len,
+					       run->start_code,
+					       &cursor, &nalu)) > 0) {
+		num_slices++;
+		if (num_slices > max_slices) {
+			dev_err_ratelimited(ctx->dev->dev,
+					    "too many slices in H.264 frame, dropping it\n");
+			return -EINVAL;
+		}
+	}
+	if (ret < 0 || !num_slices) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "no valid H.264 slice NALUs in frame buffer\n");
+		return -EINVAL;
+	}
+
+	ret = avd_h264_pick_bank(ctx, run->base.bufs.dst);
+	if (ret)
+		return ret;
+
+	h264_ctx->b->monochrome = run->sps->chroma_format_idc == 0;
+
+	ret = avd_init_job(ctx, AVD_CODEC_H264, num_slices + 1);
+	if (ret)
+		return ret;
+
+	v4l2_h264_init_reflist_builder(&reflist_builder, run->decode_params,
+				       run->sps, run->decode_params->dpb);
+	run->num_valid = avd_h264_num_refs(run->decode_params);
+	run->cur_poc = reflist_builder.cur_pic_order_count;
+
+	v4l2_h264_build_p_ref_list(&reflist_builder, h264_ctx->reflists.p);
+	v4l2_h264_build_b_ref_lists(&reflist_builder, h264_ctx->reflists.b0,
+				    h264_ctx->reflists.b1);
+
+	cursor = 0;
+	slice_idx = 0;
+	last_mb = 0;
+	while ((ret = avd_h264_next_frame_nalu(data, payload_len,
+					       run->start_code,
+					       &cursor, &nalu)) > 0) {
+		u32 slice_data_off;
+		u8 slice_bit_off;
+
+		if (slice_idx == 0)
+			is_idr = nalu.nal_unit_type == 5;
+		else if ((nalu.nal_unit_type == 5) != is_idr)
+			return -EINVAL;
+
+		ret = avd_h264_parse_slice_header(data + nalu.off, nalu.len,
+						  nalu.nal_ref_idc,
+						  nalu.nal_unit_type,
+						  run->sps, run->pps,
+						  run->decode_params,
+						  reflist_builder.num_valid,
+						  h264_ctx->reflists.p,
+						  h264_ctx->reflists.b0,
+						  h264_ctx->reflists.b1,
+						  &h264_ctx->params.slice_params,
+						  &h264_ctx->params.pred_weights,
+						  &slice_data_off,
+						  &slice_bit_off);
+		if (ret)
+			return ret;
+
+		if (!avd_h264_slice_order_supported(slice_idx, last_mb,
+						    run->slice_params->first_mb_in_slice)) {
+			dev_err_ratelimited(ctx->dev->dev,
+					    "H.264 arbitrary slice order (ASO) is unsupported\n");
+			return -EINVAL;
+		}
+
+		if (!avd_h264_refs_valid(run)) {
+			dev_dbg_ratelimited(ctx->dev->dev,
+					    "slice references an invalid DPB entry, dropping frame\n");
+			return -EINVAL;
+		}
+
+		if (!avd_h264_refs_backed(ctx, run)) {
+			dev_dbg_ratelimited(ctx->dev->dev,
+					    "slice references a CAPTURE buffer without memory, dropping frame\n");
+			return -EINVAL;
+		}
+
+		if (slice_idx == 0)
+			stream_hdr(ctx, run);
+
+		ctx->job.num++;
+		stream_slice_data(ctx, run,
+				  run->base.coded_in + nalu.off + slice_data_off,
+				  nalu.len - slice_data_off, slice_bit_off);
+
+		last_mb = run->slice_params->first_mb_in_slice;
+		slice_idx++;
+	}
+	if (ret < 0 || slice_idx != num_slices)
+		return -EINVAL;
+
+	return 0;
+}
+
 static int avd_h264_run(struct avd_ctx *ctx)
 {
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
 	struct v4l2_h264_reflist_builder reflist_builder;
 	struct avd_h264_run run;
+	struct avd_h264_pic_size pic;
 	size_t held = h264_ctx->b->busy && !h264_ctx->b->submitted ?
 		      h264_ctx->b->slice_num : 0;
 	int ret;
@@ -1123,9 +1499,32 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		ret = avd_check_run_image_fmt(ctx,
 					      avd_h264_sps_image_fmt(run.sps));
 	if (!ret)
-		ret = avd_h264_validate_pps(ctx, run.pps);
+		ret = avd_check_ix_grid(ctx,
+					(run.sps->pic_width_in_mbs_minus1 + 1) * 16,
+					(run.sps->pic_height_in_map_units_minus1 + 1) * 16 *
+					(run.sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY ?
+					 1 : 2));
 	if (!ret)
-		ret = avd_h264_validate_slice(ctx, run.slice_params);
+		ret = avd_h264_validate_pps(ctx, run.pps);
+	if (ret)
+		goto err_free_jobs;
+
+	if (!avd_h264_mode_supported(run.decode_mode, run.start_code)) {
+		ret = -EINVAL;
+		goto err_free_jobs;
+	}
+
+	if (run.decode_mode == V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED) {
+		ret = avd_h264_run_frame(ctx, &run);
+		if (ret)
+			goto err_free_jobs;
+		avd_run_postamble(ctx, &run.base);
+		ctx->job_fifo = h264_ctx->b->bufs.inst.addr;
+		h264_ctx->b->submitted = true;
+		return avd_submit_job(ctx);
+	}
+
+	ret = avd_h264_validate_slice(ctx, run.slice_params);
 	if (ret)
 		goto err_free_jobs;
 
@@ -1138,15 +1537,30 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		goto err_free_jobs;
 	}
 
+	/* The slice starts in its picture; later slices keep the held picture's size. */
+	pic = avd_h264_pic_size(run.sps, run.decode_params);
+	if (!avd_h264_slice_in_picture(&pic, run.sps, run.decode_params,
+				       run.slice_params->first_mb_in_slice) ||
+	    (held && !avd_h264_same_pic_size(&pic, &h264_ctx->b->pic))) {
+		dev_err_ratelimited(ctx->dev->dev,
+				    "H.264 slice at macroblock %u is outside its %llu macroblock picture\n",
+				    run.slice_params->first_mb_in_slice, pic.mbs);
+		ret = -EINVAL;
+		goto err_free_jobs;
+	}
+
 	if (is_new_frame(run.slice_params)) {
 		ret = avd_h264_pick_bank(ctx, run.base.bufs.dst);
 		if (ret)
 			goto err_free_jobs;
+		h264_ctx->b->pic = pic;
 	}
 
-	if (!h264_ctx->b->busy || h264_ctx->b->submitted ||
-	    vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf)->bank !=
-				   h264_ctx->b - h264_ctx->bank + 1) {
+	if (!avd_h264_held_dst_kept(ctx, h264_ctx->b, run.base.bufs.dst,
+				    is_new_frame(run.slice_params))) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "held picture lost its destination, dropping it\n");
+		avd_h264_discard_held(ctx, run.base.bufs.dst);
 		ret = -EINVAL;
 		goto err_free_jobs;
 	}
@@ -1204,6 +1618,21 @@ static int avd_h264_run(struct avd_ctx *ctx)
 	if (!avd_h264_refs_valid(&run)) {
 		dev_dbg_ratelimited(ctx->dev->dev,
 				    "slice references an invalid DPB entry, dropping frame\n");
+		ret = -EINVAL;
+		goto err_free_jobs;
+	}
+
+	if (!avd_h264_refs_backed(ctx, &run)) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "slice references a CAPTURE buffer without memory, dropping frame\n");
+		ret = -EINVAL;
+		goto err_free_jobs;
+	}
+
+	if (!avd_h264_held_refs_kept(ctx, h264_ctx->b, &run,
+				     is_new_frame(run.slice_params))) {
+		dev_dbg_ratelimited(ctx->dev->dev,
+				    "references of the held picture changed, dropping it\n");
 		ret = -EINVAL;
 		goto err_free_jobs;
 	}
@@ -1289,8 +1718,17 @@ static enum avd_image_fmt avd_h264_get_image_fmt(struct avd_ctx *ctx,
 static void avd_h264_adjust_decoded_fmt(struct avd_ctx *ctx,
 					struct v4l2_pix_format_mplane *pix_mp)
 {
+	/*
+	 * Keep the MV table outside the Interchange image, see
+	 * avd_h264_mv_offset(). The table is placed for the coded size, which
+	 * can be wider than an Interchange image on 32-pixel tile columns.
+	 */
+	if (avd_fmt_is_interchange(pix_mp->pixelformat))
+		pix_mp->plane_fmt[0].sizeimage =
+			ALIGN(pix_mp->plane_fmt[0].sizeimage, AVD_ALIGN);
 	pix_mp->plane_fmt[0].sizeimage +=
-		mv_color_size(ctx, pix_mp->width, pix_mp->height);
+		mv_color_size(ctx, max(pix_mp->width, fmt_width(ctx)),
+			      max(pix_mp->height, fmt_height(ctx)));
 }
 
 static int avd_h264_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
@@ -1330,6 +1768,8 @@ const struct avd_coded_fmt_ops avd_h264_fmt_ops = {
 	.adjust_decoded_fmt = avd_h264_adjust_decoded_fmt,
 	.start = avd_h264_start,
 	.stop = avd_h264_stop,
+	.cap_stop = avd_h264_cap_stop,
+	.flush_held = avd_h264_flush_held,
 	.done = avd_h264_done,
 	.run = avd_h264_run,
 	.submit = avd_h264_submit,
