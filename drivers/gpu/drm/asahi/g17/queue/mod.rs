@@ -616,6 +616,10 @@ impl<B: Backend> Queue<B> {
 }
 
 impl<B: Backend> crate::queue::Queue for Queue<B> {
+    fn needs_rebuild(&self) -> bool {
+        self.context.needs_rebuild()
+    }
+
     fn set_compute_timeout(&mut self, requested_ms: u32) -> Result<u32> {
         // The compute scheduler takes the allowance when the first compute command creates it.
         if self.compute.is_some() {
@@ -678,7 +682,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             if !self.backend.supports_submission() {
                 return Err(ENOTSUPP);
             }
-            if self.context.status().get() != 0 {
+            if self.context.outlived_firmware() || self.context.status().get() != 0 {
                 return Err(EIO);
             }
             self.prepare_submission(bytes, objects, &mut scratch)?;

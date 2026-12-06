@@ -3359,6 +3359,22 @@ static int apple_nhi_thaw_noirq(struct device *dev)
 	return tb_domain_thaw_noirq(anhi->tb);
 }
 
+#ifdef CONFIG_HIBERNATION
+/*
+ * After a cold hibernation restore, the boot loader reset the CIO controller
+ * and router. Clear any s2idle-only keep-alive quirks left from an earlier
+ * suspend so tb_domain_resume_noirq() restarts the NHI rings from scratch.
+ */
+static int apple_nhi_restore_noirq(struct device *dev)
+{
+	struct apple_nhi *anhi = dev_get_drvdata(dev);
+
+	if (pm_hibernate_restored_cold())
+		anhi->nhi.quirks &= ~(QUIRK_NO_SYSTEM_SLEEP | QUIRK_KEEP_TUNNELS);
+	return apple_nhi_resume_noirq(dev);
+}
+#endif
+
 static int apple_nhi_suspend(struct device *dev)
 {
 	struct apple_nhi *anhi = dev_get_drvdata(dev);
@@ -3394,7 +3410,11 @@ static const struct dev_pm_ops apple_nhi_pm_ops = {
 	.resume_noirq = apple_nhi_resume_noirq,
 	.freeze_noirq = apple_nhi_freeze_noirq,
 	.thaw_noirq = apple_nhi_thaw_noirq,
+#ifdef CONFIG_HIBERNATION
+	.restore_noirq = apple_nhi_restore_noirq,
+#else
 	.restore_noirq = apple_nhi_resume_noirq,
+#endif
 	.poweroff = apple_nhi_suspend,
 	.poweroff_noirq = apple_nhi_suspend_noirq,
 	.complete = apple_nhi_complete,

@@ -551,13 +551,68 @@ fn admit_bind(
 /// queues is given back once the queue itself is gone.
 pub(crate) struct TableQueue {
     queue: KBox<dyn queue::Queue>,
+    /// What the queue was created with, to build it again on the same VM
+    /// ([`queue::Queue::needs_rebuild`]).
+    created: QueueArgs,
     /// Reusable staging buffer for `SUBMIT` command buffers, avoiding per-submit heap
     /// allocations and keeping large command buffers off the kernel stack.
     cmdbuf: KVVec<u8>,
     _share: Option<queue_share::Share>,
 }
 
+/// The arguments of `QUEUE_CREATE` that a rebuilt queue is given again.
+struct QueueArgs {
+    vm: crate::mmu::Vm,
+    ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
+    ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
+    priority: u32,
+    usc_exec_base: u64,
+    render_scs_layout: [u64; 2],
+    compute_timeout_ms: u32,
+    async_submit: bool,
+}
+
+impl QueueArgs {
+    fn build(
+        &self,
+        reg_data: &driver::AsahiRegData<'_>,
+        usage: Arc<crate::usage::Client>,
+    ) -> Result<KBox<dyn queue::Queue>> {
+        let mut queue = reg_data.gpu.new_queue(
+            self.vm.clone(),
+            self.ualloc.clone(),
+            self.ualloc_priv.clone(),
+            self.priority,
+            self.usc_exec_base,
+            usage,
+        )?;
+        queue.reserve_render_scs(self.render_scs_layout)?;
+        if self.compute_timeout_ms != 0 {
+            queue.set_compute_timeout(self.compute_timeout_ms)?;
+        }
+        if self.async_submit {
+            queue.set_async_submit()?;
+        }
+        Ok(queue)
+    }
+}
+
 impl TableQueue {
+    /// Builds the queue again on its VM where the firmware kept the VM but not the queue.
+    fn rebuild_if_needed(
+        &mut self,
+        reg_data: &driver::AsahiRegData<'_>,
+        usage: Arc<crate::usage::Client>,
+    ) -> Result {
+        if !self.queue.needs_rebuild() {
+            return Ok(());
+        }
+        let queue = self.created.build(reg_data, usage)?;
+        // The earlier queue goes here, with nothing in flight: the firmware that held it is gone.
+        drop(core::mem::replace(&mut self.queue, queue));
+        Ok(())
+    }
+
     /// Maximum command-buffer capacity retained on a queue between submissions.
     const REUSE_CMDBUF_CAP: usize = 4096;
 
@@ -2015,12 +2070,13 @@ impl File {
         let _ = file_vm;
         core::mem::drop(guard);
 
+        // TODO: Plumb deeper the enum
+        let priority = uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority;
         let mut queue = reg_data.gpu.new_queue(
-            vm,
-            ualloc,
-            ualloc_priv,
-            // TODO: Plumb deeper the enum
-            uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority,
+            vm.clone(),
+            ualloc.clone(),
+            ualloc_priv.clone(),
+            priority,
             data.usc_exec_base,
             file.inner().usage.clone(),
         )?;
@@ -2029,14 +2085,27 @@ impl File {
         if data.compute_timeout_ms != 0 {
             data.compute_timeout_ms = queue.set_compute_timeout(data.compute_timeout_ms)?;
         }
-        if data.flags & uapi::drm_asahi_queue_create_flags_DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT != 0 {
+        let async_submit =
+            data.flags & uapi::drm_asahi_queue_create_flags_DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT != 0;
+        if async_submit {
             queue.set_async_submit()?;
         }
+        let created = QueueArgs {
+            vm,
+            ualloc,
+            ualloc_priv,
+            priority,
+            usc_exec_base: data.usc_exec_base,
+            render_scs_layout: data.render_scs_layout,
+            compute_timeout_ms: data.compute_timeout_ms,
+            async_submit,
+        };
 
         data.queue_id = resv.index().try_into()?;
         resv.fill(Arc::pin_init(
             new_mutex!(TableQueue {
                 queue,
+                created,
                 cmdbuf: KVVec::new(),
                 _share: share,
             }),
@@ -2183,6 +2252,10 @@ impl File {
 
         let objects = file.inner().objects();
         let mut guard = queue.lock();
+        if let Err(e) = guard.rebuild_if_needed(reg_data, file.inner().usage.clone()) {
+            guard.return_cmdbuf(cmdbuf);
+            return Err(e);
+        }
         let ret = guard.queue.submit(
             reg_data,
             id,

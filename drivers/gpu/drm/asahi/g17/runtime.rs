@@ -4406,7 +4406,11 @@ impl Backend {
         let check = || {
             if packet.cancel_requested() { return Err(ECANCELED); }
             self.admission_open()?;
-            if packet.completion.status().get() != 0 { return Err(EIO); }
+            if packet.context.outlived_firmware()
+                || packet.completion.status().get() != 0
+            {
+                return Err(EIO);
+            }
             Ok(())
         };
         let admission = Admission::new(deadline, &check);
@@ -4653,7 +4657,7 @@ impl super::Firmware {
     /// Both processors are stopped and their owner detached before this call.
     /// Error fences release their command mappings without the device mutex
     /// or an allocation-dependent collector.
-    fn finish_stopped_queues(&mut self) {
+    pub(in crate::g17) fn finish_stopped_queues(&mut self) {
         self.stop_render();
         for mut queue in self
             .queues
@@ -4736,6 +4740,11 @@ impl super::Shared {
         let firmware = {
             let mut state = self.state.lock();
             if let Some(firmware) = (*state).as_deref_mut() {
+                // A firmware told to stop parks itself first: its CPUs then stop with nothing
+                // in flight, and the next probe boots it again from the memory it was handed.
+                if !self.crashed.load(Ordering::Acquire) {
+                    firmware.park();
+                }
                 if let Some(secondary) = firmware.secondary.as_mut() {
                     secondary.stop();
                 }
@@ -4758,6 +4767,7 @@ impl super::Shared {
             firmware.finish_stopped_queues();
             // RTKit destruction still dereferences the mailbox provider.
             drop(firmware);
+            self.power_off_after_stop();
         }
     }
 }

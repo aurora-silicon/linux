@@ -312,8 +312,9 @@ static int apple_dart_finalize_domain(struct apple_dart_domain *d, struct apple_
 { (void)d; (void)c; return finalize_result; }
 static int apple_dart_setup_translation_locked(struct apple_dart_domain *d, struct apple_dart_stream_map *m)
 { (void)d; (void)m; abort(); }
-static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *c, struct apple_dart_stream_map *m, bool b)
-{ (void)c; (void)m; (void)b; abort(); }
+static int apple_dart_hw_sync_locked(struct io_pgtable_cfg *c, struct apple_dart_stream_map *m, bool b, bool adopt)
+{ (void)c; (void)m; (void)b; (void)adopt; abort(); }
+static bool apple_dart_restore_deferred(struct apple_dart *d) { (void)d; return false; }
 static int apple_dart_fw_invalidate(struct apple_dart_stream_map *m, u64 a, u64 b)
 { (void)m; (void)a; (void)b; abort(); }
 static int apple_dart_dcp_domain_flush(struct apple_dart_domain *d)

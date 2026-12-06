@@ -1905,6 +1905,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 	 */
 	if (!retained)
 		return NOTIFY_DONE;
+	event = ane_fw_cold_sleep_event(event, ane_fw_sleep_warm(b));
 	if (event == PM_POST_SUSPEND) {
 		ane_fw_sleep_resume(b);
 		WRITE_ONCE(b->in_sleep, false);
@@ -1949,7 +1950,7 @@ static int ane_fw_pm_event(struct notifier_block *nb, unsigned long event, void 
 		dev_warn_once(&b->pdev->dev, ANE_FW_SLEEP_REFUSED);
 		return NOTIFY_BAD;
 	}
-	/* Hibernation and restore stay refused. */
+	/* With a warm sleep, hibernation and restore stay refused. */
 	if (ane_fw_sleep_refused_cycle(event, retained, true)) {
 		if (event == PM_SUSPEND_PREPARE)
 			ane_fw_sleep_unblock(b);

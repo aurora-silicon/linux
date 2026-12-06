@@ -140,9 +140,9 @@ static bool hdev_is_powered(struct hci_dev *h) {return (h->flags&HCI_UP) && !(h-
 static bool firmware_resume;
 static bool pm_resume_via_firmware(void) { return firmware_resume; }
 
-static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why)
+static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why, bool failure)
 {
-	assert(b == active && why);
+	assert(b == active && why && failure);
 	rebind_count++;
 }
 static bool of_machine_is_compatible(const char *s) {assert(!strcmp(s,"apple,j493"));return board_j493;}

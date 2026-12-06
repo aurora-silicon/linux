@@ -1721,14 +1721,10 @@ static void cs42l84_sleep_quiesce(struct cs42l84_private *cs42l84, struct device
  * after the wake release it as the probe does and write everything back from
  * the cache. Other sleep states leave the codec alone.
  */
-static int cs42l84_suspend(struct device *dev)
+static int cs42l84_power_down(struct device *dev)
 {
 	struct i2c_client *i2c_client = to_i2c_client(dev);
 	struct cs42l84_private *cs42l84 = i2c_get_clientdata(i2c_client);
-
-	if (!pm_suspend_via_firmware() &&
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
-		return 0;
 
 	/* Still down from a resume that failed. */
 	if (cs42l84->sleep_reset)
@@ -1748,6 +1744,15 @@ static int cs42l84_suspend(struct device *dev)
 	mutex_unlock(&cs42l84->irq_lock);
 
 	return 0;
+}
+
+static int cs42l84_suspend(struct device *dev)
+{
+	if (!pm_suspend_via_firmware() &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+
+	return cs42l84_power_down(dev);
 }
 
 static int cs42l84_resume(struct device *dev)
@@ -1873,7 +1878,14 @@ err:
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(cs42l84_pm_ops, cs42l84_suspend, cs42l84_resume);
+static const struct dev_pm_ops cs42l84_pm_ops = {
+	.suspend = pm_sleep_ptr(cs42l84_suspend),
+	.resume = pm_sleep_ptr(cs42l84_resume),
+	.freeze = pm_sleep_ptr(cs42l84_power_down),
+	.thaw = pm_sleep_ptr(cs42l84_resume),
+	.poweroff = pm_sleep_ptr(cs42l84_power_down),
+	.restore = pm_sleep_ptr(cs42l84_resume),
+};
 
 static const struct of_device_id cs42l84_of_match[] = {
 	{ .compatible = "cirrus,cs42l84", },

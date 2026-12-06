@@ -249,6 +249,12 @@ impl Drop for OuterClaim<'_> {
 }
 
 impl Port {
+    /// Moves the memory-demand provider out, for the port that replaces this one.
+    pub(super) fn take_demand(&self) -> super::power::Demand {
+        self.demand.set_active(false);
+        self.demand.take()
+    }
+
     pub(super) fn new(
         demand: super::power::Demand,
         feed: Arc<super::feed::Feed>,

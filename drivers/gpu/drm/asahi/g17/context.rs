@@ -558,6 +558,29 @@ impl Context {
     pub(crate) fn status(&self) -> &Arc<VmStatus> {
         &self.status
     }
+
+    /// The firmware this context's VM was created for is gone
+    /// ([`crate::mmu::Vm::outlived_firmware`]). Its client is told, once, that the
+    /// device was lost, as after a restart.
+    pub(crate) fn outlived_firmware(&self) -> bool {
+        let outlived = self.vm().outlived_firmware();
+        if !outlived && self.execution.outlived_firmware() {
+            // The VM is kept and the queue is built again before it runs anything
+            // ([`Self::needs_rebuild`]); nothing of this context runs any more.
+            return true;
+        }
+        if outlived && self.status.get() == 0 {
+            self.status.record(EIO);
+        }
+        outlived
+    }
+    /// The firmware booted afresh and kept this context's VM: the queue goes on with a new
+    /// context on the same VM ([`crate::queue::Queue::needs_rebuild`]).
+    pub(crate) fn needs_rebuild(&self) -> bool {
+        self.status.get() == 0
+            && !self.vm().outlived_firmware()
+            && self.execution.outlived_firmware()
+    }
     pub(crate) fn id(&self) -> u32 {
         self.execution.id()
     }

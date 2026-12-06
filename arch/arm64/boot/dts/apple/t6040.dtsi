@@ -466,6 +466,7 @@
 };
 
 &aop {
+	compatible = "apple,t6040-aop";
 	/* The calibration properties come from the bootloader. */
 	aop_accel: accel {
 		compatible = "apple,t6041-aop-accel", "apple,aop-accel";

@@ -275,6 +275,8 @@ pub(crate) struct Pair {
     /// A channel error of one of this pair's queues waits for the firmware to consume its
     /// acknowledgement: the pair keeps its owner and graph until then.
     channel_error: bool,
+    /// The firmware this pair was installed on is gone.
+    outlived: bool,
     kick_aliases: Option<[Option<mmu::KernelMapping>; 2]>,
     /// The read-only views of the two kick rings in the VM of the pair's contexts, installed with
     /// its first graph in that VM. They belong to the pair's time in that VM, not to the VM: they
@@ -497,10 +499,47 @@ impl Pair {
             drain_failures: 0,
             drain_retry_at: 0,
             channel_error: false,
+            outlived: false,
         }))
     }
     pub(crate) fn qids(&self) -> [u8; 2] {
         self.kicks.each_ref().map(|kick| kick.id().qid())
+    }
+
+    pub(crate) fn kick_ids(&self) -> [crate::g17::kick::Id; 2] {
+        self.kicks.each_ref().map(crate::g17::kick::Queue::id)
+    }
+
+    /// The firmware booted cold: these pre-restore queues are dead.
+    /// Alias mappings and kick-ring views are released locally; the firmware
+    /// is already stopped, so no teardown command is sent. The rings themselves
+    /// return to the stock on drop and are drained by
+    /// [`crate::g17::kick::RenderRings::release_for_cold_boot`].
+    pub(crate) fn retire_for_cold_boot(&mut self) {
+        self.outlived = true;
+        self.forget_firmware();
+        self.kick_aliases = None;
+        self.client_kicks = [None, None];
+        self.pending_aliases = None;
+    }
+
+    /// The firmware booted cold and knows nothing of these queues: the next command
+    /// installs both again, from the host's cursors.
+    pub(crate) fn forget_firmware(&mut self) {
+        self.registered = None;
+        self.installed = [false; 2];
+        self.graph_started = false;
+        self.context_update = true;
+        self.identity_update = true;
+        self.configs = [None; 2];
+        self.memory.manager.forget_firmware();
+        self.outer_started = 0;
+        self.executed = 0;
+        self.executed_generation = None;
+        self.switch = None;
+        self.published_completions = None;
+        self.configured_context = None;
+        self.configured_qos = None;
     }
     /// The queue record the firmware runs physical queue `qid` of this pair from.
     pub(crate) fn queue_record_va(&self, qid: u8) -> Option<u64> {

@@ -289,8 +289,52 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
     Ok(())
 }
 
+/// The firmware boot timeout the enclave needs, in milliseconds, from
+/// `apple,sep-boot-timeout-ms`. The time the host waits for the enclave to
+/// finish a (re-)boot is a property of the SoC and its firmware, not a number
+/// baked into the driver; absent, [`DEFAULT_BOOT_TIMEOUT_MS`] is used.
+pub(crate) const DEFAULT_BOOT_TIMEOUT_MS: u32 = 5000;
+
+pub(crate) fn boot_timeout_ms(sep: &DtNode) -> u32 {
+    let mut got: u32 = 0;
+    // SAFETY: `sep.0` is a live node and `got` is a valid out-parameter sized
+    // for the single cell the array reader is asked for.
+    let rc = unsafe {
+        bindings::of_property_read_variable_u32_array(
+            sep.0,
+            c"apple,sep-boot-timeout-ms".as_char_ptr(),
+            &mut got,
+            1,
+            1,
+        )
+    };
+    if rc >= 0 && got != 0 {
+        got
+    } else {
+        DEFAULT_BOOT_TIMEOUT_MS
+    }
+}
+
 pub(crate) fn registration_already_sent(sep: &DtNode) -> bool {
     sep.has_property(REGISTERED_PROP)
+}
+
+/// Drop the marker of an earlier registration, once the enclave it went to is
+/// known to be gone (a hibernation image restored over a boot that started the
+/// enclave again): the marker came back with the image's device tree.
+pub(crate) fn clear_registration_sent(sep: &DtNode) -> Result<()> {
+    // SAFETY: `sep.0` is a live node and the name is NUL-terminated; a NULL
+    // length pointer is accepted.
+    let prop = unsafe {
+        bindings::of_find_property(sep.0, REGISTERED_PROP.as_char_ptr(), core::ptr::null_mut())
+    };
+    if prop.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `prop` is a property of the live node `sep.0`, just looked up;
+    // the core keeps a removed property on the node's dead list, so it is not
+    // freed under a reader.
+    to_result(unsafe { bindings::of_remove_property(sep.0, prop) })
 }
 
 pub(crate) fn mark_registration_sent(sep: &DtNode, iova: u64) -> Result<()> {

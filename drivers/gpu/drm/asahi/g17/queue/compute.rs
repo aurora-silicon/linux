@@ -734,6 +734,8 @@ pub(crate) struct Queue {
     /// A channel error of this queue waits for the firmware to consume its acknowledgement: the
     /// queue keeps its owner and backing until then.
     channel_error: bool,
+    /// The firmware this queue was installed on is gone.
+    outlived: bool,
     /// Prepared packets of the bound owner about to publish (see [`Self::claim`]).
     claims: u32,
     last_published: u64,
@@ -755,6 +757,25 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
+    /// The firmware booted cold: this pre-restore queue is dead. It must not
+    /// message the fresh firmware or be handed to a new client.
+    pub(crate) fn retire_for_cold_boot(&mut self) {
+        self.outlived = true;
+        self.forget_firmware();
+    }
+
+
+    /// The firmware booted cold and knows nothing of this queue: its next command
+    /// installs it again, as the first one did.
+    pub(crate) fn forget_firmware(&mut self) {
+        self.installed = false;
+        self.ordinal = 0;
+        self.outer_started = 0;
+        self.published_config = None;
+        self.config_cache = None;
+        self.m5_install = None;
+    }
+
     /// The caller reserves a QID first, cancels it on construction failure, and retains every
     /// successfully installed queue until processor stop. Shared VM apertures precede this call.
     pub(crate) fn new(
@@ -856,6 +877,7 @@ impl Queue {
             submitted: 0,
             fault_stamp: None,
             channel_error: false,
+            outlived: false,
             claims: 0,
             last_published: 0,
             last_end: 0,
