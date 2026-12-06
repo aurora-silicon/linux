@@ -1634,6 +1634,66 @@ static void program_peer_service_reports_test(struct kunit *test)
 }
 
 /*
+ * Empty-IRQ circuit breaker: real work (channel/report or external mailbox
+ * service) resets the counter, while ANE_H16_PEER_EMPTY_IRQ_LIMIT consecutive
+ * empty IRQs quarantine the session so the level-triggered IRQ stays masked.
+ */
+static void program_peer_empty_irq_breaker_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0, pending = 0;
+	bool serviced = false;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	/* Return the zeroed fixture TERMINAL slots so the transport starts idle. */
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_terminal(&f->t), 0);
+
+	/* Up to LIMIT - 1 empty IRQs keep the session serviceable. */
+	for (i = 0; i < ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1; i++) {
+		KUNIT_ASSERT_EQ(test, ane_h16_session_service_peer(&f->s, &pending, &serviced), 0);
+		KUNIT_EXPECT_EQ(test, pending, 0U);
+		KUNIT_EXPECT_FALSE(test, serviced);
+		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
+		KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	}
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1);
+
+	/* Real peer report resets the empty-IRQ streak to zero. */
+	fw_report(f, 0x4242, 0x11, 0, 3);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_service_peer(&f->s, &pending, &serviced), 0);
+	KUNIT_EXPECT_TRUE(test, serviced);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 0U);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+
+	/* External work (e.g. ASC mailbox traffic) also resets the streak. */
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, false), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 4U);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, true), 0);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, 0U);
+
+	/* LIMIT consecutive empty IRQs trip the breaker and quarantine the session. */
+	for (i = 0; i < ANE_H16_PEER_EMPTY_IRQ_LIMIT - 1; i++) {
+		KUNIT_ASSERT_EQ(test, ane_h16_session_service_peer(&f->s, &pending, &serviced), 0);
+		KUNIT_EXPECT_FALSE(test, serviced);
+		KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), 0);
+	}
+	KUNIT_ASSERT_EQ(test, ane_h16_session_service_peer(&f->s, &pending, &serviced), 0);
+	KUNIT_EXPECT_FALSE(test, serviced);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_peer_irq_account(&f->s, serviced), -EIO);
+	KUNIT_EXPECT_EQ(test, f->s.peer_empty_irqs, ANE_H16_PEER_EMPTY_IRQ_LIMIT);
+	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
+}
+
+/*
  * A firmware booted again (a recovery) knows no endpoint: unsetting it sends
  * nothing to the new firmware, which would assert on it.
  */
@@ -5347,6 +5407,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_peer_service_reports_test),
 	KUNIT_CASE(program_peer_service_host_complete_test),
 	KUNIT_CASE(program_peer_service_host_failure_test),
+	KUNIT_CASE(program_peer_empty_irq_breaker_test),
 	KUNIT_CASE(program_peer_restart_test),
 	KUNIT_CASE_SLOW(program_pool_rewind_test),
 	KUNIT_CASE_SLOW(program_pool_resident_test),

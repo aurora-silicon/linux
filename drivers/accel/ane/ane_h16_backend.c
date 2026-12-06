@@ -1299,11 +1299,10 @@ static int ane_h16_mailbox_send(void *ctx, u64 word0, u64 word1)
 	return 0;
 }
 
-static void ane_h16_mailbox(void *ctx)
+static unsigned int ane_h16_mailbox_drain(struct ane_h16_device *h)
 {
-	struct ane_h16_device *h = ctx;
 	void __iomem *mb = h->window[ANE_H16_ENGINE] + h->boot.soc->mailbox;
-	unsigned int i;
+	unsigned int i, handled = 0;
 
 	for (i = 0; i < 16; i++) {
 		u64 word0, word1;
@@ -1314,6 +1313,7 @@ static void ane_h16_mailbox(void *ctx)
 		/* Two 64-bit accesses. Reading the second word pops the entry. */
 		word0 = readq(mb + 0x830);
 		word1 = readq(mb + 0x838);
+		handled++;
 		dev_info(h->dev, "H16 ASC RX %016llx %016llx\n", word0, word1);
 		if (h->rtk_failed)
 			continue;
@@ -1338,7 +1338,14 @@ static void ane_h16_mailbox(void *ctx)
 		dev_info(h->dev, "H16 ASC TX %016llx %016llx\n",
 			 h->tx[index].word0, h->tx[index].word1);
 		h->tx_read++;
+		handled++;
 	}
+	return handled;
+}
+
+static void ane_h16_mailbox(void *ctx)
+{
+	ane_h16_mailbox_drain(ctx);
 }
 
 static int ane_h16_map_range(struct ane_h16_device *h, u64 dva, u64 pa,
@@ -1737,15 +1744,23 @@ static void ane_h16_pause(void *ctx, u64 waited_ns)
 		ane_fw_poll_pause(waited_ns);
 }
 
-static void ane_h16_service(void *ctx)
+static int ane_h16_service_check(struct ane_h16_device *h,
+				 unsigned int *mbox_handled)
 {
-	struct ane_h16_device *h = ctx;
+	unsigned int handled = ane_h16_mailbox_drain(h);
 	int ret;
 
-	ane_h16_mailbox(h);
+	if (mbox_handled)
+		*mbox_handled = handled;
 	ret = ane_h16_faults(&h->boot, false);
 	if (ret)
 		ane_fw_transport_fail(&h->boot.transport, ret);
+	return ret;
+}
+
+static void ane_h16_service(void *ctx)
+{
+	ane_h16_service_check(ctx, NULL);
 }
 
 static void ane_h16_relax(void *ctx, u64 waited_ns)
@@ -2157,7 +2172,9 @@ static void ane_h16_peer_unmap_all(struct ane_h16_device *h)
 static void ane_h16_peer_arm(struct ane_h16_device *h)
 {
 	scoped_guard(spinlock_irqsave, &h->irq_lock) {
-		if (READ_ONCE(h->peer_on) && h->irq_wait && !h->irq_armed) {
+		if (READ_ONCE(h->peer_on) && h->irq_wait && !h->irq_armed &&
+		    !READ_ONCE(h->boot.quarantined) &&
+		    !READ_ONCE(h->session.quarantined)) {
 			h->irq_armed = true;
 			enable_irq(h->irq);
 		}
@@ -2168,7 +2185,9 @@ static void ane_h16_peer_work(struct work_struct *work)
 {
 	struct ane_h16_device *h = container_of(work, struct ane_h16_device, peer_work);
 	struct ane_h16_session *s = &h->session;
-	bool serviceable;
+	bool serviceable, serviced = false, storm = false;
+	unsigned int mbox = 0;
+	u32 pending = 0;
 	int ret = 0;
 
 	mutex_lock(s->lock);
@@ -2177,15 +2196,36 @@ static void ane_h16_peer_work(struct work_struct *work)
 	 * parked, quarantined or restarted without the endpoint, it would
 	 * fire again at once. Leave it masked then.
 	 */
-	serviceable = h->peer_on && s->peer && !s->asleep && !s->parked &&
-		      !s->quarantined;
-	if (serviceable)
-		ret = ane_h16_session_service(s);
+	serviceable = h->peer_on && s->peer && !READ_ONCE(h->boot.quarantined) &&
+		      !s->asleep && !s->parked && !s->quarantined;
+	if (serviceable) {
+		ane_h16_service_check(h, &mbox);
+		ret = ane_h16_session_service_peer(s, &pending, &serviced);
+		if (!ret) {
+			ret = ane_h16_session_peer_irq_account(s, serviced || mbox > 0);
+			storm = !!ret;
+		}
+		if (ret) {
+			ane_fw_transport_fail(&h->boot.transport, ret);
+			if (storm)
+				dev_err(h->dev,
+					"H16 peer IRQ storm (%u empty IRQs, irq_status %#x); masking IRQ\n",
+					s->peer_empty_irqs, pending);
+			ane_h16_faults(&h->boot, true);
+			ane_h16_session_dump_fwlog(s);
+		}
+		serviceable = !ret && h->peer_on && s->peer &&
+			      !READ_ONCE(h->boot.quarantined) &&
+			      !s->asleep && !s->parked && !s->quarantined;
+	}
 	mutex_unlock(s->lock);
-	if (ret)
-		dev_err_ratelimited(h->dev, "H16 peer service failed, error %d\n", ret);
-	if (serviceable && !ret)
+	if (ret) {
+		ane_h16_irq_wait_set(h, false);
+		if (!storm)
+			dev_err_ratelimited(h->dev, "H16 peer service failed, error %d\n", ret);
+	} else if (serviceable) {
 		ane_h16_peer_arm(h);
+	}
 }
 
 /* A peer's hold on the engine: the device and, for system sleep order, a link. */
@@ -2294,6 +2334,7 @@ int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *pe
 		.spill_dsid = peer->networks ? soc->peer_spill_dsid : 0,
 	};
 	/* Map requests may follow SET2 at once. */
+	h->session.peer_empty_irqs = 0;
 	WRITE_ONCE(h->peer_on, true);
 	ret = ane_h16_session_peer_set(&h->session, &h->peer_ep, &mcache);
 	if (ret) {
@@ -2332,6 +2373,23 @@ void apple_ane_peer_detach(struct apple_ane *ane)
 	/* The firmware asks to unmap the peer's surfaces while this settles. */
 	ret = ane_h16_session_peer_unset(&h->session, &h->peer_ep);
 	WRITE_ONCE(h->peer_on, false);
+	if (ret) {
+		/*
+		 * UNSET2 failed or the session was already quarantined: halt
+		 * the ANE CPU and keep the channel IRQ disabled before
+		 * returning to the peer, so a wedged ANE cannot ring the peer's
+		 * doorbell after the peer's power domains drop.
+		 */
+		ane_h16_irq_wait_set(h, false);
+		if (h->engine_on && h->boot.build) {
+			h->boot.ops->write32(h->boot.ctx, ANE_H16_ENGINE,
+					     h->boot.build->cpu_control, 0);
+			(void)h->boot.ops->read32(h->boot.ctx, ANE_H16_ENGINE,
+						  h->boot.build->cpu_control);
+			h->boot.transport_ops->write_barrier(h->boot.ctx);
+			usleep_range(50, 100);
+		}
+	}
 	/*
 	 * What is left (the rings, and everything after a failed UNSET2) goes
 	 * too: a firmware still using it faults in the DART instead of
@@ -2339,11 +2397,13 @@ void apple_ane_peer_detach(struct apple_ane *ane)
 	 */
 	ane_h16_peer_unmap_all(h);
 	mutex_unlock(h->session.lock);
+	if (h->irq >= 0)
+		synchronize_irq(h->irq);
 	cancel_work_sync(&h->peer_work);
 	pm_runtime_mark_last_busy(h->dev);
 	pm_runtime_put_autosuspend(h->dev);
 	if (ret)
-		dev_err(h->dev, "H16 peer endpoint unset failed, error %d\n", ret);
+		dev_err(h->dev, "H16 peer endpoint unset failed, error %d; ANE CPU halted\n", ret);
 	else
 		dev_info(h->dev, "H16 peer endpoint unset\n");
 }
