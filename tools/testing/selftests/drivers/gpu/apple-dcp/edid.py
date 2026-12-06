@@ -101,6 +101,7 @@ struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct wor
 #define wake_up_all(q) ((void)(q))
 struct apple_connector { void *dcp;bool connected,edid_invalidation_pending;struct { int registration_state; } base;unsigned int hotplug_wq; };
 struct apple_dcp {
+    bool dptx_tunnel;
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep;struct apple_connector *connector;
     void *desktop;
     bool external_physically_absent,hpd_mutex,quiescing,typec_cable_connected;u64 typec_generation;unsigned int nr_modes;
@@ -323,6 +324,16 @@ static void repeated_announcements(void)
     }
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
     assert(!prepare(5,0,name,native_class)); /* H17P keeps unit == interface-id. */
+    /* A DP2X tunnel provider on the V2 endpoint uses unit zero. */
+    assert(!prepare(1,0,name,"DCPDP2XService"));
+    d.dptx_tunnel=true;
+    struct apple_epic_service *tunnel=prepare(1,0,name,"DCPDP2XService");
+    assert(tunnel);afk_service_discard(tunnel);
+    tunnel=prepare(5,0,name,"DCPDP2XService");
+    assert(tunnel);afk_service_discard(tunnel);
+    assert(!prepare(5,5,name,"DCPDP2XService"));
+    assert(!prepare(0,0,name,"DCPDP2XService"));
+    d.dptx_tunnel=false;
     assert(!prepare(13,13,name,NULL));
     open_error=-EIO;announce(13,name,native_class,13);assert(opens==++before && !d.dcpavserv.service);open_error=0;
     for(unsigned int window=0;window<5;window++) {
@@ -720,6 +731,7 @@ struct apple_connector { void *dcp; struct { int registration_state; } base; boo
 struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; bool wire_v2; };
 struct apple_epic_service { struct apple_dcp_afkep *ep; unsigned int users; bool enabled,torndown; struct { u64 generation,epoch; } admission; void *cookie; unsigned int channel; };
 struct apple_dcp {
+    bool dptx_tunnel;
     struct apple_dcp_afkep *dcpavservep, *dptxep, *avep, *systemep, *ibootep, *dptx_controller_ep;
     struct { bool lock, enabled; u64 epoch; int enable_completion; struct apple_epic_service *service, *opened;
              u64 opened_epoch, close_gen, terminated_epoch; bool opening, late_notify; } dcpavserv;
