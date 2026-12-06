@@ -277,16 +277,154 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	/*
-	 * T8132 keeps its M4 match-data pin on 27.2, never generic firmware
-	 * 27: the M4 backend's on its 26.6.2 firmware path, nobody's off it.
+	 * T8132 on 27.2 without clocks or an M4 handoff is refused regardless
+	 * of machine or global /chosen version (never falls back to M4 or v27).
 	 */
 	fx->props[3].length = sizeof(t8132);
 	fx->props[3].value = (void *)t8132;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
-			apple_t8132_firmware_path() ? DCP_FIRMWARE_M4 :
-						      DCP_FIRMWARE_UNKNOWN);
+			DCP_FIRMWARE_UNKNOWN);
 #endif
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
+/*
+ * T8132 internal and external DCP backend selection keys on each DCP node's
+ * own handoff properties (apple,clock-ids + UUID for v27;
+ * apple,t8132-dcp-firmware-ready or 26.6.2 fallback for internal M4;
+ * apple,t8132-dcpext-firmware-ready for external M4), never on board checks.
+ */
+static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
+{
+	static const char t8132[] = "apple,t8132-dcp";
+	static const char t8132_ext[] = "apple,t8132-dcpext";
+	__be32 fw_26_5[] = { cpu_to_be32(26), cpu_to_be32(5), cpu_to_be32(1) };
+	__be32 fw_26_6[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
+	__be32 fw_27_2[] = { cpu_to_be32(27), cpu_to_be32(2), 0 };
+	__be32 ready_1 = cpu_to_be32(1);
+	__be32 ready_0 = cpu_to_be32(0);
+	__be32 clk_ids[] = { cpu_to_be32(1), cpu_to_be32(2) };
+	struct t8132_handoff_fixture {
+		struct property compat;
+		struct property fw_ver;
+		struct property fw_compat;
+		struct property uuid;
+		struct property ready;
+		struct property clocks;
+		struct device_node node;
+		struct device dev;
+	} *fx;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+
+	fx->compat = (struct property) {
+		.name = "compatible",
+		.length = sizeof(t8132),
+		.value = (void *)t8132,
+		.next = &fx->fw_ver,
+	};
+	fx->fw_ver = (struct property) {
+		.name = "apple,firmware-version",
+		.length = sizeof(fw_27_2),
+		.value = fw_27_2,
+		.next = &fx->fw_compat,
+	};
+	fx->fw_compat = (struct property) {
+		.name = "apple,firmware-compat",
+		.length = sizeof(fw_27_2),
+		.value = fw_27_2,
+		.next = &fx->uuid,
+	};
+	fx->uuid = (struct property) {
+		.name = "apple,firmware-uuid",
+		.length = sizeof(APPLE_T8132_DCP_26B123_UUID),
+		.value = (void *)APPLE_T8132_DCP_26B123_UUID,
+		.next = &fx->ready,
+	};
+	fx->ready = (struct property) {
+		.name = "apple,t8132-dcp-firmware-ready",
+		.length = sizeof(ready_1),
+		.value = &ready_1,
+		.next = &fx->clocks,
+	};
+	fx->clocks = (struct property) {
+		.name = "apple,clock-ids",
+		.length = sizeof(clk_ids),
+		.value = clk_ids,
+	};
+	fx->node.properties = &fx->compat;
+	fx->dev.init_name = "dcp-t8132-handoff-test";
+	fx->dev.of_node = &fx->node;
+	fx->dev.driver = &apple_platform_driver.driver;
+
+	/* Internal 27.2 with clocks + UUID + ready=1 -> v27 backend. */
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	/* Internal 27.2 with explicit ready=0 -> refused. */
+	fx->ready.value = &ready_0;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	/* Internal 27.2 with clocks + UUID and absent marker (older loader) -> v27. */
+	fx->uuid.next = &fx->clocks;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	/* Internal 27.2 without clocks and without marker -> refused. */
+	fx->uuid.next = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+
+	/* Internal M4 handoff: ready=1 without clocks -> DCP_FIRMWARE_M4. */
+	fx->fw_ver.value = fw_26_6;
+	fx->fw_compat.value = fw_26_6;
+	fx->ready.value = &ready_1;
+	fx->uuid.next = &fx->ready;
+	fx->ready.next = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_M4);
+	/* Internal M4: explicit ready=0 refuses even on 26.6.2. */
+	fx->ready.value = &ready_0;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	/* Internal M4: clockless 26.5.1 with ready=1 is refused. */
+	fx->ready.value = &ready_1;
+	fx->fw_ver.value = fw_26_5;
+	fx->fw_compat.value = fw_26_5;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	fx->fw_ver.value = fw_26_6;
+	fx->fw_compat.value = fw_26_6;
+	/* Internal M4: absent marker falls back to 26.6.2. */
+	fx->uuid.next = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_M4);
+
+	/* External DCP: ready=1 without clocks -> DCP_FIRMWARE_M4. */
+	fx->compat.length = sizeof(t8132_ext);
+	fx->compat.value = (void *)t8132_ext;
+	fx->ready.name = "apple,t8132-dcpext-firmware-ready";
+	fx->ready.value = &ready_1;
+	fx->uuid.next = &fx->ready;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_M4);
+	/* External DCP: clockless 26.5.1 with ready=1 is refused. */
+	fx->fw_ver.value = fw_26_5;
+	fx->fw_compat.value = fw_26_5;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	fx->fw_ver.value = fw_26_6;
+	fx->fw_compat.value = fw_26_6;
+	/* External DCP: absent marker is refused even on 26.6.2. */
+	fx->uuid.next = NULL;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+	/* External DCP: 27.2 UUID selects v27 backend. */
+	fx->fw_ver.value = fw_27_2;
+	fx->fw_compat.value = fw_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+}
+#endif
 
 /*
  * The T6030 internal panel on firmware 27 (a J516s's catalogue): the profile
@@ -563,6 +701,9 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
+	KUNIT_CASE(dcp_firmware_t8132_per_node_handoff),
+#endif
 	KUNIT_CASE(dcp_firmware_27_t6030_boot_rate),
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),

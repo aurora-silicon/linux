@@ -67,6 +67,13 @@ ASAHI_TESTS = {
                                    'drop-rom-nonposted'), out()),
     'g14-v27-2-pool-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['flip-on-encode', 'no-publish-flip'], out()),
+    'g16-restart-budget-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ('ignore-charged', 'short-circuit-charge'), out()),
+    'g18-stage9-worker-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ['no-wait', 'signal-before-drop'], out()),
+    'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-g18', 'always-on', 'report-g17', 'colliding-bit',
+                       'drop-parse-flag'], []),
     'aurora-wake-output-tests.py': [(out(), PASS)],
     'nouveau-bar-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('old-page-mask', 'drop-addr-nonposted',
@@ -122,6 +129,8 @@ ASAHI_TESTS = {
     'pmp-native26-tests.py': [([], PASS)],
 
 
+    'm3-empty-packet-order-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('early-empty-retire', 'coalesce-past-empty'), out()),
     'm3-packet-completion-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-recovery-tests.py': [(out(), PASS), (out() + ['--mutate'], KILL)],
     'm3-sleep-steps-tests.py': [(out(), PASS)]
@@ -169,6 +178,9 @@ ASAHI_TESTS = {
     'mtp-pm-tests.py': [(out(), PASS),
                          (out() + ['--old-transport', '4db3a5a22c43'], PASS),
                          (out() + ['--old-mouse', '62d2045d8928'], PASS)],
+    'ave-mctf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-t6040-sid12', 'drop-t8122-sid15', 'wrong-t8132-sid12'),
+                    out('--output') + ['--dtc', '{dtc}']),
     'ave-pm-tests.py': [(out(), PASS),
                          (out() + ['--old-ref', '4db3a5a22c43'], PASS)],
     'ave-probe-pm-tests.py': [(out(), PASS), (out() + ['--negative-control'], PASS)],
@@ -208,7 +220,15 @@ ASAHI_TESTS = {
                                    'no-peer-release', 'no-forget-peer-release',
                                    'no-forget-owner-release'), []),
     'apple-dart-isp-host-tests.py': [([], PASS)],
+    'apple-dart-pciec-iova32-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-offset', 'drop-doorbell-clamp',
+                                   'allow-empty-clamped', 'ignore-bad-offset',
+                                   'drop-legacy-t8112',
+                                   'always-32bit-absent'), out()),
     'apple-dart-range-tests.py': [([], PASS)],
+    'asahi-residency-accounting-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-before-floor', 'drop-overhead-subtract',
+                                   'allow-underflow'), out()),
     # 551b937502b5 gives up on a stalled J700 display invalidate after 2 ms; the
     # every-dart mutation waits it out on every locked DART, not just the display's.
     'apple-dart-tlb-stall-tests.py': [(['--dtc', '{dtc}'], PASS),
@@ -224,6 +244,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('admit-driver-map', 'map-node-admits', 'commit-prepared-bind',
                                    'commit-bind', 'uncharged-driver-map'), out()),
     'asahi-stats-raw-tests.py': [([], PASS)],
+    'user-subpage-rmap-gfp-tests.py': [([], PASS)]
+        + mutations('--mutation', ('force-nowait', 'prepare-nowait',
+                                   'add-blocking', 'move-blocking'), []),
     'agx-stats-busy-tests.py': [([], PASS), (['--negative-control'], PASS)],
     'atc-cio-sleep-tests.py': [(out('--output'), PASS)],
     'pcie-apple-msi-slice-tests.py': [([], PASS)],
@@ -234,6 +257,10 @@ ASAHI_TESTS = {
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    # The old revision hardcodes unexplained 38/42/64-bit DMA masks and lacks
+    # instruction-stream addressability overflow checks.
+    'avd-dma-mask-tests.py': [([], PASS),
+                              (['--ref', '8f4ed4792bdafb29cf38ad88df9b7d5f414587af'], KILL)],
     # The old revision has a fixed 12 MiB FIFO that 7680x4320 AV1 overruns.
     'avd-fifo-size-tests.py': [([], PASS),
                                (['--ref', 'a2cc412a8c69b0ace1ef9c56609f987bba95960b'], KILL)],
@@ -342,6 +369,8 @@ ASAHI_TESTS = {
     'dcp-sleep-phy-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-route', 'no-own-phy', 'class-device', 'no-err-check'), []),
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
+    'dcp-hdmi-standby-hold-tests.py': [([], PASS)]
+        + mutations('--mutation', ('mod-delayed-work', 'no-replug-cancel', 'error-is-high'), []),
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed',
                                      'suspend-ignore-borrowed', 'no-fabric',
@@ -431,7 +460,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('dead-render-ebusy', 'poison-vm-on-fail-pub',
                                    'poison-vm-on-deferred-fail-pub', 'no-ebusy-retry-arm',
                                    'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
-                                   'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring'), out()),
+                                   'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
+                                   'early-empty-retire'), out()),
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -446,6 +476,7 @@ ASAHI_TESTS = {
     'g16-vm-share-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g18-client-handoff-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g18-job-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    'g18-post-pub-alloc-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'm5-client-handoff-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g17-telemetry-integration-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('fields', 'range', 'timestamp', 'age', 'delivery',
@@ -454,12 +485,19 @@ ASAHI_TESTS = {
     'g17-admission-order-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-held-free', 'no-held-sibling', 'no-held-refusal', 'no-held-pick',
                                    'no-held-spare', 'no-held-other', 'no-held-cancel', 'no-held-killed',
-                                   'no-held-used', 'no-held-wake', 'wake-on-every-clear', 'no-held-stop',
+                                   'no-held-used', 'no-held-wake', 'no-queue-wake-held',
+                                   'no-queue-wake-drain', 'queue-wake-on-refusal',
+                                   'wake-on-every-clear', 'no-held-stop',
                                    'held-blocks-owner', 'released-owner-retakes', 'hold-ignores-release', 'hold-ignores-work',
                                    'close-unheld', 'hold-after-release', 'put-back-own-work',
                                    'sync-skips-lent', 'lent-close-unheld', 'parked-stays-held',
                                    'sync-clobbers', 'sync-no-wake', 'close-twice', 'latch-before-close',
                                    'spare-detach-reassigns'), []),
+    'g17-queue-id-wakeup-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-qos-wake', 'no-render-id-wake', 'no-qos-cancel',
+                                   'no-render-id-cancel', 'no-qos-precheck',
+                                   'no-render-id-precheck', 'qos-after-slot',
+                                   'no-qos-wire', 'no-render-id-wire'), []),
     'g17-capacity-backoff-tests.py': [([], PASS)],
     'g17-capacity-fault-tests.py': [([], PASS)],
     'g17-chunk-work-guard-tests.py': [([], PASS)]
@@ -468,7 +506,8 @@ ASAHI_TESTS = {
     'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
         '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
                        'claim-after-provision', 'free-returned', 'bind-other-owner', 'kit-needs-qid',
-                       'keep-idle'], []),
+                       'keep-idle', 'return-before-unmap', 'submit-no-reclaim',
+                       'reclaim-unbounded'], []),
     'g17-compute-owed-stamp-tests.py': [([], PASS)]
         + mutations('--mutation', ('own-finished', 'no-retire-glue', 'retire-unchecked', 'no-expiry',
                                    'no-step-past', 'pop-owed', 'head-includes-owed', 'held-stamped-pops',
@@ -492,10 +531,13 @@ ASAHI_TESTS = {
                                    'early-return-skips-finish', 'overwrite-full'), []),
     'g17-kill-vacate-tests.py': [([], PASS)]
         + mutations('--mutation', ('bound-only', 'no-gate', 'any-cookie', 'bound-ack-only', 'reuse-ungated'), []),
+    'g17-failed-owner-kill-tests.py': [([], PASS)]
+        + mutations('--mutation', ('guilty-only', 'close-guilty-only'), []),
+    'g17-kill-pending-tests.py': [([], PASS)] + mutations('--mutation', ('page-word',), []),
     'g17-kill-route-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill',
-                                   'open-owed-skipped', 'post-latch-swallowed', 'reserve-fails-pass'), []),
+                                   'open-owed-skipped', 'post-latch-swallowed', 'close-pairs-only', 'reserve-fails-pass'), []),
     'g17-mcache-table-tests.py': [([], PASS)]
         + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
                                    'class', 'line-end', 'inline-bound', 'kick-bit'), []),
@@ -506,6 +548,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('bail-on-render-seen', 'skip-render-prefix',
                                    'ignore-replay-parked', 'drop-active-dec',
                                    'drop-count-on-park'), []),
+    'g17-timestamp-wait-pruning-tests.py': [([], PASS)]
+        + mutations('--mutation', ('locked-fence-status', 'unpruned-same-chain',
+                                   'unpruned-cross-chain', 'double-probe',
+                                   'skip-settled-failure'), []),
     'g17-publication-lazy-tests.py': [([], PASS)]
         + mutations('--mutation', ('eager-activate', 'cycle-target-some',
                                    'skip-error-phase', 'defer-error-revoke',
@@ -532,6 +578,15 @@ ASAHI_TESTS = {
                                    'single-slot-bailout',
                                    'skip-epoch-check',
                                    'skip-generation-bump'), []),
+    'g17-host-only-render-kick-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-pre-stamp-check',
+                                   'skip-post-stamp-check',
+                                   'skip-post-powered-check',
+                                   'missing-fence-before-mmio',
+                                   'doorbell-in-host-only-finish',
+                                   'skip-outer-published-flag',
+                                   'skip-history-in-finish',
+                                   'hold-locks-in-finish'), []),
     'g17-m5-cross-qid-direct-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-chain-dedup',
                                    'coalesce-failed-leaf',
@@ -564,6 +619,14 @@ ASAHI_TESTS = {
                                    'ignore-releasing', 'parallel-give-back', 'foreign-before-fresh',
                                    'rearm-binds-primary', 'try-add-ignores-waiters', 'try-add-skips-rearm',
                                    'rearm-any-index', 'primary-own-give-back'), []),
+    'g17-primary-sibling-livelock-tests.py': [([], PASS)]
+        + mutations('--mutation', ('rebind-falls-back-to-sibling', 'steal-primary-with-sibling',
+                                   'readiness-falls-back-to-sibling', 'readiness-counts-protected-primary',
+                                   'grow-falls-back-to-sibling'), []),
+    'g17-channel-wait-vacate-tests.py': [([], PASS)]
+        + mutations('--mutation', ('evict-warm-on-occupancy-wait', 'skip-forced-on-occupancy-wait',
+                                   'rebind-wait-reclaims-backing', 'skip-undersized-same-vm-released',
+                                   'strand-stolen-undersized-same-vm', 'undersized-before-foreign'), []),
     'g17-compute-multi-channel-feature-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-multi', 'never-multi', 'not-reported', 'per-board-gate',
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
@@ -653,6 +716,12 @@ ASAHI_TESTS = {
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
+    'g17-render-submit-fastpath-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-occupied-set', 'drop-occupied-clear',
+                                   'try-acquire-skips-quarantine',
+                                   'dep-status-uses-fence-clone',
+                                   'status-ignores-terminal',
+                                   'programs-always-heap'), []),
     'g17-render-return-observe-tests.py': [([], PASS)]
         + mutations('--mutation', ('rescan-owed', 'observe-all-slots', 'observe-ignores-gate',
                                    'rescan-in-loop-bail', 'rescan-is-fallback', 'missed-dropped',
@@ -670,9 +739,10 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('recovery-state-eio', 'drop-generation-check',
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
+    'g17-shared-pool-tests.py': [([], PASS)],
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-compute',
-                       'charged-kit'], []),
+        '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
+                       'root-populate', 'uncharged-compute', 'charged-kit'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
@@ -683,6 +753,8 @@ ASAHI_TESTS = {
                        'rearm-anywhere', 'pool-drops-window', 'pages-before-window', 'misc-in-pools',
                        'window-in-band', 'band-over-window', 'create-reserves', 'unbudgeted-owner',
                        'budget-replaced', 'window-kept-at-close'], []),
+    'asahi-drop-mappings-cleanup-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
                        'not-reported'], []),
@@ -747,8 +819,10 @@ ASAHI_TESTS = {
     'rtkit-coreanalytics-tests.py': [(out(), PASS),
                                      (out() + ['--old-ref', 'cacf35543b4d534fccef3033bd2ddbb415a325b2'], PASS)],
     'rtkit-crashlog-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('buffer-header', 'section-header', 'section-size', 'footer-room',
-                                   'mailbox-minimum', 'version-string', 'message-string'), out()),
+        + mutations('--mutation', ('buffer-header', 'header-min-size', 'section-header',
+                                   'section-size', 'payload-size', 'str-minimum',
+                                   'version-minimum', 'time-minimum', 'mailbox-minimum',
+                                   'version-string', 'message-string'), out()),
     # cacf35543b4d steps from an unaligned crash log buffer by the page size and maps it cacheable, unchecked.
     'rtkit-crashlog-map-tests.py': [(out(), PASS),
                                     (out() + ['--old-ref', 'cacf35543b4d534fccef3033bd2ddbb415a325b2'], PASS)],
@@ -759,6 +833,9 @@ ASAHI_TESTS = {
                                    'ignore-ops-version', 'any-buffer-endpoint'), out()),
     'rtkit-retained-tests.py': [(out(), PASS)],
     'sleep-legacy-fw-tests.py': [([], PASS)],
+    't600x-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-dpin-controls', 'drop-dpin1', 'wrong-dpin-cell'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't6030-clock-tests.py': [(out(), PASS)],
     't6030-display-admission-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6030-display-linkage-tests.py': [(out('--output') + ['--conf', '{conf}'], PASS)],
@@ -773,6 +850,12 @@ ASAHI_TESTS = {
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
+    't6050-pmu-rtc-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
+                    out('--output') + ['--dtc', '{dtc}']),
+    't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
+        + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit'),
+                    out('--output') + ['--dtc', '{dtc}']),
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
@@ -786,6 +869,13 @@ ASAHI_TESTS = {
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
     'tb-dp-repair-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    'tbnet-lifecycle-tests.py': [(out(), PASS)]
+        + mutations('--mutant', (
+            'suspend-late-unregister',
+            'suspend-no-cancel-disconnect',
+            'shutdown-no-unregister',
+            'remove-no-stop-login',
+        ), out()),
     'tbnet-refill-tests.py': [(out(), PASS)]
         + mutations('--mutant', ('refill-count', 'no-retry', 'no-cancel', 'worker-allocation'), out()),
     'tiled-split-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
@@ -812,6 +902,8 @@ ASAHI_RUST.append('m3-firmware-tests.rs')
 # G14 firmware 27.2 queue, event and recovery records (its KUnit suite, run on the host).
 ASAHI_RUST.append('g14-v27-2-abi-tests.rs')
 ASAHI_RUST.append('pmp-alloc-tests.rs')
+# Legacy compute preemption buffer reuse policy.
+ASAHI_RUST.append('preempt-pool-tests.rs')
 
 # Python that runs on the host but imports its neighbours, so it keeps the
 # script directory on sys.path (-E -s instead of -I).
@@ -837,10 +929,10 @@ SUITES = [
 
 # tools/testing/selftests/drivers/apple: the host-runnable harnesses build the
 # production driver code against host mocks. The others drive real devices.
-APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
+APPLE_TESTS = ['aop-als.py', 'aop-devmotion.py', 'aop-las.py', 'aop-motion.py', 'aop-temp.py', 'atc-sleep-pd.py', 'atc-t8132-usb3.py', 'bcm4377-dma-window.py',
                'bcm4377-radio-sids.py', 'bcm4377-rti-address.py', 'bcm4377-state-wait.py',
                'centauri-t6050-probe.py', 'dart-s2idle-retention.py', 'dwc3-initial-role.py',
-               'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']
+               'dwc3-sleep-gadget.py', 'macsmc-j713.py', 'pmgr-inherited.py', 'sn201202x-transport.py']
 APPLE_HARDWARE = ['j616s-parity.py', 'sep-ioctl-fuzz.py']
 
 

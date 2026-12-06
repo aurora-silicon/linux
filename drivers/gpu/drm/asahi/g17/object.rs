@@ -114,7 +114,9 @@ impl KernelObject {
     /// Write-combined [`Self::backing`] that a client's commands size, charged to that client
     /// (`client`) as a user buffer of the same size would be: admitted against its and the
     /// device's memory limits before it is allocated, failing with ENOMEM over either, and then
-    /// counted as its held memory instead of kernel memory, until the object is dropped.
+    /// counted as its held memory instead of kernel memory, and its pages charged to the client's
+    /// memory cgroup, until the object is dropped. Callers run in workers too (tiler heap growth at
+    /// publication), so the pages go to the client's cgroup whatever task populates them.
     /// Without a client (a kernel VM's object) it is kernel memory, as [`Self::backing`].
     pub(crate) fn client_backing(
         dev: &AsahiDrmDevice,
@@ -126,12 +128,7 @@ impl KernelObject {
         };
         let bytes = gem::checked_object_size(size)? as u64;
         let commit = crate::memacct::LEDGER.admit(client, bytes)?;
-        let mut object =
-            Self::with_object(gem::new_kernel_object_wc_user_charged(dev, size)?, size)?;
-        let charge = crate::memacct::Charge::user(commit, None);
-        charge.set_held(true);
-        object.charge = Some(charge);
-        Ok(object)
+        Self::charged(dev, size, CpuMap::WriteCombined, client, commit)
     }
 
     /// [`Self::backing`] that `client`'s queues need, charged to it whatever the limits: counted

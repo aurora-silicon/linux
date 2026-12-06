@@ -745,16 +745,18 @@ impl RootV27_2 {
     /// the firmware stopped for recovery leaves the queue without writing its stamp.
     pub(crate) fn render_retired(&self, dm: usize, target: u32) -> Result<bool> {
         let queue = &self.render_queues[dm];
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
+        let positions = &queue.positions;
+        crate::pgtable::clean_invalidate_poc(positions.as_slice().as_ptr(), 0x60);
         crate::pgtable::poc_barrier();
-        Ok(Self::word(&queue.positions, 0)? == target)
+        let retired = Self::word(positions, 0)?;
+        let head = Self::word(positions, 0x40)?;
+        let capacity = Self::word(positions, 0x50)?;
+        g14_v27_2_abi::render_cursor_reached(capacity, head, retired, target).map_err(|_| EIO)
     }
 
     pub(crate) fn render_done(&self, dm: usize, target: u32, stamp: event::EventValue) -> Result<bool> {
-        let queue = &self.render_queues[dm];
-        crate::pgtable::clean_invalidate_poc(queue.positions.as_slice().as_ptr(), 0x60);
-        crate::pgtable::poc_barrier();
-        Ok(Self::word(&queue.positions, 0)? == target && queue.event.current_noncoherent() >= stamp)
+        Ok(self.render_retired(dm, target)?
+            && self.render_queues[dm].event.current_noncoherent() >= stamp)
     }
 
     fn log_queue(
@@ -992,7 +994,7 @@ impl RootV27_2 {
     }
 
     /// Checks that both render submission rings and queues have room before preparing a scene
-    /// (at least 1 TA entry and 2 FS entries for own-barrier + fragment).
+    /// (one TA entry, plus the barrier and run entry on the fragment queue).
     pub(crate) fn check_render(&self) -> Result {
         for (dm, count) in [(TILER, 1), (FRAGMENT, 2)] {
             let queue = &self.render_queues[dm];

@@ -30,6 +30,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/hrtimer.h>
 #include <linux/kthread.h>
+#include <linux/math64.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/sched.h>
@@ -95,6 +96,12 @@
  */
 #define SPEAKER_RAMP_MAX_US	10000
 #define SPEAKER_RAMP_STEP_US	500
+/*
+ * Restore of speaker volumes kept across the system-sleep lock: ramp up in
+ * bounded steps from the ceiling rather than jumping back in one write.
+ */
+#define SPEAKER_RESTORE_RAMP_STEPS	8U
+#define SPEAKER_RESTORE_RAMP_STEP_US	SPEAKER_RAMP_STEP_US
 #define MACAUDIO_MAX_SPEAKER_ID_GPIOS 8
 
 enum macaudio_amp_type {
@@ -236,10 +243,20 @@ struct ma_codec_idle {
 	u32 idle_mask;
 };
 
-/* A speaker volume control and its value, as the system-sleep lock found it */
+/*
+ * A speaker volume control, its value as the system-sleep lock found it, and
+ * any value the daemon wrote to it while that lock was held.
+ */
 struct macaudio_pm_volume {
 	struct snd_kcontrol *kctl;
 	long value[2];
+	long written[2];
+	long start[2];
+	long target[2];
+	bool has_written;
+	bool stereo;
+	bool changed;
+	bool failed;
 };
 
 /*
@@ -346,6 +363,7 @@ struct macaudio_snd_data {
 	struct notifier_block pm_nb;
 	/* The speaker volume controls, the driver's alone */
 	struct snd_kcontrol **spk_vols;
+	snd_kcontrol_put_t **spk_vol_puts;
 	unsigned int spk_nr_vols;
 	struct snd_ctl_elem_value *spk_uval;
 	/*
@@ -414,6 +432,8 @@ struct macaudio_snd_data {
 	bool pm_lock_taken;
 	/* Allocated with them, so that setting them again cannot fail */
 	struct snd_ctl_elem_value *pm_uval;
+	/* Task currently running snd_soc_limit_volume() clips (not daemon writes) */
+	struct task_struct *vlimit_clip_owner;
 
 	/*
 	 * Software-gain amplifier: a lower gain cannot change samples that
@@ -577,6 +597,29 @@ static struct macaudio_link_props macaudio_fe_link_props[] = {
  * lock and the ping fail with -EPERM (see macaudio_slk_refused()).
  */
 
+static int macaudio_spk_vol_put(struct snd_kcontrol *kctl,
+				struct snd_ctl_elem_value *uval);
+
+static int macaudio_spk_vol_put_raw(struct macaudio_snd_data *ma,
+				    struct snd_kcontrol *kctl,
+				    struct snd_ctl_elem_value *uval)
+{
+	unsigned int i;
+
+	if (ma->spk_vols && ma->spk_vol_puts) {
+		for (i = 0; i < ma->spk_nr_vols; i++) {
+			if (ma->spk_vols[i] == kctl) {
+				if (!ma->spk_vol_puts[i])
+					return -EINVAL;
+				return ma->spk_vol_puts[i](kctl, uval);
+			}
+		}
+	}
+	if (!kctl->put || kctl->put == macaudio_spk_vol_put)
+		return -EINVAL;
+	return kctl->put(kctl, uval);
+}
+
 static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
 {
 	int ret, max, hits = 0;
@@ -623,6 +666,7 @@ static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
 	 * limit and value. Only the driver's own volume controls, taken before
 	 * the card registered (macaudio_spk_take_volumes()).
 	 */
+	WRITE_ONCE(ma->vlimit_clip_owner, current);
 	for (i = 0; i < ma->spk_nr_vols; i++) {
 		kctl = ma->spk_vols[i];
 		hits++;
@@ -633,6 +677,7 @@ static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
 			failed = true;
 		}
 	}
+	WRITE_ONCE(ma->vlimit_clip_owner, NULL);
 	/* None kept (not taken yet, or dropped with the card): fail closed. */
 	if (!hits)
 		dev_err(ma->card.dev, "Failed to %slock volume %s: %d\n",
@@ -778,40 +823,173 @@ out:
 	kfree(vols);
 }
 
+static void macaudio_pm_volumes_notify(struct macaudio_snd_data *ma)
+{
+	unsigned int i;
+
+	for (i = 0; i < ma->pm_nr_volumes; i++) {
+		if (!ma->pm_volumes[i].changed)
+			continue;
+		ma->pm_volumes[i].changed = false;
+		snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
+			       &ma->pm_volumes[i].kctl->id);
+	}
+}
+
+static long macaudio_pm_vol_step(long start, long target,
+				 unsigned long step, unsigned long steps)
+{
+	if (target <= start)
+		return target;
+	return start + (long)div_u64((u64)(target - start) * step, steps);
+}
+
 /*
- * At the unlock after a system sleep: the volumes the daemon had set.
+ * At the unlock after a system sleep: ramp each speaker volume up in steps
+ * from its current value to the lower of the kept value, any value the daemon
+ * wrote while the sleep lock was held, and the control's active platform cap.
+ *
+ * Returns false if a new system sleep (pm_quiesced) begins before the ramp
+ * finishes; pm_volumes is kept intact so the caller can re-lock at once and
+ * finish restoring after the next resume.
  *
  * Context: volume_lock_mutex and the card's controls_rwsem held, so no volume
  * write races these.
  */
-static void macaudio_pm_volumes_restore(struct macaudio_snd_data *ma)
+static bool macaudio_pm_volumes_restore(struct macaudio_snd_data *ma)
 {
 	struct snd_ctl_elem_value *uval = ma->pm_uval;
+	unsigned long max_up = 0, step, steps = 0;
+	bool need_drop = false, any_failed = false;
 	unsigned int i;
 	int ret;
 
 	if (!ma->pm_volumes)
 		goto out;
 
+	if (READ_ONCE(ma->pm_quiesced))
+		return false;
+
+	if (ma->card.snd_card->shutdown || READ_ONCE(ma->speaker_lock_failed)) {
+		if (READ_ONCE(ma->speaker_lock_failed))
+			ma->speaker_volume_was_locked = true;
+		goto out;
+	}
+
 	for (i = 0; i < ma->pm_nr_volumes; i++) {
-		struct snd_kcontrol *kctl = ma->pm_volumes[i].kctl;
+		struct macaudio_pm_volume *v = &ma->pm_volumes[i];
+		struct snd_kcontrol *kctl = v->kctl;
+		struct soc_mixer_control *mc =
+			(struct soc_mixer_control *)kctl->private_value;
+
+		v->changed = false;
+		v->failed = false;
+		v->stereo = mc && snd_soc_volsw_is_stereo(mc);
 
 		memset(uval, 0, sizeof(*uval));
 		uval->id = kctl->id;
-		uval->value.integer.value[0] = ma->pm_volumes[i].value[0];
-		uval->value.integer.value[1] = ma->pm_volumes[i].value[1];
-		ret = kctl->put(kctl, uval);
-		if (ret < 0)
-			dev_err(ma->card.dev, "Failed to restore volume %s: %d\n",
+		ret = kctl->get(kctl, uval);
+		if (ret < 0) {
+			dev_err(ma->card.dev,
+				"Failed to read volume %s before restore: %d\n",
 				kctl->id.name, ret);
-		else if (ret > 0)
-			snd_ctl_notify(ma->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
-				       &kctl->id);
+			v->failed = true;
+			any_failed = true;
+			continue;
+		}
+
+		v->start[0] = uval->value.integer.value[0];
+		v->start[1] = v->stereo ? uval->value.integer.value[1] : 0;
+
+		v->target[0] = v->value[0];
+		v->target[1] = v->stereo ? v->value[1] : 0;
+		if (v->has_written) {
+			v->target[0] = min(v->target[0], v->written[0]);
+			if (v->stereo)
+				v->target[1] = min(v->target[1], v->written[1]);
+		}
+		if (mc && mc->platform_max > 0) {
+			v->target[0] = min_t(long, v->target[0], mc->platform_max);
+			if (v->stereo)
+				v->target[1] = min_t(long, v->target[1],
+						     mc->platform_max);
+		}
+
+		if (v->target[0] > v->start[0])
+			max_up = max_t(unsigned long, max_up,
+				       v->target[0] - v->start[0]);
+		else if (v->target[0] < v->start[0])
+			need_drop = true;
+
+		if (v->stereo) {
+			if (v->target[1] > v->start[1])
+				max_up = max_t(unsigned long, max_up,
+					       v->target[1] - v->start[1]);
+			else if (v->target[1] < v->start[1])
+				need_drop = true;
+		}
 	}
-	dev_dbg(ma->card.dev, "Set %u speaker volumes again after the system sleep\n",
-		ma->pm_nr_volumes);
+
+	if (max_up)
+		steps = min_t(unsigned long, max_up, SPEAKER_RESTORE_RAMP_STEPS);
+	else if (need_drop)
+		steps = 1;
+
+	for (step = 1; step <= steps; step++) {
+		if (READ_ONCE(ma->pm_quiesced)) {
+			macaudio_pm_volumes_notify(ma);
+			return false;
+		}
+		if (ma->card.snd_card->shutdown ||
+		    READ_ONCE(ma->speaker_lock_failed)) {
+			any_failed = true;
+			break;
+		}
+
+		for (i = 0; i < ma->pm_nr_volumes; i++) {
+			struct macaudio_pm_volume *v = &ma->pm_volumes[i];
+			struct snd_kcontrol *kctl = v->kctl;
+			long val0, val1;
+
+			if (v->failed)
+				continue;
+
+			val0 = macaudio_pm_vol_step(v->start[0], v->target[0],
+						    step, steps);
+			val1 = v->stereo ?
+				macaudio_pm_vol_step(v->start[1], v->target[1],
+						     step, steps) : 0;
+
+			memset(uval, 0, sizeof(*uval));
+			uval->id = kctl->id;
+			uval->value.integer.value[0] = val0;
+			uval->value.integer.value[1] = val1;
+			ret = macaudio_spk_vol_put_raw(ma, kctl, uval);
+			if (ret < 0) {
+				dev_err(ma->card.dev,
+					"Failed to restore volume %s: %d\n",
+					kctl->id.name, ret);
+				v->failed = true;
+				any_failed = true;
+			} else if (ret > 0) {
+				v->changed = true;
+			}
+		}
+
+		if (step < steps)
+			usleep_range(SPEAKER_RESTORE_RAMP_STEP_US,
+				     SPEAKER_RESTORE_RAMP_STEP_US + 50);
+	}
+
+	macaudio_pm_volumes_notify(ma);
+	if (any_failed)
+		ma->speaker_volume_was_locked = true;
+	dev_dbg(ma->card.dev,
+		"Set %u speaker volumes again after the system sleep (%lu steps)\n",
+		ma->pm_nr_volumes, steps);
 out:
 	macaudio_pm_volumes_drop(ma);
+	return true;
 }
 
 static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
@@ -919,8 +1097,15 @@ static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 				 "No speaker volumes kept for the system sleep: the daemon sets them again\n");
 			ma->speaker_volume_was_locked = true;
 		}
-		if (unlock)
-			macaudio_pm_volumes_restore(ma);
+		if (unlock && !macaudio_pm_volumes_restore(ma)) {
+			/*
+			 * A system sleep started mid-ramp: clip the volumes
+			 * back to the safe ceiling at once and keep pm_volumes
+			 * for the next resume.
+			 */
+			macaudio_vlimit_unlock(ma, false);
+			return;
+		}
 		if (!unlock && ma->cfg->amp == AMP_MAX98360A) {
 			/* Samples already converted at the old gain must not play */
 			atomic_inc(&ma->sw_gain_lock_epoch);
@@ -1233,7 +1418,7 @@ static int macaudio_spk_set_level(struct macaudio_snd_data *ma, long gain, bool 
 		/* Both channels of a stereo volume; a mono one reads the first */
 		uval->value.integer.value[0] = gain;
 		uval->value.integer.value[1] = gain;
-		ret = kctl->put(kctl, uval);
+		ret = macaudio_spk_vol_put_raw(ma, kctl, uval);
 		if (ret < 0) {
 			dev_err(ma->card.dev, "Failed to set %s to %ld: %d\n",
 				kctl->id.name, gain, ret);
@@ -2359,6 +2544,50 @@ static int macaudio_spk_owned_write_check(struct snd_kcontrol *kctl,
 }
 
 /*
+ * Track daemon writes to speaker volume controls while the system-sleep lock
+ * holds pm_volumes, so restore takes the lower of the kept value and the
+ * daemon's last write rather than raising a volume the daemon lowered.
+ */
+static int macaudio_spk_vol_put(struct snd_kcontrol *kctl,
+				struct snd_ctl_elem_value *uval)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kctl);
+	struct macaudio_snd_data *ma;
+	unsigned int i;
+	int ret;
+
+	if (!component || !component->card)
+		return -EINVAL;
+	ma = snd_soc_card_get_drvdata(component->card);
+	if (!ma)
+		return -EINVAL;
+
+	ret = macaudio_spk_vol_put_raw(ma, kctl, uval);
+	if (ret < 0)
+		return ret;
+
+	/* Kernel clips inside snd_soc_limit_volume() are not daemon writes. */
+	if (READ_ONCE(ma->vlimit_clip_owner) == current)
+		return ret;
+
+	mutex_lock(&ma->volume_lock_mutex);
+	if (!ma->speaker_volume_unlocked && ma->pm_volumes) {
+		for (i = 0; i < ma->pm_nr_volumes; i++) {
+			struct macaudio_pm_volume *v = &ma->pm_volumes[i];
+
+			if (v->kctl != kctl)
+				continue;
+			v->written[0] = uval->value.integer.value[0];
+			v->written[1] = uval->value.integer.value[1];
+			v->has_written = true;
+			break;
+		}
+	}
+	mutex_unlock(&ma->volume_lock_mutex);
+	return ret;
+}
+
+/*
  * Forget the speaker controls the take helpers below keep. They belong to
  * one binding of the card: its controls go with it, and a later late_probe
  * takes the new ones afresh.
@@ -2366,12 +2595,22 @@ static int macaudio_spk_owned_write_check(struct snd_kcontrol *kctl,
 static void macaudio_spk_drop_volumes(struct macaudio_snd_data *ma)
 {
 	struct device *dev = ma->card.dev;
+	unsigned int i;
 
+	if (ma->spk_vols && ma->spk_vol_puts) {
+		for (i = 0; i < ma->spk_nr_vols; i++) {
+			if (ma->spk_vols[i]->put == macaudio_spk_vol_put)
+				ma->spk_vols[i]->put = ma->spk_vol_puts[i];
+		}
+	}
 	if (ma->spk_vols)
 		devm_kfree(dev, ma->spk_vols);
+	if (ma->spk_vol_puts)
+		devm_kfree(dev, ma->spk_vol_puts);
 	if (ma->spk_uval)
 		devm_kfree(dev, ma->spk_uval);
 	ma->spk_vols = NULL;
+	ma->spk_vol_puts = NULL;
 	ma->spk_uval = NULL;
 	ma->spk_nr_vols = 0;
 }
@@ -2428,15 +2667,23 @@ static int macaudio_spk_take_volumes(struct macaudio_snd_data *ma)
 
 	macaudio_spk_drop_volumes(ma);
 	ma->spk_vols = devm_kcalloc(dev, nr, sizeof(*ma->spk_vols), GFP_KERNEL);
+	ma->spk_vol_puts = devm_kcalloc(dev, nr, sizeof(*ma->spk_vol_puts),
+					GFP_KERNEL);
 	ma->spk_uval = devm_kzalloc(dev, sizeof(*ma->spk_uval), GFP_KERNEL);
-	if (!ma->spk_vols || !ma->spk_uval)
+	if (!ma->spk_vols || !ma->spk_vol_puts || !ma->spk_uval) {
+		macaudio_spk_drop_volumes(ma);
 		return -ENOMEM;
+	}
 
 	list_for_each_entry(kctl, &ma->card.snd_card->controls, list) {
 		if (!snd_soc_control_matches(kctl, name))
 			continue;
 		kctl->write_check = macaudio_spk_owned_write_check;
-		ma->spk_vols[ma->spk_nr_vols++] = kctl;
+		ma->spk_vols[ma->spk_nr_vols] = kctl;
+		ma->spk_vol_puts[ma->spk_nr_vols] = kctl->put;
+		if (kctl->put && kctl->put != macaudio_spk_vol_put)
+			kctl->put = macaudio_spk_vol_put;
+		ma->spk_nr_vols++;
 	}
 	return 0;
 }
@@ -4161,7 +4408,7 @@ static const char * const macaudio_spk_mux_texts[] = {
 	"Secondary"
 };
 
-SOC_ENUM_SINGLE_VIRT_DECL(macaudio_spk_mux_enum, macaudio_spk_mux_texts);
+static SOC_ENUM_SINGLE_VIRT_DECL(macaudio_spk_mux_enum, macaudio_spk_mux_texts);
 
 static const struct snd_kcontrol_new macaudio_spk_mux =
 	SOC_DAPM_ENUM("Speaker Playback Mux", macaudio_spk_mux_enum);
@@ -4171,7 +4418,7 @@ static const char * const macaudio_hp_mux_texts[] = {
 	"Secondary"
 };
 
-SOC_ENUM_SINGLE_VIRT_DECL(macaudio_hp_mux_enum, macaudio_hp_mux_texts);
+static SOC_ENUM_SINGLE_VIRT_DECL(macaudio_hp_mux_enum, macaudio_hp_mux_texts);
 
 static const struct snd_kcontrol_new macaudio_hp_mux =
 	SOC_DAPM_ENUM("Headphones Playback Mux", macaudio_hp_mux_enum);
@@ -4492,18 +4739,19 @@ static const struct snd_soc_dapm_route macaudio_dapm_routes[] = {
  * An SN012776's gain is not here: each amp's operating level comes from the
  * Mac's ADT, through the amp's apple,speaker-config.
  */
-struct macaudio_platform_cfg macaudio_j180_cfg = {
+static struct macaudio_platform_cfg macaudio_j180_cfg = {
 	false,	AMP_SN012776,	SPKR_1W1T,	false,	0,	-20,
 };
-struct macaudio_platform_cfg macaudio_j274_cfg = {
+
+static struct macaudio_platform_cfg macaudio_j274_cfg = {
 	true,	AMP_TAS5770,	SPKR_1W,	false,	20,	-20,
 };
 
-struct macaudio_platform_cfg macaudio_j293_cfg = {
+static struct macaudio_platform_cfg macaudio_j293_cfg = {
 	true,	AMP_TAS5770,	SPKR_2W,	true,	15,	-20,
 };
 
-struct macaudio_platform_cfg macaudio_j313_cfg = {
+static struct macaudio_platform_cfg macaudio_j313_cfg = {
 	true,	AMP_TAS5770,	SPKR_1W,	true,	10,	-20,
 };
 
@@ -4520,7 +4768,7 @@ struct macaudio_platform_cfg macaudio_j313_cfg = {
  * engine is granted. The "Speaker Sense" capture is the SpeakerTap, a
  * digital tap of the words the amplifier receives; there is no V/I sense.
  */
-struct macaudio_platform_cfg macaudio_j700_cfg = {
+static struct macaudio_platform_cfg macaudio_j700_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_MAX98360A,
 	.speakers = SPKR_1W,
@@ -4549,7 +4797,7 @@ struct macaudio_platform_cfg macaudio_j700_cfg = {
  * when unowned or if the lease lapses. The amp level comes from the boot
  * loader's apple,speaker-config.
  */
-struct macaudio_platform_cfg macaudio_j873_cfg = {
+static struct macaudio_platform_cfg macaudio_j873_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
@@ -4576,7 +4824,7 @@ struct macaudio_platform_cfg macaudio_j873_cfg = {
  * level: macaudio_speakers_allowed() keeps the speaker off, as on the J873.
  * The jack is unaffected.
  */
-struct macaudio_platform_cfg macaudio_j775_cfg = {
+static struct macaudio_platform_cfg macaudio_j775_cfg = {
 	.enable_speakers = false,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
@@ -4601,7 +4849,7 @@ struct macaudio_platform_cfg macaudio_j775_cfg = {
  * until an owner is granted. Each amp's level is its apple,speaker-config
  * from the boot loader.
  */
-struct macaudio_platform_cfg macaudio_j813_cfg = {
+static struct macaudio_platform_cfg macaudio_j813_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W1T,
@@ -4625,7 +4873,7 @@ struct macaudio_platform_cfg macaudio_j813_cfg = {
  * level is its apple,speaker-config from the boot loader (15 on all six in
  * the J704 ADT).
  */
-struct macaudio_platform_cfg macaudio_j704_cfg = {
+static struct macaudio_platform_cfg macaudio_j704_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4646,7 +4894,7 @@ struct macaudio_platform_cfg macaudio_j704_cfg = {
  * 32-bit playback slots and twelve 16-bit sense slots in 250 BCLKs of
  * 12 MHz. Each amp's level is its apple,speaker-config from the boot loader.
  */
-struct macaudio_platform_cfg macaudio_j714_cfg = {
+static struct macaudio_platform_cfg macaudio_j714_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4670,7 +4918,7 @@ struct macaudio_platform_cfg macaudio_j714_cfg = {
  * live lease owner, volumes stay locked at the hardware mute floor and speaker
  * PCM starts are refused, with no legacy unlock fallback or guessed safe_vol.
  */
-struct macaudio_platform_cfg macaudio_j716_cfg = {
+static struct macaudio_platform_cfg macaudio_j716_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4693,7 +4941,7 @@ struct macaudio_platform_cfg macaudio_j716_cfg = {
  * holds the volume, as on J813. Each amp's level is its apple,speaker-config
  * from the boot loader (15 on all six in the J815 ADT).
  */
-struct macaudio_platform_cfg macaudio_j815_cfg = {
+static struct macaudio_platform_cfg macaudio_j815_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4706,35 +4954,35 @@ struct macaudio_platform_cfg macaudio_j815_cfg = {
 	.spk_secondary_only = true,
 };
 
-struct macaudio_platform_cfg macaudio_j314_cfg = {
+static struct macaudio_platform_cfg macaudio_j314_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
 };
 
 /* Granted, the tweeters restore their DT corner (see tweeter_hpf_granted) */
-struct macaudio_platform_cfg macaudio_j316_cfg = {
+static struct macaudio_platform_cfg macaudio_j316_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
 	.tweeter_hpf_granted = true,
 };
 
-struct macaudio_platform_cfg macaudio_j37x_j47x_cfg = {
+static struct macaudio_platform_cfg macaudio_j37x_j47x_cfg = {
 	true,	AMP_SN012776,	SPKR_1W,	false,	0,	-20,
 };
 
 /* Granted, the tweeters restore their DT corner (see tweeter_hpf_granted) */
-struct macaudio_platform_cfg macaudio_j413_cfg = {
+static struct macaudio_platform_cfg macaudio_j413_cfg = {
 	true,	AMP_SN012776,	SPKR_1W1T,	true,	0,	-20,
 	.tweeter_hpf_granted = true,
 };
 
-struct macaudio_platform_cfg macaudio_j415_cfg = {
+static struct macaudio_platform_cfg macaudio_j415_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
 };
 
-struct macaudio_platform_cfg macaudio_j45x_cfg = {
+static struct macaudio_platform_cfg macaudio_j45x_cfg = {
 	false,	AMP_SSM3515,	SPKR_1W1T,	true,	9,	-20, /* TODO: gain?? */
 };
 
-struct macaudio_platform_cfg macaudio_j493_cfg = {
+static struct macaudio_platform_cfg macaudio_j493_cfg = {
 	true,	AMP_SN012776,	SPKR_2W,	true,	0,	-20,
 };
 
@@ -4748,7 +4996,7 @@ struct macaudio_platform_cfg macaudio_j493_cfg = {
  * Apple's device trees for the two boards describe the same amps, slots and
  * sense layout; only the speakers and their tuning differ.
  */
-struct macaudio_platform_cfg macaudio_j616_cfg = {
+static struct macaudio_platform_cfg macaudio_j616_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4772,7 +5020,7 @@ struct macaudio_platform_cfg macaudio_j616_cfg = {
  * compiled and self-checked this Mac's own tuning (AID34). The legacy
  * protection has no J614 profile, so without v2 the amps stay at the floor.
  */
-struct macaudio_platform_cfg macaudio_j614_cfg = {
+static struct macaudio_platform_cfg macaudio_j614_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4794,7 +5042,7 @@ struct macaudio_platform_cfg macaudio_j614_cfg = {
  * frame. The speakers stay at their safe level until speakersafetyd takes
  * them with the J604 profile.
  */
-struct macaudio_platform_cfg macaudio_j604_cfg = {
+static struct macaudio_platform_cfg macaudio_j604_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4817,7 +5065,7 @@ struct macaudio_platform_cfg macaudio_j604_cfg = {
  * J575 model reads. The front-end carries all six channels; the last four
  * are silent.
  */
-struct macaudio_platform_cfg macaudio_j575c_cfg = {
+static struct macaudio_platform_cfg macaudio_j575c_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
@@ -4838,7 +5086,7 @@ struct macaudio_platform_cfg macaudio_j575c_cfg = {
  * speaker has not been brought up and has no protection profile, so keep it
  * off as on the J614s: the speaker link is not bound.
  */
-struct macaudio_platform_cfg macaudio_j575c_j773_cfg = {
+static struct macaudio_platform_cfg macaudio_j575c_j773_cfg = {
 	.enable_speakers = false,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
@@ -4856,7 +5104,7 @@ struct macaudio_platform_cfg macaudio_j575c_j773_cfg = {
  * first eight. The front-end carries all six channels; the last two are
  * silent.
  */
-struct macaudio_platform_cfg macaudio_j713_cfg = {
+static struct macaudio_platform_cfg macaudio_j713_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W1T,
@@ -4877,7 +5125,7 @@ struct macaudio_platform_cfg macaudio_j713_cfg = {
  * two woofers and a tweeter per side, on all six playback and twelve sense
  * slots. The speakers stay at their safe level as on the J713.
  */
-struct macaudio_platform_cfg macaudio_j715_cfg = {
+static struct macaudio_platform_cfg macaudio_j715_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4903,14 +5151,14 @@ struct macaudio_platform_cfg macaudio_j715_cfg = {
  * codec that never answers costs the jack only. The second front-end only
  * satisfies the fixed routes: the AOP component refuses to open it.
  */
-struct macaudio_platform_cfg macaudio_j616_jack_cfg = {
+static struct macaudio_platform_cfg macaudio_j616_jack_cfg = {
 	.fe_dai_names = { "j616-jack-pcm-0", "j616-jack-pcm-1" },
 	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
 	.fe_cpu_is_platform = true,
 	.route_only_fes = BIT(1),
 };
 
-struct macaudio_platform_cfg macaudio_fallback_cfg = {
+static struct macaudio_platform_cfg macaudio_fallback_cfg = {
 	false,	AMP_NONE,	SPKR_NONE,	false,	0,	0,
 };
 

@@ -118,7 +118,7 @@ def check(files):
     create = create[:create.find('Context::new(')]
     if 'Window::render(' in create or 'reserve_lower_budget(' in create or 'reserve_compute_budget(' in create:
         fail('g17/runtime.rs', 'QUEUE_CREATE reserves lower VA')
-    backing = fn_body(runtime, 'provision_backing') or ''
+    backing = fn_body(runtime, 'try_provision_backing') or ''
     budget, ring = backing.find('self.context.reserve_compute_budget('), backing.find('DescriptorRing::new(')
     if budget < 0 or ring < 0 or budget > ring:
         fail('g17/runtime.rs', 'an owner\'s compute objects are allocated without its band budget')

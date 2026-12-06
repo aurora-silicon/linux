@@ -752,6 +752,7 @@
 			<AIC_IRQ 0 240 IRQ_TYPE_LEVEL_HIGH>,
 			<AIC_IRQ 0 241 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_gfx>;
+		status = "disabled";
 	};
 };
 
@@ -1032,7 +1033,7 @@
 
 	m2_jpeg0: jpeg@38d000000 {
 		compatible = "apple,t6022-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d000000 0x0 0x8000>;
+		reg = <0x3 0x8d000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1177 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg0 0>;
@@ -1050,7 +1051,7 @@
 
 	m2_jpeg1: jpeg@38d008000 {
 		compatible = "apple,t6022-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d008000 0x0 0x8000>;
+		reg = <0x3 0x8d008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1182 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg1 0>;
@@ -1476,6 +1477,7 @@
 			<&ps_ane_set3_die1>,
 			<&ps_ane_set4_die1>,
 			<&ps_ane_cpu_die1>;
+		memory-region = <&ane_alias_iova>;
 		status = "disabled";
 	};
 
@@ -1489,13 +1491,12 @@
 		status = "disabled";
 	};
 
-	m2_dart_ane1_3: iommu@285804000 {
-		compatible = "apple,t6020-dart", "apple,t8110-dart";
+	m2_ane1_dma: dma@285804000 {
+		compatible = "apple,t6020-ane-dma", "apple,ane-dma";
 		reg = <0x2 0x85804000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 885 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_die1>;
-		#iommu-cells = <1>;
 		status = "disabled";
 	};
 
@@ -1504,7 +1505,7 @@
 		reg = <0x2 0x85810000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 885 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ane_sys_die1>;
+		power-domains = <&ps_ane_cpu_die1>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -1514,7 +1515,7 @@
 		reg = <0x2 0x85820000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 885 IRQ_TYPE_LEVEL_HIGH>;
-		power-domains = <&ps_ane_sys_die1>;
+		power-domains = <&ps_ane_cpu_die1>;
 		#iommu-cells = <1>;
 		status = "disabled";
 	};
@@ -1751,7 +1752,7 @@
 
 	m2_jpeg2: jpeg@38d000000 {
 		compatible = "apple,t6022-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d000000 0x0 0x8000>;
+		reg = <0x3 0x8d000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1177 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg2 0>;
@@ -1769,7 +1770,7 @@
 
 	m2_jpeg3: jpeg@38d008000 {
 		compatible = "apple,t6022-jpeg", "apple,jpeg";
-		reg = <0x3 0x8d008000 0x0 0x8000>;
+		reg = <0x3 0x8d008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1182 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&m2_dart_jpeg3 0>;

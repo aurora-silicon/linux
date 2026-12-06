@@ -1596,11 +1596,14 @@
 				<0x2 0x3fe00000 0x0 0x100000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			/* Told of a deep sleep last, after SEP and the other coprocessors stop. */
+			apple,sleep-late-notice;
 
 			smc_gpio: gpio {
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+				apple,output-templates = <0xf 0x00800000>;
 			};
 
 			smc_reboot: reboot {
@@ -1952,9 +1955,10 @@
 			reg = <0x2 0x69080000 0x0 0x10000>,
 				<0x2 0x69090000 0x0 0x10000>,
 				<0x2 0x690a0000 0x0 0x4000>,
-				<0x2 0x69100000 0x0 0x10000>;
-			reg-names = "code", "sram", "mbox", "ctrl";
-			iommus = <&avd_dart 0>;
+				<0x2 0x69100000 0x0 0x10000>,
+				<0x2 0x69070000 0x0 0x4000>;
+			reg-names = "code", "sram", "mbox", "ctrl", "piodma";
+			iommus = <&avd_dart 0>, <&avd_dart 1>;
 			dma-coherent;
 		};
 

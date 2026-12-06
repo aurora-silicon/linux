@@ -2,7 +2,7 @@
 
 //! Scheduler callbacks and the off-lock fence boundary of a logical queue.
 
-use super::{Backend, DeferredBatch, PerChannel, Uninstalled};
+use super::{Backend, DeferredBatch, PerChannel, PublicationBatch, Uninstalled};
 use crate::g17::{
     completion::Deferred,
     job::{self, Engine, Packet},
@@ -59,13 +59,13 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         result: Result,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Result<Fence> {
         if let Err(error) = result {
             if [EIO, ETIMEDOUT, ENODEV].contains(&error) || packet.completion.status().get() != 0 {
                 <Self as job::Backend>::fail_vm(self, error);
             }
-            deferred.finish();
+            deferred.finish_batch();
             if !packet.is_published() {
                 if packet.engine() == Engine::Compute {
                     if self.rollback_unpublished_compute().is_err() {
@@ -76,24 +76,39 @@ impl Backend {
             }
             Err(error)
         } else {
-            deferred.finish();
+            deferred.finish_batch();
             Ok(packet.completion.scheduler_fence())
         }
     }
 
     /// Same settlement contract as [`Self::finish_publication`] for inline ioctl
     /// publishers, without cloning and immediately dropping the scheduler fence.
+    #[inline]
     pub(super) fn finish_publication_inline(
         &self,
         packet: &Arc<Packet>,
         result: Result,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
+    ) -> Result {
+        if result.is_ok() && deferred.is_untouched() {
+            return Ok(());
+        }
+        self.finish_publication_inline_cold(packet, result, deferred)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_publication_inline_cold(
+        &self,
+        packet: &Arc<Packet>,
+        result: Result,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Result {
         if let Err(error) = result {
             if [EIO, ETIMEDOUT, ENODEV].contains(&error) || packet.completion.status().get() != 0 {
                 <Self as job::Backend>::fail_vm(self, error);
             }
-            deferred.finish();
+            deferred.finish_batch();
             if !packet.is_published() {
                 if packet.engine() == Engine::Compute {
                     if self.rollback_unpublished_compute().is_err() {
@@ -104,7 +119,7 @@ impl Backend {
             }
             Err(error)
         } else {
-            deferred.finish();
+            deferred.finish_batch();
             Ok(())
         }
     }
@@ -386,17 +401,7 @@ impl job::Backend for Backend {
         if let Some(result) = packet.early_result() {
             return result.map(|()| packet.completion.scheduler_fence());
         }
-        let mut deferred = match self.publication_batch() {
-            Ok(batch) => batch,
-            Err(error) => {
-                self.release_backlog(&packet);
-                if packet.completion.status().get() != 0 {
-                    <Self as job::Backend>::fail_vm(self, error);
-                }
-                packet.completion.fail_unpublished(error);
-                return Err(error);
-            }
-        };
+        let mut deferred = self.publication_batch();
         let result = if !packet.begin_publication() {
             Err(ECANCELED)
         } else if packet.completion.status().get() != 0 {

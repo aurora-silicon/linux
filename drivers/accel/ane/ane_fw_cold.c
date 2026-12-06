@@ -1505,23 +1505,41 @@ static void ane_fw_hung(void *ctx, int error)
 	queue_delayed_work(system_dfl_wq, &b->recover, 0);
 }
 
+static void ane_fw_session_wake_put(void *ctx)
+{
+	struct ane_fw_backend *b = ctx;
+
+	pm_runtime_mark_last_busy(&b->pdev->dev);
+	pm_runtime_put_autosuspend(&b->pdev->dev);
+}
+
 /*
  * A request for a parked engine: runtime PM resumes the device, and its
  * resume callback boots the engine. Called without b->lock, which the
- * callback takes.
+ * callback takes. When @held is non-NULL, hand the runtime-PM reference to the
+ * caller so the engine cannot autosuspend again before admission completes.
  */
-static int ane_fw_session_wake(void *ctx)
+static int ane_fw_session_wake(void *ctx, bool *held)
 {
 	struct ane_fw_backend *b = ctx;
 	int ret;
 
+	if (held)
+		*held = false;
 	if (READ_ONCE(b->stage) == ANE_STAGE_PROBED) {
 		if (READ_ONCE(b->in_sleep))
 			return -EAGAIN;
 		ret = ane_fw_first_bringup(b);
 		if (!ret) {
 			guard(mutex)(&b->lock);
-			ane_fw_rpm_idle(b);
+			if (held && ane_fw_rpm(b) && b->power_ref &&
+			    b->stage == ANE_STAGE_PROGRAM &&
+			    !b->session.quarantined) {
+				b->power_ref = false;
+				*held = true;
+			} else {
+				ane_fw_rpm_idle(b);
+			}
 		}
 		return ret;
 	}
@@ -1547,9 +1565,16 @@ static int ane_fw_session_wake(void *ctx)
 		pm_runtime_put_sync_suspend(&b->pdev->dev);
 		return -EAGAIN;
 	}
-	pm_runtime_mark_last_busy(&b->pdev->dev);
-	pm_runtime_put_autosuspend(&b->pdev->dev);
-	return READ_ONCE(b->session.quarantined) ? -EIO : 0;
+	if (READ_ONCE(b->session.quarantined)) {
+		ane_fw_session_wake_put(b);
+		return -EIO;
+	}
+	if (held) {
+		*held = true;
+		return 0;
+	}
+	ane_fw_session_wake_put(b);
+	return 0;
 }
 
 /*
@@ -2867,6 +2892,7 @@ static const struct ane_h16_session_ops ane_fw_session_ops = {
 	.sync = ane_fw_program_sync,
 	.busy = ane_fw_program_busy,
 	.wake = ane_fw_session_wake,
+	.wake_put = ane_fw_session_wake_put,
 	.hung = ane_fw_hung,
 };
 
