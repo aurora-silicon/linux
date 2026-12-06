@@ -26,6 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DCP = 'drivers/gpu/drm/apple/dcp.c'
+HEADER = 'drivers/gpu/drm/apple/dcp.h'
 FABRIC = 'drivers/gpu/drm/apple/dcp-fabric.c'
 RESUME_CALL = '\tif (dcp->hdmi_hpd_irq)\n\t\tdcp_hdmi_unplugged_in_sleep(dcp);\n'
 
@@ -283,9 +284,12 @@ def main():
 
     source = (ROOT / DCP).read_text()
     fabric = (ROOT / FABRIC).read_text()
+    header = (ROOT / HEADER).read_text()
+    scope = block(header, header.index('enum dcp_hdmi_release_scope {')) + ';\n'
     parts = {
         'dcp': source,
         'low': function(fabric, 'dcp_hdmi_low_unchanged'),
+        'matches': function(fabric, 'dcp_hdmi_release_matches'),
         'release': function(fabric, 'dcp_hdmi_release_unplugged_locked'),
         'suspend': function(fabric, 'dcp_hdmi_suspend'),
         'resume': function(fabric, 'dcp_hdmi_unplugged_in_sleep'),
@@ -305,8 +309,8 @@ def main():
 
     suspend = function(parts['dcp'], 'dcp_platform_suspend')
     hdmi = block(suspend, suspend.index('\tif (dcp->hdmi_hpd_irq) {\n\t\tdisable_irq'))
-    code = (HARNESS + parts['low'] + '\n' + parts['release'] + '\n' + parts['suspend'] + '\n' +
-            parts['resume'] + CHECKS.replace('SUSPEND', hdmi))
+    code = (HARNESS + scope + parts['low'] + '\n' + parts['matches'] + '\n' + parts['release'] +
+            '\n' + parts['suspend'] + '\n' + parts['resume'] + CHECKS.replace('SUSPEND', hdmi))
 
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'check.c'

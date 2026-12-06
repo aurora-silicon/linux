@@ -213,11 +213,18 @@ unsigned int apple_j613_25g83_clock_hz(void);
 /* A J613, or a J615 whose boot loader carries the experimental opt-in. */
 bool apple_t8122_25g83_board(void);
 
+enum dcp_hdmi_release_scope {
+	DCP_HDMI_RELEASE_ALL,
+	DCP_HDMI_RELEASE_STALE,
+	DCP_HDMI_RELEASE_CONNECTED,
+};
+
 void dcp_typec_hybrid_first_dt(void);
 void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp);
 bool dcp_hdmi_wait_low(struct apple_dcp *dcp, s64 edges);
-bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, bool stale_only, s64 *edges);
-int dcp_hdmi_release_low(struct apple_dcp *dcp, bool stale_only, s64 edges);
+bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope release,
+			  s64 *edges);
+int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope, s64 edges);
 void dcp_hdmi_suspend(struct apple_dcp *dcp);
 void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp);
 void dcp_hdmi_disconnect(struct apple_dcp *dcp);

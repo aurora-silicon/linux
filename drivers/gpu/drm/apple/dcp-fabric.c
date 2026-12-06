@@ -1371,8 +1371,23 @@ static bool dcp_hdmi_low_unchanged(struct apple_dcp *dcp, const s64 *edges)
 	return atomic64_read(&dcp->hdmi_hpd_edges) == *edges;
 }
 
+static bool dcp_hdmi_release_matches(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope,
+				     bool connected)
+{
+	switch (scope) {
+	case DCP_HDMI_RELEASE_STALE:
+		return !connected && READ_ONCE(dcp->dptxport[0].connected);
+	case DCP_HDMI_RELEASE_CONNECTED:
+		return connected;
+	case DCP_HDMI_RELEASE_ALL:
+		return connected || READ_ONCE(dcp->dptxport[0].connected);
+	}
+	return false;
+}
+
 /* Return 1 after a release, 0 if skipped, or a stale port's release error. */
-static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp, bool stale_only,
+static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp,
+					     enum dcp_hdmi_release_scope scope,
 					     const s64 *edges, const char *log_msg)
 {
 	bool connected;
@@ -1383,7 +1398,7 @@ static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp, bool stale_o
 		return 0;
 
 	connected = dcp->connector && READ_ONCE(dcp->connector->connected);
-	if ((connected && stale_only) || (!connected && !READ_ONCE(dcp->dptxport[0].connected)))
+	if (!dcp_hdmi_release_matches(dcp, scope, connected))
 		return 0;
 
 	if (!dcp_hdmi_low_unchanged(dcp, edges))
@@ -1408,7 +1423,8 @@ bool dcp_hdmi_wait_low(struct apple_dcp *dcp, s64 edges)
 }
 
 /* Qualify HPD before masking the IRQ that distinguishes successive low pulses. */
-bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, bool stale_only, s64 *edges)
+bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope release,
+			  s64 *edges)
 {
 	if (!dcp->hdmi_hpd_irq || READ_ONCE(dcp->s2r_hdmi_irq_disabled))
 		return false;
@@ -1416,18 +1432,17 @@ bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, bool stale_only, s64 *edges)
 	scoped_guard(mutex, &dcp_typec_fabric_lock) {
 		bool connected = dcp->connector && READ_ONCE(dcp->connector->connected);
 
-		if (dcp->active_typec_route || (stale_only && connected) ||
-		    (!connected && !READ_ONCE(dcp->dptxport[0].connected)))
+		if (dcp->active_typec_route || !dcp_hdmi_release_matches(dcp, release, connected))
 			return false;
 	}
 	*edges = atomic64_read_acquire(&dcp->hdmi_hpd_edges);
 	return dcp_hdmi_wait_low(dcp, *edges);
 }
 
-int dcp_hdmi_release_low(struct apple_dcp *dcp, bool stale_only, s64 edges)
+int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope, s64 edges)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
-	return dcp_hdmi_release_unplugged_locked(dcp, stale_only, &edges,
+	return dcp_hdmi_release_unplugged_locked(dcp, scope, &edges,
 						 "HDMI display unplugged during sleep");
 }
 
@@ -1457,7 +1472,7 @@ void dcp_hdmi_suspend(struct apple_dcp *dcp)
 		return;
 	}
 
-	dcp_hdmi_release_unplugged_locked(dcp, false, NULL, NULL);
+	dcp_hdmi_release_unplugged_locked(dcp, DCP_HDMI_RELEASE_ALL, NULL, NULL);
 }
 
 /*
@@ -1469,7 +1484,8 @@ void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
 
-	dcp_hdmi_release_unplugged_locked(dcp, false, NULL, "HDMI display unplugged during sleep");
+	dcp_hdmi_release_unplugged_locked(dcp, DCP_HDMI_RELEASE_ALL, NULL,
+					  "HDMI display unplugged during sleep");
 }
 
 static void dcp_hdmi_settle_work(struct work_struct *work)

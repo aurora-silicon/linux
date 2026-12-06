@@ -791,13 +791,13 @@ static void dcp_s2r_v27_hdmi_converter_pulse(struct kunit *test)
 	dcp_hdmi_disable(dcp);
 	ctx->converter_pulse = false;
 	ctx->pulse_pair_sample = 2;
-	KUNIT_EXPECT_FALSE(test, dcp_hdmi_qualify_low(dcp, true, &edges));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_qualify_low(dcp, DCP_HDMI_RELEASE_STALE, &edges));
 	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), edges + 2);
 
 	/* Edges arriving by the locked GPIO recheck invalidate a qualified low. */
-	KUNIT_ASSERT_TRUE(test, dcp_hdmi_qualify_low(dcp, true, &edges));
+	KUNIT_ASSERT_TRUE(test, dcp_hdmi_qualify_low(dcp, DCP_HDMI_RELEASE_STALE, &edges));
 	ctx->pulse_pair_sample = 1;
-	KUNIT_EXPECT_EQ(test, dcp_hdmi_release_low(dcp, true, edges), 0);
+	KUNIT_EXPECT_EQ(test, dcp_hdmi_release_low(dcp, DCP_HDMI_RELEASE_STALE, edges), 0);
 	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), edges + 2);
 	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 0U);
@@ -895,6 +895,7 @@ static void dcp_s2r_v27_hdmi_release_off(struct kunit *test)
 	dcp_s2r_test_idle_pulse(test, ctx);
 
 	/* A stale port vetoes sleep and survives the refusal's HPD replay. */
+	KUNIT_ASSERT_FALSE(test, ctx->connector.connected);
 	dcp->dptxport[0].connected = true;
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
 	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
@@ -1088,9 +1089,13 @@ static void dcp_s2r_v27_hdmi_standby(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->connector.connected);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 0U);
 
-	/* Run the sustained-low deadline with the firmware stub in this task. */
-	WRITE_ONCE(ctx->level, 0);
+	/* An unplug during refusal starts the standby hold under either release policy. */
+	WRITE_ONCE(ctx->level, 1);
+	ctx->unplug_while_masked = true;
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, ctx->connector.connected);
+	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0U);
 	KUNIT_ASSERT_TRUE(test, cancel_delayed_work_sync(dw));
 	dcp_hdmi_off_unplug_work(&dw->work);
 	KUNIT_EXPECT_FALSE(test, ctx->connector.connected);
@@ -1158,13 +1163,18 @@ static void dcp_s2r_v27_hdmi_falling_hpd(struct kunit *test)
 	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
 	struct apple_dcp *dcp = &ctx->dcp;
 
-	dcp_s2r_test_set_release(test, true);
-
+	/* Only the unplug report starts a hold when the fabric has yet to see the sink. */
+	dcp_fabric_init(dcp);
+	dcp->fixed_phy = kunit_kzalloc(test, sizeof(*dcp->fixed_phy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->fixed_phy);
+	dcp->nr_typec_routes = 1;
 	ctx->connector.connected = true;
 	ctx->level = 1;
 	ctx->unplug_while_masked = true;
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
 	KUNIT_EXPECT_EQ(test, ctx->level, 0);
+	if (!dcp_typec_ordered_dual_stream())
+		KUNIT_EXPECT_EQ(test, dcp->hdmi_presence.state, DCP_FABRIC_SETTLING);
 	KUNIT_EXPECT_FALSE(test, ctx->connector.connected);
 	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);

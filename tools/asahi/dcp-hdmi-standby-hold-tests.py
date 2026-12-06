@@ -42,6 +42,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 IOMFB = 'drivers/gpu/drm/apple/iomfb_template.c'
 DCP = 'drivers/gpu/drm/apple/dcp.c'
+HEADER = 'drivers/gpu/drm/apple/dcp.h'
 INTERNAL = 'drivers/gpu/drm/apple/dcp-internal.h'
 SLEEP = 'drivers/gpu/drm/apple/dcp-v27-sleep.inc'
 
@@ -92,6 +93,8 @@ typedef long long s64;
 #define msecs_to_jiffies(ms) ((long)(ms))
 #define system_freezable_wq NULL
 #define delayed_work_pending(dw) ((dw)->pending)
+
+@RELEASE_SCOPE@
 
 static int t6050_ext_sleep = 1;
 
@@ -180,16 +183,17 @@ static void disconnected_hpd_event(struct apple_connector *c)
 		reported = now;
 }
 
-static bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, bool stale_only, s64 *edges)
+static bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope, s64 *edges)
 {
-	(void)stale_only;
+	assert(scope == DCP_HDMI_RELEASE_STALE);
 	*edges = 0;
 	return !dcp->s2r_hdmi_irq_disabled;
 }
 
-static int dcp_hdmi_release_low(struct apple_dcp *dcp, bool stale_only, s64 edges)
+static int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope, s64 edges)
 {
-	(void)dcp; (void)stale_only; (void)edges;
+	(void)dcp; (void)edges;
+	assert(scope == DCP_HDMI_RELEASE_STALE);
 	releases++;
 	return 1;
 }
@@ -330,7 +334,7 @@ def main():
     ap.add_argument('--cc', default='cc')
     args = ap.parse_args()
 
-    src = {p: (ROOT / p).read_text() for p in (IOMFB, DCP, INTERNAL, SLEEP)}
+    src = {p: (ROOT / p).read_text() for p in (IOMFB, DCP, HEADER, INTERNAL, SLEEP)}
     if args.mutation:
         path, old, new = MUTATIONS[args.mutation]
         if src[path].count(old) != 1:
@@ -346,7 +350,9 @@ def main():
               function(src[DCP], 'dcp_hdmi_off_unplug_work'))
     sample = function(src[SLEEP], 'dcp_v27_hdmi_sample')
 
-    c = (HARNESS.replace('@UNPLUG@', define(src[INTERNAL], 'DCP_HDMI_OFF_UNPLUG_MS'))
+    scope = re.search(r'^enum dcp_hdmi_release_scope \{[^}]+\};', src[HEADER], re.M).group()
+    c = (HARNESS.replace('@RELEASE_SCOPE@', scope)
+                .replace('@UNPLUG@', define(src[INTERNAL], 'DCP_HDMI_OFF_UNPLUG_MS'))
                 .replace('@RETRY@', define(src[INTERNAL], 'DCP_HDMI_OFF_RETRY_MS'))
                 .replace('@BRANCH@', branch).replace('@WORKER@', worker)
                 .replace('@HOLD@', hold).replace('@SAMPLE@', sample))

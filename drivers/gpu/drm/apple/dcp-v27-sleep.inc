@@ -885,6 +885,8 @@ static void dcp_v27_ext_watch_cancel(void *data)
 
 static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
 {
+	enum dcp_hdmi_release_scope scope = t6050_ext_sleep ?
+		DCP_HDMI_RELEASE_ALL : DCP_HDMI_RELEASE_CONNECTED;
 	struct apple_connector *hdmi = dcp->fixed_connector;
 	s64 edges;
 	int hpd;
@@ -903,8 +905,8 @@ static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
 		}
 	}
 	/* The sample after unmask can distinguish two converter pulses. */
-	if (!hpd && t6050_ext_sleep && dcp_hdmi_qualify_low(dcp, false, &edges))
-		dcp_hdmi_release_low(dcp, false, edges);
+	if (!hpd && dcp_hdmi_qualify_low(dcp, scope, &edges))
+		dcp_hdmi_release_low(dcp, scope, edges);
 
 	dcp_hdmi_replay_plug(dcp);
 }
@@ -1682,7 +1684,7 @@ static int dcp_v27_release_ports(struct apple_dcp *dcp, s64 edges)
 		return 0;
 
 	if (dcp->hdmi_hpd) {
-		hdmi_released = dcp_hdmi_release_low(dcp, true, edges);
+		hdmi_released = dcp_hdmi_release_low(dcp, DCP_HDMI_RELEASE_STALE, edges);
 		if (hdmi_released < 0)
 			return hdmi_released;
 	}
