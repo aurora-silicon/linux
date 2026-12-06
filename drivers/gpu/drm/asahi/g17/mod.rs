@@ -471,6 +471,7 @@ impl rtkit::Operations for RoleOps {
     type Buffer = CrashLog;
 
     const COPROC_PLACES_BUFFERS: bool = true;
+    const RECV_MESSAGE_EARLY_RAW: bool = true;
 
     fn recv_message_early(
         data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
