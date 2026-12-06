@@ -131,7 +131,8 @@ static int apple_pmu_rtc_counter(struct apple_pmu_rtc *rtc, u64 *ticks)
 /* Return the offset in 1/65536 second units, matching the PMU counter. */
 static int apple_pmu_rtc_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
 {
-	u64 offset = 0;
+	__le64 raw = 0;
+	u64 offset;
 	size_t bytes;
 	void *value;
 
@@ -143,9 +144,9 @@ static int apple_pmu_rtc_offset(struct apple_pmu_rtc *rtc, s64 *ticks)
 		kfree(value);
 		return -EINVAL;
 	}
-	memcpy(&offset, value, bytes);
+	memcpy(&raw, value, bytes);
 	kfree(value);
-	offset = le64_to_cpu(offset);
+	offset = le64_to_cpu(raw);
 	if (rtc->hw->offset_in_seconds) {
 		if (offset > RTC_TIMESTAMP_END_9999 - U32_MAX)
 			return -ERANGE;

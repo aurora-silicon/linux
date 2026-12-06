@@ -142,6 +142,7 @@ fn check_stream(bytes: &[u8]) -> Result {
     parse_stream(bytes, 1, 16).map(|_| ())
 }
 mod g17 {
+    use core::mem::{align_of, MaybeUninit};
     use super::{uapi, AnyBitPattern, Reader, Result, EINVAL, size_of, Range};
     G17_CONSTANTS
     const STAGE_PREFIXES: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES;
@@ -172,19 +173,22 @@ mod g17 {
     #[derive(Clone,Copy)]
     pub struct RayQueryStage(pub [u8;56]);
     impl RayQueryStage {
-        fn parse_pair(bytes:&[u8])->Result<[Self;2]> {
+        fn parse_pair_opt(bytes:&[u8])->Result<Option<[Self;2]>> {
+            if bytes.is_empty() || bytes.iter().all(|&v| v == 0) { return Ok(None); }
             if bytes.get(112..).is_some_and(|tail|tail.iter().any(|&v|v!=0)) { return Err(EINVAL); }
             let mut wire=[0u8;112]; let count=bytes.len().min(112);
             wire[..count].copy_from_slice(&bytes[..count]);
-            Ok([Self(wire[..56].try_into().unwrap()),Self(wire[56..].try_into().unwrap())])
+            Ok(Some([Self(wire[..56].try_into().unwrap()),Self(wire[56..].try_into().unwrap())]))
         }
     }
+    #[derive(Clone,Copy)]
     pub struct IntersectionTables(pub [u8;48]);
     impl IntersectionTables {
-        fn parse(bytes:&[u8])->Result<Self> {
+        fn parse_opt(bytes:&[u8])->Result<Option<Self>> {
+            if bytes.is_empty() || bytes.iter().all(|&v| v == 0) { return Ok(None); }
             if bytes.get(48..).is_some_and(|tail|tail.iter().any(|&v|v!=0)) { return Err(EINVAL); }
             let mut wire=[0u8;48]; let count=bytes.len().min(48);
-            wire[..count].copy_from_slice(&bytes[..count]); Ok(Self(wire))
+            wire[..count].copy_from_slice(&bytes[..count]); Ok(Some(Self(wire)))
         }
     }
     G17_PARSER
@@ -285,6 +289,7 @@ fn g17_extensions_keep_canonical_offsets() {
     let g17::Payload::Render(cmd,prefixes,_,ray,resources)=parsed.payload else { panic!("wrong engine") };
     assert!(prefixes.is_none()&&resources.is_none());
     assert_eq!([cmd.prior_vdm,cmd.prior_cdm],[17,29]);
+    let ray=ray.expect("ray query");
     assert_eq!(u64::from_le_bytes(ray[0].0[..8].try_into().unwrap()),0x1234);
     drop(parser);
     let c=uapi::drm_asahi_cmd_compute {scs_layout:0x1234,
@@ -295,6 +300,7 @@ fn g17_extensions_keep_canonical_offsets() {
     let g17::Payload::Compute(cmd,_,intersection,resources)=parsed.payload else { panic!("wrong engine") };
     assert!(resources.is_none());
     assert_eq!([cmd.prior_vdm,cmd.prior_cdm],[17,29]); assert_eq!(cmd.scs_layout,0x1234);
+    let intersection=intersection.expect("intersection tables");
     assert_eq!(u32::from_le_bytes(intersection.0[..4].try_into().unwrap()),8);
     assert_eq!(u64::from_le_bytes(intersection.0[8..16].try_into().unwrap()),0x4000);
     drop(parser);

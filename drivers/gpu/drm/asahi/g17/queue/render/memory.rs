@@ -432,6 +432,12 @@ impl Generation {
             Self::M5(generation) => generation.ordinal = None,
         }
     }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        match self {
+            Self::Neo(generation) => generation.mark_auxiliary_dirty(),
+            Self::M5(generation) => generation.mark_auxiliary_dirty(),
+        }
+    }
     /// `viewport` applies to the G17P deflake buffer ([`abi::Deflake::viewport`]).
     pub(super) fn prepare(&mut self, ordinal: u64, pass: &abi::RenderPass, viewport: bool) -> Result {
         match self {
@@ -457,6 +463,7 @@ pub(super) struct NeoGeneration {
     state: KernelObject,
     fragment: KernelObject,
     pub(super) ordinal: Option<u64>,
+    aux_dirty: bool,
 }
 impl NeoGeneration {
     fn allocate_state(alloc: &Allocator<'_>, vm: &mmu::Vm) -> Result<KernelObject> {
@@ -498,10 +505,14 @@ impl NeoGeneration {
                 state,
                 fragment,
                 ordinal: None,
+                aux_dirty: true,
             },
             GFP_KERNEL,
         )
         .map_err(Into::into)
+    }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        self.aux_dirty = true;
     }
     /// With `viewport` false the deflake buffer has no room for the viewport words
     /// ([`abi::Deflake::viewport`]).
@@ -518,8 +529,11 @@ impl NeoGeneration {
             true => Some(storage::Viewport::new(pass.width, pass.height)?),
             false => None,
         };
-        self.state.bytes_mut()[storage::AUXILIARY..storage::AUXILIARY + storage::AUXILIARY_SIZE]
-            .fill(0);
+        if self.aux_dirty {
+            self.state.bytes_mut()
+                [storage::AUXILIARY..storage::AUXILIARY + storage::AUXILIARY_SIZE]
+                .fill(0);
+        }
         if let Some(viewport) = viewport {
             let destination = self
                 .state
@@ -534,6 +548,7 @@ impl NeoGeneration {
             unsafe { viewport.apply(&mut *destination) };
         }
         self.fragment.bytes_mut()[..FRAGMENT_STATUS_CLEAR_BYTES].fill(0);
+        self.aux_dirty = false;
         self.ordinal = Some(ordinal);
         Ok(())
     }
@@ -570,7 +585,7 @@ pub(super) struct Memory {
     // kick entries consume the register arrays embedded in the descriptors.
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
-    m5_render_template: Option<KBox<fw::m5::render_template::TemplateSlot>>,
+    m5_render_template: Option<KVBox<fw::m5::render_template::TemplateSlot>>,
     render_template: Option<KBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
@@ -750,6 +765,17 @@ impl Memory {
             .as_mut()
             .ok_or(EIO)
     }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        for generation in self.generations.iter_mut().flatten() {
+            generation.mark_auxiliary_dirty();
+        }
+    }
+    pub(super) fn mark_generation_auxiliary_dirty(&mut self, ordinal: u64) {
+        if let Some(generation) = self.generations[ordinal as usize % self.generation_count].as_mut()
+        {
+            generation.mark_auxiliary_dirty();
+        }
+    }
     pub(super) fn owns(&self, ordinal: u64) -> bool {
         self.graph.owns(ordinal)
             && self.generations[ordinal as usize % self.generation_count]
@@ -881,6 +907,7 @@ impl Memory {
         args: &abi::RenderArgs<'_>,
         layout: &target::Layout,
         plan: Option<crate::g17::render_resources::Plan>,
+        stage_scs: Option<&[crate::g17::render_resources::StageScratch; 2]>,
         mesh_class: u8,
     ) -> Result<([[Option<fw::kick::RegisterArrayBinding>; 4]; 2], fw::kick::StageKickFlags)> {
         use super::m5_render_submission as render_submission;
@@ -890,8 +917,10 @@ impl Memory {
         }
         let mut controls = render_submission::controls(args.pass, self.board.ok_or(EINVAL)?)?;
         if let Some(stages) = plan.and_then(|p| p.stages) {
-            controls.ta.scs = stages[0].scs;
-            controls.fragment.scs = stages[1].scs;
+            if let Some(scs) = stage_scs {
+                controls.ta.scs = scs[0];
+                controls.fragment.scs = scs[1];
+            }
             controls.ta.resource_flags = stages[0].resource_flags;
             controls.ta.ptc_max = stages[0].ptc_max;
             controls.fragment.resource_flags = stages[1].resource_flags;

@@ -138,6 +138,16 @@ pub(crate) struct Limits {
     pub(crate) client: u64,
 }
 
+/// Remaining admission headroom `(remaining, limit)` against the tightest active device-wide and
+/// per-client limits.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Headroom {
+    /// Tightest active device-wide constraint, if any limit is configured.
+    pub(crate) device: Option<(u64, u64)>,
+    /// Tightest active per-client constraint, if any limit is configured.
+    pub(crate) client: Option<(u64, u64)>,
+}
+
 fn pct_of(total: u64, pct: u32) -> u64 {
     match pct {
         0 => 0,
@@ -332,6 +342,41 @@ impl Ledger {
         self.unreclaimable_limit.store(limits.device, Ordering::Relaxed);
         self.client_unreclaimable_limit
             .store(limits.client, Ordering::Relaxed);
+    }
+
+    /// Remaining unreclaimable admission headroom against the tightest active device-wide and
+    /// per-client limits. Used to keep best-effort private arena extensions from crowding
+    /// concurrent VMs or user allocations into `ENOMEM`.
+    pub(crate) fn unreclaimable_headroom(&self, client: Option<&Client>) -> Headroom {
+        let tighter = |a: Option<(u64, u64)>, used: u64, limit: u64| {
+            if limit == 0 {
+                return a;
+            }
+            let cand = (limit.saturating_sub(used), limit);
+            match a {
+                None => Some(cand),
+                Some(cur) if cand.0 < cur.0 || (cand.0 == cur.0 && cand.1 > cur.1) => Some(cand),
+                Some(_) => a,
+            }
+        };
+        let kernel = self.kernel_resident.load(Ordering::Relaxed);
+        let limits = self.limits();
+        let unreclaimable = self.unreclaimable_limits();
+        let user_committed = self.user_committed.load(Ordering::Relaxed);
+        let user_unreclaimable = self.user_unreclaimable.load(Ordering::Relaxed);
+        let device = tighter(
+            tighter(None, user_committed.saturating_add(kernel), limits.device),
+            user_unreclaimable.saturating_add(kernel),
+            unreclaimable.device,
+        );
+        let client = client.and_then(|c| {
+            tighter(
+                tighter(None, c.committed.load(Ordering::Relaxed), limits.client),
+                c.unreclaimable.load(Ordering::Relaxed),
+                unreclaimable.client,
+            )
+        });
+        Headroom { device, client }
     }
 
     /// Admits `bytes` for `client` that idle reclaim never releases.
@@ -1055,6 +1100,58 @@ mod tests {
         assert_eq!(EXPORTED.exported_limits(false), default);
         EXPORTED.set_unreclaimable_limits(none);
         assert_eq!(EXPORTED.exported_limits(false).device, 7 * GIB);
+    }
+
+    #[test]
+    fn unreclaimable_headroom_tracks_tightest_limits() -> Result {
+        static HEADROOM: Ledger = Ledger::new();
+        let a = Client::new()?;
+        let b = Client::new()?;
+        assert_eq!(HEADROOM.unreclaimable_headroom(Some(&a)), Headroom::default());
+
+        let default = unreclaimable_limits_for(8 * GIB, 0);
+        HEADROOM.set_unreclaimable_limits(default);
+        assert_eq!(
+            HEADROOM.unreclaimable_headroom(Some(&a)),
+            Headroom {
+                device: Some((default.device, default.device)),
+                client: Some((default.client, default.client)),
+            }
+        );
+
+        let a1 = HEADROOM.admit(&a, GIB)?;
+        let kernel = Charge::kernel(&HEADROOM, 512 * MIB);
+        kernel.set_held(true);
+        assert_eq!(
+            HEADROOM.unreclaimable_headroom(Some(&a)),
+            Headroom {
+                device: Some((default.device - GIB - 512 * MIB, default.device)),
+                client: Some((default.client - GIB, default.client)),
+            }
+        );
+        // Without a client, only the device constraint is reported.
+        assert_eq!(
+            HEADROOM.unreclaimable_headroom(None),
+            Headroom {
+                device: Some((default.device - GIB - 512 * MIB, default.device)),
+                client: None,
+            }
+        );
+        // Tighter opt-in limits win over the default unreclaimable limits.
+        let b_reclaim = HEADROOM.admit_reclaimable(&b, 2 * GIB)?;
+        HEADROOM.set_limits(Limits {
+            device: 4 * GIB,
+            client: 3 * GIB,
+        });
+        assert_eq!(
+            HEADROOM.unreclaimable_headroom(Some(&b)),
+            Headroom {
+                device: Some((4 * GIB - 3 * GIB - 512 * MIB, 4 * GIB)),
+                client: Some((GIB, 3 * GIB)),
+            }
+        );
+        drop((a1, b_reclaim, kernel));
+        Ok(())
     }
 
     #[test]

@@ -467,8 +467,7 @@ void dcp_backlight_s2r_restore(struct apple_dcp *dcp)
 	 * state stayed in_flight for good and nothing was sent again (dark lid wake of 20:30,
 	 * "sent 0 ... dirty 1 in_flight 1"). The restarted firmware knows nothing of it.
 	 */
-	dcp->backlight.state.in_flight = false;
-	dcp->backlight.state.retries = 0;
+	dcp_bl_swap_reset(&dcp->backlight.state, &dcp->desktop->backlight);
 	dcp_bl_request(&dcp->backlight.state, bd->props.brightness, false, false);
 	dcp->backlight.state.dirty = true;
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
@@ -668,20 +667,11 @@ bool dcp_backlight_resend(struct apple_dcp *dcp)
  */
 int dcp_backlight_wake_lit(struct apple_dcp *dcp)
 {
-	struct dcp_backlight_state *state = &dcp->backlight.state;
 	unsigned long flags;
-	int ret = -ENODATA;
+	int ret;
 
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
-	if (state->ready) {
-		state->dpms_off = false;
-		state->suspended = false;
-		state->core_blank = false;
-		state->controlled = true;
-		state->retries = 0;
-		dcp_bl_jump(state);
-		ret = dcp_bl_effective(state);
-	}
+	ret = dcp_bl_wake_lit(&dcp->backlight.state);
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 	return ret;
 }
@@ -724,9 +714,7 @@ void dcp_backlight_desktop_power(struct apple_dcp *dcp, bool on)
 	if (!on)
 		dcp_backlight_stop(dcp);
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
-	dcp->backlight.state.dpms_off = !on;
-	if (dcp->backlight.state.controlled)
-		dcp_bl_jump(&dcp->backlight.state);
+	dcp_bl_desktop_power(&dcp->backlight.state, on);
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 }
 
@@ -916,7 +904,7 @@ int dcp_backlight_update(struct apple_dcp *dcp)
 		dcp_backlight_kick(dcp);
 		return 0;
 	}
-	if (dcp_backlight_presents_nits(dcp))
+	if (dcp_has_panel(dcp) && dcp_backlight_presents_nits(dcp))
 		return -ENODATA;
 
 	/*
@@ -1217,11 +1205,12 @@ s32 dcp_ext_backlight_value(struct apple_dcp *dcp)
 }
 
 /*
- * Desktop 26.x swaps take the external display's level the way they take a
- * panel's: in nits, in bl_nits.  The display reports its backlight range
- * (BacklightLuminanceMin/Max); level 0..DCP_EXT_BL_MAX spreads linearly over
- * it, as apple-panel-bl's levels are nits.  Without a reported range, or
- * before userspace chooses a level, send nothing: the display keeps its own.
+ * Desktop 26.x and firmware 27 swaps take the external display's level the way
+ * they take a panel's: in nits, in bl_nits/brightness_nits.  The display
+ * reports its backlight range (BacklightLuminanceMin/Max); level
+ * 0..DCP_EXT_BL_MAX spreads linearly over it, as apple-panel-bl's levels are
+ * nits.  Without a reported range, or before userspace chooses a level, send
+ * nothing: the display keeps its own.
  * @nits: the binary64 to send.
  */
 bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits)

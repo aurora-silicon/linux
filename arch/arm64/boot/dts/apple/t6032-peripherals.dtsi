@@ -101,6 +101,7 @@
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x85020000 0x0 0x4000>;
 		power-domains = <&ps_venc0_sys>;
+		status = "disabled";
 	};
 
 	ultra_dart_ave03: filter@285044000 {
@@ -132,6 +133,7 @@
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0xc5020000 0x0 0x4000>;
 		power-domains = <&ps_venc1_sys>;
+		status = "disabled";
 	};
 
 	ultra_dart_ave13: filter@3c5044000 {
@@ -680,6 +682,7 @@
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x85020000 0x0 0x4000>;
 		power-domains = <&ps_venc0_sys_die1>;
+		status = "disabled";
 	};
 
 	ultra_dart_ave23: filter@285044000 {
@@ -711,6 +714,7 @@
 		compatible = "apple,t6032-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0xc5020000 0x0 0x4000>;
 		power-domains = <&ps_venc1_sys_die1>;
+		status = "disabled";
 	};
 
 	ultra_dart_ave33: filter@3c5044000 {

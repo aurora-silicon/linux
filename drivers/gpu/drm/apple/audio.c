@@ -1891,12 +1891,11 @@ static int dcpaud_create_pcm(struct dcp_audio *dcpaud)
  * every sink with audio take: two-channel LPCM at 32, 44.1 and 48 kHz. A
  * sink is connected here only once the firmware reports it takes audio.
  */
-static void dcpaud_build_eld(struct dcp_audio *dcpaud, u8 *eld)
+static void dcpaud_finish_eld(u8 *eld)
 {
 	u8 *sad;
 
-	if (dcp_audio_sink_eld(dcpaud->dcp_dev, eld, DCPAUD_ELD_SIZE) ||
-	    !eld[DRM_ELD_VER]) {
+	if (!eld[DRM_ELD_VER]) {
 		memset(eld, 0, DCPAUD_ELD_SIZE);
 		eld[DRM_ELD_VER] = DRM_ELD_VER_CEA861D;
 	}
@@ -1911,6 +1910,13 @@ static void dcpaud_build_eld(struct dcp_audio *dcpaud, u8 *eld)
 	}
 	eld[DRM_ELD_BASELINE_ELD_LEN] =
 		DIV_ROUND_UP(drm_eld_calc_baseline_block_size(eld), 4);
+}
+
+static void dcpaud_build_eld(struct dcp_audio *dcpaud, u8 *eld)
+{
+	if (dcp_audio_sink_eld(dcpaud->dcp_dev, eld, DCPAUD_ELD_SIZE))
+		memset(eld, 0, DCPAUD_ELD_SIZE);
+	dcpaud_finish_eld(eld);
 }
 
 /*
@@ -2198,21 +2204,50 @@ static bool dcpaud_eld_update(struct dcp_audio *dcpaud, const u8 *eld)
 }
 
 /*
- * Only an ELD built from an EDID replaces the stored one. The EDID code also
- * ends here after clearing a stale EDID (an old route or service) or while a
- * read is still to be retried; the card then keeps what it has rather than
- * falling back to basic stereo without the monitor's name.
+ * Only an ELD built from an EDID replaces the stored one unless the display
+ * side reports a confirmed sink loss (-ENOLINK), in which case the stored ELD
+ * is reset to the basic fallback without the previous monitor's name. On an
+ * ordinary EDID retry or empty EDID read (0 with DRM_ELD_VER == 0), the card
+ * keeps what it has rather than dropping the monitor's name.
  */
 static bool dcpaud_refresh_eld_from_edid(struct dcp_audio *dcpaud)
 {
 	u8 eld[DCPAUD_ELD_SIZE];
+	int ret;
 
-	if (dcp_audio_sink_eld(dcpaud->dcp_dev, eld, DCPAUD_ELD_SIZE) ||
-	    !eld[DRM_ELD_VER])
+	ret = dcp_audio_sink_eld(dcpaud->dcp_dev, eld, DCPAUD_ELD_SIZE);
+	if (ret == -ENOLINK) {
+		memset(eld, 0, sizeof(eld));
+		dcpaud_finish_eld(eld);
+		return dcpaud_eld_update(dcpaud, eld);
+	}
+	if (ret || !eld[DRM_ELD_VER])
 		return false;
-	dcpaud_build_eld(dcpaud, eld);
+	dcpaud_finish_eld(eld);
 	return dcpaud_eld_update(dcpaud, eld);
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+bool dcpaud_kunit_refresh_eld(struct device *dcp_dev, u8 *stored_eld,
+			      bool connected)
+{
+	struct dcp_audio *dcpaud;
+	bool changed;
+
+	dcpaud = kzalloc_obj(*dcpaud);
+	if (!dcpaud)
+		return false;
+	dcpaud->dcp_dev = dcp_dev;
+	dcpaud->connected = connected;
+	mutex_init(&dcpaud->data_lock);
+	memcpy(dcpaud->eld, stored_eld, DCPAUD_ELD_SIZE);
+	changed = dcpaud_refresh_eld_from_edid(dcpaud);
+	memcpy(stored_eld, dcpaud->eld, DCPAUD_ELD_SIZE);
+	mutex_destroy(&dcpaud->data_lock);
+	kfree(dcpaud);
+	return changed;
+}
+#endif
 
 void dcpaud_refresh_eld(struct platform_device *pdev)
 {

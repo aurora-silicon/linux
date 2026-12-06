@@ -45,13 +45,21 @@ struct QosState {
 /// held while any record names it, then fenced and reused oldest first.
 #[pin_data]
 pub(crate) struct QosIds {
+    waiters: Option<Arc<super::availability::Availability>>,
     #[pin]
     state: Mutex<QosState>,
 }
 impl QosIds {
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::with_waiters(None)
+    }
+    pub(crate) fn with_waiters(
+        waiters: Option<Arc<super::availability::Availability>>,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
+                waiters,
                 state <- new_mutex!(
                     QosState { used: 3, released: 0, returns: [0; QOS_IDS], fences: [0; QOS_IDS], clock: 0 },
                     "G17 QoS IDs"
@@ -60,7 +68,11 @@ impl QosIds {
             GFP_KERNEL,
         )
     }
-    fn acquire(self: &Arc<Self>) -> Result<Arc<QosLease>> {
+    /// Whether at least one QoS ID is free, without reserving it.
+    pub(super) fn has_room(&self) -> bool {
+        self.state.lock().used != u128::MAX
+    }
+    pub(super) fn acquire(self: &Arc<Self>) -> Result<Arc<QosLease>> {
         let witnessed = super::channel::control_witnessed();
         let id = {
             let mut state = self.state.lock();
@@ -81,17 +93,32 @@ impl QosIds {
                 ids: self.clone(),
                 id: id as u8,
                 seen: AtomicBool::new(false),
+                suppress_notify: AtomicBool::new(false),
             },
             GFP_KERNEL,
         )?)
     }
 }
 /// Held by the context and by every retained queue record that names it.
-struct QosLease {
+pub(super) struct QosLease {
     ids: Arc<QosIds>,
     id: u8,
     /// The firmware may have seen this ID.
     seen: AtomicBool,
+    /// Unpublished rollback: caller wakes via [`super::availability::Availability::notify_own`].
+    suppress_notify: AtomicBool,
+}
+impl QosLease {
+    /// Gives back an unpublished QoS lease, waking other waiters without ending
+    /// the creator's own wait against `observed`.
+    pub(super) fn cancel(this: Arc<Self>, observed: u64) -> u64 {
+        let ids = this.ids.clone();
+        this.suppress_notify.store(true, Ordering::Release);
+        drop(this);
+        ids.waiters
+            .as_ref()
+            .map_or(observed, |waiters| waiters.notify_own(observed))
+    }
 }
 impl Drop for QosLease {
     fn drop(&mut self) {
@@ -107,6 +134,12 @@ impl Drop for QosLease {
         state.fences[id] = fence;
         state.used &= !(1u128 << id);
         state.released |= 1u128 << id;
+        drop(state);
+        if !self.suppress_notify.load(Ordering::Acquire) {
+            if let Some(waiters) = &self.ids.waiters {
+                waiters.notify();
+            }
+        }
     }
 }
 
@@ -348,7 +381,7 @@ impl Context {
     pub(super) fn new(
         alloc: &Allocator<'_>,
         pool: &Arc<Pool>,
-        qos: &Arc<QosIds>,
+        qos: Arc<QosLease>,
         execution: Arc<ExecutionContext>,
         owner_pid: u32,
         policy: Policy,
@@ -359,7 +392,6 @@ impl Context {
     ) -> Result<Self> {
         let status = execution.vm().status().ok_or(EINVAL)?.clone();
         let hold = execution.hold(super::channel::control_fence)?;
-        let qos = qos.acquire()?;
         let exposure = Arc::new(Exposure::new(), GFP_KERNEL)?;
         // The scheduler and work-state pages sit in the upper half, which every execution
         // context includes. Only the firmware reads and writes them, and the host takes a
@@ -707,8 +739,6 @@ impl Context {
 
     /// A kill of this context was published and the firmware acknowledged it (its own
     /// ContextKilled event). The scheduler page's killed word does not prove this kill finished.
-    // No caller yet: for ending a closed context's pending kill on its acknowledgement.
-    #[allow(dead_code)]
     pub(crate) fn kill_acknowledged(&self) -> bool {
         self.kill.finished()
     }
@@ -724,6 +754,14 @@ impl Context {
     /// This context's queue closed already ([`Self::note_closed`]). Under the device mutex.
     pub(crate) fn is_closed(&self) -> bool {
         self.closed_generation.load(Ordering::Acquire) != u64::MAX
+    }
+
+    /// Its client closed it and the firmware has not acknowledged its kill yet (none published
+    /// counts as not acknowledged). Until then its published work stays on the GPU
+    /// (`timeout::Head::kill_pending`). Not the scheduler page's killed word: the page word does
+    /// not prove this kill finished.
+    pub(crate) fn kill_pending(&self) -> bool {
+        self.is_closed() && !self.kill_acknowledged()
     }
 
     /// The kernel closed this context's queue for its still open client (`true`), or the client
@@ -1273,6 +1311,33 @@ mod capacity_tests {
         });
         ids.forget_released(|_| panic!("nothing left to clear"));
         drop(again);
+    }
+
+    #[test]
+    fn qos_release_wakes_queue_waiters_and_cancel_avoids_self_wake() {
+        let waiters = crate::g17::availability::Availability::new().unwrap();
+        let ids = QosIds::with_waiters(Some(waiters.clone())).unwrap();
+        let mut leases = KVec::with_capacity(126, GFP_KERNEL).unwrap();
+        for _ in 0..126 {
+            assert!(ids.has_room());
+            leases.push(ids.acquire().unwrap(), GFP_KERNEL).unwrap();
+        }
+        assert!(!ids.has_room());
+        let observed = waiters.observe();
+        assert!(matches!(ids.acquire(), Err(ENOSPC)));
+        assert_eq!(waiters.observe(), observed);
+
+        drop(leases.pop());
+        assert!(ids.has_room());
+        let after_drop = waiters.observe();
+        assert_ne!(after_drop, observed);
+
+        let peer = waiters.observe();
+        let lease = ids.acquire().unwrap();
+        let next = QosLease::cancel(lease, after_drop);
+        assert_eq!(next, waiters.observe());
+        assert_ne!(waiters.observe(), peer);
+        drop(leases);
     }
 }
 

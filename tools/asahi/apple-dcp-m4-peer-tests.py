@@ -76,10 +76,8 @@ static inline void put_unaligned_le64(u64 v, void *p)
 #define U32_MAX (~(u32)0)
 #define U64_MAX (~(u64)0)
 
-struct dcp_m4_profile {
+struct dcp_m4_abi {
 	u32 swap_size;
-	u32 panel_width;
-	u32 panel_height;
 	u32 disabled_color;
 	u32 swap_nullable;
 	u32 swap_tail;
@@ -89,10 +87,12 @@ struct dcp_m4_profile {
 	u32 swap_intent;
 	u32 done_size;
 };
-static const struct dcp_m4_profile test_pf = {
+struct dcp_m4_panel {
+	u32 panel_width;
+	u32 panel_height;
+};
+static const struct dcp_m4_abi test_abi = {
 	.swap_size = 0x1000,
-	.panel_width = 2560,
-	.panel_height = 1664,
 	.disabled_color = 0xff000000,
 	.swap_nullable = 0x200,
 	.swap_tail = 0x220,
@@ -102,7 +102,12 @@ static const struct dcp_m4_profile test_pf = {
 	.swap_intent = 0x380,
 	.done_size = 0x730,
 };
-static const struct dcp_m4_profile *dcp_m4_pf = &test_pf;
+static const struct dcp_m4_panel test_panel = {
+	.panel_width = 2560,
+	.panel_height = 1664,
+};
+static const struct dcp_m4_abi *dcp_m4_abi = &test_abi;
+static const struct dcp_m4_panel *dcp_m4_panel = &test_panel;
 
 '''
 
@@ -244,7 +249,7 @@ static void test_swap_set_tile(void)
 	assert(get_unaligned_le32(left + 0x110) == 0);
 	assert(get_unaligned_le32(left + 0x114) == 2560);
 	assert(get_unaligned_le32(left + 0x118) == 2160);
-	assert(get_unaligned_le32(left + test_pf.swap_surface + 0x21) == 5120);
+	assert(get_unaligned_le32(left + test_abi.swap_surface + 0x21) == 5120);
 
 	/* Right tile: src (2560,0,2560,2160) -> dst (0,0,2560,2160), surface stays 5120x2160. */
 	assert(get_unaligned_le32(right + 0xac) == 2560);
@@ -255,7 +260,7 @@ static void test_swap_set_tile(void)
 	assert(get_unaligned_le32(right + 0x110) == 0);
 	assert(get_unaligned_le32(right + 0x114) == 2560);
 	assert(get_unaligned_le32(right + 0x118) == 2160);
-	assert(get_unaligned_le32(right + test_pf.swap_surface + 0x21) == 5120);
+	assert(get_unaligned_le32(right + test_abi.swap_surface + 0x21) == 5120);
 
 	/* Reject out-of-bounds tiles. */
 	assert(dcp_m4_swap_set_tile(right, sizeof(right), 5120, 2561, 2560, 2160) == -EINVAL);

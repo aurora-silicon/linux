@@ -1203,6 +1203,7 @@
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+				apple,output-templates = <0xf 0x00800000>;
 			};
 
 			smc_hwmon: hwmon {
@@ -1404,6 +1405,7 @@
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 1>;
 			#helper-cells = <0>;
+			apple,rtkit-keep-running;
 
 			status = "disabled";
 		};
