@@ -168,6 +168,7 @@ struct avd_decoded_buffer {
 	struct list_head ref_node;
 
 	union {
+		bool h264_intra;
 		struct avd_vp9_decoded_buffer_info vp9;
 		struct avd_hevc_decoded_buffer_info hevc;
 		struct avd_av1_decoded_buffer_info av1;

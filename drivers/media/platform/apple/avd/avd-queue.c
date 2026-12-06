@@ -406,6 +406,9 @@ static void avd_queue_submit_work(struct work_struct *work)
 	 * retirement that restarts the deferred job.
 	 */
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	/* Only successful retirement can mark the new H.264 picture intra. */
+	if (dst && ctx->coded_fmt_desc->fourcc == V4L2_PIX_FMT_H264_SLICE)
+		vb2_to_avd_decoded_buf(&dst->vb2_buf)->h264_intra = false;
 	dst_pinned = dst && avd_dst_reuse_waits(ctx, dst);
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	if (avd->deferred_ctx == ctx)

@@ -60,8 +60,10 @@ static unsigned long jiffies=1;
 static void msleep(unsigned int ms) { assert(ms==20);jiffies+=ms; }
 struct work_struct { int unused; };
 struct vb2_v4l2_buffer { unsigned int flags; bool is_held; int done; enum vb2_buffer_state result;
- struct { struct { void *req; } req_obj; } vb2_buf;
+ struct { struct { void *req; } req_obj; bool h264_intra; } vb2_buf;
 };
+#define vb2_to_avd_decoded_buf(b) (b)
+#define V4L2_PIX_FMT_H264_SLICE 1
 struct avd_ctx;
 struct avd_dev;
 struct avd_buf { void *cpu; size_t size; };
@@ -87,7 +89,7 @@ struct avd_coded_fmt_ops {
  int (*run)(struct avd_ctx *);
  void (*done)(struct avd_ctx *,struct vb2_v4l2_buffer *,struct vb2_v4l2_buffer *,enum vb2_buffer_state);
 };
-struct format { const struct avd_codec_frame_ops *frame_ops; const struct avd_coded_fmt_ops *ops; };
+struct format { unsigned int fourcc; const struct avd_codec_frame_ops *frame_ops; const struct avd_coded_fmt_ops *ops; };
 struct avd_ctx {
  struct avd_dev *dev; struct { struct fake_m2m *m2m_ctx; } fh;
  const struct format *coded_fmt_desc; struct work_struct submit_work;
@@ -206,7 +208,7 @@ int main(void) {
  static const struct avd_backend_ops backend={.submit=transport_submit};
  struct avd_dev d={.m2m_dev=&core,.backend=&backend};struct avd_buf programs[16]={};
  static const struct avd_coded_fmt_ops ops={.run=codec_run};
- static const struct format fmt={.ops=&ops};
+ static const struct format fmt={.ops=&ops,.fourcc=V4L2_PIX_FMT_H264_SLICE};
  struct fake_m2m m[2]={};struct avd_ctx c[2]={};
  struct vb2_v4l2_buffer src[24]={},dst[24]={};
  for(unsigned int i=0;i<16;i++){d.frames[i].idx=i;d.frames[i].prog=&programs[i];}
@@ -236,9 +238,10 @@ int main(void) {
  assert(!running&&!src[4].done&&!dst[3].done&&!dst[3].is_held);
  complete(&d,&c[0],0);assert(src[4].done&&dst[3].done);
  /* Final-slice prepare failures detach early and retire buffers with error. */
+ dst[5].vb2_buf.h264_intra=true;
  prepare_result=-EINVAL;m[0].src=&src[5];m[0].dst=&dst[5];submit(&c[0]);
  assert(!running&&!src[5].done&&!dst[5].done);avd_retire(&d);
- assert(src[5].done&&dst[5].done);
+ assert(src[5].done&&dst[5].done&&!dst[5].vb2_buf.h264_intra);
  c[0].broken=false;prepare_result=0;
  /* A rejected intermediate slice retains CAPTURE until its final/error slice. */
  struct vb2_v4l2_buffer rejected={.flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF},
