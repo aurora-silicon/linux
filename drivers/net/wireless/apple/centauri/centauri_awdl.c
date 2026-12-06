@@ -1446,7 +1446,7 @@ static void cen_awdl_close_ring_locked(struct centauri_awdl *awdl,
 			ring->tr_id, ret);
 	ring->opened = false;
 	ring->in_use = false;
-	ring->inflight = 0;
+	WRITE_ONCE(ring->inflight, 0);
 	memset(ring->tx_busy, 0, sizeof(ring->tx_busy));
 	eth_zero_addr(ring->peer_mac);
 }
@@ -1477,8 +1477,8 @@ static int cen_awdl_open_ring_locked(struct centauri_awdl *awdl,
 		return ret;
 	ring->opened = true;
 	ring->in_use = true;
-	ring->inflight = 0;
-	ring->completed_at = jiffies;
+	WRITE_ONCE(ring->inflight, 0);
+	WRITE_ONCE(ring->completed_at, jiffies);
 	memset(ring->tx_busy, 0, sizeof(ring->tx_busy));
 	if (mcbc)
 		eth_broadcast_addr(ring->peer_mac);
@@ -1808,6 +1808,7 @@ static int cen_awdl_add_peer_locked(struct centauri_awdl *awdl, const u8 *mac,
 static int cen_awdl_del_peer_locked(struct centauri_awdl *awdl, const u8 *mac)
 {
 	struct cen_awdl_tx_ring *ring;
+	unsigned int i;
 	int ret;
 
 	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
@@ -1824,6 +1825,10 @@ static int cen_awdl_del_peer_locked(struct centauri_awdl *awdl, const u8 *mac)
 	ret = cen_awdl_cmd(awdl,
 			   CEN_AWDL_CMD_PEER_DEL,
 			   mac, ETH_ALEN, NULL, NULL);
+	for (i = 0; i < CEN_AWDL_RECENT_PEERS; i++) {
+		if (ether_addr_equal(awdl->recent_peers[i].mac, mac))
+			eth_zero_addr(awdl->recent_peers[i].mac);
+	}
 	return ret;
 }
 
@@ -2161,11 +2166,14 @@ bool centauri_awdl_data_busy(struct centauri_awdl *awdl)
 
 	if (!awdl || !READ_ONCE(awdl->active))
 		return false;
+	now = jiffies;
 	for (i = 0; i < CEN_AWDL_TOTAL_TX_RINGS; i++) {
-		if (READ_ONCE(awdl->rings[i].inflight))
+		const struct cen_awdl_tx_ring *r = &awdl->rings[i];
+
+		if (READ_ONCE(r->inflight) &&
+		    time_before(now, READ_ONCE(r->completed_at) + CEN_AWDL_PEER_IDLE))
 			return true;
 	}
-	now = jiffies;
 	spin_lock_irqsave(&awdl->peer_lock, flags);
 	for (i = 0; i < CEN_AWDL_DATA_PEERS; i++) {
 		const struct cen_awdl_data_peer *p = &awdl->data_peers[i];
@@ -2335,8 +2343,8 @@ bool centauri_awdl_tx_complete(struct centauri_awdl *awdl, u16 ring_id,
 			continue;
 		ring->tx_busy[slot] = false;
 		if (ring->inflight)
-			ring->inflight--;
-		ring->completed_at = jiffies;
+			WRITE_ONCE(ring->inflight, ring->inflight - 1);
+		WRITE_ONCE(ring->completed_at, jiffies);
 		ring->completed++;
 		if (status == 0 || status == 0x83) {
 			awdl->netdev->stats.tx_packets++;
@@ -2481,10 +2489,10 @@ void centauri_awdl_drain_tx(struct centauri_awdl *awdl)
 		put_unaligned_le64(2000000, descriptor + 24);
 
 		if (!ring->inflight)
-			ring->completed_at = jiffies;
+			WRITE_ONCE(ring->completed_at, jiffies);
 		ring->tx_length[post] = wire_len;
 		ring->tx_busy[post] = true;
-		ring->inflight++;
+		WRITE_ONCE(ring->inflight, ring->inflight + 1);
 		ring->submitted++;
 		ring->last_used = jiffies;
 		if (ring == &awdl->rings[0])
