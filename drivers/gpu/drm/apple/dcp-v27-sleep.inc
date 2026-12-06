@@ -64,6 +64,7 @@ MODULE_PARM_DESC(v27_cycle_disp_rewrite, "V27 wake: after each DCP cycle's power
 
 static void dcp_v27_sessions(struct apple_dcp *dcp, bool open);
 static bool dcp_v27_external(struct apple_dcp *dcp);
+static int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp);
 static int dcp_v27_rtkit_cycle(struct apple_dcp *dcp, unsigned int pause_ms);
 
 /* The wake's mode set waits for these two reports: none from before the power-on counts. */
@@ -682,15 +683,29 @@ busy:
 /* The key of an external processor's A442 at the wake. */
 #define V27_EXT_A442_KEY	0x79
 
+enum dcp_v27_ext_wake_mode {
+	DCP_V27_EXT_WAKE_SYSTEM,
+	DCP_V27_EXT_WAKE_IDLE,
+	DCP_V27_EXT_WAKE_ROLLBACK,
+};
+
 /*
  * macOS ends a wake stage with A500's wake form and closes every session behind it; the next
  * stage opens them again. Returns the sessions left closed (none, if all went well).
  */
-static unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, bool allow_cycle, int *err_out)
+static unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, enum dcp_v27_ext_wake_mode mode,
+				       int *err_out)
 {
 	int err = 0;
 
-	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_round, dcp, allow_cycle, err_out);
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_round, dcp, mode, err_out);
+
+	if (mode == DCP_V27_EXT_WAKE_IDLE && v27_ext_cycles) {
+		err = dcp_v27_ext_idle_cycle(dcp);
+		if (err_out)
+			*err_out = err;
+		return dcp->sleep_v27->closed;
+	}
 
 	/*
 	 * macOS also stops the processor between the stages: sessions closed, AP and IOP idle,
@@ -698,7 +713,7 @@ static unsigned long dcp_v27_ext_round(struct apple_dcp *dcp, bool allow_cycle, 
 	 * sessions opened. Here with its DART, PMC bits and power words as there
 	 * (dcp_v27_rtkit_cycle()), and without the pause.
 	 */
-	if (allow_cycle &&
+	if (mode == DCP_V27_EXT_WAKE_SYSTEM &&
 	    (pm_resume_via_firmware() || dcp->sleep_v27->phase == V27_PREPARED) &&
 	    v27_ext_cycles) {
 		int ret = dcp_v27_ext_cycle_ready(dcp);
@@ -731,9 +746,10 @@ static bool dcp_v27_rtkit_live(struct apple_dcp *dcp)
 	return dcp->rtk && apple_rtkit_v27_live(dcp->rtk);
 }
 
-static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, bool allow_cycle)
+static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake_mode mode)
 {
 	struct apple_dcp *dcp = s->dcp;
+	bool strict = mode != DCP_V27_EXT_WAKE_SYSTEM;
 	/* A442 only on a processor that had a display, as macOS: not on an idle one. */
 	bool a442 = v27_a115 && v27_ext_a442 && s->ext_torn;
 	int ret, a500, a489 = 0, a115 = 0, again = 0;
@@ -747,10 +763,10 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, bool allow_cycle)
 	 * macOS's dark wake: a full wake restarts the processor once, after the first A500.
 	 */
 	a500 = iomfb_v27_sleep_rpc(dcp, true, true);
-	if (!allow_cycle && a500)
+	if (strict && a500)
 		return a500;
-	round[0] = dcp_v27_ext_round(dcp, allow_cycle, &round_err[0]);
-	if (s->cycle_failed)
+	round[0] = dcp_v27_ext_round(dcp, mode, &round_err[0]);
+	if (s->cycle_failed || (strict && (round_err[0] || round[0])))
 		return round_err[0] ?: -EIO;
 	/* A489 before and A115 after the flagged power call, as on every external processor. */
 	if (a442)
@@ -760,10 +776,12 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, bool allow_cycle)
 	ret = iomfb_v27_sleep_rpc(dcp, false, true);
 	if (!ret && v27_a115)
 		a115 = iomfb_v27_sleep_a115(dcp, true);
-	if (!ret && (allow_cycle || (!a489 && !a115)) && v27_ext_a500_again) {
+	if (!ret && (!strict || (!a489 && !a115)) && v27_ext_a500_again) {
 		again = iomfb_v27_sleep_rpc(dcp, true, true);
-		round[1] = dcp_v27_ext_round(dcp, allow_cycle, &round_err[1]);
-		if (s->cycle_failed)
+		if (strict && again)
+			return again;
+		round[1] = dcp_v27_ext_round(dcp, mode, &round_err[1]);
+		if (s->cycle_failed || (strict && (round_err[1] || round[1])))
 			return round_err[1] ?: -EIO;
 	}
 	WRITE_ONCE(dcp->pipe_enabled_h17p, s->ext_pipe);
@@ -771,12 +789,12 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, bool allow_cycle)
 		dcp_v27_ext_nr(dcp), a500, round[0], a489, a442 ? "sent" : "none", ret, a115,
 		again, round[1]);
 	/* Answered with an error: nothing is outstanding, the processor is as before the call. */
-	if (allow_cycle && ret == -EREMOTEIO) {
+	if (!strict && ret == -EREMOTEIO) {
 		dev_warn(dcp->dev, "ext %u: the wake's power call was refused\n",
 			 dcp_v27_ext_nr(dcp));
 		ret = 0;
 	}
-	if (!allow_cycle) {
+	if (strict) {
 		if (!ret && a500)
 			ret = a500;
 		if (!ret && a489)
@@ -1360,7 +1378,7 @@ static int dcp_v27_reopen_live(struct apple_dcp *dcp)
 			if (!READ_ONCE(dcp->v27_dpms_was_soft_off))
 				WRITE_ONCE(dcp->v27_keep_mode, true);
 		} else if (s->ext_wake) {
-			ret = dcp_v27_ext_wake_calls(s, true);
+			ret = dcp_v27_ext_wake_calls(s, DCP_V27_EXT_WAKE_SYSTEM);
 			if (ret)
 				return ret;
 		}
@@ -2011,6 +2029,7 @@ static bool dcp_v27_ext_idle_capable(struct apple_dcp *dcp)
 	       iomfb_v27_sleep_described(dcp) &&
 	       v27_cycle_power &&
 	       v27_cycle_disp_rewrite &&
+	       v27_ext_cycles &&
 	       apple_sleep_m5_dispext_power_ready(dcp->dev) &&
 	       !dcp->fixed_phy && !dcp->hdmi_hpd &&
 	       dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA;
@@ -2095,7 +2114,7 @@ static int dcp_v27_ext_idle_rollback(struct apple_dcp *dcp, bool wake_calls, int
 	if (!ret && wake_calls) {
 		s->ext_torn = false;
 		s->ext_pipe = READ_ONCE(dcp->pipe_enabled_h17p);
-		ret = dcp_v27_ext_wake_calls(s, false);
+		ret = dcp_v27_ext_wake_calls(s, DCP_V27_EXT_WAKE_ROLLBACK);
 	}
 	if (!ret)
 		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
@@ -2121,9 +2140,12 @@ static void dcp_v27_ext_idle_mailbox_stop(struct apple_dcp *dcp)
 
 static void dcp_v27_ext_idle_drain_endpoints(struct apple_dcp *dcp)
 {
+	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	unsigned int i;
 
 	iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
+	if (s && s->ext_wq)
+		flush_workqueue(s->ext_wq);
 	for (i = 0; i < ARRAY_SIZE(v27_sleep_endpoints); i++) {
 		struct apple_dcp_afkep *ep = dcp->sleep_v27_ep[v27_sleep_endpoints[i] - 0x20];
 
@@ -2332,27 +2354,65 @@ static int dcp_v27_ext_idle_power_on_darts(struct apple_dcp *dcp)
 		if (ret) {
 			dev_warn(dcp->dev, "dcpext idle: V27 display DART rewrite failed: %d\n",
 				 ret);
-			return ret;
+			goto err_undark;
 		}
 		dcp->ext_idle_disp_saved = false;
 	}
 	ret = apple_dart_m5_display_cycle(dcp->s2r_dcp_dart, true);
 	if (ret)
-		return ret;
+		goto err_undark;
 	ret = apple_dart_power_dark(dcp->s2r_dcp_dart, false);
-	if (ret)
+	if (ret) {
+		apple_dart_power_dark(dcp->s2r_disp_dart, false);
 		return ret;
+	}
 	return apple_dart_power_dark(dcp->s2r_disp_dart, false);
+
+err_undark:
+	apple_dart_power_dark(dcp->s2r_dcp_dart, false);
+	apple_dart_power_dark(dcp->s2r_disp_dart, false);
+	return ret;
 }
 
-static int dcp_v27_ext_idle_wake(struct apple_dcp *dcp)
+static int dcp_v27_ext_idle_power_off_with_darts(struct apple_dcp *dcp)
 {
-	struct dcp_v27_sleep *s = dcp->sleep_v27;
-	u32 run_status = 0;
+	bool dart_stopped;
 	int ret;
 
-	if (!s || !dcp->s2r_dcp_dart || !dcp->s2r_disp_dart)
-		return -ENODEV;
+	ret = apple_dart_power_dark(dcp->s2r_disp_dart, true);
+	if (ret) {
+		apple_dart_power_dark(dcp->s2r_disp_dart, false);
+		return ret;
+	}
+	ret = apple_dart_power_dark(dcp->s2r_dcp_dart, true);
+	if (ret) {
+		apple_dart_power_dark(dcp->s2r_dcp_dart, false);
+		apple_dart_power_dark(dcp->s2r_disp_dart, false);
+		return ret;
+	}
+
+	ret = apple_dart_m5_display_cycle(dcp->s2r_dcp_dart, false);
+	dart_stopped = !ret || ret == -ETIMEDOUT;
+	if (!ret)
+		ret = dcp_v27_ext_idle_power_off_domains(dcp);
+	if (ret && dcp->ext_idle_power == DCP_EXT_POWER_ON) {
+		int un_ret = 0;
+
+		if (dart_stopped)
+			un_ret = apple_dart_m5_display_cycle(dcp->s2r_dcp_dart, true);
+		un_ret = apple_dart_power_dark(dcp->s2r_dcp_dart, false) ?: un_ret;
+		un_ret = apple_dart_power_dark(dcp->s2r_disp_dart, false) ?: un_ret;
+		if (un_ret)
+			dev_warn(dcp->dev, "dcpext idle: V27 DART unwind failed after %d: %d\n",
+				 ret, un_ret);
+	}
+	return ret;
+}
+
+static int dcp_v27_ext_idle_boot(struct apple_dcp *dcp)
+{
+	u32 run_status = 0;
+	int ret;
 
 	ret = dcp_v27_ext_idle_power_on_darts(dcp);
 	if (ret)
@@ -2378,24 +2438,11 @@ static int dcp_v27_ext_idle_wake(struct apple_dcp *dcp)
 		dcp_s2r_cpu_stop(dcp);
 		WRITE_ONCE(dcp->s2r_fw_down, true);
 
-		if (dcp->s2r_disp_dart) {
-			ret = apple_dart_power_dark(dcp->s2r_disp_dart, true);
-			if (ret)
-				return ret;
-		}
-		ret = apple_dart_power_dark(dcp->s2r_dcp_dart, true);
-		if (ret) {
-			if (dcp->s2r_disp_dart)
-				apple_dart_power_dark(dcp->s2r_disp_dart, false);
+		ret = dcp_v27_ext_idle_power_off_with_darts(dcp);
+		if (ret)
 			return ret;
-		}
-		ret = apple_dart_m5_display_cycle(dcp->s2r_dcp_dart, false);
-		if (!ret)
-			ret = dcp_v27_ext_idle_power_off_domains(dcp);
-		if (!ret) {
-			msleep(V27_EXT_RETRY_MS);
-			ret = dcp_v27_ext_idle_power_on_darts(dcp);
-		}
+		msleep(V27_EXT_RETRY_MS);
+		ret = dcp_v27_ext_idle_power_on_darts(dcp);
 		if (!ret)
 			ret = dcp_v27_warm_restart(dcp, false);
 		if (!ret) {
@@ -2414,19 +2461,148 @@ static int dcp_v27_ext_idle_wake(struct apple_dcp *dcp)
 		WRITE_ONCE(dcp->s2r_fw_down, true);
 		return ret;
 	}
+	WRITE_ONCE(dcp->s2r_fw_down, false);
+	return 0;
+}
+
+/*
+ * Firmware-27 T6050 external DCPs require a full RTKit + domain power cycle
+ * after the opening A500(wake) before A489/A484/A115, matching system-sleep
+ * resume (dcp_v27_rtkit_cycle()); without it, a display plugged after waking
+ * stalls before hotplug notification. Keep both DARTs dark across the power
+ * drop because runtime IOMMU users remain active outside system suspend.
+ */
+static int dcp_v27_ext_idle_cycle(struct apple_dcp *dcp)
+{
+	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	unsigned int i;
+	u32 status, tx_errors;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_idle_cycle, dcp);
+
+	if (!s || !dcp->s2r_dcp_dart || !dcp->s2r_disp_dart)
+		return -ENODEV;
+	if (s->cycle_failed)
+		return -ECANCELED;
+
+	for (i = ARRAY_SIZE(v27_sleep_endpoints); i-- > 0;) {
+		struct apple_dcp_afkep *ep = dcp->sleep_v27_ep[v27_sleep_endpoints[i] - 0x20];
+		int check;
+
+		if (s->closed & BIT(i))
+			continue;
+		if (ep)
+			read_poll_timeout(afk_v27_sleep_check, check, check != -EBUSY, 1000,
+					  300 * USEC_PER_MSEC, false, ep);
+		ret = afk_v27_sleep_control(ep, false);
+		if (ret) {
+			dev_warn(dcp->dev, "dcpext idle: V27 wake cycle session %02x close: %d\n",
+				 v27_sleep_endpoints[i], ret);
+			goto out_fail;
+		}
+		s->closed |= BIT(i);
+	}
+
+	apple_rtkit_flush_rx(dcp->rtk);
+	ret = dcp_v27_sleep_settle(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle pre-idle settle failed: %d\n", ret);
+		goto out_fail;
+	}
+
+	tx_errors = atomic_read(&dcp->tx_errors);
+	if (dcp->secure_rtk && dcp->secure_answered) {
+		dcp_secure_poll_stop(dcp);
+		ret = apple_rtkit_idle_strict_with(dcp->rtk, dcp_secure_port_idle_strict, dcp);
+	} else {
+		ret = apple_rtkit_idle_strict(dcp->rtk);
+	}
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle RTKit idle failed: %d\n", ret);
+		goto out_fail;
+	}
+	ret = readl_poll_timeout(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS, status,
+		(status & (APPLE_DCP_COPROC_CPU_STATUS_IDLE | APPLE_DCP_COPROC_CPU_STATUS_STOPPED)) ==
+		(APPLE_DCP_COPROC_CPU_STATUS_IDLE | APPLE_DCP_COPROC_CPU_STATUS_STOPPED), 10, 5000);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle CPU did not stop (%#x)\n", status);
+		goto out_fail;
+	}
+
+	apple_rtkit_set_recv_enabled(dcp->rtk, false);
+	apple_rtkit_hold_rx(dcp->rtk);
+	apple_rtkit_flush_rx(dcp->rtk);
+	ret = dcp_v27_sleep_settle(dcp);
+	if (!ret && atomic_read(&dcp->tx_errors) != tx_errors)
+		ret = -EIO;
+	dcp_v27_ext_idle_mailbox_stop(dcp);
+	apple_rtkit_resume_rx(dcp->rtk);
+	dcp_v27_ext_idle_drain_endpoints(dcp);
+	dcp_s2r_cpu_stop(dcp);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
+	if (ret) {
+		dev_warn(dcp->dev, "dcpext idle: V27 wake cycle post-idle settle failed: %d\n", ret);
+		goto out_fail;
+	}
+
+	ret = dcp_v27_ext_idle_power_off_with_darts(dcp);
+	if (ret)
+		goto out_fail;
+
+	if (v27_cycle_hold_ms)
+		msleep(min(v27_cycle_hold_ms, 10000U));
+
+	ret = dcp_v27_ext_idle_boot(dcp);
+	if (ret)
+		goto out_fail;
 
 	ret = dcp_v27_ext_idle_reopen_sessions(dcp);
 	if (ret)
+		goto out_fail;
+
+	dev_dbg(dcp->dev, "dcpext idle: V27 wake cycled coprocessor\n");
+	return 0;
+
+out_fail:
+	s->cycle_failed = true;
+	return ret;
+}
+
+static int dcp_v27_ext_idle_wake(struct apple_dcp *dcp)
+{
+	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	int ret;
+
+	if (!s || !dcp->s2r_dcp_dart || !dcp->s2r_disp_dart)
+		return -ENODEV;
+
+	ret = dcp_v27_ext_idle_boot(dcp);
+	if (ret)
 		return ret;
+
+	ret = dcp_v27_ext_idle_reopen_sessions(dcp);
+	if (ret)
+		goto out_fail;
+	s->cycle_failed = false;
 	s->ext_torn = false;
 	s->ext_pipe = READ_ONCE(dcp->pipe_enabled_h17p);
-	ret = dcp_v27_ext_wake_calls(s, false);
+	ret = dcp_v27_ext_wake_calls(s, DCP_V27_EXT_WAKE_IDLE);
 	if (!ret)
 		ret = iomfb_queue_settle(dcp, msecs_to_jiffies(1000));
 	if (ret)
-		return ret;
+		goto out_fail;
 	dcp_v27_ext_idle_set_closed(dcp, false);
 	return 0;
+
+out_fail:
+	if (!READ_ONCE(dcp->s2r_fw_down) && dcp->ext_idle_power == DCP_EXT_POWER_ON) {
+		dcp_v27_ext_idle_mailbox_stop(dcp);
+		dcp_v27_ext_idle_drain_endpoints(dcp);
+		dcp_s2r_cpu_stop(dcp);
+		WRITE_ONCE(dcp->s2r_fw_down, true);
+	}
+	return ret;
 }
 
 /*

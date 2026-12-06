@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by dcp.c to exercise probe's firmware admission without hardware. */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 static void dcp_firmware_13_5_compat(struct kunit *test)
@@ -701,27 +702,40 @@ struct dcp_test_v27_wake_ctx {
 	struct apple_dcp dcp;
 	struct dcp_v27_sleep sleep;
 	int a500_ret;
+	int round_ret;
 	int again_ret;
 	int a489_ret;
 	int a484_ret;
 	int a115_ret;
 	unsigned int a500_calls;
 	unsigned int round_calls;
+	unsigned int idle_cycle_calls;
+	enum dcp_v27_ext_wake_mode last_round_mode;
 	unsigned int a489_calls;
 	unsigned int a484_calls;
 	unsigned int a115_calls;
 };
 
 static unsigned long dcp_test_v27_ext_round_stub(struct apple_dcp *dcp,
-						 bool allow_cycle, int *err_out)
+						 enum dcp_v27_ext_wake_mode mode, int *err_out)
 {
 	struct dcp_test_v27_wake_ctx *ctx =
 		container_of(dcp, struct dcp_test_v27_wake_ctx, dcp);
 
 	ctx->round_calls++;
+	ctx->last_round_mode = mode;
 	if (err_out)
-		*err_out = 0;
+		*err_out = ctx->round_ret;
 	return 0;
+}
+
+static int dcp_test_v27_ext_idle_cycle_stub(struct apple_dcp *dcp)
+{
+	struct dcp_test_v27_wake_ctx *ctx =
+		container_of(dcp, struct dcp_test_v27_wake_ctx, dcp);
+
+	ctx->idle_cycle_calls++;
+	return ctx->round_ret;
 }
 
 static int dcp_test_iomfb_sleep_rpc_stub(struct apple_dcp *dcp, bool a500, bool on)
@@ -783,15 +797,20 @@ static void dcp_test_restore_ext_a500_again(void *data)
 static void dcp_test_reset_wake_ctx(struct dcp_test_v27_wake_ctx *ctx)
 {
 	ctx->a500_ret = 0;
+	ctx->round_ret = 0;
 	ctx->again_ret = 0;
 	ctx->a489_ret = 0;
 	ctx->a484_ret = 0;
 	ctx->a115_ret = 0;
 	ctx->a500_calls = 0;
 	ctx->round_calls = 0;
+	ctx->idle_cycle_calls = 0;
+	ctx->last_round_mode = DCP_V27_EXT_WAKE_SYSTEM;
 	ctx->a489_calls = 0;
 	ctx->a484_calls = 0;
 	ctx->a115_calls = 0;
+	ctx->sleep.cycle_failed = false;
+	ctx->sleep.closed = 0;
 }
 #endif
 
@@ -829,9 +848,10 @@ static void dcp_v27_ext_wake_transport_errors(struct kunit *test)
 
 	/* Full success issues the trailing A500 round when v27_ext_a500_again is set. */
 	dcp_test_reset_wake_ctx(ctx);
-	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, DCP_V27_EXT_WAKE_IDLE), 0);
 	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 2U);
 	KUNIT_EXPECT_EQ(test, ctx->round_calls, 2U);
+	KUNIT_EXPECT_EQ(test, (int)ctx->last_round_mode, (int)DCP_V27_EXT_WAKE_IDLE);
 	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->a115_calls, 1U);
@@ -839,9 +859,20 @@ static void dcp_v27_ext_wake_transport_errors(struct kunit *test)
 	/* Early bail if the opening A500 RPC fails. */
 	dcp_test_reset_wake_ctx(ctx);
 	ctx->a500_ret = -ETIMEDOUT;
-	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, DCP_V27_EXT_WAKE_IDLE),
+			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->round_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a115_calls, 0U);
+
+	/* Early bail if the opening mid-wake round/cycle fails. */
+	dcp_test_reset_wake_ctx(ctx);
+	ctx->round_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, DCP_V27_EXT_WAKE_IDLE), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->round_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 0U);
 	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 0U);
 	KUNIT_EXPECT_EQ(test, ctx->a115_calls, 0U);
@@ -849,7 +880,7 @@ static void dcp_v27_ext_wake_transport_errors(struct kunit *test)
 	/* A489 failure propagates and skips the trailing A500 round. */
 	dcp_test_reset_wake_ctx(ctx);
 	ctx->a489_ret = -EIO;
-	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), -EIO);
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, DCP_V27_EXT_WAKE_IDLE), -EIO);
 	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 1U);
@@ -858,17 +889,64 @@ static void dcp_v27_ext_wake_transport_errors(struct kunit *test)
 	/* A115 failure propagates and skips the trailing A500 round. */
 	dcp_test_reset_wake_ctx(ctx);
 	ctx->a115_ret = -ETIMEDOUT;
-	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, DCP_V27_EXT_WAKE_IDLE),
+			-ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->a489_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->a484_calls, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->a115_calls, 1U);
 
+	/* Trailing A500 failure propagates and skips the second round. */
+	dcp_test_reset_wake_ctx(ctx);
+	ctx->again_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, DCP_V27_EXT_WAKE_IDLE),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->round_calls, 1U);
+
 	/* Strict idle wake does not ignore -EREMOTEIO from A484. */
 	dcp_test_reset_wake_ctx(ctx);
 	ctx->a484_ret = -EREMOTEIO;
-	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, false), -EREMOTEIO);
+	KUNIT_EXPECT_EQ(test, dcp_v27_ext_wake_calls(&ctx->sleep, DCP_V27_EXT_WAKE_IDLE),
+			-EREMOTEIO);
 	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+
+	/* Runtime idle wake dispatches the mid-wake RTKit cycle; rollback does not. */
+	kunit_deactivate_static_stub(test, dcp_v27_ext_round);
+	kunit_activate_static_stub(test, dcp_v27_ext_idle_cycle,
+				   dcp_test_v27_ext_idle_cycle_stub);
+	ctx->dcp.sleep_v27 = &ctx->sleep;
+	dcp_test_reset_wake_ctx(ctx);
+	{
+		bool saved_cycles = v27_ext_cycles;
+		bool saved_rounds = v27_ext_rounds;
+		int round_err = 0;
+
+		v27_ext_cycles = true;
+		v27_ext_rounds = false;
+		KUNIT_EXPECT_EQ(test,
+				dcp_v27_ext_round(&ctx->dcp, DCP_V27_EXT_WAKE_IDLE, &round_err),
+				0UL);
+		KUNIT_EXPECT_EQ(test, round_err, 0);
+		KUNIT_EXPECT_EQ(test, ctx->idle_cycle_calls, 1U);
+
+		ctx->round_ret = -ETIMEDOUT;
+		KUNIT_EXPECT_EQ(test,
+				dcp_v27_ext_round(&ctx->dcp, DCP_V27_EXT_WAKE_IDLE, &round_err),
+				0UL);
+		KUNIT_EXPECT_EQ(test, round_err, -ETIMEDOUT);
+		KUNIT_EXPECT_EQ(test, ctx->idle_cycle_calls, 2U);
+
+		round_err = 0;
+		KUNIT_EXPECT_EQ(test,
+				dcp_v27_ext_round(&ctx->dcp, DCP_V27_EXT_WAKE_ROLLBACK,
+						  &round_err),
+				0UL);
+		KUNIT_EXPECT_EQ(test, round_err, 0);
+		KUNIT_EXPECT_EQ(test, ctx->idle_cycle_calls, 2U);
+		v27_ext_rounds = saved_rounds;
+		v27_ext_cycles = saved_cycles;
+	}
 #else
 	kunit_skip(test, "CONFIG_APPLE_SOC_SLEEP disabled");
 #endif
