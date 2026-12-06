@@ -177,14 +177,15 @@ impl Graph {
             context.vm(),
             TA_BYTES..TA_BYTES + FRAGMENT_BYTES,
         )?) };
-        // Firmware-cached G17 lines are not coherent with host stores and cannot be flushed, so
+        // Firmware-cached G17 lines are not coherent with host stores and have no targeted flush, so
         // the host never stores to a cached line the firmware may hold. On G17P the queue
         // records are cached: the host writes each record below, and its work slot before the
         // graph's first kick (`Memory::bind_work_slot`), never after a kick named it; another
         // context gets its own graph rather than a retargeted one. The firmware's copy of every
-        // host word is then the value in memory. The pool retains cached queue records until
-        // firmware stop and falls back to uncached allocations once full. The pointer blocks,
-        // job list and item rings stay uncached, as does the whole object on M5.
+        // host word is then the value in memory. The pool reuses cached queue records only after
+        // a scheduler release published after their return was consumed, which flushes the
+        // firmware data cache. The pointer blocks, job list and item rings stay uncached, as
+        // does the whole object on M5.
         let mut queues = pool.allocate(
             alloc,
             Family::QueueState,
