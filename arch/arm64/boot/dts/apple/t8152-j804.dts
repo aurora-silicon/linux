@@ -129,6 +129,7 @@
 
 &smc {
 	status = "okay";
+	apple,notifications;
 
 	/* Power off (MBSE = off1) and restart (MBSE = phra). */
 	smc_reboot: reboot {
