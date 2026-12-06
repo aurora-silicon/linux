@@ -271,6 +271,8 @@ pub(crate) struct Power {
     last_decision: Option<(u32, u32, u32, u32, u32, Option<Error>)>,
     /// The ceiling was below the top state at the last decision (startup holds it low).
     throttled: bool,
+    /// `decisions` when the ceiling last left the top state.
+    decisions_at_throttle: u64,
     pub(crate) utilization: policy::Governor,
 }
 
@@ -314,6 +316,7 @@ impl Power {
             decisions: 0,
             last_decision: None,
             throttled: true,
+            decisions_at_throttle: 0,
             utilization: policy::Governor::new(),
         })
     }
@@ -503,6 +506,7 @@ impl Firmware {
             if self.power.throttled != throttled {
                 self.power.throttled = throttled;
                 if throttled {
+                    self.power.decisions_at_throttle = self.power.decisions;
                     dev_info!(
                         self.dev(),
                         "M4 cooling: ceiling S{} below the top S{} at {} mC\n",
@@ -516,7 +520,7 @@ impl Firmware {
                         "M4 cooling: back at the top S{} at {} mC after {} decisions\n",
                         limit,
                         self.power.temperature_mc,
-                        self.power.decisions
+                        self.power.decisions - self.power.decisions_at_throttle
                     );
                 }
             }
