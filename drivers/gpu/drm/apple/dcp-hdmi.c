@@ -143,6 +143,9 @@ static void dcp_hdmi_work(struct work_struct *work)
 
 	if ((!pulse && !poll) || READ_ONCE(hdmi->unsupported))
 		return;
+	/* HPD-AB: macOS never forwards converter IRQ_HPD on the fixed HDMI port. */
+	if (dcp_fixed_hdmi_pcon(dcp))
+		return;
 	/* The link rate can be set before the connection is marked up. */
 	if (!dcp_hdmi_link_up(dcp))
 		goto next;
