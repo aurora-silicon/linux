@@ -338,7 +338,10 @@ static void t6050_aop_test_corrupt_published_rx_ring_rejected(struct kunit *test
 }
 
 struct t6050_aop_reinit_ctx {
+	struct kunit *test;
 	struct t6050_aop *aop;
+	struct completion started;
+	atomic_t writes;
 	u64 tx_a, tx_b;
 	u64 rx_a, rx_b;
 };
@@ -353,12 +356,17 @@ static int t6050_aop_reinit_writer_fn(void *data)
 	struct t6050_aop_reinit_ctx *ctx = data;
 	bool alt = false;
 
+	/* Attach to the KUnit test so AFK_INIT_RX hits the static send stub. */
+	current->kunit_test = ctx->test;
 	while (!kthread_should_stop()) {
 		t6050_aop_recv(ctx->aop, AOP_EP_FIRST, alt ? ctx->tx_b : ctx->tx_a);
 		t6050_aop_recv(ctx->aop, AOP_EP_FIRST, alt ? ctx->rx_b : ctx->rx_a);
+		if (atomic_inc_return(&ctx->writes) == 1)
+			complete(&ctx->started);
 		alt = !alt;
 		cond_resched();
 	}
+	current->kunit_test = NULL;
 	return 0;
 }
 
@@ -395,7 +403,10 @@ static void t6050_aop_test_ring_reinit_no_torn_view(struct kunit *test)
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->test = test;
 	ctx->aop = aop;
+	init_completion(&ctx->started);
+	atomic_set(&ctx->writes, 0);
 	ctx->tx_a = FIELD_PREP(AFK_TYPE, AFK_INIT_TX) |
 		    FIELD_PREP(AFK_RING_OFFSET, 0x000 >> AFK_BLOCK_SHIFT) |
 		    FIELD_PREP(AFK_RING_SIZE, 0x400 >> AFK_BLOCK_SHIFT);
@@ -426,12 +437,18 @@ static void t6050_aop_test_ring_reinit_no_torn_view(struct kunit *test)
 			0);
 	wake_up_process(task);
 
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&ctx->started,
+						    msecs_to_jiffies(5000)),
+			0UL);
+
 	for (i = 0; i < 4000; i++) {
 		KUNIT_ASSERT_EQ(test, t6050_aop2_view_tx(aop, r, &v), 0);
 		KUNIT_ASSERT_EQ(test, t6050_aop2_view_rx(aop, r, &v), 0);
 		if (!(i & 63))
 			cond_resched();
 	}
+	KUNIT_EXPECT_GT(test, atomic_read(&ctx->writes), 0);
 }
 
 /* The 8-bit wake answer code wraps cleanly from 0xff to 0x00. */
