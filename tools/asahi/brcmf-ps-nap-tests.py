@@ -57,11 +57,17 @@ typedef int32_t s32; typedef uint32_t u32;
 #define GFP_KERNEL 0
 #define PM_OFF 0
 #define PM_FAST 2
+#define BRCMF_C_UP 2
+#define BRCMF_C_DOWN 3
+#define BRCMF_C_GET_PM 85
 #define BRCMF_C_SET_PM 86
 #define NL80211_IFTYPE_STATION 2
 #define NL80211_IFTYPE_P2P_CLIENT 8
 #define BRCMF_FEAT_WOWL_ARP_ND 1
 #define BRCMF_E_PFN_NET_FOUND 71
+#define BRCMF_VIF_STATUS_READY 2
+#define BRCMF_VIF_STATUS_CONNECTING 5
+#define WLAN_STATUS_AUTH_TIMEOUT 16
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); abort(); } } while (0)
 #include <stdlib.h>
 
@@ -86,7 +92,13 @@ static bool cancel_delayed_work_sync(struct delayed_work *dw)
 
 struct net_device_stats { unsigned long rx_packets, tx_packets; };
 struct wireless_dev { int iftype; };
-struct brcmf_cfg80211_vif { struct wireless_dev wdev; bool ready; };
+struct completion { bool done; };
+struct brcmf_cfg80211_vif {
+	struct wireless_dev wdev;
+	unsigned long sme_state;
+	struct completion join_cancel_done;
+	bool join_canceling, join_reset;
+};
 struct brcmf_pub;
 struct net_device { struct net_device_stats stats; void *priv; struct wireless_dev *ieee80211_ptr; };
 struct brcmf_if { struct brcmf_pub *drvr; struct brcmf_cfg80211_vif *vif; struct net_device *ndev; int bsscfgidx; };
@@ -102,7 +114,15 @@ static struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) { return w->cfg
 static void *netdev_priv(struct net_device *n) { return n->priv; }
 static struct net_device *cfg_to_ndev(struct brcmf_cfg80211_info *c) { return c->pub->iflist[0]->ndev; }
 static struct brcmf_if *brcmf_get_ifp(struct brcmf_pub *p, int i) { return p->iflist[i]; }
-static bool check_vif_up(struct brcmf_cfg80211_vif *v) { return v->ready; }
+static bool test_bit(int n, const unsigned long *bits) { return *bits & (1UL << n); }
+static bool test_and_clear_bit(int n, unsigned long *bits)
+{
+	bool old = test_bit(n, bits);
+	*bits &= ~(1UL << n);
+	return old;
+}
+static bool check_vif_up(struct brcmf_cfg80211_vif *v)
+{ return test_bit(BRCMF_VIF_STATUS_READY, &v->sme_state); }
 
 /* Firmware model. */
 static int fw_pm = -1, fw_pm2 = 200, fw_writes, fw_fail, fw_bad;
@@ -121,11 +141,14 @@ static s32 brcmf_fil_iovar_int_set(struct brcmf_if *ifp, const char *name, u32 v
 }
 static s32 brcmf_fil_cmd_int_set(struct brcmf_if *ifp, u32 cmd, u32 v)
 { (void)ifp; if (cmd == BRCMF_C_SET_PM) fw_pm = v; return 0; }
+static s32 brcmf_fil_cmd_int_get(struct brcmf_if *ifp, u32 cmd, u32 *v)
+{ (void)ifp; CHECK(cmd == BRCMF_C_GET_PM); *v = fw_pm; return 0; }
 
 static int ups, downs;
 static struct brcmf_ps_nap *nap_seen;
 static void run_work(struct delayed_work *dw);
-static s32 __brcmf_cfg80211_up(struct brcmf_if *ifp) { ifp->vif->ready = true; ups++; return 0; }
+static s32 __brcmf_cfg80211_up(struct brcmf_if *ifp)
+{ ifp->vif->sme_state |= 1UL << BRCMF_VIF_STATUS_READY; ups++; return 0; }
 static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
 {
 	/* The sampler must be idle before the teardown touches the firmware. */
@@ -134,13 +157,20 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
 	/* A stale sampler instance firing now must not write. */
 	nap_seen->work.work.fn(&nap_seen->work.work);
 	CHECK(!nap_seen->work.pending);
-	ifp->vif->ready = false;
+	ifp->vif->sme_state &= ~(1UL << BRCMF_VIF_STATUS_READY);
 	in_teardown = false;
 	downs++;
 	return 0;
 }
 
 /* Resume stubs. */
+static void reinit_completion(struct completion *c) { c->done = false; }
+static bool brcmf_join_canceling(struct brcmf_cfg80211_vif *v) { return v->join_canceling; }
+static void brcmf_set_join_canceling(struct brcmf_cfg80211_vif *v, bool b)
+{ v->join_canceling = b; }
+struct cfg80211_connect_resp_params { int status; };
+static void cfg80211_connect_done(struct net_device *n, struct cfg80211_connect_resp_params *r, int g)
+{ (void)n; (void)r; (void)g; CHECK(false); }
 static void cfg80211_report_wowlan_wakeup(void *w, void *r, int g) { (void)w; (void)r; (void)g; }
 static int lpas_restores;
 static int brcmf_restore_lpas(struct brcmf_cfg80211_info *c, struct brcmf_if *i)

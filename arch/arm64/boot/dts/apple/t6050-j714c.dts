@@ -215,7 +215,8 @@
  * 107 their shutdown line.
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 25>, <108 113>;
+	/* AP pin 138 is the Touch ID sensor's data-ready interrupt (t6050-touchid.dtsi). */
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 30>, <139 82>;
 };
 
 /*
@@ -333,6 +334,10 @@
 };
 
 #include "t6050-peripherals.dtsi"
+
+/* Touch ID: the SEP and the Mesa sensor, with this Mac's own calibration and root key */
+#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j714c.bin", "apple/msrk-j714c.bin"
+#include "t6050-touchid.dtsi"
 #include "t6050-media.dtsi"
 
 /*
@@ -389,6 +394,8 @@
 #include "t6050-max-pmp-tunables.dtsi"
 
 #include "t6050-max-atc2.dtsi"
+
+#include "t6050-magsafe.dtsi"
 
 /* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
 &ps_i2c3 {
@@ -537,4 +544,14 @@
 /* The LSTX pins of the three routers: 77 (acio0), 79 (acio1) and 81 (acio2) */
 &pinctrl_aop {
 	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
+};
+
+/* macOS offers High Power mode on this machine */
+&clpc {
+	apple,high-power-mode;
+	apple,low-power-smc-notice;
+};
+
+&aop_accel {
+	label = "accel-base";
 };

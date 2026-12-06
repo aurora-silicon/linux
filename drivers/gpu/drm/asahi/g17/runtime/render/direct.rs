@@ -10,7 +10,7 @@
 //! and the doorbell. While the pair is lent, the event worker skips it, so no
 //! retirement can complete its commands or their free-list references.
 
-use super::super::{Backend, DeferredBatch};
+use super::super::{Backend, PublicationBatch};
 use super::observe::FastRenderOutcome;
 use crate::g17::{
     job::Packet,
@@ -37,6 +37,8 @@ pub(in crate::g17::runtime) struct Loan {
     fragment_compute:
         [crate::g17::fw::kick::KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
     fragment_compute_count: usize,
+    /// `Registry::sibling_render_in_flight` when the pair was lent.
+    sibling_in_flight: bool,
 }
 
 enum DirectTarget {
@@ -51,7 +53,6 @@ struct DirectHost<'a> {
     port: &'a Port,
     render: Option<MutexGuard<'a, ()>>,
     m5_outer: Option<MutexGuard<'a, Option<(u32, u64, u64)>>>,
-    m5_claim: Option<&'a mut crate::g17::initdata::OuterClaim>,
     target: DirectTarget,
     generation: u64,
     activation: Option<(u16, u64)>,
@@ -129,6 +130,32 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
             }
         }
     }
+    fn advance_host_only_pair(
+        &mut self,
+        priority: u8,
+        fragment: &crate::g17::fw::channels::WorkSlot,
+        tiling: &crate::g17::fw::channels::WorkSlot,
+        previous_published: u64,
+        commit: impl FnOnce() -> Result,
+    ) -> Result<Option<[u32; 2]>> {
+        let DirectTarget::M5(room) = &self.target else {
+            return Err(EINVAL);
+        };
+        if priority != room.priority() {
+            return Err(EINVAL);
+        }
+        let render = self.render.as_ref().ok_or(EIO)?;
+        let m5_outer = self.m5_outer.as_ref().ok_or(EIO)?;
+        self.port.advance_m5_render_pair(
+            render,
+            m5_outer,
+            room,
+            fragment,
+            tiling,
+            previous_published,
+            commit,
+        )
+    }
     fn publish_configuration_pair(
         &mut self,
         _priority: u8,
@@ -166,9 +193,8 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
                 }
                 let render = self.render.as_ref().ok_or(EIO)?;
                 let m5_outer = self.m5_outer.as_ref().ok_or(EIO)?;
-                let claim = self.m5_claim.as_deref_mut().ok_or(EIO)?;
                 self.port
-                    .expose_m5_render_pair(render, m5_outer, room, claim, next)
+                    .expose_m5_render_pair(render, m5_outer, room, next)
             }
         }
     }
@@ -188,6 +214,18 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
         // publication lock before mailbox I/O as well.
         self.render = None;
         self.port.notify(super::render_doorbell_message(m5, priority))
+    }
+    fn finish_host_only_pair(&mut self) -> Result {
+        let DirectTarget::M5(_) = &self.target else {
+            return Err(EINVAL);
+        };
+        let geometry = self.m5_outer.as_mut().ok_or(EIO)?;
+        if let Err(error) = self.port.note_m5_submission_history_locked(geometry, 2) {
+            pr_warn!("asahi: M5 submission history skipped: {:?}\n", error);
+        }
+        self.m5_outer = None;
+        self.render = None;
+        Ok(())
     }
     fn note_submission(&mut self) -> Result {
         // Counted, with full effort witnessed, before the pair was lent.
@@ -225,6 +263,14 @@ impl crate::g17::Firmware {
         // under either `wait_through[0]` or `tiling_wait_through[0]`) must fall back
         // to the device-mutex path.
         if self.queues.has_other_pair_dependencies(slot, owner, packet)? {
+            return Ok(None);
+        }
+        if self.queues.render.owner_parked_other_through(
+            owner,
+            usize::from(slot),
+            packet.order.wait_through[0],
+            packet.order.tiling_wait_through[0],
+        ) {
             return Ok(None);
         }
         let Ok(entry) = self.queues.render.entry_mut(slot) else {
@@ -366,6 +412,7 @@ impl crate::g17::Firmware {
             compute_count,
             fragment_compute,
             fragment_compute_count,
+            sibling_in_flight: self.queues.sibling_render_in_flight(slot, owner),
         }))
     }
 
@@ -428,7 +475,7 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         slot: u8,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Option<Result> {
         if packet.is_published()
             || packet.cancel_requested()
@@ -443,11 +490,11 @@ impl Backend {
             return None;
         }
         // Full effort is applied by the device-mutex path when it is not already.
-        if !port.note_submission() {
-            return None;
-        }
+        let started = port.begin_direct_submission()?;
+        let started_ns = started.started_ns();
+        let mut direct = Some(started);
         self.shared.note_submitter();
-        self.shared.note_gpu_activity();
+        self.shared.note_gpu_activity_at(started_ns);
         match packet.completion.work_state().ok()?.acquire(crate::g17::job::Engine::Render) {
             Ok(_) => {}
             Err(error) if error == EBUSY => return None,
@@ -471,14 +518,12 @@ impl Backend {
         };
         let mut activation = None;
         let mut recovery_started = false;
-        // Declared outside the publication closure so any unspent M5 outer claim drops
-        // after `m5_outer` and `render` are released (dropping an unspent claim can wake fences).
-        let mut m5_claim = None;
         let result = (|| {
             let pair = loan.pair.as_mut().ok_or(EIO)?;
             let alloc = Allocator {
                 dev: &dev,
                 uat: &loan.uat,
+                client: None,
             };
             pair.prepare(
                 &alloc,
@@ -492,8 +537,7 @@ impl Backend {
             }
             let m5_outer = m5.then(|| port.m5_outer_lock());
             let target = if let Some(guard) = m5_outer.as_ref() {
-                let (room, claim) = port.reserve_m5_render_locked(guard, priority)?;
-                m5_claim = Some(claim);
+                let room = port.observe_m5_render_locked(guard, priority)?;
                 DirectTarget::M5(room)
             } else {
                 DirectTarget::Legacy(port.observe_render_room(&render, priority)?.ok_or(EBUSY)?)
@@ -505,10 +549,12 @@ impl Backend {
             dependencies.fragment_compute[..loan.fragment_compute_count]
                 .copy_from_slice(&loan.fragment_compute[..loan.fragment_compute_count]);
             dependencies.fragment_compute_count = loan.fragment_compute_count;
+            dependencies.sibling_in_flight = loan.sibling_in_flight;
             if let Some(footprint) = packet.footprint.as_ref() {
                 dependencies.hazard_count = self.admission.publication_barriers(
                     self.owner,
                     slot,
+                    packet.order.sequence,
                     footprint,
                     packet.order.wait_through[0],
                     &mut dependencies.hazards,
@@ -518,7 +564,6 @@ impl Backend {
                 port,
                 render: Some(render),
                 m5_outer,
-                m5_claim: m5_claim.as_mut(),
                 target,
                 generation,
                 activation: None,
@@ -546,7 +591,6 @@ impl Backend {
             }
             Ok(())
         })();
-        drop(m5_claim);
         // The collector of the observation the return may owe, taken without waiting.
         let mut collector = None;
         let returned = {
@@ -554,6 +598,9 @@ impl Backend {
             match (*state).as_deref_mut() {
                 Some(firmware) => {
                     let returned = firmware.return_render(slot, &mut loan, activation, packet);
+                    // `return_render` restored `entry.pair` under the device mutex, so any
+                    // subsequent event pass sees the published work in `render_in_flight()`.
+                    direct.take();
                     let returned = match returned {
                         // A completion arrived while the pair was lent. The event pass it would
                         // request takes the device mutex from another CPU after this owner's
@@ -575,7 +622,15 @@ impl Backend {
                                 // Retired by the next pass's observation, like any completion.
                                 FastRenderOutcome::Fallback => self.shared.queue_event_records(),
                                 FastRenderOutcome::Rescan => self.shared.queue_poll(),
-                                FastRenderOutcome::Done | FastRenderOutcome::Idle => {}
+                                // If this synchronous retirement left no renders in flight,
+                                // wake an idle check in case an earlier event pass saw the
+                                // pair lent as active and left IDLE_WORK unarmed.
+                                FastRenderOutcome::Done => {
+                                    if !firmware.queues.render_in_flight() {
+                                        self.shared.queue_idle(0);
+                                    }
+                                }
+                                FastRenderOutcome::Idle => {}
                             })
                         }
                         Ok(false) => Ok(()),
@@ -599,6 +654,7 @@ impl Backend {
             }
         };
         self.shared.note_changed();
+        drop(direct);
         drop(lease);
         if recovery_started {
             self.shared.queue_events();

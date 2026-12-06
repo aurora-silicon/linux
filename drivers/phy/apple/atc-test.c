@@ -160,7 +160,8 @@ static void atcphy_test_usb3_validate_device(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), -EOPNOTSUPP);
 	atcphy->hw = &atcphy_hw_t8122;
-	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), -EOPNOTSUPP);
 	atcphy->hw = &atcphy_hw_t8103;
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_DP, 0, NULL), -EOPNOTSUPP);
@@ -603,6 +604,101 @@ static void atcphy_test_update_port_retry(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, atcphy->usb3_port_off);
 }
 
+/* Only a power-on still owed is retried, and not once the host is gone */
+static void atcphy_test_update_port_unowed(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_fixed_hub(test);
+	struct atcphy_test_steps *steps = atcphy_test_stub_steps(test);
+
+	/* No port held off: a root hub not bound yet leaves nothing to retry */
+	steps->pm_get_ret = -EAGAIN;
+	KUNIT_EXPECT_EQ(test, atcphy_test_update_dp(atcphy, TYPEC_DP_STATE_C), -EAGAIN);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g");
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* A port held off behind a root hub not bound yet is retried */
+	atcphy->usb3_port_off = true;
+	memset(steps->log, 0, sizeof(steps->log));
+	KUNIT_EXPECT_EQ(test, atcphy_test_update_dp(atcphy, TYPEC_DP_STATE_D), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy_test_run_retry(atcphy));
+	KUNIT_EXPECT_STREQ(test, steps->log, "gg");
+
+	/* until the host is gone: the next host powers its port itself */
+	steps->pm_get_ret = -ENODEV;
+	KUNIT_EXPECT_TRUE(test, atcphy_test_run_retry(atcphy));
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+	KUNIT_EXPECT_STREQ(test, steps->log, "ggg");
+	KUNIT_EXPECT_TRUE(test, atcphy->usb3_port_off);
+
+	/* A dead controller fails the power-on itself the same way */
+	steps->pm_get_ret = 0;
+	steps->mode_port_on = true;
+	steps->port_on_ret = -ESHUTDOWN;
+	memset(steps->log, 0, sizeof(steps->log));
+	KUNIT_EXPECT_EQ(test, atcphy_test_update_dp(atcphy, TYPEC_DP_STATE_D), 0);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g0m1");
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+}
+
+/* Post-sleep SuperSpeed reapply runs only when needed and skips unowed retries */
+static void atcphy_test_sleep_ss_up(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_fixed_hub(test);
+	struct atcphy_test_steps *steps = atcphy_test_stub_steps(test);
+
+	/* Dead sleep state: skip until recovered */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB2;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->sleep_ss_down = true;
+	atcphy->sleep_dead = true;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_TRUE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "");
+
+	/* Fallback to USB2 during restore: second attempt reapplies USB3 */
+	atcphy->sleep_dead = false;
+	steps->mode_port_on = true;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g0m1");
+	KUNIT_EXPECT_FALSE(test, atcphy->usb3_port_off);
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* Second attempt failing on mode configure does not schedule a USB retry */
+	memset(steps->log, 0, sizeof(steps->log));
+	atcphy->mode = APPLE_ATCPHY_MODE_USB2;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->sleep_ss_down = true;
+	steps->mode_port_on = false;
+	steps->mode_ret = -ETIMEDOUT;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g0m");
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* Second attempt failing before taking the port down leaves nothing to retry */
+	memset(steps->log, 0, sizeof(steps->log));
+	atcphy->usb3_port_off = false;
+	atcphy->sleep_ss_down = true;
+	steps->mode_ret = 0;
+	steps->pm_get_ret = -EAGAIN;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "g");
+	KUNIT_EXPECT_FALSE(test, atcphy_test_run_retry(atcphy));
+
+	/* Already in the target mode with PIPE routed: no mux update needed */
+	memset(steps->log, 0, sizeof(steps->log));
+	steps->pm_get_ret = 0;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	atcphy->sleep_ss_down = true;
+	atcphy_sleep_ss_up(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->sleep_ss_down);
+	KUNIT_EXPECT_STREQ(test, steps->log, "");
+}
+
 /* A mode the PHY cannot run is turned down before USB3 goes down for it */
 static void atcphy_test_update_unsupported(struct kunit *test)
 {
@@ -775,8 +871,12 @@ static void atcphy_test_stopped_power_off_common(struct kunit *test, bool dp)
 
 	KUNIT_ASSERT_NOT_NULL(test, phy);
 	phy_set_drvdata(phy, atcphy);
-	if (!dp)
+	if (dp) {
+		atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+	} else {
 		atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+		atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
+	}
 
 	/* The stopped controller can't acknowledge a lock, so none is asked for. */
 	test->priv = &requests;
@@ -1301,7 +1401,10 @@ static void atcphy_test_t8132_rpm_busy(struct kunit *test)
 }
 
 #ifdef CONFIG_SUSPEND
-/* An epoch with a host survives suspend-to-idle only; without one, or incomplete, never. */
+/*
+ * An epoch with DWC3 running, or in CIO mode with the domain held, survives
+ * suspend-to-idle only; without either, or incomplete, never.
+ */
 static void atcphy_test_t8132_system_suspend(struct kunit *test)
 {
 	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
@@ -1316,12 +1419,14 @@ static void atcphy_test_t8132_system_suspend(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
 	atcphy->mode_dirty = false;
 
-	/* Without a host, as in a USB3 device role, nothing holds the domain */
+	/* With DWC3 held in reset, nothing holds the domain */
 	atcphy->t8132_common_owned = true;
 	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, atcphy->t8132_suspended);
 
+	/* A running DWC3 does, as a host or as a device */
 	atcphy->host_active = true;
+	atcphy->dwc3_running = true;
 	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
 	KUNIT_EXPECT_TRUE(test, atcphy->t8132_suspended);
 	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
@@ -1330,6 +1435,111 @@ static void atcphy_test_t8132_system_suspend(struct kunit *test)
 	pm_suspend_target_state = PM_SUSPEND_MEM;
 	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
 	KUNIT_EXPECT_FALSE(test, atcphy->t8132_suspended);
+
+	/* In CIO mode, without DWC3, only a held domain survives suspend-to-idle */
+	atcphy->host_active = false;
+	atcphy->dwc3_running = false;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	/* Only the pointer is used: a held domain is never given up to genpd */
+	atcphy->pd_hold = atcphy->dev;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_hold_sleep);
+	scoped_guard(mutex, &atcphy->lock)
+		atcphy_pd_hold_release(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_released);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->t8132_suspended);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	pm_suspend_target_state = target;
+}
+
+static void atcphy_test_cio_pd_hold_eligibility(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+
+	atcphy->hw = &atcphy_hw_t8142;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+
+	atcphy->dp_only = true;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->dp_only = false;
+
+	atcphy->fixed_usb3 = true;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->fixed_usb3 = false;
+
+	atcphy->hw = &atcphy_hw_t8103;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->hw = &atcphy_hw_t8122;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->hw = &atcphy_hw_t6030;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+
+	atcphy->hw = &atcphy_hw_t8140;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->hw = &atcphy_hw_t8152;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+
+	atcphy->hw = &atcphy_hw_t8132;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->t8132_ss = true;
+	KUNIT_EXPECT_FALSE(test, atcphy_needs_pd_hold(atcphy));
+	atcphy->cio_tunables = true;
+	KUNIT_EXPECT_TRUE(test, atcphy_needs_pd_hold(atcphy));
+}
+
+static void atcphy_test_usb4_cio_pd_hold_suspend(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	suspend_state_t target = pm_suspend_target_state;
+
+	atcphy->hw = &atcphy_hw_t8142;
+	dev_set_drvdata(atcphy->dev, atcphy);
+
+	/* Without a hold device, CIO mode cannot arm pd_hold_sleep */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	/* With a hold device, s2idle in USB4/TBT keeps the domain held */
+	atcphy->pd_hold = atcphy->dev;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_hold_sleep);
+	scoped_guard(mutex, &atcphy->lock)
+		atcphy_pd_hold_release(atcphy);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_released);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	atcphy->mode = APPLE_ATCPHY_MODE_TBT;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_hold_sleep);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+
+	/* Non-CIO modes, deep sleep, and router-managed CIO sleep release it */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	atcphy->mode = APPLE_ATCPHY_MODE_USB4;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
+
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	atcphy->cio_sleep.prepared = true;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_hold_sleep);
 
 	pm_suspend_target_state = target;
 }
@@ -1408,7 +1618,7 @@ static void atcphy_test_t8132_restore_idle(struct kunit *test)
 	test->priv = &config;
 	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_record);
 	scoped_guard(mutex, &atcphy->lock)
-		atcphy_restore_after_pd_off(atcphy);
+		KUNIT_EXPECT_EQ(test, atcphy_restore_after_pd_off(atcphy), 0);
 
 	KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
 	KUNIT_EXPECT_EQ(test, config.calls, 0U);
@@ -1425,7 +1635,7 @@ static void atcphy_test_t8132_restore_idle(struct kunit *test)
 
 	/* Nothing to do once the state is back. */
 	scoped_guard(mutex, &atcphy->lock)
-		atcphy_restore_after_pd_off(atcphy);
+		KUNIT_EXPECT_EQ(test, atcphy_restore_after_pd_off(atcphy), 0);
 	KUNIT_EXPECT_EQ(test, config.calls, 0U);
 }
 
@@ -1438,13 +1648,96 @@ static void atcphy_test_t8132_restore_mode(struct kunit *test)
 	test->priv = &config;
 	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_record);
 	scoped_guard(mutex, &atcphy->lock)
-		atcphy_restore_after_pd_off(atcphy);
+		KUNIT_EXPECT_EQ(test, atcphy_restore_after_pd_off(atcphy), 0);
 
 	KUNIT_EXPECT_EQ(test, config.calls, 1U);
 	KUNIT_EXPECT_EQ(test, config.lane_requests, 1U);
 	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB2);
 	KUNIT_EXPECT_FALSE(test, readl(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN) &
 			   PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+}
+
+static int atcphy_test_configure_timeout(struct apple_atcphy *atcphy, enum atcphy_mode mode)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct atcphy_test_configure *config = test->priv;
+
+	lockdep_assert_held(&atcphy->lock);
+	config->calls++;
+	return -ETIMEDOUT;
+}
+
+static struct apple_atcphy *atcphy_test_alloc_t6030_pd_off(struct kunit *test,
+							   enum atcphy_mode mode,
+							   bool dp_only)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_powered_off(test);
+	void *core = kunit_kzalloc(test, ATCPHY_MISC + 4, GFP_KERNEL);
+	void *pipehandler = kunit_kzalloc(test, PIPEHANDLER_T8132_USB2_CONFIG + 4, GFP_KERNEL);
+	void *usb2phy = kunit_kzalloc(test, USB2PHY_MISCTUNE + 4, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, core);
+	KUNIT_ASSERT_NOT_NULL(test, pipehandler);
+	KUNIT_ASSERT_NOT_NULL(test, usb2phy);
+	atcphy->regs.core = (__force void __iomem *)core;
+	atcphy->regs.pipehandler = (__force void __iomem *)pipehandler;
+	atcphy->regs.usb2phy = (__force void __iomem *)usb2phy;
+	atcphy->hw = &atcphy_hw_t6030;
+	atcphy->dp_only = dp_only;
+	atcphy->mode = mode;
+	atcphy->pd_was_off = true;
+	dev_set_drvdata(atcphy->dev, atcphy);
+
+	return atcphy;
+}
+
+/*
+ * A failed PIPE park during T6030 cold restore must keep pd_was_off pending,
+ * avoid falsely recording DUMMY, and prevent DWC3 reset deassert from releasing
+ * the controller.
+ */
+static void atcphy_test_t6030_restore_pipe_park_fail(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t6030_pd_off(test, APPLE_ATCPHY_MODE_OFF,
+								     false);
+
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	writel(PIPEHANDLER_LOCK_EN, atcphy->regs.pipehandler + PIPEHANDLER_LOCK_ACK);
+
+	KUNIT_EXPECT_EQ(test, atcphy_dwc3_reset_deassert(&atcphy->rcdev, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_was_off);
+	KUNIT_EXPECT_TRUE(test, atcphy->pipe_pending);
+	KUNIT_EXPECT_NE(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_FALSE(test, atcphy->dwc3_running);
+	KUNIT_EXPECT_FALSE(test, readl(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN) &
+			   PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+}
+
+/*
+ * A failed mode replay during DP-only resume must preserve the target mode and
+ * pd_was_off, propagate the error, and replay the mode on the next restore.
+ */
+static void atcphy_test_t6030_restore_dp_mode_fail(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t6030_pd_off(test, APPLE_ATCPHY_MODE_DP,
+								     true);
+	struct atcphy_test_configure config = {};
+
+	test->priv = &config;
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_timeout);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, config.calls, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_DP);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_was_off);
+	KUNIT_EXPECT_TRUE(test, atcphy->pd_state_forgotten);
+
+	kunit_activate_static_stub(test, atcphy_configure, atcphy_test_configure_record);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, config.calls, 2U);
+	KUNIT_EXPECT_EQ(test, config.lane_requests, 1U);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_DP);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_was_off);
+	KUNIT_EXPECT_FALSE(test, atcphy->pd_state_forgotten);
 }
 
 static void atcphy_test_t8103_usb3_machine_scope(struct kunit *test)
@@ -1510,42 +1803,63 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
 	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8103);
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy1-t8112-capable");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
-	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8103");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
-	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
+	/* T8122 and T6030 use the same DT opt-in as T8103. */
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(&atcphy_hw_t8122, np, false));
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(&atcphy_hw_t6030, np, false));
 	/* Variants without state restoration never idle-power-off even if DT asks. */
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8152, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8152, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8103-legacy");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8122, np, false));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t6030, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8103-aon");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
 
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy0-t8132");
 	KUNIT_ASSERT_NOT_NULL(test, np);
 	of_node_put_kunit(test, np);
 	hw = atcphy_test_match_hw(test, np);
 	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8132);
-	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np));
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
 
-	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8103, NULL));
+	/* T6030 DP-only PHY attaches directly to ps_atc3_common under always-on ps_lw30. */
+	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	hw = atcphy_test_match_hw(test, np);
+	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t6030);
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, true));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, false));
+
+	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp-aon");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	hw = atcphy_test_match_hw(test, np);
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(hw, np, true));
+
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t8103, NULL, false));
+	KUNIT_EXPECT_FALSE(test, atcphy_can_idle_power_off(&atcphy_hw_t6030, NULL, true));
 }
 
 static struct kunit_case atcphy_mux_test_cases[] = {
@@ -1566,6 +1880,8 @@ static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_update_port_failure),
 	KUNIT_CASE(atcphy_test_update_port_owed),
 	KUNIT_CASE(atcphy_test_update_port_retry),
+	KUNIT_CASE(atcphy_test_update_port_unowed),
+	KUNIT_CASE(atcphy_test_sleep_ss_up),
 	KUNIT_CASE(atcphy_test_update_unsupported),
 	KUNIT_CASE(atcphy_test_update_port_taken),
 	KUNIT_CASE(atcphy_test_update_after_other),
@@ -1604,8 +1920,12 @@ static struct kunit_case atcphy_t8132_pm_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8132_rpm_hold),
 	KUNIT_CASE(atcphy_test_t8132_restore_idle),
 	KUNIT_CASE(atcphy_test_t8132_restore_mode),
+	KUNIT_CASE(atcphy_test_t6030_restore_pipe_park_fail),
+	KUNIT_CASE(atcphy_test_t6030_restore_dp_mode_fail),
 #ifdef CONFIG_SUSPEND
 	KUNIT_CASE(atcphy_test_t8132_system_suspend),
+	KUNIT_CASE(atcphy_test_cio_pd_hold_eligibility),
+	KUNIT_CASE(atcphy_test_usb4_cio_pd_hold_suspend),
 #endif
 	{}
 };
@@ -1837,6 +2157,8 @@ static void atcphy_test_cio_target_mode(struct kunit *test)
 	state.alt = &tbt;
 	state.mode = TYPEC_TBT_MODE;
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_TBT);
+	state.mode = TYPEC_STATE_SAFE;
+	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
 	state.alt = &dp;
 	state.mode = TYPEC_DP_STATE_D;
 	KUNIT_EXPECT_EQ(test, atcphy_cio_target_mode(&state), APPLE_ATCPHY_MODE_OFF);
@@ -1890,6 +2212,64 @@ static void atcphy_test_t8152_usb3_reversed_lanes(struct kunit *test)
 	atcphy_test_t8152_untouched(test, atcphy);
 }
 
+/* TBT uses both CIO lanes without a PIPE backend; USB4 and USB3 use PIPE. */
+static void atcphy_test_t8152_tbt_and_usb4_pipe(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+
+	atcphy->fixed_usb3 = false;
+	atcphy->cio_only = true;
+	KUNIT_EXPECT_TRUE(test, atcphy_cio_mode_uses_pipe(atcphy, APPLE_ATCPHY_MODE_USB3));
+	KUNIT_EXPECT_TRUE(test, atcphy_cio_mode_uses_pipe(atcphy, APPLE_ATCPHY_MODE_USB4));
+	KUNIT_EXPECT_FALSE(test, atcphy_cio_mode_uses_pipe(atcphy, APPLE_ATCPHY_MODE_TBT));
+	KUNIT_EXPECT_FALSE(test, atcphy_cio_mode_uses_pipe(atcphy, APPLE_ATCPHY_MODE_OFF));
+
+	writel(ACIOPHY_T8152_AON_LANE_CLAMP_EN, core + ACIOPHY_T8152_AON_LANE(0));
+	writel(ACIOPHY_T8152_AON_LANE_CLAMP_EN, core + ACIOPHY_T8152_AON_LANE(1));
+	writel(ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_CLAMP_EN,
+	       core + ACIOPHY_T8152_AON_SLEEP_CTRL2);
+	atcphy->swap_lanes = true;
+	atcphy_lanes_up_t8152(atcphy, APPLE_ATCPHY_MODE_TBT);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(0)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_CROSSBAR_T8103), 1U);
+}
+
+/* Pin D USB3 lane bring-up/teardown leaves the active DP lane and AUX bits intact. */
+static void atcphy_test_t8152_dp_usb3_lane(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+	u32 dp_aux_and_lane0 = ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_SMALL |
+			       ACIOPHY_T8152_AON_SLEEP_CTRL2_AUX_SLEEP_BIG |
+			       atcphy_test_t8152_lfps(0);
+
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	writel(ATCPHY_TEST_T8152_LANE0_UP, core + ACIOPHY_T8152_AON_LANE(0));
+	writel(ACIOPHY_T8152_AON_LANE_CLAMP_EN, core + ACIOPHY_T8152_AON_LANE(1));
+	writel(dp_aux_and_lane0, core + ACIOPHY_T8152_AON_SLEEP_CTRL2);
+
+	atcphy_cio_dp_usb3_lane_up(atcphy, 1);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(0)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_SLEEP_CTRL2),
+			dp_aux_and_lane0 | atcphy_test_t8152_lfps(1));
+
+	atcphy_cio_dp_usb3_lane_down(atcphy, 1);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(0)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ACIOPHY_T8152_AON_LANE_CLAMP_EN);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_SLEEP_CTRL2),
+			dp_aux_and_lane0);
+}
+
 /* The PHY is idle only as its power-up leaves it */
 static void atcphy_test_t8152_cio_idle(struct kunit *test)
 {
@@ -1909,6 +2289,58 @@ static void atcphy_test_t8152_cio_idle(struct kunit *test)
 	writel(0, core + stat);
 	writel(ATCPHY_MISC_RESET_N, core + ATCPHY_T8152_SYNC_RESET);
 	KUNIT_EXPECT_FALSE(test, atcphy_cio_idle(atcphy));
+}
+
+/*
+ * T8152 Type-C eUSB2 hotplug reset: leaves a live boot connection untouched,
+ * resets the eUSB2 PHY after a disconnect->reconnect cycle, and resets on
+ * initial attach when HOSTDISCONNECT is latched (port empty at boot).
+ */
+static void atcphy_test_t8152_usb2_hotplug_reset(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void *usb2phy_buf, *usb2evt_buf;
+	void __iomem *usb2phy;
+	void __iomem *usb2evt;
+	u32 sig_host = USB2PHY_SIG_HOST | USB2PHY_SIG_VBUSDET_FORCE_VAL |
+		       USB2PHY_SIG_VBUSDET_FORCE_EN;
+
+	usb2phy_buf = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	usb2evt_buf = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, usb2phy_buf);
+	KUNIT_ASSERT_NOT_NULL(test, usb2evt_buf);
+	usb2phy = (__force void __iomem *)usb2phy_buf;
+	usb2evt = (__force void __iomem *)usb2evt_buf;
+	atcphy->cio_only = true;
+	atcphy->regs.usb2phy = usb2phy;
+	atcphy->regs.usb2evt = usb2evt;
+	mutex_init(&atcphy->lock);
+
+	/* Live boot connection (HOSTDISCONNECT clear): no reset on initial orientation */
+	writel(USB2PHY_USBCTL_RUN, usb2phy + USB2PHY_USBCTL);
+	writel(sig_host, usb2phy + USB2PHY_SIG);
+	writel(1, usb2evt + USB2EVT_UTMI_CNT);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NORMAL), 0);
+	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL), 0U);
+
+	/* Unplug marks reset pending; replug re-initializes the eUSB2 PHY */
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NONE), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->usb2_need_reset);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_REVERSE), 0);
+	KUNIT_EXPECT_FALSE(test, atcphy->usb2_need_reset);
+	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_USBCTL) & USB2PHY_USBCTL_USB_MODE,
+			(u32)USB2PHY_USBCTL_RUN);
+	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_CTL), (u32)USB2PHY_CTL_APB_RESET_N);
+	KUNIT_EXPECT_EQ(test, readl(usb2phy + USB2PHY_SIG) & sig_host, sig_host);
+	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL),
+			(u32)(ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN));
+
+	/* First hotplug into a port that was empty at boot (HOSTDISCONNECT latched) */
+	writel(0, usb2evt + ATCPHY_EVT_USB2_CTL);
+	writel(sig_host | USB2PHY_SIG_HOSTDISCONNECT, usb2phy + USB2PHY_SIG);
+	KUNIT_EXPECT_EQ(test, atcphy_set_orientation(atcphy, TYPEC_ORIENTATION_NORMAL), 0);
+	KUNIT_EXPECT_EQ(test, readl(usb2evt + ATCPHY_EVT_USB2_CTL),
+			(u32)(ATCPHY_EVT_USB2_CTL_LOAD_CNT | ATCPHY_EVT_USB2_CTL_EVT_EN));
 }
 
 static int atcphy_test_t8152_lock_ok(struct apple_atcphy *atcphy)
@@ -1967,6 +2399,141 @@ static void atcphy_test_t8152_pipe_pending_rollback(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, atcphy_cio_in_mode(atcphy, APPLE_ATCPHY_MODE_OFF));
 }
 
+static int atcphy_test_t8152_lock_fail(struct apple_atcphy *atcphy)
+{
+	return -ETIMEDOUT;
+}
+
+/* Failed PIPE park in Pin D USB3 teardown must not power down the active USB3 lane. */
+static void atcphy_test_t8152_dp_usb3_stop_park_fail(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	void *pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+
+	KUNIT_ASSERT_NOT_NULL(test, pipehandler);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.pipehandler = (__force void __iomem *)pipehandler;
+	atcphy->host_active = true;
+	atcphy->dp_usb3_active = true;
+	atcphy->dp_usb3_lane = 1;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	atcphy->pipe_pending = true;
+
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	writel(ATCPHY_TEST_T8152_LANE0_UP, core + ACIOPHY_T8152_AON_LANE(1));
+
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock,
+				   atcphy_test_t8152_lock_fail);
+
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_usb3_stop(atcphy), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+}
+
+static int atcphy_test_t8152_pm_get_ok(struct apple_atcphy *atcphy,
+				       struct atcphy_usb3_pm *pm)
+{
+	return 0;
+}
+
+static int atcphy_test_t8152_port_off_fail(struct apple_atcphy *atcphy,
+					   struct atcphy_usb3_pm *pm)
+{
+	return -EIO;
+}
+
+static int atcphy_test_t8152_port_off_ok(struct apple_atcphy *atcphy,
+					 struct atcphy_usb3_pm *pm)
+{
+	return 1;
+}
+
+/* Failed SuperSpeed port-off in Pin D USB3 teardown must abort before parking or lane down. */
+static void atcphy_test_t8152_dp_usb3_stop_port_off_fail(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	void *pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+
+	KUNIT_ASSERT_NOT_NULL(test, pipehandler);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.pipehandler = (__force void __iomem *)pipehandler;
+	atcphy->host_active = true;
+	atcphy->dp_usb3_active = true;
+	atcphy->dp_usb3_lane = 1;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	writel(ATCPHY_TEST_T8152_LANE0_UP, core + ACIOPHY_T8152_AON_LANE(1));
+
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get,
+				   atcphy_test_t8152_pm_get_ok);
+	kunit_activate_static_stub(test, atcphy_usb3_port_off,
+				   atcphy_test_t8152_port_off_fail);
+
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_usb3_stop(atcphy), -EIO);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_T8152_AON_LANE(1)),
+			ATCPHY_TEST_T8152_LANE0_UP);
+}
+
+/* A partially rolled-back Pin D USB3 route must retry rather than return false success. */
+static void atcphy_test_t8152_dp_usb3_sync_partial_rollback_retry(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8152(test);
+	void __iomem *core = atcphy->regs.core;
+	void *pipehandler = kunit_kzalloc(test, 0x40, GFP_KERNEL);
+	u32 ctrl = ATCPHY_T8152_CFG_OFFSET + ATCPHY_POWER_CTRL;
+
+	KUNIT_ASSERT_NOT_NULL(test, pipehandler);
+	mutex_init(&atcphy->lock);
+	atcphy->regs.pipehandler = (__force void __iomem *)pipehandler;
+	atcphy->display_owned = true;
+	atcphy->dp_usb3_wanted = true;
+	atcphy->dp_lanes = 2;
+	atcphy->usb3_tunables = true;
+	atcphy->host_active = true;
+	atcphy->dp_usb3_active = true;
+	atcphy->dp_usb3_lane = 1;
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	atcphy->pipe_pending = true;
+
+	writel(ATCPHY_POWER_APB_RESET_N, core + ctrl);
+	writel(ATCPHY_TEST_T8152_LANE0_UP, core + ACIOPHY_T8152_AON_LANE(1));
+
+	kunit_activate_static_stub(test, atcphy_usb3_pm_get,
+				   atcphy_test_t8152_pm_get_ok);
+	kunit_activate_static_stub(test, atcphy_usb3_port_off,
+				   atcphy_test_t8152_port_off_ok);
+	kunit_activate_static_stub(test, atcphy_pipehandler_lock,
+				   atcphy_test_t8152_lock_fail);
+
+	/* Still failing lock must propagate error, never return 0. */
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_usb3_sync(atcphy), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_TRUE(test, atcphy->pipe_pending);
+
+	/* Once lock succeeds, retry completes the USB3 PIPE route cleanly. */
+	kunit_deactivate_static_stub(test, atcphy_pipehandler_lock);
+	writel(ACIOPHY_T8152_BIST_STATUS1_LN0_PHY_STATUS,
+	       core + ACIOPHY_T8152_BIST_STATUS1);
+
+	KUNIT_EXPECT_EQ(test, atcphy_cio_dp_usb3_sync(atcphy), 0);
+	KUNIT_EXPECT_TRUE(test, atcphy->dp_usb3_active);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_pending);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_USB3);
+}
+
 static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_lanes),
 	KUNIT_CASE(atcphy_test_t8152_no_tunables),
@@ -1976,8 +2543,14 @@ static struct kunit_case atcphy_t8152_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8152_lanes_bus_reset),
 	KUNIT_CASE(atcphy_test_cio_target_mode),
 	KUNIT_CASE(atcphy_test_t8152_usb3_reversed_lanes),
+	KUNIT_CASE(atcphy_test_t8152_tbt_and_usb4_pipe),
+	KUNIT_CASE(atcphy_test_t8152_dp_usb3_lane),
 	KUNIT_CASE(atcphy_test_t8152_cio_idle),
+	KUNIT_CASE(atcphy_test_t8152_usb2_hotplug_reset),
 	KUNIT_CASE(atcphy_test_t8152_pipe_pending_rollback),
+	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_park_fail),
+	KUNIT_CASE(atcphy_test_t8152_dp_usb3_stop_port_off_fail),
+	KUNIT_CASE(atcphy_test_t8152_dp_usb3_sync_partial_rollback_retry),
 	{}
 };
 
@@ -2065,7 +2638,11 @@ static void atcphy_test_t8103_dp_stop(struct kunit *test)
 			DP_PMA_BYTECLK_RESET, (u32)DP_PMA_BYTECLK_RESET);
 	KUNIT_EXPECT_EQ(test, readl(core + AUSPLL_CLKOUT_MASTER), 0U);
 	apb = readl(core + AUSPLL_APB_CMD_OVERRIDE);
-	KUNIT_EXPECT_EQ(test, FIELD_GET(AUSPLL_APB_CMD_OVERRIDE_CMD, apb), 3U);
+	{
+		u32 cmd = FIELD_GET(AUSPLL_APB_CMD_OVERRIDE_CMD, apb);
+
+		KUNIT_EXPECT_EQ(test, cmd, 3U);
+	}
 	KUNIT_EXPECT_EQ(test, apb & AUSPLL_APB_CMD_OVERRIDE_REQ, 0U);
 	atcphy_test_t8103_dp_expect_stopped(test, core, APPLE_ATCPHY_LANE_0, false);
 	atcphy_test_t8103_dp_expect_stopped(test, core, APPLE_ATCPHY_LANE_1, true);

@@ -48,10 +48,12 @@ description: >
   of the mode are powered up and the crossbar set between the common-a
   tunables and the others. A fixed-USB3 port is described by its core and
   pipehandler banks. A Type-C port is described by its core bank and, when
-  SuperSpeed USB3 switching is enabled, its pipehandler bank: its DisplayPort
-  alternate mode is driven by the display controller, which takes the PHY
-  through its DisplayPort PHY (PHY_TYPE_DP) and has the PHY's power domains
-  powered while it drives it, and its USB2 side is left to the bootloader.
+  SuperSpeed USB3 switching is enabled, its pipehandler bank, plus optional
+  usb2phy and usb2evt banks to re-synchronize the eUSB2 host PHY with its
+  external repeater on Type-C hotplug: its DisplayPort alternate mode is
+  driven by the display controller, which takes the PHY through its
+  DisplayPort PHY (PHY_TYPE_DP) and has the PHY's power domains powered while
+  it drives it.
 
 allOf:
   - $ref: /schemas/usb/usb-switch.yaml#
@@ -169,11 +171,15 @@ allOf:
                     PHY core with its power and reset block, which also holds
                     the USB controller's DARTs
                 - description: USB3 PIPE interface controls
+                - description: USB2 PHY specific controls
+                - description: USB2 UTMI event counter controls
             reg-names:
               minItems: 1
               items:
                 - const: core
                 - const: pipehandler
+                - const: usb2phy
+                - const: usb2evt
             power-domains:
               items:
                 - description: The ATC's USB_AON power state

@@ -73,12 +73,22 @@ static const struct dpavid_case dpavid_cases[] = {
 
 	/*
 	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx/PS186 converters
-	 * and the generic external DP classes (DCPDP13Service, DCPDPService),
-	 * with EPICUnit 0 and a bounded dynamic interface-id. AppleDCPDP2HDMI
-	 * and other classes stay refused.
+	 * and the generic external DP classes (DCPDP13Service, DCPDP2XService,
+	 * DCPDPService), with EPICUnit 0 and a bounded dynamic interface-id.
+	 * AppleDCPDP2HDMI and other classes stay refused.
 	 */
 	{ "v2 ep 0x28: DP13 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDP13Service", 0, 7, true },
+	{ "v2 ep 0x28: DP2X unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDP2XService", 0, 1, true },
+	{ "v2 ep 0x28: DP2X unit 1", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDP2XService", 1, 1, false },
+	{ "v2 ep 0x28: DP2X channel 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDP2XService", 0, 0, false },
+	{ "v2 ep 0x28: DP2X channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDP2XService", 0, 0x10000, false },
+	{ "v2 ep 0x2a: DP2X class", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "DCPDP2XService", 1, 1, false },
 	{ "v2 ep 0x28: DP2HDMI unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "AppleDCPDP2HDMI", 0, 1, false },
 	{ "v2 ep 0x28: MCDP29XX unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
@@ -166,8 +176,45 @@ static void dpavid_admission(struct kunit *test)
 			c->admitted);
 }
 
+struct dpavid_hdr_case {
+	const char *class;
+	bool hdr;
+};
+
+static const struct dpavid_hdr_case dpavid_hdr_cases[] = {
+	{ "DCPDP13Service", true },
+	{ "DCPDP2XService", true },
+	{ "DCPDPService", true },
+	{ "AppleDCPDP2HDMI", true },
+	{ "AppleDCPMCDP29XX", true },
+	{ "AppleDCPMCDP2900", true },
+	{ "AppleDCPPS186", true },
+	{ "AppleDCPPS190", true },
+	{ NULL, false },
+	{ "", false },
+	{ "AppleDCPPS19", false },
+	{ "AppleDCPPS1900", false },
+	{ "AppleDCPAgileCDIDPDisplay", false },
+	{ "AppleDCPDPDisplaySACController", false },
+};
+
+static void dpavid_hdr_case_desc(const struct dpavid_hdr_case *c, char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%s", c->class ? c->class : "(null)");
+}
+
+KUNIT_ARRAY_PARAM(dpavid_hdr, dpavid_hdr_cases, dpavid_hdr_case_desc);
+
+static void dpavid_hdr_class(struct kunit *test)
+{
+	const struct dpavid_hdr_case *c = test->param_value;
+
+	KUNIT_EXPECT_EQ(test, dcpavserv_hdr_class(c->class), c->hdr);
+}
+
 static struct kunit_case dpavid_test_cases[] = {
 	KUNIT_CASE_PARAM(dpavid_admission, dpavid_gen_params),
+	KUNIT_CASE_PARAM(dpavid_hdr_class, dpavid_hdr_gen_params),
 	{}
 };
 

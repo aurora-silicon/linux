@@ -83,10 +83,17 @@ def main():
         'ave-drv.c': ('ave_runtime_resume', 'ave_runtime_suspend', 'ave_suspend', 'ave_resume', 'ave_inject_wedge'),
     }
     code += '#define AVE_IRQ_RECHECK_MS 100\n#define AVE_WATCH_MS 25\n'
+    has_data_alias_helper = not args.ref or 'ave_fw_needs_data_alias(' in (src / 'ave-fw.c').read_text()
     for filename, names in groups.items():
         text = (src / filename).read_text()
         for name in names:
+            # The historical control predates the DATA alias helper and
+            # checks the alias inline instead.
+            if name == 'ave_fw_needs_data_alias' and not has_data_alias_helper:
+                continue
             code += function(text, name)
+    if has_data_alias_helper:
+        code += '#define TEST_AVE_DATA_ALIAS_HELPER 1\n'
     code += (here / 'recovery-test.c').read_text()
     with tempfile.TemporaryDirectory(prefix='ave-recovery-') as tmp:
         path = Path(tmp)

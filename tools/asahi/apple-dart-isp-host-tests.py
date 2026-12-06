@@ -188,6 +188,8 @@ struct apple_dart {
 	bool isp_host;
 	bool isp_sleep_lost;
 	bool full_errors;
+	bool cold_gen3_4level;
+	u32 cold_gen3_sids;
 	u32 save_err_irq_enable;
 	u32 save_tcr[256];
 	u32 save_ttbr[256][4];
