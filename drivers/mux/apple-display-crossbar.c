@@ -1689,9 +1689,10 @@ static int apple_dpxbar_suspend(struct device *dev)
 			continue;
 		if (xbar->enabled[i]) {
 			ret = t8142_link_down(xbar, i);
+			xbar->enabled[i] = false;
+			set_bit(i, &disabled);
 			if (ret)
 				break;
-			set_bit(i, &disabled);
 		}
 		set_bit(i, &released);
 	}
