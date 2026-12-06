@@ -164,6 +164,16 @@ struct apple_pmc {
 	unsigned int ap_dcs_vote;
 	/* Highest DCS floor held by a floor domain; protected by @lock. */
 	unsigned int dcs_floor;
+	/*
+	 * The AP agent's floor word as last asked for through
+	 * apple_pmc_floor_update(), and the highest floor held on each rail
+	 * other than DCS; protected by @lock. On T8132 the AP agent is also the
+	 * CLPC's, which rewrites the whole word on every sample: the word
+	 * carries the higher of the two on each rail, so neither undoes the
+	 * other.
+	 */
+	u32 ap_request;
+	unsigned int floor_level[APPLE_PMC_MAX_RAILS];
 	/* Power cost of each DCS state in mW, if a model is described. */
 	u32 dcs_power[APPLE_PMC_MAX_STATES];
 	struct delayed_work dcs_work;
@@ -412,37 +422,13 @@ static int __apple_pmc_floor_update(struct apple_pmc *pmc, unsigned int agent,
 	return ret;
 }
 
-/**
- * apple_pmc_floor_update() - update the perf-state floor of an agent
- * @dev: the PMC device
- * @agent: voter agent
- * @mask: bits of the floor word to change, see APPLE_PMC_RAIL_MASK()
- * @value: new value of the bits in @mask
- *
- * The floor only takes effect on rails where the agent's interface is
- * enabled.
- *
- * Context: Any context.
- * Return: 0 on success, -EINVAL if @agent is out of range, or -EIO if the
- * PMC did not accept the new floor.
- */
-int apple_pmc_floor_update(struct device *dev, unsigned int agent, u32 mask,
-			   u32 value)
+/* Caller holds pmc->lock. What apple_pmc_floor_update() asked of @rail. */
+static unsigned int apple_pmc_ap_request(struct apple_pmc *pmc,
+					 unsigned int rail)
 {
-	struct apple_pmc *pmc = apple_pmc_from_dev(dev);
-	unsigned long flags;
-	int ret;
-
-	if (!pmc || agent >= pmc->hw->agents)
-		return -EINVAL;
-
-	raw_spin_lock_irqsave(&pmc->lock, flags);
-	ret = __apple_pmc_floor_update(pmc, agent, mask, value);
-	raw_spin_unlock_irqrestore(&pmc->lock, flags);
-
-	return ret;
+	return (pmc->ap_request & APPLE_PMC_RAIL_MASK(rail)) >>
+	       APPLE_PMC_RAIL_SHIFT(rail);
 }
-EXPORT_SYMBOL_GPL(apple_pmc_floor_update);
 
 /*
  * Caller holds pmc->lock. The highest DCS state that the agents enabled on
@@ -464,6 +450,97 @@ static unsigned int apple_pmc_dcs_demand(struct apple_pmc *pmc)
 	return min(demand, hw->dcs_max);
 }
 
+/*
+ * Caller holds pmc->lock. Effective DCS state the AP's agent votes while a
+ * DCS limit is active: the highest of the other agents' demand, the DCS
+ * floors held and the AP agent's own request, capped by the limit.
+ */
+static unsigned int apple_pmc_dcs_limited_state(struct apple_pmc *pmc)
+{
+	const struct apple_pmc_hw *hw = pmc->hw;
+	unsigned int state = max3(apple_pmc_dcs_demand(pmc), pmc->dcs_floor,
+				  apple_pmc_ap_request(pmc, hw->dcs_rail));
+
+	return min_t(unsigned int, state, hw->dcs_max - pmc->dcs_state);
+}
+
+/*
+ * Caller holds pmc->lock. Adjust an AP agent floor write for held rail
+ * floors and any active DCS limit. Held floors keep each rail at least at
+ * their level; while a DCS limit is active, the DCS rail carries the capped
+ * effective vote (combining other agents' demand, held DCS floors and the
+ * caller's request) while @ap_request retains the uncapped request so
+ * release can restore it.
+ */
+static u32 apple_pmc_ap_adjust(struct apple_pmc *pmc, u32 mask, u32 value)
+{
+	unsigned int rail;
+
+	for (rail = 0; rail < pmc->hw->rails; rail++) {
+		u32 m = APPLE_PMC_RAIL_MASK(rail);
+		unsigned int cur, level;
+
+		if (!(mask & m))
+			continue;
+		cur = (value & m) >> APPLE_PMC_RAIL_SHIFT(rail);
+		if (rail == pmc->hw->dcs_rail) {
+			if (pmc->dcs_state)
+				level = apple_pmc_dcs_limited_state(pmc);
+			else
+				level = max(cur, pmc->dcs_floor);
+		} else {
+			level = max(cur, pmc->floor_level[rail]);
+		}
+		value = (value & ~m) | (level << APPLE_PMC_RAIL_SHIFT(rail));
+	}
+
+	return value;
+}
+
+/**
+ * apple_pmc_floor_update() - update the perf-state floor of an agent
+ * @dev: the PMC device
+ * @agent: voter agent
+ * @mask: bits of the floor word to change, see APPLE_PMC_RAIL_MASK()
+ * @value: new value of the bits in @mask
+ *
+ * The floor only takes effect on rails where the agent's interface is
+ * enabled. For the AP agent, a rail floor domain held on a rail keeps that
+ * rail at least at its level, and an active DCS cooling limit caps the
+ * effective DCS vote while retaining the caller's request until release.
+ *
+ * Context: Any context.
+ * Return: 0 on success, -EINVAL if @agent is out of range, or -EIO if the
+ * PMC did not accept the new floor.
+ */
+int apple_pmc_floor_update(struct device *dev, unsigned int agent, u32 mask,
+			   u32 value)
+{
+	struct apple_pmc *pmc = apple_pmc_from_dev(dev);
+	unsigned long flags;
+	int ret;
+
+	if (!pmc || agent >= pmc->hw->agents)
+		return -EINVAL;
+
+	raw_spin_lock_irqsave(&pmc->lock, flags);
+	if (agent == pmc->hw->ap_agent) {
+		u32 prev = pmc->ap_request;
+
+		pmc->ap_request = (prev & ~mask) | (value & mask);
+		value = apple_pmc_ap_adjust(pmc, mask, value);
+		ret = __apple_pmc_floor_update(pmc, agent, mask, value);
+		if (ret)
+			pmc->ap_request = prev;
+	} else {
+		ret = __apple_pmc_floor_update(pmc, agent, mask, value);
+	}
+	raw_spin_unlock_irqrestore(&pmc->lock, flags);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmc_floor_update);
+
 /* The DCS state the AP's agent votes for. */
 static unsigned int apple_pmc_ap_dcs_read(struct apple_pmc *pmc)
 {
@@ -476,19 +553,22 @@ static unsigned int apple_pmc_ap_dcs_read(struct apple_pmc *pmc)
 
 /*
  * Caller holds pmc->lock. Vote through the AP's agent for what the other
- * agents ask for and the DCS floors held, capped by the limit; without a
- * limit, the vote the AP's agent had before probe or the floors, if higher.
+ * agents ask for, the DCS floors held and what the agent's other user
+ * asked for, capped by the limit; without a limit, the highest of the vote
+ * the AP's agent had before probe, the floors and what the agent's other
+ * user asked for.
  * Like any other floor write, wait out a vote the PMC has not taken yet.
  */
 static int apple_pmc_dcs_vote(struct apple_pmc *pmc)
 {
 	const struct apple_pmc_hw *hw = pmc->hw;
-	unsigned int state = max(pmc->ap_dcs_vote, pmc->dcs_floor);
+	unsigned int state;
 
 	if (pmc->dcs_state)
-		state = min_t(unsigned int,
-			      max(apple_pmc_dcs_demand(pmc), pmc->dcs_floor),
-			      hw->dcs_max - pmc->dcs_state);
+		state = apple_pmc_dcs_limited_state(pmc);
+	else
+		state = max3(pmc->ap_dcs_vote, pmc->dcs_floor,
+			     apple_pmc_ap_request(pmc, hw->dcs_rail));
 
 	return __apple_pmc_floor_update(pmc, hw->ap_agent,
 					APPLE_PMC_RAIL_MASK(hw->dcs_rail),
@@ -727,6 +807,9 @@ static int apple_pmc_floor_apply(struct apple_pmc *pmc, unsigned int rail)
 		return apple_pmc_dcs_vote(pmc);
 	}
 
+	/* What the AP agent's other user asked for on this rail stays if higher. */
+	pmc->floor_level[rail] = level;
+	level = max(level, apple_pmc_ap_request(pmc, rail));
 	return __apple_pmc_floor_update(pmc, pmc->hw->ap_agent,
 					APPLE_PMC_RAIL_MASK(rail),
 					level << APPLE_PMC_RAIL_SHIFT(rail));
