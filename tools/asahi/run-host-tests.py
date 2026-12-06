@@ -506,6 +506,11 @@ ASAHI_TESTS = {
     'g17-compute-constructor-tests.py': [([], PASS)],
     'g17-m5-compute-poll-tests.py': [([], PASS)]
         + mutations('--mutation', ('poll-on-observed', 'poll-on-consumed'), []),
+    'g17-render-rescan-storm-tests.py': [([], PASS)]
+        + mutations('--mutation', ('never-clear-inflight', 'clear-before-grace',
+                                      'clear-while-stamp-waiting', 'clear-during-recovery'), []),
+    'g17-work-turn-domain-tests.py': [([], PASS)]
+        + mutations('--mutation', ('fixed-batch-limit', 'order-uses-returns', 'compute-work-queues-events'), []),
     'g17-compute-owed-stamp-tests.py': [([], PASS)]
         + mutations('--mutation', ('own-finished', 'no-retire-glue', 'retire-unchecked', 'no-expiry',
                                    'no-step-past', 'pop-owed', 'head-includes-owed', 'held-stamped-pops',

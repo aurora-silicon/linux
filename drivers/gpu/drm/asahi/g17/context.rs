@@ -332,9 +332,8 @@ pub(crate) struct Context {
     states: WorkStates,
     /// Signalled when a work state returns; publishers that found none wait on it.
     state_returns: Arc<super::availability::Availability>,
-    /// The domain refused compute publishers wait on; signalled with `state_returns` when the
-    /// admission turn moves on.
-    compute_returns: Arc<super::availability::Availability>,
+    /// Per-context domain signalled only when `order.turn` advances.
+    work_turn: Arc<super::availability::Availability>,
     /// The order in which this context's ioctls take work-state nodes.
     order: Arc<Mutex<Order>>,
     /// Woken when `order`'s turn moves after a submitter waited on a full order window.
@@ -376,7 +375,6 @@ impl Context {
         owner_pid: u32,
         policy: Policy,
         state_returns: Arc<super::availability::Availability>,
-        compute_returns: Arc<super::availability::Availability>,
         share: Option<super::exec_share::Use>,
         render_id: Option<RenderId>,
     ) -> Result<Self> {
@@ -484,7 +482,7 @@ impl Context {
                 None => WorkStates::new(),
             },
             state_returns,
-            compute_returns,
+            work_turn: super::availability::Availability::new()?,
             order,
             order_wait,
             work,
@@ -960,6 +958,14 @@ impl TestOrderWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorkStateBusy {
+    /// An older ordinal of this context has not yet acquired or left its work state.
+    Order,
+    /// All 63 work-state nodes of this context (or execution share) are currently in use.
+    Full,
+}
+
 /// Shared by all engines of one ioctl. Queued work initially consumes no node.
 pub(crate) struct WorkStateLease {
     context: Arc<Context>,
@@ -998,24 +1004,29 @@ impl WorkStateLease {
     /// The ioctl's node, taking one for `engine`'s admission if it has none yet. EBUSY: an older
     /// ioctl still waits for its node (see `identity::Order`), or no node may be taken now
     /// (see `identity::may_take`); an older ioctl's admission or a return lets it try again.
-    pub(crate) fn acquire(&self, engine: Engine) -> Result<u32> {
+    pub(crate) fn acquire_detailed(
+        &self,
+        engine: Engine,
+    ) -> Result<core::result::Result<u32, WorkStateBusy>> {
         let current = self.word();
         if current != FREE {
-            return Ok(current);
+            return Ok(Ok(current));
         }
         // The work-storage lock serializes the decision with this context's other
         // admissions, and with the other engine of this ioctl taking its node.
         let mut work = self.context.work.lock();
         let current = self.word();
         if current != FREE {
-            return Ok(current);
+            return Ok(Ok(current));
         }
         let mut order = self.context.order.lock();
         if !order.admits(self.ordinal) {
-            return Err(EBUSY);
+            return Ok(Err(WorkStateBusy::Order));
         }
         let engine = engine.index();
-        let candidate = self.context.states.allocate(engine).ok_or(EBUSY)?;
+        let Some(candidate) = self.context.states.allocate(engine) else {
+            return Ok(Err(WorkStateBusy::Full));
+        };
         if let Err(error) = work.initialize(candidate) {
             self.context.release_state(candidate, engine);
             return Err(error);
@@ -1026,11 +1037,21 @@ impl WorkStateLease {
         drop(order);
         drop(work);
         self.context.notify_turn(wake);
-        Ok(candidate)
+        Ok(Ok(candidate))
     }
-    /// The domain a publisher samples before acquire() and waits on after EBUSY.
+    pub(crate) fn acquire(&self, engine: Engine) -> Result<u32> {
+        match self.acquire_detailed(engine)? {
+            Ok(word) => Ok(word),
+            Err(_) => Err(EBUSY),
+        }
+    }
+    /// The domain signalled when a work-state node of this context is freed.
     pub(crate) fn returns(&self) -> &Arc<super::availability::Availability> {
         &self.context.state_returns
+    }
+    /// The per-context domain signalled when this context's `order.turn` advances.
+    pub(crate) fn turn_domain(&self) -> &Arc<super::availability::Availability> {
+        &self.context.work_turn
     }
     pub(crate) fn word(&self) -> u32 {
         self.word.load(Ordering::Acquire)
@@ -1137,11 +1158,10 @@ impl Context {
             self.state_returns.notify();
         }
     }
-    /// A refused publisher waits on its engine's domain. Bumping both once the turn moved past a
-    /// refusal means one that sampled before its refused acquire() never sleeps through it.
+    /// A refused publisher waits on this context's turn domain. Bumping it once the turn moves
+    /// past a refusal wakes only waiters of this context without polling the device event worker.
     fn pass_turn(&self) {
-        self.state_returns.notify();
-        self.compute_returns.notify();
+        self.work_turn.notify();
     }
     fn notify_turn(&self, wake: OrderWake) {
         if wake.publishers {

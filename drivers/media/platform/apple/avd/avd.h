@@ -503,6 +503,12 @@ int avd_vp9_kunit_error_done_preserves_last(bool *last_preserved,
 int avd_vp9_kunit_bad_tiles_preserves_state(int *run_ret,
 					    bool *fctx_preserved,
 					    bool *seg_preserved);
+bool avd_vp9_ref_scale_valid(u32 ref_w, u32 ref_h, u32 dst_w, u32 dst_h);
+int avd_vp9_kunit_bad_ref_preserves_state(u32 ref_w, u32 ref_h,
+					  u32 dst_w, u32 dst_h,
+					  int *run_ret,
+					  bool *fctx_preserved,
+					  bool *seg_preserved);
 const struct avd_coded_fmt_desc *avd_find_coded_fmt_desc(struct avd_ctx *ctx,
 							 u32 fourcc);
 enum avd_image_fmt avd_stored_image_fmt(struct avd_ctx *ctx,

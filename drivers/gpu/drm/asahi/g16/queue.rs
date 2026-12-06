@@ -265,8 +265,12 @@ impl Queue {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        let parsed =
-            command::parse_stream(bytes, self.cfg.num_clusters, self.cfg.gpu_generation)?;
+        let parsed = command::parse_stream(
+            bytes,
+            self.cfg.num_clusters,
+            self.cfg.gpu_generation,
+            self.cfg.supports_few_primitives,
+        )?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
@@ -283,6 +287,7 @@ impl Queue {
                 active_cores: self.active_cores,
                 render_scs: self.render_scs,
                 max_tile_buffer: self.cfg.max_tile_buffer,
+                supports_few_primitives: self.cfg.supports_few_primitives,
             },
             &mut self.proof,
         )?;
