@@ -108,7 +108,6 @@
 		apple,bw-doorbell = <&pmgr_dcpext0 1 6>;
 		apple,iomfb-surfaces = <0 0 1 0>;
 		apple,dcp-index = <1>;
-		apple,display-power = <&dcp_power>;
 		apple,connector-type = "USB-C";
 		/* Per route: the ATC the DPTX drives, and the crossbar source. */
 		apple,typec-dptx-phys = <0 1>;
@@ -231,10 +230,6 @@
 	apple,ps-wr-dis-bit = <15>;
 	apple,dma-range = <0x100 0x0 0x10 0x0>;
 	power-domains = <&ps_dispext0_cpu>;
-};
-
-&dcpext1 {
-	apple,display-power = <&dcp_power>;
 };
 
 / {
