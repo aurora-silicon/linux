@@ -738,8 +738,10 @@ static void sart_test_concurrent_remove_add_race(struct kunit *test)
 
 	deadline = ktime_add_ms(ktime_get(), 500);
 	while (!atomic_read(&rctx->in_get_entry) &&
-	       ktime_before(ktime_get(), deadline))
+	       ktime_before(ktime_get(), deadline)) {
+		cond_resched();
 		cpu_relax();
+	}
 	KUNIT_ASSERT_EQ(test, atomic_read(&rctx->in_get_entry), 1);
 
 	main_rm_ret = apple_sart_remove_allowed_region(sart, SART_TEST_PG(0x4000),
