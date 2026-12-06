@@ -943,7 +943,7 @@ impl Firmware {
         let pair = self.init.m5_work_pair(priority, &records[0], &records[1], cursors)?;
         pair.prepare();
         commit_accounting()?;
-        self.bridge.regs.submit_m5_work(submission)?;
+        self.port.submit_m5_work_held_with_outer(submission)?;
         publish_inner();
         Ok(if deferred { pair.next() } else { pair.publish() })
     }
@@ -969,7 +969,7 @@ impl Firmware {
         let stamp_word = self.init.stamp(records[0].qid)?;
         commit_accounting()?;
         core::sync::atomic::fence(Ordering::SeqCst);
-        self.bridge.regs.submit_m5_work(&submission)?;
+        self.port.submit_m5_work_held_with_outer(&submission)?;
         let powered = self.bridge.regs.m5_host_powered()?;
         core::sync::atomic::fence(Ordering::SeqCst);
         let frag_stamp = stamp_word.load(Ordering::Relaxed);
@@ -1176,6 +1176,7 @@ impl Firmware {
                 }
                 self.primary.state.shared.feed.end_busy_run();
                 self.apply_effort(0)?;
+                self.port.release_m5_gating()?;
                 None
             }
             power::IdleAction::Recheck(delay) => Some(delay),
@@ -3083,6 +3084,7 @@ impl Gpu {
         self.shared.disable_timer(&self.shared.governor);
         if let Some(firmware) = (*self.shared.state.lock()).as_deref_mut() {
             firmware.governor_restore();
+            let _ = firmware.port.release_m5_gating();
         }
         self.shared.actuators.lock().release();
         self.shared.disable_work(&self.shared.grow);

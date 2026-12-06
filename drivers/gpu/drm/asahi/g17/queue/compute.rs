@@ -2928,6 +2928,7 @@ pub(crate) trait Host {
     fn notify(&mut self, message: u64) -> Result;
     fn note_submission(&mut self) -> Result;
     fn submit_m5(&mut self, submission: &crate::g17::fw::m5::queue::HardwareSubmission) -> Result;
+    fn configure_m5(&mut self, submission: &crate::g17::fw::m5::queue::HardwareSubmission) -> Result;
 }
 
 impl Queue {
@@ -3653,7 +3654,7 @@ impl Queue {
             // doorbell alone installs the queue, as it did before.
             if let Err(error) = crate::g17::fw::m5::queue::HardwareSubmission::configure_compute(
                 self.qid(), self.kick.low_va(), policy.priority(),
-            ).and_then(|submission| host.submit_m5(&submission)) {
+            ).and_then(|submission| host.configure_m5(&submission)) {
                 pr_warn!("asahi: G17: M5 queue {} installs without its host-port configuration: {:?}\n",
                     self.qid(), error);
             }

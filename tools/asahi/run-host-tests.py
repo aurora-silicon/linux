@@ -609,6 +609,13 @@ ASAHI_TESTS = {
                                    'skip-epoch-check',
                                    'unconditional-changed-notify',
                                    'skip-generation-bump'), []),
+    'g17-m5-gating-hold-tests.py': [([], PASS)]
+        + mutations('--mutation', ('configure-uses-persistent-hold',
+                                   'transient-sets-held-flag',
+                                   'skip-sleep-entry-release',
+                                   'skip-sleep-drain-release',
+                                   'skip-wake-cache-clear',
+                                   'skip-idle-release'), []),
     'g17-host-only-render-kick-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-pre-stamp-check',
                                    'skip-post-stamp-check',
