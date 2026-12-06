@@ -1273,6 +1273,14 @@ static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *na
 	return -1;
 }
 
+static bool apple_smc_wake_reason_set(const struct apple_smc *smc,
+				      u64 record, const char *name)
+{
+	int bit = apple_smc_wake_reason_bit(smc, name);
+
+	return bit >= 0 && bit < 64 && (record & BIT_ULL(bit));
+}
+
 static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 {
 	return apple_rtkit_rx_irq(smc->rtk);
@@ -1427,8 +1435,9 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	}
 	/* Zero when nothing the SMC watches woke the AP: the PMU's RTC, for one. */
 	if (mbsw && !smc->sleep_policy)
-		apple_sleep_radio_at_wake(smc->wake_record &
-					  BIT_ULL(apple_smc_wake_reason_bit(smc, "wifibt")));
+		apple_sleep_radio_at_wake(apple_smc_wake_reason_set(smc,
+								    smc->wake_record,
+								    "wifibt"));
 	if (smc->sleep_policy) {
 		if (!ret) {
 			apple_smc_sleep_wait(smc->waka_at, smc->sleep_policy->waka_to_pmvc_us);
