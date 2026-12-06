@@ -277,6 +277,82 @@ static void macaudio_vlimit_deselected_owner_is_refused(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, t.ma->speaker_volume_unlocked);
 }
 
+/*
+ * Speaker BE triggers track active link IDs atomically across all 64 bits
+ * and drive lock_update_work until the last active speaker BE stops.
+ */
+struct macaudio_vlt_be {
+	struct snd_soc_dai_link link;
+	struct snd_soc_pcm_runtime rtd;
+	struct snd_pcm_substream sub;
+};
+
+static struct macaudio_vlt_be *macaudio_vlt_be_alloc(struct kunit *test,
+						     struct macaudio_snd_data *ma,
+						     unsigned int id, int stream)
+{
+	struct macaudio_vlt_be *be = kunit_kzalloc(test, sizeof(*be), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, be);
+	be->link.id = id;
+	be->rtd.dai_link = &be->link;
+	be->rtd.card = &ma->card;
+	be->sub.stream = stream;
+	be->sub.private_data = &be->rtd;
+	return be;
+}
+
+static void macaudio_vlimit_bes_active_bits(struct kunit *test)
+{
+	struct macaudio_pmt_pm t;
+	struct macaudio_link_props *props;
+	struct macaudio_vlt_be *lo, *hi, *cap;
+
+	macaudio_pmt_pm_card(test, &t);
+	INIT_WORK(&t.ma->lock_update_work, macaudio_vlimit_update_work);
+
+	props = kunit_kcalloc(test, 64, sizeof(*props), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, props);
+	props[3].is_speakers = true;
+	props[63].is_speakers = true;
+	t.ma->link_props = props;
+
+	lo = macaudio_vlt_be_alloc(test, t.ma, 3, SNDRV_PCM_STREAM_PLAYBACK);
+	hi = macaudio_vlt_be_alloc(test, t.ma, 63, SNDRV_PCM_STREAM_PLAYBACK);
+	cap = macaudio_vlt_be_alloc(test, t.ma, 3, SNDRV_PCM_STREAM_CAPTURE);
+
+	macaudio_pmt_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_pmt_ping(test, &t), 0);
+
+	/* Capture streams on a speaker BE do not touch bes_active. */
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&cap->sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&t.ma->bes_active), 0ULL);
+
+	/* Start low-index BE: sets bit 3 and enables timeout. */
+	KUNIT_ASSERT_EQ(test, macaudio_be_trigger(&lo->sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&t.ma->bes_active), BIT_ULL(3));
+	flush_work(&t.ma->lock_update_work);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_lock_timeout_enabled);
+
+	/* Start bit-63 BE: preserves bit 3 and sets the top bit via BIT_ULL. */
+	KUNIT_ASSERT_EQ(test, macaudio_be_trigger(&hi->sub, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&t.ma->bes_active),
+			BIT_ULL(3) | BIT_ULL(63));
+
+	/* Stopping bit-3 BE keeps bit 63 active and the timeout enabled. */
+	KUNIT_ASSERT_EQ(test, macaudio_be_trigger(&lo->sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&t.ma->bes_active), BIT_ULL(63));
+	flush_work(&t.ma->lock_update_work);
+	KUNIT_EXPECT_TRUE(test, t.ma->speaker_lock_timeout_enabled);
+
+	/* Stopping the last active BE clears bes_active and disables timeout. */
+	KUNIT_ASSERT_EQ(test, macaudio_be_trigger(&hi->sub, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_EQ(test, (u64)atomic64_read(&t.ma->bes_active), 0ULL);
+	flush_work(&t.ma->lock_update_work);
+	KUNIT_EXPECT_FALSE(test, t.ma->speaker_lock_timeout_enabled);
+	cancel_work_sync(&t.ma->lock_update_work);
+}
+
 static struct kunit_case macaudio_vlimit_cases[] = {
 	KUNIT_CASE(macaudio_vlimit_needs_the_selection),
 	KUNIT_CASE(macaudio_vlimit_deselected_owner_is_refused),
@@ -289,6 +365,7 @@ static struct kunit_case macaudio_vlimit_cases[] = {
 	KUNIT_CASE_SLOW(macaudio_vlimit_idle_holds_the_lease),
 	KUNIT_CASE(macaudio_vlimit_new_owner_pings_first),
 	KUNIT_CASE(macaudio_vlimit_without_safety),
+	KUNIT_CASE(macaudio_vlimit_bes_active_bits),
 	{}
 };
 

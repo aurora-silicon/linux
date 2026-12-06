@@ -429,6 +429,38 @@ static const struct apple_soc_cpufreq_info soc_t8132_info = {
 	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
 };
 
+/*
+ * T6030 uses 5-bit PS1 state IDs starting at 1 with lazy fast-switch
+ * verification and T8112-layout status readback. M3 uses CYC_OVRD CPU PD in
+ * cpuidle-apple, so cluster idle parking stays inert.
+ */
+static const struct apple_soc_cpufreq_info soc_t6030_info = {
+	.verify_transition = true,
+	.transition_timeout_us = 2000,
+	.min_pstate = 1,
+	.max_pstate = 31,
+	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
+	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8112,
+	.ps1_mask = APPLE_DVFS_CMD_PS1,
+	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
+};
+
+/*
+ * T6041 uses 5-bit PS1 state IDs starting at 1 with command-state readback,
+ * lazy fast-switch verification (enabling cluster idle parking), and
+ * T8112-layout status readback when unparked.
+ */
+static const struct apple_soc_cpufreq_info soc_t6041_info = {
+	.verify_transition = true,
+	.transition_timeout_us = 2000,
+	.min_pstate = 1,
+	.max_pstate = 31,
+	.cur_pstate_mask = APPLE_DVFS_STATUS_CUR_PS_T8112,
+	.cur_pstate_shift = APPLE_DVFS_STATUS_CUR_PS_SHIFT_T8112,
+	.ps1_mask = APPLE_DVFS_CMD_PS1,
+	.ps1_shift = APPLE_DVFS_CMD_PS1_SHIFT,
+};
+
 /* Command-state readback, not a measurement of the clock frequency. */
 static const struct apple_soc_cpufreq_info soc_t6050_info = {
 	.verify_transition = true,
@@ -456,6 +488,14 @@ static const struct of_device_id apple_soc_cpufreq_of_match[] __maybe_unused = {
 	{
 		.compatible = "apple,t8103-cluster-cpufreq",
 		.data = &soc_t8103_info,
+	},
+	{
+		.compatible = "apple,t6030-cluster-cpufreq",
+		.data = &soc_t6030_info,
+	},
+	{
+		.compatible = "apple,t6041-cluster-cpufreq",
+		.data = &soc_t6041_info,
 	},
 	{
 		.compatible = "apple,t8112-cluster-cpufreq",

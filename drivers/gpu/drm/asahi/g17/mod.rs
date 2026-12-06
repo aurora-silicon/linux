@@ -3101,6 +3101,10 @@ impl gpu::Gpu for Gpu {
         command::MAX_STREAM
     }
 
+    fn max_syncs(&self) -> usize {
+        crate::file::MAX_SYNCS_PER_SUBMISSION
+    }
+
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
         self.shared.feed.wait_hint()
     }
@@ -3176,6 +3180,9 @@ impl gpu::Gpu for Gpu {
         // The M5 command set reports it with M5_FEATURES.
         if !variant.m5_commands && variant.render_stage_prefixes {
             params.features |= crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+        }
+        if !variant.m5_commands && variant.max_tile_buffer >= command::TILE_BUFFER_48K {
+            params.features |= crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
         }
         if variant.render_ray_query {
             params.features |=

@@ -109,7 +109,11 @@ mod g17 {
 ''' + timeouts + r'''
     }
     pub(crate) mod preparation { pub(crate) ''' + queue_wait + r''' }
-    pub(crate) mod context { pub(crate) const RENDER_CHANNEL_PENDING: i32 = -1000; }
+    pub(crate) mod context {
+        pub(crate) const RENDER_CHANNEL_PENDING: i32 = -1000;
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) enum WorkStateBusy { Order, Full }
+    }
     pub(crate) mod dependency { pub(crate) const PRODUCER_FAILED: i32 = crate::ECANCELED; }
     pub(crate) mod availability { pub(crate) use crate::Availability; }
     pub(crate) mod recovery {
@@ -203,11 +207,18 @@ pub struct VmStatus;
 impl VmStatus { fn get(&self) -> i32 { 0 } }
 pub struct WorkState { returns: Availability }
 impl WorkState {
-    fn acquire(&self, engine: g17::job::Engine) -> Result<u32> {
+    fn acquire_detailed(&self, engine: g17::job::Engine) -> Result<std::result::Result<u32, g17::context::WorkStateBusy>> {
         assert_eq!(engine, g17::job::Engine::Render);
-        Ok(1)
+        Ok(Ok(1))
+    }
+    fn acquire(&self, engine: g17::job::Engine) -> Result<u32> {
+        match self.acquire_detailed(engine)? {
+            Ok(w) => Ok(w),
+            Err(_) => Err(EBUSY),
+        }
     }
     fn returns(&self) -> &Availability { &self.returns }
+    fn turn_domain(&self) -> &Availability { &self.returns }
 }
 pub struct Completion {
     status: Arc<VmStatus>, fence: CompletionFence, work: WorkState, consumer: Cell<bool>,

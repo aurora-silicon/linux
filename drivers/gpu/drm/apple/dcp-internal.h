@@ -183,6 +183,16 @@ struct dcp_mem_descriptor {
 
 typedef void (*dcp_callback_t)(struct apple_dcp *, void *, void *);
 
+/* The opaque-X property of a panel pipe, from power-on (iomfb.c). */
+enum iomfb_opaque_x_state {
+	IOMFB_OPAQUE_X_WAITING,
+	IOMFB_OPAQUE_X_NEEDED,
+	IOMFB_OPAQUE_X_QUEUED,
+	IOMFB_OPAQUE_X_READY,
+	/* Firmware 27 refused the property: X stays alpha until the next power-on. */
+	IOMFB_OPAQUE_X_REFUSED,
+};
+
 struct dcp_channel {
 	dcp_callback_t callbacks[DCP_MAX_CALL_DEPTH];
 	void *cookies[DCP_MAX_CALL_DEPTH];
@@ -437,6 +447,14 @@ struct apple_dcp_hw_data {
 	bool external_processor;
 	/* The firmware crashes on any mode but the 120 Hz boot timing, see dcp_mode_settable(). */
 	bool only_120hz_modes;
+	/*
+	 * Firmware 27 blends the X byte of an XRGB primary as alpha
+	 * (linux#4453). fw27_xrgb_alpha_only: the primary offers alpha
+	 * formats only; fw27_xrgb_x_alpha: it offers XRGB all the same. Either
+	 * sends the opaque-X property (iomfb_v27_opaque_x_id()).
+	 */
+	bool fw27_xrgb_alpha_only;
+	bool fw27_xrgb_x_alpha;
 	/* Firmware 27 panel path decodes PQ with sRGB*100 saturation (#4171). */
 	bool no_fw27_panel_pq;
 	/* A firmware 27 sleep in progress, and how it ended */
@@ -762,6 +780,18 @@ struct apple_dcp {
 	u32 afk_live_endpoints;
 	/* Firmware 27.x: the method IDs of this build (iomfb_v27_methods()). */
 	const struct dcp_method_entry *v27_methods;
+	/*
+	 * The primary plane offers only formats with alpha: the firmware blends
+	 * XRGB's X byte as alpha (H17G, and T8142/T6041 on firmware 27), unless
+	 * the opaque-X property is sent (iomfb_v27_opaque_x_id()).
+	 */
+	bool xrgb_alpha_only;
+	/*
+	 * This panel's firmware is known to blend XRGB's X byte as alpha: the
+	 * alpha-only primaries above, and the T6050 panel on firmware 27
+	 * (linux#4453). Where the opaque-X property is sent on firmware 27.
+	 */
+	bool xrgb_x_alpha;
 	bool external;
 	/*
 	 * Any external processor, whatever its SoC; set at probe: apple,dcpext,
@@ -945,6 +975,8 @@ struct apple_dcp {
 	struct dcp_channel ch_cb, ch_oobcb, ch_async, ch_oobasync;
 	/* In-flight dcp_ack() mailbox sends not yet queued to RTKit. */
 	atomic_t pending_acks;
+	/* Count of failed dcp_send_message() mailbox sends. */
+	atomic_t tx_errors;
 
 	/* iomfb EP callback handlers */
 	const iomfb_cb_handler *cb_handlers;
@@ -1093,16 +1125,27 @@ struct apple_dcp {
 	struct delayed_work ext_idle_wq;
 	enum {
 		DCP_EXT_IDLE_ON,
+		DCP_EXT_IDLE_STOPPING,
 		DCP_EXT_IDLE_OFF,
 		DCP_EXT_IDLE_FAILED,
 		DCP_EXT_IDLE_CLOSED,
 	} ext_idle_state;
+	enum {
+		DCP_EXT_POWER_ON,
+		DCP_EXT_POWER_OFF,
+		DCP_EXT_POWER_UNCERTAIN,
+	} ext_idle_power;
 	int ext_idle_err;
 	unsigned int ext_idle_audio_users;
 	bool ext_idle_armed;
 	bool ext_idle_paused;
 	bool ext_idle_domains_off;
+	bool ext_idle_v27;
+	bool ext_idle_disp_saved;
+	bool ext_idle_unsupported;
 	bool ext_idle_initialized;
+	unsigned int peer_waking;
+	unsigned int peer_idle_users;
 
 	/* Firmware 27 internal-panel static-frame idle cache ("replay") */
 	spinlock_t v27_idle_lock;
@@ -1726,6 +1769,9 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 void iomfb_apply_opaque_x_h17p(struct apple_dcp *dcp, dcp_callback_t callback,
 			       void *cookie);
 void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp);
+u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp);
+bool iomfb_v27_opaque_x_offers_xrgb(const struct apple_dcp *dcp);
+void iomfb_opaque_x_restarted(struct apple_dcp *dcp);
 int iomfb_configure_backlight_h17p(struct apple_dcp *dcp, u32 maximum,
 				   bool inherited_valid, u32 inherited,
 				   bool default_valid, u32 default_nits);
@@ -1793,6 +1839,11 @@ void dcp_swap_watchdog(struct work_struct *work);
 void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
+void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);
+int iomfb_opaque_x_state(struct apple_dcp *dcp);
+int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
+void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
+			enum dcp_firmware_version fw_compat);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
@@ -1966,15 +2017,17 @@ static inline bool dcp_ext_dptx_607(const struct apple_dcp *dcp)
  * Whether this DCP reads a surface's element geometry as the surface record
  * defines it: bytes per element (pix_size, a linear plane's tile_size), the
  * element's width and height in pixels, and compression information only for
- * a compressed plane. Only firmware 27 (DCP_FIRMWARE_V_27_0, which only
- * T6050's DCP hw data selects) is tested with it. Earlier firmware keeps the
- * fixed 1/1/1 and has_compr_info 1 it has run on: before widening this,
- * check a linear XRGB8888 and an NV12 swap, and the default framebuffer, on
- * 12.x-26.x firmware.
+ * a compressed plane. Qualified on firmware 27 (DCP_FIRMWARE_V_27_0) and
+ * internal T8140 H17P (apple,t8140-dcp). Earlier firmware keeps the fixed
+ * 1/1/1 and has_compr_info 1 it has run on: before widening further, check a
+ * linear XRGB8888 and an NV12 swap, and the default framebuffer, on 12.x-26.x
+ * firmware.
  */
 static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+	       (dcp->dev &&
+		of_device_is_compatible(dcp->dev->of_node, "apple,t8140-dcp"));
 }
 
 /*

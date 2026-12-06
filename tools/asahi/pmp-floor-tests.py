@@ -113,6 +113,13 @@ static int busy(void)
 	CHECK(pmp_floor_cpu_pct(100, 1000, 140, 1030) == 0);	/* idle > wall */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 90, 1030) == 0);	/* idle went back */
 	CHECK(pmp_floor_cpu_pct(100, 1000, 100, 1000) == 0);	/* no time */
+	/* Large counters above ULLONG_MAX / 100 must not overflow busy * 100. */
+	CHECK(pmp_floor_busy_pct(~0ULL - 1, ~0ULL) == 99);
+	CHECK(pmp_floor_busy_pct((~0ULL / 100) * 100, ~0ULL) == 99);
+	CHECK(pmp_floor_busy_pct(~0ULL / 2, ~0ULL) == 49);
+	CHECK(pmp_floor_busy_pct(~0ULL / 2 + 1, ~0ULL) == 50);
+	CHECK(pmp_floor_busy_pct(198000000000000000ULL, 200000000000000000ULL) == 99);
+	CHECK(pmp_floor_busy_pct(197999999999999999ULL, 200000000000000000ULL) == 98);
 	return 0;
 }
 
@@ -170,6 +177,13 @@ static int governor(void)
 	CHECK(h.raised);
 	run(&h, &c, &t, 1, 30, false, &r, &d);
 	CHECK(!h.raised);
+	/* Backwards timestamp must not underflow the hold timer into a drop. */
+	struct pmp_floor_gov b = { 0 };
+	struct pmp_floor_gov_cfg cb = c;
+	cb.raise_samples = 1;
+	cb.min_interval_ms = 0;
+	CHECK(pmp_floor_gov_step(&b, &cb, 1000 * MS, true) == PMP_FLOOR_RAISE);
+	CHECK(pmp_floor_gov_step(&b, &cb, 900 * MS, false) == PMP_FLOOR_KEEP && b.raised);
 	return 0;
 }
 
@@ -200,6 +214,9 @@ static int rate_limit(void)
 	/* Out-of-band release is immediate and resets the streak. */
 	pmp_floor_gov_reset(&g, t);
 	CHECK(!g.raised && !g.streak);
+	/* Backwards timestamp after reset must not underflow and bypass min_interval. */
+	CHECK(!pmp_floor_rate_ok(&g, &c, t - 10 * MS));
+	CHECK(pmp_floor_gov_step(&g, &c, t - 10 * MS, true) == PMP_FLOOR_KEEP && !g.raised);
 	return 0;
 }
 
@@ -319,6 +336,9 @@ static int admission(void)
 	dev[7 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME] = 'E'; REFUSED("CPU clients EACC0/PACC0 not named once");
 	dev[7 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME + 5] = 'X'; REFUSED("CPU clients EACC0/PACC0 not named once");
 	memcpy(dev + 9 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "EACC0", 5); REFUSED("CPU clients EACC0/PACC0 not named once");
+	memcpy(dev + 9 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	memcpy(dev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	REFUSED("CPU client PACC1 named more than once");
 	put32(rng + PMP_FLOOR_RANGE_SIZE * 4 + 8, 1); REFUSED("SOC-DEV-DVFS range");
 	rng[PMP_FLOOR_RANGE_SIZE * 4 + 16] = 'X'; REFUSED("SOC-DEV-DVFS range");
 	put32(rng + PMP_FLOOR_RANGE_SIZE * 5, 12); REFUSED("SOC-DEV-DVFS range");	/* duplicate id */

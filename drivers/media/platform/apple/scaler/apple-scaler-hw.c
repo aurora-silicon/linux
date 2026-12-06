@@ -11,12 +11,14 @@
 #include <linux/array_size.h>
 #include <linux/bits.h>
 #include <linux/errno.h>
+#include <linux/export.h>
+#include <linux/limits.h>
 #include <linux/log2.h>
 #include <linux/math.h>
-#include <linux/minmax.h>
-#include <linux/export.h>
 #include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/string.h>
 #include <linux/wordpart.h>
 
@@ -91,6 +93,8 @@ void asc_lossless_geom(u32 width, u32 height, struct asc_lossless_geom *g)
 	u32 tx = DIV_ROUND_UP(width, 32), ty = DIV_ROUND_UP(height, 32);
 	u32 grid = roundup_pow_of_two(max3(tx, ty, 64u));
 
+	if (!g)
+		return;
 	g->tiles_x = tx;
 	g->y_pitch = tx * 1024;
 	g->y_meta = ty * g->y_pitch;
@@ -186,7 +190,7 @@ int asc_csc_compute(enum v4l2_ycbcr_encoding enc,
 	s64 kg;
 	int i;
 
-	if (asc_luma_coefs(enc, &l))
+	if (!csc || asc_luma_coefs(enc, &l))
 		return -EINVAL;
 	kg = one - l.kr - l.kb;
 	memset(csc, 0, sizeof(*csc));
@@ -567,8 +571,11 @@ EXPORT_SYMBOL_IF_KUNIT(asc_filter_for);
 s16 asc_filter_coef(const struct asc_filter *f, unsigned int taps, unsigned int tap,
 		    unsigned int slot)
 {
-	int k = (int)tap - (int)(taps / 2) + ASC_FILTER_TAPS / 2;
+	s64 k;
 
+	if (!f || slot >= ASC_FILTER_PHASES || tap >= taps)
+		return 0;
+	k = (s64)tap - (s64)(taps / 2) + ASC_FILTER_TAPS / 2;
 	if (k < 0 || k >= ASC_FILTER_TAPS)
 		return 0;
 	if (slot < ASC_FILTER_PHASES / 2)
@@ -614,7 +621,8 @@ static void asc_emit_axis(struct asc_emit *e, const struct asc_job *job, bool ho
 	if (in != out) {
 		f = asc_filter_for(step);
 		flags |= BIT(0) | (step > BIT(ASC_RATIO_SHIFT) ? 0xf << 5 : 0x3 << 5);
-		init = (s32)asc_div_round(((s64)in - out) << ASC_RATIO_SHIFT, 2 * (s64)out);
+		init = (s32)asc_div_round(((s64)in - out) * (s64)BIT(ASC_RATIO_SHIFT),
+					  2 * (s64)out);
 	}
 	cinit = sub_to_sub ? 2 * init : init;
 	init = clamp(init, ASC_DDA_MIN, ASC_DDA_MAX);
@@ -704,6 +712,44 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
 	{ 0x2e318, 0x02550000 },
 };
 
+static bool asc_image_ok(const struct asc_image *img)
+{
+	const struct asc_format *f = img->fmt;
+	u64 min_stride;
+
+	if (!f || f->msr23_only || !f->hsub || !f->vsub || !f->planes ||
+	    f->planes > ASC_MAX_PLANES || !img->width || !img->height)
+		return false;
+	if (img->width % f->hsub || img->height % f->vsub)
+		return false;
+	if (f->lossless) {
+		u64 tx = DIV_ROUND_UP_ULL(img->width, 32);
+		u64 ty = DIV_ROUND_UP_ULL(img->height, 32);
+		u64 grid, y_pitch, c_pitch, bytes;
+
+		if (tx > U32_MAX / 1024 || ty > U32_MAX / 1024)
+			return false;
+		grid = roundup_pow_of_two(max3(tx, ty, 64ULL));
+		y_pitch = tx * 1024;
+		c_pitch = tx * 512;
+		bytes = ty * y_pitch + grid * grid * 32 + ty * c_pitch + grid * grid * 8;
+		if (bytes > U32_MAX)
+			return false;
+		return img->stride[0] >= y_pitch && img->stride[1] >= c_pitch;
+	}
+	if (check_mul_overflow((u64)img->width, (u64)f->bpp[0], &min_stride) ||
+	    img->stride[0] < min_stride)
+		return false;
+	if (f->planes > 1) {
+		u64 cw = img->width / f->hsub;
+
+		if (check_mul_overflow(cw, (u64)f->bpp[1], &min_stride) ||
+		    img->stride[1] < min_stride)
+			return false;
+	}
+	return true;
+}
+
 /**
  * asc_job_build - register writes for one job, in order
  * @job: the conversion; each axis scales by up to ASC_MAX_SCALE either way
@@ -715,11 +761,16 @@ static const struct asc_reg asc_job_fixed_msr20[] = {
  */
 int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max)
 {
-	const struct asc_format *s = job->src.fmt, *d = job->dst.fmt;
+	const struct asc_format *s, *d;
 	struct asc_emit e = { .w = w, .max = max };
 	unsigned int i;
 
-	if (!s || !d || !asc_scale_ok(job->src.width, job->dst.width) ||
+	if (!job || (!w && max))
+		return -EINVAL;
+	s = job->src.fmt;
+	d = job->dst.fmt;
+	if (!asc_image_ok(&job->src) || !asc_image_ok(&job->dst) ||
+	    !asc_scale_ok(job->src.width, job->dst.width) ||
 	    !asc_scale_ok(job->src.height, job->dst.height))
 		return -EINVAL;
 	/* The lossless layouts are converted at 1:1 only. */

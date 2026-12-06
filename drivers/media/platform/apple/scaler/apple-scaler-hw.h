@@ -165,7 +165,8 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 /* Can one axis go from @in to @out pixels? */
 static inline bool asc_scale_ok(u32 in, u32 out)
 {
-	return in && out && in <= ASC_MAX_SCALE * out && out <= ASC_MAX_SCALE * in;
+	return in && out && (u64)in <= (u64)ASC_MAX_SCALE * out &&
+	       (u64)out <= (u64)ASC_MAX_SCALE * in;
 }
 
 static inline bool asc_job_scaled(const struct asc_job *job)
@@ -185,5 +186,11 @@ u32 asc_scale_ratio(u32 in, u32 out);
 const struct asc_filter *asc_filter_for(u32 step);
 s16 asc_filter_coef(const struct asc_filter *f, unsigned int taps, unsigned int tap,
 		    unsigned int slot);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
+		       const struct v4l2_pix_format_mplane *ref,
+		       u32 default_fourcc, bool fw_fronted);
+#endif
 
 #endif /* APPLE_SCALER_HW_H */

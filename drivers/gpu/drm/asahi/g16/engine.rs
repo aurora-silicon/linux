@@ -200,9 +200,16 @@ fn compute_uma_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, uma_mask: u32)
 ///
 /// A render of another VM also never runs beside compute, so a long compute dispatch cannot
 /// starve its fragment shading into a firmware DM1 timeout.
-fn cross_vm_render_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, pair: usize) -> bool {
+fn cross_vm_render_conflict(
+    f: &Flight,
+    vm: &Arc<super::vm::VmState>,
+    pair: usize,
+    mesh_output: bool,
+) -> bool {
     !Arc::ptr_eq(&f.job.vm, vm)
-        && (f.computes != 0 || (f.renders != 0 && f.render_pair as usize == pair))
+        && (f.computes != 0
+            || (f.renders != 0
+                && (f.render_pair as usize == pair || f.mesh_output || mesh_output)))
 }
 
 /// Resolved ring-barrier placement for one render pass (legacy, `FRAGMENT_BARRIERS`, or
@@ -394,6 +401,8 @@ pub(crate) struct Flight {
     pub(crate) has_timestamps: bool,
     /// Whether this flight runs ray-tracing or SCS-scratch compute (pinned to compute pipe 0).
     pub(crate) rt_compute: bool,
+    /// Whether this flight contains a render carrying `DRM_ASAHI_RENDER_MESH_OUTPUT`.
+    pub(crate) mesh_output: bool,
     /// Bitmask of hardware compute UMA slots (`0..COMPUTE_UMA_SLOTS`) active in this flight.
     pub(crate) compute_uma_mask: u32,
 }
@@ -442,6 +451,7 @@ impl Flight {
             initbm: false,
             has_timestamps: false,
             rt_compute: false,
+            mesh_output: false,
             compute_uma_mask: 0,
         }
     }
@@ -1569,6 +1579,7 @@ impl Firmware {
     fn needs_engine_drain(&self, job: &Arc<Job>) -> bool {
         let cmd = command(job, job.progress.sent());
         let is_render = matches!(cmd, Some(Command::Render(_)));
+        let is_mesh_render = matches!(cmd, Some(Command::Render(r)) if r.mesh_output());
         let is_compute = matches!(cmd, Some(Command::Compute(_)));
         let is_rt_compute = is_compute
             && (job.resources.compute_scs()
@@ -1586,6 +1597,10 @@ impl Firmware {
                     || (is_compute && scs_compute_conflict(f, &job.vm, is_rt_compute))
                     || (is_compute && compute_uma_conflict(f, &job.vm, uma_mask))
                     || (is_render && f.computes != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
+                    || (is_render
+                        && f.renders != 0
+                        && (f.mesh_output || is_mesh_render)
+                        && !Arc::ptr_eq(&f.job.vm, &job.vm))
                     || (is_compute && f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
             })
             || (is_render && !self.render_can_pipeline(job))
@@ -1810,14 +1825,14 @@ impl Firmware {
                         .compute_slot_mask()
                         .is_ok_and(|mask| self.has_compute_pipe_for_vm(&job.vm, mask, scs))
             }
-            Some(Command::Render(_)) => {
+            Some(Command::Render(r)) => {
                 let Some(pair) = self.render_pair_for(&job.vm) else {
                     return false;
                 };
                 let cross_vm = e.handoff_avoid_pairs & (1u8 << pair) != 0
                     || e.flights
                         .iter()
-                        .any(|f| cross_vm_render_conflict(f, &job.vm, pair));
+                        .any(|f| cross_vm_render_conflict(f, &job.vm, pair, r.mesh_output()));
                 let render_count: usize = e.flights.iter().map(|f| f.renders as usize).sum();
                 !cross_vm
                     && render_count < params::render_flights()
@@ -1880,6 +1895,7 @@ impl Firmware {
                     || c.is_rt()
                     || head_order.wait_through != [None, None]
                     || !head.fw_waits.is_empty()
+                    || self.engine.flights.iter().any(|fl| fl.renders != 0)
                     || self.compute_queue_is_heavy(&head.queue, now)
                 {
                     return false;
@@ -1955,7 +1971,10 @@ impl Firmware {
                 cap > 1 && pending_cmds < cap
             }
             Some(Command::Render(_)) => {
-                if head.resources.render_scs() || !head.fw_waits.is_empty() {
+                if head.resources.render_scs()
+                    || !head.fw_waits.is_empty()
+                    || self.engine.flights.iter().any(|fl| fl.computes != 0)
+                {
                     return false;
                 }
                 let queue_active: usize = self
@@ -2858,6 +2877,12 @@ impl Firmware {
         // The render queue pair of this publication. `class_behind` (any render flight) governs
         // the shared TA/FS submit channels, `pair_behind` the pair's own queues, stamps and
         // barriers. Two VMs' renders never share a pair (linux#3201).
+        let head_mesh = matches!(cmd, Command::Render(r) if r.mesh_output());
+        let other_vm_render = self
+            .engine
+            .flights
+            .iter()
+            .any(|fl| fl.renders != 0 && !Arc::ptr_eq(&fl.job.vm, &job.vm));
         let pair = if render {
             let pair = self.render_pair_for(&job.vm).ok_or(EAGAIN)?;
             if self.engine.handoff_avoid_pairs & (1u8 << pair) != 0
@@ -2865,7 +2890,7 @@ impl Firmware {
                     .engine
                     .flights
                     .iter()
-                    .any(|fl| cross_vm_render_conflict(fl, &job.vm, pair))
+                    .any(|fl| cross_vm_render_conflict(fl, &job.vm, pair, head_mesh))
             {
                 return Err(EAGAIN);
             }
@@ -3291,6 +3316,9 @@ impl Firmware {
                         let Some(Command::Render(r2)) = command(job, end) else {
                             break;
                         };
+                        if other_vm_render && r2.mesh_output() {
+                            break;
+                        }
                         let Some(o2) = job.command_order(end) else {
                             break;
                         };
@@ -3431,6 +3459,10 @@ impl Firmware {
                                     precheck_ok = false;
                                     break;
                                 };
+                                if other_vm_render && r2.mesh_output() {
+                                    precheck_ok = false;
+                                    break;
+                                }
                                 let Some(o2) = j2.command_order(k) else {
                                     precheck_ok = false;
                                     break;
@@ -4471,6 +4503,7 @@ impl Firmware {
         pf.fs_head = (pf.fs_head + 1) % cap;
         f.r_ta_stamp[member] = target;
         f.r_fs_stamp[member] = target;
+        f.mesh_output |= cmd.mesh_output();
         pf.renders += 1;
         f.renders = pf.renders;
         pf.draw = draw;
