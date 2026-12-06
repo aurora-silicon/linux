@@ -143,6 +143,9 @@ static void dcp_hdmi_work(struct work_struct *work)
 
 	if ((!pulse && !poll) || READ_ONCE(hdmi->unsupported))
 		return;
+	/* The firmware owns the fixed HDMI converter port's hotplug (dcp_fixed_hdmi_pcon()). */
+	if (dcp_fixed_hdmi_pcon(dcp))
+		return;
 	/* The link rate can be set before the connection is marked up. */
 	if (!dcp_hdmi_link_up(dcp))
 		goto next;

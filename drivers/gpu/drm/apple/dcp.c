@@ -3617,7 +3617,8 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 
 	reinit_completion(&dptx->linkcfg_completion);
 	dptx->atcphy = dcp->phy;
-	ret = dptxport_connect(dptx->service, 0, dcp->dptx_phy, dcp->dptx_die, true);
+	ret = dptxport_connect(dptx->service, 0, dcp->dptx_phy, dcp->dptx_die,
+			       !dcp_fixed_hdmi_pcon(dcp));
 	if (ret) {
 		dev_warn(dcp->dev, "DPTX port %u: connect failed: %d\n", port, ret);
 		goto out_unlock;
@@ -3631,11 +3632,10 @@ static int dcp_desktop_dptx_connect(struct apple_dcp *dcp, u32 port)
 	dptx->connected = true;
 
 	/*
-	 * The firmware does not take HPD from the DP2HDMI converter on its
-	 * own ("HPD not present, skipping mode export"): assert it right
-	 * after the display request.
+	 * Assert HPD right after the display request, except on the fixed HDMI converter port,
+	 * whose firmware detects its sink itself (dcp_fixed_hdmi_pcon()).
 	 */
-	if (READ_ONCE(dptx->service->ep->compact)) {
+	if (READ_ONCE(dptx->service->ep->compact) && !dcp_fixed_hdmi_pcon(dcp)) {
 		ret = dptxport_set_hpd(dptx->service, true);
 		if (ret)
 			dev_warn(dcp->dev, "DPTX port %u: set_hpd(1): %d\n", port, ret);

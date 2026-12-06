@@ -3477,7 +3477,8 @@ u64 dcp_modes_transfer_begin(struct apple_dcp *dcp)
  */
 static bool dcp_sdr_default_rgb(struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !dcp_has_panel(dcp);
+	return dcp_sdr_default_rgb_policy(dcp->fw_compat, dcp->desktop_external,
+					  dcp_has_panel(dcp));
 }
 
 static const struct dcp_display_mode *

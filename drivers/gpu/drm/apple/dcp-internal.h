@@ -1938,6 +1938,29 @@ static inline bool dcp_has_external_output(const struct apple_dcp *dcp)
 	return dcp->dcpext || dcp->nr_typec_routes || dcp->fixed_phy;
 }
 
+/*
+ * The fixed HDMI output of a desktop-firmware external DCP (T6040/T6041 dcpext0): its own DP PHY
+ * into the on-board DP-to-HDMI converter, not lent to a Type-C display route. The firmware owns
+ * this port's hotplug: macOS connects it without the AP's HPD attribute, never asserts HPD and
+ * never forwards converter IRQ_HPD. When the AP claims HPD the firmware keeps a conservative view
+ * of the converter and offers no 10-bit or PQ element above HDMI 1.4 rates (4K60/4K120 HDR) and
+ * no 4K144 timing.
+ */
+static inline bool dcp_fixed_hdmi_pcon(const struct apple_dcp *dcp)
+{
+	return dcp->desktop_external && dcp->fixed_phy && dcp->hdmi_hpd && !dcp->active_typec_route;
+}
+
+/*
+ * SDR on an external sink takes Default RGB, then sRGB or BT.709, before any wide-gamut element
+ * (a BT.2020 SDR element can outscore them once the firmware offers 10-bit elements).
+ */
+static inline bool dcp_sdr_default_rgb_policy(enum dcp_firmware_version fw, bool desktop_external,
+					      bool has_panel)
+{
+	return (fw == DCP_FIRMWARE_V_27_0 || desktop_external) && !has_panel;
+}
+
 /* The 14.7 internal panel (J514S/J516S), presented through DCPLink. */
 static inline bool dcp_is_v14_7_panel(const struct apple_dcp *dcp)
 {
