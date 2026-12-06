@@ -2471,6 +2471,35 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 	return 0;
 }
 
+static u32 macsmc_hwmon_fan_fault_mask(struct apple_smc *smc)
+{
+	struct apple_smc_key_info info;
+	u32 mask32;
+	u16 mask16;
+	u8 mask8;
+
+	if (apple_smc_get_key_info(smc, SMC_KEY(FBAD), &info) < 0 ||
+	    !(info.flags & APPLE_SMC_READABLE))
+		return 0;
+
+	switch (info.type_code) {
+	case __SMC_KEY('u', 'i', '8', ' '):
+		if (info.size == sizeof(mask8) && !apple_smc_read_u8(smc, SMC_KEY(FBAD), &mask8))
+			return mask8;
+		break;
+	case __SMC_KEY('u', 'i', '1', '6'):
+		if (info.size == sizeof(mask16) && !apple_smc_read_u16(smc, SMC_KEY(FBAD), &mask16))
+			return mask16;
+		break;
+	case __SMC_KEY('u', 'i', '3', '2'):
+		if (info.size == sizeof(mask32) && !apple_smc_read_u32(smc, SMC_KEY(FBAD), &mask32))
+			return mask32;
+		break;
+	}
+
+	return 0;
+}
+
 static int macsmc_hwmon_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
@@ -2545,6 +2574,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 
 	if (hwmon->fan.count) {
 		struct apple_smc_key_info info;
+		u32 fault_mask = macsmc_hwmon_fan_fault_mask(smc);
+
+		if (fault_mask)
+			dev_warn(hwmon->dev, "Fan fault mask (FBAD): %#x\n", fault_mask);
 
 		if (!apple_smc_get_key_info(smc, SMC_KEY(Ftst), &info) &&
 		    info.type_code == __SMC_KEY('u', 'i', '8', ' ') &&
