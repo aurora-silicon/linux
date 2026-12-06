@@ -19,6 +19,7 @@
 		gpio-reserved-ranges = <0 19>, <20 1>, <22 55>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 483 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 484 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 485 IRQ_TYPE_LEVEL_HIGH>,
@@ -92,4 +93,12 @@
 			};
 		};
 	};
+};
+
+/*
+ * USB3 DART DMA window for dwc3_3_dart, matching t8142-j704-usb.dtsi and
+ * dwc3_0_dart/dwc3_1_dart. dwc3_3_dart stays disabled on J813/J815.
+ */
+&dwc3_3_dart {
+	apple,dma-range = <0x100 0x4000 0 0xffff0000>;
 };
