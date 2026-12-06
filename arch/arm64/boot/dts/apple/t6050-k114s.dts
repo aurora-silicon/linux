@@ -167,3 +167,6 @@
 &sgx {
 	power-domains = <&pmp0_gfx>;
 };
+
+/* Deep sleep, as on the K116s */
+#include "t6050-k114-k116-sleep.dtsi"
