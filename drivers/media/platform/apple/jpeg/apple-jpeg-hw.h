@@ -374,4 +374,27 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 			    const struct apple_jpeg_dec_job *job,
 			    struct apple_jpeg_write *w, unsigned int max);
 
+#if IS_ENABLED(CONFIG_KUNIT)
+struct apple_jpeg;
+struct apple_jpeg_ctx;
+struct device;
+struct v4l2_m2m_dev;
+
+void aj_write(struct apple_jpeg *jpeg, u32 reg, u32 val);
+u32 aj_read(struct apple_jpeg *jpeg, u32 reg);
+void aj_finish(struct apple_jpeg *jpeg, struct apple_jpeg_ctx *ctx, int err);
+int aj_force_suspend(struct device *dev);
+int aj_suspend(struct device *dev);
+struct apple_jpeg *aj_kunit_alloc_dev(struct device *dev,
+				      struct v4l2_m2m_dev *m2m_dev);
+void aj_kunit_free_dev(struct apple_jpeg *jpeg);
+void aj_kunit_set_watchdog_state(struct apple_jpeg *jpeg,
+				 struct apple_jpeg_ctx *active,
+				 unsigned long deadline, bool arm_watchdog);
+void aj_kunit_run_watchdog(struct apple_jpeg *jpeg);
+void aj_kunit_get_watchdog_state(struct apple_jpeg *jpeg,
+				 struct apple_jpeg_ctx **active,
+				 bool *watchdog_pending);
+#endif
+
 #endif /* APPLE_JPEG_HW_H */
