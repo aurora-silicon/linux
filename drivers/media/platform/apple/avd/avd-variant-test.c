@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Included by avd-drv.c to use the same OF table as avd_probe(). */
+/* Included by avd-drv.c for its OF table and file operations. */
 #include <kunit/test.h>
 
 static void avd_t8112_of_variant(struct kunit *test)
@@ -258,4 +258,88 @@ static struct kunit_suite avd_variant_suite = {
 	.test_cases = avd_variant_cases,
 };
 
-kunit_test_suite(avd_variant_suite);
+static void avd_request_admission(struct kunit *test)
+{
+	struct media_request req = {};
+	struct avd_dev *avd;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	mutex_init(&avd->mdev.req_queue_mutex);
+	INIT_LIST_HEAD(&req.objects);
+	spin_lock_init(&req.lock);
+	req.mdev = &avd->mdev;
+
+	guard(mutex)(&avd->mdev.req_queue_mutex);
+	KUNIT_EXPECT_EQ(test, avd_request_validate(&req), -ENODEV);
+	avd->ready = true;
+	KUNIT_EXPECT_EQ(test, avd_request_validate(&req), -ENOENT);
+	avd->ready = false;
+	KUNIT_EXPECT_EQ(test, avd_request_validate(&req), -ENODEV);
+}
+
+KUNIT_DEFINE_ACTION_WRAPPER(avd_test_m2m_release, v4l2_m2m_release,
+			    struct v4l2_m2m_dev *);
+
+static void avd_disconnected_file_release(struct kunit *test)
+{
+	static const struct avd_coded_fmt_desc fmt = {};
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct file file = {};
+	struct avd_dev *avd;
+	struct avd_ctx *ctx;
+	int ret;
+
+	avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	mutex_init(&avd->mdev.req_queue_mutex);
+	mutex_init(&avd->vdev_lock);
+	mutex_init(&avd->queue_mutex);
+	INIT_LIST_HEAD(&avd->contexts);
+	spin_lock_init(&avd->vdev.fh_lock);
+	INIT_LIST_HEAD(&avd->vdev.fh_list);
+	avd->vdev.prio = &avd->v4l2_dev.prio;
+	avd->m2m_dev = v4l2_m2m_init(&avd_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->m2m_dev);
+	ret = kunit_add_action_or_reset(test, avd_test_m2m_release, avd->m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/* release() owns ctx. There is no platform device or hardware here. */
+	ctx = kzalloc_obj(*ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->dev = avd;
+	ctx->coded_fmt_desc = &fmt;
+	m2m_ctx = v4l2_m2m_ctx_init(avd->m2m_dev, ctx, avd_m2m_queue_init);
+	if (IS_ERR(m2m_ctx)) {
+		kfree(ctx);
+		KUNIT_FAIL(test, "queue init failed: %ld", PTR_ERR(m2m_ctx));
+		return;
+	}
+
+	v4l2_fh_init(&ctx->fh, &avd->vdev);
+	ctx->fh.m2m_ctx = m2m_ctx;
+	v4l2_fh_add(&ctx->fh, &file);
+	avd_queue_add_ctx(ctx);
+
+	/* State handed to the last close after remove drained an idle file. */
+	list_del_init(&ctx->queue_node);
+	vb2_queue_release(v4l2_m2m_get_dst_vq(m2m_ctx));
+	vb2_queue_release(v4l2_m2m_get_src_vq(m2m_ctx));
+	guard(mutex)(&avd->mdev.req_queue_mutex);
+	KUNIT_EXPECT_EQ(test, avd_release(&file), 0);
+	KUNIT_EXPECT_NULL(test, file.private_data);
+	KUNIT_EXPECT_TRUE(test, list_empty(&avd->vdev.fh_list));
+}
+
+static struct kunit_case avd_lifetime_cases[] = {
+	KUNIT_CASE(avd_disconnected_file_release),
+	KUNIT_CASE(avd_request_admission),
+	{}
+};
+
+static struct kunit_suite avd_lifetime_suite = {
+	.name = "apple-avd-lifetime",
+	.test_cases = avd_lifetime_cases,
+};
+
+kunit_test_suites(&avd_variant_suite, &avd_lifetime_suite);
