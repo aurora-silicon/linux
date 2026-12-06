@@ -7,6 +7,7 @@
  * the fourth (peek) aperture, which does not consume updates.
  */
 
+#include <linux/align.h>
 #include <linux/bitfield.h>
 #include <linux/hwmon.h>
 #include <linux/io.h>
@@ -311,6 +312,8 @@ static int apple_ptd_probe(struct platform_device *pdev)
 	res = platform_get_resource(pdev, IORESOURCE_MEM, PTD_PEEK_WINDOW);
 	if (!res)
 		return dev_err_probe(dev, -EINVAL, "no peek window\n");
+	if (has_budget && !IS_ALIGNED(res->start, sizeof(u64)))
+		return dev_err_probe(dev, -EINVAL, "misaligned peek window\n");
 
 	ret = apple_ptd_validate(has_battery ? &battery : NULL,
 				 has_budget ? &budget : NULL, resource_size(res));
