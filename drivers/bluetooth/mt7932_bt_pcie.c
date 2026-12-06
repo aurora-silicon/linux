@@ -219,7 +219,7 @@ static void bt7932_fault_locked(struct bt7932 *bt, const char *reason)
 	 * Whatever raised the fault, a saved state that the PCI core has yet
 	 * to restore must not bring bus mastering back: save it again.
 	 */
-	if (bt->pci_saved)
+	if (bt->pci_saved && pci_device_is_present(bt->pdev))
 		pci_save_state(bt->pdev);
 	if (bt->irq_requested)
 		disable_irq_nosync(bt->irq);
@@ -832,21 +832,26 @@ static int bt7932_rx_locked(struct bt7932 *bt, unsigned int channel)
 		return -EPROTO;
 	for (i = 0; i < count; i++) {
 		u8 *descriptor = bt->arena + ring->offset + slot * geo->stride;
-		u32 length = descriptor[1] | descriptor[2] << 8 | descriptor[3] << 16;
+		u8 hdr[16];
+		u32 length;
 		struct sk_buff *skb;
 
-		if (descriptor[0] != 2 || get_unaligned_le16(descriptor + 12) != slot ||
-		    descriptor[14] || descriptor[15] != 4 ||
-		    memchr_inv(descriptor + 4, 0, 8) || length > geo->payload)
-			return -EPROTO;
-		if (geo->packet && !bt7932_hci_length(geo->packet, descriptor + 16, length))
+		memcpy(hdr, descriptor, sizeof(hdr));
+		length = hdr[1] | hdr[2] << 8 | hdr[3] << 16;
+		if (hdr[0] != 2 || get_unaligned_le16(hdr + 12) != slot ||
+		    hdr[14] || hdr[15] != 4 ||
+		    memchr_inv(hdr + 4, 0, 8) || length > geo->payload)
 			return -EPROTO;
 		if (geo->packet && bt->opened) {
 			skb = bt_skb_alloc(length, GFP_KERNEL);
 			if (!skb)
 				return -ENOMEM;
 			hci_skb_pkt_type(skb) = geo->packet;
-			skb_put_data(skb, descriptor + 16, length);
+			skb_put_data(skb, descriptor + sizeof(hdr), length);
+			if (!bt7932_hci_length(geo->packet, skb->data, length)) {
+				kfree_skb(skb);
+				return -EPROTO;
+			}
 			bt->hdev->stat.byte_rx += length;
 			/*
 			 * From the start of bt7932_suspend() until resume, a
@@ -855,12 +860,19 @@ static int bt7932_rx_locked(struct bt7932 *bt, unsigned int channel)
 			 * remember that it arrived.
 			 */
 			if (geo->packet == HCI_EVENT_PKT && bt->wake_tracking &&
-			    bt7932_wake_report(bt, descriptor + 16, length)) {
+			    bt7932_wake_report(bt, skb->data, length)) {
 				if (bt->wake_expected)
-					bt7932_log_wake(bt, descriptor + 16, length);
+					bt7932_log_wake(bt, skb->data, length);
 				pm_wakeup_dev_event(&bt->pdev->dev, 0, true);
 			}
 			hci_recv_frame(bt->hdev, skb);
+		} else if (geo->packet) {
+			u8 hci_hdr[4];
+
+			memcpy(hci_hdr, descriptor + sizeof(hdr),
+			       min_t(size_t, length, sizeof(hci_hdr)));
+			if (!bt7932_hci_length(geo->packet, hci_hdr, length))
+				return -EPROTO;
 		}
 		slot = (slot + 1) & BT7932_MASK;
 	}
@@ -1074,7 +1086,9 @@ static int bt7932_open(struct hci_dev *hdev)
 	 * failing its setup and faulting the transport. bt7932_resume()
 	 * unblocks it before it resumes HCI, which waits for this open.
 	 */
-	wait_event(bt->wake_wait, !READ_ONCE(bt->tx_blocked));
+	wait_event(bt->wake_wait,
+		   !READ_ONCE(bt->tx_blocked) || READ_ONCE(bt->fault) ||
+		   READ_ONCE(bt->stopping));
 	mutex_lock(&bt->lock);
 	if (bt->fault || !bt->ipc_ready || bt->stopping ||
 	    bt->pm_state != BT7932_RUNNING)
@@ -1125,7 +1139,9 @@ static int bt7932_send(struct hci_dev *hdev, struct sk_buff *skb)
 	if (!bt7932_hci_length(hci_skb_pkt_type(skb), skb->data, skb->len))
 		return -EINVAL;
 	spin_lock_irqsave(&bt->tx_queue.lock, flags);
-	if (READ_ONCE(bt->stopping) || READ_ONCE(bt->pm_state) != BT7932_RUNNING) {
+	if (READ_ONCE(bt->fault) || !READ_ONCE(bt->opened) ||
+	    READ_ONCE(bt->stopping) || READ_ONCE(bt->tx_blocked) ||
+	    READ_ONCE(bt->pm_state) != BT7932_RUNNING) {
 		spin_unlock_irqrestore(&bt->tx_queue.lock, flags);
 		return -EHOSTDOWN;
 	}
@@ -1865,7 +1881,9 @@ static int bt7932_arm_wakeup(struct bt7932 *bt)
 		bt->wake_armed = true;
 		bt->wake_expected = true;
 		/* A failed wake handshake would fault the transport. */
-		bt->tx_blocked = true;
+		spin_lock_irq(&bt->tx_queue.lock);
+		WRITE_ONCE(bt->tx_blocked, true);
+		spin_unlock_irq(&bt->tx_queue.lock);
 	}
 	mutex_unlock(&bt->lock);
 	if (ret) {
@@ -1887,7 +1905,7 @@ static void bt7932_disarm_wakeup(struct bt7932 *bt)
 	disable_irq_wake(bt->irq);
 	mutex_lock(&bt->lock);
 	bt->wake_armed = false;
-	bt->tx_blocked = false;
+	WRITE_ONCE(bt->tx_blocked, false);
 	bt->pci_saved = false;
 	mutex_unlock(&bt->lock);
 	wake_up_all(&bt->wake_wait);
@@ -2075,6 +2093,8 @@ static int bt7932_resume(struct device *dev)
 		mutex_lock(&bt->lock);
 		bt7932_fault_locked(bt, "radio gone after the sleep");
 		mutex_unlock(&bt->lock);
+		if (bt->wake_armed)
+			bt7932_disarm_wakeup(bt);
 		apple_piodma_radio_recover();
 		return -ENODEV;
 	}
@@ -2138,6 +2158,8 @@ static void bt7932_shutdown(struct pci_dev *pdev)
 	wake_up_all(&bt->wake_wait);
 	cancel_work_sync(&bt->tx_work);
 	skb_queue_purge(&bt->tx_queue);
+	if (bt->wake_armed)
+		bt7932_disarm_wakeup(bt);
 	if (bt->irq_requested) {
 		free_irq(bt->irq, bt);
 		bt->irq_requested = false;
@@ -2170,6 +2192,8 @@ static void bt7932_remove(struct pci_dev *pdev)
 	wake_up_all(&bt->wake_wait);
 	cancel_work_sync(&bt->tx_work);
 	skb_queue_purge(&bt->tx_queue);
+	if (bt->wake_armed)
+		bt7932_disarm_wakeup(bt);
 	if (bt->irq_requested) {
 		free_irq(bt->irq, bt);
 		bt->irq_requested = false;
