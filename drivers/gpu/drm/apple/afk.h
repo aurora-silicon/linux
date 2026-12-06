@@ -186,6 +186,26 @@ static inline u32 afk_ring_advance(u32 ptr, u32 bytes, u32 bufsz,
 
 	return next == bufsz ? 0 : next;
 }
+
+static inline bool afk_ring_tx_has_space(u32 rptr, u32 wptr,
+					 size_t total_size, size_t bufsz,
+					 u32 stride)
+{
+	size_t available, needed, tail;
+
+	if (!stride || !bufsz || bufsz > U32_MAX || total_size >= bufsz ||
+	    rptr >= bufsz || wptr >= bufsz ||
+	    rptr % stride || wptr % stride || bufsz % stride)
+		return false;
+
+	available = rptr > wptr ? rptr - wptr : bufsz - wptr + rptr;
+	needed = roundup(total_size, (size_t)stride);
+	tail = bufsz - wptr;
+	if (total_size > tail)
+		needed += tail;
+
+	return needed < available;
+}
 static inline struct apple_epic_service *afk_service_get(struct apple_epic_service *service)
 {
 	unsigned long flags;

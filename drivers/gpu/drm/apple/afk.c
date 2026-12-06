@@ -3381,8 +3381,6 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 	total_size = sizeof(*hdr) + total_epic_size;
 
 	if (ep->wire_v2) {
-		u32 available, needed;
-
 		if (!ep->txbfr.ready || !ep->txbfr.stride ||
 		    (ep->txbfr.stride & (ep->txbfr.stride - 1)) ||
 		    rptr >= ep->txbfr.bufsz || wptr >= ep->txbfr.bufsz ||
@@ -3392,15 +3390,16 @@ static int afk_send_epic_token(struct apple_dcp_afkep *ep, u32 channel, u16 tag,
 			ret = -EPROTO;
 			goto out;
 		}
-		available = rptr > wptr ? rptr - wptr : ep->txbfr.bufsz - wptr + rptr;
-		needed = ALIGN(total_size, ep->txbfr.stride);
-		if (total_size > ep->txbfr.bufsz - wptr)
-			needed += ep->txbfr.bufsz - wptr;
 		/* Retain an empty slot; equal read/write pointers mean empty. */
-		if (needed >= available) {
+		if (!afk_ring_tx_has_space(rptr, wptr, total_size,
+					   ep->txbfr.bufsz, ep->txbfr.stride)) {
 			ret = -ENOSPC;
 			goto out;
 		}
+	} else if (!afk_ring_tx_has_space(rptr, wptr, total_size,
+					  ep->txbfr.bufsz, ep->txbfr.stride)) {
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	hdr = hdr2 = NULL;
