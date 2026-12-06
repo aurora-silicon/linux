@@ -470,6 +470,8 @@ struct ane_h16_session {
 	bool peer;
 	/* Reports served outside any request with no request waiting for them. */
 	u64 peer_reports;
+	/* Consecutive peer channel IRQs with no channel or mailbox work. */
+	unsigned int peer_empty_irqs;
 	u64 gate_last_ns;
 	struct delayed_work gate_work;
 	/* Firmware phases of the last successful EXECUTE. */
@@ -554,10 +556,20 @@ void ane_h16_session_recovered(struct ane_h16_session *s);
 int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
 			   u64 *first_ns);
 bool ane_h16_program_lost(const struct ane_h16_session *s, const struct ane_h16_program *p);
+/*
+ * Maximum consecutive peer channel IRQs with no channel status bit, ring
+ * entry, or mailbox activity serviced before masking the IRQ and quarantining
+ * the session to prevent a level-triggered IRQ storm.
+ */
+#define ANE_H16_PEER_EMPTY_IRQ_LIMIT 8
+
 int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_endpoint *e,
 			     u32 *mcache_size);
 int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_endpoint *e);
 int ane_h16_session_service(struct ane_h16_session *s);
+int ane_h16_session_service_peer(struct ane_h16_session *s, u32 *pending_out,
+				 bool *serviced_out);
+int ane_h16_session_peer_irq_account(struct ane_h16_session *s, bool serviced);
 
 void ane_h16_session_sync(struct ane_h16_session *s, struct ane_h16_program *p,
 			  bool for_device);
