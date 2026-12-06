@@ -213,6 +213,7 @@ struct apple_clpc_gpu {
 	unsigned int level;
 	unsigned long level_since;
 	struct delayed_work *wake;
+	unsigned long wake_delay;
 	/* Power cap in mW for the GPU's own budget, 0 for none (READ_ONCE) */
 	unsigned int cap_mw;
 	/*
@@ -369,9 +370,23 @@ void apple_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active)
 	spin_lock_irqsave(&gpu->lock, flags);
 	/* A cold GPU publisher must not wait for a deferrable CPU-idle timer.
 	 * Removal clears wake under this same lock before draining work.
+	 * When wake_delay is non-zero (gpu_demand with per-CPU idle_on_time
+	 * timers), queue a delayed wake instead of firing at delay 0 on the
+	 * submit edge: queue_delayed_work() is a no-op if sampling is already
+	 * queued, avoids catching a frame-paced client's submit burst as busy
+	 * CPU work, and still wakes sampling for low-CPU GPU streams or dense
+	 * submissions.
 	 */
-	if (active && !gpu->active && gpu->wake)
-		mod_delayed_work(system_freezable_power_efficient_wq, gpu->wake, 0);
+	if (active && gpu->wake) {
+		if (!gpu->wake_delay) {
+			if (!gpu->active)
+				mod_delayed_work(system_freezable_power_efficient_wq,
+						 gpu->wake, 0);
+		} else {
+			queue_delayed_work(system_freezable_power_efficient_wq,
+					   gpu->wake, gpu->wake_delay);
+		}
+	}
 	gpu->active = active;
 	gpu->updated_ns = ktime_get_mono_fast_ns();
 	gpu->sequence++;
@@ -1743,13 +1758,15 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	apple_clpc_profile_limit(clpc);
 
 	/*
-	 * Sample on time while graphics is powered, to see it power off, and in
-	 * low power when an SMC package power target is active. A static
-	 * ceiling is applied synchronously on profile change and a High Power
-	 * only profile has nothing to poll at idle, so both stay deferrable.
+	 * Sample on time while graphics is powered (to see it power off), while
+	 * a dense GPU submission streak is building, and in low power when an
+	 * SMC package power target is active. A static ceiling is applied
+	 * synchronously on profile change and a High Power only profile has
+	 * nothing to poll at idle, so both stay deferrable.
 	 */
 	apple_clpc_queue(clpc, !floor && !clpc->cpg_keepalive_active &&
-			 !clpc->gpu_on && !clpc->ane_qos_khz &&
+			 !clpc->gpu_on && !clpc->gpu_dense_streak &&
+			 !clpc->ane_qos_khz &&
 			 !apple_clpc_power_limited(clpc));
 }
 
@@ -2423,6 +2440,29 @@ static void apple_clpc_put_smc_np(void *data)
 	of_node_put(clpc->smc_np);
 }
 
+/*
+ * Sample at once at a cold publication where that publication is the demand.
+ * Where demand comes from GPU streaming/dense sampling (gpu_demand) with
+ * per-CPU idle_on_time timers, low-CPU GPU work cannot rely on a CPU busy
+ * timer to wake sampling from idle: queue a wake delayed by one sampling
+ * period instead of firing at delay 0 on the submit edge, so a frame-paced
+ * client's submit burst is not caught as busy CPU work while streaming and
+ * dense low-CPU GPU workloads still wake active sampling.
+ */
+static void apple_clpc_gpu_wake_init(struct apple_clpc *clpc)
+{
+	if (!clpc->has_pmc || !clpc->gpu)
+		return;
+	if (!clpc->hw->gpu_demand) {
+		clpc->gpu->wake = &clpc->work;
+		clpc->gpu->wake_delay = 0;
+	} else if (clpc->idle_timers) {
+		clpc->gpu->wake = &clpc->work;
+		clpc->gpu->wake_delay = max_t(unsigned long,
+					      msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 1);
+	}
+}
+
 static int apple_clpc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2650,12 +2690,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 			clpc->cpuhp_added = true;
 		}
 	}
-	/* Sample at a cold publication only where that publication is the demand.
-	 * Dense counting needs no extra sample, and one taken as each frame of a
-	 * frame-paced client starts finds its CPUs busy and votes their fabric.
-	 */
-	if (clpc->has_pmc && clpc->gpu && !clpc->hw->gpu_demand)
-		clpc->gpu->wake = &clpc->work;
+	apple_clpc_gpu_wake_init(clpc);
 
 	if (clpc->ane)
 		clpc->ane->wake = &clpc->work;
@@ -4398,6 +4433,56 @@ static void apple_clpc_profile_reset_test(struct kunit *test)
 	free_cpumask_var(clpc->covered);
 }
 
+static void apple_clpc_t8140_idle_gpu_wake_test(struct kunit *test)
+{
+	struct apple_clpc_gpu *gpu = kzalloc_obj(*gpu);
+	struct apple_clpc *clpc = kunit_kzalloc(test, sizeof(*clpc), GFP_KERNEL);
+	struct apple_clpc_wake_test wake;
+	struct apple_clpc_idle_timer dummy_timer;
+
+	KUNIT_ASSERT_NOT_NULL(test, gpu);
+	KUNIT_ASSERT_NOT_NULL(test, clpc);
+	kref_init(&gpu->ref);
+	spin_lock_init(&gpu->lock);
+	clpc->has_pmc = true;
+	clpc->gpu = gpu;
+	clpc->hw = &apple_clpc_hw_t8140;
+
+	/* Without per-CPU idle_timers, gpu_demand leaves gpu->wake unset. */
+	apple_clpc_gpu_wake_init(clpc);
+	KUNIT_EXPECT_PTR_EQ(test, gpu->wake, NULL);
+	KUNIT_EXPECT_EQ(test, gpu->wake_delay, 0ul);
+
+	/* With per-CPU idle_timers, T8140 wires a delayed wake (not delay 0). */
+	clpc->idle_timers = (__force struct apple_clpc_idle_timer __percpu *)&dummy_timer;
+	apple_clpc_gpu_wake_init(clpc);
+	KUNIT_EXPECT_PTR_EQ(test, gpu->wake, &clpc->work);
+	KUNIT_EXPECT_GT(test, gpu->wake_delay, 0ul);
+
+	/* Delayed wake fires both on cold active edge and repeated active submits. */
+	INIT_DELAYED_WORK(&wake.work, apple_clpc_wake_complete);
+	init_completion(&wake.done);
+	gpu->wake = &wake.work;
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+
+	reinit_completion(&wake.done);
+	apple_clpc_gpu_set_active(gpu, true);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&wake.done, HZ), 0ul);
+
+	gpu->wake = NULL;
+	cancel_delayed_work_sync(&wake.work);
+
+	/* Non-gpu_demand SoCs keep immediate (delay 0) cold publication wakes. */
+	clpc->hw = &apple_clpc_hw_t8132;
+	apple_clpc_gpu_wake_init(clpc);
+	KUNIT_EXPECT_PTR_EQ(test, gpu->wake, &clpc->work);
+	KUNIT_EXPECT_EQ(test, gpu->wake_delay, 0ul);
+
+	gpu->wake = NULL;
+	apple_clpc_gpu_put(gpu);
+}
+
 static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_step_khz_test),
 	KUNIT_CASE(apple_clpc_steps_first_test),
@@ -4407,6 +4492,7 @@ static struct kunit_case apple_clpc_policy_cases[] = {
 	KUNIT_CASE(apple_clpc_gpu_busy_clear_test),
 	KUNIT_CASE(apple_clpc_t6050_gpu_fabric_test),
 	KUNIT_CASE(apple_clpc_profile_reset_test),
+	KUNIT_CASE(apple_clpc_t8140_idle_gpu_wake_test),
 	{}
 };
 static struct kunit_suite apple_clpc_policy_suite = {
