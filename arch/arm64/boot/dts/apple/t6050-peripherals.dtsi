@@ -3442,8 +3442,9 @@
 		compatible = "apple,t6050-ane";
 		reg = <0x5 0x8000000 0x0 0x2000000>,
 		      <0x2 0x80900000 0x0 0x18000>,
-		      <0x2 0x80921590 0x0 0x34>;
-		reg-names = "engine", "pmgr", "pwgate";
+		      <0x2 0x80921590 0x0 0x34>,
+		      <0x5 0x84000000 0x0 0x2000000>;
+		reg-names = "engine", "pmgr", "pwgate", "xl";
 		interrupts = <AIC_IRQ 0 954 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 967 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&ane0_dart 0>, <&ane0_dart1 0>, <&ane0_dart2 0>;
