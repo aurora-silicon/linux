@@ -223,9 +223,10 @@ pub(crate) const T8103: PlatformProfile = PlatformProfile {
     },
     persistent_enrol: true,
     nonce_session: false,
-    // Off: Touch ID setup on a cold-boot SEP rewrites a session record that
-    // predates Linux, so the guard would only block it.
-    xart_guard: 0,
+    // On: KeybagSetupWindow and FirstActivationWindow (with read-before-write
+    // tracking and PREVIOUS_PATH backup) cover first-time M1 identity keybag
+    // provisioning while protecting unrelated pre-Linux macOS records.
+    xart_guard: 1,
 };
 
 /// M1 Pro (J316s). The M1 family cold-boots its SEP like T8103, so the boot
@@ -264,9 +265,9 @@ pub(crate) const T6000: PlatformProfile = PlatformProfile {
     },
     persistent_enrol: true,
     nonce_session: false,
-    // As T8103. On J316s, creating the identity keybag also rewrites a
-    // session record that predates Linux.
-    xart_guard: 0,
+    // As T8103. KeybagSetupWindow and FirstActivationWindow cover first-time
+    // identity keybag provisioning while guarding unrelated pre-Linux records.
+    xart_guard: 1,
 };
 
 pub(crate) const T6020: PlatformProfile = PlatformProfile {
