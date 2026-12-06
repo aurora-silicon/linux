@@ -4,6 +4,8 @@
  */
 
 #include <kunit/test.h>
+#include <linux/mm.h>
+#include <linux/vmalloc.h>
 
 static const u8 sep_test_key32[32] = {
 	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
@@ -230,14 +232,194 @@ static void sep_gcm_rejects_size_t_overflow_and_limits(struct kunit *test)
 			-EINVAL);
 }
 
+static void sep_test_vfree_action(void *data)
+{
+	vfree(data);
+}
+
+static void sep_gcm12_vmalloc_multipage_roundtrip(struct kunit *test)
+{
+	static const u8 aad[13] = "sep-vmalloc!!";
+	size_t pt_len = PAGE_SIZE + 123;
+	size_t off = 37;
+	size_t total = sizeof(aad) + pt_len + SEP_GCM_TAG_LEN;
+	size_t alloc_len = off + total + 64;
+	u8 *raw, *buf, *orig_pt, *saved_ct;
+	size_t i;
+
+	raw = vmalloc(alloc_len);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sep_test_vfree_action,
+						  raw),
+			0);
+	orig_pt = vmalloc(pt_len);
+	KUNIT_ASSERT_NOT_NULL(test, orig_pt);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sep_test_vfree_action,
+						  orig_pt),
+			0);
+	saved_ct = vmalloc(pt_len);
+	KUNIT_ASSERT_NOT_NULL(test, saved_ct);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sep_test_vfree_action,
+						  saved_ct),
+			0);
+
+	buf = raw + off;
+	for (i = 0; i < pt_len; i++)
+		orig_pt[i] = (u8)((i * 31 + 7) & 0xff);
+	memcpy(buf, aad, sizeof(aad));
+	memcpy(buf + sizeof(aad), orig_pt, pt_len);
+	memset(buf + sizeof(aad) + pt_len, 0, SEP_GCM_TAG_LEN);
+
+	KUNIT_ASSERT_EQ(test,
+			sep_gcm(1, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), buf, total, pt_len),
+			0);
+	KUNIT_EXPECT_NE(test, memcmp(buf + sizeof(aad), orig_pt, pt_len), 0);
+	memcpy(saved_ct, buf + sizeof(aad), pt_len);
+
+	/* Flip a tag bit: decrypt must fail with -EBADMSG without leaking plaintext. */
+	buf[total - 1] ^= 0x01;
+	KUNIT_EXPECT_EQ(test,
+			sep_gcm(0, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), buf, total, pt_len),
+			-EBADMSG);
+	KUNIT_EXPECT_EQ(test, memcmp(buf + sizeof(aad), saved_ct, pt_len), 0);
+	buf[total - 1] ^= 0x01;
+
+	/* Valid decrypt across multiple vmalloc pages must recover exact plaintext. */
+	KUNIT_ASSERT_EQ(test,
+			sep_gcm(0, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), buf, total, pt_len),
+			0);
+	KUNIT_EXPECT_EQ(test, memcmp(buf + sizeof(aad), orig_pt, pt_len), 0);
+}
+
+static void sep_gcm12_stack_buf_roundtrip(struct kunit *test)
+{
+	static const u8 aad[12] = "sep-stack-ad";
+	static const u8 pt[32] = "STACK-VMAP-SECRET-PAYLOAD-012345";
+	u8 stack_buf[sizeof(aad) + sizeof(pt) + SEP_GCM_TAG_LEN];
+
+	memcpy(stack_buf, aad, sizeof(aad));
+	memcpy(stack_buf + sizeof(aad), pt, sizeof(pt));
+	memset(stack_buf + sizeof(aad) + sizeof(pt), 0, SEP_GCM_TAG_LEN);
+
+	KUNIT_ASSERT_EQ(test,
+			sep_gcm(1, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), stack_buf, sizeof(stack_buf),
+				sizeof(pt)),
+			0);
+	KUNIT_EXPECT_NE(test, memcmp(stack_buf + sizeof(aad), pt, sizeof(pt)), 0);
+
+	KUNIT_ASSERT_EQ(test,
+			sep_gcm(0, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), stack_buf, sizeof(stack_buf),
+				sizeof(pt)),
+			0);
+	KUNIT_EXPECT_EQ(test, memcmp(stack_buf + sizeof(aad), pt, sizeof(pt)), 0);
+}
+
+static u8 sep_test_static_buf[12 + 32 + SEP_GCM_TAG_LEN];
+
+static void sep_gcm12_static_buf_roundtrip(struct kunit *test)
+{
+	static const u8 aad[12] = "sep-static!!";
+	static const u8 pt[32] = "STATIC-BSS-NONLINEAR-BUFFER-6789";
+	u8 saved_ct[sizeof(pt)];
+
+	memcpy(sep_test_static_buf, aad, sizeof(aad));
+	memcpy(sep_test_static_buf + sizeof(aad), pt, sizeof(pt));
+	memset(sep_test_static_buf + sizeof(aad) + sizeof(pt), 0,
+	       SEP_GCM_TAG_LEN);
+
+	KUNIT_ASSERT_EQ(test,
+			sep_gcm(1, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), sep_test_static_buf,
+				sizeof(sep_test_static_buf), sizeof(pt)),
+			0);
+	KUNIT_EXPECT_NE(test,
+			memcmp(sep_test_static_buf + sizeof(aad), pt,
+			       sizeof(pt)),
+			0);
+	memcpy(saved_ct, sep_test_static_buf + sizeof(aad), sizeof(pt));
+
+	/* Tampered tag must fail and leave static buffer ciphertext untouched. */
+	sep_test_static_buf[sizeof(sep_test_static_buf) - 1] ^= 0x80;
+	KUNIT_EXPECT_EQ(test,
+			sep_gcm(0, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), sep_test_static_buf,
+				sizeof(sep_test_static_buf), sizeof(pt)),
+			-EBADMSG);
+	KUNIT_EXPECT_EQ(test,
+			memcmp(sep_test_static_buf + sizeof(aad), saved_ct,
+			       sizeof(pt)),
+			0);
+	sep_test_static_buf[sizeof(sep_test_static_buf) - 1] ^= 0x80;
+
+	KUNIT_ASSERT_EQ(test,
+			sep_gcm(0, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), sep_test_static_buf,
+				sizeof(sep_test_static_buf), sizeof(pt)),
+			0);
+	KUNIT_EXPECT_EQ(test,
+			memcmp(sep_test_static_buf + sizeof(aad), pt,
+			       sizeof(pt)),
+			0);
+}
+
+static void sep_gcm12_bad_tag_does_not_leak_plaintext(struct kunit *test)
+{
+	static const u8 aad[12] = "sep-gcm12-ad";
+	static const u8 pt[32] = "GCM12-SECRET-KEY-MATERIAL-012345";
+	size_t total = sizeof(aad) + sizeof(pt) + SEP_GCM_TAG_LEN;
+	u8 *buf = kunit_kzalloc(test, total, GFP_KERNEL);
+	u8 saved_ct[sizeof(pt)];
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	memcpy(buf, aad, sizeof(aad));
+	memcpy(buf + sizeof(aad), pt, sizeof(pt));
+
+	KUNIT_ASSERT_EQ(test,
+			sep_gcm(1, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), buf, total, sizeof(pt)),
+			0);
+	memcpy(saved_ct, buf + sizeof(aad), sizeof(pt));
+
+	/* Flip one bit in the tag: decrypt must fail without writing plaintext. */
+	buf[total - 1] ^= 0x01;
+	KUNIT_EXPECT_EQ(test,
+			sep_gcm(0, sep_test_key32, sizeof(sep_test_key32),
+				sep_test_iv12, sizeof(sep_test_iv12),
+				sizeof(aad), buf, total, sizeof(pt)),
+			-EBADMSG);
+	KUNIT_EXPECT_NE(test, memcmp(buf + sizeof(aad), pt, sizeof(pt)), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(buf + sizeof(aad), saved_ct, sizeof(pt)), 0);
+}
+
 static struct kunit_case sep_crypto_shim_test_cases[] = {
 	KUNIT_CASE(sep_gcm16_roundtrip_and_aad),
 	KUNIT_CASE(sep_gcm12_roundtrip_and_aad),
 	KUNIT_CASE(sep_gcm16_bad_tag_does_not_leak_plaintext),
 	KUNIT_CASE(sep_gcm16_bad_aad_does_not_leak_plaintext),
+	KUNIT_CASE(sep_gcm12_bad_tag_does_not_leak_plaintext),
 	KUNIT_CASE(sep_gcm12_rejects_u32_length_truncation),
 	KUNIT_CASE(sep_hmac_rejects_u32_length_truncation),
 	KUNIT_CASE(sep_gcm_rejects_size_t_overflow_and_limits),
+	KUNIT_CASE(sep_gcm12_vmalloc_multipage_roundtrip),
+	KUNIT_CASE(sep_gcm12_stack_buf_roundtrip),
+	KUNIT_CASE(sep_gcm12_static_buf_roundtrip),
 	{}
 };
 
