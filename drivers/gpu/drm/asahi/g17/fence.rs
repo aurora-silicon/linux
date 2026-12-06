@@ -707,9 +707,14 @@ mod tests {
     fn enomem_and_enospc_after_publication_become_eio() {
         assert_eq!(submit_result(true, Err(ENOMEM)), Err(EIO));
         assert_eq!(submit_result(true, Err(ENOSPC)), Err(EIO));
+        // A restart after publication would queue the published commands again.
+        assert_eq!(submit_result(true, Err(ERESTARTSYS)), Err(EIO));
+        assert_eq!(submit_result(true, Err(EAGAIN)), Err(EIO));
         // Before publication they keep their meaning: nothing changed.
         assert_eq!(submit_result(false, Err(ENOMEM)), Err(ENOMEM));
         assert_eq!(submit_result(false, Err(ENOSPC)), Err(ENOSPC));
+        assert_eq!(submit_result(false, Err(ERESTARTSYS)), Err(ERESTARTSYS));
+        assert_eq!(submit_result(false, Err(EAGAIN)), Err(EAGAIN));
         // Other results are never rewritten.
         assert_eq!(submit_result(true, Err(EINVAL)), Err(EINVAL));
         assert_eq!(submit_result(true, Ok(())), Ok(()));
@@ -1394,11 +1399,14 @@ pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
     !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
 }
 
-/// The result a submission returns. ENOMEM and ENOSPC promise that nothing changed, so the same
-/// failures after its outputs were published are returned as EIO: the outputs carry the failure.
+/// The result a submission returns. ENOMEM and ENOSPC promise that nothing changed, and
+/// ERESTARTSYS and EAGAIN have the ioctl called again as it is, so the same results after its
+/// outputs were published are returned as EIO: the outputs carry the failure, and a restart would
+/// queue the commands already queued a second time. A compute command's SUBMIT-time provisioning
+/// can wait for a recovery or for reclaim after earlier commands of the submission were queued.
 pub(crate) fn submit_result(published: bool, result: Result) -> Result {
     match result {
-        Err(error) if published && (error == ENOMEM || error == ENOSPC) => Err(EIO),
+        Err(error) if published && [ENOMEM, ENOSPC, ERESTARTSYS, EAGAIN].contains(&error) => Err(EIO),
         result => result,
     }
 }
