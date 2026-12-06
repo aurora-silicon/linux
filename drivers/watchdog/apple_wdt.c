@@ -341,7 +341,7 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
 	wdt->clk_rate = clk_get_rate(clk);
-	if (!wdt->clk_rate || wdt->clk_rate > U32_MAX)
+	if (!wdt->clk_rate || (u64)wdt->clk_rate > U32_MAX)
 		return -EINVAL;
 
 	platform_set_drvdata(pdev, wdt);
