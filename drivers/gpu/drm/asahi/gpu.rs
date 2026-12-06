@@ -405,6 +405,8 @@ pub(crate) struct GpuManager {
     crashed: AtomicBool,
     /// Set once the over-limit firmware-private garbage was reported as held.
     garbage_held: AtomicBool,
+    /// Arming state of the syncobj wait hint (`syncobj_wait_hint`).
+    wait_hint: crate::wait_hint::WaitHint,
     #[pin]
     alloc: Mutex<KernelAllocators>,
     io_mappings: KVec<mmu::KernelMapping>,
@@ -1238,6 +1240,7 @@ impl GpuManager::ver {
                 sleep_sealed: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 garbage_held: AtomicBool::new(false),
+                wait_hint: crate::wait_hint::WaitHint::new(),
                 event_manager,
                 stats: stats_snap.clone(),
                 raw_stats: raw_stats_snap.clone(),
@@ -1787,10 +1790,6 @@ impl GpuManager::ver {
     }
 }
 
-extern "C" {
-    fn asahi_min_cpu_capacity() -> u32;
-}
-
 #[versions(AGX)]
 impl Gpu for GpuManager::ver {
     /// Render commands may make only their fragment half wait for earlier
@@ -1805,22 +1804,12 @@ impl Gpu for GpuManager::ver {
     /// sleeps briefly between submissions and the CPU scheduler places and
     /// clocks it like idle work: on G13/G14 a single client then spends more
     /// time waking, recording and submitting than the GPU spends executing.
-    /// Give its blocking syncobj waits the G17 feed's expiring capacity hint
-    /// (half of the capacity scale, valid for 8 ms after each submission) when
-    /// that fits on every CPU, so the hint only raises the clock of the core
-    /// the waiter wakes on. Where the smallest cores are below half scale the
-    /// hint would move the waiter to another cluster instead, so none is given.
-    /// The hint changes no task attribute or affinity.
+    /// Give the blocking syncobj waits of a client that submits back to back
+    /// an expiring capacity hint (see `wait_hint`). The hint changes no task
+    /// attribute or affinity.
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
-        /// Half of the CPU capacity scale (0..1024), as for the G17 feed.
-        const WAIT_UTIL_MIN: u32 = 512;
-        const WAIT_HINT_MS: u32 = 8;
-        if !cfg!(CONFIG_UCLAMP_TASK) {
-            return None;
-        }
-        // SAFETY: The helper only reads the per-CPU capacity table.
-        let smallest = unsafe { asahi_min_cpu_capacity() };
-        (smallest >= WAIT_UTIL_MIN).then_some((WAIT_UTIL_MIN, WAIT_HINT_MS))
+        // Called once per successful submission (`file.rs`).
+        self.wait_hint.after_submit()
     }
 
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> {

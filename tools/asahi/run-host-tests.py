@@ -893,6 +893,8 @@ ASAHI_RUST.append('g14-v27-2-abi-tests.rs')
 ASAHI_RUST.append('pmp-alloc-tests.rs')
 # Legacy compute preemption buffer reuse policy.
 ASAHI_RUST.append('preempt-pool-tests.rs')
+# Syncobj wait hint arming (legacy backend).
+ASAHI_RUST.append('wait-hint-tests.rs')
 
 # Python that runs on the host but imports its neighbours, so it keeps the
 # script directory on sys.path (-E -s instead of -I).
