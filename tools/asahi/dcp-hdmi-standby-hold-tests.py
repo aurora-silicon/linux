@@ -93,6 +93,8 @@ typedef long long s64;
 #define system_freezable_wq NULL
 #define delayed_work_pending(dw) ((dw)->pending)
 
+static int t6050_ext_sleep = 1;
+
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; bool pending; long due; };
 struct mutex { bool held; };
