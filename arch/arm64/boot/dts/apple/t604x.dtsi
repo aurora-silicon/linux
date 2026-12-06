@@ -1445,6 +1445,8 @@
 				<&ps_isp_clr>, <&ps_ispsens0>;
 		/* the shared memory window above the firmware's 32 MiB */
 		apple,dart-vm-size = /bits/ 64 <0xde600000>;
+		/* ADT isp0 function-ane_ep_control/data_param_set/get */
+		apple,ane = <&ane>;
 		status = "disabled";
 	};
 

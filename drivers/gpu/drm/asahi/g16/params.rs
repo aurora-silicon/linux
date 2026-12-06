@@ -119,7 +119,8 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         }
         | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
         | crate::g17::sync_output::FEATURE_CUMULATIVE_SIGNALS
-        | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+        | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2
+        | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64;
     params.gpu_generation = gpu.cfg.gpu_generation;
     params.gpu_variant = gpu.cfg.gpu_variant as u32;
     params.gpu_revision = gpu.cfg.gpu_revision;
@@ -130,6 +131,7 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
     params.max_frequency_khz = gpu.max_frequency_khz;
     params.usc_generation = 3;
     params.gpu_hal_generation = gpu.cfg.gpu_hal_generation;
+    params.max_mesh_workgroups = gpu.cfg.max_mesh_workgroups;
     params.max_commands_per_submission = super::command::MAX_COMMANDS;
     params.max_attachments = hw::sizes::MAX_ATTACHMENTS as u32;
     for (i, mask) in gpu.id.core_masks.iter().enumerate() {

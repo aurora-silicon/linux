@@ -480,6 +480,14 @@ ASAHI_TESTS = {
     'g16-late-pb-spare-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
+    'g16-submit-refusal-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'always-refuse', 'no-eio-rewrite'), []),
+    'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
+    'g16-t8122-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t8122', 'drop-forward'), []),
+    'g16-t8132-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t8132', 'drop-forward'), []),
     'g17-t8140-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t8140', 'drop-forward'), []),
     'g17-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
@@ -761,7 +769,8 @@ ASAHI_TESTS = {
                                    'uncached-g17p-queue-records', 'rebound-work-slot', 'retarget-same-vm',
                                    'unbound-channel', 'uncached-g17p-nodes', 'defer-unexposed',
                                    'unexposed-head', 'queue-records-no-flush', 'queue-records-early-flush',
-                                   'queue-records-until-stop', 'channel-unconsumed-release'), []),
+                                   'queue-records-until-stop', 'channel-unconsumed-release',
+                                   'client-uncached', 'client-skips-reuse', 'client-charged-pages'), []),
     'g17-output-fence-tests.py': [([], PASS)]
         + mutations('--mutation', ('unlocked-member-done', 'set-error-when-signalled',
                                    'check-outside-lock'), []),
@@ -805,7 +814,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('every-count', 'sibling-only', 'compute-every-count',
                                    'hazard-every-count', 'count-ignored', 'idle-siblings-promoted',
                                    'no-count', 'compute-dropped', 'hazard-dropped',
-                                   'render-dropped', 'render-several-only', 'own-pair-dropped',
+                                   'render-dropped', 'render-several-only', 'own-pair-promoted',
+                                   'own-pair-untyped-dropped', 'own-pair-hazard-promoted',
                                    'undrained-promoted'), []),
     'g17-render-depth-tests.py': [([], PASS)]
         + mutations('--mutation', ('global-forgive-64', 'm5-stuck-32'), []),
@@ -833,6 +843,9 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
+    'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
+        '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
+                       'root-populate'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
@@ -889,6 +902,11 @@ ASAHI_TESTS = {
     'pmp-agx-vote-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'pmp-floor-tests.py': [([], PASS)] + mutations('--mutant', ['no-hold', 'no-rate', 'no-streak', 'bad-word', 'foreign-ok', 'no-names', 'no-sum', 'zero-ok', 'lane-wide', 'class-twice'], []),
     'pmp-j613-hwmon-tests.py': [([], PASS)],
+    'pmp-teardown-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-under-lock', 'skip-retain-dma',
+                                   'unregister-after-stop', 'skip-retired-store',
+                                   'skip-cpu-run-check', 'cpu-run-after-bootargs',
+                                   'skip-telemetry-unregister', 'skip-drop-teardown'), out()),
     'pmp-thermal-poll-tests.py': [([], PASS)],
     'pmu-rtc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
@@ -955,6 +973,7 @@ ASAHI_TESTS = {
     't8132-usb4-policy-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
+    'tb-dp-relink-hold-tests.py': [([], PASS)],
     'tb-dp-repair-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'tbnet-lifecycle-tests.py': [(out(), PASS)]
         + mutations('--mutant', (

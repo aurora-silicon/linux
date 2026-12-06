@@ -293,6 +293,11 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* macOS gives the ISP 0x485660000 and 1 on the J616s. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	/* The DSID macOS grants the J616s camera's spill (0x300000 bytes). */
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.power_words = ane_h16_power_words,

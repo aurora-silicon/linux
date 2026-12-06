@@ -54,6 +54,7 @@ obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp-announce-test.o
 
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += afk-service-test.o
 obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_cec_test.o
+obj-$(CONFIG_DRM_APPLE_KUNIT_TEST) += dcp_scale_test.o
 
 obj-$(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) += afkv2-test.o
 appledrm-$(CONFIG_DRM_APPLE_PARSER_KUNIT_TEST) += parser-bounds-test.o
