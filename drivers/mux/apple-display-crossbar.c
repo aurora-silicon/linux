@@ -1674,7 +1674,7 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 static int apple_dpxbar_suspend(struct device *dev)
 {
 	struct apple_dpxbar *xbar = dev_get_drvdata(dev);
-	unsigned long released = 0, flags;
+	unsigned long released = 0, disabled = 0, flags;
 	unsigned int i;
 	int ret = 0;
 
@@ -1691,12 +1691,17 @@ static int apple_dpxbar_suspend(struct device *dev)
 			ret = t8142_link_down(xbar, i);
 			if (ret)
 				break;
+			set_bit(i, &disabled);
 		}
 		set_bit(i, &released);
 	}
-	spin_unlock_irqrestore(&xbar->lock, flags);
-	if (ret)
+	if (ret) {
+		for_each_set_bit(i, &disabled, T8142_MUX_MAX)
+			t8142_link_up(xbar, i);
+		spin_unlock_irqrestore(&xbar->lock, flags);
 		return ret;
+	}
+	spin_unlock_irqrestore(&xbar->lock, flags);
 
 	for_each_set_bit(i, &released, T8142_MUX_MAX) {
 		ret = pm_runtime_put_sync_suspend(xbar->common_pd);
@@ -1707,9 +1712,26 @@ static int apple_dpxbar_suspend(struct device *dev)
 		set_bit(i, &xbar->sleep_rpm_released);
 	}
 	if (ret < 0) {
-		for_each_set_bit(i, &xbar->sleep_rpm_released, T8142_MUX_MAX)
-			pm_runtime_resume_and_get(xbar->common_pd);
-		xbar->sleep_rpm_released = 0;
+		bool pd_restored = true;
+
+		for_each_set_bit(i, &xbar->sleep_rpm_released, T8142_MUX_MAX) {
+			if (pm_runtime_resume_and_get(xbar->common_pd) < 0)
+				pd_restored = false;
+			else
+				clear_bit(i, &xbar->sleep_rpm_released);
+		}
+		if (pd_restored) {
+			spin_lock_irqsave(&xbar->lock, flags);
+			for_each_set_bit(i, &released, T8142_MUX_MAX) {
+				int state = xbar->selected_dispext[i];
+
+				if (state >= 0)
+					apple_dpxbar_t8142_program_route(xbar, i, state);
+			}
+			for_each_set_bit(i, &disabled, T8142_MUX_MAX)
+				t8142_link_up(xbar, i);
+			spin_unlock_irqrestore(&xbar->lock, flags);
+		}
 		return ret;
 	}
 	return 0;
