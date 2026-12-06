@@ -320,12 +320,13 @@ const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
  * here has no A352 entry, so this driver never sends it on 27.3
  * (iomfb_v27_opaque_x_id()); the id is kept as the measured reference.
  *
- * 27.2, the only build this driver sends it on: 0x4f, assumed to number
- * this property as 27.3 does. macOS 27.2.1
- * on the K114s uses A352 0x49 as 27.3 does, not as opaque-X: it sets it
- * to 1 on entering a PQ mode and back to 0 on leaving it (our HV trace of
- * its DCP calls, traces/display/20261129-hv-dcp). Not yet measured: the
- * K114s CRC row (linux#4453) decides it.
+ * 27.2, the only build this driver sends it on: 0x4f, as on 27.3. macOS
+ * 27.2.1 on the K114s uses A352 0x49 as 27.3 does, not as opaque-X: it
+ * sets it to 1 on entering a PQ mode and back to 0 on leaving it (our HV
+ * trace of its DCP calls, traces/display/20261129-hv-dcp). Measured on the
+ * K114s (T6050) eDP: the firmware accepts it, and XRGB8888/XBGR8888 with
+ * X = 0, 0xff or mixed then give the opaque ARGB blend CRC, also after
+ * DPMS and s2idle (linux#4663, linux#4453).
  *
  * 27.0 (J714s) has no known id and keeps the alpha-only primary.
  */
