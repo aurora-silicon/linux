@@ -230,6 +230,55 @@ static void t8112_lab_pmu32(struct apple_sleep *s, u16 reg, u32 v)
 		t8112_lab_pmu(s, reg + i, v >> (8 * i));
 }
 
+/*
+ * LAB (linux#4226) lab_mcc: full 32-bit DCS0-7 + MCC power words and the MCC channel bitmaps
+ * t8112_mcc_channel_stop() clears, snapshotted in RAM at the commit start (S0), before (M0) and
+ * after (S1, M1) the channel stop, at the end (S2), and 200 ms after commit = 1 (S3, observer).
+ * Written to PMU scratch at the end: 0x8400 = 0x5c, then S0 M0 S1 M1 S2 (u32 LE, 59 words);
+ * S3 at 0x8514 (9 words). Replaces the 0x8400 end dump.
+ */
+static bool t8112_lab_mcc;
+module_param_named(lab_mcc, t8112_lab_mcc, bool, 0444);
+static const u32 t8112_lab_dcs_ps[9] = { 0x2f8, 0x300, 0x308, 0x310, 0x318, 0x320, 0x328, 0x330, 0x2f0 };
+static u32 t8112_lab_mccsnap[59];
+
+static void t8112_lab_snap_dcs(struct apple_sleep *s, u32 *d)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(t8112_lab_dcs_ps); i++)
+		d[i] = readl(s->ps + t8112_lab_dcs_ps[i]);
+}
+
+static void t8112_lab_snap_mcc(u32 *d)
+{
+	int i, n = 0;
+	u64 q;
+
+	for (i = 0; i < 3; i++) {
+		q = t8112.mcc[i] ? readq(t8112.mcc[i]) : ~0ULL;
+		d[n++] = lower_32_bits(q);
+		d[n++] = upper_32_bits(q);
+	}
+	for (i = 0; i < 4; i++) {
+		q = t8112.mcc[i] ? readq(t8112.mcc[i] + 0x800) : ~0ULL;
+		d[n++] = lower_32_bits(q);
+		d[n++] = upper_32_bits(q);
+	}
+	d[n++] = t8112.mcc[4] ? readl(t8112.mcc[4] + 0x584) : ~0U;
+	d[n++] = t8112.mcc[4] ? readl(t8112.mcc[4] + 0x588) : ~0U;
+}
+
+static void t8112_lab_mcc_write(struct apple_sleep *s)
+{
+	int i;
+
+	t8112_lab_pmu(s, 0x8400, 0);
+	for (i = 0; i < ARRAY_SIZE(t8112_lab_mccsnap); i++)
+		t8112_lab_pmu32(s, 0x8401 + 4 * i, t8112_lab_mccsnap[i]);
+	t8112_lab_pmu(s, 0x8400, 0x5c);
+}
+
 /* LAB: power words to lower at the commit if on, after t8112_commit_off[] (offsets in "ps") */
 static u32 t8112_lab_lower[16];
 static int t8112_lab_nlower;
@@ -759,6 +808,8 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	sleep_ps_save(s);
 	if (t8112_lab_dump)
 		t8112_lab_dump_start(s);
+	if (t8112_lab_mcc)
+		t8112_lab_snap_dcs(s, &t8112_lab_mccsnap[0]);
 
 	/* Wait for SEP to gate after its sleep message, as on T8103. */
 	if (apple_sleep_enclave.stop) {
@@ -898,7 +949,13 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	dsb(sy);
 	t8112_write_hid4(pcore, hid4_orig);
 
+	if (t8112_lab_mcc)
+		t8112_lab_snap_mcc(&t8112_lab_mccsnap[9]);
 	t8112_mcc_channel_stop();
+	if (t8112_lab_mcc) {
+		t8112_lab_snap_dcs(s, &t8112_lab_mccsnap[25]);
+		t8112_lab_snap_mcc(&t8112_lab_mccsnap[34]);
+	}
 
 	for (i = 0; i < ARRAY_SIZE(t8112_mux_park); i++)
 		writel(T8112_MUX_PARK_VAL, t8112.clk_mux + t8112_mux_park[i]);
@@ -940,8 +997,13 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	/* Snapshot wake status before committing WFI (read-only). */
 	for (i = 0; i < s->soc->wake_words; i++)
 		t8112.wake_entry[i] = readl(s->wake + s->soc->wake_status + i * 4);
+	if (t8112_lab_mcc) {
+		t8112_lab_snap_dcs(s, &t8112_lab_mccsnap[50]);
+		t8112_lab_mcc_write(s);
+	}
 	if (t8112_lab_dump) {
-		t8112_lab_dump_ps(s);
+		if (!t8112_lab_mcc)
+			t8112_lab_dump_ps(s);
 		t8112_lab_pmu(s, 0x8500, 0);
 		t8112_lab_pmu32(s, 0x8501, t8112.dcs_saved);
 		t8112_lab_pmu32(s, 0x8505, t8112.dcs_down_val);
@@ -972,6 +1034,9 @@ static void t8112_post_timer(struct apple_sleep *s)
 	t8112_lab_pmu32(s, 0x8389, readl(s->commit));
 	t8112_lab_pmu32(s, 0x838d, readl(s->pwrgate + T8112_PWRGATE_E));
 	t8112_lab_pmu32(s, 0x8391, readl(s->pwrgate + T8112_PWRGATE_P));
+	if (t8112_lab_mcc)
+		for (i = 0; i < ARRAY_SIZE(t8112_lab_dcs_ps); i++)
+			t8112_lab_pmu32(s, 0x8514 + 4 * i, readl(s->ps + t8112_lab_dcs_ps[i]));
 	for (i = 0; i < s->soc->wake_words && i < 8; i++)
 		t8112_lab_pmu32(s, 0x8395 + 4 * i, readl(s->wake + s->soc->wake_status + i * 4));
 	t8112_lab_pmu(s, 0x8380, 0x6b);
