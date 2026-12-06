@@ -7,6 +7,9 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
 
 struct dcp_cec_test_ctx {
 	struct device *dev;
@@ -34,8 +37,13 @@ struct dcp_cec_test_ctx {
 
 	void (*on_open)(struct dcp_cec_test_ctx *ctx);
 	void (*on_close)(struct dcp_cec_test_ctx *ctx);
+	void (*on_edid)(struct dcp_cec_test_ctx *ctx);
 	void (*on_send)(struct dcp_cec_test_ctx *ctx);
 	void (*on_err)(struct dcp_cec_test_ctx *ctx);
+
+	struct completion edid_entered;
+	struct completion edid_release;
+	struct completion unblock_done;
 };
 
 static struct dcp_cec_test_ctx *dcp_cec_active_ctx;
@@ -97,6 +105,8 @@ static int dcp_cec_stub_call(struct apple_epic_service *srv, u32 cmd,
 					return -EMSGSIZE;
 				ctx->get_edid_calls++;
 				put_unaligned_le16(ctx->edid_pa, out + 0x00);
+				hook = ctx->on_edid;
+				ctx->on_edid = NULL;
 				break;
 
 			case DCP_CEC_CMD_SEND_CEC:
@@ -752,6 +762,123 @@ static void cec_adap_concurrent_replace_preserves_state_test(struct kunit *test)
 	dcp_cec_test_teardown(ctx);
 }
 
+static void dcp_cec_pause_on_edid(struct dcp_cec_test_ctx *ctx)
+{
+	complete(&ctx->edid_entered);
+	wait_for_completion_timeout(&ctx->edid_release, msecs_to_jiffies(2000));
+}
+
+static int dcp_cec_release_edid_on_stop(void *data)
+{
+	struct dcp_cec_test_ctx *ctx = data;
+	struct dcp_cec *cec = ctx->dcp->cec;
+	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+
+	while (!READ_ONCE(cec->stopping) && time_before(jiffies, deadline))
+		usleep_range(1000, 2000);
+
+	complete(&ctx->edid_release);
+	complete(&ctx->unblock_done);
+	return 0;
+}
+
+static void cec_adap_unregister_retires_pending_terminate_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	u8 term_body[DCP_CEC_RPT_TERMINATE_LEN] = {};
+	struct task_struct *task;
+
+	init_completion(&ctx->edid_entered);
+	init_completion(&ctx->edid_release);
+	init_completion(&ctx->unblock_done);
+	ctx->edid_pa = 0x1000;
+	ctx->on_edid = dcp_cec_pause_on_edid;
+
+	/* Open srv[0] and pause lifecycle_work inside GET_EDID_ATTRS. */
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	KUNIT_ASSERT_TRUE(test,
+			  wait_for_completion_timeout(&ctx->edid_entered,
+						      msecs_to_jiffies(2000)));
+
+	/* Queue Terminate while lifecycle_work is still busy in Open's EDID query. */
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_TERMINATE,
+			    term_body, sizeof(term_body));
+
+	task = kthread_run(dcp_cec_release_edid_on_stop, ctx,
+			   "dcp-cec-unblock");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+
+	/*
+	 * Unregister racing a pending Terminate must still close the open
+	 * client, retire the terminated channel, unpin cec->srv, and drop the
+	 * owner service reference.
+	 */
+	dcp_cec_unregister(ctx->dcp);
+	wait_for_completion(&ctx->unblock_done);
+
+	KUNIT_EXPECT_NULL(test, cec->srv);
+	KUNIT_EXPECT_TRUE(test, afk_service_retired(&ctx->srv[0], 1));
+	KUNIT_EXPECT_FALSE(test, ctx->srv[0].enabled);
+	KUNIT_EXPECT_EQ(test, ctx->srv[0].users, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+static void cec_adap_terminate_while_stopped_and_rx_drain_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+	u8 term_body[DCP_CEC_RPT_TERMINATE_LEN] = {};
+	u8 rx_body[DCP_CEC_RPT_RX_FRAME_LEN] = {};
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_enable(adap, true), 0);
+
+	/* Seed an unread RX ring entry, then unregister. */
+	scoped_guard(spinlock_irqsave, &cec->rx_lock) {
+		cec->rx_head = 1;
+		cec->rx_tail = 2;
+		cec->rx_count = 1;
+	}
+
+	dcp_cec_unregister(ctx->dcp);
+	KUNIT_EXPECT_EQ(test, cec->rx_count, 0U);
+	KUNIT_EXPECT_EQ(test, cec->rx_head, 0U);
+	KUNIT_EXPECT_EQ(test, cec->rx_tail, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, cec->srv, &ctx->srv[0]);
+
+	/* Late RX report while stopped must be ignored without re-arming rx_work. */
+	rx_body[0x00] = 0x04;
+	rx_body[0x01] = 0x8f;
+	rx_body[0x10] = 1;
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_RX_FRAME,
+			    rx_body, sizeof(rx_body));
+	KUNIT_EXPECT_EQ(test, cec->rx_count, 0U);
+	KUNIT_EXPECT_FALSE(test, work_busy(&cec->rx_work));
+
+	/*
+	 * A Terminate arriving while unbound (stopping=true) must still unpin
+	 * cec->srv, retire channel 1, and drop the owner pin without queueing
+	 * lifecycle_work.
+	 */
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_TERMINATE,
+			    term_body, sizeof(term_body));
+	KUNIT_EXPECT_NULL(test, cec->srv);
+	KUNIT_EXPECT_TRUE(test, afk_service_retired(&ctx->srv[0], 1));
+	KUNIT_EXPECT_FALSE(test, ctx->srv[0].enabled);
+	KUNIT_EXPECT_EQ(test, ctx->srv[0].users, 0U);
+	KUNIT_EXPECT_FALSE(test, work_busy(&cec->lifecycle_work));
+
+	dcp_cec_test_teardown(ctx);
+}
+
 static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pa_and_terminate_test),
 	KUNIT_CASE(cec_adap_la_mask_and_singleton_replace_test),
@@ -763,6 +890,8 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_stale_pa_on_teardown_test),
 	KUNIT_CASE(cec_adap_stale_pa_on_terminate_test),
 	KUNIT_CASE(cec_adap_concurrent_replace_preserves_state_test),
+	KUNIT_CASE(cec_adap_unregister_retires_pending_terminate_test),
+	KUNIT_CASE(cec_adap_terminate_while_stopped_and_rx_drain_test),
 	{}
 };
 
