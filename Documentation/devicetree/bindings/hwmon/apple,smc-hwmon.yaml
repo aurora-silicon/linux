@@ -165,8 +165,9 @@ properties:
     description:
       Enumerate readable, non-function temperature keys from the running SMC
       instead of providing a board-specific temperature table. Only keys
-      beginning with T and reporting a four-byte floating-point value are
-      exposed. Labels are the key identifiers, without inferred locations.
+      beginning with T and reporting a four-byte float or an eight-byte
+      signed 48.16 fixed-point (ioft) value are exposed. Labels are the key
+      identifiers, without inferred locations.
       Channels are reporting-only; their indices depend on the firmware and
       must not be used by a static thermal policy.
 
