@@ -253,6 +253,9 @@ int mm_subpage_add_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *
 			    unsigned long address);
 int mm_subpage_add_new_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma,
 			    unsigned long address);
+void mm_subpage_add_new_anon_rmap_large(struct folio *folio,
+		struct mm_subpage_owner **owners, unsigned int nr_owners,
+		struct vm_area_struct *vma, unsigned long address);
 void mm_subpage_remove_anon_rmap(struct mm_subpage *subpage, struct vm_area_struct *vma);
 /* Both PTE locks and source write_protect_seq held; both mappings become R/O. */
 int mm_subpage_dup_anon_rmap(struct mm_subpage *subpage,
