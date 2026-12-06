@@ -1786,6 +1786,8 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 		bool hdmi_connected;
 
 		if (dcp->hdmi_hpd_irq) {
+			/* Firmware can report an unplug while the IRQ thread drains. */
+			dcp_hdmi_s2r_note_reported(dcp, false);
 			/* Count edges without starting link work while either port settles. */
 			WRITE_ONCE(dcp->hdmi_hpd_suppressed, false);
 			smp_store_release(&dcp->hdmi_hpd_count_only, true);
@@ -1796,7 +1798,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 			} else {
 				synchronize_irq(dcp->hdmi_hpd_irq);
 			}
-			dcp_hdmi_s2r_note_reported(dcp);
+			dcp_hdmi_s2r_note_reported(dcp, true);
 		}
 
 		/* A plug thread may have finished connecting port 0 during the drain. */

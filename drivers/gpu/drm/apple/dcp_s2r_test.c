@@ -465,6 +465,7 @@ struct dcp_s2r_hdmi_test {
 	enum {
 		DCP_TEST_NO_PENDING_HPD,
 		DCP_TEST_FINISH_CONNECT,
+		DCP_TEST_FINISH_UNPLUG,
 		DCP_TEST_FINISH_EDGE,
 		DCP_TEST_RUN_HPD_THREAD,
 	} pending_hpd;
@@ -480,6 +481,8 @@ struct dcp_s2r_hdmi_test {
 	bool unplug_while_masked;
 	bool unplug_after_sample;
 	bool firmware_unplug;
+	bool reported_at_release;
+	u64 generation_at_release;
 	int level;
 	int release_error;
 	unsigned int releases;
@@ -550,10 +553,14 @@ static irqreturn_t dcp_s2r_test_hotplug(int irq, void *data)
 				ctx->pending_hpd = DCP_TEST_NO_PENDING_HPD;
 				return dcp_dp2hdmi_hpd(irq, data);
 			}
-			if (ctx->pending_hpd == DCP_TEST_FINISH_EDGE)
+			if (ctx->pending_hpd == DCP_TEST_FINISH_UNPLUG) {
+				WRITE_ONCE(ctx->level, 0);
+				disconnected_hpd_event(&ctx->connector);
+			} else if (ctx->pending_hpd == DCP_TEST_FINISH_EDGE) {
 				WRITE_ONCE(ctx->dcp.hdmi_hpd_suppressed, true);
-			else
+			} else {
 				WRITE_ONCE(ctx->dcp.dptxport[0].connected, true);
+			}
 			ctx->pending_hpd = DCP_TEST_NO_PENDING_HPD;
 		}
 	}
@@ -580,6 +587,8 @@ static int dcp_s2r_test_release_display(struct apple_epic_service *service)
 	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq_get_irq_data(ctx->dcp.hdmi_hpd_irq)));
 	KUNIT_EXPECT_EQ(test, ctx->level, 0);
 	KUNIT_EXPECT_PTR_EQ(test, service, &ctx->service);
+	ctx->reported_at_release = ctx->dcp.hdmi_s2r_reported;
+	ctx->generation_at_release = ctx->dcp.hdmi_presence.generation;
 	ctx->releases++;
 	if (ctx->release_error)
 		return ctx->release_error;
@@ -1041,6 +1050,38 @@ static void dcp_s2r_v27_hdmi_replug_during_quiesce(struct kunit *test)
 	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
 }
 
+static void dcp_s2r_test_hdmi_fabric(struct kunit *test, struct apple_dcp *dcp)
+{
+	dcp_fabric_init(dcp);
+	dcp->fixed_phy = kunit_kzalloc(test, sizeof(*dcp->fixed_phy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->fixed_phy);
+	dcp->nr_typec_routes = 1;
+}
+
+static void dcp_s2r_test_retry_unplug(struct kunit *test, struct dcp_s2r_hdmi_test *ctx)
+{
+	struct apple_dcp *dcp = &ctx->dcp;
+	u64 generation = ctx->generation_at_release;
+
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->connector.connected);
+	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_s2r_reported);
+	KUNIT_EXPECT_TRUE(test, dcp->hdmi_release_retry);
+	KUNIT_EXPECT_TRUE(test, dcp->hdmi_unplug_notify_owed);
+	KUNIT_EXPECT_EQ(test, dcp->hdmi_presence.generation, generation);
+
+	ctx->release_error = 0;
+	dcp_v27_hdmi_sample(dcp);
+	dcp_v27_hdmi_sample(dcp);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 2U);
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_release_retry);
+	KUNIT_EXPECT_FALSE(test, dcp->hdmi_unplug_notify_owed);
+	if (!dcp_typec_ordered_dual_stream())
+		KUNIT_EXPECT_EQ(test, dcp->hdmi_presence.generation, generation + 1);
+}
+
 static struct dcp_s2r_hdmi_test *dcp_s2r_hdmi_standby_setup(struct kunit *test)
 {
 	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
@@ -1124,6 +1165,20 @@ static void dcp_s2r_v27_hdmi_standby_no_irq(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->hdmi_off_unplug_armed);
 }
 
+static void dcp_s2r_v27_hdmi_standby_retry(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_standby_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp_s2r_test_set_release(test, false);
+	dcp_s2r_test_hdmi_fabric(test, dcp);
+	ctx->release_error = -EIO;
+	KUNIT_ASSERT_TRUE(test, dcp_hdmi_off_hotplug(dcp, false));
+	KUNIT_ASSERT_TRUE(test, cancel_delayed_work_sync(&dcp->hdmi_off_unplug_wq));
+	dcp_hdmi_off_unplug_work(&dcp->hdmi_off_unplug_wq.work);
+	dcp_s2r_test_retry_unplug(test, ctx);
+}
+
 static void dcp_s2r_v27_hdmi_standby_late_rise(struct kunit *test)
 {
 	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_standby_setup(test);
@@ -1170,10 +1225,7 @@ static void dcp_s2r_v27_hdmi_falling_hpd(struct kunit *test)
 	struct apple_dcp *dcp = &ctx->dcp;
 
 	/* Only the unplug report starts a hold when the fabric has yet to see the sink. */
-	dcp_fabric_init(dcp);
-	dcp->fixed_phy = kunit_kzalloc(test, sizeof(*dcp->fixed_phy), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dcp->fixed_phy);
-	dcp->nr_typec_routes = 1;
+	dcp_s2r_test_hdmi_fabric(test, dcp);
 	ctx->connector.connected = true;
 	ctx->level = 1;
 	ctx->unplug_while_masked = true;
@@ -1207,6 +1259,7 @@ static void dcp_s2r_v27_hdmi_firmware_unplug(struct kunit *test)
 	struct apple_dcp *dcp = &ctx->dcp;
 
 	dcp_s2r_test_set_release(test, false);
+	dcp_s2r_test_hdmi_fabric(test, dcp);
 	ctx->connector.connected = true;
 	ctx->level = 1;
 	ctx->unplug_while_masked = true;
@@ -1217,6 +1270,9 @@ static void dcp_s2r_v27_hdmi_firmware_unplug(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
 	KUNIT_EXPECT_FALSE(test, dcp->hdmi_s2r_reported);
+	if (!dcp_typec_ordered_dual_stream())
+		KUNIT_EXPECT_EQ(test, dcp->hdmi_presence.generation,
+				ctx->generation_at_release + 1);
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_resume(dcp, false), 0);
 
@@ -1227,6 +1283,48 @@ static void dcp_s2r_v27_hdmi_firmware_unplug(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
 }
 
+static void dcp_s2r_v27_hdmi_unplug_during_drain(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp_s2r_test_set_release(test, false);
+	dcp_s2r_test_hdmi_fabric(test, dcp);
+	ctx->connector.connected = true;
+	ctx->level = 1;
+	ctx->pending_hpd = DCP_TEST_FINISH_UNPLUG;
+	irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->pending_hpd, DCP_TEST_NO_PENDING_HPD);
+	KUNIT_EXPECT_TRUE(test, ctx->reported_at_release);
+	KUNIT_EXPECT_FALSE(test, ctx->connector.connected);
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+	if (!dcp_typec_ordered_dual_stream())
+		KUNIT_EXPECT_EQ(test, dcp->hdmi_presence.generation,
+				ctx->generation_at_release + 1);
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_resume(dcp, false), 0);
+}
+
+static void dcp_s2r_v27_hdmi_firmware_unplug_retry(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp_s2r_test_set_release(test, false);
+	dcp_s2r_test_hdmi_fabric(test, dcp);
+	ctx->connector.connected = true;
+	ctx->level = 1;
+	ctx->unplug_while_masked = true;
+	ctx->firmware_unplug = true;
+	ctx->release_error = -EIO;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, ctx->reported_at_release);
+	dcp_s2r_test_retry_unplug(test, ctx);
+}
+
 static void dcp_s2r_v27_hdmi_retry_release(struct kunit *test)
 {
 	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
@@ -1235,10 +1333,7 @@ static void dcp_s2r_v27_hdmi_retry_release(struct kunit *test)
 	s64 edges;
 
 	dcp_s2r_test_set_release(test, false);
-	dcp_fabric_init(dcp);
-	dcp->fixed_phy = kunit_kzalloc(test, sizeof(*dcp->fixed_phy), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dcp->fixed_phy);
-	dcp->nr_typec_routes = 1;
+	dcp_s2r_test_hdmi_fabric(test, dcp);
 	ctx->connector.connected = true;
 	ctx->release_error = -EIO;
 	KUNIT_ASSERT_TRUE(test, dcp_hdmi_qualify_low(dcp, scope, &edges));
@@ -1375,9 +1470,12 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_v27_hdmi_replug_during_quiesce),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_standby),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_standby_no_irq),
+	KUNIT_CASE(dcp_s2r_v27_hdmi_standby_retry),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_standby_late_rise),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_falling_hpd),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_firmware_unplug),
+	KUNIT_CASE(dcp_s2r_v27_hdmi_unplug_during_drain),
+	KUNIT_CASE(dcp_s2r_v27_hdmi_firmware_unplug_retry),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_retry_release),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_held_unplug),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_dark_idle_pulse),

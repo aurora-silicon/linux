@@ -1380,18 +1380,32 @@ static bool dcp_hdmi_low_unchanged(struct apple_dcp *dcp, const s64 *edges)
 	return atomic64_read(&dcp->hdmi_hpd_edges) == *edges;
 }
 
-void dcp_hdmi_s2r_note_reported(struct apple_dcp *dcp)
+void dcp_hdmi_s2r_note_reported(struct apple_dcp *dcp, bool merge)
 {
+	bool reported;
+
 	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp->hdmi_s2r_reported = !dcp->active_typec_route && dcp->connector &&
-				 READ_ONCE(dcp->connector->connected) &&
-				 READ_ONCE(dcp->dptxport[0].connected);
+	if (dcp->active_typec_route || !READ_ONCE(dcp->dptxport[0].connected)) {
+		dcp->hdmi_s2r_reported = false;
+		return;
+	}
+	reported = dcp->connector && READ_ONCE(dcp->connector->connected);
+	dcp->hdmi_s2r_reported = reported || (merge && dcp->hdmi_s2r_reported);
 }
 
 void dcp_hdmi_s2r_clear_reported(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
 	dcp->hdmi_s2r_reported = false;
+}
+
+void dcp_hdmi_mark_release_retry(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected)) {
+		dcp->hdmi_release_retry = true;
+		dcp->hdmi_unplug_notify_owed = true;
+	}
 }
 
 static bool dcp_hdmi_release_matches(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope,
@@ -1419,6 +1433,7 @@ static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp,
 					     const s64 *edges, const char *log_msg)
 {
 	bool connected;
+	bool reported;
 	int ret;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
@@ -1433,6 +1448,7 @@ static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp,
 	if (!dcp_hdmi_low_unchanged(dcp, edges))
 		return 0;
 
+	reported = connected || dcp->hdmi_s2r_reported;
 	if (connected) {
 		if (log_msg)
 			dev_info(dcp->dev, "%s\n", log_msg);
@@ -1441,14 +1457,14 @@ static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp,
 		ret = dcp_dptx_disconnect(dcp, 0);
 	}
 	if (ret) {
-		if (connected || dcp->hdmi_s2r_reported)
+		if (reported) {
 			dcp->hdmi_release_retry = true;
-		if (connected)
 			dcp->hdmi_unplug_notify_owed = true;
+		}
 		return ret;
 	}
 	dcp->hdmi_release_retry = false;
-	if (connected || dcp->hdmi_unplug_notify_owed)
+	if (reported || dcp->hdmi_unplug_notify_owed)
 		dcp_fabric_hdmi_unplugged_locked(dcp);
 	dcp->hdmi_unplug_notify_owed = false;
 	return 1;

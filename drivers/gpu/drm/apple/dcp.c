@@ -6023,10 +6023,12 @@ static void dcp_hdmi_off_unplug_work(struct work_struct *work)
 	s64 edges;
 
 	/* Drop hdmi_off_lock before taking the fabric lock to release the port. */
-	if (dcp_hdmi_off_report_unplug(dcp) && dcp->v27_sleep_transport &&
-	    dcp_hdmi_qualify_low(dcp, DCP_HDMI_RELEASE_STALE, &edges) &&
-	    dcp_hdmi_release_low(dcp, DCP_HDMI_RELEASE_STALE, edges) > 0)
-		dcp_hdmi_replay_plug(dcp);
+	if (dcp_hdmi_off_report_unplug(dcp) && dcp->v27_sleep_transport) {
+		dcp_hdmi_mark_release_retry(dcp);
+		if (dcp_hdmi_qualify_low(dcp, DCP_HDMI_RELEASE_STALE, &edges) &&
+		    dcp_hdmi_release_low(dcp, DCP_HDMI_RELEASE_STALE, edges) > 0)
+			dcp_hdmi_replay_plug(dcp);
+	}
 }
 
 /*

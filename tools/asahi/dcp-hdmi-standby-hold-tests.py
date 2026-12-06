@@ -135,7 +135,7 @@ struct apple_dcp {
 
 static long now;
 static long reported = -1;
-static int reports, releases;
+static int reports, retry_marks, releases;
 static int (*hpd_at)(long t);
 
 static struct delayed_work *to_delayed_work(struct work_struct *w)
@@ -183,6 +183,12 @@ static void disconnected_hpd_event(struct apple_connector *c)
 		reported = now;
 }
 
+static void dcp_hdmi_mark_release_retry(struct apple_dcp *dcp)
+{
+	assert(!dcp->hdmi_off_lock.held && !dcp->fixed_connector->connected);
+	retry_marks++;
+}
+
 static bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope, s64 *edges)
 {
 	assert(scope == DCP_HDMI_RELEASE_STALE);
@@ -194,6 +200,7 @@ static int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_sco
 {
 	(void)dcp; (void)edges;
 	assert(scope == DCP_HDMI_RELEASE_STALE);
+	assert(retry_marks == reports);
 	releases++;
 	return 1;
 }
@@ -247,6 +254,7 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 	hpd_at = hpd;
 	reported = -1;
 	reports = 0;
+	retry_marks = 0;
 	releases = 0;
 	for (now = 0; now <= 20000; now++) {
 		for (; i < nev && ev[i].t == now; i++) {
@@ -270,7 +278,8 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 			dcp_hdmi_off_unplug_work(&dcp.hdmi_off_unplug_wq.work);
 		}
 	}
-	if (reported != want || reports != want_reports || releases != want_reports ||
+	if (reported != want || reports != want_reports || retry_marks != want_reports ||
+	    releases != want_reports ||
 	    dcp.hdmi_off_unplug_wq.pending) {
 		printf("FAIL line %d: %s: reported at %ld ms (%d times, %d releases), want %ld ms (%d), pending %d\n",
 		       line, name, reported, reports, releases, want, want_reports, dcp.hdmi_off_unplug_wq.pending);
