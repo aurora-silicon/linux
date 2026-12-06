@@ -64,6 +64,10 @@ struct anon_vma *mm_subpage_anon_root(const struct mm_subpage *subpage);
 /* Folio lock held; called once before publishing anonymous folio mapping. */
 void mm_subpage_hold_anon_root(struct mm_subpage *subpage, struct anon_vma *root,
 			       bool droppable);
+void mm_subpage_owner_set_anon_root(struct mm_subpage_owner *owner,
+				    struct anon_vma *root, bool droppable);
+struct mm_subpage *mm_subpage_owner_slot(struct mm_subpage_owner *owner,
+					 unsigned int index);
 bool mm_subpage_is_droppable(const struct mm_subpage *subpage);
 
 #endif
