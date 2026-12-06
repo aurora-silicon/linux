@@ -949,14 +949,24 @@ mod tests {
             let fence = timeline.fence_get().unwrap().chain_find_seqno(point)?.unwrap();
             assert!(super::super::job::fence_status(&fence) != 0);
         }
-        // An interrupted wait leaves the outputs for the restarted ioctl.
+        // No fresh error fence to be had (its allocation fails): the queue's preallocated
+        // failure fence still reaches both outputs.
         let out = kernel::drm::syncobj::SyncObj::new_kunit()?;
         let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
         syncs.push(binary(out.clone()), GFP_KERNEL)?;
         syncs.push(timeline_item(timeline.clone(), 3)?, GFP_KERNEL)?;
+        fail_resolved(Err(ENOMEM), syncs, 0, &allocation_failure);
+        assert_eq!(out.fence_get().unwrap().raw(), allocation_failure.raw());
+        let fence = timeline.fence_get().unwrap().chain_find_seqno(3)?.unwrap();
+        assert!(super::super::job::fence_status(&fence) != 0);
+        // An interrupted wait leaves the outputs for the restarted ioctl.
+        let out = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
+        syncs.push(binary(out.clone()), GFP_KERNEL)?;
+        syncs.push(timeline_item(timeline.clone(), 4)?, GFP_KERNEL)?;
         fail_unsubmitted(&contexts, syncs, 0, &allocation_failure, ERESTARTSYS);
         assert!(out.fence_get().is_none());
-        assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(3).err(), Some(EINVAL));
+        assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(4).err(), Some(EINVAL));
         Ok(())
     }
 
@@ -1446,10 +1456,9 @@ pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
     !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
 }
 
-/// Fails the resolved outputs of a submission its queue never took, with `error`: as
-/// [`Outputs`] does for any failure, every output gets a fence carrying it, unless it leaves them
-/// untouched (ERESTARTSYS, ENOMEM, ENOSPC). If the outputs cannot be set up, [`Outputs::new`]
-/// installs `allocation_failure` instead.
+/// Fails the resolved outputs of a submission its queue never took, with `error` (a terminal
+/// wait error): every output gets a fence carrying it, as for any failure past that point. A
+/// restart (ERESTARTSYS) or a refusal (ENOMEM, ENOSPC) leaves them untouched.
 pub(crate) fn fail_unsubmitted(
     contexts: &FenceContexts,
     syncs: KVVec<SyncItem>,
@@ -1457,8 +1466,32 @@ pub(crate) fn fail_unsubmitted(
     allocation_failure: &Fence,
     error: Error,
 ) {
-    if let Ok(mut outputs) = Outputs::new(contexts, syncs, input_count, allocation_failure) {
-        outputs.set_result(Err(error));
+    if error == ERESTARTSYS || untouched_refusal(false, &Err(error)) {
+        return;
+    }
+    let fence = independent(contexts).map(|fence| {
+        fence.set_error(error);
+        fence.signal();
+        Fence::from_fence(&fence)
+    });
+    fail_resolved(fence, syncs, input_count, allocation_failure);
+}
+
+/// Installs `fence` in every output, or the queue's preallocated `allocation_failure` if no fresh
+/// one could be allocated: the error has to reach the outputs either way.
+fn fail_resolved(
+    fence: Result<Fence>,
+    mut syncs: KVVec<SyncItem>,
+    input_count: usize,
+    allocation_failure: &Fence,
+) {
+    if input_count > syncs.len() {
+        return;
+    }
+    let fence = fence.as_ref().unwrap_or(allocation_failure);
+    match syncs.iter_mut().find_map(|sync| sync.cumulative.take()) {
+        Some(mut bundle) => bundle.fail(fence),
+        None => install(syncs.drain(input_count..), fence),
     }
 }
 

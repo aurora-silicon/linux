@@ -14,7 +14,8 @@ reach without DRM sync objects:
 - drm_asahi_submit::flags stays MBZ;
 - only G17 reports DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED;
 - a queue-budget wait that fails after the outputs were resolved (EIO, ENOENT)
-  hands them to the queue, which fails them through fail_unsubmitted
+  hands them to the queue, which fails them through fail_unsubmitted, with the
+  queue's preallocated allocation_failure if no fresh error fence can be had
   (KUnit asahi_g17_aggregate_promise checks what that installs);
 - the submission's fence reaches the outputs only after the enqueue loop
   (Outputs::install), and is left out only while no command was queued;
@@ -23,8 +24,8 @@ reach without DRM sync objects:
 - a failure after a command was queued is never ENOMEM.
 
 --mutation new-installs / drop-installs / no-errno-map / flags-accepted /
-not-reported / admission-untouched / install-early / ignore-queued /
-queued-enomem inject each fault and must be caught.
+not-reported / admission-untouched / no-failure-fallback / install-early /
+ignore-queued / queued-enomem inject each fault and must be caught.
 """
 import argparse
 import re
@@ -60,6 +61,10 @@ def sources(mutation):
     elif mutation == 'admission-untouched':
         files['file.rs'] = files['file.rs'].replace(
             '                guard.queue.fail_admission(syncs, data.in_sync_count as usize, error);\n', '', 1)
+    elif mutation == 'no-failure-fallback':
+        files['g17/fence.rs'] = files['g17/fence.rs'].replace(
+            'let fence = fence.as_ref().unwrap_or(allocation_failure);',
+            'let Ok(fence) = fence.as_ref() else { return };', 1)
     elif mutation == 'install-early':
         files['g17/fence.rs'] = files['g17/fence.rs'].replace(
             'bundle.prepare(&submission.fence(), compute_only)?;\n        }\n        Ok(submission)',
@@ -121,6 +126,11 @@ def check(files):
     g17 = item(item(queue, 'impl<B: Backend> crate::queue::Queue for Queue<B>'), 'fn fail_admission(')
     if 'super::fence::fail_unsubmitted(' not in g17:
         failures.append('FAIL line 11: G17 does not fail the outputs of a failed queue-budget wait')
+    unsubmitted = item(fence, 'pub(crate) fn fail_unsubmitted(')
+    resolved = item(fence, 'fn fail_resolved(')
+    if ('fail_resolved(fence, syncs, input_count, allocation_failure);' not in unsubmitted
+            or 'let fence = fence.as_ref().unwrap_or(allocation_failure);' not in resolved):
+        failures.append('FAIL line 12: a failed wait whose error fence cannot be allocated leaves the outputs')
     publish = '\n'.join(l.split('//')[0] for l in item(fence, 'fn publish_source(').split('\n'))
     if 'install(' in publish or 'commit(' in publish:
         failures.append('FAIL line 7: creating the submission stores it in the outputs')
@@ -144,6 +154,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['new-installs', 'drop-installs', 'no-errno-map',
                                                'flags-accepted', 'not-reported', 'admission-untouched',
+                                               'no-failure-fallback',
                                                'install-early', 'ignore-queued', 'queued-enomem'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
