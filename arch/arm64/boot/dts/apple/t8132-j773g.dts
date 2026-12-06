@@ -475,6 +475,13 @@
 					};
 				};
 
+				port@2 {
+					reg = <2>;
+					typec3_connector_tbt: endpoint {
+						remote-endpoint = <&usb4_3_acio_tbt>;
+					};
+				};
+
 				port@3 {
 					reg = <3>;
 					typec3_dcpext1: endpoint {
@@ -768,3 +775,56 @@
 };
 
 #include "t8132-j713-j715-dpaudio.dtsi"
+#include "t8132-j773g-atcphy-tunables.dtsi"
+#include "t8132-j713-usb4.dtsi"
+#include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j773g-usb4-tunables.dtsi"
+
+/*
+ * Rear port 3 (USB-C Back Right, hpm3, ATC3) USB4/Thunderbolt host router
+ * (ADT acio3 / apciec3). ACIO0 and ACIO1 come from t8132-j713-usb4.dtsi.
+ */
+/ {
+	aliases {
+		usb4-3-acio = &usb4_3_acio;
+		usb4-3-nhi = &usb4_3_nhi;
+		usb4-3-pcie-adapter = &usb4_3_acio;
+	};
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&usb4_3_mbox {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* 1: USB4 port */
+		port@1 {
+			reg = <1>;
+			usb4_3_acio_tbt: endpoint {
+				remote-endpoint = <&typec3_connector_tbt>;
+			};
+		};
+	};
+};
