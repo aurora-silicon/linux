@@ -3,6 +3,7 @@
  * Included by apple.c: KUnit tests for requests whose NVMMU TCB the
  * hardware did not invalidate.
  */
+#include <kunit/device.h>
 #include <kunit/test.h>
 
 /* A controller whose NVMMU registers are plain memory. */
@@ -348,6 +349,119 @@ static void apple_nvme_test_second_cqe_ignored(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->ended, ta);
 }
 
+/*
+ * Invalid SGL teardown in apple_nvme_setup_prps() must return allocated PRP
+ * blocks to prp_small_pool (npages == 0) or prp_page_pool (npages >= 1) and
+ * reset iod->npages to -1 so nothing leaks or double-frees on unwind.
+ */
+static void apple_nvme_test_bad_sgl_prp_cleanup(struct kunit *test)
+{
+	struct apple_nvme_test_ctx *ctx = apple_nvme_test_ctx(test,
+							      &apple_nvme_t8103_hw);
+	struct apple_nvme *anv = ctx->anv;
+	struct request *req = apple_nvme_test_start(test, ctx);
+	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	struct nvme_rw_command cmnd = {};
+	struct device *dev;
+	void *dummy, *p0, *p1, *a0, *a1;
+	dma_addr_t d0, d1, da0, da1;
+	blk_status_t ret;
+
+	dev = kunit_device_register(test, "nvme-apple-prp-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+	anv->dev = dev;
+
+	anv->prp_small_pool = dmam_pool_create("prp list 256", dev, 256, 256, 0);
+	KUNIT_ASSERT_NOT_NULL(test, anv->prp_small_pool);
+	anv->prp_page_pool = dmam_pool_create("prp list page", dev,
+					      NVME_CTRL_PAGE_SIZE,
+					      NVME_CTRL_PAGE_SIZE, 0);
+	KUNIT_ASSERT_NOT_NULL(test, anv->prp_page_pool);
+
+	iod->sg = kunit_kzalloc(test, apple_nvme_iod_alloc_size(), GFP_KERNEL);
+	dummy = kunit_kzalloc(test, NVME_CTRL_PAGE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, iod->sg);
+	KUNIT_ASSERT_NOT_NULL(test, dummy);
+
+	/* Small pool (npages == 0): 2 PRP entries needed, short second segment. */
+	p0 = dma_pool_alloc(anv->prp_small_pool, GFP_KERNEL, &d0);
+	KUNIT_ASSERT_NOT_NULL(test, p0);
+	dma_pool_free(anv->prp_small_pool, p0, d0);
+
+	sg_init_table(iod->sg, 2);
+	sg_set_buf(&iod->sg[0], dummy, NVME_CTRL_PAGE_SIZE);
+	sg_set_buf(&iod->sg[1], dummy, NVME_CTRL_PAGE_SIZE / 2);
+	sg_dma_address(&iod->sg[0]) = 0x10000;
+	sg_dma_len(&iod->sg[0]) = NVME_CTRL_PAGE_SIZE;
+	sg_dma_address(&iod->sg[1]) = 0x20000;
+	sg_dma_len(&iod->sg[1]) = NVME_CTRL_PAGE_SIZE / 2;
+	iod->nents = 2;
+	req->nr_phys_segments = 2;
+	req->__data_len = 3 * NVME_CTRL_PAGE_SIZE;
+
+	ret = apple_nvme_setup_prps(anv, req, &cmnd);
+	req->nr_phys_segments = 0;
+	req->__data_len = 0;
+	KUNIT_EXPECT_EQ(test, ret, BLK_STS_IOERR);
+	KUNIT_EXPECT_EQ(test, iod->npages, -1);
+
+	a0 = dma_pool_alloc(anv->prp_small_pool, GFP_KERNEL, &da0);
+	KUNIT_ASSERT_NOT_NULL(test, a0);
+	KUNIT_EXPECT_PTR_EQ(test, a0, p0);
+	KUNIT_EXPECT_EQ(test, da0, d0);
+	dma_pool_free(anv->prp_small_pool, a0, da0);
+
+	/* Page pool (npages == 1): 33 PRP entries needed, short second segment. */
+	p0 = dma_pool_alloc(anv->prp_page_pool, GFP_KERNEL, &d0);
+	KUNIT_ASSERT_NOT_NULL(test, p0);
+	dma_pool_free(anv->prp_page_pool, p0, d0);
+
+	req->nr_phys_segments = 2;
+	req->__data_len = 34 * NVME_CTRL_PAGE_SIZE;
+
+	ret = apple_nvme_setup_prps(anv, req, &cmnd);
+	req->nr_phys_segments = 0;
+	req->__data_len = 0;
+	KUNIT_EXPECT_EQ(test, ret, BLK_STS_IOERR);
+	KUNIT_EXPECT_EQ(test, iod->npages, -1);
+
+	a0 = dma_pool_alloc(anv->prp_page_pool, GFP_KERNEL, &da0);
+	KUNIT_ASSERT_NOT_NULL(test, a0);
+	KUNIT_EXPECT_PTR_EQ(test, a0, p0);
+	KUNIT_EXPECT_EQ(test, da0, d0);
+	dma_pool_free(anv->prp_page_pool, a0, da0);
+
+	/* Chained page pool (npages == 2): both PRP pages must be freed. */
+	p0 = dma_pool_alloc(anv->prp_page_pool, GFP_KERNEL, &d0);
+	p1 = dma_pool_alloc(anv->prp_page_pool, GFP_KERNEL, &d1);
+	KUNIT_ASSERT_NOT_NULL(test, p0);
+	KUNIT_ASSERT_NOT_NULL(test, p1);
+	dma_pool_free(anv->prp_page_pool, p1, d1);
+	dma_pool_free(anv->prp_page_pool, p0, d0);
+
+	sg_dma_len(&iod->sg[0]) = 513 * NVME_CTRL_PAGE_SIZE;
+	req->nr_phys_segments = 2;
+	req->__data_len = 515 * NVME_CTRL_PAGE_SIZE;
+
+	ret = apple_nvme_setup_prps(anv, req, &cmnd);
+	req->nr_phys_segments = 0;
+	req->__data_len = 0;
+	KUNIT_EXPECT_EQ(test, ret, BLK_STS_IOERR);
+	KUNIT_EXPECT_EQ(test, iod->npages, -1);
+
+	a0 = dma_pool_alloc(anv->prp_page_pool, GFP_KERNEL, &da0);
+	a1 = dma_pool_alloc(anv->prp_page_pool, GFP_KERNEL, &da1);
+	KUNIT_ASSERT_NOT_NULL(test, a0);
+	KUNIT_ASSERT_NOT_NULL(test, a1);
+	KUNIT_EXPECT_TRUE(test, (a0 == p0 && a1 == p1) || (a0 == p1 && a1 == p0));
+	KUNIT_EXPECT_TRUE(test, (da0 == d0 && da1 == d1) || (da0 == d1 && da1 == d0));
+	dma_pool_free(anv->prp_page_pool, a0, da0);
+	dma_pool_free(anv->prp_page_pool, a1, da1);
+
+	apple_nvme_reap_and_cancel(anv, true);
+}
+
 static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_inval_status),
 	KUNIT_CASE(apple_nvme_test_inval_fault_injection),
@@ -355,6 +469,7 @@ static struct kunit_case apple_nvme_test_cases[] = {
 	KUNIT_CASE(apple_nvme_test_final_poll_fenced),
 	KUNIT_CASE(apple_nvme_test_no_stop_keeps_in_flight),
 	KUNIT_CASE(apple_nvme_test_second_cqe_ignored),
+	KUNIT_CASE(apple_nvme_test_bad_sgl_prp_cleanup),
 	{}
 };
 
