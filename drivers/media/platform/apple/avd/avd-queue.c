@@ -76,9 +76,10 @@ static void avd_retire(struct avd_dev *avd)
 			spin_unlock_irqrestore(&avd->queue_lock, flags);
 			ctx = f->ctx;
 			state = f->status ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE;
-			if (!f->status) {
+			if (!f->status && !f->scheduler_held) {
 				ctx->hw_errors = 0;
-			} else if (++ctx->hw_errors >= AVD_CTX_MAX_HW_ERRORS && !ctx->broken) {
+			} else if (f->status && ++ctx->hw_errors >= AVD_CTX_MAX_HW_ERRORS &&
+				   !ctx->broken) {
 				ctx->broken = true;
 				dev_err(avd->dev, "stream stopped after %u failed frames; restart streaming to retry\n",
 					ctx->hw_errors);
@@ -172,10 +173,19 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 		ctx->session_started = false;
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
-		if (avd->frames[i].state == AVD_FRAME_FREE)
+		struct avd_frame *f = &avd->frames[i];
+
+		if (f->state == AVD_FRAME_FREE)
 			continue;
-		avd->frames[i].status = status;
-		avd->frames[i].state = AVD_FRAME_DONE;
+		/*
+		 * A copied partial slice has no firmware ownership. Keep its
+		 * successful completion and CAPTURE hold while the stream
+		 * handles any failure from the older picture.
+		 */
+		if (f->state == AVD_FRAME_DONE && f->scheduler_held && !f->status)
+			continue;
+		f->status = status;
+		f->state = AVD_FRAME_DONE;
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	if (!ret)
@@ -528,29 +538,15 @@ static void avd_queue_submit_work(struct work_struct *work)
 	ctx->next_dep = ops ? f->dep : AVD_DEP_PREV_DONE;
 	if ((ops && (f->src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF)) ||
 	    (!ops && avd->compat_held)) {
-		if (ops && ops->retire)
-			ops->retire(ctx, f, VB2_BUF_STATE_DONE);
-		else if (!ops && ctx->coded_fmt_desc->ops->done)
-			ctx->coded_fmt_desc->ops->done(ctx, f->src, f->dst, VB2_BUF_STATE_DONE);
-		avd_frame_put_refs(f);
-		if (ops && f->src->vb2_buf.req_obj.req)
-			v4l2_ctrl_request_complete(f->src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
+		/*
+		 * A partial slice needs no firmware submission. Retire it in
+		 * sequence so its OUTPUT cannot overtake a detached final slice
+		 * from the previous picture.
+		 */
 		spin_lock_irqsave(&avd->queue_lock, flags);
-		f->state = AVD_FRAME_FREE;
-		f->ctx = NULL;
-		avd->inflight--;
-		if (!avd->inflight) {
-			spin_unlock_irqrestore(&avd->queue_lock, flags);
-			avd_pm_perf_idle(avd);
-		} else {
-			spin_unlock_irqrestore(&avd->queue_lock, flags);
-		}
-		avd_pm_queue_changed(avd);
-		pm_runtime_mark_last_busy(avd->dev);
-		pm_runtime_put_autosuspend(avd->dev);
-		v4l2_m2m_buf_done_and_job_finish(avd->m2m_dev, ctx->fh.m2m_ctx,
-						 VB2_BUF_STATE_DONE);
-		goto unlock;
+		f->state = AVD_FRAME_DONE;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
+		goto queue_work;
 	}
 	v4l2_m2m_buf_copy_metadata(f->src, f->dst);
 	if (READ_ONCE(avd->pm.perf_ops)) {
@@ -568,6 +564,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	/* Atomically detach both buffers to the slot and release dispatch. */
 	if (!f->scheduler_held)
 		v4l2_m2m_job_finish_detach(avd->m2m_dev, ctx->fh.m2m_ctx);
+ queue_work:
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 	goto unlock;
  fail:
