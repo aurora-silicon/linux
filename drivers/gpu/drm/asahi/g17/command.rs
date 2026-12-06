@@ -1319,7 +1319,8 @@ mod stream_tests {
             }
         }
 
-        let window = UscWindow { base: super::super::fw::USER_BASE, size: 0x10_0000 };
+        const USER_BASE: u64 = 0x10_0000_0000;
+        let window = UscWindow { base: USER_BASE };
         let mut cmd: uapi::drm_asahi_cmd_render =
             // SAFETY: uapi::drm_asahi_cmd_render is a plain C struct; zero is valid.
             unsafe { core::mem::zeroed() };
@@ -1329,13 +1330,17 @@ mod stream_tests {
         cmd.utile_width_px = 32;
         cmd.utile_height_px = 16;
         cmd.samples = 4;
-        cmd.vdm_ctrl_stream_base = super::super::fw::USER_BASE + 0x4000;
-        cmd.isp_scissor_base = super::super::fw::USER_BASE + 0x8000;
+        cmd.vdm_ctrl_stream_base = USER_BASE + 0x4000;
+        cmd.isp_scissor_base = USER_BASE + 0x8000;
+        cmd.bg.usc = 0x100;
+        cmd.eot.usc = 0x200;
+        cmd.partial_bg.usc = 0x300;
+        cmd.partial_eot.usc = 0x400;
 
         // 24 B/sample * 32 * 16 * 4 = 49152 (48 KiB): accepted on A18 Pro (V26A428) and M5,
         // rejected on unmeasured M4 Pro/Max variants.
         cmd.sample_size_B = 24;
-        let payload = Payload::Render(&cmd, None, [Attachments::EMPTY; 2], None, None);
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
         assert!(payload.validate(&window, &V26A428, &Mapped).is_ok());
         assert!(payload.validate(&window, &V26A428_M5, &Mapped).is_ok());
         assert_eq!(payload.validate(&window, &V25G83, &Mapped).err(), Some(EINVAL));
@@ -1344,13 +1349,13 @@ mod stream_tests {
 
         // 32 B/sample * 32 * 16 * 4 = 65536 (64 KiB): rejected on A18 Pro, accepted on M5.
         cmd.sample_size_B = 32;
-        let payload = Payload::Render(&cmd, None, [Attachments::EMPTY; 2], None, None);
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
         assert_eq!(payload.validate(&window, &V26A428, &Mapped).err(), Some(EINVAL));
         assert!(payload.validate(&window, &V26A428_M5, &Mapped).is_ok());
 
         // 16 B/sample * 32 * 16 * 4 = 32768 (32 KiB): accepted everywhere.
         cmd.sample_size_B = 16;
-        let payload = Payload::Render(&cmd, None, [Attachments::EMPTY; 2], None, None);
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
         assert!(payload.validate(&window, &V25G83, &Mapped).is_ok());
     }
 }
