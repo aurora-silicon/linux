@@ -226,6 +226,8 @@ impl Queue {
     }
     fn pool_fits(&self, req: ComputeCapacity) -> bool { self.pool_cap >= req.0 }
     fn pool_serves(&self, vm: Vm) -> bool { self.pool_vm == vm }
+    // Every queue's backing is the requesting owner's (#3704's backing_free_for()).
+    fn backing_free_for(&self, _owner: u64) -> bool { true }
     fn pool_vacant(&self) -> bool { self.pool_vacant }
     fn vacancy_pending(&self) -> bool { self.vacancy_pending }
     fn reusable(&self) -> bool { self.reusable }
@@ -304,6 +306,8 @@ impl Registry {
         }
     }
     fn compute_qid_fits(&self) -> bool { self.qid_fits }
+    // Every owner's SUBMIT provisioned a kit (#3704's has_kit()).
+    fn has_kit(&self, _owner: u64) -> bool { true }
     fn give_back_foreign(&mut self, qid: u8) -> Result {
         self.compute.iter_mut().flatten().filter_map(|e| e.queue.as_deref_mut())
             .find(|q| q.qid() == qid).ok_or(EIO)?.require_fresh_backing();

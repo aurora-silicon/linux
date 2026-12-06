@@ -209,7 +209,9 @@ impl ComputeQueue {
     }
 }
 struct ComputeEntry { queue: Option<Box<ComputeQueue>> }
-struct Registry { compute: Vec<Option<ComputeEntry>> }
+struct Registry { compute: Vec<Option<ComputeEntry>>, reserves: () }
+// What a vacated pool gives back goes to its owner's reserve; nothing is kept here.
+fn keep_backing<R, V>(_: R, _: V) {}
 struct DeferredBatch { vacated: Vec<u32>, vacated_cap: usize }
 impl DeferredBatch {
     fn new(vacated_cap: usize) -> Self { Self { vacated: Vec::with_capacity(vacated_cap), vacated_cap } }
@@ -299,7 +301,7 @@ fn main() {
 
     // 3. DeferredBatch::reclaim() must provide vacated room for observe_pool_releases().
     let init = super_mod::initdata::InitData { consumer: 1.into(), producer: 1.into() };
-    let mut reg = Registry { compute: vec![Some(ComputeEntry { queue: Some(Box::new(ComputeQueue { vacated: true })) })] };
+    let mut reg = Registry { compute: vec![Some(ComputeEntry { queue: Some(Box::new(ComputeQueue { vacated: true })) })], reserves: () };
     let mut batch = DeferredBatch::new(QIDS);
     let freed = reg.observe_pool_releases(&init, &mut batch).unwrap();
     assert_eq!(freed, 1, "reclaim batch must observe and collect vacated compute pools");

@@ -129,6 +129,8 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's hold on its owner's spare compute backing.
+    _claim: Option<super::context::ComputeClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
     inputs: KVVec<Fence>,
@@ -173,6 +175,7 @@ impl Packet {
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
+        claim: Option<super::context::ComputeClaim>,
     ) -> Result<Arc<Self>> {
         if command.is_none() {
             return Err(EINVAL);
@@ -188,6 +191,7 @@ impl Packet {
             order,
             completion,
             footprint,
+            _claim: claim,
             batch_renders,
             inputs,
             shared_inputs,

@@ -82,8 +82,8 @@ MUTATIONS = {
         '        let _ = undersized;',
     ),
     'strand-stolen-undersized-same-vm': (
-        '            if !queue.pool_serves(vm) || !queue.pool_fits(required) {',
-        '            if !queue.pool_serves(vm) {',
+        '            if !queue.pool_serves(vm) || !queue.backing_free_for(owner) || !queue.pool_fits(required) {',
+        '            if !queue.pool_serves(vm) || !queue.backing_free_for(owner) {',
     ),
     'undersized-before-foreign': (
         '        if let Some(qid) = foreign {\n'
@@ -156,7 +156,11 @@ def render(mutation):
     build_fn = item(runtime, '    fn build_compute(')
     rebind_branch = build_fn[build_fn.index('rebind_compute('):build_fn.index('match rebound')]
     rebind_passes_false = 'self.wait_channels(observed, admission, false, min_span)?;' in rebind_branch
-    backing_sites_pass_true = build_fn.count('self.wait_channels(observed, admission, true, min_span)?;') == 2
+    # #3704 allocates a queue's backing in SUBMIT: its ENOSPC reclaims there, and a publication
+    # (build_compute()) waits only for channels and givebacks.
+    backing_sites_pass_true = ('admission, true, min_span)' not in build_fn
+                               and 'self.wait_channels(observed, &admission, true, min_span)'
+                               in item(runtime, '    fn provision_backing('))
 
     return (TEMPLATE
             .replace('@@REGISTRY_FNS@@', reg_fns)
@@ -260,6 +264,8 @@ impl Queue {
     fn pool_fits(&self, req: ComputeCapacity) -> bool { self.capacity >= req.0 }
     fn pool_vacant(&self) -> bool { self.vacant }
     fn pool_serves(&self, vm: Vm) -> bool { self.vm == vm }
+    // Every queue's backing is the requesting owner's (#3704's backing_free_for()).
+    fn backing_free_for(&self, _owner: u64) -> bool { true }
     fn needs_fresh_backing(&self) -> bool { self.needs_fresh }
     fn require_fresh_backing(&mut self) { self.needs_fresh = true; }
     fn reusable(&self) -> bool {
@@ -327,6 +333,9 @@ impl Teardown {
     fn releasing(&self, _ctx: &Arc<Context>) -> bool { false }
 }
 
+// A vacated pool here frees its backing (#3704's Vacated::frees_backing()).
+trait FreesBacking { fn frees_backing(&self) -> bool; }
+impl FreesBacking for u32 { fn frees_backing(&self) -> bool { true } }
 struct DeferredBatch {
     render: Vec<u32>,
     vacated: Vec<u32>,
@@ -347,6 +356,8 @@ struct Registry {
 impl Registry {
     const POOL_RETRY_NS: u64 = 100_000_000;
     fn compute_qid_fits(&self) -> bool { self.fresh_fits }
+    // Every owner's SUBMIT provisioned a kit (#3704's has_kit()).
+    fn has_kit(&self, _owner: u64) -> bool { true }
     fn observe_pool_releases(&mut self, _init: &InitData, _deferred: &mut DeferredBatch) -> Result<usize> {
         Ok(0)
     }
@@ -437,7 +448,7 @@ fn main() {
     assert!(@@REBIND_PASSES_FALSE@@,
         "build_compute() rebind_compute()==ENOSPC must call wait_channels(..., false, min_span)");
     assert!(@@BACKING_SITES_PASS_TRUE@@,
-        "build_compute() backing-allocation ENOSPC paths must call wait_channels(..., true, min_span)");
+        "a backing-allocation ENOSPC (SUBMIT's provision_backing()) must call wait_channels(..., true, min_span), and build_compute() never");
 
     let adm = Admission(&());
 

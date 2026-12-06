@@ -376,6 +376,20 @@ impl Drop for Pages {
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
 }
+impl super::queue::compute::reserve::Capacity for Pages {
+    fn fits(&self, required: ComputeCapacity) -> bool {
+        self.fits_capacity(required)
+    }
+    fn covers(&self, other: &Self) -> bool {
+        match (self.layout, other.layout) {
+            (PageLayout::Neo { blocks, .. }, PageLayout::Neo { blocks: other, .. }) => blocks >= other,
+            (PageLayout::M5(geometry), PageLayout::M5(other)) =>
+                geometry.block_bytes() == other.block_bytes() && geometry.blocks >= other.blocks,
+            _ => false,
+        }
+    }
+}
+
 impl Pages {
     fn new(alloc: &Allocator<'_>, blocks: usize, runs: RunLayout) -> Result<Self> {
         let size = TABLE_SIZE + blocks * FREE_LIST_BLOCK_SIZE;
@@ -436,8 +450,9 @@ impl Pages {
         let (backing, charge) = match client {
             Some(client) => {
                 let commit = crate::memacct::LEDGER.admit(client, size as u64)?;
-                let backing = alloc.lower_user_charged(size, mmu::UAT_PGSZ as u64,
-                    mmu::PROT_GPU_SHARED_RW)?;
+                let backing = client.charging(|| alloc.lower_user_charged(
+                    size, mmu::UAT_PGSZ as u64, mmu::PROT_GPU_SHARED_RW,
+                ))?;
                 let charge = crate::memacct::Charge::user(commit, None);
                 charge.set_held(true);
                 (backing, Some(charge))
@@ -496,6 +511,19 @@ impl Pages {
             (PageLayout::M5(_), ComputeCapacity::M5(geometry)) => self.fits(geometry),
             _ => false,
         }
+    }
+    /// Writes the tables of fresh backing again, for reuse by the owner that gave this backing
+    /// back. The caller has seen the firmware consume the pool's release.
+    pub(crate) fn reset(&mut self) -> Result {
+        match self.layout {
+            PageLayout::Neo { blocks, runs } => {
+                let base = self.backing.gpu_va();
+                self.backing.initialize::<PoolTables>(0, |tables| tables.init(base, blocks, runs))?;
+            }
+            PageLayout::M5(_) => self.populate_m5()?,
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
     }
     fn is_m5(&self) -> bool { matches!(self.layout, PageLayout::M5(_)) }
     pub(crate) fn page_list_va(&self) -> u64 { self.backing.gpu_va() }
@@ -1092,6 +1120,23 @@ impl Submitted<'_> {
 /// that VM's work, so a view of it in another VM is refused
 /// ([`Self::map_client`]). Another VM gets the queue only after the backing
 /// was given back and fresh, zeroed backing installed ([`Self::rearm`]).
+/// The control and state objects of a compute pool, allocated before a QID is reserved for it.
+pub(crate) struct PoolObjects {
+    control: KernelObject,
+    state: KernelObject,
+}
+impl PoolObjects {
+    pub(crate) fn new(alloc: &Allocator<'_>) -> Result<Self> {
+        let object = || alloc.kernel(
+            CONTROL_SIZE,
+            mmu::UAT_PGSZ as u64,
+            mmu::PROT_GPU_FW_SHARED_RW,
+            CpuMap::WriteCombined,
+        );
+        Ok(Self { control: object()?, state: object()? })
+    }
+}
+
 pub(crate) struct ComputePool {
     pages: Option<Pages>,
     /// The VM (`mmu::Vm::id`) the backing serves, from its first client view
@@ -1108,33 +1153,22 @@ impl ComputePool {
         self.pages.as_ref().is_some_and(|pages| pages.fits_capacity(required))
     }
 
-    /// A pool at the admitted capacity, in the capacity's family format.
-    pub(crate) fn new(alloc: &Allocator<'_>, qid: u8, required: ComputeCapacity,
-        client: Option<&Arc<crate::memacct::Client>>) -> Result<Self> {
-        if qid > super::fw::kick::QID_MAX {
-            return Err(EINVAL);
-        }
-        let pages = Pages::for_compute(alloc, required, client)?;
-        let m5 = pages.is_m5();
-        Self::with_pages(alloc, qid, m5, pages)
-    }
-    fn with_pages(alloc: &Allocator<'_>, qid: u8, m5: bool, pages: Pages) -> Result<Self> {
-        let id = u16::from(qid) + 1;
-        let mut control = alloc.kernel(
-            CONTROL_SIZE,
-            mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
-            CpuMap::WriteCombined,
-        )?;
-        let state = alloc.kernel(
-            CONTROL_SIZE,
-            mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
-            CpuMap::WriteCombined,
-        )?;
-        Self::initialize_control(&mut control, &pages, id, state.gpu_va(), [0; 8])?;
+    /// Binds `objects` and `pages` to the pool slot of `qid`: stores only.
+    pub(crate) fn prepare(objects: &mut PoolObjects, qid: u8, pages: &Pages) -> Result {
+        if qid > super::fw::kick::QID_MAX { return Err(EINVAL); }
+        Self::initialize_control(&mut objects.control, pages, Self::slot(qid), objects.state.gpu_va(), [0; 8])?;
         fence(Ordering::SeqCst);
-        Ok(Self { pages: Some(pages), client_vm: 0, control, state, id, m5 })
+        Ok(())
+    }
+
+    pub(crate) fn bind(objects: PoolObjects, qid: u8, pages: Pages, client_vm: u64) -> Self {
+        let PoolObjects { control, state } = objects;
+        let m5 = pages.is_m5();
+        Self { pages: Some(pages), client_vm, control, state, id: Self::slot(qid), m5 }
+    }
+    /// The pool slot (buffer slot) of `qid`'s pool.
+    pub(crate) fn slot(qid: u8) -> u16 {
+        u16::from(qid) + 1
     }
     fn initialize_control(control: &mut KernelObject, pages: &Pages, id: u16,
         submitted: u64, completed: [u8; 8]) -> Result {
@@ -1203,12 +1237,13 @@ impl ComputePool {
     /// rewrites the page-pool descriptor row before the queue is kicked again.
     /// As render repopulation does, the firmware-completed counter is carried
     /// over so it stays consistent with the host submitted counter in `state`.
-    pub(crate) fn rearm(&mut self, pages: Pages) -> Result {
+    /// Takes `pages` only once they are written in: on failure they stay with the caller.
+    pub(crate) fn rearm(&mut self, pages: &mut Option<Pages>) -> Result {
         if self.pages.is_some() {
             return Err(EBUSY);
         }
-        self.write_pages(&pages)?;
-        self.pages = Some(pages);
+        self.write_pages(pages.as_ref().ok_or(EINVAL)?)?;
+        self.pages = pages.take();
         Ok(())
     }
     /// Preserve both sets of pages on failure. The caller owns the consumed
