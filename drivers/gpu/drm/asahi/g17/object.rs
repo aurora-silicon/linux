@@ -114,9 +114,7 @@ impl KernelObject {
     /// Write-combined [`Self::backing`] that a client's commands size, charged to that client
     /// (`client`) as a user buffer of the same size would be: admitted against its and the
     /// device's memory limits before it is allocated, failing with ENOMEM over either, and then
-    /// counted as its held memory instead of kernel memory, and its pages charged to the client's
-    /// memory cgroup, until the object is dropped. Callers run in workers too (tiler heap growth at
-    /// publication), so the pages go to the client's cgroup whatever task populates them.
+    /// counted as its held memory instead of kernel memory, until the object is dropped.
     /// Without a client (a kernel VM's object) it is kernel memory, as [`Self::backing`].
     pub(crate) fn client_backing(
         dev: &AsahiDrmDevice,
@@ -128,39 +126,8 @@ impl KernelObject {
         };
         let bytes = gem::checked_object_size(size)? as u64;
         let commit = crate::memacct::LEDGER.admit(client, bytes)?;
-        Self::charged(dev, size, CpuMap::WriteCombined, client, commit)
-    }
-
-    /// [`Self::backing`] that `client`'s queues need, charged to it whatever the limits: counted
-    /// as its held memory instead of kernel memory, and its pages charged to the client's memory
-    /// cgroup, until the object is dropped, also after the client is gone. Without a client it is
-    /// kernel memory, as [`Self::backing`].
-    pub(crate) fn queue_backing(
-        dev: &AsahiDrmDevice,
-        size: usize,
-        cpu: CpuMap,
-        client: Option<&kernel::sync::Arc<crate::memacct::Client>>,
-    ) -> Result<Self> {
-        let Some(client) = client else {
-            return Self::backing(dev, size, cpu);
-        };
-        let bytes = gem::checked_object_size(size)? as u64;
-        Self::charged(dev, size, cpu, client, crate::memacct::LEDGER.commit_kernel(client, bytes))
-    }
-
-    fn charged(
-        dev: &AsahiDrmDevice,
-        size: usize,
-        cpu: CpuMap,
-        client: &kernel::sync::Arc<crate::memacct::Client>,
-        commit: crate::memacct::Commit,
-    ) -> Result<Self> {
-        let obj = match cpu {
-            CpuMap::WriteBack => gem::new_kernel_object_user_charged(dev, size)?,
-            CpuMap::WriteCombined => gem::new_kernel_object_wc_user_charged(dev, size)?,
-        };
-        // `with_object()` populates the pages.
-        let mut object = client.charging(|| Self::with_object(obj, size))?;
+        let mut object =
+            Self::with_object(gem::new_kernel_object_wc_user_charged(dev, size)?, size)?;
         let charge = crate::memacct::Charge::user(commit, None);
         charge.set_held(true);
         object.charge = Some(charge);
@@ -435,32 +402,12 @@ impl KernelObject {
 
 /// Allocation domains shared by the G17 resource builders. Dynamic objects
 /// retain a guard page; aliases keep the existing backing and its exact VA.
-/// `client`, if there is one, is the client whose queues the objects are for; they are charged
-/// to it ([`KernelObject::queue_backing`]).
 pub(crate) struct Allocator<'a> {
     pub(crate) dev: &'a AsahiDrmDevice,
     pub(crate) uat: &'a mmu::Uat,
-    pub(crate) client: Option<&'a kernel::sync::Arc<crate::memacct::Client>>,
 }
 
 impl Allocator<'_> {
-    /// Allocates fresh backing, charged to the allocator's client.
-    pub(crate) fn backing(&self, size: usize, cpu: CpuMap) -> Result<KernelObject> {
-        KernelObject::queue_backing(self.dev, size, cpu, self.client)
-    }
-
-    /// [`KernelObject::new`] with backing charged to the allocator's client.
-    pub(crate) fn object(
-        &self,
-        vm: &mmu::Vm,
-        placement: Placement,
-        size: usize,
-        prot: mmu::Prot,
-        cpu: CpuMap,
-    ) -> Result<KernelObject> {
-        self.backing(size, cpu)?.placed(vm, placement, prot)
-    }
-
     /// Allocates in the dynamic part of the firmware's upper address space.
     pub(crate) fn kernel(
         &self,
@@ -470,7 +417,14 @@ impl Allocator<'_> {
         cpu: CpuMap,
     ) -> Result<KernelObject> {
         let range = self.uat.kernel_dynamic_range();
-        self.object(self.uat.kernel_vm(), Placement::In(range, align), size, prot, cpu)
+        KernelObject::new(
+            self.dev,
+            self.uat.kernel_vm(),
+            Placement::In(range, align),
+            size,
+            prot,
+            cpu,
+        )
     }
 
     /// Allocates a canonical low mapping, which can be aliased at the same
@@ -482,7 +436,8 @@ impl Allocator<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
-        self.object(
+        KernelObject::new(
+            self.dev,
             self.uat.kernel_lower_vm(),
             Placement::In(self.uat.kernel_lower_dynamic_range(), align),
             size,
@@ -521,7 +476,7 @@ impl Allocator<'_> {
         if size == 0 || size % mmu::UAT_PGSZ != 0 {
             return Err(EINVAL);
         }
-        let mut object = self.backing(size, cpu)?;
+        let mut object = KernelObject::backing(self.dev, size, cpu)?;
         let mut range = self.uat.kernel_lower_dynamic_range();
         let mut searching = false;
         loop {
@@ -691,13 +646,16 @@ struct Retained {
     /// Return order: reuse takes the object returned longest ago.
     order: u64,
     /// Firmware progress after which the previous owner's references are gone
-    /// (see [`super::channel::control_fence`]). None waits for firmware stop.
-    fence: Option<u64>,
+    /// (see [`super::channel::control_fence`]).
+    fence: u64,
+    /// Cached queue records: reused only once a scheduler release published after `fence`
+    /// is consumed (see [`super::channel::release_witnessed`]).
+    flush: bool,
 }
 
 impl Retained {
-    fn ready(&self, witnessed: u64) -> bool {
-        self.fence.is_some_and(|fence| fence <= witnessed)
+    fn ready(&self, witnessed: u64, released: u64) -> bool {
+        if self.flush { released > self.fence } else { self.fence <= witnessed }
     }
 }
 
@@ -874,6 +832,7 @@ impl Pool {
         let family_index = family as usize;
         let begin = family_index * POOL_SLOTS;
         let witnessed = super::channel::control_witnessed();
+        let released = super::channel::release_witnessed();
         self.reap_deferred(witnessed);
         // On the A18 Pro a cached work state carries a ReturnMark, allocated before an entry is
         // taken so that a failure loses no returned object, and is never reused before its fence.
@@ -892,15 +851,13 @@ impl Pool {
             for (index, entry) in inner.returned[begin..begin + POOL_SLOTS].iter().enumerate() {
                 let Some(entry) = entry.as_ref().filter(|entry| {
                     !entry.poisoned
-                        && alloc.client.is_none()
-                        && entry.object.charge.is_none()
                         && entry.object.size() == size
                         && entry.prefix == prefix
                         && entry.cpu == cpu
                 }) else {
                     continue;
                 };
-                let ready = entry.ready(witnessed);
+                let ready = entry.ready(witnessed, released);
                 if oldest.is_none_or(|(_, order, best_ready)| {
                     (ready && !best_ready) || (ready == best_ready && entry.order < order)
                 }) {
@@ -964,10 +921,7 @@ impl Pool {
             result.defer = Some(self.clone());
             return Ok(result);
         }
-        // Converted mappings can retain firmware cache state until processor stop.
-        // Keep client pages uncached so a release witness suffices to unmap them
-        // and drop both their ledger charge and their physical memcg charge.
-        if prefix == 0 || alloc.client.is_some() {
+        if prefix == 0 {
             return Ok(result);
         }
         let (proof, mutated) = match result.mapping.as_ref() {
@@ -1013,10 +967,11 @@ impl Pool {
         let begin = family * POOL_SLOTS;
         inner.returns += 1;
         let order = inner.returns;
+        // The firmware writes cached queue records, and meeting their fence does not show that
+        // it no longer holds their lines. A release published after the fence does: it flushes
+        // the firmware data cache.
+        let flush = lease.family == Family::QueueState && lease.prefix != 0;
         let fence = match lease.family {
-            // Consuming a scheduler release does not invalidate firmware-cached queue
-            // records. Keep their mapping and pool reservation until both processors stop.
-            Family::QueueState if lease.prefix != 0 => None,
             // On the A18 Pro a work state's owner records how far its address reached the
             // firmware: one never named needs no fence, and one whose owner's release was
             // consumed with an empty work list is reused at once. One a record or command may
@@ -1024,15 +979,15 @@ impl Pool {
             Family::WorkState if self.after_release => {
                 let (class, fence) = ReturnMark::fence(lease.mark.as_deref());
                 inner.work_returns[class] += 1;
-                Some(fence)
+                fence
             }
             // These families come back only after their owner's release was consumed, or
             // unseen by the firmware.
             Family::Descriptor | Family::QueueState | Family::QueueConfig if self.after_release => {
-                Some(super::channel::control_published())
+                super::channel::control_published()
             }
             // Scheduler pages, and every family on the other GPUs.
-            _ => Some(super::channel::control_fence()),
+            _ => super::channel::control_fence(),
         };
         for slot in &mut inner.returned[begin..begin + POOL_SLOTS] {
             if slot.is_none() {
@@ -1043,9 +998,8 @@ impl Pool {
                     poisoned: lease.poisoned,
                     order,
                     fence,
+                    flush,
                 });
-                drop(inner);
-                self.reap_deferred(super::channel::control_witnessed());
                 return;
             }
         }
@@ -1116,18 +1070,7 @@ impl Pool {
     }
 
     /// Unmaps the deferred objects whose fence the firmware has met.
-    pub(super) fn reap_deferred(&self, witnessed: u64) {
-        loop {
-            let mut inner = self.inner.lock();
-            let Some(index) = inner.returned.iter().position(|slot| {
-                slot.as_ref().is_some_and(|entry| entry.object.charge.is_some() && entry.ready(witnessed))
-            }) else { break };
-            let entry = inner.returned[index].take().unwrap();
-            inner.reserved[index / POOL_SLOTS] -= 1;
-            inner.bytes -= entry.object.size();
-            drop(inner);
-            drop(entry);
-        }
+    fn reap_deferred(&self, witnessed: u64) {
         loop {
             let entry = {
                 let mut inner = self.inner.lock();
@@ -1226,18 +1169,20 @@ impl Pool {
     pub(crate) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         let inner = self.inner.lock();
         let witnessed = super::channel::control_witnessed();
+        let released = super::channel::release_witnessed();
+        let waiting = |entry: &&Retained| !entry.ready(witnessed, released);
         for family in 0..POOL_FAMILIES {
             let entries = &inner.returned[family * POOL_SLOTS..(family + 1) * POOL_SLOTS];
             writeln!(f, concat!("cached_objects_{} used={} total={} returned={} poisoned={} ",
                                 "waiting={} overruns={} uncached={}"),
                      family, inner.reserved[family], POOL_SLOTS, entries.iter().flatten().count(),
                      entries.iter().flatten().filter(|entry| entry.poisoned).count(),
-                     entries.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
+                     entries.iter().flatten().filter(waiting).count(),
                      inner.fence_overruns[family], inner.uncached[family])?;
         }
         writeln!(f, "cached_object_bytes used={} total={}", inner.bytes, POOL_BYTES)?;
         writeln!(f, "cached_objects_fenced waiting={} overruns={}",
-                 inner.returned.iter().flatten().filter(|entry| !entry.ready(witnessed)).count(),
+                 inner.returned.iter().flatten().filter(waiting).count(),
                  inner.fence_overruns.iter().sum::<u64>())?;
         writeln!(f, "workstate_returns unseen={} released={} strict={}",
                  inner.work_returns[RETURN_UNSEEN], inner.work_returns[RETURN_RELEASED],

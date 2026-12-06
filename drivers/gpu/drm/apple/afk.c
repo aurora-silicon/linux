@@ -2071,7 +2071,7 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			 * for powerlog-service. J716c's sleep transport
 			 * admits only md-manager by name here.
 			 * hw.afk_name_fallback covers firmware-27 internal DCPs
-			 * (T6030, T6031, T8122, T6041).
+			 * (T6030, T6031, T8122, T8132, T6041).
 			 */
 			epic_name = NULL;
 			epic_class = NULL;

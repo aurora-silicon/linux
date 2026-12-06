@@ -29,6 +29,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_client_event.h>
 #include <drm/clients/drm_client_setup.h>
@@ -36,6 +37,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
@@ -116,6 +118,7 @@ to_apple_connector_state(const struct drm_connector_state *state)
 }
 
 static const struct drm_connector_funcs apple_connector_funcs;
+static const struct drm_connector_helper_funcs apple_connector_helper_funcs;
 
 /* The panel pipeline behind @connector if its panel has notch rows, else NULL. */
 static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
@@ -327,12 +330,21 @@ DEFINE_DRM_GEM_DMA_FOPS(apple_fops);
 
 #define DART_PAGE_SIZE 16384
 
-static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
-                            struct drm_device *drm,
-                            struct drm_mode_create_dumb *args)
+VISIBLE_IF_KUNIT int apple_drm_size_dumb(struct drm_device *drm,
+					 struct drm_mode_create_dumb *args)
 {
-        args->pitch = ALIGN(DIV_ROUND_UP(args->width * args->bpp, 8), 64);
-        args->size = round_up(args->pitch * args->height, DART_PAGE_SIZE);
+	return drm_mode_size_dumb(drm, args, 64, PAGE_ALIGN(DART_PAGE_SIZE));
+}
+
+static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
+				     struct drm_device *drm,
+				     struct drm_mode_create_dumb *args)
+{
+	int ret;
+
+	ret = apple_drm_size_dumb(drm, args);
+	if (ret)
+		return ret;
 
 	return drm_gem_dma_dumb_create_internal(file_priv, drm, args);
 }
@@ -1084,6 +1096,62 @@ err:
 	return ret;
 }
 
+/* A Type-C port connector whose display went: it has no pipeline behind it. */
+static bool apple_connector_unplugged(struct drm_connector *conn)
+{
+	struct apple_connector *apple_connector;
+
+	if (conn->helper_private != &apple_connector_helper_funcs)
+		return false;
+	apple_connector = to_apple_connector(conn);
+	return apple_connector->port_encoder && !READ_ONCE(apple_connector->dcp) &&
+	       !READ_ONCE(apple_connector->connected);
+}
+
+/*
+ * A Type-C port whose display went keeps its CRTC until userspace takes it
+ * away (see apple_connector_atomic_best_encoder()). A commit that gives that
+ * CRTC to another connector, such as the port the pipeline drives now, takes
+ * it from the unplugged port, as the atomic helper takes an encoder from
+ * another CRTC. Otherwise both connectors stay on the CRTC and the clone check
+ * refuses the commit. A connector the commit names itself is left as asked.
+ */
+static int apple_drm_take_unplugged_crtcs(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *new_conn_state, *cs;
+	struct drm_connector_list_iter iter;
+	struct drm_connector *conn, *other;
+	int i, ret = 0;
+
+	for_each_new_connector_in_state(state, conn, new_conn_state, i) {
+		if (!new_conn_state->crtc)
+			continue;
+		drm_connector_list_iter_begin(state->dev, &iter);
+		drm_for_each_connector_iter(other, &iter) {
+			/* connection_mutex is held: @conn's state was taken. */
+			if (other == conn || !apple_connector_unplugged(other) ||
+			    drm_atomic_get_new_connector_state(state, other) ||
+			    !other->state || other->state->crtc != new_conn_state->crtc)
+				continue;
+			cs = drm_atomic_get_connector_state(state, other);
+			ret = PTR_ERR_OR_ZERO(cs);
+			if (!ret)
+				ret = drm_atomic_set_crtc_for_connector(cs, NULL);
+			if (ret)
+				break;
+			drm_dbg_atomic(state->dev,
+				       "[CONNECTOR:%d:%s] unplugged, gives [CRTC:%d:%s] to [CONNECTOR:%d:%s]\n",
+				       other->base.id, other->name,
+				       new_conn_state->crtc->base.id, new_conn_state->crtc->name,
+				       conn->base.id, conn->name);
+		}
+		drm_connector_list_iter_end(&iter);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int apple_atomic_check(struct drm_device *dev,
 			      struct drm_atomic_commit *state)
 {
@@ -1092,6 +1160,10 @@ static int apple_atomic_check(struct drm_device *dev,
 	struct drm_crtc *crtc;
 	struct drm_crtc_state *crtc_state;
 	int i, ret;
+
+	ret = apple_drm_take_unplugged_crtcs(state);
+	if (ret)
+		return ret;
 
 	ret = drm_atomic_helper_check_modeset(dev, state);
 	if (ret)
@@ -1321,6 +1393,16 @@ static struct drm_framebuffer *apple_fb_create(struct drm_device *dev,
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+int apple_test_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+{
+	return apple_atomic_check(dev, state);
+}
+
+const struct drm_connector_helper_funcs *apple_test_connector_helper_funcs(void)
+{
+	return &apple_connector_helper_funcs;
+}
+
 struct drm_framebuffer *
 apple_test_fb_create(struct drm_device *dev, struct drm_file *file,
 		     const struct drm_format_info *info,
@@ -1636,10 +1718,23 @@ apple_connector_atomic_best_encoder(struct drm_connector *conn,
 	 */
 	if (apple_connector->port_encoder) {
 		struct platform_device *pdev = READ_ONCE(apple_connector->dcp);
+		struct drm_connector_state *old;
 
 		conn_state = drm_atomic_get_new_connector_state(state, conn);
-		if (!conn_state || !conn_state->crtc || !pdev)
+		if (!conn_state || !conn_state->crtc)
 			return NULL;
+		/*
+		 * A port whose display went has no pipeline, but keeps the CRTC
+		 * userspace gave it until userspace takes it away. A commit that
+		 * leaves it there, such as one made before the compositor saw the
+		 * hotplug, must not fail for it; the port gets no other CRTC.
+		 */
+		if (!pdev) {
+			old = drm_atomic_get_old_connector_state(state, conn);
+			return old && old->crtc == conn_state->crtc &&
+			       old->best_encoder == apple_connector->port_encoder ?
+			       apple_connector->port_encoder : NULL;
+		}
 		if (pdev != to_apple_crtc(conn_state->crtc)->dcp &&
 		    !dcp_typec_follows_crtc(platform_get_drvdata(pdev)))
 			return NULL;
@@ -1698,6 +1793,34 @@ static int apple_connector_notch_fastset(struct drm_connector *conn,
 	return drm_atomic_add_affected_planes(state, new->crtc);
 }
 
+/*
+ * The panel's paced rates (dcp_paced_rates()) are one timing to the DCP:
+ * switching between them changes only how the swaps are paced, so it is no
+ * mode set (a mode set away from that timing crashes the T6050 DCP).
+ */
+static void apple_connector_rate_fastset(struct drm_connector *conn,
+					 struct drm_atomic_commit *state,
+					 struct drm_connector_state *new)
+{
+	struct platform_device *pdev;
+	struct drm_crtc_state *old_cs, *new_cs;
+
+	if (conn->funcs != &apple_connector_funcs || !new->crtc)
+		return;
+	pdev = READ_ONCE(to_apple_connector(conn)->dcp);
+	if (!pdev)
+		return;
+	old_cs = drm_atomic_get_old_crtc_state(state, new->crtc);
+	new_cs = drm_atomic_get_new_crtc_state(state, new->crtc);
+	if (!old_cs || !new_cs || !new_cs->mode_changed || new_cs->active_changed ||
+	    new_cs->connectors_changed || !old_cs->active || !new_cs->active ||
+	    old_cs->enable != new_cs->enable ||
+	    !dcp_paced_fastset(platform_get_drvdata(pdev), &old_cs->mode, &new_cs->mode))
+		return;
+	new_cs->mode_changed = false;
+	drm_mode_copy(&new_cs->adjusted_mode, &new_cs->mode);
+}
+
 static int apple_connector_atomic_check(struct drm_connector *conn,
 					struct drm_atomic_commit *state)
 {
@@ -1711,6 +1834,7 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	ret = apple_connector_notch_fastset(conn, state, new);
 	if (ret)
 		return ret;
+	apple_connector_rate_fastset(conn, state, new);
 
 	if (blob && (blob->length != sizeof(struct hdr_output_metadata) ||
 		     !dcp_hdr_is_type1(blob->data)))
@@ -2010,10 +2134,12 @@ static int apple_probe_per_dcp(struct device *dev,
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
 		dcp_data->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
 	/*
-	 * Interchange scanout has not been qualified with the H17P firmware
-	 * (T8140 and T8122): advertise linear framebuffers only there.
+	 * Interchange scanout is qualified on internal T8140 H17P firmware
+	 * (J700); other H17P firmware profiles stay on linear framebuffers
+	 * until qualified.
 	 */
-	supports_interchange = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
+	supports_interchange = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
+		of_device_is_compatible(dcp_data->dev->of_node, "apple,t8140-dcp");
 	/* The H17P swap surface has no is_premultiplied flag. */
 	supports_premultiplied = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
 	if (bitmap_empty(iomfb_surfaces, DCP_MAX_PLANES))
@@ -2054,27 +2180,20 @@ static int apple_probe_per_dcp(struct device *dev,
 				      (zpos <= 1 || surf != top_surf);
 
 			/*
-			 * T8142 and T6041 run firmware 27 outside the H17G
-			 * profile and blend XRGB's fourth byte as straight
-			 * alpha all the same (on AGX, B8G8R8X8 leaves PBE
-			 * Swizzle A at channel 0, storing X = R and turning
-			 * R = 0 blues and cyans black on the panel).
+			 * Primaries whose firmware blends XRGB's X byte as
+			 * alpha offer only alpha formats (dcp->xrgb_alpha_only),
+			 * unless the DCP sends the property that makes X opaque
+			 * and its id is verified for the build
+			 * (iomfb_v27_opaque_x_offers_xrgb()).
 			 */
-			bool xrgb_is_alpha =
-				dcp_data->hw.iomfb_method_profile ==
-					DCP_IOMFB_METHODS_H17G ||
-				(dcp_data->fw_compat == DCP_FIRMWARE_V_27_0 &&
-				 (of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t8142-dcp") ||
-				  of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t6041-dcp") ||
-				  of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t6041-dcpext")));
+			bool xrgb_is_alpha = dcp_data->xrgb_alpha_only;
+			bool xrgb_opaque_x = iomfb_v27_opaque_x_offers_xrgb(dcp_data);
 
 			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
 							supports_l10r,
 							supports_xrgb2101010,
 							xrgb_is_alpha,
+							xrgb_opaque_x,
 							plane_type, interchange,
 							supports_premultiplied,
 							dcp_is_ext26(dcp_data),
@@ -2097,6 +2216,7 @@ static int apple_probe_per_dcp(struct device *dev,
 					     supports_l10r, supports_xrgb2101010,
 					     dcp_data->hw.iomfb_method_profile ==
 						     DCP_IOMFB_METHODS_H17G,
+					     false,
 					     DRM_PLANE_TYPE_OVERLAY, false,
 					     supports_premultiplied,
 					     dcp_is_ext26(dcp_data),

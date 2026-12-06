@@ -224,7 +224,6 @@ impl Firmware {
             let alloc = Allocator {
                 dev: &dev,
                 uat: &uat,
-                client: None,
             };
             pair.prepare(&alloc, &packet, addresses, 0)
         });

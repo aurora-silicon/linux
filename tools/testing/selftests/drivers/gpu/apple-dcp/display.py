@@ -137,6 +137,7 @@ typedef int64_t ktime_t;
 #define IOMFB_SET_BACKGROUND BIT(31)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define DCP_FW_VERSION(x, y, z) (((x) << 16) | ((y) << 8) | (z))
 #define DCP_FW_DESKTOP (1 << 24)
 #define DCP_FW_VERSION_DESKTOP(x, y, z) (DCP_FW_VERSION(x, y, z) | DCP_FW_DESKTOP)
@@ -189,6 +190,7 @@ struct apple_dcp {
         bool has_surf;
     } camera_ind;
     struct { int iomfb_method_profile; } hw;
+    struct { ktime_t last_complete; } iomfb;
     struct { struct drm_crtc base; } *crtc;
     struct dcp_swap_submit_req_test swap_req;
     struct {

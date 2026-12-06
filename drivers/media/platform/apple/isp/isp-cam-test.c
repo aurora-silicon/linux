@@ -413,6 +413,66 @@ static void isp_test_free_configs(void *ptr)
 	kfree(ptr);
 }
 
+/* Configuration 6 of the IMX958: two stacked 3040x2880 frames. */
+static int isp_test_stacked_config_reply(struct apple_isp *isp, void *args,
+					 u32 insize, u32 outsize, int timeout)
+{
+	struct cmd_ch_camera_config_h17 *reply = isp->cmd_virt;
+	struct cmd_ch_camera_config *config = &reply->config;
+
+	memcpy(reply, args, sizeof(*reply));
+	config->in_width = 3040;
+	config->in_height = 5760;
+	config->out_width = 3040;
+	config->out_height = 5760;
+	config->in_width2 = 3040;
+	config->in_height2 = 2880;
+	config->out_width2 = 2688;
+	config->out_height2 = 1738;
+	return 0;
+}
+
+/* P010 is offered for windows inside the frame a stacked config processes. */
+static void isp_test_stacked_config_p010(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_preset presets[] = {
+		/* centred 16:9 and 4:3 windows, as on the J614/J616 */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 684}, .crop_size = {2688, 1512} },
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1280, 960},
+		  .crop_offset = {176, 432}, .crop_size = {2688, 2016} },
+		/* reaches into the second stacked frame */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 2000}, .crop_size = {2688, 1512} },
+		/* off the chroma grid */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {177, 684}, .crop_size = {2688, 1512} },
+		/* enlarged */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {0, 0}, .crop_size = {1280, 720} },
+		/* wrong aspect ratio */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 684}, .crop_size = {2688, 1600} },
+	};
+	int err;
+
+	isp->cmd_virt = kunit_kzalloc(test, 0x120, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	isp->presets = presets;
+	isp->num_presets = ARRAY_SIZE(presets);
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_stacked_config_reply);
+	KUNIT_ASSERT_EQ(test, isp_ch_cache_sensor_configs(isp, 0, 1), 0);
+	err = kunit_add_action_or_reset(test, isp_test_free_configs, isp->sensor_configs);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_EXPECT_FALSE(test, isp->sensor_configs[0].usable);
+	KUNIT_ASSERT_EQ(test, isp->num_presets, ARRAY_SIZE(presets));
+	KUNIT_EXPECT_TRUE(test, isp->presets[0].p010);
+	KUNIT_EXPECT_TRUE(test, isp->presets[1].p010);
+	for (unsigned int i = 2; i < ARRAY_SIZE(presets); i++)
+		KUNIT_EXPECT_FALSE(test, isp->presets[i].p010);
+}
+
 static void isp_test_sensor_config_list(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
@@ -1325,6 +1385,106 @@ static void isp_test_setfile_platform_select(struct kunit *test)
 	}
 }
 
+static void isp_test_desk_view_preset(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_on = {
+		.fw_abi = ISP_FW_ABI_H17,
+		.desk_view = true,
+	};
+	static const struct apple_isp_hw hw_off = {
+		.fw_abi = ISP_FW_ABI_H17,
+		.desk_view = false,
+	};
+	struct isp_preset base = {
+		.index = 5,
+		.input_dim = { 1920, 2160 },
+		.crop_offset = { 0, 0 },
+		.crop_size = { 1920, 1080 },
+		.output_dim = { 1920, 1080 },
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+
+	isp->presets = &base;
+	isp->num_presets = 1;
+	isp->hw = &hw_on;
+	KUNIT_EXPECT_TRUE(test, apple_isp_init_desk_view(isp));
+	KUNIT_EXPECT_FALSE(test, isp->has_desk_view);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.index, 6U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.x, 1920U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.y, 1440U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_offset.x, 240U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_offset.y, 960U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_size.x, 2560U);
+	KUNIT_EXPECT_EQ(test, isp->desk_preset.crop_size.y, 1920U);
+	/* 1920x1440 stays off the main camera's preset list. */
+	for (int i = 0; i < isp->num_presets; i++)
+		KUNIT_EXPECT_FALSE(test,
+				   isp->presets[i].output_dim.x == 1920 &&
+				   isp->presets[i].output_dim.y == 1440);
+
+	isp->hw = &hw_off;
+	KUNIT_EXPECT_FALSE(test, apple_isp_init_desk_view(isp));
+}
+
+static void isp_test_desk_view_commands(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_t8132 = {
+		.gen = ISP_GEN_T6040,
+		.fw_abi = ISP_FW_ABI_H17,
+		.scl1 = true,
+		.meta_size = ISP_META_SIZE_T8140,
+		.desk_view = true,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	isp->hw = &hw_t8132;
+	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	KUNIT_ASSERT_TRUE(test, apple_isp_init_desk_view(isp));
+	isp->has_desk_view = true;
+	isp->desk_fmt.preset = &isp->desk_preset;
+	isp->desk_fmt.pixelformat = V4L2_PIX_FMT_NV12;
+	isp->desk_fmt.num_planes = 2;
+	isp->desk_fmt.strides[0] = 1920;
+	isp->desk_fmt.strides[1] = 1920;
+	isp->desk_fmt.plane_size[0] = 1920 * 1440;
+	isp->desk_fmt.plane_size[1] = 1920 * 1440 / 2;
+	isp->desk_fmt.total_size = 1920 * 1440 * 3 / 2;
+	isp->frame_rate = 30;
+	isp->desk_frame_rate = 25;
+
+	/* Desk View stream sends desk mode, tile GDC, and its own 25 fps rate. */
+	isp->active_vbq = &isp->desk_vbq;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_TRUE(test, isp->fw_desk_dirty);
+	i = isp_test_find(trace, CISP_CMD_CH_DESKVIEW_MODE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1U);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_TILE_GDC_ENABLE), 0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_MAX_GDC_STRENGTH_GET), 0);
+	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_GDC_STRENGTH_SET), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_FRAME_RATE_MAX_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 25U * ISP_FRAME_RATE_SCALE);
+
+	/* Main stream does not send desk view commands and uses its own 30 fps rate. */
+	memset(trace, 0, sizeof(*trace));
+	isp->active_vbq = &isp->vbq;
+	isp->fw_desk_dirty = false;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->fw_desk_dirty);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_DESKVIEW_MODE_SET), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_FRAME_RATE_MAX_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 30U * ISP_FRAME_RATE_SCALE);
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
@@ -1337,6 +1497,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_sensor_geometry),
 	KUNIT_CASE(isp_test_sensor_names),
 	KUNIT_CASE(isp_test_sensor_config_list),
+	KUNIT_CASE(isp_test_stacked_config_p010),
 	KUNIT_CASE(isp_test_sensor_config_failure),
 	KUNIT_CASE(isp_test_preview_stream),
 	KUNIT_CASE(isp_test_preview_command_failures),
@@ -1353,6 +1514,8 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_failed_fw_stop_lights_off),
 	KUNIT_CASE(isp_test_permodule_lsc_wire),
 	KUNIT_CASE(isp_test_unit_shading),
+	KUNIT_CASE(isp_test_desk_view_preset),
+	KUNIT_CASE(isp_test_desk_view_commands),
 	{}
 };
 

@@ -41,7 +41,8 @@ def build_harness(mutation=None):
 
     hp_fn = item(wq_src, 'pub fn new_ordered_highpri_reclaim(')
     ord_fn = item(wq_src, 'fn ordered_flags(')
-    sched_fn = item(job_src, 'pub(crate) fn new(dev: &AsahiDrmDevice,')
+    sched_fn = item(job_src, 'pub(crate) fn new_submit_queue(')
+    sched_new_fn = item(job_src, 'pub(crate) fn new(\n        dev: &AsahiDrmDevice,')
 
     if mutation == 'drop-highpri':
         old = 'bindings::wq_flags_WQ_MEM_RECLAIM | bindings::wq_flags_WQ_HIGHPRI'
@@ -57,10 +58,11 @@ def build_harness(mutation=None):
         hp_fn = hp_fn.replace(old, 'false,\n        )', 1)
 
     job_uses_hp = (
-        'let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(name)?;' in sched_fn
+        'let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g17_submit"))?;' in sched_fn
         and 'if backend.creator_cluster_scheduling() {' in sched_fn
         and 'queue.restrict(cluster)?;' in sched_fn
-        and 'let submit = Some(queue);' in sched_fn
+        and 'Ok(Arc::new(queue, GFP_KERNEL)?)' in sched_fn
+        and 'Some(submit_wq)' in sched_new_fn
     )
 
     return f'''

@@ -908,6 +908,9 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 	dcp->have_swap_complete = true;
 	dcp_swap_watchdog_complete(dcp);
 	if (retire) {
+		/* Where a paced rate's next swap is due from (iomfb_pace_hold()). */
+		if (shown)
+			WRITE_ONCE(dcp->iomfb.last_complete, now);
 		dcp_release_retained_framebuffers(dcp, id);
 #if !DCP_FW_H17(DCP_FW_VER)
 		dcp_indicator_swap_complete(dcp);
@@ -1102,9 +1105,14 @@ static bool iomfbep_cb_create_dfb_surface(struct apple_dcp *dcp, int tag,
 				dcp->dfb_format, dcp->dfb_compression,
 				dcp->dfb_region_size, &format, &allocation);
 		if (ret) {
-			dev_err(dcp->dev, "unsupported DFB layout %ux%u format=%#x compression=%u (%d)\n",
-				dim.width, dim.height, dcp->dfb_format,
-				dcp->dfb_compression, ret);
+			if (!dcp->dfb_region_size)
+				dev_dbg(dcp->dev, "no boot framebuffer region for DFB %ux%u\n",
+					dim.width, dim.height);
+			else
+				dev_err(dcp->dev,
+					"unsupported DFB layout %ux%u format=%#x compression=%u (%d)\n",
+					dim.width, dim.height, dcp->dfb_format,
+					dcp->dfb_compression, ret);
 			*(u8 *)out = false;
 			kfree(req);
 			return true;

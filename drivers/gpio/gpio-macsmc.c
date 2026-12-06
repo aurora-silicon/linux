@@ -7,6 +7,7 @@
  * and write outputs. Mode changes and IRQ config are not yet implemented.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitmap.h>
 #include <linux/device.h>
 #include <linux/gpio/driver.h>
@@ -345,6 +346,16 @@ static int macsmc_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
 	return ret;
 }
 
+static int macsmc_gpio_get_key_by_index(struct apple_smc *smc, int index,
+					smc_key *key)
+{
+	if (IS_ENABLED(CONFIG_GPIO_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(macsmc_gpio_get_key_by_index, smc,
+					   index, key);
+
+	return apple_smc_get_key_by_index(smc, index, key);
+}
+
 static int macsmc_gpio_init_valid_mask(struct gpio_chip *gc,
 				       unsigned long *valid_mask, unsigned int ngpios)
 {
@@ -352,7 +363,10 @@ static int macsmc_gpio_init_valid_mask(struct gpio_chip *gc,
 	int count;
 	int i;
 
-	count = min(smcgp->smc->key_count, MAX_GPIO);
+	count = smcgp->first_index >= 0 &&
+		(u32)smcgp->first_index < smcgp->smc->key_count ?
+		min_t(u32, smcgp->smc->key_count - smcgp->first_index,
+		      MAX_GPIO) : 0;
 
 	bitmap_zero(valid_mask, ngpios);
 	if (smcgp->j700_pcio) {
@@ -367,7 +381,8 @@ static int macsmc_gpio_init_valid_mask(struct gpio_chip *gc,
 		int ret, gpio_nr;
 		smc_key key;
 
-		ret = apple_smc_get_key_by_index(smcgp->smc, smcgp->first_index + i, &key);
+		ret = macsmc_gpio_get_key_by_index(smcgp->smc,
+						   smcgp->first_index + i, &key);
 		if (ret < 0)
 			return ret;
 

@@ -34,6 +34,7 @@
 		compatible = "apple,t6030-clpc", "apple,clpc";
 		apple,smc = <&smc>;
 		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
 		apple,low-power-smc-notice;
 	};
 
@@ -800,7 +801,7 @@
 			status = "disabled";
 		};
 
-		avd: avd@30a000000 {
+		avd: avd@30b080000 {
 			compatible = "apple,t6030-avd", "apple,t8122-avd";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 788 IRQ_TYPE_LEVEL_HIGH>,
@@ -1877,7 +1878,7 @@
 			status = "disabled";
 		};
 
-		mtp_dockchannel: fifo@37ab30000 {
+		mtp_dockchannel: fifo@37ab14000 {
 			compatible = "apple,t6030-dockchannel", "apple,dockchannel";
 			reg = <0x3 0x7ab14000 0x0 0x4000>;
 			reg-names = "irq";
@@ -2025,6 +2026,7 @@
 				device_type = "pci";
 				reg = <0x0 0x0 0x0 0x0 0x0>;
 				reset-gpios = <&pinctrl_ap 167 GPIO_ACTIVE_LOW>; // perst
+				supports-clkreq;
 
 				#address-cells = <3>;
 				#size-cells = <2>;
@@ -2044,6 +2046,7 @@
 				device_type = "pci";
 				reg = <0x800 0x0 0x0 0x0 0x0>;
 				reset-gpios = <&pinctrl_ap 168 GPIO_ACTIVE_LOW>; // perst
+				supports-clkreq;
 
 				#address-cells = <3>;
 				#size-cells = <2>;
