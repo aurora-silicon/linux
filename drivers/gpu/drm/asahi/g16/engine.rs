@@ -996,17 +996,19 @@ impl Firmware {
 
     /// Authenticate one firmware affected-work snapshot entry against its retained owner.
     /// The pre-acknowledgement TPC cleanup is required only for an unfinished TA.
+    /// Returns the guilty VM's status when the entry names a live flight, or `None` when
+    /// it resolves only to a recently retired stamp.
     pub(crate) fn recovery_prepare(
         &mut self,
         flags: u32,
         event: u32,
         target: u32,
         stage: [u32; sizes::STAGES],
-    ) -> Result {
+    ) -> Result<Option<Arc<crate::g17::status::VmStatus>>> {
         if flags & 1 != 0 && self.recovery.last_retired.contains(event, target) {
             // A notification may follow the full receipt. It names the retained old
             // owner, not the next command that happens to occupy the flight list.
-            return Ok(());
+            return Ok(None);
         }
         // The named owner: the oldest flight, or with compute/render queued behind it a later one.
         let compute_pipe = work::compute::pipe_of_event(event);
@@ -1069,7 +1071,7 @@ impl Firmware {
         f.recovery_started_ns = now_ns();
         f.gate_passed_ns = None;
         f.unsettled_polls = 0;
-        Ok(())
+        Ok(Some(f.job.vm.status.clone()))
     }
 
     /// A command unfinished when recovery started may have been aborted without appearing
@@ -1078,12 +1080,14 @@ impl Firmware {
     /// A render unfinished at the halt on a failed render's queue pair fails as well,
     /// whatever its VM. While it recovers, the firmware completes the notifier records of the
     /// render work it aborts as if that work had finished, and moves the service stamps to its
-    /// targets, so no later receipt proves that the render ran.
+    /// targets, so no later receipt proves that the render ran. Only flights matched by
+    /// `fault_asid` are reported to `note_guilty`; collateral renders on `failed_pairs` are not.
     pub(crate) fn recovery_prepare_suspects(
         &mut self,
         stage: [u32; sizes::STAGES],
         _event: u32,
         fault_asid: Option<u32>,
+        mut note_guilty: impl FnMut(Arc<crate::g17::status::VmStatus>),
     ) -> Result {
         let reached = super::recovery::logic::stamp_reached;
         let (target, ta_target, fs_target) = (
@@ -1114,6 +1118,7 @@ impl Firmware {
                 if fault_asid.is_some_and(|asid| asid >= 1 && asid == f.job.vm.slot) {
                     f.doomed = true;
                     failed = true;
+                    note_guilty(f.job.vm.status.clone());
                 }
             }
             if failed && f.renders != 0 {

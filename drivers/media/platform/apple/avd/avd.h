@@ -493,6 +493,10 @@ int avd_vp9_next_tile(const u8 *data, u32 payload, bool last, u32 *offset,
 		      u32 *size);
 bool avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 			u32 height);
+const struct avd_coded_fmt_desc *avd_find_coded_fmt_desc(struct avd_ctx *ctx,
+							 u32 fourcc);
+enum avd_image_fmt avd_stored_image_fmt(struct avd_ctx *ctx,
+					const struct avd_coded_fmt_desc *desc);
 #endif
 
 extern const struct avd_coded_fmt_ops avd_h264_fmt_ops;

@@ -3889,17 +3889,52 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 	return NETDEV_TX_OK;
 }
 
-static int station_reconfigure(struct centauri_wifi *wifi, const u8 *address)
+static bool mac_change_transport_fault(int ret)
+{
+	return ret == -EIO || ret == -ETIMEDOUT || ret == -ENOSPC ||
+	       ret == -ECANCELED;
+}
+
+static int station_stop(struct centauri_wifi *wifi)
 {
 	const u8 stop[5] = {};
+
+	return command(wifi, 3, stop, sizeof(stop));
+}
+
+static int station_change_mac(struct centauri_wifi *wifi, const u8 *new_addr,
+			      const u8 *old_addr, int *restore_ret,
+			      int (*stop_fn)(struct centauri_wifi *),
+			      int (*configure_fn)(struct centauri_wifi *,
+						  const u8 *))
+{
 	int ret;
 
+	*restore_ret = 0;
+	ret = stop_fn(wifi);
+	if (ret) {
+		if (mac_change_transport_fault(ret))
+			wifi->configured = false;
+		return ret;
+	}
+
 	wifi->configured = false;
-	ret = command(wifi, 3, stop, sizeof(stop));
-	if (!ret)
-		ret = station_configure(wifi, address);
-	if (!ret)
+	ret = configure_fn(wifi, new_addr);
+	if (!ret) {
 		wifi->configured = true;
+		return 0;
+	}
+
+	/*
+	 * The station interface is already stopped. Only restore the prior MAC
+	 * when the transport is still alive; a transport fault already queued
+	 * recovery and a second command would only hammer the stopped ring.
+	 */
+	if (!mac_change_transport_fault(ret)) {
+		*restore_ret = configure_fn(wifi, old_addr);
+		if (!*restore_ret)
+			wifi->configured = true;
+	}
 	return ret;
 }
 
@@ -3907,7 +3942,7 @@ static int net_set_mac_address(struct net_device *netdev, void *data)
 {
 	struct centauri_wifi *wifi = *(struct centauri_wifi **)netdev_priv(netdev);
 	struct sockaddr *address = data;
-	int ret, restore;
+	int ret, restore = 0;
 
 	ret = eth_prepare_mac_addr_change(netdev, data);
 	if (ret)
@@ -3921,24 +3956,23 @@ static int net_set_mac_address(struct net_device *netdev, void *data)
 		ret = -ENETDOWN;
 		goto out;
 	}
-	if (wifi->connecting || wifi->connected || wifi->scan_request ||
-	    wifi->disconnect_pending) {
+	if (READ_ONCE(wifi->transport_paused) || wifi->connecting ||
+	    wifi->connected || wifi->scan_request || wifi->disconnect_pending) {
 		ret = -EBUSY;
 		goto out;
 	}
 	if (ether_addr_equal(netdev->dev_addr, address->sa_data))
 		goto out;
 
-	ret = station_reconfigure(wifi, (const u8 *)address->sa_data);
-	if (!ret) {
+	ret = station_change_mac(wifi, (const u8 *)address->sa_data,
+				 netdev->dev_addr, &restore, station_stop,
+				 station_configure);
+	if (!ret)
 		eth_commit_mac_addr_change(netdev, data);
-	} else {
-		restore = station_reconfigure(wifi, netdev->dev_addr);
-		if (restore)
-			dev_err(&wifi->control->pdev->dev,
-				"Wi-Fi MAC restore failed: %d (change: %d)\n",
-				restore, ret);
-	}
+	else if (restore)
+		dev_err(&wifi->control->pdev->dev,
+			"Wi-Fi MAC restore failed: %d (change: %d)\n",
+			restore, ret);
 out:
 	mutex_unlock(&wifi->lock);
 	return ret;

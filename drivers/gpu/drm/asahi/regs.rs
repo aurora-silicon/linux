@@ -707,6 +707,18 @@ impl G17Resources {
         Self::write_m5_submission(&*sgx, submission)
     }
 
+    /// Whether the SGX host register block currently reports powered cores.
+    /// The ordered MMIO read on the same SGX view also guarantees preceding
+    /// [`Self::submit_m5_work`] writes reached SGX before the caller re-checks
+    /// hardware completion stamps.
+    pub(crate) fn m5_host_powered(&self) -> Result<bool> {
+        if crate::g17::J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        Ok((&*sgx).as_view().try_read32(G17_HOST_IRQ_SUMMARY)? & G17_HOST_POWERED != 0)
+    }
+
     /// [`Self::submit_m5_work`] with core gating held off across the transaction, reading the
     /// control back after each change, as macOS submits every M5 compute kick (hv2, hv12): the
     /// advance then lands on cores that cannot be gated under it, and the doorbell that follows

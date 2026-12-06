@@ -39,10 +39,14 @@ sub = handoff.sub
 
 DRM = G18 + 'drm.rs'
 SESSION = G18 + 'boot/session.rs'
+BOOT_MOD = G18 + 'boot/mod.rs'
 JOB = G18 + 'runtime/graphics_job.rs'
 APP_JOB = G18 + 'runtime/graphics_job_application.rs'
 PB = G18 + 'queue/graphics_application.rs'
+PB_BASE = G18 + 'queue/graphics.rs'
 POOL_APP = G18 + 'buffer/pool_application.rs'
+POOL_BASE = G18 + 'buffer/pool.rs'
+T8152 = 'drivers/gpu/drm/asahi/mmu/t8152.rs'
 
 MODEL = r'''
 #![allow(dead_code, unused_variables, unused_mut, unused_imports, clippy::too_many_arguments)]
@@ -69,6 +73,13 @@ thread_local! {
     static FAIL_NOWAIT: Cell<bool> = Cell::new(false);
     static ALLOC_COUNT: Cell<usize> = Cell::new(0);
     static SESSION_LOCKED: Cell<bool> = Cell::new(false);
+    static FORBID_TRANSLATE_IOVA: Cell<bool> = Cell::new(false);
+    static FORBID_SAME_VM_RESV_LOCK: Cell<bool> = Cell::new(false);
+    static RESV_LOCK_COUNT: Cell<usize> = Cell::new(0);
+    static PT_LOCK_DEPTH: Cell<usize> = Cell::new(0);
+    static PT_MAX_LOCK_DEPTH: Cell<usize> = Cell::new(0);
+    static PAGE_TABLES: RefCell<std::collections::HashMap<(u64, u64), u64>> =
+        RefCell::new(std::collections::HashMap::new());
     static DROP_LOG: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
 }
 
@@ -139,14 +150,85 @@ mod mmu {
     pub const PROT_GPU_SHARED_RW: Prot = Prot::Rw;
     pub const PROT_GPU_SHARED_RO: Prot = Prot::Ro;
 
+    pub const UAT_PGBIT: usize = 14;
+    pub const UAT_PGSZ: usize = 1 << UAT_PGBIT;
+    pub const UAT_PGMSK: usize = UAT_PGSZ - 1;
+
     #[derive(Clone)]
     pub struct Vm { pub id: u64, pub log_drop: bool }
     impl Vm {
         pub fn id(&self) -> u64 { self.id }
         pub fn retain_t8140_job(&self) -> Result<T8140VmJobGuard> { Ok(T8140VmJobGuard { log_drop: false }) }
-        pub fn translate_iova(&self, a: u64) -> Result<u64> { Ok(a) }
+        pub fn translate_iova(&self, a: u64) -> Result<u64> {
+            assert!(!FORBID_TRANSLATE_IOVA.with(|f| f.get()),
+                "Vm::translate_iova() called in post-publication prepare path");
+            Ok(a)
+        }
         pub fn memory_client(&self) -> Option<&()> { None }
         pub fn with_t8152_lifetime(self) -> Result<Self> { Ok(self) }
+        fn translate_pages_into(&self, start: u64, end: u64, out: &mut [u64]) -> Result {
+            PT_LOCK_DEPTH.with(|d| {
+                let next = d.get() + 1;
+                d.set(next);
+                PT_MAX_LOCK_DEPTH.with(|m| if next > m.get() { m.set(next); });
+                assert!(next <= 1, "nested VM reservation lock in verify_pages");
+            });
+            let res = PAGE_TABLES.with(|pt| {
+                let map = pt.borrow();
+                let pages = ((end - start) >> UAT_PGBIT) as usize;
+                if out.len() != pages { return Err(EINVAL); }
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let va = start + ((i as u64) << UAT_PGBIT);
+                    *slot = *map.get(&(self.id, va)).ok_or(EFAULT)?;
+                }
+                Ok(())
+            });
+            PT_LOCK_DEPTH.with(|d| d.set(d.get() - 1));
+            res
+        }
+@@VERIFY_PAGES_MAPPED@@
+@@VERIFY_PAGES_MATCH@@
+    }
+
+    pub mod rebind_model {
+        use super::*;
+        use std::sync::Arc;
+        pub struct UatInner;
+        pub struct GpuVmOwner { pub is_kernel: bool, pub uat_inner: Arc<UatInner> }
+        pub struct GpuVm { pub owner: GpuVmOwner }
+        impl GpuVm {
+            pub fn lock_inner(&self) -> &GpuVmOwner {
+                RESV_LOCK_COUNT.with(|c| c.set(c.get() + 1));
+                assert!(!FORBID_SAME_VM_RESV_LOCK.with(|f| f.get()),
+                    "G18ExecutionContext::rebind() took dma_resv_lock on same VM");
+                &self.owner
+            }
+        }
+        #[derive(Clone)]
+        pub struct Vm { pub gpuvm: Arc<GpuVm>, pub ttb_val: u64 }
+        pub struct Slot { pub inner: Arc<UatInner>, pub context: usize }
+        pub fn context_roots(_ctx: usize, low: &Vm, high: &Vm) -> Result<[u64; 2]> {
+            let _ = low.gpuvm.lock_inner();
+            Ok([low.ttb_val, high.ttb_val])
+        }
+        pub struct G18ExecutionContext {
+            pub slot: Slot,
+            pub low: Vm,
+            pub high: Vm,
+            pub roots: [u64; 2],
+            pub published: bool,
+            pub retracts: usize,
+        }
+        impl G18ExecutionContext {
+            pub fn matches(&self, vm: &Vm) -> bool {
+                core::ptr::eq(&*self.low.gpuvm, &*vm.gpuvm)
+            }
+            pub fn retract(&mut self) {
+                self.retracts += 1;
+                self.published = false;
+            }
+@@CONTEXT_REBIND@@
+        }
     }
     impl Drop for Vm {
         fn drop(&mut self) {
@@ -440,14 +522,20 @@ fn build_pool() -> G18UmaPoolMemory {
 
 fn render(target: usize) -> G18ApplicationRender {
     G18ApplicationRender {
-        parameters: G17pRenderParameters { target, ..G17pRenderParameters::default() },
+        parameters: G17pRenderParameters {
+            target,
+            scissor_array: 0x5000,
+            depth_bias_array: 0x6000,
+            load_pipeline: 0x7000,
+            ..G17pRenderParameters::default()
+        },
         controls: regs::G18RenderControls {
             ta: regs::StageCtrl { resource_word: 1 },
             fragment: regs::StageCtrl { resource_word: 1 },
         },
         scratch: None,
         target: RenderTarget { width: 8, height: 8 },
-        vdm_base: 0,
+        vdm_base: 0x4000,
     }
 }
 
@@ -472,11 +560,13 @@ fn main() {
     DROP_LOG.with(|d| assert_eq!(*d.borrow(), vec!["vm_job", "vm"],
         "JobMappingGuard must drop VmJobGuard before Vm"));
 
-    // 3. Post-publication render prepare + encode + pool aliases + TVB grow must never use GFP_KERNEL.
+    // 3. Post-publication render prepare + encode + pool aliases + TVB grow must never use GFP_KERNEL
+    //    and prepare() must never call vm.translate_iova() (dma_resv_lock).
     let mut job = build_job();
     let mut pool = build_pool();
     let vm2 = mmu::Vm { id: 2, log_drop: false };
     FORBID_GFP_KERNEL.with(|f| f.set(true));
+    FORBID_TRANSLATE_IOVA.with(|f| f.set(true));
 
     job.prepare(&AsahiDrmDevice, &uat, &vm1, &render(64)).unwrap();
     job.pool_aliases = pool.application_aliases(&uat, &vm1).unwrap();
@@ -511,7 +601,77 @@ fn main() {
     FAIL_NOWAIT.with(|f| f.set(false));
     job.retired();
 
-    println!("PASS model: new_user_vm lock order, JobMappingGuard drop order, 0 GFP_KERNEL on post-pub paths, 0 allocs on steady-state encode, clean GFP_NOWAIT ENOMEM refusals");
+    // 5. G18ExecutionContext::rebind() skips dma_resv_lock on steady-state same-VM jobs.
+    {
+        use std::sync::Arc;
+        use mmu::rebind_model::*;
+        let uat_inner = Arc::new(UatInner);
+        let mk = |ttb_val: u64| Vm {
+            gpuvm: Arc::new(GpuVm { owner: GpuVmOwner { is_kernel: false, uat_inner: uat_inner.clone() } }),
+            ttb_val,
+        };
+        let v_a = mk(0x1000);
+        let v_b = mk(0x2000);
+        let v_hi = mk(0x9000);
+        let mut ctx = G18ExecutionContext {
+            slot: Slot { inner: uat_inner.clone(), context: 3 },
+            low: v_a.clone(),
+            high: v_hi,
+            roots: [0x1000, 0x9000],
+            published: true,
+            retracts: 0,
+        };
+        RESV_LOCK_COUNT.with(|c| c.set(0));
+        ctx.rebind(&v_b).unwrap();
+        assert_eq!(ctx.roots, [0x2000, 0x9000]);
+        assert!(!ctx.published && ctx.retracts == 1);
+        assert!(RESV_LOCK_COUNT.with(|c| c.get()) > 0);
+        ctx.published = true;
+        let locks_before = RESV_LOCK_COUNT.with(|c| c.get());
+        FORBID_SAME_VM_RESV_LOCK.with(|f| f.set(true));
+        ctx.rebind(&v_b).unwrap();
+        FORBID_SAME_VM_RESV_LOCK.with(|f| f.set(false));
+        assert_eq!(RESV_LOCK_COUNT.with(|c| c.get()), locks_before);
+        assert!(!ctx.published && ctx.retracts == 2);
+    }
+
+    // 6. Vm::verify_pages_mapped / verify_pages_match: 0 heap allocations, multi-chunk, no nested lock.
+    {
+        let pages = 70usize;
+        let bytes = pages * mmu::UAT_PGSZ;
+        let base_a = 0x1000_0000u64;
+        let base_b = 0x2000_0000u64;
+        let alias_a = base_a + va::COMPACT_BIAS;
+        PAGE_TABLES.with(|pt| {
+            let mut map = pt.borrow_mut();
+            map.clear();
+            for i in 0..pages {
+                let off = (i as u64) << mmu::UAT_PGBIT;
+                let pa = 0x8000_0000u64 + off;
+                map.insert((1, base_a + off), pa);
+                map.insert((1, alias_a + off), pa);
+                map.insert((2, base_b + off), pa);
+            }
+        });
+        PT_MAX_LOCK_DEPTH.with(|m| m.set(0));
+        let allocs_before = ALLOC_COUNT.with(|c| c.get());
+        assert_eq!(vm1.verify_pages_mapped(base_a, bytes).unwrap(), pages);
+        assert_eq!(vm1.verify_pages_match(base_a, &vm2, base_b, bytes).unwrap(), pages);
+        assert_eq!(vm1.verify_pages_match(base_a, &vm1, alias_a, bytes).unwrap(), pages);
+        assert_eq!(ALLOC_COUNT.with(|c| c.get()), allocs_before,
+            "verify_pages_mapped/verify_pages_match must perform 0 heap allocations");
+        assert_eq!(PT_MAX_LOCK_DEPTH.with(|m| m.get()), 1);
+        // Sub-page offset mismatch fails with EFAULT.
+        assert_eq!(vm1.verify_pages_match(base_a + 0x100, &vm2, base_b + 0x200, mmu::UAT_PGSZ).unwrap_err(), EFAULT);
+        // Physical address mismatch in 3rd chunk (page 65) fails with EFAULT.
+        PAGE_TABLES.with(|pt| pt.borrow_mut().insert((2, base_b + (65u64 << mmu::UAT_PGBIT)), 0x9999_0000));
+        assert_eq!(vm1.verify_pages_match(base_a, &vm2, base_b, bytes).unwrap_err(), EFAULT);
+        // Unmapped page fails with EFAULT; address overflow fails with EINVAL.
+        assert_eq!(vm1.verify_pages_mapped(0x3000_0000, mmu::UAT_PGSZ).unwrap_err(), EFAULT);
+        assert_eq!(vm1.verify_pages_mapped(u64::MAX - (mmu::UAT_PGSZ as u64 - 1), mmu::UAT_PGSZ * 2).unwrap_err(), EINVAL);
+    }
+
+    println!("PASS model: new_user_vm lock order, JobMappingGuard drop order, 0 GFP_KERNEL on post-pub paths, 0 allocs on steady-state encode and page-table audits, 0 dma_resv_lock on steady-state rebind/prepare, clean GFP_NOWAIT ENOMEM refusals");
 }
 '''
 
@@ -519,10 +679,14 @@ fn main() {
 def source_checks(read):
     drm = read(DRM)
     session = read(SESSION)
+    boot_mod = read(BOOT_MOD)
     job = read(JOB)
     app_job = read(APP_JOB)
     pb = read(PB)
+    pb_base = read(PB_BASE)
     pool_app = read(POOL_APP)
+    pool_base = read(POOL_BASE)
+    t8152 = read(T8152)
 
     # 1. new_user_vm clones uat and releases session lock before new_vm().
     new_vm = item(session, 'fn new_user_vm(')
@@ -562,7 +726,32 @@ def source_checks(read):
     for name, body in no_gfp_kernel:
         assert 'GFP_KERNEL' not in body, f'{name} still calls GFP_KERNEL'
 
-    print('PASS source: session lock order, boot-time ApplicationJob init, Deferred JobMappingGuard, and zero GFP_KERNEL on post-publication render/grow/alias paths')
+    # 5. ApplicationJob::prepare must not re-translate user IOVAs (already checked in admit_render).
+    prep_body = item(app_job, 'pub(crate) fn prepare(')
+    assert 'translate_iova' not in prep_body, 'ApplicationJob::prepare must not call translate_iova()'
+
+    # 6. Post-publication page-table audit paths must use zero-allocation verify_pages_*.
+    for name, body in [
+        ('ApplicationJob::audit', item(app_job, 'pub(crate) fn audit(')),
+        ('G18UmaPoolMemory::audit_render_mappings', item(pool_base, 'pub(crate) fn audit_render_mappings(')),
+        ('G18ParameterBuffer::audit_job_mappings', item(pb_base, 'pub(crate) fn audit_job_mappings(')),
+    ]:
+        assert 'translate_pages' not in body, f'{name} still calls allocating translate_pages()'
+        assert 'GFP_KERNEL' not in body, f'{name} still calls GFP_KERNEL'
+        assert 'verify_pages_match' in body, f'{name} must use verify_pages_match()'
+
+    # 7. G18ExecutionContext::rebind short-circuits on same VM before taking gpuvm.lock_inner().
+    rebind_body = item(t8152, 'pub(crate) fn rebind(')
+    assert 'if self.matches(vm)' in rebind_body and rebind_body.index('if self.matches(vm)') < rebind_body.index('lock_inner()'), \
+        'G18ExecutionContext::rebind must short-circuit same-VM rebind before lock_inner()'
+
+    # 8. Crashlog dump on the job worker must use GFP_NOWAIT (non-reclaiming).
+    assert 'KVVec::from_elem(0u8, length, GFP_NOWAIT)' in boot_mod, \
+        'g18/boot/mod.rs crashlog scan must use GFP_NOWAIT'
+    assert 'KVVec::from_elem(0u8, length, GFP_KERNEL)' not in boot_mod, \
+        'g18/boot/mod.rs crashlog scan must not use GFP_KERNEL'
+
+    print('PASS source: session lock order, boot-time ApplicationJob init, Deferred JobMappingGuard, zero GFP_KERNEL on post-publication render/grow/alias/audit/crashlog paths, and lockless same-VM rebind/prepare')
 
 
 def build(read):
@@ -572,6 +761,7 @@ def build(read):
     app_job = read(APP_JOB)
     pb = read(PB)
     pool_app = read(POOL_APP)
+    t8152 = read(T8152)
 
     code = MODEL
     replacements = {
@@ -583,6 +773,9 @@ def build(read):
         '@@POOL_ALIASES@@': item(pool_app, 'pub(crate) fn application_aliases('),
         '@@NEW_USER_VM@@': item(session, 'fn new_user_vm('),
         '@@JOB_MAPPING_GUARD@@': item(drm, 'struct JobMappingGuard {'),
+        '@@CONTEXT_REBIND@@': item(t8152, 'pub(crate) fn rebind('),
+        '@@VERIFY_PAGES_MAPPED@@': item(t8152, 'pub(crate) fn verify_pages_mapped('),
+        '@@VERIFY_PAGES_MATCH@@': item(t8152, 'pub(crate) fn verify_pages_match('),
     }
     for marker, snippet in replacements.items():
         assert marker in code, marker
@@ -652,6 +845,43 @@ MUTATIONS = {
             '        let _ = KVec::<u8>::with_capacity(64, GFP_KERNEL)?;\n        commands.fill(0);',
         ),
     ),
+    'rebind-locks-same-vm': (
+        T8152,
+        sub(
+            '        if self.matches(vm) {\n            self.retract();\n            return Ok(());\n        }\n',
+            '',
+        ),
+    ),
+    'prepare-translates-iova': (
+        APP_JOB,
+        sub(
+            '        self.job.signals.with_bytes_mut(',
+            '        if render.vdm_base!=0 {vm.translate_iova(render.vdm_base)?;}\n        self.job.signals.with_bytes_mut(',
+        ),
+    ),
+    'verify-pages-allocs': (
+        T8152,
+        sub(
+            '        let mut a = [0u64; CHUNK];',
+            '        let _ = KVec::<u64>::with_capacity(CHUNK, GFP_KERNEL)?;\n        let mut a = [0u64; CHUNK];',
+        ),
+    ),
+    'audit-uses-translate-pages': (
+        APP_JOB,
+        sub(
+            '            let count = self.storage.verify_pages_match(\n'
+            '                target.iova(), self.job.vm(), target.iova(), target.logical_size,\n'
+            '            )?;',
+            '            let count = self.storage.translate_pages(target.iova(), target.logical_size)?.len();',
+        ),
+    ),
+    'crashlog-gfp-kernel': (
+        BOOT_MOD,
+        sub(
+            'match KVVec::from_elem(0u8, length, GFP_NOWAIT) {',
+            'match KVVec::from_elem(0u8, length, GFP_KERNEL) {',
+        ),
+    ),
 }
 
 
@@ -680,6 +910,9 @@ MODEL_MUTATIONS = {
     'pb-aliases-gfp-kernel',
     'pool-aliases-gfp-kernel',
     'encode-gfp-kernel',
+    'rebind-locks-same-vm',
+    'prepare-translates-iova',
+    'verify-pages-allocs',
 }
 
 

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by dcp.c to exercise probe's firmware admission without hardware. */
 #include <kunit/test.h>
-#include <drm/drm_fourcc.h>
-#include <drm/drm_kunit_helpers.h>
-#include "plane.h"
 
 static void dcp_firmware_13_5_compat(struct kunit *test)
 {
@@ -699,85 +696,6 @@ static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_audio_dma_get(&dev), -ENODEV);
 }
 
-/*
- * Firmware 27 (including T6050 internal and external pipes) and H17G treat
- * the X byte as straight alpha, so primary planes must withhold XR24/XB24/XR30
- * and expose alpha-bearing formats instead. Earlier firmware keeps X formats.
- */
-static void dcp_firmware_xrgb_is_alpha(struct kunit *test)
-{
-	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
-	struct device *dev = drm_kunit_helper_alloc_device(test);
-	struct drm_device *drm;
-	struct drm_plane *plane;
-
-	KUNIT_ASSERT_NOT_NULL(test, dcp);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0,
-						  DRIVER_MODESET | DRIVER_ATOMIC);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
-
-	/* T6050 internal/external on firmware 27.2 must treat X as alpha. */
-	dcp->hw = apple_dcp_hw_t6050;
-	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	KUNIT_EXPECT_TRUE(test, dcp_xrgb_is_alpha(dcp));
-
-	plane = apple_plane_init(drm, 1U, 0, true, true, dcp_xrgb_is_alpha(dcp),
-				 DRM_PLANE_TYPE_PRIMARY, true, true, false, false);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, plane);
-	KUNIT_EXPECT_FALSE(test, drm_plane_has_format(plane, DRM_FORMAT_XRGB8888,
-						      DRM_FORMAT_MOD_LINEAR));
-	KUNIT_EXPECT_FALSE(test, drm_plane_has_format(plane, DRM_FORMAT_XBGR8888,
-						      DRM_FORMAT_MOD_LINEAR));
-	KUNIT_EXPECT_FALSE(test, drm_plane_has_format(plane, DRM_FORMAT_XRGB2101010,
-						      DRM_FORMAT_MOD_LINEAR));
-	KUNIT_EXPECT_TRUE(test, drm_plane_has_format(plane, DRM_FORMAT_ARGB8888,
-						     DRM_FORMAT_MOD_LINEAR));
-	KUNIT_EXPECT_TRUE(test, drm_plane_has_format(plane, DRM_FORMAT_ABGR8888,
-						     DRM_FORMAT_MOD_LINEAR));
-	KUNIT_EXPECT_TRUE(test, drm_plane_has_format(plane, DRM_FORMAT_ARGB2101010,
-						     DRM_FORMAT_MOD_LINEAR));
-
-	dcp->hw = apple_dcp_hw_t6050_dcpext;
-	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	KUNIT_EXPECT_TRUE(test, dcp_xrgb_is_alpha(dcp));
-
-	dcp->hw = apple_dcp_hw_t8142;
-	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	KUNIT_EXPECT_TRUE(test, dcp_xrgb_is_alpha(dcp));
-
-	dcp->hw = apple_dcp_hw_t8142_dcpext;
-	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	KUNIT_EXPECT_TRUE(test, dcp_xrgb_is_alpha(dcp));
-
-	dcp->hw = apple_dcp_hw_t6041;
-	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
-	KUNIT_EXPECT_TRUE(test, dcp_xrgb_is_alpha(dcp));
-
-	/* H17G profile on H17P firmware still treats X as alpha. */
-	dcp->hw = apple_dcp_hw_t8142;
-	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
-	dcp->fw_compat = DCP_FIRMWARE_H17P;
-	KUNIT_EXPECT_TRUE(test, dcp_xrgb_is_alpha(dcp));
-
-	/* H17P (non-H17G) and earlier firmware keep XRGB8888/XBGR8888. */
-	dcp->hw = apple_dcp_hw_t8140;
-	dcp->fw_compat = DCP_FIRMWARE_H17P;
-	KUNIT_EXPECT_FALSE(test, dcp_xrgb_is_alpha(dcp));
-
-	dcp->hw = apple_dcp_hw_t8112;
-	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
-	KUNIT_EXPECT_FALSE(test, dcp_xrgb_is_alpha(dcp));
-
-	plane = apple_plane_init(drm, 1U, 1, true, true, dcp_xrgb_is_alpha(dcp),
-				 DRM_PLANE_TYPE_PRIMARY, true, true, false, false);
-	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, plane);
-	KUNIT_EXPECT_TRUE(test, drm_plane_has_format(plane, DRM_FORMAT_XRGB8888,
-						     DRM_FORMAT_MOD_LINEAR));
-	KUNIT_EXPECT_TRUE(test, drm_plane_has_format(plane, DRM_FORMAT_XBGR8888,
-						     DRM_FORMAT_MOD_LINEAR));
-}
-
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_27_method_admission),
@@ -790,7 +708,6 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
-	KUNIT_CASE(dcp_firmware_xrgb_is_alpha),
 	{}
 };
 

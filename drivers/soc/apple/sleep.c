@@ -1941,6 +1941,26 @@ void apple_sleep_coproc_set_ready(struct device *dev, bool ready)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_set_ready);
 
+/*
+ * Already stopped and powered down before system suspend (for example by
+ * runtime PM): pass the pre-commit readiness gate without running @last_stop
+ * or touching its ASC MMIO registers at commit time.
+ */
+void apple_sleep_coproc_set_quiesced(struct device *dev)
+{
+	struct apple_sleep_coproc *c;
+
+	guard(mutex)(&apple_sleep_coprocs_lock);
+	c = apple_sleep_coproc_find(dev);
+	if (!c)
+		return;
+	c->ready = true;
+	c->stopped = true;
+	c->stop_ret = 0;
+	c->wake_err = 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_coproc_set_quiesced);
+
 bool apple_sleep_coproc_stopped(struct device *dev)
 {
 	struct apple_sleep_coproc *c;
@@ -2047,6 +2067,7 @@ static bool apple_sleep_coproc_lowers(u32 ps)
 
 	for (i = 0; i < SLEEP_COPROCS; i++)
 		if (apple_sleep_coprocs[i].dev && apple_sleep_coprocs[i].ready &&
+		    !apple_sleep_coprocs[i].stopped &&
 		    ((apple_sleep->soc->regions && apple_sleep_coprocs[i].domain) ?
 		     sleep_ps_offset(apple_sleep, apple_sleep_coprocs[i].domain) == ps :
 		     apple_sleep_coprocs[i].ps && apple_sleep_coprocs[i].ps == ps))

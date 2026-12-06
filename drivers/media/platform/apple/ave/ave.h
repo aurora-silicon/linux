@@ -27,6 +27,7 @@
 
 #include "ave-sizes.h"
 #include "ave-recovery.h"
+#include "ave-dma.h"
 
 struct debugfs_blob_wrapper;
 struct dentry;
@@ -338,6 +339,7 @@ struct ave_dev {
 	void __iomem *coproc;
 	struct dev_pm_domain_list *pd_list;
 	struct iommu_domain *domain;
+	struct apple_ave_dma_faults *dma_faults;
 
 	struct ave_fw_segment text;
 	struct ave_fw_segment data;
@@ -507,9 +509,11 @@ struct ave_slot {
 	u8 mctf_input; /* MCTF: the input surface this frame used */
 	bool mctf_direct; /* MCTF: the engine wrote the CAPTURE buffer itself */
 	u32 status;
+	u64 dma_faults; /* auxiliary DMA fault count before submit */
 	u32 bitrate; /* bit rate requested for this picture */
 	bool busy; /* Process sent, reply pending */
 	bool done; /* reply in, output not delivered yet */
+	bool dma_faulted; /* auxiliary DMA fault fired while frame ran */
 	bool bframe; /* the delivered picture is a B picture (its slice type) */
 };
 
@@ -538,6 +542,7 @@ struct ave_frame_result {
 struct ave_session {
 	struct ave_session *failed_next;
 	struct ave_params p;
+	bool mctf_companion_faulted; /* MCTF: companion slot 0 hit a DMA fault */
 	u8 hevc_extra_bits; /* PPS num_extra_slice_header_bits, for the B flag */
 	struct ave_buf hdr;
 	struct ave_buf client_mem;
@@ -809,6 +814,7 @@ enum ave_codec ave_ctx_codec(struct ave_ctx *ctx);
 int ave_session_index(struct ave_dev *ave, struct ave_ctx *ctx);
 int ave_session_reopen(struct ave_ctx *ctx);
 void ave_job_fail(struct ave_ctx *ctx, int err);
+void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence);
 
 /* ave-mctf.c, ave-mctf-v4l2.c */
 int ave_mctf_check_build(struct ave_dev *ave);

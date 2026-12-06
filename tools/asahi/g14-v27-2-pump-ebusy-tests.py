@@ -164,6 +164,14 @@ def build_harness(mutation=None):
         old = '        state.root.check_render()?;\n'
         assert old in rt_methods['publish_render']
         rt_methods['publish_render'] = rt_methods['publish_render'].replace(old, '', 1)
+    elif mutation == 'early-empty-retire':
+        old = '        if !state.accepting { return Err(ENODEV); }\n'
+        assert old in rt_methods['submit']
+        rt_methods['submit'] = rt_methods['submit'].replace(
+            old,
+            old + '        if packet.commands.is_empty() { drop(guard); packet.retired(); return Ok(()); }\n',
+            1,
+        )
     elif mutation == 'keep-ebusy-wait-on-urgent-front':
         old = '        if at == 0 {\n            state.waiting_ring = None;\n        }\n'
         assert old in rt_methods['submit']
@@ -1769,6 +1777,42 @@ fn test_doorbell_kick_error_during_ebusy_fails_runtime() {{
     assert!(rt.state.lock().as_ref().unwrap().waiting_ring.is_none());
 }}
 
+fn test_empty_packet_preserves_same_queue_ordering() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let vm = mmu::Vm::new(15);
+
+    // Submit a compute packet A on the queue; hold A unsignalled in flight.
+    let pkt_a = Packet::compute(vm.clone(), 1);
+    assert_eq!(rt.submit(pkt_a.clone()), Ok(()));
+    assert_eq!(pkt_a.outcome(), None);
+
+    // Submit an empty compute packet B behind A on the same queue while A is unsignalled.
+    let pkt_b = Packet::compute(vm.clone(), 0);
+    assert_eq!(rt.submit(pkt_b.clone()), Ok(()));
+    assert_eq!(pkt_b.outcome(), None, "empty packet B must stay unsignalled while A is in flight");
+    rt.service();
+    assert_eq!(pkt_b.outcome(), None, "service() must not retire B before A signals");
+
+    // Signal A and verify B retires strictly after A.
+    {{
+        let g = rt.state.lock();
+        let s = g.as_ref().unwrap();
+        s.root.compute_stamp.store(1, Ordering::SeqCst);
+        s.root.compute_retired.store(1, Ordering::SeqCst);
+    }}
+    rt.service();
+    assert_eq!(pkt_a.outcome(), Some(Ok(())));
+    assert_eq!(pkt_b.outcome(), Some(Ok(())));
+    assert!(pkt_b.guard_released.load(Ordering::SeqCst));
+
+    // Positive control: a standalone empty packet submitted after A signals completes immediately.
+    let pkt_c = Packet::compute(vm.clone(), 0);
+    assert_eq!(rt.submit(pkt_c.clone()), Ok(()));
+    assert_eq!(pkt_c.outcome(), Some(Ok(())));
+    assert!(pkt_c.guard_released.load(Ordering::SeqCst));
+}}
+
 fn test_urgent_packet_preempting_ring_wait_gets_own_deadline() {{
     reset_clock();
     let rt = Runtime::new();
@@ -1905,10 +1949,11 @@ fn main() {{
     test_sleep_prepare_and_sleep_complete_during_ebusy_wait();
     test_stop_during_ebusy_wait_no_deadlock();
     test_doorbell_kick_error_during_ebusy_fails_runtime();
+    test_empty_packet_preserves_same_queue_ordering();
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 16 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 17 cases passed");
 }}
 '''
 

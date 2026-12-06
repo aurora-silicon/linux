@@ -908,6 +908,9 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 	dcp->have_swap_complete = true;
 	dcp_swap_watchdog_complete(dcp);
 	if (retire) {
+		/* Where a paced rate's next swap is due from (iomfb_pace_hold()). */
+		if (shown)
+			WRITE_ONCE(dcp->iomfb.last_complete, now);
 		dcp_release_retained_framebuffers(dcp, id);
 #if !DCP_FW_H17(DCP_FW_VER)
 		dcp_indicator_swap_complete(dcp);
@@ -3433,8 +3436,10 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	 * example on the fixed output. Do not lend its capability to the next
 	 * sink while that sink's DisplayAttributes are still arriving.
 	 */
-	if (!*connected)
+	if (!*connected) {
 		WRITE_ONCE(dcp->ext_backlight, false);
+		av_service_unplug(dcp);
+	}
 
 	if (dcp_external_hotplug(dcp, !!(*connected)))
 		return;
@@ -4259,7 +4264,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	struct dcp_modeset_cookie *modeset;
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode selected_color = { .score = -1 };
-	struct dcp_color_mode *cmode = NULL;
+	const struct dcp_color_mode *cmode;
 	int ret;
 
 	if (!mode)
@@ -4277,20 +4282,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return -EIO;
 	}
 
-	if (!dcp_select_color_mode(mode, &dcp->color_req, &selected_color)) {
-		mode->color_mode_id = selected_color.id;
-		cmode = &selected_color;
-	} else if (dcp->pq_requested && mode->pq.score >= 0) {
-		mode->color_mode_id = mode->pq.id;
-		cmode = &mode->pq;
-	} else if (mode->color_mode_id == mode->sdr_rgb.id) {
-		cmode = &mode->sdr_rgb;
-	} else if (mode->color_mode_id == mode->sdr_444.id) {
-		cmode = &mode->sdr_444;
-	} else if (mode->color_mode_id == mode->sdr.id) {
-		cmode = &mode->sdr;
-	} else if (mode->color_mode_id == mode->best.id) {
-		cmode = &mode->best;
+	ret = dcp_resolve_modeset_color(mode, &dcp->color_req,
+					dcp->pq_requested, &selected_color,
+					&cmode);
+	if (ret) {
+		dev_err(dcp->dev,
+			"no uncompressed color mode for " DRM_MODE_FMT "\n",
+			DRM_MODE_ARG(&crtc_state->mode));
+		return ret;
 	}
 
 	dev_dbg(dcp->dev,
@@ -4533,7 +4532,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode selected_color = { .score = -1 };
-	struct dcp_color_mode *cmode = NULL;
+	const struct dcp_color_mode *cmode;
 	bool paired = false;
 	bool keep_mode = false;
 	int ret;
@@ -4577,20 +4576,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		return -EIO;
 	}
 
-	if (!dcp_select_color_mode(mode, &dcp->color_req, &selected_color)) {
-		mode->color_mode_id = selected_color.id;
-		cmode = &selected_color;
-	} else if (dcp->pq_requested && mode->pq.score >= 0) {
-		mode->color_mode_id = mode->pq.id;
-		cmode = &mode->pq;
-	} else if (mode->color_mode_id == mode->sdr_rgb.id) {
-		cmode = &mode->sdr_rgb;
-	} else if (mode->color_mode_id == mode->sdr_444.id) {
-		cmode = &mode->sdr_444;
-	} else if (mode->color_mode_id == mode->sdr.id) {
-		cmode = &mode->sdr;
-	} else if (mode->color_mode_id == mode->best.id) {
-		cmode = &mode->best;
+	ret = dcp_resolve_modeset_color(mode, &dcp->color_req,
+					dcp->pq_requested, &selected_color,
+					&cmode);
+	if (ret) {
+		dev_err(dcp->dev,
+			"no uncompressed color mode for " DRM_MODE_FMT "\n",
+			DRM_MODE_ARG(&crtc_state->mode));
+		return ret;
 	}
 
 	/* The connection's audio link runs through the mode set. */

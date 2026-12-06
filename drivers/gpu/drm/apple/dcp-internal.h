@@ -78,6 +78,8 @@ struct iomfb_transaction {
 	bool brightness_only;
 	bool presentation;
 	bool completed;
+	/* A paced rate's frame time (dcp_paced_rates()); 0 sends at once. */
+	u32 pace_ns;
 };
 struct apple_dcp_typec_port;
 
@@ -1553,6 +1555,13 @@ struct apple_dcp {
 		struct delayed_work backlight_retry;
 		/* A firmware 27 panel's EDR ramp on a still frame (iomfb_edr_tick()) */
 		struct delayed_work edr_tick;
+		/*
+		 * A paced rate's timeline (iomfb_pace_hold()): when the next
+		 * swap is due to be shown, and when the last one was.
+		 */
+		struct hrtimer pace_timer;
+		ktime_t pace_next;
+		ktime_t last_complete;
 		unsigned long deadline;
 		unsigned int queued;
 		bool stopped;
@@ -1800,6 +1809,9 @@ void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
 s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
 bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits);
 bool dcp_has_panel(struct apple_dcp *dcp);
+bool dcp_paced_rates(struct apple_dcp *dcp);
+bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
+		       const struct drm_display_mode *new);
 extern int fw27_panel_boot_mode;
 extern int notify_clients_form;
 
@@ -1849,18 +1861,6 @@ static inline bool dcp_fw_panel_decodes_pq(struct apple_dcp *dcp)
 {
 	return !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 		 dcp->hw.no_fw27_panel_pq);
-}
-
-/*
- * Firmware 27 and the H17G profile blend the fourth byte of BGRA/RGBA
- * surfaces as straight alpha and skip the H17P opaque-X property
- * (iomfb_enqueue_opaque_x()). Withhold X-formats on their primary planes
- * so compositors select alpha-bearing formats and write the fourth byte.
- */
-static inline bool dcp_xrgb_is_alpha(const struct apple_dcp *dcp)
-{
-	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
-	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 }
 
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)

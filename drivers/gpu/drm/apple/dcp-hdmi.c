@@ -48,6 +48,7 @@
 #include <drm/drm_mode.h>
 
 #include "afk.h"
+#include "av.h"
 #include "connector.h"
 #include "dcp-fabric.h"
 #include "dcp-fabric-effects.h"
@@ -327,6 +328,7 @@ static void dcp_hdmi_report_unplug(struct apple_dcp *dcp,
 	unsigned int action;
 
 	WRITE_ONCE(dcp->ext_backlight, false);
+	av_service_unplug(dcp);
 	dcp_firmware_metadata_hotplug(dcp, false);
 	apple_connector_edid_set_live(connector, false);
 	action = dcp_mode_hotplug(&dcp->mode_state, false, &connector->connected);

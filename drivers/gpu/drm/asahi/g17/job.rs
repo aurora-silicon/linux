@@ -390,6 +390,16 @@ pub(crate) fn fence_status(fence: &Fence) -> i32 {
     super::sync_input::fence_status(fence)
 }
 
+/// Lockless status query for explicitly signalled G17 completion fences
+/// (`CompletionFence`), which have no `ops->signaled` polling callback.
+pub(crate) fn completion_fence_status(fence: &Fence) -> i32 {
+    unsafe extern "C" {
+        fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
+    }
+    // SAFETY: The owned fence keeps the live private completion fence alive for this read.
+    unsafe { asahi_g17_completion_fence_status(fence.raw()) }
+}
+
 fn check_status(fence: &Fence) -> Result {
     let status = fence_status(fence);
     if status < 0 {
@@ -690,11 +700,7 @@ impl Fences {
     /// Scheduler::enqueue always supplies our explicit completion fence here.
     /// It has no polling callback, so pending frontier checks need no lock.
     pub(crate) fn status(&self) -> i32 {
-        unsafe extern "C" {
-            fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
-        }
-        // SAFETY: completed owns the live private fence throughout this read.
-        unsafe { asahi_g17_completion_fence_status(self.completed.raw()) }
+        completion_fence_status(&self.completed)
     }
 }
 

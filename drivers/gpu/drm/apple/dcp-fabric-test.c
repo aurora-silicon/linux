@@ -987,6 +987,8 @@ static const struct fabric_wiring_case wiring_cases[] = {
 	{ "M1_base", false, false, false, 1, false, DCP_FABRIC_SINGLE_STREAM, false },
 	{ "M1_pro_j314_two_candidates", false, false, false, 2, false,
 	  DCP_FABRIC_SINGLE_STREAM, false },
+	{ "M1_pro_j314_j316_dual_named", true, true, false, 2, false,
+	  DCP_FABRIC_DUAL_NAMED, false },
 	{ "M1_ultra", false, false, false, 1, false, DCP_FABRIC_SINGLE_STREAM, false },
 	{ "M2_base", false, false, false, 1, false, DCP_FABRIC_SINGLE_STREAM, false },
 	{ "M2_desktop", false, false, false, 1, true, DCP_FABRIC_SINGLE_STREAM, false },

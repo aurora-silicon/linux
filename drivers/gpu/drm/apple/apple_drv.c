@@ -1698,6 +1698,34 @@ static int apple_connector_notch_fastset(struct drm_connector *conn,
 	return drm_atomic_add_affected_planes(state, new->crtc);
 }
 
+/*
+ * The panel's paced rates (dcp_paced_rates()) are one timing to the DCP:
+ * switching between them changes only how the swaps are paced, so it is no
+ * mode set (a mode set away from that timing crashes the T6050 DCP).
+ */
+static void apple_connector_rate_fastset(struct drm_connector *conn,
+					 struct drm_atomic_commit *state,
+					 struct drm_connector_state *new)
+{
+	struct platform_device *pdev;
+	struct drm_crtc_state *old_cs, *new_cs;
+
+	if (conn->funcs != &apple_connector_funcs || !new->crtc)
+		return;
+	pdev = READ_ONCE(to_apple_connector(conn)->dcp);
+	if (!pdev)
+		return;
+	old_cs = drm_atomic_get_old_crtc_state(state, new->crtc);
+	new_cs = drm_atomic_get_new_crtc_state(state, new->crtc);
+	if (!old_cs || !new_cs || !new_cs->mode_changed || new_cs->active_changed ||
+	    new_cs->connectors_changed || !old_cs->active || !new_cs->active ||
+	    old_cs->enable != new_cs->enable ||
+	    !dcp_paced_fastset(platform_get_drvdata(pdev), &old_cs->mode, &new_cs->mode))
+		return;
+	new_cs->mode_changed = false;
+	drm_mode_copy(&new_cs->adjusted_mode, &new_cs->mode);
+}
+
 static int apple_connector_atomic_check(struct drm_connector *conn,
 					struct drm_atomic_commit *state)
 {
@@ -1711,6 +1739,7 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	ret = apple_connector_notch_fastset(conn, state, new);
 	if (ret)
 		return ret;
+	apple_connector_rate_fastset(conn, state, new);
 
 	if (blob && (blob->length != sizeof(struct hdr_output_metadata) ||
 		     !dcp_hdr_is_type1(blob->data)))
@@ -2053,7 +2082,23 @@ static int apple_probe_per_dcp(struct device *dev,
 			interchange = supports_interchange &&
 				      (zpos <= 1 || surf != top_surf);
 
-			bool xrgb_is_alpha = dcp_xrgb_is_alpha(dcp_data);
+			/*
+			 * T8142 and T6041 run firmware 27 outside the H17G
+			 * profile and blend XRGB's fourth byte as straight
+			 * alpha all the same (on AGX, B8G8R8X8 leaves PBE
+			 * Swizzle A at channel 0, storing X = R and turning
+			 * R = 0 blues and cyans black on the panel).
+			 */
+			bool xrgb_is_alpha =
+				dcp_data->hw.iomfb_method_profile ==
+					DCP_IOMFB_METHODS_H17G ||
+				(dcp_data->fw_compat == DCP_FIRMWARE_V_27_0 &&
+				 (of_device_is_compatible(dcp_data->dev->of_node,
+							  "apple,t8142-dcp") ||
+				  of_device_is_compatible(dcp_data->dev->of_node,
+							  "apple,t6041-dcp") ||
+				  of_device_is_compatible(dcp_data->dev->of_node,
+							  "apple,t6041-dcpext")));
 
 			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
 							supports_l10r,
@@ -2079,7 +2124,8 @@ static int apple_probe_per_dcp(struct device *dev,
 
 		ind_plane = apple_plane_init(drm, 1U << num, dcp_data->camera_ind.surf,
 					     supports_l10r, supports_xrgb2101010,
-					     dcp_xrgb_is_alpha(dcp_data),
+					     dcp_data->hw.iomfb_method_profile ==
+						     DCP_IOMFB_METHODS_H17G,
 					     DRM_PLANE_TYPE_OVERLAY, false,
 					     supports_premultiplied,
 					     dcp_is_ext26(dcp_data),

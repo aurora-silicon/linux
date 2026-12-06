@@ -1918,15 +1918,16 @@ static void ave_t8103_cpu_dart_filter(struct kunit *test)
 		{ .ctrl = 0x11, .start = text, .end = text_last },
 	};
 	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	void *dapf_buf;
 	void __iomem *dapf;
 	u64 first = 0, last = 0;
 	const char *gap;
 
 	KUNIT_ASSERT_NOT_NULL(test, ave);
-	dapf = (void __iomem __force *)kunit_kzalloc(test,
-						    AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
-						    GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dapf);
+	dapf_buf = kunit_kzalloc(test, AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
+				 GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dapf_buf);
+	dapf = (__force void __iomem *)dapf_buf;
 	ave->dev = kunit_device_register(test, "apple-ave-dapf-test");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->dev));
 	ave->variant = &ave_t8103;
@@ -2047,14 +2048,15 @@ static void ave_t6050_cpu_dart_filter(struct kunit *test)
 	};
 	struct ave_dapf_entry none[AVE_DAPF_ENTRIES] = {};
 	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	void *dapf_buf;
 	void __iomem *dapf;
 	u64 first = 0, last = 0;
 
 	KUNIT_ASSERT_NOT_NULL(test, ave);
-	dapf = (void __iomem __force *)kunit_kzalloc(test,
-						    AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
-						    GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dapf);
+	dapf_buf = kunit_kzalloc(test, AVE_DAPF_ENTRIES * AVE_DAPF_STRIDE,
+				 GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dapf_buf);
+	dapf = (__force void __iomem *)dapf_buf;
 	ave->dev = kunit_device_register(test, "apple-ave-t6050-dapf-test");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(ave->dev));
 	ave->variant = &ave_t6050;
@@ -2448,6 +2450,67 @@ static void ave_t8122_25g83_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_check_boot(ave), -EOPNOTSUPP);
 }
 
+static void ave_empty_last_buf_metadata_reset(struct kunit *test)
+{
+	static const struct v4l2_timecode zero_tc;
+	struct vb2_v4l2_buffer *dst = kunit_kzalloc(test, sizeof(*dst), GFP_KERNEL);
+	struct vb2_v4l2_buffer *fresh = kunit_kzalloc(test, sizeof(*fresh), GFP_KERNEL);
+	const u32 stale_flags = V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+				V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+				V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
+
+	KUNIT_ASSERT_NOT_NULL(test, dst);
+	KUNIT_ASSERT_NOT_NULL(test, fresh);
+
+	/* Recycled CAPTURE buffer carrying metadata from a previous frame. */
+	dst->vb2_buf.num_planes = 1;
+	dst->vb2_buf.planes[0].length = 4096;
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 4096);
+	KUNIT_ASSERT_EQ(test, vb2_get_plane_payload(&dst->vb2_buf, 0), 4096UL);
+	dst->vb2_buf.timestamp = 0x123456789abcdef0ULL;
+	dst->vb2_buf.copied_timestamp = 1;
+	dst->timecode = (struct v4l2_timecode){
+		.type = V4L2_TC_TYPE_30FPS,
+		.flags = V4L2_TC_FLAG_DROPFRAME,
+		.frames = 29,
+		.seconds = 59,
+		.minutes = 59,
+		.hours = 23,
+		.userbits = { 1, 2, 3, 4 },
+	};
+	dst->field = V4L2_FIELD_INTERLACED;
+	dst->sequence = 7;
+	dst->flags = V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+		     V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+		     V4L2_BUF_FLAG_TSTAMP_SRC_SOE | V4L2_BUF_FLAG_MAPPED;
+
+	ave_v4l2_mark_empty_last(dst, 42);
+
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&dst->vb2_buf, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, dst->vb2_buf.timestamp, 0ULL);
+	KUNIT_EXPECT_FALSE(test, dst->vb2_buf.copied_timestamp);
+	KUNIT_EXPECT_MEMEQ(test, &dst->timecode, &zero_tc, sizeof(dst->timecode));
+	KUNIT_EXPECT_EQ(test, dst->field, (u32)V4L2_FIELD_NONE);
+	KUNIT_EXPECT_EQ(test, dst->sequence, 42U);
+	KUNIT_EXPECT_EQ(test, dst->flags & V4L2_BUF_FLAG_LAST,
+			(u32)V4L2_BUF_FLAG_LAST);
+	KUNIT_EXPECT_EQ(test, dst->flags & stale_flags, 0U);
+	KUNIT_EXPECT_EQ(test, dst->flags & V4L2_BUF_FLAG_MAPPED,
+			(u32)V4L2_BUF_FLAG_MAPPED);
+
+	/* Fresh CAPTURE buffer that was never delivered before drain. */
+	fresh->vb2_buf.num_planes = 1;
+	ave_v4l2_mark_empty_last(fresh, 0);
+
+	KUNIT_EXPECT_EQ(test, vb2_get_plane_payload(&fresh->vb2_buf, 0), 0UL);
+	KUNIT_EXPECT_EQ(test, fresh->vb2_buf.timestamp, 0ULL);
+	KUNIT_EXPECT_FALSE(test, fresh->vb2_buf.copied_timestamp);
+	KUNIT_EXPECT_MEMEQ(test, &fresh->timecode, &zero_tc, sizeof(fresh->timecode));
+	KUNIT_EXPECT_EQ(test, fresh->field, (u32)V4L2_FIELD_NONE);
+	KUNIT_EXPECT_EQ(test, fresh->sequence, 0U);
+	KUNIT_EXPECT_EQ(test, fresh->flags, (u32)V4L2_BUF_FLAG_LAST);
+}
+
 static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6041_text_boot_word),
 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
@@ -2479,6 +2542,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t8103_26b123_build),
 	KUNIT_CASE(ave_t8103_cpu_dart_filter),
 	KUNIT_CASE(ave_t6050_cpu_dart_filter),
+	KUNIT_CASE(ave_empty_last_buf_metadata_reset),
 	{}
 };
 
