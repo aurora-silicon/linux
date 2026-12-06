@@ -428,25 +428,40 @@ static int stockholm_identify(struct stockholm *st)
 
 /*
  * The follower's ID register reads 0x10 plus its SPMI USID (0x19 at USID 9,
- * 0x1c at USID 0xc, 0x18 at USID 8 on the J473), and its IRQ base register
- * reads the first of its SPMI interrupt numbers. Expect what the board's
- * node describes rather than one value per controller model.
+ * 0x1c at USID 0xc, 0x18 at USID 8 on the J473).
  */
 static u8 stockholm_follower_id(u8 usid)
 {
 	return 0x10 | (usid & 0xf);
 }
 
+/*
+ * Its IRQ base register reads the first of its seven SPMI interrupts. Only
+ * the stockholm-spmi binding lists all seven from the base, in order; the
+ * nci binding lists three named ones (host-wake first), so keep the model
+ * value there.
+ */
+static u8 stockholm_irq_base(bool lists_all, bool have_first, u32 first,
+			     u8 model_base)
+{
+	if (lists_all && have_first && first <= U8_MAX)
+		return first;
+	return model_base;
+}
+
 static void stockholm_expect_ids(struct stockholm *st)
 {
 	struct device_node *np = st->sdev->dev.of_node;
-	u32 hwirq;
+	bool have_first = false;
+	u32 first = 0;
 
+	if (np)
+		have_first = !of_property_read_u32_index(np, "interrupts", 0,
+							 &first);
 	st->follower_id = stockholm_follower_id(st->sdev->usid);
-	st->irq_base = st->model->irq_base;
-	if (np && !of_property_read_u32_index(np, "interrupts", 0, &hwirq) &&
-	    hwirq <= U8_MAX)
-		st->irq_base = hwirq;
+	st->irq_base = stockholm_irq_base(np &&
+					  of_device_is_compatible(np, "apple,stockholm-spmi"),
+					  have_first, first, st->model->irq_base);
 }
 
 static int stockholm_check_follower(struct stockholm *st)
