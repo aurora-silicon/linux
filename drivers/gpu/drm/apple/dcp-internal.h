@@ -1938,6 +1938,15 @@ static inline bool dcp_has_external_output(const struct apple_dcp *dcp)
 	return dcp->dcpext || dcp->nr_typec_routes || dcp->fixed_phy;
 }
 
+/*
+ * The fixed HDMI output of a desktop-firmware external DCP (T6040 dcpext0): its own DP PHY into
+ * an on-board DP-to-HDMI converter, not lent to a Type-C display route.
+ */
+static inline bool dcp_fixed_hdmi_pcon(const struct apple_dcp *dcp)
+{
+	return dcp->desktop_external && dcp->fixed_phy && dcp->hdmi_hpd && !dcp->active_typec_route;
+}
+
 /* The 14.7 internal panel (J514S/J516S), presented through DCPLink. */
 static inline bool dcp_is_v14_7_panel(const struct apple_dcp *dcp)
 {

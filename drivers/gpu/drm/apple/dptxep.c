@@ -428,6 +428,15 @@ static int dptxport_call_get_max_link_rate(struct apple_epic_service *service,
 	if (dcp->dptx_tunnel && of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext"))
 		link_rate = LINK_RATE_UHBR20;
 
+	/*
+	 * The fixed HDMI output's converter: macOS reports UHBR20 here and the link still trains
+	 * at HBR3 (the firmware only ever sets HBR3). Below UHBR the firmware budgets the HDMI side
+	 * conservatively: it drops the 10-bit and PQ colour elements at 4K120 and marks every
+	 * element of the high-rate timings unsafe, so HDR at 4K60/4K120 had no element to select.
+	 */
+	if (dcp_fixed_hdmi_pcon(dcp))
+		link_rate = LINK_RATE_UHBR20;
+
 	reply->retcode = cpu_to_le32(0);
 	reply->link_rate = cpu_to_le32(link_rate);
 
