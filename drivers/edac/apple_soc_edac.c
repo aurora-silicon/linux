@@ -385,7 +385,8 @@ EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_rearm);
  * is raised once by the wake and stays asserted until the next sleep. Each wake opens a window
  * for them in which that assertion is expected and counted, not reported. The window closes once
  * the line has stayed quiet for a minute, timed from the wake: the last unmask may have been long
- * before the sleep.
+ * before the sleep. Cancel any stale rearm work, reset the backoff state, and re-enable lines
+ * masked during a previous wake so errors after the next sleep are not permanently silenced.
  */
 VISIBLE_IF_KUNIT void apple_soc_edac_open_wake_windows(struct apple_soc_edac *edac)
 {
@@ -396,8 +397,12 @@ VISIBLE_IF_KUNIT void apple_soc_edac_open_wake_windows(struct apple_soc_edac *ed
 
 		if (!irq_data->source || !irq_data->wake_latched)
 			continue;
+		cancel_delayed_work_sync(&irq_data->rearm);
+		irq_data->retries = 0;
+		irq_data->backoff_ms = APPLE_SOC_EDAC_BACKOFF_MS;
 		WRITE_ONCE(irq_data->armed_jiffies, jiffies);
 		WRITE_ONCE(irq_data->wake_window, true);
+		apple_soc_edac_irq_enable(irq_data);
 	}
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_soc_edac_open_wake_windows);
