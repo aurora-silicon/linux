@@ -9,7 +9,7 @@ their objects are charged to it:
 - QUEUE_CREATE builds the context (scheduler storage, work state) in
   `Backend::new`;
 - a compute SUBMIT builds its queue's compute backing (pool pages, descriptor
-  ring) in `Backend::provision_backing`.
+  ring) in `Backend::try_provision_backing`.
 
 Everything else is built at publication, after SUBMIT accepted the job, or is
 device memory: render pairs, rings, generations, tiler heaps, timestamps, and
@@ -125,10 +125,10 @@ def check(files):
                 or charged.count('with_object(') != 1:
             failures.append('FAIL line 0: object.rs: charged() populates outside client.charging()')
     # QUEUE_CREATE's context and a compute SUBMIT's backing are the allocators that name a client.
-    if sorted(named) != [('runtime.rs', 'new'), ('runtime.rs', 'provision_backing')]:
+    if sorted(named) != [('runtime.rs', 'new'), ('runtime.rs', 'try_provision_backing')]:
         failures.append(f'FAIL line 0: allocators naming a client {named}, expected only '
                         "QUEUE_CREATE's context (Backend::new) and SUBMIT's compute backing "
-                        '(Backend::provision_backing)')
+                        '(Backend::try_provision_backing)')
     if literals < 10:
         failures.append(f'FAIL line 0: only {literals} Allocator literals found; the scan is broken')
     return failures

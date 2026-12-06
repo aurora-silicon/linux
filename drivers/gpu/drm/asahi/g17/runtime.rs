@@ -33,6 +33,10 @@ use kernel::{prelude::*, sync::Arc};
 const QIDS: usize = 128;
 const FIRST_COMPUTE_QID: u8 = 4;
 const WORK_RING_WAIT_NS: u64 = super::job::TIMEOUT_MS as u64 * 1_000_000;
+/// Bound for a compute SUBMIT whose backing found the lower range short: idle pools are given
+/// back, and the firmware consumes their releases, well within it; then the SUBMIT fails with
+/// ENOSPC.
+const PROVISION_RECLAIM_NS: u64 = 1_000_000_000;
 
 /// Pending admission keeps exactly retired compute backing available for reuse.
 /// The guard spans retries and disappears on publication, cancellation or error.
@@ -753,14 +757,17 @@ impl Registry {
         keep_backing(&self.reserves, vacated);
     }
 
-    /// Asks the idle queues holding `owner`'s backing that serves `required` to give it back: a
-    /// pool pass releases them, and the owner keeps the backing. Whether any does.
-    fn recall_backing(&mut self, owner: u64, required: super::freelist::ComputeCapacity) -> bool {
+    /// Asks the idle queues holding `owner`'s backing that serves `required` to give it back,
+    /// and with `ring`, while the owner has no spare ring, any that holds one of its rings,
+    /// smaller pages too: a pool pass releases them, and the owner keeps the backing. Whether
+    /// any does.
+    fn recall_backing(&mut self, owner: u64, required: super::freelist::ComputeCapacity, ring: bool) -> bool {
+        let ring = ring && !self.spares(owner).is_some_and(|spares| spares.has_ring());
         let mut recalled = false;
         for mut queue in self.compute.iter_mut().flatten()
             .filter_map(|entry| entry.queue.as_deref_mut())
             .filter(|queue| queue.backing_owner() == Some(owner) && queue.reusable()
-                && !queue.pool_vacant() && queue.backing_fits(required))
+                && !queue.pool_vacant() && (queue.backing_fits(required) || (ring && queue.has_ring())))
         {
             queue.require_fresh_backing();
             recalled = true;
@@ -2087,7 +2094,7 @@ impl Backend {
                     pages = firmware.queues.take_pages(self.owner, required);
                     if pages.is_none() {
                         // An idle queue holds them: the next pool pass gives them back.
-                        firmware.queues.recall_backing(self.owner, required);
+                        firmware.queues.recall_backing(self.owner, required, false);
                         return Err(EAGAIN);
                     }
                 }
@@ -2194,6 +2201,10 @@ impl Backend {
         let Some((pages, ring)) = firmware.queues.take_set(self.owner, required) else {
             if channel_index != 0 {
                 firmware.queues.want_sibling(self.owner);
+            } else {
+                // Its set may sit on an idle queue, its ring on one with smaller pages: there it
+                // would wait out the admission.
+                firmware.queues.recall_backing(self.owner, required, true);
             }
             return Ok(None);
         };
@@ -3654,7 +3665,34 @@ impl Backend {
     /// queues hold some ([`Registry::compute_lacks`]): pool pages and a descriptor ring charged
     /// to its client, and for an owner without a queue of its own a kit of device memory. A
     /// sibling channel that found none gets a set too, if it can be allocated.
+    ///
+    /// Short of lower range (ENOSPC), it gives idle pools back as a publication's capacity
+    /// wait does and tries again, for at most [`PROVISION_RECLAIM_NS`]; a recovery that
+    /// replaced the firmware meanwhile provisions again for the new one.
     fn provision_backing(&self, required: super::freelist::ComputeCapacity) -> Result {
+        let check = || if kernel::current!().signal_pending() { Err(ERESTARTSYS) } else { Ok(()) };
+        let admission = Admission::new(now_ns().saturating_add(PROVISION_RECLAIM_NS), &check);
+        let min_span = self.compute_lower_span(required);
+        loop {
+            // Sampled before this attempt's allocation.
+            let observed = self.shared.channels.observe();
+            let error = match self.try_provision_backing(required) {
+                Err(error) if error == ENOSPC || error == EAGAIN => error,
+                result => return result,
+            };
+            if error == ENOSPC {
+                match self.wait_channels(observed, &admission, true, min_span) {
+                    Err(error) if error == EBUSY => return Err(ENOSPC),
+                    Err(error) if error != EAGAIN => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn try_provision_backing(&self, required: super::freelist::ComputeCapacity) -> Result {
+        // Recovery joins this lease before replacing the firmware or tearing down its roots.
+        let lease = self.shared.preparations.enter(true)?;
         let (uat, objects, lacks, reserved) = {
             let state = self.shared.state.lock();
             let firmware = state.as_deref().ok_or(ENODEV)?;
@@ -3690,17 +3728,25 @@ impl Backend {
             kit = kit.or_else(|| new_kit().ok());
         }
         let mut state = self.shared.state.lock();
-        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
-        // A queue that closed meanwhile keeps nothing.
+        // A queue that closed meanwhile keeps nothing, nor does firmware a recovery replaced.
         let closed = self.closed.load(Ordering::Acquire);
-        let (unused, reserve) = if closed {
-            (compute::Vacated::spares(pages, ring, kit), reserve)
-        } else {
-            firmware.queues.stock(self.owner, reserve, pages, ring, kit)
+        let current = lease.is_current();
+        let (unused, reserve, stocked) = match state.as_deref_mut() {
+            Some(firmware) if !closed && current => {
+                let (unused, reserve) = firmware.queues.stock(self.owner, reserve, pages, ring, kit);
+                (unused, reserve, firmware.queues.reserves.iter().any(|reserve| reserve.owner == self.owner))
+            }
+            _ => (compute::Vacated::spares(pages, ring, kit), reserve, closed),
         };
-        let stocked = closed || firmware.queues.reserves.iter().any(|reserve| reserve.owner == self.owner);
+        let lost = state.is_none();
         drop(state);
         drop((unused, reserve));
+        if lost {
+            return Err(ENODEV);
+        }
+        if !current && !closed {
+            return Err(EAGAIN);
+        }
         // Every logical queue has room for a reserve; without one, the command must not be queued.
         if !stocked {
             return Err(ENOSPC);
@@ -5255,8 +5301,9 @@ impl Backend {
             }
             Ok(())
         })();
+        // Backing that goes back to its owner, or client views alone, free no lower range.
         let freed = !deferred.render.is_empty()
-            || !deferred.vacated.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
             || !deferred.bindings.is_empty();
         deferred.finish();
         if freed {

@@ -29,7 +29,7 @@ owner's spares, and what a queue gives back returns to its owner:
 
 --mutation allocating-bind / allocating-graph / publication-allocates /
 claim-after-provision / free-returned / bind-other-owner / kit-needs-qid /
-keep-idle / return-before-unmap inject a fault and must be caught.
+keep-idle / return-before-unmap / submit-no-reclaim inject a fault and must be caught.
 """
 import os
 import subprocess
@@ -100,6 +100,9 @@ def sources(mutation):
     elif mutation == 'return-before-unmap':
         files['queue/compute.rs'] = files['queue/compute.rs'].replace(
             '        self.drop_aliases();\n        reserve.give_back(', '        reserve.give_back(', 1)
+    elif mutation == 'submit-no-reclaim':
+        files['runtime.rs'] = files['runtime.rs'].replace(
+            'self.wait_channels(observed, &admission, true, min_span)', 'Err::<(), _>(EBUSY)', 1)
     elif mutation == 'keep-idle':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '    if !reserve.context.compute_claimed() {\n        return;\n    }\n', '', 1)
@@ -140,7 +143,7 @@ def structure(files):
             failures.append(f'FAIL line {runtime.count(chr(10), 0, runtime.index(signature)) + 1}: runtime.rs: '
                             f'publication {signature.strip()} allocates ({m.group(0)})')
     backend = files['runtime/backend.rs']
-    provision = item(runtime, '    fn provision_backing(')
+    provision = item(runtime, '    fn try_provision_backing(')
     channel = item(files['queue/compute.rs'], 'pub(crate) fn new_channel(')
     fresh = item(runtime, '    fn install_fresh(')
     checks = {
@@ -182,6 +185,17 @@ def structure(files):
         # Else a QID freed after SUBMIT would find the owner with no kit and no queue to share.
         'a queue-less owner always gets a kit': 'compute_qid_fits' not in item(runtime, '    pub(super) fn compute_lacks('),
         'a queue refuses another open owner\'s backing': '!self.backing_free_for(owner)' in item(files['queue/compute.rs'], '    fn bind_owner_channel('),
+        # #4512: idle pools hold the lower range a SUBMIT allocates from.
+        'a SUBMIT short of lower range gives idle pools back before refusing': ordered(
+            item(runtime, '    fn provision_backing('), 'let observed = self.shared.channels.observe();',
+            'self.try_provision_backing(required)', 'self.wait_channels(observed, &admission, true, min_span)',
+            'return Err(ENOSPC)'),
+        'SUBMIT provisions under a preparation lease and stocks only for current firmware': ordered(
+            provision, 'self.shared.preparations.enter(true)?', 'lease.is_current()', 'firmware.queues.stock('),
+        'only backing that is freed counts as reclaim progress':
+            'vacated.frees_backing()' in item(runtime, '    fn reclaim_capacity('),
+        'a re-arm without its set recalls it, its ring from smaller pages too':
+            'recall_backing(self.owner, required, true)' in item(runtime, '    fn rearm_vacant('),
     }
     failures += [f'FAIL line 0: {name}' for name, ok in checks.items() if not ok]
     return failures
@@ -380,7 +394,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
                                                'claim-after-provision', 'free-returned', 'bind-other-owner',
-                                               'kit-needs-qid', 'keep-idle', 'return-before-unmap'])
+                                               'kit-needs-qid', 'keep-idle', 'return-before-unmap',
+                                               'submit-no-reclaim'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:

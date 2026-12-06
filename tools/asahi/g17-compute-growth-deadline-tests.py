@@ -123,7 +123,7 @@ impl Registry{
  fn cancel_compute(&mut self,_:ComputeReservation)->Result{assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst));RESERVED.store(false,Ordering::SeqCst);Ok(())}
  // The owner's spare pages: a SUBMIT provisioned them.
  fn take_pages(&mut self,_:u64,_:ComputeCapacity)->Option<Pages>{PAGES.store(true,Ordering::SeqCst);Some(Pages)}
- fn recall_backing(&mut self,_:u64,_:ComputeCapacity)->bool{false}
+ fn recall_backing(&mut self,_:u64,_:ComputeCapacity,_:bool)->bool{false}
  fn keep_returned(&mut self,_:&mut Vacated){}
  fn put_back(&mut self,_:u64,pages:Option<Pages>,_:Option<()>,_:Option<()>)->Vacated{
   if let Some(pages)=pages{std::mem::forget(pages);PAGES.store(false,Ordering::SeqCst);RETURNED.store(true,Ordering::SeqCst);}Vacated}
