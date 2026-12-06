@@ -1987,7 +1987,7 @@ static bool t6030_firmware_ok(struct apple_sleep *s)
 {
 	const char *fw = NULL;
 
-	if (!of_property_read_string(of_chosen, "asahi,os-fw-version", &fw) &&
+	if (!aurora_chosen_read_string(of_chosen, "os-fw-version", &fw) &&
 	    !strcmp(fw, "27.2"))
 		return true;
 	dev_info(s->dev, "OS firmware %s is not 27.2: no deep sleep\n", fw ?: "unknown");

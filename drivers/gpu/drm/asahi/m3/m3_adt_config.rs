@@ -748,11 +748,23 @@ fn whole(v: F32) -> u32 {
 /// valid values, refuses: the boot loader then used neither the fuse nor the stand-in.
 fn leak_fuse(dev: &device::Device, lf: &crate::m3::m3_soc::LeakFuse) -> Result<Option<[F32; 2]>> {
     let chosen = kernel::of::chosen();
+    // The name present in /chosen: `aurora,` first, else the legacy `asahi,` one.
+    let present = |names: [&'static CStr; 2]| {
+        chosen
+            .as_ref()
+            .and_then(|c| {
+                names
+                    .into_iter()
+                    .find(|name| c.get_property::<KVec<u8>>(name).is_ok())
+            })
+            .unwrap_or(names[0])
+    };
+    let (values_name, switch_name) = (present(lf.values), present(lf.switch));
     let switch = chosen
         .as_ref()
-        .and_then(|c| c.get_property::<KVec<u8>>(lf.switch).ok())
+        .and_then(|c| c.get_property::<KVec<u8>>(switch_name).ok())
         .is_some_and(|v| v.as_slice() == b"1\0");
-    let values: Option<KVec<F32>> = chosen.as_ref().and_then(|c| c.get_property(lf.values).ok());
+    let values: Option<KVec<F32>> = chosen.as_ref().and_then(|c| c.get_property(values_name).ok());
     // Positive, finite, nonzero.
     let valid = |v: &F32| {
         let b = v.to_bits();
@@ -762,7 +774,7 @@ fn leak_fuse(dev: &device::Device, lf: &crate::m3::m3_soc::LeakFuse) -> Result<O
         .as_ref()
         .filter(|v| v.len() == 2 && v.iter().all(valid))
         .map(|v| [v[0], v[1]]);
-    let names = (lf.values.to_str().unwrap_or("?"), lf.switch.to_str().unwrap_or("?"));
+    let names = (values_name.to_str().unwrap_or("?"), switch_name.to_str().unwrap_or("?"));
     match (pair, switch) {
         (Some([a, b]), true) => {
             dev_info!(
