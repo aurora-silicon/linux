@@ -106,6 +106,7 @@ static void dropped_test_start(struct apple_dcp *dcp, struct iomfb_transaction *
 	p->started = dcp_present_begin_h17p(&dcp->present_state_h17p, p->swap_id) &&
 		     dcp_present_submit_h17p(&dcp->present_state_h17p, p->swap_id, true);
 	/* As dcp_present_begin(). */
+	iomfb_present_begun_h17p(dcp, READ_ONCE(dcp->typec_unplugs));
 	dcp->present_fw_unplugs = dcp_typec_fw_unplugs(dcp);
 	dcp_swap_watchdog_arm(dcp);
 }
