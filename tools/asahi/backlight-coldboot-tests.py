@@ -43,6 +43,7 @@ typedef uint32_t u32; typedef uint64_t u64;
 #define min(a,b) ((a)<(b)?(a):(b))
 #define spin_lock_irqsave(lock,flags) do { (void)(lock);(flags)=0; } while(0)
 #define spin_unlock_irqrestore(lock,flags) do { (void)(lock);(void)(flags); } while(0)
+#define KUNIT_STATIC_STUB_REDIRECT(...) do {} while (0)
 #define guard(type) fake_guard
 #define scoped_guard(type,p) if (fake_scoped_guard(p))
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
@@ -101,8 +102,9 @@ static bool dcp_is_retained_external(struct apple_dcp *p) { return dcp_is_extern
 static void flush_work(struct work_struct *p) { (void)p;assert(!"unexpected native26 work flush"); }
 static bool dcp_is_typec_output(struct apple_dcp *p) { return p->typec; }
 static bool dcp_h17g_panel(struct apple_dcp *p) { return p->hw.iomfb_method_profile==DCP_IOMFB_METHODS_H17G; }
+static bool dcp_t6041_dpms_capable(struct apple_dcp *p) { (void)p;return false; }
 static void dcp_backlight_kick(struct apple_dcp *p) { assert(p->backlight.state.ready);kicks++; }
-static void dcp_dpms_power_on(struct apple_dcp *p) { (void)p;powers++; }
+static bool dcp_dpms_power_on(struct apple_dcp *p) { (void)p;powers++;return false; }
 static void enable_pipe(struct apple_dcp *p) { if(!pipe_failure)p->pipe_enabled_h17p=true; }
 static void iomfb_poweron_h17p(struct apple_dcp *p) { enable_pipe(p); }
 static void iomfb_poweron_v27(struct apple_dcp *p) { enable_pipe(p); }
@@ -114,6 +116,8 @@ POWER_STUB(iomfb_poweron_v26_6_desktop)
 POWER_STUB(iomfb_v26_6_poweron)
 POWER_STUB(iomfb_v14_7_poweron)
 POWER_STUB(av_service_connect)
+/* The fixed-HDMI standby hold (dcp.c) has its own apple-dcp fixtures. */
+POWER_STUB(dcp_hdmi_off_hold_end)
 static void cancel_delayed_work_sync(struct delayed_work *p) { (void)p; }
 static void cancel_delayed_work(struct delayed_work *p) { (void)p; }
 static void cancel_work_sync(struct work_struct *p) { (void)p; }
@@ -123,6 +127,7 @@ static void dcp_relink_link_up(int *r,unsigned g,unsigned long j) { (void)r;(voi
 static int dcp_dptx_connect(struct apple_dcp *p,int n) { (void)p;(void)n;return 0; }
 static void dcp_typec_claim(struct apple_dcp *p) { (void)p; }
 static int dcp_ext_idle_wake(struct apple_dcp *p) { (void)p;return 0; }
+static void dcp_hdmi_powered_on(struct apple_dcp *p) { (void)p; }
 static void dcp_queue_typec_reconnect(struct apple_dcp *p,int n) { (void)p;(void)n; }
 static unsigned long wait_for_completion_timeout(int *p,unsigned long n) { (void)p;return n; }
 static unsigned long msecs_to_jiffies(unsigned long n) { return n; }
@@ -222,8 +227,12 @@ static int iomfb_configure_backlight_h17p(struct apple_dcp *dcp,u32 max,bool inh
  return dcp_bl_init(&dcp->backlight.state,max,inherited,level,fallback,nits);
 }
 '''
+    funcs = ['dcp_uses_soft_dpms']
+    if 'static void _dcp_poweron(' in source:
+        funcs.append('_dcp_poweron')
+    funcs.extend(('dcp_poweron', 'dcp_work_backlight_fallback'))
     return PRELUDE + state + active + admission + dpms + adapter + '\n'.join(function(source, n) for n in
-        ('dcp_uses_soft_dpms', 'dcp_poweron', 'dcp_work_backlight_fallback')) + TESTS
+        funcs) + TESTS
 
 
 def execute(tree, source, directory, name, expect_failure=False, assertion=''):

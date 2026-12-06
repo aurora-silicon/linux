@@ -729,6 +729,10 @@ struct apple_pcie {
 	struct list_head	hib_l1ss_rpm;
 	/* Protects hib_l1ss, hib_l1ss_pending, and hib_l1ss_rpm. */
 	struct mutex		hib_l1ss_lock;
+	/* Serialises L1SS hold/release across system sleep and PIODMA. */
+	struct mutex		l1ss_hold_lock;
+	unsigned int		l1ss_hold_count;
+	bool			hib_l1ss_held;
 	struct work_struct	hib_l1ss_work;
 	struct notifier_block	hib_l1ss_pci_nb;
 	atomic_t		hib_l1ss_pending_cnt;
@@ -740,6 +744,8 @@ struct apple_pcie {
 	u32			nvecs;
 	u32			msi_vector_base;
 };
+
+#define MAX_AUX_PERST 3
 
 struct apple_pcie_port {
 	raw_spinlock_t		lock;
@@ -762,6 +768,8 @@ struct apple_pcie_port {
 	u32			saved_intmask;
 	int			sid_map_sz;
 	struct gpio_desc	*perst_gpio;
+	struct gpio_desc	*aux_reset_gpios[MAX_AUX_PERST];
+	u32			num_aux_resets;
 	struct gpio_desc	*pwren_gpio;
 	int			idx;
 	/* Conventional port: link up when the sleep began, and found down after it */
@@ -2539,7 +2547,6 @@ static int apple_pcie_t6050_port_configure(struct apple_pcie_port *port)
 		"apple,pcie-rc-gen4-shadow-tunables",
 		"apple,pcie-rc-gen5-shadow-tunables",
 	};
-	static const u32 shadow_sel[] = { 0, BIT(24), 0 };
 	void __iomem *dbi = apple_pcie_t6050_dbi(port);
 	int cap = apple_pcie_t6050_exp_cap(dbi);
 	int speed = of_pci_get_max_link_speed(port->np);
@@ -2554,9 +2561,14 @@ static int apple_pcie_t6050_port_configure(struct apple_pcie_port *port)
 		speed = PCI_EXP_LNKCTL2_TLS_8_0GT;
 	apple_pcie_t6050_dbi_rmw(dbi, RC_T6050_MISC_CONTROL_1, 0, RC_T6050_DBI_RO_WR_EN);
 	ret = apple_pcie_t6050_tune(port, dbi, "apple,pcie-rc-tunables");
+	/*
+	 * RATE_SHADOW_SEL picks the bank of each rate: 0 = 8, 1 = 16, 2 = 32 GT/s.
+	 * The in-tree shadow lists select their bank themselves (a GEN3_RELATED
+	 * record ahead of the shadowed register); this covers a list without one.
+	 */
 	for (i = 0; !ret && i < ARRAY_SIZE(shadow); i++) {
 		apple_pcie_t6050_dbi_rmw(dbi, RC_T6050_GEN3_RELATED, RC_T6050_RATE_SHADOW_SEL,
-					 shadow_sel[i]);
+					 FIELD_PREP(RC_T6050_RATE_SHADOW_SEL, i));
 		ret = apple_pcie_t6050_tune(port, dbi, shadow[i]);
 	}
 	if (!ret) {
@@ -3083,90 +3095,132 @@ static void apple_pcie_unlink_pwren(void *data)
 	device_link_del(data);
 }
 
-/* The PWREN GPIOs' provider resumes before this host, so its noirq resume can use them. */
+/*
+ * The PWREN GPIOs' provider resumes before this host, so its noirq resume can use them.
+ *
+ * Link to the device that registered the GPIO chip, not to its gpio_device: the
+ * gpio_device can be looked up as soon as device_add() has registered it, before
+ * device_pm_add(), and device_link_add() refuses a supplier that is not on the PM
+ * list yet. The chip's parent is on it before its driver adds the chip, and the
+ * gpio_device resumes after it in any case.
+ *
+ * The link only orders deep-sleep resume. If it can't be made, keep the host: the
+ * ports still work, only a deep-sleep resume may find PWREN not ready.
+ */
 static int apple_pcie_link_pwren(struct apple_pcie *pcie, struct gpio_desc *pwren)
 {
 	struct device *gpio = gpio_device_to_device(gpiod_to_gpio_device(pwren));
+	struct device *provider = gpio->parent ?: gpio;
 	struct device_link *link;
 
-	link = device_link_add(pcie->dev, gpio, DL_FLAG_STATELESS);
-	if (!link)
-		return dev_err_probe(pcie->dev, -EINVAL, "no device link to %s\n", dev_name(gpio));
+	link = device_link_add(pcie->dev, provider, DL_FLAG_STATELESS);
+	if (!link) {
+		dev_warn(pcie->dev, "no device link to %s: PWREN may not be ready in noirq resume\n",
+			 dev_name(provider));
+		return 0;
+	}
 	return devm_add_action_or_reset(pcie->dev, apple_pcie_unlink_pwren, link);
 }
 
-static int apple_pcie_setup_link(struct apple_pcie *pcie,
-				 struct apple_pcie_port *port,
-				 struct device_node *np)
+/*
+ * Acquire the port's PERST# and PWREN GPIOs at probe time and establish the
+ * PWREN supplier device link before any suspend cycle. Bootloader-trained
+ * ports pass GPIOD_ASIS so probe never toggles PERST# on a live link; cold
+ * ports pass GPIOD_OUT_HIGH to assert PERST# before clock setup.
+ */
+static int apple_pcie_get_port_gpios(struct apple_pcie *pcie,
+				     struct apple_pcie_port *port,
+				     struct device_node *np,
+				     enum gpiod_flags reset_flags)
 {
-#define MAX_AUX_PERST 3
-	struct gpio_desc *aux_reset[MAX_AUX_PERST] = { NULL };
+	struct gpio_desc *reset, *pwren;
 	u32 num_aux_resets = 0;
-	struct gpio_desc *reset, *pwren = NULL;
-	u32 stat;
 	int ret;
 
-	/* Bringing the link up again, after a deep sleep. */
-	if (port->perst_gpio) {
-		reset = port->perst_gpio;
-		pwren = port->pwren_gpio;
-		goto have_gpios;
-	}
-
 	/*
-	 * Assert PERST# and configure the pin as output.
+	 * On cold ports, assert PERST# and configure the pin as output.
 	 * The Aquantia AQC113 10GB nic used desktop macs is sensitive to
 	 * deasserting it without prior clock setup.
 	 * Observed on M1 Max/Ultra Mac Studios under m1n1's hypervisor.
 	 */
 	reset = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(np), "reset",
-				      GPIOD_OUT_HIGH, "PERST#");
-	if (IS_ERR(reset))
-		return PTR_ERR(reset);
-	// HACK: use additional "reset-gpios" until pci-pwrctrl gains PERST# support.
-	for (u32 idx = 0; idx < MAX_AUX_PERST; idx++) {
-		aux_reset[idx] = devm_fwnode_gpiod_get_index(pcie->dev,
-							     of_fwnode_handle(np),
-							     "reset", idx + 1,
-							     GPIOD_OUT_HIGH,
-							     "PERST#");
-		if (IS_ERR(aux_reset[idx])) {
-			if (PTR_ERR(aux_reset[idx]) == -ENOENT)
-				break;
-			else
-				return PTR_ERR(aux_reset[idx]);
-		}
-		num_aux_resets++;
+				      reset_flags, "PERST#");
+	if (IS_ERR(reset)) {
+		if (reset_flags == GPIOD_ASIS && PTR_ERR(reset) == -ENOENT)
+			reset = NULL;
+		else
+			return PTR_ERR(reset);
 	}
-	dev_info(pcie->dev, "Using %u auxiliary PERST#\n", num_aux_resets);
-	if (!num_aux_resets)
-		port->perst = reset;
+
+	if (reset) {
+		/* HACK: use additional "reset-gpios" until pci-pwrctrl gains PERST# support. */
+		for (u32 idx = 0; idx < MAX_AUX_PERST; idx++) {
+			struct gpio_desc *aux;
+
+			aux = devm_fwnode_gpiod_get_index(pcie->dev,
+							  of_fwnode_handle(np),
+							  "reset", idx + 1,
+							  reset_flags,
+							  "PERST#");
+			if (IS_ERR(aux)) {
+				if (PTR_ERR(aux) == -ENOENT)
+					break;
+				return PTR_ERR(aux);
+			}
+			port->aux_reset_gpios[idx] = aux;
+			num_aux_resets++;
+		}
+		if (reset_flags != GPIOD_ASIS)
+			dev_info(pcie->dev, "Using %u auxiliary PERST#\n",
+				 num_aux_resets);
+		port->perst_gpio = reset;
+		port->num_aux_resets = num_aux_resets;
+		if (!num_aux_resets)
+			port->perst = reset;
+	}
 
 	pwren = devm_fwnode_gpiod_get(pcie->dev, of_fwnode_handle(np), "pwren",
-					    GPIOD_ASIS, "PWREN");
+				      GPIOD_ASIS, "PWREN");
 	if (IS_ERR(pwren)) {
 		if (PTR_ERR(pwren) == -ENOENT)
 			pwren = NULL;
 		else
 			return PTR_ERR(pwren);
 	}
-	if (!num_aux_resets) {
-		port->perst_gpio = reset;
-		port->pwren_gpio = pwren;
-	}
+
+	port->pwren_gpio = pwren;
 	if (pwren && pcie->hw->s2r_noirq) {
 		ret = apple_pcie_link_pwren(pcie, pwren);
 		if (ret)
 			return ret;
 	}
 
-have_gpios:
+	return 0;
+}
+
+static int apple_pcie_setup_link(struct apple_pcie *pcie,
+				 struct apple_pcie_port *port,
+				 struct device_node *np)
+{
+	struct gpio_desc *reset = port->perst_gpio;
+	struct gpio_desc *pwren = port->pwren_gpio;
+	u32 stat;
+	int ret;
+
+	if (!reset)
+		return -ENOENT;
+
 	rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
 
 	/* Assert PERST# before setting up the clock */
-	gpiod_set_value_cansleep(reset, 1);
-	for (u32 idx = 0; idx < num_aux_resets; idx++)
-		gpiod_set_value_cansleep(aux_reset[idx], 1);
+	ret = gpiod_direction_output(reset, 1);
+	if (ret)
+		return ret;
+	for (u32 idx = 0; idx < port->num_aux_resets; idx++) {
+		ret = gpiod_direction_output(port->aux_reset_gpios[idx], 1);
+		if (ret)
+			return ret;
+	}
 
 	/* Power-cycle devices which cannot inherit their firmware state. */
 	if (pcie->hw->pwren_off_ms) {
@@ -3202,8 +3256,11 @@ have_gpios:
 	ret = gpiod_set_value_cansleep(reset, 0);
 	if (ret)
 		return ret;
-	for (u32 idx = 0; idx < num_aux_resets; idx++)
-		gpiod_set_value_cansleep(aux_reset[idx], 0);
+	for (u32 idx = 0; idx < port->num_aux_resets; idx++) {
+		ret = gpiod_set_value_cansleep(port->aux_reset_gpios[idx], 0);
+		if (ret)
+			return ret;
+	}
 
 	if (pcie->hw->pipe_rst) {
 		ret = readl_relaxed_poll_timeout(port->base + PORT_T8152_PIPE_RST_STS,
@@ -3255,7 +3312,7 @@ static int apple_pcie_port_reset_endpoint(struct apple_pcie *pcie,
 
 	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
-	ret = gpiod_set_value_cansleep(port->perst, 1);
+	ret = gpiod_direction_output(port->perst, 1);
 	if (ret)
 		return ret;
 	usleep_range(100, 200);
@@ -3485,7 +3542,16 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 				if (ret)
 					goto err_teardown;
 			}
+			ret = apple_pcie_get_port_gpios(pcie, port, np,
+							GPIOD_OUT_HIGH);
+			if (ret)
+				goto err_teardown;
 			ret = apple_pcie_setup_link(pcie, port, np);
+			if (ret)
+				goto err_teardown;
+		} else {
+			ret = apple_pcie_get_port_gpios(pcie, port, np,
+							GPIOD_ASIS);
 			if (ret)
 				goto err_teardown;
 		}
@@ -3767,11 +3833,21 @@ static int apple_msi_init(struct apple_pcie *pcie)
 	} else if (pcie->hw == &t8122_pciec_hw || pcie->hw == &t6040_pciec_hw) {
 		struct resource ecam;
 		u32 expected_base, aic_base;
+		int irq_idx;
 
 		if (of_address_to_resource(to_of_node(fwnode), 0, &ecam))
 			goto invalid_slice;
+		irq_idx = apple_pciec_msi_irq_index(args.args_count,
+						    args.args[0], args.args[1],
+						    args.args[2], args.args[3],
+						    IRQ_TYPE_EDGE_RISING,
+						    pcie->hw == &t8122_pciec_hw);
+		if (irq_idx < 0)
+			goto invalid_slice;
 		/* These ECAM apertures identify the ADT bridges of each SoC. */
 		if (of_machine_is_compatible("apple,t6030")) {
+			if (irq_idx != 1)
+				goto invalid_slice;
 			aic_base = 1342;
 			switch (ecam.start) {
 			case 0x730000000ULL:
@@ -3803,11 +3879,10 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			}
 		} else if (pcie->hw == &t8122_pciec_hw) {
 			/* The node names its slice; check its shape, not the board. */
-			if (args.args_count != 3 ||
-			    of_property_read_u32(to_of_node(fwnode),
+			if (of_property_read_u32(to_of_node(fwnode),
 						 "apple,msi-vector-base", &expected_base))
 				goto invalid_slice;
-			ret = apple_t8122_msi_window(expected_base, args.args[1],
+			ret = apple_t8122_msi_window(expected_base, args.args[irq_idx],
 						     pcie->nvecs);
 			if (ret < 0)
 				goto invalid_slice;
@@ -3820,11 +3895,8 @@ static int apple_msi_init(struct apple_pcie *pcie)
 		} else {
 			goto invalid_slice;
 		}
-		if (args.args_count != 3 || args.args[0] != 0 ||
-		    args.args[2] != IRQ_TYPE_EDGE_RISING)
-			goto invalid_slice;
 		{
-			u32 base = 0, irq = args.args[1], nvecs = pcie->nvecs;
+			u32 base = 0, irq = args.args[irq_idx], nvecs = pcie->nvecs;
 			bool has_base = of_property_present(to_of_node(fwnode),
 							    "apple,msi-vector-base");
 
@@ -3846,7 +3918,7 @@ static int apple_msi_init(struct apple_pcie *pcie)
 					 irq);
 			pcie->msi_vector_base = expected_base;
 			pcie->nvecs = nvecs;
-			args.args[1] = irq;
+			args.args[irq_idx] = irq;
 		}
 	}
 
@@ -4421,7 +4493,7 @@ static int apple_pcie_config_read(struct pci_bus *bus, unsigned int devfn, int w
 	    !PCI_SLOT(devfn) && PCI_FUNC(devfn) <= 1) {
 		pm_cap = pcie->neo_fn_pm_cap[PCI_FUNC(devfn)];
 		if (pm_cap && where == pm_cap + PCI_PM_CTRL && size == 2) {
-			*val = PCI_D0;
+			*val = (__force u16)PCI_D0;
 			return PCIBIOS_SUCCESSFUL;
 		}
 	}
@@ -4805,7 +4877,7 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 	raw_spin_lock_init(&pcie->cio_cfg_lock);
 	ret = -EOPNOTSUPP;
 	if (cio_s2r && pcie->hw == &t8132_pciec_hw &&
-	    of_machine_is_compatible("apple,j713")) {
+	    apple_t8132_air()) {
 		ret = apple_dart_cio_bind(pcie->dev, &dart_pdev->dev, &pcie->cio_dart);
 		/* An older DT gives the DART no sleep path: keep the tunnel without one. */
 		if (ret == -EOPNOTSUPP)
@@ -5301,7 +5373,7 @@ static int apple_pcie_neo_pm_notify(struct notifier_block *nb, unsigned long act
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-		if (pm_suspend_default_s2idle())
+		if (pm_suspend_default_s2idle() || pm_suspend_no_platform())
 			break;
 		flush_work(&pcie->neo_radio_work);
 		flush_work(&pcie->neo_recover_work);
@@ -5825,15 +5897,17 @@ static int apple_pcie_t8132_port_restore(struct apple_pcie_port *port)
 /*
  * The endpoint goes back into reset, and nothing reads the port or what's behind it any more:
  * their state didn't survive, and a port without its clocks doesn't answer. It stays so, with
- * its interrupt off, until a restart. The other ports are not affected.
+ * its interrupt off, until a restart. The other ports are not affected. Skip port MMIO when
+ * @touch_mmio is false (shared APCIe domain/clock raise failed).
  */
-static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err)
+static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, bool touch_mmio)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(port->pcie);
 	struct pci_dev *rp;
 
 	gpiod_direction_output(port->sleep_perst, 1);
-	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+	if (touch_mmio)
+		apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	WRITE_ONCE(port->link_failed, true);
 	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
 	if (rp) {
@@ -5843,35 +5917,83 @@ static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err)
 		pci_dev_put(rp);
 	}
 	dev_err(port->pcie->dev,
-		"port %d: not back after deep sleep: %d; its functions are out of reach until a restart\n",
-		port->idx, err);
+		"port %d: not back after %s: %d; its functions are out of reach until a restart\n",
+		port->idx, touch_mmio ? "sleep" : "s2idle APCIe raise failure", err);
 }
 
 static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
+	bool s2idle_lowered = !pm_resume_via_firmware() &&
+			      apple_sleep_s2idle_apcie_lowered();
 	int ret;
 
 	pcie->t8132_sleep_down = false;
 
+	if (s2idle_lowered && apple_sleep_s2idle_ans_failed()) {
+		list_for_each_entry(port, &pcie->ports, entry)
+			if (!READ_ONCE(port->link_failed))
+				apple_pcie_t8132_port_failed(port, -EIO, false);
+		return 0;
+	}
+
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (READ_ONCE(port->link_failed))
 			continue;
-		/* A refused sleep took nothing. */
-		if (!pm_resume_via_firmware()) {
+		/* A refused sleep (or s2idle that kept APCIe up) took nothing. */
+		if (!pm_resume_via_firmware() && !s2idle_lowered) {
 			apple_pcie_port_enable_irq(port);
 			continue;
 		}
 		ret = apple_pcie_t8132_port_restore(port);
 		if (ret) {
-			apple_pcie_t8132_port_failed(port, ret);
+			apple_pcie_t8132_port_failed(port, ret, true);
 			continue;
 		}
 		/* Only a port that's up is apple-sleep's to stop in the next sleep. */
 		apple_sleep_apcie_port_up(port->idx);
-		dev_info(pcie->dev, "port %d: link restored after deep sleep\n", port->idx);
+		dev_info(pcie->dev, "port %d: link restored after %s\n",
+			 port->idx, s2idle_lowered ? "s2idle" : "deep sleep");
 	}
 	return 0;
+}
+
+static int apple_pcie_dev_wakeup_check(struct pci_dev *pdev, void *data)
+{
+	bool *wake = data;
+
+	if (device_may_wakeup(&pdev->dev)) {
+		*wake = true;
+		return 1;
+	}
+	return 0;
+}
+
+static bool apple_pcie_t8132_s2idle_ports_ok(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct apple_pcie_port *port;
+
+	if (!bridge || !bridge->bus)
+		return false;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		struct pci_dev *rp;
+		bool wake = false;
+
+		if (READ_ONCE(port->link_failed))
+			continue;
+		rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+		if (!rp)
+			continue;
+		if (device_may_wakeup(&rp->dev))
+			wake = true;
+		else if (rp->subordinate)
+			pci_walk_bus(rp->subordinate, apple_pcie_dev_wakeup_check, &wake);
+		pci_dev_put(rp);
+		if (wake)
+			return false;
+	}
+	return true;
 }
 
 #include "pcie-apple-radio.c"
@@ -6854,6 +6976,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&pcie->hib_l1ss_pending);
 	INIT_LIST_HEAD(&pcie->hib_l1ss_rpm);
 	mutex_init(&pcie->hib_l1ss_lock);
+	mutex_init(&pcie->l1ss_hold_lock);
 	INIT_WORK(&pcie->hib_l1ss_work, apple_pcie_hib_l1ss_work_fn);
 	atomic_set(&pcie->hib_l1ss_pending_cnt, 0);
 
@@ -6891,7 +7014,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
 
 	if (hw->adopt_link)
 		bridge->reset_root_port = apple_pcie_t6050_reset_root_port;
-	if (apple_pcie_s2r_reinit(pcie)) {
+	if (apple_pcie_s2r_reinit(pcie) || !pcie->hw->tunneled) {
 		bridge->pm_state_change = apple_pcie_pm_state_change;
 		pcie->hib_l1ss_pci_nb.notifier_call = apple_pcie_hib_l1ss_pci_notify;
 		ret = bus_register_notifier(&pci_bus_type, &pcie->hib_l1ss_pci_nb);
@@ -7111,6 +7234,72 @@ static int apple_pcie_tunnel_other_driver(struct pci_dev *pdev, void *data)
 	return 1;
 }
 
+static int apple_pcie_tunnel_check_removable(struct device *dev,
+					     struct pci_host_bridge *bridge,
+					     bool in_use_too,
+					     struct apple_pcie_tunnel_use *use)
+{
+	const char *other = NULL;
+	unsigned int tries;
+
+	pci_walk_bus(bridge->bus, apple_pcie_tunnel_other_driver, &other);
+	if (other) {
+		dev_info(dev, "PCIe-C: a function driven by %s is not removed for the sleep\n",
+			 other);
+		return -EOPNOTSUPP;
+	}
+	/* A probe by udev right after the disk appeared closes again within moments. */
+	for (tries = 0; tries < 10; tries++) {
+		use->disks = 0;
+		use->open = 0;
+		pci_walk_bus(bridge->bus, apple_pcie_tunnel_function_disks, use);
+		if (!use->open || in_use_too)
+			break;
+		msleep(50);
+	}
+	if (use->open && !in_use_too) {
+		dev_warn(dev, "PCIe-C: %u of %u disk(s) behind the tunnel in use: not removed for the sleep\n",
+			 use->open, use->disks);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+/**
+ * apple_pcie_tunnel_can_remove_orderly - check if a tunnelled hierarchy can be removed for sleep
+ * @dev: the tunnelled host
+ * @in_use_too: also allow removal when a disk below it is open
+ *
+ * Non-destructive pre-check run before any port is torn down for deep sleep.
+ *
+ * Returns 0 if the hierarchy can be removed (or is already stopped), -EBUSY when
+ * a disk is open and @in_use_too is false, or -EOPNOTSUPP when a function has a
+ * driver other than nvme, igc, or pcieport.
+ */
+int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_too)
+{
+	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	struct apple_pcie_tunnel_use use = { .bridge = bridge };
+	struct apple_pcie *pcie;
+	int ret;
+
+	if (!bridge || !bridge->bus)
+		return -ENODEV;
+	pcie = pci_host_bridge_priv(bridge);
+	if (!pcie->hw->tunneled)
+		return -EINVAL;
+
+	pci_lock_rescan_remove();
+	if (pcie->bus_stopped) {
+		pci_unlock_rescan_remove();
+		return 0;
+	}
+	ret = apple_pcie_tunnel_check_removable(dev, bridge, in_use_too, &use);
+	pci_unlock_rescan_remove();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pcie_tunnel_can_remove_orderly);
+
 /**
  * apple_pcie_tunnel_remove_orderly - remove a tunnelled hierarchy that is still reachable
  * @dev: the tunnelled host
@@ -7134,8 +7323,7 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 	struct apple_pcie_tunnel_use use = { .bridge = bridge };
 	struct pci_dev *pdev, *tmp;
 	struct apple_pcie *pcie;
-	const char *other = NULL;
-	unsigned int tries;
+	int ret;
 
 	if (!bridge || !bridge->bus)
 		return -ENODEV;
@@ -7148,25 +7336,10 @@ int apple_pcie_tunnel_remove_orderly(struct device *dev, bool in_use_too)
 		pci_unlock_rescan_remove();
 		return 0;
 	}
-	pci_walk_bus(bridge->bus, apple_pcie_tunnel_other_driver, &other);
-	if (other) {
+	ret = apple_pcie_tunnel_check_removable(dev, bridge, in_use_too, &use);
+	if (ret) {
 		pci_unlock_rescan_remove();
-		dev_info(dev, "PCIe-C: a function driven by %s is not removed for the sleep\n", other);
-		return -EOPNOTSUPP;
-	}
-	/* A probe by udev right after the disk appeared closes again within moments. */
-	for (tries = 0; tries < 10; tries++) {
-		use.disks = use.open = 0;
-		pci_walk_bus(bridge->bus, apple_pcie_tunnel_function_disks, &use);
-		if (!use.open || in_use_too)
-			break;
-		msleep(50);
-	}
-	if (use.open && !in_use_too) {
-		pci_unlock_rescan_remove();
-		dev_warn(dev, "PCIe-C: %u of %u disk(s) behind the tunnel in use: not removed for the sleep\n",
-			 use.open, use.disks);
-		return -EBUSY;
+		return ret;
 	}
 	list_for_each_entry_safe(pdev, tmp, &bridge->bus->devices, bus_list)
 		pci_stop_and_remove_bus_device(pdev);
@@ -7834,7 +8007,7 @@ static int apple_pcie_check_d0(struct pci_dev *pdev, void *data)
 		*error = -ENODEV;
 	} else if (pdev->pm_cap &&
 		   (pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &value) ||
-		    (value & PCI_PM_CTRL_STATE_MASK) != PCI_D0)) {
+		    (value & PCI_PM_CTRL_STATE_MASK) != (__force u16)PCI_D0)) {
 		*error = -EBUSY;
 	}
 	if (*error)
@@ -7968,6 +8141,14 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 	}
 	if (pcie->t8132_sleep && pm_suspend_via_firmware())
 		return apple_pcie_t8132_suspend_noirq(pcie);
+	if (pcie->t8132_sleep && pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    apple_sleep_s2idle_ans_armed() && apple_pcie_t8132_s2idle_ports_ok(pcie)) {
+		int ret = apple_pcie_t8132_suspend_noirq(pcie);
+
+		if (!ret)
+			apple_sleep_s2idle_pcie_ready(true);
+		return ret;
+	}
 	if (!pcie->hw->tunneled) {
 		bool s2r_reinit = apple_pcie_s2r_reinit(pcie) && pm_suspend_via_firmware();
 
@@ -8238,7 +8419,7 @@ static int apple_pcie_neo_rail_cycle(struct apple_pcie *pcie, struct apple_pcie_
 	struct pci_dev *fn;
 	int i, ret;
 
-	ret = gpiod_set_value_cansleep(port->perst_gpio, 1);
+	ret = gpiod_direction_output(port->perst_gpio, 1);
 	if (!ret)
 		ret = gpiod_set_value_cansleep(port->pwren_gpio, 0);
 	if (ret)
@@ -8374,7 +8555,7 @@ static int apple_pcie_neo_resume_noirq(struct apple_pcie *pcie)
 
 	list_for_each_entry(port, &pcie->ports, entry) {
 		/* The pin controller just put it back as it was: released, with no clock yet. */
-		ret = gpiod_set_value_cansleep(port->perst_gpio, 1);
+		ret = gpiod_direction_output(port->perst_gpio, 1);
 		if (!ret)
 			ret = apple_pcie_neo_cold_init(pcie, port);
 		if (ret) {
@@ -10073,7 +10254,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 			continue;
 		rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
 		/* Assert PERST# before setting up the clock */
-		ret = gpiod_set_value_cansleep(port->perst_gpio, 1);
+		ret = gpiod_direction_output(port->perst_gpio, 1);
 		if (!ret && port->pwren_gpio) {
 			ret = gpiod_set_value_cansleep(port->pwren_gpio, 1);
 			powered = true;
@@ -10152,7 +10333,7 @@ static bool apple_pcie_hib_phased_ok(struct apple_pcie *pcie)
 	if (pcie->hw->pwren_off_ms || pcie->hw->pipe_rst || pcie->hw->retain_clocks)
 		return false;
 	list_for_each_entry(port, &pcie->ports, entry)
-		if (port->hib_cold && !port->perst_gpio)
+		if (port->hib_cold && (!port->perst_gpio || port->num_aux_resets))
 			return false;
 	return true;
 }
@@ -10367,6 +10548,119 @@ static int apple_pcie_resume(struct device *dev)
 	return 0;
 }
 
+static int apple_pcie_l1ss_hold(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct apple_pcie_l1ss_walk walk = { .pcie = pcie };
+	struct apple_pcie_hib_rpm *rpm;
+	unsigned int tries;
+	int ret = 0;
+
+	if (!bridge || !bridge->bus)
+		return 0;
+
+	mutex_lock(&pcie->l1ss_hold_lock);
+	if (READ_ONCE(pcie->hib_l1ss_closing)) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (pcie->l1ss_hold_count) {
+		pcie->l1ss_hold_count++;
+		goto out_unlock;
+	}
+
+	/*
+	 * Pin runtime PM on all L1SS links and drain in-flight runtime-PM
+	 * callbacks outside PCI locks before reading or clearing L1SS so a
+	 * running runtime suspend cannot snapshot temporary L1SS-disabled
+	 * registers. Repeat if hotplug adds a new L1SS link while PCI locks
+	 * are dropped, then keep pci_lock_rescan_remove() held into the clear
+	 * walk.
+	 */
+	for (tries = 0; tries < 8; tries++) {
+		walk.added = false;
+		walk.err = 0;
+		pci_lock_rescan_remove();
+		pci_walk_bus(bridge->bus, apple_pcie_hib_rpm_pin_cb, &walk);
+		if (walk.err) {
+			pci_unlock_rescan_remove();
+			apple_pcie_hib_rpm_release(pcie);
+			ret = walk.err;
+			goto out_unlock;
+		}
+		if (!walk.added)
+			break;
+		pci_unlock_rescan_remove();
+		list_for_each_entry(rpm, &pcie->hib_l1ss_rpm, entry) {
+			if (!rpm->drained) {
+				pm_runtime_barrier(&rpm->pdev->dev);
+				rpm->drained = true;
+			}
+		}
+	}
+	if (walk.added) {
+		apple_pcie_hib_rpm_release(pcie);
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	pci_walk_bus(bridge->bus, apple_pcie_hib_disable_l1ss_cb, &walk);
+	if (walk.err) {
+		apple_pcie_hib_restore_l1ss_locked(pcie, true);
+		pci_unlock_rescan_remove();
+		apple_pcie_hib_rpm_release(pcie);
+		ret = walk.err;
+		goto out_unlock;
+	}
+	pci_unlock_rescan_remove();
+	pcie->l1ss_hold_count = 1;
+out_unlock:
+	mutex_unlock(&pcie->l1ss_hold_lock);
+	return ret;
+}
+
+static void apple_pcie_l1ss_release(struct apple_pcie *pcie)
+{
+	mutex_lock(&pcie->l1ss_hold_lock);
+	if (WARN_ON_ONCE(!pcie->l1ss_hold_count)) {
+		mutex_unlock(&pcie->l1ss_hold_lock);
+		return;
+	}
+	if (--pcie->l1ss_hold_count) {
+		mutex_unlock(&pcie->l1ss_hold_lock);
+		return;
+	}
+	apple_pcie_hib_restore_l1ss(pcie, false);
+	apple_pcie_hib_rpm_release(pcie);
+	mutex_unlock(&pcie->l1ss_hold_lock);
+}
+
+int apple_pcie_piodma_link_get(struct device *host_dev)
+{
+	struct apple_pcie *pcie;
+
+	if (!host_dev || host_dev->driver != &apple_pcie_driver.driver)
+		return -ENODEV;
+	pcie = apple_pcie_lookup(host_dev);
+	if (!pcie)
+		return -ENODEV;
+	return apple_pcie_l1ss_hold(pcie);
+}
+EXPORT_SYMBOL_GPL(apple_pcie_piodma_link_get);
+
+void apple_pcie_piodma_link_put(struct device *host_dev)
+{
+	struct apple_pcie *pcie;
+
+	if (!host_dev || host_dev->driver != &apple_pcie_driver.driver)
+		return;
+	pcie = apple_pcie_lookup(host_dev);
+	if (!pcie)
+		return;
+	apple_pcie_l1ss_release(pcie);
+}
+EXPORT_SYMBOL_GPL(apple_pcie_piodma_link_put);
+
 static int apple_pcie_prepare(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
@@ -10413,60 +10707,12 @@ static int apple_pcie_prepare(struct device *dev)
 	if (pcie && apple_pcie_s2r_reinit(pcie) &&
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
 	    pm_suspend_target_state != PM_SUSPEND_ON) {
-		struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
-
-		if (bridge && bridge->bus) {
-			struct apple_pcie_l1ss_walk walk = { .pcie = pcie };
-			struct apple_pcie_hib_rpm *rpm;
-			unsigned int tries;
-
-			/*
-			 * Pin runtime PM on all L1SS links and drain in-flight
-			 * runtime-PM callbacks outside PCI locks before reading
-			 * or clearing L1SS so a running runtime suspend cannot
-			 * snapshot temporary L1SS-disabled registers. Repeat if
-			 * hotplug adds a new L1SS link while PCI locks are dropped,
-			 * then keep pci_lock_rescan_remove() held into the clear walk.
-			 */
-			for (tries = 0; tries < 8; tries++) {
-				walk.added = false;
-				walk.err = 0;
-				pci_lock_rescan_remove();
-				pci_walk_bus(bridge->bus,
-					     apple_pcie_hib_rpm_pin_cb, &walk);
-				if (walk.err) {
-					pci_unlock_rescan_remove();
-					apple_pcie_hib_rpm_release(pcie);
-					apple_radio_complete(dev);
-					return walk.err;
-				}
-				if (!walk.added)
-					break;
-				pci_unlock_rescan_remove();
-				list_for_each_entry(rpm, &pcie->hib_l1ss_rpm,
-						    entry) {
-					if (!rpm->drained) {
-						pm_runtime_barrier(&rpm->pdev->dev);
-						rpm->drained = true;
-					}
-				}
-			}
-			if (walk.added) {
-				apple_pcie_hib_rpm_release(pcie);
-				apple_radio_complete(dev);
-				return -EBUSY;
-			}
-
-			pci_walk_bus(bridge->bus, apple_pcie_hib_disable_l1ss_cb, &walk);
-			if (walk.err) {
-				apple_pcie_hib_restore_l1ss_locked(pcie, true);
-				pci_unlock_rescan_remove();
-				apple_pcie_hib_rpm_release(pcie);
-				apple_radio_complete(dev);
-				return walk.err;
-			}
-			pci_unlock_rescan_remove();
+		ret = apple_pcie_l1ss_hold(pcie);
+		if (ret) {
+			apple_radio_complete(dev);
+			return ret;
 		}
+		pcie->hib_l1ss_held = true;
 	}
 	return 0;
 }
@@ -10486,9 +10732,9 @@ static void apple_pcie_complete(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 
-	if (pcie && apple_pcie_s2r_reinit(pcie)) {
-		apple_pcie_hib_restore_l1ss(pcie, false);
-		apple_pcie_hib_rpm_release(pcie);
+	if (pcie && pcie->hib_l1ss_held) {
+		pcie->hib_l1ss_held = false;
+		apple_pcie_l1ss_release(pcie);
 	}
 	apple_radio_complete(dev);
 }

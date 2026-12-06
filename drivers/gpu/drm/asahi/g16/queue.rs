@@ -42,7 +42,6 @@ use super::{
     fence::{InputFences, Syncs, Timeline},
     hw,
     job::{Job, Scheduler},
-    params,
     vm::{self, VmState},
     Gpu, Shared,
 };
@@ -213,10 +212,6 @@ impl Queue {
         if gpu.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
-        let vm_state = vm::lookup(gpu, &vm)?;
-        if vm_state.status.get() != 0 {
-            return Err(EIO);
-        }
         let credit = QueueCredit::acquire(&usage)?;
         let timeline = Timeline::new()?;
         let scheduler = Scheduler::new(&gpu.shared.dev)?;
@@ -237,6 +232,12 @@ impl Queue {
             GFP_KERNEL,
         )?;
         let proof = command::SpanProof::new_boxed()?;
+        // Bind an idle VM only after every fallible queue resource check and
+        // allocation has succeeded so a refused first queue leaves the VM idle.
+        let vm_state = vm::lookup(gpu, &vm)?;
+        if vm_state.status.get() != 0 {
+            return Err(EIO);
+        }
         Ok(Self {
             scheduler,
             state,
@@ -264,16 +265,8 @@ impl Queue {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        let parsed = if self.cfg.gpu_generation < 16 {
-            command::parse_stream_for(
-                bytes,
-                params::early_tiling(),
-                self.cfg.num_clusters,
-                self.cfg.gpu_generation,
-            )?
-        } else {
-            command::parse_stream(bytes, params::early_tiling())?
-        };
+        let parsed =
+            command::parse_stream(bytes, self.cfg.num_clusters, self.cfg.gpu_generation)?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
@@ -315,7 +308,7 @@ impl Queue {
                 .load(Ordering::Acquire),
             next_compute_uma_slot: &self.shared.next_compute_uma_slot,
             compute_uma_slot_users: &self.shared.compute_uma_slot_users,
-            expand_render_ext: self.shared.base_render_quarantined.load(Ordering::Acquire),
+            quarantined_render_mask: self.shared.quarantined_render_mask.load(Ordering::Acquire),
             quarantined_pb_mask: self.shared.quarantined_pb_mask.load(Ordering::Acquire),
             next_pb_slot: &self.shared.next_pb_slot,
             active_render_vms: &self.shared.active_render_vms,

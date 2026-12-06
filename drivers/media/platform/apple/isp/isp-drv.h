@@ -398,6 +398,7 @@ struct apple_isp {
 	u32 platform_id;
 	u32 temporal_filter;
 	u32 cam_connections_scheme;
+	bool center_stage;
 	struct isp_preset *presets;
 	int num_presets;
 	/* Read-only sensor configuration replies, cached before video registration. */

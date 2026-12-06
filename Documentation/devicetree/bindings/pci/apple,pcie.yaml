@@ -752,7 +752,7 @@ allOf:
                     properties:
                       reg:
                         minItems: 10
-                        maxItems: 18
+                        maxItems: 19
                       reg-names:
                         minItems: 10
                         items:
@@ -774,6 +774,7 @@ allOf:
                           - const: phy-ip
                           - const: intr2axi0
                           - const: intr2axi1
+                          - const: phy-block
                   else:
                     if:
                       properties:

@@ -23,6 +23,7 @@
 #include "dptx-service.h"
 #include "parser.h"
 #include "trace.h"
+#include "iomfb_m4.h"
 #include "t8132_ext_drm.h"
 
 #include "dptx-j700-training.h"
@@ -31,6 +32,10 @@ struct dcpdptx_connection_cmd {
 	__le32 unk;
 	__le32 target;
 } __attribute__((packed));
+
+/* The port's HPD level: group and command of the call, and its input. */
+#define DCPDPTX_HOTPLUG_GROUP	8
+#define DCPDPTX_HOTPLUG_CMD	8
 
 struct dcpdptx_hotplug_cmd {
 	u8 _pad0[16];
@@ -254,7 +259,24 @@ int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd,
 	if (hpd)
 		cmd.unk = cpu_to_le32(1);
 
-	ret = afk_service_call_timeout_len(service, 8, 8, &cmd, sizeof(cmd), 12,
+	/*
+	 * The same HPD level went unanswered and still waits in the firmware's
+	 * queue, with nothing of the port behind it. A copy would change nothing,
+	 * and keep a command slot until answered. A port whose Type-C SAFE state
+	 * is retried (dcp_typec_route_prepare()) repeats its HPD low, and would
+	 * take every slot: the port then refuses all its calls with -ENOSPC, the
+	 * HPD of the next display among them.
+	 */
+	if (afk_service_call_ring_unread(service, DCPDPTX_HOTPLUG_GROUP,
+					 DCPDPTX_HOTPLUG_CMD, &cmd, sizeof(cmd))) {
+		dev_warn_ratelimited(service->ep->dcp->dev,
+				     "set_hpd(%d): the same request is still unread, only rang again\n",
+				     hpd);
+		return -ETIMEDOUT;
+	}
+
+	ret = afk_service_call_timeout_len(service, DCPDPTX_HOTPLUG_GROUP,
+					   DCPDPTX_HOTPLUG_CMD, &cmd, sizeof(cmd), 12,
 					   &resp, sizeof(resp), 12, timeout_ms,
 					   &received);
 	if (ret)
@@ -1039,6 +1061,10 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 		if (dptxport_dual_pipe_alloc(service, data, data_size, reply,
 					     reply_size))
 			return 0;
+		if (dcp_is_t8132_ext(service->ep->dcp) &&
+		    iomfb_m4_peer_hints(service->ep->dcp, dptx->unit, data,
+					data_size, reply, reply_size) == 0)
+			return 0;
 		if (service->ep->dcp->fw_compat == DCP_FIRMWARE_V_27_0)
 			return dcp_peer_hints_v27(service->ep->dcp, dptx, data,
 						  data_size, reply, reply_size);
@@ -1120,19 +1146,12 @@ static int dptxport_prepare(struct apple_epic_service *service, const char *name
 	 * without a class.  Unit 0 is opened last, see dptxep_init_desktop().
 	 */
 	if (READ_ONCE(service->ep->compact)) {
-		bool rebind;
-
 		/* Bind by name: another service on this endpoint is not a port. */
 		if ((unit != 0 && unit != 1) || !name || strcmp(name, "dcpdptx-port-epic"))
 			return -EINVAL;
-		rebind = READ_ONCE(dcp->dptxport[unit].rebind_allowed);
-		if (!unit && !rebind)
+		if (!unit)
 			service->defer_start = true;
 		trace_dptxport_init(dcp, unit);
-		if (rebind) {
-			WRITE_ONCE(dcp->dptxport[unit].rebind_allowed, false);
-			return dptx_service_rebind(service, &dcp->dptxport[unit], unit);
-		}
 		return dptx_service_bind(service, &dcp->dptxport[unit], unit);
 	}
 

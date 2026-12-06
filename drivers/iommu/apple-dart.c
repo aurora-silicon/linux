@@ -3700,6 +3700,51 @@ static bool apple_dart_dma_window_aligned(u64 base, u64 last, u32 pgsize)
 	return IS_ALIGNED(base, pgsize) && IS_ALIGNED(~last, pgsize);
 }
 
+static bool apple_dart_dma_window_fits_32bit(u64 base, u64 size, u64 offset)
+{
+	u64 last, translated_last;
+
+	if (apple_dart_dma_window(base, size, &last))
+		return false;
+	if (check_add_overflow(last, offset, &translated_last))
+		return false;
+	return translated_last <= DMA_BIT_MASK(32);
+}
+
+static bool apple_dart_pciec_iova32(const struct device_node *np)
+{
+	u64 dma_range[2];
+	u64 dma_offset = 0;
+	int ret;
+
+	ret = of_property_read_u64(np, "apple,dma-offset", &dma_offset);
+	if (ret == -EINVAL)
+		dma_offset = 0;
+	else if (ret)
+		return false;
+
+	ret = of_property_read_u64_array(np, "apple,dma-range", dma_range, 2);
+	if (ret == -EINVAL)
+		return !dma_offset && of_machine_is_compatible("apple,t8112");
+	if (ret)
+		return false;
+
+	return apple_dart_dma_window_fits_32bit(dma_range[0], dma_range[1],
+						dma_offset);
+}
+
+static int apple_dart_pciec_clamp_doorbell(dma_addr_t dma_min,
+					   dma_addr_t *dma_max, u32 pgsize)
+{
+	dma_addr_t limit = SZ_4G - pgsize - 1;
+
+	if (*dma_max > limit)
+		*dma_max = limit;
+	if (dma_min > *dma_max)
+		return -EINVAL;
+	return 0;
+}
+
 static int __apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
 				      struct apple_dart_master_cfg *cfg)
 {
@@ -6274,35 +6319,120 @@ static bool apple_dart_np_is_iommu_of(const struct device_node *consumer,
 	return false;
 }
 
-/*
- * Whether @dart_np serves an available T8132 display processor compatible
- * with @compat (the internal apple,t8132-dcp or an external
- * apple,t8132-dcpext) that the boot loader handed over with its firmware
- * clocks (apple,clock-ids: the ADT's /arm-io/disp0 ones on dcp, its pipe's on
- * a dcpext): its firmware DART (the processor's iommus) or its display DART
- * (its PIODMA's). Those clocks are what the firmware-27 backend needs and what
- * tells its handoff from the M4 26.6.2 one, whose DARTs are borrowed. The
- * DART is keyed on what uses it, not on its address, the board or the
- * firmware build: a PMP DART is never named here, an idle main DCP (a Mac
- * mini's) is not handed over, and a dcpext left to the 26.6.2 firmware-ready
- * path gets no clocks.
- */
-static bool apple_dart_serves_t8132_dcp(const struct device_node *dart_np,
-					const char *compat)
-{
-	struct device_node *np, *child;
-	bool serves = false;
+enum apple_dart_t8132_dcp_role {
+	APPLE_DART_T8132_DCP_NONE,
+	APPLE_DART_T8132_DCP_INT_FW,
+	APPLE_DART_T8132_DCP_INT_DISP,
+	APPLE_DART_T8132_DCP_EXT_FW,
+	APPLE_DART_T8132_DCP_EXT_DISP,
+};
 
-	for_each_compatible_node(np, NULL, compat) {
-		if (serves || !of_device_is_available(np) ||
-		    !of_property_present(np, "apple,clock-ids"))
-			continue;
-		serves = apple_dart_np_is_iommu_of(np, dart_np);
-		for_each_child_of_node(np, child)
-			if (!serves && apple_dart_np_is_iommu_of(child, dart_np))
-				serves = true;
+enum apple_dart_t8132_dcp_mode {
+	APPLE_DART_T8132_DCP_MODE_NONE,
+	APPLE_DART_T8132_DCP_MODE_V27_MIRROR,
+	APPLE_DART_T8132_DCP_MODE_M4_BORROWED,
+	APPLE_DART_T8132_DCP_MODE_REFUSED,
+};
+
+/*
+ * Find the T8132 display processor (internal apple,t8132-dcp or external
+ * apple,t8132-dcpext) that names @dart_np in its own iommus (firmware DART)
+ * or in a child's iommus (PIODMA/display DART). Searches all nodes regardless
+ * of status so an un-handed-over or disabled display processor's DART is still
+ * recognized and left untouched without relying on hardcoded MMIO addresses.
+ * Returns a referenced owner node in *@owner_out when role != NONE.
+ */
+static enum apple_dart_t8132_dcp_role
+apple_dart_find_t8132_dcp(const struct device_node *dart_np,
+			  struct device_node **owner_out)
+{
+	static const struct {
+		const char *compat;
+		enum apple_dart_t8132_dcp_role fw;
+		enum apple_dart_t8132_dcp_role disp;
+	} types[] = {
+		{ "apple,t8132-dcp", APPLE_DART_T8132_DCP_INT_FW,
+		  APPLE_DART_T8132_DCP_INT_DISP },
+		{ "apple,t8132-dcpext", APPLE_DART_T8132_DCP_EXT_FW,
+		  APPLE_DART_T8132_DCP_EXT_DISP },
+	};
+	struct device_node *np, *child;
+
+	*owner_out = NULL;
+	for (unsigned int i = 0; i < ARRAY_SIZE(types); i++) {
+		for_each_compatible_node(np, NULL, types[i].compat) {
+			if (apple_dart_np_is_iommu_of(np, dart_np)) {
+				*owner_out = np;
+				return types[i].fw;
+			}
+			for_each_child_of_node(np, child) {
+				if (apple_dart_np_is_iommu_of(child, dart_np)) {
+					of_node_put(child);
+					*owner_out = np;
+					return types[i].disp;
+				}
+			}
+		}
 	}
-	return serves;
+	return APPLE_DART_T8132_DCP_NONE;
+}
+
+/*
+ * Decide how a T8132 display DART is handled purely from the handoff on its
+ * owning DCP node (@owner):
+ * - firmware-27 clocks (apple,clock-ids, with no explicit ready=0 refusal):
+ *   locked roots kept via fw_mirror (ordinary IOMMU domains);
+ * - M4 retained handoff (26.6.2 firmware with apple,t8132-dcp-firmware-ready=1
+ *   or absent marker for internal; 26.6.2 with apple,t8132-dcpext-firmware-ready=1
+ *   for external): borrowed live display tables (preserve_display);
+ * - anything else (disabled DCP, missing/refused handoff): leave untouched.
+ */
+static enum apple_dart_t8132_dcp_mode
+apple_dart_classify_t8132_dcp(enum apple_dart_t8132_dcp_role role,
+			      const struct device_node *owner)
+{
+	if (role == APPLE_DART_T8132_DCP_NONE)
+		return APPLE_DART_T8132_DCP_MODE_NONE;
+	if (!owner || !of_device_is_available(owner))
+		return APPLE_DART_T8132_DCP_MODE_REFUSED;
+	if (apple_t8132_dcp_v27_clocks_ready(owner))
+		return APPLE_DART_T8132_DCP_MODE_V27_MIRROR;
+	if (role == APPLE_DART_T8132_DCP_INT_FW ||
+	    role == APPLE_DART_T8132_DCP_INT_DISP) {
+		return apple_t8132_dcp_m4_ready(owner) ?
+			APPLE_DART_T8132_DCP_MODE_M4_BORROWED :
+			APPLE_DART_T8132_DCP_MODE_REFUSED;
+	}
+	return apple_t8132_dcpext_m4_ready(owner) ?
+		APPLE_DART_T8132_DCP_MODE_M4_BORROWED :
+		APPLE_DART_T8132_DCP_MODE_REFUSED;
+}
+
+/*
+ * Map an external T8132 DCP node to its ADT descriptor entry via its DT
+ * apple,dcp-index property (1 -> dcpext0, 2 -> dcpext1), falling back to the
+ * dcpext0/dcpext1 aliases if the index property is absent.
+ */
+static const struct dcp_adt_instance *
+apple_dart_t8132_ext_instance(const struct device_node *owner)
+{
+	u32 index;
+
+	if (!owner)
+		return NULL;
+	if (!of_property_read_u32(owner, "apple,dcp-index", &index) &&
+	    index >= 1 && index <= ARRAY_SIZE(dcp_adt_external))
+		return &dcp_adt_external[index - 1];
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(dcp_adt_external); i++) {
+		struct device_node *alias = of_find_node_by_path(dcp_adt_external[i].dcp);
+		bool match = alias == owner;
+
+		of_node_put(alias);
+		if (match)
+			return &dcp_adt_external[i];
+	}
+	return NULL;
 }
 
 /*
@@ -6335,121 +6465,99 @@ static int apple_dart_probe(struct platform_device *pdev)
 	bool tunneled = dev->of_node->parent &&
 			 of_node_name_prefix(dev->of_node->parent,
 					     "usb4-pcie-tunnel-");
-	bool j713_display, j713_dcpext, j713_dispext, j713_radio, t8132_dcp = false;
+	bool j713_display = false, j713_dcpext = false, j713_dispext = false;
+	bool j713_radio, t8132_dcp = false, t8132_dcpext = false;
+	bool dcp_fw_dart = false;
+	const struct dcp_adt_instance *dcp_instance = NULL;
 	bool cold_avd = of_device_is_compatible(dev->of_node, "apple,t8152-avd-dart");
 	bool cold_ane_gen3 = of_device_is_compatible(dev->of_node, "apple,t8152-ane-dart");
 	bool cold_isoc = of_device_is_compatible(dev->of_node, "apple,t8152-disp-isoc-dart");
-	bool t8132_dcpext = false;
 
 	/*
-	 * The M4 internal display DARTs are live: DCP firmware (SID23)
-	 * and the scanout/PIODMA frontend (SID0/SID16) keep using them.
-	 * Adopt them only when the internal DCP node carries the qualified
-	 * firmware handoff; leave them untouched otherwise.
+	 * Classify any T8132 display DART from the handoff of the DCP node
+	 * that references it (in its own iommus or its PIODMA child's iommus),
+	 * rather than from hardcoded MMIO addresses or global version checks.
 	 */
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	j713_display = res && !tunneled &&
-		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
-		(res->start == 0x30a300000ULL || res->start == 0x30a340000ULL);
-	/*
-	 * An internal DCP handed over with its firmware clocks runs the
-	 * firmware-27 backend, which DMAs through ordinary domains (RTKit and
-	 * IOMFB shared memory, PIODMA maps) as on T6041. Its two display DARTs
-	 * are then not borrowed: they keep their firmware's locked roots the way
-	 * T6041's do (fw_mirror below). The borrowed path admits only the 26.6.2
-	 * layout and reserves its whole SID23 window from generic DMA.
-	 */
-	t8132_dcp = res && !tunneled &&
-		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
-		apple_dart_serves_t8132_dcp(dev->of_node, "apple,t8132-dcp");
-	if (t8132_dcp)
-		j713_display = false;
-	/*
-	 * An external display processor handed over the same way (the J773g's
-	 * HDMI dcpext0, an Air's USB-C dcpext0 and dcpext1) runs the same
-	 * backend on its own firmware and display DARTs, through ordinary
-	 * domains: they keep their firmware's locked roots the same way
-	 * (fw_mirror below) and must be locked. Decided first, by the handoff
-	 * of the processor that names the DART, on any board and either
-	 * firmware path: such a DART is never a borrowed 26.6.2 one.
-	 */
-	t8132_dcpext = res && !tunneled &&
-		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
-		apple_dart_serves_t8132_dcp(dev->of_node, "apple,t8132-dcpext");
-	/* The borrowed 26.6.2 external DCP firmware DARTs (SID23) of dcpext0 and dcpext1. */
-	j713_dcpext = res && !tunneled && !t8132_dcpext && apple_t8132_firmware_path() &&
-		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
-		(res->start == 0x286340000ULL || res->start == 0x48a340000ULL);
-	/* The borrowed 26.6.2 external display DARTs (SID0/SID16) of dispext0 and dispext1. */
-	j713_dispext = res && !tunneled && !t8132_dcpext && apple_t8132_firmware_path() &&
-		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
-		(res->start == 0x286300000ULL || res->start == 0x48a300000ULL);
+	if (res && !tunneled &&
+	    of_device_is_compatible(dev->of_node, "apple,t8132-dart")) {
+		struct device_node *dcp_owner = NULL;
+		enum apple_dart_t8132_dcp_role role;
+		enum apple_dart_t8132_dcp_mode mode;
+
+		role = apple_dart_find_t8132_dcp(dev->of_node, &dcp_owner);
+		mode = apple_dart_classify_t8132_dcp(role, dcp_owner);
+
+		switch (mode) {
+		case APPLE_DART_T8132_DCP_MODE_NONE:
+			break;
+		case APPLE_DART_T8132_DCP_MODE_V27_MIRROR:
+			if (role == APPLE_DART_T8132_DCP_INT_FW ||
+			    role == APPLE_DART_T8132_DCP_INT_DISP)
+				t8132_dcp = true;
+			else
+				t8132_dcpext = true;
+			break;
+		case APPLE_DART_T8132_DCP_MODE_M4_BORROWED:
+			if (role == APPLE_DART_T8132_DCP_INT_FW ||
+			    role == APPLE_DART_T8132_DCP_INT_DISP) {
+				if (!IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)) {
+					of_node_put(dcp_owner);
+					return dev_err_probe(dev, -EOPNOTSUPP,
+						"retained T8132 display requires CONFIG_APPLE_DART_J713_DCP=y\n");
+				}
+				j713_display = true;
+				dcp_fw_dart = role == APPLE_DART_T8132_DCP_INT_FW;
+				dcp_instance = &dcp_adt_internal;
+			} else {
+				if (role == APPLE_DART_T8132_DCP_EXT_DISP) {
+					struct platform_device *owner_dev =
+						of_find_device_by_node(dcp_owner);
+					/*
+					 * Probed at boot in the loader's state. Not once the
+					 * dcpext's driver has its session: its firmware may
+					 * have the DART off.
+					 */
+					bool session = owner_dev &&
+						device_is_bound(&owner_dev->dev);
+
+					if (owner_dev)
+						put_device(&owner_dev->dev);
+					if (session) {
+						of_node_put(dcp_owner);
+						dev_info(dev, "External DCP session already running: display DART left untouched\n");
+						return -ENODEV;
+					}
+				}
+				dcp_instance = apple_dart_t8132_ext_instance(dcp_owner);
+				if (!IS_ENABLED(CONFIG_APPLE_DART_J713_DCP) || !dcp_instance) {
+					of_node_put(dcp_owner);
+					dev_info(dev, "Leaving inherited external display DART untouched\n");
+					return -ENODEV;
+				}
+				if (role == APPLE_DART_T8132_DCP_EXT_FW) {
+					j713_dcpext = true;
+					dcp_fw_dart = true;
+				} else {
+					j713_dispext = true;
+				}
+			}
+			break;
+		case APPLE_DART_T8132_DCP_MODE_REFUSED:
+			of_node_put(dcp_owner);
+			if (role == APPLE_DART_T8132_DCP_INT_FW ||
+			    role == APPLE_DART_T8132_DCP_INT_DISP)
+				dev_info(dev, "Leaving inherited display DART untouched\n");
+			else
+				dev_info(dev, "Leaving inherited external display DART untouched\n");
+			return -ENODEV;
+		}
+		of_node_put(dcp_owner);
+	}
 	/* The radio DART's fault interrupt is not described by the loader. */
 	j713_radio = res && !tunneled && apple_t8132_managed_radio() &&
 		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
 		res->start == 0x490000000ULL;
-	if (j713_display) {
-		struct device_node *owner = of_find_node_by_path("dcp");
-		bool handed_over = owner &&
-			of_device_is_available(owner) &&
-			of_device_is_compatible(owner, "apple,t8132-dcp") &&
-			apple_dart_dcp_firmware(owner);
-
-		of_node_put(owner);
-		if (!handed_over) {
-			dev_info(dev, "Leaving inherited display DART untouched\n");
-			return -ENODEV;
-		}
-		if (!IS_ENABLED(CONFIG_APPLE_DART_J713_DCP))
-			return dev_err_probe(dev, -EOPNOTSUPP,
-					     "retained T8132 display requires CONFIG_APPLE_DART_J713_DCP=y\n");
-	}
-	if (j713_dcpext) {
-		/* Its block is powered only if the loader handed the DCP over. */
-		struct device_node *owner =
-			of_find_node_by_path(res->start == 0x48a340000ULL ? "dcpext1" : "dcpext0");
-		u32 ready = 0;
-		bool handed_over = owner &&
-			!of_property_read_u32(owner, "apple,t8132-dcpext-firmware-ready", &ready) &&
-			ready == 1;
-
-		of_node_put(owner);
-		if (!IS_ENABLED(CONFIG_APPLE_DART_J713_DCP) || !handed_over) {
-			dev_info(dev, "Leaving inherited external display DART untouched\n");
-			return -ENODEV;
-		}
-	}
-	if (j713_dispext) {
-		/*
-		 * Its block shares the DCP's CPU domain, powered only if the
-		 * loader handed the DCP over.
-		 */
-		struct device_node *owner =
-			of_find_node_by_path(res->start == 0x48a300000ULL ? "dcpext1" : "dcpext0");
-		u32 ready = 0;
-		bool handed_over = owner &&
-			!of_property_read_u32(owner, "apple,t8132-dcpext-firmware-ready", &ready) &&
-			ready == 1;
-
-		struct platform_device *owner_dev = owner ? of_find_device_by_node(owner) : NULL;
-		/*
-		 * Probed at boot in the loader's state. Not once the dcpext's
-		 * driver has its session: its firmware may have the DART off.
-		 */
-		bool session = owner_dev && device_is_bound(&owner_dev->dev);
-
-		if (owner_dev)
-			put_device(&owner_dev->dev);
-		of_node_put(owner);
-		if (session) {
-			dev_info(dev, "External DCP session already running: display DART left untouched\n");
-			return -ENODEV;
-		}
-		if (!IS_ENABLED(CONFIG_APPLE_DART_J713_DCP) || !handed_over) {
-			dev_info(dev, "Leaving inherited external display DART untouched\n");
-			return -ENODEV;
-		}
-	}
 
 	/* Its registers answer only once its client is up */
 	if (!apple_dart_is_available(dev->of_node))
@@ -6538,12 +6646,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 	}
 	spin_lock_init(&dart->pm_gate_lock);
 	init_waitqueue_head(&dart->pm_wq);
-	if (j713_dcpext)
-		dart->dcp_instance = &dcp_adt_external[res->start == 0x48a340000ULL];
-	else if (j713_dispext)
-		dart->dcp_instance = &dcp_adt_external[res->start == 0x48a300000ULL];
-	else if (j713_display)
-		dart->dcp_instance = &dcp_adt_internal;
+	dart->dcp_instance = dcp_instance;
 	if (tunneled) {
 		pd_np = of_parse_phandle(dev->of_node, "power-domains", 0);
 		if (pd_np) {
@@ -6720,15 +6823,15 @@ static int apple_dart_probe(struct platform_device *pdev)
 		 * pages, a 32-bit IOVA, a 36-bit PA and as many streams as its
 		 * register block describes.
 		 *
-		 * The T8110 PCIe-C DARTs on T8112 (M2) are 32-bit IOVA spaces
-		 * (vm-base 0, vm-size 4 GiB in the ADT; M3 and later start at
-		 * 1 TiB + 2 MiB).  A four-level, 42-bit table there leaves
-		 * every upstream DMA read to be Completer-Aborted without a
-		 * DART fault.  Use the three-level, 32-bit profile on T8112.
-		 * T600x (M1 Pro/Max/Ultra) also has 32-bit PCIe-C DARTs, but
-		 * needs its t600x-pciec.dtsi apple,dma-range updated in the
-		 * same change so the DT window does not override the MSI
-		 * doorbell clamp.
+		 * The T8110 PCIe-C DARTs on T8112 (M2) and T600x (M1
+		 * Pro/Max/Ultra) are 32-bit IOVA spaces (vm-base 0, vm-size
+		 * <= 4 GiB in the ADT; T602x aliases at 1 TiB via
+		 * apple,dma-offset, and M3 and later start at 1 TiB + 2 MiB).
+		 * A four-level, 42-bit table there leaves every upstream DMA
+		 * read to be Completer-Aborted without a DART fault.  Select
+		 * the three-level, 32-bit profile when the DT's DMA window
+		 * (with any apple,dma-offset) fits within 32 bits, or when
+		 * apple,dma-range is omitted on a legacy T8112 DT.
 		 */
 		if (dart->cold_gen3_pcie) {
 			dart->pgsize = SZ_16K;
@@ -6739,7 +6842,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 			dart->four_level = false;
 			dart->version = 0x300;
 		} else if (dart->hw->type == DART_T8110) {
-			bool iova32 = of_machine_is_compatible("apple,t8112");
+			bool iova32 = apple_dart_pciec_iova32(dev->of_node);
 
 			dart->pgsize = 1 << DART_PCIEC_PAGE_SHIFT;
 			dart->supports_bypass = true;
@@ -6815,13 +6918,6 @@ params_done:
 	dart->dma_min = 0;
 	dart->dma_max = DMA_BIT_MASK(dart->ias);
 	dart->dma_offset = 0;
-	/*
-	 * A 32-bit PCIe-C DART shares bus space with the host bridge's MSI
-	 * doorbell at 0xfffff000: an endpoint write there is an MSI, not DMA.
-	 * Keep the last page out of the IOVA space, as the ADT does.
-	 */
-	if (tunneled && dart->ias == 32)
-		dart->dma_max = SZ_4G - dart->pgsize - 1;
 
 	ret = of_property_read_u64_array(dev->of_node, "apple,dma-range", dma_range, 2);
 	if (ret == -EINVAL) {
@@ -6846,6 +6942,20 @@ params_done:
 		}
 		dev_dbg(&pdev->dev, "Limiting DMA range to %pad..%pad\n",
 			 &dart->dma_min, &dart->dma_max);
+	}
+
+	/*
+	 * A 32-bit PCIe-C DART shares bus space with the host bridge's MSI
+	 * doorbell at 0xfffff000: an endpoint write there is an MSI, not DMA.
+	 * Keep the last page out of the IOVA space even if apple,dma-range
+	 * spans all 4 GiB.
+	 */
+	if (tunneled && dart->ias == 32) {
+		ret = apple_dart_pciec_clamp_doorbell(dart->dma_min,
+						      &dart->dma_max,
+						      dart->pgsize);
+		if (ret)
+			goto err_clk_disable;
 	}
 
 	ret = of_property_read_u64(dev->of_node, "apple,dma-offset",
@@ -7103,7 +7213,7 @@ params_done:
 		}
 		dev_info(dev, "%s display DART version %04x, locked %d\n",
 			 apple_dart_board(), dart->version, dart->locked);
-		ret = res->start == 0x30a340000ULL || j713_dcpext ?
+		ret = dcp_fw_dart ?
 			apple_dart_dcp_prepare(dart) :
 			dart->dispext ? apple_dart_dispext_prepare(dart) :
 			apple_dart_frontend_prepare(dart);
@@ -8370,10 +8480,12 @@ static __maybe_unused int apple_dart_resume_noirq(struct device *dev)
 		return pm_runtime_force_resume(dev);
 
 	/*
-	 * After a real sleep a DART clocked by its host's port reads nothing until the host
-	 * sets the port up again. Gate it, so that nothing touches it, until then.
+	 * After a real sleep (or s2idle that lowered APCIe) a DART clocked by its
+	 * host's port reads nothing until the host sets the port up again. Gate it,
+	 * so that nothing touches it, until then.
 	 */
-	if (dart->host_resumes && pm_resume_via_firmware()) {
+	if (dart->host_resumes &&
+	    (pm_resume_via_firmware() || apple_sleep_s2idle_apcie_lowered())) {
 		scoped_guard(spinlock_irqsave, &dart->lock)
 			WRITE_ONCE(dart->commands_gated, true);
 		return pm_runtime_force_resume(dev);

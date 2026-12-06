@@ -462,7 +462,9 @@ pub(crate) mod t6030 {
             save: 0x20000,
             restore: 0x14000,
         }),
-        supports_render_scs: false,
+        // Measured on the J516s (18 cores, 27.2): vertex, geometry and fragment ray queries and
+        // 400 acceleration-structure cases with render scratch, no fault or recovery.
+        supports_render_scs: true,
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
     };
@@ -1224,12 +1226,14 @@ pub(crate) mod client {
     // pack at a 40 MiB stride from 0x7080000000 up to the SCS compute records (0x70b8000000),
     // clear of [`DYNAMIC`] and [`SCS_POOLS`] and leaving 7.25 MiB guard above each unit's
     // 32.75 MiB footprint (`0x20c0000`). Every alias is inside Mesa's reserved hole.
-    pub(crate) const EXT_COMPUTE_STRIDE: u64 = 0x02800000;
+    pub(crate) const EXT_COMPUTE_POOL_STRIDE: u64 = 0x02100000;
+    pub(crate) const EXT_COMPUTE_REC_BASE: u64 = 0x70b4000000;
+    pub(crate) const EXT_COMPUTE_REC_STRIDE: u64 = 0x00100000;
     pub(crate) const fn compute_base(k: u64) -> u64 {
         if k < 2 {
             0x7001000000 + k * 0x04000000
         } else {
-            0x7080000000 + (k - 2) * EXT_COMPUTE_STRIDE
+            0x7080000000 + (k - 2) * EXT_COMPUTE_POOL_STRIDE
         }
     }
     pub(crate) const fn compute_pool(k: u64) -> u64 {
@@ -1242,13 +1246,25 @@ pub(crate) mod client {
         compute_base(k) + 0x2020000
     }
     pub(crate) const fn compute_preempt(k: u64) -> u64 {
-        compute_base(k) + 0x2030000
+        if k < 2 {
+            compute_base(k) + 0x2030000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE
+        }
     }
     pub(crate) const fn compute_aux(k: u64) -> u64 {
-        compute_base(k) + 0x2040000
+        if k < 2 {
+            compute_base(k) + 0x2040000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x10000
+        }
     }
     pub(crate) const fn compute_context(k: u64) -> u64 {
-        compute_base(k) + 0x2080000
+        if k < 2 {
+            compute_base(k) + 0x2080000
+        } else {
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x40000
+        }
     }
     pub(crate) const WORK_PAGE: u64 = 0x7000100000;
     pub(crate) const WORK_OFF: u64 = 0;
@@ -1301,17 +1317,23 @@ pub(crate) mod client {
     }
     /// Kernel-placed client objects (PB page lists, `Objects::alloc_dynamic_client`).
     pub(crate) const DYNAMIC: Range<u64> = 0x7040000000..0x7060000000;
-    /// SCS pool windows, after [`DYNAMIC`] and up to the CT window: each holds one
-    /// SCS-capable UMA pool and, right after it, its freelist (`rt::window_bytes`). Windows 0
-    /// and 1 are the SCS compute units', 2 and 3 the SCS render allocators'.
+    /// SCS pool windows: each holds one SCS-capable UMA pool and, right after it, its freelist
+    /// (`rt::window_bytes`). The SCS compute units' two windows follow [`DYNAMIC`] up to the CT
+    /// window, the SCS render allocators' two follow the PB heap window
+    /// ([`SCS_RENDER_POOLS`]).
     pub(crate) const SCS_POOLS: u64 = 0x7060000000;
-    pub(crate) const SCS_POOL_WINDOW: u64 = 0x8000000;
-    pub(crate) const SCS_POOL_WINDOWS: u64 = 4;
+    /// One window holds a render pool for both stages of Mesa's ray-query layout
+    /// (`0x0130000060010070`, 989 pages per core) on the most cores of a configuration that
+    /// takes render scratch: the T6030's 20 core slots need 95 rows (190 MiB) and the 4-MiB
+    /// freelist. Two windows fit before the CT window, and two between the PB heap window and
+    /// the context-0 work range of lower aliases (0x70f1000000, `Objects::alloc_private_in`).
+    pub(crate) const SCS_POOL_WINDOW: u64 = 0x10000000;
+    pub(crate) const SCS_RENDER_POOLS: u64 = PB_HEAP + PB_HEAP_SIZE;
     pub(crate) const fn scs_compute_pool(k: u64) -> u64 {
         SCS_POOLS + k * SCS_POOL_WINDOW
     }
     pub(crate) const fn scs_render_pool(k: u64) -> u64 {
-        SCS_POOLS + (2 + k) * SCS_POOL_WINDOW
+        SCS_RENDER_POOLS + k * SCS_POOL_WINDOW
     }
     /// Offsets of a render allocator's records from its state.
     pub(crate) const RENDER_LIST_OFF: u64 = render_list(0) - render_state(0);
@@ -1321,7 +1343,6 @@ pub(crate) mod client {
     pub(crate) const fn pb_heap(k: u64) -> u64 {
         PB_HEAP + k * PB_HEAP_SIZE
     }
-    pub(crate) const PB_BLOCK_LIST: u64 = 0x70e0000000;
     pub(crate) const PB_PAGE_LIST: u64 = 0x7012040000;
     pub(crate) const PB_PAGE_LIST_SIZE: u64 = 0x8000;
 
@@ -1400,9 +1421,9 @@ pub(crate) mod sizes {
     /// `notifier`, `threshold`, `job_list`) and completion event (`work::compute::EVENTS`) so
     /// concurrent compute VMs lease disjoint workqueues instead of mixing ASIDs in one active
     /// `qinfo`. Pipe 0 exclusively owns `0..PIPE1_COMPUTE_START` for base-only and SCS VMs;
-    /// secondary pipes `1..COMPUTE_PIPES` share `PIPE1_COMPUTE_START..COMPUTE_UNITS` (18 units
-    /// for 7 secondary pipes, leaving 11 active units beyond the 7 undisplaced retired leases).
-    pub(crate) const COMPUTE_PIPES: usize = 8;
+    /// secondary pipes `1..COMPUTE_PIPES` share `PIPE1_COMPUTE_START..COMPUTE_UNITS` (58 units
+    /// for 15 secondary pipes, leaving 43 active units beyond the 15 undisplaced retired leases).
+    pub(crate) const COMPUTE_PIPES: usize = 16;
     /// Maximum concurrent compute pipes one VM may occupy at once, preserving the render
     /// ring-entry bound (`MAX_RENDER_RING_ENTRIES = 5`) since cross-VM render/compute drains.
     pub(crate) const MAX_VM_COMPUTE_PIPES: usize = 2;
@@ -1480,7 +1501,7 @@ pub(crate) mod sizes {
     /// queue/recovery capacities: `47` in-flight passes consume at most `47 * 4 = 188` entries of
     /// each 256-entry TA/FS work ring (`QUEUE_CAP = 256`, 255 usable, ring cap `63`), use
     /// per-allocator hardware UMA slots `RENDER_UMA_SLOT + slot` (`33..38`, strictly inside the
-    /// firmware render slot range `33..64`), post at most `FLIGHTS = 32` `SubmitRecord`s (vs
+    /// firmware render slot range `33..64`), post at most `FLIGHTS = 64` `SubmitRecord`s (vs
     /// `AHEAD_RECORDS = 128` / `RING_SLOTS = 256`), and stay far below the firmware recovery
     /// `snapshot_entries = 448` limit.
     pub(crate) const RENDER_SLOTS: usize = 48;
@@ -1509,15 +1530,18 @@ pub(crate) mod sizes {
     pub(crate) const PB_GROW_STEP: u32 = 10;
     /// Published prefixes at most. Warm render commands may pipeline across VMs on disjoint
     /// hardware UMA slots, compute only behind its own VM's work, while cold `InitBM` renders
-    /// and recovery paths drain.
-    pub(crate) const FLIGHTS: usize = 32;
-    /// Retained compute units per VM at most; each unit owns its own hardware UMA slot
-    /// (`COMPUTE_UMA_SLOT + index`, fitting in `1..RENDER_UMA_SLOT = 33`). A unit is reused
-    /// only after a later publication retired (it displaced the unit), so `n` units keep up to
-    /// `n - 1` compute commands in flight (`23 * 2 = 46` entries of the 256-entry compute work
-    /// ring `QUEUE_CAP`, well inside `AHEAD_RECORDS = 128`, `RING_SLOTS = 256`, and recovery
-    /// `snapshot_entries = 448`).
-    pub(crate) const COMPUTE_UNITS: usize = 24;
+    /// and recovery paths drain. Bounded by channel ahead limit (`AHEAD_RECORDS = 128`).
+    pub(crate) const FLIGHTS: usize = 64;
+    /// Retained compute units per VM at most. Non-SCS compute VMs share one UMA descriptor,
+    /// pool, and hardware UMA slot (`1..=32`) across all units, so unit count is bounded by
+    /// the 26B123 compute work ring (`(COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < 256`,
+    /// `63 * 3 = 189 < 256`), the `u64` slot mask (`<= 64`), `SCHEDULER_CREDITS = 64`, and
+    /// recovery `snapshot_entries = 448`. With `COMPUTE_PIPES = 16` holding up to 16
+    /// undisplaced retired owners, 64 units leave 48 reusable units (3 per VM at 16 processes).
+    pub(crate) const COMPUTE_UNITS: usize = 64;
+    /// Disjoint per-VM client VA windows for `SharedComputeUma` pool/freelist/list allocation
+    /// (2 base windows + 24 extension windows below `EXT_COMPUTE_REC_BASE`).
+    pub(crate) const COMPUTE_UMA_WINDOWS: usize = 26;
     /// Device-wide hardware compute UMA manager slots (`COMPUTE_UMA_SLOT..RENDER_UMA_SLOT`,
     /// slots `1..=32`). Non-SCS compute VMs share one UMA descriptor, pool, and hardware slot
     /// across all of their compute units and pipes so firmware skips UMA teardown and rebind
@@ -1525,18 +1549,21 @@ pub(crate) mod sizes {
     pub(crate) const COMPUTE_UMA_SLOTS: usize =
         (super::engine::RENDER_UMA_SLOT - super::engine::COMPUTE_UMA_SLOT) as usize;
     const _: () = assert!(COMPUTE_UMA_SLOTS == 32);
-    const _: () = assert!(COMPUTE_UNITS >= 2);
+    const _: () = assert!(COMPUTE_UNITS >= 2 && COMPUTE_UNITS <= 64);
     const _: () = assert!((COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < QUEUE_CAP as usize);
+    const _: () =
+        assert!(super::client::compute_list(2) + 0x4000 <= super::client::compute_base(3));
     const _: () = assert!(
-        super::client::compute_context(2) + 0x40000 <= super::client::compute_base(3)
+        super::client::compute_base(COMPUTE_UMA_WINDOWS as u64)
+            <= super::client::EXT_COMPUTE_REC_BASE
     );
+    const _: () =
+        assert!(super::client::compute_context(2) + 0x40000 <= super::client::compute_preempt(3));
     const _: () = assert!(
-        super::client::compute_base(COMPUTE_UNITS as u64) <= super::client::PB_HEAP
+        super::client::compute_context(COMPUTE_UNITS as u64 - 1) + 0x40000
+            <= super::client::scs_compute_records(0)
     );
-    const _: () = assert!(
-        super::engine::COMPUTE_UMA_SLOT + (COMPUTE_UNITS as u32)
-            <= super::engine::RENDER_UMA_SLOT
-    );
+    const _: () = assert!(SCS_COMPUTE_UNITS <= COMPUTE_UMA_SLOTS);
     /// SCS-capable compute units per VM, bound dynamically to healthy compute ledger indices
     /// (and UMA slots) preferring pipe-0-exclusive indices `0..PIPE1_COMPUTE_START`.
     pub(crate) const SCS_COMPUTE_UNITS: usize = 2;
@@ -1551,11 +1578,10 @@ pub(crate) mod sizes {
     /// Bytes of a base UMA pool (its seeds of 4 KiB).
     pub(crate) const POOL_BYTES: u64 = 0x2000000;
     const _: () = assert!(
-        super::client::compute_base(COMPUTE_UNITS as u64) <= super::client::scs_compute_records(0)
-            && super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64 - 1)
-                + super::client::COMPUTE_CONTEXT_OFF
-                + 0x40000
-                <= super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
+        super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64 - 1)
+            + super::client::COMPUTE_CONTEXT_OFF
+            + 0x40000
+            <= super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
             && super::client::scs_compute_records(SCS_COMPUTE_UNITS as u64)
                 <= super::client::PB_HEAP
             && super::client::WORK_PAGE
@@ -1572,16 +1598,15 @@ pub(crate) mod sizes {
                 + 0x4000
                 <= super::client::render_base(BASE_PB_SLOTS as u64)
     );
-    // One window per SCS compute unit and render allocator, between the dynamic range and the
-    // CT window.
+    // One window per SCS compute unit, between the dynamic range and the CT window, and one per
+    // SCS render allocator, after the PB heap window in the client aperture (the ray-tracing host
+    // test checks they end below the context-0 work range of lower aliases).
     const _: () = assert!(
         super::client::DYNAMIC.end <= super::client::scs_compute_pool(0)
-            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64)
-                == super::client::scs_render_pool(0)
+            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64) <= super::client::CT
+            && super::client::pb_heap(1) <= super::client::scs_render_pool(0)
             && super::client::scs_render_pool(BASE_PB_SLOTS as u64)
-                == super::client::SCS_POOLS
-                    + super::client::SCS_POOL_WINDOWS * super::client::SCS_POOL_WINDOW
-            && super::client::scs_render_pool(BASE_PB_SLOTS as u64) <= super::client::CT
+                <= super::client::CLIENT_APERTURE.end
             && super::client::pass_base(RENDER_SLOTS as u64) <= super::client::DYNAMIC.start
     );
     /// Maximum jobs folded into one barrier-free compute horizon prefix.

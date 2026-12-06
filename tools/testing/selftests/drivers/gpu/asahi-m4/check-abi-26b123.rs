@@ -706,7 +706,7 @@ fn main() {
         assert_eq!((r32(&pb, 0x0c), r32(&pb, 0x10)), (3, 3));
     }
     assert!(backend_hw::t8132::CONFIG.supports_render_scs);
-    assert!(!backend_hw::t6030::CONFIG.supports_render_scs);
+    assert!(backend_hw::t6030::CONFIG.supports_render_scs);
     t6031_is_refused();
     ring_test::check(wire::G15S_26B123.tx, 2, 5);
     g15s_26b123();

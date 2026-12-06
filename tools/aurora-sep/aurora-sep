@@ -326,7 +326,8 @@ def status(live=True):
         r.add(PASS if restore in ("restored", "empty") else (WARN if restore == "unknown" else FAIL),
               "restore", restore, {"restored": "enrolled fingerprints restored",
                                    "empty": "no fingerprint enrolled",
-                                   "unproven": "fingerprints listed but not proven: matching refused"}.get(restore, ""))
+                                   "unproven": "fingerprints listed but not proven: matching refused",
+                                   "refused": "stored enrolment refused by the enclave: enrol again"}.get(restore, ""))
     if match is not None:
         r.add({"usable": PASS, "unverified": PASS, "blocked": FAIL}.get(match, WARN),
               "matching", match,
