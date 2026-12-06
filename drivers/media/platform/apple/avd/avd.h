@@ -476,6 +476,9 @@ int avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame,
 int avd_av1_check_tile_info(struct device *dev,
 			    const struct v4l2_ctrl_av1_sequence *seq,
 			    const struct v4l2_ctrl_av1_frame *frame);
+int avd_av1_kunit_preamble_addrs(u32 dst_len, dma_addr_t y_out,
+				 dma_addr_t *color, dma_addr_t *probs_out,
+				 dma_addr_t *seg);
 int avd_h264_validate_sps_fmt(struct avd_ctx *ctx,
 			      const struct v4l2_ctrl_h264_sps *sps);
 int avd_h264_validate_sps(struct avd_ctx *ctx,
