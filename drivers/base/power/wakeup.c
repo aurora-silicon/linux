@@ -35,7 +35,7 @@ static DEFINE_RAW_SPINLOCK(wakeup_irq_lock);
 /* If greater than 0 and the system is suspending, terminate the suspend. */
 static atomic_t pm_abort_suspend __read_mostly;
 
-/* The suspend in progress can no longer be aborted, see pm_wakeup_hold(). */
+/* The suspend in progress can no longer be aborted, see pm_wakeup_hold(). Under events_lock. */
 static bool pm_wakeup_held __read_mostly;
 
 /*
@@ -863,23 +863,22 @@ void pm_print_active_wakeup_sources(void)
 }
 EXPORT_SYMBOL_GPL(pm_print_active_wakeup_sources);
 
-/**
- * pm_wakeup_pending - Check if power transition in progress should be aborted.
- *
- * Compare the current number of registered wakeup events with its preserved
- * value from the past and return true if new wakeup events have been registered
- * since the old value was stored.  Also return true if the current number of
- * wakeup events being processed is different from zero.
+/*
+ * pm_wakeup_pending(), and with @release a hold let go of first, under the
+ * same events_lock: no check on another CPU comes between the two.
  */
-bool pm_wakeup_pending(void)
+static bool __pm_wakeup_pending(bool release)
 {
 	unsigned long flags;
 	bool ret = false;
 
-	if (READ_ONCE(pm_wakeup_held))
-		return false;
-
 	raw_spin_lock_irqsave(&events_lock, flags);
+	if (pm_wakeup_held != release) {
+		/* Held: nothing is pending yet. Not held: nothing to let go of. */
+		raw_spin_unlock_irqrestore(&events_lock, flags);
+		return false;
+	}
+	pm_wakeup_held = false;
 	if (events_check_enabled) {
 		unsigned int cnt, inpr;
 
@@ -895,6 +894,19 @@ bool pm_wakeup_pending(void)
 	}
 
 	return ret || atomic_read(&pm_abort_suspend) > 0;
+}
+
+/**
+ * pm_wakeup_pending - Check if power transition in progress should be aborted.
+ *
+ * Compare the current number of registered wakeup events with its preserved
+ * value from the past and return true if new wakeup events have been registered
+ * since the old value was stored.  Also return true if the current number of
+ * wakeup events being processed is different from zero.
+ */
+bool pm_wakeup_pending(void)
+{
+	return __pm_wakeup_pending(false);
 }
 EXPORT_SYMBOL_GPL(pm_wakeup_pending);
 
@@ -926,24 +938,29 @@ void pm_system_cancel_wakeup(void)
  * .finish, before it decides whether the wake may stay dark, and again after
  * .end.
  *
- * The flag is not under events_lock. The platform lets go in .enter, with the
- * other CPUs offline and interrupts off, so no check on another CPU comes
- * between its release and its own check; or on a path where the suspend has
- * already failed, and the wake is a full one anyway. A check on another CPU
- * that still reads it held just after the release returns false, as it would
- * have while held; the event stays registered for the next check.
- * After letting go, the platform calls pm_wakeup_pending() itself, on the same
- * CPU, to see what came meanwhile.
+ * The flag is under events_lock, and letting go checks for wakeup events under
+ * the same lock, so a pm_wakeup_pending() on another CPU can't take in between
+ * what came while they were held: the check is returned to the one letting go.
  *
  * Context: Any context, interrupts disabled included.
+ * Return: When letting go of a hold, what pm_wakeup_pending() returns at that
+ * point. Otherwise false.
  */
-void pm_wakeup_hold(bool hold)
+bool pm_wakeup_hold(bool hold)
 {
-	if (hold && WARN_ON_ONCE(pm_suspend_target_state != PM_SUSPEND_MEM &&
-				 pm_suspend_target_state != PM_SUSPEND_STANDBY))
-		return;
+	unsigned long flags;
 
-	WRITE_ONCE(pm_wakeup_held, hold);
+	if (!hold)
+		return __pm_wakeup_pending(true);
+
+	if (WARN_ON_ONCE(pm_suspend_target_state != PM_SUSPEND_MEM &&
+			 pm_suspend_target_state != PM_SUSPEND_STANDBY))
+		return false;
+
+	raw_spin_lock_irqsave(&events_lock, flags);
+	pm_wakeup_held = true;
+	raw_spin_unlock_irqrestore(&events_lock, flags);
+	return false;
 }
 
 void pm_wakeup_clear(unsigned int irq_number)
