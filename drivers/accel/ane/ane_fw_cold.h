@@ -361,4 +361,10 @@ int ane_fw_staged_runtime_resume(struct device *dev);
 void ane_fw_staged_start(void);
 bool ane_fw_staged_exit(void);
 
+struct apple_ane_peer;
+struct device *ane_fw_cold_peer_find(struct device_node *np);
+int ane_fw_cold_peer_attach(struct device *dev, const struct apple_ane_peer *peer,
+			    phys_addr_t *doorbell, u32 *doorbell_value);
+void ane_fw_cold_peer_detach(struct device *dev);
+
 #endif /* __ANE_FW_COLD_H__ */
