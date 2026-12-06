@@ -11,7 +11,7 @@ use core::{cell::RefCell, sync::atomic::{AtomicBool, AtomicU8, Ordering}};
 pub(crate) struct Completion;
 #[vtable]
 impl FenceOps for Completion {
-    fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("asahi")}
+    fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("aurora")}
     fn get_timeline_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("m3-native")}
 }
 pub(crate) struct Destination {
