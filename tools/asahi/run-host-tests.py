@@ -753,7 +753,8 @@ ASAHI_TESTS = {
         '--mutation', ['submit-unreserved', 'late-reserve', 'window-replaced', 'blocks-after-window', 'count-cap',
                        'rearm-anywhere', 'pool-drops-window', 'pages-before-window', 'misc-in-pools',
                        'window-in-band', 'band-over-window', 'create-reserves', 'unbudgeted-owner',
-                       'budget-replaced', 'window-kept-at-close'], []),
+                       'budget-replaced', 'window-kept-at-close',
+                       'window-kept-unpublished'], []),
     'asahi-drop-mappings-cleanup-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(

@@ -657,7 +657,8 @@ impl Context {
     }
     /// Its queue closed before the firmware saw this context, and nothing of the queue can
     /// publish any more. Returns the finite identities no firmware record can name: the
-    /// execution identity, the QoS ID and an unused render identity. A published context
+    /// execution identity, the QoS ID, an unused render identity and its render pool window. A
+    /// published context
     /// returns its own once its scheduler release is consumed. Either way they do not wait
     /// for the context's last reference, which a cancelled job keeps until its inputs signal.
     pub(crate) fn release_unpublished(&self) {
@@ -667,6 +668,7 @@ impl Context {
         self.release_execution();
         self.qos.give_back();
         self.release_render_id();
+        self.release_render_window();
     }
     /// `other` runs in this context's shared execution context.
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {
