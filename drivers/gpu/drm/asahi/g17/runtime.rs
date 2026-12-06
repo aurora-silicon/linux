@@ -3715,7 +3715,7 @@ impl Backend {
         let reserve = if reserved {
             None
         } else {
-            let spares = compute::reserve::Reserve::new(self.shared.channels.clone())?;
+            let spares = compute::reserve::Reserve::new(self.shared.channels.clone(), self.context.clone())?;
             Some(KBox::new(OwnerReserve::new(self.owner, self.context.clone(), spares), GFP_KERNEL)?)
         };
         let mut pages = lacks.pages

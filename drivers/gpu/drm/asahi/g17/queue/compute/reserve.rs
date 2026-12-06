@@ -184,14 +184,22 @@ pub(crate) struct Reserve {
     spares: Mutex<OwnerSpares>,
     /// Woken when backing comes back: the device's compute channel waiters.
     returned: Arc<crate::g17::availability::Availability>,
+    /// The owner's context, dropped after the spares: its lower band budget covers their rings
+    /// and kit until they are unmapped, also when they outlive the owner's reserve on their way
+    /// back from a queue.
+    _owner: Arc<crate::g17::context::Context>,
 }
 
 impl Reserve {
-    pub(crate) fn new(returned: Arc<crate::g17::availability::Availability>) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        returned: Arc<crate::g17::availability::Availability>,
+        owner: Arc<crate::g17::context::Context>,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 spares <- new_mutex!(Spares::new(), "g17::compute::Reserve"),
                 returned,
+                _owner: owner,
             }),
             GFP_KERNEL,
         )
