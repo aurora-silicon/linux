@@ -163,6 +163,14 @@ static const struct m1pmu_test_variant m1pmu_test_variants[] = {
 	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
 	  m4_pmu_enable_event, &m3_pmu_events_attr_group,
 	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
+	{ "apple,t8122-pmu", "apple_t8122_pmu", GENMASK(9, 0),
+	  m3_pmu_map_event, m3_pmu_get_event_idx, m3_pmu_map_pmuv3_event,
+	  m4_pmu_enable_event, &m3_pmu_events_attr_group,
+	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
+	{ "apple,t8132-pmu", "apple_t8132_pmu", GENMASK(7, 0),
+	  m4_pmu_map_event, m4_pmu_get_event_idx, m4_pmu_map_pmuv3_event,
+	  m4_pmu_enable_event, &m4_pmu_events_attr_group,
+	  &m4_pmu_format_attr_group, ARMPMU_EVT_63BIT },
 	{ "apple,t8140-pmu", "apple_t8140_pmu", GENMASK(7, 0),
 	  m4_pmu_map_event, m4_pmu_get_event_idx, m4_pmu_map_pmuv3_event,
 	  m4_pmu_enable_event, &m4_pmu_events_attr_group,
@@ -281,7 +289,7 @@ static void m1pmu_test_variant_fill(struct kunit *test)
 	struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
 	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
 	DECLARE_BITMAP(used, ARMPMU_MAX_HWEVENTS);
-	unsigned int i, n;
+	unsigned int i, n, expected;
 	int idx;
 
 	/* Event 0xf0 has no special affinity on any variant. */
@@ -298,7 +306,8 @@ static void m1pmu_test_variant_fill(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, idx, -EAGAIN);
 
 	/* Every counter the PMU exposes, minus the two fixed ones. */
-	KUNIT_EXPECT_EQ(test, n, hweight64(v->cntr_mask & ~GENMASK_ULL(1, 0)));
+	expected = hweight64(v->cntr_mask & ~GENMASK_ULL(1, 0));
+	KUNIT_EXPECT_EQ(test, n, expected);
 	for (i = 0; i < n; i++)
 		KUNIT_EXPECT_TRUE(test, test_bit(i + 2, used));
 }
@@ -620,49 +629,73 @@ static void m1pmu_test_clear_idx(struct kunit *test)
  */
 static void m1pmu_test_m3(struct kunit *test)
 {
-	struct arm_pmu *pmu = m1pmu_test_pmu(test, "apple,t6030-pmu");
-	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
-	unsigned int i;
+	static const char *const compats[] = {
+		"apple,t6030-pmu",
+		"apple,t8122-pmu",
+	};
+	size_t c;
 
-	KUNIT_EXPECT_EQ(test, m1pmu_test_hw(test, pmu, PERF_COUNT_HW_CPU_CYCLES),
-			0x002);
-	KUNIT_EXPECT_EQ(test,
-			m1pmu_test_hw(test, pmu, PERF_COUNT_HW_INSTRUCTIONS),
-			0x08c);
-	KUNIT_EXPECT_EQ(test,
-			m1pmu_test_hw(test, pmu,
-				      PERF_COUNT_HW_BRANCH_INSTRUCTIONS),
-			-ENOENT);
-	KUNIT_EXPECT_EQ(test,
-			m1pmu_test_hw(test, pmu, PERF_COUNT_HW_BRANCH_MISSES),
-			-ENOENT);
-	KUNIT_EXPECT_EQ(test,
-			m1pmu_test_cache(test, pmu, M1PMU_CACHE(L1D, READ, MISS)),
-			-ENOENT);
+	for (c = 0; c < ARRAY_SIZE(compats); c++) {
+		struct arm_pmu *pmu = m1pmu_test_pmu(test, compats[c]);
+		struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
+		unsigned int i;
 
-	/* L1D_CACHE_MISS_LD, 0xa3 on M1, is 0x5a3 here. */
-	KUNIT_EXPECT_EQ(test, m1pmu_test_map(test, pmu, PERF_TYPE_RAW, 0x105a3),
-			0x5a3);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_hw(test, pmu,
+					      PERF_COUNT_HW_CPU_CYCLES),
+				0x002);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_hw(test, pmu,
+					      PERF_COUNT_HW_INSTRUCTIONS),
+				0x08c);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_hw(test, pmu,
+					      PERF_COUNT_HW_BRANCH_INSTRUCTIONS),
+				-ENOENT);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_hw(test, pmu,
+					      PERF_COUNT_HW_BRANCH_MISSES),
+				-ENOENT);
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_cache(test, pmu,
+						 M1PMU_CACHE(L1D, READ, MISS)),
+				-ENOENT);
 
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x002), 0);
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x002), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08c), 1);
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08c), -EAGAIN);
-	for (i = 2; i <= 9; i++)
-		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x5a3), i);
-	KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x5a3), -EAGAIN);
+		/* L1D_CACHE_MISS_LD, 0xa3 on M1, is 0x5a3 here. */
+		KUNIT_EXPECT_EQ(test,
+				m1pmu_test_map(test, pmu, PERF_TYPE_RAW,
+					       0x105a3),
+				0x5a3);
 
-	KUNIT_EXPECT_EQ(test,
-			pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_CPU_CYCLES),
-			0x002);
-	KUNIT_EXPECT_EQ(test,
-			pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_INST_RETIRED),
-			0x08c);
-	KUNIT_EXPECT_EQ(test,
-			pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_BR_RETIRED),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, bitmap_weight(pmu->pmceid_bitmap,
-					    ARMV8_PMUV3_MAX_COMMON_EVENTS), 2);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x002),
+				0);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x002),
+				-EAGAIN);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08c),
+				1);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x08c),
+				-EAGAIN);
+		for (i = 2; i <= 9; i++)
+			KUNIT_EXPECT_EQ(test,
+					m1pmu_test_raw(test, pmu, cpuc, 0x5a3),
+					i);
+		KUNIT_EXPECT_EQ(test, m1pmu_test_raw(test, pmu, cpuc, 0x5a3),
+				-EAGAIN);
+
+		KUNIT_EXPECT_EQ(test,
+				pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_CPU_CYCLES),
+				0x002);
+		KUNIT_EXPECT_EQ(test,
+				pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_INST_RETIRED),
+				0x08c);
+		KUNIT_EXPECT_EQ(test,
+				pmu->map_pmuv3_event(ARMV8_PMUV3_PERFCTR_BR_RETIRED),
+				-EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test,
+				bitmap_weight(pmu->pmceid_bitmap,
+					      ARMV8_PMUV3_MAX_COMMON_EVENTS),
+				2);
+	}
 }
 
 /* M4: cycles only on 0, instructions on 1 or 2-7, the rest on 2-7. */

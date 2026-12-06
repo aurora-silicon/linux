@@ -1114,6 +1114,97 @@ static void v27_hdmi_pq_from_sdr_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_hdmi_pq_from_sdr(dcp, true));
 }
 
+static void v27_external_backlight_apply_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct apple_connector *con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	struct dcp_swap_submit_req_h17p *req = kunit_kzalloc(test, sizeof(*req), GFP_KERNEL);
+	struct dcp_present_h17p *wire = kunit_kzalloc(test, sizeof(*wire), GFP_KERNEL);
+	u64 expected;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	KUNIT_ASSERT_NOT_NULL(test, req);
+	KUNIT_ASSERT_NOT_NULL(test, wire);
+
+	mutex_init(&dcp->iomfb.lock);
+	dcp->connector = con;
+	dcp->ext_backlight = true;
+	dcp->ext_bl_min = 4U << 16;
+	dcp->ext_bl_max = 600U << 16;
+	con->bl_level = 500;
+	KUNIT_ASSERT_TRUE(test, dcp_ext_backlight_nits(dcp, &expected));
+
+	/* Unverified H17P external swaps are left untouched. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->brightness.update = true;
+	memset(req->surf_null, 1, sizeof(req->surf_null));
+	req->surf_null[0] = 0;
+	memset(wire, 0xa5, sizeof(*wire));
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_h17p(dcp, req, wire));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, wire->swap[0x354], (u8)0xa5);
+	KUNIT_EXPECT_TRUE(test, dcp->brightness.update);
+
+	/* Firmware 27 surface-less swap keeps the update pending for a surface. */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	req->surf_null[0] = 1;
+	memset(wire, 0xa5, sizeof(*wire));
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_h17p(dcp, req, wire));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, wire->swap[0x354], (u8)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(wire->swap + 0x35e), 0ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->brightness.update);
+
+	/* Firmware 27 swap with a surface encodes brightness_update and nits. */
+	req->surf_null[0] = 0;
+	memset(wire, 0xa5, sizeof(*wire));
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_h17p(dcp, req, wire));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, wire->swap[0x354], (u8)1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(wire->swap + 0x35e), expected);
+	KUNIT_EXPECT_FALSE(test, dcp->brightness.update);
+
+	/* Missing DisplayAttributes range keeps a chosen level armed. */
+	dcp->ext_bl_max = 0;
+	dcp->brightness.update = true;
+	memset(wire, 0xa5, sizeof(*wire));
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_h17p(dcp, req, wire));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, wire->swap[0x354], (u8)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(wire->swap + 0x35e), 0ULL);
+	KUNIT_EXPECT_TRUE(test, dcp->brightness.update);
+
+	/* Before userspace chooses a level, send nothing and clear update. */
+	con->bl_level = -1;
+	memset(wire, 0xa5, sizeof(*wire));
+	mutex_lock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_TRUE(test, iomfb_apply_backlight_h17p(dcp, req, wire));
+	mutex_unlock(&dcp->iomfb.lock);
+	KUNIT_EXPECT_EQ(test, wire->swap[0x354], (u8)0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(wire->swap + 0x35e), 0ULL);
+	KUNIT_EXPECT_FALSE(test, dcp->brightness.update);
+}
+
+static void v27_external_backlight_update_test(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+
+	/* An external v27 DCP is not gated on the panel takeover policy. */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), 0);
+
+	/* An internal v27 panel without takeover still returns -ENODATA. */
+	dcp->panel.width_mm = 300;
+	KUNIT_EXPECT_EQ(test, dcp_backlight_update(dcp), -ENODATA);
+}
+
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
 	KUNIT_CASE(v27_unusable_table_refuses_test),
@@ -1129,6 +1220,8 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
 	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
 	KUNIT_CASE(v27_hdmi_pq_from_sdr_test),
+	KUNIT_CASE(v27_external_backlight_apply_test),
+	KUNIT_CASE(v27_external_backlight_update_test),
 	{}
 };
 

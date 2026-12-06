@@ -91,6 +91,46 @@ static bool dcp_typec_hybrid_first(void)
 /* J714s: how long a tunnel's last pipeline is held for its return, in running time */
 #define DCP_TB_STICKY_MS	20000
 
+/*
+ * Set from the PREPARE event of a system sleep to its POST event. A Thunderbolt
+ * port that is powered off for the sleep takes its tunnels down at PREPARE,
+ * before pm_suspend_target_state is set.
+ */
+static bool dcp_fabric_sleeping;
+
+static int dcp_fabric_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		WRITE_ONCE(dcp_fabric_sleeping, true);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		WRITE_ONCE(dcp_fabric_sleeping, false);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+/* Ahead of the port drivers' notifiers; refuses nothing, so each PREPARE gets its POST. */
+static struct notifier_block dcp_fabric_pm_nb = {
+	.notifier_call = dcp_fabric_pm_notify,
+	.priority = INT_MAX,
+};
+
+int dcp_fabric_pm_register(void)
+{
+	return register_pm_notifier(&dcp_fabric_pm_nb);
+}
+
+void dcp_fabric_pm_unregister(void)
+{
+	unregister_pm_notifier(&dcp_fabric_pm_nb);
+}
+
 struct apple_dcp_typec_port {
 	struct dcp_fabric_port core;
 	struct dcp_fabric_plan plan;
@@ -2008,7 +2048,7 @@ static int dcp_typec_route_prepare(struct typec_mux_dev *mux,
 			}
 		}
 	}
-	ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+	ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
 	if (ret)
 		return ret;
 	port->hpd = false;
@@ -2169,7 +2209,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 
 		if (port->hpd || dcp->typec_cable_connected ||
 		    (dcp->typec_connector && dcp->typec_connector->connected)) {
-			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+			ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
 			/* H17P external pipes keep their own stop recovery, as before. */
 			if (ret && !dcp_is_retained_external(dcp))
 				return ret;
@@ -2304,14 +2344,14 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	}
 
 	/*
-	 * Desktop 26.x has one Type-C pipeline: only a port with a sink (HPD)
-	 * takes it. A dock or cable in DP alt mode without a display behind it
-	 * would otherwise hold it against the port that has one.
+	 * Only a port with a sink (HPD) takes a pipeline. A dock or cable in DP
+	 * alt mode without a display behind it would otherwise hold one against
+	 * a port that has a display, for as long as it stays plugged in. The
+	 * port controller reports HPD as a new status when a display appears,
+	 * and the port is routed then. What a port that owns a pipeline does on
+	 * an HPD drop is unchanged.
 	 */
-	if (!port->owner && !hpd &&
-	    (route->dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	     dcp_t6041_ext_v27(route->dcp) ||
-	     dcp_t8142_ext(route->dcp))) {
+	if (!port->owner && !hpd) {
 		port->applied_valid = true;
 		return 0;
 	}
@@ -2326,7 +2366,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		best = dcp_typec_free_route(port);
 		/* Every pipeline is driving another port's display. */
 		if (!best)
-			return hpd ? dcp_typec_port_busy(port, route->dcp) : -ENOSPC;
+			return dcp_typec_port_busy(port, route->dcp);
 
 		ret = dcp_typec_route_activate(best, best->xbar);
 		if (ret)
@@ -3601,7 +3641,11 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 	if (dcp_is_t8132_ext(dcp) ?
 	    READ_ONCE(dcp->typec_cable_connected) || READ_ONCE(dcp->dptxport[0].connected) :
 	    port->hpd || dcp->typec_cable_connected) {
-		ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+		/* A system sleep takes down the tunnel of an attached display. */
+		if (READ_ONCE(dcp_fabric_sleeping))
+			ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+		else
+			ret = dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0);
 		if (ret)
 			return ret;
 	}
@@ -5956,7 +6000,7 @@ static void dcp_hybrid_work(struct work_struct *work)
 
 			dev_info(hyb->dev, "the display on %pOF waits: the HDMI display takes both pipes\n",
 				 port->connector_np);
-			if (dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0))
+			if (dcp_dptx_unplug_oob(to_platform_device(dcp->dev), 0))
 				continue;
 			port->hpd = false;
 			if (dcp_typec_route_deactivate(owner))

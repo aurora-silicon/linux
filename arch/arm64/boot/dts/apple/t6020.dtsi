@@ -74,3 +74,7 @@
 	apple,ppm-filter-time-constant-ms = <32>;
 	apple,ppm-ki = <28.0>;
 };
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+};

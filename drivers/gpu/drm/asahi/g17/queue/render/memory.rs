@@ -25,6 +25,8 @@ pub(super) const RECORDS: usize = 32;
 pub(super) const RECORDS_MAX: usize = queues::RENDER_DEPTH_MAX as usize;
 // The non-M5 render template tracks slots by ordinal % RING_SLOTS.
 const _: () = assert!(fw::render_template::RING_SLOTS == RECORDS);
+// The M5 render template tracks slots up to RECORDS_MAX.
+const _: () = assert!(fw::m5::render_template::RING_SLOTS_MAX == RECORDS_MAX);
 pub(super) const TA_BYTES: usize = 0x14000;
 pub(super) const FRAGMENT_BYTES: usize = 0x48000;
 pub(super) const GRAPH_SIZE: usize = 0x1c000;
@@ -368,7 +370,7 @@ impl Compact {
     /// M5: a shared-RW object of `size` bytes mapped in the client's compact window as `object`.
     fn m5(alloc: &Allocator<'_>, vm: &mmu::Vm, object: PairObject, size: usize) -> Result<Self> {
         let size = size.checked_next_multiple_of(mmu::UAT_PGSZ).ok_or(EOVERFLOW)?;
-        let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
+        let backing = alloc.backing(size, CpuMap::WriteCombined)?;
         let mapping = object.map(&backing, vm, 0..size, mmu::PROT_GPU_SHARED_RW)?;
         Ok(Self { address: mapping.iova(), mapping: Some(mapping), _backing: backing })
     }
@@ -377,7 +379,7 @@ impl Compact {
         if alloc.uat.is_m5() {
             return Err(EINVAL);
         }
-        let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
+        let backing = alloc.backing(size, CpuMap::WriteCombined)?;
         let mapping = buffer::compact_alias(
             &backing,
             vm,
@@ -430,6 +432,12 @@ impl Generation {
             Self::M5(generation) => generation.ordinal = None,
         }
     }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        match self {
+            Self::Neo(generation) => generation.mark_auxiliary_dirty(),
+            Self::M5(generation) => generation.mark_auxiliary_dirty(),
+        }
+    }
     /// `viewport` applies to the G17P deflake buffer ([`abi::Deflake::viewport`]).
     pub(super) fn prepare(&mut self, ordinal: u64, pass: &abi::RenderPass, viewport: bool) -> Result {
         match self {
@@ -455,11 +463,11 @@ pub(super) struct NeoGeneration {
     state: KernelObject,
     fragment: KernelObject,
     pub(super) ordinal: Option<u64>,
+    aux_dirty: bool,
 }
 impl NeoGeneration {
     fn allocate_state(alloc: &Allocator<'_>, vm: &mmu::Vm) -> Result<KernelObject> {
-        KernelObject::new(
-            alloc.dev,
+        alloc.object(
             vm,
             crate::g17::object::Placement::In(vm.client_private_range(), cfg::TVB_PAGE),
             storage::STATE_SIZE,
@@ -497,10 +505,14 @@ impl NeoGeneration {
                 state,
                 fragment,
                 ordinal: None,
+                aux_dirty: true,
             },
             GFP_KERNEL,
         )
         .map_err(Into::into)
+    }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        self.aux_dirty = true;
     }
     /// With `viewport` false the deflake buffer has no room for the viewport words
     /// ([`abi::Deflake::viewport`]).
@@ -517,8 +529,11 @@ impl NeoGeneration {
             true => Some(storage::Viewport::new(pass.width, pass.height)?),
             false => None,
         };
-        self.state.bytes_mut()[storage::AUXILIARY..storage::AUXILIARY + storage::AUXILIARY_SIZE]
-            .fill(0);
+        if self.aux_dirty {
+            self.state.bytes_mut()
+                [storage::AUXILIARY..storage::AUXILIARY + storage::AUXILIARY_SIZE]
+                .fill(0);
+        }
         if let Some(viewport) = viewport {
             let destination = self
                 .state
@@ -533,6 +548,7 @@ impl NeoGeneration {
             unsafe { viewport.apply(&mut *destination) };
         }
         self.fragment.bytes_mut()[..FRAGMENT_STATUS_CLEAR_BYTES].fill(0);
+        self.aux_dirty = false;
         self.ordinal = Some(ordinal);
         Ok(())
     }
@@ -569,6 +585,7 @@ pub(super) struct Memory {
     // kick entries consume the register arrays embedded in the descriptors.
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
+    m5_render_template: Option<KVBox<fw::m5::render_template::TemplateSlot>>,
     render_template: Option<KBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
@@ -669,8 +686,7 @@ impl Memory {
                 )
             })?;
         }
-        let registers = if m5 { None } else { Some(KernelObject::new(
-            alloc.dev,
+        let registers = if m5 { None } else { Some(alloc.object(
             vm,
             crate::g17::object::Placement::In(vm.client_private_range(), mmu::UAT_PGSZ as u64),
             mmu::UAT_PGSZ,
@@ -684,6 +700,11 @@ impl Memory {
             // SAFETY: The entire value was initialized above.
             Some(unsafe { workspace.assume_init() })
         } else { None };
+        let m5_render_template = if m5 {
+            Some(fw::m5::render_template::TemplateSlot::new_box()?)
+        } else {
+            None
+        };
         let render_template = if m5 {
             None
         } else {
@@ -713,6 +734,7 @@ impl Memory {
                 _fragment_view: fragment_view,
                 registers: registers,
                 m5_workspace,
+                m5_render_template,
                 render_template,
                 context,
                 installed_pool: None,
@@ -742,6 +764,17 @@ impl Memory {
         self.generations[ordinal as usize % self.generation_count]
             .as_mut()
             .ok_or(EIO)
+    }
+    pub(super) fn mark_auxiliary_dirty(&mut self) {
+        for generation in self.generations.iter_mut().flatten() {
+            generation.mark_auxiliary_dirty();
+        }
+    }
+    pub(super) fn mark_generation_auxiliary_dirty(&mut self, ordinal: u64) {
+        if let Some(generation) = self.generations[ordinal as usize % self.generation_count].as_mut()
+        {
+            generation.mark_auxiliary_dirty();
+        }
     }
     pub(super) fn owns(&self, ordinal: u64) -> bool {
         self.graph.owns(ordinal)
@@ -841,6 +874,11 @@ impl Memory {
     /// the preparation overlaps those transfers with it instead of stalling the writes one
     /// line at a time.
     pub(super) fn prefetch_descriptors(&self, ordinal: u64) {
+        // On M5 both command storage and queue configuration are mapped write-combined,
+        // where cache-line write-intent prefetches are no-ops.
+        if self.graph.is_m5() {
+            return;
+        }
         let config = size_of::<queue::QueueConfig>();
         let ranges = [
             (&self.graph.descriptors, self.graph.offset(0, ordinal), size_of::<abi::TaDescriptor>()),
@@ -869,17 +907,20 @@ impl Memory {
         args: &abi::RenderArgs<'_>,
         layout: &target::Layout,
         plan: Option<crate::g17::render_resources::Plan>,
+        stage_scs: Option<&[crate::g17::render_resources::StageScratch; 2]>,
         mesh_class: u8,
     ) -> Result<([[Option<fw::kick::RegisterArrayBinding>; 4]; 2], fw::kick::StageKickFlags)> {
         use super::m5_render_submission as render_submission;
-        use fw::m5::{render_assembly, render_registers};
+        use fw::m5::{render_registers, render_template};
         if !self.graph.m5 {
             return Err(EINVAL);
         }
         let mut controls = render_submission::controls(args.pass, self.board.ok_or(EINVAL)?)?;
         if let Some(stages) = plan.and_then(|p| p.stages) {
-            controls.ta.scs = stages[0].scs;
-            controls.fragment.scs = stages[1].scs;
+            if let Some(scs) = stage_scs {
+                controls.ta.scs = scs[0];
+                controls.fragment.scs = scs[1];
+            }
             controls.ta.resource_flags = stages[0].resource_flags;
             controls.ta.ptc_max = stages[0].ptc_max;
             controls.fragment.resource_flags = stages[1].resource_flags;
@@ -891,10 +932,28 @@ impl Memory {
         render_registers::apply_pass(args, &controls, &mut inputs)?;
         let extra = self.target.m5_extra(layout)?;
         let low = self.graph.descriptor_client(0, args.ordinal)?;
+        let records = self.graph.records();
         let workspace = self.m5_workspace.as_deref_mut().ok_or(EIO)?;
-        let encoded = render_assembly::encode_into(self.graph.m5_storage(args.ordinal)?, low,
-            args, &controls, extra, render_registers::FragmentDispatch { words: [0; 2] },
-            &inputs, workspace)?;
+        let template = self.m5_render_template.as_deref_mut().ok_or(EIO)?;
+        let (encoded, path) = render_template::encode(
+            self.graph.m5_storage(args.ordinal)?,
+            low,
+            records,
+            args,
+            &controls,
+            extra,
+            render_registers::FragmentDispatch { words: [0; 2] },
+            &inputs,
+            workspace,
+            template,
+        )?;
+        if let render_template::Path::Mismatch { stage, offset } = path {
+            kernel::pr_warn_once!(
+                "G17: an M5 render command template differed from the full encoding (stage {}, byte {:#x}); such renders encode in full\n",
+                stage,
+                offset
+            );
+        }
         Ok((encoded.rce, encoded.kick_flags))
     }
 

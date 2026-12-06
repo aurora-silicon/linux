@@ -26,6 +26,16 @@
  *  - WD0 and WD1 are off before the commit word. WD2, which the commit arms, is the safety net.
  *  - Each core cleans its L1 and arms CYC_OVRD; the last core of each cluster arms the
  *    cluster's ACC_OVRD, whose L2 flush the hardware does on the way down.
+ *
+ * T6021 (M2 Max) is the same die-0 layout with the Max's own blocks, which its node names
+ * with a fifth power-word block, "ps-south". The commit then also covers, as macOS 13.5 does
+ * at its sleep entry on J414c:
+ *  - a sixth complex, the second display's (DISPLAY2);
+ *  - eight memory controllers, not four: controllers 4 to 7 take the writes the fourth takes,
+ *    and their error enables are off over the commit with the others';
+ *  - two more IOAs, whose error enables are cleared while their bridges are powered;
+ *  - the third and fourth external display's system, front-end and CPU words, lowered, and
+ *    five words macOS writes zero, all put back at the wake.
  */
 
 /* "ps": the PMGR's west block */
@@ -103,11 +113,22 @@
 #define T6020_PSG_AFR		0x100
 #define T6020_PSG_GFX		0x108
 
+/* "ps-south": T6021 only */
+#define T6021_PSS_AFNC4_IOA	0x1a0
+#define T6021_PSS_AFNC5_IOA	0x1b8
+#define T6021_PSS_DISPEXT2_SYS	0x1d0
+#define T6021_PSS_DISPEXT2_FE	0x1e0
+#define T6021_PSS_DISPEXT2_CPU0	0x1e8
+#define T6021_PSS_DISPEXT3_SYS	0x220
+#define T6021_PSS_DISPEXT3_FE	0x230
+#define T6021_PSS_DISPEXT3_CPU0	0x238
+
 enum t6020_bank {
 	T6020_PS,
 	T6020_PS_EAST,
 	T6020_PS_AON,
 	T6020_PS_GFX,
+	T6020_PS_SOUTH,
 	T6020_BANKS,
 };
 
@@ -153,18 +174,23 @@ struct t6020_mem_write {
 #define T6020_CLUSTER_P1	0x08
 #define T6020_CLUSTER_ANE	0x0c
 #define T6020_CLUSTER_DISP	0x10
+#define T6021_CLUSTER_DISP2	0x14
 #define T6020_CLUSTER_AVE	0x18
 #define T6020_CLUSTER_TARGET	GENMASK(3, 0)
 #define T6020_CLUSTERS		3
 #define T6020_CORES		4
 
-/* In the commit's order; E goes last. The display's and AVE's are polled until settled. */
+/*
+ * In the commit's order; E goes last. The displays' and AVE's are polled until settled. The
+ * last, the second display's, is T6021's only.
+ */
 static const u32 t6020_cluster_off[] = {
 	T6020_CLUSTER_P0, T6020_CLUSTER_P1, T6020_CLUSTER_ANE, T6020_CLUSTER_AVE,
-	T6020_CLUSTER_DISP,
+	T6020_CLUSTER_DISP, T6021_CLUSTER_DISP2,
 };
 
 #define T6020_CLUSTER_FIRST_POLL	3
+#define T6020_NCLUSTER_OFF		(ARRAY_SIZE(t6020_cluster_off) - 1)
 
 /* "pwrgate": the three CPM power-gate words */
 #define T6020_PWRGATE_CPM0	0x30
@@ -206,8 +232,12 @@ static const u32 t6020_clk_mca[] = { 0x7c, 0x80, 0x84, 0x88, 0x8c, 0x90 };
 /* "aon-cfg": with both bits set, AFR stays powered across the sleep */
 #define T6020_AON_AFR_KEEP	GENMASK(19, 18)
 
-/* AMCC error enables, one pair of words per plane: off over the commit, as on T8140 */
+/*
+ * AMCC error enables, one pair of words per memory controller: off over the commit, as on
+ * T8140. T6020 has four controllers, T6021 eight.
+ */
 #define T6020_AMCC_PLANES	4
+#define T6021_AMCC_PLANES	8
 #define T6020_AMCC_ERR(p)	(0x200021000ULL + (p) * 0x1000000ULL)
 #define T6020_AMCC_DSID_AGE_OUT	BIT(26)
 #define T6020_AMCC_UNEXP_RT_HIT	BIT(8)
@@ -306,6 +336,40 @@ static const u16 t6020_apcie_up[] = {
 	T6020_PSE_APCIE_GPSHR, T6020_PSE_APCIE_GP_SYS, T6020_PSE_APCIE_PHY_SW,
 };
 
+/*
+ * T6021: the memory side's writes to the fourth controller go to controllers 4 to 7 too, one
+ * controller's stride apart, and the IOA error-enable clear to IOAs 4 and 5 while their
+ * bridges (AFNC4_IOA, AFNC5_IOA) are powered.
+ */
+#define T6021_MCC3		0x203000000ULL
+#define T6021_MCC_STRIDE	0x1000000ULL
+#define T6021_MCC_EXTRA		4
+#define T6020_IOA_ERR_EN	0xa00
+#define T6020_IOA3		0x400000000ULL
+
+static const struct {
+	phys_addr_t ioa;
+	u16 bridge;
+} t6021_ioa[] = {
+	{ 0x480000000ULL, T6021_PSS_AFNC4_IOA },
+	{ 0x500000000ULL, T6021_PSS_AFNC5_IOA },
+};
+
+/* T6021: the external displays macOS has down at its commit that T6020 lacks, children first */
+static const u16 t6021_south_off[] = {
+	T6021_PSS_DISPEXT3_CPU0, T6021_PSS_DISPEXT3_FE, T6021_PSS_DISPEXT3_SYS,
+	T6021_PSS_DISPEXT2_CPU0, T6021_PSS_DISPEXT2_FE, T6021_PSS_DISPEXT2_SYS,
+};
+
+/*
+ * T6021: words macOS writes zero at its sleep entry there. One by the GPU's power words, one
+ * by the east block's, two performance-counter words by the south block, and the second
+ * display's rail.
+ */
+static const phys_addr_t t6021_zero[] = {
+	0x404e90000ULL, 0x2902a2000ULL, 0x28e69c000ULL, 0x28e670000ULL, 0x28e0cc800ULL,
+};
+
 /* nub-spmi0: the PMU's response vectors (its RTC alarm is bit 2), as T8103's */
 #define T6020_SPMI_VEC_WORDS	8
 
@@ -324,9 +388,20 @@ static struct {
 	void __iomem *spmi1;
 	void __iomem *apcie_rc;
 	void __iomem *apcie_port;
-	void __iomem *amcc[T6020_AMCC_PLANES];
+	void __iomem *amcc[T6021_AMCC_PLANES];
 	void __iomem *asc[ARRAY_SIZE(t6020_asc_halt)];
 	void __iomem *mem[ARRAY_SIZE(t6020_mem_pages)];
+
+	/* T6021's own blocks: set when the node has "ps-south" */
+	bool max;
+	unsigned int amcc_planes;
+	unsigned int nclusters;
+	void __iomem *mem_extra[ARRAY_SIZE(t6020_mem_pages)][T6021_MCC_EXTRA];
+	void __iomem *ioa_extra[ARRAY_SIZE(t6021_ioa)];
+	void __iomem *zero[ARRAY_SIZE(t6021_zero)];
+	u32 south[ARRAY_SIZE(t6021_south_off)];
+	u32 zero_saved[ARRAY_SIZE(t6021_zero)];
+	u8 south_stuck;
 
 	/* As the commit found them, for the wake */
 	u32 ps[ARRAY_SIZE(t6020_ps_words)];
@@ -343,7 +418,7 @@ static struct {
 	u8 nco_chans;
 	u8 clk_mca_stuck;
 	u32 pll_saved;
-	u32 amcc_saved[T6020_AMCC_PLANES][2];
+	u32 amcc_saved[T6021_AMCC_PLANES][2];
 	u32 spmi_vec[T6020_SPMI_VEC_WORDS];
 	bool saved;
 
@@ -366,6 +441,8 @@ static struct {
 	u32 dry_cluster[ARRAY_SIZE(t6020_cluster_off) + 1];
 	u32 dry_cpm[3];
 	u32 dry_word[8];
+	u32 dry_south[ARRAY_SIZE(t6021_south_off)];
+	u32 dry_bridge[ARRAY_SIZE(t6021_ioa)];
 	unsigned int dry_off_on, dry_held_on;
 	u8 dry_halt;
 } t6020;
@@ -528,7 +605,26 @@ static int t6020_sleep_map_regs(struct apple_sleep *s)
 	if (IS_ERR(t6020.spmi1))
 		t6020.spmi1 = NULL;
 
-	for (i = 0; i < T6020_AMCC_PLANES; i++) {
+	/*
+	 * T6021's fifth power-word block, and with it the Max's other blocks. A node that
+	 * doesn't name it is a T6020. One that names it, or is a T6021's, and can't have it
+	 * mapped doesn't get T6020's sequence instead: the probe fails.
+	 */
+	t6020.bank[T6020_PS_SOUTH] = NULL;
+	t6020.max = of_property_match_string(s->dev->of_node, "reg-names", "ps-south") >= 0;
+	if (!t6020.max && of_device_is_compatible(s->dev->of_node, "apple,t6021-sleep"))
+		return dev_err_probe(s->dev, -EINVAL, "a T6021 node without ps-south\n");
+	if (t6020.max) {
+		t6020.bank[T6020_PS_SOUTH] = t6020_map(s, "ps-south",
+						       T6021_PSS_DISPEXT3_CPU0 + 4, NULL);
+		if (IS_ERR(t6020.bank[T6020_PS_SOUTH]))
+			return dev_err_probe(s->dev, PTR_ERR(t6020.bank[T6020_PS_SOUTH]),
+					     "no ps-south registers\n");
+	}
+	t6020.amcc_planes = t6020.max ? T6021_AMCC_PLANES : T6020_AMCC_PLANES;
+	t6020.nclusters = T6020_NCLUSTER_OFF + t6020.max;
+
+	for (i = 0; i < t6020.amcc_planes; i++) {
 		t6020.amcc[i] = t8103_ioremap(s, T6020_AMCC_ERR(i), 0x10);
 		if (!t6020.amcc[i])
 			return -ENOMEM;
@@ -549,6 +645,33 @@ static int t6020_sleep_map_regs(struct apple_sleep *s)
 		t6020.mem[i] = t8103_ioremap(s, t6020_mem_pages[i], SZ_16K);
 		if (!t6020.mem[i])
 			return -ENOMEM;
+	}
+	if (t6020.max) {
+		unsigned int k;
+
+		for (i = 0; i < ARRAY_SIZE(t6020_mem_pages); i++) {
+			if (t6020_mem_pages[i] < T6021_MCC3 ||
+			    t6020_mem_pages[i] >= T6021_MCC3 + T6021_MCC_STRIDE)
+				continue;
+			for (k = 0; k < T6021_MCC_EXTRA; k++) {
+				t6020.mem_extra[i][k] =
+					t8103_ioremap(s, t6020_mem_pages[i] +
+							 (k + 1) * T6021_MCC_STRIDE, SZ_16K);
+				if (!t6020.mem_extra[i][k])
+					return -ENOMEM;
+			}
+		}
+		for (i = 0; i < ARRAY_SIZE(t6021_ioa); i++) {
+			t6020.ioa_extra[i] =
+				t8103_ioremap(s, t6021_ioa[i].ioa + T6020_IOA_ERR_EN, 4);
+			if (!t6020.ioa_extra[i])
+				return -ENOMEM;
+		}
+		for (i = 0; i < ARRAY_SIZE(t6021_zero); i++) {
+			t6020.zero[i] = t8103_ioremap(s, t6021_zero[i], 4);
+			if (!t6020.zero[i])
+				return -ENOMEM;
+		}
 	}
 
 	ret = apple_sleep_read_wake_sources(s);
@@ -587,9 +710,18 @@ static void t6020_dry_read(struct apple_sleep *s)
 	unsigned int i;
 	u32 v;
 
-	for (i = 0; i < ARRAY_SIZE(t6020_cluster_off); i++)
+	memset(t6020.dry_cluster, 0, sizeof(t6020.dry_cluster));
+	for (i = 0; i < t6020.nclusters; i++)
 		t6020.dry_cluster[i] = readl(s->cluster + t6020_cluster_off[i]);
-	t6020.dry_cluster[i] = readl(s->cluster + T6020_CLUSTER_E);
+	t6020.dry_cluster[ARRAY_SIZE(t6020_cluster_off)] = readl(s->cluster + T6020_CLUSTER_E);
+	if (t6020.max) {
+		for (i = 0; i < ARRAY_SIZE(t6021_south_off); i++)
+			t6020.dry_south[i] =
+				readl(t6020_ps_reg(T6020_PS_SOUTH, t6021_south_off[i]));
+		for (i = 0; i < ARRAY_SIZE(t6021_ioa); i++)
+			t6020.dry_bridge[i] =
+				readl(t6020_ps_reg(T6020_PS_SOUTH, t6021_ioa[i].bridge));
+	}
 	t6020.dry_cpm[0] = readl(s->pwrgate + T6020_PWRGATE_CPM0);
 	t6020.dry_cpm[1] = readl(s->pwrgate + T6020_PWRGATE_CPM1);
 	t6020.dry_cpm[2] = readl(s->pwrgate + T6020_PWRGATE_CPM2);
@@ -711,6 +843,30 @@ static void t6020_wfi_plan(void)
 	}
 	WRITE_ONCE(t6020_wfi_expected, expected);
 	WRITE_ONCE(t6020_wfi_last, last);
+}
+
+/* T6021: a write to the fourth memory controller again on 4 to 7; the IOA clear on IOAs 4, 5 */
+static void t6021_mem_write_extra(const struct t6020_mem_write *w)
+{
+	unsigned int k;
+
+	if (t6020.mem_extra[w->page][0]) {
+		for (k = 0; k < T6021_MCC_EXTRA; k++) {
+			void __iomem *reg = t6020.mem_extra[w->page][k] + w->offset;
+
+			if (w->size == 8)
+				writeq(w->val, reg);
+			else
+				writel(w->val, reg);
+		}
+	} else if (t6020_mem_pages[w->page] == T6020_IOA3 && w->offset == T6020_IOA_ERR_EN) {
+		for (k = 0; k < ARRAY_SIZE(t6021_ioa); k++) {
+			u32 v = readl(t6020_ps_reg(T6020_PS_SOUTH, t6021_ioa[k].bridge));
+
+			if (FIELD_GET(PS_ACTUAL, v) == FIELD_MAX(PS_ACTUAL))
+				writel(0, t6020.ioa_extra[k]);
+		}
+	}
 }
 
 /*
@@ -862,6 +1018,25 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 		t6020.off_stuck = stuck;
 	}
 
+	/* T6021: its other external displays down, then the words macOS zeroes there */
+	t6020.south_stuck = 0;
+	if (t6020.max) {
+		for (i = 0; i < ARRAY_SIZE(t6021_zero); i++)
+			t6020.zero_saved[i] = readl(t6020.zero[i]);
+		for (i = 0; i < ARRAY_SIZE(t6021_south_off); i++) {
+			void __iomem *reg = t6020_ps_reg(T6020_PS_SOUTH, t6021_south_off[i]);
+
+			t6020.south[i] = readl(reg);
+			if (!(t6020.south[i] & (PS_ACTUAL | PS_TARGET)))
+				continue;
+			if (t6020_ps_down(reg, NULL, T6020_PS_OFF_US))
+				t6020.south_stuck |= BIT(i);
+		}
+		for (i = 0; i < ARRAY_SIZE(t6021_zero); i++)
+			writel(0, t6020.zero[i]);
+		dsb(sy);
+	}
+
 	/* The SoC's fabric under AUTO_ENABLE; SEP too, once its sleep has dropped its floor */
 	t6020.fabric[0] = readl(t6020_ps_reg(T6020_PS, T6020_PS_AFNC1_LW2));
 	t6020.fabric[1] = readl(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_AFNC2_LW1));
@@ -879,8 +1054,8 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	}
 	t6020.sep_commit = v;
 
-	/* The complexes down, E last; the display's and AVE's settle first */
-	for (i = 0; i < ARRAY_SIZE(t6020_cluster_off); i++) {
+	/* The complexes down, E last; the displays' and AVE's settle first */
+	for (i = 0; i < t6020.nclusters; i++) {
 		void __iomem *reg = s->cluster + t6020_cluster_off[i];
 
 		t6020.cluster[i] = readl(reg);
@@ -921,7 +1096,7 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 	readl_poll_timeout_atomic(t6020.pll, v, !(v & T6020_PLL_BUSY), 1, T6020_PS_POLL_US);
 
 	/* Errors the sleep's own traffic raises, with no handler to take them */
-	for (i = 0; i < T6020_AMCC_PLANES; i++) {
+	for (i = 0; i < t6020.amcc_planes; i++) {
 		t6020.amcc_saved[i][0] = readl(t6020.amcc[i]);
 		t6020.amcc_saved[i][1] = readl(t6020.amcc[i] + 8);
 		writel(t6020.amcc_saved[i][0] & ~T6020_AMCC_DSID_AGE_OUT, t6020.amcc[i]);
@@ -965,6 +1140,8 @@ static void t6020_sleep_commit_regs(struct apple_sleep *s)
 			writeq(w->val, reg);
 		else
 			writel(w->val, reg);
+		if (t6020.max)
+			t6021_mem_write_extra(w);
 	}
 	dsb(sy);
 
@@ -1185,7 +1362,7 @@ static void t6020_sleep_wake(struct apple_sleep *s)
 
 	writel((t6020.cluster_e & ~T6020_CLUSTER_TARGET) | CLUSTER_ON,
 	       s->cluster + T6020_CLUSTER_E);
-	for (i = 0; i < ARRAY_SIZE(t6020_cluster_off); i++)
+	for (i = 0; i < t6020.nclusters; i++)
 		writel(t6020.cluster[i], s->cluster + t6020_cluster_off[i]);
 	dsb(sy);
 	t6020.cluster_woke[0] = readl(s->cluster + T6020_CLUSTER_E);
@@ -1196,7 +1373,7 @@ static void t6020_sleep_wake(struct apple_sleep *s)
 	writel(PWRGATE_ON, s->pwrgate + T6020_PWRGATE_CPM1);
 	writel(PWRGATE_ON, s->pwrgate + T6020_PWRGATE_CPM2);
 	dsb(sy);
-	for (i = 0; i < T6020_AMCC_PLANES; i++) {
+	for (i = 0; i < t6020.amcc_planes; i++) {
 		writel(t6020.amcc_saved[i][0], t6020.amcc[i]);
 		writel(t6020.amcc_saved[i][1], t6020.amcc[i] + 8);
 	}
@@ -1232,6 +1409,15 @@ static void t6020_sleep_wake(struct apple_sleep *s)
 		}
 		if (!t6020.ps_left || !progressed)
 			break;
+	}
+
+	/* T6021: the zeroed words as they were, then its external displays, parents first */
+	if (t6020.max) {
+		for (i = ARRAY_SIZE(t6021_zero); i-- > 0;)
+			writel(t6020.zero_saved[i], t6020.zero[i]);
+		for (i = ARRAY_SIZE(t6021_south_off); i-- > 0;)
+			writel(t6020.south[i] & ~T6020_PS_BACK_CLEAR,
+			       t6020_ps_reg(T6020_PS_SOUTH, t6021_south_off[i]));
 	}
 
 	writel(t6020.fabric[0] & ~PS_FLAGS, t6020_ps_reg(T6020_PS, T6020_PS_AFNC1_LW2));
@@ -1305,11 +1491,18 @@ static void t6020_sleep_finish(struct apple_sleep *s)
 		t6020.dry = false;
 		dev_info(s->dev, "T6020 dry run: clusters P0 %#x P1 %#x ANE %#x AVE %#x DISP %#x E %#x, cpm %#x %#x %#x, commit %#x, sep %#x pmp %#x apcie_gp_sys %#x afr %#x aon_cfg %#x pll %#x clk %#x; would halt %#x, lower %u held and %u macOS-off words\n",
 			 t6020.dry_cluster[0], t6020.dry_cluster[1], t6020.dry_cluster[2],
-			 t6020.dry_cluster[3], t6020.dry_cluster[4], t6020.dry_cluster[5],
+			 t6020.dry_cluster[3], t6020.dry_cluster[4],
+			 t6020.dry_cluster[ARRAY_SIZE(t6020_cluster_off)],
 			 t6020.dry_cpm[0], t6020.dry_cpm[1], t6020.dry_cpm[2], t6020.dry_word[0],
 			 t6020.dry_word[1], t6020.dry_word[2], t6020.dry_word[3], t6020.dry_word[4],
 			 t6020.dry_word[5], t6020.dry_word[6], t6020.dry_word[7], t6020.dry_halt,
 			 t6020.dry_held_on, t6020.dry_off_on);
+		if (t6020.max)
+			dev_info(s->dev, "T6021 dry run: cluster DISP2 %#x, dispext3 cpu0 %#x fe %#x sys %#x, dispext2 cpu0 %#x fe %#x sys %#x, afnc4_ioa %#x afnc5_ioa %#x\n",
+				 t6020.dry_cluster[T6020_NCLUSTER_OFF], t6020.dry_south[0],
+				 t6020.dry_south[1], t6020.dry_south[2], t6020.dry_south[3],
+				 t6020.dry_south[4], t6020.dry_south[5], t6020.dry_bridge[0],
+				 t6020.dry_bridge[1]);
 	}
 	if (!t6020.committed)
 		return;
@@ -1329,6 +1522,8 @@ static void t6020_sleep_finish(struct apple_sleep *s)
 		 t6020.sep_commit, t6020.cluster_woke[0], t6020.cluster_woke[1],
 		 t6020.cluster_woke[2], t6020.ps_restored, t6020.ps_left, t6020.sep_woke,
 		 t6020.sep_ret, t6020.wd2[0], t6020.wd2[1], t6020.wd2[2]);
+	if (t6020.max)
+		dev_info(s->dev, "T6021: south stuck %#x at the commit\n", t6020.south_stuck);
 }
 
 /* E: 0.0.0-3; P0: 0.1.1.0-3; P1: 0.1.2.0-3 (MPIDR aff2 is 1 on the P cores) */
