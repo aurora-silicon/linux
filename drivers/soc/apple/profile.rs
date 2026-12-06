@@ -639,9 +639,12 @@ fn t6020_uses_sepos13(iboot: Option<&[u8]>) -> bool {
 /// aura writes the `aurora,` names.
 fn chosen_string(names: [&CStr; 2]) -> Option<KVec<u8>> {
     let chosen = of::chosen()?;
-    names
-        .iter()
-        .find_map(|name| chosen.get_property::<KVec<u8>>(name).ok())
+    names.iter().find_map(|name| {
+        chosen
+            .get_property::<KVec<u8>>(name)
+            .ok()
+            .filter(|v| v.first().is_some_and(|&b| b != 0))
+    })
 }
 
 /// A `/chosen` string for the log, without its NUL.

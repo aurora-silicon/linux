@@ -59,7 +59,6 @@ void asahi_g15_report_loader_gpu(void)
 		{ "t6030-gpu", "apple,agx-t6030" },
 	};
 	struct device_node *chosen, *np;
-	struct property *setting;
 	const char *value;
 	unsigned int i;
 	u32 cell;
@@ -68,17 +67,30 @@ void asahi_g15_report_loader_gpu(void)
 	if (!chosen)
 		return;
 	for (i = 0; i < ARRAY_SIZE(socs); i++) {
-		setting = aurora_chosen_find_property(chosen, socs[i].key, NULL);
-		if (!setting)
-			continue;
+		static const char *const prefixes[] = { "aurora,", "asahi," };
+		char prop[AURORA_CHOSEN_NAME_MAX];
+		unsigned int p;
+
 		np = of_find_compatible_node(NULL, NULL, socs[i].compatible);
-		if (np && !of_device_is_available(np)) {
-			if (!of_property_read_string(chosen, setting->name, &value))
+		if (!np || of_device_is_available(np)) {
+			of_node_put(np);
+			continue;
+		}
+		for (p = 0; p < ARRAY_SIZE(prefixes); p++) {
+			if (snprintf(prop, sizeof(prop), "%s%s", prefixes[p],
+				     socs[i].key) >= sizeof(prop))
+				break;
+			if (!of_property_read_string(chosen, prop, &value) &&
+			    value && value[0]) {
 				pr_info("asahi: G15: native G15 not started: the boot loader left the GPU node %pOF disabled (/chosen/%s = \"%s\")\n",
-					np, setting->name, value);
-			else if (!of_property_read_u32(chosen, setting->name, &cell))
+					np, prop, value);
+				break;
+			}
+			if (!of_property_read_u32(chosen, prop, &cell)) {
 				pr_info("asahi: G15: native G15 not started: the boot loader left the GPU node %pOF disabled (/chosen/%s = %u)\n",
-					np, setting->name, cell);
+					np, prop, cell);
+				break;
+			}
 		}
 		of_node_put(np);
 	}

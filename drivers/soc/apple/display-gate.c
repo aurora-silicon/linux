@@ -1843,16 +1843,23 @@ static void __init gate_describe(void)
 	gate_info("handoff: %d dcp-oslog reservations\n", reserved);
 
 	if (gate_soc->fw_uuids) {
-		struct property *uuids;
+		static const char *const prefixes[] = { "aurora,", "asahi," };
+		char name[AURORA_CHOSEN_NAME_MAX];
 		const char *image;
+		unsigned int p;
 
-		uuids = aurora_chosen_find_property(of_chosen, gate_soc->fw_uuids, NULL);
 		i = 0;
-		if (uuids)
-			of_property_for_each_string(of_chosen, uuids->name, prop, image) {
+		for (p = 0; p < ARRAY_SIZE(prefixes) && !i; p++) {
+			if (snprintf(name, sizeof(name), "%s%s", prefixes[p],
+				     gate_soc->fw_uuids) >= sizeof(name))
+				break;
+			of_property_for_each_string(of_chosen, name, prop, image) {
+				if (!image[0])
+					continue;
 				gate_info("handoff: firmware image %s\n", image);
 				i++;
 			}
+		}
 		if (!i)
 			gate_info("handoff: no /chosen/aurora,%s or asahi,%s\n",
 				  gate_soc->fw_uuids, gate_soc->fw_uuids);

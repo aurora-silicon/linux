@@ -34,8 +34,8 @@ bool apple_t8122_25g83_board(void)
 	int len = 0;
 	bool ok;
 
-	if (chosen)
-		optin = aurora_chosen_get_property(chosen, J615_25G83_OPT_IN, &len);
+	if (chosen && !aurora_chosen_read_string(chosen, J615_25G83_OPT_IN, &optin))
+		len = strlen(optin) + 1;
 	ok = t8122_25g83_board(of_machine_is_compatible("apple,j613"),
 			       of_machine_is_compatible("apple,j615"), optin, len);
 	of_node_put(chosen);
@@ -345,13 +345,12 @@ static int __init j613_external_gate(struct device_node *display)
 	int len, ret = -EINVAL, i, count = 0;
 
 	chosen = of_find_node_by_path("/chosen");
-	opt = aurora_chosen_get_property(chosen, "j613-25g83-dcpext", &len);
-	if (!opt || len != 2 || opt[0] != '1' || opt[1]) {
+	if (aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) ||
+	    strcmp(opt, "1")) {
 		of_node_put(chosen);
 		return 0;
 	}
-	loader_result = aurora_chosen_get_property(chosen, "j613-25g83-dcpext-result", &len);
-	if (loader_result && len > 0 && loader_result[len - 1] == 0)
+	if (!aurora_chosen_read_string(chosen, "j613-25g83-dcpext-result", &loader_result))
 		pr_info("J613 native26 external loader result: %s\n", loader_result);
 	else
 		pr_info("J613 native26 external loader result: absent or malformed\n");

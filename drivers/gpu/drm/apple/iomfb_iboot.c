@@ -178,7 +178,8 @@ static bool dcp_iboot_handoff_quiesced(struct dcp_iboot *ib)
 	 * a successful setup hands over ON. Restrict this fallback to the
 	 * verified loader build, rather than guessing for other handoffs.
 	 */
-	if (aurora_chosen_read_string(chosen, "m1n1-stage2-version", &version) ||
+	if (aurora_chosen_read_string_pair(chosen, "aurora,aura-stage2-version",
+					   "asahi,m1n1-stage2-version", &version) ||
 	    strcmp(version, "v0.1.0-259-ga30a589a"))
 		return false;
 	for_each_child_of_node_scoped(chosen, np) {

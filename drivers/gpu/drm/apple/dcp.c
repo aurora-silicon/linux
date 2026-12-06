@@ -7311,12 +7311,11 @@ static bool dcp_ext26_admitted(struct device_node *np)
 {
 	struct device_node *chosen = of_find_node_by_path("/chosen");
 	const char *opt, *uuid;
-	int length = 0;
 	u32 version[3], marker;
 	bool ok;
 
-	opt = aurora_chosen_get_property(chosen, "j613-25g83-dcpext", &length);
-	ok = opt && length == 2 && opt[0] == '1' && !opt[1] &&
+	ok = !aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) &&
+		!strcmp(opt, "1") &&
 		of_machine_is_compatible("apple,j613") &&
 		!of_property_read_u32(np, "apple,j613-25g83-dcpext-handoff", &marker) && marker == 1 &&
 		!of_property_read_u32(np, "apple,t8122-dcpext-firmware-ready", &marker) && marker == 1 &&

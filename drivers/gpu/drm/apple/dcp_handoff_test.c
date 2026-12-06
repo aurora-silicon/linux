@@ -129,6 +129,15 @@ static void dcp_handoff_boot_notch_names(struct kunit *test)
 	renamed.next = &legacy;
 	renamed.value = "0";
 	KUNIT_EXPECT_FALSE(test, dcp_boot_show_notch(&chosen));
+	/* Empty, NUL-only, or unterminated aurora, falls back to asahi,. */
+	renamed.value = "";
+	renamed.length = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	renamed.length = 1;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	renamed.value = "0";
+	renamed.length = 1;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
 }
 
 static void dcp_handoff_live_rtkit_buf_valid(struct kunit *test)

@@ -28,12 +28,19 @@ aurora_chosen_find_property(const struct device_node *np, const char *key,
 	if (!np)
 		return NULL;
 	for (i = 0; i < ARRAY_SIZE(prefixes); i++) {
+		int len = 0;
+
 		if (snprintf(name, sizeof(name), "%s%s", prefixes[i], key) >=
 		    sizeof(name))
 			return NULL;
-		prop = of_find_property(np, name, lenp);
-		if (prop)
-			return prop;
+		prop = of_find_property(np, name, &len);
+		if (!prop || !prop->value || prop->length <= 0)
+			continue;
+		if (prop->length == 1 && ((const char *)prop->value)[0] == '\0')
+			continue;
+		if (lenp)
+			*lenp = len;
+		return prop;
 	}
 	return NULL;
 }
@@ -46,12 +53,50 @@ static inline const void *aurora_chosen_get_property(const struct device_node *n
 	return prop ? prop->value : NULL;
 }
 
+/*
+ * Read a non-empty NUL-terminated string property from /chosen, preferring
+ * @preferred and falling back to @legacy (LEGACY-ASAHI(2027-02-28)) when the
+ * preferred property is absent, empty, NUL-only, or unterminated. Never
+ * clobbers *out on failure.
+ */
+static inline int aurora_chosen_read_string_pair(const struct device_node *np,
+						 const char *preferred,
+						 const char *legacy,
+						 const char **out)
+{
+	const char *const names[] = { preferred, legacy };
+	unsigned int i;
+
+	if (!np)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		const char *val = NULL;
+
+		if (!names[i])
+			continue;
+		if (!of_property_read_string(np, names[i], &val) &&
+		    val && val[0] != '\0') {
+			*out = val;
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
 static inline int aurora_chosen_read_string(const struct device_node *np,
 					    const char *key, const char **out)
 {
-	struct property *prop = aurora_chosen_find_property(np, key, NULL);
+	char preferred[AURORA_CHOSEN_NAME_MAX];
+	char legacy[AURORA_CHOSEN_NAME_MAX];
 
-	return prop ? of_property_read_string(np, prop->name, out) : -EINVAL;
+	if (!np)
+		return -EINVAL;
+	if (snprintf(preferred, sizeof(preferred), "aurora,%s", key) >=
+	    sizeof(preferred))
+		return -EINVAL;
+	if (snprintf(legacy, sizeof(legacy), "asahi,%s", key) >= sizeof(legacy))
+		return -EINVAL;
+	return aurora_chosen_read_string_pair(np, preferred, legacy, out);
 }
 
 /* The /chosen/aurora,<key> node, else /chosen/asahi,<key>; of_node_put() it. */
