@@ -64,3 +64,8 @@
 &atcphy1 {
 	apple,dp-alt-mode;
 };
+
+/* Match T8132 laptops: enable in-band PCIe MSI WoWLAN in s2idle. */
+&wifi0 {
+	wakeup-source;
+};
