@@ -2648,7 +2648,8 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	 */
 	if (READ_ONCE(dcp->iomfb_template_pq) &&
 	    !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	      (dcp->main_display || dcp_has_panel(dcp))) &&
+	      (dcp->main_display || dcp_has_panel(dcp)) &&
+	      !dcp->hw.fw27_vrr_live) &&
 	    crtc_state->enable &&
 	    !(dcp_vrr_live(dcp) &&
 	      (READ_ONCE(dcp->vrr_enabled) || !crtc_state->vrr_enabled ||
@@ -14871,12 +14872,13 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_dcpext = {
 };
 #endif
 
-/* T6041 (M4 Pro/Max), desktop 26.6 firmware */
+/* T6041 (M4 Pro/Max), desktop 26.6 / 27.2 firmware */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041 = {
 	.iboot_handoff = "apple,t6041-handoff",
 	.num_dptx_ports = 2,
 	.afk_name_fallback = true,
 	.fw27_xrgb_alpha_only = true,
+	.fw27_vrr_live = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6041_dcpext = {

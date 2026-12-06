@@ -33,6 +33,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include "dcp-sdr-edid.h"
+#include "dcp-m4-ioreport.h"
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -2693,12 +2694,62 @@ static int iomfb_v27_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_v27_status);
 
+static int iomfb_v27_ioreport_show(struct seq_file *m, void *unused)
+{
+	struct apple_dcp *dcp = m->private;
+	struct dcp_m4_ioreport_sample sample;
+	void *buf;
+	size_t size, len = 0;
+	unsigned int i;
+	int ret;
+
+	if (!dcp || !dcp->rtk)
+		return -ENODEV;
+
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->pipe_off) ||
+	    READ_ONCE(dcp->s2r_fw_down))
+		return -EAGAIN;
+
+	size = apple_rtkit_ioreport_size(dcp->rtk);
+	if (size < DCP_M4_IOREPORT_HDR_SIZE || size > SZ_1M)
+		return -ENODEV;
+
+	buf = kvmalloc(size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	ret = apple_rtkit_ioreport_snapshot(dcp->rtk, buf, size, &len);
+	if (!ret)
+		ret = dcp_m4_ioreport_parse(buf, len, &sample);
+	kvfree(buf);
+	if (ret)
+		return ret;
+
+	seq_printf(m, "timestamp=%llu\n", sample.timestamp);
+	seq_printf(m, "channels=%u\n", sample.channels);
+	seq_printf(m, "frame_count=%llu\n", sample.frame_count);
+	seq_printf(m, "bl_frame_count=%llu\n", sample.bl_frame_count);
+	seq_printf(m, "duration_exp=%llu\n", sample.duration_exp);
+	seq_puts(m, "scanout_subframes=");
+	for (i = 0; i < sample.scanout_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.scanout_subframes[i]);
+	seq_putc(m, '\n');
+	seq_puts(m, "swap_subframes=");
+	for (i = 0; i < sample.swap_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.swap_subframes[i]);
+	seq_putc(m, '\n');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(iomfb_v27_ioreport);
+
 void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root)
 {
 	if (!dcp || !root)
 		return;
 	debugfs_create_file("iomfb_v27", 0400, root, dcp,
 			    &iomfb_v27_status_fops);
+	debugfs_create_file("dcp_ioreport", 0444, root, dcp,
+			    &iomfb_v27_ioreport_fops);
 }
 
 struct iomfb_crc_transaction {
@@ -4244,7 +4295,9 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	 * an internal ProMotion panel that runs adaptive at up to 120 Hz.
 	 */
 	ctx->zero_vrr_range_fallback = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-				      dcp->fw_compat == DCP_FIRMWARE_V_13_5;
+				      dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+				      (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+				       dcp->hw.fw27_vrr_live);
 	ctx->internal_present_deadline = dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP;
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP &&
 	    smp_load_acquire(&dcp->dptxport[0].tile_hint)) {

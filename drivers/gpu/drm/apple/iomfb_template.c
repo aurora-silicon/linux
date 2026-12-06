@@ -4493,12 +4493,17 @@ static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out,
 {
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if (!out || get_unaligned_le32(out)) {
-		struct dcp_wait_cookie *wait = cookie;
+		if (dcp->hw.fw27_vrr_live) {
+			dev_warn(dcp->dev, "v27 set_adaptive_sync returned %#x, continuing mode set\n",
+				 out ? get_unaligned_le32(out) : ~0U);
+		} else {
+			struct dcp_wait_cookie *wait = cookie;
 
-		wait->status = -EOPNOTSUPP;
-		complete(&wait->done);
-		kref_put(&wait->refcount, release_wait_cookie);
-		return;
+			wait->status = -EOPNOTSUPP;
+			complete(&wait->done);
+			kref_put(&wait->refcount, release_wait_cookie);
+			return;
+		}
 	}
 #endif
 	dcp_set_digital_out_mode(dcp, false, &dcp->mode,

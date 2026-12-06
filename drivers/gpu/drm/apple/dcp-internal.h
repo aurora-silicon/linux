@@ -532,6 +532,11 @@ struct apple_dcp_hw_data {
 	 * obtaining replay.
 	 */
 	bool v27_idle_cache;
+	/*
+	 * Firmware 27 ProMotion internal panel supports A500 param 15
+	 * (set_adaptive_sync, VRR=YES) cleanly (e.g. T6041 16.2" Mini-LED).
+	 */
+	bool fw27_vrr_live;
 };
 
 enum dcp_test_point {
