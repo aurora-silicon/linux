@@ -810,6 +810,70 @@ static bool dcp_cec_has_endpoint(struct apple_dcp *dcp)
 	return !!READ_ONCE(dcp->sleep_v27_ep[AV_AUDIO_ENDPOINT_DESKTOP - 0x20]);
 }
 
+static void dcp_cec_stop_and_drain(struct dcp_cec *cec)
+{
+	struct apple_epic_service *term_srv = NULL;
+	struct apple_epic_service *srv = NULL;
+	bool term_was_open = false;
+	u32 term_chan = 0;
+
+	scoped_guard(spinlock_irqsave, &cec->lock) {
+		cec->stopping = true;
+		cec->rx_enabled = false;
+		cec->tx_seq++;
+		cec->tx_pending = false;
+		cec->close_gen++;
+		cec->pa_invalidate_pending = false;
+		cec->hpd_event_pending = false;
+		cec->pa_event_pending = false;
+		cec->poll_pa_pending = false;
+		if (cec->terminate_pending) {
+			cec->terminate_pending = false;
+			if (cec->srv && cec->gen == cec->terminate_gen) {
+				term_srv = cec->srv;
+				term_chan = cec->terminate_chan;
+				term_was_open = cec->opened_gen == cec->gen;
+				cec->srv = NULL;
+				cec->opened_gen = 0;
+				cec->gen++;
+			}
+		} else if (cec->srv && cec->opened_gen == cec->gen) {
+			srv = afk_service_get(cec->srv);
+			cec->opened_gen = 0;
+		}
+	}
+
+	scoped_guard(spinlock_irqsave, &cec->rx_lock) {
+		cec->rx_stopping = true;
+		cec->rx_head = 0;
+		cec->rx_tail = 0;
+		cec->rx_count = 0;
+	}
+
+	/*
+	 * Drain all works before releasing the adapter so no worker can touch
+	 * a freed struct cec_adapter. Keep a live cec->srv pinned across
+	 * component unbind so a rebind re-opens it without waiting for a
+	 * hotplug relink, while completing any pending Terminate teardown.
+	 */
+	cancel_work_sync(&cec->tx_work);
+	cancel_work_sync(&cec->lifecycle_work);
+	cancel_work_sync(&cec->rx_work);
+
+	if (term_srv) {
+		if (term_was_open) {
+			scoped_guard(mutex, &cec->open_lock)
+				dcp_cec_cmd_close(term_srv);
+		}
+		afk_service_retire_channel(term_srv, term_chan);
+		afk_service_put(term_srv);
+	} else if (srv) {
+		scoped_guard(mutex, &cec->open_lock)
+			dcp_cec_cmd_close(srv);
+		afk_service_put(srv);
+	}
+}
+
 int dcp_cec_register(struct apple_dcp *dcp)
 {
 	struct cec_connector_info conn_info;
@@ -858,10 +922,7 @@ int dcp_cec_register(struct apple_dcp *dcp)
 	WRITE_ONCE(cec->adap, adap);
 	ret = cec_register_adapter(adap, dcp->dev);
 	if (ret) {
-		scoped_guard(spinlock_irqsave, &cec->lock)
-			cec->stopping = true;
-		scoped_guard(spinlock_irqsave, &cec->rx_lock)
-			cec->rx_stopping = true;
+		dcp_cec_stop_and_drain(cec);
 		WRITE_ONCE(cec->adap, NULL);
 		cec_delete_adapter(adap);
 		dev_warn(dcp->dev, "CEC: failed to register adapter: %d\n", ret);
@@ -878,72 +939,14 @@ int dcp_cec_register(struct apple_dcp *dcp)
 
 void dcp_cec_unregister(struct apple_dcp *dcp)
 {
-	struct apple_epic_service *term_srv = NULL;
-	struct apple_epic_service *srv = NULL;
 	struct cec_adapter *adap;
 	struct dcp_cec *cec;
-	bool term_was_open = false;
-	u32 term_chan = 0;
 
 	if (!dcp || !dcp->cec)
 		return;
 
 	cec = dcp->cec;
-	scoped_guard(spinlock_irqsave, &cec->lock) {
-		cec->stopping = true;
-		cec->rx_enabled = false;
-		cec->tx_seq++;
-		cec->tx_pending = false;
-		cec->close_gen++;
-		cec->pa_invalidate_pending = false;
-		cec->hpd_event_pending = false;
-		cec->pa_event_pending = false;
-		cec->poll_pa_pending = false;
-		if (cec->terminate_pending) {
-			cec->terminate_pending = false;
-			if (cec->srv && cec->gen == cec->terminate_gen) {
-				term_srv = cec->srv;
-				term_chan = cec->terminate_chan;
-				term_was_open = cec->opened_gen == cec->gen;
-				cec->srv = NULL;
-				cec->opened_gen = 0;
-				cec->gen++;
-			}
-		} else if (cec->srv && cec->opened_gen == cec->gen) {
-			srv = afk_service_get(cec->srv);
-			cec->opened_gen = 0;
-		}
-	}
-
-	scoped_guard(spinlock_irqsave, &cec->rx_lock) {
-		cec->rx_stopping = true;
-		cec->rx_head = 0;
-		cec->rx_tail = 0;
-		cec->rx_count = 0;
-	}
-
-	/*
-	 * Drain all works before unregistering the adapter so no worker can
-	 * touch a freed struct cec_adapter. Keep a live cec->srv pinned across
-	 * component unbind so a rebind re-opens it without waiting for a
-	 * hotplug relink, while completing any pending Terminate teardown.
-	 */
-	cancel_work_sync(&cec->tx_work);
-	cancel_work_sync(&cec->lifecycle_work);
-	cancel_work_sync(&cec->rx_work);
-
-	if (term_srv) {
-		if (term_was_open) {
-			scoped_guard(mutex, &cec->open_lock)
-				dcp_cec_cmd_close(term_srv);
-		}
-		afk_service_retire_channel(term_srv, term_chan);
-		afk_service_put(term_srv);
-	} else if (srv) {
-		scoped_guard(mutex, &cec->open_lock)
-			dcp_cec_cmd_close(srv);
-		afk_service_put(srv);
-	}
+	dcp_cec_stop_and_drain(cec);
 
 	adap = READ_ONCE(cec->adap);
 	if (adap) {

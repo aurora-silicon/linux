@@ -879,6 +879,60 @@ static void cec_adap_terminate_while_stopped_and_rx_drain_test(struct kunit *tes
 	dcp_cec_test_teardown(ctx);
 }
 
+static void cec_adap_stop_and_drain_retires_pending_terminate_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	u8 rx_body[DCP_CEC_RPT_RX_FRAME_LEN] = {};
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+
+	/*
+	 * Simulate concurrent work/RX/Terminate state queued during the
+	 * dcp_cec_register() window before cec_register_adapter() fails:
+	 * dcp_cec_stop_and_drain() must cancel all works, drain rx_ring,
+	 * close the open client, and retire the pending Terminate channel.
+	 */
+	scoped_guard(spinlock_irqsave, &cec->rx_lock) {
+		cec->rx_head = 0;
+		cec->rx_tail = 1;
+		cec->rx_count = 1;
+	}
+	scoped_guard(spinlock_irqsave, &cec->lock) {
+		cec->terminate_pending = true;
+		cec->terminate_gen = cec->gen;
+		cec->terminate_chan = 1;
+	}
+	dcp_cec_stop_and_drain(cec);
+
+	KUNIT_EXPECT_TRUE(test, cec->stopping);
+	KUNIT_EXPECT_TRUE(test, cec->rx_stopping);
+	KUNIT_EXPECT_EQ(test, cec->rx_count, 0U);
+	KUNIT_EXPECT_NULL(test, cec->srv);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, afk_service_retired(&ctx->srv[0], 1));
+	KUNIT_EXPECT_FALSE(test, ctx->srv[0].enabled);
+	KUNIT_EXPECT_EQ(test, ctx->srv[0].users, 0U);
+	KUNIT_EXPECT_FALSE(test, work_busy(&cec->tx_work));
+	KUNIT_EXPECT_FALSE(test, work_busy(&cec->lifecycle_work));
+	KUNIT_EXPECT_FALSE(test, work_busy(&cec->rx_work));
+
+	/* Late RX frame after stop_and_drain must not re-arm rx_work. */
+	rx_body[0x00] = 0x04;
+	rx_body[0x01] = 0x8f;
+	rx_body[0x10] = 1;
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_RX_FRAME,
+			    rx_body, sizeof(rx_body));
+	KUNIT_EXPECT_EQ(test, cec->rx_count, 0U);
+	KUNIT_EXPECT_FALSE(test, work_busy(&cec->rx_work));
+
+	dcp_cec_test_teardown(ctx);
+}
+
 static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pa_and_terminate_test),
 	KUNIT_CASE(cec_adap_la_mask_and_singleton_replace_test),
@@ -892,6 +946,7 @@ static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_concurrent_replace_preserves_state_test),
 	KUNIT_CASE(cec_adap_unregister_retires_pending_terminate_test),
 	KUNIT_CASE(cec_adap_terminate_while_stopped_and_rx_drain_test),
+	KUNIT_CASE(cec_adap_stop_and_drain_retires_pending_terminate_test),
 	{}
 };
 
