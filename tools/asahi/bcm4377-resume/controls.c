@@ -336,6 +336,43 @@ int main(int argc,char **argv) {
 		assert(hci_resumes == 1 && quiesces == 2 && b.quiesced && !warnings);
 		assert(!b.needs_reset && !b.reset_with_pci_lock && (h.flags & HCI_UP));
 		break;
+	case 63:
+		/* Closed HCI quiesces once, re-asserts QUIESCE on consecutive retained
+		 * sleeps without UNQUIESCE on resume, and unquiesces on subsequent open. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		req_locked = false;
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 1 && !unquiesces);
+		resume_cycle(&dev);
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 2 && !unquiesces);
+		resume_cycle(&dev);
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 3 && !unquiesces);
+		req_locked = true;
+		assert(!hci_dev_open_sync(&h));
+		req_locked = false;
+		assert(!b.hci_quiesced && unquiesces == 1 && !b.needs_reset);
+		break;
+	case 64:
+		/* Closed HCI open fails closed with -ENODEV when MMIO is absent. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		pci_command = 0;
+		assert(bcm4377_hci_open(&h) == -ENODEV);
+		req_locked = false;
+		assert(!b.hci_quiesced && b.needs_reset && !unquiesces);
+		break;
+	case 65:
+		/* Firmware power-loss resume clears hci_quiesced alongside quiesced. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		req_locked = false;
+		assert(b.hci_quiesced && quiesces == 1);
+		assert(!bcm4377_suspend(&dev));
+		assert(b.hci_quiesced && b.quiesced && quiesces == 2);
+		firmware_resume = true;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.hci_quiesced && !b.quiesced && b.needs_reset && !unquiesces);
+		break;
  default:abort();
  }
 	if (control == 6 || control == 44 || control == 45 ||
