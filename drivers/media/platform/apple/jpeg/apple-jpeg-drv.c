@@ -696,19 +696,15 @@ static int aj_encoder_cmd(struct file *file, void *priv, struct v4l2_encoder_cmd
 	ret = v4l2_m2m_ioctl_try_encoder_cmd(file, priv, ec);
 	if (ret)
 		return ret;
-	if (ec->cmd != V4L2_ENC_CMD_STOP) {
-		ret = v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
-		/* A new stream after a drain: the next LAST is a new one. */
-		if (!ret)
-			vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
-		return ret;
-	}
 	spin_lock_irqsave(&ctx->drain_lock, flags);
 	ret = v4l2_m2m_encoder_cmd(file, ctx->fh.m2m_ctx, ec);
 	/* Nothing left to encode: STOP completed at once, so EOS now. */
-	if (!ret && v4l2_m2m_has_stopped(ctx->fh.m2m_ctx))
+	if (!ret && ec->cmd == V4L2_ENC_CMD_STOP && v4l2_m2m_has_stopped(ctx->fh.m2m_ctx))
 		v4l2_event_queue_fh(&ctx->fh, &aj_eos);
 	spin_unlock_irqrestore(&ctx->drain_lock, flags);
+	/* A new stream after a drain: the next LAST is a new one. */
+	if (!ret && ec->cmd == V4L2_ENC_CMD_START)
+		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
 	return ret;
 }
 
