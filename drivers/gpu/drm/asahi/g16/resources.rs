@@ -3183,7 +3183,7 @@ impl Prepared {
             _ => {
                 cache.late_pb.store(LATE_PB_ADDING, Ordering::Release);
                 let (owner, vm) = (cache.clone(), vm.clone());
-                if workqueue::system_unbound()
+                if workqueue::system_dfl()
                     .try_spawn(GFP_NOWAIT, move || owner.add_late_pb(&vm))
                     .is_err()
                 {
