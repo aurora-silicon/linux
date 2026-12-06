@@ -121,8 +121,23 @@ static const u32 t8112_ps_aon_wake_order[] = {
 #define T8112_PS_ISP_SYS	0x438
 #define T8112_PS_ATC0_PCIE	0x460
 #define T8112_PS_ATC1_PCIE	0x488
+#define T8112_PS_ISPSENS0	0x178
+#define T8112_PS_ISPSENS1	0x180
+#define T8112_PS_ISPSENS2	0x188
+#define T8112_PS_ISPSENS3	0x190
+#define T8112_PS_FPWM1		0x1d0
+#define T8112_PS_I2C4		0x200
+#define T8112_PS_ISP_SET4	0x4020
 
-/* Domains lowered children-before-parents at commit (GFX first while PMP is running). */
+/*
+ * Domains lowered children-before-parents at commit (GFX first while PMP is running).
+ *
+ * ISP_SET4, ISPSENS0..3, FPWM1 and I2C4: blocks a board may have no driver for (the Mac mini
+ * has no camera, keyboard backlight or I2C4 device) that the boot loader leaves clock-gated
+ * (target and actual 4). genpd reads them as off and never touches them, and with any of them
+ * up the SoC doesn't go down after the commit: the commit watchdog resets it. With a driver
+ * they are already off here and are skipped.
+ */
 static const u32 t8112_commit_off[] = {
 	T8112_PS_GFX,		/* 0: lowered before PMP stop */
 	T8112_PS_DISP0_CPU0,
@@ -131,7 +146,14 @@ static const u32 t8112_commit_off[] = {
 	T8112_PS_DISPEXT_CPU0,
 	T8112_PS_DISPEXT_FE,
 	T8112_PS_DISPEXT_SYS,
+	T8112_PS_ISP_SET4,
+	T8112_PS_ISPSENS0,
+	T8112_PS_ISPSENS1,
+	T8112_PS_ISPSENS2,
+	T8112_PS_ISPSENS3,
 	T8112_PS_ISP_SYS,
+	T8112_PS_FPWM1,
+	T8112_PS_I2C4,
 	T8112_PS_ATC1_PCIE,
 	T8112_PS_ATC1_COMMON,
 	T8112_PS_ATC0_PCIE,
@@ -145,6 +167,7 @@ static const u32 t8112_commit_off[] = {
 	T8112_PS_PCIE_REF,
 	T8112_PS_GPIO,
 };
+static_assert(ARRAY_SIZE(t8112_commit_off) <= 32);
 
 static const u32 t8112_aon_commit_off[] = {
 	T8112_AON_ATC0_USB,
