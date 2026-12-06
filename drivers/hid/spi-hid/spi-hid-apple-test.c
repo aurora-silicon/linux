@@ -577,6 +577,53 @@ static void spihid_test_status_classification(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, spihid->get_report_recovered, 2);
 }
 
+static void spihid_test_device_info_strings(struct kunit *test)
+{
+	static const char vendor[] = "Apple Inc.";
+	static const char product[] = "Apple Internal Keyboard / Trackpad";
+	static const char serial[] = "FM7123456789ABC";
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spihid_device_info *info;
+	u8 payload[128] = {};
+	u16 off = sizeof(*info);
+	size_t vlen = strlen(vendor);
+	size_t plen = strlen(product);
+	size_t slen = strlen(serial);
+
+	info = (struct spihid_device_info *)payload;
+	info->num_devices = cpu_to_le16(4);
+	info->vendor_id = cpu_to_le16(0x05ac);
+	info->product_id = cpu_to_le16(0x0281);
+	info->version_number = cpu_to_le16(0x0100);
+
+	info->vendor_str[0] = cpu_to_le16(off);
+	info->vendor_str[1] = cpu_to_le16(vlen);
+	memcpy(payload + off, vendor, vlen);
+	off += vlen;
+
+	info->product_str[0] = cpu_to_le16(off);
+	info->product_str[1] = cpu_to_le16(plen);
+	memcpy(payload + off, product, plen);
+	off += plen;
+
+	info->serial_str[0] = cpu_to_le16(off);
+	info->serial_str[1] = cpu_to_le16(slen);
+	memcpy(payload + off, serial, slen);
+	off += slen;
+
+	KUNIT_ASSERT_TRUE(test, spihid_process_device_info(spihid,
+							   SPIHID_DEVICE_ID_INFO,
+							   payload, off));
+	KUNIT_EXPECT_EQ(test, spihid->num_devices, 4U);
+	KUNIT_EXPECT_EQ(test, spihid->vendor_id, 0x05acU);
+	KUNIT_EXPECT_EQ(test, spihid->product_id, 0x0281U);
+	KUNIT_EXPECT_EQ(test, spihid->version_number, 0x0100U);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->vendor, vendor);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->product, product);
+	KUNIT_EXPECT_STREQ(test, (const char *)spihid->serial, serial);
+}
+
 static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_bad_status),
 	KUNIT_CASE(spihid_test_later_get_bad_status),
@@ -594,6 +641,7 @@ static struct kunit_case spihid_test_cases[] = {
 	KUNIT_CASE(spihid_test_probe_boot_timeout),
 	KUNIT_CASE(spihid_test_probe_info_timeout),
 	KUNIT_CASE(spihid_test_remove_irq_first),
+	KUNIT_CASE(spihid_test_device_info_strings),
 	{}
 };
 
