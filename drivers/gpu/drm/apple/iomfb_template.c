@@ -2711,6 +2711,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 #endif
 	dev_info(dcp->dev, "dcp_poweron() starting\n");
 	WRITE_ONCE(dcp->pipe_off, false);
+	WRITE_ONCE(dcp->pipe_off_since_start, false);
 #if DCP_FW_H17(DCP_FW_VER)
 	if (dcp_is_ext26(dcp))
 		return; /* Native26 publishes A473 only after a successful A413. */
