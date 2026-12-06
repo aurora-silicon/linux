@@ -2231,17 +2231,20 @@ static bool dcpaud_refresh_eld_from_edid(struct dcp_audio *dcpaud)
 bool dcpaud_kunit_refresh_eld(struct device *dcp_dev, u8 *stored_eld,
 			      bool connected)
 {
-	struct dcp_audio dcpaud = {
-		.dcp_dev = dcp_dev,
-		.connected = connected,
-	};
+	struct dcp_audio *dcpaud;
 	bool changed;
 
-	mutex_init(&dcpaud.data_lock);
-	memcpy(dcpaud.eld, stored_eld, DCPAUD_ELD_SIZE);
-	changed = dcpaud_refresh_eld_from_edid(&dcpaud);
-	memcpy(stored_eld, dcpaud.eld, DCPAUD_ELD_SIZE);
-	mutex_destroy(&dcpaud.data_lock);
+	dcpaud = kzalloc_obj(*dcpaud);
+	if (!dcpaud)
+		return false;
+	dcpaud->dcp_dev = dcp_dev;
+	dcpaud->connected = connected;
+	mutex_init(&dcpaud->data_lock);
+	memcpy(dcpaud->eld, stored_eld, DCPAUD_ELD_SIZE);
+	changed = dcpaud_refresh_eld_from_edid(dcpaud);
+	memcpy(stored_eld, dcpaud->eld, DCPAUD_ELD_SIZE);
+	mutex_destroy(&dcpaud->data_lock);
+	kfree(dcpaud);
 	return changed;
 }
 #endif

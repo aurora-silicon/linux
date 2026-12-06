@@ -36,6 +36,7 @@
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_eld.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -649,7 +650,8 @@ static bool t8132_ext_eld_publish(struct t8132_ext_out *out,
 	if (out->eld_gen == start_gen) {
 		memcpy(out->eld, eld, sizeof(out->eld));
 		out->eld_valid = true;
-		out->eld_lost = false;
+		if (eld[DRM_ELD_VER])
+			out->eld_lost = false;
 		published = true;
 	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
@@ -989,21 +991,34 @@ static int t8132_ext_sleep_prepare(struct t8132_ext_out *out)
  * finds what the sleep changed, if anything (a display gone, also from a
  * CRTC that is off, or a new link or sink).
  */
-static void t8132_ext_hold_end(struct t8132_ext_out *out, bool hotplug)
+static bool t8132_ext_hold_end_locked(struct t8132_ext_out *out, bool hotplug,
+				      bool sink_lost)
 {
-	struct apple_dcp *owner = t8132_ext_owner(out);
-	bool sink_lost = !owner || iomfb_m4_ext_detect(owner) <= 0;
-	unsigned long flags;
+	bool schedule = false;
 
-	spin_lock_irqsave(&t8132_ext_lock, flags);
 	if ((hotplug || out->hotplug_held) && !out->dying) {
 		if (sink_lost)
 			t8132_ext_eld_invalidate_locked(out);
 		else
 			out->eld_gen++;
-		schedule_work(&out->hotplug_work);
+		schedule = true;
 	}
 	out->hotplug_held = false;
+	return schedule;
+}
+
+static void t8132_ext_hold_end(struct t8132_ext_out *out, bool hotplug)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&t8132_ext_lock, flags);
+	{
+		struct apple_dcp *owner = t8132_ext_owner(out);
+		bool sink_lost = !owner || iomfb_m4_ext_detect(owner) <= 0;
+
+		if (t8132_ext_hold_end_locked(out, hotplug, sink_lost))
+			schedule_work(&out->hotplug_work);
+	}
 	spin_unlock_irqrestore(&t8132_ext_lock, flags);
 }
 
@@ -1354,7 +1369,6 @@ int t8132_ext_drm_init(struct drm_device *drm)
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST) && IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
-#include <drm/drm_eld.h>
 #include <kunit/platform_device.h>
 #include <kunit/test.h>
 #include "audio.h"
@@ -1491,6 +1505,43 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
 				   "MPG 325CQRXF", 12);
 
+		/* Connected sleep-hold release bumps eld_gen while keeping Monitor A in ALSA. */
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hold_end_locked(out, false, false);
+		gen_b = out->eld_gen;
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		KUNIT_EXPECT_FALSE(test, out->hotplug_held);
+		KUNIT_EXPECT_NE(test, gen_b, gen_a);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)), 0);
+		KUNIT_EXPECT_MEMEQ(test, eld, mon_a, sizeof(eld));
+		KUNIT_EXPECT_FALSE(test,
+				   dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
+		/* Disconnected sleep-hold release marks eld_lost and clears ALSA Monitor A. */
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hold_end_locked(out, true, true);
+		gen_a = out->eld_gen;
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		memset(eld, 0x5a, sizeof(eld));
+		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
+				-ENOLINK);
+		KUNIT_EXPECT_MEMEQ(test, eld, empty, sizeof(eld));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_EQ(test, drm_eld_mnl(alsa_eld), 0);
+
+		/* Re-publish Monitor A for the connected EDID retry & fast-swap checks. */
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
+		KUNIT_EXPECT_TRUE(test,
+				  dcpaud_kunit_refresh_eld(&pdev->dev, alsa_eld, true));
+		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
+				   "MPG 325CQRXF", 12);
+
 		/*
 		 * Ordinary EDID retry / connected hotplug refresh schedules
 		 * reprobe without setting eld_lost, so ALSA retains Monitor A
@@ -1518,7 +1569,12 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 		KUNIT_EXPECT_MEMEQ(test, alsa_eld + DRM_ELD_MONITOR_NAME_STRING,
 				   "MPG 325CQRXF", 12);
 
-		/* Confirmed sink loss reports -ENOLINK and clears Monitor A from ALSA ELD. */
+		/*
+		 * Fast swap: confirmed sink loss followed by reconnect and an
+		 * empty initial EDID publish must keep returning -ENOLINK until
+		 * Monitor B publishes a valid ELD, so ALSA cannot stay stuck on
+		 * Monitor A.
+		 */
 		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_a, mon_a));
 		spin_lock_irqsave(&t8132_ext_lock, flags);
 		scheduled = t8132_ext_hotplug_note_locked(out, false, true);
@@ -1526,6 +1582,11 @@ static void t8132_ext_eld_sink_lookup_test(struct kunit *test)
 		spin_unlock_irqrestore(&t8132_ext_lock, flags);
 		KUNIT_EXPECT_TRUE(test, scheduled);
 		KUNIT_EXPECT_NE(test, gen_b, gen_a);
+		spin_lock_irqsave(&t8132_ext_lock, flags);
+		scheduled = t8132_ext_hotplug_note_locked(out, false, false);
+		spin_unlock_irqrestore(&t8132_ext_lock, flags);
+		KUNIT_EXPECT_TRUE(test, scheduled);
+		KUNIT_EXPECT_TRUE(test, t8132_ext_eld_publish(out, gen_b, empty));
 		memset(eld, 0x5a, sizeof(eld));
 		KUNIT_EXPECT_EQ(test, dcp_audio_sink_eld(&pdev->dev, eld, sizeof(eld)),
 				-ENOLINK);
