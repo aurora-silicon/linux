@@ -429,7 +429,7 @@ static int dcp_secure_port_init(struct apple_dcp *dcp)
  * gets back at power-on. It counts in pmc-dcp where the node has that word. The DART streams
  * are the ones its DARTs have enabled at probe, see dcp_s2r_layout_streams().
  */
-static int dcp_s2r_layout_from_dt(struct apple_dcp *dcp)
+static int dcp_s2r_layout_from_dt(struct apple_dcp *dcp, bool ps_only)
 {
 	struct dcp_s2r_layout *l = &dcp->s2r_dt_layout;
 	struct device_node *power, *pmgr = NULL, *ps[3] = {};
@@ -441,10 +441,9 @@ static int dcp_s2r_layout_from_dt(struct apple_dcp *dcp)
 	power = of_parse_phandle(dcp->dev->of_node, "apple,display-power", 0);
 	if (!power)
 		return -ENODEV;
-	if (of_address_to_resource(power, of_property_match_string(power, "reg-names", "ps"),
-				   &ps_res) ||
-	    of_address_to_resource(power, of_property_match_string(power, "reg-names", "pwrgate"),
-				   &gate_res))
+	if ((ps_only && !of_device_is_compatible(power, "apple,t6020-display-power")) ||
+	    of_address_to_resource(power, of_property_match_string(power, "reg-names", "ps"),
+				   &ps_res))
 		goto out;
 	ps[0] = of_parse_phandle(dcp->dev->of_node, "power-domains", 0);
 	for (i = 1; i < 3 && ps[i - 1]; i++)
@@ -463,6 +462,19 @@ static int dcp_s2r_layout_from_dt(struct apple_dcp *dcp)
 		    off[i] % 4)
 			goto out;
 	}
+	*l = (struct dcp_s2r_layout){
+		.disp_cpu = off[0],
+		.disp_fe = off[1],
+		.disp_sys = off[2],
+	};
+	/* The 13.5 restart only cycles the three power domains. */
+	if (ps_only) {
+		err = 0;
+		goto out;
+	}
+	if (of_address_to_resource(power, of_property_match_string(power, "reg-names", "pwrgate"),
+				   &gate_res))
+		goto out;
 	if (of_property_read_u32_array(ps[0], "apple,retention-workaround", ret, 6) ||
 	    of_property_count_u32_elems(ps[0], "apple,retention-workaround") != 6)
 		goto out;
@@ -478,18 +490,13 @@ static int dcp_s2r_layout_from_dt(struct apple_dcp *dcp)
 		err = -ENOMEM;
 		goto out;
 	}
-	*l = (struct dcp_s2r_layout){
-		.disp_cpu = off[0],
-		.disp_fe = off[1],
-		.disp_sys = off[2],
-		.ret_ff = pmgr_res.start + ret[0] - gate_res.start,
-		.ret_ff_mask = ret[1],
-		.ret_ff_off = ret[2],
-		.ret_mem = pmgr_res.start + ret[3] - gate_res.start,
-		.ret_mem_mask = ret[4],
-		.ret_mem_off = ret[5],
-		.pmc_dcp = of_property_match_string(power, "reg-names", "pmc-dcp") >= 0,
-	};
+	l->ret_ff = pmgr_res.start + ret[0] - gate_res.start;
+	l->ret_ff_mask = ret[1];
+	l->ret_ff_off = ret[2];
+	l->ret_mem = pmgr_res.start + ret[3] - gate_res.start;
+	l->ret_mem_mask = ret[4];
+	l->ret_mem_off = ret[5];
+	l->pmc_dcp = of_property_match_string(power, "reg-names", "pmc-dcp") >= 0;
 	l->ret_ff_on = readl(gate + l->ret_ff);
 	l->ret_mem_on = readl(gate + l->ret_mem);
 	iounmap(gate);
@@ -505,6 +512,8 @@ out:
 	of_node_put(power);
 	return err;
 }
+
+static void dcp_s2r_t6020_ext_init(struct apple_dcp *dcp);
 
 static struct device *dcp_s2r_find_dart(struct device_node *np);
 
@@ -555,7 +564,7 @@ static void dcp_s2r_check_dt(struct apple_dcp *dcp)
 		dcp->hw.s2r = false;
 	}
 	if (dcp->hw.s2r && !dcp->hw.s2r_layout) {
-		int ret = dcp_s2r_layout_from_dt(dcp) ?: dcp_s2r_layout_streams(dcp);
+		int ret = dcp_s2r_layout_from_dt(dcp, false) ?: dcp_s2r_layout_streams(dcp);
 
 		if (ret) {
 			dev_info(dcp->dev, "no display power layout (%d), the firmware keeps running\n",
@@ -574,7 +583,7 @@ static void dcp_s2r_check_dt(struct apple_dcp *dcp)
 	 * without the lab parameter and refuses a deep sleep instead.
 	 */
 	if (dcp->hw.s2r_ext && !dcp->hw.s2r_layout) {
-		int ret = dcp_s2r_layout_from_dt(dcp) ?: dcp_s2r_layout_streams(dcp);
+		int ret = dcp_s2r_layout_from_dt(dcp, false) ?: dcp_s2r_layout_streams(dcp);
 
 		if (ret) {
 			dev_dbg(dcp->dev, "no display power layout (%d)\n", ret);
@@ -9729,6 +9738,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	dcp->connector_type = dcp->fixed_connector_type;
 	dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	of_property_read_u32(dev->of_node, "apple,dcp-index", &dcp->index);
+	if (of_device_is_compatible(dev->of_node, "apple,t6020-dcpext"))
+		dcp_s2r_t6020_ext_init(dcp);
 	if (of_device_is_compatible(dev->of_node, "apple,t8142-dcpext") &&
 	    (dcp->index < 1 || dcp->index > 2))
 		return dev_err_probe(dev, -EINVAL, "invalid external display index\n");
@@ -10912,9 +10923,22 @@ static bool dcp_s2r_is_t8142_ext(struct apple_dcp *dcp)
 	return of_device_is_compatible(dcp->dev->of_node, "apple,t8142-dcpext");
 }
 
-static bool dcp_s2r_is_t6020_ext(struct apple_dcp *dcp)
+static void dcp_s2r_t6020_ext_init(struct apple_dcp *dcp)
 {
-	return of_device_is_compatible(dcp->dev->of_node, "apple,t6020-dcpext");
+	if (dcp->index >= 1 && dcp->index <= ARRAY_SIZE(dcp_s2r_t6020_ext)) {
+		dcp->hw.s2r_layout = &dcp_s2r_t6020_ext[dcp->index - 1];
+		dcp->hw.s2r_ext = true;
+		return;
+	}
+
+	/*
+	 * DISPEXT2/3 have their own PMGR bank. Take the three words from this
+	 * processor's domain chain only when its display-power window agrees.
+	 * This is a 13.5 restart layout, not a firmware-27 stop or idle layout.
+	 */
+	if ((dcp->index == 3 || dcp->index == 4) &&
+	    dcp->fw_compat == DCP_FIRMWARE_V_13_5 && !dcp_s2r_layout_from_dt(dcp, true))
+		dcp->hw.s2r_layout = &dcp->s2r_dt_layout;
 }
 
 /*
@@ -10931,9 +10955,6 @@ static const struct dcp_s2r_layout *dcp_s2r_layout(struct apple_dcp *dcp)
 {
 	if (dcp_s2r_is_t8142_ext(dcp))
 		return &dcp_s2r_t8142_ext[dcp->index - 1];
-	if (dcp_s2r_is_t6020_ext(dcp) && dcp->index >= 1 &&
-	    dcp->index <= ARRAY_SIZE(dcp_s2r_t6020_ext))
-		return &dcp_s2r_t6020_ext[dcp->index - 1];
 	if (dcp->hw.s2r_layout)
 		return dcp->hw.s2r_layout;
 	return dcp->s2r_dt_layout_ok ? &dcp->s2r_dt_layout : &dcp_s2r_t8140;
@@ -13987,16 +14008,16 @@ bool dcp_sleep_keeps_firmware(struct device *dev)
 EXPORT_SYMBOL_GPL(dcp_sleep_keeps_firmware);
 
 /*
- * The power words this cycles, from the SoC's S2R layout: T6020's, the only SoC this has run
- * on (the internal DCP and dcpext0/1, which the T6020 sleep commit stops alike). Other
- * SoCs' DCPs on 13.5 firmware keep the generic sleep until their words are checked.
+ * The T602x 13.5 restart cycles only the processor's CPU, FE and SYS words.
+ * The two external processors in the south PMGR need their own described
+ * chain; without it they keep the generic suspend path.
  */
 static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp)
 {
-	if (dcp->hw.s2r_layout == &dcp_s2r_t6020 ||
-	    (dcp_s2r_is_t6020_ext(dcp) && dcp->index >= 1 &&
-	     dcp->index <= ARRAY_SIZE(dcp_s2r_t6020_ext)))
-		return dcp_s2r_layout(dcp);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
+	    (dcp->hw.s2r_layout == &dcp_s2r_t6020 ||
+	     of_device_is_compatible(dcp->dev->of_node, "apple,t6020-dcpext")))
+		return dcp->hw.s2r_layout;
 	return NULL;
 }
 
@@ -14013,8 +14034,7 @@ static bool dcp_s2r_13_5_wanted(struct apple_dcp *dcp)
 {
 	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && pm_suspend_via_firmware() &&
 	       pm_suspend_target_state == PM_SUSPEND_MEM && !dcp->external &&
-	       dcp_s2r_13_5_layout(dcp) &&
-	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 && !IS_ERR_OR_NULL(dcp->rtk) &&
+	       dcp_s2r_13_5_layout(dcp) && !IS_ERR_OR_NULL(dcp->rtk) &&
 	       !IS_ERR_OR_NULL(dcp->coproc_reg) && !READ_ONCE(dcp->crashed) &&
 	       apple_sleep_commit_stops_coprocs() && !apple_sleep_dry_run();
 }
@@ -14709,12 +14729,10 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6020_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.t6020_tunnel_flow = true,
-	.s2r_ext = true,
 	.s2r_untested = true,
 	.s2r_no_secure_port = true,
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
-	.s2r_layout = &dcp_s2r_t6020_ext[0],
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8112 = {
