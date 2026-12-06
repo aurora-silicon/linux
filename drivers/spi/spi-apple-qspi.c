@@ -1615,6 +1615,15 @@ static bool apple_qspi_test_owns(const struct apple_qspi *qspi)
 	return st->pdev && qspi->dev == &st->pdev->dev;
 }
 
+static bool apple_qspi_test_lock_held(struct apple_qspi *qspi)
+{
+#ifdef CONFIG_LOCKDEP
+	return lockdep_is_held(&qspi->lock);
+#else
+	return true;
+#endif
+}
+
 static u32 apple_qspi_test_p_read(struct apple_qspi *qspi, u32 reg)
 {
 	struct apple_qspi_test_state *st = apple_qspi_test_ctx;
@@ -1622,7 +1631,7 @@ static u32 apple_qspi_test_p_read(struct apple_qspi *qspi, u32 reg)
 	if (!apple_qspi_test_owns(qspi))
 		return readl_relaxed(qspi->p + reg);
 	if (st->track_irq_lock && reg == APPLE_QSPI_P_IRQ_STATUS &&
-	    !lockdep_is_held(&qspi->lock))
+	    !apple_qspi_test_lock_held(qspi))
 		st->irq_status_unlocked_accesses++;
 	if (reg == APPLE_QSPI_P_IRQ_STATUS)
 		return st->p_irq_status;
@@ -1640,7 +1649,7 @@ static void apple_qspi_test_p_write(struct apple_qspi *qspi, u32 reg, u32 val)
 		return;
 	}
 	if (st->track_irq_lock && reg == APPLE_QSPI_P_IRQ_STATUS &&
-	    !lockdep_is_held(&qspi->lock))
+	    !apple_qspi_test_lock_held(qspi))
 		st->irq_status_unlocked_accesses++;
 	if (reg == APPLE_QSPI_P_IRQ_STATUS)
 		st->p_irq_status &= ~val;
@@ -1653,7 +1662,7 @@ static u32 apple_qspi_test_c_read(struct apple_qspi *qspi, u32 reg)
 	if (!apple_qspi_test_owns(qspi))
 		return readl_relaxed(qspi->c + reg);
 	if (st->track_irq_lock && reg == APPLE_QSPI_C_IRQ_STATUS &&
-	    !lockdep_is_held(&qspi->lock))
+	    !apple_qspi_test_lock_held(qspi))
 		st->irq_status_unlocked_accesses++;
 	if (reg == APPLE_QSPI_C_IRQ_STATUS)
 		return st->c_irq_status;
@@ -1671,7 +1680,7 @@ static void apple_qspi_test_c_write(struct apple_qspi *qspi, u32 reg, u32 val)
 		return;
 	}
 	if (st->track_irq_lock && reg == APPLE_QSPI_C_IRQ_STATUS &&
-	    !lockdep_is_held(&qspi->lock))
+	    !apple_qspi_test_lock_held(qspi))
 		st->irq_status_unlocked_accesses++;
 	if (reg == APPLE_QSPI_C_IRQ_STATUS)
 		st->c_irq_status &= ~val;
@@ -1849,8 +1858,13 @@ static struct apple_qspi_test_state *apple_qspi_test_setup(struct kunit *test)
 
 static void apple_qspi_test_irq_serializes_status_under_lock(struct kunit *test)
 {
-	struct apple_qspi_test_state *st = apple_qspi_test_setup(test);
+	struct apple_qspi_test_state *st;
 	struct apple_qspi *qspi;
+
+	if (!IS_ENABLED(CONFIG_LOCKDEP))
+		kunit_skip(test, "requires CONFIG_LOCKDEP to verify lock holding");
+
+	st = apple_qspi_test_setup(test);
 
 	qspi = kunit_kzalloc(test, sizeof(*qspi), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, qspi);
