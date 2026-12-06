@@ -62,7 +62,9 @@ typedef unsigned long long resource_size_t;
 #define IS_ERR(p) false
 #define PTR_ERR(p) (-EINVAL)
 #define spin_lock_irqsave(lock,flags) ((flags)=0)
+#define spin_lock_irqsave_nested(lock,flags,sub) ((void)(sub), (flags)=0)
 #define spin_unlock_irqrestore(lock,flags) ((void)(flags))
+#define MAX_LOCKDEP_SUBCLASSES 8UL
 #define dev_err(...) ((void)0)
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
@@ -70,8 +72,17 @@ typedef unsigned long long resource_size_t;
 #define dev_err_probe(dev,err,...) (err)
 #define usleep_range(...) ((void)0)
 #define __iomem
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define PD_FLAG_NO_DEV_LINK BIT(0)
+struct list_head { struct list_head *next, *prev; };
+static void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static void list_add_tail(struct list_head *n, struct list_head *h)
+{ n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n; }
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, typeof(*pos), member); \
+         &pos->member != (head); \
+         pos = container_of(pos->member.next, typeof(*pos), member))
 struct device_node {
     struct device_node *parent;
     const char *name, *conflict;
@@ -83,10 +94,15 @@ struct dev_pm_ops { int (*runtime_suspend)(struct device *); };
 struct dev_pm_domain { struct dev_pm_ops ops; };
 struct generic_pm_domain {
     struct dev_pm_domain domain;
+    struct list_head parent_links, child_links;
     const char *name;
     unsigned flags, status, slock;
     int (*power_on)(struct generic_pm_domain *), (*power_off)(struct generic_pm_domain *);
     int (*attach_dev)(struct generic_pm_domain *, struct device *);
+};
+struct gpd_link {
+    struct generic_pm_domain *parent, *child;
+    struct list_head parent_node, child_node;
 };
 struct of_phandle_args { struct device_node *np; int args_count, args[8]; };
 struct of_phandle_iterator { struct device_node *node; };
@@ -176,7 +192,9 @@ static int regmap_update_bits(struct regmap *m, u32 offset, u32 mask, u32 val)
 #define regmap_read_poll_timeout_atomic(m,o,v,cond,delay,bound) \
     (regmap_read(m,o,&v) ?: ((cond) ? 0 : -ETIMEDOUT))
 static int pm_genpd_init(struct generic_pm_domain *g, void *gov, bool off)
-{ (void)g; (void)gov; init_count++; initialized_off=off; return 0; }
+{ (void)gov; INIT_LIST_HEAD(&g->parent_links); INIT_LIST_HEAD(&g->child_links);
+  g->status = off ? GENPD_STATE_OFF : GENPD_STATE_ON;
+  init_count++; initialized_off=off; return 0; }
 static int of_genpd_add_provider_simple(struct device_node *n, struct generic_pm_domain *g)
 { (void)n; (void)g; provider_count++; return 0; }
 static void pm_genpd_remove_device(struct device *d) { (void)d; }
@@ -189,11 +207,17 @@ static int of_genpd_add_subdomains(struct device_node *np, struct generic_pm_dom
 { (void)np; (void)g; return 0; }
 '''
     fake_set = r'''
+static struct generic_pm_domain *set_order[16];
+static u32 set_states[16];
+static unsigned set_count;
 static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_enable)
 { struct apple_pmgr_ps *ps=genpd_to_apple_pmgr_ps(g);
-  (void)state; (void)auto_enable; ps->regmap->writes++; return 0; }
+  (void)auto_enable; ps->regmap->writes++;
+  if (set_count < 16) { set_order[set_count] = g; set_states[set_count] = state; }
+  set_count++; return 0; }
 '''
-    names = ["apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
+    names = ["apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited",
+             "apple_pmgr_ps_wake_boot_clkgated_parents", "apple_pmgr_ps_power_on",
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
@@ -300,12 +324,39 @@ int main(void)
     assert(!map.reads && !map.writes);
     free(driver_data); driver_data=NULL;
     puts("ok 5 - contradictory policy fails before MMIO; firmware policy remains unchanged");
+    /* Boot-clkgated parent must wake via child_links before a child powers on. */
+    struct device_node pn={ .name="power-controller@428", .status=true };
+    assert(!probe(&pn, 0x44, 0));
+    struct apple_pmgr_ps *parent_ps = driver_data;
+    driver_data = NULL;
+    assert(parent_ps->boot_clkgated && !initialized_off &&
+           (parent_ps->genpd.flags & GENPD_FLAG_DEFER_OFF) &&
+           parent_ps->genpd.attach_dev == apple_pmgr_ps_attach_dev &&
+           parent_ps->genpd.status == GENPD_STATE_ON);
+    assert(!probe(&pn, 0x00, 0));
+    struct apple_pmgr_ps *child_ps = driver_data;
+    driver_data = NULL;
+    assert(!child_ps->boot_clkgated && initialized_off &&
+           child_ps->genpd.status == GENPD_STATE_OFF);
+    struct gpd_link link = { .parent = &parent_ps->genpd, .child = &child_ps->genpd };
+    list_add_tail(&link.parent_node, &parent_ps->genpd.parent_links);
+    list_add_tail(&link.child_node, &child_ps->genpd.child_links);
+    set_count = 0;
+    assert(!apple_pmgr_ps_power_on(&child_ps->genpd));
+    assert(set_count == 2 &&
+           set_order[0] == &parent_ps->genpd && set_states[0] == APPLE_PMGR_PS_ACTIVE &&
+           set_order[1] == &child_ps->genpd && set_states[1] == APPLE_PMGR_PS_ACTIVE &&
+           !parent_ps->boot_clkgated);
+    assert(!apple_pmgr_ps_power_on(&child_ps->genpd));
+    assert(set_count == 3 && set_order[2] == &child_ps->genpd);
+    free(child_ps); free(parent_ps);
+    puts("ok 6 - child power-on wakes boot-clkgated parent via child_links first");
     return 0;
 }
 '''
     kept = function(sleep, "apple_sleep_domain_kept", "")
     program = preamble + definitions + fake_set + kept + "\n".join(function(source,n) for n in names) + tests
-    print("TAP version 13\n1..6", flush=True)
+    print("TAP version 13\n1..7", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="apple-pmgr-inherited-") as temporary:
         tmp=Path(temporary)
@@ -323,6 +374,8 @@ int main(void)
                 " ||\n\t     apple_sleep_domain_kept(ps->dev->of_node)", "", 1),
             "s2idle-keeps-domain": program.replace(
                 " || !pm_suspend_via_firmware()", "", 1),
+            "wrong-parent-list": program.replace(
+                "&genpd->child_links", "&genpd->parent_links", 1),
         }
         for name, negative in controls.items():
             assert negative != program
@@ -332,7 +385,7 @@ int main(void)
             result = subprocess.run([str(tmp/"test")],capture_output=True)
             if result.returncode == 0:
                 raise RuntimeError(f"negative control passed: {name}")
-        print("ok 6 - unchecked admission, unowned reset and kept-domain negative controls are rejected")
+        print("ok 7 - unchecked admission, unowned reset, kept-domain and parent-list negative controls are rejected")
     return 0
 
 
