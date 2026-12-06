@@ -333,7 +333,7 @@ static inline void dcp_m4_swap_set_nits(void *output, u32 nits)
 	u8 *data = output;
 
 	data[0x354] = 1;
-	put_unaligned_le64(dcp_m4_nits_binary64(nits), data + dcp_m4_pf->swap_nits);
+	put_unaligned_le64(dcp_m4_nits_binary64(nits), data + dcp_m4_abi->swap_nits);
 }
 
 /*
