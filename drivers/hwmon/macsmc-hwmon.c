@@ -2474,30 +2474,33 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 static u32 macsmc_hwmon_fan_fault_mask(struct apple_smc *smc)
 {
 	struct apple_smc_key_info info;
-	u32 mask32;
-	u16 mask16;
-	u8 mask8;
+	__le32 mask = 0;
+	smc_key uint_type;
 
 	if (apple_smc_get_key_info(smc, SMC_KEY(FBAD), &info) < 0 ||
 	    !(info.flags & APPLE_SMC_READABLE))
 		return 0;
 
-	switch (info.type_code) {
-	case __SMC_KEY('u', 'i', '8', ' '):
-		if (info.size == sizeof(mask8) && !apple_smc_read_u8(smc, SMC_KEY(FBAD), &mask8))
-			return mask8;
+	switch (info.size) {
+	case 1:
+		uint_type = __SMC_KEY('u', 'i', '8', ' ');
 		break;
-	case __SMC_KEY('u', 'i', '1', '6'):
-		if (info.size == sizeof(mask16) && !apple_smc_read_u16(smc, SMC_KEY(FBAD), &mask16))
-			return mask16;
+	case 2:
+		uint_type = SMC_KEY(ui16);
 		break;
-	case __SMC_KEY('u', 'i', '3', '2'):
-		if (info.size == sizeof(mask32) && !apple_smc_read_u32(smc, SMC_KEY(FBAD), &mask32))
-			return mask32;
+	case 4:
+		uint_type = SMC_KEY(ui32);
 		break;
+	default:
+		return 0;
 	}
 
-	return 0;
+	if (info.type_code != uint_type && info.type_code != SMC_KEY(hex_))
+		return 0;
+	if (apple_smc_read(smc, SMC_KEY(FBAD), &mask, info.size) != info.size)
+		return 0;
+
+	return le32_to_cpu(mask);
 }
 
 static int macsmc_hwmon_probe(struct platform_device *pdev)

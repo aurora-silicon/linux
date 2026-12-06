@@ -309,7 +309,7 @@ struct macsmc_fan_test {
 	u32 target[2];
 	u8 ftst;
 	struct apple_smc_key_info fbad_info;
-	u32 fbad;
+	u8 fbad[4];
 	int fbad_reads;
 	int writes;
 	int ftst_writes;
@@ -343,29 +343,9 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 		KUNIT_EXPECT_EQ(t->test, size, t->fbad_info.size);
 		if (key == t->fail_read_key)
 			return -EIO;
-		switch (size) {
-		case 1: {
-			u8 v = t->fbad;
-
-			memcpy(buf, &v, sizeof(v));
-			break;
-		}
-		case 2: {
-			u16 v = t->fbad;
-
-			memcpy(buf, &v, sizeof(v));
-			break;
-		}
-		case 4: {
-			u32 v = t->fbad;
-
-			memcpy(buf, &v, sizeof(v));
-			break;
-		}
-		default:
-			KUNIT_FAIL(t->test, "unexpected FBAD size %zu", size);
+		if (size > sizeof(t->fbad))
 			return -EINVAL;
-		}
+		memcpy(buf, t->fbad, size);
 		return size;
 	}
 	if (key == t->fail_read_key)
@@ -1282,12 +1262,16 @@ static void macsmc_fan_test_fault_mask(struct kunit *test)
 	static const struct {
 		const char *type;
 		u8 size;
+		u8 bytes[4];
 		u32 mask;
 	} valid[] = {
-		{ "ui8 ", 1, 0 },
-		{ "ui8 ", 1, 0x80 },
-		{ "ui16", 2, 0x8102 },
-		{ "ui32", 4, 0x81020304 },
+		{ "hex_", 1, { 0x80 }, 0x80 },
+		{ "hex_", 2, { 0x02, 0x81 }, 0x8102 },
+		{ "hex_", 4, { 0x04, 0x03, 0x02, 0x81 }, 0x81020304 },
+		{ "ui8 ", 1, { 0 }, 0 },
+		{ "ui8 ", 1, { 0x80 }, 0x80 },
+		{ "ui16", 2, { 0x02, 0x81 }, 0x8102 },
+		{ "ui32", 4, { 0x04, 0x03, 0x02, 0x81 }, 0x81020304 },
 	};
 	int i;
 
@@ -1297,7 +1281,7 @@ static void macsmc_fan_test_fault_mask(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(valid); i++) {
 		t->fbad_info.type_code = _SMC_KEY(valid[i].type);
 		t->fbad_info.size = valid[i].size;
-		t->fbad = valid[i].mask;
+		memcpy(t->fbad, valid[i].bytes, valid[i].size);
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), valid[i].mask);
 	}
 	t->fail_read_key = SMC_KEY(FBAD);
@@ -1307,6 +1291,9 @@ static void macsmc_fan_test_fault_mask(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
 	t->fbad_info.flags = APPLE_SMC_READABLE;
 	t->fbad_info.size = 3;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	t->fbad_info.type_code = SMC_KEY(hex_);
+	t->fbad_info.size = 8;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
 	t->fbad_info.size = 4;
 	t->fbad_info.type_code = SMC_KEY(si32);
