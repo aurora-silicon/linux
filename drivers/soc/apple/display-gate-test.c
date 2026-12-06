@@ -1288,8 +1288,12 @@ static int __init gt_max_suite_init(struct kunit_suite *suite)
 
 static int __init gt_max_init(struct kunit *test)
 {
-	int ret = gt_init(test, &gt_t6041_max);
+	unsigned int i;
+	int ret;
 
+	for (i = 0; i < ARRAY_SIZE(t6041_max_cs); i++)
+		of_changeset_init(&t6041_max_cs[i]);
+	ret = gt_init(test, &gt_t6041_max);
 	if (!ret && gt_max_live)
 		kunit_skip(test, "the booted device tree has its own display subsystem");
 	return ret;
@@ -1609,6 +1613,78 @@ static void __init gate_t6041_max_v27_2(struct kunit *test)
 	gt_max_expect_display(test, BIT(0) | BIT(1));
 }
 
+/*
+ * T6040 HDMI stage selection (shared across dcpext0 + dcpext1 and
+ * dcpext1 + dcpext2 harvesting layouts such as J614s): picks the HDMI
+ * processor whose firmware memory the boot loader filled, without gating
+ * on a board compatible.
+ */
+static void __init gate_t6041_hdmi_select_dcpext0(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 1);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
+	KUNIT_EXPECT_STREQ(test, hdmi->dart, "/iommu@3a2300000");
+	KUNIT_EXPECT_STREQ(test, hdmi->nodes[hdmi->nr - 1], "/dcp@3a2e00000");
+}
+
+static void __init gate_t6041_hdmi_select_dcpext2(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 1);
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
+	KUNIT_EXPECT_STREQ(test, hdmi->dart, "/iommu@606300000");
+	KUNIT_EXPECT_STREQ(test, hdmi->nodes[hdmi->nr - 1], "/dcp@606e00000");
+}
+
+static void __init gate_t6041_hdmi_select_none(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+
+	gt_max_fill(test, 1);
+	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	KUNIT_EXPECT_NULL(test, t6041_select_hdmi_stage());
+}
+
+static void __init gate_t6041_hdmi_select_partial_dcpext0_falls_back(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_set_string(test, "/reserved-memory/dcpext0-data", "status", "okay");
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[1]);
+}
+
+static void __init gate_t6041_hdmi_select_both_prefers_dcpext0(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	const struct gate_staged *hdmi;
+
+	gt_max_fill(test, 0);
+	gt_max_fill(test, 2);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	hdmi = t6041_select_hdmi_stage();
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi, &t6041_hdmi_candidates[0]);
+}
+
 static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_enabled),
 	KUNIT_CASE(gate_t6041_max_no_memory),
@@ -1624,6 +1700,11 @@ static struct kunit_case gate_t6041_max_cases[] __refdata = {
 	KUNIT_CASE(gate_t6041_max_no_display),
 	KUNIT_CASE(gate_t6041_max_unapproved_firmware27),
 	KUNIT_CASE(gate_t6041_max_v27_2),
+	KUNIT_CASE(gate_t6041_hdmi_select_dcpext0),
+	KUNIT_CASE(gate_t6041_hdmi_select_dcpext2),
+	KUNIT_CASE(gate_t6041_hdmi_select_none),
+	KUNIT_CASE(gate_t6041_hdmi_select_partial_dcpext0_falls_back),
+	KUNIT_CASE(gate_t6041_hdmi_select_both_prefers_dcpext0),
 	{}
 };
 

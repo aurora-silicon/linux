@@ -204,6 +204,7 @@ harness = r'''
 #![allow(dead_code, unused_variables)]
 #[path = "__USAGE__"]
 mod usage;
+pub mod g17 { pub mod status { #[derive(Default, Clone, Debug, PartialEq, Eq)] pub struct VmStatus; } }
 use std::sync::{Arc, atomic::{AtomicU32,AtomicU64,AtomicBool,Ordering}};
 use std::collections::VecDeque;
 #[derive(Copy,Clone,Debug,PartialEq,Eq)] struct Error(i32);
@@ -361,8 +362,8 @@ mod boundary {
 }
 struct Stage{result:Result,visible:bool}
 // Record the CLPC work boundary without running the power governor or transport.
-#[derive(Default)]struct Power{work:Vec<bool>}
-impl Power{fn report_work(&mut self,in_flight:bool){self.work.push(in_flight);}}
+#[derive(Default)]struct Power{work:Vec<bool>,publications:usize}
+impl Power{fn report_work(&mut self,in_flight:bool){self.work.push(in_flight);}fn report_publishing(&mut self){self.publications+=1;}}
 struct Firmware{
     session:Session,objects:Checks,recovery:Recovery,engine:Engine,slots:Slots,pools:Pools,power:Power,
     unavailable:Vec<(usize,Error)>,stages:VecDeque<Stage>,retained:Vec<u32>,attempted:Vec<u32>,fail_stops:u32,
@@ -544,8 +545,9 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
     #[test]fn nothing_is_published_during_a_system_sleep(){
         let mut f=firmware(vec![job(1,false,0,Ok(()))],vec![(Ok(()),true)]);f.session.shared.sleeping.store(true,Ordering::Relaxed);
         let mut done=vec![];assert_eq!(f.publish(&mut done),Ok(()));
-        assert!(done.is_empty());assert!(f.attempted.is_empty());assert_eq!(f.engine.pending.len(),1);assert!(f.power.work.is_empty());
+        assert!(done.is_empty());assert!(f.attempted.is_empty());assert_eq!(f.engine.pending.len(),1);assert!(f.power.work.is_empty());assert_eq!(f.power.publications,0);
         f.session.shared.sleeping.store(false,Ordering::Relaxed);assert_eq!(f.publish(&mut done),Ok(()));assert_eq!(f.attempted,[1]);
+        assert_eq!(f.power.publications,1);
     }
     #[test]fn batched_compute_publications_coalesce_to_one_doorbell(){
         let vm1=mk_vm(1);
@@ -1784,7 +1786,7 @@ mod queue_behind_scope {
         // 1. Cold InitBM / empty render pipe (`class_behind = false`): zero render barriers,
         //    compute->FS-only wait routes directly to fs_compute_barrier.
         assert_eq!(
-            plan_render_barriers(STAGED, false, true, 0, None, None, [NO_C1, c8(Some(0x700), None)]),
+            plan_render_barriers(STAGED, false, 0, None, None, [NO_C1, c8(Some(0x700), None)]),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1800,7 +1802,7 @@ mod queue_behind_scope {
         //    ZERO FS->FS barriers (only own_barrier on FS).
         for flags in [0u32, FRAG, STAGED] {
             assert_eq!(
-                plan_render_barriers(flags, true, true, 0x200, None, None, NO_C),
+                plan_render_barriers(flags, true, 0x200, None, None, NO_C),
                 RenderBarrierPlan {
                     early: true,
                     ta_prev_wait: true,
@@ -1816,7 +1818,6 @@ mod queue_behind_scope {
         assert_eq!(
             plan_render_barriers(
                 STAGED,
-                true,
                 true,
                 0x200,
                 Some(0x200),
@@ -1838,7 +1839,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 None,
                 None,
@@ -1859,7 +1859,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 None,
                 None,
@@ -1879,7 +1878,6 @@ mod queue_behind_scope {
         assert_eq!(
             plan_render_barriers(
                 STAGED,
-                true,
                 true,
                 0x200,
                 Some(0x200),
@@ -1902,7 +1900,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 Some(0x100),
                 Some(0x100),
@@ -1924,7 +1921,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 STAGED,
                 true,
-                true,
                 0x200,
                 Some(0x200),
                 Some(0x200),
@@ -1945,7 +1941,6 @@ mod queue_behind_scope {
             plan_render_barriers(
                 FRAG,
                 true,
-                true,
                 0x200,
                 Some(0x200),
                 None,
@@ -1963,7 +1958,7 @@ mod queue_behind_scope {
         // 9. Legacy dependent render (flags = 0, fs_wait_render = Some(0x200)):
         //    TA waits on 0x200 (FS->TA, dominating prev_ta); prev_barrier and fs_dep omitted.
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x200), None, NO_C),
+            plan_render_barriers(0, true, 0x200, Some(0x200), None, NO_C),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: false,
@@ -1976,24 +1971,11 @@ mod queue_behind_scope {
         // 10. Legacy dependent render waiting on an older FS (0x100 != prev_fs 0x200):
         //     TA still needs prev_barrier on the shared PB in addition to ta_fs_wait(0x100).
         assert_eq!(
-            plan_render_barriers(0, true, true, 0x200, Some(0x100), None, NO_C),
+            plan_render_barriers(0, true, 0x200, Some(0x100), None, NO_C),
             RenderBarrierPlan {
                 early: false,
                 ta_prev_wait: true,
                 ta_fs_wait: Some(0x100),
-                fs_render_wait: None,
-                ta_compute_wait: NO_C1,
-                fs_compute_wait: NO_C1,
-            }
-        );
-        // 11. Conservative `early_tiling = false` serializes TA behind prev_fs even when
-        //     fs_wait_render is None, dominating prev_ta and omitting fs_dep.
-        assert_eq!(
-            plan_render_barriers(FRAG, true, false, 0x200, None, None, NO_C),
-            RenderBarrierPlan {
-                early: false,
-                ta_prev_wait: false,
-                ta_fs_wait: Some(0x200),
                 fs_render_wait: None,
                 ta_compute_wait: NO_C1,
                 fs_compute_wait: NO_C1,
@@ -2360,7 +2342,7 @@ mod compute_horizon_scope {
     use super::{Error, Result, EAGAIN, now_ns};
     const ENOENT: Error = Error(2);
     const ERANGE: Error = Error(34);
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
     mod command { pub const RENDER: usize = 0; pub const COMPUTE: usize = 1; }
     #[derive(Copy, Clone)]
     struct Order { engine: usize, sequence: u64, wait_through: [Option<u64>; 2] }
@@ -2651,7 +2633,10 @@ mod compute_horizon_scope {
             self.passes.get(k).ok_or(ENOENT)
         }
     }
-    struct RecVm { slot: u32 }
+    struct RecVm { slot: u32, status: Arc<crate::g17::status::VmStatus> }
+    impl RecVm {
+        fn new(slot: u32) -> Self { Self { slot, status: Arc::new(Default::default()) } }
+    }
     struct RecJob { vm: RecVm, resources: Resources }
     struct RecClaims { pass: [u32; 16] }
     struct RecFlight {
@@ -2699,7 +2684,7 @@ mod compute_horizon_scope {
         let mut fw = RecFirmware {
             engine: RecEngine {
                 flights: vec![RecFlight { render_pair: 0,
-                    job: RecJob { vm: RecVm { slot: 1 }, resources: Resources { passes: vec![] } },
+                    job: RecJob { vm: RecVm::new(1), resources: Resources { passes: vec![] } },
                     claims: RecClaims { pass: [0; 16] },
                     computes: 3,
                     renders: 0,
@@ -2722,7 +2707,7 @@ mod compute_horizon_scope {
             },
             recovery: RecState { last_retired: recovery::logic::RetiredStamps::new() },
         };
-        assert_eq!(fw.recovery_prepare(1, 15, 0x200, st(0, 0, 0x100, 0)), Ok(()));
+        assert!(fw.recovery_prepare(1, 15, 0x200, st(0, 0, 0x100, 0)).is_ok());
         assert!(fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[0].recovery_suspect);
         assert_eq!(fw.recovery_prepare(1, 15, 0x400, st(0, 0, 0x100, 0)), Err(ENOENT));
@@ -2743,7 +2728,7 @@ mod compute_horizon_scope {
             engine: RecEngine {
                 flights: vec![RecFlight { render_pair: 0,
                     job: RecJob {
-                        vm: RecVm { slot: 1 },
+                        vm: RecVm::new(1),
                         resources: Resources {
                             passes: vec![mk_pass(0x1000), mk_pass(0x2000), mk_pass(0x3000)],
                         },
@@ -2772,13 +2757,13 @@ mod compute_horizon_scope {
         };
         // Pass 0 TA finished (stage[0] == 0x100); interior TA target 0x200 matches and cleans
         // TPC only for unfinished passes 1 and 2.
-        assert_eq!(fw.recovery_prepare(9, 0x70, 0x200, st(0x100, 0, 0, 0)), Ok(()));
+        assert!(fw.recovery_prepare(9, 0x70, 0x200, st(0x100, 0, 0, 0)).is_ok());
         assert!(fw.engine.flights[0].doomed);
         assert_eq!(fw.engine.flights[0].job.resources.passes[0].tpc.cleared.get(), 0);
         assert_eq!(fw.engine.flights[0].job.resources.passes[1].tpc.cleared.get(), 0x2000);
         assert_eq!(fw.engine.flights[0].job.resources.passes[2].tpc.cleared.get(), 0x3000);
         // Interior FS target 0x200 also matches; unrelated target 0x400 returns ENOENT.
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x200, st(0x300, 0x100, 0, 0)), Ok(()));
+        assert!(fw.recovery_prepare(1, 0x71, 0x200, st(0x300, 0x100, 0, 0)).is_ok());
         assert_eq!(fw.recovery_prepare(1, 0x71, 0x400, st(0x300, 0x100, 0, 0)), Err(ENOENT));
     }
     #[test]
@@ -2793,7 +2778,7 @@ mod compute_horizon_scope {
         let mut stamps = [0u32; 16];
         stamps[0] = 0x200;
         let mk = |pair: u8, slot: u32| RecFlight { render_pair: pair,
-            job: RecJob { vm: RecVm { slot }, resources: Resources { passes: vec![mk_pass(0x1000)] } },
+            job: RecJob { vm: RecVm::new(slot), resources: Resources { passes: vec![mk_pass(0x1000)] } },
             claims: RecClaims { pass: [0; 16] },
             computes: 0, renders: 1, compute_pipe: 0, target: 0, ta_target: 0x200, fs_target: 0x200,
             cstamp: [0; 16], r_ta_stamp: stamps, r_fs_stamp: stamps, doomed: false,
@@ -2812,22 +2797,22 @@ mod compute_horizon_scope {
         let mut stage = st(0x200, 0x100, 0, 0);
         stage[sizes::render_stage(1, 0)] = 0x100;
         stage[sizes::render_stage(1, 1)] = 0x100;
-        assert_eq!(fw.recovery_prepare(9, 0x72, 0x200, stage), Ok(()));
+        assert!(fw.recovery_prepare(9, 0x72, 0x200, stage).is_ok());
         assert!(!fw.engine.flights[0].doomed && fw.engine.flights[1].doomed);
         assert_eq!(fw.engine.flights[0].job.resources.passes[0].tpc.cleared.get(), 0);
         assert_eq!(fw.engine.flights[1].job.resources.passes[0].tpc.cleared.get(), 0x1000);
         fw.engine.flights[1].doomed = false;
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x200, stage), Ok(()));
+        assert!(fw.recovery_prepare(1, 0x71, 0x200, stage).is_ok());
         assert!(fw.engine.flights[0].doomed && !fw.engine.flights[1].doomed);
         fw.engine.flights[0].doomed = false;
-        assert_eq!(fw.recovery_prepare(1, 0x73, 0x200, stage), Ok(()));
+        assert!(fw.recovery_prepare(1, 0x73, 0x200, stage).is_ok());
         assert!(!fw.engine.flights[0].doomed && fw.engine.flights[1].doomed);
         // 0x74 names no configured pair.
         assert_eq!(fw.recovery_prepare(1, 0x74, 0x200, stage), Err(ENOENT));
         // Suspects: pair 0 finished both stages; pair 1's FS did not.
         for f in fw.engine.flights.iter_mut() { f.recovery_suspect = false; }
         stage[1] = 0x200;
-        assert_eq!(fw.recovery_prepare_suspects(stage, 0, None), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(stage, 0, None, |_| {}), Ok(()));
         assert!(!fw.engine.flights[0].recovery_suspect && fw.engine.flights[1].recovery_suspect);
     }
     #[test]
@@ -2843,7 +2828,7 @@ mod compute_horizon_scope {
             engine: RecEngine {
                 flights: vec![
                     RecFlight { render_pair: 0,
-                        job: RecJob { vm: RecVm { slot: 1 }, resources: Resources { passes: vec![] } },
+                        job: RecJob { vm: RecVm::new(1), resources: Resources { passes: vec![] } },
                         claims: RecClaims { pass: [0; 16] },
                         computes: 0,
                         renders: 1,
@@ -2861,7 +2846,7 @@ mod compute_horizon_scope {
                         unsettled_polls: 0,
                     },
                     RecFlight { render_pair: 0,
-                        job: RecJob { vm: RecVm { slot: 2 }, resources: Resources { passes: vec![] } },
+                        job: RecJob { vm: RecVm::new(2), resources: Resources { passes: vec![] } },
                         claims: RecClaims { pass: [0; 16] },
                         computes: 1,
                         renders: 0,
@@ -2886,8 +2871,8 @@ mod compute_horizon_scope {
             recovery: RecState { last_retired: recovery::logic::RetiredStamps::new() },
         };
         // VM 1 (ASID 1) faults on FS 0x100 while VM 2 (ASID 2) has co-resident compute 0x500.
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x100, 0, 0, 0)), Ok(()));
-        assert_eq!(fw.recovery_prepare_suspects(st(0x100, 0, 0, 0), 0x71, Some(1)), Ok(()));
+        assert!(fw.recovery_prepare(1, 0x71, 0x100, st(0x100, 0, 0, 0)).is_ok());
+        assert_eq!(fw.recovery_prepare_suspects(st(0x100, 0, 0, 0), 0x71, Some(1), |_| {}), Ok(()));
         assert!(fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[0].recovery_suspect);
         // VM 2's co-resident compute is suspect-only (checked via hardware ITS ticks), NEVER doomed!
@@ -2903,7 +2888,7 @@ mod compute_horizon_scope {
         fw.engine.flights[0].doomed = false;
         fw.engine.flights[0].recovery_suspect = false;
         fw.engine.flights[1] = RecFlight { render_pair: 0,
-            job: RecJob { vm: RecVm { slot: 2 }, resources: Resources { passes: vec![] } },
+            job: RecJob { vm: RecVm::new(2), resources: Resources { passes: vec![] } },
             claims: RecClaims { pass: [0; 16] },
             computes: 0,
             renders: 1,
@@ -2922,8 +2907,8 @@ mod compute_horizon_scope {
         };
         fw.engine.ta_target[0] = 0x200;
         fw.engine.fs_target[0] = 0x200;
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
-        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1)), Ok(()));
+        assert!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)).is_ok());
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1), |_| {}), Ok(()));
         assert!(fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[1].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
@@ -2933,19 +2918,19 @@ mod compute_horizon_scope {
         };
         // The same with no fault latched (a hang): the snapshot names VM 1's render.
         reset(&mut fw);
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
-        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, None), Ok(()));
+        assert!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)).is_ok());
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, None, |_| {}), Ok(()));
         assert!(fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[1].doomed);
         // A render of another VM that finished before the halt is neither suspect nor failed.
         reset(&mut fw);
-        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0x200, 0, 0), 0x71, Some(1)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0x200, 0, 0), 0x71, Some(1), |_| {}), Ok(()));
         assert!(!fw.engine.flights[0].recovery_suspect);
         assert!(!fw.engine.flights[1].recovery_suspect);
         assert!(!fw.engine.flights[1].doomed);
         // No render failed: an unfinished render stays suspect until its receipt.
         reset(&mut fw);
-        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 15, None), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 15, None, |_| {}), Ok(()));
         assert!(fw.engine.flights[0].recovery_suspect && !fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[1].recovery_suspect && !fw.engine.flights[1].doomed);
         // An unfinished render on another queue pair stays suspect too.
@@ -2953,8 +2938,8 @@ mod compute_horizon_scope {
         fw.engine.flights[1].render_pair = 1;
         fw.engine.ta_target[1] = 0x200;
         fw.engine.fs_target[1] = 0x200;
-        assert_eq!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)), Ok(()));
-        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1)), Ok(()));
+        assert!(fw.recovery_prepare(1, 0x71, 0x100, st(0x200, 0, 0, 0)).is_ok());
+        assert_eq!(fw.recovery_prepare_suspects(st(0x200, 0, 0, 0), 0x71, Some(1), |_| {}), Ok(()));
         assert!(fw.engine.flights[0].doomed);
         assert!(!fw.engine.flights[1].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
@@ -2977,7 +2962,7 @@ mod compute_horizon_scope {
             engine: RecEngine {
                 flights: vec![
                     RecFlight { render_pair: 0,
-                        job: RecJob { vm: RecVm { slot: 1 }, resources: Resources { passes: vec![] } },
+                        job: RecJob { vm: RecVm::new(1), resources: Resources { passes: vec![] } },
                         claims: RecClaims { pass: [0; 16] },
                         computes: 1,
                         renders: 0,
@@ -2995,7 +2980,7 @@ mod compute_horizon_scope {
                         unsettled_polls: 0,
                     },
                     RecFlight { render_pair: 0,
-                        job: RecJob { vm: RecVm { slot: 2 }, resources: Resources { passes: vec![] } },
+                        job: RecJob { vm: RecVm::new(2), resources: Resources { passes: vec![] } },
                         claims: RecClaims { pass: [0; 16] },
                         computes: 1,
                         renders: 0,
@@ -3019,8 +3004,8 @@ mod compute_horizon_scope {
             },
             recovery: RecState { last_retired },
         };
-        assert_eq!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)), Ok(()));
-        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2)), Ok(()));
+        assert!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)).is_ok());
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2), |_| {}), Ok(()));
         assert!(!fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[0].recovery_suspect);
         assert!(fw.engine.flights[1].doomed);
@@ -3031,15 +3016,15 @@ mod compute_horizon_scope {
         fw.engine.flights[0].recovery_suspect = false;
         fw.engine.flights[1].recovery_suspect = false;
         fw.engine.flights[1].doomed = false;
-        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0x100, 0), 16, Some(2)), Ok(()));
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0x100, 0), 16, Some(2), |_| {}), Ok(()));
         assert!(!fw.engine.flights[0].recovery_suspect);
         assert!(fw.engine.flights[1].recovery_suspect);
         assert!(fw.engine.flights[1].doomed);
 
         // last_retired_target distinguishes event 15 (slot 0), event 16 (slot 1), and event 22 (slot 7).
-        assert_eq!(fw.recovery_prepare(1, 15, 0x300, st(0, 0, 0, 0)), Ok(()));
-        assert_eq!(fw.recovery_prepare(1, 16, 0x400, st(0, 0, 0, 0)), Ok(()));
-        assert_eq!(fw.recovery_prepare(1, 15 + sizes::COMPUTE_PIPES as u32 - 1, 0x700, st(0, 0, 0, 0)), Ok(()));
+        assert!(fw.recovery_prepare(1, 15, 0x300, st(0, 0, 0, 0)).is_ok());
+        assert!(fw.recovery_prepare(1, 16, 0x400, st(0, 0, 0, 0)).is_ok());
+        assert!(fw.recovery_prepare(1, 15 + sizes::COMPUTE_PIPES as u32 - 1, 0x700, st(0, 0, 0, 0)).is_ok());
         assert_eq!(fw.recovery_prepare(1, 15, 0x400, st(0, 0, 0, 0)), Err(ENOENT));
         assert_eq!(fw.recovery_prepare(1, 16, 0x300, st(0, 0, 0, 0)), Err(ENOENT));
     }
@@ -3212,10 +3197,21 @@ mod busy_coalesce_scope {
         assert_eq!(h.defer_busy_coalesce(425_000), None);
         h.engine.flights.pop();
 
+        // Same-queue interleaved render active alongside computes bypasses compute coalescing.
+        let r_same = mk_job(&vm1, &q1, true, 1, [None, None]);
+        h.engine.flights.push(Flight { job: r_same, computes: 0, renders: 1, compute_pipe: 0, published_ns: 415_000, doomed: false, recovery_suspect: false, initbm: false });
+        assert_eq!(h.defer_busy_coalesce(430_000), None);
+        h.engine.flights.pop();
+
         // A render with queue_active == 2 coalesces up to K=6 passes before flushing.
         let r1 = mk_job(&vm1, &q1, true, 1, [None, None]);
         h.engine.flights = vec![Flight { job: r1, computes: 0, renders: 2, compute_pipe: 0, published_ns: 490_000, doomed: false, recovery_suspect: false, initbm: false }];
         h.engine.pending = vec![mk_job(&vm1, &q1, true, 3, [Some(2), None])];
+        assert_eq!(h.defer_busy_coalesce(500_000), Some(18));
+        // Same-queue interleaved compute active alongside renders bypasses render coalescing.
+        h.engine.flights.push(Flight { job: c1.clone(), computes: 1, renders: 0, compute_pipe: 0, published_ns: 495_000, doomed: false, recovery_suspect: false, initbm: false });
+        assert_eq!(h.defer_busy_coalesce(501_000), None);
+        h.engine.flights.pop();
         assert_eq!(h.defer_busy_coalesce(500_000), Some(18));
         for seq in 4..=7 {
             h.engine.pending.push(mk_job(&vm1, &q1, true, seq, [Some(seq - 1), None]));

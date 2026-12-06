@@ -935,9 +935,12 @@ static void dcp_s2r_pmc_verify_off_cpu_timeout(struct kunit *test, bool rollback
 			(u32)GENMASK(9, 8));
 	KUNIT_EXPECT_EQ(test, ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4],
 			(u32)GENMASK(9, 8));
-	KUNIT_EXPECT_EQ(test, FIELD_GET(GENMASK(7, 4),
-					ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4]),
-			0xfU);
+	{
+		u32 cpu_ps = FIELD_GET(GENMASK(7, 4),
+				       ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4]);
+
+		KUNIT_EXPECT_EQ(test, cpu_ps, 0xfU);
+	}
 
 	/* Even with PMC restoration able to succeed, unblank must not restart. */
 	ctx->cpu_stuck = false;

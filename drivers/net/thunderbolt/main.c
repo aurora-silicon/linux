@@ -1719,15 +1719,22 @@ static void tbnet_remove(struct tb_service *svc)
 	 */
 	tb_unregister_protocol_handler(&net->handler);
 	unregister_netdev(net->dev);
-	/* A logout received while the interface was down queued this. */
+	/*
+	 * Drain any logout or login work that was queued while the interface
+	 * was down and therefore not cancelled by tbnet_stop().
+	 */
 	cancel_work_sync(&net->disconnect_work);
-	cancel_work_sync(&net->login_rx_work);
+	stop_login(net);
 	free_netdev(net->dev);
 }
 
 static void tbnet_shutdown(struct tb_service *svc)
 {
-	tbnet_tear_down(tb_service_get_drvdata(svc), true);
+	struct tbnet *net = tb_service_get_drvdata(svc);
+
+	tb_unregister_protocol_handler(&net->handler);
+	cancel_work_sync(&net->disconnect_work);
+	tbnet_tear_down(net, true);
 }
 
 static int tbnet_suspend(struct device *dev)
@@ -1735,15 +1742,19 @@ static int tbnet_suspend(struct device *dev)
 	struct tb_service *svc = tb_to_service(dev);
 	struct tbnet *net = tb_service_get_drvdata(svc);
 
+	/*
+	 * Unregister the protocol handler first so incoming ThunderboltIP
+	 * login or logout packets cannot queue new workers while teardown
+	 * runs (netif_device_detach() leaves netif_running() true).
+	 */
+	tb_unregister_protocol_handler(&net->handler);
+	cancel_work_sync(&net->disconnect_work);
 	stop_login(net);
 	if (netif_running(net->dev)) {
 		netif_device_detach(net->dev);
 		tbnet_tear_down(net, true);
 	}
 
-	tb_unregister_protocol_handler(&net->handler);
-	/* A login request may have arrived before the handler went away */
-	cancel_work_sync(&net->login_rx_work);
 	return 0;
 }
 

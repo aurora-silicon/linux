@@ -1284,12 +1284,6 @@
 	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
 	apple,sleep-pmvc = <0x101>;
 	status = "okay";
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-	};
 };
 
 &smc_mbox {
@@ -1729,6 +1723,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
 	pcie0: pcie@1cb0000000 {
@@ -1863,6 +1858,7 @@
 &dcp {
 	apple,sleep-host-stop;
 	apple,display-power = <&dcp_power>;
+	apple,camera-indicator-surface = <3>;
 	clocks = <&clk_disp0>;
 	phandle = <&dcp>;
 
@@ -2735,6 +2731,7 @@
 };
 
 &isp {
+	apple,camera-indicator = <&dcp>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;

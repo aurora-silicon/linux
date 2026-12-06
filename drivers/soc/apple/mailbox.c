@@ -919,12 +919,14 @@ static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
 		usleep_range(1000, 2000);
 
 	/*
-	 * ASCWrap v8 cannot acknowledge a receive at the mailbox, so a level
-	 * line that fires with nothing read (PSD not powered, or an empty
-	 * FIFO) fires again at once. Report it unhandled, so that the IRQ
-	 * core disables a line that keeps doing that.
+	 * An ASCWrap mailbox without IRQ controls cannot acknowledge a
+	 * receive at the mailbox, so a level line that fires with nothing
+	 * read (PSD not powered, or an empty FIFO) fires again at once.
+	 * Report it unhandled, so that the IRQ core disables a line that
+	 * keeps doing that.
 	 */
-	if (mbox->hw->is_ascwrap_v8 && consumed <= 0)
+	if ((mbox->hw->is_ascwrap_v8 || mbox->hw->is_ascwrap_v6) &&
+	    !mbox->hw->has_irq_controls && consumed <= 0)
 		return IRQ_NONE;
 
 	return IRQ_HANDLED;

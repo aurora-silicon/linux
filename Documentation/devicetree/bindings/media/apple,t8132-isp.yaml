@@ -121,6 +121,14 @@ properties:
       before the firmware starts. The firmware reaches these registers
       through identity mappings of the 16 KiB pages that contain them.
 
+  apple,camera-indicator:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Optional. The display coprocessor asked to present the software camera
+      indicator while the camera streams. The request is best-effort and the
+      camera streams whether or not the indicator is shown. The indicator is
+      software, not a privacy guarantee.
+
   apple,center-stage:
     type: boolean
     description:
