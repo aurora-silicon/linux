@@ -8,6 +8,7 @@ static int hci_resume_sync(struct hci_dev *h)
 		hci_cmd_timeout(&h->cmd_timer.work);
 	return resume_error;
 }
+#define bcm4377_hci_close(h) ({int _r; in_close++; _r=(bcm4377_hci_close)(h); in_close--; _r;})
 static int hci_dev_close_sync(struct hci_dev *h) {assert(req_locked);h->flags&=~HCI_UP;return bcm4377_hci_close(h);}
 static int hci_dev_open_sync(struct hci_dev *h) {assert(req_locked);int e=bcm4377_hci_open(h);if(!e)e=bcm4377_hci_post_init(h);if(!e)h->flags|=HCI_UP;return e;}
 static void deliver_work(struct bcm4377_data *b) {if(b->resume_work.queued){b->resume_work.queued=0;bcm4377_resume_recovery_work(&b->resume_work);}}
