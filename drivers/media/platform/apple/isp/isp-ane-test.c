@@ -45,7 +45,10 @@ static void isp_test_ane_surface_by_id(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[1]->refcount), 1);
 }
 
-/* A surface the firmware freed is not given out, but still let go of. */
+/*
+ * A surface moved to gc_released during rapid STREAMOFF is still found and
+ * pinned by an async ANE map, and cleanly unpinned on put_surface.
+ */
 static void isp_test_ane_surface_released(struct kunit *test)
 {
 	struct isp_surf *surfs[2];
@@ -53,9 +56,11 @@ static void isp_test_ane_surface_released(struct kunit *test)
 	struct sg_table *sgt;
 	size_t size;
 
-	KUNIT_ASSERT_EQ(test, isp_ane_get_surface(isp, 0x3c, &sgt, &size), 0);
 	list_move_tail(&surfs[0]->head, &isp->gc_released);
-	KUNIT_EXPECT_EQ(test, isp_ane_get_surface(isp, 0x3c, &sgt, &size), -ENOENT);
+	KUNIT_ASSERT_EQ(test, isp_ane_get_surface(isp, 0x3c, &sgt, &size), 0);
+	KUNIT_EXPECT_PTR_EQ(test, sgt, &surfs[0]->sgt);
+	KUNIT_EXPECT_EQ(test, size, (size_t)SZ_64K);
+	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 2);
 	isp_ane_put_surface(isp, 0x3c);
 	KUNIT_EXPECT_EQ(test, refcount_read(&surfs[0]->refcount), 1);
 }

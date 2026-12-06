@@ -60,7 +60,7 @@ static int isp_ane_get_surface(void *ctx, u32 id, struct sg_table **sgt, size_t 
 	struct isp_surf *surf;
 
 	guard(mutex)(&isp->gc_lock);
-	surf = isp_ane_find(isp, &isp->gc, id);
+	surf = isp_ane_find(isp, &isp->gc, id) ?: isp_ane_find(isp, &isp->gc_released, id);
 	if (!surf)
 		return -ENOENT;
 	refcount_inc(&surf->refcount);
