@@ -215,11 +215,24 @@ static void scale_viewport_modes_and_snap(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_scale_compute_viewport(1, 1000000, 100, 100,
 							 DRM_MODE_SCALE_ASPECT, &vp), -EINVAL);
 
-	/* DRM_MODE_SCALE_NONE falls back to aspect-preserving fit for virtual modes. */
-	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(1920, 1080, 2560, 1664,
+	/* DRM_MODE_SCALE_NONE disables driver scaling: exact 1:1 only, scaled modes rejected. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_compute_viewport(1920, 1080, 2560, 1664,
+							 DRM_MODE_SCALE_NONE, &vp), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_scale_compute_viewport(1536, 864, 1920, 1080,
+							 DRM_MODE_SCALE_NONE, &vp), -EINVAL);
+	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(1920, 1080, 1920, 1080,
 							 DRM_MODE_SCALE_NONE, &vp), 0);
-	KUNIT_EXPECT_EQ(test, vp.y, 112U);
-	KUNIT_EXPECT_EQ(test, vp.h, 1440U);
+	KUNIT_EXPECT_EQ(test, vp.x, 0U);
+	KUNIT_EXPECT_EQ(test, vp.y, 0U);
+	KUNIT_EXPECT_EQ(test, vp.w, 1920U);
+	KUNIT_EXPECT_EQ(test, vp.h, 1080U);
+	KUNIT_EXPECT_FALSE(test, dcp_scale_mode_supported(1536, 864, 1920, 1080,
+							  DRM_MODE_SCALE_NONE,
+							  &(struct dcp_scale_limits){
+								.max_src_w = 6144,
+								.max_src_h = 4320,
+								.max_src_pixels = 7680ULL * 4320ULL,
+							  }));
 
 	/* Exact aspect snap thresholds: <= 3 px AND <= 0.5% snaps; > 3 px or > 0.5% does not. */
 	KUNIT_ASSERT_EQ(test, dcp_scale_compute_viewport(600, 597, 600, 600,
@@ -442,6 +455,7 @@ static void scale_synth_universal_displays(struct kunit *test)
 		struct dcp_scale_dims dims[DCP_SCALE_MAX_SYNTH_MODES] = {};
 		unsigned int n = dcp_scale_synth_hidpi_dims(displays[d].phys_w,
 							    displays[d].phys_h,
+							    DRM_MODE_SCALE_ASPECT,
 							    &lim, dims,
 							    DCP_SCALE_MAX_SYNTH_MODES);
 
@@ -469,13 +483,27 @@ static void scale_synth_universal_displays(struct kunit *test)
 		}
 	}
 
-	/* Verify exact expected HiDPI steps on 1920x1080 external monitor. */
+	/* Verify expected HiDPI steps and scaling-mode gating on 1920x1080 external monitor. */
 	{
 		struct dcp_scale_limits lim = dcp_scale_limits_init(6144, 1920, 1080);
 		struct dcp_scale_dims dims[DCP_SCALE_MAX_SYNTH_MODES] = {};
-		unsigned int n = dcp_scale_synth_hidpi_dims(1920, 1080, &lim, dims,
-							    DCP_SCALE_MAX_SYNTH_MODES);
+		unsigned int n;
 
+		/* NONE must not synthesize any virtual scaled modes. */
+		KUNIT_EXPECT_EQ(test, dcp_scale_synth_hidpi_dims(1920, 1080,
+								 DRM_MODE_SCALE_NONE,
+								 &lim, dims,
+								 DCP_SCALE_MAX_SYNTH_MODES), 0U);
+
+		/* CENTER only synthesizes dimensions <= physical timing. */
+		n = dcp_scale_synth_hidpi_dims(1920, 1080, DRM_MODE_SCALE_CENTER,
+					       &lim, dims, DCP_SCALE_MAX_SYNTH_MODES);
+		KUNIT_ASSERT_EQ(test, n, 1U);
+		KUNIT_EXPECT_EQ(test, dims[0].w, 1536U);
+		KUNIT_EXPECT_EQ(test, dims[0].h, 864U);
+
+		n = dcp_scale_synth_hidpi_dims(1920, 1080, DRM_MODE_SCALE_ASPECT,
+					       &lim, dims, DCP_SCALE_MAX_SYNTH_MODES);
 		KUNIT_ASSERT_EQ(test, n, 6U);
 		KUNIT_EXPECT_EQ(test, dims[0].w, 1536U);
 		KUNIT_EXPECT_EQ(test, dims[0].h, 864U);
@@ -540,11 +568,14 @@ static void scale_overflow_and_degenerate_inputs(struct kunit *test)
 
 	/* Degenerate odd physical dimensions stay within 2x downscale cap. */
 	lim = dcp_scale_limits_init(0, 2561, 1665);
-	KUNIT_EXPECT_TRUE(test, dcp_scale_synth_hidpi_dims(2561, 1665, &lim, dims,
+	KUNIT_EXPECT_TRUE(test, dcp_scale_synth_hidpi_dims(2561, 1665, DRM_MODE_SCALE_ASPECT,
+							   &lim, dims,
 							   DCP_SCALE_MAX_SYNTH_MODES) > 0);
-	KUNIT_EXPECT_EQ(test, dcp_scale_synth_hidpi_dims(scale_test_zero, 1080, &lim, dims,
+	KUNIT_EXPECT_EQ(test, dcp_scale_synth_hidpi_dims(scale_test_zero, 1080,
+							 DRM_MODE_SCALE_ASPECT, &lim, dims,
 							 DCP_SCALE_MAX_SYNTH_MODES), 0U);
-	KUNIT_EXPECT_EQ(test, dcp_scale_synth_hidpi_dims(U32_MAX, U32_MAX, &lim, dims,
+	KUNIT_EXPECT_EQ(test, dcp_scale_synth_hidpi_dims(U32_MAX, U32_MAX,
+							 DRM_MODE_SCALE_ASPECT, &lim, dims,
 							 DCP_SCALE_MAX_SYNTH_MODES), 0U);
 }
 

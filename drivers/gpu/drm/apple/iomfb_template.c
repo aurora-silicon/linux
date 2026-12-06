@@ -5114,7 +5114,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	if (dcp_v27_idle_cache_supported(dcp)) {
 		if (req->swap.swap_enabled & BIT(0)) {
 			bool valid = !req->surf_null[0] &&
-				     iomfb_v27_idle_cache_fb_eligible(primary_fb);
+				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
+				     iomfb_v27_idle_cache_geom_eligible(crtc_state,
+									&req->swap.src_rect[0],
+									&req->swap.dst_rect[0]);
 
 			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
 							&req->swap.src_rect[0],

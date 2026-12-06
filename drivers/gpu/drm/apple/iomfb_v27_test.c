@@ -529,6 +529,84 @@ static void v27_idle_skips_unshadowed_fbdev_test(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, dcp->v27_idle_obj, NULL);
 }
 
+static void v27_idle_skips_scaled_geometry_test(struct kunit *test)
+{
+	struct v27_idle_test *t = v27_idle_test_init(test, false);
+	struct apple_dcp *dcp = &t->dcp;
+	struct drm_crtc_state cs = {};
+	struct dcp_surface surf = {
+		.width = 64,
+		.height = 64,
+		.stride = 256,
+		.buf_size = 64 * 256,
+		.plane_cnt = 1,
+		.plane_cnt2 = 1,
+		.has_planes = true,
+		.planes = { [0] = { .width = 64, .height = 64, .stride = 256, .size = 64 * 256 } },
+	};
+	struct dcp_rect native_rect = { .w = 2560, .h = 1664 };
+	struct dcp_rect notch_rect = { .w = 2560, .h = 1600 };
+	struct dcp_rect small_rect = { .w = 2048, .h = 1332 };
+	struct dcp_rect big_rect = { .w = 5120, .h = 3328 };
+	struct dcp_rect center_rect = { .x = 320, .y = 292, .w = 1920, .h = 1080 };
+
+	/* Native 1:1 full-panel and notch-free modes are eligible. */
+	cs.mode.hdisplay = 2560;
+	cs.mode.vdisplay = 1664;
+	cs.adjusted_mode = cs.mode;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &native_rect,
+								   &native_rect));
+
+	cs.mode.vdisplay = 1600;
+	cs.adjusted_mode = cs.mode;
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &notch_rect,
+								   &notch_rect));
+
+	/* Upscaled (<1x), downscaled (>1x), and centered sub-panel virtual modes are skipped. */
+	cs.adjusted_mode.hdisplay = 2560;
+	cs.adjusted_mode.vdisplay = 1664;
+	cs.mode.hdisplay = 2048;
+	cs.mode.vdisplay = 1332;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &small_rect,
+								    &native_rect));
+
+	cs.mode.hdisplay = 5120;
+	cs.mode.vdisplay = 3328;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &big_rect,
+								    &native_rect));
+
+	cs.mode.hdisplay = 1920;
+	cs.mode.vdisplay = 1080;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &center_rect,
+								    &center_rect));
+
+	/* Plane scaling inside a native mode is also skipped. */
+	cs.mode = cs.adjusted_mode;
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_idle_cache_geom_eligible(&cs, &small_rect,
+								    &native_rect));
+
+	/* Presenting a scaled frame clears the template without latching unavailable. */
+	v27_idle_test_present_static(t);
+	KUNIT_ASSERT_TRUE(test, dcp->v27_idle_template_valid);
+	cs.mode.hdisplay = 5120;
+	cs.mode.vdisplay = 3328;
+	iomfb_v27_idle_cache_on_present(dcp, &surf, &big_rect, &native_rect,
+					iomfb_v27_idle_cache_geom_eligible(&cs, &big_rect,
+									   &native_rect));
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
+
+	/* Returning to native 1:1 re-arms idle caching cleanly. */
+	cs.mode = cs.adjusted_mode;
+	iomfb_v27_idle_cache_on_present(dcp, &surf, &native_rect, &native_rect,
+					iomfb_v27_idle_cache_geom_eligible(&cs, &native_rect,
+									   &native_rect));
+	iomfb_v27_idle_cache_on_displayed(dcp);
+	KUNIT_EXPECT_TRUE(test, dcp->v27_idle_template_valid);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->v27_idle_unavailable));
+}
+
 struct v27_dirtyfb_test {
 	struct drm_device drm;
 	struct apple_dcp dcp;
@@ -1218,6 +1296,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_idle_unwind_preserves_outer_callback_and_pin_test),
 	KUNIT_CASE(v27_idle_profile_default_off_test),
 	KUNIT_CASE(v27_idle_skips_unshadowed_fbdev_test),
+	KUNIT_CASE(v27_idle_skips_scaled_geometry_test),
 	KUNIT_CASE(v27_idle_dirtyfb_commits_on_replay_capable_fb_test),
 	KUNIT_CASE(v27_hdmi_pq_from_sdr_test),
 	KUNIT_CASE(v27_external_backlight_apply_test),

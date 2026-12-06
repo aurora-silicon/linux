@@ -41,9 +41,15 @@ def unit(root, ref=None, mutation=None, callback_ref=None):
     if mutation:
         before, after = MUTATIONS[mutation]
         pattern = r'\s+'.join(re.escape(word) for word in before.split())
-        plane, count = re.subn(pattern, lambda match: after, plane)
-        if count != 1:
-            raise RuntimeError(mutation + ': NOT_APPLIED')
+        if mutation.startswith('scale-header-'):
+            scale_header_mut = True
+        else:
+            plane, count = re.subn(pattern, lambda match: after, plane)
+            if count != 1:
+                raise RuntimeError(mutation + ': NOT_APPLIED')
+            scale_header_mut = False
+    else:
+        scale_header_mut = False
     fourcc = read(root, 'drivers/gpu/drm/drm_fourcc.c', ref)
     header = read(root, 'include/drm/drm_fourcc.h', ref)
     uapi = read(root, 'include/uapi/drm/drm_fourcc.h', ref)
@@ -54,6 +60,12 @@ def unit(root, ref=None, mutation=None, callback_ref=None):
     dma_header = read(root, 'include/drm/drm_fb_dma_helper.h', ref)
     has_scaling = 'static int apple_plane_check_scaled(' in plane
     scale_header = read(root, 'drivers/gpu/drm/apple/dcp-scale.h', ref) if has_scaling else ''
+    if scale_header_mut:
+        before, after = MUTATIONS[mutation]
+        pattern = r'\s+'.join(re.escape(word) for word in before.split())
+        scale_header, count = re.subn(pattern, lambda match: after, scale_header)
+        if count != 1:
+            raise RuntimeError(mutation + ': NOT_APPLIED')
     ind_header = read(root, 'drivers/gpu/drm/apple/dcp-indicator.h', ref) if has_scaling else ''
     prefix = r'''
 #include <assert.h>
@@ -510,6 +522,15 @@ int main(int argc,char **argv) {
   update();
   assert(state.dst_rect.x==256&&state.dst_rect.y==166&&state.dst_rect.w==2048&&state.dst_rect.h==1332);
 
+  /* DRM_MODE_SCALE_NONE must reject scaled logical modes rather than upscaling them. */
+  host_scaling_mode=DRM_MODE_SCALE_NONE;
+  crtc_state.mode=(struct drm_display_mode){.hdisplay=1536,.vdisplay=864};
+  crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=1920,.vdisplay=1080};
+  state.base.src=(struct drm_rect){0,0,1536<<16,864<<16};
+  state.base.dst=(struct drm_rect){0,0,1536,864};
+  assert(check()==-EINVAL);
+  crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
+
   /* Scaled >2x downscale (5124x3328 -> 2560x1664) rejected with -ERANGE. */
   host_scaling_mode=DRM_MODE_SCALE_ASPECT;
   crtc_state.mode=(struct drm_display_mode){.hdisplay=5124,.vdisplay=3328};
@@ -624,6 +645,8 @@ MUTATIONS = {
                                    'if (to_apple_plane(plane)->indicator && fb &&\n\t    crtc_state->mode.hdisplay > 0 && scaled)'),
     'scaled-dst-update-ignored': ('new_state->dst_rect = new_state->has_scaled_dst ?',
                                   'new_state->dst_rect = (new_state->has_scaled_dst && false) ?'),
+    'scale-header-none-as-aspect': ('case DRM_MODE_SCALE_NONE:\n\t\tif (virt_w != phys_w || virt_h != phys_h)\n\t\t\treturn -EINVAL;',
+                                    'case DRM_MODE_SCALE_NONE:\n\t\tif (false)\n\t\t\treturn -EINVAL;'),
 }
 
 

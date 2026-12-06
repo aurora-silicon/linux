@@ -107,9 +107,10 @@ static inline bool dcp_scale_aspect_snaps(u64 fitted, u32 phys)
  * Compute the physical destination viewport inside (@phys_w x @phys_h) for a
  * virtual CRTC mode (@virt_w x @virt_h) under @scaling_mode.
  *
- * DRM_MODE_SCALE_NONE falls back to aspect-preserving fit when a virtual mode
- * has no direct physical timing. DRM_MODE_SCALE_CENTER requires the virtual
- * mode to fit inside the physical area without downscaling.
+ * DRM_MODE_SCALE_NONE disables driver scaling and only accepts exact 1:1
+ * physical dimensions, leaving any upscaling of non-native timings to the
+ * panel. DRM_MODE_SCALE_CENTER requires the virtual mode to fit inside the
+ * physical area without downscaling.
  */
 static inline int dcp_scale_compute_viewport(u32 virt_w, u32 virt_h,
 					     u32 phys_w, u32 phys_h,
@@ -122,6 +123,12 @@ static inline int dcp_scale_compute_viewport(u32 virt_w, u32 virt_h,
 		return -EINVAL;
 
 	switch (scaling_mode) {
+	case DRM_MODE_SCALE_NONE:
+		if (virt_w != phys_w || virt_h != phys_h)
+			return -EINVAL;
+		*vp = (struct dcp_scale_viewport){ 0, 0, phys_w, phys_h };
+		return 0;
+
 	case DRM_MODE_SCALE_FULLSCREEN:
 		*vp = (struct dcp_scale_viewport){ 0, 0, phys_w, phys_h };
 		return 0;
@@ -134,7 +141,6 @@ static inline int dcp_scale_compute_viewport(u32 virt_w, u32 virt_h,
 						   virt_w, virt_h };
 		return 0;
 
-	case DRM_MODE_SCALE_NONE:
 	case DRM_MODE_SCALE_ASPECT:
 		lhs = (u64)virt_w * phys_h;
 		rhs = (u64)phys_w * virt_h;
@@ -331,6 +337,7 @@ static inline bool dcp_scale_build_mode(struct drm_display_mode *out,
  */
 static inline unsigned int
 dcp_scale_synth_hidpi_dims(u32 phys_w, u32 phys_h,
+			   unsigned int scaling_mode,
 			   const struct dcp_scale_limits *limits,
 			   struct dcp_scale_dims *out, unsigned int max_out)
 {
@@ -347,7 +354,8 @@ dcp_scale_synth_hidpi_dims(u32 phys_w, u32 phys_h,
 	};
 	unsigned int i, j, count = 0;
 
-	if (!phys_w || !phys_h || !limits || !out || !max_out)
+	if (!phys_w || !phys_h || !limits || !out || !max_out ||
+	    scaling_mode == DRM_MODE_SCALE_NONE)
 		return 0;
 
 	for (i = 0; i < DCP_SCALE_MAX_SYNTH_MODES && count < max_out; i++) {
@@ -374,7 +382,7 @@ dcp_scale_synth_hidpi_dims(u32 phys_w, u32 phys_h,
 		if (w == phys_w && h == phys_h)
 			continue;
 		if (!dcp_scale_mode_supported((u32)w, (u32)h, phys_w, phys_h,
-					      DRM_MODE_SCALE_ASPECT, limits))
+					      scaling_mode, limits))
 			continue;
 
 		for (j = 0; j < count; j++) {

@@ -1388,6 +1388,24 @@ bool iomfb_v27_idle_cache_fb_eligible(const struct drm_framebuffer *fb)
 	return fb->funcs != &apple_drm_client_fb_funcs;
 }
 
+bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
+					const struct dcp_rect *src_rect,
+					const struct dcp_rect *dst_rect)
+{
+	const struct drm_display_mode *phys;
+
+	if (!crtc_state || !src_rect || !dst_rect)
+		return false;
+	phys = dcp_crtc_phys_mode(crtc_state);
+	if (!phys->hdisplay || !phys->vdisplay)
+		return false;
+	return crtc_state->mode.hdisplay == phys->hdisplay &&
+	       crtc_state->mode.vdisplay == phys->vdisplay &&
+	       src_rect->w && src_rect->h &&
+	       src_rect->w == dst_rect->w &&
+	       src_rect->h == dst_rect->h;
+}
+
 void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp)
 {
 	unsigned long delay = msecs_to_jiffies(DCP_V27_IDLE_CACHE_DELAY_MS);
@@ -4172,6 +4190,14 @@ modes_done:
 	return published;
 }
 
+static unsigned int dcp_connector_scaling_mode(struct drm_connector *connector,
+					       struct apple_dcp *dcp)
+{
+	if (connector->scaling_mode_property)
+		return READ_ONCE(to_apple_connector(connector)->scaling_mode);
+	return dcp ? READ_ONCE(dcp->scaling_mode) : DRM_MODE_SCALE_NONE;
+}
+
 int dcp_add_scaled_modes(struct drm_connector *connector)
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
@@ -4182,10 +4208,14 @@ int dcp_add_scaled_modes(struct drm_connector *connector)
 	u32 anchor_w = 0, anchor_h = 0;
 	u64 best_area = 0;
 	bool have_pref = false;
-	unsigned int nr_anchors = 0, i, j;
+	unsigned int scaling_mode, nr_anchors = 0, i, j;
 	int added = 0;
 
 	if (!dcp || !dcp_scaling_supported(dcp))
+		return 0;
+
+	scaling_mode = dcp_connector_scaling_mode(connector, dcp);
+	if (scaling_mode == DRM_MODE_SCALE_NONE)
 		return 0;
 
 	list_for_each_entry(m, &connector->probed_modes, head) {
@@ -4233,6 +4263,7 @@ int dcp_add_scaled_modes(struct drm_connector *connector)
 			    drm_mode_vrefresh(best_anchor))
 				best_anchor = anchors[i];
 		}
+		/* Prevent drm_mode_sort() from promoting a 2x virtual mode ahead of native. */
 		best_anchor->type |= DRM_MODE_TYPE_PREFERRED;
 	}
 
@@ -4244,7 +4275,8 @@ int dcp_add_scaled_modes(struct drm_connector *connector)
 		unsigned int n;
 
 		n = dcp_scale_synth_hidpi_dims(base->hdisplay, base->vdisplay,
-					       &lim, dims, ARRAY_SIZE(dims));
+					       scaling_mode, &lim, dims,
+					       ARRAY_SIZE(dims));
 		for (j = 0; j < n; j++) {
 			bool exists = false;
 
@@ -4510,6 +4542,18 @@ dcp_crtc_connector_state(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	return conn_state;
 }
 
+static unsigned int dcp_active_scaling_mode(struct apple_dcp *dcp)
+{
+	struct apple_connector *conn;
+
+	if (!dcp)
+		return DRM_MODE_SCALE_NONE;
+	conn = READ_ONCE(dcp->connector);
+	if (conn && conn->base.scaling_mode_property)
+		return READ_ONCE(conn->scaling_mode);
+	return READ_ONCE(dcp->scaling_mode);
+}
+
 unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp,
 				     struct drm_crtc *crtc,
 				     struct drm_atomic_commit *commit)
@@ -4525,7 +4569,7 @@ unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp,
 				return conn_state->scaling_mode;
 		}
 	}
-	return dcp ? READ_ONCE(dcp->scaling_mode) : DRM_MODE_SCALE_NONE;
+	return dcp_active_scaling_mode(dcp);
 }
 
 /* The EOTF the compositor asks of the display on @crtc, an HDMI_EOTF_* value. */
@@ -5167,12 +5211,26 @@ bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
 	internal = dcp_has_panel(dcp);
 	modes = dcp_modes_snapshot(dcp, NULL, &count);
 	if (!internal) {
+		u64 best_area = 0;
+		bool have_pref = false;
+
 		for (i = 0; i < count; i++) {
-			if ((modes[i].mode.type & DRM_MODE_TYPE_PREFERRED) &&
-			    dcp_phys_mode_admissible(dcp, &modes[i])) {
+			bool pref;
+			u64 area;
+
+			if (!dcp_phys_mode_admissible(dcp, &modes[i]))
+				continue;
+			pref = !!(modes[i].mode.type & DRM_MODE_TYPE_PREFERRED);
+			area = (u64)modes[i].mode.hdisplay * modes[i].mode.vdisplay;
+			if (pref && !have_pref) {
 				pref_w = modes[i].mode.hdisplay;
 				pref_h = modes[i].mode.vdisplay;
-				break;
+				best_area = area;
+				have_pref = true;
+			} else if (!have_pref && area > best_area) {
+				pref_w = modes[i].mode.hdisplay;
+				pref_h = modes[i].mode.vdisplay;
+				best_area = area;
 			}
 		}
 	}
@@ -5200,8 +5258,8 @@ bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
 	}
 
 	target_vrefresh = drm_mode_vrefresh(mode);
-	if (!dcp_scaling_supported(dcp) || mode->clock <= 0 ||
-	    target_vrefresh <= 0)
+	if (scaling_mode == DRM_MODE_SCALE_NONE || !dcp_scaling_supported(dcp) ||
+	    mode->clock <= 0 || target_vrefresh <= 0)
 		return false;
 
 	effective = dcp_notch_effective(notch_policy,
@@ -5323,9 +5381,13 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 			return MODE_CLOCK_HIGH;
 		return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 	}
-	if (connector->scaling_mode_property && dcp_scaling_supported(dcp) &&
-	    dcp_resolve_phys_mode(dcp, mode, DRM_MODE_SCALE_ASPECT, NULL))
-		return MODE_OK;
+	if (connector->scaling_mode_property && dcp_scaling_supported(dcp)) {
+		unsigned int scaling_mode = dcp_connector_scaling_mode(connector, dcp);
+
+		if (scaling_mode != DRM_MODE_SCALE_NONE &&
+		    dcp_resolve_phys_mode(dcp, mode, scaling_mode, NULL))
+			return MODE_OK;
+	}
 	return MODE_BAD;
 }
 
@@ -5613,7 +5675,7 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 		struct drm_display_mode phys;
 
 		if (dcp_resolve_phys_mode(dcp, mode,
-					  READ_ONCE(dcp->scaling_mode), &phys)) {
+					  dcp_active_scaling_mode(dcp), &phys)) {
 			if (adjusted_mode)
 				drm_mode_copy(adjusted_mode, &phys);
 			return true;

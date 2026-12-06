@@ -1052,17 +1052,18 @@ static void apple_commit_scaling_mode(struct drm_atomic_commit *state)
 		struct platform_device *crtc_pdev, *owner;
 		struct apple_dcp *dcp;
 
-		if (!conn->scaling_mode_property || !new->crtc ||
-		    t8132_ext_crtc(new->crtc))
+		if (!conn->scaling_mode_property)
+			continue;
+		WRITE_ONCE(to_apple_connector(conn)->scaling_mode,
+			   new->scaling_mode);
+		if (!new->crtc || t8132_ext_crtc(new->crtc))
 			continue;
 		crtc_pdev = to_apple_crtc(new->crtc)->dcp;
 		dcp = crtc_pdev ? platform_get_drvdata(crtc_pdev) : NULL;
 		if (!dcp || !dcp_scaling_supported(dcp))
 			continue;
 		owner = READ_ONCE(to_apple_connector(conn)->dcp);
-		if (to_apple_connector(conn)->port_encoder &&
-		    (!owner || (owner != crtc_pdev &&
-				!dcp_typec_follows_crtc(dcp))))
+		if (to_apple_connector(conn)->port_encoder && owner != crtc_pdev)
 			continue;
 		WRITE_ONCE(dcp->scaling_mode, new->scaling_mode);
 	}
@@ -1479,11 +1480,25 @@ static bool apple_commit_notch(struct drm_atomic_commit *state)
 	return changed;
 }
 
+static bool apple_scaling_mode_changed(struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *old, *new;
+	struct drm_connector *conn;
+	int i;
+
+	for_each_oldnew_connector_in_state(state, conn, old, new, i) {
+		if (conn->scaling_mode_property &&
+		    old->scaling_mode != new->scaling_mode)
+			return true;
+	}
+	return false;
+}
+
 static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_plane *plane;
 	struct drm_plane_state *old, *new;
-	bool notch_changed;
+	bool notch_changed, scaling_changed;
 	int i;
 
 	/* Retain displaced scanout even when the CRTC stays inactive. */
@@ -1507,10 +1522,11 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_commit_planes(state->dev, state,
 					DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	notch_changed = apple_commit_notch(state);
+	scaling_changed = apple_scaling_mode_changed(state);
 	drm_atomic_helper_fake_vblank(state);
-	drm_atomic_helper_commit_hw_done(state);
-	if (notch_changed)
+	if (notch_changed || scaling_changed)
 		schedule_work(&to_apple_drm(state->dev)->notch_hotplug);
+	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(state->dev, state);
 	apple_fail_lost_flips(state);
 	drm_atomic_helper_cleanup_planes(state->dev, state);
@@ -1567,9 +1583,12 @@ static void apple_connector_reset(struct drm_connector *connector)
 		state->base.max_requested_bpc = 12;
 		state->base.max_bpc = 12;
 	}
-	if (connector->scaling_mode_property)
-		state->base.scaling_mode =
-			dcp_default_scaling_mode(connector->connector_type);
+	if (connector->scaling_mode_property) {
+		u8 def = dcp_default_scaling_mode(connector->connector_type);
+
+		state->base.scaling_mode = def;
+		WRITE_ONCE(to_apple_connector(connector)->scaling_mode, def);
+	}
 	state->notch = dcp ? READ_ONCE(dcp->notch_policy) : DCP_NOTCH_HIDDEN;
 }
 
@@ -1832,8 +1851,9 @@ apple_connector_pending_notch(struct drm_connector *conn,
 }
 
 /*
- * Avoid a full modeset when switching between notch twins or virtual modes
- * that resolve onto the same active physical timing.
+ * Avoid a full modeset when switching between notch twins, paced panel rates
+ * (dcp_paced_rates()), or virtual modes that resolve onto the same active
+ * physical timing.
  */
 static int apple_connector_mode_fastset(struct drm_connector *conn,
 					struct drm_atomic_commit *state,
@@ -1904,64 +1924,6 @@ static int apple_connector_mode_fastset(struct drm_connector *conn,
 	return 0;
 }
 
-/*
- * The panel's paced rates (dcp_paced_rates()) are one timing to the DCP:
- * switching between them changes only how the swaps are paced, so it is no
- * mode set (a mode set away from that timing crashes the T6050 DCP).
- */
-static int apple_connector_rate_fastset(struct drm_connector *conn,
-					struct drm_atomic_commit *state,
-					struct drm_connector_state *new)
-{
-	struct platform_device *pdev;
-	struct apple_dcp *dcp;
-	struct drm_crtc_state *old_cs, *new_cs;
-	const struct drm_display_mode *old_phys;
-	struct drm_display_mode new_phys;
-	unsigned int scaling_mode;
-	int ret;
-
-	if (conn->funcs != &apple_connector_funcs || !new->crtc)
-		return 0;
-	pdev = READ_ONCE(to_apple_connector(conn)->dcp);
-	if (!pdev)
-		return 0;
-	dcp = platform_get_drvdata(pdev);
-	if (!dcp)
-		return 0;
-	old_cs = drm_atomic_get_old_crtc_state(state, new->crtc);
-	new_cs = drm_atomic_get_new_crtc_state(state, new->crtc);
-	if (!old_cs || !new_cs || !new_cs->mode_changed || new_cs->active_changed ||
-	    new_cs->connectors_changed || !old_cs->active || !new_cs->active ||
-	    old_cs->enable != new_cs->enable ||
-	    drm_mode_equal(&old_cs->mode, &new_cs->mode))
-		return 0;
-
-	old_phys = dcp_crtc_phys_mode(old_cs);
-	scaling_mode = conn->scaling_mode_property ?
-		       new->scaling_mode : READ_ONCE(dcp->scaling_mode);
-	if (dcp_resolve_phys_mode_for_notch(dcp, &new_cs->mode, scaling_mode,
-					    apple_connector_pending_notch(conn, new, dcp),
-					    &new_phys)) {
-		if (!dcp_paced_fastset(dcp, old_phys, &new_phys))
-			return 0;
-		drm_mode_copy(&new_cs->adjusted_mode, &new_phys);
-	} else {
-		if (!dcp_paced_fastset(dcp, old_phys, &new_cs->mode))
-			return 0;
-		drm_mode_copy(&new_cs->adjusted_mode, &new_cs->mode);
-	}
-	new_cs->mode_changed = false;
-	if (old_cs->mode.hdisplay != new_cs->mode.hdisplay ||
-	    old_cs->mode.vdisplay != new_cs->mode.vdisplay) {
-		ret = drm_atomic_add_affected_planes(state, new->crtc);
-		if (ret)
-			return ret;
-		new_cs->planes_changed = true;
-	}
-	return 0;
-}
-
 static int apple_connector_atomic_check(struct drm_connector *conn,
 					struct drm_atomic_commit *state)
 {
@@ -1973,9 +1935,6 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 
 	/* Before anything below asks for a real mode set again. */
 	ret = apple_connector_mode_fastset(conn, state, old, new);
-	if (ret)
-		return ret;
-	ret = apple_connector_rate_fastset(conn, state, new);
 	if (ret)
 		return ret;
 
@@ -2281,14 +2240,15 @@ static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 				BIT(DRM_MODE_SCALE_FULLSCREEN) |
 				BIT(DRM_MODE_SCALE_CENTER) |
 				BIT(DRM_MODE_SCALE_ASPECT);
+	u8 def = dcp_default_scaling_mode(connector->connector_type);
 	int ret;
 
 	ret = drm_connector_attach_scaling_mode_property(connector, mask);
 	if (ret)
 		return ret;
+	WRITE_ONCE(to_apple_connector(connector)->scaling_mode, def);
 	if (connector->state)
-		connector->state->scaling_mode =
-			dcp_default_scaling_mode(connector->connector_type);
+		connector->state->scaling_mode = def;
 	return 0;
 }
 
@@ -2598,16 +2558,6 @@ static bool apple_typec_port_color_props(struct platform_device **dcp,
 	return false;
 }
 
-/*
- * Create a connector per physical Type-C port and attach it to every
- * pipeline that can drive it. The M2 Pro/Max laptops append a second
- * connector per port for a dock's second DP tunnel, preserving primary
- * connector names. T6050 instead exposes one connector per port/pipeline
- * pair: tunnel allocation chooses which connector is connected, without
- * changing any encoder's advertised CRTC mask after registration. Pairs
- * whose route carries DP tunnels only come last, so adding such a route
- * does not renumber the connectors that existed before it.
- */
 static bool apple_typec_port_scaling_supported(struct platform_device **dcp,
 					       int num_dcp,
 					       struct platform_device *pipeline,
@@ -2628,6 +2578,16 @@ static bool apple_typec_port_scaling_supported(struct platform_device **dcp,
 	return found;
 }
 
+/*
+ * Create a connector per physical Type-C port and attach it to every
+ * pipeline that can drive it. The M2 Pro/Max laptops append a second
+ * connector per port for a dock's second DP tunnel, preserving primary
+ * connector names. T6050 instead exposes one connector per port/pipeline
+ * pair: tunnel allocation chooses which connector is connected, without
+ * changing any encoder's advertised CRTC mask after registration. Pairs
+ * whose route carries DP tunnels only come last, so adding such a route
+ * does not renumber the connectors that existed before it.
+ */
 static int apple_probe_typec_ports(struct drm_device *drm,
 				   struct platform_device **dcp,
 				   u32 *crtc_mask, int num_dcp)

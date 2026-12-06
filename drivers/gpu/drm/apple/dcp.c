@@ -9776,7 +9776,6 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (iomfb_is_m4(dcp)) {
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
-		dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 		bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
 		set_bit(0, dcp->iomfb_surfaces);
 		ret = iomfb_m4_init(dcp);
