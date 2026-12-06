@@ -1245,6 +1245,159 @@ static void dcut_irq_mask_concurrent_channels(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(*race->mask_reg), 0);
 }
 
+/*
+ * A pending x_char must arm the drain timer when the TX FIFO is full, drain
+ * once room opens, and be cleared on TX_STUCK_TICKS instead of lingering.
+ */
+static void dcut_tx_x_char_full_and_stuck(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->never_wait = true;
+	dc->port.x_char = 0x13;
+	ctx->tx_room = 0;
+
+	/* With xmit_fifo empty and TX FIFO full, start_tx must arm the timer. */
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0x13);
+	KUNIT_EXPECT_TRUE(test, timer_pending(&dc->drain_timer));
+	timer_delete_sync(&dc->drain_timer);
+
+	/* Once room opens, the timer sends x_char and stops. */
+	ctx->tx_room = 1;
+	dcuart_drain_timer(&dc->drain_timer);
+	KUNIT_ASSERT_EQ(test, ctx->tx_len, 1);
+	KUNIT_EXPECT_EQ(test, ctx->tx_log[0], 0x13);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_FALSE(test, timer_pending(&dc->drain_timer));
+
+	/* An x_char alone with no reader drops after TX_STUCK_TICKS ticks. */
+	dc->port.x_char = 0x11;
+	ctx->tx_room = 0;
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 1);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 1);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0x11);
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+
+	/* Stuck drop with both x_char and xmit_fifo clears both. */
+	dcut_queue_tx(ctx, "ab");
+	dc->port.x_char = 0x13;
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 3);
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 0);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+}
+
+/* Sending x_char counts as TX progress and must reset tx_stuck_ticks. */
+static void dcut_tx_x_char_progress_resets_stuck(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->never_wait = true;
+	dcut_queue_tx(ctx, "abcd");
+	dc->port.x_char = 0x13;
+	dc->tx_stuck_ticks = TX_STUCK_TICKS - 1;
+	ctx->tx_room = 1;
+
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 4);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 4);
+	KUNIT_ASSERT_EQ(test, ctx->tx_len, 1);
+	KUNIT_EXPECT_EQ(test, ctx->tx_log[0], 0x13);
+}
+
+/*
+ * Flow-control stopped TX must not be treated as a stuck FIFO and must not
+ * drop queued bytes, while x_char still transmits ahead of the paused queue.
+ */
+static void dcut_tx_stopped_preserves_queue(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->never_wait = true;
+	dcut_queue_tx(ctx, "abcd");
+	dc->port.hw_stopped = 1;
+	ctx->tx_room = 16;
+
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 0);
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_EXPECT_EQ(test, dc->tx_stuck_ticks, 0);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 4);
+	KUNIT_EXPECT_EQ(test, ctx->tx_len, 0);
+
+	/* x_char is still sent while normal TX is stopped. */
+	dc->port.x_char = 0x11;
+	KUNIT_EXPECT_EQ(test, dcut_tx_chars(ctx, true), 0);
+	KUNIT_ASSERT_EQ(test, ctx->tx_len, 1);
+	KUNIT_EXPECT_EQ(test, ctx->tx_log[0], 0x11);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 4);
+}
+
+/* Waiting start_tx must honor x_char and uart_tx_stopped(). */
+static void dcut_start_tx_waiting_x_char_and_stopped(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+	u32 *tx8 = dcut_reg(ctx->data, DATA_TX8);
+
+	WRITE_ONCE(*dcut_reg(ctx->data, DATA_TX_FREE), 1);
+
+	/* x_char alone must be transmitted and cleared. */
+	WRITE_ONCE(*tx8, DCUT_POISON);
+	dc->port.x_char = 0x11;
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.tx, 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*tx8), 0x11);
+
+	/* When TX is stopped, queued bytes stay in xmit_fifo. */
+	WRITE_ONCE(*tx8, DCUT_POISON);
+	dc->port.hw_stopped = 1;
+	dcut_queue_tx(ctx, "xy");
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 2);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.tx, 1);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*tx8), DCUT_POISON);
+
+	/* x_char still sends while TX is stopped. */
+	dc->port.x_char = 0x13;
+	dcuart_start_tx(&dc->port);
+	KUNIT_EXPECT_EQ(test, dc->port.x_char, 0);
+	KUNIT_EXPECT_EQ(test, dc->port.icount.tx, 2);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(*tx8), 0x13);
+	KUNIT_EXPECT_EQ(test, kfifo_len(&ctx->state->port.xmit_fifo), 2);
+}
+
+/* stop_rx must keep the drain timer alive when an x_char is waiting to send. */
+static void dcut_stop_rx_keeps_timer_for_x_char(struct kunit *test)
+{
+	struct dcut_ctx *ctx = test->priv;
+	struct dcuart_port *dc = &ctx->dcuart;
+
+	dc->sw_drain = true;
+	dc->never_wait = true;
+	KUNIT_ASSERT_EQ(test, dcuart_startup(&dc->port), 0);
+
+	dc->port.x_char = 0x13;
+	ctx->tx_room = 0;
+	local_bh_disable();
+	dcuart_stop_rx(&dc->port);
+	KUNIT_EXPECT_TRUE(test, timer_pending(&dc->drain_timer));
+	timer_delete(&dc->drain_timer);
+	local_bh_enable();
+	timer_delete_sync(&dc->drain_timer);
+
+	dcuart_shutdown(&dc->port);
+}
+
 static struct kunit_case dcuart_test_cases[] = {
 	KUNIT_CASE(dcut_drain_rx_bytes),
 	KUNIT_CASE(dcut_drain_rx_empty),
@@ -1284,6 +1437,11 @@ static struct kunit_case dcuart_test_cases[] = {
 	KUNIT_CASE(dcut_drain_rx_bounded_on_stuck_count),
 	KUNIT_CASE(dcut_irq_balance_repeated_shutdown),
 	KUNIT_CASE(dcut_irq_mask_concurrent_channels),
+	KUNIT_CASE(dcut_tx_x_char_full_and_stuck),
+	KUNIT_CASE(dcut_tx_x_char_progress_resets_stuck),
+	KUNIT_CASE(dcut_tx_stopped_preserves_queue),
+	KUNIT_CASE(dcut_start_tx_waiting_x_char_and_stopped),
+	KUNIT_CASE(dcut_stop_rx_keeps_timer_for_x_char),
 	{}
 };
 

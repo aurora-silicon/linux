@@ -18,8 +18,8 @@
 - the small canonical lower objects are placed in `kernel_lower_misc_range`, never the whole range.
 
 --mutation submit-unreserved / late-reserve / window-replaced / blocks-after-window / count-cap /
-rearm-anywhere / pool-drops-window / pages-before-window / misc-in-pools / window-kept-at-close
-inject each fault and must be caught.
+rearm-anywhere / pool-drops-window / pages-before-window / misc-in-pools / window-kept-at-close /
+window-kept-unpublished inject each fault and must be caught.
 """
 import argparse
 import re
@@ -32,7 +32,8 @@ FILES = ['g17/mod.rs', 'g17/runtime.rs', 'g17/freelist.rs', 'g17/object.rs', 'g1
          'g17/runtime/teardown.rs']
 MUTATIONS = ['submit-unreserved', 'late-reserve', 'window-replaced', 'blocks-after-window', 'count-cap',
              'rearm-anywhere', 'pool-drops-window', 'pages-before-window', 'misc-in-pools', 'window-in-band',
-             'band-over-window', 'create-reserves', 'unbudgeted-owner', 'budget-replaced', 'window-kept-at-close']
+             'band-over-window', 'create-reserves', 'unbudgeted-owner', 'budget-replaced', 'window-kept-at-close',
+             'window-kept-unpublished']
 RESERVE = 'self.backend.reserve_render_window()?;'
 
 
@@ -78,6 +79,8 @@ def sources(mutation):
         sub('g17/runtime.rs', '            self.context.reserve_compute_budget(', '            let _ = (')
     elif mutation == 'budget-replaced':
         sub('g17/context.rs', '        if budget.is_none() {\n            *budget = Some(', '        if true {\n            *budget = Some(')
+    elif mutation == 'window-kept-unpublished':
+        sub('g17/context.rs', '        self.release_render_window();\n    }', '    }')
     elif mutation == 'window-kept-at-close':
         sub('g17/runtime/teardown.rs', '                context.release_render_window();\n', '')
     elif mutation == 'misc-in-pools':
@@ -168,10 +171,13 @@ def check(files):
     if window < 0 or alloc < 0 or window > alloc or 'window.range()' not in pages:
         fail('g17/freelist.rs', 'a compute pool allocates pages before, or outside, its window')
 
-    # Compute bindings may keep a closed context alive: its window goes with its pool.
+    # Compute bindings, or a cancelled job's inputs, may keep a closed context alive: its window
+    # goes with its pool, published or not.
     finish = fn_body(code['g17/runtime/teardown.rs'], 'finish') or ''
     if 'context.release_render_window();' not in finish:
         fail('g17/runtime/teardown.rs', 'a closed context keeps its render window')
+    if 'self.release_render_window();' not in (fn_body(code['g17/context.rs'], 'release_unpublished') or ''):
+        fail('g17/context.rs', 'a context closed before publication keeps its render window')
     for name in ('g17/kick.rs', 'g17/queue/compute.rs', 'g17/queue/render/memory.rs'):
         if 'kernel_lower_dynamic_range()' in code[name]:
             fail(name, 'a small lower object is placed over the whole range, pool windows included')

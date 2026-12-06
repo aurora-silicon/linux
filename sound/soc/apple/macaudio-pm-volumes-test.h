@@ -411,7 +411,7 @@ static void macaudio_pm_volumes_taken_again(struct kunit *test)
 /* The stream's stop, through lock_update_work, as the back-ends trigger it */
 static void macaudio_pmt_bes(struct macaudio_pmt_pm *t, bool active)
 {
-	t->ma->bes_active = active;
+	atomic64_set(&t->ma->bes_active, active);
 	macaudio_vlimit_update_work(&t->ma->lock_update_work);
 }
 

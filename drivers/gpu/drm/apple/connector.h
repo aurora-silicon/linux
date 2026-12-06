@@ -122,4 +122,10 @@ void dcp_connector_update_dict(struct apple_connector *connector, const char *ke
 void apple_connector_release_crtc(struct work_struct *work);
 void apple_connector_queue_release_crtc(struct apple_connector *apple_connector);
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+struct drm_connector_helper_funcs;
+int apple_test_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state);
+const struct drm_connector_helper_funcs *apple_test_connector_helper_funcs(void);
+#endif
+
 #endif

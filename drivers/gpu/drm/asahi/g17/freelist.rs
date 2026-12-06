@@ -745,6 +745,8 @@ impl RenderStorage {
         while backing.is_none() && self.unmapping.load(Ordering::Relaxed) != 0 {
             let remaining = deadline.saturating_sub(super::now_ns());
             if remaining == 0 {
+                // Counted for the capacity snapshot, as a refusal is.
+                let _ = super::capacity::refused(super::capacity::Site::RenderUnmapWait);
                 return Err(EBUSY);
             }
             let jiffies = kernel::time::msecs_to_jiffies((remaining.div_ceil(1_000_000) as u32).clamp(1, 50));
