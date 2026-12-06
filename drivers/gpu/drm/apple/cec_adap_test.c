@@ -478,10 +478,217 @@ static void cec_adap_tx_and_rx_test(struct kunit *test)
 	dcp_cec_test_teardown(ctx);
 }
 
+static void cec_adap_enable_error_rollback_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+	u8 rx_body[DCP_CEC_RPT_RX_FRAME_LEN] = {};
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->set_la_calls, 0U);
+
+	/* A failed adap_enable(true) must roll back enabled/rx_enabled state. */
+	ctx->forced_err = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_enable(adap, true), -EIO);
+	ctx->forced_err = 0;
+
+	KUNIT_EXPECT_FALSE(test, cec->enabled);
+	KUNIT_EXPECT_FALSE(test, cec->rx_enabled);
+
+	/* RX reports must be ignored while the adapter remains disabled. */
+	rx_body[0x00] = 0x04;
+	rx_body[0x01] = 0x90;
+	rx_body[0x10] = 0x01; /* len = 2 */
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_RX_FRAME,
+			    rx_body, sizeof(rx_body));
+	flush_work(&cec->rx_work);
+
+	/* A subsequent service init must not program SET_LOGICAL_ADDR_MASK. */
+	dcp_cec_service_init(&ctx->srv[1], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->set_la_calls, 0U);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+static void cec_adap_log_addr_error_rollback_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+
+	ctx->edid_pa = 0x1000;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_enable(adap, true), 0);
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_log_addr(adap, 4), 0);
+	KUNIT_EXPECT_EQ(test, ctx->last_la_mask, (u16)(0x8000 | BIT(4)));
+	KUNIT_EXPECT_EQ(test, ctx->set_la_calls, 2U);
+
+	/* Broadcast (15) is not a claimable logical address. */
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_log_addr(adap, CEC_LOG_ADDR_BROADCAST),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->set_la_calls, 2U);
+	KUNIT_EXPECT_EQ(test, cec->la_mask, (u16)BIT(4));
+
+	/* Failed claim of LA 8 must not leak BIT(8) into cec->la_mask. */
+	ctx->forced_err = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_log_addr(adap, 8), -EIO);
+	ctx->forced_err = 0;
+	KUNIT_EXPECT_EQ(test, cec->la_mask, (u16)BIT(4));
+
+	/* Subsequent claim of LA 1 must program only LA 4 and LA 1. */
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_log_addr(adap, 1), 0);
+	KUNIT_EXPECT_EQ(test, ctx->last_la_mask,
+			(u16)(0x8000 | BIT(4) | BIT(1)));
+
+	/* Re-claiming an existing LA on error must keep the existing bit. */
+	ctx->forced_err = -EIO;
+	KUNIT_EXPECT_EQ(test, dcp_cec_adap_log_addr(adap, 4), -EIO);
+	ctx->forced_err = 0;
+	KUNIT_EXPECT_EQ(test, cec->la_mask, (u16)(BIT(4) | BIT(1)));
+
+	dcp_cec_test_teardown(ctx);
+}
+
+static void dcp_cec_queue_hpd_low_and_replace(struct dcp_cec_test_ctx *ctx)
+{
+	u8 hpd_body[DCP_CEC_RPT_HPD_LEN] = {};
+
+	hpd_body[0] = 0;
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_HPD,
+			    hpd_body, sizeof(hpd_body));
+	ctx->edid_pa = 0x2200;
+	dcp_cec_service_init(&ctx->srv[1], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+}
+
+static void dcp_cec_queue_pa_and_replace(struct dcp_cec_test_ctx *ctx)
+{
+	u8 edid_body[DCP_CEC_RPT_EDID_ATTRS_LEN] = {};
+
+	put_unaligned_le16(0x1100, edid_body + 0x00);
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_EDID_ATTRS,
+			    edid_body, sizeof(edid_body));
+	ctx->edid_pa = 0x2200;
+	dcp_cec_service_init(&ctx->srv[1], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+}
+
+static void cec_adap_stale_hpd_on_service_replace_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+
+	/* Stale HPD=0 from old service must not close or invalidate successor. */
+	ctx->edid_pa = 0x1100;
+	ctx->on_open = dcp_cec_queue_hpd_low_and_replace;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->close_calls, 0U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, 0x2200);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+static void cec_adap_stale_pa_on_service_replace_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+
+	/* Stale EDID_ATTRS from old service must not overwrite successor's PA. */
+	ctx->edid_pa = 0x1100;
+	ctx->on_open = dcp_cec_queue_pa_and_replace;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_EQ(test, ctx->open_calls, 2U);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, 0x2200);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+static void dcp_cec_queue_pa_and_teardown(struct dcp_cec_test_ctx *ctx)
+{
+	u8 edid_body[DCP_CEC_RPT_EDID_ATTRS_LEN] = {};
+
+	put_unaligned_le16(0x3400, edid_body + 0x00);
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_EDID_ATTRS,
+			    edid_body, sizeof(edid_body));
+	dcp_cec_service_teardown(&ctx->srv[0]);
+}
+
+static void dcp_cec_queue_pa_and_terminate(struct dcp_cec_test_ctx *ctx)
+{
+	u8 edid_body[DCP_CEC_RPT_EDID_ATTRS_LEN] = {};
+	u8 term_body[DCP_CEC_RPT_TERMINATE_LEN] = {};
+
+	put_unaligned_le16(0x3400, edid_body + 0x00);
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_EDID_ATTRS,
+			    edid_body, sizeof(edid_body));
+	dcp_cec_emit_report(&ctx->srv[0], DCP_CEC_RPT_TERMINATE,
+			    term_body, sizeof(term_body));
+}
+
+static void cec_adap_stale_pa_on_teardown_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+
+	/* Queued EDID_ATTRS before teardown must not re-publish PA after teardown. */
+	ctx->edid_pa = 0x1100;
+	ctx->on_open = dcp_cec_queue_pa_and_teardown;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_PTR_EQ(test, cec->srv, NULL);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, CEC_PHYS_ADDR_INVALID);
+
+	dcp_cec_test_teardown(ctx);
+}
+
+static void cec_adap_stale_pa_on_terminate_test(struct kunit *test)
+{
+	struct dcp_cec_test_ctx *ctx = dcp_cec_test_setup(test);
+	struct dcp_cec *cec = ctx->dcp->cec;
+	struct cec_adapter *adap = cec->adap;
+
+	/* Queued EDID_ATTRS before Terminate must not re-publish PA after terminate. */
+	ctx->edid_pa = 0x1100;
+	ctx->on_open = dcp_cec_queue_pa_and_terminate;
+	dcp_cec_service_init(&ctx->srv[0], "dcpav-cec-interface-epic",
+			     "DCPAVCECInterface", 0);
+	flush_work(&cec->lifecycle_work);
+	KUNIT_EXPECT_PTR_EQ(test, cec->srv, NULL);
+	KUNIT_EXPECT_EQ(test, adap->phys_addr, CEC_PHYS_ADDR_INVALID);
+
+	dcp_cec_test_teardown(ctx);
+}
+
 static struct kunit_case dcp_cec_adap_cases[] = {
 	KUNIT_CASE(cec_adap_pa_and_terminate_test),
 	KUNIT_CASE(cec_adap_la_mask_and_singleton_replace_test),
 	KUNIT_CASE(cec_adap_tx_and_rx_test),
+	KUNIT_CASE(cec_adap_enable_error_rollback_test),
+	KUNIT_CASE(cec_adap_log_addr_error_rollback_test),
+	KUNIT_CASE(cec_adap_stale_hpd_on_service_replace_test),
+	KUNIT_CASE(cec_adap_stale_pa_on_service_replace_test),
+	KUNIT_CASE(cec_adap_stale_pa_on_teardown_test),
+	KUNIT_CASE(cec_adap_stale_pa_on_terminate_test),
 	{}
 };
 
