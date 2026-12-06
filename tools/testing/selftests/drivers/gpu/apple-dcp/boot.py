@@ -846,6 +846,7 @@ def v27_tag_translation(root):
 #define CONFIG_APPLE_SOC_SLEEP 1
 #define IS_ENABLED(option) (option)
 #define GFP_KERNEL 0
+typedef uint32_t u32;
 enum dcp_firmware_version {
     DCP_FIRMWARE_UNKNOWN,
     DCP_FIRMWARE_V_27_0,
