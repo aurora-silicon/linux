@@ -2864,6 +2864,23 @@ void apple_connector_release_crtc(struct work_struct *work)
 	struct apple_dcp *dcp;
 	int ret;
 
+	/*
+	 * A DRM master, a compositor, owns the configuration and has been sent
+	 * the hotplug: the CRTC is its to turn off. Turned off here, behind its
+	 * back, the frame it has in flight asks for a flip event on a CRTC that
+	 * is off now, which drm_atomic_crtc_check() refuses. That commit carries
+	 * every CRTC of the device, so all of its displays stay dark. A commit
+	 * that gives the CRTC to another port takes it from this one
+	 * (apple_drm_take_unplugged_crtcs()). Without a master the CRTC is
+	 * released here; the master lock, held as drm_master_internal_acquire()
+	 * does, keeps one from starting meanwhile.
+	 */
+	mutex_lock(&dev->master_mutex);
+	if (dev->master) {
+		mutex_unlock(&dev->master_mutex);
+		return;
+	}
+
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
 
 	pdev = READ_ONCE(connector->dcp);
@@ -2877,6 +2894,7 @@ void apple_connector_release_crtc(struct work_struct *work)
 		ret = dcp_release_crtc(crtc, &ctx);
 
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	mutex_unlock(&dev->master_mutex);
 
 	if (ret)
 		drm_dbg_kms(dev, "[CONNECTOR:%d:%s] could not release its CRTC: %d\n",

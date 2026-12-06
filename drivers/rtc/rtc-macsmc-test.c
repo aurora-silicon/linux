@@ -637,6 +637,60 @@ static void macsmc_rtc_test_alarm_set_error_preserves_secs(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(ctx->nvmem + RTC_TEST_ALARM), 100U);
 }
 
+/* Reprogramming an armed alarm must mask and disarm before updating the value. */
+static void macsmc_rtc_test_alarm_rearm_disarms_first(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+
+	put_unaligned_le64(RTC_TEST_T, ctx->nvmem + RTC_TEST_OFFSET);
+	rtc_time64_to_tm(RTC_TEST_T + 100, &alrm.time);
+	KUNIT_ASSERT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nvmem[RTC_TEST_CTRL],
+			(u8)(RTC_CTRL_ALARM_EN | RTC_CTRL_MONITOR));
+
+	ctx->nr_writes = 0;
+	rtc_time64_to_tm(RTC_TEST_T + 500, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), 0);
+	KUNIT_ASSERT_EQ(test, ctx->nr_writes, 5);
+	macsmc_rtc_test_expect_write(test, ctx, 0, RTC_TEST_MASK, 1, 1);
+	macsmc_rtc_test_expect_write(test, ctx, 1, RTC_TEST_CTRL, 1,
+				     RTC_CTRL_MONITOR);
+	macsmc_rtc_test_expect_write(test, ctx, 2, RTC_TEST_ALARM, 4, 500);
+	macsmc_rtc_test_expect_write(test, ctx, 3, RTC_TEST_MASK, 1, 0);
+	macsmc_rtc_test_expect_write(test, ctx, 4, RTC_TEST_CTRL, 1,
+				     RTC_CTRL_ALARM_EN | RTC_CTRL_MONITOR);
+
+	/* If masking fails during rearm, hardware alarm_value must not be clobbered. */
+	ctx->nr_writes = 0;
+	ctx->fail_offset = RTC_TEST_MASK;
+	rtc_time64_to_tm(RTC_TEST_T + 900, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->nr_writes, 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(ctx->nvmem + RTC_TEST_ALARM), 500U);
+	KUNIT_EXPECT_EQ(test, ctx->rtc.alarm_secs, 500U);
+}
+
+/* A failed alarm control write after unmasking must restore alarm_mask. */
+static void macsmc_rtc_test_alarm_ctrl_write_error_remasks(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct rtc_wkalrm alrm = { .enabled = 1 };
+
+	put_unaligned_le64(RTC_TEST_T, ctx->nvmem + RTC_TEST_OFFSET);
+	ctx->nvmem[RTC_TEST_MASK] = 1;
+	ctx->fail_offset = RTC_TEST_CTRL;
+
+	rtc_time64_to_tm(RTC_TEST_T + 100, &alrm.time);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_set_alarm(ctx->dev, &alrm), -EIO);
+	KUNIT_EXPECT_EQ(test, ctx->nvmem[RTC_TEST_CTRL], 0);
+	KUNIT_EXPECT_EQ(test, ctx->nvmem[RTC_TEST_MASK], 1);
+	KUNIT_ASSERT_EQ(test, ctx->nr_writes, 3);
+	macsmc_rtc_test_expect_write(test, ctx, 0, RTC_TEST_ALARM, 4, 100);
+	macsmc_rtc_test_expect_write(test, ctx, 1, RTC_TEST_MASK, 1, 0);
+	macsmc_rtc_test_expect_write(test, ctx, 2, RTC_TEST_MASK, 1, 1);
+}
+
 /* Enabling the alarm IRQ with no configured alarm must fail, not disarm. */
 static void macsmc_rtc_test_alarm_enable_without_alarm(struct kunit *test)
 {
@@ -843,6 +897,8 @@ static struct kunit_case macsmc_rtc_test_cases[] = {
 	KUNIT_CASE(macsmc_rtc_test_alarm_unset_offset_tick),
 	KUNIT_CASE(macsmc_rtc_test_alarm_unset_offset_secs),
 	KUNIT_CASE(macsmc_rtc_test_alarm_set_error_preserves_secs),
+	KUNIT_CASE(macsmc_rtc_test_alarm_rearm_disarms_first),
+	KUNIT_CASE(macsmc_rtc_test_alarm_ctrl_write_error_remasks),
 	KUNIT_CASE(macsmc_rtc_test_alarm_enable_without_alarm),
 	KUNIT_CASE(macsmc_rtc_test_alarm_short_value_cell),
 	KUNIT_CASE(macsmc_rtc_test_secs_overflow),

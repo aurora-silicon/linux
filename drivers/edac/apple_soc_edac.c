@@ -87,6 +87,26 @@ static const struct apple_soc_edac_range t8112_error_ranges[] = {
 	{ 1, 2, "sep" },
 };
 
+/*
+ * T8132: nine SEP lines (0-8), one PMGR line (9), two AMCC lines (10-11),
+ * eight DCS lines (12-19), ten NI lines (20-29) and four NSI lines (30-33).
+ * AMCC, DCS and NSI stay unclaimed, matching the T6041 policy.
+ */
+static const struct apple_soc_edac_range t8132_error_ranges[] = {
+	{ 0, 9, "sep" },
+	{ 9, 1, "pmgr" },
+	{ 20, 1, "ni0" },
+	{ 21, 1, "ni1" },
+	{ 22, 1, "ni2" },
+	{ 23, 1, "ni3" },
+	{ 24, 1, "ni4" },
+	{ 25, 1, "ni5" },
+	{ 26, 1, "ni6" },
+	{ 27, 1, "ni7" },
+	{ 28, 1, "ni8" },
+	{ 29, 1, "ni9" },
+};
+
 static const struct apple_soc_edac_range t8140_error_ranges[] = {
 	{ 4, 1, "pmgr" },
 	{ 5, 9, "sep" },
@@ -135,6 +155,12 @@ static const struct apple_soc_edac_hw t8112_error_hw = {
 	.num_irqs = 19,
 };
 
+static const struct apple_soc_edac_hw t8132_error_hw = {
+	.ranges = t8132_error_ranges,
+	.nranges = ARRAY_SIZE(t8132_error_ranges),
+	.num_irqs = 34,
+};
+
 static const struct apple_soc_edac_hw t8140_error_hw = {
 	.ranges = t8140_error_ranges,
 	.nranges = ARRAY_SIZE(t8140_error_ranges),
@@ -150,6 +176,11 @@ static const struct apple_soc_edac_hw t6000_event_hw = {
 
 static const struct apple_soc_edac_hw t8112_event_hw = {
 	.num_irqs = 16,
+	.event_log = true,
+};
+
+static const struct apple_soc_edac_hw t8132_event_hw = {
+	.num_irqs = 12,
 	.event_log = true,
 };
 
@@ -846,10 +877,12 @@ VISIBLE_IF_KUNIT const struct of_device_id apple_soc_edac_of_match[] = {
 	{ .compatible = "apple,t6041-error-handler", .data = &t6041_error_hw },
 	{ .compatible = "apple,t8103-error-handler", .data = &t8103_error_hw },
 	{ .compatible = "apple,t8112-error-handler", .data = &t8112_error_hw },
+	{ .compatible = "apple,t8132-error-handler", .data = &t8132_error_hw },
 	{ .compatible = "apple,t8140-error-handler", .data = &t8140_error_hw },
 	{ .compatible = "apple,t6000-event-log", .data = &t6000_event_hw },
 	{ .compatible = "apple,t6041-event-log", .data = &t6041_event_hw },
 	{ .compatible = "apple,t8112-event-log", .data = &t8112_event_hw },
+	{ .compatible = "apple,t8132-event-log", .data = &t8132_event_hw },
 	{ .compatible = "apple,t8140-event-log", .data = &t8140_event_hw },
 	{ }
 };

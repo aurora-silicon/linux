@@ -86,6 +86,7 @@
 		apple,bw-scratch = <&pmgr_dcp 0 4 0>;
 		apple,pmc-interface = <&pmc_disp0>;
 		apple,display-power = <&dcp_power>;
+		apple,camera-indicator-surface = <3>;
 		status = "disabled";
 
 		disp0_piodma: piodma {
