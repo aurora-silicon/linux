@@ -16,6 +16,7 @@
  * display takes it on a plug and starts the PHY and the PS190 from cold.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -144,7 +145,7 @@ static void hdmi_set_lanes(struct t8152_hdmi *hdmi, u32 lanes)
 			hdmi_set_bits(hdmi, base + offsets[i], shifts[i],
 				      masks[i], lane >= lanes);
 	}
-	hdmi_set_bits(hdmi, 0x2420, 0, 0xf, 0xf & ~((1 << lanes) - 1));
+	hdmi_set_bits(hdmi, 0x2420, 0, 0xf, 0xf & ~((1U << lanes) - 1));
 	hdmi_set_bits(hdmi, 0x2400, 0, 0x1, 1);
 }
 
@@ -235,6 +236,8 @@ static int hdmi_set_link_rate(struct t8152_display *disp, u32 rate)
 
 static int hdmi_set_lane_count(struct t8152_display *disp, u32 lanes)
 {
+	if (lanes > HDMI_LANES)
+		return -EINVAL;
 	/* The PHY takes no zero lane count. */
 	if (lanes)
 		hdmi_set_lanes(disp->phy_priv, lanes);
@@ -446,11 +449,48 @@ static void hdmi_put_smc(void *data)
 	of_node_put(data);
 }
 
+static struct gpio_desc *hdmi_port_gpiod_get(struct device_node *np)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(hdmi_port_gpiod_get, np);
+#endif
+	return fwnode_gpiod_get_index(of_fwnode_handle(np), "hpd", 0,
+				      GPIOD_ASIS, "hdmi-hpd");
+}
+
+static void hdmi_port_gpiod_put(struct gpio_desc *hpd)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(hdmi_port_gpiod_put, hpd);
+#endif
+	gpiod_put(hpd);
+}
+
+static int hdmi_port_hpd_value(struct gpio_desc *hpd)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(hdmi_port_hpd_value, hpd);
+#endif
+	return gpiod_get_value_cansleep(hpd);
+}
+
+static bool hdmi_port_atc_release(struct t8152_display *disp)
+{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(hdmi_port_atc_release, disp);
+#endif
+	return t8152_atc_release(disp);
+}
+
 static void hdmi_port_put(void *data)
 {
+	struct device *dev = data;
+
 	guard(mutex)(&hdmi_port_lock);
+	if (hdmi_port_owner == dev)
+		hdmi_port_owner = NULL;
 	if (!--hdmi_port_users) {
-		gpiod_put(hdmi_port_hpd);
+		hdmi_port_gpiod_put(hdmi_port_hpd);
 		hdmi_port_hpd = NULL;
 	}
 }
@@ -463,8 +503,7 @@ static struct gpio_desc *hdmi_port_get(struct t8152_display *disp,
 
 	scoped_guard(mutex, &hdmi_port_lock) {
 		if (!hdmi_port_users) {
-			hpd = fwnode_gpiod_get_index(of_fwnode_handle(np), "hpd", 0,
-						     GPIOD_ASIS, "hdmi-hpd");
+			hpd = hdmi_port_gpiod_get(np);
 			if (IS_ERR(hpd))
 				return hpd;
 			hdmi_port_hpd = hpd;
@@ -472,7 +511,7 @@ static struct gpio_desc *hdmi_port_get(struct t8152_display *disp,
 		hdmi_port_users++;
 		hpd = hdmi_port_hpd;
 	}
-	ret = devm_add_action_or_reset(disp->dev, hdmi_port_put, NULL);
+	ret = devm_add_action_or_reset(disp->dev, hdmi_port_put, disp->dev);
 	return ret ? ERR_PTR(ret) : hpd;
 }
 
@@ -540,7 +579,7 @@ void t8152_hdmi_port_poll(struct t8152_display *disp)
 
 	if (!hdmi)
 		return;
-	hpd = gpiod_get_value_cansleep(hdmi->hpd);
+	hpd = hdmi_port_hpd_value(hdmi->hpd);
 	if (hpd < 0)
 		return;
 	guard(mutex)(&hdmi_port_lock);
@@ -556,7 +595,7 @@ void t8152_hdmi_port_poll(struct t8152_display *disp)
 		dev_info(disp->dev, "HDMI: port given back\n");
 		return;
 	}
-	if (!hpd || disp->hpd || hdmi_port_owner || !t8152_atc_release(disp))
+	if (!hpd || disp->hpd || hdmi_port_owner || !hdmi_port_atc_release(disp))
 		return;
 	hdmi_port_owner = disp->dev;
 	disp->usbc_phy = disp->phy;
@@ -667,3 +706,247 @@ int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np)
 	disp->dcp_output = 4;
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8152) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+
+struct t8152_hdmi_test_ctx {
+	struct gpio_desc *fake_hpd;
+	unsigned int gpio_gets;
+	unsigned int gpio_puts;
+	int hpd_level;
+	bool atc_released;
+};
+
+static struct gpio_desc *t8152_hdmi_test_gpiod_get(struct device_node *np)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t8152_hdmi_test_ctx *ctx = test->priv;
+
+	ctx->gpio_gets++;
+	return ctx->fake_hpd;
+}
+
+static void t8152_hdmi_test_gpiod_put(struct gpio_desc *hpd)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t8152_hdmi_test_ctx *ctx = test->priv;
+
+	KUNIT_EXPECT_PTR_EQ(test, hpd, ctx->fake_hpd);
+	ctx->gpio_puts++;
+}
+
+static int t8152_hdmi_test_hpd_value(struct gpio_desc *hpd)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t8152_hdmi_test_ctx *ctx = test->priv;
+
+	KUNIT_EXPECT_PTR_EQ(test, hpd, ctx->fake_hpd);
+	return ctx->hpd_level;
+}
+
+static bool t8152_hdmi_test_atc_release(struct t8152_display *disp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct t8152_hdmi_test_ctx *ctx = test->priv;
+
+	return ctx->atc_released;
+}
+
+static void t8152_hdmi_test_reset_globals(void *data)
+{
+	guard(mutex)(&hdmi_port_lock);
+	hdmi_port_owner = NULL;
+	hdmi_port_hpd = NULL;
+	hdmi_port_users = 0;
+}
+
+static struct t8152_hdmi_test_ctx *t8152_hdmi_test_init(struct kunit *test)
+{
+	struct t8152_hdmi_test_ctx *ctx;
+	int ret;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	/* Non-NULL sentinel pointer; never dereferenced by stubbed helpers. */
+	ctx->fake_hpd = (struct gpio_desc *)ctx;
+	ctx->atc_released = true;
+	test->priv = ctx;
+
+	/* Reset globals last on LIFO teardown so any leaked owner cannot persist. */
+	ret = kunit_add_action_or_reset(test, t8152_hdmi_test_reset_globals, NULL);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	kunit_activate_static_stub(test, hdmi_port_gpiod_get,
+				   t8152_hdmi_test_gpiod_get);
+	kunit_activate_static_stub(test, hdmi_port_gpiod_put,
+				   t8152_hdmi_test_gpiod_put);
+	kunit_activate_static_stub(test, hdmi_port_hpd_value,
+				   t8152_hdmi_test_hpd_value);
+	kunit_activate_static_stub(test, hdmi_port_atc_release,
+				   t8152_hdmi_test_atc_release);
+	return ctx;
+}
+
+static void t8152_hdmi_owner_unbind_releases_port_test(struct kunit *test)
+{
+	struct t8152_hdmi_test_ctx *ctx = t8152_hdmi_test_init(test);
+	struct device_driver *drv;
+	struct device *dev0, *dev1;
+	struct t8152_display *disp0, *disp1;
+	struct t8152_hdmi *hdmi0, *hdmi1;
+
+	drv = kunit_driver_create(test, "t8152-hdmi-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	dev0 = kunit_device_register_with_driver(test, "t8152-hdmi-0", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev0);
+	dev1 = kunit_device_register_with_driver(test, "t8152-hdmi-1", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev1);
+
+	disp0 = kunit_kzalloc(test, sizeof(*disp0), GFP_KERNEL);
+	disp1 = kunit_kzalloc(test, sizeof(*disp1), GFP_KERNEL);
+	hdmi0 = kunit_kzalloc(test, sizeof(*hdmi0), GFP_KERNEL);
+	hdmi1 = kunit_kzalloc(test, sizeof(*hdmi1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp0);
+	KUNIT_ASSERT_NOT_NULL(test, disp1);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi0);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi1);
+
+	disp0->dev = dev0;
+	disp0->hdmi_port = hdmi0;
+	disp1->dev = dev1;
+	disp1->hdmi_port = hdmi1;
+
+	hdmi0->hpd = hdmi_port_get(disp0, NULL);
+	KUNIT_ASSERT_PTR_EQ(test, hdmi0->hpd, ctx->fake_hpd);
+	hdmi1->hpd = hdmi_port_get(disp1, NULL);
+	KUNIT_ASSERT_PTR_EQ(test, hdmi1->hpd, ctx->fake_hpd);
+	KUNIT_EXPECT_EQ(test, ctx->gpio_gets, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 0U);
+	KUNIT_EXPECT_EQ(test, hdmi_port_users, 2U);
+
+	/* First DCP claims the shared HDMI port on HPD high. */
+	ctx->hpd_level = 1;
+	t8152_hdmi_port_poll(disp0);
+	KUNIT_ASSERT_TRUE(test, disp0->on_hdmi);
+	KUNIT_ASSERT_PTR_EQ(test, hdmi_port_owner, dev0);
+
+	/* Unbinding the owner must release ownership so another DCP can claim it. */
+	kunit_device_unregister(test, dev0);
+	KUNIT_EXPECT_NULL(test, hdmi_port_owner);
+	KUNIT_EXPECT_EQ(test, hdmi_port_users, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 0U);
+
+	t8152_hdmi_port_poll(disp1);
+	KUNIT_EXPECT_TRUE(test, disp1->on_hdmi);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi_port_owner, dev1);
+
+	/* Unbinding the last user releases both ownership and the shared HPD GPIO. */
+	kunit_device_unregister(test, dev1);
+	KUNIT_EXPECT_NULL(test, hdmi_port_owner);
+	KUNIT_EXPECT_EQ(test, hdmi_port_users, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 1U);
+}
+
+static void t8152_hdmi_non_owner_unbind_keeps_owner_test(struct kunit *test)
+{
+	struct t8152_hdmi_test_ctx *ctx = t8152_hdmi_test_init(test);
+	struct device_driver *drv;
+	struct device *dev0, *dev1;
+	struct t8152_display *disp0, *disp1;
+	struct t8152_hdmi *hdmi0, *hdmi1;
+
+	drv = kunit_driver_create(test, "t8152-hdmi-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	dev0 = kunit_device_register_with_driver(test, "t8152-hdmi-owner", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev0);
+	dev1 = kunit_device_register_with_driver(test, "t8152-hdmi-other", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev1);
+
+	disp0 = kunit_kzalloc(test, sizeof(*disp0), GFP_KERNEL);
+	disp1 = kunit_kzalloc(test, sizeof(*disp1), GFP_KERNEL);
+	hdmi0 = kunit_kzalloc(test, sizeof(*hdmi0), GFP_KERNEL);
+	hdmi1 = kunit_kzalloc(test, sizeof(*hdmi1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp0);
+	KUNIT_ASSERT_NOT_NULL(test, disp1);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi0);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi1);
+
+	disp0->dev = dev0;
+	disp0->hdmi_port = hdmi0;
+	disp1->dev = dev1;
+	disp1->hdmi_port = hdmi1;
+
+	hdmi0->hpd = hdmi_port_get(disp0, NULL);
+	KUNIT_ASSERT_PTR_EQ(test, hdmi0->hpd, ctx->fake_hpd);
+	hdmi1->hpd = hdmi_port_get(disp1, NULL);
+	KUNIT_ASSERT_PTR_EQ(test, hdmi1->hpd, ctx->fake_hpd);
+
+	ctx->hpd_level = 1;
+	t8152_hdmi_port_poll(disp0);
+	KUNIT_ASSERT_PTR_EQ(test, hdmi_port_owner, dev0);
+
+	/* Unbinding a non-owning DCP must not drop the active owner. */
+	kunit_device_unregister(test, dev1);
+	KUNIT_EXPECT_PTR_EQ(test, hdmi_port_owner, dev0);
+	KUNIT_EXPECT_EQ(test, hdmi_port_users, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 0U);
+
+	/* Sink unplug hands the port back normally. */
+	ctx->hpd_level = 0;
+	t8152_hdmi_port_poll(disp0);
+	KUNIT_EXPECT_FALSE(test, disp0->on_hdmi);
+	KUNIT_EXPECT_NULL(test, hdmi_port_owner);
+
+	kunit_device_unregister(test, dev0);
+	KUNIT_EXPECT_EQ(test, hdmi_port_users, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->gpio_puts, 1U);
+}
+
+static void t8152_hdmi_lane_count_bounds_test(struct kunit *test)
+{
+	struct t8152_display *disp;
+	struct t8152_hdmi *hdmi;
+	void *regs;
+
+	disp = kunit_kzalloc(test, sizeof(*disp), GFP_KERNEL);
+	hdmi = kunit_kzalloc(test, sizeof(*hdmi), GFP_KERNEL);
+	regs = kunit_kzalloc(test, 0xc000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	hdmi->core = (__force void __iomem *)regs;
+	disp->phy_priv = hdmi;
+
+	/* Zero lane count is a no-op; valid counts program unused-lane mask. */
+	KUNIT_EXPECT_EQ(test, hdmi_set_lane_count(disp, 0), 0);
+	KUNIT_EXPECT_EQ(test, readl(hdmi->core + 0x2420), 0U);
+
+	KUNIT_EXPECT_EQ(test, hdmi_set_lane_count(disp, 2), 0);
+	KUNIT_EXPECT_EQ(test, readl(hdmi->core + 0x2420), 0xcU);
+	KUNIT_EXPECT_EQ(test, readl(hdmi->core + 0x2400), 1U);
+
+	/* Out-of-range lane counts must be rejected without corrupting MMIO or UB. */
+	KUNIT_EXPECT_EQ(test, hdmi_set_lane_count(disp, HDMI_LANES + 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, readl(hdmi->core + 0x2420), 0xcU);
+	KUNIT_EXPECT_EQ(test, hdmi_set_lane_count(disp, 31), -EINVAL);
+	KUNIT_EXPECT_EQ(test, hdmi_set_lane_count(disp, 32), -EINVAL);
+	KUNIT_EXPECT_EQ(test, readl(hdmi->core + 0x2420), 0xcU);
+}
+
+static struct kunit_case t8152_hdmi_test_cases[] = {
+	KUNIT_CASE(t8152_hdmi_owner_unbind_releases_port_test),
+	KUNIT_CASE(t8152_hdmi_non_owner_unbind_keeps_owner_test),
+	KUNIT_CASE(t8152_hdmi_lane_count_bounds_test),
+	{}
+};
+
+static struct kunit_suite t8152_hdmi_test_suite = {
+	.name = "t8152-hdmi",
+	.test_cases = t8152_hdmi_test_cases,
+};
+
+kunit_test_suite(t8152_hdmi_test_suite);
+#endif
