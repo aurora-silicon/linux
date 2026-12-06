@@ -3739,7 +3739,8 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 
 /*
  * With @ack the caller has armed polled_matched for the acknowledgment of this
- * request: that is waited for, not a state that may read IDLE from before it.
+ * request: that is waited for, not a state that may read IDLE from before it,
+ * and a send that failed is returned, as for ANS.
  */
 static int apple_rtkit_polled_state(struct apple_rtkit *rtk, u8 type, unsigned int *state,
 				    unsigned int *us, bool ack)
@@ -3756,7 +3757,7 @@ static int apple_rtkit_polled_state(struct apple_rtkit *rtk, u8 type, unsigned i
 			return -ETIMEDOUT;
 		udelay(APPLE_RTKIT_POLLED_STEP_US);
 	}
-	if (READ_ONCE(rtk->ans_hold)) {
+	if (ack || READ_ONCE(rtk->ans_hold)) {
 		int ret = apple_mbox_send(rtk->mbox, msg, true);
 
 		if (ret)
@@ -3853,8 +3854,9 @@ EXPORT_SYMBOL_GPL(apple_rtkit_polled_ap_idle);
  * reads IDLE does not count. The caller checks its CPU's state itself
  * afterwards.
  *
- * Context: Any context. Does not sleep; busy-waits up to 200 ms for room to
- * send and up to 200 ms for the acknowledgment.
+ * Context: Interrupts off, one CPU, as for apple_rtkit_polled_begin(). Does not
+ * sleep; busy-waits up to 200 ms for room to send and up to 200 ms for the
+ * acknowledgment.
  * Return: 0 once the co-processor has acknowledged IDLE, -EINVAL if it
  * acknowledged another state, -ETIMEDOUT if no acknowledgment came, or the
  * error of sending the request.
