@@ -2811,6 +2811,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t8132 = {
 	 */
 	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 3 },
 	.idle_on_time = true,
+	/* ADT cpu-low-power-frequency-max (2088 MHz, donan_p_opp level 5). */
+	.low_power_khz = 2088000,
 };
 
 /*
