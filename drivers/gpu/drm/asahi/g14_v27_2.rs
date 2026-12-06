@@ -780,6 +780,8 @@ enum FragmentFlight {
 
 struct RenderFlight {
     packet: Arc<Packet>,
+    /// The render's command index in its packet, for its retirement stamps.
+    index: usize,
     last: bool,
     bind: mmu::VmBind,
     scene: render::Prep,
@@ -828,6 +830,55 @@ impl From<kernel::alloc::AllocError> for PublishError {
     }
 }
 
+/// The kernel's render stamp page: one start/end pair per command pool slot
+/// (`g14_v27_2_abi::render_stamp_pair`), in the firmware timestamp aperture like every user
+/// timestamp buffer. A render stage with user stamps has its Timestamp operations write here
+/// instead of the user destinations; the host copies the pair to the destinations once the
+/// whole render (tiler and fragment, with their end-of-render work) has retired and before its
+/// fence can signal (`Runtime::publish_render_stamps`). A stamp of the user's buffer then
+/// means "retired", which userspace uses as occlusion query availability.
+struct RenderStamps {
+    buffer: crate::timestamp::Buffer,
+    iova: u64,
+}
+
+const _: () = assert!(POOL_SLOTS * g14_v27_2_abi::RENDER_STAMP_PAIR <= RenderStamps::BYTES);
+
+impl RenderStamps {
+    const BYTES: usize = mmu::UAT_PGSZ;
+
+    /// Binds a write-combined kernel page in the aperture: the host reads what the firmware
+    /// wrote without cache maintenance.
+    fn new(drm: &crate::driver::AsahiDrmDevice, graph: &GpuManagerG14V13_5) -> Result<Self> {
+        let bo = gem::new_kernel_object_wc(drm, Self::BYTES)?;
+        let buffer = <GpuManagerG14V13_5 as gpu::Gpu>::map_timestamp_buffer(
+            graph, bo, 0..Self::BYTES, crate::timestamp::WindowPermit::Unrestricted)?;
+        let iova = buffer.firmware_mapping()?.iova();
+        Ok(Self { buffer, iova })
+    }
+
+    /// Pool slot `slot`'s pair, cleared, for a command about to be encoded in that slot.
+    fn take(&self, slot: usize) -> Result<[u64; 2]> {
+        let pair = g14_v27_2_abi::render_stamp_pair(self.iova, slot, POOL_SLOTS).ok_or(EINVAL)?;
+        for at in pair {
+            let offset = self.buffer.timestamp_offset((at - self.iova) as usize)?;
+            self.buffer.write_timestamp(offset, 0);
+        }
+        Ok(pair)
+    }
+
+    /// What the firmware wrote into pool slot `slot`'s pair.
+    fn read(&self, slot: usize) -> Result<[u64; 2]> {
+        let pair = g14_v27_2_abi::render_stamp_pair(self.iova, slot, POOL_SLOTS).ok_or(EINVAL)?;
+        let mut out = [0; 2];
+        for (value, at) in out.iter_mut().zip(pair) {
+            let offset = self.buffer.timestamp_offset((at - self.iova) as usize)?;
+            *value = self.buffer.read_timestamp(offset).ok_or(EINVAL)?;
+        }
+        Ok(out)
+    }
+}
+
 struct State {
     peer: Peer,
     root: crate::fw::types::GpuObject<RootV27_2>,
@@ -860,6 +911,8 @@ struct State {
     capacity: u32,
     inflight: KVec<Inflight>,
     rendering: KVec<RenderFlight>,
+    /// Where render Timestamp operations write before retirement publishes them.
+    render_stamps: RenderStamps,
     pending: KVec<(Arc<Packet>, usize)>,
     accepting: bool,
     submitted: u64,
@@ -1467,7 +1520,14 @@ impl Runtime {
         let (fragment, fragment_stamp) = state.root.render_queue(FRAGMENT);
         let stamps = [tiler_stamp.next(), predecessor.unwrap_or(fragment_stamp).next()];
         let with_buffer = scene.buffer_op.is_some();
-        let timestamps = packet.render_timestamp_addresses(index);
+        let user_timestamps = packet.render_timestamp_addresses(index);
+        let mut timestamps = [[0; 2]; 2];
+        for dm in [TILER, FRAGMENT] {
+            if user_timestamps[dm] != [0; 2] {
+                timestamps[dm] = g14_v27_2_abi::redirect_render_stamps(
+                    user_timestamps[dm], state.render_stamps.take(slots[dm])?);
+            }
+        }
         let attachments = packet.render_attachments(index);
         let ta = state.pool.encode_with(slots[TILER], context, state.sequence, stamps[TILER].raw(),
             |cmd, stream, common| {
@@ -1514,7 +1574,7 @@ impl Runtime {
             }
         };
         let flight = RenderFlight {
-            packet: packet.clone(), last, bind, scene, slots, stamps,
+            packet: packet.clone(), index, last, bind, scene, slots, stamps,
             tiler_target: ta_post.target(),
             fragment: fs_post.as_ref().map_or(FragmentFlight::Pending(fs_work),
                 |post| FragmentFlight::Published(post.target())),
@@ -1552,6 +1612,26 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    /// Copies a retired render's stamps from the kernel's pairs to its user destinations,
+    /// before its slots can be reused, its fence signalled or anything published behind it
+    /// (a compute waits for every render to retire on the host, `pump`; a following render's
+    /// fragment for its predecessor, `retire_render_head`).
+    fn publish_render_stamps(&self, state: &State, flight: &RenderFlight) {
+        let requested = flight.packet.render_timestamp_addresses(flight.index);
+        for dm in [TILER, FRAGMENT] {
+            if requested[dm] == [0; 2]
+                || (dm == FRAGMENT && !matches!(flight.fragment, FragmentFlight::Published(_)))
+            {
+                continue;
+            }
+            match state.render_stamps.read(flight.slots[dm]) {
+                Ok(written) => flight.packet.publish_render_timestamps(flight.index, dm,
+                    g14_v27_2_abi::retired_render_stamps(requested[dm].map(|va| va != 0), written)),
+                Err(err) => dev_err!(self.dev, "GPU: render stamp read failed {:?}\n", err),
+            }
+        }
     }
 
     fn retire_slot(&self, state: &mut State, slot: usize) {
@@ -1627,6 +1707,9 @@ impl Runtime {
             let flight = state.rendering.remove(0).map_err(|_| EIO)?;
             if let Some(next) = state.rendering.first_mut() {
                 next.started = Instant::now();
+            }
+            if flight.doomed.is_none() {
+                self.publish_render_stamps(state, &flight);
             }
             self.retire_slot(state, flight.slots[TILER]);
             if matches!(flight.fragment, FragmentFlight::Published(_)) {
@@ -2691,13 +2774,15 @@ impl Backend {
             }
         };
         let (queue, last) = root.queue();
-        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>)> {
+        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>, RenderStamps)> {
             let (head, retired) = root.progress()?;
             if head != retired { return Err(EBUSY); }
             let kept = KVec::with_capacity(g14_v27_2_abi::QUARANTINE_LIMIT, GFP_KERNEL)?;
-            Ok((head, root.capacity()?, kept))
+            let capacity = root.capacity()?;
+            // Last: nothing after it can fail and drop the binding.
+            Ok((head, capacity, kept, RenderStamps::new(drm, &graph)?))
         })();
-        let (head, capacity, kept) = match checked {
+        let (head, capacity, kept, render_stamps) = match checked {
             Ok(v) => v,
             Err(e) => {
                 halt_unowned(dev, peer, root, asc, true);
@@ -2726,6 +2811,7 @@ impl Backend {
             capacity,
             inflight: KVec::new(),
             rendering: KVec::new(),
+            render_stamps,
             pending: KVec::new(),
             accepting: true,
             submitted: 0,
@@ -2825,6 +2911,7 @@ impl gpu::Gpu for Backend {
             | uapi::DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH as u64
             | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS as u64
             | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS as u64
     }
     fn tracked_submission(&self) -> bool { true }
     fn base_clock_hz(&self) -> u32 { <GpuManagerG14V13_5 as gpu::Gpu>::base_clock_hz(&self.graph) }
