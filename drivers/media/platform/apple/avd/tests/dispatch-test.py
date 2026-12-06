@@ -59,7 +59,7 @@ static bool warn_on(bool v) { assert(!v);return v; }
 static unsigned long jiffies=1;
 static void msleep(unsigned int ms) { assert(ms==20);jiffies+=ms; }
 struct work_struct { int unused; };
-struct vb2_v4l2_buffer { unsigned int flags; bool is_held; int done;
+struct vb2_v4l2_buffer { unsigned int flags; bool is_held; int done; enum vb2_buffer_state result;
  struct { struct { void *req; } req_obj; } vb2_buf;
 };
 struct avd_ctx;
@@ -109,7 +109,7 @@ struct avd_dev {
  unsigned int inflight; u64 frame_seq; bool compat_held,stopping,faulted;
  unsigned long rest_until,last_recover; unsigned int storm_count;
  struct { const void *perf_ops; } pm;
- int queue_lock,queue_mutex,queue_work; void *dev,*m2m_dev;
+ struct work_struct queue_work; int queue_lock,queue_mutex; void *dev,*m2m_dev;
 };
 static struct avd_ctx *running;
 static unsigned int finishes,raw_finishes,pm_refs;
@@ -140,7 +140,7 @@ static void __attribute__((unused)) v4l2_m2m_job_finish(void *d,struct fake_m2m 
  raw_finishes++; finish(m);
 }
 static void v4l2_m2m_buf_done(struct vb2_v4l2_buffer *b,enum vb2_buffer_state s)
-{ (void)s; assert(b && !b->done); b->done++; }
+{ assert(b && !b->done); b->done++; b->result=s; }
 static void v4l2_m2m_buf_copy_metadata(void *s,void *d) { (void)s;(void)d; }
 static void v4l2_ctrl_request_complete(void *r,void *h) { (void)r;(void)h; }
 static int v4l2_ctrl_request_setup(void *r,void *h) { (void)r;(void)h; return 0; }
@@ -179,6 +179,18 @@ static int codec_run(struct avd_ctx *c) {
   avd_job_finish(c,VB2_BUF_STATE_DONE);
  return prepare_result;
 }
+'''
+
+WORKER_BOUNDARY = r'''
+#define to_delayed_work(work) (work)
+#define AVD_RETRY_DELAY 1
+#define min(a,b) ((a)<(b)?(a):(b))
+#define time_after(a,b) time_before(b,a)
+#define list_for_each_entry(ctx,head,node) for ((ctx)=NULL; (ctx); (ctx)=NULL)
+#define avd_qfw_debug(d,f,msg) ((void)(f))
+#define avd_reset_queue(d,err) abort()
+#define schedule_work(work) abort()
+#define v4l2_m2m_try_schedule(ctx) abort()
 '''
 
 MAIN = r'''
@@ -255,6 +267,22 @@ int main(void) {
  assert(d.inflight==2&&!running&&!src[9].done&&!dst[9].done&&!src[10].done&&!dst[10].done);
  complete(&d,&c[0],0);assert(src[9].done&&dst[9].done&&!src[10].done&&!dst[10].done);
  complete(&d,&c[0],0);assert(src[10].done&&dst[10].done&&!d.inflight&&!pm_refs&&!raw_finishes);
+ /* The inbox opens after an earlier picture fails in the same stream. */
+ struct vb2_v4l2_buffer isrc = {}, idst = {}, bsrc = {}, bdst = {};
+ m[0].src = &isrc; m[0].dst = &idst; submit(&c[0]);
+ send_result = -EBUSY;
+ m[0].src = &bsrc; m[0].dst = &bdst; submit(&c[0]);
+ assert(d.frames[1].state == AVD_FRAME_RESERVED && pm_refs == 2);
+ assert(avd_slot_complete(&d.frames[0], d.frames[0].tag, -EINVAL));
+ unsigned int before_retry = send_count;
+ send_result = 0;
+ avd_queue_worker(&d.queue_work);
+ assert(c[0].broken && send_count == before_retry && !d.inflight && !pm_refs);
+ assert(d.frames[1].state == AVD_FRAME_FREE && d.frames[1].status == -ECANCELED);
+ assert(isrc.done && idst.done && bsrc.done && bdst.done);
+ assert(bsrc.result == VB2_BUF_STATE_ERROR && bdst.result == VB2_BUF_STATE_ERROR);
+ c[0].broken = false;
+ puts("PASS: broken stream retires its reserved picture without another submit");
  /* Each probed multislice picture submits exactly once after its last slice. */
  const unsigned int pictures[] = {1,3,4,9,10,12,20};
  for(unsigned int p=0;p<sizeof(pictures)/sizeof(pictures[0]);p++) {
@@ -458,6 +486,7 @@ def main():
                     function(source, 'avd_active_stream_stats') +
                     function(source, 'avd_queue_submit_work') +
                     function(source, 'avd_frame_vp_complete') + function(source, 'avd_retire_vp') +
+                    WORKER_BOUNDARY + function(source, 'avd_queue_worker') +
                     function(source, 'avd_queue_ready') + VP_MAIN + MAIN.replace(' puts("PASS: production dispatch', ' check_vp_events();\n puts("PASS: production dispatch'))
     exe = out / 'dispatch-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',

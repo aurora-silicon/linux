@@ -250,7 +250,7 @@ static void avd_queue_worker(struct work_struct *work)
 
 		if (f->state != AVD_FRAME_RESERVED)
 			continue;
-		ret = avd_send_frame(avd, f);
+		ret = f->ctx->broken ? -ECANCELED : avd_send_frame(avd, f);
 		if (ret && ret != -EBUSY) {
 			spin_lock_irqsave(&avd->queue_lock, flags);
 			f->status = ret;
