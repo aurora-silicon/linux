@@ -133,8 +133,9 @@ impl Vm {
         })
     }
 
-    /// Commits in ioctl order. Quarantine may defer an all-unmap batch, but can
-    /// never allow a map to replace a mapping still owned by failed work.
+    /// Commits in ioctl order under a single exec lock, deferring TLB invalidations
+    /// across the batch. Quarantine may defer an all-unmap batch, but can never allow
+    /// a map to replace a mapping still owned by failed work.
     pub(crate) fn commit_prepared_user_bind_batch(
         &self,
         batch: &mut PreparedUserBindBatch<'_>,
@@ -142,91 +143,83 @@ impl Vm {
         if self.defer_bind_batch(batch, 0)? {
             return Ok(());
         }
-        let mut index = 0;
-        while index < batch.ops.len() {
-            let result = match &mut batch.ops[index] {
-                PreparedUserBindOp::Map(map) => {
-                    // SAFETY: See `lock_vm()`. As in `Vm::bind_object()`, the object itself is
-                    // not locked: the map step may still populate its pages.
-                    let mut inner = unsafe { self.gpuvm.exec_lock_vm(None, true)? };
-                    match self.mapping_commit() {
-                        Ok(commit) => {
-                            let (flags, repeat) = if map.sparse_tile {
-                                (
-                                    GpuVaFlags::from(GpuVaFlag::REPEAT) | GpuVaFlags::from(super::GPUVA_SPARSE_TILE),
-                                    UAT_PGSZ as u32,
-                                )
-                            } else if map.single_page {
-                                (GpuVaFlag::REPEAT.into(), UAT_PGSZ as u32)
-                            } else {
-                                (GpuVaFlags::empty(), 0)
-                            };
-                            // SAFETY: As in `Vm::bind_object()`.
-                            let dev = unsafe { self.dev.as_bound() };
-                            let mut ctx = StepContext::new(Some(dev), map.prot, &mut map.resources)?;
-                            let result = inner.unique_gpuvm.sm_map(OpMapRequest {
-                                addr: map.addr,
-                                range: map.size,
-                                gem_offset: map.offset,
-                                gem_range: repeat,
-                                vm_bo: &map.vm_bo,
-                                context: &mut ctx,
-                                flags,
-                            });
-                            if result.is_ok() {
-                                self.track_shared_binding(
-                                    &map.gem,
-                                    map.addr,
-                                    map.size,
-                                    map.offset,
-                                    map.single_page,
-                                    ctx.bind_sequence,
-                                );
-                            }
-                            drop(inner);
-                            drop(commit);
-                            Some(result)
-                        }
-                        Err(error) if error == EIO => {
-                            drop(inner);
-                            None
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                PreparedUserBindOp::Unmap(unmap) => {
-                    // SAFETY: See `lock_vm()`.
-                    let mut inner = unsafe { self.gpuvm.exec_lock_vm(None, true)? };
-                    match self.mapping_commit() {
-                        Ok(commit) => {
-                            let mut ctx =
-                                StepContext::new(None, Prot::default(), &mut unmap.resources)?;
-                            let result =
-                                inner
-                                    .unique_gpuvm
-                                    .sm_unmap(unmap.iova, unmap.size, &mut ctx);
-                            if result.is_ok() {
-                                self.untrack_shared_range(unmap.iova, unmap.size);
-                            }
-                            drop(inner);
-                            drop(commit);
-                            Some(result)
-                        }
-                        Err(error) if error == EIO => {
-                            drop(inner);
-                            None
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            };
-            if let Some(result) = result {
-                result?;
-                index += 1;
-            } else if self.defer_bind_batch(batch, index)? {
-                return Ok(());
+        // SAFETY: See `lock_vm()`. The object itself is not locked: map steps may
+        // still populate pages. Holding the lock across the batch avoids N-1
+        // redundant lock round-trips.
+        let mut inner = unsafe { self.gpuvm.exec_lock_vm(None, true)? };
+        let commit = match self.mapping_commit() {
+            Ok(commit) => commit,
+            Err(error) if error == EIO => {
+                drop(inner);
+                return if self.defer_bind_batch(batch, 0)? {
+                    Ok(())
+                } else {
+                    Err(EIO)
+                };
             }
-        }
-        Ok(())
+            Err(error) => return Err(error),
+        };
+
+        inner.unique_gpuvm.data().deferred_tlbi = Some(KVec::new());
+
+        let batch_result = (|| {
+            for op in batch.ops.iter_mut() {
+                match op {
+                    PreparedUserBindOp::Map(map) => {
+                        let (flags, repeat) = if map.sparse_tile {
+                            (
+                                GpuVaFlags::from(GpuVaFlag::REPEAT) | GpuVaFlags::from(super::GPUVA_SPARSE_TILE),
+                                UAT_PGSZ as u32,
+                            )
+                        } else if map.single_page {
+                            (GpuVaFlag::REPEAT.into(), UAT_PGSZ as u32)
+                        } else {
+                            (GpuVaFlags::empty(), 0)
+                        };
+                        // SAFETY: As in `Vm::bind_object()`.
+                        let dev = unsafe { self.dev.as_bound() };
+                        let mut ctx = StepContext::new(Some(dev), map.prot, &mut map.resources)?;
+                        let result = inner.unique_gpuvm.sm_map(OpMapRequest {
+                            addr: map.addr,
+                            range: map.size,
+                            gem_offset: map.offset,
+                            gem_range: repeat,
+                            vm_bo: &map.vm_bo,
+                            context: &mut ctx,
+                            flags,
+                        });
+                        if result.is_ok() {
+                            self.track_shared_binding(
+                                &map.gem,
+                                map.addr,
+                                map.size,
+                                map.offset,
+                                map.single_page,
+                                ctx.bind_sequence,
+                            );
+                        }
+                        result
+                    }
+                    PreparedUserBindOp::Unmap(unmap) => {
+                        let mut ctx =
+                            StepContext::new(None, Prot::default(), &mut unmap.resources)?;
+                        let result =
+                            inner
+                                .unique_gpuvm
+                                .sm_unmap(unmap.iova, unmap.size, &mut ctx);
+                        if result.is_ok() {
+                            self.untrack_shared_range(unmap.iova, unmap.size);
+                        }
+                        result
+                    }
+                }?;
+            }
+            Ok(())
+        })();
+
+        inner.unique_gpuvm.data().flush_deferred_tlbi();
+        drop(inner);
+        drop(commit);
+        batch_result
     }
 }
