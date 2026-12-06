@@ -270,10 +270,6 @@
  */
 
 &smc_hwmon {
-	apple,soc-die-keys = "Te3b", "Tp2b", "Tp3b", "Tp4b",
-			     "Tp5b", "Tp7b", "Tp8b", "Tp9b";
-	apple,thermal-pressure-key = "mTPL";
-
 	temperature-TCMb {
 		apple,key-id = "TCMb";
 		label = "SoC Die TCMb";
