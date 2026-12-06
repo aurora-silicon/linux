@@ -648,8 +648,11 @@ static int t6040_usb2_power_on(struct phy *phy)
 	if (tphy->mode != PHY_MODE_USB_HOST && tphy->mode != PHY_MODE_USB_DEVICE)
 		return -EINVAL;
 	if (tphy->powered) {
-		/* USB2 the reset release powered early is the PHY core's from here. */
-		tphy->usb2_early = false;
+		/* The PHY core has taken over the power-on for this start. */
+		if (tphy->usb2_early) {
+			tphy->usb2_early = false;
+			tphy->usb2_cold = false;
+		}
 		return 0;
 	}
 
@@ -3535,9 +3538,9 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 		tphy->powered = true;
 		tphy->usb2_early = true;
 		tphy->sleep_no_keep = false;
+		/* Keep the cold state until the PHY core takes over the power-on. */
 		dev_dbg(tphy->dev, "USB2 up before the controller's start %s\n",
 			tphy->usb2_cold ? "after power loss" : "on the CIO port");
-		tphy->usb2_cold = false;
 	}
 	tphy->usb2_first = false;
 	ret = t6040_dwc3_reset_release_locked(tphy);
@@ -3953,6 +3956,7 @@ int apple_t6040_atcphy_sleep_power_up(struct phy *usb2_phy)
 		tphy->sleep_ret = ret;
 		return ret;
 	}
+	tphy->usb2_cold = false;
 	tphy->sleep_down = false;
 	tried = t6040_sleep_wake_usb3(tphy);
 	if (tried) {
@@ -4049,7 +4053,7 @@ static void __maybe_unused t6040_power_lost(struct t6040_usb2_phy *tphy)
 	 * otherwise times out (t6040_usb2_reset_deassert()). A host kept
 	 * through the sleep has it powered at its wake instead.
 	 */
-	tphy->usb2_cold = !tphy->powered;
+	tphy->usb2_cold = true;
 }
 
 #ifdef CONFIG_HIBERNATION
