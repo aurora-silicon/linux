@@ -85,6 +85,10 @@ void dcp_indicator_release(struct apple_dcp *dcp)
 		spin_lock_irqsave(&ci->lock, flags);
 		ci->fb = NULL;
 		ci->plane = NULL;
+		/* The pixels go with fb: nothing may paint them after the put. */
+		ci->px = NULL;
+		ci->painted = (struct dcp_ind_geometry){};
+		ci->painted_premultiplied = false;
 		dcp_ind_slot_reset(&ci->slot);
 		dcp_ind_suspend(&ci->state);
 		spin_unlock_irqrestore(&ci->lock, flags);
@@ -126,7 +130,8 @@ int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
 	int ret;
 
 	to_apple_plane(plane)->indicator = true;
-	ci->plane = plane;
+	scoped_guard(mutex, &ci->ctl)
+		ci->plane = plane;
 
 	obj = drm_gem_dma_create(drm, PAGE_ALIGN(IND_SIZE * IND_SIZE * 4));
 	if (IS_ERR(obj))
@@ -150,11 +155,18 @@ int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
 	/* Kernel-private: userspace must not find it by id. */
 	drm_framebuffer_unregister_private(fb);
 
-	spin_lock_irqsave(&ci->lock, flags);
-	ci->fb = fb;
-	ci->px = obj->vaddr;
-	ci->painted = (struct dcp_ind_geometry){};
-	spin_unlock_irqrestore(&ci->lock, flags);
+	/*
+	 * Publish fb with its pixels under ctl: a camera request that sees fb
+	 * also sees px and an empty painted, so its first commit paints.
+	 */
+	scoped_guard(mutex, &ci->ctl) {
+		spin_lock_irqsave(&ci->lock, flags);
+		ci->fb = fb;
+		ci->px = obj->vaddr;
+		ci->painted = (struct dcp_ind_geometry){};
+		ci->painted_premultiplied = false;
+		spin_unlock_irqrestore(&ci->lock, flags);
+	}
 	return 0;
 }
 
