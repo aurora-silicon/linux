@@ -5,9 +5,12 @@
  * Expected register words are the values the engine is known to run with
  * (m1n1 proxyclient experiments/prores.py, MIT).
  */
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/fs.h>
 #include <linux/mutex.h>
+#include <linux/pm_runtime.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -1742,6 +1745,137 @@ static void apr_test_encoder_cmd_start_resumes_after_drain(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->run_count, 1U);
 }
 
+struct apr_test_mmio_counts {
+	unsigned int reads;
+	unsigned int writes;
+};
+
+static u32 apr_test_stub_read(struct apr_dev *apr, u32 reg)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apr_test_mmio_counts *counts = test ? test->priv : NULL;
+
+	if (counts)
+		counts->reads++;
+	return 0;
+}
+
+static void apr_test_stub_write(struct apr_dev *apr, u32 reg, u32 val)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct apr_test_mmio_counts *counts = test ? test->priv : NULL;
+
+	if (counts)
+		counts->writes++;
+}
+
+static void apr_test_free_dev_action(void *data)
+{
+	apr_kunit_free_dev(data);
+}
+
+static void apr_test_release_m2m_action(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void apr_test_pm_disable_action(void *data)
+{
+	pm_runtime_disable(data);
+}
+
+static void apr_test_watchdog_unpowered_no_mmio(struct kunit *test)
+{
+	struct apr_test_mmio_counts *counts;
+	struct device *dev;
+	struct apr_dev *apr;
+	bool hung = true, broken = true, resetting = true;
+	int ret;
+
+	counts = kunit_kzalloc(test, sizeof(*counts), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, counts);
+
+	dev = kunit_device_register(test, "apr-watchdog-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	apr = apr_kunit_alloc_dev(dev, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	test->priv = counts;
+	kunit_activate_static_stub(test, apr_read, apr_test_stub_read);
+	kunit_activate_static_stub(test, apr_write, apr_test_stub_write);
+
+	/*
+	 * Case 1: hung watchdog fires after ring_ready was cleared (engine off).
+	 * Must not read/write MMIO or mark the engine permanently broken.
+	 */
+	apr_kunit_set_watchdog_state(apr, false, true, false);
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
+
+	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
+	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_FALSE(test, hung);
+	KUNIT_EXPECT_FALSE(test, broken);
+	KUNIT_EXPECT_FALSE(test, resetting);
+
+	/*
+	 * Case 2: runtime PM is enabled and the device is RPM_SUSPENDED while
+	 * ring_ready is still set (race against runtime suspend).
+	 */
+	*counts = (struct apr_test_mmio_counts){};
+	pm_runtime_enable(dev);
+	ret = kunit_add_action_or_reset(test, apr_test_pm_disable_action, dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	apr_kunit_set_watchdog_state(apr, true, true, false);
+	apr_kunit_run_watchdog(apr);
+	apr_kunit_get_watchdog_state(apr, &hung, &broken, &resetting, NULL);
+
+	KUNIT_EXPECT_EQ(test, counts->reads, 0U);
+	KUNIT_EXPECT_EQ(test, counts->writes, 0U);
+	KUNIT_EXPECT_FALSE(test, hung);
+	KUNIT_EXPECT_FALSE(test, broken);
+	KUNIT_EXPECT_FALSE(test, resetting);
+}
+
+static void apr_test_suspend_cancels_watchdog(struct kunit *test)
+{
+	struct v4l2_m2m_dev *m2m_dev;
+	struct device *dev;
+	struct apr_dev *apr;
+	bool pending = true;
+	int ret;
+
+	dev = kunit_device_register(test, "apr-suspend-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	m2m_dev = v4l2_m2m_init(&apr_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(m2m_dev));
+	ret = kunit_add_action_or_reset(test, apr_test_release_m2m_action,
+					m2m_dev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	apr = apr_kunit_alloc_dev(dev, m2m_dev);
+	KUNIT_ASSERT_NOT_NULL(test, apr);
+	ret = kunit_add_action_or_reset(test, apr_test_free_dev_action, apr);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/*
+	 * Simulate a hung ring with zero outstanding jobs and a queued
+	 * watchdog when system suspend runs.
+	 */
+	apr_kunit_set_watchdog_state(apr, false, true, true);
+	apr_kunit_get_watchdog_state(apr, NULL, NULL, NULL, &pending);
+	KUNIT_ASSERT_TRUE(test, pending);
+
+	KUNIT_EXPECT_EQ(test, apr_suspend(dev), 0);
+	apr_kunit_get_watchdog_state(apr, NULL, NULL, NULL, &pending);
+	KUNIT_EXPECT_FALSE(test, pending);
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -1788,6 +1922,8 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_slice_count_u32_overflow),
 	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
 	KUNIT_CASE(apr_test_encoder_cmd_start_resumes_after_drain),
+	KUNIT_CASE(apr_test_watchdog_unpowered_no_mmio),
+	KUNIT_CASE(apr_test_suspend_cancels_watchdog),
 	{}
 };
 
