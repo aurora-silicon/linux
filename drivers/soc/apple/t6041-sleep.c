@@ -54,6 +54,7 @@
 
 #define PS_AUTO_ENABLE		BIT(28)
 #define PS_AUTO_STATE		GENMASK(27, 24)
+#define PS_BUSY			BIT(11)
 #define PS_FLAGS		GENMASK(9, 8)
 #define PS_ACTUAL		GENMASK(7, 4)
 #define PS_TARGET		GENMASK(3, 0)
@@ -366,11 +367,23 @@ static void t6041_ps_lower(void __iomem *reg)
 {
 	u32 val = readl(reg);
 
+	if (!FIELD_GET(PS_TARGET, val) && !FIELD_GET(PS_ACTUAL, val))
+		return;
 	if (val & PS_AUTO_ENABLE) {
-		val &= ~(PS_AUTO_ENABLE | PS_FLAGS);
+		if (!FIELD_GET(PS_ACTUAL, val)) {
+			writel((val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) |
+			       PS_FLAGS, reg);
+			return;
+		}
+		val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
 		writel(val, reg);
+		if (FIELD_GET(PS_TARGET, val))
+			t6041_poll_until_us(reg, val,
+					    FIELD_GET(PS_ACTUAL, val) ==
+					    FIELD_GET(PS_TARGET, val),
+					    5000);
 	}
-	writel((val & ~PS_TARGET) | PS_FLAGS, reg);
+	writel((val & ~(PS_TARGET | PS_BUSY)) | PS_FLAGS, reg);
 }
 
 /* One byte to a PMU register over nub-spmi0: command, then data. */
@@ -682,6 +695,19 @@ static void t6041_ave_off(struct t6041_sleep *s)
 
 static void t6041_save(struct t6041_sleep *s);
 
+static void t6041_ps_clear_auto(void __iomem *reg)
+{
+	u32 val = readl(reg);
+	u32 target = FIELD_GET(PS_TARGET, val);
+
+	if (!(val & PS_AUTO_ENABLE))
+		return;
+	val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
+	writel(val, reg);
+	if (target)
+		t6041_poll_until_us(reg, val, FIELD_GET(PS_ACTUAL, val) == target, 5000);
+}
+
 /*
  * Lower a domain with two writes (AUTO off with target still f, then
  * target 0), only when it is currently on so bit 11 does not latch.
@@ -693,6 +719,12 @@ static void t6041_ps_lower_pair(void __iomem *reg, u32 first, u32 second)
 	if (!FIELD_GET(PS_TARGET, v) && !FIELD_GET(PS_ACTUAL, v))
 		return;
 	writel(first, reg);
+	if (v & PS_AUTO_ENABLE) {
+		u32 target = FIELD_GET(PS_TARGET, first);
+
+		if (target)
+			t6041_poll_until_us(reg, v, FIELD_GET(PS_ACTUAL, v) == target, 5000);
+	}
 	writel(second, reg);
 }
 
@@ -992,12 +1024,6 @@ static void t6041_save(struct t6041_sleep *s)
 {
 	unsigned int i;
 
-	for (i = 0; i < 4 * s->ngroups; i++) {
-		void __iomem *plane = s->amccb[i / 4] + AMCC_PLANE_STRIDE * (i % 4);
-
-		s->pre_ways[i] = readl(plane + 0x2800);
-		s->pre_cache[i] = readl(plane + 0x2804);
-	}
 	for (i = 0; i < ARRAY_SIZE(t6041_pmc_vote_off); i++)
 		s->pre_votes[i] = readl(s->pmc + t6041_pmc_vote_off[i]);
 	s->pre_disp_cluster[0] = readl(s->cluster + 0x0c);
@@ -1006,6 +1032,34 @@ static void t6041_save(struct t6041_sleep *s)
 	s->siq_cfg = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
 	for (i = 0; i < s->n_restore; i++)
 		s->ps_pre[i] = readl(s->ps_restore[i]);
+	/*
+	 * Clear hardware AUTO_ENABLE on active AMCC/fabric (ps_auto) and DCS
+	 * (ps_auto_clkgate) domains after ps_pre[] has saved their pre-sleep
+	 * AUTO_ENABLE | PS_AUTO_STATE bits, so reading amccb below and running
+	 * t6041_amcc_quiesce() / t6041_mcc_macos() never fault on an auto-gated
+	 * slice (e.g. on deep sleep #2+ or with boot-time auto-managed memory
+	 * domains). Skip fused-off slices where both target and actual read 0.
+	 */
+	for (i = 0; i < s->n_auto; i++) {
+		u32 v = readl(s->ps_auto[i]);
+
+		if (!(v & (PS_TARGET | PS_ACTUAL)))
+			continue;
+		t6041_ps_clear_auto(s->ps_auto[i]);
+	}
+	for (i = 0; i < s->n_auto_clkgate; i++) {
+		u32 v = readl(s->ps_auto_clkgate[i]);
+
+		if (!(v & (PS_TARGET | PS_ACTUAL)))
+			continue;
+		t6041_ps_clear_auto(s->ps_auto_clkgate[i]);
+	}
+	for (i = 0; i < 4 * s->ngroups; i++) {
+		void __iomem *plane = s->amccb[i / 4] + AMCC_PLANE_STRIDE * (i % 4);
+
+		s->pre_ways[i] = readl(plane + 0x2800);
+		s->pre_cache[i] = readl(plane + 0x2804);
+	}
 	s->pre_perf[0] = readl(s->perf + 0x0);
 	s->pre_perf[1] = readl(s->perf + 0x400);
 	for (i = 0; i < 4; i++)
@@ -1026,6 +1080,14 @@ static void t6041_save(struct t6041_sleep *s)
 			continue;
 		s->gpio_pre[i] = readl(s->gpio + 4 * i);
 	}
+	/*
+	 * Take auto-PM APCIE domains back to full power (after ps_pre[] saved
+	 * their AUTO_ENABLE bit) so GP PCIe state save, port stop, and AXI2AF
+	 * disarm never skip or fault on an auto-gated domain.
+	 */
+	t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]);
+	t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_PHY_SW]);
+
 	/* Only with the GP PCIe block on: apcie_gp and apcie_sys_gp. */
 	s->gp_saved = s->gp_port[0] && s->gp_port[1] && s->gp_phy[0] && s->gp_phy[1] &&
 		      FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
@@ -1061,7 +1123,9 @@ static void t6041_gpio_restore(struct t6041_sleep *s)
 
 /*
  * AOP island MiniPMGR power words (ps-aop). Walked backwards (parents first)
- * on wake so every previously-on domain returns to manual target f.
+ * on wake so every previously-on domain returns to manual target f, then
+ * forwards (children first) to restore PS_AUTO_ENABLE on domains that had
+ * hardware auto-PM active before sleep.
  */
 static const u16 t6041_aop_ps_order[] = {
 	0x0b0, 0x128, 0x120, 0x158, 0x150, 0x148, 0x140, 0x138, 0x130, 0x0c0, 0x0c8,
@@ -1080,14 +1144,34 @@ static void t6041_aop_wake(struct t6041_sleep *s)
 	for (k = ARRAY_SIZE(t6041_aop_ps_order) - 1; k >= 0; k--) {
 		u16 off = t6041_aop_ps_order[k];
 		void __iomem *r = s->aop_ps + off;
+		u32 pre = s->aop_pre[off / 8];
 		u32 now = readl(r);
 
-		if (!FIELD_GET(PS_ACTUAL, s->aop_pre[off / 8]))
+		if (!FIELD_GET(PS_ACTUAL, pre) &&
+		    !((pre & PS_AUTO_ENABLE) && FIELD_GET(PS_TARGET, pre)))
 			continue;
 		if (FIELD_GET(PS_ACTUAL, now) == 0xf && !(now & PS_AUTO_ENABLE))
 			continue;
-		writel((now & ~(PS_AUTO_ENABLE | PS_TARGET)) | PS_TARGET, r);
+		writel((now & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) |
+		       PS_TARGET, r);
 		readl_poll_timeout_atomic(r, v, FIELD_GET(PS_ACTUAL, v), 1, 2000);
+	}
+
+	for (k = 0; k < ARRAY_SIZE(t6041_aop_ps_order); k++) {
+		u16 off = t6041_aop_ps_order[k];
+		void __iomem *r = s->aop_ps + off;
+		u32 pre = s->aop_pre[off / 8];
+		u32 now;
+
+		if (!(pre & PS_AUTO_ENABLE) || !FIELD_GET(PS_TARGET, pre) ||
+		    !FIELD_GET(PS_AUTO_STATE, pre))
+			continue;
+		now = readl(r);
+		if ((now & PS_AUTO_ENABLE) &&
+		    (now & PS_AUTO_STATE) == (pre & PS_AUTO_STATE))
+			continue;
+		writel((now & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+		       (pre & PS_AUTO_STATE) | PS_AUTO_ENABLE, r);
 	}
 }
 
@@ -1219,7 +1303,7 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
  */
 static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 {
-	const u32 keep = ~(u32)(PS_AUTO_ENABLE | PS_FLAGS | PS_TARGET);
+	const u32 keep = ~(u32)(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET);
 	unsigned int i, late = 0;
 	u32 v;
 
@@ -1238,8 +1322,17 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 				late++;
 			cur = readl(reg);
 		}
-		if (pt == (cur & PS_TARGET) && ((pre ^ cur) & PS_AUTO_ENABLE))
-			writel((cur & ~(PS_AUTO_ENABLE | PS_FLAGS)) | (pre & PS_AUTO_ENABLE), reg);
+		if (pt == (cur & PS_TARGET) &&
+		    (((pre ^ cur) & PS_AUTO_ENABLE) ||
+		     ((pre & PS_AUTO_ENABLE) &&
+		      (pre & PS_AUTO_STATE) != (cur & PS_AUTO_STATE)))) {
+			if (pre & PS_AUTO_ENABLE)
+				writel((cur & ~(PS_AUTO_ENABLE | PS_AUTO_STATE |
+						PS_BUSY | PS_FLAGS)) |
+				       (pre & (PS_AUTO_ENABLE | PS_AUTO_STATE)), reg);
+			else
+				writel(cur & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), reg);
+		}
 	}
 	for (i = s->n_restore; i-- > 0;) {
 		void __iomem *reg = s->ps_restore[i];
@@ -1250,14 +1343,15 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 		if (pt >= (cur & PS_TARGET))
 			continue;
 		if (cur & PS_AUTO_ENABLE) {
-			cur &= ~(PS_AUTO_ENABLE | PS_FLAGS);
+			cur &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
 			writel(cur, reg);
 		}
 		writel((cur & keep) | pt | PS_FLAGS, reg);
 		if (readl_poll_timeout_atomic(reg, v, FIELD_GET(PS_ACTUAL, v) == pt, 1, 3000))
 			late++;
-		if (pre & PS_AUTO_ENABLE)
-			writel((readl(reg) & ~PS_FLAGS) | PS_AUTO_ENABLE, reg);
+		if ((pre & PS_AUTO_ENABLE) && FIELD_GET(PS_AUTO_STATE, pre))
+			writel((readl(reg) & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+			       (pre & PS_AUTO_STATE) | PS_AUTO_ENABLE, reg);
 	}
 	return late;
 }
@@ -2367,6 +2461,58 @@ static const struct {
 	{ "wake",      offsetof(struct t6041_sleep, wake),    0xc + 4 * WAKE_WORDS },
 };
 
+/*
+ * Enable cold-boot AXI2AF idle clock-gating on apcie_sys_gp (plus its
+ * bootloader-supplied axi2af tunable) and axi2af-ans so cold boot matches
+ * post-wake power state. Never touch live PHY/PLL/clkgen tunables here.
+ */
+static void t6041_apcie_cold_axi2af(struct t6041_sleep *s)
+{
+	bool gp_done = false, ans_done = false;
+
+	if (s->ap_axi && s->ps_apcie[T6041_APCIE_SYS_GP]) {
+		void __iomem *ps = s->ps_apcie[T6041_APCIE_SYS_GP];
+		u32 val = readl(ps);
+		bool was_auto = !!(val & PS_AUTO_ENABLE);
+
+		if (was_auto)
+			t6041_ps_clear_auto(ps);
+		if (FIELD_GET(PS_ACTUAL, readl(ps)) == 0xf) {
+			writel(readl(s->ap_axi + 0x104) | 1, s->ap_axi + 0x104);
+			writel(readl(s->ap_axi + 0x108) | 1, s->ap_axi + 0x108);
+			if (s->tun_axi2af)
+				apple_tunable_apply(s->ap_axi, s->tun_axi2af);
+			dsb(sy);
+			gp_done = true;
+		}
+		if (was_auto)
+			writel((readl(ps) & ~(PS_BUSY | PS_FLAGS)) | PS_AUTO_ENABLE, ps);
+	}
+
+	if (s->axi2af[AXI2AF_ANS] && s->ps_apcie[T6041_APCIE_ANS]) {
+		void __iomem *ps = s->ps_apcie[T6041_APCIE_ANS];
+		u32 val = readl(ps);
+		bool was_auto = !!(val & PS_AUTO_ENABLE);
+
+		if (was_auto)
+			t6041_ps_clear_auto(ps);
+		if (FIELD_GET(PS_ACTUAL, readl(ps)) == 0xf) {
+			writel(readl(s->axi2af[AXI2AF_ANS] + 0x4) | 1,
+			       s->axi2af[AXI2AF_ANS] + 0x4);
+			writel(readl(s->axi2af[AXI2AF_ANS] + 0x8) | 1,
+			       s->axi2af[AXI2AF_ANS] + 0x8);
+			dsb(sy);
+			ans_done = true;
+		}
+		if (was_auto)
+			writel((readl(ps) & ~(PS_BUSY | PS_FLAGS)) | PS_AUTO_ENABLE, ps);
+	}
+
+	if (gp_done || ans_done)
+		dev_info(s->dev, "cold-boot AXI2AF idle-gating enabled (apcie_sys_gp=%d ans=%d)\n",
+			 gp_done, ans_done);
+}
+
 static int t6041_sleep_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2439,6 +2585,8 @@ static int t6041_sleep_probe(struct platform_device *pdev)
 		dev_info(dev, "no PCIe tunables for ANS: no deep sleep\n");
 		return -ENODEV;
 	}
+
+	t6041_apcie_cold_axi2af(s);
 
 	t6041_sleep = s;
 	ret = spin_table_set_power_ops(&t6041_cpu_power_ops);

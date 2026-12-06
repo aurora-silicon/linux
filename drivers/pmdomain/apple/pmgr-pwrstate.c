@@ -94,6 +94,7 @@ struct apple_pmgr_ps {
 	bool needs_reset_idle_wait;
 	bool strict_state;
 	bool wait_parent;
+	bool boot_clkgated;
 	u32 reset_time_us;
 	/* Off in genpd but on in hardware as the system slept: someone else raised it. */
 	bool sleep_raised_by_other;
@@ -482,6 +483,25 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 	if (ret)
 		apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE,
 				 !ps->no_auto_enable && !ps->no_auto_pm);
+	else
+		ps->boot_clkgated = false;
+
+	return ret;
+}
+
+static int apple_pmgr_ps_attach_dev(struct generic_pm_domain *genpd, struct device *dev)
+{
+	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&genpd->slock, flags);
+	if (ps->boot_clkgated && genpd->status == GENPD_STATE_ON) {
+		ret = apple_pmgr_ps_power_on(genpd);
+		if (!ret)
+			ps->boot_clkgated = false;
+	}
+	spin_unlock_irqrestore(&genpd->slock, flags);
 
 	return ret;
 }
@@ -1049,7 +1069,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	resource_size_t bridge;
 	int ret;
 	const char *name;
-	bool active, t8132, strict_state = false;
+	bool active, is_off, always_on, t8132, strict_state = false;
 	struct device_node *tvm;
 
 	t8132 = of_device_is_compatible(node, "apple,t8132-pmgr-pwrstate");
@@ -1188,9 +1208,10 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 			return dev_err_probe(dev, ret, "cannot read power state\n");
 		active = ret;
 	}
+	always_on = apple_pmgr_ps_always_on(node, ps->offset, name);
 	if (ps->auto_managed) {
 		if (!active) {
-			if (apple_pmgr_ps_always_on(node, ps->offset, name))
+			if (always_on)
 				return dev_err_probe(dev, -EIO,
 						     "always-on auto-managed domain %s is off at boot\n",
 						     name);
@@ -1198,8 +1219,7 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 			return -ENODEV;
 		}
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
-	} else if (!ps->firmware_owned && !ps->inherited_on &&
-		   apple_pmgr_ps_always_on(node, ps->offset, name)) {
+	} else if (!ps->firmware_owned && !ps->inherited_on && always_on) {
 		/* Legacy handoff DTs must also keep the throttle controller powered. */
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		if (!active) {
@@ -1233,14 +1253,38 @@ static int apple_pmgr_ps_probe_with_regmap(struct platform_device *pdev,
 	if (active)
 		apple_pmgr_ps_probe_auto_enable(ps);
 
-	ret = pm_genpd_init(&ps->genpd, NULL, !active);
+	/*
+	 * Domains left above PWRGATE by the boot loader (e.g. CLKGATE = 4) are
+	 * not active, yet still consume rail power if genpd considers them
+	 * already off. Register them as on with GENPD_FLAG_DEFER_OFF so
+	 * genpd_power_off_unused() lowers unused domains to PWRGATE at
+	 * late_initcall, while attach_dev raises them to ACTIVE if a consumer
+	 * attaches first.
+	 */
+	is_off = !active;
+	if (!active && !ps->firmware_owned && !ps->inherited_on &&
+	    !ps->auto_managed && !always_on &&
+	    ps->min_state == APPLE_PMGR_PS_PWRGATE) {
+		u32 reg = 0;
+
+		if (!regmap_read(ps->regmap, ps->offset, &reg) &&
+		    (FIELD_GET(APPLE_PMGR_PS_TARGET, reg) > ps->min_state ||
+		     FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) > ps->min_state)) {
+			ps->boot_clkgated = true;
+			ps->genpd.flags |= GENPD_FLAG_DEFER_OFF;
+			ps->genpd.attach_dev = apple_pmgr_ps_attach_dev;
+			is_off = false;
+		}
+	}
+
+	ret = pm_genpd_init(&ps->genpd, NULL, is_off);
 	if (ret < 0) {
 		dev_err(dev, "pm_genpd_init failed\n");
 		return ret;
 	}
 	WRITE_ONCE(apple_pmgr_genpd_runtime_suspend, ps->genpd.domain.ops.runtime_suspend);
 
-	ret = apple_pmgr_ps_hold_parents(ps, active, &parents);
+	ret = apple_pmgr_ps_hold_parents(ps, !is_off, &parents);
 	if (ret < 0)
 		goto err_remove_domain;
 

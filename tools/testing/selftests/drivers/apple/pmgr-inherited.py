@@ -53,6 +53,8 @@ typedef unsigned long long resource_size_t;
 #define GENPD_FLAG_DEFER_OFF BIT(2)
 #define GENPD_FLAG_ACTIVE_WAKEUP BIT(3)
 #define GENPD_STATE_OFF 0
+/* The stub numbers ON distinct from OFF for attach_dev's status test. */
+#define GENPD_STATE_ON 1
 #define GFP_KERNEL 0
 #define THIS_MODULE NULL
 #define EPROBE_DEFER 517
@@ -84,6 +86,7 @@ struct generic_pm_domain {
     const char *name;
     unsigned flags, status, slock;
     int (*power_on)(struct generic_pm_domain *), (*power_off)(struct generic_pm_domain *);
+    int (*attach_dev)(struct generic_pm_domain *, struct device *);
 };
 struct of_phandle_args { struct device_node *np; int args_count, args[8]; };
 struct of_phandle_iterator { struct device_node *node; };
@@ -196,6 +199,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_e
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
              "apple_pmgr_ps_check_parents",
              "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe_auto_enable",
+             "apple_pmgr_ps_attach_dev",
              "apple_pmgr_ps_probe_with_regmap", "apple_pmgr_ps_probe"]
     tests = r'''
 static bool keeps_428(struct apple_sleep *s, int off)
