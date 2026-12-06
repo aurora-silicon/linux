@@ -2198,7 +2198,27 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	for (ch_idx = 0; ch_idx < ep->num_channels; ch_idx++) {
 		struct apple_epic_service *old = &ep->services[ch_idx];
 
-		if (old != service && afk_service_supersede(old, ops, channel)) {
+		if (old == service)
+			continue;
+		if (afk_service_held(old, ops)) {
+			dev_info(ep->dcp->dev,
+				 "AFK[ep:%02x]: %s on channel %u: channel %u is still open, left to its owner\n",
+				 ep->endpoint, service_name, channel, old->channel);
+			/*
+			 * A command waiting on it, such as the owner's Close,
+			 * may not be answered now: wake its waiter, as a
+			 * supersede does. A Close not yet queued is still sent.
+			 */
+			afk_service_abort_waiters(old);
+			/*
+			 * The owner keeps its pin until it has closed the old
+			 * instance, but the successor's debugfs directory below
+			 * has the same name: unlink the old one now.
+			 */
+			afk_remove_service_debugfs(old);
+			continue;
+		}
+		if (afk_service_supersede(old, ops, channel)) {
 			dev_info(ep->dcp->dev,
 				 "AFK[ep:%02x]: %s on channel %u supersedes channel %u\n",
 				 ep->endpoint, service_name, channel, old->channel);
