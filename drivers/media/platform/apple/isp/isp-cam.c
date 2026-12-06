@@ -298,6 +298,41 @@ static bool isp_sensor_config_usable(const struct cmd_ch_camera_config *config)
 	       config->out_height == config->out_height2;
 }
 
+/*
+ * A configuration of two stacked sensor frames reports the size of one frame
+ * in its second input size: the full input width and half its height. The
+ * ISP processes the first of the two frames.
+ */
+static bool isp_sensor_config_frame(const struct cmd_ch_camera_config *config,
+				    struct coord *frame)
+{
+	if (!config->in_width2 || !config->in_height2 ||
+	    (config->in_width2 | config->in_height2) & 1 ||
+	    config->in_width2 != config->in_width ||
+	    (u64)config->in_height2 * 2 != config->in_height)
+		return false;
+
+	*frame = (struct coord){ config->in_width2, config->in_height2 };
+	return true;
+}
+
+/*
+ * A preset's window qualifies for P010 when it lies inside the frame the
+ * firmware processes, on the chroma grid, with the output's aspect ratio and
+ * without enlarging: the scaler then only shrinks a part of that frame.
+ */
+static bool isp_preset_in_frame(const struct isp_preset *preset,
+				struct coord frame)
+{
+	const struct coord *off = &preset->crop_offset, *size = &preset->crop_size;
+
+	return !((off->x | off->y | size->x | size->y) & 1) &&
+	       size->x >= preset->output_dim.x &&
+	       size->x <= frame.x && off->x <= frame.x - size->x &&
+	       size->y <= frame.y && off->y <= frame.y - size->y &&
+	       size->x * preset->output_dim.y == size->y * preset->output_dim.x;
+}
+
 static int isp_ch_cache_sensor_configs(struct apple_isp *isp, u32 ch, u32 count)
 {
 	struct cmd_ch_camera_config_h17 args;
@@ -356,16 +391,23 @@ static int isp_ch_cache_sensor_configs(struct apple_isp *isp, u32 ch, u32 count)
 			bool reported = cached->usable &&
 				preset->output_dim.x == config->out_width &&
 				preset->output_dim.y == config->out_height;
+			struct coord frame;
 
-			if (preset->index == i &&
-			    preset->input_dim.x == config->in_width &&
-			    preset->input_dim.y == config->in_height &&
-			    !preset->crop_offset.x && !preset->crop_offset.y &&
+			if (preset->index != i ||
+			    preset->input_dim.x != config->in_width ||
+			    preset->input_dim.y != config->in_height)
+				continue;
+
+			if (!preset->crop_offset.x && !preset->crop_offset.y &&
 			    /* Same aspect ratio, never enlarged: the scaler may shrink it. */
 			    preset->crop_size.x >= preset->output_dim.x &&
 			    preset->crop_size.x * preset->output_dim.y ==
 			    preset->crop_size.y * preset->output_dim.x)
 				preset->p010 = preview || reported;
+			/* A window anywhere inside the processed frame. */
+			if (isp_sensor_config_frame(config, &frame) &&
+			    isp_preset_in_frame(preset, frame))
+				preset->p010 = true;
 		}
 	}
 	isp->sensor_configs = configs;

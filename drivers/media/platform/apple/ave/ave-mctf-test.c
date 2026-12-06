@@ -355,7 +355,7 @@ static void ave_mctf_process_frames(struct kunit *test)
 static void ave_mctf_refusal(struct kunit *test)
 {
 	const struct ave_mctf_layout *m4 =
-		ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T6040_25G83);
+		ave_mctf_layout_for_crc(AVE_FW_TEXT_CRC_T6041_25G83);
 	u8 *cmd = kunit_kzalloc(test, T_START_BYTES, GFP_KERNEL);
 	struct ave_mctf_frame f = {
 		.in = 0x900000000ULL, .out = 0x980000000ULL, .stride = 1920,
@@ -371,7 +371,7 @@ static void ave_mctf_refusal(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(0));
 	KUNIT_ASSERT_NOT_NULL(test, m4);
 	KUNIT_EXPECT_FALSE(test, m4->qualified);
-	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6040_25G83));
+	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6041_25G83));
 	KUNIT_EXPECT_EQ(test, ave_mctf_build_start(m4, cmd, T_START_BYTES,
 						   t.sess->mctf_iova, 16), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, ave_mctf_build_process(m4, cmd, T_PROCESS_BYTES,
@@ -429,6 +429,52 @@ static void ave_mctf_strength(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_mctf_build_start(t.l, cmd, T_START_BYTES,
 						   t.sess->mctf_iova,
 						   AVE_MCTF_STRENGTH_MAX + 1), -EINVAL);
+}
+
+/*
+ * The M4 Pro (T6040) runs the Neo's encoder firmware version built for its
+ * chip and takes the same MCTF images: both layouts build identical Start
+ * and Process commands, and the M4 Max (T6041) build stays unqualified.
+ */
+static void ave_mctf_t6040_same_images(struct kunit *test)
+{
+	const struct ave_mctf_layout *m4p =
+		ave_mctf_qualified(AVE_FW_TEXT_CRC_T6040_25G83);
+	u8 *neo = kunit_kzalloc(test, T_START_BYTES, GFP_KERNEL);
+	u8 *cmd = kunit_kzalloc(test, T_START_BYTES, GFP_KERNEL);
+	struct ave_mctf_frame f = {
+		.in = 0x900000000ULL, .out = 0x980000000ULL, .stride = 1920,
+		.width = 1920, .height = 1080, .level = 16,
+	};
+	struct t_mctf t;
+
+	KUNIT_ASSERT_NOT_NULL(test, neo);
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+	KUNIT_ASSERT_NOT_NULL(test, m4p);
+	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6041_25G83));
+	t_mctf_init(test, &t);
+	KUNIT_EXPECT_EQ(test, m4p->stream, t.l->stream);
+
+	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(t.l, neo, T_START_BYTES,
+						   t.sess->mctf_iova, 16), 0);
+	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(m4p, cmd, T_START_BYTES,
+						   t.sess->mctf_iova, 16), 0);
+	KUNIT_EXPECT_MEMEQ(test, cmd, neo, T_START_BYTES);
+
+	for (unsigned int n = 0; n < 3; n++) {
+		f.slot = n % 2;
+		f.frame = n;
+		KUNIT_ASSERT_EQ(test, ave_mctf_build_process(t.l, neo,
+							     T_PROCESS_BYTES,
+							     t.sess->mctf_iova,
+							     &f), 0);
+		KUNIT_ASSERT_EQ(test, ave_mctf_build_process(m4p, cmd,
+							     T_PROCESS_BYTES,
+							     t.sess->mctf_iova,
+							     &f), 0);
+		KUNIT_EXPECT_MEMEQ_MSG(test, cmd, neo, T_PROCESS_BYTES,
+				       "frame %u", n);
+	}
 }
 
 /* Plane memory for t_plane(): the test's own small buffer. */
@@ -619,6 +665,7 @@ static struct kunit_case ave_mctf_cases[] = {
 	KUNIT_CASE(ave_mctf_process_frames),
 	KUNIT_CASE(ave_mctf_refusal),
 	KUNIT_CASE(ave_mctf_strength),
+	KUNIT_CASE(ave_mctf_t6040_same_images),
 	KUNIT_CASE(ave_mctf_input_offset),
 	KUNIT_CASE(ave_mctf_lossless_only_formats),
 	{}

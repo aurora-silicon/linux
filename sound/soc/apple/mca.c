@@ -45,7 +45,7 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/dmaengine_pcm.h>
-#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
 #include <kunit/static_stub.h>
 #endif
 
@@ -146,6 +146,7 @@ struct mca_cluster {
 	bool clk_provider;
 
 	bool port_clk_started[SNDRV_PCM_STREAM_LAST + 1];
+	bool port_data_started;
 	int port_clk_driver; /* The cluster driving this cluster's port */
 
 	bool clocks_in_use[SNDRV_PCM_STREAM_LAST + 1];
@@ -321,7 +322,7 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 	struct mca_data *mca = cl->host;
 	int ret;
 
-#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
 	KUNIT_STATIC_STUB_REDIRECT(mca_fe_enable_clocks, cl);
 #endif
 	if (!cl->clk_provider)
@@ -361,7 +362,7 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 
 static void mca_fe_disable_clocks(struct mca_cluster *cl)
 {
-#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
 	KUNIT_STATIC_STUB_REDIRECT(mca_fe_disable_clocks, cl);
 #endif
 	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
@@ -437,9 +438,6 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 			  struct snd_soc_dai *dai)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
-
-	if (cl->clk_provider)
-		return 0;
 
 	if (!(cl->syncgen_in_use & (1 << substream->stream)))
 		return 0;
@@ -958,6 +956,7 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 				       cl->base + REG_PORT_DATA_SEL);
 			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA,
 				   PORT_ENABLES_TX_DATA);
+			cl->port_data_started = true;
 		}
 
 		if (!fe_cl->clk_provider)
@@ -1013,6 +1012,7 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA,
 				   0);
 			writel_relaxed(0, cl->base + REG_PORT_DATA_SEL);
+			cl->port_data_started = false;
 		}
 
 		if (cl->port_clk_started[substream->stream]) {
@@ -1276,7 +1276,9 @@ static unsigned int mca_capture_ranges(size_t from, size_t to, size_t bytes, boo
 {
 	unsigned int n = 0;
 
-	if (lap) {
+	if (!bytes)
+		return 0;
+	if (lap || from >= bytes || to >= bytes) {
 		off[0] = 0;
 		len[0] = bytes;
 		return 1;
@@ -1304,6 +1306,9 @@ static void mca_capture_sync(struct mca_cluster *cl, struct snd_pcm_substream *s
 	unsigned int i, n;
 	bool lap;
 
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_capture_sync, cl, substream, to);
+#endif
 	if (to >= bytes)
 		return;
 	lap = mca_capture_may_lap(runtime->rate, runtime->buffer_size, runtime->period_size,
@@ -1347,6 +1352,14 @@ static int mca_trigger(struct snd_soc_component *component,
 	return snd_dmaengine_pcm_trigger(substream, cmd);
 }
 
+static snd_pcm_uframes_t mca_dmaengine_pcm_pointer(struct snd_pcm_substream *substream)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_dmaengine_pcm_pointer, substream);
+#endif
+	return snd_dmaengine_pcm_pointer(substream);
+}
+
 static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
 				     struct snd_pcm_substream *substream)
 {
@@ -1356,8 +1369,8 @@ static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
 	if (rtd->dai_link->no_pcm)
 		return -ENOTSUPP;
 
-	pos = snd_dmaengine_pcm_pointer(substream);
-	if (mca_capture_noncoherent(substream))
+	pos = mca_dmaengine_pcm_pointer(substream);
+	if (pos != SNDRV_PCM_POS_XRUN && mca_capture_noncoherent(substream))
 		mca_capture_sync(mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0)), substream,
 				 frames_to_bytes(substream->runtime, pos));
 	return pos;
@@ -1696,7 +1709,8 @@ static u8 mca_cluster_saved_kind(struct mca_cluster *cl)
 	if (cl->clocks_in_use[SNDRV_PCM_STREAM_PLAYBACK] ||
 	    cl->clocks_in_use[SNDRV_PCM_STREAM_CAPTURE] ||
 	    cl->port_clk_started[SNDRV_PCM_STREAM_PLAYBACK] ||
-	    cl->port_clk_started[SNDRV_PCM_STREAM_CAPTURE])
+	    cl->port_clk_started[SNDRV_PCM_STREAM_CAPTURE] ||
+	    cl->port_data_started)
 		return 1;
 	return 0;
 }
@@ -1799,6 +1813,6 @@ MODULE_AUTHOR("Martin Povišer <povik+lin@cutebit.org>");
 MODULE_DESCRIPTION("ASoC Apple MCA driver");
 MODULE_LICENSE("GPL");
 
-#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
 #include "mca-test.h"
 #endif

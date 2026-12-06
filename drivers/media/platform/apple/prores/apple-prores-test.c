@@ -6,8 +6,14 @@
  * (m1n1 proxyclient experiments/prores.py, MIT).
  */
 #include <kunit/test.h>
+#include <linux/fs.h>
+#include <linux/mutex.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <media/v4l2-fh.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
 
 #include "apple-prores.h"
@@ -1580,6 +1586,162 @@ static void apr_test_ring_advance_wrap_and_bounds(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 0x100, g + 1), 0U);
 }
 
+struct apr_test_enc_cmd_state {
+	struct mutex lock; /* serialises the test vb2 queues */
+	struct file file;
+	struct v4l2_fh fh;
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_buffer src_buf;
+	struct v4l2_m2m_buffer dst_buf;
+	unsigned int run_count;
+};
+
+static int apr_test_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
+				unsigned int *nplanes, unsigned int sizes[],
+				struct device *alloc_devs[])
+{
+	return 0;
+}
+
+static void apr_test_buf_queue(struct vb2_buffer *vb)
+{
+}
+
+static const struct vb2_ops apr_test_vb2_ops = {
+	.queue_setup = apr_test_queue_setup,
+	.buf_queue = apr_test_buf_queue,
+};
+
+static int apr_test_init_queue(void *priv, struct vb2_queue *q, u32 type)
+{
+	struct apr_test_enc_cmd_state *s = priv;
+
+	q->type = type;
+	q->io_modes = VB2_MMAP;
+	q->drv_priv = priv;
+	q->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	q->ops = &apr_test_vb2_ops;
+	q->mem_ops = &vb2_dma_contig_memops;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	q->lock = &s->lock;
+	return vb2_queue_init(q);
+}
+
+static int apr_test_queue_init(void *priv, struct vb2_queue *src,
+			       struct vb2_queue *dst)
+{
+	int ret = apr_test_init_queue(priv, src,
+				      V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+
+	return ret ?: apr_test_init_queue(priv, dst,
+					  V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+}
+
+static void apr_test_device_run(void *priv)
+{
+	struct apr_test_enc_cmd_state *s = priv;
+	struct v4l2_m2m_ctx *m2m = s->fh.m2m_ctx;
+
+	s->run_count++;
+	v4l2_m2m_src_buf_remove(m2m);
+	v4l2_m2m_dst_buf_remove(m2m);
+	v4l2_m2m_job_finish(s->m2m_dev, m2m);
+}
+
+static const struct v4l2_m2m_ops apr_test_m2m_ops = {
+	.device_run = apr_test_device_run,
+};
+
+static void apr_test_enc_cmd_cleanup(void *data)
+{
+	struct apr_test_enc_cmd_state *s = data;
+
+	if (!IS_ERR_OR_NULL(s->fh.m2m_ctx)) {
+		struct v4l2_m2m_ctx *m2m = s->fh.m2m_ctx;
+
+		while (v4l2_m2m_src_buf_remove(m2m))
+			;
+		while (v4l2_m2m_dst_buf_remove(m2m))
+			;
+		v4l2_m2m_get_src_vq(m2m)->streaming = 0;
+		v4l2_m2m_get_dst_vq(m2m)->streaming = 0;
+		v4l2_m2m_ctx_release(m2m);
+	}
+	if (!IS_ERR_OR_NULL(s->m2m_dev))
+		v4l2_m2m_release(s->m2m_dev);
+	mutex_destroy(&s->lock);
+	kfree(s);
+}
+
+static void apr_test_encoder_cmd_start_resumes_after_drain(struct kunit *test)
+{
+	struct apr_test_enc_cmd_state *s;
+	struct v4l2_encoder_cmd ec = {};
+	struct v4l2_m2m_ctx *m2m;
+	struct vb2_queue *src_vq, *dst_vq;
+	int ret;
+
+	s = kzalloc_obj(*s, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	mutex_init(&s->lock);
+	ret = kunit_add_action_or_reset(test, apr_test_enc_cmd_cleanup, s);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	s->m2m_dev = v4l2_m2m_init(&apr_test_m2m_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(s->m2m_dev));
+	s->fh.m2m_ctx = v4l2_m2m_ctx_init(s->m2m_dev, s, apr_test_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(s->fh.m2m_ctx));
+
+	s->file.private_data = &s->fh;
+	m2m = s->fh.m2m_ctx;
+	src_vq = v4l2_m2m_get_src_vq(m2m);
+	dst_vq = v4l2_m2m_get_dst_vq(m2m);
+
+	/*
+	 * Simulate an encoder context after a completed V4L2_ENC_CMD_STOP drain
+	 * where userspace dequeued the V4L2_BUF_FLAG_LAST CAPTURE buffer and
+	 * queued fresh OUTPUT/CAPTURE buffers before calling V4L2_ENC_CMD_START.
+	 */
+	src_vq->streaming = 1;
+	dst_vq->streaming = 1;
+	dst_vq->last_buffer_dequeued = 1;
+	v4l2_m2m_mark_stopped(m2m);
+
+	s->src_buf.vb.vb2_buf.vb2_queue = src_vq;
+	s->src_buf.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	s->dst_buf.vb.vb2_buf.vb2_queue = dst_vq;
+	s->dst_buf.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	v4l2_m2m_buf_queue(m2m, &s->src_buf.vb);
+	v4l2_m2m_buf_queue(m2m, &s->dst_buf.vb);
+
+	/* Unsupported encoder commands must be rejected without touching state. */
+	ec.cmd = V4L2_ENC_CMD_PAUSE;
+	KUNIT_EXPECT_EQ(test, apr_encoder_cmd(&s->file, NULL, &ec), -EINVAL);
+	KUNIT_EXPECT_TRUE(test, v4l2_m2m_has_stopped(m2m));
+	KUNIT_EXPECT_TRUE(test, dst_vq->last_buffer_dequeued);
+	KUNIT_EXPECT_EQ(test, s->run_count, 0U);
+
+	/* START while a drain is still active must return -EBUSY and preserve state. */
+	m2m->is_draining = true;
+	ec.cmd = V4L2_ENC_CMD_START;
+	ec.flags = 0;
+	KUNIT_EXPECT_EQ(test, apr_encoder_cmd(&s->file, NULL, &ec), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, m2m->is_draining);
+	KUNIT_EXPECT_TRUE(test, dst_vq->last_buffer_dequeued);
+	KUNIT_EXPECT_EQ(test, s->run_count, 0U);
+	m2m->is_draining = false;
+
+	/*
+	 * START after drain completion must clear has_stopped and
+	 * last_buffer_dequeued (avoiding -EPIPE on subsequent DQBUF) and
+	 * reschedule already-queued buffers.
+	 */
+	KUNIT_EXPECT_EQ(test, apr_encoder_cmd(&s->file, NULL, &ec), 0);
+	KUNIT_EXPECT_FALSE(test, v4l2_m2m_has_stopped(m2m));
+	KUNIT_EXPECT_FALSE(test, dst_vq->last_buffer_dequeued);
+	KUNIT_EXPECT_EQ(test, s->run_count, 1U);
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -1625,6 +1787,7 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_budget_u64_overflow),
 	KUNIT_CASE(apr_test_slice_count_u32_overflow),
 	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
+	KUNIT_CASE(apr_test_encoder_cmd_start_resumes_after_drain),
 	{}
 };
 

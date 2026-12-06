@@ -566,6 +566,41 @@ static void isp_test_card_name(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_isp_is_center_stage(isp));
 }
 
+static void isp_test_select_preset_large_dims(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_alloc(test);
+	struct isp_preset presets[] = {
+		{ .index = 0, .output_dim = { 320, 180 } },
+		{ .index = 1, .output_dim = { 640, 480 } },
+		{ .index = 2, .output_dim = { 1280, 720 } },
+	};
+
+	isp->presets = presets;
+	isp->num_presets = ARRAY_SIZE(presets);
+
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 320, 180, V4L2_PIX_FMT_NV12),
+			    &presets[0]);
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 640, 480, V4L2_PIX_FMT_NV12),
+			    &presets[1]);
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 1280, 720, V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+
+	/* U32_MAX must pick the largest preset, not wrap to -1 near 320x180. */
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, U32_MAX, U32_MAX, V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+	/* Sum of two >0x40000000 deltas must not overflow signed int. */
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 0x40000500U, 0x40000500U,
+						    V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+	/* Difference of 0x80000000 must not hit abs(INT_MIN) undefined behaviour. */
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 0x80000000U + 320,
+						    0x80000000U + 180, V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+	KUNIT_EXPECT_PTR_EQ(test, isp_select_preset(isp, 0x80000000U + 1280,
+						    0x80000000U + 720, V4L2_PIX_FMT_NV12),
+			    &presets[2]);
+}
+
 static void isp_test_desk_view_queue(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_alloc(test);
@@ -635,6 +670,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_imx958_last_lease_requeue),
 	KUNIT_CASE(isp_test_p010_report_defers_completion),
 	KUNIT_CASE(isp_test_p010_mode_selection),
+	KUNIT_CASE(isp_test_select_preset_large_dims),
 	KUNIT_CASE(isp_test_p010_format),
 	KUNIT_CASE(isp_test_p010_admission),
 	KUNIT_CASE(isp_test_p010_completion_identity),

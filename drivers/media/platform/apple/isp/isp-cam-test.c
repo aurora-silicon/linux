@@ -413,6 +413,66 @@ static void isp_test_free_configs(void *ptr)
 	kfree(ptr);
 }
 
+/* Configuration 6 of the IMX958: two stacked 3040x2880 frames. */
+static int isp_test_stacked_config_reply(struct apple_isp *isp, void *args,
+					 u32 insize, u32 outsize, int timeout)
+{
+	struct cmd_ch_camera_config_h17 *reply = isp->cmd_virt;
+	struct cmd_ch_camera_config *config = &reply->config;
+
+	memcpy(reply, args, sizeof(*reply));
+	config->in_width = 3040;
+	config->in_height = 5760;
+	config->out_width = 3040;
+	config->out_height = 5760;
+	config->in_width2 = 3040;
+	config->in_height2 = 2880;
+	config->out_width2 = 2688;
+	config->out_height2 = 1738;
+	return 0;
+}
+
+/* P010 is offered for windows inside the frame a stacked config processes. */
+static void isp_test_stacked_config_p010(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_preset presets[] = {
+		/* centred 16:9 and 4:3 windows, as on the J614/J616 */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 684}, .crop_size = {2688, 1512} },
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1280, 960},
+		  .crop_offset = {176, 432}, .crop_size = {2688, 2016} },
+		/* reaches into the second stacked frame */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 2000}, .crop_size = {2688, 1512} },
+		/* off the chroma grid */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {177, 684}, .crop_size = {2688, 1512} },
+		/* enlarged */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {0, 0}, .crop_size = {1280, 720} },
+		/* wrong aspect ratio */
+		{ .index = 0, .input_dim = {3040, 5760}, .output_dim = {1920, 1080},
+		  .crop_offset = {176, 684}, .crop_size = {2688, 1600} },
+	};
+	int err;
+
+	isp->cmd_virt = kunit_kzalloc(test, 0x120, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	isp->presets = presets;
+	isp->num_presets = ARRAY_SIZE(presets);
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_stacked_config_reply);
+	KUNIT_ASSERT_EQ(test, isp_ch_cache_sensor_configs(isp, 0, 1), 0);
+	err = kunit_add_action_or_reset(test, isp_test_free_configs, isp->sensor_configs);
+	KUNIT_ASSERT_EQ(test, err, 0);
+	KUNIT_EXPECT_FALSE(test, isp->sensor_configs[0].usable);
+	KUNIT_ASSERT_EQ(test, isp->num_presets, ARRAY_SIZE(presets));
+	KUNIT_EXPECT_TRUE(test, isp->presets[0].p010);
+	KUNIT_EXPECT_TRUE(test, isp->presets[1].p010);
+	for (unsigned int i = 2; i < ARRAY_SIZE(presets); i++)
+		KUNIT_EXPECT_FALSE(test, isp->presets[i].p010);
+}
+
 static void isp_test_sensor_config_list(struct kunit *test)
 {
 	struct apple_isp *isp = isp_test_capture_alloc(test);
@@ -1438,6 +1498,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_sensor_geometry),
 	KUNIT_CASE(isp_test_sensor_names),
 	KUNIT_CASE(isp_test_sensor_config_list),
+	KUNIT_CASE(isp_test_stacked_config_p010),
 	KUNIT_CASE(isp_test_sensor_config_failure),
 	KUNIT_CASE(isp_test_preview_stream),
 	KUNIT_CASE(isp_test_preview_command_failures),

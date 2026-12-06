@@ -93,6 +93,8 @@ typedef uint64_t u64;
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define lockdep_assert_held(l) ((void)(l))
+#define mutex_lock(l) ((void)(l))
+#define mutex_unlock(l) ((void)(l))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define msecs_to_jiffies(ms) (ms)
 #define jiffies 1000UL
@@ -125,7 +127,7 @@ struct platform_device { struct device dev; struct apple_dcp *dcp; };
 struct work_struct { bool pending; };
 struct delayed_work { struct work_struct work; };
 struct mutex { int unused; };
-struct drm_device { int unused; };
+struct drm_device { struct mutex master_mutex; void *master; };
 struct drm_modeset_acquire_ctx { int unused; };
 struct drm_crtc { int unused; };
 struct drm_connector_state { struct drm_crtc *crtc; };
@@ -325,6 +327,7 @@ static void unlock(void) { locks_busy = false; }
 static void reset(void)
 {
 	releases = hotplugs = detaches = connects = 0;
+	drm.master = NULL;
 	during_wait = NULL;
 	locks_busy = false;
 	pm_suspend_target_state = PM_SUSPEND_ON;
@@ -372,6 +375,9 @@ int main(void)
 
 	reset(); unplug();
 	check("an unplug gives the CRTC back and tells userspace", released());
+	reset(); drm.master = &drm; unplug(); run_worker();
+	check("with a DRM master the unplug leaves the CRTC to it",
+	      !releases && !hotplugs && state.crtc == &crtc);
 	reset(); con.port_encoder = NULL; unplug(); run_worker();
 	check("a connector that is no Type-C port's keeps it", !releases && state.crtc);
 	reset(); locks_busy = true; unplug(); during_wait = unlock; replug();
@@ -426,4 +432,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS Type-C CRTC release: unplug, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')
+print('PASS Type-C CRTC release: unplug, DRM master, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')
