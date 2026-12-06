@@ -44,6 +44,9 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/dmaengine_pcm.h>
+#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/static_stub.h>
+#endif
 
 #define USE_RXB_FOR_CAPTURE
 
@@ -317,6 +320,9 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 	struct mca_data *mca = cl->host;
 	int ret;
 
+#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_fe_enable_clocks, cl);
+#endif
 	if (!cl->clk_provider)
 		return -EINVAL;
 
@@ -354,6 +360,9 @@ static int mca_fe_enable_clocks(struct mca_cluster *cl)
 
 static void mca_fe_disable_clocks(struct mca_cluster *cl)
 {
+#if IS_ENABLED(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_fe_disable_clocks, cl);
+#endif
 	mca_modify(cl, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
 	mca_modify(cl, REG_STATUS, STATUS_MCLK_EN, 0);
 
@@ -365,13 +374,13 @@ static void mca_fe_disable_clocks(struct mca_cluster *cl)
 	clk_disable_unprepare(cl->clk_parent);
 }
 
-static bool mca_fe_clocks_in_use(struct mca_cluster *cl)
+static bool mca_fe_clocks_in_use_locked(struct mca_cluster *cl)
 {
 	struct mca_data *mca = cl->host;
 	struct mca_cluster *be_cl;
 	int stream, i;
 
-	guard(mutex)(&mca->port_mutex);
+	lockdep_assert_held(&mca->port_mutex);
 	for (i = 0; i < mca->nclusters; i++) {
 		be_cl = &mca->clusters[i];
 
@@ -379,9 +388,8 @@ static bool mca_fe_clocks_in_use(struct mca_cluster *cl)
 			continue;
 
 		for_each_pcm_streams(stream) {
-			if (be_cl->clocks_in_use[stream]) {
+			if (be_cl->clocks_in_use[stream])
 				return true;
-			}
 		}
 	}
 	return false;
@@ -397,7 +405,12 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 		return 0;
 
 	if (!cl->syncgen_in_use) {
-		int port = ffs(mca_fe_get_portmask(substream)) - 1;
+		int portmask = mca_fe_get_portmask(substream);
+		int port;
+
+		if (!portmask)
+			return -EINVAL;
+		port = ffs(portmask) - 1;
 
 		WARN_ON(cl->pd_link);
 		cl->pd_link = device_link_add(mca->dev, cl->pd_dev,
@@ -442,8 +455,11 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 
 static unsigned int mca_crop_mask(unsigned int mask, int nchans)
 {
+	if (nchans <= 0)
+		return 0;
+
 	while (hweight32(mask) > nchans)
-		mask &= ~(1 << __fls(mask));
+		mask &= ~(1U << __fls(mask));
 
 	return mask;
 }
@@ -455,8 +471,11 @@ static int mca_configure_serdes(struct mca_cluster *cl, int serdes_unit,
 	__iomem void *serdes_base = cl->base + serdes_unit;
 	u32 serdes_conf, serdes_conf_mask;
 
+	if (slots < 1 || slots > FIELD_MAX(SERDES_CONF_NCHANS) + 1)
+		goto err;
+
 	serdes_conf_mask = SERDES_CONF_WIDTH_MASK | SERDES_CONF_NCHANS;
-	serdes_conf = FIELD_PREP(SERDES_CONF_NCHANS, max(slots, 1) - 1);
+	serdes_conf = FIELD_PREP(SERDES_CONF_NCHANS, slots - 1);
 	switch (slot_width) {
 	case 16:
 		serdes_conf |= SERDES_CONF_WIDTH_16BIT;
@@ -553,6 +572,24 @@ static int mca_fe_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 			       unsigned int rx_mask, int slots, int slot_width)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
+
+	if (slots < 0 || slots > FIELD_MAX(SERDES_CONF_NCHANS) + 1)
+		return -EINVAL;
+
+	if (slots == 0) {
+		if (slot_width != 0)
+			return -EINVAL;
+	} else {
+		switch (slot_width) {
+		case 16:
+		case 20:
+		case 24:
+		case 32:
+			break;
+		default:
+			return -EINVAL;
+		}
+	}
 
 	cl->tdm_slots = slots;
 	cl->tdm_slot_width = slot_width;
@@ -681,6 +718,11 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 	else
 		bclk_ratio = tdm_slot_width * tdm_slots;
 
+	if (bclk_ratio < 2) {
+		dev_err(dev, "BCLK ratio (%ld) too small\n", bclk_ratio);
+		return -EINVAL;
+	}
+
 	if (refine_tdm) {
 		int nchannels = params_channels(params);
 
@@ -752,22 +794,24 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 			       mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
 #endif
 
-	if (!mca_fe_clocks_in_use(cl)) {
-		/*
-		 * Set up FSYNC duty cycle as even as possible.
-		 */
-		writel_relaxed((bclk_ratio / 2) - 1,
-			       cl->base + REG_SYNCGEN_HI_PERIOD);
-		writel_relaxed(((bclk_ratio + 1) / 2) - 1,
-			       cl->base + REG_SYNCGEN_LO_PERIOD);
-		writel_relaxed(FIELD_PREP(MCLK_CONF_DIV, 0x1),
-			       cl->base + REG_MCLK_CONF);
+	scoped_guard(mutex, &mca->port_mutex) {
+		if (!mca_fe_clocks_in_use_locked(cl)) {
+			/*
+			 * Set up FSYNC duty cycle as even as possible.
+			 */
+			writel_relaxed((bclk_ratio / 2) - 1,
+				       cl->base + REG_SYNCGEN_HI_PERIOD);
+			writel_relaxed(((bclk_ratio + 1) / 2) - 1,
+				       cl->base + REG_SYNCGEN_LO_PERIOD);
+			writel_relaxed(FIELD_PREP(MCLK_CONF_DIV, 0x1),
+				       cl->base + REG_MCLK_CONF);
 
-		ret = clk_set_rate(cl->clk_parent, bclk_ratio * samp_rate);
-		if (ret) {
-			dev_err(mca->dev, "cluster %d: unable to set clock parent: %d\n",
-				cl->no, ret);
-			return ret;
+			ret = clk_set_rate(cl->clk_parent, bclk_ratio * samp_rate);
+			if (ret) {
+				dev_err(mca->dev, "cluster %d: unable to set clock parent: %d\n",
+					cl->no, ret);
+				return ret;
+			}
 		}
 	}
 
@@ -841,10 +885,14 @@ static int mca_be_prepare(struct snd_pcm_substream *substream,
 	struct mca_cluster *fe_cl, *fe_clk_cl;
 	int ret;
 
+	if (!fe)
+		return -EINVAL;
 	fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
 
 	if (!fe_cl->clk_provider)
 		return 0;
+
+	guard(mutex)(&mca->port_mutex);
 
 	if (cl->port_clk_driver < 0)
 		return 0;
@@ -857,7 +905,7 @@ static int mca_be_prepare(struct snd_pcm_substream *substream,
 	 * or at time of DAPM widget power-up. We need to enable clocks
 	 * here at the latest (frontend prepare would be too late).
 	 */
-	if (!mca_fe_clocks_in_use(fe_clk_cl)) {
+	if (!mca_fe_clocks_in_use_locked(fe_clk_cl)) {
 		ret = mca_fe_enable_clocks(fe_clk_cl);
 		if (ret < 0)
 			return ret;
@@ -882,43 +930,53 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
 
-	/*
-	 * If the port is already started in the other direction, make sure
-	 * there isn't a conflict with another cluster driving the port clocks.
-	 */
-	if (fe_cl->clk_provider && mca_be_clk_started(cl) &&
-	    cl->port_clk_driver != fe_cl->no)
-		return -EINVAL;
-
 	ret = pm_runtime_resume_and_get(mca->dev);
 	if (ret < 0)
 		return ret;
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		writel_relaxed(PORT_DATA_SEL_TXA(fe_cl->no),
-			       cl->base + REG_PORT_DATA_SEL);
-		mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA,
-			   PORT_ENABLES_TX_DATA);
-	}
+	ret = 0;
+	scoped_guard(mutex, &mca->port_mutex) {
+		/*
+		 * If the port is already started in the other direction, make
+		 * sure there isn't a conflict with another cluster driving the
+		 * port clocks.
+		 */
+		if (fe_cl->clk_provider && mca_be_clk_started(cl) &&
+		    cl->port_clk_driver != fe_cl->no) {
+			ret = -EINVAL;
+			break;
+		}
 
-	if (!fe_cl->clk_provider)
-		return 0;
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+			writel_relaxed(PORT_DATA_SEL_TXA(fe_cl->no),
+				       cl->base + REG_PORT_DATA_SEL);
+			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA,
+				   PORT_ENABLES_TX_DATA);
+		}
 
-	if (mca_be_clk_started(cl)) {
-		cl->port_clk_started[substream->stream] = true;
-		return 0;
-	}
+		if (!fe_cl->clk_provider)
+			break;
 
-	writel_relaxed(FIELD_PREP(PORT_CLOCK_SEL, fe_cl->no + 1),
-		       cl->base + REG_PORT_CLOCK_SEL);
-	mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_CLOCKS,
-		   PORT_ENABLES_CLOCKS);
+		if (mca_be_clk_started(cl)) {
+			cl->port_clk_started[substream->stream] = true;
+			break;
+		}
 
-	scoped_guard(mutex, &mca->port_mutex)
+		writel_relaxed(FIELD_PREP(PORT_CLOCK_SEL, fe_cl->no + 1),
+			       cl->base + REG_PORT_CLOCK_SEL);
+		mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_CLOCKS,
+			   PORT_ENABLES_CLOCKS);
+
 		cl->port_clk_driver = fe_cl->no;
-	cl->port_clk_started[substream->stream] = true;
+		cl->port_clk_started[substream->stream] = true;
+	}
 
-	return 0;
+	if (ret < 0) {
+		pm_runtime_mark_last_busy(mca->dev);
+		pm_runtime_put_autosuspend(mca->dev);
+	}
+
+	return ret;
 }
 
 static void mca_be_shutdown(struct snd_pcm_substream *substream,
@@ -930,51 +988,50 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 	struct mca_cluster *fe_cl;
 	struct mca_data *mca = cl->host;
 
-	if (cl->clocks_in_use[substream->stream] &&
-		!WARN_ON(cl->port_clk_driver < 0)) {
-		struct mca_cluster *fe_cl = &mca->clusters[cl->port_clk_driver];
+	scoped_guard(mutex, &mca->port_mutex) {
+		if (cl->clocks_in_use[substream->stream] &&
+		    !WARN_ON(cl->port_clk_driver < 0)) {
+			struct mca_cluster *fe_clk_cl =
+				&mca->clusters[cl->port_clk_driver];
 
-		/*
-		 * Typically the CODECs we are paired with will require clocks
-		 * to be present at time of mute with the 'mute_stream' op.
-		 * We need to disable the clocks here at the earliest (hw_free
-		 * would be too early).
-		 *
-		 * We are operating on a foreign cluster here, but since we
-		 * belong to the same PCM, accesses should have been
-		 * synchronized at ASoC level.
-		 */
-		cl->clocks_in_use[substream->stream] = false;
+			/*
+			 * Typically the CODECs we are paired with will require
+			 * clocks to be present at time of mute with the
+			 * 'mute_stream' op. We need to disable the clocks here
+			 * at the earliest (hw_free would be too early).
+			 */
+			cl->clocks_in_use[substream->stream] = false;
 
-		if (!mca_fe_clocks_in_use(fe_cl))
-			mca_fe_disable_clocks(fe_cl);
-	}
+			if (!mca_fe_clocks_in_use_locked(fe_clk_cl))
+				mca_fe_disable_clocks(fe_clk_cl);
+		}
 
-	if (!fe)
-		goto out;
-	fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
+		if (!fe)
+			break;
+		fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-		mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA, 0);
-		writel_relaxed(0, cl->base + REG_PORT_DATA_SEL);
-	}
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA,
+				   0);
+			writel_relaxed(0, cl->base + REG_PORT_DATA_SEL);
+		}
 
-	if (!fe_cl->clk_provider)
-		goto out;
+		if (!fe_cl->clk_provider)
+			break;
 
-	cl->port_clk_started[substream->stream] = false;
-	if (!mca_be_clk_started(cl)) {
-		/*
-		 * Were we the last direction to shutdown?
-		 * Turn off the lights (clocks).
-		 */
-		mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_CLOCKS, 0);
-		writel_relaxed(0, cl->base + REG_PORT_CLOCK_SEL);
-		scoped_guard(mutex, &mca->port_mutex)
+		cl->port_clk_started[substream->stream] = false;
+		if (!mca_be_clk_started(cl)) {
+			/*
+			 * Were we the last direction to shutdown?
+			 * Turn off the lights (clocks).
+			 */
+			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_CLOCKS,
+				   0);
+			writel_relaxed(0, cl->base + REG_PORT_CLOCK_SEL);
 			cl->port_clk_driver = -1;
+		}
 	}
 
-out:
 	pm_runtime_mark_last_busy(mca->dev);
 	pm_runtime_put_autosuspend(mca->dev);
 }
