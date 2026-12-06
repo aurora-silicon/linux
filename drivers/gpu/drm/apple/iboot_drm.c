@@ -1331,6 +1331,7 @@ struct iboot_test_ctx {
 	int get_modes_ret;
 	const struct drm_edid *seen_edid;
 	bool saw_edid_while_locked;
+	bool probe_work_init;
 };
 
 static struct iboot_test_ctx *iboot_test_active;
@@ -1340,6 +1341,8 @@ static void iboot_test_cleanup_ctx(void *data)
 	struct iboot_test_ctx *tctx = data;
 	struct dcp_iboot *ib = tctx->ib;
 
+	if (tctx->probe_work_init)
+		cancel_work_sync(&tctx->probe_work);
 	if (ib && ib->kms_work_ready) {
 		WRITE_ONCE(ib->ready, false);
 		cancel_delayed_work_sync(&ib->hpd_work);
@@ -1348,12 +1351,14 @@ static void iboot_test_cleanup_ctx(void *data)
 		hrtimer_cancel(&ib->swap_timer);
 		cancel_work_sync(&ib->swap_work);
 	}
-	WRITE_ONCE(iboot_test_relink_release_hw, NULL);
-	WRITE_ONCE(iboot_test_update_edid_hook, NULL);
-	/* Ensure hooks are cleared before clearing the target pointer. */
-	smp_wmb();
-	WRITE_ONCE(iboot_test_target, NULL);
-	WRITE_ONCE(iboot_test_active, NULL);
+	if (!ib || READ_ONCE(iboot_test_target) == ib) {
+		WRITE_ONCE(iboot_test_relink_release_hw, NULL);
+		WRITE_ONCE(iboot_test_update_edid_hook, NULL);
+		/* Ensure hooks are cleared before clearing the target pointer. */
+		smp_wmb();
+		WRITE_ONCE(iboot_test_target, NULL);
+		WRITE_ONCE(iboot_test_active, NULL);
+	}
 	if (ib) {
 		drm_edid_free(ib->edid);
 		ib->edid = NULL;
@@ -1616,6 +1621,7 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 	/* 1. iboot_connector_mode_valid() must serialize with ib->lock. */
 	init_completion(&tctx->probe_done);
 	INIT_WORK(&tctx->probe_work, iboot_test_mode_valid_worker);
+	tctx->probe_work_init = true;
 	mutex_lock(&ib->lock);
 	schedule_work(&tctx->probe_work);
 	done = wait_for_completion_timeout(&tctx->probe_done,
@@ -1655,6 +1661,7 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 
 	init_completion(&tctx->probe_done);
 	INIT_WORK(&tctx->probe_work, iboot_test_crtc_check_worker);
+	tctx->probe_work_init = true;
 	mutex_lock(&ib->lock);
 	schedule_work(&tctx->probe_work);
 	done = wait_for_completion_timeout(&tctx->probe_done,
@@ -1692,6 +1699,7 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 
 	init_completion(&tctx->probe_done);
 	INIT_WORK(&tctx->probe_work, iboot_test_get_modes_worker);
+	tctx->probe_work_init = true;
 	mutex_lock(&ib->lock);
 	schedule_work(&tctx->probe_work);
 	done = wait_for_completion_timeout(&tctx->probe_done,
