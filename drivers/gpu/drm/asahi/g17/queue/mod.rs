@@ -488,6 +488,9 @@ impl<B: Backend> Queue<B> {
         // The backend falls back to the scheduler behind any backlog or on any
         // capacity miss, so submission order is preserved.
         let early = dependencies.is_empty();
+        let source_waits = sources
+            .as_ref()
+            .map_or(0, |sources| sources.publication_waits().len());
         let no_external_waits = input_dependencies.is_empty() && source_waits == 0;
         let packet = Packet::new(
             id,
