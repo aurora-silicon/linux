@@ -1699,7 +1699,16 @@ impl File {
         }
         // M5 VMs keep their mark at file close.
         Self::mark_clients_closed(file.inner(), |vm| {
-            vm.gpu.as_any().is::<crate::g17::Gpu>() && !vm.vm.is_m5()
+            (vm.gpu.as_any().is::<crate::g17::Gpu>() && !vm.vm.is_m5()) || {
+                #[cfg(CONFIG_DRM_ASAHI_G16)]
+                {
+                    vm.gpu.as_any().is::<crate::g16::Gpu>()
+                }
+                #[cfg(not(CONFIG_DRM_ASAHI_G16))]
+                {
+                    false
+                }
+            }
         });
         let mut index = 0;
         loop {

@@ -4814,10 +4814,12 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 	disconnected_hpd_event(dcp->connector);
 
 	/*
-	 * Userspace has been told; make sure the CRTC comes back even when it
-	 * does not act, or the next port routed to this pipeline is rejected
-	 * by the atomic helper's clone check and stays dark. A display that
-	 * stays attached keeps its CRTC: its next link replays the mode.
+	 * Userspace has been told. Without a DRM master to act on it, make
+	 * sure the CRTC comes back, or the next port routed to this pipeline
+	 * is rejected by the atomic helper's clone check and stays dark; a
+	 * master's commit takes it instead (apple_connector_release_crtc()).
+	 * A display that stays attached keeps its CRTC: its next link replays
+	 * the mode.
 	 */
 	if (unplugged && dcp->connector)
 		apple_connector_queue_release_crtc(dcp->connector);

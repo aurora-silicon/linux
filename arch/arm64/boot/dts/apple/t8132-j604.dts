@@ -778,6 +778,8 @@
 	status = "okay";
 };
 
+#include "t8132-j713-j715-dpaudio.dtsi"
+
 /*
  * J604 CLPC per-cluster all-core and sustained CPU-rail limits (applied
  * outside the low-power platform profile, i.e. balanced and performance on

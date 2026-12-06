@@ -878,6 +878,35 @@ static void calc_upscale(int frame_width, int upscaled_width, int sub_x,
 	*initial_subpel_x &= SUPERRES_SCALE_MASK;
 }
 
+VISIBLE_IF_KUNIT u32
+avd_av1_hdr_common(const struct v4l2_ctrl_av1_sequence *seq,
+		   const struct v4l2_ctrl_av1_frame *frame)
+{
+	u32 flags = seq->flags;
+	u32 order_hint_bits =
+		(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT) &&
+		seq->order_hint_bits ? seq->order_hint_bits - 1 : 0;
+
+	return AVD_HDR_COMMON_CHROMA_FORMAT(1) |
+	       AVD_HDR_COMMON_BIT_DEPTH_C(seq->bit_depth - 8) |
+	       AVD_HDR_COMMON_BIT_DEPTH_L(seq->bit_depth - 8) |
+	       AV1_HDR_JNT_COMP(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_JNT_COMP) |
+	       AV1_HDR_DUAL_FILTER(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_DUAL_FILTER) |
+	       AV1_HDR_ORDER_HINT_BITS(order_hint_bits) |
+	       AV1_HDR_ORDER_HINT(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT) |
+	       AV1_HDR_MASKED_COMPOUND(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_MASKED_COMPOUND) |
+	       AV1_HDR_INTERINTRA_COMPOUND(flags &
+					   V4L2_AV1_SEQUENCE_FLAG_ENABLE_INTERINTRA_COMPOUND) |
+	       AV1_HDR_INTRA_EDGE_FILTER(flags &
+					 V4L2_AV1_SEQUENCE_FLAG_ENABLE_INTRA_EDGE_FILTER) |
+	       AV1_HDR_FILTER_INTRA(flags & V4L2_AV1_SEQUENCE_FLAG_ENABLE_FILTER_INTRA) |
+	       AV1_HDR_128X128_SUPERBLOCK(flags &
+					  V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK) |
+	       AV1_HDR_SCREEN_CONTENT_TOOLS(frame->flags &
+					    V4L2_AV1_FRAME_FLAG_ALLOW_SCREEN_CONTENT_TOOLS);
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_av1_hdr_common);
+
 static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_ctx *av1_ctx = ctx->priv;
@@ -924,37 +953,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		     AVD_HDR_WIDTH(frame->frame_width_minus_1),
 	     "height_width_2");
 
-	push(AVD_HDR_COMMON_CHROMA_FORMAT(1) |
-		     AVD_HDR_COMMON_BIT_DEPTH_C(seq->bit_depth - 8) |
-		     AVD_HDR_COMMON_BIT_DEPTH_L(seq->bit_depth - 8) |
-		     AV1_HDR_JNT_COMP(seq->flags &
-				      V4L2_AV1_SEQUENCE_FLAG_ENABLE_JNT_COMP) |
-		     AV1_HDR_DUAL_FILTER(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_DUAL_FILTER) |
-		     AV1_HDR_ORDER_HINT_BITS((seq->order_hint_bits - 1)) |
-		     AV1_HDR_ORDER_HINT(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT) |
-		     AV1_HDR_MASKED_COMPOUND(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_MASKED_COMPOUND) |
-		     AV1_HDR_INTERINTRA_COMPOUND(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_INTERINTRA_COMPOUND) |
-		     AV1_HDR_INTRA_EDGE_FILTER(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_INTRA_EDGE_FILTER) |
-		     AV1_HDR_FILTER_INTRA(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_ENABLE_FILTER_INTRA) |
-		     AV1_HDR_128X128_SUPERBLOCK(
-			     seq->flags &
-			     V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK) |
-		     AV1_HDR_SCREEN_CONTENT_TOOLS(
-			     frame->flags &
-			     V4L2_AV1_FRAME_FLAG_ALLOW_SCREEN_CONTENT_TOOLS),
-	     "hdr_common");
+	push(avd_av1_hdr_common(seq, frame), "hdr_common");
 
 	push(AV1_FLAGS_TX_MODE_LARGEST(frame->tx_mode ==
 				       V4L2_AV1_TX_MODE_LARGEST) |
@@ -1702,6 +1701,37 @@ avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame, u32 width,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_av1_check_frame_size);
 
+static int avd_av1_validate_frame(const struct v4l2_ctrl_av1_frame *frame)
+{
+	const struct v4l2_av1_loop_restoration *lr = &frame->loop_restoration;
+	unsigned int i;
+
+	if (frame->primary_ref_frame > AV1_PRIMARY_REF_NONE)
+		return -EINVAL;
+	if (frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
+		s8 idx = frame->ref_frame_idx[frame->primary_ref_frame];
+
+		if (idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME)
+			return -EINVAL;
+	}
+	if (frame->flags & V4L2_AV1_FRAME_FLAG_SKIP_MODE_ALLOWED) {
+		for (i = 0; i < ARRAY_SIZE(frame->skip_mode_frame); i++)
+			if (frame->skip_mode_frame[i] < V4L2_AV1_REF_LAST_FRAME ||
+			    frame->skip_mode_frame[i] > V4L2_AV1_REF_ALTREF_FRAME)
+				return -EINVAL;
+	}
+	if (lr->flags & V4L2_AV1_LOOP_RESTORATION_FLAG_USES_LR) {
+		if (lr->lr_unit_shift > 2 || lr->lr_uv_shift > 1)
+			return -EINVAL;
+	}
+	for (i = 0; i < ARRAY_SIZE(lr->frame_restoration_type); i++)
+		if (lr->frame_restoration_type[i] >
+		    V4L2_AV1_FRAME_RESTORE_SWITCHABLE)
+			return -EINVAL;
+
+	return 0;
+}
+
 static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_stream *av1_ctx = ((struct avd_av1_ctx *)ctx->priv)->stream;
@@ -1758,17 +1788,13 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 		return ret;
 
 	/*
-	 * The CDF and segmentation map loads index the reference arrays with
-	 * these, and the control framework does not range-check them.
+	 * The CDF, segmentation, skip-mode and loop-restoration builders index
+	 * reference arrays and pack fixed-width bitfields from these fields,
+	 * and the control framework does not range-check them.
 	 */
-	if (run->frame->primary_ref_frame > AV1_PRIMARY_REF_NONE)
-		return -EINVAL;
-	if (run->frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
-		s8 idx = run->frame->ref_frame_idx[run->frame->primary_ref_frame];
-
-		if (idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME)
-			return -EINVAL;
-	}
+	ret = avd_av1_validate_frame(run->frame);
+	if (ret)
+		return ret;
 
 	ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);
 	if (ret)
@@ -2229,6 +2255,7 @@ static bool avd_av1_dst_reuse_ordered(struct avd_ctx *ctx,
 static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
 	struct vb2_queue *vq;
+	int ret;
 
 	if (ctrl->id == V4L2_CID_STATELESS_AV1_SEQUENCE)
 		return avd_av1_validate_sequence(ctx,
@@ -2236,6 +2263,10 @@ static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 	/* width should also be > 8 */
 	if (ctrl->id != V4L2_CID_STATELESS_AV1_FRAME)
 		return 0;
+
+	ret = avd_av1_validate_frame(ctrl->p_new.p_av1_frame);
+	if (ret)
+		return ret;
 
 	/*
 	 * The CAPTURE format is fixed while its buffers are allocated: a frame
