@@ -2100,10 +2100,17 @@ static int apple_probe_per_dcp(struct device *dev,
 				  of_device_is_compatible(dcp_data->dev->of_node,
 							  "apple,t6041-dcpext")));
 
+			/*
+			 * A panel whose pipe takes X as opaque once told to
+			 * (iomfb_v27_opaque_x_id()) offers XRGB all the same.
+			 */
+			bool xrgb_opaque_x = iomfb_v27_opaque_x_id(dcp_data) != 0;
+
 			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
 							supports_l10r,
 							supports_xrgb2101010,
 							xrgb_is_alpha,
+							xrgb_opaque_x,
 							plane_type, interchange,
 							supports_premultiplied,
 							dcp_is_ext26(dcp_data),
@@ -2126,6 +2133,7 @@ static int apple_probe_per_dcp(struct device *dev,
 					     supports_l10r, supports_xrgb2101010,
 					     dcp_data->hw.iomfb_method_profile ==
 						     DCP_IOMFB_METHODS_H17G,
+					     false,
 					     DRM_PLANE_TYPE_OVERLAY, false,
 					     supports_premultiplied,
 					     dcp_is_ext26(dcp_data),

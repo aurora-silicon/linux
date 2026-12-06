@@ -310,6 +310,30 @@ const struct dcp_method_entry *iomfb_v27_methods(const char *compat)
 }
 
 /*
+ * The A352 applyProperty id that makes a firmware 27 panel pipe take the
+ * fourth byte of an XRGB surface as opaque, for the build of @methods; 0 if
+ * not known. Sent with value 0.
+ *
+ * 27.3: 0x4f. With it sent, an XRGB8888 surface with X = 0 kept the K114c
+ * panel lit with the current frame in 41 of 41 camera samples, where
+ * 0x49, accepted with status 0, left it dark (linux#1878).
+ *
+ * 27.2: 0x4f, assumed to number this property as 27.3 does. macOS 27.2.1
+ * on the K114s uses A352 0x49 as 27.3 does, not as opaque-X: it sets it
+ * to 1 on entering a PQ mode and back to 0 on leaving it (our HV trace of
+ * its DCP calls, traces/display/20261129-hv-dcp). Not yet measured: the
+ * K114s CRC row (linux#4453) decides it.
+ *
+ * 27.0 (J714s) has no known id and keeps the alpha-only primary.
+ */
+u32 iomfb_v27_opaque_x_property(const struct dcp_method_entry *methods)
+{
+	if (methods == dcp_methods_27_2 || methods == dcp_methods_27_3)
+		return 0x4f;
+	return 0;
+}
+
+/*
  * Translate @tag, a 27.0 ID named directly by sleep or paired-mode callers,
  * into the build of @methods (4 bytes in @out). On 27.0 (including the J714s
  * copy) the tag is sent unchanged. On a renumbered build every ID must come
