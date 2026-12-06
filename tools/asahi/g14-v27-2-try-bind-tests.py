@@ -147,6 +147,28 @@ def build_harness(mutation=None):
         'stop': extract_item(rt_impl, '    pub(crate) fn stop(&self) {'),
     }
 
+
+    # Retirement stamps (render_stamps, publish_render_stamps) have their own tests
+    # (g14-v27-2-abi-tests.rs); this harness keeps the user destinations as before.
+    _old_ts = """        let user_timestamps = packet.render_timestamp_addresses(index);
+        let mut timestamps = [[0; 2]; 2];
+        for dm in [TILER, FRAGMENT] {
+            if user_timestamps[dm] != [0; 2] {
+                timestamps[dm] = g14_v27_2_abi::redirect_render_stamps(
+                    user_timestamps[dm], state.render_stamps.take(slots[dm])?);
+            }
+        }
+"""
+    assert _old_ts in rt_methods['publish_render']
+    rt_methods['publish_render'] = rt_methods['publish_render'].replace(
+        _old_ts, '        let timestamps = packet.render_timestamp_addresses(index);\n', 1)
+    _old_pub = """            if flight.doomed.is_none() {
+                self.publish_render_stamps(state, &flight);
+            }
+"""
+    assert _old_pub in rt_methods['retire_render_head']
+    rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(_old_pub, '', 1)
+
     # Verify publish_render binds before calling queue.prepare().
     bind_pos = rt_methods['publish_render'].index('try_bind_vm')
     prep_pos = rt_methods['publish_render'].index('queue.prepare(')
@@ -1126,6 +1148,7 @@ enum FragmentFlight {{
 
 struct RenderFlight {{
     packet: Arc<Packet>,
+    index: usize,
     publication_error: Option<Error>,
     last: bool,
     bind: mmu::VmBind,
