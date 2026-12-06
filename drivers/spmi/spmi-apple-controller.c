@@ -27,6 +27,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/rcupdate.h>
 #include <linux/soc/apple/spmi-fifo.h>
 #include <linux/spinlock.h>
 #include <linux/spmi.h>
@@ -723,9 +724,18 @@ static void apple_spmi_teardown_irq(void *data)
 	 * Detach the chained handler first (leaving handler_data valid for any
 	 * in-flight invocation), drain any running handler, and only then clear
 	 * handler_data before devm tears down the IRQ domain and spmi state.
+	 *
+	 * Chained flow handlers run in hardirq context (IRQ_NOTHREAD) without
+	 * setting IRQD_IRQ_INPROGRESS, and Apple AIC does not implement
+	 * IRQCHIP_STATE_ACTIVE, so synchronize_irq() alone cannot join a CPU
+	 * already executing apple_spmi_irq_handler(). Wait for an RCU grace
+	 * period after detaching the handler so every CPU already inside
+	 * hardirq dispatch finishes before handler_data, the IRQ domain, or
+	 * MMIO mappings are torn down.
 	 */
 	apple_spmi_irq_detach_handler(spmi->irq);
 	apple_spmi_irq_sync(spmi->irq);
+	synchronize_rcu();
 	apple_spmi_irq_clear_data(spmi->irq);
 }
 
@@ -1002,6 +1012,11 @@ MODULE_LICENSE("GPL");
 #if IS_ENABLED(CONFIG_SPMI_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/atomic.h>
+#include <linux/cpumask.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
+#include <linux/smp.h>
 
 #define APPLE_SPMI_TEST_REGS_SIZE	0x800
 #define APPLE_SPMI_TEST_FAULTS_SIZE	0x400
@@ -1020,6 +1035,13 @@ struct apple_spmi_teardown_ctx {
 	enum apple_spmi_teardown_step steps[8];
 	bool masks_zero_at_detach;
 	unsigned int nsteps;
+	call_single_data_t csd;
+	atomic_t handler_entered;
+	atomic_t detach_seen;
+	atomic_t data_cleared;
+	atomic_t handler_exited;
+	atomic_t saw_cleared_in_handler;
+	bool handler_exited_at_clear;
 };
 
 static bool apple_spmi_test_masks_zero(const struct apple_spmi_teardown_ctx *ctx)
@@ -1043,6 +1065,7 @@ static void apple_spmi_test_detach_stub(unsigned int irq)
 		return;
 	}
 	ctx->masks_zero_at_detach = apple_spmi_test_masks_zero(ctx);
+	atomic_set_release(&ctx->detach_seen, 1);
 	if (ctx->nsteps < ARRAY_SIZE(ctx->steps))
 		ctx->steps[ctx->nsteps++] = APPLE_SPMI_STEP_DETACH;
 }
@@ -1069,6 +1092,8 @@ static void apple_spmi_test_clear_data_stub(unsigned int irq)
 		irq_set_handler_data(irq, NULL);
 		return;
 	}
+	ctx->handler_exited_at_clear = atomic_read_acquire(&ctx->handler_exited);
+	atomic_set_release(&ctx->data_cleared, 1);
 	if (ctx->nsteps < ARRAY_SIZE(ctx->steps))
 		ctx->steps[ctx->nsteps++] = APPLE_SPMI_STEP_CLEAR_DATA;
 }
@@ -1120,6 +1145,106 @@ static void apple_spmi_teardown_irq_order_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, spmi->notify_irq);
 	KUNIT_EXPECT_FALSE(test, spmi->notify_parked);
 	KUNIT_EXPECT_FALSE(test, test_bit(5, spmi->irq_mask_cache));
+}
+
+static void apple_spmi_test_inflight_ipi(void *data)
+{
+	struct apple_spmi_teardown_ctx *ctx = data;
+	u64 deadline = ktime_get_mono_fast_ns() + 100ULL * NSEC_PER_MSEC;
+
+	/*
+	 * Execute in hardirq context on another CPU, matching a chained flow
+	 * handler on Apple AIC (IRQ_NOTHREAD, no IRQD_IRQ_INPROGRESS).
+	 */
+	atomic_set_release(&ctx->handler_entered, 1);
+	while (!atomic_read_acquire(&ctx->detach_seen) &&
+	       ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+	/*
+	 * Hold hardirq context briefly past detach so a teardown that does not
+	 * wait for in-flight chained flows races ahead to clear handler_data.
+	 */
+	deadline = ktime_get_mono_fast_ns() + 5ULL * NSEC_PER_MSEC;
+	while (ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+	if (atomic_read_acquire(&ctx->data_cleared))
+		atomic_set(&ctx->saw_cleared_in_handler, 1);
+	atomic_set_release(&ctx->handler_exited, 1);
+}
+
+static void apple_spmi_teardown_irq_drains_inflight_test(struct kunit *test)
+{
+	struct apple_spmi_teardown_ctx *ctx;
+	struct apple_spmi *spmi;
+	unsigned int cpu, other_cpu = nr_cpu_ids;
+	u64 deadline;
+	int ret;
+
+	if (num_online_cpus() < 2)
+		kunit_skip(test, "requires >= 2 online CPUs for cross-CPU hardirq drain test");
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->regs = kunit_kzalloc(test, APPLE_SPMI_TEST_REGS_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->regs);
+	spmi = kunit_kzalloc(test, sizeof(*spmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, spmi);
+
+	spmi->regs = (__force void __iomem *)ctx->regs;
+	spmi->hw = &apple_spmi_gen1;
+	spmi->num_irqs = 256;
+	spmi->irq = 778;
+	raw_spin_lock_init(&spmi->irq_mask_lock);
+
+	ctx->target_irq = spmi->irq;
+	ctx->hw = spmi->hw;
+	ctx->num_irqs = spmi->num_irqs;
+	INIT_CSD(&ctx->csd, apple_spmi_test_inflight_ipi, ctx);
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, apple_spmi_irq_detach_handler,
+				   apple_spmi_test_detach_stub);
+	kunit_activate_static_stub(test, apple_spmi_irq_sync,
+				   apple_spmi_test_sync_stub);
+	kunit_activate_static_stub(test, apple_spmi_irq_clear_data,
+				   apple_spmi_test_clear_data_stub);
+
+	migrate_disable();
+	for_each_online_cpu(cpu) {
+		if (cpu != smp_processor_id()) {
+			other_cpu = cpu;
+			break;
+		}
+	}
+	if (other_cpu >= nr_cpu_ids) {
+		migrate_enable();
+		kunit_skip(test, "no peer online CPU found");
+	}
+
+	ret = smp_call_function_single_async(other_cpu, &ctx->csd);
+	if (ret) {
+		migrate_enable();
+		KUNIT_FAIL_AND_ABORT(test, "smp_call_function_single_async failed: %d", ret);
+	}
+
+	deadline = ktime_get_mono_fast_ns() + 500ULL * NSEC_PER_MSEC;
+	while (!atomic_read_acquire(&ctx->handler_entered) &&
+	       ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+
+	apple_spmi_teardown_irq(spmi);
+
+	/* Ensure the peer IPI finishes before freeing ctx even on failure. */
+	deadline = ktime_get_mono_fast_ns() + 500ULL * NSEC_PER_MSEC;
+	while (!atomic_read_acquire(&ctx->handler_exited) &&
+	       ktime_get_mono_fast_ns() < deadline)
+		cpu_relax();
+	migrate_enable();
+
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->handler_entered), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->handler_exited), 1);
+	KUNIT_EXPECT_TRUE(test, ctx->handler_exited_at_clear);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->saw_cleared_in_handler), 0);
 }
 
 struct apple_spmi_fault_test_ctx {
@@ -1424,6 +1549,7 @@ static void apple_spmi_valid_ext_read_16_test(struct kunit *test)
 
 static struct kunit_case apple_spmi_test_cases[] = {
 	KUNIT_CASE(apple_spmi_teardown_irq_order_test),
+	KUNIT_CASE(apple_spmi_teardown_irq_drains_inflight_test),
 	KUNIT_CASE(apple_spmi_drain_faults_serialized_test),
 	KUNIT_CASE(apple_spmi_wake_armed_respects_num_irqs_test),
 	KUNIT_CASE(apple_spmi_cmd_bounds_validation_test),
