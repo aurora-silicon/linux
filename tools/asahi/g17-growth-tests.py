@@ -38,14 +38,14 @@ struct Queue {
  owner:Option<u64>,channel_index:u8,binding_noted:bool,installed:bool,growing:bool,channel_error:bool,growth:Option<ComputeCapacity>,free_list_generation:u64,configuration:Option<()>,retained_owner:Option<()>,
  pool_phase:PoolPhase,release_sent_ns:Option<u64>,pool:Pool,binding:Option<Binding>,previous:Option<Previous>,graph:Graph,
  active:Fifo,replays:Fifo,quarantined:bool,released:bool,retirement_ready:bool,
- retired_by_teardown:bool,released_at:u64,exit:Option<()>,needs_fresh_backing:bool,
+ retired_by_teardown:bool,released_at:u64,exit:Option<()>,needs_fresh_backing:bool,keep_backing:bool,spare:Option<Vacated>,
  source_hint:ReaderHint,source_readers:AtomicU32,
 }
 fn idle(live:&Arc<AtomicUsize>)->Queue{Queue{owner:Some(1),channel_index:0,binding_noted:false,installed:true,growing:false,channel_error:false,growth:None,
  free_list_generation:0,configuration:None,retained_owner:None,pool_phase:PoolPhase::Populated,release_sent_ns:None,pool:Pool{pages:Some(Pages(10,21)),fail:false},
  binding:Some(Binding{context:Context::new(live),pool_alias:Some(1),descriptors:Some(2)}),previous:None,graph:Graph,
  active:Fifo{len:0},replays:Fifo{len:0},quarantined:false,released:false,retirement_ready:true,
- retired_by_teardown:false,released_at:0,exit:None,needs_fresh_backing:false,source_hint:ReaderHint,source_readers:AtomicU32::new(0)}}
+ retired_by_teardown:false,released_at:0,exit:None,needs_fresh_backing:false,keep_backing:false,spare:None,source_hint:ReaderHint,source_readers:AtomicU32::new(0)}}
 impl Queue {
  fn kill_unfinished(&self)->bool{false}
  fn clear_binding_note(&mut self){if self.binding_noted{if let Some(binding)=&self.binding{binding.context.note_compute_binding(false);}self.binding_noted=false;}}

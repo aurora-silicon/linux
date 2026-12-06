@@ -325,7 +325,8 @@ impl Pool {
 /// The owner-change state of one physical compute queue, with the production field names.
 pub struct Queue {
     qid: u8, growing: bool, channel_error: bool, installed: bool, configuration: Option<()>,
-    pool_phase: PoolPhase, needs_fresh_backing: bool, exit: Option<()>, owner: Option<u64>,
+    pool_phase: PoolPhase, needs_fresh_backing: bool, keep_backing: bool, spare: Option<Vacated>,
+    exit: Option<()>, owner: Option<u64>,
     released: bool, retirement_ready: bool, quarantined: bool, active: Fifo, replays: Fifo,
     previous: Option<()>, source_hint: SourceHint, source_readers: AtomicU32, rearm_for: Option<u64>,
     pool: Pool, graph: Graph, binding: Option<Binding>, release_sent_ns: Option<u64>,
@@ -404,7 +405,8 @@ fn vacate_idle_pools_pass(registry: &mut Registry, init: &InitData) {
 fn bound(qid: u8, owner: u64, context: &Arc<Context>, active: usize) -> Queue {
     Queue {
         qid, growing: false, channel_error: false, installed: true, configuration: None,
-        pool_phase: PoolPhase::Populated, needs_fresh_backing: false, exit: None, owner: Some(owner),
+        pool_phase: PoolPhase::Populated, needs_fresh_backing: false, keep_backing: false, spare: None,
+        exit: None, owner: Some(owner),
         released: false, retirement_ready: true, quarantined: false, active: Fifo { len: active },
         replays: Fifo { len: 0 }, previous: None, source_hint: SourceHint, source_readers: AtomicU32::new(0),
         rearm_for: None, pool: Pool { id: u16::from(qid), client_vm: context.vm().id(), pages: Some(Pages(1)), cap: 16 },

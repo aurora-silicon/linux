@@ -82,6 +82,18 @@ pub(crate) struct Vacated {
     _ring: Option<DescriptorRing>,
 }
 
+impl Vacated {
+    /// The storage of a kept backing, for reuse in another VM: every client alias of it is
+    /// destroyed first, so no VM keeps a view of the pages once they are cleared and reused.
+    pub(crate) fn into_pages(self) -> Option<crate::g17::freelist::Pages> {
+        let Self { _alias, _pages, _descriptors, _ring } = self;
+        drop(_alias);
+        drop(_descriptors);
+        drop(_ring);
+        _pages
+    }
+}
+
 pub(crate) struct Binding {
     _kick_alias: mmu::KernelMapping,
     /// Client alias of the USC pool pages; dropped when the pool is vacated and
@@ -684,6 +696,13 @@ pub(crate) struct Queue {
     /// A killed queue was recycled: its pool/ring must be vacated and re-armed
     /// fresh before any owner binds it (set by `recycle_killed`, cleared by `rearm`).
     needs_fresh_backing: bool,
+    /// The pool is given back for another VM's binding (`require_fresh_backing`): once the
+    /// firmware consumed its release, its storage stays as `spare` for the re-arm.
+    keep_backing: bool,
+    /// Storage of the pool given back for another VM's binding, with the last owner's client
+    /// alias. The re-arm drops the alias, then clears the storage for its own VM
+    /// (`Vacated::into_pages`) instead of allocating fresh backing.
+    spare: Option<Vacated>,
     /// Monotonic time the last owner released this queue (vacate order).
     released_at: u64,
     /// Monotonic time the watchdog quarantined this queue, zero otherwise.
@@ -827,6 +846,8 @@ impl Queue {
             growing: false,
             growth: None,
             needs_fresh_backing: false,
+            keep_backing: false,
+            spare: None,
             released_at: 0,
             timed_out_at: 0,
             free_list_generation: 0,
@@ -2313,9 +2334,23 @@ impl Queue {
     pub(crate) fn pool_serves(&self, vm: &mmu::Vm) -> bool {
         self.pool.serves(vm)
     }
-    /// Gives a released queue's backing back for fresh backing before reuse.
+    /// Gives a released queue's backing back for fresh backing before reuse by another VM.
+    /// Its storage is kept for that re-arm, which clears it ([`Self::take_spare`]).
     pub(crate) fn require_fresh_backing(&mut self) {
         self.needs_fresh_backing = true;
+        self.keep_backing = true;
+    }
+    /// The storage this vacant queue kept from its last pool, for `owner`'s re-arm of it: only
+    /// for the owner the queue is reserved for, or any owner while none is.
+    pub(crate) fn take_spare(&mut self, owner: u64) -> Option<Vacated> {
+        if !self.can_rearm() || !self.rearm_open(owner) {
+            return None;
+        }
+        self.spare.take()
+    }
+    /// Kept storage that no re-arm took; the caller frees it off-lock.
+    pub(crate) fn drop_spare(&mut self) -> Option<Vacated> {
+        self.spare.take()
     }
     /// A pool release is in flight, or a queue waits for one, that ends with a
     /// vacant queue ready for re-arming.
@@ -2402,6 +2437,8 @@ impl Queue {
         self.released = true;
         self.retirement_ready = true;
         self.needs_fresh_backing = true;
+        // The backing killed work used is freed, not kept for reuse.
+        self.keep_backing = false;
         Ok(())
     }
     pub(crate) fn released_at(&self) -> u64 {
@@ -2467,6 +2504,21 @@ impl Queue {
         let ring = self.graph.vacate_ring();
         self.pool_phase = PoolPhase::Vacant;
         self.release_sent_ns = None;
+        if core::mem::take(&mut self.keep_backing) && self.spare.is_none() {
+            // Given back for another VM: its re-arm reuses the storage once the alias is gone.
+            self.spare = Some(Vacated {
+                _alias: alias,
+                _pages: pages,
+                _descriptors: None,
+                _ring: None,
+            });
+            return Ok(Some(Vacated {
+                _alias: None,
+                _pages: None,
+                _descriptors: descriptors,
+                _ring: ring,
+            }));
+        }
         Ok(Some(Vacated {
             _alias: alias,
             _pages: pages,

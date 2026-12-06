@@ -466,11 +466,34 @@ impl Pages {
     }
     fn reset_for_client(&mut self) -> Result {
         // Released storage may contain the previous client's private data.
-        // Clear it before exposing an alias in a different client VM.
-        self.backing.bytes_mut().fill(0);
-        self.populate_m5()?;
+        // Clear it before exposing an alias in a different client VM. M5's
+        // directory and block list are rewritten whole by populate_m5(), so
+        // only the storage after them is cleared here.
+        match self.layout {
+            PageLayout::M5(geometry) => {
+                let tables = geometry.directory_bytes.checked_add(geometry.freelist_bytes)
+                    .ok_or(EOVERFLOW)?;
+                self.backing.bytes_mut().get_mut(tables..).ok_or(EINVAL)?.fill(0);
+                self.populate_m5()?;
+            }
+            PageLayout::Neo { .. } => {
+                self.backing.bytes_mut().fill(0);
+                self.repopulate()?;
+            }
+        }
         fence(Ordering::SeqCst);
         Ok(())
+    }
+    /// Readies backing another client released for `client`, as fresh backing
+    /// would be: its charge moves to `client` first (ENOMEM over its limit,
+    /// leaving the backing untouched), then the storage is cleared and its
+    /// tables written again. The caller proved that no client alias of it
+    /// remains and that the firmware consumed its pool's release.
+    pub(crate) fn reuse_for(&mut self, client: Option<&Arc<crate::memacct::Client>>) -> Result {
+        if let (Some(charge), Some(client)) = (self.charge.as_mut(), client) {
+            charge.transfer(client)?;
+        }
+        self.reset_for_client()
     }
     /// Aliases the backing into `vm`, whose client becomes its user: a charged backing's
     /// charge moves to that client (ENOMEM over its limit), so storage that another client

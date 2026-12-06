@@ -612,6 +612,11 @@ ASAHI_TESTS = {
                                    'fans-out-locks-first', 'keep-run-across-owners', 'overlap-at-one',
                                    'direct-ignores-in-flight', 'select-ignores-in-flight',
                                    'wants-ignores-in-flight', 'detour-at-one'), []),
+    'g17-compute-handover-reuse-tests.py': [([], PASS)]
+        + mutations('--mutation', ('keep-every-vacate', 'replace-spare', 'alias-to-worker',
+                                   'take-ignores-reservation', 'recycle-keeps', 'no-block-clear',
+                                   'neo-no-tables', 'clear-before-charge', 'reuse-any-size',
+                                   'never-reuse', 'spares-stay'), []),
     'g17-m5-sibling-rearm-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-headroom', 'no-vacant-sibling', 'no-foreign-sibling',
                                    'steal-shareable', 'steal-unowned', 'ignore-rearm-reservation',

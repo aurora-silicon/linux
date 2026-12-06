@@ -969,6 +969,11 @@ impl Registry {
         queue.rearm(pages, ring)
     }
 
+    /// The storage the vacant queue `qid` kept from its last pool, for `owner`'s re-arm of it.
+    pub(super) fn take_compute_spare(&mut self, qid: u8, owner: u64) -> Option<compute::Vacated> {
+        self.compute_queue_mut(qid)?.take_spare(owner)
+    }
+
     /// Reserves the vacant queue `qid` for `owner`'s re-arm, as [`Self::bind_reusable`] does for a
     /// primary binding.
     fn reserve_rearm(&mut self, qid: u8, owner: u64) -> Result {
@@ -1975,11 +1980,14 @@ impl Backend {
         result
     }
 
-    /// Re-arms the vacant queue `qid` reserved for this owner with fresh zeroed backing, built
+    /// Re-arms the vacant queue `qid` reserved for this owner with zeroed backing, readied
     /// without the device mutex, and binds it as compute channel `channel_index` (0: the primary;
-    /// a sibling only while that index is still the owner's next free one). Some(true): bound;
-    /// Some(false): retry (the preparation epoch changed, the queue is no longer re-armable or
-    /// the sibling index was taken); None: no memory for the backing now.
+    /// a sibling only while that index is still the owner's next free one). The backing is the
+    /// storage the queue kept when its pool was given back for another VM, cleared for this
+    /// owner's VM, or fresh backing when none was kept, it does not fit or this owner's client
+    /// cannot take its charge. Some(true): bound; Some(false): retry (the preparation epoch
+    /// changed, the queue is no longer re-armable or the sibling index was taken); None: no
+    /// memory for the backing now.
     fn rearm_vacant(
         &self,
         qid: u8,
@@ -1990,9 +1998,21 @@ impl Backend {
         lease: &super::preparation::Lease,
         admission: &Admission<'_>,
     ) -> Result<Option<bool>> {
+        let spare = match (*self.shared.state.lock()).as_deref_mut() {
+            Some(firmware) => firmware.queues.take_compute_spare(qid, self.owner),
+            None => None,
+        };
         let built = (|| -> Result<_> {
-            let pages = crate::g17::freelist::Pages::for_compute(alloc, required,
-                self.context.vm().memory_client())?;
+            let client = self.context.vm().memory_client();
+            // Off the device mutex: the last owner's alias goes before the storage is cleared.
+            let reused = spare
+                .and_then(compute::Vacated::into_pages)
+                .filter(|pages| pages.fits_capacity(required))
+                .and_then(|mut pages| pages.reuse_for(client).is_ok().then_some(pages));
+            let pages = match reused {
+                Some(pages) => pages,
+                None => crate::g17::freelist::Pages::for_compute(alloc, required, client)?,
+            };
             Ok((pages, compute::DescriptorRing::new(alloc, objects)?))
         })();
         let (pages, ring) = match built {
@@ -4808,6 +4828,26 @@ impl super::Firmware {
             releasing |= queue.pool_release_pending();
         }
         freed |= self.queues.observe_pool_releases(&self.init, deferred)? != 0;
+        // Storage a given-back pool kept for its re-arm stays only while compute admission waits
+        // for a channel and the shared lower window has room; otherwise it is freed.
+        if super::freelist::lower_pressure()
+            || self.primary.state.shared.compute_demand.load(Ordering::Acquire) == 0
+        {
+            for mut queue in self
+                .queues
+                .compute
+                .iter_mut()
+                .flatten()
+                .filter_map(|entry| entry.queue.as_deref_mut())
+            {
+                if !deferred.vacated_room() {
+                    break;
+                }
+                if let Some(spare) = queue.drop_spare() {
+                    deferred.defer_vacated(spare);
+                }
+            }
+        }
         let shared = &self.primary.state.shared;
         // Edge notifications cover the transitions this driver makes; every
         // event pass also rechecks the level, so capacity that appeared through
