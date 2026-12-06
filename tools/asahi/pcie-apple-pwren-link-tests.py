@@ -155,6 +155,7 @@ struct apple_pcie_port {
 	u32 num_aux_resets;
 	struct gpio_desc *pwren_gpio;
 	bool hib_cold;
+	bool managed;
 };
 
 static struct fwnode_handle fake_fwnode;
