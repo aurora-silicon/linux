@@ -1696,6 +1696,21 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 	return 0;
 }
 
+/*
+ * The backlight range of parse_display_attributes() (16.16 cd/m², 0 when not
+ * reported) in whole nits, rounded inwards. None without control of the
+ * backlight, or without a range of at least one whole nit above zero.
+ */
+struct dcp_display_backlight dcp_display_backlight_nits(bool backlight_control,
+							u32 bl_min, u32 bl_max)
+{
+	u32 min = ((u64)bl_min + 0xffff) >> 16, max = bl_max >> 16;
+
+	if (!backlight_control || !min || min >= max)
+		return (struct dcp_display_backlight){};
+	return (struct dcp_display_backlight){ .min_nits = min, .max_nits = max };
+}
+
 /* Metadata strings must fit an EDID text descriptor without hidden suffixes. */
 static int parse_metadata_string(struct dcp_parse_ctx *handle, char *out, size_t size)
 {

@@ -347,6 +347,12 @@ struct iomfb_m4 {
 	bool ext_catalog_open;
 	struct dcp_timing_id ext_pref[8];
 	unsigned int ext_pref_count;
+	/*
+	 * Its backlight, and the level chosen for this output in nits (-1 before
+	 * one is), which stays for the next sink; also under ext_modes_lock
+	 */
+	struct dcp_display_backlight ext_bl;
+	int ext_bl_level;
 	/* what iomfb_m4_ext_get_modes() last logged */
 	unsigned int ext_logged_modes, ext_logged_link;
 	int ext_logged_pick;
@@ -1155,6 +1161,8 @@ struct dcp_m4_runtime {
 	u32 ext_orphan_start;
 	/* The last DRM enable failed: no frame until one succeeds */
 	bool ext_mode_stale;
+	/* The backlight level last sent since the enable (0: none) */
+	u32 ext_bl_sent;
 	int ext_swap_surface;
 	int ext_front;
 	u32 ext_buf_lost[2];
@@ -1281,13 +1289,16 @@ static int dcp_m4_runtime_call(void *cookie, unsigned int method, bool remote,
  * An external DCP's sink description arrives as properties: chunked ones
  * (D127 start, D128 chunks, D129 end with the name), strings (D567) and
  * 4 KiB dictionaries (D552/D561). They are stored as on the internal DCP;
- * the sink's timing catalog (TimingElements, PreferredTimingElements) is
- * taken from them for its DRM connector.
+ * the sink's timing catalog (TimingElements, PreferredTimingElements) and its
+ * backlight (DisplayAttributes) are taken from them for its DRM connector.
  */
 static bool dcp_m4_ext_cache_modes(struct iomfb_m4 *dcp, const void *blob, u32 size, int gen);
 static bool dcp_m4_ext_cache_preferred(struct iomfb_m4 *dcp, const void *blob, u32 size,
 				       int gen);
+static bool dcp_m4_ext_cache_backlight(struct iomfb_m4 *dcp, const void *blob, u32 size,
+				       int gen);
 static void dcp_m4_ext_sink_gone(struct iomfb_m4 *dcp, bool route);
+static u32 dcp_m4_ext_backlight_nits(struct iomfb_m4 *dcp);
 
 static void dcp_m4_ext_property(struct dcp_m4_runtime *r, unsigned int method,
 				const u8 *in)
@@ -1330,6 +1341,12 @@ static void dcp_m4_ext_property(struct dcp_m4_runtime *r, unsigned int method,
 		    dcp_m4_ext_cache_preferred(dcp, props->raw[slot].data, props->raw[slot].size,
 					       gen))
 			t8132_ext_drm_hotplug(dcp->dev);
+		/* The connector's backlight device. */
+		if (slot >= 0 && !strcmp(props->raw[slot].name, "DisplayAttributes") &&
+		    props->raw[slot].data &&
+		    dcp_m4_ext_cache_backlight(dcp, props->raw[slot].data, props->raw[slot].size,
+					       gen))
+			t8132_ext_drm_backlight(dcp->dev);
 		break;
 	}
 }
@@ -2367,6 +2384,7 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	/* The link this swap is for, and whether only its D590 was missing */
 	int link_gen = ext ? atomic_read(&r->ext_link_gen) : 0;
 	bool d590_missing = false;
+	u32 bl_nits = 0;
 	u8 *input;
 	u32 id;
 	u64 word;
@@ -2431,6 +2449,12 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	if (!ret)
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
 					    keep, brightness_change, nits, check, width, height);
+	/* The backlight level, with a frame, when it changed or after an enable. */
+	if (!ret && ext && primary && frame) {
+		bl_nits = dcp_m4_ext_backlight_nits(dcp);
+		if (bl_nits && bl_nits != r->ext_bl_sent)
+			dcp_m4_swap_set_nits(input, bl_nits);
+	}
 	if (!ret && intent)
 		dcp_m4_swap_set_intent(input, intent, surface_id);
 	/*
@@ -2449,6 +2473,8 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 					 submitted, sizeof(submitted));
 	if (!ret)
 		ret = dcp_m4_swap_record_reply(&r->swap, submitted, sizeof(submitted));
+	if (!ret && bl_nits)
+		r->ext_bl_sent = bl_nits;
 	/*
 	 * A direct swap does not wait for its D590: it joins the swaps in flight
 	 * and is tracked there (r->swap may begin the next one) until its D590,
@@ -2959,6 +2985,7 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	INIT_DELAYED_WORK(&dcp->gate_work, iomfb_m4_gate_work);
 	INIT_DELAYED_WORK(&dcp->ext_idle_work, iomfb_m4_ext_idle_work);
 	INIT_DELAYED_WORK(&dcp->ext_edid_retry, iomfb_m4_ext_edid_retry_work);
+	dcp->ext_bl_level = -1;
 	if (!request_mem_region(res->start, resource_size(res), dev_name(dev))) {
 		ret = -EBUSY;
 		goto release;
@@ -4567,11 +4594,98 @@ static bool dcp_m4_ext_cache_preferred(struct iomfb_m4 *dcp, const void *blob, u
 }
 
 /*
+ * The backlight of the sink's DisplayAttributes, with the generation rule of its
+ * modes. True if it changed.
+ */
+static bool dcp_m4_ext_cache_backlight(struct iomfb_m4 *dcp, const void *blob, u32 size,
+				       int gen)
+{
+	struct dcp_display_backlight bl = {};
+	struct dcp_parse_ctx ctx;
+	int width_mm, height_mm, ret = parse(blob, size, &ctx);
+	bool control, changed;
+	u32 bl_min, bl_max;
+
+	if (!ret)
+		ret = parse_display_attributes(&ctx, &width_mm, &height_mm, &control,
+					       &bl_min, &bl_max);
+	if (!ret)
+		bl = dcp_display_backlight_nits(control, bl_min, bl_max);
+	else
+		dev_dbg(dcp->dev, "DisplayAttributes not read: %d\n", ret);
+	mutex_lock(&dcp->ext_modes_lock);
+	changed = gen == atomic_read(&dcp->ext_sink_gen) &&
+		  memcmp(&dcp->ext_bl, &bl, sizeof(bl));
+	if (changed)
+		dcp->ext_bl = bl;
+	mutex_unlock(&dcp->ext_modes_lock);
+	if (changed && bl.max_nits)
+		dev_dbg(dcp->dev, "sink's backlight: %u to %u nits\n", bl.min_nits, bl.max_nits);
+	return changed;
+}
+
+u32 iomfb_m4_ext_backlight_max(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	u32 max;
+
+	if (!dcp || !dcp->external)
+		return 0;
+	mutex_lock(&dcp->ext_modes_lock);
+	max = dcp->ext_bl.max_nits;
+	mutex_unlock(&dcp->ext_modes_lock);
+	return max;
+}
+
+int iomfb_m4_ext_backlight_level(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	int level;
+
+	if (!dcp || !dcp->external)
+		return -1;
+	mutex_lock(&dcp->ext_modes_lock);
+	level = dcp->ext_bl_level;
+	mutex_unlock(&dcp->ext_modes_lock);
+	return level;
+}
+
+void iomfb_m4_ext_backlight_set(struct apple_dcp *owner, u32 nits)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (!dcp || !dcp->external)
+		return;
+	mutex_lock(&dcp->ext_modes_lock);
+	dcp->ext_bl_level = min_t(u32, nits, INT_MAX);
+	mutex_unlock(&dcp->ext_modes_lock);
+}
+
+/*
+ * The level a frame carries: the one chosen, in the sink's range, or the
+ * sink's maximum until one is (what the device reports); 0 for no range.
+ */
+static u32 dcp_m4_ext_backlight_nits(struct iomfb_m4 *dcp)
+{
+	u32 nits = 0;
+
+	mutex_lock(&dcp->ext_modes_lock);
+	if (dcp->ext_bl.max_nits && dcp->ext_bl_level < 0)
+		nits = dcp->ext_bl.max_nits;
+	else if (dcp->ext_bl.max_nits)
+		nits = clamp_t(u32, dcp->ext_bl_level, dcp->ext_bl.min_nits,
+			       dcp->ext_bl.max_nits);
+	mutex_unlock(&dcp->ext_modes_lock);
+	return nits;
+}
+
+/*
  * The sink went: in the firmware's own order (D575(0)), or with its
  * route (@route), which runs beside the firmware's messages: then words
  * already received publish nothing more (a new sink generation). Its
  * PreferredTimingElements go, and none are taken until its next
- * TimingElements. The mode list stays until then.
+ * TimingElements. The mode list stays until then. Its backlight goes too: no
+ * level is sent before the next sink reports one.
  */
 static void dcp_m4_ext_sink_gone(struct iomfb_m4 *dcp, bool route)
 {
@@ -4580,6 +4694,7 @@ static void dcp_m4_ext_sink_gone(struct iomfb_m4 *dcp, bool route)
 		atomic_inc(&dcp->ext_sink_gen);
 	dcp->ext_catalog_open = false;
 	dcp->ext_pref_count = 0;
+	dcp->ext_bl = (struct dcp_display_backlight){};
 	mutex_unlock(&dcp->ext_modes_lock);
 }
 
@@ -4985,6 +5100,7 @@ int iomfb_m4_ext_enable(struct apple_dcp *owner, const struct iomfb_m4_ext_ids *
 	}
 	r->ext_width = width;
 	r->ext_height = height;
+	r->ext_bl_sent = 0;
 	/* After a swap given up on a live link, one swap may try (a probe). */
 	if (r->ext_hold_id && !r->ext_hold_probe)
 		dev_dbg(dcp->dev, "enable: swaps held for swap %u: one may try\n",
