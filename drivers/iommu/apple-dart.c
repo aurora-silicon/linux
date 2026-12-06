@@ -7932,7 +7932,9 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
 	/* Runtime PM may not stop the live MTP; system sleep uses its own callbacks. */
-	if (dart->live_mtp || READ_ONCE(dart->port_reset_held))
+	if (dart->live_mtp)
+		return -EBUSY;
+	if (READ_ONCE(dart->port_reset_held))
 		return -EBUSY;
 	/* Native owners restore after host clocks and before their requesters. */
 	if ((dart->managed_sids && READ_ONCE(dart->sleep_record)) || READ_ONCE(dart->cio_active))
