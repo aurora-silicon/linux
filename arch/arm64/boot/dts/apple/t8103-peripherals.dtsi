@@ -855,11 +855,3 @@
 		iommus = <&apciec1_dart 15>;
 	};
 };
-
-/*
- * t8103.dtsi routes port 0 CLKREQ# (AP GPIO 150) via pcie_pins and every
- * T8103 board wires the same BCM4378 Wi-Fi/BT module on port00.
- */
-&port00 {
-	supports-clkreq;
-};
