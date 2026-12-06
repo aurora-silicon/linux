@@ -571,6 +571,8 @@ fn check_geometry(
 fn render_allowed_flags(gpu_generation: u32) -> u32 {
     let gen_flags = if gpu_generation >= 16 {
         FEW_PRIMITIVES
+    } else if gpu_generation == 15 {
+        FEW_PRIMITIVES | NO_VERTEX_CLUSTERING
     } else {
         NO_VERTEX_CLUSTERING
     };
