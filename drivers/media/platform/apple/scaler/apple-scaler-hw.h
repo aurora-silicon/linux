@@ -165,7 +165,8 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 /* Can one axis go from @in to @out pixels? */
 static inline bool asc_scale_ok(u32 in, u32 out)
 {
-	return in && out && in <= ASC_MAX_SCALE * out && out <= ASC_MAX_SCALE * in;
+	return in && out && (u64)in <= (u64)ASC_MAX_SCALE * out &&
+	       (u64)out <= (u64)ASC_MAX_SCALE * in;
 }
 
 static inline bool asc_job_scaled(const struct asc_job *job)
