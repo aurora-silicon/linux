@@ -109,6 +109,28 @@ static void dcp_handoff_boot_notch(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_handoff_notch(unterminated, sizeof(unterminated)));
 }
 
+/* aura's aurora,show-notch; asahi,show-notch only when it is absent. */
+static void dcp_handoff_boot_notch_names(struct kunit *test)
+{
+	struct property legacy = {
+		.name = "asahi,show-notch",
+		.length = sizeof("1"),
+		.value = "1",
+	};
+	struct property renamed = {
+		.name = "aurora,show-notch",
+		.length = sizeof("1"),
+		.value = "1",
+	};
+	struct device_node chosen = { .properties = &renamed };
+
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	/* Both present: the aurora, value wins. */
+	renamed.next = &legacy;
+	renamed.value = "0";
+	KUNIT_EXPECT_FALSE(test, dcp_boot_show_notch(&chosen));
+}
+
 static void dcp_handoff_live_rtkit_buf_valid(struct kunit *test)
 {
 	/* Firmware-placed (is_mapped == 1) uses RTKit's 4 KiB granularity. */
@@ -172,6 +194,7 @@ static void dcp_handoff_adopted_release_order(struct kunit *test)
 static struct kunit_case dcp_handoff_cases[] = {
 	KUNIT_CASE(dcp_handoff_external_idle),
 	KUNIT_CASE(dcp_handoff_boot_notch),
+	KUNIT_CASE(dcp_handoff_boot_notch_names),
 	KUNIT_CASE(dcp_handoff_live_rtkit_buf_valid),
 	KUNIT_CASE(dcp_handoff_adopted_release_order),
 	{}

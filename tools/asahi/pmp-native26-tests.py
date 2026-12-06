@@ -55,6 +55,13 @@ static const void *of_get_property(struct device_node *p,const char *k,int *len)
  if (!strcmp(k,"apple,tunable-ptd-range")) { *len=nr;return ranges; }
  return NULL;
 }
+/* include/linux/soc/apple/chosen.h: aurora,<key> first, then asahi,<key>. */
+static const void *aurora_chosen_get_property(struct device_node *p,const char *k,int *len) {
+ char n[64]; const void *v;
+ snprintf(n,sizeof(n),"aurora,%s",k); v=of_get_property(p,n,len);
+ if (v) return v;
+ snprintf(n,sizeof(n),"asahi,%s",k); return of_get_property(p,n,len);
+}
 '''
 main = r'''
 static void reset(void) {

@@ -20,6 +20,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/soc/apple/pmp.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/display.h>
 #include <linux/string.h>
 
@@ -51,13 +52,14 @@ bool asahi_g15_reserved_uat(u32 index, u64 start, u64 size);
 void asahi_g15_report_loader_gpu(void)
 {
 	static const struct {
-		const char *prop;
+		const char *key;
 		const char *compatible;
 	} socs[] = {
-		{ "asahi,t6031-gpu", "apple,agx-t6031" },
-		{ "asahi,t6030-gpu", "apple,agx-t6030" },
+		{ "t6031-gpu", "apple,agx-t6031" },
+		{ "t6030-gpu", "apple,agx-t6030" },
 	};
 	struct device_node *chosen, *np;
+	struct property *setting;
 	const char *value;
 	unsigned int i;
 	u32 cell;
@@ -66,16 +68,17 @@ void asahi_g15_report_loader_gpu(void)
 	if (!chosen)
 		return;
 	for (i = 0; i < ARRAY_SIZE(socs); i++) {
-		if (!of_property_present(chosen, socs[i].prop))
+		setting = aurora_chosen_find_property(chosen, socs[i].key, NULL);
+		if (!setting)
 			continue;
 		np = of_find_compatible_node(NULL, NULL, socs[i].compatible);
 		if (np && !of_device_is_available(np)) {
-			if (!of_property_read_string(chosen, socs[i].prop, &value))
+			if (!of_property_read_string(chosen, setting->name, &value))
 				pr_info("asahi: G15: native G15 not started: the boot loader left the GPU node %pOF disabled (/chosen/%s = \"%s\")\n",
-					np, socs[i].prop, value);
-			else if (!of_property_read_u32(chosen, socs[i].prop, &cell))
+					np, setting->name, value);
+			else if (!of_property_read_u32(chosen, setting->name, &cell))
 				pr_info("asahi: G15: native G15 not started: the boot loader left the GPU node %pOF disabled (/chosen/%s = %u)\n",
-					np, socs[i].prop, cell);
+					np, setting->name, cell);
 		}
 		of_node_put(np);
 	}
