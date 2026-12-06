@@ -428,10 +428,11 @@ def dac_words(root):
     """The production DAC tables, interpolate() and calculate_dac() at every level."""
     import re
     source = (root / 'drivers/gpu/drm/apple/dcp_backlight.c').read_text()
-    defines = '\n'.join(re.findall(r'^#define (?:MIN|MAX)_BRIGHTNESS_PART[12]\s.*$', source, re.M))
+    defines = '\n'.join(re.findall(r'^#define (?:(?:MIN|MAX)_BRIGHTNESS_PART[12]|DCP_BL_DAC_UNITS)\s.*$',
+                                   source, re.M))
     tables = '\n'.join(re.findall(r'^static u32 brightness_part[0-9]+\[\] = \{.*?\};', source, re.M | re.S))
     functions = '\n'.join(block(source, marker) for marker in (
-        'static u32 interpolate(', 'static u32 calculate_dac('))
+        'static u32 dcp_bl_dac_units(', 'static u32 interpolate(', 'static u32 calculate_dac('))
     return r"""
 #include <assert.h>
 #include <stddef.h>
@@ -442,7 +443,9 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define WARN(c, ...) (c)
 #define SCALE_FACTOR (1 << 10)
-struct apple_dcp;
+#define DCP_IOMFB_METHODS_H17G 1
+static u64 div_u64(u64 dividend, u32 divisor) { return dividend / divisor; }
+struct apple_dcp { struct { int iomfb_method_profile; } hw; };
 """ + defines + '\n' + tables + '\n' + functions + r"""
 /* Every word is two 16-bit DAC halves, each a table value times 16. */
 static void check_word(u32 word, u32 *hi, u32 *lo)
@@ -466,13 +469,20 @@ int main(void)
     gap = widest(brightness_part1, ARRAY_SIZE(brightness_part1), 0);
     gap = widest(brightness_part12, ARRAY_SIZE(brightness_part12), gap);
     gap = widest(brightness_part2, ARRAY_SIZE(brightness_part2), gap);
+    /* A DAC panel counts in millinits, H17G in whole nits. */
+    struct apple_dcp dac = {.hw = {.iomfb_method_profile = 0}};
+    struct apple_dcp h17g = {.hw = {.iomfb_method_profile = DCP_IOMFB_METHODS_H17G}};
+    const u32 k = DCP_BL_DAC_UNITS;
     /* The table points themselves, as before. */
-    assert(calculate_dac(NULL, 2) == 0);
-    assert(calculate_dac(NULL, MAX_BRIGHTNESS_PART1) == 16 * brightness_part1[ARRAY_SIZE(brightness_part1) - 1]);
-    assert(calculate_dac(NULL, MIN_BRIGHTNESS_PART2) == 16 * brightness_part2[0]);
-    assert(calculate_dac(NULL, MAX_BRIGHTNESS_PART2) == 16 * brightness_part2[ARRAY_SIZE(brightness_part2) - 1]);
-    for (int nits = 0; nits <= (int)MAX_BRIGHTNESS_PART2; nits++) {
-        check_word(calculate_dac(NULL, nits), &hi, &lo);
+    assert(calculate_dac(&dac, 2 * k) == 0);
+    assert(calculate_dac(&dac, MAX_BRIGHTNESS_PART1 * k) == 16 * brightness_part1[ARRAY_SIZE(brightness_part1) - 1]);
+    assert(calculate_dac(&dac, MIN_BRIGHTNESS_PART2 * k) == 16 * brightness_part2[0]);
+    assert(calculate_dac(&dac, MAX_BRIGHTNESS_PART2 * k) == 16 * brightness_part2[ARRAY_SIZE(brightness_part2) - 1]);
+    for (u32 level = 0; level <= MAX_BRIGHTNESS_PART2 * k; level++) {
+        check_word(calculate_dac(&dac, level), &hi, &lo);
+        /* At a whole nit H17G gets the same word from its level in nits. */
+        if (level % k == 0)
+            assert(calculate_dac(&h17g, level / k) == calculate_dac(&dac, level));
         /* Both halves rise with the level; neither picks up the other's fraction. */
         assert(hi >= prev_hi && lo >= prev_lo);
         /* The lower half stays the half step below, as in the table. */
@@ -481,7 +491,7 @@ int main(void)
         prev_lo = lo;
     }
     /* 370 nits (J313): the lower half was 0x10a0, a 4 to 5 nit value. */
-    check_word(calculate_dac(NULL, 370), &hi, &lo);
+    check_word(calculate_dac(&dac, 370 * k), &hi, &lo);
     assert(hi > 0x7800 && lo > 0x7800);
     return 0;
 }

@@ -1216,6 +1216,8 @@ static void iomfb_cb_pr_publish(struct apple_dcp *dcp, struct iomfb_property *pr
 #endif
 		if (dcp_has_panel(dcp)) {
 			dcp->brightness.nits = prop->value / dcp->brightness.scale;
+			dcp->brightness.mnits = div_u64((u64)prop->value * 1000,
+							dcp->brightness.scale);
 			/* notify backlight device of the initial brightness */
 			if (!dcp->brightness.bl_dev && dcp->brightness.maximum > 0)
 				schedule_work(&dcp->bl_register_wq);
@@ -5163,7 +5165,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.bl_unk = 1;
 #endif
 		req->swap.bl_value = dcp->brightness.dac;
-		req->swap.bl_power = 0x40;
+		req->swap.bl_power = dcp->brightness.off ? 0 : 0x40;
 		dcp_backlight_presented(dcp, dcp->brightness.level);
 #endif
 		dcp->brightness.update = false;
