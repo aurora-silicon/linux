@@ -15,6 +15,7 @@
 #include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
 
@@ -266,14 +267,21 @@ static inline u32 apple_jpeg_coded_size(u32 width, u32 height,
 	u32 mcu_width = s < AJ_SUBSAMPLING_444 ? 16 : 8;
 	u32 mcu_height = apple_jpeg_mcu_rows(s);
 	u32 samples = mcu_width * mcu_height;
-	u64 mcus = (u64)DIV_ROUND_UP(width, mcu_width) *
-		   DIV_ROUND_UP(height, mcu_height);
-	u64 need, limit;
+	u64 mcus_w = DIV_ROUND_UP_ULL(width, mcu_width);
+	u64 mcus_h = DIV_ROUND_UP_ULL(height, mcu_height);
+	u64 cap = ALIGN_DOWN((u64)U32_MAX, PAGE_SIZE);
+	u64 mcus, bytes, need, limit;
 
 	if (s != AJ_SUBSAMPLING_GREY)
 		samples += 2 * 8 * 8;
 
-	need = PAGE_ALIGN(mcus * (2 * samples + 4) + SZ_16K);
+	if (check_mul_overflow(mcus_w, mcus_h, &mcus) ||
+	    check_mul_overflow(mcus, (u64)(2 * samples + 4), &bytes) ||
+	    check_add_overflow(bytes, (u64)SZ_16K, &bytes) ||
+	    bytes > cap)
+		need = cap;
+	else
+		need = PAGE_ALIGN(bytes);
 	limit = max_t(u64, need, APPLE_JPEG_CODED_LIMIT);
 
 	if (keep > need)
