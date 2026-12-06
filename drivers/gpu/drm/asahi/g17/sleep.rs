@@ -136,7 +136,11 @@ impl Hardware for Firmware {
         // A target without the bridge (the M5): its core gating, written once at probe, is
         // lost when a real sleep powers the domain off. Written again before the run bit.
         if enable && !self.bridge.enabled {
+            self.port.clear_m5_gating_cached();
             return self.bridge.regs.enable_g17_gating();
+        }
+        if !enable && !self.bridge.enabled {
+            let _ = self.port.release_m5_gating();
         }
         self.bridge.set_gating(enable)
     }

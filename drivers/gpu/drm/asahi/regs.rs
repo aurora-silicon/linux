@@ -739,14 +739,9 @@ impl G17Resources {
         Ok((&*sgx).as_view().try_read32(G17_HOST_IRQ_SUMMARY)? & G17_HOST_POWERED != 0)
     }
 
-    /// [`Self::submit_m5_work`] with core gating held off across the transaction, reading the
-    /// control back after each change, as macOS submits every M5 compute kick (hv2, hv12): the
-    /// advance then lands on cores that cannot be gated under it, and the doorbell that follows
-    /// finds it.
-    pub(crate) fn submit_m5_work_held(
-        &self,
-        submission: &crate::g17::fw::m5::queue::HardwareSubmission,
-    ) -> Result {
+    /// Holds M5 core power gating off and reads back `G17_GATING_CONTROL` so subsequent
+    /// host-port advances land on cores that cannot gate off under them.
+    pub(crate) fn hold_m5_gating_synced(&self) -> Result {
         if crate::g17::J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
@@ -755,11 +750,21 @@ impl G17Resources {
         let gating = view.try_read32(G17_GATING_CONTROL)?;
         view.try_write32(gating | G17_GATING_HOLD, G17_GATING_CONTROL)?;
         view.try_read32(G17_GATING_CONTROL)?;
-        let result = Self::write_m5_submission(&*sgx, submission);
+        Ok(())
+    }
+
+    /// Releases M5 core power gating hold and reads back `G17_GATING_CONTROL` so idle cores
+    /// resume dynamic power gating.
+    pub(crate) fn release_m5_gating_synced(&self) -> Result {
+        if crate::g17::J813_FORMS.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let sgx = self.sgx.try_access().ok_or(ENODEV)?;
+        let view = (&*sgx).as_view();
         let gating = view.try_read32(G17_GATING_CONTROL)?;
         view.try_write32(gating & !G17_GATING_HOLD, G17_GATING_CONTROL)?;
         view.try_read32(G17_GATING_CONTROL)?;
-        result
+        Ok(())
     }
 
     /// The M5 fault window, read for recovery evidence: the fault status, the MMU fault status
