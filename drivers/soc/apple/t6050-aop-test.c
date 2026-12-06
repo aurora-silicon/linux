@@ -302,6 +302,138 @@ static void t6050_aop_test_corrupt_ring_pointers_rejected(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, completion_done(&aop->wake_answered));
 }
 
+/* A published RX ring with corrupt bounds or header must return -EPROTO (not -ENODEV). */
+static void t6050_aop_test_corrupt_published_rx_ring_rejected(struct kunit *test)
+{
+	struct t6050_aop *aop = t6050_aop_test_alloc(test);
+	struct t6050_aop_ring *r = &aop->ring[0];
+	u64 msg = FIELD_PREP(AFK_TYPE, AFK_RING) |
+		  FIELD_PREP(AFK_RING_OLD_WPTR, 0) |
+		  FIELD_PREP(AFK_RING_NEW_WPTR, AFK_QE_SLOT);
+
+	t6050_aop_test_attach_rings(test, aop, AOP_EP_FIRST);
+	r->closed = true;
+	WRITE_ONCE(aop->wake_ep, AOP_EP_FIRST);
+
+	/* Corrupt published RX ring offset beyond buffer end. */
+	r->rx_off = r->size;
+	KUNIT_EXPECT_EQ(test, t6050_aop2_take(aop, AOP_EP_FIRST, 0, AFK_QE_SLOT), -EPROTO);
+	t6050_aop_recv(aop, AOP_EP_FIRST, msg);
+	KUNIT_EXPECT_TRUE(test, r->closed);
+	KUNIT_EXPECT_EQ(test, aop->wake_ep, AOP_EP_FIRST);
+	KUNIT_EXPECT_FALSE(test, completion_done(&aop->wake_answered));
+
+	/* Restore bounds, corrupt bufsz header inside the published RX ring. */
+	r->rx_off = AOP_TEST_RING_SIZE;
+	*(__le32 *)((u8 *)r->buf + r->rx_off) = cpu_to_le32(0);
+	KUNIT_EXPECT_EQ(test, t6050_aop2_take(aop, AOP_EP_FIRST, 0, AFK_QE_SLOT), -EPROTO);
+	t6050_aop_recv(aop, AOP_EP_FIRST, msg);
+	KUNIT_EXPECT_TRUE(test, r->closed);
+	KUNIT_EXPECT_EQ(test, aop->wake_ep, AOP_EP_FIRST);
+	KUNIT_EXPECT_FALSE(test, completion_done(&aop->wake_answered));
+
+	/* Without a buffer yet, rx_ready still falls back to -ENODEV. */
+	r->buf = NULL;
+	KUNIT_EXPECT_EQ(test, t6050_aop2_take(aop, AOP_EP_FIRST, 0, AFK_QE_SLOT), -ENODEV);
+}
+
+struct t6050_aop_reinit_ctx {
+	struct t6050_aop *aop;
+	u64 tx_a, tx_b;
+	u64 rx_a, rx_b;
+};
+
+static int t6050_aop_noop_send_stub(struct t6050_aop *aop, u8 ep, u64 message)
+{
+	return 0;
+}
+
+static int t6050_aop_reinit_writer_fn(void *data)
+{
+	struct t6050_aop_reinit_ctx *ctx = data;
+	bool alt = false;
+
+	while (!kthread_should_stop()) {
+		t6050_aop_recv(ctx->aop, AOP_EP_FIRST, alt ? ctx->tx_b : ctx->tx_a);
+		t6050_aop_recv(ctx->aop, AOP_EP_FIRST, alt ? ctx->rx_b : ctx->rx_a);
+		alt = !alt;
+		cond_resched();
+	}
+	return 0;
+}
+
+static void t6050_aop_test_stop_kthread(void *data);
+
+/*
+ * Concurrent AFK_INIT_TX / AFK_INIT_RX re-initialization must never expose a
+ * torn (off, size) pair to t6050_aop2_view_tx() or t6050_aop2_view_rx().
+ */
+static void t6050_aop_test_ring_reinit_no_torn_view(struct kunit *test)
+{
+	struct t6050_aop_reinit_ctx *ctx;
+	struct t6050_aop *aop = t6050_aop_test_alloc(test);
+	struct t6050_aop_ring *r = &aop->ring[0];
+	struct task_struct *task;
+	struct t6050_aop_view v;
+	u8 *buf;
+	int i;
+
+	/*
+	 * Two valid ring layouts inside a 0x600-byte buffer whose cross-pairs
+	 * are both invalid:
+	 *   Layout A: off=0x000, size=0x400 (bufsz=0x280, stride=0x80)
+	 *   Layout B: off=0x280, size=0x380 (bufsz=0x200, stride=0x80)
+	 * Torn (off=0x280, size=0x400) exceeds buffer (0x680 > 0x600);
+	 * torn (off=0x000, size=0x380) fails (size - bufsz) % 3 != 0.
+	 */
+	buf = kunit_kzalloc(test, 0x600, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	*(__le32 *)(buf + 0x000) = cpu_to_le32(0x280);
+	*(__le32 *)(buf + 0x280) = cpu_to_le32(0x200);
+	r->buf = buf;
+	r->size = 0x600;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->aop = aop;
+	ctx->tx_a = FIELD_PREP(AFK_TYPE, AFK_INIT_TX) |
+		    FIELD_PREP(AFK_RING_OFFSET, 0x000 >> AFK_BLOCK_SHIFT) |
+		    FIELD_PREP(AFK_RING_SIZE, 0x400 >> AFK_BLOCK_SHIFT);
+	ctx->tx_b = FIELD_PREP(AFK_TYPE, AFK_INIT_TX) |
+		    FIELD_PREP(AFK_RING_OFFSET, 0x280 >> AFK_BLOCK_SHIFT) |
+		    FIELD_PREP(AFK_RING_SIZE, 0x380 >> AFK_BLOCK_SHIFT);
+	ctx->rx_a = FIELD_PREP(AFK_TYPE, AFK_INIT_RX) |
+		    FIELD_PREP(AFK_RING_OFFSET, 0x000 >> AFK_BLOCK_SHIFT) |
+		    FIELD_PREP(AFK_RING_SIZE, 0x400 >> AFK_BLOCK_SHIFT);
+	ctx->rx_b = FIELD_PREP(AFK_TYPE, AFK_INIT_RX) |
+		    FIELD_PREP(AFK_RING_OFFSET, 0x280 >> AFK_BLOCK_SHIFT) |
+		    FIELD_PREP(AFK_RING_SIZE, 0x380 >> AFK_BLOCK_SHIFT);
+
+	kunit_activate_static_stub(test, t6050_aop2_send_msg,
+				   t6050_aop_noop_send_stub);
+
+	/* Publish layout A before starting concurrent re-init writer. */
+	t6050_aop_recv(aop, AOP_EP_FIRST, ctx->tx_a);
+	t6050_aop_recv(aop, AOP_EP_FIRST, ctx->rx_a);
+
+	task = kthread_create(t6050_aop_reinit_writer_fn, ctx, "aop-reinit-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, task);
+	get_task_struct(task);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  t6050_aop_test_stop_kthread,
+						  task),
+			0);
+	wake_up_process(task);
+
+	for (i = 0; i < 4000; i++) {
+		KUNIT_ASSERT_EQ(test, t6050_aop2_view_tx(aop, r, &v), 0);
+		KUNIT_ASSERT_EQ(test, t6050_aop2_view_rx(aop, r, &v), 0);
+		if (!(i & 63))
+			cond_resched();
+	}
+}
+
 /* The 8-bit wake answer code wraps cleanly from 0xff to 0x00. */
 static void t6050_aop_test_wake_code_wrap(struct kunit *test)
 {
@@ -472,6 +604,8 @@ static struct kunit_case t6050_aop_test_cases[] = {
 	KUNIT_CASE(t6050_aop_test_put_bounds),
 	KUNIT_CASE(t6050_aop_test_view_and_take_alignment),
 	KUNIT_CASE(t6050_aop_test_corrupt_ring_pointers_rejected),
+	KUNIT_CASE(t6050_aop_test_corrupt_published_rx_ring_rejected),
+	KUNIT_CASE(t6050_aop_test_ring_reinit_no_torn_view),
 	KUNIT_CASE(t6050_aop_test_wake_code_wrap),
 	KUNIT_CASE(t6050_aop_test_wake_handshake_race),
 	{}

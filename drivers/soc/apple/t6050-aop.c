@@ -119,7 +119,7 @@ struct t6050_aop {
 	/* Since a sleep's stop, until AP ON is answered after it */
 	bool asleep;
 	/* The wake: the endpoint whose answer is waited for, and the code that answers */
-	spinlock_t wake_lock;	/* serializes wake_ep, wake_seq, wake_answered, and ring[].closed */
+	spinlock_t wake_lock;	/* serializes wake state, ring[].closed, and ring init metadata */
 	struct completion wake_answered;
 	u32 wake_seq;
 	u8 wake_ep;
@@ -191,11 +191,14 @@ static void t6050_aop_getbuf(struct t6050_aop *aop, u8 ep, u64 msg)
 {
 	struct t6050_aop_ring *r = &aop->ring[ep - AOP_EP_FIRST];
 	size_t size = (size_t)FIELD_GET(AFK_GETBUF_SIZE, msg) << AFK_BLOCK_SHIFT;
+	unsigned long flags;
 	void *buf;
 	int ret;
 
 	/* Only this endpoint's messages, in order, change its buffer. */
+	spin_lock_irqsave(&aop->wake_lock, flags);
 	ret = t6050_aop_getbuf_claim(r, size);
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
 	if (ret < 0) {
 		dev_err_ratelimited(aop->dev, "endpoint %#x: no buffer for a %#zx byte GETBUF (has %#zx)\n",
 				    ep, size, r->buf ? r->size : 0);
@@ -237,25 +240,27 @@ static void t6050_aop_recv(void *cookie, u8 ep, u64 msg)
 	case AFK_GETBUF:
 		t6050_aop_getbuf(aop, ep, msg);
 		break;
-	case AFK_INIT_TX:
-		WRITE_ONCE(r->tx_ready, false);
-		/* Ensure readers observe tx_ready=false before updating ring bounds. */
-		smp_wmb();
+	case AFK_INIT_TX: {
+		unsigned long flags;
+
+		spin_lock_irqsave(&aop->wake_lock, flags);
 		r->tx_off = FIELD_GET(AFK_RING_OFFSET, msg) << AFK_BLOCK_SHIFT;
 		r->tx_size = FIELD_GET(AFK_RING_SIZE, msg) << AFK_BLOCK_SHIFT;
-		/* Pairs with t6050_aop2_view_tx(): publish bounds before tx_ready. */
-		smp_store_release(&r->tx_ready, true);
+		r->tx_ready = true;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
 		break;
-	case AFK_INIT_RX:
-		WRITE_ONCE(r->rx_ready, false);
-		/* Ensure readers observe rx_ready=false before updating ring bounds. */
-		smp_wmb();
+	}
+	case AFK_INIT_RX: {
+		unsigned long flags;
+
+		spin_lock_irqsave(&aop->wake_lock, flags);
 		r->rx_off = FIELD_GET(AFK_RING_OFFSET, msg) << AFK_BLOCK_SHIFT;
 		r->rx_size = FIELD_GET(AFK_RING_SIZE, msg) << AFK_BLOCK_SHIFT;
-		/* Pairs with t6050_aop2_view_rx(): publish bounds before rx_ready. */
-		smp_store_release(&r->rx_ready, true);
+		r->rx_ready = true;
+		spin_unlock_irqrestore(&aop->wake_lock, flags);
 		t6050_aop_send(aop, ep, FIELD_PREP(AFK_TYPE, AFK_START));
 		break;
+	}
 	case AFK_START_ACK: {
 		unsigned long flags;
 
@@ -330,20 +335,38 @@ static int t6050_aop2_view(struct t6050_aop_ring *r, u32 off, u32 size, bool rea
 	return 0;
 }
 
-static int t6050_aop2_view_tx(struct t6050_aop_ring *r, struct t6050_aop_view *v)
+static int t6050_aop2_view_tx(struct t6050_aop *aop, struct t6050_aop_ring *r,
+			      struct t6050_aop_view *v)
 {
-	/* Pairs with AFK_INIT_TX: observe tx_off and tx_size after tx_ready. */
-	if (!smp_load_acquire(&r->tx_ready))
-		return -EINVAL;
-	return t6050_aop2_view(r, r->tx_off, r->tx_size, true, v);
+	unsigned long flags;
+	u32 off, size;
+	bool ready;
+
+	spin_lock_irqsave(&aop->wake_lock, flags);
+	ready = r->tx_ready;
+	off = r->tx_off;
+	size = r->tx_size;
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
+	if (!ready)
+		return -ENODEV;
+	return t6050_aop2_view(r, off, size, true, v);
 }
 
-static int t6050_aop2_view_rx(struct t6050_aop_ring *r, struct t6050_aop_view *v)
+static int t6050_aop2_view_rx(struct t6050_aop *aop, struct t6050_aop_ring *r,
+			      struct t6050_aop_view *v)
 {
-	/* Pairs with AFK_INIT_RX: observe rx_off and rx_size after rx_ready. */
-	if (!smp_load_acquire(&r->rx_ready))
-		return -EINVAL;
-	return t6050_aop2_view(r, r->rx_off, r->rx_size, true, v);
+	unsigned long flags;
+	u32 off, size;
+	bool ready;
+
+	spin_lock_irqsave(&aop->wake_lock, flags);
+	ready = r->rx_ready;
+	off = r->rx_off;
+	size = r->rx_size;
+	spin_unlock_irqrestore(&aop->wake_lock, flags);
+	if (!ready)
+		return -ENODEV;
+	return t6050_aop2_view(r, off, size, true, v);
 }
 
 static u32 t6050_aop2_ptr(const struct t6050_aop_view *v, unsigned int which)
@@ -373,7 +396,7 @@ static int t6050_aop2_put(struct t6050_aop *aop, u8 ep, const u32 *msg, unsigned
 	if (ep < AOP_EP_FIRST || ep > AOP_EP_LAST || !len || len > AOP2_SLEEP_MSG_MAX)
 		return -EINVAL;
 	r = &aop->ring[ep - AOP_EP_FIRST];
-	ret = t6050_aop2_view_tx(r, &v);
+	ret = t6050_aop2_view_tx(aop, r, &v);
 	if (ret)
 		return ret;
 	dma_rmb();
@@ -430,7 +453,7 @@ static int t6050_aop2_rx_wptr(struct t6050_aop *aop, u8 ep)
 	struct t6050_aop_view v;
 	u32 wptr;
 
-	if (t6050_aop2_view_rx(r, &v))
+	if (t6050_aop2_view_rx(aop, r, &v))
 		return -EINVAL;
 	dma_rmb();
 	wptr = t6050_aop2_ptr(&v, AFK_PTR_WRITE);
@@ -468,8 +491,13 @@ static int t6050_aop2_take(struct t6050_aop *aop, u8 ep, u32 old, u32 new)
 	if (ep < AOP_EP_FIRST || ep > AOP_EP_LAST)
 		return -EINVAL;
 	r = &aop->ring[ep - AOP_EP_FIRST];
-	if (t6050_aop2_view_rx(r, &v))
-		return -ENODEV;
+	code = t6050_aop2_view_rx(aop, r, &v);
+	if (code) {
+		/* Pairs with t6050_aop_getbuf(): check if a ring buffer exists. */
+		if (code == -ENODEV || !smp_load_acquire(&r->buf))
+			return -ENODEV;
+		return -EPROTO;
+	}
 	if (old >= v.bufsz || new >= v.bufsz || (old & 3) || (new & 3))
 		return -EPROTO;
 	if (old == new)
