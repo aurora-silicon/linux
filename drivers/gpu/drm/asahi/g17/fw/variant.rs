@@ -36,6 +36,20 @@ pub(crate) enum InitGraph {
     V25G83,
 }
 
+/// The InitData layouts of an M5 firmware build ([`super::m5::initdata`]). A build names its
+/// layouts; the M5 graph builds them, and a build that names none is refused.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum M5Layouts {
+    /// The 26A428 graph: version word 0x0c8e_0339_8728_04c0 and its allocation sizes.
+    V26A428,
+    /// The 27.2 (26B123) graph: version word 0x0c8e_4339_8728_04c0, a larger power policy
+    /// (0x12728) and status config (0x790), the 26A428 HW data.
+    V26B123,
+    /// The 27.3 beta 1 (26C5035r) graph: 26B123's, the same version word included, with a HW
+    /// data word inserted at 0x2720. Only the firmware's identity tells it from 26B123.
+    V26C5035,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QueueRegistration {
     Firmware,
@@ -58,7 +72,8 @@ pub(crate) struct Variant {
     /// Host words of a queue's pointer block.
     pub(crate) pointers: PointerLayout,
     pub(crate) registration: QueueRegistration,
-    /// Render kick entries may name an MCache table.
+    /// Kick entries may name an MCache table: compute kicks name their write
+    /// ranges in it, fragment kicks none.
     pub(crate) mcache: bool,
     /// Renders may set the few-primitives auxiliary framebuffer flag.
     pub(crate) few_primitives: bool,
@@ -84,6 +99,9 @@ pub(crate) struct Variant {
     pub(crate) programs: super::render::RegisterPrograms,
     /// Use 0x1c890 = 1, 0x1c918 = 0 in V25G83-format tiling arrays (device/build policy).
     pub(crate) ta_mode_1: bool,
+    /// The normal maximum of a G17P tiler heap in blocks, which bounds host growth and the
+    /// firmware's own (device/build policy).
+    pub(crate) tvb_normal_blocks: usize,
     pub(crate) compute: super::compute::ComputeProgram,
     pub(crate) opening_record: bool,
     pub(crate) split_firmware_area: bool,
@@ -96,18 +114,21 @@ pub(crate) struct Variant {
     /// work. The bare-metal M5 firmware powers the cores for work by its own policy: under a
     /// hold, the M5 Ultra's core-power witness reads unpowered until the hold is released.
     pub(crate) registration_power_hold: bool,
+    /// The InitData layouts the M5 graph must build for this firmware; `None` off M5.
+    pub(crate) m5_layouts: Option<M5Layouts>,
     /// A context takes its render pool identity when it is created, not at its first render,
     /// so that identities held by render graphs kept until the firmware stops refuse new
     /// contexts with an error instead of failing a context's first render. Set for the A18
-    /// Pro and M4 Max (`25G83`/`26B123`); M4 Pro and M4 Max `25F84` keep the first-render
-    /// claim until tested on that hardware.
+    /// Pro, M4 Pro and M4 Max `25G83` and M4 Max `26B123`; `25F84` keeps the first-render
+    /// claim until tested on that firmware.
     pub(crate) render_id_at_create: bool,
     /// Cached descriptor storage, queue records and queue configuration that come back
     /// after their owner's release was consumed are reused once the firmware has consumed
     /// every control record published before they came back, not only after a later one.
-    /// Set for the A18 Pro. Elsewhere they keep the stricter fence of 34b438de, which fixed
-    /// an M4 Pro crash on a recycled work state; extending this needs a create/destroy-heavy
-    /// queue test on that hardware.
+    /// Set for the A18 Pro, the M4 Pro 25G83 (measured with create/destroy-heavy queue
+    /// churn on the J616s), and T6041 26B123 (measured on the J616c). 25F84 keeps the
+    /// stricter fence of 34b438de, which fixed an M4 Pro crash on a recycled work state,
+    /// until measured there.
     pub(crate) objects_after_release: bool,
     /// What the firmware reports in its statistics ring beyond utilisation
     /// ([`crate::g17::telemetry::Protocol`]).
@@ -159,12 +180,14 @@ pub(crate) const V26A428: Variant = Variant {
     lead_commands: false,
     programs: super::render::RegisterPrograms::G17P,
     ta_mode_1: false,
+    tvb_normal_blocks: super::buffer::NORMAL_MAX_BLOCKS,
     compute: super::compute::ComputeProgram::G17P,
     opening_record: true,
     split_firmware_area: false,
     v26b123: false,
     m5_commands: false,
     registration_power_hold: true,
+    m5_layouts: None,
     render_id_at_create: true,
     objects_after_release: true,
     telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_16MS,
@@ -189,8 +212,9 @@ pub(crate) const V25G83: Variant = Variant {
     mcache: false,
     // A fragment stage with the few-primitives flag hangs.
     few_primitives: false,
-    // Not measured on this firmware.
-    render_stage_prefixes: false,
+    // Tiling and fragment kicks wait on their own prefixes, as on the A18 Pro. Measured on the
+    // M4 Max 25G83 build (ec3ced95) and on the M4 Pro (J616s).
+    render_stage_prefixes: true,
     ray_traversal: true,
     // Not measured on this firmware.
     traversal_exclusion: false,
@@ -201,15 +225,21 @@ pub(crate) const V25G83: Variant = Variant {
     lead_commands: true,
     programs: super::render::RegisterPrograms::V25G83,
     ta_mode_1: false,
+    tvb_normal_blocks: super::buffer::NORMAL_MAX_BLOCKS,
     compute: super::compute::ComputeProgram::G17P,
     opening_record: true,
     split_firmware_area: false,
     v26b123: false,
     m5_commands: false,
     registration_power_hold: true,
-    render_id_at_create: false,
-    objects_after_release: false,
-    telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+    m5_layouts: None,
+    // Host policy: take the render pool identity at context creation. On for the M4 Max
+    // 25G83 build since ec3ced95 and measured on the M4 Pro (J616s).
+    render_id_at_create: true,
+    objects_after_release: true,
+    // Pstate reports (tags 0x19/0x1b) and 8 ms timestamped utilisation records (tag 0x13),
+    // measured on T6040 (J616s) and T6041.
+    telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
 };
 
 /// The 26A428 firmware of the M5 GPUs, which runs the M5 protocol (the M5 graph, queues and
@@ -220,10 +250,24 @@ pub(crate) const V26A428_M5: Variant = Variant {
     traversal_exclusion: false,
     render_ray_query: false,
     registration_power_hold: false,
+    m5_layouts: Some(M5Layouts::V26A428),
     render_id_at_create: false,
     objects_after_release: false,
     telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     ..V26A428
+};
+
+/// The 27.2 M5 firmware (26B123): the 26A428 M5 protocol with the 26B123 InitData layouts.
+pub(crate) const V26B123_M5: Variant = Variant {
+    m5_layouts: Some(M5Layouts::V26B123),
+    ..V26A428_M5
+};
+
+/// The 27.3 beta 1 M5 firmware (26C5035r): the 26A428 M5 protocol with the 26C5035r InitData
+/// layouts and PSTATE_8MS telemetry.
+pub(crate) const V26C5035_M5: Variant = Variant {
+    m5_layouts: Some(M5Layouts::V26C5035),
+    ..V26A428_M5
 };
 
 pub(crate) const V25F84: Variant = Variant {
@@ -232,6 +276,12 @@ pub(crate) const V25F84: Variant = Variant {
     compute: super::compute::ComputeProgram::V25F84,
     opening_record: false,
     split_firmware_area: true,
+    // Not measured on 25F84.
+    render_stage_prefixes: false,
+    render_id_at_create: false,
+    objects_after_release: false,
+    // Not measured on 25F84.
+    telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     ..V25G83
 };
 
@@ -239,6 +289,11 @@ pub(crate) const V25F84: Variant = Variant {
 pub(crate) const V26B123: Variant = Variant {
     split_firmware_area: false,
     v26b123: true,
+    // Measured on 32-core J616c (26B123): staged renders, create/destroy queue churn,
+    // and PSTATE_8MS (tags 0x13/0x19/0x1b, with tag-32 statistics admission).
+    render_stage_prefixes: true,
+    objects_after_release: true,
+    telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     ..V25F84
 };
 

@@ -16,7 +16,88 @@ struct hwx_range {
 	u64 start, size;
 };
 
+/*
+ * What differs between the targets of this container form. H14 objects
+ * (@slot_table) carry a 0x890-byte program descriptor whose BAR slot table
+ * names the constants, the scratch and every surface
+ * (hwx_program_slot_table()), open their task stream with 0, keep their
+ * constants in __TEXT/__const (@no_kernel_segment), leave the __TEXT flags
+ * zero beside a __DATA scratch segment (@zero_scratch_text_flags) and write
+ * the H14 register image.
+ */
+struct hwx_target {
+	u32 subtype;
+	u32 linear, mixed;
+	unsigned int header_words;
+	u32 trailer_bar;
+	bool (*register_valid)(u32 word);
+	bool has_perf_record;
+	bool allow_zero_prologue;
+	bool require_tight_end;
+	bool allow_stabs_note;
+	bool allow_slot5_table;
+	bool allow_zero_scratch_text_flags;
+	bool zero_scratch_text_flags;
+	bool no_kernel_segment;
+	bool slot_table;
+};
+
+static const struct hwx_target *hwx_target(u32 subtype)
+{
+	static const struct hwx_target targets[] = {
+		{
+			.subtype = ANE_HWX_SUBTYPE_H14,
+			.linear = 0x890,
+			.header_words = 8,
+			.trailer_bar = 3,
+			.register_valid = ane_h14_register_valid,
+			.zero_scratch_text_flags = true,
+			.no_kernel_segment = true,
+			.slot_table = true,
+		},
+		{
+			.subtype = ANE_HWX_SUBTYPE_H15,
+			.linear = 0x890,
+			.mixed = 0x8b0,
+			.header_words = 8,
+			.trailer_bar = 5,
+			.register_valid = ane_h16_register_valid,
+			.allow_zero_prologue = true,
+		},
+		{
+			.subtype = ANE_HWX_SUBTYPE_H16,
+			.linear = 0x8a0,
+			.mixed = 0x8c0,
+			.header_words = 9,
+			.trailer_bar = 4,
+			.register_valid = ane_h16_register_valid,
+			.has_perf_record = true,
+			.require_tight_end = true,
+		},
+		{
+			.subtype = ANE_HWX_SUBTYPE_H17,
+			.linear = 0x8a0,
+			.mixed = 0x8c0,
+			.header_words = 9,
+			.trailer_bar = 4,
+			.register_valid = ane_h16_register_valid,
+			.has_perf_record = true,
+			.allow_zero_prologue = true,
+			.allow_stabs_note = true,
+			.allow_slot5_table = true,
+			.allow_zero_scratch_text_flags = true,
+		},
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(targets); i++)
+		if (targets[i].subtype == subtype)
+			return &targets[i];
+	return NULL;
+}
+
 struct hwx_parser {
+	const struct hwx_target *target;
 	const u8 *bytes;
 	size_t size, command_end;
 	struct ane_h16_hwx info;
@@ -115,16 +196,21 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 	/*
 	 * __TEXT is SG_NORELOC (4) beside a scratch segment in the MobileNet program; Apple's
 	 * zin_ane_compiler 10.205 marks it 0 there too on H17 (relocations are checked below).
+	 * H14 objects leave it 0 beside the scratch.
 	 */
 	flags = get_unaligned_le32(c + 68);
-	if (text && p->info.subtype == ANE_HWX_SUBTYPE_H17 && p->info.scratch.size) {
+	if (text && p->target->allow_zero_scratch_text_flags && p->info.scratch.size) {
 		if (flags != 4 && flags)
+			return -ENOEXEC;
+	} else if (text && p->target->zero_scratch_text_flags) {
+		if (flags)
 			return -ENOEXEC;
 	} else if (flags != (surface ? 6 : text ? (p->info.scratch.size ? 4 : 0) : 4)) {
 		return -ENOEXEC;
 	}
 	if ((text && (prot != 5 || nsects != 2 || p->info.text.size)) ||
-	    (kernel && (prot != 1 || nsects != 1 || p->info.kernel.size)) ||
+	    (kernel && (p->target->no_kernel_segment || prot != 1 || nsects != 1 ||
+			p->info.kernel.size)) ||
 	    (scratch && (prot != 3 || p->info.scratch.size)) ||
 	    (surface && (prot < 1 || prot > 2 ||
 			 p->info.surface_count == ANE_H16_SURFACES)))
@@ -214,18 +300,176 @@ static int hwx_segment(struct hwx_parser *p, const u8 *c, u32 length)
 	return 0;
 }
 
-static int hwx_program(struct hwx_parser *p)
+u64 ane_h16_hwx_slot_base(const struct ane_h16_hwx *info, const void *descriptor, u32 slot)
 {
+	if (!info || !descriptor || slot >= ANE_HWX_BAR_SLOTS)
+		return 0;
+	return get_unaligned_le64((const u8 *)descriptor + 0x10 * (slot + 1));
+}
+EXPORT_SYMBOL_GPL(ane_h16_hwx_slot_base);
+
+/*
+ * The BAR slot table of the H14 descriptor: slot s takes its base from the
+ * qword at +0x10 * (s + 1), as on H16. Slot 0 is the text, slot 1 the
+ * __TEXT/__const coefficients, slot 2 is empty, slot 3 the __DATA scratch
+ * (linked programs read and write it, 0 without one), and from slot 4 come
+ * the first input, the output, then the other inputs, in segment order.
+ */
+static u64 hwx_slot_table_base(const struct ane_h16_hwx *info, u32 slot)
+{
+	u32 i, inputs = 0, want;
+
+	if (slot == 0)
+		return info->text.vm;
+	if (slot == 1)
+		return info->constants.vm;
+	if (slot == 3)
+		return info->scratch.size ? info->scratch.vm : 0;
+	if (slot < 4 || slot >= 4 + info->surface_count)
+		return 0;
+	if (slot == 5) {
+		for (i = 0; i < info->surface_count; i++)
+			if (info->surfaces[i].direction == 2)
+				return info->surfaces[i].section.vm;
+		return 0;
+	}
+	want = slot == 4 ? 0 : slot - 5;
+	for (i = 0; i < info->surface_count; i++) {
+		if (info->surfaces[i].direction != 1)
+			continue;
+		if (inputs++ == want)
+			return info->surfaces[i].section.vm;
+	}
+	return 0;
+}
+
+/*
+ * Every relocated record of a slot-table stream must name a slot that binds
+ * a region: the coefficients, the scratch or a surface, never the text
+ * (slot 0) or an empty slot.
+ */
+static int hwx_slot_table_records(const struct hwx_parser *p)
+{
+	const u8 *text = p->bytes + p->info.text.offset;
+	const u8 *c = p->bytes + p->info.program_offset;
+	struct ane_hx_task t;
+	size_t pos = 16, rec;
+	u32 h, slot;
+	int ret;
+
+	while (pos < p->info.text.size) {
+		ret = ane_hx_task_frame(text, p->info.text.size, pos,
+					p->info.task_header_words, &t);
+		if (ret < 0)
+			return ret;
+		pos = t.next;
+		if (!ret)
+			continue;
+		for (rec = t.rec; rec < t.end; rec += 4 + ane_hx_record_count(h) * 4) {
+			h = get_unaligned_le32(text + rec);
+			slot = (h >> 23) & 0x3f;
+			if (!(h & BIT(31)) && (h & BIT(29)) &&
+			    (!slot || !ane_h16_hwx_slot_base(&p->info, c, slot)))
+				return -ENOEXEC;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The slot-table (H14) program descriptor, one length (@linear): the text
+ * base, the BAR slot table (hwx_slot_table_base(), every qword pinned), the
+ * task stream extent, two compiler hints (+0x858 and the work hint at
+ * +0x880) bounded like the H16 work hint, and the fixed trailer: one record
+ * naming BAR @trailer_bar, then the function name "main". Every other byte
+ * is zero. The stream opens with 0. No custom BAR record comes from this
+ * form (ane_h16_custom_bars()).
+ */
+static int hwx_program_slot_table(struct hwx_parser *p)
+{
+	static const u16 cells[] = {
+		0, 4, 8, 0xc, 0x810, 0x814, 0x820, 0x824, 0x830, 0x838, 0x83c,
+		0x844, 0x848, 0x858, 0x860, 0x880,
+	};
+	const struct hwx_target *t = p->target;
 	const u8 *c = p->bytes + p->info.program_offset;
 	struct ane_h16_hwx *info = &p->info;
-	u32 length = get_unaligned_le32(c + 4), records, record_limit, table, i;
+	u32 length = get_unaligned_le32(c + 4), records, record_limit, i;
+	u64 work_limit = 0;
+	u8 *expected;
+	int ret = -ENOEXEC;
+
+	/* The word at +0xc is 0x222, as in the H16 0x8a0 form, not length / 4 - 6. */
+	if (length != t->linear || get_unaligned_le32(c + 0xc) != 0x222 ||
+	    get_unaligned_le64(c + 0x810) != info->text.vm ||
+	    get_unaligned_le32(c + 0x820) != 4 ||
+	    (u64)get_unaligned_le32(c + 0x824) * 4 != info->text.size ||
+	    get_unaligned_le32(c + 0x838) != U32_MAX ||
+	    get_unaligned_le32(c + 0x83c) != U32_MAX ||
+	    get_unaligned_le32(c + 0x844) != 0xffff ||
+	    get_unaligned_le32(c + 0x848) != length - 8)
+		return -ENOEXEC;
+	for (i = 0; i < info->surface_count; i++)
+		work_limit += info->surfaces[i].allocation;
+	if (get_unaligned_le32(c + 0x858) > work_limit ||
+	    get_unaligned_le32(c + length - 16) > work_limit)
+		return -ENOEXEC;
+	records = get_unaligned_le32(c + 0x860);
+	info->tasks = get_unaligned_le32(c + 0x830);
+
+	expected = kzalloc(length, GFP_KERNEL);
+	if (!expected)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(cells); i++)
+		memcpy(expected + cells[i], c + cells[i], 4);
+	for (i = 0; i < 4 + info->surface_count; i++)
+		put_unaligned_le64(hwx_slot_table_base(info, i), expected + 0x10 * (i + 1));
+	put_unaligned_le32(t->trailer_bar, expected + 0x868);
+	put_unaligned_le32(1, expected + 0x870);
+	put_unaligned_le32(9, expected + 0x878);
+	put_unaligned_le32(8, expected + 0x87c);
+	memcpy(expected + length - 8, "main", 5);
+	if (!memcmp(c, expected, length)) {
+		ret = ane_hx_task_stream_check(p->bytes + info->text.offset, info->text.size,
+					       info->tasks, 0, info->task_header_words,
+					       t->register_valid, &record_limit, NULL);
+		/* This compiler hint need not equal the encoded record count. */
+		if (!ret && (!records || records > record_limit))
+			ret = -ENOEXEC;
+		if (!ret)
+			ret = hwx_slot_table_records(p);
+	}
+	kfree(expected);
+	return ret;
+}
+
+/*
+ * The fp32 trailer word at +0x880 (+0x8a0 with scratch) is 10000.0f in HWX
+ * from ANECompiler 10.205 and mil-hwx-compiler, and 1000.0f in H16 and H17
+ * HWX from ANECompiler 10.302 (macOS 27.3). Both load; any other value is
+ * refused.
+ */
+static u32 hwx_trailer_value(const u8 *c, u32 offset)
+{
+	u32 value = get_unaligned_le32(c + offset);
+
+	return value == 0x447a0000 ? value : 0x461c4000;
+}
+
+static int hwx_program(struct hwx_parser *p)
+{
+	const struct hwx_target *t = p->target;
+	const u8 *c = p->bytes + p->info.program_offset;
+	struct ane_h16_hwx *info = &p->info;
+	u32 length = get_unaligned_le32(c + 4), records, record_limit, table, i, off, count;
 	u32 prologue = 1;
 	size_t final_end = 0;
 	u64 work_limit = 0;
-	bool mixed = length == 0x8c0;
+	bool mixed = length == t->mixed;
 
-	/* H17 streams open with 0 (linked programs) or 1 (Apple's matmul and add output). */
-	if (info->subtype == ANE_HWX_SUBTYPE_H17 && info->text.size >= 4 &&
+	if (t->slot_table)
+		return hwx_program_slot_table(p);
+	if (t->allow_zero_prologue && info->text.size >= 4 &&
 	    !get_unaligned_le32(p->bytes + info->text.offset))
 		prologue = 0;
 	/* Nonzero cells only; every other byte is checked below. */
@@ -237,9 +481,9 @@ static int hwx_program(struct hwx_parser *p)
 	u8 *expected;
 	int ret = -ENOEXEC;
 
-	if (length != 0x8a0 && !mixed)
+	if (length != t->linear && !mixed)
 		return -ENOEXEC;
-	if (get_unaligned_le32(c + 0xc) != (mixed ? 0x22a : 0x222) ||
+	if (get_unaligned_le32(c + 0xc) != length / 4 - 6 ||
 	    get_unaligned_le64(c + 0x10) != info->text.vm ||
 	    get_unaligned_le64(c + 0x810) != info->text.vm ||
 	    get_unaligned_le64(c + 0x20) != info->constants.vm ||
@@ -248,7 +492,7 @@ static int hwx_program(struct hwx_parser *p)
 	    get_unaligned_le32(c + 0x838) != U32_MAX ||
 	    get_unaligned_le32(c + 0x83c) != U32_MAX ||
 	    get_unaligned_le32(c + 0x844) != 0xffff ||
-	    get_unaligned_le32(c + 0x848) != (mixed ? 0x8b8 : 0x898))
+	    get_unaligned_le32(c + 0x848) != length - 8)
 		return -ENOEXEC;
 	records = get_unaligned_le32(c + 0x860);
 	info->tasks = get_unaligned_le32(c + 0x830);
@@ -268,7 +512,7 @@ static int hwx_program(struct hwx_parser *p)
 	 * kernel fill consecutive slots from slot 6 (+0x70); Apple's zin_ane_compiler 10.205
 	 * starts the same run at slot 5 (+0x60) on H17, the task stream naming slots 5, 6, 7.
 	 */
-	table = info->subtype == ANE_HWX_SUBTYPE_H17 && get_unaligned_le64(c + 0x60) ? 0x60 : 0x70;
+	table = t->allow_slot5_table && get_unaligned_le64(c + 0x60) ? 0x60 : 0x70;
 	for (i = 0; i < 5; i++) {
 		u64 base = i < info->surface_count ? info->surfaces[i].section.vm :
 			   i == info->surface_count ? info->kernel.vm : 0;
@@ -284,7 +528,7 @@ static int hwx_program(struct hwx_parser *p)
 	 */
 	for (i = 0; i < info->surface_count; i++)
 		work_limit += info->surfaces[i].allocation;
-	if (get_unaligned_le32(c + (mixed ? 0x8b0 : 0x890)) > work_limit)
+	if (get_unaligned_le32(c + length - 16) > work_limit)
 		return -ENOEXEC;
 
 	/* Construct the exact fixed trailer and reserved-space expectation. */
@@ -295,29 +539,36 @@ static int hwx_program(struct hwx_parser *p)
 		memcpy(expected + common[i], c + common[i], 4);
 	for (i = 0; i < 5; i++)
 		memcpy(expected + table + i * 16, c + table + i * 16, 8);
-	put_unaligned_le32(4, expected + 0x868);
-	put_unaligned_le32(mixed ? 4 : 2, expected + 0x870);
-	put_unaligned_le32(mixed ? 2 : 7, expected + 0x878);
-	put_unaligned_le32(8, expected + 0x87c);
-	put_unaligned_le32(mixed ? get_unaligned_le32(c + 0x858) : 0x461c4000,
-			   expected + 0x880);
-	put_unaligned_le32(mixed ? 3 : 9, expected + 0x888);
-	put_unaligned_le32(8, expected + 0x88c);
+	count = 1 + (mixed ? 2 : 0) + (t->has_perf_record ? 1 : 0);
+	put_unaligned_le32(t->trailer_bar, expected + 0x868);
+	put_unaligned_le32(count, expected + 0x870);
+	off = 0x878;
 	if (mixed) {
-		put_unaligned_le32(0x08020004, expected + 0x890);
-		put_unaligned_le32(8, expected + 0x894);
-		put_unaligned_le32(7, expected + 0x898);
-		put_unaligned_le32(8, expected + 0x89c);
-		put_unaligned_le32(0x461c4000, expected + 0x8a0);
-		put_unaligned_le32(9, expected + 0x8a8);
-		put_unaligned_le32(8, expected + 0x8ac);
+		put_unaligned_le32(2, expected + off);
+		put_unaligned_le32(8, expected + off + 4);
+		put_unaligned_le32(get_unaligned_le32(c + 0x858), expected + off + 8);
+		off += 16;
+		put_unaligned_le32(3, expected + off);
+		put_unaligned_le32(8, expected + off + 4);
+		put_unaligned_le32(0x08020004, expected + off + 8);
+		put_unaligned_le32(8, expected + off + 12);
+		off += 16;
 	}
-	memcpy(expected + (mixed ? 0x8b0 : 0x890), c + (mixed ? 0x8b0 : 0x890), 4);
-	memcpy(expected + (mixed ? 0x8b8 : 0x898), "main", 5);
+	if (t->has_perf_record) {
+		put_unaligned_le32(7, expected + off);
+		put_unaligned_le32(8, expected + off + 4);
+		put_unaligned_le32(hwx_trailer_value(c, off + 8), expected + off + 8);
+		off += 16;
+	}
+	put_unaligned_le32(9, expected + off);
+	put_unaligned_le32(8, expected + off + 4);
+	memcpy(expected + off + 8, c + off + 8, 4);
+	off += 16;
+	memcpy(expected + off, "main", 5);
 	if (!memcmp(c, expected, length)) {
-		ret = ane_hx_task_stream_validate_limit(p->bytes + info->text.offset,
-							info->text.size, info->tasks, prologue,
-							&record_limit, &final_end);
+		ret = ane_hx_task_stream_check(p->bytes + info->text.offset, info->text.size,
+					       info->tasks, prologue, info->task_header_words,
+					       t->register_valid, &record_limit, &final_end);
 		/* This compiler hint need not equal the encoded record count. */
 		if (!ret && (!records || records > record_limit))
 			ret = -ENOEXEC;
@@ -326,8 +577,7 @@ static int hwx_program(struct hwx_parser *p)
 		 * zero blocks after it leave the engine armed, and the next
 		 * EXECUTE on the device times out.
 		 */
-		if (!ret && info->subtype == ANE_HWX_SUBTYPE_H16 &&
-		    final_end != info->text.size)
+		if (!ret && t->require_tight_end && final_end != info->text.size)
 			ret = -ENOEXEC;
 	}
 	kfree(expected);
@@ -480,7 +730,7 @@ static int hwx_symbols(struct hwx_parser *p)
 		 * n_desc holds the stabs type number. They name no address; their strings are
 		 * still checked below.
 		 */
-		bool h17 = p->info.subtype == ANE_HWX_SUBTYPE_H17;
+		bool h17 = p->target->allow_stabs_note;
 		bool stab = h17 && (s[4] == 0x20 || s[4] == 0x80);
 
 		if (strx >= p->strsize ||
@@ -525,37 +775,30 @@ static int hwx_symbols(struct hwx_parser *p)
 static bool hwx_relocations_in_payload(const struct hwx_parser *p, unsigned long *sites)
 {
 	const u8 *text = p->bytes + p->info.text.offset;
-	size_t pos = 16;
+	struct ane_hx_task t;
+	size_t pos = 16, record;
+	u32 count;
+	int ret;
 
 	while (pos < p->info.text.size) {
-		u32 words = (get_unaligned_le32(text + pos) >> 16) & 0x7ff;
-		size_t end, record;
-
-		if (!words) {
-			pos += 16;
+		ret = ane_hx_task_frame(text, p->info.text.size, pos,
+					p->info.task_header_words, &t);
+		if (ret < 0)
+			return false;
+		pos = t.next;
+		if (!ret)
 			continue;
+		for (record = t.rec; record < t.end; record += 4 + count * 4) {
+			count = ane_hx_record_count(get_unaligned_le32(text + record));
+			bitmap_clear(sites, record / 4 + 1, count);
 		}
-		end = pos + words * 4;
-		record = pos + 9 * 4;
-		if ((get_unaligned_le32(text + pos + 8 * 4) & 3) == 3)
-			record += 4;
-		while (record < end) {
-			u32 header = get_unaligned_le32(text + record);
-			u32 count = header & BIT(31) ?
-				1 + hweight32((header >> 15) & 0xffff) :
-				1 + ((header >> 15) & 0x3f);
-
-			record += 4;
-			bitmap_clear(sites, record / 4, count);
-			record += count * 4;
-		}
-		pos = ALIGN(end, 16);
 	}
 	return bitmap_empty(sites, p->info.text.size / 4);
 }
 
 int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *info)
 {
+	const struct hwx_target *target;
 	struct hwx_parser *p;
 	const void *relocations;
 	const u8 *c = bytes;
@@ -566,10 +809,11 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 
 	if (!c || !info || size < 32 || size > ANE_H16_HWX_MAX ||
 	    get_unaligned_le32(c) != 0xbeefface || get_unaligned_le32(c + 4) != 0x80 ||
-	    (get_unaligned_le32(c + 8) != ANE_HWX_SUBTYPE_H16 &&
-	     get_unaligned_le32(c + 8) != ANE_HWX_SUBTYPE_H17) ||
 	    get_unaligned_le32(c + 12) != 2 ||
 	    get_unaligned_le32(c + 24) != 0x200000 || get_unaligned_le32(c + 28))
+		return -ENOEXEC;
+	target = hwx_target(get_unaligned_le32(c + 8));
+	if (!target)
 		return -ENOEXEC;
 	count = get_unaligned_le32(c + 16);
 	length = get_unaligned_le32(c + 20);
@@ -578,10 +822,13 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 	p = kzalloc_obj(*p);
 	if (!p)
 		return -ENOMEM;
+	p->target = target;
 	p->bytes = bytes;
 	p->size = size;
 	p->command_end = 32 + (size_t)length;
-	p->info.subtype = get_unaligned_le32(p->bytes + 8);
+	p->info.subtype = target->subtype;
+	p->info.task_header_words = target->header_words;
+	p->info.slot_table = target->slot_table;
 	for (i = 0; i < count; i++) {
 		u32 cmd, len;
 
@@ -615,7 +862,8 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 					goto invalid;
 				p->tensors[p->tensor_count++] = pos;
 			} else if (get_unaligned_le32(c + 8) == 4) {
-				if (p->info.program_offset || (len != 0x8a0 && len != 0x8c0))
+				if (p->info.program_offset ||
+				    (len != p->target->linear && len != p->target->mixed))
 					goto invalid;
 				p->info.program_offset = pos;
 			} else {
@@ -644,7 +892,7 @@ int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *inf
 			 * LC_NOTE: zin_ane_compiler 10.205 (H17) records its runtime version
 			 * inline, offset 40 into this command, 4 bytes. It maps nothing.
 			 */
-			if (p->info.subtype != ANE_HWX_SUBTYPE_H17 || p->note || len != 48 ||
+			if (!p->target->allow_stabs_note || p->note || len != 48 ||
 			    !hwx_name(c + 8, "rt.version") || get_unaligned_le64(c + 24) != 40 ||
 			    get_unaligned_le64(c + 32) != 4 || !hwx_zero(c, 44, len))
 				goto invalid;
@@ -742,6 +990,8 @@ EXPORT_SYMBOL_GPL(ane_h16_hwx_snapshot_create);
  * section list or resource IDs can substitute for this original container.
  * Callers supply an empty destination and retain it until all firmware
  * references end; importing alone grants no process or execution authority.
+ * The copy is charged to the caller's memory cgroup for as long as it lives,
+ * a loaded program's lifetime included.
  */
 int ane_h16_hwx_snapshot_from_user(const void __user *bytes, u64 size,
 				   struct ane_h16_hwx_snapshot *snapshot)
@@ -752,9 +1002,13 @@ int ane_h16_hwx_snapshot_from_user(const void __user *bytes, u64 size,
 		return -EINVAL;
 	if (snapshot->bytes)
 		return -EBUSY;
-	copy.bytes = vmemdup_user(bytes, size);
-	if (IS_ERR(copy.bytes))
-		return PTR_ERR(copy.bytes);
+	copy.bytes = kvmalloc(size, GFP_USER | __GFP_ACCOUNT | __GFP_NOWARN);
+	if (!copy.bytes)
+		return -ENOMEM;
+	if (copy_from_user(copy.bytes, bytes, size)) {
+		kvfree(copy.bytes);
+		return -EFAULT;
+	}
 	copy.size = size;
 	return hwx_snapshot_finish(&copy, snapshot);
 }

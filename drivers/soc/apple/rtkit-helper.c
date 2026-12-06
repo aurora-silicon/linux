@@ -16,9 +16,14 @@
 #include <linux/pm_wakeup.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/rtkit-helper.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
+
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
 
 #define APPLE_ASC_CPU_CONTROL		0x44
 #define APPLE_ASC_CPU_CONTROL_RUN	BIT(4)
@@ -40,6 +45,8 @@ struct apple_rtkit_helper {
 	 * it does not list must not replace storage the firmware still owns.
 	 */
 	bool strict_buffers;
+	/* Adopted buffers include reserved DRAM regions outside on-chip SRAM. */
+	bool dram_buffers;
 	/* The AP idle notice waits for .suspend_late, after the HID host's packets */
 	bool idle_late;
 	/* The firmware was told the AP is going to sleep. */
@@ -126,6 +133,11 @@ static void apple_rtkit_helper_release(void *rtk)
 	apple_rtkit_free_retaining_buffers(rtk);
 }
 
+static void apple_rtkit_helper_release_slp_ddr(void *unused)
+{
+	apple_sleep_coproc_slp_ddr(false);
+}
+
 /*
  * MTP firmware cannot always be restarted once it has been taken to QUIESCED
  * or SLEEP, so a boot stage that used it hands the session over running. It
@@ -185,6 +197,32 @@ static bool apple_rtkit_helper_reserved(struct device_node *np,
 	return false;
 }
 
+/*
+ * The MTPs whose live handoff uses the retained form: the boot loader always
+ * publishes the buffer inventory with the session, and no buffer may be
+ * allocated after adoption. That form belongs to the MTP firmware, so it is
+ * keyed on the MTP's compatible: every T8132 MTP and every T6040/T6041 MTP
+ * (both use apple,t6041-mtp), whichever board it sits in. The boot loader
+ * picks the form by the same compatibles.
+ */
+static bool apple_rtkit_helper_retained_mtp(struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t8132-mtp") ||
+	       of_device_is_compatible(np, "apple,t6041-mtp");
+}
+
+static void __iomem *apple_rtkit_helper_map_dram(struct apple_rtkit_helper *helper,
+						 const struct resource *res)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_map_dram, helper, res);
+#endif
+	/* DVA == PA is part of this retained-bypass handoff contract. */
+	if (!apple_rtkit_helper_reserved(helper->dev->of_node, res))
+		return IOMEM_ERR_PTR(-EINVAL);
+	return devm_ioremap(helper->dev, res->start, resource_size(res)) ?: IOMEM_ERR_PTR(-ENOMEM);
+}
+
 static int apple_rtkit_helper_inherit_buffers(
 	struct apple_rtkit_helper *helper,
 	struct apple_rtkit_inherited_buffer *buffers)
@@ -193,18 +231,19 @@ static int apple_rtkit_helper_inherit_buffers(
 	struct property *inventory;
 	u32 cells[APPLE_RTKIT_HELPER_MAX_BUFFERS * APPLE_RTKIT_HELPER_BUFFER_CELLS];
 	int count, i, length, ret;
+	bool has_dram = false;
 
 	/* T8140 producers predating the buffer inventory remain compatible. */
 	inventory = of_find_property(np, "apple,rtkit-buffers", &length);
 	if (!inventory) {
-		if (of_device_is_compatible(np, "apple,t8132-mtp") ||
-		    (of_machine_is_compatible("apple,j614s") &&
-		     of_device_is_compatible(np, "apple,t6041-mtp")))
+		if (apple_rtkit_helper_retained_mtp(np))
 			return -EINVAL;
 		return 0;
 	}
-	if (!length)
+	if (!length) {
+		helper->dram_buffers = false;
 		return 0;
+	}
 	count = of_property_count_u32_elems(np, "apple,rtkit-buffers");
 	if (count < 0 || count > ARRAY_SIZE(cells) ||
 	    count % APPLE_RTKIT_HELPER_BUFFER_CELLS)
@@ -237,14 +276,13 @@ static int apple_rtkit_helper_inherit_buffers(
 		if (helper->sram && resource_contains(helper->sram, &res)) {
 			b->iomem = helper->sram_base + res.start - helper->sram->start;
 		} else {
-			/* DVA == PA is part of this retained-bypass handoff contract. */
-			if (!apple_rtkit_helper_reserved(np, &res))
-				return -EINVAL;
-			b->iomem = devm_ioremap(helper->dev, res.start, resource_size(&res));
-			if (!b->iomem)
-				return -ENOMEM;
+			b->iomem = apple_rtkit_helper_map_dram(helper, &res);
+			if (IS_ERR(b->iomem))
+				return PTR_ERR(b->iomem);
+			has_dram = true;
 		}
 	}
+	helper->dram_buffers = has_dram;
 	return count;
 }
 
@@ -267,8 +305,9 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	helper->dev = dev;
-	/* The M5 Pro's macOS idles MTP after its two HID packets. */
-	helper->idle_late = of_device_is_compatible(helper->dev->of_node, "apple,t6050-mtp");
+	/* Give DockChannel HID time to finish before idling MTP. */
+	helper->idle_late = of_device_is_compatible(helper->dev->of_node, "apple,t6050-mtp") ||
+			    of_device_is_compatible(helper->dev->of_node, "apple,t6030-mtp");
 	platform_set_drvdata(pdev, helper);
 
 	helper->asc_base = devm_platform_ioremap_resource_byname(pdev, "asc");
@@ -293,8 +332,7 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, count, "Invalid inherited RTKit buffers\n");
 		if ((apple_t8132_live_mtp() &&
 		     of_device_is_compatible(dev->of_node, "apple,t8132-mtp")) ||
-		    (of_machine_is_compatible("apple,j614s") &&
-		     of_device_is_compatible(dev->of_node, "apple,t6041-mtp")) ||
+		    of_device_is_compatible(dev->of_node, "apple,t6041-mtp") ||
 		    of_device_is_compatible(dev->of_node, "apple,t8142-mtp"))
 			helper->preserved = true;
 	}
@@ -341,14 +379,14 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		 */
 		helper->adopted = true;
 		helper->strict_buffers = count > 0 ||
-			of_device_is_compatible(dev->of_node, "apple,t8132-mtp") ||
-			(of_machine_is_compatible("apple,j614s") &&
-			 of_device_is_compatible(dev->of_node, "apple,t6041-mtp"));
+			apple_rtkit_helper_retained_mtp(dev->of_node);
 		helper->rtk = apple_rtkit_init_adopted_with_buffers(
 			dev, helper, NULL, 0, &apple_rtkit_helper_ops, buffers, count);
 		if (IS_ERR(helper->rtk))
 			return dev_err_probe(dev, PTR_ERR(helper->rtk),
 					     "Failed to adopt RTKit\n");
+		if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
+			apple_rtkit_set_oslog_echo(helper->rtk, true);
 
 		ret = devm_add_action_or_reset(dev, apple_rtkit_helper_release,
 					       helper->rtk);
@@ -357,6 +395,14 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		ret = apple_rtkit_helper_pm_register(helper);
 		if (ret)
 			return ret;
+		if (helper->dram_buffers) {
+			apple_sleep_coproc_slp_ddr(true);
+			ret = devm_add_action_or_reset(dev,
+						       apple_rtkit_helper_release_slp_ddr,
+						       NULL);
+			if (ret)
+				return ret;
+		}
 
 		/* There is no safe module-unload boundary for the retained session. */
 		__module_get(THIS_MODULE);
@@ -369,6 +415,8 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	if (IS_ERR(helper->rtk))
 		return dev_err_probe(dev, PTR_ERR(helper->rtk),
 				     "Failed to initialize RTKit\n");
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
+		apple_rtkit_set_oslog_echo(helper->rtk, true);
 
 	writel_relaxed(APPLE_ASC_CPU_CONTROL_RUN,
 		       helper->asc_base + APPLE_ASC_CPU_CONTROL);
@@ -398,9 +446,18 @@ static void apple_rtkit_helper_remove(struct platform_device *pdev)
 	writel_relaxed(0, helper->asc_base + APPLE_ASC_CPU_CONTROL);
 }
 
+/* The AP power notice itself: the KUnit test replaces it with a static stub. */
+static int apple_rtkit_helper_send_ap_power(struct apple_rtkit_helper *helper, bool on)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_send_ap_power, helper, on);
+#endif
+	return apple_rtkit_ap_power(helper->rtk, on);
+}
+
 static int apple_rtkit_helper_ap_power(struct apple_rtkit_helper *helper, bool on)
 {
-	int ret = apple_rtkit_ap_power(helper->rtk, on);
+	int ret = apple_rtkit_helper_send_ap_power(helper, on);
 
 	if (ret)
 		dev_err(helper->dev, "AP power notice (%s) not answered: %d\n",
@@ -433,7 +490,7 @@ static int apple_rtkit_helper_ap_idle(struct apple_rtkit_helper *helper)
 		}
 		helper->idle_pending = false;
 		dev_info(helper->dev, "the last AP idle notice was answered late, sending AP on first\n");
-		if (apple_rtkit_ap_power(helper->rtk, true)) {
+		if (apple_rtkit_helper_send_ap_power(helper, true)) {
 			dev_err(helper->dev, "AP on after the late answer not answered: no sleep\n");
 			helper->idle_pending = true;
 			return -EBUSY;
@@ -615,3 +672,7 @@ module_platform_driver(apple_rtkit_helper_driver);
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Apple RTKit helper driver");
+
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+#include "rtkit-helper-test.c"
+#endif

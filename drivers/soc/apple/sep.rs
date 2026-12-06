@@ -11,6 +11,7 @@ compile_error!("apple_sep requires CONFIG_OF_DYNAMIC: the SEP and DART nodes shi
 
 #[macro_use]
 mod ratelimit;
+mod apfs_read;
 mod attach;
 mod bio;
 mod catacomb;
@@ -19,6 +20,7 @@ mod der;
 mod diag;
 mod dt;
 mod fv;
+mod hdcp;
 mod hibe;
 mod hwrng;
 mod image;
@@ -28,8 +30,10 @@ mod keybag_identity;
 mod os_identity;
 mod pm;
 mod pnon;
+mod pnon_dev;
 mod profile;
 mod proto;
+mod ready;
 mod refkey;
 mod refkey_seal;
 mod registration;
@@ -37,6 +41,7 @@ mod rxring;
 mod sbio;
 mod scrd;
 mod sensor;
+mod sensor_factory;
 mod shim;
 mod shmem;
 mod skdl;
@@ -51,6 +56,8 @@ mod xarm;
 mod xart_apfs;
 mod xart_guard;
 mod xart_store;
+
+use ready::Bringup as _;
 
 use kernel::{
     bindings,
@@ -143,9 +150,16 @@ const LATE_ATTACH_DEFERS: u32 = 3;
 // result is still wanted.
 const BRINGUP_PAUSE_STEP_MS: u32 = 100;
 
-// J700 traces show the key-store endpoint arriving around 43 s after boot,
-// well after the first infrastructure endpoints. The wait exits promptly on
-// other machines when their key store becomes ready.
+// How long the bring-up waits for the key store to be advertised, and a
+// trusted-key caller for the bring-up to end. Both waits end on the event
+// itself (the EP_SKS advertisement, `trusted_ready`), so a healthy boot never
+// waits this long; on expiry the key store counts as absent and callers get
+// an error. The bound covers a J700 that advertised the key store about 43 s
+// after boot (commit fdcf9537f07b), about twice that. Regular-root boots now
+// see it within 2 s of attach on every Mac; why the J700 was that slow, and
+// whether an early (initrd) load still is, is open:
+// https://github.com/aurora-silicon/linux/issues/2323. A trusted-key caller
+// waits inside key_construction_mutex: see issue 2313.
 const EXCHANGE_TIMEOUT_MS: time::Msecs = 90000;
 
 const PHASE_ATTACH: u32 = 0;
@@ -231,6 +245,8 @@ const RNG_MAX_WORDS_PER_READ: usize = 16;
 // already being written can still go out once the sleep has begun; see
 // `send_entropy_request()`.
 const RNG_SLEEP_DRAIN_MS: u32 = proto::CONTROL_TIMEOUT_MS + 1000;
+/// How long a full mailbox may take to drain before a sleep is refused.
+const MAILBOX_DRAIN_MS: u32 = 100;
 
 extern "C" {
     fn sep_cancel_work_sync(work: *mut c_void);
@@ -323,16 +339,66 @@ pub(crate) struct PatchLoaded(());
 
 pub(crate) struct ParametersApplied(());
 
-pub(crate) struct CalibrationBlob(kernel::firmware::Firmware);
+/// A per-device sensor record (the calibration or the signed root key): the
+/// packaged file, or this Mac's own factory record.
+pub(crate) enum SensorRecord {
+    Packaged(kernel::firmware::Firmware),
+    Factory(KVVec<u8>),
+}
 
-impl CalibrationBlob {
-    fn new(fw: kernel::firmware::Firmware) -> CalibrationBlob {
-        CalibrationBlob(fw)
-    }
-
+impl SensorRecord {
     pub(crate) fn bytes(&self) -> &[u8] {
-        self.0.data()
+        match self {
+            SensorRecord::Packaged(fw) => fw.data(),
+            SensorRecord::Factory(bytes) => bytes,
+        }
     }
+}
+
+/// This Mac's factory sensor records, or why they cannot be used.
+type FactoryRecords = core::result::Result<sensor_factory::Records<KVVec<u8>>, apfs_read::Refusal>;
+
+/// The iBoot System Container's block device, opened read-only.
+struct FactoryDisk(shim::StoreFile);
+
+impl apfs_read::Media for FactoryDisk {
+    type Buf = KVVec<u8>;
+
+    fn size(&self) -> apfs_read::Read<u64> {
+        self.0.size().map_err(|_| apfs_read::Refusal::Io)
+    }
+
+    fn buffer(&self, len: usize) -> apfs_read::Read<KVVec<u8>> {
+        let mut buf = KVVec::new();
+        buf.resize(len, 0, GFP_KERNEL)
+            .map_err(|_| apfs_read::Refusal::NoMemory)?;
+        Ok(buf)
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> apfs_read::Read<()> {
+        self.0
+            .read_exact(offset, buf)
+            .map_err(|_| apfs_read::Refusal::Io)
+    }
+}
+
+/// A kernel-owned copy of one factory record, for a single sensor request.
+fn copy_record(bytes: &[u8]) -> apfs_read::Read<KVVec<u8>> {
+    let mut copy = KVVec::new();
+    copy.extend_from_slice(bytes, GFP_KERNEL)
+        .map_err(|_| apfs_read::Refusal::NoMemory)?;
+    Ok(copy)
+}
+
+/// Reads this Mac's factory sensor records from the container the xART
+/// store also uses, never writing to it. The container must hold this
+/// boot's volume group; `root_key` adds the signed root key.
+fn read_factory_records(root_key: bool) -> FactoryRecords {
+    let group = dt::preboot_uuid().ok_or(apfs_read::Refusal::Unbound)?;
+    let file = shim::StoreFile::open_internal_block(xart_store::OWNER_LABEL, false)
+        .map_err(|_| apfs_read::Refusal::Unavailable)?;
+    let sha256 = |bytes: &[u8]| image::sha256(bytes).map_err(|_| apfs_read::Refusal::NoMemory);
+    sensor_factory::read(&FactoryDisk(file), &group, root_key, &sha256)
 }
 
 struct EnrolMaterial {
@@ -465,24 +531,20 @@ static_assert!(ENROL_STATUS_RETRY != ENROL_STATUS_SENSOR);
 // this, so the stages cannot run out before the budget does.
 const ENROL_MAX_CAPTURES: u32 = 36;
 
-const ENROL_POLL_MS: u32 = 2;
-
-// Interrupt-driven capture blocks on the data-ready line rather than polling
-// SPI status. This is the maximum a single wait blocks before re-reading status
-// as a backstop; the interrupt wakes it far sooner when a frame is ready.
+// Capture blocks on the sensor's data-ready interrupt. This is the longest a
+// single wait blocks before status is read again, which bounds a missed edge;
+// the interrupt wakes it as soon as the sensor has something.
 const ENROL_IRQ_WAIT_MS: u32 = 250;
 
 const ENROL_CAPTURE_TIMEOUT_MS: u32 = 60_000;
-const ENROL_POLL_ATTEMPTS: u32 = ENROL_CAPTURE_TIMEOUT_MS / ENROL_POLL_MS;
-static_assert!(ENROL_POLL_ATTEMPTS * ENROL_POLL_MS == ENROL_CAPTURE_TIMEOUT_MS);
 
 // How long the next capture waits for the last touch's finger to be lifted
 // before it arms anyway: as long as a capture waits for a finger.
 const LIFT_WAIT_MS: u32 = ENROL_CAPTURE_TIMEOUT_MS;
 
-// The backstop interval of that wait. The sensor's interrupt wakes it at the
+// The longest one wait of that blocks on the interrupt, which wakes it at the
 // lift; this bounds a missed edge (macOS arms within 2 ms of the lift).
-const LIFT_POLL_MS: u32 = 20;
+const LIFT_IRQ_WAIT_MS: u32 = 20;
 
 const PATCH_POLL_MS: u32 = 20;
 const PATCH_POLL_ATTEMPTS: u32 = 250;
@@ -681,6 +743,11 @@ struct SepData {
 
     // The mailbox's receive interrupt is held off for the enclave's sleep.
     sleep_rx_held: Atomic<bool>,
+    /// Told at device suspend (no sleep core commit, T6041) rather than staged for the commit.
+    sleep_at_suspend: Atomic<bool>,
+    /// The enclave didn't answer a sleep request or a wake this boot: no deep sleep until a
+    /// reboot, as a commit over a running enclave resets the SoC.
+    sleep_unanswered: Atomic<bool>,
 
     #[pin]
     ool_xarm: Mutex<Option<OolPair>>,
@@ -707,9 +774,17 @@ struct SepData {
     templates_restored: Atomic<bool>,
     // Provisional cold restore; COMPLETE_INIT must still prove the device view.
     cold_restore_candidate: Atomic<bool>,
+    // The enclave answered the stored master Catacomb with a refusal this
+    // boot: the stored enrolment cannot be restored.
+    stored_set_refused: Atomic<bool>,
 
     sensor_calibrated: Atomic<bool>,
     sensor_key_loaded: Atomic<bool>,
+
+    // This Mac's factory sensor records, read at most once per boot and only
+    // when a packaged file is missing.
+    #[pin]
+    factory_records: Mutex<Option<FactoryRecords>>,
 
     enrol_open: Atomic<bool>,
 
@@ -822,6 +897,21 @@ struct SepData {
     stac_layout: Atomic<u32>,
     stac_absent_logged: Atomic<bool>,
 
+    // The HDCP endpoint (see `hdcp`): its buffers, the sessions per slot
+    // (held for a whole step, so one exchange is in flight), the reply wait,
+    // discovery state, and quarantine flag.
+    #[pin]
+    ool_hdcp: Mutex<Option<OolPair>>,
+    #[pin]
+    hdcp_state: Mutex<hdcp::State>,
+    #[pin]
+    hdcp_rx: Mutex<hdcp::Exchange>,
+    #[pin]
+    hdcp_wq: CondVar,
+    hdcp_named: Atomic<bool>,
+    hdcp_layout: Atomic<u32>,
+    hdcp_quarantined: Atomic<bool>,
+
     // The boot-policy endpoint (see `pnon`): its buffers, its one
     // exchange, and what discovery said about it.
     #[pin]
@@ -833,6 +923,19 @@ struct SepData {
     pnon_named: Atomic<bool>,
     pnon_layout: Atomic<u32>,
     pnon_done: Atomic<bool>,
+    /// One request at a time on the endpoint (see `pnon::pnon_call`).
+    #[pin]
+    pnon_serial: Mutex<()>,
+    // /dev/sep-pnon (see `pnon_dev`): the registration, whether it is open,
+    // whether that file holds a nonce transaction and its owner context.
+    #[pin]
+    pnon_dev: Mutex<Option<shim::BioChardev>>,
+    pnon_open: Atomic<bool>,
+    pnon_txn: Atomic<bool>,
+    /// A policy create or re-sign got result 0 in the open transaction.
+    pnon_signed: Atomic<bool>,
+    #[pin]
+    pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
 
     // What discovery said about the endpoints the driver checks and sends
     // nothing to (see `sse`, `hibe`, `skdl`).
@@ -1080,6 +1183,12 @@ impl SepData {
             stac::OOL_SIZE_STAC,
             (stac::OOL_SIZE_STAC, stac::OOL_SIZE_STAC),
         )?;
+        let ool_hdcp = Self::alloc_ool(
+            dev,
+            hdcp::EP_HDCP,
+            hdcp::OOL_SIZE_HDCP,
+            (hdcp::OOL_SIZE_HDCP, hdcp::OOL_SIZE_HDCP),
+        )?;
         // Sized from the endpoint's layout before it is registered.
         let ool_pnon = Self::alloc_ool(dev, pnon::EP_PNON, pnon::OOL_SIZE_PNON, (0, 0))?;
         let dma_ring = dma::Coherent::<u8>::zeroed_slice(dev, DMA_RING_SIZE, GFP_KERNEL)?;
@@ -1209,8 +1318,10 @@ impl SepData {
                 capture_refusal_logged: Atomic::new(false),
                 sensor_calibrated: Atomic::new(false),
                 sensor_key_loaded: Atomic::new(false),
+                factory_records <- new_mutex!(None),
                 templates_restored: Atomic::new(false),
                 cold_restore_candidate: Atomic::new(false),
+                stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
@@ -1226,6 +1337,8 @@ impl SepData {
                 phase: Atomic::new(PHASE_ATTACH),
                 sleep_gate: Atomic::new(pm::SleepGate::Open as u32),
                 sleep_rx_held: Atomic::new(false),
+                sleep_at_suspend: Atomic::new(false),
+                sleep_unanswered: Atomic::new(false),
                 ool_xarm <- new_mutex!(Some(ool_xarm)),
                 ool_sbio <- new_mutex!(Some(ool_sbio)),
                 ool_sks <- new_mutex!(Some(ool_sks)),
@@ -1242,12 +1355,25 @@ impl SepData {
                 stac_named: Atomic::new(false),
                 stac_layout: Atomic::new(0),
                 stac_absent_logged: Atomic::new(false),
+                ool_hdcp <- new_mutex!(Some(ool_hdcp)),
+                hdcp_state <- new_mutex!(hdcp::State::new()),
+                hdcp_rx <- new_mutex!(hdcp::Exchange::new()),
+                hdcp_wq <- new_condvar!("SepData::hdcp_wq"),
+                hdcp_named: Atomic::new(false),
+                hdcp_layout: Atomic::new(0),
+                hdcp_quarantined: Atomic::new(false),
                 ool_pnon <- new_mutex!(Some(ool_pnon)),
                 pnon_rx <- new_mutex!(pnon::Exchange::new()),
                 pnon_wq <- new_condvar!("SepData::pnon_wq"),
                 pnon_named: Atomic::new(false),
                 pnon_layout: Atomic::new(0),
                 pnon_done: Atomic::new(false),
+                pnon_serial <- new_mutex!(()),
+                pnon_dev <- new_mutex!(None),
+                pnon_open: Atomic::new(false),
+                pnon_txn: Atomic::new(false),
+                pnon_signed: Atomic::new(false),
+                pnon_owner <- new_mutex!(None),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
@@ -1543,6 +1669,10 @@ impl SepData {
     /// Prepare a firmware-driven suspend without sending SLEEP. The platform
     /// owns the irreversible request, after every returnable refusal.
     pub(crate) fn sleep_enter(&self) -> Result<()> {
+        // T6041: its sleep driver has no sleep core commit, so the enclave is told now.
+        if !pm::platform_commit() {
+            return self.sleep_enter_at_suspend();
+        }
         match self.sleep_gate() {
             // A failed earlier wake is not repaired by another precommit attempt.
             pm::SleepGate::Lost => return Err(EIO),
@@ -1554,6 +1684,14 @@ impl SepData {
             dev_warn_ratelimited!(
                 self.dev,
                 "sleep refused: the enclave did not finish coming up\n"
+            );
+            return Err(EBUSY);
+        }
+        // Refused here, at once, rather than at the commit after its send wait.
+        if !self.mailbox_drains() {
+            dev_err_ratelimited!(
+                self.dev,
+                "deep sleep refused: the enclave isn't taking messages (its mailbox stays full)\n"
             );
             return Err(EBUSY);
         }
@@ -1586,6 +1724,195 @@ impl SepData {
         Ok(())
     }
 
+    /// Without a sleep core commit (T6041): tell the enclave at device suspend, seconds before
+    /// the platform's commit, which answers, saves its state and gates its own domain (waited
+    /// for in suspend_noirq). A deep sleep commits only over an enclave that is asleep.
+    fn sleep_enter_at_suspend(&self) -> Result<()> {
+        if self.sleep_unanswered.load(Relaxed) {
+            dev_err_ratelimited!(
+                self.dev,
+                "deep sleep refused: the enclave did not answer a sleep request or wake earlier this boot\n"
+            );
+            return Err(EBUSY);
+        }
+        match self.sleep_gate() {
+            // Gated already at an earlier, refused sleep: it stays asleep until a real wake.
+            pm::SleepGate::Lost if self.sleep_at_suspend.load(Relaxed) => return Ok(()),
+            pm::SleepGate::Lost => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "deep sleep refused: the enclave did not come back from a sleep earlier this boot\n"
+                );
+                return Err(EBUSY);
+            }
+            pm::SleepGate::Open => {}
+            _ => return Err(EBUSY),
+        }
+        // One that didn't come up still runs: a commit over it resets the SoC.
+        if self.phase.load(Relaxed) != PHASE_READY || !self.endpoint_present(proto::EP_CONTROL) {
+            dev_err_ratelimited!(
+                self.dev,
+                "deep sleep refused: the enclave did not finish coming up, so it can't be put to sleep\n"
+            );
+            return Err(EBUSY);
+        }
+        if !self.mailbox_drains() {
+            dev_err_ratelimited!(
+                self.dev,
+                "deep sleep refused: the enclave isn't taking messages (its mailbox stays full)\n"
+            );
+            return Err(EBUSY);
+        }
+
+        self.set_sleep_gate(pm::SleepGate::Draining);
+        let idle = control::wait_idle(
+            proto::CONTROL_TIMEOUT_MS,
+            10,
+            || self.control.lock().requests_in_flight(),
+            |ms| kernel::time::delay::fsleep(kernel::time::Delta::from_millis(i64::from(ms))),
+        );
+        if !idle {
+            dev_err_ratelimited!(
+                self.dev,
+                "sleep refused: a request is still waiting for its reply\n"
+            );
+            self.set_sleep_gate(pm::SleepGate::Open);
+            return Err(EBUSY);
+        }
+
+        if let Err(e) = pm::dart_prepare(&self.dev) {
+            dev_err_ratelimited!(
+                self.dev,
+                "sleep refused: its DART could not be saved ({:?})\n",
+                e
+            );
+            self.set_sleep_gate(pm::SleepGate::Open);
+            return Err(e);
+        }
+
+        self.sleep_at_suspend.store(true, Relaxed);
+        match self.sleep_request() {
+            Ok(()) => {
+                if let Some(mbox) = self.mbox.lock().as_ref() {
+                    mbox.set_recv_enabled(false);
+                }
+                self.sleep_hold_rx();
+                self.set_sleep_gate(pm::SleepGate::Told);
+                dev_dbg!(self.dev, "the enclave answered the sleep request\n");
+                Ok(())
+            }
+            Err(e) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "sleep refused: no answer to the sleep request ({:?})\n",
+                    e
+                );
+                self.sleep_unanswered.store(true, Relaxed);
+                // A request that timed out may still have been taken.
+                self.set_sleep_gate(pm::SleepGate::Told);
+                self.sleep_exit();
+                Err(e)
+            }
+        }
+    }
+
+    /// Asks the enclave to go to sleep (told at suspend). The request is sent past the gate.
+    fn sleep_request(&self) -> Result<()> {
+        let op = proto::op_sleep();
+        let tag = proto::TAG_SLEEP;
+        let idx = self.control.lock().alloc_sleep()?;
+        let msg = proto::encode_control(&op, tag);
+
+        let sent = match self.mbox.lock().as_ref() {
+            Some(mbox) => Self::ring(mbox, msg),
+            None => Err(ENODEV),
+        };
+        if let Err(e) = sent {
+            self.control.lock().abandon(idx);
+            return Err(e);
+        }
+        match self.control_wait(&op, idx, tag)? {
+            Some(_) => Ok(()),
+            None => Err(ETIMEDOUT),
+        }
+    }
+
+    /// The wake of an enclave told at suspend: a real wake starts it, a refused sleep finds
+    /// it gated (it stays asleep until the next real sleep) or asks whether it still answers.
+    fn sleep_exit_at_suspend(&self) -> bool {
+        let gate = self.sleep_gate();
+        if gate == pm::SleepGate::Draining {
+            self.set_sleep_gate(pm::SleepGate::Open);
+            return false;
+        }
+        if !gate.needs_wake() {
+            return false;
+        }
+        // SAFETY: only reads a flag.
+        let real = unsafe { bindings::pm_resume_via_firmware() };
+        if !real && gate == pm::SleepGate::Lost {
+            return false;
+        }
+        let answered = if real {
+            self.sleep_kick()
+        } else if pm::wait_gated(&self.dev) {
+            self.sleep_hold_rx();
+            self.set_sleep_gate(pm::SleepGate::Lost);
+            dev_warn_ratelimited!(
+                self.dev,
+                "the enclave stays asleep until the next real sleep or a reboot\n"
+            );
+            return false;
+        } else {
+            dev_warn_ratelimited!(self.dev, "the enclave never gated its power domain\n");
+            self.sleep_probe()
+        };
+        match answered {
+            Ok(()) => {
+                self.sleep_at_suspend.store(false, Relaxed);
+                self.set_sleep_gate(pm::SleepGate::Open);
+                // One line per sleep it was told of: nothing else says it came back.
+                dev_info_ratelimited!(self.dev, "the enclave is back from its sleep request\n");
+                true
+            }
+            Err(e) => {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "the enclave did not come back ({:?}); it stays unused\n",
+                    e
+                );
+                self.sleep_unanswered.store(true, Relaxed);
+                self.sleep_hold_rx();
+                self.set_sleep_gate(pm::SleepGate::Lost);
+                false
+            }
+        }
+    }
+
+    /// Whether an enclave that was told and never gated still answers.
+    fn sleep_probe(&self) -> Result<()> {
+        pm::dart_restore(&self.dev);
+        self.sleep_release_rx();
+        let op = proto::op_nop(0);
+        let (idx, tag) = self.control.lock().alloc()?;
+        let msg = proto::encode_control(&op, tag);
+        let sent = match self.mbox.lock().as_ref() {
+            Some(mbox) => {
+                mbox.set_recv_enabled(true);
+                Self::ring(mbox, msg)
+            }
+            None => Err(ENODEV),
+        };
+        if let Err(e) = sent {
+            self.control.lock().abandon(idx);
+            return Err(e);
+        }
+        match self.control_wait(&op, idx, tag)? {
+            Some(_) => Ok(()),
+            None => Err(ETIMEDOUT),
+        }
+    }
+
     /// Stage without sending; the platform's commit owns SLEEP with IRQs off.
     fn sleep_leave_for_commit(&self) -> Result<()> {
         let request = proto::encode_control(&proto::op_sleep(), proto::TAG_SLEEP);
@@ -1602,6 +1929,20 @@ impl SepData {
         self.sleep_hold_rx();
         dev_dbg!(self.dev, "SEP SLEEP staged for the irreversible commit\n");
         Ok(())
+    }
+
+    /// Whether the enclave takes messages: its receive FIFO drains within `MAILBOX_DRAIN_MS`. A
+    /// FIFO that stays full means it stopped reading, and a sleep request would only time out.
+    fn mailbox_drains(&self) -> bool {
+        for _ in 0..MAILBOX_DRAIN_MS / 5 {
+            match self.mbox.lock().as_ref() {
+                Some(mbox) if mbox.send_ready() => return true,
+                Some(_) => {}
+                None => return false,
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(5));
+        }
+        false
     }
 
     /// Holds off the receive interrupt, whose handler reads the mailbox.
@@ -1625,6 +1966,9 @@ impl SepData {
     /// A sent request can be restarted only after actual physical sleep/wake.
     /// Returns whether the enclave came back from a sleep it was told of.
     pub(crate) fn sleep_exit(&self) -> bool {
+        if self.sleep_at_suspend.load(Relaxed) {
+            return self.sleep_exit_at_suspend();
+        }
         // Staged only: an unsent refusal releases RX without a restart.
         match pm::commit_finish(&self.dev) {
             Some(true) => self.set_sleep_gate(pm::SleepGate::Told),
@@ -2240,7 +2584,11 @@ impl SepData {
             }
         }
 
-        self.send_xarm_reply(&done.reply);
+        if self.send_xarm_reply(&done.reply).is_ok() {
+            if let Some(key) = done.read_key {
+                self.with_store(|store| store.note_read_delivered(&key));
+            }
+        }
     }
 
     fn ool_read(&self, slot: &Mutex<Option<OolPair>>, off: usize, len: usize) -> Result<KVec<u8>> {
@@ -2332,7 +2680,7 @@ impl SepData {
     }
 
     fn fail_xarm(&self, tag: u8) {
-        self.send_xarm_reply(&crate::xarm::XarmReply {
+        let _ = self.send_xarm_reply(&crate::xarm::XarmReply {
             tag,
             status: xarm::STATUS_FAILED,
             length: 0,
@@ -2340,7 +2688,7 @@ impl SepData {
         });
     }
 
-    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) {
+    fn send_xarm_reply(&self, reply: &crate::xarm::XarmReply) -> Result {
         // Each of these used to fail the enclave's request without a trace.
         // Count them all and log the first, so a refusal is never silent.
         if reply.status == xarm::STATUS_FAILED && diag::xarm_failed() == 1 {
@@ -2351,7 +2699,7 @@ impl SepData {
             );
         }
         let msg = crate::xarm::encode_xarm_reply(reply);
-        let _ = self.send_reply(msg);
+        self.send_reply(msg)
     }
 
     fn release_deferred_query(&self) {
@@ -2365,7 +2713,7 @@ impl SepData {
             args: [0; 3],
         };
         reply.args[0] = u8::from(PROTECTED_DATA_AVAILABLE);
-        self.send_xarm_reply(&reply);
+        let _ = self.send_xarm_reply(&reply);
     }
 
 
@@ -2779,10 +3127,9 @@ impl SepData {
         match self.scrd_command(&crate::scrd::scrd_context_delete(handle)) {
             Some((0, _)) => Ok(()),
             other => {
-                self.key_context_failed.store(true, Relaxed);
                 dev_warn_ratelimited!(
                     self.dev,
-                    "scrd: deleting the unlock evaluation answered {:?}; private key operations disabled until reboot\n",
+                    "scrd: deleting the unlock evaluation answered {:?}\n",
                     other.map(|(status, _)| status)
                 );
                 Err(EIO)
@@ -2926,8 +3273,8 @@ impl SepData {
                 now
             );
             diag::attach(false);
-            diag::bringup_ended();
-            this.finish_bringup();
+            this.finalize_failed_bringup_endpoints();
+            ready::publish(&**this, false, false, || {});
             return;
         }
         dev_info_ratelimited!(
@@ -2948,8 +3295,8 @@ impl SepData {
                 "xarm: out-of-line buffer registration failed ({:?}); the persistent-state exchange cannot run\n",
                 e
             );
-            diag::bringup_ended();
-            this.finish_bringup();
+            this.finalize_failed_bringup_endpoints();
+            ready::publish(&**this, false, false, || {});
             return;
         }
 
@@ -2988,32 +3335,44 @@ impl SepData {
             }
         }
 
-        if this.keystore_only.load(Relaxed) {
-            this.run_keystore_bringup();
-            diag::keystore_ended();
+        let keystore_only = this.keystore_only.load(Relaxed);
+        let keystore_open = if keystore_only {
+            this.run_keystore_bringup()
         } else {
-            this.run_bringup();
-            diag::bringup_ended();
-        }
+            this.run_bringup()
+        };
+        // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
+        // send nothing at boot on macOS; `skdl` has no Linux receipt or
+        // Apple Pay/FairPlay consumer). Reported before and after the
+        // `PHASE_READY` store, see `ready`. The summary reads the key-store
+        // state `finish_bringup()` sets, so it follows the store.
+        ready::publish(&**this, keystore_open, keystore_only, || {});
         diag::log_summary(&this.dev);
-        this.finish_bringup();
         // As macOS does once the enclave is up.
         Self::queue_stac_online(this.clone());
         // The enclave's account of the LocalPolicy that admitted this boot.
         Self::queue_pnon_digest(this.clone());
-        // As macOS does at boot, these are checked and sent nothing.
-        this.sse_attach();
-        this.hibe_attach();
-        this.skdl_attach();
         Self::arm_settle(this);
     }
 
-    // Publish completion under the same lock that trusted consumers wait on.
-    // PHASE_READY ends discovery/initialisation; it is not proof of success.
-    fn finish_bringup(&self) {
-        let _guard = self.endpoints.lock();
-        self.phase.store(PHASE_READY, Relaxed);
-        self.trusted_ready.notify_all();
+    /// Finalizes per-endpoint diagnostics when bring-up ends early (no
+    /// endpoints advertised or `xarm` OOL registration failed) so sysfs does
+    /// not stay in `"pending"` for the rest of the boot.
+    fn finalize_failed_bringup_endpoints(&self) {
+        diag::stac(if self.endpoint_present(stac::EP_STAC) {
+            diag::Stac::Failed
+        } else {
+            diag::Stac::Absent
+        });
+        diag::pnon(
+            if self.endpoint_present(pnon::EP_PNON) {
+                diag::Pnon::Failed
+            } else {
+                diag::Pnon::Absent
+            },
+            None,
+        );
+        self.attach_idle_endpoints();
     }
 
     /// Completes the original attach without sending a second registration.
@@ -3030,9 +3389,14 @@ impl SepData {
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
         let mut store = self.store.lock();
-        // Drop the read-only block handle before reopening the owner writable.
-        // Failure leaves a usable read-only store when it can be reopened.
-        *store = None;
+        // Drop the read-only block handle before reopening the owner writable,
+        // preserving enclave-delivered reads so xart_guard's setup window still
+        // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
+        // usable read-only store when it can be reopened.
+        let prior_reads = match store.take() {
+            Some(mut existing) => existing.take_delivered_reads(),
+            None => xart_guard::DeliveredReads::new(),
+        };
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
                 true,
@@ -3046,16 +3410,21 @@ impl SepData {
                     new.set_guard(level)?;
                 }
             }
+            new.replay_delivered_reads(&prior_reads);
             Ok(new)
         })();
         let new = match reopened {
             Ok(new) => new,
             Err(e) => {
-                *store = xart_store::Store::open_owner(
+                let mut ro = xart_store::Store::open_owner(
                     false,
                     module_parameters::xart_start_sector.value(),
                 )
                 .ok();
+                if let Some(ro_store) = ro.as_mut() {
+                    ro_store.replay_delivered_reads(&prior_reads);
+                }
+                *store = ro;
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
                 diag::xart_state(false, None);
@@ -3080,9 +3449,26 @@ impl SepData {
         Ok(())
     }
 
-    /// Trusted-key callbacks can run as soon as probe publishes the source,
-    /// while endpoint discovery and key-store initialisation are still running.
-    /// Wait only in those consumers, leaving bringup free to establish the key.
+    /// Non-blocking readiness check for trusted-key callbacks (`tk_get_random`,
+    /// `tk_seal`, `tk_unseal`). Those run under the keyring core's global
+    /// `key_construction_mutex`, so they must fail fast with `EAGAIN` while
+    /// bring-up is still running (or the enclave is transiently gated for
+    /// sleep) instead of stalling every other key instantiation on the machine.
+    pub(crate) fn check_trusted_ready(&self) -> Result<()> {
+        let guard = self.endpoints.lock();
+        trusted::ready_state(
+            self.shutting_down.load(Relaxed),
+            self.phase.load(Acquire),
+            guard.eps.iter().any(|e| e.id == proto::EP_SKS),
+            self.sks_initialized.load(Acquire),
+            self.sleep_gate(),
+        )
+    }
+
+    /// Waits for endpoint discovery and key-store initialisation to finish.
+    /// Only for callers outside `key_construction_mutex` (sysfs
+    /// `complete_attach` and `/dev/sep-key` ioctls); trusted-key callbacks
+    /// must use [`Self::check_trusted_ready`].
     pub(crate) fn wait_for_trusted_ready(&self) -> Result<()> {
         let mut remaining = time::msecs_to_jiffies(EXCHANGE_TIMEOUT_MS);
         let mut guard = self.endpoints.lock();
@@ -3090,12 +3476,12 @@ impl SepData {
             if self.shutting_down.load(Relaxed) {
                 return Err(ENODEV);
             }
-            if self.phase.load(Relaxed) == PHASE_READY {
+            if self.phase.load(Acquire) == PHASE_READY {
                 // A completed but failed attach must not look ready.
                 if !guard.eps.iter().any(|e| e.id == proto::EP_SKS) {
                     return Err(ENODEV);
                 }
-                if !self.sks_initialized.load(Relaxed) {
+                if !self.sks_initialized.load(Acquire) {
                     return Err(EIO);
                 }
                 return Ok(());
@@ -3139,6 +3525,8 @@ impl SepData {
             proto::EP_SCRD => self.on_scrd(msg),
 
             stac::EP_STAC => self.on_stac(msg),
+
+            hdcp::EP_HDCP => self.on_hdcp(msg),
 
             pnon::EP_PNON => self.on_pnon(msg),
 
@@ -3189,37 +3577,55 @@ impl SepData {
     }
 
     fn on_discovery(&self, msg: Message, f: proto::Fields) {
-        let mut table = self.endpoints.lock();
-        match f.ty {
-            proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
-                let _ = table.slot(f.param);
-                self.stac_discovered(&f);
-                self.pnon_discovered(&f);
-                self.sse_discovered(&f);
-                self.hibe_discovered(&f);
-                self.skdl_discovered(&f);
-                diag::endpoints(table.eps.len());
-                if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
-                    diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+        let mut late_ep = None;
+        {
+            let mut table = self.endpoints.lock();
+            match f.ty {
+                proto::DISCOVER_TYPE_DESCRIPTOR | proto::DISCOVER_TYPE_CONFIG => {
+                    let _ = table.slot(f.param);
+                    self.stac_discovered(&f);
+                    self.hdcp_discovered(&f);
+                    self.pnon_discovered(&f);
+                    self.sse_discovered(&f);
+                    self.hibe_discovered(&f);
+                    self.skdl_discovered(&f);
+                    diag::endpoints(table.eps.len());
+                    if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
+                        diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
+                    }
+                    late_ep =
+                        ready::late_refresh(self.phase.load(Relaxed) == PHASE_READY, f.param);
+                    // One summary line follows at the end of the bring-up, and
+                    // diag/endpoint_names lists them; keep the per-message trace
+                    // at debug level.
+                    dev_dbg!(
+                        self.dev,
+                        "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
+                        f.param,
+                        f.ty,
+                        msg.msg0,
+                        table.eps.len()
+                    );
                 }
-                // One summary line follows at the end of the bring-up, and
-                // diag/endpoint_names lists them; keep the per-message trace
-                // at debug level.
-                dev_dbg!(
-                    self.dev,
-                    "discover: endpoint {:#04x} (type {}, msg0 {:#018x}); {} known\n",
-                    f.param,
-                    f.ty,
-                    msg.msg0,
-                    table.eps.len()
-                );
+                ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
             }
-            ty => dev_dbg!(self.dev, "discover: other type {} (msg0 {:#018x})\n", ty, msg.msg0),
+        }
+        // Refresh attach-only endpoint diagnostics if discovery arrived after
+        // bring-up settled (with `self.endpoints` released).
+        match late_ep {
+            Some(sse::EP_SSE) => self.sse_attach(),
+            Some(hibe::EP_HIBE) => self.hibe_attach(),
+            Some(skdl::EP_SKDL) => self.skdl_attach(),
+            _ => {}
         }
     }
 
 
     fn remove(&self) {
+        // While the mailbox still takes requests: a boot-policy transaction
+        // an open /dev/sep-pnon left behind is reset, its owner context
+        // deleted.
+        self.pnon_unbind();
         self.shutting_down.store(true, Relaxed);
         {
             let _guard = self.endpoints.lock();
@@ -3232,12 +3638,14 @@ impl SepData {
         self.sbio_wq.notify_all();
         self.sks_wq.notify_all();
         self.scrd_wq.notify_all();
+        self.hdcp_wq.notify_all();
         pm::unregister();
         // Release any capture start still held for a resume that will not be
         // reported now.
         self.sleep_finished();
         trusted::unregister();
         self.unregister_fv_kernel();
+        self.unregister_hdcp_kernel();
 
         let dev = self.bio_dev.lock().take();
         drop(dev);
@@ -3289,6 +3697,7 @@ impl SepData {
             &self.ool_sks,
             &self.ool_scrd,
             &self.ool_stac,
+            &self.ool_hdcp,
             &self.ool_pnon,
         ] {
             if let Some(buffers) = slot.lock().take() {
@@ -3424,6 +3833,34 @@ unsafe extern "C" fn hwrng_read_trampoline(
     // SAFETY: per the contract above.
     let this = unsafe { &*ctx.cast::<SepData>() };
     this.hwrng_fill(data.cast::<u8>(), max, wait)
+}
+
+impl ready::Bringup for SepData {
+    fn attach_idle_endpoints(&self) {
+        self.sse_attach();
+        self.hibe_attach();
+        self.skdl_attach();
+    }
+
+    // Publish completion under the same lock that trusted consumers inspect.
+    // PHASE_READY ends discovery/initialisation; it is not proof of success.
+    // Store PHASE_READY before diag/keystore leaves "unknown" (and wakes
+    // poll() waiters) and before waking wait_for_trusted_ready() callers so
+    // userspace that waits on diag/keystore immediately sees the finished
+    // bring-up instead of racing into -EAGAIN.
+    fn finish_bringup(&self, keystore_open: bool, keystore_only: bool) {
+        let _guard = self.endpoints.lock();
+        self.phase.store(PHASE_READY, Release);
+        if keystore_open {
+            diag::keystore_open();
+        }
+        if keystore_only {
+            diag::keystore_ended();
+        } else {
+            diag::bringup_ended();
+        }
+        self.trusted_ready.notify_all();
+    }
 }
 
 impl MailCallback for SepData {
@@ -3600,6 +4037,12 @@ impl platform::Driver for SepDriver {
             if let Err(e) = data.register_fv_kernel() {
                 dev_err_ratelimited!(dev, "could not register the FileVault kernel API: {:?}\n", e);
             }
+        }
+
+        // The display driver's HDCP 2.2 transmitter service. Nothing is sent
+        // to the endpoint until the display driver starts a session.
+        if let Err(e) = data.register_hdcp_kernel() {
+            dev_warn_ratelimited!(dev, "hdcp: could not register the kernel API: {:?}\n", e);
         }
 
         if module_parameters::trusted_keys.value() != 0 {

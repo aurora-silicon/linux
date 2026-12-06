@@ -97,7 +97,7 @@ impl Raw {
         pstate_cap: UNSET,
     };
 
-    /// Whether any parameter other than `asahi.t8122_start` was given.
+    /// Whether any parameter other than `aurora.t8122_start` was given.
     pub(crate) fn values_given(&self) -> bool {
         [
             self.initdata_version,
@@ -113,7 +113,7 @@ impl Raw {
     }
 }
 
-/// What `asahi.t8122_start` asks for.
+/// What `aurora.t8122_start` asks for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Start {
     /// Not given, or 0.
@@ -132,11 +132,12 @@ pub(crate) fn start(raw: &Raw) -> Start {
     }
 }
 
-/// The shipped board policy changes only an omitted start parameter. Explicit recovery-off,
-/// explicit experimental start, and malformed values retain their original meanings.
-/// Hardware resources and firmware identity are admitted separately by the caller.
-pub(crate) fn start_for_board(raw: &Raw, admitted_board: bool) -> Start {
-    if raw.start == UNSET && admitted_board {
+/// The shipped default changes only an omitted start parameter: it starts where the boot loader
+/// handed the GPU over. Explicit recovery-off, explicit experimental start, and malformed values
+/// retain their original meanings. Hardware resources and firmware identity are admitted
+/// separately by the caller.
+pub(crate) fn start_for_board(raw: &Raw, handed_over: bool) -> Start {
+    if raw.start == UNSET && handed_over {
         Start::On
     } else {
         start(raw)

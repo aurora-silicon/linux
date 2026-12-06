@@ -2,10 +2,11 @@
 
 //! Scheduler callbacks and the off-lock fence boundary of a logical queue.
 
-use super::{Backend, DeferredBatch};
+use super::{Backend, DeferredBatch, PerChannel, PublicationBatch, Uninstalled};
 use crate::g17::{
     completion::Deferred,
     job::{self, Engine, Packet},
+    queue::compute::Binding,
 };
 use core::sync::atomic::Ordering;
 use kernel::{dma_fence::{Fence, RawDmaFence}, drm::sched, prelude::*, sync::Arc};
@@ -34,30 +35,21 @@ impl Backend {
         // No outer preparation lease survives compute_packet's return. Hold a
         // fresh epoch through alias destruction so recovery can join this work.
         loop {
-        let lease = self.shared.preparations.enter(false)?;
-        let mut retired = None;
-        let mut state = self.shared.state.lock();
-        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
-        if !lease.is_current() { drop(state); drop(lease); continue; }
-        let mut binding = None;
-        if let Some(index) = firmware.queues.compute.iter().position(|entry| {
-            entry.as_ref().and_then(|entry| entry.queue.as_deref())
-                .is_some_and(|queue| queue.owner() == Some(self.owner))
-        }) {
-            let entry = firmware.queues.compute[index].as_mut().ok_or(EIO)?;
-            let (cancel, replaced) = entry.queue.as_deref_mut().ok_or(EIO)?
-                .rollback_unpublished(self.owner, &self.context)?;
-            binding = replaced;
-            if cancel {
-                retired = entry.queue.take().map(|queue| (entry.reservation, queue));
-            }
-        }
-        drop(state);
-        drop(binding);
-        self.finish_uninstalled_compute(retired)?;
-        self.shared.channels.notify();
-        self.shared.queue_events();
-        return Ok(());
+            let lease = self.shared.preparations.enter(false)?;
+            let mut retired: PerChannel<Uninstalled> = Default::default();
+            let mut bindings: PerChannel<Binding> = Default::default();
+            let mut state = self.shared.state.lock();
+            let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+            if !lease.is_current() { drop(state); drop(lease); continue; }
+            let result = firmware.queues.rollback_unpublished_compute(
+                self.owner, &self.context, &mut retired, &mut bindings);
+            drop(state);
+            // Off-lock, and after a failure too: no cancelled queue's reservation stays behind.
+            drop(bindings);
+            let finished = self.finish_retired_compute(&mut retired);
+            self.shared.channels.notify();
+            self.shared.queue_events();
+            return result.and(finished);
         }
     }
 
@@ -67,13 +59,13 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         result: Result,
-        deferred: &mut DeferredBatch,
+        deferred: &mut PublicationBatch<'_>,
     ) -> Result<Fence> {
         if let Err(error) = result {
             if [EIO, ETIMEDOUT, ENODEV].contains(&error) || packet.completion.status().get() != 0 {
                 <Self as job::Backend>::fail_vm(self, error);
             }
-            deferred.finish();
+            deferred.finish_batch();
             if !packet.is_published() {
                 if packet.engine() == Engine::Compute {
                     if self.rollback_unpublished_compute().is_err() {
@@ -84,8 +76,51 @@ impl Backend {
             }
             Err(error)
         } else {
-            deferred.finish();
+            deferred.finish_batch();
             Ok(packet.completion.scheduler_fence())
+        }
+    }
+
+    /// Same settlement contract as [`Self::finish_publication`] for inline ioctl
+    /// publishers, without cloning and immediately dropping the scheduler fence.
+    #[inline]
+    pub(super) fn finish_publication_inline(
+        &self,
+        packet: &Arc<Packet>,
+        result: Result,
+        deferred: &mut PublicationBatch<'_>,
+    ) -> Result {
+        if result.is_ok() && deferred.is_untouched() {
+            return Ok(());
+        }
+        self.finish_publication_inline_cold(packet, result, deferred)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_publication_inline_cold(
+        &self,
+        packet: &Arc<Packet>,
+        result: Result,
+        deferred: &mut PublicationBatch<'_>,
+    ) -> Result {
+        if let Err(error) = result {
+            if [EIO, ETIMEDOUT, ENODEV].contains(&error) || packet.completion.status().get() != 0 {
+                <Self as job::Backend>::fail_vm(self, error);
+            }
+            deferred.finish_batch();
+            if !packet.is_published() {
+                if packet.engine() == Engine::Compute {
+                    if self.rollback_unpublished_compute().is_err() {
+                        self.stop_after_error();
+                    }
+                }
+                packet.completion.fail_unpublished(error);
+            }
+            Err(error)
+        } else {
+            deferred.finish_batch();
+            Ok(())
         }
     }
 
@@ -97,22 +132,33 @@ impl Backend {
         self.release_outer(Engine::Compute);
         self.release_outer(Engine::Render);
         let mut state = self.shared.state.lock();
+        // The client closes its queue itself now (see `Context::held_by_open_client`).
+        self.context.note_open_client(false);
         let Some(firmware) = (*state).as_deref_mut() else {
             return Ok(());
         };
-        // Retain a published scheduler before a never-kicked physical graph is
-        // removed. The teardown entry owns its root until control consumption.
-        firmware
-            .queues
-            .teardown
-            .close(&self.context, super::now_ns())?;
-        firmware.queues.release_compute(self.owner)?;
-        firmware.queues.release_render(self.owner)?;
-        // The armed release holds the owner's pairs from every other owner until it is
-        // consumed. Hold them before admission releases the owner: admission does not take
-        // the device mutex, so a slot released first could be taken in between.
-        firmware.queues.sync_render_holds();
-        firmware.queues.admission.release_owner(self.owner);
+        // A pair of this context that holds guilty work counts for a kill only after a restart
+        // since this close (`Pair::guilty_for_kill`). Only the first close counts: the kernel
+        // may have closed this queue on its client's behalf already (`Firmware::close_failed_owners`),
+        // and its teardown entry may be released and reclaimed since. Closing it again would
+        // release its scheduler twice.
+        if !self.context.is_closed() {
+            // Retain a published scheduler before a never-kicked physical graph is
+            // removed. The teardown entry owns its root until control consumption.
+            firmware
+                .queues
+                .teardown
+                .close(&self.context, super::now_ns())?;
+            // Only now: a close that could not reserve its teardown entry is redone by the next.
+            self.context.note_closed(firmware.recovery.generation());
+            firmware.queues.release_compute(self.owner)?;
+            firmware.queues.release_render(self.owner)?;
+            // The armed release holds the owner's pairs from every other owner until it is
+            // consumed. Hold them before admission releases the owner: admission does not take
+            // the device mutex, so a slot released first could be taken in between.
+            firmware.queues.sync_render_holds();
+            firmware.queues.admission.release_owner(self.owner);
+        }
         drop(state);
         // Its idle channel, or its slot and never-published QID, is free.
         self.shared.channels.notify();
@@ -123,13 +169,13 @@ impl Backend {
 
 impl job::Backend for Backend {
     fn creator_cluster_scheduling(&self) -> bool {
-        self.shared.follows_submitter()
+        self.shared.pin_scheduler_cluster()
     }
     fn host_producer_waits(&self) -> bool {
-        self.shared.m5_board.is_some_and(|board| !board.g17d_forms() && !board.completion_inputs())
+        self.shared.m5_board.is_some_and(|board| !board.g17d_forms() && !board.firmware_cross_waits())
     }
     fn firmware_sources_need_visible_completion(&self) -> bool {
-        self.shared.m5_board.is_some_and(|board| board.completion_inputs())
+        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
     }
     fn fence_queue(&self) -> Arc<kernel::workqueue::OwnedQueue> {
         self.shared.fence_queue()
@@ -137,53 +183,99 @@ impl job::Backend for Backend {
     fn render_pairs(&self) -> u32 {
         u32::from(self.pairs)
     }
+    fn render_depth(&self) -> u32 {
+        u32::from(self.render_depth)
+    }
     fn input_sources(&self, inputs: &[crate::file::SyncItem])
         -> Option<Arc<crate::g17::sync_input::Sources>>
     {
         use crate::g17::{fence, sync_input};
         let mut heads = KVec::new();
         let mut sources: KVec<sync_input::Source> = KVec::new();
+        let mut source_keys: KVec<Option<(u64, u64)>> = KVec::new();
+        let mut coalesced_errors: KVec<Arc<fence::Submission>> = KVec::new();
         let mut publication_waits = KVec::new();
+        let mut unchecked: KVec<usize> = KVec::new();
+        let lease = self.shared.preparations.try_enter().ok();
+        let port_epoch = lease.as_ref().and_then(|lease| {
+            let port = self.shared.port(lease)?;
+            if self.shared.crashed.load(Ordering::Acquire) || port.recovery_state().ok()? != 0 {
+                return None;
+            }
+            Some(port.generation())
+        });
         for input in inputs.iter().filter_map(|input| input.fence.as_ref()) {
             let status = job::fence_status(input);
             if status > 0 { continue; }
             if status < 0 { return None; }
-            let leaves = sync_input::collect(input)?;
-            for leaf in &leaves {
+            let leaves = sync_input::collect_coalesced(input)?;
+            for leaf in &*leaves {
                 if leaf.status > 0 { continue; }
                 if leaf.status < 0 { return None; }
                 // SAFETY: Collection owns each leaf until this lookup finishes.
                 let submission = unsafe { fence::exported_source_raw(leaf.fence) }?;
                 if submission.source_status().ok()? { continue; }
                 if !submission.same_vm(self.context.status()) { return None; }
-                if sources.iter().any(|known| Arc::ptr_eq(&known.submission, &submission)) {
-                    continue;
+                let pub_key =
+                    port_epoch.and_then(|epoch| submission.published_order_key_for(epoch));
+                let published_fast = pub_key.is_some()
+                    || port_epoch.is_some_and(|epoch| submission.has_published_epoch(epoch));
+                match sync_input::coalesce_source(
+                    &mut sources,
+                    &mut source_keys,
+                    &mut coalesced_errors,
+                    submission,
+                    pub_key,
+                )
+                .ok()?
+                {
+                    sync_input::Coalesce::Duplicate | sync_input::Coalesce::Coalesced => continue,
+                    sync_input::Coalesce::Insert => {
+                        if !published_fast {
+                            unchecked.push(sources.len() - 1, GFP_KERNEL).ok()?;
+                        }
+                    }
                 }
-                if sources.len() == crate::g17::fw::kick::KICK_BARRIERS_MAX { return None; }
-                let published = {
-                    let state = self.shared.state.lock();
-                    let firmware = state.as_deref()?;
-                    if self.shared.crashed.load(Ordering::Acquire) || firmware.recovery.pending()
-                        || crate::g17::recovery::Memory::recovery_state(&firmware.init).ok()? != 0
-                    { return None; }
-                    firmware.queues.compute.iter().flatten()
-                        .filter_map(|entry| entry.queue.as_deref())
-                        .any(|queue| queue.has_input_source(&submission, self.context.status(),
-                            firmware.recovery.generation()))
-                };
+            }
+            heads.push(input.clone(), GFP_KERNEL).ok()?;
+        }
+        drop(lease);
+        if sources.is_empty() { return None; }
+        if !unchecked.is_empty() {
+            // Hoist the device mutex outside the leaf loop when any source was not already
+            // confirmed via the lock-free `PublishedSource` snapshot.
+            let state = self.shared.state.lock();
+            let firmware = state.as_deref()?;
+            if self.shared.crashed.load(Ordering::Acquire)
+                || firmware.recovery.pending()
+                || crate::g17::recovery::Memory::recovery_state(&firmware.init).ok()? != 0
+            {
+                return None;
+            }
+            let generation = firmware.recovery.generation();
+            for idx in unchecked {
+                let submission = &sources[idx].submission;
+                let published = firmware
+                    .queues
+                    .compute
+                    .iter()
+                    .flatten()
+                    .filter_map(|entry| entry.queue.as_deref())
+                    .any(|queue| {
+                        queue.has_input_source(submission, self.context.status(), generation)
+                    });
                 if !published {
-                    if submission.source_status().ok()? { continue; }
+                    if submission.source_status().ok()? {
+                        continue;
+                    }
                     // The existing scheduler fence becomes ready after actual
                     // publication, not GPU completion. No binding loan or
                     // consumer hardware capacity is acquired while waiting.
                     publication_waits.push(submission.ready()?, GFP_KERNEL).ok()?;
                 }
-                sources.push(sync_input::Source { submission }, GFP_KERNEL).ok()?;
             }
-            heads.push(input.clone(), GFP_KERNEL).ok()?;
         }
-        if sources.is_empty() { return None; }
-        sync_input::Sources::new(heads, sources, publication_waits).ok()
+        sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits).ok()
     }
 
     fn feed(&self) -> Option<Arc<crate::g17::feed::Feed>> {
@@ -207,9 +299,15 @@ impl job::Backend for Backend {
                 let programs = resources.as_deref().ok_or(EINVAL)?;
                 *plan = Some(policy.plan(programs, priority)?);
                 // The M5 target layout refuses the passes the M5 path cannot run. Derive it
-                // here, so that SUBMIT returns the refusal before anything is queued.
-                crate::g17::queue::render::m5_render_submission::layout(
-                    command, self.shared.clusters, self.shared.variant.programs)?;
+                // here, so that SUBMIT returns the refusal before anything is queued, and keep
+                // the window its pairs reserve for choosing their count (`render_pairs`).
+                let (_, window) =
+                    crate::g17::queue::render::m5_render_submission::layout_and_window(
+                        command, self.shared.clusters, self.shared.variant.programs,
+                        self.shared.m5_board)?;
+                if let Validated::Render { pair_window, .. } = command {
+                    *pair_window = window;
+                }
             }
             Validated::Compute { resources, plan, m5_scratch, cdm_auxiliary_allocation, .. } => {
                 if let Some(programs) = resources {
@@ -225,7 +323,12 @@ impl job::Backend for Backend {
     }
 
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
-        crate::g17::fw::render_rt::required_blocks(self.shared.active_cores, pages, self.pairs)
+        crate::g17::fw::render_rt::required_blocks(
+            self.shared.active_cores,
+            self.shared.clusters,
+            pages,
+            self.pairs,
+        )
     }
 
     fn ensure_compute(&self, command: &crate::g17::command::Validated) -> Result {
@@ -285,17 +388,7 @@ impl job::Backend for Backend {
         if let Some(result) = packet.early_result() {
             return result.map(|()| packet.completion.scheduler_fence());
         }
-        let mut deferred = match DeferredBatch::publication() {
-            Ok(batch) => batch,
-            Err(error) => {
-                self.release_backlog(&packet);
-                if packet.completion.status().get() != 0 {
-                    <Self as job::Backend>::fail_vm(self, error);
-                }
-                packet.completion.fail_unpublished(error);
-                return Err(error);
-            }
-        };
+        let mut deferred = self.publication_batch();
         let result = if !packet.begin_publication() {
             Err(ECANCELED)
         } else if packet.completion.status().get() != 0 {
@@ -388,8 +481,10 @@ impl job::Backend for Backend {
             self.owner, why);
     }
 
-    /// Not on M5: a job that does not finish within its watchdog interval fails then, however
-    /// recently other work retired. Its compute kill then follows the first expiry.
+    /// Not on M5: there a job that does not finish within its watchdog interval is renewed only
+    /// while work published after it keeps retiring ([`crate::g17::timeout::overtaken`]), not
+    /// because any other work retired recently; otherwise it fails then, and its compute kill
+    /// follows the first expiry.
     fn renews_shared(&self) -> bool {
         let state = self.shared.state.lock();
         (*state).as_deref().is_none_or(|firmware| !firmware.init.is_m5())
@@ -423,6 +518,9 @@ impl job::Backend for Backend {
             if let Some(deferred) = deferred.as_mut() {
                 firmware.scan_renders(deferred)?;
             }
+            if packet.completion.retirement_queued() {
+                return Ok(Decision::Retire);
+            }
             if let Some((older, own)) = self.behind_own_head(packet, &firmware.init, renewals) {
                 if renewals == 0 {
                     dev_info!(self.shared.dev.as_ref(),
@@ -431,7 +529,9 @@ impl job::Backend for Backend {
                 }
                 return Ok(Decision::Defer);
             }
-            // Borrowed-graph and queued-retirement deferrals share the renewal bound.
+            // Queued retirements already returned `Decision::Retire` above, so only
+            // borrowed-graph deferrals reach the renewal bound here (`defer_render_timeout`'s
+            // `retirement_queued()` guard still serves `timeout_render`).
             if timeout::transaction_grace(renewals)
                 && firmware.queues.defer_render_timeout(packet, ETIMEDOUT)
             {
@@ -440,8 +540,9 @@ impl job::Backend for Backend {
             let excuse = timeout::Excuse { used: excused, limit: timeout::excuse_limit(
                 crate::module_parameters::compute_timeout_max_ms.value()) };
             let verdict = firmware.queues.render_timeout_decision(packet, renewals, excuse);
-            // Nothing retires a render here: one whose stamps lag retires on its pass record
-            // when it is failed (`fail_render_packet`).
+            // Nothing retires a render in attribution: one whose stamps lag retires on its pass
+            // record in `scan_renders()` once its stamp wait expires, or when failed
+            // (`fail_render_packet`).
             let decision = match verdict.map(|verdict| verdict.decision) {
                 None | Some(Decision::Retire) => Decision::Own,
                 Some(decision) => decision,
@@ -459,6 +560,17 @@ impl job::Backend for Backend {
                         self.owner, verdict.own.vm, verdict.own.published, renewals, excused,
                         decision, blocker.vm, blocker.published, u8::from(blocker.failed),
                         u8::from(blocker.excused));
+                }
+                if let Some(published) = verdict.first_excuse(excuse) {
+                    packet.note_first_excuse(published);
+                }
+                if let Some(blocker) =
+                    firmware.queues.forfeit_blocker(&verdict, excuse, packet.first_excuse())
+                {
+                    dev_warn!(self.shared.dev.as_ref(),
+                        "Render watchdog owner={} vm={} publication={} excused for the longest allowance: blocker_vm={} blocker_publication={} loses its allowance\n",
+                        self.owner, verdict.own.vm, verdict.own.published, blocker.vm,
+                        blocker.published);
                 }
             }
             Ok(decision)
