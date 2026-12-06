@@ -3713,18 +3713,15 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 {
 	struct apple_rtkit *rtk = cookie;
 	u8 ep = msg.msg1;
+	bool matched = rtk->polled_mask && ep == rtk->polled_ep &&
+		       (msg.msg0 & rtk->polled_mask) == rtk->polled_want;
 
 	rtk->polled_seen++;
 	rtk->polled_last = msg;
-	if (rtk->polled_mask && ep == rtk->polled_ep &&
-	    (msg.msg0 & rtk->polled_mask) == rtk->polled_want)
-		rtk->polled_matched = true;
 	if (apple_rtkit_oslog_owed_msg(rtk, ep, msg.msg0)) {
 		if (!apple_rtkit_polled_send(rtk, msg))
 			dev_err(rtk->dev, "RTKit: oslog echo failed while idling\n");
-		return;
-	}
-	if (ep == APPLE_RTKIT_EP_MGMT) {
+	} else if (ep == APPLE_RTKIT_EP_MGMT) {
 		u8 type = FIELD_GET(APPLE_RTKIT_MGMT_TYPE, msg.msg0);
 		unsigned int state = FIELD_GET(APPLE_RTKIT_MGMT_PWR_STATE, msg.msg0);
 
@@ -3735,6 +3732,10 @@ static void apple_rtkit_polled_rx(struct apple_mbox *mbox, struct apple_mbox_msg
 	} else if (apple_rtkit_notification_msg(ep, msg.msg0) && apple_mbox_send_ready(mbox)) {
 		apple_mbox_send(mbox, msg, true);
 	}
+	if (!matched)
+		return;
+	/* After the state it acknowledges: pairs with the acquire in apple_rtkit_polled_state(). */
+	smp_store_release(&rtk->polled_matched, true);
 }
 
 /*
@@ -3768,7 +3769,8 @@ static int apple_rtkit_polled_state(struct apple_rtkit *rtk, u8 type, unsigned i
 
 	for (i = 0; i < APPLE_RTKIT_POLLED_LOOPS; i++) {
 		apple_mbox_poll(rtk->mbox);
-		if (ack && rtk->polled_matched)
+		/* Pairs with the release in apple_rtkit_polled_rx(): *state is stored first. */
+		if (ack && smp_load_acquire(&rtk->polled_matched))
 			return READ_ONCE(*state) == APPLE_RTKIT_PWR_STATE_IDLE ? 0 : -EINVAL;
 		if (!ack && READ_ONCE(*state) == APPLE_RTKIT_PWR_STATE_IDLE)
 			return 0;
@@ -3865,6 +3867,8 @@ int apple_rtkit_polled_iop_idle(struct apple_rtkit *rtk, unsigned int *us)
 {
 	int ret;
 
+	/* The receive IRQ stays live through the noirq phase: only interrupts off keep it out. */
+	WARN_ON_ONCE(!irqs_disabled());
 	rtk->polled_ep = APPLE_RTKIT_EP_MGMT;
 	rtk->polled_want = FIELD_PREP(APPLE_RTKIT_MGMT_TYPE,
 				      APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK);
