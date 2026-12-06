@@ -1086,6 +1086,7 @@ static const struct drm_mode_config_funcs iboot_mode_config_funcs = {
  * look at the ports connects it as a new one.
  */
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+static struct dcp_iboot *iboot_test_target;
 static int (*iboot_test_relink_release_hw)(struct dcp_iboot *ib);
 static int (*iboot_test_update_edid_hook)(struct drm_connector *connector,
 					  const struct drm_edid *edid);
@@ -1097,9 +1098,12 @@ static int iboot_update_connector_edid(struct drm_connector *connector,
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 	int (*hook)(struct drm_connector *connector,
 		    const struct drm_edid *edid);
+	struct dcp_iboot *target;
 
-	hook = READ_ONCE(iboot_test_update_edid_hook);
-	if (hook)
+	/* Pairs with smp_store_release() when arming the KUnit hook. */
+	hook = smp_load_acquire(&iboot_test_update_edid_hook);
+	target = READ_ONCE(iboot_test_target);
+	if (hook && target && connector == &target->connector)
 		return hook(connector, edid);
 #endif
 	return drm_edid_connector_update(connector, edid);
@@ -1112,9 +1116,12 @@ static int iboot_relink_release_hw(struct dcp_iboot *ib)
 
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 	int (*hook)(struct dcp_iboot *ib);
+	struct dcp_iboot *target;
 
-	hook = READ_ONCE(iboot_test_relink_release_hw);
-	if (hook)
+	/* Pairs with smp_store_release() when arming the KUnit hook. */
+	hook = smp_load_acquire(&iboot_test_relink_release_hw);
+	target = READ_ONCE(iboot_test_target);
+	if (hook && ib && ib == target)
 		return hook(ib);
 #endif
 	ret = t8152_dptx_disconnect(disp, 0);
@@ -1131,7 +1138,9 @@ static int iboot_relink_release_hw(struct dcp_iboot *ib)
 static void iboot_notify_hotplug(struct dcp_iboot *ib)
 {
 #if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
-	if (READ_ONCE(iboot_test_relink_release_hw))
+	/* Pairs with smp_store_release() when arming the KUnit hook. */
+	if (smp_load_acquire(&iboot_test_relink_release_hw) &&
+	    ib && ib == READ_ONCE(iboot_test_target))
 		return;
 #endif
 	drm_kms_helper_hotplug_event(&ib->drm);
@@ -1341,6 +1350,9 @@ static void iboot_test_cleanup_ctx(void *data)
 	}
 	WRITE_ONCE(iboot_test_relink_release_hw, NULL);
 	WRITE_ONCE(iboot_test_update_edid_hook, NULL);
+	/* Ensure hooks are cleared before clearing the target pointer. */
+	smp_wmb();
+	WRITE_ONCE(iboot_test_target, NULL);
 	WRITE_ONCE(iboot_test_active, NULL);
 	if (ib) {
 		drm_edid_free(ib->edid);
@@ -1481,9 +1493,11 @@ static void iboot_test_kms_stop_drains_relink_and_hpd(struct kunit *test)
 	ib->kms_work_ready = true;
 	WRITE_ONCE(ib->ready, true);
 
+	WRITE_ONCE(iboot_test_target, ib);
 	WRITE_ONCE(iboot_test_active, tctx);
-	WRITE_ONCE(iboot_test_relink_release_hw,
-		   iboot_test_slow_relink_release);
+	/* Publish target and active context before arming the KUnit hook. */
+	smp_store_release(&iboot_test_relink_release_hw,
+			  iboot_test_slow_relink_release);
 
 	schedule_work(&ib->relink_work);
 	KUNIT_ASSERT_NE(test,
@@ -1671,8 +1685,10 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 	}
 	ib->edid = old_edid;
 
+	WRITE_ONCE(iboot_test_target, ib);
 	WRITE_ONCE(iboot_test_active, tctx);
-	WRITE_ONCE(iboot_test_update_edid_hook, iboot_test_capture_edid);
+	/* Publish target and active context before arming the KUnit hook. */
+	smp_store_release(&iboot_test_update_edid_hook, iboot_test_capture_edid);
 
 	init_completion(&tctx->probe_done);
 	INIT_WORK(&tctx->probe_work, iboot_test_get_modes_worker);
@@ -1697,6 +1713,30 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 	KUNIT_EXPECT_PTR_NE(test, tctx->seen_edid, old_edid);
 	KUNIT_EXPECT_PTR_NE(test, tctx->seen_edid, new_edid);
 	KUNIT_EXPECT_NOT_NULL(test, tctx->seen_edid);
+
+	/*
+	 * 4. KUnit hooks must stay scoped to iboot_test_target so unrelated
+	 * display instances continue through the production EDID path.
+	 */
+	{
+		struct iboot_test_ctx *other_ctx =
+			iboot_test_alloc_ctx(test, "iboot-other");
+		struct dcp_iboot *other = other_ctx->ib;
+
+		other->scan[0].size = 3840ULL * 2160ULL * 4ULL;
+		other->tmodes = &tmode;
+		other->nr_tmodes = 1;
+		KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(other), 0);
+
+		tctx->seen_edid = NULL;
+		mutex_lock(&other->drm.mode_config.mutex);
+		KUNIT_EXPECT_EQ(test,
+				iboot_update_connector_edid(&other->connector,
+							    new_edid),
+				0);
+		mutex_unlock(&other->drm.mode_config.mutex);
+		KUNIT_EXPECT_PTR_EQ(test, tctx->seen_edid, NULL);
+	}
 }
 
 static struct kunit_case iboot_drm_test_cases[] = {
