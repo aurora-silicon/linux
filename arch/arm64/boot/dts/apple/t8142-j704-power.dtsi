@@ -162,3 +162,37 @@
 	reg-names = "dart", "ps-wr-dis";
 	apple,ps-wr-dis-bit = <6>;
 };
+
+/*
+ * SoC-invariant T8142 display power windows and deep-sleep ordering/SSPS
+ * wiring, matching t8142-j813-j815.dtsi, t8142-j813-j815-sleep.dtsi, and
+ * t8142-j813/j815.dts. dcp_power and dcp remain disabled on J704 until
+ * suspend-to-RAM and display handoff enable them.
+ */
+&{/soc} {
+	dcp_power: display-power@380724000 {
+		compatible = "apple,t8142-display-power";
+		reg = <3 0x80724000 0 0x2000>,
+		      <3 0x80700000 0 0x14000>;
+		reg-names = "pwrgate", "ps";
+		status = "disabled";
+	};
+};
+
+&dcp {
+	apple,display-power = <&dcp_power>;
+};
+
+&smc {
+	apple,sleep-late-notice;
+};
+
+&hpm0 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
