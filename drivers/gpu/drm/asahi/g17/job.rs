@@ -707,11 +707,13 @@ impl Fences {
 impl<B: Backend> Scheduler<B> {
     /// `allowance_ms`: the watchdog allowance of each job ([`super::timeout::allowance_ms`]);
     /// the watchdog still polls every [`TIMEOUT_MS`].
-    /// Allocates one shared high-priority ordered submission workqueue for a logical queue's
-    /// render and compute schedulers, eliminating cross-kworker wakeups and cache bounces when
-    /// cross-engine `scheduled` dependencies alternate between render and compute.
+    /// Allocates one shared high-priority unbound submission workqueue for a logical queue's
+    /// render and compute schedulers. Each scheduler has a single `work_run_job` and
+    /// `work_free_job` work item, so leaving the queue non-ordered keeps per-engine run order
+    /// intact while preventing `work_free_job` or the other engine from head-of-line blocking
+    /// a newly ready `work_run_job` wakeup.
     pub(crate) fn new_submit_queue(backend: &B) -> Result<Arc<workqueue::OwnedQueue>> {
-        let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g17_submit"))?;
+        let queue = workqueue::OwnedQueue::new_unbound_reclaim(c_str!("aurora_g17_submit"), true)?;
         if backend.creator_cluster_scheduling() {
             // The run and free work stays in the creating CPU's cluster, as the event work
             // follows the submitter, instead of wherever an unbound worker last ran.

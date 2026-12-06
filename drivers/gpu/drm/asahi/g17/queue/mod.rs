@@ -950,6 +950,7 @@ impl FrontierEntry for Fences {
 
     fn inline_published(&self) -> bool {
         self.inline_published
+            || (crate::g17::job::fence_status(&self.scheduled) > 0 && self.status() >= 0)
     }
 }
 
