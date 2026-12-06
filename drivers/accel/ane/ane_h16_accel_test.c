@@ -1992,7 +1992,7 @@ static void ane_h16_dmabuf_guard_test(struct kunit *test)
 		.vm_end = SZ_16K,
 		.vm_pgoff = 0,
 	};
-	char stack_buf[64] = {};
+	void *slab_buf;
 
 	/* NULL surface.cpu and non-vmalloc pointers must be rejected cleanly. */
 	KUNIT_EXPECT_TRUE(test, IS_ERR(ane_h16_dmabuf_build_sgt(&d)));
@@ -2000,7 +2000,16 @@ static void ane_h16_dmabuf_guard_test(struct kunit *test)
 	if (PAGE_SIZE == SZ_16K)
 		KUNIT_EXPECT_EQ(test, ane_h16_dmabuf_mmap(&dmabuf, &vma), -EINVAL);
 
-	exp.surface.cpu = stack_buf;
+	/*
+	 * Allocate from the linear map rather than the kernel stack: under
+	 * CONFIG_VMAP_STACK=y a stack buffer is vmalloc-backed and passes
+	 * is_vmalloc_addr().
+	 */
+	slab_buf = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, slab_buf);
+	KUNIT_ASSERT_FALSE(test, is_vmalloc_addr(slab_buf));
+
+	exp.surface.cpu = slab_buf;
 	KUNIT_EXPECT_TRUE(test, IS_ERR(ane_h16_dmabuf_build_sgt(&d)));
 	KUNIT_EXPECT_EQ(test, PTR_ERR(ane_h16_dmabuf_build_sgt(&d)), -EINVAL);
 	if (PAGE_SIZE == SZ_16K)
