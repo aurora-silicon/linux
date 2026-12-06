@@ -1949,8 +1949,7 @@ static int dwc3_apple_recover(struct dwc3_apple *appledwc)
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc)
 {
 	lockdep_assert_held(&appledwc->lock);
-	if (appledwc->fixed_hub || !(of_machine_is_compatible("apple,j714s") ||
-				     of_machine_is_compatible("apple,j716c")) ||
+	if (appledwc->fixed_hub || !apple_t6050_sleep_described() ||
 	    !appledwc->hw->ss_port || dwc3_apple_tunnel_phy(appledwc, APPLE_T6050_CIO_USB_KEEP))
 		return false;
 	appledwc->sleep_tunnel = true;
