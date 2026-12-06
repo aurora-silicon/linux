@@ -189,6 +189,9 @@ def main():
         names[:0] = ['apple_rtkit_oslog_unanswered', 'apple_rtkit_oslog_echoed']
     if 'static void apple_rtkit_reset_session(' in source:
         names.append('apple_rtkit_reset_session')
+    # The reinit variants' shared helper, where the driver has one.
+    if 'static int apple_rtkit_reinit_session(' in source:
+        names.append('apple_rtkit_reinit_session')
     names.append('apple_rtkit_reinit')
     bodies = '\n'.join(function(source, name) for name in names)
     if args.mutate == 'admission':
