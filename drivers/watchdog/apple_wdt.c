@@ -680,8 +680,12 @@ static int apple_wdt_probe(struct platform_device *pdev)
 				writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CTRL);
 				dev_info(dev, "stopped leftover WD2; v2 runtime reset is the SMC deadline\n");
 			}
-			if (deadline && !IS_ENABLED(CONFIG_HIBERNATION)) {
-				/* Without hibernation nothing would ever disarm it. */
+			if (deadline && !pm_hibernate_resume_pending()) {
+				/*
+				 * No restore is pending on this boot (or no
+				 * hibernation at all): nothing would ever
+				 * disarm it.
+				 */
 				apple_wdt_deadline_disarm(wdt);
 				dev_info(dev, "stopped leftover SMC AP deadline 0x%x\n", deadline);
 				apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
@@ -714,11 +718,17 @@ static int apple_wdt_probe(struct platform_device *pdev)
 				if (wd2_ctrl & APPLE_WDT_CTRL_RESET_EN)
 					dev_info(dev, "taking over WD2 RESET_EN watchdog as WD2 simple-reconfig\n");
 				/*
-				 * Without hibernation nothing would disarm a
-				 * backstop: feed it as the everyday watchdog.
+				 * The boot loader keeps WD2 running across the
+				 * hand-off on every boot that may resume from
+				 * hibernation. Adopt it as the (never fed)
+				 * restore backstop only while a restore is
+				 * pending; software_resume() disarms it when it
+				 * gives up. On any other boot, or when this
+				 * probe comes after that point, nothing would
+				 * disarm it: feed it as the everyday watchdog.
 				 */
 				if ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&
-				    IS_ENABLED(CONFIG_HIBERNATION)) {
+				    pm_hibernate_resume_pending()) {
 					if (hibernation_restore_timeout)
 						s = hibernation_restore_timeout;
 					wdt->hib_backstop = true;

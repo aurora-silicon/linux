@@ -153,6 +153,14 @@ def apply_mutation(body, t6050_helpers, mutation):
             raise SystemExit(f'mutation {mutation}: target pattern not found')
         new = '\t\t\tarmed = !!(wd2_ctrl & (APPLE_WDT_CTRL_IRQ_EN | APPLE_WDT_CTRL_RESET_EN));'
         return body.replace(old, new), t6050_helpers
+    if mutation == 'adopt-without-pending':
+        old = ('\t\t\t\tif ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&\n'
+               '\t\t\t\t    pm_hibernate_resume_pending()) {')
+        if old not in body:
+            raise SystemExit(f'mutation {mutation}: target pattern not found')
+        new = ('\t\t\t\tif ((wd2_ctrl & APPLE_WDT_CTRL_IRQ_EN) &&\n'
+               '\t\t\t\t    IS_ENABLED(CONFIG_HIBERNATION)) {')
+        return body.replace(old, new), t6050_helpers
     if mutation == 'no-t6050-wake-restore':
         old = ('\tif (s->aon_wdt_marked) {\n'
                '\t\twritel(s->aon_wdt_saved, s->wdt_aux + AON_WDT_SLEEP);\n'
@@ -509,6 +517,14 @@ static bool is_kdump_kernel(void)
 	return mock_kdump;
 }
 
+/* Set while a restore is pending (resume= or a /sys/power/resume write in flight). */
+static bool mock_resume_pending;
+
+static bool pm_hibernate_resume_pending(void)
+{
+	return mock_resume_pending;
+}
+
 static void watchdog_set_nowayout(struct watchdog_device *wdd, bool nowayout) {}
 static int watchdog_init_timeout(struct watchdog_device *wdd, unsigned int t, struct device *dev)
 {
@@ -816,6 +832,7 @@ int main(void)
 	mock_dt_timeout = 20; /* verify watchdog_init_timeout() runs before takeover */
 	/* A running WD2 bark is adopted as the restore backstop; keep the DT timeout here. */
 	hibernation_restore_timeout = 0;
+	mock_resume_pending = true;
 	expect_hw_running_before_wd2_write = true;
 	reconfig_reg = 0x000001a5u; /* bits 8+ must be preserved, the low byte is replaced */
 	mmio_regs[0x1c / 4] = BIT(2); /* legacy WD1 armed before probe */
@@ -828,6 +845,12 @@ int main(void)
 	wdd = registered_wdd;
 	assert(mock_sleep_reg_res == &mock_wdt_res);
 	assert(mock_infos == 3); /* WD1 and WD2 RESET_EN takeover, and the running WD2 adopted as the restore backstop */
+	mock_resume_pending = false;
+	/* Adopted: a backstop is never fed, the ping leaves WD2 counting. */
+	mmio_regs[0x20 / 4] = 7u;
+	assert(wdd->ops->ping(wdd) == 0);
+	assert(mmio_regs[0x20 / 4] == 7u);
+	mmio_regs[0x20 / 4] = 0;
 	assert(mmio_regs[0x1c / 4] == 0); /* WD1 cleared */
 	assert(watchdog_hw_running(wdd));
 	assert(reconfig_reg == 0x00000118u);
@@ -1018,6 +1041,29 @@ int main(void)
 	assert(mock_infos == 1);
 	assert(watchdog_hw_running(wdd));
 	assert(reconfig_reg == (APPLE_WDT_RECONFIG_NO_AWL | APPLE_WDT_RECONFIG_WD2));
+	assert(mmio_regs[0x2c / 4] == BIT(0));
+	teardown_pdev(&pdev);
+
+	/*
+	 * 7c2. The boot loader's running WD2 bark on a boot with no restore
+	 * pending (an ordinary boot, or a probe after software_resume() gave
+	 * up): taken over as the everyday watchdog and fed, never adopted as
+	 * the unfed backstop that nothing would disarm (J704: reset ~30 s in).
+	 */
+	reset_hw(true, 24000000UL, false);
+	mock_resume_pending = false;
+	expect_hw_running_before_wd2_write = true;
+	mmio_regs[0x2c / 4] = BIT(0);
+	assert(apple_wdt_probe(&pdev) == 0);
+	expect_hw_running_before_wd2_write = false;
+	wdd = registered_wdd;
+	assert(mock_infos == 1); /* "taking over running WD2 as the watchdog" */
+	assert(watchdog_hw_running(wdd));
+	assert(mmio_regs[0x2c / 4] == BIT(0));
+	assert(mmio_regs[0x28 / 4] == 30u * 24000000u);
+	mmio_regs[0x20 / 4] = 12u * 24000000u;
+	assert(wdd->ops->ping(wdd) == 0);
+	assert(mmio_regs[0x20 / 4] == 0); /* fed */
 	assert(mmio_regs[0x2c / 4] == BIT(0));
 	teardown_pdev(&pdev);
 
