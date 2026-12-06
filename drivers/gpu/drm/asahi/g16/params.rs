@@ -6,7 +6,7 @@
 //! SOFT_FAULTS from `soft_faults` and `fault_control`, VDM_USC_INVALIDATE, and
 //! `INDEPENDENT_QUEUES` from `queue_limits`), G16 advertises per-command input readiness/errors,
 //! exact queue-local historical prefixes, fragment-only and staged render barriers
-//! (`RENDER_STAGE_PREFIXES_V2`), independent logical queues, `FEW_PRIMITIVES`,
+//! (`RENDER_STAGE_PREFIXES_V2`), independent logical queues, `SPARSE_TILES`, `FEW_PRIMITIVES`,
 //! `COMPUTE_NO_QUERY_ACCESS`, render ray queries (`RENDER_RAY_QUERY`) and bounded AS builds
 //! (`BOUNDED_AS_BUILD`).
 
@@ -89,7 +89,7 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS)
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
-        | if gpu.cfg.gpu_generation >= 16 {
+        | if gpu.cfg.supports_few_primitives {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES)
         } else {
             0
@@ -116,6 +116,7 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         } else {
             0
         }
+        | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
         | crate::g17::sync_output::FEATURE_CUMULATIVE_SIGNALS
         | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
     params.gpu_generation = gpu.cfg.gpu_generation;

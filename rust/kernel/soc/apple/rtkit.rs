@@ -397,6 +397,12 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_idle(self.rtk) })
     }
 
+    /// Requests IOP power gating on supporting firmware and waits for its acknowledgment.
+    pub fn pwrgate(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_pwrgate(self.rtk) })
+    }
+
     /// Prepares for HELLO from firmware restarting warm, which keeps its buffers and rings. The
     /// caller then sets the run bit and calls [`Self::boot`].
     pub fn warm_restart(self: Pin<&mut Self>) -> Result {

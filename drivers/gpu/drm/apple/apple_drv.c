@@ -37,6 +37,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
@@ -330,12 +331,21 @@ DEFINE_DRM_GEM_DMA_FOPS(apple_fops);
 
 #define DART_PAGE_SIZE 16384
 
-static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
-                            struct drm_device *drm,
-                            struct drm_mode_create_dumb *args)
+VISIBLE_IF_KUNIT int apple_drm_size_dumb(struct drm_device *drm,
+					 struct drm_mode_create_dumb *args)
 {
-        args->pitch = ALIGN(DIV_ROUND_UP(args->width * args->bpp, 8), 64);
-        args->size = round_up(args->pitch * args->height, DART_PAGE_SIZE);
+	return drm_mode_size_dumb(drm, args, 64, PAGE_ALIGN(DART_PAGE_SIZE));
+}
+
+static int apple_drm_gem_dumb_create(struct drm_file *file_priv,
+				     struct drm_device *drm,
+				     struct drm_mode_create_dumb *args)
+{
+	int ret;
+
+	ret = apple_drm_size_dumb(drm, args);
+	if (ret)
+		return ret;
 
 	return drm_gem_dma_dumb_create_internal(file_priv, drm, args);
 }
@@ -2125,10 +2135,12 @@ static int apple_probe_per_dcp(struct device *dev,
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
 		dcp_data->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
 	/*
-	 * Interchange scanout has not been qualified with the H17P firmware
-	 * (T8140 and T8122): advertise linear framebuffers only there.
+	 * Interchange scanout is qualified on internal T8140 H17P firmware
+	 * (J700); other H17P firmware profiles stay on linear framebuffers
+	 * until qualified.
 	 */
-	supports_interchange = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
+	supports_interchange = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
+		of_device_is_compatible(dcp_data->dev->of_node, "apple,t8140-dcp");
 	/* The H17P swap surface has no is_premultiplied flag. */
 	supports_premultiplied = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
 	if (bitmap_empty(iomfb_surfaces, DCP_MAX_PLANES))
@@ -2169,27 +2181,20 @@ static int apple_probe_per_dcp(struct device *dev,
 				      (zpos <= 1 || surf != top_surf);
 
 			/*
-			 * T8142 and T6041 run firmware 27 outside the H17G
-			 * profile and blend XRGB's fourth byte as straight
-			 * alpha all the same (on AGX, B8G8R8X8 leaves PBE
-			 * Swizzle A at channel 0, storing X = R and turning
-			 * R = 0 blues and cyans black on the panel).
+			 * Primaries whose firmware blends XRGB's X byte as
+			 * alpha offer only alpha formats (dcp->xrgb_alpha_only),
+			 * unless the DCP sends the property that makes X opaque
+			 * and its id is verified for the build
+			 * (iomfb_v27_opaque_x_offers_xrgb()).
 			 */
-			bool xrgb_is_alpha =
-				dcp_data->hw.iomfb_method_profile ==
-					DCP_IOMFB_METHODS_H17G ||
-				(dcp_data->fw_compat == DCP_FIRMWARE_V_27_0 &&
-				 (of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t8142-dcp") ||
-				  of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t6041-dcp") ||
-				  of_device_is_compatible(dcp_data->dev->of_node,
-							  "apple,t6041-dcpext")));
+			bool xrgb_is_alpha = dcp_data->xrgb_alpha_only;
+			bool xrgb_opaque_x = iomfb_v27_opaque_x_offers_xrgb(dcp_data);
 
 			planes[zpos] = apple_plane_init(drm, 1U << num, surf,
 							supports_l10r,
 							supports_xrgb2101010,
 							xrgb_is_alpha,
+							xrgb_opaque_x,
 							plane_type, interchange,
 							supports_premultiplied,
 							dcp_is_ext26(dcp_data),
@@ -2212,6 +2217,7 @@ static int apple_probe_per_dcp(struct device *dev,
 					     supports_l10r, supports_xrgb2101010,
 					     dcp_data->hw.iomfb_method_profile ==
 						     DCP_IOMFB_METHODS_H17G,
+					     false,
 					     DRM_PLANE_TYPE_OVERLAY, false,
 					     supports_premultiplied,
 					     dcp_is_ext26(dcp_data),

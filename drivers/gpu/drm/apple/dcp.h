@@ -245,4 +245,11 @@ void dcp_peer_bound_26_6(struct apple_dcp *dcp);
 
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
 
+#if IS_ENABLED(CONFIG_KUNIT)
+struct drm_device;
+struct drm_mode_create_dumb;
+int apple_drm_size_dumb(struct drm_device *drm,
+			struct drm_mode_create_dumb *args);
+#endif
+
 #endif

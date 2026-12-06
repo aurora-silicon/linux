@@ -187,4 +187,10 @@ const struct asc_filter *asc_filter_for(u32 step);
 s16 asc_filter_coef(const struct asc_filter *f, unsigned int taps, unsigned int tap,
 		    unsigned int slot);
 
+#if IS_ENABLED(CONFIG_KUNIT)
+int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
+		       const struct v4l2_pix_format_mplane *ref,
+		       u32 default_fourcc, bool fw_fronted);
+#endif
+
 #endif /* APPLE_SCALER_HW_H */

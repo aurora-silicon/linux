@@ -331,6 +331,9 @@ int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void
  * Put the co-processor into idle mode
  */
 int apple_rtkit_idle(struct apple_rtkit *rtk);
+/* Request IOP power gating on supporting firmware and wait for its acknowledgment. */
+int apple_rtkit_pwrgate(struct apple_rtkit *rtk);
+
 /* The mailbox's receive-enable bit (I2A_CONTROL bit 0): off once a slept firmware has answered its idle. */
 void apple_rtkit_set_recv_enabled(struct apple_rtkit *rtk, bool enabled);
 int apple_rtkit_idle_strict(struct apple_rtkit *rtk);
@@ -473,8 +476,9 @@ int apple_rtkit_power_cycled_return_start(struct apple_rtkit *rtk, void __iomem 
 int apple_rtkit_sleep_return_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
 
 /*
- * Echo each OSLOG channel-0 counter the firmware sends, as macOS does. On by default on
- * T8140, where a firmware with one outstanding takes no AP power notice.
+ * Echo each OSLOG channel-0 counter the firmware sends, as macOS does, or drop them. On by
+ * default (off on a node with apple,sync-syslog-ack): a firmware with one outstanding
+ * takes no AP power notice.
  */
 void apple_rtkit_set_oslog_echo(struct apple_rtkit *rtk, bool echo);
 

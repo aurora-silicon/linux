@@ -190,21 +190,26 @@ impl Backend {
         // case takes no domain lock and no return between check and wait is lost.
         let work = packet.completion.work_state().ok()?;
         loop {
-            match work.acquire(crate::g17::job::Engine::Render) {
-                Err(error) if error == EBUSY => {
-                    let states = work.returns().observe();
-                    match work.acquire(crate::g17::job::Engine::Render) {
-                        Err(error) if error == EBUSY => match work.returns().wait(states) {
+            match work.acquire_detailed(crate::g17::job::Engine::Render) {
+                Ok(Err(busy)) => {
+                    let domain = match busy {
+                        crate::g17::context::WorkStateBusy::Order => work.turn_domain(),
+                        crate::g17::context::WorkStateBusy::Full => work.returns(),
+                    };
+                    let states = domain.observe();
+                    match work.acquire_detailed(crate::g17::job::Engine::Render) {
+                        Ok(Err(busy2)) if busy2 == busy => match domain.wait(states) {
                             Ok(Some(fence)) => return Some(fence),
                             Ok(None) => continue,
                             Err(_) => return None,
                         },
+                        Ok(Err(_)) => continue,
                         Err(_) => return None,
-                        Ok(_) => {}
+                        Ok(Ok(_)) => {}
                     }
                 }
                 Err(_) => return None,
-                Ok(_) => {}
+                Ok(Ok(_)) => {}
             }
             let request = Request::of(packet);
             let pairs = self.render_pairs(packet).into();
@@ -511,7 +516,7 @@ impl Backend {
                 } else {
                     self.enter_preparation(false)?
                 };
-                let result = packet.completion.work_state().and_then(|state| state.acquire(crate::g17::job::Engine::Render));
+                let result = packet.completion.work_state().and_then(|state| state.acquire_detailed(crate::g17::job::Engine::Render));
                 if preparation.is_current() {
                     result
                 } else {
@@ -520,27 +525,27 @@ impl Backend {
             };
             match work_state {
                 Err(error) if error == EAGAIN => continue,
-                Err(error) if error == EBUSY => {
+                Ok(Err(busy)) => {
                     if !sleep {
                         return Err(FALLBACK);
                     }
-                    // Every node of this context belongs to unretired work:
-                    // sample, retry once, then wait for the next returned one.
                     let work = packet.completion.work_state()?;
+                    let domain = match busy {
+                        crate::g17::context::WorkStateBusy::Order => work.turn_domain(),
+                        crate::g17::context::WorkStateBusy::Full => work.returns(),
+                    };
                     match states.take() {
-                        None => states = Some(work.returns().observe()),
-                        // Work states free as earlier, possibly spared, work retires.
-                        Some(sample) => {
+                        Some((prev, sample)) if prev == busy => {
                             let deadline = self
                                 .wait_deadline(&mut state_clock, super::super::WORK_RING_WAIT_NS)?;
-                            self.wait_domain(work.returns(), sample, deadline, packet)?
+                            self.wait_domain(domain, sample, deadline, packet)?
                         }
+                        _ => states = Some((busy, domain.observe())),
                     }
                     continue;
                 }
-                result => {
-                    result?;
-                }
+                Ok(Ok(_)) => {}
+                Err(error) => return Err(error),
             }
             // A pair found ready under the identity check needs no build; any
             // retry revalidates through ensure_render.

@@ -68,7 +68,12 @@ static const struct mfd_cell apple_smc_devs[] = {
 	MFD_CELL_OF("macsmc-rtc", NULL, NULL, 0, 0, "apple,smc-rtc"),
 };
 
-/* This profile exposes notifications and the explicitly described outputs. */
+/*
+ * This profile (T6050, and T8152 when apple,notifications is set) exposes
+ * notifications and the explicitly described outputs. It has no 'gP' GPIO cell:
+ * its GPIOs are pcIO outputs, registered as "macsmc-gpio" from
+ * apple_smc_described_devs.
+ */
 static const struct mfd_cell apple_smc_t6050_devs[] = {
 	MFD_CELL_NAME("macsmc-input"),
 	MFD_CELL_NAME("macsmc-power"),
@@ -805,11 +810,17 @@ static bool apple_smc_saved_late_notice(const struct device_node *np)
 	       !strcmp(compat, "apple,t6020-smc");
 }
 
+static bool apple_smc_telemetry_only(const struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t8152-smc") &&
+	       !of_property_read_bool(np, "apple,notifications");
+}
+
 static int apple_smc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct apple_smc *smc;
-	bool t6050;
+	bool described;
 	int ret;
 
 	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
@@ -871,9 +882,10 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	/*
 	 * T8152: key reads, writes, and DT-described pcIO outputs are
-	 * qualified; notifications and gP GPIO are not.
+	 * qualified by default; notifications, power supply and input are
+	 * opted in via apple,notifications on the SMC node.
 	 */
-	if (of_device_is_compatible(dev->of_node, "apple,t8152-smc")) {
+	if (apple_smc_telemetry_only(dev->of_node)) {
 		ret = devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
 					   apple_smc_telemetry_devs,
 					   ARRAY_SIZE(apple_smc_telemetry_devs),
@@ -897,8 +909,9 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	apple_smc_probe_wktp(smc);
 
-	t6050 = of_device_is_compatible(dev->of_node, "apple,t6050-smc");
-	if (t6050)
+	described = of_device_is_compatible(dev->of_node, "apple,t6050-smc") ||
+		    of_device_is_compatible(dev->of_node, "apple,t8152-smc");
+	if (described)
 		ret = devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
 					 apple_smc_t6050_devs,
 					 ARRAY_SIZE(apple_smc_t6050_devs), NULL, 0, NULL);
@@ -911,7 +924,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	ret = apple_smc_add_described_devices(smc, apple_smc_described_devs,
 					      ARRAY_SIZE(apple_smc_described_devs));
-	if (ret || !t6050)
+	if (ret || !described)
 		return ret;
 
 	return apple_smc_add_described_devices(smc, apple_smc_t6050_described_devs,
@@ -1281,6 +1294,14 @@ static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *na
 	return -1;
 }
 
+static bool apple_smc_wake_reason_set(const struct apple_smc *smc,
+				      u64 record, const char *name)
+{
+	int bit = apple_smc_wake_reason_bit(smc, name);
+
+	return bit >= 0 && bit < 64 && (record & BIT_ULL(bit));
+}
+
 static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 {
 	return apple_rtkit_rx_irq(smc->rtk);
@@ -1435,8 +1456,9 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	}
 	/* Zero when nothing the SMC watches woke the AP: the PMU's RTC, for one. */
 	if (mbsw && !smc->sleep_policy)
-		apple_sleep_radio_at_wake(smc->wake_record &
-					  BIT_ULL(apple_smc_wake_reason_bit(smc, "wifibt")));
+		apple_sleep_radio_at_wake(apple_smc_wake_reason_set(smc,
+								    smc->wake_record,
+								    "wifibt"));
 	if (smc->sleep_policy) {
 		if (!ret) {
 			apple_smc_sleep_wait(smc->waka_at, smc->sleep_policy->waka_to_pmvc_us);
