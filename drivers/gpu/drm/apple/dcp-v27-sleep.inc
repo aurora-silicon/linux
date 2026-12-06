@@ -546,6 +546,7 @@ static int dcp_v27_step(struct dcp_v27_sleep *s, const char *what, int ret)
  * crossbar output). The processor then sleeps as an idle one. The port controller's state
  * brings the display back after the wake as a newly plugged one.
  *
+ * Without a Type-C route, release a stale RemotePort left by a fixed HDMI unplug.
  * Returns 1 if a display was released, 0 if there was none, or the error that refuses the
  * sleep.
  */
@@ -580,7 +581,9 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 		return ret;
 	}
 	if (!ret)
-		return 0;
+		return dcp->s2r_hdmi_irq_disabled ? dcp_hdmi_release_stale(dcp) : 0;
+
+	dcp->sleep_v27->ext_torn = true;
 	WRITE_ONCE(dcp->sleep_v27_torn, true);
 	/* The mode is the saved state's: the console's, when the suspend switched to it. */
 	dev_info(dcp->dev, "ext %u: sink torn down for the sleep (connector %s, saved mode %s)\n",
@@ -637,6 +640,8 @@ static int dcp_v27_ext_quiesce(struct apple_dcp *dcp)
 	ktime_t start = ktime_get(), deadline = ktime_add_ms(start, V27_EXT_QUIET_MS);
 	char what[32] = "";
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_ext_quiesce, dcp);
 
 	for (;;) {
 		if (!dcp_v27_ext_busy(dcp, what, sizeof(what))) {
@@ -1312,6 +1317,8 @@ static int dcp_v27_reopen_live(struct apple_dcp *dcp)
 	bool per_call;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_reopen_live, dcp);
+
 	ret = dcp_v27_disp_dart_release(s);
 	if (ret)
 		return ret;
@@ -1644,11 +1651,12 @@ static bool dcp_v27_peer_released(struct apple_dcp *dcp)
 	return !dcp->peer_reserved && !dcp->peer_owner;
 }
 
+static int dcp_v27_prepare_firmware(struct apple_dcp *dcp);
+
 static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 {
 	struct dcp_v27_sleep *s;
 	unsigned int i;
-	bool soft_first;
 	int ret;
 
 	ret = dcp_ext_idle_suspend(dcp);
@@ -1727,11 +1735,15 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
 	if (dcp_v27_external(dcp) && t6050_ext_sleep) {
+		/* Drain the edge handler and its pulse timer before taking the fabric lock. */
+		if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
+			dcp_s2r_hdmi_irq_disable(dcp);
+			dcp_hdmi_disable(dcp);
+		}
 		ret = dcp_v27_ext_release(dcp);
 		if (ret < 0)
 			return ret;
 		if (ret) {
-			s->ext_torn = true;
 			ret = dcp_v27_step(s, "quiesce", dcp_v27_ext_quiesce(dcp));
 			if (ret)
 				return ret;
@@ -1777,6 +1789,18 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	s->ext_pipe = READ_ONCE(dcp->pipe_enabled_h17p);
 	s->ext_torn |= READ_ONCE(dcp->sleep_v27_torn);
 	s->attempt++;
+	return dcp_v27_prepare_firmware(dcp);
+}
+
+static int dcp_v27_prepare_firmware(struct apple_dcp *dcp)
+{
+	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	unsigned int i;
+	bool soft_first;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_prepare_firmware, dcp);
+
 	ret = dcp_v27_sleep_register(dcp, s);
 	if (ret)
 		return ret;
@@ -1914,6 +1938,19 @@ uncertain:
 	return dcp_v27_fail(s, ret);
 }
 
+static void dcp_v27_hdmi_resume(struct apple_dcp *dcp)
+{
+	if (!dcp->s2r_hdmi_irq_disabled || READ_ONCE(dcp->crashed))
+		return;
+
+	dcp_hdmi_enable(dcp);
+	dcp_s2r_hdmi_irq_enable(dcp);
+	/* A plug while the edge detector was masked may have left HPD high. */
+	if (!READ_ONCE(dcp->dptxport[0].connected) &&
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
+		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
+}
+
 static int dcp_v27_sleep_suspend(struct apple_dcp *dcp)
 {
 	int ret;
@@ -1934,8 +1971,10 @@ static int dcp_v27_sleep_suspend(struct apple_dcp *dcp)
 			 dcp->sleep_v27 && dcp->sleep_v27->steps_len ?
 			 dcp->sleep_v27->steps : " refused before its calls", ret);
 	/* A device whose suspend fails gets no resume: its ports are let go here. */
-	if (ret)
+	if (ret) {
 		dcp_v27_ext_replug(dcp, false);
+		dcp_v27_hdmi_resume(dcp);
+	}
 	return ret;
 }
 
@@ -2003,6 +2042,8 @@ static int dcp_v27_sleep_resume(struct apple_dcp *dcp)
 		return ret;
 	/* Also when the restart failed: the port can go to another pipeline. */
 	dcp_v27_ext_replug(dcp, !ret);
+	if (!ret)
+		dcp_v27_hdmi_resume(dcp);
 	if (!ret && dcp_ext_idle_capable(dcp))
 		dcp_ext_idle_kick(dcp);
 	return ret;

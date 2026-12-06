@@ -139,6 +139,7 @@ config DRM_APPLE_DISPLAY_KUNIT_TEST
 	bool "KUnit tests for Apple display mode probing" if !KUNIT_ALL_TESTS
 	depends on KUNIT && DRM_APPLE
 	select DRM_KUNIT_TEST_HELPERS
+	select IRQ_SIM if APPLE_SOC_SLEEP && GPIOLIB
 	select DRM_CLIENT
 	default KUNIT_ALL_TESTS
 	help

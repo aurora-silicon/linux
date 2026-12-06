@@ -2,6 +2,8 @@
 /* Included by dcp.c to verify DART wake ordering on s2r_disp_dart_with_dcp pipelines. */
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
+#include <linux/gpio/driver.h>
+#include <linux/irq_sim.h>
 
 enum dcp_s2r_test_op {
 	DCP_S2R_TEST_GAPF = 1,
@@ -448,7 +450,187 @@ static void dcp_s2r_quiesce_idle_success(struct kunit *test)
 			      APPLE_DCP_COPROC_CPU_STATUS_STOPPED));
 }
 
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && IS_ENABLED(CONFIG_GPIOLIB)
+struct dcp_s2r_hdmi_test {
+	struct apple_dcp dcp;
+	struct apple_connector connector;
+	struct apple_epic_service service;
+	struct gpio_chip gpio;
+	struct completion hotplug;
+	int level;
+	unsigned int releases;
+	unsigned int drains;
+	int prepare_error;
+};
+
+static int dcp_s2r_test_hpd(struct gpio_chip *gc, unsigned int line)
+{
+	struct dcp_s2r_hdmi_test *ctx = gpiochip_get_data(gc);
+
+	return ctx->level;
+}
+
+static irqreturn_t dcp_s2r_test_hotplug(int irq, void *data)
+{
+	struct dcp_s2r_hdmi_test *ctx = container_of(data, struct dcp_s2r_hdmi_test, dcp);
+
+	complete(&ctx->hotplug);
+	return IRQ_HANDLED;
+}
+
+static int dcp_s2r_test_release_display(struct apple_epic_service *service)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_s2r_hdmi_test *ctx = test->priv;
+
+	KUNIT_EXPECT_TRUE(test, irqd_irq_disabled(irq_get_irq_data(ctx->dcp.hdmi_hpd_irq)));
+	KUNIT_EXPECT_EQ(test, ctx->level, 0);
+	KUNIT_EXPECT_PTR_EQ(test, service, &ctx->service);
+	ctx->releases++;
+	return 0;
+}
+
+static int dcp_s2r_test_hdmi_drain(struct apple_dcp *dcp)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dcp_s2r_hdmi_test *ctx = test->priv;
+
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	ctx->drains++;
+	return 0;
+}
+
+static int dcp_s2r_test_hdmi_prepare(struct apple_dcp *dcp)
+{
+	struct dcp_s2r_hdmi_test *ctx = container_of(dcp, struct dcp_s2r_hdmi_test, dcp);
+
+	if (ctx->prepare_error)
+		return ctx->prepare_error;
+	dcp->sleep_v27->phase = V27_PREPARED;
+	return 0;
+}
+
+static int dcp_s2r_test_hdmi_restart(struct apple_dcp *dcp)
+{
+	dcp->sleep_v27->phase = V27_LIVE;
+	return 0;
+}
+
+static void dcp_s2r_test_dispose_irq(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	irq_dispose_mapping(dcp->hdmi_hpd_irq);
+}
+
+static void dcp_s2r_v27_fixed_hdmi(struct kunit *test)
+{
+	static const char compat[] = "apple,t6050-dcpext";
+	u8 args[8] = {};
+	struct property props[] = {
+		{ .name = "compatible", .value = (void *)compat, .length = sizeof(compat),
+		  .next = &props[1] },
+		{ .name = "apple,sleep-power-args", .value = args, .length = sizeof(args),
+		  .next = &props[2] },
+		{ .name = "apple,sleep-a500-args", .value = args, .length = sizeof(args) },
+	};
+	struct device_node node = { .properties = props };
+	struct dcp_s2r_hdmi_test *ctx;
+	struct irq_domain *domain;
+	struct irq_data *irq;
+	struct apple_dcp *dcp;
+	struct device *dev;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	test->priv = ctx;
+	dcp = &ctx->dcp;
+	dev = kunit_device_register(test, "dcp-s2r-hdmi");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	ctx->gpio = (struct gpio_chip) {
+		.label = dev_name(dev), .parent = dev, .get = dcp_s2r_test_hpd,
+		.base = -1, .ngpio = 1,
+	};
+	KUNIT_ASSERT_EQ(test, devm_gpiochip_add_data(dev, &ctx->gpio, ctx), 0);
+	dcp->hdmi_hpd = gpio_device_get_desc(ctx->gpio.gpiodev, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp->hdmi_hpd);
+
+	domain = devm_irq_domain_create_sim(dev, NULL, 1);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, domain);
+	dcp->hdmi_hpd_irq = irq_create_mapping(domain, 0);
+	KUNIT_ASSERT_GT(test, dcp->hdmi_hpd_irq, 0);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dev, dcp_s2r_test_dispose_irq, dcp), 0);
+	init_completion(&ctx->hotplug);
+	KUNIT_ASSERT_EQ(test, devm_request_threaded_irq(dev, dcp->hdmi_hpd_irq, NULL,
+							dcp_s2r_test_hotplug, IRQF_ONESHOT,
+							dev_name(dev), dcp), 0);
+	irq = irq_get_irq_data(dcp->hdmi_hpd_irq);
+	dcp->dev = dev;
+	dev->of_node = &node;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_test_clear_of_node, dev), 0);
+	dcp->hw = apple_dcp_hw_t6050_dcpext;
+	dcp->active = true;
+	dcp->retain_dma = true;
+	dcp->rtk = (struct apple_rtkit *)ctx;
+	dcp->connector = &ctx->connector;
+	mutex_init(&dcp->hpd_mutex);
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_ASSERT_EQ(test, dcp_hdmi_init(dcp), 0);
+	dcp_hdmi_enable(dcp);
+	dcp->dptxport[0].service = &ctx->service;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].connected = true;
+	kunit_activate_static_stub(test, dptxport_release_display, dcp_s2r_test_release_display);
+	kunit_activate_static_stub(test, dcp_v27_ext_quiesce, dcp_s2r_test_hdmi_drain);
+	kunit_activate_static_stub(test, dcp_v27_prepare_firmware, dcp_s2r_test_hdmi_prepare);
+	kunit_activate_static_stub(test, dcp_v27_reopen_live, dcp_s2r_test_hdmi_restart);
+
+	/* A high GPIO vetoes suspend even before DRM has reported the sink. */
+	ctx->level = 1;
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->drains, 0U);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
+
+	/* The physical cable also vetoes sleep with an idle RemotePort. */
+	dcp->dptxport[0].connected = false;
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+
+	dcp->dptxport[0].connected = true;
+	ctx->level = 0;
+	ctx->prepare_error = -ECANCELED;
+	KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(dcp), -ECANCELED);
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->drains, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_v27_torn);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_v27->ext_torn);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+
+	/* A plug after successful preparation must reach the handler on resume. */
+	dcp->dptxport[0].connected = true;
+	ctx->prepare_error = 0;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
+	KUNIT_ASSERT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_ASSERT_TRUE(test, irqd_irq_disabled(irq));
+	ctx->level = 1;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_resume(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 2U);
+	KUNIT_EXPECT_EQ(test, ctx->drains, 2U);
+}
+#endif
+
 static struct kunit_case dcp_s2r_cases[] = {
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && IS_ENABLED(CONFIG_GPIOLIB)
+	KUNIT_CASE(dcp_s2r_v27_fixed_hdmi),
+#endif
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),

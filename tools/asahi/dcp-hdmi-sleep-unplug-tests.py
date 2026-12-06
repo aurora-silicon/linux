@@ -41,7 +41,7 @@ MUTATIONS = {
                    'gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)'),
     # Release the HDMI connector while a Type-C display owns the pipeline.
     'ignore-borrowed': ('release',
-                        '\tif (dcp->active_typec_route)\n\t\treturn;\n',
+                        '\tif (dcp->active_typec_route)\n\t\treturn 0;\n',
                         ''),
     # Release a borrowed T6030 native pipeline at suspend.
     'suspend-ignore-borrowed': ('suspend',
@@ -73,8 +73,8 @@ MUTATIONS = {
     'no-suspend-check': ('dcp', '\t\tdcp_hdmi_suspend(dcp);\n', ''),
     # Leave a stale DPTX link connected when HPD is low without a DRM connector.
     'no-stale-dptx-release': ('release',
-                              '\tif (!connected) {\n\t\tdcp_dptx_disconnect(dcp, 0);\n\t\treturn;\n\t}\n',
-                              '\tif (!connected)\n\t\treturn;\n'),
+                              '\tif (!connected)\n\t\treturn dcp_dptx_disconnect(dcp, 0) ?: 1;\n',
+                              '\tif (!connected)\n\t\treturn 0;\n'),
 }
 
 def block(text, start):

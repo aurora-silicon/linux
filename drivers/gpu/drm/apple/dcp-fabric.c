@@ -1360,32 +1360,38 @@ void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp)
 	dcp_fabric_hdmi_unplugged_locked(dcp);
 }
 
-static void dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp,
-					      const char *log_msg)
+/* Return 1 after a release, 0 if skipped, or a stale port's release error. */
+static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp, bool stale_only,
+					     const char *log_msg)
 {
 	bool connected;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
 
 	if (dcp->active_typec_route)
-		return;
+		return 0;
 
 	connected = dcp->connector && READ_ONCE(dcp->connector->connected);
-	if (!connected && !READ_ONCE(dcp->dptxport[0].connected))
-		return;
+	if ((connected && stale_only) || (!connected && !READ_ONCE(dcp->dptxport[0].connected)))
+		return 0;
 
 	if (!dcp->hdmi_hpd || gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
-		return;
+		return 0;
 
-	if (!connected) {
-		dcp_dptx_disconnect(dcp, 0);
-		return;
-	}
+	if (!connected)
+		return dcp_dptx_disconnect(dcp, 0) ?: 1;
 
 	if (log_msg)
 		dev_info(dcp->dev, "%s\n", log_msg);
 	dcp_hdmi_disconnect(dcp);
 	dcp_fabric_hdmi_unplugged_locked(dcp);
+	return 1;
+}
+
+int dcp_hdmi_release_stale(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	return dcp_hdmi_release_unplugged_locked(dcp, true, NULL);
 }
 
 /*
@@ -1414,7 +1420,7 @@ void dcp_hdmi_suspend(struct apple_dcp *dcp)
 		return;
 	}
 
-	dcp_hdmi_release_unplugged_locked(dcp, NULL);
+	dcp_hdmi_release_unplugged_locked(dcp, false, NULL);
 }
 
 /*
@@ -1426,7 +1432,7 @@ void dcp_hdmi_unplugged_in_sleep(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
 
-	dcp_hdmi_release_unplugged_locked(dcp, "HDMI display unplugged during sleep");
+	dcp_hdmi_release_unplugged_locked(dcp, false, "HDMI display unplugged during sleep");
 }
 
 static void dcp_hdmi_settle_work(struct work_struct *work)
