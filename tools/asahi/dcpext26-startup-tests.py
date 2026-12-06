@@ -94,7 +94,7 @@ struct dcp_parse_ctx {void *dcp;const void *blob;u32 pos,len;};
 struct apple_epic_service;struct apple_dcp_afkep;
 struct apple_epic_service_ops {const char *name;bool reusable,optional,open_later,singleton;int (*prepare)(struct apple_epic_service *,const char *,const char *,s64);int (*revalidate)(struct apple_epic_service *,const char *,const char *,s64);void (*init)(struct apple_epic_service *,const char *,const char *,s64);void (*teardown)(struct apple_epic_service *);void (*init_props)(struct apple_epic_service *,s64,const void *,size_t);};
 struct apple_epic_service {struct apple_dcp_afkep *ep;const struct apple_epic_service_ops *ops;bool enabled,torndown,pending_open,defer_start,started;unsigned users;int lock;u32 channel;void *cookie;const char *pending_name,*pending_class;s64 pending_unit;int cmd_map[1];};
-struct dptx_port {struct apple_epic_service *service;s64 unit;bool enabled,connected;int enable_completion;};
+struct dptx_port {struct apple_epic_service *service;s64 unit;bool enabled,connected,closed;int enable_completion;};
 struct apple_dcp {
  const void *push_out_prefill;
  bool native,ext26_services_open,v27_j714s,v27_sleep_transport,dcpext;
@@ -124,6 +124,7 @@ static unsigned opened[256][16],queued,published;
 static int open_error;
 static void afk_populate_service_debugfs(struct apple_epic_service *s){}
 static void afk_remove_service_debugfs(struct apple_epic_service *s){}
+static void afk_service_abort_waiters_locked(struct apple_epic_service *s){}
 static void afk_recv_handle_teardown(struct apple_dcp_afkep *e,u32 c){}
 static void afk_retry_service_init(struct apple_dcp_afkep *ep);
 void afk_service_retry(struct apple_dcp_afkep *ep);
@@ -264,16 +265,18 @@ static bool dcp_fail_stop(struct apple_dcp *d){return d->native;}
 static int iomfb_queue_command(struct apple_dcp *d,bool o,const struct dcp_method_entry *m,u32 i,u32 n,void *p,dcp_callback_t cb,void *c){abort();}
 static u64 ktime_get_ns(void){return 1;}
 static void dcp_send_message(struct apple_dcp *,u8,u64);
+static int dcp_send_message_ret(struct apple_dcp *d,u8 ep,u64 m){dcp_send_message(d,ep,m);return 0;}
 static void dcp_ack(struct apple_dcp *,enum dcp_context_id);
+static int dcp_push_try(struct apple_dcp *,bool,const struct dcp_method_entry *,u32,u32,void *,dcp_callback_t,void *);
 /* No thread waits for the channels to go idle in this single-threaded control. */
 static void iomfb_channels_idle_wake(struct apple_dcp *d){(void)d;}
 static void dcp_push(struct apple_dcp *,bool,const struct dcp_method_entry *,u32,u32,void *,dcp_callback_t,void *);
 static void boot_done(struct apple_dcp *,void *,void *);
 static unsigned commands,callback_acks;static int bad_status,corrupt;static bool byte_reply;static u8 memory[0x100000];
 '''
-for name in ['dcp_tx_offset','dcp_call_context','dcp_get_channel','dcp_packet_start','dcp_push_depth','dcp_pop_depth','dcpep_msg','dcpep_ack','dcp_push_context','dcp_push','dcp_ack','dcpep_handle_ack']:
+for name in ['dcp_tx_offset','dcp_call_context','dcp_get_channel','dcp_packet_start','dcp_push_depth','dcp_pop_depth','dcpep_msg','dcpep_ack','dcp_push_context','dcp_push_try','dcp_push','dcp_ack','dcpep_handle_ack']:
     code=fn(iom,name)
-    if name in ['dcp_push','dcp_ack']:code='static '+code
+    if name in ['dcp_push_try','dcp_push','dcp_ack']:code='static '+code
     transport+=code+'\n'
 transport+=block(native,'static const struct dcp_method_entry dcp_methods[')+'\n'+block(native,'struct ext26_boot {')+'\n'
 for name in ['ext26_boot_next','ext26_boot_callback','ext26_bandwidth']:

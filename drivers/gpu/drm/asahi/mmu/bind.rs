@@ -16,7 +16,6 @@ pub(crate) struct PreparedUserMap {
     offset: u64,
     single_page: bool,
     sparse_tile: bool,
-    context: context::PreparedBinding,
     _residency: Option<residency::Lease>,
     _sg_lease: kernel::drm::gem::shmem::SGLease<gem::AsahiObject>,
 }
@@ -91,7 +90,6 @@ impl Vm {
         }
         gem::validate_vm_binding(gem, self)?;
         let residency = self.enter_residency_metadata()?;
-        let context = self.prepare_context_binding(addr, size, offset)?;
         let resources = VmOpResources::with_gpuvas(self.memory_client())?;
         // SAFETY: As in `Vm::bind_object()`, the device is bound while its file can issue binds.
         let dev = unsafe { self.dev.as_bound() };
@@ -119,7 +117,6 @@ impl Vm {
             offset,
             single_page,
             sparse_tile,
-            context,
         })
     }
 
@@ -176,12 +173,7 @@ impl Vm {
                                 context: &mut ctx,
                                 flags,
                             });
-                            let retired = result.is_ok().then(|| {
-                                let retired = self.commit_context_binding(
-                                    &map.gem,
-                                    &map.context,
-                                    ctx.bind_sequence,
-                                );
+                            if result.is_ok() {
                                 self.track_shared_binding(
                                     &map.gem,
                                     map.addr,
@@ -190,11 +182,9 @@ impl Vm {
                                     map.single_page,
                                     ctx.bind_sequence,
                                 );
-                                retired
-                            });
+                            }
                             drop(inner);
                             drop(commit);
-                            drop(retired);
                             Some(result)
                         }
                         Err(error) if error == EIO => {
@@ -215,16 +205,11 @@ impl Vm {
                                 inner
                                     .unique_gpuvm
                                     .sm_unmap(unmap.iova, unmap.size, &mut ctx);
-                            let retired = result.is_ok().then(|| {
-                                let retired = self.untrack_context_ranges(core::iter::once(
-                                    unmap.iova..unmap.iova + unmap.size,
-                                ));
+                            if result.is_ok() {
                                 self.untrack_shared_range(unmap.iova, unmap.size);
-                                retired
-                            });
+                            }
                             drop(inner);
                             drop(commit);
-                            drop(retired);
                             Some(result)
                         }
                         Err(error) if error == EIO => {

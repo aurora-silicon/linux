@@ -132,6 +132,11 @@ static void fill_station(struct centauri_t6050_wifi *wifi,
 			 struct station_info *sinfo);
 static int stats_query(struct centauri_t6050_wifi *wifi, unsigned int bit,
 		       u8 scope, u64 slice, size_t *size);
+static void data_counters_read(struct centauri_t6050_wifi *wifi,
+			       struct net_device_stats *counters)
+{
+	*counters = wifi->netdev->stats;
+}
 
 static void mutex_lock(int *l) { assert(!*l); *l = 1; }
 static void mutex_unlock(int *l) { assert(*l); *l = 0; }
@@ -629,6 +634,7 @@ typedef uint32_t u32;
 #define ESCO_LINK 2
 #define dma_rmb() ((void)0)
 #define dev_err(...) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
 
@@ -838,7 +844,8 @@ def main():
     )
     bt_prod = "\n\n".join(
         extract_fn(bt_src, name)
-        for name in ("cen_rx_pending", "cen_tx_ready", "cen_io_work")
+        for name in ("cen_rx_pending", "cen_tx_ready", "cen_rx_consume",
+                     "cen_io_work")
     )
 
     wifi_variants = [("wifi-production", WIFI_PRELUDE + wifi_prod + WIFI_TESTS, 0, None)]

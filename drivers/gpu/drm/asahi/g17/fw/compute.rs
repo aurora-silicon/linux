@@ -50,7 +50,7 @@ const V25F84_UNK_0A599_FIRST: u64 = 0x0000_0132_0040_0020;
 /// registers the program writes are the native `generateRegisterList`
 /// formulas use `com.apple.AGXG17P`; the
 /// disabled program keeps the native disabled constants.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScratchRequest {
     pages: u16,
     window: u64,
@@ -76,6 +76,15 @@ impl ScratchRequest {
     /// Native tail reservation when enabled.
     const TAIL_ENABLED: u64 = 8;
 
+    /// Disabled shader-context scratch request.
+    pub(crate) const NONE: Self = Self {
+        pages: 0,
+        window: Self::WINDOW_DISABLED,
+        stack: Self::STACK_DISABLED,
+        driver: 0,
+        tail: 0,
+    };
+
     /// Payload-free layouts request no scratch even if depth/cliques are set.
     /// Otherwise derive the Gen1 end and round it up with the native two-page
     /// guard; the per-register words are the native formulas, so they are
@@ -86,13 +95,7 @@ impl ScratchRequest {
         let user = (layout >> 32) & u64::from(u16::MAX);
         let driver = (layout >> 48) & u64::from(u16::MAX);
         if user == 0 && driver == 0 {
-            return Ok(Self {
-                pages: 0,
-                window: Self::WINDOW_DISABLED,
-                stack: Self::STACK_DISABLED,
-                driver: 0,
-                tail: 0,
-            });
+            return Ok(Self::NONE);
         }
         let threads = cliques.checked_mul(Self::THREADS_PER_CLIQUE).ok_or(EINVAL)?;
         let stack_bytes = threads
@@ -253,7 +256,7 @@ impl OperandState {
 /// count.
 const CHECKPOINTS: [u16; 4] = [39, 40, 40, COMPUTE_REGISTERS as u16];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IntersectionTables {
     pub(crate) pool: u64,
     pub(crate) pool_bytes: u64,
@@ -296,6 +299,20 @@ impl IntersectionTables {
             return Err(EINVAL);
         }
         Ok(Self { pool, pool_bytes, auxiliary: 0, first, count, default_program, default_control })
+    }
+
+    pub(crate) fn parse_opt(bytes: &[u8]) -> Result<Option<Self>> {
+        let chunks = bytes.chunks_exact(8);
+        let rem = chunks.remainder();
+        if chunks
+            .into_iter()
+            .all(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap()) == 0)
+            && rem.iter().all(|&b| b == 0)
+        {
+            return Ok(None);
+        }
+        let tables = Self::parse(bytes)?;
+        Ok(tables.enabled().then_some(tables))
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {

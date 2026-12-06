@@ -34,6 +34,7 @@ struct apple_pmp_telemetry {
 	void __iomem *sram;
 	void __iomem *asc;
 	bool online;
+	bool has_gpu_policy;
 	spinlock_t gpu_lock;
 	struct apple_pmp_gpu_lease gpu;
 	u64 generation;
@@ -172,6 +173,10 @@ struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
 		if (sensors->dev != &pdev->dev)
 			continue;
+		if (!sensors->has_gpu_policy) {
+			ret = -ENODEV;
+			break;
+		}
 		if (!READ_ONCE(sensors->online)) {
 			ret = -EPROBE_DEFER;
 			continue;
@@ -347,6 +352,13 @@ bool apple_pmp_telemetry_supported(const struct device_node *np)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_telemetry_supported);
 
+static bool apple_pmp_hwmon_supported(const struct device_node *np)
+{
+	return apple_pmp_telemetry_supported(np) ||
+	       of_device_is_compatible(np, "apple,t8122-pmp-v2") ||
+	       of_device_is_compatible(np, "apple,t6030-pmp-v2");
+}
+
 static void apple_pmp_thermal_unregister(void *data)
 {
 	platform_device_unregister(data);
@@ -373,7 +385,7 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	struct device *hwmon;
 	int ret;
 
-	if (!apple_pmp_telemetry_supported(dev->of_node))
+	if (!apple_pmp_hwmon_supported(dev->of_node))
 		return 0;
 	if (size < apple_pmp_temp_records[PMP_TEMP_CHANNELS - 1].offset +
 			   PMP_TEMP_RECORD_SIZE)
@@ -394,6 +406,7 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	sensors->sram = sram;
 	sensors->asc = asc;
 	sensors->online = true;
+	sensors->has_gpu_policy = apple_pmp_telemetry_supported(dev->of_node);
 	sensors->generation = atomic64_inc_return(&apple_pmp_telemetry_generation);
 	mutex_lock(&apple_pmp_telemetry_lock);
 	list_add_tail_rcu(&sensors->list, &apple_pmp_telemetry_list);
@@ -405,6 +418,8 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 		if (IS_ERR(hwmon))
 			return PTR_ERR(hwmon);
 	}
+	if (!sensors->has_gpu_policy)
+		return 0;
 	data.read = apple_pmp_sensor_read;
 	data.cookie = sensors;
 	data.dev = dev;

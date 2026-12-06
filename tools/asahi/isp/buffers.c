@@ -33,6 +33,7 @@ typedef u64 dma_addr_t;
 #define isp_num_capmeta(i) \
 	((i)->hw->capture_meta_size ? ISP_CAPMETA_BUFFERS : 0)
 #define isp_get_current_format(i) (&(i)->fmt)
+#define isp_get_stream_format(i) (&(i)->fmt)
 #define isp_fw_iova(i, x) ((x) & (i)->fw_iova_mask)
 static pthread_mutex_t buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int acquisitions;
@@ -221,6 +222,7 @@ struct apple_isp {
 	int ipc_error, buf_lock, video_lock;
 	unsigned int current_ch;
 	struct vb2_queue vbq;
+	struct vb2_queue *active_vbq;
 	unsigned long state;
 	void *exposure_priority, *power_line_frequency;
 	bool ipc_failed;

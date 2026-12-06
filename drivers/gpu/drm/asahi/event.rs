@@ -38,6 +38,9 @@ pub(crate) struct EventInner {
     gpu_stamp: GpuWeakPointer<Stamp>,
     /// GPU pointer to the firmware-internal event stamp
     gpu_fw_stamp: GpuWeakPointer<FwStamp>,
+    /// CPU pointer to the firmware-internal event stamp, read only for diagnostics
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    fw_stamp: *const AtomicU32,
 }
 
 /// SAFETY: The event slots are safe to send across threads.
@@ -121,6 +124,16 @@ impl EventInner {
         crate::pgtable::poc_barrier();
         self.current()
     }
+
+    /// Read the firmware-internal stamp (what stamp barriers wait on), for diagnostics only.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) fn current_fw_noncoherent(&self) -> EventValue {
+        crate::pgtable::clean_invalidate_poc(self.fw_stamp.cast(), core::mem::size_of::<u32>());
+        crate::pgtable::poc_barrier();
+        // SAFETY: as for `current`: the pointer names this slot's word of the EventManager's
+        // firmware stamp array, which the slot allocator's guard keeps alive.
+        EventValue(unsafe { &*self.fw_stamp }.load(Ordering::Acquire))
+    }
 }
 
 impl slotalloc::SlotItem for EventInner {
@@ -180,6 +193,8 @@ impl EventManager {
                         stamp: &inner.stamps[slot as usize].0,
                         gpu_stamp: inner.stamps.weak_item_pointer(slot as usize),
                         gpu_fw_stamp: inner.fw_stamps.weak_item_pointer(slot as usize),
+                        #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+                        fw_stamp: &inner.fw_stamps[slot as usize].0,
                     })
                 },
                 c_str!("EventManager::SlotAllocator"),

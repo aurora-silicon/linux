@@ -70,6 +70,10 @@
 #define CISP_CMD_CH_ALS_DISABLE				     0x0a1d
 #define CISP_CMD_CH_CNR_START				     0x0a2f
 #define CISP_CMD_CH_MBNR_ENABLE				     0x0a3a
+#define CISP_CMD_CH_TILE_GDC_ENABLE			     0x0a42
+#define CISP_CMD_CH_MAX_GDC_STRENGTH_GET		     0x0a46
+#define CISP_CMD_CH_GDC_STRENGTH_SET			     0x0a47
+#define CISP_CMD_CH_DESKVIEW_MODE_SET			     0x0a50
 #define CISP_CMD_CH_OUTPUT_CONFIG_SET			     0x0b01
 #define CISP_CMD_CH_OUTPUT_CONFIG_SCL1_SET		     0x0b09
 #define CISP_CMD_CH_PREVIEW_STREAM_SET			     0x0b0d
@@ -277,6 +281,8 @@ static_assert(sizeof(struct cmd_flicker_sensor_set) == 0xc);
 
 int isp_cmd_send(struct apple_isp *isp, void *args, u32 insize, u32 outsize,
 		 int timeout);
+int isp_cmd_send_data(struct apple_isp *isp, void *args, u32 insize,
+		      u32 outsize, int timeout);
 int isp_cmd_start(struct apple_isp *isp, u32 mode);
 int isp_cmd_stop(struct apple_isp *isp, u32 mode);
 int isp_cmd_stop_cold(struct apple_isp *isp, u32 mode);
@@ -830,5 +836,80 @@ static_assert(sizeof(struct cmd_ch_semantic_awb_enable) == 0x10);
 int isp_cmd_ch_semantic_video_enable(struct apple_isp *isp, u32 chan,
 				     u32 enable);
 int isp_cmd_ch_semantic_awb_enable(struct apple_isp *isp, u32 chan, u32 enable);
+
+struct cmd_ch_sensor_lsc_info_legacy {
+	u64 opcode;
+	u32 chan;
+	u8 num_x;
+	u8 num_y;
+	u16 data_size;
+} __packed;
+static_assert(sizeof(struct cmd_ch_sensor_lsc_info_legacy) == 0x10);
+
+struct cmd_ch_sensor_lsc_info_h17 {
+	u64 opcode;
+	u32 chan;
+	u8 num_x;
+	u8 num_y;
+	u16 data_size;
+	u8 bit_depth;
+	u8 pad_11[3];
+} __packed;
+static_assert(sizeof(struct cmd_ch_sensor_lsc_info_h17) == 0x14);
+
+struct cmd_ch_sensor_lsc_grid_legacy {
+	u64 opcode;
+	u32 chan;
+	u8 valid;
+	u8 pad_d[3];
+	u32 x_coords[ISP_LSC_LEGACY_MAX_GRID_X];
+	u32 y_coords[ISP_LSC_LEGACY_MAX_GRID_Y];
+} __packed;
+static_assert(sizeof(struct cmd_ch_sensor_lsc_grid_legacy) == 0xb0);
+
+struct cmd_ch_sensor_lsc_grid_h17 {
+	u64 opcode;
+	u32 chan;
+	u8 valid;
+	u8 pad_d[3];
+	u32 x_coords[ISP_LSC_MAX_GRID_X];
+	u32 y_coords[ISP_LSC_MAX_GRID_Y];
+} __packed;
+static_assert(sizeof(struct cmd_ch_sensor_lsc_grid_h17) == 0x114);
+
+int isp_cmd_ch_sensor_lsc_info_get(struct apple_isp *isp, u32 chan,
+				   u8 *num_x, u8 *num_y, u16 *data_size,
+				   u8 *bit_depth);
+int isp_cmd_ch_sensor_lsc_grid_get(struct apple_isp *isp, u32 chan,
+				   struct isp_permodule_lsc *lsc);
+
+struct cmd_ch_deskview_mode_set {
+	u64 opcode;
+	u32 chan;
+	u32 enable;
+} __packed;
+static_assert(sizeof(struct cmd_ch_deskview_mode_set) == 0x10);
+
+struct cmd_ch_tile_gdc_enable {
+	u64 opcode;
+	u32 chan;
+	u32 enable;
+	u32 unk_10;
+} __packed;
+static_assert(sizeof(struct cmd_ch_tile_gdc_enable) == 0x14);
+
+struct cmd_ch_gdc_strength {
+	u64 opcode;
+	u32 chan;
+	u32 strength[2];
+} __packed;
+static_assert(sizeof(struct cmd_ch_gdc_strength) == 0x14);
+
+int isp_cmd_ch_deskview_mode_set(struct apple_isp *isp, u32 chan, u32 enable);
+int isp_cmd_ch_tile_gdc_enable(struct apple_isp *isp, u32 chan, u32 enable);
+int isp_cmd_ch_max_gdc_strength_get(struct apple_isp *isp, u32 chan,
+				    u32 strength[2]);
+int isp_cmd_ch_gdc_strength_set(struct apple_isp *isp, u32 chan,
+				const u32 strength[2]);
 
 #endif /* __ISP_CMD_H__ */

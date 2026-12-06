@@ -135,6 +135,7 @@ typedef uint64_t u64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define dev_info(d, ...) ((void)(d))
+#define dev_dbg(d, ...) ((void)(d))
 static unsigned errs, armed;
 #define dev_err(d, ...) ((void)(d), errs++)
 #define AV_AUDIOSRV_REPLACE_MS 1000
@@ -149,13 +150,14 @@ static struct lock *lock_take(struct lock *l) {assert(!l->held); l->held = 1; ta
 static void lock_drop(struct lock **l) {if (*l) (*l)->held = 0;}
 #define guard(type) struct lock *_g __attribute__((cleanup(lock_drop))) = lock_take
 #define scoped_guard(type, l) \
-    for (struct lock *_guard __attribute__((cleanup(lock_drop))) = lock_take(l), *_once = _guard; \
-         _once; _once = NULL)
+    for (bool once = true; once; once = false) \
+        for (struct lock *_guard __attribute__((cleanup(lock_drop))) = lock_take(l); \
+             once; once = false)
 struct apple_epic_service {bool torndown; unsigned pins;};
 struct apple_dcp_afkep {int endpoint;};
 struct audiosrv_data {
     struct lock srv_rwsem, plug_lock, audio_cb_rwsem;
-    struct apple_epic_service *srv;
+    struct apple_epic_service *srv, *closing_srv;
     bool plugged, is_open;
     u64 gen, v27_boot_gen;
     struct platform_device *audio_dev;

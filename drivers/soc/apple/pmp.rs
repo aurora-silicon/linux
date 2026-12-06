@@ -962,6 +962,8 @@ impl rtkit::Operations for PmpData {
 
     fn crashed(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _crashlog: Option<&[u8]>) {
         data.fail_display(EIO);
+        // SAFETY: `data.dev.as_raw()` is a live `struct device *` for the lifetime of `PmpData`.
+        unsafe { bindings::apple_pmp_report_mark_crashed(data.dev.as_raw()) };
         dev_err!(data.dev, "PMP firmware crashed");
     }
 }
@@ -1093,6 +1095,16 @@ const HW_CFG_T8112: PmpHwConfig = PmpHwConfig {
     ..HW_CFG_DEFAULT
 };
 
+/// T6020 (M2 Pro): over a sleep only `__DATA` is kept, as on T8112 and T8132: the ADT's
+/// second segment on J414s (27.2), 0xa4000 bytes at offset 0x58000, its offset read from the
+/// SRAM header (word 0x234). When the boot loader supplies `apple,sram-keep`, both offset and
+/// size come from the DT instead. This firmware stops in suspend_late (pmp-export.c).
+const HW_CFG_T6020: PmpHwConfig = PmpHwConfig {
+    sram_backup: Some((0x58000, 0xa4000)),
+    sram_backup_data: true,
+    ..HW_CFG_DEFAULT
+};
+
 /// T8122: the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
 /// (the ADT's second segment, offset 0x36000, size 0x47000) has to be kept. When the
 /// boot loader supplies `apple,sram-keep`, both offset and size come from the DT instead.
@@ -1157,6 +1169,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,t6041-pmp-v2"), &HW_CFG_T6041),
         (of::DeviceId::new(c"apple,t6050-pmp-v2"), &HW_CFG_T6050),
         (of::DeviceId::new(c"apple,t6030-pmp-v2"), &HW_CFG_T6030),
+        (of::DeviceId::new(c"apple,t6020-pmp-v2"), &HW_CFG_T6020),
         (of::DeviceId::new(c"apple,t6000-pmp-v2"), &HW_CFG_DEFAULT),
     ]
 );

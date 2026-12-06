@@ -51,7 +51,7 @@ struct apple_atcphy {
     struct reset_controller_dev rcdev;
     void *dev;
     int lock, dp_link_rate;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, swap_lanes, ss_tunables, usb3_tunables, dp_tunables, usb2_need_reset;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables, usb2_need_reset;
     bool aux_power_requested, mode_dirty, dp_spread_spectrum, dp_presets_valid[5];
     u32 dp_presets[5][16];
     unsigned int dp_idle_pmas, dp_owned_pmas;
@@ -60,7 +60,9 @@ struct apple_atcphy {
     bool pipe_pending, usb_off_pending, usb_off_drained;
     bool usb3_port_off, park_owed;
     bool t8103_dummy_pending, t8103_usb3_retry, t8103_usb3_workaround;
-    bool dp_only, pd_was_off, tunnel_clock_on;
+    bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on, tunnel_attempted, tunnel_saved;
+    u32 tunnel_saved_regs[12];
+    unsigned char tunnel_dpin_rate[2];
     /* T8132 idle runtime PM; these PHYs never power down while idle. */
     bool idle_rpm, rpm_held;
     unsigned int tunnel_rate, tunnel_users;
@@ -143,7 +145,7 @@ static void clear32(void *p, u32 v) { mask32(p, v, 0); }
 static void atcphy_usb2_power_on(struct apple_atcphy *p) { (void)p; usb2_on++; }
 static void __attribute__((unused)) atcphy_t8152_usb2_reset(struct apple_atcphy *p) { (void)p; }
 /* Calibration writes are leaves; the profile test checks their dispatch. */
-static unsigned int dp_bank_writes;
+static unsigned int dp_bank_writes __attribute__((unused));
 static void apple_tunable_apply(void *base, void *tunable)
 { (void)base; (void)tunable; dp_bank_writes++; }
 static void atcphy_apply_tunables(struct apple_atcphy *p, enum atcphy_mode mode)
@@ -156,16 +158,17 @@ static int atc_t8122_tunnel_stop(struct apple_atcphy *p)
 static int atcphy_dp_link_stop_t8122(struct apple_atcphy *p)
 { assert(!p->dp_t8122.pll && !p->dp_t8122.pairs); return 0; }
 #define __iomem
-static bool of_machine_is_compatible(const char *name) { (void)name; return false; }
+static __attribute__((unused)) bool of_machine_is_compatible(const char *name) { (void)name; return false; }
 #ifndef READ_ONCE
 #define READ_ONCE(x) (x)
 #endif
 #ifndef WRITE_ONCE
 #define WRITE_ONCE(v, x) ((v) = (x))
 #endif
-static void atcphy_restore_after_pd_off(struct apple_atcphy *);
+static int atcphy_restore_after_pd_off(struct apple_atcphy *);
 static int atcphy_power_off(struct apple_atcphy *);
 static int atcphy_configure(struct apple_atcphy *, enum atcphy_mode);
+static int atcphy_mux_check(const struct apple_atcphy *, enum atcphy_mode);
 
 /* These units exercise older PHY generations. Never accept a T8132 or T8152 dispatch. */
 static int __attribute__((unused)) atcphy_configure_t8132(struct apple_atcphy *p, enum atcphy_mode mode)
@@ -1033,8 +1036,6 @@ def adverse(root):
     production = ('#define T8103_HOST_BIST ' + str(int('ATCPHY_GENERATION_T8103' not in dispatch and
                   't8103_usb3_workaround' not in dispatch)) +
                   '\n' + production)
-    production = production.replace('bool pipe_pending, usb_off_pending, usb_off_drained;',
-                                    'bool pipe_pending, usb_off_pending, usb_off_drained, tunnel_saved;', 1)
     production += '\n' + ns['block'](ns['atc'], 'enum atcphy_lane {') + ';'
     production += '\n' + ns['block'](ns['atc'], 'struct atcphy_dp_link_rate_configuration {') + ';'
     production += '\n' + ns['block'](ns['atc'], 'static const struct atcphy_dp_link_rate_configuration dp_lr_config[] = {') + ';'
@@ -1236,7 +1237,9 @@ static void successful_scope(void)
         unsigned int before=polls, w=writes, m=mux_writes;
         assert(atcphy_usb3_set_mode(&phy,host ? PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE,0)==0);
         assert(polls==before && writes==w && mux_writes==m);
-        if (!host) assert(before==0);
+        if (!host && !p.hw->no_ss_device) assert(before==0);
+        if (!host && p.hw->no_ss_device)
+            assert(p.usb2_device && p.mode==APPLE_ATCPHY_MODE_USB2 && p.pipe_state==ATCPHY_PIPEHANDLER_STATE_DUMMY);
         assert(!p.mode_dirty && !p.pipe_pending);
     }
     puts("PASS: all matched hardware profiles fixed/ordinary host/device success and duplicate cache controls");
@@ -1964,14 +1967,17 @@ struct apple_atcphy {
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
-    bool dp_only, pd_was_off, tunnel_clock_on;
+    bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on, tunnel_attempted, tunnel_saved;
+    u32 tunnel_saved_regs[12];
+    unsigned char tunnel_dpin_rate[2];
+    int dp_link_rate;
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122;
     const struct atcphy_hw *hw;
     struct { unsigned char *core, *pipehandler; } regs;
     void *dev;
     int lock;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, ss_tunables, usb3_tunables, dp_tunables, mode_dirty;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, ss_tunables, usb3_tunables, dp_tunables, mode_dirty;
     unsigned int dp_owned_pmas, dp_idle_pmas;
     unsigned int dp_usb_context_valid, dp_usb_context_dirty;
     u32 dp_usb_context[2][27];
@@ -1987,6 +1993,9 @@ struct apple_atcphy {
     parts.append(source[start:source.index('\n};', start) + 3])
     parts.append(atc_cio_helpers(source))
     parts.append(r'''
+#ifndef READ_ONCE
+#define READ_ONCE(x) (x)
+#endif
 static u32 pipe_regs[0x1000 / 4], core_regs[0x30000 / 4];
 static unsigned int polls, fail_poll, mux_writes, lane_calls;
 static const char *last_poll;
@@ -2013,7 +2022,7 @@ static void core_clear32(struct apple_atcphy *p, u32 o, u32 v) { core_mask32(p, 
        polls == fail_poll || !(condition) ? -ETIMEDOUT : 0; })
 /* Lane configuration is outside this test: count calls and commit its result. */
 /* Observation is read-only and separately tested; retain production caller control flow. */
-static void __attribute__((unused)) atcphy_restore_after_pd_off(struct apple_atcphy *p) { assert(!p->pd_was_off); }
+static int __attribute__((unused)) atcphy_restore_after_pd_off(struct apple_atcphy *p) { assert(!p->pd_was_off); return 0; }
 static int atcphy_configure(struct apple_atcphy *p, enum atcphy_mode mode);
 
 /* These units exercise older PHY generations. Never accept a T8132 or T8152 dispatch. */
@@ -2375,14 +2384,16 @@ struct apple_atcphy {
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
-    bool dp_only, pd_was_off, tunnel_clock_on;
+    bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on, tunnel_attempted, tunnel_saved;
+    u32 tunnel_saved_regs[12];
+    unsigned char tunnel_dpin_rate[2];
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122;
     const struct atcphy_hw *hw;
     struct { unsigned char *core, *lpdptx, *lioa, *pipehandler; } regs;
     void *dev;
     int lock, dp_link_rate;
-    bool fixed_usb2, fixed_usb3, cio_only, host_active, swap_lanes, ss_tunables, usb3_tunables, dp_tunables;
+    bool fixed_usb2, fixed_usb3, cio_only, host_active, dwc3_running, swap_lanes, ss_tunables, usb3_tunables, dp_tunables;
     bool aux_power_requested, mode_dirty, dp_spread_spectrum, dp_presets_valid[5];
     u32 dp_presets[5][16];
     unsigned int dp_idle_pmas, dp_owned_pmas;
@@ -2448,9 +2459,9 @@ static int atc_t8122_tunnel_stop(struct apple_atcphy *p)
 { assert(!p->tunnel_clock_on && !p->tunnel_users); return 0; }
 static void atcphy_dp_stop_t8122(struct apple_atcphy *p)
 { assert(!p->dp_t8122.aux && !p->dp_t8122.pll); }
-static void atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
-{ assert(!p->hw->dp_t8122); }
-static bool of_machine_is_compatible(const char *name) { (void)name; return false; }
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
+{ assert(!p->hw->dp_t8122); return 0; }
+static __attribute__((unused)) bool of_machine_is_compatible(const char *name) { (void)name; return false; }
 #ifndef READ_ONCE
 #define READ_ONCE(x) (x)
 #endif
@@ -2459,6 +2470,7 @@ static bool of_machine_is_compatible(const char *name) { (void)name; return fals
 #endif
 static int atcphy_power_off(struct apple_atcphy *);
 static int atcphy_configure(struct apple_atcphy *, enum atcphy_mode);
+static int __attribute__((unused)) atcphy_restore_after_pd_off(struct apple_atcphy *p) { assert(!p->pd_was_off); return 0; }
 
 /* These units exercise older PHY generations. Never accept a T8132 or T8152 dispatch. */
 static int __attribute__((unused)) atcphy_configure_t8132(struct apple_atcphy *p, enum atcphy_mode mode)
@@ -2710,7 +2722,10 @@ struct apple_atcphy {
     struct { bool prepared; } cio_sleep;
     struct { void *usb3_dp, *dp_lioa, *dp_common_config; } tunables;
 
-    bool dp_only, pd_was_off, tunnel_clock_on;
+    bool dp_only, pd_was_off, pd_state_forgotten, tunnel_clock_on, tunnel_attempted, tunnel_saved;
+    u32 tunnel_saved_regs[12];
+    unsigned char tunnel_dpin_rate[2];
+    int dp_link_rate;
     unsigned int tunnel_rate, tunnel_users;
     struct { bool aux, pll; unsigned int pairs, rate; } dp_t8122; struct { unsigned char *core; } regs; bool aux_power_requested; };
 struct event { u32 offset, mask, value; } events[32];

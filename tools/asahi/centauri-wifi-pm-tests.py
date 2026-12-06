@@ -72,8 +72,9 @@ STUBS = r'''
 struct centauri_t6050_wifi {
     struct centauri_t6050 *control;
     struct { u8 *window, *bar; uint64_t window_dma; } a;
-    int lock, connect_work, link_work, data_tx_queue;
+    int lock, connect_work, link_work, data_tx_queue, data_tx_lock;
     bool command_failed, stage_fault_logged, stopping, connect_abort, disconnect_pending, connecting, connected;
+    bool data_paused;
     bool reply_valid, command_probe, pm_prepared, pm_wowlan_armed;
     bool data_tx_busy[DATA_TX_SLOTS];
     bool host_events_fallback_logged;
@@ -140,6 +141,8 @@ static int command(struct centauri_t6050_wifi *wifi, u32 id, const void *payload
     return command_reply(wifi, id, payload, size, NULL, NULL, NULL);
 }
 static void command_fault(struct centauri_t6050_wifi *wifi) { wifi->command_failed = true; }
+static void data_tx_fail(struct centauri_t6050_wifi *wifi)
+{ assert(wifi->lock); wifi->command_failed = true; }
 static void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why)
 { (void)c; (void)why; fault_reports++; }
 static void drain(struct centauri_t6050_wifi *wifi)
@@ -181,7 +184,13 @@ static void cancel_work_sync(int *work) { (void)work; }
 static void cancel_connect_locked(struct centauri_t6050_wifi *wifi) { assert(wifi->lock); }
 static void netif_stop_queue(struct net_device *netdev) { (void)netdev; }
 static void netif_carrier_off(struct net_device *netdev) { (void)netdev; }
-static void skb_queue_purge(int *queue) { (void)queue; }
+static void spin_lock_bh(int *lock) { assert(!*lock); *lock = 1; }
+static void spin_unlock_bh(int *lock) { assert(*lock); *lock = 0; }
+static void data_tx_flush(struct centauri_t6050_wifi *wifi) { (void)wifi; }
+static void data_quiesce(struct centauri_t6050_wifi *wifi)
+{ assert(wifi->lock); wifi->data_paused = true; }
+static void data_unquiesce(struct centauri_t6050_wifi *wifi)
+{ assert(wifi->lock); wifi->data_paused = false; }
 static void cfg80211_disconnected(struct net_device *netdev, u16 reason, void *ie,
                                   int size, bool local, int flags)
 { (void)netdev; (void)reason; (void)ie; (void)size; (void)local; (void)flags; notifications++; }

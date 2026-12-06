@@ -13,6 +13,9 @@ Extracts production `M5PerfRows`, `LoaderOpp`, `LoaderOppError` and their helper
    state or cell count, missing CS/AFR points on a board with those domains, and an SRAM
    floor that puts a CS/AFR SRAM voltage far from the board's (zero, or too high) are refused.
 5. An AFR core voltage under the SRAM floor gets the floor as its SRAM voltage.
+6. On the J813 board (one voltage table, no CS/AFR domains), a J815's 27.2 ADT values are taken:
+   6 states lower, the top state 5 mV higher; a table whose SRAM cells are still 0 (a
+   bootloader that fills only opp-hz and opp-microvolt) is refused and the board's stays.
 """
 import argparse
 import os
@@ -58,6 +61,8 @@ def build_harness(mutation=None):
         decl(src, 'pub(crate) const M5_PERF_LANES'),
         decl(src, 'pub(crate) type M5AuxPerfState '),
         item(src, 'const fn two_tables('),
+        item(src, 'const fn one_table('),
+        decl(src, 'pub(crate) const J813_GPU_PERF_STATES'),
         item(src, 'const fn one_lane('),
         decl(src, 'pub(crate) const J714_GPU_NUM_PERF_STATES'),
         decl(src, 'pub(crate) const J714_GPU_PERF_STATES'),
@@ -115,6 +120,31 @@ const J714: Board = Board {
     perf_tables: 2,
     aux_perf_states: Some(&J714_AUX_PERF_STATES),
 };
+
+const J813: Board = Board {
+    perf_state_count: 12,
+    perf_states: &J813_GPU_PERF_STATES,
+    perf_tables: 1,
+    aux_perf_states: None,
+};
+
+// A J815's 27.2 ADT: perf-states and perf-states-sram (MHz, core mV, SRAM mV), 13 states.
+const J815_MAIN: [(u32, u32, u32); 13] = [
+    (0, 125, 770), (338, 615, 770), (486, 635, 770), (636, 665, 770),
+    (796, 695, 770), (888, 725, 770), (988, 745, 770), (1084, 790, 790),
+    (1182, 830, 830), (1278, 865, 865), (1374, 890, 890), (1470, 945, 945),
+    (1578, 1015, 1015),
+];
+
+fn one_table_opps(rows: &[(u32, u32, u32)]) -> Vec<LoaderOpp> {
+    rows.iter().map(|&(mhz, core, sram)| {
+        let mut opp = LoaderOpp { hz: mhz as u64 * 1_000_000, cells: 1, sram_cells: 1,
+                                  ..Default::default() };
+        opp.core_uv[0] = core * 1000;
+        opp.sram_uv[0] = sram * 1000;
+        opp
+    }).collect()
+}
 
 // The K116s 27.2 ADT: perf-states / perf-states1 and perf-states-sram / -sram1 (mV).
 const K116_MAIN: [(u32, u32, u32, u32, u32); 14] = [
@@ -244,6 +274,25 @@ fn main() {
     let aux = floored.aux.unwrap();
     check("AFR SRAM takes the floor under it", aux[6].2[0] == 800 && aux[6].1[0] == 745);
     check("AFR SRAM follows the core above it", aux[13].2[0] == 990);
+
+    // 6. The J813 board with a J815's ADT.
+    let j815 = M5PerfRows::with_loader_voltages(&J813, &one_table_opps(&J815_MAIN), None);
+    check("J815 ADT taken on the J813 board", j815.is_ok());
+    let rows = j815.unwrap_or(M5PerfRows::of_board(&J813));
+    check("J815 differs from J813 in 7 states", rows.changed_states(&J813) == 7);
+    check("J815 states 1-6 lower", (1..=6).all(|i| rows.states[i].1[0] < J813_GPU_PERF_STATES[i].1[0]));
+    check("J815 top state 1015 mV core and SRAM",
+          rows.states[12].1[0] == 1015 && rows.states[12].2[0] == 1015);
+    let mut no_sram = one_table_opps(&J815_MAIN);
+    for opp in no_sram.iter_mut() {
+        opp.sram_uv[0] = 0;
+    }
+    check("J815 core filled, SRAM still 0: refused",
+          M5PerfRows::with_loader_voltages(&J813, &no_sram, None) == Err(LoaderOppError::Voltage(0)));
+    let mut no_cell = one_table_opps(&J815_MAIN);
+    no_cell[4].sram_cells = 0;
+    check("J815 OPP without an SRAM cell: refused",
+          M5PerfRows::with_loader_voltages(&J813, &no_cell, None) == Err(LoaderOppError::Shape));
 
     assert!(fails == 0, "{} checks failed", fails);
 }
