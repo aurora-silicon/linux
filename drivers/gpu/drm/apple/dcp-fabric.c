@@ -1399,6 +1399,14 @@ static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp, bool stale_o
 	return 1;
 }
 
+bool dcp_hdmi_wait_low(struct apple_dcp *dcp, s64 edges)
+{
+	if (!dcp_hdmi_low_unchanged(dcp, &edges))
+		return false;
+	fsleep(DCP_HDMI_IRQ_HPD_MAX_NS / NSEC_PER_USEC);
+	return dcp_hdmi_low_unchanged(dcp, &edges);
+}
+
 /* Qualify HPD before masking the IRQ that distinguishes successive low pulses. */
 bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, bool stale_only, s64 *edges)
 {
@@ -1413,10 +1421,7 @@ bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, bool stale_only, s64 *edges)
 			return false;
 	}
 	*edges = atomic64_read_acquire(&dcp->hdmi_hpd_edges);
-	if (!dcp->hdmi_hpd || gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0)
-		return false;
-	fsleep(DCP_HDMI_IRQ_HPD_MAX_NS / NSEC_PER_USEC);
-	return dcp_hdmi_low_unchanged(dcp, edges);
+	return dcp_hdmi_wait_low(dcp, *edges);
 }
 
 int dcp_hdmi_release_low(struct apple_dcp *dcp, bool stale_only, s64 edges)

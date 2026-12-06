@@ -1827,6 +1827,7 @@ static inline void dcp_test_point(struct apple_dcp *dcp, enum dcp_test_point poi
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 struct dcp_s2r_test_ops {
+	int (*hdmi_sink_irq)(struct apple_dcp *dcp);
 	int (*map_power)(struct apple_dcp *dcp, void __iomem **ps,
 			 void __iomem **pwrgate, void __iomem **pmc);
 	void (*ps_sync)(struct apple_dcp *dcp, void __iomem *reg);

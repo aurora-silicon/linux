@@ -142,6 +142,10 @@ static int dcp_hdmi_sink_irq(struct apple_dcp *dcp)
 {
 	struct apple_epic_service *service = READ_ONCE(dcp->dptxport[0].service);
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->s2r_test_ops && dcp->s2r_test_ops->hdmi_sink_irq)
+		return dcp->s2r_test_ops->hdmi_sink_irq(dcp);
+#endif
 	if (!service)
 		return -ENODEV;
 	return afk_service_call(service, DPTX_GROUP_HOTPLUG, DPTX_CMD_SINK_IRQ,
@@ -199,6 +203,18 @@ next:
 				 msecs_to_jiffies(DCP_HDMI_SERVICE_PERIOD_MS));
 }
 
+void dcp_hdmi_request_service(struct apple_dcp *dcp)
+{
+	struct dcp_hdmi *hdmi = dcp->hdmi;
+
+	if (!hdmi || !READ_ONCE(hdmi->enabled) || READ_ONCE(hdmi->unsupported) ||
+	    !dcp_hdmi_link_up(dcp, false))
+		return;
+
+	atomic_inc(&hdmi->pulses);
+	mod_delayed_work(system_freezable_wq, &hdmi->work, 0);
+}
+
 static enum hrtimer_restart dcp_hdmi_pulse_timer(struct hrtimer *timer)
 {
 	struct dcp_hdmi *hdmi = container_of(timer, struct dcp_hdmi, pulse_timer);
@@ -232,9 +248,8 @@ static enum hrtimer_restart dcp_hdmi_pulse_timer(struct hrtimer *timer)
 		dcp_dp2hdmi_record_edge(dcp);
 		if (dcp->hdmi_hpd_irq > 0)
 			irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
-	} else if (short_pulse && !READ_ONCE(hdmi->unsupported)) {
-		atomic_inc(&hdmi->pulses);
-		mod_delayed_work(system_freezable_wq, &hdmi->work, 0);
+	} else if (short_pulse) {
+		dcp_hdmi_request_service(dcp);
 	}
 
 	return HRTIMER_NORESTART;
@@ -294,8 +309,7 @@ bool dcp_hdmi_hpd_edge(struct apple_dcp *dcp)
 		return true;
 	case DCP_HDMI_PULSE_SHORT:
 		hrtimer_try_to_cancel(&hdmi->pulse_timer);
-		atomic_inc(&hdmi->pulses);
-		mod_delayed_work(system_freezable_wq, &hdmi->work, 0);
+		dcp_hdmi_request_service(dcp);
 		return true;
 	case DCP_HDMI_PULSE_PASS:
 	default:
@@ -513,7 +527,7 @@ void dcp_hdmi_enable(struct apple_dcp *dcp)
 		hdmi->claimed_ns = 0;
 		hdmi->late_rising = false;
 		hdmi->thread_woken = false;
-		hdmi->enabled = true;
+		WRITE_ONCE(hdmi->enabled, true);
 	}
 }
 
@@ -549,7 +563,7 @@ void dcp_hdmi_disable(struct apple_dcp *dcp)
 		return;
 
 	scoped_guard(spinlock_irqsave, &hdmi->lock)
-		hdmi->enabled = false;
+		WRITE_ONCE(hdmi->enabled, false);
 	dcp_hdmi_drain_pulse(dcp);
 	disable_delayed_work_sync(&hdmi->work);
 	/* An unplug still held stays unreported: the connector keeps its state. */
@@ -565,7 +579,7 @@ static void dcp_hdmi_release(void *data)
 	/* The HPD IRQ was requested later, so it is already freed. */
 	hdmi->dcp->hdmi = NULL;
 	scoped_guard(spinlock_irqsave, &hdmi->lock) {
-		hdmi->enabled = false;
+		WRITE_ONCE(hdmi->enabled, false);
 		hdmi->falling_ns = 0;
 		hdmi->claimed_ns = 0;
 		hdmi->late_rising = false;
