@@ -431,17 +431,23 @@ static int cen_aux_drain(struct cen_bt *bt, bool repost)
 
 			dma_rmb();
 			length = get_unaligned_le32(descriptor) >> 8;
-			if (length > spec->footer)
-				return -EPROTO;
-			if (repost) {
-				if (spec->id == 8)
-					cen_receive_acl(bt, descriptor + 16, length);
-				else if (spec->id == 9)
-					cen_receive_sco(bt, descriptor + 16, length);
-				else if (spec->id == 11)
-					cen_receive_iso(bt, descriptor + 16, length);
+			if (length > spec->footer) {
+				bt->hdev->stat.err_rx++;
+				dev_warn_ratelimited(&bt->pdev->dev,
+						     "Dropping RX descriptor with bad length (ring=%u head=%u tail=%u len=%u)\n",
+						     spec->id, state->head, tail,
+						     length);
+			} else {
+				if (repost) {
+					if (spec->id == 8)
+						cen_receive_acl(bt, descriptor + 16, length);
+					else if (spec->id == 9)
+						cen_receive_sco(bt, descriptor + 16, length);
+					else if (spec->id == 11)
+						cen_receive_iso(bt, descriptor + 16, length);
+				}
+				state->packets++;
 			}
-			state->packets++;
 			state->head = (state->head + 1) % spec->slots;
 			if (repost) {
 				cen_aux_rx_buffer(bt, i, state->post);
@@ -806,10 +812,15 @@ static void cen_poll(struct work_struct *work)
 		dma_rmb();
 		descriptor = bt->arena + CEN_LE_RX + bt->le_rx_head * CEN_LE_STRIDE;
 		length = get_unaligned_le32(descriptor) >> 8;
-		if (length > CEN_LE_FOOTER)
-			goto protocol_error;
-		bt->le_rx_packets++;
-		cen_receive_acl(bt, descriptor + 16, length);
+		if (length > CEN_LE_FOOTER) {
+			hdev->stat.err_rx++;
+			dev_warn_ratelimited(&bt->pdev->dev,
+					     "Dropping RX descriptor with bad length (ring=10 head=%u tail=%u len=%u)\n",
+					     bt->le_rx_head, tail, length);
+		} else {
+			bt->le_rx_packets++;
+			cen_receive_acl(bt, descriptor + 16, length);
+		}
 		bt->le_rx_head = (bt->le_rx_head + 1) % CEN_LE_SLOTS;
 		cen_le_rx_buffer(bt, bt->le_rx_post);
 		bt->le_rx_post = (bt->le_rx_post + 1) % CEN_LE_SLOTS;
@@ -824,8 +835,18 @@ static void cen_poll(struct work_struct *work)
 		descriptor = bt->arena + CEN_RX + bt->rx_head * CEN_STRIDE;
 		length = get_unaligned_le32(descriptor) >> 8;
 		if (length < HCI_EVENT_HDR_SIZE || length > CEN_FOOTER ||
-		    length != descriptor[17] + HCI_EVENT_HDR_SIZE)
-			goto protocol_error;
+		    length != descriptor[17] + HCI_EVENT_HDR_SIZE) {
+			hdev->stat.err_rx++;
+			dev_warn_ratelimited(&bt->pdev->dev,
+					     "Dropping malformed event (ring=7 head=%u tail=%u len=%u plen=%u)\n",
+					     bt->rx_head, tail, length,
+					     descriptor[17]);
+			bt->rx_head = (bt->rx_head + 1) % CEN_RX_SLOTS;
+			cen_rx_buffer(bt, bt->rx_post);
+			bt->rx_post = (bt->rx_post + 1) % CEN_RX_SLOTS;
+			cen_post(bt, 7, bt->rx_post);
+			continue;
+		}
 		skb = bt_skb_alloc(length, GFP_KERNEL);
 		if (skb) {
 			skb_put_data(skb, descriptor + 16, length);
