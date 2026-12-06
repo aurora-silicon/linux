@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/poll.h>
 #include <linux/iommu.h>
 #include <linux/reset.h>
 #include <linux/delay.h>
@@ -458,11 +459,29 @@ static int avd_release(struct file *filp)
 	return 0;
 }
 
+static __poll_t avd_poll(struct file *file, poll_table *wait)
+{
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	struct video_device *vdev = fh->vdev;
+	__poll_t events;
+
+	if (mutex_lock_interruptible(vdev->lock))
+		return EPOLLERR;
+
+	events = v4l2_m2m_poll(file, fh->m2m_ctx, wait);
+	/* Remove may have woken the queues before poll installed its waits. */
+	if (!video_is_registered(vdev))
+		events |= EPOLLHUP | EPOLLERR;
+	mutex_unlock(vdev->lock);
+
+	return events;
+}
+
 static const struct v4l2_file_operations avd_fops = {
 	.owner = THIS_MODULE,
 	.open = avd_open,
 	.release = avd_release,
-	.poll = v4l2_m2m_fop_poll,
+	.poll = avd_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
 };

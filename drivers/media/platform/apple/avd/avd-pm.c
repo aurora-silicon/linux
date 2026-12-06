@@ -467,29 +467,6 @@ void avd_pm_prepare_piodma(struct avd_dev *avd)
 		       avd->pm.piodma + AVD_PIODMA_SRAM_BASE);
 }
 
-void avd_pm_disable(struct avd_dev *avd)
-{
-	int ret;
-
-	/* Power suppliers before flushing frees queued by cleanup while idle. */
-	ret = pm_runtime_resume_and_get(avd->dev);
-	if (ret >= 0)
-		ret = pm_runtime_put_sync_suspend(avd->dev);
-	if (ret < 0)
-		dev_warn(avd->dev, "final power transition failed: %d\n", ret);
-	pm_runtime_disable(avd->dev);
-	/* Also close the host IRQ if the final hardware transition failed. */
-	avd_pm_disable_irq(avd);
-	avd_pm_perf_suspend(avd);
-	/* No queue_mutex is held here: let a woken handler thread finish. */
-	if (avd->pm.irq >= 0)
-		synchronize_irq(avd->pm.irq);
-	pm_runtime_dont_use_autosuspend(avd->dev);
-	/* Resume may have kicked the already-stopped queue. */
-	cancel_delayed_work_sync(&avd->queue_work);
-	WARN_ON(!list_empty(&avd->pm.deferred_unmaps));
-}
-
 /* pm.lock held; release records own their storage and may free themselves. */
 static void avd_pm_drain_unmaps(struct avd_dev *avd)
 {
@@ -499,6 +476,45 @@ static void avd_pm_drain_unmaps(struct avd_dev *avd)
 		list_del_init(&unmap->node);
 		unmap->unmap(avd, unmap);
 	}
+}
+
+void avd_pm_disable(struct avd_dev *avd)
+{
+	bool pending;
+	int ret;
+
+	/* Queue cleanup has released the last buffers. Only resume for frees. */
+	scoped_guard(mutex, &avd->pm.lock)
+		pending = !list_empty(&avd->pm.deferred_unmaps);
+	if (pending) {
+		ret = pm_runtime_resume(avd->dev);
+		if (ret < 0)
+			dev_warn(avd->dev, "final runtime resume failed: %d\n", ret);
+	}
+
+	/* A usage reference from power/control=on must not keep firmware live. */
+	ret = pm_runtime_force_suspend(avd->dev);
+	if (ret < 0) {
+		dev_warn(avd->dev, "final runtime suspend failed: %d\n", ret);
+		/* force_suspend re-enables runtime PM on failure. */
+		pm_runtime_disable(avd->dev);
+	}
+	avd_pm_disable_irq(avd);
+	if (avd->pm.dart_active)
+		avd->backend->shutdown(avd);
+	/* No queue_mutex is held here: let a woken handler thread finish. */
+	if (avd->pm.irq >= 0)
+		synchronize_irq(avd->pm.irq);
+	/* Release any remaining DMA allocations before the domain detaches. */
+	scoped_guard(mutex, &avd->pm.lock) {
+		avd_pm_drain_unmaps(avd);
+		avd->pm.dart_active = false;
+	}
+	avd_pm_perf_suspend(avd);
+	pm_runtime_set_suspended(avd->dev);
+	pm_runtime_dont_use_autosuspend(avd->dev);
+	/* Resume may have kicked the already-stopped queue. */
+	cancel_delayed_work_sync(&avd->queue_work);
 }
 
 void avd_pm_unmap(struct avd_dev *avd, struct avd_deferred_unmap *unmap)

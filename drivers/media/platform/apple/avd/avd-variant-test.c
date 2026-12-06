@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by avd-drv.c for its OF table and file operations. */
 #include <kunit/test.h>
+#include <linux/anon_inodes.h>
+#include <linux/file.h>
 
 static void avd_t8112_of_variant(struct kunit *test)
 {
@@ -331,8 +333,49 @@ static void avd_disconnected_file_release(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, list_empty(&avd->vdev.fh_list));
 }
 
+static void avd_event_poll_disconnect(struct kunit *test)
+{
+	static const struct file_operations fops = {};
+	struct v4l2_fh fh = {};
+	struct poll_wqueues wait;
+	struct vb2_queue *src;
+	struct file *file;
+	/* Serialize poll and disconnect as in the driver. */
+	struct mutex lock;
+
+	fh.vdev = kunit_kzalloc(test, sizeof(*fh.vdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fh.vdev);
+	fh.m2m_ctx = kunit_kzalloc(test, sizeof(*fh.m2m_ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fh.m2m_ctx);
+	mutex_init(&lock);
+	fh.vdev->lock = &lock;
+	src = v4l2_m2m_get_src_vq(fh.m2m_ctx);
+	init_waitqueue_head(&src->done_wq);
+	init_waitqueue_head(&v4l2_m2m_get_dst_vq(fh.m2m_ctx)->done_wq);
+	init_waitqueue_head(&fh.wait);
+	file = anon_inode_getfile("avd-poll", &fops, &fh, O_RDONLY);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, file);
+
+	set_bit(V4L2_FL_REGISTERED, &fh.vdev->flags);
+	poll_initwait(&wait);
+	wait.pt._key = EPOLLPRI;
+	KUNIT_EXPECT_EQ(test, avd_fops.poll(file, &wait.pt), 0);
+	clear_bit(V4L2_FL_REGISTERED, &fh.vdev->flags);
+	vb2_queue_error(src);
+	KUNIT_EXPECT_TRUE(test, wait.triggered);
+	poll_freewait(&wait);
+
+	/* A new poll arrives after the disconnect wakeup. */
+	poll_initwait(&wait);
+	wait.pt._key = EPOLLPRI;
+	KUNIT_EXPECT_EQ(test, avd_fops.poll(file, &wait.pt), EPOLLHUP | EPOLLERR);
+	poll_freewait(&wait);
+	fput(file);
+}
+
 static struct kunit_case avd_lifetime_cases[] = {
 	KUNIT_CASE(avd_disconnected_file_release),
+	KUNIT_CASE(avd_event_poll_disconnect),
 	KUNIT_CASE(avd_request_admission),
 	{}
 };
