@@ -405,7 +405,6 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 	struct asahi_g17_scope *scope, *prior = NULL;
 	bool covers_chain = false;
 	u64 context;
-	unsigned int i;
 
 	if (previous && dma_fence_is_container(previous)) {
 		struct dma_fence *bound = asahi_g17_scope_for_chain(previous);
@@ -526,7 +525,17 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 	/* The constructor guard prevents completion while callbacks are being installed. */
 	atomic_set(&scope->pending, parent ? 3 : 2);
 	scope->base.error = 1;
-	for (i = parent ? 0 : 1; i < ARRAY_SIZE(scope->children); ++i) {
+	return &scope->base;
+}
+
+/* The bundle owns the only reference until commit. */
+void asahi_g17_scope_arm(struct dma_fence *fence)
+{
+	struct asahi_g17_scope *scope = to_scope(fence);
+	unsigned int i;
+
+	/* children[0] is NULL without a previous point, or when it already succeeded. */
+	for (i = scope->children[0] ? 0 : 1; i < ARRAY_SIZE(scope->children); ++i) {
 		struct dma_fence *child = scope->children[i];
 		int err;
 
@@ -544,5 +553,4 @@ struct dma_fence *asahi_g17_scope_create(struct dma_fence *previous,
 		}
 	}
 	scope_arrived(scope, 0);
-	return &scope->base;
 }
