@@ -320,3 +320,17 @@
 &dcpext1_dart {
 	power-domains = <&ps_dispext1_fe>;
 };
+
+/*
+ * SoC-invariant DCP and SMC sleep wiring shared across T6040 boards, matching
+ * t6040-j616s.dts. Internal dcp remains disabled on J773s, and t6040_sleep
+ * remains disabled on J614s/J773s.
+ */
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
+};
+
+&smc {
+	apple,sleep-wake-type;
+};
