@@ -110,6 +110,15 @@ MUTATIONS = {
     'channel-unconsumed-release': ('channel',
                                    'if release <= consumed {\n        RELEASE_CONSUMED.fetch_max(release, Ordering::AcqRel);\n    }',
                                    'RELEASE_CONSUMED.fetch_max(release, Ordering::AcqRel);'),
+    # A client's pooled object stays uncached for the firmware (linux#4754: 7-10 % GL on G17).
+    'client-uncached': ('object', '        if prefix == 0 {\n            return Ok(result);',
+                        '        if prefix == 0 || alloc.client.is_some() {\n            return Ok(result);'),
+    # A client's returned object is never recycled.
+    'client-skips-reuse': ('object', '                    !entry.poisoned\n                        && entry.object.size() == size',
+                           '                    !entry.poisoned\n                        && alloc.client.is_none()\n                        && entry.object.size() == size'),
+    # A client's pooled object is allocated charged to it, as one of its own.
+    'client-charged-pages': ('object', 'alloc.pool_kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)',
+                             'alloc.kernel(size, mmu::UAT_PGSZ as u64, prot, cpu)'),
 }
 
 
@@ -215,6 +224,7 @@ pub mod mmu {
         pub fn iova(&self) -> u64 { self.iova }
         pub unsafe fn set_fw_cached_prefix(&self, prefix: usize) -> (crate::Result<[u64; 2]>, bool) {
             assert!(prefix > 0, "set_fw_cached_prefix must not be called for prefix == 0");
+            crate::FW_CACHED.with(|c| c.borrow_mut().push(self.iova));
             (Ok([0; 2]), true)
         }
     }
@@ -223,6 +233,8 @@ pub mod mmu {
 thread_local! {
     /// Objects whose mapping was torn down, in order.
     pub static UNMAPPED: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+    /// Addresses whose mapping was made firmware-cached.
+    pub static FW_CACHED: RefCell<Vec<u64>> = RefCell::new(Vec::new());
     /// The control-ring witness when each object was unmapped, and whether the pool was stopped.
     pub static UNMAPPED_AT: RefCell<std::collections::HashMap<u64, u64>> = RefCell::new(Default::default());
 }
@@ -250,7 +262,13 @@ pub fn forget_unmapped() {
 pub fn unmapped_at(id: u64) -> Option<u64> { UNMAPPED_AT.with(|u| u.borrow().get(&id).copied()) }
 
 pub struct Allocator<'a> { pub client: Option<u64>, pub next: &'a Cell<u64> }
+/// A client's charge for holding a pooled object: here, the client.
+pub type LeaseCharge = u64;
 impl Allocator<'_> {
+    pub fn pool_kernel(&self, size: usize, align: u64, prot: mmu::Prot, cpu: impl Sized) -> Result<KernelObject> {
+        Allocator { client: None, next: self.next }.kernel(size, align, prot, cpu)
+    }
+    pub fn lease_charge(&self, _size: usize) -> Result<Option<LeaseCharge>> { Ok(self.client) }
     pub fn kernel(&self, size: usize, _align: u64, _prot: mmu::Prot, _cpu: impl Sized) -> Result<KernelObject> {
         let id = self.next.get();
         self.next.set(id + 1);
@@ -455,6 +473,10 @@ pub mod now {
 
     /// Uncached pooled objects (`prefix == 0`) skip `set_fw_cached_prefix` while keeping
     /// their pool lease, fence, return mark, reuse zeroing and retention until stop.
+    /// A client's pooled objects are the pool's: uncharged, firmware-cached and recycled to
+    /// another client once their fence is met, with the holder's lease charged to it. Only one
+    /// the full pool has no room for is the client's own, charged to it, and unmapped at its
+    /// fence like any uncached object.
     pub fn client_pool_retirement() {
         let next = Cell::new(1);
         let a = Allocator { client: Some(1), next: &next };
@@ -463,14 +485,30 @@ pub mod now {
         crate::forget_unmapped();
         crate::channel::set(3, 3);
         let original = work_state(&pool, &a);
-        let id = original.id;
+        let (id, va) = (original.id, original.gpu_va());
+        assert_eq!((original._charge, original.object.charge), (a.client, None));
+        assert!(crate::FW_CACHED.with(|c| c.borrow().contains(&va)), "a client's work state is not firmware-cached");
         drop(original);
-        assert!(!unmapped(id));
         crate::channel::set(4, 4);
         let new = work_state(&pool, &b);
-        assert_eq!(new.charge, b.client);
-        assert_ne!(new.id, id);
-        assert!(unmapped(id));
+        assert_eq!((new.id, new._charge, new.object.charge), (id, b.client, None),
+                   "a client's returned work state is not recycled to the next client");
+        assert!(!unmapped(id));
+        drop(new);
+        // A full family: the next object is the client's own, charged to it, and unmapped
+        // only once the fence of its drop is met.
+        let held: Vec<_> = (0..POOL_SLOTS).map(|_| work_state(&pool, &a)).collect();
+        let own = work_state(&pool, &a);
+        assert!(own.lease.is_none());
+        assert_eq!((own._charge, own.object.charge), (None, a.client));
+        let own_id = own.id;
+        drop(own);
+        assert!(!unmapped(own_id));
+        crate::channel::set(5, 5);
+        drop(held);
+        drop(work_state(&pool, &b));
+        assert!(unmapped(own_id), "the client's own object outlives its fence");
+        println!("client objects: pooled ones recycled and firmware-cached, a full pool's own ones unmapped at their fence");
     }
 
     pub fn uncached_pooled() {
