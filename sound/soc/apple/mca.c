@@ -31,6 +31,7 @@
 #include <linux/of.h>
 #include <linux/of_clk.h>
 #include <linux/of_dma.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -440,6 +441,9 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 	if (cl->clk_provider)
 		return 0;
 
+	if (!(cl->syncgen_in_use & (1 << substream->stream)))
+		return 0;
+
 	cl->syncgen_in_use &= ~(1 << substream->stream);
 	if (cl->syncgen_in_use)
 		return 0;
@@ -603,17 +607,18 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 {
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
 	struct mca_data *mca = cl->host;
+	bool clk_provider;
 	bool fpol_inv = false;
 	u32 serdes_conf = 0;
 	u32 bitstart;
 
 	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
 	case SND_SOC_DAIFMT_BP_FP:
-		cl->clk_provider = true;
+		clk_provider = true;
 		break;
 
 	case SND_SOC_DAIFMT_BC_FC:
-		cl->clk_provider = false;
+		clk_provider = false;
 		break;
 
 	default:
@@ -650,6 +655,7 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
+	cl->clk_provider = clk_provider;
 	cl->serdes_bclk_pol = serdes_conf;
 	cl->tx_bitstart = bitstart;
 	cl->rx_bitstart = bitstart;
@@ -982,10 +988,7 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 static void mca_be_shutdown(struct snd_pcm_substream *substream,
 			    struct snd_soc_dai *dai)
 {
-	struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(substream);
-	struct snd_soc_pcm_runtime *fe = mca_be_get_fe(be, substream->stream);
 	struct mca_cluster *cl = mca_dai_to_cluster(dai);
-	struct mca_cluster *fe_cl;
 	struct mca_data *mca = cl->host;
 
 	scoped_guard(mutex, &mca->port_mutex) {
@@ -1006,29 +1009,24 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 				mca_fe_disable_clocks(fe_clk_cl);
 		}
 
-		if (!fe)
-			break;
-		fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
-
 		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_TX_DATA,
 				   0);
 			writel_relaxed(0, cl->base + REG_PORT_DATA_SEL);
 		}
 
-		if (!fe_cl->clk_provider)
-			break;
-
-		cl->port_clk_started[substream->stream] = false;
-		if (!mca_be_clk_started(cl)) {
-			/*
-			 * Were we the last direction to shutdown?
-			 * Turn off the lights (clocks).
-			 */
-			mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_CLOCKS,
-				   0);
-			writel_relaxed(0, cl->base + REG_PORT_CLOCK_SEL);
-			cl->port_clk_driver = -1;
+		if (cl->port_clk_started[substream->stream]) {
+			cl->port_clk_started[substream->stream] = false;
+			if (!mca_be_clk_started(cl)) {
+				/*
+				 * Were we the last direction to shutdown?
+				 * Turn off the lights (clocks).
+				 */
+				mca_modify(cl, REG_PORT_ENABLES,
+					   PORT_ENABLES_CLOCKS, 0);
+				writel_relaxed(0, cl->base + REG_PORT_CLOCK_SEL);
+				cl->port_clk_driver = -1;
+			}
 		}
 	}
 
@@ -1254,13 +1252,18 @@ static bool mca_capture_noncoherent(struct snd_pcm_substream *substream)
 static bool mca_capture_may_lap(unsigned int rate, snd_pcm_uframes_t buffer_size,
 				snd_pcm_uframes_t period_size, s64 elapsed_ns)
 {
-	u64 lap_ns, slack_ns;
+	u64 lap_ns, slack_ns, buf_ns, per_ns, total_ns;
 
 	if (!rate || elapsed_ns < 0)
 		return true;
-	lap_ns = div_u64((u64)buffer_size * NSEC_PER_SEC, rate);
-	slack_ns = div_u64((u64)period_size * NSEC_PER_SEC, rate);
-	return (u64)elapsed_ns + slack_ns >= lap_ns;
+	if (check_mul_overflow((u64)buffer_size, (u64)NSEC_PER_SEC, &buf_ns) ||
+	    check_mul_overflow((u64)period_size, (u64)NSEC_PER_SEC, &per_ns))
+		return true;
+	lap_ns = div_u64(buf_ns, rate);
+	slack_ns = div_u64(per_ns, rate);
+	if (check_add_overflow((u64)elapsed_ns, slack_ns, &total_ns))
+		return true;
+	return total_ns >= lap_ns;
 }
 
 /*
