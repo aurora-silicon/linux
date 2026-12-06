@@ -16,19 +16,19 @@
 
 	/*
 	 * Stockholm NFC (ADT nfccModel 0xd2) at USID 0x8, interrupts 176-182,
-	 * VEN on SMC GPIO gP0f, as on the J473.
+	 * VEN on SMC GPIO gP0f and receive data ready on AOP GPIO 38 (not on
+	 * its SPMI data-ready event), as on the J473.
 	 */
 	stockholm: nfc@8 {
 		compatible = "apple,t8112-stockholm-spmi", "apple,stockholm-spmi";
 		reg = <0x8 SPMI_USID>;
-		interrupt-parent = <&aop_spmi1>;
-		interrupts = <176 IRQ_TYPE_NONE>,
-			     <177 IRQ_TYPE_NONE>,
-			     <178 IRQ_TYPE_NONE>,
-			     <179 IRQ_TYPE_NONE>,
-			     <180 IRQ_TYPE_NONE>,
-			     <181 IRQ_TYPE_NONE>,
-			     <182 IRQ_TYPE_NONE>;
+		interrupts-extended = <&aop_spmi1 176 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 177 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 178 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 179 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 180 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 181 IRQ_TYPE_NONE>,
+				      <&pinctrl_aop 38 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-names = "event0", "event1", "event2", "error",
 				  "event4", "host-wake", "data-ready";
 		enable-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
