@@ -116,7 +116,8 @@ int brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
 	}
 
 	if (enable)
-		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_PEER_AUTO_REPLY;
+		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_SNOOP |
+		       BRCMF_ARP_OL_PEER_AUTO_REPLY;
 	else
 		mode = 0;
 
