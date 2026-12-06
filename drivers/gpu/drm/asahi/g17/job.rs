@@ -707,21 +707,11 @@ impl Fences {
 impl<B: Backend> Scheduler<B> {
     /// `allowance_ms`: the watchdog allowance of each job ([`super::timeout::allowance_ms`]);
     /// the watchdog still polls every [`TIMEOUT_MS`].
-    pub(crate) fn new(dev: &AsahiDrmDevice, backend: Arc<B>, engine: Engine, allowance_ms: u32)
-        -> Result<Self>
-    {
-        let (credits, name) = match engine {
-            Engine::Render => (
-                backend.render_depth().checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
-                c_str!("aurora_g17_render"),
-            ),
-            Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
-        };
-        let device = dev.as_ref().as_ref();
-        // Run drm_sched's submit worker at WQ_HIGHPRI so host-waited jobs (such as
-        // query-access computes unblocked by completion events) are not delayed in
-        // CFS behind busy game/render threads.
-        let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(name)?;
+    /// Allocates one shared high-priority ordered submission workqueue for a logical queue's
+    /// render and compute schedulers, eliminating cross-kworker wakeups and cache bounces when
+    /// cross-engine `scheduled` dependencies alternate between render and compute.
+    pub(crate) fn new_submit_queue(backend: &B) -> Result<Arc<workqueue::OwnedQueue>> {
+        let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(c_str!("aurora_g17_submit"))?;
         if backend.creator_cluster_scheduling() {
             // The run and free work stays in the creating CPU's cluster, as the event work
             // follows the submitter, instead of wherever an unbound worker last ran.
@@ -732,9 +722,27 @@ impl<B: Backend> Scheduler<B> {
                 queue.restrict(cluster)?;
             }
         }
-        let submit = Some(queue);
+        Ok(Arc::new(queue, GFP_KERNEL)?)
+    }
+
+    pub(crate) fn new(
+        dev: &AsahiDrmDevice,
+        backend: Arc<B>,
+        engine: Engine,
+        allowance_ms: u32,
+        submit_wq: Arc<workqueue::OwnedQueue>,
+    ) -> Result<Self>
+    {
+        let (credits, name) = match engine {
+            Engine::Render => (
+                backend.render_depth().checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
+                c_str!("aurora_g17_render"),
+            ),
+            Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
+        };
+        let device = dev.as_ref().as_ref();
         let scheduler = sched::Scheduler::new_with_queues(
-            device, 1, credits, 0, TIMEOUT_MS, name, submit, Some(backend.fence_queue()),
+            device, 1, credits, 0, TIMEOUT_MS, name, Some(submit_wq), Some(backend.fence_queue()),
         )?;
         let entity = sched::Entity::new(&scheduler, sched::Priority::Kernel)?;
         Ok(Self {
