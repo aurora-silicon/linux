@@ -205,7 +205,11 @@ static int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_sco
 	return 1;
 }
 
-static void dcp_hdmi_replay_plug(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_hdmi_replay_plug(struct apple_dcp *dcp, bool hpd_high)
+{
+	(void)dcp;
+	(void)hpd_high;
+}
 
 static void dcp_mode_invalidate(int *s) { (void)s; }
 static void schedule_work(int *w) { (void)w; }

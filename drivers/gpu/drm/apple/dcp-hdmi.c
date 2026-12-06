@@ -382,28 +382,34 @@ static void dcp_hdmi_unplug_work(struct work_struct *work)
 	struct apple_dcp *dcp = hdmi->dcp;
 	enum dcp_hdmi_blink_action action;
 	struct dcp_hdmi_attachment cur;
+	bool reported = false;
 	int level;
 
-	guard(mutex)(&hdmi->unplug_lock);
-	dcp_hdmi_attachment(dcp, &cur);
-	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
-		action = dcp_hdmi_blink_check(&hdmi->blink, level, jiffies, &cur);
+	scoped_guard(mutex, &hdmi->unplug_lock) {
+		dcp_hdmi_attachment(dcp, &cur);
+		level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+		scoped_guard(spinlock_irqsave, &hdmi->lock)
+			action = dcp_hdmi_blink_check(&hdmi->blink, level, jiffies, &cur);
 
-	switch (action) {
-	case DCP_HDMI_BLINK_WAIT:
-		mod_delayed_work(system_freezable_wq, &hdmi->unplug_work,
-				 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
-		break;
-	case DCP_HDMI_BLINK_REPORT:
-		dev_info(dcp->dev, "HDMI: reporting the held unplug (HPD %s)\n",
-			 level > 0 ? "high, no replug" : "low");
-		/* Still the attachment the unplug was held for. */
-		dcp_hdmi_report_unplug(dcp, cur.sink);
-		break;
-	case DCP_HDMI_BLINK_NONE:
-		break;
+		switch (action) {
+		case DCP_HDMI_BLINK_WAIT:
+			mod_delayed_work(system_freezable_wq, &hdmi->unplug_work,
+					 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
+			break;
+		case DCP_HDMI_BLINK_REPORT:
+			dev_info(dcp->dev, "HDMI: reporting the held unplug (HPD %s)\n",
+				 level > 0 ? "high, no replug" : "low");
+			/* Still the attachment the unplug was held for. */
+			dcp_hdmi_report_unplug(dcp, cur.sink);
+			reported = true;
+			break;
+		case DCP_HDMI_BLINK_NONE:
+			break;
+		}
 	}
+	/* Route activation takes the fabric lock before dropping a held unplug. */
+	if (reported && dcp->v27_sleep_transport)
+		dcp_hdmi_mark_release_retry(dcp);
 }
 
 /*

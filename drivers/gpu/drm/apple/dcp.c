@@ -5927,12 +5927,12 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 }
 
 /* A rise during the firmware release can reach the IRQ while the port still looks live. */
-static void dcp_hdmi_replay_plug(struct apple_dcp *dcp)
+static void dcp_hdmi_replay_plug(struct apple_dcp *dcp, bool hpd_high)
 {
 	guard(mutex)(&dcp->hdmi_off_lock);
 	if (dcp->hdmi_hpd_irq && !READ_ONCE(dcp->s2r_hdmi_irq_disabled) &&
 	    !READ_ONCE(dcp->dptxport[0].connected) &&
-	    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
+	    (hpd_high || gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0))
 		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
 }
 
@@ -6027,7 +6027,7 @@ static void dcp_hdmi_off_unplug_work(struct work_struct *work)
 		dcp_hdmi_mark_release_retry(dcp);
 		if (dcp_hdmi_qualify_low(dcp, DCP_HDMI_RELEASE_STALE, &edges) &&
 		    dcp_hdmi_release_low(dcp, DCP_HDMI_RELEASE_STALE, edges) > 0)
-			dcp_hdmi_replay_plug(dcp);
+			dcp_hdmi_replay_plug(dcp, false);
 	}
 }
 

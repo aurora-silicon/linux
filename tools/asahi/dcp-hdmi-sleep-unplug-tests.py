@@ -190,7 +190,7 @@ static bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_sc
 	return dcp_hdmi_low_unchanged(dcp, edges);
 }
 
-static void dcp_hdmi_replay_plug(struct apple_dcp *dcp) {}
+static void dcp_hdmi_replay_plug(struct apple_dcp *dcp, bool hpd_high) {}
 
 STANDBY_WORK
 

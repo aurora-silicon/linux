@@ -908,7 +908,7 @@ static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
 	if (!hpd && dcp_hdmi_qualify_low(dcp, scope, &edges))
 		dcp_hdmi_release_low(dcp, scope, edges);
 
-	dcp_hdmi_replay_plug(dcp);
+	dcp_hdmi_replay_plug(dcp, hpd > 0);
 }
 
 /*

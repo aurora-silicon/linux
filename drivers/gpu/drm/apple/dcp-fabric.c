@@ -1408,7 +1408,8 @@ void dcp_hdmi_s2r_clear_reported(struct apple_dcp *dcp)
 void dcp_hdmi_mark_release_retry(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
-	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected)) {
+	if (!dcp->active_typec_route && READ_ONCE(dcp->dptxport[0].connected) &&
+	    (!dcp->connector || !READ_ONCE(dcp->connector->connected))) {
 		dcp->hdmi_release_retry = true;
 		dcp->hdmi_unplug_notify_owed = true;
 	}
