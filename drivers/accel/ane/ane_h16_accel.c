@@ -361,8 +361,7 @@ unlock:
 	return ret;
 }
 
-static int ane_h16_load_ioctl_entered(struct drm_device *drm, void *data,
-				      struct drm_file *file)
+static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
@@ -372,19 +371,25 @@ static int ane_h16_load_ioctl_entered(struct drm_device *drm, void *data,
 	size_t aux_size[ANE_H16_AUX_COUNT] = {};
 	struct ane_h16_program *program = NULL;
 	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
-	bool rpm_held = false, wake_held = false, woken = false;
+	bool rpm_held = false, wake_held = false, woken = false, entered = false;
 	unsigned int i;
-	int ret;
+	int idx, ret;
 
-	if (args->flags || args->pad)
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+	if (args->flags || args->pad) {
+		drm_dev_exit(idx);
 		return -EINVAL;
+	}
 	ret = ane_h16_load_admit(a, f, nonblock);
+	drm_dev_exit(idx);
 	if (ret)
 		return ret;
 	/*
-	 * No lock of ours is held while user memory is read: faulting it in can
-	 * wait for as long as whoever backs it likes, and mmap() of the node
-	 * takes the file and node locks under the process mmap lock.
+	 * No lock or DRM SRCU read-side section is held while user memory is
+	 * read: faulting it in can wait for as long as whoever backs it likes,
+	 * and mmap() of the node takes the file and node locks under the
+	 * process mmap lock.
 	 */
 	ret = ane_h16_sections_copy(args, aux, aux_size);
 	if (!ret)
@@ -394,6 +399,12 @@ static int ane_h16_load_ioctl_entered(struct drm_device *drm, void *data,
 		mutex_lock(&f->lock);
 		goto unlock;
 	}
+	if (!drm_dev_enter(drm, &idx)) {
+		ret = -ENODEV;
+		mutex_lock(&f->lock);
+		goto unlock;
+	}
+	entered = true;
 	/*
 	 * Enter the session first so O_NONBLOCK sees -EAGAIN during sleep or
 	 * suspend transitions and blocking callers never carry an RPM reference
@@ -457,22 +468,13 @@ unlock:
 		pm_runtime_mark_last_busy(a->drm.dev);
 		pm_runtime_put_autosuspend(a->drm.dev);
 	}
+	if (entered)
+		drm_dev_exit(idx);
 	/* A consumed snapshot was moved into the program and reads as empty. */
 	if (snapshot.bytes)
 		ane_h16_hwx_snapshot_destroy(&snapshot);
 	for (i = 0; i < ANE_H16_AUX_COUNT; i++)
 		kfree(aux[i]);
-	return ret;
-}
-
-static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
-{
-	int idx, ret;
-
-	if (!drm_dev_enter(drm, &idx))
-		return -ENODEV;
-	ret = ane_h16_load_ioctl_entered(drm, data, file);
-	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -662,8 +664,7 @@ static int ane_h16_exec_fits(struct ane_h16_accel_file *f, u32 count, bool in_pl
 	return 0;
 }
 
-static int ane_h16_exec_ioctl_entered(struct drm_device *drm, void *data,
-				      struct drm_file *file)
+static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
@@ -674,11 +675,13 @@ static int ane_h16_exec_ioctl_entered(struct drm_device *drm, void *data,
 	u64 start, locked, copied, done;
 	bool wake_held = false;
 	unsigned int i;
-	int ret = 0;
+	int idx, ret = 0;
 
 	const bool in_place = args->flags & DRM_ANE_H16_EXEC_IN_PLACE;
 	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
 
+	if (drm_dev_is_unplugged(drm))
+		return -ENODEV;
 	if ((args->flags & ~DRM_ANE_H16_EXEC_IN_PLACE) || !args->count ||
 	    args->count > ANE_H16_SURFACES || (in_place && args->buffers_ptr))
 		return -EINVAL;
@@ -688,10 +691,11 @@ static int ane_h16_exec_ioctl_entered(struct drm_device *drm, void *data,
 	start = ktime_get_ns();
 	/*
 	 * Check the buffers against the loaded program, then take them (pin or
-	 * bounce) with no lock held: user memory is not touched under a lock of
-	 * ours. The program can change while unlocked, so the taken buffers are
-	 * checked against it again under the file lock, which then pins the
-	 * program through the request.
+	 * bounce) with no lock or DRM SRCU read-side section held: user memory
+	 * is not touched under a lock or SRCU section of ours. The program can
+	 * change while unlocked, so the taken buffers are checked against it
+	 * again under the file lock, which then pins the program through the
+	 * request.
 	 */
 	ret = ane_h16_file_lock(f, nonblock);
 	if (ret)
@@ -713,6 +717,10 @@ static int ane_h16_exec_ioctl_entered(struct drm_device *drm, void *data,
 		if (ret)
 			goto unpin;
 	}
+	if (!drm_dev_enter(drm, &idx)) {
+		ret = -ENODEV;
+		goto unpin;
+	}
 	/*
 	 * Checked before entering, so a request the program no longer fits
 	 * never wakes the engine, and again after: entering may drop f->lock
@@ -722,7 +730,7 @@ static int ane_h16_exec_ioctl_entered(struct drm_device *drm, void *data,
 	for (;;) {
 		ret = ane_h16_file_lock(f, nonblock);
 		if (ret)
-			goto unpin;
+			goto exit_dev;
 		ret = ane_h16_exec_fits(f, args->count, in_place, buffers, user);
 		if (!ret)
 			ret = ane_h16_enter_file(a, f, nonblock, &wake_held);
@@ -743,7 +751,7 @@ static int ane_h16_exec_ioctl_entered(struct drm_device *drm, void *data,
 		mutex_unlock(&f->lock);
 		ret = ane_h16_wait_awake(a, &wake_held);
 		if (ret)
-			goto unpin;
+			goto exit_dev;
 	}
 	if (ret)
 		goto unlock;
@@ -790,25 +798,16 @@ unlock:
 	mutex_unlock(a->session->lock);
 unlock_file:
 	mutex_unlock(&f->lock);
-unpin:
+exit_dev:
 	ane_h16_session_wake_put(a->session, &wake_held);
+	drm_dev_exit(idx);
+unpin:
 	for (i = 0; i < args->count && !in_place; i++) {
 		int put = ane_h16_user_put(&user[i]);
 
 		if (put && !ret)
 			ret = put;
 	}
-	return ret;
-}
-
-static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
-{
-	int idx, ret;
-
-	if (!drm_dev_enter(drm, &idx))
-		return -ENODEV;
-	ret = ane_h16_exec_ioctl_entered(drm, data, file);
-	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -1621,16 +1620,44 @@ static int ane_h16_in_fence_wait(struct dma_fence *fence, bool nonblock)
 	return ret;
 }
 
-static int ane_h16_exec_sync_ioctl_entered(struct drm_device *drm, void *data,
-					   struct drm_file *file)
+static int ane_h16_exec_sync_blocking(struct drm_device *drm,
+				      struct ane_h16_accel_file *f,
+				      u32 count, bool nonblock,
+				      struct dma_fence *in_fence)
+{
+	struct ane_h16_accel *a = to_h16_accel(drm);
+	int idx, ret;
+
+	if (in_fence) {
+		/*
+		 * Wait on the dependency fence outside the DRM SRCU read-side
+		 * section so device unplug cannot block behind an unsignaled
+		 * fence.
+		 */
+		ret = ane_h16_in_fence_wait(in_fence, nonblock);
+		if (ret)
+			return ret;
+	}
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+	ret = ane_h16_exec_in_place(a, f, count, nonblock);
+	drm_dev_exit(idx);
+	return ret;
+}
+
+static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
+				   struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
 	struct drm_ane_h16_exec_sync *args = data;
 	struct dma_fence *in_fence = NULL;
 	struct sync_file *sync_file = NULL;
-	int out_fd = -1;
+	int idx, out_fd = -1;
 	int ret;
+
+	if (drm_dev_is_unplugged(drm))
+		return -ENODEV;
 
 	if (args->buffers_ptr ||
 	    !(args->flags & DRM_ANE_H16_EXEC_IN_PLACE) ||
@@ -1647,14 +1674,11 @@ static int ane_h16_exec_sync_ioctl_entered(struct drm_device *drm, void *data,
 
 	if (!(args->flags & DRM_ANE_H16_EXEC_SYNC_OUT_FENCE)) {
 		args->out_fence_fd = -1;
-		if (in_fence) {
-			ret = ane_h16_in_fence_wait(in_fence, file->filp->f_flags & O_NONBLOCK);
-			dma_fence_put(in_fence);
-			if (ret)
-				return ret;
-		}
-		return ane_h16_exec_in_place(a, f, args->count,
-					     file->filp->f_flags & O_NONBLOCK);
+		ret = ane_h16_exec_sync_blocking(drm, f, args->count,
+						 file->filp->f_flags & O_NONBLOCK,
+						 in_fence);
+		dma_fence_put(in_fence);
+		return ret;
 	}
 
 	out_fd = get_unused_fd_flags(O_CLOEXEC);
@@ -1663,9 +1687,15 @@ static int ane_h16_exec_sync_ioctl_entered(struct drm_device *drm, void *data,
 		return out_fd;
 	}
 
+	if (!drm_dev_enter(drm, &idx)) {
+		dma_fence_put(in_fence);
+		put_unused_fd(out_fd);
+		return -ENODEV;
+	}
 	ret = ane_h16_exec_sync_submit(a, f, args->count,
 				       file->filp->f_flags & O_NONBLOCK,
 				       in_fence, NULL, &sync_file);
+	drm_dev_exit(idx);
 	dma_fence_put(in_fence);
 	if (ret) {
 		put_unused_fd(out_fd);
@@ -1675,18 +1705,6 @@ static int ane_h16_exec_sync_ioctl_entered(struct drm_device *drm, void *data,
 	fd_install(out_fd, sync_file->file);
 	args->out_fence_fd = out_fd;
 	return 0;
-}
-
-static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
-				   struct drm_file *file)
-{
-	int idx, ret;
-
-	if (!drm_dev_enter(drm, &idx))
-		return -ENODEV;
-	ret = ane_h16_exec_sync_ioctl_entered(drm, data, file);
-	drm_dev_exit(idx);
-	return ret;
 }
 
 static int ane_h16_open(struct drm_device *drm, struct drm_file *file)
@@ -1710,10 +1728,15 @@ static void ane_h16_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
-	int ret;
+	int idx, ret;
 
 	ane_h16_file_cancel_sync(a, f);
-	if (a->session) {
+	/*
+	 * After unplug, the backend may already have disabled runtime PM and
+	 * torn down transport state: leave any loaded program on s->held
+	 * instead of issuing live firmware TERMINATE/UNLOAD traffic.
+	 */
+	if (a->session && drm_dev_enter(drm, &idx)) {
 		mutex_lock(a->session->lock);
 		if (f->program) {
 			/* Quarantined before this close: nothing failed here. */
@@ -1735,6 +1758,7 @@ static void ane_h16_postclose(struct drm_device *drm, struct drm_file *file)
 				ane_h16_session_put(a->session, f->program);
 		}
 		mutex_unlock(a->session->lock);
+		drm_dev_exit(idx);
 	}
 	mutex_destroy(&f->lock);
 	kfree(f);

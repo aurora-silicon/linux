@@ -1772,7 +1772,9 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 	};
 	struct ane_fw_transport *tr;
 	struct ane_h16_session *s;
+	struct ane_h16_program *prog;
 	struct ane_h16_accel *a;
+	struct ane_h16_accel_file *af;
 	struct platform_device *pdev;
 	struct inode *inode;
 	struct file *filp;
@@ -1786,10 +1788,12 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 
 	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
 	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	prog = kunit_kzalloc(test, sizeof(*prog), GFP_KERNEL);
 	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
 	filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, tr);
 	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, prog);
 	KUNIT_ASSERT_NOT_NULL(test, inode);
 	KUNIT_ASSERT_NOT_NULL(test, filp);
 	tr->soc = &soc;
@@ -1811,17 +1815,18 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 
 	ret = ane_h16_fops.open(inode, filp);
 	KUNIT_ASSERT_EQ(test, ret, 0);
+	af = ((struct drm_file *)filp->private_data)->driver_priv;
+	af->program = prog;
 
 	/* Positive control: GET_CAPS succeeds while plugged. */
 	KUNIT_EXPECT_EQ(test, ane_h16_get_caps_ioctl(&a->drm, &caps, filp->private_data), 0);
 	KUNIT_EXPECT_EQ(test, caps.chip_family, DRM_ANE_CHIP_H16);
 
 	/*
-	 * Unbind while a file is still open: the DRM device must unplug and
-	 * stop wake_work immediately, reject mmap() and all 5 IOCTLs with
-	 * -ENODEV, and after the last open file releases the DRM object, the
-	 * session-owned mutex must remain valid for retained PM notifiers and
-	 * asynchronous export cleanup.
+	 * Unbind while a file with a loaded program is still open: the DRM
+	 * device must unplug and stop wake_work immediately, reject mmap() and
+	 * all 5 IOCTLs with -ENODEV, skip firmware teardown on postclose(),
+	 * and preserve the session-owned mutex after the DRM object releases.
 	 */
 	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
 	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&a->drm));
@@ -1836,9 +1841,141 @@ static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&a->drm, &sync, filp->private_data), -ENODEV);
 
 	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
+	KUNIT_EXPECT_FALSE(test, prog->closed);
 	KUNIT_EXPECT_PTR_EQ(test, s->lock, &s->own_lock);
 	mutex_lock(s->lock);
 	mutex_unlock(s->lock);
+}
+
+struct ane_h16_test_sync_wait {
+	struct drm_device *drm;
+	struct ane_h16_accel_file *file;
+	struct dma_fence *in_fence;
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static int ane_h16_test_sync_wait_thread(void *arg)
+{
+	struct ane_h16_test_sync_wait *w = arg;
+
+	complete(&w->started);
+	w->ret = ane_h16_exec_sync_blocking(w->drm, w->file, 1, false, w->in_fence);
+	complete(&w->done);
+	return 0;
+}
+
+struct ane_h16_test_unplug_run {
+	struct ane_h16_session *session;
+	struct completion done;
+};
+
+static int ane_h16_test_unplug_thread(void *arg)
+{
+	struct ane_h16_test_unplug_run *u = arg;
+
+	ane_h16_accel_unplug_kunit(u->session);
+	complete(&u->done);
+	return 0;
+}
+
+static void ane_h16_exec_sync_unplug_during_wait_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s;
+	struct ane_h16_accel *a;
+	struct platform_device *pdev;
+	struct inode *inode;
+	struct file *filp;
+	struct ane_h16_test_sync_wait *w;
+	struct ane_h16_test_unplug_run *u;
+	struct dma_fence *in;
+	struct task_struct *wait_task, *unplug_task;
+	unsigned long deadline, waited;
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	u = kunit_kzalloc(test, sizeof(*u), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, filp);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, u);
+	tr->soc = &soc;
+	s->transport = tr;
+
+	pdev = platform_device_register_simple("ane-h16-sync-unplug",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+
+	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp->f_op = &ane_h16_fops;
+	filp->f_flags = O_RDWR;
+	filp->f_mode = FMODE_READ | FMODE_WRITE;
+	KUNIT_ASSERT_EQ(test, ane_h16_fops.open(inode, filp), 0);
+
+	in = ane_h16_test_fence_create(test, dma_fence_context_alloc(1), 1);
+	w->drm = &a->drm;
+	w->file = ((struct drm_file *)filp->private_data)->driver_priv;
+	w->in_fence = in;
+	w->ret = -EINVAL;
+	init_completion(&w->started);
+	init_completion(&w->done);
+
+	wait_task = kthread_run(ane_h16_test_sync_wait_thread, w, "ane-h16-sync-wait");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(wait_task));
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&w->started, HZ * 2), 0UL);
+
+	deadline = jiffies + HZ * 2;
+	while (!test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &in->flags) &&
+	       time_before(jiffies, deadline))
+		usleep_range(100, 500);
+	KUNIT_EXPECT_TRUE(test, test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &in->flags));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
+
+	/*
+	 * Unplugging while EXEC_SYNC is waiting on an unsignaled dependency
+	 * fence must complete without stalling on DRM SRCU, and the waiter
+	 * must observe -ENODEV once the dependency signals.
+	 */
+	u->session = s;
+	init_completion(&u->done);
+	unplug_task = kthread_run(ane_h16_test_unplug_thread, u, "ane-h16-sync-unplug");
+	if (IS_ERR(unplug_task)) {
+		dma_fence_signal(in);
+		wait_for_completion_timeout(&w->done, HZ * 2);
+		dma_fence_put(in);
+		ane_h16_fops.release(inode, filp);
+		KUNIT_FAIL(test, "kthread_run failed");
+		return;
+	}
+	waited = wait_for_completion_timeout(&u->done, HZ * 2);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&a->drm));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
+
+	dma_fence_signal(in);
+	if (!waited)
+		wait_for_completion_timeout(&u->done, HZ * 2);
+	KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&w->done, HZ * 2), 0UL);
+	KUNIT_EXPECT_EQ(test, w->ret, -ENODEV);
+
+	dma_fence_put(in);
+	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
 }
 
 static void ane_h16_dmabuf_guard_test(struct kunit *test)
@@ -1889,6 +2026,7 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_wake_rpm_handoff_test),
 	KUNIT_CASE(ane_h16_accel_register_teardown_test),
 	KUNIT_CASE(ane_h16_accel_unplug_with_open_file_test),
+	KUNIT_CASE(ane_h16_exec_sync_unplug_during_wait_test),
 	KUNIT_CASE(ane_h16_dmabuf_guard_test),
 	{}
 };
