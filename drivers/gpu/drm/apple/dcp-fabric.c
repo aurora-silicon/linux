@@ -5611,7 +5611,12 @@ irqreturn_t dcp_dp2hdmi_hpd_edge(int irq, void *data)
 	struct apple_dcp *dcp = data;
 
 	atomic64_inc(&dcp->hdmi_hpd_edges);
-	if (READ_ONCE(dcp->hdmi_hpd_count_only) || dcp_hdmi_hpd_edge(dcp))
+	/* Suspend clears the latch before publishing count-only mode. */
+	if (smp_load_acquire(&dcp->hdmi_hpd_count_only)) {
+		WRITE_ONCE(dcp->hdmi_hpd_suppressed, true);
+		return IRQ_HANDLED;
+	}
+	if (dcp_hdmi_hpd_edge(dcp))
 		return IRQ_HANDLED;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)

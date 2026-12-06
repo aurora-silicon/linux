@@ -1782,7 +1782,8 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 
 		if (dcp->hdmi_hpd_irq) {
 			/* Count edges without starting link work while either port settles. */
-			WRITE_ONCE(dcp->hdmi_hpd_count_only, true);
+			WRITE_ONCE(dcp->hdmi_hpd_suppressed, false);
+			smp_store_release(&dcp->hdmi_hpd_count_only, true);
 			if (dark_reentry) {
 				/* Dark re-entry inherits the mask from the preceding suspend. */
 				enable_irq(dcp->hdmi_hpd_irq);
@@ -1797,14 +1798,19 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 				 READ_ONCE(dcp->dptxport[0].connected);
 		ret = dcp_v27_release_ports(dcp, dark_reentry, edges);
 		if (dcp->hdmi_hpd_irq) {
+			bool suppressed;
+
 			dcp_s2r_hdmi_irq_disable(dcp);
 			/* The pulse timer can wake the thread even after disable_irq(). */
 			dcp_hdmi_drain_pulse(dcp);
 			WRITE_ONCE(dcp->hdmi_hpd_count_only, false);
-		}
-		if (dcp->hdmi_hpd_irq && atomic64_read(&dcp->hdmi_hpd_edges) != edges) {
-			*service = hdmi_connected && READ_ONCE(dcp->dptxport[0].connected);
-			return ret ?: dcp_v27_refuse(dcp, "HDMI edge during port release");
+			/* The snapshot may already include an edge that skipped classification. */
+			suppressed = READ_ONCE(dcp->hdmi_hpd_suppressed);
+			WRITE_ONCE(dcp->hdmi_hpd_suppressed, false);
+			if (suppressed || atomic64_read(&dcp->hdmi_hpd_edges) != edges) {
+				*service = hdmi_connected && READ_ONCE(dcp->dptxport[0].connected);
+				return ret ?: dcp_v27_refuse(dcp, "HDMI edge during port release");
+			}
 		}
 		if (ret)
 			return ret;

@@ -1580,6 +1580,7 @@ struct apple_dcp {
 	int hdmi_hpd_irq;
 	atomic64_t hdmi_hpd_edges;
 	bool hdmi_hpd_count_only;
+	bool hdmi_hpd_suppressed;
 
 	/* H17P policy shared by backlight, commit, and reply workers. */
 	struct {
