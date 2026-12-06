@@ -2663,6 +2663,8 @@ impl SepData {
     }
 
     pub(crate) fn run_verify(&self) {
+        // A press on the sensor during the match must not reach the power key.
+        let _reading = crate::sensor::Reading::begin();
         // Asked to wait for the first password since boot, as macOS does
         // after a restart: nothing is wrong with the finger or the enclave,
         // so refuse at once, before any capture.
@@ -3315,6 +3317,8 @@ impl SepData {
     }
 
     pub(crate) fn run_enrolment(&self) {
+        // A press on the sensor during enrolment must not reach the power key.
+        let _reading = crate::sensor::Reading::begin();
         if !self.prepare_enrolment_sensor() {
             return;
         }
