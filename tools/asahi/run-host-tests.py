@@ -480,6 +480,8 @@ ASAHI_TESTS = {
     'g16-late-pb-spare-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
+    'g16-submit-refusal-tests.py': [([], PASS)] +
+        mutations('--mutation', ('drop-feature', 'always-refuse', 'no-eio-rewrite'), []),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
     'g16-t8132-mesh-workgroups-tests.py': [([], PASS)] +
@@ -822,6 +824,11 @@ ASAHI_TESTS = {
     'pmp-agx-vote-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'pmp-floor-tests.py': [([], PASS)] + mutations('--mutant', ['no-hold', 'no-rate', 'no-streak', 'bad-word', 'foreign-ok', 'no-names', 'no-sum', 'zero-ok', 'lane-wide', 'class-twice'], []),
     'pmp-j613-hwmon-tests.py': [([], PASS)],
+    'pmp-teardown-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-under-lock', 'skip-retain-dma',
+                                   'unregister-after-stop', 'skip-retired-store',
+                                   'skip-cpu-run-check', 'cpu-run-after-bootargs',
+                                   'skip-telemetry-unregister', 'skip-drop-teardown'), out()),
     'pmp-thermal-poll-tests.py': [([], PASS)],
     'pmu-rtc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
