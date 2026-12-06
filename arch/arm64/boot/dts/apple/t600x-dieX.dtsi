@@ -946,7 +946,8 @@
 
 		power-domains = <&DIE_NODE(ps_atc3_cio)>,
 				<&DIE_NODE(ps_atc3_cio_pcie)>,
-				<&DIE_NODE(ps_atc3_cio_usb)>;
+				<&DIE_NODE(ps_atc3_cio_usb)>,
+				<&DIE_NODE(ps_atc3_pcie)>;
 
 		thunderbolt-switch;
 
