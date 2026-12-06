@@ -9,6 +9,7 @@
  * transport arena and uses the firmware quiesce/restore handshake. Unload
  * releases DMA only after the PCI function has stopped bus mastering.
  */
+#include <kunit/static_stub.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -2080,6 +2081,12 @@ static int bt7932_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static void bt7932_radio_recover(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(bt7932_radio_recover);
+	apple_piodma_radio_recover();
+}
+
 static int bt7932_resume(struct device *dev)
 {
 	struct bt7932 *bt = pci_get_drvdata(to_pci_dev(dev));
@@ -2095,7 +2102,7 @@ static int bt7932_resume(struct device *dev)
 		mutex_unlock(&bt->lock);
 		if (bt->wake_armed)
 			bt7932_disarm_wakeup(bt);
-		apple_piodma_radio_recover();
+		bt7932_radio_recover();
 		return -ENODEV;
 	}
 
@@ -2116,7 +2123,7 @@ static int bt7932_resume(struct device *dev)
 		ret = bt7932_restore_transport(bt);
 		if (ret) {
 			bt7932_track_wake(bt, false);
-			apple_piodma_radio_recover();
+			bt7932_radio_recover();
 			return ret;
 		}
 	}

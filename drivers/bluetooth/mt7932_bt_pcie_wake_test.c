@@ -323,6 +323,13 @@ static void bt7932_resume_test_cleanup(void *data)
 		irq_domain_free_fwnode(ctx->fwnode);
 }
 
+static atomic_t bt7932_test_recover_calls;
+
+static void bt7932_test_radio_recover_stub(void)
+{
+	atomic_inc(&bt7932_test_recover_calls);
+}
+
 static void bt7932_resume_absent_disarms_wakeup_test(struct kunit *test)
 {
 	struct bt7932_resume_test_ctx *ctx;
@@ -375,8 +382,13 @@ static void bt7932_resume_absent_disarms_wakeup_test(struct kunit *test)
 	ctx->bt.irq_held = true;
 	ctx->bt.pci_saved = true;
 
+	atomic_set(&bt7932_test_recover_calls, 0);
+	kunit_activate_static_stub(test, bt7932_radio_recover,
+				   bt7932_test_radio_recover_stub);
+
 	ret = bt7932_resume(&ctx->pdev.dev);
 	KUNIT_EXPECT_EQ(test, ret, -ENODEV);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bt7932_test_recover_calls), 1);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->bt.fault));
 	KUNIT_EXPECT_FALSE(test, ctx->bt.wake_tracking);
 	KUNIT_EXPECT_FALSE(test, ctx->bt.wake_armed);
