@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Unclaimed T8132 peripheral buses. The SPI controllers run from the 24 MHz
+ * reference like every other Apple SPI controller: no driver provides
+ * peripheral_clocks, and spi-apple needs a clock rate to divide.
+ */
+
+&soc {
+	spi4: spi@3ad110000 {
+		compatible = "apple,t8132-spi", "apple,t8103-spi";
+		reg = <0x3 0xad110000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1058 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi4>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		/*
+		 * The DP855 panel timing controller (ADT /arm-io/spi4/dp855).
+		 * i2c-dp855 reads the panel management devices behind it and
+		 * shares its I2C engine with the display firmware through the
+		 * controller's lock. Boards that have it set the chip select
+		 * and enable spi4.
+		 */
+		panel_controller: panel-timing-controller@0 {
+			compatible = "parade,dp855";
+			reg = <0>;
+			spi-max-frequency = <1000000>;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+		};
+	};
+
+	nub_spmi_a1: spmi@388a08000 {
+		compatible = "apple,t8132-spmi", "apple,t8103-spmi";
+		reg = <0x3 0x88a08000 0 0x4000>,
+		      <0x3 0x88a04000 0 0x4000>,
+		      <0x3 0x88a00000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 522 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	aop_spmi0: spmi@390914000 {
+		compatible = "apple,t8132-spmi", "apple,t8103-spmi";
+		reg = <0x3 0x90914000 0 0x4000>,
+		      <0x3 0x90904000 0 0x4000>,
+		      <0x3 0x90900000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 461 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
+	};
+
+	/* ADT /arm-io/nub-spmi1: the auxiliary PMU (pmu-aux) at USID 0xe. */
+	nub_spmi1: spmi@388614000 {
+		compatible = "apple,t8132-spmi", "apple,t8103-spmi";
+		reg = <0x3 0x88614000 0 0x4000>,
+		      <0x3 0x88604000 0 0x4000>,
+		      <0x3 0x88600000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 518 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		pmic@e {
+			compatible = "apple,club-pmic", "apple,spmi-nvmem";
+			reg = <0xe SPMI_USID>;
+			read-only;
+		};
+	};
+
+	aop_spmi1: spmi@390b14000 {
+		compatible = "apple,t8132-spmi", "apple,t8103-spmi";
+		reg = <0x3 0x90b14000 0 0x4000>,
+		      <0x3 0x90b04000 0 0x4000>,
+		      <0x3 0x90b00000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 465 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	spi3: spi@3ad10c000 {
+		compatible = "apple,t8132-spi", "apple,t8103-spi";
+		reg = <0x3 0xad10c000 0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1057 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi3>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+};

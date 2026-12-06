@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple T6021 "M2 Max" SoC
+ *
+ * Other names: H14J, "Rhodes"
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/apple.h>
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/spmi/spmi.h>
+
+#include "multi-die-cpp.h"
+
+#ifndef GPU_REPEAT
+# define GPU_REPEAT(x) <x x x x>
+#endif
+#ifndef GPU_DIE_REPEAT
+# define GPU_DIE_REPEAT(x) <x>
+#endif
+
+#define APPLE_T602X_NON_ULTRA
+#define APPLE_USE_PMP
+
+#include "t602x-common.dtsi"
+
+/ {
+	compatible = "apple,t6021", "apple,arm-platform";
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+
+		ranges;
+		nonposted-mmio;
+		/* Required to get >32-bit DMA via DARTs */
+		dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
+
+		// filled via templated includes at the end of the file
+
+		/*
+		 * The sleep's registers, as T6020's (t6020.dtsi), with the Max's own
+		 * power-word block (ADT /arm-io/pmgr), "ps-south". Each board enables it
+		 * with its wake sources.
+		 */
+		sleep: sleep-controller@28e080000 {
+			compatible = "apple,t6021-sleep", "apple,t6020-sleep";
+			reg = <0x2 0x8e080000 0x0 0xc000>,
+			      <0x2 0x90280000 0x0 0xc000>,
+			      <0x2 0x9e280000 0x0 0x4000>,
+			      <0x4 0x04e80000 0x0 0x4000>,
+			      <0x2 0x8e08c000 0x0 0x100>,
+			      <0x2 0x8e0a8000 0x0 0x18>,
+			      <0x2 0x8e088000 0x0 0x40>,
+			      <0x2 0x9e5c4000 0x0 0x4>,
+			      <0x2 0x9e2c4000 0x0 0x100>,
+			      <0x2 0x9e114000 0x0 0x100>,
+			      <0x2 0x9e154000 0x0 0x100>,
+			      <0x2 0x9e004000 0x0 0x100>,
+			      <0x2 0x8e038000 0x0 0x200>,
+			      <0x2 0x8e224000 0x0 0x4>,
+			      <0x2 0x9e2cd010 0x0 0x4>,
+			      <0x2 0x8e680000 0x0 0x8000>;
+			reg-names = "ps", "ps-east", "ps-aon", "ps-gfx", "pwrgate",
+				    "cpu-start", "cluster", "commit", "wdt", "spmi",
+				    "spmi1", "wake", "clk-mux", "pll", "aon-cfg",
+				    "ps-south";
+			apple,pinctrl = <&pinctrl_ap>;
+			apple,pinctrl-skip-pins = <130 131 135>;
+			/* PMGR AP wake sources (AOP, NUB/RTC, SMC, ATC, MTP). */
+			apple,wake-enable = <12 14 26 27 40 43 49 50 51 52 54 85 90
+					     126 127 128 129 130 131 132 133 223>;
+			status = "disabled";
+		};
+	};
+};
+
+#define DIE
+#define DIE_NO 0
+#define SOC_NODE {/soc}
+
+#include "t602x-die0.dtsi"
+#include "t602x-dieX.dtsi"
+#include "t602x-nvme.dtsi"
+#include "t602x-gpio-pins.dtsi"
+#include "t602x-pmgr.dtsi"
+
+#undef DIE
+#undef DIE_NO
+
+
+&aic {
+	affinities {
+		e-core-pmu-affinity {
+			apple,fiq-index = <AIC_CPU_PMU_E>;
+			cpus = <&cpu_e00 &cpu_e01 &cpu_e02 &cpu_e03>;
+		};
+
+		p-core-pmu-affinity {
+			apple,fiq-index = <AIC_CPU_PMU_P>;
+			cpus = <&cpu_p00 &cpu_p01 &cpu_p02 &cpu_p03
+				&cpu_p10 &cpu_p11 &cpu_p12 &cpu_p13>;
+		};
+	};
+};
+
+&gpu {
+	compatible = "apple,agx-t6021", "apple,agx-g14x", "apple,agx-g14c", "apple,agx-g14s";
+
+	apple,avg-power-filter-tc-ms = <300>;
+	apple,avg-power-ki-only = <1.5125>;
+	apple,avg-power-kp = <0.38>;
+	apple,fast-die0-integral-gain = <700.0>;
+	apple,ppm-filter-time-constant-ms = <34>;
+	apple,ppm-ki = <18.0>;
+};
+
+#include "hwmon-common.dtsi"
+
+&smc_hwmon {
+	#thermal-sensor-cells = <1>;
+};
+
+/* Standard SPI chip-select timing for the Mesa Touch ID sensor (stays disabled on desktops). */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+};

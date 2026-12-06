@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple MacBook Pro (14-inch, M5, 2025), J704.
+ *
+ * Resources from the J704 Apple Device Tree. The loader supplies usable
+ * memory, CPU release addresses and framebuffer geometry.
+ */
+/dts-v1/;
+
+#include "t8142.dtsi"
+
+/ {
+	compatible = "apple,j704", "apple,t8142", "apple,arm-platform";
+	model = "Apple MacBook Pro (14-inch, M5, 2025)";
+	chassis-type = "laptop";
+
+	aliases {
+		serial0 = &serial0;
+		serial1 = &dockchannel;
+		bluetooth0 = &bluetooth0;
+		wifi0 = &wifi0;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0:115200n8";
+
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* Filled by the loader. */
+			status = "disabled";
+		};
+	};
+
+	/*
+	 * State 1 is 300 MHz; the ADT voltage-states1-sram (E) and
+	 * voltage-states5-sram (P) tables begin at state 2.
+	 */
+	ecluster_opp: opp-table-0 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-300000000 {
+			opp-hz = /bits/ 64 <300000000>;
+			opp-level = <1>;
+		};
+
+		opp-972000000 {
+			opp-hz = /bits/ 64 <972000000>;
+			opp-level = <2>;
+		};
+
+		opp-1152000000 {
+			opp-hz = /bits/ 64 <1152000000>;
+			opp-level = <3>;
+		};
+
+		opp-1584000000 {
+			opp-hz = /bits/ 64 <1584000000>;
+			opp-level = <4>;
+		};
+
+		opp-1992000000 {
+			opp-hz = /bits/ 64 <1992000000>;
+			opp-level = <5>;
+		};
+
+		opp-2352000000 {
+			opp-hz = /bits/ 64 <2352000000>;
+			opp-level = <6>;
+		};
+
+		opp-2700000000 {
+			opp-hz = /bits/ 64 <2700000000>;
+			opp-level = <7>;
+		};
+
+		opp-2964000000 {
+			opp-hz = /bits/ 64 <2964000000>;
+			opp-level = <8>;
+		};
+
+		opp-3048000000 {
+			opp-hz = /bits/ 64 <3048000000>;
+			opp-level = <9>;
+		};
+	};
+
+	pcluster_opp: opp-table-1 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-300000000 {
+			opp-hz = /bits/ 64 <300000000>;
+			opp-level = <1>;
+		};
+
+		opp-1308000000 {
+			opp-hz = /bits/ 64 <1308000000>;
+			opp-level = <2>;
+		};
+
+		opp-1608000000 {
+			opp-hz = /bits/ 64 <1608000000>;
+			opp-level = <3>;
+		};
+
+		opp-1932000000 {
+			opp-hz = /bits/ 64 <1932000000>;
+			opp-level = <4>;
+		};
+
+		opp-2220000000 {
+			opp-hz = /bits/ 64 <2220000000>;
+			opp-level = <5>;
+		};
+
+		opp-2508000000 {
+			opp-hz = /bits/ 64 <2508000000>;
+			opp-level = <6>;
+		};
+
+		opp-2820000000 {
+			opp-hz = /bits/ 64 <2820000000>;
+			opp-level = <7>;
+		};
+
+		opp-3072000000 {
+			opp-hz = /bits/ 64 <3072000000>;
+			opp-level = <8>;
+		};
+
+		opp-3300000000 {
+			opp-hz = /bits/ 64 <3300000000>;
+			opp-level = <9>;
+		};
+
+		opp-3516000000 {
+			opp-hz = /bits/ 64 <3516000000>;
+			opp-level = <10>;
+		};
+
+		/* The SoC throttles levels 11 and up when hot. */
+		opp-3720000000 {
+			opp-hz = /bits/ 64 <3720000000>;
+			opp-level = <11>;
+		};
+
+		opp-3876000000 {
+			opp-hz = /bits/ 64 <3876000000>;
+			opp-level = <12>;
+		};
+
+		opp-4020000000 {
+			opp-hz = /bits/ 64 <4020000000>;
+			opp-level = <13>;
+		};
+
+		pcluster_opp_4176: opp-4176000000 {
+			opp-hz = /bits/ 64 <4176000000>;
+			opp-level = <14>;
+		};
+
+		opp-4248000000 {
+			opp-hz = /bits/ 64 <4248000000>;
+			opp-level = <15>;
+		};
+
+		opp-4272000000 {
+			opp-hz = /bits/ 64 <4272000000>;
+			opp-level = <16>;
+		};
+
+		opp-4332000000 {
+			opp-hz = /bits/ 64 <4332000000>;
+			opp-level = <17>;
+		};
+
+		opp-4428000000 {
+			opp-hz = /bits/ 64 <4428000000>;
+			opp-level = <18>;
+		};
+
+		opp-4512000000 {
+			opp-hz = /bits/ 64 <4512000000>;
+			opp-level = <19>;
+		};
+
+		opp-4608000000 {
+			opp-hz = /bits/ 64 <4608000000>;
+			opp-level = <20>;
+		};
+	};
+};
+
+&{/soc} {
+	cpufreq_e: performance-controller@210e20000 {
+		compatible = "apple,t8142-cluster-cpufreq";
+		reg = <0x2 0x10e20000 0 0x1000>;
+		#performance-domain-cells = <0>;
+		/* E lane follows the ADT ordering; no changing sample yet. */
+		apple,fast-die-effort = <&pmp_report 0>;
+	};
+
+	cpufreq_p: performance-controller@211e20000 {
+		compatible = "apple,t8142-cluster-cpufreq";
+		reg = <0x2 0x11e20000 0 0x1000>;
+		#performance-domain-cells = <0>;
+		/* P lane has been observed under Linux CPU load. */
+		apple,fast-die-effort = <&pmp_report 1>;
+	};
+
+	/*
+	 * PMC voter interface (AppleT8142PMC, ADT pmc-pmgr 31 + 0x700000):
+	 * floors at 0x382700000 + agent * 0x4000, per-agent states at
+	 * +0x106000, rail enables at +0x108000. Agents (ADT voter-agent):
+	 * PMP 0, CLPC 1, GFX 2, AP 3. iBoot leaves every enable at 0, so
+	 * no vote is honoured and DRAM and fabric stay at their lowest
+	 * states (CPU DRAM latency 171 ns instead of 70 ns).
+	 */
+	pmc: power-management@382700000 {
+		compatible = "apple,t8142-pmc";
+		reg = <0x3 0x82700000 0x0 0x10000>,
+		      <0x3 0x82806000 0x0 0x3000>;
+		reg-names = "voters", "rails";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		/* PMP, CLPC and AP agents */
+		apple,static-voters = <0 1 3>;
+
+		clpc: performance-controller@1 {
+			compatible = "apple,t8142-clpc";
+			reg = <1>;
+			/*
+			 * The low-power profile holds PHPC (Heatpipe Power,
+			 * live at ~1 Hz under Linux on J704; PZC0/PZC1 read 0)
+			 * at the boot loader's apple,low-power-mw (9000 mW
+			 * from the J704 ADT). A GPU load takes the limit on
+			 * the GPU's budget first.
+			 */
+			apple,smc = <&smc>;
+			apple,power-key-id = "PHPC";
+			apple,low-power-gpu-cap;
+			/* Tell the SMC when the low-power platform profile is on. */
+			apple,low-power-smc-notice;
+			/* The ANE engine clock follows the P cluster's frequency */
+			apple,ane-cpu-opp = <&pcluster_opp_4176>;
+			/*
+			 * T8142 GPU busy-share memory-state ladder (matching
+			 * t8142-j813-j815.dtsi): DCS 1, 2, 5, 7 and fabric
+			 * 0, 0, 1, 4 at 160, 500 and 800 permille. The top
+			 * column matches apple_clpc_hw_t8142's DCS 7 / fabric 4
+			 * GPU floor so saturated GPU workloads keep full memory
+			 * bandwidth while light paced workloads drop to
+			 * DCS 1 / fabric 0.
+			 */
+			apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+			apple,gpu-busy-permille = <160 500 800>;
+		};
+	};
+};
+
+&cpu0 {
+	operating-points-v2 = <&ecluster_opp>;
+	performance-domains = <&cpufreq_e>;
+	status = "okay";
+};
+
+&cpu1 {
+	operating-points-v2 = <&ecluster_opp>;
+	performance-domains = <&cpufreq_e>;
+	status = "okay";
+};
+
+&cpu2 {
+	operating-points-v2 = <&ecluster_opp>;
+	performance-domains = <&cpufreq_e>;
+	status = "okay";
+};
+
+&cpu3 {
+	operating-points-v2 = <&ecluster_opp>;
+	performance-domains = <&cpufreq_e>;
+	status = "okay";
+};
+
+&cpu4 {
+	operating-points-v2 = <&ecluster_opp>;
+	performance-domains = <&cpufreq_e>;
+	status = "okay";
+};
+
+&cpu5 {
+	operating-points-v2 = <&ecluster_opp>;
+	performance-domains = <&cpufreq_e>;
+	status = "okay";
+};
+
+&cpu6 {
+	operating-points-v2 = <&pcluster_opp>;
+	performance-domains = <&cpufreq_p>;
+	status = "okay";
+};
+
+&cpu7 {
+	operating-points-v2 = <&pcluster_opp>;
+	performance-domains = <&cpufreq_p>;
+	status = "okay";
+};
+
+&cpu8 {
+	operating-points-v2 = <&pcluster_opp>;
+	performance-domains = <&cpufreq_p>;
+	status = "okay";
+};
+
+&cpu9 {
+	operating-points-v2 = <&pcluster_opp>;
+	performance-domains = <&cpufreq_p>;
+	status = "okay";
+};
+
+&{/timer} {
+	status = "okay";
+};
+
+&aic {
+	status = "okay";
+};
+
+&serial0 {
+	status = "okay";
+};
+
+&dockchannel {
+	status = "okay";
+};
+
+&pmgr {
+	status = "okay";
+};
+
+#include "t8142-j704-display.dtsi"
+#include "t8142-j813-gpu.dtsi"
+#include "t8142-j704-peripherals.dtsi"
+#include "t8142-j704-usb.dtsi"
+#include "t8142-j704-avd.dtsi"
+#include "t8142-j813-isp.dtsi"
+#include "t8142-j704-nvme.dtsi"
+#include "t8142-j704-pcie.dtsi"
+#include "t8142-j704-power.dtsi"
+#include "t8142-j704-hwmon.dtsi"
+#include "t8142-j704-hdmi.dtsi"
+#include "t8142-j704-audio.dtsi"
+#include "t8142-j704-usbc-display.dtsi"
+#include "t8142-j813-dpaudio.dtsi"
+
+/* Touch ID uses SPI2, with power on NUB GPIO 36 and data ready on AP GPIO 200. */
+&pmgr {
+	ps_spi2: power-controller@440 {
+		compatible = "apple,t8142-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x440 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		power-domains = <&ps_spi_p>;
+		label = "spi2";
+	};
+};
+
+&{/soc} {
+	spi2: spi@3a5108000 {
+		compatible = "apple,t8142-spi", "apple,t8103-spi";
+		reg = <0x3 0xa5108000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1241 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		mesa: fingerprint@0 {
+			compatible = "apple,mesa-fingerprint";
+			reg = <0>;
+			spi-max-frequency = <8000000>;
+			spi-cpol;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+			enable-gpios = <&pinctrl_nub 36 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <200 IRQ_TYPE_EDGE_RISING>;
+			/* Per-device files, built from the Mac's own factory records. */
+			firmware-name = "apple/mesacal-j704.bin", "apple/msrk-j704.bin";
+			status = "okay";
+		};
+	};
+};
+
+/* Expose the sensor's two pins next to the ones sound uses. */
+&pinctrl_ap {
+	gpio-reserved-ranges = <0 100>, <101 49>, <152 48>, <201 23>;
+};
+
+&pinctrl_nub {
+	gpio-reserved-ranges = <0 18>, <19 17>, <37 3>;
+};
+
+/ {
+	reserved-memory {
+		/*
+		 * Firmware TEXT region; overwritten from the ADT by Aura Stage 2.
+		 */
+		gpu_fw_text: fw-text {
+			reg = <0x100 0x00e54000 0x0 0x9c000>;
+			no-map;
+		};
+	};
+};
+
+&gpu_opp {
+	/* J704 ADT advertises 14 GPU perf states (J813 has 13); filled by bootloader. */
+	opp13 { opp-hz = /bits/ 64 <0>; opp-microvolt = <0>; opp-microvolt-sram = <0>; };
+};
+
+&gpu {
+	memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
+			<&uat_l2_pagetables>, <&gfx_data>, <&gfx1_data>,
+			<&gpu_fw_data>, <&gpu_fw_text>;
+	memory-region-names = "ttbs", "pagetables", "handoff",
+			      "shared-l2", "gfx-data", "gfx1-data", "fw-data",
+			      "fw-text";
+};

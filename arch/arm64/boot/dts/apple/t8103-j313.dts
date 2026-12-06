@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple MacBook Air (M1, 2020)
+ *
+ * target-type: J313
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+/dts-v1/;
+
+#include "t8103.dtsi"
+#include "t8103-jxxx.dtsi"
+#include <dt-bindings/leds/common.h>
+
+/ {
+	compatible = "apple,j313", "apple,t8103", "apple,arm-platform";
+	model = "Apple MacBook Air (M1, 2020)";
+	chassis-type = "laptop";
+
+	aliases {
+		sep = &sep;
+	};
+
+	led-controller {
+		compatible = "pwm-leds";
+		led-0 {
+			pwms = <&fpwm1 0 40000>;
+			label = "kbd_backlight";
+			function = LED_FUNCTION_KBD_BACKLIGHT;
+			color = <LED_COLOR_ID_WHITE>;
+			max-brightness = <255>;
+			default-state = "keep";
+		};
+	};
+};
+
+&dcp {
+	apple,camera-indicator-surface = <3>;
+
+	panel: panel {
+		compatible = "apple,panel-j313", "apple,panel";
+		width-mm = <286>;
+		height-mm = <179>;
+		apple,max-brightness = <420>;
+	};
+};
+
+&framebuffer0 {
+	panel = <&panel>;
+	post-init-providers = <&panel>;
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,shikoku";
+};
+
+&wifi0 {
+	brcm,board-type = "apple,shikoku";
+};
+
+&port00 {
+	supports-clkreq;
+};
+
+&fpwm1 {
+	status = "okay";
+};
+
+/*
+ * Provide labels for the USB type C ports.
+ */
+
+&typec0 {
+	label = "USB-C Left-back";
+};
+
+&typec1 {
+	label = "USB-C Left-front";
+};
+
+&spi3 {
+	status = "okay";
+
+	hid-transport@0 {
+		compatible = "apple,spi-hid-transport";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		/*
+		 * Apple's ADT specifies 20us CS change delays, and the
+		 * SPI HID interface metadata specifies 45us. Using either
+		 * seems not to be reliable, but adding both works, so
+		 * best guess is they are cumulative.
+		 */
+		spi-cs-setup-delay-ns = <65000>;
+		spi-cs-hold-delay-ns = <65000>;
+		spi-cs-inactive-delay-ns = <250000>;
+		spien-gpios = <&pinctrl_ap 195 0>;
+		interrupts-extended = <&pinctrl_nub 13 IRQ_TYPE_LEVEL_LOW>;
+	};
+};
+
+/*
+ * Mesa fingerprint sensor on SPI2. The power line (pin 108, active high) comes
+ * from the J313 platform device tree, which also lists an interrupt on pin 104. The
+ * interrupt is left out on purpose: the driver polls, and the trigger flags in
+ * the ADT (3) are not decoded with any certainty here. Pin 104 reads back as a
+ * plain input with a pull-down, which rules out the two active-low readings of
+ * that value but does not decide between the remaining ones.
+ *
+ * Do not add cs-gpios. The sensor needs the controller's native chip select,
+ * otherwise the SPI core skips the hardware CS timing.
+ */
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
+	enable-gpios = <&pinctrl_ap 108 GPIO_ACTIVE_HIGH>;
+	/* ADT spi2/mesa: data ready on AP GPIO 104 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <104 IRQ_TYPE_EDGE_RISING>;
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
+	/*
+	 * Per-device factory data written at manufacture.  It is not
+	 * redistributable and has to be extracted from the machine's own macOS
+	 * install, so the name only fixes where the driver looks for it.
+	 */
+	firmware-name = "apple/mesacal-j313.bin";
+};
+
+&i2c1 {
+	speaker_left: codec@31 {
+		compatible = "ti,tas5770l", "ti,tas2770";
+		reg = <0x31>;
+		shutdown-gpios = <&pinctrl_ap 181 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left";
+		interrupts-extended = <&pinctrl_ap 182 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <0>;
+		ti,vmon-slot-no = <2>;
+	};
+};
+
+&i2c3 {
+	speaker_right: codec@34 {
+		compatible = "ti,tas5770l", "ti,tas2770";
+		reg = <0x34>;
+		shutdown-gpios = <&pinctrl_ap 181 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right";
+		interrupts-extended = <&pinctrl_ap 182 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <4>;
+		ti,vmon-slot-no = <6>;
+	};
+
+	jack_codec: codec@48 {
+		compatible = "cirrus,cs42l83";
+		reg = <0x48>;
+		reset-gpios = <&pinctrl_nub 11 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <183 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		cirrus,ts-inv = <1>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+&sep {
+	status = "okay";
+};
+
+&sleep {
+	status = "okay";
+};
+
+/*
+ * The J313 ADT does not describe fabric or display-scanout DCS floors. Visual
+ * testing on the internal 2560x1600@60Hz panel showed fabric=1 with DCS
+ * p-states 6, 5, and 4 keeps scanout clean while DCS p-state 3 starves and
+ * latches disp0 blank.
+ */
+&pmgr_misc {
+	apple,fabric-min-pstate = <1>;
+	apple,dcs-min-pstate = <4>;
+	apple,disp-min-pstate = <2>;
+};
+
+/* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
+&smc {
+	apple,wake-reasons = <0 8 9 11 12 21 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
+&aop_audio {
+	apple,chassis-name = "J313";
+	apple,machine-kind = "MacBook Air";
+};
+
+/ {
+	sound {
+		compatible = "apple,j313-macaudio", "apple,macaudio";
+		model = "MacBook Air J313";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Speakers";
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-idle-mode-1 = "zero";
+
+			cpu {
+				sound-dai = <&mca 0>, <&mca 1>;
+			};
+			codec {
+				sound-dai = <&speaker_left>, <&speaker_right>;
+			};
+		};
+
+		dai-link@1 {
+			reg = <1>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&mca 2>;
+			};
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};
+
+#include "hwmon-laptop.dtsi"
+
+/*
+ * Hardware-verified SMC temperature, power rail and thermal pressure channels
+ * for Apple MacBook Air (13-inch, M1, 2020), J313.
+ *
+ * Placed after hwmon-laptop.dtsi so existing hwmon channel indices are
+ * preserved.
+ *
+ * On J313, each SoC die temperature site publishes four keys: filtered raw
+ * (a), filtered plus fixed calibration offset (b), instantaneous raw (x) and
+ * instantaneous plus hotspot offset (z). Per-cluster and per-core load tests
+ * mapped the calibrated offset keys:
+ *   E-cluster (cpu0-3): Te0b, Te3b
+ *   P-cluster (cpu4-7): Tp2b (cpu4), Tp3b/Tp4b (cpu5), Tp5b (shared),
+ *                       Tp7b (cpu6), Tp8b/Tp9b (cpu7)
+ * TCMb tracks the hottest offset key and TCMz the hottest hotspot key.
+ *
+ * Power rails verified under pinned cluster loads:
+ *   P-cluster: PP0b (~0.04 W idle, ~10.1 W P-load)
+ *   E-cluster: PPbb (~0.002 W idle, ~1.35 W E-load)
+ *   PMU/SoC:   PMVC (~1.3 W idle, ~16.1 W P-load), PP7b, PPBR, Pb0f
+ */
+
+&smc_hwmon {
+	temperature-TCMb {
+		apple,key-id = "TCMb";
+		label = "SoC Die TCMb";
+	};
+
+	temperature-TCMz {
+		apple,key-id = "TCMz";
+		label = "SoC Die TCMz";
+	};
+
+	temperature-Te0b {
+		apple,key-id = "Te0b";
+		label = "E-cluster Te0b";
+	};
+
+	temperature-TB1T {
+		apple,key-id = "TB1T";
+		label = "Battery Temperature 1";
+	};
+
+	temperature-TB2T {
+		apple,key-id = "TB2T";
+		label = "Battery Temperature 2";
+	};
+
+	temperature-TIOP {
+		apple,key-id = "TIOP";
+		label = "SoC TIOP";
+	};
+
+	temperature-TMVR {
+		apple,key-id = "TMVR";
+		label = "Board TMVR";
+	};
+
+	temperature-TPMP {
+		apple,key-id = "TPMP";
+		label = "Board TPMP";
+	};
+
+	temperature-TPSP {
+		apple,key-id = "TPSP";
+		label = "Board TPSP";
+	};
+
+	temperature-TSCD {
+		apple,key-id = "TSCD";
+		label = "Board TSCD";
+	};
+
+	temperature-TVA0 {
+		apple,key-id = "TVA0";
+		label = "Board TVA0";
+	};
+
+	temperature-TVD0 {
+		apple,key-id = "TVD0";
+		label = "SoC TVD0";
+	};
+
+	temperature-TVS0 {
+		apple,key-id = "TVS0";
+		label = "Board TVS0";
+	};
+
+	temperature-TVS1 {
+		apple,key-id = "TVS1";
+		label = "Board TVS1";
+	};
+
+	temperature-TVSx {
+		apple,key-id = "TVSx";
+		label = "Board TVSx";
+	};
+
+	power-PMVC {
+		apple,key-id = "PMVC";
+		label = "SoC PMVC";
+	};
+
+	power-PP0b {
+		apple,key-id = "PP0b";
+		label = "P-cluster PP0b";
+	};
+
+	power-PPbb {
+		apple,key-id = "PPbb";
+		label = "E-cluster PPbb";
+	};
+
+	power-PP7b {
+		apple,key-id = "PP7b";
+		label = "PMU PP7b";
+	};
+
+	power-PPBR {
+		apple,key-id = "PPBR";
+		label = "PMU PPBR";
+	};
+
+	power-Pb0f {
+		apple,key-id = "Pb0f";
+		label = "PMU Pb0f";
+	};
+};
+
+#include "isp-imx248.dtsi"
+
+&isp {
+	apple,camera-indicator = <&dcp>;
+	apple,platform-id = <1>;
+};
+
+#include "t8103-j313-control.dtsi"
