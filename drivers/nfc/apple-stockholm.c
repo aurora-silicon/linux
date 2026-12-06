@@ -29,6 +29,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -452,12 +453,22 @@ static u8 stockholm_irq_base(bool lists_all, bool have_first, u32 first,
 static void stockholm_expect_ids(struct stockholm *st)
 {
 	struct device_node *np = st->sdev->dev.of_node;
+	struct of_phandle_args oirq;
 	bool have_first = false;
 	u32 first = 0;
 
-	if (np)
-		have_first = !of_property_read_u32_index(np, "interrupts", 0,
-							 &first);
+	/*
+	 * Parse the first interrupt rather than reading the "interrupts" cell:
+	 * a board that takes data-ready from a GPIO lists its interrupts with
+	 * interrupts-extended. The first one must still be an event of this
+	 * follower on its own SPMI controller.
+	 */
+	if (np && !of_irq_parse_one(np, 0, &oirq)) {
+		have_first = oirq.np == st->sdev->ctrl->dev.of_node &&
+			     oirq.args_count >= 1;
+		first = oirq.args[0];
+		of_node_put(oirq.np);
+	}
 	st->follower_id = stockholm_follower_id(st->sdev->usid);
 	st->irq_base = stockholm_irq_base(np &&
 					  of_device_is_compatible(np, "apple,stockholm-spmi"),

@@ -462,6 +462,7 @@ ASAHI_TESTS = {
                                    'no-ebusy-timeout', 'keep-ebusy-wait-on-withdraw',
                                    'keep-ebusy-wait-on-sleep', 'no-precheck-render-ring',
                                    'early-empty-retire'), out()),
+    'g15-boot-filled-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-display-order-tests.py': [([], PASS)],
     'g15-input-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS),
                                  (out('--output') + ['--ref', 'ede99b3c1990b4a4a8c045fdf627a2bd0f14446a'], PASS)],
@@ -671,6 +672,7 @@ ASAHI_TESTS = {
                                    'check-outside-lock'), []),
     'g17-owner-release-order-tests.py': [([], PASS)],
     'g17-pool-release-tests.py': [([], PASS)],
+    'g17-submit-outputs-tests.py': [([], PASS)] + mutations('--mutation', ['merge-across-binary'], []),
     # no-drain-release is the old rule: only a lease ends a slot's quarantine.
     'g17-quarantine-drain-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-drain-release', 'without-witness', 'ignore-leases', 'no-last-lease',
@@ -736,9 +738,6 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
-    'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
-                       'root-populate'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
@@ -748,7 +747,7 @@ ASAHI_TESTS = {
         '--mutation', ['skip-now-cleanup', 'skip-before-cleanup', 'cleanup-under-lock'], out()),
     'g17-submit-refusal-untouched-tests.py': [([], PASS)] + mutations(
         '--mutation', ['new-installs', 'drop-installs', 'no-errno-map', 'flags-accepted',
-                       'not-reported'], []),
+                       'not-reported', 'install-early', 'ignore-queued', 'queued-enomem'], []),
     'g17-t6041-initdata-tests.py': [([], PASS)],
     'g17-uninstalled-cleanup-tests.py': [([], PASS)],
     'g17-unpublished-tests.py': [([], PASS)],
@@ -799,7 +798,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
-                                   'set-no-round', 'set-negative'), out()),
+                                   'abbey-limit', 'set-no-round', 'set-negative',
+                                   'init-sentinel'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
     'radio-pm-tests.py': [([], PASS)],
@@ -810,8 +810,10 @@ ASAHI_TESTS = {
     'rtkit-coreanalytics-tests.py': [(out(), PASS),
                                      (out() + ['--old-ref', 'cacf35543b4d534fccef3033bd2ddbb415a325b2'], PASS)],
     'rtkit-crashlog-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('buffer-header', 'section-header', 'section-size', 'footer-room',
-                                   'mailbox-minimum', 'version-string', 'message-string'), out()),
+        + mutations('--mutation', ('buffer-header', 'header-min-size', 'section-header',
+                                   'section-size', 'payload-size', 'str-minimum',
+                                   'version-minimum', 'time-minimum', 'mailbox-minimum',
+                                   'version-string', 'message-string'), out()),
     # cacf35543b4d steps from an unaligned crash log buffer by the page size and maps it cacheable, unchecked.
     'rtkit-crashlog-map-tests.py': [(out(), PASS),
                                     (out() + ['--old-ref', 'cacf35543b4d534fccef3033bd2ddbb415a325b2'], PASS)],

@@ -24,7 +24,7 @@ use crate::{file, mmu, util::AnyBitPattern, util::Reader};
 /// Largest command buffer.
 pub(crate) const MAX_CMDBUF: usize = 4 << 20;
 /// Most input plus output syncs of one SUBMIT.
-pub(crate) const MAX_SYNCS: usize = 4096;
+pub(crate) const MAX_SYNCS: usize = crate::file::MAX_SYNCS_PER_SUBMISSION;
 /// Hardware commands per SUBMIT.
 pub(crate) const MAX_COMMANDS: u32 = crate::file::MAX_COMMANDS_PER_SUBMISSION;
 
@@ -44,6 +44,7 @@ const DBIAS_IS_INT: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS
 const FEW_PRIMITIVES: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES;
 const FRAGMENT_BARRIERS: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 const STAGE_PREFIXES: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES;
+const MESH_OUTPUT: u32 = crate::file::DRM_ASAHI_RENDER_MESH_OUTPUT;
 const COMPUTE_NO_QUERY_ACCESS: u32 =
     uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS as u32;
 
@@ -182,6 +183,13 @@ pub(crate) struct RenderCommand {
     /// Explicit hardware attachments in effect for each render engine.
     pub(crate) vertex_attachments: KVec<uapi::drm_asahi_attachment>,
     pub(crate) fragment_attachments: KVec<uapi::drm_asahi_attachment>,
+}
+
+impl RenderCommand {
+    /// Whether this render command carries `DRM_ASAHI_RENDER_MESH_OUTPUT`.
+    pub(crate) fn mesh_output(&self) -> bool {
+        self.cmd.flags & MESH_OUTPUT != 0
+    }
 }
 
 /// A validated compute command.
@@ -566,12 +574,14 @@ fn render_allowed_flags(gpu_generation: u32) -> u32 {
     } else {
         NO_VERTEX_CLUSTERING
     };
+    let mesh_flags = if gpu_generation >= 15 { MESH_OUTPUT } else { 0 };
     PROCESS_EMPTY_TILES
         | DBIAS_IS_INT
         | RSRC_SPEC_HI
         | FRAGMENT_BARRIERS
         | STAGE_PREFIXES
         | gen_flags
+        | mesh_flags
 }
 
 fn validate_attachments_header(entry: &Entry<'_>) -> Result {

@@ -567,8 +567,11 @@ EXPORT_SYMBOL_IF_KUNIT(asc_filter_for);
 s16 asc_filter_coef(const struct asc_filter *f, unsigned int taps, unsigned int tap,
 		    unsigned int slot)
 {
-	int k = (int)tap - (int)(taps / 2) + ASC_FILTER_TAPS / 2;
+	s64 k;
 
+	if (!f || slot >= ASC_FILTER_PHASES || tap >= taps)
+		return 0;
+	k = (s64)tap - (s64)(taps / 2) + ASC_FILTER_TAPS / 2;
 	if (k < 0 || k >= ASC_FILTER_TAPS)
 		return 0;
 	if (slot < ASC_FILTER_PHASES / 2)
@@ -719,7 +722,8 @@ int asc_job_build(const struct asc_job *job, struct asc_reg *w, unsigned int max
 	struct asc_emit e = { .w = w, .max = max };
 	unsigned int i;
 
-	if (!s || !d || !asc_scale_ok(job->src.width, job->dst.width) ||
+	if (!s || !d || s->msr23_only || d->msr23_only ||
+	    !asc_scale_ok(job->src.width, job->dst.width) ||
 	    !asc_scale_ok(job->src.height, job->dst.height))
 		return -EINVAL;
 	/* The lossless layouts are converted at 1:1 only. */
