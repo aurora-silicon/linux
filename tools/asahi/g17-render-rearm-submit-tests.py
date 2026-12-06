@@ -29,7 +29,7 @@ G17 = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/asahi/g17'
 FILES = ['queue/mod.rs', 'job.rs', 'runtime/backend.rs', 'runtime/render/prepare.rs', 'context.rs',
          'queue/render.rs', 'queue/render/parked.rs', 'freelist.rs']
 MUTATIONS = ['no-submit-rearm', 'late-rearm', 'unclaimed-command', 'uncharged-rearm', 'no-lease-check', 'publication-rearms',
-             'pair-rearms', 'unclaimed-vacate', 'claim-unlocked', 'claim-dropped']
+             'pair-rearms', 'unclaimed-vacate', 'claim-unlocked', 'claim-dropped', 'unmap-wait-fails']
 
 
 def sources(mutation):
@@ -49,6 +49,8 @@ def sources(mutation):
         sub('queue/mod.rs', '            self.backend.claim_render()\n', '            None\n')
     elif mutation == 'uncharged-rearm':
         sub('runtime/render/prepare.rs', 'Some(client) => client.charging(rearm),', 'Some(_) => rearm(),')
+    elif mutation == 'unmap-wait-fails':
+        sub('runtime/render/prepare.rs', '.map_err(|error| if error == EBUSY { EAGAIN } else { error })?;', '?;')
     elif mutation == 'no-lease-check':
         sub('runtime/render/prepare.rs',
             '            if !lease.is_current() {\n                return Err(EAGAIN);\n            }\n            BuildResources::new(firmware)?',
@@ -117,6 +119,9 @@ def check(files):
         failures.append('FAIL line 0: runtime/render/prepare.rs: the SUBMIT re-arm is not charged to the client')
     if 'enter_preparation(' not in provision or not re.search(r'if !lease\.is_current\(\) \{\s*return Err\(EAGAIN\);', provision):
         failures.append('FAIL line 0: runtime/render/prepare.rs: the SUBMIT re-arm does not check its preparation lease')
+    # ensure_backing()'s bounded wait for the vacated backing ran out: restart, outputs untouched.
+    if 'if error == EBUSY { EAGAIN }' not in provision:
+        failures.append('FAIL line 0: runtime/render/prepare.rs: a re-arm that waited out the unmap fails the SUBMIT')
 
     pool = fn_body(code['context.rs'], 'render_pool') or ''
     if 'ensure_backing(' in pool or 'return Err(EIO);' not in pool:

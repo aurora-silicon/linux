@@ -743,7 +743,7 @@ ASAHI_TESTS = {
     'g17-render-rearm-submit-tests.py': [([], PASS)] + mutations(
         '--mutation', ['no-submit-rearm', 'late-rearm', 'unclaimed-command', 'uncharged-rearm', 'no-lease-check',
                        'publication-rearms', 'pair-rearms', 'unclaimed-vacate', 'claim-unlocked',
-                       'claim-dropped'], []),
+                       'claim-dropped', 'unmap-wait-fails'], []),
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',

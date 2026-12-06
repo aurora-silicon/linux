@@ -235,11 +235,14 @@ impl super::super::Backend {
         let alloc = Allocator { dev: &dev, uat: &resources.uat, client: None };
         let rearm = || claim.pool().ensure_backing(&alloc, &resources.global, self.context.vm());
         // The backing goes in the context's own window, once the vacated backing has left it
-        // (RenderPool::ensure_backing() waits for that).
+        // (RenderPool::ensure_backing() waits for that, bounded). One still on its way out after
+        // that is no failure: nothing of the submission is queued yet, so it is called again
+        // (EAGAIN), its outputs untouched.
         match self.context.vm().memory_client() {
             Some(client) => client.charging(rearm),
             None => rearm(),
-        }?;
+        }
+        .map_err(|error| if error == EBUSY { EAGAIN } else { error })?;
         Ok(Some(claim))
     }
 
