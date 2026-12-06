@@ -470,7 +470,7 @@ pub(crate) mod t6030 {
         // 400 acceleration-structure cases with render scratch, no fault or recovery.
         supports_render_scs: true,
         cross_engine_hold: true,
-        max_tile_buffer: super::sizes::TILE_BUFFER_32K,
+        max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         // Verified on J516s (T6030 / G15S B1): DRM_ASAHI_RENDER_FEW_PRIMITIVES runs clean.
         supports_few_primitives: true,
     };
