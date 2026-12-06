@@ -21,6 +21,11 @@ void asahi_clpc_gpu_clear_busy(struct apple_clpc_gpu *gpu)
 	apple_clpc_gpu_clear_busy(gpu);
 }
 
+void asahi_clpc_gpu_set_power_mw(struct apple_clpc_gpu *gpu, unsigned int power_mw)
+{
+	apple_clpc_gpu_set_power_mw(gpu, power_mw);
+}
+
 unsigned int asahi_clpc_gpu_power_cap(struct apple_clpc_gpu *gpu)
 {
 	return apple_clpc_gpu_power_cap(gpu);

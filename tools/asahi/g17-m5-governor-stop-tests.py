@@ -36,6 +36,8 @@ MUTATIONS = {
     'drop-stop-gate': (
         MOD,
         '        if !self.primary.running || power::Control::crashed(self) {\n'
+        '            // No stale GPU power in CLPC\'s loop while the firmware is not running.\n'
+        '            self.port.set_power_mw(0);\n'
         '            return None;\n'
         '        }\n',
         ''),
@@ -104,6 +106,7 @@ pub mod thermal {
     @CPU_ADVICE@
 
     @GOVERNOR@
+    @POWER_TARGET@
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Call { Apply(CpuAdvice, bool), Stop }
@@ -135,8 +138,15 @@ pub struct Coprocessor { pub running: bool, pub state: Arc<RoleState> }
 pub struct Effort { pub applied: u32 }
 impl Effort { fn applied(&self) -> u32 { self.applied } }
 
-/// Region C's budget word and the power-policy block.
-pub struct Init { pub word: AtomicU32, pub fail: AtomicBool, pub power: AtomicU32 }
+/// Region C's budget word, the status-config power target, and the power-policy block.
+pub struct Init {
+    pub word: AtomicU32,
+    pub fail: AtomicBool,
+    pub power: AtomicU32,
+    pub target_word: AtomicU32,
+    pub target_reason: AtomicU32,
+    pub target_fail: AtomicBool,
+}
 impl Init {
     fn m5_power_budget(&self) -> Result<u32, i32> { Ok(self.word.load(Ordering::Relaxed)) }
     fn m5_gpu_power_mw(&self) -> Result<u32, i32> { Ok(self.power.load(Ordering::Relaxed)) }
@@ -148,21 +158,35 @@ impl Init {
         self.word.store(budget_mw, Ordering::Relaxed);
         Ok(())
     }
+    fn m5_power_target(&self) -> Result<u32, i32> { Ok(self.target_word.load(Ordering::Relaxed)) }
+    fn publish_m5_power_target(&self, target_mw: u32, reason: u32) -> Result<(), i32> {
+        if self.target_fail.load(Ordering::Relaxed) {
+            return Err(-5);
+        }
+        self.target_word.store(target_mw, Ordering::Relaxed);
+        self.target_reason.store(reason, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
-/// The CLPC's low-power GPU power cap (0: none).
-pub struct Port { pub cap: AtomicU32 }
-impl Port { fn power_cap_mw(&self) -> u32 { self.cap.load(Ordering::Relaxed) } }
+/// The CLPC's low-power GPU power cap (0: none) and live GPU power input.
+pub struct Port { pub cap: AtomicU32, pub reported_power: AtomicU32 }
+impl Port {
+    fn power_cap_mw(&self) -> u32 { self.cap.load(Ordering::Relaxed) }
+    fn set_power_mw(&self, power_mw: u32) { self.reported_power.store(power_mw, Ordering::Relaxed); }
+}
 
 pub struct Firmware {
     pub port: Port,
     pub primary: Coprocessor,
     pub effort: Effort,
     pub governor: thermal::Governor,
+    pub power_target: thermal::PowerTarget,
     pub init: Init,
 }
 impl Firmware {
     @GOVERNOR_TICK@
+    @APPLY_POWER_TARGET@
     @PUBLISH_BUDGET@
 }
 impl power::Control for Firmware {
@@ -205,11 +229,19 @@ mod tests {
             governor_activity_ns: AtomicU64::new(0), crashed: AtomicBool::new(false),
         });
         let firmware = Firmware {
-            port: Port { cap: AtomicU32::new(0) },
+            port: Port { cap: AtomicU32::new(0), reported_power: AtomicU32::new(0) },
             primary: Coprocessor { running: true, state: Arc::new(RoleState { shared }) },
             effort: Effort { applied: 0 },
             governor: thermal::Governor::new(),
-            init: Init { word: AtomicU32::new(MAXIMUM), fail: AtomicBool::new(false), power: AtomicU32::new(45_000) },
+            power_target: thermal::PowerTarget::new(),
+            init: Init {
+                word: AtomicU32::new(MAXIMUM),
+                fail: AtomicBool::new(false),
+                power: AtomicU32::new(45_000),
+                target_word: AtomicU32::new(24_240),
+                target_reason: AtomicU32::new(0),
+                target_fail: AtomicBool::new(false),
+            },
         };
         Arc::new(Shared {
             governor_armed: AtomicBool::new(true),
@@ -322,6 +354,36 @@ mod tests {
     fn a_crashed_firmware_hands_every_actuator_back() {
         stop_hands_everything_back(|fw| fw.primary.state.shared.crashed.store(true, Ordering::Release));
     }
+
+    #[test]
+    fn low_power_cap_drives_status_config_power_target_and_restores() {
+        let device = device();
+        TARGET.store(0, Ordering::Relaxed);
+        firmware(&device, |fw| fw.port.cap.store(3_300, Ordering::Relaxed));
+        assert!(busy(&device, 1));
+        assert_eq!(word(&device), MAXIMUM, "Region C stays untouched when status-config owns the cap");
+        assert_eq!(firmware(&device, |fw| fw.init.target_word.load(Ordering::Relaxed)), 3_300);
+        assert_eq!(firmware(&device, |fw| fw.init.target_reason.load(Ordering::Relaxed)), 0x3120_0003);
+        assert_eq!(firmware(&device, |fw| fw.port.reported_power.load(Ordering::Relaxed)), 45_000);
+
+        // Simulated wake/recovery rewriting initdata back to maximum: re-publishes cap.
+        firmware(&device, |fw| fw.init.target_word.store(24_240, Ordering::Relaxed));
+        assert!(busy(&device, 2));
+        assert_eq!(firmware(&device, |fw| fw.init.target_word.load(Ordering::Relaxed)), 3_300);
+
+        // Clearing the cap with a failed write retries until the maximum lands.
+        firmware(&device, |fw| {
+            fw.port.cap.store(0, Ordering::Relaxed);
+            fw.init.target_fail.store(true, Ordering::Relaxed);
+        });
+        assert!(step(&device, 10), "failed restore keeps the work armed");
+        assert_eq!(firmware(&device, |fw| fw.init.target_word.load(Ordering::Relaxed)), 3_300);
+        firmware(&device, |fw| fw.init.target_fail.store(false, Ordering::Relaxed));
+        assert!(!step(&device, 11), "work stops once restore lands while idle");
+        assert_eq!(firmware(&device, |fw| fw.init.target_word.load(Ordering::Relaxed)), 24_240);
+        assert_eq!(firmware(&device, |fw| fw.init.target_reason.load(Ordering::Relaxed)), 0x3000_001d);
+        assert_eq!(firmware(&device, |fw| fw.port.reported_power.load(Ordering::Relaxed)), 0);
+    }
 }
 '''
 
@@ -339,11 +401,19 @@ def build(mutation, old_ref):
     consts = re.findall(r'^(?:pub\([a-z]+\) )?const [A-Z0-9_]+: (?:u32|u64|i32|i64|usize) = [^;]+;$',
                         thermal, re.M)
     publish = item(mod, '    fn publish_budget(&mut self') if 'fn publish_budget(&mut self' in mod else ''
+    apply_pt = item(mod, '    fn apply_power_target(&mut self') if 'fn apply_power_target(&mut self' in mod else ''
+    power_target = (
+        item(thermal, 'pub(crate) struct PowerTarget {') + '\n' + item(thermal, '\nimpl PowerTarget {')
+        if 'pub(crate) struct PowerTarget {' in thermal
+        else 'pub(crate) struct PowerTarget; impl PowerTarget { pub(crate) const fn new() -> Self { Self } pub(crate) fn pending(&self) -> bool { false } }'
+    )
     return (HARNESS
             .replace('@THERMAL_CONSTS@', '\n    '.join(consts))
             .replace('@CPU_ADVICE@', item(thermal, 'pub(crate) enum CpuAdvice {'))
             .replace('@GOVERNOR@', item(thermal, 'pub(crate) struct Governor {') + '\n'
                      + item(thermal, '\nimpl Governor {'))
+            .replace('@POWER_TARGET@', power_target)
+            .replace('@APPLY_POWER_TARGET@', apply_pt)
             .replace('@PUBLISH_BUDGET@', publish)
             .replace('@GOVERNOR_TICK@', item(mod, '    fn governor_tick(&mut self'))
             .replace('@WORK_ITEM@', item(mod, 'impl WorkItem<GOVERNOR_WORK> for Shared {')))

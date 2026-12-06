@@ -159,6 +159,67 @@ impl InitData {
         self.m5_policy = m::m5_policy(layouts);
     }
 
+    /// M5 only: reads the live status-config power target word (mW).
+    pub(in crate::g17) fn m5_power_target(&self) -> Result<u32> {
+        if !self.m5 {
+            return Err(EINVAL);
+        }
+        let private = self.object(self.cluster)?;
+        let offset = self
+            .m5_status_config
+            .relocate(m::M5_STATUS_CONFIG_POWER_TARGET_MW)
+            .ok_or(EINVAL)?;
+        Ok(private
+            .word(self.graph.private.status_config + offset)?
+            .load(Ordering::Relaxed))
+    }
+
+    /// M5 only: publishes the fast status-config power target (mW) and policy reason.
+    /// The reason sits on another cache line than the target and enable words, so it is
+    /// written, cleaned and drained first: the firmware never sees the new enable and
+    /// target with the old reason. Then the target, then the enable, each cleaned and
+    /// drained before the next store.
+    pub(in crate::g17) fn publish_m5_power_target(&self, target_mw: u32, reason: u32) -> Result {
+        if !self.m5 {
+            return Err(EINVAL);
+        }
+        let private = self.object(self.cluster)?;
+        let base = self.graph.private.status_config;
+        let field = |offset| {
+            self.m5_status_config
+                .relocate(offset)
+                .map(|at| base + at)
+                .ok_or(EINVAL)
+        };
+        let enable_at = field(m::M5_STATUS_CONFIG_POWER_TARGET_ENABLE)?;
+        let target_at = field(m::M5_STATUS_CONFIG_POWER_TARGET_MW)?;
+        let reason_at = field(m::M5_STATUS_CONFIG_POWER_TARGET_REASON)?;
+        let enable_word = private.word(enable_at)?;
+        let target_word = private.word(target_at)?;
+        let reason_word = private.word(reason_at)?;
+        let enable_line = private.pointer(enable_at, 4)?;
+        let target_line = private.pointer(target_at, 4)?;
+        let reason_line = private.pointer(reason_at, 4)?;
+        // SAFETY: the pointer lies inside the retained host mapping of the
+        // private cluster; cleaning its cache line and draining publishes the
+        // naturally aligned store before it to the firmware.
+        let publish = |line: *mut u8| unsafe {
+            core::arch::asm!(
+                "dc cvac, {line}",
+                "dsb sy",
+                line = in(reg) line,
+                options(nostack, preserves_flags)
+            )
+        };
+        reason_word.store(reason, Ordering::Relaxed);
+        publish(reason_line);
+        target_word.store(target_mw, Ordering::Relaxed);
+        publish(target_line);
+        enable_word.store(1, Ordering::Relaxed);
+        publish(enable_line);
+        Ok(())
+    }
+
     /// Counts `submissions` in the firmware's submission history, in the slot of this moment.
     pub(crate) fn note_m5_submission_history(&self, submissions: u8) -> Result {
         if !self.m5 { return Err(EINVAL); }
