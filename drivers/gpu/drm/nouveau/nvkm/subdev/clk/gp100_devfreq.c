@@ -452,7 +452,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		long err = PTR_ERR(df->devfreq);
 
 		*pdevfreq = NULL;
-		cancel_work_sync(&df->stop_work);
+		disable_work_sync(&df->stop_work);
 		dev_pm_opp_remove_all_dynamic(device->dev);
 		kfree(df);
 		nvkm_debug(subdev, "devfreq unavailable (%ld); manual pstate still active\n",
@@ -474,7 +474,14 @@ gp100_devfreq_fini(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		return;
 
 	*pdevfreq = NULL;
-	cancel_work_sync(&df->stop_work);
+	/*
+	 * A callback that looked up df before it was unpublished can still
+	 * queue stop_work until devfreq_remove_device() has drained it.
+	 * Disable (not just cancel) the work first: an in-flight stop_work
+	 * finishes while df->devfreq is still registered, and any later
+	 * schedule_work() is a no-op, so nothing runs after kfree(df).
+	 */
+	disable_work_sync(&df->stop_work);
 	if (df->devfreq)
 		devfreq_remove_device(df->devfreq);
 	if (base->subdev.device->dev)
