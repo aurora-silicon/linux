@@ -167,11 +167,13 @@ static void v27_idle_test_exit(void *data)
 
 static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_submit)
 {
+	const struct iomfb_v27_build *build = iomfb_v27_methods("27.0.0");
 	struct v27_idle_test *t;
 	struct apple_dcp *dcp;
 	struct device *dev;
 	int ret;
 
+	KUNIT_ASSERT_NOT_NULL(test, build);
 	dev = drm_kunit_helper_alloc_device(test);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64));
@@ -189,7 +191,8 @@ static struct v27_idle_test *v27_idle_test_init(struct kunit *test, bool fail_su
 	dcp->dev = dev;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->hw.v27_idle_cache = true;
-	dcp->v27_methods = iomfb_v27_methods("27.0.0");
+	dcp->v27_build = build;
+	dcp->v27_methods = build->methods;
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
 	dcp->main_display = true;
 	dcp->panel.width_mm = 300;
@@ -876,26 +879,20 @@ static void v27_complete_table_admits_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_v27_admission("27.2.0", &methods, &missing,
 						&num_missing),
 			DCP_V27_ADMITTED);
-	KUNIT_EXPECT_PTR_EQ(test, methods, iomfb_v27_methods("27.2.0"));
+	KUNIT_ASSERT_NOT_NULL(test, iomfb_v27_methods("27.2.0"));
+	KUNIT_EXPECT_PTR_EQ(test, methods,
+			    iomfb_v27_methods("27.2.0")->methods);
 	KUNIT_EXPECT_PTR_EQ(test, missing, NULL);
 	KUNIT_EXPECT_EQ(test, num_missing, 0U);
 	KUNIT_EXPECT_EQ(test, admission("27.0.0"), DCP_V27_ADMITTED);
+	KUNIT_EXPECT_EQ(test, admission("27.3.0"), DCP_V27_ADMITTED);
 }
 
-/* 27 or later without a usable table is refused, never handed down. */
-static void v27_unusable_table_refuses_test(struct kunit *test)
+/* A 27.x build the table does not know is refused, never handed down. */
+static void v27_unknown_build_refuses_test(struct kunit *test)
 {
-	const struct dcp_method_entry *methods;
-	unsigned int num_missing;
-	const char *missing;
-
 	KUNIT_EXPECT_EQ(test, admission("27.1.0"), DCP_V27_NO_TABLE);
 	KUNIT_EXPECT_EQ(test, admission("28.0.0"), DCP_V27_NO_TABLE);
-	KUNIT_EXPECT_EQ(test, dcp_v27_admission("27.3.0", &methods, &missing,
-						&num_missing),
-			DCP_V27_INCOMPLETE);
-	KUNIT_EXPECT_NOT_NULL(test, missing);
-	KUNIT_EXPECT_GT(test, num_missing, 0U);
 }
 
 /* Older firmware keeps the 26.x, 14.x and 13.x selection. */
@@ -916,11 +913,11 @@ static void v27_older_firmware_not_v27_test(struct kunit *test)
  */
 static void v27_opaque_x_property_test(struct kunit *test)
 {
-	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(iomfb_v27_methods("27.2.0")),
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(iomfb_v27_methods("27.2.0")->methods),
 			0x4fU);
-	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(iomfb_v27_methods("27.3.0")),
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(iomfb_v27_methods("27.3.0")->methods),
 			0x4fU);
-	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(iomfb_v27_methods("27.0.0")),
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(iomfb_v27_methods("27.0.0")->methods),
 			0U);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(NULL), 0U);
 }
@@ -937,7 +934,8 @@ static struct apple_dcp *v27_opaque_x_dcp(struct kunit *test, const char *compat
 	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->hw.iomfb_method_profile = profile;
-	dcp->v27_methods = iomfb_v27_methods(compat);
+	dcp->v27_build = iomfb_v27_methods(compat);
+	dcp->v27_methods = dcp->v27_build ? dcp->v27_build->methods : NULL;
 	dcp->xrgb_alpha_only = true;
 	dcp->xrgb_x_alpha = true;
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
@@ -1035,8 +1033,8 @@ static void v27_opaque_x_unverified_test(struct kunit *test)
 	const u32 *fmts;
 	u32 n;
 
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.2.0")));
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.0.0")));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.2.0")->methods));
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.0.0")->methods));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(NULL));
 	/* Sent, not offered. */
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
@@ -1134,7 +1132,8 @@ static struct v27_ox_wire *v27_ox_wire_init(struct kunit *test,
 	dcp->dev = dev;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->hw.iomfb_method_profile = profile;
-	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	dcp->v27_build = iomfb_v27_methods("27.2.0");
+	dcp->v27_methods = dcp->v27_build ? dcp->v27_build->methods : NULL;
 	dcp->xrgb_alpha_only = true;
 	dcp->xrgb_x_alpha = true;
 	dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
@@ -1561,7 +1560,7 @@ static void v27_external_backlight_update_test(struct kunit *test)
 
 static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_complete_table_admits_test),
-	KUNIT_CASE(v27_unusable_table_refuses_test),
+	KUNIT_CASE(v27_unknown_build_refuses_test),
 	KUNIT_CASE(v27_older_firmware_not_v27_test),
 	KUNIT_CASE(v27_opaque_x_property_test),
 	KUNIT_CASE(v27_opaque_x_id_gate_test),
