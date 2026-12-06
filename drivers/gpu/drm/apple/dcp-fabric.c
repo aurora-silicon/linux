@@ -592,6 +592,16 @@ static void dcp_tb_events_retire(struct apple_dcp *dcp)
 	cancel_work_sync(&dcp->tb_event_work);
 }
 
+static void dcp_bind_connector(struct apple_dcp *dcp,
+			       struct apple_connector *connector)
+{
+	WRITE_ONCE(dcp->connector, connector);
+	WRITE_ONCE(dcp->scaling_mode,
+		   (connector && connector->base.scaling_mode_property) ?
+		   READ_ONCE(connector->scaling_mode) :
+		   dcp_default_scaling_mode(dcp->fixed_connector_type));
+}
+
 static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 				    struct mux_control *xbar);
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route);
@@ -843,7 +853,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	if (connector) {
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 
 		/*
 		 * Narrow the port to the pipeline now driving it.  The encoder
@@ -1010,7 +1020,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 					     to_platform_device(dcp->dev));
 	}
 	dcp->typec_connector = NULL;
-	dcp->connector = dcp->fixed_connector;
+	dcp_bind_connector(dcp, dcp->fixed_connector);
 	WRITE_ONCE(dcp->ext_backlight, false);
 
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_USB) {
@@ -4262,7 +4272,7 @@ static int dcp_follow_release(struct apple_dcp_typec_route *route)
 	apple_connector_edid_set_live(dcp->typec_connector, false);
 	dcp_modes_begin_attachment(dcp);
 	dcp->typec_connector = NULL;
-	WRITE_ONCE(dcp->connector, dcp->fixed_connector);
+	dcp_bind_connector(dcp, dcp->fixed_connector);
 	/* The binding moves on: no callback may reach it through here. */
 	if (tunnel) {
 		scoped_guard(mutex, &dcp->tb_lock) {
@@ -4634,7 +4644,7 @@ int dcp_typec_follow_crtc(struct drm_crtc *crtc, struct drm_atomic_commit *state
 		if (!ret && follow.action != DCP_FABRIC_FOLLOW_STAY) {
 			struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 
-			if (!dcp_has_mode(follow.from->dcp, &new->mode))
+			if (!dcp_has_mode(follow.from->dcp, dcp_crtc_phys_mode(new)))
 				ret = -EINVAL;
 			else
 				ret = dcp_typec_follow_move(&follow, state);
@@ -4868,7 +4878,7 @@ static void dcp_typec_port_bind_connector(struct apple_dcp_typec_port *port,
 
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 		dcp->connector_type = DRM_MODE_CONNECTOR_USB;
 	}
 }
@@ -6092,7 +6102,7 @@ void dcp_link(struct platform_device *pdev, struct apple_crtc *crtc,
 
 	dcp->fixed_connector = connector;
 	if (!dcp->active_typec_route) {
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 		dcp->connector_type = dcp->fixed_connector_type;
 	}
 	if (iomfb_is_m4(dcp))
@@ -6155,7 +6165,7 @@ void dcp_unlink(struct drm_device *drm)
 		if (READ_ONCE(dcp->retain_dma))
 			continue;
 		dcp->crtc = NULL;
-		dcp->connector = NULL;
+		WRITE_ONCE(dcp->connector, NULL);
 		dcp->fixed_connector = NULL;
 		dcp->typec_connector = NULL;
 		WRITE_ONCE(dcp->ext_backlight, false);
