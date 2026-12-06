@@ -635,10 +635,17 @@ int apple_jpeg_dma_ids(const struct apple_jpeg_reg_layout *layout, u32 stream,
 {
 	struct aj_list l = { .w = w, .max = max };
 
+	if (!layout || (!w && max))
+		return -EINVAL;
 	for (unsigned int i = 0; i < layout->num_dma_ids; i++) {
 		const struct apple_jpeg_dma_id *id = &layout->dma_ids[i];
+		u32 delta = 0, val;
 
-		aj_put(&l, id->offset, id->value + (id->per_stream ? 8 * stream : 0));
+		if (id->per_stream && check_mul_overflow(stream, 8U, &delta))
+			return -ERANGE;
+		if (check_add_overflow(id->value, delta, &val))
+			return -ERANGE;
+		aj_put(&l, id->offset, val);
 	}
 	return l.error ?: (l.n <= max ? l.n : -ENOSPC);
 }
@@ -649,6 +656,8 @@ int apple_jpeg_defaults(const struct apple_jpeg_reg_layout *layout, bool encode,
 {
 	struct aj_list l = { .w = w, .max = max };
 
+	if (!layout || (!w && max))
+		return -EINVAL;
 	aj_defaults(&l, layout, encode);
 	return l.error ?: (l.n <= max ? l.n : -ENOSPC);
 }
@@ -803,15 +812,21 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 			 const struct apple_jpeg_job *job, struct apple_jpeg_write *w,
 			 unsigned int max)
 {
-	u32 width = job->width, height = job->height;
-	bool is422 = job->subsampling == AJ_SUBSAMPLING_422;
-	u32 mcu_h = apple_jpeg_mcu_rows(job->subsampling);
-	u32 crows = is422 ? height : DIV_ROUND_UP(height, 2);
-	u32 min_cstride;
 	struct aj_list l = { .w = w, .max = max };
+	u32 width, height, mcu_h, crows, min_cstride;
+	bool is422;
 	u8 luma[64], chroma[64];
-	u64 output_end, addr_mask = DMA_BIT_MASK(layout->dma_addr_bits);
+	u64 output_end, addr_mask;
 	int ret;
+
+	if (!layout || !job || (!w && max))
+		return -EINVAL;
+	width = job->width;
+	height = job->height;
+	is422 = job->subsampling == AJ_SUBSAMPLING_422;
+	mcu_h = apple_jpeg_mcu_rows(job->subsampling);
+	crows = is422 ? height : DIV_ROUND_UP(height, 2);
+	addr_mask = DMA_BIT_MASK(layout->dma_addr_bits);
 
 	if (!width || !height || width > U16_MAX || height > U16_MAX)
 		return -EINVAL;
@@ -984,17 +999,37 @@ int apple_jpeg_parse_header(void *buf, size_t len, struct apple_jpeg_dec_header 
 	const struct v4l2_jpeg_frame_header *f = &h.frame;
 	int ret;
 
+	if (!buf || !hdr)
+		return -EINVAL;
 	ret = v4l2_jpeg_parse_header(buf, len, &h);
 	if (ret < 0)
 		return ret;
-	if (!h.sof.start || !h.sos.start || h.ecs_offset >= len)
+	if (!h.sof.start || !h.sos.start || h.sos.length < 3 || h.ecs_offset >= len)
 		return -EINVAL;
 	/* The segment references start after the two marker bytes. */
 	if (h.sof.start[-1] != 0xc0 || f->precision != 8)
 		return -EOPNOTSUPP;
 	if (f->num_components != 1 && f->num_components != 3)
 		return -EOPNOTSUPP;
+	if (f->num_components == 1) {
+		u8 hs = f->component[0].horizontal_sampling_factor;
+		u8 vs = f->component[0].vertical_sampling_factor;
+
+		if (!hs || !vs || hs > 4 || vs > 4)
+			return -EINVAL;
+	}
+	for (unsigned int i = 0; i < f->num_components; i++) {
+		for (unsigned int j = i + 1; j < f->num_components; j++)
+			if (f->component[i].component_identifier ==
+			    f->component[j].component_identifier)
+				return -EINVAL;
+	}
 	if (f->num_components == 3 && h.app14_tf == V4L2_JPEG_APP14_TF_CMYK_RGB)
+		return -EOPNOTSUPP;
+	/* Baseline sequential scans require Ss=0, Se=63, Ah=0, Al=0. */
+	if (h.sos.start[h.sos.length - 3] != 0 ||
+	    h.sos.start[h.sos.length - 2] != 63 ||
+	    h.sos.start[h.sos.length - 1] != 0)
 		return -EOPNOTSUPP;
 	switch (f->subsampling) {
 	case V4L2_JPEG_CHROMA_SUBSAMPLING_420:
@@ -1035,8 +1070,11 @@ bool apple_jpeg_can_decode(const struct apple_jpeg_variant *variant,
 			   enum apple_jpeg_subsampling coded,
 			   enum apple_jpeg_subsampling out)
 {
-	const struct apple_jpeg_reg_layout *layout = variant->layout;
+	const struct apple_jpeg_reg_layout *layout;
 
+	if (!variant || !variant->layout)
+		return false;
+	layout = variant->layout;
 	if (!variant->decode || layout->t6050_job || !layout->decode_block_base)
 		return false;
 	return coded <= AJ_SUBSAMPLING_GREY && out <= AJ_SUBSAMPLING_444;
@@ -1072,12 +1110,20 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 			    const struct apple_jpeg_dec_job *job,
 			    struct apple_jpeg_write *w, unsigned int max)
 {
-	const struct apple_jpeg_reg_layout *layout = variant->layout;
-	u32 width = job->width, height = job->height, base = layout->decode_block_base;
-	u64 addr_mask = DMA_BIT_MASK(layout->dma_addr_bits), input_end;
+	const struct apple_jpeg_reg_layout *layout;
+	u32 width, height, base;
+	u64 addr_mask, input_end;
 	struct aj_list l = { .w = w, .max = max };
 	const struct aj_dec_mode *m;
 	u32 mcu_w, mcu_h, mcus_w, mcus_h, right, bottom, cwidth, crows;
+
+	if (!variant || !variant->layout || !job || (!w && max))
+		return -EINVAL;
+	layout = variant->layout;
+	width = job->width;
+	height = job->height;
+	base = layout->decode_block_base;
+	addr_mask = DMA_BIT_MASK(layout->dma_addr_bits);
 
 	if (!width || !height || width > U16_MAX || height > U16_MAX)
 		return -EINVAL;

@@ -1202,6 +1202,129 @@ static void asc_test_msr23_blocks(struct kunit *test)
 	}
 }
 
+/*
+ * MSR23 height bounds and CSC encoding validation: tall narrow pictures must
+ * not slip past msr23_check() to truncate 16-bit register fields, and invalid
+ * Y'CbCr encodings on CSC jobs must be rejected before msr23_build() mutates
+ * the register image.
+ */
+static void asc_test_msr23_height_and_enc_rejects(struct kunit *test)
+{
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct msr23_job job = {};
+	struct msr23_built out;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+
+	/* 64x65538 fits MSR23_MAX_PIXELS but overflows 16-bit register height fields. */
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 64, 65538, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 64, 65538, 4, 0);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	KUNIT_EXPECT_EQ(test, msr23_build(&job, img, &out), -EINVAL);
+
+	/* Height just above MSR23_MAX_WIDTH is rejected on either side and under rotation. */
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 64, MSR23_MAX_WIDTH + 2, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 64, 2048, 4, 0);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 64, 2048, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 64, MSR23_MAX_WIDTH + 2, 4, 0);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 64, MSR23_MAX_WIDTH + 2, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 2048, 64, 4, 0);
+	job.rotate = 90;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	/* Height at MSR23_MAX_WIDTH remains valid when area fits MSR23_MAX_PIXELS. */
+	job.rotate = 0;
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 64, MSR23_MAX_WIDTH, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 64, MSR23_MAX_WIDTH, 4, 0);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+
+	/* Unsupported encoding on a CSC job must fail in msr23_check() before writing img. */
+	job = (struct msr23_job){ .enc = V4L2_YCBCR_ENC_DEFAULT };
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 640, 480, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 640, 480, 4, 0);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	memset(img, 0, MSR23_IMG_LEN);
+	KUNIT_EXPECT_EQ(test, msr23_build(&job, img, &out), -EINVAL);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0xc), 0U);
+
+	job.enc = V4L2_YCBCR_ENC_SMPTE240M;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	/* Same-family jobs need no CSC matrix and keep working with default encoding. */
+	job.enc = V4L2_YCBCR_ENC_DEFAULT;
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 640, 480, 1, 1);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+}
+
+/*
+ * Direct-MMIO asc_job_build() must reject MSR23-only formats, and
+ * asc_scale_ok() must not wrap 32-bit multiplication at >= BIT(30).
+ */
+static void asc_test_job_msr23_only_and_scale_overflow(struct kunit *test)
+{
+	static const u32 msr23_fourccs[] = {
+		V4L2_PIX_FMT_ABGR32,
+		V4L2_PIX_FMT_NV16,
+		V4L2_PIX_FMT_NV24,
+		V4L2_PIX_FMT_GREY,
+	};
+	struct asc_reg *w = kunit_kcalloc(test, ASC_JOB_MAX_WRITES, sizeof(*w), GFP_KERNEL);
+	struct asc_csc csc;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_EQ(test, asc_csc_compute(V4L2_YCBCR_ENC_709,
+					      V4L2_QUANTIZATION_LIM_RANGE, true, &csc), 0);
+
+	for (i = 0; i < ARRAY_SIZE(msr23_fourccs); i++) {
+		const struct asc_format *f = asc_find_format(msr23_fourccs[i]);
+		const struct asc_format *rgb = asc_find_format(V4L2_PIX_FMT_ARGB32);
+		struct asc_job job = {
+			.src = { .fmt = f, .width = 64, .height = 64 },
+			.dst = { .fmt = rgb, .width = 64, .height = 64 },
+			.csc = f && f->yuv ? &csc : NULL,
+		};
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_EXPECT_EQ_MSG(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES),
+				    -EINVAL, "src fourcc %#x", msr23_fourccs[i]);
+
+		job.src.fmt = rgb;
+		job.dst.fmt = f;
+		job.csc = f->yuv ? &csc : NULL;
+		KUNIT_EXPECT_EQ_MSG(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES),
+				    -EINVAL, "dst fourcc %#x", msr23_fourccs[i]);
+	}
+
+	/* 32-bit ASC_MAX_SCALE * out wraps to 0 at BIT(30) without 64-bit math. */
+	KUNIT_EXPECT_TRUE(test, asc_scale_ok(BIT(30), BIT(30)));
+	KUNIT_EXPECT_TRUE(test, asc_scale_ok(U32_MAX, U32_MAX));
+	KUNIT_EXPECT_TRUE(test, asc_scale_ok(0x40000004U, 0x10000001U));
+	KUNIT_EXPECT_FALSE(test, asc_scale_ok(0x40000005U, 0x10000001U));
+	KUNIT_EXPECT_FALSE(test, asc_scale_ok(0x10000001U, 0x40000005U));
+}
+
+/* Out-of-range phase slots, taps, and NULL filter pointers must return 0. */
+static void asc_test_filter_coef_bounds(struct kunit *test)
+{
+	const struct asc_filter *f = asc_filter_for(0x2aaaa8);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	/* Phase slot 32 must not alias phase 0 (4096), and > 32 must not read OOB. */
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(f, 9, 4, ASC_FILTER_PHASES), 0);
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(f, 9, 4, ASC_FILTER_PHASES + 1), 0);
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(f, 9, 4, U32_MAX), 0);
+	/* Out-of-range tap indices and NULL filter pointers must return 0. */
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(f, 9, 9, 0), 0);
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(f, 0, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(f, 9, U32_MAX, 0), 0);
+	KUNIT_EXPECT_EQ(test, asc_filter_coef(NULL, 9, 4, 0), 0);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -1221,6 +1344,9 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_msr23_rejects),
 	KUNIT_CASE(asc_test_msr23_geometry),
 	KUNIT_CASE(asc_test_msr23_blocks),
+	KUNIT_CASE(asc_test_msr23_height_and_enc_rejects),
+	KUNIT_CASE(asc_test_job_msr23_only_and_scale_overflow),
+	KUNIT_CASE(asc_test_filter_coef_bounds),
 	{}
 };
 

@@ -474,7 +474,8 @@ static int msr23_matrix(u32 *img, const struct msr23_job *job, bool to_yuv, bool
 static bool msr23_size_ok(const struct msr23_pic *p)
 {
 	return !((p->width | p->height) & 1) && min(p->width, p->height) >= MSR23_MIN_SIZE &&
-	       p->width <= MSR23_MAX_WIDTH && (u64)p->width * p->height <= MSR23_MAX_PIXELS;
+	       max(p->width, p->height) <= MSR23_MAX_WIDTH &&
+	       (u64)p->width * p->height <= MSR23_MAX_PIXELS;
 }
 
 /* A job's crop or compose rectangle: all of the picture when its width is 0. */
@@ -565,6 +566,15 @@ int msr23_check(const struct msr23_job *job)
 	if (s->rgb != d->rgb && sw == dw && sh == dh && !(job->rotate % 180) &&
 	    (msr23_orient(job) & 0x70))
 		return -EINVAL;
+	if (s->rgb != d->rgb) {
+		struct asc_csc csc;
+
+		if (asc_csc_compute(job->enc,
+				    job->full ? V4L2_QUANTIZATION_FULL_RANGE :
+				    V4L2_QUANTIZATION_LIM_RANGE,
+				    !s->rgb, &csc))
+			return -EINVAL;
+	}
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(msr23_check);
