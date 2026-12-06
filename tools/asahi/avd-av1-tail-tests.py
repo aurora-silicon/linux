@@ -55,6 +55,7 @@ typedef uint64_t dma_addr_t;
 #define ALIGN_DOWN(x,a) ((x)&~((__typeof__(x))(a)-1))
 #define WARN_ON(x) (x)
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define dev_err_ratelimited(...) ((void)0)
 #define VISIBLE_IF_KUNIT
 #define GFP_KERNEL 0
@@ -266,7 +267,7 @@ def main():
     text = {name: p.read_text() for name, p in paths.items()}
     src = text['avd-av1.c']
     macros = src[src.index('#define AVD_CDFS_SIZE'):src.index('struct avd_av1_run {')]
-    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_set_prob', 'avd_av1_set_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
+    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_set_prob', 'avd_av1_set_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_validate_frame', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
     unaligned = ('\n#define UNALIGNED_CDFS_OFFSET(dst,cl) ((dst)-ALIGN(cl,AVD_ALIGN)-ALIGN(AVD_CDFS_SIZE,AVD_ALIGN))\n'
                  '#define UNALIGNED_SEG_OFFSET(dst,cl,sl) (UNALIGNED_CDFS_OFFSET(dst,cl)-(sl))\n')
     # Each mutation names the extracted text it rewrites; a stale one is refused, never run as a no-op.
@@ -275,7 +276,7 @@ def main():
         'cpu-unaligned': ('avd_av1_set_prob', 'AVD_AV1_CDFS_OFFSET(', 'UNALIGNED_CDFS_OFFSET('),
         'seg-cpu-unaligned': ('avd_av1_set_seg', 'AVD_AV1_SEG_OFFSET(dst->', 'UNALIGNED_SEG_OFFSET(dst->'),
         'seg-any-size': ('avd_av1_set_seg', 'DIV_ROUND_UP(ref->av1.width + 1, 8)', 'DIV_ROUND_UP(frame->frame_width_minus_1 + 1, 8)'),
-        'ref-index-upper': ('avd_av1_run_preamble', 'idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME', 'idx < 0'),
+        'ref-index-upper': ('avd_av1_validate_frame', 'idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME', 'idx < 0'),
         # The upscaled width bound also covers the frame width, so drop the frame size check as a whole.
         'frame-width-unchecked': ('avd_av1_check_frame_size', 'frame->frame_width_minus_1 >= width ||\n\t    frame->frame_height_minus_1 >= height', '0'),
         'tile-info-unchecked': ('avd_av1_run_preamble', 'ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);', 'ret = 0;'),

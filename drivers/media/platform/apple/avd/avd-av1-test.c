@@ -577,20 +577,21 @@ static void avd_av1_try_frame_params_test(struct kunit *test)
 
 	/*
 	 * Loop restoration unit shifts: lr_unit_shift is 0..2 (3 overflows
-	 * the 2-bit AV1_LR_UNIT0 field to 0) and lr_uv_shift may only be set
-	 * when lr_unit_shift > 0 (AV1 5.9.20).
+	 * the 2-bit AV1_LR_UNIT0 field to 0) and lr_uv_shift is 0..1; per
+	 * AV1 5.9.20 lr_unit_shift == 0 with lr_uv_shift == 1 is valid on
+	 * 4:2:0 64x64 superblocks (64 luma, 32 chroma -> unit codes 1, 0, 0).
 	 */
 	frame->flags = 0;
 	frame->loop_restoration.flags = V4L2_AV1_LOOP_RESTORATION_FLAG_USES_LR;
 	frame->loop_restoration.lr_unit_shift = 3;
 	frame->loop_restoration.lr_uv_shift = 0;
 	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
-	frame->loop_restoration.lr_unit_shift = 0;
-	frame->loop_restoration.lr_uv_shift = 1;
-	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
 	frame->loop_restoration.lr_unit_shift = 2;
 	frame->loop_restoration.lr_uv_shift = 2;
 	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->loop_restoration.lr_unit_shift = 0;
+	frame->loop_restoration.lr_uv_shift = 1;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
 	frame->loop_restoration.lr_unit_shift = 2;
 	frame->loop_restoration.lr_uv_shift = 1;
 	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);

@@ -1701,6 +1701,37 @@ avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame, u32 width,
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_av1_check_frame_size);
 
+static int avd_av1_validate_frame(const struct v4l2_ctrl_av1_frame *frame)
+{
+	const struct v4l2_av1_loop_restoration *lr = &frame->loop_restoration;
+	unsigned int i;
+
+	if (frame->primary_ref_frame > AV1_PRIMARY_REF_NONE)
+		return -EINVAL;
+	if (frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
+		s8 idx = frame->ref_frame_idx[frame->primary_ref_frame];
+
+		if (idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME)
+			return -EINVAL;
+	}
+	if (frame->flags & V4L2_AV1_FRAME_FLAG_SKIP_MODE_ALLOWED) {
+		for (i = 0; i < ARRAY_SIZE(frame->skip_mode_frame); i++)
+			if (frame->skip_mode_frame[i] < V4L2_AV1_REF_LAST_FRAME ||
+			    frame->skip_mode_frame[i] > V4L2_AV1_REF_ALTREF_FRAME)
+				return -EINVAL;
+	}
+	if (lr->flags & V4L2_AV1_LOOP_RESTORATION_FLAG_USES_LR) {
+		if (lr->lr_unit_shift > 2 || lr->lr_uv_shift > 1)
+			return -EINVAL;
+	}
+	for (i = 0; i < ARRAY_SIZE(lr->frame_restoration_type); i++)
+		if (lr->frame_restoration_type[i] >
+		    V4L2_AV1_FRAME_RESTORE_SWITCHABLE)
+			return -EINVAL;
+
+	return 0;
+}
+
 static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_stream *av1_ctx = ((struct avd_av1_ctx *)ctx->priv)->stream;
@@ -1757,37 +1788,13 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 		return ret;
 
 	/*
-	 * The CDF and segmentation map loads index the reference arrays with
-	 * these, and the control framework does not range-check them.
+	 * The CDF, segmentation, skip-mode and loop-restoration builders index
+	 * reference arrays and pack fixed-width bitfields from these fields,
+	 * and the control framework does not range-check them.
 	 */
-	if (run->frame->primary_ref_frame > AV1_PRIMARY_REF_NONE)
-		return -EINVAL;
-	if (run->frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
-		s8 idx = run->frame->ref_frame_idx[run->frame->primary_ref_frame];
-
-		if (idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME)
-			return -EINVAL;
-	}
-	if (run->frame->flags & V4L2_AV1_FRAME_FLAG_SKIP_MODE_ALLOWED) {
-		for (unsigned int i = 0; i < 2; i++)
-			if (run->frame->skip_mode_frame[i] <
-				    V4L2_AV1_REF_LAST_FRAME ||
-			    run->frame->skip_mode_frame[i] >
-				    V4L2_AV1_REF_ALTREF_FRAME)
-				return -EINVAL;
-	}
-	if (run->frame->loop_restoration.flags &
-	    V4L2_AV1_LOOP_RESTORATION_FLAG_USES_LR) {
-		if (run->frame->loop_restoration.lr_unit_shift > 2 ||
-		    run->frame->loop_restoration.lr_uv_shift > 1 ||
-		    (!run->frame->loop_restoration.lr_unit_shift &&
-		     run->frame->loop_restoration.lr_uv_shift))
-			return -EINVAL;
-	}
-	for (unsigned int i = 0; i < V4L2_AV1_NUM_PLANES_MAX; i++)
-		if (run->frame->loop_restoration.frame_restoration_type[i] >
-		    V4L2_AV1_FRAME_RESTORE_SWITCHABLE)
-			return -EINVAL;
+	ret = avd_av1_validate_frame(run->frame);
+	if (ret)
+		return ret;
 
 	ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);
 	if (ret)
@@ -2243,38 +2250,6 @@ static bool avd_av1_dst_reuse_ordered(struct avd_ctx *ctx,
 
 	return codec && codec->stream->nbanks > 1 &&
 	       !avd_av1_tail_busy(codec->stream, dst);
-}
-
-static int avd_av1_validate_frame(const struct v4l2_ctrl_av1_frame *frame)
-{
-	const struct v4l2_av1_loop_restoration *lr = &frame->loop_restoration;
-	unsigned int i;
-
-	if (frame->primary_ref_frame > AV1_PRIMARY_REF_NONE)
-		return -EINVAL;
-	if (frame->primary_ref_frame != AV1_PRIMARY_REF_NONE) {
-		s8 idx = frame->ref_frame_idx[frame->primary_ref_frame];
-
-		if (idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME)
-			return -EINVAL;
-	}
-	if (frame->flags & V4L2_AV1_FRAME_FLAG_SKIP_MODE_ALLOWED) {
-		for (i = 0; i < ARRAY_SIZE(frame->skip_mode_frame); i++)
-			if (frame->skip_mode_frame[i] < V4L2_AV1_REF_LAST_FRAME ||
-			    frame->skip_mode_frame[i] > V4L2_AV1_REF_ALTREF_FRAME)
-				return -EINVAL;
-	}
-	if (lr->flags & V4L2_AV1_LOOP_RESTORATION_FLAG_USES_LR) {
-		if (lr->lr_unit_shift > 2 || lr->lr_uv_shift > 1 ||
-		    (!lr->lr_unit_shift && lr->lr_uv_shift))
-			return -EINVAL;
-	}
-	for (i = 0; i < ARRAY_SIZE(lr->frame_restoration_type); i++)
-		if (lr->frame_restoration_type[i] >
-		    V4L2_AV1_FRAME_RESTORE_SWITCHABLE)
-			return -EINVAL;
-
-	return 0;
 }
 
 static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
