@@ -198,7 +198,8 @@ static void av_interface_teardown(struct apple_epic_service *service)
  * announced the instance's successor (a display that drops and comes back
  * before the host turned it off). Its successor does not retire such an
  * instance: av_audiosrv_init() has it closed first. Nor does a later
- * successor retire it before its Close has been sent.
+ * successor retire it before its Close has been sent, the Close of
+ * __av_service_disconnect() included, which then retires it itself.
  */
 static bool av_audiosrv_held(struct apple_epic_service *service)
 {
@@ -208,7 +209,8 @@ static bool av_audiosrv_held(struct apple_epic_service *service)
 	if (!asrv)
 		return false;
 	guard(mutex)(&asrv->plug_lock);
-	if (service == asrv->replaced || service == asrv->closing)
+	if (service == asrv->replaced || service == asrv->closing ||
+	    service == asrv->closing_srv)
 		return true;
 	scoped_guard(rwsem_read, &asrv->srv_rwsem)
 		held = asrv->is_open && asrv->srv == service;
@@ -241,8 +243,13 @@ static void av_audiosrv_init(struct apple_epic_service *service, const char *nam
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	wake_up_all(&asrv->gen_wq);
 #endif
-	if (old && old != service && asrv->is_open) {
-		if (!asrv->replaced && queue_start) {
+	/*
+	 * An instance __av_service_disconnect() is closing is retired there,
+	 * once its Close has been sent. Another one still open is closed by
+	 * the start work; any other is retired now.
+	 */
+	if (old && old != service && old != asrv->closing_srv) {
+		if (asrv->is_open && !asrv->replaced && queue_start) {
 			/* The start work closes it before it opens @service. */
 			asrv->replaced = old;
 			old = NULL;
@@ -1459,12 +1466,17 @@ static void __av_service_disconnect(struct apple_dcp *dcp, const u64 *gen)
 		dev_err(dcp->dev, "error closing audio service: %d\n", ret);
 	if (service->torndown)
 		afk_service_disable(service);
-	/* A successor published meanwhile keeps its own state. */
+	/*
+	 * A successor published meanwhile keeps its own state, and left this
+	 * instance to this Close (av_audiosrv_held()): retire it now.
+	 */
 	scoped_guard(mutex, &asrv->plug_lock) {
 		if (asrv->closing_srv == service)
 			asrv->closing_srv = NULL;
 		if (av_audiosrv_published(asrv, service))
 			asrv->is_open = false;
+		else
+			afk_service_retire_channel(service, service->channel);
 	}
 out:
 	afk_service_put(service);
@@ -1485,16 +1497,23 @@ void av_service_disconnect(struct apple_dcp *dcp)
 void av_service_unplug(struct apple_dcp *dcp)
 {
 	struct audiosrv_data *asrv = dcp ? dcp->audiosrv : NULL;
-	struct apple_epic_service *service;
+	struct apple_epic_service *service, *replaced;
 
 	if (!asrv)
 		return;
-	scoped_guard(mutex, &asrv->plug_lock)
+	scoped_guard(mutex, &asrv->plug_lock) {
 		service = afk_service_pin(asrv->closing_srv);
-	if (!service)
-		return;
-	afk_service_abort_waiters(service);
-	afk_service_put(service);
+		/* The start work's Close of an instance replaced while open */
+		replaced = afk_service_pin(asrv->closing);
+	}
+	if (service) {
+		afk_service_abort_waiters(service);
+		afk_service_put(service);
+	}
+	if (replaced) {
+		afk_service_abort_waiters(replaced);
+		afk_service_put(replaced);
+	}
 }
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)

@@ -2196,6 +2196,12 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 				 "AFK[ep:%02x]: %s on channel %u: channel %u is still open, left to its owner\n",
 				 ep->endpoint, service_name, channel, old->channel);
 			/*
+			 * A command waiting on it, such as the owner's Close,
+			 * may not be answered now: wake its waiter, as a
+			 * supersede does. A Close not yet queued is still sent.
+			 */
+			afk_service_abort_waiters(old);
+			/*
 			 * The owner keeps its pin until it has closed the old
 			 * instance, but the successor's debugfs directory below
 			 * has the same name: unlink the old one now.
