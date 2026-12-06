@@ -556,6 +556,25 @@ mod tests {
                 assert!(measured(build.images, 0x13c000, entropy, digest).is_none());
             }
         }
+        // The first 26B123 image is the shipped one, with what iBoot fills zeroed.
+        let filled = crate::hw::t6041::BOOT_FILLED_26B123;
+        let shipped = &builds[3].images[0];
+        assert_eq!(shipped.boot_filled, filled);
+        assert!(builds[3].images[1..].iter().all(|image| image.boot_filled.is_empty()));
+        let [gkts, ecap] = shipped.entropy[0];
+        assert_eq!(filled[..2], [(0x224, 4), (0x23c, 8)]);
+        // One value per parameter record, each after its 8-byte tag and length, back to back.
+        let mut next = gkts;
+        for &(off, len) in &filled[2..filled.len() - 4] {
+            assert_eq!(off, next + 8);
+            next = off + len;
+        }
+        assert!(filled.contains(&(gkts + 8, 8)) && filled.contains(&(ecap + 8, 8)));
+        // Then each tunable table's count byte and body.
+        for (i, table) in [next, next + 0x350].into_iter().enumerate() {
+            let at = filled.len() - 4 + 2 * i;
+            assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x34c)]);
+        }
         for image in builds[3].images {
             let digest = image.text_sha256;
             let found = lookup(builds[3].images, image.text_size, image.data_size, |_| {
@@ -596,8 +615,11 @@ mod tests {
         assert_eq!(g83_32.windows.len(), map.len());
         let b123_40 = builds[3].config.unwrap();
         assert_eq!(b123_40.core_layout.cores, Some((4, 40)));
+        // Both restart the GPU after a real sleep; without it every deep sleep is refused.
+        assert!(b123_40.sleep_restart);
         let b123_32 = builds[4].config.unwrap();
         assert_eq!(b123_32.core_layout.cores, Some((4, 32)));
+        assert!(b123_32.sleep_restart);
         assert_eq!(b123_32.windows.len(), map.len());
     }
 
