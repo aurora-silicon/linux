@@ -1024,12 +1024,6 @@ static void t6041_save(struct t6041_sleep *s)
 {
 	unsigned int i;
 
-	for (i = 0; i < 4 * s->ngroups; i++) {
-		void __iomem *plane = s->amccb[i / 4] + AMCC_PLANE_STRIDE * (i % 4);
-
-		s->pre_ways[i] = readl(plane + 0x2800);
-		s->pre_cache[i] = readl(plane + 0x2804);
-	}
 	for (i = 0; i < ARRAY_SIZE(t6041_pmc_vote_off); i++)
 		s->pre_votes[i] = readl(s->pmc + t6041_pmc_vote_off[i]);
 	s->pre_disp_cluster[0] = readl(s->cluster + 0x0c);
@@ -1038,6 +1032,34 @@ static void t6041_save(struct t6041_sleep *s)
 	s->siq_cfg = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
 	for (i = 0; i < s->n_restore; i++)
 		s->ps_pre[i] = readl(s->ps_restore[i]);
+	/*
+	 * Clear hardware AUTO_ENABLE on active AMCC/fabric (ps_auto) and DCS
+	 * (ps_auto_clkgate) domains after ps_pre[] has saved their pre-sleep
+	 * AUTO_ENABLE | PS_AUTO_STATE bits, so reading amccb below and running
+	 * t6041_amcc_quiesce() / t6041_mcc_macos() never fault on an auto-gated
+	 * slice (e.g. on deep sleep #2+ or with boot-time auto-managed memory
+	 * domains). Skip fused-off slices where both target and actual read 0.
+	 */
+	for (i = 0; i < s->n_auto; i++) {
+		u32 v = readl(s->ps_auto[i]);
+
+		if (!(v & (PS_TARGET | PS_ACTUAL)))
+			continue;
+		t6041_ps_clear_auto(s->ps_auto[i]);
+	}
+	for (i = 0; i < s->n_auto_clkgate; i++) {
+		u32 v = readl(s->ps_auto_clkgate[i]);
+
+		if (!(v & (PS_TARGET | PS_ACTUAL)))
+			continue;
+		t6041_ps_clear_auto(s->ps_auto_clkgate[i]);
+	}
+	for (i = 0; i < 4 * s->ngroups; i++) {
+		void __iomem *plane = s->amccb[i / 4] + AMCC_PLANE_STRIDE * (i % 4);
+
+		s->pre_ways[i] = readl(plane + 0x2800);
+		s->pre_cache[i] = readl(plane + 0x2804);
+	}
 	s->pre_perf[0] = readl(s->perf + 0x0);
 	s->pre_perf[1] = readl(s->perf + 0x400);
 	for (i = 0; i < 4; i++)
