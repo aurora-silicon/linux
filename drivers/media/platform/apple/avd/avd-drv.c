@@ -705,6 +705,7 @@ static const struct avd_variant avd_t8132_variant = {
 	.submit_queue_max_offset = 0x44,
 	.submit_queue_status_offset = 0x7c,
 	.quirks = AVD_QUIRK_HEVC_V5_HEADER,
+	.interchange = true,
 };
 
 /*
