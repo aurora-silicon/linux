@@ -13717,7 +13717,10 @@ static void user4k_thp_eligibility_test(struct kunit *test)
 	normal = test_vma_add(native, SZ_1G, SZ_1G, (struct vm_page_offset) {}, flags);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, vma);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, normal);
-	/* Neither user advice nor forced collapse can bypass geometry limits. */
+	unsigned int cont_order = mm_subpage_contpte_order(small);
+	unsigned long expected_cont = cont_order ? BIT(cont_order) : 0UL;
+
+	/* Native PMD/shmem THP remains disabled; non-anon VMAs allow no orders. */
 	KUNIT_EXPECT_TRUE(test, vma_thp_disabled(vma, flags, false));
 	KUNIT_EXPECT_TRUE(test, vma_thp_disabled(vma, flags, true));
 	KUNIT_EXPECT_FALSE(test, vma_thp_disabled(normal, flags, false));
@@ -13725,6 +13728,18 @@ static void user4k_thp_eligibility_test(struct kunit *test)
 	for (unsigned int i = 0; i < ARRAY_SIZE(types); i++)
 		KUNIT_EXPECT_EQ(test, __thp_vma_allowable_orders(vma, flags,
 				types[i], THP_ORDERS_ALL_ANON), 0UL);
+	/* Anonymous subpage VMAs allow only contpte order for fault/smaps. */
+	vma_set_anonymous(vma);
+	for (unsigned int i = 0; i < ARRAY_SIZE(types); i++) {
+		unsigned long expected = (types[i] == TVA_PAGEFAULT || types[i] == TVA_SMAPS) ?
+					 expected_cont : 0UL;
+
+		KUNIT_EXPECT_EQ(test, __thp_vma_allowable_orders(vma, flags,
+				types[i], THP_ORDERS_ALL_ANON), expected);
+	}
+	KUNIT_EXPECT_EQ(test, __thp_vma_allowable_orders(vma,
+			(flags & ~VM_HUGEPAGE) | VM_NOHUGEPAGE,
+			TVA_PAGEFAULT, THP_ORDERS_ALL_ANON), 0UL);
 #else
 	kunit_skip(test, "requires transparent hugepage support");
 #endif
