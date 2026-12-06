@@ -482,6 +482,8 @@ ASAHI_TESTS = {
         '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
     'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
+    'g16-t8132-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t8132', 'drop-forward'), []),
     'g17-t8140-mesh-workgroups-tests.py': [([], PASS)] +
         mutations('--mutation', ('zero-t8140', 'drop-forward'), []),
     'g17-sparse-tiles-tests.py': [(out(), PASS)] + mutations(

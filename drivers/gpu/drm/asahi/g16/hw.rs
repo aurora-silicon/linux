@@ -291,7 +291,11 @@ pub(crate) mod t8132 {
         // macOS 26B123 programs 48 KiB tiles (MSAA4, 32x16 utiles) on this GPU.
         max_tile_buffer: super::sizes::TILE_BUFFER_48K,
         supports_few_primitives: true,
-        max_mesh_workgroups: 0,
+        // Measured on a 10-core M4 (J773g, G16G B0, firmware 26B123): Vulkan mesh draws of
+        // 1000..8192 workgroups (plus 64x64 task+mesh fanout) counting themselves in and out
+        // with atomics never exceeded 128 concurrent workgroups across 1..256 invocations and
+        // 0..28 KiB of shared memory.
+        max_mesh_workgroups: 128,
     };
 
     /// What iBoot writes into the 25G83 build b000 TEXT it loads, in TEXT order:
