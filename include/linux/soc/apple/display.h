@@ -58,12 +58,22 @@ static inline bool apple_dcp_image_v27_2(const struct device_node *np,
  * from the ADT's /arm-io/disp0): the firmware-27 backend's, not the M4
  * 26.6.2 one's. Keyed on the processor, the image and the handoff, so a main
  * DCP a boot loader leaves running idle (a Mac mini's) is never adopted.
+ * If the boot loader published apple,t8132-dcp-firmware-ready, require it
+ * to be 1; absent keeps compatibility with older loaders.
  */
 static inline bool apple_t8132_dcp_v27_2(const struct device_node *np)
 {
-	return apple_dcp_image_v27_2(np, "apple,t8132-dcp",
-				     APPLE_T8132_DCP_26B123_UUID) &&
-	       of_property_present(np, "apple,clock-ids");
+	u32 ready = 1;
+
+	if (!apple_dcp_image_v27_2(np, "apple,t8132-dcp",
+				   APPLE_T8132_DCP_26B123_UUID) ||
+	    !of_property_present(np, "apple,clock-ids"))
+		return false;
+	if (of_property_present(np, "apple,t8132-dcp-firmware-ready") &&
+	    (of_property_read_u32(np, "apple,t8132-dcp-firmware-ready", &ready) ||
+	     ready != 1))
+		return false;
+	return true;
 }
 
 static inline bool apple_t6041_dcp_any_v27_2(const struct device_node *np,

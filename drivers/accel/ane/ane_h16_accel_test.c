@@ -5,18 +5,21 @@
  */
 #include <kunit/test.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/dma-fence-array.h>
 #include <linux/fs.h>
 #include <linux/kthread.h>
 #include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/platform_device.h>
 
 #include <drm/drm_kunit_helpers.h>
 
 #include "ane_fw_platform.h"
 
-/* The node under test is this file's copy; keep its one global symbol apart. */
+/* The node under test is this file's copy; keep its global symbols apart. */
 #define ane_h16_accel_register ane_h16_accel_register_kunit
+#define ane_h16_accel_unplug ane_h16_accel_unplug_kunit
 #include "ane_h16_accel.c"
 
 /*
@@ -38,12 +41,12 @@ static struct ane_h16_load_node *ane_h16_load_node(struct kunit *test)
 
 	if (!n)
 		return NULL;
-	mutex_init(&n->a.lock);
+	mutex_init(&n->s.own_lock);
 	mutex_init(&n->s.load_lock);
 	init_waitqueue_head(&n->s.wake);
 	spin_lock_init(&n->s.export_lock);
 	INIT_LIST_HEAD(&n->s.exports_done);
-	n->s.lock = &n->a.lock;
+	n->s.lock = &n->s.own_lock;
 	n->a.session = &n->s;
 	mutex_init(&n->f.lock);
 	init_rwsem(&n->f.sync_rwsem);
@@ -98,7 +101,7 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, n->f.program);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 
 	n->s.asleep = true;
 	n->filp.f_flags = O_NONBLOCK;
@@ -153,7 +156,7 @@ static void ane_h16_load_size_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -ENOEXEC);
 	KUNIT_EXPECT_NULL(test, n->f.program);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 }
 
 static void ane_h16_accel_fops_test(struct kunit *test)
@@ -178,7 +181,6 @@ static void ane_h16_accel_open_test(struct kunit *test)
 	a = drm_kunit_helper_alloc_drm_device_with_driver(test, dev, struct ane_h16_accel, drm,
 							  &ane_h16_drm_driver);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
-	KUNIT_ASSERT_EQ(test, drmm_mutex_init(&a->drm, &a->lock), 0);
 	KUNIT_ASSERT_EQ(test, drm_dev_register(&a->drm, 0), 0);
 	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
 
@@ -388,6 +390,7 @@ static void ane_h16_accel_sysfs_test(struct kunit *test)
 	char *buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
 	struct kernfs_node *kn;
 	struct ane_h16_sysfs *sys;
+	u64 end_ns = 3000;
 	u64 ticket;
 
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
@@ -405,7 +408,8 @@ static void ane_h16_accel_sysfs_test(struct kunit *test)
 	sysfs_put(kn);
 
 	ticket = ane_stats_begin(&s->sysfs_ctrs, &s->sysfs_ring, 1000, 1);
-	ane_stats_complete(&s->sysfs_ctrs, &s->sysfs_ring, ticket, 3000, -ETIMEDOUT, 0);
+	ane_stats_complete(&s->sysfs_ctrs, &s->sysfs_ring, ticket, READ_ONCE(end_ns),
+			   -ETIMEDOUT, 0);
 	KUNIT_EXPECT_GT(test, ane_h16_stats_show(dev, &sys->stats, buf), 0);
 	KUNIT_EXPECT_STREQ(test, buf, "busy_ns 2000\njobs 1\n");
 	KUNIT_EXPECT_EQ(test, ane_h16_wedged_show(dev, &sys->wedged, buf), 2);
@@ -497,7 +501,8 @@ static void ane_h16_test_init_surfaces(struct kunit *test, struct ane_h16_load_n
 	t->armed = true;
 	KUNIT_ASSERT_EQ(test, ane_h16_session_init(&n->s, t, &ane_h16_test_dummy_ops,
 						   NULL, NSEC_PER_SEC), 0);
-	n->s.lock = &n->a.lock;
+	mutex_init(&n->s.own_lock);
+	n->s.lock = &n->s.own_lock;
 
 	*in_cpu = vmalloc(3 * PAGE_SIZE);
 	*out_cpu = vmalloc(2 * PAGE_SIZE);
@@ -910,10 +915,12 @@ struct ane_h16_test_waker {
 	unsigned int wakes;
 };
 
-static int ane_h16_test_wake(void *ctx)
+static int ane_h16_test_wake(void *ctx, bool *held)
 {
 	struct ane_h16_test_waker *w = ctx;
 
+	if (held)
+		*held = false;
 	WRITE_ONCE(w->woken_by, current);
 	WRITE_ONCE(w->wakes, w->wakes + 1);
 	/* Booted: reopen the session, as the backend's unpark does. */
@@ -1036,7 +1043,7 @@ static void ane_h16_exec_sync_parked_nonblock_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(n->f.sync_inflight), 0U);
 	KUNIT_EXPECT_TRUE(test, list_empty(&n->f.sync_jobs));
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 	KUNIT_EXPECT_FALSE(test, rwsem_is_locked(&n->f.sync_rwsem));
 
 	/* The wake ran from wake_work, never in the submitting task. */
@@ -1091,10 +1098,12 @@ struct ane_h16_test_slow_waker {
 	unsigned int wakes;
 };
 
-static int ane_h16_test_slow_wake(void *ctx)
+static int ane_h16_test_slow_wake(void *ctx, bool *held)
 {
 	struct ane_h16_test_slow_waker *w = ctx;
 
+	if (held)
+		*held = false;
 	WRITE_ONCE(w->wakes, w->wakes + 1);
 	complete(&w->entered);
 	if (!wait_for_completion_timeout(&w->release, HZ * 20))
@@ -1164,7 +1173,7 @@ static void ane_h16_enter_wakes_unlocked_test(struct kunit *test)
 	if (waited) {
 		/* Mid-wake: neither lock is held. */
 		KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
-		KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+		KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 		/* An O_NONBLOCK request on this file does not wait for the wake. */
 		if (!mutex_is_locked(&n->f.lock))
 			KUNIT_EXPECT_EQ(test, ane_h16_load_admit(&n->a, &n->f, true), -EAGAIN);
@@ -1184,7 +1193,7 @@ static void ane_h16_enter_wakes_unlocked_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(w->wakes), 1U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.parked));
 	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->f.lock));
-	KUNIT_EXPECT_FALSE(test, mutex_is_locked(&n->a.lock));
+	KUNIT_EXPECT_FALSE(test, mutex_is_locked(n->s.lock));
 
 	/* That LOAD is done: an awake engine admits at once, with no wake. */
 	n->f.loading = false;
@@ -1299,6 +1308,714 @@ static void ane_h16_in_fence_nonblock_test(struct kunit *test)
 	dma_fence_put(&array->base);
 }
 
+/*
+ * Simulates autosuspend_delay_ms=0: as soon as the wake runtime-PM reference
+ * count drops back to zero, the engine re-parks immediately.
+ */
+struct ane_h16_test_rpm_waker {
+	struct ane_h16_session *s;
+	spinlock_t state_lock;	/* serializes cancelling and mock sleep flags */
+	atomic_t rpm_refs;
+	atomic_t wakes;
+	atomic_t puts;
+	bool put_while_locked;
+	bool race_sleep_once;
+	bool cancelling;
+	struct completion wake_done;
+	struct completion sleep_put;
+	struct completion *pause_after_xchg;
+	struct completion *resume_after_xchg;
+};
+
+static void ane_h16_test_rpm_wake_put(void *ctx)
+{
+	struct ane_h16_test_rpm_waker *w = ctx;
+	unsigned long flags;
+
+	if (mutex_is_locked(w->s->lock))
+		WRITE_ONCE(w->put_while_locked, true);
+	atomic_inc(&w->puts);
+	if (atomic_dec_and_test(&w->rpm_refs)) {
+		spin_lock_irqsave(&w->state_lock, flags);
+		if (!w->cancelling) {
+			WRITE_ONCE(w->s->parked, true);
+			WRITE_ONCE(w->s->asleep, true);
+		}
+		spin_unlock_irqrestore(&w->state_lock, flags);
+		complete(&w->sleep_put);
+	}
+}
+
+static int ane_h16_test_rpm_wake(void *ctx, bool *held)
+{
+	struct ane_h16_test_rpm_waker *w = ctx;
+	unsigned long flags;
+	bool race;
+
+	if (held)
+		*held = false;
+	if (!READ_ONCE(w->s->parked))
+		return 0;
+	if (READ_ONCE(w->s->wake_blocked))
+		return -EAGAIN;
+	atomic_inc(&w->wakes);
+	atomic_inc(&w->rpm_refs);
+	WRITE_ONCE(w->s->parked, false);
+	race = xchg(&w->race_sleep_once, false);
+	if (race) {
+		struct completion *pause = READ_ONCE(w->pause_after_xchg);
+		struct completion *resume = READ_ONCE(w->resume_after_xchg);
+
+		if (pause && resume) {
+			complete(pause);
+			wait_for_completion(resume);
+		}
+	}
+	spin_lock_irqsave(&w->state_lock, flags);
+	if (w->cancelling) {
+		WRITE_ONCE(w->s->wake_blocked, false);
+		WRITE_ONCE(w->s->parked, false);
+		WRITE_ONCE(w->s->asleep, false);
+	} else if (race) {
+		/* System sleep raced in right as the wake completed. */
+		WRITE_ONCE(w->s->wake_blocked, true);
+		WRITE_ONCE(w->s->asleep, true);
+	} else {
+		WRITE_ONCE(w->s->asleep, false);
+	}
+	spin_unlock_irqrestore(&w->state_lock, flags);
+	wake_up_all(&w->s->wake);
+	if (held) {
+		*held = true;
+		complete(&w->wake_done);
+		return 0;
+	}
+	ane_h16_test_rpm_wake_put(w);
+	complete(&w->wake_done);
+	return 0;
+}
+
+static const struct ane_h16_session_ops ane_h16_test_rpm_wake_ops = {
+	.map = ane_h16_test_dummy_map,
+	.log = ane_h16_test_dummy_log,
+	.wake = ane_h16_test_rpm_wake,
+	.wake_put = ane_h16_test_rpm_wake_put,
+};
+
+struct ane_h16_test_enter_holder {
+	struct ane_h16_session *s;
+	struct ane_h16_test_rpm_waker *w;
+	struct task_struct *task;
+	struct completion done;
+	bool held;
+	int ret;
+};
+
+static int ane_h16_test_enter_hold_thread(void *data)
+{
+	struct ane_h16_test_enter_holder *h = data;
+
+	h->ret = ane_h16_session_enter_hold(h->s, false, &h->held);
+	if (!h->ret)
+		mutex_unlock(h->s->lock);
+	complete_all(&h->done);
+	set_current_state(TASK_INTERRUPTIBLE);
+	while (!kthread_should_stop()) {
+		schedule();
+		set_current_state(TASK_INTERRUPTIBLE);
+	}
+	__set_current_state(TASK_RUNNING);
+	return 0;
+}
+
+static void ane_h16_test_enter_hold_cancel(struct ane_h16_test_enter_holder *h)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&h->w->state_lock, flags);
+	h->w->cancelling = true;
+	WRITE_ONCE(h->w->race_sleep_once, false);
+	WRITE_ONCE(h->s->wake_blocked, false);
+	WRITE_ONCE(h->s->parked, false);
+	WRITE_ONCE(h->s->asleep, false);
+	spin_unlock_irqrestore(&h->w->state_lock, flags);
+	wake_up_all(&h->s->wake);
+}
+
+static void ane_h16_test_enter_hold_stop(struct ane_h16_test_enter_holder *h)
+{
+	if (IS_ERR_OR_NULL(h->task))
+		return;
+	if (!completion_done(&h->done))
+		ane_h16_test_enter_hold_cancel(h);
+	kthread_stop(h->task);
+	h->task = NULL;
+}
+
+static void ane_h16_test_enter_hold_cleanup(void *arg)
+{
+	struct ane_h16_test_enter_holder *h = arg;
+
+	ane_h16_test_enter_hold_stop(h);
+	ane_h16_session_wake_put(h->s, &h->held);
+}
+
+static bool ane_h16_test_has_waiter(wait_queue_head_t *wq)
+{
+	/* Unlocked peek: polled only until the waiter has gone to sleep there. */
+	return waitqueue_active(wq);
+}
+
+static bool ane_h16_test_wait_for_waiter(wait_queue_head_t *wq)
+{
+	unsigned long deadline = jiffies + HZ;
+
+	while (!ane_h16_test_has_waiter(wq) && time_before(jiffies, deadline))
+		usleep_range(100, 500);
+	return ane_h16_test_has_waiter(wq);
+}
+
+/*
+ * With autosuspend_delay_ms=0, dropping the wake runtime-PM reference before
+ * admission lets the engine re-park in the window before the caller takes the
+ * session lock. Verify that wake() hands its reference through admission for
+ * LOAD, EXPORT_DMABUF and H16_EXEC_SYNC, drops it with no session lock held
+ * on both success and failure, and releases it before waiting out system sleep
+ * whether sleep races in during wake() or after wake() returns.
+ */
+static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
+{
+	struct ane_h16_load_node *n = ane_h16_load_node(test);
+	struct ane_h16_test_rpm_waker *w;
+	struct ane_h16_test_enter_holder *eh;
+	struct dma_buf *dmabuf;
+	struct dma_fence *out = NULL;
+	struct task_struct *thread;
+	void *in_cpu, *out_cpu;
+	unsigned long waited;
+	int wakes_before;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	eh = kunit_kzalloc(test, sizeof(*eh), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, eh);
+	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
+	w->s = &n->s;
+	spin_lock_init(&w->state_lock);
+	init_completion(&w->wake_done);
+	init_completion(&w->sleep_put);
+	eh->s = &n->s;
+	eh->w = w;
+	init_completion(&eh->done);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  ane_h16_test_enter_hold_cleanup,
+						  eh),
+			0);
+	n->s.ops = &ane_h16_test_rpm_wake_ops;
+	n->s.ctx = w;
+	n->s.parked = true;
+	n->s.asleep = true;
+
+	/* 1. LOAD admission wakes once, admits while unparked, then releases ref. */
+	n->f.program = NULL;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_admit(&n->a, &n->f, false), 0);
+	KUNIT_EXPECT_TRUE(test, n->f.loading);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->puts), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+	n->f.loading = false;
+
+	/* 2. Failed LOAD admission (-EBUSY) still releases the wake reference. */
+	n->f.program = &n->p;
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	KUNIT_EXPECT_EQ(test, ane_h16_load_admit(&n->a, &n->f, false), -EBUSY);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->puts), 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+
+	/* 3. EXPORT_DMABUF wakes once, exports while unparked, then releases ref. */
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	dmabuf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0,
+					       DRM_CLOEXEC | DRM_RDWR);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dmabuf);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 3);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->puts), 3);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+	dma_buf_put(dmabuf);
+	flush_delayed_fput();
+
+	/* 4. H16_EXEC_SYNC wakes once, submits while unparked, then releases ref. */
+	n->a.sync_wq = alloc_ordered_workqueue("ane-h16-test-rpm", 0);
+	KUNIT_ASSERT_NOT_NULL(test, n->a.sync_wq);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_wq_destroy,
+						  n->a.sync_wq),
+			0);
+	n->s.quarantined = true;
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, NULL,
+						 &out, NULL),
+			0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 4);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->puts), 4);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+	flush_workqueue(n->a.sync_wq);
+	if (out)
+		dma_fence_put(out);
+	n->s.quarantined = false;
+
+	/*
+	 * 5. If system sleep races in right as wake() finishes, the wake
+	 * reference must be dropped before entering the freezable sleep wait.
+	 */
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	reinit_completion(&w->wake_done);
+	reinit_completion(&w->sleep_put);
+	reinit_completion(&eh->done);
+	eh->ret = -EINVAL;
+	eh->held = false;
+	WRITE_ONCE(w->race_sleep_once, true);
+	thread = kthread_run(ane_h16_test_enter_hold_thread, eh, "ane-h16-test-hold");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
+	eh->task = thread;
+	waited = wait_for_completion_timeout(&w->sleep_put, HZ * 5);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	if (waited)
+		KUNIT_EXPECT_TRUE(test, ane_h16_test_wait_for_waiter(&n->s.wake));
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_FALSE(test, completion_done(&eh->done));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+
+	/* System sleep ends: waiter wakes again and returns holding the wake ref. */
+	WRITE_ONCE(n->s.wake_blocked, false);
+	wake_up_all(&n->s.wake);
+	waited = wait_for_completion_timeout(&eh->done, HZ * 5);
+	ane_h16_test_enter_hold_stop(eh);
+	KUNIT_ASSERT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, eh->ret, 0);
+	KUNIT_EXPECT_TRUE(test, eh->held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 1);
+	ane_h16_session_wake_put(&n->s, &eh->held);
+	KUNIT_EXPECT_FALSE(test, eh->held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+
+	/*
+	 * 6. Later sleep transition race: system sleep closes admission after
+	 * ops->wake() returns with !asleep && !parked and before the caller
+	 * checks admission / enters wait_event_freezable(). Hold s->lock across
+	 * ops->wake() to close admission deterministically in that window.
+	 */
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	reinit_completion(&w->wake_done);
+	reinit_completion(&w->sleep_put);
+	reinit_completion(&eh->done);
+	wakes_before = atomic_read(&w->wakes);
+	eh->ret = -EINVAL;
+	eh->held = false;
+	mutex_lock(n->s.lock);
+	thread = kthread_run(ane_h16_test_enter_hold_thread, eh, "ane-h16-test-hold");
+	if (IS_ERR(thread)) {
+		mutex_unlock(n->s.lock);
+		KUNIT_FAIL(test, "failed to start waiter kthread");
+		return;
+	}
+	eh->task = thread;
+	waited = wait_for_completion_timeout(&w->wake_done, HZ * 5);
+	if (waited) {
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.asleep));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.parked));
+		KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 1);
+		WRITE_ONCE(n->s.wake_blocked, true);
+		WRITE_ONCE(n->s.asleep, true);
+	}
+	mutex_unlock(n->s.lock);
+	if (!waited)
+		ane_h16_test_enter_hold_stop(eh);
+	KUNIT_ASSERT_GT(test, waited, 0UL);
+
+	waited = wait_for_completion_timeout(&w->sleep_put, HZ * 5);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	if (waited)
+		KUNIT_EXPECT_TRUE(test, ane_h16_test_wait_for_waiter(&n->s.wake));
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), wakes_before + 1);
+	KUNIT_EXPECT_FALSE(test, completion_done(&eh->done));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+
+	/* System sleep ends: waiter re-wakes and admits holding the wake ref. */
+	WRITE_ONCE(n->s.wake_blocked, false);
+	wake_up_all(&n->s.wake);
+	waited = wait_for_completion_timeout(&eh->done, HZ * 5);
+	ane_h16_test_enter_hold_stop(eh);
+	KUNIT_ASSERT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_EQ(test, eh->ret, 0);
+	KUNIT_EXPECT_TRUE(test, eh->held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), wakes_before + 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 1);
+	ane_h16_session_wake_put(&n->s, &eh->held);
+	KUNIT_EXPECT_FALSE(test, eh->held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(w->put_while_locked));
+
+	/*
+	 * 7. Cancellation after xchg(&w->race_sleep_once, false) and before
+	 * the mock stores sleep flags must persist through the remaining mock
+	 * state changes so kthread_stop() never hangs in wait_event_freezable().
+	 */
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
+	{
+		DECLARE_COMPLETION_ONSTACK(paused);
+		DECLARE_COMPLETION_ONSTACK(resume);
+		unsigned long paused_waited, done_waited;
+
+		reinit_completion(&w->wake_done);
+		reinit_completion(&w->sleep_put);
+		reinit_completion(&eh->done);
+		eh->ret = -EINVAL;
+		eh->held = false;
+		w->cancelling = false;
+		WRITE_ONCE(w->pause_after_xchg, &paused);
+		WRITE_ONCE(w->resume_after_xchg, &resume);
+		WRITE_ONCE(w->race_sleep_once, true);
+		thread = kthread_run(ane_h16_test_enter_hold_thread, eh,
+				     "ane-h16-test-hold");
+		KUNIT_ASSERT_FALSE(test, IS_ERR(thread));
+		eh->task = thread;
+		paused_waited = wait_for_completion_timeout(&paused, HZ * 5);
+		ane_h16_test_enter_hold_cancel(eh);
+		complete(&resume);
+		done_waited = wait_for_completion_timeout(&eh->done, HZ * 5);
+		ane_h16_test_enter_hold_stop(eh);
+		WRITE_ONCE(w->pause_after_xchg, NULL);
+		WRITE_ONCE(w->resume_after_xchg, NULL);
+		KUNIT_ASSERT_GT(test, paused_waited, 0UL);
+		KUNIT_ASSERT_GT(test, done_waited, 0UL);
+		KUNIT_EXPECT_EQ(test, eh->ret, 0);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.wake_blocked));
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(n->s.asleep));
+		ane_h16_session_wake_put(&n->s, &eh->held);
+		KUNIT_EXPECT_FALSE(test, eh->held);
+		KUNIT_EXPECT_EQ(test, atomic_read(&w->rpm_refs), 0);
+	}
+}
+
+static void ane_h16_test_pdev_unregister(void *res)
+{
+	platform_device_unregister(res);
+}
+
+static void ane_h16_accel_register_teardown_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s1, *s2;
+	struct platform_device *pdev1, *pdev2;
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s1 = kunit_kzalloc(test, sizeof(*s1), GFP_KERNEL);
+	s2 = kunit_kzalloc(test, sizeof(*s2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s1);
+	KUNIT_ASSERT_NOT_NULL(test, s2);
+	tr->soc = &soc;
+	s1->transport = tr;
+	s2->transport = tr;
+
+	pdev1 = platform_device_register_simple("ane-h16-teardown",
+						PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev1);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev1), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_accel_register_kunit(&pdev1->dev, s1), 0);
+	KUNIT_EXPECT_PTR_EQ(test, s1->lock, &s1->own_lock);
+	KUNIT_EXPECT_NOT_NULL(test, READ_ONCE(s1->accel));
+
+	/*
+	 * Early unplug (as called from .remove() / unbind) must be idempotent
+	 * with the devm fallback while preserving the session-owned mutex for
+	 * retained PM notifiers and asynchronous export cleanup.
+	 */
+	ane_h16_accel_unplug_kunit(s1);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(s1->accel));
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev1);
+	KUNIT_EXPECT_PTR_EQ(test, s1->lock, &s1->own_lock);
+	mutex_lock(s1->lock);
+	mutex_unlock(s1->lock);
+
+	/* Re-probing a second device must cleanly reuse the minor without -EEXIST. */
+	pdev2 = platform_device_register_simple("ane-h16-teardown",
+						PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev2);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev2), 0);
+	KUNIT_EXPECT_EQ(test, ane_h16_accel_register_kunit(&pdev2->dev, s2), 0);
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev2);
+	KUNIT_EXPECT_PTR_EQ(test, s2->lock, &s2->own_lock);
+	mutex_lock(s2->lock);
+	mutex_unlock(s2->lock);
+}
+
+static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s;
+	struct ane_h16_program *prog;
+	struct ane_h16_accel *a;
+	struct ane_h16_accel_file *af;
+	struct platform_device *pdev;
+	struct inode *inode;
+	struct file *filp;
+	struct vm_area_struct vma = {};
+	struct drm_ane_get_caps caps = {};
+	struct drm_ane_h16_load load = {};
+	struct drm_ane_h16_exec exec = {};
+	struct drm_ane_h16_export_dmabuf exp = {};
+	struct drm_ane_h16_exec_sync sync = {};
+	int ret;
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	prog = kunit_kzalloc(test, sizeof(*prog), GFP_KERNEL);
+	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, prog);
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, filp);
+	tr->soc = &soc;
+	s->transport = tr;
+
+	pdev = platform_device_register_simple("ane-h16-unplug-open",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_PTR_EQ(test, s->lock, &s->own_lock);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp->f_op = &ane_h16_fops;
+	filp->f_flags = O_RDWR;
+	filp->f_mode = FMODE_READ | FMODE_WRITE;
+
+	ret = ane_h16_fops.open(inode, filp);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	af = ((struct drm_file *)filp->private_data)->driver_priv;
+	af->program = prog;
+
+	/* Positive control: GET_CAPS succeeds while plugged. */
+	KUNIT_EXPECT_EQ(test, ane_h16_get_caps_ioctl(&a->drm, &caps, filp->private_data), 0);
+	KUNIT_EXPECT_EQ(test, caps.chip_family, DRM_ANE_CHIP_H16);
+
+	/*
+	 * Unbind while a file with a loaded program is still open: the DRM
+	 * device must unplug and stop wake_work immediately, reject mmap() and
+	 * all 5 IOCTLs with -ENODEV, skip firmware teardown on postclose(),
+	 * and preserve the session-owned mutex after the DRM object releases.
+	 */
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
+	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&a->drm));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(a->wake_work_ready));
+	KUNIT_EXPECT_PTR_EQ(test, s->lock, &s->own_lock);
+	KUNIT_EXPECT_EQ(test, ane_h16_mmap(filp, &vma), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_get_caps_ioctl(&a->drm, &caps, filp->private_data), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_load_ioctl(&a->drm, &load, filp->private_data), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_ioctl(&a->drm, &exec, filp->private_data), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&a->drm, &exp, filp->private_data),
+			-ENODEV);
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&a->drm, &sync, filp->private_data), -ENODEV);
+
+	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
+	KUNIT_EXPECT_FALSE(test, prog->closed);
+	KUNIT_EXPECT_PTR_EQ(test, s->lock, &s->own_lock);
+	mutex_lock(s->lock);
+	mutex_unlock(s->lock);
+}
+
+struct ane_h16_test_sync_wait {
+	struct drm_device *drm;
+	struct ane_h16_accel_file *file;
+	struct dma_fence *in_fence;
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static int ane_h16_test_sync_wait_thread(void *arg)
+{
+	struct ane_h16_test_sync_wait *w = arg;
+
+	complete(&w->started);
+	w->ret = ane_h16_exec_sync_blocking(w->drm, w->file, 1, false, w->in_fence);
+	complete(&w->done);
+	return 0;
+}
+
+struct ane_h16_test_unplug_run {
+	struct ane_h16_session *session;
+	struct completion done;
+};
+
+static int ane_h16_test_unplug_thread(void *arg)
+{
+	struct ane_h16_test_unplug_run *u = arg;
+
+	ane_h16_accel_unplug_kunit(u->session);
+	complete(&u->done);
+	return 0;
+}
+
+static void ane_h16_exec_sync_unplug_during_wait_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s;
+	struct ane_h16_accel *a;
+	struct platform_device *pdev;
+	struct inode *inode;
+	struct file *filp;
+	struct ane_h16_test_sync_wait *w;
+	struct ane_h16_test_unplug_run *u;
+	struct dma_fence *in;
+	struct task_struct *wait_task, *unplug_task;
+	unsigned long deadline, waited;
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	u = kunit_kzalloc(test, sizeof(*u), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, filp);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	KUNIT_ASSERT_NOT_NULL(test, u);
+	tr->soc = &soc;
+	s->transport = tr;
+
+	pdev = platform_device_register_simple("ane-h16-sync-unplug",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ane_h16_test_pdev_unregister, pdev), 0);
+	a = ane_h16_accel_register_dev(&pdev->dev, s);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+
+	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp->f_op = &ane_h16_fops;
+	filp->f_flags = O_RDWR;
+	filp->f_mode = FMODE_READ | FMODE_WRITE;
+	KUNIT_ASSERT_EQ(test, ane_h16_fops.open(inode, filp), 0);
+
+	in = ane_h16_test_fence_create(test, dma_fence_context_alloc(1), 1);
+	w->drm = &a->drm;
+	w->file = ((struct drm_file *)filp->private_data)->driver_priv;
+	w->in_fence = in;
+	w->ret = -EINVAL;
+	init_completion(&w->started);
+	init_completion(&w->done);
+
+	wait_task = kthread_run(ane_h16_test_sync_wait_thread, w, "ane-h16-sync-wait");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(wait_task));
+	KUNIT_ASSERT_GT(test, wait_for_completion_timeout(&w->started, HZ * 2), 0UL);
+
+	deadline = jiffies + HZ * 2;
+	while (!test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &in->flags) &&
+	       time_before(jiffies, deadline))
+		usleep_range(100, 500);
+	KUNIT_EXPECT_TRUE(test, test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &in->flags));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
+
+	/*
+	 * Unplugging while EXEC_SYNC is waiting on an unsignaled dependency
+	 * fence must complete without stalling on DRM SRCU, and the waiter
+	 * must observe -ENODEV once the dependency signals.
+	 */
+	u->session = s;
+	init_completion(&u->done);
+	unplug_task = kthread_run(ane_h16_test_unplug_thread, u, "ane-h16-sync-unplug");
+	if (IS_ERR(unplug_task)) {
+		dma_fence_signal(in);
+		wait_for_completion_timeout(&w->done, HZ * 2);
+		dma_fence_put(in);
+		ane_h16_fops.release(inode, filp);
+		KUNIT_FAIL(test, "kthread_run failed");
+		return;
+	}
+	waited = wait_for_completion_timeout(&u->done, HZ * 2);
+	KUNIT_EXPECT_GT(test, waited, 0UL);
+	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&a->drm));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
+
+	dma_fence_signal(in);
+	if (!waited)
+		wait_for_completion_timeout(&u->done, HZ * 2);
+	KUNIT_EXPECT_GT(test, wait_for_completion_timeout(&w->done, HZ * 2), 0UL);
+	KUNIT_EXPECT_EQ(test, w->ret, -ENODEV);
+
+	dma_fence_put(in);
+	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
+	kunit_release_action(test, ane_h16_test_pdev_unregister, pdev);
+}
+
+static void ane_h16_dmabuf_guard_test(struct kunit *test)
+{
+	struct ane_h16_export exp = {};
+	struct ane_h16_dmabuf d = {
+		.export = &exp,
+		.size = SZ_16K,
+		.writable = true,
+	};
+	struct dma_buf dmabuf = { .priv = &d };
+	struct vm_area_struct vma = {
+		.vm_start = 0,
+		.vm_end = SZ_16K,
+		.vm_pgoff = 0,
+	};
+	void *slab_buf;
+
+	/* NULL surface.cpu and non-vmalloc pointers must be rejected cleanly. */
+	KUNIT_EXPECT_TRUE(test, IS_ERR(ane_h16_dmabuf_build_sgt(&d)));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(ane_h16_dmabuf_build_sgt(&d)), -EINVAL);
+	if (PAGE_SIZE == SZ_16K)
+		KUNIT_EXPECT_EQ(test, ane_h16_dmabuf_mmap(&dmabuf, &vma), -EINVAL);
+
+	/*
+	 * Allocate from the linear map rather than the kernel stack: under
+	 * CONFIG_VMAP_STACK=y a stack buffer is vmalloc-backed and passes
+	 * is_vmalloc_addr().
+	 */
+	slab_buf = kunit_kzalloc(test, 64, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, slab_buf);
+	KUNIT_ASSERT_FALSE(test, is_vmalloc_addr(slab_buf));
+
+	exp.surface.cpu = slab_buf;
+	KUNIT_EXPECT_TRUE(test, IS_ERR(ane_h16_dmabuf_build_sgt(&d)));
+	KUNIT_EXPECT_EQ(test, PTR_ERR(ane_h16_dmabuf_build_sgt(&d)), -EINVAL);
+	if (PAGE_SIZE == SZ_16K)
+		KUNIT_EXPECT_EQ(test, ane_h16_dmabuf_mmap(&dmabuf, &vma), -EINVAL);
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -1315,6 +2032,11 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_exec_sync_parked_nonblock_test),
 	KUNIT_CASE(ane_h16_enter_wakes_unlocked_test),
 	KUNIT_CASE(ane_h16_in_fence_nonblock_test),
+	KUNIT_CASE(ane_h16_wake_rpm_handoff_test),
+	KUNIT_CASE(ane_h16_accel_register_teardown_test),
+	KUNIT_CASE(ane_h16_accel_unplug_with_open_file_test),
+	KUNIT_CASE(ane_h16_exec_sync_unplug_during_wait_test),
+	KUNIT_CASE(ane_h16_dmabuf_guard_test),
 	{}
 };
 

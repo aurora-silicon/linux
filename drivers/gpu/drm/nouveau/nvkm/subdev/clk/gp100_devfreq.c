@@ -35,7 +35,8 @@
 #define GP100_PMU_IDLE_CTRL_ALWAYS	0x3U
 #define GP100_PMU_IDLE_MASK_GR_CE2	(BIT(0) | BIT(21))
 
-#define GP100_DEVFREQ_MAX_OPPS		12U
+#define GP100_DEVFREQ_MAX_OPPS		32U
+#define GP100_DEVFREQ_PLL_STEP_KHZ	250000U
 
 struct gp100_devfreq {
 	struct devfreq *devfreq;
@@ -338,6 +339,44 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	if (boot_khz >= GP100_GPC2CLK_MIN_KHZ && boot_khz <= max_khz)
 		gp100_devfreq_add_opp_khz(df, device->dev, boot_khz, max_khz);
 
+	/*
+	 * Register evenly spaced GPCPLL OPPs above SPPLL0 up to the VBIOS
+	 * maximum, always keeping the VBIOS base point and top VBIOS boost
+	 * rung distinct (>2% gap).
+	 */
+	if (max_khz > sppll0_khz) {
+		u32 top_khz = gp100_clk_snap_gpcpll_khz(base, max_khz);
+		u32 base_khz = gp100_clk_base_gpc_khz(base);
+		u32 base_snap = 0;
+		u32 start_khz = sppll0_khz + GP100_DEVFREQ_PLL_STEP_KHZ;
+		u32 khz;
+
+		if (!top_khz)
+			top_khz = max_khz;
+
+		if (base_khz > sppll0_khz && base_khz <= top_khz) {
+			base_snap = gp100_clk_snap_gpcpll_khz(base, base_khz);
+			if (base_snap > sppll0_khz && base_snap <= top_khz)
+				gp100_devfreq_add_opp_khz(df, device->dev,
+							  base_snap, max_khz);
+		}
+
+		for (khz = start_khz; khz < top_khz;
+		     khz += GP100_DEVFREQ_PLL_STEP_KHZ) {
+			u32 snapped = gp100_clk_snap_gpcpll_khz(base, khz);
+
+			if (!snapped || snapped <= sppll0_khz)
+				continue;
+			/* Leave >=3% margin below top_khz so top_khz stays distinct. */
+			if ((top_khz - snapped) * 100U < top_khz * 3U)
+				continue;
+			gp100_devfreq_add_opp_khz(df, device->dev, snapped,
+						  max_khz);
+		}
+
+		gp100_devfreq_add_opp_khz(df, device->dev, top_khz, max_khz);
+	}
+
 	if (!df->nr_opps) {
 		kfree(df);
 		return 0;
@@ -360,7 +399,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 			cur_khz = actual_khz;
 	}
 	df->profile.timer = DEVFREQ_TIMER_DELAYED;
-	df->profile.polling_ms = 50;
+	df->profile.polling_ms = 100;
 	df->profile.initial_freq =
 		gp100_devfreq_account_opp(df, (cur_khz > 0)
 					      ? (unsigned long)cur_khz * 500UL

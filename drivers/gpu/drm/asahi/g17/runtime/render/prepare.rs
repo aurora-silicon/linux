@@ -134,6 +134,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         let pool = match existing {
             Some(pool) => pool,
@@ -239,6 +240,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         pool.ensure_backing(&alloc, &resources.global, client)
     }
@@ -315,6 +317,7 @@ impl super::super::Backend {
                             let alloc = Allocator {
                                 dev: &dev,
                                 uat: &resources.uat,
+                                client: None,
                             };
                             if resources.uat.is_m5() {
                                 return self.prepare_pool_backing(
@@ -394,6 +397,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         let fresh_graph = match &build {
             Build::Fresh(..) | Build::Parked { .. } => true,
@@ -934,6 +938,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &uat,
+            client: None,
         };
         let mut growth = None;
         let busy = matches!(growth_target, Some((_, _, None)));
