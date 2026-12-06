@@ -925,11 +925,6 @@ static void v27_opaque_x_property_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_property(NULL), 0U);
 }
 
-static void v27_opaque_x_dcp_exit(void *data)
-{
-	iomfb_opaque_x_cancel(data);
-}
-
 static struct apple_dcp *v27_opaque_x_dcp(struct kunit *test, const char *compat,
 					  enum dcp_iomfb_method_profile profile)
 {
@@ -937,8 +932,6 @@ static struct apple_dcp *v27_opaque_x_dcp(struct kunit *test, const char *compat
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 	iomfb_queue_init(dcp);
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, v27_opaque_x_dcp_exit,
-							dcp), 0);
 	dcp->panel_identity = kunit_kzalloc(test, sizeof(*dcp->panel_identity),
 					    GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcp->panel_identity);
@@ -958,8 +951,9 @@ static void v27_opaque_x_id_gate_test(struct kunit *test)
 
 	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+	/* Queueless pipes have no sender. */
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17G;
-	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
 
 	/* External pipes keep their path. */
 	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
@@ -1022,40 +1016,42 @@ static void v27_opaque_x_refusal_not_fatal_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
 }
 
-/* Refused XRGB is refused by atomic_check on alpha-only primaries only. */
+/*
+ * After a refusal, atomic_check refuses a change to XRGB on an alpha-only
+ * primary, never a flip that keeps the format the plane scans out.
+ */
 static void v27_opaque_x_rejects_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
 						 DCP_IOMFB_METHODS_DEFAULT);
+	const u32 xr24 = DRM_FORMAT_XRGB8888, xb24 = DRM_FORMAT_XBGR8888;
+	const u32 ar24 = DRM_FORMAT_ARGB8888;
 
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XRGB8888));
+	/* Before the answer and after an acceptance: nothing refused. */
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, 0, xr24));
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
+
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_REFUSED);
-	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XRGB8888));
-	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XBGR8888));
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_ARGB8888));
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_ABGR8888));
+	/* A compositor already flipping XR24 keeps flipping. */
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, xr24, xr24));
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, xb24, xb24));
+	/* A change to XR24 or XB24, or a first XR24 frame, is refused. */
+	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
+	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, 0, xr24));
+	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, xr24, xb24));
+	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, ar24, xb24));
+	/* Alpha formats always pass. */
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, xr24, ar24));
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, 0, DRM_FORMAT_ABGR8888));
 	/* The T6050 primary offered XRGB before the property: unchanged. */
 	dcp->xrgb_alpha_only = false;
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
 	/* A restart sends it again, and XRGB is taken again meanwhile. */
 	dcp->xrgb_alpha_only = true;
 	iomfb_opaque_x_restarted(dcp);
-	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XRGB8888));
-}
-
-/* iomfb_poweron() re-arms the property on every H17 pipe but H17G on H17P. */
-static void v27_opaque_x_poweron_reset_test(struct kunit *test)
-{
-	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
-						 DCP_IOMFB_METHODS_H17G);
-
-	KUNIT_EXPECT_TRUE(test, iomfb_poweron_resets_opaque_x(dcp));
-	dcp->fw_compat = DCP_FIRMWARE_H17P;
-	KUNIT_EXPECT_FALSE(test, iomfb_poweron_resets_opaque_x(dcp));
-	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
-	KUNIT_EXPECT_TRUE(test, iomfb_poweron_resets_opaque_x(dcp));
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, ar24, xr24));
 }
 
 /*
@@ -1066,7 +1062,6 @@ struct v27_ox_wire {
 	struct apple_dcp dcp;
 	int fail;
 	unsigned int sends;
-	unsigned int swaps;
 	u32 id;
 	u32 value;
 	u32 status;
@@ -1197,7 +1192,10 @@ static void v27_opaque_x_queue_path_test(struct kunit *test)
 	v27_ox_wire_present(w);
 	v27_ox_wire_ack(w);
 	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_REFUSED);
-	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_TRUE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_ARGB8888,
+						       DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_FALSE(test, iomfb_opaque_x_rejects(dcp, DRM_FORMAT_XRGB8888,
+							DRM_FORMAT_XRGB8888));
 	v27_ox_wire_present(w);
 	KUNIT_EXPECT_EQ(test, w->sends, 3U);
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
@@ -1221,146 +1219,6 @@ static void v27_opaque_x_queue_send_failure_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, w->sends, 2U);
 	v27_ox_wire_ack(w);
 	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_READY);
-}
-
-static void v27_ox_wire_swap(struct apple_dcp *dcp, void *data, void *cookie)
-{
-	container_of(dcp, struct v27_ox_wire, dcp)->swaps++;
-}
-
-/* H17G: a failed send leaves no channel slot and lets the caller swap. */
-static void v27_opaque_x_h17g_send_failure_test(struct kunit *test)
-{
-	struct v27_ox_wire *w = v27_ox_wire_init(test, DCP_IOMFB_METHODS_H17G);
-	struct apple_dcp *dcp = &w->dcp;
-
-	w->fail = -EIO;
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_before_swap(dcp, v27_ox_wire_swap));
-	KUNIT_EXPECT_EQ(test, w->sends, 1U);
-	KUNIT_EXPECT_EQ(test, dcp->ch_cmd.depth, 0);
-	KUNIT_EXPECT_NULL(test, dcp->ch_cmd.callbacks[0]);
-	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_WAITING);
-	KUNIT_EXPECT_NULL(test, READ_ONCE(dcp->iomfb.opaque_x_next));
-	KUNIT_EXPECT_EQ(test, w->swaps, 0U);
-
-	/* The next swap sends it, and swaps from the reply. */
-	w->fail = 0;
-	KUNIT_ASSERT_TRUE(test, iomfb_v27_opaque_x_before_swap(dcp, v27_ox_wire_swap));
-	v27_ox_wire_ack(w);
-	KUNIT_EXPECT_EQ(test, w->swaps, 1U);
-	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_READY);
-}
-
-/* H17G: no reply in time swaps anyway; the late reply runs nothing twice. */
-static void v27_opaque_x_h17g_timeout_test(struct kunit *test)
-{
-	struct v27_ox_wire *w = v27_ox_wire_init(test, DCP_IOMFB_METHODS_H17G);
-	struct apple_dcp *dcp = &w->dcp;
-
-	KUNIT_ASSERT_TRUE(test, iomfb_v27_opaque_x_before_swap(dcp, v27_ox_wire_swap));
-	KUNIT_EXPECT_EQ(test, w->swaps, 0U);
-	flush_delayed_work(&dcp->iomfb.opaque_x_timeout);
-	KUNIT_EXPECT_EQ(test, w->swaps, 1U);
-	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_REFUSED);
-
-	v27_ox_wire_ack(w);
-	KUNIT_EXPECT_EQ(test, w->swaps, 1U);
-	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_REFUSED);
-	KUNIT_EXPECT_EQ(test, dcp->ch_cmd.depth, 0);
-
-	/* A restart (DPMS on, sleep wake) sends it again. */
-	iomfb_opaque_x_restarted(dcp);
-	KUNIT_ASSERT_TRUE(test, iomfb_v27_opaque_x_before_swap(dcp, v27_ox_wire_swap));
-	KUNIT_EXPECT_EQ(test, w->sends, 2U);
-	v27_ox_wire_ack(w);
-	KUNIT_EXPECT_EQ(test, w->swaps, 2U);
-	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_READY);
-}
-
-struct v27_opaque_x_push {
-	const struct dcp_method_entry *call;
-	dcp_callback_t cb;
-	void *cookie;
-	unsigned int pushes;
-	unsigned int swaps;
-};
-
-static struct v27_opaque_x_push *v27_opaque_x_push_state;
-
-static void v27_opaque_x_test_push(struct apple_dcp *dcp,
-				   const struct dcp_method_entry *call,
-				   dcp_callback_t cb, void *cookie)
-{
-	struct v27_opaque_x_push *p = v27_opaque_x_push_state;
-
-	p->call = call;
-	p->cb = cb;
-	p->cookie = cookie;
-	p->pushes++;
-}
-
-static void v27_opaque_x_test_swap(struct apple_dcp *dcp, void *data, void *cookie)
-{
-	v27_opaque_x_push_state->swaps++;
-}
-
-static void v27_opaque_x_push_state_clear(void *data)
-{
-	v27_opaque_x_push_state = NULL;
-}
-
-/*
- * A queueless (H17G) panel sends A352 ahead of its first swap after each
- * power-on, swaps from the reply, and then swaps directly. Queue pipes
- * leave it to the IOMFB queue.
- */
-static void v27_opaque_x_before_swap_test(struct kunit *test)
-{
-	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
-						 DCP_IOMFB_METHODS_H17G);
-	dcp_callback_t swap = v27_opaque_x_test_swap;
-	struct v27_opaque_x_push p = { 0 };
-	u32 status = 0;
-
-	v27_opaque_x_push_state = &p;
-	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
-							v27_opaque_x_push_state_clear,
-							NULL), 0);
-	dcp->test_push = v27_opaque_x_test_push;
-
-	KUNIT_ASSERT_TRUE(test, iomfb_v27_opaque_x_before_swap(dcp, swap));
-	KUNIT_EXPECT_EQ(test, p.pushes, 1U);
-	KUNIT_EXPECT_PTR_EQ(test, p.call, &dcp->v27_methods[dcpep_pipe_set_352]);
-	KUNIT_EXPECT_MEMEQ(test, p.call->tag, "A352", 4);
-	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_QUEUED);
-	/* No second send while the first is out. */
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_before_swap(dcp, swap));
-	KUNIT_EXPECT_EQ(test, p.swaps, 0U);
-
-	p.cb(dcp, &status, p.cookie);
-	KUNIT_EXPECT_EQ(test, p.swaps, 1U);
-	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_READY);
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_before_swap(dcp, swap));
-	KUNIT_EXPECT_EQ(test, p.pushes, 1U);
-
-	/* A refusal still swaps, and is not retried until power-on. */
-	iomfb_opaque_x_reset_h17p(dcp);
-	KUNIT_ASSERT_TRUE(test, iomfb_v27_opaque_x_before_swap(dcp, swap));
-	status = 4;
-	p.cb(dcp, &status, p.cookie);
-	KUNIT_EXPECT_EQ(test, p.swaps, 2U);
-	KUNIT_EXPECT_EQ(test, iomfb_opaque_x_state(dcp), IOMFB_OPAQUE_X_REFUSED);
-	KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->crashed));
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_before_swap(dcp, swap));
-
-	/* Queue pipes and builds without an id never take over the swap. */
-	dcp = v27_opaque_x_dcp(test, "27.2.0", DCP_IOMFB_METHODS_DEFAULT);
-	dcp->test_push = v27_opaque_x_test_push;
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_before_swap(dcp, swap));
-	dcp = v27_opaque_x_dcp(test, "27.0.0", DCP_IOMFB_METHODS_H17G);
-	dcp->test_push = v27_opaque_x_test_push;
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_before_swap(dcp, swap));
-	KUNIT_EXPECT_EQ(test, p.pushes, 2U);
 }
 
 static bool v27_has_format(const u32 *fmts, u32 n, u32 format)
@@ -1713,14 +1571,10 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_opaque_x_property_test),
 	KUNIT_CASE(v27_opaque_x_id_gate_test),
 	KUNIT_CASE(v27_opaque_x_refusal_not_fatal_test),
-	KUNIT_CASE(v27_opaque_x_before_swap_test),
 	KUNIT_CASE(v27_opaque_x_primary_formats_test),
 	KUNIT_CASE(v27_opaque_x_rejects_test),
-	KUNIT_CASE(v27_opaque_x_poweron_reset_test),
 	KUNIT_CASE(v27_opaque_x_queue_path_test),
 	KUNIT_CASE(v27_opaque_x_queue_send_failure_test),
-	KUNIT_CASE(v27_opaque_x_h17g_send_failure_test),
-	KUNIT_CASE(v27_opaque_x_h17g_timeout_test),
 	KUNIT_CASE(v27_rt_bw_short_reply_test),
 	KUNIT_CASE(v27_rt_bw_extended_reply_test),
 	KUNIT_CASE(v27_rt_bw_doorbell_reply_test),

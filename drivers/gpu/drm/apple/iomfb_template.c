@@ -2720,7 +2720,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->afk_power_gen, dcp->afk_power_gen + 1);
 
 #if DCP_FW_H17(DCP_FW_VER)
-	if (iomfb_poweron_resets_opaque_x(dcp))
+	if (dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G)
 		iomfb_opaque_x_reset_h17p(dcp);
 #endif
 
@@ -3902,11 +3902,6 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 
 	if (READ_ONCE(dcp->mode_state.valid) && dcp->connector &&
 	    READ_ONCE(dcp->connector->connected)) {
-#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-		/* A queueless panel sends its opaque-X property first, then swaps. */
-		if (iomfb_v27_opaque_x_before_swap(dcp, do_swap))
-			return;
-#endif
 		/* The CTM reply may arrive after a link loss. Consume the
 		 * external level only here, once the swap can be submitted.
 		 */

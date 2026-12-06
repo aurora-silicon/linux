@@ -1591,10 +1591,6 @@ struct apple_dcp {
 		bool peer_paused;
 		bool backlight_queued;
 		atomic_t opaque_x_state;
-		/* A firmware 27 H17G panel's swap step after its opaque-X property. */
-		dcp_callback_t opaque_x_next;
-		/* Runs opaque_x_next itself when the property gets no reply. */
-		struct delayed_work opaque_x_timeout;
 		struct iomfb_scanout_h17p *scanout;
 		struct iomfb_scanout_h17p *next_scanout;
 		/*
@@ -1749,11 +1745,9 @@ void iomfb_apply_opaque_x_h17p(struct apple_dcp *dcp, dcp_callback_t callback,
 			       void *cookie);
 void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp);
 u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp);
-bool iomfb_v27_opaque_x_before_swap(struct apple_dcp *dcp, dcp_callback_t next);
-bool iomfb_opaque_x_rejects(const struct apple_dcp *dcp, u32 format);
+bool iomfb_opaque_x_rejects(const struct apple_dcp *dcp, u32 old_format,
+			    u32 new_format);
 void iomfb_opaque_x_restarted(struct apple_dcp *dcp);
-void iomfb_opaque_x_cancel(struct apple_dcp *dcp);
-bool iomfb_poweron_resets_opaque_x(const struct apple_dcp *dcp);
 int iomfb_configure_backlight_h17p(struct apple_dcp *dcp, u32 maximum,
 				   bool inherited_valid, u32 inherited,
 				   bool default_valid, u32 default_nits);
@@ -1824,6 +1818,8 @@ bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);
 int iomfb_opaque_x_state(struct apple_dcp *dcp);
 int iomfb_enqueue_opaque_x(struct apple_dcp *dcp);
+void dcp_set_xrgb_alpha(struct apple_dcp *dcp, const struct device_node *np,
+			enum dcp_firmware_version fw_compat);
 #endif
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)

@@ -9385,6 +9385,33 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8132_v27 = {
 	.v27_idle_cache = true,
 };
 
+/*
+ * Which primaries see XRGB's X byte blended as alpha (dcp->xrgb_alpha_only,
+ * dcp->xrgb_x_alpha), from the final method profile and firmware.
+ *
+ * T8142 and T6041 run firmware 27 outside the H17G profile and blend
+ * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
+ * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0 blues
+ * and cyans black on the panel): their primaries offer alpha formats only.
+ * The T6050 panel blends it as alpha too but offers XRGB: the K114s blend
+ * CRC of X = 0 is opaque black (linux#4453). These are the DCPs that send
+ * the opaque-X property (iomfb_v27_opaque_x_id()).
+ */
+VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
+					 const struct device_node *np,
+					 enum dcp_firmware_version fw_compat)
+{
+	dcp->xrgb_alpha_only =
+		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
+		(fw_compat == DCP_FIRMWARE_V_27_0 &&
+		 (of_device_is_compatible(np, "apple,t8142-dcp") ||
+		  of_device_is_compatible(np, "apple,t6041-dcp") ||
+		  of_device_is_compatible(np, "apple,t6041-dcpext")));
+	dcp->xrgb_x_alpha = dcp->xrgb_alpha_only ||
+		(fw_compat == DCP_FIRMWARE_V_27_0 &&
+		 of_device_is_compatible(np, "apple,t6050-dcp"));
+}
+
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
 	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
@@ -9631,23 +9658,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
-	/*
-	 * T8142 and T6041 run firmware 27 outside the H17G profile (above) and blend
-	 * XRGB's fourth byte as straight alpha all the same (on AGX, B8G8R8X8
-	 * leaves PBE Swizzle A at channel 0, storing X = R and turning R = 0
-	 * blues and cyans black on the panel). The T6050 panel does too, but
-	 * offers XRGB: the K114s blend CRC of X = 0 is opaque black
-	 * (linux#4453).
-	 */
-	dcp->xrgb_alpha_only =
-		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
-		(fw_compat == DCP_FIRMWARE_V_27_0 &&
-		 (of_device_is_compatible(dev->of_node, "apple,t8142-dcp") ||
-		  of_device_is_compatible(dev->of_node, "apple,t6041-dcp") ||
-		  of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")));
-	dcp->xrgb_x_alpha = dcp->xrgb_alpha_only ||
-		(fw_compat == DCP_FIRMWARE_V_27_0 &&
-		 of_device_is_compatible(dev->of_node, "apple,t6050-dcp"));
+	dcp_set_xrgb_alpha(dcp, dev->of_node, fw_compat);
 	/*
 	 * A stop needs power words: a static layout, or the device tree's (see
 	 * dcp_s2r_layout_from_dt(), offered by default). A SoC whose static words are only

@@ -438,13 +438,18 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 
 		if (target && dcp_is_ext26(target) && fb && !iomfb_ext26_backing_fresh(target, fb))
 			return -EINVAL;
-		/* XRGB on an alpha-only primary whose firmware refused opaque X. */
-		if (target && fb && plane->type == DRM_PLANE_TYPE_PRIMARY &&
-		    iomfb_opaque_x_rejects(target, fb->format->format)) {
-			drm_dbg_atomic(plane->dev,
-				       "[PLANE:%d] %p4cc refused: firmware keeps X as alpha\n",
-				       plane->base.id, &fb->format->format);
-			return -EINVAL;
+		/* A change to XRGB on an alpha-only primary whose firmware refused opaque X. */
+		if (target && fb && plane->type == DRM_PLANE_TYPE_PRIMARY) {
+			struct drm_plane_state *old =
+				drm_atomic_get_old_plane_state(commit, plane);
+			u32 old_format = old && old->fb ? old->fb->format->format : 0;
+
+			if (iomfb_opaque_x_rejects(target, old_format, fb->format->format)) {
+				drm_warn_once(plane->dev,
+					      "[PLANE:%d] %p4cc refused: firmware keeps X as alpha\n",
+					      plane->base.id, &fb->format->format);
+				return -EINVAL;
+			}
 		}
 		if (target && dcp_is_ext26(target) && fb &&
 		    (plane->type != DRM_PLANE_TYPE_PRIMARY || fb->format->format != DRM_FORMAT_XRGB8888 ||

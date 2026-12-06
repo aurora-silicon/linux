@@ -420,12 +420,15 @@ static void iomfb_opaque_x_release(struct iomfb_transaction *transaction);
  * not send one. The one predicate for the send and for offering XRGB on an
  * alpha-only primary (apple_drv.c): panels only, as on H17P, whose firmware
  * is known to blend X as alpha (dcp->xrgb_x_alpha), on a build whose id is
- * known (iomfb_v27_opaque_x_property()) and whose table names A352.
+ * known (iomfb_v27_opaque_x_property()) and whose table names A352. It is
+ * sent on the IOMFB queue, so a queueless (H17G) pipe has none; no
+ * firmware 27 DCP runs H17G (T8142 takes the default profile there).
  */
 u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp)
 {
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->xrgb_x_alpha ||
 	    !dcp->panel_identity ||
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
 	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
 	    dcp_is_ext26(dcp) || !dcp->v27_methods ||
 	    !dcp->v27_methods[dcpep_pipe_set_352].tag[0])
@@ -434,16 +437,23 @@ u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp)
 }
 
 /*
- * Whether a commit of @format on this DCP's primary must be refused: an
- * alpha-only primary offers XRGB8888 and XBGR8888 only on the strength of
- * the opaque-X property, so once the firmware has refused it they are
- * refused too, and a compositor with an ARGB fallback takes that, as it
- * would from today's alpha-only list.
+ * Whether a primary commit that changes its format from @old_format (0 for
+ * no framebuffer) to @new_format must be refused on this DCP: an alpha-only
+ * primary offers XRGB8888 and XBGR8888 only on the strength of the opaque-X
+ * property, so once the firmware has refused it, a change to them is
+ * refused, and a compositor with an ARGB fallback takes that, as it would
+ * from the alpha-only list. A plane that keeps the format it scans out is
+ * never refused: the refusal only comes after the first present of a power-
+ * on, after the compositor's own test passed, and refusing its next flips
+ * would freeze the display.
  */
-bool iomfb_opaque_x_rejects(const struct apple_dcp *dcp, u32 format)
+bool iomfb_opaque_x_rejects(const struct apple_dcp *dcp, u32 old_format,
+			    u32 new_format)
 {
-	return dcp->xrgb_alpha_only && iomfb_v27_opaque_x_id(dcp) &&
-	       (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XBGR8888) &&
+	return new_format != old_format && dcp->xrgb_alpha_only &&
+	       (new_format == DRM_FORMAT_XRGB8888 ||
+		new_format == DRM_FORMAT_XBGR8888) &&
+	       iomfb_v27_opaque_x_id(dcp) &&
 	       atomic_read(&dcp->iomfb.opaque_x_state) == IOMFB_OPAQUE_X_REFUSED;
 }
 
@@ -733,7 +743,7 @@ static int iomfb_v27_apply_opaque_x(struct apple_dcp *dcp,
 				callback, cookie, true);
 }
 
-/* A send that did not go out is tried again: after the next present or swap. */
+/* A send that did not go out is tried again, after the next present. */
 static void iomfb_v27_opaque_x_send_failed(struct apple_dcp *dcp, int ret)
 {
 	dev_dbg(dcp->dev, "opaque X property send failed: %d, sent again later\n", ret);
@@ -756,73 +766,6 @@ static void iomfb_opaque_x_start(struct apple_dcp *dcp,
 		iomfb_v27_opaque_x_send_failed(dcp, ret);
 }
 
-static void iomfb_v27_opaque_x_chained(struct apple_dcp *dcp, void *out,
-				       void *cookie)
-{
-	dcp_callback_t next;
-
-	iomfb_opaque_x_complete(dcp, out, cookie);
-	/* The reply timeout may have taken the swap step already. */
-	next = xchg(&dcp->iomfb.opaque_x_next, NULL);
-	if (!next)
-		return;
-	cancel_delayed_work(&dcp->iomfb.opaque_x_timeout);
-	next(dcp, NULL, NULL);
-}
-
-/* An H17G panel's A352 must not hold its swap for the flip timeout. */
-#define IOMFB_OPAQUE_X_TIMEOUT_MS	200
-
-static void iomfb_v27_opaque_x_timeout(struct work_struct *work)
-{
-	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp,
-					     iomfb.opaque_x_timeout);
-	dcp_callback_t next = xchg(&dcp->iomfb.opaque_x_next, NULL);
-
-	if (!next)
-		return;
-	if (atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_QUEUED,
-			   IOMFB_OPAQUE_X_REFUSED) == IOMFB_OPAQUE_X_QUEUED)
-		dev_warn(dcp->dev,
-			 "opaque X property %#x: no reply in %u ms; XRGB X stays alpha\n",
-			 iomfb_v27_opaque_x_id(dcp), IOMFB_OPAQUE_X_TIMEOUT_MS);
-	next(dcp, NULL, NULL);
-}
-
-/*
- * A firmware 27 H17G panel has no IOMFB queue to carry the property, so the
- * swap step sends it first, once per power-on or firmware restart, and
- * continues with @next from the reply, or after IOMFB_OPAQUE_X_TIMEOUT_MS
- * without one. Returns true when it took over the step. Queue pipes,
- * including T8142 on firmware 27 (default method profile), send it from
- * iomfb_queue_advance().
- */
-bool iomfb_v27_opaque_x_before_swap(struct apple_dcp *dcp, dcp_callback_t next)
-{
-	int state;
-	int ret;
-
-	if (iomfb_uses_queue(dcp) || !iomfb_v27_opaque_x_id(dcp))
-		return false;
-	state = atomic_read(&dcp->iomfb.opaque_x_state);
-	if (state != IOMFB_OPAQUE_X_WAITING && state != IOMFB_OPAQUE_X_NEEDED)
-		return false;
-	if (atomic_cmpxchg(&dcp->iomfb.opaque_x_state, state,
-			   IOMFB_OPAQUE_X_QUEUED) != state)
-		return false;
-	WRITE_ONCE(dcp->iomfb.opaque_x_next, next);
-	ret = iomfb_v27_apply_opaque_x(dcp, iomfb_v27_opaque_x_chained, NULL);
-	if (ret) {
-		/* Nothing went out: the caller swaps itself. */
-		WRITE_ONCE(dcp->iomfb.opaque_x_next, NULL);
-		iomfb_v27_opaque_x_send_failed(dcp, ret);
-		return false;
-	}
-	mod_delayed_work(system_dfl_wq, &dcp->iomfb.opaque_x_timeout,
-			 msecs_to_jiffies(IOMFB_OPAQUE_X_TIMEOUT_MS));
-	return true;
-}
-
 static void iomfb_opaque_x_release(struct iomfb_transaction *transaction)
 {
 	kfree(container_of(transaction, struct iomfb_opaque_x_transaction,
@@ -838,31 +781,12 @@ void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp)
  * The firmware was restarted or the pipe powered on outside
  * iomfb_poweron() (warm restart, sleep wake, DPMS on the running
  * firmware): the property it had is gone, so it is sent again. A send
- * still out is left to its reply or timeout, which then no longer moves
- * the state (iomfb_opaque_x_complete()).
+ * still out is left to its reply, which then no longer moves the state
+ * (iomfb_opaque_x_complete()).
  */
 void iomfb_opaque_x_restarted(struct apple_dcp *dcp)
 {
 	iomfb_opaque_x_reset_h17p(dcp);
-}
-
-/* No reply timeout outlives the DCP. */
-void iomfb_opaque_x_cancel(struct apple_dcp *dcp)
-{
-	/* Set up by iomfb_queue_init(); a DCP stopped before it has none. */
-	if (dcp->iomfb.opaque_x_timeout.work.func)
-		cancel_delayed_work_sync(&dcp->iomfb.opaque_x_timeout);
-	WRITE_ONCE(dcp->iomfb.opaque_x_next, NULL);
-}
-
-/*
- * Whether iomfb_poweron() sends the opaque-X property again: every H17
- * pipe but an H17G one on H17P firmware, which never sends it.
- */
-bool iomfb_poweron_resets_opaque_x(const struct apple_dcp *dcp)
-{
-	return dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17G ||
-	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 }
 
 #if IS_ENABLED(CONFIG_KUNIT)
@@ -978,7 +902,6 @@ void iomfb_queue_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&dcp->iomfb.timeout, iomfb_queue_timeout);
 	INIT_DELAYED_WORK(&dcp->iomfb.backlight_retry, iomfb_backlight_retry);
 	INIT_DELAYED_WORK(&dcp->iomfb.edr_tick, iomfb_edr_tick);
-	INIT_DELAYED_WORK(&dcp->iomfb.opaque_x_timeout, iomfb_v27_opaque_x_timeout);
 	init_waitqueue_head(&dcp->channels_idle_wq);
 	spin_lock_init(&dcp->v27_idle_lock);
 	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, iomfb_v27_idle_cache_work);
@@ -1027,8 +950,6 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 	struct iomfb_callback *item;
 	unsigned long flags;
 
-	/* H17G panels have no queue, but may have an opaque-X reply timeout. */
-	iomfb_opaque_x_cancel(dcp);
 	if (!iomfb_uses_queue(dcp))
 		return;
 
@@ -2423,13 +2344,7 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 		dma_wmb();
 	ret = dcp_send_message_ret(dcp, IOMFB_ENDPOINT,
 				       dcpep_msg(context, data_len, offset));
-	/*
-	 * H17G has no queue, but its opaque-X send must not leave a slot that
-	 * a late ack could run (iomfb_v27_opaque_x_before_swap()).
-	 */
-	if (ret && unwind_on_err &&
-	    (iomfb_uses_queue(dcp) ||
-	     dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G) &&
+	if (ret && unwind_on_err && iomfb_uses_queue(dcp) &&
 	    ch->depth == depth + 1) {
 		ch->callbacks[depth] = NULL;
 		ch->cookies[depth] = NULL;
