@@ -310,6 +310,7 @@ struct macsmc_fan_test {
 	u8 ftst;
 	struct apple_smc_key_info fbad_info;
 	u8 fbad[4];
+	size_t fbad_short_read;
 	int fbad_reads;
 	int writes;
 	int ftst_writes;
@@ -345,6 +346,8 @@ static int fan_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 			return -EIO;
 		if (size > sizeof(t->fbad))
 			return -EINVAL;
+		if (t->fbad_short_read)
+			size = min(size, t->fbad_short_read);
 		memcpy(buf, t->fbad, size);
 		return size;
 	}
@@ -1299,6 +1302,14 @@ static void macsmc_fan_test_fault_mask(struct kunit *test)
 	t->fbad_info.type_code = SMC_KEY(si32);
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
 	KUNIT_EXPECT_EQ(test, t->fbad_reads, ARRAY_SIZE(valid) + 1);
+
+	t->fbad_info.type_code = SMC_KEY(hex_);
+	t->fbad_info.size = 4;
+	t->fbad[0] = 0x02;
+	t->fbad[1] = 0x81;
+	t->fbad_short_read = 2;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_fault_mask(&t->smc), 0);
+	KUNIT_EXPECT_EQ(test, t->fbad_reads, ARRAY_SIZE(valid) + 2);
 }
 
 static struct kunit_case macsmc_fan_test_cases[] = {
