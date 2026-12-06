@@ -1735,6 +1735,8 @@ static int centauri_t6050_pm_notify(struct notifier_block *nb,
 
 static struct notifier_block cen_pm_nb = {
 	.notifier_call = centauri_t6050_pm_notify,
+	/* Let the PCIe host invalidate its previous warm reset first. */
+	.priority = -1,
 };
 
 static const struct dev_pm_ops centauri_t6050_pm_ops = {

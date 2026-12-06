@@ -34,6 +34,7 @@ OMISSIONS = {
     'missing-owner-arena': ('owner', ' || rw->arena'),
 }
 EDITS = {
+    'unordered-pm-notifier': ('.priority = -1,', '.priority = 0,'),
     'host-reset-reused': ('force_recycle || reset_used ||',
                           'force_recycle || (false && reset_used) ||'),
     'host-reset-not-recorded': ('\tmutex_lock(&cen_recovery_lock);\n'
@@ -96,6 +97,8 @@ def generate(sources, mutation):
         'centauri_t6050_remove', 'centauri_t6050_rewake_teardown',
         'centauri_t6050_link_active', 'centauri_t6050_rewake_worker',
         'centauri_t6050_pm_notify')]
+    start = source.index('static struct notifier_block cen_pm_nb = {')
+    chunks.append(source[start:source.index('};', start) + 2])
     fixture = Path(__file__).with_suffix('.c').read_text()
     marker = '/* ACTUAL_FUNCTIONS */'
     if fixture.count(marker) != 1:

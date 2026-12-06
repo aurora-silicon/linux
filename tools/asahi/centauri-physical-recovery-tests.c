@@ -71,7 +71,10 @@ struct centauri_t6050_rewake {
 	bool host_reset_used;
  const struct apple_centauri_sleep_ops *ops;
 };
-struct notifier_block { int unused; };
+struct notifier_block {
+	int (*notifier_call)(struct notifier_block *, unsigned long, void *);
+	int priority;
+};
 struct centauri_t6050_irqs { struct pci_dev *pdev; int count; };
 struct centauri_t6050 {
  struct pci_dev *pdev;
@@ -506,18 +509,20 @@ static void next_recovery(bool used)
 
 static void test_host_reset_used_once(void)
 {
-	struct notifier_block nb = {};
-
 	recycle_ret = 0;
 	can_recycle_val = true;
 	next_recovery(false);
 	assert(!recycles && owner.host_reset_used);
 	next_recovery(owner.host_reset_used);
 	assert(recycles == 1 && owner.host_reset_used);
+	/* A veto at the host's default priority can leave warm_done set. */
+	if (cen_pm_nb.priority >= 0)
+		cen_pm_nb.notifier_call(&cen_pm_nb, PM_SUSPEND_PREPARE, NULL);
+	assert(warm_done && owner.host_reset_used);
 	/* Only the next suspend makes the host's next reset unused. */
-	centauri_t6050_pm_notify(&nb, PM_POST_SUSPEND, NULL);
+	cen_pm_nb.notifier_call(&cen_pm_nb, PM_POST_SUSPEND, NULL);
 	assert(owner.host_reset_used);
-	centauri_t6050_pm_notify(&nb, PM_SUSPEND_PREPARE, NULL);
+	cen_pm_nb.notifier_call(&cen_pm_nb, PM_SUSPEND_PREPARE, NULL);
 	assert(!owner.host_reset_used);
 	next_recovery(owner.host_reset_used);
 	assert(!recycles && owner.host_reset_used);
