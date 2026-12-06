@@ -27,6 +27,7 @@ properties:
               - apple,t6050-dcp
               - apple,t8140-dcp
               - apple,t8142-dcp
+              - apple,t8152-dcp
           - const: apple,dcp
       - items:
           - enum:
@@ -791,7 +792,8 @@ allOf:
           compatible:
             contains:
               enum: ['apple,t6050-dcp', 'apple,t6050-dcpext',
-                     'apple,t8142-dcp', 'apple,t8142-dcpext']
+                     'apple,t8142-dcp', 'apple,t8142-dcpext',
+                     'apple,t8152-dcp']
     then:
       properties:
         clocks:
@@ -862,7 +864,8 @@ allOf:
         compatible:
           contains:
             enum: ['apple,t8140-dcp', 'apple,t8140-dcpext',
-                   'apple,t6050-dcp', 'apple,t6050-dcpext']
+                   'apple,t6050-dcp', 'apple,t6050-dcpext',
+                   'apple,t8152-dcp']
     then:
       properties:
         resets: false

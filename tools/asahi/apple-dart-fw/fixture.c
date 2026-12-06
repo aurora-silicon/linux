@@ -30,7 +30,7 @@ typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;typedef uint64_t ph
 #define IS_ERR(x) ((uintptr_t)(x)>=(uintptr_t)-4095)
 #define PTR_ERR(x) ((intptr_t)(x))
 struct apple_dart_stream_map;struct iommu_domain;
-struct apple_dart_hw {int fmt;unsigned tcr_4level,ttbr_count;int(*invalidate_tlb)(struct apple_dart_stream_map*);};
+struct apple_dart_hw {int fmt;unsigned tcr_4level,ttbr_count;bool gen3;int(*invalidate_tlb)(struct apple_dart_stream_map*);};
 #define DART_MAX_TTBR 4
 #define DART_MAX_ROOT_ENTRIES 2048
 #define U64_MAX UINT64_MAX
@@ -163,6 +163,8 @@ static void apple_dart_v27_client_remove(struct apple_dart_stream_map *map)
 		abort();
 }
 #define dev_info(d,...) ((void)0)
+static int gen3_invalidates;
+static int gen3_stub_invalidate_tlb(struct apple_dart_stream_map*m){(void)m;gen3_invalidates++;return 0;}
 /* PRODUCTION */
 #define IOMMU_RESV_DIRECT 1
 #define IOMMU_RESV_DIRECT_RELAXABLE 2
@@ -305,6 +307,15 @@ int main(int argc,char**argv){
   if(!strcmp(c,"invalidate-error"))command_error=-ETIMEDOUT;
   assert(apple_dart_fw_invalidate(&stream,base,base+2*span-1)==(command_error?-ETIMEDOUT:0));
   assert(commands==1&&command_start[0]==base+span&&command_end[0]==base+2*span-1);
+ }
+ else if(!strcmp(c,"retire-gen3")){
+  /* Retiring a locked Gen3 fw_mirror root dispatches via hw->invalidate_tlb
+   * and must never issue T8110 TLB_CMD range commands. */
+  root[0]=0x1401;root[1]=shadow[1]=0x801;d.locked_window[0]=1ULL<<40;d.locked_fw[0][0]=NULL;d.version=0x0300;d.fw_handoff=0;d.fw_mirror=1;hw.gen3=true;hw.invalidate_tlb=gen3_stub_invalidate_tlb;
+  struct apple_dart_stream_map stream={.dart=&d,.sidmap={1}};
+  assert(apple_dart_hw_unmap_locked_ttbr(&stream,0)==0);
+  assert(!d.locked_ttbr[0][0]&&root[0]==0x1401&&!root[1]&&!shadow[1]);
+  assert(commands==0&&gen3_invalidates==1);
  }
  else if(!strncmp(c,"retire-",7)){
   /* A TLB timeout while retiring a root keeps the domain's page tables,
