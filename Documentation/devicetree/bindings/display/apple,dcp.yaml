@@ -400,6 +400,16 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Native PMP supplier, independent of the report request entry.
 
+  apple,t8132-dcp-firmware-ready:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+    description:
+      Set to 1 by the boot loader once it has handed a T8132 internal display
+      coprocessor over running, with its firmware memory reserved (and, on
+      firmware 27, its firmware clocks published). Without it the kernel falls
+      back to the 26.6.2 firmware-version check for older boot loaders; a value
+      of 0 leaves the coprocessor alone.
+
   apple,t8132-dcpext-firmware-ready:
     $ref: /schemas/types.yaml#/definitions/uint32
     enum: [0, 1]

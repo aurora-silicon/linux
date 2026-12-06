@@ -7,13 +7,13 @@
 //! clear values, and USC program offsets change. The remaining ~230 register
 //! entries and command fields stay identical.
 //!
-//! Each M5 render pair owns one heap-backed [`TemplateSlot`] holding the static
-//! [`Key`], golden encoded TA and fragment command buffers, precomputed byte
-//! offsets of every dynamic register value, and per-ring-slot template
-//! generation tracking. A new template enters [`State::Pending`] and is
-//! admitted only after the next matching render verifies byte-for-byte against
-//! a full encoding in cached RAM; any mismatch permanently rejects that key
-//! until the key changes.
+//! Each M5 render pair owns one heap-backed [`TemplateSlot`] caching up to
+//! [`TEMPLATE_CACHE_ENTRIES`] static [`Key`]s, golden encoded TA and fragment
+//! command buffers, precomputed byte offsets of every dynamic register value,
+//! and per-ring-slot template generation tracking. A new template enters
+//! [`State::Pending`] and is admitted only after the next matching render
+//! verifies byte-for-byte against a full encoding in cached RAM; any mismatch
+//! permanently rejects that key while it remains cached.
 //!
 //! Firmware command storage on M5 is mapped write-combined, so this module
 //! never reads from `storage`: full encodes and pending verifications run in
@@ -43,6 +43,16 @@ use super::render_tail;
 
 /// Maximum descriptor slots in an M5 render pair's ring (`memory::RECORDS_MAX`).
 pub(crate) const RING_SLOTS_MAX: usize = 64;
+
+/// Maximum distinct render-pass templates lazily cached per M5 render pair.
+///
+/// Complex multi-pass frames (GTA V / DX12 deferred + shadow + RT + post-FX)
+/// cycle through 60-120+ distinct passes per frame; entries are allocated
+/// lazily on first miss via `KVBox<TemplateEntry>` so small workloads pay only
+/// for the passes they actually use while 128-entry LRU eliminates thrashing.
+pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 128;
+
+const _: () = assert!(TEMPLATE_CACHE_ENTRIES == 128);
 
 const PROGRAM_AREA: usize = 0x700;
 const REGISTER_BYTES: usize = 12;
@@ -106,6 +116,52 @@ struct Key {
 }
 
 impl Key {
+    /// Fast invariant fingerprint over a subset of keyed fields used to
+    /// pre-filter multi-entry template lookups before running full [`Self::matches`].
+    ///
+    /// Every field mixed here is checked verbatim by [`Self::matches`], so two
+    /// matching renders are guaranteed to produce identical tags.
+    #[inline]
+    fn quick_tag(
+        args: &RenderArgs<'_>,
+        controls: &M5RenderControls,
+        inputs: &M5RenderCommandInputs,
+    ) -> u64 {
+        const MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(MUL);
+        let p = args.pass;
+        let f = &inputs.fragment;
+        let mut h = (u64::from(p.width) << 32) | u64::from(p.height);
+        h = mix(
+            h,
+            (u64::from(p.layers) << 48)
+                | (u64::from(p.samples_log2) << 40)
+                | (u64::from(p.sample_size) << 32)
+                | (u64::from(f.short_partial_programs) << 24)
+                | (u64::from(f.resolved_tail_value.is_some()) << 16)
+                | (u64::from(p.process_empty_tiles) << 8)
+                | u64::from(p.shader_writes_memory),
+        );
+        h = mix(h, p.msaa_control);
+        h = mix(h, p.zls_control);
+        h = mix(h, p.usc_base);
+        h = mix(
+            h,
+            (u64::from(p.bg.rsrc_spec) << 32) | u64::from(p.eot_rsrc_spec),
+        );
+        h = mix(h, core::ptr::from_ref(controls.board) as usize as u64);
+        h = mix(h, controls.fragment_tile_flags);
+        h = mix(h, controls.store_pipeline_2_bind);
+        h = mix(h, f.depth_va);
+        h = mix(h, f.stencil_va);
+        h = mix(h, f.binding_pairs[0][0]);
+        h = mix(h, f.binding_pairs[0][1]);
+        h = mix(h, f.binding_pairs[18][0]);
+        h = mix(h, f.binding_pairs[21][0]);
+        h = mix(h, u64::from(f.tile_count));
+        h ^ (h >> 33)
+    }
+
     #[inline(never)]
     fn matches(
         &self,
@@ -1137,60 +1193,94 @@ struct FragOffsets {
     partial: Option<PartialOffsets>,
 }
 
-fn find_val_offset(entries: &[RegisterWrite], base: u32, reg: u32, nth: usize) -> Option<u16> {
-    let idx = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| w.reg == reg)
-        .nth(nth)?
-        .0;
+#[inline(always)]
+fn reg_val_offset(base: u32, idx: usize) -> Option<u16> {
     let byte_off = (base as usize).checked_add(idx * REGISTER_BYTES + 4)?;
     u16::try_from(byte_off).ok()
+}
+
+#[inline(always)]
+fn set_first(slot: &mut Option<u16>, base: u32, idx: usize) -> Option<()> {
+    if slot.is_none() {
+        *slot = Some(reg_val_offset(base, idx)?);
+    }
+    Some(())
 }
 
 impl TaOffsets {
     fn discover(entries: &[RegisterWrite]) -> Option<Self> {
         let base = M5_TA_PROGRAM_OFFSET;
+        let mut tilemap_0 = None;
+        let mut tilemap_1 = None;
+        let mut heapmeta_0 = None;
+        let mut heapmeta_1 = None;
+        let mut deflake_stream_0 = None;
+        let mut deflake_stream_1 = None;
+        let mut deflake_stream_2 = None;
+        let mut deflake_aux_0 = None;
+        let mut deflake_aux_1 = None;
+        let mut deflake = None;
+        let mut vdm = None;
+        let mut layermeta_0 = None;
+        let mut layermeta_1 = None;
+        let mut pm_scratch_0 = None;
+        let mut pm_scratch_1 = None;
+        let mut pm_metric = None;
+        let mut ids_0 = None;
+        let mut ids_1 = None;
+        let mut ids_2 = None;
+        let mut key_0 = None;
+        let mut key_1 = None;
+        let mut key_2 = None;
+        let mut ta_status = None;
+
+        for (idx, w) in entries.iter().enumerate() {
+            match w.reg {
+                0x1c039 => set_first(&mut tilemap_0, base, idx)?,
+                0x1c9c8 => set_first(&mut tilemap_1, base, idx)?,
+                0x1c031 => set_first(&mut heapmeta_0, base, idx)?,
+                0x1c9c0 => set_first(&mut heapmeta_1, base, idx)?,
+                0x10111 => set_first(&mut deflake_stream_0, base, idx)?,
+                0x1c9b0 => set_first(&mut deflake_stream_1, base, idx)?,
+                0x1c880 => {
+                    if vdm.is_none() {
+                        vdm = Some(reg_val_offset(base, idx)?);
+                    } else if deflake_stream_2.is_none() {
+                        deflake_stream_2 = Some(reg_val_offset(base, idx)?);
+                    }
+                }
+                0x10119 => set_first(&mut deflake_aux_0, base, idx)?,
+                0x1c9b8 => set_first(&mut deflake_aux_1, base, idx)?,
+                0x1c950 => set_first(&mut deflake, base, idx)?,
+                0x1c079 => set_first(&mut layermeta_0, base, idx)?,
+                0x1c9d8 => set_first(&mut layermeta_1, base, idx)?,
+                0x1ca30 => set_first(&mut pm_scratch_0, base, idx)?,
+                0x16c39 => set_first(&mut pm_scratch_1, base, idx)?,
+                0x1c910 => set_first(&mut pm_metric, base, idx)?,
+                0x1ca10 => set_first(&mut ids_0, base, idx)?,
+                0x014a1 => set_first(&mut ids_1, base, idx)?,
+                0x0a349 => set_first(&mut ids_2, base, idx)?,
+                0x10209 => set_first(&mut key_0, base, idx)?,
+                0x1c9f0 => set_first(&mut key_1, base, idx)?,
+                0x14320 => set_first(&mut key_2, base, idx)?,
+                0x14318 => set_first(&mut ta_status, base, idx)?,
+                _ => {}
+            }
+        }
+
         Some(Self {
-            tilemap: [
-                find_val_offset(entries, base, 0x1c039, 0)?,
-                find_val_offset(entries, base, 0x1c9c8, 0)?,
-            ],
-            heapmeta: [
-                find_val_offset(entries, base, 0x1c031, 0)?,
-                find_val_offset(entries, base, 0x1c9c0, 0)?,
-            ],
-            deflake_stream: [
-                find_val_offset(entries, base, 0x10111, 0)?,
-                find_val_offset(entries, base, 0x1c9b0, 0)?,
-                find_val_offset(entries, base, 0x1c880, 1)?,
-            ],
-            deflake_aux: [
-                find_val_offset(entries, base, 0x10119, 0)?,
-                find_val_offset(entries, base, 0x1c9b8, 0)?,
-            ],
-            deflake: find_val_offset(entries, base, 0x1c950, 0)?,
-            vdm: find_val_offset(entries, base, 0x1c880, 0)?,
-            layermeta: [
-                find_val_offset(entries, base, 0x1c079, 0)?,
-                find_val_offset(entries, base, 0x1c9d8, 0)?,
-            ],
-            pm_scratch: [
-                find_val_offset(entries, base, 0x1ca30, 0)?,
-                find_val_offset(entries, base, 0x16c39, 0)?,
-            ],
-            pm_metric: find_val_offset(entries, base, 0x1c910, 0)?,
-            ids: [
-                find_val_offset(entries, base, 0x1ca10, 0)?,
-                find_val_offset(entries, base, 0x014a1, 0)?,
-                find_val_offset(entries, base, 0x0a349, 0)?,
-            ],
-            key: [
-                find_val_offset(entries, base, 0x10209, 0)?,
-                find_val_offset(entries, base, 0x1c9f0, 0)?,
-                find_val_offset(entries, base, 0x14320, 0)?,
-            ],
-            ta_status: find_val_offset(entries, base, 0x14318, 0)?,
+            tilemap: [tilemap_0?, tilemap_1?],
+            heapmeta: [heapmeta_0?, heapmeta_1?],
+            deflake_stream: [deflake_stream_0?, deflake_stream_1?, deflake_stream_2?],
+            deflake_aux: [deflake_aux_0?, deflake_aux_1?],
+            deflake: deflake?,
+            vdm: vdm?,
+            layermeta: [layermeta_0?, layermeta_1?],
+            pm_scratch: [pm_scratch_0?, pm_scratch_1?],
+            pm_metric: pm_metric?,
+            ids: [ids_0?, ids_1?, ids_2?],
+            key: [key_0?, key_1?, key_2?],
+            ta_status: ta_status?,
         })
     }
 }
@@ -1205,43 +1295,105 @@ impl FragOffsets {
             let sb = M5_3D_PROGRAM_OFFSETS[1];
             let rb = M5_3D_PROGRAM_OFFSETS[2];
             let lb = M5_3D_PROGRAM_OFFSETS[3];
+            let (mut store_eot_va, mut store_pipeline_2) = (None, None);
+            for (idx, w) in workspace.store.iter().enumerate() {
+                match w.reg {
+                    0x15381 => set_first(&mut store_eot_va, sb, idx)?,
+                    0x153b9 => set_first(&mut store_pipeline_2, sb, idx)?,
+                    _ => {}
+                }
+            }
+            let (mut resume_eot_va, mut resume_pipeline_2, mut resume_bg_va, mut resume_stencil) =
+                (None, None, None, None);
+            for (idx, w) in workspace.resume.iter().enumerate() {
+                match w.reg {
+                    0x15381 => set_first(&mut resume_eot_va, rb, idx)?,
+                    0x153b9 => set_first(&mut resume_pipeline_2, rb, idx)?,
+                    0x15371 => set_first(&mut resume_bg_va, rb, idx)?,
+                    0x15309 => set_first(&mut resume_stencil, rb, idx)?,
+                    _ => {}
+                }
+            }
+            let (mut load_bg_va, mut load_stencil, mut load_pipeline_2) = (None, None, None);
+            for (idx, w) in workspace.load.iter().enumerate() {
+                match w.reg {
+                    0x15371 => set_first(&mut load_bg_va, lb, idx)?,
+                    0x15309 => set_first(&mut load_stencil, lb, idx)?,
+                    0x153b9 => set_first(&mut load_pipeline_2, lb, idx)?,
+                    _ => {}
+                }
+            }
             Some(PartialOffsets {
-                store_eot_va: find_val_offset(&workspace.store, sb, 0x15381, 0)?,
-                store_pipeline_2: find_val_offset(&workspace.store, sb, 0x153b9, 0)?,
-                resume_eot_va: find_val_offset(&workspace.resume, rb, 0x15381, 0)?,
-                resume_pipeline_2: find_val_offset(&workspace.resume, rb, 0x153b9, 0)?,
-                resume_bg_va: find_val_offset(&workspace.resume, rb, 0x15371, 0)?,
-                resume_stencil: find_val_offset(&workspace.resume, rb, 0x15309, 0)?,
-                load_bg_va: find_val_offset(&workspace.load, lb, 0x15371, 0)?,
-                load_stencil: find_val_offset(&workspace.load, lb, 0x15309, 0)?,
-                load_pipeline_2: find_val_offset(&workspace.load, lb, 0x153b9, 0)?,
+                store_eot_va: store_eot_va?,
+                store_pipeline_2: store_pipeline_2?,
+                resume_eot_va: resume_eot_va?,
+                resume_pipeline_2: resume_pipeline_2?,
+                resume_bg_va: resume_bg_va?,
+                resume_stencil: resume_stencil?,
+                load_bg_va: load_bg_va?,
+                load_stencil: load_stencil?,
+                load_pipeline_2: load_pipeline_2?,
             })
         };
+
+        let mut eot_va = None;
+        let mut store_pipeline_2 = None;
+        let mut bg_va = None;
+        let mut heapmeta = None;
+        let mut depth_clear = None;
+        let mut stencil_clear = None;
+        let mut occlusion = None;
+        let mut tilemap = None;
+        let mut layermeta = None;
+        let mut aux_fb_0 = None;
+        let mut aux_fb_1 = None;
+        let mut ids_0 = None;
+        let mut ids_1 = None;
+        let mut ids_2 = None;
+        let mut pm_scratch = None;
+        let mut key_0 = None;
+        let mut key_1 = None;
+        let mut frag_status = None;
+
+        for (idx, w) in m.iter().enumerate() {
+            match w.reg {
+                0x15381 => set_first(&mut eot_va, mb, idx)?,
+                0x153b9 => set_first(&mut store_pipeline_2, mb, idx)?,
+                0x15371 => set_first(&mut bg_va, mb, idx)?,
+                0x16098 => set_first(&mut heapmeta, mb, idx)?,
+                0x15301 => set_first(&mut depth_clear, mb, idx)?,
+                0x15309 => set_first(&mut stencil_clear, mb, idx)?,
+                0x15311 => set_first(&mut occlusion, mb, idx)?,
+                0x16429 => set_first(&mut tilemap, mb, idx)?,
+                0x16060 => set_first(&mut layermeta, mb, idx)?,
+                0x16461 => set_first(&mut aux_fb_0, mb, idx)?,
+                0x16090 => set_first(&mut aux_fb_1, mb, idx)?,
+                0x160e0 => set_first(&mut ids_0, mb, idx)?,
+                0x01499 => set_first(&mut ids_1, mb, idx)?,
+                0x0a341 => set_first(&mut ids_2, mb, idx)?,
+                0x1ca28 => set_first(&mut pm_scratch, mb, idx)?,
+                0x10211 => set_first(&mut key_0, mb, idx)?,
+                0x10420 => set_first(&mut key_1, mb, idx)?,
+                0x14080 => set_first(&mut frag_status, mb, idx)?,
+                _ => {}
+            }
+        }
+
         Some(Self {
-            eot_va: find_val_offset(m, mb, 0x15381, 0)?,
-            store_pipeline_2: find_val_offset(m, mb, 0x153b9, 0)?,
-            bg_va: find_val_offset(m, mb, 0x15371, 0)?,
-            heapmeta: find_val_offset(m, mb, 0x16098, 0)?,
-            depth_clear: find_val_offset(m, mb, 0x15301, 0)?,
-            stencil_clear: find_val_offset(m, mb, 0x15309, 0)?,
-            occlusion: find_val_offset(m, mb, 0x15311, 0)?,
-            tilemap: find_val_offset(m, mb, 0x16429, 0)?,
-            layermeta: find_val_offset(m, mb, 0x16060, 0)?,
-            aux_fb: [
-                find_val_offset(m, mb, 0x16461, 0)?,
-                find_val_offset(m, mb, 0x16090, 0)?,
-            ],
-            ids: [
-                find_val_offset(m, mb, 0x160e0, 0)?,
-                find_val_offset(m, mb, 0x01499, 0)?,
-                find_val_offset(m, mb, 0x0a341, 0)?,
-            ],
-            pm_scratch: find_val_offset(m, mb, 0x1ca28, 0)?,
-            key: [
-                find_val_offset(m, mb, 0x10211, 0)?,
-                find_val_offset(m, mb, 0x10420, 0)?,
-            ],
-            frag_status: find_val_offset(m, mb, 0x14080, 0)?,
+            eot_va: eot_va?,
+            store_pipeline_2: store_pipeline_2?,
+            bg_va: bg_va?,
+            heapmeta: heapmeta?,
+            depth_clear: depth_clear?,
+            stencil_clear: stencil_clear?,
+            occlusion: occlusion?,
+            tilemap: tilemap?,
+            layermeta: layermeta?,
+            aux_fb: [aux_fb_0?, aux_fb_1?],
+            ids: [ids_0?, ids_1?, ids_2?],
+            pm_scratch: pm_scratch?,
+            key: [key_0?, key_1?],
+            frag_status: frag_status?,
             partial,
         })
     }
@@ -1262,28 +1414,23 @@ fn put64(out: &mut [u8], offset: usize, value: u64) {
     out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-/// Heap-backed template state for one M5 render pair.
-pub(crate) struct TemplateSlot {
+struct TemplateEntry {
     state: State,
     generation: u64,
+    last_used: u64,
     key: MaybeUninit<Key>,
     ta_off: MaybeUninit<TaOffsets>,
     frag_off: MaybeUninit<FragOffsets>,
     register_counts: [u16; 5],
     kick_flags: StageKickFlags,
     common26: bool,
-    slot_gen: [u64; RING_SLOTS_MAX],
     ta: [u8; M5_TA_COMMAND_BYTES],
     fragment: [u8; M5_3D_COMMAND_BYTES],
-    verify_ta: [u8; M5_TA_COMMAND_BYTES],
-    verify_fragment: [u8; M5_3D_COMMAND_BYTES],
 }
 
-impl TemplateSlot {
-    /// Allocates an empty heap-backed template slot without placing command
-    /// buffers on the submit stack.
-    pub(crate) fn new_box() -> Result<KBox<Self>> {
-        let mut storage = KBox::<Self>::new_uninit(GFP_KERNEL)?;
+impl TemplateEntry {
+    fn new_box() -> Result<KVBox<Self>> {
+        let mut storage = KVBox::<Self>::new_uninit(GFP_KERNEL)?;
         // SAFETY: Zero all byte buffers and integer metadata, then explicitly
         // initialize the non-Zeroable `State` enum.
         unsafe {
@@ -1296,6 +1443,8 @@ impl TemplateSlot {
 
     fn capture(
         &mut self,
+        generation: u64,
+        last_used: u64,
         args: &RenderArgs<'_>,
         controls: &M5RenderControls,
         extra: TaExtra,
@@ -1324,9 +1473,146 @@ impl TemplateSlot {
         self.register_counts = encoded.register_counts;
         self.kick_flags = encoded.kick_flags;
         self.common26 = controls.board.graph.is_common26();
-        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation = generation;
+        self.last_used = last_used;
         self.state = State::Pending;
         true
+    }
+}
+
+/// Heap-backed multi-entry template cache for one M5 render pair.
+pub(crate) struct TemplateSlot {
+    next_generation: u64,
+    use_clock: u64,
+    last_hit: u8,
+    occupied_mask: u128,
+    tags: [u64; TEMPLATE_CACHE_ENTRIES],
+    slot_gen: [u64; RING_SLOTS_MAX],
+    verify_ta: [u8; M5_TA_COMMAND_BYTES],
+    verify_fragment: [u8; M5_3D_COMMAND_BYTES],
+    entries: [Option<KVBox<TemplateEntry>>; TEMPLATE_CACHE_ENTRIES],
+}
+
+impl TemplateSlot {
+    /// Allocates an empty heap-backed template cache without placing command
+    /// buffers on the submit stack or eagerly allocating unused entry slots.
+    pub(crate) fn new_box() -> Result<KVBox<Self>> {
+        let mut storage = KVBox::<Self>::new_uninit(GFP_KERNEL)?;
+        // SAFETY: Zero scalar fields and verify buffers, then initialize `entries`
+        // to `None` explicitly without relying on Option niche bit-patterns.
+        unsafe {
+            let ptr = storage.as_mut_ptr();
+            core::ptr::write_bytes(ptr, 0, 1);
+            core::ptr::addr_of_mut!((*ptr).entries)
+                .write([const { None }; TEMPLATE_CACHE_ENTRIES]);
+            Ok(storage.assume_init())
+        }
+    }
+
+    #[inline]
+    fn bump_clock(&mut self) -> u64 {
+        self.use_clock = self.use_clock.wrapping_add(1).max(1);
+        self.use_clock
+    }
+
+    #[inline]
+    fn next_gen(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    #[inline]
+    fn clear_entry(&mut self, idx: usize) {
+        if let Some(entry) = self.entries[idx].as_deref_mut() {
+            entry.state = State::Empty;
+            entry.generation = 0;
+            entry.last_used = 0;
+        }
+        self.occupied_mask &= !(1u128 << idx);
+        self.tags[idx] = 0;
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        tag: u64,
+        args: &RenderArgs<'_>,
+        controls: &M5RenderControls,
+        extra: TaExtra,
+        dispatch: FragmentDispatch,
+        inputs: &M5RenderCommandInputs,
+    ) -> Option<usize> {
+        let last = usize::from(self.last_hit);
+        if (self.occupied_mask & (1u128 << last)) != 0 && self.tags[last] == tag {
+            if let Some(entry) = self.entries[last].as_deref() {
+                // SAFETY: `key` is initialized whenever bit `last` is set in `occupied_mask`.
+                if unsafe {
+                    entry
+                        .key
+                        .assume_init_ref()
+                        .matches(args, controls, extra, dispatch, inputs)
+                } {
+                    return Some(last);
+                }
+            }
+        }
+        let mut mask = self.occupied_mask & !(1u128 << last);
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.tags[idx] == tag {
+                if let Some(entry) = self.entries[idx].as_deref() {
+                    // SAFETY: `key` is initialized whenever bit `idx` is set in `occupied_mask`.
+                    if unsafe {
+                        entry
+                            .key
+                            .assume_init_ref()
+                            .matches(args, controls, extra, dispatch, inputs)
+                    } {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn select_victim(&mut self) -> Option<usize> {
+        let valid = if TEMPLATE_CACHE_ENTRIES == 128 {
+            u128::MAX
+        } else {
+            (1u128 << TEMPLATE_CACHE_ENTRIES) - 1
+        };
+        let free = !self.occupied_mask & valid;
+        if free != 0 {
+            let mut f = free;
+            while f != 0 {
+                let idx = f.trailing_zeros() as usize;
+                f &= f - 1;
+                if self.entries[idx].is_some() {
+                    return Some(idx);
+                }
+            }
+            let idx = free.trailing_zeros() as usize;
+            if let Ok(boxed) = TemplateEntry::new_box() {
+                self.entries[idx] = Some(boxed);
+                return Some(idx);
+            }
+        }
+        let mut victim = None;
+        let mut oldest = u64::MAX;
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(entry) = self.entries[idx].as_deref() {
+                if entry.last_used <= oldest {
+                    oldest = entry.last_used;
+                    victim = Some(idx);
+                }
+            }
+        }
+        victim
     }
 
     /// Patches per-render fields into `ta` and `frag` using write-only stores
@@ -1602,176 +1888,222 @@ pub(crate) fn encode(
     }
     let (ta_storage, frag_storage) = split_storage(storage)?;
     let slot = args.ordinal as usize % records;
-    let key_matches = template.state != State::Empty
-        // SAFETY: `key` is initialized whenever `state != State::Empty`.
-        && unsafe {
-            template
-                .key
-                .assume_init_ref()
-                .matches(args, controls, extra, dispatch, inputs)
-        };
+    let tag = Key::quick_tag(args, controls, inputs);
+    let hit = template.lookup(tag, args, controls, extra, dispatch, inputs);
 
-    let (encoded, path) = match (template.state, key_matches) {
-        (State::Admitted, true) => {
-            // SAFETY: Offsets are initialized while `state == State::Admitted`.
-            let (ta_off, frag_off) = unsafe {
-                (
-                    template.ta_off.assume_init_ref(),
-                    template.frag_off.assume_init_ref(),
-                )
+    let (encoded, path) = match hit {
+        Some(idx) => {
+            let now = template.bump_clock();
+            template.last_hit = idx as u8;
+            let (state, generation) = {
+                let entry = template.entries[idx].as_deref_mut().ok_or(EINVAL)?;
+                entry.last_used = now;
+                (entry.state, entry.generation)
             };
-            if template.slot_gen[slot] == template.generation {
-                // Slot already holds this template generation: patch dynamic
-                // fields in place using write-only stores.
-                match TemplateSlot::patch(
-                    ta_off,
-                    frag_off,
-                    template.register_counts,
-                    template.kick_flags,
-                    template.common26,
-                    ta_storage,
-                    frag_storage,
-                    low,
-                    args,
-                    controls,
-                    inputs,
-                ) {
-                    Ok(encoded) => (encoded, Path::Patched),
-                    Err(_) => {
-                        template.slot_gen[slot] = 0;
-                        template.state = State::Empty;
-                        let encoded = render_assembly::encode_to_workspace(
-                            low, args, controls, extra, dispatch, inputs, workspace,
-                        )?;
-                        ta_storage.copy_from_slice(&workspace.encoded_ta);
-                        frag_storage.copy_from_slice(&workspace.encoded_fragment);
-                        (encoded, Path::Full)
-                    }
-                }
-            } else {
-                // First use of this ring slot for this generation: patch in
-                // cached RAM, then write sequentially to WC command storage.
-                workspace.encoded_ta.copy_from_slice(&template.ta);
-                workspace.encoded_fragment.copy_from_slice(&template.fragment);
-                match TemplateSlot::patch(
-                    ta_off,
-                    frag_off,
-                    template.register_counts,
-                    template.kick_flags,
-                    template.common26,
-                    &mut workspace.encoded_ta,
-                    &mut workspace.encoded_fragment,
-                    low,
-                    args,
-                    controls,
-                    inputs,
-                ) {
-                    Ok(encoded) => {
-                        ta_storage.copy_from_slice(&workspace.encoded_ta);
-                        frag_storage.copy_from_slice(&workspace.encoded_fragment);
-                        template.slot_gen[slot] = template.generation;
-                        (encoded, Path::Patched)
-                    }
-                    Err(_) => {
-                        template.slot_gen[slot] = 0;
-                        template.state = State::Empty;
-                        let encoded = render_assembly::encode_to_workspace(
-                            low, args, controls, extra, dispatch, inputs, workspace,
-                        )?;
-                        ta_storage.copy_from_slice(&workspace.encoded_ta);
-                        frag_storage.copy_from_slice(&workspace.encoded_fragment);
-                        (encoded, Path::Full)
-                    }
-                }
-            }
-        }
-        (State::Pending, true) => {
-            // Patch a cached copy of the golden template and verify it
-            // byte-for-byte against a full encode in `workspace`, without
-            // reading from write-combined `storage`.
-            template.verify_ta.copy_from_slice(&template.ta);
-            template.verify_fragment.copy_from_slice(&template.fragment);
-            // SAFETY: Offsets are initialized while `state == State::Pending`.
-            let (ta_off, frag_off) = unsafe {
-                (
-                    template.ta_off.assume_init_ref(),
-                    template.frag_off.assume_init_ref(),
-                )
-            };
-            let patch_res = TemplateSlot::patch(
-                ta_off,
-                frag_off,
-                template.register_counts,
-                template.kick_flags,
-                template.common26,
-                &mut template.verify_ta,
-                &mut template.verify_fragment,
-                low,
-                args,
-                controls,
-                inputs,
-            );
-            let full_res = render_assembly::encode_to_workspace(
-                low, args, controls, extra, dispatch, inputs, workspace,
-            );
-            match (patch_res, full_res) {
-                (Ok(patched_enc), Ok(full_enc)) => {
-                    ta_storage.copy_from_slice(&workspace.encoded_ta);
-                    frag_storage.copy_from_slice(&workspace.encoded_fragment);
-                    if let Some(offset) = first_diff(&template.verify_ta, &workspace.encoded_ta) {
-                        template.state = State::Rejected;
-                        template.slot_gen[slot] = 0;
-                        (full_enc, Path::Mismatch { stage: 0, offset })
-                    } else if let Some(offset) =
-                        first_diff(&template.verify_fragment, &workspace.encoded_fragment)
-                    {
-                        template.state = State::Rejected;
-                        template.slot_gen[slot] = 0;
-                        (full_enc, Path::Mismatch { stage: 1, offset })
-                    } else if patched_enc != full_enc {
-                        template.state = State::Rejected;
-                        template.slot_gen[slot] = 0;
-                        (full_enc, Path::Mismatch { stage: 3, offset: 0 })
+            match state {
+                State::Admitted => {
+                    if template.slot_gen[slot] == generation {
+                        // Slot already holds this template generation: patch
+                        // dynamic fields in place using write-only stores.
+                        let entry = template.entries[idx].as_deref().ok_or(EINVAL)?;
+                        // SAFETY: Offsets are initialized while `state == State::Admitted`.
+                        let (ta_off, frag_off) = unsafe {
+                            (
+                                entry.ta_off.assume_init_ref(),
+                                entry.frag_off.assume_init_ref(),
+                            )
+                        };
+                        match TemplateSlot::patch(
+                            ta_off,
+                            frag_off,
+                            entry.register_counts,
+                            entry.kick_flags,
+                            entry.common26,
+                            ta_storage,
+                            frag_storage,
+                            low,
+                            args,
+                            controls,
+                            inputs,
+                        ) {
+                            Ok(encoded) => (encoded, Path::Patched),
+                            Err(_) => {
+                                template.slot_gen[slot] = 0;
+                                template.clear_entry(idx);
+                                let encoded = render_assembly::encode_to_workspace(
+                                    low, args, controls, extra, dispatch, inputs, workspace,
+                                )?;
+                                ta_storage.copy_from_slice(&workspace.encoded_ta);
+                                frag_storage.copy_from_slice(&workspace.encoded_fragment);
+                                (encoded, Path::Full)
+                            }
+                        }
                     } else {
-                        template.state = State::Admitted;
-                        template.slot_gen[slot] = template.generation;
-                        (full_enc, Path::Verified)
+                        // First use of this ring slot for this generation: patch
+                        // the cached template buffer in place (every dynamic
+                        // field is overwritten unconditionally after validation),
+                        // then copy sequentially to WC command storage.
+                        let entry = template.entries[idx].as_deref_mut().ok_or(EINVAL)?;
+                        // SAFETY: Offsets are initialized while `state == State::Admitted`.
+                        let (ta_off, frag_off) = unsafe {
+                            (
+                                entry.ta_off.assume_init_ref(),
+                                entry.frag_off.assume_init_ref(),
+                            )
+                        };
+                        match TemplateSlot::patch(
+                            ta_off,
+                            frag_off,
+                            entry.register_counts,
+                            entry.kick_flags,
+                            entry.common26,
+                            &mut entry.ta,
+                            &mut entry.fragment,
+                            low,
+                            args,
+                            controls,
+                            inputs,
+                        ) {
+                            Ok(encoded) => {
+                                ta_storage.copy_from_slice(&entry.ta);
+                                frag_storage.copy_from_slice(&entry.fragment);
+                                template.slot_gen[slot] = generation;
+                                (encoded, Path::Patched)
+                            }
+                            Err(_) => {
+                                template.slot_gen[slot] = 0;
+                                template.clear_entry(idx);
+                                let encoded = render_assembly::encode_to_workspace(
+                                    low, args, controls, extra, dispatch, inputs, workspace,
+                                )?;
+                                ta_storage.copy_from_slice(&workspace.encoded_ta);
+                                frag_storage.copy_from_slice(&workspace.encoded_fragment);
+                                (encoded, Path::Full)
+                            }
+                        }
                     }
                 }
-                (Err(_), Ok(full_enc)) => {
+                State::Pending => {
+                    // Patch a cached copy of the golden template and verify it
+                    // byte-for-byte against a full encode in `workspace`, without
+                    // reading from write-combined `storage`.
+                    let entry = template.entries[idx].as_deref().ok_or(EINVAL)?;
+                    template.verify_ta.copy_from_slice(&entry.ta);
+                    template.verify_fragment.copy_from_slice(&entry.fragment);
+                    // SAFETY: Offsets are initialized while `state == State::Pending`.
+                    let (ta_off, frag_off) = unsafe {
+                        (
+                            entry.ta_off.assume_init_ref(),
+                            entry.frag_off.assume_init_ref(),
+                        )
+                    };
+                    let patch_res = TemplateSlot::patch(
+                        ta_off,
+                        frag_off,
+                        entry.register_counts,
+                        entry.kick_flags,
+                        entry.common26,
+                        &mut template.verify_ta,
+                        &mut template.verify_fragment,
+                        low,
+                        args,
+                        controls,
+                        inputs,
+                    );
+                    let full_res = render_assembly::encode_to_workspace(
+                        low, args, controls, extra, dispatch, inputs, workspace,
+                    );
+                    match (patch_res, full_res) {
+                        (Ok(patched_enc), Ok(full_enc)) => {
+                            ta_storage.copy_from_slice(&workspace.encoded_ta);
+                            frag_storage.copy_from_slice(&workspace.encoded_fragment);
+                            if let Some(offset) =
+                                first_diff(&template.verify_ta, &workspace.encoded_ta)
+                            {
+                                if let Some(entry) = template.entries[idx].as_deref_mut() {
+                                    entry.state = State::Rejected;
+                                }
+                                template.slot_gen[slot] = 0;
+                                (full_enc, Path::Mismatch { stage: 0, offset })
+                            } else if let Some(offset) =
+                                first_diff(&template.verify_fragment, &workspace.encoded_fragment)
+                            {
+                                if let Some(entry) = template.entries[idx].as_deref_mut() {
+                                    entry.state = State::Rejected;
+                                }
+                                template.slot_gen[slot] = 0;
+                                (full_enc, Path::Mismatch { stage: 1, offset })
+                            } else if patched_enc != full_enc {
+                                if let Some(entry) = template.entries[idx].as_deref_mut() {
+                                    entry.state = State::Rejected;
+                                }
+                                template.slot_gen[slot] = 0;
+                                (full_enc, Path::Mismatch { stage: 3, offset: 0 })
+                            } else {
+                                if let Some(entry) = template.entries[idx].as_deref_mut() {
+                                    entry.state = State::Admitted;
+                                }
+                                template.slot_gen[slot] = generation;
+                                (full_enc, Path::Verified)
+                            }
+                        }
+                        (Err(_), Ok(full_enc)) => {
+                            ta_storage.copy_from_slice(&workspace.encoded_ta);
+                            frag_storage.copy_from_slice(&workspace.encoded_fragment);
+                            if let Some(entry) = template.entries[idx].as_deref_mut() {
+                                entry.state = State::Rejected;
+                            }
+                            template.slot_gen[slot] = 0;
+                            (full_enc, Path::Mismatch { stage: 2, offset: 0 })
+                        }
+                        (_, Err(err)) => {
+                            template.slot_gen[slot] = 0;
+                            return Err(err);
+                        }
+                    }
+                }
+                State::Rejected | State::Empty => {
+                    let encoded = render_assembly::encode_to_workspace(
+                        low, args, controls, extra, dispatch, inputs, workspace,
+                    )?;
                     ta_storage.copy_from_slice(&workspace.encoded_ta);
                     frag_storage.copy_from_slice(&workspace.encoded_fragment);
-                    template.state = State::Rejected;
                     template.slot_gen[slot] = 0;
-                    (full_enc, Path::Mismatch { stage: 2, offset: 0 })
-                }
-                (_, Err(err)) => {
-                    template.slot_gen[slot] = 0;
-                    return Err(err);
+                    (encoded, Path::Full)
                 }
             }
         }
-        (State::Rejected, true) => {
+        None => {
             let encoded = render_assembly::encode_to_workspace(
                 low, args, controls, extra, dispatch, inputs, workspace,
             )?;
             ta_storage.copy_from_slice(&workspace.encoded_ta);
             frag_storage.copy_from_slice(&workspace.encoded_fragment);
-            template.slot_gen[slot] = 0;
-            (encoded, Path::Full)
-        }
-        _ => {
-            let encoded = render_assembly::encode_to_workspace(
-                low, args, controls, extra, dispatch, inputs, workspace,
-            )?;
-            ta_storage.copy_from_slice(&workspace.encoded_ta);
-            frag_storage.copy_from_slice(&workspace.encoded_fragment);
-            if template.capture(args, controls, extra, dispatch, inputs, workspace, &encoded) {
-                template.slot_gen[slot] = template.generation;
-                (encoded, Path::Full)
+            if let Some(victim) = template.select_victim() {
+                let generation = template.next_gen();
+                let now = template.bump_clock();
+                let captured = template.entries[victim]
+                    .as_deref_mut()
+                    .is_some_and(|entry| {
+                        entry.capture(
+                            generation, now, args, controls, extra, dispatch, inputs, workspace,
+                            &encoded,
+                        )
+                    });
+                if captured {
+                    template.tags[victim] = tag;
+                    template.occupied_mask |= 1u128 << victim;
+                    template.last_hit = victim as u8;
+                    template.slot_gen[slot] = generation;
+                    (encoded, Path::Full)
+                } else {
+                    template.clear_entry(victim);
+                    template.slot_gen[slot] = 0;
+                    (encoded, Path::Unmapped)
+                }
             } else {
                 template.slot_gen[slot] = 0;
-                (encoded, Path::Unmapped)
+                (encoded, Path::Full)
             }
         }
     };

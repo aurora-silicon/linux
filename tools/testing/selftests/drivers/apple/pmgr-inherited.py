@@ -120,6 +120,8 @@ static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
 { (void)s; (void)pd; return sleep_offset; }
 static struct device_node *of_parse_phandle(struct device_node *n, const char *p, int i)
 { (void)n; (void)p; (void)i; return NULL; }
+static bool of_device_is_available(const struct device_node *n)
+{ (void)n; return true; }
 static bool of_device_is_compatible(struct device_node *n, const char *p)
 { return n && !strcmp(p,"apple,t8132-pmgr-pwrstate"); }
 static bool of_machine_is_compatible(const char *p) { (void)p; return false; }
@@ -180,10 +182,8 @@ static void of_genpd_del_provider(struct device_node *n) { (void)n; }
 static int devm_reset_controller_register(struct device *d, struct reset_controller_dev *r)
 { (void)d; (void)r; reset_count++; return 0; }
 #define of_for_each_phandle(it,ret,...) for ((ret)=0; false; )
-static int of_phandle_iterator_args(struct of_phandle_iterator *it, int *a, unsigned n)
-{ (void)it; (void)a; (void)n; return 0; }
-static int of_genpd_add_subdomain(struct of_phandle_args *p, struct of_phandle_args *c)
-{ (void)p; (void)c; return 0; }
+static int of_genpd_add_subdomains(struct device_node *np, struct generic_pm_domain *g)
+{ (void)np; (void)g; return 0; }
 '''
     fake_set = r'''
 static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_enable)
@@ -194,8 +194,9 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_e
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
+             "apple_pmgr_ps_check_parents",
              "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe_auto_enable",
-             "apple_pmgr_ps_probe"]
+             "apple_pmgr_ps_probe_with_regmap", "apple_pmgr_ps_probe"]
     tests = r'''
 static bool keeps_428(struct apple_sleep *s, int off)
 { assert(s==apple_sleep && off>=0); return off==0x428; }

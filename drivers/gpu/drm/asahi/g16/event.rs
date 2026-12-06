@@ -47,6 +47,7 @@ pub(crate) struct Events {
     pub(crate) compute_events: u32,
     pub(crate) fs_events: u32,
     pub(crate) stage_events: u32,
+    pub(crate) stats_events: u32,
     pub(crate) errors: u32,
     pub(crate) last_error: Option<ErrorEvent>,
     pub(crate) recovery_statistics: u32,
@@ -66,6 +67,7 @@ impl Events {
             compute_events: 0,
             fs_events: 0,
             stage_events: 0,
+            stats_events: 0,
             errors: 0,
             last_error: None,
             recovery_statistics: 0,
@@ -257,6 +259,8 @@ impl Events {
                 self.last_statistics = Some(words);
                 self.recovery_statistics = self.recovery_statistics.wrapping_add(1);
                 dev_warn!(dev, "M4 firmware recovery statistics: {:08x?}\n", words);
+            } else {
+                self.stats_events = self.stats_events.wrapping_add(1);
             }
             read = (read + 1) % RING_SLOTS;
             drained = true;

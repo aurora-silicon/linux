@@ -55,6 +55,7 @@ typedef uint64_t dma_addr_t;
 #define ALIGN_DOWN(x,a) ((x)&~((__typeof__(x))(a)-1))
 #define WARN_ON(x) (x)
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define dev_err_ratelimited(...) ((void)0)
 #define VISIBLE_IF_KUNIT
 #define GFP_KERNEL 0
@@ -85,6 +86,8 @@ static struct v4l2_ctrl_av1_tile_group_entry tile_copy[4];
 static void *kmemdup_array(const void *p,size_t n,size_t size,int f){(void)f;assert(n*size<=sizeof(tile_copy));memcpy(tile_copy,p,n*size);return tile_copy;}
 /* The run-time format check has its own KUnit suite (avd-fmt-test.c). */
 static int avd_check_run_image_fmt(void *ctx,enum avd_image_fmt f){(void)ctx;(void)f;return 0;}
+/* The tile grid check only applies to Interchange formats; these tests use linear ones. */
+static int avd_check_ix_grid(void *ctx,u32 width,u32 height){(void)ctx;(void)width;(void)height;return 0;}
 struct avd_dev {struct device *dev;};
 struct v4l2_pix_format_mplane {unsigned int width,height; struct {unsigned int sizeimage;} plane_fmt[1];};
 struct avd_ctx {struct avd_dev *dev; void *priv; int ctrl_hdl; struct {struct {struct {unsigned int width,height;} pix_mp;} fmt;} decoded_fmt;};
@@ -100,6 +103,8 @@ static unsigned long vb2_get_plane_payload(struct vb2_buffer *b,unsigned int p){
 static dma_addr_t vb2_dma_contig_plane_dma_addr(struct vb2_buffer *b,unsigned int p){assert(p==0);return b->dma;}
 static struct avd_decoded_buffer *vb2_to_avd_decoded_buf(struct vb2_buffer *b){return (void *)b;}
 static struct avd_decoded_buffer *avd_get_ref_buf(struct avd_ctx *ctx,struct vb2_v4l2_buffer *dst,uint64_t timestamp){(void)ctx;(void)dst;assert(timestamp==1000);lookup_calls++;return reference;}
+/* Reuse ordering, not the tail's layout or contents. */
+static void avd_av1_note_tail_ref(struct avd_ctx *ctx,const struct avd_decoded_buffer *dst,struct avd_decoded_buffer *ref){(void)ctx;(void)dst;(void)ref;}
 /* Like the real one, this hands the run its OUTPUT buffer. */
 static struct vb2_v4l2_buffer fixture_src;
 static void avd_run_preamble(struct avd_ctx *ctx,struct avd_run *run){(void)ctx;if(!run->bufs.src)run->bufs.src=&fixture_src;preamble_calls++;}
@@ -196,6 +201,26 @@ static void guards(void){
  assert(tiles(29,17,0)==-EINVAL);assert(tiles(30,16,0)==-EINVAL);assert(tiles(0,17,0)==-EINVAL);
  assert(tiles(30,17,1)==-EINVAL);
  frame.tile_info.tile_cols=0;assert(avd_av1_check_tile_info(NULL,&sequence,&frame)==-EINVAL);
+ /* Large (>= 2 GiB) CAPTURE planes must not sign-extend tail offsets, and undersized planes must fail. */
+ {
+  const u32 lens[]={0x80000000U,0x81000000U,UINT32_MAX};
+  for(size_t i=0;i<ARRAY_SIZE(lens);i++){
+   struct avd_decoded_buffer dst={0};struct avd_av1_ctx av1={0};struct avd_ctx ctx={.priv=&av1};struct avd_av1_run run={0};set_frame_ctx(&ctx);
+   dst.base.vb.vb2_buf.planes[0].length=lens[i];memset(&frame,0,sizeof(frame));
+   frame.frame_width_minus_1=1919;frame.upscaled_width=1920;frame.frame_height_minus_1=1079;frame.primary_ref_frame=7;one_tile(30,17);
+   run.base.bufs.dst=&dst.base.vb;run.base.y_out=0x120000000UL;
+   assert(avd_av1_run_preamble(&ctx,&run)==0);
+   size_t cdf=aligned_cdf(lens[i],138240);
+   assert(run.addresses.probs_out==run.base.y_out+cdf);
+   assert(run.addresses.color==run.base.y_out+cdf+9216);
+   assert(run.addresses.seg==run.base.y_out+cdf-seg_bytes(1920,1080));
+  }
+  struct avd_decoded_buffer dst={0};struct avd_av1_ctx av1={0};struct avd_ctx ctx={.priv=&av1};struct avd_av1_run run={0};set_frame_ctx(&ctx);
+  dst.base.vb.vb2_buf.planes[0].length=4096;memset(&frame,0,sizeof(frame));
+  frame.frame_width_minus_1=1919;frame.upscaled_width=1920;frame.frame_height_minus_1=1079;frame.primary_ref_frame=7;one_tile(30,17);
+  run.base.bufs.dst=&dst.base.vb;run.base.y_out=0x120000000UL;
+  assert(avd_av1_run_preamble(&ctx,&run)==-EINVAL);
+ }
 }
 /* Segmentation map kept with each frame: expect 0 zeroes it, 1 copies the reference's, 2 leaves the AVD's map. */
 static void segmap(unsigned char flags,unsigned char primary,unsigned int ref_w,unsigned int ref_h,bool missing,int expect){
@@ -262,7 +287,7 @@ def main():
     text = {name: p.read_text() for name, p in paths.items()}
     src = text['avd-av1.c']
     macros = src[src.index('#define AVD_CDFS_SIZE'):src.index('struct avd_av1_run {')]
-    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_set_prob', 'avd_av1_set_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
+    functions = {n: function(src, n) for n in ['avd_av1_ref_ts', 'avd_av1_set_prob', 'avd_av1_set_seg', 'avd_av1_seg_size', 'avd_color_size', 'avd_av1_check_tiles', 'avd_av1_check_tile_dim', 'avd_av1_check_tile_info', 'avd_av1_copy_tile_group', 'avd_av1_seq_image_fmt', 'avd_av1_validate_sequence', 'avd_av1_check_frame_size', 'avd_av1_validate_frame', 'avd_av1_run_preamble', 'avd_av1_adjust_decoded_fmt']}
     unaligned = ('\n#define UNALIGNED_CDFS_OFFSET(dst,cl) ((dst)-ALIGN(cl,AVD_ALIGN)-ALIGN(AVD_CDFS_SIZE,AVD_ALIGN))\n'
                  '#define UNALIGNED_SEG_OFFSET(dst,cl,sl) (UNALIGNED_CDFS_OFFSET(dst,cl)-(sl))\n')
     # Each mutation names the extracted text it rewrites; a stale one is refused, never run as a no-op.
@@ -271,7 +296,7 @@ def main():
         'cpu-unaligned': ('avd_av1_set_prob', 'AVD_AV1_CDFS_OFFSET(', 'UNALIGNED_CDFS_OFFSET('),
         'seg-cpu-unaligned': ('avd_av1_set_seg', 'AVD_AV1_SEG_OFFSET(dst->', 'UNALIGNED_SEG_OFFSET(dst->'),
         'seg-any-size': ('avd_av1_set_seg', 'DIV_ROUND_UP(ref->av1.width + 1, 8)', 'DIV_ROUND_UP(frame->frame_width_minus_1 + 1, 8)'),
-        'ref-index-upper': ('avd_av1_run_preamble', 'idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME', 'idx < 0'),
+        'ref-index-upper': ('avd_av1_validate_frame', 'idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME', 'idx < 0'),
         # The upscaled width bound also covers the frame width, so drop the frame size check as a whole.
         'frame-width-unchecked': ('avd_av1_check_frame_size', 'frame->frame_width_minus_1 >= width ||\n\t    frame->frame_height_minus_1 >= height', '0'),
         'tile-info-unchecked': ('avd_av1_run_preamble', 'ret = avd_av1_check_tile_info(ctx->dev->dev, run->seq, run->frame);', 'ret = 0;'),
