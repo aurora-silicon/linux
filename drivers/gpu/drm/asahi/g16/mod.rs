@@ -465,7 +465,7 @@ impl Shared {
         f().map(Some)
     }
 
-    /// Arms the idle UMA shrink delayed work item on `system_unbound` after `delay_ms` ms
+    /// Arms the idle UMA shrink delayed work item on `system_dfl` after `delay_ms` ms
     /// (no-op if already pending, keeping the earlier expiry).
     pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
         if delay_ms == 0
@@ -476,11 +476,11 @@ impl Shared {
             return;
         }
         let delay = kernel::time::msecs_to_jiffies(delay_ms.max(1));
-        let _ = kernel::workqueue::system_unbound()
+        let _ = kernel::workqueue::system_dfl()
             .enqueue_delayed::<_, UMA_SHRINK_WORK>(self.clone(), delay);
     }
 
-    /// Runs on `system_unbound` outside `self.state`: shrinks the base UMA pools of every open VM
+    /// Runs on `system_dfl` outside `self.state`: shrinks the base UMA pools of every open VM
     /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
     /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
     /// for the rest, so an idle GPU runs it at most once more.
