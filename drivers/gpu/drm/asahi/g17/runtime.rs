@@ -1929,11 +1929,6 @@ impl Backend {
     /// Installs the shared aperture this owner's SUBMIT prepared, if no publication did yet, and
     /// maps it into the owner's VM. Recovery joins the lease before closing roots.
     fn shared_compute(&self, admission: &Admission<'_>) -> Result {
-        // The shared aperture is G17P compute state. M5 compute queues need only
-        // their own pools, and the objects it would install are not M5's.
-        if !self.shared.variant.compute.needs_shared_aperture() {
-            return Ok(());
-        }
         admission.check()?;
         let lease = self.shared.preparations.enter_until(admission)?;
         let mut state = self.shared.state.lock();
@@ -1945,11 +1940,13 @@ impl Backend {
         if !lease.is_current() {
             return Err(EAGAIN);
         }
-        if !firmware.init.has_compute_shared() {
-            // This command's SUBMIT left it prepared; only an install takes it.
-            let shared = firmware.queues.prepared_shared.take().ok_or(EIO)?;
-            firmware.init.install_compute_shared(shared)?;
+        // The shared aperture is G17P compute state. M5 compute queues need only their own
+        // pools, and M5's InitData has nothing it would install into.
+        if !firmware.init.hosts_compute_aperture() {
+            return Ok(());
         }
+        // This command's SUBMIT left it prepared; only an install takes it.
+        firmware.init.install_compute_shared(&mut firmware.queues.prepared_shared)?;
         firmware.init.cache_compute_vm(self.context.vm())
     }
 
@@ -2000,7 +1997,7 @@ impl Backend {
         let mut backing = firmware.queues.take_fresh(self.owner, required);
         let installed = (|| {
             if backing.is_none() { return Err(ENOSPC); }
-            if self.shared.variant.compute.needs_shared_aperture() && !firmware.init.has_compute_scheduler() {
+            if firmware.init.hosts_compute_aperture() && !firmware.init.has_compute_scheduler() {
                 let scheduler = firmware.queues.prepared_scheduler.take().ok_or(EIO)?;
                 firmware.init.install_compute_scheduler(scheduler)?;
             }
@@ -3593,54 +3590,61 @@ impl Backend {
         self.provision_backing(required)
     }
 
-    /// G17P's device-wide compute aperture and scheduler, until installed.
+    /// G17P's device-wide compute aperture and scheduler, until installed. Firmware whose
+    /// InitData has nothing to install them into (M5) needs neither.
     fn provision_shared(&self) -> Result {
-        if !self.shared.variant.compute.needs_shared_aperture() {
-            return Ok(());
-        }
-        let needed = |firmware: &super::Firmware| (
-            !firmware.init.has_compute_shared() && firmware.queues.prepared_shared.is_none(),
-            !firmware.init.has_compute_scheduler() && firmware.queues.prepared_scheduler.is_none(),
-        );
-        {
-            let state = self.shared.state.lock();
-            if needed(state.as_deref().ok_or(ENODEV)?) == (false, false) {
+        let needed = |firmware: &super::Firmware| {
+            let hosts = firmware.init.hosts_compute_aperture();
+            (hosts && !firmware.init.has_compute_shared() && firmware.queues.prepared_shared.is_none(),
+                hosts && !firmware.init.has_compute_scheduler() && firmware.queues.prepared_scheduler.is_none())
+        };
+        loop {
+            {
+                let state = self.shared.state.lock();
+                if needed(state.as_deref().ok_or(ENODEV)?) == (false, false) {
+                    return Ok(());
+                }
+            }
+            // No device mutex is held across allocation. Recovery joins this
+            // lease before replacing the firmware or tearing down its roots.
+            let _builder = self.shared.compute_provision.lock();
+            let lease = self.shared.preparations.enter(true)?;
+            let (uat, (shared, scheduler)) = {
+                let state = self.shared.state.lock();
+                let firmware = state.as_deref().ok_or(ENODEV)?;
+                (firmware.uat.clone(), needed(firmware))
+            };
+            if !shared && !scheduler {
+                return Ok(());
+            }
+            let dev = self.shared.drm()?;
+            // Device memory: installed, they serve every client until processor stop.
+            let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
+            let (mut shared, mut scheduler) = crate::memacct::device_memory(|| -> Result<_> {
+                Ok((shared.then(super::initdata::ComputeShared::new).transpose()?,
+                    scheduler.then(|| super::initdata::ComputeScheduler::new(&alloc)).transpose()?))
+            })?;
+            let mut state = self.shared.state.lock();
+            let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+            // A recovery replaced the firmware meanwhile: prepare for the new one, once the
+            // gate reopens, instead of failing the SUBMIT.
+            let current = lease.is_current();
+            if current {
+                let (want_shared, want_scheduler) = needed(firmware);
+                if want_shared {
+                    firmware.queues.prepared_shared = shared.take();
+                }
+                if want_scheduler {
+                    firmware.queues.prepared_scheduler = scheduler.take();
+                }
+            }
+            drop(state);
+            // Drop any unused allocation off the device mutex.
+            drop((shared, scheduler));
+            if current {
                 return Ok(());
             }
         }
-        // No device mutex is held across allocation. Recovery joins this
-        // lease before replacing the firmware or tearing down its roots.
-        let _builder = self.shared.compute_provision.lock();
-        let lease = self.shared.preparations.enter(true)?;
-        let (uat, (shared, scheduler)) = {
-            let state = self.shared.state.lock();
-            let firmware = state.as_deref().ok_or(ENODEV)?;
-            (firmware.uat.clone(), needed(firmware))
-        };
-        if !shared && !scheduler {
-            return Ok(());
-        }
-        let dev = self.shared.drm()?;
-        // Device memory: installed, they serve every client until processor stop.
-        let alloc = super::object::Allocator { dev: &dev, uat: &uat, client: None };
-        let (mut shared, mut scheduler) = crate::memacct::device_memory(|| -> Result<_> {
-            Ok((shared.then(super::initdata::ComputeShared::new).transpose()?,
-                scheduler.then(|| super::initdata::ComputeScheduler::new(&alloc)).transpose()?))
-        })?;
-        let mut state = self.shared.state.lock();
-        let firmware = state.as_deref_mut().ok_or(ENODEV)?;
-        if !lease.is_current() { return Err(EAGAIN); }
-        let (want_shared, want_scheduler) = needed(firmware);
-        if want_shared {
-            firmware.queues.prepared_shared = shared.take();
-        }
-        if want_scheduler {
-            firmware.queues.prepared_scheduler = scheduler.take();
-        }
-        drop(state);
-        // Drop any unused allocation off the device mutex.
-        drop((shared, scheduler));
-        Ok(())
     }
 
     /// This owner's compute backing for a publication at `required`, unless its spares or its

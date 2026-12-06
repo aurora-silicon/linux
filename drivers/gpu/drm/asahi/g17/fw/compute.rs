@@ -35,12 +35,6 @@ pub(crate) enum ComputeProgram {
     V25F84,
 }
 
-impl ComputeProgram {
-    pub(crate) fn needs_shared_aperture(self) -> bool {
-        matches!(self, Self::G17P)
-    }
-}
-
 const V25F84_REGISTERS: usize = 36;
 const V25F84_REGISTERS_MAX: usize = V25F84_REGISTERS + 1;
 const V25F84_CHECKPOINTS: [u16; 4] = [34, 35, 35, V25F84_REGISTERS as u16];

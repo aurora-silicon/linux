@@ -6,8 +6,10 @@ Runs the production `Backend::provision_shared` (SUBMIT) and `Backend::shared_co
 (publication) against mocked firmware state, allocations and leases:
 
 - SUBMIT allocates the shared aperture and the scheduler while neither is installed nor
-  prepared, as device memory (the root memory cgroup), and nothing on M5; an allocation
-  failure is the SUBMIT's error and leaves nothing prepared;
+  prepared, as device memory (the root memory cgroup), and nothing where the firmware's
+  InitData has no aperture objects (M5, whose variants share G17P's compute program); an
+  allocation failure is the SUBMIT's error and leaves nothing prepared, and a recovery
+  during the allocation prepares again instead of failing the SUBMIT;
 - publication installs the prepared aperture, never allocates, fails with EIO if none was
   prepared, and checks the admission, the crash flag and its lease before installing.
 """
@@ -42,13 +44,13 @@ type Result<T=()> = std::result::Result<T,i32>;
 const EIO:i32=-5;const EAGAIN:i32=-11;const ENODEV:i32=-19;const ENOMEM:i32=-12;const ECANCELED:i32=-125;
 static ALLOCATED:AtomicUsize=AtomicUsize::new(0);static REFUSE:AtomicBool=AtomicBool::new(false);
 static DEVICE_SCOPE:AtomicBool=AtomicBool::new(false);static CANCEL:AtomicBool=AtomicBool::new(false);
-static CURRENT:AtomicBool=AtomicBool::new(true);
+static CURRENT:AtomicBool=AtomicBool::new(true);static STALE:AtomicUsize=AtomicUsize::new(0);
 struct Admission<'a>(std::marker::PhantomData<&'a ()>);
 const ADMISSION: Admission<'static> = Admission(std::marker::PhantomData);
 impl Admission<'_>{fn check(&self)->Result{if CANCEL.load(Ordering::SeqCst){Err(ECANCELED)}else{Ok(())}}}
 struct Gate;struct Lease;
 impl Gate{fn enter(&self,_:bool)->Result<Lease>{Ok(Lease)} fn enter_until(&self,a:&Admission<'_>)->Result<Lease>{a.check()?;Ok(Lease)}}
-impl Lease{fn is_current(&self)->bool{CURRENT.load(Ordering::SeqCst)}}
+impl Lease{fn is_current(&self)->bool{if STALE.load(Ordering::SeqCst)>0{STALE.fetch_sub(1,Ordering::SeqCst);return false;}CURRENT.load(Ordering::SeqCst)}}
 struct State(Mutex<Option<Box<Firmware>>>);
 impl State{fn lock(&self)->MutexGuard<'_,Option<Box<Firmware>>>{self.0.lock().unwrap()}}
 struct Variant{compute:Layout}
@@ -69,21 +71,27 @@ fn allocate()->Result{
 #[derive(Debug)]struct ComputeShared;#[derive(Debug)]struct ComputeScheduler;
 impl ComputeShared{fn new()->Result<Self>{allocate()?;Ok(Self)}}
 impl ComputeScheduler{fn new(a:&Allocator<'_>)->Result<Self>{assert!(a.client.is_none());allocate()?;Ok(Self)}}
-struct Init{shared:bool,scheduler:bool,cached:usize}
+struct Init{aperture:bool,shared:bool,scheduler:bool,cached:usize}
 impl Init{
+ fn hosts_compute_aperture(&self)->bool{self.aperture}
  fn has_compute_shared(&self)->bool{self.shared}
  fn has_compute_scheduler(&self)->bool{self.scheduler}
  fn cache_compute_vm(&mut self,_:&())->Result{self.cached+=1;Ok(())}
- fn install_compute_shared(&mut self,_:ComputeShared)->Result{self.shared=true;Ok(())}
+ fn install_compute_shared(&mut self,prepared:&mut Option<ComputeShared>)->Result{
+  if self.shared{return Ok(());}if prepared.is_none(){return Err(EIO);}if !self.aperture{return Err(ENODEV);}
+  *prepared=None;self.shared=true;Ok(())}
 }
 struct Queues{prepared_shared:Option<ComputeShared>,prepared_scheduler:Option<ComputeScheduler>}
 struct Firmware{init:Init,uat:(),queues:Queues}
 impl Backend{
 ''' + methods + r'''
 }
-fn backend(m5:bool,shared:bool,scheduler:bool)->Backend{
- Backend{context:Context{m5},shared:Shared{variant:Variant{compute:Layout(!m5)},compute_provision:Builder(Mutex::new(())),preparations:Gate,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),
-  init:Init{shared,scheduler,cached:0},queues:Queues{prepared_shared:None,prepared_scheduler:None}}))))}}
+// `g17p`: the variant's compute program is G17P's, which M5 variants share; only the InitData
+// objects decide.
+fn backend(m5:bool,shared:bool,scheduler:bool)->Backend{backend_of(m5,!m5,shared,scheduler)}
+fn backend_of(m5:bool,g17p:bool,shared:bool,scheduler:bool)->Backend{
+ Backend{context:Context{m5},shared:Shared{variant:Variant{compute:Layout(g17p)},compute_provision:Builder(Mutex::new(())),preparations:Gate,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),
+  init:Init{aperture:!m5,shared,scheduler,cached:0},queues:Queues{prepared_shared:None,prepared_scheduler:None}}))))}}
 }
 fn fw<'a>(b:&'a Backend)->MutexGuard<'a,Option<Box<Firmware>>>{b.shared.state.lock()}
 fn main(){
@@ -132,14 +140,30 @@ fn main(){
  assert!(!fw(&b).as_ref().unwrap().init.shared&&fw(&b).as_ref().unwrap().queues.prepared_shared.is_some(),"a refused publication must keep the prepared aperture");
  assert_eq!(b.shared_compute(&ADMISSION),Ok(()));
  assert!(fw(&b).as_ref().unwrap().init.shared);
- // M5 has neither: nothing is allocated or installed.
+ // M5 has neither, also with G17P's compute program: nothing is allocated or installed.
+ for g17p in [false,true]{
+  let before=ALLOCATED.load(Ordering::SeqCst);
+  let b=backend_of(true,g17p,false,false);
+  assert_eq!(b.provision_shared(),Ok(()),"M5 has neither");
+  assert_eq!(b.shared_compute(&ADMISSION),Ok(()),"M5 has neither");
+  assert_eq!(ALLOCATED.load(Ordering::SeqCst),before,"M5 has neither");
+  assert!(!fw(&b).as_ref().unwrap().init.shared,"M5 has neither");
+ }
+ // A G17 variant whose compute program is not G17P's (V25F84) still has both.
  let before=ALLOCATED.load(Ordering::SeqCst);
- let b=backend(true,false,false);
+ let b=backend_of(false,false,false,false);
  assert_eq!(b.provision_shared(),Ok(()));
+ assert_eq!(ALLOCATED.load(Ordering::SeqCst),before+2,"V25F84 firmware has the aperture objects");
  assert_eq!(b.shared_compute(&ADMISSION),Ok(()));
- assert_eq!(ALLOCATED.load(Ordering::SeqCst),before);
- assert!(!fw(&b).as_ref().unwrap().init.shared);
- println!("PASS G17P compute aperture and scheduler: SUBMIT prepares them once as device memory and fails on a refusal; publication installs the prepared aperture, never allocates, and keeps it on cancel, stale lease or crash; M5 has neither");
+ assert!(fw(&b).as_ref().unwrap().init.shared,"V25F84 firmware has the aperture objects");
+ // A recovery while SUBMIT allocated: it prepares again for the new firmware, not EAGAIN.
+ let before=ALLOCATED.load(Ordering::SeqCst);
+ let b=backend(false,false,false);
+ STALE.store(1,Ordering::SeqCst);
+ assert_eq!(b.provision_shared(),Ok(()),"a stale lease must prepare again");
+ assert_eq!(ALLOCATED.load(Ordering::SeqCst),before+4);
+ assert!(fw(&b).as_ref().unwrap().queues.prepared_shared.is_some());
+ println!("PASS G17P compute aperture and scheduler: SUBMIT prepares them once as device memory, fails on a refusal and prepares again after a recovery; publication installs the prepared aperture, never allocates, and keeps it on cancel, stale lease or crash; M5 has neither, whatever its compute program");
 }
 '''
 
@@ -149,8 +173,10 @@ def main():
     mutants = [
         ('fixed', source, ''),
         ('publication-builds', source.replace(
-            'let shared = firmware.queues.prepared_shared.take().ok_or(EIO)?;',
-            'let shared = firmware.queues.prepared_shared.take().map_or_else(|| device_memory(ComputeShared::new), Ok)?;'),
+            'firmware.init.install_compute_shared(&mut firmware.queues.prepared_shared)?;',
+            'if firmware.queues.prepared_shared.is_none() { firmware.queues.prepared_shared = '
+            'Some(device_memory(ComputeShared::new)?); }\n'
+            '        firmware.init.install_compute_shared(&mut firmware.queues.prepared_shared)?;'),
          'publication must not allocate'),
         ('charged-to-client', source.replace('= device_memory(|| -> Result<_>', '= no_scope(|| -> Result<_>'),
          'must be device memory'),
@@ -158,6 +184,14 @@ def main():
             'shared.then(ComputeShared::new).transpose()?', 'shared.then(ComputeShared::new).transpose().unwrap_or(None)').replace(
             '(&alloc)).transpose()?', '(&alloc)).transpose().unwrap_or(None)'),
          'must fail the SUBMIT'),
+        ('program-gate', source.replace(
+            'let hosts = firmware.init.hosts_compute_aperture();',
+            'let hosts = self.shared.variant.compute.needs_shared_aperture();'),
+         'M5 has neither'),
+        ('stale-lease-fails', source.replace(
+            '            let current = lease.is_current();\n',
+            '            let current = lease.is_current();\n            if !current { return Err(EAGAIN); }\n'),
+         'a stale lease must prepare again'),
     ]
     with tempfile.TemporaryDirectory(prefix='g17-compute-constructors-') as tmp:
         for name, code, expected in mutants:

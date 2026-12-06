@@ -519,11 +519,22 @@ impl InitData {
         self.compute_shared.is_some()
     }
 
-    /// Install a prepared pool once while holding the device mutex. A competing preparer may
-    /// have installed its own first; the redundant one then drops.
-    pub(super) fn install_compute_shared(&mut self, shared: ComputeShared) -> Result {
+    /// Whether this firmware's InitData has the objects the device-wide compute aperture and
+    /// scheduler serve: the boot free list's control and state. An M5 build has none, whatever
+    /// its compute program.
+    pub(super) fn hosts_compute_aperture(&self) -> bool {
+        self.boot_control.is_some() && self.boot_state.is_some()
+    }
+
+    /// Install the pool in `prepared` once while holding the device mutex, taking it only once
+    /// the install succeeded: a failed install leaves it prepared. A competing preparer may
+    /// have installed its own first; the redundant one then stays in `prepared`.
+    pub(super) fn install_compute_shared(&mut self, prepared: &mut Option<ComputeShared>) -> Result {
         if self.compute_shared.is_some() {
             return Ok(());
+        }
+        if prepared.is_none() {
+            return Err(EIO);
         }
         let boot_control = self.boot_control.ok_or(ENODEV)?;
         let boot_state = self.boot_state.ok_or(ENODEV)?;
@@ -541,7 +552,7 @@ impl InitData {
         self.object_mut(boot_control)?.write(0, control)?;
         self.object_mut(boot_state)?.bytes_mut().fill(0);
         fence(Ordering::SeqCst);
-        self.compute_shared = Some(shared);
+        self.compute_shared = prepared.take();
         Ok(())
     }
 
