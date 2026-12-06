@@ -1920,6 +1920,13 @@ int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_e
 			ret = h16_call(s, command, ANE_H16_AFPP_SIZE, &reply);
 		if (!s->quarantined)
 			h16_pool_release(s, mark);
+		/* Drain any EXPP SHAREDMALLOC FREE replies posted after UNLOAD_AFPP. */
+		if (!ret) {
+			ret = ane_fw_transport_settle(s->transport, s->settle_ns,
+						      max(s->settle_ns,
+							  ANE_H16_SETTLE_LIMIT_NS));
+			ret = ret < 0 ? h16_fail(s, ret) : 0;
+		}
 	}
 	if (!s->running && !s->gate_hold_ns && !s->quarantined)
 		h16_gate_release(s);
@@ -1966,6 +1973,11 @@ int ane_h16_session_service(struct ane_h16_session *s)
 		if (ret == -ENOENT || ret == -ENOMSG) {
 			s->peer_reports++;
 			ret = 0;
+		} else if (ret == ANE_H16_EVENT_COMPLETE) {
+			wake_up_all(&s->wake);
+			ret = 0;
+		} else if (ret == ANE_H16_EVENT_FAILED) {
+			ret = s->pending.error ?: -EIO;
 		}
 	}
 	if (ret == -EAGAIN)

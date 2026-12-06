@@ -115,6 +115,7 @@ struct prog_fw {
 	u64 create_length, create_dva;
 	u32 create_program;
 	u64 expp_dva[32];
+	u64 afpp_free_dva;
 };
 
 static u64 fw_load(void *ctx, const void *p)
@@ -314,6 +315,12 @@ static void fw_command(struct prog_fw *f, unsigned int ch)
 	case ANE_H16_IPC_ENDPOINT_SET2:
 		if (f->mode == FW_ENDPOINT_NAK)
 			put_unaligned_le16(1, cmd + 6);
+		break;
+	case ANE_H16_UNLOAD_AFPP:
+		if (f->afpp_free_dva) {
+			fw_shared_post(f, f->afpp_free_dva, 0, 0);
+			f->afpp_free_dva = 0;
+		}
 		break;
 	}
 	put_unaligned_le64(length, slot + 8);
@@ -1566,6 +1573,37 @@ static void program_peer_afpp_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(command + 0x1c), 0xeU);
 	KUNIT_EXPECT_EQ(test, ane_h16_dsid_set_encode(command, 0x1c, 0, 0xe), -EINVAL);
 	KUNIT_EXPECT_EQ(test, ane_h16_afpp_encode(command, 0x30, true, 1, 1), -EINVAL);
+}
+
+/*
+ * UNLOAD_AFPP posts a SHAREDMALLOC FREE for its EXPP buffer after replying;
+ * ane_h16_session_peer_unset() must settle after UNLOAD_AFPP so the shared
+ * allocation is retired instead of leaking across detach cycles.
+ */
+static void program_peer_afpp_settle_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0x90a980,
+		.spill_dsid = 0xe,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->t.allow_free = true;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	fw_shared_post(f, 0, SZ_64K, ANE_FW_SHARED_EXPP);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_service(&f->s), 0);
+	KUNIT_ASSERT_EQ(test, f->t.shared_count, 1U);
+	KUNIT_EXPECT_FALSE(test, f->t.shared_retired[0]);
+	/* Fake firmware posts the EXPP FREE when UNLOAD_AFPP runs. */
+	f->afpp_free_dva = f->t.shared[0].dva;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_TRUE(test, f->t.shared_retired[0]);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
 
 /*
@@ -5182,12 +5220,133 @@ static void program_rpm_s2r_while_parked_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
 }
 
+/*
+ * While a peer endpoint is active, ane_h16_session_service() may drain a
+ * matching host EXECUTE completion (h16_report() == ANE_H16_EVENT_COMPLETE).
+ * It must retire the host request, wake waiters without quarantining, and
+ * keep draining subsequent peer reports (-ENOENT / -ENOMSG) in the same call.
+ * Back-to-back host EXECUTEs while the peer is active must also be queued;
+ * after peer detach, the first EXECUTE is queued and the second resumes the
+ * direct path.
+ */
+static void program_peer_service_host_complete_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct ane_h16_program *a, *b;
+	struct prog_fw *f = pipeline_create(test, 16, &a, &b);
+	struct pipeline_thread *ta, *tb;
+	const struct ane_h16_request_key *key;
+	u32 mcache = 0;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	mutex_lock(f->s.lock);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_EXPECT_TRUE(test, f->t.peer_active);
+	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
+	mutex_unlock(f->s.lock);
+
+	/* Host EXECUTE #1 retired by ane_h16_session_service() alongside peer reports. */
+	ta = pipeline_start(test, f, a);
+	KUNIT_ASSERT_NOT_NULL(test, ta);
+	KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 1));
+	KUNIT_EXPECT_EQ(test, f->exec_flags[0], ANE_H16_EXECUTE_FLAG_QUEUED);
+
+	mutex_lock(f->s.lock);
+	key = &f->exec_keys[0];
+	fw_report(f, key->uuid, key->program, key->process, ANE_H16_EVENT_SUCCESS);
+	/* Subsequent foreign-UUID (-ENOENT) and peer-destination (-ENOMSG) reports. */
+	fw_report(f, 0x9001, 0x11, 0, ANE_H16_EVENT_HW_START);
+	fw_report(f, 0x9002, 0x11, 0, ANE_H16_EVENT_SUCCESS);
+	((u8 *)f->ipc.cpu + FW_REPORTS + ((f->reports - 1) % 16) * 0x60)[0x30] = 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s), 0);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	KUNIT_EXPECT_EQ(test, f->s.peer_reports, 2ULL);
+	for (i = 0; i < ANE_H16_PENDING_MAX; i++)
+		KUNIT_EXPECT_PTR_EQ(test, f->s.pending.slots[i], NULL);
+	mutex_unlock(f->s.lock);
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ta->result, 0);
+
+	/* Host EXECUTE #2 on same program while peer is active must still be queued. */
+	tb = pipeline_start(test, f, a);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 2));
+	KUNIT_EXPECT_EQ(test, f->exec_flags[1], ANE_H16_EXECUTE_FLAG_QUEUED);
+	mutex_lock(f->s.lock);
+	key = &f->exec_keys[1];
+	fw_report(f, key->uuid, key->program, key->process, ANE_H16_EVENT_SUCCESS);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s), 0);
+	mutex_unlock(f->s.lock);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&tb->done, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, tb->result, 0);
+
+	/* Detach peer: first EXECUTE installs fresh BARs, second resumes direct path. */
+	mutex_lock(f->s.lock);
+	f->mode = FW_OK;
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_FALSE(test, f->t.peer_active);
+	KUNIT_EXPECT_FALSE(test, f->t.bar_known);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, a), 0);
+	KUNIT_EXPECT_EQ(test, f->exec_flags[2], ANE_H16_EXECUTE_FLAG_QUEUED);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_execute(&f->s, a), 0);
+	KUNIT_EXPECT_EQ(test, f->exec_flags[3], 0U);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+	mutex_unlock(f->s.lock);
+}
+
+/*
+ * A terminal host failure report (ANE_H16_EVENT_FAILED) seen inside
+ * ane_h16_session_service() must quarantine the session with a negative errno
+ * (-EIO) rather than passing a positive event-result code to h16_fail().
+ */
+static void program_peer_service_host_failure_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x581668000, .doorbell_value = 0x10,
+	};
+	struct ane_h16_program *a, *b;
+	struct prog_fw *f = pipeline_create(test, 16, &a, &b);
+	struct pipeline_thread *ta;
+	const struct ane_h16_request_key *key;
+	u32 mcache = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	mutex_lock(f->s.lock);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	mutex_unlock(f->s.lock);
+
+	ta = pipeline_start(test, f, a);
+	KUNIT_ASSERT_NOT_NULL(test, ta);
+	KUNIT_ASSERT_TRUE(test, pipeline_submitted(f, 1));
+
+	mutex_lock(f->s.lock);
+	key = &f->exec_keys[0];
+	fw_report(f, key->uuid, key->program, key->process, ANE_H16_EVENT_FAILURE);
+	KUNIT_EXPECT_EQ(test, ane_h16_session_service(&f->s), -EIO);
+	KUNIT_EXPECT_TRUE(test, f->s.quarantined);
+	mutex_unlock(f->s.lock);
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ta->done, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ta->result, -EIO);
+}
+
 static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_endpoint_encode_test),
 	KUNIT_CASE(program_peer_endpoint_test),
 	KUNIT_CASE(program_peer_endpoint_refused_test),
 	KUNIT_CASE(program_peer_afpp_test),
+	KUNIT_CASE(program_peer_afpp_settle_test),
 	KUNIT_CASE(program_peer_service_reports_test),
+	KUNIT_CASE(program_peer_service_host_complete_test),
+	KUNIT_CASE(program_peer_service_host_failure_test),
 	KUNIT_CASE(program_peer_restart_test),
 	KUNIT_CASE_SLOW(program_pool_rewind_test),
 	KUNIT_CASE_SLOW(program_pool_resident_test),
