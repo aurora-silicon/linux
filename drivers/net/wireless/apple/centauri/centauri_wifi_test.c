@@ -488,6 +488,112 @@ static void centauri_deauth_request_check_test(struct kunit *test)
 			-EOPNOTSUPP);
 }
 
+#define CQM_LOW NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW
+#define CQM_HIGH NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH
+
+static void centauri_cqm_rssi_test(struct kunit *test)
+{
+	s32 last = 0;
+
+	/* No threshold, or no reading: no event. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(0, 4, &last, -80), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, 0), -1);
+	KUNIT_EXPECT_EQ(test, last, 0);
+
+	/* The first reading reports its side of the threshold. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -50), CQM_HIGH);
+	KUNIT_EXPECT_EQ(test, last, -50);
+	/* Still above, within or past the hysteresis: nothing new below it. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -52), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -69), -1);
+	/* On the threshold: no event. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -70), -1);
+	/* Below it, far from the last event: LOW. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -72), CQM_LOW);
+	KUNIT_EXPECT_EQ(test, last, -72);
+	/* Further down by no more than the hysteresis: no repeat. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -76), -1);
+	/* Further down by more than it: LOW again, as mac80211 sends. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -77), CQM_LOW);
+	KUNIT_EXPECT_EQ(test, last, -77);
+	/* Back above, but within the hysteresis of the last event: none. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 10, &last, -69), -1);
+	/* Back above by more than it: HIGH. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -60), CQM_HIGH);
+	KUNIT_EXPECT_EQ(test, last, -60);
+
+	/* A huge hysteresis does not wrap. */
+	last = -80;
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -10), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -100), -1);
+}
+
+/* WPA2 with TKIP only: group, one pairwise suite, PSK, capabilities. */
+static const u8 rsn_tkip[] = {
+	0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+	0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00,
+};
+
+/* WPA element bodies as wpa_supplicant sends them: TKIP, and TKIP group with CCMP. */
+static const u8 wpa_tkip[] = {
+	0x00, 0x50, 0xf2, 0x01, 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02, 0x01, 0x00,
+	0x00, 0x50, 0xf2, 0x02, 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02,
+};
+
+static const u8 wpa_mixed[] = {
+	0x00, 0x50, 0xf2, 0x01, 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02, 0x01, 0x00,
+	0x00, 0x50, 0xf2, 0x04, 0x01, 0x00, 0x00, 0x50, 0xf2, 0x02, 0x0c, 0x00,
+};
+
+static void centauri_tkip_test(struct kunit *test)
+{
+	const u32 tkip = WLAN_CIPHER_SUITE_TKIP, ccmp = WLAN_CIPHER_SUITE_CCMP;
+	u8 body[sizeof(wpa_mixed)], selected[sizeof(rsn_tkip)];
+
+	KUNIT_EXPECT_EQ(test, firmware_pairwise_cipher(tkip), CONNECT_CIPHER_TKIP);
+	KUNIT_EXPECT_TRUE(test, cipher_pair_supported(tkip, tkip, WLAN_AKM_SUITE_PSK));
+	KUNIT_EXPECT_TRUE(test, cipher_pair_supported(ccmp, tkip, WLAN_AKM_SUITE_PSK));
+	/* No TKIP pairwise key with a stronger group key, SAE or the SHA-256 PSK. */
+	KUNIT_EXPECT_FALSE(test, cipher_pair_supported(tkip, ccmp, WLAN_AKM_SUITE_PSK));
+	KUNIT_EXPECT_FALSE(test, cipher_pair_supported(tkip, tkip, WLAN_AKM_SUITE_SAE));
+	KUNIT_EXPECT_FALSE(test, cipher_pair_supported(tkip, tkip, WLAN_AKM_SUITE_PSK_SHA256));
+	KUNIT_EXPECT_FALSE(test, cipher_pair_supported(ccmp, tkip, WLAN_AKM_SUITE_SAE));
+
+	/* WPA2 with a TKIP pairwise key goes to the firmware unchanged. */
+	KUNIT_EXPECT_EQ(test, select_rsn(rsn_tkip, sizeof(rsn_tkip), WLAN_AKM_SUITE_PSK,
+					 tkip, tkip, selected), (int)sizeof(rsn_tkip));
+	KUNIT_EXPECT_MEMEQ(test, selected, rsn_tkip, sizeof(rsn_tkip));
+	KUNIT_EXPECT_EQ(test, select_rsn(rsn_tkip, sizeof(rsn_tkip), WLAN_AKM_SUITE_SAE,
+					 tkip, tkip, selected), -EOPNOTSUPP);
+
+	/* WPA (version 1) elements. */
+	KUNIT_EXPECT_EQ(test, check_wpa(wpa_tkip, sizeof(wpa_tkip), tkip, tkip), 0);
+	KUNIT_EXPECT_EQ(test, check_wpa(wpa_mixed, sizeof(wpa_mixed), ccmp, tkip), 0);
+	KUNIT_EXPECT_EQ(test, check_wpa(wpa_tkip, sizeof(wpa_tkip), ccmp, tkip), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, check_wpa(wpa_mixed, sizeof(wpa_mixed), ccmp, ccmp), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, check_wpa(wpa_tkip, sizeof(wpa_tkip) - 1, tkip, tkip), -EINVAL);
+	memcpy(body, wpa_tkip, sizeof(wpa_tkip));
+	body[3] = 0x04;
+	KUNIT_EXPECT_EQ(test, check_wpa(body, sizeof(wpa_tkip), tkip, tkip), -EINVAL);
+	memcpy(body, wpa_tkip, sizeof(wpa_tkip));
+	body[21] = 0x01;
+	KUNIT_EXPECT_EQ(test, check_wpa(body, sizeof(wpa_tkip), tkip, tkip), -EOPNOTSUPP);
+	memcpy(body, wpa_tkip, sizeof(wpa_tkip));
+	body[10] = 0x02;
+	KUNIT_EXPECT_EQ(test, check_wpa(body, sizeof(wpa_tkip), tkip, tkip), -EOPNOTSUPP);
+}
+
+static void centauri_mic_failure_key_test(struct kunit *test)
+{
+	const u32 tkip = WLAN_CIPHER_SUITE_TKIP, ccmp = WLAN_CIPHER_SUITE_CCMP;
+
+	KUNIT_EXPECT_EQ(test, mic_failure_key(tkip, tkip), NL80211_KEYTYPE_PAIRWISE);
+	KUNIT_EXPECT_EQ(test, mic_failure_key(ccmp, tkip), NL80211_KEYTYPE_GROUP);
+	/* No TKIP key: nothing to report. */
+	KUNIT_EXPECT_EQ(test, mic_failure_key(ccmp, ccmp), -1);
+	KUNIT_EXPECT_EQ(test, mic_failure_key(0, 0), -1);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
@@ -499,6 +605,9 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_resume_failure_recovery_test),
 	KUNIT_CASE(centauri_suspend_cancels_active_scan_test),
 	KUNIT_CASE(centauri_set_mac_state_test),
+	KUNIT_CASE(centauri_cqm_rssi_test),
+	KUNIT_CASE(centauri_tkip_test),
+	KUNIT_CASE(centauri_mic_failure_key_test),
 	{}
 };
 

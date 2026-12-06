@@ -133,6 +133,10 @@ struct centauri_wifi {
 	bool connecting, connected, connect_event, disconnect_event;
 	bool disconnect_pending, roam_moving;
 	bool connect_privacy;
+	/* The joined link's ciphers, and Michael MIC failures to report */
+	u32 connect_pairwise, connect_group;
+	bool mic_failure_pending;
+	u32 mic_failures;
 	bool associated, pmk_seen, pmk_matches;
 	u8 expected_pmk[32];
 	u16 connect_status, disconnect_reason;
@@ -180,6 +184,14 @@ struct centauri_wifi {
 	unsigned long station_signal_at, station_noise_at, station_counters_at;
 	unsigned long station_cca_at, station_tx_info_at, station_beacon_at;
 	unsigned long station_phy_dump_at, connected_at;
+	/*
+	 * Connection quality monitor: the RSSI threshold cfg80211 set, the
+	 * signal of the last event sent (0: none since the threshold was set
+	 * or the link came up) and when the signal is next checked.
+	 */
+	s32 cqm_rssi_thold, cqm_rssi_last;
+	u32 cqm_rssi_hyst;
+	unsigned long cqm_rssi_next;
 	struct net_device_stats station_start;
 	struct dentry *station_stats_file;
 	struct dentry *eapol_start_file;
@@ -1478,6 +1490,11 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 					wifi->disconnect_event = true;
 					wifi->disconnect_pending = false;
 				}
+				/* A TKIP frame failed its Michael MIC (no details) */
+				if (command == 0x80000006) {
+					wifi->mic_failures++;
+					wifi->mic_failure_pending = true;
+				}
 				if (wifi->connecting && command != 0x80000000 &&
 				    command != 0x80000001 && command != 0x80000030 &&
 				    command != 0x80000005 && command != 0x80000050)
@@ -2450,10 +2467,12 @@ static bool rsn_lists_akm(const u8 *body, size_t size, u32 akm)
 #define CONNECT_AUTH_OPEN 0
 #define CONNECT_AUTH_SAE 3
 #define CONNECT_AKM_NONE 0
+#define CONNECT_AKM_WPA_PSK 2
 #define CONNECT_AKM_PSK 4
 #define CONNECT_AKM_PSK_SHA256 6
 #define CONNECT_AKM_SAE 8
 #define CONNECT_CIPHER_NONE 0
+#define CONNECT_CIPHER_TKIP 3
 #define CONNECT_CIPHER_CCMP 4
 #define CONNECT_CIPHER_GCMP 7
 #define CONNECT_CIPHER_GCMP_256 8
@@ -2461,6 +2480,8 @@ static bool rsn_lists_akm(const u8 *body, size_t size, u32 akm)
 static int firmware_pairwise_cipher(u32 suite)
 {
 	switch (suite) {
+	case WLAN_CIPHER_SUITE_TKIP:
+		return CONNECT_CIPHER_TKIP;
 	case WLAN_CIPHER_SUITE_CCMP:
 		return CONNECT_CIPHER_CCMP;
 	case WLAN_CIPHER_SUITE_GCMP:
@@ -2490,6 +2511,12 @@ static bool cipher_pair_supported(u32 pairwise, u32 group, u32 akm)
 {
 	if (firmware_pairwise_cipher(pairwise) < 0)
 		return false;
+	/*
+	 * A TKIP link has no management frame protection, which SAE and the
+	 * SHA-256 PSK are used with, and its group key cannot be stronger.
+	 */
+	if (pairwise == WLAN_CIPHER_SUITE_TKIP)
+		return group == WLAN_CIPHER_SUITE_TKIP && akm == WLAN_AKM_SUITE_PSK;
 	if (group == pairwise)
 		return true;
 	if (group == WLAN_CIPHER_SUITE_TKIP)
@@ -2527,6 +2554,45 @@ static int select_rsn(const u8 *body, size_t size, u32 akm, u32 pairwise,
 	put_unaligned_be32(akm, selected + offset + 2);
 	memcpy(selected + offset + 6, body + tail, size - tail);
 	return offset + 6 + size - tail;
+}
+
+/* The WPA (version 1) element's suites: 00-50-f2 and a type. */
+#define WPA_SELECTOR(type) ((WLAN_OUI_MICROSOFT << 8) | (type))
+
+static u32 wpa_cipher(u32 selector)
+{
+	switch (selector) {
+	case WPA_SELECTOR(2):
+		return WLAN_CIPHER_SUITE_TKIP;
+	case WPA_SELECTOR(4):
+		return WLAN_CIPHER_SUITE_CCMP;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * Check the body of the WPA element the supplicant sends for a WPA (version 1)
+ * network: version 1, the group cipher, one pairwise cipher and the PSK, the
+ * only key management the firmware takes from the host. The firmware is given
+ * the element as it is.
+ */
+static int check_wpa(const u8 *body, size_t size, u32 pairwise, u32 group)
+{
+	if (size < 22 ||
+	    get_unaligned_be32(body) !=
+		    ((WLAN_OUI_MICROSOFT << 8) | WLAN_OUI_TYPE_MICROSOFT_WPA) ||
+	    get_unaligned_le16(body + 4) != 1)
+		return -EINVAL;
+	if (!cipher_pair_supported(pairwise, group, WLAN_AKM_SUITE_PSK))
+		return -EOPNOTSUPP;
+	if (wpa_cipher(get_unaligned_be32(body + 6)) != group ||
+	    get_unaligned_le16(body + 10) != 1 ||
+	    wpa_cipher(get_unaligned_be32(body + 12)) != pairwise ||
+	    get_unaligned_le16(body + 16) != 1 ||
+	    get_unaligned_be32(body + 18) != WPA_SELECTOR(2))
+		return -EOPNOTSUPP;
+	return 0;
 }
 
 static const u32 connect_akms[] = {
@@ -2612,7 +2678,7 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 	const u8 *bssid = params->bssid ?: params->bssid_hint;
 	struct ieee80211_channel *channel = params->channel ?: params->channel_hint;
 	struct cfg80211_bss *bss = NULL;
-	const u8 *rsn = NULL;
+	const u8 *rsn = NULL, *wpa = NULL;
 	u8 rsn_body[255], target[255], ssid[35];
 	u8 *payload = wifi->connect_payload;
 	size_t size = 130, rsn_size = 0, rsn_prefix, rsn_tail;
@@ -2659,27 +2725,39 @@ static int wifi_connect(struct wiphy *wiphy, struct net_device *netdev,
 			goto validate_done;
 		}
 		rsn = cfg80211_find_ie(WLAN_EID_RSN, params->ie, params->ie_len);
-		if (!rsn) {
+		if (!rsn && (params->crypto.wpa_versions & NL80211_WPA_VERSION_1))
+			wpa = cfg80211_find_vendor_ie(WLAN_OUI_MICROSOFT,
+						      WLAN_OUI_TYPE_MICROSOFT_WPA,
+						      params->ie, params->ie_len);
+		if (wpa) {
+			ret = akm_usable(&params->crypto, WLAN_AKM_SUITE_PSK) ?
+				check_wpa(wpa + 2, wpa[1], pairwise, group) :
+				-EOPNOTSUPP;
+			if (ret)
+				goto validate_done;
+			akm = WLAN_AKM_SUITE_PSK;
+		} else if (!rsn) {
 			ret = -EINVAL;
 			goto validate_done;
+		} else {
+			offset = rsn_caps_offset(rsn + 2, rsn[1]);
+			if (offset < 0) {
+				ret = -EINVAL;
+				goto validate_done;
+			}
+			mfpc = get_unaligned_le16(rsn + 2 + offset) & BIT(7);
+			akm = connect_akm(&params->crypto, rsn + 2, rsn[1], target,
+					  target_rsn(wiphy, params, target), mfpc,
+					  pairwise, group);
+			ret = akm ? select_rsn(rsn + 2, rsn[1], akm, pairwise, group,
+					       rsn_body) :
+				    -EOPNOTSUPP;
+			if (ret < 0)
+				goto validate_done;
+			rsn_size = ret;
+			sae = akm == WLAN_AKM_SUITE_SAE;
+			ret = 0;
 		}
-		offset = rsn_caps_offset(rsn + 2, rsn[1]);
-		if (offset < 0) {
-			ret = -EINVAL;
-			goto validate_done;
-		}
-		mfpc = get_unaligned_le16(rsn + 2 + offset) & BIT(7);
-		akm = connect_akm(&params->crypto, rsn + 2, rsn[1], target,
-				  target_rsn(wiphy, params, target), mfpc,
-				  pairwise, group);
-		ret = akm ? select_rsn(rsn + 2, rsn[1], akm, pairwise, group,
-				       rsn_body) :
-			    -EOPNOTSUPP;
-		if (ret < 0)
-			goto validate_done;
-		rsn_size = ret;
-		sae = akm == WLAN_AKM_SUITE_SAE;
-		ret = 0;
 	}
 validate_done:
 	if (ret < 0) {
@@ -2784,6 +2862,9 @@ validate_done:
 	}
 	wifi->connect_channel = channel;
 	wifi->connect_privacy = !open_net;
+	wifi->connect_pairwise = pairwise;
+	wifi->connect_group = group;
+	wifi->mic_failure_pending = false;
 	memcpy(wifi->ssid, params->ssid, params->ssid_len);
 	wifi->ssid_len = params->ssid_len;
 	memset(payload, 0, sizeof(wifi->connect_payload));
@@ -2792,7 +2873,8 @@ validate_done:
 	payload[7] = ieee80211_frequency_to_channel(channel->center_freq);
 	payload[8] = band;
 	payload[0x46] = sae ? CONNECT_AUTH_SAE : CONNECT_AUTH_OPEN;
-	payload[0x47] = open_net ? CONNECT_AKM_NONE : firmware_akm(akm);
+	payload[0x47] = open_net ? CONNECT_AKM_NONE :
+		wpa ? CONNECT_AKM_WPA_PSK : firmware_akm(akm);
 	put_unaligned_le16(fw_cipher, payload + 0x48);
 	if (!open_net && !sae) {
 		put_unaligned_le16(32, payload + 0x4a);
@@ -2807,8 +2889,11 @@ validate_done:
 	ssid[2] = params->ssid_len;
 	memcpy(ssid + 3, params->ssid, params->ssid_len);
 	append_tlv(payload, &size, 342, ssid, 3 + params->ssid_len);
-	if (!open_net) {
+	if (wpa)
+		append_tlv(payload, &size, WLAN_EID_VENDOR_SPECIFIC, wpa + 2, wpa[1]);
+	else if (!open_net)
 		append_tlv(payload, &size, WLAN_EID_RSN, rsn_body, rsn_size);
+	if (!open_net) {
 		if (sae) {
 			put_unaligned_le16(params->crypto.sae_pwd_len, password);
 			memcpy(password + 2, params->crypto.sae_pwd,
@@ -2821,7 +2906,7 @@ validate_done:
 	}
 	append_tlv(payload, &size, 376, mld_defaults, sizeof(mld_defaults));
 	wifi->connect_size = size;
-	if (open_net) {
+	if (open_net || wpa) {
 		if (params->ie_len)
 			memcpy(wifi->request_ie, params->ie, params->ie_len);
 		wifi->request_ie_size = params->ie_len;
@@ -3036,6 +3121,8 @@ static void connect_worker(struct work_struct *work)
 	if (wifi->connected) {
 		wifi->connected_at = jiffies;
 		wifi->station_start = wifi->netdev->stats;
+		wifi->cqm_rssi_last = 0;
+		wifi->cqm_rssi_next = jiffies;
 	}
 	if (wifi->connected && !roam_scan) {
 		int roam_ret = command(wifi, 0x20016, NULL, 0);
@@ -3087,11 +3174,81 @@ static void connect_worker(struct work_struct *work)
 	mutex_unlock(&wifi->lock);
 }
 
+/* How often a configured RSSI threshold is checked while connected. */
+#define CQM_RSSI_INTERVAL (2 * HZ)
+
+/*
+ * Decide whether @signal makes a connection quality monitor event, with the
+ * rule mac80211 applies to its beacon signal: LOW when the signal is below the
+ * threshold and more than the hysteresis below the last event's signal, HIGH
+ * when it is above the threshold and more than the hysteresis above it. The
+ * first reading after the threshold is set or the link comes up (@last == 0)
+ * reports its side at once. Returns the event, or -1 for none.
+ */
+static int cqm_rssi_event(s32 thold, u32 hyst, s32 *last, s32 signal)
+{
+	s64 moved;
+
+	if (!thold || !signal)
+		return -1;
+	moved = *last ? (s64)signal - *last : 0;
+	if (signal < thold && (!*last || -moved > hyst)) {
+		*last = signal;
+		return NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW;
+	}
+	if (signal > thold && (!*last || moved > hyst)) {
+		*last = signal;
+		return NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH;
+	}
+	return -1;
+}
+
+/*
+ * Check the link's signal against the threshold, at most once per
+ * CQM_RSSI_INTERVAL. A reading that a station query took within the interval
+ * is used as it is; otherwise the link status is read again. Called with the
+ * lock held; returns the event for the caller to send once it is dropped.
+ */
+static int cqm_rssi_poll_locked(struct centauri_wifi *wifi, s32 *signal)
+{
+	if (!wifi->cqm_rssi_thold || !wifi->connected ||
+	    time_before(jiffies, wifi->cqm_rssi_next))
+		return -1;
+	wifi->cqm_rssi_next = jiffies + CQM_RSSI_INTERVAL;
+	if (!wifi->station_signal_valid ||
+	    time_after_eq(jiffies, wifi->station_signal_at + CQM_RSSI_INTERVAL))
+		query_link_status(wifi);
+	if (!wifi->station_signal_valid)
+		return -1;
+	*signal = wifi->station_signal;
+	return cqm_rssi_event(wifi->cqm_rssi_thold, wifi->cqm_rssi_hyst,
+			      &wifi->cqm_rssi_last, *signal);
+}
+
+/*
+ * The key a Michael MIC failure is reported for, or -1 when the link uses no
+ * TKIP. The firmware's event does not say which key failed: only the group key
+ * is TKIP when the pairwise key is not; with TKIP for both it is reported as
+ * the pairwise key's. Either way the supplicant counts it towards the TKIP
+ * countermeasures.
+ */
+static int mic_failure_key(u32 pairwise, u32 group)
+{
+	if (pairwise == WLAN_CIPHER_SUITE_TKIP)
+		return NL80211_KEYTYPE_PAIRWISE;
+	if (group == WLAN_CIPHER_SUITE_TKIP)
+		return NL80211_KEYTYPE_GROUP;
+	return -1;
+}
+
 static void link_worker(struct work_struct *work)
 {
 	struct centauri_wifi *wifi = container_of(to_delayed_work(work), struct centauri_wifi, link_work);
 	bool was_connected, disconnected, alpha_halted, local = false;
 	u16 reason = WLAN_REASON_UNSPECIFIED;
+	u8 bssid[ETH_ALEN];
+	int cqm_event = -1, mic_key = -1;
+	s32 cqm_signal = 0;
 
 	mutex_lock(&wifi->lock);
 	if (wifi->transport_paused) {
@@ -3130,8 +3287,27 @@ static void link_worker(struct work_struct *work)
 		wifi->station_tx_info_at = jiffies - HZ;
 		wifi->station_beacon_at = jiffies - HZ;
 		wifi->station_phy_dump_at = jiffies - HZ;
+	} else if (was_connected && !alpha_halted) {
+		cqm_event = cqm_rssi_poll_locked(wifi, &cqm_signal);
+		if (wifi->mic_failure_pending)
+			mic_key = mic_failure_key(wifi->connect_pairwise,
+						  wifi->connect_group);
+		memcpy(bssid, wifi->bssid, ETH_ALEN);
 	}
+	wifi->mic_failure_pending = false;
 	mutex_unlock(&wifi->lock);
+	if (mic_key >= 0) {
+		dev_warn_ratelimited(&wifi->control->pdev->dev,
+				     "Michael MIC failure (%s key, %u so far)\n",
+				     mic_key == NL80211_KEYTYPE_PAIRWISE ?
+					     "pairwise" : "group",
+				     wifi->mic_failures);
+		cfg80211_michael_mic_failure(wifi->netdev, bssid, mic_key, -1,
+					     NULL, GFP_KERNEL);
+	}
+	if (cqm_event >= 0)
+		cfg80211_cqm_rssi_notify(wifi->netdev, cqm_event, cqm_signal,
+					 GFP_KERNEL);
 	if (disconnected) {
 		if (was_connected) {
 			netif_stop_queue(wifi->netdev);
@@ -3680,6 +3856,24 @@ out:
 	return ret;
 }
 
+static int wifi_set_cqm_rssi_config(struct wiphy *wiphy,
+				    struct net_device *netdev,
+				    s32 rssi_thold, u32 rssi_hyst)
+{
+	struct centauri_wifi *wifi = *(struct centauri_wifi **)wiphy_priv(wiphy);
+
+	if (netdev != wifi->netdev)
+		return -EOPNOTSUPP;
+	mutex_lock(&wifi->lock);
+	wifi->cqm_rssi_thold = rssi_thold;
+	wifi->cqm_rssi_hyst = rssi_hyst;
+	/* Report the side of the new threshold at the next check. */
+	wifi->cqm_rssi_last = 0;
+	wifi->cqm_rssi_next = jiffies;
+	mutex_unlock(&wifi->lock);
+	return 0;
+}
+
 static int wifi_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			    const u8 *mac, struct station_info *sinfo)
 {
@@ -3896,6 +4090,7 @@ static const struct cfg80211_ops wifi_ops = {
 	.dump_station = wifi_dump_station,
 	.get_channel = wifi_get_channel,
 	.dump_survey = wifi_dump_survey,
+	.set_cqm_rssi_config = wifi_set_cqm_rssi_config,
 };
 
 static int net_open(struct net_device *netdev)
