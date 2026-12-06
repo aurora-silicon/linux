@@ -446,6 +446,8 @@ struct apple_dart {
 	/* J613 MTP keeps issuing DMA in the boot loader identity domain. */
 	bool live_mtp;
 	bool live_mtp_sleep;
+	/* PCIe port left in reset after failed remove: block suspend until link recovers. */
+	bool port_reset_held;
 	u32 four_level : 1;
 	u32 locked : 1;
 	u32 tunneled : 1;
@@ -7547,7 +7549,8 @@ static void apple_dart_remove(struct platform_device *pdev)
 	 * block after that clock is running again.
 	 */
 	if (!dart->locked && !dart->retained_mtp && !dart->live_mtp &&
-	    !READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated)) {
+	    !READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated) &&
+	    !READ_ONCE(dart->port_reset_held)) {
 		if (pm_runtime_resume_and_get(&pdev->dev) >= 0) {
 			apple_dart_hw_reset(dart);
 			pm_runtime_put_sync(&pdev->dev);
@@ -7563,7 +7566,7 @@ static void apple_dart_remove(struct platform_device *pdev)
 	iommu_device_unregister(&dart->iommu);
 	iommu_device_sysfs_remove(&dart->iommu);
 
-	if (!dart->live_mtp)
+	if (!dart->live_mtp && !READ_ONCE(dart->port_reset_held))
 		clk_bulk_disable_unprepare(dart->num_clks, dart->clks);
 }
 
@@ -7930,6 +7933,8 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 
 	/* Runtime PM may not stop the live MTP; system sleep uses its own callbacks. */
 	if (dart->live_mtp)
+		return -EBUSY;
+	if (READ_ONCE(dart->port_reset_held))
 		return -EBUSY;
 	/* Native owners restore after host clocks and before their requesters. */
 	if ((dart->managed_sids && READ_ONCE(dart->sleep_record)) || READ_ONCE(dart->cio_active))
@@ -8662,10 +8667,80 @@ EXPORT_SYMBOL_GPL(apple_dart_set_pmp_sleep);
  * restarts the port clock in its own noirq callbacks. The adopted J613 MTP stays live:
  * system s2idle must retain, never reset it.
  */
+static DEFINE_MUTEX(apple_dart_port_reset_lock);
+
+int apple_dart_retain_reset_hold(struct device *dev)
+{
+	struct apple_dart *dart;
+	int ret;
+
+	if (!dev)
+		return -EINVAL;
+
+	mutex_lock(&apple_dart_port_reset_lock);
+	if (dev->driver != &apple_dart_driver.driver) {
+		mutex_unlock(&apple_dart_port_reset_lock);
+		return -ENODEV;
+	}
+	dart = dev_get_drvdata(dev);
+	if (!dart) {
+		mutex_unlock(&apple_dart_port_reset_lock);
+		return -ENODEV;
+	}
+	if (dart->port_reset_held) {
+		mutex_unlock(&apple_dart_port_reset_lock);
+		return 0;
+	}
+	if (!try_module_get(THIS_MODULE)) {
+		mutex_unlock(&apple_dart_port_reset_lock);
+		return -ENODEV;
+	}
+	get_device(dev);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		put_device(dev);
+		module_put(THIS_MODULE);
+		mutex_unlock(&apple_dart_port_reset_lock);
+		return ret;
+	}
+	WRITE_ONCE(dart->port_reset_held, true);
+	mutex_unlock(&apple_dart_port_reset_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_retain_reset_hold);
+
+void apple_dart_release_reset_hold(struct device *dev)
+{
+	struct apple_dart *dart;
+	bool release = false;
+
+	if (!dev)
+		return;
+
+	mutex_lock(&apple_dart_port_reset_lock);
+	if (dev->driver == &apple_dart_driver.driver) {
+		dart = dev_get_drvdata(dev);
+		if (dart && dart->port_reset_held) {
+			WRITE_ONCE(dart->port_reset_held, false);
+			release = true;
+		}
+	}
+	mutex_unlock(&apple_dart_port_reset_lock);
+
+	if (release) {
+		pm_runtime_put(dev);
+		put_device(dev);
+		module_put(THIS_MODULE);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_dart_release_reset_hold);
+
 static int apple_dart_system_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (READ_ONCE(dart->port_reset_held))
+		return -EBUSY;
 	if (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 	if (!dart->live_mtp)
@@ -8709,6 +8784,8 @@ static __maybe_unused int apple_dart_sys_suspend_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
+	if (READ_ONCE(dart->port_reset_held))
+		return -EBUSY;
 	if (READ_ONCE(dart->m5_sleep_owner) || READ_ONCE(dart->display_dark)) {
 		dart->v27_noirq_skip = true;
 		return 0;
