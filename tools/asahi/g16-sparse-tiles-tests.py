@@ -46,6 +46,7 @@ mod uapi {
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY: u32 = 1 << 11;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD: u32 = 1 << 12;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_SPARSE_TILES: u32 = 1 << __SPARSE_SHIFT__;
+    pub const DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED: u64 = 1 << 48;
 
     #[derive(Default)]
     pub struct drm_asahi_params_global {
