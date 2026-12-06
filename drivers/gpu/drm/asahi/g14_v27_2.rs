@@ -231,6 +231,62 @@ fn pmgr_gpu_busy_put() {
     unsafe { apple_pmgr_gpu_busy_put() };
 }
 
+extern "C" {
+    fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)
+        -> core::ffi::c_int;
+    fn asahi_clpc_gpu_set_active(gpu: *mut core::ffi::c_void, active: bool);
+    fn asahi_clpc_gpu_power_cap_level(gpu: *mut core::ffi::c_void,
+                                      max_level: *mut core::ffi::c_uint) -> core::ffi::c_uint;
+    fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
+}
+
+/// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
+/// offers the cap (`apple,low-power-gpu-cap` with a Low Power mode ceiling). The runtime reports
+/// when work is in flight, which is when the cap may step down, and holds the firmware's
+/// performance ceiling at the cap's level (`g14_v27_2_abi::clpc_ceiling`).
+struct ClpcCap(core::ptr::NonNull<core::ffi::c_void>);
+
+// SAFETY: the provider's leaf spinlock and READ_ONCE/WRITE_ONCE serialize every access; the
+// reference has its own lifetime, independent of the provider device.
+unsafe impl Send for ClpcCap {}
+// SAFETY: as above; shared access never changes the reference's lifetime.
+unsafe impl Sync for ClpcCap {}
+
+impl ClpcCap {
+    /// The cap, `None` without one, or `EPROBE_DEFER` while its provider has not probed.
+    fn get(dev: &device::Device) -> Result<Option<Self>> {
+        let mut out = core::ptr::null_mut();
+        // SAFETY: a live platform device and a writable result; C returns an owned reference,
+        // or NULL when the GPU has no CLPC cap.
+        let ret = unsafe { asahi_clpc_gpu_get(dev.as_raw().cast(), &mut out) };
+        if ret == ENODEV.to_errno() {
+            return Ok(None);
+        }
+        kernel::error::to_result(ret)?;
+        Ok(core::ptr::NonNull::new(out).map(Self))
+    }
+
+    fn set_active(&self, active: bool) {
+        // SAFETY: the reference returned by get is live until Drop.
+        unsafe { asahi_clpc_gpu_set_active(self.0.as_ptr(), active) };
+    }
+
+    /// The cap's reduction level and its maximum (0 when uncapped).
+    fn level(&self) -> (u32, u32) {
+        let mut max_level: core::ffi::c_uint = 0;
+        // SAFETY: the reference is live and `max_level` is writable.
+        let level = unsafe { asahi_clpc_gpu_power_cap_level(self.0.as_ptr(), &mut max_level) };
+        (level, max_level)
+    }
+}
+
+impl Drop for ClpcCap {
+    fn drop(&mut self) {
+        // SAFETY: releases exactly the reference returned by get (clearing its activity).
+        unsafe { asahi_clpc_gpu_put(self.0.as_ptr()) };
+    }
+}
+
 /// The ASC control page and Fender operating-point page, kept mapped until the firmware is stopped.
 pub(crate) struct AscControl(*mut u8, *mut u8);
 // SAFETY: device register pages; accesses are single 32-bit MMIO operations.
@@ -627,6 +683,8 @@ pub(crate) fn start<'a>(
         set_gpu_auto_pm(dev, false),
         EOPNOTSUPP,
     )?;
+    // Before anything the firmware could reach: a CLPC that has not probed defers the GPU.
+    let clpc = ClpcCap::get(dev)?;
     let geometry = mmu::UatGeometry { ias: cfg.uat_ias, oas: cfg.uat_oas };
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
@@ -738,6 +796,7 @@ pub(crate) fn start<'a>(
     graph.kernel_uat().attach_firmware_window(window);
     let backend = Backend::start(
         &drm, dev, notify, peer, root, graph, pool, asc, fault, cfg, idle_off_allowed, auto_pm,
+        clpc,
     )?;
     Ok(Started { backend, drm, binding, resources })
 }
@@ -926,6 +985,10 @@ struct State {
     auto_pm: g14_v27_2_abi::AutoPmState,
     /// Set while a PMGR fabric/DCS busy reference is held for active GPU work.
     gpu_busy_held: bool,
+    /// The CLPC low-power GPU cap, told when `gpu_busy_held` changes.
+    clpc: Option<ClpcCap>,
+    /// The performance state the Globals ceilings hold (the top state until the cap lowers it).
+    perf_ceiling: u32,
     /// A fault or timeout the firmware reported (error, named slot), answered by `recover`.
     firmware_error: Option<(Error, i32)>,
     recoveries: u64,
@@ -1009,6 +1072,9 @@ impl State {
         if !self.gpu_busy_held {
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
+            if let Some(clpc) = &self.clpc {
+                clpc.set_active(true);
+            }
         }
         Ok(())
     }
@@ -1017,6 +1083,35 @@ impl State {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
+            if let Some(clpc) = &self.clpc {
+                clpc.set_active(false);
+            }
+        }
+    }
+
+    /// Holds the Globals performance ceilings at the CLPC low-power GPU cap's level: the top
+    /// state while uncapped (as the root set them), lower as the cap steps down. Writes only
+    /// on a change; without a cap nothing is ever written.
+    fn apply_clpc_cap(&mut self, dev: &device::Device) {
+        let Some(clpc) = &self.clpc else { return; };
+        let (level, max_level) = clpc.level();
+        let top = self.root.top_pstate();
+        let ceiling = g14_v27_2_abi::clpc_ceiling(top, level, max_level).min(top);
+        if ceiling == self.perf_ceiling {
+            return;
+        }
+        match self.root.set_perf_ceiling(ceiling) {
+            Ok(()) => {
+                if (ceiling == top) != (self.perf_ceiling == top) {
+                    dev_info!(dev, "GPU: low-power cap level {}/{}: performance ceiling {} -> {}\n",
+                              level, max_level, self.perf_ceiling, ceiling);
+                } else {
+                    dev_dbg!(dev, "GPU: low-power cap level {}/{}: performance ceiling {} -> {}\n",
+                             level, max_level, self.perf_ceiling, ceiling);
+                }
+                self.perf_ceiling = ceiling;
+            }
+            Err(err) => dev_warn!(dev, "GPU: low-power cap ceiling {} not set: {:?}\n", ceiling, err),
         }
     }
 
@@ -1327,6 +1422,7 @@ impl Runtime {
         if !self.healthy() || self.asleep.load(Ordering::Acquire) {
             return;
         }
+        state.apply_clpc_cap(&self.dev);
         while state.inflight.len() < POOL_SLOTS - 1 && !state.pending.is_empty() {
             let (packet, index) = (state.pending[0].0.clone(), state.pending[0].1);
             if vm_failed(&packet) {
@@ -2705,6 +2801,9 @@ impl Runtime {
             pmgr_gpu_busy_put();
             state.gpu_busy_held = false;
         }
+        // The state is kept below, but the CLPC reference is not the firmware's: return it,
+        // so the cap no longer waits on this GPU and a later bind can take it again.
+        drop(state.clpc.take());
         pmgr_gpu_tracking_stop();
         // Keep everything the firmware could reach for the rest of the boot, halted or not:
         // its page tables still name these pages, and the boot handoff window that start()
@@ -2745,6 +2844,7 @@ impl Backend {
         cfg: &'static hw::HwConfig,
         idle_off_allowed: bool,
         auto_pm: g14_v27_2_abi::AutoPmState,
+        clpc: Option<ClpcCap>,
     ) -> Result<Arc<Self>> {
         // The runtime is created empty first, so no allocation failure can drop firmware-visible
         // state. Every failure after the state is moved in goes through Runtime::stop, which
@@ -2792,6 +2892,7 @@ impl Backend {
             }
         };
         pmgr_gpu_tracking_start();
+        let perf_ceiling = root.top_pstate();
         *runtime.state.lock() = Some(State {
             peer, root, pool, asc, fault, queue, last,
             sequence: u64::from(head),
@@ -2819,6 +2920,8 @@ impl Backend {
             idle_off_allowed,
             auto_pm,
             gpu_busy_held: false,
+            clpc,
+            perf_ceiling,
             firmware_error: None,
             recoveries: 0,
             recovery_window: 0,
