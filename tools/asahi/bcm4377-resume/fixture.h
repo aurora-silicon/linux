@@ -66,7 +66,7 @@ struct device { struct pci_dev *pci; };
 struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data*); int (*send_ptb)(struct bcm4377_data*,const struct firmware*); };
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
-	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
+	bool wake_armed, quiesced, hci_quiesced, needs_reset, cal_needed, cal_loaded;
 	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
@@ -190,10 +190,13 @@ static void cancel_delayed_work_sync(struct delayed_work *w) {if(w==&active->hde
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
 static void *pci_get_drvdata(struct pci_dev *p) {return p->data;}
 static unsigned int unquiesces;
+/* bcm4377_hci_close() may quiesce the firmware while a recovery request
+ * is still queued; controls.c increments in_close around every close. */
+static int in_close;
 static void iowrite32(int val, void *addr)
 {
 	if (val == BCM4377_BAR0_SLEEP_CONTROL_QUIESCE) {
-		assert(!request.fn && !active->resume_work.queued && !active_running);
+		assert(in_close || (!request.fn && !active->resume_work.queued && !active_running));
 		quiesces++;
 	} else if (val == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
 		unquiesces++;

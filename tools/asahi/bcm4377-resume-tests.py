@@ -56,6 +56,9 @@ assert 'BAR2_CONTEXT_ADDR_HI' in hw_macros,hw_macros
 driver_macros=''.join(re.search(r'^#define '+name+r'\b.*$',s,re.M).group()+'\n' for name in ('BCM4377_BAR2_BOOTSTAGE','BCM4377_BAR2_RTI_STATUS','BCM4377_MAX_ACL_SIZE'))
 # bcm4377_suspend() undoes a failed wake arming through bcm4377_resume(), declared ahead of it.
 resume_decl=re.search(r'^static int bcm4377_resume\(struct device \*dev\);$',s,re.M).group()+'\n'
+# Drivers that read MMIO liveness before bcm4377_mmio_ready()'s definition declare it ahead.
+m=re.search(r'^static bool bcm4377_mmio_ready\(struct pci_dev \*pdev\);$',s,re.M)
+mmio_decl=m.group()+'\n' if m else ''
 fixture=fixture.replace('struct bcm4377_hw *hw;', 'const struct bcm4377_hw *hw;')
 table_callbacks='''
 static int send_cal(struct bcm4377_data *);
@@ -66,7 +69,7 @@ static int send_ptb(struct bcm4377_data *,const struct firmware *);
 #define bcm4377_send_ptb send_ptb
 #define bcm4378_send_ptb send_ptb
 '''
-code=driver_macros+fixture+hw_enum+hw_macros+table_callbacks+hw_table+resume_decl+'\n'.join(bodies.values())+'\n'.join(core_bodies.values())+extract(core,'hci_reset_dev_sync')+(r/'tools/asahi/bcm4377-resume/controls.c').read_text()
+code=driver_macros+fixture+hw_enum+hw_macros+table_callbacks+hw_table+resume_decl+mmio_decl+'\n'.join(bodies.values())+'\n'.join(core_bodies.values())+extract(core,'hci_reset_dev_sync')+(r/'tools/asahi/bcm4377-resume/controls.c').read_text()
 (o/'production.c').write_text(code);env=dict(os.environ,TMPDIR=str(o/'tmp'))
 c=subprocess.run(['cc','-std=gnu11','-pthread','-Wall','-Wextra','-Wno-unused-function','-Wno-unused-parameter','-fsanitize=address,undefined','-fno-pie','-no-pie',str(o/'production.c'),'-o',str(o/'controls')],env=env,capture_output=True,text=True)
 (o/'compile.log').write_text(c.stdout+c.stderr);assert not c.returncode,c.stderr
