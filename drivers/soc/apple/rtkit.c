@@ -29,6 +29,7 @@ enum {
 	APPLE_RTKIT_PWR_STATE_OFF = 0x00, /* power off, cannot be restarted */
 	APPLE_RTKIT_PWR_STATE_SLEEP = 0x01, /* sleeping, can be restarted */
 	APPLE_RTKIT_PWR_STATE_IDLE = 0x201, /* sleeping, retain state */
+	APPLE_RTKIT_PWR_STATE_PWRGATE = 0x202,
 	APPLE_RTKIT_PWR_STATE_QUIESCED = 0x10, /* running but no communication */
 	APPLE_RTKIT_PWR_STATE_ON = 0x20, /* normal operating state */
 	APPLE_RTKIT_PWR_STATE_INIT = 0x220, /* init after starting the coproc */
@@ -2382,6 +2383,7 @@ static void apple_rtkit_mark_running(struct apple_rtkit *rtk)
 
 	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_ON;
 	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	rtk->pwrgate_wake_pending = false;
 	rtk->syslog_inherited = true;
 	rtk->crashlog_inherited = true;
 	rtk->oslog_inherited = true;
@@ -2828,6 +2830,7 @@ int apple_rtkit_warm_restart(struct apple_rtkit *rtk)
 
 	rtk->crashed = false;
 	rtk->warm_restart = true;
+	rtk->pwrgate_wake_pending = false;
 	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_OFF;
 	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_OFF;
 	kfifo_reset(&rtk->sync_ack_fifo);
@@ -2924,6 +2927,7 @@ static void apple_rtkit_reset_session(struct apple_rtkit *rtk, bool keep_buffers
 	reinit_completion(&rtk->ap_pwr_ack_completion);
 
 	rtk->crashed = false;
+	rtk->pwrgate_wake_pending = false;
 	rtk->iop_power_state = APPLE_RTKIT_PWR_STATE_OFF;
 	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_OFF;
 
@@ -3005,6 +3009,10 @@ static int apple_rtkit_set_iop_power_state(struct apple_rtkit *rtk,
 	if (ret)
 		return ret;
 
+	/* PWRGATE acknowledgments identify the state in the low byte. */
+	if (state == APPLE_RTKIT_PWR_STATE_PWRGATE)
+		return (rtk->iop_power_state & 0xff) == (state & 0xff) ? 0 : -EINVAL;
+
 	if (rtk->iop_power_state != state)
 		return -EINVAL;
 	return 0;
@@ -3015,8 +3023,10 @@ static int apple_rtkit_boot_common(struct apple_rtkit *rtk, bool early_ap_power,
 {
 	int ret;
 
-	if (apple_rtkit_is_running(rtk))
+	if (apple_rtkit_is_running(rtk)) {
+		rtk->pwrgate_wake_pending = false;
 		return 0;
+	}
 	if (rtk->crashed)
 		return -EINVAL;
 
@@ -3063,13 +3073,19 @@ static int apple_rtkit_boot_common(struct apple_rtkit *rtk, bool early_ap_power,
 			     rtk->iop_power_state != APPLE_RTKIT_PWR_STATE_ON))
 		return apple_rtkit_ans_fail(rtk, -EPROTO);
 
-	if (early_ap_power)
-		return 0;
+	if (!early_ap_power) {
+		if (before_ap)
+			before_ap(data);
+		ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
+	}
 
-	if (before_ap)
-		before_ap(data);
+	if (!ret && rtk->pwrgate_wake_pending) {
+		if (!apple_rtkit_is_running(rtk))
+			return -EINVAL;
+		rtk->pwrgate_wake_pending = false;
+	}
 
-	return apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
+	return ret;
 }
 
 int apple_rtkit_boot(struct apple_rtkit *rtk)
@@ -3183,6 +3199,18 @@ int apple_rtkit_idle(struct apple_rtkit *rtk)
 	return apple_rtkit_idle_with(rtk, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_idle);
+
+int apple_rtkit_pwrgate(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_PWRGATE);
+	if (!ret)
+		rtk->pwrgate_wake_pending = true;
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_pwrgate);
 
 /* For the firmware 27 sleep: both state ACKs and the firmware's final IDLE_DONE.
  * A failed request has no wire generation; prohibit retry in this lifetime.
