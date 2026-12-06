@@ -296,6 +296,11 @@ struct macaudio_snd_data {
 		bool is_sense;
 		/* the front-end that applies the software speaker gain */
 		bool sw_gain;
+		/*
+		 * The front-end's trigger admitted the speaker start it is
+		 * running (macaudio_fe_trigger(), under its stream lock)
+		 */
+		bool spk_start_admitted;
 
 		/* backend props */
 		bool is_speakers;
@@ -3620,8 +3625,13 @@ static int macaudio_fe_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
+	bool refused = macaudio_fe_refuses(ma, rtd, substream, cmd);
 
-	if (macaudio_fe_refuses(ma, rtd, substream, cmd))
+	/* The back-ends this trigger starts next follow this decision */
+	if (ma->has_speakers && substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		WRITE_ONCE(ma->link_props[rtd->dai_link->id].spk_start_admitted,
+			   macaudio_trigger_starts(cmd) && !refused);
+	if (refused)
 		return macaudio_spk_refuse(ma);
 
 	/*
@@ -3653,6 +3663,28 @@ static void macaudio_quiet_refusals(struct snd_soc_card *card)
 }
 
 /*
+ * A speaker back-end may start: protection is granted, or the front-end whose
+ * trigger starts it admitted this start a moment before, under the same
+ * stream lock (DPCM triggers front-ends first, see macaudio_fe_links). By
+ * then that front-end's DMA runs: refusing here would leave it started
+ * behind a back-end DPCM keeps in PREPARE and never prepares again, and the
+ * next start of the stream fails. A grant withdrawn since the front-end's
+ * check stops the stream through macaudio_stop_speaker_playback(), which
+ * waits for this stream lock, as it does for a withdrawal after this check.
+ */
+static bool macaudio_be_start_admitted(struct macaudio_snd_data *ma,
+				       struct snd_soc_pcm_runtime *be, int stream)
+{
+	struct snd_soc_dpcm *dpcm;
+
+	for_each_dpcm_fe(be, stream, dpcm)
+		if (dpcm->fe->dpcm[stream].runtime_update == SND_SOC_DPCM_UPDATE_FE &&
+		    READ_ONCE(ma->link_props[dpcm->fe->dai_link->id].spk_start_admitted))
+			return true;
+	return macaudio_spk_admitted(ma);
+}
+
+/*
  * The back-end's link trigger runs before its DAIs: a refused start starts
  * nothing. A grant withdrawn after this check stops the stream through
  * macaudio_stop_speaker_playback(), under the same stream lock.
@@ -3674,7 +3706,8 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		if (macaudio_spk_leased(ma) && !macaudio_spk_admitted(ma))
+		if (macaudio_spk_leased(ma) &&
+		    !macaudio_be_start_admitted(ma, rtd, substream->stream))
 			return macaudio_spk_refuse(ma);
 		atomic64_or(BIT_ULL(id), &ma->bes_active);
 		break;
