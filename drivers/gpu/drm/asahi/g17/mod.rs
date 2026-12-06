@@ -1835,6 +1835,7 @@ impl Shared {
     fn note_changed(&self) {
         self.changed.notify_all();
         self.renders.notify();
+        self.progress.notify();
     }
 
     /// The session's port, valid while `lease` is held: shutdown and device loss join every

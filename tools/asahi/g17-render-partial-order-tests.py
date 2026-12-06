@@ -60,9 +60,11 @@ def fixture():
     kicks = '\n'.join([
         statement(kick, 'const QID_MAX: u8 ='), statement(kick, 'const KICK_TIMESTAMP_BITS: u32 ='), statement(kick, 'const KICK_TIMESTAMP_MASK: u64 ='),
         '#[derive(Copy, Clone, Debug, PartialEq, Eq)]', statement(kick, r'struct KickTimestamp\(u64\)'),
-        'impl KickTimestamp {', statement(kick, 'const ZERO: Self = Self\\(0\\)'),
-        statement(kick, 'const FIRST: Self ='), '}',
         item(kick, 'pub(crate) struct KickDependency {', True),
+        statement(kick, 'const KICK_TIMESTAMP_HALF: u64 ='),
+        'impl KickTimestamp {', statement(kick, r'const ZERO: Self = Self\(0\)'),
+        statement(kick, 'const FIRST: Self ='),
+        item(kick, 'pub(crate) const fn is_later_than('), '}',
         item(kick, 'impl KickDependency {').replace('crate::g17::fw::kick::', '')])
     counts = '\n'.join([
         statement(pairs, 'const MULTI_PAIRS: u8 ='), statement(pairs, 'const COMPUTE_CHANNELS_MAX: usize ='),
@@ -81,11 +83,16 @@ mod g17 {
 ''' + counts + r'''
     }
     pub(crate) mod hazard { ''' + statement((G17 / 'hazard.rs').read_text(), 'const PUBLICATION_BARRIERS: usize =') + r''' }
-    pub(crate) mod fw { pub(crate) mod m5 { pub(crate) mod compute {
+    pub(crate) mod fw {
+        pub(crate) mod kick { ''' + statement(kick, 'const KICK_DEPENDENCIES: usize =') + ' ' + statement(
+            kick, 'const KICK_BARRIERS_MAX: usize =') + r''' }
+        pub(crate) mod m5 { pub(crate) mod compute {
         pub(crate) fn explicit_dependency(_: &crate::Board) -> u8 { 3 }
     } } }
 }
-''' + kicks + '\n' + '#[derive(Copy, Clone)]\n' + item(render, 'pub(crate) struct RenderDependencies {') + '\n' + item(
+const ENOSPC: i32 = -28;
+type Result<T = ()> = std::result::Result<T, i32>;
+''' + kicks + '\n' + statement(render, 'const RENDER_INPUT_SOURCES_MAX: usize =') + '\n' + '#[derive(Copy, Clone)]\n' + item(render, 'pub(crate) struct RenderDependencies {') + '\n' + item(
         render, 'impl RenderDependencies {') + '\n' + item(render, 'struct RenderBarriers {') + '\n' + item(
         render, 'fn render_barriers(') + r'''
 
