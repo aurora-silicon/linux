@@ -952,6 +952,8 @@ struct apple_sleep {
 	unsigned long *driver_down;
 	void __iomem *clk_mux;
 	void __iomem *mcc[MCC_CHANNELS];
+	unsigned int nmcc_mapped;
+	unsigned int namcc_mapped;
 	void __iomem *socni[SLEEP_SOCNI_MAX];
 	/* T8142: the clock word macOS writes after the memory controller ("mem-clk") */
 	void __iomem *mem_clk;
@@ -1163,6 +1165,15 @@ struct apple_sleep {
 	u32 s2idle_aon_auto_saved[SLEEP_S2IDLE_AON_MAX];
 	u32 s2idle_apcie_gp_saved;
 	bool s2idle_apcie_gp_set;
+	struct device *s2idle_ans_dev;
+	bool s2idle_ans_armed;
+	bool s2idle_pcie_ready;
+	bool s2idle_ans_lowered;
+	u32 s2idle_apcie_ps_saved[6];
+	u32 s2idle_ans_ps_after;
+	int s2idle_ans_stop_ret;
+	int s2idle_ans_off_ret;
+	int s2idle_ans_on_ret;
 	u32 s2idle_cpm_saved[2];
 	unsigned int s2idle_cpm_set;
 	/* The sleep bus's queue, by its SPMI generation */
@@ -1932,6 +1943,26 @@ void apple_sleep_coproc_set_ready(struct device *dev, bool ready)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_set_ready);
 
+/*
+ * Already stopped and powered down before system suspend (for example by
+ * runtime PM): pass the pre-commit readiness gate without running @last_stop
+ * or touching its ASC MMIO registers at commit time.
+ */
+void apple_sleep_coproc_set_quiesced(struct device *dev)
+{
+	struct apple_sleep_coproc *c;
+
+	guard(mutex)(&apple_sleep_coprocs_lock);
+	c = apple_sleep_coproc_find(dev);
+	if (!c)
+		return;
+	c->ready = true;
+	c->stopped = true;
+	c->stop_ret = 0;
+	c->wake_err = 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_coproc_set_quiesced);
+
 bool apple_sleep_coproc_stopped(struct device *dev)
 {
 	struct apple_sleep_coproc *c;
@@ -2038,6 +2069,7 @@ static bool apple_sleep_coproc_lowers(u32 ps)
 
 	for (i = 0; i < SLEEP_COPROCS; i++)
 		if (apple_sleep_coprocs[i].dev && apple_sleep_coprocs[i].ready &&
+		    !apple_sleep_coprocs[i].stopped &&
 		    ((apple_sleep->soc->regions && apple_sleep_coprocs[i].domain) ?
 		     sleep_ps_offset(apple_sleep, apple_sleep_coprocs[i].domain) == ps :
 		     apple_sleep_coprocs[i].ps && apple_sleep_coprocs[i].ps == ps))
@@ -6631,25 +6663,28 @@ static void t8132_mcc_step_down(void __iomem *reg)
 /*
  * What macOS does on the memory controller before the gates, measured on T8132: each AMCC
  * plane's enables cleared in step, bit 8 first (bit 9 exists only on the second plane), then
- * two memory controllers' lane enables down to 0, the first controller's second word, and
- * each plane's stage word stepped down from 7.
+ * each active DCS channel's enables down to 0, the first controller's lane word, and each
+ * plane's stage word stepped down from 7. Older DTBs only describe AMCC0 (amcc0..1, mcc0..1);
+ * newer DTBs add AMCC1 (amcc2..3, mcc2..3) and all mapped planes/channels are stepped down.
  */
 static void t8132_sleep_mcc_stop(struct apple_sleep *s)
 {
 	static const u8 order[] = { 8, 0, 1, 2, 3, 4, 9, 5, 6, 7 };
 	static const u8 stages[] = { 0, 1, 2 };
-	int i, plane, ch;
+	unsigned int namcc = s->namcc_mapped ?: s->soc->namcc;
+	unsigned int nmcc = s->nmcc_mapped ?: s->soc->nmcc;
+	unsigned int i, plane, ch;
 
 	for (i = 0; i < ARRAY_SIZE(order); i++)
-		for (plane = 0; plane < s->soc->namcc; plane++)
+		for (plane = 0; plane < namcc; plane++)
 			t8132_amcc_clear_bits(s->amcc[plane] + T8132_AMCC_ENABLES, &order[i], 1);
 
-	for (ch = 0; ch < s->soc->nmcc; ch++)
+	for (ch = 0; ch < nmcc; ch++)
 		t8132_mcc_step_down(s->mcc[ch] + MCC_ENABLES);
 
 	t8132_mcc_step_down(s->mcc[0] + MCC_LANES);
 
-	for (plane = 0; plane < s->soc->namcc; plane++)
+	for (plane = 0; plane < namcc; plane++)
 		t8132_amcc_clear_bits(s->amcc[plane] + T8132_AMCC_STAGES, stages,
 				      ARRAY_SIZE(stages));
 }
@@ -8065,18 +8100,165 @@ static const struct platform_suspend_ops apple_sleep_early_ops = {
 	.deep_vetoed = apple_sleep_deep_vetoed,
 };
 
+bool apple_sleep_s2idle_can_power_off_ans(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+	const struct apple_sleep_domains *d;
+
+	if (!s || !s->apcie_phy_tunable || s->soc->apcie_gen4 ||
+	    sleep_apcie_ports_orphaned(s))
+		return false;
+	d = &s->soc->ps;
+	return d->ans && d->apcie_gp && d->apcie_sys_gp &&
+	       d->apcie_st && d->apcie_sys_st && d->apcie_phy_sw;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_can_power_off_ans);
+
+void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	if (!s)
+		return;
+	if (armed) {
+		s->s2idle_ans_dev = dev;
+		WRITE_ONCE(s->s2idle_pcie_ready, false);
+		WRITE_ONCE(s->s2idle_ans_lowered, false);
+		WRITE_ONCE(s->s2idle_ans_on_ret, 0);
+		WRITE_ONCE(s->s2idle_ans_armed, true);
+	} else {
+		WRITE_ONCE(s->s2idle_ans_armed, false);
+		if (s->s2idle_ans_dev == dev)
+			s->s2idle_ans_dev = NULL;
+	}
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_arm_ans);
+
+bool apple_sleep_s2idle_ans_armed(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && READ_ONCE(s->s2idle_ans_armed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_ans_armed);
+
+void apple_sleep_s2idle_pcie_ready(bool ready)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	if (s)
+		WRITE_ONCE(s->s2idle_pcie_ready, ready);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_pcie_ready);
+
+bool apple_sleep_s2idle_apcie_lowered(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && READ_ONCE(s->s2idle_ans_lowered);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_apcie_lowered);
+
+bool apple_sleep_s2idle_ans_failed(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	return s && READ_ONCE(s->s2idle_ans_lowered) && READ_ONCE(s->s2idle_ans_on_ret);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_s2idle_ans_failed);
+
+static void apple_sleep_s2idle_lower_ans(struct apple_sleep *s)
+{
+	const struct apple_sleep_domains *d = &s->soc->ps;
+	struct apple_sleep_coproc *c = NULL;
+	unsigned long flags;
+	int i;
+
+	if (!s->apcie_phy_tunable || s->soc->apcie_gen4 || pm_wakeup_pending())
+		return;
+	for (i = 0; i < SLEEP_COPROCS; i++) {
+		if (apple_sleep_coprocs[i].dev == s->s2idle_ans_dev &&
+		    apple_sleep_coprocs[i].pcie_ans) {
+			c = &apple_sleep_coprocs[i];
+			break;
+		}
+	}
+	if (!c || c->stopped)
+		return;
+
+	local_irq_save(flags);
+	if (c->last_check && c->last_check(c->data)) {
+		local_irq_restore(flags);
+		return;
+	}
+	s->s2idle_apcie_ps_saved[0] = readl(s->ps + d->ans);
+	s->s2idle_apcie_ps_saved[1] = readl(s->ps + d->apcie_gp);
+	s->s2idle_apcie_ps_saved[2] = readl(s->ps + d->apcie_sys_gp);
+	s->s2idle_apcie_ps_saved[3] = readl(s->ps + d->apcie_st);
+	s->s2idle_apcie_ps_saved[4] = readl(s->ps + d->apcie_sys_st);
+	s->s2idle_apcie_ps_saved[5] = readl(s->ps + d->apcie_phy_sw);
+
+	s->s2idle_ans_stop_ret = c->last_stop ? c->last_stop(c->data) : 0;
+	apple_sleep_coproc_run_off(c);
+	dsb(sy);
+
+	s->apcie_port_stopped = false;
+	apple_sleep_lower_apcie(s);
+	s->s2idle_ans_off_ret = sleep_ps_wait_off(s, d->ans);
+	s->s2idle_ans_ps_after = readl(s->ps + d->ans);
+	WRITE_ONCE(s->s2idle_ans_lowered, true);
+	local_irq_restore(flags);
+}
+
+static void apple_sleep_s2idle_raise_ans(struct apple_sleep *s)
+{
+	const struct apple_sleep_domains *d = &s->soc->ps;
+	const u32 ps_offs[6] = {
+		d->ans, d->apcie_gp, d->apcie_sys_gp,
+		d->apcie_st, d->apcie_sys_st, d->apcie_phy_sw,
+	};
+	unsigned long flags;
+	unsigned int p;
+	int i;
+
+	local_irq_save(flags);
+	WRITE_ONCE(s->s2idle_ans_on_ret, apple_sleep_raise_apcie(s));
+	if (!s->s2idle_ans_on_ret) {
+		for (i = 0; i < ARRAY_SIZE(ps_offs); i++) {
+			u32 saved = s->s2idle_apcie_ps_saved[i];
+
+			if (FIELD_GET(PS_TARGET, saved) == FIELD_MAX(PS_TARGET) &&
+			    !(saved & PS_AUTO_ENABLE))
+				sleep_ps_restore(s->ps + ps_offs[i], saved);
+		}
+	}
+	s->apcie_port_stopped = false;
+	for (p = 0; p < s->napcie_ports; p++)
+		WRITE_ONCE(s->apcie_ports[p].down, true);
+	for (i = 0; i < SLEEP_COPROCS; i++) {
+		if (apple_sleep_coprocs[i].dev == s->s2idle_ans_dev &&
+		    apple_sleep_coprocs[i].pcie_ans) {
+			apple_sleep_coprocs[i].stopped = false;
+			break;
+		}
+	}
+	local_irq_restore(flags);
+}
+
 static int apple_sleep_s2idle_prepare_late(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 	const struct apple_sleep_soc *soc;
+	bool ans_want;
 	int i;
 
 	if (!s)
 		return 0;
 
 	soc = s->soc;
+	ans_want = READ_ONCE(s->s2idle_ans_armed) && READ_ONCE(s->s2idle_pcie_ready);
 	if (!soc->s2idle_aon_auto.count && !soc->s2idle_ps_off.count &&
-	    !soc->s2idle_ps_extra.count && !soc->s2idle_aon_off.count)
+	    !soc->s2idle_ps_extra.count && !soc->s2idle_aon_off.count && !ans_want)
 		return 0;
 
 	s->s2idle_active = false;
@@ -8085,6 +8267,11 @@ static int apple_sleep_s2idle_prepare_late(void)
 	s->s2idle_aon_lowered = 0;
 	s->s2idle_aon_auto_set = 0;
 	s->s2idle_apcie_gp_set = false;
+	WRITE_ONCE(s->s2idle_ans_lowered, false);
+	s->s2idle_ans_stop_ret = 0;
+	s->s2idle_ans_off_ret = 0;
+	WRITE_ONCE(s->s2idle_ans_on_ret, 0);
+	s->s2idle_ans_ps_after = 0;
 	s->s2idle_cpm_set = 0;
 
 	for (i = 0; i < soc->s2idle_aon_auto.count && i < SLEEP_S2IDLE_AON_MAX; i++) {
@@ -8134,7 +8321,10 @@ static int apple_sleep_s2idle_prepare_late(void)
 		s->s2idle_aon_lowered |= BIT(i);
 	}
 
-	if (soc->ps.apcie_sys_gp) {
+	if (ans_want)
+		apple_sleep_s2idle_lower_ans(s);
+
+	if (!s->s2idle_ans_lowered && soc->ps.apcie_sys_gp) {
 		void __iomem *reg = s->ps + soc->ps.apcie_sys_gp;
 		u32 val = readl(reg);
 
@@ -8173,7 +8363,7 @@ static void apple_sleep_s2idle_restore_early(void)
 	const struct apple_sleep_soc *soc;
 	int i;
 
-	if (!s || !s->s2idle_active)
+	if (!s || (!s->s2idle_active && !s->s2idle_ans_lowered))
 		return;
 
 	soc = s->soc;
@@ -8189,6 +8379,9 @@ static void apple_sleep_s2idle_restore_early(void)
 		sleep_ps_restore(s->ps + soc->ps.apcie_sys_gp, s->s2idle_apcie_gp_saved);
 		s->s2idle_apcie_gp_set = false;
 	}
+
+	if (s->s2idle_ans_lowered)
+		apple_sleep_s2idle_raise_ans(s);
 
 	for (i = soc->s2idle_aon_off.count - 1; i >= 0; i--) {
 		if (i >= SLEEP_S2IDLE_AON_MAX || !(s->s2idle_aon_lowered & BIT(i)))
@@ -8220,12 +8413,35 @@ static void apple_sleep_s2idle_restore_early(void)
 				 s->s2idle_aon_auto_saved[i]);
 	}
 	s->s2idle_aon_auto_set = 0;
+	if (s->s2idle_ans_lowered) {
+		if (s->s2idle_ans_on_ret)
+			dev_crit(s->dev, "s2idle: APCIe/ANS raise failed: %d\n",
+				 s->s2idle_ans_on_ret);
+		else
+			dev_info(s->dev, "s2idle: ANS/APCIe power-cycled (stop=%d off=%d ans=%#x)\n",
+				 s->s2idle_ans_stop_ret, s->s2idle_ans_off_ret,
+				 s->s2idle_ans_ps_after);
+	}
 	s->s2idle_active = false;
+}
+
+static void apple_sleep_s2idle_end(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	if (!s)
+		return;
+	WRITE_ONCE(s->s2idle_ans_armed, false);
+	WRITE_ONCE(s->s2idle_pcie_ready, false);
+	WRITE_ONCE(s->s2idle_ans_lowered, false);
+	WRITE_ONCE(s->s2idle_ans_on_ret, 0);
+	s->s2idle_ans_dev = NULL;
 }
 
 static const struct platform_s2idle_ops apple_sleep_s2idle_ops = {
 	.prepare_late = apple_sleep_s2idle_prepare_late,
 	.restore_early = apple_sleep_s2idle_restore_early,
+	.end = apple_sleep_s2idle_end,
 };
 
 static int apple_sleep_read_wake_sources(struct apple_sleep *s)
@@ -8355,6 +8571,33 @@ static int apple_sleep_map_numbered(struct apple_sleep *s, const char *prefix,
 	return 0;
 }
 
+static int apple_sleep_map_numbered_opt(struct apple_sleep *s, const char *prefix,
+					void __iomem **regs, unsigned int start,
+					unsigned int max, unsigned int *mapped)
+{
+	char name[16];
+	unsigned int i;
+
+	for (i = start; i < max; i++) {
+		void __iomem *base;
+
+		snprintf(name, sizeof(name), "%s%u", prefix, i);
+		base = apple_sleep_map(s->dev, name);
+		if (IS_ERR(base)) {
+			int err = PTR_ERR(base);
+
+			if (err == -ENOMEM)
+				return dev_err_probe(s->dev, err, "cannot map %s registers\n",
+						     name);
+			break;
+		}
+		regs[i] = base;
+	}
+
+	*mapped = i;
+	return 0;
+}
+
 static void apple_sleep_put_device(void *dev)
 {
 	put_device(dev);
@@ -8422,8 +8665,16 @@ static int apple_sleep_map_regs(struct apple_sleep *s)
 	ret = apple_sleep_map_numbered(s, "mcc", s->mcc, s->soc->nmcc);
 	if (ret)
 		return ret;
+	ret = apple_sleep_map_numbered_opt(s, "mcc", s->mcc, s->soc->nmcc, MCC_CHANNELS,
+					   &s->nmcc_mapped);
+	if (ret)
+		return ret;
 
 	ret = apple_sleep_map_numbered(s, "amcc", s->amcc, s->soc->namcc);
+	if (ret)
+		return ret;
+	ret = apple_sleep_map_numbered_opt(s, "amcc", s->amcc, s->soc->namcc, SLEEP_AMCC_MAX,
+					   &s->namcc_mapped);
 	if (ret)
 		return ret;
 
@@ -9178,9 +9429,78 @@ static const struct {
 	{ 6, 5 },	/* DISPEXT2 */
 	{ 8, 6 },	/* DISPEXT3 */
 };
-#define T6050_DISP_PMC_BWR	0x20
-#define T6050_DISP_PMC_BOOST	0x28
-static void __iomem *t6050_disp_pmc_en;
+
+#define T6050_DISP_PMC_DISP4_BASE	0x286700000ULL
+#define T6050_DISP_PMC_DISP4_OFF	0x106000
+#define T6050_DISP_PMC_BASE		(T6050_DISP_PMC_DISP4_BASE + T6050_DISP_PMC_DISP4_OFF)
+#define T6050_DISP_PMC_SIZE		0x2030
+#define T6050_DISP_PMC_REQ		0x0154
+#define T6050_DISP_PMC_ACK		0x0158
+#define T6050_DISP_PMC_BWR		0x2020
+#define T6050_DISP_PMC_BOOST		0x2028
+static DEFINE_MUTEX(t6050_disp_pmc_lock);
+static void __iomem *t6050_disp_pmc;
+
+static void __iomem *t6050_disp_pmc_map_locked(void)
+{
+	lockdep_assert_held(&t6050_disp_pmc_lock);
+	if (!t6050_disp_pmc)
+		t6050_disp_pmc = ioremap(T6050_DISP_PMC_BASE, T6050_DISP_PMC_SIZE);
+	return t6050_disp_pmc;
+}
+
+int apple_sleep_m5_display_pmc(struct device *dev, bool on)
+{
+	struct apple_sleep *s = apple_sleep;
+	struct resource *res;
+	void __iomem *pmc;
+	u32 v;
+	int ret;
+
+	if (!dev || !s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s))
+		return -ENODEV;
+	res = platform_get_resource_byname(to_platform_device(dev), IORESOURCE_MEM, "disp-4");
+	if (!res || res->start != T6050_DISP_PMC_DISP4_BASE ||
+	    resource_size(res) < T6050_DISP_PMC_DISP4_OFF + T6050_DISP_PMC_SIZE)
+		return -ENODEV;
+	guard(mutex)(&t6050_disp_pmc_lock);
+	pmc = t6050_disp_pmc_map_locked();
+	if (!pmc)
+		return -ENOMEM;
+	if (on) {
+		writel(readl(pmc + T6050_DISP_PMC_BOOST) | BIT(0), pmc + T6050_DISP_PMC_BOOST);
+		writel(readl(pmc + T6050_DISP_PMC_BWR) | BIT(0), pmc + T6050_DISP_PMC_BWR);
+		v = readl(pmc + T6050_DISP_PMC_REQ);
+		writel(v | BIT(2), pmc + T6050_DISP_PMC_REQ);
+	} else {
+		writel(readl(pmc + T6050_DISP_PMC_BOOST) & ~BIT(0), pmc + T6050_DISP_PMC_BOOST);
+		writel(readl(pmc + T6050_DISP_PMC_BWR) & ~BIT(0), pmc + T6050_DISP_PMC_BWR);
+		v = readl(pmc + T6050_DISP_PMC_REQ);
+		writel((v & ~BIT(2)) | BIT(10), pmc + T6050_DISP_PMC_REQ);
+	}
+	ret = readl_poll_timeout(pmc + T6050_DISP_PMC_ACK, v, (v & 0xf) == 0xf, 1, 2000);
+	if (ret)
+		dev_warn(s->dev, "internal display PMC %s: status %#x\n", on ? "on" : "off", v);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_m5_display_pmc);
+
+bool apple_sleep_m5_dispext_power_ready(struct device *dev)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned int d;
+
+	if (!dev || !s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s) ||
+	    s->soc->ndisp != ARRAY_SIZE(t6050_disp_ext_pmc) + 1)
+		return false;
+	for (d = 1; d < s->soc->ndisp; d++)
+		if (s->display[d].np == dev->of_node) {
+			guard(mutex)(&t6050_disp_pmc_lock);
+			return !!t6050_disp_pmc_map_locked();
+		}
+	return false;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_m5_dispext_power_ready);
 
 int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 {
@@ -9198,9 +9518,8 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 			break;
 	if (d == s->soc->ndisp)
 		return -ENODEV;
-	if (!t6050_disp_pmc_en)
-		t6050_disp_pmc_en = ioremap(0x286808000ULL, 0x30);
-	pmc = t6050_disp_pmc_en;
+	guard(mutex)(&t6050_disp_pmc_lock);
+	pmc = t6050_disp_pmc_map_locked();
 	if (!pmc)
 		return -ENOMEM;
 	boost = BIT(t6050_disp_ext_pmc[d - 1].boost);
@@ -9408,7 +9727,8 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	 */
 	suspend_set_ops(s->soc->early_context ? &apple_sleep_early_ops : &apple_sleep_ops);
 	if (s->soc->s2idle_aon_auto.count || s->soc->s2idle_ps_off.count ||
-	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count)
+	    s->soc->s2idle_ps_extra.count || s->soc->s2idle_aon_off.count ||
+	    s->apcie_phy_tunable)
 		s2idle_set_ops(&apple_sleep_s2idle_ops);
 	/*
 	 * Off on a binned part: there a wake has been seen to leave the SD reader and the PMP

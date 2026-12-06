@@ -4798,11 +4798,14 @@ static void program_process_pool_replay_nomem_test(struct kunit *test)
 
 static void fw_cold_boot(struct prog_fw *f);
 
-static int fw_rpm_wake(void *ctx)
+static int fw_rpm_wake(void *ctx, bool *held)
 {
 	struct prog_fw *f = ctx;
 	u64 first = 0;
 	int ret;
+
+	if (held)
+		*held = false;
 
 	if (!READ_ONCE(f->s.parked))
 		return 0;

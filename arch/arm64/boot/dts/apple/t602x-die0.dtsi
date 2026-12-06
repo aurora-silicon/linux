@@ -419,6 +419,8 @@
 			<0x2 0xa3e00000 0x0 0x100000>;
 		reg-names = "smc", "sram";
 		mboxes = <&smc_mbox>;
+		/* Told of a deep sleep last, after SEP and the other coprocessors stop. */
+		apple,sleep-late-notice;
 
 		smc_gpio: gpio {
 			compatible = "apple,smc-gpio";
@@ -754,9 +756,6 @@
 		resets = <&ps_disp0_cpu0>;
 		clocks = <&clk_disp0>;
 		phandle = <&dcp>;
-		// required bus properties for 'piodma' subdevice
-		#address-cells = <2>;
-		#size-cells = <2>;
 
 		disp0_piodma: piodma {
 			iommus = <&disp0_dart 4 0x100 0x0 0x10 0x0>;
@@ -773,13 +772,6 @@
 				};
 			};
 		};
-	};
-
-	display: display-subsystem {
-		compatible = "apple,display-subsystem";
-		iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>;
-		/* generate phandle explicitly for use in loader */
-		phandle = <&display>;
 	};
 
 	sep_dart: iommu@394ac0000 {
@@ -1330,5 +1322,15 @@
 		interrupts = <AIC_IRQ 0 1353 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_apcie_gp_sys>;
 		status = "disabled";
+	};
+};
+
+/ {
+	/* Component master without MMIO, outside the simple-bus. */
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>;
+		/* generate phandle explicitly for use in loader */
+		phandle = <&display>;
 	};
 };

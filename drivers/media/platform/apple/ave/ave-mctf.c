@@ -184,8 +184,11 @@ static const struct ave_mctf_word ave_mctf_process_25g83[] = {
 static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	/* MacBook Neo (T8140), encoder firmware 9003.78.0: captured at 1080p */
 	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_9003_78_0, true),
-	/* M4 Pro (T6040): same carrier sizes, no capture yet */
-	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6040_25G83, false),
+	/*
+	 * M4 Pro (T6040): the same encoder firmware version built for its
+	 * chip, whose H.264 and HEVC sessions use the Neo's command layout
+	 */
+	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6040_25G83, true),
 	/* M4 Max (J575c): same build, no capture yet */
 	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6041_25G83, false),
 };
@@ -469,6 +472,8 @@ int ave_mctf_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	/* Pin both pictures before publishing the command. */
 	s->input_mem = dst ? ave_vb2_get(&src->vb2_buf) : NULL;
 	s->output_mem = dst ? ave_vb2_get(&dst->vb2_buf) : NULL;
+	s->dma_faults = apple_ave_dma_fault_count(ave->dma_faults);
+	s->dma_faulted = false;
 	ret = ave_ipc_submit(ave, buf, l->process_bytes,
 			     ave->layout->process_timeout_us, false);
 	dev_dbg(ave->dev,

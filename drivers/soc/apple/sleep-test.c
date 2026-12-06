@@ -872,6 +872,86 @@ static void apple_sleep_test_coproc_lowers(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_lowers(0));
 }
 
+struct apple_sleep_test_quiesced_cb {
+	unsigned int checks;
+	unsigned int stops;
+};
+
+static int apple_sleep_test_quiesced_check(void *data)
+{
+	struct apple_sleep_test_quiesced_cb *cb = data;
+
+	cb->checks++;
+	return -EBUSY;
+}
+
+static int apple_sleep_test_quiesced_stop(void *data)
+{
+	struct apple_sleep_test_quiesced_cb *cb = data;
+
+	cb->stops++;
+	return -EIO;
+}
+
+/*
+ * A coprocessor already stopped and powered down (for example runtime-suspended
+ * SIO) passes readiness while skipping stray hold, last_check, last_stop, and
+ * commit-time ASC MMIO.
+ */
+static void apple_sleep_test_coproc_quiesced(struct kunit *test)
+{
+	static const struct apple_sleep_ops empty_ops = {};
+	struct apple_sleep_test_coproc_state *st;
+	struct apple_sleep_test_quiesced_cb cb = {};
+	struct apple_sleep_coproc *c;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	scoped_guard(mutex, &apple_sleep_coprocs_lock) {
+		st->saved_sleep = apple_sleep;
+		memcpy(st->saved_coprocs, apple_sleep_coprocs, sizeof(apple_sleep_coprocs));
+		memset(apple_sleep_coprocs, 0, sizeof(apple_sleep_coprocs));
+		st->soc.ops = &empty_ops;
+		st->sleep.soc = &st->soc;
+		apple_sleep = &st->sleep;
+
+		/*
+		 * Populate slot 0 directly (apple_sleep_coproc_register() checks EL2),
+		 * using an unmapped non-NULL ASC sentinel so any MMIO touch would fault.
+		 */
+		c = &apple_sleep_coprocs[0];
+		c->dev = &st->dummy_dev;
+		c->asc = (void __iomem *)0x1000;
+		c->last_check = apple_sleep_test_quiesced_check;
+		c->last_stop = apple_sleep_test_quiesced_stop;
+		c->data = &cb;
+		c->ps = T8122_PS_SIO_CPU;
+	}
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_coproc_restore, st), 0);
+
+	apple_sleep_coproc_set_quiesced(&st->dummy_dev);
+	KUNIT_EXPECT_TRUE(test, c->ready);
+	KUNIT_EXPECT_TRUE(test, c->stopped);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(&st->dummy_dev));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_lowers(T8122_PS_SIO_CPU));
+
+	KUNIT_EXPECT_EQ(test, apple_sleep_coprocs_check(&st->sleep), 0);
+	KUNIT_EXPECT_EQ(test, apple_sleep_coprocs_check_all(), 0);
+	apple_sleep_coprocs_stop(&st->sleep, false);
+	KUNIT_EXPECT_EQ(test, apple_sleep_coprocs_stop_all(), 0);
+	KUNIT_EXPECT_NULL(test, apple_sleep_coprocs_stop_failed());
+	KUNIT_EXPECT_EQ(test, cb.checks, 0U);
+	KUNIT_EXPECT_EQ(test, cb.stops, 0U);
+
+	/* Resuming clears both ready and stopped so the next sleep must re-arm. */
+	apple_sleep_coproc_set_ready(&st->dummy_dev, false);
+	KUNIT_EXPECT_FALSE(test, c->ready);
+	KUNIT_EXPECT_FALSE(test, c->stopped);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_stopped(&st->dummy_dev));
+}
+
 /* s2idle lists fit the driver's books, have no duplicates, and exclude wake/core domains. */
 static void apple_sleep_test_s2idle_safety(struct kunit *test)
 {
@@ -950,6 +1030,69 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 	}
 }
 
+static void apple_sleep_test_t8132_amcc1_stop(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u8 (*amcc_mem)[0x1000];
+	u32 (*mcc_mem)[4];
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	amcc_mem = kunit_kcalloc(test, 4, sizeof(*amcc_mem), GFP_KERNEL);
+	mcc_mem = kunit_kcalloc(test, 4, sizeof(*mcc_mem), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, amcc_mem);
+	KUNIT_ASSERT_NOT_NULL(test, mcc_mem);
+
+	s->soc = &t8132_sleep_soc;
+	for (i = 0; i < 4; i++) {
+		s->amcc[i] = (__force void __iomem *)amcc_mem[i];
+		s->mcc[i] = (__force void __iomem *)mcc_mem[i];
+		*(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES) = GENMASK_ULL(9, 0);
+		*(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES) = 0x7;
+		mcc_mem[i][MCC_ENABLES / 4] = 0x3f;
+		mcc_mem[i][MCC_LANES / 4] = 0xf;
+	}
+
+	/* Older 2-plane/2-channel DTB leaves AMCC1 (planes 2..3, channels 2..3) untouched. */
+	s->namcc_mapped = 2;
+	s->nmcc_mapped = 2;
+	t8132_sleep_mcc_stop(s);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES), 0ULL);
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES), 0ULL);
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_ENABLES / 4], 0U);
+	}
+	KUNIT_EXPECT_EQ(test, mcc_mem[0][MCC_LANES / 4], 0U);
+	KUNIT_EXPECT_EQ(test, mcc_mem[1][MCC_LANES / 4], 0xfU);
+	for (i = 2; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES),
+				GENMASK_ULL(9, 0));
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES), 0x7ULL);
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_ENABLES / 4], 0x3fU);
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_LANES / 4], 0xfU);
+	}
+
+	/* Updated 4-plane/4-channel DTB steps down both AMCC0 and AMCC1 planes/channels. */
+	for (i = 0; i < 4; i++) {
+		*(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES) = GENMASK_ULL(9, 0);
+		*(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES) = 0x7;
+		mcc_mem[i][MCC_ENABLES / 4] = 0x3f;
+		mcc_mem[i][MCC_LANES / 4] = 0xf;
+	}
+	s->namcc_mapped = 4;
+	s->nmcc_mapped = 4;
+	t8132_sleep_mcc_stop(s);
+	for (i = 0; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES), 0ULL);
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES), 0ULL);
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_ENABLES / 4], 0U);
+	}
+	KUNIT_EXPECT_EQ(test, mcc_mem[0][MCC_LANES / 4], 0U);
+	for (i = 1; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_LANES / 4], 0xfU);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -970,7 +1113,9 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
+	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
+	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	{}
 };
 

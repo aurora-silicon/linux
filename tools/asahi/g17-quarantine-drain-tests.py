@@ -149,6 +149,7 @@ struct InFlight { owner: u64, sequence: u64, slot: Option<u8>, ticket: u64 }
 pub struct Pool { state: Mutex<State>, wakes: AtomicUsize }
 impl Pool {
     fn returned(&self) { self.wakes.fetch_add(1, SeqCst); }
+    fn notify_queue_waiters(&self) {}
 ''' + pool + '\n}\n' + item(admission, 'pub(crate) struct RenderLease {') + '\nimpl RenderLease {\n' + lease + '\n}\n' \
         + item(admission, 'impl Drop for RenderLease {') + r'''
 

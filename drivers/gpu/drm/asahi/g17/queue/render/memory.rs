@@ -177,14 +177,15 @@ impl Graph {
             context.vm(),
             TA_BYTES..TA_BYTES + FRAGMENT_BYTES,
         )?) };
-        // Firmware-cached G17 lines are not coherent with host stores and cannot be flushed, so
+        // Firmware-cached G17 lines are not coherent with host stores and have no targeted flush, so
         // the host never stores to a cached line the firmware may hold. On G17P the queue
         // records are cached: the host writes each record below, and its work slot before the
         // graph's first kick (`Memory::bind_work_slot`), never after a kick named it; another
         // context gets its own graph rather than a retargeted one. The firmware's copy of every
-        // host word is then the value in memory. The pool retains cached queue records until
-        // firmware stop and falls back to uncached allocations once full. The pointer blocks,
-        // job list and item rings stay uncached, as does the whole object on M5.
+        // host word is then the value in memory. The pool reuses cached queue records only after
+        // a scheduler release published after their return was consumed, which flushes the
+        // firmware data cache. The pointer blocks, job list and item rings stay uncached, as
+        // does the whole object on M5.
         let mut queues = pool.allocate(
             alloc,
             Family::QueueState,
@@ -485,10 +486,13 @@ impl NeoGeneration {
             mmu::PROT_GPU_FW_SHARED_RW,
             mmu::UAT_PGSZ,
         )?;
+        // The fragment status page's kernel mapping, in the upper half every execution context
+        // includes, is the firmware's alone: the firmware reads the status there, and the GPU
+        // writes it through the client alias below.
         let fragment = alloc.kernel(
             mmu::UAT_PGSZ,
             mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
         let fragment_client = buffer::compact_alias(
@@ -586,7 +590,7 @@ pub(super) struct Memory {
     // kick entries consume the register arrays embedded in the descriptors.
     registers: Option<KernelObject>,
     m5_workspace: Option<KBox<fw::m5::render_registers::Workspace>>,
-    m5_render_template: Option<KBox<fw::m5::render_template::TemplateSlot>>,
+    m5_render_template: Option<KVBox<fw::m5::render_template::TemplateSlot>>,
     render_template: Option<KBox<fw::render_template::TemplateSlot>>,
     pub(super) context: Arc<Context>,
     pub(super) installed_pool: Option<u8>,
@@ -909,6 +913,7 @@ impl Memory {
         args: &abi::RenderArgs<'_>,
         layout: &target::Layout,
         plan: Option<crate::g17::render_resources::Plan>,
+        stage_scs: Option<&[crate::g17::render_resources::StageScratch; 2]>,
         mesh_class: u8,
     ) -> Result<([[Option<fw::kick::RegisterArrayBinding>; 4]; 2], fw::kick::StageKickFlags)> {
         use super::m5_render_submission as render_submission;
@@ -918,8 +923,10 @@ impl Memory {
         }
         let mut controls = render_submission::controls(args.pass, self.board.ok_or(EINVAL)?)?;
         if let Some(stages) = plan.and_then(|p| p.stages) {
-            controls.ta.scs = stages[0].scs;
-            controls.fragment.scs = stages[1].scs;
+            if let Some(scs) = stage_scs {
+                controls.ta.scs = scs[0];
+                controls.fragment.scs = scs[1];
+            }
             controls.ta.resource_flags = stages[0].resource_flags;
             controls.ta.ptc_max = stages[0].ptc_max;
             controls.fragment.resource_flags = stages[1].resource_flags;

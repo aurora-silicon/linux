@@ -92,6 +92,7 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/of.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/of_address.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
@@ -234,8 +235,8 @@ static const struct apple_cio_hw apple_cio_t8112_hw = {
 /*
  * T8122 shares the T6030 MxWrap/PHY generation and uses strict power cycling,
  * while deep sleep removes the CIO power domains and shares the ATC PHY with
- * DWC3. DP IN stays disabled at runtime until apple,t8122 is qualified in
- * apple_dpin_qualified_soc.
+ * DWC3. Its DP IN adapters, display crossbar and tunnel pixel clock are the
+ * T6030 ones, so they take the M3 policy, see apple_dpin_m3.
  */
 static const struct apple_cio_hw apple_cio_t8122_hw = {
 	.sleep_removes_domains = true,
@@ -245,7 +246,7 @@ static const struct apple_cio_hw apple_cio_t8122_hw = {
 	.mxwrap = true,
 	.lstx_explicit = true,
 	.strict_fw_ready = true,
-	.dp = &apple_dpin_m1,
+	.dp = &apple_dpin_m3,
 };
 
 /*
@@ -564,7 +565,7 @@ MODULE_PARM_DESC(cio_s2r, "Enable J713 attached-dock system sleep (default: on)"
 
 struct apple_dpin_binding;
 
-/**
+/*
  * struct apple_cio - Apple Converged I/O host router complex
  * @dev: ACIO device
  * @np: ACIO device tree node
@@ -759,37 +760,20 @@ static const u32 apple_dpin_offsets[APPLE_DPIN_MAX] = {
 
 static bool dp_display = true;
 module_param(dp_display, bool, 0444);
-MODULE_PARM_DESC(dp_display, "Drive displays behind qualified Thunderbolt DP tunnels (default: true)");
+MODULE_PARM_DESC(dp_display, "Drive displays behind Thunderbolt DP tunnels (default: true)");
 
 /*
- * The M1 Pro/Max ATC is the t8103 generation: same DP IN adapter registers,
- * same crossbar and the same tunnel pixel clock sequence.
+ * DP IN is a property of the hardware, not of the SoC name: the router's
+ * block (its compatible, as the boot loader's ADT names it) picks the DP IN
+ * policy, apple_cio_hw.dp, and routers whose DP IN is not known to work say
+ * apple_dpin_disabled there. A flow that pairs two DP IN streams with two
+ * display pipelines (APPLE_DPIN_PRE_POST) also needs the connector wired
+ * for both.
  */
-static const struct of_device_id apple_dpin_qualified_soc[] = {
-	{ .compatible = "apple,t8103" },
-	/* The M2 (t8112) ACIO, NHI and display crossbar are t8103-compatible. */
-	{ .compatible = "apple,t8112" },
-	{ .compatible = "apple,t6000" },
-	{ .compatible = "apple,t6001" },
-	{ .compatible = "apple,t6020" },
-	{ .compatible = "apple,t6021" },
-	/* The M2 Ultra's die-0 ACIO, ATC and display crossbar are t6021's. */
-	{ .compatible = "apple,t6022" },
-	{ .compatible = "apple,t6030" },
-	{ .compatible = "apple,t8132" },
-	/* T6040/T6041 (M4 Pro/Max): M4 DP IN flow, PHY tunnel pixel clock */
-	{ .compatible = "apple,t6040" },
-	{ .compatible = "apple,t6041" },
-	/* T6050: t8103 DP IN handshake, M3 flow, four DP IN adapters */
-	{ .compatible = "apple,t6050" },
-	{},
-};
-
 const struct apple_dpin_policy *
-apple_dpin_policy_select(const struct apple_dpin_policy *hw,
-			 const struct device_node *root, bool dual_stream)
+apple_dpin_policy_select(const struct apple_dpin_policy *hw, bool dual_stream)
 {
-	if (!of_match_node(apple_dpin_qualified_soc, root))
+	if (!hw)
 		return &apple_dpin_disabled;
 	if (hw->flow == APPLE_DPIN_PRE_POST && !dual_stream)
 		return &apple_dpin_disabled;
@@ -1570,7 +1554,7 @@ static int apple_cio_map_pcie_intr2axi(struct apple_cio *acio)
 	return -ENODEV;
 }
 
-/**
+/*
  * struct apple_nhi - Apple Native Host Interface
  * @dev: NHI device
  * @pdev: NHI platform device
@@ -5415,8 +5399,8 @@ static int apple_cio_probe(struct platform_device *pdev)
 	acio->dpin_count = acio->hw->dpin_count ?: 2;
 	acio->connector_np = of_graph_get_remote_node(dev->of_node, 1, -1);
 	acio->dp_dual_stream = apple_dp_tunnel_dual_stream(acio->connector_np);
-	/* Register layout, root qualification and connector wiring are separate. */
-	acio->dp = apple_dpin_policy_select(acio->hw->dp, of_root, acio->dp_dual_stream);
+	/* The router's DP IN policy and the connector wiring are separate. */
+	acio->dp = apple_dpin_policy_select(acio->hw->dp, acio->dp_dual_stream);
 	if (acio->connector_np) {
 		ret = devm_add_action_or_reset(dev, apple_cio_of_node_put,
 					       acio->connector_np);

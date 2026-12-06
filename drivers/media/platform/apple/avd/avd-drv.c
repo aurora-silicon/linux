@@ -648,6 +648,7 @@ static const struct avd_variant avd_t8122_variant = {
 	.submit_offset = 0x40,
 	.submit_queue_max_offset = 0x44,
 	.submit_queue_status_offset = 0x7c, /* v4 and newer have fixed offsets */
+	.interchange = true,
 };
 
 static const struct avd_variant avd_t8140_variant = {
@@ -677,6 +678,7 @@ static const struct avd_variant avd_t8140_variant = {
 	.submit_queue_max_offset = 0x44,
 	.submit_queue_status_offset = 0x7c,
 	.quirks = AVD_QUIRK_HEVC_V5_HEADER,
+	.interchange = true,
 };
 
 static const struct avd_variant avd_t8132_variant = {
@@ -705,6 +707,7 @@ static const struct avd_variant avd_t8132_variant = {
 	.submit_queue_max_offset = 0x44,
 	.submit_queue_status_offset = 0x7c,
 	.quirks = AVD_QUIRK_HEVC_V5_HEADER,
+	.interchange = true,
 };
 
 /*
@@ -880,6 +883,57 @@ static void avd_release_open_firmware(void *data)
 	release_firmware(avd->fw);
 }
 
+/*
+ * Derive the decoder's DMA address mask from its wire/instruction encodings
+ * and its IOMMU aperture:
+ *
+ * - Open backend with AVD_QUIRK_LSR (T8103, T6000, T8112): compressed-plane
+ *   addresses in push_comp() hold (addr + offset) >> 7 in one u32 word
+ *   (AVD_LSR_COMP_ADDR_BITS, 39 bits), narrower than instruction-stream and
+ *   FIFO base addresses (addr >> 8 in one u32 word, 40 bits) and
+ *   AVD_OP_CODED_DATA_ADDR (45 bits).
+ * - Open backend without AVD_QUIRK_LSR: instruction-stream and FIFO addresses
+ *   are 64-bit, while AVD_OP_CODED_DATA_ADDR carries 13 high bits above the
+ *   32-bit low word (AVD_CODED_DATA_ADDR_BITS, 45 bits).
+ * - Apple firmware backend: bounded by hw->dma_addr_bits when the protocol
+ *   names a wire width, and by the attached DART's enforced input-address
+ *   aperture (42 bits on T6040/T6041 dart-avd0). Refuses to guess a width if
+ *   neither limit is known.
+ *
+ * When a translating IOMMU enforces an aperture, intersect with aperture_end
+ * so the DMA mask never exceeds what the DART can translate.
+ */
+static u64 avd_dma_mask(const struct avd_variant *variant, bool apple_backend,
+			const struct iommu_domain *domain)
+{
+	u64 mask;
+
+	if (domain && domain->geometry.force_aperture &&
+	    !domain->geometry.aperture_end)
+		return 0;
+
+	if (apple_backend) {
+		if (variant->apple && variant->apple->dma_addr_bits) {
+			if (variant->apple->dma_addr_bits > 64)
+				return 0;
+			mask = DMA_BIT_MASK(variant->apple->dma_addr_bits);
+		} else if (domain && domain->geometry.force_aperture) {
+			mask = domain->geometry.aperture_end;
+		} else {
+			return 0;
+		}
+	} else if (variant->quirks & AVD_QUIRK_LSR) {
+		mask = DMA_BIT_MASK(AVD_LSR_COMP_ADDR_BITS);
+	} else {
+		mask = DMA_BIT_MASK(AVD_CODED_DATA_ADDR_BITS);
+	}
+
+	if (domain && domain->geometry.force_aperture)
+		mask = min_t(u64, mask, domain->geometry.aperture_end);
+
+	return mask;
+}
+
 static int avd_attach_power_domains(struct avd_dev *avd)
 {
 	static const char *const core_pd_names[] = { "core" };
@@ -935,6 +989,7 @@ static int avd_probe(struct platform_device *pdev)
 {
 	struct avd_dev *avd;
 	const struct of_device_id *match;
+	u64 dma_mask;
 	int ret, irq;
 
 	avd = devm_kzalloc(&pdev->dev, sizeof(*avd), GFP_KERNEL);
@@ -985,18 +1040,16 @@ static int avd_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/*
-	 * Neither width has a named source: the LSR encodings would allow 39
-	 * bits (compressed-plane addresses, addr >> 7 in one word) and 42 is
-	 * unexplained for the Apple backend. See
-	 * https://github.com/aurora-silicon/linux/issues/2451.
-	 */
-	ret = dma_set_mask_and_coherent(avd->dev,
-			DMA_BIT_MASK(avd_backend_is_apple(avd) ? 42 :
-			     (avd->variant->quirks & AVD_QUIRK_LSR) ? 38 : 64));
-
+	dma_mask = avd_dma_mask(avd->variant, avd_backend_is_apple(avd),
+				avd->domain);
+	if (!dma_mask) {
+		dev_err(avd->dev, "No DMA address width for decoder\n");
+		return -EINVAL;
+	}
+	ret = dma_set_mask_and_coherent(avd->dev, dma_mask);
 	if (ret) {
-		dev_err(avd->dev, "Failed to set DMA mask");
+		dev_err(avd->dev, "Failed to set DMA mask %#llx: %d\n",
+			dma_mask, ret);
 		return ret;
 	}
 

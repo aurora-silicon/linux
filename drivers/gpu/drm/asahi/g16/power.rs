@@ -50,6 +50,19 @@ extern "C" {
     fn asahi_g16_cooling_arm_startup(cooling: *mut core::ffi::c_void) -> bool;
     fn asahi_g16_cooling_startup_poll_ms(cooling: *const core::ffi::c_void) -> u32;
     fn asahi_g16_cooling_register(dev: *mut c_void) -> *mut c_void;
+    fn asahi_g16_cooling_bind_cdev(
+        cooling: *mut c_void,
+        dev: *mut c_void,
+        freqs_mhz: *const u32,
+        rows: u32,
+    ) -> core::ffi::c_int;
+    fn asahi_g16_cooling_update_load(
+        cooling: *mut c_void,
+        pstate: u32,
+        util_pct: u32,
+        active: bool,
+    );
+    fn asahi_g16_cooling_clear_load(cooling: *mut c_void);
     fn asahi_g16_cooling_unregister(cooling: *mut c_void);
     fn asahi_g16_cooling_has_pmp(cooling: *const c_void) -> bool;
     fn asahi_g16_cooling_sample(
@@ -98,6 +111,28 @@ impl Cooling {
             is_pmp,
             _dev: dev.into(),
         })
+    }
+
+    fn bind_cdev(&self, dev: &device::Device, freqs_mhz: &[u32]) -> Result {
+        // SAFETY: `self.inner` and `dev` are live, and `freqs_mhz` is valid for its length.
+        kernel::error::to_result(unsafe {
+            asahi_g16_cooling_bind_cdev(
+                self.inner.as_ptr(),
+                dev.as_raw().cast(),
+                freqs_mhz.as_ptr(),
+                freqs_mhz.len() as u32,
+            )
+        })
+    }
+
+    fn update_load(&self, pstate: u32, util_pct: u32, active: bool) {
+        // SAFETY: `self.inner` is live and the helper only writes atomics.
+        unsafe { asahi_g16_cooling_update_load(self.inner.as_ptr(), pstate, util_pct, active) };
+    }
+
+    fn clear_load(&self) {
+        // SAFETY: `self.inner` is live and the helper only writes atomics.
+        unsafe { asahi_g16_cooling_clear_load(self.inner.as_ptr()) };
     }
 
     fn sample(&mut self, now: u64, idle: bool, power: &mut Sample) -> Result {
@@ -315,6 +350,13 @@ impl Power {
         })
     }
 
+    /// Binds the thermal cooling device once the board's qualified DVFS table is known,
+    /// enabling power-actor callbacks when `operating-points-v2` supplies valid `opp-microwatt`
+    /// entries for all active performance states.
+    pub(crate) fn bind_cooling(&self, dev: &device::Device, freqs_mhz: &[u32]) -> Result {
+        self.cooling.bind_cdev(dev, freqs_mhz)
+    }
+
     /// Adopts the board's firmware table, `rows` rows including off, before the first
     /// governed publication: its top row is the governor's top state and configured
     /// ceiling. The J773g table has eleven rows, so its top state is S10.
@@ -391,6 +433,7 @@ impl Power {
             self.clpc.set_active(false);
         }
         self.clpc.clear_busy();
+        self.cooling.clear_load();
     }
 
     /// Arm the PMP startup check before autonomous GPU idle can stop its notifications.
@@ -492,6 +535,7 @@ impl Firmware {
             .power
             .utilization
             .govern(now, limit, !self.engine.flights.is_empty());
+        let load_pct = self.power.utilization.current_load_pct(now, !idle);
         if decision {
             dev_info!(
                 self.dev(),
@@ -508,6 +552,9 @@ impl Firmware {
             );
         }
         if target == self.power.effective {
+            self.power
+                .cooling
+                .update_load(self.power.effective, load_pct, !idle);
             return Ok(());
         }
         let globals = self.init.globals.as_ref().ok_or(ENODEV)?;
@@ -517,6 +564,9 @@ impl Firmware {
         wmb();
         self.power.effective = target;
         self.power.updates += 1;
+        self.power
+            .cooling
+            .update_load(self.power.effective, load_pct, !idle);
         Ok(())
     }
 }

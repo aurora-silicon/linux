@@ -155,6 +155,9 @@ pub(crate) const DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS: u32 =
 const DEBUG_CLASS: DebugFlags = DebugFlags::File;
 
 pub(crate) const MAX_COMMANDS_PER_SUBMISSION: u32 = 64;
+/// Most input plus output syncs of one SUBMIT, on the GPUs that bound them
+/// ([`gpu::Gpu::max_syncs`]).
+pub(crate) const MAX_SYNCS_PER_SUBMISSION: usize = 4096;
 
 /// A client instance of an `mmu::Vm` address space.
 struct Vm {
@@ -322,6 +325,7 @@ impl SyncItem {
             }
             base += chunk as u32;
         }
+        let anchor = Self::coalesce_outputs(&mut vec, in_count as usize, anchor)?;
         if let Some(anchor) = anchor {
             let bundle = crate::g17::sync_output::SignalBundle::new(
                 &vec[in_count as usize..],
@@ -337,6 +341,174 @@ impl SyncItem {
         }
 
         Ok(vec)
+    }
+
+    /// Merges the timeline outputs of `syncs` (outputs from `first` on) that name the same
+    /// syncobj ([`coalesce_timeline_outputs`]), before any chain node is allocated for them.
+    /// Returns the index of the cumulative `anchor` after the merge. The anchor never merges,
+    /// so another output naming its syncobj is still refused.
+    fn coalesce_outputs(
+        syncs: &mut KVVec<SyncItem>,
+        first: usize,
+        anchor: Option<usize>,
+    ) -> Result<Option<usize>> {
+        let outputs = |&(index, _): &(usize, &SyncItem)| index >= first && Some(index) != anchor;
+        let timeline = |(_, sync): &(usize, &SyncItem)| sync.timeline;
+        let named = syncs.iter().enumerate().filter(outputs);
+        if named.filter(timeline).count() < 2 {
+            return Ok(anchor);
+        }
+        let mut named = KVVec::with_capacity(syncs.len() - first, GFP_KERNEL_ACCOUNT)?;
+        for (index, sync) in syncs.iter().enumerate().filter(outputs) {
+            let point = sync.timeline.then_some(sync.timeline_value);
+            named.push(
+                (sync.syncobj.as_raw() as usize, index, point),
+                GFP_KERNEL_ACCOUNT,
+            )?;
+        }
+        let merged = coalesce_timeline_outputs(&mut named)?;
+        if merged.is_empty() {
+            return Ok(anchor);
+        }
+        for &(_, index, point) in named.iter() {
+            if let Some(point) = point {
+                syncs[index].timeline_value = point;
+            }
+        }
+        let anchor = anchor
+            .map(|anchor| anchor - merged.iter().take_while(|&&index| index < anchor).count());
+        let mut index = 0;
+        let mut next = merged.iter().peekable();
+        syncs.retain(|_| {
+            let gone = next.next_if_eq(&&index).is_some();
+            index += 1;
+            !gone
+        });
+        Ok(anchor)
+    }
+}
+
+/// Timeline outputs of one submission that name the same syncobj all receive the
+/// submission's fence. Installing each walks the syncobj's unsignalled fence chain, which
+/// every installation lengthens, so N of them would walk it N times. They merge into the
+/// last of them, at the highest of their points: a wait for any of those points still
+/// resolves to the submission's fence. A binary output of the same syncobj between two of
+/// them replaces the chain, points and all, so nothing merges across it.
+///
+/// `named` holds each output's syncobj, index and point, `None` for a binary output. Leaves
+/// each kept output's entry with its merged point and returns the merged-away outputs'
+/// indices, in order.
+fn coalesce_timeline_outputs(named: &mut [(usize, usize, Option<u64>)]) -> Result<KVec<usize>> {
+    named.sort_unstable_by_key(|&(syncobj, index, _)| (syncobj, index));
+    let mut merged = KVec::new();
+    for group in named.chunk_by_mut(|a, b| a.0 == b.0 && a.2.is_some() && b.2.is_some()) {
+        let Some(((_, _, point), earlier)) = group.split_last_mut() else {
+            continue;
+        };
+        for &(_, index, earlier_point) in earlier.iter() {
+            *point = (*point).max(earlier_point);
+            merged.push(index, GFP_KERNEL)?;
+        }
+    }
+    merged.sort_unstable();
+    Ok(merged)
+}
+
+#[kernel::macros::kunit_tests(asahi_submit_outputs)]
+mod output_tests {
+    use super::*;
+
+    fn merge_any(outputs: &[(usize, Option<u64>)]) -> (KVec<usize>, KVec<(usize, Option<u64>)>) {
+        let mut named = KVec::new();
+        for (index, &(syncobj, point)) in outputs.iter().enumerate() {
+            named.push((syncobj, index, point), GFP_KERNEL).unwrap();
+        }
+        let merged = coalesce_timeline_outputs(&mut named).unwrap();
+        let mut kept = KVec::new();
+        for &(_, index, point) in named.iter() {
+            if !merged.contains(&index) {
+                kept.push((index, point), GFP_KERNEL).unwrap();
+            }
+        }
+        kept.sort_unstable();
+        (merged, kept)
+    }
+
+    /// Timeline outputs only.
+    fn merge(outputs: &[(usize, u64)]) -> (KVec<usize>, KVec<(usize, u64)>) {
+        let mut timelines = KVec::new();
+        for &(syncobj, point) in outputs {
+            timelines.push((syncobj, Some(point)), GFP_KERNEL).unwrap();
+        }
+        let (merged, any) = merge_any(&timelines);
+        let mut kept = KVec::new();
+        for &(index, point) in any.iter() {
+            kept.push((index, point.unwrap()), GFP_KERNEL).unwrap();
+        }
+        (merged, kept)
+    }
+
+    #[test]
+    fn distinct_syncobjs_stay_as_they_are() {
+        let (merged, kept) = merge(&[(1, 5), (2, 5), (3, 0)]);
+        assert!(merged.is_empty());
+        assert_eq!(&kept[..], &[(0, 5), (1, 5), (2, 0)]);
+    }
+
+    #[test]
+    fn rising_points_keep_the_last_and_highest() {
+        // Two batches that each signal one timeline, merged into one submission.
+        let (merged, kept) = merge(&[(1, 5), (2, 9), (1, 6)]);
+        assert_eq!(&merged[..], &[0]);
+        assert_eq!(&kept[..], &[(1, 9), (2, 6)]);
+    }
+
+    #[test]
+    fn falling_points_keep_the_highest_at_the_last() {
+        let (merged, kept) = merge(&[(4, 9), (4, 3), (4, 7)]);
+        assert_eq!(&merged[..], &[0, 1]);
+        assert_eq!(&kept[..], &[(2, 9)]);
+    }
+
+    #[test]
+    fn a_binary_output_of_the_same_syncobj_ends_a_merge() {
+        // The binary output replaces the chain: the syncobj ends at 7, not at 9.
+        let outputs = [(4, Some(9)), (4, None), (4, Some(7))];
+        let (merged, kept) = merge_any(&outputs);
+        assert!(merged.is_empty());
+        assert_eq!(&kept[..], &[(0, Some(9)), (1, None), (2, Some(7))]);
+        // Either side still merges, around repeated binary outputs too, and another syncobj's
+        // binary output ends nothing.
+        let outputs = [
+            (4, Some(9)),
+            (4, Some(8)),
+            (4, None),
+            (4, None),
+            (4, Some(3)),
+            (5, None),
+            (4, Some(5)),
+        ];
+        let (merged, kept) = merge_any(&outputs);
+        assert_eq!(&merged[..], &[0, 4]);
+        assert_eq!(
+            &kept[..],
+            &[(1, Some(9)), (2, None), (3, None), (5, None), (6, Some(5))]
+        );
+    }
+
+    #[test]
+    fn repeats_of_one_point_leave_one_output() {
+        let mut outputs = KVec::new();
+        for _ in 0..MAX_SYNCS_PER_SUBMISSION {
+            outputs.push((7, 3), GFP_KERNEL).unwrap();
+        }
+        let (merged, kept) = merge(&outputs);
+        assert_eq!(merged.len(), MAX_SYNCS_PER_SUBMISSION - 1);
+        assert!(merged
+            .iter()
+            .enumerate()
+            .all(|(order, &index)| order == index));
+        assert_eq!(&kept[..], &[(MAX_SYNCS_PER_SUBMISSION - 1, 3)]);
     }
 }
 
@@ -454,6 +626,8 @@ pub(crate) struct File {
     stats: Option<Arc<crate::stats::StatsSnapshot>>,
     /// An exiting task's close of this file began ([`File::close_on_exit`]).
     drained: AtomicBool,
+    /// This client's syncobj wait hint arming state ([`gpu::Gpu::client_wait_hint`]).
+    wait_hint: crate::wait_hint::WaitHint,
 }
 
 /// Convenience type alias for our DRM `File` type.
@@ -568,6 +742,7 @@ impl File {
                 addr_of_mut!((*slot).params_size).write(core::sync::atomic::AtomicU64::new(0));
                 addr_of_mut!((*slot).stats).write(stats);
                 addr_of_mut!((*slot).drained).write(AtomicBool::new(false));
+                addr_of_mut!((*slot).wait_hint).write(crate::wait_hint::WaitHint::new());
                 Ok(())
             })
         }
@@ -1010,11 +1185,15 @@ impl File {
 
     /// Whether this GPU takes objects over user memory (DRM_IOCTL_ASAHI_GEM_USERPTR).
     ///
-    /// The bindings of G17 user VMs are the only ones that admit such an object's pages. They
-    /// are GPU-only page-table entries, and the GPU's accesses through those are taken to be
-    /// coherent with the CPU caches, as they are for the cacheable CPU mappings of ordinary
-    /// objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
+    /// The bindings of G16 and G17 user VMs are the ones that admit such an object's pages. They
+    /// are GPU-only page-table entries (`mmu::PROT_GPU_SHARED_*`), and the GPU's accesses through
+    /// those are coherent with the CPU caches, as they are for the cacheable CPU mappings of
+    /// ordinary objects (DRM_ASAHI_GEM_WRITEBACK): see `gem::new_user_memory_object()`.
     fn supports_user_memory(reg_data: &driver::AsahiDrmRegistrationData<'_>) -> bool {
+        #[cfg(CONFIG_DRM_ASAHI_G16)]
+        if reg_data.gpu.as_any().is::<crate::g16::Gpu>() {
+            return true;
+        }
         reg_data.gpu.as_any().is::<crate::g17::Gpu>()
     }
 
@@ -1527,7 +1706,16 @@ impl File {
         }
         // M5 VMs keep their mark at file close.
         Self::mark_clients_closed(file.inner(), |vm| {
-            vm.gpu.as_any().is::<crate::g17::Gpu>() && !vm.vm.is_m5()
+            (vm.gpu.as_any().is::<crate::g17::Gpu>() && !vm.vm.is_m5()) || {
+                #[cfg(CONFIG_DRM_ASAHI_G16)]
+                {
+                    vm.gpu.as_any().is::<crate::g16::Gpu>()
+                }
+                #[cfg(not(CONFIG_DRM_ASAHI_G16))]
+                {
+                    false
+                }
+            }
         });
         let mut index = 0;
         loop {
@@ -1892,6 +2080,12 @@ impl File {
         if data.cmdbuf_size as usize > gpu.max_cmdbuf_size() {
             return Err(E2BIG);
         }
+        // Before anything is allocated for the syncs: each one costs a parsed record, and
+        // a timeline output a chain node its syncobj keeps.
+        if data.in_sync_count as usize + data.out_sync_count as usize > gpu.max_syncs() {
+            cls_pr_debug!(Errors, "submit: Too many syncs\n");
+            return Err(EINVAL);
+        }
         if let Some(manager) = gpu.manager() {
             manager.update_globals();
         }
@@ -2001,7 +2195,10 @@ impl File {
         drop(guard);
 
         if ret.is_ok() {
-            if let Some((util_min, duration_ms)) = gpu.syncobj_wait_hint() {
+            if let Some((util_min, duration_ms)) = gpu
+                .client_wait_hint(&file.inner().wait_hint)
+                .or_else(|| gpu.syncobj_wait_hint())
+            {
                 file.set_syncobj_wait_hint(util_min, duration_ms);
             }
         }

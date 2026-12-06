@@ -41,6 +41,8 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j293", "apple,panel";
 		width-mm = <286>;
@@ -315,6 +317,7 @@
 #include "isp-imx248.dtsi"
 
 &isp {
+	apple,camera-indicator = <&dcp>;
 	apple,platform-id = <1>;
 };
 

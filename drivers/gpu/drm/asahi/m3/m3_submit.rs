@@ -14,7 +14,13 @@ impl FenceOps for Completion {
     fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("asahi")}
     fn get_timeline_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("m3-native")}
 }
-pub(crate) struct Destination { _buffer: Arc<crate::timestamp::Bound>, iova: u64 }
+pub(crate) struct Destination {
+    buffer: Arc<crate::timestamp::Bound>,
+    iova: u64,
+    /// The destination's object offset, for a host write through the buffer's CPU mapping.
+    #[cfg_attr(not(CONFIG_DRM_ASAHI_G14_V27_2), allow(dead_code))]
+    offset: usize,
+}
 impl Destination {
     fn resolve(objects: Pin<&xarray::XArray<KBox<file::Object>>>,
         timestamp: agx_uapi::UapiTimestamp) -> Result<Option<Self>> {
@@ -29,11 +35,20 @@ impl Destination {
                     return Err(EINVAL);
                 }
                 let iova = mapping.iova() + offset as u64;
-                Ok(Some(Self { _buffer: buffer.clone(), iova }))
+                Ok(Some(Self { buffer: buffer.clone(), iova, offset }))
             }
         }
     }
     fn firmware_address(&self) -> u64 { self.iova }
+    /// Writes a stamp the firmware recorded elsewhere, through the buffer's CPU mapping.
+    /// The offset was validated against the binding by `resolve`; it is converted here so
+    /// that submissions on other runtimes resolve exactly as before.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    fn publish(&self, value: u64) {
+        if let Ok(offset) = self.buffer.timestamp_offset(self.offset) {
+            self.buffer.write_timestamp(offset, value);
+        }
+    }
 }
 
 #[derive(Copy,Clone)]
@@ -117,6 +132,17 @@ impl Packet {
     pub(crate) fn render_timestamp_addresses(&self,index:usize)->[[u64;2];2] {
         core::array::from_fn(|stage| core::array::from_fn(|i|
             self.resources[index].timestamps[stage*2+i].as_ref().map_or(0,Destination::firmware_address)))
+    }
+    /// Publishes a render stage's retirement stamps (`g14_v27_2_abi::retired_render_stamps`)
+    /// to command `index`'s user destinations, before the packet's fence can signal.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) fn publish_render_timestamps(&self,index:usize,stage:usize,stamps:[Option<u64>;2]) {
+        let Some(resources)=self.resources.get(index) else {return;};
+        for (i,stamp) in stamps.into_iter().enumerate() {
+            if let (Some(stamp),Some(Some(destination)))=(stamp,resources.timestamps.get(stage*2+i)) {
+                destination.publish(stamp);
+            }
+        }
     }
     pub(crate) fn render_attachments(&self, index: usize) -> &[Attachments; 2] {
         &self.resources[index].attachments
@@ -352,6 +378,7 @@ pub(crate) struct Queue {
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     render_queue: Option<Arc<crate::g14_v27_2_render::QueueRender>>,
     early_tiling:bool,
+    fragment_barriers: bool,
     wide_visibility:bool,
     /// Whether this queue's render command builder encodes depth and stencil compression
     /// for every sample count and layer count. Otherwise only the single-sample,
@@ -374,7 +401,7 @@ impl Queue {
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
             shared:Sink::M3(shared),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_m3_queue"),kernel::static_lock_class!())?,
-            early_tiling,wide_visibility,zls_compression_all_layouts:false,samplers_and_helpers:false,urgency,preempt_alloc:None,
+            early_tiling,fragment_barriers:false,wide_visibility,zls_compression_all_layouts:false,samplers_and_helpers:false,urgency,preempt_alloc:None,
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
             render_queue: None})
     }
@@ -389,7 +416,7 @@ impl Queue {
             1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
         Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
             shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("asahi_g14_queue"),kernel::static_lock_class!())?,
-            early_tiling:false,wide_visibility:false,
+            early_tiling:false,fragment_barriers:true,wide_visibility:false,
             // The G14 render command carries the depth and stencil load, store and partial
             // compression words in every layout (g14_v27_2_render.rs).
             zls_compression_all_layouts:true,
@@ -421,7 +448,7 @@ impl queue::Queue for Queue {
                 // Resolve timestamps and allocate packet storage after dropping the VM lock.
                 let space = AddressSpace::locked(&self.vm)?;
                 if let Err(e)=validate_render(payload,self.usc,&space,self.early_tiling,
-                    self.zls_compression_all_layouts,self.samplers_and_helpers) {
+                    self.fragment_barriers,self.zls_compression_all_layouts,self.samplers_and_helpers) {
                     pr_err!("M3 render rejected {:?}: flags={:#x} size={}x{} layers={} samples={} utile={}x{} sample_size={} depth={:#x} stencil={:#x} zls={:#x} samplers={} heap={:#x}\n",e,payload.flags,payload.width,payload.height,payload.layers,payload.samples,payload.utile_width,payload.utile_height,payload.sample_size,payload.depth.base,payload.stencil.base,payload.zls_control,payload.sampler_count,payload.sampler_heap);
                     return Err(e);
                 }
@@ -471,14 +498,22 @@ impl queue::Queue for Queue {
                     pr_err!("M3 compute translation rejected {:?}: stream={:#x}..{:#x} helper={:?} samplers={} heap={:#x}\n",e,payload.control_stream_base,payload.control_stream_end,payload.helper,payload.sampler_count,payload.sampler_heap);
                     EINVAL
                 })?;
+            let timestamps = [Destination::resolve(objects, payload.timestamps.start)?,
+                              Destination::resolve(objects, payload.timestamps.end)?, None, None];
+            // A zero-length compute control stream has no CDM work to submit to firmware.
+            if c.is_empty() {
+                if timestamps[0].is_some() || timestamps[1].is_some() {
+                    return Err(EINVAL);
+                }
+                continue;
+            }
             // The launch check decodes the 26.x G15 CDM launch format; G14 streams differ.
             #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
             if self.preempt_alloc.is_none() {
                 crate::m3::m3_client::check_compute_launches(&self.vm,&AddressSpace::new(&self.vm),c.control_stream_base,c.control_stream_end)?;
             }
             resources.push(CommandResources {
-                timestamps: [Destination::resolve(objects, payload.timestamps.start)?,
-                             Destination::resolve(objects, payload.timestamps.end)?, None, None],
+                timestamps,
                 attachments: [flushes, Attachments::EMPTY],
                 wide_visibility,
             }, GFP_KERNEL)?;
@@ -535,7 +570,8 @@ fn encode_attachments(space: &AddressSpace<'_>, list: &agx_uapi::UapiAttachmentL
 }
 
 fn validate_render(r: agx_uapi::UapiRenderCommand, usc: u64, space: &AddressSpace<'_>,
-    early_tiling: bool, zls_compression_all_layouts: bool, samplers_and_helpers: bool) -> Result {
+    early_tiling: bool, fragment_barriers: bool, zls_compression_all_layouts: bool,
+    samplers_and_helpers: bool) -> Result {
     use agx_uapi::{GpuAddressSpace, GpuAccess};
     if r.sample_size % 8 != 0 {return Err(ENOTSUPP);}
     let empty = agx_uapi::UapiHelperProgram { binary:0, config:0, data:0 };
@@ -545,7 +581,11 @@ fn validate_render(r: agx_uapi::UapiRenderCommand, usc: u64, space: &AddressSpac
     #[cfg(not(CONFIG_DRM_ASAHI_M3_T8122))]
     let stage_scope = { let _ = early_tiling; 0 };
     let vertex_scratch = if samplers_and_helpers { 1 } else { 0 };
-    if r.flags & !(vertex_scratch | 2 | 16 | (1 << 18) | stage_scope) != 0 || !matches!(r.samples, 1 | 2 | 4)
+    let fragment_scope = if fragment_barriers {
+        kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
+    } else { 0 };
+    if r.flags & !(vertex_scratch | 2 | 16 | (1 << 18) | stage_scope | fragment_scope) != 0
+        || !matches!(r.samples, 1 | 2 | 4)
         || (!samplers_and_helpers && (r.sampler_count != 0 || r.sampler_heap != 0
             || r.vertex_helper != empty || r.fragment_helper != empty))
         || (!zls_compression_all_layouts

@@ -1235,6 +1235,15 @@ impl Pool {
             renders.notify();
         }
     }
+    /// Wake logical-queue creators sleeping on `waiters` behind render-pair
+    /// demand or capacity (`Site::LogicalQueues`). Kept separate from
+    /// [`Self::returned`] so a refused `try_reserve_queue_reclaiming` (even
+    /// after reclaiming a sibling) or a new quarantine never wakes the caller.
+    fn notify_queue_waiters(&self) {
+        if let Some(waiters) = &self.waiters {
+            waiters.notify();
+        }
+    }
     /// Logical queues currently counted, including one being created.
     pub(crate) fn queues(&self) -> u32 {
         self.queues.load(Ordering::Acquire)
@@ -1347,7 +1356,8 @@ impl Pool {
         let open = self.queues.load(Ordering::Acquire) as usize;
         let demand = state.pair_demand(open);
         let (value, room, capacity) = reserve(demand)?;
-        let grew = (room && !state.build_room) || capacity > state.render_capacity;
+        let capacity_grew = capacity > state.render_capacity;
+        let grew = (room && !state.build_room) || capacity_grew;
         state.build_room = room;
         state.render_capacity = capacity;
         let cap = capacity.min(cfg::RENDER_SLOTS - 1);
@@ -1361,6 +1371,9 @@ impl Pool {
         drop(state);
         if grew || reclaimed {
             self.returned();
+        }
+        if capacity_grew || reclaimed {
+            self.notify_queue_waiters();
         }
         Ok(value)
     }
@@ -1562,6 +1575,7 @@ impl Pool {
             .release_unused_sibling(slot, expected, keep_installed);
         if released {
             self.returned();
+            self.notify_queue_waiters();
         }
         released
     }
@@ -1591,6 +1605,7 @@ impl Pool {
     }
     pub(crate) fn release_owner(&self, owner: u64) {
         let mut state = self.state.lock();
+        let mut released_any = false;
         let mut mask = state.occupied & State::MASK;
         while mask != 0 {
             let slot = mask.trailing_zeros() as usize;
@@ -1602,16 +1617,21 @@ impl Pool {
                 state.wide &= !bit;
                 state.sustained &= !bit;
                 state.published &= !bit;
+                released_any = true;
             }
         }
         drop(state);
         self.returned();
+        if released_any {
+            self.notify_queue_waiters();
+        }
     }
     /// Active leases survive this transition. Their later drop is still the
     /// event which releases capacity, so a stopped owner is never double-freed.
     pub(crate) fn release_retained_owners_after_processor_stop(&self) {
         let mut state = self.state.lock();
         let released = state.released & !state.active;
+        let had_holds = (state.kill_hold | state.held) != 0;
         for slot in 1..cfg::RENDER_SLOTS {
             if released & (1u64 << slot) != 0 {
                 state.set_owner(slot, 0);
@@ -1629,6 +1649,9 @@ impl Pool {
         state.held = 0;
         drop(state);
         self.returned();
+        if released != 0 || had_holds {
+            self.notify_queue_waiters();
+        }
     }
 
     /// Under the device mutex, each time the runtime puts a pair back: `held` while no other
@@ -1639,6 +1662,7 @@ impl Pool {
         let cleared = self.state.lock().set_held(slot, held);
         if cleared {
             self.returned();
+            self.notify_queue_waiters();
         }
     }
 
@@ -1648,6 +1672,7 @@ impl Pool {
         let cleared = self.state.lock().sync_held(slots, held);
         if cleared {
             self.returned();
+            self.notify_queue_waiters();
         }
     }
 
@@ -1670,6 +1695,7 @@ impl Pool {
         let ended = self.state.lock().pair_drained(slot);
         if ended {
             self.returned();
+            self.notify_queue_waiters();
         }
     }
 
@@ -1678,11 +1704,15 @@ impl Pool {
     /// `State::render_capacity`).
     pub(crate) fn note_build_room(&self, room: bool, capacity: usize) {
         let mut state = self.state.lock();
+        let capacity_grew = capacity > state.render_capacity;
         if state.build_room != room || state.render_capacity != capacity {
             state.build_room = room;
             state.render_capacity = capacity;
             drop(state);
             self.returned();
+            if capacity_grew {
+                self.notify_queue_waiters();
+            }
         }
     }
 
@@ -2069,8 +2099,12 @@ impl Drop for RenderLease {
             }
         }
         state.release(self.slot);
+        let idle = state.refs[usize::from(self.slot)] == 0;
         drop(state);
         self.pool.returned();
+        if idle {
+            self.pool.notify_queue_waiters();
+        }
     }
 }
 
@@ -2110,8 +2144,16 @@ impl Pool {
         if slots == 0 {
             return;
         }
-        self.state.lock().kill_hold &= !slots;
+        let cleared = {
+            let mut state = self.state.lock();
+            let held = state.kill_hold & slots;
+            state.kill_hold &= !slots;
+            held != 0
+        };
         self.returned();
+        if cleared {
+            self.notify_queue_waiters();
+        }
     }
 
     /// Keep `slots` out of service until both processors stop: the killed guilty pairs
@@ -2142,6 +2184,7 @@ impl Pool {
         }
         drop(state);
         self.returned();
+        self.notify_queue_waiters();
     }
 }
 
@@ -2181,6 +2224,36 @@ mod queue_slot_cancel_tests {
         assert_eq!(slot.cancel(observed), observed);
         assert!(waiters.wait(observed)?.is_none());
         waiters.notify();
+        Ok(())
+    }
+
+    #[test]
+    fn render_pair_release_wakes_logical_queue_waiters_without_self_wake() -> Result {
+        let waiters = Availability::new()?;
+        let pool = Pool::with_waiters(MAX_EXECUTION_CONTEXTS, Some(waiters.clone()), None)?;
+        let q1 = pool.try_reserve_queue(2)?;
+        let lease = pool.acquire_render(1, 1, None, u64::MAX, || Ok(()))?;
+        let slot = usize::from(lease.slot());
+        pool.set_held(slot, true);
+        pool.release_owner(1);
+        drop(q1);
+        // Released slot is still active and held: second queue is refused for LogicalQueues.
+        let observed = waiters.observe();
+        assert!(matches!(pool.try_reserve_queue(1), Err(ENOSPC)));
+        // Negative control: the refusal itself must not wake the caller.
+        assert_eq!(waiters.observe(), observed);
+
+        // Dropping the last render lease wakes queue waiters, and clearing the hold wakes them.
+        drop(lease);
+        let after_drop = waiters.observe();
+        assert_ne!(after_drop, observed);
+        assert!(matches!(pool.try_reserve_queue(1), Err(ENOSPC)));
+        assert_eq!(waiters.observe(), after_drop);
+
+        pool.set_held(slot, false);
+        assert_ne!(waiters.observe(), after_drop);
+        let q2 = pool.try_reserve_queue(1)?;
+        drop(q2);
         Ok(())
     }
 }

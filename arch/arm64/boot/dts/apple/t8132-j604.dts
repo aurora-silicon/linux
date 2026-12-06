@@ -84,6 +84,15 @@
 	apple,panel-width-mm = <302>;
 	apple,panel-height-mm = <196>;
 	apple,pmc-interface = <&pmc_disp0>;
+
+	panel: panel {
+		compatible = "apple,panel-j604", "apple,panel-mini-led", "apple,panel";
+		/* 3024x1964 at 254 ppi; 74 notch rows above the desktop. */
+		width-mm = <302>;
+		height-mm = <196>;
+		adj-height-mm = <189>;
+		apple,max-brightness = <1000>;
+	};
 };
 
 /*
@@ -768,3 +777,5 @@
 &aop_spmi1 {
 	status = "okay";
 };
+
+#include "t8132-j713-j715-dpaudio.dtsi"

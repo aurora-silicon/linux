@@ -34,14 +34,16 @@ properties:
 
   reg:
     minItems: 2
-    maxItems: 3
+    maxItems: 4
     description: |
       The perf-state floor words of the voter agents ("voters"), and the
       per-agent words holding the floor the PMC honours for each agent with
       the per-rail interface enable words ("rails"); on T8132 the rails
       block also holds the bandwidth request and boost interface enable
       words. Optionally, the cluster enable control word followed by its
-      status word ("clusters").
+      status word ("clusters"), or on T8132 the Display Voltage Margin
+      Reduction (DVMR) control/status block ("dvmr-ctl") and active-agent
+      popcount word ("dvmr-pop").
 
   reg-names:
     description: |
@@ -58,6 +60,16 @@ properties:
           - const: rails
           - const: voters
           - const: clusters
+      - items:
+          - const: voters
+          - const: rails
+          - const: dvmr-ctl
+          - const: dvmr-pop
+      - items:
+          - const: rails
+          - const: voters
+          - const: dvmr-ctl
+          - const: dvmr-pop
 
   nonposted-mmio: true
 
@@ -222,6 +234,13 @@ patternProperties:
         $ref: /schemas/types.yaml#/definitions/uint32
         maximum: 31
         description: Bit of the pipe in the boost interface enable word.
+
+      apple,dvmr-bit:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 2
+        description: |
+          Bit of the pipe in the DVMR control word. Defaults to
+          apple,boost-bit when omitted and within the PMC's DVMR bit count.
 
       apple,consumer-switched:
         type: boolean
@@ -422,10 +441,66 @@ allOf:
   - if:
       properties:
         compatible:
-          not:
-            contains:
-              const: apple,t8132-pmc
+          contains:
+            const: apple,t8132-pmc
     then:
+      oneOf:
+        - properties:
+            reg:
+              minItems: 2
+              maxItems: 2
+            reg-names:
+              oneOf:
+                - items:
+                    - const: voters
+                    - const: rails
+                - items:
+                    - const: rails
+                    - const: voters
+        - properties:
+            reg:
+              minItems: 4
+              maxItems: 4
+            reg-names:
+              oneOf:
+                - items:
+                    - const: voters
+                    - const: rails
+                    - const: dvmr-ctl
+                    - const: dvmr-pop
+                - items:
+                    - const: rails
+                    - const: voters
+                    - const: dvmr-ctl
+                    - const: dvmr-pop
+    else:
+      oneOf:
+        - properties:
+            reg:
+              minItems: 2
+              maxItems: 2
+            reg-names:
+              oneOf:
+                - items:
+                    - const: voters
+                    - const: rails
+                - items:
+                    - const: rails
+                    - const: voters
+        - properties:
+            reg:
+              minItems: 3
+              maxItems: 3
+            reg-names:
+              oneOf:
+                - items:
+                    - const: voters
+                    - const: rails
+                    - const: clusters
+                - items:
+                    - const: rails
+                    - const: voters
+                    - const: clusters
       patternProperties:
         '^interface-[a-z0-9-]+$': false
 
@@ -476,8 +551,10 @@ examples:
         power-management@382800000 {
             compatible = "apple,t8132-pmc";
             reg = <0x3 0x82800000 0x0 0x10000>,
-                  <0x3 0x828aa000 0x0 0x3000>;
-            reg-names = "voters", "rails";
+                  <0x3 0x828aa000 0x0 0x3000>,
+                  <0x3 0x828a4000 0x0 0x24>,
+                  <0x3 0x828a9c14 0x0 0x4>;
+            reg-names = "voters", "rails", "dvmr-ctl", "dvmr-pop";
             #address-cells = <1>;
             #size-cells = <0>;
             apple,static-voters = <3>;
