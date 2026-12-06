@@ -516,6 +516,48 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		schedule_work(&dcp->iomfb.work);
 }
 
+/* Sent this early, a swap makes the panel's tick at its due time. */
+#define IOMFB_PACE_LEAD_NS	(2 * NSEC_PER_MSEC)
+
+static enum hrtimer_restart iomfb_pace_fire(struct hrtimer *timer)
+{
+	struct apple_dcp *dcp = container_of(timer, struct apple_dcp, iomfb.pace_timer);
+
+	schedule_work(&dcp->iomfb.work);
+	return HRTIMER_NORESTART;
+}
+
+/*
+ * Whether a paced swap waits for its due time (dcp_paced_rates()).  The due
+ * times are whole periods apart, so a rate that is no whole number of panel
+ * ticks keeps its average; a swap a period or more late starts them again from
+ * the last swap shown.  Other transactions leave the schedule alone.
+ */
+static bool iomfb_pace_hold(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
+{
+	ktime_t now = ktime_get(), due, last;
+
+	if (!transaction->presentation)
+		return false;
+	if (!transaction->pace_ns) {
+		dcp->iomfb.pace_next = 0;
+		return false;
+	}
+	due = dcp->iomfb.pace_next;
+	if (!due || ktime_before(ktime_add_ns(due, transaction->pace_ns), now)) {
+		last = READ_ONCE(dcp->iomfb.last_complete);
+		due = last ? ktime_add_ns(last, transaction->pace_ns) : now;
+	}
+	if (ktime_before(now, ktime_sub_ns(due, IOMFB_PACE_LEAD_NS))) {
+		dcp->iomfb.pace_next = due;
+		hrtimer_start(&dcp->iomfb.pace_timer,
+			      ktime_sub_ns(due, IOMFB_PACE_LEAD_NS), HRTIMER_MODE_ABS);
+		return true;
+	}
+	dcp->iomfb.pace_next = ktime_add_ns(due, transaction->pace_ns);
+	return false;
+}
+
 /* Start the first pending transaction if nothing holds the queue; true if one started. */
 static bool iomfb_start_next_locked(struct apple_dcp *dcp)
 {
@@ -529,6 +571,9 @@ static bool iomfb_start_next_locked(struct apple_dcp *dcp)
 
 	transaction = list_first_entry(&dcp->iomfb.pending,
 				       struct iomfb_transaction, link);
+	/* A paced swap not yet due: iomfb_pace_fire() schedules the worker. */
+	if (iomfb_pace_hold(dcp, transaction))
+		return false;
 	list_del(&transaction->link);
 	dcp->iomfb.queued--;
 	dcp->iomfb.active = transaction;
@@ -727,6 +772,8 @@ void iomfb_queue_init(struct apple_dcp *dcp)
 	init_waitqueue_head(&dcp->channels_idle_wq);
 	spin_lock_init(&dcp->v27_idle_lock);
 	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, iomfb_v27_idle_cache_work);
+	hrtimer_setup(&dcp->iomfb.pace_timer, iomfb_pace_fire, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
 }
 
@@ -778,6 +825,7 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&dcp->iomfb.callback_lock, flags);
 	iomfb_discard_pending(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
+	hrtimer_cancel(&dcp->iomfb.pace_timer);
 	cancel_work_sync(&dcp->iomfb.work);
 	cancel_work_sync(&dcp->iomfb.callback_work);
 	while ((item = iomfb_pop_callback(dcp)))
@@ -2816,6 +2864,23 @@ void apple_connector_release_crtc(struct work_struct *work)
 	struct apple_dcp *dcp;
 	int ret;
 
+	/*
+	 * A DRM master, a compositor, owns the configuration and has been sent
+	 * the hotplug: the CRTC is its to turn off. Turned off here, behind its
+	 * back, the frame it has in flight asks for a flip event on a CRTC that
+	 * is off now, which drm_atomic_crtc_check() refuses. That commit carries
+	 * every CRTC of the device, so all of its displays stay dark. A commit
+	 * that gives the CRTC to another port takes it from this one
+	 * (apple_drm_take_unplugged_crtcs()). Without a master the CRTC is
+	 * released here; the master lock, held as drm_master_internal_acquire()
+	 * does, keeps one from starting meanwhile.
+	 */
+	mutex_lock(&dev->master_mutex);
+	if (dev->master) {
+		mutex_unlock(&dev->master_mutex);
+		return;
+	}
+
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
 
 	pdev = READ_ONCE(connector->dcp);
@@ -2829,6 +2894,7 @@ void apple_connector_release_crtc(struct work_struct *work)
 		ret = dcp_release_crtc(crtc, &ctx);
 
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	mutex_unlock(&dev->master_mutex);
 
 	if (ret)
 		drm_dbg_kms(dev, "[CONNECTOR:%d:%s] could not release its CRTC: %d\n",
@@ -4571,6 +4637,25 @@ static void dcp_hdr_metadata_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	afk_service_put(service);
 }
 
+/*
+ * A T6050 external engine leaves a mode black when its firmware compresses it
+ * with DSC: on the J716s a USB-C display at 2560x1600@240 and @260, which the
+ * firmware lists as DSC required for every color element, while the same
+ * display runs uncompressed up to 180 Hz. The J716s ADT gives these engines no
+ * clock-ids, so the driver has no provider clock to answer the firmware with.
+ * Until that is solved, such an engine never selects a color element the
+ * firmware lists in DSCRequiredColorElementIDs, the list it sends with each
+ * timing of the connected display (dcp_color_request.no_dsc), and offers a
+ * timing only when one of its SDR elements is not on it. Over HDMI at
+ * 2560x1600@165 that keeps the timing on 8-bit RGB, where 10-bit RGB needs
+ * DSC; no link rate, lane count or port type is assumed.
+ */
+static bool dcp_ext_unclocked(struct apple_dcp *dcp)
+{
+	return !dcp->num_firmware_clocks && dcp->hw.external_processor &&
+	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+}
+
 static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
 				   struct drm_atomic_commit *commit,
 				   struct dcp_color_request *req)
@@ -4592,6 +4677,7 @@ static void dcp_crtc_color_request(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		.allow_unsafe_sdr = dcp->hw.iomfb_method_profile !=
 				    DCP_IOMFB_METHODS_H17P_EXTERNAL,
 		.default_rgb = dcp_sdr_default_rgb(dcp),
+		.no_dsc = dcp_ext_unclocked(dcp),
 	};
 }
 
@@ -4663,6 +4749,49 @@ bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *
 	       dcp_notch_twin_of(&fixed, mode, dcp->notch_rows);
 }
 
+/*
+ * Firmware 27 lists the ProMotion panel's fixed rates (60, 59.94, 50, 48 and
+ * 47.95 Hz, each "IsPromoted") with its 120 Hz timing: the set macOS offers.
+ * A mode set to one of them crashes the T6050 internal DCP (see
+ * dcp_mode_settable()), but the panel shows each swap on the first 240 Hz tick
+ * after it arrives (dcp_refresh_swap_paced()).  So such a rate is offered as a
+ * mode that keeps the DCP on the 120 Hz timing of its size, and the swaps are
+ * paced to the rate (iomfb_pace_hold()): 60 and 48 Hz are whole ticks, the
+ * others land on the nearest tick and keep their average.  Only while the
+ * panel runs that 120 Hz timing: a panel iBoot left at 60 Hz keeps just that.
+ */
+bool dcp_paced_rates(struct apple_dcp *dcp)
+{
+	u32 boot = READ_ONCE(dcp->boot_rate);
+
+	return dcp->hw.only_120hz_modes && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       (!boot || boot == 120) && dcp_has_panel(dcp);
+}
+
+static bool dcp_mode_is_promotion(const struct drm_display_mode *mode)
+{
+	return dcp_refresh_is_promotion((u32)drm_mode_vrefresh(mode) << 16);
+}
+
+/* The timing the DCP runs for @found: its own, or for a paced rate the 120 Hz one. */
+static const struct dcp_display_mode *
+dcp_paced_base(struct apple_dcp *dcp, const struct dcp_display_mode *modes,
+	       unsigned int count, const struct dcp_display_mode *found)
+{
+	unsigned int i;
+
+	if (!dcp_paced_rates(dcp) || dcp_mode_is_promotion(&found->mode))
+		return found;
+	for (i = 0; i < count; i++)
+		if (!modes[i].automatic_rgb8_quirk &&
+		    modes[i].mode.hdisplay == found->mode.hdisplay &&
+		    modes[i].mode.vdisplay == found->mode.vdisplay &&
+		    dcp_mode_is_promotion(&modes[i].mode))
+			return &modes[i];
+	/* No 120 Hz timing of its size: dcp_mode_settable() refuses it. */
+	return found;
+}
+
 static const struct dcp_display_mode *
 dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 {
@@ -4677,7 +4806,7 @@ dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 				   DRM_MODE_MATCH_TIMINGS |
 					   DRM_MODE_MATCH_CLOCK)) {
 			if (!modes[i].automatic_rgb8_quirk)
-				return &modes[i];
+				return dcp_paced_base(dcp, modes, count, &modes[i]);
 			mutex_lock(&dcp->hpd_mutex);
 			mutex_lock(&dcp->dcpavserv.lock);
 			spin_lock_irqsave(&dcp->metadata.lock, flags);
@@ -4707,6 +4836,31 @@ bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 	return true;
 }
 
+/* Two modes the DCP runs as one timing: paced rates of the same size. */
+bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
+		       const struct drm_display_mode *new)
+{
+	const struct dcp_display_mode *a, *b;
+
+	if (!dcp_paced_rates(dcp))
+		return false;
+	a = dcp_find_mode(dcp, old);
+	b = dcp_find_mode(dcp, new);
+	return a && a == b;
+}
+
+/* A paced rate's frame time in ns, 0 for a mode the swaps need no pacing for. */
+static u32 dcp_pace_ns(struct apple_dcp *dcp, const struct drm_crtc_state *state)
+{
+	const struct drm_display_mode *mode = &state->mode;
+
+	if (!state->active || state->vrr_enabled || !dcp_paced_rates(dcp) ||
+	    mode->clock <= 0 || !mode->htotal || !mode->vtotal ||
+	    dcp_mode_is_promotion(mode))
+		return 0;
+	return div_u64((u64)mode->htotal * mode->vtotal * 1000000ULL, mode->clock);
+}
+
 /*
  * H17P keeps the mode the bootloader programmed and never sends
  * set_digital_out_mode (see DCP_INHERIT_BOOT_MODE in iomfb_template.c), so a
@@ -4728,15 +4882,17 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
 		return dcp_mode->mode.type & DRM_MODE_TYPE_PREFERRED;
 
 	/*
-	 * The T6050 (M5 Max, K114s) and firmware-27 T6031 (M3 Max) internal
+	 * The T6050 (M5 Max, K114s) and firmware-27 T6030 (M3 Pro) internal
 	 * DCPs crash on a mode set away from the timing iBoot left the panel
 	 * at: 120 -> 60 Hz, and 60 -> 120 Hz when macOS left it at 60 Hz.
 	 * Offer only the rate the firmware reported at start
-	 * (dcp_rtk_syslog_boot_rate()), 120 Hz when it reported none.
+	 * (dcp_rtk_syslog_boot_rate()), 120 Hz when it reported none.  A paced
+	 * rate runs that timing (dcp_paced_rates()): dcp_find_mode() gave its
+	 * 120 Hz entry.
 	 */
 	if (dcp->hw.only_120hz_modes &&
 	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    drm_mode_vrefresh(mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
+	    drm_mode_vrefresh(&dcp_mode->mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 
 	return true;
@@ -4779,6 +4935,18 @@ static bool dcp_mode_beyond_provider_clock(struct apple_dcp *dcp,
 					 READ_ONCE(dcp->pmp_display_acked));
 }
 
+static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp,
+					     const struct drm_display_mode *mode)
+{
+	const struct dcp_display_mode *dcp_mode;
+
+	if (!dcp_ext_unclocked(dcp))
+		return false;
+	/* A timing with an uncompressed SDR element stays: the mode set picks it (no_dsc). */
+	dcp_mode = dcp_find_mode(dcp, mode);
+	return dcp_mode && !dcp_mode_has_dsc_free_sdr(dcp_mode);
+}
+
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 				    const struct drm_display_mode *mode)
 {
@@ -4807,7 +4975,8 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	 */
 	if (dcp_peer_mode_limited_v27(dcp, mode->clock))
 		return MODE_CLOCK_HIGH;
-	if (dcp_mode_beyond_provider_clock(dcp, connector, mode))
+	if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
+	    dcp_ext_mode_needs_unclocked_dsc(dcp, mode))
 		return MODE_CLOCK_HIGH;
 	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 }
@@ -5333,8 +5502,29 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (!dcp_backlight_active(dcp)) {
-		if (!dcp_has_panel(dcp))
+		if (!dcp_has_panel(dcp)) {
+			u64 nits;
+
+			if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+				return true;
+			wire->swap[0x354] = 0;
+			put_unaligned_le64(0, wire->swap + 0x35e);
+			if (!iomfb_present_has_surface_h17p(request))
+				return true;
+			if (xchg(&dcp->brightness.update, false)) {
+				if (dcp_ext_backlight_nits(dcp, &nits)) {
+					wire->swap[0x354] = 1;
+					put_unaligned_le64(nits,
+							   wire->swap + 0x35e);
+				} else if (dcp->connector &&
+					   READ_ONCE(dcp->connector->bl_level) >= 0) {
+					/* DisplayAttributes may still be on their way. */
+					smp_store_release(&dcp->brightness.update,
+							  true);
+				}
+			}
 			return true;
+		}
 		if (!dcp->brightness.maximum)
 			return false;
 		dcp->edr_present_sdr = 0;
@@ -5899,6 +6089,7 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			       struct drm_atomic_commit *state)
 {
 	struct iomfb_atomic_transaction *atomic;
+	struct drm_crtc_state *crtc_state;
 	int ret;
 
 	if (READ_ONCE(dcp->iomfb.presentation_paused) ||
@@ -5915,6 +6106,8 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	atomic->state = drm_atomic_commit_get(state);
 	atomic->crtc = crtc;
 	atomic->dcp = dcp;
+	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	atomic->transaction.pace_ns = crtc_state ? dcp_pace_ns(dcp, crtc_state) : 0;
 	ret = iomfb_queue_admit(dcp, &atomic->transaction,
 				iomfb_commit_starts_direct(state));
 	if (!ret)

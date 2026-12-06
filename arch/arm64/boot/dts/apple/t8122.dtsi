@@ -28,6 +28,19 @@
 		rtc1 = &pmu_rtc;
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and package
+	 * power target from the ADT (pmgr/clpc cpu-low-power-frequency-max and
+	 * pkg-lpm-power-target).
+	 */
+	clpc: performance-controller {
+		compatible = "apple,t8122-clpc", "apple,clpc";
+		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
+		apple,low-power-smc-notice;
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -624,6 +637,8 @@
 				reg = <0>;
 				spi-max-frequency = <8000000>;
 				spi-cpha;
+				spi-cs-setup-delay-ns = <20>;
+				spi-cs-hold-delay-ns = <20>;
 				status = "disabled";
 			};
 		};
@@ -1190,6 +1205,7 @@
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+				apple,output-templates = <0xf 0x00800000>;
 			};
 
 			smc_hwmon: hwmon {
@@ -1391,6 +1407,7 @@
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 1>;
 			#helper-cells = <0>;
+			apple,rtkit-keep-running;
 
 			status = "disabled";
 		};

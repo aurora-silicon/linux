@@ -34,6 +34,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define U64_MAX UINT64_MAX
 #define BIT(n) (1U << (n))
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 static inline void put_unaligned_le16(u16 x, void *p) {
     u8 *b = p; b[0] = x; b[1] = x >> 8;
 }
@@ -61,7 +62,8 @@ def header_body(source):
 
 def production(root):
     return (PREFIX + ''.join(header_body((root / APPLE / p).read_text()) for p in HEADERS) +
-            'const struct dcp_m4_profile *dcp_m4_pf = &dcp_m4_profile_j713;\n')
+            'const struct dcp_m4_abi *dcp_m4_abi = &dcp_m4_abi_26_6_2;\n'
+            'const struct dcp_m4_panel *dcp_m4_panel = &dcp_m4_panel_j713;\n')
 
 
 def request_golden(root, output):
@@ -1275,7 +1277,7 @@ static inline u64 get_unaligned_le64(const void *p) {
 TIMING_MAIN = r'''
 struct timing_case {
     const char *name;
-    const struct dcp_m4_profile *profile;
+    const struct dcp_m4_panel *panel;
     const u8 *data;
     size_t size;
     int expect;
@@ -1291,7 +1293,7 @@ int main(void)
         struct dcp_m4_timing t;
         int ret;
         memset(&t, 0xa5, sizeof(t));
-        dcp_m4_pf = c->profile;
+        dcp_m4_panel = c->panel;
         ret = dcp_m4_parse_timing(c->data, c->size, &t);
         if (ret != c->expect) {
             printf("FAIL %%s: %%d, expected %%d\n", c->name, ret, c->expect);
@@ -1445,8 +1447,91 @@ def timing(root):
         data = serialize(report)
         arrays.append('static const u8 report_%d[] = {%s};' % (index, ','.join(map(str, data))))
         expected = ','.join(map(str, PANEL_MODES[mode])) if mode else '0'
-        rows.append('    {"%s", &dcp_m4_profile_%s, report_%d, sizeof(report_%d), %s, {%s}},' % (
+        rows.append('    {"%s", &dcp_m4_panel_%s, report_%d, sizeof(report_%d), %s, {%s}},' % (
             name, profile, index, index, '0' if mode else '-EINVAL', expected))
     return (production(root) + TIMING_SHIMS +
             header_body((root / APPLE / 'dcp-m4-timing.h').read_text()) +
             '\n'.join(arrays) + TIMING_MAIN % '\n'.join(rows))
+
+
+def abi_panel_split(root):
+    """Verify firmware ABI vs panel DT separation and panel-less external swaps."""
+    iomfb_src = (root / APPLE / 'iomfb_m4.c').read_text()
+    assert 'of_machine_is_compatible' not in iomfb_src, \
+        'iomfb_m4.c must not select panel or ABI by machine compatible'
+    for dts_name, panel_compat in (
+        ('arch/arm64/boot/dts/apple/t8132-j713.dts', 'apple,panel-j713'),
+        ('arch/arm64/boot/dts/apple/t8132-j715.dts', 'apple,panel-j715'),
+        ('arch/arm64/boot/dts/apple/t8132-j604.dts', 'apple,panel-j604'),
+    ):
+        dts_text = (root / dts_name).read_text()
+        assert ('"%s"' % panel_compat) in dts_text, \
+            '%s missing panel compatible %s' % (dts_name, panel_compat)
+
+    test_main = r'''
+int main(void)
+{
+    const u32 v2662[3] = { 26, 6, 2 };
+    const u32 v2661[3] = { 26, 6, 1 };
+    const u32 v2720[3] = { 27, 2, 0 };
+    const u32 vzero[3] = { 0, 0, 0 };
+    unsigned char swap_buf[0x1bd8];
+    struct dcp_m4_frame ext_frame = {
+        .dva = 0x10012340000ULL, .backing_size = 0x4000000,
+        .width = 3840, .height = 2160, .stride = 3840 * 4,
+        .format = DCP_M4_XRGB8888,
+    };
+    struct dcp_m4_upper upper = { .index = 1 };
+    struct dcp_m4_timing timing;
+
+    /* Firmware ABI lookup is keyed strictly on firmware version. */
+    assert(dcp_m4_abi_for_version(v2662) == &dcp_m4_abi_26_6_2);
+    assert(dcp_m4_abi_for_version(v2661) == NULL);
+    assert(dcp_m4_abi_for_version(v2720) == NULL);
+    assert(dcp_m4_abi_for_version(vzero) == NULL);
+
+    /* Panel lookup is keyed strictly on panel DT compatible, never machine. */
+    assert(dcp_m4_panel_for_compat("apple,panel-j713") == &dcp_m4_panel_j713);
+    assert(dcp_m4_panel_for_compat("apple,panel-j715") == &dcp_m4_panel_j715);
+    assert(dcp_m4_panel_for_compat("apple,panel-j604") == &dcp_m4_panel_j604);
+    assert(dcp_m4_panel_for_compat("apple,j713") == NULL);
+    assert(dcp_m4_panel_for_compat("apple,j715") == NULL);
+    assert(dcp_m4_panel_for_compat("apple,j604") == NULL);
+    assert(dcp_m4_panel_for_compat("apple,panel-unknown") == NULL);
+    assert(dcp_m4_panel_for_compat(NULL) == NULL);
+
+    /* Legacy DT fallback matches previously shipped &dcp dimensions only. */
+    assert(dcp_m4_panel_for_dimensions(290, 189) == &dcp_m4_panel_j713);
+    assert(dcp_m4_panel_for_dimensions(327, 211) == &dcp_m4_panel_j715);
+    assert(dcp_m4_panel_for_dimensions(302, 196) == &dcp_m4_panel_j604);
+    assert(dcp_m4_panel_for_dimensions(0, 0) == NULL);
+    assert(dcp_m4_panel_for_dimensions(327, 196) == NULL);
+    assert(dcp_m4_panel_for_dimensions(200, 100) == NULL);
+
+    /* External DCPs work with firmware ABI alone and no internal panel. */
+    dcp_m4_abi = &dcp_m4_abi_26_6_2;
+    dcp_m4_panel = NULL;
+    assert(dcp_m4_swap_encode_on(swap_buf, DCP_M4_SWAP_SIZE, 1, true,
+                                 &ext_frame, NULL, 0, false, 0,
+                                 dcp_m4_frame_check_ext, 3840, 2160) == 0);
+    /* Internal-panel helpers fail closed without a panel. */
+    assert(dcp_m4_frame_check(&ext_frame) == -ENODEV);
+    assert(dcp_m4_upper_check(&upper) == -ENODEV);
+    assert(dcp_m4_swap_encode_full(swap_buf, DCP_M4_SWAP_SIZE, 1, true,
+                                   &ext_frame, NULL, 0, false, 0,
+                                   dcp_m4_frame_check) == -ENODEV);
+    assert(dcp_m4_parse_timing(swap_buf, 16, &timing) == -ENODEV);
+
+    /* Without a qualified firmware ABI, even external swaps fail closed. */
+    dcp_m4_abi = NULL;
+    assert(dcp_m4_swap_encode_on(swap_buf, 0x1bd8, 1, true,
+                                 &ext_frame, NULL, 0, false, 0,
+                                 dcp_m4_frame_check_ext, 3840, 2160) == -ENODEV);
+    assert(dcp_m4_swap_complete(swap_buf, 0x730, 1) == -EMSGSIZE);
+
+    return 0;
+}
+'''
+    return (production(root) + TIMING_SHIMS +
+            header_body((root / APPLE / 'dcp-m4-timing.h').read_text()) +
+            test_main)

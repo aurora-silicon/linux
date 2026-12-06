@@ -362,6 +362,7 @@ def main():
         'static bool apple_clpc_ane_input_demand(',
         'static void apple_clpc_ane_cluster(',
         'static bool apple_clpc_power_limited(',
+        'static void apple_clpc_gpu_wake_init(',
         'static void apple_clpc_sample('])
     code = r'''
 #include <assert.h>
@@ -382,6 +383,7 @@ struct device;
 #define APPLE_CLPC_GPU_BACKOFF_MS 100
 #define HZ 1000
 #define max(a,b) ((a) > (b) ? (a) : (b))
+#define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
 #define min(a,b) ((a) < (b) ? (a) : (b))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define GENMASK(h,l) (((1u << ((h)-(l)+1))-1) << (l))
@@ -392,7 +394,18 @@ struct device;
 #define time_before(a,b) ((long)((a)-(b)) < 0)
 #define msecs_to_jiffies(ms) (ms)
 #define system_freezable_power_efficient_wq NULL
-static void mod_delayed_work(void *wq, void *w, unsigned long d) { (void)wq; (void)w; (void)d; }
+static int wake_mod_calls, wake_queue_calls;
+static unsigned long wake_last_delay;
+static bool wake_pending;
+static void mod_delayed_work(void *wq, void *w, unsigned long d) {
+ (void)wq; (void)w; wake_mod_calls++; wake_last_delay = d; wake_pending = true;
+}
+static bool queue_delayed_work(void *wq, void *w, unsigned long d) {
+ (void)wq; (void)w;
+ if (wake_pending) return false;
+ wake_queue_calls++; wake_last_delay = d; wake_pending = true;
+ return true;
+}
 static int warned, dt_warned;
 #define dev_warn_once(d, ...) ((void)(d), warned++)
 #define dev_warn(d, ...) ((void)(d), dt_warned++)
@@ -402,6 +415,7 @@ struct apple_clpc_gpu {
  int lock; bool active; u64 updated_ns; u64 sequence;
  unsigned int busy; bool busy_valid; unsigned int level; unsigned long level_since;
  void *wake;
+ unsigned long wake_delay;
 };
 struct apple_clpc_ane { int lock; bool active, pending; };
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
@@ -446,11 +460,14 @@ struct apple_clpc {
  unsigned int ane_qos_khz;
  unsigned long ane_until;
  bool has_pmc;
+ bool cpg_keepalive_active;
  bool low_power;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
  void *smc_np;
  atomic_t idle_armed;
+ int work;
+ void *idle_timers;
 };
 static unsigned long jiffies;
 static u64 ktime_get_mono_fast_ns(void) { return jiffies * 1000000ull; }
@@ -470,6 +487,12 @@ static u32 apple_pmc_floor_read(void *pmc, unsigned int agent) {
 }
 static int apple_pmc_floor_update(void *pmc, unsigned int agent, u32 mask, u32 floor) {
  (void)pmc; assert(agent==1 && mask==3); published=floor; return vote_error;
+}
+static int apple_clpc_floor_update(struct apple_clpc *c, u32 floor) {
+ return apple_pmc_floor_update(c->pmc, c->agent, c->mask, floor);
+}
+static void apple_clpc_cpg_keepalive_sync(struct apple_clpc *c, unsigned int dcs_state) {
+ (void)c; (void)dcs_state;
 }
 static void apple_clpc_queue(struct apple_clpc *c, bool idle) { (void)c; queued_idle=idle; }
 #define READ_ONCE(x) (x)
@@ -986,7 +1009,7 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
         c.hw->map[APPLE_CLPC_DCS][2]==4 && c.hw->map[APPLE_CLPC_DCS][3]==5);
  assert(c.hw->map[APPLE_CLPC_SOC][0]==0 && c.hw->map[APPLE_CLPC_SOC][1]==1 &&
         c.hw->map[APPLE_CLPC_SOC][2]==2 && c.hw->map[APPLE_CLPC_SOC][3]==3);
- assert(apple_clpc_hw_t8132.idle_on_time && !apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
+ assert(apple_clpc_hw_t8132.idle_on_time && apple_clpc_hw_t8140.idle_on_time && !apple_clpc_hw_t6040.idle_on_time);
  assert(c.hw->low_power_khz==2808000 && c.hw->low_power_mw==0 && apple_clpc_hw_t6040.low_power_khz==0);
  read_error=vote_error=0; pmgr_status=0xf0; pmp_floor=0; jiffies=3000; published=~0u; qos_adds=0;
  apple_clpc_sample(&c); assert(published==0 && queued_idle && c.last_reason==0);
@@ -1065,6 +1088,92 @@ static void check_t8140_dense(void) {
  assert(c.last_reason==16);
 }
 
+// T8140 with idle_on_time: low-CPU (<50%) GPU streaming and dense workloads
+// must wake clpc->work from idle via a delayed (not immediate) wake, while a
+// non-gpu_demand SoC keeps immediate delay-0 wakes.
+static void check_t8140_idle_gpu_wake(void) {
+ struct apple_clpc_gpu gpu = {0};
+ struct apple_clpc c = {
+  .hw = &apple_clpc_hw_t8140, .has_pmc = true, .agent = 1, .mask = 3,
+  .gpu_pmgr = (void *)1, .gpu = &gpu, .idle_timers = (void *)1,
+ };
+ apple_clpc_gpu_wake_init(&c);
+ assert(gpu.wake == &c.work && gpu.wake_delay == APPLE_CLPC_SAMPLE_MS);
+
+ // Streaming GPU work from idle with zero CPU activity:
+ // 1) Initial idle sample settles into idle_timers.
+ read_error = vote_error = 0; pmp_floor = 4; pmgr_status = 0; published = ~0u;
+ wake_mod_calls = wake_queue_calls = 0; wake_last_delay = ~0ul; wake_pending = false;
+ jiffies = 100; apple_clpc_sample(&c);
+ assert(published == 0 && queued_idle);
+
+ // 2) Low-CPU GPU stream starts at t=200 ms: schedules a delayed (4 ms) wake,
+ //    never an immediate delay-0 mod_delayed_work on the submit edge.
+ jiffies = 200; pmgr_status = 0xf0;
+ apple_clpc_gpu_set_active(&gpu, true);
+ assert(wake_mod_calls == 0 && wake_queue_calls == 1 &&
+        wake_last_delay == APPLE_CLPC_SAMPLE_MS && wake_pending);
+ // A second submit before the delayed sample fires is a no-op.
+ apple_clpc_gpu_set_active(&gpu, true);
+ assert(wake_queue_calls == 1);
+
+ // 3) Delayed sample fires at t=204 ms, observes graphics powered (gpu_on=true),
+ //    leaves idle, and reaches streaming floor 0x34 at t=268 ms with 0% CPU.
+ wake_pending = false;
+ for (jiffies = 204; jiffies <= 268; jiffies += 4) {
+  apple_clpc_sample(&c);
+  assert(!queued_idle);
+  assert(published == (jiffies < 268 ? 0 : 0x34));
+ }
+ assert(c.last_reason == 4 && c.gpu_on);
+
+ // 4) Graphics powers off -> returns to idle after HOLD_MS.
+ jiffies = 272; pmgr_status = 0; apple_clpc_gpu_set_active(&gpu, false);
+ apple_clpc_sample(&c);
+ jiffies = 304; apple_clpc_sample(&c);
+ assert(published == 0 && queued_idle && !c.gpu_on);
+
+ // Dense light GPU work from idle with zero CPU activity and pmgr_status == 0:
+ wake_mod_calls = wake_queue_calls = 0; wake_pending = false;
+ jiffies = 400;
+ apple_clpc_gpu_set_active(&gpu, true);
+ apple_clpc_gpu_set_active(&gpu, false);
+ apple_clpc_gpu_set_active(&gpu, true);
+ assert(wake_mod_calls == 0 && wake_queue_calls == 1 && wake_pending);
+ // First sample out of idle syncs baseline (late == true), returns to idle.
+ wake_pending = false; jiffies = 404; apple_clpc_sample(&c);
+ assert(published == 0 && queued_idle && c.gpu_dense_streak == 0);
+ // Next submit wakes again 4 ms later (within 2*SAMPLE_MS -> not late),
+ // builds streak=1 and stays out of idle (!queued_idle) until floor 0x34 engages.
+ jiffies = 405;
+ apple_clpc_gpu_set_active(&gpu, true);
+ apple_clpc_gpu_set_active(&gpu, true);
+ assert(wake_queue_calls == 2 && wake_pending);
+ wake_pending = false;
+ for (jiffies = 409; jiffies <= 421; jiffies += 4) {
+  if (jiffies > 409) {
+   apple_clpc_gpu_set_active(&gpu, true);
+   apple_clpc_gpu_set_active(&gpu, true);
+  }
+  apple_clpc_sample(&c);
+  assert(!queued_idle);
+  assert(published == (jiffies < 421 ? 0 : 0x34));
+ }
+ assert(c.last_reason == 8);
+
+ // Non-gpu_demand SoC keeps immediate delay-0 wake.
+ struct apple_clpc_gpu g2 = {0};
+ struct apple_clpc c2 = {
+  .hw = &apple_clpc_hw_t8132, .has_pmc = true, .agent = 1, .mask = 3,
+  .gpu = &g2, .idle_timers = (void *)1,
+ };
+ apple_clpc_gpu_wake_init(&c2);
+ assert(g2.wake == &c2.work && g2.wake_delay == 0);
+ wake_mod_calls = wake_queue_calls = 0; wake_pending = false;
+ apple_clpc_gpu_set_active(&g2, true);
+ assert(wake_mod_calls == 1 && wake_last_delay == 0 && wake_queue_calls == 0);
+}
+
 // Low power samples on time only when a package power target (low_power_mw)
 // is active; a static ceiling alone or High Power-only profile stays
 // deferrable when idle.
@@ -1126,6 +1235,7 @@ int main(void) {
  check_read_error();
  check_t8140();
  check_t8140_dense();
+ check_t8140_idle_gpu_wake();
  check_t8140_ane();
  check_t6050_ane();
  check_t6050_gpu_ane();
@@ -1181,6 +1291,11 @@ int main(void) {
             ('dt-fallback-silent', code.replace('dev_warn(dev,\n\t\t\t "ignoring invalid GPU busy-share states in the device tree (%d)\\n",\n\t\t\t err);',
                                                 '(void)dev; (void)err;')),
             ('dt-busy-unordered', code.replace('cells[0] > cells[1] || ', '')),
+            ('t8140-no-idle-gpu-wake', code.replace('} else if (clpc->idle_timers) {', '} else if (false && clpc->idle_timers) {')),
+            ('t8140-immediate-gpu-wake', code.replace('clpc->gpu->wake_delay = max_t(unsigned long,\n\t\t\t\t\t      msecs_to_jiffies(APPLE_CLPC_SAMPLE_MS), 1);',
+                                                      'clpc->gpu->wake_delay = 0;')),
+            ('t8140-dense-streak-drops-idle', code.replace('!clpc->gpu_on && !clpc->gpu_dense_streak &&',
+                                                           '!clpc->gpu_on &&')),
         ]:
             # A mutation that no longer matches the driver tests nothing.
             assert name == 'fixed' or text != code, 'stale mutation: ' + name
