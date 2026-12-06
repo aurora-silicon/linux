@@ -221,6 +221,14 @@ static void stockholm_test_se_nfcee(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, stockholm_se_nfcee_has(j700, sizeof(j700), hci));
 }
 
+/* Follower ID = 0x10 | USID on every board seen so far. */
+static void stockholm_test_follower_id(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, stockholm_follower_id(0x9), 0x19);	/* M3+ */
+	KUNIT_EXPECT_EQ(test, stockholm_follower_id(0xc), 0x1c);	/* J316s, J413 */
+	KUNIT_EXPECT_EQ(test, stockholm_follower_id(0x8), 0x18);	/* J473 */
+}
+
 static struct kunit_case stockholm_test_cases[] = {
 	KUNIT_CASE(stockholm_test_reset),
 	KUNIT_CASE(stockholm_test_reset_errors),
@@ -231,6 +239,7 @@ static struct kunit_case stockholm_test_cases[] = {
 	KUNIT_CASE(stockholm_test_se_refused),
 	KUNIT_CASE(stockholm_test_se_variants),
 	KUNIT_CASE(stockholm_test_se_nfcee),
+	KUNIT_CASE(stockholm_test_follower_id),
 	{}
 };
 
