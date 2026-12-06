@@ -783,7 +783,9 @@ pub(crate) mod t8122 {
         cross_engine_hold: true,
         max_tile_buffer: super::sizes::TILE_BUFFER_32K,
         supports_few_primitives: false,
-        max_mesh_workgroups: 0,
+        // Measured on the J613 (10-core G15G C0, 26B123): Vulkan VK_EXT_mesh_shader
+        // atomic concurrency sweep across 52 configurations (260 draws) plateaus at 128.
+        max_mesh_workgroups: 128,
         telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     };
 

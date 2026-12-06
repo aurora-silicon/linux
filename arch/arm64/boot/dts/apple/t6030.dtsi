@@ -927,6 +927,8 @@
 
 		pmp_report: pmp_report@3503c0000 {
 			compatible = "apple,t6030-pmp-v2-report";
+			apple,pmp-tables = <&pmp>;
+			apple,cpu-memory-floor = <0x21 2 0x25 4>;
 			reg = <0x3 0x503c0000 0x0 0x20000>;
 			power-domains = <&ps_pms_sram>;
 			#address-cells = <1>;
