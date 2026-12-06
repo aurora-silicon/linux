@@ -1237,12 +1237,13 @@ impl ComputePool {
     /// rewrites the page-pool descriptor row before the queue is kicked again.
     /// As render repopulation does, the firmware-completed counter is carried
     /// over so it stays consistent with the host submitted counter in `state`.
-    pub(crate) fn rearm(&mut self, pages: Pages) -> Result {
+    /// Takes `pages` only once they are written in: on failure they stay with the caller.
+    pub(crate) fn rearm(&mut self, pages: &mut Option<Pages>) -> Result {
         if self.pages.is_some() {
             return Err(EBUSY);
         }
-        self.write_pages(&pages)?;
-        self.pages = Some(pages);
+        self.write_pages(pages.as_ref().ok_or(EINVAL)?)?;
+        self.pages = pages.take();
         Ok(())
     }
     /// Preserve both sets of pages on failure. The caller owns the consumed

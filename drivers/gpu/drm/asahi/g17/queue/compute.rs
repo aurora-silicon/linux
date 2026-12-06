@@ -2588,29 +2588,26 @@ impl Queue {
     /// Installs fresh backing into a vacant pool; returns the descriptor row data
     /// the caller writes before binding an owner, plus any previous sibling descriptor
     /// ring to drop off-lock.
+    /// Takes `pages` and `ring` only on success: on failure the queue is unchanged and both stay
+    /// with the caller, to go back to their owner.
     pub(crate) fn rearm(
         &mut self,
         owner: u64,
-        pages: crate::g17::freelist::Pages,
-        ring: DescriptorRing,
+        pages: &mut Option<crate::g17::freelist::Pages>,
+        ring: &mut Option<DescriptorRing>,
     ) -> Result<(PoolDescriptor, Option<Vacated>)> {
         if !self.can_rearm() {
             return Err(EAGAIN);
         }
+        if ring.is_none() {
+            return Err(EINVAL);
+        }
+        self.pool.rearm(pages)?;
         let descriptors = self
             .binding
             .as_mut()
             .and_then(|binding| binding.descriptors.take());
-        let old_ring = self.graph.rearm_ring(ring);
-        if let Err(error) = self.pool.rearm(pages) {
-            if let Some(old) = old_ring {
-                let _ = self.graph.rearm_ring(old);
-            }
-            if let (Some(binding), Some(descriptors)) = (self.binding.as_mut(), descriptors) {
-                binding.descriptors = Some(descriptors);
-            }
-            return Err(error);
-        }
+        let old_ring = self.graph.rearm_ring(ring.take().ok_or(EINVAL)?);
         self.pool_phase = PoolPhase::Populated;
         self.release_sent_ns = None;
         self.needs_fresh_backing = false;

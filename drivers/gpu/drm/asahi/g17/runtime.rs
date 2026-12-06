@@ -1171,13 +1171,14 @@ impl Registry {
     }
 
     /// Installs fresh USC backing into the vacant queue `qid`; the caller writes
-    /// the returned descriptor row before binding. EAGAIN if the queue was taken.
+    /// the returned descriptor row before binding. EAGAIN if the queue was taken. Takes `pages`
+    /// and `ring` only on success.
     pub(super) fn rearm_compute(
         &mut self,
         qid: u8,
         owner: u64,
-        pages: crate::g17::freelist::Pages,
-        ring: compute::DescriptorRing,
+        pages: &mut Option<crate::g17::freelist::Pages>,
+        ring: &mut Option<compute::DescriptorRing>,
     ) -> Result<(super::freelist::PoolDescriptor, Option<compute::Vacated>)> {
         let mut queue = self
             .compute
@@ -2196,9 +2197,17 @@ impl Backend {
             }
             return Ok(None);
         };
-        let (descriptor, mut vacated) = match firmware.queues.rearm_compute(qid, self.owner, pages, ring) {
-            Err(error) if error == EAGAIN => return Ok(Some(false)),
-            result => result?,
+        let (mut pages, mut ring) = (Some(pages), Some(ring));
+        let (descriptor, mut vacated) = match firmware.queues.rearm_compute(qid, self.owner, &mut pages, &mut ring) {
+            Ok(rearmed) => rearmed,
+            Err(error) => {
+                // The set goes back to its owner for the retry; what it does not keep is
+                // freed after the device guard.
+                let unused = firmware.queues.put_back(self.owner, pages, ring, None);
+                drop(state);
+                drop(unused);
+                return if error == EAGAIN { Ok(Some(false)) } else { Err(error) };
+            }
         };
         // A ring the queue still held goes back to its owner; the rest is dropped after the
         // device guard.
@@ -2206,12 +2215,13 @@ impl Backend {
             firmware.queues.keep_returned(vacated);
         }
         // The firmware consumed this slot's release before the backing
-        // was dropped; the row is rewritten before the queue is kicked.
-        firmware.init.install_compute_pool(descriptor)?;
-        firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index)?;
+        // was dropped; the row is rewritten before the queue is kicked. Should either fail,
+        // the queue keeps the owner's set, tagged for it to recall.
+        let bound = firmware.init.install_compute_pool(descriptor)
+            .and_then(|()| firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index));
         drop(state);
         drop(vacated);
-        Ok(Some(true))
+        bound.map(|()| Some(true))
     }
 
     fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {

@@ -226,8 +226,9 @@ def build(mutation=None):
             '&& (channel_index == 0\n                || firmware.queues.next_sibling_index(self.owner, self.compute_channels)\n'
             '                    == Some(channel_index));',
             'firmware.queues.take_set(self.owner, required)',
-            'firmware.queues.rearm_compute(qid, self.owner, pages, ring)', 'firmware.init.install_compute_pool(descriptor)?;',
-            'firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index)?;'),
+            'firmware.queues.rearm_compute(qid, self.owner, &mut pages, &mut ring)',
+            'firmware.queues.put_back(self.owner, pages, ring, None)', 'firmware.init.install_compute_pool(descriptor)',
+            'firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index)'),
         'the primary re-arms channel 0': 'self.rearm_vacant(qid, 0, required,' in build_compute,
         'the primary gives back other VMs\' queues through the same helper': ordered_ok(
             rebind, '.filter(|queue| queue.reusable() && !queue.pool_vacant()\n                && (!queue.pool_serves(vm) || !queue.backing_free_for(owner)))',
@@ -247,6 +248,7 @@ use std::sync::atomic::{fence, AtomicU32, Ordering};
 const EIO: i32 = -5;
 const EAGAIN: i32 = -11;
 const EBUSY: i32 = -16;
+const EINVAL: i32 = -22;
 const EPERM: i32 = -1;
 const ENOSPC: i32 = -28;
 type Result<T = ()> = std::result::Result<T, i32>;
@@ -318,7 +320,7 @@ pub struct Pool { id: u16, client_vm: u32, pages: Option<Pages>, cap: u32 }
 impl Pool {
 @@POOL@@
     fn fits_capacity(&self, required: ComputeCapacity) -> bool { self.pages.is_some() && self.cap >= required.0 }
-    fn rearm(&mut self, pages: Pages) -> Result { if self.pages.is_some() { return Err(EBUSY); } self.pages = Some(pages); Ok(()) }
+    fn rearm(&mut self, pages: &mut Option<Pages>) -> Result { if self.pages.is_some() { return Err(EBUSY); } self.pages = Some(pages.take().ok_or(EINVAL)?); Ok(()) }
     fn descriptor(&self) -> Result<PoolDescriptor> { Ok(PoolDescriptor(u32::from(self.id))) }
     fn release_record(&self, _generation: u64) -> FreeListRelease { FreeListRelease }
 }
@@ -460,7 +462,7 @@ fn add_sibling(reg: &mut Registry, init: &InitData, owner: u64, context: &Arc<Co
                 reg.release_rearm(qid, owner);
                 return Ok(false);
             }
-            let (descriptor, _vacated) = reg.rearm_compute(qid, owner, Pages(2), DescriptorRing)?;
+            let (descriptor, _vacated) = reg.rearm_compute(qid, owner, &mut Some(Pages(2)), &mut Some(DescriptorRing))?;
             assert_eq!(descriptor, PoolDescriptor(u32::from(qid)), "the re-armed queue's row is written");
             reg.bind_rearmed(qid, owner, context, channel_index)?;
             Ok(true)
