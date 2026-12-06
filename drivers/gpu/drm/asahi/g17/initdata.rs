@@ -1103,6 +1103,24 @@ impl InitData {
         self.objects.get_mut(index).ok_or(EINVAL)
     }
 
+    fn object_pair_mut(
+        &mut self,
+        first: usize,
+        second: usize,
+    ) -> Result<(&KernelObject, &mut KernelObject)> {
+        let objects = self.objects.as_mut_slice();
+        if first == second || first >= objects.len() || second >= objects.len() {
+            return Err(EINVAL);
+        }
+        if first < second {
+            let (left, right) = objects.split_at_mut(second);
+            Ok((&left[first], &mut right[0]))
+        } else {
+            let (left, right) = objects.split_at_mut(first);
+            Ok((&right[0], &mut left[second]))
+        }
+    }
+
     fn add(&mut self, object: KernelObject) -> Result<usize> {
         let index = self.objects.len();
         self.objects.push(object, GFP_KERNEL)?;
