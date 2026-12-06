@@ -2411,10 +2411,10 @@ static void ave_m3_probe_only(struct kunit *test)
 }
 
 /*
- * The M3 (T8122) with the 26.6.2 (25G83) stub: its segment sizes select a
- * probe-only variant so the driver binds and releases the encoder's power
- * domains without attempting to start an unqualified build; the 27.2 stub's
- * sizes keep ave_t8122.
+ * The M3 (T8122) with unqualified stub builds (25G83 and os-fw 14.7): their
+ * segment sizes select a probe-only variant so the driver binds and releases
+ * the encoder's power domains without attempting to start an unqualified
+ * build; the 27.2 stub's sizes keep ave_t8122.
  */
 static void ave_t8122_25g83_build(struct kunit *test)
 {
@@ -2426,20 +2426,27 @@ static void ave_t8122_25g83_build(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x134000, 0x128000),
 			    &ave_t8122);
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x128000, 0x128000), n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0xe4000, 0x128000), n);
 	/* Near misses fall back to ave_t8122 and are refused by size. */
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0x128000, 0x12c000),
 			    &ave_t8122);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8122, 0xe4000, 0x12c000),
+			    &ave_t8122);
 	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(&ave_t8122, 0x134000, 0x128000));
 	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t8122, 0x128000, 0x12c000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t8122, 0xe4000, 0x12c000));
 	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x134000, 0x128000));
 	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x128000, 0x128000));
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0xe4000, 0x128000));
 	KUNIT_EXPECT_NULL(test, n->next_build);
 	KUNIT_EXPECT_FALSE(test, n->boot_qualified);
 	KUNIT_EXPECT_PTR_EQ(test, n->regs, ave_t8122.regs);
 	KUNIT_EXPECT_EQ(test, n->lfs_ref_scale, 2U);
-	KUNIT_ASSERT_EQ(test, n->build_count, 1U);
+	KUNIT_ASSERT_EQ(test, n->build_count, 2U);
 	KUNIT_EXPECT_STREQ(test, n->builds[0].name, "25G83");
 	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, 0U);
+	KUNIT_EXPECT_STREQ(test, n->builds[1].name, "14.7");
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_crc, 0U);
 	KUNIT_EXPECT_TRUE(test, ave_t8122.boot_qualified);
 
 	/* Even with a known layout attached, probe-only refuses to boot. */
