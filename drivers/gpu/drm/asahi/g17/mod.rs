@@ -473,15 +473,21 @@ impl rtkit::Operations for RoleOps {
     const COPROC_PLACES_BUFFERS: bool = true;
     const RECV_MESSAGE_EARLY_RAW: bool = true;
 
+    fn recv_message(
+        data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
+        ep: u8,
+        msg: u64,
+    ) {
+        if ep == EP_FIRMWARE && msg >> MSG_TYPE_SHIFT == MSG_INITDATA_ACK {
+            data.signal(false);
+        }
+    }
+
     fn recv_message_early(
         data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
         ep: u8,
         msg: u64,
     ) -> bool {
-        if ep == EP_FIRMWARE && msg >> MSG_TYPE_SHIFT == MSG_INITDATA_ACK {
-            data.signal(false);
-            return true;
-        }
         if !is_events_message(ep, msg) {
             return false;
         }
