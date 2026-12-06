@@ -685,7 +685,18 @@
 		interrupt-controller;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 532 IRQ_TYPE_LEVEL_HIGH>;
-		status = "disabled";
+		status = "okay";
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 };
 
@@ -1086,6 +1097,25 @@
 		 */
 		aop_las: las {
 			compatible = "apple,t8142-aop-las", "apple,aop-las";
+		};
+
+		/*
+		 * The inertial sensor: ADT iop-aop-nub accel and gyro. The boot loader
+		 * copies their calibration from the ADT into these nodes; without it
+		 * the services stay off. devmotion6 gets a device only if the firmware
+		 * announces it.
+		 */
+		aop_accel: accel {
+			compatible = "apple,t8142-aop-accel", "apple,aop-accel";
+			label = "accel-base";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t8142-aop-gyro", "apple,aop-gyro";
+		};
+
+		aop_devmotion: devmotion6 {
+			compatible = "apple,t8142-aop-devmotion6", "apple,aop-devmotion6";
 		};
 	};
 };

@@ -113,6 +113,34 @@ mod feature_tests {
         assert_eq!(idle_vm_reclaim_feature_for(1 << 30), 1 << 49);
         assert_eq!(idle_vm_reclaim_feature_for(0), 0);
     }
+
+    #[test]
+    fn slow_enter_mirrors_evicted_and_closed_transitions() {
+        let gate = Gate::new().unwrap();
+        assert!(!gate.needs_slow_enter());
+
+        let lease = Gate::enter(&gate, || Ok(())).unwrap();
+        assert!(!gate.needs_slow_enter());
+
+        gate.note_evicted();
+        assert!(gate.needs_slow_enter());
+        drop(lease);
+        assert!(gate.needs_slow_enter());
+
+        let mut restored = 0usize;
+        let lease = Gate::enter(&gate, || {
+            restored += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(restored, 1);
+        assert!(!gate.needs_slow_enter());
+        drop(lease);
+
+        gate.close();
+        assert!(gate.needs_slow_enter());
+        assert!(matches!(Gate::enter(&gate, || Ok(())), Err(ENOENT)));
+    }
 }
 
 fn now_ns() -> u64 {
@@ -154,6 +182,9 @@ impl State {
 pub(crate) struct Gate {
     #[pin]
     state: Mutex<State>,
+    /// Lock-free mirror of `state.closed || state.busy || state.evicted`, updated
+    /// under `state` so active jobs can fast-path without locking the gate.
+    slow_enter: AtomicBool,
     #[pin]
     ready: CondVar,
 }
@@ -175,10 +206,23 @@ impl Gate {
                     State { last_active: now_ns(), ..State::default() },
                     "Asahi residency"
                 ),
+                slow_enter: AtomicBool::new(false),
                 ready <- new_condvar!("Asahi residency ready"),
             }),
             GFP_KERNEL,
         )
+    }
+
+    fn update_slow_enter(&self, state: &State) {
+        self.slow_enter.store(
+            state.closed || state.busy || state.evicted,
+            Ordering::Release,
+        );
+    }
+
+    /// Returns whether entering residency requires the gate lock (closed, busy, or evicted).
+    pub(super) fn needs_slow_enter(&self) -> bool {
+        self.slow_enter.load(Ordering::Acquire)
     }
 
     /// Only a previous pressure eviction can cause restoration or waiting.
@@ -211,6 +255,7 @@ impl Gate {
             }
             // No new reader can enter until every retained mapping is restored.
             state.busy = true;
+            gate.update_slow_enter(&state);
             drop(state);
             let started = now_ns();
             let result = restore();
@@ -222,61 +267,7 @@ impl Gate {
                 state.restored_at = now;
                 state.restore_cost = now.saturating_sub(started);
             }
-            drop(state);
-            gate.ready.notify_all();
-            result?;
-        }
-    }
-
-    /// Acquires `count` residency leases under a single lock acquisition when not evicted.
-    pub(crate) fn enter_many(
-        gate: &Arc<Self>,
-        count: usize,
-        mut restore: impl FnMut() -> Result,
-    ) -> Result<KVec<Lease>> {
-        let mut leases = KVec::with_capacity(count, GFP_KERNEL)?;
-        if count == 0 {
-            return Ok(leases);
-        }
-        loop {
-            let mut state = gate.state.lock();
-            if state.closed {
-                return Err(ENOENT);
-            }
-            while state.busy {
-                if gate.ready.wait_interruptible(&mut state) {
-                    return Err(ERESTARTSYS);
-                }
-            }
-            if state.closed {
-                return Err(ENOENT);
-            }
-            if !state.evicted {
-                state.users = state.users.checked_add(count).ok_or(EOVERFLOW)?;
-                drop(state);
-                for _ in 0..count {
-                    let _ = leases.push_within_capacity(Lease { gate: gate.clone() });
-                }
-                return Ok(leases);
-            }
-            if state.users != 0 {
-                if gate.ready.wait_interruptible(&mut state) {
-                    return Err(ERESTARTSYS);
-                }
-                continue;
-            }
-            state.busy = true;
-            drop(state);
-            let started = now_ns();
-            let result = restore();
-            let mut state = gate.state.lock();
-            state.busy = false;
-            if result.is_ok() {
-                state.evicted = false;
-                let now = now_ns();
-                state.restored_at = now;
-                state.restore_cost = now.saturating_sub(started);
-            }
+            gate.update_slow_enter(&state);
             drop(state);
             gate.ready.notify_all();
             result?;
@@ -322,6 +313,7 @@ impl Gate {
             return None;
         }
         state.busy = true;
+        gate.update_slow_enter(&state);
         Some(Reclaim {
             gate: gate.clone(),
             changed: false,
@@ -331,6 +323,7 @@ impl Gate {
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
+        self.update_slow_enter(&state);
         while state.busy {
             self.ready.wait(&mut state);
         }
@@ -357,7 +350,9 @@ impl Gate {
     /// A page-table mutation happened outside a `Reclaim` (the purge path runs
     /// on busy VMs). The next `enter` restores every INVALIDATED mapping.
     pub(crate) fn note_evicted(&self) {
-        self.state.lock().evicted = true;
+        let mut state = self.state.lock();
+        state.evicted = true;
+        self.update_slow_enter(&state);
     }
 }
 
@@ -373,6 +368,7 @@ impl Drop for Reclaim {
         let mut state = self.gate.state.lock();
         state.evicted |= self.changed;
         state.busy = false;
+        self.gate.update_slow_enter(&state);
         drop(state);
         self.gate.ready.notify_all();
     }
@@ -383,8 +379,8 @@ impl Drop for Lease {
         let mut state = self.gate.state.lock();
         debug_assert!(state.users != 0);
         state.users -= 1;
-        state.last_active = now_ns();
         if state.users == 0 {
+            state.last_active = now_ns();
             drop(state);
             self.gate.ready.notify_all();
         }
@@ -592,13 +588,6 @@ impl Vm {
         self.residency
             .as_ref()
             .map(|gate| Gate::enter(gate, || self.restore_idle_pages()))
-            .transpose()
-    }
-
-    pub(super) fn enter_residency_many(&self, count: usize) -> Result<Option<KVec<Lease>>> {
-        self.residency
-            .as_ref()
-            .map(|gate| Gate::enter_many(gate, count, || self.restore_idle_pages()))
             .transpose()
     }
 

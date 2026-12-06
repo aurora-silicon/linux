@@ -518,4 +518,20 @@ magicmouse_haptic_should_press(u32 pressure, u16 press_thr,
 	return false;
 }
 
+/*
+ * Touch-ellipse size threshold in ABS_MT_TOUCH_MAJOR / ABS_MT_TOUCH_MINOR
+ * units, matching libinput's Apple laptop touchpad AttrPalmSizeThreshold.
+ * Contacts wider than this, or already classed as palms by the driver, are
+ * excluded from the host-derived click force sum and motion tracker.
+ */
+#define MAGICMOUSE_HAPTIC_PALM_TOUCH_SIZE	1600
+
+static inline bool
+magicmouse_haptic_contact_is_palm(bool is_palm_tool, int touch_major,
+				  int touch_minor)
+{
+	return is_palm_tool ||
+	       max(touch_major, touch_minor) > MAGICMOUSE_HAPTIC_PALM_TOUCH_SIZE;
+}
+
 #endif /* __HID_MAGICMOUSE_HAPTIC_H__ */

@@ -124,6 +124,7 @@ static unsigned opened[256][16],queued,published;
 static int open_error;
 static void afk_populate_service_debugfs(struct apple_epic_service *s){}
 static void afk_remove_service_debugfs(struct apple_epic_service *s){}
+static void afk_service_abort_waiters_locked(struct apple_epic_service *s){}
 static void afk_recv_handle_teardown(struct apple_dcp_afkep *e,u32 c){}
 static void afk_retry_service_init(struct apple_dcp_afkep *ep);
 void afk_service_retry(struct apple_dcp_afkep *ep);

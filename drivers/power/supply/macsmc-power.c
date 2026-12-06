@@ -9,6 +9,7 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <linux/bitfield.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
@@ -140,13 +141,15 @@ struct macsmc_power {
 };
 
 static int macsmc_log_power_set(const char *val, const struct kernel_param *kp);
+static int macsmc_log_power_get(char *buf, const struct kernel_param *kp);
 
 static const struct kernel_param_ops macsmc_log_power_ops = {
-        .set = macsmc_log_power_set,
-        .get = param_get_bool,
+	.set = macsmc_log_power_set,
+	.get = macsmc_log_power_get,
 };
 
-static bool log_power = false;
+static DEFINE_MUTEX(macsmc_power_dbg_lock);
+static bool log_power;
 module_param_cb(log_power, &macsmc_log_power_ops, &log_power, 0644);
 MODULE_PARM_DESC(log_power, "Periodically log power consumption for debugging");
 
@@ -164,7 +167,7 @@ static struct macsmc_power *g_power;
  * them.
  */
 static int apple_smc_read_f32_scaled(struct apple_smc *smc, smc_key key,
-					int *p, int scale)
+				     int *p, int scale)
 {
 	u32 fval;
 	u64 val;
@@ -176,8 +179,16 @@ static int apple_smc_read_f32_scaled(struct apple_smc *smc, smc_key key,
 	if (ret < 0)
 		return ret;
 
-	val = ((u64)((fval & FLT_MANT_MASK) | BIT(23)));
-	exp = ((fval >> 23) & 0xff) - FLT_EXP_BIAS - FLT_MANT_BIAS;
+	exp = FIELD_GET(FLT_EXP_MASK, fval);
+	if (exp == 0xff)
+		return -ENODATA;
+
+	val = fval & FLT_MANT_MASK;
+	if (exp)
+		val |= BIT(23);
+	else
+		exp = 1;
+	exp -= FLT_EXP_BIAS + FLT_MANT_BIAS;
 	val *= scale;
 
 	if (exp > 63)
@@ -186,21 +197,21 @@ static int apple_smc_read_f32_scaled(struct apple_smc *smc, smc_key key,
 		val = 0;
 	else if (exp < 0)
 		val >>= -exp;
-	else if (exp != 0 && (val & ~((1UL << (64 - exp)) - 1))) /* overflow */
+	else if (exp != 0 && (val & ~((1ULL << (64 - exp)) - 1))) /* overflow */
 		val = U64_MAX;
 	else
 		val <<= exp;
 
 	if (fval & FLT_SIGN_MASK) {
-		if (val > (-(s64)INT_MIN))
+		if (val >= (u64)INT_MAX + 1)
 			*p = INT_MIN;
 		else
-			*p = -val;
+			*p = -(int)val;
 	} else {
 		if (val > INT_MAX)
 			*p = INT_MAX;
 		else
-			*p = val;
+			*p = (int)val;
 	}
 
 	return 0;
@@ -309,11 +320,13 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 	if (power->has_chls) {
 		u16 vu16;
 
-		ret = apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &vu16);
+		scoped_guard(mutex, &power->charge_lock)
+			ret = apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &vu16);
 		if (ret == 0 && (vu16 & 0xff) >= CHLS_MIN_END_THRESHOLD)
 			charge_limit = (vu16 & 0xff) - CHWA_CHLS_FIXED_START_OFFSET;
 	} else if (power->has_chwa) {
-		ret = apple_smc_read_flag(power->smc, SMC_KEY(CHWA), &flag);
+		scoped_guard(mutex, &power->charge_lock)
+			ret = apple_smc_read_flag(power->smc, SMC_KEY(CHWA), &flag);
 		if (ret == 0 && flag)
 			charge_limit = CHWA_FIXED_END_THRESHOLD - CHWA_CHLS_FIXED_START_OFFSET;
 	}
@@ -721,19 +734,25 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		val->intval = macsmc_battery_get_status(power);
-		ret = val->intval < 0 ? val->intval : 0;
+		ret = macsmc_battery_get_status(power);
+		if (ret < 0)
+			break;
+		val->intval = ret;
+		ret = 0;
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
-		val->intval = macsmc_battery_get_charge_behaviour(power);
-		ret = val->intval < 0 ? val->intval : 0;
+		ret = macsmc_battery_get_charge_behaviour(power);
+		if (ret < 0)
+			break;
+		val->intval = ret;
+		ret = 0;
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0TE), &vu16);
-		if (ret)
+		if (ret < 0)
 			break;
 		if (vu16 == U16_MAX)
 			return -ENODATA;
@@ -741,7 +760,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0TF), &vu16);
-		if (ret)
+		if (ret < 0)
 			break;
 		if (vu16 == U16_MAX)
 			return -ENODATA;
@@ -749,81 +768,120 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		ret = apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &vu8);
+		if (ret < 0)
+			break;
 		val->intval = vu8;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
-		val->intval = macsmc_battery_get_capacity_level(power);
-		ret = val->intval < 0 ? val->intval : 0;
+		ret = macsmc_battery_get_capacity_level(power);
+		if (ret < 0)
+			break;
+		val->intval = ret;
+		ret = 0;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AV), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = apple_smc_read_s16(power->smc, SMC_KEY(B0AC), &vs16);
+		if (ret < 0)
+			break;
 		val->intval = vs16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_POWER_NOW:
 		ret = apple_smc_read_s32(power->smc, SMC_KEY(B0AP), &vs32);
+		if (ret < 0)
+			break;
 		val->intval = vs32 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(BITV), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		/* Calculate total max design voltage from per-cell maximum voltage */
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(BVVN), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000 * power->num_cells;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN:
 		/* Lifetime min */
 		ret = apple_smc_read_s16(power->smc, SMC_KEY(BLPM), &vs16);
+		if (ret < 0)
+			break;
 		val->intval = vs16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		/* Lifetime max */
 		ret = apple_smc_read_s16(power->smc, SMC_KEY(BLPX), &vs16);
+		if (ret < 0)
+			break;
 		val->intval = vs16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RC), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RI), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RV), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0DC), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0FC), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RM), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = macsmc_b0rm_to_mah(power, vu16) * 1000;
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0DC), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * power->nominal_voltage_mv;
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_FULL:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0FC), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * power->nominal_voltage_mv;
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RM), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = macsmc_b0rm_to_mah(power, vu16) * power->nominal_voltage_mv;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AT), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 - 2732; /* Kelvin x10 to Celsius x10 */
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
@@ -831,6 +889,8 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0CT), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16;
 		break;
 	case POWER_SUPPLY_PROP_SCOPE:
@@ -839,6 +899,8 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HEALTH:
 		flag = false;
 		ret = apple_smc_read_flag(power->smc, SMC_KEY(BBAD), &flag);
+		if (ret < 0)
+			break;
 		val->intval = flag ? POWER_SUPPLY_HEALTH_DEAD : POWER_SUPPLY_HEALTH_GOOD;
 		break;
 	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -862,6 +924,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		if (power->has_chls) {
+			guard(mutex)(&power->charge_lock);
 			ret = apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &vu16);
 			if (ret < 0)
 				return ret;
@@ -871,6 +934,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 			if (val->intval < CHLS_MIN_END_THRESHOLD || val->intval >= 100)
 				val->intval = 100;
 		} else if (power->has_chwa) {
+			guard(mutex)(&power->charge_lock);
 			flag = false;
 			ret = apple_smc_read_flag(power->smc, SMC_KEY(CHWA), &flag);
 			if (ret < 0)
@@ -880,7 +944,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 			return -EINVAL;
 		}
 		if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD &&
-			ret >= 0 && val->intval < 100 && val->intval >= CHLS_MIN_END_THRESHOLD)
+		    ret >= 0 && val->intval < 100 && val->intval >= CHLS_MIN_END_THRESHOLD)
 			val->intval -= CHWA_CHLS_FIXED_START_OFFSET;
 		break;
 	default:
@@ -1008,18 +1072,26 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &vu32);
+		if (ret < 0)
+			break;
 		val->intval = !!vu32;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-i), &vu16);
+		if (ret < 0)
+			break;
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_POWER_LIMIT:
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(ACPW), &vu32);
+		if (ret < 0)
+			break;
 		val->intval = vu32 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_POWER_NOW:
@@ -1038,15 +1110,29 @@ static const struct power_supply_desc macsmc_ac_desc_template = {
 	.get_property		= macsmc_ac_get_property,
 };
 
+static int macsmc_log_power_get(char *buf, const struct kernel_param *kp)
+{
+	guard(mutex)(&macsmc_power_dbg_lock);
+	return param_get_bool(buf, kp);
+}
+
 static int macsmc_log_power_set(const char *val, const struct kernel_param *kp)
 {
-	int ret = param_set_bool(val, kp);
+	bool enabled;
+	int ret;
 
+	ret = kstrtobool(val, &enabled);
 	if (ret < 0)
 		return ret;
 
-	if (log_power && g_power)
-		schedule_delayed_work(&g_power->dbg_log_work, 0);
+	guard(mutex)(&macsmc_power_dbg_lock);
+	WRITE_ONCE(log_power, enabled);
+	if (g_power) {
+		if (enabled)
+			schedule_delayed_work(&g_power->dbg_log_work, 0);
+		else
+			cancel_delayed_work(&g_power->dbg_log_work);
+	}
 
 	return 0;
 }
@@ -1056,9 +1142,13 @@ static void macsmc_dbg_work(struct work_struct *wrk)
 	struct macsmc_power *power = container_of(to_delayed_work(wrk),
 						  struct macsmc_power, dbg_log_work);
 
+	if (!READ_ONCE(log_power))
+		return;
+
 	macsmc_do_dbg(power);
 
-	if (log_power)
+	guard(mutex)(&macsmc_power_dbg_lock);
+	if (READ_ONCE(log_power) && g_power == power)
 		schedule_delayed_work(&power->dbg_log_work, POWER_LOG_INTERVAL);
 }
 
@@ -1141,7 +1231,7 @@ static int macsmc_power_event(struct notifier_block *nb, unsigned long event, vo
 		return NOTIFY_OK;
 	} else if ((event & 0xffff0000) == 0x72010000) {
 		/* Button event handled by macsmc-hid, but let's do a debug print */
-		if (log_power)
+		if (READ_ONCE(log_power))
 			macsmc_do_dbg(power);
 		return NOTIFY_OK;
 	}
@@ -1445,10 +1535,11 @@ static int macsmc_power_probe(struct platform_device *pdev)
 	power->nb.notifier_call = macsmc_power_event;
 	blocking_notifier_chain_register(&smc->event_handlers, &power->nb);
 
+	mutex_lock(&macsmc_power_dbg_lock);
 	g_power = power;
-
 	if (log_power)
 		schedule_delayed_work(&power->dbg_log_work, 0);
+	mutex_unlock(&macsmc_power_dbg_lock);
 
 	return 0;
 }
@@ -1463,7 +1554,10 @@ static void macsmc_power_remove(struct platform_device *pdev)
 	 * re-arms itself, so disable it and wait, as devm frees power next.
 	 */
 	blocking_notifier_chain_unregister(&power->smc->event_handlers, &power->nb);
-	g_power = NULL;
+	mutex_lock(&macsmc_power_dbg_lock);
+	if (g_power == power)
+		g_power = NULL;
+	mutex_unlock(&macsmc_power_dbg_lock);
 
 	disable_delayed_work_sync(&power->dbg_log_work);
 	cancel_work_sync(&power->critical_work);

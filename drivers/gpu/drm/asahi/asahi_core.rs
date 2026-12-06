@@ -59,6 +59,7 @@ mod stats_raw;
 mod sysfs_exports;
 mod timestamp;
 mod usage;
+mod wait_hint;
 mod util;
 mod workqueue;
 
@@ -164,7 +165,7 @@ module! {
         },
         compute_preempt: i32 {
             default: -1,
-            description: "Compute preemption (-1: M2 Max or Debug0; 0: off; nonzero: on)",
+            description: "Compute preemption (-1: G14X or Debug0; 0: off; nonzero: on)",
         },
         fault_control: u32 {
             default: 0xb,
@@ -281,10 +282,6 @@ module! {
         g16_recovery: u32 {
             default: 1,
             description: "G16: answer qualified firmware recovery handshakes",
-        },
-        g16_stream_gate: u32 {
-            default: 1,
-            description: "G16: validate CDM/VDM stream records",
         },
     },
 }

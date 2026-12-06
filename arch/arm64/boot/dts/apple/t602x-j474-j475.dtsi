@@ -257,6 +257,29 @@
 &usb4_3_acio {
 	apple,pcie-tunnel = <&usb4_3_pcie_tunnel>;
 };
+
+/*
+ * Let the PCIe driver cold-initialize Thunderbolt PCIe tunnel ports 0-2 when
+ * no firmware preinit handoff is present (matching t602x-j414-j416.dtsi);
+ * apciec[0-2]_dart already carry t602x-pciec-dart-tunables.dtsi in
+ * t602x-dieX.dtsi.
+ */
+&apciec0 {
+	apple,pciec-kernel-init;
+};
+
+&apciec1 {
+	apple,pciec-kernel-init;
+};
+
+&apciec2 {
+	apple,pciec-kernel-init;
+};
+
+/* Keep dptx_phy_ps on until DCP can sequence it during display bring-up. */
+&ps_dptx_phy_ps {
+	apple,always-on;
+};
 #endif
 
 &hpm0 {
