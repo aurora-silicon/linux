@@ -1172,11 +1172,13 @@ static void macaudio_test_fe_setup(struct kunit *test, struct macaudio_test_spk 
 	f->be->card = &t->ma->card;
 	INIT_LIST_HEAD(&f->fe->dpcm[SNDRV_PCM_STREAM_PLAYBACK].be_clients);
 	INIT_LIST_HEAD(&f->fe->dpcm[SNDRV_PCM_STREAM_CAPTURE].be_clients);
+	INIT_LIST_HEAD(&f->be->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients);
 	f->props[1].is_speakers = true;
 	t->ma->link_props = f->props;
 	f->dpcm.fe = f->fe;
 	f->dpcm.be = f->be;
 	list_add(&f->dpcm.list_be, &f->fe->dpcm[SNDRV_PCM_STREAM_PLAYBACK].be_clients);
+	list_add(&f->dpcm.list_fe, &f->be->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients);
 	f->play.stream = SNDRV_PCM_STREAM_PLAYBACK;
 	f->play.private_data = f->fe;
 	f->cap.stream = SNDRV_PCM_STREAM_CAPTURE;
@@ -1227,6 +1229,45 @@ static void macaudio_spk_refused_starts_are_counted(struct kunit *test)
 	list_del_init(&f->dpcm.list_be);
 	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_START), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&t.ma->spk_refused), 5);
+	t.ma->link_props = NULL;
+}
+
+/*
+ * A withdrawal between a front-end's admission and its back-end's start: the
+ * back-end follows the front-end's decision for that start (its DMA runs by
+ * then), and only for it.
+ */
+static void macaudio_spk_be_follows_its_fe_start(struct kunit *test)
+{
+	struct macaudio_test_fe *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct macaudio_test_spk t;
+	int play = SNDRV_PCM_STREAM_PLAYBACK;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_fe_setup(test, &t, f);
+	macaudio_test_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+
+	/* The front-end admits its start, then the owner releases */
+	f->fe->dpcm[play].runtime_update = SND_SOC_DPCM_UPDATE_FE;
+	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 0), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t.ma->spk_refused), 0);
+
+	/* A back-end start outside that trigger (a route change) checks the grant */
+	f->fe->dpcm[play].runtime_update = SND_SOC_DPCM_UPDATE_BE;
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), -EPERM);
+
+	/* The front-end's stop and its refused start withdraw the admission */
+	f->fe->dpcm[play].runtime_update = SND_SOC_DPCM_UPDATE_FE;
+	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), -EPERM);
+	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_START), -EPERM);
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), -EPERM);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t.ma->spk_refused), 4);
+	f->fe->dpcm[play].runtime_update = SND_SOC_DPCM_UPDATE_NO;
 	t.ma->link_props = NULL;
 }
 
@@ -1410,6 +1451,7 @@ static struct kunit_case macaudio_protection_cases[] = {
 	KUNIT_CASE(macaudio_spk_sleep_notifier_is_first),
 	KUNIT_CASE(macaudio_spk_sleep_skips_a_card_without_speakers),
 	KUNIT_CASE(macaudio_spk_refused_starts_are_counted),
+	KUNIT_CASE(macaudio_spk_be_follows_its_fe_start),
 	KUNIT_CASE(macaudio_spk_refusals_are_quiet),
 	KUNIT_CASE(macaudio_spk_ownership_controls_are_inactive),
 	KUNIT_CASE(macaudio_spk_withdrawal_ramps),
