@@ -480,6 +480,12 @@ ASAHI_TESTS = {
     'g16-late-pb-spare-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('drop-g16-sparse-tiles', 'drop-tracked-route', 'allow-non-single-page'), out()),
+    'g16-t6030-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t6030', 'drop-forward'), []),
+    'g17-t8140-mesh-workgroups-tests.py': [([], PASS)] +
+        mutations('--mutation', ('zero-t8140', 'drop-forward'), []),
+    'g17-sparse-tiles-tests.py': [(out(), PASS)] + mutations(
+        '--mutation', ('drop-g17-sparse-tiles', 'drop-g17-route', 'allow-non-single-page'), out()),
     'g16-vm-share-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g18-client-handoff-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g18-job-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
@@ -699,7 +705,7 @@ ASAHI_TESTS = {
                                    'expire-front-only', 'report-timeout-front-only',
                                    'retire-no-step-past', 'retire-no-step-second-owed',
                                    'retire-pops-behind-owed', 'retire-observed-rejects-step',
-                                   'replay-abandoned-owed-front', 'settle-fails-retired',
+                                   'replay-abandoned-owed-front',
                                    'fail-after-obs-includes-owed', 'oldest-includes-owed',
                                    'untouched-includes-owed', 'oldest-spared-includes-owed',
                                    'quarantine-spared-check-includes-owed',

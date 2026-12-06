@@ -47,7 +47,11 @@ pub(crate) const CONFIG: Config = Config {
     }),
     recovery_slot_keys: Some(recovery::SLOT_KEYS),
     gpu_generation: GpuGen::G17,
-    max_mesh_workgroups: 0,
+    // Measured on a 5-core A18 Pro (J700, G17P B1, firmware 26A428): mesh draws of 1000,
+    // 2048, and 4096 workgroups whose workgroups count themselves in and out with atomics
+    // never had more than 64 running at once across 1 to 128 invocations and 0 to 4 KiB of
+    // shared memory (peaking at 16 with 16 KiB and 8 with 28 KiB).
+    max_mesh_workgroups: 64,
     windows: &REGISTER_WINDOWS,
     reserved_slots: &RESERVED_REGISTER_SLOTS,
     perf: Some(&PERF),

@@ -81,13 +81,16 @@ static int apple_ptd_validate(const struct apple_ptd_record *battery,
 	if (battery) {
 		battery_end = (u64)battery->start + battery->slots;
 		if (battery->id != PTD_BATT_ID || battery->version != 1 ||
-		    battery->slots < PTD_BATT_MIN_SLOTS || battery_end > capacity)
+		    battery->slots < PTD_BATT_MIN_SLOTS ||
+		    battery_end > capacity ||
+		    (u64)battery->start * PTD_SLOT_SIZE > U32_MAX)
 			return -EINVAL;
 	}
 
 	if (budget) {
 		if (budget->id != PTD_BUDGET_ID || budget->version != 1 ||
-		    budget->slots != 1 || budget->start >= capacity)
+		    budget->slots != 1 || budget->start >= capacity ||
+		    (u64)budget->start * PTD_SLOT_SIZE > U32_MAX)
 			return -EINVAL;
 		if (battery && budget->start >= battery->start && budget->start < battery_end)
 			return -EINVAL;

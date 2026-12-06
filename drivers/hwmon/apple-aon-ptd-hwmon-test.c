@@ -49,6 +49,22 @@ static void apple_ptd_test_record_rejects(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, apple_ptd_validate(&rows[i], NULL, 0x4000), -EINVAL);
 	for (i = 0; i < ARRAY_SIZE(budgets); i++)
 		KUNIT_EXPECT_EQ(test, apple_ptd_validate(NULL, &budgets[i], 0x4000), -EINVAL);
+#ifdef CONFIG_PHYS_ADDR_T_64BIT
+	{
+		const struct apple_ptd_record batt_hi = { PTD_BATT_ID, 1, 0x10000000, 4 };
+		const struct apple_ptd_record batt_wrap = { PTD_BATT_ID, 1, 0x10000001, 4 };
+		const struct apple_ptd_record batt_max = { PTD_BATT_ID, 1, 0x0fffffff, 4 };
+		const struct apple_ptd_record budg_hi = { PTD_BUDGET_ID, 1, 0x10000000, 1 };
+		const struct apple_ptd_record budg_max = { PTD_BUDGET_ID, 1, 0x0fffffff, 1 };
+
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(&batt_hi, NULL, 0x100000040ULL), -EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(&batt_wrap, NULL, 0x200000000ULL),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(&batt_max, NULL, 0x100000030ULL), 0);
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(NULL, &budg_hi, 0x100000010ULL), -EINVAL);
+		KUNIT_EXPECT_EQ(test, apple_ptd_validate(NULL, &budg_max, 0x100000000ULL), 0);
+	}
+#endif
 }
 
 static void apple_ptd_test_budget(struct kunit *test)

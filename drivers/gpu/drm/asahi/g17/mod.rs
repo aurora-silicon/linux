@@ -1292,7 +1292,6 @@ const M5_FEATURES: u64 = (uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_RESO
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RESOURCES
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2) as u64
-    | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
     | crate::file::DRM_ASAHI_FEATURE_COMPUTE_MATRIX
     | crate::file::DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES
     | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2
@@ -3158,6 +3157,7 @@ impl gpu::Gpu for Gpu {
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
                 | crate::mmu::idle_vm_reclaim_feature()
                 | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
+                | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
         let variant = self.shared.variant;

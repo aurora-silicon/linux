@@ -100,6 +100,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext0_dart 23>;
 		power-domains = <&ps_dispext0_cpu>;
+		apple,pmp-report = <&pmp_report_dispext0>;
 		/* The firmware's clocks: /arm-io/dispext0 clock-ids, as on disp0. */
 		apple,clock-ids = <369 432>;
 		clocks = <&clkref>, <&dcpext_fw_clk369>, <&dcpext_fw_clk432>;
@@ -218,6 +219,23 @@
 };
 
 /* Scanout and PIODMA share the first register window, as on disp0. */
+/*
+ * soc-device 9 (record 16, 0x10), DISPEXT0: requesting and waiting for PMP
+ * acknowledgment lets apple-dcp lift its 2 x firmware-0 (600 MHz) provider
+ * clock cap so PMP scales the display clock for high-bandwidth modes.
+ */
+&pmp_report {
+	pmp_report_dispext0: report@10 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x10>;
+		label = "pmp-dispext0";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_cpu>;
+		apple,always-on;
+	};
+};
+
 &dispext0_dart {
 	reg = <5 0x06300000 0 0xc000>;
 	apple,dma-range = <0x100 0x0 0x10 0x0>;
