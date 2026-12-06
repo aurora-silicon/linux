@@ -536,19 +536,18 @@ static const struct isp_preset isp_desk_source = {
 	.output_dim = { 1920, 1440 },
 };
 
-void apple_isp_init_desk_view(struct apple_isp *isp)
+bool apple_isp_init_desk_view(struct apple_isp *isp)
 {
 	struct isp_preset cut;
 
-	isp->has_desk_view = false;
 	if (!isp->hw->desk_view)
-		return;
+		return false;
 	if (!isp_size_from_crop(&isp_desk_source, isp_desk_source.output_dim,
 				&cut))
-		return;
+		return false;
 
 	isp->desk_preset = cut;
-	isp->has_desk_view = true;
+	return true;
 }
 
 static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)

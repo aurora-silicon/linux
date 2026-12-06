@@ -1407,8 +1407,8 @@ static void isp_test_desk_view_preset(struct kunit *test)
 	isp->presets = &base;
 	isp->num_presets = 1;
 	isp->hw = &hw_on;
-	apple_isp_init_desk_view(isp);
-	KUNIT_EXPECT_TRUE(test, isp->has_desk_view);
+	KUNIT_EXPECT_TRUE(test, apple_isp_init_desk_view(isp));
+	KUNIT_EXPECT_FALSE(test, isp->has_desk_view);
 	KUNIT_EXPECT_EQ(test, isp->desk_preset.index, 6U);
 	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.x, 1920U);
 	KUNIT_EXPECT_EQ(test, isp->desk_preset.output_dim.y, 1440U);
@@ -1423,8 +1423,7 @@ static void isp_test_desk_view_preset(struct kunit *test)
 				   isp->presets[i].output_dim.y == 1440);
 
 	isp->hw = &hw_off;
-	apple_isp_init_desk_view(isp);
-	KUNIT_EXPECT_FALSE(test, isp->has_desk_view);
+	KUNIT_EXPECT_FALSE(test, apple_isp_init_desk_view(isp));
 }
 
 static void isp_test_desk_view_commands(struct kunit *test)
@@ -1447,8 +1446,8 @@ static void isp_test_desk_view_commands(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, trace);
 	test->priv = trace;
 
-	apple_isp_init_desk_view(isp);
-	KUNIT_ASSERT_TRUE(test, isp->has_desk_view);
+	KUNIT_ASSERT_TRUE(test, apple_isp_init_desk_view(isp));
+	isp->has_desk_view = true;
 	isp->desk_fmt.preset = &isp->desk_preset;
 	isp->desk_fmt.pixelformat = V4L2_PIX_FMT_NV12;
 	isp->desk_fmt.num_planes = 2;

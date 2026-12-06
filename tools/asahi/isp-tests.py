@@ -133,7 +133,7 @@ def main():
                    'apple_isp_start_streaming', 'apple_isp_video_error']}
         if args.control == 'queue-error':
             bodies['isp_vb2_buf_queue'] = bodies['isp_vb2_buf_queue'].replace(
-                'vb2_queue_error(&isp->vbq);', '(void)0;')
+                'vb2_queue_error(vb->vb2_queue);', '(void)0;')
     if args.suite == 'receive':
         bodies = {n: function(inputs[f], n) for f, n in [
             ('isp-ipc.c', 'chan_rx_done'), ('isp-ipc.c', 'ipc_chan_handle'),

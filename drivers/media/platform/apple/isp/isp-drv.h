@@ -624,12 +624,12 @@ static inline bool isp_has_p010(struct apple_isp *isp)
 static inline bool isp_is_desk_queue(const struct apple_isp *isp,
 				     const struct vb2_queue *vq)
 {
-	return isp->has_desk_view && vq == &isp->desk_vbq;
+	return vq == &isp->desk_vbq;
 }
 
 static inline bool isp_stream_is_desk(const struct apple_isp *isp)
 {
-	return isp->has_desk_view && isp->active_vbq == &isp->desk_vbq;
+	return isp->active_vbq == &isp->desk_vbq;
 }
 
 static inline struct isp_format *isp_get_stream_format(struct apple_isp *isp)

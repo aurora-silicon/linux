@@ -630,12 +630,15 @@ static void apple_isp_stop_streaming(struct apple_isp *isp)
 static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct apple_isp *isp = vb2_get_drv_priv(q);
+	unsigned long flags;
 	int err;
 
 	if (isp->active_vbq && isp->active_vbq != q)
 		return -EBUSY;
 
+	spin_lock_irqsave(&isp->buf_lock, flags);
 	isp->active_vbq = q;
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
 	isp->sequence = 0;
 
 	/* The exposure controls are applied when the stream starts. */
@@ -644,7 +647,9 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	err = apple_isp_start_streaming(isp);
 	if (err) {
+		spin_lock_irqsave(&isp->buf_lock, flags);
 		isp->active_vbq = NULL;
+		spin_unlock_irqrestore(&isp->buf_lock, flags);
 		v4l2_ctrl_grab(isp->exposure_priority, false);
 		v4l2_ctrl_grab(isp->power_line_frequency, false);
 		isp_vb2_release_buffers(isp, VB2_BUF_STATE_QUEUED);
@@ -656,6 +661,7 @@ static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 static void isp_vb2_stop_streaming(struct vb2_queue *q)
 {
 	struct apple_isp *isp = vb2_get_drv_priv(q);
+	unsigned long flags;
 
 	if (isp->active_vbq && isp->active_vbq != q)
 		return;
@@ -664,7 +670,9 @@ static void isp_vb2_stop_streaming(struct vb2_queue *q)
 	clear_bit(ISP_STATE_SLEEPING, &isp->state);
 	apple_isp_stop_streaming(isp);
 	isp_vb2_release_buffers(isp, VB2_BUF_STATE_ERROR);
+	spin_lock_irqsave(&isp->buf_lock, flags);
 	isp->active_vbq = NULL;
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
 	v4l2_ctrl_grab(isp->exposure_priority, false);
 	v4l2_ctrl_grab(isp->power_line_frequency, false);
 }
@@ -837,7 +845,7 @@ static bool isp_is_desk_file(struct file *file)
 {
 	struct apple_isp *isp = video_drvdata(file);
 
-	return isp->has_desk_view && video_devdata(file) == &isp->desk_vdev;
+	return video_devdata(file) == &isp->desk_vdev;
 }
 
 static struct vb2_queue *isp_vbq_from_file(struct file *file)
@@ -848,9 +856,9 @@ static struct vb2_queue *isp_vbq_from_file(struct file *file)
 static struct vb2_queue *isp_other_vbq(struct apple_isp *isp,
 				       const struct vb2_queue *vq)
 {
-	if (!isp->has_desk_view)
-		return NULL;
-	return vq == &isp->desk_vbq ? &isp->vbq : &isp->desk_vbq;
+	if (vq == &isp->desk_vbq)
+		return &isp->vbq;
+	return isp->has_desk_view ? &isp->desk_vbq : NULL;
 }
 
 static int isp_vidioc_querycap(struct file *file, void *priv,
@@ -1385,6 +1393,7 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	struct video_device *vdev = &isp->vdev;
 	struct vb2_queue *vbq = &isp->vbq;
 	struct isp_format *fmt = isp_get_current_format(isp);
+	bool desk_ready = false;
 	int err;
 
 	err = isp_set_preset(isp, fmt, &isp->presets[0], V4L2_PIX_FMT_NV12);
@@ -1474,8 +1483,8 @@ int apple_isp_setup_video(struct apple_isp *isp)
 		goto v4l2_unregister;
 	}
 
-	apple_isp_init_desk_view(isp);
-	if (isp->has_desk_view) {
+	desk_ready = apple_isp_init_desk_view(isp);
+	if (desk_ready) {
 		err = isp_set_preset(isp, &isp->desk_fmt, &isp->desk_preset,
 				     V4L2_PIX_FMT_NV12);
 		if (err) {
@@ -1515,7 +1524,7 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	/* From here on, the last v4l2_device reference frees the state. */
 	isp->v4l2_dev.release = apple_isp_release;
 
-	if (isp->has_desk_view) {
+	if (desk_ready) {
 		struct video_device *desk_vdev = &isp->desk_vdev;
 
 		desk_vdev->queue = &isp->desk_vbq;
@@ -1538,16 +1547,18 @@ int apple_isp_setup_video(struct apple_isp *isp)
 				 "failed to register desk view video device: %d\n",
 				 err);
 			vb2_queue_release(&isp->desk_vbq);
-			isp->has_desk_view = false;
 		} else {
+			mutex_lock(&isp->video_lock);
+			isp->has_desk_view = true;
 			isp->desk_registered = true;
+			mutex_unlock(&isp->video_lock);
 		}
 	}
 
 	return 0;
 
 desk_vbq_release:
-	if (isp->has_desk_view)
+	if (desk_ready)
 		vb2_queue_release(&isp->desk_vbq);
 vbq_release:
 	vb2_queue_release(&isp->vbq);
