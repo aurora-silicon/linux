@@ -1106,14 +1106,14 @@ static const struct attribute_group apple_dart_frontend_group = {
 	.attrs = apple_dart_frontend_attrs,
 };
 
-/* The inherited DCP layout is the 26.6.2 firmware's, on every M4 Mac. */
+/*
+ * Per-DCP retained-layout admission: internal or external M4 handoff,
+ * requiring the qualified 26.6.2 firmware alongside the DCP node's readiness
+ * marker (or absent marker for older boot loaders on the internal DCP).
+ */
 static bool apple_dart_dcp_firmware(const struct device_node *np)
 {
-	u32 version[3];
-
-	return of_property_count_u32_elems(np, "apple,firmware-version") == 3 &&
-	       !of_property_read_u32_array(np, "apple,firmware-version", version, 3) &&
-	       version[0] == 26 && version[1] == 6 && version[2] == 2;
+	return apple_t8132_dcp_m4_ready(np) || apple_t8132_dcpext_m4_ready(np);
 }
 
 static int apple_dart_dcp_validate(struct apple_dart_dcp *dcp, struct device *dev)

@@ -51,6 +51,9 @@ impl WorkStates {
     pub(super) fn shared(claims: Arc<AtomicU64>) -> Self {
         Self { claims: Some(claims), ..Self::new() }
     }
+    pub(super) fn has_headroom(&self, min_free: usize) -> bool {
+        STATE_COUNT.saturating_sub(self.used()) > min_free
+    }
     /// Takes a node for `engine`, or none when [`may_take`] refuses. Callers serialize
     /// allocations of one context; releases may run concurrently.
     pub(super) fn allocate(&self, engine: usize) -> Option<u32> {
@@ -234,6 +237,11 @@ pub(super) struct RenderSlots {
     used: [u64; 2],
     epoch: u64,
 }
+/// Whether channel `index` may serve a pair whose queue records carry `required`.
+fn allows(required: Option<u32>, index: usize) -> bool {
+    required.is_none_or(|slot| slot as usize == index)
+}
+
 impl RenderSlots {
     pub(super) const fn new() -> Self {
         Self {
@@ -245,26 +253,29 @@ impl RenderSlots {
             epoch: 0,
         }
     }
-    fn get(&mut self, pair: u8) -> Option<u32> {
+    fn get(&mut self, pair: u8, required: Option<u32>) -> Option<u32> {
         if let Some(index) = self.pairs.iter().position(|value| *value == Some(pair)) {
             return Some(index as u32);
         }
-        let index = self.pairs.iter().position(Option::is_none)?;
+        let index = (0..2).find(|&index| allows(required, index) && self.pairs[index].is_none())?;
         self.pairs[index] = Some(pair);
         Some(index as u32)
     }
     /// The channel of `pair`, rebinding the least recently used channel whose publications
-    /// have all retired (`retired(qids, ordinal)`) when both are bound to other pairs. `None`:
-    /// no channel can move yet.
+    /// have all retired (`retired(qids, ordinal)`) when both are bound to other pairs. With
+    /// `required`, the channel the pair's queue records already carry, only that channel may
+    /// bind to it. `None`: no channel can move yet.
     pub(super) fn bind(
         &mut self,
         pair: u8,
+        required: Option<u32>,
         retired: impl Fn([u8; 2], u64) -> bool,
     ) -> Option<(u32, Option<u8>)> {
-        if let Some(index) = self.get(pair) {
+        if let Some(index) = self.get(pair, required) {
             return Some((index, None));
         }
         let index = (0..2)
+            .filter(|&index| allows(required, index))
             .filter(|index| self.last[*index].is_none_or(|(qids, ordinal)| retired(qids, ordinal)))
             .min_by_key(|index| self.used[*index])?;
         let previous = self.pairs[index];
@@ -438,6 +449,27 @@ mod tests {
             assert!(order.admits(ordinal));
             assert_eq!(order.admit(ordinal), OrderWake::default());
         }
+    }
+
+    #[test]
+    fn a_pair_takes_only_the_channel_its_records_carry() {
+        let retired = |_: [u8; 2], _: u64| true;
+        let mut slots = RenderSlots::new();
+        // A pair whose records carry channel 1 takes it although channel 0 is free.
+        assert_eq!(slots.bind(5, Some(1), retired), Some((1, None)));
+        assert_eq!(slots.bind(6, None, retired), Some((0, None)));
+        assert!(slots.published(5, [10, 11], 1));
+        assert!(slots.published(6, [12, 13], 2));
+        // A third pair takes the least recently used retired channel.
+        assert_eq!(slots.bind(7, None, retired), Some((1, Some(5))));
+        assert!(slots.published(7, [14, 15], 3));
+        // Pair 5's records carry channel 1: while pair 7's publications run it waits, although
+        // channel 0 has retired, and it takes channel 1 once they retire.
+        let running = |qids: [u8; 2], _: u64| qids != [14, 15];
+        assert_eq!(slots.bind(5, Some(1), running), None);
+        assert_eq!(slots.bind(5, Some(1), retired), Some((1, Some(7))));
+        // Unconstrained, the same move takes the least recently used retired channel.
+        assert_eq!(slots.bind(7, None, running), Some((0, Some(6))));
     }
 
     #[test]

@@ -50,6 +50,13 @@ struct ane_fw_platform {
 	/* Engine AXI2AF bridge register updates applied after CE bring-up at every power-up. */
 	const struct ane_fw_bridge_op *bridge_ops;
 	unsigned int bridge_op_count;
+	/*
+	 * The same for the optional "xl" window after the reg_count required
+	 * ones (T6050), applied after bridge_ops; xl_reg_size 0: no such window.
+	 */
+	const struct ane_fw_bridge_op *xl_bridge_ops;
+	unsigned int xl_bridge_op_count;
+	u32 xl_reg_size;
 	/* DART PARAMS3, the one DART register read before a table is chosen. */
 	u32 dart_params;
 	/* The DAPF bank: iommus entry that owns it, offset from its reg, size. */
@@ -90,6 +97,7 @@ struct ane_fw_platform {
 	 */
 	const char *pwgate_window;
 	u32 pwgate_offset;
+	u8 pwgate_domain;
 	/*
 	 * The ANE DARTs lose SID0's translation registers when the engine
 	 * powers off, and their own runtime resume runs before the ANE domains
@@ -104,6 +112,13 @@ struct ane_fw_platform {
 	bool boot_qualified;
 	bool firmware_preloaded;
 	bool safe_reset;
+	/*
+	 * Require /chosen/apple,ane-cold-boot raw-boot evidence in preflight
+	 * before registering the driver or acquiring ANE power (T6030: an EL1
+	 * handoff can populate preload reservations and IOVAs without cold-boot
+	 * ownership).
+	 */
+	bool require_cold_boot;
 	/*
 	 * System sleep first takes the firmware out of Exclave mode
 	 * (EXCLAVE_MODE_STOP on the control ring) so that SUSPEND can run.
@@ -221,6 +236,7 @@ ane_fw_sleep_path(const struct ane_fw_platform *platform)
 extern const struct ane_fw_platform ane_h16_platform, ane_h17_platform, ane_t6050_platform,
 				    ane_t8142_platform;
 extern const struct ane_fw_platform ane_t8122_platform;
+extern const struct ane_fw_platform ane_t6030_platform, ane_t6031_platform;
 extern const struct ane_fw_platform ane_t8112_platform;
 extern const struct ane_fw_platform ane_t8132_platform;
 int ane_fw_platform_preflight(struct platform_device *pdev,

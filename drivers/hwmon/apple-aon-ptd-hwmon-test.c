@@ -41,7 +41,26 @@ static void apple_ptd_test_record_rejects(struct kunit *test)
 						      0x4000, &off), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x12, 0xffffffff,
 						      0x4000, &off), -EINVAL);
+#ifdef CONFIG_PHYS_ADDR_T_64BIT
+	/*
+	 * A record inside a >4 GiB window whose byte offset overflows u32
+	 * must be rejected rather than wrapping *offset to a lower slot.
+	 */
+	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x10000000, 4,
+						      0x100000040ULL, &off),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x10000001, 4,
+						      0x200000000ULL, &off),
+			-EINVAL);
+#endif
 	KUNIT_EXPECT_EQ(test, off, 0xdead);
+#ifdef CONFIG_PHYS_ADDR_T_64BIT
+	/* Largest start whose byte offset still fits in u32 is accepted. */
+	KUNIT_EXPECT_EQ(test, apple_ptd_record_offset(PTD_BATT_ID, 1, 0x0fffffff, 4,
+						      0x100000030ULL, &off),
+			0);
+	KUNIT_EXPECT_EQ(test, off, 0xfffffff0U);
+#endif
 }
 
 /* A record the producer rewrites on the first @torn reads. */

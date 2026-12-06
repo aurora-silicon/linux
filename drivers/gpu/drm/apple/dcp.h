@@ -94,6 +94,7 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 int dcp_get_connector_type(struct platform_device *pdev);
 bool dcp_fw_compat_is_12_x(struct platform_device *pdev);
 bool dcp_fw_compat_is_14_7(struct platform_device *pdev);
+bool dcp_v14_7_is_internal(struct platform_device *pdev);
 bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
 bool dcp_caches_scanout(struct platform_device *pdev);
 bool dcp_panel_edr(struct platform_device *pdev);
@@ -177,6 +178,9 @@ void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay);
 int dcp_dptx_recover_irq(struct apple_dcp *dcp);
 int dcp_dptx_park(struct apple_dcp *dcp);
 int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port);
+int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port);
+int dcp_fabric_pm_register(void);
+void dcp_fabric_pm_unregister(void);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
@@ -240,5 +244,12 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp);
 void dcp_peer_bound_26_6(struct apple_dcp *dcp);
 
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+struct drm_device;
+struct drm_mode_create_dumb;
+int apple_drm_size_dumb(struct drm_device *drm,
+			struct drm_mode_create_dumb *args);
+#endif
 
 #endif

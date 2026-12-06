@@ -15,6 +15,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/log2.h>
+#include <linux/math64.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -142,6 +143,7 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->fps_den = ctx->timeperframe.numerator;
 	p->fps_int = max(DIV_ROUND_CLOSEST(p->fps_num, p->fps_den), 1U);
 	p->h264_inter = layout->h264_inter;
+	p->rate_control = layout->rate_control;
 
 	if (p->codec == AVE_CODEC_H264) {
 		switch (ctx->h264_profile) {
@@ -246,7 +248,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		p->limit_bytes = (ctx->bitrate_peak ? max(ctx->bitrate_peak, ctx->bitrate) :
 				  2ULL * ctx->bitrate) / 8;
 	}
-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->rc_mode != AVE_RC_CQ)
+	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && !p->rate_control &&
+	    p->rc_mode != AVE_RC_CQ)
 		return -EOPNOTSUPP;
 
 	level = ave_pick_level(p, p->codec == AVE_CODEC_H264 ? ctx->h264_level :
@@ -369,6 +372,8 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 	}
 	ref_b = fw6070 ? ave_6070_colocated_size(w, h, hevc) :
 			   roundup_pow_of_two(w) * roundup_pow_of_two(h) / 32;
+	if (fw == &ave_layout_t6050_26b123 && !hevc)
+		ref_b = ave_6070_avc_recon_layout(w, h).luma_metadata;
 	ref_c = ave_lfs_ref_size(w, h, hevc, ave->variant->lfs_ref_scale);
 	ref_d = fw6070 ? ave_6070_lowres_result_size(w, h) :
 			   ALIGN(hevc ? 64 * w32 * h32 : 128 * p->mbs, SZ_16K);
@@ -635,10 +640,6 @@ int ave_sess_mctf_init(struct ave_ctx *ctx, struct ave_session *sess)
 		dev_err(ave->dev, "MCTF picture surface is not the compressed 4:2:0 form\n");
 		return -EINVAL;
 	}
-	sess->mctf_surf = kvmalloc(l->form.bytes, GFP_KERNEL);
-	sess->mctf_lin = kvmalloc((size_t)p->stride * p->height * 3 / 2, GFP_KERNEL);
-	if (!sess->mctf_surf || !sess->mctf_lin)
-		return -ENOMEM;
 	sess->mctf = l;
 	sess->unit = l->unit;
 	sess->arg1 = l->arg1;
@@ -728,10 +729,6 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->mctf_in[i]);
 	for (unsigned int i = 0; i < AVE_MCTF_OUT_BUFS; i++)
 		ave_free(ave, &sess->mctf_out[i]);
-	kvfree(sess->mctf_surf);
-	sess->mctf_surf = NULL;
-	kvfree(sess->mctf_lin);
-	sess->mctf_lin = NULL;
 	for (unsigned int s = 0; s < AVE_MAX_SLOTS; s++) {
 		ave_free(ave, &sess->slot[s].coded);
 		ave_free(ave, &sess->slot[s].meta);
@@ -949,10 +946,6 @@ void ave_sess_destroy(struct ave_ctx *ctx)
 			ave->mctf_pool_crc = ave_mctf_pool_crc(ave);
 			ave->mctf_pool_crc_valid = true;
 		}
-		kvfree(sess->mctf_surf);
-		sess->mctf_surf = NULL;
-		kvfree(sess->mctf_lin);
-		sess->mctf_lin = NULL;
 		if (!sess->mctf_borrowed)
 			ave->failed_count++;
 		sess->failed_next = ave->failed_sessions;
@@ -1059,6 +1052,11 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 	s = &sess->slot[slot];
 	sess->progress = jiffies;
 	s->status = reply->status;
+	if (apple_ave_dma_fault_sync(ave->dma_faults) != s->dma_faults) {
+		s->dma_faulted = true;
+		dev_dbg(ctx->ave->dev, "frame in slot %u: auxiliary DMA fault\n",
+			slot);
+	}
 	if (s->status)
 		dev_dbg(ctx->ave->dev, "frame in slot %u: status %#x\n", slot,
 			s->status);
@@ -1348,13 +1346,18 @@ static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u32 bitrate, u8 *out,
 	const struct ave_params *p = &sess->p;
 	bool hevc = p->codec == AVE_CODEC_HEVC;
 	u32 rate = bitrate ?: p->bitrate;
-	s64 budget = div_u64((u64)rate * p->fps_den, 8ULL * p->fps_num);
-	s64 vbv = rate / 16;	/* 0.5 s of bit rate, in bytes */
-	s64 excess, pad;
+	u32 fps_num = p->fps_num, fps_den = p->fps_den;
+	s64 budget, vbv, excess, pad;
 	u8 *f;
 
 	if (p->rc_mode != AVE_RC_CBR)
 		return len;
+	if (p->rate_control)
+		ave_live_fps(ctx, &fps_num, &fps_den);
+	budget = mul_u64_u64_div_u64(rate, fps_den, 8ULL * fps_num);
+	vbv = rate / 16;	/* 0.5 s of bit rate, in bytes */
+	if (p->rate_control && sess->cbr_surplus > vbv)
+		sess->cbr_surplus = vbv;
 	if (fw_filler && !sess->fw_fills) {
 		sess->fw_fills = true;
 		dev_dbg(ctx->ave->dev, "CBR: the firmware writes filler data\n");
@@ -1471,6 +1474,14 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	if (s->status) {
 		dev_warn_ratelimited(ctx->ave->dev, "frame %u: firmware status %#x\n",
 				     ctx->dst_sequence, s->status);
+		return -EIO;
+	}
+	if (s->dma_faulted ||
+	    apple_ave_dma_fault_sync(ctx->ave->dma_faults) != s->dma_faults) {
+		s->dma_faulted = true;
+		dev_warn_ratelimited(ctx->ave->dev,
+				     "frame %u: auxiliary DMA fault\n",
+				     ctx->dst_sequence);
 		return -EIO;
 	}
 

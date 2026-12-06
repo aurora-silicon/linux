@@ -53,6 +53,7 @@ pub(super) const BASE: Config = Config {
     sleep_restart: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G16,
+    max_mesh_workgroups: 0,
     firmware: fw::variant::Firmware::Identified(&[]),
     core_layout: CoreLayout {
         cores: Some((4, 40)),

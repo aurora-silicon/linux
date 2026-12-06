@@ -162,6 +162,12 @@ properties:
       The last word of each filter entry, one per range in apple,dapf-ranges.
       1 where absent.
 
+  apple,dapf-ctrl:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      The control word of each filter entry, in apple,dapf-ranges order.
+      Takes precedence over apple,dapf-r0 when both are supplied.
+
   apple,dapf-r0:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description:
@@ -364,6 +370,7 @@ required:
   - interrupts
 
 dependencies:
+  apple,dapf-ctrl: [ 'apple,dapf-ranges' ]
   apple,gapf-slice-values: [ 'apple,gapf-slice' ]
   apple,sid16-page: [ 'apple,managed-sids' ]
 

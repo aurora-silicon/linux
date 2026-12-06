@@ -23,7 +23,10 @@ properties:
           - enum:
               - apple,t6020-clpc
               - apple,t6022-clpc
+              - apple,t6030-clpc
+              - apple,t6031-clpc
               - apple,t8112-clpc
+              - apple,t8122-clpc
           - const: apple,clpc
       - const: apple,clpc
 
@@ -72,6 +75,12 @@ properties:
       The low-power profile's power limit also caps the GPU's power budget,
       and takes its steps there first while the GPU is busy, before the CPU
       clusters' ceilings.
+
+  apple,low-power-smc-notice:
+    type: boolean
+    description:
+      The low-power platform profile tells the SMC (apple,smc) that Low Power
+      Mode is on, in the record that carries High Power mode.
 
 required:
   - compatible

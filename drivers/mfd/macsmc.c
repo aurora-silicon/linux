@@ -25,6 +25,7 @@
 #include <linux/pm.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/string.h>
 #include <linux/suspend.h>
 #include <clocksource/arm_arch_timer.h>
 #include <asm/arch_timer.h>
@@ -67,7 +68,12 @@ static const struct mfd_cell apple_smc_devs[] = {
 	MFD_CELL_OF("macsmc-rtc", NULL, NULL, 0, 0, "apple,smc-rtc"),
 };
 
-/* This profile exposes notifications and the explicitly described outputs. */
+/*
+ * This profile (T6050, and T8152 when apple,notifications is set) exposes
+ * notifications and the explicitly described outputs. It has no 'gP' GPIO cell:
+ * its GPIOs are pcIO outputs, registered as "macsmc-gpio" from
+ * apple_smc_described_devs.
+ */
 static const struct mfd_cell apple_smc_t6050_devs[] = {
 	MFD_CELL_NAME("macsmc-input"),
 	MFD_CELL_NAME("macsmc-power"),
@@ -573,7 +579,8 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 	return true;
 }
 
-static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message)
+static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message,
+				 u64 received_ns)
 {
 	struct apple_smc *smc = cookie;
 
@@ -587,12 +594,13 @@ static void apple_smc_rtkit_recv(void *cookie, u8 endpoint, u64 message)
 		return;
 	}
 
-	blocking_notifier_call_chain(&smc->event_handlers, FIELD_GET(SMC_DATA, message), NULL);
+	blocking_notifier_call_chain(&smc->event_handlers, FIELD_GET(SMC_DATA, message),
+				     &received_ns);
 }
 
 static const struct apple_rtkit_ops apple_smc_rtkit_ops = {
 	.crashed = apple_smc_rtkit_crashed,
-	.recv_message = apple_smc_rtkit_recv,
+	.recv_message_timed = apple_smc_rtkit_recv,
 	.recv_message_early = apple_smc_rtkit_recv_early,
 	.shmem_setup = apple_smc_rtkit_shmem_setup,
 };
@@ -739,12 +747,39 @@ static void apple_smc_sleep_pmvc_report(struct apple_smc *smc)
 
 static atomic64_t apple_smc_bind_gen;
 
+static bool apple_smc_saved_late_notice(const struct device_node *np)
+{
+	const char *compat;
+
+	if (of_property_read_bool(np, "apple,sleep-late-notice"))
+		return true;
+
+	/*
+	 * Legacy gen-1 DTBs (e.g. J413 fw27) omit apple,sleep-late-notice while
+	 * still deferring the SMC sleep notice via smc_gen1_keys. Match only the
+	 * most-specific compatible (index 0) so newer SoCs that list
+	 * "apple,t8103-smc" solely as a fallback stay on the standard transport.
+	 */
+	if (of_property_read_string_index(np, "compatible", 0, &compat))
+		return false;
+
+	return !strcmp(compat, "apple,t8103-smc") ||
+	       !strcmp(compat, "apple,t8112-smc") ||
+	       !strcmp(compat, "apple,t6020-smc");
+}
+
+static bool apple_smc_telemetry_only(const struct device_node *np)
+{
+	return of_device_is_compatible(np, "apple,t8152-smc") &&
+	       !of_property_read_bool(np, "apple,notifications");
+}
+
 static int apple_smc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct apple_smc *smc;
 	__be32 count = 0;
-	bool t6050;
+	bool described;
 	int ret;
 
 	smc = devm_kzalloc(dev, sizeof(*smc), GFP_KERNEL);
@@ -761,17 +796,16 @@ static int apple_smc_probe(struct platform_device *pdev)
 	apple_smc_init_state(smc);
 	smc->dev = &pdev->dev;
 	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
-	smc->saved_enabled = apple_t6050_sleep_described() &&
-		of_device_is_compatible(dev->of_node, "apple,t6050-smc");
+	smc->saved_enabled = (apple_t6050_sleep_described() &&
+		of_device_is_compatible(dev->of_node, "apple,t6050-smc")) ||
+		apple_sleep_smc_policy_described();
 	if (smc->saved_enabled)
 		smc->dark_wake_mask = apple_smc_dt_dark_wakes(smc);
 	/*
-	 * J813's late notice needs the bounded, IRQ-independent transport too, as does T8103's:
-	 * its SMC hears last, after SEP and the other coprocessors stopped.
+	 * A late notice (apple,sleep-late-notice) needs the bounded, IRQ-independent
+	 * transport too: the SMC hears last, after SEP and the other coprocessors stopped.
 	 */
-	if (of_machine_is_compatible("apple,j813") ||
-	    of_device_is_compatible(dev->of_node, "apple,t8103-smc") ||
-	    of_device_is_compatible(dev->of_node, "apple,t8112-smc"))
+	if (apple_smc_saved_late_notice(dev->of_node))
 		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
@@ -825,12 +859,22 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (smc->sleep_pmvc_set)
 		apple_smc_sleep_pmvc_report(smc);
 
-	/* T8152: key reads and writes are qualified; notifications and GPIO are not. */
-	if (of_device_is_compatible(dev->of_node, "apple,t8152-smc"))
-		return devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
-					    apple_smc_telemetry_devs,
-					    ARRAY_SIZE(apple_smc_telemetry_devs),
-					    NULL, 0, NULL);
+	/*
+	 * T8152: key reads, writes, and DT-described pcIO outputs are
+	 * qualified by default; notifications, power supply and input are
+	 * opted in via apple,notifications on the SMC node.
+	 */
+	if (apple_smc_telemetry_only(dev->of_node)) {
+		ret = devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
+					   apple_smc_telemetry_devs,
+					   ARRAY_SIZE(apple_smc_telemetry_devs),
+					   NULL, 0, NULL);
+		if (ret)
+			return dev_err_probe(smc->dev, ret, "Failed to register sub-devices");
+
+		return apple_smc_add_described_devices(smc, apple_smc_described_devs,
+						       ARRAY_SIZE(apple_smc_described_devs));
+	}
 
 	ret = devm_device_init_wakeup(dev);
 	if (ret)
@@ -844,8 +888,9 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	apple_smc_probe_wktp(smc);
 
-	t6050 = of_device_is_compatible(dev->of_node, "apple,t6050-smc");
-	if (t6050)
+	described = of_device_is_compatible(dev->of_node, "apple,t6050-smc") ||
+		    of_device_is_compatible(dev->of_node, "apple,t8152-smc");
+	if (described)
 		ret = devm_mfd_add_devices(smc->dev, PLATFORM_DEVID_NONE,
 					 apple_smc_t6050_devs,
 					 ARRAY_SIZE(apple_smc_t6050_devs), NULL, 0, NULL);
@@ -858,7 +903,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	ret = apple_smc_add_described_devices(smc, apple_smc_described_devs,
 					      ARRAY_SIZE(apple_smc_described_devs));
-	if (ret || !t6050)
+	if (ret || !described)
 		return ret;
 
 	return apple_smc_add_described_devices(smc, apple_smc_t6050_described_devs,
@@ -1228,6 +1273,14 @@ static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *na
 	return -1;
 }
 
+static bool apple_smc_wake_reason_set(const struct apple_smc *smc,
+				      u64 record, const char *name)
+{
+	int bit = apple_smc_wake_reason_bit(smc, name);
+
+	return bit >= 0 && bit < 64 && (record & BIT_ULL(bit));
+}
+
 static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 {
 	return apple_rtkit_rx_irq(smc->rtk);
@@ -1382,8 +1435,9 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	}
 	/* Zero when nothing the SMC watches woke the AP: the PMU's RTC, for one. */
 	if (mbsw && !smc->sleep_policy)
-		apple_sleep_radio_at_wake(smc->wake_record &
-					  BIT_ULL(apple_smc_wake_reason_bit(smc, "wifibt")));
+		apple_sleep_radio_at_wake(apple_smc_wake_reason_set(smc,
+								    smc->wake_record,
+								    "wifibt"));
 	if (smc->sleep_policy) {
 		if (!ret) {
 			apple_smc_sleep_wait(smc->waka_at, smc->sleep_policy->waka_to_pmvc_us);
@@ -1797,6 +1851,19 @@ static int apple_smc_sleep_saved_pmvc(void *data)
 	return 0;
 }
 
+static void apple_smc_sleep_until_before_slpa(void *data, u32 us)
+{
+	struct apple_smc *smc = data;
+	const struct apple_sleep_smc_policy *p = smc->sleep_policy;
+	u64 answered;
+
+	if (!p || !smc->sleep_warned)
+		return;
+	answered = smc->saved_pmvc_sent ? smc->saved_pmvc_at : smc->sleep_pmvc_at;
+	if (p->pmvc_to_slpa_us > us)
+		apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us - us);
+}
+
 static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
 	.begin = apple_smc_sleep_saved_begin,
 	.check = apple_smc_sleep_saved_check,
@@ -1805,6 +1872,7 @@ static const struct apple_sleep_smc_saved_ops apple_smc_saved_ops = {
 	.end = apple_smc_sleep_saved_end,
 	.woken = apple_smc_sleep_saved_woken,
 	.pmvc = apple_smc_sleep_saved_pmvc,
+	.until_before_slpa = apple_smc_sleep_until_before_slpa,
 };
 
 /*
@@ -1844,7 +1912,7 @@ static int apple_smc_sleep_after_peers(void *data, u64 *sent, u64 *ack)
 		/* Gen 1: what the SMC posted with its answer, out of the mailbox first */
 		if (apple_sleep_smc_gen1_keys())
 			apple_smc_saved_drain(smc);
-		mdelay(SMC_SLEEP_IDLE_MS);
+		mdelay(apple_sleep_smc_settle_ms() ?: SMC_SLEEP_IDLE_MS);
 	}
 out:
 	smc->saved_notice_error = ret;
@@ -1884,6 +1952,7 @@ static int apple_smc_prepare_policy(struct apple_smc *smc)
 	ret = apple_smc_write_u32(smc, SMC_KEY(pmVC), p->pmvc);
 	if (ret)
 		return ret;
+	smc->sleep_pmvc_at = __arch_counter_get_cntpct();
 	return apple_sleep_smc_register_saved(smc->dev, &apple_smc_saved_ops, smc);
 }
 

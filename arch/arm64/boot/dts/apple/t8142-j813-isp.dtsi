@@ -217,6 +217,7 @@
 
 &isp {
 	apple,temporal-filter = <1>;
+	apple,center-stage;
 
 	/*
 	 * All presets scale from the binned sensor mode config 8 (3040x2880

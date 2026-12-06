@@ -291,6 +291,9 @@ Description:
 		unproven	The enclave lists fingerprints, but their
 				restore could not be proven. Matching is
 				refused this boot.
+		refused		The enclave refused the stored enrolment and
+				lists no enrolled fingerprint. It cannot be
+				restored; Touch ID can enrol again.
 		========	============================================
 
 		A tool deciding whether Touch ID is ready to match at boot
