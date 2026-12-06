@@ -380,12 +380,10 @@ impl Backend {
         Ok(())
     }
 
-    /// Gives idle render backing back under capacity pressure. Returns whether
-    /// anything was returned, in which case the caller retries at once.
+    /// Observes consumed pool releases and gives idle compute pools back under capacity
+    /// pressure. Returns whether anything was returned, in which case the caller retries at once.
     fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
-        // Idle pools go back only while the shared window is short.
-        let pools = self.lower_window_short(self.render_lower_span());
         let result: Result<bool> = (|| {
             let lease = self.shared.preparations.try_enter()?;
             let mut state = self.shared.state.lock();
@@ -399,9 +397,6 @@ impl Backend {
                 return Ok(false);
             }
             firmware.queues.observe_pool_releases(&firmware.init, &mut deferred)?;
-            if pools {
-                firmware.queues.reclaim_idle_render_pools(&firmware.init, &mut deferred)?;
-            }
             let mut published = 0;
             if !firmware.render_control_backpressured() {
                 (published, _) = firmware.queues.vacate_idle_pools(
@@ -416,11 +411,12 @@ impl Backend {
             }
             Ok(published != 0
                 || !deferred.render.is_empty()
-                || !deferred.vacated.is_empty()
+                || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
                 || !deferred.bindings.is_empty())
         })();
+        // Backing that goes back to its owner, or client views alone, free nothing for others.
         let freed = !deferred.render.is_empty()
-            || !deferred.vacated.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
             || !deferred.bindings.is_empty();
         deferred.finish();
         if freed {

@@ -61,12 +61,12 @@ MUTATIONS = {
         '                        // failure: publish any marked releases without evicting warm idle pools.\n'
         '                        drop(state);\n'
         '                        drop(lease);\n'
-        '                        self.wait_channels(observed, admission, false, min_span)?;',
+        '                        self.wait_channels(observed, admission, false)?;',
         '                        // Channel-occupancy or forced-giveback wait, not a backing allocation\n'
         '                        // failure: publish any marked releases without evicting warm idle pools.\n'
         '                        drop(state);\n'
         '                        drop(lease);\n'
-        '                        self.wait_channels(observed, admission, true, min_span)?;',
+        '                        self.wait_channels(observed, admission, true)?;',
     ),
     'skip-undersized-same-vm-released': (
         '        if let Some(qid) = undersized {\n'
@@ -82,8 +82,8 @@ MUTATIONS = {
         '        let _ = undersized;',
     ),
     'strand-stolen-undersized-same-vm': (
-        '            if !queue.pool_serves(vm) || !queue.pool_fits(required) {',
-        '            if !queue.pool_serves(vm) {',
+        '            if !queue.pool_serves(vm) || !queue.backing_free_for(owner) || !queue.pool_fits(required) {',
+        '            if !queue.pool_serves(vm) || !queue.backing_free_for(owner) {',
     ),
     'undersized-before-foreign': (
         '        if let Some(qid) = foreign {\n'
@@ -155,8 +155,12 @@ def render(mutation):
 
     build_fn = item(runtime, '    fn build_compute(')
     rebind_branch = build_fn[build_fn.index('rebind_compute('):build_fn.index('match rebound')]
-    rebind_passes_false = 'self.wait_channels(observed, admission, false, min_span)?;' in rebind_branch
-    backing_sites_pass_true = build_fn.count('self.wait_channels(observed, admission, true, min_span)?;') == 2
+    rebind_passes_false = 'self.wait_channels(observed, admission, false)?;' in rebind_branch
+    # #3704 allocates a queue's backing in SUBMIT: its ENOSPC reclaims there, and a publication
+    # (build_compute()) waits only for channels and givebacks.
+    backing_sites_pass_true = ('admission, true)' not in build_fn
+                               and 'self.wait_channels(observed, &admission, true)'
+                               in item(runtime, '    fn provision_backing('))
 
     return (TEMPLATE
             .replace('@@REGISTRY_FNS@@', reg_fns)
@@ -260,6 +264,8 @@ impl Queue {
     fn pool_fits(&self, req: ComputeCapacity) -> bool { self.capacity >= req.0 }
     fn pool_vacant(&self) -> bool { self.vacant }
     fn pool_serves(&self, vm: Vm) -> bool { self.vm == vm }
+    // Every queue's backing is the requesting owner's (#3704's backing_free_for()).
+    fn backing_free_for(&self, _owner: u64) -> bool { true }
     fn needs_fresh_backing(&self) -> bool { self.needs_fresh }
     fn require_fresh_backing(&mut self) { self.needs_fresh = true; }
     fn reusable(&self) -> bool {
@@ -327,6 +333,9 @@ impl Teardown {
     fn releasing(&self, _ctx: &Arc<Context>) -> bool { false }
 }
 
+// A vacated pool here frees its backing (#3704's Vacated::frees_backing()).
+trait FreesBacking { fn frees_backing(&self) -> bool; }
+impl FreesBacking for u32 { fn frees_backing(&self) -> bool { true } }
 struct DeferredBatch {
     render: Vec<u32>,
     vacated: Vec<u32>,
@@ -347,6 +356,8 @@ struct Registry {
 impl Registry {
     const POOL_RETRY_NS: u64 = 100_000_000;
     fn compute_qid_fits(&self) -> bool { self.fresh_fits }
+    // Every owner's SUBMIT provisioned a kit (#3704's has_kit()).
+    fn has_kit(&self, _owner: u64) -> bool { true }
     fn observe_pool_releases(&mut self, _init: &InitData, _deferred: &mut DeferredBatch) -> Result<usize> {
         Ok(0)
     }
@@ -404,7 +415,6 @@ struct Backend {
     lower_short: bool,
 }
 impl Backend {
-    fn lower_window_short(&self, _min_span: u64) -> bool { self.lower_short }
 @@RECLAIM_FN@@
 }
 
@@ -435,9 +445,9 @@ fn make_backend(queues: Vec<Queue>, lower_short: bool) -> Backend {
 
 fn main() {
     assert!(@@REBIND_PASSES_FALSE@@,
-        "build_compute() rebind_compute()==ENOSPC must call wait_channels(..., false, min_span)");
+        "build_compute() rebind_compute()==ENOSPC must call wait_channels(..., false)");
     assert!(@@BACKING_SITES_PASS_TRUE@@,
-        "build_compute() backing-allocation ENOSPC paths must call wait_channels(..., true, min_span)");
+        "a backing-allocation ENOSPC (SUBMIT's provision_backing()) must call wait_channels(..., true), and build_compute() never");
 
     let adm = Admission(&());
 
@@ -447,7 +457,7 @@ fn main() {
             Queue::idle_released(10, 1, 16, 100),
             Queue::idle_released(11, 2, 16, 200),
         ], lower_short);
-        assert!(!b.reclaim_capacity(&adm, false, 64).unwrap());
+        assert!(!b.reclaim_capacity(&adm, false).unwrap());
         let st = b.shared.state.lock();
         let fw = st.as_deref().unwrap();
         assert_eq!(fw.primary.notifies.load(Ordering::SeqCst), 0,
@@ -469,7 +479,7 @@ fn main() {
             Queue::idle_released(10, 1, 16, 100),
             forced,
         ], false);
-        assert!(!b.reclaim_capacity(&adm, false, 64).unwrap());
+        assert!(!b.reclaim_capacity(&adm, false).unwrap());
         let st = b.shared.state.lock();
         let fw = st.as_deref().unwrap();
         assert_eq!(fw.primary.notifies.load(Ordering::SeqCst), 1,
@@ -486,13 +496,13 @@ fn main() {
             Queue::idle_released(10, 1, 16, 100),
             Queue::idle_released(11, 2, 16, 200),
         ], true);
-        assert!(!b.reclaim_capacity(&adm, true, 64).unwrap());
+        assert!(!b.reclaim_capacity(&adm, true).unwrap());
         let st = b.shared.state.lock();
         let fw = st.as_deref().unwrap();
         assert_eq!(fw.primary.notifies.load(Ordering::SeqCst), 1,
             "backing-pressure wait must publish warm compute evictions");
-        assert_eq!(fw.queues.render_reclaimed, 1,
-            "backing-pressure wait with lower_window_short must reclaim idle render pools");
+        assert_eq!(fw.queues.render_reclaimed, 0,
+            "a render pool sits in its own window: no capacity wait reclaims it");
         for entry in fw.queues.compute.iter().flatten() {
             let q = entry.queue.as_deref().unwrap();
             assert!(q.release_sent, "backing-pressure wait must vacate warm pool qid={}", q.qid);
@@ -512,7 +522,7 @@ fn main() {
             assert!(q10.needs_fresh_backing(),
                 "undersized same-VM released pool must be marked needs_fresh_backing");
         }
-        assert!(!b.reclaim_capacity(&adm, false, 64).unwrap());
+        assert!(!b.reclaim_capacity(&adm, false).unwrap());
         let st = b.shared.state.lock();
         let fw = st.as_deref().unwrap();
         let q10 = fw.queues.compute[0].as_ref().unwrap().queue.as_deref().unwrap();
