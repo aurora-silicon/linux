@@ -872,6 +872,145 @@ static void cs42l84_test_restore_skips_sleep_quiesce_writes(struct kunit *test)
 	}
 }
 
+struct cs42l84_smbus_test_state {
+	unsigned int smbus_writes;
+	unsigned int smbus_reads;
+	u8 last_reg_hi;
+	u8 last_reg_lo;
+	u8 last_val;
+};
+
+static u32 cs42l84_smbus_only_func(struct i2c_adapter *adap)
+{
+	return I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA;
+}
+
+static s32 cs42l84_smbus_only_xfer(struct i2c_adapter *adap, u16 addr,
+				   unsigned short flags, char read_write,
+				   u8 command, int protocol,
+				   union i2c_smbus_data *data)
+{
+	struct cs42l84_smbus_test_state *st = adap->algo_data;
+
+	if (read_write == I2C_SMBUS_WRITE &&
+	    protocol == I2C_SMBUS_WORD_DATA) {
+		st->smbus_writes++;
+		st->last_reg_hi = command;
+		st->last_reg_lo = data->word & 0xff;
+		st->last_val = data->word >> 8;
+		return 0;
+	}
+	if (read_write == I2C_SMBUS_WRITE &&
+	    protocol == I2C_SMBUS_BYTE_DATA) {
+		st->last_reg_hi = command;
+		st->last_reg_lo = data->byte;
+		return 0;
+	}
+	if (read_write == I2C_SMBUS_READ &&
+	    protocol == I2C_SMBUS_BYTE) {
+		st->smbus_reads++;
+		data->byte = 0x36;
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
+
+static const struct i2c_algorithm cs42l84_smbus_only_algo = {
+	.smbus_xfer = cs42l84_smbus_only_xfer,
+	.functionality = cs42l84_smbus_only_func,
+};
+
+static void cs42l84_smbus_lock_bus(struct i2c_adapter *adap,
+				   unsigned int flags)
+{
+}
+
+static int cs42l84_smbus_trylock_bus(struct i2c_adapter *adap,
+				     unsigned int flags)
+{
+	return 1;
+}
+
+static void cs42l84_smbus_unlock_bus(struct i2c_adapter *adap,
+				     unsigned int flags)
+{
+}
+
+static const struct i2c_lock_operations cs42l84_smbus_lock_ops = {
+	.lock_bus = cs42l84_smbus_lock_bus,
+	.trylock_bus = cs42l84_smbus_trylock_bus,
+	.unlock_bus = cs42l84_smbus_unlock_bus,
+};
+
+static void cs42l84_smbus_client_release(struct device *dev)
+{
+	kfree(to_i2c_client(dev));
+}
+
+static void cs42l84_smbus_client_unreg(void *data)
+{
+	device_unregister(data);
+}
+
+/*
+ * SMBus-only adapters (without I2C_FUNC_I2C) must still initialize via
+ * devm_regmap_init_i2c()'s regmap_smbus_byte_word_reg16 transport, bind
+ * dev_get_regmap(dev, NULL) to the cached tracking regmap, and record only
+ * driver writes in written_regs.
+ */
+static void cs42l84_test_init_regmap_smbus_only(struct kunit *test)
+{
+	struct cs42l84_smbus_test_state st = {};
+	struct i2c_adapter adap = {
+		.algo = &cs42l84_smbus_only_algo,
+		.algo_data = &st,
+		.lock_ops = &cs42l84_smbus_lock_ops,
+	};
+	struct cs42l84_private *cs42l84;
+	struct i2c_client *client;
+	unsigned int val = 0;
+	int ret;
+
+	client = kzalloc_obj(*client);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+	client->adapter = &adap;
+	client->addr = 0x4b;
+	client->dev.release = cs42l84_smbus_client_release;
+	dev_set_name(&client->dev, "cs42l84-smbus-test");
+	ret = device_register(&client->dev);
+	if (ret) {
+		put_device(&client->dev);
+		KUNIT_FAIL_AND_ABORT(test, "device_register failed: %d", ret);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							cs42l84_smbus_client_unreg,
+							&client->dev), 0);
+
+	cs42l84 = kunit_kzalloc(test, sizeof(*cs42l84), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cs42l84);
+	cs42l84->dev = &client->dev;
+
+	KUNIT_ASSERT_EQ(test, cs42l84_init_regmap(client, cs42l84), 0);
+	KUNIT_EXPECT_PTR_EQ(test, dev_get_regmap(&client->dev, NULL),
+			    cs42l84->regmap);
+
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
+					   CS42L84_DAC_CTL1, 0x60), 0);
+	KUNIT_EXPECT_EQ(test, st.smbus_writes, 1U);
+	KUNIT_EXPECT_EQ(test, st.last_reg_hi, 0x30);
+	KUNIT_EXPECT_EQ(test, st.last_reg_lo, 0x00);
+	KUNIT_EXPECT_EQ(test, st.last_val, 0x60);
+	KUNIT_EXPECT_TRUE(test, test_bit(CS42L84_DAC_CTL1,
+					 cs42l84->written_regs));
+
+	KUNIT_ASSERT_EQ(test, regmap_read(cs42l84->regmap,
+					  CS42L84_REVID, &val), 0);
+	KUNIT_EXPECT_EQ(test, st.smbus_reads, 1U);
+	KUNIT_EXPECT_EQ(test, val, 0x36U);
+	KUNIT_EXPECT_FALSE(test, test_bit(CS42L84_REVID,
+					  cs42l84->written_regs));
+}
+
 static int cs42l84_sleep_test_case_init(struct kunit *test)
 {
 	/* The driver's cache and volatile registers, on the logging bus */
@@ -918,6 +1057,7 @@ static struct kunit_case cs42l84_sleep_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_restore_stops_at_error),
 	KUNIT_CASE(cs42l84_test_restore_skips_read_only_cached),
 	KUNIT_CASE(cs42l84_test_restore_skips_sleep_quiesce_writes),
+	KUNIT_CASE(cs42l84_test_init_regmap_smbus_only),
 	{ } /* terminator */
 };
 

@@ -81,6 +81,7 @@ struct cs42l84_dcid_result {
 };
 
 struct cs42l84_private {
+	struct regmap *hw_regmap;
 	struct regmap *regmap;
 	struct device *dev;
 	struct gpio_desc *reset_gpio;
@@ -134,6 +135,18 @@ static bool cs42l84_volatile_register(struct device *dev, unsigned int reg)
 	}
 }
 
+static const struct regmap_config cs42l84_hw_regmap = {
+	.name = "io",
+	.reg_bits = 16,
+	.val_bits = 8,
+	.max_register = 0x73fe,
+	.cache_type = REGCACHE_NONE,
+	.use_single_read = true,
+	.use_single_write = true,
+	.disable_locking = true,
+	.can_sleep = true,
+};
+
 static const struct regmap_config cs42l84_regmap;
 
 static void cs42l84_mark_reg_written(struct cs42l84_private *cs42l84,
@@ -145,51 +158,24 @@ static void cs42l84_mark_reg_written(struct cs42l84_private *cs42l84,
 		set_bit(reg, cs42l84->written_regs);
 }
 
-static int cs42l84_i2c_reg_read(void *context, unsigned int reg,
-				unsigned int *val)
+static int cs42l84_regmap_read(void *context, unsigned int reg,
+			       unsigned int *val)
 {
 	struct cs42l84_private *cs42l84 = context;
-	struct i2c_client *i2c = to_i2c_client(cs42l84->dev);
-	u8 reg_buf[2] = { reg >> 8, reg & 0xff };
-	u8 val_buf;
-	struct i2c_msg xfer[2] = {
-		{
-			.addr = i2c->addr,
-			.flags = 0,
-			.len = sizeof(reg_buf),
-			.buf = reg_buf,
-		},
-		{
-			.addr = i2c->addr,
-			.flags = I2C_M_RD,
-			.len = sizeof(val_buf),
-			.buf = &val_buf,
-		},
-	};
-	int ret;
 
-	ret = i2c_transfer(i2c->adapter, xfer, ARRAY_SIZE(xfer));
-	if (ret == ARRAY_SIZE(xfer)) {
-		*val = val_buf;
-		return 0;
-	}
-	return ret < 0 ? ret : -EIO;
+	return regmap_read(cs42l84->hw_regmap, reg, val);
 }
 
-static int cs42l84_i2c_reg_write(void *context, unsigned int reg,
-				 unsigned int val)
+static int cs42l84_regmap_write(void *context, unsigned int reg,
+				unsigned int val)
 {
 	struct cs42l84_private *cs42l84 = context;
-	struct i2c_client *i2c = to_i2c_client(cs42l84->dev);
-	u8 buf[3] = { reg >> 8, reg & 0xff, val & 0xff };
 	int ret;
 
-	ret = i2c_master_send(i2c, buf, sizeof(buf));
-	if (ret == sizeof(buf)) {
+	ret = regmap_write(cs42l84->hw_regmap, reg, val);
+	if (!ret)
 		cs42l84_mark_reg_written(cs42l84, reg);
-		return 0;
-	}
-	return ret < 0 ? ret : -EIO;
+	return ret;
 }
 
 static const struct regmap_config cs42l84_regmap = {
@@ -202,11 +188,38 @@ static const struct regmap_config cs42l84_regmap = {
 
 	.cache_type = REGCACHE_MAPLE,
 
-	.reg_read = cs42l84_i2c_reg_read,
-	.reg_write = cs42l84_i2c_reg_write,
+	.reg_read = cs42l84_regmap_read,
+	.reg_write = cs42l84_regmap_write,
 	.use_single_read = true,
 	.use_single_write = true,
 };
+
+static int cs42l84_init_regmap(struct i2c_client *i2c_client,
+			       struct cs42l84_private *cs42l84)
+{
+	cs42l84->written_regs = devm_bitmap_zalloc(&i2c_client->dev,
+						   cs42l84_regmap.max_register + 1,
+						   GFP_KERNEL);
+	if (!cs42l84->written_regs)
+		return -ENOMEM;
+
+	/*
+	 * Keep devm_regmap_init_i2c() as the uncached I/O transport so all
+	 * native I2C and SMBus reg16 adapters and quirks remain supported,
+	 * while the cached regmap records driver writes in written_regs.
+	 */
+	cs42l84->hw_regmap = devm_regmap_init_i2c(i2c_client,
+						  &cs42l84_hw_regmap);
+	if (IS_ERR(cs42l84->hw_regmap))
+		return PTR_ERR(cs42l84->hw_regmap);
+
+	cs42l84->regmap = devm_regmap_init(&i2c_client->dev, NULL, cs42l84,
+					   &cs42l84_regmap);
+	if (IS_ERR(cs42l84->regmap))
+		return PTR_ERR(cs42l84->regmap);
+
+	return 0;
+}
 
 static int cs42l84_put_dac_vol(struct snd_kcontrol *kctl,
 			struct snd_ctl_elem_value *val)
@@ -608,6 +621,11 @@ static const struct file_operations cs42l84_dcid_fops = {
 
 static int cs42l84_component_probe(struct snd_soc_component *component)
 {
+	struct cs42l84_private *cs42l84 = snd_soc_component_get_drvdata(component);
+
+	if (cs42l84 && cs42l84->regmap)
+		snd_soc_component_init_regmap(component, cs42l84->regmap);
+
 	snd_soc_component_update_bits(component, CS42L84_ASP_CTL,
 			CS42L84_ASP_CTL_TDM_MODE, 0);
 	snd_soc_component_update_bits(component, CS42L84_HP_VOL_CTL,
@@ -2042,19 +2060,8 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	i2c_set_clientdata(i2c_client, cs42l84);
 	mutex_init(&cs42l84->irq_lock);
 
-	if (!i2c_check_functionality(i2c_client->adapter, I2C_FUNC_I2C))
-		return -EOPNOTSUPP;
-
-	cs42l84->written_regs = devm_bitmap_zalloc(&i2c_client->dev,
-						   cs42l84_regmap.max_register + 1,
-						   GFP_KERNEL);
-	if (!cs42l84->written_regs)
-		return -ENOMEM;
-
-	cs42l84->regmap = devm_regmap_init(&i2c_client->dev, NULL, cs42l84,
-					   &cs42l84_regmap);
-	if (IS_ERR(cs42l84->regmap)) {
-		ret = PTR_ERR(cs42l84->regmap);
+	ret = cs42l84_init_regmap(i2c_client, cs42l84);
+	if (ret) {
 		dev_err(&i2c_client->dev, "regmap_init() failed: %d\n", ret);
 		return ret;
 	}
