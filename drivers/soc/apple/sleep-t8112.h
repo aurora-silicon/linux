@@ -199,7 +199,12 @@ static struct {
 	u32 spmi_ack_wake;
 	bool commit_saved;
 	bool committed;
+	u32 slp_ddr_commit;
 } t8112;
+
+static bool t8112_lab_slp_ddr;
+module_param_named(lab_slp_ddr, t8112_lab_slp_ddr, bool, 0444);
+MODULE_PARM_DESC(lab_slp_ddr, "LAB linux#4226: T8112 votes SLP_DDR (DRAM up) through every sleep");
 
 static void __iomem *t8112_map(struct apple_sleep *s, const char *name, struct resource *out)
 {
@@ -276,6 +281,11 @@ static int t8112_sleep_map_regs(struct apple_sleep *s)
 	}
 
 	sleep_slp_ddr_bind(s);
+	/* LAB (linux#4226): vote DRAM up through the sleep (WAKE_SLP_DDR bit 0) as the J413's MTP does. */
+	if (t8112_lab_slp_ddr)
+		apple_sleep_coproc_slp_ddr(true);
+	dev_info(s->dev, "T8112 LAB: lab_slp_ddr=%d SLP_DDR word %#x\n", t8112_lab_slp_ddr,
+		 readl(s->wake + WAKE_SLP_DDR));
 
 	{
 		int ret = apple_sleep_read_wake_sources(s);
@@ -830,6 +840,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	t8112.spmi_vec_commit = readl(s->spmi + T8103_SPMI_VEC_ENABLE);
 	t8112.spmi_ack_commit = readl(s->spmi + T8103_SPMI_VEC_ACK);
 	t8112.spmi_notify_commit = readl(s->spmi + SPMI_NOTIFY_ENABLE);
+	t8112.slp_ddr_commit = readl(s->wake + WAKE_SLP_DDR);
 
 	/* Snapshot wake status before committing WFI (read-only). */
 	for (i = 0; i < s->soc->wake_words; i++)
@@ -1131,6 +1142,7 @@ static void t8112_sleep_finish(struct apple_sleep *s)
 		return;
 	t8112.committed = false;
 	apple_sleep_pmu_write(s->spmi, s->soc->pmu_usid, s->soc->pmu_sleep_reg, 0x30);
+	dev_info(s->dev, "T8112 LAB: SLP_DDR word at commit %#x\n", t8112.slp_ddr_commit);
 	dev_info(s->dev, "T8112: wake status %08x %08x %08x %08x %08x %08x %08x %08x (armed %08x %08x %08x %08x %08x %08x %08x %08x, entry %08x %08x %08x %08x %08x %08x %08x %08x)\n",
 		 s->wake_status[0], s->wake_status[1], s->wake_status[2],
 		 s->wake_status[3], s->wake_status[4], s->wake_status[5],
