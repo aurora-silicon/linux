@@ -11,6 +11,7 @@
 #include <linux/kthread.h>
 #include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/platform_device.h>
 
 #include <drm/drm_kunit_helpers.h>
 
@@ -1705,6 +1706,101 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	}
 }
 
+static void ane_h16_accel_register_teardown_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s1, *s2;
+	struct platform_device *pdev1, *pdev2;
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s1 = kunit_kzalloc(test, sizeof(*s1), GFP_KERNEL);
+	s2 = kunit_kzalloc(test, sizeof(*s2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s1);
+	KUNIT_ASSERT_NOT_NULL(test, s2);
+	tr->soc = &soc;
+	s1->transport = tr;
+	s2->transport = tr;
+
+	pdev1 = platform_device_register_simple("ane-h16-teardown",
+						PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev1);
+	KUNIT_ASSERT_EQ(test, ane_h16_accel_register_kunit(&pdev1->dev, s1), 0);
+	KUNIT_EXPECT_NOT_NULL(test, s1->lock);
+
+	/*
+	 * Device teardown must unplug/unregister the accel DRM device and
+	 * clear session->lock before freeing struct ane_h16_accel.
+	 */
+	platform_device_unregister(pdev1);
+	KUNIT_EXPECT_NULL(test, s1->lock);
+
+	/* Re-probing a second device must cleanly reuse the minor without -EEXIST. */
+	pdev2 = platform_device_register_simple("ane-h16-teardown",
+						PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev2);
+	KUNIT_EXPECT_EQ(test, ane_h16_accel_register_kunit(&pdev2->dev, s2), 0);
+	platform_device_unregister(pdev2);
+	KUNIT_EXPECT_NULL(test, s2->lock);
+}
+
+static void ane_h16_accel_unplug_with_open_file_test(struct kunit *test)
+{
+	static const struct ane_fw_platform soc = {
+		.chip_family = DRM_ANE_CHIP_H16,
+	};
+	struct ane_fw_transport *tr;
+	struct ane_h16_session *s;
+	struct ane_h16_accel *a;
+	struct platform_device *pdev;
+	struct inode *inode;
+	struct file *filp;
+	int ret;
+
+	tr = kunit_kzalloc(test, sizeof(*tr), GFP_KERNEL);
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	inode = kunit_kzalloc(test, sizeof(*inode), GFP_KERNEL);
+	filp = kunit_kzalloc(test, sizeof(*filp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tr);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, inode);
+	KUNIT_ASSERT_NOT_NULL(test, filp);
+	tr->soc = &soc;
+	s->transport = tr;
+
+	pdev = platform_device_register_simple("ane-h16-unplug-open",
+					       PLATFORM_DEVID_AUTO, NULL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_ASSERT_EQ(test, ane_h16_accel_register_kunit(&pdev->dev, s), 0);
+	KUNIT_ASSERT_NOT_NULL(test, s->lock);
+
+	a = container_of(s->lock, struct ane_h16_accel, lock);
+	KUNIT_ASSERT_NOT_NULL(test, a->drm.accel);
+	inode->i_rdev = MKDEV(ACCEL_MAJOR, a->drm.accel->index);
+	filp->f_op = &ane_h16_fops;
+	filp->f_flags = O_RDWR;
+	filp->f_mode = FMODE_READ | FMODE_WRITE;
+
+	ret = ane_h16_fops.open(inode, filp);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/*
+	 * Unbind while a file is still open: the DRM device must unplug and
+	 * stop wake_work immediately, while keeping a->lock / session->lock
+	 * alive until the last open file finishes postclose().
+	 */
+	platform_device_unregister(pdev);
+	KUNIT_EXPECT_TRUE(test, drm_dev_is_unplugged(&a->drm));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(a->wake_work_ready));
+	KUNIT_EXPECT_PTR_EQ(test, s->lock, &a->lock);
+
+	KUNIT_EXPECT_EQ(test, ane_h16_fops.release(inode, filp), 0);
+	KUNIT_EXPECT_NULL(test, s->lock);
+}
+
 static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_load_admission_test),
 	KUNIT_CASE(ane_h16_load_size_test),
@@ -1722,6 +1818,8 @@ static struct kunit_case ane_h16_accel_cases[] = {
 	KUNIT_CASE(ane_h16_enter_wakes_unlocked_test),
 	KUNIT_CASE(ane_h16_in_fence_nonblock_test),
 	KUNIT_CASE(ane_h16_wake_rpm_handoff_test),
+	KUNIT_CASE(ane_h16_accel_register_teardown_test),
+	KUNIT_CASE(ane_h16_accel_unplug_with_open_file_test),
 	{}
 };
 

@@ -528,7 +528,7 @@ static bool ane_h16_user_unpinnable(u64 ptr, size_t size, bool write)
 	u64 addr = ptr, end = ptr + size;
 	bool unpinnable = false;
 
-	if (!size || end < ptr)
+	if (!mm || !size || end < ptr)
 		return false;
 	mmap_read_lock(mm);
 	while (addr < end) {
@@ -825,7 +825,7 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 	 */
 	if (PAGE_SIZE != SZ_16K)
 		return -EOPNOTSUPP;
-	if (offset & GENMASK_ULL(31, 0) || offset >> 32 < 1 ||
+	if (!pages || offset & GENMASK_ULL(31, 0) || offset >> 32 < 1 ||
 	    offset >> 32 > ANE_H16_SURFACES || (vma->vm_flags & VM_EXEC))
 		return -EINVAL;
 	index = (offset >> 32) - 1;
@@ -847,6 +847,7 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 	p = f->program;
 	ret = -EINVAL;
 	if (p && !p->closed && index < p->resource_count &&
+	    p->surfaces[index] && p->surfaces[index]->cpu &&
 	    pages <= DIV_ROUND_UP(p->resources[index].buffer.size, PAGE_SIZE) &&
 	    pages <= p->surfaces[index]->size >> PAGE_SHIFT &&
 	    !((vma->vm_flags & VM_WRITE) && p->resources[index].permissions != 1)) {
@@ -860,13 +861,23 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 	if (ret)
 		return ret;
 
+	if (!e->surface.cpu) {
+		ane_h16_export_put(e);
+		return -EINVAL;
+	}
 	list = kvmalloc_array(pages, sizeof(*list), GFP_KERNEL);
 	if (!list) {
 		ane_h16_export_put(e);
 		return -ENOMEM;
 	}
-	for (i = 0; i < pages; i++)
+	for (i = 0; i < pages; i++) {
 		list[i] = vmalloc_to_page(e->surface.cpu + i * PAGE_SIZE);
+		if (!list[i]) {
+			kvfree(list);
+			ane_h16_export_put(e);
+			return -EINVAL;
+		}
+	}
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
 	vm_flags_clear(vma, VM_MAYEXEC);
 	if (!input)
@@ -1046,16 +1057,21 @@ static int ane_h16_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vm
 		return -EACCES;
 	if (PAGE_SIZE != SZ_16K)
 		return -EOPNOTSUPP;
-	if ((vma->vm_flags & VM_EXEC) || !pages ||
-	    pgoff > total || pages > total - pgoff)
+	if (!d->export || !d->export->surface.cpu || (vma->vm_flags & VM_EXEC) ||
+	    !pages || pgoff > total || pages > total - pgoff)
 		return -EINVAL;
 
 	list = kvmalloc_array(pages, sizeof(*list), GFP_KERNEL);
 	if (!list)
 		return -ENOMEM;
-	for (i = 0; i < pages; i++)
+	for (i = 0; i < pages; i++) {
 		list[i] = vmalloc_to_page(d->export->surface.cpu +
 					  (pgoff + i) * PAGE_SIZE);
+		if (!list[i]) {
+			kvfree(list);
+			return -EINVAL;
+		}
+	}
 
 	ane_h16_export_get(d->export);
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
@@ -1756,6 +1772,23 @@ static void ane_h16_sync_wq_destroy(struct drm_device *drm, void *res)
 	destroy_workqueue(res);
 }
 
+static void ane_h16_session_lock_clear(struct drm_device *drm, void *res)
+{
+	struct ane_h16_accel *a = res;
+
+	if (a->session && a->session->lock == &a->lock)
+		a->session->lock = NULL;
+}
+
+static void ane_h16_accel_unplug(void *res)
+{
+	struct ane_h16_accel *a = res;
+
+	WRITE_ONCE(a->wake_work_ready, false);
+	disable_work_sync(&a->wake_work);
+	drm_dev_unplug(&a->drm);
+}
+
 int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
 {
 	struct ane_h16_sysfs *sys;
@@ -1769,6 +1802,11 @@ int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
 	ret = drmm_mutex_init(&a->drm, &a->lock);
 	if (ret)
 		return ret;
+	/* The session's sleep gate serializes on the node lock. */
+	session->lock = &a->lock;
+	ret = drmm_add_action_or_reset(&a->drm, ane_h16_session_lock_clear, a);
+	if (ret)
+		return ret;
 	a->sync_wq = alloc_ordered_workqueue("ane-h16-sync", WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	if (!a->sync_wq)
 		return -ENOMEM;
@@ -1780,9 +1818,10 @@ int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
 	if (ret)
 		return ret;
 	WRITE_ONCE(a->wake_work_ready, true);
-	/* The session's sleep gate serializes on the node lock. */
-	session->lock = &a->lock;
 	ret = drm_dev_register(&a->drm, 0);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, ane_h16_accel_unplug, a);
 	if (ret)
 		return ret;
 	/* The node works without them: report and go on. */
