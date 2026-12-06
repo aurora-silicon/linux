@@ -1754,8 +1754,12 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
 	if (dcp_v27_external(dcp) && t6050_ext_sleep) {
+		int hdmi_released = 0;
 		s64 edges;
-		bool stale = dcp_hdmi_qualify_low(dcp, true, &edges);
+
+		/* Keep recording edges through the final locked GPIO and ownership check. */
+		if (dcp_hdmi_qualify_low(dcp, true, &edges))
+			hdmi_released = dcp_hdmi_release_low(dcp, true, edges);
 
 		/*
 		 * The pulse timer can wake the IRQ thread even after disable_irq().
@@ -1766,16 +1770,19 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 			dcp_s2r_hdmi_irq_disable(dcp);
 			dcp_hdmi_drain_pulse(dcp);
 		}
+		if (hdmi_released < 0)
+			return hdmi_released;
 		ret = dcp_v27_ext_release(dcp);
-		if (!ret && stale)
-			ret = dcp_hdmi_release_low(dcp, true, edges);
 		if (ret < 0)
 			return ret;
-		if (ret) {
+		if (ret || hdmi_released) {
 			ret = dcp_v27_step(s, "quiesce", dcp_v27_ext_quiesce(dcp));
 			if (ret)
 				return ret;
 		}
+		/* A replug before the mask can already be pulsing low again. */
+		if (hdmi_released && atomic64_read(&dcp->hdmi_hpd_edges) != edges)
+			return dcp_v27_refuse(dcp, "HDMI edge during port release");
 	}
 	/* What is still connected after that, or with the release switched off, refuses. */
 	for (i = 0; i < dcp->hw.num_dptx_ports; i++)

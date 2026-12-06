@@ -5944,11 +5944,13 @@ static void dcp_hdmi_off_set_unplug(struct apple_dcp *dcp, bool unplug)
 		return;
 
 	dcp->hdmi_off_unplug_armed = unplug;
-	if (unplug)
+	if (unplug) {
+		dcp->hdmi_off_unplug_edges = atomic64_read(&dcp->hdmi_hpd_edges);
 		queue_delayed_work(system_freezable_wq, &dcp->hdmi_off_unplug_wq,
 				   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
-	else
+	} else {
 		cancel_delayed_work(&dcp->hdmi_off_unplug_wq);
+	}
 }
 
 bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected)
@@ -5970,6 +5972,7 @@ bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected)
 static bool dcp_hdmi_off_report_unplug(struct apple_dcp *dcp)
 {
 	struct apple_connector *hdmi;
+	s64 edges;
 	int hpd;
 
 	/* Against dcp_hdmi_off_hold_end(): a wake or a new attachment wins outright. */
@@ -5988,6 +5991,17 @@ static bool dcp_hdmi_off_report_unplug(struct apple_dcp *dcp)
 		queue_delayed_work(system_freezable_wq, &dcp->hdmi_off_unplug_wq,
 				   msecs_to_jiffies(DCP_HDMI_OFF_RETRY_MS));
 		return false;
+	}
+	if (!hpd) {
+		/* Sample the GPIO before checking whether this is still the original low. */
+		smp_rmb();
+		edges = atomic64_read(&dcp->hdmi_hpd_edges);
+		if (edges != dcp->hdmi_off_unplug_edges) {
+			dcp->hdmi_off_unplug_edges = edges;
+			queue_delayed_work(system_freezable_wq, &dcp->hdmi_off_unplug_wq,
+					   msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS));
+			return false;
+		}
 	}
 	dcp->hdmi_off_unplug_armed = false;
 	if (hpd)

@@ -1534,6 +1534,7 @@ struct apple_dcp {
 	bool hdmi_off_ready;
 	bool hdmi_off_unplug_disabled;
 	bool hdmi_off_unplug_armed;
+	s64 hdmi_off_unplug_edges;
 	struct mutex hdmi_off_lock;
 	struct delayed_work hdmi_off_unplug_wq;
 	bool typec_follow_start;

@@ -18,6 +18,9 @@ the HPD level over time:
   unplug, not at the first one's deadline;
 - a masked low, sampled high at 1 ms, then low again at 2500 ms: a sustained
   unplug is reported at 5500 ms and a pulse ending at 3500 ms is ignored;
+- a masked low, still low after unmask, then a rise at 1000 ms with no plug
+  callback and a fall at 2500 ms: the 3000 ms deadline restarts the hold.
+  A sustained unplug is reported at 6000 ms and recovery at 3500 ms is ignored;
 - the HPD read fails once at the deadline (-EIO), then reads low: reported at
   the retry 500 ms later;
 - the HPD read fails at the deadline, then reads high: nothing reported;
@@ -78,6 +81,8 @@ typedef long long s64;
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define atomic64_read(p) (*(p))
+#define smp_rmb() ((void)0)
 #define guard(t) guard_##t
 #define guard_mutex(l) struct mutex *held __attribute__((cleanup(unlock))) = lock(l)
 #define scoped_guard(t, l) for (guard(t)(l); held; unlock(&held))
@@ -112,6 +117,7 @@ struct apple_dcp {
 	void *dev;
 	bool hdmi_crtc_off;
 	bool hdmi_off_unplug_armed;
+	s64 hdmi_off_unplug_edges, hdmi_hpd_edges;
 	bool s2r_hdmi_irq_disabled;
 	bool v27_sleep_transport;
 	void *active_typec_route;
@@ -209,14 +215,14 @@ static void hotplug(struct apple_dcp *dcp, u64 *connected)
 static int hpd_low(long t) { (void)t; return 0; }
 static int hpd_pulse(long t) { return t >= 1000; }
 static int hpd_low_high_low(long t) { return t >= 1000 && t < 2500; }
+static int hpd_late_recovery(long t) { return hpd_low_high_low(t) || t >= 3500; }
 static int hpd_eio_then_low(long t) { return t >= 3000 && t < 3500 ? -EIO : 0; }
 static int hpd_eio_then_high(long t) { return t >= 3000 && t < 3500 ? -EIO : 1; }
 
 static int hpd_resampled(long t) { return t >= 1 && t < 2500; }
 static int hpd_resampled_pulse(long t) { return hpd_resampled(t) || t >= 3500; }
 
-/* Firmware unplug/plug, DPMS wake, masked sample, unmasked sample. */
-enum event_kind { UNPLUG, PLUG, WAKE, MASKED_SAMPLE, UNMASKED_SAMPLE };
+enum event_kind { UNPLUG, PLUG, WAKE, MASKED_SAMPLE, UNMASKED_SAMPLE, HPD_EDGE };
 struct event { long t; enum event_kind kind; };
 
 static int run(int line, const char *name, int (*hpd)(long), const struct event *ev, int nev,
@@ -240,7 +246,10 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 		for (; i < nev && ev[i].t == now; i++) {
 			u64 c = ev[i].kind == PLUG;
 
-			if (ev[i].kind == WAKE) {
+			if (ev[i].kind == HPD_EDGE) {
+				assert(!dcp.s2r_hdmi_irq_disabled);
+				dcp.hdmi_hpd_edges++;
+			} else if (ev[i].kind == WAKE) {
 				dcp.hdmi_crtc_off = false;
 				cancel_delayed_work(&dcp.hdmi_off_unplug_wq);
 			} else if (ev[i].kind == MASKED_SAMPLE || ev[i].kind == UNMASKED_SAMPLE) {
@@ -279,6 +288,10 @@ int main(void)
 	static const struct event resample[] = {
 		{ 0, MASKED_SAMPLE }, { 1, UNMASKED_SAMPLE }, { 2500, UNPLUG },
 	};
+	static const struct event late_rise[] = {
+		{ 0, MASKED_SAMPLE }, { 1, UNMASKED_SAMPLE }, { 1000, HPD_EDGE },
+		{ 2500, HPD_EDGE }, { 2500, UNPLUG }, { 3500, HPD_EDGE },
+	};
 	int fails = 0;
 
 	fails += RUN("one unplug, HPD low", hpd_low, once, N(once), 3000, 1);
@@ -292,6 +305,10 @@ int main(void)
 		     N(resample), 5500, 1);
 	fails += RUN("masked low, sampled high, second standby pulse", hpd_resampled_pulse,
 		     resample, N(resample), -1, 0);
+	fails += RUN("rise after unmask sample, second low sustained", hpd_low_high_low,
+		     late_rise, N(late_rise) - 1, 6000, 1);
+	fails += RUN("rise after unmask sample, recovery at 3500 ms", hpd_late_recovery,
+		     late_rise, N(late_rise), -1, 0);
 	return fails ? 1 : 0;
 }
 '''
