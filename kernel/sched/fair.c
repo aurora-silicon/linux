@@ -15320,9 +15320,12 @@ static void misfit_rotate_trigger(struct rq *rq)
 	    READ_ONCE(rq->nr_running) != 1 || !misfit_rotate_candidate(p))
 		return;
 
-	/* Preemption must not restart a CPU-bound task's misfit interval. */
+	/*
+	 * Preemption must not restart a CPU-bound task's misfit interval.
+	 * Use 16x base_slice (~45 ms at 2.8 ms) to cut stop_two_cpus() churn.
+	 */
 	if (p->se.sum_exec_runtime - p->misfit_runtime <
-	    4ULL * sysctl_sched_base_slice)
+	    16ULL * sysctl_sched_base_slice)
 		return;
 
 	if (READ_ONCE(rq->misfit_rotate_p))
