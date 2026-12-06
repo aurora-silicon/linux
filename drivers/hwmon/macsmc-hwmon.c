@@ -1243,28 +1243,6 @@ static void macsmc_hwmon_fans_restore_action(void *data)
 	macsmc_hwmon_fans_restore(hwmon);
 }
 
-static int macsmc_hwmon_read_temp(struct apple_smc *smc,
-				  struct macsmc_hwmon_sensor *sensor, long *val)
-{
-	s64 raw, mc;
-	int ret;
-
-	if (sensor->info.type_code != SMC_KEY(ioft))
-		return macsmc_hwmon_read_key(smc, sensor, 1000, val);
-
-	ret = apple_smc_read_s64(smc, sensor->macsmc_key, &raw);
-	if (ret < 0)
-		return ret;
-
-	/* Scale the integer and fractional parts separately to avoid overflow. */
-	mc = mult_frac(raw, 1000, 65536);
-	if (mc < LONG_MIN || mc > LONG_MAX)
-		return -ERANGE;
-
-	*val = mc;
-	return 0;
-}
-
 static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			     u32 attr, int channel, long *val)
 {
@@ -1285,7 +1263,7 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			*val = macsmc_hwmon_guard_release(hwmon);
 			return 0;
 		}
-		ret = macsmc_hwmon_read_temp(hwmon->smc, sensor, val);
+		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, val);
 		/* A powered-down sensor's placeholder is not a temperature. */
 		if (!ret && sensor->has_no_data_below && *val < sensor->no_data_below)
 			ret = -ENODATA;
@@ -1558,21 +1536,6 @@ static void macsmc_hwmon_add_temp_channel(struct macsmc_hwmon_sensors *temp,
 		sensor->attrs |= HWMON_T_LABEL;
 }
 
-static bool macsmc_hwmon_temperature_info(const struct apple_smc_key_info *info)
-{
-	if (!(info->flags & APPLE_SMC_READABLE) || (info->flags & APPLE_SMC_FUNCTION))
-		return false;
-
-	switch (info->type_code) {
-	case __SMC_KEY('f', 'l', 't', ' '):
-		return info->size == sizeof(u32);
-	case __SMC_KEY('i', 'o', 'f', 't'):
-		return info->size == sizeof(u64);
-	default:
-		return false;
-	}
-}
-
 /* Discover reporting-only temperatures without a board-specific key table. */
 static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 {
@@ -1618,7 +1581,9 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 		ret = apple_smc_get_key_info(smc, key, &info);
 		if (ret < 0)
 			return ret;
-		if (!macsmc_hwmon_temperature_info(&info))
+		if (!(info.flags & APPLE_SMC_READABLE) ||
+		    (info.flags & APPLE_SMC_FUNCTION) ||
+		    info.type_code != __SMC_KEY('f', 'l', 't', ' ') || info.size != 4)
 			continue;
 
 		sensor = &hwmon->temp.sensors[hwmon->temp.count++];
@@ -1629,8 +1594,7 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 		snprintf(sensor->label, sizeof(sensor->label), "%c%c%c%c",
 			 key >> 24, (key >> 16) & 0xff, (key >> 8) & 0xff, key & 0xff);
 		/* A listed SoC die key keeps its discovered channel and joins the die zone. */
-		if (info.type_code == __SMC_KEY('f', 'l', 't', ' ') &&
-		    of_property_match_string(hwmon->dev->of_node, "apple,soc-die-keys",
+		if (of_property_match_string(hwmon->dev->of_node, "apple,soc-die-keys",
 					     sensor->label) >= 0) {
 			sensor->die = true;
 			hwmon->die_count++;
@@ -2010,7 +1974,7 @@ static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
 
 		if (!sensor->die)
 			continue;
-		ret = macsmc_hwmon_read_temp(hwmon->smc, sensor, &value);
+		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, &value);
 		if (!ret) {
 			/* A powered-down sensor (a GPU key while the GPU is off) has no say. */
 			if (sensor->has_no_data_below && value < sensor->no_data_below)

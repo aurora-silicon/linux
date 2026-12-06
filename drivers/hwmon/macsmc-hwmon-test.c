@@ -135,58 +135,6 @@ static int die_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t s
 	return size;
 }
 
-static s64 ioft_test_raw;
-
-static int ioft_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
-{
-	if (key != SMC_KEY(TB0T) || size != sizeof(ioft_test_raw))
-		return -EINVAL;
-	memcpy(buf, &ioft_test_raw, size);
-	return size;
-}
-
-static void macsmc_hwmon_test_ioft_temperature(struct kunit *test)
-{
-	struct macsmc_hwmon_sensor sensor = {
-		.macsmc_key = SMC_KEY(TB0T),
-		.info = { .flags = APPLE_SMC_READABLE, .type_code = SMC_KEY(ioft), .size = 8 },
-	};
-	static const struct {
-		s64 raw;
-		s64 expected;
-	} cases[] = {
-		{ 37 * 65536 + 32768, 37500 },
-		{ 0, 0 },
-		{ -(21 * 65536 + 49152), -21750 },
-		{ S64_MAX, 140737488355327999LL },
-		{ S64_MIN, -140737488355328000LL },
-	};
-	struct apple_smc smc = {};
-	long value;
-	int i, ret;
-
-	KUNIT_ASSERT_TRUE(test, macsmc_hwmon_temperature_info(&sensor.info));
-	kunit_activate_static_stub(test, apple_smc_read, ioft_test_read);
-	for (i = 0; i < ARRAY_SIZE(cases); i++) {
-		ioft_test_raw = cases[i].raw;
-		ret = macsmc_hwmon_read_temp(&smc, &sensor, &value);
-		if (cases[i].expected < LONG_MIN || cases[i].expected > LONG_MAX) {
-			KUNIT_EXPECT_EQ(test, ret, -ERANGE);
-		} else {
-			KUNIT_ASSERT_EQ(test, ret, 0);
-			KUNIT_EXPECT_EQ(test, value, cases[i].expected);
-		}
-	}
-
-	sensor.info.size = 4;
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_temperature_info(&sensor.info));
-	sensor.info.size = 8;
-	sensor.info.flags |= APPLE_SMC_FUNCTION;
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_temperature_info(&sensor.info));
-	sensor.info.flags = 0;
-	KUNIT_EXPECT_FALSE(test, macsmc_hwmon_temperature_info(&sensor.info));
-}
-
 static void die_test_sensor(struct macsmc_hwmon_sensor *sensor, smc_key key)
 {
 	sensor->macsmc_key = key;
@@ -323,7 +271,6 @@ static struct kunit_case macsmc_hwmon_test_cases[] = {
 	KUNIT_CASE(macsmc_hwmon_test_temp_label),
 	KUNIT_CASE(macsmc_hwmon_test_find_temp),
 #if IS_ENABLED(CONFIG_THERMAL) && IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST)
-	KUNIT_CASE(macsmc_hwmon_test_ioft_temperature),
 	KUNIT_CASE(macsmc_hwmon_test_die_skips_no_data),
 	KUNIT_CASE(macsmc_hwmon_test_die_never_valid_and_recovery),
 #endif
