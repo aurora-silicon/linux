@@ -890,6 +890,25 @@ static void dcp_v27_ext_watch_cancel(void *data)
 	cancel_delayed_work_sync(data);
 }
 
+static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
+{
+	int level;
+
+	if (!dcp->hdmi_hpd)
+		return;
+
+	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	if (level == 0) {
+		/* An active converter can pulse low. Recheck under the fabric lock. */
+		if (READ_ONCE(dcp->dptxport[0].connected))
+			fsleep(DCP_HDMI_IRQ_HPD_MAX_NS / NSEC_PER_USEC);
+		dcp_hdmi_unplugged_in_sleep(dcp);
+	} else if (level > 0 && !dcp->s2r_hdmi_irq_disabled &&
+		   !READ_ONCE(dcp->dptxport[0].connected)) {
+		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
+	}
+}
+
 /*
  * The ports take their state again: on a full wake, or when the sleep is given up, by this
  * processor's own suspend or by its restart. A released display comes back the same way in
@@ -901,15 +920,15 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 
 	if (!dcp_v27_external(dcp))
 		return;
-	/* A dark wake sleeps again at once: nothing is plugged for it, until a resume or the end. */
-	if (wake && pm_dark_wake()) {
-		if (s)
-			s->ext_dark_owed = true;
-		return;
-	}
-	if (s && wake)
+	if (s)
 		s->ext_dark_owed = false;
 	dcp_fabric_sleep_done(dcp);
+	if (dcp->s2r_hdmi_irq_disabled && !READ_ONCE(dcp->crashed)) {
+		dcp_v27_hdmi_sample(dcp);
+		dcp_s2r_hdmi_irq_enable(dcp);
+		/* Catch either edge between the masked sample and enable_irq(). */
+		dcp_v27_hdmi_sample(dcp);
+	}
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1735,10 +1754,14 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		cancel_delayed_work_sync(&s->ext_watch);
 	}
 	if (dcp_v27_external(dcp) && t6050_ext_sleep) {
-		/* Drain the edge handler and its pulse timer before taking the fabric lock. */
+		/*
+		 * The pulse timer can wake the IRQ thread even after disable_irq().
+		 * Leave the freezable HDMI work pending until firmware preparation:
+		 * an attached sink can still refuse sleep and need its held unplug.
+		 */
 		if (dcp->hdmi_hpd_irq && !dcp->s2r_hdmi_irq_disabled) {
 			dcp_s2r_hdmi_irq_disable(dcp);
-			dcp_hdmi_disable(dcp);
+			dcp_hdmi_drain_pulse(dcp);
 		}
 		ret = dcp_v27_ext_release(dcp);
 		if (ret < 0)
@@ -1938,19 +1961,6 @@ uncertain:
 	return dcp_v27_fail(s, ret);
 }
 
-static void dcp_v27_hdmi_resume(struct apple_dcp *dcp)
-{
-	if (!dcp->s2r_hdmi_irq_disabled || READ_ONCE(dcp->crashed))
-		return;
-
-	dcp_hdmi_enable(dcp);
-	dcp_s2r_hdmi_irq_enable(dcp);
-	/* A plug while the edge detector was masked may have left HPD high. */
-	if (!READ_ONCE(dcp->dptxport[0].connected) &&
-	    gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)
-		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
-}
-
 static int dcp_v27_sleep_suspend(struct apple_dcp *dcp)
 {
 	int ret;
@@ -1971,10 +1981,8 @@ static int dcp_v27_sleep_suspend(struct apple_dcp *dcp)
 			 dcp->sleep_v27 && dcp->sleep_v27->steps_len ?
 			 dcp->sleep_v27->steps : " refused before its calls", ret);
 	/* A device whose suspend fails gets no resume: its ports are let go here. */
-	if (ret) {
+	if (ret)
 		dcp_v27_ext_replug(dcp, false);
-		dcp_v27_hdmi_resume(dcp);
-	}
 	return ret;
 }
 
@@ -2033,17 +2041,18 @@ static int dcp_v27_sleep_restart(struct apple_dcp *dcp)
 	return 0;
 }
 
-static int dcp_v27_sleep_resume(struct apple_dcp *dcp)
+static int dcp_v27_sleep_resume(struct apple_dcp *dcp, bool dark)
 {
 	bool failed_dark = dcp->sleep_v27 && dcp->sleep_v27->ext_failed_dark;
 	int ret = dcp_v27_sleep_restart(dcp);
 
 	if (failed_dark)
 		return ret;
-	/* Also when the restart failed: the port can go to another pipeline. */
-	dcp_v27_ext_replug(dcp, !ret);
-	if (!ret)
-		dcp_v27_hdmi_resume(dcp);
+	/* A dark wake leaves both the fabric and fixed HPD held for re-entry. */
+	if (!ret && dark && dcp_v27_external(dcp))
+		dcp->sleep_v27->ext_dark_owed = true;
+	else
+		dcp_v27_ext_replug(dcp, !ret);
 	if (!ret && dcp_ext_idle_capable(dcp))
 		dcp_ext_idle_kick(dcp);
 	return ret;
@@ -2790,7 +2799,7 @@ static bool dcp_v27_sleep_selected(struct apple_dcp *dcp) { return false; }
 static bool dcp_v27_sleep_active(struct apple_dcp *dcp) { return false; }
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp) { }
 static int dcp_v27_sleep_suspend(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
-static int dcp_v27_sleep_resume(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
+static int dcp_v27_sleep_resume(struct apple_dcp *dcp, bool dark) { return -EOPNOTSUPP; }
 static bool dcp_v27_ext_idle_capable(struct apple_dcp *dcp) { return false; }
 static int dcp_v27_ext_idle_prepare(struct apple_dcp *dcp) { return -EOPNOTSUPP; }
 static int dcp_v27_ext_idle_off(struct apple_dcp *dcp) { return -EOPNOTSUPP; }

@@ -1080,7 +1080,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_STOPPED);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, true), 0);
-		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp, false), 0);
 		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_LIVE);
 		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_failed_dark);
@@ -1095,7 +1095,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
 		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, false), 0);
 		KUNIT_EXPECT_EQ(test, (int)v27_dcp->sleep_v27->phase, (int)V27_PREPARED);
-		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp, false), 0);
 		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
 		KUNIT_EXPECT_TRUE(test, v27_dcp->ext_idle_domains_off);
 		KUNIT_EXPECT_TRUE(test, v27_dcp->crashed);

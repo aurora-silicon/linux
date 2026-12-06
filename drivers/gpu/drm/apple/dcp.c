@@ -14549,7 +14549,7 @@ static int dcp_platform_resume(struct device *dev)
 		return dcp_ext272_resume(dcp);
 
 	if (dcp_v27_sleep_selected(dcp) && dcp_v27_sleep_active(dcp))
-		return dcp_v27_sleep_resume(dcp);
+		return dcp_v27_sleep_resume(dcp, pm_dark_wake());
 	if (dcp_v27_early_held(dcp))
 		return dcp_v27_early_resume(dcp);
 

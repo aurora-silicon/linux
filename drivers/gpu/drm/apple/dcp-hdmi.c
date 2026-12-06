@@ -517,17 +517,16 @@ void dcp_hdmi_enable(struct apple_dcp *dcp)
 	}
 }
 
-/* Returns with no request in flight; later edges queue nothing. */
-void dcp_hdmi_disable(struct apple_dcp *dcp)
+/* The caller masked the HPD IRQ or disabled pulse tracking under hdmi->lock. */
+void dcp_hdmi_drain_pulse(struct apple_dcp *dcp)
 {
 	struct dcp_hdmi *hdmi = dcp->hdmi;
-	bool wait_irq = false;
+	bool wait_irq;
 
 	if (!hdmi)
 		return;
 
 	scoped_guard(spinlock_irqsave, &hdmi->lock) {
-		hdmi->enabled = false;
 		hdmi->falling_ns = 0;
 		hdmi->claimed_ns = 0;
 		hdmi->late_rising = false;
@@ -539,6 +538,19 @@ void dcp_hdmi_disable(struct apple_dcp *dcp)
 	}
 	if (wait_irq && dcp->hdmi_hpd_irq > 0)
 		synchronize_irq(dcp->hdmi_hpd_irq);
+}
+
+/* Returns with no request in flight; later edges queue nothing. */
+void dcp_hdmi_disable(struct apple_dcp *dcp)
+{
+	struct dcp_hdmi *hdmi = dcp->hdmi;
+
+	if (!hdmi)
+		return;
+
+	scoped_guard(spinlock_irqsave, &hdmi->lock)
+		hdmi->enabled = false;
+	dcp_hdmi_drain_pulse(dcp);
 	disable_delayed_work_sync(&hdmi->work);
 	/* An unplug still held stays unreported: the connector keeps its state. */
 	disable_delayed_work_sync(&hdmi->unplug_work);
