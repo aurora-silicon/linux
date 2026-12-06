@@ -1831,7 +1831,7 @@ static void ave_t6001_build(struct kunit *test)
 	/* No per-boot word: the CRCs match as they are. */
 	KUNIT_EXPECT_EQ(test, pro->text_boot_word, 0U);
 	KUNIT_EXPECT_EQ(test, max->text_boot_word, 0U);
-	/* Both 22G74 builds share a probe profile. The later stub has its own. */
+	/* Both 22G74 builds use one start. The later stub has its own. */
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0xd0000, 0x128000),
 			    &ave_t6000);
 	KUNIT_ASSERT_NOT_NULL(test, ave_t6000.next_build);
@@ -1871,8 +1871,8 @@ static void ave_t6001_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_fw_text_id_crc(text, size, off, max->text_size,
 						 &crc), -ENODEV);
 
-	/* The M1 Max build can bind before its command path is qualified. */
-	KUNIT_EXPECT_NULL(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070),
+			    &ave_layout_6070_11_1);
 	KUNIT_EXPECT_NULL(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070 ^ 1));
 }
 
