@@ -405,8 +405,6 @@ pub(crate) struct GpuManager {
     crashed: AtomicBool,
     /// Set once the over-limit firmware-private garbage was reported as held.
     garbage_held: AtomicBool,
-    /// Arming state of the syncobj wait hint (`syncobj_wait_hint`).
-    wait_hint: crate::wait_hint::WaitHint,
     #[pin]
     alloc: Mutex<KernelAllocators>,
     io_mappings: KVec<mmu::KernelMapping>,
@@ -547,6 +545,11 @@ pub(crate) trait Gpu: Send + Sync {
     }
     /// Temporary capacity hint and validity in milliseconds for subsequent syncobj waits.
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Like [`Gpu::syncobj_wait_hint`], with the arming state kept per client: called once per
+    /// successful submission with the submitting client's state (see `crate::wait_hint`).
+    fn client_wait_hint(&self, _client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
         None
     }
     /// The VA range that user VMs may use (`vm_start..vm_end` of GET_PARAMS).
@@ -1240,7 +1243,6 @@ impl GpuManager::ver {
                 sleep_sealed: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 garbage_held: AtomicBool::new(false),
-                wait_hint: crate::wait_hint::WaitHint::new(),
                 event_manager,
                 stats: stats_snap.clone(),
                 raw_stats: raw_stats_snap.clone(),
@@ -1805,11 +1807,10 @@ impl Gpu for GpuManager::ver {
     /// clocks it like idle work: on G13/G14 a single client then spends more
     /// time waking, recording and submitting than the GPU spends executing.
     /// Give the blocking syncobj waits of a client that submits back to back
-    /// an expiring capacity hint (see `wait_hint`). The hint changes no task
-    /// attribute or affinity.
-    fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
-        // Called once per successful submission (`file.rs`).
-        self.wait_hint.after_submit()
+    /// an expiring capacity hint (see `wait_hint`), armed by that client's own
+    /// submissions. The hint changes no task attribute or affinity.
+    fn client_wait_hint(&self, client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
+        client.after_submit()
     }
 
     fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> {

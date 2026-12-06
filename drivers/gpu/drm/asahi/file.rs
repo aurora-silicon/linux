@@ -454,6 +454,8 @@ pub(crate) struct File {
     stats: Option<Arc<crate::stats::StatsSnapshot>>,
     /// An exiting task's close of this file began ([`File::close_on_exit`]).
     drained: AtomicBool,
+    /// This client's syncobj wait hint arming state ([`gpu::Gpu::client_wait_hint`]).
+    wait_hint: crate::wait_hint::WaitHint,
 }
 
 /// Convenience type alias for our DRM `File` type.
@@ -568,6 +570,7 @@ impl File {
                 addr_of_mut!((*slot).params_size).write(core::sync::atomic::AtomicU64::new(0));
                 addr_of_mut!((*slot).stats).write(stats);
                 addr_of_mut!((*slot).drained).write(AtomicBool::new(false));
+                addr_of_mut!((*slot).wait_hint).write(crate::wait_hint::WaitHint::new());
                 Ok(())
             })
         }
@@ -2001,7 +2004,10 @@ impl File {
         drop(guard);
 
         if ret.is_ok() {
-            if let Some((util_min, duration_ms)) = gpu.syncobj_wait_hint() {
+            if let Some((util_min, duration_ms)) = gpu
+                .client_wait_hint(&file.inner().wait_hint)
+                .or_else(|| gpu.syncobj_wait_hint())
+            {
                 file.set_syncobj_wait_hint(util_min, duration_ms);
             }
         }

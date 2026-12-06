@@ -9,7 +9,8 @@
 //!
 //! The hint is given the way the G16 and G17 backends give it: only after [`STREAK_ON`]
 //! submissions that each followed the previous one within [`GAP_NS`], and for [`LINGER_NS`]
-//! after the last of them. Paced clients, such as a compositor at 60 or 120 Hz, never arm it.
+//! after the last of them. Each client (DRM file) keeps its own arming state, so paced clients,
+//! such as a compositor at 60 or 120 Hz, never arm it, alone or interleaved with each other.
 //!
 //! The floor is half of the capacity scale, capped at the capacity of the smallest CPU. A floor
 //! that fits on every core raises the clock of the core the waiter wakes on and never moves the
@@ -35,7 +36,7 @@ extern "C" {
     fn asahi_min_cpu_capacity() -> u32;
 }
 
-/// The arming state of a device's syncobj wait hint.
+/// The arming state of one client's syncobj wait hint.
 pub(crate) struct WaitHint {
     /// Monotonic time (ns) of the last successful submission.
     last_ns: AtomicU64,
@@ -58,7 +59,9 @@ impl WaitHint {
     /// (`util_min`, validity in ms) to give the submitting client, if armed.
     fn note_submit(&self, now_ns: u64, smallest_capacity: u32) -> Option<(u32, u32)> {
         let prev = self.last_ns.swap(now_ns, Ordering::Relaxed);
-        if prev != 0 && now_ns.wrapping_sub(prev) <= GAP_NS {
+        // Two threads of one client may swap in their times out of order: count that as back to
+        // back rather than as a gap.
+        if prev != 0 && now_ns.saturating_sub(prev) <= GAP_NS {
             let streak = self
                 .streak
                 .fetch_add(1, Ordering::Relaxed)
@@ -153,6 +156,29 @@ mod tests {
             None
         );
         assert!(run(&h, later + GAP_NS + 1 + 7 * MS, MS, 2, M1_SMALLEST).is_some());
+    }
+
+    #[test]
+    fn interleaved_paced_clients_never_arm_it() {
+        // Three clients at about 120 Hz, staggered by 2.8 ms: together they submit every 2.8 ms,
+        // but each keeps its own state and none is back to back.
+        let clients = [WaitHint::new(), WaitHint::new(), WaitHint::new()];
+        let period = 8_400_000;
+        for i in 0..1000u64 {
+            for (n, c) in clients.iter().enumerate() {
+                let t = 1 + i * period + n as u64 * 2_800_000;
+                assert_eq!(c.note_submit(t, M1_SMALLEST), None);
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_order_times_count_as_back_to_back() {
+        let h = WaitHint::new();
+        assert_eq!(run(&h, 10 * MS, MS, STREAK_ON - 1, M1_SMALLEST), None);
+        // A concurrent submission that read the clock before the last one swaps in after it.
+        let last = 10 * MS + u64::from(STREAK_ON - 2) * MS;
+        assert!(h.note_submit(last - 500_000, M1_SMALLEST).is_some());
     }
 
     #[test]
