@@ -146,15 +146,24 @@ static void die_test_sensor(struct macsmc_hwmon_sensor *sensor, smc_key key)
 /* A GPU key below its no-data threshold is left out of the SoC die zone. */
 static void macsmc_hwmon_test_die_skips_no_data(struct kunit *test)
 {
-	struct apple_smc smc = {};
-	struct macsmc_hwmon_sensor sensors[3] = {};
-	struct macsmc_hwmon hwmon = {
-		.smc = &smc,
-		.temp = { .sensors = sensors, .count = 3 },
-	};
+	struct {
+		struct apple_smc smc;
+		struct macsmc_hwmon_sensor sensors[3];
+		struct macsmc_hwmon hwmon;
+	} *ctx;
+	struct macsmc_hwmon_sensor *sensors;
+	struct macsmc_hwmon *hwmon;
 	int temp = 0;
 
-	mutex_init(&hwmon.die_lock);
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	sensors = ctx->sensors;
+	hwmon = &ctx->hwmon;
+	hwmon->smc = &ctx->smc;
+	hwmon->temp.sensors = sensors;
+	hwmon->temp.count = 3;
+
+	mutex_init(&hwmon->die_lock);
 	die_test_sensor(&sensors[0], SMC_KEY(Tg0f));
 	sensors[0].has_no_data_below = true;
 	sensors[0].no_data_below = 10000;
@@ -164,18 +173,18 @@ static void macsmc_hwmon_test_die_skips_no_data(struct kunit *test)
 
 	/* GPU off: the placeholder neither fails the zone nor counts. */
 	die_test_gpu = DIE_TEST_F4_607;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(hwmon, &temp), 0);
 	KUNIT_EXPECT_EQ(test, temp, 45500);
 
 	/* GPU on and hottest: it counts. */
 	die_test_gpu = DIE_TEST_F50;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&hwmon, &temp), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(hwmon, &temp), 0);
 	KUNIT_EXPECT_EQ(test, temp, 50000);
 
 	/* Only powered-down sensors: no data. */
-	hwmon.temp.count = 1;
+	hwmon->temp.count = 1;
 	die_test_gpu = DIE_TEST_F4_607;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(&hwmon, &temp), -ENODATA);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_die_hottest(hwmon, &temp), -ENODATA);
 }
 
 /*

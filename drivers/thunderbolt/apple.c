@@ -92,6 +92,7 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/of.h>
+#include <linux/soc/apple/t8132.h>
 #include <linux/of_address.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>

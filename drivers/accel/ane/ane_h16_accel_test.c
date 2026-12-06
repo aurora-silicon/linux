@@ -389,6 +389,7 @@ static void ane_h16_accel_sysfs_test(struct kunit *test)
 	char *buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
 	struct kernfs_node *kn;
 	struct ane_h16_sysfs *sys;
+	u64 end_ns = 3000;
 	u64 ticket;
 
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
@@ -406,7 +407,8 @@ static void ane_h16_accel_sysfs_test(struct kunit *test)
 	sysfs_put(kn);
 
 	ticket = ane_stats_begin(&s->sysfs_ctrs, &s->sysfs_ring, 1000, 1);
-	ane_stats_complete(&s->sysfs_ctrs, &s->sysfs_ring, ticket, 3000, -ETIMEDOUT, 0);
+	ane_stats_complete(&s->sysfs_ctrs, &s->sysfs_ring, ticket, READ_ONCE(end_ns),
+			   -ETIMEDOUT, 0);
 	KUNIT_EXPECT_GT(test, ane_h16_stats_show(dev, &sys->stats, buf), 0);
 	KUNIT_EXPECT_STREQ(test, buf, "busy_ns 2000\njobs 1\n");
 	KUNIT_EXPECT_EQ(test, ane_h16_wedged_show(dev, &sys->wedged, buf), 2);

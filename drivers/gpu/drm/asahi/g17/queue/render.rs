@@ -128,6 +128,24 @@ pub(crate) trait Host {
         commit: impl FnOnce() -> Result,
         late_tiling: impl FnOnce(),
     ) -> Result<[u32; 2]>;
+    /// Advances an installed M5 render pair directly through the host command
+    /// port, then confirms the GPU stayed powered and `previous_published`
+    /// still had not completed on hardware after the host-port write reached
+    /// SGX. Returns `Ok(None)` when the host-only kick suffices (skipping the
+    /// outer work ring and mailbox doorbell), or `Ok(Some(next))` after
+    /// preparing the two reserved fallback outer work-ring slots (without
+    /// repeating the host-port write) when hardware may have drained or
+    /// power-gated mid-race.
+    fn advance_host_only_pair(
+        &mut self,
+        _priority: u8,
+        _fragment: &crate::g17::fw::channels::WorkSlot,
+        _tiling: &crate::g17::fw::channels::WorkSlot,
+        _previous_published: u64,
+        _commit: impl FnOnce() -> Result,
+    ) -> Result<Option<[u32; 2]>> {
+        Err(EINVAL)
+    }
     fn publish_configuration_pair(
         &mut self,
         priority: u8,
@@ -144,6 +162,12 @@ pub(crate) trait Host {
         next: [u32; 2],
     ) -> Result;
     fn notify_render(&mut self, priority: u8) -> Result;
+    /// Completes a host-only M5 render publication (submission-history
+    /// accounting and publication-lock release, without ringing the mailbox
+    /// doorbell).
+    fn finish_host_only_pair(&mut self) -> Result {
+        Ok(())
+    }
     fn note_submission(&mut self) -> Result;
     fn complete_render(
         &mut self,
@@ -1388,15 +1412,29 @@ impl Pair {
         let fragment_kick = fragment_kick.prepare_entry(&fragment_args)?;
         let memory = &mut *self.memory;
         // For a firmware that supports host-only kicks, an installed render
-        // pair with work in flight can use the host-port kick alone:
-        // another item-ring notification has no new configuration or lead
-        // command to publish. Keep the ordinary inner publication for the
-        // first command, a drained restart, a rebind, and a class change.
+        // pair with work in flight can use the host-port kick alone without
+        // writing another item-ring notification when no configuration or lead
+        // command is needed. Keep the ordinary inner publication for the first
+        // command, a drained restart, a rebind, and a class change.
         let sparse_inner = host_only_render_kicks
-            && self.active.front().is_some() && self.previous.is_none()
-            && self.registered == Some(policy.priority()) && !self.context_update
-            && !self.identity_update && !present.into_iter().any(|value| value)
+            && self.active.front().is_some()
+            && self.previous.is_none()
+            && self.registered == Some(policy.priority())
+            && !self.context_update
+            && !self.identity_update
+            && !present.into_iter().any(|value| value)
             && !leads.into_iter().any(|value| value);
+        // Capture the previous active pass's published ordinal before pushing
+        // the new Active entry so the host-only kick path can verify hardware
+        // fragment-stamp lag both immediately before and after submitting
+        // through the host command port.
+        let previous_published = sparse_inner
+            .then(|| {
+                self.active
+                    .back()
+                    .and_then(|back| back.ticket.ordinal.checked_add(1))
+            })
+            .flatten();
         let lanes = [
             publication::Lane::new(
                 &memory.graph,
@@ -1526,26 +1564,53 @@ impl Pair {
                 host.install_pair(&registration)?;
                 self.registered = Some(policy.priority());
             }
-            host.publish_outer_pair(
-                policy.priority(),
-                &fragment_slot,
-                &tiling_slot,
-                || {
-                    work.add_submitted_kicks(2)?;
-                    flist_submission.commit();
-                    pm_submission.commit();
-                    Ok(())
-                },
-                || match legacy_state {
-                    Some((event_slot, next_event, inner, next_inner)) => {
-                        lanes[0].publish_tiling(event_slot, next_event, inner, next_inner)
-                    }
-                    None => {
-                        lanes[1].publish_kick();
-                        lanes[0].publish_kick();
-                    }
-                },
-            )
+            // When the previous active pass has not yet completed on hardware
+            // (its fragment stamp still lags `previous_published`), attempt the
+            // host-only command-port advance; `advance_host_only_pair` re-checks
+            // SGX power and the fragment stamp after the MMIO write reaches SGX
+            // and falls back to preparing the reserved outer slots if hardware
+            // finished or gated during the window.
+            let try_host_only = previous_published.filter(|&published| {
+                host.stamps(qids)
+                    .ok()
+                    .is_some_and(|stamps| !retirement::stamp_covers(stamps[1], published))
+            });
+            if let Some(published) = try_host_only {
+                host.advance_host_only_pair(
+                    policy.priority(),
+                    &fragment_slot,
+                    &tiling_slot,
+                    published,
+                    || {
+                        work.add_submitted_kicks(2)?;
+                        flist_submission.commit();
+                        pm_submission.commit();
+                        Ok(())
+                    },
+                )
+            } else {
+                host.publish_outer_pair(
+                    policy.priority(),
+                    &fragment_slot,
+                    &tiling_slot,
+                    || {
+                        work.add_submitted_kicks(2)?;
+                        flist_submission.commit();
+                        pm_submission.commit();
+                        Ok(())
+                    },
+                    || match legacy_state {
+                        Some((event_slot, next_event, inner, next_inner)) => {
+                            lanes[0].publish_tiling(event_slot, next_event, inner, next_inner)
+                        }
+                        None => {
+                            lanes[1].publish_kick();
+                            lanes[0].publish_kick();
+                        }
+                    },
+                )
+                .map(Some)
+            }
         })();
         let outer_next = match result {
             Ok(next) => {
@@ -1609,9 +1674,10 @@ impl Pair {
         }
         self.executed = scheduler;
         packet.context.mark_published();
+        let outer = outer_next.map(|next| (&fragment_slot, &tiling_slot, next));
         self.announce_publication(
             host,
-            (&fragment_slot, &tiling_slot, outer_next),
+            outer,
             lease.free_list_generation,
             policy.priority(),
             &packet,
@@ -1772,7 +1838,7 @@ impl Pair {
     fn announce_publication(
         &mut self,
         host: &mut impl Host,
-        (fragment_slot, tiling_slot, outer_next): (&WorkSlot, &WorkSlot, [u32; 2]),
+        outer: Option<(&WorkSlot, &WorkSlot, [u32; 2])>,
         free_list_generation: u64,
         priority: u8,
         packet: &Arc<Packet>,
@@ -1780,9 +1846,14 @@ impl Pair {
     ) -> Result {
         let publish = (|| {
             host.activate_render_pool(self.free_list.id(), free_list_generation)?;
-            host.publish_retained_pair(priority, fragment_slot, tiling_slot, outer_next)?;
-            self.active.back_mut().ok_or(EIO)?.outer_published = true;
-            host.notify_render(priority)?;
+            if let Some((fragment_slot, tiling_slot, outer_next)) = outer {
+                host.publish_retained_pair(priority, fragment_slot, tiling_slot, outer_next)?;
+                self.active.back_mut().ok_or(EIO)?.outer_published = true;
+                host.notify_render(priority)?;
+            } else {
+                self.active.back_mut().ok_or(EIO)?.outer_published = true;
+                host.finish_host_only_pair()?;
+            }
             crate::g17::trace::publish(
                 crate::g17::trace::RENDER,
                 self.qids()[1],
@@ -1969,10 +2040,12 @@ impl Pair {
     }
 
     /// Evidence for a group whose watchdog expired: whether the firmware consumed its ring
-    /// entries (the cursors) and whether its halves ran (the pass record, which the tiler and
-    /// fragment processing write). It separates work the firmware never picked up from work it
-    /// started and never finished, which the error alone does not say. The first few groups of a
-    /// boot report; the rest would repeat them.
+    /// entries (the cursors), whether its halves ran (the pass record, which the tiler and
+    /// fragment processing write), and whether its ioctl's work-state node drained, its outer
+    /// work-ring entry was published, and its free-list completed. It separates work the
+    /// firmware never picked up, work held behind another kick on the same work-state node,
+    /// and work it started or finished without stamping, which the error alone does not say.
+    /// The first few groups of a boot report; the rest would repeat them.
     pub(crate) fn report_timeout(&self, stamps: [u32; 2], state: u32) {
         /// Timeouts reported per boot: enough for every client of a parallel batch; the rest repeat them.
         const REPORTS: u32 = 8;
@@ -2000,8 +2073,18 @@ impl Pair {
             );
             return;
         };
+        let work_state = match front
+            .packet
+            .completion
+            .work_state()
+            .and_then(|work| work.drained())
+        {
+            Ok(true) => "drained",
+            Ok(false) => "pending",
+            Err(_) => "unreadable",
+        };
         pr_warn!(
-            "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}\n",
+            "G17: render timeout slot {} ordinal {} qids {:?}: stamps [{:#x}, {:#x}], recovery state {}, pass [{:#x}, {:#x}], stages [{:#x}, {:#x}, {:#x}, {:#x}], tiler {:?}, fragment {:?}, job list {}, work state {}, outer {}, flist {}\n",
             self.slot,
             ordinal,
             self.qids(),
@@ -2016,7 +2099,10 @@ impl Pair {
             stages[3],
             snapshot.cursors[0],
             snapshot.cursors[1],
-            if snapshot.job_list_empty { "empty" } else { "not empty" }
+            if snapshot.job_list_empty { "empty" } else { "not empty" },
+            work_state,
+            if front.outer_published { "published" } else { "unpublished" },
+            if front.flist_completed { "done" } else { "pending" }
         );
     }
 

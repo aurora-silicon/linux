@@ -16,6 +16,52 @@ use core::ops::DerefMut;
 /// How many retired preemption buffers a queue keeps. Further ones are freed.
 pub(crate) const DEPTH: usize = 4;
 
+/// Maximum combined byte size of a retired render scene scratch set kept in the pool.
+/// Oversized high-resolution or multi-layer scenes are freed on retirement without closing the
+/// pool, bounding per-queue retained scene memory to `DEPTH * MAX_POOLED_SCENE_BYTES`.
+pub(crate) const MAX_POOLED_SCENE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Required byte lengths of the GPU-mapped scratch buffers of a render scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SceneLayout {
+    pub(crate) user_buffer: usize,
+    pub(crate) tvb_heapmeta: usize,
+    pub(crate) tvb_tilemap: usize,
+    pub(crate) preempt_buf: usize,
+    pub(crate) clustering: Option<(usize, usize)>,
+}
+
+impl SceneLayout {
+    /// Total GPU-mapped bytes across all scratch buffers in this scene layout.
+    #[cfg(test)]
+    pub(crate) const fn total_bytes(&self) -> usize {
+        let mut total =
+            self.user_buffer + self.tvb_heapmeta + self.tvb_tilemap + self.preempt_buf;
+        if let Some((tilemaps, meta)) = self.clustering {
+            total += tilemaps + meta;
+        }
+        total
+    }
+}
+
+/// Policy decision for resizing an existing buffer slot in place.
+///
+/// If `slot` already has length `size`, leaves it untouched and returns `Ok(None)`. Otherwise
+/// allocates a fresh buffer of `size` bytes, swaps it into `slot`, and returns `Ok(Some(old))`
+/// so the caller can drop `old` outside locks.
+pub(crate) fn replace_if_resized<B, E>(
+    slot: &mut B,
+    size: usize,
+    len: impl Fn(&B) -> usize,
+    alloc: impl FnOnce(usize) -> Result<B, E>,
+) -> Result<Option<B>, E> {
+    if len(slot) == size {
+        return Ok(None);
+    }
+    let fresh = alloc(size)?;
+    Ok(Some(core::mem::replace(slot, fresh)))
+}
+
 /// A buffer that can be restored to its freshly allocated state.
 pub(crate) trait Scrub {
     /// Zeroes the buffer and resets any per-command state.
@@ -102,6 +148,25 @@ where
     // The pool may have filled up or closed meanwhile.
     let rejected = lock().put(item);
     drop(rejected);
+}
+
+/// Like [`give_back`], except a completed buffer with `keep == false` (for example an oversized
+/// render scene) is freed without scrubbing and without closing the pool. Failed commands still
+/// close the pool regardless of `keep`.
+pub(crate) fn give_back_if<T, const N: usize, G>(
+    lock: impl Fn() -> G,
+    item: T,
+    outcome: Outcome,
+    keep: bool,
+) where
+    T: Scrub,
+    G: DerefMut<Target = Recycler<T, N>>,
+{
+    if outcome == Outcome::Completed && !keep {
+        drop(item);
+        return;
+    }
+    give_back(lock, item, outcome);
 }
 
 #[cfg(test)]
@@ -268,5 +333,97 @@ mod tests {
         pool.borrow_mut().put(NoScrub);
         give_back(|| pool.borrow_mut(), NoScrub, Outcome::Completed);
         give_back(|| pool.borrow_mut(), NoScrub, Outcome::Failed);
+    }
+
+    #[test]
+    fn oversized_completed_buffer_is_freed_without_scrub_or_closing_pool() {
+        struct NoScrub {
+            freed: Rc<Cell<u32>>,
+        }
+        impl Scrub for NoScrub {
+            fn scrub(&mut self) {
+                panic!("scrubbed an oversized buffer that will not be pooled");
+            }
+        }
+        impl Drop for NoScrub {
+            fn drop(&mut self) {
+                self.freed.set(self.freed.get() + 1);
+            }
+        }
+        let freed = Rc::new(Cell::new(0));
+        let pool = std::cell::RefCell::new(Recycler::<NoScrub, DEPTH>::new());
+        give_back_if(
+            || pool.borrow_mut(),
+            NoScrub {
+                freed: freed.clone(),
+            },
+            Outcome::Completed,
+            false,
+        );
+        assert_eq!(freed.get(), 1);
+        assert!(pool.borrow().has_room());
+        assert!(pool.borrow_mut().take().is_none());
+    }
+
+    #[test]
+    fn oversized_failed_buffer_still_closes_pool() {
+        let freed = Rc::new(Cell::new(0));
+        let pool = Pool::new();
+        pool.give(Buf::new(0, &freed), Outcome::Completed);
+        give_back_if(
+            || pool.lock(),
+            Buf::new(1, &freed).dirty(),
+            Outcome::Failed,
+            false,
+        );
+        assert_eq!(freed.get(), 2);
+        assert!(pool.take().is_none());
+        pool.give(Buf::new(2, &freed), Outcome::Completed);
+        assert_eq!(freed.get(), 3);
+    }
+
+    #[test]
+    fn scene_layout_total_bytes_and_reuse_buf() {
+        let single = SceneLayout {
+            user_buffer: 0x80,
+            tvb_heapmeta: 0x200,
+            tvb_tilemap: 0x500,
+            preempt_buf: 0x7e0,
+            clustering: None,
+        };
+        assert_eq!(single.total_bytes(), 0x80 + 0x200 + 0x500 + 0x7e0);
+
+        let multi = SceneLayout {
+            user_buffer: 0x10080,
+            tvb_heapmeta: 0x200,
+            tvb_tilemap: 0x500,
+            preempt_buf: 0x7e0,
+            clustering: Some((0x5000, 0x1d80)),
+        };
+        assert_eq!(
+            multi.total_bytes(),
+            0x10080 + 0x200 + 0x500 + 0x7e0 + 0x5000 + 0x1d80
+        );
+        assert!(multi.total_bytes() <= MAX_POOLED_SCENE_BYTES);
+
+        let mut allocs = 0usize;
+        let mut slot = vec![0u8; 64];
+        let old = replace_if_resized(&mut slot, 64, Vec::len, |n| -> Result<Vec<u8>, ()> {
+            allocs += 1;
+            Ok(vec![0u8; n])
+        })
+        .unwrap();
+        assert_eq!(allocs, 0);
+        assert_eq!(slot.len(), 64);
+        assert!(old.is_none());
+
+        let replaced = replace_if_resized(&mut slot, 128, Vec::len, |n| -> Result<Vec<u8>, ()> {
+            allocs += 1;
+            Ok(vec![0u8; n])
+        })
+        .unwrap();
+        assert_eq!(allocs, 1);
+        assert_eq!(slot.len(), 128);
+        assert_eq!(replaced.unwrap().len(), 64);
     }
 }

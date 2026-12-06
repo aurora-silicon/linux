@@ -1194,6 +1194,10 @@ mod tests {
             "fail_render_packet must exit on retired_held(p1) without a second timeout report: {:?}", warns);
         assert!(warns[0].contains("render timeout slot 5 ordinal 11"),
             "real report_timeout must inspect unretired ordinal 11, got: {:?}", warns);
+        assert!(warns[0].contains("work state pending"),
+            "real report_timeout must log undrained work state, got: {:?}", warns);
+        assert!(warns[0].contains("outer published, flist pending"),
+            "real report_timeout must log outer_published and flist_completed, got: {:?}", warns);
 
         // p1 retired on its pass record; pair is NOT quarantined; p2 is untouched; VM NOT poisoned!
         assert_eq!(p1.completion.result(), Some(Ok([210, 210, 210, 300])));
@@ -1222,6 +1226,14 @@ mod tests {
         assert_eq!(p2.completion.result(), Some(Err(ETIMEDOUT)));
         assert_eq!(p1.completion.signal_count(), 1, "owed p1 keeps its Ok result");
         assert_eq!(*status.recorded.borrow(), vec![ETIMEDOUT]);
+        let warns = take_warns();
+        assert_eq!(warns.len(), 1, "p2 timeout must report once: {:?}", warns);
+        assert!(warns[0].contains("render timeout slot 5 ordinal 12"),
+            "p2 timeout must inspect ordinal 12, got: {:?}", warns);
+        assert!(warns[0].contains("work state drained"),
+            "p2 timeout must log drained work state, got: {:?}", warns);
+        assert!(warns[0].contains("outer published, flist pending"),
+            "p2 timeout must log outer/flist state, got: {:?}", warns);
     }
 
     #[test]

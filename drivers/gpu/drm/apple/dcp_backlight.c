@@ -470,8 +470,7 @@ void dcp_backlight_s2r_restore(struct apple_dcp *dcp)
 	 * state stayed in_flight for good and nothing was sent again (dark lid wake of 20:30,
 	 * "sent 0 ... dirty 1 in_flight 1"). The restarted firmware knows nothing of it.
 	 */
-	dcp->backlight.state.in_flight = false;
-	dcp->backlight.state.retries = 0;
+	dcp_bl_swap_reset(&dcp->backlight.state, &dcp->desktop->backlight);
 	dcp_bl_request(&dcp->backlight.state, bd->props.brightness, false, false);
 	dcp->backlight.state.dirty = true;
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
@@ -718,9 +717,7 @@ void dcp_backlight_desktop_power(struct apple_dcp *dcp, bool on)
 	if (!on)
 		dcp_backlight_stop(dcp);
 	spin_lock_irqsave(&dcp->backlight.lock, flags);
-	dcp->backlight.state.dpms_off = !on;
-	if (dcp->backlight.state.controlled)
-		dcp_bl_jump(&dcp->backlight.state);
+	dcp_bl_desktop_power(&dcp->backlight.state, on);
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
 }
 

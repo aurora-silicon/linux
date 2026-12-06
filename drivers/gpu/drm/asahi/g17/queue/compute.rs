@@ -205,8 +205,9 @@ impl Graph {
         // Keep the compute graph uncached: the firmware writes runtime state
         // into the queue record while the host rewrites its owner fields on
         // rebind (`Graph::set_owner`) and wraps the item ring. Firmware-cached
-        // G17 mappings are non-coherent with host writes and cannot be flushed,
-        // so dirty firmware lines would revert host updates. An installed
+        // G17 mappings are non-coherent with host writes and have no targeted
+        // flush (only a scheduler release flushes the firmware data cache), so
+        // dirty firmware lines would revert host updates. An installed
         // compute graph lives until firmware stop and does not need the reuse
         // pool.
         let mut graph = alloc.kernel(GRAPH_SIZE + mmu::UAT_PGSZ, page, prot, cpu)?;

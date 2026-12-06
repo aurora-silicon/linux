@@ -637,6 +637,8 @@
 				reg = <0>;
 				spi-max-frequency = <8000000>;
 				spi-cpha;
+				spi-cs-setup-delay-ns = <20>;
+				spi-cs-hold-delay-ns = <20>;
 				status = "disabled";
 			};
 		};
@@ -1405,6 +1407,7 @@
 			mboxes = <&mtp_mbox>;
 			iommus = <&mtp_dart 1>;
 			#helper-cells = <0>;
+			apple,rtkit-keep-running;
 
 			status = "disabled";
 		};

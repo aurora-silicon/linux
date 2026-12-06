@@ -21,7 +21,9 @@ struct apple_atcphy {
 	struct reset_controller_dev rcdev;
 	void *dev;
 	int lock, dp_link_rate;
-	bool swap_lanes, tunnel_clock_on, tunnel_saved, dp_only, pd_was_off;
+	bool swap_lanes, tunnel_clock_on, tunnel_attempted, tunnel_saved, dp_only, pd_was_off, pd_state_forgotten;
+	u32 tunnel_saved_regs[12];
+	u8 tunnel_dpin_rate[2];
 	unsigned int tunnel_rate, tunnel_users;
 	struct {
 		bool aux, pll;
@@ -237,9 +239,10 @@ static void atcphy_dp_stop_t8122(struct apple_atcphy *p)
 	assert(!p->dp_t8122.aux && !p->dp_t8122.pll);
 }
 
-static void atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
 {
 	assert(!p->hw->dp_t8122);
+	return 0;
 }
 
 static bool of_machine_is_compatible(const char *name)
@@ -268,9 +271,10 @@ static inline bool apple_t8132_usb_host_first(void)
 #define WRITE_ONCE(p, v) ((p) = (v))
 static void _atcphy_dwc3_reset_assert(struct apple_atcphy *p);
 static void atcphy_usb2_power_off(struct apple_atcphy *p);
-static void atcphy_restore_after_pd_off(struct apple_atcphy *p);
+static int atcphy_restore_after_pd_off(struct apple_atcphy *p);
 static int atcphy_power_off(struct apple_atcphy *p);
 static int atcphy_configure(struct apple_atcphy *p, enum atcphy_mode mode);
+static int atcphy_mux_check(const struct apple_atcphy *p, enum atcphy_mode mode);
 
 /* These units exercise older PHY generations. Never accept a T8132 or T8152 dispatch. */
 static int __attribute__((unused)) atcphy_configure_t8132(struct apple_atcphy *p, enum atcphy_mode mode)

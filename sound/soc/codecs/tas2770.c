@@ -80,7 +80,8 @@ static int tas2770_codec_suspend(struct snd_soc_component *component)
 	if (tas2770->sdz_gpio)
 		gpiod_set_value_cansleep(tas2770->sdz_gpio, 0);
 
-	regulator_disable(tas2770->sdz_reg);
+	if (tas2770->sdz_reg)
+		regulator_disable(tas2770->sdz_reg);
 
 	regcache_cache_only(tas2770->regmap, true);
 	regcache_mark_dirty(tas2770->regmap);
@@ -95,7 +96,7 @@ static int tas2770_codec_resume(struct snd_soc_component *component)
 	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(component);
 	int ret;
 
-	ret = regulator_enable(tas2770->sdz_reg);
+	ret = tas2770->sdz_reg ? regulator_enable(tas2770->sdz_reg) : 0;
 
 	if (ret) {
 		dev_err(tas2770->dev, "Failed to enable regulator\n");
@@ -744,7 +745,7 @@ static int tas2770_codec_probe(struct snd_soc_component *component)
 
 	tas2770->component = component;
 
-	ret = regulator_enable(tas2770->sdz_reg);
+	ret = tas2770->sdz_reg ? regulator_enable(tas2770->sdz_reg) : 0;
 	if (ret != 0) {
 		dev_err(tas2770->dev, "Failed to enable regulator: %d\n", ret);
 		return ret;
@@ -781,7 +782,8 @@ static void tas2770_codec_remove(struct snd_soc_component *component)
 {
 	struct tas2770_priv *tas2770 = snd_soc_component_get_drvdata(component);
 
-	regulator_disable(tas2770->sdz_reg);
+	if (tas2770->sdz_reg)
+		regulator_disable(tas2770->sdz_reg);
 }
 
 static DECLARE_TLV_DB_SCALE(tas2770_digital_tlv, 1100, 50, 0);
@@ -926,10 +928,19 @@ static int tas2770_parse_dt(struct device *dev, struct tas2770_priv *tas2770)
 	if (rc)
 		tas2770->pdm_slot = -1;
 
-	tas2770->sdz_reg = devm_regulator_get(dev, "SDZ");
-	if (IS_ERR(tas2770->sdz_reg))
-		return dev_err_probe(dev, PTR_ERR(tas2770->sdz_reg),
-				     "Failed to get SDZ supply\n");
+	/*
+	 * The SDZ supply is optional: Apple M1 boards drive SDZ from a shared
+	 * GPIO (shutdown-gpios) rather than a regulator, and the binding does
+	 * not require SDZ-supply. A dummy regulator in its place does nothing
+	 * but warn on every probe attempt.
+	 */
+	tas2770->sdz_reg = devm_regulator_get_optional(dev, "SDZ");
+	if (IS_ERR(tas2770->sdz_reg)) {
+		if (PTR_ERR(tas2770->sdz_reg) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(tas2770->sdz_reg),
+					     "Failed to get SDZ supply\n");
+		tas2770->sdz_reg = NULL;
+	}
 
 	tas2770->sdz_gpio = devm_gpiod_get_optional(dev, "shutdown", GPIOD_OUT_LOW);
 	if (IS_ERR(tas2770->sdz_gpio)) {

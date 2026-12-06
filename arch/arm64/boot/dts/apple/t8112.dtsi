@@ -31,9 +31,16 @@
 		rtc1 = &pmu_rtc;
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and, where the
+	 * machine has one, its package power target from the ADT (pmgr/clpc
+	 * cpu-low-power-frequency-max and pkg-lpm-power-target).
+	 */
 	clpc: performance-controller {
 		compatible = "apple,t8112-clpc", "apple,clpc";
 		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
 	};
 
 	cpus {
@@ -569,6 +576,7 @@
 				<0x2 0x4000000 0 0x1000000>;
 			reg-names = "asc", "sgx";
 			mboxes = <&agx_mbox>;
+			apple,clpc = <&clpc>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_gfx>;
 			#else
@@ -1955,9 +1963,10 @@
 			reg = <0x2 0x69080000 0x0 0x10000>,
 				<0x2 0x69090000 0x0 0x10000>,
 				<0x2 0x690a0000 0x0 0x4000>,
-				<0x2 0x69100000 0x0 0x10000>;
-			reg-names = "code", "sram", "mbox", "ctrl";
-			iommus = <&avd_dart 0>;
+				<0x2 0x69100000 0x0 0x10000>,
+				<0x2 0x69070000 0x0 0x4000>;
+			reg-names = "code", "sram", "mbox", "ctrl", "piodma";
+			iommus = <&avd_dart 0>, <&avd_dart 1>;
 			dma-coherent;
 		};
 

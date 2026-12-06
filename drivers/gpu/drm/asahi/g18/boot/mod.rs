@@ -943,7 +943,7 @@ impl G18RoleState {
                 } else {
                     let length = (declared.min(CRASHLOG_MAX_BYTES) + 3) & !3;
                     let length = length.min(size - offset);
-                    match KVVec::from_elem(0u8, length, GFP_KERNEL) {
+                    match KVVec::from_elem(0u8, length, GFP_NOWAIT) {
                         Ok(mut bytes) => {
                             if map.copy(offset, &mut bytes).is_ok() {
                                 dev_err!(dev, "G18_CRASHLOG {} found at {}+{:#x} (PA {:#x})\n",

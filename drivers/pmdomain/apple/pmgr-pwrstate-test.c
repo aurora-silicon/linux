@@ -3,6 +3,7 @@
  * Included by pmgr-pwrstate.c: power transitions and apple,no-auto-pm.
  * The emulated register can delay or withhold the parent and actual ACKs.
  */
+#include <linux/ktime.h>
 #include <kunit/device.h>
 #include <kunit/test.h>
 
@@ -12,6 +13,10 @@ struct pmgr_ps_test_reg {
 	bool write_error;	/* regmap_write returns -EIO */
 	unsigned int active_reads;	/* reads before a delayed power-on ACK */
 	unsigned int parent_reads;	/* reads before the parent becomes available */
+	unsigned int active_delay_us;	/* elapsed us before a delayed power-on ACK */
+	unsigned int parent_delay_us;	/* elapsed us before the parent becomes available */
+	ktime_t active_start;
+	ktime_t parent_start;
 	bool parent_stuck;
 	bool parent_read_error;
 	unsigned int busy_writes;
@@ -35,12 +40,32 @@ static int pmgr_ps_test_read(void *ctx, unsigned int reg, unsigned int *val)
 		goto out;
 	if (r->parent_read_error)
 		return -EIO;
-	if (!r->parent_stuck && r->parent_reads && !--r->parent_reads)
-		r->val &= ~APPLE_PMGR_BUSY;
-	if (!r->stuck && !(r->val & APPLE_PMGR_BUSY) &&
-	    (!r->active_reads || !--r->active_reads)) {
-		r->val &= ~APPLE_PMGR_PS_ACTUAL;
-		r->val |= FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_ACTIVE);
+	if (!r->parent_stuck) {
+		if (r->parent_delay_us &&
+		    ktime_us_delta(ktime_get(), r->parent_start) >= r->parent_delay_us) {
+			r->parent_delay_us = 0;
+			r->val &= ~APPLE_PMGR_BUSY;
+			if (r->active_delay_us)
+				r->active_start = ktime_get();
+		} else if (r->parent_reads && !--r->parent_reads) {
+			r->val &= ~APPLE_PMGR_BUSY;
+		}
+	}
+	if (!r->stuck && !(r->val & APPLE_PMGR_BUSY)) {
+		bool ready = false;
+
+		if (r->active_delay_us) {
+			if (ktime_us_delta(ktime_get(), r->active_start) >= r->active_delay_us) {
+				r->active_delay_us = 0;
+				ready = true;
+			}
+		} else if (!r->active_reads || !--r->active_reads) {
+			ready = true;
+		}
+		if (ready) {
+			r->val &= ~APPLE_PMGR_PS_ACTUAL;
+			r->val |= FIELD_PREP(APPLE_PMGR_PS_ACTUAL, APPLE_PMGR_PS_ACTIVE);
+		}
 	}
 out:
 	*val = r->val;
@@ -74,10 +99,17 @@ static int pmgr_ps_test_write(void *ctx, unsigned int reg, unsigned int val)
 			 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, actual);
 		return 0;
 	}
-	if (FIELD_GET(APPLE_PMGR_PS_TARGET, val) == APPLE_PMGR_PS_ACTIVE &&
-	    (r->parent_stuck || r->parent_reads))
-		parent = APPLE_PMGR_BUSY;
-	actual = r->stuck || r->active_reads || parent ?
+	if (FIELD_GET(APPLE_PMGR_PS_TARGET, val) == APPLE_PMGR_PS_ACTIVE) {
+		if (r->parent_delay_us)
+			r->parent_start = ktime_get();
+		if (r->active_delay_us)
+			r->active_start = ktime_get();
+		if (r->parent_stuck || r->parent_reads || r->parent_delay_us)
+			parent = APPLE_PMGR_BUSY;
+	}
+	actual = r->stuck || r->active_reads ||
+		 (FIELD_GET(APPLE_PMGR_PS_TARGET, val) == APPLE_PMGR_PS_ACTIVE &&
+		  r->active_delay_us) || parent ?
 		 FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val) : FIELD_GET(APPLE_PMGR_PS_TARGET, val);
 
 	if (val & APPLE_PMGR_BUSY)
@@ -196,7 +228,7 @@ static void pmgr_ps_power_on_fails_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, r->auto_writes, 0U);
 }
 
-/* Only the missing-parent phase gets more than 100 us, followed by an actual ACK. */
+/* Only the missing-parent phase gets more than APPLE_PMGR_PS_SET_TIMEOUT. */
 static void pmgr_ps_power_on_parent_delayed_test(struct kunit *test)
 {
 	struct pmgr_ps_test_reg *r;
@@ -204,17 +236,17 @@ static void pmgr_ps_power_on_parent_delayed_test(struct kunit *test)
 
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_CLKGATE, false, &r);
 	ps->wait_parent = true;
-	r->parent_reads = 250;
+	r->parent_delay_us = APPLE_PMGR_PS_SET_TIMEOUT + 1000;
 	r->active_reads = 2;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
 	KUNIT_EXPECT_EQ(test, r->active_reads, 0U);
-	KUNIT_EXPECT_EQ(test, r->parent_reads, 0U);
+	KUNIT_EXPECT_EQ(test, r->parent_delay_us, 0U);
 	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val), APPLE_PMGR_PS_ACTIVE);
 	KUNIT_EXPECT_EQ(test, r->auto_writes, 1U);
 	KUNIT_EXPECT_EQ(test, r->busy_writes, 0U);
 }
 
-/* Ordinary domains retain the 100 us budget, even with a missing parent. */
+/* Ordinary domains retain the APPLE_PMGR_PS_SET_TIMEOUT budget, even with a missing parent. */
 static void pmgr_ps_power_on_other_domain_test(struct kunit *test)
 {
 	struct pmgr_ps_test_reg *r;
@@ -222,9 +254,9 @@ static void pmgr_ps_power_on_other_domain_test(struct kunit *test)
 
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_CLKGATE, true, &r);
 	ps->system_sleep = true;
-	r->parent_reads = 1000;
+	r->parent_delay_us = APPLE_PMGR_PS_SET_TIMEOUT + 1000;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
-	KUNIT_EXPECT_GT(test, r->parent_reads, 0U);
+	KUNIT_EXPECT_GT(test, r->parent_delay_us, 0U);
 }
 
 /* With no missing parent, even GFX must acknowledge within the usual budget. */
@@ -236,9 +268,36 @@ static void pmgr_ps_power_on_actual_delayed_test(struct kunit *test)
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_CLKGATE, true, &r);
 	ps->wait_parent = true;
 	ps->system_sleep = true;
-	r->active_reads = 1000;
+	r->active_delay_us = APPLE_PMGR_PS_SET_TIMEOUT + 1000;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
-	KUNIT_EXPECT_GT(test, r->active_reads, 0U);
+	KUNIT_EXPECT_GT(test, r->active_delay_us, 0U);
+}
+
+/*
+ * A slow-ramping domain (e.g. ps_ane_base after deep sleep, 1-2 ms) completes
+ * cleanly within APPLE_PMGR_PS_SET_TIMEOUT both at runtime and during resume.
+ */
+static void pmgr_ps_power_on_slow_actual_test(struct kunit *test)
+{
+	struct pmgr_ps_test_reg *r;
+	struct apple_pmgr_ps *ps;
+	bool system_sleep;
+
+	for (system_sleep = false; ; system_sleep = true) {
+		ps = pmgr_ps_test_named_domain(test,
+					       system_sleep ? "apple-pmgr-ps-slow-sleep"
+							    : "apple-pmgr-ps-slow-runtime",
+					       APPLE_PMGR_PS_PWRGATE, false, &r);
+		ps->system_sleep = system_sleep;
+		r->active_delay_us = 2000;
+		KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), 0);
+		KUNIT_EXPECT_EQ(test, r->active_delay_us, 0U);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_PMGR_PS_ACTUAL, r->val),
+				APPLE_PMGR_PS_ACTIVE);
+		KUNIT_EXPECT_EQ(test, r->auto_writes, 1U);
+		if (system_sleep)
+			break;
+	}
 }
 
 /* An unavailable parent is a bounded failure, including during noirq resume. */
@@ -834,6 +893,217 @@ static void pmgr_ps_consumer_chain_plain_parent_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_pmgr_ps_consumer_is_off(dev));
 	KUNIT_ASSERT_EQ(test, apple_pmgr_ps_consumer_on(dev), 0);
 	pmgr_ps_test_expect_log(test, b, on, ARRAY_SIZE(on));
+}
+
+struct pmgr_ps_test_genpd_cleanup {
+	struct device_node *np;
+	struct generic_pm_domain *genpd;
+	bool provider;
+	bool active;
+};
+
+static void pmgr_ps_test_genpd_cleanup_action(void *data)
+{
+	struct pmgr_ps_test_genpd_cleanup *c = data;
+
+	if (!c->active)
+		return;
+	if (c->provider)
+		of_genpd_del_provider(c->np);
+	WARN_ON(pm_genpd_remove(c->genpd));
+	c->active = false;
+}
+
+static void pmgr_ps_test_pdev_unregister(void *data)
+{
+	platform_device_unregister(data);
+}
+
+static struct generic_pm_domain *pmgr_ps_test_register_parent(struct kunit *test,
+							      struct device_node *np,
+							      const char *name,
+							      bool is_off)
+{
+	struct generic_pm_domain *pd;
+	struct pmgr_ps_test_genpd_cleanup *c;
+
+	pd = kunit_kzalloc(test, sizeof(*pd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pd);
+	pd->name = kunit_kstrdup(test, name, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pd->name);
+	pd->flags = GENPD_FLAG_IRQ_SAFE;
+	/* Keep on-at-boot test parents on; no consumer probes, so sync_state would power them off. */
+	if (!is_off)
+		pd->flags |= GENPD_FLAG_NO_SYNC_STATE;
+	KUNIT_ASSERT_EQ(test, pm_genpd_init(pd, NULL, is_off), 0);
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	c->np = np;
+	c->genpd = pd;
+	c->active = true;
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_genpd_cleanup_action,
+							c), 0);
+	KUNIT_ASSERT_EQ(test, of_genpd_add_provider_simple(np, pd), 0);
+	c->provider = true;
+	return pd;
+}
+
+static struct platform_device *pmgr_ps_test_probe_pdev(struct kunit *test,
+						       struct device_node *child)
+{
+	struct platform_device *pdev;
+	int ret;
+
+	pdev = platform_device_alloc("kunit-apple-pmgr-probe", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	platform_device_set_of_node(pdev, child);
+	ret = device_set_driver_override(&pdev->dev, "kunit-none");
+	ret = ret ?: platform_device_add(pdev);
+	if (ret)
+		platform_device_put(pdev);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pmgr_ps_test_pdev_unregister, pdev),
+			0);
+	return pdev;
+}
+
+/*
+ * Real probe with a disabled parent in power-domains fails closed with
+ * -ENODEV, performs zero hardware writes, and never registers a genpd
+ * provider.
+ */
+static void pmgr_ps_probe_disabled_parent_test(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *pmgr, *p0, *p1, *child;
+	struct pmgr_ps_test_cs *tree, *links;
+	struct pmgr_ps_test_reg *r;
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps;
+	struct of_changeset *cs;
+	struct regmap *regmap;
+	u32 reg_prop[2] = { 0x100, 4 };
+	u32 phandles[2];
+	char name[48];
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-apple-pmgr-dis-%d", atomic_inc_return(&instance));
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	pmgr = pmgr_ps_test_node(test, cs, box, "power-management");
+	p0 = pmgr_ps_test_node(test, cs, pmgr, "power-controller@100");
+	p1 = pmgr_ps_test_node(test, cs, pmgr, "power-controller@108");
+	child = pmgr_ps_test_node(test, cs, pmgr, "power-controller@110");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, p1, "status", "disabled"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, child, "compatible",
+							   "apple,pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, child, "label", name), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, child, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, child, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, child, "apple,min-state", 4), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	p0->phandle = pmgr_ps_test_free_phandle(0x7fff1000);
+	p1->phandle = pmgr_ps_test_free_phandle(p0->phandle + 1);
+	phandles[0] = p0->phandle;
+	phandles[1] = p1->phandle;
+	cs = pmgr_ps_test_cs(test, &links);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, child, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	pmgr_ps_test_cs_apply(test, links);
+
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	pdev = pmgr_ps_test_probe_pdev(test, child);
+	regmap = devm_regmap_init(&pdev->dev, NULL, r, &pmgr_ps_test_regmap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, regmap);
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_probe_with_regmap(pdev, regmap), -ENODEV);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	ps = platform_get_drvdata(pdev);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	KUNIT_EXPECT_NULL(test, ps->genpd.provider);
+	KUNIT_EXPECT_NULL(test, ps->genpd.dev.p);
+}
+
+/*
+ * Real probe of an inactive multi-parent domain with one registered parent
+ * and one unregistered enabled parent returns -EPROBE_DEFER without writing
+ * hardware, touching the first parent, or ever calling
+ * of_genpd_add_provider_simple(). Both genpd.provider and genpd.dev.p stay
+ * NULL only if the provider was never added (of_genpd_del_provider() clears
+ * neither), so moving provider registration back above subdomain linking
+ * fails this test.
+ */
+static void pmgr_ps_probe_deferred_parent_test(struct kunit *test)
+{
+	static atomic_t instance = ATOMIC_INIT(0);
+	struct device_node *box, *pmgr, *p0, *p1, *child;
+	struct pmgr_ps_test_cs *tree, *links;
+	struct generic_pm_domain *p0_pd;
+	struct pmgr_ps_test_reg *r;
+	struct platform_device *pdev;
+	struct apple_pmgr_ps *ps;
+	struct of_changeset *cs;
+	struct regmap *regmap;
+	u32 reg_prop[2] = { 0x100, 4 };
+	u32 phandles[2];
+	char name[48], p0_name[56];
+
+	if (!of_root)
+		kunit_skip(test, "no device tree");
+
+	cs = pmgr_ps_test_cs(test, &tree);
+	snprintf(name, sizeof(name), "kunit-apple-pmgr-def-%d", atomic_inc_return(&instance));
+	snprintf(p0_name, sizeof(p0_name), "%s-p0", name);
+	box = pmgr_ps_test_node(test, cs, of_root, name);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, box, "status", "disabled"), 0);
+	pmgr = pmgr_ps_test_node(test, cs, box, "power-management");
+	p0 = pmgr_ps_test_node(test, cs, pmgr, "power-controller@200");
+	p1 = pmgr_ps_test_node(test, cs, pmgr, "power-controller@208");
+	child = pmgr_ps_test_node(test, cs, pmgr, "power-controller@210");
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p0, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, p1, "#power-domain-cells", 0), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, child, "compatible",
+							   "apple,pmgr-pwrstate"), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_string(cs, child, "label", name), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, child, "reg", reg_prop,
+							     ARRAY_SIZE(reg_prop)), 0);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32(cs, child, "#power-domain-cells", 0), 0);
+	pmgr_ps_test_cs_apply(test, tree);
+
+	p0->phandle = pmgr_ps_test_free_phandle(0x7fff2000);
+	p1->phandle = pmgr_ps_test_free_phandle(p0->phandle + 1);
+	phandles[0] = p0->phandle;
+	phandles[1] = p1->phandle;
+	cs = pmgr_ps_test_cs(test, &links);
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(cs, child, "power-domains",
+							     phandles, ARRAY_SIZE(phandles)), 0);
+	pmgr_ps_test_cs_apply(test, links);
+
+	p0_pd = pmgr_ps_test_register_parent(test, p0, p0_name, false);
+
+	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	pdev = pmgr_ps_test_probe_pdev(test, child);
+	regmap = devm_regmap_init(&pdev->dev, NULL, r, &pmgr_ps_test_regmap);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, regmap);
+
+	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_probe_with_regmap(pdev, regmap), -EPROBE_DEFER);
+	KUNIT_EXPECT_EQ(test, r->nwrites, 0U);
+	KUNIT_EXPECT_TRUE(test, list_empty(&p0_pd->parent_links));
+	KUNIT_EXPECT_EQ(test, atomic_read(&p0_pd->sd_count), 0);
+	ps = platform_get_drvdata(pdev);
+	KUNIT_ASSERT_NOT_NULL(test, ps);
+	KUNIT_EXPECT_NULL(test, ps->genpd.provider);
+	KUNIT_EXPECT_NULL(test, ps->genpd.dev.p);
 }
 #endif
 
@@ -1532,6 +1802,7 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_power_on_parent_delayed_test),
 	KUNIT_CASE(pmgr_ps_power_on_other_domain_test),
 	KUNIT_CASE(pmgr_ps_power_on_actual_delayed_test),
+	KUNIT_CASE(pmgr_ps_power_on_slow_actual_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_stuck_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_only_test),
 	KUNIT_CASE(pmgr_ps_power_on_parent_read_error_test),
@@ -1550,6 +1821,8 @@ static struct kunit_case pmgr_ps_test_cases[] = {
 	KUNIT_CASE(pmgr_ps_consumer_chain_disabled_parent_test),
 	KUNIT_CASE(pmgr_ps_consumer_chain_invalid_parent_test),
 	KUNIT_CASE(pmgr_ps_consumer_chain_plain_parent_test),
+	KUNIT_CASE(pmgr_ps_probe_disabled_parent_test),
+	KUNIT_CASE(pmgr_ps_probe_deferred_parent_test),
 #endif
 	KUNIT_CASE(pmgr_ps_reset_assert_deassert_test),
 	KUNIT_CASE(pmgr_ps_reset_keeps_flags_test),

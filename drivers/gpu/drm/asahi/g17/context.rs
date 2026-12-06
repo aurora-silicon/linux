@@ -45,13 +45,21 @@ struct QosState {
 /// held while any record names it, then fenced and reused oldest first.
 #[pin_data]
 pub(crate) struct QosIds {
+    waiters: Option<Arc<super::availability::Availability>>,
     #[pin]
     state: Mutex<QosState>,
 }
 impl QosIds {
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new() -> Result<Arc<Self>> {
+        Self::with_waiters(None)
+    }
+    pub(crate) fn with_waiters(
+        waiters: Option<Arc<super::availability::Availability>>,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
+                waiters,
                 state <- new_mutex!(
                     QosState { used: 3, released: 0, returns: [0; QOS_IDS], fences: [0; QOS_IDS], clock: 0 },
                     "G17 QoS IDs"
@@ -60,7 +68,11 @@ impl QosIds {
             GFP_KERNEL,
         )
     }
-    fn acquire(self: &Arc<Self>) -> Result<Arc<QosLease>> {
+    /// Whether at least one QoS ID is free, without reserving it.
+    pub(super) fn has_room(&self) -> bool {
+        self.state.lock().used != u128::MAX
+    }
+    pub(super) fn acquire(self: &Arc<Self>) -> Result<Arc<QosLease>> {
         let witnessed = super::channel::control_witnessed();
         let id = {
             let mut state = self.state.lock();
@@ -81,20 +93,41 @@ impl QosIds {
                 ids: self.clone(),
                 id: id as u8,
                 seen: AtomicBool::new(false),
+                returned: AtomicBool::new(false),
+                suppress_notify: AtomicBool::new(false),
             },
             GFP_KERNEL,
         )?)
     }
 }
 /// Held by the context and by every retained queue record that names it.
-struct QosLease {
+pub(super) struct QosLease {
     ids: Arc<QosIds>,
     id: u8,
     /// The firmware may have seen this ID.
     seen: AtomicBool,
+    /// The ID went back to the device's pool.
+    returned: AtomicBool,
+    /// Unpublished rollback: caller wakes via [`super::availability::Availability::notify_own`].
+    suppress_notify: AtomicBool,
 }
-impl Drop for QosLease {
-    fn drop(&mut self) {
+impl QosLease {
+    /// Gives back an unpublished QoS lease, waking other waiters without ending
+    /// the creator's own wait against `observed`.
+    pub(super) fn cancel(this: Arc<Self>, observed: u64) -> u64 {
+        let ids = this.ids.clone();
+        this.suppress_notify.store(true, Ordering::Release);
+        drop(this);
+        ids.waiters
+            .as_ref()
+            .map_or(observed, |waiters| waiters.notify_own(observed))
+    }
+
+    /// Gives the ID back, once: early ([`Context::release_unpublished`]) or on drop.
+    fn give_back(&self) {
+        if self.returned.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let fence = if self.seen.load(Ordering::Acquire) {
             super::channel::control_fence()
         } else {
@@ -107,6 +140,17 @@ impl Drop for QosLease {
         state.fences[id] = fence;
         state.used &= !(1u128 << id);
         state.released |= 1u128 << id;
+        drop(state);
+        if !self.suppress_notify.load(Ordering::Acquire) {
+            if let Some(waiters) = &self.ids.waiters {
+                waiters.notify();
+            }
+        }
+    }
+}
+impl Drop for QosLease {
+    fn drop(&mut self) {
+        self.give_back();
     }
 }
 
@@ -327,7 +371,7 @@ impl Context {
     pub(super) fn new(
         alloc: &Allocator<'_>,
         pool: &Arc<Pool>,
-        qos: &Arc<QosIds>,
+        qos: Arc<QosLease>,
         execution: Arc<ExecutionContext>,
         owner_pid: u32,
         policy: Policy,
@@ -338,7 +382,6 @@ impl Context {
     ) -> Result<Self> {
         let status = execution.vm().status().ok_or(EINVAL)?.clone();
         let hold = execution.hold(super::channel::control_fence)?;
-        let qos = qos.acquire()?;
         let exposure = Arc::new(Exposure::new(), GFP_KERNEL)?;
         // The scheduler and work-state pages sit in the upper half, which every execution
         // context includes. Only the firmware reads and writes them, and the host takes a
@@ -597,6 +640,19 @@ impl Context {
     /// Non-zero identity shared by contexts in the same `exec_share`, or `0` when unshared.
     pub(crate) fn execution_share_id(&self) -> u64 {
         self.share.as_ref().map_or(0, |share| share.id())
+    }
+    /// Its queue closed before the firmware saw this context, and nothing of the queue can
+    /// publish any more. Returns the finite identities no firmware record can name: the
+    /// execution identity, the QoS ID and an unused render identity. A published context
+    /// returns its own once its scheduler release is consumed. Either way they do not wait
+    /// for the context's last reference, which a cancelled job keeps until its inputs signal.
+    pub(crate) fn release_unpublished(&self) {
+        if self.is_published() {
+            return;
+        }
+        self.release_execution();
+        self.qos.give_back();
+        self.release_render_id();
     }
     /// `other` runs in this context's shared execution context.
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {
@@ -1241,6 +1297,30 @@ mod capacity_tests {
     }
 
     #[test]
+    fn an_id_given_back_early_is_given_back_once() {
+        let ids = QosIds::new().unwrap();
+        let (early, other) = (ids.acquire().unwrap(), ids.acquire().unwrap());
+        assert_eq!(ids.used(), 2);
+        early.give_back();
+        early.give_back();
+        assert_eq!(ids.used(), 1);
+        let clock = ids.state.lock().clock;
+        // Every free ID is taken while the early holder lives, its own again among them.
+        let mut rest = KVec::with_capacity(QOS_IDS - 3, GFP_KERNEL).unwrap();
+        for _ in 0..QOS_IDS - 3 {
+            rest.push(ids.acquire().unwrap(), GFP_KERNEL).unwrap();
+        }
+        assert!(matches!(ids.acquire(), Err(ENOSPC)));
+        assert!(rest.iter().any(|lease| lease.id == early.id));
+        // Dropping the early holder gives nothing back: its ID is the new owner's.
+        drop(early);
+        assert_eq!(ids.used(), QOS_IDS as u32 - 2);
+        assert_eq!(ids.state.lock().clock, clock);
+        drop((other, rest));
+        assert_eq!(ids.used(), 0);
+    }
+
+    #[test]
     fn a_released_qos_row_still_in_use_is_cleared_later() {
         let ids = QosIds::new().unwrap();
         let (first, second) = (ids.acquire().unwrap(), ids.acquire().unwrap());
@@ -1276,6 +1356,33 @@ mod capacity_tests {
         });
         ids.forget_released(|_| panic!("nothing left to clear"));
         drop(again);
+    }
+
+    #[test]
+    fn qos_release_wakes_queue_waiters_and_cancel_avoids_self_wake() {
+        let waiters = crate::g17::availability::Availability::new().unwrap();
+        let ids = QosIds::with_waiters(Some(waiters.clone())).unwrap();
+        let mut leases = KVec::with_capacity(126, GFP_KERNEL).unwrap();
+        for _ in 0..126 {
+            assert!(ids.has_room());
+            leases.push(ids.acquire().unwrap(), GFP_KERNEL).unwrap();
+        }
+        assert!(!ids.has_room());
+        let observed = waiters.observe();
+        assert!(matches!(ids.acquire(), Err(ENOSPC)));
+        assert_eq!(waiters.observe(), observed);
+
+        drop(leases.pop());
+        assert!(ids.has_room());
+        let after_drop = waiters.observe();
+        assert_ne!(after_drop, observed);
+
+        let peer = waiters.observe();
+        let lease = ids.acquire().unwrap();
+        let next = QosLease::cancel(lease, after_drop);
+        assert_eq!(next, waiters.observe());
+        assert_ne!(waiters.observe(), peer);
+        drop(leases);
     }
 }
 

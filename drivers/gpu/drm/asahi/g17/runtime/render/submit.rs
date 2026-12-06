@@ -50,7 +50,7 @@ impl Backend {
     pub(in crate::g17) fn render_packet(
         &self,
         packet: &Arc<Packet>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut super::super::PublicationBatch<'_>,
     ) -> Result {
         self.render_with_lease(packet, None, deferred)
     }
@@ -436,7 +436,7 @@ impl Backend {
         &self,
         packet: &Arc<Packet>,
         early: Option<RenderLease>,
-        deferred: &mut DeferredBatch,
+        deferred: &mut super::super::PublicationBatch<'_>,
     ) -> Result {
         packet.check_dependencies()?;
         self.admission_open()?;
@@ -483,6 +483,7 @@ impl Backend {
                 return result;
             }
         }
+        let deferred = deferred.ensure()?;
         let mut busy = WaitClock::default();
         let mut capacity = WaitClock::default();
         let mut state_clock = WaitClock::default();
@@ -651,24 +652,14 @@ impl Backend {
             packet.set_early_result(Err(ECANCELED));
             return true;
         }
-        let mut deferred = match self.publication_batch() {
-            Ok(deferred) => deferred,
-            Err(error) => {
-                if packet.completion.status().get() != 0 {
-                    <Self as crate::g17::job::Backend>::fail_vm(self, error);
-                }
-                packet.completion.fail_unpublished(error);
-                packet.set_early_result(Err(error));
-                return true;
-            }
-        };
+        let mut deferred = self.publication_batch();
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             // Contention before anything became visible: the ioctl does not
             // sleep. Return the lease and the claim; the scheduler publishes
             // the command, and later ones wait behind it in the backlog.
             let lease = packet.completion.detach_render_lease();
-            deferred.finish();
+            deferred.finish_batch();
             drop(lease);
             packet.abandon_publication();
             return false;

@@ -228,6 +228,9 @@ static bool dcp_catalog_current(struct apple_dcp *dcp)
  * catalogue retained from an earlier connection never counts.
  *
  * Caller holds hpd_mutex.
+ *
+ * Return: true if the external mode catalogue, EDID service, and any
+ * 180 Hz exception mode proof are current; false otherwise.
  */
 bool dcp_external_modes_ready(struct apple_dcp *dcp)
 {

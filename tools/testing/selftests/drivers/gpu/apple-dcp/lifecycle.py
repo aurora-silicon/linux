@@ -1032,6 +1032,7 @@ struct apple_dcp {
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
+ bool t6041_dpms, dpms_stop_ok;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1040,7 +1041,7 @@ struct apple_dcp {
 };
 struct platform_device { struct apple_dcp *data; };
 static struct apple_dcp *platform_get_drvdata(struct platform_device *p) { return p->data; }
-static int poweroffs, hpd_drops, disconnects, retries, av_disconnects;
+static int poweroffs, dpms_offs, hpd_drops, disconnects, retries, av_disconnects;
 static void cancel_delayed_work_sync(struct delayed_work *w) { w->pending = false; }
 static void cancel_delayed_work(struct delayed_work *w) { w->pending = false; }
 static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->external_h17p; }
@@ -1050,9 +1051,10 @@ static void dcp_external_crtc_released(struct apple_dcp *d) { (void)d; }
 static bool dcp_uses_soft_dpms(struct apple_dcp *d) { return d->soft_dpms; }
 /* No resume from disk in this control. */
 static bool dcp_hib_gated(const struct apple_dcp *d) { (void)d; return false; }
+static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { return d->t6041_dpms; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
-static void dcp_dpms_power_off(struct apple_dcp *d) { (void)d; }
+static bool dcp_dpms_power_off(struct apple_dcp *d) { dpms_offs++; return d->dpms_stop_ok; }
 static bool __attribute__((unused)) dcp_has_panel(struct apple_dcp *d) { return !d->typec_output; }
 static void __attribute__((unused)) iomfb_blank_h17p(struct apple_dcp *d)
 { (void)d; assert(!"unexpected internal-panel blank in external-link test"); }
@@ -1088,7 +1090,7 @@ static void init(u64 released, u64 claimed)
  dcp.dptxport[0].available = dcp.dptxport[0].connected = true;
  dcp.typec_reconnect_wq.pending = true;
  connector.connected = true;
- poweroffs = hpd_drops = disconnects = retries = av_disconnects = 0;
+ poweroffs = dpms_offs = hpd_drops = disconnects = retries = av_disconnects = 0;
 }
 int main(void)
 {
@@ -1120,6 +1122,16 @@ int main(void)
  assert(poweroffs == 1 && hpd_drops == 1 && disconnects == 1);
  assert(!dcp.dptxport[0].connected && !dcp.typec_reconnect_wq.pending);
  assert(dcp.typec_crtc_off);
+
+ /* T604x non-soft-DPMS internal panel routes through dcp_dpms_power_off(). */
+ init(0, 0); dcp.typec_output = false; dcp.t6041_dpms = true; dcp.dpms_stop_ok = true;
+ dcp_poweroff(&pdev);
+ assert(dpms_offs == 1 && poweroffs == 0);
+
+ /* When dcp_dpms_power_off() is suppressed or unwinds, fall back to _dcp_poweroff(). */
+ init(0, 0); dcp.typec_output = false; dcp.t6041_dpms = true; dcp.dpms_stop_ok = false;
+ dcp_poweroff(&pdev);
+ assert(dpms_offs == 1 && poweroffs == 1);
  puts("stale CRTC power-off ownership passed");
  return 0;
 }

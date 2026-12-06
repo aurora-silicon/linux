@@ -94,9 +94,37 @@
 			power-domains = <&ps_atc1_usb>;
 		};
 
+		ps_t6030_lw30: power-controller@c {
+			#power-domain-cells = <0>;
+			apple,always-on;
+		};
+
+		ps_t6030_atc3_common: power-controller@d {
+			#power-domain-cells = <0>;
+			power-domains = <&ps_t6030_lw30>;
+		};
+
+		ps_t6030_atc3_common_aon: power-controller@e {
+			#power-domain-cells = <0>;
+			apple,always-on;
+			power-domains = <&ps_t6030_lw30>;
+		};
+
 		atcphy0-t8132 {
 			compatible = "apple,t8132-atcphy";
 			power-domains = <&ps_t8132_usb>;
+		};
+
+		atcphy3-t6030-dp {
+			compatible = "apple,t6030-atcphy";
+			apple,idle-power-off;
+			power-domains = <&ps_t6030_atc3_common>;
+		};
+
+		atcphy3-t6030-dp-aon {
+			compatible = "apple,t6030-atcphy";
+			apple,idle-power-off;
+			power-domains = <&ps_t6030_atc3_common_aon>;
 		};
 	};
 };

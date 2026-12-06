@@ -2547,7 +2547,6 @@ static int apple_pcie_t6050_port_configure(struct apple_pcie_port *port)
 		"apple,pcie-rc-gen4-shadow-tunables",
 		"apple,pcie-rc-gen5-shadow-tunables",
 	};
-	static const u32 shadow_sel[] = { 0, BIT(24), 0 };
 	void __iomem *dbi = apple_pcie_t6050_dbi(port);
 	int cap = apple_pcie_t6050_exp_cap(dbi);
 	int speed = of_pci_get_max_link_speed(port->np);
@@ -2562,9 +2561,14 @@ static int apple_pcie_t6050_port_configure(struct apple_pcie_port *port)
 		speed = PCI_EXP_LNKCTL2_TLS_8_0GT;
 	apple_pcie_t6050_dbi_rmw(dbi, RC_T6050_MISC_CONTROL_1, 0, RC_T6050_DBI_RO_WR_EN);
 	ret = apple_pcie_t6050_tune(port, dbi, "apple,pcie-rc-tunables");
+	/*
+	 * RATE_SHADOW_SEL picks the bank of each rate: 0 = 8, 1 = 16, 2 = 32 GT/s.
+	 * The in-tree shadow lists select their bank themselves (a GEN3_RELATED
+	 * record ahead of the shadowed register); this covers a list without one.
+	 */
 	for (i = 0; !ret && i < ARRAY_SIZE(shadow); i++) {
 		apple_pcie_t6050_dbi_rmw(dbi, RC_T6050_GEN3_RELATED, RC_T6050_RATE_SHADOW_SEL,
-					 shadow_sel[i]);
+					 FIELD_PREP(RC_T6050_RATE_SHADOW_SEL, i));
 		ret = apple_pcie_t6050_tune(port, dbi, shadow[i]);
 	}
 	if (!ret) {
@@ -3829,11 +3833,21 @@ static int apple_msi_init(struct apple_pcie *pcie)
 	} else if (pcie->hw == &t8122_pciec_hw || pcie->hw == &t6040_pciec_hw) {
 		struct resource ecam;
 		u32 expected_base, aic_base;
+		int irq_idx;
 
 		if (of_address_to_resource(to_of_node(fwnode), 0, &ecam))
 			goto invalid_slice;
+		irq_idx = apple_pciec_msi_irq_index(args.args_count,
+						    args.args[0], args.args[1],
+						    args.args[2], args.args[3],
+						    IRQ_TYPE_EDGE_RISING,
+						    pcie->hw == &t8122_pciec_hw);
+		if (irq_idx < 0)
+			goto invalid_slice;
 		/* These ECAM apertures identify the ADT bridges of each SoC. */
 		if (of_machine_is_compatible("apple,t6030")) {
+			if (irq_idx != 1)
+				goto invalid_slice;
 			aic_base = 1342;
 			switch (ecam.start) {
 			case 0x730000000ULL:
@@ -3865,11 +3879,10 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			}
 		} else if (pcie->hw == &t8122_pciec_hw) {
 			/* The node names its slice; check its shape, not the board. */
-			if (args.args_count != 3 ||
-			    of_property_read_u32(to_of_node(fwnode),
+			if (of_property_read_u32(to_of_node(fwnode),
 						 "apple,msi-vector-base", &expected_base))
 				goto invalid_slice;
-			ret = apple_t8122_msi_window(expected_base, args.args[1],
+			ret = apple_t8122_msi_window(expected_base, args.args[irq_idx],
 						     pcie->nvecs);
 			if (ret < 0)
 				goto invalid_slice;
@@ -3882,11 +3895,8 @@ static int apple_msi_init(struct apple_pcie *pcie)
 		} else {
 			goto invalid_slice;
 		}
-		if (args.args_count != 3 || args.args[0] != 0 ||
-		    args.args[2] != IRQ_TYPE_EDGE_RISING)
-			goto invalid_slice;
 		{
-			u32 base = 0, irq = args.args[1], nvecs = pcie->nvecs;
+			u32 base = 0, irq = args.args[irq_idx], nvecs = pcie->nvecs;
 			bool has_base = of_property_present(to_of_node(fwnode),
 							    "apple,msi-vector-base");
 
@@ -3908,7 +3918,7 @@ static int apple_msi_init(struct apple_pcie *pcie)
 					 irq);
 			pcie->msi_vector_base = expected_base;
 			pcie->nvecs = nvecs;
-			args.args[1] = irq;
+			args.args[irq_idx] = irq;
 		}
 	}
 
@@ -4867,7 +4877,7 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 	raw_spin_lock_init(&pcie->cio_cfg_lock);
 	ret = -EOPNOTSUPP;
 	if (cio_s2r && pcie->hw == &t8132_pciec_hw &&
-	    of_machine_is_compatible("apple,j713")) {
+	    apple_t8132_air()) {
 		ret = apple_dart_cio_bind(pcie->dev, &dart_pdev->dev, &pcie->cio_dart);
 		/* An older DT gives the DART no sleep path: keep the tunnel without one. */
 		if (ret == -EOPNOTSUPP)

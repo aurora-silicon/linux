@@ -239,6 +239,7 @@ static void cs42l84_test_resume_without_prepare(struct kunit *test)
 {
 	const struct cs42l84_test_clk_param *clk = test->param_value;
 	struct cs42l84_test_priv *priv = test->priv;
+	unsigned int rco = CS42L84_CCM_CTL1_RCO;
 	unsigned int writes;
 
 	if (!IS_ENABLED(CONFIG_PM))
@@ -249,7 +250,7 @@ static void cs42l84_test_resume_without_prepare(struct kunit *test)
 	cs42l84_test_set_power(priv, SNDRV_CTL_POWER_D3hot);
 	KUNIT_ASSERT_EQ(test, cs42l84_test_mute(priv, 1, SNDRV_PCM_STREAM_PLAYBACK), 0);
 	KUNIT_ASSERT_EQ(test, priv->cs42l84.stream_use, 0);
-	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_CCM_CTL1], CS42L84_CCM_CTL1_RCO);
+	KUNIT_ASSERT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
 	cs42l84_test_clear_log(priv);
 
 	cs42l84_test_set_power(priv, SNDRV_CTL_POWER_D2);
@@ -314,6 +315,7 @@ static void cs42l84_test_unmute_pll_lock_timeout(struct kunit *test)
 {
 	const struct cs42l84_test_clk_param *clk = test->param_value;
 	struct cs42l84_test_priv *priv = test->priv;
+	unsigned int rco = CS42L84_CCM_CTL1_RCO;
 	int pll_stop, refclk_stop;
 
 	cs42l84_test_set_clk(test, clk);
@@ -325,7 +327,7 @@ static void cs42l84_test_unmute_pll_lock_timeout(struct kunit *test)
 
 	/* Still on the oscillator */
 	KUNIT_EXPECT_EQ(test, cs42l84_test_count_writes(priv, CS42L84_CCM_CTL1), 0);
-	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], CS42L84_CCM_CTL1_RCO);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_CCM_CTL1], rco);
 
 	/* The PLL was started and stopped again, then its reference clock */
 	pll_stop = cs42l84_test_last_write(priv, CS42L84_PLL_CTL1);
@@ -386,6 +388,7 @@ static void cs42l84_test_mute_returns_to_rco(struct kunit *test)
 {
 	const struct cs42l84_test_clk_param *clk = test->param_value;
 	struct cs42l84_test_priv *priv = test->priv;
+	unsigned int rco = CS42L84_CCM_CTL1_RCO;
 	int dac, ccm, pll_stop, refclk_stop;
 
 	cs42l84_test_set_clk(test, clk);
@@ -400,7 +403,7 @@ static void cs42l84_test_mute_returns_to_rco(struct kunit *test)
 
 	ccm = cs42l84_test_find_write(priv, CS42L84_CCM_CTL1, dac);
 	KUNIT_ASSERT_GT(test, ccm, dac);
-	KUNIT_EXPECT_EQ(test, priv->writes[ccm].val, CS42L84_CCM_CTL1_RCO);
+	KUNIT_EXPECT_EQ(test, priv->writes[ccm].val, rco);
 
 	pll_stop = cs42l84_test_find_write(priv, CS42L84_PLL_CTL1, ccm);
 	KUNIT_ASSERT_GT(test, pll_stop, ccm);

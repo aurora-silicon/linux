@@ -733,12 +733,8 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	locked = ktime_get_ns();
 	/* This program's shared surfaces are ours through the final copy-out. */
 	for (i = 0; i < args->count && !in_place; i++) {
-		void *cpu = p->surfaces[i]->cpu;
-
 		if (p->resources[i].permissions == 1)
-			ane_h16_user_copy(&user[i], cpu, false);
-		else
-			memset(cpu, 0xff, buffers[i].size);
+			ane_h16_user_copy(&user[i], p->surfaces[i]->cpu, false);
 	}
 	ane_h16_session_sync(a->session, p, true);
 	copied = ktime_get_ns();

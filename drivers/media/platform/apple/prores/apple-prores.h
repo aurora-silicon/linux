@@ -299,4 +299,11 @@ void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
 struct vb2_v4l2_buffer;
 void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst);
 
+#if IS_ENABLED(CONFIG_KUNIT)
+struct file;
+struct v4l2_encoder_cmd;
+int apr_encoder_cmd(struct file *file, void *priv,
+		    struct v4l2_encoder_cmd *ec);
+#endif
+
 #endif

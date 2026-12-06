@@ -451,7 +451,8 @@ static int apple_qspi_set_frequency(struct apple_qspi *qspi,
 				    const struct spi_mem_op *op)
 {
 	unsigned long input = clk_get_rate(qspi->clk);
-	u32 requested, divisor;
+	unsigned long divisor;
+	u32 requested;
 
 	requested = op->max_freq ?: mem->spi->max_speed_hz;
 	requested = min_t(u32, requested, APPLE_QSPI_MAX_HZ);
@@ -462,7 +463,7 @@ static int apple_qspi_set_frequency(struct apple_qspi *qspi,
 	/* Never exceed the requested clock when it is below our range. */
 	if (divisor > 256)
 		return -EINVAL;
-	divisor = max_t(u32, divisor, 2);
+	divisor = max_t(unsigned long, divisor, 2);
 	apple_qspi_c_write(qspi, APPLE_QSPI_C_CLKDIV, divisor - 1);
 	return 0;
 }

@@ -1073,6 +1073,26 @@ impl crate::g17::queue::render::Host for Host<'_> {
             .init
             .publish_work_pair(priority, fragment, tiling, true, commit, late_tiling)
     }
+    fn advance_host_only_pair(
+        &mut self,
+        priority: u8,
+        fragment: &crate::g17::fw::channels::WorkSlot,
+        tiling: &crate::g17::fw::channels::WorkSlot,
+        previous_published: u64,
+        commit: impl FnOnce() -> Result,
+    ) -> Result<Option<[u32; 2]>> {
+        if !self.firmware.init.is_m5() || self.m5_registration.is_some() {
+            return Err(EINVAL);
+        }
+        let cursors = self.room_cursors(priority);
+        self.firmware.advance_m5_render_pair(
+            priority,
+            &[copy_slot(fragment), copy_slot(tiling)],
+            previous_published,
+            commit,
+            cursors,
+        )
+    }
     fn publish_configuration_pair(
         &mut self,
         priority: u8,
@@ -1138,6 +1158,16 @@ impl crate::g17::queue::render::Host for Host<'_> {
             self.firmware.primary.state.shared.lose_device_quietly();
         }
         result
+    }
+    fn finish_host_only_pair(&mut self) -> Result {
+        self.release_registration();
+        if !self.firmware.init.is_m5() {
+            return Err(EINVAL);
+        }
+        if let Err(error) = self.firmware.init.note_m5_submission_history(2) {
+            pr_warn!("asahi: M5 submission history skipped: {:?}\n", error);
+        }
+        Ok(())
     }
     fn note_submission(&mut self) -> Result {
         self.firmware.note_submission()
