@@ -92,6 +92,13 @@ properties:
     description:
       Firmware temporal-filter strength selected for the attached sensor.
 
+  apple,ane:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The Neural Engine the ISP firmware runs its ML noise reduction (MLVNR)
+      on. The two coprocessors exchange messages on rings in shared memory
+      and ring each other's doorbells.
+
   apple,camera-indicator:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:

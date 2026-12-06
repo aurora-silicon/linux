@@ -201,6 +201,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
 		power-domains = <&ps_dispext1_cpu>;
+		apple,pmp-report = <&pmp_report_dispext1>;
 		/* The firmware's clocks: /arm-io/dispext1 clock-ids, as on disp0 (J813 values). */
 		apple,clock-ids = <372 433>;
 		clocks = <&clkref>, <&dcpext_fw_clk372>, <&dcpext_fw_clk433>;
@@ -254,6 +255,16 @@
  * entry's reg is its soc-device record index (ADT iop-pmp-nub ptd-range).
  */
 &pmp_report {
+	pmp_report_dispext1: report@11 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x11>;
+		label = "pmp-dispext1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu>;
+		apple,always-on;
+	};
+
 	pmp_report_atc2: report@1a {
 		compatible = "apple,t8142-pmp-v2-report-entry",
 			     "apple,t8140-pmp-v2-report-entry";

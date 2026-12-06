@@ -44,8 +44,14 @@
 //!   memory is pinned without `RLIMIT_MEMLOCK`.
 //!
 //! Imported dma-bufs are charged to their exporter and are not counted here.
-//! Kernel objects (firmware structures, per-queue buffers and the global heaps)
-//! count towards the device total and its limit, but are attributed to no process.
+//! Kernel objects a client's queue creation builds (on G17, its context) are charged to
+//! that client as its held memory, whatever the limits, and their pages to its memory
+//! cgroup ([`Client::charging`]). The G17 object pool's objects are the exception: their
+//! pages stay the pool's, which recycles them across clients, and a client is charged its
+//! held memory only while it holds one. Kernel objects built later, when a submission is
+//! published, and global kernel objects (firmware heaps and boot structures) count
+//! towards the device total and its limit, but are attributed to no process: a failure
+//! after a submission was accepted would lose the device.
 
 use core::sync::atomic::{
     AtomicBool,
@@ -62,6 +68,16 @@ use kernel::{
     prelude::*,
     sync::{aref::ARef, Arc},
 };
+
+use core::ffi::c_void;
+
+unsafe extern "C" {
+    fn asahi_memcg_get() -> *mut c_void;
+    fn asahi_memcg_root() -> *mut c_void;
+    fn asahi_memcg_put(memcg: *mut c_void);
+    fn asahi_memcg_enter(memcg: *mut c_void) -> *mut c_void;
+    fn asahi_memcg_leave(old: *mut c_void);
+}
 
 use crate::module_parameters;
 
@@ -120,6 +136,16 @@ pub(crate) struct Limits {
     pub(crate) device: u64,
     /// Per-client limit in bytes (0: none).
     pub(crate) client: u64,
+}
+
+/// Remaining admission headroom `(remaining, limit)` against the tightest active device-wide and
+/// per-client limits.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Headroom {
+    /// Tightest active device-wide constraint, if any limit is configured.
+    pub(crate) device: Option<(u64, u64)>,
+    /// Tightest active per-client constraint, if any limit is configured.
+    pub(crate) client: Option<(u64, u64)>,
 }
 
 fn pct_of(total: u64, pct: u32) -> u64 {
@@ -318,6 +344,41 @@ impl Ledger {
             .store(limits.client, Ordering::Relaxed);
     }
 
+    /// Remaining unreclaimable admission headroom against the tightest active device-wide and
+    /// per-client limits. Used to keep best-effort private arena extensions from crowding
+    /// concurrent VMs or user allocations into `ENOMEM`.
+    pub(crate) fn unreclaimable_headroom(&self, client: Option<&Client>) -> Headroom {
+        let tighter = |a: Option<(u64, u64)>, used: u64, limit: u64| {
+            if limit == 0 {
+                return a;
+            }
+            let cand = (limit.saturating_sub(used), limit);
+            match a {
+                None => Some(cand),
+                Some(cur) if cand.0 < cur.0 || (cand.0 == cur.0 && cand.1 > cur.1) => Some(cand),
+                Some(_) => a,
+            }
+        };
+        let kernel = self.kernel_resident.load(Ordering::Relaxed);
+        let limits = self.limits();
+        let unreclaimable = self.unreclaimable_limits();
+        let user_committed = self.user_committed.load(Ordering::Relaxed);
+        let user_unreclaimable = self.user_unreclaimable.load(Ordering::Relaxed);
+        let device = tighter(
+            tighter(None, user_committed.saturating_add(kernel), limits.device),
+            user_unreclaimable.saturating_add(kernel),
+            unreclaimable.device,
+        );
+        let client = client.and_then(|c| {
+            tighter(
+                tighter(None, c.committed.load(Ordering::Relaxed), limits.client),
+                c.unreclaimable.load(Ordering::Relaxed),
+                unreclaimable.client,
+            )
+        });
+        Headroom { device, client }
+    }
+
     /// Admits `bytes` for `client` that idle reclaim never releases.
     ///
     /// Reserves the bytes against the limits; the returned [`Commit`] gives
@@ -349,6 +410,27 @@ impl Ledger {
             bytes,
             reclaimable,
         })
+    }
+
+    /// Commits `bytes` of kernel memory that `client`'s queues need, whatever the limits. Idle
+    /// reclaim never releases it, so the bytes count against the client's and the device's
+    /// limits and unreclaimable limits for the client's later objects, and are given back when
+    /// the returned [`Commit`] is dropped.
+    pub(crate) fn commit_kernel(&'static self, client: &Arc<Client>, bytes: u64) -> Commit {
+        for counter in [
+            &client.committed,
+            &self.user_committed,
+            &client.unreclaimable,
+            &self.user_unreclaimable,
+        ] {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        }
+        Commit {
+            ledger: self,
+            client: client.clone(),
+            bytes,
+            reclaimable: false,
+        }
     }
 
     /// Adds `bytes` to `client`'s and the device's committed totals, and to their unreclaimable
@@ -468,6 +550,64 @@ pub(crate) struct Client {
     resident: AtomicU64,
     /// Bytes of the device's firmware timestamp window this client's bound buffers hold.
     timestamp_window: AtomicU64,
+    /// The memory cgroup of the task that opened the client, referenced (NULL without memory
+    /// cgroups).
+    memcg: *mut c_void,
+}
+
+// SAFETY: `memcg` is a counted reference, which may be used and dropped on any thread; the
+// rest are atomics.
+unsafe impl Send for Client {}
+
+/// A client's charge for memory it holds that is counted elsewhere for the device, such as a
+/// G17 pooled object, whose own kernel charge already counts it towards the device's totals:
+/// the bytes count for the client alone (its committed, unreclaimable and resident totals),
+/// whatever the limits, until this is dropped.
+pub(crate) struct Lease {
+    client: Arc<Client>,
+    bytes: u64,
+}
+
+impl Lease {
+    pub(crate) fn new(client: &Arc<Client>, bytes: u64) -> Self {
+        for counter in [&client.committed, &client.unreclaimable, &client.resident] {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        }
+        Self {
+            client: client.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        for counter in [&self.client.committed, &self.client.unreclaimable, &self.client.resident] {
+            sub(counter, self.bytes);
+        }
+    }
+}
+// SAFETY: See `Send`; shared access never changes `memcg`.
+unsafe impl Sync for Client {}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // SAFETY: Drops the reference `asahi_memcg_get()` took in `Client::new()`.
+        unsafe { asahi_memcg_put(self.memcg) };
+    }
+}
+
+/// Runs `f` with the root memory cgroup as the one that pages populated in it are charged to:
+/// device memory a client's ioctl allocates (objects that outlive the client and serve others)
+/// is charged to no client's cgroup, as when a kernel thread allocates it.
+pub(crate) fn device_memory<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: The root memory cgroup is never freed, and the previous cgroup is restored before
+    // returning.
+    let old = unsafe { asahi_memcg_enter(asahi_memcg_root()) };
+    let result = f();
+    // SAFETY: Restores what `asahi_memcg_enter()` replaced.
+    unsafe { asahi_memcg_leave(old) };
+    result
 }
 
 impl Client {
@@ -478,9 +618,24 @@ impl Client {
                 unreclaimable: AtomicU64::new(0),
                 resident: AtomicU64::new(0),
                 timestamp_window: AtomicU64::new(0),
+                // SAFETY: Takes a reference to the current task's memory cgroup, which
+                // `Drop` gives back.
+                memcg: unsafe { asahi_memcg_get() },
             },
             GFP_KERNEL,
         )?)
+    }
+
+    /// Runs `f` with the client's memory cgroup as the one that pages populated in it are
+    /// charged to, from any task.
+    pub(crate) fn charging<T>(&self, f: impl FnOnce() -> T) -> T {
+        // SAFETY: `memcg` stays referenced while `self` exists, and the previous cgroup is
+        // restored before returning.
+        let old = unsafe { asahi_memcg_enter(self.memcg) };
+        let result = f();
+        // SAFETY: Restores what `asahi_memcg_enter()` replaced.
+        unsafe { asahi_memcg_leave(old) };
+        result
     }
 
     pub(crate) fn committed(&self) -> u64 {
@@ -849,6 +1004,41 @@ mod tests {
         Ok(())
     }
 
+    static QUEUE: Ledger = Ledger::new();
+
+    #[test]
+    fn queue_objects_are_charged_to_their_client_and_released_once() -> Result {
+        QUEUE.set_limits(Limits { device: 64 * MIB, client: 32 * MIB });
+        let a = Client::new()?;
+        let b = Client::new()?;
+        // A queue's kernel objects are charged whatever the limits, like memory that already
+        // exists. a is past its own limit afterwards.
+        let ring = Charge::user(QUEUE.commit_kernel(&a, 24 * MIB), None);
+        ring.set_held(true);
+        let state = Charge::user(QUEUE.commit_kernel(&a, 16 * MIB), None);
+        state.set_held(true);
+        assert_eq!((a.committed(), a.resident()), (40 * MIB, 40 * MIB));
+        assert_eq!(QUEUE.kernel_resident.load(Ordering::Relaxed), 0);
+        // Idle reclaim never releases them.
+        assert_eq!(QUEUE.user_unreclaimable.load(Ordering::Relaxed), 40 * MIB);
+        // They count against the client's and the device's limits for its next objects.
+        assert_eq!(QUEUE.admit(&a, MIB).err(), Some(ENOMEM));
+        assert_eq!(QUEUE.admit(&b, 32 * MIB).err(), Some(ENOMEM));
+        let b1 = QUEUE.admit(&b, 24 * MIB)?;
+        // The client's file goes while the firmware still holds the objects: the charges stay
+        // until the objects are freed, and each is released once.
+        drop(a);
+        assert_eq!(QUEUE.user_resident.load(Ordering::Relaxed), 40 * MIB);
+        drop(ring);
+        assert_eq!(QUEUE.user_committed.load(Ordering::Relaxed), 40 * MIB);
+        drop(state);
+        drop(b1);
+        assert_eq!(QUEUE.user_committed.load(Ordering::Relaxed), 0);
+        assert_eq!(QUEUE.user_resident.load(Ordering::Relaxed), 0);
+        assert_eq!(QUEUE.user_unreclaimable.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
     static UNRECLAIMABLE: Ledger = Ledger::new();
 
     #[test]
@@ -902,6 +1092,20 @@ mod tests {
     }
 
     #[test]
+    fn charging_restores_the_memory_cgroup() -> Result {
+        let a = Client::new()?;
+        // Nested scopes restore what they replaced; a kernel thread's is none.
+        let inner = a.charging(|| a.charging(|| 7));
+        assert_eq!(inner, 7);
+        // SAFETY: Replaces and at once restores the current task's active memory cgroup.
+        let old = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+        // SAFETY: Restores it.
+        unsafe { asahi_memcg_leave(old) };
+        assert!(old.is_null());
+        Ok(())
+    }
+
+    #[test]
     fn exported_limits_follow_idle_reclaim() {
         static EXPORTED: Ledger = Ledger::new();
         let none = Limits { device: 0, client: 0 };
@@ -917,6 +1121,58 @@ mod tests {
         assert_eq!(EXPORTED.exported_limits(false), default);
         EXPORTED.set_unreclaimable_limits(none);
         assert_eq!(EXPORTED.exported_limits(false).device, 7 * GIB);
+    }
+
+    #[test]
+    fn unreclaimable_headroom_tracks_tightest_limits() -> Result {
+        static HEADROOM: Ledger = Ledger::new();
+        let a = Client::new()?;
+        let b = Client::new()?;
+        assert_eq!(HEADROOM.unreclaimable_headroom(Some(&a)), Headroom::default());
+
+        let default = unreclaimable_limits_for(8 * GIB, 0);
+        HEADROOM.set_unreclaimable_limits(default);
+        assert_eq!(
+            HEADROOM.unreclaimable_headroom(Some(&a)),
+            Headroom {
+                device: Some((default.device, default.device)),
+                client: Some((default.client, default.client)),
+            }
+        );
+
+        let a1 = HEADROOM.admit(&a, GIB)?;
+        let kernel = Charge::kernel(&HEADROOM, 512 * MIB);
+        kernel.set_held(true);
+        assert_eq!(
+            HEADROOM.unreclaimable_headroom(Some(&a)),
+            Headroom {
+                device: Some((default.device - GIB - 512 * MIB, default.device)),
+                client: Some((default.client - GIB, default.client)),
+            }
+        );
+        // Without a client, only the device constraint is reported.
+        assert_eq!(
+            HEADROOM.unreclaimable_headroom(None),
+            Headroom {
+                device: Some((default.device - GIB - 512 * MIB, default.device)),
+                client: None,
+            }
+        );
+        // Tighter opt-in limits win over the default unreclaimable limits.
+        let b_reclaim = HEADROOM.admit_reclaimable(&b, 2 * GIB)?;
+        HEADROOM.set_limits(Limits {
+            device: 4 * GIB,
+            client: 3 * GIB,
+        });
+        assert_eq!(
+            HEADROOM.unreclaimable_headroom(Some(&b)),
+            Headroom {
+                device: Some((4 * GIB - 3 * GIB - 512 * MIB, 4 * GIB)),
+                client: Some((GIB, 3 * GIB)),
+            }
+        );
+        drop((a1, b_reclaim, kernel));
+        Ok(())
     }
 
     #[test]
@@ -1004,6 +1260,49 @@ mod tests {
     }
 
     static UNHELD: Ledger = Ledger::new();
+
+    static LEASED: Ledger = Ledger::new();
+
+    #[test]
+    fn a_lease_counts_for_its_client_only() -> Result {
+        // A pooled object: its kernel charge counts it for the device, the lease for its holder.
+        LEASED.set_limits(Limits { device: 2 * MIB, client: 0 });
+        let a = Client::new()?;
+        let pooled = Charge::kernel(&LEASED, MIB);
+        pooled.set_held(true);
+        let lease = Lease::new(&a, MIB);
+        assert_eq!((a.committed(), a.resident(), a.unreclaimable.load(Ordering::Relaxed)), (MIB, MIB, MIB));
+        assert_eq!(LEASED.user_committed.load(Ordering::Relaxed), 0);
+        assert_eq!(LEASED.user_resident.load(Ordering::Relaxed), 0);
+        // Counted once for the device: another MiB still fits its 2 MiB limit.
+        let more = LEASED.admit(&a, MIB)?;
+        assert_eq!(LEASED.admit(&a, 1).err(), Some(ENOMEM));
+        drop((more, lease, pooled));
+        assert_eq!((a.committed(), a.resident(), a.unreclaimable.load(Ordering::Relaxed)), (0, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn pool_pages_are_charged_to_the_root_cgroup() -> Result {
+        let a = Client::new()?;
+        // A pooled object populated in a client's ioctl: its pages go to the root cgroup,
+        // and both scopes are restored.
+        let active = a.charging(|| device_memory(|| {
+            // SAFETY: Reads the active memory cgroup by replacing it and at once restoring it.
+            let active = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+            // SAFETY: Restores it.
+            unsafe { asahi_memcg_leave(active) };
+            active
+        }));
+        // SAFETY: As above. Without memory cgroups the root, like the active one, is null.
+        assert_eq!(active, unsafe { asahi_memcg_root() });
+        // SAFETY: As above.
+        let old = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+        // SAFETY: Restores it.
+        unsafe { asahi_memcg_leave(old) };
+        assert!(old.is_null());
+        Ok(())
+    }
 
     static KERNEL: Ledger = Ledger::new();
 

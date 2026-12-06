@@ -6,6 +6,7 @@
  * The production link lifecycle runs; the audio service's answer to which
  * instance the link is on, its link calls and the DMA channel are stubbed.
  */
+#include <kunit/device.h>
 #include <kunit/platform_device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
@@ -706,6 +707,13 @@ static int dcpaud_eld_test_sink(struct device *dev, u8 *eld, size_t size)
  * A Type-C processor's service connects before its route's EDID is read: the
  * card has the basic fallback. Once the EDID is published, it takes the name.
  */
+/* The EDID was cleared (stale route) or is still to be read: no ELD */
+static int dcpaud_eld_test_no_edid(struct device *dev, u8 *eld, size_t size)
+{
+	memset(eld, 0, size);
+	return -ENODATA;
+}
+
 static void dcpaud_eld_refresh_takes_monitor_name(struct kunit *test)
 {
 	struct platform_device *pdev;
@@ -714,6 +722,7 @@ static void dcpaud_eld_refresh_takes_monitor_name(struct kunit *test)
 
 	mutex_init(&dcpaud->data_lock);
 	dcpaud->connected = true;
+	kunit_activate_static_stub(test, dcp_audio_sink_eld, dcpaud_eld_test_no_edid);
 	dcpaud_build_eld(dcpaud, dcpaud->eld);	/* no EDID yet: fallback */
 	KUNIT_EXPECT_EQ(test, drm_eld_mnl(dcpaud->eld), 0);
 	KUNIT_EXPECT_EQ(test, drm_eld_sad_count(dcpaud->eld), 1);
@@ -740,13 +749,6 @@ static void dcpaud_eld_refresh_needs_connection(struct kunit *test)
 	dcpaud_build_eld(dcpaud, eld);
 	KUNIT_EXPECT_FALSE(test, dcpaud_eld_update(dcpaud, eld));
 	KUNIT_EXPECT_EQ(test, dcpaud->eld[DRM_ELD_VER], 0);
-}
-
-/* The EDID was cleared (stale route) or is still to be read: no ELD */
-static int dcpaud_eld_test_no_edid(struct device *dev, u8 *eld, size_t size)
-{
-	memset(eld, 0, size);
-	return -ENODATA;
 }
 
 /* A cleared or unread EDID leaves a connected card's named ELD as it is. */
@@ -791,6 +793,62 @@ static void dcpaud_sieve_takes_params_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sieve.formats, SNDRV_PCM_FMTBIT_S24_LE);
 }
 
+static void dcpaud_link_format_bounds(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_link_setup(test, &pdev);
+	struct device *dcp_dev = kunit_device_register(test, "dcpaud-link-fmt");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_audio_link_format *f = (void *)&dcpaud->selected_cookie;
+	struct dcp_sound_cookie sentinel;
+	struct dcp_sound_format_mask sieve;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp_dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_IBOOT;
+	dev_set_drvdata(dcp_dev, dcp);
+	dcpaud->dcp_dev = dcp_dev;
+
+	/* Valid stereo 24-bit 48 kHz format fills selected_cookie. */
+	memset(&dcpaud->selected_cookie, 0xaa, sizeof(dcpaud->selected_cookie));
+	sieve = (struct dcp_sound_format_mask){
+		.formats = SNDRV_PCM_FMTBIT_S24_LE,
+		.nchans = BIT(2),
+		.rates = snd_pcm_rate_to_rate_bit(48000),
+	};
+	dcpaud_link_format(dcpaud, &sieve);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->format), 1U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->channels), 2U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->sample_size), 24U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->rate), 48000U);
+
+	/* Empty formats mask must return cleanly without __ffs64(0) UB. */
+	memset(&sentinel, 0x5a, sizeof(sentinel));
+	dcpaud->selected_cookie = sentinel;
+	sieve = (struct dcp_sound_format_mask){
+		.formats = 0,
+		.nchans = BIT(2),
+		.rates = snd_pcm_rate_to_rate_bit(48000),
+	};
+	dcpaud_link_format(dcpaud, &sieve);
+	KUNIT_EXPECT_MEMEQ(test, &dcpaud->selected_cookie, &sentinel, sizeof(sentinel));
+
+	/* Rate bit at or past snd_pcm_known_rates.count must not read OOB. */
+	dcpaud->selected_cookie = sentinel;
+	sieve = (struct dcp_sound_format_mask){
+		.formats = SNDRV_PCM_FMTBIT_S24_LE,
+		.nchans = BIT(2),
+		.rates = BIT(snd_pcm_known_rates.count),
+	};
+	dcpaud_link_format(dcpaud, &sieve);
+	KUNIT_EXPECT_MEMEQ(test, &dcpaud->selected_cookie, &sentinel, sizeof(sentinel));
+
+	dcpaud->selected_cookie = sentinel;
+	sieve.rates = SNDRV_PCM_RATE_CONTINUOUS;
+	dcpaud_link_format(dcpaud, &sieve);
+	KUNIT_EXPECT_MEMEQ(test, &dcpaud->selected_cookie, &sentinel, sizeof(sentinel));
+}
+
 static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_link_release_instance),
 	KUNIT_CASE(dcpaud_disconnect_sync_completes_live_owner),
@@ -815,6 +873,7 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_eld_refresh_needs_connection),
 	KUNIT_CASE(dcpaud_eld_refresh_keeps_name_without_edid),
 	KUNIT_CASE(dcpaud_sieve_takes_params_only),
+	KUNIT_CASE(dcpaud_link_format_bounds),
 	{}
 };
 

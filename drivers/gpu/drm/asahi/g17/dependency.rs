@@ -295,10 +295,12 @@ pub(crate) trait FenceOrder {
 /// dma_fence_unwrap_merge() would keep only it anyway, after comparing every pair of them. The
 /// latest is kept by comparison, so the order producers come in does not matter, and a scheduled
 /// fence of another context is waited for instead of dropped.
+#[cfg(CONFIG_KUNIT)]
 pub(crate) struct ProducerWaits<'a, F> {
     latest_scheduled: Option<&'a F>,
 }
 
+#[cfg(CONFIG_KUNIT)]
 impl<'a, F: FenceOrder> ProducerWaits<'a, F> {
     pub(crate) const fn new() -> Self {
         Self { latest_scheduled: None }
