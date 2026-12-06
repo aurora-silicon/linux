@@ -3810,6 +3810,24 @@ out:
 	mutex_unlock(&cfg->ps_nap.lock);
 }
 
+/*
+ * Best-effort dynamic RX-chain power save (2x2 -> 1x1 SMPS during quiet
+ * windows). Probe via get first so unsupported firmware never errors.
+ */
+static void brcmf_set_rxchain_pwrsave(struct brcmf_if *ifp, bool enable)
+{
+	s32 rxchain_ps = 0;
+
+	if (brcmf_fil_iovar_int_get(ifp, "rxchain_pwrsave_enable", &rxchain_ps))
+		return;
+
+	if (enable) {
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_quiet_time", 10);
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_pps", 10);
+	}
+	brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_enable", enable ? 1 : 0);
+}
+
 static s32
 brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 			   bool enabled, s32 timeout)
@@ -3862,14 +3880,8 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 		else
 			bphy_err(drvr, "error (%d)\n", err);
 	}
-	if (ifp->bsscfgidx == 0) {
-		s32 rxchain_ps = 0;
-
-		if (!brcmf_fil_iovar_int_get(ifp, "rxchain_pwrsave_enable",
-					     &rxchain_ps))
-			brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_enable",
-						pm == PM_FAST ? 1 : 0);
-	}
+	if (ifp->bsscfgidx == 0)
+		brcmf_set_rxchain_pwrsave(ifp, pm == PM_FAST);
 
 	/* Nap only where the load can be watched: see BRCMF_PS_NAP_BUSY_FPS. */
 	nap = timeout < 0 && pm == PM_FAST && ifp->bsscfgidx == 0;
@@ -9736,21 +9748,20 @@ static s32 brcmf_config_dongle(struct brcmf_cfg80211_info *cfg)
 
 	brcmf_configure_arp_nd_offload(ifp, true);
 
-	/*
-	 * Best-effort dynamic RX-chain power save (2x2 -> 1x1 SMPS during
-	 * quiet windows). Probe via get first and never fail dongle bringup.
-	 */
-	{
-		s32 rxchain_ps = 0;
+	if (ifp->bsscfgidx == 0) {
+		bool enable_ps = cfg->pwr_save &&
+				 wdev->iftype != NL80211_IFTYPE_P2P_CLIENT;
 
-		if (!brcmf_fil_iovar_int_get(ifp, "rxchain_pwrsave_enable",
-					     &rxchain_ps)) {
-			brcmf_fil_iovar_int_set(ifp,
-						"rxchain_pwrsave_quiet_time",
-						10);
-			brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_pps", 10);
-			brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_enable",
-						1);
+		brcmf_set_rxchain_pwrsave(ifp, enable_ps);
+		if (enable_ps &&
+		    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+					     BRCMF_PS_NAP_TIMEOUT_MS)) {
+			mutex_lock(&cfg->ps_nap.lock);
+			cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+			cfg->ps_nap.applied_dtim = 1;
+			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.armed = true;
+			mutex_unlock(&cfg->ps_nap.lock);
 		}
 	}
 
