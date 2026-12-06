@@ -51,6 +51,7 @@ use kernel::{
         UniqueArc, //
     },
     time::{
+        delay::fsleep,
         Delta,
         Instant,
         Monotonic, //
@@ -124,6 +125,63 @@ const RX_WORK_RUNNING: u32 = 1 << 1;
 const MSG_TX_DOORBELL: u64 = 0x83 << 48;
 /// Firmware control channel doorbell.
 const MSG_FWCTL: u64 = 0x84 << 48;
+
+/// How long a system sleep waits for submitted GPU work to retire before refusing.
+const SLEEP_DRAIN_MS: u32 = 1000;
+/// ASC_CPU_CONTROL's run bit.
+const ASC_RUN: u32 = 0x10;
+
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    fn apple_sleep_commit_stops_coprocs() -> bool;
+    fn apple_sleep_coproc_register_first(
+        dev: *mut kernel::bindings::device,
+        last_stop: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> core::ffi::c_int>,
+        data: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int;
+    fn apple_sleep_coproc_set_ready(dev: *mut kernel::bindings::device, ready: bool);
+    fn apple_sleep_coproc_stopped(dev: *mut kernel::bindings::device) -> bool;
+    fn apple_sleep_coproc_wake_error(dev: *mut kernel::bindings::device) -> core::ffi::c_int;
+    fn apple_sleep_coproc_unregister(dev: *mut kernel::bindings::device);
+}
+
+/// The legacy firmware's stop, run by the sleep driver's commit once every refusal is behind it.
+pub(crate) struct SleepStop {
+    rtk: *mut kernel::bindings::apple_rtkit,
+    asc_ctl: *mut u8,
+    ran: bool,
+    idle_ret: core::ffi::c_int,
+    idle_us: u32,
+}
+
+// SAFETY: Owned by `GpuManager::sleep_stop`; the commit callback touches it with interrupts off
+// on the single boot CPU, and nothing else does until `sleep_complete()` unregisters it.
+unsafe impl Send for SleepStop {}
+
+#[cfg(CONFIG_APPLE_SOC_SLEEP)]
+unsafe extern "C" fn legacy_commit_stop(data: *mut core::ffi::c_void) -> core::ffi::c_int {
+    // SAFETY: `data` is the `SleepStop` boxed in `GpuManager::sleep_stop` until
+    // `sleep_complete()` unregisters this callback.
+    let c = unsafe { &mut *data.cast::<SleepStop>() };
+    c.ran = true;
+    // SAFETY: `rtk` and `asc_ctl` stay mapped while the device is bound; this runs at the
+    // commit with interrupts off.
+    unsafe {
+        c.idle_ret = kernel::bindings::apple_rtkit_sleep_idle_polled(
+            c.rtk,
+            c.asc_ctl.cast(),
+            &mut c.idle_us,
+        );
+        if c.idle_ret != 0 {
+            return c.idle_ret;
+        }
+        kernel::bindings::apple_rtkit_mailbox_recv_off(c.rtk);
+        let ctl = kernel::bindings::readl(c.asc_ctl.cast());
+        kernel::bindings::writel(ctl & !ASC_RUN, c.asc_ctl.cast());
+    }
+    0
+}
 // /// Halt the firmware (?).
 // const MSG_HALT: u64 = 0x85 << 48;
 
@@ -353,6 +411,12 @@ pub(crate) struct GpuManager {
     next_mmio_iova: u64,
     #[pin]
     rtkit: Mutex<Option<rtkit::RtKit<GpuManager::ver>>>,
+    /// The firmware's stop, registered with the sleep driver for the commit of a deep sleep.
+    #[pin]
+    sleep_stop: Mutex<Option<KBox<SleepStop>>>,
+    /// The sleep passed this device's suspend_noirq: nothing may reach the firmware until
+    /// `sleep_complete()`.
+    sleep_sealed: AtomicBool,
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
@@ -564,6 +628,21 @@ pub(crate) trait Gpu: Send + Sync {
     fn timestamp_window_size(&self) -> u64 {
         0
     }
+    /// Prepare the GPU firmware for a firmware-driven system sleep (S2R). `asc_ctl` is the
+    /// mapped ASC_CPU_CONTROL register.
+    fn sleep_prepare(&self, _asc_ctl: *mut u8) -> Result {
+        Err(EBUSY)
+    }
+    /// Called at suspend_noirq: refuses a sleep that work reached after the prepare.
+    fn sleep_seal(&self) -> Result {
+        Ok(())
+    }
+    /// Whether the firmware runs until the sleep's commit, so its power domain must stay on.
+    fn sleep_holds_pd(&self) -> bool {
+        false
+    }
+    /// Restart or wake the GPU firmware after a system sleep.
+    fn sleep_complete(&self, _start_cpu: &dyn Fn()) {}
 }
 
 /// Trait used to abstract the firmware/GPU-dependent variants of the GpuManager.
@@ -1155,6 +1234,8 @@ impl GpuManager::ver {
                 io_mappings: KVec::new(),
                 next_mmio_iova: IOVA_KERN_MMIO_RANGE.start,
                 rtkit <- new_mutex!(None, "rtkit"),
+                sleep_stop <- new_mutex!(None, "sleep_stop"),
+                sleep_sealed: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 garbage_held: AtomicBool::new(false),
                 event_manager,
@@ -1657,10 +1738,36 @@ impl GpuManager::ver {
         self.rtkit.lock().is_some()
     }
 
+    /// Called with the RTKit lock held before any message to the firmware: once a deep sleep
+    /// is past suspend_noirq nothing is sent until `sleep_complete()`.
+    fn sleep_gate(&self, _rtk: Pin<&mut rtkit::RtKit<GpuManager::ver>>) -> Result {
+        if self.sleep_sealed.load(Ordering::Acquire) {
+            dev_warn!(self.dev.as_ref(), "s2r: GPU message during sleep refused\n");
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    /// The GPU's `struct device`, for the sleep driver's coprocessor registration.
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    fn raw_device(&self) -> *mut kernel::bindings::device {
+        let pdev: &kernel::platform::Device = self.dev.as_ref();
+        let dev: &kernel::device::Device = pdev.as_ref();
+        dev.as_raw()
+    }
+
+    /// GPU operations started and not yet finished (the firmware's pending-submission count).
+    fn pending_ops(&self) -> u32 {
+        self.initdata
+            .globals
+            .with(|raw, _inner| raw.pending_submissions.load(Ordering::Acquire))
+    }
+
     /// Ring a doorbell on this manager's RTKit transport, or fail with ENODEV without one.
     fn ring_doorbell(&self, message: u64) -> Result {
         let mut guard = self.rtkit.lock();
-        let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        self.sleep_gate(rtk.as_mut())?;
         rtk.send_message(EP_DOORBELL, message)
     }
 
@@ -1672,7 +1779,8 @@ impl GpuManager::ver {
         msg: &fw::channels::DeviceControlMsg::ver,
     ) -> Result<u32> {
         let mut guard = self.rtkit.lock();
-        let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+        self.sleep_gate(rtk.as_mut())?;
         let token = txch.device_control.send(msg);
         rtk.send_message(EP_DOORBELL, MSG_TX_DOORBELL | DOORBELL_DEVCTRL)?;
         Ok(token)
@@ -1853,6 +1961,185 @@ impl Gpu for GpuManager::ver {
             )?,
             window.into_share(),
         )
+    }
+
+    fn sleep_prepare(&self, asc_ctl: *mut u8) -> Result {
+        if self.is_crashed() {
+            dev_warn!(
+                self.dev.as_ref(),
+                "s2r: GPU firmware already crashed before sleep; skipping its stop\n"
+            );
+            return Ok(());
+        }
+        #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+        {
+            let _ = asc_ctl;
+            Err(EBUSY)
+        }
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        {
+            // SAFETY: Reads the sleep driver's state: true where its commit stops coprocessors.
+            if !unsafe { apple_sleep_commit_stops_coprocs() } {
+                return Err(EBUSY);
+            }
+            // User space is frozen by now: let the work already submitted retire.
+            for _ in 0..SLEEP_DRAIN_MS / 5 {
+                if self.pending_ops() == 0 {
+                    break;
+                }
+                fsleep(Delta::from_millis(5));
+            }
+            let left = self.pending_ops();
+            if left != 0 {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "s2r: sleep refused, {} GPU submissions still running\n",
+                    left
+                );
+                return Err(EBUSY);
+            }
+            let rtk = self.rtkit.lock().as_ref().ok_or(ENODEV)?.as_raw();
+            let mut slot = self.sleep_stop.lock();
+            *slot = Some(KBox::new(
+                SleepStop {
+                    rtk,
+                    asc_ctl,
+                    ran: false,
+                    idle_ret: 0,
+                    idle_us: 0,
+                },
+                GFP_KERNEL,
+            )?);
+            let data = slot.as_deref_mut().map_or(core::ptr::null_mut(), |c| {
+                core::ptr::from_mut(c).cast::<core::ffi::c_void>()
+            });
+            let dev = self.raw_device();
+            // SAFETY: `dev` is the bound GPU device; `data` stays at the same address until
+            // `sleep_complete()` unregisters it.
+            let ret =
+                unsafe { apple_sleep_coproc_register_first(dev, Some(legacy_commit_stop), data) };
+            if ret != 0 {
+                *slot = None;
+                return Err(Error::from_errno(ret));
+            }
+            // SAFETY: `dev` was just registered.
+            unsafe { apple_sleep_coproc_set_ready(dev, true) };
+            dev_info!(
+                self.dev.as_ref(),
+                "s2r: GPU firmware stops at the sleep commit\n"
+            );
+            Ok(())
+        }
+    }
+
+    fn sleep_seal(&self) -> Result {
+        if self.sleep_stop.lock().is_none() {
+            return Ok(());
+        }
+        let _guard = self.rtkit.lock();
+        let left = self.pending_ops();
+        if left != 0 {
+            dev_warn!(
+                self.dev.as_ref(),
+                "s2r: sleep refused, {} GPU submissions started after the prepare\n",
+                left
+            );
+            return Err(EBUSY);
+        }
+        self.sleep_sealed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn sleep_holds_pd(&self) -> bool {
+        self.sleep_stop.lock().is_some()
+    }
+
+    fn sleep_complete(&self, start_cpu: &dyn Fn()) {
+        #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+        let _ = start_cpu;
+        #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+        {
+            let Some(stop) = self.sleep_stop.lock().take() else {
+                self.sleep_sealed.store(false, Ordering::Release);
+                return;
+            };
+            let dev = self.raw_device();
+            // SAFETY: `dev` is registered until the unregister below; `stop` outlives it.
+            let (stopped, wake_err) = unsafe {
+                let stopped = stop.ran || apple_sleep_coproc_stopped(dev);
+                let wake_err = apple_sleep_coproc_wake_error(dev);
+                apple_sleep_coproc_unregister(dev);
+                (stopped, wake_err)
+            };
+            // SAFETY: Reads a global PM flag word.
+            let real = unsafe { kernel::bindings::pm_resume_via_firmware() };
+            if !stopped {
+                self.sleep_sealed.store(false, Ordering::Release);
+                dev_info!(
+                    self.dev.as_ref(),
+                    "s2r: sleep refused before the commit; GPU firmware kept running\n"
+                );
+                return;
+            }
+            // From here on the firmware is stopped. `sleep_sealed` stays set until it runs
+            // again, so nothing is sent to a halted mailbox; on failure it stays set for good.
+            if !real {
+                // Refused after the commit: the GPU block was not power-cycled, so the idled
+                // ASC cannot be restarted warm.
+                self.sleep_failed(format_args!(
+                    "s2r: sleep refused after the commit; GPU firmware stays stopped until reboot\n"
+                ));
+                return;
+            }
+            if stop.idle_ret != 0 || wake_err != 0 {
+                self.sleep_failed(format_args!(
+                    "s2r: GPU firmware stop failed at the commit (idle {} wake {})\n",
+                    stop.idle_ret, wake_err
+                ));
+                return;
+            }
+            // Restart without `self.rtkit` held: `apple_rtkit_warm_restart()` flushes the RTKit
+            // workqueue and `apple_rtkit_boot()` waits on messages handled there, and the receive
+            // callbacks take that lock to send. While `sleep_sealed` is set they fail fast.
+            // SAFETY: `stop.rtk` is the RTKit instance installed at probe; it lives as long as the
+            // bound device, and the PM core keeps the device bound across this callback.
+            let res = kernel::error::to_result(unsafe {
+                kernel::bindings::apple_rtkit_warm_restart(stop.rtk)
+            })
+            .and_then(|()| {
+                start_cpu();
+                // SAFETY: As above.
+                kernel::error::to_result(unsafe { kernel::bindings::apple_rtkit_boot(stop.rtk) })
+            });
+            if let Err(e) = res {
+                self.sleep_failed(format_args!(
+                    "s2r: GPU firmware warm restart failed: {:?}\n",
+                    e
+                ));
+                return;
+            }
+            self.sleep_sealed.store(false, Ordering::Release);
+            let kick = self.kick_firmware();
+            dev_info!(
+                self.dev.as_ref(),
+                "s2r: GPU firmware restarted warm (real {}, idle {} us, kick {:?})\n",
+                real,
+                stop.idle_us,
+                kick
+            );
+        }
+    }
+}
+
+#[versions(AGX)]
+impl GpuManager::ver {
+    /// The firmware was stopped at the sleep commit and will not run again: keep the sleep gate
+    /// closed, mark the GPU crashed and fail all pending work.
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    fn sleep_failed(&self, msg: core::fmt::Arguments<'_>) {
+        self.crashed.store(true, Ordering::Relaxed);
+        dev_err!(self.dev.as_ref(), "{}", msg);
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
     }
 }
 
@@ -2188,7 +2475,8 @@ impl GpuManager for GpuManager::ver {
         let mut fwctl = self.fwctl_channel.lock();
         let token = {
             let mut guard = self.rtkit.lock();
-            let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+            let mut rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+            self.sleep_gate(rtk.as_mut())?;
             let token = fwctl.send(&msg);
             rtk.send_message(EP_DOORBELL, MSG_FWCTL)?;
             token
