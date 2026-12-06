@@ -29,7 +29,8 @@ extern "C" {
  *   (%DRM_IOCTL_ANE_H16_EXPORT_DMABUF) and asynchronous fenced execution
  *   (%DRM_IOCTL_ANE_H16_EXEC_SYNC). Minor 3 adds multi-bank surface sets
  *   (&drm_ane_h16_load.bank_count, &drm_ane_h16_export_dmabuf.bank_idx,
- *   &drm_ane_h16_exec_sync.bank_idx).
+ *   &drm_ane_h16_exec_sync.bank_idx) and persistent drm_syncobj timeline
+ *   semaphore execution (%DRM_IOCTL_ANE_H16_EXEC_TIMELINE).
  *
  * The DRM_IOCTL_VERSION major and &drm_ane_get_caps.abi_version both give
  * the ABI version. The two versions share the ioctl numbers and the
@@ -72,6 +73,7 @@ extern "C" {
 #define DRM_ANE_H16_EXEC	0x08
 #define DRM_ANE_H16_EXPORT_DMABUF	0x09
 #define DRM_ANE_H16_EXEC_SYNC	0x0a
+#define DRM_ANE_H16_EXEC_TIMELINE	0x0b
 
 /* ABI version 3: host-built program sections that H16_LOAD places */
 #define DRM_ANE_H16_SECTION_GENERIC		1
@@ -463,6 +465,47 @@ struct drm_ane_h16_exec_sync {
 	__u8 reserved[7];
 };
 
+/**
+ * struct drm_ane_h16_exec_timeline - DRM_IOCTL_ANE_H16_EXEC_TIMELINE argument
+ *	(ABI version 3, accel minor 3)
+ * @count: In. The surface count of the loaded program.
+ * @flags: In. Must include %DRM_ANE_H16_EXEC_IN_PLACE.
+ * @wait_syncobj: In. Optional DRM syncobj handle to wait on before starting
+ *	execution, or 0 for no wait.
+ * @signal_syncobj: In. Optional DRM syncobj handle to signal when execution
+ *	finishes, or 0 to wait synchronously before returning.
+ * @wait_point: In. Timeline point on @wait_syncobj (0 for a binary syncobj;
+ *	must be 0 when @wait_syncobj is 0).
+ * @signal_point: In. Timeline point to add to @signal_syncobj (0 to replace a
+ *	binary syncobj fence; must be 0 when @signal_syncobj is 0).
+ * @bank_idx: In. Surface bank index to execute on (0 to bank_count - 1).
+ * @reserved: Must be zero.
+ *
+ * Persistent drm_syncobj fenced execution on the loaded program's surfaces in
+ * place without per-frame sync_file fd churn. When @signal_syncobj is non-zero,
+ * @wait_syncobj (if non-zero) must already have a fence materialized at
+ * @wait_point (otherwise the ioctl returns -EAGAIN without waiting for
+ * submission, or -EINVAL if a non-zero @wait_point is used with a binary
+ * syncobj); the ioctl attaches the execution's completion fence to
+ * @signal_syncobj at @signal_point (or replaces its binary fence when
+ * @signal_point is 0) and returns immediately without waiting for @wait_syncobj
+ * or execution to finish, dispatching from the wait fence callback without
+ * waking userspace. When @signal_syncobj is 0, the ioctl waits for
+ * @wait_syncobj at @wait_point (waiting for submission on a blocking file, or
+ * returning -EAGAIN on O_NONBLOCK if not yet submitted or signaled) and runs
+ * synchronously before returning.
+ */
+struct drm_ane_h16_exec_timeline {
+	__u32 count;
+	__u32 flags;
+	__u32 wait_syncobj;
+	__u32 signal_syncobj;
+	__u64 wait_point;
+	__u64 signal_point;
+	__u8 bank_idx;
+	__u8 reserved[7];
+};
+
 #define DRM_IOCTL_ANE_GET_CAPS \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_GET_CAPS, struct drm_ane_get_caps)
 #define DRM_IOCTL_ANE_BO_INIT \
@@ -487,6 +530,9 @@ struct drm_ane_h16_exec_sync {
 #define DRM_IOCTL_ANE_H16_EXEC_SYNC \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_H16_EXEC_SYNC, \
 		 struct drm_ane_h16_exec_sync)
+#define DRM_IOCTL_ANE_H16_EXEC_TIMELINE \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_ANE_H16_EXEC_TIMELINE, \
+		struct drm_ane_h16_exec_timeline)
 
 #if defined(__cplusplus)
 }

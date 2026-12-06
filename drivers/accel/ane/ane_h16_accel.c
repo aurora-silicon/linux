@@ -10,6 +10,7 @@
 #include <linux/atomic.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-fence-chain.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/highmem.h>
@@ -38,6 +39,7 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_print.h>
+#include <drm/drm_syncobj.h>
 #include <drm/ane_accel.h>
 
 #include "ane_h16_accel.h"
@@ -1912,6 +1914,147 @@ static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 	return 0;
 }
 
+static int ane_h16_find_wait_fence(struct drm_file *file, u32 handle,
+				   u64 point, bool wait_for_submit,
+				   struct dma_fence **fence)
+{
+	u64 wait_flags = wait_for_submit ? DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT : 0;
+	int ret;
+
+	ret = drm_syncobj_find_fence(file, handle, point, wait_flags, fence);
+	if (ret == -EINVAL && !wait_for_submit) {
+		struct drm_syncobj *syncobj = drm_syncobj_find(file, handle);
+
+		if (!syncobj)
+			return -ENOENT;
+		if (point) {
+			struct dma_fence *cur = drm_syncobj_fence_get(syncobj);
+
+			/*
+			 * Only remap to -EAGAIN when no fence is attached yet
+			 * or the syncobj already holds a timeline chain; a
+			 * non-zero wait_point on a binary syncobj is -EINVAL.
+			 */
+			if (!cur || to_dma_fence_chain(cur))
+				ret = -EAGAIN;
+			dma_fence_put(cur);
+		} else {
+			ret = -EAGAIN;
+		}
+		drm_syncobj_put(syncobj);
+	}
+	return ret;
+}
+
+static int ane_h16_exec_timeline_ioctl(struct drm_device *drm, void *data,
+				       struct drm_file *file)
+{
+	struct ane_h16_accel *a = to_h16_accel(drm);
+	struct ane_h16_accel_file *f = file->driver_priv;
+	struct drm_ane_h16_exec_timeline *args = data;
+	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
+	struct drm_syncobj *out_syncobj = NULL;
+	struct dma_fence_chain *chain = NULL;
+	struct dma_fence *in_fence = NULL;
+	struct dma_fence *out_fence = NULL;
+	int idx, ret;
+
+	if (drm_dev_is_unplugged(drm))
+		return -ENODEV;
+
+	if (!(args->flags & DRM_ANE_H16_EXEC_IN_PLACE) ||
+	    (args->flags & ~DRM_ANE_H16_EXEC_IN_PLACE) ||
+	    !args->count || args->count > ANE_H16_SURFACES ||
+	    args->bank_idx >= DRM_ANE_H16_MAX_BANKS ||
+	    memchr_inv(args->reserved, 0, sizeof(args->reserved)) ||
+	    (!args->wait_syncobj && args->wait_point) ||
+	    (!args->signal_syncobj && args->signal_point))
+		return -EINVAL;
+
+	/*
+	 * Reject requests with no matching loaded program before waiting for
+	 * a future timeline point in drm_syncobj_find_fence().
+	 */
+	ret = ane_h16_file_lock(f, nonblock);
+	if (ret)
+		return ret;
+	if (f->closing || !f->program || args->count != f->program->resource_count ||
+	    args->bank_idx >= ane_h16_program_banks(f->program))
+		ret = -EINVAL;
+	mutex_unlock(&f->lock);
+	if (ret)
+		return ret;
+
+	if (args->signal_syncobj) {
+		out_syncobj = drm_syncobj_find(file, args->signal_syncobj);
+		if (!out_syncobj)
+			return -ENOENT;
+		if (args->signal_point) {
+			/* Allocate chain node up front so completion cannot fail under OOM. */
+			chain = dma_fence_chain_alloc();
+			if (!chain) {
+				drm_syncobj_put(out_syncobj);
+				return -ENOMEM;
+			}
+		}
+	}
+
+	if (args->wait_syncobj) {
+		/*
+		 * Asynchronous submissions (signal_syncobj != 0) must return
+		 * immediately without blocking on an unsubmitted wait point:
+		 * require an already-materialized wait fence and return
+		 * -EAGAIN otherwise, matching O_NONBLOCK. Only blocking
+		 * synchronous submissions (signal_syncobj == 0) wait for
+		 * submission.
+		 */
+		ret = ane_h16_find_wait_fence(file, args->wait_syncobj,
+					      args->wait_point,
+					      !nonblock && !out_syncobj,
+					      &in_fence);
+		if (ret) {
+			dma_fence_chain_free(chain);
+			if (out_syncobj)
+				drm_syncobj_put(out_syncobj);
+			return ret;
+		}
+	}
+
+	if (!out_syncobj) {
+		ret = ane_h16_exec_sync_blocking(drm, f, args->count,
+						 args->bank_idx, nonblock,
+						 in_fence);
+		dma_fence_put(in_fence);
+		return ret;
+	}
+
+	if (!drm_dev_enter(drm, &idx)) {
+		dma_fence_put(in_fence);
+		dma_fence_chain_free(chain);
+		drm_syncobj_put(out_syncobj);
+		return -ENODEV;
+	}
+	ret = ane_h16_exec_sync_submit(a, f, args->count, args->bank_idx,
+				       nonblock, in_fence, &out_fence, NULL);
+	drm_dev_exit(idx);
+	dma_fence_put(in_fence);
+	if (ret) {
+		dma_fence_chain_free(chain);
+		drm_syncobj_put(out_syncobj);
+		return ret;
+	}
+
+	if (args->signal_point)
+		drm_syncobj_add_point(out_syncobj, chain, out_fence,
+				      args->signal_point);
+	else
+		drm_syncobj_replace_fence(out_syncobj, out_fence);
+
+	dma_fence_put(out_fence);
+	drm_syncobj_put(out_syncobj);
+	return 0;
+}
+
 static int ane_h16_open(struct drm_device *drm, struct drm_file *file)
 {
 	struct ane_h16_accel_file *f = kzalloc_obj(*f);
@@ -1975,6 +2118,7 @@ static const struct drm_ioctl_desc ane_h16_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(ANE_H16_EXEC, ane_h16_exec_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(ANE_H16_EXPORT_DMABUF, ane_h16_export_dmabuf_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(ANE_H16_EXEC_SYNC, ane_h16_exec_sync_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(ANE_H16_EXEC_TIMELINE, ane_h16_exec_timeline_ioctl, DRM_RENDER_ALLOW),
 };
 
 /*
@@ -1996,7 +2140,8 @@ static const struct file_operations ane_h16_fops = {
 };
 
 static const struct drm_driver ane_h16_drm_driver = {
-	.driver_features = DRIVER_COMPUTE_ACCEL,
+	.driver_features = DRIVER_COMPUTE_ACCEL | DRIVER_SYNCOBJ |
+			   DRIVER_SYNCOBJ_TIMELINE,
 	.open = ane_h16_open,
 	.postclose = ane_h16_postclose,
 	.ioctls = ane_h16_ioctls,
