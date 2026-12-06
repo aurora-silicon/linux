@@ -3084,7 +3084,7 @@ static void connect_worker(struct work_struct *work)
 		for (n = 0; n < count; n++) {
 			int ring_ret = data_probe_locked(wifi, ring_ids[n], true);
 
-			if (ring_ret && ring_ret != -EBUSY)
+			if (ring_ret && ring_ret != -EALREADY)
 				dev_warn(&wifi->control->pdev->dev, "data ring %u setup failed: %d\n", ring_ids[n], ring_ret);
 		}
 	}
@@ -3224,7 +3224,7 @@ static void connect_worker(struct work_struct *work)
 	if (status == WLAN_STATUS_SUCCESS && auto_rings && !READ_ONCE(wifi->stopping)) {
 		int ring_ret = data_probe_locked(wifi, 25, true);
 
-		if (ring_ret && ring_ret != -EBUSY)
+		if (ring_ret && ring_ret != -EALREADY)
 			dev_warn(&wifi->control->pdev->dev, "data ring 25 setup failed: %d\n", ring_ret);
 	}
 	if (status == WLAN_STATUS_SUCCESS && !READ_ONCE(wifi->stopping)) {
@@ -4355,8 +4355,9 @@ static int data_probe_locked(struct centauri_wifi *wifi, unsigned int id, bool i
 		ret = -EIO;
 		return ret;
 	}
-	if ((!internal && wifi->connecting) || wifi->scan_request ||
-	    (wifi->data_probe_done & BIT(bit))) {
+	if (wifi->data_probe_done & BIT(bit))
+		return -EALREADY;
+	if ((!internal && wifi->connecting) || wifi->scan_request) {
 		ret = -EBUSY;
 		return ret;
 	}
@@ -4452,6 +4453,8 @@ static ssize_t data_probe_write(struct file *file, const char __user *input,
 	mutex_lock(&wifi->lock);
 	ret = data_probe_locked(wifi, id, false);
 	mutex_unlock(&wifi->lock);
+	if (ret == -EALREADY)
+		ret = -EBUSY;
 	return ret ?: count;
 }
 
@@ -5433,15 +5436,18 @@ int centauri_wifi_ensure_shared_data_rings(struct centauri_wifi *wifi)
 	 * faults as soon as a peer sends AWDL data.
 	 */
 	static const unsigned int ring_ids[] = { 76, 15, 18, 12, 78, 79 };
+	const u32 required = BIT(0) | BIT(2) | BIT(4) | BIT(6) | BIT(7) | BIT(8);
 	unsigned int i;
 
 	lockdep_assert_held(&wifi->lock);
 	for (i = 0; i < ARRAY_SIZE(ring_ids); i++) {
 		int ret = data_probe_locked(wifi, ring_ids[i], true);
 
-		if (ret && ret != -EBUSY)
+		if (ret && ret != -EALREADY)
 			return ret;
 	}
+	if ((wifi->data_probe_done & required) != required)
+		return -EBUSY;
 	return 0;
 }
 
@@ -5456,6 +5462,8 @@ int centauri_wifi_open_awdl_tx_ring(struct centauri_wifi *wifi, u16 tr_id,
 	lockdep_assert_held(&wifi->lock);
 	if (readl(wifi->a.bar + 8) != 2)
 		return -EIO;
+	if (!on_78 && !(wifi->data_probe_done & BIT(0)))
+		return -ENODEV;
 	memset(wifi->a.window + ring_offset, 0, slots * 32U);
 	index_write(wifi, 1, tr_id, 0);
 	index_write(wifi, 3, tr_id, 0);
