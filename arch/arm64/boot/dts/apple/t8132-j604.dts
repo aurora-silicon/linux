@@ -158,6 +158,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 1";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -171,6 +172,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 2";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -184,6 +186,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Tweeter";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -197,6 +200,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 1";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -210,6 +214,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 2";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -223,6 +228,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Tweeter";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
