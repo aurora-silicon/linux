@@ -2284,10 +2284,6 @@ impl Queue {
             if same_vm { 2 } else { 1 },
         );
         self.owner = Some(owner);
-        // A closed owner's backing is the binding owner's from now on.
-        if self.pool.populated() {
-            self.backing_owner.get_or_insert(owner);
-        }
         self.channel_index = channel_index;
         self.heavy_run = 0;
         self.rearm_for = None;
