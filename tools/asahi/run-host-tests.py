@@ -810,8 +810,10 @@ ASAHI_TESTS = {
     'rtkit-coreanalytics-tests.py': [(out(), PASS),
                                      (out() + ['--old-ref', 'cacf35543b4d534fccef3033bd2ddbb415a325b2'], PASS)],
     'rtkit-crashlog-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('buffer-header', 'section-header', 'section-size', 'footer-room',
-                                   'mailbox-minimum', 'version-string', 'message-string'), out()),
+        + mutations('--mutation', ('buffer-header', 'header-min-size', 'section-header',
+                                   'section-size', 'payload-size', 'str-minimum',
+                                   'version-minimum', 'time-minimum', 'mailbox-minimum',
+                                   'version-string', 'message-string'), out()),
     # cacf35543b4d steps from an unaligned crash log buffer by the page size and maps it cacheable, unchecked.
     'rtkit-crashlog-map-tests.py': [(out(), PASS),
                                     (out() + ['--old-ref', 'cacf35543b4d534fccef3033bd2ddbb415a325b2'], PASS)],
