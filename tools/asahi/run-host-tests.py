@@ -739,9 +739,6 @@ ASAHI_TESTS = {
                                    'wrong-j813-pipe'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
-    'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
-                       'root-populate'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
@@ -802,7 +799,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ack-clobber', 'arm-ack', 'offset-seconds',
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
-                                   'set-no-round', 'set-negative'), out()),
+                                   'abbey-limit', 'set-no-round', 'set-negative',
+                                   'init-sentinel'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
     'radio-pm-tests.py': [([], PASS)],

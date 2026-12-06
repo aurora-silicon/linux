@@ -517,6 +517,131 @@ static void avd_av1_get_dist_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, avd_av1_get_dist(&seq, 10, 5), 0);
 }
 
+static void avd_av1_try_frame_params_test(struct kunit *test)
+{
+	static const struct v4l2_ctrl_config cfg = {
+		.id = V4L2_CID_STATELESS_AV1_FRAME,
+	};
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct v4l2_ctrl_av1_frame *frame;
+	struct v4l2_ctrl *ctrl;
+	struct avd_ctx *ctx;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	m2m_ctx = kunit_kzalloc(test, sizeof(*m2m_ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, m2m_ctx);
+	ctx->fh.m2m_ctx = m2m_ctx;
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 1);
+	ctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &cfg, NULL);
+	KUNIT_ASSERT_EQ(test, ctx->ctrl_hdl.error, 0);
+	KUNIT_ASSERT_NOT_NULL(test, ctrl);
+	frame = ctrl->p_new.p_av1_frame;
+
+	/* Valid baseline frame with no primary reference. */
+	memset(frame, 0, sizeof(*frame));
+	frame->primary_ref_frame = 7;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+
+	/* Out-of-range primary_ref_frame or invalid primary ref_frame_idx. */
+	frame->primary_ref_frame = 8;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->primary_ref_frame = 255;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->primary_ref_frame = 0;
+	frame->ref_frame_idx[0] = -1;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->ref_frame_idx[0] = V4L2_AV1_TOTAL_REFS_PER_FRAME;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->ref_frame_idx[0] = 0;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+
+	/*
+	 * Skip-mode references must be inter frames 1..7 (AV1 6.8.22); 0
+	 * underflows skip_mode_frame[i] - 1 and >7 wraps the 3-bit field.
+	 */
+	frame->flags = V4L2_AV1_FRAME_FLAG_SKIP_MODE_ALLOWED;
+	frame->skip_mode_frame[0] = V4L2_AV1_REF_INTRA_FRAME;
+	frame->skip_mode_frame[1] = V4L2_AV1_REF_LAST_FRAME;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->skip_mode_frame[0] = V4L2_AV1_REF_LAST_FRAME;
+	frame->skip_mode_frame[1] = V4L2_AV1_REF_INTRA_FRAME;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->skip_mode_frame[0] = V4L2_AV1_REF_ALTREF_FRAME + 1;
+	frame->skip_mode_frame[1] = V4L2_AV1_REF_LAST_FRAME;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->skip_mode_frame[0] = V4L2_AV1_REF_LAST_FRAME;
+	frame->skip_mode_frame[1] = V4L2_AV1_REF_ALTREF_FRAME;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+
+	/*
+	 * Loop restoration unit shifts: lr_unit_shift is 0..2 (3 overflows
+	 * the 2-bit AV1_LR_UNIT0 field to 0) and lr_uv_shift is 0..1; per
+	 * AV1 5.9.20 lr_unit_shift == 0 with lr_uv_shift == 1 is valid on
+	 * 4:2:0 64x64 superblocks (64 luma, 32 chroma -> unit codes 1, 0, 0).
+	 */
+	frame->flags = 0;
+	frame->loop_restoration.flags = V4L2_AV1_LOOP_RESTORATION_FLAG_USES_LR;
+	frame->loop_restoration.lr_unit_shift = 3;
+	frame->loop_restoration.lr_uv_shift = 0;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->loop_restoration.lr_unit_shift = 2;
+	frame->loop_restoration.lr_uv_shift = 2;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->loop_restoration.lr_unit_shift = 0;
+	frame->loop_restoration.lr_uv_shift = 1;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+	frame->loop_restoration.lr_unit_shift = 2;
+	frame->loop_restoration.lr_uv_shift = 1;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+	frame->loop_restoration.lr_unit_shift = 0;
+	frame->loop_restoration.lr_uv_shift = 0;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+
+	/* Out-of-range restoration types must not wrap 2-bit AV1_LR_TYPE*. */
+	frame->loop_restoration.frame_restoration_type[1] =
+		V4L2_AV1_FRAME_RESTORE_SWITCHABLE + 1;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), -EINVAL);
+	frame->loop_restoration.frame_restoration_type[1] =
+		V4L2_AV1_FRAME_RESTORE_SWITCHABLE;
+	KUNIT_EXPECT_EQ(test, avd_av1_fmt_ops.try_ctrl(ctx, ctrl), 0);
+
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+}
+
+static void avd_av1_hdr_common_order_hint_test(struct kunit *test)
+{
+	struct v4l2_ctrl_av1_sequence seq = {
+		.bit_depth = 8,
+		.flags = V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_X |
+			 V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y,
+		.order_hint_bits = 0,
+	};
+	struct v4l2_ctrl_av1_frame *frame;
+	u32 hdr;
+
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+
+	/*
+	 * With ENABLE_ORDER_HINT clear, order_hint_bits is 0; bits 3:1 must
+	 * stay 0 rather than underflowing (0 - 1) into 7.
+	 */
+	hdr = avd_av1_hdr_common(&seq, frame);
+	KUNIT_EXPECT_EQ(test, (hdr >> 1) & 7U, 0U);
+	KUNIT_EXPECT_EQ(test, (hdr >> 4) & 1U, 0U);
+
+	/* With ENABLE_ORDER_HINT set, bits 3:1 encode order_hint_bits - 1. */
+	seq.flags |= V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT;
+	for (u8 bits = 1; bits <= 8; bits++) {
+		seq.order_hint_bits = bits;
+		hdr = avd_av1_hdr_common(&seq, frame);
+		KUNIT_EXPECT_EQ(test, (hdr >> 1) & 7U, (u32)(bits - 1));
+		KUNIT_EXPECT_EQ(test, (hdr >> 4) & 1U, 1U);
+	}
+}
+
 static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_tiles_valid_test),
 	KUNIT_CASE(avd_av1_tiles_count_test),
@@ -530,6 +655,8 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_shear_params_overflow_test),
 	KUNIT_CASE(avd_av1_try_sequence_order_hint_test),
 	KUNIT_CASE(avd_av1_get_dist_test),
+	KUNIT_CASE(avd_av1_try_frame_params_test),
+	KUNIT_CASE(avd_av1_hdr_common_order_hint_test),
 	{}
 };
 

@@ -1325,6 +1325,94 @@ static void asc_test_filter_coef_bounds(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, asc_filter_coef(NULL, 9, 4, 0), 0);
 }
 
+/*
+ * MSR23 stride validation, compose offset overflow protection, and partial
+ * zero-width crop/compose rectangle rejection.
+ */
+static void asc_test_msr23_stride_and_region_bounds(struct kunit *test)
+{
+	u32 *img = kunit_kzalloc(test, MSR23_IMG_LEN, GFP_KERNEL);
+	struct msr23_job job = {};
+	struct msr23_built out;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+
+	/* Zero or undersized plane 0 stride on either side must be rejected. */
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 640, 480, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 640, 480, 4, 0);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+
+	job.src.stride[0] = 0;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.src.stride[0] = 640 * 4 - 4;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.src.stride[0] = 640 * 4;
+
+	job.dst.stride[0] = 0;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.dst.stride[0] = 640 * 4 - 4;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	/* 10-bit P010 needs 2 bytes per luma sample and 2 bytes per chroma sample. */
+	job = (struct msr23_job){};
+	msr23_pic(&job.src, V4L2_PIX_FMT_P010, 640, 480, 2, 2);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_P010, 640, 480, 2, 2);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+	job.src.stride[0] = 640;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.src.stride[0] = 1280;
+	job.src.stride[1] = 640;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	/* Two-plane Y'CbCr formats must validate chroma stride (including NV24 2*width). */
+	job = (struct msr23_job){};
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 640, 480, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV24, 640, 480, 1, 2);
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+	job.src.stride[1] = 0;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.src.stride[1] = 640;
+	job.dst.stride[1] = 640;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+
+	/* Large strides that wrap 32-bit dst_off[0] or dst_off[1] must be rejected. */
+	job = (struct msr23_job){};
+	msr23_pic(&job.src, V4L2_PIX_FMT_ABGR32, 640, 640, 4, 0);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_ABGR32, 1280, 1280, 4, 0);
+	job.compose = (struct v4l2_rect){ 0, 256, 640, 640 };
+	job.dst.stride[0] = 0x01000000U;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	KUNIT_EXPECT_EQ(test, msr23_build(&job, img, &out), -EINVAL);
+
+	job = (struct msr23_job){};
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 640, 640, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 1280, 1280, 1, 1);
+	job.compose = (struct v4l2_rect){ 64, 512, 640, 640 };
+	job.dst.stride[1] = 0x01000000U;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	KUNIT_EXPECT_EQ(test, msr23_build(&job, img, &out), -EINVAL);
+
+	/* Partial rectangles with width == 0 must not silently become whole-picture. */
+	job = (struct msr23_job){};
+	msr23_pic(&job.src, V4L2_PIX_FMT_NV12, 640, 480, 1, 1);
+	msr23_pic(&job.dst, V4L2_PIX_FMT_NV12, 640, 480, 1, 1);
+	job.crop = (struct v4l2_rect){ -4, 0, 0, 100 };
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.crop = (struct v4l2_rect){ 100, 50, 0, 0 };
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.crop = (struct v4l2_rect){};
+	job.compose = (struct v4l2_rect){ 0, 0, 0, 32 };
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	job.compose = (struct v4l2_rect){};
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+
+	/* NULL pointers must return -EINVAL rather than dereferencing. */
+	KUNIT_EXPECT_EQ(test, msr23_check(NULL), -EINVAL);
+	KUNIT_EXPECT_EQ(test, msr23_build(NULL, img, &out), -EINVAL);
+	KUNIT_EXPECT_EQ(test, msr23_build(&job, NULL, &out), -EINVAL);
+	KUNIT_EXPECT_EQ(test, msr23_build(&job, img, NULL), -EINVAL);
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -1347,6 +1435,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_msr23_height_and_enc_rejects),
 	KUNIT_CASE(asc_test_job_msr23_only_and_scale_overflow),
 	KUNIT_CASE(asc_test_filter_coef_bounds),
+	KUNIT_CASE(asc_test_msr23_stride_and_region_bounds),
 	{}
 };
 

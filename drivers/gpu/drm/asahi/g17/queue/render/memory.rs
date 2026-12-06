@@ -371,7 +371,7 @@ impl Compact {
     /// M5: a shared-RW object of `size` bytes mapped in the client's compact window as `object`.
     fn m5(alloc: &Allocator<'_>, vm: &mmu::Vm, object: PairObject, size: usize) -> Result<Self> {
         let size = size.checked_next_multiple_of(mmu::UAT_PGSZ).ok_or(EOVERFLOW)?;
-        let backing = alloc.backing(size, CpuMap::WriteCombined)?;
+        let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
         let mapping = object.map(&backing, vm, 0..size, mmu::PROT_GPU_SHARED_RW)?;
         Ok(Self { address: mapping.iova(), mapping: Some(mapping), _backing: backing })
     }
@@ -380,7 +380,7 @@ impl Compact {
         if alloc.uat.is_m5() {
             return Err(EINVAL);
         }
-        let backing = alloc.backing(size, CpuMap::WriteCombined)?;
+        let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
         let mapping = buffer::compact_alias(
             &backing,
             vm,
@@ -468,7 +468,8 @@ pub(super) struct NeoGeneration {
 }
 impl NeoGeneration {
     fn allocate_state(alloc: &Allocator<'_>, vm: &mmu::Vm) -> Result<KernelObject> {
-        alloc.object(
+        KernelObject::new(
+            alloc.dev,
             vm,
             crate::g17::object::Placement::In(vm.client_private_range(), cfg::TVB_PAGE),
             storage::STATE_SIZE,
@@ -485,10 +486,13 @@ impl NeoGeneration {
             mmu::PROT_GPU_FW_SHARED_RW,
             mmu::UAT_PGSZ,
         )?;
+        // The fragment status page's kernel mapping, in the upper half every execution context
+        // includes, is the firmware's alone: the firmware reads the status there, and the GPU
+        // writes it through the client alias below.
         let fragment = alloc.kernel(
             mmu::UAT_PGSZ,
             mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
         let fragment_client = buffer::compact_alias(
@@ -687,7 +691,8 @@ impl Memory {
                 )
             })?;
         }
-        let registers = if m5 { None } else { Some(alloc.object(
+        let registers = if m5 { None } else { Some(KernelObject::new(
+            alloc.dev,
             vm,
             crate::g17::object::Placement::In(vm.client_private_range(), mmu::UAT_PGSZ as u64),
             mmu::UAT_PGSZ,

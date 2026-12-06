@@ -724,7 +724,7 @@ static bool spihid_process_device_info(struct spihid_apple *spihid, u32 iface,
 
 		if (soff < len && slen <= len - soff &&
 		    slen < sizeof(spihid->serial)) {
-			memcpy(spihid->vendor, payload + soff, slen);
+			memcpy(spihid->serial, payload + soff, slen);
 			spihid->serial[slen] = '\0';
 		}
 

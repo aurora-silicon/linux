@@ -71,7 +71,7 @@ struct Context;impl Context{fn vm(&self)->&Vm{&Vm}}
 // A G17P compute pool is sized in blocks; the sizes only flow through here.
 type ComputeCapacity=usize;
 struct Backend{shared:Shared,context:Context,owner:u64}
-struct Allocator<'a>{dev:&'a (),uat:&'a (),client:Option<&'a ()>}
+struct Allocator<'a>{dev:&'a (),uat:&'a ()}
 struct Pages;struct Alias;
 impl Pages{
  fn for_compute(_:&Allocator<'_>,_:ComputeCapacity,_:Option<&()>)->Result<Self>{PAGES.store(true,Ordering::SeqCst);Ok(Self)}
