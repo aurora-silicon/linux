@@ -1532,6 +1532,54 @@ static void apr_test_apri_layout_bounds(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apr_parse_init(&bad_short, buf, 16, init), -EINVAL);
 }
 
+static void apr_test_budget_u64_overflow(struct kunit *test)
+{
+	u32 target, max;
+	unsigned int p;
+
+	/*
+	 * 0x80000000 x 0x80000000 HQ has m = 2^61; 8 * m wraps u64 to 0
+	 * unless multiplication overflow is checked before scaling.
+	 */
+	apr_frame_budget(APR_PROFILE_HQ, 0x80000000U, 0x80000000U, &target, &max);
+	KUNIT_EXPECT_EQ(test, target, U32_MAX);
+	KUNIT_EXPECT_EQ(test, max, U32_MAX);
+
+	/* Every profile must saturate to U32_MAX at extreme u32 dimensions. */
+	for (p = 0; p < APR_PROFILES; p++) {
+		apr_frame_budget(p, U32_MAX, U32_MAX, &target, &max);
+		KUNIT_EXPECT_EQ_MSG(test, target, U32_MAX, "profile %u target", p);
+		KUNIT_EXPECT_EQ_MSG(test, max, U32_MAX, "profile %u max", p);
+	}
+}
+
+static void apr_test_slice_count_u32_overflow(struct kunit *test)
+{
+	/* 65536 x 65536 macroblocks = 2^32 slices must saturate, not wrap to 0. */
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1048576, 1048576, 0), U32_MAX);
+	/* 65537 x 65536 macroblocks must not wrap modulo 2^32 below APR_MAX_SLICES. */
+	KUNIT_EXPECT_EQ(test, apr_slice_count(1048592, 1048576, 0), U32_MAX);
+	KUNIT_EXPECT_EQ(test, apr_slice_count(U32_MAX, U32_MAX, 0), U32_MAX);
+}
+
+static void apr_test_ring_advance_wrap_and_bounds(struct kunit *test)
+{
+	const u32 r = APR_RING_BYTES;
+	const u32 g = APR_RING_GENERATION;
+
+	/* Multiple ring wraps must keep offset < ring_bytes and track generation parity. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 2 * r, r), 0x100U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 3 * r, r), g | 0x100U);
+
+	/* u32 addition overflow must not corrupt offset or drop generation toggles. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, U32_MAX - r + 1, r), g | 0x100U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, U32_MAX, r), 0xffU);
+
+	/* Invalid ring sizes must return 0 cleanly. */
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 0x100, 0), 0U);
+	KUNIT_EXPECT_EQ(test, apr_ring_advance(0x100, 0x100, g + 1), 0U);
+}
+
 static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_qmat_regs),
 	KUNIT_CASE(apr_test_dc_scale),
@@ -1574,6 +1622,9 @@ static struct kunit_case apr_test_cases[] = {
 	KUNIT_CASE(apr_test_budget_and_slice_bounds),
 	KUNIT_CASE(apr_test_ring_write_bounds),
 	KUNIT_CASE(apr_test_apri_layout_bounds),
+	KUNIT_CASE(apr_test_budget_u64_overflow),
+	KUNIT_CASE(apr_test_slice_count_u32_overflow),
+	KUNIT_CASE(apr_test_ring_advance_wrap_and_bounds),
 	{}
 };
 
