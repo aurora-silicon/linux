@@ -271,6 +271,21 @@ int main(void)
 	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
 	CHECK(disconnects == 2 && !hpd_events && fabric_unplugs == 1);
 
+	SETUP("firmware-unplug-gpio-error", -EIO, false);
+	dcp_hdmi_s2r_note_reported(&dcp, false);
+	con.connected = false;
+	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
+	dcp_hdmi_s2r_clear_reported(&dcp);
+	CHECK(dcp.dptxport[0].connected && !dcp.hdmi_s2r_reported);
+	CHECK(dcp.hdmi_release_retry && dcp.hdmi_unplug_notify_owed);
+	CHECK(!disconnects && !fabric_unplugs);
+	dcp_hdmi_s2r_note_reported(&dcp, false);
+	hpd.level = 0;
+	CHECK(dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0) == 1);
+	CHECK(!dcp.dptxport[0].connected && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
+	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
+	CHECK(disconnects == 1 && !hpd_events && fabric_unplugs == 1);
+
 	SETUP("standby-expiry-retry", 0, false);
 	dcp.v27_sleep_transport = true;
 	release_error = -EIO;
