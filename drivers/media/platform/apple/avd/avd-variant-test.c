@@ -240,7 +240,7 @@ static void avd_interchange_variants(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, avd_t8142_variant.interchange);
 	KUNIT_EXPECT_FALSE(test, avd_t8103_variant.interchange);
 	KUNIT_EXPECT_FALSE(test, avd_t8112_variant.interchange);
-	KUNIT_EXPECT_FALSE(test, avd_t8132_variant.interchange);
+	KUNIT_EXPECT_TRUE(test, avd_t8132_variant.interchange);
 }
 
 static struct kunit_case avd_variant_cases[] = {
