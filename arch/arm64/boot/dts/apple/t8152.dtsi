@@ -474,3 +474,51 @@
 };
 
 #include "t8152-peripherals.dtsi"
+
+/*
+ * SoC-invariant display and SBR DART structural wiring matching
+ * t8152-j873-dcp.dtsi, t8152-j873-dpaudio.dtsi, and t8152-j804.dts.
+ * Node status stays owned by each board; all newly decorated nodes
+ * remain disabled on J804 and J833ct (sbr_dart on J804 already sets
+ * apple,retain-translation).
+ */
+&sbr_dart {
+	apple,retain-translation;
+};
+
+&dcp_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&disp0_isoc_dart {
+	apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+};
+
+&dcpext0_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&dispext0_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&dispext0_isoc_dart {
+	apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+};
+
+&dcpext1_dart {
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&dispext1_dart {
+	reg-names = "dart", "dapf";
+	apple,dma-range = <0x108 0x0 0x8 0x0>;
+};
+
+&dispext1_isoc_dart {
+	apple,dma-range = /bits/ 64 <0x10000000000 0x1000000000>;
+};

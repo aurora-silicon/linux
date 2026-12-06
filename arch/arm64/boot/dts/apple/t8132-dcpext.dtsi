@@ -81,6 +81,7 @@
 		dma-noncoherent;
 		apple,dcp-index = <1>;
 		apple,bw-scratch = <&pmgr_dcpext 0 4 0>;
+		apple,display-power = <&dcp_power>;
 		status = "disabled";
 
 		dcpext0_piodma: piodma {
@@ -160,6 +161,7 @@
 		dma-noncoherent;
 		apple,dcp-index = <2>;
 		apple,bw-scratch = <&pmgr_dcpext 1 4 0>;
+		apple,display-power = <&dcp_power>;
 		status = "disabled";
 
 		dcpext1_piodma: piodma {
