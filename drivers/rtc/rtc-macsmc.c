@@ -181,7 +181,7 @@ static int macsmc_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	}
 
 	/* This sets the offset such that the set second begins now */
-	off = (rtc_tm_to_time64(tm) << RTC_SEC_SHIFT) - ctr;
+	off = ((u64)rtc_tm_to_time64(tm) << RTC_SEC_SHIFT) - ctr;
 	put_unaligned_le64(off, off_buf);
 	ret = nvmem_cell_write(rtc->rtc_offset, off_buf, RTC_BYTES);
 	ret = ret < 0 ? ret : 0;

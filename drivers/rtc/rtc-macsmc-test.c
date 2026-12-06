@@ -685,7 +685,6 @@ struct macsmc_rtc_race_ctx {
 	struct macsmc_rtc_test *rtc_ctx;
 	struct rtc_wkalrm alrm;
 	int alarm_ret;
-	struct task_struct *worker;
 	atomic_t go;
 	atomic_t in_alarm_window;
 	atomic_t interleaved;
@@ -697,6 +696,11 @@ static struct macsmc_rtc_race_ctx *macsmc_rtc_race_global;
 
 static void macsmc_rtc_test_clear_race_ctx(void *data)
 {
+	struct macsmc_rtc_test *ctx = data;
+
+	ctx->on_offset_read = NULL;
+	ctx->on_offset_write = NULL;
+	ctx->on_alarm_write = NULL;
 	macsmc_rtc_race_global = NULL;
 }
 
@@ -714,7 +718,8 @@ static int macsmc_rtc_race_worker_fn(void *data)
 
 	while (!kthread_should_stop()) {
 		set_current_state(TASK_INTERRUPTIBLE);
-		if (!kthread_should_stop() && !atomic_read(&rctx->go))
+		/* Pairs with atomic_set_release(&rctx->go, 1) in the test thread. */
+		if (!kthread_should_stop() && !atomic_read_acquire(&rctx->go))
 			schedule();
 		__set_current_state(TASK_RUNNING);
 		if (kthread_should_stop())
@@ -781,10 +786,13 @@ static void macsmc_rtc_test_concurrent_set_time_alarm_race(struct kunit *test)
 	ctx->clkm = 0;
 
 	macsmc_rtc_race_global = rctx;
+	ctx->on_offset_read = macsmc_rtc_race_on_offset_read;
+	ctx->on_offset_write = macsmc_rtc_race_on_offset_write;
+	ctx->on_alarm_write = macsmc_rtc_race_on_alarm_write;
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test,
 						  macsmc_rtc_test_clear_race_ctx,
-						  NULL),
+						  ctx),
 			0);
 
 	task = kthread_create(macsmc_rtc_race_worker_fn, rctx, "rtc-race-test");
@@ -795,23 +803,20 @@ static void macsmc_rtc_test_concurrent_set_time_alarm_race(struct kunit *test)
 						  macsmc_rtc_test_stop_kthread,
 						  task),
 			0);
-	rctx->worker = task;
-	wake_up_process(task);
 
-	ctx->on_offset_read = macsmc_rtc_race_on_offset_read;
-	ctx->on_offset_write = macsmc_rtc_race_on_offset_write;
-	ctx->on_alarm_write = macsmc_rtc_race_on_alarm_write;
-
-	atomic_set(&rctx->go, 1);
+	/* Pairs with atomic_read_acquire(&rctx->go) in the worker thread. */
+	atomic_set_release(&rctx->go, 1);
 	wake_up_process(task);
-	wait_for_completion(&rctx->offset_read);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&rctx->offset_read,
+						    msecs_to_jiffies(5000)),
+			0UL);
 
 	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_set(ctx, RTC_TEST_T + 3600), 0);
-	wait_for_completion(&rctx->done);
-
-	ctx->on_offset_read = NULL;
-	ctx->on_offset_write = NULL;
-	ctx->on_alarm_write = NULL;
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&rctx->done,
+						    msecs_to_jiffies(5000)),
+			0UL);
 
 	KUNIT_EXPECT_EQ(test, rctx->alarm_ret, 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&rctx->interleaved), 0);
