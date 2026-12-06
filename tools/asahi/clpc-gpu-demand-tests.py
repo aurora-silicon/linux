@@ -330,6 +330,10 @@ def main():
     t8142_dts = (ROOT / 'arch/arm64/boot/dts/apple/t8142-j813-j815.dtsi').read_text()
     t8142_states, t8142_busy = parse_t8142_gpu_busy(t8142_dts)
     test_dt_negative_controls(t8142_dts, 't8142', parse_t8142_gpu_busy)
+    j704_dts = (ROOT / 'arch/arm64/boot/dts/apple/t8142-j704.dts').read_text()
+    j704_states, j704_busy = parse_t8142_gpu_busy(j704_dts)
+    assert j704_states == t8142_states and j704_busy == t8142_busy, \
+        f't8142-j704.dts ladder ({j704_states}, {j704_busy}) diverged from t8142-j813-j815.dtsi'
 
     t6041_dt = (
         'static const u32 t6041_gpu_states[] = {' + ', '.join(str(x) for x in gpu_states) + '};\n'

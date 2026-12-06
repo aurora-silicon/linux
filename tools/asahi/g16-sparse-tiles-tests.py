@@ -46,6 +46,7 @@ mod uapi {
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY: u32 = 1 << 11;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD: u32 = 1 << 12;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_SPARSE_TILES: u32 = 1 << __SPARSE_SHIFT__;
+    pub const DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS: u64 = 1 << 44;
     pub const DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED: u64 = 1 << 48;
 
     #[derive(Default)]
@@ -61,6 +62,7 @@ mod uapi {
         pub max_frequency_khz: u32,
         pub usc_generation: u32,
         pub gpu_hal_generation: u32,
+        pub max_mesh_workgroups: u32,
         pub max_commands_per_submission: u32,
         pub max_attachments: u32,
         pub core_masks: [u64; 4],
@@ -103,6 +105,7 @@ struct Cfg {
     gpu_hal_generation: u32,
     max_tile_buffer: u32,
     pub supports_few_primitives: bool,
+    pub max_mesh_workgroups: u32,
 }
 
 struct Abi(bool);
@@ -140,6 +143,7 @@ fn mock_gpu(gen: u32) -> Gpu {
             gpu_hal_generation: 2,
             max_tile_buffer: hw::sizes::TILE_BUFFER_48K,
             supports_few_primitives: gen >= 16,
+            max_mesh_workgroups: 0,
         },
         abi: Abi(false),
         id: Id { core_masks: [0x3ff, 0] },
