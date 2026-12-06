@@ -1075,10 +1075,33 @@ static int cs42l42_set_bclk_ratio(struct snd_soc_dai *dai,
 	return 0;
 }
 
-/* Move the codec onto SCLK if this is the first stream, then unmute it. */
-static int cs42l42_unmute_locked(struct snd_soc_component *component, int stream)
+/*
+ * Whether the host still clocks @stream: always for an unmute from ASoC (@clocked is
+ * NULL), and for the resume unmute work until the stream's STOP, SUSPEND or PAUSE_PUSH
+ * trigger clears its bit in @clocked.
+ */
+static bool cs42l42_still_clocked(const unsigned long *clocked, int stream)
+{
+	return !clocked || test_bit(stream, clocked);
+}
+
+/*
+ * Move the codec onto SCLK if this is the first stream, then unmute it.
+ *
+ * The resume unmute work passes the streams the host has triggered in @clocked. The
+ * stream can be stopped while the PLL locks, so it is checked again before the codec
+ * leaves the oscillator and before the headphone is unmuted; either check failing
+ * returns -EAGAIN with the headphone still muted. Stopped before the switch, the PLL
+ * is stopped again and the codec stays on the oscillator. Stopped after it, the codec
+ * stays on SCLK with its stream_use bit set, as a stream stopped at D0 is until its
+ * mute: the host keeps SCLK running until the codec's mute_stream() has switched back
+ * (see the mute below), and that takes stream_lock, so it runs after this.
+ */
+static int cs42l42_unmute_locked(struct snd_soc_component *component, int stream,
+				 const unsigned long *clocked)
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+	bool pll = pll_ratio_table[cs42l42->pll_config].mclk_src_sel;
 	unsigned int regval;
 	int ret;
 
@@ -1093,7 +1116,7 @@ static int cs42l42_unmute_locked(struct snd_soc_component *component, int stream
 		 * one of the "DAC" or "ADC" widgets will already have
 		 * powered-up.
 		 */
-		if (pll_ratio_table[cs42l42->pll_config].mclk_src_sel) {
+		if (pll) {
 			snd_soc_component_update_bits(component, CS42L42_PLL_CTL1,
 						      CS42L42_PLL_START_MASK, 1);
 
@@ -1124,7 +1147,17 @@ static int cs42l42_unmute_locked(struct snd_soc_component *component, int stream
 							      CS42L42_PLL_START_MASK, 0);
 				return ret;
 			}
+		}
 
+		/* The host stopped the stream while the PLL locked: stay on the oscillator */
+		if (!cs42l42_still_clocked(clocked, stream)) {
+			if (pll)
+				snd_soc_component_update_bits(component, CS42L42_PLL_CTL1,
+							      CS42L42_PLL_START_MASK, 0);
+			return -EAGAIN;
+		}
+
+		if (pll) {
 			/* PLL must be running to drive glitchless switch logic */
 			snd_soc_component_update_bits(component,
 						      CS42L42_MCLK_SRC_SEL,
@@ -1137,6 +1170,10 @@ static int cs42l42_unmute_locked(struct snd_soc_component *component, int stream
 				       ARRAY_SIZE(cs42l42_to_sclk_seq));
 	}
 	cs42l42->stream_use |= 1 << stream;
+
+	/* Stopped during the switch: the headphone stays muted */
+	if (!cs42l42_still_clocked(clocked, stream))
+		return -EAGAIN;
 
 	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		/* Un-mute the headphone */
@@ -1157,7 +1194,9 @@ static int cs42l42_unmute_locked(struct snd_soc_component *component, int stream
  * The held unmute is only dropped once it has been applied. If the PLL does
  * not lock, the codec stays on the oscillator and the unmute stays held for
  * the stream's next START, RESUME or PAUSE_RELEASE: with PCM RESUME there may
- * be no new prepare to unmute it.
+ * be no new prepare to unmute it. The same holds when the host stops, suspends
+ * or pauses the stream while this runs (cs42l42_unmute_locked() checks again
+ * before each step that needs SCLK).
  */
 static void cs42l42_resume_unmute_work(struct work_struct *work)
 {
@@ -1171,7 +1210,14 @@ static void cs42l42_resume_unmute_work(struct work_struct *work)
 		    !test_bit(stream, &cs42l42->resume_unmute))
 			continue;
 
-		ret = cs42l42_unmute_locked(cs42l42->resume_unmute_dai->component, stream);
+		ret = cs42l42_unmute_locked(cs42l42->resume_unmute_dai->component, stream,
+					    &cs42l42->resume_unmute_clocked);
+		if (ret == -EAGAIN) {
+			/* Stopped meanwhile: its trigger cleared the clocked bit */
+			dev_dbg(cs42l42->dev, "stream %d stopped before its resume unmute\n",
+				stream);
+			continue;
+		}
 		if (ret) {
 			/* SCLK is not there yet: wait for the next trigger */
 			clear_bit(stream, &cs42l42->resume_unmute_clocked);
@@ -1242,7 +1288,7 @@ int cs42l42_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 			return 0;
 		}
 
-		return cs42l42_unmute_locked(component, stream);
+		return cs42l42_unmute_locked(component, stream, NULL);
 	}
 
 	return 0;

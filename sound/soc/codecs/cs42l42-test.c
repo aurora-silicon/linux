@@ -57,7 +57,29 @@ struct cs42l42_test_priv {
 
 	unsigned int num_lock_reads;
 	bool pll_locks;
+
+	/*
+	 * A host trigger @stop_cmd on @stop_substream, run from inside the driver right
+	 * after its first access to @stop_reg: a PLL lock read that saw the lock, or the
+	 * write that moves the codec onto SCLK. It ends the host clock.
+	 */
+	struct snd_pcm_substream *stop_substream;
+	int stop_cmd;
+	unsigned int stop_reg;
+	bool stopped;
 };
+
+static void cs42l42_test_host_stop(struct cs42l42_test_priv *priv, unsigned int reg)
+{
+	if (!priv->stop_substream || priv->stopped || reg != priv->stop_reg)
+		return;
+
+	priv->stopped = true;
+	priv->pll_locks = false;
+	KUNIT_EXPECT_EQ(priv->test, priv->dai.driver->ops->trigger(priv->stop_substream,
+								   priv->stop_cmd,
+								   &priv->dai), 0);
+}
 
 struct cs42l42_test_clk_param {
 	unsigned int sclk;
@@ -83,6 +105,20 @@ static const struct cs42l42_test_power_param cs42l42_test_low_power[] = {
 	{ .state = SNDRV_CTL_POWER_D3cold, .name = "D3cold" },
 };
 
+struct cs42l42_test_stop_param {
+	int cmd;
+	/* The trigger that clocks the stream again afterwards */
+	int restart_cmd;
+	const char *name;
+};
+
+/* The host triggers that end SCLK, which can come while the resume unmute work runs */
+static const struct cs42l42_test_stop_param cs42l42_test_stops[] = {
+	{ SNDRV_PCM_TRIGGER_STOP, SNDRV_PCM_TRIGGER_START, "STOP" },
+	{ SNDRV_PCM_TRIGGER_SUSPEND, SNDRV_PCM_TRIGGER_RESUME, "SUSPEND" },
+	{ SNDRV_PCM_TRIGGER_PAUSE_PUSH, SNDRV_PCM_TRIGGER_PAUSE_RELEASE, "PAUSE_PUSH" },
+};
+
 static int cs42l42_test_reg_read(void *context, unsigned int reg, unsigned int *val)
 {
 	struct cs42l42_test_priv *priv = context;
@@ -93,6 +129,8 @@ static int cs42l42_test_reg_read(void *context, unsigned int reg, unsigned int *
 	if (reg == CS42L42_PLL_LOCK_STATUS) {
 		priv->num_lock_reads++;
 		*val = priv->pll_locks ? CS42L42_TEST_PLL_LOCKED : 0;
+		if (*val)
+			cs42l42_test_host_stop(priv, reg);
 		return 0;
 	}
 
@@ -117,6 +155,8 @@ static int cs42l42_test_reg_write(void *context, unsigned int reg, unsigned int 
 	}
 
 	priv->regs[reg] = val;
+	if (reg != CS42L42_OSC_SWITCH || val == CS42L42_SCLK_PRESENT_MASK)
+		cs42l42_test_host_stop(priv, reg);
 
 	return 0;
 }
@@ -605,6 +645,112 @@ static void cs42l42_test_resume_pll_fail_keeps_held_unmute(struct kunit *test)
 					  &priv->cs42l42.resume_unmute));
 }
 
+/* The host clocks the stream again with @cmd, host DAI first, and the work runs */
+static void cs42l42_test_host_restart(struct kunit *test, struct cs42l42_test_pcm *pcm,
+				      int cmd)
+{
+	struct cs42l42_test_priv *priv = test->priv;
+	struct snd_pcm_substream *substream = pcm->pcm_file.substream;
+
+	priv->stop_substream = NULL;
+	priv->pll_locks = true;
+	cs42l42_test_clear_log(priv);
+	KUNIT_EXPECT_EQ(test, priv->dai.driver->ops->trigger(substream, cmd, &priv->dai), 0);
+	flush_work(&priv->cs42l42.resume_unmute_work);
+}
+
+/*
+ * The host stops, suspends or pauses the stream after the resume unmute work has
+ * seen the PLL lock but before it moved the codec onto SCLK. The codec must stay on
+ * the oscillator with the PLL stopped and the headphone muted, and the unmute stays
+ * held for the stream's next trigger.
+ */
+static void cs42l42_test_resume_stop_after_pll_lock(struct kunit *test)
+{
+	const struct cs42l42_test_stop_param *param = test->param_value;
+	const struct cs42l42_test_clk_param *clk = &cs42l42_test_pll_clks[0];
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_test_pcm *pcm;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "card power state needs CONFIG_PM");
+	pcm = cs42l42_test_suspend_resume(test);
+	priv->stop_substream = pcm->pcm_file.substream;
+	priv->stop_cmd = param->cmd;
+	priv->stop_reg = CS42L42_PLL_LOCK_STATUS;
+
+	KUNIT_EXPECT_EQ(test, cs42l42_test_pcm_command(pcm, SNDRV_PCM_IOCTL_RESUME), 0);
+	flush_work(&priv->cs42l42.resume_unmute_work);
+
+	KUNIT_ASSERT_TRUE(test, priv->stopped);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_MCLK_SRC_SEL), 0);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_OSC_SWITCH), 0);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_HP_CTL), 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_PLL_CTL1] & CS42L42_PLL_START_MASK, 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_HP_CTL] & CS42L42_TEST_HP_MUTE_MASK,
+			CS42L42_TEST_HP_MUTE_MASK);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.stream_use, 0);
+	KUNIT_EXPECT_TRUE(test, test_bit(SNDRV_PCM_STREAM_PLAYBACK,
+					 &priv->cs42l42.resume_unmute));
+
+	/* The next trigger from a clocking host does the whole switch */
+	cs42l42_test_host_restart(test, pcm, param->restart_cmd);
+	cs42l42_test_expect_switch_to_pll(test, clk, false);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.stream_use, BIT(SNDRV_PCM_STREAM_PLAYBACK));
+	KUNIT_EXPECT_FALSE(test, test_bit(SNDRV_PCM_STREAM_PLAYBACK,
+					  &priv->cs42l42.resume_unmute));
+}
+
+/*
+ * The host stops, suspends or pauses the stream while the work moves the codec onto
+ * SCLK. The headphone stays muted and the unmute held. The codec stays on SCLK as a
+ * stream stopped at D0 does until its mute; the next trigger only unmutes, and a
+ * mute instead goes back to the oscillator.
+ */
+static void cs42l42_test_resume_stop_during_switch(struct kunit *test)
+{
+	const struct cs42l42_test_stop_param *param = test->param_value;
+	struct cs42l42_test_priv *priv = test->priv;
+	struct cs42l42_test_pcm *pcm;
+	int hp;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "card power state needs CONFIG_PM");
+	pcm = cs42l42_test_suspend_resume(test);
+	priv->stop_substream = pcm->pcm_file.substream;
+	priv->stop_cmd = param->cmd;
+	priv->stop_reg = CS42L42_OSC_SWITCH;
+
+	KUNIT_EXPECT_EQ(test, cs42l42_test_pcm_command(pcm, SNDRV_PCM_IOCTL_RESUME), 0);
+	flush_work(&priv->cs42l42.resume_unmute_work);
+
+	KUNIT_ASSERT_TRUE(test, priv->stopped);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_OSC_SWITCH], CS42L42_SCLK_PRESENT_MASK);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_HP_CTL), 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_HP_CTL] & CS42L42_TEST_HP_MUTE_MASK,
+			CS42L42_TEST_HP_MUTE_MASK);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.stream_use, BIT(SNDRV_PCM_STREAM_PLAYBACK));
+	KUNIT_EXPECT_TRUE(test, test_bit(SNDRV_PCM_STREAM_PLAYBACK,
+					 &priv->cs42l42.resume_unmute));
+
+	/* The next trigger unmutes without a second switch */
+	cs42l42_test_host_restart(test, pcm, param->restart_cmd);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_OSC_SWITCH), 0);
+	KUNIT_EXPECT_EQ(test, cs42l42_test_count_writes(priv, CS42L42_PLL_CTL1), 0);
+	hp = cs42l42_test_last_write(priv, CS42L42_HP_CTL);
+	KUNIT_ASSERT_GE(test, hp, 0);
+	KUNIT_EXPECT_EQ(test, priv->writes[hp].val & CS42L42_TEST_HP_MUTE_MASK, 0);
+	KUNIT_EXPECT_FALSE(test, test_bit(SNDRV_PCM_STREAM_PLAYBACK,
+					  &priv->cs42l42.resume_unmute));
+
+	/* and the mute that ends the stream goes back to the oscillator */
+	cs42l42_test_clear_log(priv);
+	KUNIT_EXPECT_EQ(test, cs42l42_mute_stream(&priv->dai, 1, SNDRV_PCM_STREAM_PLAYBACK), 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_OSC_SWITCH], 0);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L42_PLL_CTL1] & CS42L42_PLL_START_MASK, 0);
+	KUNIT_EXPECT_EQ(test, priv->cs42l42.stream_use, 0);
+}
+
 /* A SoundWire codec is clocked by its bus: the D2 unmute goes ahead */
 static void cs42l42_test_soundwire_unmutes_below_d0(struct kunit *test)
 {
@@ -847,6 +993,11 @@ static void cs42l42_test_clk_desc(const struct cs42l42_test_clk_param *param, ch
 	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "SCLK %u Hz, %u Hz", param->sclk, param->rate);
 }
 
+static void cs42l42_test_stop_desc(const struct cs42l42_test_stop_param *param, char *desc)
+{
+	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%s", param->name);
+}
+
 static void cs42l42_test_power_desc(const struct cs42l42_test_power_param *param, char *desc)
 {
 	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%s", param->name);
@@ -854,6 +1005,7 @@ static void cs42l42_test_power_desc(const struct cs42l42_test_power_param *param
 
 KUNIT_ARRAY_PARAM(cs42l42_test_pll_clks, cs42l42_test_pll_clks, cs42l42_test_clk_desc);
 KUNIT_ARRAY_PARAM(cs42l42_test_low_power, cs42l42_test_low_power, cs42l42_test_power_desc);
+KUNIT_ARRAY_PARAM(cs42l42_test_stops, cs42l42_test_stops, cs42l42_test_stop_desc);
 
 static struct kunit_case cs42l42_test_cases[] = {
 	KUNIT_CASE_PARAM(cs42l42_test_unmute_below_d0_does_nothing,
@@ -863,6 +1015,8 @@ static struct kunit_case cs42l42_test_cases[] = {
 	KUNIT_CASE(cs42l42_test_resume_mute_drops_held_unmute),
 	KUNIT_CASE(cs42l42_test_resume_without_host_clock),
 	KUNIT_CASE(cs42l42_test_resume_pll_fail_keeps_held_unmute),
+	KUNIT_CASE_PARAM(cs42l42_test_resume_stop_after_pll_lock, cs42l42_test_stops_gen_params),
+	KUNIT_CASE_PARAM(cs42l42_test_resume_stop_during_switch, cs42l42_test_stops_gen_params),
 	KUNIT_CASE(cs42l42_test_soundwire_unmutes_below_d0),
 	KUNIT_CASE(cs42l42_test_capture_resume_remains_supported),
 	KUNIT_CASE_PARAM(cs42l42_test_unmute_pll_locked, cs42l42_test_pll_clks_gen_params),
