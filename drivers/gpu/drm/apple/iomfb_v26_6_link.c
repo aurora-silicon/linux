@@ -600,6 +600,6 @@ abandon:
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include "iomfb_v26_6_link_test.c"
 #endif

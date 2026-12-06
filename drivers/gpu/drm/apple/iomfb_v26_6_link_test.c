@@ -21,6 +21,7 @@ struct v26_link_test_ctx {
 	int send_ret;
 	dma_addr_t alloc_dva;
 	void *alloc_buf;
+	void *rpc_buf;
 	unsigned int alloc_count;
 	unsigned int free_count;
 	bool send_bad_ready;
@@ -28,16 +29,13 @@ struct v26_link_test_ctx {
 
 static struct v26_link_test_ctx *v26_test_ctx;
 
-static void v26_link_test_vfree(void *ptr)
-{
-	vfree(ptr);
-}
-
 static void v26_link_test_cleanup_alloc(void *data)
 {
 	struct v26_link_test_ctx *ctx = data;
 
 	flush_work(&ctx->reply_work);
+	vfree(ctx->rpc_buf);
+	ctx->rpc_buf = NULL;
 	if (ctx->alloc_buf && !ctx->free_count)
 		vfree(ctx->alloc_buf);
 	v26_test_ctx = NULL;
@@ -146,12 +144,9 @@ static struct v26_link_test_ctx *v26_link_test_init_ctx(struct kunit *test,
 	kunit_activate_static_stub(test, link_free_rpc, v26_stub_free_rpc);
 
 	if (with_rpc) {
-		ctx->link.rpc = vzalloc(APPLE_DCP_LINK_RPC_MEMORY_SIZE);
-		KUNIT_ASSERT_NOT_NULL(test, ctx->link.rpc);
-		KUNIT_ASSERT_EQ(test,
-				kunit_add_action_or_reset(test, v26_link_test_vfree,
-							  ctx->link.rpc),
-				0);
+		ctx->rpc_buf = vzalloc(APPLE_DCP_LINK_RPC_MEMORY_SIZE);
+		KUNIT_ASSERT_NOT_NULL(test, ctx->rpc_buf);
+		ctx->link.rpc = ctx->rpc_buf;
 		ctx->link.enabled = true;
 	}
 	return ctx;
