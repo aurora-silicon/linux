@@ -98,7 +98,7 @@ static void asahi_g17_signal_install(struct asahi_g17_signal_target *target,
 int asahi_g17_signals_publish(struct asahi_g17_signal_bundle *bundle,
 			      struct dma_fence *submitted, bool compute_only)
 {
-	struct dma_fence *previous, *scope;
+	struct dma_fence *previous, *root, *scope;
 	size_t i;
 
 	if (bundle->published)
@@ -107,13 +107,15 @@ int asahi_g17_signals_publish(struct asahi_g17_signal_bundle *bundle,
 	scope = asahi_g17_scope_create(previous, submitted,
 				       bundle->targets[bundle->anchor].point,
 				       compute_only);
-	dma_fence_put(previous);
-	if (!scope)
+	if (!scope) {
+		dma_fence_put(previous);
 		return -ENOMEM;
+	}
 	/* Only exported completion includes earlier work. GPU execution gets no new wait. */
 	asahi_g17_signal_install(&bundle->targets[bundle->anchor], scope);
-	previous = drm_syncobj_fence_get(bundle->targets[bundle->anchor].syncobj);
-	asahi_g17_scope_bind(scope, previous);
+	root = drm_syncobj_fence_get(bundle->targets[bundle->anchor].syncobj);
+	asahi_g17_scope_bind(scope, root, previous);
+	dma_fence_put(root);
 	dma_fence_put(previous);
 	for (i = 0; i < bundle->count; ++i)
 		if (i != bundle->anchor)

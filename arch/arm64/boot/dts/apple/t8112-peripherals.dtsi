@@ -445,3 +445,17 @@
 		status = "disabled";
 	};
 };
+
+&aop_spmi0 {
+	interrupt-parent = <&aic>;
+	interrupts = <AIC_IRQ 353 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+};
+
+&aop_spmi1 {
+	interrupt-parent = <&aic>;
+	interrupts = <AIC_IRQ 357 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+};

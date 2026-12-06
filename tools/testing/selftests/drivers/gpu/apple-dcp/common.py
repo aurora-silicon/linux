@@ -175,7 +175,7 @@ def atc_function(source, name):
 # The runtime PM wrappers of a PHY that powers down while idle (T8132 idle_power_off).
 # Fixture PHYs leave idle_rpm false, so the wrappers must not reach runtime PM; older
 # sources have none and atc_function() then yields ''.
-ATC_RPM = ('atcphy_rpm_get', 'atcphy_rpm_busy', 'atcphy_rpm_sync', 'atcphy_rpm_put')
+ATC_RPM = ('atcphy_rpm_get', 'atcphy_rpm_busy', 'atcphy_rpm_sync_locked', 'atcphy_rpm_sync', 'atcphy_rpm_put')
 
 
 def atc_cio_helpers(source):
@@ -257,7 +257,10 @@ def atc_set_mode_prototypes(source):
     """
     if 'atcphy_mux_switch(' not in block(source, 'static int atcphy_usb3_set_mode('):
         return ''
-    return 'static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);\n'
+    return (
+        'static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode);\n'
+        'static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);\n'
+    )
 
 
 def atc_mux_without_pm(source):

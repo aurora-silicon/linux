@@ -136,8 +136,6 @@
 &dcp {
 	apple,panel-width-mm = <290>;
 	apple,panel-height-mm = <188>;
-	#address-cells = <2>;
-	#size-cells = <2>;
 };
 
 /* External displays: both pipes, routed to either USB-C port. */
@@ -177,7 +175,7 @@
  * dcpext0's Type-C routes, UFP mux selector 2 on both ATC crossbars
  * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes carry DisplayPort tunnels,
  * and DP alt mode only on a port whose ATC PHY the board marks
- * apple,dp-alt-mode (both J713 ports, t8132-j713.dts); elsewhere DP alt mode
+ * apple,dp-alt-mode (both ports on the J713 and J715); elsewhere DP alt mode
  * is refused. The routes are disabled here; the display gate enables them
  * only for a dcpext the boot loader handed over (26.6.2: firmware-ready set;
  * 27.2: its firmware memory filled), since a USB-C port controller waits for
@@ -232,7 +230,7 @@
  * dcpext1's Type-C routes, UFP mux selector 4 on both ATC crossbars
  * (cells 0/1/2: DP PHY, DP IN0, DP IN1). The routes carry DisplayPort tunnels,
  * and DP alt mode only on a port whose ATC PHY the board marks
- * apple,dp-alt-mode (both J713 ports, t8132-j713.dts); elsewhere DP alt mode
+ * apple,dp-alt-mode (both ports on the J713 and J715); elsewhere DP alt mode
  * is refused. The routes are disabled here; the display gate enables them
  * only for a dcpext the boot loader handed over (26.6.2: firmware-ready set;
  * 27.2: its firmware memory filled), since a USB-C port controller waits for
@@ -352,30 +350,14 @@
 
 &dart_disp0_companion1 {
 	power-domains = <&ps_disp_cpu>;
-	status = "okay";
 };
 
 &dart_dispext0_companion1 {
 	power-domains = <&ps_dispext0_cpu>;
-	status = "okay";
 };
 
 &dart_dispext1_companion1 {
 	power-domains = <&ps_dispext1_cpu>;
-	status = "okay";
-};
-
-/*
- * The ProRes engine and its DART; t8132-j713-pmgr.dtsi enables the SCODEC
- * power domains. The driver binds whenever apple/prores-t8132-init.bin is
- * installed and leaves the engine off without it.
- */
-&dart_apr0 {
-	status = "okay";
-};
-
-&apr {
-	status = "okay";
 };
 
 /* The video encoder; t8132-j713-pmgr.dtsi enables its VENC states. */
