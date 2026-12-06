@@ -15,6 +15,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/log2.h>
+#include <linux/math64.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -126,6 +127,7 @@ u32 ave_cq_initial_qp(u32 quality)
 
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
+	const struct ave_fw_layout *layout = ctx->ave->layout;
 	bool baseline = false;
 	int level;
 
@@ -140,6 +142,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->fps_num = ctx->timeperframe.denominator;
 	p->fps_den = ctx->timeperframe.numerator;
 	p->fps_int = max(DIV_ROUND_CLOSEST(p->fps_num, p->fps_den), 1U);
+	p->h264_inter = layout->h264_inter;
+	p->rate_control = layout->rate_control;
 
 	if (p->codec == AVE_CODEC_H264) {
 		switch (ctx->h264_profile) {
@@ -194,9 +198,6 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		return -EOPNOTSUPP;
 	p->bit_depth = 8;
 	if (p->sample_bytes == 2) {
-		/* Only the 9003 layout's Main 10 fields are mapped. */
-		if (ctx->ave->layout->counted)
-			return -EOPNOTSUPP;
 		p->profile = AVE_HEVC_MAIN_10;
 		p->bit_depth = 10;
 		p->min_qp -= AVE_QP_BD_OFFSET_10;
@@ -243,10 +244,12 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		 * control on hardware. A peak of 0 means that default.
 		 */
 		p->rc_mode = AVE_RC_VBR;
+		p->bitrate_peak = ctx->bitrate_peak;
 		p->limit_bytes = (ctx->bitrate_peak ? max(ctx->bitrate_peak, ctx->bitrate) :
 				  2ULL * ctx->bitrate) / 8;
 	}
-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && p->rc_mode != AVE_RC_CQ)
+	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && !p->rate_control &&
+	    p->rc_mode != AVE_RC_CQ)
 		return -EOPNOTSUPP;
 
 	level = ave_pick_level(p, p->codec == AVE_CODEC_H264 ? ctx->h264_level :
@@ -635,10 +638,6 @@ int ave_sess_mctf_init(struct ave_ctx *ctx, struct ave_session *sess)
 		dev_err(ave->dev, "MCTF picture surface is not the compressed 4:2:0 form\n");
 		return -EINVAL;
 	}
-	sess->mctf_surf = kvmalloc(l->form.bytes, GFP_KERNEL);
-	sess->mctf_lin = kvmalloc((size_t)p->stride * p->height * 3 / 2, GFP_KERNEL);
-	if (!sess->mctf_surf || !sess->mctf_lin)
-		return -ENOMEM;
 	sess->mctf = l;
 	sess->unit = l->unit;
 	sess->arg1 = l->arg1;
@@ -728,10 +727,6 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->mctf_in[i]);
 	for (unsigned int i = 0; i < AVE_MCTF_OUT_BUFS; i++)
 		ave_free(ave, &sess->mctf_out[i]);
-	kvfree(sess->mctf_surf);
-	sess->mctf_surf = NULL;
-	kvfree(sess->mctf_lin);
-	sess->mctf_lin = NULL;
 	for (unsigned int s = 0; s < AVE_MAX_SLOTS; s++) {
 		ave_free(ave, &sess->slot[s].coded);
 		ave_free(ave, &sess->slot[s].meta);
@@ -949,10 +944,8 @@ void ave_sess_destroy(struct ave_ctx *ctx)
 			ave->mctf_pool_crc = ave_mctf_pool_crc(ave);
 			ave->mctf_pool_crc_valid = true;
 		}
-		kvfree(sess->mctf_surf);
-		sess->mctf_surf = NULL;
-		kvfree(sess->mctf_lin);
-		sess->mctf_lin = NULL;
+		if (!sess->mctf_borrowed)
+			ave->failed_count++;
 		sess->failed_next = ave->failed_sessions;
 		ave->failed_sessions = sess;
 	} else {
@@ -990,6 +983,7 @@ void ave_sess_reap(struct ave_dev *ave)
 		kfree(sess);
 		freed = true;
 	}
+	ave->failed_count = 0;
 	domain = freed ? iommu_get_domain_for_dev(ave->dev) : NULL;
 	if (domain)
 		iommu_flush_iotlb_all(domain);
@@ -1056,6 +1050,11 @@ void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply)
 	s = &sess->slot[slot];
 	sess->progress = jiffies;
 	s->status = reply->status;
+	if (apple_ave_dma_fault_sync(ave->dma_faults) != s->dma_faults) {
+		s->dma_faulted = true;
+		dev_dbg(ctx->ave->dev, "frame in slot %u: auxiliary DMA fault\n",
+			slot);
+	}
 	if (s->status)
 		dev_dbg(ctx->ave->dev, "frame in slot %u: status %#x\n", slot,
 			s->status);
@@ -1103,6 +1102,155 @@ static bool ave_starts_annexb(const u8 *p, size_t len)
 {
 	return (len >= 3 && !p[0] && !p[1] && p[2] == 1) ||
 	       (len >= 4 && !p[0] && !p[1] && !p[2] && p[3] == 1);
+}
+
+/*
+ * Slice type of the first slice of an access unit, for the CAPTURE buffer's
+ * B/P flag: the firmware reorders B-frames itself, so the driver learns a
+ * picture's type from its bitstream. Only the first few bytes after the NAL
+ * header are read (emulation-prevention bytes removed); anything unexpected
+ * gives "not B".
+ */
+struct ave_rbsp {
+	u8 b[24];
+	unsigned int n, pos; /* bytes in b; next bit */
+};
+
+static void ave_rbsp_init(struct ave_rbsp *r, const u8 *p, size_t len)
+{
+	unsigned int zeros = 0;
+
+	r->n = 0;
+	r->pos = 0;
+	for (size_t i = 0; i < len && r->n < sizeof(r->b); i++) {
+		if (zeros >= 2 && p[i] == 3) {
+			zeros = 0;
+			continue;
+		}
+		zeros = p[i] ? 0 : zeros + 1;
+		r->b[r->n++] = p[i];
+	}
+}
+
+static int ave_rbsp_bit(struct ave_rbsp *r)
+{
+	int bit;
+
+	if (r->pos >= r->n * 8)
+		return -1;
+	bit = (r->b[r->pos / 8] >> (7 - r->pos % 8)) & 1;
+	r->pos++;
+	return bit;
+}
+
+/* ue(v), or -1 past the bytes read or above 31 leading zeros. */
+static s64 ave_rbsp_ue(struct ave_rbsp *r)
+{
+	unsigned int zeros = 0;
+	u64 v = 0;
+	int bit;
+
+	while ((bit = ave_rbsp_bit(r)) == 0)
+		if (++zeros > 31)
+			return -1;
+	if (bit < 0)
+		return -1;
+	for (unsigned int i = 0; i < zeros; i++) {
+		bit = ave_rbsp_bit(r);
+		if (bit < 0)
+			return -1;
+		v = v << 1 | bit;
+	}
+	return (s64)((1ULL << zeros) - 1 + v);
+}
+
+/* HEVC PPS: num_extra_slice_header_bits, needed to reach slice_type. */
+static int ave_hevc_pps_extra_bits(const u8 *nal, size_t len)
+{
+	struct ave_rbsp r;
+	int v = 0;
+
+	ave_rbsp_init(&r, nal + 2, len - 2);
+	if (ave_rbsp_ue(&r) < 0 || ave_rbsp_ue(&r) < 0) /* pps id, sps id */
+		return -1;
+	if (ave_rbsp_bit(&r) < 0 || ave_rbsp_bit(&r) < 0) /* dependent slices, output flag */
+		return -1;
+	for (unsigned int i = 0; i < 3; i++) {
+		int bit = ave_rbsp_bit(&r);
+
+		if (bit < 0)
+			return -1;
+		v = v << 1 | bit;
+	}
+	return v;
+}
+
+static bool ave_slice_is_b(const u8 *nal, size_t len, bool hevc, u8 extra_bits)
+{
+	u32 nal_type = (nal[0] >> 1) & 0x3f;
+	struct ave_rbsp r;
+	s64 type;
+
+	if (!hevc) {
+		ave_rbsp_init(&r, nal + 1, len - 1);
+		if (ave_rbsp_ue(&r) < 0) /* first_mb_in_slice */
+			return false;
+		type = ave_rbsp_ue(&r);
+		return type == 1 || type == 6; /* B, B (all slices) */
+	}
+
+	ave_rbsp_init(&r, nal + 2, len - 2);
+	if (ave_rbsp_bit(&r) != 1) /* first_slice_segment_in_pic_flag */
+		return false;
+	if (nal_type >= 16 && nal_type <= 23 && ave_rbsp_bit(&r) < 0)
+		return false;
+	if (ave_rbsp_ue(&r) < 0) /* slice_pic_parameter_set_id */
+		return false;
+	for (unsigned int i = 0; i < extra_bits; i++)
+		if (ave_rbsp_bit(&r) < 0)
+			return false;
+	type = ave_rbsp_ue(&r);
+	return type == 0; /* HEVC: 0 = B, 1 = P, 2 = I */
+}
+
+/* Whether the access unit's first slice is a B slice; learns the PPS bits. */
+static bool ave_au_is_b(const u8 *p, size_t len, bool hevc, u8 *extra_bits)
+{
+	for (size_t i = 0; i + 3 < len; i++) {
+		const u8 *nal;
+		size_t room;
+		u32 type;
+
+		if (p[i] || p[i + 1] || p[i + 2] != 1)
+			continue;
+		nal = p + i + 3;
+		room = len - i - 3;
+		if (room < (hevc ? 3 : 2))
+			break;
+		type = hevc ? (nal[0] >> 1) & 0x3f : nal[0] & 0x1f;
+		if (hevc && type == 34) {
+			int bits = ave_hevc_pps_extra_bits(nal, room);
+
+			if (bits >= 0)
+				*extra_bits = bits;
+		} else if (hevc ? type <= 21 : type == 1 || type == 5) {
+			return ave_slice_is_b(nal, room, hevc, *extra_bits);
+		}
+		i += 2;
+	}
+	return false;
+}
+
+/*
+ * Whether a coded access unit is a B picture. Key frames are scanned too:
+ * they carry the parameter sets, and the PPS's extra slice header bits are
+ * needed for every later B/P decision.
+ */
+bool ave_au_bframe(const u8 *p, size_t len, bool hevc, bool key, u8 *extra_bits)
+{
+	bool b = ave_au_is_b(p, len, hevc, extra_bits);
+
+	return !key && b;
 }
 
 /* NAL unit types in an Annex B buffer: key frame, parameter sets, filler? */
@@ -1189,19 +1337,25 @@ static void ave_sess_dump(struct ave_ctx *ctx, struct ave_slot *s, const char *w
  */
 #define AVE_FILLER_OVERHEAD 7 /* start code, NAL header, trailing bits */
 
-static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u8 *out, size_t len, size_t room,
-				bool fw_filler)
+static size_t ave_sess_cbr_fill(struct ave_ctx *ctx, u32 bitrate, u8 *out,
+				size_t len, size_t room, bool fw_filler)
 {
 	struct ave_session *sess = ctx->sess;
 	const struct ave_params *p = &sess->p;
 	bool hevc = p->codec == AVE_CODEC_HEVC;
-	s64 budget = div_u64((u64)p->bitrate * p->fps_den, 8ULL * p->fps_num);
-	s64 vbv = p->bitrate / 16;	/* 0.5 s of bit rate, in bytes */
-	s64 excess, pad;
+	u32 rate = bitrate ?: p->bitrate;
+	u32 fps_num = p->fps_num, fps_den = p->fps_den;
+	s64 budget, vbv, excess, pad;
 	u8 *f;
 
 	if (p->rc_mode != AVE_RC_CBR)
 		return len;
+	if (p->rate_control)
+		ave_live_fps(ctx, &fps_num, &fps_den);
+	budget = mul_u64_u64_div_u64(rate, fps_den, 8ULL * fps_num);
+	vbv = rate / 16;	/* 0.5 s of bit rate, in bytes */
+	if (p->rate_control && sess->cbr_surplus > vbv)
+		sess->cbr_surplus = vbv;
 	if (fw_filler && !sess->fw_fills) {
 		sess->fw_fills = true;
 		dev_dbg(ctx->ave->dev, "CBR: the firmware writes filler data\n");
@@ -1312,11 +1466,20 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	int at, ret;
 
 	*keyframe = false;
+	s->bframe = false;
 	if (!out)
 		return -EFAULT;
 	if (s->status) {
 		dev_warn_ratelimited(ctx->ave->dev, "frame %u: firmware status %#x\n",
 				     ctx->dst_sequence, s->status);
+		return -EIO;
+	}
+	if (s->dma_faulted ||
+	    apple_ave_dma_fault_sync(ctx->ave->dma_faults) != s->dma_faults) {
+		s->dma_faulted = true;
+		dev_warn_ratelimited(ctx->ave->dev,
+				     "frame %u: auxiliary DMA fault\n",
+				     ctx->dst_sequence);
 		return -EIO;
 	}
 
@@ -1378,9 +1541,10 @@ int ave_sess_output(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buff
 	if (!ave_starts_annexb(out, len))
 		ave_sess_dump(ctx, s, "not Annex B");
 	ave_scan_nals(out, len, hevc, keyframe, &params, &filler);
+	s->bframe = ave_au_bframe(out, len, hevc, *keyframe, &sess->hevc_extra_bits);
 	if (!ctx->dst_sequence && !params)
 		ave_sess_dump(ctx, s, "first frame has no parameter sets");
-	len = ave_sess_cbr_fill(ctx, out, len, room, filler);
+	len = ave_sess_cbr_fill(ctx, s->bitrate, out, len, room, filler);
 	vb2_set_plane_payload(&dst->vb2_buf, 0, len);
 	return 0;
 }

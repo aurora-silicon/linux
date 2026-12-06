@@ -53,6 +53,9 @@ int avd_open_build_program(struct avd_ctx *ctx)
 	fifo = AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx);
 	f->fifo_iova = ctx->job_fifo ?: ctx->inst.addr;
 	ctx->job_fifo = 0;
+	if ((avd->variant->quirks & AVD_QUIRK_LSR) &&
+	    !avd_addr_fits_bits(f->fifo_iova, AVD_LSR_ADDR_BITS))
+		return -EOVERFLOW;
 	words = f->prog->cpu;
 	words[pos++] = AVD_OP_EXEC | mask | start | fifo;
 	for (i = 0; i <= job->num; i++) {
@@ -93,6 +96,9 @@ int avd_open_submit(struct avd_dev *avd, struct avd_frame *f)
 		return -EOPNOTSUPP;
 	if (codec > AVD_CODEC_AV1 || !words || !f->prog_words ||
 	    f->prog_words > f->prog->size / sizeof(u32))
+		return -EINVAL;
+	/* The context FIFO only exists while the OUTPUT queue streams. */
+	if (!ctx->inst.cpu)
 		return -EINVAL;
 	if (!(avd->capabilities & BIT(codec)))
 		return -EOPNOTSUPP;

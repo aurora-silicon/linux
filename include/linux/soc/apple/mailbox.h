@@ -86,6 +86,12 @@ struct apple_mbox {
 	 */
 	int rx_util_min;
 	int rx_util_min_applied;
+	/*
+	 * The receive handler runs in an IRQ thread (an RT thread) rather than
+	 * in hard IRQ context. Only then is there a thread whose minimum
+	 * utilization a consumer can set.
+	 */
+	bool rx_threaded;
 
 	/*
 	 * Protected by tx_lock: set while irq_send_empty is unmasked, so that
@@ -96,6 +102,8 @@ struct apple_mbox {
 };
 
 struct apple_mbox *apple_mbox_get(struct device *dev, int index);
+/* As apple_mbox_get(), for a mailbox named by a property other than mboxes */
+struct apple_mbox *apple_mbox_get_prop(struct device *dev, const char *prop, int index);
 struct apple_mbox *apple_mbox_get_byname(struct device *dev, const char *name);
 
 int apple_mbox_start(struct apple_mbox *mbox);
@@ -118,6 +126,7 @@ int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg);
 int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg);
 /* Bit 0 of the receive control word, for firmware that powers itself down. */
 void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled);
+u32 apple_mbox_read_status(struct apple_mbox *mbox);
 /*
  * Leave received messages in the hardware FIFO, without an interrupt, until
  * apple_mbox_release_rx().  For consumers that must not wake the system.

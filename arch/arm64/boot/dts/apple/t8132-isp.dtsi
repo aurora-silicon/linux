@@ -28,9 +28,15 @@
 	};
 };
 
+&dcp {
+	apple,camera-indicator-surface = <3>;
+};
+
 &isp {
+	apple,camera-indicator = <&dcp>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
+	apple,center-stage;
 
 	/* The 12 MP front camera, an IMX958: configuration 5, as on the J616s. */
 	sensor-presets {
@@ -123,4 +129,8 @@
 
 &dart_isp_companion4 {
 	power-domains = <&ps_isp_sys>;
+};
+
+&dart_isp_companion5 {
+	status = "okay";
 };

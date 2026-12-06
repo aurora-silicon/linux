@@ -17,6 +17,7 @@
 #include <linux/utsname.h>
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
+#include <kunit/visibility.h>
 
 #include "tb.h"
 
@@ -328,7 +329,7 @@ static int tb_xdp_error_response(struct tb_ctl *ctl, u64 route, u8 sequence,
 				     TB_CFG_PKG_XDOMAIN_RESP);
 }
 
-static int tb_xdp_properties_request(struct tb_ctl *ctl, u64 route,
+VISIBLE_IF_KUNIT int tb_xdp_properties_request(struct tb_ctl *ctl, u64 route,
 	const uuid_t *src_uuid, const uuid_t *dst_uuid, int retry,
 	u32 **block, u32 *generation)
 {
@@ -393,6 +394,11 @@ static int tb_xdp_properties_request(struct tb_ctl *ctl, u64 route,
 		 */
 		if (!data) {
 			data_len = res->data_length;
+			/* Nothing would be copied, and the request repeated */
+			if (!data_len) {
+				ret = -EINVAL;
+				goto err;
+			}
 			if (data_len > TB_XDP_PROPERTIES_MAX_LENGTH) {
 				ret = -E2BIG;
 				goto err;
@@ -409,7 +415,7 @@ static int tb_xdp_properties_request(struct tb_ctl *ctl, u64 route,
 			len = data_len - req.offset;
 		memcpy(data + req.offset, res->data, len * 4);
 		req.offset += len;
-	} while (!data_len || req.offset < data_len);
+	} while (req.offset < data_len);
 
 	*block = data;
 	*generation = res->generation;
@@ -761,9 +767,12 @@ static void stop_handshake(struct tb_xdomain *xd)
 
 /*
  * The XDomain discovery requests answered while the control channel is kept
- * through s2idle (tb->noirq_ctl_retained): they only read state.
+ * through s2idle (tb->noirq_ctl_retained). They change no state: UUID and
+ * properties are answered from memory, and LINK_STATE_STATUS_REQUEST reads
+ * the downstream port's registers, under tb->lock, from a host router that
+ * stays powered (QUIRK_NO_SYSTEM_SLEEP).
  */
-static bool tb_xdp_noirq_request(enum tb_xdp_type type)
+VISIBLE_IF_KUNIT bool tb_xdp_noirq_request(enum tb_xdp_type type)
 {
 	switch (type) {
 	case UUID_REQUEST_OLD:

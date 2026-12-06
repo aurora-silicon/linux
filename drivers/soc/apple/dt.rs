@@ -11,6 +11,7 @@ use kernel::prelude::*;
 
 const SEP_COMPATIBLE: &CStr = c"apple,sep";
 const IOMMUS_PROP: &CStr = c"iommus";
+const MBOXES_PROP: &CStr = c"mboxes";
 
 const STATUS_PROP: &CStr = c"status";
 const STATUS_OKAY: &CStr = c"okay";
@@ -23,6 +24,7 @@ const DMA_RANGE_PROP: &CStr = c"apple,dma-range";
 const REGISTERED_PROP: &CStr = c"apple,sep-shmem-registered-iova";
 const CHOSEN_PATH: &CStr = c"/chosen";
 const PREBOOT_UUID_PROP: &CStr = c"apfs-preboot-uuid";
+const NO_SENSOR_PROP: &CStr = c"apple,no-biometric-sensor";
 
 pub(crate) struct DtNode(*mut bindings::device_node);
 
@@ -156,6 +158,14 @@ pub(crate) fn sep_node() -> Option<DtNode> {
     DtNode::find_compatible(SEP_COMPATIBLE)
 }
 
+/// Whether the board's device tree says the machine has no fingerprint
+/// sensor on the SEP (`apple,no-biometric-sensor`). The SoC's sensor bus and
+/// sensor node can still be described there, disabled; without this property
+/// a disabled sensor node is enabled at the first open of `/dev/sep-bio`.
+pub(crate) fn no_biometric_sensor() -> bool {
+    sep_node().is_some_and(|sep| sep.has_property(NO_SENSOR_PROP))
+}
+
 pub(crate) fn preboot_uuid() -> Option<[u8; 16]> {
     // SAFETY: the path is NUL-terminated; a non-NULL result owns one node
     // reference, which `DtNode` releases.
@@ -185,6 +195,16 @@ pub(crate) fn preboot_uuid() -> Option<[u8; 16]> {
     Some(uuid.b)
 }
 
+/// Enables the SEP and its DART for a warm attach, on boards whose device
+/// tree describes a usable enclave.
+///
+/// Most device trees leave the SEP node and its DART `disabled` for this
+/// function to enable, so their status cannot say whether a board has a
+/// usable enclave. The SEP mailbox's status does: the SEP cannot be reached
+/// without it, and the device tree enables it (in the board file, or in the
+/// SoC .dtsi for every board of that SoC) where the SEP is described for the
+/// machine. A board that keeps the mailbox disabled is left untouched and the
+/// module probes nothing.
 pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result<()> {
     let sep = sep_node().ok_or_else(|| {
         pr_err!(
@@ -193,6 +213,16 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
         );
         ENODEV
     })?;
+
+    if !sep
+        .parse_phandle(MBOXES_PROP, 0)
+        .is_some_and(|mbox| mbox.is_available())
+    {
+        pr_info!(
+            "apple_sep: the device tree leaves the SEP mailbox disabled on this board; the SEP stays disabled\n"
+        );
+        return Ok(());
+    }
 
     let dart = sep.parse_phandle(IOMMUS_PROP, 0).ok_or_else(|| {
         pr_err!(

@@ -121,8 +121,83 @@ static void admac_pos_wraps(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, admac_cyclic_pos_after(&tx, 0, 0));
 }
 
+/* A read of a display ADMAC whose report ring holds @n reports */
+static struct admac_residue_read admac_test_display_read(unsigned int n)
+{
+	u32 ring = FIELD_PREP(DISPLAY_RING_WRITE_SLOT, n);
+
+	return (struct admac_residue_read) { ring, 0, ring, 0, true };
+}
+
+/*
+ * A display ADMAC's report comes a FIFO's worth after the next descriptor
+ * loaded: the reads in between are a period behind and must not step back.
+ */
+static void admac_pos_display_report_lag(struct kunit *test)
+{
+	struct admac_tx tx = admac_test_tx(0, 0);
+	struct admac_residue_read r = admac_test_display_read(0);
+
+	tx.nperiods_outstanding = 3;
+	tx.submitted_pos = 3 * ADMAC_TEST_PERIOD;
+
+	/* Fetching the first period, no report yet */
+	tx.reported_pos = ADMAC_TEST_PERIOD - 512;
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, &r, ADMAC_TEST_PERIOD - 256),
+			ADMAC_TEST_PERIOD - 256);
+
+	/* The second descriptor loaded, the first period's report pending */
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, &r, 0), ADMAC_TEST_PERIOD);
+	tx.reported_pos = ADMAC_TEST_PERIOD;
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, &r, 256), ADMAC_TEST_PERIOD + 256);
+
+	/* The report in: the read is right as it is */
+	r = admac_test_display_read(1);
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, &r, ADMAC_TEST_PERIOD + 512),
+			ADMAC_TEST_PERIOD + 512);
+
+	/* Never into a period not submitted: hold the last position */
+	r = admac_test_display_read(2);
+	tx.reported_pos = 3 * ADMAC_TEST_PERIOD - 128;
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, &r, 2 * ADMAC_TEST_PERIOD + 64),
+			3 * ADMAC_TEST_PERIOD - 128);
+
+	/* Across the wrap of the position space */
+	tx.reclaimed_pos = 2 * ADMAC_TEST_BUFFER - ADMAC_TEST_PERIOD;
+	tx.nperiods_outstanding = 2;
+	tx.submitted_pos = ADMAC_TEST_PERIOD;
+	tx.reported_pos = 2 * ADMAC_TEST_BUFFER - 256;
+	r = admac_test_display_read(0);
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, &r, 2 * ADMAC_TEST_BUFFER -
+					       ADMAC_TEST_PERIOD + 128), 128);
+}
+
+/*
+ * A two-period buffer with four descriptors in flight: submitted_pos has
+ * come round to the buffer start, yet the next period is submitted.
+ */
+static void admac_pos_display_short_buffer(struct kunit *test)
+{
+	struct admac_tx tx = admac_test_tx(0, ADMAC_TEST_PERIOD - 256);
+	struct admac_residue_read r = admac_test_display_read(0);
+
+	tx.buf_len = 2 * ADMAC_TEST_PERIOD;
+	tx.nperiods_outstanding = 4;
+	tx.submitted_pos = 0;
+
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, &r, 128), ADMAC_TEST_PERIOD + 128);
+
+	/* With the first report drained, the third period is the next */
+	tx.reclaimed_pos = ADMAC_TEST_PERIOD;
+	tx.reported_pos = 2 * ADMAC_TEST_PERIOD - 256;
+	KUNIT_EXPECT_EQ(test, admac_display_pos(&tx, &r, ADMAC_TEST_PERIOD + 128),
+			2 * ADMAC_TEST_PERIOD + 128);
+}
+
 static struct kunit_case admac_pos_cases[] = {
 	KUNIT_CASE(admac_pos_mid_period),
+	KUNIT_CASE(admac_pos_display_report_lag),
+	KUNIT_CASE(admac_pos_display_short_buffer),
 	KUNIT_CASE(admac_pos_report_before_load),
 	KUNIT_CASE(admac_pos_residue_out),
 	KUNIT_CASE(admac_pos_torn_read),
@@ -185,9 +260,63 @@ static void admac_realign_only_a_configured_capture(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, admac_resume_realigns(&adchan));
 }
 
+/*
+ * The client's peripheral config is only valid while it configures the
+ * channel: a restore after a system sleep keeps the frame size taken then and
+ * does not read the client's memory again.
+ */
+static void admac_restore_keeps_the_frame_size(struct kunit *test)
+{
+	struct dma_slave_config config = {};
+	struct admac_chan *adchan;
+	struct admac_data *ad;
+	void *regs;
+	u32 *frame;
+
+	/* A capture channel (1) of a two-channel controller, its registers plain memory */
+	ad = kunit_kzalloc(test, struct_size(ad, channels, 2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ad);
+	ad->nchannels = 2;
+	regs = kunit_kzalloc(test, REG_CHAN_BASE(ad, 2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ad->base = (void __iomem *)regs;
+	adchan = &ad->channels[1];
+	adchan->no = 1;
+	adchan->host = ad;
+
+	frame = kunit_kzalloc(test, sizeof(*frame), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	*frame = 16;
+
+	config.direction = DMA_DEV_TO_MEM;
+	config.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+	config.src_port_window_size = 4;
+	config.peripheral_config = frame;
+	config.peripheral_size = sizeof(*frame);
+	KUNIT_ASSERT_EQ(test, admac_device_config(&adchan->chan, &config), 0);
+	KUNIT_EXPECT_EQ(test, adchan->realign_bytes, 16);
+	KUNIT_EXPECT_TRUE(test, adchan->cfg_valid);
+	KUNIT_EXPECT_NULL(test, adchan->cfg.peripheral_config);
+	KUNIT_EXPECT_EQ(test, adchan->cfg.peripheral_size, 0);
+
+	/* The client's memory is reused, the channel's registers are lost */
+	memset(frame, 0xa5, sizeof(*frame));
+	writel_relaxed(0, ad->base + REG_BUS_WIDTH(ad, adchan->no));
+	adchan->lost = true;
+	admac_restore_chan(adchan);
+
+	KUNIT_EXPECT_FALSE(test, adchan->lost);
+	KUNIT_EXPECT_EQ(test, adchan->realign_bytes, 16);
+	KUNIT_EXPECT_NULL(test, adchan->cfg.peripheral_config);
+	/* The rest of the configuration is programmed again */
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ad->base + REG_BUS_WIDTH(ad, adchan->no)),
+			BUS_WIDTH_32BIT | BUS_WIDTH_FRAME_4_WORDS);
+}
+
 static struct kunit_case admac_realign_cases[] = {
 	KUNIT_CASE(admac_realign_needs_a_frame_size),
 	KUNIT_CASE(admac_realign_only_a_configured_capture),
+	KUNIT_CASE(admac_restore_keeps_the_frame_size),
 	{}
 };
 
