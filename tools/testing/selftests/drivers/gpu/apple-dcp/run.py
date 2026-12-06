@@ -64,6 +64,7 @@ def main():
         ('display', 'hdr-static-metadata', display.hdr_metadata, ((),), ()),
         ('display', 'color-mode-selection', display.color_selection, ((),), ()),
         ('display', 'ctm-encoding', colorimetry.ctm, ((),), ()),
+        ('display', 'v27-ideal-screen-space', colorimetry.v27_ideal_screen_space, ((),), ()),
         ('lifecycle', 'desktop-modeset-unmap', desktop.modeset_unmap, ((),), ()),
         ('lifecycle', 'desktop-unknown-modeset-recovery', desktop.modeset_unknown, ((),), ()),
         ('display', 'panel-backlight-ramp', display.backlight, ((),), ()),
