@@ -546,6 +546,12 @@
 
 	event-log-handler {
 		compatible = "apple,t6041-event-log", "apple,soc-event-log";
+		/*
+		 * Source 9 (AIC_IRQ 476) is the PMGR ClkGen SOC block
+		 * (ADT reg 12, 0x500000000, status words +0x35400/+0x68000):
+		 * clock-mux accesses during sleep/wake latch it.
+		 */
+		apple,wake-latched-sources = <9>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 25 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 26 IRQ_TYPE_LEVEL_HIGH>,
