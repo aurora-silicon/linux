@@ -100,7 +100,7 @@ struct audiosrv_data {
 	struct av_audiosrv_cleanup cleanup;
 	struct platform_device *audio_dev;
 	struct platform_device *owned_audio_dev;
-	struct device_link *audio_link;
+	bool audio_linked;
 	bool plugged;
 	struct mutex plug_lock;
 	/* Serializes callbacks made outside plug_lock against av_detach_audio_dev(). */
@@ -1611,22 +1611,22 @@ static void av_audiosrv_cleanup(void *data)
 			dcp->avep = NULL;
 		dcp->audiosrv = NULL;
 	}
-	if (asrv && (asrv->owned_audio_dev || asrv->audio_link)) {
+	if (asrv && (asrv->owned_audio_dev || asrv->audio_linked)) {
 		struct platform_device *audio_dev;
-		struct device_link *link;
+		bool audio_linked;
 
 		scoped_guard(mutex, &asrv->plug_lock) {
 			audio_dev = asrv->owned_audio_dev;
 			asrv->owned_audio_dev = NULL;
 			if (asrv->audio_dev == audio_dev)
 				asrv->audio_dev = NULL;
-			link = asrv->audio_link;
-			asrv->audio_link = NULL;
+			audio_linked = asrv->audio_linked;
+			asrv->audio_linked = false;
 		}
 		scoped_guard(rwsem_write, &asrv->audio_cb_rwsem) {
 		}
-		if (link)
-			device_link_del(link);
+		if (audio_linked && audio_dev && dcp->dev)
+			device_link_remove(&audio_dev->dev, dcp->dev);
 		if (audio_dev)
 			put_device(&audio_dev->dev);
 	}
@@ -1837,9 +1837,9 @@ unsupported:
 	if (dcp->fw_compat != DCP_FIRMWARE_IBOOT) {
 		audiosrv_data->audio_dev = audio_pdev;
 		audiosrv_data->owned_audio_dev = audio_pdev;
-		audiosrv_data->audio_link =
-			device_link_add(&audio_pdev->dev, dev,
-					DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
+		audiosrv_data->audio_linked =
+			!!device_link_add(&audio_pdev->dev, dev,
+					  DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
 	} else {
 		put_device(&audio_pdev->dev);
 	}
