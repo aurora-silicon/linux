@@ -415,7 +415,7 @@ struct macaudio_snd_data {
 	bool speaker_volume_was_locked;
 	struct snd_kcontrol *speaker_lock_kctl;
 	struct snd_ctl_file *speaker_lock_owner;
-	u64 bes_active;
+	atomic64_t bes_active;
 	bool speaker_lock_timeout_enabled;
 	ktime_t speaker_lock_timeout;
 	ktime_t speaker_lock_remain;
@@ -1242,7 +1242,7 @@ static void macaudio_vlimit_update_work(struct work_struct *wrk)
 
 	/* An unlock here sets the kept volumes again: no volume write may race it */
 	down_read(&ma->card.snd_card->controls_rwsem);
-	if (ma->bes_active)
+	if (atomic64_read(&ma->bes_active))
 		macaudio_vlimit_enable_timeout(ma);
 	else
 		macaudio_vlimit_disable_timeout(ma);
@@ -3661,10 +3661,14 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
-	struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+	unsigned int id = rtd->dai_link->id;
+	struct macaudio_link_props *props = &ma->link_props[id];
 
 	if (!props->is_speakers || substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
+
+	if (WARN_ON_ONCE(id >= BITS_PER_TYPE(s64)))
+		return -EINVAL;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -3672,12 +3676,12 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		if (macaudio_spk_leased(ma) && !macaudio_spk_admitted(ma))
 			return macaudio_spk_refuse(ma);
-		ma->bes_active |= BIT(rtd->dai_link->id);
+		atomic64_or(BIT_ULL(id), &ma->bes_active);
 		break;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 	case SNDRV_PCM_TRIGGER_STOP:
-		ma->bes_active &= ~BIT(rtd->dai_link->id);
+		atomic64_andnot(BIT_ULL(id), &ma->bes_active);
 		break;
 	default:
 		return -EINVAL;

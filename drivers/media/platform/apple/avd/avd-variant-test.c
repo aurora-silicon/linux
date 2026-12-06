@@ -218,12 +218,38 @@ static void avd_inst_addressability(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, seg->instructions[1], 0x12345678U);
 }
 
+static void avd_interchange_variants(struct kunit *test)
+{
+	static const char compatible[] = "apple,t8122-avd";
+	struct property prop = {
+		.name = "compatible",
+		.length = sizeof(compatible),
+		.value = (void *)compatible,
+	};
+	struct device_node node = { .properties = &prop };
+	const struct of_device_id *match;
+	const struct avd_variant *variant;
+
+	match = of_match_node(avd_of_match, &node);
+	KUNIT_ASSERT_NOT_NULL(test, match);
+	variant = match->data;
+	KUNIT_ASSERT_NOT_NULL(test, variant);
+	KUNIT_EXPECT_TRUE(test, variant->interchange);
+
+	KUNIT_EXPECT_TRUE(test, avd_t8122_variant.interchange);
+	KUNIT_EXPECT_TRUE(test, avd_t8142_variant.interchange);
+	KUNIT_EXPECT_FALSE(test, avd_t8103_variant.interchange);
+	KUNIT_EXPECT_FALSE(test, avd_t8112_variant.interchange);
+	KUNIT_EXPECT_TRUE(test, avd_t8132_variant.interchange);
+}
+
 static struct kunit_case avd_variant_cases[] = {
 	KUNIT_CASE(avd_t8112_of_variant),
 	KUNIT_CASE(avd_dma_mask_open_lsr),
 	KUNIT_CASE(avd_dma_mask_open_non_lsr),
 	KUNIT_CASE(avd_dma_mask_apple_backend),
 	KUNIT_CASE(avd_inst_addressability),
+	KUNIT_CASE(avd_interchange_variants),
 	{}
 };
 

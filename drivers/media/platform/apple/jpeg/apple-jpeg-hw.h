@@ -15,6 +15,7 @@
 #include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
 
@@ -227,28 +228,44 @@ static inline void apple_jpeg_raw_layout(u32 width, u32 height,
 					 enum apple_jpeg_subsampling s,
 					 struct apple_jpeg_layout *l)
 {
-	u32 rows = ALIGN(height, apple_jpeg_mcu_rows(s));
+	u64 bpl = ALIGN((u64)width, 16);
+	u64 rows = ALIGN((u64)height, apple_jpeg_mcu_rows(s));
+	u64 coff, cstride, cbytes, size;
 
-	l->bytesperline = ALIGN(width, 16);
-	l->chroma_offset = l->bytesperline * height;
+	if (!l)
+		return;
+	l->bytesperline = min_t(u64, bpl, U32_MAX);
+	if (check_mul_overflow(bpl, (u64)height, &coff) || coff > U32_MAX)
+		coff = U32_MAX;
+	l->chroma_offset = coff;
 	switch (s) {
 	case AJ_SUBSAMPLING_420:
-		l->chroma_stride = l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * (rows / 2);
+		cstride = bpl;
+		if (check_mul_overflow(cstride, rows / 2, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	case AJ_SUBSAMPLING_422:
-		l->chroma_stride = l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * rows;
+		cstride = bpl;
+		if (check_mul_overflow(cstride, rows, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	case AJ_SUBSAMPLING_444:
-		l->chroma_stride = 2 * l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * rows;
+		if (check_mul_overflow(bpl, 2ULL, &cstride))
+			cstride = U32_MAX;
+		if (check_mul_overflow(cstride, rows, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	default:
-		l->chroma_stride = 0;
-		l->sizeimage = l->bytesperline * rows;
+		cstride = 0;
+		if (check_mul_overflow(bpl, rows, &size))
+			size = U32_MAX;
 		break;
 	}
+	l->chroma_stride = min_t(u64, cstride, U32_MAX);
+	l->sizeimage = min_t(u64, size, U32_MAX);
 }
 
 /* A kept CAPTURE size above the worst case is honoured up to this. */
@@ -266,14 +283,21 @@ static inline u32 apple_jpeg_coded_size(u32 width, u32 height,
 	u32 mcu_width = s < AJ_SUBSAMPLING_444 ? 16 : 8;
 	u32 mcu_height = apple_jpeg_mcu_rows(s);
 	u32 samples = mcu_width * mcu_height;
-	u64 mcus = (u64)DIV_ROUND_UP(width, mcu_width) *
-		   DIV_ROUND_UP(height, mcu_height);
-	u64 need, limit;
+	u64 mcus_w = DIV_ROUND_UP_ULL(width, mcu_width);
+	u64 mcus_h = DIV_ROUND_UP_ULL(height, mcu_height);
+	u64 cap = ALIGN_DOWN((u64)U32_MAX, PAGE_SIZE);
+	u64 mcus, bytes, need, limit;
 
 	if (s != AJ_SUBSAMPLING_GREY)
 		samples += 2 * 8 * 8;
 
-	need = PAGE_ALIGN(mcus * (2 * samples + 4) + SZ_16K);
+	if (check_mul_overflow(mcus_w, mcus_h, &mcus) ||
+	    check_mul_overflow(mcus, (u64)(2 * samples + 4), &bytes) ||
+	    check_add_overflow(bytes, (u64)SZ_16K, &bytes) ||
+	    bytes > cap)
+		need = cap;
+	else
+		need = PAGE_ALIGN(bytes);
 	limit = max_t(u64, need, APPLE_JPEG_CODED_LIMIT);
 
 	if (keep > need)

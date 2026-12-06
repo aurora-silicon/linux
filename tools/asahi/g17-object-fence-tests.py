@@ -216,7 +216,7 @@ thread_local! {
 }
 
 /// A firmware object: `id` is unique per allocation, the mapping is its address.
-pub struct KernelObject { pub charge: Option<u64>, pub id: u64, pub mapping: Option<mmu::KernelMapping>, bytes: Vec<u8> }
+pub struct KernelObject { pub id: u64, pub mapping: Option<mmu::KernelMapping>, bytes: Vec<u8> }
 impl KernelObject {
     pub fn size(&self) -> usize { self.bytes.len() }
     pub fn bytes_mut(&mut self) -> &mut [u8] { &mut self.bytes }
@@ -237,12 +237,12 @@ pub fn forget_unmapped() {
 /// The control-ring witness when `id` was unmapped.
 pub fn unmapped_at(id: u64) -> Option<u64> { UNMAPPED_AT.with(|u| u.borrow().get(&id).copied()) }
 
-pub struct Allocator<'a> { pub client: Option<u64>, pub next: &'a Cell<u64> }
+pub struct Allocator<'a> { pub next: &'a Cell<u64> }
 impl Allocator<'_> {
     pub fn kernel(&self, size: usize, _align: u64, _prot: mmu::Prot, _cpu: impl Sized) -> Result<KernelObject> {
         let id = self.next.get();
         self.next.set(id + 1);
-        Ok(KernelObject { charge: self.client, id, mapping: Some(mmu::KernelMapping { iova: id << 20 }), bytes: vec![0xa5; size] })
+        Ok(KernelObject { id, mapping: Some(mmu::KernelMapping { iova: id << 20 }), bytes: vec![0xa5; size] })
     }
 }
 
@@ -348,7 +348,7 @@ macro_rules! driver {
         pub fn differential(ops: &[crate::Op], after_release: bool) -> Vec<String> {
             crate::channel::set(0, 0);
             let next = Cell::new(1);
-            let alloc = Allocator { client: None, next: &next };
+            let alloc = Allocator { next: &next };
             let pool = $new(after_release);
             let mut live: Vec<Vec<PooledObject>> = (0..5).map(|_| Vec::new()).collect();
             let mut trace = Vec::new();
@@ -428,28 +428,10 @@ pub mod now {
 
     /// Uncached pooled objects (`prefix == 0`) skip `set_fw_cached_prefix` while keeping
     /// their pool lease, fence, return mark, reuse zeroing and retention until stop.
-    pub fn client_pool_retirement() {
-        let next = Cell::new(1);
-        let a = Allocator { client: Some(1), next: &next };
-        let b = Allocator { client: Some(2), next: &next };
-        let pool = Pool::new(false).unwrap();
-        crate::forget_unmapped();
-        crate::channel::set(3, 3);
-        let original = work_state(&pool, &a);
-        let id = original.id;
-        drop(original);
-        assert!(!unmapped(id));
-        crate::channel::set(4, 4);
-        let new = work_state(&pool, &b);
-        assert_eq!(new.charge, b.client);
-        assert_ne!(new.id, id);
-        assert!(unmapped(id));
-    }
-
     pub fn uncached_pooled() {
         for after_release in [true, false] {
             let next = Cell::new(1);
-            let alloc = Allocator { client: None, next: &next };
+            let alloc = Allocator { next: &next };
             let pool = Pool::new(after_release).unwrap();
             crate::forget_unmapped();
             crate::channel::set(5, 3);
@@ -498,7 +480,7 @@ pub mod now {
             crate::forget_unmapped();
             crate::channel::set(0, 0);
             let next = Cell::new(1);
-            let alloc = Allocator { client: None, next: &next };
+            let alloc = Allocator { next: &next };
             let pool = Pool::new(after_release).unwrap();
             let mut cached = Vec::new();
             let page = mmu::UAT_PGSZ;
@@ -530,7 +512,7 @@ pub mod now {
     /// Each return class decides the fence; reuse never waits on a met fence.
     pub fn return_classes() {
         let next = Cell::new(1);
-        let alloc = Allocator { client: None, next: &next };
+        let alloc = Allocator { next: &next };
         let pool = Pool::new(true).unwrap();
         // Three records published, two of them consumed.
         crate::channel::set(3, 1);
@@ -618,7 +600,7 @@ pub mod now {
                 let what = format!("{family:?}, after_release {after_release}");
                 let line = format!("cached_objects_{} ", family as usize);
                 let next = Cell::new(1);
-                let alloc = Allocator { client: None, next: &next };
+                let alloc = Allocator { next: &next };
                 let pool = Pool::new(after_release).unwrap();
                 let get = || match family {
                     Family::WorkState => work_state(&pool, &alloc),
@@ -692,7 +674,7 @@ pub mod now {
 
             // An uncached object kept until stop leaves the deferred list alone.
             let next = Cell::new(1);
-            let alloc = Allocator { client: None, next: &next };
+            let alloc = Allocator { next: &next };
             let pool = Pool::new(after_release).unwrap();
             crate::forget_unmapped();
             crate::channel::set(10, 7);
@@ -725,7 +707,7 @@ pub mod now {
     pub fn model(seed: u64, steps: usize) {
         crate::channel::set(0, 0);
         let next = Cell::new(1);
-        let alloc = Allocator { client: None, next: &next };
+        let alloc = Allocator { next: &next };
         let pool = Pool::new(true).unwrap();
         crate::forget_unmapped();
         let mut rng = crate::Rng(seed);
@@ -886,7 +868,7 @@ pub mod now {
         pub fn accessors() {
             for after_release in [true, false] {
                 let next = Cell::new(1);
-                let alloc = Allocator { client: None, next: &next };
+                let alloc = Allocator { next: &next };
                 let pool = Pool::new(after_release).unwrap();
                 crate::forget_unmapped();
                 crate::channel::set(6, 4);
@@ -953,7 +935,7 @@ pub mod now {
             for after_release in [true, false] {
                 let what = format!("after_release {after_release}");
                 let next = Cell::new(1);
-                let alloc = Allocator { client: None, next: &next };
+                let alloc = Allocator { next: &next };
                 let pool = Pool::new(after_release).unwrap();
                 crate::forget_unmapped();
                 crate::channel::set(10, 7);
@@ -1005,7 +987,6 @@ pub mod now {
 }
 
 fn main() {
-    now::client_pool_retirement();
     now::cached_queue_lifetimes();
     now::uncached_pooled();
     now::return_classes();

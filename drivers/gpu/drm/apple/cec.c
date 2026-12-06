@@ -249,6 +249,31 @@ static int dcp_cec_ensure_open(struct dcp_cec *cec,
 	return ret ?: 1;
 }
 
+static bool dcp_cec_close_service_gen(struct dcp_cec *cec,
+				      struct apple_epic_service *srv, u64 gen)
+{
+	bool close = false;
+
+	scoped_guard(spinlock_irqsave, &cec->lock) {
+		if (cec->stopping || cec->srv != srv || cec->gen != gen)
+			return false;
+		cec->close_gen++;
+		cec->tx_seq++;
+		cec->tx_pending = false;
+		if (cec->opened_gen == gen) {
+			cec->opened_gen = 0;
+			close = true;
+		}
+	}
+
+	if (close) {
+		scoped_guard(mutex, &cec->open_lock)
+			dcp_cec_cmd_close(srv);
+	}
+
+	return true;
+}
+
 static void dcp_cec_close_client(struct dcp_cec *cec, bool queue_invalidate)
 {
 	struct apple_epic_service *srv = NULL;
@@ -472,11 +497,13 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 				hpd_val = cec->hpd_event_val;
 				srv = afk_service_get(cec->srv);
 				gen = cec->gen;
-				do_hpd = true;
+				do_hpd = !!srv;
 			} else if (cec->pa_event_pending) {
 				cec->pa_event_pending = false;
 				pa_val = cec->pa_event_val;
-				do_pa = true;
+				srv = afk_service_get(cec->srv);
+				gen = cec->gen;
+				do_pa = !!srv;
 			} else if (cec->poll_pa_pending) {
 				cec->poll_pa_pending = false;
 				srv = afk_service_get(cec->srv);
@@ -518,23 +545,23 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 			u16 pa = CEC_PHYS_ADDR_INVALID;
 
 			if (!hpd_val) {
-				dcp_cec_close_client(cec, false);
-				if (adap && !READ_ONCE(cec->stopping))
+				if (dcp_cec_close_service_gen(cec, srv, gen) &&
+				    adap && dcp_cec_gen_current(cec, srv, gen))
 					cec_phys_addr_invalidate(adap);
-			} else if (srv && dcp_cec_ensure_open(cec, srv, gen) >= 0 &&
+			} else if (dcp_cec_ensure_open(cec, srv, gen) >= 0 &&
 				   dcp_cec_cmd_get_edid_attrs(srv, &pa) == 0) {
 				if (adap && dcp_cec_gen_current(cec, srv, gen) &&
 				    pa != CEC_PHYS_ADDR_INVALID)
 					cec_s_phys_addr(adap, pa, false);
 			}
-			if (srv)
-				afk_service_put(srv);
+			afk_service_put(srv);
 			continue;
 		}
 
 		if (do_pa) {
-			if (adap && !READ_ONCE(cec->stopping))
+			if (adap && dcp_cec_gen_current(cec, srv, gen))
 				cec_s_phys_addr(adap, pa_val, false);
+			afk_service_put(srv);
 			continue;
 		}
 
@@ -590,13 +617,34 @@ static int dcp_cec_adap_enable(struct cec_adapter *adap, bool enable)
 		ret = dcp_cec_ensure_open(cec, srv, gen);
 		if (ret >= 0)
 			ret = dcp_cec_cmd_set_la_mask(srv, true, 0);
-		/*
-		 * If the service was concurrently replaced or closed,
-		 * lifecycle_work will open the successor and set the mask.
-		 */
-		if (ret < 0 &&
-		    (ret == -ECANCELED || !dcp_cec_gen_current(cec, srv, gen)))
-			ret = 0;
+		if (ret < 0) {
+			bool rollback = false;
+
+			/*
+			 * If the service was concurrently replaced or closed,
+			 * lifecycle_work will open the successor and set the mask.
+			 */
+			scoped_guard(spinlock_irqsave, &cec->lock) {
+				if (ret == -ECANCELED || cec->stopping ||
+				    cec->srv != srv || cec->gen != gen) {
+					ret = 0;
+				} else if (cec->adap == adap) {
+					cec->la_mask = 0;
+					WRITE_ONCE(cec->enabled, false);
+					WRITE_ONCE(cec->rx_enabled, false);
+					cec->tx_seq++;
+					cec->tx_pending = false;
+					rollback = true;
+				}
+			}
+			if (rollback) {
+				scoped_guard(spinlock_irqsave, &cec->rx_lock) {
+					cec->rx_head = 0;
+					cec->rx_tail = 0;
+					cec->rx_count = 0;
+				}
+			}
+		}
 	} else {
 		/* CEC core wraps adap_enable(adap, false) in WARN_ON(). */
 		if (READ_ONCE(cec->opened_gen) == gen)
@@ -614,17 +662,24 @@ static int dcp_cec_adap_log_addr(struct cec_adapter *adap, u8 logical_addr)
 	struct apple_epic_service *srv = NULL;
 	bool enabled = false;
 	u16 la_mask = 0;
+	u16 added = 0;
 	u64 gen = 0;
 	int ret = 0;
+
+	if (logical_addr != CEC_LOG_ADDR_INVALID &&
+	    logical_addr >= CEC_LOG_ADDR_BROADCAST)
+		return -EINVAL;
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
 		if (cec->stopping || cec->adap != adap)
 			return logical_addr == CEC_LOG_ADDR_INVALID ?
 			       0 : -ENODEV;
-		if (logical_addr == CEC_LOG_ADDR_INVALID)
+		if (logical_addr == CEC_LOG_ADDR_INVALID) {
 			cec->la_mask = 0;
-		else if (logical_addr < CEC_LOG_ADDR_BROADCAST)
-			cec->la_mask |= BIT(logical_addr);
+		} else {
+			added = BIT(logical_addr) & ~cec->la_mask;
+			cec->la_mask |= added;
+		}
 		la_mask = cec->la_mask;
 		enabled = cec->enabled;
 		srv = afk_service_get(cec->srv);
@@ -645,9 +700,16 @@ static int dcp_cec_adap_log_addr(struct cec_adapter *adap, u8 logical_addr)
 	ret = dcp_cec_ensure_open(cec, srv, gen);
 	if (ret >= 0)
 		ret = dcp_cec_cmd_set_la_mask(srv, true, la_mask);
-	if (ret < 0 &&
-	    (ret == -ECANCELED || !dcp_cec_gen_current(cec, srv, gen)))
-		ret = 0;
+	if (ret < 0) {
+		scoped_guard(spinlock_irqsave, &cec->lock) {
+			if (ret == -ECANCELED || cec->stopping ||
+			    cec->srv != srv || cec->gen != gen) {
+				ret = 0;
+			} else if (added && cec->adap == adap) {
+				cec->la_mask &= ~added;
+			}
+		}
+	}
 
 	afk_service_put(srv);
 	return ret;
@@ -938,6 +1000,13 @@ void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 		cec->open_attempted_gen = 0;
 		cec->terminate_pending = false;
 		cec->pa_invalidate_pending = false;
+		cec->hpd_event_pending = false;
+		cec->pa_event_pending = false;
+		cec->poll_pa_pending = false;
+		if (old) {
+			cec->tx_seq++;
+			cec->tx_pending = false;
+		}
 		queue = !cec->stopping && !!cec->adap;
 	}
 
@@ -978,6 +1047,9 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 				cec->close_gen++;
 				cec->tx_seq++;
 				cec->tx_pending = false;
+				cec->hpd_event_pending = false;
+				cec->pa_event_pending = false;
+				cec->poll_pa_pending = false;
 				queue_lifecycle = true;
 			}
 		}
@@ -1072,6 +1144,9 @@ void dcp_cec_service_teardown(struct apple_epic_service *service)
 			cec->tx_seq++;
 			cec->tx_pending = false;
 			cec->terminate_pending = false;
+			cec->hpd_event_pending = false;
+			cec->pa_event_pending = false;
+			cec->poll_pa_pending = false;
 			cec->gen++;
 			owned = true;
 			if (!cec->stopping) {
