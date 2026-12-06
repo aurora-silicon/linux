@@ -20,6 +20,14 @@
 #define APPLE_PMU_RTC_HZ_SHIFT	16
 /* The suspend-to-idle limit, where the alarm is all that wakes the system. */
 #define APPLE_PMU_RTC_MAX_DELAY	3600
+/*
+ * Firmware leaves unscheduled comparators near the end of 32-bit time.
+ * Disarm comparators in that top window at probe when they are more than
+ * APPLE_PMU_RTC_MAX_DELAY ahead of the live clock (or already passed),
+ * while preserving real pending alarms within rtc->hw->max_delay across
+ * reprobe/kexec.
+ */
+#define APPLE_PMU_RTC_SENTINEL_MIN	(U32_MAX - APPLE_PMU_RTC_MAX_DELAY)
 
 /*
  * Register offsets within the PMIC's SPMI RTC block, plus the historical
@@ -64,7 +72,8 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_abbey = {
 	.event = 0x00,
 	.event_bit = BIT(1),
 	.monitor_bit = BIT(0),
-	.max_delay = APPLE_PMU_RTC_MAX_DELAY,
+	/* As far as the comparator reaches: macOS's own deep-sleep wakes use it. */
+	.max_delay = U32_MAX,
 };
 
 /*
@@ -269,11 +278,11 @@ static int apple_pmu_rtc_start_alarm(struct apple_pmu_rtc *rtc)
 	return error;
 }
 
-static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator,
-					const s64 *epoch)
+static int apple_pmu_rtc_validate_alarm_limit(struct apple_pmu_rtc *rtc, u64 comparator,
+					      const s64 *epoch, u32 max_delay)
 {
 	u64 counter, delta;
-	s64 off, now, alarm_sec;
+	s64 off = 0, now, alarm_sec;
 	int error;
 
 	error = apple_pmu_rtc_counter(rtc, &counter);
@@ -282,7 +291,7 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 	if (comparator <= (counter >> APPLE_PMU_RTC_HZ_SHIFT))
 		return -ETIME;
 	delta = comparator - (counter >> APPLE_PMU_RTC_HZ_SHIFT);
-	if (delta <= rtc->hw->max_delay)
+	if (delta <= max_delay)
 		return 0;
 	/*
 	 * Fractional counter+offset carry shifts read_time() up by at most one
@@ -290,7 +299,7 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 	 * comparator at max_delay + 1 on a sub-second-offset PMU needs the
 	 * offset to check against read_time() + max_delay.
 	 */
-	if (rtc->hw->offset_in_seconds || delta > (u64)rtc->hw->max_delay + 1)
+	if (rtc->hw->offset_in_seconds || delta > (u64)max_delay + 1)
 		return -ERANGE;
 	if (epoch) {
 		off = *epoch;
@@ -301,9 +310,15 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 	}
 	now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;
 	alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
-	if (alarm_sec - now > rtc->hw->max_delay)
+	if (alarm_sec - now > max_delay)
 		return -ERANGE;
 	return 0;
+}
+
+static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparator,
+					const s64 *epoch)
+{
+	return apple_pmu_rtc_validate_alarm_limit(rtc, comparator, epoch, rtc->hw->max_delay);
 }
 
 static int apple_pmu_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
@@ -443,7 +458,12 @@ static int apple_pmu_rtc_init_alarm(struct apple_pmu_rtc *rtc)
 	if (error)
 		return error;
 	if ((control & APPLE_PMU_RTC_ARM) && !(mask & APPLE_PMU_RTC_ALARM)) {
-		error = apple_pmu_rtc_validate_alarm(rtc, le32_to_cpu(comparator), NULL);
+		u32 cmp = le32_to_cpu(comparator);
+		u32 max_delay = cmp >= APPLE_PMU_RTC_SENTINEL_MIN &&
+				rtc->hw->max_delay > APPLE_PMU_RTC_MAX_DELAY ?
+				APPLE_PMU_RTC_MAX_DELAY : rtc->hw->max_delay;
+
+		error = apple_pmu_rtc_validate_alarm_limit(rtc, cmp, NULL, max_delay);
 		if (!error)
 			return 0;
 		if (error != -ETIME && error != -ERANGE)
