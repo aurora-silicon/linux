@@ -302,17 +302,8 @@ const CHIP_26B123: v26b123::Chip = v26b123::Chip {
             config: 0x1401,
         },
     ],
-    relative: Some(v26b123::RelativeCalibration {
-        cores: 20,
-        a: [
-            0, 0x4113c711, 0x4186afb3, 0x41bdd2ca, 0x41f144b3, 0x421eb25b, 0x424acc57, 0x427a351c,
-            0x428ea36b, 0x42a35dfe, 0x42c80000,
-        ],
-        b: [
-            0, 0, 0x41b4a529, 0x4213bdf0, 0x423d0842, 0x42679ce6, 0x42882108, 0x429d18c6,
-            0x42a81085, 0x42b694a5, 0x42c80000,
-        ],
-    }),
+    // The loader always calibrates T6040, so its integer ladders are used (as f32).
+    relative: None,
     hardware_words: &[(0x10d4, 19)],
     power_state_words: &[
         (0x14, 0x3d25bea1),

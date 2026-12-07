@@ -557,7 +557,7 @@ mod tests {
         let chip = config.chip.unwrap().v26b123.unwrap();
         assert_eq!(chip.clusters, 2);
         assert_eq!(chip.aon_sensors.len(), 3);
-        assert_eq!(chip.relative.as_ref().unwrap().cores, 20);
+        assert!(chip.relative.is_none());
         assert!(chip
             .hardware_words
             .iter()
