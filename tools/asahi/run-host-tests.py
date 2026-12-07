@@ -171,6 +171,8 @@ ASAHI_TESTS = {
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
                                         (['--old-ref', 'b50066848322c6799c1433ee3a358aab2e9faabb'], PASS)],
+    'ane-fw-gen-tests.py': [([], PASS), (['--mutation', 'flip-pin'], KILL), (['--mutation', 'drop-ce-env'], KILL),
+                            (['--mutation', 'data-size'], KILL), (['--mutation', 'text-dva'], KILL)],
     'ane-fw-cold-peer-detach-tests.py': [([], PASS),
                                          (['--mutation', 'skip-quiesce'], KILL),
                                          (['--mutation', 'skip-sync-irq'], KILL),
