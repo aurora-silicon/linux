@@ -1839,9 +1839,18 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp, bool *service)
 			return dcp_v27_refuse(dcp, "a DPTX port still connected");
 	if (dcp_v27_external(dcp) && READ_ONCE(dcp->active_typec_route))
 		return dcp_v27_refuse(dcp, "a display route still active");
-	if (dcp_v27_external(dcp) && (READ_ONCE(dcp->typec_cable_connected) ||
-	    (dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)))
-		return dcp_v27_refuse(dcp, "a cable still connected");
+	if (dcp_v27_external(dcp)) {
+		if (READ_ONCE(dcp->typec_cable_connected))
+			return dcp_v27_refuse(dcp, "a cable still connected");
+		if (dcp->hdmi_hpd) {
+			int hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+
+			if (hpd < 0)
+				return dcp_v27_refuse(dcp, "HDMI HPD read failed");
+			if (hpd > 0)
+				return dcp_v27_refuse(dcp, "a cable still connected");
+		}
+	}
 	if (dcp_v27_external(dcp) && dcp->crtc) {
 		/* The saved copy is the duplicated state's new state; its old
 		 * state is stale once disable_all has committed.

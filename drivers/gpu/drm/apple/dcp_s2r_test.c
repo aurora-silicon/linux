@@ -491,6 +491,7 @@ struct dcp_s2r_hdmi_test {
 	bool pulse_during_release;
 	bool pulse_during_quiesce;
 	bool replug_during_release;
+	bool fail_first_masked_sample;
 	bool unplug_while_masked;
 	bool unplug_after_sample;
 	unsigned int fail_unmasked_sample;
@@ -561,6 +562,12 @@ static int dcp_s2r_test_hpd(struct gpio_chip *gc, unsigned int line)
 	if (ctx->low_during_suspend && (READ_ONCE(ctx->dcp.hdmi_hpd_count_only) ||
 					READ_ONCE(ctx->dcp.s2r_hdmi_irq_disabled)))
 		return 0;
+	if (ctx->fail_first_masked_sample && ctx->dcp.s2r_hdmi_irq_disabled) {
+		ctx->fail_first_masked_sample = false;
+		/* The next sample sees a plug that arrived while the IRQ was masked. */
+		WRITE_ONCE(ctx->level, 1);
+		return -EIO;
+	}
 	if (ctx->unplug_while_masked && ctx->dcp.s2r_hdmi_irq_disabled) {
 		int sampled = ctx->level;
 
@@ -1187,6 +1194,24 @@ static void dcp_s2r_v27_hdmi_replug_before_mask(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
 }
 
+static void dcp_s2r_v27_hdmi_final_read_error(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+	struct irq_data *irq = irq_get_irq_data(dcp->hdmi_hpd_irq);
+
+	dcp_s2r_test_set_release(test, true);
+	ctx->fail_first_masked_sample = true;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, ctx->fail_first_masked_sample);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_hdmi_irq_disabled);
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq));
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+}
+
 static void dcp_s2r_v27_hdmi_replug_during_quiesce(struct kunit *test)
 {
 	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
@@ -1786,6 +1811,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_v27_hdmi_suppressed_edge),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_suppressed_thread),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_replug_before_mask),
+	KUNIT_CASE(dcp_s2r_v27_hdmi_final_read_error),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_replug_during_quiesce),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_standby),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_standby_no_irq),
