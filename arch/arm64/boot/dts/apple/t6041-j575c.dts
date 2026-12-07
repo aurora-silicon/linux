@@ -2195,3 +2195,14 @@
 &scaler1 {
 	status = "okay";
 };
+
+/*
+ * USB4/Thunderbolt on back ports 1-3: typec0 (hpm0, ACIO0), typec1 (hpm1, ACIO1) and typec2
+ * (hpm2, ACIO2). The J575c ADT has acio0-3, acio-cpu0-3, dart-acio0-3 and apciec0-3; acio0-2 are
+ * the J616c's, and hpm0-2 sit where the J773s's do (0xc, 0xa, 0x8), which pairs them with
+ * ACIO0-2 there. The fourth port's router (ACIO3, hpm3 at 0x6) needs its own nodes and CIO reset
+ * slot (#2312). The routers' LSTX pins are in the AOP pin controller, which the HDMI display gate
+ * enables with its chain.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"

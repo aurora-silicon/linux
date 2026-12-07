@@ -368,7 +368,7 @@ struct cd321x_status { u32 status, data_status, status_changed, data_status_chan
  bool dp_sid_event,dp_sid_hpd_low,dp_sid_irq;
  struct { u32 status_rx,configure,mode_data; } dp_sid_status; };
 struct tps6598x { void *partner, *dev, *port, *psy; int lock; u32 data_status; enum usb_role *role_sw;
- void *partner_altmode_dp; };
+ void *partner_altmode_dp; bool no_hpd_synthesis; };
 struct cd321x { struct tps6598x tps; struct cd321x_status update_status;
  struct cd321x_pm_state pm; struct delayed_work update_work, resume_work;
  struct typec_mux_state state; bool state_valid, display_route_active, cur_partner_is_pd;
@@ -452,6 +452,8 @@ static struct cd321x port;
 static void init(void)
 {
  memset(&display,0,sizeof(display)); memset(&sink,0,sizeof(sink)); memset(&port,0,sizeof(port));
+ /* The J700 ports' DT, as in t8140-j700.dts */
+ port.tps.no_hpd_synthesis = true;
  sink.connected = true; display.connector = &sink; display.external_prepared = true;
  raw_error = raw_links = 0;
  display.external_running = display.external_power_attempted = true;
@@ -2175,6 +2177,8 @@ static unsigned int __attribute__((unused)) dcp_gamma_lut_size(struct platform_d
 { (void)p; assert(!"gamma LUT without a colour-management change"); return 0; }
 /* Route-follow is for Type-C displays; this DCP has no Type-C routes. */
 static bool __attribute__((unused)) typec_follow_crtc = true;
+static const struct drm_display_mode * __attribute__((unused))
+dcp_crtc_phys_mode(const struct drm_crtc_state *s) { return &s->mode; }
 static int __attribute__((unused)) dcp_typec_follow_check(struct apple_dcp *d, struct drm_crtc *c,
     struct drm_atomic_commit *s, const struct drm_display_mode *m)
 { (void)d; (void)c; (void)s; (void)m; assert(!"route-follow without Type-C routes"); return -EINVAL; }

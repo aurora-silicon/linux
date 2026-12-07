@@ -35,6 +35,7 @@
 #include <linux/iopoll.h>
 #include <linux/of_platform.h>
 #include <linux/suspend.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
@@ -2680,7 +2681,7 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	if (crtc_state->enable && drm_atomic_crtc_needs_modeset(crtc_state) &&
 	    dcp_typec_follows_crtc(dcp)) {
 		int ret = dcp_typec_follow_check(dcp, crtc, commit,
-					      &crtc_state->mode);
+						 dcp_crtc_phys_mode(crtc_state));
 
 		if (ret)
 			return ret;
@@ -5042,6 +5043,13 @@ bool dcp_ext_color_props_supported(struct platform_device *pdev)
 	return !dcp_is_ext26(dcp) && !dcp_fw_compat_is_14_7(pdev);
 }
 
+bool dcp_pdev_scaling_supported(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+
+	return dcp_scaling_supported(dcp);
+}
+
 bool dcp_fw_compat_is_14_7(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -7318,12 +7326,11 @@ static bool dcp_ext26_admitted(struct device_node *np)
 {
 	struct device_node *chosen = of_find_node_by_path("/chosen");
 	const char *opt, *uuid;
-	int length = 0;
 	u32 version[3], marker;
 	bool ok;
 
-	opt = chosen ? of_get_property(chosen, "asahi,j613-25g83-dcpext", &length) : NULL;
-	ok = opt && length == 2 && opt[0] == '1' && !opt[1] &&
+	ok = !aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) &&
+		!strcmp(opt, "1") &&
 		of_machine_is_compatible("apple,j613") &&
 		!of_property_read_u32(np, "apple,j613-25g83-dcpext-handoff", &marker) && marker == 1 &&
 		!of_property_read_u32(np, "apple,t8122-dcpext-firmware-ready", &marker) && marker == 1 &&
@@ -8036,7 +8043,7 @@ bool dcp_boot_show_notch(const struct device_node *chosen)
 {
 	const char *val;
 
-	return !of_property_read_string(chosen, "asahi,show-notch", &val) &&
+	return !aurora_chosen_read_string(chosen, "show-notch", &val) &&
 	       !strcmp(val, "1");
 }
 
@@ -8310,6 +8317,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		dcp_panel_read_adt(dcp);
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+		dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	}
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6) {
@@ -9719,6 +9727,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		return ret;
 	dcp->fixed_connector_type = dcp_connector_type_from_dt(dev->of_node);
 	dcp->connector_type = dcp->fixed_connector_type;
+	dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	of_property_read_u32(dev->of_node, "apple,dcp-index", &dcp->index);
 	if (of_device_is_compatible(dev->of_node, "apple,t8142-dcpext") &&
 	    (dcp->index < 1 || dcp->index > 2))

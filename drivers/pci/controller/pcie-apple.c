@@ -3862,7 +3862,12 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			default:
 				goto invalid_slice;
 			}
-		} else if (of_machine_is_compatible("apple,t6040")) {
+		} else if (pcie->hw == &t6040_pciec_hw) {
+			/*
+			 * The T6040 PCIe-C block, on the M4 Pro and M4 Max
+			 * alike: same ECAM apertures and MSI window. The M4
+			 * Max Mac Studio adds a fourth router (ADT apciec3).
+			 */
 			aic_base = 2071;
 			switch (ecam.start) {
 			case 0x1c50000000ULL:
@@ -3873,6 +3878,9 @@ static int apple_msi_init(struct apple_pcie *pcie)
 				break;
 			case 0x1c70000000ULL:
 				expected_base = 0x60;
+				break;
+			case 0x1c80000000ULL:
+				expected_base = 0x80;
 				break;
 			default:
 				goto invalid_slice;
@@ -4915,7 +4923,7 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 	raw_spin_lock_init(&pcie->cio_cfg_lock);
 	ret = -EOPNOTSUPP;
 	if (cio_s2r && pcie->hw == &t8132_pciec_hw &&
-	    apple_t8132_air()) {
+	    apple_t8132_cio_sleep()) {
 		ret = apple_dart_cio_bind(pcie->dev, &dart_pdev->dev, &pcie->cio_dart);
 		/* An older DT gives the DART no sleep path: keep the tunnel without one. */
 		if (ret == -EOPNOTSUPP)

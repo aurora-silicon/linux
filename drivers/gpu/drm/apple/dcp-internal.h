@@ -6,6 +6,7 @@
 
 #include "dcp-indicator.h"
 #include "dcp-notch.h"
+#include "dcp-scale.h"
 #include <linux/soc/apple/panel-notch.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
@@ -1037,6 +1038,8 @@ struct apple_dcp {
 
 	/* Current display mode */
 	struct dcp_mode_state mode_state;
+	/* Active DRM_MODE_SCALE_* mode, published on commit (WRITE_ONCE/READ_ONCE). */
+	u8 scaling_mode;
 	/* hotplug worker: power cycles since the mode was last valid */
 	unsigned int tunnel_power_cycles;
 	/* One HPD pulse after a placeholder EDID, per Type-C connection. */
@@ -2125,6 +2128,67 @@ static inline void dcp_note_swap_complete(struct apple_dcp *dcp, u32 swap_id, bo
 	WRITE_ONCE(dcp->shown_swap_id, swap_id);
 	smp_mb__before_atomic();	/* pairs with the smp_rmb() in dcp_wake_swap_shown() */
 	atomic_inc(&dcp->shown_swaps);
+}
+
+static inline u8 dcp_default_scaling_mode(int connector_type)
+{
+	return connector_type == DRM_MODE_CONNECTOR_eDP ?
+	       DRM_MODE_SCALE_ASPECT : DRM_MODE_SCALE_NONE;
+}
+
+/*
+ * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
+ * rectangles on the swap path. Strict 1:1 backends (M4, ext26, v14_7, v26_6,
+ * iBoot) stay unscaled.
+ */
+static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
+{
+	if (!dcp || dcp_is_ext26(dcp))
+		return false;
+	switch (dcp->fw_compat) {
+	case DCP_FIRMWARE_V_12_3:
+	case DCP_FIRMWARE_V_13_5:
+	case DCP_FIRMWARE_V_14_7_TEMPLATE:
+	case DCP_FIRMWARE_V_26_6_DESKTOP:
+	case DCP_FIRMWARE_H17P:
+	case DCP_FIRMWARE_V_27_0:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Physical timing programmed on the DCP wire: adjusted_mode when populated
+ * by encoder atomic_check / mode_fixup, otherwise mode.
+ */
+static inline const struct drm_display_mode *
+dcp_crtc_phys_mode(const struct drm_crtc_state *crtc_state)
+{
+	if (crtc_state->adjusted_mode.hdisplay &&
+	    crtc_state->adjusted_mode.vdisplay)
+		return &crtc_state->adjusted_mode;
+	return &crtc_state->mode;
+}
+
+static inline u32 dcp_scale_pipe_width(const struct apple_dcp *dcp)
+{
+	u32 w = 0;
+	unsigned int i;
+
+	if (!dcp)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(dcp->dptxport); i++)
+		w = max(w, READ_ONCE(dcp->dptxport[i].caps.width));
+	return w;
+}
+
+static inline struct dcp_scale_limits
+dcp_scale_limits_for_mode(const struct apple_dcp *dcp,
+			  const struct drm_display_mode *phys)
+{
+	return dcp_scale_limits_init(dcp_scale_pipe_width(dcp),
+				     phys->hdisplay, phys->vdisplay);
 }
 
 int dcpext_verify_memory(struct apple_dcp *dcp);
