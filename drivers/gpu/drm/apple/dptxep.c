@@ -33,6 +33,10 @@ struct dcpdptx_connection_cmd {
 	__le32 target;
 } __attribute__((packed));
 
+/* The port's HPD level: group and command of the call, and its input. */
+#define DCPDPTX_HOTPLUG_GROUP	8
+#define DCPDPTX_HOTPLUG_CMD	8
+
 struct dcpdptx_hotplug_cmd {
 	u8 _pad0[16];
 	__le32 unk;
@@ -255,7 +259,24 @@ int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd,
 	if (hpd)
 		cmd.unk = cpu_to_le32(1);
 
-	ret = afk_service_call_timeout_len(service, 8, 8, &cmd, sizeof(cmd), 12,
+	/*
+	 * The same HPD level went unanswered and still waits in the firmware's
+	 * queue, with nothing of the port behind it. A copy would change nothing,
+	 * and keep a command slot until answered. A port whose Type-C SAFE state
+	 * is retried (dcp_typec_route_prepare()) repeats its HPD low, and would
+	 * take every slot: the port then refuses all its calls with -ENOSPC, the
+	 * HPD of the next display among them.
+	 */
+	if (afk_service_call_ring_unread(service, DCPDPTX_HOTPLUG_GROUP,
+					 DCPDPTX_HOTPLUG_CMD, &cmd, sizeof(cmd))) {
+		dev_warn_ratelimited(service->ep->dcp->dev,
+				     "set_hpd(%d): the same request is still unread, only rang again\n",
+				     hpd);
+		return -ETIMEDOUT;
+	}
+
+	ret = afk_service_call_timeout_len(service, DCPDPTX_HOTPLUG_GROUP,
+					   DCPDPTX_HOTPLUG_CMD, &cmd, sizeof(cmd), 12,
 					   &resp, sizeof(resp), 12, timeout_ms,
 					   &received);
 	if (ret)
@@ -1159,7 +1180,9 @@ static void dptxport_init_props(struct apple_epic_service *service, s64 unit,
 	if (unit < 0 || unit >= ARRAY_SIZE(dcp->dptxport) ||
 	    parse(props, size, &ctx) || parse_dptx_caps(&ctx, &caps))
 		return;
-	dcp->dptxport[unit].caps = caps;
+	WRITE_ONCE(dcp->dptxport[unit].caps.width, caps.width);
+	WRITE_ONCE(dcp->dptxport[unit].caps.total_rate, caps.total_rate);
+	WRITE_ONCE(dcp->dptxport[unit].caps.active_rate, caps.active_rate);
 	dev_info(dcp->dev, "DPTX%lld caps: width=%u total=%u active=%u\n",
 		 unit, caps.width, caps.total_rate, caps.active_rate);
 }

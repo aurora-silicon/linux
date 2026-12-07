@@ -31,9 +31,16 @@
 		rtc1 = &pmu_rtc;
 	};
 
+	/*
+	 * The boot loader adds macOS's Low Power mode CPU ceiling and, where the
+	 * machine has one, its package power target from the ADT (pmgr/clpc
+	 * cpu-low-power-frequency-max and pkg-lpm-power-target).
+	 */
 	clpc: performance-controller {
 		compatible = "apple,t8112-clpc", "apple,clpc";
 		apple,smc = <&smc>;
+		apple,power-key-id = "PHPC";
+		apple,low-power-gpu-cap;
 	};
 
 	cpus {
@@ -569,6 +576,7 @@
 				<0x2 0x4000000 0 0x1000000>;
 			reg-names = "asc", "sgx";
 			mboxes = <&agx_mbox>;
+			apple,clpc = <&clpc>;
 			#ifdef APPLE_USE_PMP
 			power-domains = <&pmp_report_gfx>;
 			#else
@@ -707,7 +715,9 @@
 
 		isp_dart0: iommu@22c4a8000 {
 			compatible = "apple,t8110-dart";
-			reg = <0x2 0x2c4a8000 0x0 0x4000>;
+			reg = <0x2 0x2c4a8000 0x0 0x4000>,
+			      <0x2 0x2c4ac000 0x0 0x4000>;
+			reg-names = "dart", "dapf";
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 274 IRQ_TYPE_LEVEL_HIGH>;
@@ -802,6 +812,7 @@
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 5 0x8 0x00000000 0x7 0xffff0000>;
+			apple,hdcp-channels = <5 6>;
 
 			/* the ADT has 2 additional regs which seems to be unused */
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
@@ -1594,11 +1605,20 @@
 				<0x2 0x3fe00000 0x0 0x100000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
+			/* Told of a deep sleep last, after SEP and the other coprocessors stop. */
+			apple,sleep-late-notice;
 
 			smc_gpio: gpio {
 				compatible = "apple,smc-gpio";
 				gpio-controller;
 				#gpio-cells = <2>;
+				/*
+				 * gP0d is the radio's REG_ON (the ports' PWREN), written as
+				 * /amfm function-reg_on describes it in the J413 and J473
+				 * ADTs, pKW4('gP0d', 0x800000). A plain output command
+				 * leaves the radio unpowered through a deep sleep.
+				 */
+				apple,output-templates = <0xd 0x00800000>, <0xf 0x00800000>;
 			};
 
 			smc_reboot: reboot {
@@ -1950,9 +1970,10 @@
 			reg = <0x2 0x69080000 0x0 0x10000>,
 				<0x2 0x69090000 0x0 0x10000>,
 				<0x2 0x690a0000 0x0 0x4000>,
-				<0x2 0x69100000 0x0 0x10000>;
-			reg-names = "code", "sram", "mbox", "ctrl";
-			iommus = <&avd_dart 0>;
+				<0x2 0x69100000 0x0 0x10000>,
+				<0x2 0x69070000 0x0 0x4000>;
+			reg-names = "code", "sram", "mbox", "ctrl", "piodma";
+			iommus = <&avd_dart 0>, <&avd_dart 1>;
 			dma-coherent;
 		};
 
@@ -2071,6 +2092,7 @@
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 5 0x8 0x00000000 0x7 0xffff0000>;
+			apple,hdcp-channels = <7 8>;
 			phandle = <&dcpext>;
 
 			/* the ADT has 2 additional regs which seems to be unused */
