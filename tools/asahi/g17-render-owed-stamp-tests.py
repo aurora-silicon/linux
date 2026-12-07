@@ -649,6 +649,9 @@ fn completion_noted(qids: [u8; 2], masks: [u64; 2]) -> bool {
     masks[fragment / 64] & (1u64 << (fragment % 64)) != 0
 }
 
+static RENDER_REPLAY_PARKED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 ''' + item(render_src, 'struct Active {') + r'''
 
 ''' + '\n'.join(item(render_src, sig) for sig in [
@@ -939,6 +942,7 @@ mod tests {
             abandoned_since: None,
             stamp_wait_since: None,
             stamps_owed: false,
+            render_cache_recorded: false,
         }).ok().unwrap();
         packet
     }

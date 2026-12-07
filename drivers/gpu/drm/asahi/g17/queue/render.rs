@@ -250,6 +250,9 @@ struct Active {
     /// descriptor slot stays held until stamps cover the group. Also set for a group that
     /// retired behind such groups: it leaves the pair after them.
     stamps_owed: bool,
+    /// Whether `Context::note_render_kick()` recorded this active publication in the
+    /// per-context single-pair render frontier cache.
+    render_cache_recorded: bool,
 }
 
 /// A kick's dependency list as its ring entry now holds it, for a timeout report: each valid
@@ -288,7 +291,10 @@ struct DependencyList<'a> {
 
 impl Drop for Active {
     fn drop(&mut self) {
-        self.packet.context.dec_render_active();
+        self.packet.context.dec_render_active_entry(
+            self.render_cache_recorded
+                .then_some(&self.packet.completion),
+        );
     }
 }
 
@@ -300,8 +306,16 @@ struct ParkedReplay {
     packet: Arc<Packet>,
 }
 
+static RENDER_REPLAY_PARKED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn any_replay_parked() -> bool {
+    RENDER_REPLAY_PARKED.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 impl ParkedReplay {
     fn new(packet: Arc<Packet>) -> Self {
+        RENDER_REPLAY_PARKED.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         packet.context.inc_render_active();
         Self { packet }
     }
@@ -310,6 +324,7 @@ impl ParkedReplay {
 impl Drop for ParkedReplay {
     fn drop(&mut self) {
         self.packet.context.dec_render_active();
+        RENDER_REPLAY_PARKED.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -470,6 +485,7 @@ impl Pair {
         metrics: buffer::MetricsLease,
         buffer_id: (u8, u64),
         pm_generation: u64,
+        cluster_affinity: u32,
         first: &Arc<Packet>,
         clusters: u32,
         deflake: abi::Deflake,
@@ -518,6 +534,7 @@ impl Pair {
             metrics,
             buffer_id,
             pm_generation,
+            cluster_affinity,
             0,
             word,
             variant,
@@ -1607,6 +1624,7 @@ impl Pair {
                 abandoned_since: None,
                 stamp_wait_since: None,
                 stamps_owed: false,
+                render_cache_recorded: false,
             })
             .map_err(|_| EBUSY)?;
         self.prepared = None;
@@ -1651,9 +1669,10 @@ impl Pair {
             // and falls back to preparing the reserved outer slots if hardware
             // finished or gated during the window.
             let try_host_only = previous_published.filter(|&published| {
-                host.stamps(qids)
-                    .ok()
-                    .is_some_and(|stamps| !retirement::stamp_covers(stamps[1], published))
+                host.stamps(qids).ok().is_some_and(|stamps| {
+                    !retirement::stamp_covers(stamps[0], published)
+                        && !retirement::stamp_covers(stamps[1], published)
+                })
             });
             if let Some(published) = try_host_only {
                 host.advance_host_only_pair(
@@ -1722,6 +1741,16 @@ impl Pair {
         };
         self.ordinal = next_ordinal;
         let fragment = KickDependency::new(qids[1], kicks[1]);
+        packet.context.note_render_kick(
+            self.slot,
+            epoch,
+            packet.order.sequence,
+            fragment,
+            &packet.completion,
+        );
+        if let Some(active) = self.active.back_mut() {
+            active.render_cache_recorded = true;
+        }
         if let Some(fragment) = fragment {
             packet.completion.note_render_publication(fragment);
             LAST_FRAGMENT.store(fragment.word(), core::sync::atomic::Ordering::Release);
@@ -4129,6 +4158,7 @@ impl Pair {
         metrics: Option<buffer::MetricsLease>,
         buffer_id: Option<(u8, u64)>,
         pm_generation: Option<u64>,
+        cluster_affinity: u32,
         first: &Arc<Packet>,
     ) -> Result<PreparedBinding> {
         let pool_pin = free_list.pin_id()?;
@@ -4148,7 +4178,9 @@ impl Pair {
         // records, so a queue record is never retargeted in place.
         let keep_graph = Arc::ptr_eq(self.context(), &context);
         let (memory, aliases, kicks) = if keep_graph {
-            if metrics.is_some() || buffer_id.is_some() || pm_generation.is_some() {
+            if metrics.is_some() || buffer_id.is_some() || pm_generation.is_some()
+                || self.memory.manager.cluster_affinity() != cluster_affinity
+            {
                 return Err(EINVAL);
             }
             (None, None, None)
@@ -4187,6 +4219,7 @@ impl Pair {
                 metrics,
                 buffer_id,
                 pm_generation,
+                cluster_affinity,
                 self.ordinal,
                 first.completion.work_state()?.word(),
                 self.variant,

@@ -70,8 +70,10 @@ ASAHI_TESTS = {
     'g16-restart-budget-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ('ignore-charged', 'short-circuit-charge'), out()),
     'g16-stats-tests.py': [([], PASS)] + mutations(
-        '--mutation', ('drop-t8132-protocol', 'drop-register-qualified',
-                       'drop-sleep-guard', 'drop-handoff-guard'), []),
+        '--mutation', ('drop-t8132-protocol', 'drop-t6030-protocol',
+                       'set-t6030-powered-638',
+                       'drop-register-qualified', 'drop-sleep-guard',
+                       'drop-handoff-guard'), []),
     'g18-stage9-worker-tests.py': [(out(), PASS)] + mutations(
         '--mutation', ['no-wait', 'signal-before-drop'], out()),
     'g18-compute-resources-feature-tests.py': [([], PASS)] + mutations(
@@ -167,6 +169,12 @@ ASAHI_TESTS = {
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
                                         (['--old-ref', 'b50066848322c6799c1433ee3a358aab2e9faabb'], PASS)],
+    'ane-fw-cold-peer-detach-tests.py': [([], PASS),
+                                         (['--mutation', 'skip-quiesce'], KILL),
+                                         (['--mutation', 'skip-sync-irq'], KILL),
+                                         (['--mutation', 'drop-on-dma-busy'], KILL),
+                                         (['--mutation', 'cancel-on-ebusy'], KILL),
+                                         (['--mutation', 'drop-stale-lock'], KILL)],
     'test-m3-power.py': [([], PASS)],
     'test-m3-uapi.py': [([], PASS)],
     'test-m3-mailbox.py': [([], PASS)],
@@ -184,7 +192,7 @@ ASAHI_TESTS = {
                          (out() + ['--old-transport', '4db3a5a22c43'], PASS),
                          (out() + ['--old-mouse', '62d2045d8928'], PASS)],
     'ave-mctf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-t6040-sid12', 'drop-t8122-sid15', 'wrong-t8132-sid12'),
+        + mutations('--mutation', ('drop-t6040-sid12', 'add-t8122-sid15', 'wrong-t8132-sid12'),
                     out('--output') + ['--dtc', '{dtc}']),
     'ave-pm-tests.py': [(out(), PASS),
                          (out() + ['--old-ref', '4db3a5a22c43'], PASS)],
@@ -334,11 +342,14 @@ ASAHI_TESTS = {
                                    'd0-kick', 's2idle-l1-prepare', 's2idle-l1-complete',
                                    'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                    's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
-                                   's2idle-d0-allones-reprobe'), out()),
+                                   's2idle-d0-allones-reprobe', 'wowl-deep-relay',
+                                   'wowl-deep-msi', 'wowl-deep-report'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
     'brcmfmac-sleep-lifetime-tests.py': [([], PASS)],
+    'macsmc-radio-relay-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('fallback-table',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
     'centauri-wifi-pm-tests.py': [(out(), PASS), (out() + ['--negative-controls'], PASS)],
     'centauri-wifi-avoid-tests.py': [([], PASS), (['--negative-control'], KILL)],
@@ -378,6 +389,10 @@ ASAHI_TESTS = {
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
     'dcp-hdmi-standby-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('mod-delayed-work', 'no-replug-cancel', 'error-is-high'), []),
+    'dcp-hdmi-sleep-release-tests.py': [([], PASS)]
+        + mutations('--mutation', ('ignore-route', 'ignore-connected', 'no-mark-on-error', 'no-release-on-refusal',
+                                     'no-fabric-lock', 'no-reconnect', 'no-reinit',
+                                     'keep-mark', 'connect-when-down'), []),
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed',
                                      'suspend-ignore-borrowed', 'no-fabric',

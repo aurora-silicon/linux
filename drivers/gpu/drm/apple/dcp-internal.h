@@ -333,6 +333,11 @@ struct dcp_t6041_chain {
 	unsigned int num_domains;
 	/* T6040: an external chain's child_saved holds what its stop found */
 	bool child_valid;
+	/*
+	 * T6041: the external DCP this chain powers (apple,dcp), restarted after the wake as
+	 * T6040's are; 0 if none, and that DCP stays off after the wake.
+	 */
+	phandle dcp;
 };
 
 /*
@@ -653,6 +658,13 @@ struct dcp_camera_indicator {
 	unsigned long deadline;
 	struct drm_plane *plane;
 	struct drm_framebuffer *fb;
+	/*
+	 * fb's pixels, and the dot they hold (dot 0: none yet). Written under
+	 * ctl (and lock, with fb), read under ctl.
+	 */
+	u32 *px;
+	struct dcp_ind_geometry painted;
+	bool painted_premultiplied;
 	u32 surf;
 	bool has_surf;
 };
@@ -1193,6 +1205,27 @@ struct apple_dcp {
 	bool v27_idle_in_flight;
 	u64 v27_idle_entries;
 	u64 v27_idle_replays;
+
+	/* Firmware 27 mini-LED BLM/PCC2D standing-frame settle before idle cache */
+	struct drm_framebuffer *v27_blm_pending_fb;
+	struct drm_framebuffer *v27_blm_fb;
+	struct drm_framebuffer *v27_blm_inflight_fb;
+	struct dcp_surface v27_blm_pending_surf;
+	struct dcp_rect v27_blm_pending_src;
+	struct dcp_rect v27_blm_pending_dst;
+	dma_addr_t v27_blm_pending_iova;
+	u32 v27_blm_pending_hz;
+	bool v27_blm_pending_valid;
+	struct dcp_surface v27_blm_surf;
+	struct dcp_rect v27_blm_src_rect;
+	struct dcp_rect v27_blm_dst_rect;
+	dma_addr_t v27_blm_iova;
+	u32 v27_blm_hz;
+	bool v27_blm_valid;
+	bool v27_blm_swap_pending;
+	unsigned int v27_blm_rem;
+	unsigned long v27_blm_next;
+	u64 v27_blm_swaps;
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
 
@@ -1220,6 +1253,11 @@ struct apple_dcp {
 	 * and the display's return has user space set a mode again).
 	 */
 	bool sleep_v27_torn;
+	/*
+	 * Its display on the fixed HDMI output was released for a firmware sleep, as one on a
+	 * USB-C port is (dcp_fabric_hdmi_sleep_release()): the sleep's end connects it again.
+	 */
+	bool sleep_v27_hdmi;
 	/* V27 sleep: the wait for an HPD low's answer while a display that never returned is let go */
 	unsigned int v27_hpd_low_ms;
 	/* Unhandled application traffic permanently invalidates the sleep's inventory. */
@@ -1242,6 +1280,8 @@ struct apple_dcp {
 	 * started since: its D572(0) has come and gone, and a second set_power_state(0) gets none.
 	 */
 	bool pipe_off;
+	/* The firmware took the pipe down at start (no display) and nothing has powered it on. */
+	bool pipe_off_since_start;
 	/* Refused its idle with the display off: the firmware still runs, the display is dark. */
 	bool s2r_refused_off;
 	/* The firmware's secure mailbox, where it has one. */
@@ -1680,6 +1720,8 @@ struct apple_dcp {
 	/* Internal panel identity; NULL without an internal panel. */
 	struct dcp_panel_identity *panel_identity;
 	struct dcp_cec *cec;
+	/* HDCP 2.2 transmitter state, NULL without HDCP (dcp-hdcp.c). */
+	struct dcp_hdcp *hdcp;
 };
 
 /* A DCP driven through the firmware's iBoot interface alone. */
@@ -1944,6 +1986,26 @@ static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->hw.v27_idle_cache && dcp->main_display &&
 	       dcp_has_panel(dcp);
+}
+
+/*
+ * Mini-LED BLM/PCC2D stability threshold (firmware RuntimeProperty 128,
+ * PCCStabilityThreshold): standing-frame swaps required after a static
+ * transition so the BLM M3 sloper converges dark zones to full power-gating
+ * before parking in idle cache (or when idle cache is not active).
+ */
+#define DCP_V27_PCC_STABILITY_THRESHOLD		9U
+
+static inline bool dcp_v27_blm_settle_supported(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       dcp->main_display && dcp->panel.has_mini_led;
+}
+
+static inline bool dcp_v27_idle_work_supported(struct apple_dcp *dcp)
+{
+	return dcp_v27_idle_cache_supported(dcp) ||
+	       dcp_v27_blm_settle_supported(dcp);
 }
 
 /*

@@ -967,14 +967,19 @@ impl Firmware {
         let submission =
             fw::m5::queue::HardwareSubmission::advance_pair(records[0].qid, records[1].qid)?;
         let stamp_word = self.init.stamp(records[0].qid)?;
+        let til_stamp_word = self.init.stamp(records[1].qid)?;
         commit_accounting()?;
         core::sync::atomic::fence(Ordering::SeqCst);
         self.port.submit_m5_work_held_with_outer(&submission)?;
         let powered = self.bridge.regs.m5_host_powered()?;
         core::sync::atomic::fence(Ordering::SeqCst);
         let frag_stamp = stamp_word.load(Ordering::Relaxed);
+        let til_stamp = til_stamp_word.load(Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Acquire);
-        if powered && !queue::render::retirement::stamp_covers(frag_stamp, previous_published) {
+        if powered
+            && !queue::render::retirement::stamp_covers(frag_stamp, previous_published)
+            && !queue::render::retirement::stamp_covers(til_stamp, previous_published)
+        {
             return Ok(None);
         }
         pair.prepare();
@@ -1338,6 +1343,24 @@ fn ordered_partial_renders_feature(fragment_busy: bool) -> u64 {
     }
 }
 
+
+extern "C" {
+    fn asahi_g17_rt_events_create(
+        cb: extern "C" fn(*mut core::ffi::c_void),
+        ctx: *mut core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
+    fn asahi_g17_rt_events_queue(rt: *mut core::ffi::c_void);
+    fn asahi_g17_rt_events_stop(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn asahi_g17_rt_events_free(rt: *mut core::ffi::c_void);
+}
+
+extern "C" fn rt_events_thunk(ctx: *mut core::ffi::c_void) {
+    // SAFETY: `ctx` is an `Arc::into_raw` of `Shared` kept alive until
+    // `asahi_g17_rt_events_destroy` returns after stopping the worker thread.
+    let shared = core::mem::ManuallyDrop::new(unsafe { Arc::<Shared>::from_raw(ctx.cast()) });
+    shared.run_runtime_events();
+}
+
 /// Event work item ID.
 const EVENT_WORK: u64 = 0;
 /// Short control/retirement polls do not wait behind the longer idle deadline.
@@ -1385,7 +1408,7 @@ impl TrackedCondVar {
 }
 
 /// Device state shared with the coprocessor callbacks and the event worker.
-#[pin_data]
+#[pin_data(PinnedDrop)]
 struct Shared {
     /// Diagnostics may outlive shutdown without retaining the DRM data graph.
     dev: ARef<device::Device>,
@@ -1447,11 +1470,13 @@ struct Shared {
     compute_demand: AtomicU32,
     #[pin]
     work: Work<Shared, EVENT_WORK>,
+    rt_events: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     /// The next event pass runs every housekeeping step: set by every [`Self::queue_events`]
     /// request, not by the firmware's event notification ([`Self::queue_event_records`]).
     housekeeping: AtomicBool,
     /// When an event pass last ran every housekeeping step, in ns.
     housekeeping_ns: AtomicU64,
+    reports_ns: AtomicU64,
     #[pin]
     poll: DelayedWork<Shared, POLL_WORK>,
     /// Active retirement rescan hrtimer, replacing 1-jiffy delayed-work waits while GPU work
@@ -1874,6 +1899,12 @@ impl Shared {
         if !self.submission_enabled {
             return;
         }
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` stays allocated until `Drop for Shared` runs; `stop` serializes queueing under its spinlock.
+            unsafe { asahi_g17_rt_events_queue(rt) };
+            return;
+        }
         // Here when the submitter shares this CPU's cluster: waking a worker elsewhere would only
         // add a wakeup to every completion. Already queued if this fails, which is just as good.
         let here = kernel::cpu::CpuId::current();
@@ -1883,6 +1914,19 @@ impl Shared {
             }
             _ => self.events.enqueue::<Arc<Shared>, EVENT_WORK>(self.clone()),
         };
+    }
+
+    fn stop_rt_events(&self) {
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` stays allocated until `Drop for Shared`; `stop` marks it stopping
+            // under its spinlock and synchronously destroys the worker before returning the
+            // held `Arc<Shared>` pointer at most once.
+            let raw = unsafe { asahi_g17_rt_events_stop(rt) };
+            if !raw.is_null() {
+                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
+            }
+        }
     }
 
     /// The queue for the schedulers' timeout work, which signals the fences of timed-out jobs.
@@ -2338,6 +2382,7 @@ impl Gpu {
                 sleep_commit: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 feed,
                 feed_work <- new_work!("g17::Shared::feed_work"),
+                rt_events: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 preparations,
                 channels,
                 progress,
@@ -2348,6 +2393,7 @@ impl Gpu {
                 work <- new_work!("g17::Shared::work"),
                 housekeeping: AtomicBool::new(true),
                 housekeeping_ns: AtomicU64::new(0),
+                reports_ns: AtomicU64::new(0),
                 poll <- new_delayed_work!("g17::Shared::poll"),
                 rescan_stopped: AtomicBool::new(false),
                 rescan_deadline_ns: AtomicU64::new(0),
@@ -2383,7 +2429,6 @@ impl Gpu {
             }),
             GFP_KERNEL,
         )?;
-
         let directory = kernel::debugfs::Dir::new(c"aurora-g17");
         let capacity = KBox::pin_init(
             directory.read_only_file(c"capacity", capacity::View(shared.clone())),
@@ -2437,6 +2482,17 @@ impl Gpu {
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
         *gpu.shared.state.lock() = Some(firmware);
+        if m5 && submits {
+            let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
+            // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
+            let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
+            if rt.is_null() {
+                // SAFETY: Creation failed so nobody owns `raw`.
+                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
+            } else {
+                gpu.shared.rt_events.store(rt, Ordering::Release);
+            }
+        }
         register_effort_target(&gpu.shared);
         gpu.shared.queue_events();
         Ok(gpu)
@@ -3090,6 +3146,7 @@ impl Gpu {
         self.shared.disable_work(&self.shared.grow);
         self.shared.disable_work(&self.shared.reclaim_work);
         self.shared.disable_work(&self.shared.work);
+        self.shared.stop_rt_events();
         self.shared.disable_work(&self.shared.feed_work);
         self.shared.feed.shutdown();
         self.shared.drain_reclaims();
@@ -3413,6 +3470,18 @@ fn scheduling_policy(priority: u32) -> Result<fw::queue::Policy> {
         2 => Ok(hw::t8140::scheduling::MEDIUM),
         3 => Ok(hw::t8140::scheduling::LOW),
         _ => Err(EINVAL),
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for Shared {
+    fn drop(self: Pin<&mut Self>) {
+        let rt = self.rt_events.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !rt.is_null() {
+            // SAFETY: No other `Arc<Shared>` exists while `PinnedDrop for Shared` runs; freeing
+            // the control struct here cannot race any `queue_event_records()` caller.
+            unsafe { asahi_g17_rt_events_free(rt) };
+        }
     }
 }
 

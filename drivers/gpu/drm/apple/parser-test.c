@@ -1658,6 +1658,8 @@ static void parser_property_bounds(struct kunit *test)
 
 	KUNIT_EXPECT_FALSE(test, dcp_property_size_valid(0));
 	KUNIT_EXPECT_TRUE(test, dcp_property_size_valid(SZ_16M));
+	/* A Samsung 4K144 TV's property dictionary (linux#4806). */
+	KUNIT_EXPECT_TRUE(test, dcp_property_size_valid(1154305));
 	KUNIT_EXPECT_FALSE(test, dcp_property_size_valid(SZ_16M + 1));
 	KUNIT_EXPECT_TRUE(test, dcp_property_chunk_valid(8192, 4096, 4096, 4096));
 	KUNIT_EXPECT_FALSE(test, dcp_property_chunk_valid(8192, 0, 4097, 4096));
@@ -1895,6 +1897,35 @@ static void parser_panel_timing_polarity(struct kunit *test)
 	drm_edid_free(edid);
 	/* The mode published stays the firmware's. */
 	KUNIT_EXPECT_EQ(test, mode.mode.flags, 0U);
+}
+
+/* An EDID's own primaries name a colour space, within its rounding. */
+static void parser_edid_color_space(struct kunit *test)
+{
+	const struct dcp_color_space *p3 = dcp_color_space_lookup("display-p3");
+	const struct dcp_color_space *srgb = dcp_color_space_lookup("srgb");
+	struct dcp_display_metadata metadata = {
+		.manufacturer = "APP", .product = 0x616, .name = "Apple Panel",
+	};
+	struct edid edid;
+
+	edid = *panel_color_edid(test, &metadata, p3);
+	KUNIT_EXPECT_TRUE(test, dcp_edid_has_color_space(&edid, p3));
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, srgb));
+	/* Red x 701/1024 is within the tolerance of 696, 702 is not. */
+	edid.red_x = 701 >> 2;
+	edid.red_green_lo = (edid.red_green_lo & 0x3f) | (701 & 3) << 6;
+	KUNIT_EXPECT_TRUE(test, dcp_edid_has_color_space(&edid, p3));
+	edid.red_green_lo = (edid.red_green_lo & 0x3f) | (702 & 3) << 6;
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	/* Display P3 primaries with a D50 white are another space. */
+	edid = *panel_color_edid(test, &metadata, p3);
+	edid.white_x = 353 >> 2;
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	/* No primaries at all. */
+	edid = (struct edid){};
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, p3));
+	KUNIT_EXPECT_FALSE(test, dcp_edid_has_color_space(&edid, srgb));
 }
 
 static size_t parser_adt_property(u8 *out, size_t capacity, const char *name,
@@ -3088,6 +3119,7 @@ static struct kunit_case parser_cases[] = {
 	KUNIT_CASE(parser_panel_identity),
 	KUNIT_CASE(parser_panel_color_target),
 	KUNIT_CASE(parser_panel_timing_polarity),
+	KUNIT_CASE(parser_edid_color_space),
 	KUNIT_CASE(parser_panel_adt_color_target),
 	KUNIT_CASE(parser_tiled_size_keeps_dsc_modes),
 	KUNIT_CASE(color_no_dsc_picks_uncompressed),

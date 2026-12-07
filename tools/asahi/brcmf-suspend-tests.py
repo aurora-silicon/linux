@@ -13,7 +13,7 @@ DRIVER = ROOT / 'drivers/net/wireless/broadcom/brcm80211/brcmfmac'
 
 
 def function(source, name):
-    match = re.search(r'^(?:static\s+)?(?:void|int|s32|irqreturn_t)\s+' + name +
+    match = re.search(r'^(?:static\s+)?(?:void|int|bool|s32|irqreturn_t)\s+' + name +
                       r'\([^;]*?\)\s*\{', source, re.M)
     if not match:
         raise ValueError('Missing function ' + name)
@@ -75,12 +75,13 @@ struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short de
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
  bool reset_wanted;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
- bool irq_allocated, unmasked, d3_suspended, have_msi;
- int state, mbdata_resp_wait; void *ci; struct pci_dev *pdev;
+ bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep;
+ int state, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
+ struct { u32 tcm_base_address; } shared;
  struct { int intmask, mailboxmask, mailboxint; } *reginfo; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
 struct brcmf_bus { enum brcmf_bus_state state; struct brcmf_pub *drvr; bool wowl_transport, wowl_wake;
- bool wowl_s2idle_only, dark_held;
+ bool wowl_s2idle_only, wowl_deep_relay, dark_held;
  struct { struct pcie_priv *pcie; } bus_priv; };
 struct brcmf_proto { void *pd; };
 struct brcmf_pub { struct brcmf_bus *bus_if; struct brcmf_if *iflist[BRCMF_MAX_IFS];
@@ -182,7 +183,13 @@ static int enable_irq_wake(int irq) {(void)irq;return wake_error;}
 static int pci_save_state(struct pci_dev *p) {if(save_error)return save_error;p->state_saved=true;return 0;}
 static int irq_depth; static unsigned kicks, sync_irqs, bar_reads, resumed_calls;
 static int last_resumed_err;
-static bool device_present, sleep_owned;
+static bool device_present, sleep_owned, relayed;
+static u32 tcm_shared;
+/* The SMC relays the radio's wake in this (firmware) sleep. */
+static bool apple_sleep_radio_wake_relayed(void) {return relayed;}
+/* The last word of the dongle's RAM: the shared area's address, if the firmware kept it. */
+static u32 brcmf_pcie_read_ram32(struct brcmf_pciedev_info *d,u32 off) {
+ assert(device_present && off==d->ci->ramsize-4);return tcm_shared;}
 static void disable_irq(int irq) {(void)irq;irq_depth++;}
 static void enable_irq(int irq) {(void)irq;assert(irq_depth>0);irq_depth--;}
 static void synchronize_irq(int irq) {(void)irq;assert(devinfo.d3_suspended);sync_irqs++;}
@@ -325,6 +332,8 @@ static void reset(void) {
  devinfo.setup_complete=true;
  devinfo.irq_allocated=devinfo.unmasked=devinfo.have_msi=true;irq_depth=0;kicks=0;pdev.device=0;
  sync_irqs=bar_reads=resumed_calls=0;last_resumed_err=0;device_present=true;sleep_owned=false;
+ static typeof(*devinfo.ci) chip={.ramsize=0x1000};devinfo.ci=&chip;
+ devinfo.shared.tcm_base_address=0x800;tcm_shared=0;relayed=false;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
  failure=translation=d0_error=probe_error=wake_error=save_error=aspm_disable_error=0;
  ack=true;retain=1;d3_informs=d0_informs=aspm_disables=aspm_restores=0;aspm_suppressed_mask=0;
@@ -523,14 +532,15 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   * refuses WoWLAN like the other refusals (scan state cleared, return 1,
   * nothing configured) so cfg80211 leaves every interface and suspends
   * again without it; s2idle, and a bus with a real wake line, keep it. */
- for(int only=0;only<2;only++)for(int deep=0;deep<2;deep++) {
+ for(int relay=0;relay<2;relay++)for(int only=0;only<2;only++)for(int deep=0;deep<2;deep++) {
   static struct cfg80211_wowlan magic={.magic_pkt=true};
   reset();vif_up=true;wowl_offs=wowl_configs=0;bus.wowl_s2idle_only=only;feats=BIT(BRCMF_FEAT_WOWL);
+  bus.wowl_deep_relay=relay;
   cfg.scan_status=BIT(BRCMF_SCAN_STATUS_BUSY);
   pm_suspend_target_state=deep?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
   int ret=brcmf_cfg80211_suspend(&wiphy,&magic);
   assert(!cfg.scan_status);
-  if(only&&deep) {
+  if(only&&deep&&!relay) {
    assert(ret==1 && !cfg.suspended && !wowl_offs && !wowl_configs);
    assert(!brcmf_cfg80211_suspend(&wiphy,NULL) && cfg.suspended && wowl_offs==1 && !wowl_configs);
   } else assert(!ret && cfg.suspended && !wowl_offs && wowl_configs==1);
@@ -650,6 +660,37 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(!devinfo.s2idle_d0 && devinfo.d3_suspended && bar_reads==1);
  assert(resumed_calls==1 && last_resumed_err==-EUCLEAN && !removes && !probes);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==1);cases++;
+ /* WoWLAN in a firmware sleep the platform relays the wake for: prepare() decides it
+  * from the DT wake source, device_may_wakeup() and the platform; complete() forgets it. */
+ for(int relay=0;relay<2;relay++)for(int deep=0;deep<2;deep++)for(int irq=0;irq<2;irq++) {
+  reset();relayed=relay;devinfo.wowl_irq=irq;
+  pm_suspend_target_state=deep?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_pcie_pm_prepare(&device));
+  assert(bus.wowl_deep_relay==(relay&&deep&&irq));
+  brcmf_pcie_pm_complete(&device);assert(!bus.wowl_deep_relay && !devinfo.wowl_deep);cases++;
+ }
+ /* Not relayed: an armed MSI wake still refuses a deeper sleep. */
+ reset();devinfo.wowl_irq=devinfo.wowl_enabled=true;pm_suspend_target_state=PM_SUSPEND_ON;
+ assert(brcmf_pcie_pm_enter_D3(&device)==-EOPNOTSUPP && !d3_informs);cases++;
+ /* Relayed: the D3 handshake (no MSI wake arming); back hot when the firmware kept its
+  * interrupt mask, reprobed when it didn't, whatever the RAM word reads; reported once. */
+ for(int kept=0;kept<2;kept++) {
+  reset();devinfo.wowl_irq=devinfo.wowl_enabled=true;pm_suspend_target_state=PM_SUSPEND_ON;
+  bus.wowl_deep_relay=true;
+  assert(!brcmf_pcie_pm_enter_D3(&device));
+  assert(d3_informs==1 && devinfo.wowl_deep && !devinfo.wowl_sleeping && !devinfo.irq_wake_enabled);
+  assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && !pdev.state_saved);
+  retain=kept;tcm_shared=0x800;
+  assert(!brcmf_pcie_pm_leave_D3(&device));
+  assert(!devinfo.wowl_deep);
+  if(kept) assert(d0_informs==1 && !removes && !probes && devinfo.intr && devinfo.ready &&
+                  bus.state==BRCMF_BUS_UP && !devinfo.d3_suspended);
+  else assert(!d0_informs && removes==1 && probes==1);
+  cases++;
+ }
+ /* An ordinary deep sleep never trusts the RAM word: a cleared mask is a reprobe. */
+ reset();pm_suspend_target_state=PM_SUSPEND_ON;assert(!brcmf_pcie_pm_enter_D3(&device));
+ retain=0;tcm_shared=0x800;assert(!brcmf_pcie_pm_leave_D3(&device) && removes==1 && probes==1);cases++;
  printf("%u regulatory, TX queue, worker retention and PCIe PM controls passed\n",cases);
  return 0;
 }
@@ -667,7 +708,8 @@ def main():
                                               's2idle-l1-prepare', 's2idle-l1-complete',
                                               'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                               's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
-                                              's2idle-d0-allones-reprobe'])
+                                              's2idle-d0-allones-reprobe', 'wowl-deep-relay',
+                                              'wowl-deep-msi', 'wowl-deep-report'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -682,7 +724,7 @@ def main():
         'pcie': ['brcmf_pcie_quick_check_isr', 'brcmf_pcie_unblock_reset',
                  'brcmf_pcie_reprobe', 'brcmf_pcie_wowl_wake', 'brcmf_pcie_wowl_sleep',
                  'brcmf_pcie_s2idle_sleep', 'brcmf_pcie_pm_prepare', 'brcmf_pcie_pm_complete',
-                 'brcmf_pcie_pm_enter_D3', 'brcmf_pcie_pm_leave_D3'],
+                 'brcmf_pcie_wowl_deep_report', 'brcmf_pcie_pm_enter_D3', 'brcmf_pcie_pm_leave_D3'],
     }
     body = ''.join(function(sources[group], name)
                    for group, names in groups.items() for name in names)
@@ -710,8 +752,15 @@ def main():
         body = body.replace('if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)',
                             'if (false)')
     elif args.mutation == 'wowl-s2idle-only':
-        body = body.replace('if (wowl && cfg->pub->bus_if->wowl_s2idle_only &&\n\t    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)',
+        body = body.replace('if (wowl && cfg->pub->bus_if->wowl_s2idle_only &&\n\t    !cfg->pub->bus_if->wowl_deep_relay &&\n\t    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)',
                             'if (false)')
+    elif args.mutation == 'wowl-deep-relay':
+        body = body.replace('\t    !cfg->pub->bus_if->wowl_deep_relay &&\n', '')
+    elif args.mutation == 'wowl-deep-msi':
+        body = body.replace('if (devinfo->wowl_irq && devinfo->wowl_enabled &&\n\t    pm_suspend_target_state == PM_SUSPEND_TO_IDLE)',
+                            'if (devinfo->wowl_irq && devinfo->wowl_enabled)')
+    elif args.mutation == 'wowl-deep-report':
+        body = body.replace('\tdevinfo->wowl_deep = false;\n\tshared', '\tshared')
     elif args.mutation == 'd0-quiesce':
         body = body.replace('\t/* Nothing touches the rings until brcmf_pcie_wowl_wake() at resume. */\n'
                             '\tbrcmf_pcie_intr_quiesce(devinfo);\n', '')

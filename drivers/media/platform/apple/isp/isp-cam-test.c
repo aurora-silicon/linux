@@ -1346,6 +1346,198 @@ static void isp_test_failed_fw_stop_lights_off(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace.set_off_at, 1);
 }
 
+struct isp_test_mlvnr_cap {
+	unsigned int mlvnr_calls;
+	unsigned int sharpness_calls;
+	struct cmd_apple_ch_mlvnr_mode_config_set last_mlvnr;
+	struct cmd_ch_sharpness_set last_sharpness;
+};
+
+static int isp_test_mlvnr_cmd_stub(struct apple_isp *isp, void *args,
+				   u32 insize, u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct isp_test_mlvnr_cap *cap = test->priv;
+	u64 opcode;
+
+	KUNIT_ASSERT_GE(test, insize, sizeof(opcode));
+	memcpy(&opcode, args, sizeof(opcode));
+
+	if (opcode == ((u64)CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET << 32)) {
+		KUNIT_ASSERT_EQ(test, insize, sizeof(cap->last_mlvnr));
+		KUNIT_ASSERT_EQ(test, outsize, sizeof(cap->last_mlvnr));
+		memcpy(&cap->last_mlvnr, args, sizeof(cap->last_mlvnr));
+		cap->mlvnr_calls++;
+	} else if (opcode == ((u64)CISP_CMD_CH_SHARPNESS_SET << 32)) {
+		KUNIT_ASSERT_EQ(test, insize, sizeof(cap->last_sharpness));
+		KUNIT_ASSERT_EQ(test, outsize, 0);
+		memcpy(&cap->last_sharpness, args, sizeof(cap->last_sharpness));
+		cap->sharpness_calls++;
+	} else {
+		KUNIT_FAIL(test, "unexpected ISP opcode 0x%llx", opcode);
+	}
+	return 0;
+}
+
+static void isp_test_mlvnr_config_switch(struct kunit *test)
+{
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	struct isp_format *fmt = isp_get_format(isp, 0);
+	struct isp_preset binned = {
+		.index = 8,
+		.input_dim = { 1520, 1440 },
+		.output_dim = { 1920, 1080 },
+		.crop_offset = { 0, 292 },
+		.crop_size = { 1520, 856 },
+	};
+	struct isp_preset active;
+	struct isp_test_mlvnr_cap cap = {};
+
+	fmt->version = 0x958;
+	fmt->preset = &binned;
+	isp->frame_rate = 30;
+	test->priv = &cap;
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_mlvnr_cmd_stub);
+
+	/* Without ANE endpoint, keep default binned config and skip MLVNR. */
+	isp->has_mlvnr_config = true;
+	isp->mlvnr_config_from = 8;
+	isp->mlvnr_config_to = 7;
+	isp->mlvnr_input_dim = (struct coord){ 3040, 2880 };
+	isp->ane_set = false;
+	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
+	KUNIT_EXPECT_EQ(test, active.index, 8);
+	KUNIT_EXPECT_EQ(test, active.crop_offset.y, 292);
+	KUNIT_EXPECT_EQ(test, active.crop_size.x, 1520);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 0);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 0);
+
+	/* With ANE endpoint up, switch config 8 -> 7 and scale crop 2x. */
+	isp->ane_set = true;
+	KUNIT_EXPECT_TRUE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
+	KUNIT_EXPECT_EQ(test, active.index, 7);
+	KUNIT_EXPECT_EQ(test, active.input_dim.x, 3040);
+	KUNIT_EXPECT_EQ(test, active.input_dim.y, 2880);
+	KUNIT_EXPECT_EQ(test, active.crop_offset.x, 0);
+	KUNIT_EXPECT_EQ(test, active.crop_offset.y, 584);
+	KUNIT_EXPECT_EQ(test, active.crop_size.x, 3040);
+	KUNIT_EXPECT_EQ(test, active.crop_size.y, 1712);
+
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, true), 0);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 2);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_gain, 0);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1);
+	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_MLVNR_SHARPNESS);
+
+	/* After an endpoint failure, keep binned config and restore sharpness. */
+	isp->ane_failed = true;
+	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
+	KUNIT_EXPECT_EQ(test, active.index, 8);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 1);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
+	isp->ane_failed = false;
+
+	/* Without valid target config geometry, keep binned config and disable MLVNR. */
+	isp->mlvnr_input_dim = (struct coord){};
+	KUNIT_EXPECT_FALSE(test, isp_resolve_mlvnr_preset(isp, &binned, &active));
+	KUNIT_EXPECT_EQ(test, active.index, 8);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_mlvnr(isp, 0, false), 0);
+	KUNIT_EXPECT_EQ(test, cap.mlvnr_calls, 2);
+	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.mode, 0);
+	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 3);
+	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
+}
+
+static int isp_test_fd_cmd_stub(struct apple_isp *isp, void *args, u32 insize,
+				u32 outsize, int timeout)
+{
+	struct kunit *test = kunit_get_current_test();
+	unsigned int *enables = test->priv;
+	struct cmd_ch_face_detection cmd;
+
+	KUNIT_ASSERT_EQ(test, insize, sizeof(cmd));
+	KUNIT_ASSERT_EQ(test, outsize, 0);
+	memcpy(&cmd, args, sizeof(cmd));
+	KUNIT_EXPECT_EQ(test, cmd.opcode,
+			(u64)CISP_CMD_CH_FACE_DETECTION_ENABLE << 32);
+	KUNIT_EXPECT_EQ(test, cmd.arg, 0);
+	(*enables)++;
+	return 0;
+}
+
+static void isp_test_free_ctrl_handler(void *ptr)
+{
+	v4l2_ctrl_handler_free(ptr);
+}
+
+static void isp_test_face_detection_gate(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.fw_abi = ISP_FW_ABI_LEGACY,
+	};
+	static const struct v4l2_ctrl_config cfg = {
+		.id = V4L2_CID_APPLE_ISP_FACE_DETECTION,
+		.name = "Face Detection",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.max = 1,
+		.step = 1,
+		.def = 1,
+	};
+	struct apple_isp *isp = isp_test_capture_alloc(test);
+	unsigned int enables = 0;
+
+	v4l2_ctrl_handler_init(&isp->ctrl_handler, 1);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_free_ctrl_handler,
+							&isp->ctrl_handler), 0);
+	test->priv = &enables;
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_fd_cmd_stub);
+
+	/* Without the control (no ANE link possible), it stays off. */
+	isp->ane_set = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 0);
+
+	isp->face_detect = v4l2_ctrl_new_custom(&isp->ctrl_handler, &cfg, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->face_detect);
+
+	/* No ANE endpoint: the firmware has no networks to find faces with. */
+	isp->ane_set = false;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 0);
+
+	isp->ane_set = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_TRUE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+
+	/* A failed endpoint ends it until reload, as for MLVNR. */
+	isp->ane_failed = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	isp->ane_failed = false;
+
+	/* Turned off from userspace. */
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 0), 0);
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 1), 0);
+
+	/* Older firmware is left as it was. */
+	isp->hw = &hw_legacy;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_EQ(test, enables, 1);
+}
+
 static void isp_test_setfile_platform_select(struct kunit *test)
 {
 	static const struct apple_isp_hw hw_legacy = {
@@ -1503,6 +1695,8 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_preview_command_failures),
 	KUNIT_CASE(isp_test_temporal_filter_band0),
 	KUNIT_CASE(isp_test_temporal_filter_off),
+	KUNIT_CASE(isp_test_mlvnr_config_switch),
+	KUNIT_CASE(isp_test_face_detection_gate),
 	KUNIT_CASE(isp_test_power_line_frequency),
 	KUNIT_CASE(isp_test_snf_radial),
 	KUNIT_CASE(isp_test_setfile_platform_select),

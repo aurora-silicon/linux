@@ -62,6 +62,9 @@ struct apple_encoder {
 
 #define to_apple_encoder(x) container_of(x, struct apple_encoder, base)
 
+/* The IOMFB queue's worker, of the commit tail's priority (apple_drv.c). */
+struct workqueue_struct *apple_iomfb_wq(void);
+
 void dcp_poweroff(struct platform_device *pdev);
 bool dcp_sleep_keeps_firmware(struct device *dev);
 int dcp_typec_prepare_route(struct apple_dcp *dcp);
@@ -198,7 +201,7 @@ bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
 int dcp_t6041_s2idle(bool start);
-bool dcp_t6040_relinks(void);
+bool dcp_t6040_relinks(struct apple_dcp *dcp);
 
 int iomfb_start_rtkit(struct apple_dcp *dcp);
 void iomfb_ext26_start(struct apple_dcp *dcp);

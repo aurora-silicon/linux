@@ -226,6 +226,7 @@ impl ParkedPair {
         metrics: buffer::MetricsLease,
         buffer_id: (u8, u64),
         pm_generation: u64,
+        cluster_affinity: u32,
         first: &Arc<Packet>,
     ) -> Result<Prepared> {
         let pool_pin = free_list.pin_id()?;
@@ -270,6 +271,7 @@ impl ParkedPair {
             metrics,
             buffer_id,
             pm_generation,
+            cluster_affinity,
             self.ordinal,
             word,
             self.variant,

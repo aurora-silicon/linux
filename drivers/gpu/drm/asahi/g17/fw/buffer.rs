@@ -32,7 +32,8 @@ pub(crate) const GROW_BLOCKS: usize = 10;
 pub(crate) struct State {
     pub(crate) unk_0: [u8; 0xc],
     pub(crate) buffer_id: u32,
-    pub(crate) unk_10: [u8; 0x10],
+    pub(crate) cluster_affinity: u32,
+    pub(crate) unk_14: [u8; 0xc],
     pub(crate) page_list_fw: u64,
     pub(crate) page_list_client: u64,
     pub(crate) page_list_size: u32,
@@ -118,6 +119,7 @@ static_assert!(core::mem::offset_of!(Graph, control) == CONTROL);
 static_assert!(core::mem::offset_of!(Graph, counter) == COUNTER);
 static_assert!(core::mem::offset_of!(Graph, scenes) == SCENE_TABLE);
 static_assert!(core::mem::offset_of!(Graph, blocks) == BLOCK_TABLE);
+static_assert!(core::mem::offset_of!(State, cluster_affinity) == 0x10);
 static_assert!(core::mem::offset_of!(State, block_table) == 0x44);
 static_assert!(core::mem::offset_of!(State, discard) == 0x84);
 static_assert!(core::mem::offset_of!(Scene, generation) == 0x4c);
@@ -137,6 +139,7 @@ pub(crate) struct GraphArgs<'a> {
     pub(crate) scratch: u64,
     pub(crate) discard: u64,
     pub(crate) buffer_id: u32,
+    pub(crate) cluster_affinity: u32,
     pub(crate) generation: u64,
     /// The heap's normal maximum in blocks (`BM+0x80`): `Variant::tvb_normal_blocks`, raised by
     /// memory on NEO heaps.
