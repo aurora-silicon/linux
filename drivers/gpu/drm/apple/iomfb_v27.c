@@ -3,7 +3,6 @@
 /* Copyright 2026 Aurora Silicon */
 
 #include <linux/align.h>
-#include <linux/ctype.h>
 #include <linux/unaligned.h>
 #include <linux/spinlock.h>
 #include <kunit/visibility.h>
@@ -479,7 +478,8 @@ const struct dcp_method_entry *iomfb_v27_methods_h17p(struct device *dev,
 	for (i = 0; i < dcpep_num_methods; i++) {
 		char *tag = table[i].tag;
 
-		if (tag[0] != 'A' || tag[1] != '0' || !isdigit(tag[2]) || !isdigit(tag[3]))
+		if (tag[0] != 'A' || tag[1] != '0' || tag[2] < '0' || tag[2] > '9' ||
+		    tag[3] < '0' || tag[3] > '9')
 			continue;
 		n = (tag[2] - '0') * 10 + (tag[3] - '0');
 		if (n < 20 || n > 44)
