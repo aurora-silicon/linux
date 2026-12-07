@@ -1905,6 +1905,7 @@
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec0: connector {
@@ -1956,6 +1957,7 @@
 			     <45 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec1: connector {
@@ -1998,6 +2000,7 @@
 			     <19 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "select", "sleep", "wake";
 		apple,event-irq-in-sleep;
+		wakeup-source;
 		apple,sleep-ssps;
 
 		typec2: connector {
