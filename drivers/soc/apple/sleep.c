@@ -75,6 +75,7 @@
 #include <linux/smp.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
+#include <kunit/static_stub.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/sleep-ans.h>
 #include <linux/soc/apple/spmi-fifo.h>
@@ -4634,6 +4635,8 @@ static bool apple_sleep_is_smc_woke_alone(const struct apple_sleep *s)
 
 bool apple_sleep_wake_smc_only(void)
 {
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_wake_smc_only);
+
 	return apple_sleep_is_smc_woke_alone(apple_sleep);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_wake_smc_only);
