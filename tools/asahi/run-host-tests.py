@@ -776,6 +776,8 @@ ASAHI_TESTS = {
                                    'block-firmware-early', 'skip-compute-producer-check',
                                    'skip-render-producer-check', 'copy-try-early-bool',
                                    'host-deps-skip-shared'), []),
+    'g17-m5-rt-scheduler-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
