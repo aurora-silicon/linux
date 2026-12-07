@@ -1481,6 +1481,7 @@ static int apple_smc_wake_record(struct apple_smc *smc, bool *mbsw, bool later)
 		smc->wake_lid_ret = apple_smc_read_u8(smc, SMC_KEY(MSLD), &smc->wake_lid);
 		smc->wake_lid_read = true;
 	}
+	apple_smc_sleep_gpios_high(smc);
 	return ret;
 }
 
