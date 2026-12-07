@@ -967,14 +967,19 @@ impl Firmware {
         let submission =
             fw::m5::queue::HardwareSubmission::advance_pair(records[0].qid, records[1].qid)?;
         let stamp_word = self.init.stamp(records[0].qid)?;
+        let til_stamp_word = self.init.stamp(records[1].qid)?;
         commit_accounting()?;
         core::sync::atomic::fence(Ordering::SeqCst);
         self.port.submit_m5_work_held_with_outer(&submission)?;
         let powered = self.bridge.regs.m5_host_powered()?;
         core::sync::atomic::fence(Ordering::SeqCst);
         let frag_stamp = stamp_word.load(Ordering::Relaxed);
+        let til_stamp = til_stamp_word.load(Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Acquire);
-        if powered && !queue::render::retirement::stamp_covers(frag_stamp, previous_published) {
+        if powered
+            && !queue::render::retirement::stamp_covers(frag_stamp, previous_published)
+            && !queue::render::retirement::stamp_covers(til_stamp, previous_published)
+        {
             return Ok(None);
         }
         pair.prepare();

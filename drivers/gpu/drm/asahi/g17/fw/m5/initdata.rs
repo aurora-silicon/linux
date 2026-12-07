@@ -2986,7 +2986,7 @@ pub(crate) const J714: Board = Board {
     region_c_words: &[],
     fan_curve_start_mc: 84_000,
     g17d_forms: false,
-    host_only_render_kicks: false,
+    host_only_render_kicks: true,
     // macOS runs one M5 Pro command queue on up to three firmware compute queues of the same
     // context, created on demand and sharing one completion ordinal (its own kicks under aura).
     compute_channels: 3,

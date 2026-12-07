@@ -1653,9 +1653,10 @@ impl Pair {
             // and falls back to preparing the reserved outer slots if hardware
             // finished or gated during the window.
             let try_host_only = previous_published.filter(|&published| {
-                host.stamps(qids)
-                    .ok()
-                    .is_some_and(|stamps| !retirement::stamp_covers(stamps[1], published))
+                host.stamps(qids).ok().is_some_and(|stamps| {
+                    !retirement::stamp_covers(stamps[0], published)
+                        && !retirement::stamp_covers(stamps[1], published)
+                })
             });
             if let Some(published) = try_host_only {
                 host.advance_host_only_pair(
