@@ -1047,3 +1047,5 @@
 &aop_accel {
 	label = "accel-base";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

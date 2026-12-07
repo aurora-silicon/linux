@@ -166,3 +166,5 @@
 &sleep {
 	apple,sleep-tested;
 };
+
+#include "macbook-air-13-camera-cutout.dtsi"

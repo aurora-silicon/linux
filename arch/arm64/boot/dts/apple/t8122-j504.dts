@@ -340,3 +340,5 @@
 		status = "disabled";
 	};
 };
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
