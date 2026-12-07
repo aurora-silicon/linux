@@ -54,6 +54,7 @@
 
 #define PS_AUTO_ENABLE		BIT(28)
 #define PS_AUTO_STATE		GENMASK(27, 24)
+#define PS_BUSY			BIT(11)
 #define PS_FLAGS		GENMASK(9, 8)
 #define PS_ACTUAL		GENMASK(7, 4)
 #define PS_TARGET		GENMASK(3, 0)
@@ -723,6 +724,39 @@ static void t6041_ave_off(struct t6041_sleep *s)
 
 static void t6041_save(struct t6041_sleep *s);
 
+static void t6041_ps_clear_auto(void __iomem *reg)
+{
+	u32 val = readl(reg);
+	u32 target = FIELD_GET(PS_TARGET, val);
+
+	if (!(val & PS_AUTO_ENABLE))
+		return;
+	val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
+	writel(val, reg);
+	if (target)
+		t6041_poll_until_us(reg, val, FIELD_GET(PS_ACTUAL, val) == target, 5000);
+}
+
+/*
+ * Wake active APCIe domains out of hardware auto-PM before saving GP port
+ * state, stopping the GP ports, and disarming AXI2AF_APCIE. After a wake,
+ * t6041_apcie_raise() enables auto-PM on apcie_phy_sw and apple-pmgr-pwrstate
+ * re-enables it on apcie_sys_gp, so apcie_sys_gp can sit in clock-gate
+ * (ACTUAL 4, TARGET f) on subsequent sleeps.
+ */
+static void t6041_apcie_wake_auto(struct t6041_sleep *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < T6041_APCIE_PS_COUNT; i++) {
+		u32 v = readl(s->ps_apcie[i]);
+
+		if (FIELD_GET(PS_TARGET, v) != 0xf || !(v & PS_AUTO_ENABLE))
+			continue;
+		t6041_ps_clear_auto(s->ps_apcie[i]);
+	}
+}
+
 /*
  * Lower a domain with two writes (AUTO off with target still f, then
  * target 0), only when it is currently on so bit 11 does not latch.
@@ -1071,6 +1105,7 @@ static void t6041_save(struct t6041_sleep *s)
 			continue;
 		s->gpio_pre[i] = readl(s->gpio + 4 * i);
 	}
+	t6041_apcie_wake_auto(s);
 	/* Only with the GP PCIe block on: apcie_gp and apcie_sys_gp. */
 	s->gp_saved = s->gp_port[0] && s->gp_port[1] && s->gp_phy[0] && s->gp_phy[1] &&
 		      FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
@@ -1222,6 +1257,13 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 {
 	unsigned int i, late = 0;
 	u32 v;
+
+	if (s->gp_saved && s->gp_up) {
+		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf)
+			t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]);
+		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf)
+			t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]);
+	}
 
 	for (i = 0; i < T6041_GP_PORTS; i++) {
 		void __iomem *phy = s->gp_phy[i];
