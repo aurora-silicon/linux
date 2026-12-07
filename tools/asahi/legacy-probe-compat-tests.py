@@ -7,7 +7,8 @@ Extracts and compiles the production `LegacyGpuManagerKind` and
 verifies that unsupported `(gpu_gen, gpu_variant, compat)` tuples (including
 T6020/T6021/T6022 and T600x with `[27, 2, 0]`) are rejected cleanly, and checks
 that `AsahiPlatformDriver::probe` validates `select_legacy_gpu_manager` before
-`regs::Resources::new`, `resources.init_mmio`, and `regs::Resources::start_cpu`.
+`regs::Resources::new`, `resources.init_mmio`, `regs::AscControl::new`, and
+`asc.start_cpu`.
 """
 import argparse
 import os
@@ -65,16 +66,18 @@ def extract_item(source: str, signature: str, attributes: bool = False) -> str:
     return source[start:end]
 
 
-def probe_order_flags(probe_src: str, mutation: str | None) -> tuple[bool, bool, bool]:
+def probe_order_flags(probe_src: str, mutation: str | None) -> tuple[bool, bool, bool, bool]:
     select_pos = probe_src.index('select_legacy_gpu_manager(')
     res_new_pos = probe_src.index('regs::Resources::new(pdev)')
     init_mmio_pos = probe_src.index('resources.init_mmio()')
-    start_cpu_pos = probe_src.index('regs::Resources::start_cpu(pdev)')
+    asc_new_pos = probe_src.index('regs::AscControl::new(pdev)')
+    start_cpu_pos = probe_src.index('asc.start_cpu()')
     if mutation == 'start-cpu-before-select':
         select_pos, start_cpu_pos = start_cpu_pos, select_pos
     return (
         select_pos < res_new_pos,
         select_pos < init_mmio_pos,
+        select_pos < asc_new_pos,
         select_pos < start_cpu_pos,
     )
 
@@ -94,7 +97,7 @@ def build_harness(mutation: str | None) -> str:
             1,
         )
 
-    before_res, before_mmio, before_cpu = probe_order_flags(probe_fn, mutation)
+    before_res, before_mmio, before_asc, before_cpu = probe_order_flags(probe_fn, mutation)
 
     return f"""
 mod hw {{
@@ -121,6 +124,7 @@ fn main() {{
     // Probe ordering: legacy compat validation must precede hardware setup and ASC CPU start.
     assert!({str(before_res).lower()}, "select_legacy_gpu_manager must run before Resources::new");
     assert!({str(before_mmio).lower()}, "select_legacy_gpu_manager must run before init_mmio");
+    assert!({str(before_asc).lower()}, "select_legacy_gpu_manager must run before AscControl::new");
     assert!({str(before_cpu).lower()}, "select_legacy_gpu_manager must run before start_cpu");
 
     // Supported legacy combinations keep their exact manager selection.
