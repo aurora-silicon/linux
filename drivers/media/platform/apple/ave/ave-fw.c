@@ -56,6 +56,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000/T6001 */
 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
+	AVE_FW_TEXT_CRC_T8152_26B123, /* encoder firmware macOS 27.2 26B123 / T8152 */
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
 	AVE_FW_TEXT_CRC_T6022_6070, /* encoder firmware 6070.11.1 / T6022 */
@@ -1041,6 +1042,11 @@ static int ave_fw_boot(struct ave_dev *ave)
 		log[0] = cpu_to_le32(AVE_LOG_HDR_USED);
 		log[1] = cpu_to_le32(AVE_LOG_HDR_BYTES);
 		log[2] = cpu_to_le32(AVE_LOG_RING_BYTES);
+		if (ave->fw_log_level) {
+			memset((u8 *)log + 0x0c, ave->fw_log_level, 0x100);
+			put_unaligned_le32(25, (u8 *)log + 0x10c);
+			put_unaligned_le32(20000, (u8 *)log + 0x110);
+		}
 		dma_wmb();
 
 		writel(AVE_BOOT_MAGIC, ave->mbox + AVE_MBOX_SCRATCH(0));
@@ -1355,12 +1361,94 @@ int ave_fw_shutdown(struct ave_dev *ave)
 	}
 }
 
+/*
+ * Dump the firmware log ring buffer (128 KiB: 0x200-byte header with
+ * read_idx at +0x154 and write_idx at +0x198, followed by ring data).
+ * Caller holds hw_lock.
+ */
+#define AVE_LOG_READ_IDX_OFF	0x154
+#define AVE_LOG_WRITE_IDX_OFF	0x198
+
+void ave_fw_log_show(struct ave_dev *ave, struct seq_file *m)
+{
+	const u8 *base, *ring;
+	u32 rd, wr, start, len;
+
+	if (!ave->log.cpu) {
+		seq_puts(m, "(log buffer not allocated)\n");
+		return;
+	}
+	dma_rmb();
+	base = ave->log.cpu;
+	rd = get_unaligned_le32(base + AVE_LOG_READ_IDX_OFF);
+	wr = get_unaligned_le32(base + AVE_LOG_WRITE_IDX_OFF);
+	seq_printf(m, "fw_log: rd=%#x wr=%#x hdr={%#x, %#x, %#x}\n", rd, wr,
+		   get_unaligned_le32(base + 0),
+		   get_unaligned_le32(base + 4),
+		   get_unaligned_le32(base + 8));
+	if (!wr)
+		return;
+	ring = base + AVE_LOG_HDR_BYTES;
+	len = min_t(u32, wr, AVE_LOG_RING_BYTES);
+	start = (wr > AVE_LOG_RING_BYTES) ? (wr % AVE_LOG_RING_BYTES) : 0;
+	for (u32 i = 0; i < len; i++) {
+		u8 c = ring[(start + i) % AVE_LOG_RING_BYTES];
+
+		if (c == '\n' || (c >= 0x20 && c < 0x7f))
+			seq_putc(m, c);
+		else if (c == 0)
+			seq_putc(m, '\n');
+	}
+	seq_putc(m, '\n');
+}
+
+static void ave_fw_dump_log(struct ave_dev *ave)
+{
+	const u8 *base, *ring;
+	u32 wr, len, start;
+	char line[160];
+	unsigned int n = 0, lines = 0;
+
+	if (!ave->log.cpu)
+		return;
+	dma_rmb();
+	base = ave->log.cpu;
+	wr = get_unaligned_le32(base + AVE_LOG_WRITE_IDX_OFF);
+	if (!wr)
+		return;
+	dev_warn(ave->dev, "fw_log at fault: rd=%#x wr=%#x\n",
+		 get_unaligned_le32(base + AVE_LOG_READ_IDX_OFF), wr);
+	ring = base + AVE_LOG_HDR_BYTES;
+	len = min_t(u32, wr, 8192U);
+	start = (wr - len) % AVE_LOG_RING_BYTES;
+	for (u32 i = 0; i < len && lines < 64; i++) {
+		u8 c = ring[(start + i) % AVE_LOG_RING_BYTES];
+
+		if (c == '\n' || c == 0) {
+			if (n) {
+				line[n] = '\0';
+				dev_warn(ave->dev, "fw: %s\n", line);
+				n = 0;
+				lines++;
+			}
+		} else if (c >= 0x20 && c < 0x7f && n < sizeof(line) - 1) {
+			line[n++] = c;
+		}
+	}
+	if (n && lines < 64) {
+		line[n] = '\0';
+		dev_warn(ave->dev, "fw: %s\n", line);
+	}
+}
+
 /* Caller holds hw_lock. Wake even idle sessions so none pins a broken boot. */
 void ave_fw_mark_broken(struct ave_dev *ave, int err, const char *what)
 {
 	lockdep_assert_held(&ave->hw_lock);
-	if (ave->fw_state != AVE_FW_BROKEN)
+	if (ave->fw_state != AVE_FW_BROKEN) {
 		dev_err(ave->dev, "firmware failed (%s: %d); scheduling recovery\n", what, err);
+		ave_fw_dump_log(ave);
+	}
 	ave->fw_state = AVE_FW_BROKEN;
 	for (unsigned int i = 0; i < AVE_MAX_SESSIONS; i++)
 		if (ave->sessions[i])
