@@ -446,14 +446,16 @@ static void test_ownership_probe_and_safe_fallback(void)
 	/* Case A: PMU/PREOS active (HALTED=0) -> zero PWM writes, firmware fallback */
 	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000020, false);
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
+	assert(gp100_therm_fan_degraded(&gt.base) == false);
 	assert(dev.mmio.pwm_writes == 0);
 	assert(fan.bios.policy.valid); /* default policy seeded cleanly */
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 500) == -EACCES);
 	assert(dev.mmio.pwm_writes == 0);
 
-	/* Case B: PMU halted (HALTED=1) + PLM-locked 0x10eb14 -> safe fallback */
+	/* Case B: PMU halted (HALTED=1) + PLM-locked 0x10eb14 -> degraded safety flag */
 	init_mock_therm(&gt, &dev, &gpio, &fan, 0x00000010, true);
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
+	assert(gp100_therm_fan_degraded(&gt.base) == true);
 	assert(dev.mmio.pwm_writes == 2); /* test + restore */
 	assert(dev.mmio.reg_pwm_duty == 0x2b0);
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 500) == -EACCES);
@@ -463,6 +465,7 @@ static void test_ownership_probe_and_safe_fallback(void)
 	assert(gp100_temp_get(&gt.base) == 50);
 	assert(gp100_fan_pwm_ctrl(&gt.base, 16, true) == 0);
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == false);
+	assert(gp100_therm_fan_degraded(&gt.base) == false);
 	assert(dev.mmio.reg_pwm_duty == 0x2b0); /* original restored after probe */
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 400) == 0);
 	assert(dev.mmio.reg_pwm_duty == 400);
@@ -478,6 +481,7 @@ static void test_ownership_probe_and_safe_fallback(void)
 	dev.mmio.pwm_write_locked = true;
 	assert(gp100_fan_pwm_set(&gt.base, 16, 1000, 300) == -EACCES);
 	assert(gp100_therm_fan_hw_controlled(&gt.base) == true);
+	assert(gp100_therm_fan_degraded(&gt.base) == true);
 
 	/* Lost GPU (0xffffffff) returns -ENODEV on temp and PWM reads */
 	dev.mmio.reg_tsensor = 0xffffffff;

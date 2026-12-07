@@ -44,6 +44,14 @@ nvkm_therm_fan_hw_controlled(struct nvkm_therm *therm)
 	return nvkm_pmu_fan_controlled(therm->subdev.device);
 }
 
+bool
+nvkm_therm_fan_degraded(struct nvkm_therm *therm)
+{
+	if (!therm || !therm->func->fan_degraded)
+		return false;
+	return therm->func->fan_degraded(therm);
+}
+
 static int
 nvkm_therm_update_trip(struct nvkm_therm *therm)
 {
