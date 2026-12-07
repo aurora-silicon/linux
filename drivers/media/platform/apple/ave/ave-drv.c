@@ -173,12 +173,13 @@ const struct ave_variant ave_t6022 = {
 };
 
 /*
- * The M1 (T8103) with the macOS 27.2 stub, as on the MacBook Air (J313): the
- * bootloader preloads TEXT 0x114000 and DATA 0x128000 and, as it does for the
- * M1 Pro's and M2's 6070 builds, fills the 64-bit cell at TEXT 0x423c with
- * the firmware's alias of DATA (the low 32 bits are DATA's DART address); the
- * cell is zero in the image, and with it zeroed the TEXT CRC is b6616340. It
- * is the M1 encoder's build of the firmware the M2 and M3 run on 27.2
+ * The M1 (T8103) with the macOS 27.2 stub, as on the MacBook Air (J313) and
+ * Mac mini (J274): the bootloader preloads TEXT 0x114000 and DATA 0x128000
+ * and, as it does for the M1 Pro's and M2's 6070 builds, fills the 64-bit
+ * cell at TEXT 0x423c with the firmware's alias of DATA (the low 32 bits are
+ * DATA's DART address); on J274 it also sets the 32-bit per-boot word at TEXT
+ * 0x4224, which J313 leaves zero. With both zeroed the TEXT CRC is b6616340.
+ * It is the M1 encoder's build of the firmware the M2 and M3 run on 27.2
  * (9013.55.1), and it starts the way theirs do:
  * the boot configuration handshake as device 7 with handshake type 7, the
  * 26B123 command layout, codec clocks ungated by clearing the mailbox idle
@@ -204,6 +205,7 @@ const struct ave_variant ave_t8103 = {
 	.lfs_ref_scale = 2,
 	.text_crc = AVE_FW_TEXT_CRC_T8103_26B123,
 	.text_link_cell = 0x423c,
+	.text_boot_word = 0x4224,
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
