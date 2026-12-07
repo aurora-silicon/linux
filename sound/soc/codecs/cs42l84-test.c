@@ -118,6 +118,7 @@ static int cs42l84_test_reg_write(void *context, unsigned int reg, unsigned int 
 	}
 
 	priv->regs[reg] = val;
+	cs42l84_mark_reg_written(&priv->cs42l84, reg);
 
 	return 0;
 }
@@ -666,6 +667,7 @@ static int cs42l84_sleep_test_reg_write(void *context, unsigned int reg, unsigne
 		return ret;
 
 	priv->regs[reg] = val;
+	cs42l84_mark_reg_written(&priv->cs42l84, reg);
 
 	return 0;
 }
@@ -792,6 +794,223 @@ static void cs42l84_test_restore_stops_at_error(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, priv->num_dead_accesses, 0);
 }
 
+/*
+ * Reading unowned registers into the cache (for example via regmap debugfs)
+ * must not cause cs42l84_restore_regs() to write them back on resume.
+ */
+static void cs42l84_test_restore_skips_read_only_cached(struct kunit *test)
+{
+	struct cs42l84_sleep_test_priv *priv = test->priv;
+	unsigned int baseline_accesses, reg, val, i;
+
+	cs42l84_sleep_test_probe(priv);
+	cs42l84_sleep_test_sleep(priv);
+	KUNIT_ASSERT_EQ(test, cs42l84_restore_regs(&priv->cs42l84), 0);
+	baseline_accesses = priv->num_accesses;
+
+	/* Populate the cache with 256+ read-only / unowned addresses */
+	for (reg = 0x0010; reg < 0x0110; reg++) {
+		priv->num_accesses = 0;
+		priv->regs[reg] = 0x5a;
+		KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, reg, &val), 0);
+		KUNIT_ASSERT_TRUE(test, regcache_reg_cached(priv->cs42l84.regmap, reg));
+	}
+	priv->num_accesses = 0;
+	priv->regs[0x2500] = 0xa5;
+	KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, 0x2500, &val), 0);
+	priv->regs[CS42L84_REVID] = 0x36;
+	KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, CS42L84_REVID, &val), 0);
+	KUNIT_ASSERT_TRUE(test, regcache_reg_cached(priv->cs42l84.regmap, CS42L84_REVID));
+
+	cs42l84_sleep_test_sleep(priv);
+	KUNIT_ASSERT_EQ(test, cs42l84_restore_regs(&priv->cs42l84), 0);
+	KUNIT_EXPECT_EQ(test, priv->num_accesses, baseline_accesses);
+
+	for (i = 0; i < priv->num_accesses; i++) {
+		if (!priv->accesses[i].write)
+			continue;
+		reg = priv->accesses[i].reg;
+		KUNIT_EXPECT_FALSE(test, reg >= 0x0010 && reg < 0x0110);
+		KUNIT_EXPECT_NE(test, reg, 0x2500U);
+		KUNIT_EXPECT_NE(test, reg, (unsigned int)CS42L84_REVID);
+	}
+}
+
+/*
+ * Cache-bypassed quiesce writes before sleep must not be recorded in
+ * written_regs or written back on resume.
+ */
+static void cs42l84_test_restore_skips_sleep_quiesce_writes(struct kunit *test)
+{
+	struct cs42l84_sleep_test_priv *priv = test->priv;
+	unsigned int i;
+
+	cs42l84_sleep_test_probe(priv);
+
+	/* Ensure SLEEP_CTL and WAKE_CTL are cached via reads only */
+	priv->regs[CS42L84_SLEEP_CTL] = 0x00;
+	priv->regs[CS42L84_WAKE_CTL] = 0x00;
+	KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, CS42L84_SLEEP_CTL, &i), 0);
+	KUNIT_ASSERT_EQ(test, regmap_read(priv->cs42l84.regmap, CS42L84_WAKE_CTL, &i), 0);
+
+	/* Simulate cs42l84_sleep_quiesce() bypassed writes */
+	priv->cs42l84.sleep_quiescing = true;
+	regcache_cache_bypass(priv->cs42l84.regmap, true);
+	KUNIT_ASSERT_EQ(test, regmap_write(priv->cs42l84.regmap, CS42L84_WAKE_CTL, 0xe0), 0);
+	KUNIT_ASSERT_EQ(test, regmap_write(priv->cs42l84.regmap, CS42L84_SLEEP_CTL, 0x01), 0);
+	regcache_cache_bypass(priv->cs42l84.regmap, false);
+	priv->cs42l84.sleep_quiescing = false;
+
+	cs42l84_sleep_test_sleep(priv);
+	KUNIT_ASSERT_EQ(test, cs42l84_restore_regs(&priv->cs42l84), 0);
+
+	for (i = 0; i < priv->num_accesses; i++) {
+		if (!priv->accesses[i].write)
+			continue;
+		KUNIT_EXPECT_NE(test, priv->accesses[i].reg, (unsigned int)CS42L84_SLEEP_CTL);
+		KUNIT_EXPECT_NE(test, priv->accesses[i].reg, (unsigned int)CS42L84_WAKE_CTL);
+	}
+}
+
+struct cs42l84_smbus_test_state {
+	unsigned int smbus_writes;
+	unsigned int smbus_reads;
+	u8 last_reg_hi;
+	u8 last_reg_lo;
+	u8 last_val;
+};
+
+static u32 cs42l84_smbus_only_func(struct i2c_adapter *adap)
+{
+	return I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_WORD_DATA;
+}
+
+static s32 cs42l84_smbus_only_xfer(struct i2c_adapter *adap, u16 addr,
+				   unsigned short flags, char read_write,
+				   u8 command, int protocol,
+				   union i2c_smbus_data *data)
+{
+	struct cs42l84_smbus_test_state *st = adap->algo_data;
+
+	if (read_write == I2C_SMBUS_WRITE &&
+	    protocol == I2C_SMBUS_WORD_DATA) {
+		st->smbus_writes++;
+		st->last_reg_hi = command;
+		st->last_reg_lo = data->word & 0xff;
+		st->last_val = data->word >> 8;
+		return 0;
+	}
+	if (read_write == I2C_SMBUS_WRITE &&
+	    protocol == I2C_SMBUS_BYTE_DATA) {
+		st->last_reg_hi = command;
+		st->last_reg_lo = data->byte;
+		return 0;
+	}
+	if (read_write == I2C_SMBUS_READ &&
+	    protocol == I2C_SMBUS_BYTE) {
+		st->smbus_reads++;
+		data->byte = 0x36;
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
+
+static const struct i2c_algorithm cs42l84_smbus_only_algo = {
+	.smbus_xfer = cs42l84_smbus_only_xfer,
+	.functionality = cs42l84_smbus_only_func,
+};
+
+static void cs42l84_smbus_lock_bus(struct i2c_adapter *adap,
+				   unsigned int flags)
+{
+}
+
+static int cs42l84_smbus_trylock_bus(struct i2c_adapter *adap,
+				     unsigned int flags)
+{
+	return 1;
+}
+
+static void cs42l84_smbus_unlock_bus(struct i2c_adapter *adap,
+				     unsigned int flags)
+{
+}
+
+static const struct i2c_lock_operations cs42l84_smbus_lock_ops = {
+	.lock_bus = cs42l84_smbus_lock_bus,
+	.trylock_bus = cs42l84_smbus_trylock_bus,
+	.unlock_bus = cs42l84_smbus_unlock_bus,
+};
+
+static void cs42l84_smbus_client_release(struct device *dev)
+{
+	kfree(to_i2c_client(dev));
+}
+
+static void cs42l84_smbus_client_unreg(void *data)
+{
+	device_unregister(data);
+}
+
+/*
+ * SMBus-only adapters (without I2C_FUNC_I2C) must still initialize via
+ * devm_regmap_init_i2c()'s regmap_smbus_byte_word_reg16 transport, bind
+ * dev_get_regmap(dev, NULL) to the cached tracking regmap, and record only
+ * driver writes in written_regs.
+ */
+static void cs42l84_test_init_regmap_smbus_only(struct kunit *test)
+{
+	struct cs42l84_smbus_test_state st = {};
+	struct i2c_adapter adap = {
+		.algo = &cs42l84_smbus_only_algo,
+		.algo_data = &st,
+		.lock_ops = &cs42l84_smbus_lock_ops,
+	};
+	struct cs42l84_private *cs42l84;
+	struct i2c_client *client;
+	unsigned int val = 0;
+	int ret;
+
+	client = kzalloc_obj(*client);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+	client->adapter = &adap;
+	client->addr = 0x4b;
+	client->dev.release = cs42l84_smbus_client_release;
+	dev_set_name(&client->dev, "cs42l84-smbus-test");
+	ret = device_register(&client->dev);
+	if (ret) {
+		put_device(&client->dev);
+		KUNIT_FAIL_AND_ABORT(test, "device_register failed: %d", ret);
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test,
+							cs42l84_smbus_client_unreg,
+							&client->dev), 0);
+
+	cs42l84 = kunit_kzalloc(test, sizeof(*cs42l84), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cs42l84);
+	cs42l84->dev = &client->dev;
+
+	KUNIT_ASSERT_EQ(test, cs42l84_init_regmap(client, cs42l84), 0);
+	KUNIT_EXPECT_PTR_EQ(test, dev_get_regmap(&client->dev, NULL),
+			    cs42l84->regmap);
+
+	KUNIT_ASSERT_EQ(test, regmap_write(cs42l84->regmap,
+					   CS42L84_DAC_CTL1, 0x60), 0);
+	KUNIT_EXPECT_EQ(test, st.smbus_writes, 1U);
+	KUNIT_EXPECT_EQ(test, st.last_reg_hi, 0x30);
+	KUNIT_EXPECT_EQ(test, st.last_reg_lo, 0x00);
+	KUNIT_EXPECT_EQ(test, st.last_val, 0x60);
+	KUNIT_EXPECT_TRUE(test, test_bit(CS42L84_DAC_CTL1,
+					 cs42l84->written_regs));
+
+	KUNIT_ASSERT_EQ(test, regmap_read(cs42l84->regmap,
+					  CS42L84_REVID, &val), 0);
+	KUNIT_EXPECT_EQ(test, st.smbus_reads, 1U);
+	KUNIT_EXPECT_EQ(test, val, 0x36U);
+	KUNIT_EXPECT_FALSE(test, test_bit(CS42L84_REVID,
+					  cs42l84->written_regs));
+}
+
 static int cs42l84_sleep_test_case_init(struct kunit *test)
 {
 	/* The driver's cache and volatile registers, on the logging bus */
@@ -825,6 +1044,10 @@ static int cs42l84_sleep_test_case_init(struct kunit *test)
 
 	priv->cs42l84.dev = dev;
 	priv->cs42l84.regmap = regmap;
+	priv->cs42l84.written_regs = devm_bitmap_zalloc(dev,
+							cs42l84_regmap.max_register + 1,
+							GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv->cs42l84.written_regs);
 
 	return 0;
 }
@@ -832,6 +1055,9 @@ static int cs42l84_sleep_test_case_init(struct kunit *test)
 static struct kunit_case cs42l84_sleep_test_cases[] = {
 	KUNIT_CASE(cs42l84_test_restore_order),
 	KUNIT_CASE(cs42l84_test_restore_stops_at_error),
+	KUNIT_CASE(cs42l84_test_restore_skips_read_only_cached),
+	KUNIT_CASE(cs42l84_test_restore_skips_sleep_quiesce_writes),
+	KUNIT_CASE(cs42l84_test_init_regmap_smbus_only),
 	{ } /* terminator */
 };
 
