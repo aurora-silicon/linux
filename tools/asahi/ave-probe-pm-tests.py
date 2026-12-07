@@ -122,6 +122,7 @@ static int ave_v4l2_register(struct ave_dev *a)
 }
 static void ave_debugfs_init(struct ave_dev *a) { (void)a; }
 static int ave_map_darts(struct ave_dev *a) { (void)a; return 0; }
+static int ave_attach_dma_faults(struct ave_dev *a) { (void)a; return 0; }
 '''
 
 CASES = r'''

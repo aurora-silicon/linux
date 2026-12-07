@@ -142,7 +142,7 @@ static const struct dcp_v14_board dcp_v14_board_j613 = {
 	.name = "J613",
 	.debugfs = "dcp-j613",
 	.dcp_compatible = "apple,t8122-dcp",
-	.machine = "apple,j613",
+	.panel = "apple,panel-j613",
 	.firmware_uuid = DCP_V14_J613_FIRMWARE_UUID,
 	.handoff = "apple,t8122-handoff",
 	.panel_width = 2560,
@@ -175,7 +175,8 @@ static const struct dcp_v14_board dcp_v14_board_j615 = {
  * with 74 notch rows above the 3024x1890 boot framebuffer, at 60 or 120 Hz.
  * The colour matrix methods are this image's, and so is the panel level
  * block the J613 qualified (brightness in nits, 500 at most here). Its swaps
- * keep zero timestamps as on the Airs. Every panel timing and the
+ * carry timestamps as on the other 14.7 ProMotion panels (T6030, J516C) so
+ * 120 Hz presentation does not cap at 60 fps. Every panel timing and the
  * display clock are logged for the first boots. Selected by the T8122 DCP
  * and the panel node the board device tree puts under it
  * (apple,panel-j504), not by the machine.
@@ -191,6 +192,7 @@ static const struct dcp_v14_board dcp_v14_board_j504 = {
 	.panel_height = 1964,
 	.promotion = true,
 	.log_bringup = true,
+	.swap_timestamps = true,
 	.panel_nits = true,
 	.ctm_set = A(421),
 	.ctm_get = A(420),
@@ -205,13 +207,16 @@ static const struct dcp_v14_board dcp_v14_board_j504 = {
  * boots. Any other image is refused and the boot framebuffer stays. Every
  * panel timing and the display clock the firmware is told are logged: the
  * first boots on this board are read from the kernel log. The clock is the
- * T6030 rate (clk_disp0), unconfirmed on T6031.
+ * T6030 rate (clk_disp0), unconfirmed on T6031. The record follows the DCP
+ * (apple,t6031-dcp) and the panel (apple,panel-j516): another Mac with both,
+ * such as a T6034 J516M, gets it too, and its own DCP image is still checked
+ * against this one.
  */
 static const struct dcp_v14_board dcp_v14_board_j516c = {
 	.name = "J516C",
 	.debugfs = "dcp-j516c",
 	.dcp_compatible = "apple,t6031-dcp",
-	.machine = "apple,j516c",
+	.panel = "apple,panel-j516",
 	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
 	.handoff = "apple,t6031-handoff",
 	.panel_width = 3456,
@@ -232,13 +237,15 @@ static const struct dcp_v14_board dcp_v14_board_j516c = {
  * (the DCP image is the SoC's; its UUID is checked at probe), in the J514S
  * chassis, so the J514 panel: the board file names the J514S panel values,
  * not yet read from a J514C, and the panel size comes from the boot
- * framebuffer. Every panel timing and the display clock are logged.
+ * framebuffer. Every panel timing and the display clock are logged. Selected
+ * by the T6031 DCP and the J514 panel (apple,panel-j514), which a T6034 J514M
+ * has too.
  */
 static const struct dcp_v14_board dcp_v14_board_j514c = {
 	.name = "J514C",
 	.debugfs = "dcp-j514c",
 	.dcp_compatible = "apple,t6031-dcp",
-	.machine = "apple,j514c",
+	.panel = "apple,panel-j514",
 	.firmware_uuid = DCP_V14_J516C_FIRMWARE_UUID,
 	.handoff = "apple,t6031-handoff",
 	.promotion = true,
@@ -321,6 +328,12 @@ struct apple_dcp_v14 {
 	bool mode_live;
 	u32 mode_timing, mode_color;
 	u64 mode_swaps;
+	/*
+	 * Internal: the panel has the locked 60 Hz mode beside the
+	 * variable-refresh one, and swaps carry timing words unless the
+	 * locked mode is set.
+	 */
+	bool locked_mode, timed;
 	/* External: catalog generation when a chunked property started. */
 	u64 chunk_generation;
 	/* External: the parts of the display's description published now. */
@@ -1693,10 +1706,9 @@ static int dcp_v14_cpu_running(struct device *dev, const char *name)
 
 /*
  * The board of an internal 14.x DCP node: NULL if the node is not one, an
- * error if it is but this machine has no board record.
+ * error if it is but no board record is for its panel.
  */
 const struct dcp_v14_board *dcp_v14_board_select(dcp_v14_compat_fn dcp_is,
-						 dcp_v14_compat_fn machine_is,
 						 dcp_v14_compat_fn panel_is,
 						 const void *ctx, bool *dcp_known)
 {
@@ -1709,8 +1721,6 @@ const struct dcp_v14_board *dcp_v14_board_select(dcp_v14_compat_fn dcp_is,
 		if (!dcp_is(ctx, board->dcp_compatible))
 			continue;
 		*dcp_known = true;
-		if (board->machine && !machine_is(ctx, board->machine))
-			continue;
 		if (board->panel && !panel_is(ctx, board->panel))
 			continue;
 		return board;
@@ -1728,11 +1738,6 @@ static bool dcp_v14_node_is(const void *np, const char *compat)
 	return of_device_is_compatible(np, compat);
 }
 
-static bool dcp_v14_machine_is(const void *np, const char *compat)
-{
-	return of_machine_is_compatible(compat);
-}
-
 /* The panel the board device tree puts under the DCP node. */
 static bool dcp_v14_panel_is(const void *np, const char *compat)
 {
@@ -1747,29 +1752,15 @@ const struct dcp_v14_board *iomfb_v14_7_board(struct device *dev)
 	const struct dcp_v14_board *board;
 	bool dcp_known;
 
-	board = dcp_v14_board_select(dcp_v14_node_is, dcp_v14_machine_is, dcp_v14_panel_is,
-				     dev->of_node, &dcp_known);
+	board = dcp_v14_board_select(dcp_v14_node_is, dcp_v14_panel_is, dev->of_node,
+				     &dcp_known);
 	if (board)
 		return board;
 	if (dcp_known) {
-		dev_err(dev, "display not started: no board record for this machine\n");
+		dev_err(dev, "display not started: no board record for this panel\n");
 		return ERR_PTR(-ENODEV);
 	}
 	return NULL;
-}
-
-/*
- * A record selected by its panel node was matched to that panel, so its own
- * panel_nits decides; the records still selected by the machine keep their
- * machine list.
- */
-static bool dcp_v14_panel_nits_admit(const struct dcp_v14_board *board,
-				     dcp_v14_compat_fn machine_is, const void *ctx)
-{
-	return board && board->panel_nits &&
-		(board->panel ||
-		 machine_is(ctx, "apple,j514s") || machine_is(ctx, "apple,j516s") ||
-		 machine_is(ctx, "apple,j516c") || machine_is(ctx, "apple,j613"));
 }
 
 const char *iomfb_v14_7_board_name(const struct dcp_v14_board *board)
@@ -1830,7 +1821,7 @@ int iomfb_v14_7_probe(struct apple_dcp *dcp)
 		return -ENOMEM;
 	v14->dev = dev;
 	v14->board = board;
-	v14->panel_nits = dcp_v14_panel_nits_admit(board, dcp_v14_machine_is, np);
+	v14->panel_nits = board->panel_nits;
 	v14->dcp = dcp;
 	mutex_init(&v14->lock);
 	init_waitqueue_head(&v14->described_wait);
@@ -1848,10 +1839,9 @@ int iomfb_v14_7_probe(struct apple_dcp *dcp)
 
 /*
  * The boot framebuffer gives the stride and the panel size. The boot loader
- * either hides the notch rows from it (the default) or keeps them;
- * apple,notch-height is recorded either way. A board with a known panel
- * tells the two apart by the height; any other board is taken to have the
- * notch hidden.
+ * either hides the notch rows from it or keeps them and sets
+ * chosen.asahi,show-notch=1; apple,notch-height is recorded either way. A
+ * board with a known panel also tells the two apart by the height.
  */
 static int dcp_v14_geometry(struct apple_dcp_v14 *v14)
 {
@@ -1876,10 +1866,9 @@ static int dcp_v14_geometry(struct apple_dcp_v14 *v14)
 		return -EINVAL;
 	v14->notch_rows = notch;
 	v14->panel_width = v14->fb_width;
-	v14->panel_height = v14->fb_height + notch;
-	/* The boot loader kept the notch rows: the framebuffer is the whole panel. */
-	if (v14->board->panel_height && notch && v14->fb_height == v14->board->panel_height)
-		v14->panel_height = v14->fb_height;
+	v14->panel_height = dcp_boot_panel_height(v14->fb_height, notch,
+						 v14->board->panel_height,
+						 dcp_boot_show_notch(of_chosen));
 	/* A board with a known panel takes no other. */
 	if (v14->board->panel_width &&
 	    (v14->panel_width != v14->board->panel_width ||
@@ -1952,7 +1941,7 @@ static u64 dcpext_region_iova(struct device_node *np, struct device_node *mem, u
  * handoff, before touching the processor: each region is mapped linearly at
  * the address its iommu-addresses give this processor.
  */
-static int dcpext_verify_memory(struct apple_dcp *dcp)
+int dcpext_verify_memory(struct apple_dcp *dcp)
 {
 	static const char *const names[] = {"asc-firmware", "dcp_data", "heap"};
 	struct device *dev = dcp->dev;
@@ -2630,6 +2619,7 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	struct dcp_display_mode *modes, *best = NULL, *selected;
 	struct dcp_parse_ctx ctx;
 	unsigned int count, i;
+	bool split;
 	void *blob = NULL;
 	u32 size = 0;
 	int ret;
@@ -2647,6 +2637,8 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	if (ret)
 		return ret;
 	ctx.dcp = dcp;
+	ctx.zero_vrr_range_fallback = v14->board->promotion &&
+		dcp_v14_board_stamps_swaps(v14->board, false);
 	modes = enumerate_modes(&ctx, &count, dcp->panel.width_mm, dcp->panel.height_mm,
 				dcp->notch_height, true, false);
 	if (IS_ERR(modes))
@@ -2676,14 +2668,38 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 		return -EINVAL;
 	}
 	best->mode.type |= DRM_MODE_TYPE_PREFERRED;
-	selected = kmemdup(best, sizeof(*best), GFP_KERNEL);
-	kfree(modes);
-	if (!selected)
+	/*
+	 * On a board whose swaps carry timing words, the panel's 120 Hz
+	 * ProMotion timing is offered twice, as the 26.6 path does: as the
+	 * variable-refresh mode, and as a locked 60 Hz mode whose swaps carry
+	 * none, which the firmware then shows at 60 Hz. The firmware keeps
+	 * its boot timing either way.
+	 */
+	split = v14->board->promotion && best->vrr &&
+		drm_mode_vrefresh(&best->mode) == 120 &&
+		dcp_v14_board_stamps_swaps(v14->board, false);
+	selected = kcalloc(split ? 2 : 1, sizeof(*selected), GFP_KERNEL);
+	if (!selected) {
+		kfree(modes);
 		return -ENOMEM;
+	}
+	selected[0] = *best;
+	kfree(modes);
+	if (split) {
+		selected[1] = selected[0];
+		selected[1].vrr = false;
+		selected[1].min_vrr = 0;
+		selected[1].max_vrr = 0;
+		selected[1].mode.clock = DIV_ROUND_CLOSEST(selected[1].mode.clock, 2);
+		selected[1].mode.type &= ~DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(&selected[1].mode);
+	}
+	v14->locked_mode = split;
+	v14->timed = true;
 	mutex_lock(&dcp->modes_lock);
 	kfree(dcp->modes);
 	dcp->modes = selected;
-	dcp->nr_modes = 1;
+	dcp->nr_modes = split ? 2 : 1;
 	dcp->modes_admitted = true;
 	mutex_unlock(&dcp->modes_lock);
 	return 0;
@@ -2922,7 +2938,7 @@ static int dcp_v14_swap_locked(struct apple_dcp_v14 *v14, const u8 *surface, u64
 	if (!ret) {
 		dcp_v14_encode_swap(swap, id, DCP_V14_BLACK, surface, iova, width, height,
 				    dst_y, DCP_V14_LAYER);
-		if (dcp_v14_board_stamps_swaps(v14->board, v14->external))
+		if (dcp_v14_board_stamps_swaps(v14->board, v14->external) && v14->timed)
 			dcp_v14_swap_timestamps(swap);
 		nits = dcp_v14_swap_nits(v14, swap, &present);
 		ret = dcp_v14_call_guarded(v14, A(407), swap, DCP_V14_SWAP_SIZE, result, sizeof(result),
@@ -2971,6 +2987,26 @@ static struct drm_framebuffer *dcp_v14_publish_surface(struct apple_dcp_v14 *v14
 	return old;
 }
 
+/* The firmware format that scans out @format; 0: none does. */
+static u32 dcp_v14_format(u32 format)
+{
+	switch (format) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+		return DCP_V14_FORMAT_BGRA;
+	case DRM_FORMAT_XRGB2101010:
+	case DRM_FORMAT_ARGB2101010:
+		return DCP_V14_FORMAT_L10R;
+	default:
+		return 0;
+	}
+}
+
+static bool dcp_v14_format_opaque(u32 format)
+{
+	return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XRGB2101010;
+}
+
 /*
  * Shows the top-left @width x @height of @fb (or only the black background),
  * after the colour matrix of @ctm_state if that is set,
@@ -2991,8 +3027,9 @@ static bool dcp_v14_present_locked(struct apple_dcp_v14 *v14, struct drm_framebu
 		return false;
 	if (fb) {
 		drm_framebuffer_get(fb);
-		dcp_v14_encode_surface(surface, fb->pitches[0], fb->width, fb->height,
-				       fb->format->format == DRM_FORMAT_XRGB8888);
+		dcp_v14_encode_surface(surface, dcp_v14_format(fb->format->format),
+				       fb->pitches[0], fb->width, fb->height,
+				       dcp_v14_format_opaque(fb->format->format));
 		iova = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr;
 	}
 	start = ktime_get_ns();
@@ -3161,8 +3198,10 @@ int iomfb_v14_7_atomic_check(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	fb = p->fb;
 	width = crtc_state->mode.hdisplay;
 	height = crtc_state->mode.vdisplay;
-	if (fb->format->format != DRM_FORMAT_XRGB8888 &&
-	    fb->format->format != DRM_FORMAT_ARGB8888)
+	if (!dcp_v14_format(fb->format->format))
+		return -EINVAL;
+	/* 10 bits were only tested on the internal panel. */
+	if (dcp->external && dcp_v14_format(fb->format->format) != DCP_V14_FORMAT_BGRA)
 		return -EINVAL;
 	if (fb->modifier != DRM_FORMAT_MOD_LINEAR || fb->offsets[0] ||
 	    fb->pitches[0] < width * 4 || (fb->pitches[0] & 63))
@@ -3408,11 +3447,21 @@ out:
 
 int iomfb_v14_7_modeset(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state)
 {
+	struct dcp_display_mode mode;
+
 	if (dcp->external)
 		return dcp_v14_external_modeset(dcp, crtc_state);
-	/* The firmware keeps the timing it booted with, which is the only mode. */
-	if (!lookup_mode(dcp, &crtc_state->mode, NULL))
+	/*
+	 * The firmware keeps the timing it booted with, which every mode
+	 * shares: the mode only decides whether swaps carry timing words.
+	 */
+	if (!lookup_mode(dcp, &crtc_state->mode, &mode))
 		return -EINVAL;
+	if (dcp->v14) {
+		guard(mutex)(&dcp->v14->lock);
+		dcp->v14->timed = !dcp->v14->locked_mode ||
+				  drm_mode_vrefresh(&mode.mode) != 60;
+	}
 	scoped_guard(spinlock_irqsave, &dcp->mode_state.lock)
 		dcp->mode_state.valid = true;
 	return 0;
@@ -3495,4 +3544,5 @@ void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
 #include "iomfb_v14_7_external_modeset_test.c"
 #include "iomfb_v14_7_backlight_test.c"
 #include "iomfb_v14_7_backlight_lifetime_test.c"
+#include "iomfb_v14_7_locked_mode_test.c"
 #endif

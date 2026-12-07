@@ -97,6 +97,7 @@ config APPLE_ADMAC
 config APPLE_PIODMA
 	tristate "Apple PCIe PIODMA support"
 	depends on ARCH_APPLE || COMPILE_TEST
+	depends on PCIE_APPLE || !PCIE_APPLE
 	default m if ARCH_APPLE
 	select DMA_ENGINE
 	select DMA_VIRTUAL_CHANNELS
@@ -109,6 +110,7 @@ config APPLE_PIODMA
 config APPLE_PIODMA_KUNIT_TEST
 	bool "KUnit tests for the Apple PCIe PIODMA stop handling" if !KUNIT_ALL_TESTS
 	depends on APPLE_PIODMA=y && KUNIT=y
+	select IRQ_SIM
 	default KUNIT_ALL_TESTS
 	help
 	  Check, against a register file standing in for the engine, that

@@ -1600,7 +1600,13 @@ static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_as
 		return NOTIFY_DONE;
 	guard(mutex)(&tps->lock);
 	sn->usbw_macos = false;
-	if (!tps->partner)
+	/*
+	 * Only arm USB2 remote wake when a USB host is suspended in place to
+	 * hold the bus quiet. When Linux tears xHCI down before sleep, a
+	 * bus-powered USB2 device still sees VBUS and drives D+ active, which
+	 * causes USBw 0x09 to fire an immediate USB2_wake or SMC -ECANCELED.
+	 */
+	if (!usb_asleep || !tps->partner)
 		return NOTIFY_DONE;
 	start = ktime_get();
 	WRITE_ONCE(sn->atomic, true);
@@ -1798,6 +1804,11 @@ static const struct dev_pm_ops sn201202x_pm_ops = {
 	SET_RUNTIME_PM_OPS(sn201202x_runtime_suspend, sn201202x_runtime_resume, NULL)
 };
 
+static void sn201202x_shutdown(struct spmi_device *sdev)
+{
+	tipd_shutdown(dev_get_drvdata(&sdev->dev));
+}
+
 static struct spmi_driver sn201202x_driver = {
 	.driver = {
 		.name = "sn201202x",
@@ -1811,6 +1822,7 @@ static struct spmi_driver sn201202x_driver = {
 	},
 	.probe = sn201202x_probe,
 	.remove = sn201202x_remove,
+	.shutdown = sn201202x_shutdown,
 };
 module_spmi_driver(sn201202x_driver);
 

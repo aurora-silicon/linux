@@ -71,13 +71,23 @@ struct apple_mbox {
 	int irq_send_empty; /* < 0: no send-empty IRQ, TX polls */
 
 	spinlock_t rx_lock;
+	raw_spinlock_t rx_hw_lock;
 	spinlock_t tx_lock;
 
 	struct completion tx_empty;
 
 	/** Receive callback for incoming messages */
 	void (*rx)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);
+	/*
+	 * Optional hard-IRQ receive fast path invoked under rx_hw_lock.
+	 * Must not sleep, allocate, or acquire non-raw spinlocks.
+	 * Returns true if handled; false defers to rx() in thread/poll context.
+	 */
+	bool (*rx_fast)(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie);
 	void *cookie;
+	struct apple_mbox_msg rx_deferred;
+	bool rx_deferred_valid;
+	bool rx_flooded;
 
 	/*
 	 * Minimum utilization (uclamp_min) a consumer asked the threaded receive
@@ -126,6 +136,9 @@ int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg);
 int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg);
 /* Bit 0 of the receive control word, for firmware that powers itself down. */
 void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled);
+/* The inbox enable in the send control word, for firmware whose power was cut. */
+int apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled);
+u32 apple_mbox_read_status(struct apple_mbox *mbox);
 /*
  * Leave received messages in the hardware FIFO, without an interrupt, until
  * apple_mbox_release_rx().  For consumers that must not wake the system.

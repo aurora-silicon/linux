@@ -219,8 +219,8 @@ static void __iomem *apple_rtkit_helper_map_dram(struct apple_rtkit_helper *help
 #endif
 	/* DVA == PA is part of this retained-bypass handoff contract. */
 	if (!apple_rtkit_helper_reserved(helper->dev->of_node, res))
-		return ERR_PTR(-EINVAL);
-	return devm_ioremap(helper->dev, res->start, resource_size(res)) ?: ERR_PTR(-ENOMEM);
+		return IOMEM_ERR_PTR(-EINVAL);
+	return devm_ioremap(helper->dev, res->start, resource_size(res)) ?: IOMEM_ERR_PTR(-ENOMEM);
 }
 
 static int apple_rtkit_helper_inherit_buffers(
@@ -305,8 +305,9 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	helper->dev = dev;
-	/* The M5 Pro's macOS idles MTP after its two HID packets. */
-	helper->idle_late = of_device_is_compatible(helper->dev->of_node, "apple,t6050-mtp");
+	/* Give DockChannel HID time to finish before idling MTP. */
+	helper->idle_late = of_device_is_compatible(helper->dev->of_node, "apple,t6050-mtp") ||
+			    of_device_is_compatible(helper->dev->of_node, "apple,t6030-mtp");
 	platform_set_drvdata(pdev, helper);
 
 	helper->asc_base = devm_platform_ioremap_resource_byname(pdev, "asc");
@@ -384,6 +385,8 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		if (IS_ERR(helper->rtk))
 			return dev_err_probe(dev, PTR_ERR(helper->rtk),
 					     "Failed to adopt RTKit\n");
+		if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
+			apple_rtkit_set_oslog_echo(helper->rtk, true);
 
 		ret = devm_add_action_or_reset(dev, apple_rtkit_helper_release,
 					       helper->rtk);
@@ -412,6 +415,8 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	if (IS_ERR(helper->rtk))
 		return dev_err_probe(dev, PTR_ERR(helper->rtk),
 				     "Failed to initialize RTKit\n");
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
+		apple_rtkit_set_oslog_echo(helper->rtk, true);
 
 	writel_relaxed(APPLE_ASC_CPU_CONTROL_RUN,
 		       helper->asc_base + APPLE_ASC_CPU_CONTROL);
