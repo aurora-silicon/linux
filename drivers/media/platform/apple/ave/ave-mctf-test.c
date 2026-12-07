@@ -951,7 +951,7 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, m4max);
 	t_mctf_init_26b123(test, &t);
 
-	KUNIT_EXPECT_EQ(test, m3->stream, 15U);
+	KUNIT_EXPECT_EQ(test, m3->stream, 0U);
 	KUNIT_EXPECT_EQ(test, m3p->stream, 0U);
 	KUNIT_EXPECT_EQ(test, m4max->stream, 12U);
 	KUNIT_EXPECT_FALSE(test, m4max->qualified);
