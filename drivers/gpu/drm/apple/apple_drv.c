@@ -121,8 +121,8 @@ to_apple_connector_state(const struct drm_connector_state *state)
 static const struct drm_connector_funcs apple_connector_funcs;
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs;
 
-/* The panel pipeline behind @connector if its panel has notch rows, else NULL. */
-static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
+/* The internal panel pipeline behind @connector, if present. */
+static struct apple_dcp *apple_connector_panel_dcp(struct drm_connector *connector)
 {
 	struct platform_device *pdev;
 	struct apple_dcp *dcp;
@@ -132,8 +132,15 @@ static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connect
 	pdev = READ_ONCE(to_apple_connector(connector)->dcp);
 	dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 
-	return dcp && dcp->notch_rows && dcp_notch_dynamic(dcp) &&
-	       connector->connector_type == DRM_MODE_CONNECTOR_eDP ? dcp : NULL;
+	return connector->connector_type == DRM_MODE_CONNECTOR_eDP ? dcp : NULL;
+}
+
+/* Only the runtime notch controls require dynamic notch support. */
+static struct apple_dcp *apple_connector_notch_dcp(struct drm_connector *connector)
+{
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	return dcp && dcp->notch_rows && dcp_notch_dynamic(dcp) ? dcp : NULL;
 }
 
 static int apple_drm_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
@@ -1733,8 +1740,25 @@ static ssize_t notch_store(struct device *kdev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(notch);
 
+static ssize_t cutout_geometry_show(struct device *kdev, struct device_attribute *attr,
+				    char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+	const struct dcp_panel_cutout *c;
+
+	if (!dcp || !dcp->cutout.width)
+		return -ENODEV;
+	c = &dcp->cutout;
+	return sysfs_emit(buf, "%u %u %u %u %u %u %u %u %u\n",
+			  c->panel_width, c->panel_height, c->x, c->y, c->width,
+			  c->height, c->top_radius, c->bottom_radius, dcp->notch_rows);
+}
+static DEVICE_ATTR_RO(cutout_geometry);
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 	int ret;
 
 	if (apple_connector_notch_dcp(connector)) {
@@ -1742,16 +1766,25 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			return ret;
 	}
+	if (dcp && dcp->cutout.width) {
+		ret = device_create_file(connector->kdev, &dev_attr_cutout_geometry);
+		if (ret)
+			goto remove_notch;
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
-	if (ret)
-		device_remove_file(connector->kdev, &dev_attr_notch);
+	if (!ret)
+		return 0;
+	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
+remove_notch:
+	device_remove_file(connector->kdev, &dev_attr_notch);
 	return ret;
 }
 
 static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
-	/* Nothing if it was never created. */
+	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);
 }
 

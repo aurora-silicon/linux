@@ -8197,6 +8197,24 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 {
 	of_property_read_u32(dcp->dev->of_node, "apple,notch-height", &dcp->notch_rows);
 	dcp->notch_rows = min_t(u32, dcp->notch_rows, MAX_NOTCH_HEIGHT);
+	if (of_property_count_u32_elems(dcp->dev->of_node, "apple,panel-cutout") == 8) {
+		u32 cells[8];
+
+		if (!of_property_read_u32_array(dcp->dev->of_node, "apple,panel-cutout",
+						cells, ARRAY_SIZE(cells))) {
+			struct dcp_panel_cutout cutout = {
+				.panel_width = cells[0], .panel_height = cells[1],
+				.x = cells[2], .y = cells[3],
+				.width = cells[4], .height = cells[5],
+				.top_radius = cells[6], .bottom_radius = cells[7],
+			};
+
+			if (dcp_panel_cutout_valid(&cutout, dcp->notch_rows))
+				dcp->cutout = cutout;
+			else
+				dev_warn(dcp->dev, "invalid panel cutout geometry\n");
+		}
+	}
 	dcp->notch_policy = boot_show_notch() ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
 	if (!dcp_notch_dynamic(dcp) && dcp->notch_policy == DCP_NOTCH_HIDDEN)
 		dcp->notch_height = dcp->notch_rows;
