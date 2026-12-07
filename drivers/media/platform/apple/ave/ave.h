@@ -326,6 +326,12 @@ struct ave_variant {
 	bool boot_qualified;
 	/* 6070 Config carries a 64 KiB shared area (T6022). */
 	bool config_shared;
+	/*
+	 * For a variant that is not boot qualified: the command layout its
+	 * build most likely speaks, tried only when the unqualified_fw module
+	 * parameter is set. NULL when there is no candidate.
+	 */
+	const struct ave_fw_layout *unqualified_layout;
 };
 
 /* Start surfaces of an MCTF session, aliases included */
