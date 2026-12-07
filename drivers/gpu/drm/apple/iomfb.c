@@ -3855,6 +3855,12 @@ void dcp_hotplug(struct work_struct *work)
 		    */
 		   !READ_ONCE(dcp->typec_enable_pending) &&
 		   !READ_ONCE(dcp->mode_state.changing) &&
+		   /*
+		    * Nor for a panel back with the lid open, after its pipe
+		    * drove a Type-C display: it has no link to retrain, and
+		    * its compositor sets its mode anew.
+		    */
+		   !(dcp->clamshell && connector == dcp->fixed_connector) &&
 		   /* T6040 S2R: applied again once the link work is through. */
 		   !READ_ONCE(dcp->t6040_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
@@ -4352,6 +4358,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	unsigned long flags;
 	bool provisional;
 	u32 entries = 0, panel_rows = 0;
+	bool panel;
 	int ret = 0;
 
 	/* A stale transfer is refused before it is parsed, as it is published. */
@@ -4392,9 +4399,11 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		ctx->tiled_width = dcp->dptxport[0].tile_width;
 		ctx->tiled_height = dcp->dptxport[0].tile_height;
 	}
+	/* Not the panel's notch and rules while its pipe drives a Type-C display. */
+	panel = dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP &&
+		!(dcp->clamshell && dcp->connector_type == DRM_MODE_CONNECTOR_USB);
 	modes = enumerate_modes(ctx, &nr_modes, dcp->width_mm, dcp->height_mm,
-				dcp->notch_height,
-				dcp->fixed_connector_type == DRM_MODE_CONNECTOR_eDP,
+				panel ? dcp->notch_height : 0, panel,
 				h17p_external);
 	if (IS_ERR(modes)) {
 		ret = PTR_ERR(modes);
@@ -4865,7 +4874,9 @@ int dcp_get_modes(struct drm_connector *connector)
 	} else {
 		u64 generation = 0;
 		u32 defaults = 0;
-		bool panel = dcp->panel_identity && dcp_has_panel(dcp);
+		/* Not the panel's identity for a Type-C display its pipe drives. */
+		bool panel = dcp->panel_identity && dcp_has_panel(dcp) &&
+			     !(dcp->clamshell && apple_connector != dcp->fixed_connector);
 		const struct drm_edid *derived = nr_modes ?
 			/* The panel's EDID lists its timings, not their notch-free twins. */
 			(panel ? dcp_panel_edid_snapshot(dcp, modes, nr_modes -
