@@ -532,3 +532,8 @@
 &dcp {
 	apple,panel-video-open-delay-us = <10000>;
 };
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};

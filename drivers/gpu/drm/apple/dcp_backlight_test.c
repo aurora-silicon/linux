@@ -738,6 +738,83 @@ static void backlight_desktop_swap_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state.level, 0U);
 }
 
+static void backlight_desktop_power_resets_retries_test(struct kunit *test)
+{
+	struct dcp_backlight_state state = {};
+	struct dcp_backlight_swap swap = {};
+	unsigned int i;
+
+	/* Uncontrolled desktop state stays uncontrolled and clean on power cycles. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, false, 0, true, 300), 0);
+	state.preserve_inherited = true;
+	dcp_bl_desktop_power(&state, false);
+	KUNIT_EXPECT_TRUE(test, state.dpms_off);
+	KUNIT_EXPECT_FALSE(test, state.controlled);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_EXPECT_FALSE(test, state.dpms_off);
+	KUNIT_EXPECT_FALSE(test, state.controlled);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+
+	/* Exhaust the retry budget before display power-off. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 300, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 500, false, false), 0);
+	for (i = 0; i <= DCP_BL_RETRY_MAX; i++) {
+		KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 10 + i, true), 0);
+		KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 10 + i, true, false));
+	}
+	KUNIT_EXPECT_EQ(test, state.retries, (u8)(DCP_BL_RETRY_MAX + 1));
+	KUNIT_EXPECT_EQ(test, dcp_bl_retry_delay(&state), 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_retry_exhausted_report(&state));
+	KUNIT_EXPECT_FALSE(test, dcp_bl_retry_exhausted_report(&state));
+
+	/* Power-off and power-on re-arm the retry budget and exhaustion report. */
+	dcp_bl_desktop_power(&state, false);
+	KUNIT_EXPECT_TRUE(test, state.dpms_off);
+	KUNIT_EXPECT_EQ(test, state.retries, 0U);
+	KUNIT_EXPECT_FALSE(test, state.retry_report);
+	KUNIT_EXPECT_TRUE(test, state.dirty);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+
+	dcp_bl_desktop_power(&state, true);
+	KUNIT_EXPECT_FALSE(test, state.dpms_off);
+	KUNIT_EXPECT_EQ(test, state.retries, 0U);
+	KUNIT_EXPECT_TRUE(test, state.dirty);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 500U);
+
+	for (i = 0; i <= DCP_BL_RETRY_MAX; i++) {
+		KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 20 + i, true), 0);
+		KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 20 + i, true, false));
+		KUNIT_EXPECT_EQ(test, dcp_bl_retry_delay(&state),
+				i < DCP_BL_RETRY_MAX ? (DCP_BL_RETRY_BASE_MS << i) : 0U);
+	}
+	KUNIT_EXPECT_TRUE(test, dcp_bl_retry_exhausted_report(&state));
+
+	/* An unread retry_report is cleared by a desktop power cycle. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 300, false, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 400, false, false), 0);
+	for (i = 0; i <= DCP_BL_RETRY_MAX; i++) {
+		KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 30 + i, true), 0);
+		KUNIT_EXPECT_TRUE(test, dcp_bl_swap_finish(&state, &swap, 30 + i, true, false));
+	}
+	KUNIT_EXPECT_TRUE(test, state.retry_report);
+	dcp_bl_desktop_power(&state, false);
+	KUNIT_EXPECT_EQ(test, state.retries, 0U);
+	KUNIT_EXPECT_FALSE(test, state.retry_report);
+	dcp_bl_desktop_power(&state, true);
+
+	/* S2R reset drops both the in-flight state and the pending desktop swap. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_swap_prepare(&state, &swap, 40, true), 0);
+	KUNIT_EXPECT_TRUE(test, state.in_flight);
+	KUNIT_EXPECT_TRUE(test, swap.pending);
+	dcp_bl_swap_reset(&state, &swap);
+	KUNIT_EXPECT_FALSE(test, state.in_flight);
+	KUNIT_EXPECT_FALSE(test, swap.pending);
+	KUNIT_EXPECT_EQ(test, state.retries, 0U);
+	KUNIT_EXPECT_FALSE(test, state.retry_report);
+	KUNIT_EXPECT_FALSE(test, dcp_bl_swap_finish(&state, &swap, 40, true, true));
+}
+
 static void backlight_reports_keep_target_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
@@ -789,6 +866,7 @@ static void edr_ceiling_test(struct kunit *test)
 static void edr_target_test(struct kunit *test)
 {
 	u32 ceiling = dcp_edr_ceiling(EDR_TEST_CEILING);
+	u32 zero_sdr = 0;
 
 	/* Bright SDR white: the peak sets the headroom. */
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 400, ceiling), 3000U);
@@ -800,7 +878,7 @@ static void edr_target_test(struct kunit *test)
 	/* No headroom above the peak, and none to give with no SDR white. */
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 1200, ceiling), 1000U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 1500, ceiling), 1000U);
-	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, 0, ceiling), 1000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_target(EDR_TEST_PEAK, READ_ONCE(zero_sdr), ceiling), 1000U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_target(10000, 1, 0), 10000000U);
 }
 
@@ -1007,6 +1085,7 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_fallback_same_level_test),
 	KUNIT_CASE(backlight_seed_known_test),
 	KUNIT_CASE(backlight_desktop_swap_test),
+	KUNIT_CASE(backlight_desktop_power_resets_retries_test),
 	KUNIT_CASE(backlight_fade_test),
 	KUNIT_CASE(backlight_fade_restart_test),
 	KUNIT_CASE(backlight_fade_blank_test),

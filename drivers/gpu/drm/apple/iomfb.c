@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2021 Alyssa Rosenzweig */
 
+#include <kunit/static_stub.h>
 #include <kunit/visibility.h>
 #include <linux/align.h>
 #include <linux/bitfield.h>
@@ -8,6 +9,7 @@
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/crc32.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
@@ -16,6 +18,7 @@
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/ratelimit.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/soc/apple/dp-tunnel.h>
@@ -28,6 +31,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include "dcp-sdr-edid.h"
+#include "dcp-m4-ioreport.h"
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -407,13 +411,6 @@ int iomfb_wait_channels_idle(struct apple_dcp *dcp, unsigned int timeout_ms)
 	return 0;
 }
 
-enum iomfb_opaque_x_state {
-	IOMFB_OPAQUE_X_WAITING,
-	IOMFB_OPAQUE_X_NEEDED,
-	IOMFB_OPAQUE_X_QUEUED,
-	IOMFB_OPAQUE_X_READY,
-};
-
 struct iomfb_opaque_x_transaction {
 	struct iomfb_transaction transaction;
 };
@@ -422,7 +419,41 @@ static void iomfb_opaque_x_start(struct apple_dcp *dcp,
 				 struct iomfb_transaction *transaction);
 static void iomfb_opaque_x_release(struct iomfb_transaction *transaction);
 
-static int iomfb_enqueue_opaque_x(struct apple_dcp *dcp)
+/*
+ * The opaque-X property id of a firmware 27 panel DCP, 0 if this DCP does
+ * not send one. The one predicate for the send and for offering XRGB on an
+ * alpha-only primary (apple_drv.c): panels only, as on H17P, whose firmware
+ * is known to blend X as alpha (dcp->xrgb_x_alpha), on a build whose id is
+ * known (iomfb_v27_opaque_x_property()) and whose table names A352. It is
+ * sent on the IOMFB queue, so a queueless (H17G) pipe has none; no
+ * firmware 27 DCP runs H17G (T8142 takes the default profile there).
+ */
+u32 iomfb_v27_opaque_x_id(const struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !dcp->xrgb_x_alpha ||
+	    !dcp->panel_identity ||
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G ||
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
+	    dcp_is_ext26(dcp) || !dcp->v27_methods ||
+	    !dcp->v27_methods[dcpep_pipe_set_352].tag[0])
+		return 0;
+	return iomfb_v27_opaque_x_property(dcp->v27_methods);
+}
+
+/*
+ * Whether this DCP's alpha-only primary offers XRGB8888 and XBGR8888 on the
+ * strength of the opaque-X property: only where the property is sent and
+ * its id is verified for the build (iomfb_v27_opaque_x_verified()). Until
+ * then the property is sent all the same, so its "set" or "refused" line
+ * is there to verify it with.
+ */
+bool iomfb_v27_opaque_x_offers_xrgb(const struct apple_dcp *dcp)
+{
+	return iomfb_v27_opaque_x_id(dcp) &&
+	       iomfb_v27_opaque_x_verified(dcp->v27_methods);
+}
+
+VISIBLE_IF_KUNIT int iomfb_enqueue_opaque_x(struct apple_dcp *dcp)
 {
 	struct iomfb_opaque_x_transaction *opaque;
 
@@ -437,14 +468,19 @@ static int iomfb_enqueue_opaque_x(struct apple_dcp *dcp)
 	if (dcp->hw.iomfb_method_profile ==
 	    DCP_IOMFB_METHODS_H17P_EXTERNAL || dcp_is_ext26(dcp))
 		return 0;
-	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
+	/* Firmware 27 sends its own id, where one is known. */
+	if ((dcp->fw_compat == DCP_FIRMWARE_V_27_0 && !iomfb_v27_opaque_x_id(dcp)) ||
 	    atomic_read(&dcp->iomfb.opaque_x_state) != IOMFB_OPAQUE_X_NEEDED)
 		return 0;
+	/*
+	 * Firmware 27 leaves the property NEEDED and tries again at the next
+	 * queue advance; H17P keeps failing the queue as before.
+	 */
 	if (dcp->iomfb.queued >= 32)
-		return -EBUSY;
+		return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ? 0 : -EBUSY;
 	opaque = kzalloc_obj(*opaque);
 	if (!opaque)
-		return -ENOMEM;
+		return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ? 0 : -ENOMEM;
 	if (atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_NEEDED,
 			   IOMFB_OPAQUE_X_QUEUED) != IOMFB_OPAQUE_X_NEEDED) {
 		kfree(opaque);
@@ -516,6 +552,48 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		schedule_work(&dcp->iomfb.work);
 }
 
+/* Sent this early, a swap makes the panel's tick at its due time. */
+#define IOMFB_PACE_LEAD_NS	(2 * NSEC_PER_MSEC)
+
+static enum hrtimer_restart iomfb_pace_fire(struct hrtimer *timer)
+{
+	struct apple_dcp *dcp = container_of(timer, struct apple_dcp, iomfb.pace_timer);
+
+	schedule_work(&dcp->iomfb.work);
+	return HRTIMER_NORESTART;
+}
+
+/*
+ * Whether a paced swap waits for its due time (dcp_paced_rates()).  The due
+ * times are whole periods apart, so a rate that is no whole number of panel
+ * ticks keeps its average; a swap a period or more late starts them again from
+ * the last swap shown.  Other transactions leave the schedule alone.
+ */
+static bool iomfb_pace_hold(struct apple_dcp *dcp, struct iomfb_transaction *transaction)
+{
+	ktime_t now = ktime_get(), due, last;
+
+	if (!transaction->presentation)
+		return false;
+	if (!transaction->pace_ns) {
+		dcp->iomfb.pace_next = 0;
+		return false;
+	}
+	due = dcp->iomfb.pace_next;
+	if (!due || ktime_before(ktime_add_ns(due, transaction->pace_ns), now)) {
+		last = READ_ONCE(dcp->iomfb.last_complete);
+		due = last ? ktime_add_ns(last, transaction->pace_ns) : now;
+	}
+	if (ktime_before(now, ktime_sub_ns(due, IOMFB_PACE_LEAD_NS))) {
+		dcp->iomfb.pace_next = due;
+		hrtimer_start(&dcp->iomfb.pace_timer,
+			      ktime_sub_ns(due, IOMFB_PACE_LEAD_NS), HRTIMER_MODE_ABS);
+		return true;
+	}
+	dcp->iomfb.pace_next = ktime_add_ns(due, transaction->pace_ns);
+	return false;
+}
+
 /* Start the first pending transaction if nothing holds the queue; true if one started. */
 static bool iomfb_start_next_locked(struct apple_dcp *dcp)
 {
@@ -529,6 +607,9 @@ static bool iomfb_start_next_locked(struct apple_dcp *dcp)
 
 	transaction = list_first_entry(&dcp->iomfb.pending,
 				       struct iomfb_transaction, link);
+	/* A paced swap not yet due: iomfb_pace_fire() schedules the worker. */
+	if (iomfb_pace_hold(dcp, transaction))
+		return false;
 	list_del(&transaction->link);
 	dcp->iomfb.queued--;
 	dcp->iomfb.active = transaction;
@@ -583,12 +664,46 @@ static void iomfb_queue_timeout(struct work_struct *work)
 	mutex_unlock(&dcp->iomfb.lock);
 }
 
-static void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out,
-				    void *cookie)
+/*
+ * Record the firmware's answer to the opaque-X property. H17P accepts it on
+ * every panel, so a refusal there is fatal.
+ *
+ * On firmware 27 (0x4f, measured on the K114s at 27.2) a non-zero status
+ * leaves the pipe as it was, with XRGB's X byte blended as alpha, until the next
+ * power-on or firmware restart (REFUSED). A call that ends without a
+ * status (the transport went away) is tried again (WAITING). Only the
+ * send this answers moves the state: a restart in between has already put
+ * it back to WAITING and wins.
+ */
+VISIBLE_IF_KUNIT void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out,
+					      void *cookie)
 {
 	u32 status = out ? *(u32 *)out : ~0U;
 
 	(void)cookie;
+
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		u32 id = iomfb_v27_opaque_x_id(dcp);
+		int next = !out ? IOMFB_OPAQUE_X_WAITING :
+			   status ? IOMFB_OPAQUE_X_REFUSED : IOMFB_OPAQUE_X_READY;
+
+		if (atomic_cmpxchg(&dcp->iomfb.opaque_x_state,
+				   IOMFB_OPAQUE_X_QUEUED, next) !=
+		    IOMFB_OPAQUE_X_QUEUED)
+			return;
+		if (!out)
+			dev_dbg(dcp->dev,
+				"opaque X property %#x: no status, sent again later\n",
+				id);
+		else if (status)
+			dev_warn(dcp->dev,
+				 "opaque X property %#x refused: %#x; XRGB X stays alpha\n",
+				 id, status);
+		else
+			/* Once per power-on: the line a hardware row looks for. */
+			dev_info(dcp->dev, "opaque X property %#x set\n", id);
+		return;
+	}
 
 	if (status) {
 		dev_err(dcp->dev, "opaque X property failed: %u\n", status);
@@ -600,11 +715,51 @@ static void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out,
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
 }
 
+static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
+			    const struct dcp_method_entry *call, u32 in_len,
+			    u32 out_len, void *data, dcp_callback_t cb,
+			    void *cookie, bool unwind_on_err);
+
+/*
+ * A352 applyProperty(id, 0) through this firmware 27 build's method table.
+ * A failed send is unwound from the channel (unwind_on_err): no reply and
+ * no callback follow it.
+ */
+static int iomfb_v27_apply_opaque_x(struct apple_dcp *dcp,
+				    dcp_callback_t callback, void *cookie)
+{
+	struct dcp_apply_property_h17p property = {
+		.property = iomfb_v27_opaque_x_id(dcp),
+		.value = 0,
+	};
+
+	return dcp_push_context(dcp, dcp_call_context(dcp, false),
+				&dcp->v27_methods[dcpep_pipe_set_352],
+				sizeof(property), sizeof(u32), &property,
+				callback, cookie, true);
+}
+
+/* A send that did not go out is tried again, after the next present. */
+static void iomfb_v27_opaque_x_send_failed(struct apple_dcp *dcp, int ret)
+{
+	dev_dbg(dcp->dev, "opaque X property send failed: %d, sent again later\n", ret);
+	atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_QUEUED,
+		       IOMFB_OPAQUE_X_WAITING);
+}
+
 static void iomfb_opaque_x_start(struct apple_dcp *dcp,
 				 struct iomfb_transaction *transaction)
 {
+	int ret;
+
 	(void)transaction;
-	iomfb_apply_opaque_x_h17p(dcp, iomfb_opaque_x_complete, NULL);
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0) {
+		iomfb_apply_opaque_x_h17p(dcp, iomfb_opaque_x_complete, NULL);
+		return;
+	}
+	ret = iomfb_v27_apply_opaque_x(dcp, iomfb_opaque_x_complete, NULL);
+	if (ret)
+		iomfb_v27_opaque_x_send_failed(dcp, ret);
 }
 
 static void iomfb_opaque_x_release(struct iomfb_transaction *transaction)
@@ -617,6 +772,28 @@ void iomfb_opaque_x_reset_h17p(struct apple_dcp *dcp)
 {
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
 }
+
+/*
+ * The firmware was restarted or the pipe powered on outside
+ * iomfb_poweron() (warm restart, sleep wake, DPMS on the running
+ * firmware): the property it had is gone, so it is sent again. A send
+ * still out is left to its reply, which then no longer moves the state
+ * (iomfb_opaque_x_complete()). Only firmware 27 panels that send the
+ * property: H17P keeps its resend on iomfb_poweron() alone.
+ */
+void iomfb_opaque_x_restarted(struct apple_dcp *dcp)
+{
+	if (!iomfb_v27_opaque_x_id(dcp))
+		return;
+	iomfb_opaque_x_reset_h17p(dcp);
+}
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int iomfb_opaque_x_state(struct apple_dcp *dcp)
+{
+	return atomic_read(&dcp->iomfb.opaque_x_state);
+}
+#endif
 
 static void iomfb_backlight_retry(struct work_struct *work)
 {
@@ -727,6 +904,8 @@ void iomfb_queue_init(struct apple_dcp *dcp)
 	init_waitqueue_head(&dcp->channels_idle_wq);
 	spin_lock_init(&dcp->v27_idle_lock);
 	INIT_DELAYED_WORK(&dcp->v27_idle_cache_work, iomfb_v27_idle_cache_work);
+	hrtimer_setup(&dcp->iomfb.pace_timer, iomfb_pace_fire, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
 	atomic_set(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING);
 }
 
@@ -761,6 +940,7 @@ void iomfb_reset_transport(struct apple_dcp *dcp)
 	dcp->present_state_h17p.accepted = false;
 	mutex_unlock(&dcp->iomfb.lock);
 	iomfb_v27_idle_cache_reset(dcp);
+	iomfb_opaque_x_restarted(dcp);
 	iomfb_channels_idle_wake(dcp);
 }
 
@@ -778,6 +958,7 @@ void iomfb_queue_stop(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&dcp->iomfb.callback_lock, flags);
 	iomfb_discard_pending(dcp);
 	mutex_unlock(&dcp->iomfb.lock);
+	hrtimer_cancel(&dcp->iomfb.pace_timer);
 	cancel_work_sync(&dcp->iomfb.work);
 	cancel_work_sync(&dcp->iomfb.callback_work);
 	while ((item = iomfb_pop_callback(dcp)))
@@ -1087,6 +1268,8 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags);
 
 int iomfb_v27_sleep_rpc(struct apple_dcp *dcp, bool a500, bool on)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_rpc, dcp, a500, on);
+
 	return iomfb_v27_rpc(dcp, a500, on, true);
 }
 
@@ -1167,6 +1350,8 @@ static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in
 int iomfb_v27_sleep_call(struct apple_dcp *dcp, const char *tag, const void *in,
 			 u32 in_len, u32 out_len)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_call, dcp, tag, in, in_len, out_len);
+
 	return iomfb_v27_call(dcp, tag, in, in_len, out_len, false, 0);
 }
 
@@ -1177,6 +1362,8 @@ int iomfb_v27_sleep_call(struct apple_dcp *dcp, const char *tag, const void *in,
  */
 int iomfb_v27_sleep_call_a442(struct apple_dcp *dcp, const char *tag, u32 out_len, u8 key)
 {
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_call_a442, dcp, tag, out_len, key);
+
 	return iomfb_v27_call(dcp, tag, NULL, 0, out_len, false, key);
 }
 
@@ -1187,6 +1374,8 @@ int iomfb_v27_sleep_call_a442(struct apple_dcp *dcp, const char *tag, u32 out_le
 int iomfb_v27_sleep_a115(struct apple_dcp *dcp, bool awake)
 {
 	u32 v = awake;
+
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v27_sleep_a115, dcp, awake);
 
 	return iomfb_v27_call(dcp, "A115", &v, 0, sizeof(v), true, 0);
 }
@@ -1338,6 +1527,24 @@ bool iomfb_v27_idle_cache_fb_eligible(const struct drm_framebuffer *fb)
 	if (fb->funcs && fb->funcs->dirty)
 		return true;
 	return fb->funcs != &apple_drm_client_fb_funcs;
+}
+
+bool iomfb_v27_idle_cache_geom_eligible(const struct drm_crtc_state *crtc_state,
+					const struct dcp_rect *src_rect,
+					const struct dcp_rect *dst_rect)
+{
+	const struct drm_display_mode *phys;
+
+	if (!crtc_state || !src_rect || !dst_rect)
+		return false;
+	phys = dcp_crtc_phys_mode(crtc_state);
+	if (!phys->hdisplay || !phys->vdisplay)
+		return false;
+	return crtc_state->mode.hdisplay == phys->hdisplay &&
+	       crtc_state->mode.vdisplay == phys->vdisplay &&
+	       src_rect->w && src_rect->h &&
+	       src_rect->w == dst_rect->w &&
+	       src_rect->h == dst_rect->h;
 }
 
 void iomfb_v27_idle_cache_kick(struct apple_dcp *dcp)
@@ -1956,6 +2163,76 @@ err_unlock_flag:
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 }
 
+static int iomfb_v27_ioreport_show(struct seq_file *m, void *unused)
+{
+	struct apple_dcp *dcp = m->private;
+	struct dcp_m4_ioreport_sample sample;
+	void *buf;
+	size_t size, len = 0;
+	unsigned int i;
+	int ret;
+
+	if (!dcp)
+		return -ENODEV;
+
+	mutex_lock(&dcp->s2r_prewarm_lock);
+	if (!dcp->rtk) {
+		mutex_unlock(&dcp->s2r_prewarm_lock);
+		return -ENODEV;
+	}
+
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->pipe_off) ||
+	    READ_ONCE(dcp->s2r_fw_down) || READ_ONCE(dcp->quiescing) ||
+	    dcp->dpms_powered_off || READ_ONCE(dcp->v27_dpms_soft_off)) {
+		mutex_unlock(&dcp->s2r_prewarm_lock);
+		return -EAGAIN;
+	}
+
+	size = apple_rtkit_ioreport_size(dcp->rtk);
+	if (size < DCP_M4_IOREPORT_HDR_SIZE || size > SZ_1M) {
+		mutex_unlock(&dcp->s2r_prewarm_lock);
+		return -ENODEV;
+	}
+
+	buf = kvmalloc(size, GFP_KERNEL);
+	if (!buf) {
+		mutex_unlock(&dcp->s2r_prewarm_lock);
+		return -ENOMEM;
+	}
+
+	ret = apple_rtkit_ioreport_snapshot(dcp->rtk, buf, size, &len);
+	mutex_unlock(&dcp->s2r_prewarm_lock);
+	if (!ret)
+		ret = dcp_m4_ioreport_parse(buf, len, &sample);
+	kvfree(buf);
+	if (ret)
+		return ret;
+
+	seq_printf(m, "timestamp=%llu\n", sample.timestamp);
+	seq_printf(m, "channels=%u\n", sample.channels);
+	seq_printf(m, "frame_count=%llu\n", sample.frame_count);
+	seq_printf(m, "bl_frame_count=%llu\n", sample.bl_frame_count);
+	seq_printf(m, "duration_exp=%llu\n", sample.duration_exp);
+	seq_puts(m, "scanout_subframes=");
+	for (i = 0; i < sample.scanout_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.scanout_subframes[i]);
+	seq_putc(m, '\n');
+	seq_puts(m, "swap_subframes=");
+	for (i = 0; i < sample.swap_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample.swap_subframes[i]);
+	seq_putc(m, '\n');
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(iomfb_v27_ioreport);
+
+void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root)
+{
+	if (!dcp || !root)
+		return;
+	debugfs_create_file("dcp_ioreport", 0400, root, dcp,
+			    &iomfb_v27_ioreport_fops);
+}
+
 struct iomfb_crc_transaction {
 	struct iomfb_transaction transaction;
 	u32 swap_id;
@@ -2428,7 +2705,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
 		ret = 0;
 	} else if (dcp_t6040_relinks() && crtc && crtc->state && crtc->state->active &&
-		   !dcp_mode_settable(dcp, &crtc->state->mode) &&
+		   !dcp_mode_settable(dcp, dcp_crtc_phys_mode(crtc->state)) &&
 		   !dcp_typec_follows_crtc(dcp)) {
 		/*
 		 * The display's mode list lacks the CRTC's mode: a sink just woken
@@ -2816,6 +3093,23 @@ void apple_connector_release_crtc(struct work_struct *work)
 	struct apple_dcp *dcp;
 	int ret;
 
+	/*
+	 * A DRM master, a compositor, owns the configuration and has been sent
+	 * the hotplug: the CRTC is its to turn off. Turned off here, behind its
+	 * back, the frame it has in flight asks for a flip event on a CRTC that
+	 * is off now, which drm_atomic_crtc_check() refuses. That commit carries
+	 * every CRTC of the device, so all of its displays stay dark. A commit
+	 * that gives the CRTC to another port takes it from this one
+	 * (apple_drm_take_unplugged_crtcs()). Without a master the CRTC is
+	 * released here; the master lock, held as drm_master_internal_acquire()
+	 * does, keeps one from starting meanwhile.
+	 */
+	mutex_lock(&dev->master_mutex);
+	if (dev->master) {
+		mutex_unlock(&dev->master_mutex);
+		return;
+	}
+
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
 
 	pdev = READ_ONCE(connector->dcp);
@@ -2829,6 +3123,7 @@ void apple_connector_release_crtc(struct work_struct *work)
 		ret = dcp_release_crtc(crtc, &ctx);
 
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+	mutex_unlock(&dev->master_mutex);
 
 	if (ret)
 		drm_dbg_kms(dev, "[CONNECTOR:%d:%s] could not release its CRTC: %d\n",
@@ -4106,6 +4401,122 @@ modes_done:
 	return published;
 }
 
+static unsigned int dcp_connector_scaling_mode(struct drm_connector *connector,
+					       struct apple_dcp *dcp)
+{
+	if (connector->scaling_mode_property)
+		return READ_ONCE(to_apple_connector(connector)->scaling_mode);
+	return dcp ? READ_ONCE(dcp->scaling_mode) : DRM_MODE_SCALE_NONE;
+}
+
+int dcp_add_scaled_modes(struct drm_connector *connector)
+{
+	struct apple_connector *apple_connector = to_apple_connector(connector);
+	struct platform_device *pdev = READ_ONCE(apple_connector->dcp);
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+	struct drm_display_mode *anchors[16];
+	struct drm_display_mode *m, *mode, synth;
+	u32 anchor_w = 0, anchor_h = 0;
+	u64 best_area = 0;
+	bool have_pref = false;
+	unsigned int scaling_mode, nr_anchors = 0, i, j;
+	int added = 0;
+
+	if (!dcp || !dcp_scaling_supported(dcp))
+		return 0;
+
+	scaling_mode = dcp_connector_scaling_mode(connector, dcp);
+	if (scaling_mode == DRM_MODE_SCALE_NONE)
+		return 0;
+
+	list_for_each_entry(m, &connector->probed_modes, head) {
+		bool pref = !!(m->type & DRM_MODE_TYPE_PREFERRED);
+		u64 area = (u64)m->hdisplay * m->vdisplay;
+
+		if (dcp_mode_valid(connector, m) != MODE_OK)
+			continue;
+		if (pref && !have_pref) {
+			anchor_w = m->hdisplay;
+			anchor_h = m->vdisplay;
+			best_area = area;
+			have_pref = true;
+		} else if (!have_pref && area > best_area) {
+			anchor_w = m->hdisplay;
+			anchor_h = m->vdisplay;
+			best_area = area;
+		}
+	}
+	if (!anchor_w || !anchor_h)
+		return 0;
+
+	list_for_each_entry(m, &connector->probed_modes, head) {
+		int vrefresh = drm_mode_vrefresh(m);
+		bool dup = false;
+
+		if (m->hdisplay != anchor_w || m->vdisplay != anchor_h ||
+		    vrefresh <= 0 || dcp_mode_valid(connector, m) != MODE_OK)
+			continue;
+		for (i = 0; i < nr_anchors; i++) {
+			if (drm_mode_vrefresh(anchors[i]) == vrefresh) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup && nr_anchors < ARRAY_SIZE(anchors))
+			anchors[nr_anchors++] = m;
+	}
+
+	if (!have_pref && nr_anchors) {
+		struct drm_display_mode *best_anchor = anchors[0];
+
+		for (i = 1; i < nr_anchors; i++) {
+			if (drm_mode_vrefresh(anchors[i]) >
+			    drm_mode_vrefresh(best_anchor))
+				best_anchor = anchors[i];
+		}
+		/* Prevent drm_mode_sort() from promoting a 2x virtual mode ahead of native. */
+		best_anchor->type |= DRM_MODE_TYPE_PREFERRED;
+	}
+
+	for (i = 0; i < nr_anchors; i++) {
+		const struct drm_display_mode *base = anchors[i];
+		struct dcp_scale_limits lim = dcp_scale_limits_for_mode(dcp, base);
+		struct dcp_scale_dims dims[DCP_SCALE_MAX_SYNTH_MODES];
+		int vrefresh = drm_mode_vrefresh(base);
+		unsigned int n;
+
+		n = dcp_scale_synth_hidpi_dims(base->hdisplay, base->vdisplay,
+					       scaling_mode, &lim, dims,
+					       ARRAY_SIZE(dims));
+		for (j = 0; j < n; j++) {
+			bool exists = false;
+
+			list_for_each_entry(m, &connector->probed_modes, head) {
+				if (m->hdisplay == dims[j].w &&
+				    m->vdisplay == dims[j].h &&
+				    drm_mode_vrefresh(m) == vrefresh &&
+				    dcp_mode_valid(connector, m) == MODE_OK) {
+					exists = true;
+					break;
+				}
+			}
+			if (exists)
+				continue;
+			if (!dcp_scale_build_mode(&synth, base,
+						  dims[j].w, dims[j].h))
+				continue;
+			mode = drm_mode_duplicate(connector->dev, &synth);
+			if (!mode)
+				return added;
+			drm_mode_set_name(mode);
+			drm_mode_probed_add(connector, mode);
+			added++;
+		}
+	}
+
+	return added;
+}
+
 /* The pixel clock of the J616s boot loader's panel mode. */
 #define DCP_DESKTOP_BOOT_PIXEL_CLOCK_KHZ	521065
 #define DCP_DESKTOP_TRIAL_MAX_CAND		2
@@ -4118,14 +4529,16 @@ static int dcp_desktop_modeset(struct apple_dcp *dcp,
 	const struct dcp_display_mode *matched;
 
 	if (d->trial_modeset_ok) {
+		const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
+
 		d->trial_modeset_ok = false;
 		/* The trial installed a VRR timing variable too (see the mode set). */
 		if (d->mode_live &&
-		    (matched = dcp_find_mode(dcp, &crtc_state->mode)) &&
+		    (matched = dcp_find_mode(dcp, phys)) &&
 		    matched->timing_mode_id == d->trial_timing_mode_id &&
 		    matched->color_mode_id == d->trial_color_mode_id) {
 			dev_dbg(dcp->dev, "keeping the takeover mode " DRM_MODE_FMT "\n",
-				DRM_MODE_ARG(&crtc_state->mode));
+				DRM_MODE_ARG(phys));
 			return 0;
 		}
 	}
@@ -4338,6 +4751,36 @@ dcp_crtc_connector_state(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	    dcp->connector->base.state->crtc == crtc)
 		conn_state = dcp->connector->base.state;
 	return conn_state;
+}
+
+static unsigned int dcp_active_scaling_mode(struct apple_dcp *dcp)
+{
+	struct apple_connector *conn;
+
+	if (!dcp)
+		return DRM_MODE_SCALE_NONE;
+	conn = READ_ONCE(dcp->connector);
+	if (conn && conn->base.scaling_mode_property)
+		return READ_ONCE(conn->scaling_mode);
+	return READ_ONCE(dcp->scaling_mode);
+}
+
+unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp,
+				     struct drm_crtc *crtc,
+				     struct drm_atomic_commit *commit)
+{
+	if (commit) {
+		struct drm_connector *conn;
+		struct drm_connector_state *conn_state;
+		int i;
+
+		for_each_new_connector_in_state(commit, conn, conn_state, i) {
+			if (conn_state->crtc == crtc &&
+			    conn->scaling_mode_property)
+				return conn_state->scaling_mode;
+		}
+	}
+	return dcp_active_scaling_mode(dcp);
 }
 
 /* The EOTF the compositor asks of the display on @crtc, an HDMI_EOTF_* value. */
@@ -4649,7 +5092,7 @@ int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			return 0;
 		return -EINVAL;
 	}
-	mode = dcp_find_mode(dcp, &crtc_state->mode);
+	mode = dcp_find_mode(dcp, dcp_crtc_phys_mode(crtc_state));
 	if (!mode)
 		return -EINVAL;
 	return dcp_select_color_mode(mode, &req, &selected);
@@ -4683,6 +5126,49 @@ bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *
 	       dcp_notch_twin_of(&fixed, mode, dcp->notch_rows);
 }
 
+/*
+ * Firmware 27 lists the ProMotion panel's fixed rates (60, 59.94, 50, 48 and
+ * 47.95 Hz, each "IsPromoted") with its 120 Hz timing: the set macOS offers.
+ * A mode set to one of them crashes the T6050 internal DCP (see
+ * dcp_mode_settable()), but the panel shows each swap on the first 240 Hz tick
+ * after it arrives (dcp_refresh_swap_paced()).  So such a rate is offered as a
+ * mode that keeps the DCP on the 120 Hz timing of its size, and the swaps are
+ * paced to the rate (iomfb_pace_hold()): 60 and 48 Hz are whole ticks, the
+ * others land on the nearest tick and keep their average.  Only while the
+ * panel runs that 120 Hz timing: a panel iBoot left at 60 Hz keeps just that.
+ */
+bool dcp_paced_rates(struct apple_dcp *dcp)
+{
+	u32 boot = READ_ONCE(dcp->boot_rate);
+
+	return dcp->hw.only_120hz_modes && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       (!boot || boot == 120) && dcp_has_panel(dcp);
+}
+
+static bool dcp_mode_is_promotion(const struct drm_display_mode *mode)
+{
+	return dcp_refresh_is_promotion((u32)drm_mode_vrefresh(mode) << 16);
+}
+
+/* The timing the DCP runs for @found: its own, or for a paced rate the 120 Hz one. */
+static const struct dcp_display_mode *
+dcp_paced_base(struct apple_dcp *dcp, const struct dcp_display_mode *modes,
+	       unsigned int count, const struct dcp_display_mode *found)
+{
+	unsigned int i;
+
+	if (!dcp_paced_rates(dcp) || dcp_mode_is_promotion(&found->mode))
+		return found;
+	for (i = 0; i < count; i++)
+		if (!modes[i].automatic_rgb8_quirk &&
+		    modes[i].mode.hdisplay == found->mode.hdisplay &&
+		    modes[i].mode.vdisplay == found->mode.vdisplay &&
+		    dcp_mode_is_promotion(&modes[i].mode))
+			return &modes[i];
+	/* No 120 Hz timing of its size: dcp_mode_settable() refuses it. */
+	return found;
+}
+
 static const struct dcp_display_mode *
 dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 {
@@ -4697,7 +5183,7 @@ dcp_find_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode)
 				   DRM_MODE_MATCH_TIMINGS |
 					   DRM_MODE_MATCH_CLOCK)) {
 			if (!modes[i].automatic_rgb8_quirk)
-				return &modes[i];
+				return dcp_paced_base(dcp, modes, count, &modes[i]);
 			mutex_lock(&dcp->hpd_mutex);
 			mutex_lock(&dcp->dcpavserv.lock);
 			spin_lock_irqsave(&dcp->metadata.lock, flags);
@@ -4727,6 +5213,31 @@ bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
 	return true;
 }
 
+/* Two modes the DCP runs as one timing: paced rates of the same size. */
+bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
+		       const struct drm_display_mode *new)
+{
+	const struct dcp_display_mode *a, *b;
+
+	if (!dcp_paced_rates(dcp))
+		return false;
+	a = dcp_find_mode(dcp, old);
+	b = dcp_find_mode(dcp, new);
+	return a && a == b;
+}
+
+/* A paced rate's frame time in ns, 0 for a mode the swaps need no pacing for. */
+static u32 dcp_pace_ns(struct apple_dcp *dcp, const struct drm_crtc_state *state)
+{
+	const struct drm_display_mode *mode = &state->mode;
+
+	if (!state->active || state->vrr_enabled || !dcp_paced_rates(dcp) ||
+	    mode->clock <= 0 || !mode->htotal || !mode->vtotal ||
+	    dcp_mode_is_promotion(mode))
+		return 0;
+	return div_u64((u64)mode->htotal * mode->vtotal * 1000000ULL, mode->clock);
+}
+
 /*
  * H17P keeps the mode the bootloader programmed and never sends
  * set_digital_out_mode (see DCP_INHERIT_BOOT_MODE in iomfb_template.c), so a
@@ -4752,11 +5263,13 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
 	 * DCPs crash on a mode set away from the timing iBoot left the panel
 	 * at: 120 -> 60 Hz, and 60 -> 120 Hz when macOS left it at 60 Hz.
 	 * Offer only the rate the firmware reported at start
-	 * (dcp_rtk_syslog_boot_rate()), 120 Hz when it reported none.
+	 * (dcp_rtk_syslog_boot_rate()), 120 Hz when it reported none.  A paced
+	 * rate runs that timing (dcp_paced_rates()): dcp_find_mode() gave its
+	 * 120 Hz entry.
 	 */
 	if (dcp->hw.only_120hz_modes &&
 	    dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    drm_mode_vrefresh(mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
+	    drm_mode_vrefresh(&dcp_mode->mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
 		return false;
 
 	return true;
@@ -4811,6 +5324,240 @@ static bool dcp_ext_mode_needs_unclocked_dsc(struct apple_dcp *dcp,
 	return dcp_mode && !dcp_mode_has_dsc_free_sdr(dcp_mode);
 }
 
+static bool dcp_phys_mode_admissible(struct apple_dcp *dcp,
+				     const struct dcp_display_mode *cand)
+{
+	if (dcp->fw_compat == DCP_FIRMWARE_H17P && !dcp_is_ext26(dcp) &&
+	    dcp->hw.iomfb_method_profile != DCP_IOMFB_METHODS_H17P_EXTERNAL &&
+	    !(cand->mode.type & DRM_MODE_TYPE_PREFERRED))
+		return false;
+
+	if (dcp->hw.only_120hz_modes && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	    drm_mode_vrefresh(&cand->mode) != (READ_ONCE(dcp->boot_rate) ?: 120))
+		return false;
+
+	if (dcp_peer_mode_limited_v27(dcp, cand->mode.clock))
+		return false;
+
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->num_firmware_clocks &&
+	    dcp->firmware_clocks && dcp->firmware_clocks[0].clk &&
+	    dcp->fixed_connector_type != DRM_MODE_CONNECTOR_eDP) {
+		unsigned long rate = clk_get_rate(dcp->firmware_clocks[0].clk);
+
+		if (dcp_provider_clock_limits(cand->mode.clock, rate,
+					      READ_ONCE(dcp->pmp_display_acked)))
+			return false;
+	}
+
+	if (dcp_ext_unclocked(dcp) && !dcp_mode_has_dsc_free_sdr(cand))
+		return false;
+
+	if (cand->automatic_rgb8_quirk) {
+		unsigned long flags;
+		bool eligible;
+
+		mutex_lock(&dcp->hpd_mutex);
+		mutex_lock(&dcp->dcpavserv.lock);
+		spin_lock_irqsave(&dcp->metadata.lock, flags);
+		eligible = dcp_exception_mode_current_locked(dcp, cand);
+		spin_unlock_irqrestore(&dcp->metadata.lock, flags);
+		mutex_unlock(&dcp->dcpavserv.lock);
+		mutex_unlock(&dcp->hpd_mutex);
+		if (!eligible)
+			return false;
+	}
+
+	return true;
+}
+
+struct dcp_scale_cand {
+	bool exact_vrefresh;
+	bool fills_phys;
+	bool notch_match;
+	bool preferred;
+	bool native_dims;
+	u64 area;
+};
+
+static bool dcp_scale_cand_better(const struct dcp_scale_cand *a,
+				  const struct dcp_scale_cand *b,
+				  bool internal)
+{
+	if (a->exact_vrefresh != b->exact_vrefresh)
+		return a->exact_vrefresh;
+	if (internal) {
+		if (a->fills_phys != b->fills_phys)
+			return a->fills_phys;
+		if (a->notch_match != b->notch_match)
+			return a->notch_match;
+		if (a->preferred != b->preferred)
+			return a->preferred;
+		return a->area > b->area;
+	}
+	if (a->preferred != b->preferred)
+		return a->preferred;
+	if (a->native_dims != b->native_dims)
+		return a->native_dims;
+	if (a->area != b->area)
+		return a->area > b->area;
+	return a->fills_phys && !b->fills_phys;
+}
+
+bool dcp_resolve_phys_mode_for_notch(struct apple_dcp *dcp,
+				     const struct drm_display_mode *mode,
+				     unsigned int scaling_mode,
+				     enum dcp_notch_policy notch_policy,
+				     struct drm_display_mode *out_phys)
+{
+	const struct dcp_display_mode *exact, *modes, *best = NULL;
+	struct dcp_scale_cand best_score = {};
+	enum dcp_notch_policy effective;
+	bool internal, notch_dyn, notch_free_pref;
+	unsigned int count, i;
+	int target_vrefresh, pref_w = 0, pref_h = 0;
+
+	if (!dcp || !mode || !mode->hdisplay || !mode->vdisplay)
+		return false;
+
+	internal = dcp_has_panel(dcp);
+	modes = dcp_modes_snapshot(dcp, NULL, &count);
+	if (!internal) {
+		u64 best_area = 0;
+		bool have_pref = false;
+
+		for (i = 0; i < count; i++) {
+			bool pref;
+			u64 area;
+
+			if (!dcp_phys_mode_admissible(dcp, &modes[i]))
+				continue;
+			pref = !!(modes[i].mode.type & DRM_MODE_TYPE_PREFERRED);
+			area = (u64)modes[i].mode.hdisplay * modes[i].mode.vdisplay;
+			if (pref && !have_pref) {
+				pref_w = modes[i].mode.hdisplay;
+				pref_h = modes[i].mode.vdisplay;
+				best_area = area;
+				have_pref = true;
+			} else if (!have_pref && area > best_area) {
+				pref_w = modes[i].mode.hdisplay;
+				pref_h = modes[i].mode.vdisplay;
+				best_area = area;
+			}
+		}
+	}
+
+	exact = dcp_find_mode(dcp, mode);
+	if (exact) {
+		u64 exact_area = (u64)exact->mode.hdisplay * exact->mode.vdisplay;
+		u64 pref_area = (u64)pref_w * pref_h;
+
+		if (!dcp_phys_mode_admissible(dcp, exact))
+			return false;
+		/*
+		 * Never downgrade an exact admissible external timing to a
+		 * smaller or non-native resolution; only upscale a smaller
+		 * exact mode onto a strictly larger preferred native timing.
+		 */
+		if (scaling_mode == DRM_MODE_SCALE_NONE ||
+		    !dcp_scaling_supported(dcp) || internal ||
+		    (exact->mode.type & DRM_MODE_TYPE_PREFERRED) ||
+		    !pref_w || exact_area >= pref_area) {
+			if (out_phys)
+				*out_phys = exact->mode;
+			return true;
+		}
+	}
+
+	target_vrefresh = drm_mode_vrefresh(mode);
+	if (scaling_mode == DRM_MODE_SCALE_NONE || !dcp_scaling_supported(dcp) ||
+	    mode->clock <= 0 || target_vrefresh <= 0)
+		return false;
+
+	effective = dcp_notch_effective(notch_policy,
+					READ_ONCE(dcp->notch_owned));
+	notch_dyn = dcp->notch_rows && dcp_notch_dynamic(dcp);
+	notch_free_pref = notch_dyn && dcp_notch_free_only(effective, true);
+
+	for (i = 0; i < count; i++) {
+		const struct dcp_display_mode *cand = &modes[i];
+		const struct dcp_display_mode *phys;
+		struct dcp_scale_limits lim;
+		struct dcp_scale_viewport vp;
+		struct dcp_rect src, dst;
+		struct dcp_scale_cand score;
+		bool native_dims;
+		int cand_vrefresh;
+
+		cand_vrefresh = drm_mode_vrefresh(&cand->mode);
+		if (cand_vrefresh <= 0 ||
+		    abs(cand_vrefresh - target_vrefresh) > 1)
+			continue;
+
+		phys = dcp_paced_base(dcp, modes, count, cand);
+		native_dims = pref_w && phys->mode.hdisplay == pref_w &&
+			      phys->mode.vdisplay == pref_h;
+		/* When upscaling a smaller exact external mode, target only native dims. */
+		if (exact && !internal && !native_dims)
+			continue;
+		if (notch_free_pref && !phys->notch_free && phys->notch_twin)
+			continue;
+
+		lim = dcp_scale_limits_for_mode(dcp, &phys->mode);
+		if (dcp_scale_compute_viewport(mode->hdisplay, mode->vdisplay,
+					       phys->mode.hdisplay,
+					       phys->mode.vdisplay,
+					       scaling_mode, &vp))
+			continue;
+		src = (struct dcp_rect){ .w = mode->hdisplay, .h = mode->vdisplay };
+		dst = (struct dcp_rect){ .x = vp.x, .y = vp.y, .w = vp.w, .h = vp.h };
+		if (dcp_scale_validate_hw_rect(&src, &dst, phys->mode.hdisplay,
+					       phys->mode.vdisplay, &lim))
+			continue;
+		if (!dcp_phys_mode_admissible(dcp, phys))
+			continue;
+
+		score = (struct dcp_scale_cand){
+			.exact_vrefresh = cand_vrefresh == target_vrefresh,
+			.fills_phys = vp.w == phys->mode.hdisplay &&
+				      vp.h == phys->mode.vdisplay,
+			.notch_match = !notch_dyn ||
+				       (!phys->notch_free && !phys->notch_twin) ||
+				       phys->notch_free == notch_free_pref,
+			.preferred = !!(phys->mode.type & DRM_MODE_TYPE_PREFERRED),
+			.native_dims = native_dims,
+			.area = (u64)phys->mode.hdisplay * phys->mode.vdisplay,
+		};
+		if (!best || dcp_scale_cand_better(&score, &best_score, internal)) {
+			best = phys;
+			best_score = score;
+		}
+	}
+
+	if (!best) {
+		if (exact) {
+			if (out_phys)
+				*out_phys = exact->mode;
+			return true;
+		}
+		return false;
+	}
+	if (out_phys)
+		*out_phys = best->mode;
+	return true;
+}
+
+bool dcp_resolve_phys_mode(struct apple_dcp *dcp,
+			   const struct drm_display_mode *mode,
+			   unsigned int scaling_mode,
+			   struct drm_display_mode *out_phys)
+{
+	if (!dcp)
+		return false;
+	return dcp_resolve_phys_mode_for_notch(dcp, mode, scaling_mode,
+					       READ_ONCE(dcp->notch_policy),
+					       out_phys);
+}
+
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 				    const struct drm_display_mode *mode)
 {
@@ -4832,17 +5579,27 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	scoped_guard(mutex, &dcp->modes_lock)
 		if (!dcp_modes_for_connector(dcp, apple_connector))
 			return MODE_BAD;
-	/*
-	 * A mode only a pair drives is not offered while the platform limit
-	 * leaves this display no pair; dcp_peer_limit_update_v27() has the
-	 * connector probed again when that changes.
-	 */
-	if (dcp_peer_mode_limited_v27(dcp, mode->clock))
-		return MODE_CLOCK_HIGH;
-	if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
-	    dcp_ext_mode_needs_unclocked_dsc(dcp, mode))
-		return MODE_CLOCK_HIGH;
-	return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
+	if (dcp_find_mode(dcp, mode)) {
+		/*
+		 * A mode only a pair drives is not offered while the platform limit
+		 * leaves this display no pair; dcp_peer_limit_update_v27() has the
+		 * connector probed again when that changes.
+		 */
+		if (dcp_peer_mode_limited_v27(dcp, mode->clock))
+			return MODE_CLOCK_HIGH;
+		if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
+		    dcp_ext_mode_needs_unclocked_dsc(dcp, mode))
+			return MODE_CLOCK_HIGH;
+		return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
+	}
+	if (connector->scaling_mode_property && dcp_scaling_supported(dcp)) {
+		unsigned int scaling_mode = dcp_connector_scaling_mode(connector, dcp);
+
+		if (scaling_mode != DRM_MODE_SCALE_NONE &&
+		    dcp_resolve_phys_mode(dcp, mode, scaling_mode, NULL))
+			return MODE_OK;
+	}
+	return MODE_BAD;
 }
 
 /*
@@ -5105,14 +5862,38 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 		return !iomfb_m4_get_mode(dcp, &fixed) && dcp_notch_mode_known(dcp, mode);
 	}
 
+	if (adjusted_mode && adjusted_mode->hdisplay &&
+	    adjusted_mode->vdisplay) {
+		const struct dcp_display_mode *adj =
+			dcp_find_mode(dcp, adjusted_mode);
+
+		if (adj && (dcp_scaling_supported(dcp) ?
+			    dcp_phys_mode_admissible(dcp, adj) :
+			    dcp_mode_settable(dcp, adjusted_mode)))
+			return true;
+	}
+
 	/*
-	 * TODO: support synthesized modes through scaling
-	 *
 	 * A pipeline whose Type-C routes follow their CRTC may be given a
-	 * display that another pipeline still drives: dcp_crtc_atomic_check()
-	 * checks the mode against that one.
+	 * display that another pipeline still drives: apple_encoder_atomic_check()
+	 * already resolved adjusted_mode from the owner's catalog and
+	 * dcp_crtc_atomic_check() checks it against that pipeline.
 	 */
-	return dcp_mode_settable(dcp, mode) || dcp_typec_follows_crtc(dcp);
+	if (dcp_typec_follows_crtc(dcp))
+		return true;
+
+	{
+		struct drm_display_mode phys;
+
+		if (dcp_resolve_phys_mode(dcp, mode,
+					  dcp_active_scaling_mode(dcp), &phys)) {
+			if (adjusted_mode)
+				drm_mode_copy(adjusted_mode, &phys);
+			return true;
+		}
+	}
+
+	return false;
 }
 
 
@@ -5131,6 +5912,7 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc,
 				    struct drm_atomic_commit *commit)
 {
+	const struct drm_display_mode *phys;
 	struct drm_crtc_state *cs;
 
 	if (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
@@ -5139,11 +5921,14 @@ static void dcp_desktop_ext_repower(struct apple_dcp *dcp, struct drm_crtc *crtc
 	    !READ_ONCE(dcp->connector->connected))
 		return;
 	cs = drm_atomic_get_new_crtc_state(commit, crtc);
-	if (!cs || !cs->active || !cs->mode.hdisplay)
+	if (!cs || !cs->active)
 		return;
-	if (!dcp_mode_settable(dcp, &cs->mode)) {
+	phys = dcp_crtc_phys_mode(cs);
+	if (!phys->hdisplay)
+		return;
+	if (!dcp_mode_settable(dcp, phys)) {
 		dev_dbg(dcp->dev, "external pipe stays off until " DRM_MODE_FMT " is listed\n",
-			DRM_MODE_ARG(&cs->mode));
+			DRM_MODE_ARG(phys));
 		return;
 	}
 	dev_dbg(dcp->dev, "re-powering the external pipe of an active CRTC\n");
@@ -5463,7 +6248,7 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp)
 			return false;
 		}
 	}
-	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0 || iomfb_v27_opaque_x_id(dcp))
 		atomic_cmpxchg(&dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_WAITING,
 			       IOMFB_OPAQUE_X_NEEDED);
 	iomfb_scanout_complete_h17p(dcp);
@@ -5953,6 +6738,7 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			       struct drm_atomic_commit *state)
 {
 	struct iomfb_atomic_transaction *atomic;
+	struct drm_crtc_state *crtc_state;
 	int ret;
 
 	if (READ_ONCE(dcp->iomfb.presentation_paused) ||
@@ -5969,6 +6755,8 @@ static void iomfb_queue_atomic(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	atomic->state = drm_atomic_commit_get(state);
 	atomic->crtc = crtc;
 	atomic->dcp = dcp;
+	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	atomic->transaction.pace_ns = crtc_state ? dcp_pace_ns(dcp, crtc_state) : 0;
 	ret = iomfb_queue_admit(dcp, &atomic->transaction,
 				iomfb_commit_starts_direct(state));
 	if (!ret)

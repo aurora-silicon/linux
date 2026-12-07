@@ -107,8 +107,10 @@ void apple_sleep_display_quiesced(struct device *dev, bool quiesced);
 int apple_sleep_display_v27_power_ready(struct device *dev);
 /* T6050: the internal display's power words around its coprocessor's restart after a wake. */
 int apple_sleep_m5_display_power(bool on);
+int apple_sleep_m5_display_pmc(struct device *dev, bool on);
 /* T6050: one external display coprocessor's, by its device. */
 int apple_sleep_m5_dispext_power(struct device *dev, bool on);
+bool apple_sleep_m5_dispext_power_ready(struct device *dev);
 
 /*
  * A coprocessor that can't be stopped until a sleep is certain, and can't be
@@ -174,6 +176,8 @@ void apple_sleep_enclave_unregister(struct device *dev);
 
 /* Its driver has quiesced it for that last step, or has taken it back. */
 void apple_sleep_coproc_set_ready(struct device *dev, bool ready);
+/* Already stopped and powered down (e.g. runtime-suspended): skip commit MMIO. */
+void apple_sleep_coproc_set_quiesced(struct device *dev);
 void apple_sleep_coproc_set_early(struct device *dev);
 
 /* Whether the last step stopped it: after a refused sleep, false means it still runs. */
@@ -410,7 +414,9 @@ static inline int apple_sleep_display_v27_power_ready(struct device *dev)
 }
 
 static inline int apple_sleep_m5_display_power(bool on) { return -ENODEV; }
+static inline int apple_sleep_m5_display_pmc(struct device *dev, bool on) { return -ENODEV; }
 static inline int apple_sleep_m5_dispext_power(struct device *dev, bool on) { return -ENODEV; }
+static inline bool apple_sleep_m5_dispext_power_ready(struct device *dev) { return false; }
 
 static inline int apple_sleep_coproc_register_first(struct device *dev,
 						    int (*last_stop)(void *data), void *data)
@@ -454,6 +460,10 @@ static inline void apple_sleep_coproc_set_early(struct device *dev)
 }
 
 static inline void apple_sleep_coproc_set_ready(struct device *dev, bool ready)
+{
+}
+
+static inline void apple_sleep_coproc_set_quiesced(struct device *dev)
 {
 }
 

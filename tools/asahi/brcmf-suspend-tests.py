@@ -49,6 +49,7 @@ enum { IRQ_NONE, IRQ_HANDLED, IRQ_WAKE_THREAD };
 #define brcmf_info(...) ((void)0)
 #define brcmf_err(...) ((void)0)
 #define __brcmf_err(...) ((void)0)
+#define dev_info(d, ...) ((void)(d))
 #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
 #define BRCMF_MAX_IFS 4
@@ -72,13 +73,14 @@ struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct brcmf_pub *drvr; struct
 struct device { void *data; };
 struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short device; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
+ bool reset_wanted;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
  bool irq_allocated, unmasked, d3_suspended, have_msi;
  int state, mbdata_resp_wait; void *ci; struct pci_dev *pdev;
  struct { int intmask, mailboxmask, mailboxint; } *reginfo; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
 struct brcmf_bus { enum brcmf_bus_state state; struct brcmf_pub *drvr; bool wowl_transport, wowl_wake;
- bool wowl_s2idle_only;
+ bool wowl_s2idle_only, dark_held;
  struct { struct pcie_priv *pcie; } bus_priv; };
 struct brcmf_proto { void *pd; };
 struct brcmf_pub { struct brcmf_bus *bus_if; struct brcmf_if *iflist[BRCMF_MAX_IFS];
@@ -216,9 +218,12 @@ static int apple_radio_sleep_endpoint_prepare(struct device *d,void (*finish)(st
 static int apple_radio_sleep_endpoint_suspended(struct device *d) {(void)d;return 0;}
 static int apple_radio_sleep_endpoint_resume(struct device *d) {(void)d;return 0;}
 static void apple_radio_sleep_endpoint_resumed(struct device *d,int r) {(void)d;resumed_calls++;last_resumed_err=r;}
-/* Only a sleep that owns the radio gets to these. */
+/* Only a sleep that owns the radio gets to this callback. */
 static void brcmf_pcie_sleep_finish(struct device *d) {(void)d;abort();}
-static void brcmf_bus_cancel_reset_work(struct brcmf_bus *b) {(void)b;abort();}
+static void brcmf_bus_cancel_reset_work(struct brcmf_bus *b) {(void)b;}
+static void brcmf_bus_allow_reset_work(struct brcmf_bus *b) {(void)b;}
+static void brcmf_bus_schedule_reset(struct brcmf_bus *b) {(void)b;}
+static bool pm_dark_wake(void) {return false;}
 static int brcmf_pcie_pm_leave_D3(struct device *dev);
 '''
 
@@ -317,6 +322,7 @@ static void reset(void) {
  cfg.pub=&pub;cfg.wiphy=&wiphy;wiphy.cfg=&cfg;vif_up=true;device.data=&bus;devinfo.pdev=&pdev;
  static typeof(*devinfo.reginfo) regs;devinfo.reginfo=&regs;
  devinfo.state=BRCMFMAC_PCIE_STATE_UP;devinfo.intr=devinfo.ready=devinfo.timer=true;
+ devinfo.setup_complete=true;
  devinfo.irq_allocated=devinfo.unmasked=devinfo.have_msi=true;irq_depth=0;kicks=0;pdev.device=0;
  sync_irqs=bar_reads=resumed_calls=0;last_resumed_err=0;device_present=true;sleep_owned=false;
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
@@ -673,7 +679,8 @@ def main():
         'core': ['brcmf_txflowblock_if', 'brcmf_bus_change_state'],
         'msgbuf': ['brcmf_msgbuf_flowring_worker', 'brcmf_msgbuf_txflow_worker',
                    'brcmf_msgbuf_suspend', 'brcmf_msgbuf_resume'],
-        'pcie': ['brcmf_pcie_quick_check_isr', 'brcmf_pcie_wowl_wake', 'brcmf_pcie_wowl_sleep',
+        'pcie': ['brcmf_pcie_quick_check_isr', 'brcmf_pcie_unblock_reset',
+                 'brcmf_pcie_reprobe', 'brcmf_pcie_wowl_wake', 'brcmf_pcie_wowl_sleep',
                  'brcmf_pcie_s2idle_sleep', 'brcmf_pcie_pm_prepare', 'brcmf_pcie_pm_complete',
                  'brcmf_pcie_pm_enter_D3', 'brcmf_pcie_pm_leave_D3'],
     }

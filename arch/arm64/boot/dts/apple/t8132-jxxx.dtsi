@@ -184,6 +184,7 @@
 
 	smc_hwmon: hwmon {
 		compatible = "apple,smc-hwmon";
+		#thermal-sensor-cells = <1>;
 		/*
 		 * The CPU die sensors of the M4. The SMC reports each in a key
 		 * triplet; the middle key is listed, as on M3: under load it

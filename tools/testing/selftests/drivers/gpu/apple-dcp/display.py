@@ -137,6 +137,7 @@ typedef int64_t ktime_t;
 #define IOMFB_SET_BACKGROUND BIT(31)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define DCP_FW_VERSION(x, y, z) (((x) << 16) | ((y) << 8) | (z))
 #define DCP_FW_DESKTOP (1 << 24)
 #define DCP_FW_VERSION_DESKTOP(x, y, z) (DCP_FW_VERSION(x, y, z) | DCP_FW_DESKTOP)
@@ -189,6 +190,7 @@ struct apple_dcp {
         bool has_surf;
     } camera_ind;
     struct { int iomfb_method_profile; } hw;
+    struct { ktime_t last_complete; } iomfb;
     struct { struct drm_crtc base; } *crtc;
     struct dcp_swap_submit_req_test swap_req;
     struct {
@@ -985,7 +987,7 @@ int main(void) {
     state.present_id=43;state.present_pending=true;
     dcp_swap_watchdog(&d.swap_watchdog_wq.work);
     assert(state.vrr_failed && !d.vrr_enabled && !state.present_pending);
-    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1);
+    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1 && ind_aborts);
     assert(!dcp_desktop_present_complete(&d,43));
     /* A late completion cannot finish the new fixed-refresh present. */
     state.present_id=44;state.present_pending=true;
@@ -1649,6 +1651,41 @@ int main(void)
     assert(dcp_select_color_mode(&pq_only, &req, &out) == -EINVAL);
     req.allow_hdr = true;
     assert(dcp_select_color_mode(&pq_only, &req, &out) == -EINVAL);
+
+    /* Clockless T6050 external engine (no_dsc): default/12-bpc PQ falls through
+     * to uncompressed PQ when cached mode->pq needs DSC, and modeset fallback
+     * never picks a DSC-required PQ or SDR element. */
+    struct dcp_display_mode nodsc_pq = {
+        .color_mode_id = 88, .color_mode_dsc = true, .sdr_usable = true,
+        .sdr_rgb = { .score = 100, .id = 88, .eotf = DCP_EOTF_SDR_GAMMA,
+                     .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_SRGB,
+                     .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+        .sdr_444 = { .score = -1 }, .sdr = { .score = -1 }, .best = { .score = -1 },
+        .pq = { .score = 100, .id = 113, .eotf = DCP_EOTF_ST_2084,
+                .format = DCP_COLOR_FORMAT_RGB, .colorimetry = DCP_COLORIMETRY_BT2020_RGB,
+                .range = DCP_COLOR_YCBCR_RANGE_FULL, .depth = 10 },
+        .pq_dsc = true,
+    };
+    add_entry(&nodsc_pq, 88, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_DSC);
+    add_entry(&nodsc_pq, 83, DCP_EOTF_SDR_GAMMA, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_SRGB, DCP_COLOR_YCBCR_RANGE_FULL, 8, 0);
+    add_entry(&nodsc_pq, 113, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_RGB, DCP_COLORIMETRY_BT2020_RGB, DCP_COLOR_YCBCR_RANGE_FULL, 10, DCP_COLOR_FLAG_DSC);
+    add_entry(&nodsc_pq, 105, DCP_EOTF_ST_2084, DCP_COLOR_FORMAT_YCBCR422, DCP_COLORIMETRY_BT2020_YCC, DCP_COLOR_YCBCR_RANGE_LIMITED, 10, 0);
+    req = (struct dcp_color_request){ .eotf = HDMI_EOTF_SMPTE_ST2084,
+        .colorspace = DRM_MODE_COLORIMETRY_BT2020_RGB, .max_bpc = 12,
+        .allow_hdr = true, .allow_dsc = true, .no_dsc = true };
+    assert(!dcp_select_color_mode(&nodsc_pq, &req, &out) && out.id == 105);
+    req.max_bpc = 0;
+    assert(!dcp_select_color_mode(&nodsc_pq, &req, &out) && out.id == 105);
+    nodsc_pq.colors[3].flags |= DCP_COLOR_FLAG_DSC;
+    assert(dcp_select_color_mode(&nodsc_pq, &req, &out) == -EINVAL);
+    const struct dcp_color_mode *resolved = NULL;
+    assert(dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out, &resolved) == 0);
+    assert(resolved && resolved->id == 83 && nodsc_pq.color_mode_id == 83);
+    nodsc_pq.color_mode_id = 88;
+    nodsc_pq.colors[1].flags |= DCP_COLOR_FLAG_DSC;
+    assert(dcp_select_color_mode(&nodsc_pq, &req, &out) == -EINVAL);
+    assert(dcp_resolve_modeset_color(&nodsc_pq, &req, true, &out, &resolved) == -EINVAL);
+    assert(resolved == NULL);
 
     puts("PASS: colour mode selection across RGB/YCbCr 444/422/420, 8/10/12 bpc, Full/Limited, wide gamut, PQ/HLG, and -EINVAL rejection");
     return 0;

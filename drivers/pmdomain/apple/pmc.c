@@ -171,6 +171,10 @@ struct apple_pmc {
 
 /**
  * struct apple_pmc_domain - a power domain provided by the PMC
+ * @genpd: generic power domain registered with the PM core
+ * @pmc: parent PMC instance
+ * @np: device tree node describing this domain
+ * @list: entry on @pmc's domains list
  * @agent: dynamic voter agent the domain enables (not for a floor)
  * @floor: the domain is a rail floor held through the AP's agent
  * @rail: with @floor, the rail
@@ -184,8 +188,12 @@ struct apple_pmc {
  * @boost_bit: with @interface, the bit in the boost interface enable word
  * @consumer_switched: with @interface, not a genpd domain: its consumer clears
  *	and restores its bits (apple_pmc_interface_consumer_off())
- * @consumer_off: with @consumer_switched, cleared by its consumer, and the
- *	bits it had then (@consumer_bwr, @consumer_boost); protected by pmc->lock
+ * @consumer_off: with @consumer_switched, cleared by its consumer; protected
+ *	by pmc->lock
+ * @consumer_bwr: with @consumer_switched, saved BWR enable bit when cleared by
+ *	its consumer; protected by pmc->lock
+ * @consumer_boost: with @consumer_switched, saved boost enable bit when
+ *	cleared by its consumer; protected by pmc->lock
  * @has_dvmr: with @interface, participates in T8132 PMC DVMR tracking
  * @dvmr_bit: with @has_dvmr, the agent bit in the DVMR control word
  * @dvmr_on: with @has_dvmr, whether this display pipe is active in DVMR;
@@ -193,6 +201,7 @@ struct apple_pmc {
  * @disp0_bwr: with @consumer_switched, BWR enable bit was set by probe and
  *	must be restored across deep sleep when not @consumer_off; protected
  *	by pmc->lock
+ * @provider: whether an OF genpd provider was registered for @np
  */
 struct apple_pmc_domain {
 	struct generic_pm_domain genpd;
@@ -1550,10 +1559,9 @@ static int apple_pmc_domain_add(struct apple_pmc *pmc, struct device_node *np)
 {
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
-	struct of_phandle_args parent;
 	const char *label;
 	u32 agent;
-	int i, ret;
+	int ret;
 
 	ret = of_property_read_u32(np, "reg", &agent);
 	if (ret)
@@ -1598,23 +1606,11 @@ static int apple_pmc_domain_add(struct apple_pmc *pmc, struct device_node *np)
 	}
 	list_add_tail(&dom->list, &pmc->domains);
 
-	ret = of_genpd_add_provider_simple(np, &dom->genpd);
+	ret = of_genpd_add_subdomains(np, &dom->genpd);
 	if (ret)
-		return dev_err_probe(dev, ret, "%pOF: provider failed\n", np);
-	dom->provider = true;
-
-	for (i = 0; !of_parse_phandle_with_args(np, "power-domains",
-						"#power-domain-cells", i,
-						&parent); i++) {
-		struct of_phandle_args child = { .np = np };
-
-		ret = of_genpd_add_subdomain(&parent, &child);
-		of_node_put(parent.np);
-		if (ret)
-			return dev_err_probe(dev, ret,
-					     "%pOF: failed to join parent domain\n",
-					     np);
-	}
+		return dev_err_probe(dev, ret,
+				     "%pOF: failed to join parent domain\n",
+				     np);
 
 	return 0;
 }
@@ -1628,10 +1624,9 @@ static int apple_pmc_cluster_add(struct apple_pmc *pmc, struct device_node *np)
 {
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
-	struct of_phandle_args parent;
 	const char *label;
 	u32 bit;
-	int i, ret;
+	int ret;
 
 	if (!pmc->clusters)
 		return dev_err_probe(dev, -EINVAL, "%pOF: no clusters region\n", np);
@@ -1667,23 +1662,11 @@ static int apple_pmc_cluster_add(struct apple_pmc *pmc, struct device_node *np)
 	}
 	list_add_tail(&dom->list, &pmc->domains);
 
-	ret = of_genpd_add_provider_simple(np, &dom->genpd);
+	ret = of_genpd_add_subdomains(np, &dom->genpd);
 	if (ret)
-		return dev_err_probe(dev, ret, "%pOF: provider failed\n", np);
-	dom->provider = true;
-
-	for (i = 0; !of_parse_phandle_with_args(np, "power-domains",
-						"#power-domain-cells", i,
-						&parent); i++) {
-		struct of_phandle_args child = { .np = np };
-
-		ret = of_genpd_add_subdomain(&parent, &child);
-		of_node_put(parent.np);
-		if (ret)
-			return dev_err_probe(dev, ret,
-					     "%pOF: failed to join parent domain\n",
-					     np);
-	}
+		return dev_err_probe(dev, ret,
+				     "%pOF: failed to join parent domain\n",
+				     np);
 
 	return 0;
 }
@@ -1721,11 +1704,10 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
 	const struct apple_pmc_hw *hw = pmc->hw;
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
-	struct of_phandle_args parent;
 	const char *label;
 	u32 bwr, boost, dvmr = 0;
 	bool has_dvmr = false;
-	int i, ret;
+	int ret;
 
 	if (!hw->bwr_enable || !hw->boost_enable)
 		return dev_err_probe(dev, -EINVAL,
@@ -1794,23 +1776,11 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
 	if (dom->has_dvmr)
 		pmc->dvmr_bits |= BIT(dom->dvmr_bit);
 
-	ret = of_genpd_add_provider_simple(np, &dom->genpd);
+	ret = of_genpd_add_subdomains(np, &dom->genpd);
 	if (ret)
-		return dev_err_probe(dev, ret, "%pOF: provider failed\n", np);
-	dom->provider = true;
-
-	for (i = 0; !of_parse_phandle_with_args(np, "power-domains",
-						"#power-domain-cells", i,
-						&parent); i++) {
-		struct of_phandle_args child = { .np = np };
-
-		ret = of_genpd_add_subdomain(&parent, &child);
-		of_node_put(parent.np);
-		if (ret)
-			return dev_err_probe(dev, ret,
-					     "%pOF: failed to join parent domain\n",
-					     np);
-	}
+		return dev_err_probe(dev, ret,
+				     "%pOF: failed to join parent domain\n",
+				     np);
 
 	return 0;
 }
@@ -1867,11 +1837,6 @@ static int apple_pmc_floor_add(struct apple_pmc *pmc, struct device_node *np)
 		return dev_err_probe(dev, ret, "%pOF: genpd init failed\n", np);
 	}
 	list_add_tail(&dom->list, &pmc->domains);
-
-	ret = of_genpd_add_provider_simple(np, &dom->genpd);
-	if (ret)
-		return dev_err_probe(dev, ret, "%pOF: provider failed\n", np);
-	dom->provider = true;
 	pmc->floor_rails |= BIT(rail);
 
 	return 0;
@@ -1977,6 +1942,7 @@ static int apple_pmc_probe(struct platform_device *pdev)
 	struct device_node *np = dev->of_node;
 	u32 agents[APPLE_PMC_MAX_AGENTS];
 	struct device_node *child;
+	struct apple_pmc_domain *dom;
 	struct apple_pmc *pmc;
 	unsigned int rail;
 	int count, i, ret;
@@ -2154,6 +2120,16 @@ static int apple_pmc_probe(struct platform_device *pdev)
 			of_node_put(child);
 			return ret;
 		}
+	}
+
+	list_for_each_entry(dom, &pmc->domains, list) {
+		if (dom->consumer_switched)
+			continue;
+		ret = of_genpd_add_provider_simple(dom->np, &dom->genpd);
+		if (ret)
+			return dev_err_probe(dev, ret, "%pOF: provider failed\n",
+					     dom->np);
+		dom->provider = true;
 	}
 
 	ret = apple_pmc_disp0_init_bwr(pmc);

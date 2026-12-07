@@ -428,6 +428,18 @@
 			#gpio-cells = <2>;
 		};
 
+		/*
+		 * Stockholm NFC VEN is SMC GPIO gp03 with output template
+		 * 0x00800000, from the function-enable property of
+		 * /arm-io/aop-spmi1/stockholm-spmi/stockholm on every T602x board.
+		 */
+		smc_gpio_low: gpio-low {
+			compatible = "apple,smc-low-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			apple,output-templates = <3 0x00800000>;
+		};
+
 		smc_reboot: reboot {
 			compatible = "apple,smc-reboot";
 			nvmem-cells = <&shutdown_flag>, <&boot_stage>,
@@ -756,7 +768,11 @@
 		resets = <&ps_disp0_cpu0>;
 		clocks = <&clk_disp0>;
 		phandle = <&dcp>;
-		// required bus properties for 'piodma' subdevice
+		/*
+		 * Required by of_dma_region_cells() when apple-dart parses
+		 * bootloader-injected reserved-memory iommu-addresses for
+		 * the disp0_piodma child node.
+		 */
 		#address-cells = <2>;
 		#size-cells = <2>;
 
@@ -775,13 +791,6 @@
 				};
 			};
 		};
-	};
-
-	display: display-subsystem {
-		compatible = "apple,display-subsystem";
-		iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>;
-		/* generate phandle explicitly for use in loader */
-		phandle = <&display>;
 	};
 
 	sep_dart: iommu@394ac0000 {
@@ -1332,5 +1341,15 @@
 		interrupts = <AIC_IRQ 0 1353 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_apcie_gp_sys>;
 		status = "disabled";
+	};
+};
+
+/ {
+	/* Component master without MMIO, outside the simple-bus. */
+	display: display-subsystem {
+		compatible = "apple,display-subsystem";
+		iommus = <&disp0_dart 0 0x100 0x0 0x10 0x0>;
+		/* generate phandle explicitly for use in loader */
+		phandle = <&display>;
 	};
 };

@@ -41,6 +41,14 @@
 };
 
 &dcp {
+	/*
+	 * The DCP scans out swap slots 0, 1 and 3 together, never slot 2. Keep
+	 * slots 0 and 1 for DRM and give slot 3, above both, to the software
+	 * camera indicator.
+	 */
+	apple,iomfb-surfaces = <1 1 0 0>;
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j413", "apple,panel";
 		width-mm = <290>;
@@ -291,6 +299,7 @@
 &isp {
 	apple,platform-id = <14>;
 	apple,temporal-filter = <1>;
+	apple,camera-indicator = <&dcp>;
 };
 
 &pmp_report_isp_sys {

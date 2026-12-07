@@ -120,9 +120,18 @@ enum bcm4377_chip {
 #define BCM4377_CONTROL_MSG_SIZE		   0x34
 #define BCM4377_XFER_RING_MAX_INPLACE_PAYLOAD_SIZE (4 * 0xff)
 
-#define MAX_ACL_PAYLOAD_SIZE   (HCI_MAX_FRAME_SIZE + HCI_ACL_HDR_SIZE)
+/*
+ * Modern controllers (such as BCM4388) advertise ACL MTUs above the legacy
+ * HCI_MAX_ACL_SIZE (1024). Size each mapped ACL ring slot to 4 KiB
+ * (128 * 4 KiB = 512 KiB exact) so controllers up to 4092-byte ACL MTU run
+ * without host fragmentation while preserving safe clamping above that bound.
+ */
+#define BCM4377_MAX_ACL_SIZE   (4096 - HCI_ACL_HDR_SIZE)
+#define MAX_ACL_PAYLOAD_SIZE   (BCM4377_MAX_ACL_SIZE + HCI_ACL_HDR_SIZE)
 #define MAX_SCO_PAYLOAD_SIZE   (HCI_MAX_SCO_SIZE + HCI_SCO_HDR_SIZE)
 #define MAX_EVENT_PAYLOAD_SIZE (HCI_MAX_EVENT_SIZE + HCI_EVENT_HDR_SIZE)
+
+static_assert(MAX_ACL_PAYLOAD_SIZE <= U16_MAX);
 
 enum bcm4377_otp_params_type {
 	BCM4377_OTP_BOARD_PARAMS,
@@ -646,9 +655,10 @@ struct bcm4377_data {
 	struct bcm4377_reset_work *rebind_work;
 	unsigned long reboot_reported;
 
-	/* System sleep: firmware quiesced, or kept running to wake us. */
+	/* System sleep: quiesced, kept running to wake us, or held across dark wakes. */
 	bool quiesced;
 	bool wake_armed;
+	bool dark_held;
 
 	struct bcm4377_context *ctx;
 	dma_addr_t ctx_dma;
@@ -2080,27 +2090,30 @@ static int bcm4377_hci_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 
 /*
  * The ACL transfer ring takes at most MAX_ACL_PAYLOAD_SIZE bytes per entry
- * (HCI_MAX_ACL_SIZE of data), and bcm4377_enqueue() refuses anything larger.
- * The core fragments ACL data to the MTUs the controller reports, so a
- * controller that reports more than the ring takes would have every larger
- * fragment dropped. Fragment to what the ring takes instead.
+ * (BCM4377_MAX_ACL_SIZE of data plus HCI_ACL_HDR_SIZE), and bcm4377_enqueue()
+ * refuses anything larger. The core fragments ACL data to the MTUs the
+ * controller reports, so a controller that reports more than the ring takes
+ * would have every larger fragment dropped. Fragment to what the ring takes
+ * instead.
  */
 static void bcm4377_clamp_acl_mtu(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 
-	if (hdev->acl_mtu > HCI_MAX_ACL_SIZE) {
+	if (hdev->acl_mtu > BCM4377_MAX_ACL_SIZE) {
 		dev_info(&bcm4377->pdev->dev,
 			 "controller ACL MTU %u exceeds the ACL ring's %u, using %u\n",
-			 hdev->acl_mtu, HCI_MAX_ACL_SIZE, HCI_MAX_ACL_SIZE);
-		hdev->acl_mtu = HCI_MAX_ACL_SIZE;
+			 hdev->acl_mtu, BCM4377_MAX_ACL_SIZE,
+			 BCM4377_MAX_ACL_SIZE);
+		hdev->acl_mtu = BCM4377_MAX_ACL_SIZE;
 	}
 
-	if (hdev->le_mtu > HCI_MAX_ACL_SIZE) {
+	if (hdev->le_mtu > BCM4377_MAX_ACL_SIZE) {
 		dev_info(&bcm4377->pdev->dev,
 			 "controller LE MTU %u exceeds the ACL ring's %u, using %u\n",
-			 hdev->le_mtu, HCI_MAX_ACL_SIZE, HCI_MAX_ACL_SIZE);
-		hdev->le_mtu = HCI_MAX_ACL_SIZE;
+			 hdev->le_mtu, BCM4377_MAX_ACL_SIZE,
+			 BCM4377_MAX_ACL_SIZE);
+		hdev->le_mtu = BCM4377_MAX_ACL_SIZE;
 	}
 }
 
@@ -3401,6 +3414,10 @@ static int bcm4377_suspend(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
 	int ret;
 
+	/* Still suspended from before a dark wake; keep the controller unbooted. */
+	if (bcm4377->dark_held)
+		return 0;
+
 	ret = apple_radio_sleep_endpoint_prepare(dev, bcm4377_sleep_finish);
 	if (ret)
 		return ret;
@@ -3574,6 +3591,28 @@ static int bcm4377_check_sleep_rom(struct bcm4377_data *bcm4377, bool *ready)
 	return ret;
 }
 
+static int bcm4377_resume_power_lost(struct device *dev,
+				     struct bcm4377_data *bcm4377)
+{
+	int ret;
+
+	bcm4377->dark_held = false;
+	bcm4377->quiesced = false;
+	bcm4377->resume_powered = false;
+	bcm4377->needs_reset = true;
+	bcm4377->rom_ready = false;
+	ret = bcm4377_prepare_sleep_boot(bcm4377);
+	if (ret) {
+		dev_err(dev, "cannot prepare Bluetooth boot ROM after sleep: %d\n", ret);
+		bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable");
+		return ret;
+	}
+	bcm4377->rom_ready = true;
+	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
+	queue_work(system_freezable_wq, &bcm4377->power_lost_work);
+	return 0;
+}
+
 static int bcm4377_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -3599,24 +3638,29 @@ static int bcm4377_resume(struct device *dev)
 	 * radio and cleared private BAR windows) can come back with either the
 	 * boot ROM or the previous firmware live. Establish the boot ROM before
 	 * replacing any rings. The work item uploads firmware and resumes HCI
-	 * after the thaw.
+	 * after the thaw. On a dark wake, defer both ROM reset and firmware
+	 * boot until a full wake so dark re-entry does not boot the controller
+	 * just to sleep.
 	 */
 	if ((pm_resume_via_firmware() || windows_reset) &&
 	    !bcm4377->dma_window_base) {
-		bcm4377->quiesced = false;
-		bcm4377->resume_powered = false;
-		bcm4377->needs_reset = true;
-		bcm4377->rom_ready = false;
-		ret = bcm4377_prepare_sleep_boot(bcm4377);
-		if (ret) {
-			dev_err(dev, "cannot prepare Bluetooth boot ROM after sleep: %d\n", ret);
-			bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable");
-			return ret;
+		if (pm_dark_wake() && !apple_radio_sleep_owned(dev)) {
+			if (!bcm4377->dark_held) {
+				bcm4377->dark_held = true;
+				bcm4377->quiesced = false;
+				bcm4377->resume_powered = false;
+				bcm4377->needs_reset = true;
+				bcm4377->rom_ready = false;
+				dev_info(dev, "dark wake: deferring firmware boot\n");
+			}
+			return 0;
 		}
-		bcm4377->rom_ready = true;
-		WRITE_ONCE(bcm4377->setup_retry_blocked, false);
-		queue_work(system_freezable_wq, &bcm4377->power_lost_work);
-		return 0;
+		return bcm4377_resume_power_lost(dev, bcm4377);
+	}
+	if (bcm4377->dark_held && !bcm4377->dma_window_base) {
+		if (pm_dark_wake() && !apple_radio_sleep_owned(dev))
+			return 0;
+		return bcm4377_resume_power_lost(dev, bcm4377);
 	}
 
 	/*
@@ -3755,8 +3799,19 @@ static int bcm4377_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static void bcm4377_complete(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+
+	if (bcm4377 && bcm4377->dark_held && !pm_dark_wake()) {
+		dev_info(dev, "dark wake aborted: running deferred firmware boot\n");
+		bcm4377_resume_power_lost(dev, bcm4377);
+	}
+}
+
 static const struct dev_pm_ops bcm4377_ops = {
 	SYSTEM_SLEEP_PM_OPS(bcm4377_suspend, bcm4377_resume)
+	.complete = pm_sleep_ptr(bcm4377_complete),
 	.resume_noirq = bcm4377_resume_noirq,
 };
 
@@ -3870,6 +3925,39 @@ static struct pci_driver bcm4377_pci_driver = {
 	.driver.pm = &bcm4377_ops,
 };
 
+/*
+ * Unwind a dark-held controller if dark-wake re-entry failed before ->prepare()
+ * reached this device, so ->complete() did not run either.
+ */
+static int bcm4377_pm_post_suspend_cb(struct device *dev, void *data)
+{
+	struct bcm4377_data *bcm4377;
+
+	device_lock(dev);
+	if (dev->driver == &bcm4377_pci_driver.driver) {
+		bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+		if (bcm4377 && bcm4377->dark_held && !pm_dark_wake()) {
+			dev_warn(dev, "dark wake over without a resume: running deferred firmware boot\n");
+			bcm4377_resume_power_lost(dev, bcm4377);
+		}
+	}
+	device_unlock(dev);
+	return 0;
+}
+
+static int bcm4377_pm_notify(struct notifier_block *nb,
+			     unsigned long action, void *data)
+{
+	if (action == PM_POST_SUSPEND)
+		bus_for_each_dev(&pci_bus_type, NULL, NULL,
+				 bcm4377_pm_post_suspend_cb);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block bcm4377_pm_nb = {
+	.notifier_call = bcm4377_pm_notify,
+};
+
 static int __init bcm4377_init(void)
 {
 	int ret;
@@ -3879,15 +3967,19 @@ static int __init bcm4377_init(void)
 		return -ENOMEM;
 
 	ret = pci_register_driver(&bcm4377_pci_driver);
-	if (ret)
+	if (ret) {
 		destroy_workqueue(bcm4377_reset_wq);
+		return ret;
+	}
 
-	return ret;
+	register_pm_notifier(&bcm4377_pm_nb);
+	return 0;
 }
 module_init(bcm4377_init);
 
 static void __exit bcm4377_exit(void)
 {
+	unregister_pm_notifier(&bcm4377_pm_nb);
 	/* Unregister HCI devices before draining the callbacks they queued. */
 	pci_unregister_driver(&bcm4377_pci_driver);
 	destroy_workqueue(bcm4377_reset_wq);
