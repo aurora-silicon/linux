@@ -1913,6 +1913,7 @@
 		compatible = "apple,j700-multitouch";
 		firmware-name = "apple/tpmtfw-j700.bin";
 		apple,power-method = <2>;
+		apple,touch-states;
 	};
 
 	keyboard: keyboard {
