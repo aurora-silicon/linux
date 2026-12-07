@@ -14035,6 +14035,7 @@ EXPORT_SYMBOL_GPL(dcp_sleep_keeps_firmware);
  */
 static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
 {
+	void __iomem *control;
 	int ret;
 
 	if (!dcp->hw.sleep_13_5 || !pm_suspend_via_firmware() || apple_sleep_dry_run() ||
@@ -14059,11 +14060,16 @@ static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
 	ret = iomfb_s2r_500_v13_3(dcp);
 	if (ret)
 		dev_warn(dcp->dev, "A500 before the sleep: %d\n", ret);
-	ret = apple_rtkit_sleep_stop(dcp->rtk, dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
-	if (ret)
+	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
+	if (ret) {
 		dev_warn(dcp->dev, "firmware did not stop for the sleep: %d\n", ret);
-	else
-		WRITE_ONCE(dcp->s2r_fw_down, true);
+		apple_rtkit_mailbox_off(dcp->rtk);
+		/* Twice, as apple_rtkit_sleep_stop() clears it. */
+		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+		writel(readl(control) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, control);
+	}
+	WRITE_ONCE(dcp->s2r_fw_down, true);
 	dcp->sleep_fw_runs = false;
 	return true;
 }
