@@ -378,6 +378,7 @@ fn main() {
         qos_va: 0xffff_fc20_0004_0000,
         auxiliary_va: 0xffff_fc20_0006_0000,
         relative_words: None,
+        overrides: &[],
     };
     hw26_none.init(&hw32_legacy, &table, &args_none).unwrap();
     let w26 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
