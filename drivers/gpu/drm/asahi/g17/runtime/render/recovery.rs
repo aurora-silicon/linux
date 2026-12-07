@@ -45,6 +45,18 @@ impl Registry {
             let (owner, start) = pair.running_start()?;
             Some((qids, owner, start))
         });
+        // The evidence, on the pass stamps' timebase: how often a running render coincides with
+        // a blamed unstarted one, and how long it had run.
+        let (counter, frequency) = crate::g17::qos::clock();
+        pr_warn!("G17: recovery attribution: counter {} blamed queue {} front {:?}\n", counter, blamed, front);
+        for pair in pairs() {
+            if let Some((owner, start)) = pair.running_start() {
+                let (name, tgid) = owner.client();
+                let age = counter.saturating_sub(start).saturating_mul(1_000_000) / frequency.max(1);
+                pr_warn!("G17: recovery attribution: running render queues {:?} start {} ({} us before) client {}[{}]\n",
+                    pair.qids(), start, age, name, tgid);
+            }
+        }
         culprit(running, front)
     }
 

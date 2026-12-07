@@ -397,6 +397,10 @@ pub(super) fn service<H: Host>(
     host.transition(3, 0)?;
     // The records are copied: log them once the firmware runs again.
     pr_warn!("G17: recovery gen {} table: {} records [{}]\n", request.generation, entries.listed, entries.shown);
+    if let Attribution::Unstarted(sequence) = attribution {
+        pr_warn!("G17: recovery gen {} blamed render sequence {:#x} reads unstarted; the firmware's guilty record names {:x?}\n",
+            request.generation, sequence, entries.blamed_guilty);
+    }
     if host.recovery_state()? != 0 {
         return Err(EIO);
     }
