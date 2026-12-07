@@ -23,9 +23,8 @@
 #include "dcp-edr.h"
 #include "iomfb_v14_7.h"
 
-static bool v27_keep_level = true;
-module_param(v27_keep_level, bool, 0644);
-MODULE_PARM_DESC(v27_keep_level, "Firmware 27: keep the panel's level through a sleep, as macOS");
+/* Firmware 27: keep the panel's level through a sleep, as macOS. */
+static const bool v27_keep_level = true;
 
 #define MIN_BRIGHTNESS_PART1	2U
 #define MAX_BRIGHTNESS_PART1	99U

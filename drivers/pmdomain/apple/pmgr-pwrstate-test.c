@@ -30,6 +30,15 @@ struct pmgr_ps_test_reg {
 	u32 writes[8];
 };
 
+/*
+ * An ACK that comes too late for APPLE_PMGR_PS_SET_TIMEOUT but in time for
+ * APPLE_PMGR_PS_PARENT_TIMEOUT. The final state poll is ktime-based, so keep
+ * it midway: a vCPU stall near the deadline under emulated CI must not
+ * let the timeout path's last read see the ACK.
+ */
+#define PMGR_PS_TEST_LATE_US \
+	((APPLE_PMGR_PS_SET_TIMEOUT + APPLE_PMGR_PS_PARENT_TIMEOUT) / 2)
+
 static int pmgr_ps_test_read(void *ctx, unsigned int reg, unsigned int *val)
 {
 	struct pmgr_ps_test_reg *r = ctx;
@@ -254,7 +263,7 @@ static void pmgr_ps_power_on_other_domain_test(struct kunit *test)
 
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_CLKGATE, true, &r);
 	ps->system_sleep = true;
-	r->parent_delay_us = APPLE_PMGR_PS_SET_TIMEOUT + 1000;
+	r->parent_delay_us = PMGR_PS_TEST_LATE_US;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
 	KUNIT_EXPECT_GT(test, r->parent_delay_us, 0U);
 }
@@ -268,7 +277,7 @@ static void pmgr_ps_power_on_actual_delayed_test(struct kunit *test)
 	ps = pmgr_ps_test_domain(test, APPLE_PMGR_PS_CLKGATE, true, &r);
 	ps->wait_parent = true;
 	ps->system_sleep = true;
-	r->active_delay_us = APPLE_PMGR_PS_SET_TIMEOUT + 1000;
+	r->active_delay_us = PMGR_PS_TEST_LATE_US;
 	KUNIT_EXPECT_EQ(test, apple_pmgr_ps_power_on(&ps->genpd), -ETIMEDOUT);
 	KUNIT_EXPECT_GT(test, r->active_delay_us, 0U);
 }

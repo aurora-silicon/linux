@@ -368,7 +368,7 @@ struct cd321x_status { u32 status, data_status, status_changed, data_status_chan
  bool dp_sid_event,dp_sid_hpd_low,dp_sid_irq;
  struct { u32 status_rx,configure,mode_data; } dp_sid_status; };
 struct tps6598x { void *partner, *dev, *port, *psy; int lock; u32 data_status; enum usb_role *role_sw;
- void *partner_altmode_dp; };
+ void *partner_altmode_dp; bool no_hpd_synthesis; };
 struct cd321x { struct tps6598x tps; struct cd321x_status update_status;
  struct cd321x_pm_state pm; struct delayed_work update_work, resume_work;
  struct typec_mux_state state; bool state_valid, display_route_active, cur_partner_is_pd;
@@ -452,6 +452,8 @@ static struct cd321x port;
 static void init(void)
 {
  memset(&display,0,sizeof(display)); memset(&sink,0,sizeof(sink)); memset(&port,0,sizeof(port));
+ /* The J700 ports' DT, as in t8140-j700.dts */
+ port.tps.no_hpd_synthesis = true;
  sink.connected = true; display.connector = &sink; display.external_prepared = true;
  raw_error = raw_links = 0;
  display.external_running = display.external_power_attempted = true;
@@ -1048,6 +1050,8 @@ static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->external_h17p;
 static int dcp_external_stop_locked(struct apple_dcp *d, u64 generation)
 { (void)d; (void)generation; return 0; }
 static void dcp_external_crtc_released(struct apple_dcp *d) { (void)d; }
+/* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */
+static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static bool dcp_uses_soft_dpms(struct apple_dcp *d) { return d->soft_dpms; }
 /* No resume from disk in this control. */
 static bool dcp_hib_gated(const struct apple_dcp *d) { (void)d; return false; }
@@ -1504,7 +1508,7 @@ struct apple_dcp_hw_data {
     int iomfb_method_profile,firmware_compat;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
-    bool s2r,s2r_ext,external_processor;
+    bool s2r,s2r_ext,external_processor,supports_interchange,surface_element_geometry;
 };
 struct apple_dcp {
     struct device *dev; struct apple_dcp_hw_data hw;
@@ -2177,6 +2181,8 @@ static unsigned int __attribute__((unused)) dcp_gamma_lut_size(struct platform_d
 { (void)p; assert(!"gamma LUT without a colour-management change"); return 0; }
 /* Route-follow is for Type-C displays; this DCP has no Type-C routes. */
 static bool __attribute__((unused)) typec_follow_crtc = true;
+static const struct drm_display_mode * __attribute__((unused))
+dcp_crtc_phys_mode(const struct drm_crtc_state *s) { return &s->mode; }
 static int __attribute__((unused)) dcp_typec_follow_check(struct apple_dcp *d, struct drm_crtc *c,
     struct drm_atomic_commit *s, const struct drm_display_mode *m)
 { (void)d; (void)c; (void)s; (void)m; assert(!"route-follow without Type-C routes"); return -EINVAL; }

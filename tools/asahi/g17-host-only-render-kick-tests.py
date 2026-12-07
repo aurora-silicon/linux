@@ -176,7 +176,7 @@ def build_harness(mutation=None):
             'HardwareSubmission::advance_pair(',
             'let _ = self.stamp(fragment.qid)?;',
             'commit_accounting()?;',
-            'regs.submit_m5_work(&submission)?;',
+            'self.submit_m5_work_held_locked(m5_outer, &submission)?;',
             'let powered = regs.m5_host_powered()?;',
             'let frag_stamp = self.stamp(fragment.qid)?;',
             '!super::queue::render::retirement::stamp_covers(frag_stamp, previous_published)',
@@ -185,7 +185,7 @@ def build_harness(mutation=None):
             'Ok(Some(room.next))',
         )
         and port_adv.count('fence(Ordering::SeqCst);') == 2
-        and port_adv.count('submit_m5_work(') == 1
+        and port_adv.count('submit_m5_work_held_locked(') == 1
         and 'ring.producer' not in port_adv
     )
 
@@ -196,7 +196,7 @@ def build_harness(mutation=None):
             'HardwareSubmission::advance_pair(records[0].qid, records[1].qid)?;',
             'let stamp_word = self.init.stamp(records[0].qid)?;',
             'commit_accounting()?;',
-            'self.bridge.regs.submit_m5_work(&submission)?;',
+            'self.port.submit_m5_work_held_with_outer(&submission)?;',
             'let powered = self.bridge.regs.m5_host_powered()?;',
             'let frag_stamp = stamp_word.load(Ordering::Relaxed);',
             'core::sync::atomic::fence(Ordering::Acquire);',
@@ -206,7 +206,7 @@ def build_harness(mutation=None):
             'Ok(Some(pair.next()))',
         )
         and mod_adv.count('core::sync::atomic::fence(Ordering::SeqCst);') == 2
-        and mod_adv.count('submit_m5_work(') == 1
+        and mod_adv.count('submit_m5_work_held_with_outer(') == 1
     )
 
     direct_ok = (

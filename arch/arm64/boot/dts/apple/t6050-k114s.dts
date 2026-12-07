@@ -168,6 +168,9 @@
 	power-domains = <&pmp0_gfx>;
 };
 
+/* Deep sleep, as on the K116s */
+#include "t6050-k114-k116-sleep.dtsi"
+
 /* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
 &aop_spmi0 {
 	status = "okay";

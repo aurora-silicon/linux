@@ -227,6 +227,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_EP_SSE			0x0c
 #define SEP_DIAG_EP_HIBE		0x14
 #define SEP_DIAG_EP_SKDL		0x17
+#define SEP_DIAG_EP_SREP		0x1b
 
 struct device;
 

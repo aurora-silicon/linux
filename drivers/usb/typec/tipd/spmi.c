@@ -1600,7 +1600,13 @@ static int sn201202x_usbw_notify(struct notifier_block *nb, unsigned long usb_as
 		return NOTIFY_DONE;
 	guard(mutex)(&tps->lock);
 	sn->usbw_macos = false;
-	if (!tps->partner)
+	/*
+	 * Only arm USB2 remote wake when a USB host is suspended in place to
+	 * hold the bus quiet. When Linux tears xHCI down before sleep, a
+	 * bus-powered USB2 device still sees VBUS and drives D+ active, which
+	 * causes USBw 0x09 to fire an immediate USB2_wake or SMC -ECANCELED.
+	 */
+	if (!usb_asleep || !tps->partner)
 		return NOTIFY_DONE;
 	start = ktime_get();
 	WRITE_ONCE(sn->atomic, true);

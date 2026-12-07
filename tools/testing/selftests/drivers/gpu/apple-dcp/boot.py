@@ -220,10 +220,13 @@ def _v27_prelude(root):
     uuid_defines = [line for line in display_h.splitlines()
                     if line.startswith(('#define APPLE_T6031_DCP_26B123_UUID ',
                                         '#define APPLE_T6041_DCP_26B123_UUID ',
+                                        '#define APPLE_T6041_DCP_26B131_UUID ',
                                         '#define APPLE_T8122_DCP_26B123_UUID ',
-                                        '#define APPLE_T8132_DCP_26B123_UUID '))]
-    assert len(uuid_defines) == 4
+                                        '#define APPLE_T8132_DCP_26B123_UUID ',
+                                        '#define APPLE_T8132_DCP_26B131_UUID '))]
+    assert len(uuid_defines) == 6
     helpers = ('static inline bool apple_dcp_image_v27_2(',
+               'static inline bool apple_t8132_dcp_any_v27_2(',
                'static inline bool apple_t8132_dcp_v27_2(',
                'static inline bool apple_t6041_dcp_any_v27_2(',
                'static inline bool apple_t6041_dcp_v27_2(',
@@ -568,11 +571,17 @@ int main(void)
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
 
     for (unsigned ext = 0; ext < 2; ext++) {
-        /* Reject missing, multi-string, or non-26B123 firmware UUIDs (including 26B131). */
+        /* Admit macOS 27.2.1 (26B131) on both internal and external T6041 DCP. */
+        reset_t6041_26b123(ext);
+        node.uuid = APPLE_T6041_DCP_26B131_UUID;
+        assert(apple_t6041_dcp_v27_2(&node) == !ext);
+        assert(apple_t6041_dcpext_v27_2(&node) == !!ext);
+        assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+
+        /* Reject missing, multi-string, or unknown firmware UUIDs. */
         reset_t6041_26b123(ext); node.uuid_count = 0; expect_rejected();
         reset_t6041_26b123(ext); node.uuid_count = 2; expect_rejected();
         reset_t6041_26b123(ext); node.uuid = "00000000-0000-0000-0000-000000000000"; expect_rejected();
-        reset_t6041_26b123(ext); node.uuid = "71F140DC-F18D-31B3-9772-537A5CC8400D"; expect_rejected();
 
         /* Reject malformed or non-27.2.0 firmware/compat tuples. */
         reset_t6041_26b123(ext); node.fw_cells = 2; expect_rejected();
@@ -672,6 +681,12 @@ int main(void)
     assert(!apple_t6041_dcpext_v27_2(&node));
     assert(apple_t8132_dcpext_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    /* macOS 27.2.1 (26B131) T8132 DCP image is admitted on dcpext too. */
+    node.uuid = APPLE_T8132_DCP_26B131_UUID;
+    assert(!apple_t6041_dcpext_v27_2(&node));
+    assert(apple_t8132_dcpext_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    node.uuid = APPLE_T8132_DCP_26B123_UUID;
     /* The internal DCP without clocks or M4 handoff is refused. */
     node.compatible = "apple,t8132-dcp";
     assert(!apple_t8132_dcpext_v27_2(&node));
@@ -729,6 +744,12 @@ int main(void)
     node.compat[1] = 0; assert(!apple_t8132_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
     node.compat[1] = 2; assert(apple_t8132_dcp_v27_2(&node));
+    /* macOS 27.2.1 (26B131) T8132 DCP image is admitted on internal dcp too. */
+    node.uuid = APPLE_T8132_DCP_26B131_UUID;
+    assert(apple_t8132_dcp_v27_2(&node));
+    assert(!apple_t8132_dcpext_v27_2(&node));
+    assert(!apple_t6041_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
     node.clock_ids = false;
 
     dev.hw = &hw;

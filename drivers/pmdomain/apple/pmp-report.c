@@ -5,6 +5,7 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/cpu.h>
@@ -35,6 +36,7 @@
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/string.h>
@@ -714,6 +716,25 @@ void apple_pmp_report_mark_crashed(struct device *pmp)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_mark_crashed);
 
+/*
+ * Set once an apple-pmp instance tears down while firmware stays running on
+ * retained DMA buffers. Lives in built-in pmp-report so retirement survives
+ * unloading and reloading a modular apple-pmp driver until reboot.
+ */
+static atomic_t apple_pmp_retired = ATOMIC_INIT(0);
+
+void apple_pmp_report_mark_retired(void)
+{
+	atomic_set_release(&apple_pmp_retired, 1);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_mark_retired);
+
+bool apple_pmp_report_is_retired(void)
+{
+	return atomic_read_acquire(&apple_pmp_retired) != 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_is_retired);
+
 /* The unique, enabled and acknowledged T6030 display request (DISP, reg 7). */
 static struct device_node *apple_pmp_report_t6030_entry(struct device_node *report)
 {
@@ -1073,12 +1094,10 @@ static int apple_pmp_native_records(struct apple_pmp_report *rep)
 	{
 		struct device_node *chosen = of_find_node_by_path("/chosen");
 		const char *opt = NULL;
-		int len = 0;
 		bool selected;
 
-		if (chosen)
-			opt = of_get_property(chosen, "asahi,j613-25g83-dcpext", &len);
-		selected = opt && len == 2 && opt[0] == '1' && !opt[1] &&
+		selected = !aurora_chosen_read_string(chosen, "j613-25g83-dcpext", &opt) &&
+			!strcmp(opt, "1") &&
 			of_device_is_compatible(rep->dev->of_node, "apple,j613-25g83-pmp-report");
 		of_node_put(chosen);
 		if (!selected)

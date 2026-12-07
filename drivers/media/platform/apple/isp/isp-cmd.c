@@ -348,6 +348,24 @@ int isp_cmd_flicker_sensor_set(struct apple_isp *isp, u32 mode)
 	return CISP_SEND_INOUT(isp, args);
 }
 
+int isp_cmd_ipc_endpoint_set2(struct apple_isp *isp, bool set, u64 read_ring,
+			      u64 write_ring, u32 ring_size, u64 doorbell,
+			      u32 doorbell_value)
+{
+	struct cmd_ipc_endpoint_set2 args = {
+		.opcode = CISP_OPCODE(set ? CISP_CMD_IPC_ENDPOINT_SET2 :
+					    CISP_CMD_IPC_ENDPOINT_UNSET2),
+		.index = 0,
+		.read_ring = read_ring,
+		.read_size = ring_size,
+		.write_ring = write_ring,
+		.write_size = ring_size,
+		.doorbell = doorbell,
+		.doorbell_value = doorbell_value,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
 int isp_cmd_ch_info_get(struct apple_isp *isp, u32 chan,
 			struct cmd_ch_info *args)
 {
@@ -634,6 +652,24 @@ int isp_cmd_ch_buffer_pool_return(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_apple_ch_mlvnr_mode_config_set(struct apple_isp *isp, u32 chan,
+					   u32 mode, u32 enter_gain,
+					   u32 exit_gain, u32 fps,
+					   u32 ramp_frames)
+{
+	struct cmd_apple_ch_mlvnr_mode_config_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_MLVNR_MODE_CONFIG_SET),
+		.chan = chan,
+		.mode = mode,
+		.enter_gain = enter_gain,
+		.exit_gain = exit_gain,
+		.enter_fps = fps,
+		.exit_fps = fps,
+		.ramp_frames = ramp_frames,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
 int isp_cmd_apple_ch_temporal_filter_start(struct apple_isp *isp, u32 chan, u32 arg)
 {
 	struct cmd_apple_ch_temporal_filter_start args = {
@@ -677,6 +713,16 @@ int isp_cmd_apple_ch_temporal_filter_enable(struct apple_isp *isp, u32 chan)
 	struct cmd_apple_ch_temporal_filter_enable args = {
 		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_TEMPORAL_FILTER_ENABLE),
 		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_sharpness_set(struct apple_isp *isp, u32 chan, u32 strength)
+{
+	struct cmd_ch_sharpness_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_SHARPNESS_SET),
+		.chan = chan,
+		.strength = strength,
 	};
 	return CISP_SEND_IN(isp, args);
 }

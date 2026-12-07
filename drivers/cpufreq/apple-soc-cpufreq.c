@@ -2709,13 +2709,16 @@ static int __init apple_soc_cpufreq_module_init(void)
 	 * Boost only means something with turbo-mode OPPs. Without any, no
 	 * policy supports it, and turning it on through the global "boost"
 	 * file fails with -EINVAL; power-profiles-daemon then cannot set its
-	 * profile. Offer no boost control on such SoCs.
+	 * profile. With turbo OPPs, enable boost by default so schedutil can
+	 * request them without userspace intervention.
 	 */
 	np = of_find_node_with_property(NULL, "turbo-mode");
-	if (np)
+	if (np) {
 		of_node_put(np);
-	else
+		apple_soc_cpufreq_driver.boost_enabled = true;
+	} else {
 		apple_soc_cpufreq_driver.set_boost = NULL;
+	}
 
 	if (of_machine_is_compatible("apple,t8132")) {
 		apple_soc_cpufreq_driver.online = apple_soc_cpufreq_online;
@@ -2742,18 +2745,6 @@ static int __init apple_soc_cpufreq_module_init(void)
 		else
 			apple_fast_die_hp_state = ret;
 	}
-
-	/*
-	 * Start with boost enabled, so that the turbo-mode states are usable
-	 * without userspace having to turn boost on first. It can still be
-	 * switched off globally or per policy through sysfs.
-	 *
-	 * Not on T8112: there the turbo-mode states do not raise the clock
-	 * the P-cores deliver, they only run them hotter. Boost stays off by
-	 * default and can still be switched on through sysfs.
-	 */
-	if (!of_machine_is_compatible("apple,t8112"))
-		apple_soc_cpufreq_driver.boost_enabled = true;
 
 	ret = cpufreq_register_driver(&apple_soc_cpufreq_driver);
 	if (ret) {

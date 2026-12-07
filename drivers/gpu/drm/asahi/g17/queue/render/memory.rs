@@ -371,7 +371,7 @@ impl Compact {
     /// M5: a shared-RW object of `size` bytes mapped in the client's compact window as `object`.
     fn m5(alloc: &Allocator<'_>, vm: &mmu::Vm, object: PairObject, size: usize) -> Result<Self> {
         let size = size.checked_next_multiple_of(mmu::UAT_PGSZ).ok_or(EOVERFLOW)?;
-        let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
+        let backing = alloc.backing(size, CpuMap::WriteCombined)?;
         let mapping = object.map(&backing, vm, 0..size, mmu::PROT_GPU_SHARED_RW)?;
         Ok(Self { address: mapping.iova(), mapping: Some(mapping), _backing: backing })
     }
@@ -380,7 +380,7 @@ impl Compact {
         if alloc.uat.is_m5() {
             return Err(EINVAL);
         }
-        let backing = KernelObject::backing(alloc.dev, size, CpuMap::WriteCombined)?;
+        let backing = alloc.backing(size, CpuMap::WriteCombined)?;
         let mapping = buffer::compact_alias(
             &backing,
             vm,
@@ -468,8 +468,7 @@ pub(super) struct NeoGeneration {
 }
 impl NeoGeneration {
     fn allocate_state(alloc: &Allocator<'_>, vm: &mmu::Vm) -> Result<KernelObject> {
-        KernelObject::new(
-            alloc.dev,
+        alloc.object(
             vm,
             crate::g17::object::Placement::In(vm.client_private_range(), cfg::TVB_PAGE),
             storage::STATE_SIZE,
@@ -612,6 +611,7 @@ impl Memory {
         metrics: buffer::MetricsLease,
         buffer_id: (u8, u64),
         pm_generation: u64,
+        cluster_affinity: u32,
         ordinal: u64,
         word: u32,
         variant: &'static fw::Variant,
@@ -672,6 +672,7 @@ impl Memory {
                 scratch: scratch.address,
                 discard: discard.address,
                 buffer_id: buffer_id.0,
+                cluster_affinity,
                 generation: pm_generation,
                 first_ordinal: ordinal,
                 normal_blocks: variant.tvb_normal_blocks,
@@ -691,8 +692,7 @@ impl Memory {
                 )
             })?;
         }
-        let registers = if m5 { None } else { Some(KernelObject::new(
-            alloc.dev,
+        let registers = if m5 { None } else { Some(alloc.object(
             vm,
             crate::g17::object::Placement::In(vm.client_private_range(), mmu::UAT_PGSZ as u64),
             mmu::UAT_PGSZ,
@@ -963,7 +963,7 @@ impl Memory {
             controls.fragment.ptc_max = stages[1].ptc_max;
         }
         let usage = self.graph.m5_usage(args.ordinal)?;
-        let mut inputs = render_submission::inputs(args, usage)?;
+        let mut inputs = render_submission::inputs(args, usage, self.manager.cluster_affinity())?;
         inputs.ta.shifted_usage_hint = fw::m5::render::mesh_class_usage_hint(mesh_class);
         render_registers::apply_pass(args, &controls, &mut inputs)?;
         let extra = self.target.m5_extra(layout)?;

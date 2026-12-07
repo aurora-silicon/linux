@@ -35,6 +35,14 @@ typedef uint64_t u64;
 #define U64_MAX UINT64_MAX
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
+#define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define DRM_FORMAT_MOD_APPLE_INTERCHANGE ((0x0cULL << 56) | 3)
+static inline unsigned long roundup_pow_of_two(unsigned long n) {
+    return n <= 1 ? 1 : 1UL << (64 - __builtin_clzl(n - 1));
+}
 static inline void put_unaligned_le16(u16 x, void *p) {
     u8 *b = p; b[0] = x; b[1] = x >> 8;
 }
@@ -345,7 +353,6 @@ def plane(root):
     return production(root) + r'''
 #define DRM_FORMAT_XRGB8888 0x34325258U
 #define DRM_FORMAT_ARGB8888 0x34325241U
-#define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_PLANE_NO_SCALING (1U << 16)
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((intptr_t)(p))
@@ -864,7 +871,6 @@ static u64 mul_u32_u32(u32 x,u32 y) { return (u64)x*y; }
         block(iomfb_h, 'struct iomfb_set_matrix_resp {') + ' __attribute__((packed));\n' + r'''
 _Static_assert(sizeof(struct iomfb_set_matrix_req) == 80, "set_matrix request");
 _Static_assert(sizeof(struct iomfb_set_matrix_resp) == 4, "set_matrix response");
-#define DRM_FORMAT_MOD_LINEAR 0
 #define DRM_FORMAT_XRGB8888 0x34325258U
 #define DRM_FORMAT_ARGB8888 0x34325241U
 #define DCP_FIRMWARE_H17P 1

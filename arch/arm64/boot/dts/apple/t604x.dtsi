@@ -546,6 +546,12 @@
 
 	event-log-handler {
 		compatible = "apple,t6041-event-log", "apple,soc-event-log";
+		/*
+		 * Source 9 (AIC_IRQ 476) is the PMGR ClkGen SOC block
+		 * (ADT reg 12, 0x500000000, status words +0x35400/+0x68000):
+		 * clock-mux accesses during sleep/wake latch it.
+		 */
+		apple,wake-latched-sources = <9>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 25 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 26 IRQ_TYPE_LEVEL_HIGH>,
@@ -667,6 +673,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
+		apple,hdcp-channels = <5 6>;
 		apple,bw-scratch = <&pmgr_dcp 0 4 0x20000>;
 		apple,iomfb-surfaces = <1 1 0 0>;
 		/* the boot loader describes the piodma's regions with 2+2 cells */
@@ -1448,6 +1455,8 @@
 				<&ps_isp_clr>, <&ps_ispsens0>;
 		/* the shared memory window above the firmware's 32 MiB */
 		apple,dart-vm-size = /bits/ 64 <0xde600000>;
+		/* ADT isp0 function-ane_ep_control/data_param_set/get */
+		apple,ane = <&ane>;
 		status = "disabled";
 	};
 
