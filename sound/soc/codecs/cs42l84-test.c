@@ -2,8 +2,9 @@
 //
 // KUnit tests for the clock switching in cs42l84_mute_stream(), for
 // writing the registers back after a firmware sleep, for holding back
-// headset remote buttons until the plug has stayed in, and for the DCID
-// headphone load measurement path.
+// headset remote buttons until the plug has stayed in, for finding which
+// headset pin carries the microphone, and for the DCID headphone load
+// measurement path.
 //
 // This file is included at the end of cs42l84.c when
 // CONFIG_SND_SOC_CS42L84_TEST is enabled, so the tests can reach the
@@ -1865,5 +1866,195 @@ static struct kunit_suite cs42l84_dcid_test_suite = {
 	.test_cases = cs42l84_dcid_test_cases,
 };
 
+/*
+ * Headset detection, cs42l84_detect_hs(): the codec biases one of HS3 and
+ * HS4 and grounds the other, and the level detection on the biased pin
+ * reads a microphone as a load and the headset ground as a short. Which
+ * pin carries the microphone depends on the plug and on the board's jack
+ * wiring. The fake codec here puts the microphone on one pin (or none, as
+ * a 3-pole plug whose sleeve touches both) and answers HS_DET_STATUS2 from
+ * the switch setting the driver wrote last. The plug stays in, and the
+ * DCID measurement that follows detection completes at once.
+ */
+
+struct cs42l84_detect_test_priv {
+	struct cs42l84_private cs42l84;
+	u8 *regs;
+	/* 3 or 4: the pin with the microphone, 0: no microphone */
+	unsigned int mic_pin;
+	unsigned int num_status_reads;
+};
+
+static int cs42l84_detect_test_reg_read(void *context, unsigned int reg,
+					unsigned int *val)
+{
+	struct cs42l84_detect_test_priv *priv = context;
+	unsigned int sw, biased = 0;
+
+	if (reg >= CS42L84_TEST_NUM_REGS)
+		return -EINVAL;
+
+	if (reg != CS42L84_HS_DET_STATUS2) {
+		*val = priv->regs[reg];
+		return 0;
+	}
+
+	priv->num_status_reads++;
+	sw = priv->regs[CS42L84_HS_SWITCH_CTL];
+	if (sw & CS42L84_HS_SWITCH_CTL_HSB_HS3)
+		biased = 3;
+	else if (sw & CS42L84_HS_SWITCH_CTL_HSB_HS4)
+		biased = 4;
+
+	if (!biased)
+		*val = CS42L84_HS_DET_OPEN;
+	else if (biased == priv->mic_pin)
+		*val = CS42L84_HS_DET_LOAD;
+	else
+		*val = CS42L84_HS_DET_SHORT;
+	return 0;
+}
+
+static int cs42l84_detect_test_reg_write(void *context, unsigned int reg,
+					 unsigned int val)
+{
+	struct cs42l84_detect_test_priv *priv = context;
+
+	if (reg >= CS42L84_TEST_NUM_REGS)
+		return -EINVAL;
+	priv->regs[reg] = val;
+	return 0;
+}
+
+static int cs42l84_detect_test_case_init(struct kunit *test)
+{
+	const struct regmap_config config = {
+		.reg_bits = 16,
+		.val_bits = 8,
+		.max_register = CS42L84_TEST_NUM_REGS - 1,
+		.reg_read = cs42l84_detect_test_reg_read,
+		.reg_write = cs42l84_detect_test_reg_write,
+		.cache_type = REGCACHE_NONE,
+	};
+	struct cs42l84_detect_test_priv *priv;
+	struct regmap *regmap;
+	struct device *dev;
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	test->priv = priv;
+
+	priv->regs = kunit_kzalloc(test, CS42L84_TEST_NUM_REGS, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv->regs);
+
+	dev = kunit_device_register(test, "cs42l84_detect_test_drv");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	regmap = devm_regmap_init(dev, NULL, priv, &config);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, regmap);
+
+	priv->cs42l84.dev = dev;
+	priv->cs42l84.regmap = regmap;
+	priv->cs42l84.tip_state = CS42L84_PLUG;
+	priv->cs42l84.hs_gnd_sel = CS42L84_DCID_GND_HS3;
+	mutex_init(&priv->cs42l84.irq_lock);
+	INIT_DELAYED_WORK(&priv->cs42l84.remote_poll_work, cs42l84_remote_poll);
+
+	/* Plugged in on tip and ring sense */
+	priv->regs[CS42L84_TSRS_PLUG_STATUS] = CS42L84_TSRS_PLUG_VAL_MASK;
+	priv->regs[CS42L84_HS_IF_DCID_STAT2] = CS42L84_HS_IF_DCID_STAT2_DONE;
+
+	return 0;
+}
+
+static void cs42l84_detect_test_case_exit(struct kunit *test)
+{
+	struct cs42l84_detect_test_priv *priv = test->priv;
+
+	mutex_lock(&priv->cs42l84.irq_lock);
+	cs42l84_remote_stop(&priv->cs42l84);
+	mutex_unlock(&priv->cs42l84.irq_lock);
+	cancel_delayed_work_sync(&priv->cs42l84.remote_poll_work);
+}
+
+struct cs42l84_detect_test_param {
+	const char *desc;
+	unsigned int mic_pin;
+	int hs_type;
+	unsigned int sw;
+	u8 gnd_sel;
+	bool hsbias_on;
+	bool remote;
+};
+
+static const struct cs42l84_detect_test_param cs42l84_detect_test_params[] = {
+	{
+		.desc = "mic on HS4, ground on HS3",
+		.mic_pin = 4, .hs_type = SND_JACK_HEADSET,
+		.sw = CS42L84_HS_SWITCH_GND_HS3, .gnd_sel = CS42L84_DCID_GND_HS3,
+		.hsbias_on = true, .remote = true,
+	},
+	{
+		.desc = "mic on HS3, ground on HS4",
+		.mic_pin = 3, .hs_type = SND_JACK_HEADSET,
+		.sw = CS42L84_HS_SWITCH_GND_HS4, .gnd_sel = CS42L84_DCID_GND_HS4,
+		.hsbias_on = true, .remote = true,
+	},
+	{
+		.desc = "no mic (3-pole)",
+		.mic_pin = 0, .hs_type = SND_JACK_HEADPHONE,
+		.sw = CS42L84_HS_SWITCH_GND_BOTH, .gnd_sel = CS42L84_DCID_GND_HS3,
+		.hsbias_on = false, .remote = false,
+	},
+};
+
+KUNIT_ARRAY_PARAM_DESC(cs42l84_detect_test, cs42l84_detect_test_params, desc);
+
+static void cs42l84_test_detect_hs(struct kunit *test)
+{
+	const struct cs42l84_detect_test_param *param = test->param_value;
+	struct cs42l84_detect_test_priv *priv = test->priv;
+	struct cs42l84_private *cs42l84 = &priv->cs42l84;
+	unsigned int misc;
+
+	priv->mic_pin = param->mic_pin;
+
+	mutex_lock(&cs42l84->irq_lock);
+	cs42l84_detect_hs(cs42l84);
+	mutex_unlock(&cs42l84->irq_lock);
+
+	KUNIT_EXPECT_EQ(test, cs42l84->hs_type, param->hs_type);
+	KUNIT_EXPECT_EQ(test, priv->regs[CS42L84_HS_SWITCH_CTL], param->sw);
+	KUNIT_EXPECT_EQ(test, cs42l84->remote_active, param->remote);
+	/* DCID measures against the pin detection grounded */
+	KUNIT_EXPECT_EQ(test, cs42l84->hs_gnd_sel, param->gnd_sel);
+	KUNIT_EXPECT_EQ(test, cs42l84->dcid.gnd_sel, param->gnd_sel);
+
+	misc = priv->regs[CS42L84_MISC_DET_CTL];
+	KUNIT_EXPECT_EQ(test, FIELD_GET(CS42L84_MISC_DET_CTL_HSBIAS_CTL, misc),
+			param->hsbias_on ? 3 : 1);
+	/* The level detection is powered down again either way */
+	KUNIT_EXPECT_TRUE(test, misc & CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET);
+
+	/* The usual wiring is found with one measurement */
+	if (param->mic_pin == 4)
+		KUNIT_EXPECT_EQ(test, priv->num_status_reads, 1);
+	else
+		KUNIT_EXPECT_EQ(test, priv->num_status_reads, 2);
+}
+
+static struct kunit_case cs42l84_detect_test_cases[] = {
+	KUNIT_CASE_PARAM(cs42l84_test_detect_hs, cs42l84_detect_test_gen_params),
+	{ } /* terminator */
+};
+
+static struct kunit_suite cs42l84_detect_test_suite = {
+	.name = "snd-soc-cs42l84-detect-test",
+	.init = cs42l84_detect_test_case_init,
+	.exit = cs42l84_detect_test_case_exit,
+	.test_cases = cs42l84_detect_test_cases,
+};
+
 kunit_test_suites(&cs42l84_test_suite, &cs42l84_sleep_test_suite,
-		  &cs42l84_remote_test_suite, &cs42l84_dcid_test_suite);
+		  &cs42l84_remote_test_suite, &cs42l84_dcid_test_suite,
+		  &cs42l84_detect_test_suite);
