@@ -28,7 +28,6 @@ struct nouveau_abi16_chan {
 	struct nouveau_vma *ntfy_vma;
 	struct nvkm_mm  heap;
 	struct nouveau_sched *sched;
-	bool mclk_acquired;
 };
 
 struct nouveau_abi16 {

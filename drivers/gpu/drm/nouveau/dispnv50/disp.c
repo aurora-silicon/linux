@@ -2197,7 +2197,7 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
 			struct nvkm_fb *fb = nvxx_fb(drm);
 
 			if (fb && fb->ram)
-				gp100_ram_set_idle_park(fb->ram, false);
+				gp100_ram_idle_touch(fb->ram);
 			break;
 		}
 	}

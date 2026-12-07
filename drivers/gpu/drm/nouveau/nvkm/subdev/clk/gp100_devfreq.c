@@ -329,11 +329,11 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 	if (df->idle_mclk_enabled && device->fb && device->fb->ram) {
 		struct nvkm_ram *ram = device->fb->ram;
 		bool disp_active = gp100_ram_display_active(device);
-		bool users_active = gp100_ram_idle_busy(ram);
 
 		/*
-		 * Channel allocation and atomic modeset unpark synchronously
-		 * before work hits the GPU; resync local state from RAM first.
+		 * Channel allocation, job submission, and atomic modeset
+		 * unpark synchronously before work hits the GPU; resync local
+		 * state from RAM first.
 		 */
 		df->mclk_parked = gp100_ram_is_idle_parked(ram);
 		if (!gp100_ram_idle_park_supported(ram)) {
@@ -342,7 +342,7 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 		} else {
 			mclk_act = gp100_devfreq_idle_mclk_step(&df->mclk_idle_ms,
 								df->mclk_parked,
-								pinned || users_active,
+								pinned,
 								disp_active,
 								*freq <= df->min_hz,
 								df->last_norm,

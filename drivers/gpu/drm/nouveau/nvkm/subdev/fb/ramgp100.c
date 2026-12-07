@@ -24,6 +24,7 @@
 #include "ram.h"
 
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/mutex.h>
 
@@ -88,6 +89,8 @@
 #define GP100_PDISP_SOR_ASY(i)		(0x660200 + ((i) * 0x20))
 #define GP100_PDISP_HEAD_ARM_CLK(h)	(0x640450 + ((h) * 0x300))
 #define GP100_PDISP_HEAD_ASY_CLK(h)	(0x660450 + ((h) * 0x300))
+
+#define GP100_MCLK_IDLE_QUIET_MS	2500U
 
 struct gp100_ram_vbios_cfg {
 	u32 tregs[10];
@@ -1328,10 +1331,11 @@ struct gp100_ram_idle {
 	u32 boot_mhz;
 	u32 high_mhz;
 	u32 high_200;
-	u32 active_users;
+	unsigned long last_active_jiffies;
 	bool use_drampll;
 	bool idle_park_ready;
 	bool parked;
+	bool transitioning;
 };
 
 static int
@@ -1560,7 +1564,9 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 			gr->high_mhz = mclk_after;
 			gr->high_200 = final_200;
 			gr->use_drampll = cfg.use_drampll;
+			gr->last_active_jiffies = jiffies;
 			gr->parked = false;
+			gr->transitioning = false;
 			gr->idle_park_ready = true;
 			mutex_unlock(&gr->mclk_lock);
 		}
@@ -1693,22 +1699,6 @@ gp100_ram_is_idle_parked(struct nvkm_ram *ram)
 	return parked;
 }
 
-bool
-gp100_ram_idle_busy(struct nvkm_ram *ram)
-{
-	struct gp100_ram_idle *gr;
-	bool busy;
-
-	if (!ram || !ram->gp100_idle)
-		return false;
-
-	gr = ram->gp100_idle;
-	mutex_lock(&gr->mclk_lock);
-	busy = gr->active_users > 0;
-	mutex_unlock(&gr->mclk_lock);
-	return busy;
-}
-
 static int
 gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 {
@@ -1729,15 +1719,29 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 
 	if (park) {
 		u32 pfifo_sav;
+		unsigned long quiet_until;
+
+		WRITE_ONCE(gr->transitioning, true);
+		/*
+		 * Pairs with smp_mb() in gp100_ram_idle_touch(): either any
+		 * concurrent submitter sees transitioning == true and blocks
+		 * on mclk_lock, or we observe its updated last_active_jiffies.
+		 */
+		smp_mb();
+
+		quiet_until = READ_ONCE(gr->last_active_jiffies) +
+			      msecs_to_jiffies(GP100_MCLK_IDLE_QUIET_MS);
 
 		/*
-		 * Never pause FB while any userspace channel exists, any
+		 * Never pause FB while a recent submission is pending, any
 		 * display CRTC/SOR is scanning out, or any engine is active.
 		 */
-		if (gr->active_users > 0 ||
+		if (time_is_after_jiffies(quiet_until) ||
 		    gp100_ram_display_active(device) ||
-		    !gp100_ram_engines_idle(device))
+		    !gp100_ram_engines_idle(device)) {
+			WRITE_ONCE(gr->transitioning, false);
 			return -EBUSY;
+		}
 
 		gp100_ram_fb_flush(device);
 		pfifo_sav = nvkm_rd32(device, GP100_PFIFO_FB_IFACE);
@@ -1749,6 +1753,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 			nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR,
 				  GP100_PPWR_FB_PAUSE);
 			nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
+			WRITE_ONCE(gr->transitioning, false);
 			return -EBUSY;
 		}
 		usleep_range(50, 75);
@@ -1781,14 +1786,16 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 			gr->idle_park_ready = false;
 			ret = -EIO;
 		} else {
-			gr->parked = true;
+			WRITE_ONCE(gr->parked, true);
 			nvkm_debug(subdev, "ram: idle MCLK parked %u -> %u MHz\n",
 				   gr->high_mhz,
 				   gp100_ram_measure_mclk_mhz(device));
 		}
+		WRITE_ONCE(gr->transitioning, false);
 	} else {
 		u32 pfifo_sav;
 
+		WRITE_ONCE(gr->transitioning, true);
 		if (!gp100_ram_wait_engines_idle(device, 2000))
 			nvkm_warn(subdev,
 				  "ram: engines still busy before idle MCLK unpark\n");
@@ -1818,6 +1825,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 				nvkm_wr32(device, GP100_DRAMPLL_REG,
 					  gr->saved.drampll_reg);
 			}
+			WRITE_ONCE(gr->transitioning, false);
 			return -EBUSY;
 		}
 		usleep_range(50, 75);
@@ -1883,11 +1891,12 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 			gr->idle_park_ready = false;
 			ret = -ETIMEDOUT;
 		} else if (!ret) {
-			gr->parked = false;
+			WRITE_ONCE(gr->parked, false);
 			nvkm_debug(subdev, "ram: idle MCLK unparked %u -> %u MHz\n",
 				   gr->boot_mhz,
 				   gp100_ram_measure_mclk_mhz(device));
 		}
+		WRITE_ONCE(gr->transitioning, false);
 	}
 
 	return ret;
@@ -1910,7 +1919,7 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 }
 
 void
-gp100_ram_idle_acquire(struct nvkm_ram *ram)
+gp100_ram_idle_touch(struct nvkm_ram *ram)
 {
 	struct gp100_ram_idle *gr;
 
@@ -1918,25 +1927,19 @@ gp100_ram_idle_acquire(struct nvkm_ram *ram)
 		return;
 
 	gr = ram->gp100_idle;
+	WRITE_ONCE(gr->last_active_jiffies, jiffies);
+	/*
+	 * Pairs with smp_mb() in gp100_ram_set_idle_park_locked(): ensure
+	 * last_active_jiffies is visible before testing parked/transitioning.
+	 */
+	smp_mb();
+	if (likely(!READ_ONCE(gr->parked) && !READ_ONCE(gr->transitioning)))
+		return;
+
 	mutex_lock(&gr->mclk_lock);
-	gr->active_users++;
+	WRITE_ONCE(gr->last_active_jiffies, jiffies);
 	if (gr->idle_park_ready && gr->parked)
 		gp100_ram_set_idle_park_locked(ram, false);
-	mutex_unlock(&gr->mclk_lock);
-}
-
-void
-gp100_ram_idle_release(struct nvkm_ram *ram)
-{
-	struct gp100_ram_idle *gr;
-
-	if (!ram || !ram->gp100_idle)
-		return;
-
-	gr = ram->gp100_idle;
-	mutex_lock(&gr->mclk_lock);
-	if (gr->active_users > 0)
-		gr->active_users--;
 	mutex_unlock(&gr->mclk_lock);
 }
 

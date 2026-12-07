@@ -97,6 +97,16 @@ typedef uint64_t u64;
 #define GP100_PDISP_SOR_ASY(i)		(0x660200 + ((i) * 0x20))
 #define GP100_PDISP_HEAD_ARM_CLK(h)	(0x640450 + ((h) * 0x300))
 #define GP100_PDISP_HEAD_ASY_CLK(h)	(0x660450 + ((h) * 0x300))
+#define GP100_MCLK_IDLE_QUIET_MS	2500U
+
+static unsigned long mock_jiffies = 10000;
+#define jiffies mock_jiffies
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define time_is_after_jiffies(a) ((long)(jiffies) - (long)(a) < 0)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_mb() __sync_synchronize()
+#define likely(x) (x)
 
 #define GP100_MCLK_IDLE_PARK_MS		3000U
 #define GP100_MCLK_IDLE_NORM_MAX	50U
@@ -136,10 +146,11 @@ struct gp100_ram_idle {
 	u32 boot_mhz;
 	u32 high_mhz;
 	u32 high_200;
-	u32 active_users;
+	unsigned long last_active_jiffies;
 	bool use_drampll;
 	bool idle_park_ready;
 	bool parked;
+	bool transitioning;
 };
 
 struct mock_hw {
@@ -391,10 +402,10 @@ static void test_park_unpark_transitions(void)
 	gr.use_drampll = true;
 	gr.idle_park_ready = true;
 	gr.parked = false;
+	gr.last_active_jiffies = mock_jiffies - 5000;
 
 	assert(gp100_ram_idle_park_supported(&ram) == true);
 	assert(gp100_ram_is_idle_parked(&ram) == false);
-	assert(gp100_ram_idle_busy(&ram) == false);
 
 	/* Active display MUST refuse idle park with -EBUSY and zero FB_PAUSE writes */
 	dev.hw.sor_arm[0] = 0x00000101;
@@ -414,6 +425,12 @@ static void test_park_unpark_transitions(void)
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.engine_status[2] = 0;
 
+	/* Recent submission touch MUST refuse idle park until quiet window passes */
+	gp100_ram_idle_touch(&ram);
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	mock_jiffies += 3000;
+
 	/* Headless park succeeds (3337 -> 403 MHz) */
 	assert(gp100_ram_set_idle_park(&ram, true) == 0);
 	assert(gp100_ram_is_idle_parked(&ram) == true);
@@ -423,15 +440,13 @@ static void test_park_unpark_transitions(void)
 	assert(dev.hw.train_stops == 1);
 	assert(dev.hw.refmpll_switches == 1);
 
-	/* Channel acquire synchronously unparks (403 -> 3337 MHz) and blocks park */
-	gp100_ram_idle_acquire(&ram);
-	assert(gp100_ram_idle_busy(&ram) == true);
+	/* Submission touch synchronously unparks (403 -> 3337 MHz) and resets quiet timer */
+	gp100_ram_idle_touch(&ram);
 	assert(gp100_ram_is_idle_parked(&ram) == false);
 	assert(dev.hw.mclk_mhz == 3337);
 	assert(dev.hw.drampll_switches == 1);
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
-	gp100_ram_idle_release(&ram);
-	assert(gp100_ram_idle_busy(&ram) == false);
+	mock_jiffies += 3000;
 
 	/* Explicit park + unpark cycle succeeds */
 	assert(gp100_ram_set_idle_park(&ram, true) == 0);
