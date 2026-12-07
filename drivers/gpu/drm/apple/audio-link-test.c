@@ -6,6 +6,7 @@
  * The production link lifecycle runs; the audio service's answer to which
  * instance the link is on, its link calls and the DMA channel are stubbed.
  */
+#include <kunit/device.h>
 #include <kunit/platform_device.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
@@ -687,6 +688,167 @@ static void dcpaud_sleep_ends_cleared_dma(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&audio->dev->power.usage_count), 0);
 }
 
+/* The monitor's ELD, as drm builds it from an EDID with a name: 'QG270 S3' */
+static int dcpaud_eld_test_sink(struct device *dev, u8 *eld, size_t size)
+{
+	static const char name[] = "QG270 S3";
+
+	memset(eld, 0, size);
+	eld[DRM_ELD_VER] = DRM_ELD_VER_CEA861D;
+	eld[DRM_ELD_CEA_EDID_VER_MNL] = DRM_ELD_CEA_EDID_VER_CEA861BCD |
+					 (sizeof(name) - 1);
+	eld[DRM_ELD_MANUFACTURER_NAME0] = 0x04;
+	eld[DRM_ELD_MANUFACTURER_NAME1] = 0x72;
+	memcpy(eld + DRM_ELD_MONITOR_NAME_STRING, name, sizeof(name) - 1);
+	return 0;
+}
+
+/*
+ * A Type-C processor's service connects before its route's EDID is read: the
+ * card has the basic fallback. Once the EDID is published, it takes the name.
+ */
+/* The EDID was cleared (stale route) or is still to be read: no ELD */
+static int dcpaud_eld_test_no_edid(struct device *dev, u8 *eld, size_t size)
+{
+	memset(eld, 0, size);
+	return -ENODATA;
+}
+
+static void dcpaud_eld_refresh_takes_monitor_name(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_link_setup(test, &pdev);
+	u8 eld[DCPAUD_ELD_SIZE];
+
+	mutex_init(&dcpaud->data_lock);
+	dcpaud->connected = true;
+	kunit_activate_static_stub(test, dcp_audio_sink_eld, dcpaud_eld_test_no_edid);
+	dcpaud_build_eld(dcpaud, dcpaud->eld);	/* no EDID yet: fallback */
+	KUNIT_EXPECT_EQ(test, drm_eld_mnl(dcpaud->eld), 0);
+	KUNIT_EXPECT_EQ(test, drm_eld_sad_count(dcpaud->eld), 1);
+
+	kunit_activate_static_stub(test, dcp_audio_sink_eld, dcpaud_eld_test_sink);
+	dcpaud_build_eld(dcpaud, eld);
+	KUNIT_EXPECT_TRUE(test, dcpaud_eld_update(dcpaud, eld));
+	KUNIT_EXPECT_EQ(test, drm_eld_mnl(dcpaud->eld), 8);
+	KUNIT_EXPECT_MEMEQ(test, dcpaud->eld + DRM_ELD_MONITOR_NAME_STRING, "QG270 S3", 8);
+	KUNIT_EXPECT_EQ(test, drm_eld_sad_count(dcpaud->eld), 1);
+	/* The same ELD again is no change. */
+	KUNIT_EXPECT_FALSE(test, dcpaud_eld_update(dcpaud, eld));
+}
+
+/* A card without a sink keeps its zero ELD: the jack follows the firmware. */
+static void dcpaud_eld_refresh_needs_connection(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_link_setup(test, &pdev);
+	u8 eld[DCPAUD_ELD_SIZE];
+
+	mutex_init(&dcpaud->data_lock);
+	kunit_activate_static_stub(test, dcp_audio_sink_eld, dcpaud_eld_test_sink);
+	dcpaud_build_eld(dcpaud, eld);
+	KUNIT_EXPECT_FALSE(test, dcpaud_eld_update(dcpaud, eld));
+	KUNIT_EXPECT_EQ(test, dcpaud->eld[DRM_ELD_VER], 0);
+}
+
+/* A cleared or unread EDID leaves a connected card's named ELD as it is. */
+static void dcpaud_eld_refresh_keeps_name_without_edid(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_link_setup(test, &pdev);
+
+	mutex_init(&dcpaud->data_lock);
+	dcpaud->connected = true;
+	kunit_activate_static_stub(test, dcp_audio_sink_eld, dcpaud_eld_test_sink);
+	KUNIT_EXPECT_TRUE(test, dcpaud_refresh_eld_from_edid(dcpaud));
+	KUNIT_EXPECT_EQ(test, drm_eld_mnl(dcpaud->eld), 8);
+
+	kunit_activate_static_stub(test, dcp_audio_sink_eld, dcpaud_eld_test_no_edid);
+	KUNIT_EXPECT_FALSE(test, dcpaud_refresh_eld_from_edid(dcpaud));
+	KUNIT_EXPECT_EQ(test, drm_eld_mnl(dcpaud->eld), 8);
+	KUNIT_EXPECT_MEMEQ(test, dcpaud->eld + DRM_ELD_MONITOR_NAME_STRING, "QG270 S3", 8);
+}
+
+/* The sieve holds what the parameters allow only, whatever it held before. */
+static void dcpaud_sieve_takes_params_only(struct kunit *test)
+{
+	struct snd_pcm_hw_params *params = kunit_kzalloc(test, sizeof(*params), GFP_KERNEL);
+	struct dcp_sound_format_mask sieve;
+	struct snd_interval *i;
+
+	KUNIT_ASSERT_NOT_NULL(test, params);
+	snd_mask_set_format(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT),
+			    SNDRV_PCM_FORMAT_S24_LE);
+	i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+	i->min = 2;
+	i->max = 2;
+	i = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
+	i->min = 48000;
+	i->max = 48000;
+
+	memset(&sieve, 0xff, sizeof(sieve));
+	dcpaud_fill_fmt_sieve(params, &sieve);
+	KUNIT_EXPECT_EQ(test, sieve.rates, snd_pcm_rate_to_rate_bit(48000));
+	KUNIT_EXPECT_EQ(test, sieve.nchans, BIT(2));
+	KUNIT_EXPECT_EQ(test, sieve.formats, SNDRV_PCM_FMTBIT_S24_LE);
+}
+
+static void dcpaud_link_format_bounds(struct kunit *test)
+{
+	struct platform_device *pdev;
+	struct dcp_audio *dcpaud = dcpaud_link_setup(test, &pdev);
+	struct device *dcp_dev = kunit_device_register(test, "dcpaud-link-fmt");
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_audio_link_format *f = (void *)&dcpaud->selected_cookie;
+	struct dcp_sound_cookie sentinel;
+	struct dcp_sound_format_mask sieve;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dcp_dev);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_IBOOT;
+	dev_set_drvdata(dcp_dev, dcp);
+	dcpaud->dcp_dev = dcp_dev;
+
+	/* Valid stereo 24-bit 48 kHz format fills selected_cookie. */
+	memset(&dcpaud->selected_cookie, 0xaa, sizeof(dcpaud->selected_cookie));
+	sieve = (struct dcp_sound_format_mask){
+		.formats = SNDRV_PCM_FMTBIT_S24_LE,
+		.nchans = BIT(2),
+		.rates = snd_pcm_rate_to_rate_bit(48000),
+	};
+	dcpaud_link_format(dcpaud, &sieve);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->format), 1U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->channels), 2U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->sample_size), 24U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->rate), 48000U);
+
+	/* Empty formats mask must return cleanly without __ffs64(0) UB. */
+	memset(&sentinel, 0x5a, sizeof(sentinel));
+	dcpaud->selected_cookie = sentinel;
+	sieve = (struct dcp_sound_format_mask){
+		.formats = 0,
+		.nchans = BIT(2),
+		.rates = snd_pcm_rate_to_rate_bit(48000),
+	};
+	dcpaud_link_format(dcpaud, &sieve);
+	KUNIT_EXPECT_MEMEQ(test, &dcpaud->selected_cookie, &sentinel, sizeof(sentinel));
+
+	/* Rate bit at or past snd_pcm_known_rates.count must not read OOB. */
+	dcpaud->selected_cookie = sentinel;
+	sieve = (struct dcp_sound_format_mask){
+		.formats = SNDRV_PCM_FMTBIT_S24_LE,
+		.nchans = BIT(2),
+		.rates = BIT(snd_pcm_known_rates.count),
+	};
+	dcpaud_link_format(dcpaud, &sieve);
+	KUNIT_EXPECT_MEMEQ(test, &dcpaud->selected_cookie, &sentinel, sizeof(sentinel));
+
+	dcpaud->selected_cookie = sentinel;
+	sieve.rates = SNDRV_PCM_RATE_CONTINUOUS;
+	dcpaud_link_format(dcpaud, &sieve);
+	KUNIT_EXPECT_MEMEQ(test, &dcpaud->selected_cookie, &sentinel, sizeof(sentinel));
+}
+
 static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_link_release_instance),
 	KUNIT_CASE(dcpaud_disconnect_sync_completes_live_owner),
@@ -707,6 +869,11 @@ static struct kunit_case dcpaud_link_cases[] = {
 	KUNIT_CASE(dcpaud_sleep_suspends_running_stream),
 	KUNIT_CASE(dcpaud_sleep_releases_held_link),
 	KUNIT_CASE(dcpaud_sleep_ends_cleared_dma),
+	KUNIT_CASE(dcpaud_eld_refresh_takes_monitor_name),
+	KUNIT_CASE(dcpaud_eld_refresh_needs_connection),
+	KUNIT_CASE(dcpaud_eld_refresh_keeps_name_without_edid),
+	KUNIT_CASE(dcpaud_sieve_takes_params_only),
+	KUNIT_CASE(dcpaud_link_format_bounds),
 	{}
 };
 
