@@ -512,6 +512,7 @@ ASAHI_TESTS = {
         '--mutation', ('drop-g17-sparse-tiles', 'drop-g17-route', 'allow-non-single-page'), out()),
     'g16-vm-share-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g18-client-handoff-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    'g18-compute-fastpath-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g18-job-error-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g18-post-pub-alloc-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'm5-client-handoff-tests.py': [([], PASS), (['--mutations'], PASS)],
