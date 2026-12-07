@@ -409,14 +409,7 @@
 #include "t6050-k114-k116-gpu.dtsi"
 
 /* The internal panel, handed over by the boot loader */
-#include "t6050-k114-k116-display.dtsi"
-
-/* The 16.2-inch 3456x2234 panel's active area, for the DPI only (the ADT carries none) */
-&panel {
-	compatible = "apple,panel-k116", "apple,panel";
-	width-mm = <345>;
-	height-mm = <223>;
-};
+#include "t6050-k116-display.dtsi"
 
 /*
  * As t6050-j714s.dts: the GPU on the PMP's GFX report entry (report@f, on ps_gfx), so the PMP
