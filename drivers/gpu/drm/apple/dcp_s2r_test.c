@@ -1198,6 +1198,9 @@ static void dcp_s2r_v27_hdmi_suppressed_edge(struct kunit *test)
 	struct apple_dcp *dcp = &ctx->dcp;
 	s64 edges;
 
+	dcp_s2r_test_set_release(test, true);
+	dcp->fixed_phy = kunit_kzalloc(test, sizeof(*dcp->fixed_phy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->fixed_phy);
 	ctx->level = 1;
 	ctx->connector.connected = true;
 	init_completion(&ctx->service_request);

@@ -1733,6 +1733,10 @@ static int dcp_v27_release_ports(struct apple_dcp *dcp, s64 edges)
 		if (hpd && (!t6050_ext_sleep || !dcp->fixed_phy || READ_ONCE(dcp->active_typec_route) ||
 			    !READ_ONCE(dcp->dptxport[0].connected)))
 			return dcp_v27_refuse(dcp, "a cable still connected");
+		/* Service a pulse latched during the drain before taking its link down. */
+		if (hpd && (READ_ONCE(dcp->hdmi_hpd_suppressed) ||
+			    atomic64_read(&dcp->hdmi_hpd_edges) != edges))
+			return dcp_v27_refuse(dcp, "HDMI edge during port release");
 	}
 	if (!t6050_ext_sleep)
 		return 0;
