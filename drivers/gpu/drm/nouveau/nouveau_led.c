@@ -255,6 +255,7 @@ nouveau_led_galax_init(struct drm_device *dev, struct nouveau_led *nled)
 	ret = nouveau_galax_led_probe(&nouveau_galax_led_hw_ops, nled,
 				      &nled->galax);
 	if (ret) {
+		NV_DEBUG(drm, "galax-led: probe skipped (%d)\n", ret);
 		mutex_destroy(&nled->galax_lock);
 		nled->galax_bus = NULL;
 		return;
@@ -284,6 +285,8 @@ nouveau_led_galax_init(struct drm_device *dev, struct nouveau_led *nled)
 	}
 
 	nled->has_galax_rgb = true;
+	NV_INFO(drm, "galax-led: registered %s\n",
+		nled->galax_mc.led_cdev.name);
 }
 #endif
 

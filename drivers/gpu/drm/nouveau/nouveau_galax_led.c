@@ -14,7 +14,7 @@
 int nouveau_galax_led_probe(const struct nouveau_galax_led_ops *ops, void *ctx,
 			    struct nouveau_galax_led_state *st)
 {
-	u8 id = 0, sig = 0, ctrl = 0, r = 0, g = 0, b = 0;
+	u8 id = 0, status = 0, ctrl = 0, r = 0, g = 0, b = 0;
 	bool ext_enabled = false;
 	int ret;
 
@@ -30,10 +30,11 @@ int nouveau_galax_led_probe(const struct nouveau_galax_led_ops *ops, void *ctx,
 	if (id != NOUVEAU_GALAX_LED_ID_VAL)
 		return -ENODEV;
 
-	ret = ops->reg_read(ctx, NOUVEAU_GALAX_LED_REG_SIG, &sig);
+	ret = ops->reg_read(ctx, NOUVEAU_GALAX_LED_REG_STATUS, &status);
 	if (ret)
 		return ret;
-	if (sig != NOUVEAU_GALAX_LED_SIG_VAL)
+	if ((status & NOUVEAU_GALAX_LED_STATUS_MASK) !=
+	    NOUVEAU_GALAX_LED_STATUS_VAL)
 		return -ENODEV;
 
 	ret = ops->reg_read(ctx, NOUVEAU_GALAX_LED_REG_CTRL, &ctrl);
@@ -113,20 +114,21 @@ int nouveau_galax_led_apply_rgb(const struct nouveau_galax_led_ops *ops,
 	ret = ops->reg_write(ctx, NOUVEAU_GALAX_LED_REG_B, b);
 	if (ret)
 		return ret;
-	ret = ops->reg_write(ctx, NOUVEAU_GALAX_LED_REG_APPLY,
-			     NOUVEAU_GALAX_LED_APPLY_VAL);
-	if (ret)
-		return ret;
 
 	/*
-	 * Enable the controller output GPIO only after the new RGB values are
-	 * latched, preventing stale MCU state from flashing on the LEDs.
+	 * Enable the controller output GPIO only after mode and RGB registers
+	 * are programmed, then commit with REG_APPLY (0x30 = 0x07).
 	 */
 	ret = ops->ext_enable_set(ctx, true);
 	if (ret)
 		return ret;
 
-	st->user_active = true;
+	ret = ops->reg_write(ctx, NOUVEAU_GALAX_LED_REG_APPLY,
+			     NOUVEAU_GALAX_LED_APPLY_VAL);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(st->user_active, true);
 	st->brightness = brightness;
 	st->applied_rgb[0] = r;
 	st->applied_rgb[1] = g;
@@ -145,6 +147,9 @@ int nouveau_galax_led_restore_auto(const struct nouveau_galax_led_ops *ops,
 	    !st->present)
 		return -EINVAL;
 
+	ret = ops->ext_enable_set(ctx, false);
+	if (ret)
+		return ret;
 	ret = ops->reg_write(ctx, NOUVEAU_GALAX_LED_REG_CTRL,
 			     NOUVEAU_GALAX_LED_CTRL_AUTO);
 	if (ret)
@@ -153,11 +158,8 @@ int nouveau_galax_led_restore_auto(const struct nouveau_galax_led_ops *ops,
 			     NOUVEAU_GALAX_LED_APPLY_VAL);
 	if (ret)
 		return ret;
-	ret = ops->ext_enable_set(ctx, false);
-	if (ret)
-		return ret;
 
-	st->user_active = false;
+	WRITE_ONCE(st->user_active, false);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(nouveau_galax_led_restore_auto);

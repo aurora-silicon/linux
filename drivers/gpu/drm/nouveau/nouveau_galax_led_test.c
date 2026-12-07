@@ -25,14 +25,16 @@ struct mock_galax {
 	int fail_ext_set;
 	struct mock_write log[32];
 	size_t log_len;
-	bool gpio_enabled_before_apply;
+	bool gpio_enabled_before_rgb;
+	bool apply_seen_before_gpio;
 };
 
 static void mock_init(struct mock_galax *m)
 {
 	memset(m, 0, sizeof(*m));
 	m->regs[NOUVEAU_GALAX_LED_REG_ID] = NOUVEAU_GALAX_LED_ID_VAL;
-	m->regs[NOUVEAU_GALAX_LED_REG_SIG] = NOUVEAU_GALAX_LED_SIG_VAL;
+	/* Cold-boot auto mode: reg 0x0f reads 0x08 (bit 0 mirrors reg 0x01). */
+	m->regs[NOUVEAU_GALAX_LED_REG_STATUS] = NOUVEAU_GALAX_LED_STATUS_VAL;
 	m->fail_read_reg = -1;
 	m->fail_write_on_call = -1;
 }
@@ -69,9 +71,13 @@ static int mock_ext_enable_set(void *ctx, bool enable)
 
 	if (m->fail_ext_set)
 		return m->fail_ext_set;
-	if (enable && m->regs[NOUVEAU_GALAX_LED_REG_APPLY] !=
-	    NOUVEAU_GALAX_LED_APPLY_VAL)
-		m->gpio_enabled_before_apply = true;
+	if (enable) {
+		if (m->write_calls < 7)
+			m->gpio_enabled_before_rgb = true;
+		if (m->regs[NOUVEAU_GALAX_LED_REG_APPLY] ==
+		    NOUVEAU_GALAX_LED_APPLY_VAL)
+			m->apply_seen_before_gpio = true;
+	}
 	m->ext_enabled = enable;
 	m->ext_set_calls++;
 	return 0;
@@ -110,10 +116,12 @@ static void galax_led_probe_readonly_and_defaults(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st.intensity[2], 255);
 	KUNIT_EXPECT_EQ(test, st.brightness, 255);
 
-	/* Dark host-controlled state read back cleanly without writes. */
+	/* Dark host-controlled state (reg 0x0f == 0x09) read back without writes. */
 	mock_init(&m);
 	m.ext_enabled = true;
 	m.regs[NOUVEAU_GALAX_LED_REG_CTRL] = NOUVEAU_GALAX_LED_CTRL_HOST;
+	m.regs[NOUVEAU_GALAX_LED_REG_STATUS] =
+		NOUVEAU_GALAX_LED_STATUS_VAL | NOUVEAU_GALAX_LED_CTRL_HOST;
 	ret = nouveau_galax_led_probe(&mock_ops, &m, &st);
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_EQ(test, st.brightness, 0);
@@ -123,6 +131,8 @@ static void galax_led_probe_readonly_and_defaults(struct kunit *test)
 	mock_init(&m);
 	m.ext_enabled = true;
 	m.regs[NOUVEAU_GALAX_LED_REG_CTRL] = NOUVEAU_GALAX_LED_CTRL_HOST;
+	m.regs[NOUVEAU_GALAX_LED_REG_STATUS] =
+		NOUVEAU_GALAX_LED_STATUS_VAL | NOUVEAU_GALAX_LED_CTRL_HOST;
 	m.regs[NOUVEAU_GALAX_LED_REG_R] = 0x12;
 	m.regs[NOUVEAU_GALAX_LED_REG_G] = 0x34;
 	m.regs[NOUVEAU_GALAX_LED_REG_B] = 0x56;
@@ -145,7 +155,7 @@ static void galax_led_probe_rejects_non_galax(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, st.present);
 
 	mock_init(&m);
-	m.regs[NOUVEAU_GALAX_LED_REG_SIG] = 0xff;
+	m.regs[NOUVEAU_GALAX_LED_REG_STATUS] = 0xff;
 	KUNIT_EXPECT_EQ(test, nouveau_galax_led_probe(&mock_ops, &m, &st), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, st.present);
 
@@ -168,7 +178,8 @@ static void galax_led_apply_sequence_and_off(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ret, 0);
 	KUNIT_EXPECT_TRUE(test, st.user_active);
 	KUNIT_EXPECT_TRUE(test, m.ext_enabled);
-	KUNIT_EXPECT_FALSE(test, m.gpio_enabled_before_apply);
+	KUNIT_EXPECT_FALSE(test, m.gpio_enabled_before_rgb);
+	KUNIT_EXPECT_FALSE(test, m.apply_seen_before_gpio);
 	KUNIT_ASSERT_EQ(test, m.log_len, 8);
 	KUNIT_EXPECT_EQ(test, m.log[0].reg, NOUVEAU_GALAX_LED_REG_CTRL);
 	KUNIT_EXPECT_EQ(test, m.log[0].val, NOUVEAU_GALAX_LED_CTRL_HOST);
