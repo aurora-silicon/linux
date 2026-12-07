@@ -1853,6 +1853,10 @@ void dcp_announce_work(struct work_struct *work);
 void dcp_external_crtc_released(struct apple_dcp *dcp);
 void dcp_external_link_fault(struct apple_dcp *dcp);
 void dcp_fabric_set_hdmi_reconnect(struct apple_dcp *dcp, enum dcp_hdmi_reconnect_action action);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+bool dcp_fabric_test_locked(void);
+#endif
+bool dcp_hdmi_owns_output(struct apple_dcp *dcp);
 void dcp_hdmi_poweroff_unplugged(struct apple_dcp *dcp);
 void disconnected_hpd_event(struct apple_connector *con);
 int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp);

@@ -5937,7 +5937,7 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 
 void dcp_hdmi_poweroff_unplugged(struct apple_dcp *dcp)
 {
-	if (!READ_ONCE(dcp->active_typec_route) && !READ_ONCE(dcp->dptxport[0].connected))
+	if (dcp_hdmi_owns_output(dcp) && !READ_ONCE(dcp->dptxport[0].connected))
 		_dcp_poweroff(dcp, false);
 }
 
