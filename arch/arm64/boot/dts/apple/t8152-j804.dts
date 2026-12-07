@@ -31,6 +31,8 @@
 		atcphy3 = &atc3_phy;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
+		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
+		sep = &sep;
 		/* Filled by the loader from ADT /chosen mac-address-*. */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
@@ -1057,6 +1059,36 @@
 		apple,no-auto-pm;
 		apple,always-on;
 	};
+
+	ps_gpio: power-controller@b60 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0xb60 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "gpio";
+		apple,always-on;
+	};
+
+	ps_sep: power-controller@c00 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0xc00 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "sep";
+		apple,always-on;
+	};
+
+	ps_spi2: power-controller@10c0 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x10c0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "spi2";
+		power-domains = <&ps_spi_p>;
+	};
 };
 
 /*
@@ -1165,6 +1197,90 @@
 				/* Filled by the loader */
 				local-bd-address = [00 00 00 00 00 00];
 			};
+		};
+	};
+};
+
+/*
+ * Secure Enclave (SEP) and Touch ID (Mesa V3, sensor-id 0x3356).
+ * Resources from J804 ADT:
+ *  - sep at 0x28a600000 (iop-sep,ascwrap-v8, sepfw-booted), counted-FIFO
+ *    mailbox at +0x110080 (0x28a710080), IRQs 542 (send-empty) and 541
+ *    (recv-not-empty); dart-sep (Gen3, vm-base-0 0x10000004000, size
+ *    0xffff0000) and sep stay disabled until apple_sep enables them.
+ *  - spi2 at 0x331108000, IRQ 1407, PMGR SPI2 at +0x10c0 (parent SPI_P);
+ *    mesa power on NUB GPIO 37 (0x3081f0000) and data-ready on AP GPIO 164.
+ */
+&sep_dart {
+	power-domains = <&ps_sep>;
+};
+
+&{/soc} {
+	pinctrl_nub: pinctrl@3081f0000 {
+		compatible = "apple,t8152-pinctrl", "apple,t8140-pinctrl";
+		reg = <0x3 0x081f0000 0x0 0x4000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_nub 0 0 40>;
+		apple,npins = <40>;
+		/* Expose only pin 37 (Touch ID power enable). */
+		gpio-reserved-ranges = <0 37>, <38 2>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 665 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 666 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 667 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 668 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 669 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 670 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 671 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	sep_mbox: mailbox@28a710080 {
+		compatible = "apple,t8152-sep-mailbox", "apple,t8152-smc-mailbox";
+		reg = <0x2 0x8a710080 0x0 0x80>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 542 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 541 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	sep: sep@28a600000 {
+		compatible = "apple,sep";
+		reg = <0x2 0x8a600000 0x0 0x74000>;
+		mboxes = <&sep_mbox>;
+		mbox-names = "mbox";
+		iommus = <&sep_dart 0>;
+		power-domains = <&ps_sep>, <&ps_gpio>;
+		status = "disabled";
+	};
+
+	spi2: spi@331108000 {
+		compatible = "apple,t8152-spi", "apple,t8103-spi";
+		reg = <0x3 0x31108000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1407 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkref>;
+		power-domains = <&ps_spi2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		mesa: fingerprint@0 {
+			compatible = "apple,mesa-fingerprint";
+			reg = <0>;
+			spi-max-frequency = <8000000>;
+			spi-cpol;
+			spi-cs-setup-delay-ns = <20>;
+			spi-cs-hold-delay-ns = <20>;
+			enable-gpios = <&pinctrl_nub 37 GPIO_ACTIVE_HIGH>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <164 IRQ_TYPE_EDGE_RISING>;
+			/* Per-device files, built from the Mac's own factory records. */
+			firmware-name = "apple/mesacal-j804.bin", "apple/msrk-j804.bin";
+			status = "okay";
 		};
 	};
 };
