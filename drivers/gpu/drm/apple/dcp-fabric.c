@@ -1477,18 +1477,24 @@ static int dcp_hdmi_release_unplugged_locked(struct apple_dcp *dcp,
 		return ret;
 	}
 	dcp->hdmi_release_retry = false;
-	if (reported || dcp->hdmi_unplug_notify_owed)
+	if (scope == DCP_HDMI_RELEASE_STALE || reported || dcp->hdmi_unplug_notify_owed)
 		dcp_fabric_hdmi_unplugged_locked(dcp);
 	dcp->hdmi_unplug_notify_owed = false;
 	return 1;
 }
 
-bool dcp_hdmi_wait_low(struct apple_dcp *dcp, s64 edges)
+/* A high is a plug. A low counts as an unplug only after an edge-free interval. */
+int dcp_hdmi_sleep_hpd(struct apple_dcp *dcp, s64 edges)
 {
-	if (!dcp_hdmi_low_unchanged(dcp, &edges))
-		return false;
+	int hpd;
+
+	if (!dcp->hdmi_hpd)
+		return -ENODEV;
+	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	if (hpd)
+		return hpd;
 	fsleep(DCP_HDMI_IRQ_HPD_MAX_NS / NSEC_PER_USEC);
-	return dcp_hdmi_low_unchanged(dcp, &edges);
+	return dcp_hdmi_low_unchanged(dcp, &edges) ? 0 : -EAGAIN;
 }
 
 /* Qualify HPD before masking the IRQ that distinguishes successive low pulses. */
@@ -1505,7 +1511,7 @@ bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope rel
 			return false;
 	}
 	*edges = atomic64_read_acquire(&dcp->hdmi_hpd_edges);
-	return dcp_hdmi_wait_low(dcp, *edges);
+	return dcp_hdmi_sleep_hpd(dcp, *edges) == 0;
 }
 
 int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope scope, s64 edges)
@@ -5677,6 +5683,10 @@ int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		if (err)
 			dev_warn(dcp->dev, "HDMI port not released after a refused HPD low: %d\n",
 				 err);
+	}
+	if (!READ_ONCE(dcp->dptxport[0].connected)) {
+		dcp_hdmi_forget_attachment(dcp);
+		dcp_hdmi_drop_hold(dcp, "the display was released for sleep");
 	}
 	ms[0] = ktime_ms_delta(ktime_get(), start);
 	WRITE_ONCE(dcp->sleep_v27_hdmi, true);

@@ -5944,7 +5944,7 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
  */
 static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 {
-	bool connected;
+	int hpd;
 	int ret;
 
 	if (dcp_is_typec_output(dcp) || !dcp->hdmi_hpd ||
@@ -5952,14 +5952,18 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 		return;
 
 	/* Check HPD before enabling the edge-triggered IRQ. */
-	connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
+	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	if (hpd < 0) {
+		dev_warn(dcp->dev, "HDMI HPD read failed: %d\n", hpd);
+		return;
+	}
+	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, hpd);
 
-	if (connected && !READ_ONCE(dcp->hdmi_yielded)) {
+	if (hpd && !READ_ONCE(dcp->hdmi_yielded)) {
 		ret = dcp_dptx_connect(dcp, 0);
 		if (ret)
 			dev_warn(dcp->dev, "HDMI DPTX connect failed: %d\n", ret);
-	} else if (!connected) {
+	} else if (!hpd) {
 		if (poweroff_unplugged)
 			_dcp_poweroff(dcp, false);
 		else if (dcp->connector)

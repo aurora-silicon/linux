@@ -90,6 +90,7 @@ struct apple_dcp {
 	struct apple_dcp_typec_route *active_typec_route;
 	struct dptx_port dptxport[2];
 	bool sleep_v27_hdmi;
+	bool reported, hold;
 };
 static struct apple_dcp *the_dcp;
 static struct platform_device *to_platform_device(struct device *dev) { (void)dev; return &the_dcp->pdev; }
@@ -118,6 +119,17 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 		return release_ret;
 	dcp->dptxport[port].connected = false;
 	return 0;
+}
+static void dcp_hdmi_forget_attachment(struct apple_dcp *dcp)
+{
+	if (!dcp_typec_fabric_lock)
+		abort();
+	dcp->reported = false;
+}
+static void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
+{
+	(void)why;
+	dcp->hold = false;
 }
 static void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why)
 {
@@ -149,7 +161,7 @@ int main(void)
 	s64 ms[2];
 	int fail = 0, ret;
 
-#define RESET() do { d = (struct apple_dcp){ .dev = &dev, .fixed_phy = &phy, .hdmi_hpd = &hpd }; \
+#define RESET() do { d = (struct apple_dcp){ .dev = &dev, .fixed_phy = &phy, .hdmi_hpd = &hpd, .reported = true, .hold = true }; \
 	d.dptxport[0].connected = true; hpd.level = 1; the_dcp = &d; disconnects = reinits = reconnects = 0; \
 	disconnect_ret = release_ret = releases = 0; announced_disconnected = false; order = reinit_at = reconnect_at = 0; locked_at_disconnect = locked_at_release = false; \
 	ms[0] = ms[1] = -1; } while (0)
@@ -160,6 +172,7 @@ int main(void)
 	RESET(); ret = dcp_fabric_hdmi_sleep_release(&d, ms);
 	CHECK("hdmi display released", ret == 1 && disconnects == 1 && !d.dptxport[0].connected);
 	CHECK("released under the fabric lock", locked_at_disconnect && !dcp_typec_fabric_lock);
+	CHECK("old attachment forgotten", !d.reported && !d.hold);
 	CHECK("release marked", d.sleep_v27_hdmi);
 	CHECK("release timed", ms[0] == 7 && ms[1] == 0);
 	/* A USB-C route on the pipeline: not this function's to release. */
@@ -187,6 +200,8 @@ int main(void)
 	RESET(); disconnect_ret = -16; release_ret = -5; ret = dcp_fabric_hdmi_sleep_release(&d, ms);
 	CHECK("refused HPD low and release: error returned, marked", ret == -16 && releases == 1 &&
 	      d.dptxport[0].connected && d.sleep_v27_hdmi);
+	CHECK("unreleased attachment kept", d.reported && d.hold);
+
 	/* A released display is not released twice. */
 	RESET(); dcp_fabric_hdmi_sleep_release(&d, ms);
 	CHECK("accepted HPD low: no second release", releases == 0);

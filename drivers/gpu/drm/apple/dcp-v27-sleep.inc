@@ -1723,18 +1723,27 @@ static bool dcp_v27_peer_released(struct apple_dcp *dcp)
 static int dcp_v27_release_ports(struct apple_dcp *dcp, s64 edges)
 {
 	int hdmi_released = 0;
+	int hpd = 0;
 	int ret;
 
-	/* Even an idle port can read low during a converter pulse. */
-	if (dcp->hdmi_hpd && !dcp_hdmi_wait_low(dcp, edges))
-		return dcp_v27_refuse(dcp, "HDMI HPD did not stay low");
+	if (dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi)) {
+		hpd = dcp_hdmi_sleep_hpd(dcp, edges);
+		if (hpd < 0)
+			return dcp_v27_refuse(dcp, "HDMI HPD did not stay low");
+		if (hpd && (!t6050_ext_sleep || !dcp->fixed_phy || READ_ONCE(dcp->active_typec_route) ||
+			    !READ_ONCE(dcp->dptxport[0].connected)))
+			return dcp_v27_refuse(dcp, "a cable still connected");
+	}
 	if (!t6050_ext_sleep)
 		return 0;
 
-	if (dcp->hdmi_hpd) {
+	if (!hpd && dcp->hdmi_hpd) {
 		hdmi_released = dcp_hdmi_release_low(dcp, DCP_HDMI_RELEASE_STALE, edges);
 		if (hdmi_released < 0)
 			return hdmi_released;
+		/* Leave a reported unplug or a changed level to the unmasked handler. */
+		if (!READ_ONCE(dcp->active_typec_route) && READ_ONCE(dcp->dptxport[0].connected))
+			return dcp_v27_refuse(dcp, "a DPTX port still connected");
 	}
 
 	ret = dcp_v27_ext_release(dcp);

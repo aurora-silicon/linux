@@ -50,7 +50,7 @@ MUTATIONS = {
                                 ''),
     # Leave the hybrid fabric thinking HDMI is still there.
     'no-fabric': ('release',
-                  '\tif (reported || dcp->hdmi_unplug_notify_owed)\n',
+                  '\tif (scope == DCP_HDMI_RELEASE_STALE || reported || dcp->hdmi_unplug_notify_owed)\n',
                   '\tif (false)\n'),
     # Leave the hybrid fabric stale when an unplugged T6030 native HDMI suspends.
     'no-native-unplug-fabric': ('suspend',
