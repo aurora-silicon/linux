@@ -192,7 +192,7 @@ ASAHI_TESTS = {
                          (out() + ['--old-transport', '4db3a5a22c43'], PASS),
                          (out() + ['--old-mouse', '62d2045d8928'], PASS)],
     'ave-mctf-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-t6040-sid12', 'drop-t8122-sid15', 'wrong-t8132-sid12'),
+        + mutations('--mutation', ('drop-t6040-sid12', 'add-t8122-sid15', 'wrong-t8132-sid12'),
                     out('--output') + ['--dtc', '{dtc}']),
     'ave-pm-tests.py': [(out(), PASS),
                          (out() + ['--old-ref', '4db3a5a22c43'], PASS)],

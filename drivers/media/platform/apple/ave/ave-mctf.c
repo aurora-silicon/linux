@@ -330,8 +330,11 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	AVE_MCTF_25G83(AVE_FW_TEXT_CRC_T6041_25G83, false),
 	/* M4 (T8132), macOS 27.2 (26B123): captured at 1080p */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8132_26B123, 15, true),
-	/* M3 (T8122), macOS 27.2 (26B123): same encoder layout */
-	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8122_26B123, 15, true),
+	/*
+	 * M3 (T8122), macOS 27.2 (26B123): runs on DART stream 0 (attaching
+	 * stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF).
+	 */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T8122_26B123, 0, true),
 	/*
 	 * M3 Pro (T6030), macOS 27.2 (26B123): runs on DART stream 0 (attaching
 	 * stream 15 on dart_ave0 faults at 0x27f100000 on H.264 and MCTF).
