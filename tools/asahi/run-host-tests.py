@@ -319,6 +319,8 @@ ASAHI_TESTS = {
                                    'publish-before-reserve', 'no-claim'), out()),
     'brcmf-pcie-dma-tests.py': [(out('--output'), PASS)]
         + mutations('--mutation', ('narrow-stream', 'ignore-aperture', 'revision-wide'), out('--output')),
+    'brcmf-pcie-wowl-dt-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('deep-hot-any-irq', 'deep-hot-kept'), out()),
     'brcmf-pcie-reset-irq-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('remove-irq-after-reset', 'reset-irq-after-reset', 'remove-reset-after-detach'), out()),
     'brcmf-ps-nap-tests.py': [(out(), PASS)]
@@ -351,7 +353,7 @@ ASAHI_TESTS = {
                                    'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                    's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                    's2idle-d0-allones-reprobe', 'wowl-deep-relay',
-                                   'wowl-deep-msi', 'wowl-deep-report'), out()),
+                                   'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],

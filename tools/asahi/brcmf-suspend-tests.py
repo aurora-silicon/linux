@@ -75,7 +75,7 @@ struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short de
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
  bool reset_wanted;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
- bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep;
+ bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep, wowl_deep_hot;
  int state, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
  struct { u32 tcm_base_address; } shared;
  struct { int intmask, mailboxmask, mailboxint; } *reginfo; };
@@ -696,12 +696,14 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(resumed_calls==1 && last_resumed_err==-EUCLEAN && !removes && !probes);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==1);cases++;
  /* WoWLAN in a firmware sleep the platform relays the wake for: prepare() decides it
-  * from the DT wake source, device_may_wakeup() and the platform; complete() forgets it. */
- for(int relay=0;relay<2;relay++)for(int deep=0;deep<2;deep++)for(int irq=0;irq<2;irq++) {
-  reset();relayed=relay;devinfo.wowl_irq=irq;
+  * from the DT wake source, the DT hot-resume property, device_may_wakeup() and the
+  * platform; complete() forgets it. */
+ for(int relay=0;relay<2;relay++)for(int deep=0;deep<2;deep++)for(int irq=0;irq<2;irq++)
+ for(int hot=0;hot<2;hot++) {
+  reset();relayed=relay;devinfo.wowl_irq=irq;devinfo.wowl_deep_hot=hot;
   pm_suspend_target_state=deep?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
   assert(!brcmf_pcie_pm_prepare(&device));
-  assert(bus.wowl_deep_relay==(relay&&deep&&irq));
+  assert(bus.wowl_deep_relay==(relay&&deep&&irq&&hot));
   brcmf_pcie_pm_complete(&device);assert(!bus.wowl_deep_relay && !devinfo.wowl_deep);cases++;
  }
  /* Not relayed: an armed MSI wake still refuses a deeper sleep. */
@@ -835,7 +837,7 @@ def main():
                                               'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                               's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                               's2idle-d0-allones-reprobe', 'wowl-deep-relay',
-                                              'wowl-deep-msi', 'wowl-deep-report'])
+                                              'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -885,6 +887,8 @@ def main():
     elif args.mutation == 'wowl-deep-msi':
         body = body.replace('if (devinfo->wowl_irq && devinfo->wowl_enabled &&\n\t    pm_suspend_target_state == PM_SUSPEND_TO_IDLE)',
                             'if (devinfo->wowl_irq && devinfo->wowl_enabled)')
+    elif args.mutation == 'wowl-deep-arm':
+        body = body.replace('devinfo->wowl_irq && devinfo->wowl_deep_hot &&', 'devinfo->wowl_irq &&')
     elif args.mutation == 'wowl-deep-report':
         body = body.replace('\tdevinfo->wowl_deep = false;\n\tshared', '\tshared')
     elif args.mutation == 'd0-quiesce':
