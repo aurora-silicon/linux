@@ -58,6 +58,8 @@ static u64 div64_ul(u64 a, unsigned long b) { return a / b; }
 #define GFP_KERNEL 0
 #define PM_OFF 0
 #define PM_FAST 2
+#define BRCMF_FW_BUSY 16
+#define BRCMF_FW_UNSUPPORTED 23
 #define BRCMF_C_UP 2
 #define BRCMF_C_DOWN 3
 #define BRCMF_C_GET_DTIMPRD 79
@@ -132,7 +134,7 @@ static bool check_vif_up(struct brcmf_cfg80211_vif *v)
 
 /* Firmware model. */
 static int fw_pm = -1, fw_pm2 = 200, fw_dtim = 1, fw_bcn_ret = 50, fw_rxchain = -1;
-static int fw_writes, fw_dtim_queries, fw_fail, fw_dtim_fail, fw_bcn_ret_fail, fw_bad;
+static int fw_writes, fw_dtim_queries, fw_fail, fw_dtim_fail, fw_dtim_fwerr, fw_bcn_ret_fail, fw_bad;
 static u32 fw_ap_dtim_prd = 1;
 static bool in_teardown;
 static s32 brcmf_fil_iovar_int_get(struct brcmf_if *ifp, const char *name, s32 *v)
@@ -176,6 +178,15 @@ static s32 brcmf_fil_iovar_int_set(struct brcmf_if *ifp, const char *name, u32 v
 		return -5;
 	fw_pm2 = v; fw_writes++;
 	return 0;
+}
+static s32 brcmf_fil_iovar_int_set_fwerr(struct brcmf_if *ifp, const char *name,
+					 u32 v, s32 *fwerr)
+{
+	s32 err = brcmf_fil_iovar_int_set(ifp, name, v);
+
+	if (fwerr)
+		*fwerr = err == -EBADE ? fw_dtim_fwerr : 0;
+	return err;
 }
 static s32 brcmf_fil_cmd_int_set(struct brcmf_if *ifp, u32 cmd, u32 v)
 { (void)ifp; if (cmd == BRCMF_C_SET_PM) fw_pm = v; return 0; }
@@ -268,7 +279,7 @@ static void setup(void)
 	nap_lock = &cfg.ps_nap.lock; nap_seen = &cfg.ps_nap;
 	fw_pm = -1; fw_pm2 = 200; fw_dtim = 1; fw_bcn_ret = 50; fw_rxchain = -1;
 	fw_writes = 0; fw_dtim_queries = 0; fw_fail = 0; fw_dtim_fail = 0;
-	fw_bcn_ret_fail = 0; fw_bad = 0; fw_ap_dtim_prd = 1;
+	fw_dtim_fwerr = 0; fw_bcn_ret_fail = 0; fw_bad = 0; fw_ap_dtim_prd = 1;
 	CHECK(brcmf_cfg80211_up(&ndev) == 0);
 }
 
@@ -414,6 +425,36 @@ int main(void)
 	CHECK(fw_dtim == 1 && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
 	CHECK(cfg.ps_nap.applied_dtim == 1 &&
 	      cfg.ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+
+	/* Transient firmware BUSY (-EBADE + -BRCMF_FW_BUSY) on DTIM 3 -> 1 restore
+	 * must not latch dtim_unsupported and must retry on the next restore. */
+	setup();
+	vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;
+	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+		run_work(&cfg.ps_nap.work);
+	CHECK(fw_dtim == BRCMF_PS_NAP_IDLE_DTIM && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_MS);
+	fw_dtim_fail = -EBADE;
+	fw_dtim_fwerr = -BRCMF_FW_BUSY;
+	CHECK(brcmf_cfg80211_down(&ndev) == 0);
+	CHECK(!cfg.ps_nap.dtim_unsupported && cfg.ps_nap.applied_dtim == BRCMF_PS_NAP_IDLE_DTIM);
+	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, false, -1) == 0);
+	fw_dtim_fail = 0;
+	fw_dtim_fwerr = 0;
+	CHECK(brcmf_cfg80211_up(&ndev) == 0);
+	CHECK(fw_dtim == 1 && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+	CHECK(!cfg.ps_nap.dtim_unsupported && cfg.ps_nap.applied_dtim == 1);
+
+	/* Confirmed firmware UNSUPPORTED (-EBADE + -BRCMF_FW_UNSUPPORTED) latches
+	 * dtim_unsupported so no further DTIM writes are attempted. */
+	setup();
+	vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;
+	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
+	fw_dtim_fail = -EBADE;
+	fw_dtim_fwerr = -BRCMF_FW_UNSUPPORTED;
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+		run_work(&cfg.ps_nap.work);
+	CHECK(cfg.ps_nap.dtim_unsupported && fw_dtim == 1);
 
 	/* Failed pm2_bcn_sleep_ret write is not cached and retries on next idle tick. */
 	setup();

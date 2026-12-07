@@ -3650,24 +3650,27 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 static void brcmf_ps_nap_set_dtim(struct brcmf_cfg80211_info *cfg,
 				  struct brcmf_if *ifp, u8 dtim, u32 bcn_ret)
 {
+	s32 fwerr = 0;
 	int err;
 
 	if (cfg->ps_nap.dtim_unsupported)
 		return;
 
-	err = brcmf_fil_iovar_int_set(ifp, "bcn_li_bcn", 0);
+	err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_bcn", 0, &fwerr);
 	if (!err)
-		err = brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", dtim);
+		err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_dtim", dtim,
+						    &fwerr);
 	if (err) {
-		if (err == -EBADE || err == -EOPNOTSUPP || err == -EINVAL) {
+		if ((err == -EBADE && fwerr == -BRCMF_FW_UNSUPPORTED) ||
+		    err == -EOPNOTSUPP) {
 			brcmf_dbg(INFO,
-				  "adaptive bcn_li_dtim=%u unsupported (%d), disabling\n",
-				  dtim, err);
+				  "adaptive bcn_li_dtim=%u unsupported (%d, fw %d), disabling\n",
+				  dtim, err, fwerr);
 			cfg->ps_nap.dtim_unsupported = true;
 		} else {
 			brcmf_dbg(INFO,
-				  "adaptive bcn_li_dtim=%u failed (%d), will retry\n",
-				  dtim, err);
+				  "adaptive bcn_li_dtim=%u failed (%d, fw %d), will retry\n",
+				  dtim, err, fwerr);
 		}
 		return;
 	}
