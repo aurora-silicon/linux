@@ -1094,6 +1094,77 @@ static void apple_sleep_test_t8132_amcc1_stop(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_LANES / 4], 0xfU);
 }
 
+struct apple_sleep_test_ext_wake_saved {
+	struct apple_sleep *sleep;
+	bool smc_woke_alone;
+	int lid_closed;
+	int radio_woke;
+};
+
+static void apple_sleep_test_ext_wake_restore(void *data)
+{
+	struct apple_sleep_test_ext_wake_saved *saved = data;
+
+	apple_sleep = saved->sleep;
+	WRITE_ONCE(sleep_smc_woke_alone, saved->smc_woke_alone);
+	WRITE_ONCE(sleep_lid_closed, saved->lid_closed);
+	WRITE_ONCE(sleep_radio_woke, saved->radio_woke);
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+}
+
+static void apple_sleep_test_external_dark_wake(struct kunit *test)
+{
+	struct apple_sleep_test_ext_wake_saved *saved;
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+
+	saved->sleep = apple_sleep;
+	saved->smc_woke_alone = READ_ONCE(sleep_smc_woke_alone);
+	saved->lid_closed = READ_ONCE(sleep_lid_closed);
+	saved->radio_woke = READ_ONCE(sleep_radio_woke);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_ext_wake_restore,
+						  saved), 0);
+
+	apple_sleep = NULL;
+	apple_sleep_reset_wake_state();
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+
+	/* Without smc_woke_alone, standalone-driver dark wake hooks stay no-ops. */
+	apple_sleep_lid_closed_wake(42);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	apple_sleep_port_wake(true, 42);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+
+	/* With smc_woke_alone set, closed-lid port and lid-closed wakes mark dark wake. */
+	apple_sleep_set_smc_woke_alone(true);
+	apple_sleep_port_wake(false, 42);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	apple_sleep_port_wake(true, 42);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 42U);
+
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_lid_closed_wake(55);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 55U);
+
+	/* Reset clears external smc_woke_alone alongside lid and radio wake state. */
+	apple_sleep_lid_at_wake(true);
+	apple_sleep_radio_at_wake(true);
+	apple_sleep_reset_wake_state();
+	KUNIT_EXPECT_EQ(test, apple_sleep_lid_closed_at_wake(), -ENODATA);
+	KUNIT_EXPECT_EQ(test, apple_sleep_radio_woke(), -ENODATA);
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_port_wake(true, 66);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
@@ -1117,6 +1188,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
+	KUNIT_CASE(apple_sleep_test_external_dark_wake),
 	{}
 };
 

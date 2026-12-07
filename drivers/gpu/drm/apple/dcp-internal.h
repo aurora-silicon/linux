@@ -665,6 +665,13 @@ struct dcp_camera_indicator {
 	unsigned long deadline;
 	struct drm_plane *plane;
 	struct drm_framebuffer *fb;
+	/*
+	 * fb's pixels, and the dot they hold (dot 0: none yet). Written under
+	 * ctl (and lock, with fb), read under ctl.
+	 */
+	u32 *px;
+	struct dcp_ind_geometry painted;
+	bool painted_premultiplied;
 	u32 surf;
 	bool has_surf;
 };
@@ -1232,6 +1239,11 @@ struct apple_dcp {
 	 * and the display's return has user space set a mode again).
 	 */
 	bool sleep_v27_torn;
+	/*
+	 * Its display on the fixed HDMI output was released for a firmware sleep, as one on a
+	 * USB-C port is (dcp_fabric_hdmi_sleep_release()): the sleep's end connects it again.
+	 */
+	bool sleep_v27_hdmi;
 	/* V27 sleep: the wait for an HPD low's answer while a display that never returned is let go */
 	unsigned int v27_hpd_low_ms;
 	/* Unhandled application traffic permanently invalidates the sleep's inventory. */
@@ -1696,6 +1708,8 @@ struct apple_dcp {
 	/* Internal panel identity; NULL without an internal panel. */
 	struct dcp_panel_identity *panel_identity;
 	struct dcp_cec *cec;
+	/* HDCP 2.2 transmitter state, NULL without HDCP (dcp-hdcp.c). */
+	struct dcp_hdcp *hdcp;
 };
 
 /* A DCP driven through the firmware's iBoot interface alone. */

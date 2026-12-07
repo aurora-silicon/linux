@@ -414,7 +414,8 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 	};
 
 	if (to_apple_plane(plane)->indicator) {
-		u32 margin = DCP_INDICATOR_MARGIN;
+		/* The indicator's own inset (dcp_ind_geometry() puts it at y). */
+		u32 margin = new_plane_state->crtc_y > 0 ? new_plane_state->crtc_y : 0;
 		u32 x = phys->hdisplay > src_rect.w + margin ?
 			phys->hdisplay - src_rect.w - margin : 0;
 		u32 y = phys->vdisplay > src_rect.h + margin ?
@@ -540,9 +541,10 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 
 	if (to_apple_plane(plane)->indicator && fb &&
 	    crtc_state->mode.hdisplay > 0) {
+		/* Keep the right inset equal to the top one across mode width changes. */
 		int target_x = crtc_state->mode.hdisplay -
 			       (int)new_plane_state->crtc_w -
-			       DCP_INDICATOR_MARGIN;
+			       max(new_plane_state->crtc_y, 0);
 
 		new_plane_state->crtc_x = target_x > 0 ? target_x : 0;
 	}

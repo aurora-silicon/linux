@@ -1671,9 +1671,50 @@ restore_outer:
 
 static void cs42l84_revert_hs(struct cs42l84_private *cs42l84);
 
+/* HS_DET_STATUS2 bits 1:0 after a level detection on the bias pin */
+#define CS42L84_HS_DET_OPEN	0b00
+#define CS42L84_HS_DET_LOAD	0b10
+#define CS42L84_HS_DET_SHORT	0b11
+
+/*
+ * Bias one pin of the pair through @sw, ground the other, and return what
+ * the level detection sees on the biased pin. A microphone reads as a load,
+ * the headset ground as a short. HSBIAS and the level detection circuitry
+ * must already be powered up.
+ */
+static unsigned int cs42l84_detect_mic(struct cs42l84_private *cs42l84,
+				       unsigned int sw)
+{
+	unsigned int reg = CS42L84_HS_DET_OPEN;
+
+	regmap_update_bits(cs42l84->regmap, CS42L84_MISC_DET_CTL,
+			   CS42L84_MISC_DET_CTL_DETECT_MODE,
+			   FIELD_PREP(CS42L84_MISC_DET_CTL_DETECT_MODE, 0));
+	regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, sw);
+	regmap_update_bits(cs42l84->regmap, CS42L84_HS_DET_CTL2,
+			   CS42L84_HS_DET_CTL2_SET,
+			   FIELD_PREP(CS42L84_HS_DET_CTL2_SET, 0));
+
+	regmap_update_bits(cs42l84->regmap, CS42L84_MISC_DET_CTL,
+			   CS42L84_MISC_DET_CTL_DETECT_MODE,
+			   FIELD_PREP(CS42L84_MISC_DET_CTL_DETECT_MODE, 3));
+
+	/* TODO: Optimize */
+	msleep(50);
+
+	regmap_read(cs42l84->regmap, CS42L84_HS_DET_STATUS2, &reg);
+	return reg & 0b11;
+}
+
 static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 {
-	unsigned int reg;
+	static const unsigned int legs[] = {
+		CS42L84_HS_SWITCH_GND_HS3,
+		CS42L84_HS_SWITCH_GND_HS4,
+	};
+	unsigned int status = CS42L84_HS_DET_OPEN;
+	unsigned int sw = CS42L84_HS_SWITCH_GND_BOTH;
+	int i;
 
 	cs42l84_remote_stop(cs42l84);
 
@@ -1692,61 +1733,46 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	/* TODO: Optimize */
 	msleep(50);
 
-	/* Connect HSBIAS in CTIA wiring */
-	/* TODO: Should likely be subject of detection */
-	regmap_write(cs42l84->regmap,
-		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_HS4);
-	regmap_update_bits(cs42l84->regmap,
-		CS42L84_HS_DET_CTL2,
-		CS42L84_HS_DET_CTL2_SET,
-		FIELD_PREP(CS42L84_HS_DET_CTL2_SET, 0));
+	/*
+	 * Find the microphone: bias HS4 with HS3 grounded (a CTIA plug on
+	 * the usual wiring) first, then the other way round. Either a plug
+	 * of the other standard or a jack wired the other way round puts the
+	 * headset ground on HS4. A wrong guess leaves the headphone return on
+	 * the bias pin: no microphone, no remote buttons, and both earpieces
+	 * in series between the two channels.
+	 */
+	for (i = 0; i < ARRAY_SIZE(legs); i++) {
+		status = cs42l84_detect_mic(cs42l84, legs[i]);
+		if (status == CS42L84_HS_DET_LOAD) {
+			sw = legs[i];
+			break;
+		}
+	}
 
-	regmap_update_bits(cs42l84->regmap,
-		CS42L84_MISC_DET_CTL,
-		CS42L84_MISC_DET_CTL_DETECT_MODE,
-		FIELD_PREP(CS42L84_MISC_DET_CTL_DETECT_MODE, 3));
-
-	/* TODO: Optimize */
-	msleep(50);
-
-	regmap_read(cs42l84->regmap, CS42L84_HS_DET_STATUS2, &reg);
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_MISC_DET_CTL,
 		CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET,
 		CS42L84_MISC_DET_CTL_PDN_MIC_LVL_DET);
 
-	switch (reg & 0b11) {
-	case 0b11: /* shorted */
-	case 0b00: /* open */
+	if (status == CS42L84_HS_DET_LOAD) {
+		dev_dbg(cs42l84->dev, "Detected mic, ground on HS%d\n",
+			sw == CS42L84_HS_SWITCH_GND_HS3 ? 3 : 4);
+		cs42l84->hs_type = SND_JACK_HEADSET;
+	} else {
 		/* Power down HSBIAS */
 		regmap_update_bits(cs42l84->regmap,
 			CS42L84_MISC_DET_CTL,
 			CS42L84_MISC_DET_CTL_HSBIAS_CTL,
 			FIELD_PREP(CS42L84_MISC_DET_CTL_HSBIAS_CTL, 1)); /* 0.0 V */
-		break;
-	}
-
-	switch (reg & 0b11) {
-	case 0b10: /* load */
-		dev_dbg(cs42l84->dev, "Detected mic\n");
-		cs42l84->hs_type = SND_JACK_HEADSET;
-		break;
-
-	case 0b00: /* open */
-		dev_dbg(cs42l84->dev, "Detected open circuit on HS4\n");
-		fallthrough;
-	case 0b11: /* shorted */
-	default:
+		/* No microphone: ground both pins, whichever is the return */
+		regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, sw);
 		cs42l84->hs_type = SND_JACK_HEADPHONE;
 		dev_dbg(cs42l84->dev, "Detected bare headphone (no mic)\n");
-		break;
 	}
 
-	cs42l84->hs_gnd_sel = CS42L84_DCID_GND_HS3;
+	/* DCID measures against the pin that carries the headset ground */
+	cs42l84->hs_gnd_sel = sw == CS42L84_HS_SWITCH_GND_HS4 ?
+			      CS42L84_DCID_GND_HS4 : CS42L84_DCID_GND_HS3;
 	cs42l84_dcid_measure_locked(cs42l84,
 				    cs42l84->tip_state == CS42L84_PLUG ||
 				    cs42l84->ring_state == CS42L84_PLUG);
@@ -1785,12 +1811,7 @@ static void cs42l84_revert_hs(struct cs42l84_private *cs42l84)
 	/* Disconnect HSBIAS */
 	regmap_write(cs42l84->regmap,
 		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_REF_HS4 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS4);
+		CS42L84_HS_SWITCH_GND_BOTH);
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_DET_CTL2,
 		CS42L84_HS_DET_CTL2_SET,
@@ -1984,12 +2005,7 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 	/* Disconnect HSBIAS (initially) */
 	regmap_write(cs42l84->regmap,
 		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_REF_HS4 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS4);
+		CS42L84_HS_SWITCH_GND_BOTH);
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_DET_CTL2,
 		CS42L84_HS_DET_CTL2_SET | CS42L84_HS_DET_CTL2_CTL,

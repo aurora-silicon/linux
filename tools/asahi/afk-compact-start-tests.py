@@ -851,6 +851,9 @@ def main():
         function(sources[AFK_C], 'afk_start_compact_service'),
         function(sources[AFK_C], 'afk_start_service'),
         function(sources[AFK_C], 'afk_compact_cut_of'),
+        # No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP.
+        'static const struct apple_epic_service_ops *dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *name, bool cut)\n'
+        '{ (void)ep; (void)name; (void)cut; return NULL; }\n',
         function(sources[AFK_C], 'afk_compact_match_service'),
         function(sources[AFK_C], 'afk_compact_slot'),
         function(sources[AFK_C], 'afk_recv_handle_compact_init'),
