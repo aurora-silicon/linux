@@ -471,6 +471,31 @@ static const struct ave_variant ave_t8142 = {
 };
 
 /*
+ * The M6 (T8152) with the macOS 27.2 (26B123) stub, as on the Mac mini
+ * (J873g): TEXT 0x14c000 (CRC 90325b61) and DATA 0x12c000. Uses device 30
+ * (handshake type 30), the v40 coprocessor register layout, SVE mailbox idle
+ * at +0x118, and the 26B123 command layout.
+ */
+static const struct ave_fw_build ave_t8152_builds[] = {
+	{ "26B123", 0x14c000, 0x12c000, AVE_FW_TEXT_CRC_T8152_26B123, 0x4224 },
+};
+
+static const struct ave_variant ave_t8152 = {
+	.regs = &ave_coproc_v40,
+	.builds = ave_t8152_builds,
+	.build_count = ARRAY_SIZE(ave_t8152_builds),
+	.boot_device_id = 30,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = U64_MAX,
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 30,
+	.lfs_ref_scale = 2,
+	.mbox_idle = 0x118,
+	.boot_qualified = true,
+};
+
+/*
  * The M3 generation (T8122, T6030, T6031, and both dies of T6032) has the
  * T8112 encoder's register windows, interrupt order and power states, but
  * iBoot preloads a firmware build of its own: on a J615 under macOS 27.2 the
@@ -660,6 +685,17 @@ static int ave_dart_audit_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(ave_dart_audit);
 
+static int ave_fw_log_debugfs_show(struct seq_file *m, void *unused)
+{
+	struct ave_dev *ave = m->private;
+
+	mutex_lock(&ave->hw_lock);
+	ave_fw_log_show(ave, m);
+	mutex_unlock(&ave->hw_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ave_fw_log_debugfs);
+
 static void ave_debugfs_init(struct ave_dev *ave)
 {
 	static const char *const names[2][AVE_IMAGE_COUNT] = {
@@ -681,6 +717,8 @@ static void ave_debugfs_init(struct ave_dev *ave)
 	debugfs_create_file("inject_wedge", 0200, ave->debugfs, ave,
 			    &ave_inject_wedge_fops);
 	debugfs_create_file("dart_audit", 0400, ave->debugfs, ave, &ave_dart_audit_fops);
+	debugfs_create_file("fw_log", 0400, ave->debugfs, ave, &ave_fw_log_debugfs_fops);
+	debugfs_create_u8("fw_log_level", 0600, ave->debugfs, &ave->fw_log_level);
 	for (unsigned int c = 0; c < 2; c++)
 		for (unsigned int k = 0; k < AVE_IMAGE_COUNT; k++) {
 			struct debugfs_blob_wrapper *blob;
@@ -764,7 +802,8 @@ static int ave_map_darts(struct ave_dev *ave)
 			of_node_put(args.np);
 			return ret;
 		}
-		if (!of_device_is_compatible(args.np, "apple,t8110-dart") ||
+		if ((!of_device_is_compatible(args.np, "apple,t8110-dart") &&
+		     !of_device_is_compatible(args.np, "apple,t8152-ave-dart")) ||
 		    args.args_count != 1 || args.args[0] >= 32 ||
 		    of_address_to_resource(args.np, 0, &res)) {
 			of_node_put(args.np);
@@ -883,9 +922,12 @@ static int ave_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = devm_pm_domain_attach_list(dev, &pd_data, &ave->pd_list);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "cannot attach power domains\n");
+	if (!dev->pm_domain) {
+		ret = devm_pm_domain_attach_list(dev, &pd_data, &ave->pd_list);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "cannot attach power domains\n");
+	}
 
 	ret = ave_attach_dma_faults(ave);
 	if (ret)
@@ -1044,6 +1086,7 @@ static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t8132-ave", .data = &ave_t8132 },
 	{ .compatible = "apple,t8140-ave", .data = &ave_t8140 },
 	{ .compatible = "apple,t8142-ave", .data = &ave_t8142 },
+	{ .compatible = "apple,t8152-ave", .data = &ave_t8152 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, ave_of_match);

@@ -240,6 +240,12 @@ enum ave_opcode {
  */
 #define AVE_FW_TEXT_CRC_T8142_26B123 0x24eb4625
 /*
+ * The M6 (T8152) build of macOS 27.2 (26B123), as preloaded on the Mac mini
+ * (J873g): TEXT 0x14c000, DATA 0x12c000, with the loader's per-boot word at
+ * TEXT 0x4224 zeroed.
+ */
+#define AVE_FW_TEXT_CRC_T8152_26B123 0x90325b61
+/*
  * The M2 Ultra (T6022) build of AppleAVE2FW 6070.11.1, macOS 13.5, with the
  * DATA link cell at TEXT 0x423c zeroed.
  */
@@ -378,6 +384,7 @@ struct ave_dev {
 	/* debugfs: the last Start and first Process built, per codec */
 	struct dentry *debugfs;
 	void *dump[2][AVE_IMAGE_COUNT];
+	u8 fw_log_level;
 
 	/* Serialises every firmware and ring access. */
 	struct mutex hw_lock;
@@ -511,6 +518,7 @@ struct ave_params {
 	u8 vui_transfer; /* ITU-T H.273 transfer_characteristics */
 	u8 vui_matrix; /* ITU-T H.273 matrix_coeffs */
 	u8 vui_full_range; /* video_full_range_flag (0 limited, 1 full) */
+	bool gen19; /* device_type >= 29 (M6 / T8152) */
 };
 
 struct ave_slot {
@@ -565,14 +573,18 @@ struct ave_session {
 	struct ave_buf client_mem;
 	/* 6070: per-session firmware-generated VPS/SPS/PPS output. */
 	struct ave_buf param_sets;
+	u8 param_sets_cache[256];
+	size_t param_sets_cache_len;
 	struct ave_buf ref_a[AVE_MAX_REFS];
 	struct ave_buf ref_b[AVE_MAX_REFS];
 	struct ave_buf ref_c[AVE_MAX_REFS];
+	size_t ref_c_meta;
 	struct ave_buf ref_d[AVE_MAX_REFS];
 	struct ave_buf ref_e[AVE_MAX_REFS];
 	struct ave_buf ref_f[AVE_MAX_REFS];
 	struct ave_buf mb;
 	struct ave_buf mb_extra[2];
+	struct ave_buf lrs_neighbor_mv;
 	struct ave_buf row_a[AVE_NEIGHBOUR_SETS];
 	struct ave_buf row_b[AVE_NEIGHBOUR_SETS];
 	struct ave_buf fixed[AVE_NEIGHBOUR_SETS];
@@ -724,6 +736,7 @@ int ave_fw_ensure_running(struct ave_dev *ave);
 int ave_dart_audit(struct ave_dev *ave, const char *when);
 struct seq_file;
 void ave_dart_dump(struct ave_dev *ave, struct seq_file *m);
+void ave_fw_log_show(struct ave_dev *ave, struct seq_file *m);
 void ave_fw_halt(struct ave_dev *ave);
 int ave_fw_shutdown(struct ave_dev *ave);
 int ave_fw_runtime_suspend(struct ave_dev *ave);
