@@ -906,8 +906,12 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	ret = apple_smc_add_described_devices(smc, apple_smc_described_devs,
 					      ARRAY_SIZE(apple_smc_described_devs));
-	if (ret || !described)
+	if (ret)
 		return ret;
+	/* The SMC relays the radios' wake in a firmware sleep: apple_sleep_radio_wake_relayed() */
+	apple_sleep_set_radio_wake_relay(apple_smc_wake_reason_bit(smc, "wifibt") >= 0);
+	if (!described)
+		return 0;
 
 	return apple_smc_add_described_devices(smc, apple_smc_t6050_described_devs,
 					       ARRAY_SIZE(apple_smc_t6050_described_devs));
@@ -2232,6 +2236,7 @@ static void apple_smc_remove(struct platform_device *pdev)
 	 * before this can run, and unregister excludes future scope setup.
 	 */
 	apple_sleep_smc_unregister(&pdev->dev);
+	apple_sleep_set_radio_wake_relay(false);
 }
 
 static struct platform_driver apple_smc_driver = {
