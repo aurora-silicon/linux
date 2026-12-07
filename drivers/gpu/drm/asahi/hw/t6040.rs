@@ -250,8 +250,9 @@ const BUILD_26B123: fw::variant::Build = fw::variant::Build {
             ],
         },
     ],
+    // TA mode 0, as on 25G83: TA mode 1 (the M4 Max's 26B123 rule) ran GPU-bound glmark2
+    // scenes 6-13% slower on the J616s at the same clock.
     variant: &fw::variant::Variant {
-        ta_mode_1: true,
         render_id_at_create: true,
         ..fw::variant::V26B123
     },

@@ -1836,11 +1836,11 @@ mod ta_mode_tests {
         assert!(b123.ta_mode_1);
         assert_eq!(b123.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert!(!pro.ta_mode_1);
-        // The M4 Pro runs 26B123 with the M4 Max's 26B123 rules.
+        // The M4 Pro runs 26B123 with the M4 Max's 26B123 rules, but keeps TA mode 0.
         assert_eq!(pro_b123.compute, b123.compute);
         assert_eq!(pro_b123.split_firmware_area, b123.split_firmware_area);
         assert_eq!(pro_b123.programs, b123.programs);
-        assert_eq!(pro_b123.ta_mode_1, b123.ta_mode_1);
+        assert!(!pro_b123.ta_mode_1);
         assert_eq!(pro_b123.tvb_normal_blocks, b123.tvb_normal_blocks);
         assert_eq!(pro_b123.render_id_at_create, b123.render_id_at_create);
         assert!(!V25F84.ta_mode_1);
