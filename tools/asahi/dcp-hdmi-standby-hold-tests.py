@@ -337,11 +337,11 @@ int main(void)
 '''
 
 MUTATIONS = {
-    'mod-delayed-work': (DCP, 'if (unplug == dcp->hdmi_off_unplug_armed)',
+    'mod-delayed-work': ('dcp_hdmi_off_set_unplug', 'if (unplug == dcp->hdmi_off_unplug_armed)',
                          'if (false)'),
-    'no-replug-cancel': (DCP, 'dcp_hdmi_off_set_unplug(dcp, !connected);',
+    'no-replug-cancel': ('dcp_hdmi_off_hotplug', 'dcp_hdmi_off_set_unplug(dcp, !connected);',
                          'if (!connected) dcp_hdmi_off_set_unplug(dcp, true);'),
-    'error-is-high': (DCP, '\tif (hpd < 0) {', '\tif (hpd < 0 && 0) {'),
+    'error-is-high': ('dcp_hdmi_off_report_unplug', '\tif (hpd < 0) {', '\tif (hpd < 0 && 0) {'),
 }
 
 
@@ -353,13 +353,15 @@ def main():
 
     src = {p: (ROOT / p).read_text() for p in (IOMFB, DCP, HEADER, INTERNAL, SLEEP)}
     if args.mutation:
-        path, old, new = MUTATIONS[args.mutation]
-        if src[path].count(old) != 1:
+        name, old, new = MUTATIONS[args.mutation]
+        original = function(src[DCP], name)
+        if original.count(old) != 1:
             sys.exit(f'mutation {args.mutation}: pattern not unique')
-        src[path] = src[path].replace(old, new)
+        mutated = original.replace(old, new)
         if args.mutation == 'mod-delayed-work':
-            src[DCP] = src[DCP].replace('queue_delayed_work(system_freezable_wq',
-                                        'mod_delayed_work(system_freezable_wq')
+            mutated = mutated.replace('queue_delayed_work(system_freezable_wq',
+                                      'mod_delayed_work(system_freezable_wq')
+        src[DCP] = src[DCP].replace(original, mutated)
     branch = hotplug_branch(src[IOMFB])
     hold = (function(src[DCP], 'dcp_hdmi_off_set_unplug') +
             function(src[DCP], 'dcp_hdmi_off_hotplug'))

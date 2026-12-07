@@ -53,6 +53,7 @@ MUTATIONS = {
 }
 
 HARNESS = r'''
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -122,8 +123,7 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 }
 static void dcp_hdmi_forget_attachment(struct apple_dcp *dcp)
 {
-	if (!dcp_typec_fabric_lock)
-		abort();
+	assert(dcp_typec_fabric_lock);
 	dcp->reported = false;
 }
 static void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
