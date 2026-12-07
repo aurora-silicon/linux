@@ -300,8 +300,16 @@ struct ParkedReplay {
     packet: Arc<Packet>,
 }
 
+static RENDER_REPLAY_PARKED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn any_replay_parked() -> bool {
+    RENDER_REPLAY_PARKED.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 impl ParkedReplay {
     fn new(packet: Arc<Packet>) -> Self {
+        RENDER_REPLAY_PARKED.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         packet.context.inc_render_active();
         Self { packet }
     }
@@ -310,6 +318,7 @@ impl ParkedReplay {
 impl Drop for ParkedReplay {
     fn drop(&mut self) {
         self.packet.context.dec_render_active();
+        RENDER_REPLAY_PARKED.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -1611,6 +1620,9 @@ impl Pair {
             .map_err(|_| EBUSY)?;
         self.prepared = None;
         packet.mark_published();
+        if let Some(dep) = crate::g17::fw::kick::KickDependency::new(qids[1], kicks[1]) {
+            packet.context.note_render_kick(self.slot, epoch, packet.order.sequence, dep, &packet);
+        }
         work.channel_published(self.slot, qids, next_ordinal);
         // The Active now retains this Packet and its identity and QoS pins; it
         // replaces the configuration-only identity owner.

@@ -309,6 +309,20 @@ impl Kill {
     }
 }
 
+struct LatestRender {
+    slot: u8,
+    generation: u64,
+    sequence: u64,
+    dep: super::fw::kick::KickDependency,
+    packet: Arc<super::job::Packet>,
+}
+
+#[derive(Default)]
+struct LatestRenderState {
+    multi_slot: bool,
+    latest: Option<LatestRender>,
+}
+
 pub(crate) struct Context {
     /// The GPU runs the M5 firmware's protocol.
     m5: bool,
@@ -341,6 +355,7 @@ pub(crate) struct Context {
     render_seen: AtomicBool,
     /// Number of currently active (published and unretired) render entries for this context.
     render_active: AtomicU32,
+    latest_render: Arc<Mutex<LatestRenderState>>,
     qos: Arc<QosLease>,
     owner_pid: u32,
     states: WorkStates,
@@ -473,6 +488,10 @@ impl Context {
         let kill = Arc::new(Kill::new(), GFP_KERNEL)?;
         let order_wait =
             Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
+        let latest_render = Arc::pin_init(
+            new_mutex!(LatestRenderState::default(), "G17 context latest render"),
+            GFP_KERNEL,
+        )?;
         Ok(Self {
             m5: alloc.uat.is_m5(),
             execution,
@@ -489,6 +508,7 @@ impl Context {
             compute_ordinal: AtomicU32::new(0),
             render_seen: AtomicBool::new(false),
             render_active: AtomicU32::new(0),
+            latest_render,
             qos,
             owner_pid,
             states: match &share {
@@ -539,7 +559,76 @@ impl Context {
         self.render_active.fetch_add(1, Ordering::AcqRel);
     }
     pub(crate) fn dec_render_active(&self) {
-        self.render_active.fetch_sub(1, Ordering::AcqRel);
+        if self.render_active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let old = {
+                let mut state = self.latest_render.lock();
+                state.multi_slot = false;
+                state.latest.take()
+            };
+            drop(old);
+        }
+    }
+
+    pub(crate) fn note_render_kick(
+        &self,
+        slot: u8,
+        generation: u64,
+        sequence: u64,
+        dep: super::fw::kick::KickDependency,
+        packet: &Arc<super::job::Packet>,
+    ) {
+        let old = {
+            let mut state = self.latest_render.lock();
+            if let Some(prev) = &state.latest {
+                if prev.slot != slot {
+                    state.multi_slot = true;
+                    state.latest.take()
+                } else {
+                    state.latest.replace(LatestRender {
+                        slot,
+                        generation,
+                        sequence,
+                        dep,
+                        packet: packet.clone(),
+                    })
+                }
+            } else if !state.multi_slot {
+                state.latest.replace(LatestRender {
+                    slot,
+                    generation,
+                    sequence,
+                    dep,
+                    packet: packet.clone(),
+                })
+            } else {
+                None
+            }
+        };
+        drop(old);
+    }
+
+    pub(crate) fn try_render_kick_dep(
+        &self,
+        generation: u64,
+        through: u64,
+        status: &Arc<super::status::VmStatus>,
+    ) -> Option<super::fw::kick::KickDependency> {
+        let state = self.latest_render.lock();
+        if state.multi_slot {
+            return None;
+        }
+        let latest = state.latest.as_ref()?;
+        if latest.generation != generation || latest.sequence != through {
+            return None;
+        }
+        if !Arc::ptr_eq(latest.packet.completion.status(), status) {
+            return None;
+        }
+        if latest.packet.completion.scheduler_fence_status() != 0 {
+            return None;
+        }
+        latest.packet.completion.note_firmware_consumer();
+        Some(latest.dep)
     }
     pub(crate) fn note_compute_binding(&self, owned: bool) {
         if owned {
