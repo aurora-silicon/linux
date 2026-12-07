@@ -522,14 +522,18 @@ impl platform::Driver for AsahiPlatformDriver {
             (hw::GpuGen::G13, _, &[12, 3, 0]) => {
                 gpu::GpuManagerG13V12_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
             }
-            (hw::GpuGen::G14, hw::GpuVariant::G, &[12, 4, 0]) => {
-                gpu::GpuManagerG14V12_4::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
-            }
             (hw::GpuGen::G13, _, &[13, 5, 0]) => {
                 gpu::GpuManagerG13V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
             }
-            (hw::GpuGen::G14, hw::GpuVariant::G, &[13, 5, 0]) => {
-                gpu::GpuManagerG14V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
+            // M2 (G14G) runs GPU firmware 27.2 only (probe_g14_v27_2). Its older firmware must
+            // not reach the G14X arm below.
+            (hw::GpuGen::G14, hw::GpuVariant::G, _) => {
+                dev_err!(
+                    pdev.as_ref(),
+                    "M2 GPU firmware {:?} is not supported; update the system firmware to 27.2\n",
+                    compat
+                );
+                return Err(ENODEV);
             }
             (hw::GpuGen::G14, _, &[13, 5, 0]) => {
                 gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::Gpu>
