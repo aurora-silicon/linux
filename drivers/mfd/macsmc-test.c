@@ -692,7 +692,33 @@ static void macsmc_wifibt_wake_bit_test(struct kunit *test)
 							   BIT_ULL(63), "wifibt"));
 }
 
+/* Only a board's own table (apple,wake-reason-names) says the SMC relays the radio's wake. */
+static void macsmc_radio_wake_relay_test(struct kunit *test)
+{
+	static const struct apple_smc_wake_reason no_wifibt[] = {
+		{ 8, "lid" }, { }
+	};
+	static const struct apple_smc_wake_reason with_wifibt[] = {
+		{ 8, "lid" }, { 13, "wifibt" }, { }
+	};
+	struct macsmc_test_context *ctx = test->priv;
+
+	/* The built-in fallback names wifibt (bit 23), but describes no board. */
+	ctx->smc.wake_reasons = apple_smc_t8140_wake_reasons;
+	ctx->smc.wake_reasons_described = false;
+	KUNIT_EXPECT_EQ(test, apple_smc_wake_reason_bit(&ctx->smc, "wifibt"), 23);
+	KUNIT_EXPECT_FALSE(test, apple_smc_radio_wake_relay(&ctx->smc));
+
+	ctx->smc.wake_reasons = no_wifibt;
+	ctx->smc.wake_reasons_described = true;
+	KUNIT_EXPECT_FALSE(test, apple_smc_radio_wake_relay(&ctx->smc));
+
+	ctx->smc.wake_reasons = with_wifibt;
+	KUNIT_EXPECT_TRUE(test, apple_smc_radio_wake_relay(&ctx->smc));
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
+	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
 	KUNIT_CASE(macsmc_key_index_test),
 	KUNIT_CASE(macsmc_key_error_test),
