@@ -12173,17 +12173,14 @@ static int dcp_s2r_ext_idle_stop(struct apple_dcp *dcp)
 	apple_rtkit_poll(dcp->rtk);
 	apple_rtkit_flush_rx(dcp->rtk);
 
+	/*
+	 * Do not retry apple_rtkit_sleep_stop() on failure: if AP idle was
+	 * accepted or is already in flight before timing out, a second AP idle
+	 * transitions an already-idle AP state and crashes the firmware
+	 * ("Invalid AP power"). Fall straight into the undo path while the
+	 * firmware is still alive (matching dcp_s2r_quiesce()).
+	 */
 	ret = apple_rtkit_sleep_stop(dcp->rtk, control);
-	if (ret && !READ_ONCE(dcp->crashed) &&
-	    (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
-		dev_warn(dcp->dev,
-			 "firmware refused idle: %d, control %#x status %#x: retrying once\n",
-			 ret, readl(control), readl(status));
-		apple_rtkit_poll(dcp->rtk);
-		apple_rtkit_flush_rx(dcp->rtk);
-		msleep(30);
-		ret = apple_rtkit_sleep_stop(dcp->rtk, control);
-	}
 	if (!ret)
 		return 0;
 
