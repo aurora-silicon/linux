@@ -22,6 +22,7 @@ use std::sync::{Arc,atomic::{AtomicU32,AtomicUsize,Ordering}};
 type Result<T=()> = std::result::Result<T,i32>;
 const EIO:i32=-5;const EBUSY:i32=-16;const EINVAL:i32=-22;
 fn now_ns()->u64{123}
+fn note_release_wait(_: u64) {}
 struct Context {live:Arc<AtomicUsize>}
 impl Context {fn note_compute_binding(&self,_:bool){} fn retain_firmware_pages(&self){} fn new(live:&Arc<AtomicUsize>)->Arc<Self>{live.fetch_add(1,Ordering::SeqCst);Arc::new(Self{live:live.clone()})}}
 impl Drop for Context {fn drop(&mut self){self.live.fetch_sub(1,Ordering::SeqCst);}}

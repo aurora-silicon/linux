@@ -108,6 +108,9 @@ impl kernel::debugfs::Writer for View {
             writeln!(f, "lower_band bytes={} spare={} window_bytes={} refused_fragmented={}",
                      range.end - floor, spare, windows, fragmented)?;
         }
+        let [releases, release_max, release_ns] = super::queue::compute::release_waits();
+        writeln!(f, "compute_pool_releases consumed={} wait_max_ns={} wait_ns={}",
+                 releases, release_max, release_ns)?;
         let upper = uat.kernel_dynamic_range();
         for (name, vm, range) in [
             ("dynamic_lower_bytes", uat.kernel_lower_vm(), uat.kernel_lower_dynamic_range()),

@@ -262,6 +262,7 @@ impl<T> std::ops::Deref for KVec<T> { type Target = Vec<T>; fn deref(&self) -> &
 impl<T> std::ops::DerefMut for KVec<T> { fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.0 } }
 
 fn now_ns() -> u64 { 5_000_000_000 }
+fn note_release_wait(_: u64) {}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ComputeCapacity(u32);

@@ -22,7 +22,7 @@ use crate::g17::{
     object::{Allocator, CpuMap, Family, KernelObject, Pool, PooledObject},
 };
 use crate::mmu;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 use kernel::{prelude::*, sync::Arc};
 use retirement::{Cursors, RECORD_SLOTS};
 
@@ -726,6 +726,21 @@ impl Kit {
 /// The page-pool row of a fresh queue's pool at QID `qid`, installed before the queue is built.
 pub(crate) fn pool_descriptor(pages: &crate::g17::freelist::Pages, qid: u8) -> Result<PoolDescriptor> {
     pages.descriptor(ComputePool::slot(qid))
+}
+
+/// Pool releases the firmware consumed: how many, and the longest and total time from the
+/// release's publication to its observation (ns), for the capacity snapshot.
+static RELEASE_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn note_release_wait(ns: u64) {
+    RELEASE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    RELEASE_WAITS[1].fetch_max(ns, Ordering::Relaxed);
+    RELEASE_WAITS[2].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// See [`RELEASE_WAITS`].
+pub(crate) fn release_waits() -> [u64; 3] {
+    RELEASE_WAITS.each_ref().map(|value| value.load(Ordering::Relaxed))
 }
 
 /// Installed graph and its exact logical owner. A released idle graph may change owners only
@@ -2590,7 +2605,9 @@ impl Queue {
             .and_then(|binding| binding.descriptors.take());
         let ring = self.graph.vacate_ring();
         self.pool_phase = PoolPhase::Vacant;
-        self.release_sent_ns = None;
+        if let Some(sent) = self.release_sent_ns.take() {
+            note_release_wait(crate::g17::now_ns().saturating_sub(sent));
+        }
         Ok(Some(Vacated {
             _alias: alias,
             pages,
