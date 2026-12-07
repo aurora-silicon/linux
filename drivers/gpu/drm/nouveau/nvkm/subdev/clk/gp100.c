@@ -315,7 +315,7 @@ gp100_bios_parse_slaves(struct nvkm_bios *bios, u8 *xbar_ratio, u32 *xbar_max,
 	u32 dom_tbl, prog_tbl, stride, o;
 	u8 ver, hdr, esz, cnt, hal;
 	u8 pver, phdr, pesz, pcnt, ssz, scnt, vfsz, vfcnt;
-	u8 gpc_lo, gpc_hi, xbar_lo, xbar_hi, sys_lo, sys_hi;
+	u8 gpc_lo, gpc_hi, xbar_lo = 0, xbar_hi = 0, sys_lo = 0, sys_hi = 0;
 	bool have_xbar = false, have_sys = false;
 	u32 i;
 
