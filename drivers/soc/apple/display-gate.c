@@ -2392,8 +2392,9 @@ static void __init gate_t6041_internal(void)
 	ret = -EINVAL;
 	nodes[T6041_DISPLAY] = of_find_node_by_path("disp0");
 	nodes[T6041_PIODMA] = of_get_child_by_name(nodes[T6041_DCP], "piodma");
+	/* A Mac with no panel (the J575c) describes none: the DCP then runs without one. */
 	nodes[T6041_PANEL] = of_get_child_by_name(nodes[T6041_DCP], "panel");
-	if (!nodes[T6041_DISPLAY] || !nodes[T6041_PIODMA] || !nodes[T6041_PANEL] ||
+	if (!nodes[T6041_DISPLAY] || !nodes[T6041_PIODMA] ||
 	    !of_device_is_compatible(nodes[T6041_DISPLAY], gate_soc->display_compat) ||
 	    !gate_marked(nodes[T6041_DCP]) || !gate_marked(nodes[T6041_DISPLAY]) ||
 	    !gate_marked(nodes[T6041_PIODMA]))
@@ -2423,7 +2424,7 @@ static void __init gate_t6041_internal(void)
 		goto out;
 
 	for (i = 0; i < ARRAY_SIZE(t6041_enable); i++) {
-		if (!gate_disabled(nodes[t6041_enable[i]])) {
+		if (nodes[t6041_enable[i]] && !gate_disabled(nodes[t6041_enable[i]])) {
 			ret = -EBUSY;
 			goto out;
 		}
@@ -2442,8 +2443,9 @@ static void __init gate_t6041_internal(void)
 
 	of_changeset_init(&t6041_gate);
 	for (i = 0; i < ARRAY_SIZE(t6041_enable) && !ret; i++)
-		ret = of_changeset_update_prop_string(&t6041_gate, nodes[t6041_enable[i]],
-						      "status", "okay");
+		if (nodes[t6041_enable[i]])
+			ret = of_changeset_update_prop_string(&t6041_gate, nodes[t6041_enable[i]],
+							      "status", "okay");
 	if (!ret && gate_disabled(nodes[T6041_PIODMA]))
 		ret = of_changeset_update_prop_string(&t6041_gate, nodes[T6041_PIODMA],
 						      "status", "okay");

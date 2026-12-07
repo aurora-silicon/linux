@@ -5172,10 +5172,11 @@ static void dcp_dpavctrl_service_init(struct apple_epic_service *service,
 		d->dpavctrl_late_service = service;
 
 	/*
-	 * The internal panel announces only the AV controller on interface 5
-	 * and the deferred DP controller on interface 7.
+	 * The internal processor announces only the AV controller on
+	 * interface 5 and the deferred DP controller on interface 7, with a
+	 * panel or without one (the J575c).
 	 */
-	if (dcp_has_panel(dcp)) {
+	if (!dcp_desktop_external(dcp)) {
 		if (d->dpavctrl_av_controller[1] && d->dpavctrl_late_service)
 			complete_all(&d->dpavctrl_ready);
 	} else if (service->ep->num_channels >= 4) {
@@ -9158,6 +9159,13 @@ static int dcp_t6041_parse_chain(struct device *dev, struct dcp_t6041_power *pwr
 
 	chain->is_main = of_property_read_bool(child, "apple,main-chain");
 	pg_aux = of_property_read_bool(child, "apple,pwrgate-aux");
+	if (!chain->is_main) {
+		struct device_node *dcp_np __free(device_node) =
+			of_parse_phandle(child, "apple,dcp", 0);
+
+		if (dcp_np)
+			chain->dcp = dcp_np->phandle;
+	}
 
 	if (of_property_read_u32(child, "apple,gapf-offset", &gapf_off) ||
 	    (gapf_off & 3) || gapf_off > gapf_size || gapf_size - gapf_off < sizeof(u32)) {
@@ -9220,7 +9228,7 @@ static int dcp_t6041_parse_chain(struct device *dev, struct dcp_t6041_power *pwr
 		chain->domains[i] = reg;
 	}
 
-	if ((chain->is_main || pwr->t6040) && count > 3) {
+	if ((chain->is_main || pwr->t6040 || chain->dcp) && count > 3) {
 		chain->child_saved = devm_kcalloc(dev, count - 3, sizeof(*chain->child_saved),
 						  GFP_KERNEL);
 		if (!chain->child_saved)
@@ -11079,6 +11087,20 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on)
 			on, READ_ONCE(dcp->s2r_active));
 
 	guard(mutex)(&dcp->s2r_dart_lock);
+
+	/*
+	 * With no display at start (no HPD: the J575c's internal DCP drives no
+	 * panel) the firmware takes its pipe down itself, before the start is
+	 * done, and Linux never powers it on. A sleep then has no power-off to
+	 * ask for: a second set_power_state(0) gets no D572.
+	 */
+	if (!dcp_desktop_external(dcp) && !dcp_has_panel(dcp) && !on &&
+	    !READ_ONCE(dcp->s2r_active) && !dcp->active) {
+		dev_dbg(dcp->dev, "display pipe off since start-up\n");
+		WRITE_ONCE(dcp->pipe_off, true);
+		WRITE_ONCE(dcp->pipe_off_since_start, true);
+	}
+
 	if (!READ_ONCE(dcp->s2r_active))
 		return;
 
@@ -15056,15 +15078,58 @@ static int dcp_t6041_recommit_planes(struct apple_dcp *dcp);
 #define DCP_S2R_PLUG_MS		10000
 
 /*
+ * The chain of an external DCP that is restarted after the wake. T6040: by its label,
+ * apple,dcp-endpoint 1 is ext0. T6041: the chain that names it (apple,dcp), if one does.
+ */
+static struct dcp_t6041_chain *dcp_t6040_ext_chain(struct apple_dcp *host,
+						   struct apple_dcp *dcp)
+{
+	struct dcp_t6041_power *pwr = &host->t6041_power;
+	phandle ph = dcp->dev->of_node ? dcp->dev->of_node->phandle : 0;
+	char name[16];
+	unsigned int i;
+
+	if (!pwr->t6040) {
+		for (i = 0; i < pwr->num_chains && ph; i++)
+			if (!pwr->chains[i].is_main && pwr->chains[i].dcp == ph)
+				return &pwr->chains[i];
+		return NULL;
+	}
+	if (!dcp->peer_endpoint)
+		return NULL;
+	snprintf(name, sizeof(name), "ext%u", dcp->peer_endpoint - 1);
+	for (i = 0; i < pwr->num_chains; i++)
+		if (!pwr->chains[i].is_main && !strcmp(pwr->chains[i].name, name))
+			return &pwr->chains[i];
+	return NULL;
+}
+
+/*
  * T6040 (apple,t6040-display-power): its sleep takes the external links down and back, its
  * external DCPs being restarted after the wake as the internal one (dcp_t6040_ext_start_one()).
- * On T6041 they are shut down and stay off.
+ * On T6041 only those whose chain names them (apple,dcp) are; the others are shut down and
+ * stay off.
  */
-bool dcp_t6040_relinks(void)
+bool dcp_t6040_relinks(struct apple_dcp *dcp)
 {
 	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
 
-	return host && host->t6041_power.t6040;
+	if (!host || !dcp)
+		return false;
+	if (host->t6041_power.t6040)
+		return true;
+	return dcp != host && dcp_t6040_ext_chain(host, dcp);
+}
+
+/*
+ * T6041's display DARTs are locked (apple_dart_display_keep()): an external DCP restarted after
+ * the wake keeps their words across the sleep, as the internal one does.
+ */
+static bool dcp_t6041_ext_keeps(struct apple_dcp *dcp)
+{
+	struct apple_dcp *host = READ_ONCE(dcp_t6041_host);
+
+	return host && !host->t6041_power.t6040 && dcp_t6040_relinks(dcp);
 }
 
 /* The fixed HDMI output of a T6040 external DCP, not lent to a Type-C display. */
@@ -15142,7 +15207,8 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 	/* The display DART's streams turned off here, not by a D572(0). */
 	bool streams_off = false;
 	bool idle_attempted = false;
-	bool t6040 = dcp_t6040_relinks();
+	/* T6040's sleep, or a T6041 external DCP restarted after the wake as T6040's are. */
+	bool t6040 = dcp_t6040_relinks(dcp);
 	bool relink;
 	u32 ctrl, status;
 	int ret;
@@ -15217,6 +15283,16 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 		if (dcp->s2r_dcp_dart && !external)
 			apple_dart_display_keep(dcp->s2r_dcp_dart, DCP_S2R_DCP_STREAMS, true);
 		keep_set = !external;
+		/* A T6041 external one's too: they are locked as well (dcp_t6041_ext_keeps()). */
+		if (relink && dcp_t6041_ext_keeps(dcp)) {
+			if (dcp->s2r_disp_dart)
+				apple_dart_display_keep(dcp->s2r_disp_dart,
+							DCP_S2R_DISP_STREAMS, true);
+			if (dcp->s2r_dcp_dart)
+				apple_dart_display_keep(dcp->s2r_dcp_dart,
+							DCP_S2R_DCP_STREAMS, true);
+			keep_set = true;
+		}
 		/*
 		 * As linux#1477 dcp_t6041_s2r_stop: the pipe off through the firmware, then wait for
 		 * its calls to settle. No av_service_disconnect: the firmware answered it with an
@@ -15429,20 +15505,21 @@ err_unwind:
 	{
 		int dart_ret = 0;
 
-		if (!external) {
-			if (keep_set) {
-				if (dcp->s2r_disp_dart)
-					apple_dart_display_keep(dcp->s2r_disp_dart,
-								DCP_S2R_DISP_STREAMS, false);
-				if (dcp->s2r_dcp_dart)
-					apple_dart_display_keep(dcp->s2r_dcp_dart,
-								DCP_S2R_DCP_STREAMS, false);
-			}
-			if ((powered_off || streams_off) && dcp->s2r_disp_dart)
-				dart_ret = apple_dart_display_streams(dcp->s2r_disp_dart,
-								      DCP_S2R_DISP_STREAMS,
-								      true, false);
+		if (keep_set) {
+			if (dcp->s2r_disp_dart)
+				apple_dart_display_keep(dcp->s2r_disp_dart,
+							DCP_S2R_DISP_STREAMS, false);
+			if (dcp->s2r_dcp_dart)
+				apple_dart_display_keep(dcp->s2r_dcp_dart,
+							DCP_S2R_DCP_STREAMS, false);
 		}
+		if (!external && (powered_off || streams_off) && dcp->s2r_disp_dart)
+			dart_ret = apple_dart_display_streams(dcp->s2r_disp_dart,
+							      DCP_S2R_DISP_STREAMS,
+							      true, false);
+		if (relink && (powered_off || streams_off) && dcp->s2r_disp_dart)
+			apple_dart_display_streams(dcp->s2r_disp_dart, DCP_S2R_DISP_STREAMS,
+						   true, false);
 		dcp_s2r_put_darts(dcp);
 		if (dart_ret) {
 			dev_err(dev, "display DART restore after failed stop failed: %d\n",
@@ -15451,9 +15528,6 @@ err_unwind:
 			return ret;
 		}
 	}
-	if (relink && powered_off && dcp->s2r_disp_dart)
-		apple_dart_display_streams(dcp->s2r_disp_dart, DCP_S2R_DISP_STREAMS, true, false);
-	dcp_s2r_put_darts(dcp);
 	iomfb_pause_presentation(dcp, false);
 	if (idle_attempted) {
 		int ap_ret = apple_rtkit_ap_power(dcp->rtk, true);
@@ -15666,6 +15740,13 @@ static int dcp_t6041_display_poweron(struct apple_dcp *dcp)
 {
 	ktime_t start = ktime_get();
 	int ret;
+
+	/*
+	 * A pipe the firmware took down at start, with no display, stays down: no power-on, so no
+	 * D575 to wait for, and no mode to set (the J575c's internal DCP, the sleep host).
+	 */
+	if (READ_ONCE(dcp->pipe_off_since_start))
+		return 0;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
 		WRITE_ONCE(dcp->pipe_off, false);
@@ -16165,23 +16246,6 @@ static bool dcp_t6040_word_up(void __iomem *w)
 				   50, 10000);
 }
 
-/* T6040: the chain of an external DCP, by its label: apple,dcp-endpoint 1 is ext0. */
-static struct dcp_t6041_chain *dcp_t6040_ext_chain(struct apple_dcp *host,
-						   struct apple_dcp *dcp)
-{
-	struct dcp_t6041_power *pwr = &host->t6041_power;
-	char name[16];
-	unsigned int i;
-
-	if (!dcp->peer_endpoint)
-		return NULL;
-	snprintf(name, sizeof(name), "ext%u", dcp->peer_endpoint - 1);
-	for (i = 0; i < pwr->num_chains; i++)
-		if (!pwr->chains[i].is_main && !strcmp(pwr->chains[i].name, name))
-			return &pwr->chains[i];
-	return NULL;
-}
-
 /*
  * T6040: an external DCP after the wake, as the internal one (dcp_t6041_start_one()): its
  * chain's domains in the same order (SYS, the retention pair, FE, the GAPF protection off, CPU,
@@ -16238,6 +16302,13 @@ static int dcp_t6040_ext_start_one(struct device *dev, void *data)
 	of_node_put(piodma);
 	dcp_t6041_dart_dark(dev->of_node, false);
 	dcp_s2r_find_darts(dcp);
+	/* T6041: the words its locked DARTs had before the sleep (dcp_t6041_stop_one()). */
+	if (!host->t6041_power.t6040) {
+		if (dcp->s2r_disp_dart)
+			apple_dart_display_keep(dcp->s2r_disp_dart, DCP_S2R_DISP_STREAMS, false);
+		if (dcp->s2r_dcp_dart)
+			apple_dart_display_keep(dcp->s2r_dcp_dart, DCP_S2R_DCP_STREAMS, false);
+	}
 	if (dcp->s2r_disp_dart)
 		apple_dart_display_streams(dcp->s2r_disp_dart, DCP_S2R_DISP_STREAMS, true, false);
 	if (dcp->s2r_dcp_dart)
@@ -16411,8 +16482,11 @@ static int dcp_t6041_s2r_step(enum dcp_t6041_step step)
 		dcp_t6041_words = false;
 		ret = driver_for_each_device(&apple_platform_driver.driver, NULL, NULL,
 					     dcp_t6041_start_one);
-		/* T6040: the external DCPs once the internal display runs again. */
-		if (!ret && host->t6041_power.t6040)
+		/*
+		 * The external DCPs once the internal display runs again: on T6040 all of them,
+		 * on T6041 those whose chain names them (dcp_t6040_ext_chain()).
+		 */
+		if (!ret)
 			ret = driver_for_each_device(&apple_platform_driver.driver, NULL, host,
 						     dcp_t6040_ext_start_one);
 		return ret;

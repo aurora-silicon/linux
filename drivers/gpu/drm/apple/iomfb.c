@@ -2704,7 +2704,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		   (READ_ONCE(dcp->mode_state.valid) ||
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
 		ret = 0;
-	} else if (dcp_t6040_relinks() && crtc && crtc->state && crtc->state->active &&
+	} else if (dcp_t6040_relinks(dcp) && crtc && crtc->state && crtc->state->active &&
 		   !dcp_mode_settable(dcp, dcp_crtc_phys_mode(crtc->state)) &&
 		   !dcp_typec_follows_crtc(dcp)) {
 		/*
@@ -3191,7 +3191,7 @@ void dcp_hotplug(struct work_struct *work)
 	 * mode list: the plug that follows reads that list, so a link recovery
 	 * pending for the old one would only take the new link down.
 	 */
-	if (!READ_ONCE(connector->connected) && dcp_t6040_relinks())
+	if (!READ_ONCE(connector->connected) && dcp_t6040_relinks(dcp))
 		cancel_delayed_work(&dcp->link_recovery_wq);
 
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
