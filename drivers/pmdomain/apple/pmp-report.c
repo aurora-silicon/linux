@@ -2875,7 +2875,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = {
 	/* Native G15 explicitly opts into the gate's halted-PMP handoff. */
 	.starts_pmp = IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK),
 	.name = "T6030",
-	.fallback = "chosen.asahi,t6030-dcp=0 in the boot loader's configuration",
+	.fallback = "chosen.aurora,t6030-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t6030-pmgr-pwrstate",
 	.devices_ordered = true,
 	/*
@@ -2913,7 +2913,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = {
 	.status = 0x10,
 	.starts_pmp = true,
 	.name = "T8122",
-	.fallback = "chosen.asahi,t8122-dcp=0 in the boot loader's configuration",
+	.fallback = "chosen.aurora,t8122-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t8122-pmgr-pwrstate",
 };
 
@@ -2939,7 +2939,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.status = 0x10,
 	.starts_pmp = true,
 	.name = "T6031",
-	.fallback = "chosen.asahi,t6031-dcp=0 in the boot loader's configuration",
+	.fallback = "chosen.aurora,t6031-dcp=0 in the boot loader's configuration",
 	.pwrstate = "apple,t6031-pmgr-pwrstate",
 	.devices_ordered = true,
 };

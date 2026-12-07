@@ -104,6 +104,7 @@ static void flush_work(struct work_struct *p) { (void)p;assert(!"unexpected nati
 static bool dcp_is_typec_output(struct apple_dcp *p) { return p->typec; }
 static bool dcp_h17g_panel(struct apple_dcp *p) { return p->hw.iomfb_method_profile==DCP_IOMFB_METHODS_H17G; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *p) { (void)p;return false; }
+static void dcp_clamshell_crtc(struct apple_dcp *p, bool on) { (void)p;(void)on; }
 static void dcp_backlight_kick(struct apple_dcp *p) { assert(p->backlight.state.ready);kicks++; }
 static bool dcp_dpms_power_on(struct apple_dcp *p) { (void)p;powers++;return false; }
 static void enable_pipe(struct apple_dcp *p) { if(!pipe_failure)p->pipe_enabled_h17p=true; }

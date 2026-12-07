@@ -230,6 +230,18 @@
 					apple,t8122-handoff = <1>;
 					apple,firmware-compat = <14 7 0>;
 					apple,firmware-uuid = "90F849E1-B422-367E-B389-50246F8DEC47";
+					/* A board that lends the panel's pipe to a Type-C port (J613). */
+					mux-controls = <&t8122_xbar0 0>;
+
+					typec-routes {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						route@0 {
+							reg = <0>;
+							status = "disabled";
+						};
+					};
 
 					piodma {
 						iommus = <&t8122_disp0_dart 4>;

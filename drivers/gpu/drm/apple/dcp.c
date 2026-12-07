@@ -15,6 +15,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-fence.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input.h>
 #include <linux/iommu.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/jiffies.h>
@@ -2640,7 +2641,8 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 		crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 		if (!crtc_state)
 			return 0;
-		if (crtc_state->vrr_enabled || crtc_state->ctm ||
+		if (crtc_state->vrr_enabled ||
+		    (crtc_state->ctm && !iomfb_m4_has_ctm(dcp)) ||
 		    crtc_state->degamma_lut || crtc_state->gamma_lut)
 			return -EINVAL;
 		if (!crtc_state->enable)
@@ -5676,6 +5678,342 @@ static bool dcp_adopted_release_after_iomfb(struct apple_dcp *dcp)
 	return dcp_is_typec_output(dcp);
 }
 
+/*
+ * The lid switch, for the internal pipe that also has a Type-C route
+ * (dcp->clamshell, J613; one per machine). The driver tells the
+ * panel's firmware the lid state and powers the panel off while the lid is
+ * closed (iomfb_v14_7_set_lid()).
+ *
+ * A closed lid is a panel that is not there: its connector reads
+ * disconnected until the lid opens (clamshell_panel_away), from boot on if
+ * the lid is closed then, so that no compositor lights a panel nobody sees.
+ * That is also what keeps the firmware alive: once told the lid is closed it
+ * takes the pipe for a second external display at power-on and swallows
+ * every panel frame, which then never completes.
+ *
+ * With the lid closed and the panel and its CRTC off the pipe is free for
+ * the display on its Type-C route (dcp->clamshell_free), and ranked before
+ * dcpext then: the compositor gives that display the pipe's one CRTC, the
+ * lowest free one (see dcp_typec_pipeline_changed()). When the lid
+ * opens, that display lets go of the pipe first, then IOMFB is told, and
+ * the pipe is handed back to the panel (DCP_HANDBACK_*).
+ */
+static DEFINE_MUTEX(dcp_lid_lock);
+static struct apple_dcp *dcp_lid_dcp;	/* dcp_lid_lock; the handler is registered */
+static atomic_t dcp_lid_closed = ATOMIC_INIT(-1);	/* -1: no lid switch yet */
+
+/*
+ * Handing the pipe back to its panel as the lid opens, in the order a
+ * compositor needs. A compositor pairs a connector that comes up with the
+ * lowest free CRTC it can use, keeps that pairing, and learns of a change
+ * only when it probes the connector. So nothing here goes by time:
+ *
+ * - DCP_HANDBACK_LEAVING: the display the pipe drove let go of it. The
+ *   panel's connector stays disconnected until a probe has reported that
+ *   display's connector disconnected and its CRTC is off, that is, until
+ *   the compositor has let go of the panel's only CRTC.
+ * - DCP_HANDBACK_PANEL: the panel's connector is connected again, or about
+ *   to be. Until a probe has reported that, no display on a port this pipe
+ *   has a route to takes another pipeline (dcp_typec_handback_done()):
+ *   coming up before the panel, it would be paired with the panel's CRTC.
+ *
+ * Before a compositor has started nothing is paired, and nothing waits.
+ */
+enum {
+	DCP_HANDBACK_NONE,
+	DCP_HANDBACK_LEAVING,
+	DCP_HANDBACK_PANEL,
+};
+
+bool dcp_clamshell_handback(struct apple_dcp *dcp)
+{
+	return atomic_read(&dcp->clamshell_handback) != DCP_HANDBACK_NONE;
+}
+
+/* Does a DRM client's probe reach @connector's detection? Not one forced on or off. */
+static bool dcp_clamshell_probes(const struct apple_connector *connector)
+{
+	return connector && connector->base.force == DRM_FORCE_UNSPECIFIED;
+}
+
+/* The panel's connector reads disconnected until the lid opens. */
+static void dcp_clamshell_panel_away(struct apple_dcp *dcp)
+{
+	struct apple_connector *panel = dcp->fixed_connector;
+
+	if (!panel || !READ_ONCE(panel->connected))
+		return;
+	WRITE_ONCE(dcp->clamshell_panel_away, true);
+	WRITE_ONCE(panel->connected, false);
+	dcp_queue_hotplug(panel);
+	dev_info(dcp->dev, "lid closed: %s disconnected until the lid opens\n",
+		 panel->base.name);
+}
+
+/*
+ * From the fabric, before the display on @connector lets go of the pipe for
+ * the panel: a compositor that was told of it pairs it with the pipe's CRTC.
+ */
+void dcp_clamshell_leaving(struct apple_dcp *dcp, struct apple_connector *connector)
+{
+	if (!dcp_clamshell_probes(connector) ||
+	    connector->base.status != connector_status_connected ||
+	    atomic_read(&dcp->clamshell_handback) != DCP_HANDBACK_PANEL)
+		return;
+	WRITE_ONCE(dcp->clamshell_leaving, connector);
+	atomic_set(&dcp->clamshell_handback, DCP_HANDBACK_LEAVING);
+}
+
+/*
+ * A DRM client probed @connector (forced detection) and was told @connected:
+ * what the steps of the hand-back wait for.
+ */
+void dcp_clamshell_probed(struct apple_connector *connector, bool connected)
+{
+	struct apple_dcp *dcp = READ_ONCE(dcp_lid_dcp);
+
+	if (!dcp)
+		return;
+	if (!connected) {
+		if (cmpxchg(&dcp->clamshell_leaving, connector, NULL) == connector)
+			queue_work(system_freezable_wq, &dcp->clamshell_panel_work);
+	} else if (connector == dcp->fixed_connector &&
+		   atomic_cmpxchg(&dcp->clamshell_handback, DCP_HANDBACK_PANEL,
+				  DCP_HANDBACK_NONE) == DCP_HANDBACK_PANEL) {
+		queue_work(system_freezable_wq, &dcp->clamshell_handback_work);
+	}
+}
+
+static void dcp_lid_work_fn(struct work_struct *work)
+{
+	int closed = atomic_read(&dcp_lid_closed);
+	struct apple_dcp *dcp;
+	bool waited, free;
+
+	guard(mutex)(&dcp_lid_lock);
+	dcp = dcp_lid_dcp;
+	if (!dcp || closed < 0)
+		return;
+	if (closed) {
+		/* The pipe is not handed back after all. */
+		waited = atomic_xchg(&dcp->clamshell_handback, DCP_HANDBACK_NONE) !=
+			 DCP_HANDBACK_NONE;
+		WRITE_ONCE(dcp->clamshell_leaving, NULL);
+	} else {
+		waited = false;
+		/* Not anew while one runs: the panel's power changes queue this too. */
+		if (READ_ONCE(dcp->clamshell_panel_away) && dcp_typec_compositor(dcp) &&
+		    dcp_clamshell_probes(dcp->fixed_connector))
+			atomic_cmpxchg(&dcp->clamshell_handback, DCP_HANDBACK_NONE,
+				       DCP_HANDBACK_PANEL);
+		if (READ_ONCE(dcp->clamshell_free)) {
+			WRITE_ONCE(dcp->clamshell_free, false);
+			dcp_typec_pipeline_changed(dcp);
+		}
+	}
+	iomfb_v14_7_set_lid(dcp, closed);
+	if (closed) {
+		dcp_clamshell_panel_away(dcp);
+	} else if (!iomfb_v14_7_lid_open(dcp)) {
+		/* The firmware did not take the lid open: no panel comes back to wait for. */
+		waited = atomic_xchg(&dcp->clamshell_handback, DCP_HANDBACK_NONE) !=
+			 DCP_HANDBACK_NONE;
+		WRITE_ONCE(dcp->clamshell_leaving, NULL);
+	}
+	free = closed && iomfb_v14_7_clamshell_panel_off(dcp);
+	if (free != READ_ONCE(dcp->clamshell_free)) {
+		WRITE_ONCE(dcp->clamshell_free, free);
+		dcp_typec_pipeline_changed(dcp);
+	}
+	if (waited)
+		dcp_typec_handback_done(dcp);
+	if (!closed && READ_ONCE(dcp->clamshell_panel_away))
+		queue_work(system_freezable_wq, &dcp->clamshell_panel_work);
+}
+
+/*
+ * Freezable: a lid change seen while the system resumes (opening the lid
+ * wakes it) is applied once the DRM device has restored its state. Applied
+ * before, it hands the internal pipe back to the panel under the restore
+ * commit, which then fails for every CRTC.
+ */
+static DECLARE_WORK(dcp_lid_work, dcp_lid_work_fn);
+
+/* The panel was powered off or on: the pipe may be free, or not. */
+void dcp_clamshell_changed(struct apple_dcp *dcp)
+{
+	queue_work(system_freezable_wq, &dcp_lid_work);
+}
+
+/*
+ * The route took a display, with the lid closed and the panel off (from the
+ * fabric, under its lock): the pipe drives that display now.
+ */
+void dcp_clamshell_attached(struct apple_dcp *dcp, struct device_node *connector_np)
+{
+	const char *label = NULL;
+
+	iomfb_v14_7_typec_attach(dcp);
+	of_property_read_string(connector_np, "label", &label);
+	dev_info(dcp->dev, "lid closed, panel off: the internal pipe drives the display on %s\n",
+		 label ?: "a USB-C port");
+	/* already disconnected with the lid closed; makes sure */
+	dcp_clamshell_panel_away(dcp);
+}
+
+/* The panel's connector is connected again, if the lid is open and the pipe its. */
+static void dcp_clamshell_panel_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, clamshell_panel_work);
+	struct apple_connector *panel = dcp->fixed_connector;
+
+	guard(mutex)(&dcp_lid_lock);
+	if (dcp_lid_dcp != dcp || atomic_read(&dcp_lid_closed) != 0)
+		return;
+	/* Only once the display let go and IOMFB heard the lid open. */
+	if (!panel || !READ_ONCE(dcp->clamshell_panel_away) ||
+	    READ_ONCE(dcp->active_typec_route) || !iomfb_v14_7_lid_open(dcp))
+		return;
+	/* And once the compositor let go of that display's CRTC. */
+	if (atomic_read(&dcp->clamshell_handback) == DCP_HANDBACK_LEAVING) {
+		if (READ_ONCE(dcp->clamshell_leaving) || READ_ONCE(dcp->clamshell_crtc_on))
+			return;
+		atomic_set(&dcp->clamshell_handback, DCP_HANDBACK_PANEL);
+	}
+	WRITE_ONCE(dcp->clamshell_panel_away, false);
+	WRITE_ONCE(panel->connected, true);
+	dcp_queue_hotplug(panel);
+	dev_info(dcp->dev, "lid open: %s connected again\n", panel->base.name);
+}
+
+/*
+ * The pipe's one CRTC goes on or off, whatever the pipe does with it. Off: a
+ * Type-C display's hold on the panel's CRTC is over, the panel can come back.
+ */
+static void dcp_clamshell_crtc(struct apple_dcp *dcp, bool on)
+{
+	if (!dcp->clamshell)
+		return;
+	WRITE_ONCE(dcp->clamshell_crtc_on, on);
+	if (!on && READ_ONCE(dcp->clamshell_panel_away))
+		queue_work(system_freezable_wq, &dcp->clamshell_panel_work);
+}
+
+/* A compositor was told that the panel is back: its CRTC is the panel's. */
+static void dcp_clamshell_handback_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, clamshell_handback_work);
+
+	dcp_typec_handback_done(dcp);
+}
+
+static void dcp_lid_event(struct input_handle *handle, unsigned int type,
+			  unsigned int code, int value)
+{
+	if (type != EV_SW || code != SW_LID)
+		return;
+	atomic_set(&dcp_lid_closed, !!value);
+	queue_work(system_freezable_wq, &dcp_lid_work);
+}
+
+static int dcp_lid_connect(struct input_handler *handler, struct input_dev *dev,
+			   const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int ret;
+
+	/* A switch made from user space (uinput) has no parent: not the lid. */
+	if (!dev->dev.parent)
+		return -ENODEV;
+	handle = kzalloc_obj(*handle);
+	if (!handle)
+		return -ENOMEM;
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "appledrm-lid";
+	ret = input_register_handle(handle);
+	if (ret)
+		goto free;
+	ret = input_open_device(handle);
+	if (ret)
+		goto unregister;
+	atomic_set(&dcp_lid_closed, test_bit(SW_LID, dev->sw));
+	pr_info("appledrm: lid switch %s, lid %s\n", dev->name,
+		test_bit(SW_LID, dev->sw) ? "closed" : "open");
+	queue_work(system_freezable_wq, &dcp_lid_work);
+	return 0;
+
+unregister:
+	input_unregister_handle(handle);
+free:
+	kfree(handle);
+	return ret;
+}
+
+static void dcp_lid_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id dcp_lid_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_SWBIT,
+		.evbit = { BIT_MASK(EV_SW) },
+		.swbit = { [BIT_WORD(SW_LID)] = BIT_MASK(SW_LID) },
+	},
+	{}
+};
+
+static struct input_handler dcp_lid_handler = {
+	.event = dcp_lid_event,
+	.connect = dcp_lid_connect,
+	.disconnect = dcp_lid_disconnect,
+	.name = "appledrm-lid",
+	.id_table = dcp_lid_ids,
+};
+
+static void dcp_lid_start(struct apple_dcp *dcp)
+{
+	int ret;
+
+	scoped_guard(mutex, &dcp_lid_lock) {
+		if (dcp_lid_dcp)
+			return;
+		dcp_lid_dcp = dcp;
+	}
+	ret = input_register_handler(&dcp_lid_handler);
+	if (!ret)
+		return;
+	dev_err(dcp->dev, "lid switch not followed: %d\n", ret);
+	scoped_guard(mutex, &dcp_lid_lock)
+		dcp_lid_dcp = NULL;
+}
+
+static void dcp_lid_stop(struct apple_dcp *dcp)
+{
+	scoped_guard(mutex, &dcp_lid_lock) {
+		if (dcp_lid_dcp != dcp)
+			return;
+		dcp_lid_dcp = NULL;
+	}
+	input_unregister_handler(&dcp_lid_handler);
+	cancel_work_sync(&dcp_lid_work);
+	atomic_set(&dcp_lid_closed, -1);
+}
+
+/* After the panel started, which the DRM device does not wait for. */
+static void dcp_clamshell_start(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, clamshell_start_work);
+
+	if (iomfb_v14_7_clamshell_start(dcp))
+		return;
+	/* The bind already enabled the Type-C work (dcp_enable_typec_work()). */
+	dcp_lid_start(dcp);
+}
+
 int dcp_start(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -5716,6 +6054,8 @@ int dcp_start(struct platform_device *pdev)
 		ret = iomfb_v14_7_start(dcp);
 		if (ret)
 			return ret;
+		if (dcp->clamshell)
+			schedule_work(&dcp->clamshell_start_work);
 		return 0;
 	}
 
@@ -6285,6 +6625,7 @@ void dcp_poweron(struct platform_device *pdev)
 		return;
 	}
 
+	dcp_clamshell_crtc(dcp, true);
 	if (dcp_uses_soft_dpms(dcp)) {
 		dcp_dpms_power_on(dcp);
 		if ((dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->fw_compat == DCP_FIRMWARE_V_27_0) &&
@@ -6601,6 +6942,8 @@ void dcp_poweroff(struct platform_device *pdev)
 
 	cancel_delayed_work(&dcp->swap_watchdog_wq);
 
+	dcp_clamshell_crtc(dcp, false);
+
 	/*
 	 * Internal H17P DPMS is a brightness present, never a pipe stop. With hw.s2r the
 	 * display then powers off as well, after the backlight.
@@ -6632,7 +6975,6 @@ void dcp_poweroff(struct platform_device *pdev)
 
 	if (dcp->avep)
 		av_service_disconnect(dcp);
-
 	/*
 	 * The display this CRTC was powered on for has been unplugged since:
 	 * its link went down with the cable (dcp_dptx_disconnect_oob()), and
@@ -7923,8 +8265,12 @@ static bool dcp_is_internal_panel_only(const struct apple_dcp *dcp)
 {
 	struct device_node *np = dcp->dev->of_node;
 
+	struct device_node *routes __free(device_node) =
+		of_get_child_by_name(np, "typec-routes");
+
+	/* A PHY that only serves Type-C routes counts with those routes. */
 	return dcp->panel_identity && !dcp->dcpext &&
-	       !of_property_present(np, "phys") &&
+	       (routes || !of_property_present(np, "phys")) &&
 	       !dcp_has_available_typec_routes(np);
 }
 
@@ -8626,6 +8972,28 @@ err_piodma:
 static void dcp_ext_give_up(struct apple_dcp *dcp, int err, const char *when);
 
 /*
+ * A panel's processor whose Type-C route the display gate enabled: the port
+ * of that route waits for it to register. If the probe fails (any error, not
+ * only the route's own), disable the route, so that the port goes on without
+ * it, as for a route that does not register. A deferral is not a failure: the
+ * processor may still bind, and its route register, later. The port is
+ * probed again with the next driver that binds.
+ */
+static void dcp_panel_routes_give_up(struct device *dev, int err)
+{
+	struct device_node *panel __free(device_node) =
+		of_get_compatible_child(dev->of_node, "apple,panel-mini-led") ?:
+		of_get_compatible_child(dev->of_node, "apple,panel");
+
+	if (err == -EPROBE_DEFER || !panel ||
+	    !dcp_has_available_typec_routes(dev->of_node))
+		return;
+	dev_err(dev, "probe failed (%d): Type-C display route disabled, its port goes on without it\n",
+		err);
+	dcp_typec_routes_disable_dev(dev);
+}
+
+/*
  * The external processors whose failure must not take the DRM device down:
  * T8122's, T6041's, T6050's and T8142's dcpext, and the J773g's on 27.2. One
  * that fails to probe or bind joins as an unusable pipe (ext_dead), and the
@@ -8764,6 +9132,21 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 			disable_delayed_work_sync(&dcp->external_retry_wq);
 			disable_delayed_work_sync(&dcp->swap_watchdog_wq);
 			disable_work_sync(&dcp->vblank_wq);
+		} else if (dcp->clamshell) {
+			cancel_work_sync(&dcp->clamshell_start_work);
+			dcp_lid_stop(dcp);
+			/* A display on the route lets go of the pipe going away. */
+			if (READ_ONCE(dcp->clamshell_free)) {
+				WRITE_ONCE(dcp->clamshell_free, false);
+				dcp_typec_pipeline_changed(dcp);
+			}
+			/* Nothing queues these any more: no lid, no hand-back, no panel away. */
+			WRITE_ONCE(dcp->clamshell_panel_away, false);
+			WRITE_ONCE(dcp->clamshell_leaving, NULL);
+			atomic_set(&dcp->clamshell_handback, 0);
+			cancel_work_sync(&dcp->clamshell_panel_work);
+			cancel_work_sync(&dcp->clamshell_handback_work);
+			dcp_disable_typec_work(dcp, true);
 		} else if (!dcp->external) {
 			dcp_disable_typec_work(dcp, false);
 		}
@@ -8988,19 +9371,24 @@ static int dcp_fixed_output_error(struct apple_dcp *dcp, int err, const char *wh
  * A T6030 external processor whose Type-C routes did not register: disable
  * them in the device tree so that the ports stop waiting for them, and add
  * the processor to the DRM device as a pipe that never starts, so that the
- * panel is not held up either.
+ * panel is not held up either. The same for the internal panel's processor
+ * (J613): its route is an extra, the panel goes on without it.
  */
 static int dcp_native_routes_error(struct apple_dcp *dcp, int err)
 {
-	if (!dcp->external_native)
+	if (!dcp->external_native && !dcp_is_v14_7_panel(dcp))
 		return err;
 	if (err == -EPROBE_DEFER) {
 		err = driver_deferred_probe_check_state(dcp->dev);
 		if (err == -EPROBE_DEFER)
 			return err;
 	}
-	dev_err(dcp->dev, "Type-C display routes unusable: %d; USB-C ports go on without this processor\n",
-		err);
+	if (dcp->external_native)
+		dev_err(dcp->dev, "Type-C display routes unusable: %d; USB-C ports go on without this processor\n",
+			err);
+	else
+		dev_err(dcp->dev, "Type-C display route unusable: %d; the panel goes on without it\n",
+			err);
 	dcp_typec_routes_disable(dcp);
 	return 0;
 }
@@ -10224,6 +10612,13 @@ fixed_done:
 			return ret;
 		routes_failed = true;
 	}
+	/* The panel's pipe with a Type-C route that the display gate enabled. */
+	dcp->clamshell = dcp_is_v14_7_panel(dcp) && dcp->nr_typec_routes;
+	if (dcp->clamshell) {
+		INIT_WORK(&dcp->clamshell_start_work, dcp_clamshell_start);
+		INIT_WORK(&dcp->clamshell_panel_work, dcp_clamshell_panel_work);
+		INIT_WORK(&dcp->clamshell_handback_work, dcp_clamshell_handback_work);
+	}
 
 	ret = dcp_s2r_pm_register(dcp);
 	if (ret)
@@ -10480,8 +10875,12 @@ static int dcp_platform_probe(struct platform_device *pdev)
 
 	if (dcp_t8132_ext_m4_node(dev->of_node))
 		return dcp_platform_probe_t8132_ext(pdev);
-	if (!dcp_ext_is_failsafe(dev->of_node))
-		return dcp_platform_probe_pipe(pdev);
+	if (!dcp_ext_is_failsafe(dev->of_node)) {
+		ret = dcp_platform_probe_pipe(pdev);
+		if (ret)
+			dcp_panel_routes_give_up(dev, ret);
+		return ret;
+	}
 
 	ret = dcp_ext_route_suppliers(dev);
 	if (!ret)

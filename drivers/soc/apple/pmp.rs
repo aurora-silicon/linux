@@ -1331,6 +1331,23 @@ const HW_CFG_T6050: PmpHwConfig = PmpHwConfig {
     commit_cpu_down: true,
 };
 
+/// T8152 (M6): the PMP shares `dart-sbr` on stream 6 (42-bit DMA window via
+/// `apple,dma-range`, keeping firmware-owned slot 16 untouched) and uses the
+/// ASCWrap v8 post-office mailbox. Its firmware header carries the version 5
+/// `uuid` boot-argument table and needs endpoint 7 (CoreAnalytics) started and
+/// given its 8 KiB buffer before acknowledging IOP power on.
+const HW_CFG_T8152: PmpHwConfig = PmpHwConfig {
+    dma_mask: Some(DmaMask::new::<42>()),
+    check_bootargs_uuid: true,
+    coreanalytics: Ep7::Always,
+    sram_backup: None,
+    sram_backup_data: false,
+    self_ack_start: false,
+    confirm_ioreg_len: false,
+    register_ack_index: true,
+    commit_cpu_down: true,
+};
+
 /// T8112 (M2): the sleep engine reloads `__TEXT` from DRAM at the wake, and only `__DATA`
 /// (the ADT's second segment, offset 0x2f000, size 0x46000 on J413) has to be kept. When the
 /// boot loader supplies `apple,sram-keep`, both offset and size come from the DT instead.
@@ -1410,6 +1427,7 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,t8132-pmp-v2"), &HW_CFG_T8132),
         (of::DeviceId::new(c"apple,t8140-pmp-v2"), &HW_CFG_T8140),
         (of::DeviceId::new(c"apple,t8142-pmp-v2"), &HW_CFG_T8142),
+        (of::DeviceId::new(c"apple,t8152-pmp-v2"), &HW_CFG_T8152),
         (of::DeviceId::new(c"apple,t6041-pmp-v2"), &HW_CFG_T6041),
         (of::DeviceId::new(c"apple,t6050-pmp-v2"), &HW_CFG_T6050),
         (of::DeviceId::new(c"apple,t6030-pmp-v2"), &HW_CFG_T6030),

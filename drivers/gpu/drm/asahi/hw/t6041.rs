@@ -479,6 +479,9 @@ pub(super) const CHIP_26B123: v26b123::Chip = v26b123::Chip {
             0x42a81085, 0x42b694a5, 0x42c80000,
         ],
     }),
+    // T6041 is the reference the 26B123 builders encode.
+    hardware_words: &[],
+    power_state_words: &[],
 };
 
 /// [`CHIP`] for 25G83: its hardware data has 0 at `+0x2610`, and its power configuration keeps

@@ -1233,7 +1233,7 @@ impl GpuManager::ver {
         let stats_snap_clone = stats_snap.clone();
         // Per-device raw statistics snapshot, shared with the debugfs export.
         let raw_stats_snap = Arc::pin_init(
-            new_spinlock!(stats_raw::RawStatsSnapshot::default(), "asahi_stats_raw"),
+            new_spinlock!(stats_raw::RawStatsSnapshot::default(), "aurora_stats_raw"),
             GFP_KERNEL,
         )?;
         let raw_stats_snap_clone = raw_stats_snap.clone();

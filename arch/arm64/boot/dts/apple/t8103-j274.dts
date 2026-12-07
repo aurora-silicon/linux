@@ -19,6 +19,7 @@
 
 	aliases {
 		ethernet0 = &ethernet0;
+		sep = &sep;
 	};
 };
 
@@ -163,6 +164,15 @@
 
 &gpu {
 	apple,perf-base-pstate = <3>;
+};
+
+/*
+ * The sep alias lets the loader reserve the SEP firmware; apple_sep enables
+ * the SEP and its DART. Mac mini has no Touch ID sensor (no spi2/mesa).
+ */
+&sep {
+	apple,no-biometric-sensor;
+	status = "okay";
 };
 
 #include "hwmon-mini.dtsi"

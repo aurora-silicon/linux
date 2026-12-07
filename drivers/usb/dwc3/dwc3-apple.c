@@ -1403,6 +1403,15 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		}
 		break;
 	case DWC3_APPLE_DEVICE:
+		/*
+		 * Apple's USB2 PHY does not exit USB 2.0 L1 (LPM) cleanly in
+		 * device mode: after a brief idle on an LPM-capable host root
+		 * port, the controller drops into Suspend while the host port
+		 * stays enabled and every transfer fails with -EPROTO. Disable
+		 * gadget LPM so the device does not advertise LPM in its BOS
+		 * descriptor or set DCFG.LPMCap.
+		 */
+		appledwc->dwc.usb2_gadget_lpm_disable = true;
 		ret = dwc3_gadget_init(&appledwc->dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize gadget, ret=%d\n", ret);
@@ -2108,8 +2117,7 @@ static int dwc3_apple_recover(struct dwc3_apple *appledwc)
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc)
 {
 	lockdep_assert_held(&appledwc->lock);
-	if (appledwc->fixed_hub || !(of_machine_is_compatible("apple,j714s") ||
-				     of_machine_is_compatible("apple,j716c")) ||
+	if (appledwc->fixed_hub || !apple_t6050_sleep_described() ||
 	    !appledwc->hw->ss_port || dwc3_apple_tunnel_phy(appledwc, APPLE_T6050_CIO_USB_KEEP))
 		return false;
 	appledwc->sleep_tunnel = true;
