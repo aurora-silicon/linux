@@ -269,6 +269,24 @@ const struct ave_variant ave_t6041 = {
 };
 
 /*
+ * The M3 (T8122) with the macOS 26.6.2 (25G83) stub, as on the MacBook Air
+ * (J613): the bootloader preloads TEXT 0x128000 and DATA 0x128000. Its boot
+ * device IDs and command layout are not qualified yet, so this build binds
+ * probe-only: it checks the handoff and releases the encoder's power domains
+ * at runtime suspend while refusing to start the coprocessor or encode.
+ */
+static const struct ave_fw_build ave_t8122_25g83_builds[] = {
+	{ "25G83", 0x128000, 0x128000, 0 },
+};
+
+static const struct ave_variant ave_t8122_25g83 = {
+	.regs = &ave_coproc_6070,
+	.builds = ave_t8122_25g83_builds,
+	.build_count = ARRAY_SIZE(ave_t8122_25g83_builds),
+	.lfs_ref_scale = 2,
+};
+
+/*
  * The M3 (T8122) with the macOS 27.2 (26B123) stub, as on the MacBook Air
  * (J615): the bootloader preloads TEXT 0x134000 and DATA 0x128000, TEXT CRC
  * 918d70d3, the same on every boot. The coprocessor registers and their start
@@ -277,8 +295,9 @@ const struct ave_variant ave_t6041 = {
  * and speaks the 26B123 command layout. Its codec clocks stay gated until the
  * mailbox idle word is cleared, and the bootloader's code base (marked valid)
  * is left as it is. DATA is restored from the boot snapshot before every start.
+ * The 26.6.2 stub's build, selected by its segment sizes, is ave_t8122_25g83.
  */
-static const struct ave_variant ave_t8122 = {
+const struct ave_variant ave_t8122 = {
 	.regs = &ave_coproc_6070,
 	.fw_text_size = 0x134000,
 	.fw_data_size = 0x128000,
@@ -293,6 +312,7 @@ static const struct ave_variant ave_t8122 = {
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
+	.next_build = &ave_t8122_25g83,
 };
 
 /*
@@ -765,6 +785,52 @@ static int ave_map_darts(struct ave_dev *ave)
 	return 0;
 }
 
+static void ave_put_dma_faults(void *data)
+{
+	apple_ave_dma_faults_put(data);
+}
+
+/*
+ * Resolve the AVE subsystem power domain shared with the sibling apple,ave-dma
+ * node: each encoder's "dma" power domain is a child of its ps_venc*_sys
+ * domain, which is the power domain attached to the matching apple,ave-dma
+ * device. Fall back to the "dma" domain itself if it has no parent.
+ */
+static struct device_node *ave_dma_sys_pd(struct device_node *np)
+{
+	struct device_node *dma_pd, *sys_pd;
+	int idx;
+
+	if (!np)
+		return NULL;
+	idx = of_property_match_string(np, "power-domain-names", "dma");
+	if (idx < 0)
+		idx = 0;
+	dma_pd = of_parse_phandle(np, "power-domains", idx);
+	if (!dma_pd)
+		return NULL;
+	sys_pd = of_parse_phandle(dma_pd, "power-domains", 0);
+	if (sys_pd) {
+		of_node_put(dma_pd);
+		return sys_pd;
+	}
+	return dma_pd;
+}
+
+static int ave_attach_dma_faults(struct ave_dev *ave)
+{
+	struct device_node *sys_pd = ave_dma_sys_pd(ave->dev->of_node);
+
+	ave->dma_faults = apple_ave_dma_faults_get(sys_pd);
+	of_node_put(sys_pd);
+	if (IS_ERR(ave->dma_faults))
+		return PTR_ERR(ave->dma_faults);
+	if (!ave->dma_faults)
+		return 0;
+	return devm_add_action_or_reset(ave->dev, ave_put_dma_faults,
+					ave->dma_faults);
+}
+
 static int ave_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -811,6 +877,10 @@ static int ave_probe(struct platform_device *pdev)
 	ret = devm_pm_domain_attach_list(dev, &pd_data, &ave->pd_list);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "cannot attach power domains\n");
+
+	ret = ave_attach_dma_faults(ave);
+	if (ret)
+		return ret;
 
 	ret = ave_fw_probe(ave);
 	if (ret)

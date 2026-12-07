@@ -674,7 +674,7 @@ void t8103_resume_stub(void);
  * Saved here right before the commit; t8103_resume_stub puts them back, MMU off, before
  * cpu_resume. [2] says they're valid.
  */
-u64 t8103_pac_saved[3] __aligned(64);
+static __used u64 t8103_pac_saved[3] __aligned(64);
 
 /* Right before the timer: the PAC controls, and this stack to the point of coherency */
 static void t8103_pre_commit(struct apple_sleep *s)

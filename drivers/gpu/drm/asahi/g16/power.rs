@@ -13,7 +13,8 @@
 //!
 //! The firmware keeps GFX powered while the GPU idles, so the host reports
 //! when it has work in flight to the DT-selected CLPC, which holds the memory
-//! and fabric floor for that work.
+//! and fabric floor for that work, and to the PMP CPU memory-floor governor,
+//! which counts it as GPU demand.
 
 pub(crate) mod policy;
 
@@ -49,6 +50,19 @@ extern "C" {
     fn asahi_g16_cooling_arm_startup(cooling: *mut core::ffi::c_void) -> bool;
     fn asahi_g16_cooling_startup_poll_ms(cooling: *const core::ffi::c_void) -> u32;
     fn asahi_g16_cooling_register(dev: *mut c_void) -> *mut c_void;
+    fn asahi_g16_cooling_bind_cdev(
+        cooling: *mut c_void,
+        dev: *mut c_void,
+        freqs_mhz: *const u32,
+        rows: u32,
+    ) -> core::ffi::c_int;
+    fn asahi_g16_cooling_update_load(
+        cooling: *mut c_void,
+        pstate: u32,
+        util_pct: u32,
+        active: bool,
+    );
+    fn asahi_g16_cooling_clear_load(cooling: *mut c_void);
     fn asahi_g16_cooling_unregister(cooling: *mut c_void);
     fn asahi_g16_cooling_has_pmp(cooling: *const c_void) -> bool;
     fn asahi_g16_cooling_sample(
@@ -97,6 +111,28 @@ impl Cooling {
             is_pmp,
             _dev: dev.into(),
         })
+    }
+
+    fn bind_cdev(&self, dev: &device::Device, freqs_mhz: &[u32]) -> Result {
+        // SAFETY: `self.inner` and `dev` are live, and `freqs_mhz` is valid for its length.
+        kernel::error::to_result(unsafe {
+            asahi_g16_cooling_bind_cdev(
+                self.inner.as_ptr(),
+                dev.as_raw().cast(),
+                freqs_mhz.as_ptr(),
+                freqs_mhz.len() as u32,
+            )
+        })
+    }
+
+    fn update_load(&self, pstate: u32, util_pct: u32, active: bool) {
+        // SAFETY: `self.inner` is live and the helper only writes atomics.
+        unsafe { asahi_g16_cooling_update_load(self.inner.as_ptr(), pstate, util_pct, active) };
+    }
+
+    fn clear_load(&self) {
+        // SAFETY: `self.inner` is live and the helper only writes atomics.
+        unsafe { asahi_g16_cooling_clear_load(self.inner.as_ptr()) };
     }
 
     fn sample(&mut self, now: u64, idle: bool, power: &mut Sample) -> Result {
@@ -212,6 +248,33 @@ impl Drop for Demand {
     }
 }
 
+/// The GPU busy edge last reported to the PMP CPU memory-floor governor
+/// (`apple,cpu-memory-floor`). Busy is reported before a publication can reach
+/// the firmware and idle only once every published flight has retired or the
+/// device failed or sleeps, without the CLPC idle hold: the governor applies its
+/// own. The callee takes only a spinlock and is a no-op without an owner.
+struct PmpFloorBusy(bool);
+
+impl PmpFloorBusy {
+    fn report(&mut self, busy: bool) {
+        if self.0 != busy {
+            self.0 = busy;
+            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+            // SAFETY: callable in any context but NMI; takes no GPU state.
+            unsafe {
+                kernel::bindings::apple_pmp_floor_gpu_activity(busy)
+            };
+        }
+    }
+}
+
+impl Drop for PmpFloorBusy {
+    fn drop(&mut self) {
+        // An unbound GPU leaves no demand behind.
+        self.report(false);
+    }
+}
+
 /// All fields are protected by the device mutex. Before the first valid
 /// provider sample the shared cooling policy keeps the ceiling at S1.
 pub(crate) struct Power {
@@ -220,6 +283,7 @@ pub(crate) struct Power {
     clpc_hold: policy::ClpcHold,
     /// Per-window GPU busy share reported to `clpc` for DT memory-state ladders.
     clpc_busy: policy::ClpcBusyShare,
+    pmp_floor: PmpFloorBusy,
     cooling: Cooling,
     /// Fail-closed thermal-zone backstop used when the GPU DT node has no `apple,pmp`.
     zone_backstop: policy::ZoneBackstop,
@@ -240,6 +304,10 @@ pub(crate) struct Power {
     pub(crate) sensor_errors: u64,
     pub(crate) decisions: u64,
     last_decision: Option<(u32, u32, u32, u32, u32, Option<Error>)>,
+    /// The ceiling was below the top state at the last decision (startup holds it low).
+    throttled: bool,
+    /// `decisions` when the ceiling last left the top state.
+    decisions_at_throttle: u64,
     pub(crate) utilization: policy::Governor,
 }
 
@@ -256,6 +324,7 @@ impl Power {
             clpc,
             clpc_hold: policy::ClpcHold::new(),
             clpc_busy: policy::ClpcBusyShare::new(),
+            pmp_floor: PmpFloorBusy(false),
             cooling,
             zone_backstop: policy::ZoneBackstop::new(),
             sample: Sample {
@@ -281,8 +350,17 @@ impl Power {
             sensor_errors: 0,
             decisions: 0,
             last_decision: None,
+            throttled: true,
+            decisions_at_throttle: 0,
             utilization: policy::Governor::new(),
         })
+    }
+
+    /// Binds the thermal cooling device once the board's qualified DVFS table is known,
+    /// enabling power-actor callbacks when `operating-points-v2` supplies valid `opp-microwatt`
+    /// entries for all active performance states.
+    pub(crate) fn bind_cooling(&self, dev: &device::Device, freqs_mhz: &[u32]) -> Result {
+        self.cooling.bind_cdev(dev, freqs_mhz)
     }
 
     /// Adopts the board's firmware table, `rows` rows including off, before the first
@@ -331,6 +409,7 @@ impl Power {
     /// Reports a change of work in flight to the CLPC: the memory and fabric
     /// floor follows it, held for [`policy::CLPC_IDLE_HOLD_NS`] after drain.
     pub(crate) fn report_work(&mut self, in_flight: bool) {
+        self.pmp_floor.report(in_flight);
         let now = now_ns();
         if in_flight {
             self.resume_clpc_busy(now);
@@ -346,13 +425,21 @@ impl Power {
         }
     }
 
+    /// Reports GPU demand to the PMP CPU memory floor before a publication can
+    /// reach the firmware; [`Self::report_work`] reports the drain.
+    pub(crate) fn report_publishing(&mut self) {
+        self.pmp_floor.report(true);
+    }
+
     /// Immediately drops the CLPC memory and fabric floor (fail-stop or sleep).
     pub(crate) fn release_clpc_now(&mut self) {
+        self.pmp_floor.report(false);
         self.clpc_busy.clear_active();
         if self.clpc_hold.release_now() {
             self.clpc.set_active(false);
         }
         self.clpc.clear_busy();
+        self.cooling.clear_load();
     }
 
     /// Arm the PMP startup check before autonomous GPU idle can stop its notifications.
@@ -454,8 +541,34 @@ impl Firmware {
             .power
             .utilization
             .govern(now, limit, !self.engine.flights.is_empty());
+        let load_pct = self.power.utilization.current_load_pct(now, !idle);
         if decision {
-            dev_info!(
+            // Each decision goes to the debug log: under sustained heat the governor, budget and
+            // backstop move several times a second. The info log gets only the edges: the
+            // ceiling leaving the top state and coming back to it.
+            let throttled = limit < self.power.top;
+            if self.power.throttled != throttled {
+                self.power.throttled = throttled;
+                if throttled {
+                    self.power.decisions_at_throttle = self.power.decisions;
+                    dev_info!(
+                        self.dev(),
+                        "M4 cooling: ceiling S{} below the top S{} at {} mC\n",
+                        limit,
+                        self.power.top,
+                        self.power.temperature_mc
+                    );
+                } else {
+                    dev_info!(
+                        self.dev(),
+                        "M4 cooling: back at the top S{} at {} mC after {} decisions\n",
+                        limit,
+                        self.power.temperature_mc,
+                        self.power.decisions - self.power.decisions_at_throttle
+                    );
+                }
+            }
+            dev_dbg!(
                 self.dev(),
                 "M4 cooling: sample_ns={:?} mc={} sensor={:?} governor={} power={} backstop={} clpc_cap={}mW(L{}) limit=S{}\n",
                 self.power.last_sample_ns,
@@ -470,6 +583,9 @@ impl Firmware {
             );
         }
         if target == self.power.effective {
+            self.power
+                .cooling
+                .update_load(self.power.effective, load_pct, !idle);
             return Ok(());
         }
         let globals = self.init.globals.as_ref().ok_or(ENODEV)?;
@@ -479,6 +595,9 @@ impl Firmware {
         wmb();
         self.power.effective = target;
         self.power.updates += 1;
+        self.power
+            .cooling
+            .update_load(self.power.effective, load_pct, !idle);
         Ok(())
     }
 }

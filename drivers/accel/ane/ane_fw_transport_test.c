@@ -202,6 +202,44 @@ static const struct ane_fw_transport_ops ane_test_ops = {
 	.refused = ane_test_refused,
 };
 
+/* The ISP peer: surface id 0x3c maps at TEST_PEER_DVA; one unmap is known. */
+#define TEST_PEER_DVA 0x7000000000ULL
+
+static int ane_test_peer_map(void *ctx, u32 id, u64 *dva, u64 *size)
+{
+	struct ane_transport_test *f = ctx;
+
+	f->allocs++;
+	if (id != 0x3c)
+		return -ENOENT;
+	*dva = TEST_PEER_DVA;
+	*size = SZ_64K;
+	return 0;
+}
+
+static int ane_test_peer_unmap(void *ctx, u64 dva)
+{
+	struct ane_transport_test *f = ctx;
+
+	f->refused[2] = dva;
+	return dva == TEST_PEER_DVA ? 0 : -ENOENT;
+}
+
+static const struct ane_fw_transport_ops ane_test_peer_ops = {
+	.load64 = ane_test_load,
+	.store64 = ane_test_store,
+	.read_barrier = ane_test_rmb,
+	.write_barrier = ane_test_wmb,
+	.read32 = ane_test_read32,
+	.write32 = ane_test_write32,
+	.now_ns = ane_test_now,
+	.relax = ane_test_relax,
+	.alloc = ane_test_alloc,
+	.refused = ane_test_refused,
+	.peer_map = ane_test_peer_map,
+	.peer_unmap = ane_test_peer_unmap,
+};
+
 static void ane_test_table(struct ane_transport_test *f)
 {
 	static const char * const names[] = {
@@ -753,6 +791,64 @@ static void ane_transport_shared_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
 	KUNIT_EXPECT_EQ(test, f->t.shared_bytes, (size_t)(SZ_2M + SZ_16K));
 	KUNIT_EXPECT_EQ(test, f->t.shared_count, 2U);
+}
+
+/*
+ * The ISP peer's surfaces: a map request (zero DVA and size, the surface ID
+ * in word 2) is answered DVA|1, size, ID; an unmap of that DVA with 1, 0, 0;
+ * an unmap of another DVA is an ordinary FREE.
+ */
+static void ane_transport_peer_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+	u8 *slot;
+
+	f->t.ops = &ane_test_peer_ops;
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	ane_test_shared_request(f, 0, 0, 0x3c);
+	slot = ane_test_slot(f, ANE_FW_SHAREDMALLOC);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot), TEST_PEER_DVA | 1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot + 8), (u64)SZ_64K);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot + 16), 0x3cULL);
+	KUNIT_EXPECT_EQ(test, f->last_value, (u32)BIT(5));
+	/* A peer surface is not shared memory: nothing counted against the quota. */
+	KUNIT_EXPECT_EQ(test, f->t.shared_count, 0U);
+
+	ane_test_shared_request(f, TEST_PEER_DVA, 0, 0);
+	slot = ane_test_slot(f, ANE_FW_SHAREDMALLOC);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot), 1ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot + 8), 0ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot + 16), 0ULL);
+	KUNIT_EXPECT_EQ(test, f->refusals, 0U);
+
+	/* An unknown surface ID cannot be answered: the transport fails. */
+	ane_test_shared_request(f, 0, 0, 0x3d);
+	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared(&f->t), -ENOENT);
+	KUNIT_EXPECT_EQ(test, f->refusals, 1U);
+	KUNIT_EXPECT_EQ(test, f->refused[2], 0x3dULL);
+}
+
+/* An unmap the peer does not know is an ordinary FREE. */
+static void ane_transport_peer_free_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+	u8 *slot;
+	u64 dva;
+
+	f->t.ops = &ane_test_peer_ops;
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	ane_test_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	dva = f->t.shared[0].dva;
+	f->t.allow_free = true;
+	ane_test_shared_request(f, dva, 0, 0);
+	slot = ane_test_slot(f, ANE_FW_SHAREDMALLOC);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, f->refused[2], dva);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot), dva | 1);
+	KUNIT_EXPECT_TRUE(test, f->t.shared_retired[0]);
 }
 
 /* The body of a fresh zero-header request is not its publication boundary. */
@@ -1721,6 +1817,8 @@ static void ane_transport_terminal_wrap_test(struct kunit *test)
 }
 
 static struct kunit_case ane_transport_cases[] = {
+	KUNIT_CASE(ane_transport_peer_test),
+	KUNIT_CASE(ane_transport_peer_free_test),
 	KUNIT_CASE(ane_transport_terminal_ack_test),
 	KUNIT_CASE(ane_transport_terminal_bounds_test),
 	KUNIT_CASE(ane_transport_terminal_wrap_test),

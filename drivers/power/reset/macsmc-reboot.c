@@ -305,10 +305,25 @@ static const struct attribute_group macsmc_reboot_group = {
 };
 __ATTRIBUTE_GROUPS(macsmc_reboot);
 
+static u8 macsmc_last_shutdown_cause(struct apple_smc *smc)
+{
+	struct apple_smc_key_info info;
+	u8 cause;
+
+	if (apple_smc_get_key_info(smc, SMC_KEY(MESS), &info) < 0 ||
+	    !(info.flags & APPLE_SMC_READABLE) ||
+	    info.type_code != __SMC_KEY('u', 'i', '8', ' ') ||
+	    info.size != sizeof(cause) || apple_smc_read_u8(smc, SMC_KEY(MESS), &cause))
+		return 0;
+
+	return cause;
+}
+
 static int macsmc_reboot_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_reboot *reboot;
+	u8 cause;
 	int ret, i;
 
 	/*
@@ -402,6 +417,10 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	ret = devm_register_reboot_notifier(&pdev->dev, &reboot->reboot_notify);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register reboot notifier\n");
+
+	cause = macsmc_last_shutdown_cause(smc);
+	if (cause)
+		dev_info(&pdev->dev, "Last shutdown cause (MESS): 0x%02x\n", cause);
 
 	dev_info(&pdev->dev, "Handling reboot and poweroff requests via SMC\n");
 
