@@ -1072,6 +1072,9 @@ SUITES = [
     ('fwabi-ave-gen-text-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'text-size'], KILL),
     ('fwabi-ave-gen-data-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
     ('fwabi-ave-gen-rename-build', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'rename-build'], KILL),
+    ('fwabi-dcp-gen', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py']),
+    ('fwabi-dcp-gen-drop-used', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'drop-used'], KILL),
+    ('fwabi-dcp-gen-renumber', FWABI, ['python3', '-I', '-B', 'dcp-fw-gen-tests.py', '--mutation', 'renumber'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]
