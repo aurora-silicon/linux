@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by dcp.c to verify DART wake ordering on s2r_disp_dart_with_dcp pipelines. */
+#include <kunit/of.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/devm-helpers.h>
@@ -450,6 +451,73 @@ static void dcp_s2r_quiesce_idle_success(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, status,
 			(u32)(APPLE_DCP_COPROC_CPU_STATUS_IDLE |
 			      APPLE_DCP_COPROC_CPU_STATUS_STOPPED));
+}
+
+/* A phandle into the wrong PMGR must not arm a stop it cannot restart. */
+static void dcp_s2r_south_pmgr_layout(struct kunit *test)
+{
+	static const struct {
+		const char *node;
+		u32 index;
+		enum dcp_firmware_version fw;
+		u32 cpu, fe, sys;
+		bool ext_idle;
+	} cases[] = {
+		{ "dcp2", 3, DCP_FIRMWARE_V_13_5, 0x1e8, 0x1e0, 0x1d0 },
+		{ "dcp3", 4, DCP_FIRMWARE_V_13_5, 0x238, 0x230, 0x220 },
+		{ "dcp-wrong-bank", 3, DCP_FIRMWARE_V_13_5 },
+		{ "dcp2", 5, DCP_FIRMWARE_V_13_5 },
+		{ "dcp2", 3, DCP_FIRMWARE_V_27_0 },
+		{ "dcp3", 4, DCP_FIRMWARE_V_27_0 },
+		{ "dcp-base", 1, DCP_FIRMWARE_V_27_0, .ext_idle = true },
+		{ "dcp-base", 2, DCP_FIRMWARE_V_27_0, .ext_idle = true },
+	};
+	struct device_node *root;
+	struct device dev = { .init_name = "dcp-south-pmgr-test" };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	u32 na, ns;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+	/* The fixture has the same root cell sizes as the Apple trees and QEMU virt. */
+	if (of_property_read_u32(of_root, "#address-cells", &na) || na != 2 ||
+	    of_property_read_u32(of_root, "#size-cells", &ns) || ns != 2)
+		kunit_skip(test, "fixture requires a 64-bit root address and size");
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_south_pmgr_test), 0);
+	root = of_find_node_by_path("/dcp-south-pmgr-test");
+	KUNIT_ASSERT_NOT_NULL(test, root);
+	of_node_put_kunit(test, root);
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		const struct dcp_s2r_layout *l;
+
+		dev.of_node = of_get_child_by_name(root, cases[i].node);
+		KUNIT_ASSERT_NOT_NULL(test, dev.of_node);
+		of_node_put_kunit(test, dev.of_node);
+		dcp->hw = apple_dcp_hw_t6020_dcpext;
+		/* Even with untested layouts admitted, 27 must not use the 13.5 words. */
+		dcp->hw.s2r_untested = false;
+		dcp->fw_compat = cases[i].fw;
+		dcp->index = cases[i].index;
+		dcp_s2r_t6020_ext_init(dcp);
+		dcp_s2r_check_dt(dcp);
+		l = dcp_s2r_13_5_layout(dcp);
+		if (cases[i].cpu) {
+			KUNIT_ASSERT_NOT_NULL(test, l);
+			KUNIT_EXPECT_EQ(test, l->disp_cpu, cases[i].cpu);
+			KUNIT_EXPECT_EQ(test, l->disp_fe, cases[i].fe);
+			KUNIT_EXPECT_EQ(test, l->disp_sys, cases[i].sys);
+		} else {
+			KUNIT_EXPECT_NULL(test, l);
+		}
+		/* The new windows do not extend the 27 stop/idle paths beyond DISPEXT0/1. */
+		KUNIT_EXPECT_EQ(test, dcp_s2r_ext_capable(dcp), cases[i].ext_idle);
+		KUNIT_EXPECT_EQ(test, dcp_ext_idle_capable(dcp), cases[i].ext_idle);
+	}
 }
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && IS_ENABLED(CONFIG_GPIOLIB)
@@ -1800,6 +1868,7 @@ static void dcp_s2r_v27_hdmi_dark_wake(struct kunit *test)
 #endif
 
 static struct kunit_case dcp_s2r_cases[] = {
+	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && IS_ENABLED(CONFIG_GPIOLIB)
 	KUNIT_CASE(dcp_s2r_v27_fixed_hdmi),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_plug_gpio_error),

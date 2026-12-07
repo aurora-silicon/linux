@@ -610,6 +610,21 @@ static void fabric_unbound_and_mask_test(struct kunit *test)
 			(u32)(BIT(1) | BIT(2)));
 }
 
+static void fabric_dock_primary_mask_test(struct kunit *test)
+{
+	/* J414c: the hybrid is CRTC 4, the second tunnel can use only CRTC 1. */
+	u32 candidates = GENMASK(4, 1);
+
+	KUNIT_EXPECT_EQ(test, dcp_fabric_primary_tunnel_mask(candidates, BIT(4), BIT(1)),
+			(u32)GENMASK(4, 2));
+	KUNIT_EXPECT_EQ(test, dcp_fabric_primary_tunnel_mask(candidates, BIT(1), BIT(1)),
+			candidates);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_primary_tunnel_mask(candidates, BIT(4), 0),
+			candidates);
+	KUNIT_EXPECT_EQ(test, dcp_fabric_primary_tunnel_mask(candidates, BIT(4), BIT(1) | BIT(2)),
+			candidates);
+}
+
 static void fabric_follow_test(struct kunit *test)
 {
 	struct fabric_fixture f;
@@ -3131,6 +3146,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_effect_failure_core_test),
 	KUNIT_CASE(fabric_deactivate_failure_test),
 	KUNIT_CASE(fabric_unbound_and_mask_test),
+	KUNIT_CASE(fabric_dock_primary_mask_test),
 	KUNIT_CASE(fabric_follow_test),
 	KUNIT_CASE(fabric_follow_arrival_test),
 	KUNIT_CASE(fabric_follow_recent_fixed),

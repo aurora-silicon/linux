@@ -293,6 +293,11 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* macOS gives the ISP 0x485660000 and 1 on the J616s. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	/* The DSID macOS grants the J616s camera's spill (0x300000 bytes). */
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.power_words = ane_h16_power_words,
@@ -383,6 +388,8 @@ const struct ane_fw_platform ane_h17_platform = {
 	.hwx_subtype = 9,
 	.task_generation = 19,
 	.interrupt_count = 2,
+	/* T8140 IRQ 0 drains replies and events from all F2H channels. */
+	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_EXCLAVE,
 	.reg_names = ane_h17_reg_names,
 	.reg_sizes = ane_h17_reg_sizes,
@@ -391,6 +398,10 @@ const struct ane_fw_platform ane_h17_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* ADT dart-isp dapf-instance-0: 0x401660000..0x401660003. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
@@ -650,6 +661,7 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.hwx_subtype = 9,						\
 	.task_generation = 19,						\
 	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
 	.reg_names = ane_h17_reg_names,					\
 	.reg_sizes = ane_h17_reg_sizes,					\
@@ -658,6 +670,10 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp dapf-instance-0: 0x421660000..0x421660003. */	\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\

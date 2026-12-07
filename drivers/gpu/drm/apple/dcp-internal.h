@@ -6,6 +6,7 @@
 
 #include "dcp-indicator.h"
 #include "dcp-notch.h"
+#include "dcp-scale.h"
 #include <linux/soc/apple/panel-notch.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
@@ -332,6 +333,11 @@ struct dcp_t6041_chain {
 	unsigned int num_domains;
 	/* T6040: an external chain's child_saved holds what its stop found */
 	bool child_valid;
+	/*
+	 * T6041: the external DCP this chain powers (apple,dcp), restarted after the wake as
+	 * T6040's are; 0 if none, and that DCP stays off after the wake.
+	 */
+	phandle dcp;
 };
 
 /*
@@ -652,6 +658,13 @@ struct dcp_camera_indicator {
 	unsigned long deadline;
 	struct drm_plane *plane;
 	struct drm_framebuffer *fb;
+	/*
+	 * fb's pixels, and the dot they hold (dot 0: none yet). Written under
+	 * ctl (and lock, with fb), read under ctl.
+	 */
+	u32 *px;
+	struct dcp_ind_geometry painted;
+	bool painted_premultiplied;
 	u32 surf;
 	bool has_surf;
 };
@@ -1037,6 +1050,8 @@ struct apple_dcp {
 
 	/* Current display mode */
 	struct dcp_mode_state mode_state;
+	/* Active DRM_MODE_SCALE_* mode, published on commit (WRITE_ONCE/READ_ONCE). */
+	u8 scaling_mode;
 	/* hotplug worker: power cycles since the mode was last valid */
 	unsigned int tunnel_power_cycles;
 	/* One HPD pulse after a placeholder EDID, per Type-C connection. */
@@ -1217,6 +1232,11 @@ struct apple_dcp {
 	 * and the display's return has user space set a mode again).
 	 */
 	bool sleep_v27_torn;
+	/*
+	 * Its display on the fixed HDMI output was released for a firmware sleep, as one on a
+	 * USB-C port is (dcp_fabric_hdmi_sleep_release()): the sleep's end connects it again.
+	 */
+	bool sleep_v27_hdmi;
 	/* V27 sleep: the wait for an HPD low's answer while a display that never returned is let go */
 	unsigned int v27_hpd_low_ms;
 	/* Unhandled application traffic permanently invalidates the sleep's inventory. */
@@ -1244,6 +1264,8 @@ struct apple_dcp {
 	 * started since: its D572(0) has come and gone, and a second set_power_state(0) gets none.
 	 */
 	bool pipe_off;
+	/* The firmware took the pipe down at start (no display) and nothing has powered it on. */
+	bool pipe_off_since_start;
 	/* Refused its idle with the display off: the firmware still runs, the display is dark. */
 	bool s2r_refused_off;
 	/* The firmware's secure mailbox, where it has one. */
@@ -1690,6 +1712,8 @@ struct apple_dcp {
 	/* Internal panel identity; NULL without an internal panel. */
 	struct dcp_panel_identity *panel_identity;
 	struct dcp_cec *cec;
+	/* HDCP 2.2 transmitter state, NULL without HDCP (dcp-hdcp.c). */
+	struct dcp_hdcp *hdcp;
 };
 
 /* A DCP driven through the firmware's iBoot interface alone. */
@@ -2099,6 +2123,67 @@ static inline void dcp_note_swap_complete(struct apple_dcp *dcp, u32 swap_id, bo
 	WRITE_ONCE(dcp->shown_swap_id, swap_id);
 	smp_mb__before_atomic();	/* pairs with the smp_rmb() in dcp_wake_swap_shown() */
 	atomic_inc(&dcp->shown_swaps);
+}
+
+static inline u8 dcp_default_scaling_mode(int connector_type)
+{
+	return connector_type == DRM_MODE_CONNECTOR_eDP ?
+	       DRM_MODE_SCALE_ASPECT : DRM_MODE_SCALE_NONE;
+}
+
+/*
+ * Template-driven IOMFB backends submit arbitrary hardware-scaled src/dst
+ * rectangles on the swap path. Strict 1:1 backends (M4, ext26, v14_7, v26_6,
+ * iBoot) stay unscaled.
+ */
+static inline bool dcp_scaling_supported(const struct apple_dcp *dcp)
+{
+	if (!dcp || dcp_is_ext26(dcp))
+		return false;
+	switch (dcp->fw_compat) {
+	case DCP_FIRMWARE_V_12_3:
+	case DCP_FIRMWARE_V_13_5:
+	case DCP_FIRMWARE_V_14_7_TEMPLATE:
+	case DCP_FIRMWARE_V_26_6_DESKTOP:
+	case DCP_FIRMWARE_H17P:
+	case DCP_FIRMWARE_V_27_0:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Physical timing programmed on the DCP wire: adjusted_mode when populated
+ * by encoder atomic_check / mode_fixup, otherwise mode.
+ */
+static inline const struct drm_display_mode *
+dcp_crtc_phys_mode(const struct drm_crtc_state *crtc_state)
+{
+	if (crtc_state->adjusted_mode.hdisplay &&
+	    crtc_state->adjusted_mode.vdisplay)
+		return &crtc_state->adjusted_mode;
+	return &crtc_state->mode;
+}
+
+static inline u32 dcp_scale_pipe_width(const struct apple_dcp *dcp)
+{
+	u32 w = 0;
+	unsigned int i;
+
+	if (!dcp)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(dcp->dptxport); i++)
+		w = max(w, READ_ONCE(dcp->dptxport[i].caps.width));
+	return w;
+}
+
+static inline struct dcp_scale_limits
+dcp_scale_limits_for_mode(const struct apple_dcp *dcp,
+			  const struct drm_display_mode *phys)
+{
+	return dcp_scale_limits_init(dcp_scale_pipe_width(dcp),
+				     phys->hdisplay, phys->vdisplay);
 }
 
 int dcpext_verify_memory(struct apple_dcp *dcp);
