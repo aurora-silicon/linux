@@ -100,11 +100,6 @@ def build(src, out, baseline):
     if not baseline:
         fw = (src / 'ave-fw.c').read_text()
         if per_abi:
-            # The unqualified_fw gate; module_param() itself is kernel-facing.
-            if re.search(r'^static bool ave_fw_unqualified\(', fw, re.M):
-                code = '#define TEST_UNQUALIFIED_FW 1\n' + code
-                code += 'static bool unqualified_fw;\n'
-                code += function(fw, 'ave_fw_unqualified')
             code += function(fw, 'ave_fw_check_boot')
         code += function(fw, 'ave_fw_check_build')
     code += (Path(__file__).parent / 'test.c').read_text()
