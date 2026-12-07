@@ -3931,17 +3931,16 @@ impl Backend {
         {
             let fast = if !super::queue::render::any_replay_parked() && lease.is_current() {
                 packet.order.wait_through[0].and_then(|through| {
-                    self.context
-                        .try_render_kick_dep(generation, through, packet.completion.status())
+                    self.context.try_render_frontier(
+                        generation,
+                        through,
+                        packet.completion.status(),
+                    )
                 })
             } else {
                 None
             };
-            if let Some(dep) = fast {
-                let mut frontier = super::dependency::Frontier::new();
-                if frontier.insert(0, dep).is_err() {
-                    return None;
-                }
+            if let Some(frontier) = fast {
                 Some(frontier)
             } else {
                 let state = self.shared.state.lock();

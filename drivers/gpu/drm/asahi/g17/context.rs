@@ -309,18 +309,19 @@ impl Kill {
     }
 }
 
-struct LatestRender {
-    slot: u8,
+struct ActiveRender {
     generation: u64,
     sequence: u64,
-    dep: super::fw::kick::KickDependency,
-    packet: Arc<super::job::Packet>,
+    word: u64,
+    completion: Arc<super::completion::Completion>,
 }
 
-#[derive(Default)]
-struct LatestRenderState {
-    multi_slot: bool,
-    latest: Option<LatestRender>,
+struct ActiveRenderState {
+    active_count: u32,
+    unrecorded: u32,
+    slot: Option<u8>,
+    fallback: bool,
+    entries: KVec<ActiveRender>,
 }
 
 pub(crate) struct Context {
@@ -355,7 +356,7 @@ pub(crate) struct Context {
     render_seen: AtomicBool,
     /// Number of currently active (published and unretired) render entries for this context.
     render_active: AtomicU32,
-    latest_render: Arc<Mutex<LatestRenderState>>,
+    latest_render: Arc<Mutex<ActiveRenderState>>,
     qos: Arc<QosLease>,
     owner_pid: u32,
     states: WorkStates,
@@ -488,8 +489,21 @@ impl Context {
         let kill = Arc::new(Kill::new(), GFP_KERNEL)?;
         let order_wait =
             Arc::pin_init(new_condvar!("G17 context admission order wait"), GFP_KERNEL)?;
+        let render_entries = KVec::with_capacity(
+            crate::hw::t8140::queues::RENDER_DEPTH_MAX as usize,
+            GFP_KERNEL,
+        )?;
         let latest_render = Arc::pin_init(
-            new_mutex!(LatestRenderState::default(), "G17 context latest render"),
+            new_mutex!(
+                ActiveRenderState {
+                    active_count: 0,
+                    unrecorded: 0,
+                    slot: None,
+                    fallback: false,
+                    entries: render_entries,
+                },
+                "G17 context latest render"
+            ),
             GFP_KERNEL,
         )?;
         Ok(Self {
@@ -556,17 +570,46 @@ impl Context {
         self.render_active.load(Ordering::Acquire)
     }
     pub(crate) fn inc_render_active(&self) {
-        self.render_active.fetch_add(1, Ordering::AcqRel);
+        let mut state = self.latest_render.lock();
+        state.active_count += 1;
+        state.unrecorded += 1;
+        self.render_active
+            .store(state.active_count, Ordering::Release);
     }
     pub(crate) fn dec_render_active(&self) {
-        if self.render_active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let old = {
-                let mut state = self.latest_render.lock();
-                state.multi_slot = false;
-                state.latest.take()
+        self.dec_render_active_entry(None);
+    }
+    pub(crate) fn dec_render_active_entry(
+        &self,
+        recorded: Option<&Arc<super::completion::Completion>>,
+    ) {
+        let removed = {
+            let mut state = self.latest_render.lock();
+            let removed = match recorded {
+                Some(completion) => state
+                    .entries
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(&entry.completion, completion))
+                    .map(|idx| state.entries.swap_remove(idx)),
+                None => {
+                    state.unrecorded = state.unrecorded.saturating_sub(1);
+                    None
+                }
             };
-            drop(old);
-        }
+            state.active_count = state.active_count.saturating_sub(1);
+            self.render_active
+                .store(state.active_count, Ordering::Release);
+            if state.active_count == 0 {
+                state.fallback = false;
+                state.slot = None;
+                state.unrecorded = 0;
+            }
+            removed
+        };
+        // Active::drop still retains `self.packet` (and therefore its `Completion`) until
+        // after `Drop::drop` returns, so dropping `removed` here only decrements a live
+        // refcount and never destroys `Completion`.
+        drop(removed);
     }
 
     pub(crate) fn note_render_kick(
@@ -574,61 +617,86 @@ impl Context {
         slot: u8,
         generation: u64,
         sequence: u64,
-        dep: super::fw::kick::KickDependency,
-        packet: &Arc<super::job::Packet>,
+        dep: Option<super::fw::kick::KickDependency>,
+        completion: &Arc<super::completion::Completion>,
     ) {
-        let old = {
-            let mut state = self.latest_render.lock();
-            if let Some(prev) = &state.latest {
-                if prev.slot != slot {
-                    state.multi_slot = true;
-                    state.latest.take()
-                } else {
-                    state.latest.replace(LatestRender {
-                        slot,
-                        generation,
-                        sequence,
-                        dep,
-                        packet: packet.clone(),
-                    })
-                }
-            } else if !state.multi_slot {
-                state.latest.replace(LatestRender {
-                    slot,
+        let mut state = self.latest_render.lock();
+        state.unrecorded = state.unrecorded.saturating_sub(1);
+        if state.fallback {
+            return;
+        }
+        match (state.slot, dep) {
+            (None, Some(dep)) if state.entries.len() < state.entries.capacity() => {
+                state.slot = Some(slot);
+                let _ = state.entries.push_within_capacity(ActiveRender {
                     generation,
                     sequence,
-                    dep,
-                    packet: packet.clone(),
-                })
-            } else {
-                None
+                    word: dep.word(),
+                    completion: completion.clone(),
+                });
             }
-        };
-        drop(old);
+            (Some(prev_slot), Some(dep))
+                if prev_slot == slot && state.entries.len() < state.entries.capacity() =>
+            {
+                let _ = state.entries.push_within_capacity(ActiveRender {
+                    generation,
+                    sequence,
+                    word: dep.word(),
+                    completion: completion.clone(),
+                });
+            }
+            _ => {
+                state.fallback = true;
+            }
+        }
     }
 
-    pub(crate) fn try_render_kick_dep(
+    pub(crate) fn try_render_frontier(
         &self,
         generation: u64,
         through: u64,
         status: &Arc<super::status::VmStatus>,
-    ) -> Option<super::fw::kick::KickDependency> {
+    ) -> Option<super::dependency::Frontier> {
         let state = self.latest_render.lock();
-        if state.multi_slot {
+        if state.fallback || state.unrecorded != 0 {
             return None;
         }
-        let latest = state.latest.as_ref()?;
-        if latest.generation != generation || latest.sequence != through {
-            return None;
+        let mut frontier = super::dependency::Frontier::new();
+        let mut mark_mask: u64 = 0;
+        for (idx, entry) in state.entries.iter().enumerate() {
+            if entry.generation != generation {
+                return None;
+            }
+            if !Arc::ptr_eq(entry.completion.status(), status) {
+                continue;
+            }
+            if !super::job::Order::contains(Some(through), entry.sequence) {
+                continue;
+            }
+            let fence_status = entry.completion.scheduler_fence_status();
+            if fence_status < 0 {
+                return None;
+            }
+            if fence_status == 0 {
+                if frontier
+                    .include(Some(through), entry.sequence, 0, entry.word)
+                    .is_err()
+                {
+                    return None;
+                }
+                if idx >= u64::BITS as usize {
+                    return None;
+                }
+                mark_mask |= 1u64 << idx;
+            }
         }
-        if !Arc::ptr_eq(latest.packet.completion.status(), status) {
-            return None;
+        let mut bits = mark_mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            state.entries[idx].completion.note_firmware_consumer();
         }
-        if latest.packet.completion.scheduler_fence_status() != 0 {
-            return None;
-        }
-        latest.packet.completion.note_firmware_consumer();
-        Some(latest.dep)
+        Some(frontier)
     }
     pub(crate) fn note_compute_binding(&self, owned: bool) {
         if owned {

@@ -250,6 +250,9 @@ struct Active {
     /// descriptor slot stays held until stamps cover the group. Also set for a group that
     /// retired behind such groups: it leaves the pair after them.
     stamps_owed: bool,
+    /// Whether `Context::note_render_kick()` recorded this active publication in the
+    /// per-context single-pair render frontier cache.
+    render_cache_recorded: bool,
 }
 
 /// A kick's dependency list as its ring entry now holds it, for a timeout report: each valid
@@ -288,7 +291,10 @@ struct DependencyList<'a> {
 
 impl Drop for Active {
     fn drop(&mut self) {
-        self.packet.context.dec_render_active();
+        self.packet.context.dec_render_active_entry(
+            self.render_cache_recorded
+                .then_some(&self.packet.completion),
+        );
     }
 }
 
@@ -1616,13 +1622,11 @@ impl Pair {
                 abandoned_since: None,
                 stamp_wait_since: None,
                 stamps_owed: false,
+                render_cache_recorded: false,
             })
             .map_err(|_| EBUSY)?;
         self.prepared = None;
         packet.mark_published();
-        if let Some(dep) = crate::g17::fw::kick::KickDependency::new(qids[1], kicks[1]) {
-            packet.context.note_render_kick(self.slot, epoch, packet.order.sequence, dep, &packet);
-        }
         work.channel_published(self.slot, qids, next_ordinal);
         // The Active now retains this Packet and its identity and QoS pins; it
         // replaces the configuration-only identity owner.
@@ -1734,6 +1738,16 @@ impl Pair {
         };
         self.ordinal = next_ordinal;
         let fragment = KickDependency::new(qids[1], kicks[1]);
+        packet.context.note_render_kick(
+            self.slot,
+            epoch,
+            packet.order.sequence,
+            fragment,
+            &packet.completion,
+        );
+        if let Some(active) = self.active.back_mut() {
+            active.render_cache_recorded = true;
+        }
         if let Some(fragment) = fragment {
             packet.completion.note_render_publication(fragment);
             LAST_FRAGMENT.store(fragment.word(), core::sync::atomic::Ordering::Release);
