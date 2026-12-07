@@ -36,6 +36,7 @@ properties:
           - apple,t8152-acio-dart
           - apple,t8152-pciec-dart
           - apple,t8152-avd-dart
+          - apple,t8152-ave-dart
           - apple,t8152-ane-dart
           - apple,t8152-disp-isoc-dart
           - apple,t8152-sep-dart
@@ -109,12 +110,16 @@ properties:
           window in the SoC's TLB invalidation aperture (ADT
           dart-tlbi-aperture plus tlbi-aperture-offset), which the Gen3
           DARTs share
+      - description:
+          Address filter (DAPF) registers on a T8152 Gen3 DART that also
+          exposes a TLB invalidation aperture
 
   reg-names:
     minItems: 1
     items:
       - const: dart
       - enum: [dapf, gapf, ps-wr-dis, auxiliary, tlbi]
+      - const: dapf
 
   interrupts:
     maxItems: 1
@@ -405,6 +410,7 @@ allOf:
               - apple,t8152-acio-dart
               - apple,t8152-pciec-dart
               - apple,t8152-avd-dart
+              - apple,t8152-ave-dart
               - apple,t8152-ane-dart
               - apple,t8152-disp-isoc-dart
               - apple,t8152-sep-dart
@@ -419,8 +425,8 @@ allOf:
         routers (ACIO NHI streams) and of their PCIe-C tunnels use the same
         invalidation aperture, each at its own slot, but start unlocked with
         inactive streams and are initialized by the operating system.
-        The T8152 AVD instance uses the same aperture, starts unlocked with
-        inactive streams and is initialized after its PSD domain is on.
+        The T8152 AVD and AVE instances use the same aperture, start unlocked
+        with inactive streams and are initialized after their PSD domain is on.
         The T8152 ANE instances (four per engine) use the same aperture,
         start unlocked with inactive streams, and initialize stream 0 with
         four-level 42-bit tables after their PSD power domain is on.
@@ -430,10 +436,13 @@ allOf:
       properties:
         reg:
           minItems: 2
+          maxItems: 3
         reg-names:
+          minItems: 2
           items:
             - const: dart
             - const: tlbi
+            - const: dapf
       required:
         - reg-names
     else:
@@ -450,6 +459,7 @@ allOf:
           contains:
             enum:
               - apple,t8152-avd-dart
+              - apple,t8152-ave-dart
               - apple,t8152-ane-dart
     then:
       required:
