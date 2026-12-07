@@ -189,7 +189,8 @@ pub(crate) struct Service {
     tag: &'static str,
     /// The `pwrd` request parameter: output or input.
     pwrd_param: u32,
-    /// The speaker service's sense ring; `None` for the jack's services.
+    /// The speaker service's sense ring; `None` for the jack's services or a speaker stream
+    /// without V/I sense.
     ring: Option<SenseRing>,
     /// The speaker playback channel a stop left running on silence (see `defer_tx_stop`), until
     /// the serializer is down to `pw1 `.
@@ -559,49 +560,31 @@ impl Service {
 
     /// `pwrd`: the firmware starts the serializer clocks (before the amps or the codec unmute).
     ///
-    /// The speaker service starts a fresh serializer every time: a running one goes down to
-    /// `pw1 ` first (the sense ring sees a gap of the two firmware round trips; the playback DMA
-    /// is stopped, or still runs on silence after a stop and stops after the `pw1 `), then the
-    /// sense ring is armed and `pwrd` starts the serializer on it. The playback channel starts
-    /// after this, in the trigger, on a freshly reset FIFO.
+    /// The speaker service starts a fresh serializer every time, whether or not a sense ring is
+    /// present: a running one goes down to `pw1 ` first (if present, the sense ring sees a gap of
+    /// the two firmware round trips; the playback DMA is stopped, or still runs on silence after a
+    /// stop and stops after the `pw1 `), then the sense ring (if any) is armed and `pwrd` starts
+    /// the serializer. The playback channel starts after this, in the trigger, on a freshly reset
+    /// FIFO.
     /// `quiesce` runs before a running serializer stops: amps left unmuted (a re-prepare after a
     /// resume or an xrun) must not see their clocks stop.
     fn run(&self, quiesce: impl FnOnce()) -> Result<()> {
         let mut st = self.state.lock();
-        if st.users == 0 {
-            return Err(EINVAL);
-        }
-        let Some(ring) = &self.ring else {
-            if st.stop_state != StopState::Clean {
-                match self.set_power_detailed(&mut st, STATE_PW1, 0) {
-                    Ok(()) => st.stop_state = StopState::Clean,
-                    Err(e) => {
-                        st.stop_state = e.stop_state();
-                        return Err(e.into_error());
-                    }
+        run_service_step(
+            &mut st,
+            service_restarts_on_run(self.dev_id),
+            quiesce,
+            |st| self.set_power_detailed(st, STATE_PW1, 0),
+            || self.finish_tx_stop(),
+            |st| match &self.ring {
+                Some(ring) => self.start_with_ring(st, ring),
+                None => {
+                    self.set_power(st, STATE_PWRD, self.pwrd_param)?;
+                    st.running = true;
+                    Ok(())
                 }
-            }
-            if !st.running {
-                self.set_power(&mut st, STATE_PWRD, self.pwrd_param)?;
-                st.running = true;
-            }
-            return Ok(());
-        };
-        if st.running || st.stop_state != StopState::Clean {
-            quiesce();
-            let pw1 = self.set_power_detailed(&mut st, STATE_PW1, 0);
-            st.running = false;
-            self.finish_tx_stop();
-            match pw1 {
-                Ok(()) => st.stop_state = StopState::Clean,
-                Err(e) => {
-                    st.stop_state = e.stop_state();
-                    return Err(e.into_error());
-                }
-            }
-        }
-        self.finish_tx_stop();
-        self.start_with_ring(&mut st, ring)
+            },
+        )
     }
 
     /// Arms the sense ring on the stopped serializer, then `pwrd`.
@@ -668,6 +651,63 @@ impl Service {
             }
         }
     }
+}
+
+/// Whether `Service::run` restarts a running serializer through `pw1 ` and finishes any deferred
+/// TX stop before `pwrd`. Only the speaker service defers TX stop and aligns playback slots on a
+/// fresh serializer, whether or not it carries a V/I sense ring.
+const fn service_restarts_on_run(dev_id: u32) -> bool {
+    dev_id == AUDIO_DEV_SPKR
+}
+
+/// Executes `Service::run`'s serializer state transition under `st`.
+fn run_service_step<Q, P, F, S>(
+    st: &mut ServiceState,
+    restarts_on_run: bool,
+    quiesce: Q,
+    mut set_power_pw1: P,
+    mut finish_tx_stop: F,
+    start: S,
+) -> Result<()>
+where
+    Q: FnOnce(),
+    P: FnMut(&mut ServiceState) -> core::result::Result<(), SetPowerError>,
+    F: FnMut(),
+    S: FnOnce(&mut ServiceState) -> Result<()>,
+{
+    if st.users == 0 {
+        return Err(EINVAL);
+    }
+    if !restarts_on_run {
+        if st.stop_state != StopState::Clean {
+            match set_power_pw1(st) {
+                Ok(()) => st.stop_state = StopState::Clean,
+                Err(e) => {
+                    st.stop_state = e.stop_state();
+                    return Err(e.into_error());
+                }
+            }
+        }
+        if !st.running {
+            start(st)?;
+        }
+        return Ok(());
+    }
+    if st.running || st.stop_state != StopState::Clean {
+        quiesce();
+        let pw1 = set_power_pw1(st);
+        st.running = false;
+        finish_tx_stop();
+        match pw1 {
+            Ok(()) => st.stop_state = StopState::Clean,
+            Err(e) => {
+                st.stop_state = e.stop_state();
+                return Err(e.into_error());
+            }
+        }
+    }
+    finish_tx_stop();
+    start(st)
 }
 
 const SENSE_FRAME_BYTES: usize = SENSE_CHANNELS as usize * 2;
@@ -2197,5 +2237,155 @@ mod tests {
         assert!(fe_needs_power(spkr_sense, false));
         assert!(fe_needs_power(jack_play, false));
         assert!(fe_needs_power(jack_cap, false));
+    }
+
+    #[test]
+    fn senseless_spkr_reprepare_restarts_and_finishes_deferred_tx() {
+        use core::cell::Cell;
+
+        assert!(service_restarts_on_run(AUDIO_DEV_SPKR));
+        assert!(!service_restarts_on_run(AUDIO_DEV_COUT));
+        assert!(!service_restarts_on_run(AUDIO_DEV_CIN));
+
+        let seq: [Cell<u8>; 8] = [
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+        ];
+        let len = Cell::new(0usize);
+        let push = |ev: u8| {
+            let i = len.get();
+            seq[i].set(ev);
+            len.set(i + 1);
+        };
+        let deferred_tx = Cell::new(false);
+
+        let mut st = ServiceState {
+            attached: true,
+            users: 1,
+            running: false,
+            resume_run: false,
+            stop_state: StopState::Clean,
+            sequence: 0,
+        };
+
+        // Initial prepare on a sense-less speaker starts the serializer directly.
+        let res = run_service_step(
+            &mut st,
+            service_restarts_on_run(AUDIO_DEV_SPKR),
+            || push(1),
+            |_| {
+                push(2);
+                Ok(())
+            },
+            || {
+                if deferred_tx.replace(false) {
+                    push(3);
+                }
+            },
+            |st| {
+                push(4);
+                st.running = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(st.running);
+        assert_eq!(len.get(), 1);
+        assert_eq!(seq[0].get(), 4);
+
+        // Stop without hw_free (e.g. XRUN or snd_pcm_drop) leaves st.running == true and
+        // deferred_tx armed. Re-prepare must quiesce -> pw1 -> finish_tx_stop -> pwrd.
+        deferred_tx.set(true);
+        len.set(0);
+        let res = run_service_step(
+            &mut st,
+            service_restarts_on_run(AUDIO_DEV_SPKR),
+            || push(1),
+            |_| {
+                push(2);
+                Ok(())
+            },
+            || {
+                if deferred_tx.replace(false) {
+                    push(3);
+                }
+            },
+            |st| {
+                assert!(!st.running);
+                assert!(!deferred_tx.get());
+                push(4);
+                st.running = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(st.running);
+        assert!(!deferred_tx.get());
+        assert!(st.stop_state == StopState::Clean);
+        assert_eq!(len.get(), 4);
+        assert_eq!(
+            [seq[0].get(), seq[1].get(), seq[2].get(), seq[3].get()],
+            [1, 2, 3, 4]
+        );
+
+        // Jack services (cout/cin) keep a running serializer up without quiesce or restart.
+        len.set(0);
+        let res = run_service_step(
+            &mut st,
+            service_restarts_on_run(AUDIO_DEV_COUT),
+            || push(1),
+            |_| {
+                push(2);
+                Ok(())
+            },
+            || push(3),
+            |st| {
+                push(4);
+                st.running = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(st.running);
+        assert_eq!(len.get(), 0);
+    }
+
+    #[test]
+    fn senseless_spkr_pw1_failure_still_finishes_deferred_tx() {
+        let mut st = ServiceState {
+            attached: true,
+            users: 1,
+            running: true,
+            resume_run: false,
+            stop_state: StopState::Clean,
+            sequence: 0,
+        };
+        let mut deferred_tx = true;
+        let mut quiesced = false;
+        let mut started = false;
+
+        let res = run_service_step(
+            &mut st,
+            service_restarts_on_run(AUDIO_DEV_SPKR),
+            || quiesced = true,
+            |_| Err(SetPowerError::Request(ETIMEDOUT)),
+            || deferred_tx = false,
+            |_| {
+                started = true;
+                Ok(())
+            },
+        );
+        assert!(res == Err(ETIMEDOUT));
+        assert!(quiesced);
+        assert!(!deferred_tx);
+        assert!(!st.running);
+        assert!(!started);
+        assert!(st.stop_state == StopState::RequestTimedOut);
     }
 }
