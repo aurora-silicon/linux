@@ -10,6 +10,7 @@
 #include <linux/math64.h>
 #include <linux/pm_opp.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include <subdev/clk.h>
 
@@ -35,13 +36,16 @@
 #define GP100_PMU_IDLE_CTRL_ALWAYS	0x3U
 #define GP100_PMU_IDLE_MASK_GR_CE2	(BIT(0) | BIT(21))
 
-#define GP100_DEVFREQ_MAX_OPPS		12U
+#define GP100_DEVFREQ_MAX_OPPS		32U
+#define GP100_DEVFREQ_PLL_STEP_KHZ	250000U
 
 struct gp100_devfreq {
 	struct devfreq *devfreq;
 	struct nvkm_clk *clk;
 	struct devfreq_dev_profile profile;
 	struct devfreq_simple_ondemand_data gov_data;
+	struct work_struct stop_work;
+	atomic_t stop_queued;
 	unsigned long opp_hz[GP100_DEVFREQ_MAX_OPPS];
 	unsigned int nr_opps;
 	ktime_t busy_time;
@@ -63,6 +67,34 @@ dev_to_gp100_devfreq(struct device *dev)
 		return NULL;
 
 	return gp100_clk_get_devfreq(nvkm_clk(subdev));
+}
+
+static void
+gp100_devfreq_stop_work(struct work_struct *work)
+{
+	struct gp100_devfreq *df = container_of(work, struct gp100_devfreq,
+						stop_work);
+	struct devfreq *devfreq = READ_ONCE(df->devfreq);
+
+	if (!IS_ERR_OR_NULL(devfreq))
+		devfreq_suspend_device(devfreq);
+}
+
+/*
+ * The devfreq monitor keeps polling until gp100_clk_fini() removes it, which
+ * on a surprise removal only happens late in the driver remove. Once the GPU
+ * is gone, stop the monitor (it cannot be suspended from its own callback)
+ * instead of failing every poll.
+ */
+static bool
+gp100_devfreq_lost(struct gp100_devfreq *df)
+{
+	if (!gp100_clk_device_lost(df->clk))
+		return false;
+
+	if (!atomic_xchg(&df->stop_queued, 1))
+		schedule_work(&df->stop_work);
+	return true;
 }
 
 static void
@@ -187,7 +219,7 @@ gp100_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 	struct gp100_devfreq *df = dev_to_gp100_devfreq(dev);
 	int gpc2_khz;
 
-	if (!df)
+	if (!df || gp100_devfreq_lost(df))
 		return -ENODEV;
 
 	gpc2_khz = nvkm_clk_read(df->clk, nv_clk_src_gpc);
@@ -207,7 +239,7 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 	u32 gpc2_req_khz, actual_khz = 0;
 	int ret;
 
-	if (!df)
+	if (!df || gp100_devfreq_lost(df))
 		return -ENODEV;
 
 	base = df->clk;
@@ -313,6 +345,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		return -ENOMEM;
 
 	df->clk = base;
+	INIT_WORK(&df->stop_work, gp100_devfreq_stop_work);
 
 	/*
 	 * Register every selectable SPPLL0 half-step divider down to
@@ -338,6 +371,44 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	if (boot_khz >= GP100_GPC2CLK_MIN_KHZ && boot_khz <= max_khz)
 		gp100_devfreq_add_opp_khz(df, device->dev, boot_khz, max_khz);
 
+	/*
+	 * Register evenly spaced GPCPLL OPPs above SPPLL0 up to the VBIOS
+	 * maximum, always keeping the VBIOS base point and top VBIOS boost
+	 * rung distinct (>2% gap).
+	 */
+	if (max_khz > sppll0_khz) {
+		u32 top_khz = gp100_clk_snap_gpcpll_khz(base, max_khz);
+		u32 base_khz = gp100_clk_base_gpc_khz(base);
+		u32 base_snap = 0;
+		u32 start_khz = sppll0_khz + GP100_DEVFREQ_PLL_STEP_KHZ;
+		u32 khz;
+
+		if (!top_khz)
+			top_khz = max_khz;
+
+		if (base_khz > sppll0_khz && base_khz <= top_khz) {
+			base_snap = gp100_clk_snap_gpcpll_khz(base, base_khz);
+			if (base_snap > sppll0_khz && base_snap <= top_khz)
+				gp100_devfreq_add_opp_khz(df, device->dev,
+							  base_snap, max_khz);
+		}
+
+		for (khz = start_khz; khz < top_khz;
+		     khz += GP100_DEVFREQ_PLL_STEP_KHZ) {
+			u32 snapped = gp100_clk_snap_gpcpll_khz(base, khz);
+
+			if (!snapped || snapped <= sppll0_khz)
+				continue;
+			/* Leave >=3% margin below top_khz so top_khz stays distinct. */
+			if ((top_khz - snapped) * 100U < top_khz * 3U)
+				continue;
+			gp100_devfreq_add_opp_khz(df, device->dev, snapped,
+						  max_khz);
+		}
+
+		gp100_devfreq_add_opp_khz(df, device->dev, top_khz, max_khz);
+	}
+
 	if (!df->nr_opps) {
 		kfree(df);
 		return 0;
@@ -360,7 +431,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 			cur_khz = actual_khz;
 	}
 	df->profile.timer = DEVFREQ_TIMER_DELAYED;
-	df->profile.polling_ms = 50;
+	df->profile.polling_ms = 100;
 	df->profile.initial_freq =
 		gp100_devfreq_account_opp(df, (cur_khz > 0)
 					      ? (unsigned long)cur_khz * 500UL
@@ -381,6 +452,7 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		long err = PTR_ERR(df->devfreq);
 
 		*pdevfreq = NULL;
+		disable_work_sync(&df->stop_work);
 		dev_pm_opp_remove_all_dynamic(device->dev);
 		kfree(df);
 		nvkm_debug(subdev, "devfreq unavailable (%ld); manual pstate still active\n",
@@ -402,6 +474,14 @@ gp100_devfreq_fini(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 		return;
 
 	*pdevfreq = NULL;
+	/*
+	 * A callback that looked up df before it was unpublished can still
+	 * queue stop_work until devfreq_remove_device() has drained it.
+	 * Disable (not just cancel) the work first: an in-flight stop_work
+	 * finishes while df->devfreq is still registered, and any later
+	 * schedule_work() is a no-op, so nothing runs after kfree(df).
+	 */
+	disable_work_sync(&df->stop_work);
 	if (df->devfreq)
 		devfreq_remove_device(df->devfreq);
 	if (base->subdev.device->dev)

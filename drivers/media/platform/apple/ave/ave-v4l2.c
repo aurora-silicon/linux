@@ -186,6 +186,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 	dst->xfer_func = src->xfer_func;
 	dst->ycbcr_enc = src->ycbcr_enc;
 	dst->quantization = src->quantization;
+	ctx->colorimetry_set = false;
 
 	ctx->timeperframe = (struct v4l2_fract){ 1, 30 };
 }
@@ -333,6 +334,7 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
 	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	bool explicit_color = pix->colorspace != V4L2_COLORSPACE_DEFAULT;
 	int ret;
 
 	if (vb2_is_busy(vq))
@@ -341,6 +343,8 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	if (ret)
 		return ret;
 	ctx->src_fmt = *pix;
+	if (explicit_color)
+		ctx->colorimetry_set = true;
 	ave_sync_hevc_profile(ctx);
 
 	/* The coded size follows the raw size (crop is the whole frame). */
@@ -409,6 +413,9 @@ static int ave_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 		*t = (struct v4l2_fract){ 1, 1 };
 	ctx->timeperframe = *t;
 	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	if (ctx->ave->layout && ctx->ave->layout->rate_control)
+		WRITE_ONCE(ctx->fps_now,
+			   ave_fps_pack(t->denominator, t->numerator));
 	return 0;
 }
 
@@ -579,11 +586,17 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	v4l2_ctrl_handler_init(hdl, 19);
 
 	/*
-	 * The 6070 firmware path (M1 Pro/Max, M2) is qualified for constant
-	 * quality only: offer just that mode, so a client that keeps the
-	 * defaults (GStreamer, FFmpeg) gets a session instead of a refusal.
+	 * A 6070 layout without rate_control runs constant quality only;
+	 * with rate_control it also offers CBR and VBR (default stays CQ).
 	 */
-	if (ctx->ave->layout && ctx->ave->layout->kind == AVE_LAYOUT_6070)
+	if (ctx->ave->layout && ctx->ave->layout->rate_control)
+		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+				       ~(BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
+					 BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
+					 BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)),
+				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ);
+	else if (ctx->ave->layout && ctx->ave->layout->kind == AVE_LAYOUT_6070)
 		v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 				       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
 				       ~BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_CQ),
@@ -1280,6 +1293,25 @@ static int ave_encode_one(struct ave_ctx *ctx)
 }
 
 /*
+ * Prepare an empty CAPTURE buffer to end a drain. A recycled buffer still
+ * carries the previous frame's timestamp, timecode and flags, so clear them
+ * before marking it LAST.
+ */
+void ave_v4l2_mark_empty_last(struct vb2_v4l2_buffer *dst, u32 sequence)
+{
+	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+	dst->vb2_buf.timestamp = 0;
+	dst->vb2_buf.copied_timestamp = 0;
+	memset(&dst->timecode, 0, sizeof(dst->timecode));
+	dst->field = V4L2_FIELD_NONE;
+	dst->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
+			V4L2_BUF_FLAG_BFRAME | V4L2_BUF_FLAG_TIMECODE |
+			V4L2_BUF_FLAG_TSTAMP_SRC_MASK);
+	dst->flags |= V4L2_BUF_FLAG_LAST;
+	dst->sequence = sequence;
+}
+
+/*
  * End of a drain: flush and close the session, deliver what is left and
  * finish with a LAST buffer. Caller holds hw_lock; returns true once the
  * LAST buffer is out.
@@ -1304,9 +1336,7 @@ static bool ave_finish_drain(struct ave_ctx *ctx)
 	dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 	if (!dst)
 		return false;
-	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
-	dst->flags |= V4L2_BUF_FLAG_LAST;
-	dst->sequence = ctx->dst_sequence++;
+	ave_v4l2_mark_empty_last(dst, ctx->dst_sequence++);
 	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
 	return true;
 }

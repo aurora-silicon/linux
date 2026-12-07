@@ -138,7 +138,7 @@
 		#iommu-cells = <1>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	dart_ane_companion3: filter@311804000 {
@@ -154,7 +154,7 @@
 		#iommu-cells = <1>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@311820000 {
@@ -165,7 +165,7 @@
 		#iommu-cells = <1>;
 		power-domains = <&ps_ane_sys>;
 		apple,dma-range = <0x0 0x0 0x400 0x0>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane: ane@310000000 {
@@ -190,7 +190,7 @@
 				    /bits/ 64 <0x292468000 0x292468003>;
 		/* Default layout; the loader supplies per-boot physical reservations. */
 		apple,firmware-iovas = /bits/ 64 <0x10000000000 0x100000c8000>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	apcie1_piodma: dma-controller@595010000 {
@@ -201,11 +201,12 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 934 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&pcie1_dart 15>;
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
 		status = "disabled";
 	};
 
-	/* Keep disabled: ASPM L1.2 stalls and faults Wi-Fi DART stream 15 (#3345). */
-	apcie0_piodma: dma-controller@594010000 {
+	apcie0_piodma: dma@594010000 {
 		compatible = "apple,t8122-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x5 0x94010000 0x0 0x4000>,
 		      <0x5 0x94014000 0x0 0x4000>,
@@ -213,7 +214,9 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 925 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&pcie0_dart 15>;
-		status = "disabled";
+		apple,pcie-host = <&pcie0>;
+		apple,address-bits = <42>;
+		status = "okay";
 	};
 
 	atc0_dpin0: displayport@701e50000 {
@@ -248,6 +251,7 @@
 		compatible = "apple,t8122-mcc", "apple,mcc";
 		reg = <0x2 0x20000000 0x0 0x2000000>,
 		      <0x2 0x22000000 0x0 0x2000000>;
+		apple,boot-dma-devices = <&pmp>;
 		status = "disabled";
 	};
 

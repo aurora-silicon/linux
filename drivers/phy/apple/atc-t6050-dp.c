@@ -120,6 +120,7 @@ struct t6050_dp {
 	int rate;
 	bool enabled, faulted;
 	bool typec, reverse, multifunction;
+	bool fixed_sleep_stopped;
 	struct apple_rtkit *rtkit;
 	void __iomem *fw_data;
 	bool fw_running;
@@ -1256,8 +1257,21 @@ static int t6050_dp_suspend_late(struct device *dev)
 {
 	struct t6050_dp *dp = dev_get_drvdata(dev);
 
-	if (!dp->combo)
+	if (!dp->combo) {
+		int ret;
+
+		if (dp->typec || !pm_suspend_via_firmware())
+			return 0;
+		guard(mutex)(&dp->lock);
+		dp->fixed_sleep_stopped = false;
+		if (!dp->enabled || dp->faulted)
+			return 0;
+		ret = atc_stop(dp);
+		if (ret)
+			return ret;
+		dp->fixed_sleep_stopped = true;
 		return 0;
+	}
 	if (pm_suspend_no_platform()) {
 		combo_s2idle_hold(dp);
 		return 0;
@@ -1297,8 +1311,20 @@ static int t6050_dp_resume(struct device *dev)
 {
 	struct t6050_dp *dp = dev_get_drvdata(dev);
 
-	if (dp->combo)
+	if (dp->combo) {
 		combo_resume(dp);
+		return 0;
+	}
+	if (!dp->typec) {
+		bool restart;
+
+		scoped_guard(mutex, &dp->lock) {
+			restart = dp->fixed_sleep_stopped;
+			dp->fixed_sleep_stopped = false;
+		}
+		if (restart)
+			t6050_dp_start_fixed(dp);
+	}
 	return 0;
 }
 

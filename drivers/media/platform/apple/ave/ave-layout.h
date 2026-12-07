@@ -393,6 +393,8 @@ struct ave_fw_layout {
 	 */
 	/* H.264 P pictures are references; inter decisions are weighted. */
 	bool h264_inter;
+	/* CBR and VBR run the 6070 firmware rate controller (mode 1). */
+	bool rate_control;
 	bool counted;
 	/*
 	 * A counted layout normally runs only 30 fps sessions with B-frames
