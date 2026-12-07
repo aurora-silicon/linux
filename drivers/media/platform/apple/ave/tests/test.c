@@ -80,6 +80,16 @@ static void facts(void)
 	assert(!ave_layout_for_crc(0x2ce7359e));
 	assert(ave_layout_for_crc(0x69c54454) == &ave_layout_9003_78_0);
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+
+	/* The admitted M1 Max image stays probe-only. */
+	dev.text_crc = AVE_FW_TEXT_CRC_T6001_6070;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
+	assert(ave_fw_check_boot(&dev) == -EOPNOTSUPP);
+	dev.text_crc = 0x460c7a7c;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(ave_fw_check_build(&dev) == 0);
+
 	dev.text_crc = 0x69c54454;
 	assert(ave_fw_check_build(&dev) == -EOPNOTSUPP);
 	dev.layout = ave_layout_for_crc(dev.text_crc);
