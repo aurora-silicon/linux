@@ -615,6 +615,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	}
 
 	isp_ane_stream_started(isp);
+	sysfs_notify(&isp->dev->kobj, NULL, "capture_active");
 	return 0;
 
 stop_camera:
@@ -630,6 +631,7 @@ static void apple_isp_stop_streaming(struct apple_isp *isp)
 
 	apple_isp_stop_capture(isp);
 	apple_isp_stop_camera(isp);
+	sysfs_notify(&isp->dev->kobj, NULL, "capture_active");
 }
 
 static int isp_vb2_start_streaming(struct vb2_queue *q, unsigned int count)

@@ -1955,7 +1955,17 @@ static ssize_t sensor_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(sensor);
 
+static ssize_t capture_active_show(struct device *dev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct apple_isp *isp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", test_bit(ISP_STATE_STREAMING, &isp->state));
+}
+static DEVICE_ATTR_RO(capture_active);
+
 static struct attribute *apple_isp_attrs[] = {
+	&dev_attr_capture_active.attr,
 	&dev_attr_sensor.attr,
 	NULL,
 };
