@@ -255,6 +255,8 @@ const struct dcp_method_entry *iomfb_v27_methods(const char *compat);
 enum dcp_v27_variant {
 	DCP_V27_VARIANT_COMMON = 0,
 	DCP_V27_VARIANT_H17P,
+	/* No firmware 27 interface known: a 27 or later build is not started. */
+	DCP_V27_VARIANT_NONE,
 };
 
 const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat,

@@ -1064,6 +1064,7 @@ static void v27_variant_lookup_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.0.0", DCP_V27_VARIANT_H17P));
 	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.3.0", DCP_V27_VARIANT_H17P));
 	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("28.0.0", DCP_V27_VARIANT_H17P));
+	KUNIT_EXPECT_NULL(test, iomfb_v27_variant_methods("27.2.0", DCP_V27_VARIANT_NONE));
 }
 
 /*

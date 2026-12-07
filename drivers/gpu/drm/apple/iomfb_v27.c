@@ -385,6 +385,8 @@ const struct dcp_method_entry *iomfb_v27_variant_methods(const char *compat,
 		if (!strcmp(compat, "27.2.0"))
 			return dcp_methods_27_2_h17p;
 		return NULL;
+	case DCP_V27_VARIANT_NONE:
+		return NULL;
 	}
 	return NULL;
 }

@@ -1489,6 +1489,7 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 static void dcp_firmware_27_h17p_variant(struct kunit *test)
 {
 	static const char t8140[] = "apple,t8140-dcp\0apple,dcp";
+	static const char t8140_ext[] = "apple,t8140-dcpext";
 	__be32 compat_26_6[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
 	__be32 compat_27_0[] = { cpu_to_be32(27), 0, 0 };
 	__be32 compat_27_2[] = { cpu_to_be32(27), cpu_to_be32(2), 0 };
@@ -1538,6 +1539,18 @@ static void dcp_firmware_27_h17p_variant(struct kunit *test)
 
 	fx->props[0].value = compat_27_3;
 	fx->props[1].value = compat_27_3;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+
+	/* The external processor keeps its pin on 26.6 and is refused on 27.x. */
+	fx->props[2].length = sizeof(t8140_ext);
+	fx->props[2].value = (void *)t8140_ext;
+	fx->props[0].value = compat_26_6;
+	fx->props[1].value = compat_26_6;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_H17P);
+	fx->props[0].value = compat_27_2;
+	fx->props[1].value = compat_27_2;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_UNKNOWN);
 }

@@ -14847,6 +14847,11 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140_external = {
 	.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL,
 	.adopt_live_session = false,
 	.firmware_compat = DCP_FIRMWARE_H17P,
+	/*
+	 * No firmware 27 table is known for the external processor: on a 27
+	 * or later build it is not started (the H17P pin would make it panic).
+	 */
+	.v27_variant = DCP_V27_VARIANT_NONE,
 	.firmware_clock = &t8140_firmware_clock,
 	.firmware_display_windows = 4,
 	/* Native PMGR BWR agent 2 and boost agent 3 for DISPEXT0. */
