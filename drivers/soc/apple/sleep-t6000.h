@@ -837,6 +837,19 @@ static void t6000_domains_restore(void)
 	}
 }
 
+static void t6000_domains_cleanup(void *data)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	unsigned int i;
+
+	for (i = 0; i < t->ndomains; i++)
+		of_node_put(t6000_domains[i].np);
+	memset(t6000_domains, 0, sizeof(t6000_domains));
+	memset(t6000_domain_blocks, 0, sizeof(t6000_domain_blocks));
+	t->ndomains = 0;
+	t->ndomain_blocks = 0;
+}
+
 static int t6000_sleep_map_regs(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
@@ -846,6 +859,10 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	struct device_node *np;
 	unsigned int i, j, a, k;
 	int ret;
+
+	memset(t, 0, sizeof(*t));
+	memset(t6000_domain_blocks, 0, sizeof(t6000_domain_blocks));
+	memset(t6000_domains, 0, sizeof(t6000_domains));
 
 	s->ps = t6000_map(s, "ps", &s->ps_res);
 	t->ps_east = t6000_map(s, "ps-east", &ps_east);
@@ -942,6 +959,9 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	of_node_put(np);
 
 	t6000_domains_init(s);
+	ret = devm_add_action_or_reset(s->dev, t6000_domains_cleanup, NULL);
+	if (ret)
+		return ret;
 
 	return apple_sleep_alloc_books(s);
 }
