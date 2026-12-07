@@ -302,7 +302,20 @@ impl G18FirmwareMemory {
         } else {
             None
         };
-        let prepared = self.prepare_application_compute_attempt(dev, vm, command, knobs, 0, replacement)?;
+        // A monotonic union replacement asks for a fresh backing where the
+        // command's exact plan would still reuse the retired scratch objects.
+        // If that allocation fails and nothing was published, retry once with
+        // the exact plan rather than refuse a dispatch the base driver admits.
+        let prepared = match self.prepare_application_compute_attempt(dev, vm,
+            command, knobs, 0, replacement) {
+            Err(error) if error == ENOMEM && knobs.fastpath_active
+                && replacement.is_some() && replacement != metadata_plan
+                && self.application_compute_unpublished() => {
+                self.prepare_application_compute_attempt(dev, vm, command, knobs, 0,
+                    metadata_plan)?
+            }
+            result => result?,
+        };
         if pool_test != 0 && pool_test < 4 {
             let _ = knob_pool_test::VALUE.compare_exchange(0, pool_test + 1,
                 Ordering::Relaxed, Ordering::Relaxed);
@@ -531,11 +544,13 @@ impl G18FirmwareMemory {
 
     /// Whether the compute owner is as the last retirement left it, with no
     /// process, command or context published: a failed preparation that
-    /// leaves this true changed nothing the firmware uses. Before the owner
-    /// exists, its scheduler record must not be armed yet.
+    /// leaves this true changed nothing the firmware uses. A retired job's
+    /// retained aliases and preempt object are kernel-owned reuse state, not
+    /// a publication — same as `ApplicationJob::unpublished()` for render.
+    /// Before the owner exists, its scheduler record must not be armed yet.
     pub(crate) fn application_compute_unpublished(&self) -> bool {
         self.compute.unpublished_idle() && match self.application_compute.as_ref() {
-            Some(job) => job.retired && job.guard.is_none() && job.aliases.is_empty()
+            Some(job) => job.retired && job.guard.is_none()
                 && job.previous_pool.is_none() && job.previous_binding.is_none(),
             None => self.scheduler.binding(0).is_err(),
         }
