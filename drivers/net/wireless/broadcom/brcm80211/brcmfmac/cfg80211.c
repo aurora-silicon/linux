@@ -5332,6 +5332,10 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	/* Radio stayed off across a dark wake; do not touch dead firmware. */
+	if (cfg->pub->bus_if->dark_held)
+		return 0;
+
 	if (cfg->wowl.active) {
 		if (cfg->wowl.lpas) {
 			cfg80211_report_wowlan_wakeup(&ifp->vif->wdev, NULL,
@@ -5561,6 +5565,10 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 
 	/* LPAS owns pm2_sleep_ret until resume re-arms the nap sampler. */
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
+
+	/* Still suspended from before a dark wake; keep firmware untouched. */
+	if (cfg->pub->bus_if->dark_held)
+		goto exit;
 
 	/* if the primary net_device is not READY there is nothing
 	 * we can do but pray resume goes smoothly.

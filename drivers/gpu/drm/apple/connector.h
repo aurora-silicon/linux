@@ -106,6 +106,9 @@ struct apple_connector {
 	 */
 	u32 probe_max_y;
 
+	/* Committed DRM scaling mode; read locklessly during mode probing. */
+	u8 scaling_mode;
+
 	/*
 	 * Content Protection (dcp-hdcp-drv.h): the property is attached, and
 	 * what the last commit asked for. Written by the commit tail, read by

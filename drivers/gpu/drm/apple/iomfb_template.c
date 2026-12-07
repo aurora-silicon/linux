@@ -4266,6 +4266,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			       struct drm_crtc_state *crtc_state)
 {
 	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
+	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 	struct dcp_modeset_cookie *modeset;
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode selected_color = { .score = -1 };
@@ -4281,9 +4282,9 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (READ_ONCE(dcp->ch_cmd.depth))
 		return -EBUSY;
 
-	if (!lookup_mode(dcp, &crtc_state->mode, mode)) {
+	if (!lookup_mode(dcp, phys, mode)) {
 		dev_err(dcp->dev, "no match for " DRM_MODE_FMT "\n",
-			DRM_MODE_ARG(&crtc_state->mode));
+			DRM_MODE_ARG(phys));
 		return -EIO;
 	}
 
@@ -4293,14 +4294,14 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (ret) {
 		dev_err(dcp->dev,
 			"no uncompressed color mode for " DRM_MODE_FMT "\n",
-			DRM_MODE_ARG(&crtc_state->mode));
+			DRM_MODE_ARG(phys));
 		return ret;
 	}
 
 	dev_dbg(dcp->dev,
 		"set_digital_out_mode(color:%d timing:%d) " DRM_MODE_FMT "\n",
 		mode->color_mode_id, mode->timing_mode_id,
-		DRM_MODE_ARG(&crtc_state->mode));
+		DRM_MODE_ARG(phys));
 	if (cmode)
 		dev_dbg(dcp->dev,
 			"color mode depth:%hhu format:%u colorimetry:%u eotf:%u range:%u vrr:%u\n",
@@ -4325,7 +4326,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 
 	/* A display within one pipe may let the other input have a pipe again. */
 	{
-		bool narrow = crtc_state->mode.hdisplay <= DCP_DESKTOP_PIPE_MAX_WIDTH;
+		bool narrow = phys->hdisplay <= DCP_DESKTOP_PIPE_MAX_WIDTH;
 
 		WRITE_ONCE(dcp->typec_narrow, narrow);
 		if (narrow)
@@ -4342,9 +4343,9 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 */
 	if (!dcp->main_display) {
 		dev_dbg(dcp->dev, "modeset %ux%u vrr %u min %#x enabled %u\n",
-			crtc_state->mode.hdisplay, crtc_state->mode.vdisplay,
+			phys->hdisplay, phys->vdisplay,
 			mode->vrr, mode->min_vrr, crtc_state->vrr_enabled);
-		ret = dcp_peer_drm_modeset_26_6(dcp, crtc_state->mode.hdisplay,
+		ret = dcp_peer_drm_modeset_26_6(dcp, phys->hdisplay,
 						mode->timing_mode_id,
 						mode->color_mode_id,
 						mode->vrr ? mode->min_vrr : 0);
@@ -4470,7 +4471,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		 * a maximum just over 280 Hz).
 		 */
 		dcp->desktop->vrr_min_on = mode->min_vrr;
-		dcp->desktop->vrr_min_off = drm_mode_vrefresh(&crtc_state->mode) << 16;
+		dcp->desktop->vrr_min_off = drm_mode_vrefresh(phys) << 16;
 		if (mode->max_vrr && mode->max_vrr < dcp->desktop->vrr_min_off)
 			dcp->desktop->vrr_min_off = mode->max_vrr;
 		dcp->desktop->vrr_min_sent = mode->min_vrr;
@@ -4535,6 +4536,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			       )
 {
 	struct dcp_display_mode *mode __free(kfree) = kzalloc_obj(*mode);
+	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode selected_color = { .score = -1 };
 	const struct dcp_color_mode *cmode;
@@ -4575,9 +4577,9 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 
 #endif
 
-	if (!lookup_mode(dcp, &crtc_state->mode, mode)) {
+	if (!lookup_mode(dcp, phys, mode)) {
 		dev_err(dcp->dev, "no match for " DRM_MODE_FMT "\n",
-			DRM_MODE_ARG(&crtc_state->mode));
+			DRM_MODE_ARG(phys));
 		return -EIO;
 	}
 
@@ -4587,7 +4589,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	if (ret) {
 		dev_err(dcp->dev,
 			"no uncompressed color mode for " DRM_MODE_FMT "\n",
-			DRM_MODE_ARG(&crtc_state->mode));
+			DRM_MODE_ARG(phys));
 		return ret;
 	}
 
@@ -4597,7 +4599,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	dev_info(dcp->dev,
 		 "set_digital_out_mode(color:%d timing:%d) " DRM_MODE_FMT "\n",
 		 mode->color_mode_id, mode->timing_mode_id,
-		 DRM_MODE_ARG(&crtc_state->mode));
+		 DRM_MODE_ARG(phys));
 	if (dcp_is_ext26(dcp)) {
 		if (mode->sdr_rgb.score < 0 || mode->sdr_rgb.depth != 8 ||
 		    mode->sdr_rgb.format != DCP_COLOR_FORMAT_RGB || crtc_state->vrr_enabled)
@@ -4812,7 +4814,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			WRITE_ONCE(dcp->pq_cm_mode0, true);
 	}
 #endif
-	dcp_link_report(dcp, &crtc_state->mode);
+	dcp_link_report(dcp, phys);
 	if (dcp_has_panel(dcp) && dcp_backlight_pending(dcp))
 		schedule_work(&dcp->bl_update_wq);
 
@@ -4957,7 +4959,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 
 		/* A notch-free mode is scanned out below the notch rows. */
-		notch_y = dcp_notch_offset(&crtc_state->mode,
+		notch_y = dcp_notch_offset(dcp_crtc_phys_mode(crtc_state),
 					   READ_ONCE(dcp->notch_panel_rows),
 					   dcp->notch_rows);
 		/* Published once the firmware takes the swap (dcp_swapped()). */
@@ -5112,7 +5114,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	if (dcp_v27_idle_cache_supported(dcp)) {
 		if (req->swap.swap_enabled & BIT(0)) {
 			bool valid = !req->surf_null[0] &&
-				     iomfb_v27_idle_cache_fb_eligible(primary_fb);
+				     iomfb_v27_idle_cache_fb_eligible(primary_fb) &&
+				     iomfb_v27_idle_cache_geom_eligible(crtc_state,
+									&req->swap.src_rect[0],
+									&req->swap.dst_rect[0]);
 
 			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
 							&req->swap.src_rect[0],

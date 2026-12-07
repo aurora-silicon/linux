@@ -75,6 +75,14 @@ struct apple_rtkit_inherited_buffer {
 #define APPLE_RTKIT_FIRMWARE_OWNED_LOGS		BIT(4)
 
 /*
+ * The client's recv_message_early callback is safe in true hard-IRQ context
+ * under a raw_spinlock_t (no sleeping locks, no allocations, no non-raw
+ * spinlocks), allowing a threaded mailbox such as G17 to drain normal
+ * application notifications directly in the primary hard-IRQ handler.
+ */
+#define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
+
+/*
  * Struct to represent implementation-specific RTKit operations.
  *
  * @flags:         Combination of APPLE_RTKIT_* flags describing the
