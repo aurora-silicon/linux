@@ -14049,6 +14049,13 @@ static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
 	if (READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk))
 		return false;
 
+	/*
+	 * A headless or unblanked internal DCP never ran dcp_poweroff(),
+	 * leaving DISP0 sub-domains powered and holding the DISPLAY cluster
+	 * busy at commit. Power down the IOMFB pipe before A500.
+	 */
+	if (!READ_ONCE(dcp->pipe_off))
+		iomfb_sleep_v13_3(dcp);
 	ret = iomfb_s2r_500_v13_3(dcp);
 	if (ret)
 		dev_warn(dcp->dev, "A500 before the sleep: %d\n", ret);
