@@ -987,7 +987,7 @@ int main(void) {
     state.present_id=43;state.present_pending=true;
     dcp_swap_watchdog(&d.swap_watchdog_wq.work);
     assert(state.vrr_failed && !d.vrr_enabled && !state.present_pending);
-    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1);
+    assert(!d.mode_state.valid && hotplugs==1 && vblanks==1 && unarmed==1 && rejected==1 && ind_aborts);
     assert(!dcp_desktop_present_complete(&d,43));
     /* A late completion cannot finish the new fixed-refresh present. */
     state.present_id=44;state.present_pending=true;

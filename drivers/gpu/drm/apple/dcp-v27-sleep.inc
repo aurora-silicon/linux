@@ -11,50 +11,53 @@ static const u8 v27_sleep_endpoints[] = {
 	0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x31,
 };
 enum v27_phase { V27_LIVE, V27_PREPARED, V27_ARMED, V27_STOPPED, V27_FAILED };
-static bool v27_two_stage = true;
-module_param(v27_two_stage, bool, 0644);
-MODULE_PARM_DESC(v27_two_stage, "V27 sleep: the panel's soft power state off before the hard one, on after it (macOS's display stage)");
-static bool v27_soft_first = true;
-module_param(v27_soft_first, bool, 0644);
-static unsigned int v27_lit_delay_ms;
-module_param(v27_lit_delay_ms, uint, 0644);
-MODULE_PARM_DESC(v27_lit_delay_ms, "V27 wake: a pause between the hard power-on and the display stage, the domain off through it with v27_rtkit_cycles >= 2 (default 0: a full wake goes on at once; macOS waits there only in a dark wake)");
-MODULE_PARM_DESC(v27_soft_first, "V27 sleep: the display's soft off (display stage, plain A484) before the hard off, as macOS's display sleep");
-static bool v27_a115 = true;
-module_param(v27_a115, bool, 0644);
-MODULE_PARM_DESC(v27_a115, "V27 sleep: A489 before and A115 after each flags-form A484, as macOS");
-/* An external processor's wake: the rest of macOS's sequence, each step with its switch. */
-static bool v27_ext_a442 = true;
-module_param(v27_ext_a442, bool, 0644);
-MODULE_PARM_DESC(v27_ext_a442, "V27 wake: an external processor's A442 on the out-of-band context right behind A489, as macOS (needs v27_a115)");
-static bool v27_ext_a500_again;
-module_param(v27_ext_a500_again, bool, 0644);
-MODULE_PARM_DESC(v27_ext_a500_again, "V27 wake: A500's wake form again after an external processor's A115, with its stop or session round (default 0: macOS's dark wake only; a full wake has one A500)");
-static bool v27_ext_cycles = true;
-module_param(v27_ext_cycles, bool, 0644);
-MODULE_PARM_DESC(v27_ext_cycles, "V27 wake: an external processor is stopped and restarted after each A500 (once by default, as macOS's full wake); 0: only its sessions are closed and opened");
-static bool v27_ext_rounds = true;
-module_param(v27_ext_rounds, bool, 0644);
-MODULE_PARM_DESC(v27_ext_rounds, "V27 wake: an external processor's sessions closed and opened again after each A500, as macOS");
-static bool v27_session_rounds = true;
-module_param(v27_session_rounds, bool, 0644);
-MODULE_PARM_DESC(v27_session_rounds, "V27 wake: macOS's session rounds, closed in the dark wake, open and closed around each display-stage call");
-
-static bool v27_cycle_power = true;
-module_param(v27_cycle_power, bool, 0644);
-MODULE_PARM_DESC(v27_cycle_power, "V27 wake: each DCP stop/restart also turns the DCP's DART streams and the internal display's domain off and on, as macOS");
-static unsigned int v27_rtkit_cycles = 1;
-module_param(v27_rtkit_cycles, uint, 0644);
-MODULE_PARM_DESC(v27_rtkit_cycles, "V27 wake: DCP stop/restart cycles: 0 none; 1 (default) one, after the first A500, the hard power-on, display stage and plain power-on then back to back in that session (macOS's full wake); 2 also A500 and a restart after the hard power-on; 3 also A500, a session round and a restart after each display-stage call (macOS's dark-to-lit wake)");
-static unsigned int v27_cycle_hold_ms = 12;
-module_param(v27_cycle_hold_ms, uint, 0644);
-MODULE_PARM_DESC(v27_cycle_hold_ms, "V27 wake: the least time the display's domain stays off in a DCP cycle (macOS: about 10 ms)");
-static bool v27_cycle_pmc = true;
-module_param(v27_cycle_pmc, bool, 0644);
-MODULE_PARM_DESC(v27_cycle_pmc, "V27 wake: the display PMC handshake before each DCP cycle's power off and after its power on, as macOS");
-static bool v27_cycle_disp_rewrite = true;
-module_param(v27_cycle_disp_rewrite, bool, 0644);
-MODULE_PARM_DESC(v27_cycle_disp_rewrite, "V27 wake: after each DCP cycle's power on, the display pipe DART's Linux-owned streams written back (the scanout stream does not survive the power cycle)");
+/*
+ * The sequence as it ships, from its bring-up switches (no longer parameters):
+ * - v27_two_stage: the panel's soft power state off before the hard one, on
+ *   after it (macOS's display stage).
+ * - v27_soft_first: the display's soft off (display stage, plain A484) before
+ *   the hard off, as macOS's display sleep.
+ * - v27_lit_delay_ms: no pause between the hard power-on and the display
+ *   stage (macOS waits there only in a dark wake).
+ * - v27_a115: A489 before and A115 after each flags-form A484, as macOS.
+ * - v27_ext_a442: an external processor's A442 on the out-of-band context
+ *   right behind A489, as macOS.
+ * - v27_ext_a500_again: no second A500 wake form after an external
+ *   processor's A115 (macOS's dark wake only; a full wake has one A500).
+ * - v27_ext_cycles: an external processor is stopped and restarted after
+ *   each A500 (once, as macOS's full wake).
+ * - v27_ext_rounds: an external processor's sessions closed and opened again
+ *   after each A500, as macOS.
+ * - v27_session_rounds: macOS's session rounds, closed in the dark wake, open
+ *   and closed around each display-stage call.
+ * - v27_cycle_power: each DCP stop/restart also turns the DCP's DART streams
+ *   and the internal display's domain off and on, as macOS.
+ * - v27_rtkit_cycles: one DCP stop/restart cycle, after the first A500, the
+ *   hard power-on, display stage and plain power-on then back to back in
+ *   that session (macOS's full wake). 2 and 3 (macOS's dark-to-lit wake
+ *   forms) are not used.
+ * - v27_cycle_hold_ms: the least time the display's domain stays off in a
+ *   DCP cycle (macOS: about 10 ms).
+ * - v27_cycle_pmc: the display PMC handshake before each DCP cycle's power
+ *   off and after its power on, as macOS.
+ * - v27_cycle_disp_rewrite: after each DCP cycle's power on, the display
+ *   pipe DART's Linux-owned streams written back (the scanout stream does
+ *   not survive the power cycle).
+ */
+static const bool v27_two_stage = true;
+static const bool v27_soft_first = true;
+static const unsigned int v27_lit_delay_ms;
+static const bool v27_a115 = true;
+static const bool v27_ext_a442 = true;
+static const bool v27_ext_a500_again;
+static const bool v27_ext_cycles = true;
+static const bool v27_ext_rounds = true;
+static const bool v27_session_rounds = true;
+static const bool v27_cycle_power = true;
+static const unsigned int v27_rtkit_cycles = 1;
+static const unsigned int v27_cycle_hold_ms = 12;
+static const bool v27_cycle_pmc = true;
+static const bool v27_cycle_disp_rewrite = true;
 
 /* The display PMC words in disp-4 that macOS writes around each DCP power cycle. */
 /*
@@ -157,6 +160,8 @@ static int dcp_v27_sessions_checked(struct apple_dcp *dcp, bool open)
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
 	unsigned int i, n = ARRAY_SIZE(v27_sleep_endpoints);
 	int ret, first_err = 0;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_sessions_checked, dcp, open);
 
 	if (!s)
 		return -ENODEV;
@@ -1049,9 +1054,8 @@ timed_out:
  * before it reports the display (no hotplug callback after the replug;
  * at the next unplug the firmware waits 10 s for the DP device to close).
  */
-static bool t6050_ext_services = true;
-module_param(t6050_ext_services, bool, 0644);
-MODULE_PARM_DESC(t6050_ext_services, "T6050 sleep: an external display processor's AV and DP device and service interfaces are opened when announced, as macOS (0: left unanswered)");
+/* An external display processor's AV and DP interfaces are opened when announced, as macOS. */
+static const bool t6050_ext_services = true;
 
 struct dcp_v27_ext_call {
 	struct work_struct work;

@@ -225,6 +225,7 @@ pub struct Completion {
     lease: RefCell<Option<RenderLease>>,
 }
 impl Completion {
+    fn sources(&self) -> Option<()> { None }
     fn status(&self) -> &Arc<VmStatus> { &self.status }
     fn fence(&self) -> CompletionFence { self.fence.clone() }
     fn work_state(&self) -> Result<&WorkState> { Ok(&self.work) }
@@ -343,6 +344,8 @@ pub struct Backend {
     refusal: Cell<Refusal>, kick: Cell<Option<Option<KickDependency>>>,
 }
 impl Backend {
+    fn sources_published(&self, _: &Packet) -> Result<bool> { unreachable!() }
+    fn wait_render_sources(&self, _: &Packet, _: &mut WaitClock, _: bool) -> Result { Ok(()) }
     fn admission_open(&self) -> Result { Ok(()) }
     fn render_pairs(&self, _: &Packet) -> u8 { 1 }
     fn render_direct(&self, _: &Arc<Packet>, _: u8, _: &mut rt::PublicationBatch<'_>) -> Option<Result> { None }
@@ -572,7 +575,10 @@ MUTATIONS = {
                        '        self.wait_domain(&self.shared.progress,')],
     'ioctl-waits': [('        if !sleep {\n            return Err(FALLBACK);\n        }\n'
                      '        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;',
-                     '        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;')],
+                     '        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;'),
+                    ('                    } else if !sleep {\n                        return Err(FALLBACK);\n'
+                     '                    } else if packet.completion.sources().is_some()',
+                     '                    } else if packet.completion.sources().is_some()')],
     'busy-waits-here': [('                    } else if error == EBUSY {\n',
                          '                    } else if false {\n')],
     # The refusal itself: a parked or not yet signalled failed command is no dependency.

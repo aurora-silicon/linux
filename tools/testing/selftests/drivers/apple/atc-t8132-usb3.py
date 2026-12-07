@@ -245,6 +245,7 @@ static inline int atcphy_restore_after_pd_off(struct apple_atcphy *a) { (void)a;
 static inline void atcphy_rpm_sync_locked(struct apple_atcphy *a) { (void)a; }
 static int atcphy_configure_t8132(struct apple_atcphy *atcphy, enum atcphy_mode mode);
 static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode) { return atcphy_configure_t8132(atcphy, mode); }
+static inline void atcphy_apply_axi2af_tunables(struct apple_atcphy *a) { (void)a; }
 static void apple_tunable_apply(void *regs, struct apple_tunable *t)
 {
     (void)regs;

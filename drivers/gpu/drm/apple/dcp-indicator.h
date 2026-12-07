@@ -18,6 +18,9 @@
 #include <drm/drm_plane.h>
 #endif
 
+/* Top-right screen-edge inset (in pixels) for the camera privacy indicator. */
+#define DCP_INDICATOR_MARGIN	12
+
 enum dcp_ind_state {
 	DCP_IND_OFF,
 	/* Requested; no present carrying the square has completed yet. */

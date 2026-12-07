@@ -16,6 +16,7 @@
 #include <media/v4l2-mc.h>
 #include <media/videobuf2-dma-sg.h>
 
+#include "isp-ane.h"
 #include "isp-cam.h"
 #include "isp-cmd.h"
 #include "isp-iommu.h"
@@ -562,6 +563,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	err = apple_isp_start_camera(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to start camera: %d\n", err);
+		isp_ane_stream_failed(isp);
 		return err;
 	}
 
@@ -586,6 +588,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	err = apple_isp_start_capture(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to start capture: %d\n", err);
+		isp_ane_stream_failed(isp);
 		goto stop_camera;
 	}
 
@@ -606,10 +609,12 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 		set_bit(ISP_STATE_STREAMING, &isp->state);
 	spin_unlock_irqrestore(&isp->buf_lock, flags);
 	if (err) {
+		isp_ane_stream_failed(isp);
 		apple_isp_stop_capture(isp);
 		goto stop_camera;
 	}
 
+	isp_ane_stream_started(isp);
 	return 0;
 
 stop_camera:
