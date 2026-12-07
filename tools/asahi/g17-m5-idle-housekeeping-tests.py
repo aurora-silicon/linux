@@ -232,7 +232,16 @@ fn main() {{
 '''
 
 
+def verify_j714_idle_standby():
+    initdata = (Path(__file__).resolve().parents[2] / "drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs").read_text()
+    start = initdata.index("pub(crate) const J714: Board = Board {")
+    end = initdata.index("};", start)
+    j714_block = initdata[start:end]
+    assert "idle_standby_us: Some(3500)," in j714_block, "J714 must set idle_standby_us: Some(3500)"
+
+
 def main():
+    verify_j714_idle_standby()
     parser = argparse.ArgumentParser()
     parser.add_argument('--mutation', choices=['idle-forces-housekeeping',
                                                'no-deferred-timer',

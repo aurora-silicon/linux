@@ -69,6 +69,7 @@ def fixture():
     counts = '\n'.join([
         statement(pairs, 'const MULTI_PAIRS: u8 ='), statement(pairs, 'const COMPUTE_CHANNELS_MAX: usize ='),
         statement(pairs, 'static PAIRS:'), statement(pairs, 'static COMPUTE_CHANNELS:'),
+        item(pairs, 'pub(crate) const fn pairs_for_clusters('),
         item(pairs, 'pub(crate) fn select_board('), item(pairs, 'pub(crate) fn per_owner(')])
     counts = counts.replace('crate::g17::fw::m5::initdata::Board', 'crate::Board')
     return r'''
