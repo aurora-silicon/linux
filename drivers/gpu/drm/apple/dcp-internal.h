@@ -657,14 +657,6 @@ struct dcp_camera_indicator {
 	struct work_struct retry;
 	unsigned long deadline;
 	struct drm_plane *plane;
-	struct drm_framebuffer *fb;
-	/*
-	 * fb's pixels, and the dot they hold (dot 0: none yet). Written under
-	 * ctl (and lock, with fb), read under ctl.
-	 */
-	u32 *px;
-	struct dcp_ind_geometry painted;
-	bool painted_premultiplied;
 	u32 surf;
 	bool has_surf;
 };
@@ -2129,8 +2121,9 @@ void dcp_panel_edid_receive(struct apple_dcp *dcp, const void *blob, size_t len)
 
 int dcp_indicator_probe(struct apple_dcp *dcp);
 void dcp_indicator_release(struct apple_dcp *dcp);
-int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
-			       struct drm_plane *plane);
+void dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_plane *plane);
+int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
+			      const struct drm_crtc_state *cs, bool start);
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
 bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
 				struct drm_framebuffer *slot_fb);
