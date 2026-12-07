@@ -93,7 +93,6 @@ impl AlsIo for MockAlsIo {
 fn probe_calibrates_once_and_idle_stops_reads() {
     let io = MockAlsIo::new();
     let mut s = Stream::<u64>::new();
-    assert_eq!(s.cal_retry_after, None);
     assert_eq!(s.probe_with(&io), Ok(()));
     assert_eq!(io.take_ops(), vec![Op::Calibrate, Op::Start, Op::Stop]);
     assert!(s.calibrated);

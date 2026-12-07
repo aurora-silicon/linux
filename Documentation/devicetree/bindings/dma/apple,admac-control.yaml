@@ -17,10 +17,7 @@ description: |
 properties:
   compatible:
     items:
-      - enum:
-          - apple,t6050-admac-control
-          - apple,t8142-admac-control
-          - apple,t8152-admac-control
+      - const: apple,t6050-admac-control
       - const: apple,admac-control
 
   reg:

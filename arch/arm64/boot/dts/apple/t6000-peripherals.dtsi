@@ -8,7 +8,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
 	};
 
 	aic_timebase: timer@28e148000 {
@@ -408,7 +407,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1128 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm1>;
-		status = "disabled";
 	};
 };
 

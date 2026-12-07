@@ -197,15 +197,6 @@ impl Config {
     pub(crate) fn region_c(&self) -> Result<&'static fw::initdata::RegionCConfig> {
         self.region_c.ok_or(EINVAL)
     }
-
-    /// Whether a 25G83-graph configuration requires loader calibration from DT
-    /// (no static power ceiling or leakage fallback).
-    pub(crate) const fn requires_calibration(&self) -> bool {
-        match self.chip {
-            Some(chip) => !chip.has_static_power(),
-            None => true,
-        }
-    }
 }
 
 impl FirmwareProfile {
@@ -267,9 +258,6 @@ pub(crate) struct Config {
     pub(crate) recovery_slot_keys: Option<u64>,
     /// GPU generation reported to userspace.
     pub(crate) gpu_generation: hw::GpuGen,
-    /// The most mesh workgroups the GPU was measured to run at once, reported to userspace
-    /// (`max_mesh_workgroups`); 0 where nobody has measured it.
-    pub(crate) max_mesh_workgroups: u32,
     /// The firmware builds this SoC runs.
     pub(crate) firmware: fw::variant::Firmware,
     /// Layouts of the command buffers that follow the GPU's core layout.
@@ -471,23 +459,16 @@ impl rtkit::Operations for RoleOps {
     type Buffer = CrashLog;
 
     const COPROC_PLACES_BUFFERS: bool = true;
-    const RECV_MESSAGE_EARLY_RAW: bool = true;
-
-    fn recv_message(
-        data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
-        ep: u8,
-        msg: u64,
-    ) {
-        if ep == EP_FIRMWARE && msg >> MSG_TYPE_SHIFT == MSG_INITDATA_ACK {
-            data.signal(false);
-        }
-    }
 
     fn recv_message_early(
         data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
         ep: u8,
         msg: u64,
     ) -> bool {
+        if ep == EP_FIRMWARE && msg >> MSG_TYPE_SHIFT == MSG_INITDATA_ACK {
+            data.signal(false);
+            return true;
+        }
         if !is_events_message(ep, msg) {
             return false;
         }
@@ -655,7 +636,11 @@ impl Coprocessor {
     ) -> Result<rtkit::RtKit<RoleOps>> {
         for attempt in 0..RECEIVER_ATTEMPTS {
             match rtkit::RtKit::<RoleOps>::new(dev.as_ref().as_ref(), None, index, state.clone()) {
-                Ok(receiver) => return Ok(receiver),
+                Ok(receiver) => {
+                    // Its OSLOG counters stay unanswered until a soak shows echoing them is safe.
+                    receiver.set_oslog_echo(false);
+                    return Ok(receiver);
+                }
                 Err(error) if error == EINVAL || error == ETIMEDOUT => {
                     if attempt + 1 < RECEIVER_ATTEMPTS {
                         fsleep(Delta::from_millis(RECEIVER_RETRY_MS));
@@ -827,8 +812,8 @@ struct Firmware {
     bridge: Bridge,
     /// Publication state shared with publishers that do not hold the device mutex.
     port: Arc<port::Port>,
-    /// Fast-path submission admissions and exits already accounted by the idle check.
-    direct_idle: power::DirectIdle,
+    /// Fast-path submissions already accounted by the idle check.
+    seen_submissions: u64,
     rings: channel::Rings,
     recovery: recovery::State,
     effort: power::Effort,
@@ -866,7 +851,7 @@ impl Drop for Firmware {
             secondary.stop();
         }
         self.primary.stop();
-        self.port.clear_effort_and_busy();
+        self.port.set_effort_full(false);
         self.primary.state.shared.set_full_effort_published(false);
         self.pool.stop_after_firmware();
         // RTKit destruction releases the mailbox power references. Clear the bridge while
@@ -943,55 +928,17 @@ impl Firmware {
         let pair = self.init.m5_work_pair(priority, &records[0], &records[1], cursors)?;
         pair.prepare();
         commit_accounting()?;
-        self.port.submit_m5_work_held_with_outer(submission)?;
+        self.bridge.regs.submit_m5_work(submission)?;
         publish_inner();
         Ok(if deferred { pair.next() } else { pair.publish() })
-    }
-
-    /// Commits accounting and advances an installed M5 render pair directly through the
-    /// host command port. Reserves the two outer work-ring slots upfront so that if the
-    /// post-MMIO SGX power and fragment-stamp confirmation shows hardware may have drained
-    /// or power-gated during the window, fallback prepares the reserved slots without
-    /// failing or repeating the host-port write.
-    fn advance_m5_render_pair(
-        &mut self,
-        priority: u8,
-        records: &[fw::channels::WorkSlot; 2],
-        previous_published: u64,
-        commit_accounting: impl FnOnce() -> Result,
-        cursors: Option<[u32; 3]>,
-    ) -> Result<Option<[u32; 2]>> {
-        let pair = self
-            .init
-            .m5_work_pair(priority, &records[0], &records[1], cursors)?;
-        let submission =
-            fw::m5::queue::HardwareSubmission::advance_pair(records[0].qid, records[1].qid)?;
-        let stamp_word = self.init.stamp(records[0].qid)?;
-        let til_stamp_word = self.init.stamp(records[1].qid)?;
-        commit_accounting()?;
-        core::sync::atomic::fence(Ordering::SeqCst);
-        self.port.submit_m5_work_held_with_outer(&submission)?;
-        let powered = self.bridge.regs.m5_host_powered()?;
-        core::sync::atomic::fence(Ordering::SeqCst);
-        let frag_stamp = stamp_word.load(Ordering::Relaxed);
-        let til_stamp = til_stamp_word.load(Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::Acquire);
-        if powered
-            && !queue::render::retirement::stamp_covers(frag_stamp, previous_published)
-            && !queue::render::retirement::stamp_covers(til_stamp, previous_published)
-        {
-            return Ok(None);
-        }
-        pair.prepare();
-        Ok(Some(pair.next()))
     }
 
     /// Called at actual submission publication, not while a queued job is merely being built.
     fn note_submission(&mut self) -> Result {
         let now = now_ns();
         self.primary.state.shared.note_submitter();
-        self.port.note_gpu_activity_at(now);
-        self.primary.state.shared.note_gpu_activity_at(now);
+        self.port.note_gpu_activity();
+        self.primary.state.shared.note_gpu_activity();
         self.effort.submit();
         self.effort.note_waiters(now, fence::waiters());
         self.effort.note_compute_waiters(now, fence::compute_waiters());
@@ -1025,21 +972,14 @@ impl Firmware {
         if self.effort.applied() != 0 && thermal::requested() {
             self.governor.note_activity(now);
         }
-        // The low-power profile's GPU power cap (CLPC), applied while the GPU is busy.
-        let cap = self.port.power_cap_mw();
         // Without the budget controller (not requested, or the SoC die zone or its passive trip
-        // gone) only the fan assistance and the cap run (FanBoost::apply). A budget the
-        // controller left below the calibrated maximum (or the cap) goes back, and a failed write
-        // is retried.
+        // gone) only the fan assistance runs (FanBoost::apply). A budget the controller left
+        // below the calibrated maximum goes back, and a failed write is retried.
         if !thermal::enabled() {
-            let busy = thermal::requested() && self.governor.recent_activity(now);
-            let cap = if busy { cap } else { 0 };
-            if let Ok(current) = self.init.m5_power_budget() {
-                self.governor.set_maximum(current);
-            }
-            if let Some(budget) = self.governor.restore_capped(cap) {
+            if let Some(budget) = self.governor.restore() {
                 self.publish_budget(budget);
             }
+            let busy = thermal::requested() && self.governor.recent_activity(now);
             let again = busy || fans || self.governor.pending();
             return Some((again, thermal::CpuAdvice::Release, busy));
         }
@@ -1049,7 +989,7 @@ impl Firmware {
         self.governor.set_maximum(current);
         let power = self.init.m5_gpu_power_mw().unwrap_or(0);
         let clamped = self.init.m5_firmware_clamped().unwrap_or(false);
-        let (publish, again) = self.governor.tick(temp_mc, power, clamped, cap, now);
+        let (publish, again) = self.governor.tick(temp_mc, power, clamped, now);
         if let Some(budget) = publish {
             self.publish_budget(budget);
         }
@@ -1133,20 +1073,13 @@ impl Firmware {
         );
     }
 
-    fn idle_check(
-        &mut self,
-        now_ns: u64,
-        in_flight: bool,
-        direct: port::DirectSnapshot,
-    ) -> Result<Option<u64>> {
-        let direct_publishing = direct.publishing || self.port.direct_publishing();
-        let active = self.direct_idle.observe(
-            &mut self.effort,
-            direct.submissions,
-            direct.exits,
-            in_flight,
-            direct_publishing,
-        );
+    fn idle_check(&mut self, now_ns: u64, in_flight: bool) -> Result<Option<u64>> {
+        let submissions = self.port.submissions();
+        let submitted = submissions != self.seen_submissions;
+        self.seen_submissions = submissions;
+        if submitted {
+            self.effort.submit();
+        }
         // A waiter or a busy run that began or ended since the last note moves the effort while
         // work streams. Skip a redundant Region C drop right before Effort::idle clears it to 0.
         if self.effort.streaming() {
@@ -1158,30 +1091,22 @@ impl Firmware {
             if self.effort.bound() {
                 self.port.lift_busy_if_below_top(now_ns);
             }
+            let active = in_flight || submitted;
             if (waiters || compute_waiters || bound) && !self.effort.will_clear(now_ns, active) {
                 self.apply_effort(power::FULL_EFFORT)?;
             }
         }
-        let effort = match self.effort.idle(now_ns, active) {
+        let effort = match self.effort.idle(now_ns, in_flight || submitted) {
             power::IdleAction::None => None,
             power::IdleAction::Clear => {
-                // Close direct admission before checking for late publishers so a failed
-                // validation never drops CLPC demand, discards the busy-share window, or
-                // opens admission when effort was already off.
-                let was_open = self.port.direct_admission_open();
-                if was_open {
-                    self.port.close_direct_admission();
-                }
-                if self.port.submissions() != direct.submissions || self.port.direct_publishing() {
-                    if was_open {
-                        self.port.reopen_direct_admission();
-                    }
+                self.port.set_effort_full(false);
+                if self.port.submissions() != submissions {
+                    self.port.set_effort_full(true);
                     self.effort.submit();
                     return Ok(Some(power::IDLE_HOLD_NS));
                 }
                 self.primary.state.shared.feed.end_busy_run();
                 self.apply_effort(0)?;
-                self.port.release_m5_gating()?;
                 None
             }
             power::IdleAction::Recheck(delay) => Some(delay),
@@ -1192,17 +1117,13 @@ impl Firmware {
         } else {
             None
         };
-        let hold = self.idle_hold(now_ns, active, direct.submissions);
-        let direct_recheck = power::DirectIdle::recheck_delay(direct_publishing);
-        Ok([effort, hold, busy_recheck, direct_recheck]
-            .into_iter()
-            .flatten()
-            .min())
+        let hold = self.idle_hold(now_ns, in_flight || submitted);
+        Ok([effort, hold, busy_recheck].into_iter().flatten().min())
     }
 
     /// Drives the idle hold (see power::Hold); returns the delay in ns for its next check. A
     /// refused control (recovery in progress) is retried on a later check.
-    fn idle_hold(&mut self, now_ns: u64, active: bool, submissions: u64) -> Option<u64> {
+    fn idle_hold(&mut self, now_ns: u64, in_flight: bool) -> Option<u64> {
         const RETRY_NS: u64 = 1_000_000;
         // The M5 firmware powers the cores for work by its own policy, and under a host
         // hold J775D's core-power witness reads unpowered until the hold is released. M5
@@ -1210,17 +1131,11 @@ impl Firmware {
         if self.init.is_m5() {
             return None;
         }
-        let (configured_ms, user_overridden) = power::idle_hold_policy();
-        let hold_ms = power::effective_idle_hold_ms(
-            configured_ms,
-            self.init.uses_base_for_light_work() && !user_overridden,
-            self.effort.bound(),
-            self.effort.compute_waited(),
-        );
+        let hold_ms = power::IDLE_HOLD_MS.load(Ordering::Relaxed);
         for _ in 0..2 {
             match self
                 .hold
-                .step(now_ns, active, self.effort.submissions(), hold_ms)
+                .step(now_ns, in_flight, self.effort.submissions(), hold_ms)
             {
                 power::HoldAction::None => return None,
                 power::HoldAction::Recheck(delay) => return Some(delay),
@@ -1231,28 +1146,7 @@ impl Firmware {
                     self.hold.asserted();
                 }
                 power::HoldAction::Release => {
-                    // Close direct admission through validation and control publication so a
-                    // lockless publisher cannot enter while AllowPowerOff is issued, even when
-                    // the hold delay was lowered back to the native firmware delay.
-                    let was_open = self.port.direct_admission_open();
-                    if was_open {
-                        self.port.close_direct_admission();
-                    }
-                    if self.port.submissions() != submissions || self.port.direct_publishing() {
-                        if was_open {
-                            self.port.reopen_direct_admission();
-                        }
-                        return Some(if hold_ms > power::FIRMWARE_IDLE_OFF_MS {
-                            u64::from(hold_ms) * 1_000_000
-                        } else {
-                            RETRY_NS
-                        });
-                    }
-                    let res = self.set_idle_control(true);
-                    if was_open {
-                        self.port.reopen_direct_admission();
-                    }
-                    if res.is_err() {
+                    if self.set_idle_control(true).is_err() {
                         return Some(RETRY_NS);
                     }
                     self.hold.released();
@@ -1305,6 +1199,7 @@ const M5_FEATURES: u64 = (uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_RESO
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RESOURCES
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2) as u64
+    | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
     | crate::file::DRM_ASAHI_FEATURE_COMPUTE_MATRIX
     | crate::file::DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES
     | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2
@@ -1331,34 +1226,15 @@ fn compute_channel_features(channels: u8) -> u64 {
     }
 }
 
-/// Whether a render's fragment work, partial renders (tiler-heap overflow fragment passes)
-/// included, stays strictly ordered behind the renders its fragment barriers name: advertised
-/// where the tiling descriptor reports an outstanding fragment pass (`fragment_busy`), and kept
-/// by `render_barriers`, which orders tiling behind every such render's fragment completion.
-fn ordered_partial_renders_feature(fragment_busy: bool) -> u64 {
-    if fragment_busy {
+/// Whether the firmware keeps partial renders (tiler-heap overflow fragment passes) strictly
+/// ordered behind earlier fragment work: advertised where `fragment_busy` drains an outstanding
+/// fragment pass on the pair and each logical render queue uses a single physical render pair.
+fn ordered_partial_renders_feature(fragment_busy: bool, render_pairs: u8) -> u64 {
+    if fragment_busy && render_pairs == 1 {
         uapi::DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS as u64
     } else {
         0
     }
-}
-
-
-extern "C" {
-    fn asahi_g17_rt_events_create(
-        cb: extern "C" fn(*mut core::ffi::c_void),
-        ctx: *mut core::ffi::c_void,
-    ) -> *mut core::ffi::c_void;
-    fn asahi_g17_rt_events_queue(rt: *mut core::ffi::c_void);
-    fn asahi_g17_rt_events_stop(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-    fn asahi_g17_rt_events_free(rt: *mut core::ffi::c_void);
-}
-
-extern "C" fn rt_events_thunk(ctx: *mut core::ffi::c_void) {
-    // SAFETY: `ctx` is an `Arc::into_raw` of `Shared` kept alive until
-    // `asahi_g17_rt_events_destroy` returns after stopping the worker thread.
-    let shared = core::mem::ManuallyDrop::new(unsafe { Arc::<Shared>::from_raw(ctx.cast()) });
-    shared.run_runtime_events();
 }
 
 /// Event work item ID.
@@ -1408,7 +1284,7 @@ impl TrackedCondVar {
 }
 
 /// Device state shared with the coprocessor callbacks and the event worker.
-#[pin_data(PinnedDrop)]
+#[pin_data]
 struct Shared {
     /// Diagnostics may outlive shutdown without retaining the DRM data graph.
     dev: ARef<device::Device>,
@@ -1470,13 +1346,11 @@ struct Shared {
     compute_demand: AtomicU32,
     #[pin]
     work: Work<Shared, EVENT_WORK>,
-    rt_events: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     /// The next event pass runs every housekeeping step: set by every [`Self::queue_events`]
     /// request, not by the firmware's event notification ([`Self::queue_event_records`]).
     housekeeping: AtomicBool,
     /// When an event pass last ran every housekeeping step, in ns.
     housekeeping_ns: AtomicU64,
-    reports_ns: AtomicU64,
     #[pin]
     poll: DelayedWork<Shared, POLL_WORK>,
     /// Active retirement rescan hrtimer, replacing 1-jiffy delayed-work waits while GPU work
@@ -1868,7 +1742,6 @@ impl Shared {
     fn note_changed(&self) {
         self.changed.notify_all();
         self.renders.notify();
-        self.progress.notify();
     }
 
     /// The session's port, valid while `lease` is held: shutdown and device loss join every
@@ -1899,12 +1772,6 @@ impl Shared {
         if !self.submission_enabled {
             return;
         }
-        let rt = self.rt_events.load(Ordering::Acquire);
-        if !rt.is_null() {
-            // SAFETY: `rt` stays allocated until `Drop for Shared` runs; `stop` serializes queueing under its spinlock.
-            unsafe { asahi_g17_rt_events_queue(rt) };
-            return;
-        }
         // Here when the submitter shares this CPU's cluster: waking a worker elsewhere would only
         // add a wakeup to every completion. Already queued if this fails, which is just as good.
         let here = kernel::cpu::CpuId::current();
@@ -1914,19 +1781,6 @@ impl Shared {
             }
             _ => self.events.enqueue::<Arc<Shared>, EVENT_WORK>(self.clone()),
         };
-    }
-
-    fn stop_rt_events(&self) {
-        let rt = self.rt_events.load(Ordering::Acquire);
-        if !rt.is_null() {
-            // SAFETY: `rt` stays allocated until `Drop for Shared`; `stop` marks it stopping
-            // under its spinlock and synchronously destroys the worker before returning the
-            // held `Arc<Shared>` pointer at most once.
-            let raw = unsafe { asahi_g17_rt_events_stop(rt) };
-            if !raw.is_null() {
-                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
-            }
-        }
     }
 
     /// The queue for the schedulers' timeout work, which signals the fences of timed-out jobs.
@@ -2067,7 +1921,7 @@ impl Shared {
 
     fn queue_governor(self: &Arc<Self>) {
         if !self.governor_armed.swap(true, Ordering::AcqRel) {
-            let _ = workqueue::system_dfl().enqueue_delayed::<Arc<Self>, GOVERNOR_WORK>(
+            let _ = workqueue::system_unbound().enqueue_delayed::<Arc<Self>, GOVERNOR_WORK>(
                 self.clone(), msecs_to_jiffies(thermal::PERIOD_MS));
         }
     }
@@ -2077,13 +1931,7 @@ impl Shared {
     /// context.
     pub(super) fn note_gpu_activity(self: &Arc<Self>) {
         if self.governs && thermal::requested() {
-            self.note_gpu_activity_at(now_ns());
-        }
-    }
-
-    pub(super) fn note_gpu_activity_at(self: &Arc<Self>, now: u64) {
-        if self.governs && thermal::requested() {
-            self.governor_activity_ns.store(now.max(1), Ordering::Release);
+            self.governor_activity_ns.store(now_ns().max(1), Ordering::Release);
             self.queue_governor();
         }
     }
@@ -2174,49 +2022,26 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
     ) -> Result<Arc<Gpu>> {
+        let calibration = if cfg.chip_id == crate::hw::t6040::CHIP_ID {
+            Some(calibration::Calibration::read(dev).inspect_err(|_| {
+                dev_err!(
+                    dev.as_ref(),
+                    "Missing or invalid T6040 GPU calibration handoff\n"
+                );
+            })?)
+        } else {
+            None
+        };
         let id = regs.get_g17_id()?;
         let active_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
         let (variant, build_cfg) =
             Self::firmware_variant(dev, &cfg.firmware, (id.num_clusters, active_cores))?;
         // A build with its own configuration of the SoC runs with that one.
         let cfg = build_cfg.unwrap_or(cfg);
-        let calibration = if variant.graph == fw::variant::InitGraph::V25G83 {
-            let calibration = if cfg.requires_calibration() {
-                Some(
-                    calibration::Calibration::read(dev, id.num_clusters).inspect_err(|_| {
-                        dev_err!(
-                            dev.as_ref(),
-                            "Missing or invalid v2 GPU calibration ({} clusters, {:#x})\n",
-                            id.num_clusters,
-                            cfg.chip_id
-                        );
-                    })?,
-                )
-            } else {
-                calibration::Calibration::read_opt(dev, id.num_clusters).inspect_err(|_| {
-                    dev_err!(
-                        dev.as_ref(),
-                        "Invalid GPU calibration handoff for {}-cluster chip {:#x}\n",
-                        id.num_clusters,
-                        cfg.chip_id
-                    );
-                })?
-            };
-            if let Some(ref calibration) = calibration {
-                calibration.check_cores(&id.core_masks)?;
-                let mut windows = KVec::with_capacity(cfg.windows.len(), GFP_KERNEL)?;
-                windows.extend_from_slice(cfg.windows, GFP_KERNEL)?;
-                calibration.apply_mcc(&mut windows)?;
-                calibration.check_opps(&initdata::InitData::opps(
-                    dev,
-                    cfg.opps,
-                    id.num_clusters,
-                )?)?;
-            }
-            calibration
-        } else {
-            None
-        };
+        if let Some(calibration) = calibration {
+            calibration.check_cores(&id.core_masks)?;
+            calibration.check_opps(&initdata::InitData::opps(dev, cfg.opps, id.num_clusters)?)?;
+        }
         if id.family != cfg.identity.family
             || id.variant != cfg.identity.variant
             || id.num_dies != cfg.identity.num_dies
@@ -2351,8 +2176,7 @@ impl Gpu {
         // The bare-metal M5 boot runs both engines; other M5 profiles take no submission.
         let submits = !m5 || cfg.profile == FirmwareProfile::M5PublishedRoots;
         let events = Arc::new(Shared::new_events_queue(m5)?, GFP_KERNEL)?;
-        let frequencies =
-            Self::state_frequencies(dev, cfg, variant, id.num_clusters, calibration.as_ref())?;
+        let frequencies = Self::state_frequencies(dev, cfg, variant, id.num_clusters)?;
         let max_pstate = frequencies
             .as_ref()
             .map_or(0, stats::StateFrequencies::max_pstate);
@@ -2382,7 +2206,6 @@ impl Gpu {
                 sleep_commit: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 feed,
                 feed_work <- new_work!("g17::Shared::feed_work"),
-                rt_events: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 preparations,
                 channels,
                 progress,
@@ -2393,7 +2216,6 @@ impl Gpu {
                 work <- new_work!("g17::Shared::work"),
                 housekeeping: AtomicBool::new(true),
                 housekeeping_ns: AtomicU64::new(0),
-                reports_ns: AtomicU64::new(0),
                 poll <- new_delayed_work!("g17::Shared::poll"),
                 rescan_stopped: AtomicBool::new(false),
                 rescan_deadline_ns: AtomicU64::new(0),
@@ -2429,6 +2251,7 @@ impl Gpu {
             }),
             GFP_KERNEL,
         )?;
+
         let directory = kernel::debugfs::Dir::new(c"aurora-g17");
         let capacity = KBox::pin_init(
             directory.read_only_file(c"capacity", capacity::View(shared.clone())),
@@ -2452,10 +2275,7 @@ impl Gpu {
         )?;
         let stats = Arc::new(
             crate::stats::StatsSnapshot {
-                qualified_reader: Some(crate::stats::QualifiedReader::G17(stats::Reader(
-                    shared.clone(),
-                    frequencies,
-                ))),
+                g17_reader: Some(stats::Reader(shared.clone(), frequencies)),
                 ..Default::default()
             },
             GFP_KERNEL,
@@ -2477,22 +2297,11 @@ impl Gpu {
             },
             GFP_KERNEL,
         )?;
-        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared)?;
+        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.id, &gpu.shared)?;
         gpu.shared
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
         *gpu.shared.state.lock() = Some(firmware);
-        if m5 && submits {
-            let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
-            // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
-            let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
-            if rt.is_null() {
-                // SAFETY: Creation failed so nobody owns `raw`.
-                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
-            } else {
-                gpu.shared.rt_events.store(rt, Ordering::Release);
-            }
-        }
         register_effort_target(&gpu.shared);
         gpu.shared.queue_events();
         Ok(gpu)
@@ -2627,7 +2436,6 @@ impl Gpu {
         cfg: &'static Config,
         variant: &fw::variant::Variant,
         clusters: u32,
-        calibration: Option<&calibration::Calibration>,
     ) -> Result<Option<stats::StateFrequencies>> {
         if !stats::reports_pstate(variant.telemetry_protocol) {
             return Ok(None);
@@ -2637,10 +2445,7 @@ impl Gpu {
                 board.perf_states.iter().map(|state| state.0),
             ));
         }
-        let perf = match calibration {
-            Some(calibration) => &calibration.perf,
-            None => cfg.perf()?,
-        };
+        let perf = cfg.perf()?;
         let opps = initdata::InitData::opps(dev, cfg.opps, clusters)?;
         let mut mhz = [0u32; fw::initdata::PERF_STATES];
         for (slot, &index) in mhz.iter_mut().zip(perf.states_a.iter()) {
@@ -2674,6 +2479,7 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
+        id: &regs::G17Id,
         shared: &Arc<Shared>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile != FirmwareProfile::M5PublishedRoots {
@@ -2755,15 +2561,13 @@ impl Gpu {
                     power::Demand::new(pdev.as_ref().as_raw())?,
                     shared.feed.clone(),
                 )?,
-                direct_idle: power::DirectIdle::new(),
+                seen_submissions: 0,
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,
                     shared.max_pstate,
                 )?,
-                recovery: recovery::State::with_forgive_limit(
-                    pairs::render_depth_for_device(shared.variant.m5_commands),
-                ),
+                recovery: recovery::State::new(),
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
@@ -2779,7 +2583,7 @@ impl Gpu {
                 ),
                 pool: object::Pool::new(shared.variant.objects_after_release)?,
                 render_rings: kick::RenderRings::new()?,
-                render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))?,
+                render_ids: freelist::RenderIds::new()?,
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: session_metrics,
@@ -2823,7 +2627,7 @@ impl Gpu {
             .inspect_err(at("root adoption"))?;
         session
             .init
-            .build_m5(dev, &session.uat, board, shared.active_cores, shared.variant)
+            .build_m5(dev, &session.uat, id, board, shared.variant)
             .inspect_err(at("M5 graph"))?;
         session
             .init
@@ -2899,10 +2703,11 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
+        id: &regs::G17Id,
         shared: &Arc<Shared>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile.is_m5() {
-            return Self::boot_m5(pdev, dev, cfg, regs, geometry, shared);
+            return Self::boot_m5(pdev, dev, cfg, regs, geometry, id, shared);
         }
         let uat = Arc::new(
             mmu::Uat::new(
@@ -2963,15 +2768,13 @@ impl Gpu {
                     power::Demand::new(pdev.as_ref().as_raw())?,
                     shared.feed.clone(),
                 )?,
-                direct_idle: power::DirectIdle::new(),
+                seen_submissions: 0,
                 rings: channel::Rings::new(
                     shared.variant.graph,
                     shared.variant.telemetry_protocol,
                     shared.max_pstate,
                 )?,
-                recovery: recovery::State::with_forgive_limit(
-                    pairs::render_depth_for_device(shared.variant.m5_commands),
-                ),
+                recovery: recovery::State::new(),
                 effort: power::Effort::new(),
                 hold: power::Hold::new(),
                 governor: thermal::Governor::new(),
@@ -2987,7 +2790,7 @@ impl Gpu {
                 ),
                 pool: object::Pool::new(shared.variant.objects_after_release)?,
                 render_rings: kick::RenderRings::new()?,
-                render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))?,
+                render_ids: freelist::RenderIds::new()?,
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: Arc::new(pm_metrics, GFP_KERNEL)?,
@@ -3140,13 +2943,11 @@ impl Gpu {
         self.shared.disable_timer(&self.shared.governor);
         if let Some(firmware) = (*self.shared.state.lock()).as_deref_mut() {
             firmware.governor_restore();
-            let _ = firmware.port.release_m5_gating();
         }
         self.shared.actuators.lock().release();
         self.shared.disable_work(&self.shared.grow);
         self.shared.disable_work(&self.shared.reclaim_work);
         self.shared.disable_work(&self.shared.work);
-        self.shared.stop_rt_events();
         self.shared.disable_work(&self.shared.feed_work);
         self.shared.feed.shutdown();
         self.shared.drain_reclaims();
@@ -3155,16 +2956,8 @@ impl Gpu {
 }
 
 impl gpu::Gpu for Gpu {
-    fn supports_high_priority(&self) -> bool {
-        true
-    }
-
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_STREAM
-    }
-
-    fn max_syncs(&self) -> usize {
-        crate::file::MAX_SYNCS_PER_SUBMISSION
     }
 
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
@@ -3222,13 +3015,11 @@ impl gpu::Gpu for Gpu {
                 | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
-                | crate::mmu::idle_vm_reclaim_feature()
-                | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
-                | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
         let variant = self.shared.variant;
-        params.features |= ordered_partial_renders_feature(variant.fragment_busy);
+        params.features |=
+            ordered_partial_renders_feature(variant.fragment_busy, pairs::per_owner());
         // The M5 command set has no AS-build flag: its validation refuses one.
         if !variant.m5_commands {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD);
@@ -3244,9 +3035,6 @@ impl gpu::Gpu for Gpu {
         if !variant.m5_commands && variant.render_stage_prefixes {
             params.features |= crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
         }
-        if !variant.m5_commands && variant.max_tile_buffer >= command::TILE_BUFFER_48K {
-            params.features |= crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
-        }
         if variant.render_ray_query {
             params.features |=
                 u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY);
@@ -3261,7 +3049,7 @@ impl gpu::Gpu for Gpu {
             }
             // Only where firmware waits need it (runtime::backend's
             // firmware_sources_need_visible_completion), so userspace adds the flush only there.
-            if self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits()) {
+            if self.shared.m5_board.is_some_and(|board| board.completion_inputs()) {
                 features |= crate::file::DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
             }
             params.features |= features;
@@ -3276,7 +3064,6 @@ impl gpu::Gpu for Gpu {
         params.max_frequency_khz = self.max_frequency_khz;
         params.usc_generation = self.cfg.identity.usc_generation;
         params.gpu_hal_generation = self.cfg.identity.hal_generation;
-        params.max_mesh_workgroups = self.cfg.max_mesh_workgroups;
 
         for (i, mask) in self.id.core_masks.iter().enumerate() {
             *(params.core_masks.get_mut(i).ok_or(EIO)?) = (*mask).into();
@@ -3301,7 +3088,9 @@ impl gpu::Gpu for Gpu {
     /// with no fault reported (measured on the M4 Pro, firmware 25G83). The driver gives every
     /// queue of the family the same fault setting, 1 in `QueueConfig::unk_66`, the word the M5
     /// firmware names soft_fault_enabled, so this is not a per-SoC property. Advertise it unless
-    /// fault_control asks for anything else.
+    /// fault_control asks for anything else. The first 0x74000 bytes of a client VM are mapped,
+    /// not unmapped memory: they hold the execution context's views (`CONTEXT_VIEWS`, the null
+    /// view at address 0).
     fn supports_soft_faults(&self) -> bool {
         crate::module_parameters::fault_control.value() == 0xb
     }
@@ -3373,12 +3162,12 @@ impl gpu::Gpu for Gpu {
         } else { scheduling_policy(priority)? };
         let admission_started = now_ns();
         let (backend, slot) = loop {
-            let mut observed = self.shared.queues.observe();
-            match runtime::Backend::new(&self.shared, &vm, owner, policy, &mut observed) {
+            let observed = self.shared.queues.observe();
+            match runtime::Backend::new(&self.shared, &vm, owner, policy) {
                 Err(error) if error == EAGAIN => continue,
                 Err(error) if error == ENOSPC => {
-                    // Closed logical queues can still own execution/QoS/render-pool
-                    // IDs until teardown is consumed and reclaimed.
+                    // Closed logical queues can still own execution/QoS IDs
+                    // until the scheduler release is consumed and reclaimed.
                     // Backend construction has rolled back all temporary leases.
                     let waited = now_ns().saturating_sub(admission_started);
                     let limit = u64::from(job::TIMEOUT_MS) * 1_000_000;
@@ -3386,7 +3175,7 @@ impl gpu::Gpu for Gpu {
                         return Err(EBUSY);
                     }
                     self.shared.queue_events();
-                    // A returned queue slot, QoS ID, render-pool ID or context wakes this.
+                    // A returned queue slot or reclaimed context wakes this.
                     self.shared.queues.block(
                         observed,
                         (limit - waited).div_ceil(1_000_000) as u32,
@@ -3410,7 +3199,7 @@ impl gpu::Gpu for Gpu {
                 return Err(error);
             }
         };
-        Ok(frontend)
+        Ok(KBox::new(frontend, GFP_KERNEL)?)
     }
 
     fn timestamp_window_size(&self) -> u64 {
@@ -3470,18 +3259,6 @@ fn scheduling_policy(priority: u32) -> Result<fw::queue::Policy> {
         2 => Ok(hw::t8140::scheduling::MEDIUM),
         3 => Ok(hw::t8140::scheduling::LOW),
         _ => Err(EINVAL),
-    }
-}
-
-#[pinned_drop]
-impl PinnedDrop for Shared {
-    fn drop(self: Pin<&mut Self>) {
-        let rt = self.rt_events.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !rt.is_null() {
-            // SAFETY: No other `Arc<Shared>` exists while `PinnedDrop for Shared` runs; freeing
-            // the control struct here cannot race any `queue_event_records()` caller.
-            unsafe { asahi_g17_rt_events_free(rt) };
-        }
     }
 }
 

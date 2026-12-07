@@ -39,7 +39,6 @@ typedef uint32_t u32;
 #define WARN_ON(x) (x)
 #define smp_store_release(p,v) (*(p)=(v))
 #define smp_load_acquire(p) (*(p))
-#define READ_ONCE(p) (p)
 #define WRITE_ONCE(p,v) ((p)=(v))
 #define bitmap_empty(p, n) (!*(p))
 struct apple_epic_service;
@@ -50,7 +49,7 @@ struct apple_epic_service_ops {
  void (*teardown)(struct apple_epic_service *);
 };
 struct apple_epic_service {
- int lock; unsigned int users; u32 channel; bool enabled, torndown, defer_start, started;
+ int lock; unsigned int users; u32 channel; bool enabled, torndown;
  void *cookie; const struct apple_epic_service_ops *ops;
  struct apple_dcp_afkep *ep; unsigned long cmd_map[1];
 };

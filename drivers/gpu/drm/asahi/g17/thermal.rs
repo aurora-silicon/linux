@@ -850,51 +850,27 @@ impl Governor {
         requested() || self.pending()
     }
 
-    /// Learn the calibrated maximum from the budget word before the first change. Afterwards a
-    /// word that no longer holds the last published budget (the firmware's initialization data
-    /// written again, after a sleep or a recovery) is owed a write.
+    /// Learn the calibrated maximum from the budget word before the first change.
     pub(crate) fn set_maximum(&mut self, current_mw: u32) {
         if self.maximum_mw == 0 && i64::from(current_mw) >= FLOOR_MW {
             self.maximum_mw = current_mw;
             self.budget_mw = current_mw;
-        } else if self.maximum_mw != 0 && current_mw != self.budget_mw {
-            self.unpublished = true;
         }
     }
 
     /// The calibrated maximum to publish while the controller may not govern (stopping, or the
     /// target gone), if the budget word may differ from it.
     pub(crate) fn restore(&mut self) -> Option<u32> {
-        self.restore_capped(0)
-    }
-
-    /// As [`Self::restore`], but at most `cap_mw` (the low-power profile's GPU cap, 0 for none)
-    /// while the controller does not govern.
-    pub(crate) fn restore_capped(&mut self, cap_mw: u32) -> Option<u32> {
         self.active = false;
         self.integral_mw = 0;
         self.converged_mw = 0;
         self.target_offset_mc = 0;
-        if self.maximum_mw == 0 {
+        if self.maximum_mw == 0 || (self.budget_mw == self.maximum_mw && !self.unpublished) {
             return None;
         }
-        let budget = self.capped(i64::from(self.maximum_mw), cap_mw) as u32;
-        if self.budget_mw == budget && !self.unpublished {
-            return None;
-        }
-        self.budget_mw = budget;
+        self.budget_mw = self.maximum_mw;
         self.unpublished = false;
         Some(self.budget_mw)
-    }
-
-    /// A budget the governor would publish, at most `cap_mw` (0 for no cap), as it is published:
-    /// the calibrated maximum, or below it a multiple of [`STEP_MW`]. The cap is the platform's
-    /// power limit for the whole GPU, so it is not raised to [`FLOOR_MW`], the thermal
-    /// controller's own lowest budget; it is at least one step.
-    fn capped(&self, desired: i64, cap_mw: u32) -> i64 {
-        let maximum = i64::from(self.maximum_mw);
-        let desired = if cap_mw != 0 { desired.min(i64::from(cap_mw).max(STEP_MW)) } else { desired };
-        if desired >= maximum { maximum } else { desired - desired % STEP_MW }
     }
 
     /// The budget last returned for publishing did not reach the firmware: the next step or
@@ -987,12 +963,11 @@ impl Governor {
         self.maximum_mw != 0 && self.active && self.recent_activity(now_ns)
     }
 
-    /// One control step with the hotspot temperature, the GPU's current draw (mW), whether the
-    /// firmware's emergency clamp is active and the low-power profile's GPU cap (mW, 0 for none;
-    /// it applies while the GPU is busy). Returns the budget to publish (if it changed) and
+    /// One control step with the hotspot temperature, the GPU's current draw (mW) and whether the
+    /// firmware's emergency clamp is active. Returns the budget to publish (if it changed) and
     /// whether to run again.
-    pub(crate) fn tick(&mut self, temp_mc: Option<i32>, power_mw: u32, clamped: bool, cap_mw: u32,
-        now_ns: u64) -> (Option<u32>, bool)
+    pub(crate) fn tick(&mut self, temp_mc: Option<i32>, power_mw: u32, clamped: bool, now_ns: u64)
+        -> (Option<u32>, bool)
     {
         let maximum = i64::from(self.maximum_mw);
         let idle = now_ns.saturating_sub(self.last_activity_ns) >= IDLE_RESTORE_NS;
@@ -1065,7 +1040,7 @@ impl Governor {
                 }
             }
         };
-        let desired = self.capped(desired, if idle { 0 } else { cap_mw });
+        let desired = if desired >= maximum { maximum } else { desired - desired % STEP_MW };
         let publish = (desired != i64::from(self.budget_mw) || self.unpublished).then(|| {
             self.budget_mw = desired as u32;
             self.unpublished = false;

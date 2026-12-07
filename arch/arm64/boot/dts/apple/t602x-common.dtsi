@@ -18,15 +18,6 @@
 		#endif
 	};
 
-	/*
-	 * The boot loader adds macOS's Low Power mode CPU ceiling from the
-	 * ADT (pmgr/clpc cpu-low-power-frequency-max).
-	 */
-	clpc: performance-controller {
-		compatible = "apple,t6020-clpc", "apple,clpc";
-		apple,smc = <&smc>;
-	};
-
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -90,7 +81,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e01: cpu@1 {
@@ -105,7 +95,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e02: cpu@2 {
@@ -120,7 +109,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e03: cpu@3 {
@@ -135,7 +123,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p00: cpu@10100 {
@@ -150,7 +137,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p01: cpu@10101 {
@@ -165,7 +151,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p02: cpu@10102 {
@@ -180,7 +165,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p03: cpu@10103 {
@@ -195,7 +179,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p10: cpu@10200 {
@@ -210,7 +193,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p11: cpu@10201 {
@@ -225,7 +207,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p12: cpu@10202 {
@@ -240,7 +221,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p13: cpu@10203 {
@@ -255,7 +235,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1>;
-			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -488,7 +467,7 @@
 		};
 	};
 
-	gpu_cs_opp: opp-table-gpucs {
+	gpu_cs_opp: opp-table-gpu-cs {
 		compatible = "operating-points-v2";
 
 		/*
@@ -525,7 +504,7 @@
 		};
 	};
 
-	gpu_afr_opp: opp-table-gpuafr {
+	gpu_afr_opp: opp-table-gpu-afr {
 		compatible = "operating-points-v2";
 
 		/*

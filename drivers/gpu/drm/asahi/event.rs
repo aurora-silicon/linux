@@ -38,9 +38,6 @@ pub(crate) struct EventInner {
     gpu_stamp: GpuWeakPointer<Stamp>,
     /// GPU pointer to the firmware-internal event stamp
     gpu_fw_stamp: GpuWeakPointer<FwStamp>,
-    /// CPU pointer to the firmware-internal event stamp, read only for diagnostics
-    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-    fw_stamp: *const AtomicU32,
 }
 
 /// SAFETY: The event slots are safe to send across threads.
@@ -57,11 +54,6 @@ pub(crate) type Event = slotalloc::Guard<EventInner>;
 pub(crate) struct EventValue(u32);
 
 impl EventValue {
-    #[cfg(CONFIG_KUNIT)]
-    pub(crate) const fn from_raw(raw: u32) -> Self {
-        EventValue(raw)
-    }
-
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     pub(crate) fn raw(self) -> u32 {
         self.0
@@ -75,6 +67,22 @@ impl EventValue {
     /// Increments this `EventValue` in place.
     pub(crate) fn increment(&mut self) {
         self.0 = self.0.wrapping_add(0x100);
+    }
+
+    /* Not used
+    /// Increments this `EventValue` in place by a certain count.
+    pub(crate) fn add(&mut self, val: u32) {
+        self.0 = self
+            .0
+            .wrapping_add(val.checked_mul(0x100).expect("Adding too many events"));
+    }
+    */
+
+    /// Increments this `EventValue` in place by a certain count.
+    pub(crate) fn sub(&mut self, val: u32) {
+        self.0 = self
+            .0
+            .wrapping_sub(val.checked_mul(0x100).expect("Subtracting too many events"));
     }
 
     /// Computes the delta between this event and another event.
@@ -123,16 +131,6 @@ impl EventInner {
         crate::pgtable::clean_invalidate_poc(self.stamp.cast(), core::mem::size_of::<u32>());
         crate::pgtable::poc_barrier();
         self.current()
-    }
-
-    /// Read the firmware-internal stamp (what stamp barriers wait on), for diagnostics only.
-    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-    pub(crate) fn current_fw_noncoherent(&self) -> EventValue {
-        crate::pgtable::clean_invalidate_poc(self.fw_stamp.cast(), core::mem::size_of::<u32>());
-        crate::pgtable::poc_barrier();
-        // SAFETY: as for `current`: the pointer names this slot's word of the EventManager's
-        // firmware stamp array, which the slot allocator's guard keeps alive.
-        EventValue(unsafe { &*self.fw_stamp }.load(Ordering::Acquire))
     }
 }
 
@@ -193,8 +191,6 @@ impl EventManager {
                         stamp: &inner.stamps[slot as usize].0,
                         gpu_stamp: inner.stamps.weak_item_pointer(slot as usize),
                         gpu_fw_stamp: inner.fw_stamps.weak_item_pointer(slot as usize),
-                        #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-                        fw_stamp: &inner.fw_stamps[slot as usize].0,
                     })
                 },
                 c_str!("EventManager::SlotAllocator"),
@@ -292,11 +288,7 @@ impl EventManager {
         });
 
         for wq in owners {
-            if wq.fail_all(error) {
-                // Keep the queue and its ring until reboot; pinned commands retain their
-                // VM guards and bindings because firmware DMA has not been ruled out.
-                core::mem::forget(wq);
-            }
+            wq.fail_all(error);
         }
     }
 }

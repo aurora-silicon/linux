@@ -1066,15 +1066,11 @@ static void gfx_v12_1_rlc_backdoor_autoload_copy_ucode(struct amdgpu_device *ade
 	for (i = 0; i < num_inst; i++) {
 		if ((num_inst == RLC_NUM_INS_CODE0) ||
 		    ((1 << (i / 2)) & adev->gfx.xcc_mask)) {
-			amdgpu_bo_memcpy_to(adev->gfx.rlc.rlc_autoload_bo,
-					    ptr + toc_offset + i * toc_fw_inst_size,
-					    fw_data, fw_size);
+			memcpy(ptr + toc_offset + i * toc_fw_inst_size, fw_data, fw_size);
 
 			if (fw_size < toc_fw_inst_size)
-				amdgpu_bo_memset(adev->gfx.rlc.rlc_autoload_bo,
-						 ptr + toc_offset + fw_size +
-						 i * toc_fw_inst_size,
-						 0, toc_fw_inst_size - fw_size);
+				memset(ptr + toc_offset + fw_size + i * toc_fw_inst_size,
+				       0, toc_fw_inst_size - fw_size);
 		}
 	}
 }
@@ -1841,11 +1837,7 @@ static void gfx_v12_1_xcc_enable_gui_idle_interrupt(struct amdgpu_device *adev,
 static int gfx_v12_1_xcc_init_csb(struct amdgpu_device *adev,
 				  int xcc_id)
 {
-	int r;
-
-	r = amdgpu_gfx_rlc_setup_csb(adev);
-	if (r)
-		return r;
+	adev->gfx.rlc.funcs->get_csb_buffer(adev, adev->gfx.rlc.cs_ptr);
 
 	WREG32_SOC15(GC, GET_INST(GC, xcc_id), regRLC_CSIB_ADDR_HI,
 			adev->gfx.rlc.clear_state_gpu_addr >> 32);
@@ -2061,15 +2053,15 @@ static int gfx_v12_1_xcc_rlc_resume(struct amdgpu_device *adev,
 	int r;
 
 	if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) {
-		r = gfx_v12_1_xcc_init_csb(adev, xcc_id);
-		if (r)
-			return r;
+		gfx_v12_1_xcc_init_csb(adev, xcc_id);
 
 		if (!amdgpu_sriov_vf(adev)) /* enable RLC SRM */
 			gfx_v12_1_xcc_rlc_enable_srm(adev, xcc_id);
 	} else {
-		if (amdgpu_sriov_vf(adev))
-			return gfx_v12_1_xcc_init_csb(adev, xcc_id);
+		if (amdgpu_sriov_vf(adev)) {
+			gfx_v12_1_xcc_init_csb(adev, xcc_id);
+			return 0;
+		}
 
 		gfx_v12_1_xcc_rlc_stop(adev, xcc_id);
 
@@ -2086,9 +2078,7 @@ static int gfx_v12_1_xcc_rlc_resume(struct amdgpu_device *adev,
 				return r;
 		}
 
-		r = gfx_v12_1_xcc_init_csb(adev, xcc_id);
-		if (r)
-			return r;
+		gfx_v12_1_xcc_init_csb(adev, xcc_id);
 
 		gfx_v12_1_xcc_rlc_start(adev, xcc_id);
 	}
@@ -2289,8 +2279,7 @@ static int gfx_v12_1_init_cp_compute_microcode_bo(struct amdgpu_device *adev)
 			return r;
 		}
 
-		amdgpu_bo_memcpy_to(adev->gfx.mec.mec_fw_obj, fw_ucode_ptr,
-				    fw_ucode, fw_ucode_size);
+		memcpy(fw_ucode_ptr, fw_ucode, fw_ucode_size);
 
 		amdgpu_bo_kunmap(adev->gfx.mec.mec_fw_obj);
 		amdgpu_bo_unreserve(adev->gfx.mec.mec_fw_obj);
@@ -2314,9 +2303,7 @@ static int gfx_v12_1_init_cp_compute_microcode_bo(struct amdgpu_device *adev)
 			for (i = 0; i < adev->gfx.mec.num_pipe_per_mec; i++) {
 				u32 offset = (xcc_id * adev->gfx.mec.num_pipe_per_mec + i) *
 					     ALIGN(fw_data_size, 64 * 1024) / 4;
-				amdgpu_bo_memcpy_to(adev->gfx.mec.mec_fw_data_obj,
-						    fw_data_ptr + offset,
-						    fw_data, fw_data_size);
+				memcpy(fw_data_ptr + offset, fw_data, fw_data_size);
 			}
 		}
 
@@ -2695,20 +2682,13 @@ static int gfx_v12_1_xcc_kiq_init_queue(struct amdgpu_ring *ring,
 {
 	struct amdgpu_device *adev = ring->adev;
 	struct v12_1_compute_mqd *mqd = ring->mqd_ptr;
-	bool np = adev->gfx.kiq[xcc_id].mqd_backup &&
-		  ring->mqd_obj->tbo.resource->bus.is_nonposted;
 
 	gfx_v12_1_xcc_kiq_setting(ring, xcc_id);
 
 	if (amdgpu_in_reset(adev)) { /* for GPU_RESET case */
 		/* reset MQD to a clean status */
-		if (adev->gfx.kiq[xcc_id].mqd_backup) {
-			amdgpu_bo_memcpy_to(ring->mqd_obj, mqd,
-					    adev->gfx.kiq[xcc_id].mqd_backup,
-					    sizeof(*mqd));
-			if (np)
-				amdgpu_device_flush_hdp(adev, NULL);
-		}
+		if (adev->gfx.kiq[xcc_id].mqd_backup)
+			memcpy(mqd, adev->gfx.kiq[xcc_id].mqd_backup, sizeof(*mqd));
 
 		/* reset ring buffer */
 		ring->wptr = 0;
@@ -2716,40 +2696,22 @@ static int gfx_v12_1_xcc_kiq_init_queue(struct amdgpu_ring *ring,
 
 		mutex_lock(&adev->srbm_mutex);
 		soc_v1_0_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0, GET_INST(GC, xcc_id));
-		if (np)
-			ring->mqd_ptr = adev->gfx.kiq[xcc_id].mqd_backup;
 		gfx_v12_1_xcc_kiq_init_register(ring, xcc_id);
-		if (np)
-			ring->mqd_ptr = mqd;
 		soc_v1_0_grbm_select(adev, 0, 0, 0, 0, GET_INST(GC, xcc_id));
 		mutex_unlock(&adev->srbm_mutex);
 	} else {
-		if (np) {
-			ring->mqd_ptr = adev->gfx.kiq[xcc_id].mqd_backup;
-			memset(ring->mqd_ptr, 0, sizeof(*mqd));
-		} else {
-			amdgpu_bo_memset(ring->mqd_obj, mqd, 0, sizeof(*mqd));
-		}
+		memset((void *)mqd, 0, sizeof(*mqd));
 		if (amdgpu_sriov_vf(adev) && adev->in_suspend)
 			amdgpu_ring_clear_ring(ring);
 		mutex_lock(&adev->srbm_mutex);
 		soc_v1_0_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0, GET_INST(GC, xcc_id));
 		amdgpu_ring_init_mqd(ring);
-		if (np) {
-			amdgpu_bo_memcpy_to(ring->mqd_obj, mqd, ring->mqd_ptr,
-					    sizeof(*mqd));
-			amdgpu_device_flush_hdp(adev, NULL);
-		}
 		gfx_v12_1_xcc_kiq_init_register(ring, xcc_id);
-		if (np)
-			ring->mqd_ptr = mqd;
 		soc_v1_0_grbm_select(adev, 0, 0, 0, 0, GET_INST(GC, xcc_id));
 		mutex_unlock(&adev->srbm_mutex);
 
-		if (!np && adev->gfx.kiq[xcc_id].mqd_backup)
-			amdgpu_bo_memcpy_from(ring->mqd_obj,
-					      adev->gfx.kiq[xcc_id].mqd_backup,
-					      mqd, sizeof(*mqd));
+		if (adev->gfx.kiq[xcc_id].mqd_backup)
+			memcpy(adev->gfx.kiq[xcc_id].mqd_backup, mqd, sizeof(*mqd));
 	}
 
 	return 0;
@@ -2761,41 +2723,21 @@ static int gfx_v12_1_xcc_kcq_init_queue(struct amdgpu_ring *ring,
 	struct amdgpu_device *adev = ring->adev;
 	struct v12_1_compute_mqd *mqd = ring->mqd_ptr;
 	int mqd_idx = ring - &adev->gfx.compute_ring[0];
-	bool np = adev->gfx.mec.mqd_backup[mqd_idx] &&
-		  ring->mqd_obj->tbo.resource->bus.is_nonposted;
 
 	if (!amdgpu_in_reset(adev) && !adev->in_suspend) {
-		if (np) {
-			ring->mqd_ptr = adev->gfx.mec.mqd_backup[mqd_idx];
-			memset(ring->mqd_ptr, 0, sizeof(*mqd));
-		} else {
-			amdgpu_bo_memset(ring->mqd_obj, mqd, 0, sizeof(*mqd));
-		}
+		memset((void *)mqd, 0, sizeof(*mqd));
 		mutex_lock(&adev->srbm_mutex);
 		soc_v1_0_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0, GET_INST(GC, xcc_id));
 		amdgpu_ring_init_mqd(ring);
 		soc_v1_0_grbm_select(adev, 0, 0, 0, 0, GET_INST(GC, xcc_id));
 		mutex_unlock(&adev->srbm_mutex);
 
-		if (np) {
-			amdgpu_bo_memcpy_to(ring->mqd_obj, mqd, ring->mqd_ptr,
-					    sizeof(*mqd));
-			amdgpu_device_flush_hdp(adev, NULL);
-			ring->mqd_ptr = mqd;
-		} else if (adev->gfx.mec.mqd_backup[mqd_idx]) {
-			amdgpu_bo_memcpy_from(ring->mqd_obj,
-					      adev->gfx.mec.mqd_backup[mqd_idx],
-					      mqd, sizeof(*mqd));
-		}
+		if (adev->gfx.mec.mqd_backup[mqd_idx])
+			memcpy_fromio(adev->gfx.mec.mqd_backup[mqd_idx], mqd, sizeof(*mqd));
 	} else {
 		/* restore MQD to a clean status */
-		if (adev->gfx.mec.mqd_backup[mqd_idx]) {
-			amdgpu_bo_memcpy_to(ring->mqd_obj, mqd,
-					    adev->gfx.mec.mqd_backup[mqd_idx],
-					    sizeof(*mqd));
-			if (np)
-				amdgpu_device_flush_hdp(adev, NULL);
-		}
+		if (adev->gfx.mec.mqd_backup[mqd_idx])
+			memcpy_toio(mqd, adev->gfx.mec.mqd_backup[mqd_idx], sizeof(*mqd));
 		/* reset ring buffer */
 		ring->wptr = 0;
 		atomic64_set((atomic64_t *)ring->wptr_cpu_addr, 0);

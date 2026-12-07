@@ -2247,11 +2247,7 @@ unlock:
 	device_unlock(dev);
 
 	if (ret < 0) {
-		/* dpm_prepare() skips a device that returns -EAGAIN: not an error. */
-		if (ret == -EAGAIN)
-			dev_dbg(dev, "%s(): %ps skipped the device\n", __func__, callback);
-		else
-			suspend_report_result(dev, callback, ret);
+		suspend_report_result(dev, callback, ret);
 		pm_runtime_unblock(dev);
 		pm_runtime_put(dev);
 		return ret;
