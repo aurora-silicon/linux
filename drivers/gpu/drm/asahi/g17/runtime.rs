@@ -3906,7 +3906,6 @@ impl Backend {
         let bound_count = self.context.compute_binding_count() as usize;
         if bound_count == 0
             || bound_count > super::pairs::COMPUTE_CHANNELS_MAX
-            || (bound_count > 1 && packet.order.wait_through[1].is_some())
             || packet.cancel_requested()
             || packet.completion.status().get() != 0
             || self.admission_open().is_err()
@@ -3997,7 +3996,10 @@ impl Backend {
         //   ([`super::pairs::overlaps`]); from there it takes the least-loaded channel (oldest
         //   `last_published` breaks ties), falling back to add a sibling only when every bound
         //   channel already has >= 1 kick in flight (`all_busy`).
-        let target_idx = if cached_count == 1 || !fans_out {
+        let target_idx = if cached_count == 1
+            || !fans_out
+            || packet.order.wait_through[1].is_some()
+        {
             0
         } else {
             let (primary_configuring, primary_active, _) = primary.load_hint();
@@ -4031,6 +4033,44 @@ impl Backend {
             }
         };
         let target_cell = cells[target_idx].as_ref()?;
+        if cached_count > 1 && packet.order.wait_through[1].is_some() {
+            let require_visible = self
+                .shared
+                .m5_board
+                .is_some_and(|board| board.firmware_cross_waits());
+            for (idx, cell) in cells.iter().enumerate() {
+                if idx == target_idx {
+                    continue;
+                }
+                let Some(cell) = cell else {
+                    continue;
+                };
+                let Some(queue) = cell.lock() else {
+                    return None;
+                };
+                if queue.spared_pending()
+                    || !matches!(queue.matches(self.owner, queue.qid(), &self.context), Ok(true))
+                {
+                    return None;
+                }
+                match queue.dependency_checked(
+                    self.owner,
+                    packet.completion.status(),
+                    packet.order.wait_through[1],
+                    0,
+                    require_visible,
+                ) {
+                    Ok(Some(dep)) => {
+                        if direct_frontier.insert_kick_order(dep).is_err() {
+                            return None;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) if error == EAGAIN => return None,
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        }
         // Full effort is applied by the device-mutex path when it is not already.
         let direct = port.begin_direct_submission()?;
         self.shared.note_submitter();
@@ -4220,7 +4260,9 @@ impl Backend {
             match domain.wait(observed) {
                 Ok(Some(fence)) => {
                     // Registered first: the event worker polls outer consumption only for waiters.
-                    self.shared.queue_events();
+                    if initial == Readiness::Outer {
+                        self.shared.queue_events();
+                    }
                     return Some(fence);
                 }
                 Ok(None) => continue,
