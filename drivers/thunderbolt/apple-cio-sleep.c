@@ -461,7 +461,7 @@ static int apple_nhi_cio_bind(struct apple_nhi *anhi)
 		return 0;
 	}
 	if (anhi->acio->hw != &apple_cio_t8132_hw ||
-	    !of_machine_is_compatible("apple,j713"))
+	    !apple_t8132_cio_sleep())
 		return 0;
 	ret = apple_nhi_cio_bind_owner(anhi);
 	if (ret == -EPROBE_DEFER)

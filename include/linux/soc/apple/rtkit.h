@@ -75,6 +75,14 @@ struct apple_rtkit_inherited_buffer {
 #define APPLE_RTKIT_FIRMWARE_OWNED_LOGS		BIT(4)
 
 /*
+ * The client's recv_message_early callback is safe in true hard-IRQ context
+ * under a raw_spinlock_t (no sleeping locks, no allocations, no non-raw
+ * spinlocks), allowing a threaded mailbox such as G17 to drain normal
+ * application notifications directly in the primary hard-IRQ handler.
+ */
+#define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
+
+/*
  * Struct to represent implementation-specific RTKit operations.
  *
  * @flags:         Combination of APPLE_RTKIT_* flags describing the
@@ -241,6 +249,17 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk);
 int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk);
 
 /*
+ * A co-processor idled with its context and buffers kept, whose power was then
+ * cut: apple_rtkit_reinit() without freeing anything. Call it with the CPU
+ * stopped; then start the CPU, apple_rtkit_wake_defer_ap(),
+ * apple_rtkit_restart_started_eps() and apple_rtkit_ap_power_timeout(on).
+ */
+int apple_rtkit_reinit_retaining_context(struct apple_rtkit *rtk);
+
+/* Stop receiving from an idled co-processor before its power goes, buffers kept. */
+void apple_rtkit_detach_retaining_context(struct apple_rtkit *rtk);
+
+/*
  * Set how long each handshake step (power state and endpoint map replies)
  * waits for the co-processor, for one that is known to answer slowly. Call
  * before apple_rtkit_boot() or apple_rtkit_wake(). Zero restores the default
@@ -292,6 +311,15 @@ int apple_rtkit_boot_or_wake(struct apple_rtkit *rtk, unsigned int self_ack_ms);
 int apple_rtkit_wake_early_ap(struct apple_rtkit *rtk);
 
 /*
+ * After apple_rtkit_reinit_retaining_context() and the CPU started: INIT,
+ * endpoint map and IOP acknowledgment, with no AP message. Then
+ * apple_rtkit_restart_started_eps() starts the app endpoints the client had
+ * started, and the AP state follows.
+ */
+int apple_rtkit_wake_defer_ap(struct apple_rtkit *rtk);
+int apple_rtkit_restart_started_eps(struct apple_rtkit *rtk);
+
+/*
  * Wake a co-processor stopped after apple_rtkit_idle() with its firmware,
  * endpoints and buffers kept: restore the mailbox, resume RX, call @start to
  * start its CPU, then complete HELLO, the endpoint map (with the started
@@ -323,6 +351,9 @@ int apple_rtkit_cold_restart(struct apple_rtkit *rtk, int (*start)(void *), void
  * Put the co-processor into idle mode
  */
 int apple_rtkit_idle(struct apple_rtkit *rtk);
+/* Request IOP power gating on supporting firmware and wait for its acknowledgment. */
+int apple_rtkit_pwrgate(struct apple_rtkit *rtk);
+
 /* The mailbox's receive-enable bit (I2A_CONTROL bit 0): off once a slept firmware has answered its idle. */
 void apple_rtkit_set_recv_enabled(struct apple_rtkit *rtk, bool enabled);
 int apple_rtkit_idle_strict(struct apple_rtkit *rtk);
@@ -383,6 +414,12 @@ int apple_rtkit_ap_power(struct apple_rtkit *rtk, bool on);
 /* The same, for a noirq phase: device interrupts are off, so it polls. */
 int apple_rtkit_ap_power_noirq(struct apple_rtkit *rtk, bool on);
 
+/* The AP power state alone, waiting @ms (0: the handshake timeout) for its acknowledgment. */
+int apple_rtkit_ap_power_timeout(struct apple_rtkit *rtk, bool on, unsigned int ms);
+
+/* The IOP power state IDLE alone, after the AP's, for a co-processor stopped with its context. */
+int apple_rtkit_iop_idle(struct apple_rtkit *rtk);
+
 /* The M5 Pro's AP-only saved-context lane. begin/end run in process context,
  * with the consumer device locked throughout. Exclude every other RTKit user.
  * begin synchronizes RX and refuses while accepted jobs are still active;
@@ -442,6 +479,12 @@ int apple_rtkit_sleep_return_held(struct apple_rtkit *rtk);
 int apple_rtkit_power_cycled_return(struct apple_rtkit *rtk, void __iomem *cpu_control);
 
 /*
+ * The first half of apple_rtkit_power_cycled_return(): the warm restart and the run bit,
+ * with no wait. apple_rtkit_boot() then waits for the firmware to report on.
+ */
+int apple_rtkit_power_cycled_return_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
+
+/*
  * The first half of apple_rtkit_sleep_return() after a real sleep: the restart and the run
  * bit, with no wait. apple_rtkit_boot() then waits for the firmware to report on, so other
  * firmware can be started in between. -EOPNOTSUPP after a sleep that kept the power.
@@ -449,8 +492,9 @@ int apple_rtkit_power_cycled_return(struct apple_rtkit *rtk, void __iomem *cpu_c
 int apple_rtkit_sleep_return_start(struct apple_rtkit *rtk, void __iomem *cpu_control);
 
 /*
- * Echo each OSLOG channel-0 counter the firmware sends, as macOS does. On by default on
- * T8140, where a firmware with one outstanding takes no AP power notice.
+ * Echo each OSLOG channel-0 counter the firmware sends, as macOS does, or drop them. On by
+ * default (off on a node with apple,sync-syslog-ack): a firmware with one outstanding
+ * takes no AP power notice.
  */
 void apple_rtkit_set_oslog_echo(struct apple_rtkit *rtk, bool echo);
 
@@ -478,6 +522,8 @@ void apple_rtkit_polled_begin(struct apple_rtkit *rtk);
 void apple_rtkit_polled_end(struct apple_rtkit *rtk);
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want);
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us);
+/* Then the IOP's IDLE, acknowledged: adds the time it took to *@us, which it does not zero */
+int apple_rtkit_polled_iop_idle(struct apple_rtkit *rtk, unsigned int *us);
 
 /*
  * Send a message to the given endpoint.

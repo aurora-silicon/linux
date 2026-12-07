@@ -210,7 +210,6 @@ mod hw {
 }
 mod object {
     #[derive(Clone)] pub struct Factory;
-    pub struct Objects;
 }
 mod resources {
     use super::*;
@@ -225,12 +224,17 @@ mod resources {
         pub fn renders_unpublished(&self) -> bool { false }
     }
 }
-pub struct Firmware { objects: object::Objects, vms: Arc<vm::Registry>, private_factory: object::Factory }
-pub struct Shared { crashed: std::sync::atomic::AtomicBool, state: Mutex<Option<Firmware>> }
+pub struct Shared { crashed: std::sync::atomic::AtomicBool, vms: Arc<vm::Registry> }
 struct Ids { vm: Sequence }
 struct Sequence(std::sync::atomic::AtomicU64);
 impl Sequence { fn next(&self) -> u64 { self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } }
-pub struct Gpu { shared: std::sync::Arc<Shared>, uat: mmu::Uat, ids: Ids }
+pub struct Gpu {
+    shared: std::sync::Arc<Shared>,
+    uat: mmu::Uat,
+    ids: Ids,
+    private_factory: object::Factory,
+    client_aliases: KVec<vm::ClientAlias>,
+}
 mod vm {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -239,12 +243,11 @@ mod vm {
         pub fn record(&self, e: u32) { self.0.store(e, Ordering::Release); }
         pub fn get(&self) -> u32 { self.0.load(Ordering::Acquire) }
     }
-    struct ClientAlias;
-    impl ClientAlias { fn collect(_o: &object::Objects, _a: &mut KVec<ClientAlias>) -> Result { Ok(()) } }
+    pub(crate) struct ClientAlias;
     __PER_FILE__
     __CODE__
     impl Registry {
-        fn driver_mappings(_vm: &mmu::Vm, _a: KVec<ClientAlias>) -> Result<(KVec<mmu::KernelMapping>, KVec<Range<u64>>)> {
+        fn driver_mappings(_vm: &mmu::Vm, _a: &[ClientAlias]) -> Result<(KVec<mmu::KernelMapping>, KVec<Range<u64>>)> {
             Ok((KVec::new(), KVec::new()))
         }
         fn new_test() -> Arc<Self> {
@@ -259,13 +262,15 @@ mod vm {
         Gpu {
             shared: std::sync::Arc::new(Shared {
                 crashed: Default::default(),
-                state: Mutex::new(Some(Firmware { objects: object::Objects, vms: Registry::new_test(), private_factory: object::Factory })),
+                vms: Registry::new_test(),
             }),
             uat: mmu::Uat { users: Default::default(), on_bind: Default::default() },
             ids: Ids { vm: Sequence(1.into()) },
+            private_factory: object::Factory,
+            client_aliases: KVec::new(),
         }
     }
-    fn registry(g: &Gpu) -> Arc<Registry> { g.shared.state.lock().as_ref().unwrap().vms.clone() }
+    fn registry(g: &Gpu) -> Arc<Registry> { g.shared.vms.clone() }
     fn create(g: &Gpu, file: u64) -> Result<mmu::Vm> {
         queue_share::CURRENT.with(|c| c.set(file as usize));
         new_vm(g, 0..1, file, None)

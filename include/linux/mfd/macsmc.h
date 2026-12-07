@@ -88,7 +88,10 @@ struct apple_smc_wake_reason;
  * @key_count: Number of available SMC keys
  * @first_key: First valid SMC key
  * @last_key: Last valid SMC key
- * @event_handlers: Notifier call chain for events received from SMC
+ * @event_handlers: Notifier call chain for events received from SMC; when
+ *                  non-NULL, the notifier data pointer points to a u64
+ *                  CLOCK_MONOTONIC receive timestamp in nanoseconds (0 for
+ *                  sleep-buffered notifications)
  * @rtk: Pointer to Apple RTKit instance
  * @init_done: Completion for initialization
  * @boot_stage: Current boot stage of SMC
@@ -127,6 +130,9 @@ struct apple_smc {
 	bool sleep_pmvc_info;
 	/* WKTP (1-byte writable) supported: notify SMC on full wake. */
 	bool has_wktp;
+	/* Full-wake WKTP restore deferred across a dark wake; unwind on PM_POST_SUSPEND. */
+	bool wktp_dark_pending;
+	struct notifier_block pm_nb;
 	/* The saved scope's pmVC after ANS, and when it was answered. */
 	bool saved_pmvc_sent;
 	u64 saved_pmvc_at;
@@ -171,6 +177,8 @@ struct apple_smc {
 	ktime_t sleep_entry_boot, sleep_entry_mono;
 	/* MBSW's bits as this SoC numbers them, from the probe. */
 	const struct apple_smc_wake_reason *wake_reasons;
+	/* wake_reasons came from the board's device tree, not a built-in table */
+	bool wake_reasons_described;
 
 	struct completion init_done;
 	enum apple_smc_boot_stage boot_stage;

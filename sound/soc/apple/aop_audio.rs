@@ -826,6 +826,12 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         dev_err!(data.dev, "Unable to enter 'pw1 ' state");
         return e.to_errno();
     }
+    // ALSA does not call close after a failed open: unwind 'pw1 ' after any DMA release.
+    let power = ScopeGuard::new(|| {
+        if data.set_audio_power(POWER_STATE_OFF, 0).is_err() {
+            dev_err!(data.dev, "Unable to restore 'idle' power state");
+        }
+    });
     let mut hwparams = bindings::snd_pcm_hardware {
         info: bindings::SNDRV_PCM_INFO_MMAP
             | bindings::SNDRV_PCM_INFO_MMAP_VALID
@@ -901,6 +907,7 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
         return e.to_errno();
     }
+    power.dismiss();
     data.open_streams.fetch_add(1, Relaxed);
     0
 }
