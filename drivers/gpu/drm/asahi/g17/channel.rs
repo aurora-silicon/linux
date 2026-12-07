@@ -24,6 +24,10 @@ const _: () = assert!(super::telemetry::STATISTICS_RING_RECORDS == STATISTICS_SL
 static CONTROL_PUBLISHED: AtomicU64 = AtomicU64::new(0);
 /// The largest count of published records the firmware is known to have consumed.
 static CONTROL_CONSUMED: AtomicU64 = AtomicU64::new(0);
+/// The latest scheduler release, as the count of records published up to it.
+static RELEASE_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+/// The latest scheduler release the firmware is known to have consumed, counted the same way.
+static RELEASE_CONSUMED: AtomicU64 = AtomicU64::new(0);
 
 /// Firmware progress fences for host identities and storage that the firmware may still
 /// name after their owner let go of them.
@@ -49,6 +53,20 @@ pub(crate) fn control_witnessed() -> u64 {
     CONTROL_CONSUMED.load(Ordering::Acquire)
 }
 
+/// The latest scheduler release the firmware is known to have consumed, as a record count
+/// like [`control_published`]. The release carries what the older firmware's DestroyContext
+/// does (a context page and its bytes 0, 1, 4 and 0x23, here 0x26), and that command also
+/// flushes the firmware data cache (`flush_fw_cache` in `gpu.rs`). Once this exceeds the
+/// fence of returned firmware-cached storage, a flush ran after the firmware last named it.
+pub(crate) fn release_witnessed() -> u64 {
+    RELEASE_CONSUMED.load(Ordering::Acquire)
+}
+
+/// The record just published is a scheduler release. Call under the device mutex.
+pub(crate) fn published_release() {
+    RELEASE_PUBLISHED.store(CONTROL_PUBLISHED.load(Ordering::Acquire), Ordering::Release);
+}
+
 /// Records how far the firmware consumed the control ring. Call under the device mutex,
 /// which also serializes publication, with cursors read after any publication by the caller.
 /// A restarted firmware has nothing pending, so everything published so far counts.
@@ -59,6 +77,10 @@ pub(crate) fn observe_control(consumer: u32, producer: u32) {
     let pending = u64::from(producer.wrapping_sub(consumer) & (DEVICE_CONTROL_SLOTS - 1));
     let consumed = CONTROL_PUBLISHED.load(Ordering::Acquire).saturating_sub(pending);
     CONTROL_CONSUMED.fetch_max(consumed, Ordering::AcqRel);
+    let release = RELEASE_PUBLISHED.load(Ordering::Acquire);
+    if release <= consumed {
+        RELEASE_CONSUMED.fetch_max(release, Ordering::AcqRel);
+    }
 }
 
 /// Firmware rings whose contents do not affect host scheduling.
@@ -408,6 +430,17 @@ impl Events {
             return Err(EIO);
         }
         Ok(consumer != producer)
+    }
+
+    /// The consumer and producer cursors of `role`'s event ring, for a timeout report.
+    pub(crate) fn cursors(init: &InitData, role: Role) -> Result<[u32; 2]> {
+        let state = status::EVENT_STATE as usize;
+        fence(Ordering::Acquire);
+        Ok([
+            init.status_word(role, state)?.load(Ordering::Relaxed),
+            init.status_word(role, state + RX_PRODUCER_OFFSET)?
+                .load(Ordering::Relaxed),
+        ])
     }
 
     pub(crate) fn new(role: Role, graph: super::fw::variant::InitGraph) -> Self {

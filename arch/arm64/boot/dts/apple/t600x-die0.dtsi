@@ -54,7 +54,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart1: iommu@285810000 {
@@ -64,7 +64,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane_dart2: iommu@285820000 {
@@ -74,7 +74,7 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys_cpu>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	ane: ane@285c04000 {
@@ -86,8 +86,10 @@
 		interrupt-names = "ane";
 		iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;
 		power-domains = <&ps_ane_sys_cpu>, <&ps_ane_set1>,
-			<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>;
-		status = "disabled";
+			<&ps_ane_set2>, <&ps_ane_set3>, <&ps_ane_set4>,
+			<&ps_pms_sram>;
+		apple,performance-controller = <&pmp_report>;
+		status = "okay";
 	};
 
 	clvr_spmi0: spmi@28e501100 {
@@ -149,7 +151,9 @@
 
 	pmp_report: pmp_report@28e3c0000 {
 		compatible = "apple,t6000-pmp-v2-report";
-		reg = <0x2 0x8e3c0000 0x0 0x20000>;
+		reg = <0x2 0x8e3c0000 0x0 0x20000>,
+		      <0x2 0x85868000 0x0 0x4000>;
+		reg-names = "report", "ane-dvfs";
 		power-domains = <&ps_pms_sram>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -568,6 +572,14 @@
 		las {
 			compatible = "apple,t6000-aop-las", "apple,aop-las";
 		};
+
+		aop_accel: accel {
+			compatible = "apple,t6000-aop-accel", "apple,aop-accel";
+		};
+
+		aop_gyro: gyro {
+			compatible = "apple,t6000-aop-gyro", "apple,aop-gyro";
+		};
 	};
 
 	disp0_dart: iommu@38b304000 {
@@ -659,6 +671,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 0 0x0 0x0 0x0 0xfc000000>;
+		apple,hdcp-channels = <5 6>;
 
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x3 0x8bc00000 0x0 0x4000>,

@@ -8,6 +8,7 @@ static int hci_resume_sync(struct hci_dev *h)
 		hci_cmd_timeout(&h->cmd_timer.work);
 	return resume_error;
 }
+#define bcm4377_hci_close(h) ({int _r; in_close++; _r=(bcm4377_hci_close)(h); in_close--; _r;})
 static int hci_dev_close_sync(struct hci_dev *h) {assert(req_locked);h->flags&=~HCI_UP;return bcm4377_hci_close(h);}
 static int hci_dev_open_sync(struct hci_dev *h) {assert(req_locked);int e=bcm4377_hci_open(h);if(!e)e=bcm4377_hci_post_init(h);if(!e)h->flags|=HCI_UP;return e;}
 static void deliver_work(struct bcm4377_data *b) {if(b->resume_work.queued){b->resume_work.queued=0;bcm4377_resume_recovery_work(&b->resume_work);}}
@@ -334,6 +335,43 @@ int main(int argc,char **argv) {
 		assert(!b.power_lost_work.queued && reset_count == 1 && locked_resets == 1);
 		assert(hci_resumes == 1 && quiesces == 2 && b.quiesced && !warnings);
 		assert(!b.needs_reset && !b.reset_with_pci_lock && (h.flags & HCI_UP));
+		break;
+	case 63:
+		/* Closed HCI quiesces once, re-asserts QUIESCE on consecutive retained
+		 * sleeps without UNQUIESCE on resume, and unquiesces on subsequent open. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		req_locked = false;
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 1 && !unquiesces);
+		resume_cycle(&dev);
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 2 && !unquiesces);
+		resume_cycle(&dev);
+		assert(b.hci_quiesced && !b.quiesced && quiesces == 3 && !unquiesces);
+		req_locked = true;
+		assert(!hci_dev_open_sync(&h));
+		req_locked = false;
+		assert(!b.hci_quiesced && unquiesces == 1 && !b.needs_reset);
+		break;
+	case 64:
+		/* Closed HCI open fails closed with -ENODEV when MMIO is absent. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		pci_command = 0;
+		assert(bcm4377_hci_open(&h) == -ENODEV);
+		req_locked = false;
+		assert(!b.hci_quiesced && b.needs_reset && !unquiesces);
+		break;
+	case 65:
+		/* Firmware power-loss resume clears hci_quiesced alongside quiesced. */
+		req_locked = true;
+		assert(!hci_dev_close_sync(&h));
+		req_locked = false;
+		assert(b.hci_quiesced && quiesces == 1);
+		assert(!bcm4377_suspend(&dev));
+		assert(b.hci_quiesced && b.quiesced && quiesces == 2);
+		firmware_resume = true;
+		assert(!bcm4377_resume(&dev));
+		assert(!b.hci_quiesced && !b.quiesced && b.needs_reset && !unquiesces);
 		break;
  default:abort();
  }

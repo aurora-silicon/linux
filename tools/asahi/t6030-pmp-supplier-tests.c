@@ -59,6 +59,8 @@ struct gate_soc {
 };
 struct apple_pmp_report_offsets {
 	unsigned int status, actual, tgt_read, tgt_write;
+	unsigned int fast_die, fast_die_lanes, update, dvfs_first, dvfs_count;
+	bool fast_die_wide;
 	bool starts_pmp, devices_ordered;
 	/* Request deferral (T8112 only): T6030 never sets it. */
 	bool defer_requests;

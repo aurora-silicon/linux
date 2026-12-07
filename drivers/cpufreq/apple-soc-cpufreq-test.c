@@ -192,8 +192,11 @@ struct cft_layout {
 static const struct cft_layout cft_layouts[] = {
 	{ "apple,s5l8960x-cluster-cpufreq", GENMASK(24, 22), GENMASK(5, 3), 0, 7, false },
 	{ "apple,t8103-cluster-cpufreq", GENMASK(4, 0), GENMASK(7, 4), 0, 15, true },
+	{ "apple,t6030-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
+	{ "apple,t6031-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
+	{ "apple,t8122-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 1, 31, false },
 	{ "apple,t8112-cluster-cpufreq", GENMASK(4, 0), GENMASK(9, 5), 0, 31, false },
-	{ "apple,t8132-cluster-cpufreq", GENMASK(4, 0), 0, 0, 31, false },
+	{ "apple,t8132-cluster-cpufreq", GENMASK(4, 0), 0, 1, 31, false },
 	{ "apple,cluster-cpufreq", GENMASK(4, 0), 0, 0, 15, false },
 	{ "apple,t8140-cluster-cpufreq", GENMASK(4, 0), 0, 1, 31, false },
 	{ "apple,t6050-cluster-cpufreq", GENMASK(4, 0), 0, 0, 31, false },
@@ -273,6 +276,23 @@ static void cft_test_layout_invariants(struct kunit *test)
 		if (info->verify_transition)
 			KUNIT_EXPECT_EQ_MSG(test, info->ps1_mask, APPLE_DVFS_CMD_PS1,
 					    "%s", id->compatible);
+		if (info->pstate_alias_from || info->pstate_alias_to) {
+			KUNIT_EXPECT_GE_MSG(test, info->pstate_alias_from,
+					    info->min_pstate, "%s",
+					    id->compatible);
+			KUNIT_EXPECT_LE_MSG(test, info->pstate_alias_from,
+					    info->max_pstate, "%s",
+					    id->compatible);
+			KUNIT_EXPECT_GE_MSG(test, info->pstate_alias_to,
+					    info->min_pstate, "%s",
+					    id->compatible);
+			KUNIT_EXPECT_LE_MSG(test, info->pstate_alias_to,
+					    info->max_pstate, "%s",
+					    id->compatible);
+			KUNIT_EXPECT_NE_MSG(test, info->pstate_alias_from,
+					    info->pstate_alias_to, "%s",
+					    id->compatible);
+		}
 	}
 }
 
@@ -1414,6 +1434,159 @@ static void cft_test_lazy_policy_limits_and_handoff(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->policy->cur, 1800000U);
 }
 
+static void cft_test_t6030_lazy_fast_switch(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t6030_info, 1);
+	unsigned int freq;
+
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t6030-cluster-cpufreq"),
+			    &soc_t6030_info);
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t6031-cluster-cpufreq"),
+			    &soc_t6031_info);
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t8122-cluster-cpufreq"),
+			    &soc_t6030_info);
+	KUNIT_EXPECT_TRUE(test, soc_t6030_info.verify_transition);
+	KUNIT_EXPECT_EQ(test, soc_t6030_info.transition_timeout_us, 2000U);
+	KUNIT_EXPECT_TRUE(test, soc_t6031_info.verify_transition);
+	KUNIT_EXPECT_EQ(test, soc_t6031_info.transition_timeout_us, 2000U);
+	KUNIT_EXPECT_EQ(test, soc_t6031_info.pstate_alias_from, 1U);
+	KUNIT_EXPECT_EQ(test, soc_t6031_info.pstate_alias_to, 2U);
+
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 3000000U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 15ULL);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 15U);
+}
+
+/*
+ * T6031 Everest's OPP table starts at P-state 2 because hardware P-state 1 is
+ * a dummy clone of P-state 2, while Sawtooth has OPP 1 directly. Inheriting
+ * PS1 = 1 at init must preserve the policy on Everest while unknown states and
+ * non-aliased SoCs still fail closed with -ERANGE.
+ */
+static void cft_test_t6031_inherited_pstate_alias(struct kunit *test)
+{
+	struct cpufreq_frequency_table everest[] = {
+		{ .driver_data = 2, .frequency = 1092000 },
+		{ .driver_data = 3, .frequency = 1284000 },
+		{ .driver_data = 21, .frequency = 4056000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table sawtooth[] = {
+		{ .driver_data = 1, .frequency = 744000 },
+		{ .driver_data = 2, .frequency = 1056000 },
+		{ .driver_data = 6, .frequency = 2748000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table no_target[] = {
+		{ .driver_data = 3, .frequency = 1284000 },
+		{ .driver_data = 21, .frequency = 4056000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cft_ctx *ctx = cft_setup(test, &soc_t6031_info, 1);
+	unsigned int cur_freq = 0, expected = 0, freq;
+	int ret;
+
+	ctx->policy->freq_table = everest;
+
+	/* Inherited PS1 = 1 on T6031 Everest maps to OPP 2 without touching CMD. */
+	cft_set_cmd(ctx->regs, 1);
+	ret = apple_soc_cpufreq_init_state(&soc_t6031_info, everest,
+					   ctx->priv->reg_base,
+					   ctx->priv->cpu_dev,
+					   &cur_freq, &expected);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, cur_freq, 1092000U);
+	KUNIT_EXPECT_EQ(test, expected, 1U);
+	KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), 1ULL);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_pstate_freq(ctx->policy, 1),
+			1092000U);
+
+	/* First lazy transition from inherited PS1 = 1 to OPP 2 succeeds. */
+	ctx->policy->cur = cur_freq;
+	ctx->priv->expected_pstate = expected;
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 0, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 1092000U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 2ULL);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 2U);
+
+	/* Direct OPP matches on T6031 Everest. */
+	cft_set_cmd(ctx->regs, 2);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_init_state(&soc_t6031_info,
+							   everest,
+							   ctx->priv->reg_base,
+							   ctx->priv->cpu_dev,
+							   &cur_freq, &expected), 0);
+	KUNIT_EXPECT_EQ(test, cur_freq, 1092000U);
+	KUNIT_EXPECT_EQ(test, expected, 2U);
+
+	cft_set_cmd(ctx->regs, 21);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_init_state(&soc_t6031_info,
+							   everest,
+							   ctx->priv->reg_base,
+							   ctx->priv->cpu_dev,
+							   &cur_freq, &expected), 0);
+	KUNIT_EXPECT_EQ(test, cur_freq, 4056000U);
+	KUNIT_EXPECT_EQ(test, expected, 21U);
+
+	/* Unknown states and tables missing the alias target still fail closed. */
+	cft_set_cmd(ctx->regs, 0);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_init_state(&soc_t6031_info,
+							   everest,
+							   ctx->priv->reg_base,
+							   ctx->priv->cpu_dev,
+							   &cur_freq, &expected), -ERANGE);
+	cft_set_cmd(ctx->regs, 22);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_init_state(&soc_t6031_info,
+							   everest,
+							   ctx->priv->reg_base,
+							   ctx->priv->cpu_dev,
+							   &cur_freq, &expected), -ERANGE);
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_init_state(&soc_t6031_info,
+							   no_target,
+							   ctx->priv->reg_base,
+							   ctx->priv->cpu_dev,
+							   &cur_freq, &expected), -ERANGE);
+
+	/* Sawtooth has OPP 1 directly; exact match takes precedence over alias. */
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_init_state(&soc_t6031_info,
+							   sawtooth,
+							   ctx->priv->reg_base,
+							   ctx->priv->cpu_dev,
+							   &cur_freq, &expected), 0);
+	KUNIT_EXPECT_EQ(test, cur_freq, 744000U);
+	KUNIT_EXPECT_EQ(test, expected, 1U);
+
+	/* Non-aliased SoCs (T6030 / T8122) still reject PS1 = 1 when OPP 1 is absent. */
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_init_state(&soc_t6030_info,
+							   everest,
+							   ctx->priv->reg_base,
+							   ctx->priv->cpu_dev,
+							   &cur_freq, &expected), -ERANGE);
+}
+
+static void cft_test_t8132_lazy_fast_switch(struct kunit *test)
+{
+	struct cft_ctx *ctx = cft_setup(test, &soc_t8132_info, 1);
+	unsigned int freq;
+
+	KUNIT_EXPECT_PTR_EQ(test, cft_match("apple,t8132-cluster-cpufreq"),
+			    &soc_t8132_info);
+	KUNIT_EXPECT_TRUE(test, soc_t8132_info.verify_transition);
+	KUNIT_EXPECT_TRUE(test, soc_t8132_info.needs_thermal_owner);
+	KUNIT_EXPECT_EQ(test, soc_t8132_info.transition_timeout_us, 2000U);
+
+	cft_set_cmd(ctx->regs, 1);
+	KUNIT_EXPECT_TRUE(test, cft_lazy_request(ctx, 4, &freq));
+	KUNIT_EXPECT_EQ(test, freq, 3000000U);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)), 15ULL);
+	KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, 15U);
+}
+
 static void cft_test_t8142_lazy_fast_switch(struct kunit *test)
 {
 	struct cft_ctx *ctx = cft_setup(test, &soc_t8142_info, 1);
@@ -2344,6 +2517,9 @@ static void cft_test_park_debugfs(struct kunit *test)
 
 static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_lazy_policy_limits_and_handoff),
+	KUNIT_CASE(cft_test_t6030_lazy_fast_switch),
+	KUNIT_CASE(cft_test_t6031_inherited_pstate_alias),
+	KUNIT_CASE(cft_test_t8132_lazy_fast_switch),
 	KUNIT_CASE(cft_test_t8142_lazy_fast_switch),
 	KUNIT_CASE_PARAM(cft_test_layout, cft_layout_gen_params),
 	KUNIT_CASE(cft_test_layout_invariants),
@@ -2581,6 +2757,7 @@ static void cft_test_get_parked(struct kunit *test)
 {
 	static const struct apple_soc_cpufreq_info *const park_socs[] = {
 		&soc_t6050_info,
+		&soc_t8132_info,
 		&soc_t8142_info,
 	};
 	unsigned int cpu = cpumask_first(cpu_online_mask);

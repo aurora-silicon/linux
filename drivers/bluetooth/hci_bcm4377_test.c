@@ -402,6 +402,34 @@ static void bcm4377_read_rom_ready_cold_rom_test(struct kunit *test)
 			bcm4377->hw->bar0_window1);
 }
 
+static void bcm4377_clamp_acl_mtu_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct hci_dev *hdev;
+
+	hdev = kunit_kzalloc(test, sizeof(*hdev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, hdev);
+	hci_set_drvdata(hdev, ctx->bcm4377);
+
+	hdev->acl_mtu = 2586;
+	hdev->le_mtu = 251;
+	bcm4377_clamp_acl_mtu(hdev);
+	KUNIT_EXPECT_EQ(test, hdev->acl_mtu, 2586);
+	KUNIT_EXPECT_EQ(test, hdev->le_mtu, 251);
+
+	hdev->acl_mtu = BCM4377_MAX_ACL_SIZE;
+	hdev->le_mtu = BCM4377_MAX_ACL_SIZE;
+	bcm4377_clamp_acl_mtu(hdev);
+	KUNIT_EXPECT_EQ(test, hdev->acl_mtu, BCM4377_MAX_ACL_SIZE);
+	KUNIT_EXPECT_EQ(test, hdev->le_mtu, BCM4377_MAX_ACL_SIZE);
+
+	hdev->acl_mtu = BCM4377_MAX_ACL_SIZE + 1;
+	hdev->le_mtu = 8192;
+	bcm4377_clamp_acl_mtu(hdev);
+	KUNIT_EXPECT_EQ(test, hdev->acl_mtu, BCM4377_MAX_ACL_SIZE);
+	KUNIT_EXPECT_EQ(test, hdev->le_mtu, BCM4377_MAX_ACL_SIZE);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -413,6 +441,7 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_resume_mmio_disabled_skips_bar0_test),
 	KUNIT_CASE(bcm4377_read_rom_ready_guards_bar2_test),
 	KUNIT_CASE(bcm4377_read_rom_ready_cold_rom_test),
+	KUNIT_CASE(bcm4377_clamp_acl_mtu_test),
 	{}
 };
 
