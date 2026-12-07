@@ -963,7 +963,26 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	if (ret)
 		return ret;
 
-	return apple_sleep_alloc_books(s);
+	ret = apple_sleep_alloc_books(s);
+	if (ret)
+		return ret;
+
+	/*
+	 * The AP pins' controller stays powered through the noirq phase: SEP answers its sleep
+	 * request only with the GPIO domain on, and the commit lowers it.
+	 */
+	np = of_parse_phandle(s->dev->of_node, "apple,pinctrl", 0);
+	if (np) {
+		struct platform_device *pctl = of_find_device_by_node(np);
+
+		if (pctl) {
+			dev_pm_syscore_device(&pctl->dev, true);
+			put_device(&pctl->dev);
+		}
+		of_node_put(np);
+	}
+
+	return 0;
 }
 
 /* @secs from now. Core wdt_wd1 saves WD1 at .begin and restores it at .end. */
