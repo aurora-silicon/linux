@@ -1765,9 +1765,10 @@ static void ave_t8132_25g83_build(struct kunit *test)
 }
 
 /*
- * The M4 Max with the 27.2 stub: its segment sizes select the 27.2 build's
- * own start (device 25, handshake type 25) and the 26B123 layout; 25G83
- * keeps device 27. A near miss, the M4's 27.2 sizes, stays refused.
+ * The M4 Max and the M4 Pro with the 27.2 stub: their segment sizes select
+ * the 27.2 builds' own start (device 25, handshake type 25) and the 26B123
+ * layout; 25G83 keeps device 27. The M4 Pro's 27.2 sizes are the M4's too;
+ * the build's TEXT CRC tells them apart, so the M4's image stays refused.
  */
 static void ave_t6041_26b123_build(struct kunit *test)
 {
@@ -1779,10 +1780,9 @@ static void ave_t6041_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6041, 0x14c000, 0x12c000),
 			    &ave_t6041);
 	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6041, 0x154000, 0x130000), n);
-	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6041, 0x154000, 0x12c000),
-			    &ave_t6041);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6041, 0x154000, 0x12c000), n);
 	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t6041, 0x154000, 0x12c000));
-	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x154000, 0x12c000));
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x154000, 0x12c000));
 	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x14c000, 0x130000));
 	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x154000, 0x130000));
 	KUNIT_EXPECT_NULL(test, n->next_build);
@@ -1799,10 +1799,17 @@ static void ave_t6041_26b123_build(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, n->mbox_idle, 0U);
 	KUNIT_EXPECT_FALSE(test, n->restore_data_first);
 	KUNIT_EXPECT_EQ(test, n->text_link_cell, 0U);
-	KUNIT_ASSERT_EQ(test, n->build_count, 1U);
+	KUNIT_ASSERT_EQ(test, n->build_count, 2U);
 	KUNIT_EXPECT_EQ(test, n->builds[0].text_boot_word, 0x4224U);
 	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, AVE_FW_TEXT_CRC_T6041_26B123);
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(n->builds[0].text_crc), &ave_layout_26b123);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_size, 0x154000U);
+	KUNIT_EXPECT_EQ(test, n->builds[1].data_size, 0x12c000U);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_boot_word, 0x4224U);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_crc, AVE_FW_TEXT_CRC_T6040_26B123);
+	KUNIT_EXPECT_NE(test, n->builds[1].text_crc, AVE_FW_TEXT_CRC_T8132_26B123);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6040_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(n->builds[1].text_crc), &ave_layout_26b123);
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6041_25G83),
 			    &ave_layout_9003_78_0);
 }

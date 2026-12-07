@@ -342,6 +342,8 @@ static const struct ave_mctf_layout ave_mctf_layouts[] = {
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6030_26B123, 0, true),
 	/* M4 Max (T6041), macOS 27.2 (26B123): not yet tested on hardware */
 	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6041_26B123, 12, false),
+	/* M4 Pro (T6040), macOS 27.2 (26B123): not yet tested on hardware */
+	AVE_MCTF_26B123(AVE_FW_TEXT_CRC_T6040_26B123, 12, false),
 };
 
 const struct ave_mctf_layout *ave_mctf_layout_for_crc(u32 text_crc)
