@@ -224,7 +224,7 @@ struct apple_isp {
 	struct vb2_queue vbq;
 	struct vb2_queue *active_vbq;
 	unsigned long state;
-	void *exposure_priority, *power_line_frequency;
+	void *exposure_priority, *power_line_frequency, *face_detect;
 	bool ipc_failed;
 	int fw_state;
 	u64 buffer_tag;

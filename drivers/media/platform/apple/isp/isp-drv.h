@@ -435,6 +435,7 @@ struct apple_isp {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure_priority;
 	struct v4l2_ctrl *power_line_frequency;
+	struct v4l2_ctrl *face_detect;
 	/* read-only exposure report of the last frame, NULL without one */
 	struct v4l2_ctrl *gain;
 	struct v4l2_ctrl *exposure;
@@ -573,6 +574,8 @@ struct apple_isp {
 	 */
 	bool ane_untested;
 	bool ane_failed;
+	/* Face detection was enabled for this stream and starts with it. */
+	bool face_detection;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;

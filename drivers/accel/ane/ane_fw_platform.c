@@ -517,6 +517,11 @@ static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp0 DAPF: 0x509660000..0x509660003. */		\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	/* The camera spill DSID macOS grants on the J616s and T8142. */	\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\
