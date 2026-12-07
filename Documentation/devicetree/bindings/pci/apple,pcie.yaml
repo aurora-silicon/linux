@@ -277,6 +277,13 @@ patternProperties:
           pwren-gpios may be left untrained; the OS then trains it first and
           adopts it the same way.
 
+      apple,no-refclk-gating:
+        type: boolean
+        description:
+          Do not enable dynamic REFCLK gating on this root port. Set when the
+          endpoint requires a continuously running reference clock (matching
+          the ADT no-refclk-gating property).
+
       apple,tunable:
         $ref: '#/$defs/tunable'
         description: Initialization tuples relative to this port's registers.
@@ -752,7 +759,7 @@ allOf:
                     properties:
                       reg:
                         minItems: 10
-                        maxItems: 18
+                        maxItems: 19
                       reg-names:
                         minItems: 10
                         items:
@@ -774,6 +781,7 @@ allOf:
                           - const: phy-ip
                           - const: intr2axi0
                           - const: intr2axi1
+                          - const: phy-block
                   else:
                     if:
                       properties:

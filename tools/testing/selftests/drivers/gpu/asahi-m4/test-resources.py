@@ -41,12 +41,12 @@ extern crate self as kernel;
 #[derive(Copy,Clone,Debug,Eq,PartialEq)] pub struct Error(i32);
 pub const EINVAL:Error=Error(22); pub const EAGAIN:Error=Error(11); pub const E2BIG:Error=Error(7);
 pub const EBUSY:Error=Error(16); pub const EOVERFLOW:Error=Error(75); pub const EIO:Error=Error(5);
-pub const ENOMEM:Error=Error(12);
+pub const ENOMEM:Error=Error(12); pub const ENOSPC:Error=Error(28);
 pub const ETIMEDOUT:Error=Error(110);pub const ERESTARTSYS:Error=Error(512);
 pub const GFP_KERNEL:u32=0;
 pub type Result<T=()> = std::result::Result<T,Error>;
 macro_rules! init { ($($tt:tt)*) => { $($tt)* }; }
-pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ETIMEDOUT,ERESTARTSYS};}
+pub mod prelude {pub use crate::{Result,KVec,KBox,GFP_KERNEL,EINVAL,EAGAIN,E2BIG,EBUSY,EOVERFLOW,EIO,ENOMEM,ENOSPC,ETIMEDOUT,ERESTARTSYS};}
 std::thread_local!{
     pub static FAIL_KBOX_UNINIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub static FAIL_KVEC_RESERVE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
@@ -66,6 +66,11 @@ impl<T>KBox<T>{
         b.0.write(x);
         // SAFETY: `write` just initialized `b.0`.
         Self(unsafe{Box::from_raw(Box::into_raw(b.0).cast::<T>())})
+    }
+}
+impl<T>KBox<core::mem::MaybeUninit<T>>{
+    pub unsafe fn assume_init(self)->KBox<T>{
+        KBox(unsafe{Box::from_raw(Box::into_raw(self.0).cast::<T>())})
     }
 }
 impl<T>std::ops::Deref for KBox<T>{type Target=T;fn deref(&self)->&T{&self.0}}
@@ -137,6 +142,8 @@ pub mod sync {
         pub fn write(self,v:T)->InitUniqueArc<T>{InitUniqueArc(v)}
     }
     impl<T>From<InitUniqueArc<T>>for Arc<T>{fn from(v:InitUniqueArc<T>)->Self{Self{inner:std::sync::Arc::new(v.0)}}}
+    pub struct SetOnce<T>(std::sync::OnceLock<T>);
+    impl<T>SetOnce<T>{pub fn new()->Self{Self(std::sync::OnceLock::new())}pub fn as_ref(&self)->Option<&T>{self.0.get()}pub fn populate(&self,v:T)->bool{self.0.set(v).is_ok()}}
     pub mod aref {pub struct ARef<T>(T);impl From<&crate::device::Device>for ARef<crate::device::Device>{fn from(v:&crate::device::Device)->Self{Self(v.clone())}}}
 }
 pub mod mmu {
@@ -146,6 +153,9 @@ pub mod mmu {
     impl Drop for VmBind{fn drop(&mut self){use std::sync::atomic::Ordering;assert_eq!(self.live.load(Ordering::Acquire),1);self.released.store(true,Ordering::Release);}}
 }
 pub mod cleanup {pub struct Deferred<T>(T);impl<T>Deferred<T>{pub fn new(v:T)->crate::Result<Self>{Ok(Self(v))}}impl<T>std::ops::Deref for Deferred<T>{type Target=T;fn deref(&self)->&T{&self.0}}}
+pub mod memacct {
+    __HEADROOM__
+}
 pub mod device {#[derive(Clone)]pub struct Device;impl AsRef<Device> for Device {fn as_ref(&self)->&Device{self}}}
 pub mod driver {pub struct AsahiDrmDevice(pub crate::device::Device);impl AsRef<crate::device::Device>for AsahiDrmDevice{fn as_ref(&self)->&crate::device::Device{&self.0}}}
 pub mod g16 {
@@ -164,6 +174,7 @@ pub mod g16 {
         impl FwObject{
             pub fn view(o:&Arc<Self>,offset:usize,size:usize)->Result<Arc<Self>>{Arc::new(Self{class:o.class,client_leaf:None,va:o.va+offset as u64,gva:None,lower_gva:None,lower_leaf:None,size,mapped:o.mapped,offset:o.offset+offset,data:o.data.clone(),fills:std::sync::Mutex::new(Vec::new()),fail_fill:std::sync::atomic::AtomicBool::new(false),write_bytes:std::sync::atomic::AtomicUsize::new(0),reads:std::sync::atomic::AtomicUsize::new(0)},0)}
             pub fn write(&self,o:usize,b:&[u8])->Result{self.write_bytes.fetch_add(b.len(),std::sync::atomic::Ordering::Relaxed);let mut d=self.data.lock().unwrap();d[self.offset+o..self.offset+o+b.len()].copy_from_slice(b);Ok(())}
+            pub fn sync_for_cpu(&self,_o:usize,_n:usize)->Result{Ok(())}
             pub fn fill(&self,o:usize,v:u8,n:usize)->Result{if self.fail_fill.swap(false,std::sync::atomic::Ordering::Relaxed){return Err(EIO);}self.fills.lock().unwrap().push((o,n));let mut d=self.data.lock().unwrap();d[self.offset+o..self.offset+o+n].fill(v);Ok(())}
             pub fn w32(&self,o:usize,v:u32)->Result{self.write(o,&v.to_le_bytes())}
             pub fn w64(&self,o:usize,v:u64)->Result{self.write(o,&v.to_le_bytes())}
@@ -187,6 +198,7 @@ pub mod g16 {
         }
         impl Factory{
             pub fn objects(&self,_:&super::vm::MockVm)->Objects{Objects::new()}
+            pub fn objects_into(&self,vm:&super::vm::MockVm,dst:&mut core::mem::MaybeUninit<Objects>){dst.write(self.objects(vm));}
             pub fn fw_objects(&self)->Objects{Objects::new()}
             pub fn persistent_objects(&self)->Objects{
                 if let Some(w)=NEXT_PERSISTENT_WINDOW.with(|nw|nw.borrow_mut().take()){
@@ -408,7 +420,18 @@ pub mod g16 {
         use crate::sync::{Arc,UniqueArc};
         use super::object::{Factory,FwObject,Objects};
         __RENDER_PB_POOLS__
+        __UMA_POOL_TYPES__
+        impl UmaPoolState {
+            pub(crate) fn new(pool_va: u64, pieces: UmaPieces) -> Result<Arc<Self>> {
+                Arc::new(Self {
+                    pool_va,
+                    backed: AtomicU32::new(super::pools::uma_shrink::FULL_PAGES),
+                    pieces: crate::sync::Mutex::new(pieces),
+                }, 0)
+            }
+        }
         use super::slots::Placement;
+        use super::engine;
         __SHARED_COMPUTE_UMA__
         __COMPUTE_UMA_OCCUPANCY__
         pub struct PassDirty<'a>{pub tpc:&'a AtomicU64,pub tilemap:&'a AtomicU64,pub tilemap_last:&'a AtomicU64,pub tilemap_clean:&'a AtomicU64,pub heap:&'a AtomicU64}
@@ -489,12 +512,13 @@ pub mod g16 {
 
         pub(crate) mod reservations {
             use super::{ComputeArena as ComputeUnitSet, PoolExtArena, RenderArena};
+            use core::sync::atomic::AtomicU64;
             pub(crate) struct SharedComputeUma;
             use crate::{
                 device::Device,
                 driver::AsahiDrmDevice,
                 g16::{budget::Budget, object::Factory, pools::{PbEpoch, Pools}, slots::Slots, vm::{MockVm, VmState}},
-                sync::{Arc, CondVar, Mutex},
+                sync::{Arc, CondVar, Mutex, SetOnce},
                 EINVAL, KVec, Result,
             };
             use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -531,6 +555,7 @@ pub mod g16 {
                 standby_available: CondVar,
                 closed: AtomicBool,
                 active_render_passes: AtomicU32,
+                render_idle_since_ns: AtomicU64,
                 shared: Arc<Shared>,
             }
             impl Standby {
@@ -550,6 +575,7 @@ pub mod g16 {
                         standby_available: CondVar::new(),
                         closed: AtomicBool::new(false),
                         active_render_passes: AtomicU32::new(0),
+                        render_idle_since_ns: AtomicU64::new(0),
                         shared,
                     }
                 }
@@ -602,6 +628,7 @@ pub mod g16 {
                     standby_available: CondVar::new(),
                     closed: AtomicBool::new(false),
                     active_render_passes: AtomicU32::new(credits),
+                    render_idle_since_ns: AtomicU64::new(0),
                     shared: shared.clone(),
                 }, 0).unwrap();
                 let (vm, released) = MockVm::tracked(cache.clone());
@@ -639,7 +666,11 @@ pub mod g16 {
                     render_scs: false,
                     render_ext: [],
                     pb_heap_ext: [],
-                    pb_ext: [Some(Arc::new(PoolExtArena, 0).unwrap())],
+                    pb_ext: [{
+                        let ext = SetOnce::new();
+                        ext.populate(Arc::new(PoolExtArena, 0).unwrap());
+                        ext
+                    }],
                 };
                 (firmware, cache, vm, epoch, released, prepared)
             }
@@ -701,7 +732,7 @@ pub mod g16 {
                 assert_eq!(Arc::strong_count(&old_epoch), 1, "vm_last released the displaced epoch");
                 assert_eq!(fw.pools.quarantined_mask(), 1 << 1);
                 assert_eq!(Arc::strong_count(&aborted), 2);
-                assert!(retained.pb_ext[0].is_some(), "retained job still owns its arena");
+                assert!(retained.pb_ext[0].as_ref().is_some(), "retained job still owns its arena");
                 drop(old_epoch);
                 drop(aborted);
                 drop(vm);
@@ -709,15 +740,94 @@ pub mod g16 {
                 drop(retained);
                 assert_eq!(cache.active_render_passes.load(Ordering::Acquire), 0);
             }
+
+            #[test]
+            fn standby_depth_64_retains_without_churn_and_trims_above_ceiling() {
+                assert_eq!(SPARE_EPOCHS, 64);
+                let shared = Arc::new(Shared::default(), 0).unwrap();
+                let cache = Arc::new(Cache::test_new(shared), 0).unwrap();
+                let budget = crate::g16::budget::Budget::new().unwrap();
+                let vm = crate::resources::vm(340);
+                let mut allocs = 0usize;
+                let prepare_one = |allocs: &mut usize| {
+                    let deficit = {
+                        let s = cache.standby.lock();
+                        s.compat_deficit(512, 1)
+                            .max((s.reserved as usize + 1).saturating_sub(s.epochs.len()))
+                    };
+                    if deficit != 0 {
+                        let mut res = crate::g16::budget::Budget::reserve(&budget, deficit as u32)
+                            .unwrap();
+                        let mut s = cache.standby.lock();
+                        for _ in 0..deficit {
+                            let epoch = PbEpoch::new_for(
+                                &Factory,
+                                &vm,
+                                res.take().unwrap(),
+                                Some(512),
+                            )
+                            .unwrap();
+                            s.epochs.push(epoch, 0).unwrap();
+                            *allocs += 1;
+                        }
+                    }
+                    cache.standby.lock().add_reserved(512, 1);
+                };
+
+                // Ramp to depth 64: allocates 64 standby epochs once.
+                for _ in 0..64 {
+                    prepare_one(&mut allocs);
+                }
+                assert_eq!(allocs, 64);
+                assert_eq!(cache.standby.lock().epochs.len(), 64);
+                assert_eq!(cache.standby.lock().reserved, 64);
+
+                // Steady-state d=64 commit_render + prepare loop: zero evictions, zero reallocs.
+                for _ in 0..128 {
+                    cache.release_reserved(1, 512);
+                    assert_eq!(cache.standby.lock().epochs.len(), 64);
+                    prepare_one(&mut allocs);
+                }
+                assert_eq!(allocs, 64);
+                assert_eq!(cache.standby.lock().epochs.len(), 64);
+
+                // Burst above 64 (to 72) allocates 8 more, and draining trims back to SPARE_EPOCHS.
+                for _ in 0..8 {
+                    prepare_one(&mut allocs);
+                }
+                assert_eq!(allocs, 72);
+                assert_eq!(cache.standby.lock().epochs.len(), 72);
+                cache.release_reserved(72, 512);
+                assert_eq!(cache.standby.lock().reserved, 0);
+                assert_eq!(cache.standby.lock().epochs.len(), SPARE_EPOCHS);
+
+                // Closing the VM drains all unreserved standby epochs immediately on next release.
+                cache.standby.lock().add_reserved(512, 1);
+                cache.closed.store(true, Ordering::Release);
+                cache.release_reserved(1, 512);
+                assert_eq!(cache.standby.lock().epochs.len(), 0);
+            }
         }
     }
     pub mod boot {pub fn eproto()->crate::Error{crate::Error(71)}}
+    pub mod regs {
+        pub fn rmb() {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        pub fn wmb() {
+            super::engine::wmb();
+        }
+    }
     pub mod engine {
-        use core::sync::atomic::{AtomicU32, Ordering};
+        use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
         pub static WMB_CALLS: AtomicU32 = AtomicU32::new(0);
+        pub static NOW_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
         pub fn wmb() {
             WMB_CALLS.fetch_add(1, Ordering::SeqCst);
             core::sync::atomic::fence(Ordering::SeqCst);
+        }
+        pub fn now_ns() -> u64 {
+            NOW_NS.fetch_add(1000, Ordering::Relaxed)
         }
     }
     // Arenas here have the two base units.
@@ -3025,6 +3135,249 @@ pub mod g16 {
         assert_eq!(s.stats.cross_vm_retargets[1], 0);
     }
 
+    #[test]fn optional_ext_headroom_keeps_16_render_procs_within_8gb_budget(){
+        use g16::resources::{
+            BASE_RENDER_SLOTS, EXT_RENDER_TIERS, PB_HEAP_EXT_TIERS,
+            OPTIONAL_EXT_FW_VA_RESERVE, optional_ext_mem_reserve, optional_ext_admitted,
+            pb_heap_ext_eligible, render_ext_tier_bytes, pb_heap_ext_tier_bytes,
+            target_render_slots_for,
+        };
+        const MIB: u64 = 1024 * 1024;
+        // J615 8 GB RAM parameters: 7465 MiB RAM -> 67% device (5001 MiB), 50% client (3732 MiB),
+        // 4088 MiB private FW_ALLOC window.
+        let dev_limit = 7465 * MIB * 67 / 100;
+        let client_limit = 7465 * MIB / 2;
+        let fw_va_total = 4088 * MIB;
+        let base_render_arena = 177 * MIB;
+        let user_bos_per_proc = 20 * MIB;
+
+        // Test both simultaneous arrival (batch=16) and worst-case staggered arrival (8+8).
+        for first_batch in [16usize, 8] {
+            let mut dev_used = 378 * MIB; // compositor + kernel resident
+            let mut fw_va_used = 220 * MIB; // session + compositor private arenas
+            let mut active_vms: u32 = 1; // compositor
+            let mut client_used = [0u64; 16];
+            let mut slots = [BASE_RENDER_SLOTS; 16];
+            let mut single_slots = [BASE_RENDER_SLOTS; 16];
+            let mut pb_ext = [[false; PB_HEAP_EXT_TIERS.len()]; 16];
+            let mut last_ns = [0u64; 16];
+            let mut burst = [0u32; 16];
+
+            let mut step_burst = |range: std::ops::Range<usize>,
+                                  dev_used: &mut u64,
+                                  fw_va_used: &mut u64,
+                                  active_vms: &mut u32| {
+                // Mandatory base RenderArena + Mesa user BOs for newly arriving processes.
+                for i in range.clone() {
+                    let mandatory = base_render_arena + user_bos_per_proc;
+                    assert!(
+                        *dev_used + mandatory <= dev_limit,
+                        "batch={first_batch} VM {i} mandatory alloc hit ENOMEM: used={} MiB + {} MiB > {} MiB",
+                        *dev_used / MIB, mandatory / MIB, dev_limit / MIB
+                    );
+                    assert!(
+                        *fw_va_used + base_render_arena <= fw_va_total,
+                        "batch={first_batch} VM {i} mandatory alloc exhausted FW_ALLOC"
+                    );
+                    *dev_used += mandatory;
+                    client_used[i] += mandatory;
+                    *fw_va_used += base_render_arena;
+                    *active_vms += 1;
+                }
+                // Run 5 back-to-back single-pass light renders (< 2 ms gap) per live VM.
+                for frame in 1..=5u64 {
+                    for i in 0..range.end {
+                        let now = 10_000_000 + frame * 500_000;
+                        let (target, single) = target_render_slots_for(
+                            &mut last_ns[i], &mut burst[i], now, 1, 0, 0,
+                            slots[i], single_slots[i], *active_vms,
+                        );
+                        single_slots[i] = single_slots[i].max(single);
+                        for (idx, &(start, end)) in EXT_RENDER_TIERS.iter().enumerate() {
+                            if start >= target { break; }
+                            if slots[i] <= start {
+                                let (mem_b, va_b) = render_ext_tier_bytes(end - start);
+                                let hr = crate::memacct::Headroom {
+                                    device: Some((dev_limit.saturating_sub(*dev_used), dev_limit)),
+                                    client: Some((client_limit.saturating_sub(client_used[i]), client_limit)),
+                                };
+                                if !optional_ext_admitted(hr, fw_va_total.saturating_sub(*fw_va_used), mem_b, va_b) {
+                                    break;
+                                }
+                                *dev_used += mem_b;
+                                client_used[i] += mem_b;
+                                *fw_va_used += va_b;
+                                slots[i] = end;
+                            }
+                            let _ = idx;
+                        }
+                        for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
+                            if !pb_heap_ext_eligible(single_slots[i], idx, *active_vms, false)
+                                || slots[i] < EXT_RENDER_TIERS[idx].1
+                            {
+                                break;
+                            }
+                            if !pb_ext[i][idx] {
+                                let (mem_b, va_b) = pb_heap_ext_tier_bytes(end - start);
+                                let hr = crate::memacct::Headroom {
+                                    device: Some((dev_limit.saturating_sub(*dev_used), dev_limit)),
+                                    client: Some((client_limit.saturating_sub(client_used[i]), client_limit)),
+                                };
+                                if !optional_ext_admitted(hr, fw_va_total.saturating_sub(*fw_va_used), mem_b, va_b) {
+                                    break;
+                                }
+                                *dev_used += mem_b;
+                                client_used[i] += mem_b;
+                                *fw_va_used += va_b;
+                                pb_ext[i][idx] = true;
+                            }
+                        }
+                    }
+                }
+            };
+
+            step_burst(0..first_batch, &mut dev_used, &mut fw_va_used, &mut active_vms);
+            if first_batch < 16 {
+                step_burst(first_batch..16, &mut dev_used, &mut fw_va_used, &mut active_vms);
+            }
+            assert!(dev_used <= dev_limit, "total used {} MiB exceeded device limit", dev_used / MIB);
+            assert!(
+                fw_va_total - fw_va_used >= OPTIONAL_EXT_FW_VA_RESERVE,
+                "FW_ALLOC headroom {} MiB dropped below 512 MiB reserve",
+                (fw_va_total - fw_va_used) / MIB
+            );
+            // Under simultaneous 16-VM single-pass load, zero PB heap extensions are allocated
+            // and the full 25% device memory reserve remains free for user GEM_CREATE.
+            if first_batch == 16 {
+                assert!(pb_ext.iter().all(|p| !p[0] && !p[1]));
+                assert!(dev_limit - dev_used >= optional_ext_mem_reserve(dev_limit));
+            }
+        }
+    }
+
+    #[test]fn optional_ext_allows_single_heavy_vm_and_quarantine_escape(){
+        use g16::resources::{
+            BASE_RENDER_SLOTS, EXT_RENDER_TIERS, PB_HEAP_EXT_TIERS,
+            optional_ext_admitted, pb_heap_ext_eligible, render_ext_tier_bytes,
+            pb_heap_ext_tier_bytes, quarantine_required_render_slots,
+        };
+        const MIB: u64 = 1024 * 1024;
+        let dev_limit = 7465 * MIB * 67 / 100;
+        let client_limit = 7465 * MIB / 2;
+        let fw_va_total = 4088 * MIB;
+
+        // Single heavy 3D game on 8 GB (with 1.5 GiB textures + compositor) gets all 4 render
+        // extension tiers (48 slots) and both PB heap extension tiers (256 MiB).
+        let mut dev_used = 378 * MIB + 177 * MIB + 1536 * MIB;
+        let mut client_used = 177 * MIB + 1536 * MIB;
+        let mut fw_va_used = 220 * MIB + 177 * MIB;
+        for &(start, end) in &EXT_RENDER_TIERS {
+            let (mem_b, va_b) = render_ext_tier_bytes(end - start);
+            let hr = crate::memacct::Headroom {
+                device: Some((dev_limit - dev_used, dev_limit)),
+                client: Some((client_limit - client_used, client_limit)),
+            };
+            assert!(optional_ext_admitted(hr, fw_va_total - fw_va_used, mem_b, va_b));
+            dev_used += mem_b;
+            client_used += mem_b;
+            fw_va_used += va_b;
+        }
+        for (idx, &(start, end)) in PB_HEAP_EXT_TIERS.iter().enumerate() {
+            assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[idx].1, idx, 2, true));
+            let (mem_b, va_b) = pb_heap_ext_tier_bytes(end - start);
+            let hr = crate::memacct::Headroom {
+                device: Some((dev_limit - dev_used, dev_limit)),
+                client: Some((client_limit - client_used, client_limit)),
+            };
+            assert!(optional_ext_admitted(hr, fw_va_total - fw_va_used, mem_b, va_b));
+            dev_used += mem_b;
+            client_used += mem_b;
+            fw_va_used += va_b;
+        }
+        // Single-pass TVB benchmark at low concurrency (2 VMs) remains eligible for PB Tier 0.
+        assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 2, false));
+        // Multi-VM (8+ VMs) single-pass light render is NOT eligible, while multi-pass IS eligible.
+        assert!(!pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 8, false));
+        assert!(pb_heap_ext_eligible(EXT_RENDER_TIERS[0].1, 0, 8, true));
+        // Tight FW_ALLOC refuses optional tiers while preserving the 512 MiB reserve.
+        let (t0_mem, t0_va) = render_ext_tier_bytes(EXT_RENDER_TIERS[0].1 - EXT_RENDER_TIERS[0].0);
+        assert!(!optional_ext_admitted(crate::memacct::Headroom::default(), 520 * MIB, t0_mem, t0_va));
+        assert!(optional_ext_admitted(crate::memacct::Headroom::default(), 600 * MIB, t0_mem, t0_va));
+        // Tight memory refuses optional tiers, while quarantine escape mandates Tier 0 (start < 8).
+        let tight = crate::memacct::Headroom {
+            device: Some((100 * MIB, dev_limit)),
+            client: Some((100 * MIB, client_limit)),
+        };
+        assert!(!optional_ext_admitted(tight, fw_va_total, t0_mem, t0_va));
+        let q_min = quarantine_required_render_slots(0b11);
+        assert_eq!(q_min, EXT_RENDER_TIERS[0].1);
+        assert!(EXT_RENDER_TIERS[0].0 < q_min);
+        assert!(!(EXT_RENDER_TIERS[1].0 < q_min));
+    }
+
+    #[test]fn unrelated_high_slot_quarantine_respects_optional_ext_reserve(){
+        use g16::resources::{
+            BASE_RENDER_SLOTS, EXT_RENDER_TIERS, optional_ext_admitted,
+            quarantine_required_render_slots, render_ext_tier_bytes, target_render_slots_for,
+        };
+        const MIB: u64 = 1024 * 1024;
+        let low = |n: usize| u64::MAX >> (64 - n);
+
+        // Exact replay of an unrelated high slot quarantined (slot 47) with 1 active pass,
+        // 1 incoming pass, and 180 MiB remaining private FW_ALLOC VA (below the 512 MiB reserve).
+        // target_render_slots_for picks Tier 0 (8 slots) with or without that quarantine, and
+        // Tier 0 must NOT bypass the reserve because both base slots (0..2) remain healthy.
+        let mut last_ns = 0u64;
+        let mut burst = 0u32;
+        let (target_clean, _) = target_render_slots_for(
+            &mut last_ns, &mut burst, 1_000_000, 1, 1, 0, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 1,
+        );
+        last_ns = 0;
+        burst = 0;
+        let (target_high_q, _) = target_render_slots_for(
+            &mut last_ns, &mut burst, 1_000_000, 1, 1, 1u64 << 47, BASE_RENDER_SLOTS, BASE_RENDER_SLOTS, 1,
+        );
+        assert_eq!(target_clean, EXT_RENDER_TIERS[0].1);
+        assert_eq!(target_high_q, EXT_RENDER_TIERS[0].1);
+
+        let (t0_start, t0_end) = EXT_RENDER_TIERS[0];
+        let (t0_mem, t0_va) = render_ext_tier_bytes(t0_end - t0_start);
+        assert_eq!(t0_va, 23_003_136);
+        let free_va = 180 * MIB;
+        let reserve_check = optional_ext_admitted(crate::memacct::Headroom::default(), free_va, t0_mem, t0_va);
+        assert!(!reserve_check);
+
+        let q_min_high = quarantine_required_render_slots(1u64 << 47);
+        assert_eq!(q_min_high, BASE_RENDER_SLOTS);
+        let required_for_quarantine = t0_start < q_min_high;
+        assert!(!required_for_quarantine);
+        assert!(!(required_for_quarantine || reserve_check));
+
+        // Quarantining slots strictly above the healthy base range (0..2) also never exempts
+        // optional growth.
+        assert_eq!(quarantine_required_render_slots(1u64 << 2), BASE_RENDER_SLOTS);
+        assert_eq!(quarantine_required_render_slots(low(8) & !low(BASE_RENDER_SLOTS)), BASE_RENDER_SLOTS);
+
+        // Genuine low-slot quarantines that drop healthy slots below BASE_RENDER_SLOTS still
+        // exempt only the minimum contiguous tiers needed to restore two healthy slots.
+        assert_eq!(quarantine_required_render_slots(1u64 << 0), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(1u64 << 1), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(low(BASE_RENDER_SLOTS)), EXT_RENDER_TIERS[0].1);
+        assert_eq!(quarantine_required_render_slots(low(6)), EXT_RENDER_TIERS[0].1);
+        // Only slot 0 (or only slot 7) healthy in 0..8 -> must also exempt Tier 1 (8..18).
+        assert_eq!(quarantine_required_render_slots(low(8) & !1u64), EXT_RENDER_TIERS[1].1);
+        assert_eq!(quarantine_required_render_slots(low(7)), EXT_RENDER_TIERS[1].1);
+        assert_eq!(quarantine_required_render_slots(low(8)), EXT_RENDER_TIERS[1].1);
+        assert!(EXT_RENDER_TIERS[0].0 < quarantine_required_render_slots(low(8)));
+        assert!(EXT_RENDER_TIERS[1].0 < quarantine_required_render_slots(low(8)));
+        assert!(!(EXT_RENDER_TIERS[2].0 < quarantine_required_render_slots(low(8))));
+        // All 48 slots quarantined: no tier adds a healthy slot, so no tier is exempted.
+        assert_eq!(
+            quarantine_required_render_slots(low(g16::hw::sizes::RENDER_SLOTS)),
+            BASE_RENDER_SLOTS,
+        );
+    }
+
     #[test]fn pb_epoch_prepare_seeds_active_prefix_and_clears_shrink_tail(){
         use g16::fw::buffer;
         let factory = g16::object::Factory;
@@ -5238,6 +5591,269 @@ pub mod g16 {
             }
         }
     }
+
+    /// A fresh, exposed PB epoch of `vm` on slot 0.
+    fn uma_epoch(vm: &sync::Arc<g16::vm::VmState>) -> sync::Arc<g16::pools::PbEpoch> {
+        let budget = g16::budget::Budget::new().unwrap();
+        let credit = g16::budget::Budget::reserve(&budget, 1).unwrap().take().unwrap();
+        let epoch = g16::pools::PbEpoch::new(&g16::object::Factory, vm, credit).unwrap();
+        epoch.prepare(0, 0x70c0_0000_00, 2048).unwrap();
+        epoch.expose();
+        epoch
+    }
+    fn uma_publish(
+        fw: &mut g16::pools::Pools,
+        unit: &g16::pools::Allocator,
+        vm: &sync::Arc<g16::vm::VmState>,
+    ) -> (u64, u64, u64) {
+        let submitted = unit.refs().unwrap().uma_submitted;
+        fw.hold_alloc(0, vm, None, Some(unit.uma_lease())).unwrap();
+        unit.publish_batch(submitted, 1).unwrap();
+        (submitted, fw.publish_flight(0), fw.bind(0, false))
+    }
+    fn uma_retire(
+        fw: &mut g16::pools::Pools,
+        unit: &g16::pools::Allocator,
+        epoch: &sync::Arc<g16::pools::PbEpoch>,
+        (submitted, seq, binding): (u64, u64, u64),
+    ) {
+        // Firmware advances COMPLETED before the stamp the render retires on.
+        find_va(unit.refs().unwrap().uma_mgr[0])
+            .write(g16::fw::buffer::uma_manager::COMPLETED, &submitted.to_le_bytes())
+            .unwrap();
+        unit.note_retired(submitted, 1).unwrap();
+        fw.retire_flight(0, seq, epoch, binding, true).unwrap();
+    }
+    fn uma_gate<T>(
+        fw: &g16::pools::Pools,
+        unit: &g16::pools::Allocator,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        // Shared::with_uma_fw_safe() without the device lock.
+        if fw.uma_slot_fw_safe(unit.id() as usize, &unit.uma_lease(), unit.published()) {
+            f().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    fn uma_shrink(
+        fw: &g16::pools::Pools,
+        unit: &g16::pools::Allocator,
+    ) -> g16::pools::UmaUnitShrink {
+        use core::sync::atomic::AtomicU32;
+        let (active, preparing) = (AtomicU32::new(0), AtomicU32::new(0));
+        unit.uma_shrink_idle(&active, &preparing, false, |f| uma_gate(fw, unit, f))
+            .unwrap()
+    }
+    /// The descriptor offers `pages` pages, each exactly once and inside the table rows that the
+    /// pool table `o` holds for it.
+    fn uma_assert_pages(o: &Objects, unit: &g16::pools::Allocator, pages: u32) {
+        use g16::pools::uma_shrink;
+        let desc = find_va(unit.refs().unwrap().uma_mgr[0]);
+        let word = |o: &g16::object::FwObject, at: usize| {
+            u64::from(o.r32(at).unwrap()) | u64::from(o.r32(at + 4).unwrap()) << 32
+        };
+        let find = |gva: u64| o.objects.iter().find(|x| x.gva == Some(gva)).unwrap().clone();
+        let (state, list) = (find(word(&desc, 0x14)), find(word(&desc, 0x30)));
+        let (w20, w24) = (desc.r32(0x20).unwrap(), desc.r32(0x24).unwrap());
+        assert_eq!(uma_shrink::ring_free(w20, w24), pages);
+        // The descriptor as it was made with `pages`, its completions level with the submissions.
+        let mut image = g16::fw::buffer::uma_manager_image(
+            desc.va,
+            g16::hw::engine::RENDER_UMA_SLOT + unit.id(),
+            state.gva.unwrap(),
+            list.gva.unwrap(),
+            unit.refs().unwrap().submitted_fw,
+            pages,
+            uma_shrink::RING_CAPACITY,
+        );
+        image[0x54..0x5c].copy_from_slice(&(unit.refs().unwrap().uma_submitted - 2).to_le_bytes());
+        let held: Vec<u8> = (0..image.len())
+            .step_by(4)
+            .flat_map(|at| desc.r32(at).unwrap().to_le_bytes())
+            .collect();
+        assert_eq!(held, image);
+        let pool_va = g16::hw::client::render_pool(0);
+        let mut seen = vec![false; pages as usize];
+        for i in 0..pages {
+            let at = ((w20 + i) & uma_shrink::RING_MASK) as usize * 8;
+            let page = (word(&state, at) - pool_va) / 0x1000;
+            assert!(!std::mem::replace(&mut seen[page as usize], true));
+        }
+        for row in 0..uma_shrink::FULL_ROWS {
+            let want = if row < (pages / 512) as usize {
+                1 << 61 | (pool_va + row as u64 * 0x200000)
+            } else {
+                0
+            };
+            assert_eq!(word(&list, row * 64), want, "row {row}");
+        }
+    }
+
+    #[test]
+    fn render_uma_shrinks_only_when_quiescent_settled_and_displaced() {
+        use core::sync::atomic::AtomicU32;
+        use g16::pools::{uma_shrink, PoolSet, Pools, UmaUnitShrink};
+        let (mut o, mut o_b) = (Objects::new(), Objects::new());
+        let factory = g16::object::Factory;
+        let mock_vm = g16::vm::MockVm::new();
+        let set = |o: &mut Objects| {
+            PoolSet::new_with_slots_shrinkable(o, &factory, &mock_vm, [0, 1]).unwrap()
+        };
+        let (a, b) = (set(&mut o), set(&mut o_b));
+        let (unit, other) = (a.unit(0).unwrap(), b.unit(0).unwrap());
+        uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
+        assert!(unit.uma_can_shrink() && !unit.uma_is_shrunk());
+
+        // Active, preparing or unpublished renders block it.
+        for (active, preparing, unpublished) in [(1, 0, false), (0, 1, false), (0, 0, true)] {
+            let (active, preparing) = (AtomicU32::new(active), AtomicU32::new(preparing));
+            assert_eq!(
+                unit.uma_shrink_idle(&active, &preparing, unpublished, |f| f().map(Some)).unwrap(),
+                UmaUnitShrink::Unsettled
+            );
+        }
+
+        // So does a descriptor firmware still names, and so do pages not back in the ring.
+        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
+        let mut fw = Pools::new(&dev);
+        let (vm_a, vm_b) = (vm(1), vm(2));
+        let (ep_a, ep_b) = (uma_epoch(&vm_a), uma_epoch(&vm_b));
+        let flight = uma_publish(&mut fw, unit, &vm_a);
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::FwRetained);
+        uma_retire(&mut fw, unit, &ep_a, flight);
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::FwRetained);
+        let flight = uma_publish(&mut fw, other, &vm_b);
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::FwRetained);
+        uma_retire(&mut fw, other, &ep_b, flight);
+        let desc = find_va(unit.refs().unwrap().uma_mgr[0]);
+        desc.w32(0x20, 12000).unwrap();
+        desc.w32(0x24, (12000 + uma_shrink::FULL_PAGES - 1) & uma_shrink::RING_MASK).unwrap();
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::Unsettled);
+        assert!(unit.uma_can_shrink());
+
+        desc.w32(0x24, (12000 + uma_shrink::FULL_PAGES) & uma_shrink::RING_MASK).unwrap();
+        // What firmware saved with the cursors goes with them.
+        desc.w32(0x28, 77).unwrap();
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::Shrunk);
+        uma_assert_pages(&o, unit, uma_shrink::BASE_PAGES);
+        assert!(!unit.uma_can_shrink() && unit.uma_is_shrunk());
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::AlreadyShrunk);
+        assert_eq!(uma_shrink(&fw, other), UmaUnitShrink::FwRetained);
+    }
+
+    // Firmware keeps the descriptor from a render's publication until another lease retires on the
+    // slot, which may be never: a pool that is short at publication stays short.
+    #[test]
+    fn render_uma_shrunk_pool_is_full_again_before_any_render_publishes() {
+        use g16::pools::{uma_shrink, PoolSet, Pools, UmaUnitShrink};
+        let (mut o, mut o_b) = (Objects::new(), Objects::new());
+        let factory = g16::object::Factory;
+        let mock_vm = g16::vm::MockVm::new();
+        let set = |o: &mut Objects| {
+            PoolSet::new_with_slots_shrinkable(o, &factory, &mock_vm, [0, 1]).unwrap()
+        };
+        let (a, b) = (set(&mut o), set(&mut o_b));
+        let (unit, other) = (a.unit(0).unwrap(), b.unit(0).unwrap());
+        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
+        let mut fw = Pools::new(&dev);
+        let (vm_a, vm_b) = (vm(1), vm(2));
+        let (ep_a, ep_b) = (uma_epoch(&vm_a), uma_epoch(&vm_b));
+        // One light render of the VM, then another VM takes the slot.
+        let flight = uma_publish(&mut fw, unit, &vm_a);
+        uma_retire(&mut fw, unit, &ep_a, flight);
+        let flight = uma_publish(&mut fw, other, &vm_b);
+        uma_retire(&mut fw, other, &ep_b, flight);
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::Shrunk);
+
+        // The VM comes back while the other one has a render in flight on the slot. Its next
+        // render, however light, gets the full pool, and so does every one after it.
+        let busy = uma_publish(&mut fw, other, &vm_b);
+        unit.uma_regrow(&factory, &mock_vm, |f| uma_gate(&fw, unit, f)).unwrap();
+        uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
+        assert!(!unit.uma_is_shrunk());
+        uma_retire(&mut fw, other, &ep_b, busy);
+        let flight = uma_publish(&mut fw, unit, &vm_a);
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::FwRetained);
+        uma_retire(&mut fw, unit, &ep_a, flight);
+        for _ in 0..3 {
+            let desc = find_va(unit.refs().unwrap().uma_mgr[0]);
+            let stores = desc.write_bytes.load(core::sync::atomic::Ordering::Relaxed);
+            unit.uma_regrow(&factory, &mock_vm, |f| uma_gate(&fw, unit, f)).unwrap();
+            assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::FwRetained);
+            assert_eq!(
+                desc.write_bytes.load(core::sync::atomic::Ordering::Relaxed),
+                stores,
+                "a live descriptor must never be stored to"
+            );
+        }
+        uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
+
+        // A hang quarantines the slot under the other VM: the idle VM's descriptor isn't part of
+        // it, and a restore it can't have would fail every later SUBMIT of the VM.
+        let flight = uma_publish(&mut fw, other, &vm_b);
+        uma_retire(&mut fw, other, &ep_b, flight);
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::Shrunk);
+        uma_publish(&mut fw, other, &vm_b);
+        fw.quarantine_flight(0, Some(ep_b.clone()));
+        unit.uma_regrow(&factory, &mock_vm, |f| uma_gate(&fw, unit, f)).unwrap();
+        uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
+        assert_eq!(uma_shrink(&fw, other), UmaUnitShrink::FwRetained);
+    }
+
+    #[test]
+    fn render_uma_failed_restore_leaves_the_pool_shrunk_and_fails() {
+        use g16::pools::{uma_shrink, PoolSet, Pools, UmaUnitShrink};
+        let mut o = Objects::new();
+        let factory = g16::object::Factory;
+        let mock_vm = g16::vm::MockVm::new();
+        let a = PoolSet::new_with_slots_shrinkable(&mut o, &factory, &mock_vm, [0, 1]).unwrap();
+        let unit = a.unit(0).unwrap();
+        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
+        let fw = Pools::new(&dev);
+        // Never published: firmware can't have it.
+        assert_eq!(uma_shrink(&fw, unit), UmaUnitShrink::Shrunk);
+        FAIL_KBOX_UNINIT.with(|fail| fail.set(true));
+        let oom = unit.uma_regrow(&factory, &mock_vm, |f| uma_gate(&fw, unit, f));
+        FAIL_KBOX_UNINIT.with(|fail| fail.set(false));
+        assert_eq!(oom, Err(ENOMEM));
+        uma_assert_pages(&o, unit, uma_shrink::BASE_PAGES);
+        assert_eq!(unit.uma_regrow(&factory, &mock_vm, |_| Ok(None)), Err(EIO));
+        uma_assert_pages(&o, unit, uma_shrink::BASE_PAGES);
+        assert!(unit.uma_is_shrunk());
+        unit.uma_regrow(&factory, &mock_vm, |f| uma_gate(&fw, unit, f)).unwrap();
+        uma_assert_pages(&o, unit, uma_shrink::FULL_PAGES);
+    }
+
+    // A second render on a slot whose first is still in flight fails before it is visible. The
+    // first one still needs what the slot holds for it, or it retires without its descriptor.
+    #[test]
+    fn failed_pipelined_publication_keeps_the_hold_of_the_render_in_flight() {
+        use g16::pools::{PoolSet, Pools};
+        let mut o = Objects::new();
+        let factory = g16::object::Factory;
+        let pools = PoolSet::new(&mut o, &factory).unwrap();
+        let earlier = PoolSet::new(&mut o, &factory).unwrap();
+        let (unit, other) = (pools.unit(0).unwrap(), earlier.unit(0).unwrap());
+        let dev = crate::driver::AsahiDrmDevice(crate::device::Device);
+        let mut fw = Pools::new(&dev);
+        let (vm_a, vm_b) = (vm(1), vm(2));
+        let (ep_a, ep_b) = (uma_epoch(&vm_a), uma_epoch(&vm_b));
+        let flight = uma_publish(&mut fw, other, &vm_b);
+        uma_retire(&mut fw, other, &ep_b, flight);
+        let flight = uma_publish(&mut fw, unit, &vm_a);
+        fw.hold_alloc(0, &vm_a, None, Some(unit.uma_lease())).unwrap();
+        fw.cancel_alloc(0);
+        uma_retire(&mut fw, unit, &ep_a, flight);
+        assert!(!fw.uma_slot_fw_safe(0, &unit.uma_lease(), unit.published()));
+
+        // With nothing in flight the cancelled candidate goes.
+        let held = sync::Arc::strong_count(&unit.uma_lease());
+        fw.hold_alloc(0, &vm_a, None, Some(unit.uma_lease())).unwrap();
+        fw.cancel_alloc(0);
+        assert_eq!(sync::Arc::strong_count(&unit.uma_lease()), held);
+    }
+
 }
 '''
 poll_source = (production/'poll.rs').read_text()
@@ -5320,6 +5936,16 @@ assert 'crate::pgtable::clean_poc(' in stored_fn and 'crate::pgtable::poc_barrie
 for store in ('pub(crate) fn write(', 'pub(crate) fn fill(', 'pub(crate) fn w32(', 'pub(crate) fn w64('):
     assert 'self.stored(' in item(object_source, store), store + ' must clean firmware-cached GPU-aliased stores'
 assert object_source.count('let clean = req.class == Class::FwCoherent && req.lower.is_some();') == 1, 'only FwCoherent work with a lower alias cleans its stores'
+# Restoring a shrunk render UMA pool: before SUBMIT accepts a render, and it fails without it. The
+# idle shrink follows GPU work after its full delay and reads what firmware holds under the lock.
+prepare_fn = item(resources_source, 'pub(crate) fn prepare(\n        self: &Arc<Self>,')
+regrow_call = 'base.regrow_uma(&self.shared, &self.factory, &vm.vm)?;'
+assert prepare_fn.count(regrow_call) == 1, 'Cache::prepare must fail a SUBMIT whose render UMA pool it cannot restore'
+assert prepare_fn.index('self.ready.lock()') < prepare_fn.index('if render && ready.render.is_none()') < prepare_fn.index(regrow_call) < prepare_fn.index('RenderPrepGuard::enter(self)'), 'Cache::prepare must restore the render UMA pool under ready, before it accepts the render'
+assert prepare_fn[:prepare_fn.index(regrow_call)].rstrip().endswith('if !render_scs {\n                    if let Some(base) = ready.render.as_ref() {'), 'only SCS renders may skip the restore'
+assert poll_source.count('arm_uma_shrink(') == 1 and 'self.arm_uma_shrink(super::pools::uma_shrink::IDLE_SHRINK_MS);' in poll_source, 'run_poll must arm the idle shrink with its full delay only'
+fw_safe_fn = item(mod_source, 'pub(crate) fn with_uma_fw_safe<T>(')
+assert fw_safe_fn.index('self.state.lock()') < fw_safe_fn.index('unit.published()') < fw_safe_fn.index('f().map(Some)'), 'with_uma_fw_safe must check the descriptor and run the rewrite under one lock hold'
 assert 'pub(crate) struct ComputeUnitSet {' in resources_source, 'resources.rs must split compute units into per-unit ComputeArenas'
 assert 'pub(crate) struct ComputeCmds {' in resources_source, 'resources.rs must retain device-lifetime ComputeCmds'
 assert 'let cmds = factory.compute_cmds(hw_slot)?;' in resources_source, 'ComputeArena::new must fetch hardware-slot UnitCmds'
@@ -5461,6 +6087,11 @@ source = (source
     .replace('__SHARED_COMPUTE_UMA__', shared_uma_code)
     .replace('__COMPUTE_UMA_OCCUPANCY__', occ_code)
     .replace('__RENDER_PB_POOLS__', render_pb_pools)
+    .replace('__UMA_POOL_TYPES__', '\n'.join([
+        item(resources_source, 'pub(crate) struct UmaPiece {'),
+        next(line for line in resources_source.splitlines() if line.startswith('pub(crate) type UmaPieces =')),
+        item(resources_source, 'pub(crate) struct UmaPoolState {').replace('    #[pin]\n', '').replace(' Mutex<', ' crate::sync::Mutex<'),
+    ]))
     .replace('__FINISH_PRIVATE__', item(object_source, 'pub(crate) fn finish_private('))
     .replace('__PERSISTENT_UNIT_CMDS__', item(resources_source, 'struct PersistentUnitCmds {'))
     .replace('__COMPUTE_CMDS_STRUCT__', item(resources_source, 'pub(crate) struct ComputeCmds {').replace('#[pin]\n', '').replace('super::hw::', 'hw::'))
@@ -5471,21 +6102,63 @@ source = (source
         .replace('super::fw::', 'crate::g16::fw::').replace('super::object::', 'crate::g16::object::')))
 ext_tiers_start = resources_source.index('pub(crate) const EXT_RENDER_TIERS:')
 ext_tiers_end = resources_source.index('];\n', ext_tiers_start) + 3
+pb_heap_tiers_start = resources_source.index('pub(crate) const PB_HEAP_EXT_TIERS:')
+pb_heap_tiers_end = resources_source.index(';\n', pb_heap_tiers_start) + 2
+ext_pass_bytes_start = resources_source.index('const EXT_PASS_SLOT_BYTES: u64 =')
+ext_pass_bytes_end = resources_source.index(';\n', ext_pass_bytes_start) + 2
 render_burst_lines = (
     resources_source[ext_tiers_start:ext_tiers_end]
     + '\n'
+    + resources_source[pb_heap_tiers_start:pb_heap_tiers_end]
+    + '\n'
     + '\n'.join(
         line for line in resources_source.splitlines()
-        if line.startswith(('const BURST_SUBMITS:', 'const BURST_GAP_NS:', 'const BURST_COMMANDS:', 'const RENDER_BURST_COMMANDS:'))
+        if line.startswith((
+            'const BURST_SUBMITS:', 'const BURST_GAP_NS:', 'const BURST_COMMANDS:',
+            'const RENDER_BURST_COMMANDS:', 'const OPTIONAL_EXT_MEM_RESERVE_MIN:',
+            'const OPTIONAL_EXT_FW_VA_RESERVE:', 'const EXT_PASS_SLOT_FW_VA_BYTES:',
+        ))
     )
+    + '\n'
+    + resources_source[ext_pass_bytes_start:ext_pass_bytes_end]
     + '\npub(crate) ' + item(resources_source, 'fn pick_compute_uma_slot(')
     + '\npub(crate) ' + item(resources_source, 'fn pick_scs_compute_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn pick_base_pb_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn should_expand_compute_ext(')
     + '\npub(crate) ' + item(resources_source, 'fn target_render_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn skip_quarantined_render_slots(')
+    + '\npub(crate) ' + item(resources_source, 'fn quarantine_required_render_slots(')
     + '\npub(crate) ' + item(resources_source, 'fn target_render_slots_for(')
+    + '\npub(crate) ' + item(resources_source, 'const fn optional_ext_mem_reserve(')
+    + '\npub(crate) ' + item(resources_source, 'const fn render_ext_tier_bytes(')
+    + '\npub(crate) ' + item(resources_source, 'const fn pb_heap_ext_tier_bytes(')
+    + '\npub(crate) ' + item(resources_source, 'fn optional_ext_admitted(')
+    + '\npub(crate) ' + item(resources_source, 'fn pb_heap_ext_eligible(')
 )
+prepare_fn = item(resources_source, 'pub(crate) fn prepare(')
+for needle in (
+    'quarantine_required_render_slots(hints.quarantined_render_mask)',
+    'required_for_quarantine',
+    'optional_ext_admitted(',
+    'pb_heap_ext_eligible(',
+    'unreclaimable_headroom(',
+    'fw_va_remaining()',
+):
+    assert needle in prepare_fn, f'Cache::prepare must enforce {needle}'
+assert 'skip_quarantined_render_slots(' not in prepare_fn, (
+    'Cache::prepare must not use live_need with skip_quarantined_render_slots for quarantine exemption'
+)
+assert 'pub(crate) fn fw_va_remaining(' in object_source and 'impl Drop for Objects' in object_source, (
+    'g16/object.rs must track and release private FW_ALLOC VA usage'
+)
+memacct_source = (root/'drivers/gpu/drm/asahi/memacct.rs').read_text()
+headroom_struct = '#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]\n' + item(memacct_source, 'pub(crate) struct Headroom {')
+render_burst_lines = render_burst_lines.replace(
+    'const OPTIONAL_EXT_FW_VA_RESERVE:',
+    'pub(crate) const OPTIONAL_EXT_FW_VA_RESERVE:',
+    1,
+)
+source = source.replace('__HEADROOM__', headroom_struct)
 source = source.replace('__CMD_CLASSES__', '\n'.join(item(graph_source, decl) for decl in ('pub(crate) const fn graph_fw(', 'pub(crate) const fn qinfo_cached(', 'pub(crate) const fn cmd_fw(', 'pub(crate) const fn cmd_shared('))).replace('__SET_DIRTY__',item(resources_source,'pub(crate) fn set_dirty(')).replace('__RENDER_BURST__', render_burst_lines)
 graph_types = '\n'.join(
     item(graph_source, decl)
@@ -5526,7 +6199,7 @@ for command in [
     (out/'resource-host.log').write_text(log)
     if result.returncode:
         raise SystemExit(result.returncode)
-files = ['graph.rs', 'slots.rs', 'pools.rs', 'pools/lifetime.rs', 'fw/buffer.rs', 'fw/graph.rs', 'fw/work.rs', 'hw.rs', 'resources.rs', 'budget.rs', 'mod.rs', 'poll.rs', 'vm.rs']
+files = ['graph.rs', 'slots.rs', 'pools.rs', 'pools/lifetime.rs', 'pools/uma_shrink.rs', 'fw/buffer.rs', 'fw/graph.rs', 'fw/work.rs', 'hw.rs', 'resources.rs', 'budget.rs', 'mod.rs', 'poll.rs', 'vm.rs']
 test_count = int(next(line.split()[3] for line in log.splitlines() if line.startswith('test result: ok.')))
 (out/'resource-host.json').write_text(json.dumps({
     'result': 'pass', 'tests': test_count,

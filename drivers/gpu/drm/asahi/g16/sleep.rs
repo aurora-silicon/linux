@@ -178,6 +178,16 @@ impl Shared {
             // SAFETY: See above.
             drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
         }
+        // SAFETY: Same contract for the idle UMA shrink delayed work of this Shared.
+        let shrink_cancelled = unsafe {
+            let work = Work::raw_get(DelayedWork::raw_as_work(&self.uma_shrink));
+            let delayed = kernel::container_of!(work, bindings::delayed_work, work);
+            bindings::cancel_delayed_work_sync(delayed)
+        };
+        if shrink_cancelled {
+            // SAFETY: See above.
+            drop(unsafe { Arc::from_raw(Arc::as_ptr(self)) });
+        }
         self.events.drain();
         self.events_unbound.drain();
         // `sleeping` is already set, so draining queued scrubs under `scrub_queue`
@@ -324,6 +334,7 @@ impl Shared {
                                 }
                             }
                             firmware.power.release_clpc_now();
+                            firmware.events.invalidate_statistics();
                             self.active_flights.store(0, Ordering::Release);
                             Ok(())
                         } else {
@@ -380,12 +391,15 @@ impl Shared {
                                 );
                             }
                         }
-                        firmware.sleep_restart(held)
+                        firmware.sleep_restart(held).map(|()| {
+                            firmware.events.invalidate_statistics();
+                        })
                     })
                 }
                 _ => self.raise_domain(),
             }
         };
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
         self.sleeping.store(false, Ordering::Release);
         match result {
             Ok(()) => {

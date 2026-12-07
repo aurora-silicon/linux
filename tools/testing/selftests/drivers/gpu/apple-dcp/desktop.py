@@ -225,7 +225,7 @@ def brightness_takeover(root):
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 6
 #define DCP_IOMFB_METHODS_H17G 7
-static bool v27_keep_level = true;
+static const bool v27_keep_level = true;
 static bool pm_suspend_via_firmware(void) {return false;}
 #define MAX_BRIGHTNESS_PART2 510U
 #define BACKLIGHT_PLATFORM 1
@@ -424,6 +424,9 @@ def panel_identity(root, output=None):
     helpers = '\n'.join(block(source, name) for name in (
         'void dcp_panel_metadata_replace(', 'static bool dcp_panel_edid_has_identity(', 'void dcp_panel_edid_receive(', 'bool dcp_panel_metadata_current(',
         'const struct drm_edid *dcp_panel_edid_snapshot('))
+    # A desktop 26.6 panel is not paced (dcp_panel_paced_min() is firmware 27's).
+    helpers = ('static u32 dcp_panel_paced_min(struct apple_dcp *d, const struct dcp_display_mode *m,'
+               ' unsigned int n) { (void)d; (void)m; (void)n; return 0; }\n') + helpers
     backend = (root / 'drivers/gpu/drm/apple/iomfb_v26_6_desktop.c').read_text()
     dictionary = block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'static int parse_panel_edid_value(')
     dictionary += block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'int parse_panel_edid_data(')
@@ -447,12 +450,14 @@ def panel_identity(root, output=None):
 #endif
 ''' + block((root / 'drivers/gpu/drm/apple/dcp-internal.h').read_text(), 'struct dcp_panel_identity {') + r''';
 struct apple_dcp {
-    int fw_compat;bool has_panel;struct {bool lock;} metadata;
+    int fw_compat;bool has_panel;struct {bool no_fw27_panel_pq;} hw;struct {bool lock;} metadata;
     struct dcp_panel_identity *panel_identity;
     struct {u32 width_mm,height_mm,adj_height_mm,peak_nits;const struct dcp_color_space *color_target;} panel;void *connector;
 };
 static unsigned notifications __attribute__((unused));
 static bool dcp_has_panel(struct apple_dcp *d) {return d->has_panel;}
+/* 27 stands for DCP_FIRMWARE_V_27_0 here. */
+static bool dcp_fw_panel_decodes_pq(struct apple_dcp *d) {return !(d->fw_compat == 27 && d->hw.no_fw27_panel_pq);}
 static void dcp_queue_hotplug(void *con) {assert(con);notifications++;}
 ''' + helpers + dictionary + '\nstatic const u8 attributes[]={'+','.join(map(str,raw))+'};\n' + 'static const u8 product[]={'+','.join(map(str,product))+'};\n' + 'static const u8 minimal[]={'+','.join(map(str,minimal))+'};\n' + r'''
 int main(int argc, char **argv)
@@ -480,6 +485,17 @@ int main(int argc, char **argv)
     assert(!IS_ERR(hdr) && drm_edid_valid(hdr) && hdr->size==256);
     assert(!memcmp(hdr->cta,"\x02\x03\x0f\x00\xe3\x05\x80\x00\xe6\x06\x05\x01\xa0\xa0\x00",15));
     drm_edid_free(hdr);
+    /* Firmware 27 with no_fw27_panel_pq omits the HDR block; without the quirk it stays. */
+    d.fw_compat=27;
+    const struct drm_edid *fw27_ok=dcp_panel_edid_snapshot(&d,modes,3,&generation);
+    assert(!IS_ERR(fw27_ok) && drm_edid_valid(fw27_ok) && fw27_ok->size==256);
+    drm_edid_free(fw27_ok);
+    d.hw.no_fw27_panel_pq=true;
+    const struct drm_edid *nopq=dcp_panel_edid_snapshot(&d,modes,3,&generation);
+    assert(!IS_ERR(nopq) && drm_edid_valid(nopq) && nopq->size==128);
+    drm_edid_free(nopq);
+    d.hw.no_fw27_panel_pq=false;
+    d.fw_compat=5;
     d.panel.peak_nits=0;
     const struct drm_edid *fallback=dcp_panel_edid_snapshot(&d,modes,3,&generation);
     assert(!IS_ERR(fallback) && drm_edid_valid(fallback) && fallback->size==128);
