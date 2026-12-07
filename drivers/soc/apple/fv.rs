@@ -1107,15 +1107,15 @@ impl SepData {
                     self.dev,
                     "fv: a new volume key's registration is undecided; kept for retirement\n"
                 );
-                let mut list = self.fv_unsettled.lock();
-                // Reserved above, under the fv call lock.
-                let _ = list.push(
-                    Unsettled {
-                        uuid: *volume_uuid,
-                        record,
-                    },
-                    GFP_KERNEL,
-                );
+                // Room was reserved above, under the fv call lock, so this
+                // needs no allocation and cannot fail.
+                let kept = self.fv_unsettled.lock().push_within_capacity(Unsettled {
+                    uuid: *volume_uuid,
+                    record,
+                });
+                if kept.is_err() {
+                    dev_err_ratelimited!(self.dev, "fv: no room to keep an undecided volume key\n");
+                }
             }
             return Err(e);
         }
@@ -1125,7 +1125,10 @@ impl SepData {
     /// Retire the kept records whose registration went unanswered, now that
     /// the keystore may answer again; keep those it still cannot decide.
     fn settle_unsettled(&self) {
-        let mut list = core::mem::take(&mut *self.fv_unsettled.lock());
+        // Settled in place, so keeping a record never needs an allocation.
+        // Every caller holds the fv call lock, and nothing else takes this
+        // mutex, so holding it across the keystore requests blocks nothing.
+        let mut list = self.fv_unsettled.lock();
         if list.is_empty() {
             return;
         }
@@ -1140,10 +1143,6 @@ impl SepData {
                 "fv: retired {} undecided volume key(s)\n",
                 retired
             );
-        }
-        let mut kept = self.fv_unsettled.lock();
-        for u in list.drain_all() {
-            let _ = kept.push(u, GFP_KERNEL);
         }
     }
 
