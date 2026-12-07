@@ -269,20 +269,23 @@ const struct ave_variant ave_t6041 = {
 };
 
 /*
- * The M3 (T8122) with the macOS 26.6.2 (25G83) stub, as on the MacBook Air
- * (J613): the bootloader preloads TEXT 0x128000 and DATA 0x128000. Its boot
- * device IDs and command layout are not qualified yet, so this build binds
- * probe-only: it checks the handoff and releases the encoder's power domains
- * at runtime suspend while refusing to start the coprocessor or encode.
+ * The M3 (T8122) with unqualified stub builds, as on the MacBook Air (J613):
+ * - macOS 26.6.2 (25G83): TEXT 0x128000, DATA 0x128000
+ * - os-fw 14.7:           TEXT 0xe4000,  DATA 0x128000
+ * Their boot device IDs and command layouts are not qualified yet, so these
+ * builds bind probe-only: the driver checks the handoff and releases the
+ * encoder's power domains at runtime suspend while refusing to start the
+ * coprocessor or encode.
  */
-static const struct ave_fw_build ave_t8122_25g83_builds[] = {
+static const struct ave_fw_build ave_t8122_probe_builds[] = {
 	{ "25G83", 0x128000, 0x128000, 0 },
+	{ "14.7", 0xe4000, 0x128000, 0 },
 };
 
-static const struct ave_variant ave_t8122_25g83 = {
+static const struct ave_variant ave_t8122_probe_only = {
 	.regs = &ave_coproc_6070,
-	.builds = ave_t8122_25g83_builds,
-	.build_count = ARRAY_SIZE(ave_t8122_25g83_builds),
+	.builds = ave_t8122_probe_builds,
+	.build_count = ARRAY_SIZE(ave_t8122_probe_builds),
 	.lfs_ref_scale = 2,
 };
 
@@ -295,7 +298,8 @@ static const struct ave_variant ave_t8122_25g83 = {
  * and speaks the 26B123 command layout. Its codec clocks stay gated until the
  * mailbox idle word is cleared, and the bootloader's code base (marked valid)
  * is left as it is. DATA is restored from the boot snapshot before every start.
- * The 26.6.2 stub's build, selected by its segment sizes, is ave_t8122_25g83.
+ * Unqualified stub builds (25G83, 14.7), selected by segment sizes, are in
+ * ave_t8122_probe_only.
  */
 const struct ave_variant ave_t8122 = {
 	.regs = &ave_coproc_6070,
@@ -312,7 +316,7 @@ const struct ave_variant ave_t8122 = {
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
 	.boot_qualified = true,
-	.next_build = &ave_t8122_25g83,
+	.next_build = &ave_t8122_probe_only,
 };
 
 /*
