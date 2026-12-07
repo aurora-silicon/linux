@@ -50,6 +50,14 @@
 #define A(n) DCP_V14_TAG('A', n)
 #define D(n) DCP_V14_TAG('D', n)
 
+/*
+ * The colour matrix setter and its readback. They belong to the 14.7 IOMFB
+ * interface, not to one image: the T8122 (J613), T6030 and J516C images all
+ * take the matrix through them.
+ */
+#define DCP_V14_CTM_SET		A(421)
+#define DCP_V14_CTM_GET		A(420)
+
 /* The images whose method and callback layouts this file implements. */
 #define DCP_V14_FIRMWARE_UUID	"DDF38191-93B3-324A-BC8F-643006F5AC82"	/* T6030 */
 #define DCP_V14_J613_FIRMWARE_UUID "90F849E1-B422-367E-B389-50246F8DEC47" /* J613 */
@@ -149,8 +157,6 @@ static const struct dcp_v14_board dcp_v14_board_j613 = {
 	.panel_height = 1664,
 	.promotion = false,
 	.panel_nits = true,
-	.ctm_set = A(421),
-	.ctm_get = A(420),
 };
 
 /* J615 (MacBook Air 15", M3): the same DCP image, a 2880x1864 60 Hz panel. */
@@ -165,21 +171,19 @@ static const struct dcp_v14_board dcp_v14_board_j615 = {
 	.panel_height = 1864,
 	.promotion = false,
 	.panel_nits = true,
-	.ctm_set = A(421),
-	.ctm_get = A(420),
 };
 
 /*
  * J504 (MacBook Pro 14", M3): the J613 DCP image on the same T8122 DCP (the
  * J504 ADT names it), driving the 14" mini-LED panel of the J514S: 3024x1964
  * with 74 notch rows above the 3024x1890 boot framebuffer, at 60 or 120 Hz.
- * The colour matrix methods are this image's, and so is the panel level
- * block the J613 qualified (brightness in nits, 500 at most here). Its swaps
- * carry timestamps as on the other 14.7 ProMotion panels (T6030, J516C) so
- * 120 Hz presentation does not cap at 60 fps. Every panel timing and the
- * display clock are logged for the first boots. Selected by the T8122 DCP
- * and the panel node the board device tree puts under it
- * (apple,panel-j504), not by the machine.
+ * The panel level block is this image's, the one the J613 qualified
+ * (brightness in nits, 500 at most here). Its swaps carry timestamps as on
+ * the other 14.7 ProMotion panels (T6030, J516C) so 120 Hz presentation
+ * does not cap at 60 fps. Every panel timing and the display clock are
+ * logged for the first boots. Selected by the T8122 DCP and the panel node
+ * the board device tree puts under it (apple,panel-j504), not by the
+ * machine.
  */
 static const struct dcp_v14_board dcp_v14_board_j504 = {
 	.name = "J504",
@@ -194,8 +198,6 @@ static const struct dcp_v14_board dcp_v14_board_j504 = {
 	.log_bringup = true,
 	.swap_timestamps = true,
 	.panel_nits = true,
-	.ctm_set = A(421),
-	.ctm_get = A(420),
 };
 
 /*
@@ -2771,8 +2773,8 @@ fail:
 
 /*
  * Sends the CRTC's colour matrix, then reads it back, under the RPC lock and
- * before the swap that should show it. Only on a board whose firmware image
- * has tested matrix methods; elsewhere the matrix is not sent.
+ * before the swap that should show it. A firmware that refuses either call
+ * turns the matrix off until the next boot (ctm_disabled).
  *
  * Request: location (9) at 0, nine unaligned 64-bit coefficients at 4, a
  * null flag at 76, 3 bytes of padding (80 bytes in, 4 out). Readback: 80 in,
@@ -2788,7 +2790,7 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 	__le32 status = 0;
 	int i, ret;
 
-	if (!v14->board || !v14->board->ctm_set || !state || v14->ctm_disabled ||
+	if (!v14->board || !state || v14->ctm_disabled ||
 	    (v14->ctm_valid && !state->color_mgmt_changed &&
 	     !state->mode_changed && !state->active_changed))
 		return 0;
@@ -2802,7 +2804,7 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 
 		put_unaligned_le64(signed_q32, request + 4 + 8 * i);
 	}
-	ret = dcp_v14_call(v14, v14->board->ctm_set, request, sizeof(request),
+	ret = dcp_v14_call(v14, DCP_V14_CTM_SET, request, sizeof(request),
 			   &status, sizeof(status), 0);
 	v14->ctm_calls++;
 	v14->ctm_status = le32_to_cpu(status);
@@ -2815,7 +2817,7 @@ static int dcp_v14_ctm_locked(struct apple_dcp_v14 *v14,
 	}
 	/* Read back before the swap, under the same lock. */
 	memset(request + 4, 0, 76);
-	ret = dcp_v14_call(v14, v14->board->ctm_get, request, sizeof(request),
+	ret = dcp_v14_call(v14, DCP_V14_CTM_GET, request, sizeof(request),
 			   readback, sizeof(readback), 0);
 	v14->ctm_get_status = get_unaligned_le32(readback + 72);
 	for (i = 0; i < 9; i++)
