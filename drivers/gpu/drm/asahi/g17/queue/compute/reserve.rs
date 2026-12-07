@@ -20,9 +20,10 @@ use kernel::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-/// Spare pages an owner keeps at most: with more, one is covered by another (pages of one family
-/// are ordered by size, and M5 has two block sizes), and the covered one is freed.
-const PAGES: usize = 4;
+/// Spare pages an owner keeps at most: one set for each compute channel it may hold, as its rings.
+/// Beyond that, pages another spare covers are freed first (pages of one family are ordered by
+/// size, and M5 has two block sizes).
+const PAGES: usize = crate::g17::pairs::COMPUTE_CHANNELS_MAX;
 /// Spare descriptor rings an owner keeps at most: one for each compute channel it may hold.
 const RINGS: usize = crate::g17::pairs::COMPUTE_CHANNELS_MAX;
 
@@ -279,8 +280,8 @@ mod tests {
     #[test]
     fn a_full_owner_frees_only_covered_pages() {
         let mut spares = Test::new();
-        // Two sizes that do not compare apart, two of each.
-        for pages in [Pages(21, 0), Pages(21, 1), Pages(24, 1), Pages(30, 0)] {
+        // Two sizes that do not compare apart.
+        for pages in [Pages(21, 0), Pages(21, 1), Pages(24, 1)] {
             assert!(spares.put_pages(pages).is_none());
         }
         // Full: a covered spare goes, never one that serves a need nothing else serves.
@@ -296,6 +297,21 @@ mod tests {
         // Rings beyond the channels are freed.
         assert!(spares.put_ring(Ring).is_some());
         assert!(spares.put_kit(Kit).is_none() && spares.put_kit(Kit).is_some());
+    }
+
+    #[test]
+    fn an_owner_keeps_one_pages_per_channel() {
+        let mut spares = Test::new();
+        // Equal pages, one for each channel the owner may hold: all kept, so each can re-arm.
+        for _ in 0..crate::g17::pairs::COMPUTE_CHANNELS_MAX {
+            assert!(spares.put_pages(Pages(21, 0)).is_none());
+        }
+        // One more is covered by those kept: one goes, every channel still has its pages.
+        assert!(spares.put_pages(Pages(21, 0)).is_some());
+        for _ in 0..crate::g17::pairs::COMPUTE_CHANNELS_MAX {
+            assert!(spares.take_pages(ComputeCapacity::Blocks(21)).is_some());
+        }
+        assert!(spares.is_empty());
     }
 
     #[test]
