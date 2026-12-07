@@ -13,3 +13,6 @@ that must fail.
 
 - `ane-fw-gen.py`: `drivers/accel/ane/ane-fw-facts.json` to the ANE code pins
   and preload fields (`ane_fw_platform.c`).
+- `ave-fw-gen.py`: `drivers/media/platform/apple/ave/ave-fw-facts.json` to the
+  build CRC defines (`ave.h`) and build rows (`ave-drv.c`); the check also
+  covers variants that carry their sizes in `.fw_text_size`/`.fw_data_size`.

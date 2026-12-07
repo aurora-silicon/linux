@@ -1067,6 +1067,11 @@ SUITES = [
     ('fwabi-ane-gen-drop-ce-env', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'drop-ce-env'], KILL),
     ('fwabi-ane-gen-data-size', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
     ('fwabi-ane-gen-text-dva', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'text-dva'], KILL),
+    ('fwabi-ave-gen', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py']),
+    ('fwabi-ave-gen-flip-crc', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'flip-crc'], KILL),
+    ('fwabi-ave-gen-text-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'text-size'], KILL),
+    ('fwabi-ave-gen-data-size', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
+    ('fwabi-ave-gen-rename-build', FWABI, ['python3', '-I', '-B', 'ave-fw-gen-tests.py', '--mutation', 'rename-build'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]
