@@ -592,6 +592,16 @@ static void dcp_tb_events_retire(struct apple_dcp *dcp)
 	cancel_work_sync(&dcp->tb_event_work);
 }
 
+static void dcp_bind_connector(struct apple_dcp *dcp,
+			       struct apple_connector *connector)
+{
+	WRITE_ONCE(dcp->connector, connector);
+	WRITE_ONCE(dcp->scaling_mode,
+		   (connector && connector->base.scaling_mode_property) ?
+		   READ_ONCE(connector->scaling_mode) :
+		   dcp_default_scaling_mode(dcp->fixed_connector_type));
+}
+
 static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 				    struct mux_control *xbar);
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route);
@@ -843,7 +853,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	if (connector) {
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 
 		/*
 		 * Narrow the port to the pipeline now driving it.  The encoder
@@ -1010,7 +1020,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 					     to_platform_device(dcp->dev));
 	}
 	dcp->typec_connector = NULL;
-	dcp->connector = dcp->fixed_connector;
+	dcp_bind_connector(dcp, dcp->fixed_connector);
 	WRITE_ONCE(dcp->ext_backlight, false);
 
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_USB) {
@@ -4262,7 +4272,7 @@ static int dcp_follow_release(struct apple_dcp_typec_route *route)
 	apple_connector_edid_set_live(dcp->typec_connector, false);
 	dcp_modes_begin_attachment(dcp);
 	dcp->typec_connector = NULL;
-	WRITE_ONCE(dcp->connector, dcp->fixed_connector);
+	dcp_bind_connector(dcp, dcp->fixed_connector);
 	/* The binding moves on: no callback may reach it through here. */
 	if (tunnel) {
 		scoped_guard(mutex, &dcp->tb_lock) {
@@ -4634,7 +4644,7 @@ int dcp_typec_follow_crtc(struct drm_crtc *crtc, struct drm_atomic_commit *state
 		if (!ret && follow.action != DCP_FABRIC_FOLLOW_STAY) {
 			struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 
-			if (!dcp_has_mode(follow.from->dcp, &new->mode))
+			if (!dcp_has_mode(follow.from->dcp, dcp_crtc_phys_mode(new)))
 				ret = -EINVAL;
 			else
 				ret = dcp_typec_follow_move(&follow, state);
@@ -4868,7 +4878,7 @@ static void dcp_typec_port_bind_connector(struct apple_dcp_typec_port *port,
 
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 		dcp->connector_type = DRM_MODE_CONNECTOR_USB;
 	}
 }
@@ -5471,6 +5481,39 @@ unhold:
 	port->sleep_held = false;
 	port->applied_valid = false;
 	return ret;
+}
+
+/*
+ * A firmware sleep that takes the pipeline's power, with a display on the fixed HDMI output:
+ * released as a USB-C port's display is (the display and its audio, the link, HPD toward the
+ * firmware); the output's PHY and crossbar go down in their own suspend. The HDMI HPD stays
+ * high while the display is attached, so no edge connects it again: the sleep's end does
+ * (dcp_v27_hdmi_replug()).
+ *
+ * Returns 1 if a display was released, 0 if the output drove none, or an error (the
+ * firmware refused the HPD low; the display is marked released all the same).
+ */
+int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
+{
+	ktime_t start;
+	int ret;
+
+	ms[0] = 0;
+	ms[1] = 0;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->fixed_phy || !dcp->hdmi_hpd || dcp->active_typec_route ||
+	    !READ_ONCE(dcp->dptxport[0].connected))
+		return 0;
+	start = ktime_get();
+	ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+	ms[0] = ktime_ms_delta(ktime_get(), start);
+	/*
+	 * The desktop was told of the unplug before the firmware's HPD low, which
+	 * it can refuse: marked either way, so that the sleep's end (or its
+	 * refusal) connects the still attached display again from the HPD level.
+	 */
+	WRITE_ONCE(dcp->sleep_v27_hdmi, true);
+	return ret ?: 1;
 }
 
 /*
@@ -6106,7 +6149,7 @@ void dcp_link(struct platform_device *pdev, struct apple_crtc *crtc,
 
 	dcp->fixed_connector = connector;
 	if (!dcp->active_typec_route) {
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 		dcp->connector_type = dcp->fixed_connector_type;
 	}
 	if (iomfb_is_m4(dcp))
@@ -6169,7 +6212,7 @@ void dcp_unlink(struct drm_device *drm)
 		if (READ_ONCE(dcp->retain_dma))
 			continue;
 		dcp->crtc = NULL;
-		dcp->connector = NULL;
+		WRITE_ONCE(dcp->connector, NULL);
 		dcp->fixed_connector = NULL;
 		dcp->typec_connector = NULL;
 		WRITE_ONCE(dcp->ext_backlight, false);

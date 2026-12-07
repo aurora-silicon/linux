@@ -1418,6 +1418,37 @@ impl G18Session {
         Err(ETIMEDOUT)
     }
 
+    /// Publish `IdlePowerOff(enable)` on GFX's control ring and wait for
+    /// retirement. Restoring `enable = true` after bring-up lets firmware
+    /// power-gate the GPU cores when idle instead of holding them awake.
+    fn set_idle_power_off(&mut self, enable: bool) -> Result {
+        let target = self.memory.as_mut().ok_or(EIO)?.publish_idle_policy(enable)?;
+        Pin::new(&mut self.roles[G18Role::Gfx.index()].rtkit)
+            .send_message(EP_GFX_INTERRUPTS, IDLE_POLICY_WAKE)?;
+        let mut counters = [[0; 3]; 2];
+        for _ in 0..CONTROL_POLLS {
+            self.check_faults("idle power-off policy")?;
+            counters = self.memory.as_mut().ok_or(EIO)?.control_counters()?;
+            if counters[0] == [target; 3] {
+                dev_info!(
+                    self.device(),
+                    "G18_POWER idle_power_off={} retired {:?}\n",
+                    u32::from(enable),
+                    counters
+                );
+                return Ok(());
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        dev_err!(
+            self.device(),
+            "G18_POWER idle_power_off={} did not retire {:?}\n",
+            u32::from(enable),
+            counters
+        );
+        Err(ETIMEDOUT)
+    }
+
     fn queue_probe_status(&mut self) -> Result<([u32; 3], [u32; 3], [u64; 5])> {
         let outer = self.memory.as_mut().ok_or(EIO)?.compute_outer_counters()?;
         let probe = self.queue_probe.as_mut().ok_or(EIO)?;

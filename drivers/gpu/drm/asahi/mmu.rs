@@ -2676,7 +2676,7 @@ impl Vm {
         };
         let bind_sequence = Arc::new(AtomicU64::new(0), GFP_KERNEL)?;
         let unique_gpuvm = gpuvm::GpuVm::new::<Error, _>(
-            c"Asahi::GpuVm",
+            c"Aurora::GpuVm",
             &dev,
             &*dummy_obj.gem,
             gpuvm_range,

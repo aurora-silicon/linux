@@ -488,6 +488,8 @@ static void apple_connector_edid_set_live(struct apple_connector *c, bool live)
 { if (c) c->edid_live = live; }
 static void apple_connector_set_pipeline(struct apple_connector *c, void *pdev)
 { if (c) c->dcp = pdev; }
+static void dcp_bind_connector(struct apple_dcp *dcp, struct apple_connector *c)
+{ WRITE_ONCE(dcp->connector, c); }
 static struct apple_connector *
 dcp_typec_route_connector(struct apple_dcp_typec_route *r, bool tunnel)
 { (void)r; (void)tunnel; return NULL; }

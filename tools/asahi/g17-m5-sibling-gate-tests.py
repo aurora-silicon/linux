@@ -75,7 +75,7 @@ MUTATIONS = {
     # (b) short kicks fan out.
     'tiny-fans-out': [('pairs', 'if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {', 'if end >= start {')],
     'no-sustain-run': [('pairs', 'run >= SIBLING_SUSTAINED_KICKS', 'run >= 1')],
-    'short-keeps-run': [('pairs', '    } else {\n        0\n    }\n}', '    } else {\n        run\n    }\n}')],
+    'short-keeps-run': [('pairs', '    } else {\n        run.saturating_sub(1)\n    }\n}', '    } else {\n        run\n    }\n}')],
     'direct-ignores-gate': [('runtime', 'let target_idx = if cached_count == 1 || !fans_out {', 'let target_idx = if cached_count == 1 {')],
     'direct-can-add-ungated': [('runtime', '        let can_add_sibling = fans_out\n            && cached_count',
                                 '        let can_add_sibling = packet.order.wait_through[1].is_none()\n            && cached_count')],
@@ -391,8 +391,10 @@ fn main() {
     assert!(!sustained(run_of(&[270])), "one heavy kick is not yet sustained");
     assert!(sustained(run_of(&[100, 270])), "two consecutive heavy kicks are");
     assert!(sustained(run_of(&[490, 490, 490])));
-    assert!(!sustained(run_of(&[490, 490, 490, 3])), "a short kick closes the gate");
-    assert_eq!(run_of(&[490; 300]), u8::MAX, "the run saturates");
+    assert!(sustained(run_of(&[490, 490, 490, 3])), "one isolated short helper kick keeps fan-out open");
+    assert!(!sustained(run_of(&[490, 490, 3])), "a short kick right at the threshold drops below sustained");
+    assert!(!sustained(run_of(&[490, 490, 490, 490, 3, 3, 3])), "repeated short kicks close the gate");
+    assert_eq!(run_of(&[490; 300]), SIBLING_SUSTAINED_KICKS * 2, "the run caps at hysteresis limit");
     assert_eq!(heavy_run(5, 9_000, 1_000), 0, "a backwards record measures nothing");
 
     let b = backend();
