@@ -320,9 +320,9 @@ def main():
         raise ValueError('dockchannel RX IRQ request')
     bodies['dockchannel_request_rx'] = ('static int dockchannel_request_rx(struct device *dev, struct dockchannel *dockchannel)\n'
                                         '{\n\tint ret;\n\n' + request[0] + '\treturn ret;\n}\n')
-    # The glue's sleep epoch enum, from the driver, for the syscore helper and the model struct.
-    dwc3 = (ROOT/'drivers/usb/dwc3/dwc3-apple.c').read_text()
-    phase = re.search(r'^enum dwc3_apple_sleep_phase \{[^}]*\};', dwc3, re.M)
+    # The glue's sleep epoch enum, from the state header, for the syscore helper and the model struct.
+    dwc3_state = (ROOT/'drivers/usb/dwc3/dwc3-apple-state.h').read_text()
+    phase = re.search(r'^enum dwc3_apple_sleep_phase \{[^}]*\};', dwc3_state, re.M)
     if not phase:
         raise ValueError('DWC3 Apple sleep phase enum')
     prefix = PREFIX.replace('struct dwc3_apple {', phase[0] + '\nstruct dwc3_apple {', 1)
