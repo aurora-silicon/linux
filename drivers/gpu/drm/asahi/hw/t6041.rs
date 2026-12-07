@@ -53,6 +53,7 @@ pub(super) const BASE: Config = Config {
     sleep_restart: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G16,
+    max_mesh_workgroups: 0,
     firmware: fw::variant::Firmware::Identified(&[]),
     core_layout: CoreLayout {
         cores: Some((4, 40)),
@@ -64,7 +65,8 @@ pub(super) const BASE: Config = Config {
 };
 
 /// The 40-core M4 Max. 25F84 runs this configuration; 25G83 runs [`CONFIG_25G83`], 26B123 runs
-/// [`BASE`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and 26B123.
+/// [`CONFIG_26B123`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and
+/// 26B123.
 pub(crate) const CONFIG: Config = Config {
     firmware: fw::variant::Firmware::Identified(&BUILDS),
     ..BASE
@@ -83,7 +85,7 @@ const BUILDS: [fw::variant::Build; 5] = [
         ..BUILD_25G83_32CORE
     },
     fw::variant::Build {
-        config: Some(&BASE),
+        config: Some(&CONFIG_26B123),
         ..BUILD_26B123
     },
     fw::variant::Build {
@@ -258,6 +260,14 @@ const CONFIG_25G83: Config = Config {
     ..BASE
 };
 
+/// The 40-core M4 Max on 26B123: [`BASE`] with GPU sleep restart enabled, matching the 32-core
+/// 26B123 and 40-core 25G83 configurations.
+const CONFIG_26B123: Config = Config {
+    firmware: fw::variant::Firmware::Identified(&[BUILD_26B123]),
+    sleep_restart: true,
+    ..BASE
+};
+
 pub(crate) const CHIP_ID: u32 = 0x6041;
 
 pub(crate) const REGISTER_WINDOWS: [RegisterWindow; 25] = [
@@ -402,8 +412,8 @@ pub(super) const REGION_C: RegionCConfig = RegionCConfig {
 };
 
 const CHIP: v25g83::Chip = v25g83::Chip {
-    max_power_mw: MAX_POWER_MW,
-    leakage: {
+    max_power_mw: Some(MAX_POWER_MW),
+    leakage: Some({
         let mut words = [0; 56];
         words[0] = 0x44f9_c000;
         words[1] = 0x44f7_2000;
@@ -416,8 +426,8 @@ const CHIP: v25g83::Chip = v25g83::Chip {
         words[52] = 0x4404_0000;
         words[54] = 0x43df_8000;
         words
-    },
-    aon_table: &[],
+    }),
+    aon_table: false,
     hw_data_words: HW_DATA_WORDS,
     power_config_words: POWER_CONFIG_WORDS,
     perf_a_replicate_lanes: true,
@@ -552,7 +562,6 @@ const POWER_CONFIG_WORDS: &[(usize, u32, usize)] = &[
     (0x728, 0x4a714, 1),
     (0x7a8, 0x4a714, 1),
     (0x920, 0x3dd00000, 1),
-    (0x9ec, 0xbbfca403, 1),
     (0x9f0, 0x28, 1),
     (0xa70, 0x4, 1),
     (0xa7c, 0x0, 1),

@@ -75,6 +75,7 @@ struct ave_ctx {
 
 struct ave_dev {
 	struct device *dev;
+	struct apple_ave_dma_faults *dma_faults;
 	struct mutex hw_lock;
 	enum ave_fw_state fw_state;
 	struct ave_ctx *sessions[AVE_MAX_SESSIONS];

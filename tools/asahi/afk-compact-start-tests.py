@@ -67,11 +67,11 @@ MUTATIONS = {
         '\t\t       bitmap_empty(service->cmd_map, MAX_PENDING_CMDS);\n'
         '\t\tspin_unlock_irqrestore(&service->lock, flags);\n'
         '\t\tif (free) {\n'
-        '\t\t\tservice->power_gen = gen;\n'
+        '\t\t\tWRITE_ONCE(service->power_gen, gen);\n'
         '\t\t\treturn service;\n'
         '\t\t}\n'
         '\t\tbreak;',
-        '\t\tservice->power_gen = gen;\n'
+        '\t\tWRITE_ONCE(service->power_gen, gen);\n'
         '\t\treturn service;',
     ),
     'discard-clears-pinned-ops': (
@@ -254,21 +254,35 @@ struct apple_dcp {
 	struct dptx_port dptxport[2];
 	struct dcp_desktop_state *desktop;
 	bool has_panel;
+	bool desktop_external;
 };
 
 struct apple_dcp_afkep {
 	struct apple_dcp *dcp;
 	u32 endpoint;
 	bool compact;
+	spinlock_t lock;
+	unsigned int tx_active;
 	const struct apple_epic_service_ops *ops;
 	struct apple_epic_service services[AFK_MAX_CHANNEL];
 	u32 num_channels;
 	unsigned int service_wq;
 };
 
+static int afk_tx_admit_locked(struct apple_dcp_afkep *ep)
+{
+	(void)ep;
+	return 0;
+}
+
 static bool dcp_has_panel(struct apple_dcp *dcp)
 {
 	return dcp->has_panel;
+}
+
+static bool dcp_desktop_external(struct apple_dcp *dcp)
+{
+	return dcp->desktop_external;
 }
 
 static bool dcp_fw_is_14_7(const struct apple_dcp *dcp)
@@ -837,6 +851,9 @@ def main():
         function(sources[AFK_C], 'afk_start_compact_service'),
         function(sources[AFK_C], 'afk_start_service'),
         function(sources[AFK_C], 'afk_compact_cut_of'),
+        # No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP.
+        'static const struct apple_epic_service_ops *dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *name, bool cut)\n'
+        '{ (void)ep; (void)name; (void)cut; return NULL; }\n',
         function(sources[AFK_C], 'afk_compact_match_service'),
         function(sources[AFK_C], 'afk_compact_slot'),
         function(sources[AFK_C], 'afk_recv_handle_compact_init'),

@@ -97,6 +97,7 @@ struct BuildContext<'a> {
     alloc: &'a Allocator<'a>,
     resources: &'a BuildResources,
     slot: u8,
+    cluster_affinity: u32,
     first: &'a Arc<Packet>,
 }
 
@@ -134,6 +135,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         let pool = match existing {
             Some(pool) => pool,
@@ -239,6 +241,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         pool.ensure_backing(&alloc, &resources.global, client)
     }
@@ -258,12 +261,18 @@ impl super::super::Backend {
         } else {
             None
         };
-        let (resources, build) = {
+        let (resources, build, cluster_affinity) = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
             if !lease.is_current() {
                 return Err(EAGAIN);
             }
+            let cluster_affinity = if let Some(board) = self.shared.m5_board {
+                let pair_index = firmware.queues.admission.pair_index(self.owner, slot)?;
+                crate::g17::pairs::cluster_affinity(pair_index, board.clusters)
+            } else {
+                0
+            };
             if !firmware.queues.prepare_render_ids(slot, self.owner, optional)? {
                 return Ok(());
             }
@@ -315,6 +324,7 @@ impl super::super::Backend {
                             let alloc = Allocator {
                                 dev: &dev,
                                 uat: &resources.uat,
+                                client: None,
                             };
                             if resources.uat.is_m5() {
                                 return self.prepare_pool_backing(
@@ -336,14 +346,10 @@ impl super::super::Backend {
                         if firmware.queues.teardown.releasing(pair.context()) {
                             return Err(EBUSY);
                         }
-                        // On M5 a different logical context, even of the same VM,
-                        // gets its own graph; only a pool rebind of the same
-                        // context keeps the graph and its queue records.
-                        let foreign = if resources.uat.is_m5() {
-                            !Arc::ptr_eq(pair.context(), &self.context)
-                        } else {
-                            !Arc::ptr_eq(pair.context().status(), self.context.status())
-                        };
+                        // A different logical context, even of the same VM, gets
+                        // its own graph; only a pool rebind of the same context
+                        // keeps the graph and its queue records (`Pair::prepare_bind`).
+                        let foreign = !Arc::ptr_eq(pair.context(), &self.context);
                         if foreign {
                             firmware
                                 .queues
@@ -372,8 +378,9 @@ impl super::super::Backend {
                             .pair
                             .as_ref()
                             .is_some_and(|pair| pair.published_in_flight());
-                        entry.borrowed_dependencies =
-                            entry.pair.as_ref().map(|pair| pair.dependency_snapshot());
+                        entry.snapshot_dependencies();
+                        entry.borrowed_replay =
+                            entry.pair.as_ref().and_then(|pair| pair.replay_frontier());
                         entry.borrowed_switch =
                             entry.pair.as_ref().and_then(|pair| pair.switch_in_flight());
                         Build::Rebind {
@@ -392,11 +399,12 @@ impl super::super::Backend {
                         metrics,
                     )
                 };
-            (resources, build)
+            (resources, build, cluster_affinity)
         };
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         let fresh_graph = match &build {
             Build::Fresh(..) | Build::Parked { .. } => true,
@@ -407,6 +415,7 @@ impl super::super::Backend {
             alloc: &alloc,
             resources: &resources,
             slot,
+            cluster_affinity,
             first,
         };
         match build {
@@ -445,6 +454,7 @@ impl super::super::Backend {
             alloc,
             resources,
             slot,
+            cluster_affinity,
             first,
         } = *ctx;
         let built = (|| -> Result<KBox<Pair>> {
@@ -470,6 +480,7 @@ impl super::super::Backend {
                 metrics,
                 reservation.buffer,
                 pm_generation,
+                cluster_affinity,
                 first,
                 resources.config.clusters,
                 resources.config.deflake,
@@ -534,6 +545,7 @@ impl super::super::Backend {
             alloc,
             resources,
             slot,
+            cluster_affinity,
             first,
         } = *ctx;
         let built = (|| -> Result<_> {
@@ -557,6 +569,7 @@ impl super::super::Backend {
                 metrics,
                 buffer,
                 pm_generation,
+                cluster_affinity,
                 first,
             )?;
             let storage = KBox::<Pair>::new_uninit(GFP_KERNEL)?;
@@ -665,6 +678,7 @@ impl super::super::Backend {
             alloc,
             resources,
             slot,
+            cluster_affinity,
             first,
         } = *ctx;
         let prepared = (|| {
@@ -689,6 +703,7 @@ impl super::super::Backend {
                 metrics,
                 buffer,
                 pm_generation,
+                cluster_affinity,
                 first,
             )
         })();
@@ -757,7 +772,8 @@ impl super::super::Backend {
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
-            entry.borrowed_dependencies = None;
+            entry.clear_dependencies();
+            entry.borrowed_replay = None;
             entry.borrowed_switch = None;
             // A displaced context's release is armed now: its other pairs are held as well.
             firmware.queues.sync_render_holds();
@@ -936,6 +952,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &uat,
+            client: None,
         };
         let mut growth = None;
         let busy = matches!(growth_target, Some((_, _, None)));

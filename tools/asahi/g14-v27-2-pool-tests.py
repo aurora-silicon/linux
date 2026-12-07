@@ -47,6 +47,11 @@ mod fw { pub mod types {
 } }
 '''
 
+# The pool's layout only selects compute encodings (`encode`), which these tests do not run.
+ABI_SHIMS = r'''
+pub(crate) struct Layout;
+'''
+
 TESTS = r'''
 fn pool() -> CommandPool {
     let array = |size, va| fw::types::GpuArray { bytes: vec![0; size], va };
@@ -58,6 +63,7 @@ fn pool() -> CommandPool {
         cursors: array(POOL_SLOTS * 0x40, 0x400000),
         stamps: array(POOL_SLOTS * 0x80, 0x500000),
         preempt1: 0,
+        layout: &g14_v27_2_abi::Layout,
     }
 }
 
@@ -159,7 +165,7 @@ def main():
                           for name in ['POOL_SLOTS', 'COMMAND_STRIDE', 'STREAM_STRIDE'])
     helpers = '\n'.join(block(abi, 'pub(crate) fn ' + name + '(')
                         for name in ['pool_command', 'spare_buffer'])
-    program = (SHIMS + constants + '\nmod g14_v27_2_abi {\n' + helpers + '\n}\n'
+    program = (SHIMS + constants + '\nmod g14_v27_2_abi {\n' + ABI_SHIMS + helpers + '\n}\n'
                + 'mod g14_v27_2_render {\n' + block(render, 'pub(crate) struct Common {')
                + '\n}\n' + block(source, 'pub(crate) struct CommandPool {')
                + '\nimpl CommandPool {\n' + encoder + '\n' + publish + '\n}\n' + TESTS)
