@@ -325,6 +325,8 @@ static bool has_impdef_pmuv3(const struct arm64_cpu_capabilities *entry, int sco
  * that list also turns on the IMPDEF PMUv3 traps, unverified here.
  */
 static const struct midr_range apple_broken_seis_cpus[] = {
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_DONAN_E),
+	MIDR_ALL_VERSIONS(MIDR_APPLE_M4_DONAN_P),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T6040_E),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_T6040_P),
 	MIDR_ALL_VERSIONS(MIDR_APPLE_TAHITI_E),

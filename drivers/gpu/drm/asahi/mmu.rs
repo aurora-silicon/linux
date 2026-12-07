@@ -477,6 +477,8 @@ struct VmInner {
     /// Firmware-visible shared L2 window mirrored dynamically on kernel mappings.
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     firmware_window: Option<FirmwareWindow>,
+    /// Accumulated TLB invalidation ranges deferred during a batched VM_BIND.
+    deferred_tlbi: Option<KVec<(u64, u64)>>,
 }
 
 /// GPUVA filled from a kernel sparse tile instead of its GEM's first page.
@@ -990,20 +992,7 @@ impl gpuvm::DriverGpuVm for VmInner {
             self.page_table.unmap_pages(unmap_start..unmap_end)?;
         }
 
-        if let Some(asid) = self.slot() {
-            mem::sync();
-            self.tlbi_range(asid as u8, unmap_start, unmap_range as usize);
-            mod_dev_dbg!(
-                self.dev,
-                "MMU: flush range: asid={:#x} start={:#x} len={:#x}\n",
-                asid,
-                unmap_start,
-                unmap_range,
-            );
-            mem::sync();
-        }
-
-        self.tlbi_contexts_naming_root(unmap_start, unmap_range as usize);
+        self.invalidate_or_defer(unmap_start, unmap_range);
 
         // One surviving piece inherits the removed node's charge (net zero once
         // `remap_ret.unmapped_va` drops below); if both pieces survive, the second
@@ -1082,20 +1071,7 @@ impl VmInner {
                 .unmap_pages(va.addr()..(va.addr() + va.length()))?;
         }
 
-        if let Some(asid) = self.slot() {
-            mem::sync();
-            self.tlbi_range(asid as u8, va.addr(), va.length() as usize);
-            mod_dev_dbg!(
-                self.dev,
-                "MMU: flush range: asid={:#x} start={:#x} len={:#x}\n",
-                asid,
-                va.addr(),
-                va.length(),
-            );
-            mem::sync();
-        }
-
-        self.tlbi_contexts_naming_root(va.addr(), va.length() as usize);
+        self.invalidate_or_defer(va.addr(), va.length());
 
         Ok(())
     }
@@ -1127,6 +1103,65 @@ impl VmInner {
             }
         }
         self.tlbi_contexts_naming_root(addr, size);
+    }
+
+    /// Record a TLB invalidation range for batched flushing, or issue it immediately.
+    fn invalidate_or_defer(&mut self, iova: u64, size: u64) {
+        if let Some(ref mut ranges) = self.deferred_tlbi {
+            if ranges.push((iova, size), GFP_KERNEL).is_ok() {
+                return;
+            }
+        }
+        if let Some(asid) = self.slot() {
+            mem::sync();
+            self.tlbi_range(asid as u8, iova, size as usize);
+            mem::sync();
+        }
+        self.tlbi_contexts_naming_root(iova, size as usize);
+    }
+
+    /// Flush all TLB invalidation ranges accumulated during a batched VM_BIND.
+    fn flush_deferred_tlbi(&mut self) {
+        let ranges = match self.deferred_tlbi.take() {
+            Some(r) => r,
+            None => return,
+        };
+        if ranges.is_empty() {
+            return;
+        }
+        if let Some(asid) = self.slot() {
+            mem::sync();
+            for &(iova, size) in ranges.iter() {
+                self.tlbi_range(asid as u8, iova, size as usize);
+            }
+            mem::sync();
+        }
+        let contexts = match self.uat_inner.firmware {
+            UatFirmware::Handoff if !self.uat_inner.m4_adopted => {
+                mem::sync();
+                return;
+            }
+            _ => self
+                .uat_inner
+                .lock()
+                .contexts_naming_root(self.ttb(), self.uat_inner.m4_adopted),
+        };
+        mem::sync();
+        if contexts != 0 {
+            let no_peer = self.uat_inner.firmware.is_no_peer();
+            for ctx in 0..UAT_NUM_CTX {
+                if contexts & (1 << ctx) != 0 {
+                    for &(iova, size) in ranges.iter() {
+                        if no_peer {
+                            mem::tlbi_range(ctx as u8, iova as usize, size as usize);
+                        } else {
+                            mem::tlbi_range_or_asid(ctx as u8, iova as usize, size as usize);
+                        }
+                    }
+                }
+            }
+            mem::sync();
+        }
     }
 
     /// A mutation that only maps addresses nothing maps yet: GPUVM runs the unmap and remap
@@ -2676,7 +2711,7 @@ impl Vm {
         };
         let bind_sequence = Arc::new(AtomicU64::new(0), GFP_KERNEL)?;
         let unique_gpuvm = gpuvm::GpuVm::new::<Error, _>(
-            c"Asahi::GpuVm",
+            c"Aurora::GpuVm",
             &dev,
             &*dummy_obj.gem,
             gpuvm_range,
@@ -2696,6 +2731,7 @@ impl Vm {
                 sparse_tiles: [None, None],
                 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
                 firmware_window: None,
+                deferred_tlbi: None,
             },
         )?;
         let gpuvm = ARef::from(&*unique_gpuvm);

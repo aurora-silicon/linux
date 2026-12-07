@@ -55,6 +55,19 @@ pub(super) fn merge(fences: &[Fence]) -> Result<Fence> {
     Ok(unsafe { Fence::from_raw(merged) })
 }
 
+impl Leaf {
+    /// Clones a live reference to this leaf's `dma_fence` so non-convertible leaves can remain
+    /// as host scheduler dependencies alongside converted firmware sources.
+    pub(crate) fn clone_fence(&self) -> Fence {
+        // SAFETY: `self` owns a live reference to `self.fence`; taking another reference and
+        // wrapping it in `Fence` transfers that new reference without invalidating `self`.
+        unsafe {
+            bindings::dma_fence_get(self.fence);
+            Fence::from_raw(self.fence)
+        }
+    }
+}
+
 impl Drop for Leaf {
     fn drop(&mut self) {
         // SAFETY: Successful collection transfers exactly one owned reference.
@@ -62,9 +75,9 @@ impl Drop for Leaf {
     }
 }
 
-const INLINE_LEAVES: usize = 4;
+const INLINE_LEAVES: usize = 8;
 
-/// Owned collected leaves: stack-backed for the common <= 4-leaf case (zero heap allocation),
+/// Owned collected leaves: stack-backed for the common <= 8-leaf case (zero heap allocation),
 /// spilling to a `KVec` only when an input holds more distinct leaves.
 pub(crate) enum Leaves {
     Inline {
@@ -246,14 +259,17 @@ fn dedup(fences: &mut KVVec<Fence>) {
 /// What one command of a submission waits on for the submission's `inputs` (the fences as
 /// userspace passed them): the list the commands share, or, when its compute sources take some
 /// of them over in firmware (`covered`), a list of its own with the rest. `None`: nothing to wait
-/// for.
+/// for. When the command has no firmware sources, borrow the shared list without scanning.
 pub(crate) fn command_inputs<'a>(
     shared: Option<&kernel::sync::Arc<Inputs>>,
     inputs: impl Iterator<Item = &'a Fence> + Clone,
-    covered: impl Fn(&Fence) -> bool,
+    covered: Option<impl Fn(&Fence) -> bool>,
 ) -> Result<Option<CommandInputs>> {
     let Some(shared) = shared else {
         return Ok(None);
+    };
+    let Some(covered) = covered else {
+        return shared.for_command().map(Some);
     };
     if !inputs.clone().any(|fence| covered(fence)) {
         return Ok(Some(shared.for_command()?));
@@ -386,12 +402,70 @@ impl ReaderHint {
     }
 }
 
+/// Converted sources still behind a pending host timestamp publication of their own queue
+/// (Hop C Stage C2). The consumer converts them anyway and keeps the two host-side guarantees
+/// that publication gave:
+///
+/// - `links`: the sources' pending publications. The consumer's own publication is chained
+///   behind them, so its public fence signals only after their timestamp writers' host writes,
+///   and their inherited failures reach it (`Publication::predecessor_done`).
+/// - `timestamp_waits`: the completion fences of those timestamp writers. A consumer that reads
+///   or resets queries on the GPU waits for them on the host (as a same-queue one does,
+///   `queue::collect_timestamp_waits`), and every consumer inherits them for its own queue.
+///
+/// `submissions` names the chained sources, whose publication may still be pending when the
+/// consumer is published.
+pub(super) struct Chain {
+    pub(super) links: KVec<Arc<super::completion::Publication>>,
+    pub(super) timestamp_waits: KVec<Fence>,
+    pub(super) submissions: KVec<Arc<Submission>>,
+}
+
+impl Chain {
+    pub(super) const fn new() -> Self {
+        Self { links: KVec::new(), timestamp_waits: KVec::new(), submissions: KVec::new() }
+    }
+
+    /// Chains `submission` if a publication of its queue is still pending: `Ok(true)` if so,
+    /// `Ok(false)` if nothing is pending any more, an error if it cannot (the caller keeps its
+    /// host wait).
+    pub(super) fn add(&mut self, submission: &Arc<Submission>) -> Result<bool> {
+        if self.submissions.iter().any(|known| Arc::ptr_eq(known, submission)) {
+            return Ok(true);
+        }
+        self.submissions.reserve(1, GFP_KERNEL)?;
+        if !submission.pending_publication_links(&mut self.links, &mut self.timestamp_waits)? {
+            return Ok(false);
+        }
+        self.submissions.push_within_capacity(submission.clone()).map_err(|_| ENOMEM)?;
+        CHAINED.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+}
+
+/// Whether a source that [`Submission::source_status`] reported `retired` needs nothing more
+/// from a consumer. Retirement is set when the last member retires on the GPU, but a member
+/// behind a pending host timestamp publication of its queue completes publicly only after that
+/// publication: the consumer must still chain behind it ([`Chain`]).
+pub(super) fn retired_source_complete(
+    retired: bool,
+    pending_publication: impl FnOnce() -> bool,
+) -> bool {
+    retired && !pending_publication()
+}
+
 #[pin_data]
 pub(super) struct Sources {
     inputs: KVec<Fence>,
     publication_waits: KVec<Fence>,
     pub(super) sources: KVec<Source>,
     coalesced_errors: KVec<Arc<Submission>>,
+    /// See [`Chain`]. The links go to the consumer's publication at enqueue
+    /// ([`Self::take_links`]); nothing here retains them afterwards.
+    #[pin]
+    links: Mutex<KVec<Arc<super::completion::Publication>>>,
+    chained_timestamp_waits: KVec<Fence>,
+    chained: KVec<Arc<Submission>>,
     #[pin]
     holds: Mutex<KVec<Hold>>,
 }
@@ -401,13 +475,29 @@ impl Sources {
         sources: KVec<Source>,
         coalesced_errors: KVec<Arc<Submission>>,
         publication_waits: KVec<Fence>,
+        chain: Chain,
     ) -> Result<Arc<Self>> {
         CONVERTED.fetch_add(1, Ordering::Relaxed);
         if !publication_waits.is_empty() { PENDING.fetch_add(1, Ordering::Relaxed); }
+        let Chain { links, timestamp_waits: chained_timestamp_waits, submissions: chained } = chain;
         Arc::pin_init(pin_init!(Self {
             inputs, sources, coalesced_errors, publication_waits,
+            links <- new_mutex!(links, "G17 source publication links"),
+            chained_timestamp_waits, chained,
             holds <- new_mutex!(KVec::new(), "G17 source binding loans"),
         }), GFP_KERNEL)
+    }
+    /// The pending publications the consumer's own publication must be chained behind. Taken
+    /// once, by the consumer's enqueue.
+    pub(super) fn take_links(&self) -> KVec<Arc<super::completion::Publication>> {
+        core::mem::take(&mut *self.links.lock())
+    }
+    /// The completion fences of the host timestamp writers the chained sources wait for.
+    pub(super) fn chained_timestamp_waits(&self) -> &[Fence] { &self.chained_timestamp_waits }
+    /// Whether `submission` was converted behind a pending publication of its queue, so its
+    /// publication may still be pending when the consumer is published (see [`Chain`]).
+    pub(super) fn is_chained(&self, submission: &Arc<Submission>) -> bool {
+        self.chained.iter().any(|known| Arc::ptr_eq(known, submission))
     }
     pub(super) fn contains_input(&self, input: &Fence) -> bool {
         self.inputs.iter().any(|fence| fence.raw() == input.raw())
@@ -429,10 +519,193 @@ impl Sources {
 static CONVERTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PUBLISHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PENDING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Sources converted behind a pending host publication of their queue ([`Chain`]).
+static CHAINED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub(super) fn pending_count() -> u64 { PENDING.load(Ordering::Relaxed) }
+pub(super) fn chained_count() -> u64 { CHAINED.load(Ordering::Relaxed) }
 pub(super) fn note_published() { PUBLISHED.fetch_add(1, Ordering::Relaxed); }
 pub(super) fn counters() -> (u64, u64) {
     (CONVERTED.load(Ordering::Relaxed), PUBLISHED.load(Ordering::Relaxed))
+}
+
+/// Why an input of a compute command stayed a host (scheduler) wait instead of a firmware wait
+/// on its producer's kick. Counted per refused command or input; diagnostics only, reported in
+/// the capacity view as `fw_inputs_refused`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Refusal {
+    /// The waiting command is a render on a board or context without shared-execution render
+    /// firmware input waits.
+    ConsumerRender = 0,
+    /// The waiting command writes timestamps the host publishes.
+    ConsumerOutputs,
+    /// The waiting command's own prefix holds unfinished render work, a pending publication or
+    /// a failure of its queue.
+    ConsumerPrefix,
+    /// A leaf is not an output fence of this driver.
+    Foreign,
+    /// The producing ioctl carried more than one command.
+    ProducerMulti,
+    /// The producing command writes timestamps the host publishes.
+    ProducerOutputs,
+    /// The producing compute command did not declare a visible completion.
+    ProducerNotVisible,
+    /// The producing command waited behind a pending host publication of its own queue.
+    ProducerPending,
+    /// The producing command is a render on a board or context without shared-execution render
+    /// sources.
+    ProducerRender,
+    /// The producer belongs to another VM.
+    OtherVm,
+    /// The producer or an input already failed.
+    Failed,
+    /// Collection or bookkeeping could not allocate, or a command named too many sources.
+    Collect,
+    /// A recovery is pending or the device crashed.
+    Recovery,
+    /// The producer has not been handed to its scheduler yet.
+    Unscheduled,
+}
+
+impl Refusal {
+    pub(crate) const COUNT: usize = Refusal::Unscheduled as usize + 1;
+    pub(crate) const NAMES: [&'static str; Self::COUNT] = [
+        "consumer_render", "consumer_outputs", "consumer_prefix", "foreign", "producer_multi",
+        "producer_outputs", "producer_not_visible", "producer_pending", "producer_render",
+        "other_vm", "failed", "collect", "recovery", "unscheduled",
+    ];
+    const ALL: [Self; Self::COUNT] = [
+        Self::ConsumerRender, Self::ConsumerOutputs, Self::ConsumerPrefix, Self::Foreign,
+        Self::ProducerMulti, Self::ProducerOutputs, Self::ProducerNotVisible,
+        Self::ProducerPending, Self::ProducerRender, Self::OtherVm, Self::Failed, Self::Collect,
+        Self::Recovery, Self::Unscheduled,
+    ];
+    /// The refusal stored as `value` by [`Refusal::to_u8`]; [`Refusal::Foreign`] otherwise.
+    pub(crate) fn from_u8(value: u8) -> Self {
+        Self::ALL.get(usize::from(value)).copied().unwrap_or(Self::Foreign)
+    }
+    pub(crate) const fn to_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+static REFUSED: [core::sync::atomic::AtomicU64; Refusal::COUNT] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; Refusal::COUNT];
+/// Render producers a compute consumer named in firmware.
+static RENDER_SOURCES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Multi-command producers a compute consumer named in firmware.
+static MULTI_SOURCES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Consumers that converted at least one firmware source while keeping another input on the host.
+static PARTIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn note_refusal(refusal: Refusal) {
+    REFUSED[refusal as usize].fetch_add(1, Ordering::Relaxed);
+}
+/// [`note_refusal`] for an `Option`-returning collector: always `None`.
+pub(super) fn refuse<T>(refusal: Refusal) -> Option<T> {
+    note_refusal(refusal);
+    None
+}
+pub(super) fn refusals() -> [u64; Refusal::COUNT] {
+    core::array::from_fn(|index| REFUSED[index].load(Ordering::Relaxed))
+}
+pub(super) fn note_render_source() { RENDER_SOURCES.fetch_add(1, Ordering::Relaxed); }
+pub(super) fn render_source_count() -> u64 { RENDER_SOURCES.load(Ordering::Relaxed) }
+pub(super) fn note_multi_source() { MULTI_SOURCES.fetch_add(1, Ordering::Relaxed); }
+pub(super) fn multi_source_count() -> u64 { MULTI_SOURCES.load(Ordering::Relaxed) }
+pub(super) fn note_partial() { PARTIAL.fetch_add(1, Ordering::Relaxed); }
+pub(super) fn partial_count() -> u64 { PARTIAL.load(Ordering::Relaxed) }
+
+/// Whether the output fence of a one-command ioctl may be waited for in firmware by a compute
+/// command of another queue of its VM (a firmware source), or why not.
+///
+/// - A command whose timestamps the host writes completes only after that publication: a
+///   firmware wait on its kick would end before them.
+/// - A command behind a pending host publication of its own queue may become visible to
+///   consumers before its predecessors' timestamps.
+/// - Where completion is reported before a weak compute tail's writes are visible
+///   (`visible_required`), a compute command must end with the strong memory-scoped flush
+///   (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
+/// - A render's fragment kick may be waited for by another logical queue only where cross-context
+///   cache visibility is guaranteed (shared UAT execution contexts or a memory-scope write-back
+///   at fragment completion, `render_sources`). On M5 with per-VM `exec_share`, `render_sources`
+///   is enabled only for queues participating in an execution share, and consumers further require
+///   `same_execution` (matching non-zero `execution_share_id`).
+pub(crate) fn source_eligibility(
+    compute: bool,
+    visible_completion: bool,
+    has_outputs: bool,
+    pending_publication: bool,
+    visible_required: bool,
+    render_sources: bool,
+) -> core::result::Result<(), Refusal> {
+    if has_outputs {
+        return Err(Refusal::ProducerOutputs);
+    }
+    if pending_publication {
+        return Err(Refusal::ProducerPending);
+    }
+    if compute {
+        if visible_completion || !visible_required {
+            Ok(())
+        } else {
+            Err(Refusal::ProducerNotVisible)
+        }
+    } else if render_sources {
+        Ok(())
+    } else {
+        Err(Refusal::ProducerRender)
+    }
+}
+
+/// Whether a submission's output fence (one or more commands) may be waited for in firmware by a
+/// compute command of another queue of its VM, returning its member count or the first reason
+/// it cannot.
+///
+/// An aggregate fence signals only once every command in the submission has completed, so every
+/// member must individually satisfy [`source_eligibility`].
+pub(crate) fn submission_source_eligibility<I>(
+    commands: I,
+    visible_required: bool,
+    render_sources: bool,
+) -> core::result::Result<u8, Refusal>
+where
+    I: IntoIterator<Item = (bool, bool, bool, bool)>,
+{
+    let mut count: usize = 0;
+    for (compute, visible_completion, has_outputs, pending_publication) in commands {
+        source_eligibility(
+            compute,
+            visible_completion,
+            has_outputs,
+            pending_publication,
+            visible_required,
+            render_sources,
+        )?;
+        count = count.checked_add(1).ok_or(Refusal::ProducerMulti)?;
+    }
+    if count == 0 {
+        return Err(Refusal::ProducerMulti);
+    }
+    u8::try_from(count).map_err(|_| Refusal::ProducerMulti)
+}
+
+/// Whether a compute command's own queue prefix allows converting its input fences into firmware
+/// waits: the ordering must have produced no host wait and no covered failure. Covered same-queue
+/// renders ordered in firmware do not block conversion.
+pub(crate) const fn consumer_prefix_allows_sources(
+    has_host_waits: bool,
+    has_covered_failure: bool,
+) -> bool {
+    !has_host_waits && !has_covered_failure
+}
+
+/// Whether any input of a command is still unsignalled: only then is a refusal to convert its
+/// inputs worth counting.
+pub(super) fn has_pending_input(inputs: &[crate::file::SyncItem]) -> bool {
+    inputs
+        .iter()
+        .any(|input| input.fence.as_ref().is_some_and(|fence| fence_status(fence) == 0))
 }
 
 /// A revalidated compute completion dependency for a direct work descriptor.
@@ -496,6 +769,73 @@ mod tests {
             0, 0, 0, 0, 0, 0, 0, 0,
         ];
         assert_eq!(wait.bytes(0xaabb_cc00, 0x0102_0304_0506_0708), expected);
+    }
+
+    #[test]
+    fn source_eligibility_keeps_compute_rules_and_gates_renders() {
+        use super::{source_eligibility as eligible, Refusal};
+        // Compute: unchanged from the single-command rule.
+        assert_eq!(eligible(true, true, false, false, true, false), Ok(()));
+        assert_eq!(eligible(true, false, false, false, false, false), Ok(()));
+        assert_eq!(eligible(true, false, false, false, true, true), Err(Refusal::ProducerNotVisible));
+        // Renders only where the board takes render sources.
+        assert_eq!(eligible(false, false, false, false, true, true), Ok(()));
+        assert_eq!(eligible(false, false, false, false, true, false), Err(Refusal::ProducerRender));
+        // Host-published timestamps and pending publications refuse either engine.
+        assert_eq!(eligible(false, false, true, false, true, true), Err(Refusal::ProducerOutputs));
+        assert_eq!(eligible(true, true, false, true, true, true), Err(Refusal::ProducerPending));
+        for value in 0..=Refusal::COUNT as u8 {
+            let refusal = Refusal::from_u8(value);
+            if usize::from(value) < Refusal::COUNT {
+                assert_eq!(refusal.to_u8(), value);
+            } else {
+                assert_eq!(refusal, Refusal::Foreign);
+            }
+        }
+        // Multi-command and mixed render+compute submissions.
+        assert_eq!(
+            super::submission_source_eligibility([(false, false, false, false); 2], true, true),
+            Ok(2)
+        );
+        assert_eq!(
+            super::submission_source_eligibility(
+                [
+                    (false, false, false, false),
+                    (true, true, false, false),
+                    (false, false, false, false),
+                ],
+                true,
+                true,
+            ),
+            Ok(3)
+        );
+        assert_eq!(
+            super::submission_source_eligibility(
+                [(false, false, false, false), (true, false, false, false)],
+                true,
+                true,
+            ),
+            Err(Refusal::ProducerNotVisible)
+        );
+        assert_eq!(
+            super::submission_source_eligibility(
+                [(false, false, false, false), (false, false, true, false)],
+                true,
+                true,
+            ),
+            Err(Refusal::ProducerOutputs)
+        );
+        assert_eq!(
+            super::submission_source_eligibility([(false, false, false, false); 2], true, false),
+            Err(Refusal::ProducerRender)
+        );
+        assert_eq!(
+            super::submission_source_eligibility(core::iter::empty(), true, true),
+            Err(Refusal::ProducerMulti)
+        );
+        assert!(super::consumer_prefix_allows_sources(false, false));
+        assert!(!super::consumer_prefix_allows_sources(true, false));
+        assert!(!super::consumer_prefix_allows_sources(false, true));
     }
 
     #[test]
@@ -633,17 +973,17 @@ mod inputs_tests {
         let container = merge(&fences).unwrap();
         let mut heads = KVec::new();
         heads.push(container.clone(), GFP_KERNEL).unwrap();
-        let sources = Sources::new(heads, KVec::new(), KVec::new(), KVec::new()).unwrap();
+        let sources = Sources::new(heads, KVec::new(), KVec::new(), KVec::new(), Chain { links: KVec::new(), timestamp_waits: KVec::new(), submissions: KVec::new() }).unwrap();
         // The submission keeps the container's base fences, which the sources do not list.
         let inputs = Inputs::new(core::iter::once(&container)).unwrap().unwrap();
         assert!(inputs.fences().iter().all(|fence| !sources.contains_input(fence)));
         // Coverage is decided on the inputs as passed, so the command still waits on none.
         let covered = |fence: &Fence| sources.contains_input(fence);
-        assert!(command_inputs(Some(&inputs), core::iter::once(&container), covered).unwrap().is_none());
+        assert!(command_inputs(Some(&inputs), core::iter::once(&container), Some(covered)).unwrap().is_none());
         // With an input the sources leave, the command waits on that one only, in its own list.
         let other = Fence::from_fence(&independent(&contexts).unwrap());
         let both = Inputs::new([&container, &other]).unwrap().unwrap();
-        let own = command_inputs(Some(&both), [&container, &other].into_iter(), covered)
+        let own = command_inputs(Some(&both), [&container, &other].into_iter(), Some(covered))
             .unwrap()
             .unwrap();
         assert!(!own.shares_with(&both.for_command().unwrap()));

@@ -69,6 +69,13 @@ enum apple_clpc_rail {
 #define APPLE_CLPC_SAMPLE_MS	4
 /* Busy threshold of a CPU cluster, percent of the sampling period */
 #define APPLE_CLPC_BUSY_PCT	50
+/*
+ * States of the per-CPU idle timers: disarmed, armed, or disarmed by the
+ * timer of CPU (state - APPLE_CLPC_IDLE_WOKEN) that woke sampling.
+ */
+#define APPLE_CLPC_IDLE_OFF	0
+#define APPLE_CLPC_IDLE_ARMED	1
+#define APPLE_CLPC_IDLE_WOKEN	2
 /* Time a rail keeps its last request after demand stops */
 #define APPLE_CLPC_HOLD_MS	32
 /*
@@ -104,8 +111,9 @@ enum apple_clpc_rail {
 /**
  * struct apple_clpc_hw - per-SoC CLPC parameters
  * @rail: PMC rail of the DCS and of the fabric
- * @sustain: consecutive busy samples before a cluster requests a state;
- *	0 or 1 for the first
+ * @sustain: consecutive busy samples before a cluster in the lower half of
+ *	its range, or in the low-power profile, requests a state; 0 or 1 for
+ *	the first. A cluster in the upper half asks on its first busy sample.
  * @map: state of each rail for a busy cluster below 25, 50, 75 and 100
  *	percent of its maximum frequency
  * @gpu_demand: streaming GPU work requests @gpu
@@ -243,6 +251,9 @@ struct apple_clpc_idle_timer {
 	struct apple_clpc *clpc;
 	u64 last_idle;
 	u64 last_wall;
+	/* Start of the busy window with which this timer woke sampling */
+	u64 wake_idle;
+	u64 wake_wall;
 };
 
 struct apple_clpc {
@@ -266,6 +277,7 @@ struct apple_clpc {
 	cpumask_t idle_online_cpus;
 	struct hlist_node cpuhp_node;
 	bool cpuhp_added;
+	/* APPLE_CLPC_IDLE_* */
 	atomic_t idle_armed;
 	struct mutex sample_lock;
 	bool stopped;
@@ -862,19 +874,26 @@ static void apple_clpc_cluster_step(const struct apple_clpc *clpc,
 				    struct apple_clpc_cluster *cl,
 				    unsigned int busy, unsigned int level)
 {
-	unsigned int q, rail;
+	unsigned int q, rail, sustain = clpc->hw->sustain;
 
 	cl->busy = busy;
 	cl->level = level;
 	q = min_t(unsigned int, level / (100 / APPLE_CLPC_LEVELS),
 		  APPLE_CLPC_LEVELS - 1);
+	/*
+	 * cpufreq takes a cluster to the upper half of its range for a burst,
+	 * not for background wakeups: such a cluster asks on its first busy
+	 * sample. Lower clocks, and the low-power profile, keep the streak.
+	 */
+	if (q >= APPLE_CLPC_LEVELS / 2 && !READ_ONCE(clpc->low_power))
+		sustain = min(sustain, 1U);
 	if (busy < APPLE_CLPC_BUSY_PCT)
 		cl->streak = 0;
 	else if (cl->streak < clpc->hw->sustain)
 		cl->streak++;
 	for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
 		cl->request[rail] = busy >= APPLE_CLPC_BUSY_PCT &&
-				    cl->streak >= clpc->hw->sustain ?
+				    cl->streak >= sustain ?
 				    apple_clpc_cpu_state(clpc, rail, q) : 0;
 }
 
@@ -935,9 +954,10 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 	struct apple_clpc *clpc = t->clpc;
 	unsigned int cpu = smp_processor_id();
 	unsigned long step = apple_clpc_idle_step();
-	u64 wall, idle, dw, di;
+	u64 wall, idle, dw, di, start_wall, start_idle;
 
-	if (READ_ONCE(clpc->stopped) || !atomic_read(&clpc->idle_armed))
+	if (READ_ONCE(clpc->stopped) ||
+	    atomic_read(&clpc->idle_armed) != APPLE_CLPC_IDLE_ARMED)
 		return;
 
 	idle = get_cpu_idle_time(cpu, &wall, 0);
@@ -953,6 +973,8 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 		return;
 	}
 	di = idle - t->last_idle;
+	start_wall = t->last_wall;
+	start_idle = t->last_idle;
 	t->last_wall = wall;
 	t->last_idle = idle;
 
@@ -966,9 +988,42 @@ static void apple_clpc_idle_timer_fn(struct timer_list *timer)
 		return;
 	}
 
-	if (atomic_cmpxchg(&clpc->idle_armed, 1, 0) == 1)
+	/*
+	 * Write the busy window before the state that names this CPU, which
+	 * disarms the timers in the same step. The sample reads the window
+	 * only after it takes that state, and no timer of this CPU runs again
+	 * until sampling arms them.
+	 */
+	t->wake_wall = start_wall;
+	t->wake_idle = start_idle;
+	if (atomic_cmpxchg_release(&clpc->idle_armed, APPLE_CLPC_IDLE_ARMED,
+				   APPLE_CLPC_IDLE_WOKEN + cpu) ==
+	    APPLE_CLPC_IDLE_ARMED)
 		mod_delayed_work(system_freezable_power_efficient_wq,
 				 &clpc->work, 0);
+}
+
+/*
+ * The sample baselines of an idle system date from before its idle spell,
+ * over which the CPU whose idle timer woke sampling looks idle: the first
+ * sample would miss the burst that woke it. Start that CPU's baselines at
+ * the busy window the timer saw instead, where they are older. Disarm the
+ * idle timers and take that CPU in one step.
+ */
+static void apple_clpc_seed_wake(struct apple_clpc *clpc)
+{
+	struct apple_clpc_idle_timer *t;
+	int state = atomic_xchg_acquire(&clpc->idle_armed, APPLE_CLPC_IDLE_OFF);
+	unsigned int cpu;
+
+	if (state < APPLE_CLPC_IDLE_WOKEN || !clpc->idle_timers)
+		return;
+	cpu = state - APPLE_CLPC_IDLE_WOKEN;
+	t = per_cpu_ptr(clpc->idle_timers, cpu);
+	if (t->wake_wall > clpc->wall[cpu]) {
+		clpc->wall[cpu] = t->wake_wall;
+		clpc->idle[cpu] = t->wake_idle;
+	}
 }
 
 static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
@@ -982,7 +1037,8 @@ static int apple_clpc_cpu_online(unsigned int cpu, struct hlist_node *node)
 
 	guard(mutex)(&clpc->idle_lock);
 	cpumask_set_cpu(cpu, &clpc->idle_online_cpus);
-	if (READ_ONCE(clpc->stopped) || !atomic_read(&clpc->idle_armed))
+	if (READ_ONCE(clpc->stopped) ||
+	    atomic_read(&clpc->idle_armed) != APPLE_CLPC_IDLE_ARMED)
 		return 0;
 
 	t = per_cpu_ptr(clpc->idle_timers, cpu);
@@ -1024,7 +1080,7 @@ static void apple_clpc_arm_idle(struct apple_clpc *clpc)
 	 * cpus_read_lock() inside sample_lock.
 	 */
 	guard(mutex)(&clpc->idle_lock);
-	atomic_set(&clpc->idle_armed, 0);
+	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_OFF);
 	smp_mb();
 	for_each_possible_cpu(cpu) {
 		struct apple_clpc_idle_timer *t = per_cpu_ptr(clpc->idle_timers, cpu);
@@ -1037,7 +1093,7 @@ static void apple_clpc_arm_idle(struct apple_clpc *clpc)
 
 		t->last_idle = get_cpu_idle_time(cpu, &t->last_wall, 0);
 	}
-	atomic_set(&clpc->idle_armed, 1);
+	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_ARMED);
 	smp_mb();
 	for_each_cpu(cpu, &clpc->idle_online_cpus) {
 		struct apple_clpc_idle_timer *t = per_cpu_ptr(clpc->idle_timers, cpu);
@@ -1094,7 +1150,9 @@ static void apple_clpc_queue(struct apple_clpc *clpc, bool idle)
 		return;
 	}
 
-	atomic_set(&clpc->idle_armed, 0);
+	/* Leave a woken state for the sample to take. */
+	atomic_cmpxchg(&clpc->idle_armed, APPLE_CLPC_IDLE_ARMED,
+		       APPLE_CLPC_IDLE_OFF);
 	idle = idle && !clpc->hw->idle_on_time;
 	/* A demand edge can queue work while the deferrable pass is pending.
 	 * Keep one sampling cadence once the serialized pass settles.
@@ -1676,9 +1734,10 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	unsigned long now = jiffies;
 	unsigned int i, rail;
 	u32 reason = 0, floor = 0;
+	bool ramping = false;
 	bool ane_running = false;
 
-	atomic_set(&clpc->idle_armed, 0);
+	apple_clpc_seed_wake(clpc);
 	clpc->samples++;
 	if (!cpumask_equal(clpc->covered, cpu_possible_mask) &&
 	    (!clpc->has_pmc || time_after_eq(now, clpc->next_scan))) {
@@ -1691,6 +1750,8 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 			struct apple_clpc_cluster *cl = &clpc->clusters[i];
 
 			apple_clpc_sample_cluster(clpc, cl);
+			/* A busy cluster may ask on a later sample. */
+			ramping |= cl->busy >= APPLE_CLPC_BUSY_PCT;
 			for (rail = 0; rail < APPLE_CLPC_RAILS; rail++)
 				demand[rail] = max(demand[rail], cl->request[rail]);
 		}
@@ -1762,9 +1823,10 @@ static void apple_clpc_sample(struct apple_clpc *clpc)
 	 * a dense GPU submission streak is building, and in low power when an
 	 * SMC package power target is active. A static ceiling is applied
 	 * synchronously on profile change and a High Power only profile has
-	 * nothing to poll at idle, so both stay deferrable.
+	 * nothing to poll at idle, so both stay deferrable. A busy CPU cluster
+	 * building its streak is sampled on time too.
 	 */
-	apple_clpc_queue(clpc, !floor && !clpc->cpg_keepalive_active &&
+	apple_clpc_queue(clpc, !floor && !ramping && !clpc->cpg_keepalive_active &&
 			 !clpc->gpu_on && !clpc->gpu_dense_streak &&
 			 !clpc->ane_qos_khz &&
 			 !apple_clpc_power_limited(clpc));
@@ -2021,7 +2083,7 @@ static void apple_clpc_halt(struct apple_clpc *clpc)
 	 * per-CPU idle timer so none can re-queue work, then cancel once more.
 	 */
 	WRITE_ONCE(clpc->stopped, true);
-	atomic_set(&clpc->idle_armed, 0);
+	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_OFF);
 	cancel_delayed_work_sync(&clpc->work);
 	cancel_delayed_work_sync(&clpc->idle_work);
 	if (clpc->idle_timers) {
@@ -2071,7 +2133,7 @@ static void apple_clpc_stop(void *data)
 	apple_clpc_ane_detach(clpc->ane);
 	debugfs_remove_recursive(clpc->debugfs);
 	WRITE_ONCE(clpc->stopped, true);
-	atomic_set(&clpc->idle_armed, 0);
+	atomic_set(&clpc->idle_armed, APPLE_CLPC_IDLE_OFF);
 	if (clpc->cpuhp_added) {
 		cpuhp_state_remove_instance_nocalls(apple_clpc_cpuhp_state,
 						    &clpc->cpuhp_node);
@@ -2809,8 +2871,8 @@ static DEFINE_SIMPLE_DEV_PM_OPS(apple_clpc_pm_ops, apple_clpc_suspend,
 /*
  * T8132: DCS states 0-5 on rail 0, fabric states 0-3 on rail 1. Step the
  * CPU memory floor by frequency quartile and require three busy samples in
- * a row (12 ms), as on T6040, so brief interactive bursts and low-clocked
- * E-core work do not hold top DCS/fabric voltage states. Top-quartile CPU
+ * a row (12 ms) below half of a cluster's range, as on T6040, so brief
+ * low-clocked bursts and E-core work do not hold top DCS/fabric voltage states. Top-quartile CPU
  * work still requests DCS 5 / fabric 3 for full memory bandwidth.
  *
  * The G16 firmware keeps graphics powered while the GPU idles, so its power
@@ -2885,6 +2947,7 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
 		[APPLE_CLPC_DCS] = { 1, 2, 3, 4 },
 		[APPLE_CLPC_SOC] = { 0, 0, 0, 0 },
 	},
+	.sustain = 3,
 	.gpu_demand = true,
 	.gpu = { [APPLE_CLPC_DCS] = 4, [APPLE_CLPC_SOC] = 3 },
 	.gpu_sustain_ms = 64,
@@ -2909,9 +2972,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t8140 = {
  * 41 GB/s and 314 ns at 0 and 0. The second column is provisional until the
  * power of each DCS state is measured.
  *
- * A cluster requests only after three busy samples in a row (12 ms). At idle
- * a single busy sample raised the floor about 60 % of the time, from short
- * bursts of background work; three in a row bring that to about 11 %.
+ * A cluster below half of its range requests only after three busy samples
+ * in a row (12 ms). At idle a single busy sample raised the floor about 60 %
+ * of the time, from short bursts of background work; three in a row bring
+ * that to about 11 %. A cluster in the upper half asks on its first sample.
  * GPU demand bypasses the CPU streak and uses the same qualified DCS 5 /
  * fabric 2 states until publication/in-flight demand ends and HOLD_MS expires.
  * GFX supplier power cannot drive this input: firmware keeps it always on.
@@ -2949,9 +3013,10 @@ static const struct apple_clpc_hw apple_clpc_hw_t6040 = {
  * (VOVD; ADT clpc fabric-mem-separation-max = 3) to sustain full 410/546 GB/s
  * bandwidth, raising 12-thread CPU DRAM reads on J616c from ~256 GB/s at
  * fabric 2 to ~297 GB/s. Step the CPU memory floor by frequency quartile and
- * require three busy samples in a row (12 ms), matching T6040/T8132/T8142, so
- * brief background wakeups and low-clocked E-core bursts do not lift DCS/SOC
- * to their top states; top-quartile CPU work still requests DCS 5 / fabric 3.
+ * require three busy samples in a row (12 ms) below half of a cluster's
+ * range, matching T6040/T8132/T8142, so brief background wakeups and
+ * low-clocked E-core bursts do not lift DCS/SOC to their top states;
+ * top-quartile CPU work still requests DCS 5 / fabric 3.
  *
  * G17 GPU demand uses the same host publication/idle input as T6040 and
  * holds DCS 5 / fabric 3 while GPU work is in flight (~230 GB/s vs ~43 GB/s
@@ -3242,18 +3307,18 @@ static void apple_clpc_t6041_policy_test(struct kunit *test)
 	clpc->ane_states[APPLE_CLPC_DCS] = clpc->hw->ane[APPLE_CLPC_DCS];
 	clpc->ane_states[APPLE_CLPC_SOC] = clpc->hw->ane[APPLE_CLPC_SOC];
 
-	/* Brief bursts (< 3 consecutive busy samples) stay suppressed. */
-	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 80);
+	/* Brief low-clocked bursts (< 3 consecutive busy samples) stay suppressed. */
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 40);
 	KUNIT_EXPECT_EQ(test, cl.streak, 1u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
-	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 80);
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT, 40);
 	KUNIT_EXPECT_EQ(test, cl.streak, 2u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
 
 	/* One quiet sample resets the streak. */
-	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT - 1, 80);
+	apple_clpc_cluster_step(clpc, &cl, APPLE_CLPC_BUSY_PCT - 1, 40);
 	KUNIT_EXPECT_EQ(test, cl.streak, 0u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_DCS], 0u);
 	KUNIT_EXPECT_EQ(test, cl.request[APPLE_CLPC_SOC], 0u);
@@ -4532,8 +4597,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * The boot loader enables no agent on either rail, so without this floor
  * the DRAM controller and the fabric stay at state 0: CPU memcpy caps at
  * about 34 GB/s on the M5 Pro. A busy cluster in the upper half of its range
- * asks for DCS 5 and fabric 2; three busy samples in a row (12 ms) are
- * needed, as on T6040. macOS's CLPC votes from memory stalls instead, which
+ * asks for DCS 5 and fabric 2 on its first busy sample; the lower half needs
+ * three in a row (12 ms), as on T6040. macOS's CLPC votes from memory stalls instead, which
  * this driver doesn't see (J714sAP, 26A428: no vote for one CPU-bound thread,
  * DCS 6 and fabric 2 for memcpy); DCS 5 and fabric 2 keep pointer chasing at
  * 110 ns against 300 ns at state 0. Without a DT GPU busy-share ladder, the
@@ -4547,6 +4612,8 @@ static const struct apple_clpc_hw apple_clpc_hw_t8152 = {
  * that went busy after an idle spell waited for the timer's own CPU to wake,
  * and pointer chasing ran at 300 ns for 60 ms and more; on time the floor is
  * in place within 24-32 ms, for no measurable idle power (6.44 against 6.40 W).
+ * The timer that wakes sampling also hands over the busy window it saw, so
+ * a burst from cold counts on the first sample.
  *
  * Platform profiles follow macOS's power modes (J714sAP, 26A428, traced
  * under the same loads in each). Automatic and High Power set no CPU limit:

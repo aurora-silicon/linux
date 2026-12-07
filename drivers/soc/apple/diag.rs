@@ -493,6 +493,12 @@ pub(crate) fn skdl(offer: Offer) {
     unsafe { sep_diag_set_offer(crate::skdl::EP_SKDL, offer.state()) };
 }
 
+/// The secure-repair endpoint at bring-up (see `srep`).
+pub(crate) fn srep(offer: Offer) {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_offer(crate::srep::EP_SREP, offer.state()) };
+}
+
 /// The secure-element sharing service announced an event. Returns how many
 /// it has announced since probe, this one included.
 pub(crate) fn sse_event() -> u32 {

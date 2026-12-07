@@ -137,6 +137,13 @@ struct apple_epic_service_ops {
 	bool defer_start;
 
 	/*
+	 * A singleton instance its owner still holds open in the firmware,
+	 * which keeps such an instance after announcing its successor until
+	 * the owner closes it: the successor leaves it to the owner, which
+	 * closes and retires it. Called from the receive path.
+	 */
+	bool (*held)(struct apple_epic_service *service);
+	/*
 	 * Optional admission, before OPEN/publication. Must not retain service
 	 * on failure; teardown must accept a failed/partial preparation.
 	 */
@@ -185,6 +192,26 @@ static inline u32 afk_ring_advance(u32 ptr, u32 bytes, u32 bufsz,
 	u32 next = roundup(ptr + bytes, stride);
 
 	return next == bufsz ? 0 : next;
+}
+
+static inline bool afk_ring_tx_has_space(u32 rptr, u32 wptr,
+					 size_t total_size, size_t bufsz,
+					 u32 stride)
+{
+	size_t available, needed, tail;
+
+	if (!stride || !bufsz || bufsz > U32_MAX || total_size >= bufsz ||
+	    rptr >= bufsz || wptr >= bufsz ||
+	    rptr % stride || wptr % stride || bufsz % stride)
+		return false;
+
+	available = rptr > wptr ? rptr - wptr : bufsz - wptr + rptr;
+	needed = roundup(total_size, (size_t)stride);
+	tail = bufsz - wptr;
+	if (total_size > tail)
+		needed += tail;
+
+	return needed < available;
 }
 static inline struct apple_epic_service *afk_service_get(struct apple_epic_service *service)
 {
@@ -334,6 +361,21 @@ static inline bool afk_service_supersede(struct apple_epic_service *service,
 	}
 	spin_unlock_irqrestore(&service->lock, flags);
 	return superseded;
+}
+
+/* Whether @service, a live instance of @ops, is still held open by its owner. */
+static inline bool afk_service_held(struct apple_epic_service *service,
+				    const struct apple_epic_service_ops *ops)
+{
+	unsigned long flags;
+	bool live;
+
+	if (!ops->singleton || !ops->held)
+		return false;
+	spin_lock_irqsave(&service->lock, flags);
+	live = service->ops == ops && service->enabled && !service->torndown;
+	spin_unlock_irqrestore(&service->lock, flags);
+	return live && ops->held(service);
 }
 
 static inline bool afk_service_matches(struct apple_epic_service *service,

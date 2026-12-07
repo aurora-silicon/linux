@@ -189,6 +189,33 @@ class StatusTest(unittest.TestCase):
         for ep in ("sse", "hibe", "skdl"):
             self.assertIn(ep, row["detail"])
 
+    def test_the_m5_pro_secure_repair_endpoint_is_reported(self):
+        # The M5 Pro's SEP adds srep: an extra endpoint, checked, nothing sent.
+        self.set("endpoints", "13")
+        self.set("endpoint_names",
+                 "cntl sbio scrd sse hdcp xars sks xarm hibe pnon skdl stac srep")
+        self.set("srep", "idle")
+        rc, report, v = self.run_status()
+        self.assertEqual((rc, v["endpoints"], v["srep"]), (0, "PASS", "PASS"))
+        row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
+        self.assertIn("srep=", row["value"])
+        self.assertNotIn("srep", row["detail"])
+        # Earlier SEPs do not offer it: informational, not a failure.
+        self.set("endpoints", "12")
+        self.set("endpoint_names",
+                 "cntl sbio scrd sse hdcp xars sks xarm hibe pnon skdl stac")
+        self.set("srep", "absent")
+        rc, _, v = self.run_status()
+        self.assertEqual((rc, v["srep"]), (0, "INFO"))
+        # A kernel without the client lists an advertised srep as unserved.
+        self.set("endpoint_names",
+                 "cntl sbio scrd sse hdcp xars sks xarm hibe pnon skdl stac srep")
+        self.set("srep", None)
+        rc, report, v = self.run_status()
+        self.assertNotIn("srep", v)
+        row = [r for r in report["checks"] if r["check"] == "endpoint-clients"][0]
+        self.assertIn("srep", row["detail"])
+
     def test_a_closed_key_store_fails(self):
         self.set("keystore", "closed")
         rc, _, v = self.run_status()

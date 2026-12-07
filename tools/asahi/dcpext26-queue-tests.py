@@ -67,6 +67,9 @@ static void drm_atomic_commit_put(struct drm_atomic_commit *s){assert(s->refs>1)
 static bool iomfb_commit_starts_direct(struct drm_atomic_commit *s){return false;}
 struct work_struct {int scheduled;};
 static void schedule_work(struct work_struct *w){w->scheduled++;}
+struct workqueue_struct;
+static struct workqueue_struct *apple_iomfb_wq(void){return NULL;}
+static bool queue_work(struct workqueue_struct *wq,struct work_struct *w){w->scheduled++;return true;}
 #define cancel_delayed_work(x) ((void)0)
 #define mod_delayed_work(...) ((void)0)
 #define msecs_to_jiffies(x) (x)

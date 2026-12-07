@@ -163,7 +163,7 @@ def status(live=True):
             served["pnon"] = "LocalPolicy nonce digest"
         if d("xars") is not None:
             served["xars"] = "xART shutdown barrier"
-        for ep in ("sse", "hibe", "skdl"):
+        for ep in ("sse", "hibe", "skdl", "srep"):
             if d(ep) is not None:
                 served[ep] = "checked at boot, nothing sent"
         unserved = [e for e in have if e not in served]
@@ -298,7 +298,9 @@ def status(live=True):
             ("hibe", "hibernation",
              "nothing is sent to it outside a real hibernation"),
             ("skdl", "kernel deny-list",
-             "nothing is sent to it (no Linux kext receipt or Apple Pay/FairPlay consumer)")):
+             "nothing is sent to it (no Linux kext receipt or Apple Pay/FairPlay consumer)"),
+            ("srep", "secure-repair",
+             "nothing is sent to it (no Linux consumer)")):
         v = d(ep)
         if v is None:
             continue

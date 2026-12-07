@@ -105,6 +105,9 @@ struct apple_connector {
 	 * the console's, is offered the notch-free modes (dcp-notch.h).
 	 */
 	u32 probe_max_y;
+
+	/* Committed DRM scaling mode; read locklessly during mode probing. */
+	u8 scaling_mode;
 };
 
 #define to_apple_connector(x) container_of(x, struct apple_connector, base)

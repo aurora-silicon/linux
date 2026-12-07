@@ -45,6 +45,7 @@ mod sensor_factory;
 mod shim;
 mod shmem;
 mod skdl;
+mod srep;
 mod sks;
 mod sse;
 mod stac;
@@ -954,13 +955,15 @@ struct SepData {
     xars_shutdown_writes: Atomic<u32>,
 
     // What discovery said about the endpoints the driver checks and sends
-    // nothing to (see `sse`, `hibe`, `skdl`).
+    // nothing to (see `sse`, `hibe`, `skdl`, `srep`).
     sse_named: Atomic<bool>,
     sse_layout: Atomic<u32>,
     hibe_named: Atomic<bool>,
     hibe_layout: Atomic<u32>,
     skdl_named: Atomic<bool>,
     skdl_layout: Atomic<u32>,
+    srep_named: Atomic<bool>,
+    srep_layout: Atomic<u32>,
     #[pin]
     scrd_probe: Mutex<ScrdProbe>,
     #[pin]
@@ -1410,6 +1413,8 @@ impl SepData {
                 hibe_layout: Atomic::new(0),
                 skdl_named: Atomic::new(false),
                 skdl_layout: Atomic::new(0),
+                srep_named: Atomic::new(false),
+                srep_layout: Atomic::new(0),
                 dma_ring <- new_mutex!(Some(dma_ring)),
                 sbio_exchange_lock <- new_mutex!(()),
                 sbio_rx <- new_mutex!(transfer::Reassembly::new()),
@@ -3394,7 +3399,7 @@ impl SepData {
         };
         // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
         // send nothing at boot on macOS; `skdl` has no Linux receipt or
-        // Apple Pay/FairPlay consumer). Reported before and after the
+        // Apple Pay/FairPlay consumer; `srep` has no Linux consumer). Reported before and after the
         // `PHASE_READY` store, see `ready`. The summary reads the key-store
         // state `finish_bringup()` sets, so it follows the store.
         ready::publish(&**this, keystore_open, keystore_only, || {});
@@ -3595,6 +3600,8 @@ impl SepData {
 
             skdl::EP_SKDL => self.on_skdl(msg),
 
+            srep::EP_SREP => self.on_srep(msg),
+
             proto::EP_BOOT => self.on_boot(msg),
 
             ep => {
@@ -3649,6 +3656,7 @@ impl SepData {
                     self.sse_discovered(&f);
                     self.hibe_discovered(&f);
                     self.skdl_discovered(&f);
+                    self.srep_discovered(&f);
                     diag::endpoints(table.eps.len());
                     if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
                         diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
@@ -3676,6 +3684,7 @@ impl SepData {
             Some(sse::EP_SSE) => self.sse_attach(),
             Some(hibe::EP_HIBE) => self.hibe_attach(),
             Some(skdl::EP_SKDL) => self.skdl_attach(),
+            Some(srep::EP_SREP) => self.srep_attach(),
             _ => {}
         }
     }
@@ -3903,6 +3912,7 @@ impl ready::Bringup for SepData {
         self.sse_attach();
         self.hibe_attach();
         self.skdl_attach();
+        self.srep_attach();
     }
 
     // Publish completion under the same lock that trusted consumers inspect.
