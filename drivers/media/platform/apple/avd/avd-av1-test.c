@@ -642,6 +642,50 @@ static void avd_av1_hdr_common_order_hint_test(struct kunit *test)
 	}
 }
 
+static void avd_av1_preamble_dst_len_test(struct kunit *test)
+{
+	static const struct {
+		const char *desc;
+		u32 dst_len;
+		int expect_ret;
+	} cases[] = {
+		{ "normal 1080p unaligned", 7000064U + 79U, 0 },
+		{ "2 GiB INT_MIN boundary", 0x80000000U, 0 },
+		{ "2 GiB + 16 MiB", 0x81000000U, 0 },
+		{ "U32_MAX unaligned", U32_MAX, 0 },
+		{ "exact tail fit", 138240U + 9216U + 51968U, 0 },
+		{ "one byte short of tail", 138240U + 9216U + 51968U - 1U, -EINVAL },
+		{ "undersized 4 KiB", 4096U, -EINVAL },
+	};
+	const dma_addr_t y_out = 0x120000000ULL;
+	const u64 color_sz = 138240ULL;
+	const u64 cdfs_sz = 9216ULL;
+	const u64 seg_sz = 51968ULL;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		dma_addr_t color = 0, probs_out = 0, seg = 0;
+		u64 aligned_dst = (u64)cases[i].dst_len & ~255ULL;
+		int ret;
+
+		ret = avd_av1_kunit_preamble_addrs(cases[i].dst_len, y_out,
+						   &color, &probs_out, &seg);
+		KUNIT_EXPECT_EQ_MSG(test, ret, cases[i].expect_ret, "%s",
+				    cases[i].desc);
+		if (cases[i].expect_ret)
+			continue;
+
+		KUNIT_EXPECT_EQ_MSG(test, color, y_out + aligned_dst - color_sz,
+				    "%s", cases[i].desc);
+		KUNIT_EXPECT_EQ_MSG(test, probs_out,
+				    y_out + aligned_dst - color_sz - cdfs_sz,
+				    "%s", cases[i].desc);
+		KUNIT_EXPECT_EQ_MSG(test, seg,
+				    y_out + aligned_dst - color_sz - cdfs_sz - seg_sz,
+				    "%s", cases[i].desc);
+	}
+}
+
 static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_tiles_valid_test),
 	KUNIT_CASE(avd_av1_tiles_count_test),
@@ -657,6 +701,7 @@ static struct kunit_case avd_av1_test_cases[] = {
 	KUNIT_CASE(avd_av1_get_dist_test),
 	KUNIT_CASE(avd_av1_try_frame_params_test),
 	KUNIT_CASE(avd_av1_hdr_common_order_hint_test),
+	KUNIT_CASE(avd_av1_preamble_dst_len_test),
 	{}
 };
 

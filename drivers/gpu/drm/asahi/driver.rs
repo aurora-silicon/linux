@@ -889,6 +889,7 @@ impl AsahiPlatformDriver {
         cfg: &'static crate::g16::Config,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
         sleep_pd_init(pdev.as_ref())?;
+        crate::memacct::LEDGER.configure();
         // SAFETY: the qualified UAT output width constrains this device's DMA.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
         let resources = regs::Resources::new(pdev)?;
@@ -905,8 +906,14 @@ impl AsahiPlatformDriver {
         });
         // SAFETY: registration is stored in bound platform data and never forgotten.
         let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+        let stats = gpu::Gpu::stats_snapshot(&*gpu);
         let raw_dev = pdev.as_ref().as_raw();
-        let raw_stats = crate::sysfs_exports::register(raw_dev, core::ptr::null(), false)?;
+        let snapshot = stats.as_ref().map_or(core::ptr::null(), Arc::as_ptr);
+        let raw_stats = crate::sysfs_exports::register_qualified(
+            raw_dev,
+            snapshot,
+            stats.is_some() && module_parameters::stats_export.value() != 0,
+        )?;
         Ok(AsahiPlatformDriverData {
             binding,
             _device: reg.device().into(),
@@ -920,7 +927,7 @@ impl AsahiPlatformDriver {
             g16: Some(gpu),
             raw_dev,
             raw_stats,
-            stats: None,
+            stats,
         })
     }
 }

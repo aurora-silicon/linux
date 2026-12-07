@@ -373,6 +373,8 @@ pub(crate) struct Context<'a> {
     pub(crate) render_scs: [u16; 2],
     /// Largest tile buffer render commands may use, in bytes (`Config::max_tile_buffer`).
     pub(crate) max_tile_buffer: u32,
+    /// Whether this chip admits `DRM_ASAHI_RENDER_FEW_PRIMITIVES` (`Config::supports_few_primitives`).
+    pub(crate) supports_few_primitives: bool,
 }
 
 /// A stream whose timestamps and ordinals are resolved ([`ParsedStream::prepare`]), before its
@@ -568,11 +570,16 @@ fn check_geometry(
         .validate_capacity(hw::client::TPC_SIZE, hw::client::TILEMAP_SIZE)
 }
 
-fn render_allowed_flags(gpu_generation: u32) -> u32 {
-    let gen_flags = if gpu_generation >= 16 {
+fn render_allowed_flags(gpu_generation: u32, supports_few_primitives: bool) -> u32 {
+    let gen_flags = if gpu_generation < 16 {
+        NO_VERTEX_CLUSTERING
+    } else {
+        0
+    };
+    let few_primitives = if supports_few_primitives {
         FEW_PRIMITIVES
     } else {
-        NO_VERTEX_CLUSTERING
+        0
     };
     let mesh_flags = if gpu_generation >= 15 { MESH_OUTPUT } else { 0 };
     PROCESS_EMPTY_TILES
@@ -581,6 +588,7 @@ fn render_allowed_flags(gpu_generation: u32) -> u32 {
         | FRAGMENT_BARRIERS
         | STAGE_PREFIXES
         | gen_flags
+        | few_primitives
         | mesh_flags
 }
 
@@ -609,6 +617,7 @@ fn validate_render_entry(
     counts: [u32; 2],
     num_clusters: u32,
     gpu_generation: u32,
+    supports_few_primitives: bool,
 ) -> Result<(
     uapi::drm_asahi_cmd_render,
     Option<uapi::drm_asahi_render_stage_prefixes>,
@@ -634,7 +643,7 @@ fn validate_render_entry(
         }
     }
     check_render_helpers(cmd)?;
-    let allowed = render_allowed_flags(gpu_generation);
+    let allowed = render_allowed_flags(gpu_generation, supports_few_primitives);
     if cmd.flags & !allowed != 0
         || !(1..=MAX_DIMENSION).contains(&cmd.width_px)
         || !(1..=MAX_DIMENSION).contains(&cmd.height_px)
@@ -1251,7 +1260,7 @@ fn check_render_for(
 ) -> Result {
     check_render_helpers(cmd)?;
     let vm = context.vm;
-    let allowed = render_allowed_flags(gpu_generation);
+    let allowed = render_allowed_flags(gpu_generation, context.supports_few_primitives);
     let tile_buffer = u32::from(cmd.sample_size_B)
         * u32::from(cmd.utile_width_px)
         * u32::from(cmd.utile_height_px)
@@ -1490,6 +1499,7 @@ pub(crate) fn parse_stream(
     bytes: &[u8],
     num_clusters: u32,
     gpu_generation: u32,
+    supports_few_primitives: bool,
 ) -> Result<ParsedStream> {
     if bytes.is_empty() || bytes.len() > MAX_CMDBUF || bytes.len() % 8 != 0 {
         return Err(EINVAL);
@@ -1537,6 +1547,7 @@ pub(crate) fn parse_stream(
                     counts,
                     num_clusters,
                     gpu_generation,
+                    supports_few_primitives,
                 )?;
                 counts[RENDER] += 1;
                 if counts[RENDER] + counts[COMPUTE] > MAX_COMMANDS {

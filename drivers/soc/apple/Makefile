@@ -86,3 +86,6 @@ obj-$(CONFIG_APPLE_ADT_SYSFS) += adt-sysfs.o
 obj-$(CONFIG_APPLE_ADT_SYSFS_KUNIT_TEST) += adt-sysfs-test.o
 
 obj-$(CONFIG_APPLE_AURORA_BOOT_SECURITY) += aurora-boot-security.o
+ifeq ($(CONFIG_APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST),m)
+obj-m += aurora-boot-security-test.o
+endif

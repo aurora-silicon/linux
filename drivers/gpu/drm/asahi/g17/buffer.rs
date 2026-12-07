@@ -787,6 +787,7 @@ pub(crate) struct ManagerArgs {
     pub(crate) scratch: u64,
     pub(crate) discard: u64,
     pub(crate) buffer_id: u8,
+    pub(crate) cluster_affinity: u32,
     pub(crate) generation: u64,
     pub(crate) first_ordinal: u64,
     /// The firmware variant's normal maximum in blocks (`Variant::tvb_normal_blocks`): on NEO
@@ -811,6 +812,7 @@ pub(crate) struct Manager {
     page_list_client: u64,
     scratch: u64,
     buffer_id: u8,
+    cluster_affinity: u32,
     generation: u64,
     shrink: Shrink,
     /// A tiling pass initialized this buffer manager (25G83 InitBM published).
@@ -930,6 +932,7 @@ impl Manager {
             scratch: args.scratch,
             discard: args.discard,
             buffer_id: args.buffer_id.into(),
+            cluster_affinity: args.cluster_affinity,
             generation: args.generation,
             normal_blocks: layout.normal_blocks,
         };
@@ -953,10 +956,15 @@ impl Manager {
             page_list_client,
             scratch: args.scratch,
             buffer_id: args.buffer_id,
+            cluster_affinity: args.cluster_affinity,
             generation: args.generation,
             shrink: Shrink::default(),
             initialized: false,
         })
+    }
+
+    pub(crate) fn cluster_affinity(&self) -> u32 {
+        self.cluster_affinity
     }
 
     /// Whether a published tiling pass initialized this manager (25G83 InitBM).

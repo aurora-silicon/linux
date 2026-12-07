@@ -807,7 +807,7 @@ impl Scheduler {
             0,
             hw::tuning::SCHED_TIMEOUT_MS,
             c_str!("aurora_g16"),
-            Some(submit),
+            Some(Arc::new(submit, GFP_KERNEL)?),
             None,
         )?;
         // With one run queue, only the kernel priority is valid.

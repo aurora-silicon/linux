@@ -16,7 +16,9 @@ description:
 properties:
   compatible:
     oneOf:
-      - description: T8152 SMC with read-only hardware monitoring.
+      - description:
+          T8152 SMC. Telemetry and DT-described outputs by default; adds
+          notifications, power supply and input when apple,notifications is set.
         const: apple,t8152-smc
       - const: apple,t6050-smc
       - items:
@@ -50,6 +52,13 @@ properties:
 
   mboxes:
     maxItems: 1
+
+  apple,notifications:
+    type: boolean
+    description:
+      Enable SMC notifications (NTAP), wakeup source, power supply and input
+      sub-devices on SoCs that default to the telemetry-only profile (such as
+      apple,t8152-smc).
 
   apple,sleep-wake-type:
     type: boolean

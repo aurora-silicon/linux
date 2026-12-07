@@ -369,6 +369,36 @@ pub(crate) fn user_timestamp_pointer(pair_va: u64, pair: [u64; 2]) -> u64 {
     }
 }
 
+/// Bytes of one command pool slot's pair in the kernel's render stamp page: a start and an end
+/// stamp, written by the firmware in place of the render stage's user destinations.
+pub(crate) const RENDER_STAMP_PAIR: usize = 16;
+
+/// The firmware addresses of pool slot `slot`'s render stamp pair in a page of `slots` pairs
+/// mapped at `base`, or `None` past the last pair.
+pub(crate) fn render_stamp_pair(base: u64, slot: usize, slots: usize) -> Option<[u64; 2]> {
+    if slot >= slots {
+        return None;
+    }
+    let start = base.checked_add((slot * RENDER_STAMP_PAIR) as u64)?;
+    Some([start, start.checked_add(8)?])
+}
+
+/// The pair a render stage's Timestamp operations write: the kernel's own pair whenever the
+/// command asked for any stamp of that stage, so that no user stamp becomes visible before the
+/// render retires; nothing otherwise. The host copies the pair at retirement
+/// ([`retired_render_stamps`]).
+pub(crate) fn redirect_render_stamps(user: [u64; 2], kernel: [u64; 2]) -> [u64; 2] {
+    if user == [0; 2] { [0; 2] } else { kernel }
+}
+
+/// The stamps the host publishes at a render stage's retirement: those of the stage's user
+/// destinations (`requested`), as the firmware wrote them into the kernel's pair (`written`). A
+/// stamp the firmware left at zero is not published: the destination keeps its value, as when
+/// the firmware wrote user destinations itself and skipped one.
+pub(crate) fn retired_render_stamps(requested: [bool; 2], written: [u64; 2]) -> [Option<u64>; 2] {
+    core::array::from_fn(|i| (requested[i] && written[i] != 0).then_some(written[i]))
+}
+
 fn put64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
@@ -1735,6 +1765,27 @@ pub(crate) const fn perf_index(name: &str) -> usize {
     panic!("no such operating-point word");
 }
 
+/// The Globals performance ceilings (G14G offsets), in hundredths of a performance state: the
+/// arbiter caps its choice at each (`perf_reason` 7, 6 and 0). The root sets all three to the
+/// top state; the host lowers them together for the low-power GPU cap ([`clpc_ceiling`]).
+pub(crate) const GLOBALS_PERF_CEILINGS: [usize; 3] = [0x88, 0x8c, 0x98];
+
+/// The performance-state ceiling for the CLPC low-power GPU cap's reduction `level` of
+/// `max_level` (`apple_clpc_gpu_power_cap_level()`): `top` at level 0 (no cap), state 1 (the
+/// lowest powered state; state 0 is off) at `max_level`, evenly in between, rounded to the
+/// nearest state. The same steps as the G16 backend's ceiling for that cap.
+pub(crate) const fn clpc_ceiling(top: u32, level: u32, max_level: u32) -> u32 {
+    let top = if top == 0 { 1 } else { top };
+    if level == 0 || max_level == 0 {
+        return top;
+    }
+    if level >= max_level {
+        return 1;
+    }
+    let drop = (level * (top - 1) + max_level / 2) / max_level;
+    if top - drop < 1 { 1 } else { top - drop }
+}
+
 /// What limited the arbiter's choice (`reason`, `util_reason`, `cap_reason`): the codes the
 /// arbiter stores with each candidate, named by the word they come from in G14G offsets. 0 is
 /// the governor on the utilization side and the Globals +0x98 cap in `reason`.
@@ -1773,6 +1824,39 @@ pub(crate) const POWER_AVERAGE_MW: usize = 0x5e4;
 #[cfg_attr(test, allow(dead_code))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clpc_ceiling_steps_from_the_top_to_state_one() {
+        // No cap, or a provider without levels: the top state, as the root sets it.
+        assert_eq!(clpc_ceiling(8, 0, 6), 8);
+        assert_eq!(clpc_ceiling(8, 3, 0), 8);
+        // The nine-row T8112 table (top state 8): 7 states of headroom over 6 levels.
+        let steps: [u32; 7] = core::array::from_fn(|level| clpc_ceiling(8, level as u32, 6));
+        assert_eq!(steps, [8, 7, 6, 4, 3, 2, 1]);
+        // Monotonic, never 0 (off) and never above the top, on every table size.
+        for top in 1..=10 {
+            let mut last = top;
+            for level in 0..=8 {
+                let ceiling = clpc_ceiling(top, level, 6);
+                assert!(ceiling >= 1 && ceiling <= last);
+                last = ceiling;
+            }
+            assert_eq!(clpc_ceiling(top, 6, 6), 1);
+        }
+        assert_eq!(clpc_ceiling(0, 0, 6), 1);
+    }
+
+    #[test]
+    fn clpc_ceilings_are_the_words_the_root_sets() {
+        // The root writes the max power at +0x84 and the three ceilings after it; the runtime
+        // cap rewrites only the ceilings, which stay outside the G14X DPE mirror.
+        assert_eq!(GLOBALS_PERF_CEILINGS, [0x88, 0x8c, 0x98]);
+        for offset in GLOBALS_PERF_CEILINGS {
+            assert_eq!(LAYOUT_G14G.globals_at(offset), Some(offset));
+            assert!(LAYOUT_G14X.globals_at(offset).is_some());
+        }
+        assert_eq!(LAYOUT_G14X.globals_at(0x98), Some(0x9c));
+    }
 
     #[test]
     fn queue_headers_follow_each_family() {
@@ -2392,6 +2476,41 @@ mod tests {
         assert_eq!(user_timestamp_pointer(0x1000, [0, 0]), 0);
         assert_eq!(user_timestamp_pointer(0x1000, [0x40, 0]), 0x1000);
         assert_eq!(user_timestamp_pointer(0x1000, [0, 0x48]), 0x1000);
+    }
+
+    #[test]
+    fn each_pool_slot_has_its_own_render_stamp_pair() {
+        let base = 0xffff_ffa1_8140_4000;
+        assert_eq!(render_stamp_pair(base, 0, 48), Some([base, base + 8]));
+        assert_eq!(render_stamp_pair(base, 47, 48), Some([base + 47 * 16, base + 47 * 16 + 8]));
+        assert_eq!(render_stamp_pair(base, 48, 48), None);
+        assert_eq!(render_stamp_pair(u64::MAX - 4, 0, 48), None);
+        // Neighbouring pairs never overlap.
+        let [_, end0] = render_stamp_pair(base, 0, 48).unwrap();
+        let [start1, _] = render_stamp_pair(base, 1, 48).unwrap();
+        assert!(end0 + 8 <= start1);
+    }
+
+    #[test]
+    fn a_stage_with_any_user_stamp_writes_the_kernel_pair() {
+        let kernel = [0xffff_ffa1_8140_4010, 0xffff_ffa1_8140_4018];
+        assert_eq!(redirect_render_stamps([0, 0], kernel), [0, 0]);
+        assert_eq!(redirect_render_stamps([0x40, 0], kernel), kernel);
+        assert_eq!(redirect_render_stamps([0, 0x48], kernel), kernel);
+        assert_eq!(redirect_render_stamps([0x40, 0x48], kernel), kernel);
+        // The redirected pair names the kernel's page, so the operation's user word does too.
+        assert_eq!(user_timestamp_pointer(0x9000, redirect_render_stamps([0x40, 0], kernel)),
+                   0x9000);
+        assert_eq!(user_timestamp_pointer(0x9000, redirect_render_stamps([0, 0], kernel)), 0);
+    }
+
+    #[test]
+    fn retirement_publishes_only_requested_written_stamps() {
+        assert_eq!(retired_render_stamps([true, true], [5, 9]), [Some(5), Some(9)]);
+        assert_eq!(retired_render_stamps([true, false], [5, 9]), [Some(5), None]);
+        assert_eq!(retired_render_stamps([false, true], [5, 9]), [None, Some(9)]);
+        assert_eq!(retired_render_stamps([true, true], [0, 9]), [None, Some(9)]);
+        assert_eq!(retired_render_stamps([false, false], [5, 9]), [None, None]);
     }
 
     #[test]

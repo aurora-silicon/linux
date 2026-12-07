@@ -1073,6 +1073,7 @@
 			mboxes = <&dcpext0_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext0 0x17>;
+			apple,hdcp-channels = <7 8>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x2c000>;
 			apple,dcp-index = <0x01>;
 			apple,clock-ids;
@@ -2796,7 +2797,8 @@
 				#reset-cells = <0x00>;
 				label = "fab8-soc";
 				power-domains = <&{/soc/power-management@280600000/power-controller@1d8}>;
-				status = "disabled";
+				apple,firmware-owned;
+				status = "okay";
 			};
 
 			power-controller@290 {
@@ -2807,7 +2809,8 @@
 				#reset-cells = <0x00>;
 				label = "sio";
 				power-domains = <&{/soc/power-management@280900000/power-controller@288}>;
-				status = "disabled";
+				apple,always-on;
+				status = "okay";
 			};
 
 			power-controller@298 {
@@ -2929,7 +2932,7 @@
 				#reset-cells = <0x00>;
 				label = "aes";
 				power-domains = <&{/soc/power-management@280900000/power-controller@290}>;
-				status = "disabled";
+				status = "okay";
 			};
 
 			power-controller@330 {
@@ -3012,8 +3015,8 @@
 		ane: ane@508000000 {
 			compatible = "apple,t6050-ane";
 			reg = <0x05 0x8000000 0x00 0x2000000>, <0x02 0x80900000 0x00 0x18000>,
-				<0x02 0x80921590 0x00 0x34>;
-			reg-names = "engine", "pmgr", "pwgate";
+				<0x02 0x80921590 0x00 0x34>, <0x05 0x84000000 0x00 0x2000000>;
+			reg-names = "engine", "pmgr", "pwgate", "xl";
 			interrupt-parent = <&aic>;
 			interrupts = <0x00 0x00 0x3ba 0x04>, <0x00 0x00 0x3c7 0x04>;
 			iommus = <&ane_dart0 0x00>, <&ane_dart1 0x00>, <&ane_dart2 0x00>;
@@ -3582,6 +3585,7 @@
 			mboxes = <&dcpext1_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext1 0x17>;
+			apple,hdcp-channels = <9 10>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x30000>;
 			apple,dcp-index = <0x02>;
 			apple,clock-ids;
@@ -4337,6 +4341,7 @@
 			mboxes = <&{/soc/mailbox@302e08000}>;
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@302340000} 0x17>;
+			apple,hdcp-channels = <11 12>;
 			status = "disabled";
 
 			piodma {
@@ -4416,6 +4421,7 @@
 			mboxes = <&{/soc/mailbox@306e08000}>;
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@306340000} 0x17>;
+			apple,hdcp-channels = <13 14>;
 			status = "disabled";
 
 			piodma {
@@ -5011,7 +5017,7 @@
 			interrupts = <0x00 0x00 0x55e 0x04>;
 			iommus = <&{/soc/iommu@505060000} 0x01>;
 			power-domains = <&{/soc/power-management@280900000/power-controller@318}>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		phy-coproc@395d08000 {
@@ -5132,8 +5138,9 @@
 			reg = <0x05 0x5060000 0x00 0x20000>;
 			interrupts = <0x00 0x00 0x56b 0x04>;
 			power-domains = <&{/soc/power-management@280900000/power-controller@290}>;
+			apple,dma-range = <0x100 0x1c000 0x2ff 0xfffe4000>;
 			#iommu-cells = <0x01>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		pmp@284e00000 {
