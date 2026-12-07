@@ -1658,6 +1658,8 @@ static void parser_property_bounds(struct kunit *test)
 
 	KUNIT_EXPECT_FALSE(test, dcp_property_size_valid(0));
 	KUNIT_EXPECT_TRUE(test, dcp_property_size_valid(SZ_16M));
+	/* A Samsung 4K144 TV's property dictionary (linux#4806). */
+	KUNIT_EXPECT_TRUE(test, dcp_property_size_valid(1154305));
 	KUNIT_EXPECT_FALSE(test, dcp_property_size_valid(SZ_16M + 1));
 	KUNIT_EXPECT_TRUE(test, dcp_property_chunk_valid(8192, 4096, 4096, 4096));
 	KUNIT_EXPECT_FALSE(test, dcp_property_chunk_valid(8192, 0, 4097, 4096));

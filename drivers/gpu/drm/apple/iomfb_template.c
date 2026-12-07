@@ -1754,21 +1754,14 @@ static u8 dcpep_cb_prop_start(struct apple_dcp *dcp, u32 *length)
 		return false;
 	}
 
-#if DCP_FW_H17(DCP_FW_VER)
 	/*
-	 * This length comes straight off the wire.  A bogus value would turn
-	 * the allocation below into a multi-gigabyte GFP_KERNEL request.
-	 * Property blobs are a few KiB, so bound it.
+	 * This length comes straight off the wire: bound the allocation below. A TV's mode list
+	 * runs past 1 MiB (1154305 bytes for a Samsung 4K144 TV), so the bound is the shared one.
 	 */
-	if (*length == 0 || *length > SZ_1M) {
-		dev_warn(dcp->dev, "rejecting %u byte property transfer\n",
-			 *length);
+	if (!dcp_property_size_valid(*length)) {
+		dev_warn(dcp->dev, "rejecting %u byte property transfer\n", *length);
 		return false;
 	}
-#endif
-
-	if (!dcp_property_size_valid(*length))
-		return false;
 
 	dcp->chunks.modes_generation = dcp_modes_transfer_begin(dcp);
 	dcp->chunks.length = *length;
