@@ -173,20 +173,22 @@ impl Pending {
     }
 
     /// No allocation is needed at close. A scheduler page never exposed to firmware requires
-    /// no release, unless the Registry already retained one of its displaced graphs.
-    pub(crate) fn close(&mut self, context: &Arc<Context>, now: u64) -> Result {
+    /// no release, unless the Registry already retained one of its displaced graphs. Returns
+    /// whether the context waits here for a release.
+    pub(crate) fn close(&mut self, context: &Arc<Context>, now: u64) -> Result<bool> {
         if let Some(index) = self.find(context) {
             let entry = &mut self.entries[index];
             if entry.phase == Phase::Deferred {
                 entry.phase = Phase::Draining;
                 entry.armed = now;
             }
-            return Ok(());
+            return Ok(true);
         }
         if context.is_published() {
             self.insert(context, Phase::Draining, now)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Publish in insertion order. Mandatory control replies and a full control ring stop this
@@ -205,7 +207,11 @@ impl Pending {
                     }
                     continue;
                 }
+                // A queue the kernel closed for its still open client holds the context until
+                // the client closes it: its scheduler is released, and the context reclaimed, only
+                // after that. Its guilty work went with the kill already.
                 if entry.phase != Phase::Draining
+                    || entry.context.held_by_open_client()
                     || !host.render_idle(&entry.context)?
                     || !host.flists_released(&entry.context)
                     || !host.compute_idle(&entry.context)
