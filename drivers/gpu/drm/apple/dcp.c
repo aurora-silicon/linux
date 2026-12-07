@@ -12273,6 +12273,8 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 	void __iomem *ps, *pwrgate, *pmc;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_domains_off, dcp);
+
 	/* Not over domains an earlier failed start left up: see dcp_s2r_start_stuck(). */
 	if (dcp->s2r_start_stuck)
 		return -EIO;
@@ -14052,16 +14054,30 @@ bool dcp_sleep_keeps_firmware(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(dcp_sleep_keeps_firmware);
 
+static bool dcp_s2r_13_5_is_t8103(const struct apple_dcp *dcp)
+{
+	return dcp->hw.s2r_layout == &dcp_s2r_t8103 ||
+	       dcp->hw.s2r_layout == &dcp_s2r_t8103_ext;
+}
+
+static bool dcp_s2r_13_5_is_ext(const struct apple_dcp *dcp)
+{
+	return dcp->hw.external_processor || dcp->hw.s2r_ext;
+}
+
 /*
- * The T602x 13.5 restart cycles only the processor's CPU, FE and SYS words.
- * The two external processors in the south PMGR need their own described
- * chain; without it they keep the generic suspend path.
+ * The 13.5 restart covers T602x (CPU, FE and SYS words; DISPEXT2/3 in the south
+ * PMGR need their own described chain) and T8103 (CPU and FE words only, with
+ * disp_sys == 0, gated on apple,display-power via hw.s2r / hw.s2r_ext).
  */
 static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp)
 {
-	if (dcp->fw_compat == DCP_FIRMWARE_V_13_5 &&
-	    (dcp->hw.s2r_layout == &dcp_s2r_t6020 ||
-	     of_device_is_compatible(dcp->dev->of_node, "apple,t6020-dcpext")))
+	if (dcp->fw_compat != DCP_FIRMWARE_V_13_5)
+		return NULL;
+	if (dcp->hw.s2r_layout == &dcp_s2r_t6020 ||
+	    of_device_is_compatible(dcp->dev->of_node, "apple,t6020-dcpext"))
+		return dcp->hw.s2r_layout;
+	if (dcp_s2r_13_5_is_t8103(dcp) && (dcp->hw.s2r || dcp->hw.s2r_ext))
 		return dcp->hw.s2r_layout;
 	return NULL;
 }
@@ -14148,11 +14164,14 @@ static void dcp_s2r_13_5_darts_lit(struct apple_dcp *dcp)
 static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 {
 	void __iomem *ctl;
+	bool ext, t8103;
 	int ret, a500;
 
 	if (!dcp_s2r_13_5_wanted(dcp))
 		return 1;
 	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	ext = dcp_s2r_13_5_is_ext(dcp);
+	t8103 = dcp_s2r_13_5_is_t8103(dcp);
 
 	/*
 	 * The restart resumes the firmware with the state it stopped with, so a
@@ -14161,13 +14180,21 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 	 * the link back first, as the 27.x stop does (dcp_s2r_ext_suspend());
 	 * the resume connects it again. A failed release is restarted over.
 	 */
-	if (dcp->hw.external_processor) {
+	if (ext) {
 		if (dcp_s2r_ext_disconnect(dcp))
 			dev_warn(dcp->dev, "13.5 S2R: DPTX link not released before the stop\n");
 		/* What the release set off is answered before the stop. */
 		dcp_s2r_ext_quiesce_endpoints(dcp);
 		/* The sleep takes the crossbar output down: parked, as dcp_s2r_ext_suspend(). */
 		dcp_typec_route_park(dcp);
+	} else if (t8103 && !READ_ONCE(dcp->pipe_off)) {
+		/*
+		 * A headless or unblanked internal DCP never ran dcp_poweroff(),
+		 * leaving DISP0 sub-domains powered. Power down the IOMFB pipe
+		 * before A500 so the display block can gate cleanly.
+		 */
+		dev_dbg(dcp->dev, "13.5 S2R: internal pipe still on before A500\n");
+		iomfb_sleep_v13_3(dcp);
 	}
 
 	/* A busy channel can't be sent on: the calls before it are answered first. */
@@ -14184,7 +14211,7 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 		/* Still running: AP power back on, then left as for s2idle. */
 		dev_warn(dcp->dev, "13.5 S2R: firmware idle failed (%d), refusing the sleep\n", ret);
 		dcp_s2r_idle_undo(dcp);
-		if (dcp->hw.external_processor) {
+		if (ext) {
 			dcp_typec_route_unpark(dcp);
 			if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
 			    !READ_ONCE(dcp->active_typec_route))
@@ -14207,7 +14234,19 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 	dcp->ch_async.depth = 0;
 	dcp->ch_oobasync.depth = 0;
 	writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
-	dcp_s2r_13_5_darts_dark(dcp);
+	if (t8103) {
+		/*
+		 * T8020 DARTs lose TTBR/TCR when DISP_CPU powers off: stop and
+		 * flush their streams now so dcp_s2r_wake_darts() restores them.
+		 */
+		dcp_s2r_find_darts(dcp);
+		ret = dcp_s2r_stop_streams(dcp);
+		if (ret)
+			dev_warn(dcp->dev, "13.5 S2R: stopping T8103 DART streams failed (%d)\n",
+				 ret);
+	} else {
+		dcp_s2r_13_5_darts_dark(dcp);
+	}
 	dcp->s2r_13_5_stopped = true;
 	/* As dcp_s2r_suspend(): genpd leaves its domains to the resume's power cycle. */
 	device_set_wakeup_path(dcp->dev);
@@ -14272,6 +14311,113 @@ out:
 	return ret;
 }
 
+/*
+ * M1 (H13G/H13P) 13.5 firmware restarts from reset with its buffers and
+ * started endpoints kept: restore mailbox enables (lost when DISP_CPU
+ * powered off), set RUN, send SET_IOP_PWR_STATE(INIT) for the full HELLO and
+ * EPMAP handshake, restart every started app endpoint, then set AP ON.
+ */
+static int dcp_s2r_13_5_t8103_rtkit_wake(struct apple_dcp *dcp)
+{
+	void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	const char *step;
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_13_5_t8103_rtkit_wake, dcp);
+	apple_rtkit_set_oslog_echo(dcp->rtk, true);
+
+	step = "reinit_retaining_context";
+	ret = apple_rtkit_reinit_retaining_context(dcp->rtk);
+	if (ret)
+		goto fail;
+
+	step = "mbox_restore";
+	ret = apple_rtkit_mbox_restore(dcp->rtk);
+	if (ret)
+		goto fail;
+
+	writel(readl(ctl) | APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+
+	step = "wake_defer_ap";
+	ret = apple_rtkit_wake_defer_ap(dcp->rtk);
+	if (ret)
+		goto fail;
+
+	step = "restart_started_eps";
+	ret = apple_rtkit_restart_started_eps(dcp->rtk);
+	if (ret)
+		goto fail;
+
+	step = "ap_power_on";
+	ret = apple_rtkit_ap_power_timeout(dcp->rtk, true, 2000);
+	if (ret)
+		goto fail;
+
+	dev_dbg(dcp->dev, "13.5 S2R: T8103 RTKit wake handshake complete\n");
+	return 0;
+
+fail:
+	dev_err(dcp->dev, "13.5 S2R: T8103 RTKit wake failed at %s (%d)\n", step, ret);
+	return ret;
+}
+
+/*
+ * T8103 has no DISP_SYS word (l->disp_sys == 0) and uses T8020 DARTs whose
+ * TTBR/TCR are lost on power-off. Reuse dcp_s2r_domains_off() (when a refused
+ * sleep kept domain power), dcp_s2r_domains_on() and dcp_s2r_wake_darts(),
+ * then run the M1 13.5 retaining-context RTKit wake.
+ */
+static bool dcp_s2r_13_5_t8103_resume(struct apple_dcp *dcp, bool real)
+{
+	void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
+	int ret = 0;
+
+	if (!real) {
+		ret = dcp_s2r_domains_off(dcp);
+		if (!ret)
+			usleep_range(12000, 15000);
+	} else {
+		dcp->s2r_domains_up = false;
+	}
+	if (!ret)
+		ret = dcp_s2r_domains_on(dcp);
+	dev_info(dcp->dev, "13.5 S2R: T8103 domains %s (%d)\n",
+		 real ? "powered on" : "power-cycled", ret);
+	if (ret) {
+		dev_err(dcp->dev, "13.5 S2R: T8103 domain restart failed (%d); the panel stays off until reboot\n",
+			ret);
+		dcp_s2r_put_darts(dcp);
+		WRITE_ONCE(dcp->crashed, true);
+		WRITE_ONCE(dcp->sleep_cold_stopped, true);
+		return false;
+	}
+
+	ret = dcp_s2r_wake_darts(dcp);
+	dcp_s2r_put_darts(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "13.5 S2R: T8103 DART restore failed (%d); the panel stays off until reboot\n",
+			ret);
+		WRITE_ONCE(dcp->crashed, true);
+		WRITE_ONCE(dcp->sleep_cold_stopped, true);
+		return false;
+	}
+
+	WRITE_ONCE(dcp->crashed, false);
+	ret = dcp_s2r_13_5_t8103_rtkit_wake(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "13.5 S2R: T8103 restart failed (%d); the panel stays off until reboot\n",
+			ret);
+		dcp_s2r_mailbox_off(dcp);
+		writel(readl(ctl) & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN, ctl);
+		WRITE_ONCE(dcp->crashed, true);
+		WRITE_ONCE(dcp->sleep_cold_stopped, true);
+		return false;
+	}
+	dev_info(dcp->dev, "13.5 S2R: T8103 firmware restarted%s\n",
+		 real ? "" : " after a refused sleep");
+	return true;
+}
+
 /* True when the firmware is back; false leaves it crashed, the panel off until reboot. */
 static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 {
@@ -14279,6 +14425,8 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 	int ret;
 
 	dcp->s2r_13_5_stopped = false;
+	if (dcp_s2r_13_5_is_t8103(dcp))
+		return dcp_s2r_13_5_t8103_resume(dcp, pm_resume_via_firmware());
 	/*
 	 * An idled firmware doesn't wake where it is, even when a refused sleep kept its
 	 * power: both ways it is power-cycled and warm-restarted.
@@ -14629,9 +14777,10 @@ static int dcp_platform_resume(struct device *dev)
 
 	if (dcp->s2r_13_5_stopped) {
 		bool restarted = dcp_s2r_13_5_resume(dcp);
+		bool ext = dcp_s2r_13_5_is_ext(dcp);
 
 		/* Its crossbar output back, whether or not the firmware is (dcp_s2r_restart_done()). */
-		if (dcp->hw.external_processor)
+		if (ext)
 			dcp_typec_route_unpark(dcp);
 		if (!restarted)
 			return 0;
@@ -14646,7 +14795,7 @@ static int dcp_platform_resume(struct device *dev)
 		 * through the sleep; this one was restarted, so the link it held is
 		 * gone and dcp_dptx_connect() must not skip the port as connected.
 		 */
-		if (dcp->hw.external_processor && !dcp_is_typec_output(dcp) &&
+		if (ext && !dcp_is_typec_output(dcp) &&
 		    dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route)) {
 			if (dcp->external_native || dcp->fixed_phy) {
 				dcp_fabric_hdmi_reinit(dcp, "after the 13.5 restart");
