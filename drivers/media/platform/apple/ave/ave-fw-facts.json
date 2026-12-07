@@ -1,4 +1,5 @@
 {
+ "kind": "ave",
  "comment": "AVE firmware facts per SoC and macOS build, computed from the restore image by fwabi: TEXT and DATA sizes and the TEXT CRC-32 (the per-boot word and DATA link cell are zero in the image). tools/aurora-fwabi/ave-fw-gen.py turns this into ave.h defines and ave-drv.c build rows and checks them against the hand tables.",
  "builds": [
   {

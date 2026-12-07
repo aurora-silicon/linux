@@ -35,7 +35,9 @@ def num(x):
 
 def load(path):
     out = []
-    for e in json.loads(Path(path).read_text())['builds']:
+    facts = json.loads(Path(path).read_text())
+    assert facts.get('kind') == 'ane', f"{path}: not an ANE facts file (kind {facts.get('kind')!r})"
+    for e in facts['builds']:
         pin = bytes.fromhex(e['code_pin'])
         assert len(pin) == 32, f"{e['soc']} {e['build']}: code pin is not 32 bytes"
         text, data, dva = num(e['text_size']), num(e['data_size']), num(e['text_dva'])
