@@ -303,6 +303,12 @@ struct ave_variant {
 	 */
 	u32 text_link_cell;
 	/*
+	 * TEXT offset of a 32-bit word the loader may set per-boot alongside
+	 * text_link_cell; if zeroing text_link_cell alone does not yield a
+	 * known CRC, the image is retried with this word zeroed too.
+	 */
+	u32 text_boot_word;
+	/*
 	 * Mailbox offset of the SVE idle (clock gating) word that must read 0
 	 * before the firmware starts, or 0 when the variant has none.
 	 */
@@ -704,6 +710,8 @@ int ave_fw_text_id_crc(const void *text, size_t size, u32 cell_off,
 		       u64 data_iova, u32 *crc);
 int ave_fw_text_boot_crc(const void *text, size_t size, u32 word_off,
 			 u32 *crc);
+int ave_fw_text_id_boot_crc(const void *text, size_t size, u32 cell_off,
+			    u32 word_off, u32 *crc);
 bool ave_dapf_admits(const struct ave_dapf_entry *e, unsigned int n, u64 first,
 		     u64 last);
 bool ave_fw_needs_data_alias(const struct ave_dev *ave);

@@ -264,21 +264,60 @@ bool ave_fw_needs_data_alias(const struct ave_dev *ave)
 	       (ave->dapf || ave->variant->vcbar_text_phys);
 }
 
+/*
+ * The TEXT CRC with both the 64-bit DATA link cell at @cell_off and the
+ * 32-bit per-boot word at @word_off zeroed.
+ */
+int ave_fw_text_id_boot_crc(const void *text, size_t size, u32 cell_off,
+			    u32 word_off, u32 *crc)
+{
+	static const u8 zero[sizeof(u64)];
+	u32 a_off, a_len, b_off, b_len, c;
+
+	if (word_off < cell_off) {
+		a_off = word_off;
+		a_len = sizeof(u32);
+		b_off = cell_off;
+		b_len = sizeof(u64);
+	} else {
+		a_off = cell_off;
+		a_len = sizeof(u64);
+		b_off = word_off;
+		b_len = sizeof(u32);
+	}
+	if (a_off > size || size - a_off < a_len ||
+	    b_off < a_off + a_len || b_off > size || size - b_off < b_len)
+		return -EINVAL;
+	c = crc32_le(~0U, text, a_off);
+	c = crc32_le(c, zero, a_len);
+	c = crc32_le(c, text + a_off + a_len, b_off - (a_off + a_len));
+	c = crc32_le(c, zero, b_len);
+	c = crc32_le(c, text + b_off + b_len, size - (b_off + b_len));
+	*crc = c ^ ~0U;
+	return 0;
+}
+
 static int ave_fw_text_id(struct ave_dev *ave, const struct ave_fw_build *build,
 			  u32 *crc)
 {
+	u32 boot_word = build && build->text_boot_word ?
+				build->text_boot_word :
+				ave->variant->text_boot_word;
 	void *va;
 	int ret;
 
 	if (!ave->variant->text_link_cell)
-		return build && build->text_boot_word ?
-			       ave_fw_text_boot_id(ave, build->text_boot_word, crc) : 0;
+		return boot_word ? ave_fw_text_boot_id(ave, boot_word, crc) : 0;
 	va = memremap(ave->text.phys, ave->text.size, MEMREMAP_WB);
 	if (!va)
 		return -ENOMEM;
 	ret = ave_fw_text_id_crc(va, ave->text.size,
 				 ave->variant->text_link_cell, ave->data.iova,
 				 crc);
+	if (!ret && boot_word && !ave_fw_known_crc(*crc))
+		ret = ave_fw_text_id_boot_crc(va, ave->text.size,
+					      ave->variant->text_link_cell,
+					      boot_word, crc);
 	/* The cell is in bounds once the identity accepted it. */
 	if (!ret)
 		ave->data_alias = get_unaligned_le64(va + ave->variant->text_link_cell);
