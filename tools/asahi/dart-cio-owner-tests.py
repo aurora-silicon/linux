@@ -62,6 +62,39 @@ def main():
                                     'APPLE_PS_PROT_SLICE(s->slice), ~0U,'),
         'prepare-skips-check': ('ret = apple_dart_cio_check(s, false);', 'ret = 0;'),
         'skip-v24-error-enables': ('apple_dart_t8110_enable_errors(s->dart);', '(void)0;'),
+        'leak-gapf-protect': ('if (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {',
+                              'if (false) {'),
+        'reopen-before-gapf-release': (
+            '\tif (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {\n'
+            '\t\tret = apple_dart_cio_gapf(s, false);\n'
+            '\t\tif (ret) {\n'
+            '\t\t\tdev_err(s->dart->dev,\n'
+            '\t\t\t\t"CIO DART slice %u release failed: %d\\n",\n'
+            '\t\t\t\ts->slice, ret);\n'
+            '\t\t\treturn ret;\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\t/* Updates that came after the restore\'s flush are flushed; requesters still wait. */\n'
+            '\tret = apple_dart_cio_reopen(s);\n'
+            '\tif (ret) {\n'
+            '\t\tdev_err(s->dart->dev, "CIO DART reopen failed: %d\\n", ret);\n'
+            '\t\treturn ret;\n'
+            '\t}',
+            '\tret = apple_dart_cio_reopen(s);\n'
+            '\tif (ret) {\n'
+            '\t\tdev_err(s->dart->dev, "CIO DART reopen failed: %d\\n", ret);\n'
+            '\t\treturn ret;\n'
+            '\t}\n'
+            '\tif (!(s->gapf_saved & APPLE_PS_PROT_SLICE_ON)) {\n'
+            '\t\tret = apple_dart_cio_gapf(s, false);\n'
+            '\t\tif (ret) {\n'
+            '\t\t\tdev_err(s->dart->dev,\n'
+            '\t\t\t\t"CIO DART slice %u release failed: %d\\n",\n'
+            '\t\t\t\ts->slice, ret);\n'
+            '\t\t\treturn ret;\n'
+            '\t\t}\n'
+            '\t}',
+        ),
     }
     variants = {'real': fixture}
     for name, (old, new) in mutations.items():

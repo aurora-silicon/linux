@@ -18,6 +18,7 @@
  * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
  * rotated picture).
  */
+#include <kunit/visibility.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -521,7 +522,7 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	}
 	if (f->yuv) {
 		pix->ycbcr_enc = in.ycbcr_enc;
-		if (ref && v4l2_is_format_yuv(v4l2_format_info(ref->pixelformat)))
+		if (rf && rf->yuv)
 			pix->ycbcr_enc = ref->ycbcr_enc;
 		if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
 			pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
@@ -530,7 +531,7 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		    pix->ycbcr_enc != V4L2_YCBCR_ENC_BT2020)
 			pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
 		pix->quantization = in.quantization;
-		if (ref && v4l2_is_format_yuv(v4l2_format_info(ref->pixelformat)))
+		if (rf && rf->yuv)
 			pix->quantization = ref->quantization;
 		if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
 			pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
@@ -542,6 +543,28 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
+		       const struct v4l2_pix_format_mplane *ref,
+		       u32 default_fourcc, bool fw_fronted)
+{
+	const struct apple_scaler_variant variant = {
+		.fw_fronted = fw_fronted,
+	};
+	struct apple_scaler *asc;
+	int ret;
+
+	asc = kzalloc_obj(*asc);
+	if (!asc)
+		return -ENOMEM;
+	asc->variant = &variant;
+	ret = asc_fill(asc, pix, ref, default_fourcc);
+	kfree(asc);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_fill_fmt_kunit);
+#endif
 
 static struct v4l2_rect asc_full_rect(const struct v4l2_pix_format_mplane *pix)
 {
@@ -2169,10 +2192,22 @@ static const struct apple_scaler_variant apple_scaler_t8112 = {
 	.num_reg = 3,
 };
 
+/* M2 Pro/Max/Ultra: 0x28000 MSR aperture, three register ranges, pre-MSR20 control block. */
+static const struct apple_scaler_variant apple_scaler_t6020 = {
+	.hw_version = 14,
+	.num_reg = 3,
+};
+
 /* M3: 0x30000 MSR aperture, three register ranges, pre-MSR20 control block. */
 static const struct apple_scaler_variant apple_scaler_t8122 = {
 	.hw_version = 16,
 	.num_reg = 3,
+};
+
+/* M3 Pro/Max/Ultra: 0x30000 MSR aperture, four register ranges, pre-MSR20 control block. */
+static const struct apple_scaler_variant apple_scaler_t6030 = {
+	.hw_version = 17,
+	.num_reg = 4,
 };
 
 /* M4: the first engine with the MSR20 control block. */
@@ -2224,7 +2259,13 @@ static const struct of_device_id asc_of_match[] = {
 	{ .compatible = "apple,t8103-scaler", .data = &apple_scaler_t8103 },
 	{ .compatible = "apple,t6000-scaler", .data = &apple_scaler_t6000 },
 	{ .compatible = "apple,t8112-scaler", .data = &apple_scaler_t8112 },
+	{ .compatible = "apple,t6020-scaler", .data = &apple_scaler_t6020 },
+	{ .compatible = "apple,t6021-scaler", .data = &apple_scaler_t6020 },
+	{ .compatible = "apple,t6022-scaler", .data = &apple_scaler_t6020 },
 	{ .compatible = "apple,t8122-scaler", .data = &apple_scaler_t8122 },
+	{ .compatible = "apple,t6030-scaler", .data = &apple_scaler_t6030 },
+	{ .compatible = "apple,t6031-scaler", .data = &apple_scaler_t6030 },
+	{ .compatible = "apple,t6032-scaler", .data = &apple_scaler_t6030 },
 	{ .compatible = "apple,t8132-scaler", .data = &apple_scaler_t8132 },
 	{ .compatible = "apple,t6041-scaler", .data = &apple_scaler_t6041 },
 	{ .compatible = "apple,t8140-scaler", .data = &apple_scaler_t8140 },

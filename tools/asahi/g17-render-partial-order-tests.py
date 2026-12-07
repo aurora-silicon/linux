@@ -6,12 +6,14 @@ Runs the production `render_barriers()` through the arguments `Pair::publish()` 
 (`queue/render.rs`), with the production pair count (`pairs::select_board()`,
 `pairs::per_owner()`), for a board of each cluster count and for one without an M5 board.
 
-`fragment_busy` drains only the fragment work of the pair a partial render runs on. A fragment
-wait for a render of another pair therefore also holds the tiling kick. With several pairs per
-queue a compute wait or a same-VM attachment overlap can stand for such a render while one of the
-queue's other pairs holds a render that has not retired, and they hold it as well. With one pair
-per queue (A18 Pro, one- and two-cluster M5), or while the other pairs are idle, they stay on the
-fragment kick, so that tiling overlaps them, and without `fragment_busy` nothing is promoted.
+`fragment_busy` drains only the fragment work of the pair a partial render runs on, and a pair's
+fragment ring is pipelined: a fragment kick starts while its ring predecessor's last tiles still
+run. A fragment wait for a render therefore also holds the tiling kick, on the render's own pair
+as on another. With several pairs per queue a compute wait or a same-VM attachment overlap can
+stand for a render of another pair while one of the queue's other pairs holds a render that has
+not retired, and they hold it as well. With one pair per queue (A18 Pro, one- and two-cluster M5),
+or while the other pairs are idle, they stay on the fragment kick, so that tiling overlaps them,
+and without `fragment_busy` nothing is promoted.
 
 Each `--mutation` widens or drops one of these promotions and must fail.
 """
@@ -58,13 +60,16 @@ def fixture():
     kicks = '\n'.join([
         statement(kick, 'const QID_MAX: u8 ='), statement(kick, 'const KICK_TIMESTAMP_BITS: u32 ='), statement(kick, 'const KICK_TIMESTAMP_MASK: u64 ='),
         '#[derive(Copy, Clone, Debug, PartialEq, Eq)]', statement(kick, r'struct KickTimestamp\(u64\)'),
-        'impl KickTimestamp {', statement(kick, 'const ZERO: Self = Self\\(0\\)'),
-        statement(kick, 'const FIRST: Self ='), '}',
         item(kick, 'pub(crate) struct KickDependency {', True),
+        statement(kick, 'const KICK_TIMESTAMP_HALF: u64 ='),
+        'impl KickTimestamp {', statement(kick, r'const ZERO: Self = Self\(0\)'),
+        statement(kick, 'const FIRST: Self ='),
+        item(kick, 'pub(crate) const fn is_later_than('), '}',
         item(kick, 'impl KickDependency {').replace('crate::g17::fw::kick::', '')])
     counts = '\n'.join([
         statement(pairs, 'const MULTI_PAIRS: u8 ='), statement(pairs, 'const COMPUTE_CHANNELS_MAX: usize ='),
         statement(pairs, 'static PAIRS:'), statement(pairs, 'static COMPUTE_CHANNELS:'),
+        item(pairs, 'pub(crate) const fn pairs_for_clusters('),
         item(pairs, 'pub(crate) fn select_board('), item(pairs, 'pub(crate) fn per_owner(')])
     counts = counts.replace('crate::g17::fw::m5::initdata::Board', 'crate::Board')
     return r'''
@@ -79,11 +84,16 @@ mod g17 {
 ''' + counts + r'''
     }
     pub(crate) mod hazard { ''' + statement((G17 / 'hazard.rs').read_text(), 'const PUBLICATION_BARRIERS: usize =') + r''' }
-    pub(crate) mod fw { pub(crate) mod m5 { pub(crate) mod compute {
+    pub(crate) mod fw {
+        pub(crate) mod kick { ''' + statement(kick, 'const KICK_DEPENDENCIES: usize =') + ' ' + statement(
+            kick, 'const KICK_BARRIERS_MAX: usize =') + r''' }
+        pub(crate) mod m5 { pub(crate) mod compute {
         pub(crate) fn explicit_dependency(_: &crate::Board) -> u8 { 3 }
     } } }
 }
-''' + kicks + '\n' + '#[derive(Copy, Clone)]\n' + item(render, 'pub(crate) struct RenderDependencies {') + '\n' + item(
+const ENOSPC: i32 = -28;
+type Result<T = ()> = std::result::Result<T, i32>;
+''' + kicks + '\n' + statement(render, 'const RENDER_INPUT_SOURCES_MAX: usize =') + '\n' + '#[derive(Copy, Clone)]\n' + item(render, 'pub(crate) struct RenderDependencies {') + '\n' + item(
         render, 'impl RenderDependencies {') + '\n' + item(render, 'struct RenderBarriers {') + '\n' + item(
         render, 'fn render_barriers(') + r'''
 
@@ -94,6 +104,7 @@ impl Pair {
     /// The barriers of a published render: `qids` are its pair's tiling and fragment queues.
     fn publish(&self, pass: &Pass, dependencies: &RenderDependencies, own_tiling: KickDependency,
         qids: [u8; 2]) -> RenderBarriers {
+        let m5 = self.board.is_some();
         ''' + call + r'''
     }
 }
@@ -107,12 +118,12 @@ const COMPUTE: u8 = 12;
 const FRAGMENT_COMPUTE: u8 = 13;
 fn kick(qid: u8) -> KickDependency { KickDependency::new(qid, KickTimestamp::FIRST).unwrap() }
 
-/// The queue and class of every wait of the tiling kick, and the queues the fragment kick waits for.
-fn waits(pair: &Pair, pass: &Pass, dependencies: &RenderDependencies) -> (Vec<(u8, u8)>, Vec<u8>) {
+/// The queue and class of every wait of the tiling kick, and the queues + classes the fragment kick waits for.
+fn waits(pair: &Pair, pass: &Pass, dependencies: &RenderDependencies) -> (Vec<(u8, u8)>, Vec<(u8, u8)>) {
     let barriers = pair.publish(pass, dependencies, kick(TILING), [TILING, FRAGMENT]);
     assert_eq!(barriers.tiling_types[barriers.tiling_count], 1, "the implicit parent's class follows");
     ((0..barriers.tiling_count).map(|i| (barriers.tiling[i].qid(), barriers.tiling_types[i])).collect(),
-        barriers.fragment[..barriers.fragment_count].iter().map(|wait| wait.qid()).collect())
+        (0..barriers.fragment_count).map(|i| (barriers.fragment[i].qid(), barriers.fragment_types[i])).collect())
 }
 
 /// A render behind an earlier one of its own pair that also waits for compute: `compute` before
@@ -141,73 +152,90 @@ fn main() {
         let class = if board.is_some() { 3 } else { 2 };
         let pair = Pair { variant: Variant { fragment_busy: true }, board };
         let undrained = Pair { variant: Variant { fragment_busy: false }, board };
+        let typed = board.is_some();
         for pass in [&staged, &barriered] {
             // A fragment-only compute wait.
             let mut dependencies = indirect();
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
-            assert_eq!(fragment, [TILING, FRAGMENT, FRAGMENT_COMPUTE], "the fragment kick keeps every wait");
-            let mut expected = vec![(COMPUTE, class)];
+            assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (FRAGMENT_COMPUTE, class)],
+                "the fragment kick keeps every wait with same-pair class 2");
+            // Untyped kicks promote own-pair fragment deps to tiling; typed M5 kicks keep TA overlapping 3D.
+            let mut expected = Vec::new();
+            if !typed { expected.push((FRAGMENT, 2)); }
+            expected.push((COMPUTE, class));
             if several { expected.push((FRAGMENT_COMPUTE, class)); }
             assert_eq!(tiling, expected, "fragment-only compute wait, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
-            // Another queue's render overlaps its attachments.
-            dependencies.hazards[0] = kick(OTHER_OWNER);
-            dependencies.hazard_count = 1;
+            // Same-pair + cross-owner attachment overlaps.
+            dependencies.hazards[0] = kick(FRAGMENT);
+            dependencies.hazards[1] = kick(OTHER_OWNER);
+            dependencies.hazard_count = 2;
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
-            assert_eq!(fragment, [TILING, FRAGMENT, FRAGMENT_COMPUTE, OTHER_OWNER]);
-            if several { expected.push((OTHER_OWNER, 2)); }
+            assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (FRAGMENT_COMPUTE, class), (FRAGMENT, 2), (OTHER_OWNER, 1)]);
+            if several {
+                if !typed { expected.push((FRAGMENT, 2)); }
+                expected.push((OTHER_OWNER, 2));
+            }
             assert_eq!(tiling, expected, "attachment overlap, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
-            // The queue's other pairs are idle: neither wait can stand for a render there.
+            // The queue's other pairs are idle: neither indirect wait can stand for a render there.
             dependencies.sibling_in_flight = false;
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
-            assert_eq!(fragment, [TILING, FRAGMENT, FRAGMENT_COMPUTE, OTHER_OWNER]);
-            assert_eq!(tiling, [(COMPUTE, class)], "idle other pairs, {clusters:?} clusters");
+            assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (FRAGMENT_COMPUTE, class), (FRAGMENT, 2), (OTHER_OWNER, 1)]);
+            let idle_expected: Vec<(u8, u8)> = if !typed {
+                vec![(FRAGMENT, 2), (COMPUTE, class)]
+            } else {
+                vec![(COMPUTE, class)]
+            };
+            assert_eq!(tiling, idle_expected, "idle other pairs, {clusters:?} clusters");
             dependencies.sibling_in_flight = true;
             // A fragment wait that names a render of another pair: every count promotes it.
             dependencies.render[1] = kick(OTHER_FRAGMENT);
             dependencies.render_count = 2;
             let (tiling, fragment) = waits(&pair, pass, &dependencies);
-            assert_eq!(fragment, [TILING, FRAGMENT, OTHER_FRAGMENT, FRAGMENT_COMPUTE, OTHER_OWNER]);
-            expected.insert(0, (OTHER_FRAGMENT, 2));
+            assert_eq!(fragment, [(TILING, 1), (FRAGMENT, 2), (OTHER_FRAGMENT, 1), (FRAGMENT_COMPUTE, class), (FRAGMENT, 2), (OTHER_OWNER, 1)]);
+            let pos = usize::from(!typed);
+            expected.insert(pos, (OTHER_FRAGMENT, 2));
             assert_eq!(tiling, expected, "another pair's render, {clusters:?} clusters");
             assert_eq!(waits(&undrained, pass, &dependencies).0, [(COMPUTE, class)]);
             // And whatever the other pairs hold.
             dependencies.sibling_in_flight = false;
-            assert_eq!(waits(&pair, pass, &dependencies).0, [(OTHER_FRAGMENT, 2), (COMPUTE, class)],
+            let idle_other: Vec<(u8, u8)> = if !typed {
+                vec![(FRAGMENT, 2), (OTHER_FRAGMENT, 2), (COMPUTE, class)]
+            } else {
+                vec![(OTHER_FRAGMENT, 2), (COMPUTE, class)]
+            };
+            assert_eq!(waits(&pair, pass, &dependencies).0, idle_other,
                 "another pair's render beside idle other pairs, {clusters:?} clusters");
         }
     }
-    println!("PASS g17-render-partial-order: one pair per queue, or idle other pairs, tile beside compute waits and attachment overlaps");
+    println!("PASS g17-render-partial-order: tiling waits for every render a fragment wait names; one pair per queue, or idle other pairs, tile beside compute waits and attachment overlaps");
 }
 '''
 
 
+RENDER_PROMOTION = 'if ordered_partial && (!typed_kicks || dependency.qid() != own_fragment_qid) {'
+HAZARD_PROMOTION = 'if ordered_indirect && (!typed_kicks || hazard.qid() != own_fragment_qid) {'
+
 # name -> [(old, new)], each applied exactly once.
 MUTATIONS = {
-    # One-pair queues are promoted as well, for both kinds of wait or for one.
     'every-count': [('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;', 'ordered_partial;')],
     'sibling-only': [('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;',
                       'ordered_partial && dependencies.sibling_in_flight;')],
     'compute-every-count': [('queue is busy.\n        if ordered_indirect {', 'queue is busy.\n        if ordered_partial {')],
-    'hazard-every-count': [('        fragment_count += 1;\n        if ordered_indirect {',
-                            '        fragment_count += 1;\n        if ordered_partial {')],
+    'hazard-every-count': [(HAZARD_PROMOTION, 'if ordered_partial && (!typed_kicks || hazard.qid() != own_fragment_qid) {')],
     'count-ignored': [('crate::g17::pairs::per_owner(),', '2,')],
-    # Two-pair queues are promoted while their other pairs are idle.
     'idle-siblings-promoted': [('render_pairs > 1 && dependencies.sibling_in_flight;', 'render_pairs > 1;')],
-    # A promotion two-pair queues need is gone.
     'no-count': [('ordered_partial && render_pairs > 1 && dependencies.sibling_in_flight;', 'false;')],
     'compute-dropped': [('queue is busy.\n        if ordered_indirect {', 'queue is busy.\n        if false {')],
-    'hazard-dropped': [('        fragment_count += 1;\n        if ordered_indirect {',
-                        '        fragment_count += 1;\n        if false {')],
-    'render-dropped': [('if ordered_partial && dependency.qid() != own_fragment_qid {', 'if false {')],
-    'render-several-only': [('if ordered_partial && dependency.qid() != own_fragment_qid {',
-                             'if ordered_indirect && dependency.qid() != own_fragment_qid {')],
-    # The pair's own renders hold tiling, or boards whose firmware does not drain promote.
-    'own-pair-promoted': [('if ordered_partial && dependency.qid() != own_fragment_qid {', 'if ordered_partial {')],
+    'hazard-dropped': [(HAZARD_PROMOTION, 'if false {')],
+    'render-dropped': [(RENDER_PROMOTION, 'if false {')],
+    'render-several-only': [(RENDER_PROMOTION, 'if ordered_indirect {')],
+    'own-pair-promoted': [(RENDER_PROMOTION, 'if ordered_partial {')],
+    'own-pair-untyped-dropped': [(RENDER_PROMOTION, 'if ordered_partial && dependency.qid() != own_fragment_qid {')],
+    'own-pair-hazard-promoted': [(HAZARD_PROMOTION, 'if ordered_indirect {')],
     'undrained-promoted': [('            self.variant.fragment_busy,', '            true,')],
 }
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])

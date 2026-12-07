@@ -44,6 +44,11 @@ pub(crate) const fn pairs_for_clusters(clusters: u32) -> u8 {
     if clusters >= 4 { MULTI_PAIRS } else { 1 }
 }
 
+/// Cluster assigned to an owner-local render pair.
+pub(crate) fn cluster_affinity(pair_index: u8, clusters: u32) -> u32 {
+    u32::from(pair_index) % clusters.max(1)
+}
+
 /// Per-pair render depth derived from parameter-buffer scene scratch capacity
 /// (`scratch_slots`) and the owner's render-pair count (`pairs_per_owner`).
 ///
@@ -62,10 +67,7 @@ pub(crate) const fn render_depth_for(scratch_slots: usize, pairs_per_owner: u8) 
 
 /// The counts for the probed board, set once at probe (one GPU per system).
 pub(crate) fn select_board(board: &crate::g17::fw::m5::initdata::Board) {
-    PAIRS.store(
-        if board.clusters >= 4 { MULTI_PAIRS } else { 1 },
-        Relaxed,
-    );
+    PAIRS.store(pairs_for_clusters(board.clusters), Relaxed);
     COMPUTE_CHANNELS.store(board.compute_channels(), Relaxed);
 }
 
@@ -133,12 +135,17 @@ pub(crate) fn overlaps(in_flight: usize) -> bool {
 }
 
 /// Folds the execution record `[start, end]` of a retired compute kick into its channel's run of
-/// consecutive heavy kicks.
+/// heavy kicks with gentle hysteresis: heavy kicks (`>= SIBLING_EXECUTION_TICKS`) increment up
+/// to `SIBLING_SUSTAINED_KICKS * 2` (4), short kicks decrement by one so an isolated clear,
+/// copy, or query helper kick between heavy dispatches does not collapse sibling fan-out, and a
+/// backwards record (`end < start`) measures nothing and resets to zero.
 pub(crate) fn heavy_run(run: u8, start: u64, end: u64) -> u8 {
-    if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {
-        run.saturating_add(1)
-    } else {
+    if end < start {
         0
+    } else if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {
+        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)
+    } else {
+        run.saturating_sub(1)
     }
 }
 
@@ -146,6 +153,28 @@ pub(crate) fn heavy_run(run: u8, start: u64, end: u64) -> u8 {
 /// only work whose independent kicks fan out onto sibling channels.
 pub(crate) fn sustained(run: u8) -> bool {
     run >= SIBLING_SUSTAINED_KICKS
+}
+
+/// GPU execution time of a render pass, between the start and end timestamps of its firmware
+/// execution record, from which a two-pair queue benefits from fanning out onto its sibling pair.
+///
+/// Short renders (a few microseconds) spend more on cross-pair firmware arbitration and cross-pair
+/// ordering than they run; heavier passes (>= 20 us, such as 1080p rasterization and ray-query
+/// frames) overlap across both render rings on 4+ cluster parts.
+pub(crate) const RENDER_SIBLING_EXECUTION_NS: u64 = 20_000;
+
+/// [`RENDER_SIBLING_EXECUTION_NS`] in the command timestamp ticks of an execution record.
+const RENDER_SIBLING_EXECUTION_TICKS: u64 = RENDER_SIBLING_EXECUTION_NS
+    * crate::hw::t8140::resources::COMMAND_TIMESTAMP_HZ
+    / 1_000_000_000;
+
+/// Folds the execution timestamps `[start, end]` of a retired render into its pair's run of
+/// consecutive heavy renders.
+pub(crate) fn render_heavy_run(run: u8, start: u64, end: u64) -> u8 {
+    if start == 0 || end.saturating_sub(start) < RENDER_SIBLING_EXECUTION_TICKS {
+        return 0;
+    }
+    run.saturating_add(1)
 }
 
 /// Renders a busy pair of a two-pair owner takes before its next render goes to
@@ -203,6 +232,30 @@ mod tests {
     }
 
     #[test]
+    fn render_heavy_run_requires_sustained_heavy_renders() {
+        let mut run = 0u8;
+        // Short renders and missing start timestamps never trigger sibling fan-out.
+        run = render_heavy_run(run, 1000, 1000 + RENDER_SIBLING_EXECUTION_TICKS - 1);
+        assert_eq!(run, 0);
+        assert!(!sustained(run));
+        run = render_heavy_run(run, 0, RENDER_SIBLING_EXECUTION_TICKS * 4);
+        assert_eq!(run, 0);
+        assert!(!sustained(run));
+        // A single heavy render is not yet sustained.
+        run = render_heavy_run(run, 1000, 1000 + RENDER_SIBLING_EXECUTION_TICKS);
+        assert_eq!(run, 1);
+        assert!(!sustained(run));
+        // A second consecutive heavy render enables fan-out.
+        run = render_heavy_run(run, 2000, 2000 + RENDER_SIBLING_EXECUTION_TICKS);
+        assert_eq!(run, 2);
+        assert!(sustained(run));
+        // Returning to a short render resets the run immediately.
+        run = render_heavy_run(run, 3000, 3000 + RENDER_SIBLING_EXECUTION_TICKS - 1);
+        assert_eq!(run, 0);
+        assert!(!sustained(run));
+    }
+
+    #[test]
     fn render_depth_follows_scene_capacity_and_pair_count() {
         // G17P (36 scratch slots): keeps 32 regardless of pair count.
         assert_eq!(
@@ -220,4 +273,52 @@ mod tests {
             RENDER_DEPTH
         );
     }
+
+    #[test]
+    fn pair_count_follows_cluster_threshold() {
+        assert_eq!(pairs_for_clusters(1), 1);
+        assert_eq!(pairs_for_clusters(2), 1);
+        assert_eq!(pairs_for_clusters(4), MULTI_PAIRS);
+        assert_eq!(pairs_for_clusters(8), MULTI_PAIRS);
+    }
+
+    #[test]
+    fn heavy_run_hysteresis_survives_isolated_short_kicks() {
+        let heavy = SIBLING_EXECUTION_TICKS;
+        let short = SIBLING_EXECUTION_TICKS - 1;
+        let mut run = 0u8;
+        for _ in 0..6 {
+            run = heavy_run(run, 100, 100 + heavy);
+        }
+        assert_eq!(run, SIBLING_SUSTAINED_KICKS * 2);
+        // One or two isolated short helper kicks keep sustained fan-out active.
+        run = heavy_run(run, 100, 100 + short);
+        assert_eq!(run, 3);
+        assert!(sustained(run));
+        run = heavy_run(run, 100, 100 + short);
+        assert_eq!(run, 2);
+        assert!(sustained(run));
+        // A third consecutive short kick closes the gate.
+        run = heavy_run(run, 100, 100 + short);
+        assert_eq!(run, 1);
+        assert!(!sustained(run));
+        // Backwards timestamps still reset to zero.
+        assert_eq!(heavy_run(4, 9_000, 1_000), 0);
+    }
+
+    #[test]
+    fn render_pairs_get_owner_local_clusters() {
+        use crate::g17::fw::m5::initdata::{J714, J716C, J813};
+
+        for (board, expected) in [(&J813, [0, 0, 0, 0, 0]),
+                                  (&J714, [0, 1, 0, 1, 0]),
+                                  (&J716C, [0, 1, 2, 3, 0])] {
+            assert_eq!(
+                core::array::from_fn::<_, 5, _>(|i| cluster_affinity(i as u8, board.clusters)),
+                expected,
+            );
+        }
+        assert_eq!(cluster_affinity(1, 0), 0);
+    }
+
 }

@@ -1611,6 +1611,11 @@ impl SepData {
                     }
                     Ok(done) => {
                         dev_warn_ratelimited!(self.dev, "sbio: {} LOAD_CATACOMB refused with status {}\n", what, done.status);
+                        if id == crate::sbio::CatacombUser::MASTER.value()
+                            && done.status.answered().is_some()
+                        {
+                            self.stored_set_refused.store(true, Relaxed);
+                        }
                         RestoreOutcome::Failed
                     }
                     Err(e) => {
@@ -2053,7 +2058,8 @@ impl SepData {
             purpose,
             wanted,
             began_ns: shim::boottime_ns(),
-            attach: kind == Bringup::Attach,
+            kind,
+            retry_serial: false,
             // The late and the restore rounds follow a failed attach-time one.
             retry: u32::from(matches!(kind, Bringup::Late | Bringup::Restore)),
         };
@@ -2064,10 +2070,10 @@ impl SepData {
     /// wakes and patches the sensor here; its first verify calibrates it.
     fn attach_bring_sensor_online(&self) -> bool {
         if self.profile.nonce_session {
-            return self.bring_sensor_online();
+            return self.bring_sensor_online(&mut false);
         }
         let bind = diag::sensor_bind();
-        let Some(patch) = self.wake_sensor() else {
+        let Some(patch) = self.wake_sensor(&mut false) else {
             dev_warn_ratelimited!(self.dev, "sbio: the sensor did not wake at attach\n");
             diag::sensor_brought_up(bind, false);
             return false;
@@ -2234,9 +2240,9 @@ impl SepData {
         self.late_attach_wanted.xchg(false, Relaxed)
     }
 
-    fn bring_sensor_online(&self) -> bool {
+    fn bring_sensor_online(&self, retry_serial: &mut bool) -> bool {
         let bind = diag::sensor_bind();
-        let Some(mut patch) = self.wake_sensor() else {
+        let Some(mut patch) = self.wake_sensor(retry_serial) else {
             diag::sensor_brought_up(bind, false);
             return false;
         };
@@ -2259,7 +2265,7 @@ impl SepData {
             }
             self.sensor_calibrated.store(true, Relaxed);
             if parameters.is_none() {
-                let Some(reloaded_patch) = self.wake_sensor() else {
+                let Some(reloaded_patch) = self.wake_sensor(retry_serial) else {
                     diag::sensor_brought_up(bind, false);
                     return false;
                 };
@@ -2479,6 +2485,10 @@ impl SepData {
             EIO
         })?;
         diag::keybag(diag::Keybag::Present);
+        // If this boot just provisioned the identity keybag, continue the
+        // bounded setup window until the first activation finishes (on a
+        // normal boot this is a no-op and policy_window() below governs).
+        let _first_setup = crate::xart_guard::FirstActivationWindow::enter();
         // When Touch ID comes up before a trusted key is unsealed, this is
         // the keybag's first use this boot, and after a boot policy change
         // the enclave rewrites one session record here; see
@@ -2550,6 +2560,7 @@ impl SepData {
         if self.templates_restored.load(Relaxed)
             || !self.cold_restore_candidate.load(Relaxed)
             || self.device_view_synced.load(Relaxed)
+            || !self.verify_wanted()
         {
             return;
         }
@@ -2566,7 +2577,7 @@ impl SepData {
         if !outcome.online() {
             dev_err_ratelimited!(self.dev, "verify: the retried sensor bring-up failed\n");
         }
-        let _ = sensor::idle();
+        self.release_capture_sensor();
         self.refresh_match_credential();
     }
 
@@ -2575,22 +2586,80 @@ impl SepData {
     /// `/dev/sep-key` call, not given up for `/dev/sep-bio` (see
     /// [`Self::capture_live`]).
     fn verify_wanted(&self) -> bool {
-        !self.shutting_down.load(Relaxed) && self.capture_live()
+        registration::may_continue(self.shutting_down.load(Relaxed), self.suspending.load(Relaxed))
+            && self.capture_live()
     }
 
-    // Every verify registers the sensor again. On a profile with a nonce
-    // session that registration can fail as the attach-time one does, most
-    // often the first one after a system suspend, and a new attempt recovers
-    // it in the same way. Without one, the failure ends the user's
-    // authentication even though the sensor works.
-    fn bring_sensor_online_for_verify(&self) -> bool {
-        if !self.profile.nonce_session {
-            return self.bring_sensor_online();
+    fn release_capture_sensor(&self) {
+        let _ = sensor::idle();
+        self.sensor_kept.store(false, Relaxed);
+        self.forget_finger_lift();
+        sensor::power(false);
+    }
+
+    // Recover a failed serial exchange before any capture or enrolment begins.
+    // The underlying intermittent transport failure is tracked in
+    // <https://github.com/aurora-silicon/linux/issues/2322>.
+    fn register_for_capture(
+        &self,
+        purpose: &CStr,
+        kind: Bringup,
+        wanted: impl Fn() -> bool,
+    ) -> registration::Outcome {
+        use registration::Outcome;
+        if !wanted() {
+            return Outcome::Abandoned(0);
         }
-        self.bring_sensor_online_retrying(c"verify", Bringup::Verify, &registration::VERIFY, || {
-            self.verify_wanted()
-        })
-        .online()
+        let result =
+            self.bring_sensor_online_retrying(purpose, kind, &registration::CAPTURE, &wanted);
+        let result = match result {
+            Outcome::Online(n) | Outcome::GaveUp(n) if !wanted() => Outcome::Abandoned(n),
+            other => other,
+        };
+        if !result.online() {
+            self.release_capture_sensor();
+        }
+        result
+    }
+
+    fn prepare_verify_sensor(&self, token_bytes: [u8; bio::TOKEN_LEN]) -> bool {
+        if !self.verify_wanted() {
+            return false;
+        }
+        // Keep registration and its match context together for subsequent
+        // touches of the same authentication. A new prompt needs a fresh
+        // registration: on J815 a sensor idle for 57 s had lost its patch.
+        if self.sensor_kept.load(Relaxed) {
+            if !self.key_touch_active.load(Relaxed)
+                && self.match_scope_gen.load(Relaxed) == self.bio_open_gen.load(Relaxed)
+                && self.match_context.lock().is_some()
+            {
+                let lifted = self.await_finger_lift(c"verify");
+                if !self.verify_wanted() {
+                    return false;
+                }
+                if !lifted {
+                    self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
+                }
+                return lifted;
+            }
+            self.end_match_scope(c"a fresh sensor registration");
+            self.release_capture_sensor();
+        } else {
+            self.forget_finger_lift();
+        }
+        match self.register_for_capture(c"verify", Bringup::Verify, || self.verify_wanted()) {
+            registration::Outcome::Online(_) => {
+                self.sensor_kept.store(true, Relaxed);
+                true
+            }
+            registration::Outcome::Abandoned(_) => false,
+            registration::Outcome::GaveUp(_) => {
+                dev_err_ratelimited!(self.dev, "verify: the sensor did not come back online\n");
+                self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
+                false
+            }
+        }
     }
 
     pub(crate) fn run_verify(&self) {
@@ -2643,6 +2712,9 @@ impl SepData {
             return;
         }
         self.retry_restore_proof();
+        if !self.verify_wanted() {
+            return;
+        }
         if !self.templates_restored.load(Relaxed) {
             dev_err_ratelimited!(
                 self.dev,
@@ -2670,46 +2742,12 @@ impl SepData {
             return;
         };
 
-        // Reuse the kept sensor only for the next touch of the authentication
-        // that is still open. A new authentication brings it up afresh: on
-        // J815 a sensor kept idle for 57 s between two sudo prompts had reset
-        // itself and lost its patch (state 9 in the next capture, boot
-        // 0f4c4bbd), while a fresh bring-up takes about 40 ms.
-        if self.sensor_kept.load(Relaxed)
-            && (self.key_touch_active.load(Relaxed)
-                || self.match_scope_gen.load(Relaxed) != self.bio_open_gen.load(Relaxed)
-                || self.match_context.lock().is_none())
-        {
-            dev_info_ratelimited!(self.dev, "verify: a new authentication; bringing the sensor up afresh instead of reusing it\n");
-            let _ = sensor::idle();
-            self.sensor_kept.store(false, Relaxed);
-            self.forget_finger_lift();
-            sensor::power(false);
-        }
-
-        // Arm the capture once the last touch's finger is off the sensor, as
-        // macOS does; a sensor brought up afresh has no touch to wait out.
-        if !self.sensor_kept.load(Relaxed) {
-            self.forget_finger_lift();
-        } else if !self.await_finger_lift(c"verify") {
-            self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
+        if !self.prepare_verify_sensor(token_bytes) {
             return;
         }
-
-        // macOS registers the sensor once and keeps it for later matches: no
-        // power cycle, CLEAR_STATE or re-registration per touch. Do the same
-        // while the sensor stayed up since the last verify.
-        if self.sensor_kept.load(Relaxed) {
-            dev_info_ratelimited!(self.dev, "verify: sensor still registered from the last verify; no new bring-up\n");
-        } else if !self.bring_sensor_online_for_verify() {
-            // The enclave refuses a capture from an uncalibrated sensor (0x65 answers 1).
-            dev_err_ratelimited!(self.dev, "verify: the sensor did not come back online\n");
-            self.finish_verify(bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR), token_bytes);
-            let _ = sensor::idle();
-            return;
-        } else {
-            self.sensor_kept.store(true, Relaxed);
-        }
+        // From here the sensor captures: a press on it must not reach the
+        // power key. Not before, so a refusal opens no window.
+        let _reading = crate::sensor::Reading::begin();
 
         // Each verify matches under its own unlock evaluation: a context whose
         // preflight leaves a biometric match outstanding, carried in the image
@@ -2865,19 +2903,21 @@ impl SepData {
                     }
                 }
             }
-            let matched = matches!(outcome, bio::VerifyOutcome::Matched(_));
+            let mut matched = matches!(outcome, bio::VerifyOutcome::Matched(_));
             // The signature runs in the evaluation the match just satisfied,
             // before it is completed (as macOS signs after MATCH_CANCEL) and,
             // if the enclave wants the completed evaluation, once more after.
-            if key_mode && matched {
-                self.key_touch_sign(&evaluation, c"after the match");
-            }
-            if matched && !self.complete_unlock_evaluation(&evaluation, user) {
+            if matched
+                && !finish_matched_verify(
+                    key_mode,
+                    || self.key_touch_sign(&evaluation, c"after the match"),
+                    || self.complete_unlock_evaluation(&evaluation, user),
+                    || self.key_touch_sign(&evaluation, c"after the completed evaluation"),
+                )
+            {
                 dev_err_ratelimited!(self.dev, "verify: the enclave matched but the unlock policy was not satisfied\n");
                 outcome = bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
-            }
-            if key_mode && matched {
-                self.key_touch_sign(&evaluation, c"after the completed evaluation");
+                matched = false;
             }
             *self.match_context.lock() = None;
             self.match_scope_gen.store(0, Relaxed);
@@ -3252,22 +3292,42 @@ impl SepData {
         bio::VerifyOutcome::Matched(bio::MatchEvidence::from_enclave_reply(identity))
     }
 
-    pub(crate) fn run_enrolment(&self) {
+    fn prepare_enrolment_sensor(&self) -> bool {
+        let epoch = self.capture_epoch.load(Relaxed);
+        let wanted = || {
+            registration::may_continue(self.shutting_down.load(Relaxed), self.suspending.load(Relaxed))
+                && bio::enrol_is_live(&self.bio_session.lock(), epoch)
+        };
+        if !wanted() {
+            return false;
+        }
         self.end_match_scope(c"an enrolment");
+        if self.sensor_kept.load(Relaxed) {
+            self.release_capture_sensor();
+        }
         self.enrol_frames_accepted.store(0, Relaxed);
-        self.sensor_kept.store(false, Relaxed);
+        match self.register_for_capture(c"enrol", Bringup::Enrol, wanted) {
+            registration::Outcome::Online(_) => true,
+            registration::Outcome::Abandoned(_) => false,
+            registration::Outcome::GaveUp(_) => {
+                dev_err_ratelimited!(self.dev, "enrol: the sensor did not come back online\n");
+                self.finish_enrolment(Err(ENROL_STATUS_SENSOR));
+                false
+            }
+        }
+    }
 
-        if !self.bring_sensor_online() {
-            dev_err_ratelimited!(self.dev, "enrol: the sensor did not come back online\n");
-            self.finish_enrolment(Err(ENROL_STATUS_SENSOR));
-            let _ = sensor::idle();
+    pub(crate) fn run_enrolment(&self) {
+        if !self.prepare_enrolment_sensor() {
             return;
         }
+        // As in run_verify(): only once the sensor captures.
+        let _reading = crate::sensor::Reading::begin();
 
         let Some(open) = self.begin_enrolment_on_enclave() else {
             dev_err_ratelimited!(self.dev, "enrol: the enclave would not start an enrolment; see the preceding step\n");
+            self.release_capture_sensor();
             self.finish_enrolment(Err(ENROL_STATUS_ENCLAVE));
-            let _ = sensor::idle();
             return;
         };
 
@@ -3387,10 +3447,7 @@ impl SepData {
             self.reconcile_identities();
         }
 
-        let _ = sensor::idle();
-        self.sensor_kept.store(false, Relaxed);
-        self.forget_finger_lift();
-        sensor::power(false);
+        self.release_capture_sensor();
 
         if let Some(result) = outcome {
             let filed = match (result, identity, enrolment_persisted) {
@@ -3474,7 +3531,7 @@ impl SepData {
         }
     }
 
-    fn register_sensor(&self, id: &sensor::Identifier) -> bool {
+    fn register_sensor(&self, id: &sensor::Identifier, retry_serial: &mut bool) -> bool {
         let stage = self.bringup.load(Relaxed);
         let plan = registration::plan(
             stage,
@@ -3545,22 +3602,57 @@ impl SepData {
         }
 
         if self.profile.nonce_session {
-            if !self.authenticate_sensor() {
+            if !self.authenticate_sensor(retry_serial) {
                 return false;
             }
         } else {
             let Some(serial) = self.read_serial_logged() else {
+                *retry_serial = true;
                 return false;
             };
-            let op = crate::sbio::sbio_register_sensor_serial(&serial);
-            if self.sensor_enclave_step(&op).is_none() {
-                return false;
+            match self.send_sensor_serial(&serial) {
+                registration::SerialAnswer::Accepted => {}
+                registration::SerialAnswer::Refused16 => {
+                    dev_warn_ratelimited!(self.dev, "sensor: REGISTER_SERIAL refused with status 0x16\n");
+                    self.sensor_step_failed(c"REGISTER_SERIAL");
+                    *retry_serial = true;
+                    return false;
+                }
+                registration::SerialAnswer::Failed => return false,
             }
         }
         self.bringup.store(BRINGUP_ESTABLISHED, Relaxed);
         self.note_sensor_recoveries();
         let _ = self.log_identity_count(c"after sensor serial registration");
         true
+    }
+
+    fn send_sensor_serial(&self, serial: &sensor::SensorSerial) -> registration::SerialAnswer {
+        let op = crate::sbio::sbio_register_sensor_serial(serial);
+        match self.sbio_transfer(&op) {
+            Ok(done) if done.status.is_ok() => {
+                self.sensor_trace(op.name());
+                registration::SerialAnswer::Accepted
+            }
+            Ok(done) if done.status.answered() == Some(u32::from(crate::sbio::SBIO_STATUS_16)) => {
+                registration::SerialAnswer::Refused16
+            }
+            Ok(done) => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sensor: {} refused with status {}\n",
+                    op.name(),
+                    done.status
+                );
+                self.sensor_step_failed(op.name());
+                registration::SerialAnswer::Failed
+            }
+            Err(e) => {
+                dev_warn_ratelimited!(self.dev, "sensor: {} transfer failed: {:?}\n", op.name(), e);
+                self.sensor_step_failed(op.name());
+                registration::SerialAnswer::Failed
+            }
+        }
     }
 
     fn sensor_platform_identity() -> Result<[u8; 12]> {
@@ -3605,7 +3697,7 @@ impl SepData {
 
     /// Authenticates the sensor on a profile with a nonce session, in the
     /// order [`registration::authenticate`] gives.
-    fn authenticate_sensor(&self) -> bool {
+    fn authenticate_sensor(&self, retry_serial: &mut bool) -> bool {
         let mut steps = SensorAuthentication {
             sep: self,
             refused16: false,
@@ -3622,7 +3714,12 @@ impl SepData {
                 );
                 true
             }
+            Err(registration::Stopped::Serial) => {
+                *retry_serial = true;
+                false
+            }
             Err(registration::Stopped::RegisterSerial) if steps.refused16 => {
+                *retry_serial = true;
                 dev_warn_ratelimited!(self.dev, "sensor: REGISTER_SERIAL refused with status 0x16\n");
                 self.sensor_step_failed(c"REGISTER_SERIAL");
                 false
@@ -3695,7 +3792,7 @@ impl SepData {
         }
     }
 
-    fn wake_sensor(&self) -> Option<PatchLoaded> {
+    fn wake_sensor(&self, retry_serial: &mut bool) -> Option<PatchLoaded> {
         self.sensor_kept.store(false, Relaxed);
         let _source = sensor::power_source();
         self.sensor_power_ns.store(shim::boottime_ns(), Relaxed);
@@ -3752,7 +3849,7 @@ impl SepData {
                     self.sensor_ms()
                 );
             }
-            if !self.register_sensor(&id) {
+            if !self.register_sensor(&id, retry_serial) {
                 dev_warn_ratelimited!(self.dev, "sensor: the enclave did not register the sensor\n");
                 return None;
             }
@@ -3977,6 +4074,14 @@ impl SepData {
             let count = self.log_identity_count(c"after device-view synchronisation");
             dev_info_ratelimited!(self.dev, "sbio: device-view identity count {:?}, restore-ready before proof {}\n", count, self.templates_restored.load(Relaxed));
             match count {
+                Some(0) if self.stored_set_refused.load(Relaxed) => {
+                    self.templates_restored.store(false, Relaxed);
+                    diag::restore(diag::Restore::Refused);
+                    dev_err_ratelimited!(
+                        self.dev,
+                        "Touch ID: the enclave refused the stored enrolment; it cannot be restored and has to be enrolled again\n"
+                    );
+                }
                 Some(0) => {
                     self.templates_restored.store(false, Relaxed);
                     diag::restore(diag::Restore::Empty);
@@ -6552,6 +6657,8 @@ enum Bringup {
     Attach,
     /// The late round after an attach that fell short.
     Late,
+    /// Before opening an enrolment.
+    Enrol,
     /// Before a verify.
     Verify,
     /// Before a verify, when the attach left the restored enrolment
@@ -6565,8 +6672,9 @@ struct BringupAttempts<'a, W: Fn() -> bool> {
     purpose: &'a CStr,
     wanted: W,
     began_ns: u64,
-    /// Each attempt is the attach-time one rather than a verify's.
-    attach: bool,
+    kind: Bringup,
+    /// The last attempt could not read the serial or received REGISTER_SERIAL status 0x16.
+    retry_serial: bool,
     /// How many failed attempts the next one follows, in this round or the
     /// one before it; [`registration::retry_stage`] restarts from it.
     retry: u32,
@@ -6583,10 +6691,11 @@ impl<W: Fn() -> bool> registration::Attempts for BringupAttempts<'_, W> {
             self.sep.bringup.store(stage, Relaxed);
         }
         self.retry += 1;
-        let online = if self.attach {
+        self.retry_serial = false;
+        let online = if self.kind == Bringup::Attach {
             self.sep.attach_bring_sensor_online()
         } else {
-            self.sep.bring_sensor_online()
+            self.sep.bring_sensor_online(&mut self.retry_serial)
         };
         if !online {
             // Each failure is logged at the step that failed; the count
@@ -6594,6 +6703,14 @@ impl<W: Fn() -> bool> registration::Attempts for BringupAttempts<'_, W> {
             diag::sensor_bringup_failed();
         }
         online
+    }
+
+    fn retryable(&self) -> bool {
+        match self.kind {
+            Bringup::Enrol => self.retry_serial,
+            Bringup::Verify => self.sep.profile.nonce_session || self.retry_serial,
+            _ => true,
+        }
     }
 
     fn wanted(&self) -> bool {
@@ -6672,37 +6789,9 @@ impl registration::Authentication for SensorAuthentication<'_> {
     }
 
     fn register_serial(&mut self, serial: &sensor::SensorSerial) -> registration::SerialAnswer {
-        let op = crate::sbio::sbio_register_sensor_serial(serial);
-        match self.sep.sbio_transfer(&op) {
-            Ok(done) if done.status.is_ok() => {
-                self.sep.sensor_trace(op.name());
-                registration::SerialAnswer::Accepted
-            }
-            Ok(done)
-                if matches!(
-                    done.status.answered(),
-                    Some(err) if err as u16 == crate::sbio::SBIO_STATUS_16
-                ) =>
-            {
-                self.refused16 = true;
-                registration::SerialAnswer::Refused16
-            }
-            Ok(done) => {
-                dev_warn_ratelimited!(
-                    self.sep.dev,
-                    "sensor: {} refused with status {}\n",
-                    op.name(),
-                    done.status
-                );
-                self.sep.sensor_step_failed(op.name());
-                registration::SerialAnswer::Failed
-            }
-            Err(e) => {
-                dev_warn_ratelimited!(self.sep.dev, "sensor: {} transfer failed: {:?}\n", op.name(), e);
-                self.sep.sensor_step_failed(op.name());
-                registration::SerialAnswer::Failed
-            }
-        }
+        let answer = self.sep.send_sensor_serial(serial);
+        self.refused16 = answer == registration::SerialAnswer::Refused16;
+        answer
     }
 
     fn open_session(&mut self, nonce: &[u8; 32]) -> bool {
@@ -7480,6 +7569,141 @@ mod identity_scope_tests {
         let user = UserId::new(SBIO_PROBE_USER_ID).unwrap();
         assert!(result.matches(user));
         assert!(*result.identity_uuid() == [0xa5; IDENTITY_UUID_LEN]);
+    }
+}
+
+/// Runs the touch-gated key operation around unlock-evaluation completion:
+/// first after `MATCH_CANCEL` (`sign_before`), then `complete_evaluation`, and
+/// retries (`sign_after`) only when the unlock evaluation was satisfied.
+/// Returns whether the unlock evaluation completed.
+fn finish_matched_verify(
+    key_mode: bool,
+    sign_before: impl FnOnce(),
+    complete_evaluation: impl FnOnce() -> bool,
+    sign_after: impl FnOnce(),
+) -> bool {
+    if key_mode {
+        sign_before();
+    }
+    if !complete_evaluation() {
+        return false;
+    }
+    if key_mode {
+        sign_after();
+    }
+    true
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_verify_key_eval)]
+mod verify_key_eval_tests {
+    use super::*;
+    use crate::key::{KeyTouch, TouchOp, DIGEST_LEN};
+    use core::cell::{Cell, RefCell};
+
+    fn sign_step(job: &RefCell<KeyTouch>, calls: &Cell<u32>, answer: Result<()>) {
+        let mut job = job.borrow_mut();
+        let Some(grant) = job.take_grant() else {
+            return;
+        };
+        let end = grant.run(|_, _, _, _| {
+            calls.set(calls.get() + 1);
+            answer.map(|()| {
+                let mut v = KVec::new();
+                v.push(0x30, GFP_KERNEL).unwrap();
+                v
+            })
+        });
+        job.settle(end, 0);
+    }
+
+    fn key_job() -> RefCell<KeyTouch> {
+        RefCell::new(
+            KeyTouch::new(TouchOp::Sign, &[1, 2, 3], &[9; DIGEST_LEN], &[], KVec::new()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn failed_evaluation_skips_second_sign() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Err(EKEYREJECTED)),
+            || false,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(!completed);
+        assert!(!after_called.get());
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(job.into_inner().into_result(), Err(e) if e == EKEYREJECTED));
+    }
+
+    #[test]
+    fn satisfied_evaluation_allows_retry_after_refusal() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Err(EKEYREJECTED)),
+            || true,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(completed);
+        assert!(after_called.get());
+        assert_eq!(calls.get(), 2);
+        assert!(matches!(job.into_inner().into_result(), Ok(ref s) if s[..] == [0x30]));
+    }
+
+    #[test]
+    fn satisfied_evaluation_does_not_rerun_after_first_success() {
+        let calls = Cell::new(0);
+        let after_called = Cell::new(false);
+        let job = key_job();
+        let completed = finish_matched_verify(
+            true,
+            || sign_step(&job, &calls, Ok(())),
+            || true,
+            || {
+                after_called.set(true);
+                sign_step(&job, &calls, Ok(()));
+            },
+        );
+        assert!(completed);
+        assert!(after_called.get());
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(job.into_inner().into_result(), Ok(ref s) if s[..] == [0x30]));
+    }
+
+    #[test]
+    fn non_key_verify_never_signs() {
+        let before_called = Cell::new(false);
+        let after_called = Cell::new(false);
+        assert!(finish_matched_verify(
+            false,
+            || before_called.set(true),
+            || true,
+            || after_called.set(true),
+        ));
+        assert!(!before_called.get());
+        assert!(!after_called.get());
+
+        assert!(!finish_matched_verify(
+            false,
+            || before_called.set(true),
+            || false,
+            || after_called.set(true),
+        ));
+        assert!(!before_called.get());
+        assert!(!after_called.get());
     }
 }
 

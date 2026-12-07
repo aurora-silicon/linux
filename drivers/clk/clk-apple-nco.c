@@ -229,8 +229,12 @@ static unsigned long applnco_recalc_rate(struct clk_hw *hw,
 static int applnco_determine_rate(struct clk_hw *hw,
 				  struct clk_rate_request *req)
 {
-	unsigned long lo = req->best_parent_rate / (COARSE_DIV_OFFSET + LFSR_TBLSIZE) + 1;
-	unsigned long hi = req->best_parent_rate / COARSE_DIV_OFFSET;
+	unsigned long lo = req->best_parent_rate /
+			   (2 * (COARSE_DIV_OFFSET + LFSR_TBLSIZE)) + 1;
+	unsigned long hi = req->best_parent_rate / (2 * COARSE_DIV_OFFSET);
+
+	if (lo > hi)
+		return -EINVAL;
 
 	req->rate = clamp(req->rate, lo, hi);
 
@@ -427,3 +431,98 @@ module_platform_driver(applnco_driver);
 MODULE_AUTHOR("Martin Povišer <povik+lin@cutebit.org>");
 MODULE_DESCRIPTION("Clock driver for NCO blocks on Apple SoCs");
 MODULE_LICENSE("GPL");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/test.h>
+
+static void applnco_test_determine_rate_bounds(struct kunit *test)
+{
+	static const unsigned long parents[] = {
+		4, 5, 7, 8, 4099, 4100, 4101, 8199, 8200, 8201,
+		24000000, 900000000,
+	};
+	unsigned int i;
+
+	/* Parent rates below 2 * COARSE_DIV_OFFSET (4) have no valid divisor. */
+	for (i = 0; i < 4; i++) {
+		struct clk_rate_request req = {
+			.best_parent_rate = i,
+			.rate = 1,
+		};
+
+		KUNIT_EXPECT_EQ(test, applnco_determine_rate(NULL, &req),
+				-EINVAL);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(parents); i++) {
+		unsigned long parent = parents[i];
+		struct clk_rate_request req_lo = {
+			.best_parent_rate = parent,
+			.rate = 0,
+		};
+		struct clk_rate_request req_hi = {
+			.best_parent_rate = parent,
+			.rate = parent,
+		};
+		u64 div_lo, div_hi;
+
+		KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req_lo), 0);
+		KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req_hi), 0);
+		KUNIT_EXPECT_LE(test, req_lo.rate, req_hi.rate);
+
+		div_lo = div64_ul(2ULL * parent, req_lo.rate);
+		div_hi = div64_ul(2ULL * parent, req_hi.rate);
+		KUNIT_EXPECT_FALSE(test, applnco_div_out_of_range(div_lo));
+		KUNIT_EXPECT_FALSE(test, applnco_div_out_of_range(div_hi));
+
+		if (req_lo.rate > 1) {
+			u64 below = div64_ul(2ULL * parent, req_lo.rate - 1);
+
+			KUNIT_EXPECT_TRUE(test,
+					  applnco_div_out_of_range(below));
+		}
+		KUNIT_EXPECT_TRUE(test,
+				  applnco_div_out_of_range(div64_ul(2ULL * parent,
+								    req_hi.rate + 1)));
+	}
+}
+
+static void applnco_test_determine_rate_nco_ref(struct kunit *test)
+{
+	struct clk_rate_request req = {
+		.best_parent_rate = 900000000,
+		.rate = 1,
+	};
+
+	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+	KUNIT_EXPECT_EQ(test, req.rate, 219513UL);
+
+	req.rate = 900000000;
+	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+	KUNIT_EXPECT_EQ(test, req.rate, 225000000UL);
+
+	/* Rates between 219513 Hz and 439024 Hz were wrongly clamped up before. */
+	req.rate = 300000;
+	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+	KUNIT_EXPECT_EQ(test, req.rate, 300000UL);
+
+	/* Upper-bound computation does not overflow at ULONG_MAX. */
+	req.best_parent_rate = ULONG_MAX;
+	req.rate = ULONG_MAX;
+	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+	KUNIT_EXPECT_EQ(test, req.rate, ULONG_MAX / (2 * COARSE_DIV_OFFSET));
+}
+
+static struct kunit_case applnco_test_cases[] = {
+	KUNIT_CASE(applnco_test_determine_rate_bounds),
+	KUNIT_CASE(applnco_test_determine_rate_nco_ref),
+	{}
+};
+
+static struct kunit_suite applnco_test_suite = {
+	.name = "apple-nco",
+	.test_cases = applnco_test_cases,
+};
+
+kunit_test_suite(applnco_test_suite);
+#endif
