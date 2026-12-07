@@ -483,7 +483,7 @@ mod tests {
         let mut args = RenderArgs {
             pass: &pass,
             resources: &resources,
-            ray_query: RayQueryStage::parse_pair(&[]).unwrap(),
+            ray_query: RayQueryStage::NONE_PAIR,
             ordinal: 0,
             ta_notify: false,
             ta: stage,

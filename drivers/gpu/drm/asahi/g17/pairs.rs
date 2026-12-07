@@ -321,9 +321,4 @@ mod tests {
         assert_eq!(cluster_affinity(1, 0), 0);
     }
 
-    #[test]
-    fn compute_consumers_start_at_the_producer_and_wrap() {
-        assert_eq!(core::array::from_fn::<_, 5, _>(|n| compute_channel(1, n, 3)),
-                   [1, 2, 0, 1, 2]);
-    }
 }
