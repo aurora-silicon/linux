@@ -51,7 +51,17 @@ pub(crate) enum RootProfile {
     /// [`Self::J873G18G26A428`] graph with a longer policy and status config
     /// ([`COMMON26B123_LAYOUTS`]). The J813's G17G build runs it as the J873's G18G one does.
     J873G18G26B123,
+
+    /// The A18 Pro's (G17P) build of the macOS 27.2 common interface (26B123): the
+    /// [`Self::J873G18G26B123`] graph under the G17P interface version word
+    /// ([`G17P26B123_INITDATA_VERSION_WORD`]), with the J700's primary sentinels and secondary
+    /// kind.
+    J700G17P26B123,
 }
+
+/// The interface version word of the G17P 26B123 build: the common 26B123 word less 8 in the
+/// field where the 25G83 G17P word is also 8 below the 25G76 G17G one.
+pub(crate) const G17P26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_8398_04c0;
 
 impl RootProfile {
     /// The M5 graph profile of a firmware build's InitData layouts.
@@ -73,7 +83,7 @@ impl RootProfile {
             Self::J700G17P
             | Self::J813G17G25G76
             | Self::J873G18G26A428
-            | Self::J873G18G26B123 => None,
+            | Self::J873G18G26B123 | Self::J700G17P26B123 => None,
         }
     }
 
@@ -83,6 +93,7 @@ impl RootProfile {
             Self::J813G17G25G76 => 0x0c8a_a322_039e_04c0,
             Self::J873G18G26A428 => COMMON26_INITDATA_VERSION_WORD,
             Self::J873G18G26B123 => COMMON26B123_INITDATA_VERSION_WORD,
+            Self::J700G17P26B123 => G17P26B123_INITDATA_VERSION_WORD,
             Self::J714G17S26A428 => M5_INITDATA_VERSION_WORD,
             Self::J714G17S26B123 | Self::J714G17S26C5035 => M5_26B123_INITDATA_VERSION_WORD,
         }
@@ -90,14 +101,14 @@ impl RootProfile {
 
     /// Either common-interface build, 26A428 or 26B123.
     pub(crate) const fn is_common26(self) -> bool {
-        matches!(self, Self::J873G18G26A428 | Self::J873G18G26B123)
+        matches!(self, Self::J873G18G26A428 | Self::J873G18G26B123 | Self::J700G17P26B123)
     }
 
     /// The shared, private and per-object layouts of a common-interface build.
     pub(crate) const fn common26_layouts(self) -> Option<&'static Common26Layouts> {
         match self {
             Self::J873G18G26A428 => Some(&COMMON26_LAYOUTS),
-            Self::J873G18G26B123 => Some(&COMMON26B123_LAYOUTS),
+            Self::J873G18G26B123 | Self::J700G17P26B123 => Some(&COMMON26B123_LAYOUTS),
             Self::J700G17P
             | Self::J813G17G25G76
             | Self::J714G17S26A428
@@ -108,7 +119,7 @@ impl RootProfile {
 
     pub(crate) const fn root_size(self, role: InstanceRole) -> usize {
         match self {
-            Self::J873G18G26A428 | Self::J873G18G26B123 => COMMON26_ROOT_SIZE,
+            Self::J873G18G26A428 | Self::J873G18G26B123 | Self::J700G17P26B123 => COMMON26_ROOT_SIZE,
             Self::J714G17S26A428 | Self::J714G17S26B123 | Self::J714G17S26C5035 => M5_ROOT_SIZE,
             Self::J700G17P | Self::J813G17G25G76 => root_size(role),
         }
@@ -116,10 +127,10 @@ impl RootProfile {
 
     pub(crate) const fn control_opening_opcode(self, role: InstanceRole) -> u32 {
         match (self, role) {
-            (Self::J873G18G26A428 | Self::J873G18G26B123, InstanceRole::Primary) => {
+            (Self::J873G18G26A428 | Self::J873G18G26B123 | Self::J700G17P26B123, InstanceRole::Primary) => {
                 COMMON26_CONTROL_OPENING_OPCODE_PRIMARY
             }
-            (Self::J873G18G26A428 | Self::J873G18G26B123, InstanceRole::Secondary) => {
+            (Self::J873G18G26A428 | Self::J873G18G26B123 | Self::J700G17P26B123, InstanceRole::Secondary) => {
                 COMMON26_CONTROL_OPENING_OPCODE_SECONDARY
             }
             (
@@ -138,7 +149,7 @@ impl RootProfile {
     pub(crate) const fn control_register_opcode(self) -> Option<u32> {
         match self {
             Self::J873G18G26A428
-            | Self::J873G18G26B123
+            | Self::J873G18G26B123 | Self::J700G17P26B123
             | Self::J714G17S26A428
             | Self::J714G17S26B123
             | Self::J714G17S26C5035 => None,
@@ -152,7 +163,7 @@ impl RootProfile {
         }
         match self {
             Self::J873G18G26A428 => COMMON26_BUNDLE_VIEW_OFFSETS,
-            Self::J873G18G26B123 => COMMON26B123_BUNDLE_VIEW_OFFSETS,
+            Self::J873G18G26B123 | Self::J700G17P26B123 => COMMON26B123_BUNDLE_VIEW_OFFSETS,
             _ => BUNDLE_VIEW_OFFSETS,
         }
     }
@@ -163,7 +174,7 @@ impl RootProfile {
         }
         match self {
             // 26B123 grows only the policy and the status config; the five views keep their sizes.
-            Self::J873G18G26A428 | Self::J873G18G26B123 => COMMON26_BUNDLE_VIEW_EXTENTS,
+            Self::J873G18G26A428 | Self::J873G18G26B123 | Self::J700G17P26B123 => COMMON26_BUNDLE_VIEW_EXTENTS,
             _ => BUNDLE_VIEW_EXTENTS,
         }
     }
@@ -171,7 +182,7 @@ impl RootProfile {
     /// The GPU-visible aliases of the firmware's own tables the main config names.
     pub(crate) const fn region_view_low_addrs(self) -> [u64; 2] {
         match self {
-            Self::J873G18G26A428 | Self::J873G18G26B123 => COMMON26_REGION_VIEW_LOW_ADDRS,
+            Self::J873G18G26A428 | Self::J873G18G26B123 | Self::J700G17P26B123 => COMMON26_REGION_VIEW_LOW_ADDRS,
             Self::J714G17S26A428
             | Self::J714G17S26B123
             | Self::J714G17S26C5035
@@ -188,7 +199,7 @@ impl RootProfile {
         }
         match self {
             Self::J873G18G26A428 => COMMON26_SHARED_LAYOUT.block_88,
-            Self::J873G18G26B123 => COMMON26B123_SHARED_LAYOUT.block_88,
+            Self::J873G18G26B123 | Self::J700G17P26B123 => COMMON26B123_SHARED_LAYOUT.block_88,
             _ => MAIN_REPEATED_REGION_BUNDLE_OFFSET,
         }
     }
@@ -199,7 +210,7 @@ impl RootProfile {
         }
         match self {
             Self::J873G18G26A428 => COMMON26_WORK_RING_BUNDLE_OFFSETS,
-            Self::J873G18G26B123 => COMMON26B123_WORK_RING_BUNDLE_OFFSETS,
+            Self::J873G18G26B123 | Self::J700G17P26B123 => COMMON26B123_WORK_RING_BUNDLE_OFFSETS,
             _ => WORK_RING_BUNDLE_OFFSETS,
         }
     }
@@ -212,7 +223,7 @@ impl RootProfile {
             | Self::J700G17P
             | Self::J813G17G25G76
             | Self::J873G18G26A428
-            | Self::J873G18G26B123 => &M5_26A428_STATUS_CONFIG,
+            | Self::J873G18G26B123 | Self::J700G17P26B123 => &M5_26A428_STATUS_CONFIG,
         }
     }
 }
@@ -956,7 +967,10 @@ pub(crate) fn encode_main_config_for_profile(
             put_u64(out, MAIN_REGION_VIEWS + 0x20, views.alias_high[1]);
             // J714's firmware takes both primary sentinels too; they are not
             // exclusive to the older J700 ABI.
-            if profile == RootProfile::J700G17P || profile.m5_layout().is_some() {
+            // The G17P firmware writes these sentinels itself on 25G83 and 26B123 alike.
+            if matches!(profile, RootProfile::J700G17P | RootProfile::J700G17P26B123)
+                || profile.m5_layout().is_some()
+            {
                 put_u32(out, MAIN_PRIMARY_SENTINEL_A, 1);
                 put_u32(out, MAIN_PRIMARY_SENTINEL_B, 0xabcd_abcd);
             }
@@ -969,7 +983,9 @@ pub(crate) fn encode_main_config_for_profile(
             put_u64(out, MAIN_REGION_VIEWS + 0x08, profile.region_view_low_addrs()[0]);
             put_u64(out, MAIN_REGION_VIEWS + 0x18, profile.region_view_low_addrs()[1]);
             put_u32(out, MAIN_SECONDARY_KIND, match profile {
-                RootProfile::J700G17P => MAIN_SECONDARY_KIND_VALUE,
+                // TEST: 26B123 G17P keeps the 25G83 G17P kind; the 25G generation's only
+                // G17P/G17G difference here. Not yet confirmed from the 26B123 builders.
+                RootProfile::J700G17P | RootProfile::J700G17P26B123 => MAIN_SECONDARY_KIND_VALUE,
                 RootProfile::J813G17G25G76 => 0xc,
 
                 RootProfile::J873G18G26A428
@@ -1742,22 +1758,34 @@ impl M5PerfRows {
         }
         let mut rows = Self::of_board(board);
         let used = board.perf_state_count as usize + 1;
-        if main.len() != used {
+        let fits = match board.loader_rows {
+            None => main.len() == used,
+            Some(map) => map.len() == used && map.iter().all(|&row| row < main.len()),
+        };
+        if !fits {
             return Err(LoaderOppError::Shape);
         }
-        for (state, opp) in main.iter().enumerate() {
+        let sram_cells = if board.loader_sram_floor_mv.is_some() { 0 } else { board.perf_tables };
+        for state in 0..used {
+            let opp = &main[board.loader_rows.map_or(state, |map| map[state])];
             let row = &mut rows.states[state];
-            if opp.cells != board.perf_tables || opp.sram_cells != board.perf_tables {
+            if opp.cells != board.perf_tables || opp.sram_cells != sram_cells {
                 return Err(LoaderOppError::Shape);
             }
             if opp.hz != u64::from(row.0) * 1_000_000 {
                 return Err(LoaderOppError::State(state));
             }
             for table in 0..board.perf_tables {
-                row.1[table] = loader_mv(opp.core_uv[table], row.1[table])
+                let core = loader_mv(opp.core_uv[table], row.1[table])
                     .ok_or(LoaderOppError::Voltage(state))?;
-                row.2[table] = loader_mv(opp.sram_uv[table], row.2[table])
-                    .ok_or(LoaderOppError::Voltage(state))?;
+                let sram = match board.loader_sram_floor_mv {
+                    Some(floor) => Some(core.max(floor))
+                        .filter(|sram| sram.abs_diff(row.2[table]) <= LOADER_VOLTAGE_SLACK_MV),
+                    None => loader_mv(opp.sram_uv[table], row.2[table]),
+                }
+                .ok_or(LoaderOppError::Voltage(state))?;
+                row.1[table] = core;
+                row.2[table] = sram;
             }
         }
 
@@ -2563,6 +2591,13 @@ pub(crate) const COMMON26B123_LAYOUTS: Common26Layouts = Common26Layouts {
     }),
 };
 
+/// The A18 Pro's build of the common 26B123 interface: the same layouts under its own root
+/// profile.
+pub(crate) const COMMON26B123_G17P_GRAPH: Graph = Graph {
+    profile: RootProfile::J700G17P26B123,
+    ..COMMON26B123_GRAPH
+};
+
 /// The common 26B123 build (macOS 27.2; the J813).
 pub(crate) const COMMON26B123_GRAPH: Graph = Graph {
     profile: RootProfile::J873G18G26B123,
@@ -2857,11 +2892,14 @@ pub(crate) fn encode_common26_bundle_policy(
 /// Encode a common 26A428 region C from the board's 25G76 one: the fields from +0x38 on move up
 /// by four, plus the fields 26A428 added. Unlike [`encode_common26_region_c`] it keeps the
 /// board's own tunables (standby timer, minimum confidence, state counts).
-pub(crate) fn encode_common26_board_region_c(out: &mut [u8]) -> Result<(), InitdataError> {
+pub(crate) fn encode_common26_board_region_c(
+    board: &Board,
+    out: &mut [u8],
+) -> Result<(), InitdataError> {
     if out.len() != REGION_C_SIZE {
         return Err(InitdataError::BufferSize);
     }
-    encode_region_c_for_profile(RootProfile::J813G17G25G76, out)?;
+    encode_region_c_for_profile(board.region_c_source, out)?;
     let shifted = ABI_ALLOCATION_SIZES_25G76[ALLOC_REGION_C];
     if out[shifted..].iter().any(|byte| *byte != 0) {
         return Err(InitdataError::BufferSize);
@@ -2955,6 +2993,18 @@ pub(crate) struct Board {
     /// Firmware compute queues of one context over which a single command queue's independent
     /// kicks may run ([`Board::compute_channels`]).
     compute_channels: u8,
+    /// Whether the board's register programs and queues take the single-cluster common-G17
+    /// forms ([`Board::j813_forms`]).
+    j813_forms: bool,
+    /// The 25G-era region C whose tunables [`encode_common26_board_region_c`] moves to the
+    /// common layout: the board's own firmware generation's.
+    region_c_source: RootProfile,
+    /// Where the loader's GPU table lists more states than the board's main table (both of a
+    /// two-table GPU, in firmware order): the table row of each board state.
+    loader_rows: Option<&'static [usize]>,
+    /// Where the loader's GPU table has no SRAM cell: the SRAM floor, mV. A state's SRAM
+    /// voltage is the floor, or its core voltage above it, as in the board's tables.
+    loader_sram_floor_mv: Option<u32>,
 }
 
 /// M5 Pro: two clusters of ten cores.
@@ -2990,6 +3040,10 @@ pub(crate) const J714: Board = Board {
     // macOS runs one M5 Pro command queue on up to three firmware compute queues of the same
     // context, created on demand and sharing one completion ordinal (its own kicks under aura).
     compute_channels: 3,
+    j813_forms: false,
+    region_c_source: RootProfile::J813G17G25G76,
+    loader_rows: None,
+    loader_sram_floor_mv: None,
 };
 
 /// M5 Max: four clusters of ten cores.
@@ -3027,6 +3081,10 @@ pub(crate) const J716C: Board = Board {
     // on the item ring. Qualify those interfaces separately.
     host_only_render_kicks: true,
     compute_channels: 1,
+    j813_forms: false,
+    region_c_source: RootProfile::J813G17G25G76,
+    loader_rows: None,
+    loader_sram_floor_mv: None,
 };
 
 /// J775D's performance controllers run from P3.
@@ -3071,6 +3129,10 @@ pub(crate) const J775D: Board = Board {
     g17d_forms: true,
     host_only_render_kicks: false,
     compute_channels: 1,
+    j813_forms: false,
+    region_c_source: RootProfile::J813G17G25G76,
+    loader_rows: None,
+    loader_sram_floor_mv: None,
 };
 
 /// M5 (T8142, MacBook Air J813): one cluster of ten core slots, eight enabled. Values from the
@@ -3113,6 +3175,10 @@ pub(crate) const J813: Board = Board {
     g17d_forms: false,
     host_only_render_kicks: false,
     compute_channels: 1,
+    j813_forms: true,
+    region_c_source: RootProfile::J813G17G25G76,
+    loader_rows: None,
+    loader_sram_floor_mv: None,
 };
 
 /// The J813 on its macOS 27.2 (26B123) firmware: the same board on the common 26B123 graph.
@@ -3146,6 +3212,120 @@ pub(crate) const J704_26B123: Board = Board {
     graph: &COMMON26B123_GRAPH,
     ..J704
 };
+
+/// `/arm-io/sgx` table-A `perf-states` (MHz, mV) of the J700, the T8140 configuration's table A,
+/// with SRAM at the 765 mV floor or the core voltage above it; the rows past the top state
+/// repeat it. The boot loader replaces the voltages with the part's own ones.
+const J700_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 765), (338, 605, 765), (492, 630, 765), (618, 650, 765),
+    (796, 695, 765), (928, 745, 765), (1056, 800, 800), (1170, 845, 845),
+    (1278, 885, 885), (1338, 905, 905), (1470, 975, 975),
+    (1470, 975, 975), (1470, 975, 975), (1470, 975, 975),
+]);
+
+/// Relative performance of the J700 table-A rows, in percent.
+const J700_GPU_RELATIVE_POWER: [u32; 14] =
+    [0, 15, 22, 29, 42, 56, 74, 86, 90, 92, 100, 0, 0, 0];
+
+/// Relative performance of the J700 table-B rows, in percent.
+const J700_GPU_RELATIVE_FREQUENCY: [u32; 16] =
+    [0, 0, 13, 24, 40, 52, 63, 73, 83, 88, 100, 0, 0, 0, 0, 0];
+
+const J700_GPU_BASE: u64 = 0x4_8000_0000;
+
+/// J700's existing register windows expressed in the packed common-graph form.
+const J700_REGISTER_WINDOWS: [M5RegisterWindowSpec; 18] = {
+    const G: u64 = J700_GPU_BASE;
+    [
+        jw(0, &[0x3_0101_4000], 0x4000, 0, 2),
+        jw(3, &[0x2_2010_4000], 0x18000, 0, 2),
+        jw(9, &[0x3_003d_0000], 0x1000, 0, 2),
+        jw(10, &[0x3_003c_0000], 0x2000, 0, 0),
+        jw(12, &[0x4_0165_c000], 0x4000, 0, 2),
+        jw(14, &[0x3_0028_0000], 0x8000, 0, 0),
+        jw(17, &[G], 0x21400, 0, 2),
+        jw(22, &[G + 0x100_0000], 0x8000, 0, 2),
+        jw(26, &[G + 0xd0_4000], 0x8000, 0xd0_4000, 2),
+        jw(27, &[G + 0xd0_d000], 0x1000, 0xd0_d000, 2),
+        jw(28, &[G + 0xd5_8000], 0x8000, 0xd5_8000, 2),
+        jw(29, &[G + 0xd1_0000], 0x4000, 0xd1_0000, 2),
+        jw(31, &[G + 0xd4_0000], 0x4000, 0xd4_0000, 2),
+        jw(32, &[G + 0xd6_0000], 0x4000, 0xd6_0000, 2),
+        jw(35, &[G + 0xe0_0000], 0x4000, 0xe0_0000, 2),
+        jw(39, &[G + 0xe0_8000], 0x8000, 0, 2),
+        jw(40, &[G + 0xe1_c000], 0x4000, 0xe1_c000, 2),
+        jw(41, &[G + 0xe1_f800], 0x4000, 0, 0),
+    ]
+};
+
+/// Register-map slots reserved by the J700 graph but not backed by a window.
+const J700_RESERVED_REGISTER_SLOTS: [usize; 17] =
+    [2, 5, 6, 7, 8, 30, 33, 34, 37, 38, 42, 43, 46, 47, 48, 49, 52];
+
+const fn j700_register_slot_flags() -> [u32; COMMON26_HW_REGISTER_MAP_SLOTS] {
+    let mut flags = [0; COMMON26_HW_REGISTER_MAP_SLOTS];
+    let mut index = 0;
+    while index < J700_REGISTER_WINDOWS.len() {
+        let window = J700_REGISTER_WINDOWS[index];
+        flags[window.slot] = window.flag;
+        index += 1;
+    }
+    index = 0;
+    while index < J700_RESERVED_REGISTER_SLOTS.len() {
+        flags[J700_RESERVED_REGISTER_SLOTS[index]] = 2;
+        index += 1;
+    }
+    flags
+}
+
+const J700_HW_REGISTER_SLOT_FLAGS: [u32; COMMON26_HW_REGISTER_MAP_SLOTS] =
+    j700_register_slot_flags();
+
+/// The common graph requires an AON row even when the board has no separate AON tuning table.
+const J700_AON_RECORDS: [[u32; 3]; 1] = [[0; 3]];
+
+/// J700 on macOS 27.2 (26B123): one cluster of six core slots on the A18 Pro's build of the
+/// common 26B123 graph. The loader fills the GPU's operating points with all sixteen ADT
+/// perf-states rows of both tables in firmware order; the main table is rows
+/// [`J700_LOADER_ROWS`], whose SRAM voltage is the 765 mV floor or the core voltage above it.
+pub(crate) const J700_26B123: Board = Board {
+    chip_id: 0x8140,
+    graph: &COMMON26B123_G17P_GRAPH,
+    hw_data_insert: false,
+    clusters: 1,
+    gpu_cores: 6,
+    core_revision: (0x1e, 4),
+    perf_state_count: 10,
+    perf_states: &J700_GPU_PERF_STATES,
+    perf_tables: 1,
+    aux_perf_states: None,
+    relative_frequency: J700_GPU_RELATIVE_FREQUENCY,
+    relative_power: Some(&J700_GPU_RELATIVE_POWER),
+    aon_records: &J700_AON_RECORDS,
+    register_windows: &J700_REGISTER_WINDOWS,
+    register_slot_flags: Some(&J700_HW_REGISTER_SLOT_FLAGS),
+    min_parameter_buffer: (super::target::min_parameter_buffer_pages(1) << 15) as u32,
+    render_pool: (0x10_0000, 1 << 31),
+    controller_defaults: None,
+    idle_standby_us: None,
+    mcc_mask: Some(1),
+    topology_words: None,
+    hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
+    fan_curve_start_mc: 84_000,
+    g17d_forms: false,
+    host_only_render_kicks: false,
+    compute_channels: 1,
+    j813_forms: true,
+    region_c_source: RootProfile::J700G17P,
+    loader_rows: Some(&J700_LOADER_ROWS),
+    loader_sram_floor_mv: Some(765),
+};
+
+/// The rows of the J700's loader-filled GPU table (both perf-states tables in firmware order)
+/// that make its main table: the existing T8140 configuration's table A.
+const J700_LOADER_ROWS: [usize; 11] = [0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15];
 
 /// `/arm-io/sgx` `gpu-num-perf-states` on the J704.
 const J704_GPU_NUM_PERF_STATES: u32 = 13;
@@ -3964,10 +4144,10 @@ impl Board {
         self.compute_channels
     }
 
-    /// Whether this is the J813, whose register programs macOS 27.0 writes in the common 26A428
-    /// forms rather than the M5 Pro's (read out of its own kicks under aura).
+    /// Whether the board's register programs take the single-cluster common 26A428 forms (the
+    /// J813's, read out of macOS 27.0's own kicks under aura) rather than the M5 Pro's.
     pub(crate) const fn j813_forms(&self) -> bool {
-        self.chip_id == 0x8142
+        self.j813_forms
     }
 
     /// Whether a kick's waits on other queues' and the other engine's kicks stay in firmware
@@ -4935,5 +5115,103 @@ mod core_count_tests {
             assert_eq!(read_u32(&out, 0x10dc), board.gpu_cores);
             assert_eq!(read_u32(&out, enabled_offset), enabled);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(asahi_g17_j700_26b123)]
+mod j700_26b123_tests {
+    use super::*;
+
+    /// The J700's loader-filled GPU table: both perf-states tables in firmware order (MHz, mV),
+    /// with every core voltage 5 mV off the board's, as another part's would be.
+    fn j700_loader_table() -> [LoaderOpp; 16] {
+        const ROWS: [(u64, u32); 16] = [
+            (0, 125), (338, 605), (492, 630), (618, 650), (796, 695), (928, 745), (952, 800),
+            (1056, 800), (1053, 845), (1170, 845), (1152, 885), (1278, 885), (1204, 905),
+            (1338, 905), (1326, 975), (1470, 975),
+        ];
+        let mut table = [LoaderOpp::default(); 16];
+        for (opp, (mhz, mv)) in table.iter_mut().zip(ROWS) {
+            opp.hz = mhz * 1_000_000;
+            opp.core_uv[0] = (if mhz == 0 { mv } else { mv - 5 }) * 1000;
+            opp.cells = 1;
+        }
+        table
+    }
+
+    #[test]
+    fn j700_26b123_is_the_common_graph_under_the_g17p_word() {
+        let profile = J700_26B123.graph.profile;
+        assert_eq!(profile, RootProfile::J700G17P26B123);
+        assert_eq!(profile.version_word(), 0x0c8b_6339_8398_04c0);
+        assert_eq!(
+            RootProfile::J873G18G26B123.version_word() - profile.version_word(),
+            0x8_0000
+        );
+        assert!(profile.is_common26());
+        assert!(core::ptr::eq(
+            profile.common26_layouts().unwrap(),
+            RootProfile::J873G18G26B123.common26_layouts().unwrap()
+        ));
+        assert_eq!(J700_26B123.graph.policy_size, COMMON26B123_GRAPH.policy_size);
+        assert_eq!(J700_26B123.graph.state_grids, COMMON26B123_GRAPH.state_grids);
+        assert!(J700_26B123.j813_forms());
+        assert!(!J714.j813_forms() && J813.j813_forms() && J813_26B123.j813_forms());
+    }
+
+    #[test]
+    fn j700_takes_table_a_voltages_from_the_loader() {
+        let table = j700_loader_table();
+        let rows = M5PerfRows::with_loader_voltages(&J700_26B123, &table, None).unwrap();
+        assert_eq!(rows.changed_states(&J700_26B123), 10);
+        for (state, &row) in J700_LOADER_ROWS.iter().enumerate() {
+            let core = table[row].core_uv[0] / 1000;
+            assert_eq!(rows.states[state].0, J700_GPU_PERF_STATES[state].0);
+            assert_eq!(rows.states[state].1[0], core);
+            assert_eq!(rows.states[state].2[0], core.max(765));
+        }
+    }
+
+    #[test]
+    fn j700_refuses_a_table_of_another_shape() {
+        let table = j700_loader_table();
+        // Only the main table's eleven rows: the board's rows name the full table's.
+        assert_eq!(
+            M5PerfRows::with_loader_voltages(&J700_26B123, &table[..11], None).err(),
+            Some(LoaderOppError::Shape)
+        );
+        // An SRAM cell the board's floor rule does not expect.
+        let mut sram = table;
+        sram[3].sram_cells = 1;
+        sram[3].sram_uv[0] = 765_000;
+        assert_eq!(
+            M5PerfRows::with_loader_voltages(&J700_26B123, &sram, None).err(),
+            Some(LoaderOppError::Shape)
+        );
+        // Table B's frequency where table A's is due.
+        let mut swapped = table;
+        swapped.swap(6, 7);
+        assert_eq!(
+            M5PerfRows::with_loader_voltages(&J700_26B123, &swapped, None).err(),
+            Some(LoaderOppError::State(6))
+        );
+        // The zero placeholders: nothing to take.
+        assert_eq!(
+            M5PerfRows::with_loader_voltages(&J700_26B123, &[LoaderOpp::default(); 16], None)
+                .err(),
+            Some(LoaderOppError::NotFilled)
+        );
+    }
+
+    #[test]
+    fn j700_26b123_region_c_keeps_board_values() {
+        let mut region = [0u8; REGION_C_SIZE];
+        encode_common26_board_region_c(&J700_26B123, &mut region).unwrap();
+        let word = |offset: usize| u32::from_le_bytes(region[offset..offset + 4].try_into().unwrap());
+        // The common layout's enable word at +0x38 moves the J700's maximum power input from
+        // +0x84 to +0x88.
+        assert_eq!(word(0x38), 1);
+        assert_eq!(word(0x88), 9550);
+        assert_eq!(word(0x7c8), 2000);
     }
 }

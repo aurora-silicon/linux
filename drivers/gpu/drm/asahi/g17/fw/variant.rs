@@ -272,6 +272,13 @@ pub(crate) const V26B123_M5: Variant = Variant {
     ..V26A428_M5
 };
 
+/// The A18 Pro's 27.2 firmware (26B123): the protocol the J813 runs on the common 26B123
+/// graph, with the A18 Pro's 48 KiB tile buffer (4x MSAA at 24 B/sample, 32x16 utiles).
+pub(crate) const V26B123_G17P: Variant = Variant {
+    max_tile_buffer: crate::g17::command::TILE_BUFFER_48K,
+    ..V26A428_M5
+};
+
 /// The 27.3 beta 1 M5 firmware (26C5035r): the 26A428 M5 protocol with the 26C5035r InitData
 /// layouts and PSTATE_8MS telemetry.
 pub(crate) const V26C5035_M5: Variant = Variant {
