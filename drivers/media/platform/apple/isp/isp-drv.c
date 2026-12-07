@@ -1460,6 +1460,10 @@ static const struct apple_isp_hw apple_isp_hw_t8140 = {
 	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* ADT dart-ane dapf-instance-0: 0x321668000..0x321668003. */
+	.peer_doorbell = 0x321668000,
+	.peer_doorbell_value = 0x10,
+
 	.scl1 = false,
 	.lpdp = true,
 	.meta_size = ISP_META_SIZE_T8140,
