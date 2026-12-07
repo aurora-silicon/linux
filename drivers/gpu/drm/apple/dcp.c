@@ -1968,8 +1968,6 @@ static struct apple_dcp_afkep *dcp_afkep(struct apple_dcp *dcp, u8 endpoint)
 	if (dcp->dptxep && endpoint == dcp->dptxep->endpoint)
 		return dcp->dptxep;
 	switch (endpoint) {
-	case AV_ENDPOINT:
-		return dcp->avep;
 	case SYSTEM_ENDPOINT:
 		return dcp->systemep;
 	case DISP0_ENDPOINT:
