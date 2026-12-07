@@ -288,6 +288,25 @@ fn boottime_ms() -> u64 {
     shim::boottime_ns() / 1_000_000
 }
 
+/// Locks `m` once it is free, waiting no later than `deadline_ms` (boot
+/// time); `None` if it is still held then. Polls every `poll_ms`, so it suits
+/// locks whose holders keep them briefly. A free lock is taken even when the
+/// deadline has already passed.
+fn lock_until<T>(m: &Mutex<T>, deadline_ms: u64, poll_ms: i64) -> Option<MutexGuard<'_, T>> {
+    loop {
+        if let Some(guard) = m.try_lock() {
+            return Some(guard);
+        }
+        if boottime_ms() >= deadline_ms {
+            return None;
+        }
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(poll_ms));
+    }
+}
+
+/// How often a deadline-bound caller looks at a busy buffer-slot lock again.
+const OOL_LOCK_POLL_MS: i64 = 1;
+
 struct Hex<'a>(&'a [u8]);
 
 impl kernel::fmt::Display for Hex<'_> {
@@ -2433,7 +2452,14 @@ impl SepData {
     /// request is sent only while its whole reply timeout still ends by the
     /// deadline, so the caller's budget bounds the registration.
     fn register_ool_by(&self, slot: &Mutex<Option<OolPair>>, deadline_ms: Option<u64>) -> Result<()> {
-        let guard = slot.lock();
+        // With a deadline, a competing holder of the slot may delay us only
+        // until the deadline. Every holder keeps it for a bounded copy or a
+        // field update, never across a mailbox exchange, so in practice this
+        // waits for at most one such holder.
+        let guard = match deadline_ms {
+            None => slot.lock(),
+            Some(d) => lock_until(slot, d, OOL_LOCK_POLL_MS).ok_or(ETIMEDOUT)?,
+        };
         if guard.as_ref().is_some_and(|b| b.registered) {
             return Ok(());
         }
@@ -2470,6 +2496,9 @@ impl SepData {
         }
 
         {
+            // No deadline here: the enclave now holds the buffers, so they
+            // must be marked registered (teardown then never frees them) even
+            // if that costs one short holder's wait past the deadline.
             // deref first, or the guard's inherent as_mut wins over Option::as_mut
             let mut guard = slot.lock();
             let pair: &mut Option<OolPair> = &mut guard;
