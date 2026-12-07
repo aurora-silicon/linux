@@ -91,6 +91,7 @@ struct brcmf_cfg80211_info { struct brcmf_pub *pub;
 unsigned long scan_status; struct wiphy *wiphy;
 struct {struct brcmf_cfg80211_vif *first;} vif_list;
 struct {bool active, nd_enabled, lpas; int pre_pmmode;} wowl;
+bool radio_downed;
 struct {int work, lock;} ps_nap; };
 struct wiphy { struct brcmf_cfg80211_info *cfg; };
 struct regulatory_request { char alpha2[2]; int initiator; };
@@ -166,7 +167,8 @@ static void brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *d,bool on) {d->tim
 #define BRCM_PCIE_4378_DEVICE_ID 0x4425
 #define PCIE_LINK_STATE_L1 BIT(1)
 static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
-static bool device_may_wakeup(struct device *d) {(void)d;return true;}
+static bool wakeup_enabled = true;
+static bool device_may_wakeup(struct device *d) {(void)d;return wakeup_enabled;}
 static int wake_error, save_error, aspm_disable_error;
 static unsigned d3_informs, d0_informs, aspm_disables, aspm_restores;
 static int aspm_suppressed_mask;
@@ -283,14 +285,45 @@ static int observe_reinit(struct brcmf_if *ifp_arg, int cmd) {
  assert(cmd == reinit_step);
  return ++reinit_step == fail_step ? -EIO : 0;
 }
+static unsigned radio_up_get_pm, radio_up_calls, radio_up_set_pm;
+static bool radio_fail_get_pm, radio_fail_up;
+static bool is_station_reinit(void) {
+ return ifp[0].vif && ifp[0].vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+  test_bit(BRCMF_VIF_STATUS_READY, &ifp[0].vif->sme_state);
+}
 static int brcmf_fil_cmd_int_get(struct brcmf_if *i, int cmd, u32 *value) {
  *value = configured_pm;
+ if (cfg.suspended && cmd == BRCMF_C_GET_PM && (!is_station_reinit() || radio_fail_get_pm)) {
+  assert(i == &ifp[0] && bus.state == BRCMF_BUS_UP && devinfo.ready && devinfo.intr);
+  radio_up_get_pm++;
+  return radio_fail_get_pm ? -EIO : 0;
+ }
  return observe_reinit(i, cmd);
 }
+static unsigned suspend_downs;
 static int brcmf_fil_cmd_int_set(struct brcmf_if *i, int cmd, int value) {
  if (cfg.wowl.active) {
   can_command();
   return 0;
+ }
+ if (!cfg.suspended && cmd == BRCMF_C_DOWN) {
+  can_command();
+  assert(value == 1);
+  suspend_downs++;
+  return 0;
+ }
+ if (cfg.suspended && (!is_station_reinit() || radio_fail_get_pm || radio_fail_up)) {
+  assert(i == &ifp[0] && bus.state == BRCMF_BUS_UP && devinfo.ready && devinfo.intr);
+  if (cmd == BRCMF_C_UP) {
+   assert(value == 1);
+   radio_up_calls++;
+   return radio_fail_up ? -EIO : 0;
+  }
+  if (cmd == BRCMF_C_SET_PM) {
+   assert(value == configured_pm);
+   radio_up_set_pm++;
+   return 0;
+  }
  }
  assert(value == (cmd == BRCMF_C_SET_PM ? configured_pm : 1));
  return observe_reinit(i, cmd);
@@ -337,7 +370,9 @@ static void reset(void) {
  country_gets=sets=bands=txflows=creates=cancels=removes=probes=0;
  failure=translation=d0_error=probe_error=wake_error=save_error=aspm_disable_error=0;
  ack=true;retain=1;d3_informs=d0_informs=aspm_disables=aspm_restores=0;aspm_suppressed_mask=0;
- pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;
+ pm_suspend_target_state=PM_SUSPEND_TO_IDLE;feats=0;wakeup_enabled=true;
+ suspend_downs=radio_up_get_pm=radio_up_calls=radio_up_set_pm=0;
+ radio_fail_get_pm=radio_fail_up=false;
 }
 static void hint(const char *a) {
  struct regulatory_request r={.alpha2={a[0],a[1]}};brcmf_cfg80211_reg_notifier(&wiphy,&r);
@@ -534,7 +569,7 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
   * again without it; s2idle, and a bus with a real wake line, keep it. */
  for(int relay=0;relay<2;relay++)for(int only=0;only<2;only++)for(int deep=0;deep<2;deep++) {
   static struct cfg80211_wowlan magic={.magic_pkt=true};
-  reset();vif_up=true;wowl_offs=wowl_configs=0;bus.wowl_s2idle_only=only;feats=BIT(BRCMF_FEAT_WOWL);
+  reset();vif_up=true;wowl_offs=wowl_configs=0;cancels=0;bus.wowl_s2idle_only=only;feats=BIT(BRCMF_FEAT_WOWL);
   bus.wowl_deep_relay=relay;
   cfg.scan_status=BIT(BRCMF_SCAN_STATUS_BUSY);
   pm_suspend_target_state=deep?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
@@ -691,6 +726,97 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  /* An ordinary deep sleep never trusts the RAM word: a cleared mask is a reprobe. */
  reset();pm_suspend_target_state=PM_SUSPEND_ON;assert(!brcmf_pcie_pm_enter_D3(&device));
  retain=0;tcm_shared=0x800;assert(!brcmf_pcie_pm_leave_D3(&device) && removes==1 && probes==1);cases++;
+ /* Two consecutive firmware suspends with device_may_wakeup() preserved across
+  * resume (matching apple_pcie_suspend()/resume() restoring PME wake policy):
+  * the second suspend must still see wowl_deep_relay and configure WoWLAN. */
+ {
+  static struct cfg80211_wowlan magic={.magic_pkt=true};
+  reset();vif_up=true;devinfo.wowl_irq=true;wakeup_enabled=true;relayed=true;
+  bus.wowl_s2idle_only=true;feats=BIT(BRCMF_FEAT_WOWL);
+  pm_suspend_target_state=PM_SUSPEND_ON;
+  for(int cycle=0;cycle<2;cycle++) {
+   wowl_configs=0;cancels=0;
+   assert(!brcmf_pcie_pm_prepare(&device) && bus.wowl_deep_relay);
+   assert(!brcmf_cfg80211_suspend(&wiphy,&magic) && cfg.suspended && wowl_configs==1);
+   devinfo.wowl_enabled=true;
+   assert(!brcmf_pcie_pm_enter_D3(&device) && devinfo.wowl_deep);
+   assert(wakeup_enabled);
+   assert(!brcmf_pcie_pm_leave_D3(&device));
+   brcmf_pcie_pm_complete(&device);
+   assert(!brcmf_cfg80211_resume(&wiphy) && !cfg.suspended);
+   devinfo.wowl_enabled=false;
+  }
+  assert(wakeup_enabled);
+  cases++;
+ }
+ /* Non-WoWLAN s2idle on an AP-mode primary interface brings the radio back up on resume. */
+ {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_AP,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  cfg.vif_list.first = &vif;
+  configured_pm = 2;
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_cfg80211_suspend(&wiphy, NULL) && cfg.suspended &&
+         suspend_downs == 1 && cfg.radio_downed);
+  assert(!brcmf_cfg80211_resume(&wiphy) && !cfg.suspended && !cfg.radio_downed &&
+         radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 1);
+  cases++;
+ }
+ /* Failed GET_PM on non-WoWLAN AP resume still brings radio UP and clears radio_downed. */
+ {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_AP,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  cfg.vif_list.first = &vif;
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_cfg80211_suspend(&wiphy, NULL) && cfg.suspended &&
+         suspend_downs == 1 && cfg.radio_downed);
+  radio_fail_get_pm = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == -EIO && !cfg.suspended && !cfg.radio_downed &&
+         radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 0);
+  cases++;
+ }
+ /* Failed UP on non-WoWLAN AP resume keeps radio_downed set and skips SET_PM. */
+ {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_AP,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  cfg.vif_list.first = &vif;
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_cfg80211_suspend(&wiphy, NULL) && cfg.suspended &&
+         suspend_downs == 1 && cfg.radio_downed);
+  radio_fail_up = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == -EIO && !cfg.suspended && cfg.radio_downed &&
+         radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 0);
+  cases++;
+ }
+ /* Failed GET_PM on ready-station resume after suspend DOWN still brings radio UP. */
+ {
+  struct brcmf_cfg80211_vif vif = {
+   .sme_state = BIT(BRCMF_VIF_STATUS_READY),
+   .wdev.iftype = NL80211_IFTYPE_STATION,
+  };
+  reset();
+  ifp[0].vif = &vif;
+  cfg.vif_list.first = &vif;
+  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+  assert(!brcmf_cfg80211_suspend(&wiphy, NULL) && cfg.suspended &&
+         suspend_downs == 1 && cfg.radio_downed);
+  radio_fail_get_pm = true;
+  assert(brcmf_cfg80211_resume(&wiphy) == -EIO && !cfg.suspended && !cfg.radio_downed &&
+         radio_up_get_pm == 1 && radio_up_calls == 1 && radio_up_set_pm == 0);
+  cases++;
+ }
  printf("%u regulatory, TX queue, worker retention and PCIe PM controls passed\n",cases);
  return 0;
 }
