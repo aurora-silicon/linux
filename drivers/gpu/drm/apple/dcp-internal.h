@@ -1205,6 +1205,27 @@ struct apple_dcp {
 	bool v27_idle_in_flight;
 	u64 v27_idle_entries;
 	u64 v27_idle_replays;
+
+	/* Firmware 27 mini-LED BLM/PCC2D standing-frame settle before idle cache */
+	struct drm_framebuffer *v27_blm_pending_fb;
+	struct drm_framebuffer *v27_blm_fb;
+	struct drm_framebuffer *v27_blm_inflight_fb;
+	struct dcp_surface v27_blm_pending_surf;
+	struct dcp_rect v27_blm_pending_src;
+	struct dcp_rect v27_blm_pending_dst;
+	dma_addr_t v27_blm_pending_iova;
+	u32 v27_blm_pending_hz;
+	bool v27_blm_pending_valid;
+	struct dcp_surface v27_blm_surf;
+	struct dcp_rect v27_blm_src_rect;
+	struct dcp_rect v27_blm_dst_rect;
+	dma_addr_t v27_blm_iova;
+	u32 v27_blm_hz;
+	bool v27_blm_valid;
+	bool v27_blm_swap_pending;
+	unsigned int v27_blm_rem;
+	unsigned long v27_blm_next;
+	u64 v27_blm_swaps;
 	/* Messages from the coprocessor are held in the mailbox for sleep. */
 	bool rx_held;
 
@@ -1965,6 +1986,26 @@ static inline bool dcp_v27_idle_cache_supported(struct apple_dcp *dcp)
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->hw.v27_idle_cache && dcp->main_display &&
 	       dcp_has_panel(dcp);
+}
+
+/*
+ * Mini-LED BLM/PCC2D stability threshold (firmware RuntimeProperty 128,
+ * PCCStabilityThreshold): standing-frame swaps required after a static
+ * transition so the BLM M3 sloper converges dark zones to full power-gating
+ * before parking in idle cache (or when idle cache is not active).
+ */
+#define DCP_V27_PCC_STABILITY_THRESHOLD		9U
+
+static inline bool dcp_v27_blm_settle_supported(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+	       dcp->main_display && dcp->panel.has_mini_led;
+}
+
+static inline bool dcp_v27_idle_work_supported(struct apple_dcp *dcp)
+{
+	return dcp_v27_idle_cache_supported(dcp) ||
+	       dcp_v27_blm_settle_supported(dcp);
 }
 
 /*

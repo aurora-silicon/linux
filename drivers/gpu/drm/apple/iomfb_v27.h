@@ -209,6 +209,15 @@ void iomfb_v27_idle_cache_on_present(struct apple_dcp *dcp,
 void iomfb_v27_idle_cache_on_displayed(struct apple_dcp *dcp);
 void iomfb_v27_idle_cache_invalidate(struct apple_dcp *dcp);
 bool iomfb_v27_idle_cache_swap_complete(struct apple_dcp *dcp, u32 swap_id);
+void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
+			      struct drm_framebuffer *fb,
+			      dma_addr_t iova,
+			      const struct dcp_surface *surf,
+			      const struct dcp_rect *src_rect,
+			      const struct dcp_rect *dst_rect,
+			      u32 refresh_hz, bool valid);
+void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp);
+void iomfb_v27_blm_kick(struct apple_dcp *dcp);
 void iomfb_v27_debugfs_init(struct apple_dcp *dcp, struct dentry *root);
 
 #endif
