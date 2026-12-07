@@ -268,6 +268,7 @@ struct dcp_split {
 struct apple_dcp_typec_route;
 struct apple_dcp {
 	bool hdmi_s2r_reported;
+	unsigned int hdmi_hpd_retries;
 	bool hdmi_release_retry;
 	bool hdmi_unplug_notify_owed;
 	void *dev;

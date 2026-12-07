@@ -220,7 +220,7 @@ static unsigned int dcp_hybrid_fails;
 static atomic_t dcp_dual_stream_routes = ATOMIC_INIT(0);
 
 static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp);
-static void dcp_hdmi_update_locked(struct apple_dcp *dcp);
+static int dcp_hdmi_update_locked(struct apple_dcp *dcp);
 static int dcp_hdmi_read_hpd(void *ctx);
 static bool dcp_hdmi_borrowed(void *ctx);
 
@@ -711,6 +711,7 @@ bool dcp_typec_phy_release(struct apple_dcp *dcp)
 static void dcp_hdmi_forget_attachment(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp_typec_fabric_lock);
+	dcp->hdmi_hpd_retries = 0;
 	dcp->hdmi_s2r_reported = false;
 	dcp->hdmi_release_retry = false;
 	dcp->hdmi_unplug_notify_owed = false;
@@ -1589,39 +1590,71 @@ static void dcp_hdmi_settle_work(struct work_struct *work)
 	dcp_fabric_run_capacity(available, dcp_hdmi_capacity_available, dcp);
 }
 
-static void dcp_hdmi_recheck_work(struct work_struct *work)
+static int dcp_hdmi_recheck_presence(struct apple_dcp *dcp)
 {
-	struct apple_dcp *dcp = container_of(to_delayed_work(work),
-					     struct apple_dcp, hdmi_recheck_wq);
 	unsigned long flags;
 	u64 generation;
 	bool changed;
 	int level;
 
-	/* Oneshot unmask precedes thread completion. Never wait under fabric. */
-	synchronize_irq(dcp->hdmi_hpd_irq);
-	guard(mutex)(&dcp_typec_fabric_lock);
-	if (!dcp_hdmi_settle_enabled(dcp))
-		return;
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	generation = dcp->hdmi_presence.generation;
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
 	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	if (level < 0) {
 		dcp_hdmi_sample(dcp, generation, level);
-		return;
+		return level;
 	}
 	spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 	changed = dcp_fabric_presence_recheck(&dcp->hdmi_presence, generation,
 					      level > 0, jiffies,
 					      msecs_to_jiffies(DCP_HDMI_HOLD_MS));
 	spin_unlock_irqrestore(&dcp->hdmi_presence_lock, flags);
-	if (!changed)
+	if (changed)
+		dcp_hdmi_schedule(dcp);
+	return changed;
+}
+
+#define DCP_HDMI_HPD_RETRY_LIMIT	5
+
+static void dcp_hdmi_queue_retry(struct apple_dcp *dcp)
+{
+	mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq,
+			 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
+}
+
+static void dcp_hdmi_recheck_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					     struct apple_dcp, hdmi_recheck_wq);
+	bool settle;
+	int ret;
+
+	/* Oneshot unmask precedes thread completion. Never wait under fabric. */
+	if (dcp->hdmi_hpd_irq)
+		synchronize_irq(dcp->hdmi_hpd_irq);
+	guard(mutex)(&dcp_typec_fabric_lock);
+	/* Suspend clears the suppressed latch before publishing count-only mode. */
+	if (smp_load_acquire(&dcp->hdmi_hpd_count_only)) {
+		WRITE_ONCE(dcp->hdmi_hpd_suppressed, true);
 		return;
-	dcp_hdmi_schedule(dcp);
-	dcp_hdmi_update_locked(dcp);
+	}
+	if (READ_ONCE(dcp->s2r_hdmi_irq_disabled))
+		return;
+	settle = dcp_hdmi_settle_enabled(dcp);
+	ret = settle ? dcp_hdmi_recheck_presence(dcp) : 0;
+	if (!ret && !dcp->hdmi_hpd_retries)
+		return;
+	if (ret < 0 || dcp_hdmi_update_locked(dcp) < 0) {
+		if (dcp->hdmi_hpd_retries && --dcp->hdmi_hpd_retries)
+			dcp_hdmi_queue_retry(dcp);
+		return;
+	}
+
+	dcp->hdmi_hpd_retries = 0;
 	/* Catch a level change during this update's firmware/debounce waits. */
-	mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
+	if (settle)
+		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
 }
 
 static void dcp_hybrid_work(struct work_struct *work);
@@ -6185,7 +6218,7 @@ static void dcp_hybrid_work(struct work_struct *work)
 	}
 }
 
-static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
+static int dcp_hdmi_update_locked(struct apple_dcp *dcp)
 {
 	unsigned long flags;
 	u64 generation;
@@ -6199,7 +6232,7 @@ static void dcp_hdmi_update_locked(struct apple_dcp *dcp)
 		level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 		dcp_hdmi_sample(dcp, generation, level);
 	}
-	dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp);
+	return dcp_fabric_run_hdmi(&dcp_hdmi_ops, dcp);
 }
 
 irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
@@ -6216,7 +6249,12 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 		return dcp_desktop_dp2hdmi_hpd(dcp);
 
 	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp_hdmi_update_locked(dcp);
+	if (dcp_hdmi_update_locked(dcp) < 0) {
+		dcp->hdmi_hpd_retries = DCP_HDMI_HPD_RETRY_LIMIT;
+		dcp_hdmi_queue_retry(dcp);
+		return IRQ_HANDLED;
+	}
+	dcp->hdmi_hpd_retries = 0;
 	/* The GPIO edge detector is off throughout an oneshot handler. */
 	if (dcp_hdmi_settle_enabled(dcp))
 		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);

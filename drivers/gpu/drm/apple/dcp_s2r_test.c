@@ -482,6 +482,13 @@ struct dcp_s2r_hdmi_test {
 	bool unplug_after_sample;
 	unsigned int fail_unmasked_sample;
 	bool fail_all_unmasked;
+	bool replay_read_error;
+	unsigned int post_enable_errors;
+	unsigned int irq_errors;
+	bool retry_queued;
+	bool connected_in_irq;
+	unsigned int retry_reads;
+	unsigned int connects;
 	bool defer_unplug;
 	struct completion deliver_unplug;
 	struct work_struct *unplug_worker;
@@ -547,6 +554,18 @@ static int dcp_s2r_test_hpd(struct gpio_chip *gc, unsigned int line)
 		if (ctx->unplug_after_sample)
 			return sampled;
 	}
+	/* Only the queued retry can read the recovered GPIO level. */
+	if (ctx->replay_read_error && !ctx->dcp.s2r_hdmi_irq_disabled) {
+		if (current_work() == &ctx->dcp.hdmi_recheck_wq.work) {
+			ctx->retry_reads++;
+			return READ_ONCE(ctx->level);
+		}
+		if (kunit_get_current_test())
+			ctx->post_enable_errors++;
+		else
+			ctx->irq_errors++;
+		return -EIO;
+	}
 	/* Inject the error in suspend/resume, independently of the threaded IRQ's read. */
 	if (kunit_get_current_test() && !ctx->unplug_while_masked &&
 	    !ctx->dcp.s2r_hdmi_irq_disabled &&
@@ -558,6 +577,16 @@ static int dcp_s2r_test_hpd(struct gpio_chip *gc, unsigned int line)
 static irqreturn_t dcp_s2r_test_hotplug(int irq, void *data)
 {
 	struct dcp_s2r_hdmi_test *ctx = container_of(data, struct dcp_s2r_hdmi_test, dcp);
+
+	if (ctx->replay_read_error) {
+		irqreturn_t ret = dcp_dp2hdmi_hpd(irq, data);
+
+		/* The worker synchronizes this IRQ before touching the port. */
+		ctx->connected_in_irq = ctx->dcp.dptxport[0].connected;
+		ctx->retry_queued = delayed_work_pending(&ctx->dcp.hdmi_recheck_wq);
+		complete(&ctx->hotplug);
+		return ret;
+	}
 
 	if (gpiod_get_value_cansleep(ctx->dcp.hdmi_hpd) > 0) {
 		complete(&ctx->hotplug);
@@ -836,6 +865,57 @@ static void dcp_s2r_v27_hdmi_masked_plug(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_resume(dcp, false), 0);
 	KUNIT_EXPECT_EQ(test, gpiod_get_value_cansleep(dcp->hdmi_hpd), -EIO);
 	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+}
+
+static int dcp_s2r_test_connect_port(struct apple_dcp *dcp, u32 port)
+{
+	struct dcp_s2r_hdmi_test *ctx = container_of(dcp, struct dcp_s2r_hdmi_test, dcp);
+
+	ctx->connects++;
+	dcp->dptxport[port].connected = true;
+	return 0;
+}
+
+static void dcp_s2r_test_drain_replay(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	synchronize_irq(dcp->hdmi_hpd_irq);
+	disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
+}
+
+static const bool dcp_s2r_replay_plugged[] = { false, true };
+KUNIT_ARRAY_PARAM(dcp_s2r_replay, dcp_s2r_replay_plugged, NULL);
+
+static void dcp_s2r_v27_hdmi_replay_read_error(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+	bool plugged = *(const bool *)test->param_value;
+
+	dcp_fabric_init(dcp);
+	enable_delayed_work(&dcp->hdmi_recheck_wq);
+	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dcp->dev, dcp_s2r_test_drain_replay, dcp),
+			0);
+	dcp->test_dptx_connect = dcp_s2r_test_connect_port;
+	dcp->dptxport[0].connected = false;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
+	KUNIT_ASSERT_TRUE(test, irqd_irq_disabled(irq_get_irq_data(dcp->hdmi_hpd_irq)));
+	ctx->level = 1;
+	ctx->unplug_while_masked = !plugged;
+	ctx->unplug_after_sample = true;
+	ctx->replay_read_error = true;
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_resume(dcp, false), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ctx->post_enable_errors, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_errors, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->connected_in_irq);
+	KUNIT_EXPECT_TRUE(test, ctx->retry_queued);
+	flush_delayed_work(&dcp->hdmi_recheck_wq);
+	KUNIT_EXPECT_EQ(test, ctx->retry_reads, plugged ? 2U : 1U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, (unsigned int)plugged);
+	KUNIT_EXPECT_EQ(test, dcp->dptxport[0].connected, plugged);
+	KUNIT_EXPECT_EQ(test, dcp->hdmi_hpd_retries, 0U);
 }
 
 static void dcp_s2r_v27_hdmi_converter_pulse(struct kunit *test)
@@ -1612,6 +1692,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_v27_fixed_hdmi),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_plug_gpio_error),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_masked_plug),
+	KUNIT_CASE_PARAM(dcp_s2r_v27_hdmi_replay_read_error, dcp_s2r_replay_gen_params),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_converter_pulse),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_refused_service),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_idle_pulse),

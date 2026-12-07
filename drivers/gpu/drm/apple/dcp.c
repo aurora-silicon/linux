@@ -3767,6 +3767,10 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	struct dcp_fabric_session session = {};
 	int ret;
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+	if (dcp->test_dptx_connect)
+		return dcp->test_dptx_connect(dcp, port);
+#endif
 	ret = dcp_ext_idle_wake(dcp);
 	if (ret)
 		return ret;

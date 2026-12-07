@@ -1225,6 +1225,7 @@ struct apple_dcp {
 	bool s2r_stopped;
 	bool s2r_hdmi_irq_disabled;
 	/* Fixed HDMI attachment state under dcp_typec_fabric_lock. */
+	unsigned int hdmi_hpd_retries;
 	bool hdmi_s2r_reported;		/* Reported before the sleep IRQ mask. */
 	bool hdmi_release_retry;	/* Firmware still owns the reported port. */
 	bool hdmi_unplug_notify_owed;	/* Notify the fabric after release. */
@@ -1564,6 +1565,8 @@ struct apple_dcp {
 	/* Lets a test answer IOMFB method calls in place of the firmware. */
 	void (*test_push)(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			  dcp_callback_t cb, void *cookie);
+	/* Fixed-port link requests from the IRQ thread or its retry work. */
+	int (*test_dptx_connect)(struct apple_dcp *dcp, u32 port);
 	/* Lets a test intercept or fail mailbox sends in dcp_send_message_ret(). */
 	int (*test_send)(struct apple_dcp *dcp, u8 endpoint, u64 message);
 #endif

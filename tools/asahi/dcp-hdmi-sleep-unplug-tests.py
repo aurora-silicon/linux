@@ -123,6 +123,7 @@ struct apple_dcp {
 	s64 hdmi_hpd_edges;
 	bool external_native;
 	bool hdmi_s2r_reported;
+	unsigned int hdmi_hpd_retries;
 	bool hdmi_release_retry;
 	bool hdmi_unplug_notify_owed;
 	bool v27_sleep_transport;
