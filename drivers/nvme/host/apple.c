@@ -1160,6 +1160,11 @@ bad_sgl:
 	WARN(DO_ONCE(apple_nvme_print_sgl, iod->sg, iod->nents),
 	     "Invalid SGL for payload:%d nents:%d\n", blk_rq_payload_bytes(req),
 	     iod->nents);
+	if (iod->npages == 0)
+		dma_pool_free(anv->prp_small_pool, list[0], iod->first_dma);
+	else if (iod->npages > 0)
+		apple_nvme_free_prps(anv, req);
+	iod->npages = -1;
 	return BLK_STS_IOERR;
 }
 

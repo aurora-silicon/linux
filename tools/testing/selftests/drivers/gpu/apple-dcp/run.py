@@ -60,6 +60,7 @@ def main():
         ('display', 'panel-colorimetry', lambda r: colorimetry.panel(r, output), ((),), ('-Wno-unused-function', '-Wno-unused-const-variable')),
         ('audio', 'compact-audio-reply-bounds', audio.reply_bounds, ((),), ()),
         ('audio', 'cec-only-av-endpoint', audio.cec_only_endpoint, ((),), ()),
+        ('audio', 'av-held-close', audio.held_close, ((),), ()),
         ('display', 'desktop-gamma', desktop.gamma, ((),), ()),
         ('display', 'hdr-static-metadata', display.hdr_metadata, ((),), ()),
         ('display', 'color-mode-selection', display.color_selection, ((),), ()),

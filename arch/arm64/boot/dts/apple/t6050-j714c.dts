@@ -549,6 +549,7 @@
 /* macOS offers High Power mode on this machine */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
 };
 
 &aop_accel {

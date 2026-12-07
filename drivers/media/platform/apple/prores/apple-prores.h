@@ -299,4 +299,26 @@ void apr_ring_write(u8 *ring, u32 ring_bytes, u32 ptr, const u8 *desc,
 struct vb2_v4l2_buffer;
 void apr_reset_empty_last_buf(struct vb2_v4l2_buffer *dst);
 
+#if IS_ENABLED(CONFIG_KUNIT)
+struct apr_dev;
+struct device;
+struct file;
+struct v4l2_encoder_cmd;
+struct v4l2_m2m_dev;
+int apr_encoder_cmd(struct file *file, void *priv,
+		    struct v4l2_encoder_cmd *ec);
+void apr_write(struct apr_dev *apr, u32 reg, u32 val);
+u32 apr_read(struct apr_dev *apr, u32 reg);
+int apr_suspend(struct device *dev);
+struct apr_dev *apr_kunit_alloc_dev(struct device *dev,
+				    struct v4l2_m2m_dev *m2m_dev);
+void apr_kunit_free_dev(struct apr_dev *apr);
+void apr_kunit_set_watchdog_state(struct apr_dev *apr, bool ring_ready,
+				  bool hung, bool arm_watchdog);
+void apr_kunit_run_watchdog(struct apr_dev *apr);
+void apr_kunit_get_watchdog_state(struct apr_dev *apr, bool *hung,
+				  bool *broken, bool *resetting,
+				  bool *watchdog_pending);
+#endif
+
 #endif

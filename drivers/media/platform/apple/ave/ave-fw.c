@@ -43,6 +43,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T6041_25G83, /* encoder firmware 9003.78.0 / M4 Max */
 	AVE_FW_TEXT_CRC_T8132_25G83, /* encoder firmware 9003.78.0 / T8132 */
 	AVE_FW_TEXT_CRC_T6041_26B123, /* encoder firmware macOS 27.2 26B123 / M4 Max */
+	AVE_FW_TEXT_CRC_T6040_26B123, /* encoder firmware macOS 27.2 26B123 / M4 Pro */
 	AVE_FW_TEXT_CRC_T6050_26A428, /* encoder firmware macOS 27.0 26A428 / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26B123, /* encoder firmware 27.2 26B123 / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26C5035, /* encoder firmware macOS 27.3 26C5035r / T6050 */
@@ -855,10 +856,12 @@ int ave_dart_audit(struct ave_dev *ave, const char *when)
 						 " %u:%x/%x%s", sid, tcr, ttbr,
 						 k == AVE_DART_STREAM_UNSAFE ? "!" : "");
 		}
-		dev_info(ave->dev,
-			 "DART%u %s: lock %#x, %u streams, %u live, %u unsafe:%s\n",
-			 d, when, readl(r + AVE_DART_PROTECT), sids, live, bad, line);
+		dev_dbg(ave->dev,
+			"DART%u %s: lock %#x, %u streams, %u live, %u unsafe:%s\n",
+			d, when, readl(r + AVE_DART_PROTECT), sids, live, bad, line);
 		if (bad) {
+			dev_err(ave->dev, "DART%u %s: lock %#x, %u streams:%s\n",
+				d, when, readl(r + AVE_DART_PROTECT), sids, line);
 			dev_err(ave->dev,
 				"DART%u has %u streams outside the encoder's domain; refusing to run the firmware\n",
 				d, bad);

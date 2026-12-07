@@ -106,7 +106,9 @@ impl Layout {
         }
         put(out, self.scenes + fw::FIRST_SCENE * size_of::<fw::Scene>() + 0x4c, args.generation.to_le_bytes())?;
         for (at, value) in [
-            (0xc, args.buffer_id), (0x30, u32::try_from(self.page_bytes)?), (0x34, pages),
+            (0xc, args.buffer_id),
+            (core::mem::offset_of!(fw::State, cluster_affinity), args.cluster_affinity),
+            (0x30, u32::try_from(self.page_bytes)?), (0x34, pages),
             (0x38, u32::try_from(geometry.capacity)?), (0x3c, args.blocks.len() as u32),
             (0x54, pages - 1), (0x58, u32::try_from(geometry.block_bytes)?),
             (0x7c, maximum), (0x80, normal), (self.control, args.blocks.len() as u32),

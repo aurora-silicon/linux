@@ -11,10 +11,16 @@ use core::{cell::RefCell, sync::atomic::{AtomicBool, AtomicU8, Ordering}};
 pub(crate) struct Completion;
 #[vtable]
 impl FenceOps for Completion {
-    fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("asahi")}
+    fn get_driver_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("aurora")}
     fn get_timeline_name<'a>(self:&'a FenceObject<Self>)->&'a CStr {c_str!("m3-native")}
 }
-pub(crate) struct Destination { _buffer: Arc<crate::timestamp::Bound>, iova: u64 }
+pub(crate) struct Destination {
+    buffer: Arc<crate::timestamp::Bound>,
+    iova: u64,
+    /// The destination's object offset, for a host write through the buffer's CPU mapping.
+    #[cfg_attr(not(CONFIG_DRM_ASAHI_G14_V27_2), allow(dead_code))]
+    offset: usize,
+}
 impl Destination {
     fn resolve(objects: Pin<&xarray::XArray<KBox<file::Object>>>,
         timestamp: agx_uapi::UapiTimestamp) -> Result<Option<Self>> {
@@ -29,11 +35,20 @@ impl Destination {
                     return Err(EINVAL);
                 }
                 let iova = mapping.iova() + offset as u64;
-                Ok(Some(Self { _buffer: buffer.clone(), iova }))
+                Ok(Some(Self { buffer: buffer.clone(), iova, offset }))
             }
         }
     }
     fn firmware_address(&self) -> u64 { self.iova }
+    /// Writes a stamp the firmware recorded elsewhere, through the buffer's CPU mapping.
+    /// The offset was validated against the binding by `resolve`; it is converted here so
+    /// that submissions on other runtimes resolve exactly as before.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    fn publish(&self, value: u64) {
+        if let Ok(offset) = self.buffer.timestamp_offset(self.offset) {
+            self.buffer.write_timestamp(offset, value);
+        }
+    }
 }
 
 #[derive(Copy,Clone)]
@@ -117,6 +132,17 @@ impl Packet {
     pub(crate) fn render_timestamp_addresses(&self,index:usize)->[[u64;2];2] {
         core::array::from_fn(|stage| core::array::from_fn(|i|
             self.resources[index].timestamps[stage*2+i].as_ref().map_or(0,Destination::firmware_address)))
+    }
+    /// Publishes a render stage's retirement stamps (`g14_v27_2_abi::retired_render_stamps`)
+    /// to command `index`'s user destinations, before the packet's fence can signal.
+    #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+    pub(crate) fn publish_render_timestamps(&self,index:usize,stage:usize,stamps:[Option<u64>;2]) {
+        let Some(resources)=self.resources.get(index) else {return;};
+        for (i,stamp) in stamps.into_iter().enumerate() {
+            if let (Some(stamp),Some(Some(destination)))=(stamp,resources.timestamps.get(stage*2+i)) {
+                destination.publish(stamp);
+            }
+        }
     }
     pub(crate) fn render_attachments(&self, index: usize) -> &[Attachments; 2] {
         &self.resources[index].attachments

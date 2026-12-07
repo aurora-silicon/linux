@@ -107,8 +107,10 @@ void apple_sleep_display_quiesced(struct device *dev, bool quiesced);
 int apple_sleep_display_v27_power_ready(struct device *dev);
 /* T6050: the internal display's power words around its coprocessor's restart after a wake. */
 int apple_sleep_m5_display_power(bool on);
+int apple_sleep_m5_display_pmc(struct device *dev, bool on);
 /* T6050: one external display coprocessor's, by its device. */
 int apple_sleep_m5_dispext_power(struct device *dev, bool on);
+bool apple_sleep_m5_dispext_power_ready(struct device *dev);
 
 /*
  * A coprocessor that can't be stopped until a sleep is certain, and can't be
@@ -128,6 +130,9 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
  * with interrupts off.
  */
 void apple_sleep_set_commit_stops_coprocs(bool enable);
+void apple_sleep_set_smc_woke_alone(bool alone);
+bool apple_sleep_wake_smc_only(void);
+void apple_sleep_reset_wake_state(void);
 int apple_sleep_coprocs_check_all(void);
 int apple_sleep_enclave_stop_all(void);
 bool apple_sleep_enclave_registered(void);
@@ -309,6 +314,15 @@ void apple_sleep_radio_at_wake(bool woke);
  */
 int apple_sleep_radio_woke(void);
 
+/* From the SMC's driver at probe: its wake record names the radios' source. */
+void apple_sleep_set_radio_wake_relay(bool relayed);
+
+/*
+ * For the radios, as a sleep begins: true if it is a firmware sleep in which the SMC relays
+ * the radio's wake to the AP (the SMC names the source and the tree arms the SMC's mailbox).
+ */
+bool apple_sleep_radio_wake_relayed(void);
+
 /*
  * From the SMC's driver, in its noirq resume: the SMC woke the AP for the port alone. If
  * this sleep cut the debug link and nothing else woke the SoC, it's a dark wake.
@@ -412,7 +426,9 @@ static inline int apple_sleep_display_v27_power_ready(struct device *dev)
 }
 
 static inline int apple_sleep_m5_display_power(bool on) { return -ENODEV; }
+static inline int apple_sleep_m5_display_pmc(struct device *dev, bool on) { return -ENODEV; }
 static inline int apple_sleep_m5_dispext_power(struct device *dev, bool on) { return -ENODEV; }
+static inline bool apple_sleep_m5_dispext_power_ready(struct device *dev) { return false; }
 
 static inline int apple_sleep_coproc_register_first(struct device *dev,
 						    int (*last_stop)(void *data), void *data)
@@ -486,6 +502,19 @@ static inline int apple_sleep_coproc_wake_error(struct device *dev)
 static inline void apple_sleep_note_sub(u8 step) {}
 
 static inline void apple_sleep_set_commit_stops_coprocs(bool enable)
+{
+}
+
+static inline void apple_sleep_set_smc_woke_alone(bool alone)
+{
+}
+
+static inline bool apple_sleep_wake_smc_only(void)
+{
+	return false;
+}
+
+static inline void apple_sleep_reset_wake_state(void)
 {
 }
 
@@ -629,6 +658,15 @@ static inline void apple_sleep_radio_at_wake(bool woke)
 static inline int apple_sleep_radio_woke(void)
 {
 	return -ENODATA;
+}
+
+static inline void apple_sleep_set_radio_wake_relay(bool relayed)
+{
+}
+
+static inline bool apple_sleep_radio_wake_relayed(void)
+{
+	return false;
 }
 
 static inline void apple_sleep_debug_link_cut_wake(unsigned int irq)

@@ -636,8 +636,14 @@
 /* macOS offers High Power mode on this machine */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
 };
 
 &aop_accel {
 	label = "accel-base";
+};
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
 };

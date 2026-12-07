@@ -277,11 +277,14 @@ void avd_av1_default_coeff_probs(u32 base_qindex, void *ptr);
 
 #ifdef __KERNEL__
 #if IS_ENABLED(CONFIG_KUNIT)
+struct v4l2_ctrl_av1_frame;
 struct v4l2_ctrl_av1_sequence;
 
 void avd_av1_dec_get_shear_params(const s32 *params, s64 *alpha, s64 *beta,
 				  s64 *gamma, s64 *delta);
 int avd_av1_get_dist(const struct v4l2_ctrl_av1_sequence *seq, int a, int b);
+u32 avd_av1_hdr_common(const struct v4l2_ctrl_av1_sequence *seq,
+		       const struct v4l2_ctrl_av1_frame *frame);
 #endif
 #endif
 

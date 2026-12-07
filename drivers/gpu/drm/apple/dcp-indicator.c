@@ -17,6 +17,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_dma_helper.h>
@@ -28,12 +29,7 @@
 #include "dcp-indicator.h"
 #include "plane.h"
 
-/* DCP rejects blended surfaces smaller than 32x32 (see plane.c). */
-#define IND_SIDE		48
-#define IND_MARGIN		12
-#define IND_BORDER		3
-#define IND_FILL		0xff34c759
-#define IND_EDGE		0xff000000
+#define IND_SIZE		DCP_IND_SURF
 #define IND_PRESENT_TIMEOUT	msecs_to_jiffies(1000)
 
 static void dcp_indicator_watch(struct work_struct *work);
@@ -54,7 +50,7 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
 
 	if (of_property_read_u32(dcp->dev->of_node, "apple,camera-indicator-surface", &surf))
 		return 0;
-	/* The swap_done hook that confirms the square is on the non-H17G presents only. */
+	/* The swap_done hook that confirms the dot is on the non-H17G presents only. */
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G) {
 		dev_warn(dcp->dev, "no camera indicator: this DCP profile has no swap_done hook\n");
 		return 0;
@@ -74,7 +70,7 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
  * alive: a drmm action would run after the DCP's memory is gone. surf and
  * has_surf come from the device tree, so the next bind builds the plane again.
  * A request that is still wanted is kept: the first present after the next
- * bind asks for the square again.
+ * bind asks for the dot again.
  */
 void dcp_indicator_release(struct apple_dcp *dcp)
 {
@@ -89,6 +85,10 @@ void dcp_indicator_release(struct apple_dcp *dcp)
 		spin_lock_irqsave(&ci->lock, flags);
 		ci->fb = NULL;
 		ci->plane = NULL;
+		/* The pixels go with fb: nothing may paint them after the put. */
+		ci->px = NULL;
+		ci->painted = (struct dcp_ind_geometry){};
+		ci->painted_premultiplied = false;
 		dcp_ind_slot_reset(&ci->slot);
 		dcp_ind_suspend(&ci->state);
 		spin_unlock_irqrestore(&ci->lock, flags);
@@ -107,20 +107,10 @@ const struct drm_framebuffer_funcs dcp_indicator_fb_funcs = {
 	.create_handle = drm_gem_fb_create_handle,
 };
 
-static void dcp_indicator_paint(u32 *px)
-{
-	unsigned int x, y;
-
-	for (y = 0; y < IND_SIDE; y++)
-		for (x = 0; x < IND_SIDE; x++)
-			px[y * IND_SIDE + x] =
-				(x < IND_BORDER || y < IND_BORDER ||
-				 x >= IND_SIDE - IND_BORDER || y >= IND_SIDE - IND_BORDER) ?
-				IND_EDGE : IND_FILL;
-}
-
 /*
- * Reserve the plane for the kernel and build the square it shows. A failure
+ * Reserve the plane for the kernel and the buffer for the dot it shows. The
+ * dot is painted by the first commit that shows it: its size follows the
+ * mode, which the panel has not reported yet at bind. A failure
  * leaves the plane reserved and without a framebuffer: userspace still
  * cannot use it, no indicator is shown, and the camera streams anyway.
  */
@@ -129,10 +119,10 @@ int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	struct drm_mode_fb_cmd2 cmd = {
-		.width = IND_SIDE,
-		.height = IND_SIDE,
+		.width = IND_SIZE,
+		.height = IND_SIZE,
 		.pixel_format = DRM_FORMAT_ARGB8888,
-		.pitches[0] = IND_SIDE * 4,
+		.pitches[0] = IND_SIZE * 4,
 	};
 	struct drm_gem_dma_object *obj;
 	struct drm_framebuffer *fb;
@@ -140,12 +130,12 @@ int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
 	int ret;
 
 	to_apple_plane(plane)->indicator = true;
-	ci->plane = plane;
+	scoped_guard(mutex, &ci->ctl)
+		ci->plane = plane;
 
-	obj = drm_gem_dma_create(drm, PAGE_ALIGN(IND_SIDE * IND_SIDE * 4));
+	obj = drm_gem_dma_create(drm, PAGE_ALIGN(IND_SIZE * IND_SIZE * 4));
 	if (IS_ERR(obj))
 		return PTR_ERR(obj);
-	dcp_indicator_paint(obj->vaddr);
 
 	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
 	if (!fb) {
@@ -165,13 +155,38 @@ int dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_device *drm,
 	/* Kernel-private: userspace must not find it by id. */
 	drm_framebuffer_unregister_private(fb);
 
-	spin_lock_irqsave(&ci->lock, flags);
-	ci->fb = fb;
-	spin_unlock_irqrestore(&ci->lock, flags);
+	/*
+	 * Publish fb with its pixels under ctl: a camera request that sees fb
+	 * also sees px and an empty painted, so its first commit paints.
+	 */
+	scoped_guard(mutex, &ci->ctl) {
+		spin_lock_irqsave(&ci->lock, flags);
+		ci->fb = fb;
+		ci->px = obj->vaddr;
+		ci->painted = (struct dcp_ind_geometry){};
+		ci->painted_premultiplied = false;
+		spin_unlock_irqrestore(&ci->lock, flags);
+	}
 	return 0;
 }
 
-/* The atomic state the kernel itself commits: the square, or nothing. */
+/*
+ * ctl and the plane lock held. Paint the dot for this geometry and blend mode
+ * unless the buffer already holds it. Only a mode of another density repaints,
+ * so a dot still on the panel from the old mode can show the new size a frame
+ * early.
+ */
+static void dcp_indicator_paint(struct dcp_camera_indicator *ci,
+				const struct dcp_ind_geometry *g, bool premultiplied)
+{
+	if (ci->painted.dot == g->dot && ci->painted_premultiplied == premultiplied)
+		return;
+	dcp_ind_paint(ci->px, IND_SIZE, g->dot, premultiplied);
+	ci->painted = *g;
+	ci->painted_premultiplied = premultiplied;
+}
+
+/* The atomic state the kernel itself commits: the dot, or nothing. */
 static int dcp_indicator_commit(struct apple_dcp *dcp, bool on, bool wait)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
@@ -211,22 +226,41 @@ retry:
 	if (ret)
 		goto out;
 	if (on) {
+		const struct drm_display_mode *phys;
+		struct dcp_ind_geometry g;
+
 		if (!cs->active) {
 			ret = -ENODEV;
 			goto out;
 		}
+		/*
+		 * The panel's width in millimetres: the board's panel node or the ADT.
+		 * Sized on the physical timing: plane.c shows the indicator 1:1 on
+		 * the panel when a scaled virtual mode drives it.
+		 */
+		phys = dcp_crtc_phys_mode(cs);
+		ret = dcp_ind_geometry(phys->hdisplay, phys->vdisplay,
+				       dcp->panel.width_mm, &g);
+		if (ret)
+			goto out;
 		ret = drm_atomic_set_crtc_for_plane(ps, crtc);
 		if (ret)
 			goto out;
+		/*
+		 * The plane keeps its default blend mode: pre-multiplied where the
+		 * firmware has the surface flag, coverage where it has not (H17P).
+		 */
+		dcp_indicator_paint(ci, &g, ps->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI);
 		drm_atomic_set_fb_for_plane(ps, ci->fb);
 		ps->src_x = 0;
 		ps->src_y = 0;
-		ps->src_w = IND_SIDE << 16;
-		ps->src_h = IND_SIDE << 16;
-		ps->crtc_x = cs->mode.hdisplay - IND_SIDE - IND_MARGIN;
-		ps->crtc_y = IND_MARGIN;
-		ps->crtc_w = IND_SIDE;
-		ps->crtc_h = IND_SIDE;
+		/* The whole framebuffer. */
+		ps->src_w = IND_SIZE << 16;
+		ps->src_h = IND_SIZE << 16;
+		ps->crtc_x = g.x;
+		ps->crtc_y = g.y;
+		ps->crtc_w = IND_SIZE;
+		ps->crtc_h = IND_SIZE;
 	} else {
 		ret = drm_atomic_set_crtc_for_plane(ps, NULL);
 		if (ret)
@@ -301,7 +335,7 @@ static void dcp_indicator_retry(struct work_struct *work)
 }
 
 /*
- * One second after a request, a square that no present has carried to the
+ * One second after a request, a dot that no present has carried to the
  * panel is withdrawn and said so. Nothing waits for this: the camera streams
  * from the moment set(true) returns.
  */
@@ -329,7 +363,7 @@ static void dcp_indicator_watch(struct work_struct *work)
 	dcp_indicator_off(dcp);
 }
 
-/* ctl held. Commits the square and arms the watch that withdraws it if no present carries it. */
+/* ctl held. Commits the dot and arms the watch that withdraws it if no present carries it. */
 static int dcp_indicator_request(struct apple_dcp *dcp)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
@@ -342,7 +376,7 @@ static int dcp_indicator_request(struct apple_dcp *dcp)
 	if (ret)
 		return ret;
 
-	/* A refused commit changed nothing on the plane, so there is no square to take off. */
+	/* A refused commit changed nothing on the plane, so there is no dot to take off. */
 	ret = dcp_ind_apply(&ci->state, true, &dcp_indicator_ops, dcp);
 	if (ret) {
 		dcp_indicator_end(dcp);
@@ -363,7 +397,7 @@ static int dcp_indicator_request(struct apple_dcp *dcp)
 
 /*
  * The display resumed and the resume commit is done: the plane came back dark,
- * so the square is OFF now and a request that still stands is asked for again.
+ * so the dot is OFF now and a request that still stands is asked for again.
  * A lit plane is a set(true) that landed after the resume commit; it is left
  * alone (see dcp_ind_display_resumed).
  * ctl and the plane lock are taken in the order dcp_indicator_commit takes them,
@@ -394,7 +428,7 @@ void dcp_indicator_display_resumed(struct apple_dcp *dcp)
 	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
-/* After a DRM rebind: the camera still streams, so the square is asked for again. */
+/* After a DRM rebind: the camera still streams, so the dot is asked for again. */
 static void dcp_indicator_resume(struct work_struct *work)
 {
 	struct dcp_camera_indicator *ci =
@@ -458,7 +492,7 @@ static void dcp_indicator_swap_done_locked(struct dcp_camera_indicator *ci,
 		schedule_work(&ci->resume);
 }
 
-/* A completed present: the first one that carried the square confirms it. */
+/* A completed present: the first one that carried the dot confirms it. */
 void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;

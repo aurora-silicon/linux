@@ -73,8 +73,10 @@
 #include <linux/panic.h>
 #include <linux/pm_domain.h>
 #include <linux/smp.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
+#include <kunit/static_stub.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/sleep-ans.h>
 #include <linux/soc/apple/spmi-fifo.h>
@@ -952,6 +954,8 @@ struct apple_sleep {
 	unsigned long *driver_down;
 	void __iomem *clk_mux;
 	void __iomem *mcc[MCC_CHANNELS];
+	unsigned int nmcc_mapped;
+	unsigned int namcc_mapped;
 	void __iomem *socni[SLEEP_SOCNI_MAX];
 	/* T8142: the clock word macOS writes after the memory controller ("mem-clk") */
 	void __iomem *mem_clk;
@@ -4616,6 +4620,28 @@ bool apple_sleep_debug_link_up(void)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_debug_link_up);
 
+/* For a standalone SoC sleep driver (T6041) when apple_sleep == NULL. */
+static bool sleep_smc_woke_alone;
+
+void apple_sleep_set_smc_woke_alone(bool alone)
+{
+	WRITE_ONCE(sleep_smc_woke_alone, alone);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_smc_woke_alone);
+
+static bool apple_sleep_is_smc_woke_alone(const struct apple_sleep *s)
+{
+	return s ? s->smc_woke_alone : READ_ONCE(sleep_smc_woke_alone);
+}
+
+bool apple_sleep_wake_smc_only(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_wake_smc_only);
+
+	return apple_sleep_is_smc_woke_alone(apple_sleep);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_wake_smc_only);
+
 /*
  * macOS takes the wake for a lid closing during the sleep as a dark one: every driver wakes,
  * the display stays off, and the root domain sleeps again as soon as it sees the lid closed.
@@ -4624,9 +4650,12 @@ void apple_sleep_lid_closed_wake(unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
-	if (!s || !s->smc_woke_alone)
+	if (!apple_sleep_is_smc_woke_alone(s))
 		return;
-	dev_info(s->dev, "the lid closed during the sleep: dark wake\n");
+	if (s)
+		dev_info(s->dev, "the lid closed during the sleep: dark wake\n");
+	else
+		pr_info("apple-sleep: the lid closed during the sleep: dark wake\n");
 	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
@@ -4639,9 +4668,12 @@ void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
-	if (!s || !s->smc_woke_alone || !lid_closed)
+	if (!lid_closed || !apple_sleep_is_smc_woke_alone(s))
 		return;
-	dev_info(s->dev, "woken for a port with the lid closed: dark wake\n");
+	if (s)
+		dev_info(s->dev, "woken for a port with the lid closed: dark wake\n");
+	else
+		pr_info("apple-sleep: woken for a port with the lid closed: dark wake\n");
 	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_port_wake);
@@ -4675,6 +4707,49 @@ int apple_sleep_radio_woke(void)
 	return READ_ONCE(sleep_radio_woke);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_woke);
+
+void apple_sleep_reset_wake_state(void)
+{
+	WRITE_ONCE(sleep_lid_closed, -ENODATA);
+	WRITE_ONCE(sleep_radio_woke, -ENODATA);
+	WRITE_ONCE(sleep_smc_woke_alone, false);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_reset_wake_state);
+
+/* Set by the SMC's driver at probe: its wake record has the radios' source (wifibt). */
+static bool sleep_radio_wake_relay;
+
+void apple_sleep_set_radio_wake_relay(bool relayed)
+{
+	WRITE_ONCE(sleep_radio_wake_relay, relayed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_radio_wake_relay);
+
+/*
+ * The radio's own wake can't reach the AP in a firmware sleep: its host-wake line goes to an
+ * AP GPIO and its MSI to a link that is in L2, both powered down. The SMC watches the radio
+ * too, and names it in its wake record (wifibt): macOS 27.2.1 on the J413 wakes from its
+ * Deep Idle on a magic packet that way ("smc.sysState.Wake wifibt SMC.OutboxNotEmpty").
+ * That wake reaches the AP when this board's tree arms the SMC's mailbox source.
+ */
+bool apple_sleep_radio_wake_relayed(void)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned int i;
+	int j;
+
+	if (!s || !READ_ONCE(sleep_radio_wake_relay) || !pm_suspend_via_firmware())
+		return false;
+	for (i = 0; i < s->soc->nwake_names; i++) {
+		if (strcmp(s->soc->wake_names[i].name, "SMC.OutboxNotEmpty"))
+			continue;
+		for (j = 0; j < s->wake_enable_count; j++)
+			if (s->wake_enable[j] == s->soc->wake_names[i].id)
+				return true;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_wake_relayed);
 
 /*
  * The SMC woke the AP for the port alone, and this sleep cut the debug link: the cut's own
@@ -6661,25 +6736,28 @@ static void t8132_mcc_step_down(void __iomem *reg)
 /*
  * What macOS does on the memory controller before the gates, measured on T8132: each AMCC
  * plane's enables cleared in step, bit 8 first (bit 9 exists only on the second plane), then
- * two memory controllers' lane enables down to 0, the first controller's second word, and
- * each plane's stage word stepped down from 7.
+ * each active DCS channel's enables down to 0, the first controller's lane word, and each
+ * plane's stage word stepped down from 7. Older DTBs only describe AMCC0 (amcc0..1, mcc0..1);
+ * newer DTBs add AMCC1 (amcc2..3, mcc2..3) and all mapped planes/channels are stepped down.
  */
 static void t8132_sleep_mcc_stop(struct apple_sleep *s)
 {
 	static const u8 order[] = { 8, 0, 1, 2, 3, 4, 9, 5, 6, 7 };
 	static const u8 stages[] = { 0, 1, 2 };
-	int i, plane, ch;
+	unsigned int namcc = s->namcc_mapped ?: s->soc->namcc;
+	unsigned int nmcc = s->nmcc_mapped ?: s->soc->nmcc;
+	unsigned int i, plane, ch;
 
 	for (i = 0; i < ARRAY_SIZE(order); i++)
-		for (plane = 0; plane < s->soc->namcc; plane++)
+		for (plane = 0; plane < namcc; plane++)
 			t8132_amcc_clear_bits(s->amcc[plane] + T8132_AMCC_ENABLES, &order[i], 1);
 
-	for (ch = 0; ch < s->soc->nmcc; ch++)
+	for (ch = 0; ch < nmcc; ch++)
 		t8132_mcc_step_down(s->mcc[ch] + MCC_ENABLES);
 
 	t8132_mcc_step_down(s->mcc[0] + MCC_LANES);
 
-	for (plane = 0; plane < s->soc->namcc; plane++)
+	for (plane = 0; plane < namcc; plane++)
 		t8132_amcc_clear_bits(s->amcc[plane] + T8132_AMCC_STAGES, stages,
 				      ARRAY_SIZE(stages));
 }
@@ -7539,8 +7617,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	int ret;
 	/* The last sleep's cut is its port controller's to take, by its .complete. */
 	WRITE_ONCE(sleep_debug_link_cut, false);
-	WRITE_ONCE(sleep_lid_closed, -ENODATA);
-	WRITE_ONCE(sleep_radio_woke, -ENODATA);
+	apple_sleep_reset_wake_state();
 	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
@@ -7994,6 +8071,7 @@ static void apple_sleep_report(void)
 		s->soc->ops->pmu_wake(s);
 	sleep_v27_scope_end();
 	s->smc_woke_alone = false;
+	WRITE_ONCE(sleep_smc_woke_alone, false);
 	if (!s->returned)
 		return;
 	s->returned = false;
@@ -8566,6 +8644,33 @@ static int apple_sleep_map_numbered(struct apple_sleep *s, const char *prefix,
 	return 0;
 }
 
+static int apple_sleep_map_numbered_opt(struct apple_sleep *s, const char *prefix,
+					void __iomem **regs, unsigned int start,
+					unsigned int max, unsigned int *mapped)
+{
+	char name[16];
+	unsigned int i;
+
+	for (i = start; i < max; i++) {
+		void __iomem *base;
+
+		snprintf(name, sizeof(name), "%s%u", prefix, i);
+		base = apple_sleep_map(s->dev, name);
+		if (IS_ERR(base)) {
+			int err = PTR_ERR(base);
+
+			if (err == -ENOMEM)
+				return dev_err_probe(s->dev, err, "cannot map %s registers\n",
+						     name);
+			break;
+		}
+		regs[i] = base;
+	}
+
+	*mapped = i;
+	return 0;
+}
+
 static void apple_sleep_put_device(void *dev)
 {
 	put_device(dev);
@@ -8633,8 +8738,16 @@ static int apple_sleep_map_regs(struct apple_sleep *s)
 	ret = apple_sleep_map_numbered(s, "mcc", s->mcc, s->soc->nmcc);
 	if (ret)
 		return ret;
+	ret = apple_sleep_map_numbered_opt(s, "mcc", s->mcc, s->soc->nmcc, MCC_CHANNELS,
+					   &s->nmcc_mapped);
+	if (ret)
+		return ret;
 
 	ret = apple_sleep_map_numbered(s, "amcc", s->amcc, s->soc->namcc);
+	if (ret)
+		return ret;
+	ret = apple_sleep_map_numbered_opt(s, "amcc", s->amcc, s->soc->namcc, SLEEP_AMCC_MAX,
+					   &s->namcc_mapped);
 	if (ret)
 		return ret;
 
@@ -9389,9 +9502,78 @@ static const struct {
 	{ 6, 5 },	/* DISPEXT2 */
 	{ 8, 6 },	/* DISPEXT3 */
 };
-#define T6050_DISP_PMC_BWR	0x20
-#define T6050_DISP_PMC_BOOST	0x28
-static void __iomem *t6050_disp_pmc_en;
+
+#define T6050_DISP_PMC_DISP4_BASE	0x286700000ULL
+#define T6050_DISP_PMC_DISP4_OFF	0x106000
+#define T6050_DISP_PMC_BASE		(T6050_DISP_PMC_DISP4_BASE + T6050_DISP_PMC_DISP4_OFF)
+#define T6050_DISP_PMC_SIZE		0x2030
+#define T6050_DISP_PMC_REQ		0x0154
+#define T6050_DISP_PMC_ACK		0x0158
+#define T6050_DISP_PMC_BWR		0x2020
+#define T6050_DISP_PMC_BOOST		0x2028
+static DEFINE_MUTEX(t6050_disp_pmc_lock);
+static void __iomem *t6050_disp_pmc;
+
+static void __iomem *t6050_disp_pmc_map_locked(void)
+{
+	lockdep_assert_held(&t6050_disp_pmc_lock);
+	if (!t6050_disp_pmc)
+		t6050_disp_pmc = ioremap(T6050_DISP_PMC_BASE, T6050_DISP_PMC_SIZE);
+	return t6050_disp_pmc;
+}
+
+int apple_sleep_m5_display_pmc(struct device *dev, bool on)
+{
+	struct apple_sleep *s = apple_sleep;
+	struct resource *res;
+	void __iomem *pmc;
+	u32 v;
+	int ret;
+
+	if (!dev || !s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s))
+		return -ENODEV;
+	res = platform_get_resource_byname(to_platform_device(dev), IORESOURCE_MEM, "disp-4");
+	if (!res || res->start != T6050_DISP_PMC_DISP4_BASE ||
+	    resource_size(res) < T6050_DISP_PMC_DISP4_OFF + T6050_DISP_PMC_SIZE)
+		return -ENODEV;
+	guard(mutex)(&t6050_disp_pmc_lock);
+	pmc = t6050_disp_pmc_map_locked();
+	if (!pmc)
+		return -ENOMEM;
+	if (on) {
+		writel(readl(pmc + T6050_DISP_PMC_BOOST) | BIT(0), pmc + T6050_DISP_PMC_BOOST);
+		writel(readl(pmc + T6050_DISP_PMC_BWR) | BIT(0), pmc + T6050_DISP_PMC_BWR);
+		v = readl(pmc + T6050_DISP_PMC_REQ);
+		writel(v | BIT(2), pmc + T6050_DISP_PMC_REQ);
+	} else {
+		writel(readl(pmc + T6050_DISP_PMC_BOOST) & ~BIT(0), pmc + T6050_DISP_PMC_BOOST);
+		writel(readl(pmc + T6050_DISP_PMC_BWR) & ~BIT(0), pmc + T6050_DISP_PMC_BWR);
+		v = readl(pmc + T6050_DISP_PMC_REQ);
+		writel((v & ~BIT(2)) | BIT(10), pmc + T6050_DISP_PMC_REQ);
+	}
+	ret = readl_poll_timeout(pmc + T6050_DISP_PMC_ACK, v, (v & 0xf) == 0xf, 1, 2000);
+	if (ret)
+		dev_warn(s->dev, "internal display PMC %s: status %#x\n", on ? "on" : "off", v);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_m5_display_pmc);
+
+bool apple_sleep_m5_dispext_power_ready(struct device *dev)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned int d;
+
+	if (!dev || !s || !s->soc->regions || !s->region || !apple_sleep_t6050_full(s) ||
+	    s->soc->ndisp != ARRAY_SIZE(t6050_disp_ext_pmc) + 1)
+		return false;
+	for (d = 1; d < s->soc->ndisp; d++)
+		if (s->display[d].np == dev->of_node) {
+			guard(mutex)(&t6050_disp_pmc_lock);
+			return !!t6050_disp_pmc_map_locked();
+		}
+	return false;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_m5_dispext_power_ready);
 
 int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 {
@@ -9409,9 +9591,8 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 			break;
 	if (d == s->soc->ndisp)
 		return -ENODEV;
-	if (!t6050_disp_pmc_en)
-		t6050_disp_pmc_en = ioremap(0x286808000ULL, 0x30);
-	pmc = t6050_disp_pmc_en;
+	guard(mutex)(&t6050_disp_pmc_lock);
+	pmc = t6050_disp_pmc_map_locked();
 	if (!pmc)
 		return -ENOMEM;
 	boost = BIT(t6050_disp_ext_pmc[d - 1].boost);

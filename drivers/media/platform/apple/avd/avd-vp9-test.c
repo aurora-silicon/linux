@@ -223,12 +223,106 @@ static void avd_vp9_inter_prob_adapt_test(struct kunit *test)
 	KUNIT_EXPECT_NE(test, tx16[0][0], 0);
 }
 
+static void avd_vp9_error_done_preserves_last_test(struct kunit *test)
+{
+	bool last_preserved = false, seg_reset_preserved = false;
+	bool done_updates_last = false;
+
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_error_done_preserves_last(&last_preserved,
+								&seg_reset_preserved,
+								&done_updates_last),
+			0);
+	KUNIT_EXPECT_TRUE(test, last_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_reset_preserved);
+	KUNIT_EXPECT_TRUE(test, done_updates_last);
+}
+
+static void avd_vp9_bad_tiles_preserves_state_test(struct kunit *test)
+{
+	bool fctx_preserved = false, seg_preserved = false;
+	int run_ret = 0;
+
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_bad_tiles_preserves_state(&run_ret,
+								&fctx_preserved,
+								&seg_preserved),
+			0);
+	KUNIT_EXPECT_EQ(test, run_ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, fctx_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_preserved);
+}
+
+static void avd_vp9_ref_scale_valid_test(struct kunit *test)
+{
+	/* Zero dimensions must be rejected to avoid ref - 1 underflow and div0. */
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(0, 1080, 1920, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 0, 1920, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(0, 0, 1920, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 0, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 1920, 0));
+
+	/* 1:1, exact 2x downscale, and exact 16x upscale are allowed. */
+	KUNIT_EXPECT_TRUE(test, avd_vp9_ref_scale_valid(1920, 1080, 1920, 1080));
+	KUNIT_EXPECT_TRUE(test, avd_vp9_ref_scale_valid(1920, 1080, 960, 540));
+	KUNIT_EXPECT_TRUE(test, avd_vp9_ref_scale_valid(64, 64, 1024, 1024));
+
+	/* Past 2x downscale (including 4x Q14 overflow) or 16x upscale fails. */
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 959, 540));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 960, 539));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1920, 1080, 480, 270));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(64, 64, 1025, 1024));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(64, 64, 1024, 1025));
+
+	/* Large u32 values must not overflow intermediate scaling checks. */
+	KUNIT_EXPECT_TRUE(test, avd_vp9_ref_scale_valid(U32_MAX, U32_MAX,
+							U32_MAX, U32_MAX));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(U32_MAX, 1080, 1, 1080));
+	KUNIT_EXPECT_FALSE(test, avd_vp9_ref_scale_valid(1, 1080, U32_MAX, 1080));
+}
+
+static void avd_vp9_bad_ref_preserves_state_test(struct kunit *test)
+{
+	bool fctx_preserved = false, seg_preserved = false;
+	int run_ret = 0;
+
+	/* 0x0 reference on an inter frame fails without mutating VP9 state. */
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_bad_ref_preserves_state(0, 0, 1280, 720,
+							      &run_ret,
+							      &fctx_preserved,
+							      &seg_preserved),
+			0);
+	KUNIT_EXPECT_EQ(test, run_ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, fctx_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_preserved);
+
+	/* 4x-downscale reference (1920x1080 -> 480x270) fails before state commit. */
+	run_ret = 0;
+	fctx_preserved = false;
+	seg_preserved = false;
+	KUNIT_ASSERT_EQ(test,
+			avd_vp9_kunit_bad_ref_preserves_state(1920, 1080,
+							      480, 270,
+							      &run_ret,
+							      &fctx_preserved,
+							      &seg_preserved),
+			0);
+	KUNIT_EXPECT_EQ(test, run_ret, -EINVAL);
+	KUNIT_EXPECT_TRUE(test, fctx_preserved);
+	KUNIT_EXPECT_TRUE(test, seg_preserved);
+}
+
 static struct kunit_case avd_vp9_test_cases[] = {
 	KUNIT_CASE(avd_vp9_frame_fits_test),
 	KUNIT_CASE(avd_vp9_try_frame_size_test),
 	KUNIT_CASE_PARAM(avd_vp9_tiling_test, avd_vp9_tiling_gen_params),
 	KUNIT_CASE_PARAM(avd_vp9_tiles_test, avd_vp9_tiles_gen_params),
 	KUNIT_CASE(avd_vp9_inter_prob_adapt_test),
+	KUNIT_CASE(avd_vp9_error_done_preserves_last_test),
+	KUNIT_CASE(avd_vp9_bad_tiles_preserves_state_test),
+	KUNIT_CASE(avd_vp9_ref_scale_valid_test),
+	KUNIT_CASE(avd_vp9_bad_ref_preserves_state_test),
 	{}
 };
 
