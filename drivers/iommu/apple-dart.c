@@ -6581,6 +6581,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 	bool dcp_fw_dart = false;
 	const struct dcp_adt_instance *dcp_instance = NULL;
 	bool cold_avd = of_device_is_compatible(dev->of_node, "apple,t8152-avd-dart");
+	bool cold_ave = of_device_is_compatible(dev->of_node, "apple,t8152-ave-dart");
 	bool cold_ane_gen3 = of_device_is_compatible(dev->of_node, "apple,t8152-ane-dart");
 	bool cold_isoc = of_device_is_compatible(dev->of_node, "apple,t8152-disp-isoc-dart");
 	bool cold_sep = of_device_is_compatible(dev->of_node, "apple,t8152-sep-dart");
@@ -6689,6 +6690,11 @@ static int apple_dart_probe(struct platform_device *pdev)
 	if (cold_avd) {
 		dart->cold_gen3 = true;
 		dart->cold_gen3_sids = 0x7;
+	}
+	/* Streams 0-15 of the AVE instance (ADT sid-count = 16). */
+	if (cold_ave) {
+		dart->cold_gen3 = true;
+		dart->cold_gen3_sids = 0xffff;
 	}
 	/* Stream 0 of each T8152 ANE Gen3 instance (four-level 42-bit tables). */
 	if (cold_ane_gen3) {
@@ -7191,7 +7197,8 @@ params_done:
 		    (dart->locked || dart->version != 0x300 ||
 		     (!cold_isoc && !dart->tunables) ||
 		     (dart->cold_gen3_pcie ? (!tunneled || !dev->pm_domain) :
-		      (cold_avd || cold_ane_gen3) ? (dart->num_streams != 16 || !dev->pm_domain) :
+		      (cold_avd || cold_ave || cold_ane_gen3) ?
+			      (dart->num_streams != 16 || !dev->pm_domain) :
 		      cold_sep ? (dart->num_streams != 3) :
 		      cold_isoc ? (dart->num_streams < 31 || dart->num_streams > 32 ||
 				   !dev->pm_domain) :
@@ -8877,6 +8884,7 @@ static const struct dev_pm_ops apple_dart_pm_ops = {
 static const struct of_device_id apple_dart_of_match[] = {
 	{ .compatible = "apple,t8152-dart-gen3", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-avd-dart", .data = &apple_dart_hw_gen3 },
+	{ .compatible = "apple,t8152-ave-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-ane-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-disp-isoc-dart", .data = &apple_dart_hw_gen3 },
 	{ .compatible = "apple,t8152-sep-dart", .data = &apple_dart_hw_gen3 },
