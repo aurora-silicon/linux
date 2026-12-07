@@ -56,6 +56,9 @@ struct Entry {
     /// nothing, so the snapshot can only be stale towards an older switch.
     borrowed_switch: Option<u64>,
     event_masks: [u64; 2],
+    /// Monotonic timestamp (ns) when the fragment QID (`ids[1]`) was last latched into
+    /// `event_masks`; zero when no fragment completion is pending.
+    event_noted_ns: u64,
     /// A completion event for this pair arrived while it was borrowed. Event
     /// passes skip borrowed pairs, so the returning borrower requests another.
     missed_event: bool,
@@ -725,6 +728,7 @@ impl Registry {
                 borrowed_replay: None,
                 borrowed_switch: None,
                 event_masks: [0; 2],
+                event_noted_ns: 0,
                 missed_event: false,
                 closed: false,
                 pending_error: None,
@@ -1731,12 +1735,21 @@ impl Registry {
                 continue;
             };
             let mut hit = false;
-            for id in entry.reservation.ids {
+            let mut frag_hit = false;
+            for (stage, id) in entry.reservation.ids.into_iter().enumerate() {
                 let qid = usize::from(id.qid());
                 let bit = masks[qid / 64] & (1u64 << (qid % 64));
                 entry.event_masks[qid / 64] |= bit;
                 matched[qid / 64] |= bit;
-                hit |= bit != 0;
+                if bit != 0 {
+                    hit = true;
+                    if stage == 1 {
+                        frag_hit = true;
+                    }
+                }
+            }
+            if frag_hit {
+                entry.event_noted_ns = crate::g17::now_ns().max(1);
             }
             // Event passes skip a pair while preparation, growth or an
             // observation has borrowed it. Without a record, a completion
@@ -1887,6 +1900,49 @@ impl Registry {
 }
 
 impl RenderState {
+    /// Total active render members of `source` (in `status`'s VM) published on resident render
+    /// pairs in `epoch`. Lent pairs are omitted here.
+    pub(in crate::g17) fn count_render_input_sources(
+        &self,
+        source: &Arc<crate::g17::fence::Submission>,
+        status: &Arc<crate::g17::status::VmStatus>,
+        epoch: u64,
+    ) -> usize {
+        self.entries
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.pair.as_deref())
+            .map(|pair| pair.count_input_sources(source, status, epoch))
+            .sum()
+    }
+
+    /// Collects the newest fragment kick and reader hold from every resident render pair that
+    /// holds active members of `source`, returning the total number of matched render members.
+    pub(in crate::g17) fn render_source_dependencies(
+        &mut self,
+        source: &crate::g17::sync_input::Source,
+        status: &Arc<crate::g17::status::VmStatus>,
+        epoch: u64,
+        consumer: &Context,
+        out: &mut KVec<crate::g17::queue::compute::SourceDependency>,
+    ) -> Result<usize> {
+        let mut total = 0usize;
+        for pair in self
+            .entries
+            .iter_mut()
+            .flatten()
+            .filter_map(|entry| entry.pair.as_deref_mut())
+        {
+            if let Some((matched, dep)) =
+                pair.source_dependency_counted(source, status, epoch, consumer)?
+            {
+                out.push(dep, GFP_KERNEL)?;
+                total += matched;
+            }
+        }
+        Ok(total)
+    }
+
     pub(super) fn write_capacity(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         writeln!(f, "retired_render_bindings used={} total={}", self.retired.len(), self.retired.capacity())?;
         writeln!(f, "firmware_linked_render_graphs kept={} kept_guilty_pairs={} leaked={}", self.kept_graphs.len(), self.kept_pairs.len(),

@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/poll.h>
 #include <linux/iommu.h>
 #include <linux/reset.h>
 #include <linux/delay.h>
@@ -393,6 +394,10 @@ static int avd_open(struct file *filp)
 	struct avd_ctx *ctx;
 	int ret;
 
+	guard(mutex)(&avd->vdev_lock);
+	if (!avd->ready)
+		return -ENODEV;
+
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
@@ -429,6 +434,7 @@ err_cleanup_m2m_ctx:
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 
 err_free_ctx:
+	v4l2_fh_exit(&ctx->fh);
 	kfree(ctx);
 	return ret;
 }
@@ -438,23 +444,42 @@ static int avd_release(struct file *filp)
 	struct avd_ctx *ctx = file_to_ctx(filp);
 
 	v4l2_fh_del(&ctx->fh, filp);
-	avd_queue_del_ctx(ctx);
+	/* The core holds req_queue_mutex across release and request queueing. */
+	if (ctx->dev->ready)
+		avd_queue_del_ctx(ctx);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	cancel_work_sync(&ctx->submit_work);
-	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 	v4l2_fh_exit(&ctx->fh);
-	avd_buf_free(ctx->dev, &ctx->inst);
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+	if (ctx->dev->ready)
+		avd_buf_free(ctx->dev, &ctx->inst);
 	kvfree(ctx->job.segments);
 	kfree(ctx);
 
 	return 0;
 }
 
+static __poll_t avd_poll(struct file *file, poll_table *wait)
+{
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	struct video_device *vdev = fh->vdev;
+	__poll_t events;
+
+	mutex_lock(vdev->lock);
+	events = v4l2_m2m_poll(file, fh->m2m_ctx, wait);
+	/* Remove may have woken the queues before poll installed its waits. */
+	if (!video_is_registered(vdev))
+		events |= EPOLLHUP | EPOLLERR;
+	mutex_unlock(vdev->lock);
+
+	return events;
+}
+
 static const struct v4l2_file_operations avd_fops = {
 	.owner = THIS_MODULE,
 	.open = avd_open,
 	.release = avd_release,
-	.poll = v4l2_m2m_fop_poll,
+	.poll = avd_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
 };
@@ -465,8 +490,19 @@ static const struct v4l2_m2m_ops avd_m2m_ops = {
 	.job_abort = avd_queue_abort,
 };
 
+static int avd_request_validate(struct media_request *req)
+{
+	struct avd_dev *avd = container_of(req->mdev, struct avd_dev, mdev);
+
+	lockdep_assert_held(&avd->mdev.req_queue_mutex);
+	if (!avd->ready)
+		return -ENODEV;
+
+	return vb2_request_validate(req);
+}
+
 static const struct media_device_ops avd_media_ops = {
-	.req_validate = vb2_request_validate,
+	.req_validate = avd_request_validate,
 	.req_queue = v4l2_m2m_request_queue,
 };
 
@@ -474,24 +510,13 @@ static int avd_v4l2_init(struct avd_dev *avd)
 {
 	int ret;
 
-	ret = v4l2_device_register(avd->dev, &avd->v4l2_dev);
-	if (ret) {
-		dev_err(avd->dev, "Failed to register V4L2 device\n");
-		return ret;
-	}
-
 	avd->m2m_dev = v4l2_m2m_init(&avd_m2m_ops);
 	if (IS_ERR(avd->m2m_dev)) {
 		v4l2_err(&avd->v4l2_dev, "Failed to init mem2mem device\n");
 		ret = PTR_ERR(avd->m2m_dev);
-		goto err_unregister_v4l2;
+		avd->m2m_dev = NULL;
+		return ret;
 	}
-
-	avd->mdev.dev = avd->dev;
-	strscpy(avd->mdev.model, "avd", sizeof(avd->mdev.model));
-	media_device_init(&avd->mdev);
-	avd->mdev.ops = &avd_media_ops;
-	avd->v4l2_dev.mdev = &avd->mdev;
 
 	avd->vdev.lock = &avd->vdev_lock;
 	avd->vdev.v4l2_dev = &avd->v4l2_dev;
@@ -506,7 +531,7 @@ static int avd_v4l2_init(struct avd_dev *avd)
 	ret = video_register_device(&avd->vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret) {
 		v4l2_err(&avd->v4l2_dev, "Failed to register video device\n");
-		goto err_cleanup_mc;
+		return ret;
 	}
 
 	ret = v4l2_m2m_register_media_controller(
@@ -531,23 +556,25 @@ err_unregister_mc:
 err_unregister_vdev:
 	video_unregister_device(&avd->vdev);
 
-err_cleanup_mc:
-	media_device_cleanup(&avd->mdev);
-	v4l2_m2m_release(avd->m2m_dev);
-
-err_unregister_v4l2:
-	v4l2_device_unregister(&avd->v4l2_dev);
 	return ret;
 }
 
-static void avd_v4l2_cleanup(struct avd_dev *avd)
+static void avd_v4l2_release(struct v4l2_device *v4l2_dev)
 {
-	media_device_unregister(&avd->mdev);
-	v4l2_m2m_unregister_media_controller(avd->m2m_dev);
-	video_unregister_device(&avd->vdev);
+	struct avd_dev *avd = container_of(v4l2_dev, struct avd_dev, v4l2_dev);
+
+	if (avd->m2m_dev)
+		v4l2_m2m_release(avd->m2m_dev);
 	media_device_cleanup(&avd->mdev);
-	v4l2_m2m_release(avd->m2m_dev);
-	v4l2_device_unregister(&avd->v4l2_dev);
+	v4l2_device_unregister(v4l2_dev);
+	kfree(avd);
+}
+
+static void avd_put_device(void *data)
+{
+	struct avd_dev *avd = data;
+
+	v4l2_device_put(&avd->v4l2_dev);
 }
 
 static const struct avd_variant avd_t8103_variant = {
@@ -648,6 +675,7 @@ static const struct avd_variant avd_t8122_variant = {
 	.submit_offset = 0x40,
 	.submit_queue_max_offset = 0x44,
 	.submit_queue_status_offset = 0x7c, /* v4 and newer have fixed offsets */
+	.interchange = true,
 };
 
 static const struct avd_variant avd_t8140_variant = {
@@ -677,6 +705,7 @@ static const struct avd_variant avd_t8140_variant = {
 	.submit_queue_max_offset = 0x44,
 	.submit_queue_status_offset = 0x7c,
 	.quirks = AVD_QUIRK_HEVC_V5_HEADER,
+	.interchange = true,
 };
 
 static const struct avd_variant avd_t8132_variant = {
@@ -705,6 +734,7 @@ static const struct avd_variant avd_t8132_variant = {
 	.submit_queue_max_offset = 0x44,
 	.submit_queue_status_offset = 0x7c,
 	.quirks = AVD_QUIRK_HEVC_V5_HEADER,
+	.interchange = true,
 };
 
 /*
@@ -982,6 +1012,15 @@ static int avd_attach_power_domains(struct avd_dev *avd)
 	return 0;
 }
 
+static void avd_disable_device(struct avd_dev *avd)
+{
+	avd_pm_disable(avd);
+	if (avd->pm.dma_parked)
+		iommu_detach_device(avd->empty_domain, avd->dev);
+	if (avd->empty_domain)
+		iommu_domain_free(avd->empty_domain);
+}
+
 static int avd_probe(struct platform_device *pdev)
 {
 	struct avd_dev *avd;
@@ -989,13 +1028,31 @@ static int avd_probe(struct platform_device *pdev)
 	u64 dma_mask;
 	int ret, irq;
 
-	avd = devm_kzalloc(&pdev->dev, sizeof(*avd), GFP_KERNEL);
+	avd = kzalloc_obj(*avd);
 	if (!avd)
 		return -ENOMEM;
 
 	platform_set_drvdata(pdev, avd);
 	avd->dev = &pdev->dev;
 	avd->pdev = pdev;
+
+	avd->v4l2_dev.release = avd_v4l2_release;
+	ret = v4l2_device_register(avd->dev, &avd->v4l2_dev);
+	if (ret) {
+		kfree(avd);
+		return ret;
+	}
+
+	avd->mdev.dev = avd->dev;
+	strscpy(avd->mdev.model, "avd", sizeof(avd->mdev.model));
+	media_device_init(&avd->mdev);
+	avd->mdev.ops = &avd_media_ops;
+	avd->v4l2_dev.mdev = &avd->mdev;
+
+	/* Release the binding's reference after the IRQ and backend actions. */
+	ret = devm_add_action_or_reset(avd->dev, avd_put_device, avd);
+	if (ret)
+		return ret;
 
 	mutex_init(&avd->vdev_lock);
 	avd_pm_init(avd, NULL, &avd_pm_queue_ops);
@@ -1030,10 +1087,10 @@ static int avd_probe(struct platform_device *pdev)
 
 	avd->domain = iommu_get_domain_for_dev(avd->dev);
 
-	ret = avd_backend_select(avd);
+	ret = devm_add_action_or_reset(avd->dev, avd_release_open_firmware, avd);
 	if (ret)
 		return ret;
-	ret = devm_add_action_or_reset(avd->dev, avd_release_open_firmware, avd);
+	ret = avd_backend_select(avd);
 	if (ret)
 		return ret;
 
@@ -1104,33 +1161,58 @@ static int avd_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_disable_runtime_pm;
 
+	scoped_guard(mutex, &avd->mdev.req_queue_mutex) {
+		guard(mutex)(&avd->vdev_lock);
+		avd->ready = true;
+	}
 	return 0;
 
 err_disable_runtime_pm:
-	pm_runtime_dont_use_autosuspend(&pdev->dev);
-	pm_runtime_disable(&pdev->dev);
-	cancel_delayed_work_sync(&avd->queue_work);
-	if (avd->empty_domain)
-		iommu_domain_free(avd->empty_domain);
+	avd_queue_cleanup(avd);
+	avd_disable_device(avd);
 	return ret;
 }
 
 static void avd_remove(struct platform_device *pdev)
 {
 	struct avd_dev *avd = platform_get_drvdata(pdev);
+	struct avd_ctx *ctx, *next;
 	int ret;
+
+	/* Same lock order as STREAMOFF. Keep curr_ctx stable during suspend. */
+	guard(mutex)(&avd->mdev.req_queue_mutex);
+	guard(mutex)(&avd->vdev_lock);
+	avd->ready = false;
+	video_unregister_device(&avd->vdev);
+	media_device_unregister(&avd->mdev);
+	v4l2_m2m_unregister_media_controller(avd->m2m_dev);
 
 	v4l2_m2m_suspend(avd->m2m_dev);
 	ret = avd->pm.queue->drain(avd);
 	if (ret)
 		dev_warn(avd->dev, "queue drain failed, resetting before teardown: %d\n", ret);
 	avd_queue_cleanup(avd);
-	avd_pm_disable(avd);
-	avd_v4l2_cleanup(avd);
-	if (avd->pm.dma_parked)
-		iommu_detach_device(avd->empty_domain, avd->dev);
-	if (avd->empty_domain)
-		iommu_domain_free(avd->empty_domain);
+
+	/*
+	 * Keep the queues and their poll waitqueues until file release. Stop
+	 * streaming and release their buffers while DMA and PM still work.
+	 * Open and close cannot change the context list under these locks.
+	 */
+	list_for_each_entry_safe(ctx, next, &avd->contexts, queue_node) {
+		struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+		struct vb2_queue *src = v4l2_m2m_get_src_vq(m2m_ctx);
+		struct vb2_queue *dst = v4l2_m2m_get_dst_vq(m2m_ctx);
+
+		vb2_queue_error(src);
+		vb2_queue_error(dst);
+		avd_queue_del_ctx(ctx);
+		cancel_work_sync(&ctx->submit_work);
+		vb2_queue_release(dst);
+		vb2_queue_release(src);
+		avd_buf_free(avd, &ctx->inst);
+	}
+
+	avd_disable_device(avd);
 }
 
 static struct platform_driver avd_driver = {

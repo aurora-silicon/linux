@@ -295,16 +295,21 @@ static void dcpaud_link_format(struct dcp_audio *dcpaud,
 			       const struct dcp_sound_format_mask *sieve)
 {
 	struct dcp_audio_link_format *f = (void *)&dcpaud->selected_cookie;
-	int width = snd_pcm_format_width((__force snd_pcm_format_t)__ffs64(sieve->formats));
+	unsigned long rate_bit;
+	int width;
 
 	if (!dcp_audiosrv_link_by_format(dcpaud->dcp_dev) || !sieve->formats ||
-	    !sieve->nchans || !sieve->rates || width < 0)
+	    !sieve->nchans || !sieve->rates)
+		return;
+	width = snd_pcm_format_width((__force snd_pcm_format_t)__ffs64(sieve->formats));
+	rate_bit = __ffs(sieve->rates);
+	if (width < 0 || rate_bit >= snd_pcm_known_rates.count)
 		return;
 	memset(&dcpaud->selected_cookie, 0, sizeof(dcpaud->selected_cookie));
 	f->format = cpu_to_le32(1);
 	f->channels = cpu_to_le32(__ffs(sieve->nchans));
 	f->sample_size = cpu_to_le32(width);
-	f->rate = cpu_to_le32(snd_pcm_known_rates.list[__ffs(sieve->rates)]);
+	f->rate = cpu_to_le32(snd_pcm_known_rates.list[rate_bit]);
 }
 #else
 static void dcpaud_link_format(struct dcp_audio *dcpaud,
@@ -351,7 +356,7 @@ static int dcpaud_rule_channels(struct snd_pcm_hw_params *params,
 
 static int dcpaud_refine_fmt_mask(struct snd_mask *m, u64 mask)
 {
-	struct snd_mask mask_mask;
+	struct snd_mask mask_mask = { };
 
 	if (!mask)
 		return -EINVAL;
@@ -2436,6 +2441,9 @@ static void dcpaud_unbind(struct device *dev)
 		dcpaud->connected = false;
 		memset(dcpaud->eld, 0, DCPAUD_ELD_SIZE);
 	}
+	if (card)
+		snd_card_disconnect(card);
+	cancel_delayed_work_sync(&dcpaud->void_work);
 	/* snd_card_free_when_closed() checks for NULL */
 	snd_card_free_when_closed(card);
 
@@ -2473,6 +2481,8 @@ static void dcpaud_quiesce_standalone(struct dcp_audio *dcpaud,
 				      struct platform_device *pdev,
 				      bool wait_close)
 {
+	struct snd_card *card;
+
 	if (dcpaud->dcp_dev)
 		av_detach_audio_dev(dcpaud->dcp_dev, pdev);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -2481,15 +2491,19 @@ static void dcpaud_quiesce_standalone(struct dcp_audio *dcpaud,
 		dcpaud->replaced_enabled = false;
 	}
 #endif
-	if (dcpaud->card) {
+	scoped_guard(mutex, &dcpaud->data_lock) {
+		card = dcpaud->card;
 		if (wait_close) {
-			snd_card_free(dcpaud->card);
 			dcpaud->card = NULL;
-		} else {
-			snd_card_disconnect(dcpaud->card);
+			dcpaud->connected = false;
+			memset(dcpaud->eld, 0, DCPAUD_ELD_SIZE);
 		}
 	}
+	if (card)
+		snd_card_disconnect(card);
 	cancel_delayed_work_sync(&dcpaud->void_work);
+	if (card && wait_close)
+		snd_card_free(card);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	if (dcpaud->native_link) {
 		bool held;

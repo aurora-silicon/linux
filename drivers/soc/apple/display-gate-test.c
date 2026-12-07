@@ -677,6 +677,61 @@ static void __init gate_t6030_enabled_again(struct kunit *test)
 	gt_expect_enabled(test);
 }
 
+static void __init gate_t6030_fast_die_effort(struct kunit *test)
+{
+	struct device_node *cpufreq_e, *cpufreq_p, *report;
+	struct of_phandle_args args;
+
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	cpufreq_e = gt_node(test, "/soc/cpufreq@210e20000");
+	cpufreq_p = gt_node(test, "/soc/cpufreq@211e20000");
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK)) {
+		KUNIT_EXPECT_FALSE(test, of_property_present(cpufreq_e, "apple,fast-die-effort"));
+		KUNIT_EXPECT_FALSE(test, of_property_present(cpufreq_p, "apple,fast-die-effort"));
+		return;
+	}
+
+	report = of_find_compatible_node(NULL, NULL, gt_t6030.report_compat);
+	KUNIT_ASSERT_NOT_NULL(test, report);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_e,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, report);
+	KUNIT_EXPECT_EQ(test, args.args[0], 0U);
+	of_node_put(args.np);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_p,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, report);
+	KUNIT_EXPECT_EQ(test, args.args[0], 1U);
+	of_node_put(args.np);
+
+	of_node_put(report);
+}
+
+static void __init gate_t6030_fast_die_preserves_existing(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	struct device_node *cpufreq_e = gt_node(test, "/soc/cpufreq@210e20000");
+	struct device_node *aic = gt_node(test, gt_t6030.aic);
+	u32 existing[2] = { aic->phandle, 7 };
+	struct of_phandle_args args;
+
+	KUNIT_ASSERT_EQ(test, of_changeset_add_prop_u32_array(&t->cs, cpufreq_e,
+			"apple,fast-die-effort", existing, ARRAY_SIZE(existing)), 0);
+
+	gt_run(test);
+	gt_expect_enabled(test);
+
+	KUNIT_ASSERT_EQ(test, of_parse_phandle_with_fixed_args(cpufreq_e,
+			"apple,fast-die-effort", 1, 0, &args), 0);
+	KUNIT_EXPECT_PTR_EQ(test, args.np, aic);
+	KUNIT_EXPECT_EQ(test, args.args[0], 7U);
+	of_node_put(args.np);
+}
+
 /* T8122: on by default, with the device tree's own PMP */
 
 static void __init gate_t8122_default_on(struct kunit *test)
@@ -1163,6 +1218,8 @@ static struct kunit_case gate_t6030_cases[] __refdata = {
 	KUNIT_CASE(gate_t6030_other_pmp_image),
 	KUNIT_CASE(gate_t6030_pmp_image_27_2),
 	KUNIT_CASE(gate_t6030_enabled_again),
+	KUNIT_CASE(gate_t6030_fast_die_effort),
+	KUNIT_CASE(gate_t6030_fast_die_preserves_existing),
 	{}
 };
 
@@ -1739,7 +1796,8 @@ static int __init gt_t8132_init(struct kunit *test)
 #define M4_EXT0 BIT(1)
 #define M4_EXT1 BIT(2)
 
-static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool typec_driver)
+static void __init gt_t8132_check_uuid(struct kunit *test, unsigned int handoff,
+				       bool typec_driver, const char *uuid)
 {
 	static const char * const pipes[] = { "panel", "hdmi", "typec" };
 	static const char * const scanout[] = { "internal-dart", "fixed-dart", "typec-dart" };
@@ -1760,7 +1818,7 @@ static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool
 		if (!(handoff & BIT(i)))
 			continue;
 		snprintf(path, sizeof(path), M4_TEST "%s", laptop && i == 1 ? "typec0" : pipes[i]);
-		gt_set_dcp_fw(test, path, APPLE_T8132_DCP_26B123_UUID, gt_v27_2);
+		gt_set_dcp_fw(test, path, uuid, gt_v27_2);
 	}
 	if (laptop && (handoff & M4_EXT0)) {
 		gt_set_string(test, M4_TEST "typec0", "status", "okay");
@@ -1811,6 +1869,11 @@ static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool
 	of_changeset_destroy(&cs);
 }
 
+static void __init gt_t8132_check(struct kunit *test, unsigned int handoff, bool typec_driver)
+{
+	gt_t8132_check_uuid(test, handoff, typec_driver, APPLE_T8132_DCP_26B123_UUID);
+}
+
 static void __init gate_t8132_usbc_only(struct kunit *test)
 {
 	gt_t8132_check(test, M4_EXT1, true);
@@ -1851,6 +1914,12 @@ static void __init gate_t8132_no_typec_driver(struct kunit *test)
 	gt_t8132_check(test, M4_EXT1, false);
 }
 
+static void __init gate_t8132_26b131_panel_and_two_usbc(struct kunit *test)
+{
+	gt_t8132_check_uuid(test, M4_PANEL | M4_EXT0 | M4_EXT1, true,
+			    APPLE_T8132_DCP_26B131_UUID);
+}
+
 static struct kunit_case gate_t8132_cases[] __refdata = {
 	KUNIT_CASE(gate_t8132_usbc_only),
 	KUNIT_CASE(gate_t8132_headless),
@@ -1860,6 +1929,7 @@ static struct kunit_case gate_t8132_cases[] __refdata = {
 	KUNIT_CASE(gate_t8132_panel_and_two_usbc),
 	KUNIT_CASE(gate_t8132_panel_only),
 	KUNIT_CASE(gate_t8132_no_typec_driver),
+	KUNIT_CASE(gate_t8132_26b131_panel_and_two_usbc),
 	{}
 };
 

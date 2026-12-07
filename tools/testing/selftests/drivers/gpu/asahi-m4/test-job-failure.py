@@ -694,8 +694,8 @@ mod scheduler_new_check {
                 _hang: u32,
                 _timeout: u32,
                 _name: &str,
-                submit: Option<workqueue::OwnedQueue>,
-                _timeout_wq: Option<workqueue::OwnedQueue>,
+                submit: Option<Arc<workqueue::OwnedQueue>>,
+                _timeout_wq: Option<Arc<workqueue::OwnedQueue>>,
             ) -> Result<Self> {
                 assert!(submit.is_some());
                 Ok(Self(core::marker::PhantomData))
