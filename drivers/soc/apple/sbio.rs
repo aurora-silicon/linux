@@ -2117,12 +2117,22 @@ impl SepData {
     /// attach fell short and a late retry should follow.
     fn attach_bringup(&self) -> bool {
         if !sensor::is_bound() {
-            dev_warn_ratelimited!(
-                self.dev,
-                "sbio: no sensor bound at attach; catacomb restore ran but capture is unavailable\n"
-            );
-            diag::sensor_attach(registration::AttachState::NotReady);
-            return false;
+            let (state, late) =
+                registration::unbound_attach(self.profile.nonce_session, dt::no_biometric_sensor());
+            diag::sensor_attach(state);
+            if late {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sensor: no sensor bound at attach; retrying in {} s\n",
+                    LATE_ATTACH_DELAY_MS / 1000
+                );
+            } else {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sbio: no sensor bound at attach; catacomb restore ran but capture is unavailable\n"
+                );
+            }
+            return late;
         }
         let outcome = self.bring_sensor_online_retrying(
             c"attach-time",
@@ -2178,6 +2188,15 @@ impl SepData {
         if this.attach_complete(this.device_view_synced.load(Relaxed)) {
             // An enrol or a verify got there first.
             diag::sensor_attach(registration::AttachState::Attached);
+            this.capture_end();
+            return;
+        }
+        if !sensor::is_bound() {
+            dev_warn_ratelimited!(
+                this.dev,
+                "sensor: still unbound at late attach; capture unavailable until an enrol or verify brings the sensor up\n"
+            );
+            diag::sensor_attach(registration::AttachState::NotReady);
             this.capture_end();
             return;
         }
