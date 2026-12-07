@@ -1687,10 +1687,14 @@
 
 	multi-touch {
 		apple,power-method = <2>;
-		/* Fingers reach a tool area of about 1010 (J616c records). */
-		apple,palm-classes;
-		apple,palm-class-tool-major = <1400>;
-		apple,palm-tool-major = <2200>;
+		/* Touch states and path IDs (1/2/5/6 hover/approach, 3/4 touching). */
+		apple,touch-states;
+		/*
+		 * Fingers reach a tool area of ~1010 (J616c records); hand classes
+		 * (6, 7, 8, 12) past 1100 on two reports, or any surface contact
+		 * past 2200 at once, mark a palm.
+		 */
+		apple,palm-tool-area = <1100 2200>;
 	};
 
 	keyboard: keyboard {

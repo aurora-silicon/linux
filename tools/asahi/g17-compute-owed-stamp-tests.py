@@ -464,7 +464,10 @@ mod owed {
         });
         scan(&b);
         assert!(result(&p4).is_some());
-        with_queue(&b, |q| assert_eq!(q.heavy_run, 0, "a short kick closes the gate"));
+        with_queue(&b, |q| {
+            assert_eq!(q.heavy_run, 1, "a short kick decays the heavy run by one");
+            assert!(!g17::pairs::sustained(q.heavy_run), "decaying below threshold closes the gate");
+        });
     }
 
     #[test]

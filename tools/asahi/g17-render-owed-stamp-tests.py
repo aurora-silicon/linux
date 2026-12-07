@@ -925,6 +925,7 @@ mod tests {
         pair.ordinal = pair.ordinal.max(ordinal + 1);
         pair.active.push(Active {
             published,
+            epoch: 0,
             qos_completed: false,
             flist_completed: false,
             outer_published: true,
