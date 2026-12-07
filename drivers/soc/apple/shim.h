@@ -120,8 +120,8 @@ struct sep_fv_ops {
 			    struct apple_sep_fv_new_file_key *key);
 	int (*new_volume_key)(void *context, const u8 volume_uuid[16],
 			      u8 *record, size_t *record_len);
-	int (*retire_volume_key)(void *context, const u8 *record,
-				 size_t record_len);
+	int (*retire_volume_key)(void *context, const u8 volume_uuid[16],
+				 const u8 *record, size_t record_len);
 	int (*new_media_key)(void *context, const u8 container_uuid[16],
 			     u8 *wrapped);
 };

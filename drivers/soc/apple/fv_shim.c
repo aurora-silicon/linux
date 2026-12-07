@@ -340,7 +340,8 @@ static int call_new_volume_key(const struct sep_fv_ops *ops, void *argument)
  * with no FileVault credential, and registers it. The record goes into the
  * container keybag under the volume's UUID; the key itself never leaves the
  * enclave. Retire it with apple_sep_fv_retire_volume_key() if the volume is
- * not created after all or is deleted.
+ * not created after all or is deleted. Refused with -EPERM under
+ * xart_guard=2, before the enclave starts the change.
  */
 int apple_sep_fv_new_volume_key(const u8 volume_uuid[16], u8 *record,
 				size_t *record_len)
@@ -367,6 +368,7 @@ int apple_sep_fv_new_volume_key(const u8 volume_uuid[16], u8 *record,
 EXPORT_SYMBOL_GPL(apple_sep_fv_new_volume_key);
 
 struct retire_volume_key_call {
+	const u8 *volume_uuid;
 	const u8 *record;
 	size_t record_len;
 };
@@ -375,23 +377,31 @@ static int call_retire_volume_key(const struct sep_fv_ops *ops, void *argument)
 {
 	struct retire_volume_key_call *call = argument;
 
-	return ops->retire_volume_key(apple_sep_fv_context, call->record,
-				      call->record_len);
+	return ops->retire_volume_key(apple_sep_fv_context, call->volume_uuid,
+				      call->record, call->record_len);
 }
 
 /**
  * apple_sep_fv_retire_volume_key() - retire the key of a deleted volume
+ * @volume_uuid: the volume's UUID, under which the container keybag keeps
+ *               @record
  * @record: the volume's wrapped key record, as kept in the container keybag
  * @record_len: its length
+ *
+ * Return: 0, -ENOENT if the enclave no longer knows the record, -EBUSY while
+ * the volume (or the key bag the enclave names for the record) is mounted,
+ * -EPERM under xart_guard=2, or another negative errno.
  */
-int apple_sep_fv_retire_volume_key(const u8 *record, size_t record_len)
+int apple_sep_fv_retire_volume_key(const u8 volume_uuid[16], const u8 *record,
+				   size_t record_len)
 {
 	struct retire_volume_key_call call = {
+		.volume_uuid = volume_uuid,
 		.record = record,
 		.record_len = record_len,
 	};
 
-	if (!record || !record_len ||
+	if (!volume_uuid || !record || !record_len ||
 	    record_len > APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE)
 		return -EINVAL;
 	return apple_sep_fv_call(call_retire_volume_key, &call);

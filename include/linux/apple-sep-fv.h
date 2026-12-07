@@ -7,6 +7,7 @@
 #define APPLE_SEP_FV_OPAQUE_KEY_SIZE 64
 #define APPLE_SEP_FV_IV_KEY_SIZE 16
 #define APPLE_SEP_FV_MAX_WRAPPED_KEY_SIZE 168
+/* Also RECORD_MAX_LEN in drivers/soc/apple/fv.rs: keep the two equal. */
 #define APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE 528
 #define APPLE_SEP_FV_MEDIA_KEY_SIZE 40
 #define APPLE_SEP_FV_MEDIA_KEY_CLASS 14
@@ -55,7 +56,8 @@ int apple_sep_fv_new_file_key_v2(const u8 volume_uuid[16],
 				 struct apple_sep_fv_new_file_key *key);
 int apple_sep_fv_new_volume_key(const u8 volume_uuid[16], u8 *record,
 				size_t *record_len);
-int apple_sep_fv_retire_volume_key(const u8 *record, size_t record_len);
+int apple_sep_fv_retire_volume_key(const u8 volume_uuid[16], const u8 *record,
+				   size_t record_len);
 int apple_sep_fv_new_media_key(const u8 container_uuid[16], u8 *wrapped);
 
 #endif

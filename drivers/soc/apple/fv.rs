@@ -13,6 +13,9 @@ const NO_KEYBAG_HANDLE: i32 = -1;
 const WRAPPED_KEY_FLAG: i32 = 1 << 1;
 const VOLUME_KEY_FLAG: i32 = 1;
 const SECRET_MAX_LEN: usize = 1024;
+/// Also `APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE` in `<linux/apple-sep-fv.h>`:
+/// the C wrappers size their buffers by it and `kernel_new_volume_key` refuses
+/// a smaller one, so the two must stay equal.
 const RECORD_MAX_LEN: usize = 528;
 const FILE_KEY_MAX_LEN: usize = 168;
 const EPHEMERAL_KEY_MAX_LEN: usize = 64;
@@ -130,7 +133,7 @@ struct KernelOps {
     new_file_key:
         unsafe extern "C" fn(*mut c_void, *const u8, u32, u64, u16, *mut KernelNewFileKey) -> c_int,
     new_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, *mut usize) -> c_int,
-    retire_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
+    retire_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *const u8, usize) -> c_int,
     new_media_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8) -> c_int,
 }
 
@@ -940,26 +943,74 @@ impl SepData {
         Ok(())
     }
 
+    /// Making or retiring a volume key makes the enclave rewrite a shared
+    /// xART root record. `xart_guard=2` would refuse that write only after
+    /// the enclave has started the change, so refuse the call before it.
+    fn volume_key_change_allowed(&self) -> Result<()> {
+        let guard = self.with_store(|store| store.guard_state()).flatten();
+        if guard.is_some_and(|(level, _)| level >= 2) {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
     /// Makes the key of a new APFS volume that has no FileVault user: an
     /// `FV_NEW_VEK` bound to the volume's UUID with no credential, then the
     /// `SET_PROTECTION` that registers it, as macOS does when it adds a
     /// volume to an Apple-silicon container. Returns the wrapped key record,
-    /// which belongs in the container keybag under the volume's UUID. If the
-    /// registration fails the record is dropped: nothing was registered.
+    /// which belongs in the container keybag under the volume's UUID.
+    ///
+    /// If the registration fails, the enclave may still have registered the
+    /// record (when its reply was lost) and the caller never sees it, so it
+    /// is retired here when GET_BLOB_STATE still answers for it.
     pub(crate) fn new_volume_key(&self, volume_uuid: &[u8; 16]) -> Result<KVec<u8>> {
         self.fv_ready()?;
+        self.volume_key_change_allowed()?;
         let out = self
             .sks_send(self.sks_req_new_volume_vek(volume_uuid))
             .ok_or(EIO)?;
         let record = self.fv_record_from_reply(crate::sks::SKS_NEW_VEK_NAME, out)?;
-        self.volume_protection(FV_PROTECT_NEW_VOLUME, &record)?;
+        if let Err(e) = self.volume_protection(FV_PROTECT_NEW_VOLUME, &record) {
+            if self.fv_blob_uuid(volume_uuid, &record).is_ok()
+                && self
+                    .volume_protection(FV_PROTECT_RETIRE_VOLUME, &record)
+                    .is_err()
+            {
+                dev_err_ratelimited!(
+                    self.dev,
+                    "fv: a volume key whose registration failed is still registered\n"
+                );
+            }
+            return Err(e);
+        }
         Ok(record)
     }
 
-    /// Retires a volume key made by [`Self::new_volume_key`] (or by macOS)
-    /// when its volume is deleted.
-    pub(crate) fn retire_volume_key(&self, volume_key: &[u8]) -> Result<()> {
+    /// Retires the key of volume `volume_uuid` made by
+    /// [`Self::new_volume_key`] (or by macOS) when the volume is deleted.
+    ///
+    /// The enclave must still answer GET_BLOB_STATE for the record (else
+    /// `ENOENT`: nothing to retire), and neither the volume nor the key bag
+    /// the enclave names for the record may be in use by a mount (`EBUSY`):
+    /// retiring a mounted volume's key would orphan it.
+    pub(crate) fn retire_volume_key(
+        &self,
+        volume_uuid: &[u8; 16],
+        volume_key: &[u8],
+    ) -> Result<()> {
         self.fv_ready()?;
+        self.volume_key_change_allowed()?;
+        // A nonzero status (-25 for a retired record) means no record.
+        let gone = |e| if e == EACCES { ENOENT } else { e };
+        let bag_uuid = self.fv_blob_uuid(volume_uuid, volume_key).map_err(gone)?;
+        let mounted = self
+            .fv_volumes
+            .lock()
+            .iter()
+            .any(|v| v.apfs_uuid == *volume_uuid || v.bag_uuid == bag_uuid);
+        if mounted {
+            return Err(EBUSY);
+        }
         self.volume_protection(FV_PROTECT_RETIRE_VOLUME, volume_key)
     }
 
@@ -971,7 +1022,7 @@ impl SepData {
     pub(crate) fn new_media_key(&self, container_uuid: &[u8; 16]) -> Result<[u8; WRAPPED_KEY_LEN]> {
         self.fv_ready()?;
         let out = self
-            .sks_send(self.sks_req_new_key_for_class(container_uuid, MEDIA_KEY_CLASS))
+            .sks_send(self.sks_req_new_key_for_class_raw(container_uuid, MEDIA_KEY_CLASS))
             .ok_or(EIO)?;
         if out.reply.status != 0 {
             let status: i32 = out.reply.status.into();
@@ -1266,10 +1317,15 @@ impl SepData {
 
     /// `NEW_PFK` for an already-resolved protection class.
     fn sks_req_new_key_for_class(&self, volume_uuid: &[u8; 16], class: u32) -> Result<SksRequest> {
-        let bag_uuid = self.resolve_fv_uuid(volume_uuid);
-        let params = Self::pfk_params(&bag_uuid);
+        self.sks_req_new_key_for_class_raw(&self.resolve_fv_uuid(volume_uuid), class)
+    }
+
+    /// As [`Self::sks_req_new_key_for_class`], for key bag UUID `bag_uuid`
+    /// as it is (a new container's UUID names no mounted volume).
+    fn sks_req_new_key_for_class_raw(&self, bag_uuid: &[u8; 16], class: u32) -> Result<SksRequest> {
+        let params = Self::pfk_params(bag_uuid);
         let mut context = [0u8; PFK_FS_CONTEXT_LEN];
-        context[10..26].copy_from_slice(&bag_uuid);
+        context[10..26].copy_from_slice(bag_uuid);
         let mut body = image::Body::new();
         body.put_u32(PFK_NEW_VERSION)?;
         body.put_u64(SYSTEM_CLIENT)?;
@@ -1873,6 +1929,7 @@ unsafe extern "C" fn kernel_new_volume_key(
 /// and is still registered; `record` is valid for reads of `record_len` bytes.
 unsafe extern "C" fn kernel_retire_volume_key(
     context: *mut c_void,
+    volume_uuid: *const u8,
     record: *const u8,
     record_len: usize,
 ) -> c_int {
@@ -1880,10 +1937,14 @@ unsafe extern "C" fn kernel_retire_volume_key(
         // SAFETY: per this function's contract `context` is the still-registered
         // `SepData` pointer, alive for the duration of the call.
         let this = unsafe { sep(context)? };
+        // SAFETY: per this function's contract `volume_uuid` points to 16
+        // readable bytes for the duration of the call.
+        let volume_uuid = unsafe { input(volume_uuid, 16, 16)? };
+        let volume_uuid: &[u8; 16] = volume_uuid.try_into().map_err(|_| EINVAL)?;
         // SAFETY: per this function's contract `record` is readable for
         // `record_len` bytes for the duration of the call.
         let record = unsafe { input(record, record_len, RECORD_MAX_LEN)? };
-        this.retire_volume_key(record)
+        this.retire_volume_key(volume_uuid, record)
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
