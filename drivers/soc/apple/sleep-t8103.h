@@ -674,7 +674,7 @@ void t8103_resume_stub(void);
  * Saved here right before the commit; t8103_resume_stub puts them back, MMU off, before
  * cpu_resume. [2] says they're valid.
  */
-u64 t8103_pac_saved[3] __aligned(64);
+static __used u64 t8103_pac_saved[3] __aligned(64);
 
 /* Right before the timer: the PAC controls, and this stack to the point of coherency */
 static void t8103_pre_commit(struct apple_sleep *s)
@@ -797,8 +797,10 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 
 	np = of_find_compatible_node(NULL, NULL, "apple,agx-t8103");
 	if (np) {
+		if (devm_add_action_or_reset(s->dev, apple_sleep_put_node, np))
+			return -ENOMEM;
+		s->gpu_np = np;
 		t->gpu = of_find_device_by_node(np);
-		of_node_put(np);
 	}
 	if (t->gpu &&
 	    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t->gpu->dev))
@@ -1717,6 +1719,16 @@ static const struct apple_sleep_wake_name t8103_wake_names[] = {
 	{ 133, "ATC0.USBWakeup" }, { 134, "ATC1.USBWakeup" },
 };
 
+/*
+ * SEP and AOP must both be bound (and SEP must have registered its sleep stop)
+ * for T8103 S2R entry; committing with either missing stalls until the 60 s WD1
+ * watchdog resets the SoC.
+ */
+static const struct apple_sleep_gate_coproc t8103_gate_coprocs[] = {
+	{ .compatible = "apple,sep", .strict_unbound = true },
+	{ .compatible = "apple,t8103-aop", .strict_unbound = true },
+};
+
 static const struct apple_sleep_ops t8103_sleep_ops = {
 	.deep_wfi_arm = t8103_deep_wfi_arm,
 	.resume = t8103_resume_stub,
@@ -1747,6 +1759,9 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.own_wake = true,
 	.wdt_wd1 = true,
 	.smc_gen1_keys = true,
+	.strict_gate_inventory = true,
+	.gate_coprocs = t8103_gate_coprocs,
+	.ngate_coprocs = ARRAY_SIZE(t8103_gate_coprocs),
 	.boot_mpidr = 0x0,
 	.cpu_count = 8,
 	/* MPIDR affinity 2 is the cluster: E 0.0.n, P 1.1.n; start bits 4 * cluster + core */
@@ -1758,6 +1773,7 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.cluster_cpu = { T8103_CLUSTER_E, T8103_CLUSTER_P },
 	.ncluster_cpu = 2,
 	.ndisp = 1,
+	.display_legacy_no_wake = true,
 	.stray = t8103_stray,
 	.nstray = ARRAY_SIZE(t8103_stray),
 	.pmu_usid = T8103_PMU_USID,

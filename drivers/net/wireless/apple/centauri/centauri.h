@@ -3,9 +3,11 @@
 #define AURORA_CENTAURI_H
 #include <linux/dma-mapping.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/sizes.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
 #define CEN_ALPHA_SCRATCH_OFFSET SZ_8M
@@ -24,7 +26,11 @@ struct centauri {
 	void __iomem *bar;
 	resource_size_t size;
 	u32 stage_offset;
-	struct dentry *debug, *crash_file;
+	struct dentry *debug, *crash_file, *crash_saved_file;
+	/* The crash region and the firmware log as a restart found them, kept for debugfs */
+	void *crash_saved, *log_saved;
+	u32 crash_saved_len, log_saved_len;
+	struct dentry *log_saved_file;
 	struct mutex boot_lock;
 	void *firmware, *descriptor, *msi_page;
 	dma_addr_t firmware_dma, descriptor_dma, msi_dma;
@@ -38,7 +44,15 @@ struct centauri {
 	struct centauri_wifi *wifi;
 	/* Restart of a stopped firmware: requested by the Wi-Fi code, confirmed and run here */
 	struct delayed_work recover_work;
+	spinlock_t recover_lock;	/* protects recovery/PM sleep state below */
+	struct notifier_block pm_nb;
 	unsigned long recover_at[3];
+	unsigned long recover_deadline;
+	unsigned long recover_deferred_delay;
+	unsigned int recover_active;	/* N1 recovery or debugfs boot step currently running */
+	bool pm_nb_registered;
+	bool pm_sleeping;	/* system sleep or hibernation transition active */
+	bool recover_deferred;	/* pending recovery deferred until PM_POST_* */
 	bool removing;
 	bool recover_gave_up;	/* restart limit reached: requests are ignored */
 	bool restart_failed;	/* the last restart failed with the link up: try again */
@@ -96,6 +110,7 @@ static inline const struct centauri_board *centauri_board(void)
 int centauri_port_cycle(struct pci_dev *pdev, int *reset_ret);
 bool centauri_warm_reset_described(struct pci_dev *pdev);
 int centauri_start_ipc(struct centauri *c);
+void centauri_save_crash(struct centauri *c);
 bool centauri_beta_running(struct centauri *c);
 bool centauri_stop_dma(struct pci_dev *pdev);
 bool centauri_stop_ipc(struct centauri *c);

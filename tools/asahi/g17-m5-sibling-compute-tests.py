@@ -382,6 +382,7 @@ impl Queue {{
         self.channel_index = 0;
         Ok(self.unpublished)
     }}
+    fn acknowledge_context_kill(&self, _cookie: u64) {{}}
     fn acknowledge_exit(&mut self, cookie: u64) -> bool {{
         if self.exit_cookie == Some(cookie) {{
             self.exit_acked = true;
@@ -438,6 +439,7 @@ const RENDER_KILL_ACKNOWLEDGED: usize = 0;
 
 struct Registry {{
     compute: Vec<Option<Entry>>,
+    compute_occupied_mask: u128,
     qids: Qids,
     admission: Admission,
     teardown: Teardown,
@@ -523,6 +525,7 @@ fn main() {{
     let req = ComputeCapacity(16);
     let log = Arc::new(RefCell::new(Vec::new()));
     let mut reg = Registry {{
+        compute_occupied_mask: 0b111,
         compute: vec![
             make_entry(Queue {{
                 qid: 10, owner: Some(1), channel_index: 0, active_len: 1, replays: 0,

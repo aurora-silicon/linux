@@ -181,8 +181,12 @@ config APPLE_SOC_SLEEP
 	  /chosen/aurora,s2r-mailbox.
 
 	  Only SoCs whose sleep has been measured and tested are supported,
-	  each by its match data: today T8140, T8132, T6050 and T8103. On every other
+	  each by its match data: today T8140, T8132, T6030, T6050 and T8103. On every other
 	  SoC the driver doesn't bind, and s2idle stays the only system sleep.
+
+	  T8112 (M2) and T6020 (M2 Pro) have untested profiles: deep sleep is
+	  offered there only with apple_sleep.deep=1, and a sleep is a dry run
+	  that refuses before the commit unless apple_sleep.untested_commit=1.
 
 	  T6041 (M4 Max) has a driver of its own, t6041-sleep, which binds
 	  to an "apple,t6041-sleep" node and uses this driver's coprocessor
@@ -346,6 +350,25 @@ config APPLE_SEP_HDCP_INTERFACE
 	  The kernel interface through which the display driver runs HDCP 2.2
 	  authentication on the SEP. Selected by the SEP driver.
 
+config APPLE_TOUCHID_BUSY
+	bool
+	help
+	  Whether the Touch ID sensor is reading, shared by the SEP driver and
+	  the SMC input driver so that a power key press during a Touch ID
+	  match (the sensor is the power key on MacBooks) does not lock,
+	  suspend or power off the system. Selected by the SEP driver.
+
+config APPLE_TOUCHID_BUSY_KUNIT_TEST
+	bool "KUnit tests for the Touch ID busy window" if !KUNIT_ALL_TESTS
+	depends on APPLE_TOUCHID_BUSY && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build tests for the window in which a power key press is ignored:
+	  received while a Touch ID capture runs or within a second after it
+	  ends, never received before it started. They check the arithmetic only,
+	  touch no global state and need no Apple hardware, so they are safe
+	  to run at any time.
+
 config APPLE_SEP
 	tristate "Apple SEP (Secure Enclave Processor)"
 	default m if ARCH_APPLE
@@ -367,6 +390,7 @@ config APPLE_SEP
 	select CRYPTO_ECDH
 	select APPLE_SEP_FV_INTERFACE
 	select APPLE_SEP_HDCP_INTERFACE
+	select APPLE_TOUCHID_BUSY
 	select RUST_FW_LOADER_ABSTRACTIONS
 	help
 	  Driver for the Apple SEP (Secure Enclave Processor) on Apple silicon.
@@ -481,7 +505,7 @@ config APPLE_CLPC
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on (APPLE_PMC || !APPLE_PMC) && CPU_FREQ
 	depends on MFD_MACSMC || !MFD_MACSMC
-	select ACPI_PLATFORM_PROFILE if ACPI
+	select ACPI_PLATFORM_PROFILE
 	default ARCH_APPLE
 	help
 	  Raises the DRAM controller and SoC fabric performance floors of the
@@ -493,7 +517,8 @@ config APPLE_CLPC
 
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"
-	depends on ARCH_APPLE && OF_DYNAMIC && OF_OVERLAY
+	depends on ARCH_APPLE || (COMPILE_TEST && KUNIT)
+	depends on OF_DYNAMIC && OF_OVERLAY
 	default ARCH_APPLE
 	help
 	  The T6030 device tree keeps the internal display nodes disabled so
@@ -572,7 +597,35 @@ config APPLE_DISPLAY_GATE_KUNIT_TEST
 	  that binds late still powers the external displays up. On the
 	  J616c: each external display chain is enabled without a PMP once
 	  its processor has firmware memory, and the display subsystem's
-	  status is never written.
+	  status is never written. On T8132: keep the scanout DARTs of just the
+	  admitted HDMI, Type-C and internal display pipes.
+
+config APPLE_ADT_SYSFS
+	tristate "Export the Apple Device Tree read-only under /sys/firmware/apple/adt"
+	depends on OF && SYSFS
+	default y if ARCH_APPLE
+	help
+	  aura/m1n1 preserves the original Apple Device Tree (ADT) in a
+	  /reserved-memory node labelled "adt" (compatible = "phram").
+	  This driver maps that region directly and exposes it read-only to
+	  root at /sys/firmware/apple/adt without depending on the writable
+	  phram MTD driver (which is a loadable module and is blocked under
+	  kernel lockdown). It first zeroes /chosen/random-seed, which the
+	  boot loader used to seed the kernel RNG and KASLR, and skips the
+	  export if the tree is malformed before /chosen.
+
+config APPLE_ADT_SYSFS_KUNIT_TEST
+	tristate "KUnit tests for the Apple ADT sysfs export" if !KUNIT_ALL_TESTS
+	depends on KUNIT && APPLE_ADT_SYSFS
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for the Apple ADT sysfs export, run on ADTs built in
+	  memory: the size and root header checks, reads through a root-only
+	  read-only binary attribute, and that /chosen/random-seed is zeroed
+	  while every other byte stays the same, with truncated or too-deep
+	  trees refused. Touches no hardware.
+
+	  If unsure, say N.
 
 config APPLE_AURORA_BOOT_SECURITY
 	tristate "Report how the boot chain verified this boot"

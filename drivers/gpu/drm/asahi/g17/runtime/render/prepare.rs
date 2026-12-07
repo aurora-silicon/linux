@@ -134,6 +134,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         let pool = match existing {
             Some(pool) => pool,
@@ -239,6 +240,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         pool.ensure_backing(&alloc, &resources.global, client)
     }
@@ -315,6 +317,7 @@ impl super::super::Backend {
                             let alloc = Allocator {
                                 dev: &dev,
                                 uat: &resources.uat,
+                                client: None,
                             };
                             if resources.uat.is_m5() {
                                 return self.prepare_pool_backing(
@@ -336,14 +339,10 @@ impl super::super::Backend {
                         if firmware.queues.teardown.releasing(pair.context()) {
                             return Err(EBUSY);
                         }
-                        // On M5 a different logical context, even of the same VM,
-                        // gets its own graph; only a pool rebind of the same
-                        // context keeps the graph and its queue records.
-                        let foreign = if resources.uat.is_m5() {
-                            !Arc::ptr_eq(pair.context(), &self.context)
-                        } else {
-                            !Arc::ptr_eq(pair.context().status(), self.context.status())
-                        };
+                        // A different logical context, even of the same VM, gets
+                        // its own graph; only a pool rebind of the same context
+                        // keeps the graph and its queue records (`Pair::prepare_bind`).
+                        let foreign = !Arc::ptr_eq(pair.context(), &self.context);
                         if foreign {
                             firmware
                                 .queues
@@ -372,8 +371,9 @@ impl super::super::Backend {
                             .pair
                             .as_ref()
                             .is_some_and(|pair| pair.published_in_flight());
-                        entry.borrowed_dependencies =
-                            entry.pair.as_ref().map(|pair| pair.dependency_snapshot());
+                        entry.snapshot_dependencies();
+                        entry.borrowed_replay =
+                            entry.pair.as_ref().and_then(|pair| pair.replay_frontier());
                         entry.borrowed_switch =
                             entry.pair.as_ref().and_then(|pair| pair.switch_in_flight());
                         Build::Rebind {
@@ -397,6 +397,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &resources.uat,
+            client: None,
         };
         let fresh_graph = match &build {
             Build::Fresh(..) | Build::Parked { .. } => true,
@@ -757,7 +758,8 @@ impl super::super::Backend {
             entry.pending_owner = None;
             entry.pending_owner_closed = false;
             entry.pair = Some(pair);
-            entry.borrowed_dependencies = None;
+            entry.clear_dependencies();
+            entry.borrowed_replay = None;
             entry.borrowed_switch = None;
             // A displaced context's release is armed now: its other pairs are held as well.
             firmware.queues.sync_render_holds();
@@ -936,6 +938,7 @@ impl super::super::Backend {
         let alloc = Allocator {
             dev: &dev,
             uat: &uat,
+            client: None,
         };
         let mut growth = None;
         let busy = matches!(growth_target, Some((_, _, None)));

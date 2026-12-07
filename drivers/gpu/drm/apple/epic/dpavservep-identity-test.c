@@ -73,12 +73,22 @@ static const struct dpavid_case dpavid_cases[] = {
 
 	/*
 	 * AFKV2 on the classic DPAV endpoint: the MCDP29xx/PS186 converters
-	 * and the generic external DP classes (DCPDP13Service, DCPDPService),
-	 * with EPICUnit 0 and a bounded dynamic interface-id. AppleDCPDP2HDMI
-	 * and other classes stay refused.
+	 * and the generic external DP classes (DCPDP13Service, DCPDP2XService,
+	 * DCPDPService), with EPICUnit 0 and a bounded dynamic interface-id.
+	 * AppleDCPDP2HDMI and other classes stay refused.
 	 */
 	{ "v2 ep 0x28: DP13 unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "DCPDP13Service", 0, 7, true },
+	{ "v2 ep 0x28: DP2X unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDP2XService", 0, 1, true },
+	{ "v2 ep 0x28: DP2X unit 1", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDP2XService", 1, 1, false },
+	{ "v2 ep 0x28: DP2X channel 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDP2XService", 0, 0, false },
+	{ "v2 ep 0x28: DP2X channel over u16", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
+	  "DCPDP2XService", 0, 0x10000, false },
+	{ "v2 ep 0x2a: DP2X class", DPAVID_V2, DPAVSERV_ENDPOINT_V2, DPAVID_NAME,
+	  "DCPDP2XService", 1, 1, false },
 	{ "v2 ep 0x28: DP2HDMI unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
 	  "AppleDCPDP2HDMI", 0, 1, false },
 	{ "v2 ep 0x28: MCDP29XX unit 0", DPAVID_V2, DPAVSERV_ENDPOINT, DPAVID_NAME,
@@ -173,6 +183,7 @@ struct dpavid_hdr_case {
 
 static const struct dpavid_hdr_case dpavid_hdr_cases[] = {
 	{ "DCPDP13Service", true },
+	{ "DCPDP2XService", true },
 	{ "DCPDPService", true },
 	{ "AppleDCPDP2HDMI", true },
 	{ "AppleDCPMCDP29XX", true },
