@@ -58,15 +58,15 @@ struct dcp_indicator {
 	} retry;
 };
 
-/* One owner at a time: a second request cannot reset a running one. */
+/* An unchanged mask cannot reset a live request. A change keeps its brightness. */
 static inline int dcp_ind_begin(struct dcp_indicator *ind, unsigned int mask)
 {
 	if (!mask)
 		return -EINVAL;
-	if (ind->state != DCP_IND_OFF)
+	if (ind->state != DCP_IND_OFF && ind->request.mask == mask)
 		return -EBUSY;
-	/* A new capture reverses a fade-out at the current visible level. */
-	if (ind->fade != DCP_IND_FADE_OUT)
+	/* An idle layer starts dim. A new capture can also reverse a fade-out. */
+	if (ind->state == DCP_IND_OFF && ind->fade != DCP_IND_FADE_OUT)
 		ind->level = 1;
 	ind->fade = ind->level < DCP_IND_FADE_LEVELS ? DCP_IND_FADE_IN : DCP_IND_FADE_NONE;
 	ind->state = DCP_IND_PENDING;
