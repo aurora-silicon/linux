@@ -359,9 +359,15 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 	fx->dev.of_node = &fx->node;
 	fx->dev.driver = &apple_platform_driver.driver;
 
-	/* Internal 27.2 with clocks + UUID + ready=1 -> v27 backend. */
+	/* Internal 27.2 with clocks + UUID + ready=1 -> v27 backend (26B123 & 26B131). */
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B131_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B131_UUID;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B123_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B123_UUID;
 	/* Internal 27.2 with explicit ready=0 -> refused. */
 	fx->ready.value = &ready_0;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
@@ -419,9 +425,13 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 	fx->uuid.next = NULL;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_UNKNOWN);
-	/* External DCP: 27.2 UUID selects v27 backend. */
+	/* External DCP: 27.2 UUID selects v27 backend (26B123 & 26B131). */
 	fx->fw_ver.value = fw_27_2;
 	fx->fw_compat.value = fw_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B131_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B131_UUID;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_V_27_0);
 }
