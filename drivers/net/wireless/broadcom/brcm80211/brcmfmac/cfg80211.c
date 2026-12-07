@@ -123,6 +123,14 @@
  * the interrupts keep the CPU awake, so it switches within one sample.
  */
 #define BRCMF_PS_NAP_BUSY_FPS		50
+#define BRCMF_PS_NAP_BULK_FPS		250
+#define BRCMF_PS_NAP_IDLE_TICKS		3
+#define BRCMF_PS_NAP_IDLE_DTIM		3
+#define BRCMF_PS_NAP_IDLE_FPS		2
+#define BRCMF_PS_NAP_BUSY_TIMEOUT_MS	200
+#define BRCMF_PS_NAP_DEEP_TIMEOUT_MS	10
+#define BRCMF_PS_NAP_BCN_RET_MS		10
+#define BRCMF_PS_NAP_BCN_RET_DEFAULT_MS	50
 #define BRCMF_PS_NAP_SAMPLE_MS		1000
 
 #define BRCMF_LPAS_UNICAST_FILTER_ID	100
@@ -3638,6 +3646,53 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return -ENOENT;
 }
 
+/* Call with ps_nap.lock held. Best-effort beacon listen/return update. */
+static void brcmf_ps_nap_set_dtim(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_if *ifp, u8 dtim, u32 bcn_ret)
+{
+	s32 fwerr = 0;
+	int err;
+
+	if (cfg->ps_nap.dtim_unsupported)
+		return;
+
+	err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_bcn", 0, &fwerr);
+	if (!err)
+		err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_dtim", dtim,
+						    &fwerr);
+	if (err) {
+		if ((err == -EBADE && fwerr == -BRCMF_FW_UNSUPPORTED) ||
+		    err == -EOPNOTSUPP) {
+			brcmf_dbg(INFO,
+				  "adaptive bcn_li_dtim=%u unsupported (%d, fw %d), disabling\n",
+				  dtim, err, fwerr);
+			cfg->ps_nap.dtim_unsupported = true;
+		} else {
+			brcmf_dbg(INFO,
+				  "adaptive bcn_li_dtim=%u failed (%d, fw %d), will retry\n",
+				  dtim, err, fwerr);
+		}
+		return;
+	}
+	cfg->ps_nap.applied_dtim = dtim;
+
+	err = brcmf_fil_iovar_int_set(ifp, "pm2_bcn_sleep_ret", bcn_ret);
+	if (err) {
+		brcmf_dbg(INFO,
+			  "adaptive pm2_bcn_sleep_ret=%u failed (%d), will retry\n",
+			  bcn_ret, err);
+		return;
+	}
+	cfg->ps_nap.applied_bcn_ret_ms = bcn_ret;
+}
+
+static void brcmf_ps_nap_roamed(struct brcmf_cfg80211_info *cfg)
+{
+	mutex_lock(&cfg->ps_nap.lock);
+	cfg->ps_nap.dtim_prd_valid = false;
+	mutex_unlock(&cfg->ps_nap.lock);
+}
+
 /* Call with ps_nap.lock held. */
 static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 {
@@ -3651,7 +3706,7 @@ static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 
 /*
  * Write the nap again and restart the sampler from the idle state. Used when
- * the firmware may no longer hold what ps_nap.busy says: after the primary
+ * the firmware may no longer hold what ps_nap tracks: after the primary
  * interface comes back up and after resume. Call with ps_nap.lock held.
  */
 static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
@@ -3660,12 +3715,15 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
 	if (!cfg->ps_nap.armed || !cfg->ps_nap.up)
 		return;
 
+	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
+	brcmf_ps_nap_set_dtim(cfg, ifp, 1, BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
 	if (brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
 				    BRCMF_PS_NAP_TIMEOUT_MS)) {
-		/* Leave busy set so the next idle sample writes the nap. */
-		cfg->ps_nap.busy = true;
+		/* Leave applied_ret_ms 0 so the next sample retries. */
+		cfg->ps_nap.applied_ret_ms = 0;
 	} else {
-		cfg->ps_nap.busy = false;
+		cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
 	}
 	brcmf_ps_nap_start(cfg);
 }
@@ -3677,14 +3735,36 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
  */
 static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
 {
+	bool restore_dtim = false;
+
 	mutex_lock(&cfg->ps_nap.lock);
+	if (cfg->ps_nap.up &&
+	    (cfg->ps_nap.applied_dtim > 1 ||
+	     (cfg->ps_nap.applied_bcn_ret_ms &&
+	      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+		restore_dtim = true;
 	if (disarm)
 		cfg->ps_nap.armed = false;
 	else
 		cfg->ps_nap.up = false;
+	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
 	mutex_unlock(&cfg->ps_nap.lock);
 	/* The work rechecks armed and up under the lock and does not requeue. */
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
+
+	if (restore_dtim) {
+		struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
+
+		mutex_lock(&cfg->ps_nap.lock);
+		if (ifp && check_vif_up(ifp->vif) &&
+		    (cfg->ps_nap.applied_dtim > 1 ||
+		     (cfg->ps_nap.applied_bcn_ret_ms &&
+		      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+		mutex_unlock(&cfg->ps_nap.lock);
+	}
 }
 
 static void brcmf_ps_nap_work(struct work_struct *work)
@@ -3693,8 +3773,10 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct brcmf_cfg80211_info,
 			     ps_nap.work);
 	struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
-	unsigned long frames, now = jiffies;
-	bool busy;
+	unsigned long frames, now = jiffies, dt;
+	u64 fps;
+	u32 want_ret, want_bcn_ret;
+	u8 want_dtim;
 
 	mutex_lock(&cfg->ps_nap.lock);
 	if (!cfg->ps_nap.armed || !cfg->ps_nap.up || !ifp ||
@@ -3702,21 +3784,101 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		goto out;
 
 	frames = ifp->ndev->stats.rx_packets + ifp->ndev->stats.tx_packets;
-	busy = (frames - cfg->ps_nap.frames) * HZ >
-	       BRCMF_PS_NAP_BUSY_FPS * (now - cfg->ps_nap.stamp);
+	dt = now - cfg->ps_nap.stamp;
+	if (!dt)
+		dt = 1;
+	fps = div64_ul((u64)(frames - cfg->ps_nap.frames) * HZ, dt);
 	cfg->ps_nap.frames = frames;
 	cfg->ps_nap.stamp = now;
 
-	if (busy != cfg->ps_nap.busy &&
-	    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
-				     busy ? BRCMF_PS_MAX_TIMEOUT_MS :
-					    BRCMF_PS_NAP_TIMEOUT_MS))
-		cfg->ps_nap.busy = busy;
+	if (fps <= BRCMF_PS_NAP_IDLE_FPS) {
+		if (cfg->ps_nap.idle_ticks < BRCMF_PS_NAP_IDLE_TICKS)
+			cfg->ps_nap.idle_ticks++;
+	} else {
+		cfg->ps_nap.idle_ticks = 0;
+	}
+
+	bool queried_dtim = false;
+
+	if (cfg->ps_nap.idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS) {
+		want_ret = BRCMF_PS_NAP_DEEP_TIMEOUT_MS;
+		if (!cfg->ps_nap.dtim_unsupported &&
+		    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
+			if (cfg->ps_nap.dtim_prd_valid &&
+			    cfg->ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS) {
+				want_dtim = cfg->ps_nap.applied_dtim;
+			} else {
+				u32 dtim_prd = 1;
+
+				if (!brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_DTIMPRD,
+							   &dtim_prd)) {
+					queried_dtim = true;
+					if (dtim_prd >= 1 && dtim_prd < 3)
+						want_dtim = min_t(int, BRCMF_PS_NAP_IDLE_DTIM,
+								  6 / (int)dtim_prd);
+					else
+						want_dtim = 1;
+				} else {
+					want_dtim = 1;
+				}
+			}
+		} else {
+			cfg->ps_nap.dtim_prd_valid = false;
+			want_dtim = 1;
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		}
+	} else if (fps <= BRCMF_PS_NAP_BUSY_FPS) {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_NAP_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	} else if (fps <= BRCMF_PS_NAP_BULK_FPS) {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_NAP_BUSY_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	} else {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_MAX_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	}
+
+	if (want_dtim != cfg->ps_nap.applied_dtim ||
+	    want_bcn_ret != cfg->ps_nap.applied_bcn_ret_ms)
+		brcmf_ps_nap_set_dtim(cfg, ifp, want_dtim, want_bcn_ret);
+
+	if (queried_dtim && cfg->ps_nap.applied_dtim == want_dtim &&
+	    cfg->ps_nap.applied_bcn_ret_ms == want_bcn_ret)
+		cfg->ps_nap.dtim_prd_valid = true;
+
+	if (want_ret != cfg->ps_nap.applied_ret_ms &&
+	    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret", want_ret))
+		cfg->ps_nap.applied_ret_ms = want_ret;
 
 	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
 			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
 out:
 	mutex_unlock(&cfg->ps_nap.lock);
+}
+
+/*
+ * Best-effort dynamic RX-chain power save (2x2 -> 1x1 SMPS during quiet
+ * windows). Probe via get first so unsupported firmware never errors.
+ */
+static void brcmf_set_rxchain_pwrsave(struct brcmf_if *ifp, bool enable)
+{
+	s32 rxchain_ps = 0;
+
+	if (brcmf_fil_iovar_int_get(ifp, "rxchain_pwrsave_enable", &rxchain_ps))
+		return;
+
+	if (enable) {
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_quiet_time", 10);
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_pps", 10);
+	}
+	brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_enable", enable ? 1 : 0);
 }
 
 static s32
@@ -3743,7 +3905,19 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	if (ifp->bsscfgidx == 0)
 		brcmf_ps_nap_stop(cfg, true);
 	if (!check_vif_up(ifp->vif)) {
-
+		if (ifp->bsscfgidx == 0 && enabled && timeout < 0 &&
+		    ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION) {
+			mutex_lock(&cfg->ps_nap.lock);
+			cfg->ps_nap.armed = true;
+			cfg->ps_nap.applied_ret_ms = 0;
+			if (!cfg->ps_nap.applied_bcn_ret_ms)
+				cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+			if (!cfg->ps_nap.applied_dtim)
+				cfg->ps_nap.applied_dtim = 1;
+			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.dtim_prd_valid = false;
+			mutex_unlock(&cfg->ps_nap.lock);
+		}
 		brcmf_dbg(INFO, "Device is not ready, storing the value in cfg_info struct\n");
 		goto done;
 	}
@@ -3763,9 +3937,13 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 		else
 			bphy_err(drvr, "error (%d)\n", err);
 	}
+	if (ifp->bsscfgidx == 0)
+		brcmf_set_rxchain_pwrsave(ifp, pm == PM_FAST &&
+					  ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION);
 
 	/* Nap only where the load can be watched: see BRCMF_PS_NAP_BUSY_FPS. */
-	nap = timeout < 0 && pm == PM_FAST && ifp->bsscfgidx == 0;
+	nap = timeout < 0 && pm == PM_FAST && ifp->bsscfgidx == 0 &&
+	      ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION;
 	err = brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
 				nap ? BRCMF_PS_NAP_TIMEOUT_MS :
 				min_t(u32, timeout, BRCMF_PS_MAX_TIMEOUT_MS));
@@ -3773,7 +3951,13 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 		bphy_err(drvr, "Unable to set pm timeout, (%d)\n", err);
 	} else if (nap) {
 		mutex_lock(&cfg->ps_nap.lock);
-		cfg->ps_nap.busy = false;
+		cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+		if (!cfg->ps_nap.applied_bcn_ret_ms)
+			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		if (!cfg->ps_nap.applied_dtim)
+			cfg->ps_nap.applied_dtim = 1;
+		cfg->ps_nap.idle_ticks = 0;
+		cfg->ps_nap.dtim_prd_valid = false;
 		cfg->ps_nap.armed = true;
 		/* Going down already stopped the sampler: leave it to up. */
 		if (cfg->ps_nap.up)
@@ -7876,6 +8060,8 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	brcmf_get_assoc_ies(cfg, ifp);
 	memcpy(profile->bssid, e->addr, ETH_ALEN);
 	brcmf_update_bss_info(cfg, ifp);
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_roamed(cfg);
 
 	buf = kzalloc(WL_BSS_INFO_MAX, GFP_KERNEL);
 	if (buf == NULL) {
@@ -9635,6 +9821,24 @@ static s32 brcmf_config_dongle(struct brcmf_cfg80211_info *cfg)
 
 	brcmf_configure_arp_nd_offload(ifp, true);
 
+	if (ifp->bsscfgidx == 0) {
+		bool enable_ps = cfg->pwr_save &&
+				 wdev->iftype == NL80211_IFTYPE_STATION;
+
+		brcmf_set_rxchain_pwrsave(ifp, enable_ps);
+		if (enable_ps &&
+		    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+					     BRCMF_PS_NAP_TIMEOUT_MS)) {
+			mutex_lock(&cfg->ps_nap.lock);
+			cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+			cfg->ps_nap.applied_dtim = 1;
+			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.armed = true;
+			mutex_unlock(&cfg->ps_nap.lock);
+		}
+	}
+
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_FAKEFRAG, 1);
 	if (err) {
 		bphy_err(drvr, "failed to set frameburst mode\n");
@@ -9690,10 +9894,18 @@ s32 brcmf_cfg80211_up(struct net_device *ndev)
 	mutex_lock(&cfg->usr_sync);
 	err = __brcmf_cfg80211_up(ifp);
 	if (!err && ifp->bsscfgidx == 0) {
+		brcmf_set_rxchain_pwrsave(ifp, cfg->pwr_save &&
+					  ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION);
 		/* Bring the nap back if power save kept it armed over down. */
 		mutex_lock(&cfg->ps_nap.lock);
 		cfg->ps_nap.up = true;
-		brcmf_ps_nap_resync(cfg, ifp);
+		if (cfg->ps_nap.armed)
+			brcmf_ps_nap_resync(cfg, ifp);
+		else if (cfg->ps_nap.applied_dtim > 1 ||
+			 (cfg->ps_nap.applied_bcn_ret_ms &&
+			  cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS))
+			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
 		mutex_unlock(&cfg->ps_nap.lock);
 	}
 	mutex_unlock(&cfg->usr_sync);
