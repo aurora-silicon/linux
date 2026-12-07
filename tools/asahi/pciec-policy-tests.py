@@ -2678,10 +2678,11 @@ struct apple_cio {
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart, link_lost_recheck;
     void *rtk;
+    void *t6040_phy;
     char *rc_base;
 };
 static int errs, sleep_ret, sleeps, reopens, destroyed, depopulated;
-static int poweroffs, freed, released;
+static int poweroffs, freed, released, phy_stops;
 static bool apple_cio_stop_pcie_tunnel(struct apple_cio *acio) { (void)acio; return true; }
 static int apple_cio_sleep_router_for_stop(struct apple_cio *acio) { (void)acio; sleeps++; return sleep_ret; }
 static void apple_cio_reopen_pcie_tunnel(struct apple_cio *acio, bool pcie) { (void)acio; assert(pcie); reopens++; }
@@ -2701,6 +2702,8 @@ static void apple_cio_lstx_hold(struct apple_cio *acio, bool high) { (void)acio;
 static void apple_cio_test_log_guards(struct apple_cio *acio) { (void)acio; }
 static void apple_cio_release_domains(struct apple_cio *acio) { (void)acio; released++; }
 static void apple_cio_power_down(struct apple_cio *acio) { apple_cio_release_domains(acio); }
+/* The PHY hears of the stop only once the domains are released. */
+static void apple_t6040_cio_router_stopped(void *phy) { (void)phy; assert(released); phy_stops++; }
 /* PRODUCTION */
 static struct device dev;
 static struct platform_device nhi;
@@ -2711,6 +2714,7 @@ static int stop(const struct apple_cio_hw *hw, int ret, enum apple_cio_awake awa
     *acio = (struct apple_cio){ .hw = hw, .dev = &dev, .nhi_pdev = &nhi,
                                 .current_cable_info = 0x51, .rtk = &rtk };
     errs = sleeps = reopens = destroyed = depopulated = poweroffs = freed = released = 0;
+    phy_stops = 0;
     sleep_ret = ret;
     return apple_cio_stop(acio, awake);
 }
@@ -2725,6 +2729,7 @@ int main(void)
         assert(stop(&sleeps_first, 0, awake, &acio) == 0);
         assert(sleeps == 1 && destroyed == 1 && depopulated == 1 && !reopens);
         assert(poweroffs == 1 && freed == 1 && released == 1 && !acio.current_cable_info);
+        assert(phy_stops == 1);
     }
     /* No sleep needed: unchanged. */
     assert(stop(&plain, -EIO, APPLE_CIO_AWAKE_KEEP, &acio) == 0);
@@ -2734,11 +2739,13 @@ int main(void)
     assert(stop(&sleeps_first, -EIO, APPLE_CIO_AWAKE_KEEP, &acio) == -EIO);
     assert(reopens == 1 && !destroyed && !depopulated && !poweroffs && !freed && !released);
     assert(acio.current_cable_info == 0x51 && acio.rtk == &rtk && errs);
+    assert(!phy_stops);
 
     /* Reboot: the children go, the co-processor and the domains stay. */
     assert(stop(&sleeps_first, -ENODEV, APPLE_CIO_AWAKE_HOLD, &acio) == -ENODEV);
     assert(!reopens && destroyed == 1 && depopulated == 1);
     assert(!poweroffs && !freed && !released && acio.rtk == &rtk && errs);
+    assert(!phy_stops);
 
     /* Removal: the device and its domains go. */
     assert(stop(&sleeps_first, -EIO, APPLE_CIO_AWAKE_FORCE, &acio) == 0);
@@ -2786,6 +2793,8 @@ def test_cio_stop(out, acio):
         'cio-stop-drop-link-lost-recheck': (
             'acio->link_lost_recheck = acio->link_lost_restart;',
             'acio->link_lost_recheck = false;'),
+        'cio-stop-phy-not-told': (
+            'apple_t6040_cio_router_stopped(acio->t6040_phy);', '(void)acio;'),
     }
     cases = {'cio-stop-production': code}
     for name, (old, new) in muts.items():

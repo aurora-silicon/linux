@@ -86,6 +86,25 @@ struct apple_sleep_smc_saved_ops {
 	 * be taken there too.
 	 */
 	void (*until_before_slpa)(void *data, u32 us);
+	/*
+	 * Optional, after irreversible commit stops: write one u32 SMC key on
+	 * the polled saved lane before the final sleep notice.
+	 */
+	int (*write_u32)(void *data, u32 key, u32 val);
+};
+
+/*
+ * A conventional PCIe endpoint rail to power off only once the SoC sleep has
+ * committed: PERST# is asserted on the AP pin before the PCIe domain powers
+ * off, and the SMC GPIO key is driven low on the saved SMC lane right before
+ * the final sleep notice. Refused sleeps and pm_test=platform leave the port
+ * untouched.
+ */
+struct apple_sleep_pcie_pwren {
+	int perst_pin;
+	bool perst_active_low;
+	u32 smc_key;
+	u32 smc_off_val;
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
@@ -403,6 +422,8 @@ bool apple_sleep_s2idle_ans_armed(void);
 void apple_sleep_s2idle_pcie_ready(bool ready);
 bool apple_sleep_s2idle_apcie_lowered(void);
 bool apple_sleep_s2idle_ans_failed(void);
+int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
+			       const struct apple_sleep_pcie_pwren *desc);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -768,6 +789,12 @@ static inline bool apple_sleep_s2idle_apcie_lowered(void)
 static inline bool apple_sleep_s2idle_ans_failed(void)
 {
 	return false;
+}
+
+static inline int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
+					     const struct apple_sleep_pcie_pwren *desc)
+{
+	return -EOPNOTSUPP;
 }
 #endif
 

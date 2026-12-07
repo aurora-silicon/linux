@@ -122,6 +122,7 @@ void dcp_backlight_takeover_registered(struct platform_device *pdev);
 int dcp_takeover_trial(struct platform_device *pdev, const char **reason);
 void dcp_takeover_aborted(struct platform_device *pdev);
 bool dcp_ext_unusable(struct platform_device *pdev);
+void dcp_clamshell_probed(struct apple_connector *connector, bool connected);
 unsigned long* dcp_get_iomfb_surfaces(struct platform_device *pdev);
 int dcp_start(struct platform_device *pdev);
 int dcp_activate(struct platform_device *pdev);

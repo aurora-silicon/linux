@@ -46,11 +46,12 @@ if '--ignore-replug' in sys.argv:
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
 ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
-        'dcp_hybrid_work', 'dcp_tb_release_locked'}
+        'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
          'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
-         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link'}
+         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link',
+         'dcp_typec_clamshell_move'}
 for f, text in src.items():
     starts = [(m.start(), m.group(1))
               for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]

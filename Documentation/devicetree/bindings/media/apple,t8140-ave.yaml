@@ -34,6 +34,7 @@ select:
           - apple,t6050-ave
           - apple,t8140-ave
           - apple,t8142-ave
+          - apple,t8152-ave
   required:
     - compatible
 
@@ -51,6 +52,7 @@ allOf:
               - apple,t8112-ave
               - apple,t8140-ave
               - apple,t8142-ave
+              - apple,t8152-ave
           - items:
               - enum:
                   - apple,t6020-ave
@@ -82,6 +84,7 @@ allOf:
         maxItems: 1
 
       interrupts:
+        minItems: 3
         items:
           - description: Mailbox, raised when the firmware posts to a host ring
           - description: Codec interrupt handled by the firmware
@@ -109,7 +112,7 @@ allOf:
 
       iommus:
         minItems: 2
-        maxItems: 4
+        maxItems: 16
         description:
           The encoder's stream on each of its DARTs. Where the motion-compensated
           temporal filter has its own stream (stream 12 on T604x/T6050/T8140,
@@ -160,11 +163,23 @@ allOf:
             reg:
               minItems: 5
         else:
+          required:
+            - reg-names
+      - if:
+          not:
+            properties:
+              compatible:
+                contains:
+                  enum:
+                    - apple,t6020-ave
+                    - apple,t6021-ave
+                    - apple,t6022-ave
+                    - apple,t8152-ave
+        then:
           properties:
             power-domains:
               minItems: 5
           required:
-            - reg-names
             - power-domain-names
       - if:
           properties:
@@ -176,6 +191,7 @@ allOf:
                   - apple,t8132-ave
                   - apple,t8140-ave
                   - apple,t8142-ave
+                  - apple,t8152-ave
         then:
           properties:
             reg:

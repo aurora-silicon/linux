@@ -273,6 +273,7 @@ static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return fals
 static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
+static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; if (!on) hpd_lows++; return 0; }

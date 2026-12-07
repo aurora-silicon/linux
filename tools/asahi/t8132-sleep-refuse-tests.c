@@ -118,6 +118,11 @@ static void apple_sleep_wdt_end(char *wdt)
 	disarmed++;
 }
 
+static void apple_sleep_pcie_pwren_clear(struct apple_sleep *s)
+{
+	(void)s;
+}
+
 static void sleep_pins_save(struct apple_sleep *s)
 {
 	(void)s;
