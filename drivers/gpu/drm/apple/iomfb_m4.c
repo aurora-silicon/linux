@@ -7202,9 +7202,10 @@ void iomfb_m4_configure_backlight(struct apple_dcp *owner)
 {
 	int ret;
 
-	if (dcp_backlight_active(owner))
+	if (!dcp_m4_panel || dcp_backlight_active(owner))
 		return;
-	ret = dcp_backlight_configure(owner, 500, false, 0, true, 120,
+	ret = dcp_backlight_configure(owner, dcp_m4_panel->brightness_max, false, 0,
+				      true, dcp_m4_panel->brightness_default,
 				      iomfb_m4_backlight_kick);
 	if (ret && ret != -EBUSY)
 		dev_err(owner->dev, "firmware 26.6.2 backlight unavailable: %d\n", ret);
