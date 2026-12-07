@@ -1246,6 +1246,11 @@ struct apple_dcp {
 	 * and the display's return has user space set a mode again).
 	 */
 	bool sleep_v27_torn;
+	/*
+	 * Its display on the fixed HDMI output was released for a firmware sleep, as one on a
+	 * USB-C port is (dcp_fabric_hdmi_sleep_release()): the sleep's end connects it again.
+	 */
+	bool sleep_v27_hdmi;
 	/* V27 sleep: the wait for an HPD low's answer while a display that never returned is let go */
 	unsigned int v27_hpd_low_ms;
 	/* Unhandled application traffic permanently invalidates the sleep's inventory. */

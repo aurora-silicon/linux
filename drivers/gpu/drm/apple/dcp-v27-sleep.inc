@@ -140,6 +140,8 @@ struct dcp_v27_sleep {
 	/* A released display's return is reported on the console. */
 	struct delayed_work ext_watch;
 	bool ext_watch_ready, ext_torn;
+	/* The released display was the fixed HDMI output's: its watch reads that connector. */
+	bool ext_hdmi;
 	unsigned int ext_polls;
 	ktime_t ext_resumed;
 	/* The sleep step's calls, each with its result and time, for one line. */
@@ -575,6 +577,9 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 	 */
 	WRITE_ONCE(dcp->v27_hpd_low_ms, V27_EXT_WITHDRAW_MS);
 	ret = dcp_fabric_sleep_release(dcp, ms);
+	/* No USB-C route: the fixed HDMI output's display goes the same way. */
+	if (!ret)
+		ret = dcp_fabric_hdmi_sleep_release(dcp, ms);
 	WRITE_ONCE(dcp->v27_hpd_low_ms, 0);
 	if (ret)
 		dev_info(dcp->dev, "ext %u: unplug: display, audio and HPD off in %lld ms, DP PHY and crossbar off in %lld ms: %d\n",
@@ -587,6 +592,8 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 	if (!ret)
 		return 0;
 	WRITE_ONCE(dcp->sleep_v27_torn, true);
+	if (!con && READ_ONCE(dcp->sleep_v27_hdmi))
+		con = dcp->fixed_connector;
 	/* The mode is the saved state's: the console's, when the suspend switched to it. */
 	dev_info(dcp->dev, "ext %u: sink torn down for the sleep (connector %s, saved mode %s)\n",
 		 dcp_v27_ext_nr(dcp), con ? con->base.name : "none", mode);
@@ -853,7 +860,8 @@ static void dcp_v27_ext_watch(struct work_struct *work)
 	struct dcp_v27_sleep *s = container_of(to_delayed_work(work), struct dcp_v27_sleep,
 					       ext_watch);
 	struct apple_dcp *dcp = s->dcp;
-	struct apple_connector *con = READ_ONCE(dcp->typec_connector);
+	struct apple_connector *con = s->ext_hdmi ? dcp->fixed_connector :
+				      READ_ONCE(dcp->typec_connector);
 	bool connected = con && READ_ONCE(con->connected);
 	char mode[24] = "";
 
@@ -881,13 +889,32 @@ static void dcp_v27_ext_watch(struct work_struct *work)
 		 dcp_v27_ext_nr(dcp), V27_EXT_WATCH_POLLS, con ? con->base.name : "none",
 		 connected ? "connected, no mode set" : "not connected",
 		 s->phase == V27_FAILED ? "; the processor is down, its sleep step failed" : "");
-	if (!connected && s->phase == V27_LIVE)
+	/* A missing HDMI display is the HPD's to report: there is no USB-C port to give up. */
+	if (!connected && s->phase == V27_LIVE && !s->ext_hdmi)
 		dcp_v27_ext_withdraw(dcp);
 }
 
 static void dcp_v27_ext_watch_cancel(void *data)
 {
 	cancel_delayed_work_sync(data);
+}
+
+/*
+ * The fixed HDMI output's display, released for the sleep (dcp_fabric_hdmi_sleep_release()):
+ * its HPD is still high, so no edge brings it back. Set the output up again and connect it
+ * from the HPD's level, as after a 13.5 restart; one unplugged during the sleep is reported
+ * gone instead. A processor that stays down connects nothing. Returns whether there was one.
+ */
+static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
+{
+	if (!READ_ONCE(dcp->sleep_v27_hdmi))
+		return false;
+	WRITE_ONCE(dcp->sleep_v27_hdmi, false);
+	if (down)
+		return true;
+	dcp_fabric_hdmi_reinit(dcp, "after its release for the sleep");
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	return true;
 }
 
 /*
@@ -898,6 +925,7 @@ static void dcp_v27_ext_watch_cancel(void *data)
 static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	bool hdmi;
 
 	if (!dcp_v27_external(dcp))
 		return;
@@ -910,6 +938,9 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	if (s && wake)
 		s->ext_dark_owed = false;
 	dcp_fabric_sleep_done(dcp);
+	hdmi = dcp_v27_hdmi_replug(dcp, s && s->phase == V27_FAILED);
+	if (s)
+		s->ext_hdmi = hdmi;
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1771,7 +1802,8 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	if (dcp_v27_external(dcp) && READ_ONCE(dcp->active_typec_route))
 		return dcp_v27_refuse(dcp, "a display route still active");
 	if (dcp_v27_external(dcp) && (READ_ONCE(dcp->typec_cable_connected) ||
-	    (dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)))
+	    (dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi) &&
+	     gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)))
 		return dcp_v27_refuse(dcp, "a cable still connected");
 	if (dcp_v27_external(dcp) && dcp->crtc) {
 		/* The saved copy is the duplicated state's new state; its old

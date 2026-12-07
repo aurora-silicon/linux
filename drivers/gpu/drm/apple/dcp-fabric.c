@@ -5468,6 +5468,49 @@ unhold:
 }
 
 /*
+ * A firmware sleep that takes the pipeline's power, with a display on the fixed HDMI output:
+ * released as a USB-C port's display is (the display and its audio, the link, HPD toward the
+ * firmware); the output's PHY and crossbar go down in their own suspend. The HDMI HPD stays
+ * high while the display is attached, so no edge connects it again: the sleep's end does
+ * (dcp_v27_hdmi_replug()).
+ *
+ * Returns 1 if a display was released, 0 if the output drove none, or an error (the
+ * firmware refused the HPD low; the port is released and marked all the same).
+ */
+int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
+{
+	ktime_t start;
+	int ret;
+
+	ms[0] = 0;
+	ms[1] = 0;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->fixed_phy || !dcp->hdmi_hpd || dcp->active_typec_route ||
+	    !READ_ONCE(dcp->dptxport[0].connected))
+		return 0;
+	start = ktime_get();
+	ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+	/*
+	 * The desktop was told of the unplug before the firmware's HPD low, which
+	 * it can refuse, leaving the port connected. Its connect, which alone
+	 * announces the display again, skips a connected port: the port is
+	 * released all the same, as after a HPD low, and the output marked, so
+	 * that the sleep's refusal connects the still attached display again
+	 * from the HPD level.
+	 */
+	if (ret && READ_ONCE(dcp->dptxport[0].connected)) {
+		int err = dcp_dptx_disconnect(dcp, 0);
+
+		if (err)
+			dev_warn(dcp->dev, "HDMI port not released after a refused HPD low: %d\n",
+				 err);
+	}
+	ms[0] = ktime_ms_delta(ktime_get(), start);
+	WRITE_ONCE(dcp->sleep_v27_hdmi, true);
+	return ret ?: 1;
+}
+
+/*
  * A display released for a sleep did not return after the wake although its port was routed
  * again: the route is given up as at the sleep, so that the pipeline is an idle one at the
  * next sleep, and the port is held. The next wake applies the port's state anew, as does a
