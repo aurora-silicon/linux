@@ -161,6 +161,8 @@ static int dcp_v27_sessions_checked(struct apple_dcp *dcp, bool open)
 	unsigned int i, n = ARRAY_SIZE(v27_sleep_endpoints);
 	int ret, first_err = 0;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v27_sessions_checked, dcp, open);
+
 	if (!s)
 		return -ENODEV;
 	for (i = 0; i < n; i++) {
