@@ -856,7 +856,6 @@
 					apple,fan-maximum = "F0Mx";
 					apple,fan-target = "F0Tg";
 					apple,fan-mode = "F0md";
-					apple,fan-manual-control;
 				};
 
 				fan-F1Ac {
@@ -866,7 +865,6 @@
 					apple,fan-maximum = "F1Mx";
 					apple,fan-target = "F1Tg";
 					apple,fan-mode = "F1md";
-					apple,fan-manual-control;
 				};
 			};
 
