@@ -1760,9 +1760,17 @@ static void __init gate_dcpext_one(struct device_node *np, const char *refuse)
 			gate_ext_refuse(np, "its firmware-compat is not 14.7.0");
 			goto put;
 		}
-		idle = true;
-	}
-	if (!idle) {
+		if (of_property_match_string(np, "reg-names", "disp-0") < 0) {
+			idle = true;
+		} else {
+			ret = gate_dispext_check(&ext);
+			if (ret && ret != -ENODEV)
+				gate_warn("%pOF: display DART handoff failed validation (%d)\n",
+					  np, ret);
+			if (!ext.scanout_ok)
+				idle = true;
+		}
+	} else {
 		ret = gate_dispext_check(&ext);
 		if (ret && ret != -ENODEV)
 			gate_warn("%pOF: display DART handoff failed validation (%d)\n", np, ret);

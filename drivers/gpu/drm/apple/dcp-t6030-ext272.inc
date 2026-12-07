@@ -70,7 +70,8 @@ struct dcp_ext272 {
 	u32 min[EXT272_NPS];
 	bool min_saved;
 	struct apple_dart_v27_cycle *dart;
-	/* Started at probe; stopped (RUN off) by a suspend; its domains lowered by it */
+	struct apple_dart_v27_cycle *disp_dart;
+	/* Started at probe/bind; stopped (RUN off) by a suspend; its domains lowered by it */
 	bool running, stopped, powered_off;
 	/* Stopped without its idle: its transport is reset before it runs again */
 	bool cold;
@@ -309,11 +310,16 @@ static int dcp_ext272_power_down(struct apple_dcp *dcp)
 	u32 val;
 	int ret;
 
-	if (!dcp->s2r_dcp_dart)
+	if (!dcp->s2r_dcp_dart || (!dcp->external && !dcp->s2r_disp_dart))
 		dcp_s2r_find_darts(dcp);
 	ret = apple_dart_v27_cycle_off(dcp->s2r_dcp_dart, dcp->dev, &x->dart);
 	if (dcp_ext272_step(x, "dart", ret))
 		return ret;
+	if (!dcp->external && dcp->s2r_disp_dart) {
+		ret = apple_dart_v27_cycle_off(dcp->s2r_disp_dart, dcp->dev, &x->disp_dart);
+		if (dcp_ext272_step(x, "disp-dart", ret))
+			return ret;
+	}
 	if (!x->min_saved) {
 		for (i = 0; i < EXT272_NPS; i++)
 			x->min[i] = readl(x->ps[i]) & DCP_PS_MIN;
@@ -369,6 +375,27 @@ static int dcp_ext272_power_up(struct apple_dcp *dcp)
 	else
 		x->powered_off = false;
 	return ret;
+}
+
+static int dcp_ext272_init_native(struct apple_dcp *dcp)
+{
+	struct dcp_ext272 *x;
+	int ret;
+
+	x = devm_kzalloc(dcp->dev, sizeof(*x), GFP_KERNEL);
+	if (!x)
+		return -ENOMEM;
+	ret = dcp_ext272_map(dcp, x);
+	if (ret)
+		return ret;
+	dcp->ext272 = x;
+	return 0;
+}
+
+static void dcp_ext272_mark_running(struct apple_dcp *dcp)
+{
+	if (dcp->ext272)
+		dcp->ext272->running = true;
 }
 
 static int dcp_ext272_probe(struct apple_dcp *dcp)
@@ -523,6 +550,19 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 	x->steps_len = 0;
 	x->steps[0] = '\0';
 	x->steps_start = ktime_get();
+	if (!dcp->external) {
+		dcp_disable_typec_work(dcp, false);
+		dcp_s2r_hdmi_irq_disable(dcp);
+		dcp_s2r_ext_disconnect(dcp);
+		dcp_drain_for_sleep(dcp);
+		cancel_delayed_work_sync(&dcp->swap_watchdog_wq);
+		iomfb_pause_presentation(dcp, true);
+		dcp_typec_end_unplugged_for_sleep(dcp);
+		iomfb_queue_settle(dcp, msecs_to_jiffies(500));
+		dcp_s2r_ext_quiesce_endpoints(dcp);
+		dcp_typec_route_park(dcp);
+		dcp_edr_tick_stop(dcp);
+	}
 	dcp_ext272_gates_log(dcp, "before the calls");
 	if (READ_ONCE(dcp->crashed) || !apple_rtkit_is_running(dcp->rtk) ||
 	    !(readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)) {
@@ -570,9 +610,11 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 	dcp_ext272_drain(dcp);
 	dcp_s2r_cpu_stop(dcp);
 	x->stopped = true;
+	WRITE_ONCE(dcp->s2r_fw_down, true);
 	goto teardown;
 cold:
 	dcp_ext272_stop_cold(dcp);
+	WRITE_ONCE(dcp->s2r_fw_down, true);
 teardown:
 	ret = readl_poll_timeout(control, run, !(run & APPLE_DCP_COPROC_CPU_CONTROL_RUN), 10,
 				 10000);
@@ -615,6 +657,12 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 		if (ret)
 			goto lost;
 	}
+	if (x->disp_dart) {
+		ret = apple_dart_v27_cycle_on(x->disp_dart);
+		x->disp_dart = NULL;
+		if (ret)
+			goto lost;
+	}
 	step = "PMP";
 	ret = dcp_ext272_pmp(dcp, EXT272_PMP_WAKE_MS);
 	if (ret)
@@ -623,6 +671,7 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 	if (x->cold)
 		iomfb_reset_transport(dcp);
 	dcp_s2r_forget_crash(dcp);
+	iomfb_opaque_x_restarted(dcp);
 	ret = apple_rtkit_warm_restart(dcp->rtk);
 	if (ret)
 		goto lost;
@@ -635,7 +684,25 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 	}
 	x->stopped = false;
 	x->cold = false;
+	WRITE_ONCE(dcp->s2r_fw_down, false);
 	dcp_s2r_put_darts(dcp);
+	if (!dcp->external) {
+		dcp_typec_route_unpark(dcp);
+		iomfb_pause_presentation(dcp, false);
+		if (!READ_ONCE(dcp->typec_work_enabled))
+			dcp_enable_typec_work(dcp);
+		if (!dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
+		    !READ_ONCE(dcp->active_typec_route)) {
+			if (dcp->external_native || dcp->fixed_phy)
+				dcp_fabric_hdmi_reinit(dcp, "after the ext272 restart");
+			scoped_guard(mutex, &dcp->hpd_mutex) {
+				dcp->dptxport[0].connected = false;
+				dcp->dptxport[1].connected = false;
+			}
+			dcp_fixed_hdmi_reconnect(dcp, false);
+		}
+		dcp_s2r_hdmi_irq_enable(dcp);
+	}
 	dcp_ext272_gates_log(dcp, "after the restart");
 	dev_info(dcp->dev, "TEST ext272: firmware restarted warm (%s)\n",
 		 pm_resume_via_firmware() ? "after the sleep" : "the sleep given up");
@@ -643,12 +710,16 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 lost:
 	x->running = false;
 	WRITE_ONCE(dcp->crashed, true);
+	if (!dcp->external)
+		dcp_typec_route_unpark(dcp);
 	dcp_ext272_gates_log(dcp, "after the failed restart");
 	dev_err(dcp->dev, "TEST ext272: firmware not back at %s: %d; stopped until reboot\n",
 		step, ret);
 	return 0;
 }
 #else
+static int dcp_ext272_init_native(struct apple_dcp *dcp) { return 0; }
+static void dcp_ext272_mark_running(struct apple_dcp *dcp) {}
 static int dcp_ext272_probe(struct apple_dcp *dcp)
 {
 	dev_err(dcp->dev, "TEST ext272: needs CONFIG_APPLE_SOC_SLEEP\n");

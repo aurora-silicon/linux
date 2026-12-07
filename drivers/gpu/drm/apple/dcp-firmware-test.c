@@ -256,6 +256,54 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 			DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_UNKNOWN);
 	fx->dev.of_node = &fx->node;
 
+	/* T6030 external on 27.2: requires pinned UUID, memory-ready=1, disp-0, and !idle. */
+	{
+		static const char t6030_ext[] = "apple,t6030-dcpext\0apple,dcpext";
+		static const char reg_names_disp[] = "coproc\0disp-0";
+		static const char reg_names_only[] = "coproc";
+		static __be32 one = cpu_to_be32(1);
+		struct property p[6] = {
+			{ .name = "compatible", .length = sizeof(t6030_ext),
+			  .value = (void *)t6030_ext },
+			{ .name = "apple,t6030-dcpext-memory-ready", .length = sizeof(one),
+			  .value = &one },
+			{ .name = "apple,firmware-compat", .length = sizeof(compat_27_2),
+			  .value = compat_27_2 },
+			{ .name = "apple,firmware-uuid",
+			  .length = sizeof(APPLE_T6030_DCP_26B123_UUID),
+			  .value = (void *)APPLE_T6030_DCP_26B123_UUID },
+			{ .name = "reg-names", .length = sizeof(reg_names_disp),
+			  .value = (void *)reg_names_disp },
+			{ .name = "apple,unrelated", .length = sizeof(one),
+			  .value = &one },
+		};
+		struct device_node ext6 = { .properties = &p[0] };
+
+		p[0].next = &p[1];
+		p[1].next = &p[2];
+		p[2].next = &p[3];
+		p[3].next = &p[4];
+		p[4].next = &p[5];
+		KUNIT_EXPECT_TRUE(test, apple_t6030_dcpext_v27_2(&ext6));
+
+		/* Missing disp-0 window (older bootloader) is not native 27.2. */
+		p[4].length = sizeof(reg_names_only);
+		p[4].value = (void *)reg_names_only;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[4].length = sizeof(reg_names_disp);
+		p[4].value = (void *)reg_names_disp;
+
+		/* Idle-only marker keeps it out of the native 27.2 path. */
+		p[5].name = "apple,t6030-dcpext-272-idle";
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[5].name = "apple,unrelated";
+
+		/* Wrong UUID is refused. */
+		p[3].length = sizeof(bad_uuid);
+		p[3].value = (void *)bad_uuid;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+	}
+
 	/* Internal T8142: known 27.x takes v27, unknown 27.x is refused (never takes H17P). */
 	fx->props[3].length = sizeof(t8142);
 	fx->props[3].value = (void *)t8142;
