@@ -1,5 +1,5 @@
 {
- "comment": "ANE firmware facts per SoC and macOS build, computed from the restore image by fwabi (code pin = SHA-256 of TEXT with the env sections zeroed). tools/asahi/ane-fw-gen.py turns this into C and checks it against ane_fw_platform.c.",
+ "comment": "ANE firmware facts per SoC and macOS build, computed from the restore image by fwabi (code pin = SHA-256 of TEXT with the env sections zeroed). tools/aurora-fwabi/ane-fw-gen.py turns this into C and checks it against ane_fw_platform.c.",
  "builds": [
   {
    "soc": "t6050",

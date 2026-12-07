@@ -40,6 +40,7 @@ ASAHI = ROOT / 'tools/asahi'
 GPU = ROOT / 'tools/testing/selftests/drivers/gpu'
 APPLE = ROOT / 'tools/testing/selftests/drivers/apple'
 AVE_TESTS = ROOT / 'drivers/media/platform/apple/ave/tests'
+FWABI = ROOT / 'tools/aurora-fwabi'
 
 PASS = 'pass'
 KILL = 'kill'
@@ -171,8 +172,6 @@ ASAHI_TESTS = {
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
                                         (['--old-ref', 'b50066848322c6799c1433ee3a358aab2e9faabb'], PASS)],
-    'ane-fw-gen-tests.py': [([], PASS), (['--mutation', 'flip-pin'], KILL), (['--mutation', 'drop-ce-env'], KILL),
-                            (['--mutation', 'data-size'], KILL), (['--mutation', 'text-dva'], KILL)],
     'ane-fw-cold-peer-detach-tests.py': [([], PASS),
                                          (['--mutation', 'skip-quiesce'], KILL),
                                          (['--mutation', 'skip-sync-irq'], KILL),
@@ -1062,6 +1061,12 @@ SUITES = [
     # This revision keeps every session stopped beside a running one.
     ('ave-recovery-old', AVE_TESTS, ['python3', '-I', '-B', 'run-recovery.py',
                                      '--ref', '2fd49a614f3deeb465e3a1378f963e476d52774c'], KILL),
+    # fwabi: firmware tables generated from facts files must equal the hand tables.
+    ('fwabi-ane-gen', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py']),
+    ('fwabi-ane-gen-flip-pin', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'flip-pin'], KILL),
+    ('fwabi-ane-gen-drop-ce-env', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'drop-ce-env'], KILL),
+    ('fwabi-ane-gen-data-size', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'data-size'], KILL),
+    ('fwabi-ane-gen-text-dva', FWABI, ['python3', '-I', '-B', 'ane-fw-gen-tests.py', '--mutation', 'text-dva'], KILL),
     ('ave-input', AVE_TESTS, ['python3', '-I', '-B', 'run-input.py']),
     ('ave-ipc', AVE_TESTS, ['python3', '-I', '-B', 'run-ipc.py']),
 ]

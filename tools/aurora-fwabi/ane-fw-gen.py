@@ -18,7 +18,7 @@ generator prints, per entry, the code-pin array and the platform fields:
 at the pin. Phase 1 of the move to generated tables: the facts must equal
 what the driver carries today before any table is replaced.
 
-Usage: tools/asahi/ane-fw-gen.py [--facts JSON] [--check FILE]
+Usage: tools/aurora-fwabi/ane-fw-gen.py [--facts JSON] [--check FILE]
 """
 import argparse
 import json

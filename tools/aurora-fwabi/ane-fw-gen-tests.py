@@ -7,7 +7,7 @@ ane_fw_platform.c (code pin, preload IOVAs and sizes, filled TEXT sections).
 Mutations prove the check reads each field: a flipped pin byte, a dropped
 env section, a wrong DATA size and a wrong TEXT IOVA must each fail.
 
-Usage: tools/asahi/ane-fw-gen-tests.py [--work DIR] [--mutation NAME]
+Usage: tools/aurora-fwabi/ane-fw-gen-tests.py [--work DIR] [--mutation NAME]
 """
 import argparse
 import importlib.util
@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('gen', ROOT / 'tools/asahi/ane-fw-gen.py')
+spec = importlib.util.spec_from_file_location('gen', ROOT / 'tools/aurora-fwabi/ane-fw-gen.py')
 gen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gen)
 
