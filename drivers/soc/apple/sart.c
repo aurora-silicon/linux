@@ -23,7 +23,6 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
-#include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/types.h>
 
@@ -90,8 +89,6 @@ struct apple_sart {
 
 	const struct apple_sart_ops *ops;
 
-	/* Protects SART registers, entry bitmaps, and sleep snapshot state */
-	spinlock_t lock;
 	unsigned long protected_entries;
 	unsigned long used_entries;
 	/* The registers as they stood before a firmware-driven suspend */
@@ -228,9 +225,6 @@ static int apple_sart_probe(struct platform_device *pdev)
 
 	sart->dev = dev;
 	sart->ops = of_device_get_match_data(dev);
-	if (!sart->ops)
-		return -EINVAL;
-	spin_lock_init(&sart->lock);
 
 	sart->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(sart->regs))
@@ -296,13 +290,10 @@ EXPORT_SYMBOL_GPL(devm_apple_sart_get);
 bool apple_sart_is_inherited_region(struct apple_sart *sart, phys_addr_t paddr,
 				    size_t size)
 {
-	unsigned long irqflags;
 	int i;
 
 	if (!size || paddr > PHYS_ADDR_MAX - (size - 1))
 		return false;
-
-	spin_lock_irqsave(&sart->lock, irqflags);
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; i++) {
 		phys_addr_t base;
 		size_t length;
@@ -313,75 +304,56 @@ bool apple_sart_is_inherited_region(struct apple_sart *sart, phys_addr_t paddr,
 			continue;
 		sart->ops->get_entry(sart, i, &flags, &base, &length);
 		if (flags == sart->ops->flags_allow && paddr >= base &&
-		    size <= length && paddr - base <= length - size) {
-			spin_unlock_irqrestore(&sart->lock, irqflags);
+		    size <= length && paddr - base <= length - size)
 			return true;
-		}
 	}
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 	return false;
 }
 EXPORT_SYMBOL_GPL(apple_sart_is_inherited_region);
 
-static int sart_encode_region(struct apple_sart *sart, phys_addr_t paddr,
-			      size_t size, phys_addr_t *paddr_shifted,
-			      size_t *size_shifted)
+static int sart_set_entry(struct apple_sart *sart, int index, u8 flags,
+			  phys_addr_t paddr, size_t size)
 {
-	if (!size || paddr > PHYS_ADDR_MAX - (size - 1))
+	if (size & ((1 << sart->ops->size_shift) - 1))
 		return -EINVAL;
-	if (size & ((1UL << sart->ops->size_shift) - 1))
-		return -EINVAL;
-	if (paddr & ((1ULL << sart->ops->paddr_shift) - 1))
+	if (paddr & ((1 << sart->ops->paddr_shift) - 1))
 		return -EINVAL;
 
-	paddr >>= sart->ops->paddr_shift;
-	size >>= sart->ops->size_shift;
+	paddr >>= sart->ops->size_shift;
+	size >>= sart->ops->paddr_shift;
 
-	if (paddr > U32_MAX || size > sart->ops->size_max)
+	if (size > sart->ops->size_max)
 		return -EINVAL;
 
-	*paddr_shifted = paddr;
-	*size_shifted = size;
+	sart->ops->set_entry(sart, index, flags, paddr, size);
 	return 0;
 }
 
 int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 				  size_t size)
 {
-	phys_addr_t paddr_shifted;
-	size_t size_shifted;
-	unsigned long irqflags;
 	int i, ret;
 
-	ret = sart_encode_region(sart, paddr, size, &paddr_shifted,
-				 &size_shifted);
-	if (ret) {
-		dev_dbg(sart->dev, "invalid region [%pa, 0x%zx]\n", &paddr,
-			size);
-		return ret;
-	}
-
-	spin_lock_irqsave(&sart->lock, irqflags);
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
-		if (test_bit(i, &sart->protected_entries) ||
-		    test_bit(i, &sart->used_entries))
+		if (test_bit(i, &sart->protected_entries))
+			continue;
+		if (test_and_set_bit(i, &sart->used_entries))
 			continue;
 
-		sart->ops->set_entry(sart, i, sart->ops->flags_allow,
-				     paddr_shifted, size_shifted);
-		set_bit(i, &sart->used_entries);
-		if (sart->replay_valid) {
-			sart->saved[i].flags = sart->ops->flags_allow;
-			sart->saved[i].paddr = paddr;
-			sart->saved[i].size = size;
+		ret = sart_set_entry(sart, i, sart->ops->flags_allow, paddr,
+				     size);
+		if (ret) {
+			dev_dbg(sart->dev,
+				"unable to set entry %d to [%pa, 0x%zx]\n",
+				i, &paddr, size);
+			clear_bit(i, &sart->used_entries);
+			return ret;
 		}
-		spin_unlock_irqrestore(&sart->lock, irqflags);
 
 		dev_dbg(sart->dev, "wrote [%pa, 0x%zx] to %d\n", &paddr, size,
 			i);
 		return 0;
 	}
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 
 	dev_warn(sart->dev,
 		 "no free entries left to add [paddr: 0x%pa, size: 0x%zx]\n",
@@ -391,20 +363,35 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 }
 EXPORT_SYMBOL_GPL(apple_sart_add_allowed_region);
 
+/*
+ * A region its driver removes after a wake must not come back with a replay: drop it from
+ * the snapshot kept for apple_sart_replay(). The bootloader's entries stay.
+ */
+static void apple_sart_forget_replay(struct apple_sart *sart, phys_addr_t paddr, size_t size)
+{
+	int i;
+
+	if (!sart->replay_valid)
+		return;
+	for (i = 0; i < APPLE_SART_MAX_ENTRIES; i++) {
+		if (test_bit(i, &sart->protected_entries) ||
+		    sart->saved[i].paddr != paddr || sart->saved[i].size != size)
+			continue;
+		sart->saved[i].flags = 0;
+		sart->saved[i].paddr = 0;
+		sart->saved[i].size = 0;
+	}
+}
+
 int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 				     size_t size)
 {
-	unsigned long irqflags;
 	int i;
-
-	if (!size)
-		return -EINVAL;
 
 	dev_dbg(sart->dev,
 		"will remove [paddr: %pa, size: 0x%zx] from allowed regions\n",
 		&paddr, size);
 
-	spin_lock_irqsave(&sart->lock, irqflags);
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
 		u8 eflags;
 		size_t esize;
@@ -415,23 +402,16 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 
 		sart->ops->get_entry(sart, i, &eflags, &epaddr, &esize);
 
-		if (!eflags || epaddr != paddr || esize != size)
+		if (epaddr != paddr || esize != size)
 			continue;
 
 		sart->ops->set_entry(sart, i, 0, 0, 0);
 
 		clear_bit(i, &sart->used_entries);
-		if (sart->replay_valid) {
-			sart->saved[i].flags = 0;
-			sart->saved[i].paddr = 0;
-			sart->saved[i].size = 0;
-		}
-		spin_unlock_irqrestore(&sart->lock, irqflags);
-
+		apple_sart_forget_replay(sart, paddr, size);
 		dev_dbg(sart->dev, "cleared entry %d\n", i);
 		return 0;
 	}
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 
 	dev_warn(sart->dev, "entry [paddr: 0x%pa, size: 0x%zx] not found\n",
 		 &paddr, size);
@@ -443,17 +423,14 @@ EXPORT_SYMBOL_GPL(apple_sart_remove_allowed_region);
 static void apple_sart_shutdown(struct platform_device *pdev)
 {
 	struct apple_sart *sart = dev_get_drvdata(&pdev->dev);
-	unsigned long irqflags;
 	int i;
 
-	spin_lock_irqsave(&sart->lock, irqflags);
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
 		if (test_bit(i, &sart->protected_entries))
 			continue;
 
 		sart->ops->set_entry(sart, i, 0, 0, 0);
 	}
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 }
 
 /* Neither the bootloader's nor a driver's */
@@ -484,16 +461,13 @@ static bool apple_sart_wake_writes(struct apple_sart *sart, int i)
  */
 void apple_sart_save_now(struct apple_sart *sart)
 {
-	unsigned long irqflags;
 	int i;
 
-	spin_lock_irqsave(&sart->lock, irqflags);
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; i++)
 		sart->ops->get_entry(sart, i, &sart->saved[i].flags,
 				     &sart->saved[i].paddr, &sart->saved[i].size);
 	sart->saved_early = true;
 	sart->early_pending = true;
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 }
 EXPORT_SYMBOL_GPL(apple_sart_save_now);
 
@@ -523,46 +497,14 @@ static unsigned int apple_sart_write_saved(struct apple_sart *sart)
  */
 void apple_sart_restore_early(struct apple_sart *sart)
 {
-	unsigned long irqflags;
-	unsigned int restored;
-
-	spin_lock_irqsave(&sart->lock, irqflags);
 	sart->saved_early = false;
-	if (!sart->early_pending) {
-		spin_unlock_irqrestore(&sart->lock, irqflags);
+	if (!sart->early_pending)
 		return;
-	}
 	sart->early_pending = false;
-	restored = apple_sart_write_saved(sart);
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 	dev_info(sart->dev, "%u entries written back after a sleep that didn't happen\n",
-		 restored);
+		 apple_sart_write_saved(sart));
 }
 EXPORT_SYMBOL_GPL(apple_sart_restore_early);
-
-/*
- * After apple_sart_save_now() across a driver-initiated power cycle (such as s2idle
- * ANS power-off): write all saved entries back, including bootloader-protected ones,
- * and mark the snapshot valid for apple_sart_replay().
- */
-void apple_sart_restore(struct apple_sart *sart)
-{
-	unsigned long irqflags;
-	unsigned int restored;
-
-	spin_lock_irqsave(&sart->lock, irqflags);
-	sart->saved_early = false;
-	if (!sart->early_pending) {
-		spin_unlock_irqrestore(&sart->lock, irqflags);
-		return;
-	}
-	sart->early_pending = false;
-	restored = apple_sart_write_saved(sart);
-	sart->replay_valid = true;
-	spin_unlock_irqrestore(&sart->lock, irqflags);
-	dev_dbg(sart->dev, "%u entries restored after sleep\n", restored);
-}
-EXPORT_SYMBOL_GPL(apple_sart_restore);
 
 /*
  * A SART in a domain that a firmware-driven suspend powers off comes back empty,
@@ -572,30 +514,24 @@ EXPORT_SYMBOL_GPL(apple_sart_restore);
 static int apple_sart_suspend_late(struct device *dev)
 {
 	struct apple_sart *sart = dev_get_drvdata(dev);
-	unsigned long irqflags;
 	int i;
 
-	spin_lock_irqsave(&sart->lock, irqflags);
 	if (sart->saved_early) {
 		sart->saved_early = false;
 		sart->replay_valid = false;
 		sart->saved_valid = pm_suspend_target_state == PM_SUSPEND_MEM &&
 				    pm_suspend_via_firmware();
-		spin_unlock_irqrestore(&sart->lock, irqflags);
 		return 0;
 	}
 	sart->saved_valid = false;
 	sart->replay_valid = false;
-	if (pm_suspend_target_state != PM_SUSPEND_MEM || !pm_suspend_via_firmware()) {
-		spin_unlock_irqrestore(&sart->lock, irqflags);
+	if (pm_suspend_target_state != PM_SUSPEND_MEM || !pm_suspend_via_firmware())
 		return 0;
-	}
 
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; i++)
 		sart->ops->get_entry(sart, i, &sart->saved[i].flags,
 				     &sart->saved[i].paddr, &sart->saved[i].size);
 	sart->saved_valid = true;
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 
 	return 0;
 }
@@ -603,21 +539,16 @@ static int apple_sart_suspend_late(struct device *dev)
 static int apple_sart_resume_noirq(struct device *dev)
 {
 	struct apple_sart *sart = dev_get_drvdata(dev);
-	unsigned long irqflags;
 	unsigned int restored;
 
-	spin_lock_irqsave(&sart->lock, irqflags);
-	if (!sart->saved_valid || !pm_resume_via_firmware()) {
-		spin_unlock_irqrestore(&sart->lock, irqflags);
+	if (!sart->saved_valid || !pm_resume_via_firmware())
 		return 0;
-	}
 	sart->saved_valid = false;
 	sart->early_pending = false;
 
 	restored = apple_sart_write_saved(sart);
-	sart->replay_valid = true;
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 	dev_dbg(dev, "%u entries restored after sleep\n", restored);
+	sart->replay_valid = true;
 
 	return 0;
 }
@@ -629,15 +560,11 @@ static int apple_sart_resume_noirq(struct device *dev)
  */
 int apple_sart_replay(struct apple_sart *sart)
 {
-	unsigned long irqflags;
 	int i, bad = 0;
 
-	spin_lock_irqsave(&sart->lock, irqflags);
 	if ((sart->ops != &sart_ops_v3 && sart->ops != &sart_ops_v4) ||
-	    !sart->replay_valid) {
-		spin_unlock_irqrestore(&sart->lock, irqflags);
+	    !sart->replay_valid)
 		return -EOPNOTSUPP;
-	}
 
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; i++) {
 		phys_addr_t paddr;
@@ -660,7 +587,6 @@ int apple_sart_replay(struct apple_sart *sart)
 			 i, flags, &paddr, size, sart->saved[i].flags, &sart->saved[i].paddr,
 			 sart->saved[i].size);
 	}
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 
 	return bad;
 }
@@ -668,14 +594,10 @@ EXPORT_SYMBOL_GPL(apple_sart_replay);
 
 int apple_sart_sleep_validate(struct apple_sart *sart)
 {
-	unsigned long irqflags;
 	int i, ret = 0;
 
-	spin_lock_irqsave(&sart->lock, irqflags);
-	if (sart->ops != &sart_ops_v4 || !sart->saved_valid) {
-		spin_unlock_irqrestore(&sart->lock, irqflags);
+	if (sart->ops != &sart_ops_v4 || !sart->saved_valid)
 		return -EOPNOTSUPP;
-	}
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; i++) {
 		phys_addr_t paddr;
 		size_t size;
@@ -715,7 +637,6 @@ int apple_sart_sleep_validate(struct apple_sart *sart)
 		if (refused)
 			ret = -ESTALE;
 	}
-	spin_unlock_irqrestore(&sart->lock, irqflags);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sart_sleep_validate);

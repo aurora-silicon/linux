@@ -91,7 +91,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e11: cpu@801 {
@@ -106,7 +105,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e12: cpu@802 {
@@ -121,7 +119,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_e13: cpu@803 {
@@ -136,7 +133,6 @@
 			operating-points-v2 = <&blizzard_opp>;
 			capacity-dmips-mhz = <756>;
 			performance-domains = <&cpufreq_e_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p20: cpu@10900 {
@@ -151,7 +147,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p21: cpu@10901 {
@@ -166,7 +161,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p22: cpu@10902 {
@@ -181,7 +175,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p23: cpu@10903 {
@@ -196,7 +189,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p0_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p30: cpu@10a00 {
@@ -211,7 +203,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p31: cpu@10a01 {
@@ -226,7 +217,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p32: cpu@10a02 {
@@ -241,7 +231,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1_die1>;
-			#cooling-cells = <2>;
 		};
 
 		cpu_p33: cpu@10a03 {
@@ -256,7 +245,6 @@
 			operating-points-v2 = <&avalanche_opp>;
 			capacity-dmips-mhz = <1024>;
 			performance-domains = <&cpufreq_p1_die1>;
-			#cooling-cells = <2>;
 		};
 
 		l2_cache_3: l2-cache-3 {
@@ -340,11 +328,6 @@
 
 &ane {
 	compatible = "apple,t6022-ane";
-};
-
-/* The T6022 ADT names its CLPC clpc,t6022 (T6020 and T6021: clpc,t6020). */
-&clpc {
-	compatible = "apple,t6022-clpc", "apple,clpc";
 };
 
 &aic {

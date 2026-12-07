@@ -628,7 +628,7 @@
 		#reset-cells = <0>;
 		label = "sio_cpu";
 		power-domains = <&ps_sio>;
-		apple,sleep-wakeup-path;
+		apple,always-on;
 		status = "disabled";
 	};
 

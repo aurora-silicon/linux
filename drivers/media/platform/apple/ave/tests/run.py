@@ -109,8 +109,7 @@ def build(src, out, baseline):
                     '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                     # host.c pastes whole driver files: helpers the tests don't call are fine.
                     '-Wno-unused-function',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-fno-omit-frame-pointer',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     str(out / 'host.c'), '-o', str(out / 'ave-test')], check=True)
     return out / 'ave-test'
 
