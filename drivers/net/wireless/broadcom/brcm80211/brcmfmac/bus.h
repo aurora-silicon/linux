@@ -169,6 +169,7 @@ struct brcmf_bus_stats {
  *	MSI): there is no WoWLAN in a system sleep deeper than suspend-to-idle.
  * @wowl_deep_relay: for the sleep being entered, the platform relays the device's
  *	wake out of band, so WoWLAN stays armed in a sleep deeper than suspend-to-idle.
+ * @dark_held: cold-resume reprobe deferred across a dark wake.
  * @ops: callbacks for this bus instance.
  * @msgbuf: msgbuf protocol parameters provided by bus layer.
  * @list: member used to add this bus instance to linked list.
@@ -193,6 +194,7 @@ struct brcmf_bus {
 	bool wowl_wake;
 	bool wowl_s2idle_only;
 	bool wowl_deep_relay;
+	bool dark_held;
 	bool removing;		/* device removal in progress; quiesce async work */
 	struct mutex bus_reset_lock;
 

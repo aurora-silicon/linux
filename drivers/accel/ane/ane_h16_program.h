@@ -60,6 +60,11 @@ struct ane_h16_endpoint {
 	 * (it asserts on the first frame without one); 0 for none.
 	 */
 	u32 spill_dsid;
+	/*
+	 * MCACHE_SIZE_GET and MCACHE_DSID_SET were already sent at firmware
+	 * startup (before any user process was created): skip them at attach.
+	 */
+	bool mcache_ready;
 };
 #define ANE_H16_REPORT_MAX 0x100
 /*

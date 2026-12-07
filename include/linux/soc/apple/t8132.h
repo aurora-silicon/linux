@@ -3,6 +3,7 @@
 #define _LINUX_SOC_APPLE_T8132_H
 
 #include <linux/of.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/display.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -42,7 +43,7 @@ static inline bool apple_t8132_qualified_firmware(void)
 	const char *version;
 
 	return of_machine_is_compatible("apple,t8132") &&
-	       !of_property_read_string(of_chosen, "asahi,os-fw-version", &version) &&
+	       !aurora_chosen_read_string(of_chosen, "os-fw-version", &version) &&
 	       !strcmp(version, "26.6.2");
 }
 
@@ -184,6 +185,15 @@ static inline bool apple_t8132_usb_host_first(void)
 static inline bool apple_t8132_live_mtp(void)
 {
 	return apple_t8132_air() || of_machine_is_compatible("apple,j604");
+}
+
+/*
+ * T8132 boards with USB4/Thunderbolt host routers wired for native CIO sleep
+ * (DART clock-protection slices and ATC PHY CIO sleep hooks).
+ */
+static inline bool apple_t8132_cio_sleep(void)
+{
+	return apple_t8132_air() || of_machine_is_compatible("apple,j773g");
 }
 
 #endif

@@ -554,6 +554,7 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define GFP_KERNEL 0
 #define READ_ONCE(x) (x)
+#define noinline_for_stack __attribute__((noinline))
 
 static inline void smp_rmb(void)
 {

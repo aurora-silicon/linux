@@ -73,6 +73,7 @@
 #include <linux/panic.h>
 #include <linux/pm_domain.h>
 #include <linux/smp.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>

@@ -1569,6 +1569,37 @@ static void program_peer_afpp_test(struct kunit *test)
 }
 
 /*
+ * With mcache_ready set (MCACHE_SIZE_GET and MCACHE_DSID_SET already sent at
+ * firmware startup before any client process existed), peer_set skips them and
+ * sends only POWER_GATE, LOAD_AFPP and IPC_ENDPOINT_SET2.
+ */
+static void program_peer_mcache_ready_test(struct kunit *test)
+{
+	const struct ane_h16_endpoint e = {
+		.tx_dva = FW_MAP_DVA, .tx_size = SZ_16K,
+		.rx_dva = FW_MAP_DVA + SZ_16K, .rx_size = SZ_16K,
+		.doorbell = 0x4a1668000, .doorbell_value = 0x10,
+		.afpp_dva = FW_MAP_DVA + SZ_32K, .afpp_size = 0xc5a240,
+		.spill_dsid = 0x10,
+		.mcache_ready = true,
+	};
+	struct prog_fw *f = fw_create(test);
+	u32 mcache = 0x300000;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_set(&f->s, &e, &mcache), 0);
+	KUNIT_ASSERT_EQ(test, f->count, 3U);
+	KUNIT_EXPECT_EQ(test, f->ids[0], (u16)ANE_H16_POWER_GATE);
+	KUNIT_EXPECT_EQ(test, f->ids[1], (u16)ANE_H16_LOAD_AFPP);
+	KUNIT_EXPECT_EQ(test, f->ids[2], (u16)ANE_H16_IPC_ENDPOINT_SET2);
+	KUNIT_EXPECT_EQ(test, mcache, 0x300000U);
+	KUNIT_EXPECT_TRUE(test, f->s.peer);
+	KUNIT_ASSERT_EQ(test, ane_h16_session_peer_unset(&f->s, &e), 0);
+	KUNIT_EXPECT_FALSE(test, f->s.peer);
+	KUNIT_EXPECT_FALSE(test, f->s.quarantined);
+}
+
+/*
  * With a peer endpoint set and no request waiting, the firmware's reports
  * are still taken: each unread one holds a firmware command slot.
  */
@@ -5225,6 +5256,7 @@ static struct kunit_case program_cases[] = {
 	KUNIT_CASE(program_peer_endpoint_test),
 	KUNIT_CASE(program_peer_endpoint_refused_test),
 	KUNIT_CASE(program_peer_afpp_test),
+	KUNIT_CASE(program_peer_mcache_ready_test),
 	KUNIT_CASE(program_peer_service_reports_test),
 	KUNIT_CASE(program_peer_execute_queued_test),
 	KUNIT_CASE(program_peer_restart_test),

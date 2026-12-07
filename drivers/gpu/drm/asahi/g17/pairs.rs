@@ -133,12 +133,17 @@ pub(crate) fn overlaps(in_flight: usize) -> bool {
 }
 
 /// Folds the execution record `[start, end]` of a retired compute kick into its channel's run of
-/// consecutive heavy kicks.
+/// heavy kicks with gentle hysteresis: heavy kicks (`>= SIBLING_EXECUTION_TICKS`) increment up
+/// to `SIBLING_SUSTAINED_KICKS * 2` (4), short kicks decrement by one so an isolated clear,
+/// copy, or query helper kick between heavy dispatches does not collapse sibling fan-out, and a
+/// backwards record (`end < start`) measures nothing and resets to zero.
 pub(crate) fn heavy_run(run: u8, start: u64, end: u64) -> u8 {
-    if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {
-        run.saturating_add(1)
-    } else {
+    if end < start {
         0
+    } else if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {
+        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)
+    } else {
+        run.saturating_sub(1)
     }
 }
 
@@ -265,5 +270,37 @@ mod tests {
             render_depth_for(crate::g17::fw::m5::pool::SCENE_TABLE_ENTRIES, 2),
             RENDER_DEPTH
         );
+    }
+
+    #[test]
+    fn pair_count_follows_cluster_threshold() {
+        assert_eq!(pairs_for_clusters(1), 1);
+        assert_eq!(pairs_for_clusters(2), 1);
+        assert_eq!(pairs_for_clusters(4), MULTI_PAIRS);
+        assert_eq!(pairs_for_clusters(8), MULTI_PAIRS);
+    }
+
+    #[test]
+    fn heavy_run_hysteresis_survives_isolated_short_kicks() {
+        let heavy = SIBLING_EXECUTION_TICKS;
+        let short = SIBLING_EXECUTION_TICKS - 1;
+        let mut run = 0u8;
+        for _ in 0..6 {
+            run = heavy_run(run, 100, 100 + heavy);
+        }
+        assert_eq!(run, SIBLING_SUSTAINED_KICKS * 2);
+        // One or two isolated short helper kicks keep sustained fan-out active.
+        run = heavy_run(run, 100, 100 + short);
+        assert_eq!(run, 3);
+        assert!(sustained(run));
+        run = heavy_run(run, 100, 100 + short);
+        assert_eq!(run, 2);
+        assert!(sustained(run));
+        // A third consecutive short kick closes the gate.
+        run = heavy_run(run, 100, 100 + short);
+        assert_eq!(run, 1);
+        assert!(!sustained(run));
+        // Backwards timestamps still reset to zero.
+        assert_eq!(heavy_run(4, 9_000, 1_000), 0);
     }
 }
