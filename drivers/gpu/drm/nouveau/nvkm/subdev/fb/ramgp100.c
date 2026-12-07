@@ -1796,9 +1796,10 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 		u32 pfifo_sav;
 
 		WRITE_ONCE(gr->transitioning, true);
-		if (!gp100_ram_wait_engines_idle(device, 2000))
-			nvkm_warn(subdev,
-				  "ram: engines still busy before idle MCLK unpark\n");
+		if (!gp100_ram_wait_engines_idle(device, 2000)) {
+			WRITE_ONCE(gr->transitioning, false);
+			return -EBUSY;
+		}
 
 		if (gr->use_drampll) {
 			nvkm_wr32(device, GP100_DRAMPLL_REG, 0x98010000);
@@ -1916,6 +1917,23 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 	ret = gp100_ram_set_idle_park_locked(ram, park);
 	mutex_unlock(&gr->mclk_lock);
 	return ret;
+}
+
+void
+gp100_ram_idle_mark_busy(struct nvkm_ram *ram)
+{
+	struct gp100_ram_idle *gr;
+
+	if (!ram || !ram->gp100_idle)
+		return;
+
+	gr = ram->gp100_idle;
+	WRITE_ONCE(gr->last_active_jiffies, jiffies);
+	/*
+	 * Pairs with smp_mb() in gp100_ram_set_idle_park_locked(): publish
+	 * kernel/userspace DMA activity so idle park sees the updated timestamp.
+	 */
+	smp_mb();
 }
 
 void

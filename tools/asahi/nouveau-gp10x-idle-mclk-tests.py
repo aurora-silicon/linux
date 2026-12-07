@@ -57,6 +57,11 @@ def build_source(mutation: str | None) -> str:
         new = "if ((pinned && 0) || disp_active || !at_min_freq ||"
         assert old in df_step, "mutation target missing"
         df_step = df_step.replace(old, new, 1)
+    elif mutation == "unpark-while-busy":
+        old = "if (!gp100_ram_wait_engines_idle(device, 2000)) {"
+        new = "if (0 && !gp100_ram_wait_engines_idle(device, 2000)) {"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -448,13 +453,27 @@ static void test_park_unpark_transitions(void)
 	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	mock_jiffies += 3000;
 
-	/* Explicit park + unpark cycle succeeds */
+	/* Explicit park + busy-engine refusal on unpark (must NOT touch FB/PLL) */
 	assert(gp100_ram_set_idle_park(&ram, true) == 0);
+	assert(gp100_ram_is_idle_parked(&ram) == true);
+	dev.hw.engine_status[2] = GP100_PFIFO_ENGINE_BUSY;
+	assert(gp100_ram_set_idle_park(&ram, false) == -EBUSY);
+	assert(gp100_ram_is_idle_parked(&ram) == true);
+	assert(dev.hw.mclk_mhz == 403);
+	assert(dev.hw.fb_pause_sets == 3 && dev.hw.drampll_switches == 1);
+	dev.hw.engine_status[2] = 0;
+
+	/* Retry unpark once engines go idle -> succeeds */
 	assert(gp100_ram_set_idle_park(&ram, false) == 0);
 	assert(gr.parked == false);
 	assert(dev.hw.mclk_mhz == 3337);
 	assert(dev.hw.fb_pause_sets == 4 && dev.hw.fb_pause_clrs == 4);
 	assert(dev.hw.drampll_switches == 2);
+
+	/* Lockless mark_busy (kernel fence emit) extends quiet window */
+	gp100_ram_idle_mark_busy(&ram);
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	mock_jiffies += 3000;
 
 	/* Unpark failure rolls back cleanly and disables future idle park */
 	assert(gp100_ram_set_idle_park(&ram, true) == 0);
