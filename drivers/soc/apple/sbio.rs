@@ -2116,7 +2116,7 @@ impl SepData {
     /// Brings the sensor up as Touch ID is activated. Returns whether the
     /// attach fell short and a late retry should follow.
     fn attach_bringup(&self) -> bool {
-        if !self.profile.nonce_session && !sensor::is_bound() {
+        if !sensor::is_bound() {
             dev_warn_ratelimited!(
                 self.dev,
                 "sbio: no sensor bound at attach; catacomb restore ran but capture is unavailable\n"
