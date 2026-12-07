@@ -109,7 +109,7 @@ struct brcmf_if { struct brcmf_pub *drvr; struct brcmf_cfg80211_vif *vif; struct
 struct brcmf_ps_nap { struct delayed_work work; struct mutex lock; unsigned long frames;
 		      unsigned long stamp; u32 applied_ret_ms; u32 applied_bcn_ret_ms;
 		      u8 applied_dtim; u8 idle_ticks; bool dtim_unsupported;
-		      bool armed; bool up; };
+		      bool dtim_prd_valid; bool armed; bool up; };
 struct wiphy { struct brcmf_cfg80211_info *cfg; };
 struct brcmf_cfg80211_wowl { bool active, lpas, nd_enabled; int pre_pmmode; };
 struct brcmf_cfg80211_info { struct wiphy *wiphy; struct brcmf_pub *pub; bool pwr_save;
@@ -132,7 +132,7 @@ static bool check_vif_up(struct brcmf_cfg80211_vif *v)
 
 /* Firmware model. */
 static int fw_pm = -1, fw_pm2 = 200, fw_dtim = 1, fw_bcn_ret = 50, fw_rxchain = -1;
-static int fw_writes, fw_dtim_queries, fw_fail, fw_bad;
+static int fw_writes, fw_dtim_queries, fw_fail, fw_dtim_fail, fw_bcn_ret_fail, fw_bad;
 static u32 fw_ap_dtim_prd = 1;
 static bool in_teardown;
 static s32 brcmf_fil_iovar_int_get(struct brcmf_if *ifp, const char *name, s32 *v)
@@ -149,11 +149,20 @@ static s32 brcmf_fil_iovar_int_set(struct brcmf_if *ifp, const char *name, u32 v
 	(void)ifp;
 	if (in_teardown)
 		fw_bad++;
+	if (!strcmp(name, "bcn_li_bcn")) {
+		if (fw_dtim_fail)
+			return fw_dtim_fail;
+		return 0;
+	}
 	if (!strcmp(name, "bcn_li_dtim")) {
+		if (fw_dtim_fail)
+			return fw_dtim_fail;
 		fw_dtim = v;
 		return 0;
 	}
 	if (!strcmp(name, "pm2_bcn_sleep_ret")) {
+		if (fw_bcn_ret_fail)
+			return fw_bcn_ret_fail;
 		fw_bcn_ret = v;
 		return 0;
 	}
@@ -258,7 +267,8 @@ static void setup(void)
 	mutex_init(&cfg.ps_nap.lock); mutex_init(&cfg.usr_sync);
 	nap_lock = &cfg.ps_nap.lock; nap_seen = &cfg.ps_nap;
 	fw_pm = -1; fw_pm2 = 200; fw_dtim = 1; fw_bcn_ret = 50; fw_rxchain = -1;
-	fw_writes = 0; fw_dtim_queries = 0; fw_fail = 0; fw_bad = 0; fw_ap_dtim_prd = 1;
+	fw_writes = 0; fw_dtim_queries = 0; fw_fail = 0; fw_dtim_fail = 0;
+	fw_bcn_ret_fail = 0; fw_bad = 0; fw_ap_dtim_prd = 1;
 	CHECK(brcmf_cfg80211_up(&ndev) == 0);
 }
 
@@ -388,6 +398,51 @@ int main(void)
 	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
 	CHECK(!cfg.ps_nap.armed && fw_rxchain == 0);
 
+	/* Transient -EIO restoring DTIM on down is retried on up after power_save off. */
+	setup();
+	vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;
+	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+		run_work(&cfg.ps_nap.work);
+	CHECK(fw_dtim == BRCMF_PS_NAP_IDLE_DTIM && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_MS);
+	fw_dtim_fail = -EIO;
+	CHECK(brcmf_cfg80211_down(&ndev) == 0);
+	CHECK(!cfg.ps_nap.dtim_unsupported && cfg.ps_nap.applied_dtim == BRCMF_PS_NAP_IDLE_DTIM);
+	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, false, -1) == 0);
+	fw_dtim_fail = 0;
+	CHECK(brcmf_cfg80211_up(&ndev) == 0);
+	CHECK(fw_dtim == 1 && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+	CHECK(cfg.ps_nap.applied_dtim == 1 &&
+	      cfg.ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+
+	/* Failed pm2_bcn_sleep_ret write is not cached and retries on next idle tick. */
+	setup();
+	vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;
+	fw_ap_dtim_prd = 3;
+	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
+	fw_bcn_ret_fail = -EIO;
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+		run_work(&cfg.ps_nap.work);
+	CHECK(fw_dtim == 1 && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+	CHECK(cfg.ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+	fw_bcn_ret_fail = 0;
+	run_work(&cfg.ps_nap.work);
+	CHECK(fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_MS &&
+	      cfg.ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS);
+
+	/* Firmware roam while CONNECTED invalidates cached AP DTIM and re-caps listen interval. */
+	setup();
+	vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;
+	fw_ap_dtim_prd = 1;
+	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+		run_work(&cfg.ps_nap.work);
+	CHECK(fw_dtim == BRCMF_PS_NAP_IDLE_DTIM && fw_dtim_queries == 1);
+	fw_ap_dtim_prd = 3;
+	brcmf_ps_nap_roamed(&cfg);
+	run_work(&cfg.ps_nap.work);
+	CHECK(fw_dtim_queries == 2 && fw_dtim == 1 && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_MS);
+
 	CHECK(fw_bad == 0 && !cfg.ps_nap.lock.held);
 	printf("brcmf ps nap: all cases passed (%d up, %d down, %d cancels)\n", ups, downs, cancels);
 	return 0;
@@ -424,7 +479,7 @@ def main():
         'BRCMF_PS_NAP_IDLE_FPS', 'BRCMF_PS_NAP_BUSY_TIMEOUT_MS',
         'BRCMF_PS_NAP_DEEP_TIMEOUT_MS', 'BRCMF_PS_NAP_BCN_RET_MS',
         'BRCMF_PS_NAP_BCN_RET_DEFAULT_MS', 'BRCMF_PS_NAP_SAMPLE_MS'))
-    names = ['brcmf_ps_nap_set_dtim', 'brcmf_ps_nap_start',
+    names = ['brcmf_ps_nap_set_dtim', 'brcmf_ps_nap_roamed', 'brcmf_ps_nap_start',
              'brcmf_ps_nap_resync', 'brcmf_ps_nap_stop',
              'brcmf_ps_nap_work', 'brcmf_set_rxchain_pwrsave',
              'brcmf_cfg80211_set_power_mgmt',

@@ -3659,17 +3659,35 @@ static void brcmf_ps_nap_set_dtim(struct brcmf_cfg80211_info *cfg,
 	if (!err)
 		err = brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", dtim);
 	if (err) {
-		brcmf_dbg(INFO, "adaptive bcn_li_dtim=%u unsupported (%d), disabling\n",
-			  dtim, err);
-		cfg->ps_nap.dtim_unsupported = true;
-		cfg->ps_nap.applied_dtim = 1;
-		cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		if (err == -EBADE || err == -EOPNOTSUPP || err == -EINVAL) {
+			brcmf_dbg(INFO,
+				  "adaptive bcn_li_dtim=%u unsupported (%d), disabling\n",
+				  dtim, err);
+			cfg->ps_nap.dtim_unsupported = true;
+		} else {
+			brcmf_dbg(INFO,
+				  "adaptive bcn_li_dtim=%u failed (%d), will retry\n",
+				  dtim, err);
+		}
 		return;
 	}
-
-	brcmf_fil_iovar_int_set(ifp, "pm2_bcn_sleep_ret", bcn_ret);
 	cfg->ps_nap.applied_dtim = dtim;
+
+	err = brcmf_fil_iovar_int_set(ifp, "pm2_bcn_sleep_ret", bcn_ret);
+	if (err) {
+		brcmf_dbg(INFO,
+			  "adaptive pm2_bcn_sleep_ret=%u failed (%d), will retry\n",
+			  bcn_ret, err);
+		return;
+	}
 	cfg->ps_nap.applied_bcn_ret_ms = bcn_ret;
+}
+
+static void brcmf_ps_nap_roamed(struct brcmf_cfg80211_info *cfg)
+{
+	mutex_lock(&cfg->ps_nap.lock);
+	cfg->ps_nap.dtim_prd_valid = false;
+	mutex_unlock(&cfg->ps_nap.lock);
 }
 
 /* Call with ps_nap.lock held. */
@@ -3695,6 +3713,7 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
 		return;
 
 	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
 	brcmf_ps_nap_set_dtim(cfg, ifp, 1, BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
 	if (brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
 				    BRCMF_PS_NAP_TIMEOUT_MS)) {
@@ -3726,6 +3745,7 @@ static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
 	else
 		cfg->ps_nap.up = false;
 	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
 	mutex_unlock(&cfg->ps_nap.lock);
 	/* The work rechecks armed and up under the lock and does not requeue. */
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
@@ -3775,12 +3795,15 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		cfg->ps_nap.idle_ticks = 0;
 	}
 
+	bool queried_dtim = false;
+
 	if (cfg->ps_nap.idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS) {
 		want_ret = BRCMF_PS_NAP_DEEP_TIMEOUT_MS;
 		if (!cfg->ps_nap.dtim_unsupported &&
 		    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
 			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
-			if (cfg->ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS) {
+			if (cfg->ps_nap.dtim_prd_valid &&
+			    cfg->ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS) {
 				want_dtim = cfg->ps_nap.applied_dtim;
 			} else {
 				u32 dtim_prd = 1;
@@ -3792,20 +3815,25 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 							  6 / (int)dtim_prd);
 				else
 					want_dtim = 1;
+				queried_dtim = true;
 			}
 		} else {
+			cfg->ps_nap.dtim_prd_valid = false;
 			want_dtim = 1;
 			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
 		}
 	} else if (fps <= BRCMF_PS_NAP_BUSY_FPS) {
+		cfg->ps_nap.dtim_prd_valid = false;
 		want_ret = BRCMF_PS_NAP_TIMEOUT_MS;
 		want_dtim = 1;
 		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
 	} else if (fps <= BRCMF_PS_NAP_BULK_FPS) {
+		cfg->ps_nap.dtim_prd_valid = false;
 		want_ret = BRCMF_PS_NAP_BUSY_TIMEOUT_MS;
 		want_dtim = 1;
 		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
 	} else {
+		cfg->ps_nap.dtim_prd_valid = false;
 		want_ret = BRCMF_PS_MAX_TIMEOUT_MS;
 		want_dtim = 1;
 		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
@@ -3814,6 +3842,10 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 	if (want_dtim != cfg->ps_nap.applied_dtim ||
 	    want_bcn_ret != cfg->ps_nap.applied_bcn_ret_ms)
 		brcmf_ps_nap_set_dtim(cfg, ifp, want_dtim, want_bcn_ret);
+
+	if (queried_dtim && cfg->ps_nap.applied_dtim == want_dtim &&
+	    cfg->ps_nap.applied_bcn_ret_ms == want_bcn_ret)
+		cfg->ps_nap.dtim_prd_valid = true;
 
 	if (want_ret != cfg->ps_nap.applied_ret_ms &&
 	    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret", want_ret))
@@ -3872,9 +3904,12 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 			mutex_lock(&cfg->ps_nap.lock);
 			cfg->ps_nap.armed = true;
 			cfg->ps_nap.applied_ret_ms = 0;
-			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
-			cfg->ps_nap.applied_dtim = 1;
+			if (!cfg->ps_nap.applied_bcn_ret_ms)
+				cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+			if (!cfg->ps_nap.applied_dtim)
+				cfg->ps_nap.applied_dtim = 1;
 			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.dtim_prd_valid = false;
 			mutex_unlock(&cfg->ps_nap.lock);
 		}
 		brcmf_dbg(INFO, "Device is not ready, storing the value in cfg_info struct\n");
@@ -3911,9 +3946,12 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	} else if (nap) {
 		mutex_lock(&cfg->ps_nap.lock);
 		cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
-		cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
-		cfg->ps_nap.applied_dtim = 1;
+		if (!cfg->ps_nap.applied_bcn_ret_ms)
+			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		if (!cfg->ps_nap.applied_dtim)
+			cfg->ps_nap.applied_dtim = 1;
 		cfg->ps_nap.idle_ticks = 0;
+		cfg->ps_nap.dtim_prd_valid = false;
 		cfg->ps_nap.armed = true;
 		/* Going down already stopped the sampler: leave it to up. */
 		if (cfg->ps_nap.up)
@@ -8008,6 +8046,8 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	brcmf_get_assoc_ies(cfg, ifp);
 	memcpy(profile->bssid, e->addr, ETH_ALEN);
 	brcmf_update_bss_info(cfg, ifp);
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_roamed(cfg);
 
 	buf = kzalloc(WL_BSS_INFO_MAX, GFP_KERNEL);
 	if (buf == NULL) {
