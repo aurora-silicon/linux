@@ -1756,6 +1756,13 @@ static ssize_t cutout_geometry_show(struct device *kdev, struct device_attribute
 }
 static DEVICE_ATTR_RO(cutout_geometry);
 
+static ssize_t camera_above_active_area_show(struct device *kdev,
+					     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+static DEVICE_ATTR_RO(camera_above_active_area);
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
@@ -1771,9 +1778,16 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_notch;
 	}
+	if (dcp && dcp->camera_above_active_area) {
+		ret = device_create_file(connector->kdev, &dev_attr_camera_above_active_area);
+		if (ret)
+			goto remove_cutout;
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
 	if (!ret)
 		return 0;
+	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+remove_cutout:
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 remove_notch:
 	device_remove_file(connector->kdev, &dev_attr_notch);
@@ -1784,6 +1798,7 @@ static void apple_connector_early_unregister(struct drm_connector *connector)
 {
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
 	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);
 }

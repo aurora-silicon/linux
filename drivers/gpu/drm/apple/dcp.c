@@ -8197,6 +8197,8 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 {
 	of_property_read_u32(dcp->dev->of_node, "apple,notch-height", &dcp->notch_rows);
 	dcp->notch_rows = min_t(u32, dcp->notch_rows, MAX_NOTCH_HEIGHT);
+	dcp->camera_above_active_area = !dcp->notch_rows &&
+		of_property_read_bool(dcp->dev->of_node, "apple,panel-camera-above-active-area");
 	if (of_property_count_u32_elems(dcp->dev->of_node, "apple,panel-cutout") == 8) {
 		u32 cells[8];
 

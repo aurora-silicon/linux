@@ -15,3 +15,11 @@ Description:
 		The notch_rows field is the number of rows omitted when the
 		panel uses its notch-free timing. The coordinates are always
 		in the full-panel coordinate space.
+
+What:		/sys/class/drm/cardN-eDP-M/camera_above_active_area
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Present and reads 1 when the panel describes a built-in camera
+		in the bezel above the active pixels and has no cutout. An
+		absent file means the connector does not describe such a camera.
