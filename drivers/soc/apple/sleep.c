@@ -8129,6 +8129,10 @@ void apple_sleep_s2idle_arm_ans(struct device *dev, bool armed)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_s2idle_arm_ans);
 
+/* LAB (linux#4226, not for merge): see include/linux/soc/apple/sleep.h */
+int (*apple_sleep_lab_pcie_snap)(u8 *buf, int len);
+EXPORT_SYMBOL_GPL(apple_sleep_lab_pcie_snap);
+
 bool apple_sleep_s2idle_ans_armed(void)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);

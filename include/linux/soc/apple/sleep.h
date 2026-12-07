@@ -389,6 +389,13 @@ bool apple_sleep_s2idle_ans_armed(void);
 void apple_sleep_s2idle_pcie_ready(bool ready);
 bool apple_sleep_s2idle_apcie_lowered(void);
 bool apple_sleep_s2idle_ans_failed(void);
+
+/*
+ * LAB (linux#4226, not for merge): pcie-apple's T8112 per-port register snapshot, set by
+ * pcie_apple.lab_t8112_log/lab_t8112_down for one sleep and called by the T8112 commit at
+ * its start (one CPU, interrupts off: read-only MMIO, no locks). Fills @buf, returns bytes.
+ */
+extern int (*apple_sleep_lab_pcie_snap)(u8 *buf, int len);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }

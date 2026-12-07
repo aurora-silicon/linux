@@ -297,7 +297,8 @@ static void t8112_lab_dump_start(struct apple_sleep *s)
 	int i;
 
 	t8112_lab_pmu(s, 0x8600, 0);
-	for (i = 0; i < all->count && at < 0x86fe; i++) {
+	/* 0x86a0.. is lab_pcie's (t8112_lab_pcie_write()) */
+	for (i = 0; i < all->count && at < 0x86a0; i++) {
 		u32 v = s->ps_commit[i];
 
 		if (!FIELD_GET(PS_ACTUAL, v))
@@ -308,6 +309,34 @@ static void t8112_lab_dump_start(struct apple_sleep *s)
 	}
 	t8112_lab_pmu(s, 0x8601, n);
 	t8112_lab_pmu(s, 0x8600, 0x5b);
+}
+
+/*
+ * LAB (linux#4226): pcie-apple's per-port snapshot (pcie_apple.lab_t8112_log/down) at the
+ * commit start, read only with apcie and apcie_gp at full power, into PMU scratch
+ * 0x86a0 = 0x5d, 0x86a1 = byte count n, 0x86a2.. = the n bytes (format in pcie-apple.c,
+ * apple_pcie_lab_snap()). 0x86a0 = 0x5e, 0x86a1 = apcie_gp word low byte: not read.
+ */
+static void t8112_lab_pcie_write(struct apple_sleep *s)
+{
+	int (*snap)(u8 *buf, int len) = READ_ONCE(apple_sleep_lab_pcie_snap);
+	u8 b[94];
+	int i, n;
+
+	if (!snap)
+		return;
+	t8112_lab_pmu(s, 0x86a0, 0);
+	if (!sleep_ps_full(s, T8112_PS_APCIE) || !sleep_ps_full(s, T8112_PS_APCIE_GP)) {
+		t8112_lab_pmu(s, 0x86a1, readl(s->ps + T8112_PS_APCIE_GP) & 0xff);
+		t8112_lab_pmu(s, 0x86a0, 0x5e);
+		return;
+	}
+	n = snap(b, sizeof(b));
+	n = clamp(n, 0, (int)sizeof(b));
+	for (i = 0; i < n; i++)
+		t8112_lab_pmu(s, 0x86a2 + i, b[i]);
+	t8112_lab_pmu(s, 0x86a1, n);
+	t8112_lab_pmu(s, 0x86a0, 0x5d);
 }
 
 static void t8112_lab_dump_ps(struct apple_sleep *s)
@@ -836,6 +865,7 @@ static void t8112_sleep_commit_regs(struct apple_sleep *s)
 	sleep_ps_save(s);
 	if (t8112_lab_dump)
 		t8112_lab_dump_start(s);
+	t8112_lab_pcie_write(s);
 	if (t8112_lab_mcc)
 		t8112_lab_snap_dcs(s, &t8112_lab_mccsnap[0]);
 

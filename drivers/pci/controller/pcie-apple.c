@@ -49,6 +49,7 @@
 #include <linux/soc/apple/t8132.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/suspend.h>
+#include <linux/unaligned.h>
 #include <linux/blkdev.h>
 
 #include "../pci.h"
@@ -8069,6 +8070,285 @@ static int apple_pcie_check_adopted_s2idle(struct apple_pcie *pcie)
 	return error;
 }
 
+/*
+ * LAB (linux#4226, not for merge): the T8112 (M2) host's root ports around a deep sleep.
+ *
+ * pcie_apple.lab_t8112_log=1 logs every port's clock, link, reset and lane-clock registers
+ * in suspend_noirq (and again after the lever below), and in resume_noirq, and lets the T8112
+ * commit store the same registers at its start in PMU scratch (apple_pcie_lab_snap()).
+ *
+ * pcie_apple.lab_t8112_down=1|2 (implies the log) changes, in suspend_noirq, the ports whose
+ * link is down or whose functions have no driver: 1 = port clock gating allowed (APPCLK and
+ * REFCLK CGDIS cleared) and the lane's reference clock request dropped (PORT_REFCLK_EN,
+ * PHY_LANE_CFG REFCLKEN, REFCLK1REQ and REFCLK0REQ cleared); 2 = before that, PME_Turn_Off
+ * and a wait for L2 if the link is up, then PERST# asserted (GPIO and PORT_PERST). A sleep
+ * that does not commit gets every register back in resume_noirq; after a commit the existing
+ * S2R path is left alone (the block was powered down) and the ports are only logged.
+ * A probe, not a fix: it says nothing about which of these the hardware needs.
+ */
+static int lab_t8112_down;
+module_param(lab_t8112_down, int, 0644);
+MODULE_PARM_DESC(lab_t8112_down, "LAB linux#4226: T8112 unused root ports in suspend_noirq: 1 clock gating + refclk request off, 2 also L2 + PERST#");
+static bool lab_t8112_log;
+module_param(lab_t8112_log, bool, 0644);
+MODULE_PARM_DESC(lab_t8112_log, "LAB linux#4226: log the T8112 root port registers around a sleep");
+
+#define LAB_T8112_PORTS	3
+
+static struct {
+	struct apple_pcie *pcie;
+	int lever;
+	u8 applied;	/* ports the lever changed */
+	u8 perst;	/* ports whose PERST# it asserted */
+	u8 l2;		/* ports it sent PME_Turn_Off on */
+	u32 appclk[LAB_T8112_PORTS], refclk[LAB_T8112_PORTS], lane[LAB_T8112_PORTS];
+	u32 perst_reg[LAB_T8112_PORTS];
+} apple_pcie_lab;
+
+static bool apple_pcie_lab_t8112(struct apple_pcie *pcie)
+{
+	return pcie->hw == &t8103_hw && of_device_is_compatible(pcie->dev->of_node, "apple,t8112-pcie");
+}
+
+static int apple_pcie_lab_has_driver(struct pci_dev *pdev, void *data)
+{
+	if (pdev->driver)
+		*(bool *)data = true;
+	return 0;
+}
+
+/* No function below the root port has a driver (or there is no function). */
+static bool apple_pcie_lab_port_unused(struct apple_pcie *pcie, struct apple_pcie_port *port)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct pci_dev *root;
+	bool bound = false;
+
+	if (!bridge || !bridge->bus)
+		return true;
+	list_for_each_entry(root, &bridge->bus->devices, bus_list) {
+		if (PCI_SLOT(root->devfn) != port->idx || !root->subordinate)
+			continue;
+		pci_walk_bus(root->subordinate, apple_pcie_lab_has_driver, &bound);
+	}
+	return !bound;
+}
+
+static int apple_pcie_lab_perst_gpio(struct apple_pcie_port *port)
+{
+	return port->perst_gpio ? gpiod_get_value_cansleep(port->perst_gpio) : -1;
+}
+
+static void apple_pcie_lab_log(struct apple_pcie *pcie, const char *when)
+{
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		bool lever = port->idx < LAB_T8112_PORTS && (apple_pcie_lab.applied & BIT(port->idx));
+
+		dev_info(pcie->dev,
+			 "LAB T8112 %s port %d: APPCLK %#x STATUS %#x REFCLK %#x PERST %#x PERST#gpio %d LANE_CFG %#x LINKSTS %#x LTSSMCTL %#x INTSTAT %#x%s\n",
+			 when, port->idx, readl(port->base + PORT_APPCLK),
+			 readl(port->base + PORT_STATUS), readl(port->base + PORT_REFCLK),
+			 readl(port->base + PORT_PERST), apple_pcie_lab_perst_gpio(port),
+			 port->phy ? readl(port->phy + PHY_LANE_CFG) : ~0U,
+			 lever ? ~0U : readl(port->base + PORT_LINKSTS),
+			 lever ? ~0U : readl(port->base + PORT_LTSSMCTL),
+			 lever ? ~0U : readl(port->base + PORT_INTSTAT),
+			 lever ? " (lever applied: link registers not read)" :
+			 apple_pcie_lab_port_unused(pcie, port) ? " (no driver below)" : "");
+	}
+}
+
+/*
+ * Called by the T8112 commit at its start. Format: lever, applied mask, PERST#-asserted
+ * mask, L2 mask, then per port 0..2: APPCLK STATUS REFCLK PERST LANE_CFG LINKSTS LTSSMCTL
+ * (u32 LE; 0xffffffff = absent port, or a link register not read on a port the lever changed).
+ */
+static int apple_pcie_lab_snap(u8 *buf, int len)
+{
+	struct apple_pcie *pcie = READ_ONCE(apple_pcie_lab.pcie);
+	struct apple_pcie_port *port;
+	int n = 4 + LAB_T8112_PORTS * 28, i;
+
+	if (!pcie || len < n)
+		return 0;
+	memset(buf, 0xff, n);
+	buf[0] = apple_pcie_lab.lever;
+	buf[1] = apple_pcie_lab.applied;
+	buf[2] = apple_pcie_lab.perst;
+	buf[3] = apple_pcie_lab.l2;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		bool lever = apple_pcie_lab.applied & BIT(port->idx);
+		u32 w[7];
+
+		if (port->idx >= LAB_T8112_PORTS)
+			continue;
+		w[0] = readl(port->base + PORT_APPCLK);
+		w[1] = readl(port->base + PORT_STATUS);
+		w[2] = readl(port->base + PORT_REFCLK);
+		w[3] = readl(port->base + PORT_PERST);
+		w[4] = port->phy ? readl(port->phy + PHY_LANE_CFG) : ~0U;
+		w[5] = lever ? ~0U : readl(port->base + PORT_LINKSTS);
+		w[6] = lever ? ~0U : readl(port->base + PORT_LTSSMCTL);
+		for (i = 0; i < 7; i++)
+			put_unaligned_le32(w[i], buf + 4 + port->idx * 28 + 4 * i);
+	}
+	return n;
+}
+
+static void apple_pcie_lab_port_down(struct apple_pcie *pcie, struct apple_pcie_port *port,
+				     int lever)
+{
+	void __iomem *lane = port->phy + PHY_LANE_CFG;
+	bool up = readl(port->base + PORT_LINKSTS) & PORT_LINKSTS_UP;
+	int i = port->idx;
+	u32 stat;
+
+	apple_pcie_lab.appclk[i] = readl(port->base + PORT_APPCLK);
+	apple_pcie_lab.refclk[i] = readl(port->base + PORT_REFCLK);
+	apple_pcie_lab.lane[i] = readl(lane);
+	apple_pcie_lab.perst_reg[i] = readl(port->base + PORT_PERST);
+
+	if (lever >= 2) {
+		if (up) {
+			/* As apple_pcie_t6050_port_l2(): gate off, PME_Turn_Off, then L2 */
+			rmw_set(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
+			writel(PORT_PME_TURN_OFF_SEND | PORT_PME_TURN_OFF_BIT4,
+			       port->base + PORT_PME_TURN_OFF);
+			if (readl_poll_timeout(port->base + PORT_PME_TURN_OFF, stat,
+					       !(stat & PORT_PME_TURN_OFF_SEND), 10, 500000))
+				dev_warn(pcie->dev, "LAB T8112 port %d: PME_Turn_Off not sent (%#x)\n",
+					 i, stat);
+			if (readl_poll_timeout(port->base + PORT_LINKSTS, stat,
+					       stat & PORT_LINKSTS_L2, 10, 500000))
+				dev_warn(pcie->dev, "LAB T8112 port %d: no L2 (LINKSTS %#x)\n",
+					 i, stat);
+			apple_pcie_lab.l2 |= BIT(i);
+		}
+		/* PERST# asserted, then Tperst-clk before the clock goes */
+		rmw_clear(PORT_PERST_OFF, port->base + PORT_PERST);
+		if (port->perst_gpio)
+			gpiod_set_value_cansleep(port->perst_gpio, 1);
+		for (u32 a = 0; a < port->num_aux_resets; a++)
+			gpiod_set_value_cansleep(port->aux_reset_gpios[a], 1);
+		apple_pcie_lab.perst |= BIT(i);
+		usleep_range(100, 200);
+	}
+
+	rmw_clear(PORT_REFCLK_EN, port->base + PORT_REFCLK);
+	rmw_clear(PHY_LANE_CFG_REFCLKEN, lane);
+	rmw_clear(PHY_LANE_CFG_REFCLK1REQ, lane);
+	if (readl_poll_timeout(lane, stat, !(stat & PHY_LANE_CFG_REFCLK1ACK), 10, 5000))
+		dev_warn(pcie->dev, "LAB T8112 port %d: REFCLK1ACK still set (%#x)\n", i, stat);
+	rmw_clear(PHY_LANE_CFG_REFCLK0REQ, lane);
+	if (readl_poll_timeout(lane, stat, !(stat & PHY_LANE_CFG_REFCLK0ACK), 10, 5000))
+		dev_warn(pcie->dev, "LAB T8112 port %d: REFCLK0ACK still set (%#x)\n", i, stat);
+	rmw_clear(PORT_REFCLK_CGDIS, port->base + PORT_REFCLK);
+	rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
+	apple_pcie_lab.applied |= BIT(i);
+	dev_info(pcie->dev, "LAB T8112 port %d: lever %d applied (link %s)\n", i, lever,
+		 up ? "up" : "down");
+}
+
+/* A sleep that did not commit: the port as it was before the lever. */
+static void apple_pcie_lab_port_restore(struct apple_pcie *pcie, struct apple_pcie_port *port)
+{
+	void __iomem *lane = port->phy + PHY_LANE_CFG;
+	int i = port->idx, ret;
+	u32 stat;
+
+	rmw_set(PHY_LANE_CFG_REFCLK0REQ, lane);
+	ret = readl_poll_timeout(lane, stat, stat & PHY_LANE_CFG_REFCLK0ACK, 10, 50000);
+	if (!ret) {
+		rmw_set(PHY_LANE_CFG_REFCLK1REQ, lane);
+		ret = readl_poll_timeout(lane, stat, stat & PHY_LANE_CFG_REFCLK1ACK, 10, 50000);
+	}
+	if (ret)
+		dev_warn(pcie->dev, "LAB T8112 port %d: refclk ack not back (%#x)\n", i, stat);
+	writel(apple_pcie_lab.lane[i], lane);
+	writel(apple_pcie_lab.refclk[i], port->base + PORT_REFCLK);
+
+	if (apple_pcie_lab.perst & BIT(i)) {
+		usleep_range(100, 200);
+		writel(apple_pcie_lab.perst_reg[i], port->base + PORT_PERST);
+		if (apple_pcie_lab.perst_reg[i] & PORT_PERST_OFF) {
+			if (port->perst_gpio)
+				gpiod_set_value_cansleep(port->perst_gpio, 0);
+			for (u32 a = 0; a < port->num_aux_resets; a++)
+				gpiod_set_value_cansleep(port->aux_reset_gpios[a], 0);
+		}
+		msleep(100);
+	}
+	writel(apple_pcie_lab.appclk[i], port->base + PORT_APPCLK);
+
+	if (apple_pcie_lab.l2 & BIT(i)) {
+		/* The link went to L2 and through PERST#: train it again */
+		readl_poll_timeout(port->base + PORT_STATUS, stat, stat & PORT_STATUS_READY,
+				   100, 250000);
+		writel(PORT_LTSSMCTL_START, port->base + PORT_LTSSMCTL);
+		ret = readl_poll_timeout(port->base + PORT_LINKSTS, stat,
+					 stat & PORT_LINKSTS_UP, 100, 500000);
+		dev_info(pcie->dev, "LAB T8112 port %d: link %s after the restore (LINKSTS %#x)\n",
+			 i, ret ? "NOT back" : "back", stat);
+		if (!ret)
+			writel(BIT(PORT_INT_LINK_UP) | BIT(PORT_INT_LINK_DOWN),
+			       port->base + PORT_INTSTAT);
+	}
+}
+
+static void apple_pcie_lab_suspend(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+	int lever = clamp(READ_ONCE(lab_t8112_down), 0, 2);
+
+	if ((!lever && !READ_ONCE(lab_t8112_log)) || !apple_pcie_lab_t8112(pcie) ||
+	    !pm_suspend_via_firmware())
+		return;
+	memset(&apple_pcie_lab, 0, sizeof(apple_pcie_lab));
+	apple_pcie_lab.lever = lever;
+	apple_pcie_lab_log(pcie, "suspend_noirq");
+	if (lever) {
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (port->idx >= LAB_T8112_PORTS || !port->phy)
+				continue;
+			if ((readl(port->base + PORT_LINKSTS) & PORT_LINKSTS_UP) &&
+			    !apple_pcie_lab_port_unused(pcie, port))
+				continue;
+			apple_pcie_lab_port_down(pcie, port, lever);
+		}
+		apple_pcie_lab_log(pcie, "after-lever");
+	}
+	WRITE_ONCE(apple_pcie_lab.pcie, pcie);
+	WRITE_ONCE(apple_sleep_lab_pcie_snap, apple_pcie_lab_snap);
+}
+
+static void apple_pcie_lab_resume(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	if (READ_ONCE(apple_pcie_lab.pcie) != pcie)
+		return;
+	WRITE_ONCE(apple_sleep_lab_pcie_snap, NULL);
+	WRITE_ONCE(apple_pcie_lab.pcie, NULL);
+	apple_pcie_lab_log(pcie, pm_resume_via_firmware() ? "resume_noirq(committed)" :
+			   "resume_noirq(not committed)");
+	if (!apple_pcie_lab.applied)
+		return;
+	if (pm_resume_via_firmware()) {
+		/* Powered down with the block: the S2R path sets up again what was up */
+		dev_info(pcie->dev, "LAB T8112: committed sleep, lever ports %#x left to S2R\n",
+			 apple_pcie_lab.applied);
+		apple_pcie_lab.applied = 0;
+		return;
+	}
+	list_for_each_entry(port, &pcie->ports, entry)
+		if (port->idx < LAB_T8112_PORTS && (apple_pcie_lab.applied & BIT(port->idx)))
+			apple_pcie_lab_port_restore(pcie, port);
+	apple_pcie_lab.applied = 0;
+	apple_pcie_lab_log(pcie, "after-restore");
+}
+
 static int apple_pcie_suspend_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
@@ -8155,8 +8435,14 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 		 * here would leave the controller unprogrammed with no wake
 		 * sequence to reinitialize it. A real commit powers it down.
 		 */
-		if ((pm_suspend_no_platform() || s2r_reinit) && pcie->num_pds)
-			return apple_pcie_hold_domains(pcie);
+		if ((pm_suspend_no_platform() || s2r_reinit) && pcie->num_pds) {
+			int ret = apple_pcie_hold_domains(pcie);
+
+			if (!ret)
+				apple_pcie_lab_suspend(pcie);
+			return ret;
+		}
+		apple_pcie_lab_suspend(pcie);
 		return 0;
 	}
 	pcie->reset_on_resume = false;
@@ -8650,6 +8936,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 
 	/* The domain's hold for the sleep ends first, whatever follows. */
 	apple_pcie_release_domains(pcie);
+	apple_pcie_lab_resume(pcie);	/* LAB linux#4226 */
 	apple_pcie_disconnect_failed_t8122_ports(pcie);
 	if (pcie->cio_prepared) {
 		ret = apple_pcie_cio_resume(pcie);
