@@ -6,20 +6,42 @@ name: Host tests
 # They extract production code from this tree and build it on the host, so a
 # driver change can break them while the kernel build stays green.
 
+# Pull requests skip it only when they change nothing but documentation, the
+# SEP tools (sep-source.yml) or other workflows: the tests read drivers,
+# headers, device trees, rust/, lib/, kernel/ and sound/ of this tree.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+    paths:
+      - '**'
+      - '!Documentation/**'
+      - '!LICENSES/**'
+      - '!**/*.md'
+      - '!**/*.rst'
+      - '!tools/aurora-sep/**'
+      - '!.github/**'
+      - '.github/workflows/host-tests.yml'
   pull_request_target:
     branches: [main]
+    paths:
+      - '**'
+      - '!Documentation/**'
+      - '!LICENSES/**'
+      - '!**/*.md'
+      - '!**/*.rst'
+      - '!tools/aurora-sep/**'
+      - '!.github/**'
+      - '.github/workflows/host-tests.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: host-tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # One group per PR for the event whose jobs run; the skipped twin cancels nothing.
+  group: host-tests-${{ ((github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')) && (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref)) || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -30,7 +52,7 @@ env:
 jobs:
   host-tests:
     if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
-    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || ((vars.AURORA_SELF_HOSTED == 'on' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && github.event_name == 'pull_request_target') && fromJSON('["self-hosted","aurora-buildbox","x64"]') || (((vars.AURORA_SELF_HOSTED == 'on' || vars.AURORA_SELF_HOSTED == 'main') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')) && fromJSON('["self-hosted","aurora-buildbox-main","x64"]') || 'ubuntu-24.04') }}
     timeout-minutes: 20
     steps:
       # Negative controls read older revisions with `git show`, so keep the
@@ -110,10 +132,20 @@ jobs:
       - name: Run the host tests
         run: python3 -I tools/asahi/run-host-tests.py --jobs "$(nproc)" --work "$RUNNER_TEMP/host-tests"
 
+      - name: Show memory and out-of-memory kills after a failure
+        # A test killed by SIGKILL with no timeout is most often the OOM killer (an infrastructure failure, re-run it).
+        if: failure()
+        run: |
+          free -m
+          sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20 || true
+
       - name: Keep the logs of a failed run
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: host-test-logs
-          path: ${{ runner.temp }}/host-tests/**/log
+          # A suite's per-case reasons (apple-dcp out/<case>-failure.log) ride along with the run logs.
+          path: |
+            ${{ runner.temp }}/host-tests/**/log
+            ${{ runner.temp }}/host-tests/**/*-failure.log
           retention-days: 14

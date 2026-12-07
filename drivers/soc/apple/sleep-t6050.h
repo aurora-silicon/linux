@@ -130,7 +130,7 @@ struct apple_sleep_region_state {
 	struct platform_device *radio_host, *radio_dart;
 	u32 n1_perst, n1_held, n1_gapf;
 	int n1_state, n1_up_ret;
-	bool n1_host;
+	bool n1_host, n1_gapf_gated;
 	/* The GFX die's interrupt controller word over the sleep, and GFX at the wake */
 	u32 gfx_aic[3];
 	u32 gfx_wake[2];
@@ -193,13 +193,10 @@ struct apple_sleep_region_state {
 	u32 spmi_mask[T6050_SPMI_CTRLS];
 	bool spmi_masked;
 	bool spmi_post_timer;
-	/*
-	 * nub-spmi0's and each of apple,spmi-buses's peripheral sources as the last acknowledgement
-	 * found them (t6050_spmi_src_ack): latched, enabled, and those it acknowledged
-	 */
+	/* Peripheral sources seen by t6050_spmi_src_ack(), before any W1C. */
 	u32 spmi_src_latched[T6050_SPMI_CTRLS][T6050_SPMI_SRC_WORDS];
 	u32 spmi_src_enabled[T6050_SPMI_CTRLS][T6050_SPMI_SRC_WORDS];
-	u32 spmi_src_acked[T6050_SPMI_CTRLS][T6050_SPMI_SRC_WORDS];
+	u32 spmi_src_events[T6050_SPMI_CTRLS][T6050_SPMI_SRC_WORDS];
 	bool spmi_src_valid;
 	/* This wake's status words are read and not yet in its events (t6050_wake_events_report) */
 	bool wake_status_fresh;
@@ -459,6 +456,11 @@ static void sleep_region_replay(struct apple_sleep *s)
 
 			/* Lowered by the display stop: its restore raises it, after this. */
 			if (test_bit(n, r->manager_down))
+				continue;
+			/* Already off before sleep (e.g. failed runtime idle-off): leave off. */
+			if (!FIELD_GET(PS_TARGET, r->saved[n]) &&
+			    !FIELD_GET(PS_ACTUAL, r->saved[n]) &&
+			    !(r->saved[n] & PS_DEV_DISABLE))
 				continue;
 			value = readl(sleep_region_reg(s, p->power.offset[n]));
 
@@ -1680,6 +1682,7 @@ static int t6050_sleep_begin(struct apple_sleep *s)
 
 	t6050_sleep_pins_low(s);
 	r->n1_up_ret = 0;
+	r->n1_gapf_gated = false;
 	r->n1_host = t6050_n1_host_bound(s);
 	if (r->n1_host) {
 		/* Its functions are in use until their own suspend: the host's noirq suspend runs it. */
@@ -1979,6 +1982,12 @@ static bool t6050_display_word_ready(unsigned int d, u32 value)
 	return d && (value & PS_AUTO_ENABLE) && FIELD_GET(PS_ACTUAL, value);
 }
 
+static bool t6050_display_word_off(u32 value)
+{
+	return !FIELD_GET(PS_TARGET, value) && !FIELD_GET(PS_ACTUAL, value) &&
+	       !(value & PS_DEV_DISABLE);
+}
+
 static int t6050_sleep_display_prepare(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
@@ -1995,8 +2004,10 @@ static int t6050_sleep_display_prepare(struct apple_sleep *s)
 		}
 		for (j = 0; j < 3; j++) {
 			u32 value = readl(sleep_region_reg(s, s->soc->ps.disp[d][j]));
+			bool off_ok = d && t6050_display_word_off(value) &&
+				      (!j || t6050_display_word_off(r->display_saved[d][0]));
 
-			if (!t6050_display_word_ready(d, value)) {
+			if (!t6050_display_word_ready(d, value) && !off_ok) {
 				dev_info(s->dev, "display %u: word %u reads %#x\n", d, j, value);
 				return -EAGAIN;
 			}
@@ -2455,24 +2466,38 @@ static int t6050_sleep_entry_lower(struct apple_sleep *s)
  * nub-spmi-a1.0x0B rtc"). A latched source that isn't enabled stays set: nub-spmi-a0's +0x600
  * reads 0x12051c00 through every macOS sleep.
  *
- * Linux takes no SPMI interrupt, and acknowledged only nub-spmi0's PMU sources. Do to the
- * controllers what macOS's handler does: at the entry, before the sleep's masks, and at the
- * wake, before the run-time masks are back, acknowledge each latched source that is enabled
- * (and on nub-spmi0 the DT's PMU sources) on nub-spmi0 and each of apple,spmi-buses. The
- * enables are left as they are. What the wake found is kept for its events. An event after the
- * entry's acknowledgement wakes the sleep, as it should.
+ * Acknowledge enabled latched sources and the DT's PMU sources at entry and at wake. On
+ * wake, leave nub-spmi0 sources armed by the Linux SPMI IRQ domain pending for its
+ * dispatcher. Record the candidates before filtering W1C so the wake log includes
+ * deferred IRQs. An event after the entry's clear still wakes the sleep.
  */
 #define T6050_SPMI_SRC_EN	0x400
 
-static void t6050_spmi_src_ack(struct apple_sleep *s)
+static u32 t6050_spmi_ack_mask(u32 sources, unsigned int word, struct device *wake_bus,
+			      bool (*wake_armed)(struct device *dev, unsigned int hwirq))
+{
+	unsigned long pending = sources;
+	unsigned int bit;
+
+	if (!wake_bus)
+		return sources;
+
+	for_each_set_bit(bit, &pending, 32)
+		if (wake_armed(wake_bus, 32 * word + bit))
+			sources &= ~BIT(bit);
+
+	return sources;
+}
+
+static void t6050_spmi_src_ack(struct apple_sleep *s, bool resume)
 {
 	struct apple_sleep_region_state *r = s->region;
 	unsigned int b, i, pmu_word = (r->spmi_pmu_status - M5_SPMI_SRC_STATUS) / 4;
 	void __iomem *bus;
 	u32 ack;
 
-	BUILD_BUG_ON(ARRAY_SIZE(r->spmi_src_acked) != 1 + ARRAY_SIZE(r->spmi_bus));
-	for (b = 0; b < ARRAY_SIZE(r->spmi_src_acked); b++) {
+	BUILD_BUG_ON(ARRAY_SIZE(r->spmi_src_events) != 1 + ARRAY_SIZE(r->spmi_bus));
+	for (b = 0; b < ARRAY_SIZE(r->spmi_src_events); b++) {
 		bus = b ? r->spmi_bus[b - 1] : s->spmi;
 		for (i = 0; i < T6050_SPMI_SRC_WORDS; i++) {
 			r->spmi_src_latched[b][i] = 0;
@@ -2484,7 +2509,10 @@ static void t6050_spmi_src_ack(struct apple_sleep *s)
 			ack = r->spmi_src_latched[b][i] & r->spmi_src_enabled[b][i];
 			if (!b && r->spmi_pmu_bits && i == pmu_word)
 				ack |= r->spmi_src_latched[b][i] & r->spmi_pmu_bits;
-			r->spmi_src_acked[b][i] = ack;
+			r->spmi_src_events[b][i] = ack;
+			if (resume && bus == s->spmi)
+				ack = t6050_spmi_ack_mask(ack, i, r->pmu_bus,
+							 apple_spmi_irq_wake_armed);
 			if (ack)
 				writel(ack, bus + M5_SPMI_SRC_STATUS + 4 * i);
 		}
@@ -2530,7 +2558,7 @@ static void t6050_sleep_after_ans(struct apple_sleep *s)
 		t6050_late_lower(s, i);
 	r->spmi_mask[0] = readl(s->spmi + M5_SPMI_IRQ_EN);
 	/* Every controller's pending sources, as macOS's handler leaves them for the sleep */
-	t6050_spmi_src_ack(s);
+	t6050_spmi_src_ack(s, false);
 	r->spmi_src_valid = false;
 	/* nub-spmi0's mask first: its interrupt outputs are AP wake sources. */
 	writel(readl(s->spmi + M5_SPMI_IRQ_STATUS), s->spmi + M5_SPMI_IRQ_STATUS);
@@ -2685,6 +2713,17 @@ static bool t6050_n1_host_bound(struct apple_sleep *s)
 	return pdev && device_is_bound(&pdev->dev);
 }
 
+bool apple_sleep_radio_port_ready(void)
+{
+	struct apple_sleep *s = apple_sleep;
+	struct apple_sleep_region_state *r = s ? s->region : NULL;
+
+	return r && t6050_n1_host_bound(s) && r->ap_gpio && r->n1_perst &&
+	       r->n1_ecam && r->n1_port && r->n1_phy &&
+	       r->dart[T6050_DART_APCIE0] && r->gapf && r->link_down.n;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_port_ready);
+
 /*
  * From the radio host driver's noirq suspend, once its functions are quiet and its DART is saved
  * and gated: the same link shutdown, before every step of the commit. An error means nothing
@@ -2695,33 +2734,40 @@ int apple_sleep_radio_port_down(void)
 	struct apple_sleep *s = apple_sleep;
 	struct apple_sleep_region_state *r = s ? s->region : NULL;
 
-	if (!r || !r->n1_host || !r->ap_gpio)
+	if (!r || !t6050_n1_host_bound(s) || !r->ap_gpio)
 		return -ENODEV;
 	t6050_sleep_n1_down(s, false);
 	if (r->n1_state && r->n1_state != 4)
 		return -EIO;
+	r->n1_gapf_gated = !!(r->gapf && r->dart_slice[T6050_DART_APCIE0]);
+	r->n1_up_ret = 0;
 	/* The wake puts PERST# back as the shutdown left it, low, as macOS restores it */
-	if (s->pins_saved_valid && s->npins > r->n1_perst && !test_bit(r->n1_perst, s->pins_skip))
+	if (r->attempt_active && s->pins_saved_valid && s->npins > r->n1_perst &&
+	    !test_bit(r->n1_perst, s->pins_skip))
 		s->pins_saved[r->n1_perst] = readl(r->ap_gpio + 4 * r->n1_perst);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_port_down);
 
 /*
- * For the radio host's noirq resume: 0 once the root complex runs again (or never stopped),
- * else nothing behind it may be read. A sleep abandoned after the shutdown lost no power: the
- * DART's slice goes back, and the host resets the DART itself.
+ * For the radio host's noirq resume or runtime port recycle: 0 once the root complex runs
+ * again (or never stopped), else nothing behind it may be read. A sleep abandoned after the
+ * shutdown, or a runtime port recycle, lost no power: the DART's slice goes back, and the
+ * host resets the DART itself.
  */
 int apple_sleep_radio_rc_ready(void)
 {
 	struct apple_sleep *s = apple_sleep;
 	struct apple_sleep_region_state *r = s ? s->region : NULL;
 
-	if (!r || !r->n1_host)
+	if (!r || !t6050_n1_host_bound(s))
 		return 0;
-	if (!r->committed && r->gapf && r->dart_slice[T6050_DART_APCIE0] &&
-	    (!r->n1_state || r->n1_state == 4))
+	if ((r->n1_gapf_gated || (!r->committed && (!r->n1_state || r->n1_state == 4))) &&
+	    r->gapf && r->dart_slice[T6050_DART_APCIE0]) {
 		writel(r->n1_gapf, r->gapf + r->dart_slice[T6050_DART_APCIE0]);
+		r->dart_slice_written &= ~BIT(T6050_DART_APCIE0);
+		r->n1_gapf_gated = false;
+	}
 	return r->n1_up_ret;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_rc_ready);
@@ -2780,7 +2826,7 @@ void apple_sleep_radio_port_wake(unsigned int step)
 	struct apple_sleep *s = apple_sleep;
 	struct apple_sleep_region_state *r = s ? s->region : NULL;
 
-	if (r && r->n1_host)
+	if (r && t6050_n1_host_bound(s))
 		t6050_ops_run(s, step ? &r->dart_wake : &r->port_wake);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_port_wake);
@@ -3789,7 +3835,7 @@ static int t6050_wake_words(char *buf, int len, int size, const u32 *w, unsigned
 /*
  * After each wake, one line in the form of macOS's console's ("system wake events: NUB.SPMI0Sw3IRQ
  * nub-spmi0.0x02 nub-spmi-a1.0x0B rtc", wm2): the AP wake sources whose status is set, by their ADT
- * names; the SPMI sources the wake acknowledged (latched and enabled), as <controller>.0x<source>
+ * names; the SPMI sources seen at wake, as <controller>.0x<source>
  * with nub-spmi0 by its ADT name and the others by their nodes; and rtc if the PMU's alarm had
  * fired. The SMC's reasons are its wake record's. Like macOS's, these are latched events, not
  * proof that one of them alone raised the wake. The words as read go to the debug log.
@@ -3822,10 +3868,10 @@ static void t6050_wake_events_report(struct apple_sleep *s)
 			if (r->wake_status[T6050_WAKE_WORDS] & BIT(b))
 				n += scnprintf(ev + n, lim - n, " GFX%u", b);
 	}
-	for (b = 0; r->spmi_src_valid && b < ARRAY_SIZE(r->spmi_src_acked); b++) {
+	for (b = 0; r->spmi_src_valid && b < ARRAY_SIZE(r->spmi_src_events); b++) {
 		np = b ? of_parse_phandle(s->dev->of_node, "apple,spmi-buses", b - 1) : NULL;
 		for (i = 0; i < 32 * T6050_SPMI_SRC_WORDS; i++) {
-			if (!(r->spmi_src_acked[b][i / 32] & BIT(i % 32)))
+			if (!(r->spmi_src_events[b][i / 32] & BIT(i % 32)))
 				continue;
 			if (np)
 				n += scnprintf(ev + n, lim - n, " %pOFP.0x%02X", np, i);
@@ -3846,7 +3892,7 @@ static void t6050_wake_events_report(struct apple_sleep *s)
 		m = t6050_wake_words(raw, m, sizeof(raw), r->wake_status, T6050_WAKE_WORDS + 1);
 		dev_dbg(s->dev, "wake events: %s\n", raw);
 	}
-	for (b = 0; r->spmi_src_valid && b < ARRAY_SIZE(r->spmi_src_acked); b++) {
+	for (b = 0; r->spmi_src_valid && b < ARRAY_SIZE(r->spmi_src_events); b++) {
 		for (i = 0; i < T6050_SPMI_SRC_WORDS; i++)
 			if (r->spmi_src_latched[b][i] | r->spmi_src_enabled[b][i])
 				break;
@@ -3877,7 +3923,7 @@ static void t6050_sleep_wake_regs(struct apple_sleep *s)
 
 	if (r->spmi_masked) {
 		/* What the controllers latched while the SoC slept, before the run-time masks */
-		t6050_spmi_src_ack(s);
+		t6050_spmi_src_ack(s, true);
 		writel(r->spmi_mask[0], s->spmi + M5_SPMI_IRQ_EN);
 		for (i = 0; i < ARRAY_SIZE(r->spmi_bus); i++)
 			if (r->spmi_bus[i])
@@ -3945,6 +3991,7 @@ static void t6050_sleep_finish(struct apple_sleep *s)
 	t6050_sleep_undo_regs(s);
 	/* Before any device resumes: the radio host's noirq resume asks for the result. */
 	if (r->committed && r->n1_host) {
+		r->n1_gapf_gated = false;
 		r->n1_up_ret = t6050_n1_unpark(s);
 		if (r->n1_up_ret)
 			dev_err(s->dev, "radio's PCIe PHY and root complex not back: %d\n", r->n1_up_ret);

@@ -18,7 +18,7 @@
 #define T6050_ATC2_USB4_ROUTER
 /* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (t6050-k114-usb.dtsi) */
 #define T6050_ATC1_USB4_ROUTER
-/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-k114-k116-atc0.dtsi) */
+/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
 #define T6050_ATC0_USB4_ROUTER
 /* The N1's firmware and this board's ADT board-id, for t6050-k114-k116.dtsi */
 #define T6050_K_N1_FIRMWARE	"apple/centauri/k114c-ftab.bin"
@@ -37,6 +37,9 @@
 
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
+
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type. */
+#include "t6050-isp.dtsi"
 
 /* The 14-inch chassis: the Neural Engine, pins, the jack, the card and the AOP */
 #include "t6050-k114.dtsi"

@@ -57,7 +57,7 @@ void *sep_store_open_trunc(const char *path);
 void *sep_store_open_writable_existing(const char *path);
 void *sep_store_open_ro(const char *path);
 void *sep_store_open_block(const char *path, int writable);
-void *sep_store_open_internal_block(const char *path, int writable);
+void *sep_store_open_internal_block(const char *label, int writable);
 void sep_store_close(void *handle);
 long long sep_store_size(void *handle);
 long sep_store_read(void *handle, long long off, void *buf, size_t len);
@@ -118,6 +118,12 @@ struct sep_fv_ops {
 			    u32 protection_class, u64 crypto_id,
 			    u16 key_revision,
 			    struct apple_sep_fv_new_file_key *key);
+	int (*new_volume_key)(void *context, const u8 volume_uuid[16],
+			      u8 *record, size_t *record_len);
+	int (*retire_volume_key)(void *context, const u8 volume_uuid[16],
+				 const u8 *record, size_t record_len);
+	int (*new_media_key)(void *context, const u8 container_uuid[16],
+			     u8 *wrapped);
 };
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);
@@ -179,6 +185,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_RESTORE_RESTORED	1
 #define SEP_DIAG_RESTORE_EMPTY		2
 #define SEP_DIAG_RESTORE_UNPROVEN	3
+#define SEP_DIAG_RESTORE_REFUSED	4
 
 /* Mirrored by xart_guard.rs (Matching). */
 #define SEP_DIAG_MATCHING_UNKNOWN	0
@@ -224,6 +231,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_EP_SSE			0x0c
 #define SEP_DIAG_EP_HIBE		0x14
 #define SEP_DIAG_EP_SKDL		0x17
+#define SEP_DIAG_EP_SREP		0x1b
 
 struct device;
 
@@ -241,6 +249,7 @@ unsigned int sep_diag_sensor_bind(void);
 void sep_diag_set_sensor_result(unsigned int bind, bool online);
 void sep_diag_set_bio_published(void);
 void sep_diag_set_touchid(bool started);
+void sep_diag_set_touchid_absent(void);
 void sep_diag_set_sensor_attach(int state);
 void sep_diag_set_restore(int state);
 void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,

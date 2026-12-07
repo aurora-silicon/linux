@@ -10,11 +10,12 @@
 //! Removal callbacks and the worker take only requests, never nesting the tracker spinlock
 //! with the requests mutex; notifier unregistration joins callbacks without holding requests.
 //! The floor and the hints it drives are one [`Policy`] per GPU generation.
-//! Refill-bound requests require a sustained run (`FEED_MIN_RUN_PER_SEC`, 8 ms) and linger
-//! briefly (`FEED_LINGER_NS`) so paced frame bursts do not pin CPU floors across 60/120 Hz
-//! frames; GPU-bound streams keep `BOUND_LINGER_NS` so syncobj wait hints survive across
-//! a 60 Hz frame without raising CPU floors. The GPU-bound streak stays device-wide, so
-//! busy contexts that alternate keep the hint even when each waits longer than a refill.
+//! Refill-bound and turnaround-exposed requests require a sustained per-context run
+//! (`FEED_MIN_RUN_PER_SEC`, 8 ms) and linger briefly (`FEED_LINGER_NS`) so paced frame
+//! bursts do not pin CPU floors across 60/120 Hz frames; GPU-bound streams keep
+//! `BOUND_LINGER_NS` so syncobj wait hints survive across a 60 Hz frame without raising
+//! CPU floors. The GPU-bound streak stays device-wide, so busy contexts that alternate
+//! keep the hint even when each waits longer than a refill.
 //!
 //! Pass intervals are firmware command timestamps, which count the system time
 //! base at the firmware's own 24 MHz (not CNTFRQ_EL0, which is 1 GHz on T6040
@@ -46,6 +47,9 @@ unsafe extern "C" {
 /// The longest gap between one pass's end and the next one's start that still counts as a
 /// refill is 1/500 s (2 ms).
 const MAX_REFILL_PER_SEC: u64 = 500;
+/// The idle and busy sums lose 1/EWMA_WINDOW per pass, so a steady stream's busy sum settles
+/// at EWMA_WINDOW passes.
+const EWMA_WINDOW: u64 = 8;
 const STREAK_ON: u32 = 8;
 const STREAK_MAX: u32 = 64;
 const CONTEXT_SLOTS: usize = 16;
@@ -53,6 +57,20 @@ const CONTEXT_SLOTS: usize = 16;
 const FEED_MIN_RUN_PER_SEC: u64 = 125;
 const FEED_LINGER_NS: u64 = 8_000_000;
 const BOUND_LINGER_NS: u64 = 20_000_000;
+/// Passes of up to 1/250 s (4 ms) are short enough for the host's turnaround between them to
+/// matter: a steady busy sum of [`EWMA_WINDOW`] such passes or less engages the floor at a
+/// smaller refill share than a quarter, and longer multi-millisecond GPU frames stay
+/// GPU-bound.
+const TURNAROUND_MAX_PASS_PER_SEC: u64 = 250;
+/// Refill-gap share that engages (1/16 = 6.25 %) and holds (1/48 = 2.08 %, still above the
+/// 2 % gap of a GPU-bound stream) the floor on such short passes, so the smaller gap the floor
+/// itself produces keeps it applied.
+const TURNAROUND_ENTER_DIV: u64 = 16;
+const TURNAROUND_HOLD_DIV: u64 = TURNAROUND_ENTER_DIV * 3;
+/// Per-context refill gaps are measured on overlapping completions only while passes of
+/// distinct contexts overlap by at least 1/OVERLAP_CONCURRENT_DIV of a pass, so serial
+/// multi-queue streams taking turns on a saturated GPU stay GPU-bound.
+const OVERLAP_CONCURRENT_DIV: u64 = 4;
 const POLL_MS: i64 = 2;
 #[cfg(CONFIG_CPU_FREQ)]
 const MAX_POLICIES: usize = 8;
@@ -122,6 +140,7 @@ struct ContextRun {
     idle: u64,
     busy: u64,
     streak: u32,
+    boosted: bool,
 }
 
 impl ContextRun {
@@ -133,6 +152,7 @@ impl ContextRun {
         idle: 0,
         busy: 0,
         streak: 0,
+        boosted: false,
     };
 }
 
@@ -141,7 +161,12 @@ struct Tracker {
     max_refill_ticks: u64,
     /// [`FEED_MIN_RUN_PER_SEC`] in counter ticks.
     min_run_ticks: u64,
+    /// The busy sum of [`EWMA_WINDOW`] passes of [`TURNAROUND_MAX_PASS_PER_SEC`], in counter
+    /// ticks.
+    turnaround_busy_sum_ticks: u64,
     global_last_end: u64,
+    /// Until when passes of distinct contexts count as concurrent.
+    overlap_until: u64,
     global_idle: u64,
     global_busy: u64,
     global_streak: u32,
@@ -153,7 +178,10 @@ impl Tracker {
         Self {
             max_refill_ticks: counter_hz / MAX_REFILL_PER_SEC,
             min_run_ticks: counter_hz / FEED_MIN_RUN_PER_SEC,
+            turnaround_busy_sum_ticks: (counter_hz / TURNAROUND_MAX_PASS_PER_SEC)
+                .saturating_mul(EWMA_WINDOW),
             global_last_end: 0,
+            overlap_until: 0,
             global_idle: 0,
             global_busy: 0,
             global_streak: 0,
@@ -162,26 +190,47 @@ impl Tracker {
     }
 
     fn decay_add(sum: u64, add: u64) -> u64 {
-        (sum - sum / 8).saturating_add(add)
+        (sum - sum / EWMA_WINDOW).saturating_add(add)
     }
 
-    fn note(&mut self, context: u32, start: u64, end: u64) -> Sample {
+    fn note(&mut self, context: u32, start: u64, end: u64, now: u64) -> Sample {
         if self.max_refill_ticks == 0 || start == 0 || end <= start {
             return Sample::None;
         }
+        let existing = self
+            .slots
+            .iter()
+            .position(|slot| slot.used && slot.context == context);
+        let ctx_prev = existing.map_or(0, |idx| self.slots[idx].last_end);
         let global_prev = self.global_last_end;
-        let (gpu_idle, gpu_busy, gpu_paced) = if global_prev == 0 {
-            (0, end - start, true)
-        } else if start >= global_prev {
-            let gap = start - global_prev;
+        let pass = end - start;
+        let gpu_paced = global_prev == 0
+            || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
+        let overlap = if global_prev > ctx_prev && start < global_prev {
+            end.min(global_prev) - start
+        } else {
+            0
+        };
+        if overlap.saturating_mul(OVERLAP_CONCURRENT_DIV) >= pass {
+            self.overlap_until = self.overlap_until.max(now.saturating_add(BOUND_LINGER_NS));
+        }
+        let prev = if start < global_prev && now < self.overlap_until {
+            ctx_prev
+        } else {
+            global_prev
+        };
+        let (gpu_idle, gpu_busy) = if prev == 0 {
+            (0, pass)
+        } else if start >= prev {
+            let gap = start - prev;
             if gap < self.max_refill_ticks {
-                (gap, end - start, false)
+                (gap, pass)
             } else {
-                (0, end - start, true)
+                (0, pass)
             }
-        } else if end > global_prev {
+        } else if end > prev {
             // Overlapping parallel waves share no GPU idle; credit actual busy span.
-            (0, end - start, false)
+            (0, pass)
         } else {
             return Sample::None;
         };
@@ -194,18 +243,16 @@ impl Tracker {
             (self.global_streak + 1).min(STREAK_MAX)
         };
         // GPU-bound is device-wide: alternating clients each wait for the others' passes.
-        let bound = if self.global_streak >= STREAK_ON
-            && self.global_idle.saturating_mul(4) < self.global_busy
-        {
+        let global_refill = self.global_idle.saturating_mul(4) >= self.global_busy;
+        let global_turnaround = self.global_busy <= self.turnaround_busy_sum_ticks
+            && self.global_idle.saturating_mul(TURNAROUND_ENTER_DIV) >= self.global_busy;
+        let bound = if self.global_streak >= STREAK_ON && !global_refill && !global_turnaround {
             Sample::GpuBound
         } else {
             Sample::None
         };
 
-        let index = self
-            .slots
-            .iter()
-            .position(|slot| slot.used && slot.context == context)
+        let index = existing
             .or_else(|| {
                 (0..CONTEXT_SLOTS).min_by_key(|&index| {
                     let slot = &self.slots[index];
@@ -226,6 +273,7 @@ impl Tracker {
                 idle: 0,
                 busy: gpu_busy,
                 streak: 0,
+                boosted: false,
             };
             return bound;
         }
@@ -236,12 +284,23 @@ impl Tracker {
         slot.busy = Self::decay_add(slot.busy, gpu_busy);
         slot.streak = (slot.streak + 1).min(STREAK_MAX);
 
+        let refill_bound = slot.idle.saturating_mul(4) >= slot.busy;
+        let turnaround_div = if slot.boosted {
+            TURNAROUND_HOLD_DIV
+        } else {
+            TURNAROUND_ENTER_DIV
+        };
+        let turnaround_exposed = slot.busy <= self.turnaround_busy_sum_ticks
+            && slot.idle.saturating_mul(turnaround_div) >= slot.busy;
+
         if slot.streak >= STREAK_ON
-            && slot.idle.saturating_mul(4) >= slot.busy
+            && (refill_bound || turnaround_exposed)
             && slot.last_end.saturating_sub(slot.run_start) >= self.min_run_ticks
         {
+            slot.boosted = true;
             Sample::RefillBound
         } else {
+            slot.boosted = false;
             bound
         }
     }
@@ -607,9 +666,10 @@ impl Feed {
     /// Missing, unexecuted and wrapped intervals must not affect the detector.
     pub(crate) fn note_pass(&self, context: u32, start: u64, end: u64) {
         if cfg!(CONFIG_CPU_FREQ) {
-            let sample = self.tracker.lock().note(context, start, end);
+            let now = Self::now();
+            let sample = self.tracker.lock().note(context, start, end, now);
             if sample != Sample::None {
-                self.detector.record(sample, Self::now());
+                self.detector.record(sample, now);
             }
         }
     }
@@ -788,7 +848,7 @@ mod detector_tests {
         let mut now = start_ns;
         let mut last_now = start_ns;
         for _ in 0..passes {
-            let sample = tracker.note(context, start, start + busy);
+            let sample = tracker.note(context, start, start + busy, now);
             detector.record(sample, now);
             last_now = now;
             start += busy + gap;
@@ -896,7 +956,14 @@ mod detector_tests {
         // Fewer back-to-back passes than the streak needs.
         let mut tracker = Tracker::new(CLOCK_HZ);
         let detector = Detector::new();
-        let now = run(&mut tracker, &detector, 1, u64::from(STREAK_ON) - 1, ms(2), 0);
+        let now = run(
+            &mut tracker,
+            &detector,
+            1,
+            u64::from(STREAK_ON) - 1,
+            ms(2),
+            0,
+        );
         assert!(!detector.bound(now) && !detector.wanted(now));
     }
 
@@ -964,8 +1031,9 @@ mod detector_tests {
             let mut last = 0;
             for i in 0..40u64 {
                 let ctx = if i % 2 == 0 { 1 } else { 2 };
-                let sample = tracker.note(ctx, tick, tick + busy);
-                last = ticks_to_ns(tick + busy);
+                let now = ticks_to_ns(tick + busy);
+                let sample = tracker.note(ctx, tick, tick + busy, now);
+                last = now;
                 detector.record(sample, last);
                 assert!(!detector.wanted(last));
                 tick += busy;
@@ -981,13 +1049,14 @@ mod detector_tests {
         let mut tick = ms(10);
         let mut last = 0;
         for p in 0..250u64 {
-            let s1 = tracker.note(1, tick, tick + us(20));
             last = ticks_to_ns(tick + us(20));
+            let s1 = tracker.note(1, tick, tick + us(20), last);
             detector.record(s1, last);
             if p % 100 == 50 {
                 let c_start = tick + us(25);
-                let s2 = tracker.note(2, c_start, c_start + us(30));
-                detector.record(s2, ticks_to_ns(c_start + us(30)));
+                let c_now = ticks_to_ns(c_start + us(30));
+                let s2 = tracker.note(2, c_start, c_start + us(30), c_now);
+                detector.record(s2, c_now);
             }
             tick += us(80);
         }
@@ -998,17 +1067,26 @@ mod detector_tests {
     #[test]
     fn subsumed_and_out_of_order_passes_do_not_corrupt() {
         let mut tracker = Tracker::new(CLOCK_HZ);
-        assert_eq!(tracker.note(1, ms(10), ms(15)), Sample::None);
+        assert_eq!(tracker.note(1, ms(10), ms(15), 15_000_000), Sample::None);
         for w in 0..16u64 {
             let s = ms(10) + us(100) + w * us(50);
-            assert_eq!(tracker.note(1, s, s + us(20)), Sample::None);
+            assert_eq!(
+                tracker.note(1, s, s + us(20), ticks_to_ns(s + us(20))),
+                Sample::None
+            );
         }
-        assert_eq!(tracker.note(1, ms(15) + us(100), ms(16)), Sample::None);
+        assert_eq!(
+            tracker.note(1, ms(15) + us(100), ms(16), 16_000_000),
+            Sample::None
+        );
 
         let mut tracker2 = Tracker::new(CLOCK_HZ);
         for ctx in 1..=24u32 {
             let s = ms(10) + u64::from(ctx) * us(50);
-            assert_eq!(tracker2.note(ctx, s, s + us(10)), Sample::None);
+            assert_eq!(
+                tracker2.note(ctx, s, s + us(10), ticks_to_ns(s + us(10))),
+                Sample::None
+            );
         }
         let detector2 = Detector::new();
         let (_, last) = run_stream(
@@ -1028,14 +1106,14 @@ mod detector_tests {
     #[test]
     fn invalid_extreme_and_monotonic_edge_cases() {
         let mut tracker = Tracker::new(CLOCK_HZ);
-        assert_eq!(tracker.note(1, 0, ms(1)), Sample::None);
-        assert_eq!(tracker.note(1, ms(1), 0), Sample::None);
-        assert_eq!(tracker.note(1, ms(1), ms(1)), Sample::None);
-        assert_eq!(tracker.note(1, ms(2), ms(1)), Sample::None);
+        assert_eq!(tracker.note(1, 0, ms(1), 1_000_000), Sample::None);
+        assert_eq!(tracker.note(1, ms(1), 0, 1_000_000), Sample::None);
+        assert_eq!(tracker.note(1, ms(1), ms(1), 1_000_000), Sample::None);
+        assert_eq!(tracker.note(1, ms(2), ms(1), 1_000_000), Sample::None);
 
         let mut extreme = Tracker::new(CLOCK_HZ);
-        assert_eq!(extreme.note(1, 1, u64::MAX - 100), Sample::None);
-        assert_eq!(extreme.note(1, 2, u64::MAX - 50), Sample::None);
+        assert_eq!(extreme.note(1, 1, u64::MAX - 100, 1_000_000), Sample::None);
+        assert_eq!(extreme.note(1, 2, u64::MAX - 50, 2_000_000), Sample::None);
 
         let mut ctx0_tracker = Tracker::new(CLOCK_HZ);
         let ctx0_det = Detector::new();
@@ -1093,16 +1171,17 @@ mod detector_tests {
         let detector = Detector::new();
         let s0 = ms(10);
         let d0 = us(2500);
-        detector.record(tracker.note(1, s0, s0 + d0), ticks_to_ns(s0 + d0));
+        let now0 = ticks_to_ns(s0 + d0);
+        detector.record(tracker.note(1, s0, s0 + d0, now0), now0);
         let mut wave_end = s0 + d0;
         let mut last_now = 0;
         for _ in 0..6 {
-            let t = wave_end + us(1000);
+            let t = wave_end + us(300);
             for &(off, dur) in &[(0, us(2500)), (us(50), us(2650)), (us(100), us(2800))] {
                 let s = t + off;
                 let e = s + dur;
                 let now = ticks_to_ns(e);
-                let sample = tracker.note(1, s, e);
+                let sample = tracker.note(1, s, e, now);
                 detector.record(sample, now);
                 assert!(!detector.wanted(now));
                 wave_end = e;
@@ -1120,7 +1199,139 @@ mod detector_tests {
         assert!(!detector.wanted(last) && !detector.bound(last));
         let last = run(&mut tracker, &detector, 2, 16, ms(2), us(40));
         assert!(!detector.wanted(last) && !detector.bound(last));
-        assert_eq!(tracker.note(3, ms(10), ms(15)), Sample::None);
-        assert_eq!(tracker.note(3, ms(11), ms(16)), Sample::None);
+        assert_eq!(tracker.note(3, ms(10), ms(15), 15_000_000), Sample::None);
+        assert_eq!(tracker.note(3, ms(11), ms(16), 16_000_000), Sample::None);
+    }
+
+    #[test]
+    fn medium_depth1_turnaround_requests_and_holds_floor() {
+        let mut tracker = Tracker::new(CLOCK_HZ);
+        let detector = Detector::new();
+        // Unboosted 1.35 ms pass with 195 us host refill gap (~14.4% >= 1/16).
+        let busy = us(1350);
+        let gap_unboosted = us(195);
+        let gap_boosted = us(78);
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for _ in 0..16 {
+            let sample = tracker.note(1, start, start + busy, now);
+            detector.record(sample, now);
+            start += busy + gap_unboosted;
+            now += 1_550_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+        // Once boosted, the refill gap shrinks to 78 us (~5.8%) and must hold.
+        for _ in 0..32 {
+            let sample = tracker.note(1, start, start + busy, now);
+            detector.record(sample, now);
+            start += busy + gap_boosted;
+            now += 1_430_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn staggered_two_queue_depth1_holds_floor_without_masking() {
+        let mut tracker = Tracker::new(CLOCK_HZ);
+        let detector = Detector::new();
+        let busy = us(2280);
+        let gap_unboosted = us(165);
+        let gap_boosted = us(72);
+        let stagger = us(180);
+        let mut s0 = 1000;
+        let mut s1 = s0 + stagger;
+        let mut now = 1_000_000;
+        // Two depth-1 queues staggered by 180 us: GPU-wide gap is 0, but each
+        // queue has a 165 us unboosted -> 72 us boosted host refill gap.
+        for _ in 0..12 {
+            let sample = tracker.note(3, s0, s0 + busy, now);
+            detector.record(sample, now);
+            let sample = tracker.note(4, s1, s1 + busy, now + 180_000);
+            detector.record(sample, now + 180_000);
+            s0 += busy + gap_unboosted;
+            s1 += busy + gap_unboosted;
+            now += 2_450_000;
+        }
+        assert!(detector.wanted(now));
+        for _ in 0..40 {
+            let sample = tracker.note(3, s0, s0 + busy, now);
+            detector.record(sample, now);
+            let sample = tracker.note(4, s1, s1 + busy, now + 180_000);
+            detector.record(sample, now + 180_000);
+            s0 += busy + gap_boosted;
+            s1 += busy + gap_boosted;
+            now += 2_350_000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn pipelined_stream_drops_turnaround_floor_cleanly() {
+        let mut tracker = Tracker::new(CLOCK_HZ);
+        let detector = Detector::new();
+        let busy = us(1150);
+        let gap_unboosted = us(180);
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for _ in 0..16 {
+            let sample = tracker.note(2, start, start + busy, now);
+            detector.record(sample, now);
+            start += busy + gap_unboosted;
+            now += 1_330_000;
+        }
+        assert!(detector.wanted(now));
+        // Transition to zero-gap pipelined submissions: idle_sum decays below
+        // the hold threshold and the floor expires after FEED_LINGER_NS.
+        for _ in 0..48 {
+            let sample = tracker.note(2, start, start + busy, now);
+            detector.record(sample, now);
+            start += busy;
+            now += 1_150_000;
+        }
+        assert!(detector.bound(now));
+        assert!(!detector.wanted(now));
+    }
+
+    #[test]
+    fn alternating_multi_queue_back_to_back_stays_gpu_bound() {
+        for &(contexts, pass_us) in &[(2u32, 1000u64), (2, 400), (3, 500), (2, 1900), (2, 2100)] {
+            let mut tracker = Tracker::new(CLOCK_HZ);
+            let detector = Detector::new();
+            let pass = CLOCK_HZ * pass_us / 1_000_000;
+            let (mut start, mut now) = (1000u64, 1_000_000u64);
+            for _ in 0..32 {
+                for c in 0..contexts {
+                    let sample = tracker.note(c + 1, start, start + pass, now);
+                    detector.record(sample, now);
+                    start += pass;
+                    now += pass_us * 1000;
+                }
+            }
+            assert!(detector.bound(now));
+            assert!(!detector.wanted(now));
+        }
+    }
+
+    #[test]
+    fn turnaround_thresholds_follow_the_counter_rate() {
+        // The medium depth-1 stream above, counted at 1 GHz, still engages and holds the floor:
+        // the turnaround cap is a time, not a tick count.
+        const HZ: u64 = 1_000_000_000;
+        let mut tracker = Tracker::new(HZ);
+        let detector = Detector::new();
+        let busy = HZ * 1350 / 1_000_000;
+        let mut start = 1000;
+        let mut now = 1_000_000;
+        for gap_us in Iterator::chain([195; 16].into_iter(), [78; 32]) {
+            let sample = tracker.note(1, start, start + busy, now);
+            detector.record(sample, now);
+            start += busy + HZ * gap_us / 1_000_000;
+            now += 1_350_000 + gap_us * 1000;
+        }
+        assert!(detector.wanted(now));
+        assert!(!detector.bound(now));
     }
 }

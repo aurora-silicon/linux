@@ -26,6 +26,7 @@
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/vmalloc.h>
 
@@ -177,7 +178,8 @@ static bool dcp_iboot_handoff_quiesced(struct dcp_iboot *ib)
 	 * a successful setup hands over ON. Restrict this fallback to the
 	 * verified loader build, rather than guessing for other handoffs.
 	 */
-	if (of_property_read_string(chosen, "asahi,m1n1-stage2-version", &version) ||
+	if (aurora_chosen_read_string_pair(chosen, "aurora,aura-stage2-version",
+					   "asahi,m1n1-stage2-version", &version) ||
 	    strcmp(version, "v0.1.0-259-ga30a589a"))
 		return false;
 	for_each_child_of_node_scoped(chosen, np) {
@@ -696,8 +698,11 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 		bool flipped;
 
 		if (disp->phy->detect(disp, &flipped) > 0) {
-			if (disp->phy->select)
-				disp->phy->select(disp);
+			if (disp->phy->select) {
+				ret = disp->phy->select(disp);
+				if (ret)
+					return dev_err_probe(dev, ret, "PHY select failed\n");
+			}
 			disp->phy->set_orientation(disp, flipped);
 		}
 	}

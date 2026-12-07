@@ -72,12 +72,17 @@ def build_harness(mutation=None):
         const_line(src, name)
         for name in (
             'MAX_REFILL_PER_SEC',
+            'EWMA_WINDOW',
             'STREAK_ON',
             'STREAK_MAX',
             'CONTEXT_SLOTS',
             'FEED_MIN_RUN_PER_SEC',
             'FEED_LINGER_NS',
             'BOUND_LINGER_NS',
+            'TURNAROUND_MAX_PASS_PER_SEC',
+            'TURNAROUND_ENTER_DIV',
+            'TURNAROUND_HOLD_DIV',
+            'OVERLAP_CONCURRENT_DIV',
         )
     )
 
@@ -99,14 +104,15 @@ def build_harness(mutation=None):
         tracker_impl = tracker_impl.replace('slot.context == context', 'true', 1)
         tracker_impl = tracker_impl.replace('|| slot.context != context', '', 1)
     elif mutation == 'per-ctx-gap':
-        old = 'let global_prev = self.global_last_end;'
-        assert tracker_impl.count(old) == 1
-        repl = (
-            'let global_prev = self.slots.iter()'
-            '.find(|s| s.used && s.context == context)'
-            '.map_or(0, |s| s.last_end);'
+        old = (
+            'let prev = if start < global_prev && now < self.overlap_until {\n'
+            '            ctx_prev\n'
+            '        } else {\n'
+            '            global_prev\n'
+            '        };'
         )
-        tracker_impl = tracker_impl.replace(old, repl, 1)
+        assert tracker_impl.count(old) == 1
+        tracker_impl = tracker_impl.replace(old, 'let prev = ctx_prev;', 1)
     elif mutation == 'shared-linger':
         old = 'now.saturating_add(FEED_LINGER_NS)'
         assert detector_impl.count(old) == 1
@@ -118,17 +124,17 @@ def build_harness(mutation=None):
     elif mutation == 'count-subsumed':
         old = '        } else {\n            return Sample::None;\n        };'
         assert tracker_impl.count(old) == 1
-        tracker_impl = tracker_impl.replace(old, '        } else {\n            (0, 0, false)\n        };', 1)
+        tracker_impl = tracker_impl.replace(old, '        } else {\n            (0, 0)\n        };', 1)
     elif mutation == 'clip-overlap':
         old = (
-            '        } else if end > global_prev {\n'
+            '        } else if end > prev {\n'
             '            // Overlapping parallel waves share no GPU idle; credit actual busy span.\n'
-            '            (0, end - start, false)'
+            '            (0, pass)'
         )
         assert tracker_impl.count(old) == 1
         tracker_impl = tracker_impl.replace(
             old,
-            '        } else if end > global_prev {\n            (0, end - global_prev, false)',
+            '        } else if end > prev {\n            (0, end - prev)',
             1,
         )
     elif mutation == 'per-ctx-bound':
@@ -181,7 +187,7 @@ fn run_stream(
     let mut now = start_ns;
     let mut last_now = start_ns;
     for _ in 0..passes {{
-        let sample = tracker.note(ctx, tick, tick + busy);
+        let sample = tracker.note(ctx, tick, tick + busy, now);
         detector.record(sample, now);
         last_now = now;
         tick += busy + gap;
@@ -223,8 +229,8 @@ fn main() {{
         }}
         events.sort_by_key(|e| (e.2, e.1));
         for &(ctx, s, e) in &events {{
-            let sample = tracker.note(ctx, s, e);
             let now = ticks_to_ns(e);
+            let sample = tracker.note(ctx, s, e, now);
             detector.record(sample, now);
             assert!(!detector.wanted(now), "interleaved paced clients chained on ctx {{ctx}}");
             assert!(!detector.bound(now), "interleaved paced clients falsely marked bound");
@@ -243,7 +249,7 @@ fn main() {{
             let s = tick;
             let e = s + ms(busy_ms);
             last_now = ticks_to_ns(e);
-            let sample = tracker.note(ctx, s, e);
+            let sample = tracker.note(ctx, s, e, last_now);
             detector.record(sample, last_now);
             assert!(!detector.wanted(last_now), "saturated GPU falsely triggered CPU floor");
             tick = e;
@@ -273,7 +279,7 @@ fn main() {{
         let mut last_now = 0u64;
         for &(ctx, s, e) in &events {{
             let now = ticks_to_ns(e);
-            let sample = tracker.note(ctx, s, e);
+            let sample = tracker.note(ctx, s, e, now);
             detector.record(sample, now);
             last_now = now;
             if ctx == 100 && s - ms(10) < ms(7) {{
@@ -309,18 +315,24 @@ fn main() {{
     {{
         let mut tracker = Tracker::new(CLOCK_HZ);
         // Long wave executes [10ms, 15ms], followed by earlier-ended parallel waves of ctx 55
-        assert_eq!(tracker.note(55, ms(10), ms(15)), Sample::None);
+        assert_eq!(tracker.note(55, ms(10), ms(15), 15_000_000), Sample::None);
         for w in 0..16u64 {{
             let s = ms(10) + us(100) + w * us(50);
-            assert_eq!(tracker.note(55, s, s + us(20)), Sample::None, "subsumed wave must return None");
+            assert_eq!(
+                tracker.note(55, s, s + us(20), ticks_to_ns(s + us(20))),
+                Sample::None,
+                "subsumed wave must return None"
+            );
         }}
         // Confirm streak stayed 0 (not >= STREAK_ON): next real wave extension must still return None.
-        assert_eq!(tracker.note(55, ms(15) + us(100), ms(16)), Sample::None);
+        assert_eq!(tracker.note(55, ms(15) + us(100), ms(16), 16_000_000), Sample::None);
 
         // Also test slot eviction across > CONTEXT_SLOTS (16) contexts.
         let mut tracker2 = Tracker::new(CLOCK_HZ);
         for c in 1..=24u32 {{
-            assert_eq!(tracker2.note(c, ms(10) + u64::from(c) * us(50), ms(10) + u64::from(c) * us(50) + us(10)), Sample::None);
+            let s = ms(10) + u64::from(c) * us(50);
+            let e = s + us(10);
+            assert_eq!(tracker2.note(c, s, e, ticks_to_ns(e)), Sample::None);
         }}
         let detector2 = Detector::new();
         let (_t, last) = run_stream(&mut tracker2, &detector2, 24, 180, us(20), us(60), ms(20), 20_000_000);
@@ -333,16 +345,17 @@ fn main() {{
         let detector = Detector::new();
         let s0 = ms(10);
         let d0 = us(2500);
-        detector.record(tracker.note(18, s0, s0 + d0), ticks_to_ns(s0 + d0));
+        let now0 = ticks_to_ns(s0 + d0);
+        detector.record(tracker.note(18, s0, s0 + d0, now0), now0);
         let mut wave_end = s0 + d0;
         let mut last_now = 0u64;
         for _ in 0..6u64 {{
-            let t = wave_end + us(1000);
+            let t = wave_end + us(300);
             for &(off, dur) in &[(0u64, us(2500)), (us(50), us(2650)), (us(100), us(2800))] {{
                 let s = t + off;
                 let e = s + dur;
                 let now = ticks_to_ns(e);
-                let sample = tracker.note(18, s, e);
+                let sample = tracker.note(18, s, e, now);
                 detector.record(sample, now);
                 assert!(!detector.wanted(now), "overlapping compute wave falsely boosted CPU floor");
                 wave_end = e;
@@ -355,14 +368,14 @@ fn main() {{
     // 8. Invalid/extreme timestamps, context == 0, monotonic deadlines, concurrent states, stopping.
     {{
         let mut tracker = Tracker::new(CLOCK_HZ);
-        assert_eq!(tracker.note(1, 0, ms(1)), Sample::None);
-        assert_eq!(tracker.note(1, ms(1), 0), Sample::None);
-        assert_eq!(tracker.note(1, ms(1), ms(1)), Sample::None);
-        assert_eq!(tracker.note(1, ms(2), ms(1)), Sample::None);
+        assert_eq!(tracker.note(1, 0, ms(1), 1_000_000), Sample::None);
+        assert_eq!(tracker.note(1, ms(1), 0, 1_000_000), Sample::None);
+        assert_eq!(tracker.note(1, ms(1), ms(1), 1_000_000), Sample::None);
+        assert_eq!(tracker.note(1, ms(2), ms(1), 1_000_000), Sample::None);
 
         let mut extreme = Tracker::new(CLOCK_HZ);
-        assert_eq!(extreme.note(1, 1, u64::MAX - 100), Sample::None);
-        assert_eq!(extreme.note(1, 2, u64::MAX - 50), Sample::None);
+        assert_eq!(extreme.note(1, 1, u64::MAX - 100, 1_000_000), Sample::None);
+        assert_eq!(extreme.note(1, 2, u64::MAX - 50, 2_000_000), Sample::None);
 
         let mut ctx0_tracker = Tracker::new(CLOCK_HZ);
         let ctx0_det = Detector::new();
@@ -419,8 +432,8 @@ fn main() {{
         assert!(!zero_det.wanted(last) && !zero_det.bound(last));
         let (_t, last) = run_stream(&mut zero, &zero_det, 2, 16, ms(2), us(40), ms(30), 30_000_000);
         assert!(!zero_det.wanted(last) && !zero_det.bound(last));
-        assert_eq!(zero.note(3, ms(10), ms(15)), Sample::None);
-        assert_eq!(zero.note(3, ms(11), ms(16)), Sample::None);
+        assert_eq!(zero.note(3, ms(10), ms(15), 15_000_000), Sample::None);
+        assert_eq!(zero.note(3, ms(11), ms(16), 16_000_000), Sample::None);
     }}
 
     println!("PASS g17-feed-burst-tests");
