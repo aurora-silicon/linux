@@ -83,3 +83,12 @@ and a 38-entry wrapper block: 2,592 bytes in all.  Like T6050, T8142 has
 built-in rows, the 82 system, 12 control, 80 core and 38 wrapper values macOS
 27.2.1 writes before its first job on a J815, so the file is optional and,
 when present, replaces them.
+
+T8152
+=====
+
+``apple/prores-t8152-init.bin`` has T8142's four blocks with ``soc = 0x8152``
+and a 0-entry wrapper block: 2,136 bytes in all (82 system, 80 core, 0
+wrapper and 12 control rows; the AXI-to-fabric bridge is owned by PMGR2 PSD
+firmware).  Like T8132, the driver has no built-in T8152 rows, so the engine
+probes only when the per-machine file is present.
