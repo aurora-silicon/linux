@@ -85,6 +85,8 @@ typedef uint64_t u64;
 #define GP100_PPWR_OUTPUT_CLR		0x10a7e4
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
+#define GP100_PFIFO_FB_IFACE		0x0026f0
+#define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
 
 #define GP100_PDISP_CAP			0x612004
 #define GP100_PDISP_SOR_ARM(i)		(0x640200 + ((i) * 0x20))
@@ -143,6 +145,9 @@ struct mock_hw {
 	u32 sor_arm[8];
 	u32 sor_asy[8];
 	u32 fb_pause_stat;
+	u32 pfifo_fb_iface;
+	int pfifo_disables;
+	int train_stops;
 	int fb_pause_sets;
 	int fb_pause_clrs;
 	int refmpll_switches;
@@ -165,6 +170,7 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 	int i;
 
 	if (addr == 0x000000) return dev->hw.pmc_boot0;
+	if (addr == GP100_PFIFO_FB_IFACE) return dev->hw.pfifo_fb_iface;
 	if (addr == GP100_PDISP_CAP) return dev->hw.pdisp_cap;
 	if (addr == GP100_PPWR_OUTPUT_STAT) return dev->hw.fb_pause_stat;
 	for (i = 0; i < 4; i++) {
@@ -180,13 +186,25 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 
 static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
 {
-	if (addr == GP100_PPWR_OUTPUT_SET && (val & GP100_PPWR_FB_PAUSE)) {
+	if (addr == GP100_PFIFO_FB_IFACE) {
+		if ((dev->hw.pfifo_fb_iface & 1U) && !(val & 1U))
+			dev->hw.pfifo_disables++;
+		dev->hw.pfifo_fb_iface = val;
+	} else if (addr == GP100_PPWR_OUTPUT_SET && (val & GP100_PPWR_FB_PAUSE)) {
 		dev->hw.fb_pause_stat |= GP100_PPWR_FB_PAUSE;
 		dev->hw.fb_pause_sets++;
 	} else if (addr == GP100_PPWR_OUTPUT_CLR && (val & GP100_PPWR_FB_PAUSE)) {
 		dev->hw.fb_pause_stat &= ~GP100_PPWR_FB_PAUSE;
 		dev->hw.fb_pause_clrs++;
 	}
+}
+
+static bool gp100_ram_train_partitions(struct nvkm_device *dev, u32 mask, u32 cmd)
+{
+	(void)mask;
+	if (cmd == GP100_FBPA_TRAIN_CMD_STOP)
+		dev->hw.train_stops++;
+	return true;
 }
 
 static void gp100_ram_fb_flush(struct nvkm_device *dev) { (void)dev; }
@@ -344,6 +362,7 @@ static void test_park_unpark_transitions(void)
 
 	dev.disp = &dummy_disp;
 	dev.hw.pmc_boot0 = 0x134000a1;
+	dev.hw.pfifo_fb_iface = 0x00000001;
 	dev.hw.pdisp_cap = 0x00000f0f;
 	dev.hw.mclk_mhz = 3337;
 	fb.subdev.device = &dev;
@@ -371,6 +390,8 @@ static void test_park_unpark_transitions(void)
 	assert(gr.parked == true);
 	assert(dev.hw.mclk_mhz == 403);
 	assert(dev.hw.fb_pause_sets == 1 && dev.hw.fb_pause_clrs == 1);
+	assert(dev.hw.pfifo_disables == 1 && dev.hw.pfifo_fb_iface == 1);
+	assert(dev.hw.train_stops == 1);
 	assert(dev.hw.refmpll_switches == 1);
 
 	/* Unpark succeeds (403 -> 3337 MHz) */

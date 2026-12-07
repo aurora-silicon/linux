@@ -59,6 +59,8 @@
 #define GP100_PPWR_OUTPUT_CLR		0x10a7e4
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
+#define GP100_PFIFO_FB_IFACE		0x0026f0
+#define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
 
 #define GP100_PTOP_SCAL_NUM_FBPS	0x022438
 #define GP100_PTOP_SCAL_NUM_FBPAS_PER_FBP 0x022458
@@ -869,6 +871,8 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	nvkm_wr32(device, 0x9a1f38, 0x00010000);
 	nvkm_wr32(device, 0x9a1f34, 0x00010000);
 	nvkm_wr32(device, 0x9a0d34, 0x00000000);
+	nvkm_wr32(device, 0x9a0824, base_824 | 0x800b0000);
+	nvkm_wr32(device, 0x9a0824, base_824 | 0x00030000);
 	if (from_drampll) {
 		if (drampll_active) {
 			nvkm_wr32(device, GP100_TRIM_MCLK_SEL, 0x00001112);
@@ -885,8 +889,6 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 		nvkm_wr32(device, 0x9a0830, s->r830 | 0x01000000);
 		nvkm_wr32(device, 0x9a0830, s->r830);
 	} else {
-		nvkm_wr32(device, 0x9a0824, base_824 | 0x800b0000);
-		nvkm_wr32(device, 0x9a0824, base_824 | 0x00030000);
 		nvkm_wr32(device, GP100_TRIM_MCLK_SEL, 0x00010011);
 		nvkm_wr32(device, GP100_TRIM_MCLK_SEL, 0x00010010);
 		nvkm_wr32(device, GP100_TRIM_MCLK_SEL, 0x00010000);
@@ -938,7 +940,7 @@ gp100_ram_switch_refmpll(struct nvkm_device *device, u32 fbpa_mask,
 	nvkm_wr32(device, 0x9a0ed4, 0x40000000);
 	nvkm_wr32(device, 0x9a0ed4, 0x00000000);
 	nvkm_wr32(device, 0x9a0824, base_824);
-	udelay(15);
+	udelay(from_drampll ? 300 : 15);
 	nvkm_wr32(device, 0x9a0670, s->r670);
 
 	if (from_drampll) {
@@ -1642,12 +1644,16 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 	}
 
 	if (park) {
+		u32 pfifo_sav;
+
 		/* Never pause FB while any display CRTC/SOR is actively scanning out. */
 		if (gp100_ram_display_active(device)) {
 			mutex_unlock(&gr->mclk_lock);
 			return -EBUSY;
 		}
 
+		pfifo_sav = nvkm_rd32(device, GP100_PFIFO_FB_IFACE);
+		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav & ~1U);
 		gp100_ram_fb_flush(device);
 		nvkm_wr32(device, GP100_PPWR_OUTPUT_SET, GP100_PPWR_FB_PAUSE);
 		if (!gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
@@ -1655,11 +1661,15 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 					 GP100_PPWR_FB_PAUSE, 10000)) {
 			nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR,
 				  GP100_PPWR_FB_PAUSE);
+			nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
 			mutex_unlock(&gr->mclk_lock);
 			return -EBUSY;
 		}
 		usleep_range(50, 75);
 
+		if (gr->use_drampll)
+			gp100_ram_train_partitions(device, gr->fbpa_mask,
+						   GP100_FBPA_TRAIN_CMD_STOP);
 		gp100_ram_enter_self_refresh(device, gr->high_200);
 		train_ok = gp100_ram_switch_refmpll(device, gr->fbpa_mask,
 						    &gr->boot_cfg,
@@ -1676,6 +1686,7 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 		resumed = gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
 					      GP100_PPWR_FB_PAUSE, 0, 10000);
 		nvkm_wr32(device, 0x9a0200, final_200);
+		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
 
 		if (!pll_ok || !train_ok || !resumed) {
 			nvkm_warn(subdev,
@@ -1690,6 +1701,8 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 				   gp100_ram_measure_mclk_mhz(device));
 		}
 	} else {
+		u32 pfifo_sav;
+
 		if (gr->use_drampll) {
 			nvkm_wr32(device, GP100_DRAMPLL_REG, 0x98010000);
 			(void)nvkm_rd32(device, GP100_DRAMPLL_REG);
@@ -1699,6 +1712,8 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 			(void)nvkm_rd32(device, GP100_TRIM_MCLK_ALT);
 		}
 
+		pfifo_sav = nvkm_rd32(device, GP100_PFIFO_FB_IFACE);
+		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav & ~1U);
 		gp100_ram_fb_flush(device);
 		nvkm_wr32(device, GP100_PPWR_OUTPUT_SET, GP100_PPWR_FB_PAUSE);
 		if (!gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
@@ -1706,6 +1721,7 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 					 GP100_PPWR_FB_PAUSE, 10000)) {
 			nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR,
 				  GP100_PPWR_FB_PAUSE);
+			nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
 			if (gr->use_drampll) {
 				nvkm_wr32(device, GP100_TRIM_MCLK_ALT,
 					  gr->saved.trim_alt);
@@ -1771,6 +1787,7 @@ gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 		resumed = gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
 					      GP100_PPWR_FB_PAUSE, 0, 10000);
 		nvkm_wr32(device, 0x9a0200, final_200);
+		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
 
 		if (!resumed) {
 			nvkm_error(subdev, "ram: FB_PAUSE release ACK timeout on unpark\n");
