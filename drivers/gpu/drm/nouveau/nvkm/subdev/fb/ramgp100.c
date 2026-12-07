@@ -186,22 +186,6 @@ struct gp100_ram_saved {
 	bool has_mem_vref;
 };
 
-struct gp100_ram_idle {
-	struct mutex mclk_lock; /* serializes runtime idle MCLK park/unpark */
-	struct gp100_ram_saved saved;
-	struct gp100_ram_vbios_cfg boot_cfg;
-	struct gp100_ram_vbios_cfg high_cfg;
-	struct gp100_refmpll_plan rplan;
-	struct gp100_drampll_plan dplan;
-	u32 fbpa_mask;
-	u32 boot_mhz;
-	u32 high_mhz;
-	u32 high_200;
-	bool use_drampll;
-	bool idle_park_ready;
-	bool parked;
-};
-
 static bool
 gp100_ram_poll_mask(struct nvkm_device *device, u32 reg, u32 mask, u32 val,
 		    unsigned int timeout_us)
@@ -1324,6 +1308,22 @@ gp100_ram_select_vbios_target(struct nvkm_subdev *subdev,
 	*target_mhz = best_mhz;
 	return 0;
 }
+
+struct gp100_ram_idle {
+	struct mutex mclk_lock; /* serializes runtime idle MCLK park/unpark */
+	struct gp100_ram_saved saved;
+	struct gp100_ram_vbios_cfg boot_cfg;
+	struct gp100_ram_vbios_cfg high_cfg;
+	struct gp100_refmpll_plan rplan;
+	struct gp100_drampll_plan dplan;
+	u32 fbpa_mask;
+	u32 boot_mhz;
+	u32 high_mhz;
+	u32 high_200;
+	bool use_drampll;
+	bool idle_park_ready;
+	bool parked;
+};
 
 static int
 gp100_ram_boot_mclk(struct nvkm_ram *ram)
