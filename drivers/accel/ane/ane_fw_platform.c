@@ -398,6 +398,10 @@ const struct ane_fw_platform ane_h17_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* ADT dart-isp dapf-instance-0: 0x401660000..0x401660003. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
