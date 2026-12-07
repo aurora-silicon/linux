@@ -676,6 +676,12 @@ struct dcp_s2r_test_ops;
 /* After a failed HPD read in dcp_hdmi_off_unplug_work() */
 #define DCP_HDMI_OFF_RETRY_MS	500
 
+enum dcp_hdmi_reconnect_action {
+	DCP_HDMI_RECONNECT_NONE = 0,
+	DCP_HDMI_RECONNECT_UNPLUG,
+	DCP_HDMI_RECONNECT_POWEROFF,
+};
+
 struct apple_dcp {
 	struct dcp_camera_indicator camera_ind;
 	/* Generation-specific wire/transaction state, sharing the common KMS owner. */
@@ -1245,6 +1251,7 @@ struct apple_dcp {
 	bool s2r_stopped;
 	bool s2r_hdmi_irq_disabled;
 	/* Fixed HDMI attachment state under dcp_typec_fabric_lock. */
+	enum dcp_hdmi_reconnect_action hdmi_reconnect_action;
 	unsigned int hdmi_hpd_retries;
 	bool hdmi_s2r_reported;		/* Reported before the sleep IRQ mask. */
 	bool hdmi_release_retry;	/* Firmware still owns the reported port. */
@@ -1310,6 +1317,7 @@ struct apple_dcp {
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	const struct dcp_s2r_test_ops *s2r_test_ops;
 	/* Fixed-port link requests from the IRQ thread or its retry work. */
+	void (*test_poweroff)(struct apple_dcp *dcp, bool pipe_unplugged);
 	int (*test_dptx_connect)(struct apple_dcp *dcp, u32 port);
 	int (*test_dptx_release)(struct apple_dcp *dcp, u32 port);
 #endif
@@ -1844,6 +1852,9 @@ void dcp_announce_arm(struct apple_dcp *dcp);
 void dcp_announce_work(struct work_struct *work);
 void dcp_external_crtc_released(struct apple_dcp *dcp);
 void dcp_external_link_fault(struct apple_dcp *dcp);
+void dcp_fabric_set_hdmi_reconnect(struct apple_dcp *dcp, enum dcp_hdmi_reconnect_action action);
+void dcp_hdmi_poweroff_unplugged(struct apple_dcp *dcp);
+void disconnected_hpd_event(struct apple_connector *con);
 int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp);
 
 /* A KUnit test can wait here for the work it races with. */
@@ -1887,7 +1898,6 @@ void dcp_disable_typec_work(struct apple_dcp *dcp, bool release_cable);
 void dcp_enable_typec_work(struct apple_dcp *dcp);
 void dcp_swap_watchdog(struct work_struct *work);
 bool dcp_hdmi_off_hotplug(struct apple_dcp *dcp, bool connected);
-void disconnected_hpd_event(struct apple_connector *con);
 void iomfb_scanout_put_h17p(struct apple_dcp *dcp, struct iomfb_scanout_h17p *scanout);
 bool dcp_hdmi_pq_from_sdr(struct apple_dcp *dcp, bool mode_lost);
 void iomfb_opaque_x_complete(struct apple_dcp *dcp, void *out, void *cookie);

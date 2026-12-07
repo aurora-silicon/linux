@@ -733,13 +733,19 @@ bool dcp_typec_phy_release(struct apple_dcp *dcp)
 	return true;
 }
 
-static void dcp_hdmi_forget_attachment(struct apple_dcp *dcp)
+static void dcp_hdmi_forget_release(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp_typec_fabric_lock);
-	dcp->hdmi_hpd_retries = 0;
 	dcp->hdmi_s2r_reported = false;
 	dcp->hdmi_release_retry = false;
 	dcp->hdmi_unplug_notify_owed = false;
+}
+
+static void dcp_hdmi_forget_attachment(struct apple_dcp *dcp)
+{
+	dcp_hdmi_forget_release(dcp);
+	dcp->hdmi_hpd_retries = 0;
+	dcp->hdmi_reconnect_action = DCP_HDMI_RECONNECT_NONE;
 }
 
 static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
@@ -1420,8 +1426,9 @@ static bool dcp_hdmi_release_matches(struct apple_dcp *dcp, enum dcp_hdmi_releas
 {
 	bool port_connected = READ_ONCE(dcp->dptxport[0].connected);
 
+	/* A released port can still be waiting for its reconnect sample. */
 	if (!port_connected)
-		dcp_hdmi_forget_attachment(dcp);
+		dcp_hdmi_forget_release(dcp);
 	switch (scope) {
 	case DCP_HDMI_RELEASE_STALE:
 		return !connected && port_connected;
@@ -1634,45 +1641,126 @@ static void dcp_hdmi_queue_retry(struct apple_dcp *dcp)
 			 msecs_to_jiffies(DCP_HDMI_HPD_DEBOUNCE_MS));
 }
 
+static bool dcp_hdmi_owns_output(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	return !dcp_is_typec_output(dcp) && dcp->hdmi_hpd && !dcp->active_typec_route;
+}
+
+void dcp_fabric_set_hdmi_reconnect(struct apple_dcp *dcp, enum dcp_hdmi_reconnect_action action)
+{
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp_hdmi_owns_output(dcp))
+		action = DCP_HDMI_RECONNECT_NONE;
+
+	if (action != DCP_HDMI_RECONNECT_NONE) {
+		dcp->hdmi_hpd_retries = DCP_HDMI_HPD_RETRY_LIMIT;
+		/* With an IRQ, resume starts the timer after unmasking it. */
+		if (!dcp->hdmi_hpd_irq)
+			dcp_hdmi_queue_retry(dcp);
+	} else if (dcp->hdmi_reconnect_action != DCP_HDMI_RECONNECT_NONE) {
+		dcp->hdmi_hpd_retries = 0;
+	}
+	dcp->hdmi_reconnect_action = action;
+}
+
+static void dcp_hdmi_retry_failed_read(struct apple_dcp *dcp, bool recheck)
+{
+	if (recheck && dcp->hdmi_hpd_retries)
+		dcp->hdmi_hpd_retries--;
+	else
+		dcp->hdmi_hpd_retries = DCP_HDMI_HPD_RETRY_LIMIT;
+	if (dcp->hdmi_hpd_retries)
+		dcp_hdmi_queue_retry(dcp);
+	else
+		dcp->hdmi_reconnect_action = DCP_HDMI_RECONNECT_NONE;
+}
+
+/* Return true if a fixed low needs the firmware power-off outside the fabric lock. */
+static bool dcp_hdmi_process_locked(struct apple_dcp *dcp, bool recheck)
+{
+	bool settle = dcp_hdmi_recheck_edges(dcp);
+	int level = 0;
+
+	lockdep_assert_held(&dcp_typec_fabric_lock);
+	/* Suspend clears the suppressed latch before publishing count-only mode. */
+	if (smp_load_acquire(&dcp->hdmi_hpd_count_only)) {
+		WRITE_ONCE(dcp->hdmi_hpd_suppressed, true);
+		goto clear;
+	}
+	if (recheck && READ_ONCE(dcp->s2r_hdmi_irq_disabled))
+		goto clear;
+
+	if (recheck) {
+		if (settle)
+			level = dcp_hdmi_recheck_presence(dcp);
+		if (!level && !dcp->hdmi_hpd_retries)
+			return false;
+	}
+	if (level >= 0)
+		level = dcp_hdmi_update_locked(dcp);
+	if (level < 0) {
+		dcp_hdmi_retry_failed_read(dcp, recheck);
+		return false;
+	}
+	/* Catch a change during the oneshot IRQ or a firmware/debounce wait. */
+	if (settle)
+		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
+	if (!level && dcp_hdmi_owns_output(dcp)) {
+		if (dcp->hdmi_reconnect_action == DCP_HDMI_RECONNECT_POWEROFF)
+			return true;
+		if (dcp->hdmi_reconnect_action == DCP_HDMI_RECONNECT_UNPLUG)
+			disconnected_hpd_event(dcp->connector);
+	}
+clear:
+	dcp->hdmi_reconnect_action = DCP_HDMI_RECONNECT_NONE;
+	dcp->hdmi_hpd_retries = 0;
+	return false;
+}
+
+static void dcp_hdmi_process(struct apple_dcp *dcp, bool recheck)
+{
+	s64 edges;
+	int level;
+
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		if (!dcp_hdmi_process_locked(dcp, recheck))
+			return;
+		edges = atomic64_read(&dcp->hdmi_hpd_edges);
+	}
+
+	/* A desktop port release can sleep. Confirm low again before powering off. */
+	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		bool live = dcp_hdmi_owns_output(dcp) && !READ_ONCE(dcp->hdmi_hpd_count_only) &&
+			    !READ_ONCE(dcp->s2r_hdmi_irq_disabled);
+
+		if (dcp->hdmi_reconnect_action != DCP_HDMI_RECONNECT_POWEROFF)
+			return;
+		if (live && (level || atomic64_read(&dcp->hdmi_hpd_edges) != edges)) {
+			if (level < 0)
+				dcp_hdmi_retry_failed_read(dcp, recheck);
+			else
+				dcp_hdmi_queue_retry(dcp);
+			return;
+		}
+		dcp->hdmi_reconnect_action = DCP_HDMI_RECONNECT_NONE;
+		dcp->hdmi_hpd_retries = 0;
+		if (!live)
+			return;
+	}
+	dcp_hdmi_poweroff_unplugged(dcp);
+}
+
 static void dcp_hdmi_recheck_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
 					     struct apple_dcp, hdmi_recheck_wq);
-	bool settle;
-	int ret;
 
 	/* Oneshot unmask precedes thread completion. Never wait under fabric. */
 	if (dcp->hdmi_hpd_irq)
 		synchronize_irq(dcp->hdmi_hpd_irq);
-	guard(mutex)(&dcp_typec_fabric_lock);
-	/* Suspend clears the suppressed latch before publishing count-only mode. */
-	if (smp_load_acquire(&dcp->hdmi_hpd_count_only)) {
-		WRITE_ONCE(dcp->hdmi_hpd_suppressed, true);
-		dcp->hdmi_hpd_retries = 0;
-		return;
-	}
-	if (READ_ONCE(dcp->s2r_hdmi_irq_disabled)) {
-		dcp->hdmi_hpd_retries = 0;
-		return;
-	}
-	settle = dcp_hdmi_recheck_edges(dcp);
-	ret = settle ? dcp_hdmi_recheck_presence(dcp) : 0;
-	if (!ret && !dcp->hdmi_hpd_retries)
-		return;
-	if (ret < 0 || dcp_hdmi_update_locked(dcp) < 0) {
-		if (!dcp->hdmi_hpd_retries)
-			dcp->hdmi_hpd_retries = DCP_HDMI_HPD_RETRY_LIMIT;
-		else
-			dcp->hdmi_hpd_retries--;
-		if (dcp->hdmi_hpd_retries)
-			dcp_hdmi_queue_retry(dcp);
-		return;
-	}
-
-	dcp->hdmi_hpd_retries = 0;
-	/* Catch a level change during this update's firmware/debounce waits. */
-	if (settle)
-		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
+	dcp_hdmi_process(dcp, true);
 }
 
 static void dcp_hybrid_work(struct work_struct *work);
@@ -1709,10 +1797,12 @@ static const struct dcp_fabric_resume_sample_ops dcp_resume_sample_ops = {
 
 void dcp_fabric_hdmi_resume(struct apple_dcp *dcp)
 {
-	if (!dcp_hdmi_settle_enabled(dcp))
-		return;
 	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp_fabric_run_resume_sample(true, &dcp_resume_sample_ops, dcp);
+	dcp_fabric_run_resume_sample(dcp_hdmi_settle_enabled(dcp), &dcp_resume_sample_ops, dcp);
+	if (dcp->hdmi_reconnect_action != DCP_HDMI_RECONNECT_NONE) {
+		dcp->hdmi_hpd_retries = DCP_HDMI_HPD_RETRY_LIMIT;
+		dcp_hdmi_queue_retry(dcp);
+	}
 }
 
 /*
@@ -6323,16 +6413,7 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 	/* Desktop retries already wait this interval on the workqueue. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		msleep(DCP_HDMI_HPD_DEBOUNCE_MS);
-	guard(mutex)(&dcp_typec_fabric_lock);
-	if (dcp_hdmi_update_locked(dcp) < 0) {
-		dcp->hdmi_hpd_retries = DCP_HDMI_HPD_RETRY_LIMIT;
-		dcp_hdmi_queue_retry(dcp);
-		return IRQ_HANDLED;
-	}
-	dcp->hdmi_hpd_retries = 0;
-	/* The GPIO edge detector is off throughout an oneshot handler. */
-	if (dcp_hdmi_recheck_edges(dcp))
-		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
+	dcp_hdmi_process(dcp, false);
 	return IRQ_HANDLED;
 }
 

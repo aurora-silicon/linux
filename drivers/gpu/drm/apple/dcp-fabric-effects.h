@@ -105,6 +105,7 @@ struct dcp_fabric_hdmi_ops {
 	void (*connect_fixed)(void *ctx);
 };
 
+/* A fixed low returns zero. A high or borrowed output has been handled. */
 static inline int dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 				      void *ctx)
 {
@@ -115,7 +116,7 @@ static inline int dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 		return level;
 	if (borrowed) {
 		if (!level)
-			return 0;
+			return 1;
 		if (ops->keep_order(ctx)) {
 			ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
 			level = ops->read_hpd(ctx);
@@ -126,7 +127,7 @@ static inline int dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 		} else if (!ops->dual_stream(ctx)) {
 			ops->waiting(ctx);
 		}
-		return 0;
+		return 1;
 	}
 	if (!level) {
 		ops->observed(ctx, false, false);
@@ -140,7 +141,7 @@ static inline int dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
 	ops->observed(ctx, level > 0, true);
 	if (level > 0)
 		ops->connect_fixed(ctx);
-	return 0;
+	return level;
 }
 
 struct dcp_fabric_deactivate_ops {

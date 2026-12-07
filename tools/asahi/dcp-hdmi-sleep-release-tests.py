@@ -87,6 +87,8 @@ struct gpio_desc { int level; };
 struct dptx_port { bool connected; };
 static bool announced_disconnected;
 struct apple_dcp_typec_route { int unused; };
+enum { DCP_HDMI_RECONNECT_NONE, DCP_HDMI_RECONNECT_UNPLUG };
+#define lockdep_assert_held(lock) assert(*(lock))
 struct apple_dcp {
 	struct device *dev;
 	struct platform_device pdev;
@@ -96,7 +98,9 @@ struct apple_dcp {
 	struct dptx_port dptxport[2];
 	bool sleep_v27_hdmi, hdmi_hpd_suppressed;
 	s64 hdmi_hpd_edges;
-	bool reported, hold;
+	bool hdmi_s2r_reported, hdmi_release_retry, hdmi_unplug_notify_owed, hold;
+	unsigned int hdmi_hpd_retries;
+	int hdmi_reconnect_action;
 };
 static struct apple_dcp *the_dcp;
 static struct platform_device *to_platform_device(struct device *dev) { (void)dev; return &the_dcp->pdev; }
@@ -126,11 +130,6 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 	dcp->dptxport[port].connected = false;
 	return 0;
 }
-static void dcp_hdmi_forget_attachment(struct apple_dcp *dcp)
-{
-	assert(dcp_typec_fabric_lock);
-	dcp->reported = false;
-}
 static void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
 {
 	(void)why;
@@ -142,21 +141,20 @@ static void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why)
 	reinits++;
 	reinit_at = ++order;
 }
-static int dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
+static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 {
 	(void)poweroff_unplugged;
 	reconnects++;
 	reconnect_at = ++order;
 	/* As dcp_dptx_connect_raw(): a port still connected is skipped, nothing announced. */
 	if (dcp->hdmi_hpd->level < 0)
-		return dcp->hdmi_hpd->level;
+		return;
 	if (dcp->dptxport[0].connected)
-		return 0;
+		return;
 	if (dcp->hdmi_hpd->level) {
 		dcp->dptxport[0].connected = true;
 		announced_disconnected = false;
 	}
-	return 0;
 }
 @@FUNCS@@
 int main(void)
@@ -169,7 +167,8 @@ int main(void)
 	s64 ms[2], edges = 1;
 	int fail = 0, ret;
 
-#define RESET() do { d = (struct apple_dcp){ .dev = &dev, .fixed_phy = &phy, .hdmi_hpd = &hpd, .reported = true, .hold = true }; \
+#define RESET() do { d = (struct apple_dcp){ .dev = &dev, .fixed_phy = &phy, .hdmi_hpd = &hpd, .hdmi_s2r_reported = true, .hold = true }; \
+	d.hdmi_hpd_retries = 5; d.hdmi_reconnect_action = DCP_HDMI_RECONNECT_UNPLUG; \
 	d.dptxport[0].connected = true; hpd.level = 1; the_dcp = &d; disconnects = reinits = reconnects = 0; \
 	disconnect_ret = release_ret = releases = 0; announced_disconnected = false; order = reinit_at = reconnect_at = 0; locked_at_disconnect = locked_at_release = false; \
 	ms[0] = ms[1] = -1; } while (0)
@@ -180,17 +179,18 @@ int main(void)
 	RESET(); ret = dcp_fabric_hdmi_sleep_release(&d, ms, NULL);
 	CHECK("hdmi display released", ret == 1 && disconnects == 1 && !d.dptxport[0].connected);
 	CHECK("released under the fabric lock", locked_at_disconnect && !dcp_typec_fabric_lock);
-	CHECK("old attachment forgotten", !d.reported && !d.hold);
+	CHECK("old attachment forgotten", !d.hdmi_s2r_reported && !d.hold &&
+	      !d.hdmi_hpd_retries && d.hdmi_reconnect_action == DCP_HDMI_RECONNECT_NONE);
 	CHECK("release marked", d.sleep_v27_hdmi);
 	CHECK("release timed", ms[0] == 7 && ms[1] == 0);
 	/* Either indication of a pending converter request keeps its original link. */
 	RESET(); d.hdmi_hpd_suppressed = true;
 	ret = dcp_fabric_hdmi_sleep_release(&d, ms, NULL);
 	CHECK("suppressed pulse preserves link", ret == -EBUSY && !disconnects &&
-	      !d.sleep_v27_hdmi && d.dptxport[0].connected && d.reported && d.hold);
+	      !d.sleep_v27_hdmi && d.dptxport[0].connected && d.hdmi_s2r_reported && d.hold);
 	RESET(); ret = dcp_fabric_hdmi_sleep_release(&d, ms, &edges);
 	CHECK("changed edge count preserves link", ret == -EBUSY && !disconnects &&
-	      !d.sleep_v27_hdmi && d.dptxport[0].connected && d.reported && d.hold);
+	      !d.sleep_v27_hdmi && d.dptxport[0].connected && d.hdmi_s2r_reported && d.hold);
 	d.hdmi_hpd_edges = edges;
 	ret = dcp_fabric_hdmi_sleep_release(&d, ms, &edges);
 	CHECK("unchanged edge count permits release", ret == 1 && disconnects == 1 && d.sleep_v27_hdmi);
@@ -219,7 +219,7 @@ int main(void)
 	RESET(); disconnect_ret = -16; release_ret = -5; ret = dcp_fabric_hdmi_sleep_release(&d, ms, NULL);
 	CHECK("refused HPD low and release: error returned, marked", ret == -16 && releases == 1 &&
 	      d.dptxport[0].connected && d.sleep_v27_hdmi);
-	CHECK("unreleased attachment kept", d.reported && d.hold);
+	CHECK("unreleased attachment kept", d.hdmi_s2r_reported && d.hold);
 
 	/* A released display is not released twice. */
 	RESET(); dcp_fabric_hdmi_sleep_release(&d, ms, NULL);
@@ -259,7 +259,9 @@ def extract(path, ret, name):
 
 
 def run(mutation):
-    funcs = (extract(FABRIC, "int", "dcp_fabric_hdmi_sleep_release") + "\n" +
+    funcs = (extract(FABRIC, "void", "dcp_hdmi_forget_release") + "\n" +
+             extract(FABRIC, "void", "dcp_hdmi_forget_attachment") + "\n" +
+             extract(FABRIC, "int", "dcp_fabric_hdmi_sleep_release") + "\n" +
              extract(V27, "bool", "dcp_v27_hdmi_replug"))
     if mutation:
         old, new = MUTATIONS[mutation]

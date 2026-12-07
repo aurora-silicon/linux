@@ -983,8 +983,6 @@ static int dcp_desktop_shmem_setup(struct apple_dcp *dcp,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con);
-
 bool dcp_is_external_h17p(struct apple_dcp *dcp)
 {
 	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL;
@@ -3747,13 +3745,23 @@ int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 		 * inputs drops HPD on all of them): it ends with the Type-C
 		 * display, not with HPD here.
 		 */
-		if (!READ_ONCE(dcp->active_typec_route) && dcp->connector &&
-		    READ_ONCE(dcp->connector->connected)) {
+		if (READ_ONCE(dcp->active_typec_route))
+			return 1;
+		if (dcp->connector && READ_ONCE(dcp->connector->connected)) {
 			dev_info(dcp->dev, "HDMI display unplugged\n");
 			disconnected_hpd_event(dcp->connector);
-			dcp_dptx_disconnect(dcp, 0);
+			if (dcp->hdmi_reconnect_action == DCP_HDMI_RECONNECT_UNPLUG)
+				dcp->hdmi_reconnect_action = DCP_HDMI_RECONNECT_NONE;
+			ret = dcp_dptx_disconnect(dcp, 0);
 			dcp_fabric_hdmi_unplugged_locked(dcp);
+		} else if (dcp->hdmi_reconnect_action && READ_ONCE(dptx->connected)) {
+			/* The firmware can start port 0 before reporting a sink. */
+			ret = dcp_dptx_disconnect(dcp, 0);
+		} else {
+			return 0;
 		}
+		if (ret && dcp->hdmi_reconnect_action)
+			return ret;
 		return 0;
 	}
 	/*
@@ -3763,7 +3771,7 @@ int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 	if (READ_ONCE(dcp->active_typec_route) || READ_ONCE(dcp->hdmi_yielded)) {
 		dev_info(dcp->dev, "HDMI display waits: its pipeline drives a Type-C display\n");
 		dcp_fabric_hybrid_kick(dcp, 1000);
-		return 0;
+		return 1;
 	}
 
 	mutex_lock(&dcp->hpd_mutex);
@@ -3775,12 +3783,12 @@ int dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp)
 		mutex_unlock(&dcp->hpd_mutex);
 		dev_dbg(dcp->dev, "HDMI cold plug: HPD pulse on the connected port: %d\n",
 			ret);
-		return 0;
+		return 1;
 	}
 	mutex_unlock(&dcp->hpd_mutex);
 
 	dcp_dptx_connect(dcp, 0);
-	return 0;
+	return 1;
 }
 
 int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
@@ -4599,7 +4607,7 @@ out:
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
+void disconnected_hpd_event(struct apple_connector *con)
 {
 	struct platform_device *pdev;
 
@@ -5873,6 +5881,12 @@ static void dcp_external_audio_init(struct apple_dcp *dcp)
  */
 static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 {
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+	if (dcp->test_poweroff) {
+		dcp->test_poweroff(dcp, pipe_unplugged);
+		return;
+	}
+#endif
 	KUNIT_STATIC_STUB_REDIRECT(_dcp_poweroff, dcp, pipe_unplugged);
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
@@ -5921,11 +5935,18 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 	dcp_hdr_metadata_forget(dcp);
 }
 
+void dcp_hdmi_poweroff_unplugged(struct apple_dcp *dcp)
+{
+	if (!READ_ONCE(dcp->active_typec_route) && !READ_ONCE(dcp->dptxport[0].connected))
+		_dcp_poweroff(dcp, false);
+}
+
 static void dcp_resume_enable_irq(void *ctx)
 {
 	struct apple_dcp *dcp = ctx;
 
 	enable_irq(dcp->hdmi_hpd_irq);
+	WRITE_ONCE(dcp->s2r_hdmi_irq_disabled, false);
 }
 
 static void dcp_resume_sample(void *ctx)
@@ -5943,21 +5964,28 @@ static const struct dcp_fabric_resume_ops dcp_resume_ops = {
  * unplug when no sink is present). Shared by initial bring-up and deep sleep
  * recovery.
  */
-static int dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
+static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugged)
 {
 	int hpd;
 	int ret;
 
 	if (dcp_is_typec_output(dcp) || !dcp->hdmi_hpd ||
-	    READ_ONCE(dcp->active_typec_route))
-		return 0;
+	    READ_ONCE(dcp->active_typec_route)) {
+		dcp_fabric_set_hdmi_reconnect(dcp, DCP_HDMI_RECONNECT_NONE);
+		return;
+	}
 
 	/* Check HPD before enabling the edge-triggered IRQ. */
 	hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 	if (hpd < 0) {
+		enum dcp_hdmi_reconnect_action action = poweroff_unplugged ?
+			DCP_HDMI_RECONNECT_POWEROFF : DCP_HDMI_RECONNECT_UNPLUG;
+
 		dev_warn(dcp->dev, "HDMI HPD read failed: %d\n", hpd);
-		return hpd;
+		dcp_fabric_set_hdmi_reconnect(dcp, action);
+		return;
 	}
+	dcp_fabric_set_hdmi_reconnect(dcp, DCP_HDMI_RECONNECT_NONE);
 	dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, hpd);
 
 	if (hpd && !READ_ONCE(dcp->hdmi_yielded)) {
@@ -5970,7 +5998,6 @@ static int dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplugg
 		else if (dcp->connector)
 			disconnected_hpd_event(dcp->connector);
 	}
-	return 0;
 }
 
 /* A rise during the firmware release can reach the IRQ while the port still looks live. */
@@ -6108,20 +6135,15 @@ static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
 
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
-	bool replay_hdmi = false;
-
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))
 			dcp_dptx_connect(dcp, 0);
 	} else {
-		replay_hdmi = dcp_fixed_hdmi_reconnect(dcp, true) < 0;
+		dcp_fixed_hdmi_reconnect(dcp, true);
 	}
 
-	if (dcp->hdmi_hpd_irq) {
+	if (dcp->hdmi_hpd_irq)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
-		if (replay_hdmi)
-			dcp_hdmi_replay_plug(dcp, true);
-	}
 
 	return 0;
 }
@@ -11644,10 +11666,8 @@ static void dcp_s2r_hdmi_irq_disable(struct apple_dcp *dcp)
 
 static void dcp_s2r_hdmi_irq_enable(struct apple_dcp *dcp)
 {
-	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled) {
+	if (dcp->hdmi_hpd_irq && dcp->s2r_hdmi_irq_disabled)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
-		WRITE_ONCE(dcp->s2r_hdmi_irq_disabled, false);
-	}
 }
 
 static bool dcp_pmc_interface_configured(struct device *dev)
@@ -14708,7 +14728,6 @@ int dcp_hdmi_disconnect(struct apple_dcp *dcp)
 static int dcp_platform_resume(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
-	bool replay_hdmi = false;
 
 	dcp->sleep_fw_runs = false;
 	/* Still down: the display subsystem's resume, after this one, starts this DCP. */
@@ -14762,7 +14781,7 @@ static int dcp_platform_resume(struct device *dev)
 				dcp->dptxport[0].connected = false;
 				dcp->dptxport[1].connected = false;
 			}
-			replay_hdmi = dcp_fixed_hdmi_reconnect(dcp, false) < 0;
+			dcp_fixed_hdmi_reconnect(dcp, false);
 		}
 		/*
 		 * The suspend took the same steps before its stop as for a sleep the
@@ -14825,11 +14844,8 @@ restore:
 	if (dcp->hdmi_hpd_irq)
 		dcp_hdmi_unplugged_in_sleep(dcp);
 	/* Observe future edges before sampling any edges lost in sleep. */
-	if (dcp->hdmi_hpd_irq) {
+	if (dcp->hdmi_hpd_irq)
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);
-		if (replay_hdmi)
-			dcp_hdmi_replay_plug(dcp, true);
-	}
 	if (dcp->external_native)
 		enable_work(&dcp->external_audio_work);
 

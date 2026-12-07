@@ -113,7 +113,9 @@ struct device { int unused; };
 struct gpio_desc { int level; };
 struct apple_connector { bool connected; };
 struct dptx_port { bool connected; };
+enum { DCP_HDMI_RECONNECT_NONE };
 struct apple_dcp {
+	int hdmi_reconnect_action;
 	struct device *dev;
 	void *active_typec_route;
 	struct apple_connector *connector;
@@ -458,7 +460,7 @@ def main():
             function(fabric, 'dcp_hdmi_s2r_note_reported') + '\n' +
             function(fabric, 'dcp_hdmi_s2r_clear_reported') + '\n' +
             function(fabric, 'dcp_hdmi_mark_release_retry') + '\n' +
-            function(fabric, 'dcp_hdmi_forget_attachment') + '\n' + parts['low'] +
+            function(fabric, 'dcp_hdmi_forget_release') + '\n' + parts['low'] +
             '\n' + parts['matches'] + '\n' + parts['release'] +
             '\n' + function(fabric, 'dcp_hdmi_release_low') +
             '\n' + parts['suspend'] + '\n' + parts['resume'] + checks)
