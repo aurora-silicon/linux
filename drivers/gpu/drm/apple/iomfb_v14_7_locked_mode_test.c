@@ -325,14 +325,22 @@ static void v14_lm_rejected_vrr_range_does_not_split(struct kunit *test)
 }
 
 /*
- * A ProMotion board whose swaps carry no timing words (J514C) never enables
+ * A ProMotion board whose swaps carry no timing words never enables
  * zero-range fallback, never splits, and never stamps swaps.
  */
+static const struct dcp_v14_board v14_lm_non_stamping_board = {
+	.name = "test-non-stamping",
+	.promotion = true,
+	.swap_timestamps = false,
+};
+
 static void v14_lm_non_stamping_board_zero_vrr(struct kunit *test)
 {
 	struct v14_lm_blob *blob = v14_lm_build_timing(test, 120U << 16,
 						       true, 0, true, 0);
-	struct v14_lm_fixture *f = v14_lm_setup(test, &dcp_v14_board_j514c, blob);
+	struct v14_lm_fixture *f = v14_lm_setup(test,
+						&v14_lm_non_stamping_board,
+						blob);
 
 	KUNIT_ASSERT_EQ(test, dcp_v14_mode(f->dcp, f->v14), 0);
 	KUNIT_ASSERT_EQ(test, f->dcp->nr_modes, 1U);
@@ -348,7 +356,9 @@ static void v14_lm_non_stamping_board_explicit_vrr(struct kunit *test)
 	struct v14_lm_blob *blob = v14_lm_build_timing(test, 120U << 16,
 						       true, 48U << 16,
 						       true, 120U << 16);
-	struct v14_lm_fixture *f = v14_lm_setup(test, &dcp_v14_board_j514c, blob);
+	struct v14_lm_fixture *f = v14_lm_setup(test,
+						&v14_lm_non_stamping_board,
+						blob);
 
 	KUNIT_ASSERT_EQ(test, dcp_v14_mode(f->dcp, f->v14), 0);
 	KUNIT_ASSERT_EQ(test, f->dcp->nr_modes, 1U);
