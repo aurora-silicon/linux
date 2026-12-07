@@ -48,6 +48,11 @@
 /* The internal panel, handed over by the boot loader */
 #include "t6050-k114-k116-display.dtsi"
 
+&dcp {
+	/* Native panel and camera housing measured from the front panel image. */
+	apple,panel-cutout = <3024 1986 1456 18 112 56 28 28>;
+};
+
 /*
  * The 14.2-inch 3024x1986 panel's active area (254 dpi, the notch rows included), for the
  * DPI only (the ADT carries none)
