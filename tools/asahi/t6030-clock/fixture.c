@@ -30,7 +30,7 @@ typedef uint64_t u64;
 /* REGISTER_DEFINES */
 struct atcphy_hw {
 	enum atcphy_generation gen;
-	bool t8122_tunnel_clock;
+	bool restore_after_pd_off;
 };
 struct apple_atcphy {
 	const struct atcphy_hw *hw;
@@ -39,6 +39,7 @@ struct apple_atcphy {
 	struct {
 		u8 *core;
 	} regs;
+	bool idle_rpm, mode_dirty, pipe_pending, pd_was_off;
 	bool tunnel_clock_on;
 	u8 tunnel_rate, tunnel_users, tunnel_dpin_rate[2];
 	unsigned tunnel_source[2];
@@ -47,9 +48,28 @@ struct apple_atcphy {
 		bool prepared, changed, restored;
 	} cio_sleep;
 };
+struct device_node {
+	const char *compatible;
+};
 struct phy {
 	const void *ops;
 	struct apple_atcphy *data;
+	struct {
+		struct device_node *of_node;
+	} dev;
+};
+static bool of_device_is_compatible(const struct device_node *np, const char *s)
+{
+	return np && !strcmp(np->compatible, s);
+}
+/* include/linux/phy/phy-dp.h: the DP tunnel options only. */
+struct phy_configure_opts_dp {
+	u8 set_rate : 1, set_lanes : 1, set_voltages : 1, set_tunnel_rate : 1;
+	unsigned int tunnel_dpin;
+	u8 tunnel_rate;
+};
+union phy_configure_opts {
+	struct phy_configure_opts_dp dp;
 };
 struct apple_dcp;
 struct apple_dcp_typec_route {
@@ -68,7 +88,7 @@ struct apple_dcp {
 	u64 tb_generation;
 	struct apple_dcp_typec_route *active_typec_route;
 	struct {
-		bool active, xbar_up, clock_ok;
+		bool active, xbar_up, clock_ok, clock_held;
 		u64 generation;
 		void *xbar;
 	} split;
@@ -87,14 +107,11 @@ static bool of_machine_is_compatible(const char *s)
 {
 	return !strcmp(s, machine);
 }
-/* The display processors of the modeled machine have its compatible. */
-static bool dcp_is_t6030_fabric(const struct apple_dcp *dcp)
+static int atcphy_restore_after_pd_off(struct apple_atcphy *p)
 {
-	return !strcmp(machine, "apple,t6030");
+	return 0;
 }
-static void atcphy_restore_after_pd_off(struct apple_atcphy *p)
-{
-}
+static inline void atcphy_rpm_sync_locked(struct apple_atcphy *p) { (void)p; }
 static void udelay(unsigned us)
 {
 }
@@ -145,8 +162,26 @@ static int apple_t6050_dp_tunnel_clock(struct phy *p, unsigned clock, u8 rate)
 	return t6050_error;
 }
 /*
- * Production: of_device_is_compatible(dcp->dev->of_node, "apple,t8132-dcpext").
- * These are T6030 DCPs: the T8132 dcpext paths must never be taken.
+ * T6040 ATC PHY (t6040-usb2.c): one pixel clock per DP IN adapter (0 or 1),
+ * set through phy_configure() with set_tunnel_rate alone, recorded.
+ */
+static unsigned t6040_calls, t6040_dpin;
+static u8 t6040_rate;
+static int t6040_error;
+static int phy_configure(struct phy *p, union phy_configure_opts *opts)
+{
+	assert(of_device_is_compatible(p->dev.of_node, "apple,t6040-atcphy"));
+	assert(opts->dp.set_tunnel_rate && !opts->dp.set_rate &&
+	       !opts->dp.set_lanes && !opts->dp.set_voltages);
+	t6040_calls++;
+	t6040_dpin = opts->dp.tunnel_dpin;
+	t6040_rate = opts->dp.tunnel_rate;
+	return t6040_error;
+}
+/*
+ * Production: an apple,t8132-dcpext the M4 backend adopts (dcp_t8132_ext_m4_node():
+ * not a J773g one on firmware 27.2). These are T6030 DCPs: the T8132 dcpext
+ * paths must never be taken.
  */
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
 {
@@ -255,8 +290,7 @@ int main(int argc, char **argv)
 			       apple_dp_tunnel_t6030_pclk(source, dpin));
 	u8 regs[0x10000] = { 0 };
 	registers = regs;
-	/* The T6030 PHY's match data (apple,t6030-atcphy). */
-	struct atcphy_hw hw = { .gen = ATCPHY_GENERATION_T8122, .t8122_tunnel_clock = true };
+	struct atcphy_hw hw = { .gen = ATCPHY_GENERATION_T8122 };
 	struct apple_atcphy d = { .hw = &hw,
 				  .regs.core = regs,
 				  .mode = APPLE_ATCPHY_MODE_USB4 };
@@ -282,10 +316,39 @@ int main(int argc, char **argv)
 		printf("PASS %s: DP IN n on tunnel clock n + 1, rate kept only when set\n", name);
 		return 0;
 	}
+	if (!strcmp(name, "t6040-tunnel-clock")) {
+		/*
+		 * The PHY's compatible picks the path, not the machine: a T6040
+		 * ATC PHY takes the rate through phy_configure() on T6040 and
+		 * T6041 alike, and neither the ATC nor the T6050 provider is
+		 * called. A T6030 machine with that PHY takes the same path.
+		 */
+		const char *const machines[] = { "apple,t6040", "apple,t6041", "apple,t6030" };
+		struct device_node t6040_atcphy = { .compatible = "apple,t6040-atcphy" };
+		u8 route_rate;
+		phy.dev.of_node = &t6040_atcphy;
+		for (unsigned m = 0; m < 3; m++) {
+			machine = machines[m];
+			t6040_calls = 0;
+			t6040_error = 0;
+			for (unsigned dpin = 0; dpin < 2; dpin++) {
+				assert(!t6050_clock_call(&phy, dpin, 0x1e, &route_rate));
+				assert(t6040_dpin == dpin && t6040_rate == 0x1e && route_rate == 0x1e);
+				assert(!t6050_clock_call(&phy, dpin, 0, &route_rate));
+				assert(t6040_dpin == dpin && !t6040_rate && !route_rate);
+			}
+			assert(t6040_calls == 4);
+			/* A clock that failed to start leaves the route's rate alone. */
+			t6040_error = -ETIMEDOUT;
+			assert(t6050_clock_call(&phy, 1, 0x14, &route_rate) == -ETIMEDOUT &&
+			       route_rate == 0x55);
+		}
+		assert(!t6050_calls && !writes && !polls && !crossbar_stops);
+		printf("PASS %s: T6040 ATC PHY tunnel clock through phy_configure\n", name);
+		return 0;
+	}
 	if (!strcmp(name, "wrong-generation")) {
-		/* Another PHY's match data: no T8122 tunnel clock. */
 		hw.gen = ATCPHY_GENERATION_T8103;
-		hw.t8122_tunnel_clock = false;
 		assert(clock_call(&phy, 0, 0, 0x14) == -EOPNOTSUPP && !writes);
 		return 0;
 	}

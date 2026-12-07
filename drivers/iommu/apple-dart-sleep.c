@@ -119,8 +119,7 @@ int apple_dart_sleep_bind(struct device *backend, struct device *client,
 	struct apple_dart *dart;
 	int ret;
 
-	if (!of_machine_is_compatible("apple,j713") || !cfg || !cfg->stream_maps[0].dart ||
-	    cfg->stream_maps[1].dart)
+	if (!cfg || !cfg->stream_maps[0].dart || cfg->stream_maps[1].dart)
 		return -ENODEV;
 	dart = cfg->stream_maps[0].dart;
 	if ((!dart->managed_sids) || dart->hw->type != DART_T8110 || !READ_ONCE(dart->iommu.ready))
@@ -364,8 +363,9 @@ static int apple_dart_sleep_idle(struct apple_dart_sleep_state *s)
 {
 	struct apple_dart *dart = s->dart;
 	u32 params = readl(dart->regs + DART_PARAMS2);
-	unsigned int ports = max(FIELD_GET(DART_T8110_PARAMS2_READ_PORTS, params),
-				 FIELD_GET(DART_T8110_PARAMS2_WRITE_PORTS, params));
+	unsigned int rports = FIELD_GET(DART_T8110_PARAMS2_READ_PORTS, params);
+	unsigned int wports = FIELD_GET(DART_T8110_PARAMS2_WRITE_PORTS, params);
+	unsigned int ports = max(rports, wports);
 	int ret;
 
 	if (!ports || ports > 4 || dart_power_fault_pending(dart->regs, &s->power))

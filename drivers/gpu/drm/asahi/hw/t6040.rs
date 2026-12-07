@@ -59,12 +59,17 @@ pub(crate) const CONFIG: Config = Config {
     m5: None,
     adopt_root_entries: false,
     fabric_bridge: false,
-    sleep_restart: false,
+    sleep_restart: true,
     // The firmware's per-slot recovery keys are not known for this build; recovery relies on
     // the firmware's own blame.
     recovery_slot_keys: None,
     // Userspace drives this GPU as a G16 part.
     gpu_generation: GpuGen::G16,
+    // Measured on a 20-core M4 Pro (firmware 25G83, m4.212): mesh draws of 1000 and 2048
+    // workgroups whose workgroups count themselves in and out with atomics never had more than
+    // 256 running at once, with 32 or 64 invocations and 0 to 28 KiB of shared memory each;
+    // 128-invocation workgroups peaked at 124-204.
+    max_mesh_workgroups: 256,
     // The macOS 26.6.2 boot firmware (iBoot mBoot-18000.161.10) loads the 25G83 GPU firmware.
     firmware: fw::variant::Firmware::Identified(&[fw::variant::Build {
         os_version: [26, 6, 2],
@@ -104,6 +109,18 @@ pub(crate) const CONFIG: Config = Config {
                     0xd7, 0x25, 0x26, 0x4d, 0x48, 0x31, 0xb9, 0x5a, 0x5b, 0x8a, 0x37, 0x5a, 0xbf,
                     0x2f, 0xb5, 0xcd, 0xfb, 0xd6, 0xd7, 0xcb, 0xc7, 0xf1, 0xba, 0xa2, 0xcc, 0x8b,
                     0x37, 0xee, 0x5d, 0x6e, 0x5e, 0x98,
+                ],
+            },
+            crate::fwid::FirmwareBuild {
+                name: "Apple GFX 25G83 for T6040 (normalized loaded image, third alternate J616s fill)",
+                text_size: 0x60000,
+                data_size: 0x138000,
+                entropy: &[[0x59839, 0x5991c]],
+                boot_filled: &[],
+                text_sha256: [
+                    0x19, 0xd9, 0x97, 0x49, 0x3e, 0x00, 0x76, 0x3d, 0xe3, 0x1f, 0x40, 0x0a, 0x59,
+                    0x2d, 0x8a, 0xea, 0xe6, 0xbd, 0x11, 0x72, 0xc5, 0x85, 0x96, 0x61, 0x78, 0x1b,
+                    0x42, 0x15, 0xde, 0xbc, 0x87, 0x0b,
                 ],
             },
         ],

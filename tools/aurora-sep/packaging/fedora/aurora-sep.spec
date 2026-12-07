@@ -8,7 +8,7 @@
 
 Name:           aurora-sep
 Version:        1
-Release:        13%{?dist}
+Release:        15%{?dist}
 Summary:        Loader and desktop integration for the Apple SEP fingerprint driver
 
 License:        GPL-2.0-only
@@ -24,7 +24,6 @@ Source7:        fprintd-no-timeout.conf.in
 Source8:        logind-aurora-sep.conf
 Source9:        aurora-sep-greeter-fingerprint
 Source10:       aurora-sep-greeter-fingerprint.service
-Source14:       aurora-sep-greeter-refresh.service
 Source15:       aurora-sep-policy-change
 Source11:       aurora_sep.te
 Source12:       aurora_sep.fc
@@ -99,16 +98,14 @@ unit() {
 unit %{SOURCE0} %{SOURCE1} aurora-sep-load
 unit %{SOURCE5} %{SOURCE6} aurora-sep-ready
 unit %{SOURCE9} %{SOURCE10} aurora-sep-greeter-fingerprint
-install -Dpm 0644 %{SOURCE14} %{buildroot}%{_unitdir}/aurora-sep-greeter-refresh.service
 install -Dpm 0755 %{SOURCE15} %{buildroot}%{_sbindir}/aurora-sep-policy-change
-sed -i "s|^\(Exec[A-Za-z]*=\)/usr/local/sbin/aurora-sep-greeter-fingerprint|\1%{_libexecdir}/aurora-sep-greeter-fingerprint|" %{buildroot}%{_unitdir}/aurora-sep-greeter-refresh.service
 install -Dpm 0644 %{SOURCE2} \
     %{buildroot}%{_unitdir}/fprintd.service.d/aurora-sep.conf
 grep -qx 'ExecStart=%{_libexecdir}/fprintd' %{_unitdir}/fprintd.service
 sed 's|@FPRINTD@|%{_libexecdir}/fprintd|' %{SOURCE7} \
     >%{buildroot}%{_unitdir}/fprintd.service.d/50-aurora-sep-no-timeout.conf
 install -Dpm 0644 %{SOURCE8} \
-    %{buildroot}%{_prefix}/lib/systemd/logind.conf.d/50-aurora-sep.conf
+    %{buildroot}%{_prefix}/lib/systemd/logind.conf.d/05-aurora-sep.conf
 install -Dpm 0755 %{SOURCE16} %{buildroot}%{_bindir}/sep-bio-identities
 install -Dpm 0755 %{SOURCE26} %{buildroot}%{_bindir}/aurora-sep
 sed -i "s|^\(Exec[A-Za-z]*=\)/usr/local/sbin/|\1%{_libexecdir}/|" \
@@ -136,14 +133,14 @@ install -Dpm 0644 %{modulename}.pp.bz2 \
     %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
 
 %post
-%systemd_post aurora-sep.timer aurora-sep.service aurora-sep-ready.service aurora-touchid-setup.service aurora-sep-greeter-fingerprint.service aurora-sep-greeter-refresh.service
+%systemd_post aurora-sep.timer aurora-sep.service aurora-sep-ready.service aurora-touchid-setup.service aurora-sep-greeter-fingerprint.service
 
 %preun
-%systemd_preun aurora-sep.timer aurora-sep.service aurora-sep-ready.service aurora-touchid-setup.service aurora-sep-greeter-fingerprint.service aurora-sep-greeter-refresh.service
+%systemd_preun aurora-sep.timer aurora-sep.service aurora-sep-ready.service aurora-touchid-setup.service aurora-sep-greeter-fingerprint.service
 
 %postun
 # Never restart them: the driver attaches to the enclave once per boot.
-%systemd_postun aurora-sep.timer aurora-sep.service aurora-sep-ready.service aurora-touchid-setup.service aurora-sep-greeter-fingerprint.service aurora-sep-greeter-refresh.service
+%systemd_postun aurora-sep.timer aurora-sep.service aurora-sep-ready.service aurora-touchid-setup.service aurora-sep-greeter-fingerprint.service
 
 %pre selinux
 %selinux_relabel_pre -s %{selinuxtype}
@@ -185,11 +182,10 @@ fi
 %{_unitdir}/aurora-sep.service
 %{_unitdir}/aurora-sep-ready.service
 %{_unitdir}/aurora-sep-greeter-fingerprint.service
-%{_unitdir}/aurora-sep-greeter-refresh.service
 %dir %{_unitdir}/fprintd.service.d
 %{_unitdir}/fprintd.service.d/aurora-sep.conf
 %{_unitdir}/fprintd.service.d/50-aurora-sep-no-timeout.conf
-%{_prefix}/lib/systemd/logind.conf.d/50-aurora-sep.conf
+%{_prefix}/lib/systemd/logind.conf.d/05-aurora-sep.conf
 %{_presetdir}/80-aurora-sep.preset
 
 %files selinux
@@ -197,6 +193,16 @@ fi
 %ghost %verify(not md5 size mode mtime) %{_sharedstatedir}/selinux/%{selinuxtype}/active/modules/200/%{modulename}
 
 %changelog
+* Wed Nov 25 2026 Matt <mmdisbro@gmail.com> - 1-15
+- aurora-sep-selinux 1.4.0: label the kernel's catacomb replacement files
+  (/var/lib/.apple-sep-catacomb-*.bin.new) as SEP state at creation, and let
+  the kernel set the mode of (setattr), rename and unlink state files. Install
+  it before a kernel that publishes catacombs by atomic replacement.
+
+* Sat Nov 21 2026 Ryan Murray <ryan@aurorasilicon.org> - 1-14
+- Install the logind drop-in as 05-aurora-sep.conf, so that a distribution's
+  or an administrator's power key setting overrides it
+
 * Fri Nov 20 2026 Diljit Singh <hey@djdev.me> - 1-13
 - SEP writes are always on: aurora-sep-load runs modprobe apple_sep with no
   options, since the driver no longer has xart_writes or provision_keybag

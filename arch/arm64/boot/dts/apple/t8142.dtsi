@@ -4,8 +4,10 @@
  * Firmware fills RAM and CPU release addresses. Keep new devices disabled;
  * CPU harvesting, firmware handoff and enables need separate qualification.
  */
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/spmi/spmi.h>
 
 / {
 	#address-cells = <2>;
@@ -27,6 +29,49 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 
+		/*
+		 * capacity-dmips-mhz: E 671 / P 1024, measured on J815 (pinned
+		 * integer loop at each cluster's top OPP, best of 3: E 0.1045 /
+		 * P 0.1597 per MHz).
+		 */
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+				core1 {
+					cpu = <&cpu1>;
+				};
+				core2 {
+					cpu = <&cpu2>;
+				};
+				core3 {
+					cpu = <&cpu3>;
+				};
+				core4 {
+					cpu = <&cpu4>;
+				};
+				core5 {
+					cpu = <&cpu5>;
+				};
+			};
+
+			cluster1 {
+				core0 {
+					cpu = <&cpu6>;
+				};
+				core1 {
+					cpu = <&cpu7>;
+				};
+				core2 {
+					cpu = <&cpu8>;
+				};
+				core3 {
+					cpu = <&cpu9>;
+				};
+			};
+		};
+
 		cpu0: cpu@0 {
 			status = "disabled";
 			compatible = "apple,t8142-e";
@@ -34,6 +79,8 @@
 			reg = <0 0x0>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <671>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -43,6 +90,8 @@
 			reg = <0 0x1>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <671>;
+			#cooling-cells = <2>;
 		};
 
 		cpu2: cpu@2 {
@@ -52,6 +101,8 @@
 			reg = <0 0x2>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <671>;
+			#cooling-cells = <2>;
 		};
 
 		cpu3: cpu@3 {
@@ -61,6 +112,8 @@
 			reg = <0 0x3>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <671>;
+			#cooling-cells = <2>;
 		};
 
 		cpu4: cpu@4 {
@@ -70,6 +123,8 @@
 			reg = <0 0x4>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <671>;
+			#cooling-cells = <2>;
 		};
 
 		cpu5: cpu@5 {
@@ -79,6 +134,8 @@
 			reg = <0 0x5>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <671>;
+			#cooling-cells = <2>;
 		};
 
 		cpu6: cpu@10100 {
@@ -88,6 +145,8 @@
 			reg = <0 0x10100>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 
 		cpu7: cpu@10101 {
@@ -97,6 +156,8 @@
 			reg = <0 0x10101>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 
 		cpu8: cpu@10102 {
@@ -106,6 +167,8 @@
 			reg = <0 0x10102>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 
 		cpu9: cpu@10103 {
@@ -115,6 +178,8 @@
 			reg = <0 0x10103>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 	};
 
@@ -129,7 +194,6 @@
 	};
 
 	cpu_pmu: pmu {
-		status = "disabled";
 		compatible = "apple,t8142-pmu";
 		interrupt-parent = <&aic>;
 		/* The AIC raises both clusters' PMU FIQs as this one, as on T8140. */
@@ -206,6 +270,19 @@
 		#size-cells = <1>;
 		status = "disabled";
 	};
+
+	/*
+	 * The CPU clusters' power-gate enables, in /arm-io/pmgr reg[34]: E at
+	 * +0x0 and P at +0x60, the offsets T8132 has and the two words
+	 * AppleT8142PMGR's restoreHW sets. iBoot leaves P's clear, and the
+	 * boot core (P core 0) then never powers down in WFI. Same pmgr in
+	 * the J704, J813 and J815 ADTs.
+	 */
+	cluster_pwrgate: power-gate@380724000 {
+		compatible = "apple,t8142-cluster-pwrgate", "apple,cluster-pwrgate";
+		reg = <0x3 0x80724000 0x0 0x4>,
+		      <0x3 0x80724060 0x0 0x4>;
+	};
 };
 
 /* Native interfaces shared by the hardware-only board descriptions. */
@@ -224,7 +301,12 @@
 		reg = <0x3 0x90fc0000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 528 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
-		status = "disabled";
+		/*
+		 * No power-domains: AOP_DART is in the AOP's own power tree
+		 * (pmgr AOP_FILTER), which runs from before the handoff and
+		 * which the AP never switches off; the ADT gives dart-aop and
+		 * aop no power-gates.
+		 */
 	};
 
 	pmp_dart: iommu@380300000 {
@@ -232,6 +314,14 @@
 		reg = <0x3 0x80300000 0x0 0xc000>;
 		interrupts = <AIC_IRQ 1004 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		status = "disabled";
+	};
+
+	pmp_report: pmp-report@3803c0000 {
+		compatible = "apple,t8142-pmp-v2-report";
+		reg = <0x3 0x803c0000 0x0 0x20000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
 		status = "disabled";
 	};
 
@@ -290,3 +380,4 @@
 };
 
 #include "t8142-peripherals.dtsi"
+#include "t8142-psci-idle.dtsi"

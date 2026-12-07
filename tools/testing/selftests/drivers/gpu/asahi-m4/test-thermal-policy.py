@@ -197,14 +197,28 @@ print(unit)
 G16 = ROOT/'drivers/gpu/drm/asahi/g16'
 for path, call in [
         ('engine.rs', 'self.power.utilization.busy(now);'),
+        ('engine.rs', 'self.power.note_clpc_busy(now);'),
         ('poll.rs', 'self.power.utilization.idle(self.engine.stats.idle_from_ns);'),
+        ('poll.rs', 'self.power.note_clpc_idle(self.engine.stats.idle_from_ns);'),
         ('power.rs', '.govern(now, limit, !self.engine.flights.is_empty());'),
-        ('poll.rs', 'Ok(false)\n                        if firmware.recovery.failed().is_none()\n'
-                    '                            && firmware.power.utilization.decaying() =>\n'
-                    '                    {\n                        self.mod_poll('),
+        ('power.rs', 'if let Some(action) = self.power.clpc_busy.sample(now, !idle) {'),
+        ('poll.rs', 'fn arm_idle_power_poll(self: &Arc<Self>, firmware: &Firmware)'),
+        ('poll.rs', 'if firmware.power.clpc_holding() {'),
+        ('poll.rs', 'else if firmware.power.utilization.decaying() {'),
+        ('power.rs', 'if idle && self.power.clpc_hold.expire(now) {'),
+        ('recovery.rs', 'self.power.release_clpc_now();'),
+        ('sleep.rs', 'firmware.power.release_clpc_now();'),
+        ('poll.rs', 'shared.feed.note_flight(f.published_ns, now);'),
+        ('mod.rs', 'self.feed.begin_shutdown();'),
+        ('sleep.rs', 'self.feed.pause();'),
+        ('sleep.rs', 'self.feed_wq.drain();'),
+        ('sleep.rs', 'self.feed.release_floor();'),
 ]:
     assert (G16/path).read_text().count(call) == 1, (path, call)
-print('Governor connected at publication, drain, power service and idle re-arm')
+assert (G16/'poll.rs').read_text().count('self.arm_idle_power_poll(firmware);') == 3
+assert (G16/'poll.rs').read_text().count('self.queue_feed();') == 3
+assert (G16/'sleep.rs').read_text().count('feed.resume();') == 3
+print('Governor and CPU feed actuator connected at publication, drain, power service, sleep and idle re-arm')
 print(json.dumps(report,indent=2))
 
 # Read/reattach interleavings exercise the provider's actual epoch state helpers.
@@ -244,3 +258,168 @@ lease_unit=OUT/'gpu-lease.c';lease_unit.write_text(lease_source)
 run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fno-sanitize-recover=all',str(lease_unit),'-o',str(OUT/'gpu-lease')])
 run([str(OUT/'gpu-lease')])
 print('GPU attach epochs reject stale worker publications and stale detach, begin restricted, expire budgets and never wrap')
+
+# Validate shared -ENODATA hold logic and its call sites in G16 glue and PMP thermal.
+nodata_source = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <linux/soc/apple/pmp-cooling.h>
+int main(void) {
+    const unsigned long long t0 = 10000000000ULL;
+    /* Never hold without a prior valid timestamp or if time went backwards. */
+    assert(!apple_pmp_hold_nodata(0, 50000, t0, true));
+    assert(!apple_pmp_hold_nodata(0, 50000, t0, false));
+    assert(!apple_pmp_hold_nodata(t0 + 1, 50000, t0, true));
+    assert(!apple_pmp_hold_nodata(t0 + 1, 50000, t0, false));
+
+    /* Idle cool (<100 C) holds indefinitely; hot idle (>=100 C) uses transient window only. */
+    assert(apple_pmp_hold_nodata(t0, 99999, t0 + 10000000000ULL, true));
+    assert(apple_pmp_hold_nodata(t0, 100000, t0 + 100000000ULL, true));
+    assert(!apple_pmp_hold_nodata(t0, 100000, t0 + 100000001ULL, true));
+
+    /* Active <100 C holds across the 2 s gated window, then fails closed. */
+    assert(apple_pmp_hold_nodata(t0, 94000, t0 + APPLE_PMP_GATED_HOLD_NS - 1, false));
+    assert(apple_pmp_hold_nodata(t0, 99999, t0 + APPLE_PMP_GATED_HOLD_NS - 1, false));
+    assert(!apple_pmp_hold_nodata(t0, 99999, t0 + APPLE_PMP_GATED_HOLD_NS, false));
+
+    /* Active 100..105.999 C holds only a brief <=100 ms PMP SRAM refresh glitch. */
+    assert(apple_pmp_hold_nodata(t0, 100000, t0 + APPLE_PMP_TRANSIENT_HOLD_NS, false));
+    assert(apple_pmp_hold_nodata(t0, 105999, t0 + APPLE_PMP_TRANSIENT_HOLD_NS, false));
+    assert(!apple_pmp_hold_nodata(t0, 100000, t0 + APPLE_PMP_TRANSIENT_HOLD_NS + 1, false));
+    assert(!apple_pmp_hold_nodata(t0, 105999, t0 + APPLE_PMP_TRANSIENT_HOLD_NS + 1, false));
+
+    /* At or above passive throttling (106 C), -ENODATA always fails closed immediately. */
+    assert(!apple_pmp_hold_nodata(t0, APPLE_PMP_PASSIVE_MC, t0, false));
+    assert(!apple_pmp_hold_nodata(t0, APPLE_PMP_PASSIVE_MC, t0, true));
+    assert(!apple_pmp_hold_nodata(t0, 110000, t0 + 1000000ULL, false));
+    return 0;
+}
+'''
+nodata_unit = OUT/'nodata-hold.c'; nodata_unit.write_text(nodata_source)
+nodata_bin = build(ROOT, OUT, nodata_unit)
+run([str(nodata_bin)])
+assert 'apple_pmp_hold_nodata(' in (G16/'glue.c').read_text()
+# apple-pmp-thermal reaches the shared hold through its gated-hold helper.
+assert '#include "apple-pmp-hold.h"' in (ROOT/'drivers/thermal/apple-pmp-thermal.c').read_text()
+assert 'apple_pmp_hold_nodata(' in (ROOT/'drivers/thermal/apple-pmp-hold.h').read_text()
+print('Shared -ENODATA hold masks brief PMP refresh glitches below passive trip and fails closed above')
+
+# Validate G16 OPP-backed thermal power-actor arithmetic (T8122/G15G 8-state table + 9/10-state tables).
+power_actor_source = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include "@HEADER@"
+
+int main(void) {
+    /* T8122 8-state OPP table (S1..S8, mW). */
+    const u32 t8122[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
+        0, 3444, 5725, 7658, 9798, 12427, 15965, 18857, 21022, 0, 0
+    };
+    u32 bad_zero[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
+        0, 3444, 0, 7658, 9798, 12427, 15965, 18857, 21022, 0, 0
+    };
+    u32 bad_order[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
+        0, 3444, 8000, 7658, 9798, 12427, 15965, 18857, 21022, 0, 0
+    };
+    assert(asahi_g16_power_table_valid(t8122, 8));
+    assert(!asahi_g16_power_table_valid(bad_zero, 8));
+    assert(!asahi_g16_power_table_valid(bad_order, 8));
+    assert(!asahi_g16_power_table_valid(t8122, 1));
+    assert(!asahi_g16_power_table_valid(t8122, ASAHI_G16_POWER_MAX_PSTATES + 1));
+
+    assert(asahi_g16_power_max_state(8) == 7);
+    assert(asahi_g16_power_max_state(9) == 8);
+    assert(asahi_g16_power_max_state(10) == 8);
+    for (unsigned long s = 0; s <= 7; s++)
+        assert(asahi_g16_power_cooling_pstate(8, s) == 8 - s);
+    assert(asahi_g16_power_cooling_pstate(8, 8) == 1);
+    assert(asahi_g16_power_cooling_pstate(10, 0) == 10);
+    assert(asahi_g16_power_cooling_pstate(10, 7) == 3);
+    assert(asahi_g16_power_cooling_pstate(10, 8) == 1);
+
+    /* Idle timeout expires cleanly to 0% load while active/recent load is preserved. */
+    const u64 t0 = 10000000000ULL;
+    assert(asahi_g16_power_effective_load(true, 85, t0, t0 + 1000000000ULL) == 85);
+    assert(asahi_g16_power_effective_load(false, 85, 0, t0) == 0);
+    assert(asahi_g16_power_effective_load(false, 85, t0, t0 + ASAHI_G16_POWER_IDLE_NS - 1) == 85);
+    assert(asahi_g16_power_effective_load(false, 85, t0, t0 + ASAHI_G16_POWER_IDLE_NS) == 0);
+    assert(asahi_g16_power_effective_load(true, 150, t0, t0) == 100);
+
+    /* Requested power scales monotonically with load and clamps pstate. */
+    assert(asahi_g16_power_requested_mw(t8122, 8, 8, 100) == 21022);
+    assert(asahi_g16_power_requested_mw(t8122, 8, 8, 50) == 10511);
+    assert(asahi_g16_power_requested_mw(t8122, 8, 8, 0) == 0);
+    assert(asahi_g16_power_requested_mw(t8122, 8, 0, 100) == 3444);
+    assert(asahi_g16_power_requested_mw(t8122, 8, 99, 100) == 21022);
+
+    /* power2state selects the highest performance state within normalized budget. */
+    assert(asahi_g16_power_to_state(t8122, 8, 21022, 100) == 0); /* S8 */
+    assert(asahi_g16_power_to_state(t8122, 8, 18000, 100) == 2); /* S6 (15965 mW) */
+    assert(asahi_g16_power_to_state(t8122, 8, 6000, 100) == 6);  /* S2 (5725 mW) */
+    assert(asahi_g16_power_to_state(t8122, 8, 3000, 100) == 7);  /* S1 (3444 mW floor) */
+    assert(asahi_g16_power_to_state(t8122, 8, 3000, 50) == 6);   /* norm=6000 -> S2 */
+    assert(asahi_g16_power_to_state(t8122, 8, 0, 0) == 7);       /* idle hot -> S1 */
+    assert(asahi_g16_power_to_state(t8122, 8, 500, 0) == 0);     /* idle surplus -> S8 */
+    assert(asahi_g16_power_to_state(t8122, 8, 0xffffffffU, 1) == 0);
+
+    /*
+     * Multi-zone interleaving: a concurrent zone (or allow_maximum_power())
+     * sampling 20% load must not perturb an earlier zone's 100% grant-to-state
+     * conversion.
+     */
+    const u32 synth[ASAHI_G16_POWER_MAX_PSTATES + 1] = {
+        0, 2000, 5000, 10000, 16000, 0, 0, 0, 0, 0, 0
+    };
+    struct asahi_g16_power_samples samples = { 0 };
+    int zone1_owner = 0, zone2_owner = 0;
+    u32 z1_load = 0, z2_load = 0;
+
+    /* Single-zone baseline: 100% load with 5 W grant selects the 5 W level (state 2). */
+    unsigned long single_state = asahi_g16_power_to_state(synth, 4, 5000, 100);
+    assert(single_state == 2);
+
+    /* Interleaved: zone 1 samples 100%, zone 2 samples 20%, then zone 1 applies 5 W. */
+    asahi_g16_power_sample_record(&samples, &zone1_owner, 100);
+    asahi_g16_power_sample_record(&samples, &zone2_owner, 20);
+    assert(asahi_g16_power_sample_take(&samples, &zone1_owner, &z1_load));
+    assert(z1_load == 100);
+    assert(asahi_g16_power_to_state(synth, 4, 5000, z1_load) == single_state);
+    /* Second take without a fresh sample returns false (falls back to live load). */
+    assert(!asahi_g16_power_sample_take(&samples, &zone1_owner, &z1_load));
+    /* Zone 2's own sample stays intact. */
+    assert(asahi_g16_power_sample_take(&samples, &zone2_owner, &z2_load));
+    assert(z2_load == 20);
+
+    /* Same interleaving on the 8-state T8122 OPP table (5725 mW = S2 -> state 6). */
+    asahi_g16_power_sample_record(&samples, &zone1_owner, 100);
+    asahi_g16_power_sample_record(&samples, &zone2_owner, 20);
+    assert(asahi_g16_power_sample_take(&samples, &zone1_owner, &z1_load));
+    assert(asahi_g16_power_to_state(t8122, 8, 5725, z1_load) == 6);
+    assert(asahi_g16_power_sample_take(&samples, &zone2_owner, &z2_load));
+    assert(z2_load == 20);
+
+    /* Overflow and u32 sequence wrap evict only the oldest unused caller. */
+    struct asahi_g16_power_samples wrap = { .next_seq = 0xffffffffU - 2U };
+    int callers[ASAHI_G16_POWER_SAMPLE_SLOTS + 4] = { 0 };
+    for (u32 i = 0; i < ASAHI_G16_POWER_SAMPLE_SLOTS; i++)
+        asahi_g16_power_sample_record(&wrap, &callers[i], i % 101);
+    /* Updating caller 0 refreshes its seq so caller 1 becomes oldest. */
+    asahi_g16_power_sample_record(&wrap, &callers[0], 77);
+    asahi_g16_power_sample_record(&wrap, &callers[ASAHI_G16_POWER_SAMPLE_SLOTS], 91);
+    assert(!asahi_g16_power_sample_take(&wrap, &callers[1], &z1_load));
+    assert(asahi_g16_power_sample_take(&wrap, &callers[0], &z1_load) && z1_load == 77);
+    assert(asahi_g16_power_sample_take(&wrap, &callers[ASAHI_G16_POWER_SAMPLE_SLOTS], &z1_load) && z1_load == 91);
+    assert(!asahi_g16_power_sample_take(&wrap, NULL, &z1_load));
+    return 0;
+}
+'''.replace('@HEADER@', str(G16 / 'power_actor.h'))
+power_actor_unit = OUT / 'power-actor.c'
+power_actor_unit.write_text(power_actor_source)
+power_actor_bin = build(ROOT, OUT, power_actor_unit)
+run([str(power_actor_bin)])
+glue_text = (G16 / 'glue.c').read_text()
+assert 'asahi_g16_power_cooling_ops' in glue_text
+assert 'last_load' not in glue_text
+assert 'asahi_g16_power_sample_record(&cooling->samples, current, load)' in glue_text
+assert 'asahi_g16_power_sample_take(&cooling->samples, current,' in glue_text
+print('G16 OPP-backed thermal power-actor arithmetic verified')
