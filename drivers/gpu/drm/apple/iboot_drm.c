@@ -430,7 +430,9 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 				iboot_cancel_swap_locked(ib);
 				if (t8152_dptx_disconnect(disp, 0))
 					dev_err(dcp->dev, "DPTX release failed\n");
-				pwret = ibootep_set_power(dcp, false);
+				pwret = dcp_iboot_wait_audio_dma_idle(dcp);
+				if (!pwret)
+					pwret = ibootep_set_power(dcp, false);
 				if (!pwret || !hpd) {
 					int deact;
 
@@ -1022,7 +1024,9 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	ib->enabled = false;
 	iboot_cancel_swap_locked(ib);
 	if (ib->powered) {
-		ret = ibootep_set_power(ib->dcp, false);
+		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
+		if (!ret)
+			ret = ibootep_set_power(ib->dcp, false);
 		if (ret) {
 			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
 		} else {
@@ -1125,6 +1129,8 @@ static int iboot_relink_release_hw(struct dcp_iboot *ib)
 		return hook(ib);
 #endif
 	ret = t8152_dptx_disconnect(disp, 0);
+	if (!ret)
+		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
 	if (!ret)
 		ret = ibootep_set_power(ib->dcp, false);
 	if (!ret) {
