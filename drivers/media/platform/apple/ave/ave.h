@@ -189,6 +189,12 @@ enum ave_opcode {
  * TEXT 0x4224 zero.
  */
 #define AVE_FW_TEXT_CRC_T6041_26B123 0x05baded1
+/*
+ * The M4 Pro build preloaded by the macOS 27.2 (26B123) stub: TEXT 0x154000,
+ * DATA 0x12c000. The J616s's loader records this CRC, with the word at
+ * TEXT 0x4224 zero.
+ */
+#define AVE_FW_TEXT_CRC_T6040_26B123 0x416564e5
 #define AVE_FW_TEXT_CRC_T6050_26A428 0x87279429
 /* Firmware 27.2 (26B123) / T6050: TEXT 0x158000, DATA 0x134000. */
 #define AVE_FW_TEXT_CRC_T6050_26B123 0xd33ed3b4
