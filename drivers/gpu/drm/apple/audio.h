@@ -18,6 +18,10 @@ int dcp_audio_sink_eld(struct device *dev, u8 *eld, size_t size);
 void dcpaud_connect(struct platform_device *pdev, bool connected);
 void dcpaud_disconnect(struct platform_device *pdev);
 void dcpaud_refresh_eld(struct platform_device *pdev);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+bool dcpaud_kunit_refresh_eld(struct device *dcp_dev, u8 *stored_eld,
+			      bool connected);
+#endif
 int dcp_audio_dma_get(struct device *dev);
 void dcp_audio_dma_put(struct device *dev);
 

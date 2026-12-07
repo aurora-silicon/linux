@@ -50,7 +50,7 @@ ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_route_prepare', 'dcp_typec_rou
 KEEPS = {'dcp_dptx_sink_irq', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
          'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
-         'dcp_fabric_sleep_release', 'dcp_typec_test_link'}
+         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link'}
 for f, text in src.items():
     starts = [(m.start(), m.group(1))
               for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]
@@ -93,6 +93,8 @@ typedef uint64_t u64;
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define lockdep_assert_held(l) ((void)(l))
+#define mutex_lock(l) ((void)(l))
+#define mutex_unlock(l) ((void)(l))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define msecs_to_jiffies(ms) (ms)
 #define jiffies 1000UL
@@ -125,7 +127,7 @@ struct platform_device { struct device dev; struct apple_dcp *dcp; };
 struct work_struct { bool pending; };
 struct delayed_work { struct work_struct work; };
 struct mutex { int unused; };
-struct drm_device { int unused; };
+struct drm_device { struct mutex master_mutex; void *master; };
 struct drm_modeset_acquire_ctx { int unused; };
 struct drm_crtc { int unused; };
 struct drm_connector_state { struct drm_crtc *crtc; };
@@ -167,7 +169,7 @@ struct apple_dcp {
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready, mode_state;
 	void *avep, *hdmi_hpd, *tb_dpin_ctx, *tb_dpin_set_active;
 	struct { bool ext_pipe_off; } *desktop;
-	struct delayed_work typec_relink_wq, link_recovery_wq, typec_reconnect_wq;
+	struct delayed_work typec_relink_wq, typec_dropped_wq, link_recovery_wq, typec_reconnect_wq;
 	struct delayed_work placeholder_edid_wq, external_retry_wq;
 };
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
@@ -245,6 +247,11 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 p)
 	return 0;
 }
 static void dcp_queue_typec_reconnect(struct apple_dcp *d, unsigned long t) { (void)d; (void)t; }
+static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *d)
+{
+	d->typec_dropped_wq.work.pending = false;
+	dcp_relink_probe_cancel(&d->relink, true);
+}
 /* The link is up; the firmware reports the sink a little later. */
 static int dcp_dptx_connect(struct apple_dcp *d, u32 p)
 {
@@ -320,6 +327,7 @@ static void unlock(void) { locks_busy = false; }
 static void reset(void)
 {
 	releases = hotplugs = detaches = connects = 0;
+	drm.master = NULL;
 	during_wait = NULL;
 	locks_busy = false;
 	pm_suspend_target_state = PM_SUSPEND_ON;
@@ -367,6 +375,9 @@ int main(void)
 
 	reset(); unplug();
 	check("an unplug gives the CRTC back and tells userspace", released());
+	reset(); drm.master = &drm; unplug(); run_worker();
+	check("with a DRM master the unplug leaves the CRTC to it",
+	      !releases && !hotplugs && state.crtc == &crtc);
 	reset(); con.port_encoder = NULL; unplug(); run_worker();
 	check("a connector that is no Type-C port's keeps it", !releases && state.crtc);
 	reset(); locks_busy = true; unplug(); during_wait = unlock; replug();
@@ -421,4 +432,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS Type-C CRTC release: unplug, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')
+print('PASS Type-C CRTC release: unplug, DRM master, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')

@@ -102,7 +102,10 @@ static void topology_pipeline_identity_test(struct kunit *test)
 
 			dcp_typec_port_bind_connector(&t->port[p], false, connector, t->pdev[i]);
 			KUNIT_EXPECT_PTR_EQ(test, connector->dcp, NULL);
-			KUNIT_EXPECT_FALSE(test, dcp_typec_narrows(&t->dcp[i]));
+			/* Even a different tunnel owner must leave this fixed mask alone. */
+			dcp_typec_publish_owner(&t->route[p][i ^ 1], connector, true);
+			KUNIT_EXPECT_EQ(test, connector->port_encoder->possible_crtcs,
+					drm_crtc_mask(&t->crtc[i].base));
 			for (dpin = 0; dpin < DCP_FABRIC_DPIN_MAX; dpin++) {
 				route->tunnel_dpin = dpin;
 				KUNIT_EXPECT_PTR_EQ(test,

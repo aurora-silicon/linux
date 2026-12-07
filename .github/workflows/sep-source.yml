@@ -81,12 +81,18 @@ jobs:
         run: |
           rustup toolchain install 1.85.0 --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=1.85.0" >> "$GITHUB_ENV"
+      - name: Test read-only APFS diagnostics
+        run: |
+          python3 -m unittest discover -s tools/aurora-sep/tests -p test_xart_locator.py -v
+          python3 -m unittest discover -s tools/aurora-sep/tests -p test_extract_mesa_calibration.py -v
       - name: Test saved identity readers
         run: |
           python3 -m unittest tools/aurora-sep/tests/test_store_open_errors.py -v
           python3 -O -m unittest tools/aurora-sep/tests/test_store_open_errors.py -v
           python3 -m unittest tools/aurora-sep/tests/test_identity_preservation.py -v
           python3 -O -m unittest tools/aurora-sep/tests/test_identity_preservation.py -v
+      - name: Test sensor registration before capture
+        run: python3 -m unittest tools/aurora-sep/tests/test_verify_bringup.py -v
       - name: Test capture wiping on rejected reads
         run: |
           python3 -I tools/aurora-sep/tests/capture-error-wipe/run.py
