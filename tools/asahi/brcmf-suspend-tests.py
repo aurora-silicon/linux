@@ -50,6 +50,8 @@ enum { IRQ_NONE, IRQ_HANDLED, IRQ_WAKE_THREAD };
 #define brcmf_err(...) ((void)0)
 #define __brcmf_err(...) ((void)0)
 #define dev_info(d, ...) ((void)(d))
+#define dev_warn(d, ...) ((void)(d))
+#define BRCMF_PCIE_SETUP_WAIT_MS 5000
 #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
 #define BRCMF_MAX_IFS 4
@@ -73,6 +75,7 @@ struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct brcmf_pub *drvr; struct
 struct device { void *data; };
 struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short device; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
+ struct completion setup_done;
  bool reset_wanted;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
  bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep, wowl_deep_hot;
@@ -121,6 +124,8 @@ static int failure, translation, d0_error, probe_error;
 static u32 retain;
 static bool ack;
 static char applied[2];
+static long wait_for_completion_interruptible_timeout(struct completion *c, unsigned long t)
+{ (void)t; return c->done ? 1 : 0; }
 static void netif_stop_queue(struct net_device *n) { n->stopped=true; }
 static void netif_wake_queue(struct net_device *n) {
  assert(bus.state==BRCMF_BUS_UP); assert(devinfo.ready && devinfo.intr);
@@ -851,7 +856,7 @@ def main():
                    'brcmf_msgbuf_suspend', 'brcmf_msgbuf_resume'],
         'pcie': ['brcmf_pcie_quick_check_isr', 'brcmf_pcie_unblock_reset',
                  'brcmf_pcie_reprobe', 'brcmf_pcie_wowl_wake', 'brcmf_pcie_wowl_sleep',
-                 'brcmf_pcie_s2idle_sleep', 'brcmf_pcie_pm_prepare', 'brcmf_pcie_pm_complete',
+                 'brcmf_pcie_s2idle_sleep', 'brcmf_pcie_pm_wait_setup', 'brcmf_pcie_pm_prepare', 'brcmf_pcie_pm_complete',
                  'brcmf_pcie_wowl_deep_report', 'brcmf_pcie_pm_enter_D3', 'brcmf_pcie_pm_leave_D3'],
     }
     body = ''.join(function(sources[group], name)

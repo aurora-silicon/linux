@@ -21,6 +21,7 @@ actual = "\n".join(
         "brcmf_pcie_unblock_reset",
         "brcmf_pcie_sleep_finish",
         "brcmf_pcie_pm_enter_D3",
+        "brcmf_pcie_pm_wait_setup",
         "brcmf_pcie_pm_complete",
         "brcmf_pcie_pm_post_suspend_cb",
     )
@@ -45,6 +46,19 @@ variants = {
     ),
     "stuck-dark-hot-resume-reset": actual.replace(
         "else if (!apple_radio_sleep_owned(dev))", "else if (false)"
+    ),
+    "dark-held-waits-in-prepare": actual.replace(
+        "if (bus->dark_held)\n\t\treturn 0;", "if (false)\n\t\treturn 0;"
+    ),
+    "ignored-prepare-timeout": actual.replace(
+        "if (ret == 0)", "if (false)"
+    ),
+    "ignored-prepare-signal": actual.replace(
+        "if (ret < 0)", "if (false)"
+    ),
+    "ignored-failed-setup-wake": actual.replace(
+        "return smp_load_acquire(&devinfo->setup_complete) ? 0 : -EBUSY;",
+        "return 0;",
     ),
 }
 with tempfile.TemporaryDirectory(prefix="brcmf-sleep-lifetime-") as tmp:

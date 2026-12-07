@@ -8,6 +8,14 @@
 #include <stdlib.h>
 
 #define BRCMF_MAX_IFS 16
+#define BRCMF_PCIE_SETUP_WAIT_MS 5000
+#define ERESTARTSYS 512
+
+struct completion {
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	bool done;
+};
 
 struct device_driver {
 	int unused;
@@ -31,6 +39,7 @@ struct brcmf_pciedev_info {
 	bool s2idle_l1_suppressed;
 	int state, mbdata_resp_wait;
 	struct pci_dev *pdev;
+	struct completion setup_done;
 };
 struct brcmf_pciedev {
 	struct brcmf_pciedev_info *devinfo;
@@ -56,12 +65,56 @@ static struct device endpoint = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static _Thread_local bool endpoint_locked;
 static bool owned, dark_wake;
 static void (*finish_callback)(struct device *dev);
-static unsigned int allows, cancels, schedules, reprobes;
+static unsigned int allows, cancels, schedules, reprobes, warns;
 
-/* Synchronize the two overlap cases without sleeps or scheduler assumptions. */
+/* Synchronize the overlap cases without sleeps or scheduler assumptions. */
 static pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sync_cond = PTHREAD_COND_INITIALIZER;
 static bool watch_lock, lock_attempted, pause_allow, in_allow, release_allow;
+static bool in_wait, prepare_done, inject_wait_timeout, inject_wait_signal;
+static unsigned int wait_calls;
+
+static void init_completion(struct completion *x)
+{
+	pthread_mutex_init(&x->lock, NULL);
+	pthread_cond_init(&x->cond, NULL);
+	x->done = false;
+}
+
+static void complete_all(struct completion *x)
+{
+	pthread_mutex_lock(&x->lock);
+	x->done = true;
+	pthread_cond_broadcast(&x->cond);
+	pthread_mutex_unlock(&x->lock);
+}
+
+static unsigned long msecs_to_jiffies(unsigned int m)
+{
+	return m;
+}
+
+static long wait_for_completion_interruptible_timeout(struct completion *x,
+						      unsigned long timeout)
+{
+	assert(timeout > 0);
+	pthread_mutex_lock(&sync_lock);
+	wait_calls++;
+	in_wait = true;
+	pthread_cond_broadcast(&sync_cond);
+	pthread_mutex_unlock(&sync_lock);
+
+	if (inject_wait_signal)
+		return -ERESTARTSYS;
+	if (inject_wait_timeout)
+		return 0;
+
+	pthread_mutex_lock(&x->lock);
+	while (!x->done)
+		pthread_cond_wait(&x->cond, &x->lock);
+	pthread_mutex_unlock(&x->lock);
+	return 1;
+}
 
 static void device_lock(struct device *dev)
 {
@@ -156,7 +209,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 #define brcmf_err(...) ((void)0)
 #define brcmf_info(...) ((void)0)
 #define dev_info(dev, ...) ((void)(dev))
-#define dev_warn(dev, ...) ((void)(dev))
+#define dev_warn(dev, ...) ((void)(dev), warns++)
 static bool pm_dark_wake(void)
 {
 	return dark_wake;
@@ -265,6 +318,7 @@ static void bind(bool setup_complete)
 	assert(bus->bus_priv.pcie->devinfo);
 	bus->bus_priv.pcie->devinfo->pdev = &endpoint_pdev;
 	bus->bus_priv.pcie->devinfo->setup_complete = setup_complete;
+	init_completion(&bus->bus_priv.pcie->devinfo->setup_done);
 	endpoint.driver = &brcmf_pciedrvr.driver;
 	endpoint.data = bus;
 }
@@ -286,10 +340,16 @@ static void fresh(bool setup_complete)
 	assert(!endpoint.data);
 	watch_lock = lock_attempted = pause_allow = in_allow = release_allow =
 		false;
+	in_wait = false;
+	prepare_done = false;
+	inject_wait_timeout = false;
+	inject_wait_signal = false;
 	allows = 0;
 	cancels = 0;
 	schedules = 0;
 	reprobes = 0;
+	wait_calls = 0;
+	warns = 0;
 	finish_callback = NULL;
 	owned = true;
 	dark_wake = false;
@@ -330,6 +390,31 @@ static void *remove_thread(void *unused)
 	remove_binding();
 	device_unlock(&endpoint);
 	return NULL;
+}
+
+static void *prepare_thread(void *out_ret)
+{
+	struct brcmf_bus *bus;
+
+	device_lock(&endpoint);
+	bus = dev_get_drvdata(&endpoint);
+	*(int *)out_ret = brcmf_pcie_pm_wait_setup(&endpoint, bus,
+						   bus->bus_priv.pcie->devinfo);
+	device_unlock(&endpoint);
+	pthread_mutex_lock(&sync_lock);
+	prepare_done = true;
+	pthread_cond_broadcast(&sync_cond);
+	pthread_mutex_unlock(&sync_lock);
+	return NULL;
+}
+
+static void wait_for_prepare_wait(void)
+{
+	pthread_mutex_lock(&sync_lock);
+	while (!in_wait && !prepare_done)
+		pthread_cond_wait(&sync_cond, &sync_lock);
+	pthread_mutex_unlock(&sync_lock);
+	assert(in_wait);
 }
 
 static void wait_flag(bool *flag)
@@ -481,6 +566,99 @@ int main(void)
 	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
 	assert(reprobes == 1 && !((struct brcmf_bus *)endpoint.data)->dark_held);
 	remove_thread(NULL);
-	puts("PASS: Wi-Fi abort, binding replacement, overlapping remove/finish and reset replay");
+
+	/* ->prepare() waits for async firmware setup, then suspend succeeds. */
+	{
+		pthread_t preparer;
+		struct brcmf_pciedev_info *devinfo;
+		int ret = -1;
+
+		fresh(false);
+		devinfo = ((struct brcmf_bus *)endpoint.data)->bus_priv.pcie->devinfo;
+		assert(!pthread_create(&preparer, NULL, prepare_thread, &ret));
+		wait_for_prepare_wait();
+		devinfo->setup_complete = true;
+		complete_all(&devinfo->setup_done);
+		assert(!pthread_join(preparer, NULL));
+		assert(ret == 0 && wait_calls == 1);
+		assert(!suspend_endpoint());
+		host_complete();
+		remove_thread(NULL);
+	}
+
+	/*
+	 * Async setup failure signals setup_done before device_release_driver()
+	 * takes device_lock(): ->prepare() wakes, returns -EBUSY, releases
+	 * device_lock(), and unbind completes without deadlocking.
+	 */
+	{
+		pthread_t preparer;
+		struct brcmf_pciedev_info *devinfo;
+		int ret = 0;
+
+		fresh(false);
+		devinfo = ((struct brcmf_bus *)endpoint.data)->bus_priv.pcie->devinfo;
+		assert(!pthread_create(&preparer, NULL, prepare_thread, &ret));
+		wait_for_prepare_wait();
+		complete_all(&devinfo->setup_done);
+		device_lock(&endpoint);
+		remove_binding();
+		device_unlock(&endpoint);
+		assert(!pthread_join(preparer, NULL));
+		assert(ret == -EBUSY && wait_calls == 1 && !warns && !endpoint.data);
+	}
+
+	/* Timeout and signal interruption abort ->prepare() cleanly. */
+	{
+		struct brcmf_bus *bus;
+
+		fresh(false);
+		bus = endpoint.data;
+		inject_wait_timeout = true;
+		device_lock(&endpoint);
+		assert(brcmf_pcie_pm_wait_setup(&endpoint, bus,
+						bus->bus_priv.pcie->devinfo) == -EBUSY);
+		device_unlock(&endpoint);
+		assert(wait_calls == 1 && warns == 1);
+		remove_thread(NULL);
+
+		fresh(false);
+		bus = endpoint.data;
+		inject_wait_signal = true;
+		device_lock(&endpoint);
+		assert(brcmf_pcie_pm_wait_setup(&endpoint, bus,
+						bus->bus_priv.pcie->devinfo) == -ERESTARTSYS);
+		device_unlock(&endpoint);
+		assert(wait_calls == 1);
+		remove_thread(NULL);
+	}
+
+	/* Dark-held radio and already-initialized radio skip waiting in ->prepare(). */
+	{
+		struct brcmf_bus *bus;
+
+		fresh(false);
+		bus = endpoint.data;
+		bus->dark_held = true;
+		inject_wait_timeout = true;
+		device_lock(&endpoint);
+		assert(!brcmf_pcie_pm_wait_setup(&endpoint, bus,
+						 bus->bus_priv.pcie->devinfo));
+		device_unlock(&endpoint);
+		assert(wait_calls == 0);
+		remove_thread(NULL);
+
+		fresh(true);
+		bus = endpoint.data;
+		inject_wait_timeout = true;
+		device_lock(&endpoint);
+		assert(!brcmf_pcie_pm_wait_setup(&endpoint, bus,
+						 bus->bus_priv.pcie->devinfo));
+		device_unlock(&endpoint);
+		assert(wait_calls == 0);
+		remove_thread(NULL);
+	}
+
+	puts("PASS: Wi-Fi abort, binding replace, remove/finish, reset replay, prepare wait");
 	return 0;
 }

@@ -4,6 +4,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/completion.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/firmware.h>
@@ -418,6 +419,7 @@ struct brcmf_pciedev_info {
 	enum brcmf_pcie_state state;
 	/* Published only after the asynchronous firmware setup has completed. */
 	bool setup_complete;
+	struct completion setup_done;
 	/* This binding blocked reset work for the active radio transaction. */
 	bool sleep_reset_blocked;
 	bool in_irq;
@@ -475,6 +477,8 @@ struct brcmf_pciedev_info {
 	struct timer_list timer;
 #endif
 };
+
+#define BRCMF_PCIE_SETUP_WAIT_MS	5000
 
 struct brcmf_pcie_ringbuf {
 	struct brcmf_commonring commonring;
@@ -2087,7 +2091,9 @@ static int brcmf_pcie_reset(struct device *dev)
 		return -EBUSY;
 
 	WRITE_ONCE(devinfo->reset_wanted, false);
-	WRITE_ONCE(devinfo->setup_complete, false);
+	reinit_completion(&devinfo->setup_done);
+	/* Re-arm setup_done before clearing setup_complete. */
+	smp_store_release(&devinfo->setup_complete, false);
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 	brcmf_pcie_intr_disable(devinfo);
 	if (devinfo->irq_allocated)
@@ -2131,12 +2137,14 @@ static int brcmf_pcie_reset(struct device *dev)
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
 	if (!fwreq) {
 		dev_err(dev, "Failed to prepare FW request\n");
+		complete_all(&devinfo->setup_done);
 		return -ENOMEM;
 	}
 
 	err = brcmf_fw_get_firmwares(dev, fwreq, brcmf_pcie_setup);
 	if (err) {
 		dev_err(dev, "Failed to prepare FW request\n");
+		complete_all(&devinfo->setup_done);
 		kfree(fwreq);
 	}
 
@@ -3018,6 +3026,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	brcmf_pcie_fwcon_timer(devinfo, true);
 	/* Publish completed firmware setup before suspend admission. */
 	smp_store_release(&devinfo->setup_complete, true);
+	complete_all(&devinfo->setup_done);
 
 	return;
 
@@ -3028,6 +3037,8 @@ fail:
 		brcmf_pcie_bus_console_read(devinfo, true);
 		brcmf_fw_crashed(dev);
 	}
+	/* Wake any ->prepare() waiter before device_release_driver() takes device_lock(). */
+	complete_all(&devinfo->setup_done);
 	device_release_driver(dev);
 }
 
@@ -3312,6 +3323,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	devinfo->pdev = pdev;
 	init_waitqueue_head(&devinfo->mbdata_resp_wait);
+	init_completion(&devinfo->setup_done);
 	pcie_bus_dev = NULL;
 	devinfo->ci = brcmf_chip_attach(devinfo, pdev->device,
 					&brcmf_pcie_buscore_ops);
@@ -3893,6 +3905,41 @@ cleanup:
 
 
 /*
+ * Wait in ->prepare() (after PM_SUSPEND_PREPARE has released the PM notifier
+ * lock, and with dpm_list_mtx unlocked) for an in-flight asynchronous firmware
+ * setup started by cold resume reprobe or runtime reset, so a back-to-back
+ * suspend inside the 1-2 s reload window waits cleanly instead of failing with
+ * -EBUSY in brcmf_pcie_pm_enter_D3().
+ */
+static int brcmf_pcie_pm_wait_setup(struct device *dev,
+				    struct brcmf_bus *bus,
+				    struct brcmf_pciedev_info *devinfo)
+{
+	unsigned long timeout;
+	long ret;
+
+	if (bus->dark_held)
+		return 0;
+
+	/* Pairs with smp_store_release() in brcmf_pcie_reset() and brcmf_pcie_setup(). */
+	if (smp_load_acquire(&devinfo->setup_complete))
+		return 0;
+
+	timeout = msecs_to_jiffies(BRCMF_PCIE_SETUP_WAIT_MS);
+	ret = wait_for_completion_interruptible_timeout(&devinfo->setup_done,
+							timeout);
+	if (ret < 0)
+		return ret;
+	if (ret == 0) {
+		dev_warn(dev, "timed out waiting for async firmware setup before suspend\n");
+		return -EBUSY;
+	}
+
+	/* Pairs with smp_store_release() in brcmf_pcie_setup(). */
+	return smp_load_acquire(&devinfo->setup_complete) ? 0 : -EBUSY;
+}
+
+/*
  * On BCM4378 (Apple M1 / T8103), allowing the PCIe link into ASPM L1 across
  * s2idle causes a hard SoC reset while the radio transitions through MPC with
  * the function kept in D0. Suppress ASPM L1 (and its L1SS substates) from
@@ -3909,6 +3956,9 @@ static int brcmf_pcie_pm_prepare(struct device *dev)
 		return 0;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	ret = brcmf_pcie_pm_wait_setup(dev, bus, devinfo);
+	if (ret)
+		return ret;
 	/*
 	 * Before the wiphy's suspend, which keeps WoWLAN for a sleep deeper than
 	 * suspend-to-idle only with this: the device's wake source is the DT one

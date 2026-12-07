@@ -76,6 +76,7 @@ enum brcmf_bus_state { BRCMF_BUS_DOWN, BRCMF_BUS_UP };
 enum brcmf_pcie_state { BRCMFMAC_PCIE_STATE_DOWN, BRCMFMAC_PCIE_STATE_UP };
 
 struct mutex { int held; };
+struct completion { int unused; };
 struct device { void *drvdata; };
 struct pci_dev {
 	struct device dev;
@@ -99,6 +100,7 @@ struct brcmf_pciedev_info {
 	bool wowl_deep_hot;
 	bool reset_wanted;
 	bool setup_complete;
+	struct completion setup_done;
 	bool s2idle_l1_suppressed;
 	void *clm_fw;
 	void *txcap_fw;
@@ -157,6 +159,9 @@ static void msleep(unsigned ms) { (void)ms; }
 static void kfree(const void *p) { (void)p; }
 static bool apple_radio_sleep_owned(struct device *d) { (void)d; return false; }
 
+#define smp_store_release(p, v) (*(p) = (v))
+static void reinit_completion(struct completion *c) { (void)c; }
+static void complete_all(struct completion *c) { (void)c; }
 static void brcmf_pcie_bus_console_read(struct brcmf_pciedev_info *d, bool e) { (void)d; (void)e; }
 static void brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *d, bool a) { (void)d; (void)a; }
 static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *d) { (void)d; }
