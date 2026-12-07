@@ -21,13 +21,15 @@ struct apple_atcphy {
 	struct reset_controller_dev rcdev;
 	void *dev;
 	int lock, dp_link_rate;
-	bool swap_lanes, tunnel_clock_on, tunnel_saved, dp_only, pd_was_off;
+	bool swap_lanes, tunnel_clock_on, tunnel_attempted, tunnel_saved, dp_only, pd_was_off, pd_state_forgotten;
+	u32 tunnel_saved_regs[12];
+	u8 tunnel_dpin_rate[2];
 	unsigned int tunnel_rate, tunnel_users;
 	struct {
 		bool aux, pll;
 		unsigned int pairs, rate;
 	} dp_t8122;
-	bool fixed_usb2, fixed_usb3, cio_only, host_active, mode_dirty, ss_tunables,
+	bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, mode_dirty, ss_tunables,
 		usb3_tunables, dp_tunables, aux_power_requested, usb2_need_reset;
 	unsigned int dp_owned_pmas, dp_idle_pmas;
 	unsigned int dp_usb_context_valid, dp_usb_context_dirty;
@@ -88,7 +90,7 @@ struct dwc3 {
 	int num_usb2_ports, num_usb3_ports, usb2_phy, usb3_phy;
 	struct reset_controller_dev *reset;
 	int dev, usb_psy, vbus_draw_work, dr_mode, current_dr_role;
-	bool dis_u3_susphy_quirk;
+	bool dis_u3_susphy_quirk, gadget_suspended;
 	enum usb_device_speed maximum_speed;
 	struct { void *notifier_call; } psy_nb;
 };
@@ -128,6 +130,8 @@ struct dwc3_apple {
 	enum dwc3_apple_sleep_phase sleep_phase;
 	bool sleep_syscore, sleep_role_pending;
 	enum dwc3_apple_state sleep_role;
+	/* A device role taken off its host for suspend-to-idle; never set here. */
+	bool sleep_gadget_off;
 	/*
 	 * J714s only: a host kept suspended on its USB4 router's USB3 tunnel through the
 	 * router's sleep, and the role its port controller asked for meanwhile.
@@ -146,9 +150,8 @@ static void __attribute__((unused)) apple_sleep_usb_slp_ddr(bool on)
 }
 static unsigned int polls, fail_poll, reset_calls, reset_writes, core_writes;
 static unsigned int host_exits, clocks_disabled, callback_calls;
-static unsigned int gadget_exits, event_cleanups, legacy_suspends,
-	core_mode_exits, free_buffers;
-static unsigned int starts, deasserts, setup_cio, root_refs;
+static unsigned int gadget_exits, event_cleanups, core_mode_exits, free_buffers;
+static unsigned int starts, deasserts, root_refs;
 static int host_init_error, gadget_init_error, core_init_error, reset_error,
 	other_off_error;
 static bool init_cleanup_fault;
@@ -236,9 +239,10 @@ static void atcphy_dp_stop_t8122(struct apple_atcphy *p)
 	assert(!p->dp_t8122.aux && !p->dp_t8122.pll);
 }
 
-static void atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
+static int atcphy_dp_aux_on_t8122(struct apple_atcphy *p)
 {
 	assert(!p->hw->dp_t8122);
+	return 0;
 }
 
 static bool of_machine_is_compatible(const char *name)
@@ -267,9 +271,16 @@ static inline bool apple_t8132_usb_host_first(void)
 #define WRITE_ONCE(p, v) ((p) = (v))
 static void _atcphy_dwc3_reset_assert(struct apple_atcphy *p);
 static void atcphy_usb2_power_off(struct apple_atcphy *p);
-static void atcphy_restore_after_pd_off(struct apple_atcphy *p);
+static int atcphy_restore_after_pd_off(struct apple_atcphy *p);
 static int atcphy_power_off(struct apple_atcphy *p);
+/* Fixed SuperSpeed lanes are T8132's (drivers/apple/atc-t8132-usb3.py): none here. */
+static void __attribute__((unused)) atcphy_fixed_ss_start(struct apple_atcphy *p)
+{
+	(void)p;
+	assert(!"fixed SuperSpeed lanes started");
+}
 static int atcphy_configure(struct apple_atcphy *p, enum atcphy_mode mode);
+static int atcphy_mux_check(const struct apple_atcphy *p, enum atcphy_mode mode);
 
 /* These units exercise older PHY generations. Never accept a T8132 or T8152 dispatch. */
 static int __attribute__((unused)) atcphy_configure_t8132(struct apple_atcphy *p, enum atcphy_mode mode)
@@ -337,7 +348,6 @@ static void usb_phy_set_suspend(int p, int s)
 {
 	(void)p;
 	(void)s;
-	legacy_suspends++;
 }
 static void usb_phy_shutdown(int p)
 {
@@ -398,7 +408,6 @@ static int dwc3_core_init(struct dwc3 *d);
 static void dwc3_apple_setup_cio(struct dwc3_apple *a)
 {
 	(void)a;
-	setup_cio++;
 }
 /* The check after a sleep is only for a fixed hub or a J714s SuperSpeed device; neither here. */
 static void dwc3_apple_check_hub_later(struct dwc3_apple *a)

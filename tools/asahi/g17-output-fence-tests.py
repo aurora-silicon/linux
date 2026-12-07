@@ -257,9 +257,29 @@ impl Error {
 pub type Result<T = ()> = core::result::Result<T, Error>;
 pub const EIO: Error = Error(-5);
 pub const ENOMEM: Error = Error(-12);
+pub const EBUSY: Error = Error(-16);
 pub const ECANCELED: Error = Error(-125);
 #[derive(Clone, Copy)] pub struct Flags;
 pub const GFP_KERNEL: Flags = Flags;
+pub struct KVec<T>(Vec<T>);
+impl<T> KVec<T> {
+    pub fn new() -> Self { Self(Vec::new()) }
+    pub fn push(&mut self, value: T, _: Flags) -> Result { self.0.push(value); Ok(()) }
+    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn iter(&self) -> core::slice::Iter<'_, T> { self.0.iter() }
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> { self.0.iter_mut() }
+    pub fn len(&self) -> usize { self.0.len() }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn reserve(&mut self, additional: usize, _: Flags) -> Result { self.0.reserve(additional); Ok(()) }
+    pub fn push_within_capacity(&mut self, value: T) -> core::result::Result<(), T> {
+        if self.0.len() == self.0.capacity() { return Err(value); }
+        self.0.push(value);
+        Ok(())
+    }
+}
+impl<T> Default for KVec<T> {
+    fn default() -> Self { Self::new() }
+}
 pub fn arc_new<T>(value: T, _: Flags) -> Result<std::sync::Arc<T>> { Ok(std::sync::Arc::new(value)) }
 pub fn arc_pin_init<T>(value: T, _: Flags) -> Result<std::sync::Arc<T>> { Ok(std::sync::Arc::new(value)) }
 macro_rules! new_mutex { ($value:expr, $name:expr $(,)?) => { crate::kernel::sync::Mutex::new($value) } }
@@ -344,12 +364,26 @@ pub fn race_before_lock(raw: *mut kernel::bindings::dma_fence) { unsafe { host_r
 
 pub mod g17 {
     pub fn wake_for_compute_waiter() {}
+    pub mod sync_input {
+@REFUSAL@
+    }
     pub mod status { pub struct VmStatus; }
+    pub mod completion {
+        pub struct Publication;
+        impl Publication {
+            pub fn pending_without_probe(&self) -> bool { false }
+        }
+    }
     pub mod dependency { pub const PRODUCER_FAILED: crate::Error = crate::Error(-71); }
     pub mod trace {
         pub fn output(_fence: &dyn crate::kernel::dma_fence::RawDmaFence, _result: i32) {}
     }
-    pub mod fw { pub mod kick { #[derive(Clone)] pub struct KickDependency; impl KickDependency { pub fn qid(&self) -> u8 { 0 } } } }
+    pub mod fw { pub mod kick {
+        #[derive(Clone, Copy)] pub struct KickTimestamp;
+        impl KickTimestamp { pub fn is_later_than(self, _: Self) -> bool { false } }
+        #[derive(Clone, Copy)] pub struct KickDependency;
+        impl KickDependency { pub fn qid(&self) -> u8 { 0 } pub fn timestamp(&self) -> KickTimestamp { KickTimestamp } }
+    } }
     pub mod context {
         use crate::kernel::sync::Arc;
         pub struct Context;
@@ -362,7 +396,7 @@ pub mod g17 {
     pub mod fence {
         use super::context::{Context, WorkStateLease};
         use crate::kernel::{bindings, dma_fence::{Fence, RawDmaFence, UserFence}, sync::{Arc, Mutex}};
-        use crate::{arc_new, arc_pin_init, Error, Result, ECANCELED, EIO, ENOMEM, GFP_KERNEL};
+        use crate::{arc_new, arc_pin_init, Error, KVec, Result, EBUSY, ECANCELED, EIO, ENOMEM, GFP_KERNEL};
         use crate::{race_before_lock, seen, warns, Seen};
         use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -519,6 +553,15 @@ pub fn run() {
 '''
 
 
+def refusal_source():
+    """The real `sync_input::Refusal`, which `Submission` records when it is not a source."""
+    sync_input = (G17 / 'sync_input.rs').read_text()
+    text = ('#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n#[repr(u8)]\n'
+            + item(sync_input, 'pub(crate) enum Refusal {') + '\n' + item(sync_input, 'impl Refusal {'))
+    return '\n'.join(('        ' + line) if line else '' for line in
+                     text.replace('pub(crate) ', 'pub ').splitlines())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
     ap.add_argument('--mutation', choices=MUTATIONS)
@@ -543,7 +586,8 @@ def main():
         (td / 'scenarios.rs').write_text(SCENARIOS)
         indented = '\n'.join(('        ' + line) if line else '' for line in
                              fence_source(args.mutation).splitlines())
-        (td / 'test.rs').write_text(RUST_PRELUDE.replace('@FENCE@', indented))
+        (td / 'test.rs').write_text(RUST_PRELUDE.replace('@FENCE@', indented)
+                                    .replace('@REFUSAL@', refusal_source()))
         subprocess.run([rustc, '--edition=2021', '-O', '-C', 'debug-assertions', '-o', str(td / 'test'),
                         str(td / 'test.rs'), '-L', str(td), '-l', 'static=model',
                         '-C', 'link-arg=-pthread'], check=True)

@@ -54,6 +54,14 @@
 };
 
 &dcp {
+	/*
+	 * The DCP scans out swap slots 0, 1 and 3 together, never slot 2. Keep
+	 * slots 0 and 1 for DRM and give slot 3, above both, to the software
+	 * camera indicator.
+	 */
+	apple,iomfb-surfaces = <1 1 0 0>;
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		compatible = "apple,panel-j493", "apple,panel";
 		width-mm = <286>;
@@ -241,11 +249,14 @@
 	sound {
 		compatible = "apple,j493-macaudio", "apple,macaudio";
 		model = "MacBook Pro J493";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
-			dai-tdm-slot-tx-idle-mode-0 = "zero";
-			dai-tdm-slot-tx-idle-mode-2 = "zero";
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-idle-mode-2 = "zero";
 			dai-tdm-slot-tx-idle-mask-0 = <0xf0f0>;
 			dai-tdm-slot-tx-idle-mask-2 = <0x0f0f>;
 
@@ -259,6 +270,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -333,6 +345,7 @@
 
 &isp {
 	apple,platform-id = <6>;
+	apple,camera-indicator = <&dcp>;
 };
 
 &pmp_report_isp_sys {
@@ -341,3 +354,4 @@
 
 
 #include "t8112-j493-peripherals.dtsi"
+#include "t8112-j413-j415-j493-sleep.dtsi"
