@@ -110,6 +110,10 @@ pub(crate) struct Variant {
     /// Command validation applies the M5 command set: resource commands, the M5 render and
     /// compute flags, 8x MSAA and the M5 tile-buffer limit.
     pub(crate) m5_commands: bool,
+    /// Largest tile buffer a render command may use, in bytes per tile (sample size times
+    /// utile width, utile height and samples). Reported as DRM_ASAHI_FEATURE_TILE_BUFFER_48K
+    /// on non-M5 variants when it reaches [`crate::g17::command::TILE_BUFFER_48K`].
+    pub(crate) max_tile_buffer: u64,
     /// The host holds the cores powered around a render pair's registration and its first
     /// work. The bare-metal M5 firmware powers the cores for work by its own policy: under a
     /// hold, the M5 Ultra's core-power witness reads unpowered until the hold is released.
@@ -125,9 +129,10 @@ pub(crate) struct Variant {
     /// Cached descriptor storage, queue records and queue configuration that come back
     /// after their owner's release was consumed are reused once the firmware has consumed
     /// every control record published before they came back, not only after a later one.
-    /// Set for the A18 Pro and the M4 Pro 25G83 (measured with create/destroy-heavy queue
-    /// churn on the J616s). 25F84 and 26B123 keep the stricter fence of 34b438de, which
-    /// fixed an M4 Pro crash on a recycled work state, until measured there.
+    /// Set for the A18 Pro, the M4 Pro 25G83 (measured with create/destroy-heavy queue
+    /// churn on the J616s), and T6041 26B123 (measured on the J616c). 25F84 keeps the
+    /// stricter fence of 34b438de, which fixed an M4 Pro crash on a recycled work state,
+    /// until measured there.
     pub(crate) objects_after_release: bool,
     /// What the firmware reports in its statistics ring beyond utilisation
     /// ([`crate::g17::telemetry::Protocol`]).
@@ -185,6 +190,8 @@ pub(crate) const V26A428: Variant = Variant {
     split_firmware_area: false,
     v26b123: false,
     m5_commands: false,
+    // Measured on A18 Pro (J700): 4x MSAA 24 B/sample 32x16 utiles (48 KiB, 24 TIB blocks).
+    max_tile_buffer: crate::g17::command::TILE_BUFFER_48K,
     registration_power_hold: true,
     m5_layouts: None,
     render_id_at_create: true,
@@ -230,19 +237,24 @@ pub(crate) const V25G83: Variant = Variant {
     split_firmware_area: false,
     v26b123: false,
     m5_commands: false,
+    // Keep 32 KiB until 48 KiB tiles are measured on M4 Pro / M4 Max firmware.
+    max_tile_buffer: crate::g17::command::MAX_TILE_BUFFER,
     registration_power_hold: true,
     m5_layouts: None,
     // Host policy: take the render pool identity at context creation. On for the M4 Max
     // 25G83 build since ec3ced95 and measured on the M4 Pro (J616s).
     render_id_at_create: true,
     objects_after_release: true,
-    telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
+    // Pstate reports (tags 0x19/0x1b) and 8 ms timestamped utilisation records (tag 0x13),
+    // measured on T6040 (J616s) and T6041.
+    telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
 };
 
 /// The 26A428 firmware of the M5 GPUs, which runs the M5 protocol (the M5 graph, queues and
 /// command set).
 pub(crate) const V26A428_M5: Variant = Variant {
     m5_commands: true,
+    max_tile_buffer: crate::g17::command::M5_MAX_TILE_BUFFER,
     // Not measured on the M5 firmware.
     traversal_exclusion: false,
     render_ray_query: false,
@@ -273,10 +285,12 @@ pub(crate) const V25F84: Variant = Variant {
     compute: super::compute::ComputeProgram::V25F84,
     opening_record: false,
     split_firmware_area: true,
-    // Not measured on 25F84 or on 26B123, which inherits this.
+    // Not measured on 25F84.
     render_stage_prefixes: false,
     render_id_at_create: false,
     objects_after_release: false,
+    // Not measured on 25F84.
+    telemetry_protocol: crate::g17::telemetry::Protocol::NONE,
     ..V25G83
 };
 
@@ -284,6 +298,11 @@ pub(crate) const V25F84: Variant = Variant {
 pub(crate) const V26B123: Variant = Variant {
     split_firmware_area: false,
     v26b123: true,
+    // Measured on 32-core J616c (26B123): staged renders, create/destroy queue churn,
+    // and PSTATE_8MS (tags 0x13/0x19/0x1b, with tag-32 statistics admission).
+    render_stage_prefixes: true,
+    objects_after_release: true,
+    telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
     ..V25F84
 };
 

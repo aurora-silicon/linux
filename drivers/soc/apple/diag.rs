@@ -48,6 +48,7 @@ extern "C" {
     fn sep_diag_set_sensor_result(bind: c_uint, online: bool);
     fn sep_diag_set_bio_published();
     fn sep_diag_set_touchid(started: bool);
+    fn sep_diag_set_touchid_absent();
     fn sep_diag_set_sensor_attach(state: c_int);
     fn sep_diag_set_restore(state: c_int);
     fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, matching: c_int);
@@ -108,6 +109,8 @@ pub(crate) enum Restore {
     Empty = 2,
     /// It lists some, but the restore could not be proven.
     Unproven = 3,
+    /// The enclave refused the stored enrolment; it has to be enrolled again.
+    Refused = 4,
 }
 
 /// Boot-time policy, without identity values or key material.
@@ -256,6 +259,12 @@ pub(crate) fn bio_published() {
 pub(crate) fn touchid(started: bool) {
     // SAFETY: no preconditions; stores one word.
     unsafe { sep_diag_set_touchid(started) };
+}
+
+/// The machine has no fingerprint sensor: `/dev/sep-bio` is not published.
+pub(crate) fn touchid_absent() {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_touchid_absent() };
 }
 
 /// How far the attach of the sensor got, `SEP_DIAG_SENSOR_ATTACH_*`.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * The K114c, K114s, K116c and K116s USB-C ports: USB 2/3 and the PD controllers of ATC1
- * (left-front) and ATC2 (right) here, and the left-back port ATC0 in t6050-k114-k116-atc0.dtsi
+ * (left-front) and ATC2 (right) here, and the left-back port ATC0 in t6050-atc0-enable.dtsi
  * (included at the end). A board file includes this after t6050-peripherals.dtsi, which
  * describes nub-spmi-a1 for these boards.
  *
@@ -10,7 +10,7 @@
  *   ATC1 usb-drd1 left-front hpm1 nub-spmi-a0 0x0a, port-number 2, acio-parent acio1
  *   ATC2 usb-drd2 right      hpm2 nub-spmi-a1 0x0c, port-number 3, acio-parent acio2
  *   hpm5 nub-spmi-a0 0x08 (MagSafe, not a USB-C connector)
- * The PD controllers are SN201202x. The ATC0 router (acio0) is in t6050-k114-k116-atc0.dtsi;
+ * The PD controllers are SN201202x. The ATC0 router (acio0) is in t6050-atc0-enable.dtsi;
  * the K114c and K114s describe the ATC1 and ATC2 routers in t6050-k114-usb.dtsi. The
  * DisplayPort routes are the boot loader's (t6050-k114-k116-display.dtsi).
  *
@@ -198,4 +198,4 @@
 	status = "okay";
 };
 
-#include "t6050-k114-k116-atc0.dtsi"
+#include "t6050-atc0-enable.dtsi"
