@@ -357,6 +357,121 @@ impl UnwrapReplyShape {
     }
 }
 
+/// Volume key records whose registration (SET_PROTECTION 5) got no answer
+/// are kept here, since the enclave may hold them and no caller has them.
+const FV_MAX_UNSETTLED: usize = 4;
+
+/// A volume key record whose registration got no answer.
+pub(crate) struct Unsettled {
+    uuid: [u8; 16],
+    record: KVec<u8>,
+}
+
+/// What one attempt to settle an [`Unsettled`] record found.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// GET_BLOB_STATE answered for it and action 6 retired it.
+    Retired,
+    /// The enclave answered that it does not know the record.
+    Gone,
+    /// No answer yet (or the retire failed): keep it.
+    Pending,
+}
+
+/// Settle one record from the answer of GET_BLOB_STATE (`blob`), sending
+/// action 6 through `retire` when the enclave still knows it. A nonzero
+/// status (`EACCES`) is an answer; anything else (a lost reply, a wedged
+/// keystore) decides nothing.
+fn settle_one(blob: Result<[u8; 16]>, retire: impl FnOnce() -> Result<()>) -> Settled {
+    match blob {
+        Ok(_) if retire().is_ok() => Settled::Retired,
+        Ok(_) => Settled::Pending,
+        Err(e) if e == EACCES => Settled::Gone,
+        Err(_) => Settled::Pending,
+    }
+}
+
+/// Settle every record in `list`, dropping the decided ones. Returns how many
+/// were retired.
+fn settle_all(
+    list: &mut KVec<Unsettled>,
+    mut blob: impl FnMut(&Unsettled) -> Result<[u8; 16]>,
+    mut retire: impl FnMut(&Unsettled) -> Result<()>,
+) -> usize {
+    let mut retired = 0;
+    let mut i = 0;
+    while i < list.len() {
+        match settle_one(blob(&list[i]), || retire(&list[i])) {
+            Settled::Pending => i += 1,
+            done => {
+                if done == Settled::Retired {
+                    retired += 1;
+                }
+                list.swap_remove(i);
+            }
+        }
+    }
+    retired
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_fv_unsettled)]
+mod unsettled_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    fn one(uuid: u8) -> KVec<Unsettled> {
+        let mut list = KVec::new();
+        let mut record = KVec::new();
+        record.extend_from_slice(&[uuid; 346], GFP_KERNEL).unwrap();
+        list.push(
+            Unsettled {
+                uuid: [uuid; 16],
+                record,
+            },
+            GFP_KERNEL,
+        )
+        .unwrap();
+        list
+    }
+
+    #[test]
+    fn lost_registration_reply_is_kept_then_retired() {
+        // Registration landed but its reply was lost: the keystore is wedged,
+        // so GET_BLOB_STATE has no answer either. The record must stay.
+        let mut list = one(1);
+        let wedged = Cell::new(true);
+        let retires = Cell::new(0);
+        let blob = |u: &Unsettled| if wedged.get() { Err(EIO) } else { Ok(u.uuid) };
+        let retire = |_: &Unsettled| {
+            retires.set(retires.get() + 1);
+            Ok(())
+        };
+        assert_eq!(settle_all(&mut list, blob, retire), 0);
+        assert_eq!(list.len(), 1);
+        assert_eq!(retires.get(), 0);
+        // The late answer lifts the wedge; the next call retires the record.
+        wedged.set(false);
+        assert_eq!(settle_all(&mut list, blob, retire), 1);
+        assert_eq!(list.len(), 0);
+        assert_eq!(retires.get(), 1);
+    }
+
+    #[test]
+    fn a_record_the_enclave_does_not_know_is_dropped() {
+        let mut list = one(2);
+        assert_eq!(settle_all(&mut list, |_| Err(EACCES), |_| Ok(())), 0);
+        assert_eq!(list.len(), 0);
+    }
+
+    #[test]
+    fn a_failed_retire_keeps_the_record() {
+        let mut list = one(3);
+        assert_eq!(settle_all(&mut list, |u| Ok(u.uuid), |_| Err(EIO)), 0);
+        assert_eq!(list.len(), 1);
+    }
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[::kernel::macros::kunit_tests(apple_sep_fv_rearm)]
 mod rearm_tests {
@@ -961,29 +1076,75 @@ impl SepData {
     /// which belongs in the container keybag under the volume's UUID.
     ///
     /// If the registration fails, the enclave may still have registered the
-    /// record (when its reply was lost) and the caller never sees it, so it
-    /// is retired here when GET_BLOB_STATE still answers for it.
+    /// record and the caller never sees it. It is retired here when
+    /// GET_BLOB_STATE still answers for it; when that cannot be decided (a
+    /// lost reply wedges the keystore until its late answer comes), the
+    /// record is kept and retired by the next volume key call that finds the
+    /// keystore answering. While [`FV_MAX_UNSETTLED`] records are kept, new
+    /// volume keys are refused (`EBUSY`).
     pub(crate) fn new_volume_key(&self, volume_uuid: &[u8; 16]) -> Result<KVec<u8>> {
         self.fv_ready()?;
         self.volume_key_change_allowed()?;
+        self.settle_unsettled();
+        {
+            // Room to keep this record if its registration goes unanswered;
+            // no new record while the earlier ones are still undecided.
+            let mut list = self.fv_unsettled.lock();
+            if list.len() >= FV_MAX_UNSETTLED {
+                return Err(EBUSY);
+            }
+            list.reserve(1, GFP_KERNEL)?;
+        }
         let out = self
             .sks_send(self.sks_req_new_volume_vek(volume_uuid))
             .ok_or(EIO)?;
         let record = self.fv_record_from_reply(crate::sks::SKS_NEW_VEK_NAME, out)?;
         if let Err(e) = self.volume_protection(FV_PROTECT_NEW_VOLUME, &record) {
-            if self.fv_blob_uuid(volume_uuid, &record).is_ok()
-                && self
-                    .volume_protection(FV_PROTECT_RETIRE_VOLUME, &record)
-                    .is_err()
-            {
-                dev_err_ratelimited!(
+            let blob = self.fv_blob_uuid(volume_uuid, &record);
+            let retire = || self.volume_protection(FV_PROTECT_RETIRE_VOLUME, &record);
+            if settle_one(blob, retire) == Settled::Pending {
+                dev_warn_ratelimited!(
                     self.dev,
-                    "fv: a volume key whose registration failed is still registered\n"
+                    "fv: a new volume key's registration is undecided; kept for retirement\n"
+                );
+                let mut list = self.fv_unsettled.lock();
+                // Reserved above, under the fv call lock.
+                let _ = list.push(
+                    Unsettled {
+                        uuid: *volume_uuid,
+                        record,
+                    },
+                    GFP_KERNEL,
                 );
             }
             return Err(e);
         }
         Ok(record)
+    }
+
+    /// Retire the kept records whose registration went unanswered, now that
+    /// the keystore may answer again; keep those it still cannot decide.
+    fn settle_unsettled(&self) {
+        let mut list = core::mem::take(&mut *self.fv_unsettled.lock());
+        if list.is_empty() {
+            return;
+        }
+        let retired = settle_all(
+            &mut list,
+            |u| self.fv_blob_uuid(&u.uuid, &u.record),
+            |u| self.volume_protection(FV_PROTECT_RETIRE_VOLUME, &u.record),
+        );
+        if retired > 0 {
+            dev_info_ratelimited!(
+                self.dev,
+                "fv: retired {} undecided volume key(s)\n",
+                retired
+            );
+        }
+        let mut kept = self.fv_unsettled.lock();
+        for u in list.drain_all() {
+            let _ = kept.push(u, GFP_KERNEL);
+        }
     }
 
     /// Retires the key of volume `volume_uuid` made by
@@ -1000,6 +1161,7 @@ impl SepData {
     ) -> Result<()> {
         self.fv_ready()?;
         self.volume_key_change_allowed()?;
+        self.settle_unsettled();
         // A nonzero status (-25 for a retired record) means no record.
         let gone = |e| if e == EACCES { ENOENT } else { e };
         let bag_uuid = self.fv_blob_uuid(volume_uuid, volume_key).map_err(gone)?;
