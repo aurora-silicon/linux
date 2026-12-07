@@ -280,8 +280,16 @@ impl InitData {
                 self.fw_log_objects[role] = Some(object);
             }
         }
-        let aon_va = if common26 { COMMON26_AON } else { AON };
-        let aon = self.add(fixed_controller(aon_va, m::M5_AON_PTD_SIZE)?)?;
+        // A build without the AON PTD (the G17P's 26B123) gets no AON object; its policy names
+        // none.
+        let aon = match board.graph.aon_ptd {
+            true => {
+                let va = if common26 { COMMON26_AON } else { AON };
+                Some((va, self.add(fixed_controller(va, m::M5_AON_PTD_SIZE)?)?))
+            }
+            false => None,
+        };
+        let aon_va = aon.map_or(0, |(va, _)| va);
         self.bundle = self.add(fixed_controller(BUNDLE, shared.total)?)?;
         self.pb = self.add(fixed(PB, mmu::UAT_PGSZ, RW)?)?;
         self.page_pool = self.add(fixed(UMA, mmu::UAT_PGSZ, RW)?)?;
@@ -316,8 +324,11 @@ impl InitData {
             *self.completion_rings.get_mut(index).ok_or(EINVAL)? = Some(object);
             self.alias(object, uat.kernel_lower_vm(), pair.low, GPU)?;
         }
-        m::encode_common26_aon_ptd(board, &mut self.object_mut(aon)?.bytes_mut()[..m::M5_AON_PTD_SIZE])
-            .map_err(|_| EINVAL)?;
+        if let Some((_, aon)) = aon {
+            m::encode_common26_aon_ptd(board,
+                &mut self.object_mut(aon)?.bytes_mut()[..m::M5_AON_PTD_SIZE])
+                .map_err(|_| EINVAL)?;
+        }
         if common26 {
             m::encode_common26_board_region_c(board,
                 &mut self.object_mut(self.region_c)?.bytes_mut()[..m::REGION_C_SIZE])

@@ -59,8 +59,8 @@ pub(crate) enum RootProfile {
     J700G17P26B123,
 }
 
-/// The interface version word of the G17P 26B123 build: the common 26B123 word less 8 in the
-/// field where the 25G83 G17P word is also 8 below the 25G76 G17G one.
+/// The interface version word of the G17P 26B123 build. A per-generation constant: the G16X
+/// builds carry the same word, the G17G/G18G ones the common 26B123 word.
 pub(crate) const G17P26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_8398_04c0;
 
 impl RootProfile {
@@ -983,8 +983,7 @@ pub(crate) fn encode_main_config_for_profile(
             put_u64(out, MAIN_REGION_VIEWS + 0x08, profile.region_view_low_addrs()[0]);
             put_u64(out, MAIN_REGION_VIEWS + 0x18, profile.region_view_low_addrs()[1]);
             put_u32(out, MAIN_SECONDARY_KIND, match profile {
-                // TEST: 26B123 G17P keeps the 25G83 G17P kind; the 25G generation's only
-                // G17P/G17G difference here. Not yet confirmed from the 26B123 builders.
+                // G17P keeps its kind 4 on 26B123 (G17G and the common builds take 0xc).
                 RootProfile::J700G17P | RootProfile::J700G17P26B123 => MAIN_SECONDARY_KIND_VALUE,
                 RootProfile::J813G17G25G76 => 0xc,
 
@@ -2414,6 +2413,11 @@ pub(crate) struct Graph {
     pub(crate) state_grids: [usize; 2],
     /// Region C's power-assert tally.
     pub(crate) power_assert_tally: usize,
+    /// Region C's allocation in the build's table: the encoders leave everything past it zero.
+    pub(crate) region_c_size: usize,
+    /// Whether the build allocates the AON block the policy names. Without it the policy's AON
+    /// pointer and row tag stay zero, as on the J700's 25G83 build.
+    pub(crate) aon_ptd: bool,
 }
 
 const fn state_grids(layout: &PrivateClusterLayout) -> [usize; 2] {
@@ -2434,6 +2438,8 @@ pub(crate) const M5_GRAPH: Graph = Graph {
     work_ring_offsets: M5_WORK_RING_BUNDLE_OFFSETS,
     state_grids: M5_PRIVATE_STATE_GRIDS,
     power_assert_tally: super::power::POWER_ASSERT_TALLY,
+    region_c_size: ABI_ALLOCATION_SIZES_26A428_M5[ALLOC_REGION_C],
+    aon_ptd: true,
 };
 
 /// Select the M5 Pro/Max/Ultra graph from the identified firmware build.
@@ -2456,6 +2462,8 @@ const fn graph_for_m5_layout(layouts: M5Layouts, layout: &M5Layout) -> Graph {
         work_ring_offsets: work_ring_offsets(&layout.shared),
         state_grids: layout.private_state_grids(),
         power_assert_tally: super::power::POWER_ASSERT_TALLY,
+        region_c_size: layout.sizes[ALLOC_REGION_C],
+        aon_ptd: true,
     }
 }
 
@@ -2477,6 +2485,8 @@ pub(crate) const COMMON26_GRAPH: Graph = Graph {
     state_grids: state_grids(&COMMON26_PRIVATE_LAYOUT),
     // The M5 Pro's tally sits in the block its region C moves from common +0xe10 to +0x1c34.
     power_assert_tally: super::power::POWER_ASSERT_TALLY - 0x1c34 + 0xe10,
+    region_c_size: ABI_ALLOCATION_SIZES_26A428[ALLOC_REGION_C],
+    aon_ptd: true,
 };
 
 const _: () = {
@@ -2591,10 +2601,35 @@ pub(crate) const COMMON26B123_LAYOUTS: Common26Layouts = Common26Layouts {
     }),
 };
 
-/// The A18 Pro's build of the common 26B123 interface: the same layouts under its own root
-/// profile.
+/// The A18 Pro's (G17P) 26B123 allocation table: the common 26B123 table with a 0xe60 region C
+/// (0xe80 in the common one) and no AON PTD allocation, so 23 entries. The 25G83 G17P build
+/// differs from the J813's 25G76 one in the same two places (region C 0xe58 against 0xe78, no AON
+/// PTD). Every other entry, and so both clusters' layouts, is the common table's. Like the J813's
+/// G17G build, the G17P build sizes its policy at 0x71c8; the driver keeps the common table's
+/// 0x7860 there, the extent the J813 runs on 27.2.
+pub(crate) const ABI_ALLOCATION_SIZES_26B123_G17P: [usize; 23] = [
+    0x2848, 0x0c18, 0x1048, 0x0e10, 0x7860, 0x0068, 0x0800, 0x0088, 0x1800, 0x04c0, 0x4000, 0x0030,
+    0xe730, 0x06d8, 0x0020, 0x01b0, 0x4800, 0x28800, 0x79800, 0x9000, 0x0060, 0x0008, 0x0e60,
+];
+
+const _: () = {
+    let mut index = 0;
+    while index < ABI_ALLOCATION_SIZES_26B123_G17P.len() {
+        assert!(
+            index == ALLOC_REGION_C
+                || ABI_ALLOCATION_SIZES_26B123_G17P[index] == ABI_ALLOCATION_SIZES_26B123[index]
+        );
+        index += 1;
+    }
+    assert!(ABI_ALLOCATION_SIZES_26B123_G17P.len() == ALLOC_AON_PTD);
+};
+
+/// The A18 Pro's build of the common 26B123 interface: the common layouts under its own root
+/// profile, with its own region C extent and no AON PTD.
 pub(crate) const COMMON26B123_G17P_GRAPH: Graph = Graph {
     profile: RootProfile::J700G17P26B123,
+    region_c_size: ABI_ALLOCATION_SIZES_26B123_G17P[ALLOC_REGION_C],
+    aon_ptd: ABI_ALLOCATION_SIZES_26B123_G17P.len() > ALLOC_AON_PTD,
     ..COMMON26B123_GRAPH
 };
 
@@ -2609,6 +2644,8 @@ pub(crate) const COMMON26B123_GRAPH: Graph = Graph {
     work_ring_offsets: COMMON26B123_WORK_RING_BUNDLE_OFFSETS,
     state_grids: state_grids(&COMMON26B123_PRIVATE_LAYOUT),
     power_assert_tally: COMMON26_GRAPH.power_assert_tally,
+    region_c_size: ABI_ALLOCATION_SIZES_26B123[ALLOC_REGION_C],
+    aon_ptd: true,
 };
 
 const _: () = {
@@ -2829,15 +2866,19 @@ pub(crate) fn encode_common26_bundle_policy(
         return Err(InitdataError::BufferSize);
     }
     required_address(bindings.state)?;
-    required_address(bindings.aon_ptd)?;
     let state_end = bindings.state.checked_add(STATUS_BLOCK_SIZE as u64)
         .ok_or(InitdataError::AddressOutOfRange)?;
-    let aon_end = bindings.aon_ptd.checked_add(M5_AON_PTD_SIZE as u64)
-        .ok_or(InitdataError::AddressOutOfRange)?;
     required_address(state_end - 1)?;
-    required_address(aon_end - 1)?;
-    if bindings.state < aon_end && bindings.aon_ptd < state_end {
-        return Err(InitdataError::PairAliasedObject);
+    if board.graph.aon_ptd {
+        required_address(bindings.aon_ptd)?;
+        let aon_end = bindings.aon_ptd.checked_add(M5_AON_PTD_SIZE as u64)
+            .ok_or(InitdataError::AddressOutOfRange)?;
+        required_address(aon_end - 1)?;
+        if bindings.state < aon_end && bindings.aon_ptd < state_end {
+            return Err(InitdataError::PairAliasedObject);
+        }
+    } else if bindings.aon_ptd != 0 {
+        return Err(InitdataError::InterfaceMismatch);
     }
     out[layout.block_c18..layout.brn_table].fill(0);
     let m5 = M5_25G76_SHARED_LAYOUT;
@@ -2870,9 +2911,12 @@ pub(crate) fn encode_common26_bundle_policy(
     for (offset, value) in COMMON26_POLICY_NEW_WORDS {
         put_u32(policy, offset, value);
     }
-    // The AON row the policy names: the board's first record (RT0g on J813 and J873).
-    let record = board.aon_records.first().ok_or(InitdataError::BufferSize)?;
-    put_u32(policy, 0x64e0, record[0]);
+    // The AON row the policy names: the board's first record (RT0g on J813 and J873). A build
+    // without the AON PTD names none.
+    if board.graph.aon_ptd {
+        let record = board.aon_records.first().ok_or(InitdataError::BufferSize)?;
+        put_u32(policy, 0x64e0, record[0]);
+    }
     for &(offset, value) in board.policy_words {
         if offset + 4 > COMMON26_POLICY_SIZE {
             return Err(InitdataError::BufferSize);
@@ -2908,6 +2952,11 @@ pub(crate) fn encode_common26_board_region_c(
     out[0x38..0x3c].fill(0);
     for (offset, value) in COMMON26_REGION_C_NEW_WORDS {
         put_u32(out, offset, value);
+    }
+    // Nothing past the build's own region C allocation.
+    let extent = board.graph.region_c_size.min(out.len());
+    if out[extent..].iter().any(|byte| *byte != 0) {
+        return Err(InitdataError::BufferSize);
     }
     Ok(())
 }
@@ -3281,9 +3330,6 @@ const fn j700_register_slot_flags() -> [u32; COMMON26_HW_REGISTER_MAP_SLOTS] {
 const J700_HW_REGISTER_SLOT_FLAGS: [u32; COMMON26_HW_REGISTER_MAP_SLOTS] =
     j700_register_slot_flags();
 
-/// The common graph requires an AON row even when the board has no separate AON tuning table.
-const J700_AON_RECORDS: [[u32; 3]; 1] = [[0; 3]];
-
 /// J700 on macOS 27.2 (26B123): one cluster of six core slots on the A18 Pro's build of the
 /// common 26B123 graph. The loader fills the GPU's operating points with all sixteen ADT
 /// perf-states rows of both tables in firmware order; the main table is rows
@@ -3301,7 +3347,8 @@ pub(crate) const J700_26B123: Board = Board {
     aux_perf_states: None,
     relative_frequency: J700_GPU_RELATIVE_FREQUENCY,
     relative_power: Some(&J700_GPU_RELATIVE_POWER),
-    aon_records: &J700_AON_RECORDS,
+    // The G17P build has no AON PTD (see ABI_ALLOCATION_SIZES_26B123_G17P).
+    aon_records: &[],
     register_windows: &J700_REGISTER_WINDOWS,
     register_slot_flags: Some(&J700_HW_REGISTER_SLOT_FLAGS),
     min_parameter_buffer: (super::target::min_parameter_buffer_pages(1) << 15) as u32,
@@ -5121,6 +5168,7 @@ mod core_count_tests {
 #[kernel::macros::kunit_tests(asahi_g17_j700_26b123)]
 mod j700_26b123_tests {
     use super::*;
+    use kernel::alloc::{flags::GFP_KERNEL, KVec};
 
     /// The J700's loader-filled GPU table: both perf-states tables in firmware order (MHz, mV),
     /// with every core voltage 5 mV off the board's, as another part's would be.
@@ -5201,6 +5249,77 @@ mod j700_26b123_tests {
                 .err(),
             Some(LoaderOppError::NotFilled)
         );
+    }
+
+    #[test]
+    fn j700_26b123_takes_the_g17p_allocation_table() {
+        let graph = J700_26B123.graph;
+        assert_eq!(ABI_ALLOCATION_SIZES_26B123_G17P.len(), 23);
+        assert_eq!(graph.region_c_size, 0xe60);
+        assert!(!graph.aon_ptd);
+        // The common build keeps its 0xe80 region C and its AON PTD.
+        assert_eq!(J813_26B123.graph.region_c_size, 0xe80);
+        assert!(J813_26B123.graph.aon_ptd);
+        // Region C and the AON PTD are objects of their own: both clusters are the common ones.
+        assert_eq!(graph.shared.total, COMMON26B123_GRAPH.shared.total);
+        assert_eq!(graph.shared.policy, COMMON26B123_GRAPH.shared.policy);
+        assert_eq!(graph.private.total, COMMON26B123_GRAPH.private.total);
+        assert_eq!(graph.bundle_view_offsets, COMMON26B123_GRAPH.bundle_view_offsets);
+        assert_eq!(graph.work_ring_offsets, COMMON26B123_GRAPH.work_ring_offsets);
+    }
+
+    #[test]
+    fn j700_26b123_policy_names_no_aon_ptd() {
+        let layouts = J700_26B123.graph.profile.common26_layouts().unwrap();
+        let relayout = layouts.relayout.as_ref().unwrap();
+        let pointer = relocate_by_bands(relayout.policy_bands, COMMON26_POLICY_AON_PTD_PTR).unwrap();
+        let tag = relocate_by_bands(relayout.policy_bands, 0x64e0).unwrap();
+        let state = relocate_by_bands(relayout.policy_bands, COMMON26_POLICY_STATE_PTR).unwrap();
+        let policy = layouts.shared.policy;
+        let bindings = |aon_ptd| M5PolicyBindings {
+            state: 0xffff_fc20_0002_0000, aon_ptd, boot_timestamp: 0,
+        };
+        let mut bundle = KVec::from_elem(0xa5u8, layouts.shared.brn_table, GFP_KERNEL).unwrap();
+
+        encode_common26_bundle_policy(&J700_26B123, bindings(0), &mut bundle).unwrap();
+        let word = |bytes: &[u8], offset: usize| {
+            u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+        };
+        let read_u32 = |bytes: &[u8], offset: usize| {
+            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+        };
+        assert_eq!(word(&bundle, policy + pointer), 0);
+        assert_eq!(read_u32(&bundle, policy + tag), 0);
+        assert_eq!(word(&bundle, policy + state), 0xffff_fc20_0002_0000);
+
+        // An AON object the build does not allocate is refused.
+        assert_eq!(
+            encode_common26_bundle_policy(&J700_26B123, bindings(0xffff_fc20_c07b_8000), &mut bundle).err(),
+            Some(InitdataError::InterfaceMismatch)
+        );
+        // The common build still requires its AON PTD.
+        assert_eq!(
+            encode_common26_bundle_policy(&J813_26B123, bindings(0), &mut bundle).err(),
+            Some(InitdataError::NullRequiredAddress)
+        );
+        encode_common26_bundle_policy(&J813_26B123, bindings(0xffff_fc20_c07b_8000), &mut bundle).unwrap();
+        assert_eq!(word(&bundle, policy + pointer), 0xffff_fc20_c07b_8000);
+        assert_ne!(read_u32(&bundle, policy + tag), 0);
+    }
+
+    #[test]
+    fn j700_26b123_region_c_fits_its_allocation() {
+        let mut region = [0u8; REGION_C_SIZE];
+        encode_common26_board_region_c(&J700_26B123, &mut region).unwrap();
+        assert!(region[0xe60..].iter().all(|byte| *byte == 0));
+        // The J813's 25G76 tunables reach +0xe5c, +0xe60 in the common layout: past the G17P
+        // build's region C.
+        let j813_on_g17p = Board { graph: &COMMON26B123_G17P_GRAPH, ..J813_26B123 };
+        assert_eq!(
+            encode_common26_board_region_c(&j813_on_g17p, &mut region).err(),
+            Some(InitdataError::BufferSize)
+        );
+        encode_common26_board_region_c(&J813_26B123, &mut region).unwrap();
     }
 
     #[test]
