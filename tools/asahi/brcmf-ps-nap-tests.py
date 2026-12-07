@@ -134,7 +134,7 @@ static bool check_vif_up(struct brcmf_cfg80211_vif *v)
 
 /* Firmware model. */
 static int fw_pm = -1, fw_pm2 = 200, fw_dtim = 1, fw_bcn_ret = 50, fw_rxchain = -1;
-static int fw_writes, fw_dtim_queries, fw_fail, fw_dtim_fail, fw_dtim_fwerr, fw_bcn_ret_fail, fw_bad;
+static int fw_writes, fw_dtim_queries, fw_fail, fw_dtim_fail, fw_dtim_fwerr, fw_dtim_prd_fail, fw_bcn_ret_fail, fw_bad;
 static u32 fw_ap_dtim_prd = 1;
 static bool in_teardown;
 static s32 brcmf_fil_iovar_int_get(struct brcmf_if *ifp, const char *name, s32 *v)
@@ -195,6 +195,8 @@ static s32 brcmf_fil_cmd_int_get(struct brcmf_if *ifp, u32 cmd, u32 *v)
 	(void)ifp;
 	if (cmd == BRCMF_C_GET_DTIMPRD) {
 		fw_dtim_queries++;
+		if (fw_dtim_prd_fail)
+			return fw_dtim_prd_fail;
 		*v = fw_ap_dtim_prd;
 		return 0;
 	}
@@ -279,7 +281,7 @@ static void setup(void)
 	nap_lock = &cfg.ps_nap.lock; nap_seen = &cfg.ps_nap;
 	fw_pm = -1; fw_pm2 = 200; fw_dtim = 1; fw_bcn_ret = 50; fw_rxchain = -1;
 	fw_writes = 0; fw_dtim_queries = 0; fw_fail = 0; fw_dtim_fail = 0;
-	fw_dtim_fwerr = 0; fw_bcn_ret_fail = 0; fw_bad = 0; fw_ap_dtim_prd = 1;
+	fw_dtim_fwerr = 0; fw_dtim_prd_fail = 0; fw_bcn_ret_fail = 0; fw_bad = 0; fw_ap_dtim_prd = 1;
 	CHECK(brcmf_cfg80211_up(&ndev) == 0);
 }
 
@@ -483,6 +485,22 @@ int main(void)
 	brcmf_ps_nap_roamed(&cfg);
 	run_work(&cfg.ps_nap.work);
 	CHECK(fw_dtim_queries == 2 && fw_dtim == 1 && fw_bcn_ret == BRCMF_PS_NAP_BCN_RET_MS);
+
+	/* Transient GET_DTIMPRD -EIO after roam must not mark dtim_prd_valid so next tick retries. */
+	setup();
+	vif.sme_state |= 1UL << BRCMF_VIF_STATUS_CONNECTED;
+	fw_ap_dtim_prd = 1;
+	CHECK(brcmf_cfg80211_set_power_mgmt(&wiphy, &ndev, true, -1) == 0);
+	for (int i = 0; i < BRCMF_PS_NAP_IDLE_TICKS; i++)
+		run_work(&cfg.ps_nap.work);
+	CHECK(fw_dtim == BRCMF_PS_NAP_IDLE_DTIM && fw_dtim_queries == 1);
+	brcmf_ps_nap_roamed(&cfg);
+	fw_dtim_prd_fail = -EIO;
+	run_work(&cfg.ps_nap.work);
+	CHECK(fw_dtim_queries == 2 && fw_dtim == 1 && !cfg.ps_nap.dtim_prd_valid);
+	fw_dtim_prd_fail = 0;
+	run_work(&cfg.ps_nap.work);
+	CHECK(fw_dtim_queries == 3 && fw_dtim == BRCMF_PS_NAP_IDLE_DTIM && cfg.ps_nap.dtim_prd_valid);
 
 	CHECK(fw_bad == 0 && !cfg.ps_nap.lock.held);
 	printf("brcmf ps nap: all cases passed (%d up, %d down, %d cancels)\n", ups, downs, cancels);

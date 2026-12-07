@@ -3812,13 +3812,16 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 				u32 dtim_prd = 1;
 
 				if (!brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_DTIMPRD,
-							   &dtim_prd) &&
-				    dtim_prd >= 1 && dtim_prd < 3)
-					want_dtim = min_t(int, BRCMF_PS_NAP_IDLE_DTIM,
-							  6 / (int)dtim_prd);
-				else
+							   &dtim_prd)) {
+					queried_dtim = true;
+					if (dtim_prd >= 1 && dtim_prd < 3)
+						want_dtim = min_t(int, BRCMF_PS_NAP_IDLE_DTIM,
+								  6 / (int)dtim_prd);
+					else
+						want_dtim = 1;
+				} else {
 					want_dtim = 1;
-				queried_dtim = true;
+				}
 			}
 		} else {
 			cfg->ps_nap.dtim_prd_valid = false;
