@@ -168,6 +168,7 @@ struct avd_decoded_buffer {
 	struct list_head ref_node;
 
 	union {
+		bool h264_intra;
 		struct avd_vp9_decoded_buffer_info vp9;
 		struct avd_hevc_decoded_buffer_info hevc;
 		struct avd_av1_decoded_buffer_info av1;
@@ -306,6 +307,8 @@ struct avd_dev {
 	struct dev_pm_domain_list *pd_list;
 
 	struct mutex vdev_lock;
+	/* Set under both req_queue_mutex and vdev_lock after registration. */
+	bool ready;
 
 	/* queue_lock protects slot state/tag and job_ready observations. */
 	spinlock_t queue_lock;
@@ -476,6 +479,9 @@ int avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame,
 int avd_av1_check_tile_info(struct device *dev,
 			    const struct v4l2_ctrl_av1_sequence *seq,
 			    const struct v4l2_ctrl_av1_frame *frame);
+int avd_av1_kunit_preamble_addrs(u32 dst_len, dma_addr_t y_out,
+				 dma_addr_t *color, dma_addr_t *probs_out,
+				 dma_addr_t *seg);
 int avd_h264_validate_sps_fmt(struct avd_ctx *ctx,
 			      const struct v4l2_ctrl_h264_sps *sps);
 int avd_h264_validate_sps(struct avd_ctx *ctx,
@@ -493,6 +499,19 @@ int avd_vp9_next_tile(const u8 *data, u32 payload, bool last, u32 *offset,
 		      u32 *size);
 bool avd_vp9_frame_fits(const struct v4l2_ctrl_vp9_frame *frame, u32 width,
 			u32 height);
+int avd_vp9_kunit_update_inter_probs(u8 tx16[2][2], bool *dangling_ptrs);
+int avd_vp9_kunit_error_done_preserves_last(bool *last_preserved,
+					    bool *seg_reset_preserved,
+					    bool *done_updates_last);
+int avd_vp9_kunit_bad_tiles_preserves_state(int *run_ret,
+					    bool *fctx_preserved,
+					    bool *seg_preserved);
+bool avd_vp9_ref_scale_valid(u32 ref_w, u32 ref_h, u32 dst_w, u32 dst_h);
+int avd_vp9_kunit_bad_ref_preserves_state(u32 ref_w, u32 ref_h,
+					  u32 dst_w, u32 dst_h,
+					  int *run_ret,
+					  bool *fctx_preserved,
+					  bool *seg_preserved);
 const struct avd_coded_fmt_desc *avd_find_coded_fmt_desc(struct avd_ctx *ctx,
 							 u32 fourcc);
 enum avd_image_fmt avd_stored_image_fmt(struct avd_ctx *ctx,

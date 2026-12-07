@@ -680,7 +680,7 @@ impl Registry {
                 recovery_state,
                 require_visible,
             )? {
-                frontier.insert(0, dep).map_err(|_| EAGAIN)?;
+                frontier.insert_kick_order(dep).map_err(|_| EAGAIN)?;
             }
         }
         Ok(())
@@ -1661,7 +1661,6 @@ impl Backend {
                 owner_pid,
                 policy,
                 shared.renders.clone(),
-                shared.progress.clone(),
                 share,
                 render_id,
             )?,
@@ -2395,6 +2394,7 @@ impl Backend {
 pub(super) struct DeferredBatch {
     object_pool: Option<Arc<super::object::Pool>>,
     has_source_completions: bool,
+    source_count: usize,
     values: KVVec<super::completion::Deferred>,
     /// Exited owners detached from idle retained compute queues and the backing
     /// of vacated pools: unmapping and freeing happen in `finish`, off-lock.
@@ -2432,10 +2432,29 @@ impl DeferredBatch {
         batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS, GFP_KERNEL)?;
         Ok(batch)
     }
+    /// No room at all: allocates nothing.
+    fn empty() -> Self {
+        Self {
+            object_pool: None,
+            has_source_completions: false,
+            source_count: 0,
+            values: KVVec::new(),
+            bindings: KVVec::new(),
+            vacated: KVVec::new(),
+            render: KVVec::new(),
+            tvb: KVVec::new(),
+        }
+    }
     /// Holds nothing: finished, or never used.
+    pub(super) fn flush(&mut self) {
+        if !self.is_idle() {
+            self.finish();
+        }
+    }
     pub(super) fn is_idle(&self) -> bool {
         self.object_pool.is_none()
             && !self.has_source_completions
+            && self.source_count == 0
             && self.values.is_empty()
             && self.bindings.is_empty()
             && self.vacated.is_empty()
@@ -2451,6 +2470,7 @@ impl DeferredBatch {
         Ok(Self {
             object_pool: None,
             has_source_completions: false,
+            source_count: 0,
             values: KVVec::with_capacity(capacity, GFP_KERNEL)?,
             bindings: KVVec::with_capacity(detached, GFP_KERNEL)?,
             vacated: KVVec::with_capacity(detached, GFP_KERNEL)?,
@@ -2540,7 +2560,10 @@ impl DeferredBatch {
         Self::prepare_push(&value);
         self.values.push_within_capacity(value).map_err(|_| EIO)?;
         if let Some(last) = self.values.last() {
-            self.has_source_completions |= Self::note_queued(last);
+            if Self::note_queued(last) {
+                self.has_source_completions = true;
+                self.source_count += 1;
+            }
         }
         Ok(())
     }
@@ -2559,7 +2582,10 @@ impl DeferredBatch {
         }
         use super::completion::Deferred;
         if self.has_source_completions {
-            for _ in 0..self.values.len() {
+            // Convergence is bounded by the number of source-bearing completions:
+            // each iteration can propagate an error through at most one source
+            // chain, so `source_count` iterations suffice.
+            for _ in 0..self.source_count {
                 let mut changed = false;
                 for value in &self.values {
                     if let Deferred::Retired(completion, Ok(_))
@@ -2575,6 +2601,7 @@ impl DeferredBatch {
             }
         }
         self.has_source_completions = false;
+        self.source_count = 0;
         for value in self.values.drain_all() {
             value.finish();
         }
@@ -2907,9 +2934,20 @@ impl compute::Host for ComputeHost<'_> {
         )
     }
     fn submit_m5(&mut self, submission: &super::fw::m5::queue::HardwareSubmission) -> Result {
-        // Compute only (publication and installation); render pairs submit through
+        // Compute only (publication); render pairs submit through
         // Firmware::submit_m5_render_pair, which keeps its own order.
-        self.regs.submit_m5_work_held(submission)
+        if let Some(guard) = self.m5_outer.as_ref() {
+            self.port.submit_m5_work_held_locked(guard, submission)
+        } else {
+            self.port.submit_m5_work_held(submission)
+        }
+    }
+    fn configure_m5(&mut self, submission: &super::fw::m5::queue::HardwareSubmission) -> Result {
+        if let Some(guard) = self.m5_outer.as_ref() {
+            self.port.submit_m5_work_transient_locked(guard, submission)
+        } else {
+            self.port.submit_m5_work_transient(submission)
+        }
     }
 }
 
@@ -2997,6 +3035,15 @@ impl compute::Host for DirectHost<'_> {
             .get_or_insert_with(|| self.port.m5_outer_lock());
         self.port.submit_m5_work_held_locked(guard, submission)
     }
+    fn configure_m5(&mut self, submission: &super::fw::m5::queue::HardwareSubmission) -> Result {
+        if !self.m5 {
+            return Err(EINVAL);
+        }
+        let guard = self
+            .m5_outer_guard
+            .get_or_insert_with(|| self.port.m5_outer_lock());
+        self.port.submit_m5_work_transient_locked(guard, submission)
+    }
 }
 
 impl super::Firmware {
@@ -3021,7 +3068,7 @@ impl super::Firmware {
         };
         let mut combined = super::dependency::Frontier::new();
         for dependency in dependencies {
-            combined.insert(0, *dependency)?;
+            combined.insert_kick_order(*dependency)?;
         }
         if target_qid.is_none() && packet.order.wait_through[1].is_some() {
             let recovery_state = super::recovery::Memory::recovery_state(&self.init)?;
@@ -3059,7 +3106,7 @@ impl super::Firmware {
         let sources = packet.completion.sources().ok_or(EINVAL)?.clone();
         sources.check()?;
         let mut merged = super::dependency::Frontier::new();
-        for dependency in dependencies { merged.insert(0, *dependency)?; }
+        for dependency in dependencies { merged.insert_kick_order(*dependency)?; }
         let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL)?;
         let mut native: KVec<super::sync_input::NativeWait> =
             KVec::with_capacity(sources.sources.len(), GFP_KERNEL)?;
@@ -3068,42 +3115,98 @@ impl super::Firmware {
         // own execution context: one context needs no write-back between the two kicks.
         let m5 = self.init.is_m5();
         let mut waited: u128 = 0;
-        for source in &sources.sources {
+        // Sources found on render pairs (or multi-command sources), by index in `sources.sources`.
+        let mut render_sources: u64 = 0;
+        let mut multi_sources: u64 = 0;
+        let generation = self.recovery.generation();
+        let compute_count = self.queues.compute.iter().flatten()
+            .filter_map(|entry| entry.queue.as_deref()).count();
+        let mut deps: KVec<super::queue::compute::SourceDependency> =
+            KVec::with_capacity(compute_count.max(2), GFP_KERNEL)?;
+        for (index, source) in sources.sources.iter().enumerate() {
             if source.submission.source_status()? { continue; }
-            let found = self.queues.compute.iter_mut().flatten()
-                .filter_map(|entry| entry.queue.as_deref_mut())
-                .find_map(|mut queue| match queue.source_dependency(source, packet.completion.status(),
-                    self.recovery.generation(), &packet.context) {
-                    Ok(None) => None,
-                    result => Some(result),
-                }).ok_or(EAGAIN)??;
-            let Some((sequence, dependency, stamp_va, event_slot, hold, same_execution)) = found else {
+            // A source converted behind a pending host publication of its queue was chained at
+            // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
+            // and the firmware orders the kicks. Any other pending source is unexpected here.
+            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
                 return Err(EAGAIN);
-            };
-            if dependency.qid() == target_qid {
-                // Same physical QID in this epoch: the queue's implicit parent already strictly
-                // orders earlier kicks on this QID; drop the self-reader hold and skip adding a
-                // duplicate explicit barrier.
-                drop(hold);
+            }
+            let expected = usize::from(source.submission.unretired_members());
+            if expected == 0 {
+                if source.submission.source_status()? { continue; }
+                return Err(EAGAIN);
+            }
+            let mut found_members: usize = 0;
+            deps.clear();
+            for mut queue in self.queues.compute.iter_mut().flatten()
+                .filter_map(|entry| entry.queue.as_deref_mut())
+            {
+                if let Some((matched, dep)) = queue.source_dependency_counted(
+                    source, packet.completion.status(), generation, &packet.context)? {
+                    found_members += matched;
+                    deps.push(dep, GFP_KERNEL)?;
+                }
+            }
+            let render_matched = self.queues.render.render_source_dependencies(
+                source, packet.completion.status(), generation, &packet.context, &mut deps)?;
+            if render_matched != 0 {
+                found_members += render_matched;
+                render_sources |= 1u64 << index;
+            }
+            // While a publisher has a single-render pair off this lock, resolve from its snapshot.
+            if found_members == 0 && !source.submission.is_multi_member() {
+                if let Some(dep) = render_snapshot_dependency(source, generation, &packet.context)? {
+                    found_members = 1;
+                    render_sources |= 1u64 << index;
+                    deps.push(dep, GFP_KERNEL)?;
+                }
+            }
+            if source.submission.source_status()? {
+                // Retired while it was looked up: nothing left to wait for.
                 continue;
             }
-            waited |= 1u128 << dependency.qid();
-            if m5 || same_execution {
-                merged.insert(sequence, dependency)?;
+            let needed = usize::from(source.submission.unretired_members());
+            if needed == 0 {
+                if source.submission.source_status()? {
+                    continue;
+                }
+                return Err(EAGAIN);
+            }
+            if found_members < needed {
+                return Err(EAGAIN);
+            }
+            if source.submission.is_multi_member() {
+                multi_sources |= 1u64 << index;
+            }
+            for (sequence, dependency, stamp_va, event_slot, hold, same_execution) in deps.drain(..) {
+                if dependency.qid() == target_qid {
+                    // Same physical QID in this epoch: the queue's implicit parent already strictly
+                    // orders earlier kicks on this QID; drop the self-reader hold and skip adding a
+                    // duplicate explicit barrier.
+                    drop(hold);
+                    continue;
+                }
+                waited |= 1u128 << dependency.qid();
+                if render_sources & (1u64 << index) != 0 && !same_execution {
+                    return Err(EINVAL);
+                }
+                if m5 || same_execution {
+                    merged.insert_kick_order(dependency)?;
+                    holds.push(hold, GFP_KERNEL)?;
+                    continue;
+                }
+                // The completion-wait record orders the consumer behind its
+                // source; naming the source in the kick entry as well only adds
+                // a second, slower wait and a predecessor record.
+                let wait = super::sync_input::NativeWait { sequence, dependency, stamp_va, event_slot };
+                if let Some(old) = native.iter_mut().find(|old|
+                    old.dependency.qid() == dependency.qid()) {
+                    if sequence > old.sequence { *old = wait; }
+                } else {
+                    native.push(wait, GFP_KERNEL)?;
+                }
                 holds.push(hold, GFP_KERNEL)?;
-                continue;
             }
-            // The completion-wait record orders the consumer behind its
-            // source; naming the source in the kick entry as well only adds
-            // a second, slower wait and a predecessor record.
-            let wait = super::sync_input::NativeWait { sequence, dependency, stamp_va, event_slot };
-            if let Some(old) = native.iter_mut().find(|old|
-                old.dependency.qid() == dependency.qid()) {
-                if sequence > old.sequence { *old = wait; }
-            } else {
-                native.push(wait, GFP_KERNEL)?;
-            }
-            holds.push(hold, GFP_KERNEL)?;
         }
         let result = self.publish_compute_raw(owner, target_qid, packet.clone(), merged.as_slice(),
             native.as_slice(), deferred);
@@ -3113,6 +3216,22 @@ impl super::Firmware {
                 .filter(|queue| waited & (1u128 << queue.qid()) != 0)
             {
                 for source in &sources.sources { queue.note_input_consumer(source); }
+            }
+            // A render or multi-command source's groups must not be republished after a restart:
+            // the consumer's wait ended when firmware retired them (Pair::replay_groups and
+            // compute replay both read Submission::has_firmware_consumer).
+            for (index, source) in sources.sources.iter().enumerate() {
+                let is_render = render_sources & (1u64 << index) != 0;
+                let is_multi = multi_sources & (1u64 << index) != 0;
+                if is_render || is_multi {
+                    source.submission.note_firmware_consumer();
+                }
+                if is_render {
+                    super::sync_input::note_render_source();
+                }
+                if is_multi {
+                    super::sync_input::note_multi_source();
+                }
             }
             sources.set_holds(holds);
             super::sync_input::note_published();
@@ -3567,68 +3686,189 @@ impl Backend {
     )> {
         sources.check().ok()?;
         let mut frontier = super::dependency::Frontier::new();
-        let mut native: KVec<super::sync_input::NativeWait> = KVec::new();
-        let mut holds = KVec::new();
+        let mut native: KVec<super::sync_input::NativeWait> = KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?;
+        let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?;
         let mut cross_qid_mask = 0u64;
         let consumer_share = self.context.execution_share_id();
+        let mut multi_buf = KVec::new();
         for (idx, source) in sources.sources.iter().enumerate() {
             if source.submission.source_status().ok()? {
                 continue;
             }
-            let published = source.submission.published_source(generation)?;
-            if published.dependency.qid() == target_qid {
+            // A source converted behind a pending host publication of its queue was chained at
+            // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
+            // and the firmware orders the kicks. Any other pending source is unexpected here.
+            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
+                return None;
+            }
+            let single = if source.submission.is_multi_member() {
+                if !source.submission.published_sources(generation, &mut multi_buf) {
+                    return None;
+                }
+                None
+            } else {
+                let published = source.submission.published_source(generation)?;
+                Some(published)
+            };
+            let mut any_cross = false;
+            for published in core::iter::Iterator::chain(single.into_iter(), multi_buf.drain(..)) {
+                if published.dependency.qid() == target_qid {
+                    if port.recovery_state().ok()? != 0 || port.generation() != generation {
+                        return None;
+                    }
+                    if source.submission.source_status().ok()? {
+                        any_cross = false;
+                        break;
+                    }
+                    if !source.submission.has_published_epoch(generation) {
+                        return None;
+                    }
+                    continue;
+                }
+                let hold = super::sync_input::Hold::new(&published.readers).ok()?;
+                // Re-validate after taking the binding loan so the producer cannot have retired,
+                // faulted, cancelled, or crossed an epoch before `readers` became non-zero.
                 if port.recovery_state().ok()? != 0 || port.generation() != generation {
                     return None;
                 }
                 if source.submission.source_status().ok()? {
-                    continue;
+                    any_cross = false;
+                    break;
                 }
                 if !source.submission.has_published_epoch(generation) {
                     return None;
                 }
-                continue;
-            }
-            let hold = super::sync_input::Hold::new(&published.readers).ok()?;
-            // Re-validate after taking the binding loan so the producer cannot have retired,
-            // faulted, cancelled, or crossed an epoch before `readers` became non-zero.
-            if port.recovery_state().ok()? != 0 || port.generation() != generation {
-                return None;
-            }
-            if source.submission.source_status().ok()? {
-                continue;
-            }
-            if !source.submission.has_published_epoch(generation) {
-                return None;
-            }
-            let same_execution =
-                consumer_share != 0 && consumer_share == published.execution_share;
-            if m5 || same_execution {
-                frontier
-                    .insert(published.published, published.dependency)
-                    .ok()?;
-            } else {
-                let wait = super::sync_input::NativeWait {
-                    sequence: published.published,
-                    dependency: published.dependency,
-                    stamp_va: published.stamp_va,
-                    event_slot: u32::from(published.dependency.qid()),
-                };
-                if let Some(old) = native
-                    .iter_mut()
-                    .find(|old| old.dependency.qid() == wait.dependency.qid())
-                {
-                    if wait.sequence > old.sequence {
-                        *old = wait;
-                    }
-                } else {
-                    native.push(wait, GFP_KERNEL).ok()?;
+                let same_execution =
+                    consumer_share != 0 && consumer_share == published.execution_share;
+                if published.render && !same_execution {
+                    return None;
                 }
+                if m5 || same_execution {
+                    frontier
+                        .insert(published.published, published.dependency)
+                        .ok()?;
+                } else {
+                    let wait = super::sync_input::NativeWait {
+                        sequence: published.published,
+                        dependency: published.dependency,
+                        stamp_va: published.stamp_va,
+                        event_slot: u32::from(published.dependency.qid()),
+                    };
+                    if let Some(old) = native
+                        .iter_mut()
+                        .find(|old| old.dependency.qid() == wait.dependency.qid())
+                    {
+                        if wait.sequence > old.sequence {
+                            *old = wait;
+                        }
+                    } else {
+                        native.push(wait, GFP_KERNEL).ok()?;
+                    }
+                }
+                holds.push(hold, GFP_KERNEL).ok()?;
+                any_cross = true;
             }
-            holds.push(hold, GFP_KERNEL).ok()?;
-            cross_qid_mask |= 1u64 << idx;
+            if any_cross {
+                cross_qid_mask |= 1u64 << idx;
+            }
         }
         sources.check().ok()?;
         Some((frontier, native, holds, cross_qid_mask))
+    }
+
+    /// Resolves same-VM, same-execution single-member firmware sources lock-free for an M5 render
+    /// consumer's tiling kick. Multi-member, unpublished, cross-epoch, non-M5, or cross-execution
+    /// sources return `None` so the device-mutex path (`publish_render`) handles them.
+    pub(super) fn resolve_direct_render_sources(
+        &self,
+        port: &super::port::Port,
+        generation: u64,
+        m5: bool,
+        sources: &super::sync_input::Sources,
+    ) -> Option<(
+        [super::fw::kick::KickDependency; super::queue::render::RENDER_INPUT_SOURCES_MAX],
+        [bool; super::queue::render::RENDER_INPUT_SOURCES_MAX],
+        usize,
+        KVec<(u8, super::sync_input::Hold)>,
+        u64,
+        u64,
+    )> {
+        if !m5 {
+            return None;
+        }
+        let consumer_share = self.context.execution_share_id();
+        if consumer_share == 0 {
+            return None;
+        }
+        sources.check().ok()?;
+        let mut deps = [super::fw::kick::KickDependency::ZERO;
+            super::queue::render::RENDER_INPUT_SOURCES_MAX];
+        let mut is_render = [false; super::queue::render::RENDER_INPUT_SOURCES_MAX];
+        let mut count = 0usize;
+        let mut holds = KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?;
+        let mut render_mask = 0u64;
+        let mut waited_mask = 0u64;
+        let mut multi_buf = KVec::new();
+        for (idx, source) in sources.sources.iter().enumerate() {
+            if source.submission.source_status().ok()? {
+                continue;
+            }
+            // A source converted behind a pending host publication of its queue was chained at
+            // enqueue (`sync_input::Chain`): host ordering is the consumer's publication link,
+            // and the firmware orders the kicks. Any other pending source is unexpected here.
+            if !sources.is_chained(&source.submission) && source.submission.has_pending_publication() {
+                return None;
+            }
+            let single = if source.submission.is_multi_member() {
+                if !source.submission.published_sources(generation, &mut multi_buf) {
+                    return None;
+                }
+                None
+            } else {
+                let published = source.submission.published_source(generation)?;
+                Some(published)
+            };
+            for published in core::iter::Iterator::chain(single.into_iter(), multi_buf.drain(..)) {
+                let same_execution =
+                    consumer_share != 0 && consumer_share == published.execution_share;
+                if !same_execution {
+                    return None;
+                }
+                let hold = super::sync_input::Hold::new(&published.readers).ok()?;
+                // Re-validate after taking the binding loan so the producer cannot have retired,
+                // faulted, cancelled, or crossed an epoch before `readers` became non-zero.
+                if port.recovery_state().ok()? != 0 || port.generation() != generation {
+                    return None;
+                }
+                if source.submission.source_status().ok()? {
+                    break;
+                }
+                if !source.submission.has_published_epoch(generation) {
+                    return None;
+                }
+                let dep = published.dependency;
+                if let Some(slot) = (0..count).find(|&i| deps[i].qid() == dep.qid()) {
+                    if dep.timestamp().is_later_than(deps[slot].timestamp()) {
+                        deps[slot] = dep;
+                        is_render[slot] = published.render;
+                    }
+                } else {
+                    if count >= super::queue::render::RENDER_INPUT_SOURCES_MAX {
+                        return None;
+                    }
+                    deps[count] = dep;
+                    is_render[count] = published.render;
+                    count += 1;
+                }
+                holds.push((dep.qid(), hold), GFP_KERNEL).ok()?;
+                waited_mask |= 1u64 << idx;
+                if published.render {
+                    render_mask |= 1u64 << idx;
+                }
+            }
+        }
+        sources.check().ok()?;
+        Some((deps, is_render, count, holds, render_mask, waited_mask))
     }
 
     /// Whether `packet` may run on, or bring up, a sibling compute channel of this owner: only an
@@ -3868,6 +4108,9 @@ impl Backend {
                     for (idx, source) in sources.sources.iter().enumerate() {
                         if cross_qid_mask & (1u64 << idx) != 0 {
                             source.submission.note_firmware_consumer();
+                            if source.submission.is_published_render() {
+                                super::sync_input::note_render_source();
+                            }
                         }
                     }
                     sources.set_holds(direct_holds);
@@ -3916,19 +4159,49 @@ impl Backend {
         {
             return None;
         }
+        let work = packet.completion.work_state().ok()?;
+        loop {
+            match work.acquire_detailed(crate::g17::job::Engine::Compute) {
+                Ok(Ok(_)) => break,
+                Ok(Err(busy)) => {
+                    let domain = match busy {
+                        crate::g17::context::WorkStateBusy::Order => work.turn_domain(),
+                        crate::g17::context::WorkStateBusy::Full => work.returns(),
+                    };
+                    let observed = domain.observe();
+                    match work.acquire_detailed(crate::g17::job::Engine::Compute) {
+                        Ok(Err(busy2)) if busy2 == busy => match domain.wait(observed) {
+                            Ok(Some(fence)) => return Some(fence),
+                            Ok(None) => continue,
+                            Err(_) => return None,
+                        },
+                        Ok(Err(_)) => continue,
+                        Ok(Ok(_)) => break,
+                        Err(_) => return None,
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
         let required = self.compute_capacity(&packet.command).ok()?;
         let outer = self.outer_domain();
         loop {
-            let channels = self.shared.channels.observe();
-            let progress = self.shared.progress.observe();
-            let claimed = outer.as_ref().map(|domain| domain.observe());
-            let (domain, observed) = match (self.compute_readiness(packet, required), &outer, claimed) {
+            let initial = self.compute_readiness(packet, required);
+            let domain = match (initial, &outer) {
                 (Readiness::Ready, ..) => return None,
-                (Readiness::Channel, ..) => (&self.shared.channels, channels),
-                (Readiness::Progress, ..) => (&self.shared.progress, progress),
-                (Readiness::Outer, Some(domain), Some(observed)) => (domain, observed),
-                (Readiness::Outer, ..) => return None,
+                (Readiness::Channel, ..) => &self.shared.channels,
+                (Readiness::Progress, ..) => &self.shared.progress,
+                (Readiness::Outer, Some(domain)) => domain.as_ref(),
+                (Readiness::Outer, None) => return None,
             };
+            let observed = domain.observe();
+            let recheck = self.compute_readiness(packet, required);
+            if recheck == Readiness::Ready {
+                return None;
+            }
+            if recheck != initial {
+                continue;
+            }
             match domain.wait(observed) {
                 Ok(Some(fence)) => {
                     // Registered first: the event worker polls outer consumption only for waiters.
@@ -4351,7 +4624,7 @@ impl Backend {
 
     /// A scheduled dependency may refer to a previous recovery epoch. Do not
     /// acquire consumer capacity until every live source is published now.
-    fn sources_published(&self, packet: &super::job::Packet) -> Result<bool> {
+    pub(super) fn sources_published(&self, packet: &super::job::Packet) -> Result<bool> {
         let Some(sources) = packet.completion.sources() else { return Ok(true); };
         sources.check()?;
         if let Ok(lease) = self.shared.preparations.try_enter() {
@@ -4381,13 +4654,26 @@ impl Backend {
         if firmware.recovery.pending()
             || super::recovery::Memory::recovery_state(&firmware.init)? != 0
         { return Ok(false); }
+        let generation = firmware.recovery.generation();
         for source in &sources.sources {
             if source.submission.source_status()? { continue; }
-            if !firmware.queues.compute.iter().flatten()
+            let needed = usize::from(source.submission.unretired_members());
+            if needed == 0 {
+                if source.submission.source_status()? { continue; }
+                return Ok(false);
+            }
+            let compute_found: usize = firmware.queues.compute.iter().flatten()
                 .filter_map(|entry| entry.queue.as_deref())
-                .any(|queue| queue.has_input_source(&source.submission,
-                    packet.completion.status(), firmware.recovery.generation()))
-            { return Ok(false); }
+                .map(|queue| queue.count_input_sources(&source.submission,
+                    packet.completion.status(), generation))
+                .sum();
+            let render_found = firmware.queues.render.count_render_input_sources(
+                &source.submission, packet.completion.status(), generation);
+            if compute_found + render_found < needed
+                && !source.submission.has_published_epoch(generation)
+            {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -4455,19 +4741,28 @@ impl Backend {
                 let lease = admission.timed(AdmissionWait::Preparation, || {
                     self.shared.preparations.enter_until(&admission)
                 })?;
-                // Work states free as this context's earlier commands retire.
-                match packet.completion.work_state()?.acquire(crate::g17::job::Engine::Compute) {
-                    Err(error) if error == EBUSY => {
+                // Work states free as this context's earlier commands retire, and turns advance
+                // when older ordinals acquire or leave without waking the event worker.
+                let work = packet.completion.work_state()?;
+                match work.acquire_detailed(crate::g17::job::Engine::Compute)? {
+                    Err(busy) => {
                         drop(lease);
-                        self.shared.queue_events();
-                        admission.timed(AdmissionWait::WorkState, || {
-                            self.wait_release(progress, observed, &admission)
-                        })?;
+                        let domain = match busy {
+                            crate::g17::context::WorkStateBusy::Order => work.turn_domain(),
+                            crate::g17::context::WorkStateBusy::Full => work.returns(),
+                        };
+                        let sample = domain.observe();
+                        if matches!(
+                            work.acquire_detailed(crate::g17::job::Engine::Compute)?,
+                            Err(busy2) if busy2 == busy
+                        ) {
+                            admission.timed(AdmissionWait::WorkState, || {
+                                self.wait_release(domain, sample, &admission)
+                            })?;
+                        }
                         continue;
                     }
-                    result => {
-                        result?;
-                    }
+                    Ok(_) => {}
                 }
                 let mut state = self.shared.state.lock();
                 let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -5267,6 +5562,37 @@ mod shared_capacity_tests {
     }
 
     #[test]
+    fn source_count_starts_at_zero() {
+        let batch = DeferredBatch::worker().unwrap();
+        assert_eq!(batch.source_count, 0);
+        assert!(!batch.has_source_completions);
+    }
+
+    #[test]
+    fn source_count_resets_on_finish() {
+        let mut batch = DeferredBatch::worker().unwrap();
+        batch.source_count = 5;
+        batch.has_source_completions = true;
+        batch.finish();
+        assert_eq!(batch.source_count, 0);
+        assert!(!batch.has_source_completions);
+    }
+
+    #[test]
+    fn empty_batch_is_idle() {
+        let batch = DeferredBatch::empty();
+        assert!(batch.is_idle());
+        assert_eq!(batch.source_count, 0);
+    }
+
+    #[test]
+    fn batch_with_source_count_is_not_idle() {
+        let mut batch = DeferredBatch::worker().unwrap();
+        batch.source_count = 1;
+        assert!(!batch.is_idle());
+    }
+
+    #[test]
     fn a_qid_floor_admits_only_the_render_pairs_it_leaves() {
         use crate::g17::fw::variant::V25G83;
         let limit = super::super::kick::queue_limit(V25G83.qid_floor);
@@ -5402,4 +5728,38 @@ impl Backend {
         if !self.context.is_current() { return Err(EFAULT); }
         Ok(())
     }
+}
+
+/// The fragment kick of the render `source` from the snapshot its pair published
+/// ([`super::fence::PublishedSource`]), under the device mutex while a publisher has that pair
+/// off the lock: as the lock-free compute path resolves it (`resolve_direct_sources`), the
+/// reader hold is taken first and the source revalidated after it. `None` for a compute source
+/// or without a live snapshot of this epoch.
+pub(super) fn render_snapshot_dependency(
+    source: &super::sync_input::Source,
+    generation: u64,
+    consumer: &super::context::Context,
+) -> Result<Option<super::queue::compute::SourceDependency>> {
+    let Some(published) = source.submission.published_source(generation) else {
+        return Ok(None);
+    };
+    if !published.render {
+        return Ok(None);
+    }
+    let share = consumer.execution_share_id();
+    if share == 0 || share != published.execution_share {
+        return Err(EINVAL);
+    }
+    let hold = super::sync_input::Hold::new(&published.readers)?;
+    if source.submission.source_status()? || !source.submission.has_published_epoch(generation) {
+        return Ok(None);
+    }
+    Ok(Some((
+        published.published,
+        published.dependency,
+        published.stamp_va,
+        u32::from(published.dependency.qid()),
+        hold,
+        true,
+    )))
 }

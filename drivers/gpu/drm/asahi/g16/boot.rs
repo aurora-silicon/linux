@@ -549,6 +549,15 @@ impl Session {
         self.while_powered(regs::Regs::engine_state)
     }
 
+    /// Whether the GPU cores are currently powered (not idle-power-gated).
+    /// Never reads SGX MMIO while the firmware's handoff byte reports power-down.
+    pub(crate) fn gpu_powered(&self) -> Result<bool> {
+        match self.while_powered(regs::Regs::pstate)? {
+            Some(state) => Ok(state != 0),
+            None => Ok(false),
+        }
+    }
+
     /// All supported engine fault banks while firmware is halted for recovery,
     /// or `None` while the GPU is powered down.
     pub(crate) fn fault_scan(&self) -> Result<Option<regs::FaultScan>> {

@@ -78,6 +78,7 @@ struct apple_piodma {
 	/* Serialises engine re-initialisation after a stop or an error. */
 	struct mutex reset_lock;
 	struct delayed_work reset_work;
+	bool irq_disabled;
 
 	/* Protected by vc.lock. */
 	struct apple_piodma_desc *active;
@@ -425,7 +426,7 @@ static void apple_piodma_restart_locked(struct apple_piodma *piodma)
 	lockdep_assert_held(&piodma->vc.lock);
 
 	/* Any IRQ that sampled the engine before the reset is now stale. */
-	piodma->generation++;
+	WRITE_ONCE(piodma->generation, piodma->generation + 1);
 	piodma->halted = false;
 	piodma->stopping = false;
 	if (piodma->failed) {
@@ -614,7 +615,8 @@ static int apple_piodma_terminate_all(struct dma_chan *chan)
 	list_splice_tail_init(&piodma->vc.desc_issued, &head);
 	list_splice_tail_init(&piodma->vc.desc_completed, &head);
 	if (piodma->active) {
-		apple_piodma_halt_locked(piodma);
+		if (!piodma->suspended)
+			apple_piodma_halt_locked(piodma);
 		vchan_terminate_vdesc(&piodma->active->vd);
 		piodma->active = NULL;
 	}
@@ -728,6 +730,11 @@ static int apple_piodma_runtime_resume(struct device *dev)
 	apple_piodma_restart_locked(piodma);
 	apple_piodma_resume_queue_locked(piodma);
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
+
+	if (piodma->irq > 0 && piodma->irq_disabled) {
+		piodma->irq_disabled = false;
+		enable_irq(piodma->irq);
+	}
 out:
 	mutex_unlock(&piodma->reset_lock);
 	return ret;
@@ -768,11 +775,16 @@ static int apple_piodma_runtime_suspend(struct device *dev)
 	}
 
 	spin_lock_irqsave(&piodma->vc.lock, flags);
+	piodma->stopping = false;
 	piodma->suspended = true;
 	spin_unlock_irqrestore(&piodma->vc.lock, flags);
 
 	writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 	apple_piodma_ack_irqs(piodma);
+	if (piodma->irq > 0 && !piodma->irq_disabled) {
+		disable_irq(piodma->irq);
+		piodma->irq_disabled = true;
+	}
 	apple_piodma_link_release(piodma);
 	mutex_unlock(&piodma->reset_lock);
 	cancel_delayed_work_sync(&piodma->reset_work);
@@ -886,6 +898,8 @@ static int apple_piodma_probe(struct platform_device *pdev)
 	if (ret) {
 		pm_runtime_disable(dev);
 		pm_runtime_dont_use_autosuspend(dev);
+		devm_free_irq(dev, piodma->irq, piodma);
+		cancel_delayed_work_sync(&piodma->reset_work);
 		goto err_tasklet;
 	}
 
@@ -906,17 +920,18 @@ static void apple_piodma_remove(struct platform_device *pdev)
 	dma_async_device_unregister(&piodma->dma);
 	if (piodma->allocated)
 		apple_piodma_free_chan_resources(&piodma->vc.chan);
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	if (piodma->irq > 0)
+		devm_free_irq(&pdev->dev, piodma->irq, piodma);
 	cancel_delayed_work_sync(&piodma->reset_work);
 	if (ret >= 0) {
 		writel(0, piodma->engine + APPLE_PIODMA_REG_IRQ_ENABLE);
 		apple_piodma_ack_irqs(piodma);
-		apple_piodma_link_release(piodma);
-		pm_runtime_put_noidle(&pdev->dev);
-	} else {
-		apple_piodma_link_release(piodma);
 	}
-	pm_runtime_disable(&pdev->dev);
-	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	apple_piodma_link_release(piodma);
+	if (ret >= 0)
+		pm_runtime_put_noidle(&pdev->dev);
 	pm_runtime_set_suspended(&pdev->dev);
 	tasklet_kill(&piodma->vc.task);
 }

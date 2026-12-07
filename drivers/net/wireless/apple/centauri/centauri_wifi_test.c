@@ -462,10 +462,37 @@ static void centauri_set_mac_state_test(struct kunit *test)
 	free_netdev(netdev);
 }
 
+static void centauri_deauth_request_check_test(struct kunit *test)
+{
+	static const u8 ap_bssid[ETH_ALEN] = { 0x74, 0xf9, 0x2c, 0x74, 0xf3, 0xde };
+	static const u8 other_bssid[ETH_ALEN] = { 0x68, 0xd7, 0x9a, 0x42, 0x95, 0xac };
+	struct cfg80211_deauth_request req = {
+		.bssid = ap_bssid,
+		.reason_code = WLAN_REASON_DEAUTH_LEAVING,
+	};
+
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req), 0);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, false, true, ap_bssid, &req), 0);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, false, false, ap_bssid, &req),
+			-ENOTCONN);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, other_bssid, &req),
+			-ENOTCONN);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(false, true, false, ap_bssid, &req),
+			-ENODEV);
+	req.ie_len = 4;
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req),
+			-EOPNOTSUPP);
+	req.ie_len = 0;
+	req.local_state_change = true;
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req),
+			-EOPNOTSUPP);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
 	KUNIT_CASE(centauri_connect_roam_state_test),
+	KUNIT_CASE(centauri_deauth_request_check_test),
 	KUNIT_CASE(centauri_suspend_precheck_unwedged_test),
 	KUNIT_CASE(centauri_suspend_host_power_fail_unwind_test),
 	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),

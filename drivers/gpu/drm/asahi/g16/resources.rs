@@ -2555,6 +2555,9 @@ impl Cache {
             .count()
             .try_into()?;
         let render = render_count != 0;
+        let has_mesh_output = commands
+            .iter()
+            .any(|c| matches!(c, Command::Render(r) if r.mesh_output()));
         // Scratch is sized on top of a pool's base pages: such a job runs on SCS-capable
         // storage, for all its commands of that engine, whose pools hold the largest of them.
         let scs = |engine: fn(&Command) -> bool| {
@@ -2696,7 +2699,10 @@ impl Cache {
                 }
                 let active_passes = self.active_render_passes.load(Ordering::Acquire);
                 let active_vms = hints.active_render_vms.load(Ordering::Acquire);
-                if active_passes != 0 || (render_count as usize) >= RENDER_BURST_COMMANDS {
+                if active_passes != 0
+                    || (render_count as usize) >= RENDER_BURST_COMMANDS
+                    || has_mesh_output
+                {
                     ready.has_multipass_demand = true;
                 }
                 let quarantine_min_slots =
@@ -3177,7 +3183,7 @@ impl Prepared {
             _ => {
                 cache.late_pb.store(LATE_PB_ADDING, Ordering::Release);
                 let (owner, vm) = (cache.clone(), vm.clone());
-                if workqueue::system_unbound()
+                if workqueue::system_dfl()
                     .try_spawn(GFP_NOWAIT, move || owner.add_late_pb(&vm))
                     .is_err()
                 {

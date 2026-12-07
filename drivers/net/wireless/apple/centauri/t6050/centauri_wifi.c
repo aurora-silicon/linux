@@ -65,6 +65,27 @@ module_param(host_setup, bool, 0644);
 MODULE_PARM_DESC(host_setup,
 		 "Before a join, tell the firmware the host is awake (command 6) and apply the reference TX defaults (commands 43 and 52); 1 = on (default)");
 
+/* What the firmware statistics said for the current association. */
+struct centauri_t6050_station_stats {
+	bool session_valid;
+	unsigned long session;
+	unsigned long counters_at, beacon_at, tx_info_at, phy_dump_at;
+	unsigned long noise_at;
+	u32 tx_retrans, tx_retrans_base, tx_fail, tx_fail_base;
+	bool tx_retrans_valid, tx_retrans_base_valid;
+	bool tx_fail_valid, tx_fail_base_valid;
+	u32 chip_tx_rate_kbps, rx_rate_kbps;
+	bool chip_tx_rate_valid, rx_rate_valid;
+	u32 beacon_rx, beacon_rx_base;
+	bool beacon_valid, beacon_base_valid;
+	struct rate_info tx_rate;
+	bool tx_rate_valid;
+	s8 chain_signal[2];
+	u8 chains;
+	s8 noise, phy_noise;
+	bool noise_valid, phy_noise_valid;
+};
+
 /* A command reply is separate from the uncorrelated disconnect event. */
 struct centauri_wifi_disconnect_receipt {
 	bool seen, stopping_skip, submitted, replied, waited;
@@ -164,6 +185,16 @@ struct centauri_t6050_wifi {
 	bool station_signal_valid;
 	unsigned long station_signal_at, connected_at;
 	struct net_device_stats station_start;
+	/*
+	 * The firmware's statistics (command 0xb0001), for the station and
+	 * survey dumps. A query the firmware refuses is not sent again
+	 * (stats_off, by statistics bit); none is sent after the firmware
+	 * took one and gave no reply (stats_absent).
+	 */
+	bool command_probe, stats_absent;
+	u64 stats_off, stats_off_slice2, stats_bad_logged;
+	u8 stats_reply[REPLY_SIZE];
+	struct centauri_t6050_station_stats st;
 	u32 data_rings_open;
 	bool data_failed;
 	/* Sent once per firmware boot, before the first join (host_setup). */
@@ -1188,14 +1219,18 @@ static void drain(struct centauri_t6050_wifi *wifi)
 				if (command == 0x80000004)
 					wifi->disconnect_pending = false;
 
-			} else {
+			} else if (sequence == wifi->reply_capture) {
+				/*
+				 * Only the command being waited for: a late
+				 * reply to an abandoned statistics query must
+				 * not hide the completion of the next command.
+				 */
 				wifi->reply_valid = true;
 				wifi->reply_sequence = sequence;
 				wifi->reply_status = status;
 
 				wifi->reply_command = wire_command;
-				if (wifi->reply_buffer &&
-				    sequence == wifi->reply_capture) {
+				if (wifi->reply_buffer) {
 					wifi->reply_size = size - 24;
 					memcpy(wifi->reply_buffer, packet + 24,
 					       min(wifi->reply_size,
@@ -1266,6 +1301,7 @@ static int command_reply(struct centauri_t6050_wifi *wifi, u32 id,
 	u32 stage;
 	u8 *packet, *descriptor;
 	unsigned long deadline = jiffies + msecs_to_jiffies(1500);
+	unsigned long probe_deadline = jiffies + msecs_to_jiffies(500);
 
 	if (submitted)
 		*submitted = false;
@@ -1340,6 +1376,18 @@ static int command_reply(struct centauri_t6050_wifi *wifi, u32 id,
 			}
 			if (reply)
 				*reply_size = wifi->reply_size;
+			goto out;
+		}
+		/*
+		 * An optional query (command_probe) the firmware consumed but
+		 * did not answer within 500 ms: the firmware is alive and its
+		 * payload buffer is free again. One it still holds gets the
+		 * full deadline.
+		 */
+		if (wifi->command_probe &&
+		    time_after(jiffies, probe_deadline) &&
+		    command_payload_consumed(wifi, slot)) {
+			ret = -ENODATA;
 			goto out;
 		}
 		usleep_range(500, 1000);
@@ -1824,9 +1872,13 @@ static void bands_init(struct centauri_t6050_wifi *wifi)
 	}
 }
 
+static bool fw_version_read(const u8 *payload, size_t size, char *out,
+			    size_t out_size);
+
 static int radio_start(struct centauri_t6050_wifi *wifi)
 {
 	unsigned int ring, slot;
+	size_t size;
 	int ret;
 
 	for (ring = 1; ring <= 4; ring++) {
@@ -1844,9 +1896,17 @@ static int radio_start(struct centauri_t6050_wifi *wifi)
 	dma_wmb();
 	writel(1, wifi->a.bar + 0x1004);
 	msleep(400);
-	ret = command(wifi, 0, NULL, 0);
-	if (!ret)
+	size = sizeof(wifi->stats_reply);
+	ret = command_reply(wifi, 0, NULL, 0, wifi->stats_reply, &size, NULL);
+	if (!ret) {
+		if (fw_version_read(wifi->stats_reply,
+				    min(size, sizeof(wifi->stats_reply)),
+				    wifi->wiphy->fw_version,
+				    sizeof(wifi->wiphy->fw_version)))
+			dev_info(&wifi->control->pdev->dev,
+				 "Wi-Fi firmware %s\n", wifi->wiphy->fw_version);
 		ret = station_configure(wifi, wifi->netdev->dev_addr);
+	}
 	if (ret)
 		return ret;
 	msleep(1000);
@@ -2156,7 +2216,7 @@ static void cancel_connect_locked(struct centauri_t6050_wifi *wifi)
 	if (!wifi->connecting)
 		return;
 	roam = wifi->roam_moving;
-	wifi->connecting = false;
+	WRITE_ONCE(wifi->connecting, false);
 	wifi->roam_moving = false;
 	WRITE_ONCE(wifi->connected, false);
 	memzero_explicit(wifi->connect_payload, sizeof(wifi->connect_payload));
@@ -2665,7 +2725,7 @@ validate_done:
 		wifi->request_ie_size = params->ie_len - rsn[1] + rsn_size;
 	}
 	WRITE_ONCE(wifi->connect_abort, false);
-	wifi->connecting = true;
+	WRITE_ONCE(wifi->connecting, true);
 	wifi->roam_moving = leave_first;
 	wifi->connect_status = 0;
 	wifi->connect_event = false;
@@ -2913,8 +2973,6 @@ static void connect_worker(struct work_struct *work)
 		join_avoid_6ghz(wifi);
 	bool roam = wifi->roam_moving;
 
-	wifi->connecting = false;
-	wifi->roam_moving = false;
 	/*
 	 * The station counters start before the data paths see the link, so
 	 * that no frame counted after the publish lands in the baseline.
@@ -2923,6 +2981,10 @@ static void connect_worker(struct work_struct *work)
 		data_counters_read(wifi, &wifi->station_start);
 	ps_invalidate(wifi);
 	WRITE_ONCE(wifi->connected, status == WLAN_STATUS_SUCCESS);
+	/* Order connected visible before clearing connecting for wifi_deauth(). */
+	smp_wmb();
+	WRITE_ONCE(wifi->connecting, false);
+	wifi->roam_moving = false;
 	wifi->station_signal_valid = false;
 	if (wifi->connected) {
 		if (wifi->connect_channel->band == NL80211_BAND_6GHZ)
@@ -3220,6 +3282,62 @@ static int wifi_disconnect(struct wiphy *wiphy, struct net_device *netdev,
 	mutex_unlock(&wifi->lock);
 	cancel_work_sync(&wifi->link_work);
 	return receipt.error;
+}
+
+static int deauth_request_check(bool same_netdev, bool connecting,
+				bool connected, const u8 *cur_bssid,
+				const struct cfg80211_deauth_request *request)
+{
+	if (!same_netdev)
+		return -ENODEV;
+	if (request->ie_len || request->local_state_change)
+		return -EOPNOTSUPP;
+	if ((!connecting && !connected) ||
+	    !ether_addr_equal(request->bssid, cur_bssid))
+		return -ENOTCONN;
+	return 0;
+}
+
+/*
+ * iwd cancels an in-flight FullMAC NL80211_CMD_CONNECT with
+ * NL80211_CMD_DEAUTHENTICATE before the association event arrives. Route a
+ * matching cancel or teardown through wifi_disconnect() without advertising
+ * softmac auth/assoc.
+ */
+static int wifi_deauth(struct wiphy *wiphy, struct net_device *netdev,
+		       struct cfg80211_deauth_request *request)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+	bool connecting;
+	int ret;
+
+	/*
+	 * Called under wiphy_lock, which also serializes wifi_connect() writes
+	 * to wifi->bssid. Avoid taking wifi->lock here: connect_worker() holds
+	 * it while polling the firmware join, so wifi_disconnect() must set
+	 * connect_abort first.
+	 */
+	connecting = READ_ONCE(wifi->connecting);
+	/* Pairs with smp_wmb() in connect_worker() before clearing connecting. */
+	smp_rmb();
+	ret = deauth_request_check(netdev == wifi->netdev, connecting,
+				   READ_ONCE(wifi->connected), wifi->bssid,
+				   request);
+	if (ret == -ENOTCONN && ether_addr_equal(request->bssid, wifi->bssid)) {
+		/*
+		 * connect_worker() and link_worker() clear connecting/connected
+		 * before queuing their terminal cfg80211 notifications. Flush
+		 * both so cfg80211_mlme_deauth() drains any pending failure or
+		 * disconnect event before an immediate reconnect can race it.
+		 */
+		flush_work(&wifi->connect_work);
+		flush_work(&wifi->link_work);
+		return -ENOTCONN;
+	}
+	if (ret)
+		return ret;
+	return wifi_disconnect(wiphy, netdev, request->reason_code);
 }
 
 static int wifi_roam_disconnect(struct wiphy *wiphy, struct net_device *netdev)
@@ -3698,7 +3816,10 @@ void centauri_t6050_wifi_s2idle_resume(struct centauri_t6050 *c)
 		mutex_unlock(&wifi->lock);
 		return;
 	}
-	wifi->station_signal_valid = false;
+	if (wifi->scan_request)
+		wifi->station_signal_at = jiffies - HZ;
+	else
+		wifi->station_signal_valid = false;
 	if (READ_ONCE(wifi->rx_napi_on))
 		data_rx_schedule(wifi);
 	if (wifi->connected && !wifi->disconnect_event &&
@@ -3795,12 +3916,669 @@ static void wifi_regulatory(struct wiphy *wiphy,
 	mutex_unlock(&wifi->lock);
 }
 
+/*
+ * The firmware's statistics: command 0xb0001 takes a bit mask of the
+ * reports wanted and TLV 363 (an interface value, a slice and a scope), and
+ * answers with one TLV per report. The layouts are those of the shared
+ * transport N1 driver (../centauri_wifi.c).
+ */
+enum {
+	STATS_CHIP_COUNTERS = 1, /* TLV 0xf901 */
+	STATS_STA_INFO = 7, /* TLV 0xf908 */
+	STATS_FRAMES = 19, /* TLV 0xf915 */
+	STATS_TX_REPORT = 29, /* TLV 0xf920 */
+	STATS_PHY_DUMP = 32, /* TLV 0xf923 */
+};
+
+struct cen_tlv_hdr {
+	__le16 tag;
+	__le16 length;
+} __packed;
+
+struct cen_sta_info_report {
+	u8 reserved[2];
+	s8 noise_dbm;
+} __packed;
+static_assert(sizeof(struct cen_sta_info_report) == 3);
+
+struct cen_chip_sta_counters {
+	__le32 reserved0[2];
+	__le32 tx_retrans;
+	__le32 tx_fail_retry;
+	__le32 tx_fail_drop;
+	__le32 reserved1[4];
+	__le32 tx_rate_kbps;
+	__le32 reserved2[34];
+	__le32 rx_rate_kbps;
+} __packed;
+static_assert(offsetof(struct cen_chip_sta_counters, tx_retrans) == 0x08);
+static_assert(offsetof(struct cen_chip_sta_counters, tx_rate_kbps) == 0x24);
+static_assert(offsetof(struct cen_chip_sta_counters, rx_rate_kbps) == 0xb0);
+
+struct cen_tx_power_record {
+	u8 reserved0[14];
+	u8 flags[2];
+	u8 power_qdbm;
+	u8 preamble;
+	u8 reserved1[2];
+	u8 mcs;
+	u8 nss_minus1;
+	u8 reserved2[2];
+	u8 bw;
+	u8 reserved3[2];
+	u8 gi;
+} __packed;
+static_assert(sizeof(struct cen_tx_power_record) == 28);
+
+struct cen_beacon_stats_report {
+	__le32 reserved[79];
+	__le32 rx_beacons;
+} __packed;
+static_assert(sizeof(struct cen_beacon_stats_report) == 0x140);
+
+struct cen_phy_dump_record {
+	__le32 reserved0[2];
+	__le32 noise_chain[2];
+	__le32 reserved1[2];
+	__le32 rssi_chain[2];
+	__le32 reserved2;
+	__le32 valid;
+} __packed;
+static_assert(sizeof(struct cen_phy_dump_record) == 40);
+
+#define CEN_PHY_DUMP_RECORDS_PER_CORE 10
+
+struct cen_fw_version_hdr {
+	__le32 reserved;
+	__le16 api_major;
+	__le16 api_minor;
+} __packed;
+
+/* The TLV with this tag, or NULL; its length fits inside the reply. */
+static const void *cen_find_tlv(const u8 *payload, size_t size, u16 wanted_tag,
+				u16 *out_len)
+{
+	size_t pos = 0;
+
+	while (pos + sizeof(struct cen_tlv_hdr) <= size) {
+		u16 tag = get_unaligned_le16(payload + pos);
+		u16 length = get_unaligned_le16(payload + pos + 2);
+
+		if (length > size - pos - sizeof(struct cen_tlv_hdr))
+			break;
+		if (tag == wanted_tag) {
+			*out_len = length;
+			return payload + pos + sizeof(struct cen_tlv_hdr);
+		}
+		pos += sizeof(struct cen_tlv_hdr) + length;
+	}
+	return NULL;
+}
+
+static bool sta_info_noise_read(const u8 *payload, size_t size, s8 *noise)
+{
+	const struct cen_sta_info_report *rep;
+	u16 length;
+
+	rep = cen_find_tlv(payload, size, 0xf908, &length);
+	if (!rep || length < sizeof(*rep))
+		return false;
+	if (rep->noise_dbm < -120 || rep->noise_dbm > -40)
+		return false;
+	*noise = rep->noise_dbm;
+	return true;
+}
+
+static bool chip_sta_counters_read(const u8 *payload, size_t size, u32 *retrans,
+				   u32 *tx_fail, bool *tx_fail_valid,
+				   u32 *tx_rate_kbps, u32 *rx_rate_kbps)
+{
+	const struct cen_chip_sta_counters *cnt;
+	u16 length;
+
+	*tx_fail = 0;
+	*tx_fail_valid = false;
+	*tx_rate_kbps = 0;
+	*rx_rate_kbps = 0;
+	cnt = cen_find_tlv(payload, size, 0xf901, &length);
+	if (!cnt ||
+	    length < offsetofend(struct cen_chip_sta_counters, tx_retrans))
+		return false;
+	*retrans = get_unaligned_le32(&cnt->tx_retrans);
+	if (length >= offsetofend(struct cen_chip_sta_counters, tx_fail_drop)) {
+		*tx_fail = get_unaligned_le32(&cnt->tx_fail_retry) +
+			   get_unaligned_le32(&cnt->tx_fail_drop);
+		*tx_fail_valid = true;
+	}
+	if (length >= offsetofend(struct cen_chip_sta_counters, tx_rate_kbps))
+		*tx_rate_kbps = get_unaligned_le32(&cnt->tx_rate_kbps);
+	if (length >= offsetofend(struct cen_chip_sta_counters, rx_rate_kbps))
+		*rx_rate_kbps = get_unaligned_le32(&cnt->rx_rate_kbps);
+	return true;
+}
+
+/*
+ * The TX report: ten records, one per rate class. The rate is that of the
+ * highest PHY mode in use among the first five.
+ */
+static bool tx_rate_read(const u8 *payload, size_t size, struct rate_info *rate)
+{
+	static const u8 preamble_mode[13] = {
+		0, 1, 2, 3, 4, 5, 5, 5, 5, 4, 4, 6, 6,
+	};
+	static const u16 legacy_rates[16] = {
+		[0] = 10,  [1] = 20,   [2] = 55,   [3] = 110,
+		[8] = 480, [9] = 240,  [10] = 120, [11] = 60,
+		[12] = 540, [13] = 360, [14] = 180, [15] = 90,
+	};
+	static const u8 bw_map[4] = {
+		RATE_INFO_BW_20,
+		RATE_INFO_BW_40,
+		RATE_INFO_BW_80,
+		RATE_INFO_BW_160,
+	};
+	const u8 *v;
+	size_t stride;
+	int best_mode = -1;
+	unsigned int i;
+	u16 length;
+
+	v = cen_find_tlv(payload, size, 0xf920, &length);
+	if (!v || (length != 280 && length != 320))
+		return false;
+	stride = length / 10;
+
+	for (i = 0; i < 5; i++) {
+		const struct cen_tx_power_record *rec =
+			(const void *)(v + i * stride);
+		u8 pre = rec->preamble;
+		u8 raw_mcs = rec->mcs;
+		u8 nss = rec->nss_minus1 + 1;
+		u8 hw_bw = rec->bw;
+		u8 hw_gi = rec->gi;
+		struct rate_info cand = {};
+		u8 mode;
+
+		if (!(rec->flags[0] | rec->flags[1] | rec->power_qdbm | pre |
+		      raw_mcs | rec->nss_minus1 | hw_bw | hw_gi))
+			continue;
+		if (pre >= ARRAY_SIZE(preamble_mode))
+			continue;
+		mode = preamble_mode[pre];
+		if ((int)mode <= best_mode)
+			continue;
+		if (mode <= 2) {
+			if (raw_mcs >= ARRAY_SIZE(legacy_rates) ||
+			    !legacy_rates[raw_mcs])
+				continue;
+			cand.legacy = legacy_rates[raw_mcs];
+		} else if (hw_bw >= ARRAY_SIZE(bw_map)) {
+			continue;
+		} else if (mode == 3) {
+			if (hw_bw > 1)
+				continue;
+			if (raw_mcs <= 7 && nss >= 1 && nss <= 4)
+				cand.mcs = (nss - 1) * 8 + raw_mcs;
+			else if (raw_mcs <= 31)
+				cand.mcs = raw_mcs;
+			else
+				continue;
+			cand.bw = bw_map[hw_bw];
+			cand.flags = RATE_INFO_FLAGS_MCS;
+			if (hw_gi)
+				cand.flags |= RATE_INFO_FLAGS_SHORT_GI;
+		} else if (mode == 4) {
+			if (raw_mcs > 11 || nss < 1 || nss > 4)
+				continue;
+			cand.bw = bw_map[hw_bw];
+			cand.flags = RATE_INFO_FLAGS_VHT_MCS;
+			cand.mcs = raw_mcs;
+			cand.nss = nss;
+			if (hw_gi)
+				cand.flags |= RATE_INFO_FLAGS_SHORT_GI;
+		} else if (mode == 5) {
+			if (raw_mcs > 11 || nss < 1 || nss > 4 ||
+			    hw_gi > NL80211_RATE_INFO_HE_GI_3_2)
+				continue;
+			cand.bw = bw_map[hw_bw];
+			cand.flags = RATE_INFO_FLAGS_HE_MCS;
+			cand.mcs = raw_mcs;
+			cand.nss = nss;
+			cand.he_gi = hw_gi;
+		} else {
+			if (raw_mcs > 13 || nss < 1 || nss > 4 ||
+			    hw_gi > NL80211_RATE_INFO_EHT_GI_3_2)
+				continue;
+			cand.bw = bw_map[hw_bw];
+			cand.flags = RATE_INFO_FLAGS_EHT_MCS;
+			cand.mcs = raw_mcs;
+			cand.nss = nss;
+			cand.eht_gi = hw_gi;
+		}
+		best_mode = mode;
+		*rate = cand;
+	}
+	return best_mode >= 0;
+}
+
+static bool beacon_stats_read(const u8 *payload, size_t size, u32 *rx_beacons)
+{
+	const struct cen_beacon_stats_report *bcn;
+	u16 length;
+
+	bcn = cen_find_tlv(payload, size, 0xf915, &length);
+	if (!bcn || length < sizeof(*bcn))
+		return false;
+
+	*rx_beacons = get_unaligned_le32(&bcn->rx_beacons);
+	return true;
+}
+
+/* One core's average of its valid records, as -dBm in half-dB steps. */
+static bool phy_dump_average(u64 sum, u32 count, int floor, int ceiling,
+			     s8 *out)
+{
+	s64 val;
+
+	if (!count)
+		return false;
+	val = -(s64)div_u64(sum, count * 2);
+	if (val < floor || val > ceiling)
+		return false;
+	*out = val;
+	return true;
+}
+
+/*
+ * The PHY dump: ten records per core, core 0 for 2.4 GHz and core 1 for
+ * 5 and 6 GHz, each with the noise and RSSI of both chains.
+ */
+static bool phy_dump_read(const u8 *payload, size_t size, u8 fw_band,
+			  s8 chain_rssi[2], u8 *chains, s8 *noise,
+			  bool *noise_valid)
+{
+	const struct cen_phy_dump_record *records;
+	unsigned int core;
+	u16 length;
+
+	*chains = 0;
+	*noise_valid = false;
+	records = cen_find_tlv(payload, size, 0xf923, &length);
+	if (!records ||
+	    length < 2 * CEN_PHY_DUMP_RECORDS_PER_CORE * sizeof(*records))
+		return false;
+
+	core = fw_band == 0 ? 0 : 1;
+	for (;;) {
+		const struct cen_phy_dump_record *base =
+			records + core * CEN_PHY_DUMP_RECORDS_PER_CORE;
+		u64 rsum[2] = {}, nsum[2] = {};
+		u32 rcnt[2] = {}, ncnt[2] = {};
+		s32 ntotal = 0;
+		u32 nvalid = 0;
+		unsigned int i, c;
+		s8 val;
+
+		for (i = 0; i < CEN_PHY_DUMP_RECORDS_PER_CORE; i++) {
+			const struct cen_phy_dump_record *rec = &base[i];
+
+			if (!get_unaligned_le32(&rec->valid))
+				continue;
+			for (c = 0; c < 2; c++) {
+				u32 n = get_unaligned_le32(&rec->noise_chain[c]);
+				u32 r = get_unaligned_le32(&rec->rssi_chain[c]);
+
+				if (n) {
+					nsum[c] += n;
+					ncnt[c]++;
+				}
+				if (r) {
+					rsum[c] += r;
+					rcnt[c]++;
+				}
+			}
+		}
+		for (c = 0; c < 2; c++) {
+			if (phy_dump_average(rsum[c], rcnt[c], -120, -1, &val)) {
+				chain_rssi[c] = val;
+				*chains |= BIT(c);
+			}
+			if (phy_dump_average(nsum[c], ncnt[c], -120, -40,
+					     &val)) {
+				ntotal += val;
+				nvalid++;
+			}
+		}
+		if (nvalid) {
+			*noise = ntotal / (s32)nvalid;
+			*noise_valid = true;
+		}
+		if (*chains || *noise_valid || !core)
+			break;
+		core = 0;
+	}
+	return *chains || *noise_valid;
+}
+
+/* The reply to system command 0: a version header, then a version string. */
+static bool fw_version_read(const u8 *payload, size_t size, char *out,
+			    size_t out_size)
+{
+	const struct cen_fw_version_hdr *hdr = (const void *)payload;
+	u16 api_major, api_minor;
+	size_t i, len = 0;
+	char fw[40];
+
+	if (!out_size || size < sizeof(*hdr))
+		return false;
+	api_major = get_unaligned_le16(&hdr->api_major);
+	api_minor = get_unaligned_le16(&hdr->api_minor);
+	if (size > sizeof(*hdr)) {
+		size_t max_len =
+			min_t(size_t, size - sizeof(*hdr), sizeof(fw) - 1);
+
+		for (i = 0; i < max_len && payload[sizeof(*hdr) + i]; i++) {
+			u8 c = payload[sizeof(*hdr) + i];
+
+			if (c < 0x20 || c > 0x7e)
+				continue;
+			if (!len && c == ' ')
+				continue;
+			fw[len++] = c;
+		}
+		while (len && fw[len - 1] == ' ')
+			len--;
+	}
+	fw[len] = '\0';
+	if (len) {
+		strscpy(out, fw, out_size);
+		return true;
+	}
+	if (!api_major && !api_minor)
+		return false;
+	snprintf(out, out_size, "api %u.%u", api_major, api_minor);
+	return true;
+}
+
+/* Caller holds wifi->lock. Statistics start again with each association. */
+static void stats_session(struct centauri_t6050_wifi *wifi)
+{
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	unsigned long stale = jiffies - HZ;
+
+	if (st->session_valid && st->session == wifi->connected_at)
+		return;
+	memset(st, 0, sizeof(*st));
+	st->session_valid = true;
+	st->session = wifi->connected_at;
+	st->counters_at = stale;
+	st->beacon_at = stale;
+	st->tx_info_at = stale;
+	st->phy_dump_at = stale;
+	st->noise_at = stale;
+}
+
+static void stats_unusable(struct centauri_t6050_wifi *wifi, unsigned int bit,
+			   size_t size)
+{
+	if (wifi->stats_bad_logged & BIT_ULL(bit))
+		return;
+	wifi->stats_bad_logged |= BIT_ULL(bit);
+	dev_info(&wifi->control->pdev->dev,
+		 "Wi-Fi statistics %u: no usable report in a %zu-byte reply\n",
+		 bit, size);
+}
+
+/*
+ * Caller holds wifi->lock. Ask the firmware for one statistics report; on
+ * success *size is the reply's length within stats_reply. The query is
+ * optional: a refusal stops this report, a query the firmware takes but
+ * does not answer stops them all, and neither faults the interface.
+ */
+static int stats_query(struct centauri_t6050_wifi *wifi, unsigned int bit,
+		       u8 scope, u64 slice, size_t *size)
+{
+	u8 payload[22] = {};
+	int ret;
+
+	u64 *off = slice == 2 ? &wifi->stats_off_slice2 : &wifi->stats_off;
+
+	if (wifi->stats_absent || (*off & BIT_ULL(bit)))
+		return -EOPNOTSUPP;
+	if (!wifi->configured || wifi->scan_request || wifi->command_failed ||
+	    wifi->host_sleep_sent || READ_ONCE(wifi->transport_paused))
+		return -EBUSY;
+	put_unaligned_le64(BIT_ULL(bit), payload);
+	payload[8] = 1;
+	put_unaligned_le16(363, payload + 9);
+	put_unaligned_le16(9, payload + 11);
+	put_unaligned_le64(slice, payload + 13);
+	payload[21] = scope;
+	*size = sizeof(wifi->stats_reply);
+	wifi->command_probe = true;
+	ret = command_reply(wifi, 0xb0001, payload, sizeof(payload),
+			    wifi->stats_reply, size, NULL);
+	wifi->command_probe = false;
+	if (!ret) {
+		*size = min(*size, sizeof(wifi->stats_reply));
+	} else if (ret == -EREMOTEIO) {
+		*off |= BIT_ULL(bit);
+		dev_info(&wifi->control->pdev->dev,
+			 "Wi-Fi statistics %u slice %llu: firmware status %u; not queried again\n",
+			 bit, slice, wifi->reply_status);
+	} else if (ret == -ENODATA) {
+		wifi->stats_absent = true;
+		dev_info(&wifi->control->pdev->dev,
+			 "Wi-Fi statistics: no reply to command 0xb0001; not queried again\n");
+	}
+	return ret;
+}
+
+static void query_sta_counters(struct centauri_t6050_wifi *wifi)
+{
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	u32 retrans, tx_fail, tx_rate_kbps, rx_rate_kbps;
+	bool tx_fail_valid;
+	size_t size;
+
+	st->tx_retrans_valid = false;
+	st->tx_fail_valid = false;
+	st->rx_rate_valid = false;
+	st->chip_tx_rate_valid = false;
+	st->counters_at = jiffies;
+	if (stats_query(wifi, STATS_CHIP_COUNTERS, 2, 0, &size))
+		return;
+	if (!chip_sta_counters_read(wifi->stats_reply, size, &retrans,
+				    &tx_fail, &tx_fail_valid, &tx_rate_kbps,
+				    &rx_rate_kbps)) {
+		stats_unusable(wifi, STATS_CHIP_COUNTERS, size);
+		return;
+	}
+	if (!st->tx_retrans_base_valid) {
+		st->tx_retrans_base = retrans;
+		st->tx_retrans_base_valid = true;
+	}
+	st->tx_retrans = retrans;
+	st->tx_retrans_valid = true;
+	if (tx_fail_valid) {
+		if (!st->tx_fail_base_valid) {
+			st->tx_fail_base = tx_fail;
+			st->tx_fail_base_valid = true;
+		}
+		st->tx_fail = tx_fail;
+		st->tx_fail_valid = true;
+	}
+	if (tx_rate_kbps >= 1000 && tx_rate_kbps <= 6500000) {
+		st->chip_tx_rate_kbps = tx_rate_kbps;
+		st->chip_tx_rate_valid = true;
+	}
+	if (rx_rate_kbps >= 1000 && rx_rate_kbps <= 6500000) {
+		st->rx_rate_kbps = rx_rate_kbps;
+		st->rx_rate_valid = true;
+	}
+}
+
+/* The TX report of the band's slice: 1 for 2.4 GHz, else 2, then 1. */
+static void query_tx_rate(struct centauri_t6050_wifi *wifi, int fw_band)
+{
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	struct rate_info rate = {};
+	u64 slice = fw_band == 0 ? 1 : 2;
+	size_t size;
+	int ret;
+
+	st->tx_rate_valid = false;
+	st->tx_info_at = jiffies;
+	for (;;) {
+		ret = stats_query(wifi, STATS_TX_REPORT, 1, slice, &size);
+		/* A refused slice 2 still leaves slice 1, as in the reference. */
+		if (ret && (slice == 1 || (ret != -EREMOTEIO && ret != -EOPNOTSUPP)))
+			return;
+		if (!ret && tx_rate_read(wifi->stats_reply, size, &rate)) {
+			st->tx_rate = rate;
+			st->tx_rate_valid = true;
+			return;
+		}
+		if (slice == 1)
+			break;
+		slice = 1;
+	}
+}
+
+static void query_beacon_stats(struct centauri_t6050_wifi *wifi)
+{
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	u32 rx_beacons;
+	size_t size;
+
+	st->beacon_valid = false;
+	st->beacon_at = jiffies;
+	if (stats_query(wifi, STATS_FRAMES, 0, 0, &size))
+		return;
+	if (!beacon_stats_read(wifi->stats_reply, size, &rx_beacons)) {
+		stats_unusable(wifi, STATS_FRAMES, size);
+		return;
+	}
+	if (!st->beacon_base_valid) {
+		st->beacon_rx_base = rx_beacons;
+		st->beacon_base_valid = true;
+	}
+	st->beacon_rx = rx_beacons;
+	st->beacon_valid = true;
+}
+
+static void query_phy_dump(struct centauri_t6050_wifi *wifi, int fw_band)
+{
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	s8 chain_rssi[2] = {}, noise = 0;
+	bool noise_valid;
+	u8 chains;
+	size_t size;
+
+	st->chains = 0;
+	st->phy_noise_valid = false;
+	st->phy_dump_at = jiffies;
+	if (stats_query(wifi, STATS_PHY_DUMP, 0, 0, &size))
+		return;
+	if (!phy_dump_read(wifi->stats_reply, size, fw_band, chain_rssi,
+			   &chains, &noise, &noise_valid)) {
+		stats_unusable(wifi, STATS_PHY_DUMP, size);
+		return;
+	}
+	st->chain_signal[0] = chain_rssi[0];
+	st->chain_signal[1] = chain_rssi[1];
+	st->chains = chains;
+	st->phy_noise = noise;
+	st->phy_noise_valid = noise_valid;
+}
+
+static void query_sta_noise(struct centauri_t6050_wifi *wifi)
+{
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	size_t size;
+	s8 noise;
+
+	st->noise_valid = false;
+	st->noise_at = jiffies;
+	if (stats_query(wifi, STATS_STA_INFO, 2, 0, &size))
+		return;
+	if (!sta_info_noise_read(wifi->stats_reply, size, &noise)) {
+		stats_unusable(wifi, STATS_STA_INFO, size);
+		return;
+	}
+	st->noise = noise;
+	st->noise_valid = true;
+}
+
+static bool stats_refresh_due(struct centauri_t6050_wifi *wifi, unsigned long at)
+{
+	return !wifi->scan_request && !READ_ONCE(wifi->transport_paused) &&
+	       time_after_eq(jiffies, at + HZ);
+}
+
+/* Caller holds wifi->lock: each report is read at most once a second. */
+static void fill_station_stats(struct centauri_t6050_wifi *wifi,
+			       struct station_info *sinfo)
+{
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	int fw_band = wifi->connect_channel ?
+			      firmware_band(wifi->connect_channel->band) :
+			      -ENOENT;
+
+	stats_session(wifi);
+	if (stats_refresh_due(wifi, st->counters_at))
+		query_sta_counters(wifi);
+	if (stats_refresh_due(wifi, st->beacon_at))
+		query_beacon_stats(wifi);
+	if (fw_band >= 0 && stats_refresh_due(wifi, st->tx_info_at))
+		query_tx_rate(wifi, fw_band);
+	if (fw_band >= 0 && stats_refresh_due(wifi, st->phy_dump_at))
+		query_phy_dump(wifi, fw_band);
+
+	if (st->tx_fail_valid && st->tx_fail_base_valid) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
+		sinfo->tx_failed = st->tx_fail - st->tx_fail_base;
+	}
+	if (st->tx_retrans_valid && st->tx_retrans_base_valid) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
+		sinfo->tx_retries = st->tx_retrans - st->tx_retrans_base;
+	}
+	if (st->beacon_valid && st->beacon_base_valid) {
+		/*
+		 * Received beacons only: the firmware counts missed beacons,
+		 * while cfg80211's beacon loss counts loss events.
+		 */
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_BEACON_RX);
+		sinfo->rx_beacon = st->beacon_rx - st->beacon_rx_base;
+	}
+	if (st->tx_rate_valid) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+		sinfo->txrate = st->tx_rate;
+	} else if (st->chip_tx_rate_valid) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+		sinfo->txrate = (struct rate_info){
+			.legacy = DIV_ROUND_CLOSEST(st->chip_tx_rate_kbps, 100),
+		};
+	}
+	if (st->rx_rate_valid) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+		sinfo->rxrate = (struct rate_info){
+			.legacy = DIV_ROUND_CLOSEST(st->rx_rate_kbps, 100),
+		};
+	}
+	if (st->chains) {
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CHAIN_SIGNAL);
+		sinfo->chains = st->chains;
+		sinfo->chain_signal[0] = st->chain_signal[0];
+		sinfo->chain_signal[1] = st->chain_signal[1];
+	}
+}
+
 static void fill_station(struct centauri_t6050_wifi *wifi, struct station_info *sinfo)
 {
 	struct net_device_stats now;
 
-	if (!wifi->scan_request &&
-	    time_after_eq(jiffies, wifi->station_signal_at + HZ)) {
+	if (stats_refresh_due(wifi, wifi->station_signal_at)) {
 		wifi->station_signal_valid = false;
 		wifi->station_signal_at = jiffies;
 		query_link_status(wifi);
@@ -3820,6 +4598,7 @@ static void fill_station(struct centauri_t6050_wifi *wifi, struct station_info *
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
 		sinfo->signal = wifi->station_signal;
 	}
+	fill_station_stats(wifi, sinfo);
 }
 
 static int wifi_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
@@ -3858,6 +4637,51 @@ static int wifi_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return ret;
 }
 
+/*
+ * The operating channel only, and only its noise. The CCA report (TLV
+ * 0xf903) is not used: its per-read deltas are inconsistent (one second
+ * with power save on: primary tx +30.9 ms, summed busy +40.0 ms, awake
+ * time +5.0 ms), so no time base it carries is known to give a valid
+ * busy or tx time.
+ */
+static int wifi_dump_survey(struct wiphy *wiphy, struct net_device *netdev,
+			    int idx, struct survey_info *survey)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+	struct centauri_t6050_station_stats *st = &wifi->st;
+	struct ieee80211_channel *chan;
+	int fw_band, ret = 0;
+
+	if (idx)
+		return -ENOENT;
+	mutex_lock(&wifi->lock);
+	chan = wifi->connect_channel;
+	fw_band = chan ? firmware_band(chan->band) : -ENOENT;
+	if (netdev != wifi->netdev || !wifi->connected ||
+	    READ_ONCE(wifi->stopping) || fw_band < 0) {
+		ret = -ENOENT;
+		goto out;
+	}
+	stats_session(wifi);
+	if (stats_refresh_due(wifi, st->noise_at))
+		query_sta_noise(wifi);
+	if (!st->noise_valid && stats_refresh_due(wifi, st->phy_dump_at))
+		query_phy_dump(wifi, fw_band);
+	survey->channel = chan;
+	survey->filled = SURVEY_INFO_IN_USE;
+	if (st->noise_valid) {
+		survey->filled |= SURVEY_INFO_NOISE_DBM;
+		survey->noise = st->noise;
+	} else if (st->phy_noise_valid) {
+		survey->filled |= SURVEY_INFO_NOISE_DBM;
+		survey->noise = st->phy_noise;
+	}
+out:
+	mutex_unlock(&wifi->lock);
+	return ret;
+}
+
 static const struct cfg80211_ops wifi_ops = {
 	.suspend = wifi_suspend,
 	.resume = wifi_resume,
@@ -3865,9 +4689,11 @@ static const struct cfg80211_ops wifi_ops = {
 	.abort_scan = wifi_abort_scan,
 	.connect = wifi_connect,
 	.disconnect = wifi_disconnect,
+	.deauth = wifi_deauth,
 	.set_power_mgmt = wifi_power_mgmt,
 	.get_station = wifi_get_station,
 	.dump_station = wifi_dump_station,
+	.dump_survey = wifi_dump_survey,
 };
 
 static int data_start(struct centauri_t6050_wifi *wifi);

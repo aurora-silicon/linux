@@ -108,17 +108,17 @@ impl Protocol {
 }
 
 #[derive(Default)]
-pub(super) struct Telemetry {
+pub(crate) struct Telemetry {
     view: Readout,
     sums: [u64; 3],
     window_ns: u64,
     timestamp: Option<u64>,
     /// Diagnostic interval only, never used as busy time.
-    pub(super) delta_ticks: Option<u64>,
+    pub(crate) delta_ticks: Option<u64>,
     /// Host receive time of the newest utilisation delivery in this epoch.
     delivery_ns: Option<u64>,
     /// The last two intervals between utilisation deliveries in this epoch.
-    pub(super) delivery_intervals: [Option<u64>; 2],
+    pub(crate) delivery_intervals: [Option<u64>; 2],
     /// The GPU cores were power-gated at the last observation. The firmware
     /// gates them a few milliseconds after the last work completes and emits no
     /// utilisation record while gated, so a gated GPU is idle, not unknown.
@@ -140,7 +140,7 @@ pub(super) struct Telemetry {
 impl Telemetry {
     /// Decoder for a firmware that also sends `protocol`'s records, bounding 0x1b performance
     /// state indices to `1..=max_pstate`.
-    pub(super) fn new(protocol: Protocol, max_pstate: u32) -> Self {
+    pub(crate) fn new(protocol: Protocol, max_pstate: u32) -> Self {
         Self {
             protocol,
             max_pstate,
@@ -150,7 +150,7 @@ impl Telemetry {
 
     /// End an epoch. Preserve the reason that formerly valid data is stale,
     /// but never carry an average or a timestamp baseline into a new epoch.
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         if self.view.util_status != UNAVAILABLE {
             self.view.util_status = STALE;
         }
@@ -171,7 +171,7 @@ impl Telemetry {
     /// any other boundary does, but keep the last published utilisation until
     /// it ages out: it describes the work that ran just before the gate. After
     /// that the GPU reads as idle (0%) for as long as it stays gated.
-    pub(super) fn gate(&mut self) {
+    pub(crate) fn gate(&mut self) {
         let view = self.view;
         self.invalidate();
         self.view.util_status = view.util_status;
@@ -205,7 +205,7 @@ impl Telemetry {
     /// `max_age_ns` is a host policy (two nominal periods), not a packet duration.
     /// Every role contributes one equally weighted sample to the same bounded
     /// collection window. Reads do not consume samples or change the mean.
-    pub(super) fn record(&mut self, words: &[u32; 18], host_ns: u64, max_age_ns: u64) {
+    pub(crate) fn record(&mut self, words: &[u32; 18], host_ns: u64, max_age_ns: u64) {
         match words[0] {
             0x13 => {
                 let values = [words[3], words[4], words[6]];
@@ -283,7 +283,7 @@ impl Telemetry {
     /// the boundary, so it describes powered time, which its own timestamp places. Only busy
     /// time takes it; the average, the delivery cadence and the performance state are left
     /// as they are.
-    pub(super) fn record_busy(&mut self, words: &[u32; 18]) {
+    pub(crate) fn record_busy(&mut self, words: &[u32; 18]) {
         if !self.protocol.integrates_busy()
             || words[0] != 0x13
             || [words[3], words[4], words[6]].iter().any(|&v| v > 100)
@@ -321,7 +321,7 @@ impl Telemetry {
         self.busy_mark = Some(timestamp);
     }
 
-    pub(super) fn read(&self, now_ns: u64, max_age_ns: u64) -> Readout {
+    pub(crate) fn read(&self, now_ns: u64, max_age_ns: u64) -> Readout {
         let mut view = self.view;
         let limit = max_age_ns.saturating_add(self.delivery_slack());
         let expired = |received| now_ns < received || now_ns - received >= limit;

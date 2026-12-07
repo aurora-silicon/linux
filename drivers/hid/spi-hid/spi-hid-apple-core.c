@@ -724,7 +724,7 @@ static bool spihid_process_device_info(struct spihid_apple *spihid, u32 iface,
 
 		if (soff < len && slen <= len - soff &&
 		    slen < sizeof(spihid->serial)) {
-			memcpy(spihid->vendor, payload + soff, slen);
+			memcpy(spihid->serial, payload + soff, slen);
 			spihid->serial[slen] = '\0';
 		}
 
@@ -887,6 +887,9 @@ static void spihid_process_message(struct spihid_apple *spihid, u8 *data,
 	size_t payload_len;
 	u8 *payload;
 
+	if (length < sizeof(struct spihid_msg_hdr) + sizeof(__le16))
+		return;
+
 	if (!spihid_verify_msg(spihid, data, length))
 		return;
 
@@ -944,6 +947,9 @@ static void spihid_assemble_message(struct spihid_apple *spihid,
 	remain = le16_to_cpu(pkt->remain);
 	offset = le16_to_cpu(pkt->offset);
 
+	if (!length)
+		return;
+
 	/* The complete message has to fit the reassembly buffer. */
 	if (offset + length + remain > SPIHID_MAX_INPUT_REPORT_SIZE) {
 		dev_warn_ratelimited(dev,
@@ -974,6 +980,10 @@ static void spihid_assemble_message(struct spihid_apple *spihid,
 		if (offset + length + remain != rep->length) {
 			dev_warn(dev, "incomplete report off:%u len:%u",
 				 rep->offset, rep->length);
+			rep->device = 0;
+			rep->flags = 0;
+			rep->offset = 0;
+			rep->length = 0;
 			return;
 		}
 		memcpy(rep->buf + offset, pkt->data, length);
@@ -1008,20 +1018,8 @@ static void spihid_process_read(struct spihid_apple *spihid)
 	}
 
 	length = le16_to_cpu(pkt->length);
-
-	if (length < sizeof(struct spihid_msg_hdr) + 2) {
-		if (length == sizeof(spi_hid_apple_booted) &&
-		    !memcmp(pkt->data, spi_hid_apple_booted, length)) {
-			if (!spihid->status_booted) {
-				spihid->status_booted = true;
-				wake_up_interruptible(&spihid->wait);
-			}
-		} else {
-			dev_info(dev, "R short packet: len:%zu\n", length);
-			print_hex_dump(KERN_INFO, "spihid pkt:",
-				       DUMP_PREFIX_OFFSET, 16, 1, pkt->data,
-				       length, false);
-		}
+	if (length > sizeof(pkt->data)) {
+		dev_warn_ratelimited(dev, "Invalid pkt len:%zu", length);
 		return;
 	}
 
@@ -1036,13 +1034,24 @@ static void spihid_process_read(struct spihid_apple *spihid)
 #endif
 #endif
 
-	if (length > sizeof(pkt->data)) {
-		dev_warn_ratelimited(dev, "Invalid pkt len:%zu", length);
-		return;
-	}
-
 	/* short message */
 	if (pkt->offset == 0 && pkt->remain == 0) {
+		if (length < sizeof(struct spihid_msg_hdr) + sizeof(__le16)) {
+			if (length == sizeof(spi_hid_apple_booted) &&
+			    !memcmp(pkt->data, spi_hid_apple_booted, length)) {
+				if (!spihid->status_booted) {
+					spihid->status_booted = true;
+					wake_up_interruptible(&spihid->wait);
+				}
+			} else {
+				dev_info(dev, "R short packet: len:%zu\n", length);
+				print_hex_dump(KERN_INFO, "spihid pkt:",
+					       DUMP_PREFIX_OFFSET, 16, 1, pkt->data,
+					       length, false);
+			}
+			return;
+		}
+
 		spihid_process_message(spihid, pkt->data, length, pkt->device,
 				       pkt->flags);
 	} else {

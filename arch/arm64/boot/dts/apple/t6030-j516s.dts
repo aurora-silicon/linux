@@ -40,7 +40,6 @@
 
 &wifi0 {
 	brcm,board-type = "apple,jura";
-	wakeup-source;
 };
 
 &bluetooth0 {

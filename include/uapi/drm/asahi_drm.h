@@ -681,6 +681,20 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES ((1ULL) << 52)
 
+/*
+ * DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS: a render command's stage
+ * timestamps (ts_vtx, ts_frag) are written by the host after the whole render
+ * (both stages, with their end-of-render work) has retired: before its
+ * completion fence signals, before any later compute command of the queue
+ * starts and before a later render's fragment stage starts (only a later
+ * render's vertex stage, under DRM_ASAHI_RENDER_FRAGMENT_BARRIERS, may
+ * overlap it). A nonzero stamp therefore means the render retired,
+ * e.g. for occlusion query availability. Without this bit the firmware may
+ * write a stage's stamps while the render still runs. A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS ((1ULL) << 53)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 
@@ -1108,6 +1122,23 @@ enum drm_asahi_bind_flags {
 	 * (DRM_ASAHI_FEATURE_SPARSE_TILES). This kernel rejects it.
 	 */
 	DRM_ASAHI_BIND_SPARSE_TILE = (1L << 4),
+
+	/**
+	 * @DRM_ASAHI_BIND_CACHED: Map BO with cacheable GPU translation entries.
+	 *
+	 * User GPU mappings default to uncached translation entries, which caps
+	 * the GPU's DRAM read rate far below the SoC's memory bandwidth. A
+	 * cached mapping lets the GPU-side ASC cache hold the data, at the cost
+	 * of losing coherence with later CPU writes: a BO bound with this flag
+	 * must be populated by the GPU (or before its first GPU read), and never
+	 * written by the CPU again while bound.
+	 *
+	 * Only firmware that qualifies a cache teardown accepts the flag
+	 * (G17 PublishedRoots and G18/T8152 is_no_peer: the PTEs are downgraded
+	 * to uncached and TLB-invalidated before unmap). Elsewhere the bind
+	 * fails with -EOPNOTSUPP.
+	 */
+	DRM_ASAHI_BIND_CACHED = (1L << 5),
 };
 
 /**
