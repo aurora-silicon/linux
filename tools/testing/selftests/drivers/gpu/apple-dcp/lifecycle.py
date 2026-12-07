@@ -1491,6 +1491,8 @@ static int format_disp_name(char *out, size_t size, const char *format, int inde
 #define snprintf format_disp_name
 #define DCP_FIRMWARE_H17P 3
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
+#define DCP_V27_VARIANT_H17P 1
+#define DCP_V27_VARIANT_NONE 2
 #define DEFINE_RES_MEM(s,n) { .start=(s), .end=(s)+(n)-1 }
 #define resource_size(r) ((r)->end-(r)->start+1)
 struct resource { u64 start,end; };
@@ -1503,7 +1505,7 @@ static const unsigned dcp_s2r_t8140;
 struct apple_dcp_hw_data {
     const void *s2r_layout;
     unsigned num_dptx_ports; bool adopt_live_session;
-    int iomfb_method_profile,firmware_compat;
+    int iomfb_method_profile,firmware_compat,v27_variant;
     const struct resource *firmware_clock;
     u32 firmware_display_windows,firmware_scratch,firmware_request;
     bool s2r,s2r_ext,external_processor,supports_interchange,surface_element_geometry;
