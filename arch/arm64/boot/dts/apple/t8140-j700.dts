@@ -696,6 +696,8 @@
 	apple,platform-id = <0x70>;
 	apple,temporal-filter = <1>;
 	apple,camera-indicator = <&dcp>;
+	/* ADT isp function-ane_ep_control/data_param_set/get */
+	apple,ane = <&ane>;
 };
 
 &aop_dart {
