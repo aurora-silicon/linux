@@ -142,6 +142,7 @@ static inline void dev_log(void *dev, const char *fmt, ...)
 }
 #define dev_err(dev, ...) dev_log(dev, __VA_ARGS__)
 #define dev_info(dev, ...) dev_log(dev, __VA_ARGS__)
+#define dev_dbg(dev, ...) dev_log(dev, __VA_ARGS__)
 /* ACTUAL_OWNER */
 
 static struct apple_dart_cio state;
