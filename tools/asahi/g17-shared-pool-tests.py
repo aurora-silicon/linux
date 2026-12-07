@@ -124,7 +124,7 @@ def callers():
     room = item(runtime, '    fn reclaim() -> Result<Self>')
     assert 'batch.vacated = KVVec::with_capacity(QIDS' in room, room
     assert 'batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS' in room, room
-    for text, signature in [(runtime, '    fn reclaim_capacity('), (submit, '    fn reclaim_render_capacity(')]:
+    for text, signature in [(runtime, '    fn reclaim_capacity('), (submit, '    pub(super) fn reclaim_render_capacity(')]:
         body = item(text, signature)
         assert 'reclaim_idle_render_pools(' in body, signature
         assert 'DeferredBatch::reclaim()?' in body and 'DeferredBatch::publication()' not in body, signature

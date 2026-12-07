@@ -8,7 +8,7 @@
 
 mod identity;
 use super::{
-    freelist::{RenderId, RenderIds, RenderPool},
+    freelist::{RenderClaim, RenderId, RenderIds, RenderPool},
     fw::{context as fw, queue::Policy},
     object::{Allocator, CpuMap, Exposure, Family, KernelObject, Pool, PooledObject, ReturnMark},
     status::VmStatus,
@@ -378,6 +378,9 @@ pub(crate) struct Context {
     /// one that had no cache slot is unmapped as soon as it is dropped ([`Exposure`]).
     exposure: Arc<Exposure>,
     render: Arc<Mutex<Option<Arc<RenderPool>>>>,
+    /// Render commands between SUBMIT and drop ([`RenderClaim`]); shared with this context's
+    /// render pool so claims taken even before the first pool is built protect it from vacate.
+    render_claims: Arc<AtomicU32>,
     /// The render pool identity taken with the context
     /// ([`super::fw::Variant::render_id_at_create`]), until its render pool takes it over or
     /// the closed context is reclaimed.
@@ -482,6 +485,7 @@ impl Context {
             GFP_KERNEL,
         )?;
         let render = Arc::pin_init(new_mutex!(None, "G17 context private memory"), GFP_KERNEL)?;
+        let render_claims = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
@@ -538,6 +542,7 @@ impl Context {
             work_mark,
             exposure,
             render,
+            render_claims,
             render_id,
             render_blocks: AtomicUsize::new(super::fw::freelist::RENDER_BLOCKS),
             compute_timestamps: super::completion::ComputeTimestampCache::new()?,
@@ -999,10 +1004,14 @@ impl Context {
         let mut render = self.render.lock();
         if let Some(pool) = &*render {
             if pool.fits(plan.as_ref().map(|p| p.geometry)) {
-                // A pool vacated under memory pressure is re-armed before reuse.
-                // M5 backing is installed by the pair that pins the pool.
-                if !alloc.uat.is_m5() {
-                    pool.ensure_backing(alloc, render_global, self.vm())?;
+                // A pool vacated under pressure was re-armed by this command's SUBMIT, and its
+                // [`RenderClaim`] has kept it armed since: publication only takes it. M5 backing
+                // is installed by the pair that pins the pool.
+                if !alloc.uat.is_m5() && pool.vacant() {
+                    kernel::pr_warn_once!(
+                        "G17: render pool vacant at publication: not re-armed at SUBMIT\n"
+                    );
+                    return Err(EIO);
                 }
                 return Ok(pool.clone());
             }
@@ -1016,6 +1025,7 @@ impl Context {
                     super::freelist::RenderId::logical(ids)?,
                     self.vm(),
                     plan.geometry,
+                    self.render_claims.clone(),
                 )?,
                 None => RenderPool::new(
                     alloc,
@@ -1024,6 +1034,7 @@ impl Context {
                     self.vm(),
                     self.render_blocks(),
                     Some(&self.render_id),
+                    self.render_claims.clone(),
                 )?,
             },
             GFP_KERNEL,
@@ -1032,6 +1043,22 @@ impl Context {
         drop(render);
         drop(previous);
         Ok(pool)
+    }
+    /// Takes a [`RenderClaim`] for a render SUBMIT and returns the context's existing render
+    /// pool, if any. Incrementing the claim before inspecting the pool and synchronizing with
+    /// the pool's backing lock closes both the first-pool and concurrent-vacate races.
+    pub(crate) fn claim_render_pool(&self) -> (RenderClaim, Option<Arc<RenderPool>>) {
+        let claim = RenderClaim::new(self.render_claims.clone());
+        let pool = self.render.lock().clone();
+        if let Some(pool) = &pool {
+            pool.sync_backing();
+        }
+        (claim, pool)
+    }
+    /// Takes an additional [`RenderClaim`] for a render command whose SUBMIT already
+    /// synchronized and provisioned the pool.
+    pub(crate) fn render_claim(&self) -> RenderClaim {
+        RenderClaim::new(self.render_claims.clone())
     }
     /// Drops the pool once its free-list release is consumed and the closed
     /// scheduler is detached. Installed compute bindings may retain the

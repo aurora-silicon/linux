@@ -407,7 +407,7 @@ impl Backend {
 
     /// Gives idle render backing back under capacity pressure. Returns whether
     /// anything was returned, in which case the caller retries at once.
-    fn reclaim_render_capacity(&self) -> Result<bool> {
+    pub(super) fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
         // Idle pools go back only while the shared window is short.
         let pools = self.lower_window_short(self.render_lower_span());

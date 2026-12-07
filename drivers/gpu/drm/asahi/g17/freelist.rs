@@ -11,7 +11,7 @@ use super::fw::freelist::*;
 use super::fw::initdata::{FreeListArgs, FreeListClass, FreeListControl, FREE_LIST_BLOCK_PAGES, FREE_LIST_BLOCK_SIZE};
 use super::object::{Allocator, CpuMap, KernelObject};
 use crate::mmu;
-use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use kernel::{
     new_mutex,
     prelude::*,
@@ -631,6 +631,24 @@ impl RenderStorage {
     }
 }
 
+/// One render command's hold on its context's armed render pool, from its SUBMIT
+/// (which re-arms a vacated pool) until the command is dropped. While any claim is
+/// held, [`RenderPool::vacate`] keeps the pool's backing, so publication only takes it.
+pub(crate) struct RenderClaim(Arc<AtomicU32>);
+
+impl RenderClaim {
+    pub(crate) fn new(claims: Arc<AtomicU32>) -> Self {
+        claims.fetch_add(1, Ordering::AcqRel);
+        Self(claims)
+    }
+}
+
+impl Drop for RenderClaim {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A render pool retained by a logical context and every graph referencing it.
 /// Its backing can be given back while the pool's free-list release has been
 /// consumed: when the client VM is evicted, or when its queue is idle and the
@@ -645,6 +663,9 @@ pub(crate) struct RenderPool {
     client_residency: Option<Arc<mmu::ResidencyGate>>,
     /// The one VM (`mmu::Vm::id`) this pool's backing is aliased into.
     client_vm: u64,
+    /// Shared with the owning context: render commands between SUBMIT and drop
+    /// ([`RenderClaim`]). While non-zero, backing is not vacated.
+    claims: Arc<AtomicU32>,
     control: KernelObject,
     state: KernelObject,
     served: AtomicBool,
@@ -681,6 +702,7 @@ impl RenderPool {
         client: &mmu::Vm,
         blocks: usize,
         reserved: Option<&Mutex<Option<RenderId>>>,
+        claims: Arc<AtomicU32>,
     ) -> Result<Self> {
         let fresh = match reserved {
             Some(reserved) if reserved.lock().is_some() => None,
@@ -691,13 +713,13 @@ impl RenderPool {
             Some(id) => id,
             None => RenderId::new(ids)?,
         };
-        Self::with_backing(alloc, id, client, backing)
+        Self::with_backing(alloc, id, client, backing, claims)
     }
 
     /// Explicit initial geometry; allocation policy remains with the caller.
     /// M5 firmware uses the canonical and client mappings of these pages.
     pub(super) fn m5(alloc: &Allocator<'_>, id: RenderId, client: &mmu::Vm,
-        geometry: super::fw::m5::pool::PoolGeometry) -> Result<Self> {
+        geometry: super::fw::m5::pool::PoolGeometry, claims: Arc<AtomicU32>) -> Result<Self> {
         if !alloc.uat.is_m5() { return Err(EINVAL); }
         // Logical metadata is cheap; physical backing is installed only once
         // preparation owns both an identity pin and admission capacity.
@@ -709,13 +731,13 @@ impl RenderPool {
         let serial = RENDER_POOL_SERIAL.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
             |value| value.checked_add(1)).map_err(|_| EOVERFLOW)? + 1;
         Ok(Self { storage, epoch: AtomicU64::new(0), client_residency: client.residency_gate(),
-            client_vm: client.id(),
+            client_vm: client.id(), claims,
             control, state, served: AtomicBool::new(true), serial, id,
             layout: PageLayout::M5(geometry) })
     }
 
     fn with_backing(alloc: &Allocator<'_>, id: RenderId, client: &mmu::Vm,
-        backing: RenderBacking) -> Result<Self> {
+        backing: RenderBacking, claims: Arc<AtomicU32>) -> Result<Self> {
         let layout = backing.pages.layout;
         let address = backing.pages.page_list_va();
         let run_list_va = backing.pages.run_list_va();
@@ -761,6 +783,7 @@ impl RenderPool {
             epoch: AtomicU64::new(0),
             client_residency: client.residency_gate(),
             client_vm: client.id(),
+            claims,
             control,
             state,
             served: AtomicBool::new(false),
@@ -785,26 +808,42 @@ impl RenderPool {
     /// pool's free-list release consumed, so no firmware reference remains; the
     /// next staging requires a re-armed backing. The caller drops the result
     /// after releasing the device mutex.
+    /// A claimed pool keeps its backing ([`RenderClaim`]).
     pub(crate) fn vacate(&self) -> Option<RenderBacking> {
-        let backing = self.storage.backing.lock().take();
-        if backing.is_some() {
-            self.storage.page_list.store(0, Ordering::Release);
+        let mut backing = self.storage.backing.lock();
+        if !Self::can_vacate(&self.claims) {
+            return None;
         }
-        backing
+        let vacated = backing.take()?;
+        self.storage.page_list.store(0, Ordering::Release);
+        Some(vacated)
+    }
+    fn can_vacate(claims: &AtomicU32) -> bool {
+        claims.load(Ordering::Acquire) == 0
+    }
+    /// Orders a caller's [`RenderClaim`] increment against any concurrent [`Self::vacate`]:
+    /// either `vacate` already cleared the pool (so `vacant()` sees it), or `vacate` sees
+    /// the claim and keeps the backing.
+    pub(crate) fn sync_backing(&self) {
+        let _backing = self.storage.backing.lock();
     }
     /// Installs fresh backing into a vacant pool, unless another caller did.
     /// The next staging rewrites the control header and descriptor row for it
     /// (its run-list address changes the free-list owner identity).
     pub(crate) fn rearm(&self, fresh: RenderBacking) -> Result {
-        let mut backing = self.storage.backing.lock();
-        if backing.is_some() {
-            return Ok(());
+        let mut fresh = Some(fresh);
+        {
+            let mut backing = self.storage.backing.lock();
+            if backing.is_none() {
+                let fresh = fresh.take().ok_or(EINVAL)?;
+                let address = fresh.pages.page_list_va();
+                *backing = Some(fresh);
+                self.epoch.fetch_add(1, Ordering::AcqRel);
+                self.served.store(true, Ordering::Release);
+                self.storage.page_list.store(address, Ordering::Release);
+            }
         }
-        let address = fresh.pages.page_list_va();
-        *backing = Some(fresh);
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.served.store(true, Ordering::Release);
-        self.storage.page_list.store(address, Ordering::Release);
+        drop(fresh);
         Ok(())
     }
     /// Keep released physical storage for the incoming owner, without keeping
@@ -1649,5 +1688,18 @@ mod capacity_tests {
         assert!(consumed.cancel_prepare().unwrap().is_none());
         assert!(consumed.released());
         assert_eq!(consumed.release_witness(), None);
+    }
+
+    #[test]
+    fn render_claim_blocks_vacate_until_dropped() {
+        let claims = Arc::new(AtomicU32::new(0), GFP_KERNEL).unwrap();
+        assert!(RenderPool::can_vacate(&claims));
+        let first = RenderClaim::new(claims.clone());
+        let second = RenderClaim::new(claims.clone());
+        assert!(!RenderPool::can_vacate(&claims));
+        drop(first);
+        assert!(!RenderPool::can_vacate(&claims));
+        drop(second);
+        assert!(RenderPool::can_vacate(&claims));
     }
 }

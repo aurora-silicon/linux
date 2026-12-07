@@ -284,7 +284,7 @@ impl<B: Backend> Queue<B> {
         let engine = Engine::of(command);
         let index = engine.index();
         let other = 1 - index;
-        if let Validated::Render { ray_query, .. } = command {
+        let render_claim = if let Validated::Render { ray_query, .. } = command {
             let pages = ray_query
                 .as_deref()
                 .map_or([0, 0], |stages| stages.map(|stage| stage.scratch.pages()));
@@ -292,7 +292,12 @@ impl<B: Backend> Queue<B> {
             if blocks > self.context.render_blocks() {
                 return Err(EINVAL);
             }
-        }
+            // The submission already re-armed the pool before queueing any command;
+            // each packet holds its own claim until dropped.
+            self.backend.claim_render()
+        } else {
+            None
+        };
         let query_access = match command {
             Validated::Compute { query_access, .. } => *query_access,
             Validated::Render { .. } => true,
@@ -560,6 +565,7 @@ impl<B: Backend> Queue<B> {
             checked_inputs,
             command_inputs,
             producers,
+            render_claim,
         )?;
         if !early && has_ordering_host_waits && no_external_waits {
             if let Ok(work) = packet.completion.work_state() {
@@ -790,6 +796,14 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             for (publishers, room) in self.publishers.iter_mut().zip(room) {
                 publishers.reserve(room)?;
             }
+            // Re-arm a vacated render pool before any command of the submission is queued:
+            // a cgroup limit or exhausted lower VA refuses SUBMIT, not publication. The claim
+            // stays held until every render command is queued with its own.
+            let _armed = if room[Engine::Render.index()] != 0 {
+                self.backend.provision_render()?
+            } else {
+                None
+            };
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
             // Another queue's compute command may wait for this submission's output fence in
