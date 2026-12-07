@@ -1403,7 +1403,7 @@ impl TrackedCondVar {
 }
 
 /// Device state shared with the coprocessor callbacks and the event worker.
-#[pin_data]
+#[pin_data(PinnedDrop)]
 struct Shared {
     /// Diagnostics may outlive shutdown without retaining the DRM data graph.
     dev: ARef<device::Device>,
@@ -3468,11 +3468,12 @@ fn scheduling_policy(priority: u32) -> Result<fw::queue::Policy> {
     }
 }
 
-impl Drop for Shared {
-    fn drop(&mut self) {
+#[pinned_drop]
+impl PinnedDrop for Shared {
+    fn drop(self: Pin<&mut Self>) {
         let rt = self.rt_events.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !rt.is_null() {
-            // SAFETY: No other `Arc<Shared>` exists while `Drop for Shared` runs; freeing
+            // SAFETY: No other `Arc<Shared>` exists while `PinnedDrop for Shared` runs; freeing
             // the control struct here cannot race any `queue_event_records()` caller.
             unsafe { asahi_g17_rt_events_free(rt) };
         }
