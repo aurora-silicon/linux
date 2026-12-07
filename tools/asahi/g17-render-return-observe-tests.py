@@ -437,7 +437,8 @@ fn main() {
         assert!(retired(&mut worker).is_empty());
         // The return observes it in the same hold: retired, in order; later passes stay in flight.
         assert!(put_back(&mut fw, 1, lent), "the completion is owed");
-        assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Rescan));
+        assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Done));
+        assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_masks, [0; 2]);
         assert_eq!(retired(&mut collector), vec![u64::from(done) - 1], "retired by the return of its loan");
     }
     // Two completions during one loan are both retired by its return.
@@ -446,7 +447,8 @@ fn main() {
     complete(&fw, qids, 5);
     fw.queues.retain_render_completions(mask(FRAGMENT_QID));
     assert!(put_back(&mut fw, 1, lent));
-    assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Rescan));
+    assert_eq!(fw.observe_returned_render(1, &mut collector), Ok(FastRenderOutcome::Done));
+    assert_eq!(fw.queues.render.entries[1].as_ref().unwrap().event_masks, [0; 2]);
     assert_eq!(retired(&mut collector), vec![3, 4]);
     // The GPU drains: the event worker retires the rest and clears the masks.
     complete(&fw, qids, 7);
