@@ -109,6 +109,12 @@ static int apple_rtkit_wait(struct apple_rtkit *rtk, int *completion)
 		apple_rtkit_management_rx_ap_pwr_ack(rtk, sent_data);
 	return *completion ? 0 : -ETIMEDOUT;
 }
+
+static int apple_rtkit_wait_ms(struct apple_rtkit *rtk, int *completion, unsigned int ms)
+{
+	(void)ms;
+	return apple_rtkit_wait(rtk, completion);
+}
 '''
 
 MAIN = r'''
@@ -256,7 +262,8 @@ def main():
     code += function(source, 'apple_rtkit_management_rx_epmap_retained')
     code += function(source, 'apple_rtkit_management_rx_iop_pwr_ack')
     code += function(source, 'apple_rtkit_management_rx_ap_pwr_ack') + POWER
-    for name in ('apple_rtkit_is_running', 'apple_rtkit_set_ap_power_state',
+    for name in ('apple_rtkit_is_running', 'apple_rtkit_set_ap_power_state_ms',
+                 'apple_rtkit_set_ap_power_state',
                  'apple_rtkit_set_iop_power_state', 'apple_rtkit_pwrgate',
                  'apple_rtkit_boot_common', 'apple_rtkit_boot',
                  'apple_rtkit_wake_common', 'apple_rtkit_wake'):
