@@ -30,7 +30,6 @@ typedef uint64_t u64;
 /* REGISTER_DEFINES */
 struct atcphy_hw {
 	enum atcphy_generation gen;
-	bool restore_after_pd_off;
 };
 struct apple_atcphy {
 	const struct atcphy_hw *hw;
@@ -39,7 +38,6 @@ struct apple_atcphy {
 	struct {
 		u8 *core;
 	} regs;
-	bool idle_rpm, mode_dirty, pipe_pending, pd_was_off;
 	bool tunnel_clock_on;
 	u8 tunnel_rate, tunnel_users, tunnel_dpin_rate[2];
 	unsigned tunnel_source[2];
@@ -88,7 +86,7 @@ struct apple_dcp {
 	u64 tb_generation;
 	struct apple_dcp_typec_route *active_typec_route;
 	struct {
-		bool active, xbar_up, clock_ok, clock_held;
+		bool active, xbar_up, clock_ok;
 		u64 generation;
 		void *xbar;
 	} split;
@@ -107,11 +105,9 @@ static bool of_machine_is_compatible(const char *s)
 {
 	return !strcmp(s, machine);
 }
-static int atcphy_restore_after_pd_off(struct apple_atcphy *p)
+static void atcphy_restore_after_pd_off(struct apple_atcphy *p)
 {
-	return 0;
 }
-static inline void atcphy_rpm_sync_locked(struct apple_atcphy *p) { (void)p; }
 static void udelay(unsigned us)
 {
 }

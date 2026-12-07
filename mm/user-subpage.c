@@ -2,10 +2,8 @@
 /* Reference-counted user data slots in native folios. */
 #include <linux/highmem.h>
 #include <linux/export.h>
-#include <linux/log2.h>
 #include <linux/mm.h>
 #include <linux/memcontrol.h>
-#include <linux/pagemap.h>
 #include <linux/sched/mm.h>
 #include <linux/mm_subpage.h>
 #include <linux/mman.h>
@@ -43,7 +41,7 @@ struct mm_subpage_owner {
 	struct rcu_head rcu;
 	struct work_struct free_work;
 	struct mm_subpage_pool *pool;
-	struct page *page;
+	struct folio *folio;
 	struct anon_vma *anon_root;
 	struct mm_subpage_owner *migration_target;
 	/* Allocated only when slots need independent logical identities. */
@@ -58,11 +56,6 @@ struct mm_subpage_owner {
 	bool droppable;
 	struct mm_subpage slots[SUBPAGES_PER_FOLIO];
 };
-
-static inline struct folio *owner_folio(const struct mm_subpage_owner *owner)
-{
-	return page_folio(owner->page);
-}
 
 struct mm_subpage_ext {
 	struct mm_subpage_owner __rcu *owner;
@@ -193,7 +186,7 @@ unsigned int mm_subpage_file_mapcounts(struct page *page, struct mm_subpage_mapc
 
 static int owner_bind(struct mm_subpage_owner *owner)
 {
-	struct page_ext *ext = subpage_ext_get(owner->page);
+	struct page_ext *ext = subpage_ext_get(&owner->folio->page);
 	struct mm_subpage_ext *subext;
 	int ret;
 
@@ -207,7 +200,7 @@ static int owner_bind(struct mm_subpage_owner *owner)
 
 static void owner_unbind(struct mm_subpage_owner *owner)
 {
-	struct page_ext *ext = subpage_ext_get(owner->page);
+	struct page_ext *ext = subpage_ext_get(&owner->folio->page);
 	struct mm_subpage_ext *subext;
 
 	/* The allocated, referenced folio prevents its section going offline. */
@@ -233,28 +226,13 @@ struct mm_subpage *mm_subpage_get_from_phys(phys_addr_t phys)
 		return NULL;
 	subext = page_ext_data(ext, &mm_subpage_ext_ops);
 	owner = rcu_dereference(subext->owner);
-	if (owner) {
-		struct page *page = owner->page;
-		struct folio *folio;
-
-		index = offset_in_page(phys) >> owner->shift;
-		/* Keep the native allocation alive before publishing another slot ref. */
-		for (;;) {
-			folio = page_folio(page);
-			if (unlikely(!folio_try_get(folio))) {
-				folio = NULL;
-				break;
-			}
-			if (likely(page_folio(page) == folio))
-				break;
-			folio_put(folio);
-		}
-		if (folio) {
-			if (refcount_inc_not_zero_acquire(&owner->slots[index].refs))
-				slot = &owner->slots[index];
-			else
-				folio_put(folio);
-		}
+	index = owner ? offset_in_page(phys) >> owner->shift : 0;
+	/* Keep the native allocation alive before publishing another slot ref. */
+	if (owner && folio_try_get(owner->folio)) {
+		if (refcount_inc_not_zero_acquire(&owner->slots[index].refs))
+			slot = &owner->slots[index];
+		else
+			folio_put(owner->folio);
 	}
 	page_ext_put(ext);
 	return slot;
@@ -379,13 +357,13 @@ static void cow_pool_retire_empty(struct mm_subpage_pool *pool)
 }
 
 static void owner_init(struct mm_subpage_owner *owner, struct mm_subpage_pool *pool,
-		       struct page *page)
+		       struct folio *folio)
 {
 	unsigned int i;
 
 	owner->pool = pool;
 	owner->shift = pool->shift;
-	owner->page = page;
+	owner->folio = folio;
 	INIT_LIST_HEAD(&owner->available);
 	for (i = 0; i < (PAGE_SIZE >> pool->shift); i++) {
 		owner->slots[i].owner = owner;
@@ -668,14 +646,12 @@ static void owner_free_work(struct work_struct *work)
 
 static void owner_free(struct mm_subpage_owner *owner, bool put_folio)
 {
-	struct folio *folio = owner_folio(owner);
-
 	owner_unbind(owner);
 	if (put_folio) {
 		if (owner->anon_root)
-			free_swap_cache(folio);
+			free_swap_cache(owner->folio);
 		/* Last slot reference, or wholly unissued supply. */
-		folio_put(folio);
+		folio_put(owner->folio);
 	}
 	if (owner->anon_root || owner->rmap) {
 		/* Any final anon-vma put can sleep, including a linear owner's. */
@@ -688,25 +664,8 @@ static void owner_free(struct mm_subpage_owner *owner, bool put_folio)
 
 struct anon_vma *mm_subpage_anon_root(const struct mm_subpage *subpage)
 {
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(subpage->owner)),
-			owner_folio(subpage->owner));
+	VM_BUG_ON_FOLIO(!folio_test_locked(subpage->owner->folio), subpage->owner->folio);
 	return subpage->owner->anon_root;
-}
-
-void mm_subpage_owner_set_anon_root(struct mm_subpage_owner *owner,
-				    struct anon_vma *root, bool droppable)
-{
-	VM_BUG_ON(owner->anon_root || root != root->root);
-	get_anon_vma(root);
-	owner->droppable = droppable;
-	owner->anon_root = root;
-}
-
-struct mm_subpage *mm_subpage_owner_slot(struct mm_subpage_owner *owner,
-					 unsigned int index)
-{
-	VM_BUG_ON(index >= (PAGE_SIZE >> owner->shift));
-	return &owner->slots[index];
 }
 
 void mm_subpage_hold_anon_root(struct mm_subpage *subpage, struct anon_vma *root,
@@ -714,9 +673,11 @@ void mm_subpage_hold_anon_root(struct mm_subpage *subpage, struct anon_vma *root
 {
 	struct mm_subpage_owner *owner = subpage->owner;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(owner)),
-			owner_folio(owner));
-	mm_subpage_owner_set_anon_root(owner, root, droppable);
+	VM_BUG_ON_FOLIO(!folio_test_locked(owner->folio), owner->folio);
+	VM_BUG_ON(owner->anon_root || root != root->root);
+	get_anon_vma(root);
+	owner->droppable = droppable;
+	owner->anon_root = root;
 }
 
 static struct mm_subpage_rmap slot_rmap(struct mm_subpage *slot)
@@ -728,7 +689,7 @@ static struct mm_subpage_rmap slot_rmap(struct mm_subpage *slot)
 		return owner->rmap[slot->index];
 	return (struct mm_subpage_rmap) {
 		.root = owner->anon_root,
-		.pos = { .index = page_pgoff(owner_folio(owner), owner->page),
+		.pos = { .index = owner->folio->index,
 			 .offset = mm_subpage_offset(slot) },
 		.offset = mm_subpage_offset(slot),
 	};
@@ -754,8 +715,7 @@ bool mm_subpage_match_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 	return matches;
 }
 
-static void *owner_kcalloc(struct mm_subpage_owner *owner, size_t nr,
-			   size_t size, gfp_t gfp)
+static void *owner_kcalloc(struct mm_subpage_owner *owner, size_t nr, size_t size)
 {
 	struct mem_cgroup *memcg, *saved;
 	void *maps;
@@ -766,7 +726,7 @@ static void *owner_kcalloc(struct mm_subpage_owner *owner, size_t nr,
 	} while (memcg && !mem_cgroup_tryget(memcg));
 	rcu_read_unlock();
 	saved = set_active_memcg(memcg);
-	maps = kcalloc(nr, size, gfp | __GFP_ACCOUNT);
+	maps = kcalloc(nr, size, GFP_NOWAIT | __GFP_NOWARN | __GFP_ACCOUNT);
 	set_active_memcg(saved);
 	mem_cgroup_put(memcg);
 	return maps;
@@ -788,7 +748,7 @@ static void subpage_put_retired_root(struct work_struct *work)
 
 /* The folio lock serializes binding and sidecar creation against migration. */
 int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
-			unsigned long address, gfp_t gfp)
+			unsigned long address)
 {
 	struct mm_subpage_owner *owner = slot->owner;
 	struct mm_subpage_pool *pool = owner->pool;
@@ -798,7 +758,7 @@ int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 	unsigned int i;
 	int ret = 0;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(owner)), owner_folio(owner));
+	VM_BUG_ON_FOLIO(!folio_test_locked(owner->folio), owner->folio);
 	spin_lock_irqsave(&pool->lock, flags);
 	if (slot->rmap_bound) {
 		ret = rmap_matches(slot_rmap(slot), vma, address) ? 0 : -EINVAL;
@@ -806,24 +766,19 @@ int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 	}
 	if (!owner->rmap && !rmap_matches(slot_rmap(slot), vma, address)) {
 		spin_unlock_irqrestore(&pool->lock, flags);
-		/* Callers under PTL pass GFP_NOWAIT; preflight callers pass GFP_KERNEL. */
-		maps = owner_kcalloc(owner, PAGE_SIZE >> owner->shift,
-				     sizeof(*maps), gfp);
+		/* The caller may also hold a PTE lock. Never enter reclaim here. */
+		maps = owner_kcalloc(owner, PAGE_SIZE >> owner->shift, sizeof(*maps));
 		if (!maps)
 			return -ENOMEM;
 		spin_lock_irqsave(&pool->lock, flags);
-		if (owner->rmap) {
-			kfree(maps);
-		} else {
-			for (i = 0; i < (PAGE_SIZE >> owner->shift); i++) {
-				maps[i].offset = i << owner->shift;
-				if (!owner->slots[i].rmap_bound)
-					continue;
-				maps[i] = slot_rmap(&owner->slots[i]);
-				get_anon_vma(maps[i].root);
-			}
-			owner->rmap = maps;
+		for (i = 0; i < (PAGE_SIZE >> owner->shift); i++) {
+			maps[i].offset = i << owner->shift;
+			if (!owner->slots[i].rmap_bound)
+				continue;
+			maps[i] = slot_rmap(&owner->slots[i]);
+			get_anon_vma(maps[i].root);
 		}
+		owner->rmap = maps;
 	}
 	if (owner->rmap) {
 		struct mm_subpage_rmap *map = &owner->rmap[slot->index];
@@ -831,18 +786,12 @@ int mm_subpage_bind_rmap(struct mm_subpage *slot, struct vm_area_struct *vma,
 		if (map->root && map->root != vma->anon_vma->root) {
 			/* A final anon_vma put may sleep; the caller can hold a PTL. */
 			spin_unlock_irqrestore(&pool->lock, flags);
-			retired = owner_kcalloc(owner, 1, sizeof(*retired), gfp);
+			retired = owner_kcalloc(owner, 1, sizeof(*retired));
 			if (!retired)
 				return -ENOMEM;
 			INIT_WORK(&retired->work, subpage_put_retired_root);
 			spin_lock_irqsave(&pool->lock, flags);
-			map = &owner->rmap[slot->index];
-			if (map->root && map->root != vma->anon_vma->root) {
-				retired->root = map->root;
-			} else {
-				kfree(retired);
-				retired = NULL;
-			}
+			retired->root = map->root;
 		}
 		if (map->root != vma->anon_vma->root) {
 			get_anon_vma(vma->anon_vma->root);
@@ -868,11 +817,11 @@ int mm_subpage_prepare_anon_rmap(struct mm_subpage *slot,
 {
 	struct mm_subpage_owner *owner = slot->owner;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(owner)), owner_folio(owner));
+	VM_BUG_ON_FOLIO(!folio_test_locked(owner->folio), owner->folio);
 	if (!owner->anon_root && !owner->rmap &&
 	    mm_subpage_offset(slot) == vma_page_offset_at(vma, address).offset)
 		return 0;
-	return mm_subpage_bind_rmap(slot, vma, address, GFP_KERNEL);
+	return mm_subpage_bind_rmap(slot, vma, address);
 }
 
 static bool subpage_move_allowed(struct mm_subpage *slot, bool swap)
@@ -893,7 +842,7 @@ int mm_subpage_move_prepare(struct mm_subpage_move *move, struct mm_subpage *slo
 	unsigned int i;
 	int ret = -EBUSY;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(owner)), owner_folio(owner));
+	VM_BUG_ON_FOLIO(!folio_test_locked(owner->folio), owner->folio);
 	memset(move, 0, sizeof(*move));
 	if (!src->anon_vma || !dst->anon_vma || !owner->anon_root ||
 	    mm_page_shift(src->vm_mm) != slot->shift ||
@@ -908,8 +857,7 @@ int mm_subpage_move_prepare(struct mm_subpage_move *move, struct mm_subpage *slo
 
 	/* Allocate before touching either PTE. The folio lock serializes writers. */
 	if (!owner->rmap) {
-		maps = owner_kcalloc(owner, PAGE_SIZE >> owner->shift,
-				     sizeof(*maps), GFP_NOWAIT | __GFP_NOWARN);
+		maps = owner_kcalloc(owner, PAGE_SIZE >> owner->shift, sizeof(*maps));
 		if (!maps)
 			return -ENOMEM;
 		spin_lock_irqsave(&owner->pool->lock, flags);
@@ -926,8 +874,7 @@ int mm_subpage_move_prepare(struct mm_subpage_move *move, struct mm_subpage *slo
 	old = owner->rmap[slot->index];
 	move->root_changed = old.root != dst->anon_vma->root;
 	if (move->root_changed && old.root) {
-		move->retired = owner_kcalloc(owner, 1, sizeof(*move->retired),
-					      GFP_NOWAIT | __GFP_NOWARN);
+		move->retired = owner_kcalloc(owner, 1, sizeof(*move->retired));
 		if (!move->retired)
 			return -ENOMEM;
 		INIT_WORK(&move->retired->work, subpage_put_retired_root);
@@ -955,7 +902,7 @@ int mm_subpage_move_commit(struct mm_subpage_move *move)
 	unsigned long flags;
 	int ret = -EBUSY;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(owner)), owner_folio(owner));
+	VM_BUG_ON_FOLIO(!folio_test_locked(owner->folio), owner->folio);
 	spin_lock_irqsave(&owner->pool->lock, flags);
 	/* Recheck pins after source-PTE clearing and the matching TLB barrier. */
 	if (subpage_move_allowed(slot, move->swap)) {
@@ -1103,15 +1050,13 @@ static bool cow_wait_busy(struct mm_subpage_pool *pool, unsigned long eligible,
 	spin_lock_irqsave(&pool->lock, flags);
 	if (!pool->closed && pool->cow_shared && cow_has_free(pool, eligible)) {
 		list_for_each_entry(owner, &pool->available, available) {
-			struct folio *folio = owner_folio(owner);
-
 			if (!owner->migrating && (~owner->used & eligible) &&
 			    (!require_all || !(owner->used & eligible)) &&
-			    (count == 1 || hweight_long(~owner->used & eligible) >= count) &&
-			    cow_owner_eligible(pool, folio) &&
-			    !folio_test_swapcache(folio) &&
-			    !folio_test_writeback(folio)) {
-				wait = folio;
+		    (count == 1 || hweight_long(~owner->used & eligible) >= count) &&
+			    cow_owner_eligible(pool, owner->folio) &&
+			    !folio_test_swapcache(owner->folio) &&
+			    !folio_test_writeback(owner->folio)) {
+				wait = owner->folio;
 				folio_get(wait);
 				break;
 			}
@@ -1173,15 +1118,12 @@ static struct mm_subpage_owner *find_available(struct mm_subpage_pool *pool,
 		/* A nonpresent PTE may still need any of this folio's slot bytes. */
 		if (!owner->migrating && (~owner->used & eligible) &&
 		    (!require_all || !(owner->used & eligible)) &&
-		    (count == 1 || hweight_long(~owner->used & eligible) >= count)) {
-			struct folio *folio = owner_folio(owner);
-
-			if ((!pool->cow_shared || !folio_test_locked(folio)) &&
-			    cow_owner_eligible(pool, folio) &&
-			    !folio_test_swapcache(folio) &&
-			    !folio_test_writeback(folio))
-				return owner;
-		}
+		    (count == 1 || hweight_long(~owner->used & eligible) >= count) &&
+		    (!pool->cow_shared || !folio_test_locked(owner->folio)) &&
+		    cow_owner_eligible(pool, owner->folio) &&
+		    !folio_test_swapcache(owner->folio) &&
+		    !folio_test_writeback(owner->folio))
+			return owner;
 	}
 	return NULL;
 }
@@ -1203,7 +1145,7 @@ static int pool_add_folio(struct mm_subpage_pool *pool, struct folio *folio,
 	owner = kzalloc(sizeof(*owner), gfp | __GFP_ACCOUNT);
 	if (!owner)
 		return -ENOMEM;
-	owner_init(owner, pool, &folio->page);
+	owner_init(owner, pool, folio);
 	/* Reject duplicate ownership before touching any existing data. */
 	ret = owner_bind(owner);
 	if (ret) {
@@ -1296,7 +1238,7 @@ static struct mm_subpage *reserve_owner_slot(struct mm_subpage_owner *owner,
 		/* Transfer the supplied reference to the first reservation. */
 		pool->unissued = NULL;
 	else
-		folio_get(owner_folio(owner));
+		folio_get(owner->folio);
 	__set_bit(index, &owner->used);
 	cow_update_free(pool, BIT(index), -1);
 	if (needs_zero)
@@ -1332,9 +1274,7 @@ retry:
 		goto out;
 	}
 	if (lock_folio) {
-		struct folio *folio = owner_folio(owner);
-
-		if (!folio_trylock(folio)) {
+		if (!folio_trylock(owner->folio)) {
 			struct folio *wait;
 
 			if (pool->cow_shared) {
@@ -1346,7 +1286,7 @@ retry:
 				cond_resched();
 				goto retry;
 			}
-			wait = folio;
+			wait = owner->folio;
 			folio_get(wait);
 			spin_unlock_irqrestore(&pool->lock, flags);
 			folio_wait_locked(wait);
@@ -1354,9 +1294,9 @@ retry:
 			goto retry;
 		}
 		/* Reclaim may have acquired the folio after find_available's check. */
-		if (folio_test_swapcache(folio) || folio_test_writeback(folio) ||
-		    !cow_owner_eligible(pool, folio)) {
-			folio_unlock(folio);
+		if (folio_test_swapcache(owner->folio) || folio_test_writeback(owner->folio) ||
+		    !cow_owner_eligible(pool, owner->folio)) {
+			folio_unlock(owner->folio);
 			spin_unlock_irqrestore(&pool->lock, flags);
 			return ERR_PTR(-EAGAIN);
 		}
@@ -1391,16 +1331,15 @@ retry:
 		spin_unlock_irqrestore(&pool->lock, flags);
 		return -EAGAIN;
 	}
-	if (!folio_trylock(owner_folio(owner))) {
+	if (!folio_trylock(owner->folio)) {
 		/* Parallel faults use another owner rather than queue behind it. */
 		spin_unlock_irqrestore(&pool->lock, flags);
 		cond_resched();
 		goto retry;
 	}
-	if (folio_test_swapcache(owner_folio(owner)) ||
-	    folio_test_writeback(owner_folio(owner)) ||
-	    !cow_owner_eligible(pool, owner_folio(owner))) {
-		folio_unlock(owner_folio(owner));
+	if (folio_test_swapcache(owner->folio) || folio_test_writeback(owner->folio) ||
+	    !cow_owner_eligible(pool, owner->folio)) {
+		folio_unlock(owner->folio);
 		spin_unlock_irqrestore(&pool->lock, flags);
 		return -EAGAIN;
 	}
@@ -1415,7 +1354,7 @@ retry:
 	spin_unlock_irqrestore(&pool->lock, flags);
 	for_each_set_bit(i, &mask, SUBPAGES_PER_FOLIO) {
 		if (zero & BIT(i))
-			clear_user_subpage_range(owner->page,
+			clear_user_subpage_range(&owner->folio->page,
 					 mm_subpage_offset(slots[i]), 1U << pool->shift);
 		/* Zeroing must precede publication, including reused slots. */
 		refcount_set_release(&slots[i]->refs, 1);
@@ -1444,7 +1383,7 @@ static struct mm_subpage *subpage_alloc(struct mm_subpage_pool *pool, unsigned l
 		return subpage;
 	/* Fresh supply was already zeroed as a whole; reused slots must be cleared. */
 	if (needs_zero)
-		clear_user_subpage_range(subpage->owner->page,
+		clear_user_subpage_range(&subpage->owner->folio->page,
 				 mm_subpage_offset(subpage), mm_subpage_size(subpage));
 	/* Data stores must precede publication in a PTE or another CPU's reference. */
 	refcount_set_release(&subpage->refs, 1);
@@ -1469,7 +1408,7 @@ static void subpage_release_locked(struct mm_subpage *subpage, unsigned long fla
 {
 	struct mm_subpage_owner *owner = subpage->owner;
 	struct mm_subpage_pool *pool = owner->pool;
-	struct folio *folio = owner_folio(owner);
+	struct folio *folio = owner->folio;
 	bool release;
 
 	lockdep_assert_held(&pool->lock);
@@ -1515,13 +1454,13 @@ static struct mm_subpage *subpage_copy(struct mm_subpage_pool *pool,
 
 	if (IS_ERR(dest))
 		return dest;
-	err = copy_user_subpage_range(dest->owner->page, mm_subpage_offset(dest),
-				source->owner->page, mm_subpage_offset(source),
+	err = copy_user_subpage_range(&dest->owner->folio->page, mm_subpage_offset(dest),
+				&source->owner->folio->page, mm_subpage_offset(source),
 				mm_subpage_size(source));
 	if (err) {
 		/* Never publish a reservation whose copy did not finish. */
 		if (lock_folio)
-			folio_unlock(owner_folio(dest->owner));
+			folio_unlock(dest->owner->folio);
 		subpage_release(dest);
 		return ERR_PTR(err);
 	}
@@ -1573,11 +1512,10 @@ struct mm_subpage *mm_subpage_copy_locked(struct mm_subpage_pool *pool,
 }
 
 /* The page-extension RCU section also protects the pool until its lock is held. */
-static struct mm_subpage *restore_bound_slot(struct page *page, unsigned int offset,
+static struct mm_subpage *restore_bound_slot(struct folio *folio, unsigned int offset,
 					      unsigned int shift)
 {
-	struct folio *folio = page_folio(page);
-	struct page_ext *ext = subpage_ext_get(page);
+	struct page_ext *ext = subpage_ext_get(&folio->page);
 	struct mm_subpage_owner *owner;
 	struct mm_subpage_pool *pool;
 	struct mm_subpage_ext *subext;
@@ -1647,7 +1585,7 @@ struct mm_subpage *mm_subpage_restore_granule(struct folio *folio, unsigned int 
 	    (folio_test_anon(folio) && PageAnonExclusive(&folio->page)))
 		return ERR_PTR(-EINVAL);
 	index = offset >> shift;
-	slot = restore_bound_slot(&folio->page, offset, shift);
+	slot = restore_bound_slot(folio, offset, shift);
 	if (slot)
 		return slot;
 
@@ -1661,7 +1599,7 @@ struct mm_subpage *mm_subpage_restore_granule(struct folio *folio, unsigned int 
 		mm_subpage_pool_put(pool);
 		return ERR_PTR(-ENOMEM);
 	}
-	owner_init(owner, pool, &folio->page);
+	owner_init(owner, pool, folio);
 	owner->used = BIT(index);
 	refcount_set(&owner->slots[index].refs, 1);
 	list_add(&owner->all, &pool->owners);
@@ -1759,7 +1697,7 @@ int mm_subpage_migrate_prepare(struct folio *src, struct folio *dst)
 		ret = -ENOMEM;
 		goto undo;
 	}
-	owner_init(new, pool, &dst->page);
+	owner_init(new, pool, dst);
 	new->migrating = true;
 	new->zeroed = owner->zeroed;
 	spin_lock_irqsave(&pool->lock, flags);
@@ -1800,147 +1738,14 @@ undo:
 	return ret;
 }
 
-unsigned int mm_subpage_contpte_order(const struct mm_struct *mm)
+bool mm_subpage_migrating(struct folio *folio)
 {
-#ifdef CONFIG_ARM64_CONTPTE
-	unsigned long cont_size;
-
-	if (mm_page_size(mm) >= PAGE_SIZE)
-		return 0;
-	cont_size = cont_pte_size_mm(mm);
-	if (cont_size <= PAGE_SIZE || !is_power_of_2(cont_size))
-		return 0;
-	return ilog2(cont_size >> PAGE_SHIFT);
-#else
-	return 0;
-#endif
-}
-
-bool mm_subpage_folio_has_owner(const struct folio *folio)
-{
-	unsigned int k, nr;
-
-	if (!arch_mm_alt_granule_enabled() || !folio_test_anon(folio))
-		return false;
-	nr = folio_nr_pages(folio);
-	for (k = 0; k < nr; k++) {
-		struct page_ext *ext = subpage_ext_get(&folio->page + k);
-		struct mm_subpage_ext *subext;
-		bool has_owner;
-
-		if (!ext)
-			continue;
-		subext = page_ext_data(ext, &mm_subpage_ext_ops);
-		has_owner = rcu_access_pointer(subext->owner) != NULL;
-		page_ext_put(ext);
-		if (has_owner)
-			return true;
-	}
-	return false;
-}
-
-int mm_subpage_alloc_large_owners(struct folio *folio, unsigned int shift,
-				  gfp_t gfp, struct mm_subpage_owner **owners)
-{
-	unsigned int nr_pages = folio_nr_pages(folio);
-	unsigned int slots_per_page = PAGE_SIZE >> shift;
-	struct mm_subpage_pool *pool;
-	unsigned int k, s;
-	int ret = 0;
-
-	if (!subpage_shift_valid(shift) || !folio_test_large(folio) ||
-	    folio_ref_count(folio) != 1 || folio->mapping ||
-	    folio_mapped(folio) || folio_test_lru(folio) ||
-	    folio_test_private(folio) || folio_test_swapcache(folio) ||
-	    folio_test_hwpoison(folio))
-		return -EINVAL;
-
-	pool = mm_subpage_pool_create_granule(gfp, shift);
-	if (!pool)
-		return -ENOMEM;
-	pool->closed = true;
-
-	for (k = 0; k < nr_pages; k++) {
-		struct mm_subpage_owner *owner;
-
-		owner = kzalloc(sizeof(*owner), gfp | __GFP_ACCOUNT);
-		if (!owner) {
-			ret = -ENOMEM;
-			goto err_unwind;
-		}
-		owner_init(owner, pool, folio_page(folio, k));
-		owner->used = pool->all_slots;
-		owner->zeroed = 0;
-		for (s = 0; s < slots_per_page; s++) {
-			WRITE_ONCE(owner->slots[s].exclusive, true);
-			owner->slots[s].rmap_bound = true;
-			refcount_set_release(&owner->slots[s].refs, 1);
-		}
-		ret = owner_bind(owner);
-		if (ret) {
-			kfree(owner);
-			goto err_unwind;
-		}
-		mm_subpage_pool_get(pool);
-		list_add_tail(&owner->all, &pool->owners);
-		pool->backing_pages++;
-		owners[k] = owner;
-	}
-
-	/* Drop this function's initial pool ref; each owner holds one. */
-	mm_subpage_pool_put(pool);
-	/* Caller holds 1 ref; raise total to one ref per live slot. */
-	folio_ref_add(folio, nr_pages * slots_per_page - 1);
-	return 0;
-
-err_unwind:
-	while (k--) {
-		owner_unbind(owners[k]);
-		list_del(&owners[k]->all);
-		pool->backing_pages--;
-		kfree_rcu(owners[k], rcu);
-		owners[k] = NULL;
-		mm_subpage_pool_put(pool);
-	}
-	mm_subpage_pool_put(pool);
-	return ret;
-}
-
-void mm_subpage_free_large_owners(struct folio *folio,
-				  struct mm_subpage_owner **owners,
-				  unsigned int nr_owners)
-{
-	struct mm_subpage_pool *pool = owners[0]->pool;
-	unsigned int slots_per_page = PAGE_SIZE >> owners[0]->shift;
-	unsigned long flags;
-	unsigned int k;
-
-	mm_subpage_pool_get(pool);
-	spin_lock_irqsave(&pool->lock, flags);
-	for (k = 0; k < nr_owners; k++) {
-		owners[k]->detached = true;
-		list_del(&owners[k]->all);
-		pool->backing_pages--;
-	}
-	spin_unlock_irqrestore(&pool->lock, flags);
-	for (k = 0; k < nr_owners; k++) {
-		owner_unbind(owners[k]);
-		kfree_rcu(owners[k], rcu);
-		owners[k] = NULL;
-		mm_subpage_pool_put(pool);
-	}
-	mm_subpage_pool_put(pool);
-	folio_ref_sub(folio, nr_owners * slots_per_page - 1);
-}
-
-bool mm_subpage_page_migrating(struct page *page)
-{
-	struct page_ext *ext = subpage_ext_get(page);
+	struct page_ext *ext = subpage_ext_get(&folio->page);
 	struct mm_subpage_owner *owner;
 	struct mm_subpage_ext *subext;
 	bool active = false;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(page_folio(page)), page_folio(page));
+	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 	if (!ext)
 		return false;
 	subext = page_ext_data(ext, &mm_subpage_ext_ops);
@@ -1951,43 +1756,31 @@ bool mm_subpage_page_migrating(struct page *page)
 	return active;
 }
 
-bool mm_subpage_migrating(struct folio *folio)
-{
-	return mm_subpage_page_migrating(&folio->page);
-}
-
 /* Source folio/PTE locked: writable GETs cannot race this final snapshot. */
 void mm_subpage_migrate_save_lazyfree(struct mm_subpage *subpage)
 {
 	struct mm_subpage_owner *owner = subpage->owner;
 
-	VM_BUG_ON_FOLIO(!owner->migrating || !owner->migration_target,
-			owner_folio(owner));
+	VM_BUG_ON_FOLIO(!owner->migrating || !owner->migration_target, owner->folio);
 	WRITE_ONCE(owner->migration_target->slots[subpage->index].lazyfree,
 		   READ_ONCE(subpage->lazyfree));
 }
 
-struct mm_subpage *mm_subpage_migrate_restore_page(struct page *page, unsigned int offset)
+struct mm_subpage *mm_subpage_migrate_restore(struct folio *folio, unsigned int offset)
 {
 	struct mm_subpage *slot;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(page_folio(page)), page_folio(page));
-	VM_BUG_ON_FOLIO(!offset_mask(MM_SUBPAGE_SHIFT, offset) ||
-			!mm_subpage_page_migrating(page), page_folio(page));
+	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
+	VM_BUG_ON_FOLIO(!offset_mask(MM_SUBPAGE_SHIFT, offset) || !mm_subpage_migrating(folio), folio);
 	/* No allocation or data initialisation can fail during migration recovery. */
-	slot = restore_bound_slot(page, offset, 0);
-	VM_BUG_ON_FOLIO(IS_ERR_OR_NULL(slot), page_folio(page));
+	slot = restore_bound_slot(folio, offset, 0);
+	VM_BUG_ON_FOLIO(IS_ERR_OR_NULL(slot), folio);
 	return slot;
 }
 
-struct mm_subpage *mm_subpage_migrate_restore(struct folio *folio, unsigned int offset)
+void mm_subpage_migrate_finish(struct folio *folio)
 {
-	return mm_subpage_migrate_restore_page(&folio->page, offset);
-}
-
-static void mm_subpage_migrate_finish_page(struct page *page)
-{
-	struct page_ext *ext = subpage_ext_get(page);
+	struct page_ext *ext = subpage_ext_get(&folio->page);
 	struct mm_subpage_owner *owner;
 	struct mm_subpage_ext *subext;
 	struct mm_subpage_pool *pool;
@@ -1995,7 +1788,7 @@ static void mm_subpage_migrate_finish_page(struct page *page)
 	unsigned int i;
 	bool release = false;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(page_folio(page)), page_folio(page));
+	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 	if (!ext)
 		return;
 	subext = page_ext_data(ext, &mm_subpage_ext_ops);
@@ -2026,87 +1819,9 @@ out:
 		owner_free(owner, false);
 }
 
-void mm_subpage_migrate_finish(struct folio *folio)
-{
-	mm_subpage_migrate_finish_page(&folio->page);
-}
-
-int mm_subpage_split_prepare(struct folio *folio)
-{
-	unsigned int nr = folio_nr_pages(folio);
-	unsigned int k, i;
-
-	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
-	if (!arch_mm_alt_granule_enabled())
-		return 0;
-	for (k = 0; k < nr; k++) {
-		struct page *page = folio_page(folio, k);
-		struct page_ext *ext = subpage_ext_get(page);
-		struct mm_subpage_ext *subext;
-		struct mm_subpage_owner *owner;
-		struct mm_subpage_pool *pool;
-		unsigned long flags;
-		int ret = 0;
-
-		if (!ext)
-			continue;
-		subext = page_ext_data(ext, &mm_subpage_ext_ops);
-		owner = rcu_dereference(subext->owner);
-		if (!owner) {
-			page_ext_put(ext);
-			continue;
-		}
-		pool = owner->pool;
-		spin_lock_irqsave(&pool->lock, flags);
-		if (!owner->detached) {
-			if (owner->migrating || pool->unissued == owner) {
-				ret = -EAGAIN;
-			} else {
-				for (i = 0; i < (PAGE_SIZE >> owner->shift); i++) {
-					if (owner->slots[i].pins) {
-						ret = -EAGAIN;
-						break;
-					}
-				}
-				if (!ret) {
-					owner->migrating = true;
-					owner->migration_target = owner;
-				}
-			}
-		}
-		spin_unlock_irqrestore(&pool->lock, flags);
-		page_ext_put(ext);
-		if (ret) {
-			while (k--)
-				mm_subpage_migrate_finish_page(folio_page(folio, k));
-			return ret;
-		}
-	}
-	return 0;
-}
-
-void mm_subpage_split_finish(struct folio *folio, unsigned int old_order)
-{
-	unsigned long nr = 1UL << old_order;
-	unsigned long i = 0;
-
-	if (!arch_mm_alt_granule_enabled())
-		return;
-	for (;;) {
-		unsigned int k, pages = folio_nr_pages(folio);
-
-		for (k = 0; k < pages; k++)
-			mm_subpage_migrate_finish_page(folio_page(folio, k));
-		i += pages;
-		if (i >= nr)
-			break;
-		folio = folio_next(folio);
-	}
-}
-
 void mm_subpage_get(struct mm_subpage *subpage)
 {
-	folio_get(owner_folio(subpage->owner));
+	folio_get(subpage->owner->folio);
 	refcount_inc(&subpage->refs);
 }
 
@@ -2114,7 +1829,7 @@ void mm_subpage_put(struct mm_subpage *subpage)
 {
 	struct mm_subpage_owner *owner = subpage->owner;
 	struct mm_subpage_pool *pool = owner->pool;
-	struct folio *folio = owner_folio(owner);
+	struct folio *folio = owner->folio;
 	unsigned long flags;
 
 	/*
@@ -2133,8 +1848,7 @@ void mm_subpage_set_exclusive(struct mm_subpage *subpage)
 	struct mm_subpage_pool *pool = subpage->owner->pool;
 	unsigned long flags;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(subpage->owner)),
-			owner_folio(subpage->owner));
+	VM_BUG_ON_FOLIO(!folio_test_locked(subpage->owner->folio), subpage->owner->folio);
 	spin_lock_irqsave(&pool->lock, flags);
 	VM_BUG_ON(atomic_read(&subpage->mapcount) > 1 || !refcount_read(&subpage->refs));
 	WRITE_ONCE(subpage->exclusive, true);
@@ -2152,8 +1866,7 @@ static bool subpage_try_reuse(struct mm_subpage *subpage, unsigned int reference
 	unsigned long flags;
 	bool reusable;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(subpage->owner)),
-			owner_folio(subpage->owner));
+	VM_BUG_ON_FOLIO(!folio_test_locked(subpage->owner->folio), subpage->owner->folio);
 	spin_lock_irqsave(&pool->lock, flags);
 	reusable = atomic_read(&subpage->mapcount) == 1 &&
 		refcount_read(&subpage->refs) == references && !subpage->pins;
@@ -2222,8 +1935,7 @@ bool mm_subpage_mark_lazyfree(struct mm_subpage *subpage)
 	unsigned long flags;
 	bool eligible;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(owner_folio(subpage->owner)),
-			owner_folio(subpage->owner));
+	VM_BUG_ON_FOLIO(!folio_test_locked(subpage->owner->folio), subpage->owner->folio);
 	spin_lock_irqsave(&pool->lock, flags);
 	eligible = atomic_read(&subpage->mapcount) == 1 &&
 		refcount_read(&subpage->refs) == 2 && !subpage->pins;
@@ -2235,40 +1947,21 @@ bool mm_subpage_mark_lazyfree(struct mm_subpage *subpage)
 
 bool mm_subpage_all_lazyfree(struct mm_subpage *subpage)
 {
-	struct folio *folio = owner_folio(subpage->owner);
-	unsigned int k, nr, i;
+	struct mm_subpage_owner *owner = subpage->owner;
+	unsigned long flags;
+	unsigned int i;
 	bool all = true;
 
-	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
-	nr = folio_nr_pages(folio);
-	for (k = 0; k < nr; k++) {
-		struct page_ext *ext = subpage_ext_get(folio_page(folio, k));
-		struct mm_subpage_ext *subext;
-		struct mm_subpage_owner *owner;
-		unsigned long flags;
-
-		if (!ext)
+	spin_lock_irqsave(&owner->pool->lock, flags);
+	for (i = 0; i < SUBPAGES_PER_FOLIO; i++) {
+		if (!(owner->used & BIT(i)))
 			continue;
-		subext = page_ext_data(ext, &mm_subpage_ext_ops);
-		owner = rcu_dereference(subext->owner);
-		if (owner) {
-			spin_lock_irqsave(&owner->pool->lock, flags);
-			if (!owner->detached) {
-				for (i = 0; i < (PAGE_SIZE >> owner->shift); i++) {
-					if (!(owner->used & BIT(i)))
-						continue;
-					if (!READ_ONCE(owner->slots[i].lazyfree)) {
-						all = false;
-						break;
-					}
-				}
-			}
-			spin_unlock_irqrestore(&owner->pool->lock, flags);
-		}
-		page_ext_put(ext);
-		if (!all)
+		if (!READ_ONCE(owner->slots[i].lazyfree)) {
+			all = false;
 			break;
+		}
 	}
+	spin_unlock_irqrestore(&owner->pool->lock, flags);
 	return all;
 }
 
@@ -2289,7 +1982,6 @@ bool mm_subpage_discardable(struct mm_subpage *subpage)
 int mm_subpage_pin(struct mm_subpage *subpage)
 {
 	struct mm_subpage_owner *owner = subpage->owner;
-	struct folio *folio = owner_folio(owner);
 	unsigned long flags;
 	int ret = -EAGAIN;
 
@@ -2297,7 +1989,7 @@ int mm_subpage_pin(struct mm_subpage *subpage)
 	if (!owner->anon_root || owner->migrating || !subpage->exclusive ||
 	    !atomic_read(&subpage->mapcount))
 		goto out;
-	ret = try_grab_folio(folio, 1, FOLL_PIN);
+	ret = try_grab_folio(owner->folio, 1, FOLL_PIN);
 	if (ret)
 		goto out;
 	mm_subpage_get(subpage);
@@ -2310,14 +2002,13 @@ out:
 void mm_subpage_unpin(struct mm_subpage *subpage)
 {
 	struct mm_subpage_owner *owner = subpage->owner;
-	struct folio *folio = owner_folio(owner);
 	unsigned long flags;
 
 	spin_lock_irqsave(&owner->pool->lock, flags);
 	VM_BUG_ON(!subpage->pins || !subpage->exclusive);
 	subpage->pins--;
 	spin_unlock_irqrestore(&owner->pool->lock, flags);
-	unpin_folio(folio);
+	unpin_folio(owner->folio);
 	mm_subpage_put(subpage);
 }
 
@@ -2333,12 +2024,7 @@ int mm_subpage_mapcount(const struct mm_subpage *subpage)
 
 struct folio *mm_subpage_folio(const struct mm_subpage *subpage)
 {
-	return owner_folio(subpage->owner);
-}
-
-struct page *mm_subpage_page(const struct mm_subpage *subpage)
-{
-	return subpage->owner->page;
+	return subpage->owner->folio;
 }
 
 unsigned int mm_subpage_shift(const struct mm_subpage *subpage)
@@ -2358,7 +2044,7 @@ unsigned int mm_subpage_offset(const struct mm_subpage *subpage)
 
 phys_addr_t mm_subpage_phys(const struct mm_subpage *subpage)
 {
-	return page_to_phys(subpage->owner->page) + mm_subpage_offset(subpage);
+	return PFN_PHYS(folio_pfn(subpage->owner->folio)) + mm_subpage_offset(subpage);
 }
 
 /*
@@ -2501,7 +2187,7 @@ int mm_subpage_refs_add(struct mm_subpage_refs **refsp, struct page *page,
 	int ret = 0;
 	bool found = false;
 
-	if (!len || !folio_test_anon(page_folio(page)))
+	if (!len || folio_order(page_folio(page)) || !folio_test_anon(page_folio(page)))
 		return 0;
 	if (offset >= PAGE_SIZE || len > PAGE_SIZE - offset)
 		return -EINVAL;

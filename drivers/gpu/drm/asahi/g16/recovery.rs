@@ -18,7 +18,6 @@ use kernel::{
     time::{ClockSource, Monotonic},
 };
 
-use crate::g17::status::VmStatus;
 use logic::{RecoveryAction, Retirement, SnapshotEntry};
 
 use super::job::{Completions, Job};
@@ -52,7 +51,6 @@ pub(crate) fn push_completion(done: &mut Completions, job: &Arc<Job>, result: Re
 }
 
 const _: () = assert!(logic::RETIRED_COMPUTE_PIPES == super::hw::sizes::COMPUTE_PIPES);
-const _: () = assert!(logic::RETIRED_RENDER_PAIRS == super::hw::sizes::RENDER_PAIRS);
 
 pub(crate) struct Recovery {
     /// Render host deadlines, ordinary and long-job ([`logic::Deadlines`]).
@@ -435,37 +433,13 @@ impl Firmware {
 
     /// Resolve the snapshot while the firmware is stopped. A missing retained
     /// owner prevents acknowledgement: its failure cannot safely be attributed.
-    ///
-    /// Returns `true` when every guilty VM found by the snapshot or latched fault
-    /// ASID accepted the restart within its per-VM restart budget
-    /// ([`VmStatus::charge_restart`]). Unattributed restarts and VMs over budget
-    /// return `false` so the caller counts them against the device-wide storm window.
     fn mark_recovery(
         &mut self,
-        stage: [u32; super::hw::sizes::STAGES],
+        stage: [u32; 2 + super::hw::sizes::COMPUTE_PIPES],
         event: u32,
         asid: Option<u32>,
-    ) -> Result<bool> {
+    ) -> Result {
         let data = self.init.firmware_data();
-        let mut guilty: [Option<Arc<VmStatus>>; super::hw::sizes::FLIGHTS] =
-            [const { None }; super::hw::sizes::FLIGHTS];
-        let mut guilty_count = 0usize;
-        let mut overflow = false;
-        let mut push_guilty = |status: Arc<VmStatus>| {
-            if guilty[..guilty_count]
-                .iter()
-                .flatten()
-                .any(|known| Arc::ptr_eq(known, &status))
-            {
-                return;
-            }
-            if let Some(slot) = guilty.get_mut(guilty_count) {
-                *slot = Some(status);
-                guilty_count += 1;
-            } else {
-                overflow = true;
-            }
-        };
         for i in 0..data.snapshot_entries {
             let offset = data.snapshot + i * 8;
             let flags = self.firmware_r32(offset)?;
@@ -473,33 +447,9 @@ impl Firmware {
             let Some(entry) = SnapshotEntry::decode(flags, target) else {
                 break;
             };
-            if let Some(status) =
-                self.recovery_prepare(entry.flags, entry.event, entry.target, stage)?
-            {
-                push_guilty(status);
-            }
+            self.recovery_prepare(entry.flags, entry.event, entry.target, stage)?;
         }
-        self.recovery_prepare_suspects(stage, event, asid, &mut push_guilty)?;
-        // Poison each guilty VM before releasing the firmware from phase 1 so it
-        // publishes nothing new, then charge the restart against its in-flight work.
-        let charged = !overflow
-            && logic::charge_guilty(&guilty[..guilty_count], |slot| {
-                let Some(status) = slot.as_ref() else {
-                    return false;
-                };
-                status.note_recovery_guilty();
-                status.record(EIO);
-                let held = self
-                    .engine
-                    .flights
-                    .iter()
-                    .filter(|f| Arc::ptr_eq(&f.job.vm.status, status))
-                    .fold(0u32, |acc, f| {
-                        acc.saturating_add(f.renders.saturating_add(f.computes).max(1))
-                    });
-                status.charge_restart(held)
-            });
-        Ok(charged)
+        self.recovery_prepare_suspects(stage, event, asid)
     }
 
     /// Decodes and logs every non-zero fault bank captured while firmware is halted in phase 1,
@@ -590,25 +540,18 @@ impl Firmware {
                 // Which side stalled, and whether tiling or fragment work was left behind.
                 let stage = self
                     .recovery_snapshot()
-                    .unwrap_or([0; super::hw::sizes::STAGES]);
+                    .unwrap_or([0; 2 + super::hw::sizes::COMPUTE_PIPES]);
                 dev_err!(
                     self.dev(),
-                    "M4 GPU recovery exceeded 1000 ms: {} (phase {}, {} flights)\n",
+                    "M4 GPU recovery exceeded 1000 ms: {} (phase {}, TA {:#x}/{:#x}, FS {:#x}/{:#x}, {} flights)\n",
                     logic::Stall::of(last_phase, answered).describe(),
                     last_phase,
+                    stage[0],
+                    self.engine.ta_target,
+                    stage[1],
+                    self.engine.fs_target,
                     self.engine.flights.len()
                 );
-                for pair in 0..super::hw::sizes::RENDER_PAIRS {
-                    dev_err!(
-                        self.dev(),
-                        "M4 GPU recovery: render pair {} TA {:#x}/{:#x}, FS {:#x}/{:#x}\n",
-                        pair,
-                        stage[super::hw::sizes::render_stage(pair, 0)],
-                        self.engine.ta_target[pair],
-                        stage[super::hw::sizes::render_stage(pair, 1)],
-                        self.engine.fs_target[pair]
-                    );
-                }
                 return Err(ETIMEDOUT);
             }
             let phase = self.firmware_r32(self.init.firmware_data().phase)?;
@@ -628,6 +571,14 @@ impl Firmware {
                         poll_sleep();
                         continue;
                     }
+                    if !logic::admit(
+                        now,
+                        &mut self.recovery.window_ns,
+                        &mut self.recovery.window_count,
+                    ) {
+                        dev_err!(self.dev(), "M4 GPU recovery storm: fail-stop\n");
+                        return Err(EIO);
+                    }
                     generation = current_generation;
                     let event = if have_event {
                         let event = self.events.last_error.ok_or(super::boot::eproto())?;
@@ -646,7 +597,6 @@ impl Firmware {
                     // writes the fault-bank selector so it must not run against active FW).
                     self.pools.invalidate();
                     self.slots.invalidate_scrub();
-                    self.slots.restart_compute_uma();
                     self.events.grow.clear();
                     let stage = self.recovery_snapshot()?;
                     // Powered down, the GPU holds no fault to read.
@@ -658,16 +608,7 @@ impl Firmware {
                         .and_then(super::regs::FaultScan::first_latched)
                         .map(|fault| ((fault.status >> 17) & 0x3f) as u32)
                         .filter(|asid| *asid >= 1);
-                    let charged = self.mark_recovery(stage, event, asid)?;
-                    if !logic::admit_restart(
-                        charged,
-                        now,
-                        &mut self.recovery.window_ns,
-                        &mut self.recovery.window_count,
-                    ) {
-                        dev_err!(self.dev(), "M4 GPU recovery storm: fail-stop\n");
-                        return Err(EIO);
-                    }
+                    self.mark_recovery(stage, event, asid)?;
                     // Snapshot reads and all TPC repairs precede acknowledgement.
                     barrier();
                     self.firmware_w32(self.init.firmware_data().phase, 2)?;

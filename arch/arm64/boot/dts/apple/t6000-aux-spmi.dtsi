@@ -119,16 +119,6 @@
 	};
 };
 
-/*
- * NFC controller (Stockholm): identified once, then kept off. VEN is SMC
- * GPIO gP0f with output template 0x00800000, from the function-enable
- * property of /arm-io/aop-spmi1/stockholm-spmi/stockholm across all
- * T600x boards, the same line and template as on the J413.
- */
-&smc_gpio {
-	apple,output-templates = <0xf 0x00800000>;
-};
-
 &aop_spmi1 {
 	reg = <0x2 0x9382d300 0x0 0x100>,
 	      <0x2 0x9382ce00 0x0 0x100>,
@@ -137,8 +127,6 @@
 	interrupts = <AIC_IRQ 0 613 IRQ_TYPE_LEVEL_HIGH>;
 	interrupt-controller;
 	#interrupt-cells = <2>;
-	status = "okay";
-
 	stockholm: nfc@c {
 		compatible = "apple,t6000-stockholm-spmi", "apple,stockholm-spmi";
 		reg = <0xc SPMI_USID>;
@@ -150,9 +138,6 @@
 			     <164 IRQ_TYPE_NONE>,
 			     <165 IRQ_TYPE_NONE>,
 			     <166 IRQ_TYPE_NONE>;
-		interrupt-names = "event0", "event1", "event2", "error",
-				  "event4", "host-wake", "data-ready";
-		enable-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
-		status = "okay";
+		status = "disabled";
 	};
 };

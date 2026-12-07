@@ -17,14 +17,15 @@
 #include <linux/types.h>
 
 /**
- * struct apple_tunable - Apple Silicon hardware tunable sequence
- * @sz: Number of [offset, mask, value] tuples stored in @values.
- * @values: [offset, mask, value] array.
+ * Struct to store an Apple Silicon hardware tunable.
  *
- * Each tunable is a list with each entry containing an offset into the MMIO
+ * Each tunable is a list with each entry containing a offset into the MMIO
  * region, a mask of bits to be cleared and a set of bits to be set. These
  * tunables are passed along by the previous boot stages and vary from device
  * to device such that they cannot be hardcoded in the individual drivers.
+ *
+ * @param sz Number of [offset, mask, value] tuples stored in values.
+ * @param values [offset, mask, value] array.
  */
 struct apple_tunable {
 	size_t sz;
@@ -36,14 +37,14 @@ struct apple_tunable {
 };
 
 /**
- * devm_apple_tunable_parse() - Parse an array of hardware tunables from DT
- * @dev: Device used for devm_kzalloc() internally.
- * @np: Device tree node which contains the tunable array.
- * @name: Name of the device tree property which contains the tunables.
- * @res: Resource to which the tunables will be applied, used for bounds checking.
+ * Parse an array of hardware tunables from the device tree.
  *
- * Return: devres-allocated struct apple_tunable on success, or an ERR_PTR() on
- * failure.
+ * @dev: Device node used for devm_kzalloc internally.
+ * @np: Device node which contains the tunable array.
+ * @name: Name of the device tree property which contains the tunables.
+ * @res: Resource to which the tunables will be applied, used for bound checking
+ *
+ * @return: devres allocated struct on success or PTR_ERR on failure.
  */
 struct apple_tunable *devm_apple_tunable_parse(struct device *dev,
 					       struct device_node *np,
@@ -51,9 +52,10 @@ struct apple_tunable *devm_apple_tunable_parse(struct device *dev,
 					       struct resource *res);
 
 /**
- * apple_tunable_apply() - Apply a previously loaded hardware tunable
- * @regs: MMIO base to which the tunable will be applied.
- * @tunable: Pointer to the tunable.
+ * Apply a previously loaded hardware tunable.
+ *
+ * @param regs: MMIO to which the tunable will be applied.
+ * @param tunable: Pointer to the tunable.
  */
 void apple_tunable_apply(void __iomem *regs, struct apple_tunable *tunable);
 

@@ -41,7 +41,7 @@ MUTATIONS = {
         ''),
     'drop-ineligible-restore': (
         MOD,
-        '            if let Some(budget) = self.governor.restore_capped(cap) {\n'
+        '            if let Some(budget) = self.governor.restore() {\n'
         '                self.publish_budget(budget);\n'
         '            }\n',
         ''),
@@ -150,12 +150,7 @@ impl Init {
     }
 }
 
-/// The CLPC's low-power GPU power cap (0: none).
-pub struct Port { pub cap: AtomicU32 }
-impl Port { fn power_cap_mw(&self) -> u32 { self.cap.load(Ordering::Relaxed) } }
-
 pub struct Firmware {
-    pub port: Port,
     pub primary: Coprocessor,
     pub effort: Effort,
     pub governor: thermal::Governor,
@@ -205,7 +200,6 @@ mod tests {
             governor_activity_ns: AtomicU64::new(0), crashed: AtomicBool::new(false),
         });
         let firmware = Firmware {
-            port: Port { cap: AtomicU32::new(0) },
             primary: Coprocessor { running: true, state: Arc::new(RoleState { shared }) },
             effort: Effort { applied: 0 },
             governor: thermal::Governor::new(),
@@ -332,8 +326,6 @@ def build(mutation, old_ref):
     if mutation:
         path, old, new = MUTATIONS[mutation]
         assert path == MOD
-        if old not in mod:  # sources from before the low-power cap
-            old = old.replace('restore_capped(cap)', 'restore()')
         assert mod.count(old) == 1, f'mutation {mutation} does not apply'
         mod = mod.replace(old, new)
     consts = re.findall(r'^(?:pub\([a-z]+\) )?const [A-Z0-9_]+: (?:u32|u64|i32|i64|usize) = [^;]+;$',

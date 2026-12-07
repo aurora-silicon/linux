@@ -38,6 +38,7 @@
 		usb4-2-nhi = &usb4_2_nhi;
 		usb4-3-acio = &usb4_3_acio;
 		usb4-3-nhi = &usb4_3_nhi;
+#if defined(APPLE_T600X_NON_ULTRA) || defined(APPLE_T602X_NON_ULTRA)
 		usb4-0-pcie-adapter = &usb4_0_acio;
 		usb4-0-pcie = &apciec0;
 		usb4-1-pcie-adapter = &usb4_1_acio;
@@ -46,6 +47,7 @@
 		usb4-2-pcie = &apciec2;
 		usb4-3-pcie-adapter = &usb4_3_acio;
 		usb4-3-pcie = &apciec3;
+#endif
 		wifi0 = &wifi0;
 
 		usb4_0_rc = &usb4_0_acio;
@@ -204,9 +206,6 @@
 	apple,always-on;
 };
 
-#endif
-
-/* The die-0 routers' PCIe tunnels (t600x-pciec.dtsi), on the Ultra too */
 &usb4_0_acio {
 	apple,pcie-tunnel = <&usb4_0_pcie_tunnel>;
 };
@@ -222,6 +221,7 @@
 &usb4_3_acio {
 	apple,pcie-tunnel = <&usb4_3_pcie_tunnel>;
 };
+#endif
 
 /* remove once m1n1 enables sio nodes after setup */
 &sio {
@@ -610,11 +610,8 @@
 / {
 	sound: sound {
 		/* compatible is set per machine */
-		#address-cells = <1>;
-		#size-cells = <0>;
 
 		dai-link@0 {
-			reg = <0>;
 			link-name = "Speaker";
 
 			cpu {
@@ -626,7 +623,6 @@
 		};
 
 		dai-link@1 {
-			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {

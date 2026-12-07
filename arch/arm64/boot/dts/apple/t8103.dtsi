@@ -206,7 +206,6 @@
 
 	ecluster_opp: opp-table-0 {
 		compatible = "operating-points-v2";
-		opp-shared;
 
 		opp01 {
 			opp-hz = /bits/ 64 <600000000>;
@@ -242,7 +241,6 @@
 
 	pcluster_opp: opp-table-1 {
 		compatible = "operating-points-v2";
-		opp-shared;
 
 		opp01 {
 			opp-hz = /bits/ 64 <600000000>;
@@ -666,7 +664,6 @@
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 0 0x0 0x0 0x0 0xfc000000>;
-			apple,hdcp-channels = <4>;
 
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2",
 				"disp-3", "disp-4";
@@ -1090,14 +1087,6 @@
 			#clock-cells = <1>;
 		};
 
-		pmgr_misc: power-management@23b058000 {
-			compatible = "apple,t8103-pmgr-misc";
-			reg = <0x2 0x3b058000 0x0 0x400>,
-			      <0x2 0x3b05c000 0x0 0x400>,
-			      <0x2 0x3b060000 0x0 0x400>;
-			reg-names = "fabric-ps", "dcs-ps", "disp-ps";
-		};
-
 		aic: interrupt-controller@23b100000 {
 			compatible = "apple,t8103-aic", "apple,aic";
 			#interrupt-cells = <3>;
@@ -1370,8 +1359,6 @@
 				<0x2 0x3fe00000 0x0 0x100000>;
 			reg-names = "smc", "sram";
 			mboxes = <&smc_mbox>;
-			/* Told of a deep sleep last, after SEP and the other coprocessors stop. */
-			apple,sleep-late-notice;
 
 			smc_gpio: gpio {
 				compatible = "apple,smc-gpio";
@@ -1507,6 +1494,7 @@
 			interrupt-names = "send-empty", "send-not-empty",
 				"recv-empty", "recv-not-empty";
 			#mbox-cells = <0>;
+			status = "disabled";
 		};
 
 		aop_dart: iommu@24a808000 {
@@ -1515,6 +1503,7 @@
 			#iommu-cells = <1>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 300 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
 		};
 
 		aop_admac: dma-controller@24a980000 {
@@ -1527,6 +1516,7 @@
 					      <&aic AIC_IRQ 321 IRQ_TYPE_LEVEL_HIGH>,
 					      <0>;
 			iommus = <&aop_dart 7>;
+			status = "disabled";
 		};
 
 		aop: aop@24ac00000 {
@@ -1536,6 +1526,8 @@
 			mboxes = <&aop_mbox>;
 			mbox-names = "mbox";
 			iommus = <&aop_dart 0>;
+
+			status = "disabled";
 
 			aop_audio: audio {
 				compatible = "apple,t8103-aop-audio", "apple,aop-audio";
@@ -1566,7 +1558,6 @@
 				<0x2 0x69100000 0x0 0x10000>;
 			reg-names = "code", "sram", "mbox", "ctrl";
 			iommus = <&avd_dart 0>;
-			dma-coherent;
 		};
 
 		avd_dart: iommu@269010000 {
@@ -1666,7 +1657,6 @@
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 0 0x0 0x0 0x0 0xfc000000>;
-			apple,hdcp-channels = <5 6>;
 			phandle = <&dcpext>;
 
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2",
@@ -1961,7 +1951,6 @@
 
 			orientation-switch;
 			mode-switch;
-			apple,idle-power-off;
 			power-domains = <&ps_atc0_usb>;
 		};
 
@@ -2195,7 +2184,6 @@
 
 			orientation-switch;
 			mode-switch;
-			apple,idle-power-off;
 			power-domains = <&ps_atc1_usb>;
 		};
 
