@@ -2590,7 +2590,7 @@ impl Pair {
             .active
             .iter()
             .filter(|active| active.outer_published)
-            .find(|active| (active.ticket.ordinal.wrapping_add(1) as u32) & 0xff_ffff == sequence)
+            .find(|active| record_sequence(active.ticket.ordinal) == sequence)
         {
             if active.stamps_owed {
                 return recovery::Interrupted::None;
@@ -2641,15 +2641,16 @@ impl Pair {
         Some(observation::snapshot(&self.memory, ordinal).ok()?.pass[0] != 0)
     }
 
-    /// Whether the oldest published unretired group that was not already discarded or blamed by an
-    /// earlier recovery has neither its tiler start nor its fragment end written (or all such
-    /// fresh groups have already completed both stages).
+    /// The state of the oldest published unretired group that was not already discarded or blamed
+    /// by an earlier recovery: started, unstarted (neither its tiler start nor its fragment end
+    /// written, with the sequence recovery records name it by), or every such fresh group
+    /// finished both stages.
     ///
     /// Groups an earlier recovery interrupted or blamed are skipped, matching [`Self::running`]: a
     /// restart drops started groups so their pass records stay half-written without anything
     /// running. When no fresh group exists at all, returns `None` so single-group repeat hangs keep
     /// their existing repeat-blame protection.
-    pub(crate) fn front_untouched(&self) -> Option<bool> {
+    pub(crate) fn front_untouched(&self) -> Option<Front> {
         front_untouched_from(
             self.active
                 .iter()
@@ -2661,7 +2662,7 @@ impl Pair {
                         .then(|| observation::snapshot(&self.memory, active.ticket.ordinal).ok())
                         .flatten()
                         .map(|snapshot| snapshot.pass);
-                    (prior, pass)
+                    (prior, pass, record_sequence(active.ticket.ordinal))
                 }),
         )
     }
@@ -4845,15 +4846,33 @@ mod ta_notify_tests {
     }
 }
 
+/// The state [`Pair::front_untouched`] reads for a pair's oldest fresh group.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Front {
+    /// Its tiler start or fragment end is written.
+    Started,
+    /// Neither is written; the group's sequence ([`record_sequence`]). On G17P both pass stamps
+    /// are written when the vertex stage completes, so a group whose vertex stage hangs reads so.
+    Unstarted(u32),
+    /// Every fresh group finished both stages.
+    Finished,
+}
+
+/// The sequence a recovery record's stamp names a group by (`stamp >> 8`): its ordinal plus one,
+/// 24 bits, as [`Pair::note_interrupted`] matches it.
+fn record_sequence(ordinal: u64) -> u32 {
+    (ordinal.wrapping_add(1) as u32) & 0xff_ffff
+}
+
 /// Shared decision for [`Pair::front_untouched`]: skips groups already interrupted or blamed in an
 /// earlier recovery, skips fresh groups that completed both tiler and fragment stages, and returns
-/// whether the oldest remaining fresh group is untouched (`[0, 0]`). Returns `None` when no fresh
-/// group exists or an observation snapshot is unavailable.
+/// the state of the oldest remaining fresh group, given as (prior, pass record, sequence).
+/// Returns `None` when no fresh group exists or an observation snapshot is unavailable.
 fn front_untouched_from(
-    entries: impl IntoIterator<Item = (bool, Option<[u64; 2]>)>,
-) -> Option<bool> {
+    entries: impl IntoIterator<Item = (bool, Option<[u64; 2]>, u32)>,
+) -> Option<Front> {
     let mut saw_fresh = false;
-    for (prior, pass) in entries {
+    for (prior, pass, sequence) in entries {
         if prior {
             continue;
         }
@@ -4862,9 +4881,9 @@ fn front_untouched_from(
         if pass[0] != 0 && pass[1] != 0 {
             continue;
         }
-        return Some(pass == [0, 0]);
+        return Some(if pass == [0, 0] { Front::Unstarted(sequence) } else { Front::Started });
     }
-    saw_fresh.then_some(true)
+    saw_fresh.then_some(Front::Finished)
 }
 
 /// Shared index selector for [`Pair::oldest_unblamed_packet`].
@@ -4888,22 +4907,22 @@ mod front_untouched_tests {
         // Bystander whose head group was discarded/blamed with a half-written pass record while
         // its queued successors never started.
         assert_eq!(
-            front_untouched_from([(true, Some([100, 0])), (false, Some([0, 0]))]),
-            Some(true),
+            front_untouched_from([(true, Some([100, 0]), 1), (false, Some([0, 0]), 2)]),
+            Some(Front::Unstarted(2)),
         );
         // Successor already finished both tiler and fragment stages.
         assert_eq!(
-            front_untouched_from([(true, Some([100, 0])), (false, Some([200, 201]))]),
-            Some(true),
+            front_untouched_from([(true, Some([100, 0]), 1), (false, Some([200, 201]), 2)]),
+            Some(Front::Finished),
         );
         // Finished fresh group followed by an untouched successor.
         assert_eq!(
             front_untouched_from([
-                (true, Some([100, 0])),
-                (false, Some([200, 201])),
-                (false, Some([0, 0])),
+                (true, Some([100, 0]), 1),
+                (false, Some([200, 201]), 2),
+                (false, Some([0, 0]), 3),
             ]),
-            Some(true),
+            Some(Front::Unstarted(3)),
         );
     }
 
@@ -4911,18 +4930,36 @@ mod front_untouched_tests {
     fn started_fresh_successor_or_only_prior_group_is_not_untouched() {
         // Genuine multi-group hanger: group 0 was blamed, group 1 started and hung.
         assert_eq!(
-            front_untouched_from([(true, Some([100, 0])), (false, Some([200, 0]))]),
-            Some(false),
+            front_untouched_from([(true, Some([100, 0]), 1), (false, Some([200, 0]), 2)]),
+            Some(Front::Started),
         );
         // Single-group hanger: only group is already interrupted/blamed -> preserve repeat blame.
-        assert_eq!(front_untouched_from([(true, Some([100, 0]))]), None);
+        assert_eq!(front_untouched_from([(true, Some([100, 0]), 1)]), None);
         // Missing observation snapshot on a fresh group yields None.
-        assert_eq!(front_untouched_from([(true, Some([100, 0])), (false, None)]), None);
+        assert_eq!(front_untouched_from([(true, Some([100, 0]), 1), (false, None, 2)]), None);
         // Fresh queue without prior blame behaves identically to before.
-        assert_eq!(front_untouched_from([(false, Some([0, 0]))]), Some(true));
-        assert_eq!(front_untouched_from([(false, Some([100, 0]))]), Some(false));
-        assert_eq!(front_untouched_from([(false, Some([100, 101]))]), Some(true));
+        assert_eq!(front_untouched_from([(false, Some([0, 0]), 1)]), Some(Front::Unstarted(1)));
+        assert_eq!(front_untouched_from([(false, Some([100, 0]), 1)]), Some(Front::Started));
+        assert_eq!(front_untouched_from([(false, Some([100, 101]), 1)]), Some(Front::Finished));
         assert_eq!(front_untouched_from([]), None);
+    }
+
+    #[test]
+    fn a_render_hung_in_its_vertex_stage_is_named_by_its_sequence() {
+        // 2026-12-06 23:17:11 UTC (m4.255, run21): q36's ordinal 25325 finished both stages and
+        // 25326 read [0, 0]. The firmware's guilty record named sequence 0x62ef = 25327, the
+        // ordinal plus one: 25326, whose vertex stage had not completed.
+        assert_eq!(record_sequence(25326), 0x62ef);
+        assert_eq!(
+            front_untouched_from([
+                (false, Some([207391476540, 207391477654]), record_sequence(25325)),
+                (false, Some([0, 0]), record_sequence(25326)),
+                (false, Some([0, 0]), record_sequence(25327)),
+            ]),
+            Some(Front::Unstarted(0x62ef)),
+        );
+        // Sequences wrap at 24 bits, as recovery stamps do.
+        assert_eq!(record_sequence(0xff_ffff), 0);
     }
 
     #[test]
