@@ -34,9 +34,10 @@ MUTATIONS = {
     # Release an output that drives no display.
     "ignore-connected": ("dcp->active_typec_route ||\n\t    !READ_ONCE(dcp->dptxport[0].connected))",
                          "dcp->active_typec_route)"),
-    # Mark the output released although the firmware refused the HPD low.
-    "mark-on-error": ("\tif (ret)\n\t\treturn ret;\n\tWRITE_ONCE(dcp->sleep_v27_hdmi, true);",
-                      "\tWRITE_ONCE(dcp->sleep_v27_hdmi, true);\n\tif (ret)\n\t\treturn ret;"),
+    # Leave the output unmarked when the firmware refused the HPD low (the desktop was told
+    # of the unplug already: nothing would connect the attached display again).
+    "no-mark-on-error": ("\tWRITE_ONCE(dcp->sleep_v27_hdmi, true);\n\treturn ret ?: 1;",
+                         "\tif (ret)\n\t\treturn ret;\n\tWRITE_ONCE(dcp->sleep_v27_hdmi, true);\n\treturn 1;"),
     # Release outside the fabric lock.
     "no-fabric-lock": ("\tguard(mutex)(&dcp_typec_fabric_lock);\n\tif (!dcp->fixed_phy", "\tif (!dcp->fixed_phy"),
     # Never connect the released display again.
@@ -77,6 +78,7 @@ struct platform_device { struct device dev; };
 struct phy { int unused; };
 struct gpio_desc { int level; };
 struct dptx_port { bool connected; };
+static bool announced_disconnected;
 struct apple_dcp_typec_route { int unused; };
 struct apple_dcp {
 	struct device *dev;
@@ -97,6 +99,8 @@ static int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 	disconnects++;
 	locked_at_disconnect = dcp_typec_fabric_lock;
 	now += 7;
+	/* As dcp_dptx_drop_oob(): the desktop hears of it before the firmware's HPD low. */
+	announced_disconnected = true;
 	if (disconnect_ret)
 		return disconnect_ret;
 	the_dcp->dptxport[port].connected = false;
@@ -113,8 +117,10 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	(void)poweroff_unplugged;
 	reconnects++;
 	reconnect_at = ++order;
-	if (dcp->hdmi_hpd->level)
+	if (dcp->hdmi_hpd->level) {
 		dcp->dptxport[0].connected = true;
+		announced_disconnected = false;
+	}
 }
 @@FUNCS@@
 int main(void)
@@ -129,7 +135,7 @@ int main(void)
 
 #define RESET() do { d = (struct apple_dcp){ .dev = &dev, .fixed_phy = &phy, .hdmi_hpd = &hpd }; \
 	d.dptxport[0].connected = true; hpd.level = 1; the_dcp = &d; disconnects = reinits = reconnects = 0; \
-	disconnect_ret = 0; order = reinit_at = reconnect_at = 0; locked_at_disconnect = false; \
+	disconnect_ret = 0; announced_disconnected = false; order = reinit_at = reconnect_at = 0; locked_at_disconnect = false; \
 	ms[0] = ms[1] = -1; } while (0)
 #define CHECK(name, cond) do { if (!(cond)) { printf("FAIL line %d %s\n", __LINE__, name); fail++; } \
 	else printf("ok %s\n", name); } while (0)
@@ -153,13 +159,17 @@ int main(void)
 	CHECK("no hdmi hpd", ret == 0 && disconnects == 0 && !d.sleep_v27_hdmi);
 	/* The firmware refuses the HPD low: the error refuses the sleep, nothing marked. */
 	RESET(); disconnect_ret = -16; ret = dcp_fabric_hdmi_sleep_release(&d, ms);
-	CHECK("refused HPD low returned", ret == -16 && !d.sleep_v27_hdmi);
+	CHECK("refused HPD low returned, release marked", ret == -16 && d.sleep_v27_hdmi);
+	/* ... and the refusal's unwind connects the attached display again. */
+	ret = dcp_v27_hdmi_replug(&d, false);
+	CHECK("refused HPD low: display connected again", ret == 1 && reconnects == 1 &&
+	      d.dptxport[0].connected && !announced_disconnected && !d.sleep_v27_hdmi);
 
 	/* The sleep's end: set up again, then connected from the HPD level, mark cleared. */
 	RESET(); dcp_fabric_hdmi_sleep_release(&d, ms); ret = dcp_v27_hdmi_replug(&d, false);
 	CHECK("replug reports the release", ret == 1);
 	CHECK("output set up before the connect", reinits == 1 && reconnects == 1 && reinit_at < reconnect_at);
-	CHECK("display connected again", d.dptxport[0].connected);
+	CHECK("display connected again", d.dptxport[0].connected && !announced_disconnected);
 	CHECK("mark cleared", !d.sleep_v27_hdmi);
 	/* Unplugged during the sleep: still asked, the HPD decides (reported gone). */
 	RESET(); dcp_fabric_hdmi_sleep_release(&d, ms); hpd.level = 0; ret = dcp_v27_hdmi_replug(&d, false);
