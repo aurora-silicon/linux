@@ -1369,5 +1369,6 @@
 };
 
 #include "t8152-j873-usb4.dtsi"
+#include "t8152-j804-dcpext.dtsi"
 
 /* Unexposed chassis port instances remain described and disabled. */
