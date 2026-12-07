@@ -97,8 +97,16 @@ gp100_therm_fan_sense(struct nvkm_therm *therm)
 	u32 ctrl = nvkm_rd32(device, 0x00e720);
 	u32 tach;
 
-	if (ctrl == 0xffffffff || !(ctrl & 0x00000001))
+	if (ctrl == 0xffffffff)
 		return -ENODEV;
+
+	/*
+	 * On Pascal boards where PMGR 0x00e720 is Level-0 write-protected
+	 * and left disabled by firmware, fall back to GPIO edge timing on
+	 * DCB_GPIO_FAN_SENSE rather than hiding fan1_input.
+	 */
+	if (!(ctrl & 0x00000001))
+		return -EOPNOTSUPP;
 
 	tach = nvkm_rd32(device, 0x00e728);
 	if (tach == 0xffffffff)
@@ -113,6 +121,9 @@ gp100_therm_init(struct nvkm_therm *therm)
 	struct nvkm_device *device = therm->subdev.device;
 
 	if (!therm->fan || therm->fan->tach.func == DCB_GPIO_UNUSED)
+		return;
+
+	if (nvkm_rd32(device, 0x00e720) & 0x00000001)
 		return;
 
 	/* Enable hardware tachometer without disturbing PMU/VBIOS fan PWM. */

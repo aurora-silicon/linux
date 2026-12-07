@@ -429,11 +429,17 @@ nouveau_fan_read(struct device *dev, u32 attr, int channel, long *val)
 		return -EOPNOTSUPP;
 
 	switch (attr) {
-	case hwmon_fan_input:
+	case hwmon_fan_input: {
+		int ret;
+
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
-		*val = nvkm_therm_fan_sense(therm);
+		ret = nvkm_therm_fan_sense(therm);
+		if (ret < 0)
+			return ret;
+		*val = ret;
 		break;
+	}
 	default:
 		return -EOPNOTSUPP;
 	}
