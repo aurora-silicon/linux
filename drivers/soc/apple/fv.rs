@@ -44,6 +44,28 @@ const FV_PROTECT_NEW_VOLUME: u32 = 5;
 /// `SET_PROTECTION` action that retires a volume's key; sent when the volume
 /// is deleted.
 const FV_PROTECT_RETIRE_VOLUME: u32 = 6;
+/// The protection class of a container's media key.
+const MEDIA_KEY_CLASS: u32 = 14;
+
+/// The class-wrapped key of a `NEW_PFK` reply made for [`MEDIA_KEY_CLASS`]:
+/// version, key, IV key, ephemeral key, two wrapped copies (the second is the
+/// one wrapped for the class), flags with the new-key bit, and the class.
+fn media_key_from_reply(body: &[u8]) -> Option<[u8; WRAPPED_KEY_LEN]> {
+    let mut fields = proto::FieldCursor::new(body);
+    if fields.i32()? != PFK_NEW_VERSION as i32 {
+        return None;
+    }
+    for _ in 0..4 {
+        fields.blob()?;
+    }
+    let wrapped = fields.blob()?;
+    let flags = fields.i32()?;
+    let class = fields.i32()?;
+    if flags & PFK_NEW_KEY_FLAG == 0 || class != MEDIA_KEY_CLASS as i32 {
+        return None;
+    }
+    wrapped.try_into().ok()
+}
 const FV_UNLOAD_CLASS_KEYS: u32 = 0x13;
 const FV_SYSTEM_VOLUME_OPTION: u64 = 4;
 const FV_MAX_VOLUME_MAPS: usize = 32;
@@ -109,6 +131,7 @@ struct KernelOps {
         unsafe extern "C" fn(*mut c_void, *const u8, u32, u64, u16, *mut KernelNewFileKey) -> c_int,
     new_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8, *mut usize) -> c_int,
     retire_volume_key: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
+    new_media_key: unsafe extern "C" fn(*mut c_void, *const u8, *mut u8) -> c_int,
 }
 
 extern "C" {
@@ -125,6 +148,7 @@ static KERNEL_OPS: KernelOps = KernelOps {
     new_file_key: kernel_new_file_key,
     new_volume_key: kernel_new_volume_key,
     retire_volume_key: kernel_retire_volume_key,
+    new_media_key: kernel_new_media_key,
 };
 
 const PFK_VOLUME_PARAMS_PREFIX: [u8; 12] = [
@@ -435,6 +459,51 @@ mod rearm_tests {
         bytes.extend_from_slice(body.as_slice(), GFP_KERNEL).unwrap();
         bytes.resize(bytes.len() + extra, 0, GFP_KERNEL).unwrap();
         bytes
+    }
+
+    fn new_key_reply(lens: [usize; 5], flags: i32, class: i32) -> KVec<u8> {
+        let mut body = image::Body::new();
+        body.put_i32(PFK_NEW_VERSION as i32).unwrap();
+        for (i, len) in lens.into_iter().enumerate() {
+            let mut field = KVec::new();
+            field.resize(len, i as u8 + 1, GFP_KERNEL).unwrap();
+            body.put_blob(&field).unwrap();
+        }
+        body.put_i32(flags).unwrap();
+        body.put_i32(class).unwrap();
+        let mut bytes = KVec::new();
+        bytes
+            .extend_from_slice(body.as_slice(), GFP_KERNEL)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn media_key_is_the_class_wrapped_copy() {
+        // Lengths as the J413 enclave answered: key, IV key, ephemeral, the
+        // two wrapped copies.
+        let body = new_key_reply(
+            [64, 16, 40, 40, 40],
+            PFK_NEW_KEY_FLAG,
+            MEDIA_KEY_CLASS as i32,
+        );
+        let wrapped = media_key_from_reply(&body).unwrap();
+        assert!(wrapped.iter().all(|&b| b == 5));
+    }
+
+    #[test]
+    fn media_key_reply_refuses_bad_shapes() {
+        let ok = [64, 16, 40, 40, 40];
+        assert!(media_key_from_reply(&new_key_reply(ok, 0, MEDIA_KEY_CLASS as i32)).is_none());
+        assert!(media_key_from_reply(&new_key_reply(ok, PFK_NEW_KEY_FLAG, 3)).is_none());
+        assert!(media_key_from_reply(&new_key_reply(
+            [64, 16, 40, 40, 48],
+            PFK_NEW_KEY_FLAG,
+            MEDIA_KEY_CLASS as i32
+        ))
+        .is_none());
+        let body = new_key_reply(ok, PFK_NEW_KEY_FLAG, MEDIA_KEY_CLASS as i32);
+        assert!(media_key_from_reply(&body[..body.len() - 4]).is_none());
     }
 
     #[test]
@@ -894,6 +963,38 @@ impl SepData {
         self.volume_protection(FV_PROTECT_RETIRE_VOLUME, volume_key)
     }
 
+    /// Makes the media key of a new APFS container: a key for the media
+    /// class, wrapped the way the container's media keybag keeps it. The
+    /// enclave answers as for a new file key; the copy wrapped for the class
+    /// is the one the media keybag stores, and unwrapping it for that class
+    /// gives the key back. The unwrapped key in the reply is not kept.
+    pub(crate) fn new_media_key(&self, container_uuid: &[u8; 16]) -> Result<[u8; WRAPPED_KEY_LEN]> {
+        self.fv_ready()?;
+        let out = self
+            .sks_send(self.sks_req_new_key_for_class(container_uuid, MEDIA_KEY_CLASS))
+            .ok_or(EIO)?;
+        if out.reply.status != 0 {
+            let status: i32 = out.reply.status.into();
+            dev_err_ratelimited!(
+                self.dev,
+                "fv: new media key failed with status {}\n",
+                status
+            );
+            return Err(EACCES);
+        }
+        let body = self
+            .sks_report_response(crate::sks::SKS_NEW_PFK_NAME, &out)
+            .ok_or(EMSGSIZE)?;
+        media_key_from_reply(body).ok_or_else(|| {
+            dev_err_ratelimited!(
+                self.dev,
+                "fv: new media key: malformed reply ({} bytes)\n",
+                body.len()
+            );
+            EMSGSIZE
+        })
+    }
+
     fn sks_req_new_rearm_vek(&self, secret: &[u8], kek: &[u8]) -> Result<SksRequest> {
         let body = fv_new_vek_body(secret, kek, &FV_REARM_BINDING)?;
         let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
@@ -1160,6 +1261,11 @@ impl SepData {
         protection_class: u32,
     ) -> Result<SksRequest> {
         let class = Self::pfk_class(protection_class)?;
+        self.sks_req_new_key_for_class(volume_uuid, class)
+    }
+
+    /// `NEW_PFK` for an already-resolved protection class.
+    fn sks_req_new_key_for_class(&self, volume_uuid: &[u8; 16], class: u32) -> Result<SksRequest> {
         let bag_uuid = self.resolve_fv_uuid(volume_uuid);
         let params = Self::pfk_params(&bag_uuid);
         let mut context = [0u8; PFK_FS_CONTEXT_LEN];
@@ -1778,6 +1884,37 @@ unsafe extern "C" fn kernel_retire_volume_key(
         // `record_len` bytes for the duration of the call.
         let record = unsafe { input(record, record_len, RECORD_MAX_LEN)? };
         this.retire_volume_key(record)
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+/// # Safety
+///
+/// Invoked only through the registered `sep_fv_ops` dispatch (which holds the
+/// registration lock): `context` is the pointer passed to `sep_fv_register_v2`
+/// and is still registered; `container_uuid` points to 16 readable bytes; and
+/// `wrapped` is valid for writes of `WRAPPED_KEY_LEN` bytes.
+unsafe extern "C" fn kernel_new_media_key(
+    context: *mut c_void,
+    container_uuid: *const u8,
+    wrapped: *mut u8,
+) -> c_int {
+    let result: Result<()> = (|| {
+        // SAFETY: per this function's contract `context` is the still-registered
+        // `SepData` pointer, alive for the duration of the call.
+        let this = unsafe { sep(context)? };
+        // SAFETY: per this function's contract `container_uuid` points to 16
+        // readable bytes for the duration of the call.
+        let uuid = unsafe { input(container_uuid, 16, 16)? };
+        let uuid: &[u8; 16] = uuid.try_into().map_err(|_| EINVAL)?;
+        if wrapped.is_null() {
+            return Err(EINVAL);
+        }
+        let made = this.new_media_key(uuid)?;
+        // SAFETY: `wrapped` is non-null and valid for writes of
+        // `WRAPPED_KEY_LEN` bytes per this function's contract.
+        unsafe { core::ptr::copy_nonoverlapping(made.as_ptr(), wrapped, WRAPPED_KEY_LEN) };
+        Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }

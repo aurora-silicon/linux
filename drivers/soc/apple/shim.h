@@ -122,6 +122,8 @@ struct sep_fv_ops {
 			      u8 *record, size_t *record_len);
 	int (*retire_volume_key)(void *context, const u8 *record,
 				 size_t record_len);
+	int (*new_media_key)(void *context, const u8 container_uuid[16],
+			     u8 *wrapped);
 };
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);
