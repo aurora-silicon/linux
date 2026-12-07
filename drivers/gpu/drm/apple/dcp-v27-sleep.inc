@@ -550,7 +550,7 @@ static int dcp_v27_step(struct dcp_v27_sleep *s, const char *what, int ret)
  * Returns 1 if a display was released, 0 if there was none, or the error that refuses the
  * sleep.
  */
-static int dcp_v27_ext_release(struct apple_dcp *dcp)
+static int dcp_v27_ext_release(struct apple_dcp *dcp, const s64 *edges)
 {
 	struct apple_connector *con = READ_ONCE(dcp->typec_connector);
 	struct drm_crtc_state *saved = NULL;
@@ -573,7 +573,7 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 	ret = dcp_fabric_sleep_release(dcp, ms);
 	/* No USB-C route: the fixed HDMI output's display goes the same way. */
 	if (!ret)
-		ret = dcp_fabric_hdmi_sleep_release(dcp, ms);
+		ret = dcp_fabric_hdmi_sleep_release(dcp, ms, edges);
 	WRITE_ONCE(dcp->v27_hpd_low_ms, 0);
 	if (ret)
 		dev_info(dcp->dev, "ext %u: unplug: display, audio and HPD off in %lld ms, DP PHY and crossbar off in %lld ms: %d\n",
@@ -1750,7 +1750,7 @@ static int dcp_v27_release_ports(struct apple_dcp *dcp, s64 edges)
 			return dcp_v27_refuse(dcp, "a DPTX port still connected");
 	}
 
-	ret = dcp_v27_ext_release(dcp);
+	ret = dcp_v27_ext_release(dcp, dcp->hdmi_hpd_irq ? &edges : NULL);
 	if (ret < 0 || (!ret && !hdmi_released))
 		return ret;
 

@@ -1352,7 +1352,7 @@ static void dcp_hdmi_capacity_available(void *ctx)
  * never tracked: when the hold expires, the desktop has let the HDMI CRTC go
  * and the hybrid is free for a Type-C display again.
  */
-static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
+void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
 {
 	unsigned long flags;
 	u64 generation;
@@ -1367,12 +1367,6 @@ static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
 	dcp_hdmi_sample(dcp, generation, gpiod_get_value_cansleep(dcp->hdmi_hpd));
 	/* A Type-C display that gave its pipes to this one takes them back. */
 	dcp_fabric_hybrid_kick(dcp, 0);
-}
-
-void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp)
-{
-	guard(mutex)(&dcp_typec_fabric_lock);
-	dcp_fabric_hdmi_unplugged_locked(dcp);
 }
 
 static bool dcp_hdmi_low_unchanged(struct apple_dcp *dcp, const s64 *edges)
@@ -1626,6 +1620,12 @@ static int dcp_hdmi_recheck_presence(struct apple_dcp *dcp)
 	return changed;
 }
 
+/* The desktop converter tracks presence on unplug and pulses HPD on a cold plug. */
+static bool dcp_hdmi_recheck_edges(struct apple_dcp *dcp)
+{
+	return dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP && dcp_hdmi_settle_enabled(dcp);
+}
+
 #define DCP_HDMI_HPD_RETRY_LIMIT	5
 
 static void dcp_hdmi_queue_retry(struct apple_dcp *dcp)
@@ -1655,7 +1655,7 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 		dcp->hdmi_hpd_retries = 0;
 		return;
 	}
-	settle = dcp_hdmi_settle_enabled(dcp);
+	settle = dcp_hdmi_recheck_edges(dcp);
 	ret = settle ? dcp_hdmi_recheck_presence(dcp) : 0;
 	if (!ret && !dcp->hdmi_hpd_retries)
 		return;
@@ -5654,9 +5654,9 @@ unhold:
  * (dcp_v27_hdmi_replug()).
  *
  * Returns 1 if a display was released, 0 if the output drove none, or an error (the
- * firmware refused the HPD low; the port is released and marked all the same).
+ * converter needs service, or firmware refused HPD low after the unplug).
  */
-int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
+int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2], const s64 *edges)
 {
 	ktime_t start;
 	int ret;
@@ -5667,6 +5667,11 @@ int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 	if (!dcp->fixed_phy || !dcp->hdmi_hpd || dcp->active_typec_route ||
 	    !READ_ONCE(dcp->dptxport[0].connected))
 		return 0;
+	/* A converter pulse may have arrived while we waited for the fabric. */
+	if (READ_ONCE(dcp->hdmi_hpd_suppressed) ||
+	    (edges && atomic64_read(&dcp->hdmi_hpd_edges) != *edges))
+		return -EBUSY;
+
 	start = ktime_get();
 	ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
 	/*
@@ -6293,6 +6298,8 @@ static int dcp_hdmi_update_locked(struct apple_dcp *dcp)
 	int level;
 
 	lockdep_assert_held(&dcp_typec_fabric_lock);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
+		return dcp_desktop_dp2hdmi_hpd(dcp);
 	if (dcp_hdmi_settle_enabled(dcp)) {
 		spin_lock_irqsave(&dcp->hdmi_presence_lock, flags);
 		generation = dcp->hdmi_presence.generation;
@@ -6313,9 +6320,9 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
+	/* Desktop retries already wait this interval on the workqueue. */
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
-		return dcp_desktop_dp2hdmi_hpd(dcp);
-
+		msleep(DCP_HDMI_HPD_DEBOUNCE_MS);
 	guard(mutex)(&dcp_typec_fabric_lock);
 	if (dcp_hdmi_update_locked(dcp) < 0) {
 		dcp->hdmi_hpd_retries = DCP_HDMI_HPD_RETRY_LIMIT;
@@ -6324,7 +6331,7 @@ irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 	}
 	dcp->hdmi_hpd_retries = 0;
 	/* The GPIO edge detector is off throughout an oneshot handler. */
-	if (dcp_hdmi_settle_enabled(dcp))
+	if (dcp_hdmi_recheck_edges(dcp))
 		mod_delayed_work(system_freezable_wq, &dcp->hdmi_recheck_wq, 0);
 	return IRQ_HANDLED;
 }

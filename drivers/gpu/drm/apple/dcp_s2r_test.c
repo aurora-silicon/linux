@@ -661,7 +661,7 @@ static int dcp_s2r_test_hpd(struct gpio_chip *gc, unsigned int line)
 	}
 
 	if (ctx->replay) {
-		if (ctx->dcp.s2r_hdmi_irq_disabled) {
+		if (irqd_irq_disabled(irq_get_irq_data(ctx->dcp.hdmi_hpd_irq))) {
 			if (ctx->replay->masked < 0)
 				ctx->masked_errors++;
 			return ctx->replay->masked;
@@ -1047,6 +1047,50 @@ static void dcp_s2r_v27_hdmi_replay_read_error(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp->hdmi_hpd_retries, 0U);
 }
 
+struct dcp_s2r_bringup_case {
+	const char *name;
+	bool desktop;
+	bool plugged;
+};
+
+static const struct dcp_s2r_bringup_case dcp_s2r_bringup_cases[] = {
+	{ "fixed HDMI recovers low", false, false },
+	{ "fixed HDMI recovers high", false, true },
+	{ "desktop HDMI recovers low", true, false },
+	{ "desktop HDMI recovers high", true, true },
+};
+
+KUNIT_ARRAY_PARAM_DESC(dcp_s2r_bringup, dcp_s2r_bringup_cases, name);
+
+static void dcp_s2r_hdmi_bringup_read_error(struct kunit *test)
+{
+	static const struct dcp_s2r_replay_case error = { .masked = -EIO, .post_enable = -EIO };
+	const struct dcp_s2r_bringup_case *param = test->param_value;
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp_fabric_init(dcp);
+	dcp_s2r_test_enable_recheck(test, dcp);
+	if (param->desktop)
+		dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	ctx->replay = &error;
+	ctx->level = param->plugged;
+	/* Probe requests this IRQ disabled. No physical edge drives the test. */
+	disable_irq(dcp->hdmi_hpd_irq);
+	KUNIT_ASSERT_EQ(test, dcp_enable_dp2hdmi_hpd(dcp), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, 2 * HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ctx->masked_errors, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->irq_errors, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->connected_in_irq);
+	KUNIT_EXPECT_EQ(test, ctx->retries_in_irq, 5U);
+
+	flush_delayed_work(&dcp->hdmi_recheck_wq);
+	KUNIT_EXPECT_GT(test, ctx->retry_reads, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, (unsigned int)param->plugged);
+	KUNIT_EXPECT_EQ(test, dcp->dptxport[0].connected, param->plugged);
+	KUNIT_EXPECT_EQ(test, dcp->hdmi_hpd_retries, 0U);
+}
+
 static void dcp_s2r_v27_hdmi_converter_pulse(struct kunit *test)
 {
 	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
@@ -1080,7 +1124,8 @@ static int dcp_s2r_test_converter_irq(struct apple_dcp *dcp)
 	struct dcp_s2r_hdmi_test *ctx = container_of(dcp, struct dcp_s2r_hdmi_test, dcp);
 	struct irq_data *irq = irq_get_irq_data(dcp->hdmi_hpd_irq);
 
-	ctx->service_live = !irqd_irq_disabled(irq) && !READ_ONCE(dcp->hdmi_hpd_count_only);
+	ctx->service_live = !irqd_irq_disabled(irq) && !READ_ONCE(dcp->hdmi_hpd_count_only) &&
+			    READ_ONCE(dcp->dptxport[0].connected);
 	complete(&ctx->service_request);
 	return 0;
 }
@@ -1440,6 +1485,45 @@ static int dcp_s2r_test_set_hpd(struct apple_epic_service *service, bool high)
 	KUNIT_EXPECT_PTR_EQ(test, service, &ctx->service);
 	KUNIT_EXPECT_FALSE(test, high);
 	return 0;
+}
+
+/* The Type-C lookup runs after the early edge check, just before fixed HDMI release. */
+static int dcp_s2r_test_pulse_before_release(struct apple_dcp *dcp, s64 ms[2])
+{
+	struct dcp_s2r_hdmi_test *ctx = container_of(dcp, struct dcp_s2r_hdmi_test, dcp);
+
+	WRITE_ONCE(ctx->level, 0);
+	generic_handle_irq_safe(dcp->hdmi_hpd_irq);
+	WRITE_ONCE(ctx->level, 1);
+	generic_handle_irq_safe(dcp->hdmi_hpd_irq);
+	return 0;
+}
+
+static void dcp_s2r_v27_hdmi_pulse_before_release(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp_s2r_test_set_release(test, true);
+	dcp->fixed_phy = kunit_kzalloc(test, sizeof(*dcp->fixed_phy), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->fixed_phy);
+	ctx->level = 1;
+	ctx->release_hpd = 1;
+	ctx->connector.connected = true;
+	init_completion(&ctx->service_request);
+	dcp->s2r_test_ops = &dcp_s2r_converter_ops;
+	kunit_activate_static_stub(test, dcp_fabric_sleep_release,
+				   dcp_s2r_test_pulse_before_release);
+	kunit_activate_static_stub(test, dptxport_set_hpd, dcp_s2r_test_set_hpd);
+
+	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), -EBUSY);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&dcp->hdmi_hpd_edges), 2);
+	KUNIT_EXPECT_EQ(test, ctx->releases, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_TRUE(test, ctx->connector.connected);
+	KUNIT_EXPECT_FALSE(test, dcp->sleep_v27_hdmi);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->service_request, HZ), 0UL);
+	KUNIT_EXPECT_TRUE(test, ctx->service_live);
 }
 
 static const bool dcp_s2r_wake_hpd_errors[] = { false, true };
@@ -1964,6 +2048,8 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_v27_hdmi_masked_plug),
 	KUNIT_CASE_PARAM(dcp_s2r_v27_hdmi_replay_read_error, dcp_s2r_replay_gen_params),
 	KUNIT_CASE_PARAM(dcp_s2r_v27_hdmi_recheck_read_error, dcp_s2r_recheck_gen_params),
+	KUNIT_CASE_PARAM(dcp_s2r_hdmi_bringup_read_error, dcp_s2r_bringup_gen_params),
+	KUNIT_CASE(dcp_s2r_v27_hdmi_pulse_before_release),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_converter_pulse),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_refused_service),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_idle_pulse),

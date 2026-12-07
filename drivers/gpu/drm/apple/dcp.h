@@ -237,7 +237,7 @@ enum dcp_hdmi_release_scope {
 };
 
 void dcp_typec_hybrid_first_dt(void);
-void dcp_fabric_hdmi_unplugged(struct apple_dcp *dcp);
+void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp);
 int dcp_hdmi_sleep_hpd(struct apple_dcp *dcp, s64 edges);
 bool dcp_hdmi_qualify_low(struct apple_dcp *dcp, enum dcp_hdmi_release_scope release,
 			  s64 *edges);
