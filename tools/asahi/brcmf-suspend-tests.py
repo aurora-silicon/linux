@@ -73,10 +73,10 @@ struct brcmf_if { struct brcmf_cfg80211_vif *vif; struct brcmf_pub *drvr; struct
 struct device { void *data; };
 struct pci_dev { struct device dev; int irq; bool state_saved; unsigned short device; };
 struct brcmf_pciedev_info { bool mbdata_completed, intr, ready, timer, sleep_reset_blocked, setup_complete;
- bool reset_wanted;
+ bool setup_failed, reset_wanted;
  bool wowl_irq, wowl_enabled, irq_wake_enabled, wowl_sleeping, fwseed, s2idle_d0, s2idle_l1_suppressed;
  bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep;
- int state, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
+ int state, setup_wait, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
  struct { u32 tcm_base_address; } shared;
  struct { int intmask, mailboxmask, mailboxint; } *reginfo; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
