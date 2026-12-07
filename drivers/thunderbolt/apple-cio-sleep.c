@@ -911,7 +911,7 @@ static int apple_nhi_cio_power_off_t6050(struct apple_nhi *anhi)
 		apple_cio_cpu_halt(acio);
 		if (ret)
 			return ret;
-		/* T6050 firmware sleep holds LSTX high; do not read the halted rc block. */
+		/* The T6050 sleep holds LSTX high through it; do not read the halted rc block. */
 		ret = apple_cio_lstx_hold(acio, apple_t6050_sleep_described());
 		if (ret)
 			return ret;

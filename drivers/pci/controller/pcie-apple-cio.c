@@ -193,16 +193,11 @@ static void apple_pcie_cio_t6050_reset(struct apple_pcie *pcie, struct apple_pci
 }
 
 /*
- * J714s: the tunnel's root port takes PME_Turn_Off at its own register. Through the other
- * one nothing is sent: the send bit reads clear at once, no PME_TO_Ack is waited for, the
- * link never reaches L2, and it is stopped and reset from L0 before its routers are told
- * to sleep. Other boards keep the register they had; no trace of theirs has been read.
+ * T6050 PCIe-C (apple,t6050-pciec): the tunnel's root port takes PME_Turn_Off at
+ * PORT_T6050_PCIEC_PME_TURN_OFF (+0x8c). Through PORT_PME_TURN_OFF (+0x88) nothing is
+ * sent: the send bit reads clear at once, no PME_TO_Ack is waited for, the link never
+ * reaches L2, and it is stopped and reset from L0 before its routers are told to sleep.
  */
-static u32 apple_pcie_cio_t6050_pme_reg(void)
-{
-	return apple_t6050_sleep_described() ? PORT_T6050_PCIEC_PME_TURN_OFF :
-					       PORT_PME_TURN_OFF;
-}
 
 /*
  * TEST (sv6t9, J714s): what decides L2 on the tunnel's link. The power state of each
@@ -271,7 +266,8 @@ static int apple_pcie_cio_suspend_t6050(struct apple_pcie *pcie)
 	ktime_t start = ktime_get(), sent;
 	const char *step;
 	bool idle;
-	u32 stat, link, fabric[2] = {}, i2a = 0, pme_reg = apple_pcie_cio_t6050_pme_reg();
+	u32 stat, link, fabric[2] = {}, i2a = 0;
+	const u32 pme_reg = PORT_T6050_PCIEC_PME_TURN_OFF;
 	u32 pme_first = 0, pme_last = 0;	/* TEST */
 	int i, ret, recover, perst, ready, l2 = -ENODATA;
 	s64 pme_us = 0;
