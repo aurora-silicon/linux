@@ -481,12 +481,15 @@ static int iomfb_m4_ext_idle_wake(struct apple_dcp *dcp)
 static void iomfb_m4_ext_idle_release(struct apple_dcp *dcp)
 { (void)dcp; }
 static void dcp_peer_release_26_6(struct apple_dcp *dcp) { (void)dcp; }
+static void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why) { (void)dcp; (void)why; }
 static void dcp_modes_begin_attachment(struct apple_dcp *dcp)
 { (void)dcp; record(EV_COMMIT_MODES); }
 static void apple_connector_edid_set_live(struct apple_connector *c, bool live)
 { if (c) c->edid_live = live; }
 static void apple_connector_set_pipeline(struct apple_connector *c, void *pdev)
 { if (c) c->dcp = pdev; }
+static void dcp_bind_connector(struct apple_dcp *dcp, struct apple_connector *c)
+{ WRITE_ONCE(dcp->connector, c); }
 static struct apple_connector *
 dcp_typec_route_connector(struct apple_dcp_typec_route *r, bool tunnel)
 { (void)r; (void)tunnel; return NULL; }

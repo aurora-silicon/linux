@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Build the four host-built H16 LOAD sections for one H14, H16G or H17 HWX.
+"""Build the four host-built H16 LOAD sections for one H14, H15, H16G or H17 HWX.
 
 H16_LOAD (ABI 3) takes the original HWX plus four sections that the host
 builds from it: generic, operation, procedure and text properties. This
@@ -18,12 +18,12 @@ derives them from the HWX alone:
   stream references. A slot takes its base from the program descriptor
   qword at +0x10 * (slot + 1); a surface base binds that surface's buffer
   ID, the __DATA base binds the scratch ID, the __KERN_0 base binds the
-  kernel resource index 1007 (as does the __TEXT,__const base of an H14
-  program, which has no __KERN_0 and whose LOAD slot 1 carries those
-  constants), and a zero base (a config-word slot) stays unbound. On H14
-  slot 1 is __TEXT,__const, slot 3 the __DATA scratch, and from slot 4
-  come the first input, the output, then the other inputs, in segment
-  order.
+  kernel resource index 1007 (as does the __TEXT,__const base of a
+  program without __KERN_0, every H14 one included, whose LOAD slot 1
+  carries those constants), and a zero base (a config-word slot) stays
+  unbound. On H14 slot 1 is __TEXT,__const, slot 3 the __DATA scratch, and
+  from slot 4 come the first input, the output, then the other inputs, in
+  segment order.
 - procedure: the fixed one-procedure form.
 - text properties: one segment covering the whole __TEXT,__text stream,
   with one block per task.
@@ -49,10 +49,9 @@ OPERATION_REFS_MAX = (OPERATION_RECORD - 0x0c) // 8
 RESOURCE_KERNEL = 1007
 FIRST_OUTPUT_ID = 4
 # Mach-O CPU subtype to the u32 that opens the task stream.
-PROLOGUE = {5: (0,), 7: (1,), 9: (0, 1)}
-H14 = 5
+PROLOGUE = {5: (0,), 6: (0, 1), 7: (1,), 9: (0, 1)}
 # Fixed task header words before the first record.
-HEADER_WORDS = {5: 8, 7: 9, 9: 9}
+HEADER_WORDS = {5: 8, 6: 8, 7: 9, 9: 9}
 SECTION_NAMES = ("generic.bin", "operation.bin", "procedure.bin", "text-properties.bin")
 # Byte ranges of the register image that task records may name.
 H16_REGISTERS = ((0x0000, 0x005c), (0x4100, 0x41a4), (0x44d0, 0x44d4), (0x4500, 0x453c),
@@ -60,7 +59,7 @@ H16_REGISTERS = ((0x0000, 0x005c), (0x4100, 0x41a4), (0x44d0, 0x44d4), (0x4500, 
                  (0x5900, 0x5930))
 H14_REGISTERS = ((0x0000, 0x004c), (0x0500, 0x0564), (0x0900, 0x0914), (0x0d00, 0x0d14),
                  (0x1100, 0x11d4), (0x1500, 0x1528), (0x1900, 0x1a18))
-REGISTERS = {5: H14_REGISTERS, 7: H16_REGISTERS, 9: H16_REGISTERS}
+REGISTERS = {5: H14_REGISTERS, 6: H16_REGISTERS, 7: H16_REGISTERS, 9: H16_REGISTERS}
 
 
 class HwxError(ValueError):
@@ -82,7 +81,7 @@ def cstr(b):
 def parse(hwx):
     """Surfaces in segment order, the text and kernel sections, the program descriptor."""
     if len(hwx) < 32 or u32(hwx, 0) != 0xbeefface or u32(hwx, 8) not in PROLOGUE:
-        raise HwxError("not an H14, H16G or H17 HWX")
+        raise HwxError("not an H14, H15, H16G or H17 HWX")
     surfaces, text, kernel, scratch, descriptor, tensors = [], None, None, None, None, {}
     constants = None
     pos = 32
@@ -154,8 +153,10 @@ def walk(stream, prologue, subtype=7):
             continue
         end = pos + 4 * words
         fixed = HEADER_WORDS[subtype]
+        if words < fixed or end > len(stream):
+            raise HwxError("task overruns the stream")
         header = fixed + 1 if (u32(stream, pos + 4 * (fixed - 1)) & 3) == 3 else fixed
-        if words < header or end > len(stream):
+        if words < header:
             raise HwxError("task overruns the stream")
         rec = pos + 4 * header
         while rec < end:
@@ -216,9 +217,7 @@ def build(hwx):
             refs.append((slot, hit[0]))
         elif scratch and base == scratch[0]:
             refs.append((slot, scratch_id))
-        elif kernel and base == kernel[0]:
-            refs.append((slot, RESOURCE_KERNEL))
-        elif subtype == H14 and base == constants:
+        elif (kernel and base == kernel[0]) or (not kernel and constants is not None and base == constants):
             refs.append((slot, RESOURCE_KERNEL))
         else:
             raise HwxError("BAR slot %d base %#x names no surface, scratch or kernel" %

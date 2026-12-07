@@ -2,6 +2,7 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/io.h>
+#include <linux/pm_runtime.h>
 
 #include "avd.h"
 #include "avd-regs.h"
@@ -173,6 +174,113 @@ static int avd_pm_test_init(struct kunit *test)
 	INIT_LIST_HEAD(&fixture->unmap.node);
 	fixture->unmap.unmap = avd_pm_test_unmap;
 	return 0;
+}
+
+static int avd_pm_test_fail_resume(struct device *dev)
+{
+	return -EIO;
+}
+
+static const struct dev_pm_ops avd_pm_test_fail_resume_ops = {
+	RUNTIME_PM_OPS(NULL, avd_pm_test_fail_resume, NULL)
+};
+
+static void avd_pm_test_runtime_device(struct kunit *test,
+				       const struct dev_pm_ops *pm_ops)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+	struct device_driver *drv;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "requires runtime PM");
+
+	drv = kunit_driver_create(test, "avd-pm-disable");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	drv->pm = pm_ops;
+	avd->dev = kunit_device_register_with_driver(test, "decoder", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	KUNIT_ASSERT_PTR_EQ(test, avd->dev->driver, drv);
+	dev_set_drvdata(avd->dev, avd);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+	avd_pm_enable(avd);
+}
+
+static void avd_pm_disable_forbidden_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test, &avd_pm_ops);
+	avd_pm_test_enable_perf(avd);
+	avd_pm_unmap(avd, &fixture->unmap);
+	pm_runtime_forbid(avd->dev);
+	KUNIT_EXPECT_TRUE(test, fixture->unmapped_active);
+	KUNIT_EXPECT_TRUE(test, avd->pm.dart_active);
+	avd_pm_perf_frame_start(avd, fixture, 5120, 2880, 1, 1);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 0U);
+
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_LT(test, fixture->shutdown_step, fixture->perf_put_step);
+	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_TRUE(test, list_empty(&avd->pm.deferred_unmaps));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(avd->dev));
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
+	pm_runtime_allow(avd->dev);
+}
+
+static void avd_pm_disable_suspended_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test, &avd_pm_ops);
+	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(avd->dev), 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_put_sync_suspend(avd->dev), 0);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(avd->dev));
+
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
+}
+
+static void avd_pm_disable_suspend_failure_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test, &avd_pm_ops);
+	/* A final resume drains mappings queued while the decoder was idle. */
+	avd_pm_unmap(avd, &fixture->unmap);
+	fixture->suspend_error = -EBUSY;
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_TRUE(test, fixture->unmapped_active);
+	KUNIT_EXPECT_TRUE(test, list_empty(&avd->pm.deferred_unmaps));
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
+}
+
+static void avd_pm_disable_resume_failure_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	/* Fail runtime resume before avd_pm_power_on() activates DART. */
+	avd_pm_test_runtime_device(test, &avd_pm_test_fail_resume_ops);
+	avd_pm_unmap(avd, &fixture->unmap);
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->unmap_step, 0U);
+	KUNIT_EXPECT_FALSE(test, fixture->unmapped_active);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 0U);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_TRUE(test, list_empty(&avd->pm.deferred_unmaps));
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
 }
 
 static void avd_pm_suspend_gate_test(struct kunit *test)
@@ -719,6 +827,10 @@ static void avd_pm_test_exit(struct kunit *test)
 
 static struct kunit_case avd_pm_test_cases[] = {
 	KUNIT_CASE(avd_pm_suspend_gate_test),
+	KUNIT_CASE(avd_pm_disable_forbidden_test),
+	KUNIT_CASE(avd_pm_disable_suspended_test),
+	KUNIT_CASE(avd_pm_disable_suspend_failure_test),
+	KUNIT_CASE(avd_pm_disable_resume_failure_test),
 	KUNIT_CASE(avd_pm_resume_order_test),
 	KUNIT_CASE(avd_pm_resume_failure_test),
 	KUNIT_CASE(avd_pm_suspend_failure_test),

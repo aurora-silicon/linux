@@ -301,6 +301,34 @@ static inline u32 ane_hx_record_addr(u32 h, u32 i)
 }
 
 /*
+ * Extract [width, height, channels, depth, groups] for input (!dst) or output
+ * (dst) DMA. H16/H17 use separate 32-bit common words (0x04..0x10 input,
+ * 0x14..0x20 output, 0x24 groups); H15 packs 16-bit W (low) and H (high) in
+ * 0x00 (input) and 0x14 (output), puts Cin/Cout in 0x0c/0x10, and keeps the
+ * group/batch count in bits 13:0 of 0x28 (no separate depth word).
+ */
+static inline void ane_hx_dma_dims(const u32 *img, bool h15, bool dst, u32 dims[5])
+{
+	if (h15) {
+		u32 wh = img[ane_hx_dma_index(dst ? 0x14 : 0x00)];
+
+		dims[0] = wh & 0xffff;
+		dims[1] = wh >> 16;
+		dims[2] = img[ane_hx_dma_index(dst ? 0x10 : 0x0c)];
+		dims[3] = 0;
+		dims[4] = img[ane_hx_dma_index(0x28)] & 0x3fff;
+	} else {
+		u32 dim = dst ? 0x14 : 0x4;
+
+		dims[0] = img[ane_hx_dma_index(dim)];
+		dims[1] = img[ane_hx_dma_index(dim + 4)];
+		dims[2] = img[ane_hx_dma_index(dim + 8)];
+		dims[3] = img[ane_hx_dma_index(dim + 12)];
+		dims[4] = img[ane_hx_dma_index(0x24)];
+	}
+}
+
+/*
  * Bytes an input or output DMA stream touches from its base: the last
  * element of the last row, plane, depth slice and group. Interleave k packs
  * k channels into each element, so a plane holds k channels (the measured
@@ -308,20 +336,35 @@ static inline u32 ane_hx_record_addr(u32 h, u32 i)
  * exact scratch). The row, plane, depth and group strides follow the base;
  * a zero height, channel, depth or group count is one only with a zero
  * stride (ane_hx_dma_count()).
+ *
+ * With the MAC output transpose (common 0x3c bit 28 of the H16/H17 image) the
+ * destination swaps width and channels: channels are the contiguous run and
+ * the plane stride steps over width (an H17 matmul writes M rows of N fp16
+ * channels with a 2N-byte plane stride). Two interleaves are measured in that
+ * form: 1 (H17 matmul, H16G linear compute, the Whisper transpose) and 8
+ * (H16G wide linear staging, whose DIV_ROUND_UP(width, 8) planes of
+ * channels * 16 bytes fill its scratch). Others are refused. The H15 common
+ * block is laid out differently and is not read so.
  */
-static inline int ane_hx_dma_tile(const u32 *img, u32 base, u64 *extent)
+static inline int ane_hx_dma_tile(const u32 *img, u32 base, bool h15, u64 *extent)
 {
 	static const u8 bytes[] = { 1, 1, 2, 4 };
 	bool dst = base == 0x5108;
 	u32 stride = base + 8, format = dst ? 0x5138 : base == 0x4d10 ? 0x4d68 : 0x4d6c;
-	u32 dim = dst ? 0x14 : 0x4, f = img[ane_hx_dma_index(format)], step;
+	u32 f = img[ane_hx_dma_index(format)], dims[5], step;
 	u64 k = max(1U, (f >> 24) & 0xf), n, sum, term;
 	unsigned int i;
 
-	sum = (u64)max(1U, img[ane_hx_dma_index(dim)]) * bytes[(f >> 12) & 3] * k;
+	ane_hx_dma_dims(img, h15, dst, dims);
+	if (dst && !h15 && (img[ane_hx_dma_index(0x3c)] & BIT(28))) {
+		if (k != 1 && k != 8)
+			return -ENOEXEC;
+		swap(dims[0], dims[2]);
+	}
+	sum = (u64)max(1U, dims[0]) * bytes[(f >> 12) & 3] * k;
 	for (i = 1; i < 5; i++) {
 		step = img[ane_hx_dma_index(stride + 4 * (i - 1))];
-		if (ane_hx_dma_count(img[ane_hx_dma_index(i < 4 ? dim + 4 * i : 0x24)], step, &n))
+		if (ane_hx_dma_count(dims[i], step, &n))
 			return -ENOEXEC;
 		if (i == 2)
 			n = DIV_ROUND_UP(n, k);
@@ -338,28 +381,30 @@ static inline int ane_hx_dma_tile(const u32 *img, u32 base, u64 *extent)
  * (offset 0x5560 + 4i, size 0x55a0 + 4i, at least the per-channel aligned
  * size 0x5504; an unset size is 64), then every group (stride 0x5518) and
  * every output channel group (stride 0x551c) after the first. An output
- * channel group is 16 << (common word 0x40 & 7) channels, 128 when that
- * word is unset. As with a zero width, a lane of size 0 is refused rather
- * than read as nothing, and a zero group or channel count is one only with
- * a zero stride.
+ * channel group is 16 << (OCG & 7) channels (common word 0x1c on H15, 0x40 on
+ * H16/H17), 128 when that word is unset. As with a zero width, a lane of size
+ * 0 is refused rather than read as nothing, and a zero group or channel count
+ * is one only with a zero stride.
  */
-static inline int ane_hx_dma_kernel(const u32 *img, u64 *extent)
+static inline int ane_hx_dma_kernel(const u32 *img, bool h15, u64 *extent)
 {
 	u32 group_stride = img[ane_hx_dma_index(0x5518)];
 	u32 ocg_stride = img[ane_hx_dma_index(0x551c)];
+	u32 dims[5], ocg = img[ane_hx_dma_index(h15 ? 0x1c : 0x40)] & 7;
 	u64 lanes = 0, size, groups, ocgs, term;
 	unsigned int i;
 
+	ane_hx_dma_dims(img, h15, true, dims);
 	for (i = 0; i < 16; i++) {
 		size = max(img[ane_hx_dma_index(0x55a0 + 4 * i)], img[ane_hx_dma_index(0x5504)]);
 		if (!size)
 			return -ENOEXEC;
 		lanes = max(lanes, img[ane_hx_dma_index(0x5560 + 4 * i)] + size);
 	}
-	if (ane_hx_dma_count(img[ane_hx_dma_index(0x24)], group_stride, &groups) ||
-	    ane_hx_dma_count(img[ane_hx_dma_index(0x1c)], ocg_stride, &ocgs))
+	if (ane_hx_dma_count(dims[4], group_stride, &groups) ||
+	    ane_hx_dma_count(dims[2], ocg_stride, &ocgs))
 		return -ENOEXEC;
-	ocgs = DIV_ROUND_UP(ocgs, 16U << (img[ane_hx_dma_index(0x40)] & 7));
+	ocgs = DIV_ROUND_UP(ocgs, 16U << ocg);
 	if (check_mul_overflow(groups - 1, (u64)group_stride, &term) ||
 	    check_add_overflow(lanes, term, &lanes) ||
 	    check_mul_overflow(ocgs - 1, (u64)ocg_stride, &term) ||
@@ -391,15 +436,15 @@ struct ane_hx_dma_state {
  * the reset value 0, and one that leaves out the widths does not run with
  * the first task's.
  */
-static inline void ane_hx_dma_defaults(struct ane_hx_dma_state *st)
+static inline void ane_hx_dma_defaults(struct ane_hx_dma_state *st, bool h15)
 {
 	unsigned int i;
 
 	memset(st, 0, sizeof(*st));
-	/* Input and output channel counts (0x0c, 0x1c) reset to 16 on H16/H17. */
+	/* Input and output channel counts reset to 16; OCG resets to 3 (128 ch). */
 	st->img[ane_hx_dma_index(0x0c)] = 16;
-	st->img[ane_hx_dma_index(0x1c)] = 16;
-	st->img[ane_hx_dma_index(0x40)] = 3;
+	st->img[ane_hx_dma_index(h15 ? 0x10 : 0x1c)] = 16;
+	st->img[ane_hx_dma_index(h15 ? 0x1c : 0x40)] = 3;
 	for (i = 0; i < 16; i++)
 		st->img[ane_hx_dma_index(0x55a0 + 4 * i)] = 64;
 }
@@ -498,7 +543,7 @@ static inline int ane_hx_dma_apply(const u8 *p, size_t rec, size_t end,
  * size and the bits every program sets are refused, as is an output channel
  * group (common word 0x40 & 7) above 5, the largest the compiler writes.
  */
-static inline int ane_hx_dma_image_check(const u32 *img)
+static inline int ane_hx_dma_image_check(const u32 *img, bool h15)
 {
 	unsigned int i;
 
@@ -513,7 +558,7 @@ static inline int ane_hx_dma_image_check(const u32 *img)
 	    (img[ane_hx_dma_index(0x4d68)] | img[ane_hx_dma_index(0x4d6c)]) & ~0x0f003031U ||
 	    img[ane_hx_dma_index(0x5104)] & ~0x7f000000U ||
 	    img[ane_hx_dma_index(0x5138)] & ~0x0f303031U ||
-	    (img[ane_hx_dma_index(0x40)] & 7) > 5)
+	    (img[ane_hx_dma_index(h15 ? 0x1c : 0x40)] & 7) > 5)
 		return -ENOEXEC;
 	return 0;
 }
@@ -530,16 +575,16 @@ static inline int ane_hx_dma_image_check(const u32 *img)
  * A zero depth or group count is one only with a zero stride, which every
  * program that leaves them out has (ane_hx_dma_tile()).
  */
-static inline int ane_hx_dma_enabled_check(const struct ane_hx_dma_state *st)
+static inline int ane_hx_dma_enabled_check(const struct ane_hx_dma_state *st, bool h15)
 {
-	static const struct { u16 config, last, dim; u8 base; } dma[] = {
-		{ 0x4d00, 0x4d00, 0x4, 0 }, { 0x4d04, 0x4d04, 0x4, 1 },
-		{ 0x5100, 0x5100, 0x14, 2 }, { 0x5520, 0x555c, 0, 3 },
-		{ 0x5600, 0x5614, 0, 4 },
+	static const struct { u16 config, last; u8 base; bool has_dims, dst; } dma[] = {
+		{ 0x4d00, 0x4d00, 0, true, false }, { 0x4d04, 0x4d04, 1, true, false },
+		{ 0x5100, 0x5100, 2, true, true }, { 0x5520, 0x555c, 3, false, false },
+		{ 0x5600, 0x5614, 4, false, false },
 	};
 	unsigned int i;
 	bool on;
-	u32 a;
+	u32 a, dims[5];
 
 	for (i = 0; i < ARRAY_SIZE(dma); i++) {
 		for (a = dma[i].config, on = false; a <= dma[i].last; a += 4)
@@ -549,9 +594,11 @@ static inline int ane_hx_dma_enabled_check(const struct ane_hx_dma_state *st)
 			continue;
 		if (!(st->written & BIT(dma[i].base)))
 			return -ENOEXEC;
-		for (a = dma[i].dim; dma[i].dim && a <= dma[i].dim + 8; a += 4)
-			if (!st->img[ane_hx_dma_index(a)])
+		if (dma[i].has_dims) {
+			ane_hx_dma_dims(st->img, h15, dma[i].dst, dims);
+			if (!dims[0] || !dims[1] || !dims[2])
 				return -ENOEXEC;
+		}
 	}
 	return 0;
 }
@@ -563,18 +610,18 @@ static inline int ane_hx_dma_enabled_check(const struct ane_hx_dma_state *st)
  * unsigned: a negative one is larger than any buffer.
  */
 static inline int ane_hx_dma_fits(const struct ane_hx_dma_state *st, unsigned int b,
-				  const u64 bound[ANE_HX_DMA_SLOTS])
+				  bool h15, const u64 bound[ANE_HX_DMA_SLOTS])
 {
 	u32 base = ane_hx_dma_base_addr[b];
 	u64 extent, last;
 	int ret = 0;
 
 	if (base == 0x5510)
-		ret = ane_hx_dma_kernel(st->img, &extent);
+		ret = ane_hx_dma_kernel(st->img, h15, &extent);
 	else if (base == 0x5618)
 		extent = max(64U, st->img[ane_hx_dma_index(0x5614)]);
 	else
-		ret = ane_hx_dma_tile(st->img, base, &extent);
+		ret = ane_hx_dma_tile(st->img, base, h15, &extent);
 	if (ret || !bound[st->slot[b]] ||
 	    check_add_overflow(st->offset[b], extent, &last) ||
 	    check_add_overflow(last, 63ULL, &last) ||
@@ -605,6 +652,7 @@ ane_hx_task_stream_dma_validate(const void *text, size_t size, unsigned int head
 	struct ane_hx_task t;
 	const u8 *p = text;
 	size_t pos = 16;
+	bool h15 = header_words == 8;
 	unsigned int b;
 	int ret = 0;
 
@@ -620,15 +668,15 @@ ane_hx_task_stream_dma_validate(const void *text, size_t size, unsigned int head
 		pos = t.next;
 		if (!ret)
 			continue;
-		ane_hx_dma_defaults(task);
+		ane_hx_dma_defaults(task, h15);
 		ret = ane_hx_dma_apply(p, t.rec, t.end, task);
 		if (!ret)
-			ret = ane_hx_dma_image_check(task->img);
+			ret = ane_hx_dma_image_check(task->img, h15);
 		if (!ret)
-			ret = ane_hx_dma_enabled_check(task);
+			ret = ane_hx_dma_enabled_check(task, h15);
 		for (b = 0; !ret && b < ANE_HX_DMA_BASES; b++)
 			if (task->written & BIT(b))
-				ret = ane_hx_dma_fits(task, b, bound);
+				ret = ane_hx_dma_fits(task, b, h15, bound);
 		if (ret)
 			break;
 	}

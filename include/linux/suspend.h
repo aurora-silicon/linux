@@ -117,6 +117,15 @@ typedef int __bitwise suspend_state_t;
  *	Called by the PM core if the suspending of devices fails.
  *	This callback is optional and should only be implemented by platforms
  *	which require special recovery actions in that situation.
+ *
+ * @deep_vetoed: Whether the platform already knows it would refuse the
+ *	%PM_SUSPEND_MEM transition about to start, for example because a driver
+ *	that cannot take part in it has said so.
+ *	Called by pm_suspend() before tasks are frozen and before @begin().  If
+ *	it returns true, the system suspends to idle instead, which needs nothing
+ *	from the platform.  A refusal found only once the transition has started
+ *	still fails it.
+ *	This callback is optional.
  */
 struct platform_suspend_ops {
 	int (*valid)(suspend_state_t state);
@@ -129,6 +138,7 @@ struct platform_suspend_ops {
 	bool (*suspend_again)(void);
 	void (*end)(void);
 	void (*recover)(void);
+	bool (*deep_vetoed)(void);
 };
 
 struct platform_s2idle_ops {
@@ -161,6 +171,7 @@ extern unsigned int pm_dark_wake_irq;
 #define PM_SUSPEND_FLAG_FW_RESUME	BIT(1)
 #define PM_SUSPEND_FLAG_NO_PLATFORM	BIT(2)
 #define PM_SUSPEND_FLAG_DARK_WAKE	BIT(3)
+#define PM_SUSPEND_FLAG_FALLBACK_S2IDLE	BIT(4)
 
 static inline void pm_suspend_clear_flags(void)
 {
@@ -193,6 +204,11 @@ static inline void pm_set_dark_wake_irq(unsigned int irq)
 static inline void pm_set_dark_wake(void)
 {
 	pm_set_dark_wake_irq(0);
+}
+
+static inline void pm_set_suspend_fallback_s2idle(void)
+{
+	pm_suspend_global_flags |= PM_SUSPEND_FLAG_FALLBACK_S2IDLE;
 }
 
 void pm_consume_dark_wake(void);
@@ -275,6 +291,18 @@ static inline bool pm_dark_wake(void)
 	return !!(pm_suspend_global_flags & PM_SUSPEND_FLAG_DARK_WAKE);
 }
 
+/**
+ * pm_suspend_fallback_s2idle - Check if a refused deep sleep asked for s2idle.
+ *
+ * Return 'true' if a PM_SUSPEND_PREPARE notifier refused a platform sleep
+ * (PM_SUSPEND_MEM) because a device must stay powered across sleep and
+ * requested that enter_state() retry the suspend as PM_SUSPEND_TO_IDLE.
+ */
+static inline bool pm_suspend_fallback_s2idle(void)
+{
+	return !!(pm_suspend_global_flags & PM_SUSPEND_FLAG_FALLBACK_S2IDLE);
+}
+
 /* Suspend-to-idle state machnine. */
 enum s2idle_states {
 	S2IDLE_STATE_NONE,      /* Not suspended/suspending. */
@@ -329,6 +357,8 @@ static inline void pm_set_dark_wake_irq(unsigned int irq) {}
 static inline void pm_set_dark_wake(void) {}
 static inline void pm_consume_dark_wake(void) {}
 static inline bool pm_dark_wake(void) { return false; }
+static inline void pm_set_suspend_fallback_s2idle(void) {}
+static inline bool pm_suspend_fallback_s2idle(void) { return false; }
 static inline bool pm_suspend_default_s2idle(void) { return false; }
 
 static inline void suspend_set_ops(const struct platform_suspend_ops *ops) {}
@@ -514,6 +544,7 @@ static inline bool pm_suspended_storage(void)
 extern bool pm_wakeup_pending(void);
 extern void pm_system_wakeup(void);
 extern void pm_system_cancel_wakeup(void);
+extern bool pm_wakeup_hold(bool hold);
 extern void pm_wakeup_clear(unsigned int irq_number);
 void pm_wakeup_consume_irq(unsigned int irq_number);
 extern void pm_system_irq_wakeup(unsigned int irq_number);
@@ -554,6 +585,7 @@ static inline void ksys_sync_helper(void) {}
 static inline bool pm_suspended_storage(void) { return false; }
 static inline bool pm_wakeup_pending(void) { return false; }
 static inline void pm_system_wakeup(void) {}
+static inline bool pm_wakeup_hold(bool hold) { return false; }
 static inline void pm_wakeup_clear(bool reset) {}
 static inline void pm_wakeup_consume_irq(unsigned int irq_number) {}
 static inline void pm_system_irq_wakeup(unsigned int irq_number) {}

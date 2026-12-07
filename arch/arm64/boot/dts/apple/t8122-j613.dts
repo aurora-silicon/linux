@@ -98,8 +98,11 @@
 	sound {
 		compatible = "apple,j613-macaudio", "apple,j413-macaudio", "apple,macaudio";
 		model = "MacBook Air J613";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
 		dai-link@0 {
+			reg = <0>;
 			link-name = "Speakers";
 			dai-tdm-idle-mode-0 = "zero";
 			dai-tdm-idle-mode-2 = "zero";
@@ -116,6 +119,7 @@
 		};
 
 		dai-link@1 {
+			reg = <1>;
 			link-name = "Headphone Jack";
 
 			cpu {
@@ -126,14 +130,6 @@
 			};
 		};
 	};
-};
-
-/*
- * The amps' voltage and current sense words reach the speaker ports one bit
- * clock later than the I2S format places them, as on the J615.
- */
-&mca {
-	apple,rx-delay-bclks = <1 1 0 0 0 0>;
 };
 
 &mtp_mt {
@@ -164,4 +160,9 @@
 
 &hpm5 {
 	apple,no-data-role-swap;
+};
+
+/* Through full sleeps and wakes: deep sleep by default. */
+&sleep {
+	apple,sleep-tested;
 };

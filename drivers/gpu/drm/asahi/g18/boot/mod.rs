@@ -37,9 +37,8 @@
 //! The GFX/GFX1 mailbox providers exist only when the loader enabled their
 //! nodes, which it does together with the firmware receipt. A missing
 //! provider is reported and turned into ENODEV, never EPROBE_DEFER, so the
-//! driver core cannot re-run a stage in a deferral loop. The providers
-//! receive by polling unless `apple_mailbox.ascwrap_v8_rx_irq=1` (REQUIRES
-//! USER APPROVAL), so no GPU mailbox interrupt is enabled by default.
+//! driver core cannot re-run a stage in a deferral loop. Like the other
+//! ASC mailboxes, a provider receives by interrupt while it is started.
 //!
 //! Safety rules this module follows:
 //! - Every SGX or ASC wrapper MMIO read follows a PSD read of that block that
@@ -79,10 +78,10 @@ use kernel::{
     error::{from_err_ptr, to_result},
     io::{mem::DevresIoMem, Io, IoSysMap, Mmio, MmioRaw, Region},
     macros::vtable,
-    new_mutex, platform,
+    new_condvar, new_mutex, platform,
     prelude::*,
     soc::apple::rtkit,
-    sync::{aref::ARef, Arc, Mutex},
+    sync::{aref::ARef, Arc, CondVar, Mutex},
     time::{delay::fsleep, Delta, Instant, Monotonic},
 };
 
@@ -944,7 +943,7 @@ impl G18RoleState {
                 } else {
                     let length = (declared.min(CRASHLOG_MAX_BYTES) + 3) & !3;
                     let length = length.min(size - offset);
-                    match KVVec::from_elem(0u8, length, GFP_KERNEL) {
+                    match KVVec::from_elem(0u8, length, GFP_NOWAIT) {
                         Ok(mut bytes) => {
                             if map.copy(offset, &mut bytes).is_ok() {
                                 dev_err!(dev, "G18_CRASHLOG {} found at {}+{:#x} (PA {:#x})\n",
@@ -1416,6 +1415,37 @@ impl G18Session {
             fsleep(Delta::from_millis(1));
         }
         dev_err!(self.device(), "G18_POWER wake did not retire {:?}\n", counters);
+        Err(ETIMEDOUT)
+    }
+
+    /// Publish `IdlePowerOff(enable)` on GFX's control ring and wait for
+    /// retirement. Restoring `enable = true` after bring-up lets firmware
+    /// power-gate the GPU cores when idle instead of holding them awake.
+    fn set_idle_power_off(&mut self, enable: bool) -> Result {
+        let target = self.memory.as_mut().ok_or(EIO)?.publish_idle_policy(enable)?;
+        Pin::new(&mut self.roles[G18Role::Gfx.index()].rtkit)
+            .send_message(EP_GFX_INTERRUPTS, IDLE_POLICY_WAKE)?;
+        let mut counters = [[0; 3]; 2];
+        for _ in 0..CONTROL_POLLS {
+            self.check_faults("idle power-off policy")?;
+            counters = self.memory.as_mut().ok_or(EIO)?.control_counters()?;
+            if counters[0] == [target; 3] {
+                dev_info!(
+                    self.device(),
+                    "G18_POWER idle_power_off={} retired {:?}\n",
+                    u32::from(enable),
+                    counters
+                );
+                return Ok(());
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        dev_err!(
+            self.device(),
+            "G18_POWER idle_power_off={} did not retire {:?}\n",
+            u32::from(enable),
+            counters
+        );
         Err(ETIMEDOUT)
     }
 
@@ -2130,17 +2160,37 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
     Ok(Retained(Some(session)))
 }
 
+/// Synchronizes `STAGE_RENDER` probe unwind with its workqueue worker so
+/// devres-managed MMIO mappings stay alive until the worker finishes.
+#[pin_data]
+struct StageRenderDone {
+    #[pin]
+    result: Mutex<Option<Result>>,
+    #[pin]
+    done: CondVar,
+}
+
 fn stage_firmware(pdev: &platform::Device<Core<'_>>, probe: T8152Probe) -> Result<Arc<dyn G18Runtime>> {
     let dev: &kernel::device::Device<Core<'_>> = pdev.as_ref();
     let stage = probe.stage;
     let mut retained = prepare_firmware_session(pdev, probe)?;
     if stage == STAGE_RENDER {
         // A shallow workqueue stack avoids nesting render builders beneath
-        // platform probe/module loading. The closure owns the retained session
-        // before any ASC start, including on spawn failure and every exit.
+        // platform probe/module loading. Keep probe alive until the worker
+        // finishes and drops the retained session so devres-owned register
+        // mappings (DevresIoMem) remain valid for the entire replay.
+        let completion: Arc<StageRenderDone> = Arc::pin_init(
+            try_pin_init!(StageRenderDone {
+                result <- new_mutex!(None, "StageRenderDone::result"),
+                done <- new_condvar!("StageRenderDone::done"),
+            }),
+            GFP_KERNEL,
+        )?;
+        let worker_done = completion.clone();
         kernel::workqueue::system_long().try_spawn(GFP_KERNEL, move || {
             let result = match retained.0.as_mut() {
-                Some(session) => session.run(), None => Err(EIO),
+                Some(session) => session.run(),
+                None => Err(EIO),
             };
             if let Some(session) = retained.0.as_mut() {
                 dev_info!(session.device(), "G18_RENDER_STAGE_DONE result={:?} owners=retained\n", result);
@@ -2151,19 +2201,42 @@ fn stage_firmware(pdev: &platform::Device<Core<'_>>, probe: T8152Probe) -> Resul
             }
             let _ = retained.stop("render worker end");
             if let Some(session) = retained.0.as_mut() {
-                for _ in 0..4 { if session.drain().is_err() { break; } }
-                if let Some(memory) = session.memory.as_ref() { memory.log_trace_journal(&session.dev); }
+                for _ in 0..4 {
+                    if session.drain().is_err() {
+                        break;
+                    }
+                }
+                if let Some(memory) = session.memory.as_ref() {
+                    memory.log_trace_journal(&session.dev);
+                }
             }
             drop(retained);
+            *worker_done.result.lock() = Some(result);
+            worker_done.done.notify_all();
         })?;
-        dev_info!(dev, "G18_RENDER_WORKER queued; ENODEV is diagnostic, watch G18_RENDER_H1_PASS/FAIL and G18_RENDER_STAGE_DONE\n");
-        return Err(ENODEV);
+        dev_info!(dev, "G18_RENDER_WORKER queued; waiting for completion before probe unwind\n");
+        let mut guard = completion.result.lock();
+        while guard.is_none() {
+            completion.done.wait(&mut guard);
+        }
+        let result = guard.take().unwrap_or(Err(EIO));
+        drop(guard);
+        return match result {
+            Ok(()) => {
+                dev_info!(
+                    dev,
+                    "G18 stage {} complete; exiting ENODEV with every owner retained\n",
+                    stage
+                );
+                Err(ENODEV)
+            }
+            Err(error) => Err(error),
+        };
     }
     let session = retained.0.as_mut().ok_or(EIO)?;
     let result = session.run();
     dev_info!(dev, "G18 stage {} transaction result={:?}\n", stage, result);
     if result.is_err() {
-        if stage == STAGE_RENDER { dev_err!(dev, "G18_RENDER_H1_FAIL result={:?} owners=retained no-retry\n", result); }
         session.dump_fault_evidence("failed stage");
     }
     let _ = retained.stop("stage end");

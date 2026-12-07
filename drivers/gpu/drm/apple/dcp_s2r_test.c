@@ -13,6 +13,7 @@ enum dcp_s2r_test_op {
 	DCP_S2R_TEST_EXT_RTKIT_CYCLED,
 	DCP_S2R_TEST_EXT_RTKIT_SLEEP,
 	DCP_S2R_TEST_WARM_RTKIT_BOOT,
+	DCP_S2R_TEST_EXT_WITHDRAW_DPTX,
 };
 
 struct dcp_s2r_test_ctx {
@@ -22,9 +23,16 @@ struct dcp_s2r_test_ctx {
 	struct device disp_dart;
 	struct device_node node;
 	enum dcp_s2r_test_op ops[8];
+	u32 coproc_regs[0x50 / sizeof(u32)];
 	u32 dcp_streams;
 	u32 disp_streams;
 	unsigned int nops;
+	unsigned int idle_calls;
+	unsigned int undo_calls;
+	int idle_ret;
+	bool rtkit_crashed;
+	bool withdraw_saw_hpd_done;
+	bool withdraw_saw_crtc_off;
 };
 
 static struct dcp_s2r_test_ctx *dcp_s2r_test_current(struct kunit **out_test)
@@ -61,6 +69,8 @@ static int dcp_s2r_test_ext_domains_on(struct apple_dcp *dcp)
 
 	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
 	dcp_s2r_test_push(ctx, DCP_S2R_TEST_EXT_DOMAINS_ON);
+	/* As the real power-on does once the CPU reads on. */
+	dcp->ext_idle_domains_off = false;
 	return 0;
 }
 
@@ -124,6 +134,18 @@ static int dcp_s2r_test_warm_rtkit_boot(struct apple_dcp *dcp)
 	return 0;
 }
 
+static int dcp_s2r_test_ext_withdraw_dptx(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->withdraw_saw_hpd_done = completion_done(&dcp->typec_iomfb_hpd_ready);
+	ctx->withdraw_saw_crtc_off = READ_ONCE(dcp->typec_crtc_off);
+	dcp_s2r_test_push(ctx, DCP_S2R_TEST_EXT_WITHDRAW_DPTX);
+	return 0;
+}
+
 static struct dcp_s2r_test_ctx *dcp_s2r_test_setup(struct kunit *test,
 						   const struct apple_dcp_hw_data *hw)
 {
@@ -155,6 +177,8 @@ static struct dcp_s2r_test_ctx *dcp_s2r_test_setup(struct kunit *test,
 				   dcp_s2r_test_display_streams);
 	kunit_activate_static_stub(test, dcp_s2r_ext_rtkit_wake, dcp_s2r_test_ext_rtkit_wake);
 	kunit_activate_static_stub(test, dcp_s2r_warm_rtkit_boot, dcp_s2r_test_warm_rtkit_boot);
+	kunit_activate_static_stub(test, dcp_external_withdraw_dptx_locked,
+				   dcp_s2r_test_ext_withdraw_dptx);
 
 	return ctx;
 }
@@ -210,7 +234,14 @@ static void dcp_s2r_t8103_warm_restart_wake_order(struct kunit *test)
 {
 	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8103);
 
+	/*
+	 * Only a firmware 27 panel sends the opaque-X property again after a
+	 * warm restart (iomfb_opaque_x_restarted()); this pipe keeps its state.
+	 */
+	atomic_set(&ctx->dcp->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
 	KUNIT_ASSERT_EQ(test, dcp_s2r_warm_restart(ctx->dcp), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctx->dcp->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_READY);
 	KUNIT_EXPECT_EQ(test, ctx->nops, 4U);
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
 	KUNIT_EXPECT_EQ(test, ctx->ops[1], DCP_S2R_TEST_DCP_STREAMS_ON);
@@ -220,10 +251,212 @@ static void dcp_s2r_t8103_warm_restart_wake_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->disp_streams, dcp_s2r_t8103.disp_streams);
 }
 
+/*
+ * T8142 DCPExt (V27 Type-C): DPMS power-off keeps DPTX up, so deep-sleep
+ * dcp_external_stop_locked() is what drops the link. It must reinitialize
+ * typec_iomfb_hpd_ready and mark typec_crtc_off before lowering HPD so
+ * resume waits for IOMFB's fresh VideoInterface/HPD before powering on and
+ * setting the mode, and the synthetic unplug does not drop the connector.
+ */
+static void dcp_s2r_t8142_dcpext_stop_rearms_hpd_ready(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8142_dcpext);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	mutex_init(&dcp->external_lock);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	complete_all(&dcp->typec_iomfb_hpd_ready);
+
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].connected = true;
+
+	scoped_guard(mutex, &dcp->external_lock)
+		KUNIT_ASSERT_EQ(test, dcp_external_stop_locked(dcp, dcp->external_generation), 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_EXT_WITHDRAW_DPTX);
+	KUNIT_EXPECT_FALSE(test, ctx->withdraw_saw_hpd_done);
+	KUNIT_EXPECT_TRUE(test, ctx->withdraw_saw_crtc_off);
+	KUNIT_EXPECT_FALSE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_TRUE(test, dcp->external_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->typec_crtc_off);
+}
+
+/*
+ * Retained external H17P pipes handle unplugs through dcp_external_hotplug()
+ * while presentation is paused; link withdrawal must not pre-set
+ * typec_crtc_off or disturb typec_iomfb_hpd_ready.
+ */
+static void dcp_s2r_t8140_retained_ext_stop_unchanged(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8140_external);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	mutex_init(&dcp->external_lock);
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->iomfb.lock);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	complete_all(&dcp->typec_iomfb_hpd_ready);
+
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
+	dcp->typec_cable_connected = true;
+	dcp->dptxport[0].enabled = true;
+	dcp->dptxport[0].connected = true;
+
+	scoped_guard(mutex, &dcp->external_lock)
+		KUNIT_ASSERT_EQ(test, dcp_external_stop_locked(dcp, dcp->external_generation), 0);
+
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_EXT_WITHDRAW_DPTX);
+	KUNIT_EXPECT_TRUE(test, ctx->withdraw_saw_hpd_done);
+	KUNIT_EXPECT_FALSE(test, ctx->withdraw_saw_crtc_off);
+	KUNIT_EXPECT_TRUE(test, completion_done(&dcp->typec_iomfb_hpd_ready));
+	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
+	KUNIT_EXPECT_TRUE(test, dcp->external_stopped);
+	KUNIT_EXPECT_TRUE(test, dcp->typec_crtc_off);
+}
+
+static int dcp_s2r_test_500(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	return 0;
+}
+
+static int dcp_s2r_test_rtkit_idle(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->idle_calls++;
+	return ctx->idle_ret;
+}
+
+static bool dcp_s2r_test_rtkit_crashed(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	return ctx->rtkit_crashed;
+}
+
+static void dcp_s2r_test_idle_undo(struct apple_dcp *dcp)
+{
+	struct kunit *test;
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_current(&test);
+
+	KUNIT_EXPECT_PTR_EQ(test, dcp, ctx->dcp);
+	ctx->undo_calls++;
+}
+
+static struct dcp_s2r_test_ctx *dcp_s2r_quiesce_test_setup(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8140);
+	struct apple_dcp *dcp = ctx->dcp;
+
+	/*
+	 * dcp_s2r_quiesce() runs dcp_s2r_put_darts() on entry and error; clear
+	 * the unreferenced dummy device pointers from dcp_s2r_test_setup().
+	 */
+	dcp->s2r_dcp_dart = NULL;
+	dcp->s2r_disp_dart = NULL;
+	dcp->coproc_reg = (void __iomem *)ctx->coproc_regs;
+	dcp->s2r_refused_off = true;
+	mutex_init(&dcp->s2r_dart_lock);
+	init_completion(&dcp->s2r_dart_done);
+	init_waitqueue_head(&dcp->channels_idle_wq);
+
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_CONTROL / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	ctx->coproc_regs[APPLE_DCP_COPROC_CPU_STATUS / sizeof(u32)] =
+		APPLE_DCP_COPROC_CPU_STATUS_IDLE | APPLE_DCP_COPROC_CPU_STATUS_STOPPED;
+
+	kunit_activate_static_stub(test, dcp_s2r_500, dcp_s2r_test_500);
+	kunit_activate_static_stub(test, dcp_s2r_rtkit_idle, dcp_s2r_test_rtkit_idle);
+	kunit_activate_static_stub(test, dcp_s2r_rtkit_crashed, dcp_s2r_test_rtkit_crashed);
+	kunit_activate_static_stub(test, dcp_s2r_idle_undo, dcp_s2r_test_idle_undo);
+
+	return ctx;
+}
+
+/*
+ * A refused RTKit idle must not send a second apple_rtkit_idle_with() while AP
+ * power may already be idle: fail straight into the undo path and leave the
+ * running firmware marked s2r_refused_off.
+ */
+static void dcp_s2r_quiesce_refused_idle_no_retry(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_test_setup(test);
+	u32 status = 0;
+
+	ctx->idle_ret = -ETIME;
+	ctx->rtkit_crashed = false;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(ctx->dcp, &status), -ETIME);
+	KUNIT_EXPECT_EQ(test, ctx->idle_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->undo_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->dcp->s2r_refused_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->crashed));
+}
+
+/*
+ * If RTKit reports a crash during the idle attempt, do not send AP on or leave
+ * s2r_refused_off pretending the firmware is still running.
+ */
+static void dcp_s2r_quiesce_crashed_idle_skips_undo(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_test_setup(test);
+	u32 status = 0;
+
+	ctx->idle_ret = -ETIME;
+	ctx->rtkit_crashed = true;
+	ctx->dcp->s2r_refused_off = true;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(ctx->dcp, &status), -ETIME);
+	KUNIT_EXPECT_EQ(test, ctx->idle_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->undo_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp->s2r_refused_off);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->dcp->crashed));
+}
+
+static void dcp_s2r_quiesce_idle_success(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_test_setup(test);
+	u32 status = 0;
+
+	ctx->idle_ret = 0;
+	ctx->rtkit_crashed = false;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(ctx->dcp, &status), 0);
+	KUNIT_EXPECT_EQ(test, ctx->idle_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->undo_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->dcp->s2r_refused_off);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(ctx->dcp->crashed));
+	KUNIT_EXPECT_EQ(test, status,
+			(u32)(APPLE_DCP_COPROC_CPU_STATUS_IDLE |
+			      APPLE_DCP_COPROC_CPU_STATUS_STOPPED));
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t8103_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8140_dcpext_wake_order),
 	KUNIT_CASE(dcp_s2r_t8103_warm_restart_wake_order),
+	KUNIT_CASE(dcp_s2r_t8142_dcpext_stop_rearms_hpd_ready),
+	KUNIT_CASE(dcp_s2r_t8140_retained_ext_stop_unchanged),
+	KUNIT_CASE(dcp_s2r_quiesce_refused_idle_no_retry),
+	KUNIT_CASE(dcp_s2r_quiesce_crashed_idle_skips_undo),
+	KUNIT_CASE(dcp_s2r_quiesce_idle_success),
 	{}
 };
 
