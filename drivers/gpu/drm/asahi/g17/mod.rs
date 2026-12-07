@@ -2585,7 +2585,7 @@ impl Gpu {
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
         *gpu.shared.state.lock() = Some(firmware);
-        if m5 && submits {
+        if submits {
             let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
             // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
             let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
