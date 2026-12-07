@@ -1758,12 +1758,15 @@ mod ta_mode_tests {
         variant::{Firmware, Variant, V25F84, V25G83, V26A428},
     };
 
-    fn selected(firmware: &Firmware) -> &'static Variant {
+    /// The variant of the build `firmware` admits for macOS `os_version`.
+    fn selected(firmware: &Firmware, os_version: [u32; 3]) -> &'static Variant {
         match firmware {
             Firmware::Fixed(variant) => variant,
             Firmware::Identified(builds) => {
-                assert_eq!(builds.len(), 1);
-                builds[0].variant
+                let mut matching = builds.iter().filter(|b| b.os_version == os_version);
+                let build = matching.next().unwrap();
+                assert!(matching.next().is_none());
+                build.variant
             }
         }
     }
@@ -1799,7 +1802,8 @@ mod ta_mode_tests {
     #[test]
     fn policy_is_local_to_the_admitted_t6041_builds() {
         let [f84, g83_40, g83_32, b123] = t6041_variants();
-        let pro = selected(&crate::hw::t6040::CONFIG.firmware);
+        let pro = selected(&crate::hw::t6040::CONFIG.firmware, [26, 6, 2]);
+        let pro_b123 = selected(&crate::hw::t6040::CONFIG.firmware, [27, 2, 0]);
         assert_eq!(f84.compute, crate::g17::fw::compute::ComputeProgram::V25F84);
         assert!(f84.split_firmware_area);
         // 25G83 keeps the M4 Pro's queue and compute rules on the M4 Max.
@@ -1832,6 +1836,13 @@ mod ta_mode_tests {
         assert!(b123.ta_mode_1);
         assert_eq!(b123.tvb_normal_blocks, crate::g17::fw::buffer::NORMAL_MAX_BLOCKS);
         assert!(!pro.ta_mode_1);
+        // The M4 Pro runs 26B123 with the M4 Max's 26B123 rules.
+        assert_eq!(pro_b123.compute, b123.compute);
+        assert_eq!(pro_b123.split_firmware_area, b123.split_firmware_area);
+        assert_eq!(pro_b123.programs, b123.programs);
+        assert_eq!(pro_b123.ta_mode_1, b123.ta_mode_1);
+        assert_eq!(pro_b123.tvb_normal_blocks, b123.tvb_normal_blocks);
+        assert_eq!(pro_b123.render_id_at_create, b123.render_id_at_create);
         assert!(!V25F84.ta_mode_1);
         assert!(!V25G83.ta_mode_1);
         assert!(!V26A428.ta_mode_1);
