@@ -75,6 +75,11 @@ static bool dcp_mode_settable(struct apple_dcp *dcp, const struct drm_display_mo
 	(void)mode;
 	return dcp->listed;
 }
+static const struct drm_display_mode *
+dcp_crtc_phys_mode(const struct drm_crtc_state *cs)
+{
+	return &cs->mode;
+}
 static void dcp_poweron(struct platform_device *pdev)
 {
 	assert(pdev == test_crtc.dcp);
@@ -153,7 +158,7 @@ int main(void)
 }
 '''
 
-GUARD = re.compile(r'\tif \(!dcp_mode_settable\(dcp, &cs->mode\)\) \{.*?\n\t\}\n', re.S)
+GUARD = re.compile(r'\tif \(!dcp_mode_settable\(dcp, phys\)\) \{.*?\n\t\}\n', re.S)
 
 
 def main():

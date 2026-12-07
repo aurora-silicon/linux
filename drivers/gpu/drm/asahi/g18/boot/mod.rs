@@ -70,7 +70,7 @@ use core::{
     ffi::c_void,
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{fence, AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 use kernel::{
     bindings, c_str,
@@ -194,6 +194,12 @@ const EP_GFX_MESSAGES: u8 = g17_rtkit::ENDPOINT_GFX_MESSAGES; // 0x20
 const EP_GFX_INTERRUPTS: u8 = g17_rtkit::ENDPOINT_GFX_INTERRUPTS; // 0x21
 /// Init-data ACK on EP 0x20 (b000 0x24c78), identical to M5.
 const INITDATA_ACK: u64 = 0x0009_0000_0000_0000;
+/// Firmware event/report notification on EP 0x20 (g17 `MSG_EVENTS`).
+const MSG_EVENTS: u64 = 0x0042_0000_0000_0000;
+/// Offset of the firmware producer word inside a report ring state block.
+const STATS_PRODUCER_OFFSET: usize = 0x20;
+/// Capacity of each role's firmware statistics ring (256 slots, identical to G17).
+const STATS_CAPACITY: u32 = 256;
 /// EP 0x21 device-control doorbell for the idle-policy wake (M5 value,
 /// unchanged in the 26A428 EP 0x21 handler 0x254cc-0x25610).
 const IDLE_POLICY_WAKE: u64 = 0x0084_0000_0000_0011;
@@ -889,11 +895,55 @@ struct G18RoleState {
     crashed: AtomicBool,
     crash_dumped: AtomicBool,
     messages: AtomicU32,
+    /// Cached kernel VA of this role's `STATS` ring state (`status_a + 0x280`),
+    /// published before init-data roots and cleared when the ASC CPU stops.
+    stats_state: AtomicUsize,
 }
 
 impl G18RoleState {
     fn crashed(&self) -> bool {
         self.crashed.load(Ordering::Acquire)
+    }
+
+    fn set_stats_state(&self, ptr: usize) {
+        self.stats_state.store(ptr, Ordering::Release);
+    }
+
+    fn clear_stats_state(&self) {
+        self.stats_state.store(0, Ordering::Release);
+    }
+
+    /// Advance this role's `STATS` ring consumer cursor to the firmware's
+    /// producer cursor.
+    ///
+    /// Both G18G roles continuously emit telemetry into `STATS_RING` while
+    /// awake. Leaving the 256-slot ring full causes firmware to re-emit
+    /// `MSG_EVENTS` (`0x0042`) thousands of times per second.
+    ///
+    /// Called exclusively from `G18RtkitOps::recv_message_early`, which the
+    /// mailbox driver serializes per role. Uses plain volatile 32-bit accesses
+    /// (never RMW atomics) because the backing GEM vmap is write-combined.
+    fn drain_stats_ring(&self) {
+        let base = self.stats_state.load(Ordering::Acquire);
+        if base == 0 {
+            return;
+        }
+        let consumer_ptr = base as *mut u32;
+        let producer_ptr = (base + STATS_PRODUCER_OFFSET) as *const u32;
+        fence(Ordering::Acquire);
+        // SAFETY: `base` was bounds- and alignment-checked in
+        // `G18FirmwareMemory::stats_state_ptrs` and points into the retained
+        // WC vmap; per-role RX callbacks are serialized by the mailbox driver.
+        let consumer = u32::from_le(unsafe { core::ptr::read_volatile(consumer_ptr) });
+        // SAFETY: as above; `+0x20` is inside the checked `0x24`-byte span.
+        let producer = u32::from_le(unsafe { core::ptr::read_volatile(producer_ptr) });
+        fence(Ordering::Acquire);
+        if consumer < STATS_CAPACITY && producer < STATS_CAPACITY && consumer != producer {
+            fence(Ordering::SeqCst);
+            // SAFETY: host owns the consumer cursor word at `base + 0x00`.
+            unsafe { core::ptr::write_volatile(consumer_ptr, producer.to_le()) };
+            fence(Ordering::SeqCst);
+        }
     }
 
     /// Scan the role's `__DATA` for a `CLHE` crashlog and dump it. Firmware
@@ -943,7 +993,7 @@ impl G18RoleState {
                 } else {
                     let length = (declared.min(CRASHLOG_MAX_BYTES) + 3) & !3;
                     let length = length.min(size - offset);
-                    match KVVec::from_elem(0u8, length, GFP_KERNEL) {
+                    match KVVec::from_elem(0u8, length, GFP_NOWAIT) {
                         Ok(mut bytes) => {
                             if map.copy(offset, &mut bytes).is_ok() {
                                 dev_err!(dev, "G18_CRASHLOG {} found at {}+{:#x} (PA {:#x})\n",
@@ -984,6 +1034,8 @@ impl rtkit::Operations for G18RtkitOps {
     type Data = Arc<G18RoleState>;
     type Buffer = G18NoRtkitBuffer;
 
+    const RECV_MESSAGE_EARLY_RAW: bool = true;
+
     fn recv_message_early(
         data: <Self::Data as kernel::types::ForeignOwnable>::Borrowed<'_>,
         endpoint: u8,
@@ -991,6 +1043,10 @@ impl rtkit::Operations for G18RtkitOps {
     ) -> bool {
         if endpoint == EP_GFX_MESSAGES && message == INITDATA_ACK {
             data.acked.store(true, Ordering::Release);
+            true
+        } else if endpoint == EP_GFX_MESSAGES && message == MSG_EVENTS {
+            data.messages.fetch_add(1, Ordering::Relaxed);
+            data.drain_stats_ring();
             true
         } else {
             false
@@ -1161,6 +1217,7 @@ impl G18Session {
                 }
             }
             log_cpu_state(self.dev.as_ref().as_ref(), role, "after-stop", &self.roles[role.index()].provider);
+            self.states[role.index()].clear_stats_state();
         }
         failure.map_or(Ok(()), Err)
     }
@@ -1324,6 +1381,10 @@ impl G18Session {
         memory.log_summary(&self.dev);
         dev_info!(self.dev.as_ref(), "G18_INIT status links before publish {:x?}; counters {:?}\n",
             memory.status_links()?, memory.control_counters()?);
+        let stats_ptrs = memory.stats_state_ptrs()?;
+        for (state, ptr) in self.states.iter().zip(stats_ptrs) {
+            state.set_stats_state(ptr);
+        }
         Ok(())
     }
 
@@ -1415,6 +1476,37 @@ impl G18Session {
             fsleep(Delta::from_millis(1));
         }
         dev_err!(self.device(), "G18_POWER wake did not retire {:?}\n", counters);
+        Err(ETIMEDOUT)
+    }
+
+    /// Publish `IdlePowerOff(enable)` on GFX's control ring and wait for
+    /// retirement. Restoring `enable = true` after bring-up lets firmware
+    /// power-gate the GPU cores when idle instead of holding them awake.
+    fn set_idle_power_off(&mut self, enable: bool) -> Result {
+        let target = self.memory.as_mut().ok_or(EIO)?.publish_idle_policy(enable)?;
+        Pin::new(&mut self.roles[G18Role::Gfx.index()].rtkit)
+            .send_message(EP_GFX_INTERRUPTS, IDLE_POLICY_WAKE)?;
+        let mut counters = [[0; 3]; 2];
+        for _ in 0..CONTROL_POLLS {
+            self.check_faults("idle power-off policy")?;
+            counters = self.memory.as_mut().ok_or(EIO)?.control_counters()?;
+            if counters[0] == [target; 3] {
+                dev_info!(
+                    self.device(),
+                    "G18_POWER idle_power_off={} retired {:?}\n",
+                    u32::from(enable),
+                    counters
+                );
+                return Ok(());
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        dev_err!(
+            self.device(),
+            "G18_POWER idle_power_off={} did not retire {:?}\n",
+            u32::from(enable),
+            counters
+        );
         Err(ETIMEDOUT)
     }
 
@@ -2089,6 +2181,7 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
             crashed: AtomicBool::new(false),
             crash_dumped: AtomicBool::new(false),
             messages: AtomicU32::new(0),
+            stats_state: AtomicUsize::new(0),
         }, GFP_KERNEL)?;
         let rtkit = rtkit::RtKit::<G18RtkitOps>::new_g17p(drm.as_ref().as_ref(), None, role.index(), state.clone())
             .map_err(|error| no_probe_defer(dev, role.name(), "RTKit mailbox", error))?;

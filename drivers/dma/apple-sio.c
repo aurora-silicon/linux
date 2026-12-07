@@ -3229,6 +3229,8 @@ static __maybe_unused int sio_suspend(struct device *dev)
 		return ret;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_quiesced(dev);
 
 	return 0;
 }
@@ -3263,6 +3265,8 @@ static __maybe_unused int sio_resume(struct device *dev)
 	sio_release_stale(sio);
 	WRITE_ONCE(sio->rpm_stopped, false);
 	WRITE_ONCE(sio->rtk_unavailable, false);
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		apple_sleep_coproc_set_ready(dev, false);
 
 	return 0;
 }
@@ -3291,8 +3295,11 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (sio->asleep || sio->rpm_stopped)
+	if (sio->asleep || sio->rpm_stopped) {
+		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+			apple_sleep_coproc_set_quiesced(dev);
 		return 0;
+	}
 
 	if (!pm_suspend_via_firmware()) {
 		if (sio->hw->stop_at_commit)
@@ -3373,7 +3380,7 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 			return 0;
 		}
 	}
-	if (sio->hw->commit_stop)
+	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
 		apple_sleep_coproc_set_ready(dev, false);
 	/*
 	 * A refused sleep: an idled firmware doesn't wake with its power kept, and SIO_CPU shares

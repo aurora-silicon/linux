@@ -35,6 +35,8 @@
 				#address-cells = <1>;
 				#size-cells = <0>;
 				apple,pmp = <&pmp>;
+				apple,cpu-memory-floor = <0x21 2 0x25 4>;
+				phandle = <0x104>;
 
 				/*
 				 * The gate points the DCP at this entry (apple,pmp-report)

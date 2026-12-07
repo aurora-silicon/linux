@@ -79,6 +79,8 @@ struct State {
     owners: [u64; cfg::RENDER_SLOTS],
     /// Slots whose `owners[slot]` is non-zero (maintained by [`Self::set_owner`]).
     occupied: u64,
+    /// Owner-local pair identity, held for the lifetime of its parameter buffer.
+    pair_indices: [u8; cfg::RENDER_SLOTS],
     epochs: [u64; cfg::RENDER_SLOTS],
     quarantined: u64,
     /// Quarantined slots whose failed work is all spared (innocent): waiting publications fail
@@ -143,6 +145,7 @@ impl State {
             refs: [0; cfg::RENDER_SLOTS],
             owners: [0; cfg::RENDER_SLOTS],
             occupied: 0,
+            pair_indices: [0; cfg::RENDER_SLOTS],
             epochs: [0; cfg::RENDER_SLOTS],
             quarantined: 0,
             spared: 0,
@@ -310,6 +313,10 @@ impl State {
         if self.owners[slot] != owner {
             self.wide &= !bit;
             self.sustained &= !bit;
+            let used = (1..cfg::RENDER_SLOTS)
+                .filter(|other| owner != 0 && self.owns_live(owner, *other))
+                .fold(0u64, |used, other| used | 1 << self.pair_indices[other]);
+            self.pair_indices[slot] = used.trailing_ones() as u8;
         }
         self.owners[slot] = owner;
         if owner != 0 {
@@ -1579,6 +1586,15 @@ impl Pool {
         }
         released
     }
+    pub(crate) fn pair_index(&self, owner: u64, slot: u8) -> Result<u8> {
+        let state = self.state.lock();
+        let slot = usize::from(slot);
+        if owner == 0 || !state.owns_live(owner, slot) {
+            return Err(ECANCELED);
+        }
+        Ok(state.pair_indices[slot])
+    }
+
     pub(crate) fn owns_slot(&self, owner: u64, slot: usize) -> bool {
         self.state.lock().owns_live(owner, slot)
     }
@@ -3232,6 +3248,24 @@ mod two_pair_tests {
         }
         drop(lease);
         drop(q1);
+    }
+
+    #[test]
+    fn pair_indices_survive_reclaim_and_refill() {
+        let mut state = State::new();
+        state.set_owner(3, 1);
+        state.set_owner(1, 1);
+        state.set_owner(4, 2);
+        assert_eq!(state.pair_indices[3], 0);
+        assert_eq!(state.pair_indices[1], 1);
+        assert_eq!(state.pair_indices[4], 0);
+
+        assert!(state.release_unused_sibling(3, Some(1), true));
+        state.set_owner(2, 1);
+        assert_eq!(state.pair_indices[1], 1);
+        assert_eq!(state.pair_indices[2], 0);
+        state.set_owner(3, 3);
+        assert_eq!(state.pair_indices[3], 0);
     }
 
     #[test]

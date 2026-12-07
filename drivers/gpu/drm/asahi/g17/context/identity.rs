@@ -65,6 +65,9 @@ impl WorkStates {
         let mask = (1u64 << STATE_COUNT) - 1;
         (self.pinned.load(Ordering::Acquire) & mask).count_ones() as usize >= STATE_COUNT
     }
+    pub(super) fn has_headroom(&self, min_free: usize) -> bool {
+        STATE_COUNT.saturating_sub(self.used()) > min_free
+    }
     /// Takes a node for `engine`, or none when [`may_take`] refuses. Callers serialize
     /// allocations of one context; releases may run concurrently.
     pub(super) fn allocate(&self, engine: usize) -> Option<u32> {

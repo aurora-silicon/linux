@@ -1310,6 +1310,30 @@ impl RootV27_2 {
         self.graph.dyncfg.pwr.pwr_controller_from_dt
     }
 
+    /// The board's top performance state: the root starts every Globals performance ceiling
+    /// there.
+    pub(crate) fn top_pstate(&self) -> u32 {
+        self.graph.dyncfg.pwr.perf_max_pstate
+    }
+
+    /// Sets every Globals performance ceiling (`g14_v27_2_abi::GLOBALS_PERF_CEILINGS`) to
+    /// `state`, in the hundredths of a state the root wrote them in. The firmware's arbiter
+    /// reads them from memory at its next decision.
+    pub(crate) fn set_perf_ceiling(&self, state: u32) -> Result {
+        let value = state.min(self.top_pstate()).checked_mul(100).ok_or(EINVAL)?;
+        let mut words = [0; g14_v27_2_abi::GLOBALS_PERF_CEILINGS.len()];
+        for (word, offset) in words.iter_mut().zip(g14_v27_2_abi::GLOBALS_PERF_CEILINGS) {
+            *word = self.layout.globals_at(offset).ok_or(EINVAL)?;
+            self.globals.shared_index(*word)?;
+        }
+        for at in words {
+            self.globals.shared_index(at)?.store(value, Ordering::Release);
+            crate::pgtable::clean_poc(self.globals.as_slice()[at..].as_ptr(), 4);
+        }
+        crate::pgtable::poc_barrier();
+        Ok(())
+    }
+
     /// Whether the firmware has installed its command handlers: it clears the installation
     /// request (G14G +0x4c24), which the root sets, once powered initialization has copied
     /// them. Engine entries may be published only after that.

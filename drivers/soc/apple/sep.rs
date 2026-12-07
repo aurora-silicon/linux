@@ -45,6 +45,7 @@ mod sensor_factory;
 mod shim;
 mod shmem;
 mod skdl;
+mod srep;
 mod sks;
 mod sse;
 mod stac;
@@ -938,13 +939,15 @@ struct SepData {
     pnon_owner: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
 
     // What discovery said about the endpoints the driver checks and sends
-    // nothing to (see `sse`, `hibe`, `skdl`).
+    // nothing to (see `sse`, `hibe`, `skdl`, `srep`).
     sse_named: Atomic<bool>,
     sse_layout: Atomic<u32>,
     hibe_named: Atomic<bool>,
     hibe_layout: Atomic<u32>,
     skdl_named: Atomic<bool>,
     skdl_layout: Atomic<u32>,
+    srep_named: Atomic<bool>,
+    srep_layout: Atomic<u32>,
     #[pin]
     scrd_probe: Mutex<ScrdProbe>,
     #[pin]
@@ -1056,6 +1059,9 @@ struct SepData {
 
     #[pin]
     fv_volumes: Mutex<KVec<fv::VolumeMap>>,
+
+    #[pin]
+    fv_unsettled: Mutex<KVec<fv::Unsettled>>,
 
     enrol_frames_accepted: Atomic<u32>,
 
@@ -1380,6 +1386,8 @@ impl SepData {
                 hibe_layout: Atomic::new(0),
                 skdl_named: Atomic::new(false),
                 skdl_layout: Atomic::new(0),
+                srep_named: Atomic::new(false),
+                srep_layout: Atomic::new(0),
                 dma_ring <- new_mutex!(Some(dma_ring)),
                 sbio_exchange_lock <- new_mutex!(()),
                 sbio_rx <- new_mutex!(transfer::Reassembly::new()),
@@ -1415,6 +1423,7 @@ impl SepData {
                 rng <- new_mutex!(None),
                 machine_refkey <- new_mutex!(None),
                 fv_volumes <- new_mutex!(KVec::new()),
+                fv_unsettled <- new_mutex!(KVec::new()),
                 enrol_frames_accepted: Atomic::new(0),
                 rng_shutdown: Atomic::new(false),
                 rng_failures: Atomic::new(0),
@@ -3343,7 +3352,7 @@ impl SepData {
         };
         // Attach-only endpoints: checked and sent nothing (`sse` and `hibe`
         // send nothing at boot on macOS; `skdl` has no Linux receipt or
-        // Apple Pay/FairPlay consumer). Reported before and after the
+        // Apple Pay/FairPlay consumer; `srep` has no Linux consumer). Reported before and after the
         // `PHASE_READY` store, see `ready`. The summary reads the key-store
         // state `finish_bringup()` sets, so it follows the store.
         ready::publish(&**this, keystore_open, keystore_only, || {});
@@ -3389,9 +3398,14 @@ impl SepData {
         let mut host = store::Store::open()?;
         let index = bio::IdentityIndex::load(&mut host)?;
         let mut store = self.store.lock();
-        // Drop the read-only block handle before reopening the owner writable.
-        // Failure leaves a usable read-only store when it can be reopened.
-        *store = None;
+        // Drop the read-only block handle before reopening the owner writable,
+        // preserving enclave-delivered reads so xart_guard's setup window still
+        // sees pre-Linux lockers read during initrd bring-up. Failure leaves a
+        // usable read-only store when it can be reopened.
+        let prior_reads = match store.take() {
+            Some(mut existing) => existing.take_delivered_reads(),
+            None => xart_guard::DeliveredReads::new(),
+        };
         let reopened = (|| {
             let mut new = xart_store::Store::open_owner(
                 true,
@@ -3405,16 +3419,21 @@ impl SepData {
                     new.set_guard(level)?;
                 }
             }
+            new.replay_delivered_reads(&prior_reads);
             Ok(new)
         })();
         let new = match reopened {
             Ok(new) => new,
             Err(e) => {
-                *store = xart_store::Store::open_owner(
+                let mut ro = xart_store::Store::open_owner(
                     false,
                     module_parameters::xart_start_sector.value(),
                 )
                 .ok();
+                if let Some(ro_store) = ro.as_mut() {
+                    ro_store.replay_delivered_reads(&prior_reads);
+                }
+                *store = ro;
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
                 diag::xart_state(false, None);
@@ -3526,6 +3545,8 @@ impl SepData {
 
             skdl::EP_SKDL => self.on_skdl(msg),
 
+            srep::EP_SREP => self.on_srep(msg),
+
             proto::EP_BOOT => self.on_boot(msg),
 
             ep => {
@@ -3579,6 +3600,7 @@ impl SepData {
                     self.sse_discovered(&f);
                     self.hibe_discovered(&f);
                     self.skdl_discovered(&f);
+                    self.srep_discovered(&f);
                     diag::endpoints(table.eps.len());
                     if f.ty == proto::DISCOVER_TYPE_DESCRIPTOR {
                         diag::endpoint(f.param, (msg.msg0 >> 32) as u32);
@@ -3606,6 +3628,7 @@ impl SepData {
             Some(sse::EP_SSE) => self.sse_attach(),
             Some(hibe::EP_HIBE) => self.hibe_attach(),
             Some(skdl::EP_SKDL) => self.skdl_attach(),
+            Some(srep::EP_SREP) => self.srep_attach(),
             _ => {}
         }
     }
@@ -3830,6 +3853,7 @@ impl ready::Bringup for SepData {
         self.sse_attach();
         self.hibe_attach();
         self.skdl_attach();
+        self.srep_attach();
     }
 
     // Publish completion under the same lock that trusted consumers inspect.

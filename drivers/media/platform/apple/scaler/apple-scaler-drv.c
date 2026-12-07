@@ -18,6 +18,7 @@
  * mirrors (V4L2_CID_ROTATE, _HFLIP, _VFLIP: the mirrors apply to the
  * rotated picture).
  */
+#include <kunit/visibility.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -521,7 +522,7 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 	}
 	if (f->yuv) {
 		pix->ycbcr_enc = in.ycbcr_enc;
-		if (ref && v4l2_is_format_yuv(v4l2_format_info(ref->pixelformat)))
+		if (rf && rf->yuv)
 			pix->ycbcr_enc = ref->ycbcr_enc;
 		if (pix->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
 			pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
@@ -530,7 +531,7 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		    pix->ycbcr_enc != V4L2_YCBCR_ENC_BT2020)
 			pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
 		pix->quantization = in.quantization;
-		if (ref && v4l2_is_format_yuv(v4l2_format_info(ref->pixelformat)))
+		if (rf && rf->yuv)
 			pix->quantization = ref->quantization;
 		if (pix->quantization == V4L2_QUANTIZATION_DEFAULT)
 			pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
@@ -542,6 +543,28 @@ static int asc_fill(const struct apple_scaler *asc, struct v4l2_pix_format_mplan
 		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
 	return 0;
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int asc_fill_fmt_kunit(struct v4l2_pix_format_mplane *pix,
+		       const struct v4l2_pix_format_mplane *ref,
+		       u32 default_fourcc, bool fw_fronted)
+{
+	const struct apple_scaler_variant variant = {
+		.fw_fronted = fw_fronted,
+	};
+	struct apple_scaler *asc;
+	int ret;
+
+	asc = kzalloc_obj(*asc);
+	if (!asc)
+		return -ENOMEM;
+	asc->variant = &variant;
+	ret = asc_fill(asc, pix, ref, default_fourcc);
+	kfree(asc);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_fill_fmt_kunit);
+#endif
 
 static struct v4l2_rect asc_full_rect(const struct v4l2_pix_format_mplane *pix)
 {

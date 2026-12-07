@@ -27,9 +27,10 @@ use retirement::{Cursors, RECORD_SLOTS};
 
 use crate::g17::now_ns;
 
-/// Descriptor slots per queue. A kick's descriptor is rewritten when the kick 32 slots later
-/// is published; with IN_FLIGHT kicks outstanding at most, that kick has completed by then.
-const DESCRIPTORS: usize = 32;
+/// Descriptor slots per queue. A kick's descriptor is rewritten when the kick `DESCRIPTORS`
+/// slots later is published; with `IN_FLIGHT` kicks outstanding at most, that kick has
+/// completed by then.
+const DESCRIPTORS: usize = crate::hw::t8140::queues::COMPUTE_DEPTH;
 // Descriptors and cached records are reused by slot, so both must outlast the in-flight window.
 const _: () =
     assert!(retirement::IN_FLIGHT <= DESCRIPTORS && retirement::IN_FLIGHT <= RECORD_SLOTS);
@@ -208,8 +209,9 @@ impl Graph {
         // Keep the compute graph uncached: the firmware writes runtime state
         // into the queue record while the host rewrites its owner fields on
         // rebind (`Graph::set_owner`) and wraps the item ring. Firmware-cached
-        // G17 mappings are non-coherent with host writes and cannot be flushed,
-        // so dirty firmware lines would revert host updates. An installed
+        // G17 mappings are non-coherent with host writes and have no targeted
+        // flush (only a scheduler release flushes the firmware data cache), so
+        // dirty firmware lines would revert host updates. An installed
         // compute graph lives until firmware stop and does not need the reuse
         // pool.
         let mut graph = alloc.kernel(GRAPH_SIZE + mmu::UAT_PGSZ, page, prot, cpu)?;
@@ -1143,7 +1145,8 @@ impl Queue {
         self.configuration.is_some()
             || (!self.quarantined
                 && (self.retire_pending
-                    || self.active.front().is_some_and(|a| a.observed.is_some())))
+                    || (!self.graph.m5
+                        && self.active.front().is_some_and(|a| a.observed.is_some()))))
     }
 
     /// A release has no completion event: keep observing the control consumer
@@ -1232,13 +1235,24 @@ impl Queue {
     }
     fn front_finished(&self) -> bool {
         self.active.front().is_some_and(|active| {
-            active.observed.is_some()
-                || active.ticket.is_some_and(|ticket| {
+            if self.graph.m5 {
+                // M5 never retires on completion record alone (`record_aged && !m5`):
+                // only poll when the completion stamp already covers the front kick
+                // while its completion record or ring consumer cursor lags behind.
+                active.ticket.is_some_and(|ticket| {
                     self.graph
-                        .cursors()
-                        .and_then(|c| c.consumed(ticket.item_producer, ticket.item_count))
-                        .unwrap_or(false)
+                        .stamp()
+                        .is_ok_and(|stamp| retirement::stamp_covers(stamp, ticket.kick))
                 })
+            } else {
+                active.observed.is_some()
+                    || active.ticket.is_some_and(|ticket| {
+                        self.graph
+                            .cursors()
+                            .and_then(|c| c.consumed(ticket.item_producer, ticket.item_count))
+                            .unwrap_or(false)
+                    })
+            }
         })
     }
     fn valid_ticket(&self, active: &Active, ticket: &Ticket) -> Result {
@@ -2928,6 +2942,7 @@ pub(crate) trait Host {
     fn notify(&mut self, message: u64) -> Result;
     fn note_submission(&mut self) -> Result;
     fn submit_m5(&mut self, submission: &crate::g17::fw::m5::queue::HardwareSubmission) -> Result;
+    fn configure_m5(&mut self, submission: &crate::g17::fw::m5::queue::HardwareSubmission) -> Result;
 }
 
 impl Queue {
@@ -3547,6 +3562,7 @@ impl Queue {
                             stamp_va: self.graph.support.gpu_va() + STAMP as u64,
                             execution_share: packet.context.execution_share_id(),
                             readers: self.source_readers.clone(),
+                            render: false,
                         },
                     );
                     if packet.cancel_requested() {
@@ -3652,7 +3668,7 @@ impl Queue {
             // doorbell alone installs the queue, as it did before.
             if let Err(error) = crate::g17::fw::m5::queue::HardwareSubmission::configure_compute(
                 self.qid(), self.kick.low_va(), policy.priority(),
-            ).and_then(|submission| host.submit_m5(&submission)) {
+            ).and_then(|submission| host.configure_m5(&submission)) {
                 pr_warn!("asahi: G17: M5 queue {} installs without its host-port configuration: {:?}\n",
                     self.qid(), error);
             }
@@ -4032,31 +4048,38 @@ impl Drop for Queue {
 }
 
 impl Queue {
-    /// Same immutable singleton identity and current physical epoch.
-    pub(crate) fn has_input_source(
+    /// Number of active compute commands of `source` (in `status`'s VM) published in `epoch`.
+    pub(crate) fn count_input_sources(
         &self,
         source: &Arc<crate::g17::fence::Submission>,
         status: &Arc<VmStatus>,
         epoch: u64,
-    ) -> bool {
-        !self.quarantined
-            && self.replays.len == 0
-            && self.active.iter().any(|active| {
-                active.ticket.is_some_and(|ticket| ticket.epoch == epoch)
+    ) -> usize {
+        if self.quarantined || self.replays.len != 0 {
+            return 0;
+        }
+        self.active
+            .iter()
+            .filter(|active| {
+                !active.stamps_owed
+                    && active.ticket.is_some_and(|ticket| ticket.epoch == epoch)
                     && Arc::ptr_eq(active.packet.completion.status(), status)
                     && active.packet.completion.is_input_source(source)
             })
+            .count()
     }
 
-    pub(crate) fn source_dependency(
+    pub(crate) fn source_dependency_counted(
         &mut self,
         source: &crate::g17::sync_input::Source,
         status: &Arc<VmStatus>,
         epoch: u64,
         consumer: &crate::g17::context::Context,
-    ) -> Result<Option<SourceDependency>> {
+    ) -> Result<Option<(usize, SourceDependency)>> {
+        let mut matched: usize = 0;
+        let mut newest: Option<(u64, u64, bool)> = None;
         for active in self.active.iter() {
-            if !active.packet.completion.is_input_source(&source.submission) {
+            if active.stamps_owed || !active.packet.completion.is_input_source(&source.submission) {
                 continue;
             }
             if !Arc::ptr_eq(active.packet.completion.status(), status) {
@@ -4074,22 +4097,35 @@ impl Queue {
                 return Err(ECANCELED);
             }
             source.submission.source_status()?;
-            let dependency = crate::g17::fw::kick::KickDependency::new(
-                self.qid(),
-                crate::g17::fw::kick::KickTimestamp::new(ticket.kick).ok_or(EIO)?,
-            )
-            .ok_or(EIO)?;
-            let hold = self.source_hint.hold(&self.source_readers)?;
-            return Ok(Some((
-                active.published,
+            matched += 1;
+            if newest.is_none_or(|(published, _, _)| active.published > published) {
+                newest = Some((
+                    active.published,
+                    ticket.kick,
+                    active.packet.context.shares_execution(consumer),
+                ));
+            }
+        }
+        let Some((published, kick, same_execution)) = newest else {
+            return Ok(None);
+        };
+        let dependency = crate::g17::fw::kick::KickDependency::new(
+            self.qid(),
+            crate::g17::fw::kick::KickTimestamp::new(kick).ok_or(EIO)?,
+        )
+        .ok_or(EIO)?;
+        let hold = self.source_hint.hold(&self.source_readers)?;
+        Ok(Some((
+            matched,
+            (
+                published,
                 dependency,
                 self.graph.support.gpu_va() + STAMP as u64,
                 u32::from(self.qid()),
                 hold,
-                active.packet.context.shares_execution(consumer),
-            )));
-        }
-        Ok(None)
+                same_execution,
+            ),
+        )))
     }
 
     /// Preparing a possible wait does not create a firmware consumer. Mark it
@@ -4098,7 +4134,6 @@ impl Queue {
         for active in self.active.iter() {
             if active.packet.completion.is_input_source(&source.submission) {
                 active.packet.completion.note_firmware_consumer();
-                break;
             }
         }
     }

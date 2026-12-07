@@ -491,6 +491,7 @@
 /* The 14-inch M5 Pro has High Power mode */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
 	/* macOS (J714sAP, 26A428) holds DCS 6 and fabric 2 for CPU memcpy */
 	apple,cpu-busy-floor = <6 2>;
 };
@@ -802,4 +803,20 @@
 
 &aop_accel {
 	label = "accel-base";
+};
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0xa4-0xa7) and package thermal budget record ("2PCR", layout 1,
+ * slot 0x100). Only the peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0xa4 4>;
+	apple,power-budget-record = <0x32504352 1 0x100 1>;
+	status = "okay";
 };
