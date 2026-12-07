@@ -759,7 +759,10 @@ fn leak_fuse(dev: &device::Device, lf: &crate::m3::m3_soc::LeakFuse) -> Result<O
         .and_then(|c| {
             lf.values.into_iter().find_map(|name| {
                 let v: KVec<F32> = c.get_property(name).ok()?;
-                (v.len() == 2 && v.iter().all(valid)).then_some((name, Some([v[0], v[1]]), true))
+                match v.as_slice() {
+                    [a, b] if valid(a) && valid(b) => Some((name, Some([*a, *b]), true)),
+                    _ => None,
+                }
             })
         })
         .unwrap_or_else(|| {
