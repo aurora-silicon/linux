@@ -448,6 +448,7 @@ static void dbgview_test_of_match_dwi(struct kunit *test)
 		"apple,t6030-dwi",
 		"apple,t6031-dwi",
 		"apple,t8122-dwi",
+		"apple,t8132-dwi",
 	};
 	const struct of_device_id *table = dbgview_test_of_match();
 	size_t i;

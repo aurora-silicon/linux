@@ -345,6 +345,15 @@ impl Publication {
         self.pending_within(PENDING_PROBE_DEPTH)
     }
 
+    /// A conservative phase read for callers holding an aggregate or device lock.
+    /// Unlike `is_pending()`, this cannot settle links or run fence callbacks.
+    pub(crate) fn pending_without_probe(&self) -> bool {
+        !matches!(
+            self.phase.load(Ordering::Acquire),
+            PHASE_SETTLED_CLEAN | PHASE_FAILED_AFTER_SETTLE
+        )
+    }
+
     fn pending_within(&self, depth: usize) -> bool {
         match self.phase.load(Ordering::Acquire) {
             PHASE_SETTLED_CLEAN | PHASE_FAILED_AFTER_SETTLE => return false,

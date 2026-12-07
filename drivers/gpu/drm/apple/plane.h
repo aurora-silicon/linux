@@ -32,6 +32,8 @@ struct apple_plane_state {
 	struct dcp_surface surf;
 	struct dcp_rect src_rect;
 	struct dcp_rect dst_rect;
+	struct dcp_rect scaled_dst;
+	bool has_scaled_dst;
 	u64 iova;
 	struct dcp_fb_reference *retirement;
 };

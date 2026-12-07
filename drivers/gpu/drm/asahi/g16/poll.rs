@@ -108,6 +108,8 @@ struct StatsSnapshot {
     slots: super::slots::SlotStats,
     engine: super::engine::Stats,
     prof: super::engine::Prof,
+    stats_seen_tags: u64,
+    stats_util_delta_ticks: Option<u64>,
 }
 
 /// The `aurora-g16/stats` debugfs file contents.
@@ -2434,6 +2436,8 @@ impl Firmware {
             slots: self.slots.stats,
             engine: *self.engine.stats,
             prof: *self.engine.prof,
+            stats_seen_tags: self.events.stats_seen_tags,
+            stats_util_delta_ticks: self.events.stats_util_delta_ticks,
         }
     }
 }
@@ -2615,6 +2619,12 @@ impl StatsSnapshot {
         }
         writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
         super::pools::write_uma_shrink_stats(f)?;
+        writeln!(
+            f,
+            "telemetry: seen_tags {:#x} util_delta_ticks {}",
+            self.stats_seen_tags,
+            self.stats_util_delta_ticks.unwrap_or(0)
+        )?;
         let p = &self.prof;
         writeln!(
             f,
