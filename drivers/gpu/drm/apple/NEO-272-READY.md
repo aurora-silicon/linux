@@ -1,1 +1,0 @@
-- 2026-12-08 00:3x NEO-272-READY: overlap with FW-ABI-COMPUTE's #5015 found after opening #5017 (their line landed after my read); comparison posted on #5015 + FW-ABI-COMPUTE.md; proposed keep #5017 (superset: clock ids + match data).
