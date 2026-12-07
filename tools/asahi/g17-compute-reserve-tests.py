@@ -107,6 +107,12 @@ def sources(mutation):
     elif mutation == 'reclaim-unbounded':
         files['runtime.rs'] = files['runtime.rs'].replace(
             'Err(error) if error == EBUSY => return Err(ENOSPC),', 'Err(error) if error == EBUSY => {}', 1)
+    elif mutation == 'kit-kept-bound':
+        files['runtime.rs'] = files['runtime.rs'].replace(
+            'if reserve.kit_unused && deferred.vacated_room() {', 'if false {', 1)
+    elif mutation == 'kit-dropped-for-sibling':
+        files['runtime.rs'] = files['runtime.rs'].replace(
+            '        target.kit_unused &= kit.is_none();\n', '', 1)
     elif mutation == 'keep-idle':
         files['runtime.rs'] = files['runtime.rs'].replace(
             '    if !reserve.context.compute_claimed() {\n        return;\n    }\n', '', 1)
@@ -212,7 +218,8 @@ def compiled(files):
     spares = reserve[reserve.index('const PAGES'):reserve.index('/// An owner\'s spares behind their own lock')]
     vacated_drop = item(files['queue/compute.rs'], 'impl Drop for Vacated {')
     owner = item(runtime, 'pub(super) struct OwnerReserve {') + '\n' + item(runtime, 'impl OwnerReserve {')
-    methods = '\n'.join(item(runtime, sig) for sig in ['    fn owner_reserve(', '    pub(super) fn stock(',
+    methods = '\n'.join(item(runtime, sig) for sig in ['    fn owner_reserve(', '    pub(super) fn note_kit_unused(',
+                                                        '    pub(super) fn stock(',
                                                         '    fn trim_reserves('])
     keep = item(runtime, 'fn keep_backing(')
     replace = lambda text: (text.replace('pub(super) ', '').replace('super::freelist::Pages', 'Pages')
@@ -352,6 +359,19 @@ fn main() {
     registry.trim_reserves(&mut deferred);
     assert!(registry.owner_reserve(2).unwrap().spares.lock().is_empty(), "the pool pass must free idle spares");
     assert!(!registry.owner_reserve(1).unwrap().spares.lock().is_empty(), "a claimed owner keeps its spares");
+    assert!(registry.owner_reserve(1).unwrap().spares.lock().has_kit(), "a claimed owner keeps its kit");
+    // Bound to a reused queue, owner 1's kit is unused; a SUBMIT that stocks a kit (a sibling's)
+    // before the pool pass makes it wanted again.
+    registry.note_kit_unused(1);
+    let (unused, _) = registry.stock(1, None, None, None, Some(Kit::new()));
+    drop(unused);
+    registry.trim_reserves(&mut deferred);
+    assert!(registry.owner_reserve(1).unwrap().spares.lock().has_kit(), "a kit stocked again is kept");
+    registry.note_kit_unused(1);
+    registry.trim_reserves(&mut deferred);
+    assert!(!registry.owner_reserve(1).unwrap().spares.lock().has_kit(), "an unused kit must be freed");
+    assert!(registry.owner_reserve(1).unwrap().spares.lock().fits(ComputeCapacity::Blocks(30)),
+        "the owner keeps its pages");
     drop(deferred);
     // Close: owner 1 exits with its reserve unused; everything was freed exactly once.
     let index = registry.reserves.iter().position(|reserve| reserve.owner == 1).unwrap();
@@ -471,7 +491,8 @@ def main():
     parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
                                                'claim-after-provision', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
-                                               'submit-no-reclaim', 'reclaim-unbounded'])
+                                               'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',
+                                               'kit-dropped-for-sibling'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))
     for f in failures:

@@ -267,11 +267,15 @@ pub(super) struct OwnerReserve {
     spares: Arc<compute::reserve::Reserve>,
     /// A sibling channel found no backing: the next SUBMIT provisions some, if it can.
     wants_sibling: bool,
+    /// The spare kit was provisioned for a fresh queue, and publication bound a reused queue
+    /// instead: the pool pass frees it ([`Registry::trim_reserves`]) unless a SUBMIT stocks a kit
+    /// again first.
+    kit_unused: bool,
 }
 
 impl OwnerReserve {
     pub(super) fn new(owner: u64, context: Arc<Context>, spares: Arc<compute::reserve::Reserve>) -> Self {
-        Self { owner, context, spares, wants_sibling: false }
+        Self { owner, context, spares, wants_sibling: false, kit_unused: false }
     }
 }
 
@@ -635,6 +639,14 @@ impl Registry {
         Ok(())
     }
 
+    /// `owner`, which held no queue, was bound to a reused one: the kit its SUBMIT provisioned
+    /// for a fresh queue ([`Self::compute_lacks`]) is unused.
+    pub(super) fn note_kit_unused(&mut self, owner: u64) {
+        if let Some(reserve) = self.owner_reserve(owner) {
+            reserve.kit_unused = true;
+        }
+    }
+
     fn owner_reserve(&mut self, owner: u64) -> Option<&mut OwnerReserve> {
         self.reserves.iter_mut().find(|reserve| reserve.owner == owner).map(|reserve| &mut **reserve)
     }
@@ -683,6 +695,7 @@ impl Registry {
             return (compute::Vacated::spares(pages, ring, kit), reserve);
         };
         target.wants_sibling = false;
+        target.kit_unused &= kit.is_none();
         let mut spares = target.spares.lock();
         let pages = pages.and_then(|pages| spares.put_pages(pages));
         let ring = ring.and_then(|ring| spares.put_ring(ring));
@@ -786,9 +799,19 @@ impl Registry {
     }
 
     /// The spares of owners without compute commands go to `deferred`, to be freed: an idle
-    /// owner's next SUBMIT provisions again.
+    /// owner's next SUBMIT provisions again. So does an unused spare kit
+    /// ([`OwnerReserve::kit_unused`]).
     fn trim_reserves(&mut self, deferred: &mut DeferredBatch) {
-        for reserve in self.reserves.iter().filter(|reserve| !reserve.context.compute_claimed()) {
+        for reserve in self.reserves.iter_mut() {
+            if reserve.context.compute_claimed() {
+                if reserve.kit_unused && deferred.vacated_room() {
+                    reserve.kit_unused = false;
+                    if let Some(kit) = reserve.spares.lock().take_kit() {
+                        deferred.defer_vacated(compute::Vacated::spares(None, None, Some(kit)));
+                    }
+                }
+                continue;
+            }
             let mut spares = reserve.spares.lock();
             while deferred.vacated_room() {
                 let Some((pages, ring, kit)) = spares.take_any() else { break };
@@ -2229,6 +2252,10 @@ impl Backend {
         // the queue keeps the owner's set, tagged for it to recall.
         let bound = firmware.init.install_compute_pool(descriptor)
             .and_then(|()| firmware.queues.bind_rearmed(qid, self.owner, &self.context, channel_index));
+        // A primary channel re-armed here was found for an owner without a queue: its kit is unused.
+        if bound.is_ok() && channel_index == 0 {
+            firmware.queues.note_kit_unused(self.owner);
+        }
         drop(state);
         drop(vacated);
         bound.map(|()| Some(true))
@@ -2265,6 +2292,7 @@ impl Backend {
                     return Err(EIO);
                 }
                 self.admission_open()?;
+                let had_queue = firmware.queues.compute_primary(self.owner).is_some();
                 let rebound = match firmware.queues.rebind_compute(self.owner, &self.context, required, admission) {
                     Err(error) if error == ENOSPC => {
                         // Channel-occupancy or forced-giveback wait, not a backing allocation
@@ -2277,7 +2305,12 @@ impl Backend {
                     result => result?,
                 };
                 match rebound {
-                    Rebind::Done => return Ok(()),
+                    Rebind::Done => {
+                        if !had_queue {
+                            firmware.queues.note_kit_unused(self.owner);
+                        }
+                        return Ok(());
+                    }
                     Rebind::Grow => { drop(state); drop(lease); return self.grow_compute(required, admission); }
                     Rebind::Rearm(qid) => Err(qid),
                     Rebind::Fresh => {

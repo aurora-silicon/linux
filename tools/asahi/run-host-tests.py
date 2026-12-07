@@ -544,7 +544,7 @@ ASAHI_TESTS = {
         '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
                        'claim-after-provision', 'free-returned', 'bind-other-owner', 'kit-needs-qid',
                        'keep-idle', 'return-before-unmap', 'submit-no-reclaim',
-                       'reclaim-unbounded'], []),
+                       'reclaim-unbounded', 'kit-kept-bound', 'kit-dropped-for-sibling'], []),
     'g17-m5-compute-poll-tests.py': [([], PASS)]
         + mutations('--mutation', ('poll-on-observed', 'poll-on-consumed'), []),
     'g17-render-rescan-storm-tests.py': [([], PASS)]
