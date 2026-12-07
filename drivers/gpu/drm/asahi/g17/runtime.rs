@@ -3929,17 +3929,32 @@ impl Backend {
             && packet.order.wait_through[0].is_some()
             && self.context.render_active() != 0
         {
-            let state = self.shared.state.lock();
-            let firmware = (*state).as_deref()?;
-            if !lease.is_current()
-                || firmware.recovery.pending()
-                || firmware.queues.render.replay_parked()
-            {
-                return None;
-            }
-            match firmware.queues.render_prefix(self.owner, packet) {
-                Ok(frontier) => Some(frontier),
-                Err(error) => return Some(Err(error)),
+            let fast = if !super::queue::render::any_replay_parked() && lease.is_current() {
+                packet.order.wait_through[0].and_then(|through| {
+                    self.context.try_render_frontier(
+                        generation,
+                        through,
+                        packet.completion.status(),
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(frontier) = fast {
+                Some(frontier)
+            } else {
+                let state = self.shared.state.lock();
+                let firmware = (*state).as_deref()?;
+                if !lease.is_current()
+                    || firmware.recovery.pending()
+                    || firmware.queues.render.replay_parked()
+                {
+                    return None;
+                }
+                match firmware.queues.render_prefix(self.owner, packet) {
+                    Ok(frontier) => Some(frontier),
+                    Err(error) => return Some(Err(error)),
+                }
             }
         } else {
             None
