@@ -118,6 +118,10 @@ struct sep_fv_ops {
 			    u32 protection_class, u64 crypto_id,
 			    u16 key_revision,
 			    struct apple_sep_fv_new_file_key *key);
+	int (*new_volume_key)(void *context, const u8 volume_uuid[16],
+			      u8 *record, size_t *record_len);
+	int (*retire_volume_key)(void *context, const u8 *record,
+				 size_t record_len);
 };
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);

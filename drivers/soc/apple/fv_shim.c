@@ -20,7 +20,8 @@ int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops)
 	if (!context || !ops || !ops->unwrap_media_key ||
 	    !ops->unwrap_volume_key || !ops->load_class_keys ||
 	    !ops->unload_class_keys || !ops->unwrap_file_key ||
-	    !ops->new_file_key)
+	    !ops->new_file_key || !ops->new_volume_key ||
+	    !ops->retire_volume_key)
 		return -EINVAL;
 
 	down_write(&apple_sep_fv_registration_lock);
@@ -313,3 +314,86 @@ int apple_sep_fv_new_file_key_v2(const u8 volume_uuid[16],
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sep_fv_new_file_key_v2);
+
+struct new_volume_key_call {
+	const u8 *volume_uuid;
+	u8 *record;
+	size_t *record_len;
+};
+
+static int call_new_volume_key(const struct sep_fv_ops *ops, void *argument)
+{
+	struct new_volume_key_call *call = argument;
+
+	return ops->new_volume_key(apple_sep_fv_context, call->volume_uuid,
+				   call->record, call->record_len);
+}
+
+/**
+ * apple_sep_fv_new_volume_key() - make the key of a new APFS volume
+ * @volume_uuid: the new volume's UUID
+ * @record: buffer for the wrapped key record
+ * @record_len: in: size of @record, at least
+ *              %APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE; out: record length
+ *
+ * Asks the Secure Enclave for a volume encryption key bound to @volume_uuid,
+ * with no FileVault credential, and registers it. The record goes into the
+ * container keybag under the volume's UUID; the key itself never leaves the
+ * enclave. Retire it with apple_sep_fv_retire_volume_key() if the volume is
+ * not created after all or is deleted.
+ */
+int apple_sep_fv_new_volume_key(const u8 volume_uuid[16], u8 *record,
+				size_t *record_len)
+{
+	struct new_volume_key_call call = {
+		.volume_uuid = volume_uuid,
+		.record = record,
+		.record_len = record_len,
+	};
+	size_t capacity;
+	int ret;
+
+	if (!volume_uuid || !record || !record_len ||
+	    *record_len < APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE)
+		return -EINVAL;
+	capacity = *record_len;
+	ret = apple_sep_fv_call(call_new_volume_key, &call);
+	if (ret) {
+		memzero_explicit(record, capacity);
+		*record_len = 0;
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sep_fv_new_volume_key);
+
+struct retire_volume_key_call {
+	const u8 *record;
+	size_t record_len;
+};
+
+static int call_retire_volume_key(const struct sep_fv_ops *ops, void *argument)
+{
+	struct retire_volume_key_call *call = argument;
+
+	return ops->retire_volume_key(apple_sep_fv_context, call->record,
+				      call->record_len);
+}
+
+/**
+ * apple_sep_fv_retire_volume_key() - retire the key of a deleted volume
+ * @record: the volume's wrapped key record, as kept in the container keybag
+ * @record_len: its length
+ */
+int apple_sep_fv_retire_volume_key(const u8 *record, size_t record_len)
+{
+	struct retire_volume_key_call call = {
+		.record = record,
+		.record_len = record_len,
+	};
+
+	if (!record || !record_len ||
+	    record_len > APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE)
+		return -EINVAL;
+	return apple_sep_fv_call(call_retire_volume_key, &call);
+}
+EXPORT_SYMBOL_GPL(apple_sep_fv_retire_volume_key);

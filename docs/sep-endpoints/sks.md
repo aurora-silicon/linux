@@ -51,10 +51,10 @@ transport status, response image and operation status checks still apply.
 | NEW_PFK | volume_handle, parameters_DER, protection_class, options, context_blob, auxiliary_blob | Wrapped file-key result; complete filesystem integration not implied |
 | UNWRAP_PFK | volume_handle, parameters_DER, protection_class, wrapped_key, wrapped_wrapping_key, auxiliary_blob, options | Unwrapped file-key result in the existing storage path |
 | UNWRAP_MEDIA_KEY | wrapped_media_key, bag_handle, protection_class | Parsed storage-key response; not general key export |
-| NEW_VEK | parameters_DER, secret, KEK_record, domain_binding | Wrapped VEK record; no independent proof of macOS volume compatibility |
+| NEW_VEK | parameters_DER, secret, KEK_record, domain_binding | Wrapped VEK record. With an empty secret and KEK and the volume UUID as the binding it makes the key of a volume with no FileVault user (`apple_sep_fv_new_volume_key`) |
 | UNWRAP_VEK | parameters_DER, options, secret, KEK_record, VEK_record, auxiliary_blob | Parsed key result; rejection and record shapes remain profile-dependent |
 | NEW_KEK | parameters_DER, options, secret, domain_binding | Wrapped KEK record for the implemented storage flow |
-| SET_PROTECTION | parameters_DER, action, flags, secret_blob, unlock_record, volume_key | Class-key load/unload result; different actions share this selector |
+| SET_PROTECTION | parameters_DER, action, flags, secret_blob, unlock_record, volume_key | Status, plus a class-key result for load/unload. Actions: 0x12 load and 0x13 unload class keys; 5 registers a new volume key, 6 retires it (no secret, no unlock record). During NEW_VEK for a volume and during 5 and 6 the enclave rewrites a shared xART root record, which `xart_guard=2` refuses |
 | GET_BLOB_STATE | parameters_DER, volume_key | Opaque/parsed blob state according to the storage consumer |
 
 This inventory describes code, not all messages macOS uses. Reserved fields,
