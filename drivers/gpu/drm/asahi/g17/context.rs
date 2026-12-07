@@ -444,23 +444,28 @@ impl Context {
         let scheduler_generation = super::ids::OBJECTS.object()?;
         let scheduler = Arc::new(scheduler, GFP_KERNEL)?;
         // Both firmware and host write work nodes (reused every 63 submissions
-        // and zeroed on pool reuse). Map the node page firmware-cached on all
-        // G17 (G17P and M5): within a context a node slot is rewritten only
-        // after every command holding its `WorkStateLease` has retired with
-        // post-maintenance completion stamps (including stampless render, where
-        // `Active` retains `WorkStateLease` until those stamps arrive; any
-        // unstamped drain pins the slot via `WorkStateLease::pin_until_stop` so
-        // later submissions in the same context never acquire it). Across
-        // contexts, `Pool::allocate` never overruns a pool fence for
-        // firmware-cached objects, and `retain_linked_work` keeps a killed,
-        // failed, stampless-drained, or still-linked context's work storage
-        // out of pool reuse until firmware stop. The counter page, which the
-        // host writes on every kick, stays uncached.
+        // and zeroed on pool reuse). Map the node page firmware-cached on G17P,
+        // and on M5 only when system level cache allocation is on: with it
+        // off, a cached node page makes the firmware start every other job
+        // late at queue depth 2, while with it on depth 2 stays close to the
+        // uncached mapping and deeper queues submit faster. The choice is
+        // fixed here for the context's life, so a context allocated before the
+        // cache controller turns allocation on stays uncached. Within a context a
+        // node slot is rewritten only after every command holding its
+        // `WorkStateLease` has retired with post-maintenance completion stamps
+        // (including stampless render, where `Active` retains `WorkStateLease`
+        // until those stamps arrive; any unstamped drain pins the slot via
+        // `WorkStateLease::pin_until_stop` so later submissions in the same
+        // context never acquire it). Across contexts, `Pool::allocate` never
+        // reuses an object before its pool fence, and `retain_linked_work`
+        // keeps a killed, failed, stampless-drained, or still-linked context's
+        // cached work storage out of pool reuse until firmware stop. The
+        // counter page, which the host writes on every kick, stays uncached.
         let mut object = pool.allocate(
             alloc,
             Family::WorkState,
             2 * UAT_PGSZ,
-            UAT_PGSZ,
+            if alloc.uat.is_m5() && !super::slc::enabled() { 0 } else { UAT_PGSZ },
             mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;

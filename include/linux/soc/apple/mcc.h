@@ -25,6 +25,8 @@ void apple_mcc_boot_dma_lock(void);
 void apple_mcc_boot_dma_unlock(void);
 void apple_mcc_boot_dma_register_locked(struct apple_mcc_boot_dma_consumer *consumer);
 void apple_mcc_boot_dma_unregister(struct apple_mcc_boot_dma_consumer *consumer);
+void apple_mcc_slc_allocation_changed(bool enabled);
+bool apple_mcc_slc_enabled(void);
 #else
 static inline int apple_mcc_boot_scanout_reserve(struct device_node *supplier)
 {
@@ -32,6 +34,11 @@ static inline int apple_mcc_boot_scanout_reserve(struct device_node *supplier)
 }
 
 static inline void apple_mcc_boot_scanout_retired(struct device_node *supplier) { }
+
+static inline bool apple_mcc_slc_enabled(void)
+{
+	return false;
+}
 #endif
 
 #endif

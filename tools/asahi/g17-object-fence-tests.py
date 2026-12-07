@@ -30,8 +30,11 @@ this is not GPU execution. Checks:
   a compute queue recycled after a kill or quarantine retains a firmware-cached
   descriptor ring until firmware stop.
 - Cache policy (linux#3170 and follow-ups): records the host rewrites in place
-  (the compute graph, M5 scheduler pages) stay uncached on every G17; work nodes
-  keep their firmware-cached prefix on every G17 (G17P and M5). Compute descriptors and render queue records are uncached on M5 and
+  (the compute graph, M5 scheduler pages) stay uncached on every G17. Work nodes
+  keep their firmware-cached prefix on G17P; on M5 they take it only when the
+  memory controller has enabled system level cache allocation at the moment the
+  context's work state is allocated, and stay uncached otherwise (linux#3389).
+  Compute descriptors and render queue records are uncached on M5 and
   firmware-cached on G17P, where the host never stores to a render queue record
   after a kick named it: another context gets a new graph instead of a
   retargeted one, the work slot is written only before the graph's first kick,
@@ -130,8 +133,23 @@ MUTATIONS = {
         '            queue.recycle_quarantined_idle()?;',
     ),
     # Work nodes lose their firmware-cached prefix (the linux#3170 light-submission cost).
-    'uncached-nodes': ('policy-context', 'Family::WorkState,\n            2 * UAT_PGSZ,\n            UAT_PGSZ,',
-                       'Family::WorkState,\n            2 * UAT_PGSZ,\n            0,'),
+    'uncached-nodes': ('policy-context', 'if alloc.uat.is_m5() && !super::slc::enabled() { 0 } else { UAT_PGSZ }', '0'),
+    # M5 work nodes are firmware-cached with system level cache allocation off (the depth-2
+    # late-start cost, linux#3389).
+    'm5-cached-nodes': ('policy-context', 'if alloc.uat.is_m5() && !super::slc::enabled() { 0 } else { UAT_PGSZ }', 'UAT_PGSZ'),
+    # M5 work nodes stay uncached with system level cache allocation on (main's rule before
+    # linux#3389: the depth >= 4 submission cost).
+    'uncached-m5-nodes-with-slc': ('policy-context', 'if alloc.uat.is_m5() && !super::slc::enabled() { 0 } else { UAT_PGSZ }',
+                                   'if alloc.uat.is_m5() { 0 } else { UAT_PGSZ }'),
+    # The cache state gate is inverted.
+    'inverted-slc-gate': ('policy-context', 'if alloc.uat.is_m5() && !super::slc::enabled() { 0 } else { UAT_PGSZ }',
+                          'if alloc.uat.is_m5() && super::slc::enabled() { 0 } else { UAT_PGSZ }'),
+    # The cache controller turns allocation on without counting it in apple_mcc_slc_enabled().
+    'slc-enable-uncounted': ('policy-mcc', '\tif (!ret) {\n\t\tapple_mcc_set_enabled(mcc, true);',
+                             '\tif (!ret) {\n\t\tmcc->enabled = true;'),
+    # A deep sleep turns allocation off without uncounting it.
+    'slc-sleep-uncounted': ('policy-mcc', '\tapple_mcc_disable_planes(mcc, mcc->nr_planes);\n\tapple_mcc_set_enabled(mcc, false);',
+                            '\tapple_mcc_disable_planes(mcc, mcc->nr_planes);\n\tmcc->enabled = false;'),
     # M5 compute descriptors are firmware-cached again (slower light compute at depth 4, linux#3389).
     'm5-cached-descriptors': ('policy-compute', 'if alloc.uat.is_m5() { 0 } else { size }', 'size'),
     # M5 scheduler pages, which are zeroed and reinitialised on reuse, are firmware-cached again.
@@ -157,6 +175,9 @@ MUTATIONS = {
                                   'if self.flush { released >= self.fence }'),
     # Cached queue records are kept until firmware stop (the J700 q4 cost once 64 graphs retired).
     'queue-records-until-stop': ('object', 'if self.flush { released > self.fence }', 'if self.flush { false }'),
+    # G17P work nodes lose their cached prefix (the linux#3170 light-submission cost).
+    'uncached-g17p-nodes': ('policy-context', 'if alloc.uat.is_m5() && !super::slc::enabled() { 0 } else { UAT_PGSZ }',
+                            'if alloc.uat.is_m5() || !super::slc::enabled() { 0 } else { UAT_PGSZ }'),
     # An unconsumed scheduler release advances RELEASE_CONSUMED in observe_control().
     'channel-unconsumed-release': ('channel',
                                    'if release <= consumed {\n        RELEASE_CONSUMED.fetch_max(release, Ordering::AcqRel);\n    }',
@@ -1398,7 +1419,50 @@ def source_rules(context, observation, tree):
     print('source: records and commands mark the work state; only a consumed empty-list release releases it')
 
 
-def cache_policy(context, compute, memory, runtime, render, prepare):
+def work_node_prefixes(expression):
+    """The work-state prefix `expression` gives on each (M5, SLC allocation on) state, or None."""
+    fixture = """
+use std::cell::Cell;
+const UAT_PGSZ: usize = 0x4000;
+thread_local! { static SLC: Cell<bool> = const { Cell::new(false) }; static ASKED: Cell<u32> = const { Cell::new(0) }; }
+mod slc {
+    pub fn enabled() -> bool { crate::ASKED.with(|a| a.set(a.get() + 1)); crate::SLC.with(|s| s.get()) }
+}
+struct Uat { m5: bool }
+impl Uat { fn is_m5(&self) -> bool { self.m5 } }
+struct Allocator { uat: Uat }
+mod context {
+    use crate::UAT_PGSZ;
+    pub fn prefix(alloc: &super::Allocator) -> usize { @EXPR@ }
+}
+fn main() {
+    for m5 in [false, true] {
+        for on in [false, true] {
+            SLC.with(|s| s.set(on));
+            println!("{} {} {}", m5, on, context::prefix(&Allocator { uat: Uat { m5 } }));
+        }
+    }
+}
+""".replace('@EXPR@', expression)
+    with tempfile.TemporaryDirectory() as work:
+        source = Path(work) / 'prefix.rs'
+        source.write_text(fixture)
+        binary = Path(work) / 'prefix'
+        built = subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', '-A', 'warnings',
+                                str(source), '-o', str(binary)], capture_output=True, text=True)
+        if built.returncode:
+            print(built.stdout + built.stderr)
+            return None
+        out = subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout
+    table = {}
+    for line in out.split('\n'):
+        if line:
+            m5, on, prefix = line.split()
+            table[(m5 == 'true', on == 'true')] = int(prefix)
+    return table
+
+
+def cache_policy(context, compute, memory, runtime, render, prepare, mcc):
     """The firmware-cached prefix and recovery retention policy each pooled G17 object family gets. Returns the failures."""
     failures = []
 
@@ -1406,9 +1470,31 @@ def cache_policy(context, compute, memory, runtime, render, prepare):
         if not re.search(pattern, text):
             failures.append(what)
 
-    # Work nodes: the node page is cached on every G17; the counter page stays uncached.
-    need(context, r'pool\.allocate\(\s*alloc,\s*Family::WorkState,\s*2 \* UAT_PGSZ,\s*UAT_PGSZ,',
-         'work nodes: node page cached')
+    # Work nodes: the node page is cached on G17P, and on M5 only when system level cache
+    # allocation is on when the context's work state is allocated; the counter page stays
+    # uncached. Evaluated on both chips in both cache states.
+    alloc_m = re.search(r'pool\.allocate\(\s*alloc,\s*Family::WorkState,\s*2 \* UAT_PGSZ,\s*([^\n]+),\n'
+                        r'\s*mmu::PROT_FW_SHARED_RW,', context)
+    table = work_node_prefixes(alloc_m.group(1)) if alloc_m else None
+    page = 0x4000
+    want = {(False, False): page, (False, True): page, (True, False): 0, (True, True): page}
+    if table is None:
+        failures.append('work nodes: work-state prefix not found or not evaluable')
+    else:
+        for (m5, on), prefix in sorted(want.items()):
+            if table.get((m5, on)) != prefix:
+                failures.append(f'work nodes: {"M5" if m5 else "G17P"} with SLC allocation '
+                                f'{"on" if on else "off"} gets prefix {table.get((m5, on))}, want {prefix}')
+    # apple_mcc_slc_enabled() counts every allocation enable and disable: only the helper writes
+    # the enabled state, and the driver queries it through the cache controller's export.
+    helper = block(mcc, 'static void apple_mcc_set_enabled(')
+    need(helper, r'mcc->enabled = enabled;\s*if \(mcc->slc_counted == enabled\)\s*return;\s*'
+         r'mcc->slc_counted = enabled;\s*apple_mcc_slc_allocation_changed\(enabled\);',
+         'apple-mcc counts allocation changes')
+    if len(re.findall(r'mcc->enabled = ', mcc)) != 1:
+        failures.append('apple-mcc sets its enabled state outside apple_mcc_set_enabled()')
+    slc_glue = (DRIVER / 'g17/slc.c').read_text()
+    need(slc_glue, r'return apple_mcc_slc_enabled\(\);', 'driver queries apple_mcc_slc_enabled()')
     # M5 scheduler pages, which are zeroed and reinitialised on reuse, stay uncached.
     need(context, r'Family::Scheduler,\s*UAT_PGSZ,\s*0,', 'M5 scheduler pages uncached')
     # Compute descriptors: uncached on M5, cached on G17P.
@@ -1481,17 +1567,19 @@ def main():
               'memory': (DRIVER / 'g17/queue/render/memory.rs').read_text(),
               'runtime': (DRIVER / 'g17/runtime.rs').read_text(),
               'render': (DRIVER / 'g17/queue/render.rs').read_text(),
-              'prepare': (DRIVER / 'g17/runtime/render/prepare.rs').read_text()}
+              'prepare': (DRIVER / 'g17/runtime/render/prepare.rs').read_text(),
+              'mcc': (ROOT / 'drivers/soc/apple/mcc.c').read_text()}
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         where, old, new = MUTATIONS[args.mutation]
         policy[where[len('policy-'):]] = replace(policy[where[len('policy-'):]], old, new)
     failures = cache_policy(policy['context'], policy['compute'], policy['memory'],
-                            policy['runtime'], policy['render'], policy['prepare'])
+                            policy['runtime'], policy['render'], policy['prepare'], policy['mcc'])
     for failure in failures:
         print(f'FAIL line 0: cache policy: {failure}')
     if failures:
         return 1
-    print('cache policy: in-place rewritten records uncached everywhere; work nodes cached on every G17; '
+    print('cache policy: in-place rewritten records uncached everywhere; work nodes cached on G17P, '
+          'and on M5 only with system level cache allocation on; '
           'compute descriptors and render queue records uncached on M5 and cached on G17P, render records never rewritten')
     if args.mutation and MUTATIONS[args.mutation][0].startswith('policy-'):
         return 0
