@@ -130,6 +130,7 @@ void dcp_180hz_notify(struct apple_dcp *dcp)
 {
 	struct apple_connector *con = READ_ONCE(dcp->connector);
 	unsigned long flags;
+	u32 rate_val = 0, lanes_val = 0;
 	bool ready;
 
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
@@ -139,11 +140,18 @@ void dcp_180hz_notify(struct apple_dcp *dcp)
 		dcp_180hz_fact_current(dcp, &dcp->rate_proof.rate) &&
 		dcp_180hz_fact_current(dcp, &dcp->rate_proof.lanes) &&
 		dcp_180hz_payload(dcp->rate_proof.rate.value, dcp->rate_proof.lanes.value, 414090);
+	if (ready) {
+		rate_val = dcp->rate_proof.rate.value;
+		lanes_val = dcp->rate_proof.lanes.value;
+	}
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	if (ready && con && READ_ONCE(con->connected) && READ_ONCE(dcp->dptxport[0].connected) &&
 	    READ_ONCE(con->dcp) == to_platform_device(dcp->dev) &&
-	    READ_ONCE(con->base.registration_state) == DRM_CONNECTOR_REGISTERED)
+	    READ_ONCE(con->base.registration_state) == DRM_CONNECTOR_REGISTERED) {
+		dev_dbg(dcp->dev, "180 Hz proof ready: queueing re-probe (rate %#x, lanes %u)\n",
+			rate_val, lanes_val);
 		schedule_work(&con->hotplug_wq);
+	}
 }
 
 /*
@@ -220,6 +228,9 @@ static bool dcp_catalog_current(struct apple_dcp *dcp)
  * catalogue retained from an earlier connection never counts.
  *
  * Caller holds hpd_mutex.
+ *
+ * Return: true if the external mode catalogue, EDID service, and any
+ * 180 Hz exception mode proof are current; false otherwise.
  */
 bool dcp_external_modes_ready(struct apple_dcp *dcp)
 {
@@ -284,7 +295,8 @@ static void dcp_180hz_retry_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work), struct apple_dcp, rate_retry_wq);
 	unsigned long flags;
-	bool owner;
+	unsigned int retries = 0;
+	bool owner, queued = false;
 
 	guard(mutex)(&dcp->hpd_mutex);
 	owner = dcp->connector &&
@@ -299,9 +311,15 @@ static void dcp_180hz_retry_work(struct work_struct *work)
 	if (owner && dcp->typec_cable_connected && !dcp->quiescing &&
 	    dcp->rate_proof.retry_generation == dcp->typec_generation &&
 	    dcp->rate_proof.retries < DCP_180HZ_PROBE_RETRIES &&
-	    schedule_work(&dcp->connector->hotplug_wq))
+	    schedule_work(&dcp->connector->hotplug_wq)) {
 		dcp->rate_proof.retries++;
+		retries = dcp->rate_proof.retries;
+		queued = true;
+	}
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
+	if (queued)
+		dev_dbg(dcp->dev, "180 Hz bounded re-probe %u/%u queued\n",
+			retries, DCP_180HZ_PROBE_RETRIES);
 }
 
 

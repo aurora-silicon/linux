@@ -96,10 +96,13 @@ static unsigned retired_indicators;
 static void *system_dfl_wq;
 static bool iomfb_channels_idle(struct apple_dcp *d) {(void)d;return idle;}
 static int iomfb_enqueue_opaque_x(struct apple_dcp *d) {(void)d;return 0;}
+static unsigned iomfb_v27_opaque_x_id(struct apple_dcp *d) {(void)d;return 0;}
 static void iomfb_discard_pending(struct apple_dcp *d) {(void)d;discarded++;}
 static bool list_empty(struct list_head *l) {return l->empty;}
 static void cancel_delayed_work(struct delayed_work *w) {(void)w;}
 static void schedule_work(struct work_struct *w) {assert(w->id==1);scheduled++;}
+static void *apple_iomfb_wq(void) {return system_dfl_wq;}
+static bool queue_work(void *q,struct work_struct *w) {(void)q;schedule_work(w);return true;}
 static void mod_delayed_work(void *q,struct delayed_work *w,unsigned ms) {
  (void)q;assert(w->work.id==2);delay=ms;
 }

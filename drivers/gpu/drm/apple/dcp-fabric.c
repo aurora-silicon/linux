@@ -410,11 +410,26 @@ static bool dcp_typec_port_follows(struct apple_dcp_typec_port *port)
 	return !list_empty(&port->routes);
 }
 
-/* Is a routed port's possible_crtcs narrowed to the pipeline driving it? */
-static bool dcp_typec_narrows(struct apple_dcp *dcp)
+static u32 dcp_typec_owner_mask(struct apple_dcp_typec_route *route,
+				struct apple_connector *connector, bool tunnel)
 {
-	/* This tree narrows on dual-stream machines too. */
-	return !dcp_typec_fixed_crtcs() && !dcp_typec_follows_crtc(dcp);
+	struct apple_dcp_typec_port *port = route->port;
+	u32 owner = drm_crtc_mask(&route->dcp->crtc->base);
+
+	if (!dcp_typec_follows_crtc(route->dcp))
+		return owner;
+	if (tunnel && connector == port->connector && port->secondary_connector &&
+	    dcp_typec_ordered_dual_stream())
+		return dcp_fabric_primary_tunnel_mask(connector->candidate_crtcs, owner,
+						      port->secondary_connector->candidate_crtcs);
+	return connector->candidate_crtcs;
+}
+
+static void dcp_typec_publish_owner(struct apple_dcp_typec_route *route,
+				    struct apple_connector *connector, bool tunnel)
+{
+	if (connector->port_encoder && route->dcp->crtc && !dcp_typec_fixed_crtcs())
+		connector->port_encoder->possible_crtcs = dcp_typec_owner_mask(route, connector, tunnel);
 }
 
 /*
@@ -590,6 +605,16 @@ static void dcp_tb_events_retire(struct apple_dcp *dcp)
 		dcp->tb_event_generation = 0;
 	}
 	cancel_work_sync(&dcp->tb_event_work);
+}
+
+static void dcp_bind_connector(struct apple_dcp *dcp,
+			       struct apple_connector *connector)
+{
+	WRITE_ONCE(dcp->connector, connector);
+	WRITE_ONCE(dcp->scaling_mode,
+		   (connector && connector->base.scaling_mode_property) ?
+		   READ_ONCE(connector->scaling_mode) :
+		   dcp_default_scaling_mode(dcp->fixed_connector_type));
 }
 
 static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
@@ -843,29 +868,9 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 	if (connector) {
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 
-		/*
-		 * Narrow the port to the pipeline now driving it.  The encoder
-		 * spans every pipeline that could, which is what lets userspace
-		 * see the port as usable at all -- but only one of them is
-		 * routed to the display, and userspace has no way to tell which.
-		 * Offering it the choice makes it pair the port with a pipeline
-		 * holding a different monitor's mode list, and the modeset is
-		 * rejected with no way for it to recover.  The hotplug that
-		 * follows publishes the actual binding on dual-stream machines
-		 * too. Clients must re-read encoder topology after a hotplug.
-		 * Pipelines whose direct routes follow the CRTC they are
-		 * paired with keep the full set: the pairing is the
-		 * compositor's to make there.
-		 */
-		if (connector->port_encoder && dcp->crtc &&
-		    dcp_typec_narrows(dcp))
-			connector->port_encoder->possible_crtcs =
-				dcp_fabric_connector_mask(false,
-							  true, true,
-							  drm_crtc_index(&dcp->crtc->base),
-							  connector->candidate_crtcs);
+		dcp_typec_publish_owner(route, connector, xbar != route->xbar);
 	}
 	WRITE_ONCE(dcp->active_typec_route, route);
 	scoped_guard(mutex, &dcp->tb_lock) {
@@ -1010,7 +1015,7 @@ static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *route)
 					     to_platform_device(dcp->dev));
 	}
 	dcp->typec_connector = NULL;
-	dcp->connector = dcp->fixed_connector;
+	dcp_bind_connector(dcp, dcp->fixed_connector);
 	WRITE_ONCE(dcp->ext_backlight, false);
 
 	if (dcp->fixed_connector_type != DRM_MODE_CONNECTOR_USB) {
@@ -2344,14 +2349,14 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	}
 
 	/*
-	 * Desktop 26.x has one Type-C pipeline: only a port with a sink (HPD)
-	 * takes it. A dock or cable in DP alt mode without a display behind it
-	 * would otherwise hold it against the port that has one.
+	 * Only a port with a sink (HPD) takes a pipeline. A dock or cable in DP
+	 * alt mode without a display behind it would otherwise hold one against
+	 * a port that has a display, for as long as it stays plugged in. The
+	 * port controller reports HPD as a new status when a display appears,
+	 * and the port is routed then. What a port that owns a pipeline does on
+	 * an HPD drop is unchanged.
 	 */
-	if (!port->owner && !hpd &&
-	    (route->dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	     dcp_t6041_ext_v27(route->dcp) ||
-	     dcp_t8142_ext(route->dcp))) {
+	if (!port->owner && !hpd) {
 		port->applied_valid = true;
 		return 0;
 	}
@@ -2366,7 +2371,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		best = dcp_typec_free_route(port);
 		/* Every pipeline is driving another port's display. */
 		if (!best)
-			return hpd ? dcp_typec_port_busy(port, route->dcp) : -ENOSPC;
+			return dcp_typec_port_busy(port, route->dcp);
 
 		ret = dcp_typec_route_activate(best, best->xbar);
 		if (ret)
@@ -4152,10 +4157,15 @@ static int dcp_typec_follow_decide(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	if (secondary || port->safe_pending ||
 	    !dcp_typec_follows_crtc(from->dcp) || dcp_typec_keep_order())
 		return -EINVAL;
+	if (from->tunnel && !(dcp_typec_owner_mask(from, connector, true) & drm_crtc_mask(crtc)))
+		return -EINVAL;
 	holder = dcp->active_typec_route;
 	if (holder) {
 		other = holder->port;
 		if (holder != other->owner || other->safe_pending)
+			return -EINVAL;
+		if (holder->tunnel && !(dcp_typec_owner_mask(holder, other->connector, true) &
+					drm_crtc_mask(&from->dcp->crtc->base)))
 			return -EINVAL;
 		back = dcp_typec_port_route(other, from->dcp);
 		off = dcp_typec_follow_holder_off(state, crtc, other->connector,
@@ -4262,7 +4272,7 @@ static int dcp_follow_release(struct apple_dcp_typec_route *route)
 	apple_connector_edid_set_live(dcp->typec_connector, false);
 	dcp_modes_begin_attachment(dcp);
 	dcp->typec_connector = NULL;
-	WRITE_ONCE(dcp->connector, dcp->fixed_connector);
+	dcp_bind_connector(dcp, dcp->fixed_connector);
 	/* The binding moves on: no callback may reach it through here. */
 	if (tunnel) {
 		scoped_guard(mutex, &dcp->tb_lock) {
@@ -4634,7 +4644,7 @@ int dcp_typec_follow_crtc(struct drm_crtc *crtc, struct drm_atomic_commit *state
 		if (!ret && follow.action != DCP_FABRIC_FOLLOW_STAY) {
 			struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 
-			if (!dcp_has_mode(follow.from->dcp, &new->mode))
+			if (!dcp_has_mode(follow.from->dcp, dcp_crtc_phys_mode(new)))
 				ret = -EINVAL;
 			else
 				ret = dcp_typec_follow_move(&follow, state);
@@ -4844,6 +4854,9 @@ static void dcp_typec_port_bind_connector(struct apple_dcp_typec_port *port,
 		owner = dcp_typec_port_owner_is(port, route) ? route : NULL;
 	} else if (secondary) {
 		port->secondary_connector = connector;
+		/* A primary already adopted at bind can now see its sibling's mask. */
+		if (port->owner && port->connector)
+			dcp_typec_publish_owner(port->owner, port->connector, port->owner->tunnel);
 		owner = port->secondary_owner;
 	} else {
 		port->connector = connector;
@@ -4859,16 +4872,11 @@ static void dcp_typec_port_bind_connector(struct apple_dcp_typec_port *port,
 	if (owner) {
 		struct apple_dcp *dcp = owner->dcp;
 
-		if (dcp->crtc && connector->port_encoder && dcp_typec_narrows(dcp))
-			connector->port_encoder->possible_crtcs =
-				dcp_fabric_connector_mask(false,
-							  true, true,
-							  drm_crtc_index(&dcp->crtc->base),
-							  connector->candidate_crtcs);
+		dcp_typec_publish_owner(owner, connector, owner->tunnel);
 
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 		dcp->connector_type = DRM_MODE_CONNECTOR_USB;
 	}
 }
@@ -5457,6 +5465,49 @@ unhold:
 	port->sleep_held = false;
 	port->applied_valid = false;
 	return ret;
+}
+
+/*
+ * A firmware sleep that takes the pipeline's power, with a display on the fixed HDMI output:
+ * released as a USB-C port's display is (the display and its audio, the link, HPD toward the
+ * firmware); the output's PHY and crossbar go down in their own suspend. The HDMI HPD stays
+ * high while the display is attached, so no edge connects it again: the sleep's end does
+ * (dcp_v27_hdmi_replug()).
+ *
+ * Returns 1 if a display was released, 0 if the output drove none, or an error (the
+ * firmware refused the HPD low; the port is released and marked all the same).
+ */
+int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
+{
+	ktime_t start;
+	int ret;
+
+	ms[0] = 0;
+	ms[1] = 0;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->fixed_phy || !dcp->hdmi_hpd || dcp->active_typec_route ||
+	    !READ_ONCE(dcp->dptxport[0].connected))
+		return 0;
+	start = ktime_get();
+	ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+	/*
+	 * The desktop was told of the unplug before the firmware's HPD low, which
+	 * it can refuse, leaving the port connected. Its connect, which alone
+	 * announces the display again, skips a connected port: the port is
+	 * released all the same, as after a HPD low, and the output marked, so
+	 * that the sleep's refusal connects the still attached display again
+	 * from the HPD level.
+	 */
+	if (ret && READ_ONCE(dcp->dptxport[0].connected)) {
+		int err = dcp_dptx_disconnect(dcp, 0);
+
+		if (err)
+			dev_warn(dcp->dev, "HDMI port not released after a refused HPD low: %d\n",
+				 err);
+	}
+	ms[0] = ktime_ms_delta(ktime_get(), start);
+	WRITE_ONCE(dcp->sleep_v27_hdmi, true);
+	return ret ?: 1;
 }
 
 /*
@@ -6092,7 +6143,7 @@ void dcp_link(struct platform_device *pdev, struct apple_crtc *crtc,
 
 	dcp->fixed_connector = connector;
 	if (!dcp->active_typec_route) {
-		dcp->connector = connector;
+		dcp_bind_connector(dcp, connector);
 		dcp->connector_type = dcp->fixed_connector_type;
 	}
 	if (iomfb_is_m4(dcp))
@@ -6155,7 +6206,7 @@ void dcp_unlink(struct drm_device *drm)
 		if (READ_ONCE(dcp->retain_dma))
 			continue;
 		dcp->crtc = NULL;
-		dcp->connector = NULL;
+		WRITE_ONCE(dcp->connector, NULL);
 		dcp->fixed_connector = NULL;
 		dcp->typec_connector = NULL;
 		WRITE_ONCE(dcp->ext_backlight, false);

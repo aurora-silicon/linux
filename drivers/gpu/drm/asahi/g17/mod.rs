@@ -471,16 +471,23 @@ impl rtkit::Operations for RoleOps {
     type Buffer = CrashLog;
 
     const COPROC_PLACES_BUFFERS: bool = true;
+    const RECV_MESSAGE_EARLY_RAW: bool = true;
+
+    fn recv_message(
+        data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
+        ep: u8,
+        msg: u64,
+    ) {
+        if ep == EP_FIRMWARE && msg >> MSG_TYPE_SHIFT == MSG_INITDATA_ACK {
+            data.signal(false);
+        }
+    }
 
     fn recv_message_early(
         data: <Self::Data as ForeignOwnable>::Borrowed<'_>,
         ep: u8,
         msg: u64,
     ) -> bool {
-        if ep == EP_FIRMWARE && msg >> MSG_TYPE_SHIFT == MSG_INITDATA_ACK {
-            data.signal(false);
-            return true;
-        }
         if !is_events_message(ep, msg) {
             return false;
         }
@@ -648,11 +655,7 @@ impl Coprocessor {
     ) -> Result<rtkit::RtKit<RoleOps>> {
         for attempt in 0..RECEIVER_ATTEMPTS {
             match rtkit::RtKit::<RoleOps>::new(dev.as_ref().as_ref(), None, index, state.clone()) {
-                Ok(receiver) => {
-                    // Its OSLOG counters stay unanswered until a soak shows echoing them is safe.
-                    receiver.set_oslog_echo(false);
-                    return Ok(receiver);
-                }
+                Ok(receiver) => return Ok(receiver),
                 Err(error) if error == EINVAL || error == ETIMEDOUT => {
                     if attempt + 1 < RECEIVER_ATTEMPTS {
                         fsleep(Delta::from_millis(RECEIVER_RETRY_MS));
@@ -940,17 +943,55 @@ impl Firmware {
         let pair = self.init.m5_work_pair(priority, &records[0], &records[1], cursors)?;
         pair.prepare();
         commit_accounting()?;
-        self.bridge.regs.submit_m5_work(submission)?;
+        self.port.submit_m5_work_held_with_outer(submission)?;
         publish_inner();
         Ok(if deferred { pair.next() } else { pair.publish() })
+    }
+
+    /// Commits accounting and advances an installed M5 render pair directly through the
+    /// host command port. Reserves the two outer work-ring slots upfront so that if the
+    /// post-MMIO SGX power and fragment-stamp confirmation shows hardware may have drained
+    /// or power-gated during the window, fallback prepares the reserved slots without
+    /// failing or repeating the host-port write.
+    fn advance_m5_render_pair(
+        &mut self,
+        priority: u8,
+        records: &[fw::channels::WorkSlot; 2],
+        previous_published: u64,
+        commit_accounting: impl FnOnce() -> Result,
+        cursors: Option<[u32; 3]>,
+    ) -> Result<Option<[u32; 2]>> {
+        let pair = self
+            .init
+            .m5_work_pair(priority, &records[0], &records[1], cursors)?;
+        let submission =
+            fw::m5::queue::HardwareSubmission::advance_pair(records[0].qid, records[1].qid)?;
+        let stamp_word = self.init.stamp(records[0].qid)?;
+        let til_stamp_word = self.init.stamp(records[1].qid)?;
+        commit_accounting()?;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.port.submit_m5_work_held_with_outer(&submission)?;
+        let powered = self.bridge.regs.m5_host_powered()?;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let frag_stamp = stamp_word.load(Ordering::Relaxed);
+        let til_stamp = til_stamp_word.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Acquire);
+        if powered
+            && !queue::render::retirement::stamp_covers(frag_stamp, previous_published)
+            && !queue::render::retirement::stamp_covers(til_stamp, previous_published)
+        {
+            return Ok(None);
+        }
+        pair.prepare();
+        Ok(Some(pair.next()))
     }
 
     /// Called at actual submission publication, not while a queued job is merely being built.
     fn note_submission(&mut self) -> Result {
         let now = now_ns();
         self.primary.state.shared.note_submitter();
-        self.port.note_gpu_activity();
-        self.primary.state.shared.note_gpu_activity();
+        self.port.note_gpu_activity_at(now);
+        self.primary.state.shared.note_gpu_activity_at(now);
         self.effort.submit();
         self.effort.note_waiters(now, fence::waiters());
         self.effort.note_compute_waiters(now, fence::compute_waiters());
@@ -1140,6 +1181,7 @@ impl Firmware {
                 }
                 self.primary.state.shared.feed.end_busy_run();
                 self.apply_effort(0)?;
+                self.port.release_m5_gating()?;
                 None
             }
             power::IdleAction::Recheck(delay) => Some(delay),
@@ -1263,7 +1305,6 @@ const M5_FEATURES: u64 = (uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_RESO
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RESOURCES
     | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2) as u64
-    | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
     | crate::file::DRM_ASAHI_FEATURE_COMPUTE_MATRIX
     | crate::file::DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES
     | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2
@@ -1300,6 +1341,24 @@ fn ordered_partial_renders_feature(fragment_busy: bool) -> u64 {
     } else {
         0
     }
+}
+
+
+extern "C" {
+    fn asahi_g17_rt_events_create(
+        cb: extern "C" fn(*mut core::ffi::c_void),
+        ctx: *mut core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
+    fn asahi_g17_rt_events_queue(rt: *mut core::ffi::c_void);
+    fn asahi_g17_rt_events_stop(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn asahi_g17_rt_events_free(rt: *mut core::ffi::c_void);
+}
+
+extern "C" fn rt_events_thunk(ctx: *mut core::ffi::c_void) {
+    // SAFETY: `ctx` is an `Arc::into_raw` of `Shared` kept alive until
+    // `asahi_g17_rt_events_destroy` returns after stopping the worker thread.
+    let shared = core::mem::ManuallyDrop::new(unsafe { Arc::<Shared>::from_raw(ctx.cast()) });
+    shared.run_runtime_events();
 }
 
 /// Event work item ID.
@@ -1349,7 +1408,7 @@ impl TrackedCondVar {
 }
 
 /// Device state shared with the coprocessor callbacks and the event worker.
-#[pin_data]
+#[pin_data(PinnedDrop)]
 struct Shared {
     /// Diagnostics may outlive shutdown without retaining the DRM data graph.
     dev: ARef<device::Device>,
@@ -1411,11 +1470,13 @@ struct Shared {
     compute_demand: AtomicU32,
     #[pin]
     work: Work<Shared, EVENT_WORK>,
+    rt_events: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     /// The next event pass runs every housekeeping step: set by every [`Self::queue_events`]
     /// request, not by the firmware's event notification ([`Self::queue_event_records`]).
     housekeeping: AtomicBool,
     /// When an event pass last ran every housekeeping step, in ns.
     housekeeping_ns: AtomicU64,
+    reports_ns: AtomicU64,
     #[pin]
     poll: DelayedWork<Shared, POLL_WORK>,
     /// Active retirement rescan hrtimer, replacing 1-jiffy delayed-work waits while GPU work
@@ -1807,6 +1868,7 @@ impl Shared {
     fn note_changed(&self) {
         self.changed.notify_all();
         self.renders.notify();
+        self.progress.notify();
     }
 
     /// The session's port, valid while `lease` is held: shutdown and device loss join every
@@ -1837,6 +1899,12 @@ impl Shared {
         if !self.submission_enabled {
             return;
         }
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` stays allocated until `Drop for Shared` runs; `stop` serializes queueing under its spinlock.
+            unsafe { asahi_g17_rt_events_queue(rt) };
+            return;
+        }
         // Here when the submitter shares this CPU's cluster: waking a worker elsewhere would only
         // add a wakeup to every completion. Already queued if this fails, which is just as good.
         let here = kernel::cpu::CpuId::current();
@@ -1846,6 +1914,19 @@ impl Shared {
             }
             _ => self.events.enqueue::<Arc<Shared>, EVENT_WORK>(self.clone()),
         };
+    }
+
+    fn stop_rt_events(&self) {
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` stays allocated until `Drop for Shared`; `stop` marks it stopping
+            // under its spinlock and synchronously destroys the worker before returning the
+            // held `Arc<Shared>` pointer at most once.
+            let raw = unsafe { asahi_g17_rt_events_stop(rt) };
+            if !raw.is_null() {
+                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
+            }
+        }
     }
 
     /// The queue for the schedulers' timeout work, which signals the fences of timed-out jobs.
@@ -1996,7 +2077,13 @@ impl Shared {
     /// context.
     pub(super) fn note_gpu_activity(self: &Arc<Self>) {
         if self.governs && thermal::requested() {
-            self.governor_activity_ns.store(now_ns().max(1), Ordering::Release);
+            self.note_gpu_activity_at(now_ns());
+        }
+    }
+
+    pub(super) fn note_gpu_activity_at(self: &Arc<Self>, now: u64) {
+        if self.governs && thermal::requested() {
+            self.governor_activity_ns.store(now.max(1), Ordering::Release);
             self.queue_governor();
         }
     }
@@ -2295,6 +2382,7 @@ impl Gpu {
                 sleep_commit: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 feed,
                 feed_work <- new_work!("g17::Shared::feed_work"),
+                rt_events: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 preparations,
                 channels,
                 progress,
@@ -2305,6 +2393,7 @@ impl Gpu {
                 work <- new_work!("g17::Shared::work"),
                 housekeeping: AtomicBool::new(true),
                 housekeeping_ns: AtomicU64::new(0),
+                reports_ns: AtomicU64::new(0),
                 poll <- new_delayed_work!("g17::Shared::poll"),
                 rescan_stopped: AtomicBool::new(false),
                 rescan_deadline_ns: AtomicU64::new(0),
@@ -2340,7 +2429,6 @@ impl Gpu {
             }),
             GFP_KERNEL,
         )?;
-
         let directory = kernel::debugfs::Dir::new(c"aurora-g17");
         let capacity = KBox::pin_init(
             directory.read_only_file(c"capacity", capacity::View(shared.clone())),
@@ -2389,11 +2477,22 @@ impl Gpu {
             },
             GFP_KERNEL,
         )?;
-        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.id, &gpu.shared)?;
+        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared)?;
         gpu.shared
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
         *gpu.shared.state.lock() = Some(firmware);
+        if m5 && submits {
+            let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
+            // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
+            let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
+            if rt.is_null() {
+                // SAFETY: Creation failed so nobody owns `raw`.
+                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
+            } else {
+                gpu.shared.rt_events.store(rt, Ordering::Release);
+            }
+        }
         register_effort_target(&gpu.shared);
         gpu.shared.queue_events();
         Ok(gpu)
@@ -2575,7 +2674,6 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
-        id: &regs::G17Id,
         shared: &Arc<Shared>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile != FirmwareProfile::M5PublishedRoots {
@@ -2681,7 +2779,7 @@ impl Gpu {
                 ),
                 pool: object::Pool::new(shared.variant.objects_after_release)?,
                 render_rings: kick::RenderRings::new()?,
-                render_ids: freelist::RenderIds::new()?,
+                render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))?,
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: session_metrics,
@@ -2725,7 +2823,7 @@ impl Gpu {
             .inspect_err(at("root adoption"))?;
         session
             .init
-            .build_m5(dev, &session.uat, id, board, shared.variant)
+            .build_m5(dev, &session.uat, board, shared.active_cores, shared.variant)
             .inspect_err(at("M5 graph"))?;
         session
             .init
@@ -2801,11 +2899,10 @@ impl Gpu {
         cfg: &'static Config,
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
-        id: &regs::G17Id,
         shared: &Arc<Shared>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile.is_m5() {
-            return Self::boot_m5(pdev, dev, cfg, regs, geometry, id, shared);
+            return Self::boot_m5(pdev, dev, cfg, regs, geometry, shared);
         }
         let uat = Arc::new(
             mmu::Uat::new(
@@ -2890,7 +2987,7 @@ impl Gpu {
                 ),
                 pool: object::Pool::new(shared.variant.objects_after_release)?,
                 render_rings: kick::RenderRings::new()?,
-                render_ids: freelist::RenderIds::new()?,
+                render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))?,
                 init: initdata::InitData::new(),
                 _render_global: render_global,
                 _pm_metrics: Arc::new(pm_metrics, GFP_KERNEL)?,
@@ -3043,11 +3140,13 @@ impl Gpu {
         self.shared.disable_timer(&self.shared.governor);
         if let Some(firmware) = (*self.shared.state.lock()).as_deref_mut() {
             firmware.governor_restore();
+            let _ = firmware.port.release_m5_gating();
         }
         self.shared.actuators.lock().release();
         self.shared.disable_work(&self.shared.grow);
         self.shared.disable_work(&self.shared.reclaim_work);
         self.shared.disable_work(&self.shared.work);
+        self.shared.stop_rt_events();
         self.shared.disable_work(&self.shared.feed_work);
         self.shared.feed.shutdown();
         self.shared.drain_reclaims();
@@ -3062,6 +3161,10 @@ impl gpu::Gpu for Gpu {
 
     fn max_cmdbuf_size(&self) -> usize {
         command::MAX_STREAM
+    }
+
+    fn max_syncs(&self) -> usize {
+        crate::file::MAX_SYNCS_PER_SUBMISSION
     }
 
     fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
@@ -3120,6 +3223,8 @@ impl gpu::Gpu for Gpu {
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
                 | sync_output::FEATURE_CUMULATIVE_SIGNALS
                 | crate::mmu::idle_vm_reclaim_feature()
+                | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
+                | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
                 | crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
                 | compute_channel_features(pairs::compute_channels_per_owner());
         let variant = self.shared.variant;
@@ -3138,6 +3243,9 @@ impl gpu::Gpu for Gpu {
         // The M5 command set reports it with M5_FEATURES.
         if !variant.m5_commands && variant.render_stage_prefixes {
             params.features |= crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+        }
+        if !variant.m5_commands && variant.max_tile_buffer >= command::TILE_BUFFER_48K {
+            params.features |= crate::file::DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
         }
         if variant.render_ray_query {
             params.features |=
@@ -3265,12 +3373,12 @@ impl gpu::Gpu for Gpu {
         } else { scheduling_policy(priority)? };
         let admission_started = now_ns();
         let (backend, slot) = loop {
-            let observed = self.shared.queues.observe();
-            match runtime::Backend::new(&self.shared, &vm, owner, policy) {
+            let mut observed = self.shared.queues.observe();
+            match runtime::Backend::new(&self.shared, &vm, owner, policy, &mut observed) {
                 Err(error) if error == EAGAIN => continue,
                 Err(error) if error == ENOSPC => {
-                    // Closed logical queues can still own execution/QoS IDs
-                    // until the scheduler release is consumed and reclaimed.
+                    // Closed logical queues can still own execution/QoS/render-pool
+                    // IDs until teardown is consumed and reclaimed.
                     // Backend construction has rolled back all temporary leases.
                     let waited = now_ns().saturating_sub(admission_started);
                     let limit = u64::from(job::TIMEOUT_MS) * 1_000_000;
@@ -3278,7 +3386,7 @@ impl gpu::Gpu for Gpu {
                         return Err(EBUSY);
                     }
                     self.shared.queue_events();
-                    // A returned queue slot or reclaimed context wakes this.
+                    // A returned queue slot, QoS ID, render-pool ID or context wakes this.
                     self.shared.queues.block(
                         observed,
                         (limit - waited).div_ceil(1_000_000) as u32,
@@ -3362,6 +3470,18 @@ fn scheduling_policy(priority: u32) -> Result<fw::queue::Policy> {
         2 => Ok(hw::t8140::scheduling::MEDIUM),
         3 => Ok(hw::t8140::scheduling::LOW),
         _ => Err(EINVAL),
+    }
+}
+
+#[pinned_drop]
+impl PinnedDrop for Shared {
+    fn drop(self: Pin<&mut Self>) {
+        let rt = self.rt_events.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !rt.is_null() {
+            // SAFETY: No other `Arc<Shared>` exists while `PinnedDrop for Shared` runs; freeing
+            // the control struct here cannot race any `queue_event_records()` caller.
+            unsafe { asahi_g17_rt_events_free(rt) };
+        }
     }
 }
 
