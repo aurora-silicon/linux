@@ -5477,7 +5477,7 @@ unhold:
  * (dcp_v27_hdmi_replug()).
  *
  * Returns 1 if a display was released, 0 if the output drove none, or an error (the
- * firmware refused the HPD low; the display is marked released all the same).
+ * firmware refused the HPD low; the port is released and marked all the same).
  */
 int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 {
@@ -5492,12 +5492,22 @@ int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
 		return 0;
 	start = ktime_get();
 	ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
-	ms[0] = ktime_ms_delta(ktime_get(), start);
 	/*
 	 * The desktop was told of the unplug before the firmware's HPD low, which
-	 * it can refuse: marked either way, so that the sleep's end (or its
-	 * refusal) connects the still attached display again from the HPD level.
+	 * it can refuse, leaving the port connected. Its connect, which alone
+	 * announces the display again, skips a connected port: the port is
+	 * released all the same, as after a HPD low, and the output marked, so
+	 * that the sleep's refusal connects the still attached display again
+	 * from the HPD level.
 	 */
+	if (ret && READ_ONCE(dcp->dptxport[0].connected)) {
+		int err = dcp_dptx_disconnect(dcp, 0);
+
+		if (err)
+			dev_warn(dcp->dev, "HDMI port not released after a refused HPD low: %d\n",
+				 err);
+	}
+	ms[0] = ktime_ms_delta(ktime_get(), start);
 	WRITE_ONCE(dcp->sleep_v27_hdmi, true);
 	return ret ?: 1;
 }

@@ -38,6 +38,8 @@ MUTATIONS = {
     # of the unplug already: nothing would connect the attached display again).
     "no-mark-on-error": ("\tWRITE_ONCE(dcp->sleep_v27_hdmi, true);\n\treturn ret ?: 1;",
                          "\tif (ret)\n\t\treturn ret;\n\tWRITE_ONCE(dcp->sleep_v27_hdmi, true);\n\treturn 1;"),
+    # Leave the port connected after a refused HPD low: the reconnect skips a connected port.
+    "no-release-on-refusal": ("\tif (ret && READ_ONCE(dcp->dptxport[0].connected)) {", "\tif (0) {"),
     # Release outside the fabric lock.
     "no-fabric-lock": ("\tguard(mutex)(&dcp_typec_fabric_lock);\n\tif (!dcp->fixed_phy", "\tif (!dcp->fixed_phy"),
     # Never connect the released display again.
@@ -91,8 +93,9 @@ struct apple_dcp {
 };
 static struct apple_dcp *the_dcp;
 static struct platform_device *to_platform_device(struct device *dev) { (void)dev; return &the_dcp->pdev; }
-static int disconnects, disconnect_ret, reinits, reconnects, order, reinit_at, reconnect_at;
-static bool locked_at_disconnect;
+#define dev_warn(dev, ...) ((void)(dev), printf(__VA_ARGS__))
+static int disconnects, disconnect_ret, releases, release_ret, reinits, reconnects, order, reinit_at, reconnect_at;
+static bool locked_at_disconnect, locked_at_release;
 static int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 {
 	(void)pdev;
@@ -101,9 +104,19 @@ static int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 	now += 7;
 	/* As dcp_dptx_drop_oob(): the desktop hears of it before the firmware's HPD low. */
 	announced_disconnected = true;
+	/* As dcp_dptx_drop_oob(): a refused HPD low returns before the port's release. */
 	if (disconnect_ret)
 		return disconnect_ret;
 	the_dcp->dptxport[port].connected = false;
+	return 0;
+}
+static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
+{
+	releases++;
+	locked_at_release = dcp_typec_fabric_lock;
+	if (release_ret)
+		return release_ret;
+	dcp->dptxport[port].connected = false;
 	return 0;
 }
 static void dcp_fabric_hdmi_reinit(struct apple_dcp *dcp, const char *why)
@@ -117,6 +130,9 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 	(void)poweroff_unplugged;
 	reconnects++;
 	reconnect_at = ++order;
+	/* As dcp_dptx_connect_raw(): a port still connected is skipped, nothing announced. */
+	if (dcp->dptxport[0].connected)
+		return;
 	if (dcp->hdmi_hpd->level) {
 		dcp->dptxport[0].connected = true;
 		announced_disconnected = false;
@@ -135,7 +151,7 @@ int main(void)
 
 #define RESET() do { d = (struct apple_dcp){ .dev = &dev, .fixed_phy = &phy, .hdmi_hpd = &hpd }; \
 	d.dptxport[0].connected = true; hpd.level = 1; the_dcp = &d; disconnects = reinits = reconnects = 0; \
-	disconnect_ret = 0; announced_disconnected = false; order = reinit_at = reconnect_at = 0; locked_at_disconnect = false; \
+	disconnect_ret = release_ret = releases = 0; announced_disconnected = false; order = reinit_at = reconnect_at = 0; locked_at_disconnect = locked_at_release = false; \
 	ms[0] = ms[1] = -1; } while (0)
 #define CHECK(name, cond) do { if (!(cond)) { printf("FAIL line %d %s\n", __LINE__, name); fail++; } \
 	else printf("ok %s\n", name); } while (0)
@@ -159,11 +175,21 @@ int main(void)
 	CHECK("no hdmi hpd", ret == 0 && disconnects == 0 && !d.sleep_v27_hdmi);
 	/* The firmware refuses the HPD low: the error refuses the sleep, nothing marked. */
 	RESET(); disconnect_ret = -16; ret = dcp_fabric_hdmi_sleep_release(&d, ms);
-	CHECK("refused HPD low returned, release marked", ret == -16 && d.sleep_v27_hdmi);
+	CHECK("refused HPD low returned, port released, marked", ret == -16 && releases == 1 &&
+	      !d.dptxport[0].connected && d.sleep_v27_hdmi);
+	CHECK("port released under the fabric lock", locked_at_release);
 	/* ... and the refusal's unwind connects the attached display again. */
 	ret = dcp_v27_hdmi_replug(&d, false);
 	CHECK("refused HPD low: display connected again", ret == 1 && reconnects == 1 &&
 	      d.dptxport[0].connected && !announced_disconnected && !d.sleep_v27_hdmi);
+
+	/* The port's release fails too: still marked, the error returned, nothing more forced. */
+	RESET(); disconnect_ret = -16; release_ret = -5; ret = dcp_fabric_hdmi_sleep_release(&d, ms);
+	CHECK("refused HPD low and release: error returned, marked", ret == -16 && releases == 1 &&
+	      d.dptxport[0].connected && d.sleep_v27_hdmi);
+	/* A released display is not released twice. */
+	RESET(); dcp_fabric_hdmi_sleep_release(&d, ms);
+	CHECK("accepted HPD low: no second release", releases == 0);
 
 	/* The sleep's end: set up again, then connected from the HPD level, mark cleared. */
 	RESET(); dcp_fabric_hdmi_sleep_release(&d, ms); ret = dcp_v27_hdmi_replug(&d, false);
