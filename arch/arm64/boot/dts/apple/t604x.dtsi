@@ -1169,6 +1169,12 @@
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+			/*
+			 * gP13 is the radio's REG_ON (the Wi-Fi port's PWREN),
+			 * written as /amfm function-reg_on describes it in the
+			 * J616s, J773s and J616c ADTs, pKW4('gP13', 0x800000).
+			 */
+			apple,output-templates = <0x13 0x00800000>;
 		};
 
 		smc_gpio_low: gpio-low {
