@@ -31,7 +31,9 @@ DCP = ROOT / 'drivers/gpu/drm/apple'
 
 
 def load(path, interface):
-    methods = json.loads(Path(path).read_text())['interfaces'][interface]['methods']
+    facts = json.loads(Path(path).read_text())
+    assert facts.get('kind') == 'dcp', f"{path}: not a DCP facts file (kind {facts.get('kind')!r})"
+    methods = facts['interfaces'][interface]['methods']
     out = {}
     for tag, size_in, size_out in methods:
         assert re.fullmatch(r'A\d{3}', tag), f'{tag}: not a method tag'

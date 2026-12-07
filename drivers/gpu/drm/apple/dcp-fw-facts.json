@@ -1,4 +1,5 @@
 {
+ "kind": "dcp",
  "comment": "DCP host-to-firmware method interface per firmware interface version, computed by fwabi from the restore image kernelcaches: every method tag with its (input, output) payload sizes in bytes (SoC display driver and shared graphics family). 27.2 = 26B123 and 26B131 (identical). tools/aurora-fwabi/dcp-fw-gen.py checks the driver method tables against it.",
  "interfaces": {
   "27.2": {
