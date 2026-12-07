@@ -256,7 +256,7 @@ impl ComputeGraphSession {
             notifier: alloc(o, 0x1000, Class::FwCached, None, 0, false)?,
             threshold: alloc(o, 24, Class::Fw, None, 0, false)?,
             job_list: alloc(o, job_list::SIZE, graph_fw(), None, 0, false)?,
-            q: QueueSession::new(o)?,
+            q: QueueSession::new_with(o, None)?,
         })
     }
     fn finish(self, rings: &mut Objects, sched_ctx: Arc<FwObject>) -> Result<ComputeGraph> {

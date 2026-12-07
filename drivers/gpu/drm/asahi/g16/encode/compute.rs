@@ -225,17 +225,6 @@ pub(crate) fn validate_compute_descriptor(
     validate_compute_descriptor_inner(r, old, submitted_before, true, r.work)
 }
 
-/// Validates a retained VM-shared compute UMA manager descriptor at an idle boundary before reuse.
-/// Unlike a per-unit descriptor whose `WORK` header holds the unit's work image VA, a VM-shared
-/// descriptor anchors `WORK` to its own `descriptor_fw` VA (matching render's shared UMA manager).
-pub(crate) fn validate_shared_compute_descriptor(
-    r: &ComputeRefs,
-    old: &[u8; compute::DESCRIPTOR_SIZE],
-    submitted_before: u64,
-) -> Result<u64, ComputeEncodeError> {
-    validate_compute_descriptor_inner(r, old, submitted_before, true, r.descriptor_fw)
-}
-
 /// Restores the complete allocator descriptor into a newly encoded, unpublished work after
 /// the engine has proved A retired, distinct B displaced A in the same UMA slot, and B retired.
 /// Numeric checks here do not establish that ownership proof. The old descriptor's completion
