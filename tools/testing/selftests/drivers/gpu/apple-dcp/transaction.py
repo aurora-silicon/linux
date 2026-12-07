@@ -132,6 +132,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static int __attribute__((unused)) dcp_route_clock_rate(struct apple_dcp_typec_route *r,void *phy,unsigned dpin,u8 rate) { (void)r;(void)phy;(void)dpin;(void)rate;assert(!"tunnel pixel clock");return -EINVAL; }
     static int __attribute__((unused)) dcp_dptx_recover_irq(struct apple_dcp *d) { (void)d;assert(!"IRQ_HPD recovery");return -EINVAL; }
     static int __attribute__((unused)) of_property_read_string(void *np,const char *name,const char **out) { (void)np;(void)name;(void)out;return -EINVAL; }
+    static void __attribute__((unused)) dcp_bind_connector(struct apple_dcp *d,struct apple_connector *c) { WRITE_ONCE(d->connector,c); }
     '''+''.join(apple_function(ROOT,name) for name in ('apple_connector_invalidate_edid','apple_connector_set_pipeline','dcp_modes_end_typec','dcp_typec_port_busy','dcp_tb_events_retire'))
     pos=actual.index('static int dcp_typec_route_deactivate(')
     actual=actual[:pos]+extra+actual[pos:]
@@ -447,7 +448,7 @@ def probe(root):
     unit = quiesce.make_unit(root)
     unit = unit.replace(block(unit, 'int main('), block(unit, 'int main(').replace('int main(', 'int __attribute__((unused)) prior_main(', 1), 1)
     unit = unit.replace('struct tipd_data {', 'struct fwnode_handle;\nstruct tipd_data { unsigned irq_mask1; int (*init)(struct tps6598x *); int (*switch_power_state)(struct tps6598x *, int); int (*register_port)(struct tps6598x *, struct fwnode_handle *); bool (*read_data_status)(struct tps6598x *); bool (*read_power_status)(struct tps6598x *); int (*connect)(struct tps6598x *,u32); void (*ready)(struct tps6598x *); void *irq_handler;')
-    unit = unit.replace('struct tps6598x {', 'struct tps6598x { bool dbma_at_probe,wakeup,h17_display; u32 status; bool (*sleep_event)(struct tps6598x *);')
+    unit = unit.replace('struct tps6598x {', 'struct tps6598x { bool dbma_at_probe,wakeup,no_hpd_synthesis; u32 status; bool (*sleep_event)(struct tps6598x *);')
     helpers = r"""
 #undef dev_err
 #define dev_err(...) ((void)0)
@@ -500,8 +501,7 @@ static int devm_request_threaded_irq(void *d,int irq,void *h,void *th,int flags,
 static int system_power_efficient_wq;
 static unsigned msecs_to_jiffies(unsigned ms) { return ms; }
 static void queue_delayed_work(int wq,int *work,unsigned delay) { (void)wq;(void)work;(void)delay; }
-/* The native H17 fixture's DT: apple,display-native-hpd only. */
-static bool device_property_read_bool(void *d,const char *p) { (void)d;return !strcmp(p,"apple,display-native-hpd"); }
+static bool device_property_read_bool(void *d,const char *p) { (void)d;(void)p;return false; }
 static void tipd_debugfs_register(struct tps6598x *t) { (void)t; }
 static void tipd_port_list_add(struct tps6598x *t) { (void)t; }
 static void cd321x_replug_kept_attach(struct tps6598x *t) { (void)t; }

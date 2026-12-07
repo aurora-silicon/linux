@@ -60,15 +60,6 @@ properties:
       Tell the controller the system's power state (SSPS) around a
       firmware-driven suspend, S3 before it and S0 after.
 
-  apple,display-native-hpd:
-    type: boolean
-    description: |
-      The display route behind this controller's port has its own HPD path,
-      as the display coprocessor routes of the T8140 and T8142 do. The driver
-      passes on the HPD level of the port's data status only: it does not
-      follow the partner's DP status updates, synthesize IRQ_HPD pulses, or
-      send the display connector a recheck when a USB4 route starts.
-
   apple,cable-change-ssps:
     type: boolean
     description:
@@ -137,6 +128,16 @@ properties:
       DP_SID_UPDATE event and its status). The external display pipe behind
       the port is kept across a hot plug, as on the J700, and does not retrain
       on an HPD change replayed from those updates.
+
+  apple,no-hpd-synthesis:
+    type: boolean
+    description:
+      Pass the display side only the HPD changes the controller reports for
+      the port's DisplayPort route. No IRQ_HPD is made up for an HPD pulse
+      the controller coalesced, and the display connector is not probed
+      again when a USB4 route starts on the shared fabric. The T8140 and
+      T8142 machines' ports, whose external display pipes are driven this
+      way, have it.
 
   connector:
     $ref: /schemas/connector/usb-connector.yaml#

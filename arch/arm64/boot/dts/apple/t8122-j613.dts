@@ -132,14 +132,6 @@
 	};
 };
 
-/*
- * The amps' voltage and current sense words reach the speaker ports one bit
- * clock later than the I2S format places them, as on the J615.
- */
-&mca {
-	apple,rx-delay-bclks = <1 1 0 0 0 0>;
-};
-
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j613.bin";
 };
@@ -170,23 +162,16 @@
 	apple,no-data-role-swap;
 };
 
-&ane_dart0 {
-	status = "okay";
+/* The SMC's wake reasons (J613 ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 11 13 22 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "codec", "charger", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
 };
 
-&ane_dart1 {
-	status = "okay";
-};
-
-&ane_dart2 {
-	status = "okay";
-};
-
-&ane {
-	status = "okay";
-};
-
-/* Through full sleeps and wakes: deep sleep by default. */
+/* Through full sleeps and wakes: deep sleep by default; arm SMC mailbox wake. */
 &sleep {
+	apple,wake-enable = <155 208>;
 	apple,sleep-tested;
 };

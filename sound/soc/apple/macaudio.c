@@ -415,7 +415,7 @@ struct macaudio_snd_data {
 	bool speaker_volume_was_locked;
 	struct snd_kcontrol *speaker_lock_kctl;
 	struct snd_ctl_file *speaker_lock_owner;
-	u64 bes_active;
+	atomic64_t bes_active;
 	bool speaker_lock_timeout_enabled;
 	ktime_t speaker_lock_timeout;
 	ktime_t speaker_lock_remain;
@@ -1242,7 +1242,7 @@ static void macaudio_vlimit_update_work(struct work_struct *wrk)
 
 	/* An unlock here sets the kept volumes again: no volume write may race it */
 	down_read(&ma->card.snd_card->controls_rwsem);
-	if (ma->bes_active)
+	if (atomic64_read(&ma->bes_active))
 		macaudio_vlimit_enable_timeout(ma);
 	else
 		macaudio_vlimit_disable_timeout(ma);
@@ -3072,6 +3072,20 @@ static int macaudio_get_codec_idle_props(struct device_node *np,
 	return 0;
 }
 
+static bool macaudio_cpu_has_sense(const struct device_node *cpu_node)
+{
+	/*
+	 * MCA links do not use an AOP "spkr" DMA channel and always expose
+	 * Speaker Sense when speakers are protected. AOP-fed speaker nodes
+	 * advertise either a V/I "sense" channel or a digital "spkr-tap"
+	 * capture channel (T8140 / J700); sense-less AOP nodes (J873g, J773g)
+	 * omit both.
+	 */
+	return of_property_match_string(cpu_node, "dma-names", "spkr") < 0 ||
+	       of_property_match_string(cpu_node, "dma-names", "sense") >= 0 ||
+	       of_property_match_string(cpu_node, "dma-names", "spkr-tap") >= 0;
+}
+
 static int macaudio_parse_of(struct macaudio_snd_data *ma)
 {
 	struct device_node *codec = NULL;
@@ -3277,13 +3291,9 @@ static int macaudio_parse_of(struct macaudio_snd_data *ma)
 			link_props->is_headphones = !speakers;
 			if (speakers && ma->cfg->amp != AMP_SSM3515 &&
 			    (ma->cfg->safe_vol != 0 || ma->cfg->spk_v2_only) &&
-			    !ma->cfg->spk_fixed_ceiling) {
-				if (of_property_match_string(link->cpus->of_node,
-							     "dma-names", "spkr") < 0 ||
-				    of_property_match_string(link->cpus->of_node,
-							     "dma-names", "sense") >= 0)
-					ma->has_sense = 1;
-			}
+			    !ma->cfg->spk_fixed_ceiling &&
+			    macaudio_cpu_has_sense(link->cpus->of_node))
+				ma->has_sense = 1;
 			if (speakers && ma->cfg->spk_dai_fmt)
 				link->dai_fmt = ma->cfg->spk_dai_fmt;
 
@@ -3661,10 +3671,14 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
-	struct macaudio_link_props *props = &ma->link_props[rtd->dai_link->id];
+	unsigned int id = rtd->dai_link->id;
+	struct macaudio_link_props *props = &ma->link_props[id];
 
 	if (!props->is_speakers || substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
+
+	if (WARN_ON_ONCE(id >= BITS_PER_TYPE(s64)))
+		return -EINVAL;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -3672,12 +3686,12 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		if (macaudio_spk_leased(ma) && !macaudio_spk_admitted(ma))
 			return macaudio_spk_refuse(ma);
-		ma->bes_active |= BIT(rtd->dai_link->id);
+		atomic64_or(BIT_ULL(id), &ma->bes_active);
 		break;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 	case SNDRV_PCM_TRIGGER_STOP:
-		ma->bes_active &= ~BIT(rtd->dai_link->id);
+		atomic64_andnot(BIT_ULL(id), &ma->bes_active);
 		break;
 	default:
 		return -EINVAL;
@@ -4408,7 +4422,7 @@ static const char * const macaudio_spk_mux_texts[] = {
 	"Secondary"
 };
 
-SOC_ENUM_SINGLE_VIRT_DECL(macaudio_spk_mux_enum, macaudio_spk_mux_texts);
+static SOC_ENUM_SINGLE_VIRT_DECL(macaudio_spk_mux_enum, macaudio_spk_mux_texts);
 
 static const struct snd_kcontrol_new macaudio_spk_mux =
 	SOC_DAPM_ENUM("Speaker Playback Mux", macaudio_spk_mux_enum);
@@ -4418,7 +4432,7 @@ static const char * const macaudio_hp_mux_texts[] = {
 	"Secondary"
 };
 
-SOC_ENUM_SINGLE_VIRT_DECL(macaudio_hp_mux_enum, macaudio_hp_mux_texts);
+static SOC_ENUM_SINGLE_VIRT_DECL(macaudio_hp_mux_enum, macaudio_hp_mux_texts);
 
 static const struct snd_kcontrol_new macaudio_hp_mux =
 	SOC_DAPM_ENUM("Headphones Playback Mux", macaudio_hp_mux_enum);
@@ -4739,18 +4753,19 @@ static const struct snd_soc_dapm_route macaudio_dapm_routes[] = {
  * An SN012776's gain is not here: each amp's operating level comes from the
  * Mac's ADT, through the amp's apple,speaker-config.
  */
-struct macaudio_platform_cfg macaudio_j180_cfg = {
+static struct macaudio_platform_cfg macaudio_j180_cfg = {
 	false,	AMP_SN012776,	SPKR_1W1T,	false,	0,	-20,
 };
-struct macaudio_platform_cfg macaudio_j274_cfg = {
+
+static struct macaudio_platform_cfg macaudio_j274_cfg = {
 	true,	AMP_TAS5770,	SPKR_1W,	false,	20,	-20,
 };
 
-struct macaudio_platform_cfg macaudio_j293_cfg = {
+static struct macaudio_platform_cfg macaudio_j293_cfg = {
 	true,	AMP_TAS5770,	SPKR_2W,	true,	15,	-20,
 };
 
-struct macaudio_platform_cfg macaudio_j313_cfg = {
+static struct macaudio_platform_cfg macaudio_j313_cfg = {
 	true,	AMP_TAS5770,	SPKR_1W,	true,	10,	-20,
 };
 
@@ -4767,7 +4782,7 @@ struct macaudio_platform_cfg macaudio_j313_cfg = {
  * engine is granted. The "Speaker Sense" capture is the SpeakerTap, a
  * digital tap of the words the amplifier receives; there is no V/I sense.
  */
-struct macaudio_platform_cfg macaudio_j700_cfg = {
+static struct macaudio_platform_cfg macaudio_j700_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_MAX98360A,
 	.speakers = SPKR_1W,
@@ -4796,7 +4811,7 @@ struct macaudio_platform_cfg macaudio_j700_cfg = {
  * when unowned or if the lease lapses. The amp level comes from the boot
  * loader's apple,speaker-config.
  */
-struct macaudio_platform_cfg macaudio_j873_cfg = {
+static struct macaudio_platform_cfg macaudio_j873_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
@@ -4823,7 +4838,7 @@ struct macaudio_platform_cfg macaudio_j873_cfg = {
  * level: macaudio_speakers_allowed() keeps the speaker off, as on the J873.
  * The jack is unaffected.
  */
-struct macaudio_platform_cfg macaudio_j775_cfg = {
+static struct macaudio_platform_cfg macaudio_j775_cfg = {
 	.enable_speakers = false,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
@@ -4848,7 +4863,7 @@ struct macaudio_platform_cfg macaudio_j775_cfg = {
  * until an owner is granted. Each amp's level is its apple,speaker-config
  * from the boot loader.
  */
-struct macaudio_platform_cfg macaudio_j813_cfg = {
+static struct macaudio_platform_cfg macaudio_j813_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W1T,
@@ -4872,7 +4887,7 @@ struct macaudio_platform_cfg macaudio_j813_cfg = {
  * level is its apple,speaker-config from the boot loader (15 on all six in
  * the J704 ADT).
  */
-struct macaudio_platform_cfg macaudio_j704_cfg = {
+static struct macaudio_platform_cfg macaudio_j704_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4893,7 +4908,7 @@ struct macaudio_platform_cfg macaudio_j704_cfg = {
  * 32-bit playback slots and twelve 16-bit sense slots in 250 BCLKs of
  * 12 MHz. Each amp's level is its apple,speaker-config from the boot loader.
  */
-struct macaudio_platform_cfg macaudio_j714_cfg = {
+static struct macaudio_platform_cfg macaudio_j714_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4917,7 +4932,7 @@ struct macaudio_platform_cfg macaudio_j714_cfg = {
  * live lease owner, volumes stay locked at the hardware mute floor and speaker
  * PCM starts are refused, with no legacy unlock fallback or guessed safe_vol.
  */
-struct macaudio_platform_cfg macaudio_j716_cfg = {
+static struct macaudio_platform_cfg macaudio_j716_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4940,7 +4955,7 @@ struct macaudio_platform_cfg macaudio_j716_cfg = {
  * holds the volume, as on J813. Each amp's level is its apple,speaker-config
  * from the boot loader (15 on all six in the J815 ADT).
  */
-struct macaudio_platform_cfg macaudio_j815_cfg = {
+static struct macaudio_platform_cfg macaudio_j815_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -4953,35 +4968,35 @@ struct macaudio_platform_cfg macaudio_j815_cfg = {
 	.spk_secondary_only = true,
 };
 
-struct macaudio_platform_cfg macaudio_j314_cfg = {
+static struct macaudio_platform_cfg macaudio_j314_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
 };
 
 /* Granted, the tweeters restore their DT corner (see tweeter_hpf_granted) */
-struct macaudio_platform_cfg macaudio_j316_cfg = {
+static struct macaudio_platform_cfg macaudio_j316_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
 	.tweeter_hpf_granted = true,
 };
 
-struct macaudio_platform_cfg macaudio_j37x_j47x_cfg = {
+static struct macaudio_platform_cfg macaudio_j37x_j47x_cfg = {
 	true,	AMP_SN012776,	SPKR_1W,	false,	0,	-20,
 };
 
 /* Granted, the tweeters restore their DT corner (see tweeter_hpf_granted) */
-struct macaudio_platform_cfg macaudio_j413_cfg = {
+static struct macaudio_platform_cfg macaudio_j413_cfg = {
 	true,	AMP_SN012776,	SPKR_1W1T,	true,	0,	-20,
 	.tweeter_hpf_granted = true,
 };
 
-struct macaudio_platform_cfg macaudio_j415_cfg = {
+static struct macaudio_platform_cfg macaudio_j415_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	0,	-20,
 };
 
-struct macaudio_platform_cfg macaudio_j45x_cfg = {
+static struct macaudio_platform_cfg macaudio_j45x_cfg = {
 	false,	AMP_SSM3515,	SPKR_1W1T,	true,	9,	-20, /* TODO: gain?? */
 };
 
-struct macaudio_platform_cfg macaudio_j493_cfg = {
+static struct macaudio_platform_cfg macaudio_j493_cfg = {
 	true,	AMP_SN012776,	SPKR_2W,	true,	0,	-20,
 };
 
@@ -4995,7 +5010,7 @@ struct macaudio_platform_cfg macaudio_j493_cfg = {
  * Apple's device trees for the two boards describe the same amps, slots and
  * sense layout; only the speakers and their tuning differ.
  */
-struct macaudio_platform_cfg macaudio_j616_cfg = {
+static struct macaudio_platform_cfg macaudio_j616_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -5019,7 +5034,7 @@ struct macaudio_platform_cfg macaudio_j616_cfg = {
  * compiled and self-checked this Mac's own tuning (AID34). The legacy
  * protection has no J614 profile, so without v2 the amps stay at the floor.
  */
-struct macaudio_platform_cfg macaudio_j614_cfg = {
+static struct macaudio_platform_cfg macaudio_j614_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -5041,7 +5056,7 @@ struct macaudio_platform_cfg macaudio_j614_cfg = {
  * frame. The speakers stay at their safe level until speakersafetyd takes
  * them with the J604 profile.
  */
-struct macaudio_platform_cfg macaudio_j604_cfg = {
+static struct macaudio_platform_cfg macaudio_j604_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -5064,7 +5079,7 @@ struct macaudio_platform_cfg macaudio_j604_cfg = {
  * J575 model reads. The front-end carries all six channels; the last four
  * are silent.
  */
-struct macaudio_platform_cfg macaudio_j575c_cfg = {
+static struct macaudio_platform_cfg macaudio_j575c_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
@@ -5081,11 +5096,39 @@ struct macaudio_platform_cfg macaudio_j575c_cfg = {
 };
 
 /*
+ * J773g (T8132, Mac mini M4): the J616s AOP speaker stream (six 32-bit
+ * playback slots in a 250-BCLK frame) feeding one mono SN012776 amp on the
+ * front slots. Its ADT audio-speaker stream lists no RX (sense) channel, so
+ * the audio node omits "sense" from dma-names and ma->has_sense stays false.
+ * The amp's operating level and DC-blocker setting come from the boot loader,
+ * and the speaker runs behind the v2 "Speaker Protection" lease only
+ * (spk_v2_only): without a live lease owner (speakerguardd v2, AID36 atsp),
+ * the volume stays at hardware mute (0) and speaker PCM starts are refused,
+ * with no legacy unlock fallback or guessed safe_vol. The headphone jack is a
+ * separate card.
+ */
+static struct macaudio_platform_cfg macaudio_j773g_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W,
+	.stereo = false,
+	.fe_dai_names = { "j616-pcm-0", "j616-pcm-1", "j616-pcm-2" },
+	.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
+		   SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
+	.secondary_bclk_ratio = 250,
+	.fe_cpu_is_platform = true,
+	/* No headphone codec on this card: the jack is a card of its own. */
+	.route_only_fes = BIT(0),
+	.speaker_fe_channels = 6,
+	.spk_v2_only = true,
+};
+
+/*
  * J773 (Mac mini, M4 Pro): one SN012776 on the AOP's speaker stream. The
  * speaker has not been brought up and has no protection profile, so keep it
  * off as on the J614s: the speaker link is not bound.
  */
-struct macaudio_platform_cfg macaudio_j575c_j773_cfg = {
+static struct macaudio_platform_cfg macaudio_j575c_j773_cfg = {
 	.enable_speakers = false,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W,
@@ -5103,7 +5146,7 @@ struct macaudio_platform_cfg macaudio_j575c_j773_cfg = {
  * first eight. The front-end carries all six channels; the last two are
  * silent.
  */
-struct macaudio_platform_cfg macaudio_j713_cfg = {
+static struct macaudio_platform_cfg macaudio_j713_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_1W1T,
@@ -5124,7 +5167,7 @@ struct macaudio_platform_cfg macaudio_j713_cfg = {
  * two woofers and a tweeter per side, on all six playback and twelve sense
  * slots. The speakers stay at their safe level as on the J713.
  */
-struct macaudio_platform_cfg macaudio_j715_cfg = {
+static struct macaudio_platform_cfg macaudio_j715_cfg = {
 	.enable_speakers = true,
 	.amp = AMP_SN012776,
 	.speakers = SPKR_2W1T,
@@ -5150,14 +5193,14 @@ struct macaudio_platform_cfg macaudio_j715_cfg = {
  * codec that never answers costs the jack only. The second front-end only
  * satisfies the fixed routes: the AOP component refuses to open it.
  */
-struct macaudio_platform_cfg macaudio_j616_jack_cfg = {
+static struct macaudio_platform_cfg macaudio_j616_jack_cfg = {
 	.fe_dai_names = { "j616-jack-pcm-0", "j616-jack-pcm-1" },
 	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
 	.fe_cpu_is_platform = true,
 	.route_only_fes = BIT(1),
 };
 
-struct macaudio_platform_cfg macaudio_fallback_cfg = {
+static struct macaudio_platform_cfg macaudio_fallback_cfg = {
 	false,	AMP_NONE,	SPKR_NONE,	false,	0,	0,
 };
 
@@ -5257,6 +5300,8 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j773-macaudio", .data = &macaudio_j575c_j773_cfg },
 	/* j773    -       cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j773-macaudio-jack", .data = &macaudio_j616_jack_cfg },
+	/* j773g   AID36   sn012776    15      1x 1W    (AOP-fed, no V/I sense, v2-only) */
+	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
 	/* j873    AID48   sn012776    15      1x 1W    (AOP-fed, no V/I sense) */
 	{ .compatible = "apple,j873-macaudio", .data = &macaudio_j873_cfg },
 	/* j775c   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */

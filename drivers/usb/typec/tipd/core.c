@@ -1049,9 +1049,10 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		 * disconnects and retrains the link anew, matching an
 		 * uncoalesced HPD drop. A port with a displayport reference
 		 * reports the pulse out of band instead, as a disconnect and
-		 * a connect (see cd321x_update_work()).
+		 * a connect (see cd321x_update_work()). A port whose DT gives
+		 * apple,no-hpd-synthesis reports none.
 		 */
-		hpd_pulse = !tps->display_native_hpd &&
+		hpd_pulse = !tps->no_hpd_synthesis &&
 			    !(IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode) &&
 			    cd321x->state_valid &&
 			    cd321x->state.alt == cd321x->port_altmode_dp &&
@@ -1599,12 +1600,12 @@ static void cd321x_update_work(struct work_struct *work)
 	tipd_boot_host_started(tps, new_role);
 
 	/*
-	 * A new USB4 route can disturb another port on the shared fabric. A display
-	 * route with its own HPD path is not sent the hint.
+	 * A new USB4 route can disturb another port on the shared fabric: have
+	 * the display side probe this one again, unless its DT says the display
+	 * side takes only the controller's own HPD reports.
 	 */
 	if (IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode &&
-	    !tps->display_native_hpd &&
-	    usb4_started && !cd321x->display_route_active)
+	    !tps->no_hpd_synthesis && usb4_started && !cd321x->display_route_active)
 		drm_connector_oob_hotplug_event(cd321x->connector_fwnode,
 						connector_status_unknown);
 
@@ -4599,7 +4600,7 @@ int tipd_init(struct tps6598x *tps)
 		return -EPROBE_DEFER;
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
-	tps->display_native_hpd = device_property_read_bool(tps->dev, "apple,display-native-hpd");
+	tps->no_hpd_synthesis = device_property_read_bool(tps->dev, "apple,no-hpd-synthesis");
 	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(tps->reset))
 		return dev_err_probe(tps->dev, PTR_ERR(tps->reset),

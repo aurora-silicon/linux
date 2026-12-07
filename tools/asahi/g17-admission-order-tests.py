@@ -540,6 +540,8 @@ mod g17 {
         impl Context {
             pub fn is_published(&self) -> bool { self.published }
             pub fn scheduler_va(&self) -> u64 { self.scheduler }
+            // The identities are not modelled; release_queue() returns them at close.
+            pub fn release_unpublished(&self) {}
             pub fn note_closed(&self, _generation: u64) {
                 self.closed.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -623,9 +625,13 @@ mod g17 {
             pub pending_timeout: bool,
             pub closed: bool,
         }
-        pub struct RenderState { pub entries: Vec<Option<Entry>> }
+        pub struct RenderState { pub entries: Vec<Option<Entry>>, pub populated_mask: u64 }
         impl RenderState {
             pub fn collect_retired(&mut self, _: usize) -> Result { Ok(()) }
+            pub fn take_entry(&mut self, slot: usize) -> Option<Entry> {
+                self.populated_mask &= !(1u64 << slot);
+                self.entries[slot].take()
+            }
 """ + render_state + r"""
         }
         pub struct Registry {
@@ -753,7 +759,10 @@ fn device(pairs: &[(usize, &Arc<Context>)]) -> Arc<Shared> {
     }
     let queues = Registry {
         admission,
-        render: RenderState { entries },
+        render: RenderState {
+            populated_mask: entries.iter().enumerate().fold(0u64, |m, (i, e)| if e.is_some() { m | (1u64 << i) } else { m }),
+            entries,
+        },
         teardown: g17::teardown::Pending::new().unwrap(),
         qids: Qids,
         buffers: Buffers,

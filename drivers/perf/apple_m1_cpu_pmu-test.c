@@ -289,7 +289,7 @@ static void m1pmu_test_variant_fill(struct kunit *test)
 	struct arm_pmu *pmu = m1pmu_test_pmu(test, v->compat);
 	struct pmu_hw_events *cpuc = m1pmu_test_cpuc(test);
 	DECLARE_BITMAP(used, ARMPMU_MAX_HWEVENTS);
-	unsigned int i, n;
+	unsigned int i, n, expected;
 	int idx;
 
 	/* Event 0xf0 has no special affinity on any variant. */
@@ -306,7 +306,8 @@ static void m1pmu_test_variant_fill(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, idx, -EAGAIN);
 
 	/* Every counter the PMU exposes, minus the two fixed ones. */
-	KUNIT_EXPECT_EQ(test, n, hweight64(v->cntr_mask & ~GENMASK_ULL(1, 0)));
+	expected = hweight64(v->cntr_mask & ~GENMASK_ULL(1, 0));
+	KUNIT_EXPECT_EQ(test, n, expected);
 	for (i = 0; i < n; i++)
 		KUNIT_EXPECT_TRUE(test, test_bit(i + 2, used));
 }

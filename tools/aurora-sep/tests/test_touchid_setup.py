@@ -961,5 +961,82 @@ class ReadyRepairTests(unittest.TestCase):
         self.assertFalse((self.run / 'calibration-refused').exists())
 
 
+class InternalIscDiscoveryTests(unittest.TestCase):
+    def _part(self, root, name, rel_path, plat_rel, driver, partname='iBootSystemContainer',
+              devtype='partition', major=259, minor=1):
+        sys_bus = root / 'sys/bus/platform'
+        (sys_bus / 'drivers').mkdir(parents=True, exist_ok=True)
+        dev_dir = root / 'sys/devices' / rel_path
+        dev_dir.mkdir(parents=True, exist_ok=True)
+        if plat_rel is not None:
+            plat = root / 'sys/devices' / plat_rel
+            plat.mkdir(parents=True, exist_ok=True)
+            if not (plat / 'subsystem').exists():
+                (plat / 'subsystem').symlink_to(sys_bus)
+            if driver is not None:
+                drv = sys_bus / 'drivers' / driver
+                drv.mkdir(parents=True, exist_ok=True)
+                if not (plat / 'driver').exists():
+                    (plat / 'driver').symlink_to(drv)
+        lines = [f'DEVNAME={name}', f'DEVTYPE={devtype}', f'MAJOR={major}', f'MINOR={minor}']
+        if partname is not None:
+            lines.append(f'PARTNAME={partname}')
+        (dev_dir / 'uevent').write_text('\n'.join(lines) + '\n')
+        sys_block = root / 'sys/class/block'
+        sys_block.mkdir(parents=True, exist_ok=True)
+        (sys_block / name).symlink_to(dev_dir)
+        dev_root = root / 'dev'
+        dev_root.mkdir(parents=True, exist_ok=True)
+        node = dev_root / name
+        node.write_bytes(b'')
+        return node
+
+    def test_find_internal_isc_ignores_usb_decoy_and_by_partlabel(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            usb = self._part(
+                root, 'aaa1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto/usb1/block/aaa/aaa1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto', 'xhci-hcd',
+                major=8, minor=1,
+            )
+            ans = self._part(
+                root, 'nvme0n1p1',
+                'platform/soc/27bcc0000.nvme/nvme/nvme0/nvme0n1/nvme0n1p1',
+                'platform/soc/27bcc0000.nvme', 'nvme-apple',
+                major=259, minor=1,
+            )
+            partlabel = root / 'dev/disk/by-partlabel'
+            partlabel.mkdir(parents=True)
+            (partlabel / 'iBootSystemContainer').symlink_to(usb)
+
+            device, rdev = helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
+            self.assertEqual(device, ans)
+            self.assertEqual(rdev, (259, 1))
+
+    def test_find_internal_isc_refuses_decoy_only_and_rdev_swap(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._part(
+                root, 'sda1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto/usb1/block/sda/sda1',
+                'platform/soc/382280000.usb/xhci-hcd.0.auto', 'xhci-hcd',
+                major=8, minor=1,
+            )
+            with self.assertRaises(ValueError):
+                helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
+
+            self._part(
+                root, 'nvme0n1p1',
+                'platform/soc/27bcc0000.nvme/nvme/nvme0/nvme0n1/nvme0n1p1',
+                'platform/soc/27bcc0000.nvme', 'nvme-apple',
+                major=259, minor=1,
+            )
+            fake_stat = type('S', (), {'st_mode': 0o060600, 'st_rdev': os.makedev(8, 1)})()
+            with patch.object(helper.os, 'fstat', return_value=fake_stat):
+                with self.assertRaisesRegex(ValueError, 'changed device number'):
+                    helper.open_internal_isc(root / 'sys/class/block', root / 'dev')
+
+
 if __name__ == '__main__':
     unittest.main()

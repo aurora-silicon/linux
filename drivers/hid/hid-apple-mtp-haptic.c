@@ -11,16 +11,78 @@
 
 #include "hid-ids.h"
 
-int apple_taptic_send(struct hid_device *haptic_hdev, u16 effect_type, u8 strength, u8 softness)
+#define APPLE_TAPTIC_REPORT_MODE	0x21
+#define APPLE_TAPTIC_PRESS_WAVEFORM	0x22
+#define APPLE_TAPTIC_RELEASE_WAVEFORM	0x23
+#define APPLE_TAPTIC_PLAY_WAVEFORM	0x53
+#define APPLE_TAPTIC_WAVEFORM_STRENGTH	2
+#define APPLE_TAPTIC_WAVEFORM_MAX	64
+#define APPLE_TAPTIC_WAVEFORM_MIN_BODY	3
+
+static int apple_taptic_raw_set(struct hid_device *haptic_hdev,
+				const u8 *payload, size_t len, u8 rtype)
 {
-	u8 event_click[] = {0x53, 0x01, strength, softness, 0x03, 0x02, 0x22, 0x48, 0x49,
-			    0x01, 0x04, 0x60, 0x17, 0x2D, 0x03, 0x02, 0x18, 0x32, 0x1E};
-	u8 event_deep_click[] = {0x53, 0x01, strength, softness, 0x01, 0x07, 0x18, 0x18, 0x4F,
-				 0x02, 0x02, 0x60, 0x0C, 0x25};
-	u8 event_release[] = {0x53, 0x01, strength, softness};
-	u8 *msg;
-	int msg_length;
+	u8 *buf;
 	int ret;
+
+	if (!haptic_hdev || !payload || !len || len > APPLE_TAPTIC_WAVEFORM_MAX)
+		return -EINVAL;
+
+	buf = kmemdup(payload, len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	ret = hid_hw_raw_request(haptic_hdev, buf[0], buf, len, rtype,
+				 HID_REQ_SET_REPORT);
+	kfree(buf);
+	return ret < 0 ? ret : 0;
+}
+
+static int apple_taptic_raw_get(struct hid_device *haptic_hdev, u8 report,
+				u8 *out, size_t out_size)
+{
+	u8 *buf;
+	int len;
+
+	if (!haptic_hdev || !out || !out_size ||
+	    out_size > APPLE_TAPTIC_WAVEFORM_MAX)
+		return -EINVAL;
+
+	buf = kzalloc(out_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	len = hid_hw_raw_request(haptic_hdev, report, buf, out_size,
+				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+	if (len > (int)out_size) {
+		kfree(buf);
+		return -EOVERFLOW;
+	}
+	if (len > 0)
+		memcpy(out, buf, len);
+	kfree(buf);
+	return len;
+}
+
+int apple_taptic_send(struct hid_device *haptic_hdev, u16 effect_type,
+		      u8 strength, u8 softness)
+{
+	const u8 event_click[] = {
+		APPLE_TAPTIC_PLAY_WAVEFORM, 0x01, strength, softness,
+		0x03, 0x02, 0x22, 0x48, 0x49,
+		0x01, 0x04, 0x60, 0x17, 0x2D,
+		0x03, 0x02, 0x18, 0x32, 0x1E,
+	};
+	const u8 event_deep_click[] = {
+		APPLE_TAPTIC_PLAY_WAVEFORM, 0x01, strength, softness,
+		0x01, 0x07, 0x18, 0x18, 0x4F,
+		0x02, 0x02, 0x60, 0x0C, 0x25,
+	};
+	const u8 event_release[] = {
+		APPLE_TAPTIC_PLAY_WAVEFORM, 0x01, strength, softness,
+	};
+	const u8 *msg;
+	size_t msg_length;
 
 	switch (effect_type) {
 	case HID_HP_WAVEFORMPRESS & HID_USAGE:
@@ -39,12 +101,8 @@ int apple_taptic_send(struct hid_device *haptic_hdev, u16 effect_type, u8 streng
 		return -EINVAL;
 	}
 
-	ret = hid_hw_raw_request(haptic_hdev, msg[0], msg, msg_length,
-				 HID_OUTPUT_REPORT, HID_REQ_SET_REPORT);
-
-	if (ret < 0)
-		return ret;
-	return 0;
+	return apple_taptic_raw_set(haptic_hdev, msg, msg_length,
+				    HID_OUTPUT_REPORT);
 }
 EXPORT_SYMBOL_GPL(apple_taptic_send);
 
@@ -54,10 +112,13 @@ static bool apple_taptic_has_report(struct hid_device *hdev, unsigned int type,
 	return hdev->report_enum[type].report_id_hash[id] != NULL;
 }
 
-int apple_taptic_switch_modes(struct hid_device *haptic_hdev, bool enable_host_controlled)
+int apple_taptic_switch_modes(struct hid_device *haptic_hdev,
+			      bool enable_host_controlled)
 {
-	u8 msg[] = { 0x21, enable_host_controlled };
-	int ret;
+	const u8 msg[] = { APPLE_TAPTIC_REPORT_MODE, enable_host_controlled };
+
+	if (!haptic_hdev)
+		return -EINVAL;
 
 	/*
 	 * Report 0x21 is the MTP host actuator mode switch. The J313
@@ -71,16 +132,14 @@ int apple_taptic_switch_modes(struct hid_device *haptic_hdev, bool enable_host_c
 	 * is checked.
 	 */
 	if (haptic_hdev->bus == BUS_SPI &&
-	    !apple_taptic_has_report(haptic_hdev, HID_FEATURE_REPORT, 0x21) &&
-	    !apple_taptic_has_report(haptic_hdev, HID_OUTPUT_REPORT, 0x21))
+	    !apple_taptic_has_report(haptic_hdev, HID_FEATURE_REPORT,
+				     APPLE_TAPTIC_REPORT_MODE) &&
+	    !apple_taptic_has_report(haptic_hdev, HID_OUTPUT_REPORT,
+				     APPLE_TAPTIC_REPORT_MODE))
 		return enable_host_controlled ? -EOPNOTSUPP : 0;
 
-	ret = hid_hw_raw_request(haptic_hdev, msg[0], msg, sizeof(msg),
-				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
-
-	if (ret < 0)
-		return ret;
-	return 0;
+	return apple_taptic_raw_set(haptic_hdev, msg, sizeof(msg),
+				    HID_FEATURE_REPORT);
 }
 EXPORT_SYMBOL_GPL(apple_taptic_switch_modes);
 
@@ -97,10 +156,6 @@ EXPORT_SYMBOL_GPL(apple_taptic_switch_modes);
  * The strength is firmware state, so it is checked again on every resume
  * the transport passes on, and written if the firmware no longer has it.
  */
-#define APPLE_TAPTIC_PRESS_WAVEFORM	0x22
-#define APPLE_TAPTIC_RELEASE_WAVEFORM	0x23
-#define APPLE_TAPTIC_WAVEFORM_STRENGTH	2
-#define APPLE_TAPTIC_WAVEFORM_MAX	64
 
 /**
  * struct apple_taptic - state of one actuator
@@ -130,9 +185,12 @@ struct apple_taptic {
 int apple_taptic_get_waveform(struct hid_device *haptic_hdev, u16 effect_type,
 			      u8 *body, size_t size)
 {
-	u8 *buf __free(kfree) = NULL;
+	u8 buf[APPLE_TAPTIC_WAVEFORM_MAX];
 	u8 report;
 	int len;
+
+	if (!haptic_hdev || !body || !size)
+		return -EINVAL;
 
 	switch (effect_type) {
 	case HID_HP_WAVEFORMPRESS & HID_USAGE:
@@ -145,12 +203,7 @@ int apple_taptic_get_waveform(struct hid_device *haptic_hdev, u16 effect_type,
 		return -EINVAL;
 	}
 
-	buf = kzalloc(APPLE_TAPTIC_WAVEFORM_MAX, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	len = hid_hw_raw_request(haptic_hdev, report, buf,
-				 APPLE_TAPTIC_WAVEFORM_MAX, HID_FEATURE_REPORT,
-				 HID_REQ_GET_REPORT);
+	len = apple_taptic_raw_get(haptic_hdev, report, buf, sizeof(buf));
 	if (len < 0)
 		return len;
 	/* At least the version, the strength and the softness. */
@@ -168,16 +221,22 @@ EXPORT_SYMBOL_GPL(apple_taptic_get_waveform);
 int apple_taptic_send_waveform(struct hid_device *haptic_hdev, const u8 *body,
 			       size_t len)
 {
-	u8 msg[APPLE_TAPTIC_WAVEFORM_MAX];
+	u8 *buf;
 	int ret;
 
-	if (len < 3 || len + 1 > sizeof(msg))
+	if (!haptic_hdev || !body || len < APPLE_TAPTIC_WAVEFORM_MIN_BODY ||
+	    len > APPLE_TAPTIC_WAVEFORM_MAX - 1)
 		return -EINVAL;
-	msg[0] = 0x53;
-	memcpy(msg + 1, body, len);
-	ret = hid_hw_raw_request(haptic_hdev, msg[0], msg, len + 1,
-				 HID_OUTPUT_REPORT, HID_REQ_SET_REPORT);
 
+	buf = kmalloc(len + 1, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	buf[0] = APPLE_TAPTIC_PLAY_WAVEFORM;
+	memcpy(buf + 1, body, len);
+	ret = hid_hw_raw_request(haptic_hdev, buf[0], buf, len + 1,
+				 HID_OUTPUT_REPORT, HID_REQ_SET_REPORT);
+	kfree(buf);
 	return ret < 0 ? ret : 0;
 }
 EXPORT_SYMBOL_GPL(apple_taptic_send_waveform);
@@ -190,16 +249,11 @@ static const u8 apple_taptic_waveforms[] = {
 static int apple_taptic_set_strength(struct hid_device *haptic_hdev, u8 report,
 				     u8 strength, u8 *boot, bool *boot_valid)
 {
-	u8 *buf __free(kfree) = kzalloc(APPLE_TAPTIC_WAVEFORM_MAX, GFP_KERNEL);
+	u8 buf[APPLE_TAPTIC_WAVEFORM_MAX];
 	u8 orig;
-	int len;
+	int len, ret;
 
-	if (!buf)
-		return -ENOMEM;
-
-	len = hid_hw_raw_request(haptic_hdev, report, buf,
-				 APPLE_TAPTIC_WAVEFORM_MAX, HID_FEATURE_REPORT,
-				 HID_REQ_GET_REPORT);
+	len = apple_taptic_raw_get(haptic_hdev, report, buf, sizeof(buf));
 	if (len < 0)
 		return len;
 	if (len <= APPLE_TAPTIC_WAVEFORM_STRENGTH || buf[0] != report)
@@ -218,10 +272,9 @@ static int apple_taptic_set_strength(struct hid_device *haptic_hdev, u8 report,
 	hid_dbg(haptic_hdev, "click waveform 0x%02x strength 0x%02x -> 0x%02x\n",
 		report, orig, strength);
 	buf[APPLE_TAPTIC_WAVEFORM_STRENGTH] = strength;
-	len = hid_hw_raw_request(haptic_hdev, report, buf, len,
-				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
-	if (len < 0)
-		return len;
+	ret = apple_taptic_raw_set(haptic_hdev, buf, len, HID_FEATURE_REPORT);
+	if (ret)
+		return ret;
 
 	if (!*boot_valid) {
 		*boot = orig;

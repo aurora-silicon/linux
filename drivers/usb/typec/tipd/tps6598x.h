@@ -413,10 +413,10 @@ struct tipd_data {
 
 struct tps6598x {
 	/*
-	 * apple,display-native-hpd: the port's display route has its own HPD path
-	 * (the T8140 and T8142 display routes).
+	 * apple,no-hpd-synthesis: the display side gets only the HPD changes the
+	 * controller reports (the T8140 and T8142 ports).
 	 */
-	u8 display_native_hpd:1;
+	u8 no_hpd_synthesis:1;
 	/* On the list tipd_port_replug() looks a port up on, by its role switch; its replug. */
 	struct list_head port_node;
 	struct work_struct replug_work;
