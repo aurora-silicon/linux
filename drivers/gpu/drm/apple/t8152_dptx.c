@@ -78,7 +78,6 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 		if (phy->deactivate(disp))
 			return KIO_RETURN_ERROR;
 		port->link_rate = 0;
-		WRITE_ONCE(port->needs_retrain, false);
 		return 0;
 	case DPTX_APCALL_WILL_CHANGE_LINKG_CONFIG:
 	case DPTX_APCALL_DID_CHANGE_LINK_CONFIG:
@@ -143,34 +142,22 @@ static u32 dptx_apcall(struct t8152_display *disp, struct t8152_port *port,
 			return KIO_RETURN_ERROR;
 		memcpy(port->drive, settings, arg * sizeof(settings[0]));
 		port->drive_count = arg;
-		WRITE_ONCE(port->needs_retrain, false);
 		return 0;
 	}
-	case DPTX_APCALL_GET_DRIVE_SETTINGS: {
-		u32 count;
-
+	case DPTX_APCALL_GET_DRIVE_SETTINGS:
 		/*
-		 * Firmware 27 GetDriveSettings carries the lane count at +0 and
-		 * the IOReturn status at +16 (swapped relative to SET), with
-		 * the lane entries from +32.
+		 * The firmware reads back what it set during link training; an
+		 * unsupported reply here was followed by a firmware crash.
+		 * Same layout as SET: count at 16, settings from 32.
 		 */
 		if (group != 1)
 			return KIO_RETURN_UNSUPPORTED;
-		if (data_size < 32 || reply_size < 32)
+		if (reply_size < 32 + port->drive_count * sizeof(port->drive[0]))
 			return KIO_RETURN_BAD_ARG;
-		if (READ_ONCE(port->needs_retrain)) {
-			put_unaligned_le32(0, reply);
-			return KIO_RETURN_NOT_READY;
-		}
-		count = get_unaligned_le32(data);
-		if (count > 4 || reply_size < 32 + count * sizeof(port->drive[0]))
-			return KIO_RETURN_BAD_ARG;
-		memset(reply + 32, 0, reply_size - 32);
-		put_unaligned_le32(count, reply);
+		put_unaligned_le32(port->drive_count, reply + 16);
 		memcpy(reply + 32, port->drive,
-		       min(count, port->drive_count) * sizeof(port->drive[0]));
+		       port->drive_count * sizeof(port->drive[0]));
 		return 0;
-	}
 	case DPTX_APCALL_SET_DOWN_SPREAD:
 		if (data_size < 17)
 			return KIO_RETURN_BAD_ARG;
@@ -219,14 +206,12 @@ static int t8152_dptx_call(struct apple_epic_service *service, u16 group,
 	struct apple_dcp *dcp = service->ep->dcp;
 	struct dptx_port *dptx = service->cookie;
 	struct t8152_display *disp = READ_ONCE(dcp->t8152);
-	bool status_at_16 = group == 1 &&
-			    command == DPTX_APCALL_GET_DRIVE_SETTINGS;
 	u32 status;
 
 	dev_dbg(dcp->dev, "DPTX: port %d group %u command %u size %zu\n",
 		dptx ? (int)dptx->unit : -1, group, command, size);
 	/* The firmware sizes the reply; it has to hold the status word. */
-	if (room < (status_at_16 ? 20 : sizeof(__le32))) {
+	if (room < sizeof(__le32)) {
 		dev_warn_ratelimited(dcp->dev,
 				     "DPTX: group %u command %u reply of %zu bytes has no room for its status\n",
 				     group, command, room);
@@ -241,7 +226,7 @@ static int t8152_dptx_call(struct apple_epic_service *service, u16 group,
 	if (status)
 		dev_dbg(dcp->dev, "DPTX: group %u command %u -> %#x\n", group,
 			command, status);
-	put_unaligned_le32(status, reply + (status_at_16 ? 16 : 0));
+	put_unaligned_le32(status, reply);
 	return 0;
 }
 

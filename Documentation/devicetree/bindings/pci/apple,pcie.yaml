@@ -277,13 +277,6 @@ patternProperties:
           pwren-gpios may be left untrained; the OS then trains it first and
           adopts it the same way.
 
-      apple,no-refclk-gating:
-        type: boolean
-        description:
-          Do not enable dynamic REFCLK gating on this root port. Set when the
-          endpoint requires a continuously running reference clock (matching
-          the ADT no-refclk-gating property).
-
       apple,tunable:
         $ref: '#/$defs/tunable'
         description: Initialization tuples relative to this port's registers.
@@ -718,7 +711,7 @@ allOf:
                   properties:
                     reg:
                       minItems: 4
-                      maxItems: 11
+                      maxItems: 9
                     reg-names:
                       oneOf:
                         - minItems: 4
@@ -732,21 +725,14 @@ allOf:
                             - const: clkgen
                             - const: phy-block
                             - const: phy-ip
-                        # A board that uses the third port lists it before the
-                        # shared windows.
-                        - minItems: 6
-                          items:
+                        # A board that uses the third port lists it instead.
+                        - items:
                             - const: config
                             - const: rc
                             - const: port0
                             - const: phy0
                             - const: port2
                             - const: phy2
-                            - const: axi2af
-                            - const: cio3pll
-                            - const: clkgen
-                            - const: phy-block
-                            - const: phy-ip
                     interrupts:
                       maxItems: 3
                 else:
@@ -754,12 +740,12 @@ allOf:
                     properties:
                       compatible:
                         contains:
-                          const: apple,t6030-pcie
+                          const: apple,t6041-pcie
                   then:
                     properties:
                       reg:
                         minItems: 10
-                        maxItems: 19
+                        maxItems: 15
                       reg-names:
                         minItems: 10
                         items:
@@ -776,58 +762,25 @@ allOf:
                           - const: axi2af
                           - const: cio3pll
                           - const: clkgen
-                          - const: phy-common
-                          - const: phy-shared
-                          - const: phy-ip
-                          - const: intr2axi0
-                          - const: intr2axi1
                           - const: phy-block
+                          - const: phy-ip
                   else:
-                    if:
-                      properties:
-                        compatible:
-                          contains:
-                            const: apple,t6041-pcie
-                    then:
-                      properties:
-                        reg:
-                          minItems: 10
-                          maxItems: 15
-                        reg-names:
-                          minItems: 10
-                          items:
-                            - const: config
-                            - const: rc
-                            - const: port0
-                            - const: port1
-                            - const: port2
-                            - const: port3
-                            - const: phy0
-                            - const: phy1
-                            - const: phy2
-                            - const: phy3
-                            - const: axi2af
-                            - const: cio3pll
-                            - const: clkgen
-                            - const: phy-block
-                            - const: phy-ip
-                    else:
-                      properties:
-                        reg:
-                          maxItems: 10
-                        reg-names:
-                          minItems: 3
-                          items:
-                            - const: config
-                            - const: rc
-                            - const: port0
-                            - const: port1
-                            - const: port2
-                            - const: port3
-                            - const: phy0
-                            - const: phy1
-                            - const: phy2
-                            - const: phy3
+                    properties:
+                      reg:
+                        maxItems: 10
+                      reg-names:
+                        minItems: 3
+                        items:
+                          - const: config
+                          - const: rc
+                          - const: port0
+                          - const: port1
+                          - const: port2
+                          - const: port3
+                          - const: phy0
+                          - const: phy1
+                          - const: phy2
+                          - const: phy3
       patternProperties:
         "^pci@":
           properties:

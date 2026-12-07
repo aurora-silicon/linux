@@ -10,7 +10,6 @@
 
 /* Firmware error codes (positive values; firmware returns their negatives). */
 #define BRCMF_FW_BUSY				16
-#define BRCMF_FW_UNSUPPORTED			23
 
 /*******************************************************************************
  * Dongle command codes that are interpreted by firmware
@@ -130,16 +129,6 @@ s32 brcmf_fil_iovar_data_get(struct brcmf_if *ifp, const char *name, void *data,
 			     u32 len);
 s32 brcmf_fil_iovar_data_get_len(struct brcmf_if *ifp, const char *name,
 			       void *data, u32 len, u32 *ret_len);
-static inline
-s32 brcmf_fil_iovar_int_set_fwerr(struct brcmf_if *ifp, const char *name,
-				  u32 data, s32 *fwerr)
-{
-	__le32 data_le = cpu_to_le32(data);
-
-	return brcmf_fil_iovar_data_set_fwerr(ifp, name, &data_le,
-					      sizeof(data_le), fwerr);
-}
-
 static inline
 s32 brcmf_fil_iovar_int_set(struct brcmf_if *ifp, const char *name, u32 data)
 {

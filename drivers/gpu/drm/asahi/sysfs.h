@@ -3,7 +3,6 @@
 #ifndef _ASAHI_SYSFS_H
 #define _ASAHI_SYSFS_H
 
-#include <linux/bits.h>
 #include <linux/types.h>
 
 struct device;
@@ -26,7 +25,7 @@ struct asahi_qualified_stats {
 	u64 busy_ns;
 	u64 achieved_frequency_hz;
 	u32 busy_status;
-	u32 util_source;
+	u32 pad;
 };
 
 typedef void (*asahi_stats_read_fn)(const void *snapshot, struct asahi_qualified_stats *out);
@@ -39,13 +38,6 @@ int asahi_sysfs_register(struct device *dev, const void *snapshot,
 			 asahi_stats_frequency_fn frequency);
 int asahi_sysfs_register_idle(struct device *dev, u32 *word);
 void asahi_sysfs_unregister(struct device *dev, void *handle);
-
-/*
- * Packed into the top bit of power::IDLE_HOLD_MS so sysfs writes publish the
- * delay (2..=1000 ms) and the explicit-override flag in one atomic 32-bit word.
- */
-#define ASAHI_IDLE_USER_OVERRIDE_BIT ((u32)BIT(31))
-#define ASAHI_IDLE_MS_MASK (~ASAHI_IDLE_USER_OVERRIDE_BIT)
 
 void asahi_set_mem_limit_pct(u32 pct);
 

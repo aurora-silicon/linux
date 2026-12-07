@@ -9,10 +9,7 @@
  *          Mika Westerberg <mika.westerberg@linux.intel.com>
  */
 
-#include <linux/arch_topology.h>
 #include <linux/atomic.h>
-#include <linux/cpu.h>
-#include <linux/cpumask.h>
 #include <linux/ethtool.h>
 #include <linux/highmem.h>
 #include <linux/if_vlan.h>
@@ -20,14 +17,11 @@
 #include <linux/module.h>
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
-#include <linux/sched.h>
-#include <linux/sched/topology.h>
 #include <linux/sizes.h>
 #include <linux/thunderbolt.h>
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 
-#include <net/gro.h>
 #include <net/ip6_checksum.h>
 #include <net/page_pool/helpers.h>
 
@@ -717,56 +711,6 @@ static void tbnet_connect_failed_locked(struct tbnet *net)
 	}
 }
 
-static bool tbnet_fill_max_cap_cpus(struct cpumask *mask)
-{
-	unsigned long min_cap = ULONG_MAX;
-	unsigned long max_cap = 0;
-	unsigned int cpu;
-
-	cpus_read_lock();
-	for_each_online_cpu(cpu) {
-		unsigned long cap = arch_scale_cpu_capacity(cpu);
-
-		if (cap < min_cap)
-			min_cap = cap;
-		if (cap > max_cap)
-			max_cap = cap;
-	}
-
-	if (min_cap >= max_cap) {
-		cpus_read_unlock();
-		return false;
-	}
-
-	if (mask) {
-		cpumask_clear(mask);
-		for_each_online_cpu(cpu) {
-			if (arch_scale_cpu_capacity(cpu) == max_cap)
-				cpumask_set_cpu(cpu, mask);
-		}
-	}
-	cpus_read_unlock();
-
-	return !mask || !cpumask_empty(mask);
-}
-
-static void tbnet_set_napi_affinity(struct tbnet *net)
-{
-	cpumask_var_t max_cpus;
-
-	if (!alloc_cpumask_var(&max_cpus, GFP_KERNEL))
-		return;
-
-	if (tbnet_fill_max_cap_cpus(max_cpus)) {
-		netdev_lock(net->dev);
-		if (net->napi.thread)
-			set_cpus_allowed_ptr(net->napi.thread, max_cpus);
-		netdev_unlock(net->dev);
-	}
-
-	free_cpumask_var(max_cpus);
-}
-
 static void tbnet_connected_work(struct work_struct *work)
 {
 	struct tbnet *net = container_of(work, typeof(*net), connected_work);
@@ -829,9 +773,7 @@ static void tbnet_connected_work(struct work_struct *work)
 	netif_start_queue(net->dev);
 
 	netdev_dbg(net->dev, "network traffic started\n");
-	mutex_unlock(&net->connection_lock);
-	tbnet_set_napi_affinity(net);
-	return;
+	goto out_unlock;
 
 err_stop_rings:
 	tbnet_disable_napi(net);
@@ -1017,31 +959,6 @@ static void tbnet_rx_refill_work(struct work_struct *work)
 	napi_schedule(&net->napi);
 }
 
-static void tbnet_rx_deliver(struct tbnet *net, struct sk_buff *skb)
-{
-	/*
-	 * ThunderboltIP peers with TSO enabled already aggregate TCP into
-	 * ~64 KiB multi-frame superpackets on the wire. Passing those through
-	 * GRO cannot coalesce them further and forces software checksum
-	 * validation inside the NAPI poll loop instead of deferring it to
-	 * tcp_recvmsg() copy-and-csum. Bypass GRO for oversized or
-	 * non-coalesceable packets while preserving FIFO ordering with any
-	 * buffered GRO packets.
-	 */
-	if (skb->len > net->dev->mtu || skb->len > GRO_LEGACY_MAX_SIZE / 2) {
-		napi_gro_flush(&net->napi, false);
-		if (net->napi.gro.rx_count) {
-			netif_receive_skb_list(&net->napi.gro.rx_list);
-			INIT_LIST_HEAD(&net->napi.gro.rx_list);
-			net->napi.gro.rx_count = 0;
-		}
-		netif_receive_skb(skb);
-		return;
-	}
-
-	napi_gro_receive(&net->napi, skb);
-}
-
 static int tbnet_poll(struct napi_struct *napi, int budget)
 {
 	struct tbnet *net = container_of(napi, struct tbnet, napi);
@@ -1139,7 +1056,7 @@ static int tbnet_poll(struct napi_struct *napi, int budget)
 			net->stats.rx_bytes += skb->len;
 			skb->protocol = eth_type_trans(skb, net->dev);
 			trace_tbnet_rx_skb(skb);
-			tbnet_rx_deliver(net, skb);
+			napi_gro_receive(&net->napi, skb);
 			net->skb = NULL;
 		}
 	}
@@ -1701,9 +1618,6 @@ static int tbnet_probe(struct tb_service *svc)
 		return ret;
 	}
 
-	if (tbnet_fill_max_cap_cpus(NULL))
-		dev_set_threaded(dev, NETDEV_NAPI_THREADED_ENABLED);
-
 	return 0;
 }
 
@@ -1719,22 +1633,15 @@ static void tbnet_remove(struct tb_service *svc)
 	 */
 	tb_unregister_protocol_handler(&net->handler);
 	unregister_netdev(net->dev);
-	/*
-	 * Drain any logout or login work that was queued while the interface
-	 * was down and therefore not cancelled by tbnet_stop().
-	 */
+	/* A logout received while the interface was down queued this. */
 	cancel_work_sync(&net->disconnect_work);
-	stop_login(net);
+	cancel_work_sync(&net->login_rx_work);
 	free_netdev(net->dev);
 }
 
 static void tbnet_shutdown(struct tb_service *svc)
 {
-	struct tbnet *net = tb_service_get_drvdata(svc);
-
-	tb_unregister_protocol_handler(&net->handler);
-	cancel_work_sync(&net->disconnect_work);
-	tbnet_tear_down(net, true);
+	tbnet_tear_down(tb_service_get_drvdata(svc), true);
 }
 
 static int tbnet_suspend(struct device *dev)
@@ -1742,19 +1649,15 @@ static int tbnet_suspend(struct device *dev)
 	struct tb_service *svc = tb_to_service(dev);
 	struct tbnet *net = tb_service_get_drvdata(svc);
 
-	/*
-	 * Unregister the protocol handler first so incoming ThunderboltIP
-	 * login or logout packets cannot queue new workers while teardown
-	 * runs (netif_device_detach() leaves netif_running() true).
-	 */
-	tb_unregister_protocol_handler(&net->handler);
-	cancel_work_sync(&net->disconnect_work);
 	stop_login(net);
 	if (netif_running(net->dev)) {
 		netif_device_detach(net->dev);
 		tbnet_tear_down(net, true);
 	}
 
+	tb_unregister_protocol_handler(&net->handler);
+	/* A login request may have arrived before the handler went away */
+	cancel_work_sync(&net->login_rx_work);
 	return 0;
 }
 

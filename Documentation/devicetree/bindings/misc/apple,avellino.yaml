@@ -17,9 +17,7 @@ description: |
 properties:
   compatible:
     items:
-      - enum:
-          - apple,t8112-avellino
-          - apple,t8122-avellino
+      - const: apple,t8112-avellino
       - const: apple,avellino
 
   reg:

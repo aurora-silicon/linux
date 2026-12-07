@@ -185,7 +185,6 @@ fn validate_compute_descriptor_inner(
     old: &[u8; compute::DESCRIPTOR_SIZE],
     submitted_before: u64,
     check_index: bool,
-    expected_work: u64,
 ) -> Result<u64, ComputeEncodeError> {
     fn read32(b: &[u8], off: usize) -> u32 {
         let mut v = [0; 4];
@@ -203,7 +202,7 @@ fn validate_compute_descriptor_inner(
         || r.uma_slot == 0
         || r.uma_slot > 32
         || (check_index && read32(old, manager::INDEX) != r.uma_slot)
-        || read64(old, manager::WORK) != expected_work
+        || read64(old, manager::WORK) != r.work
         || read64(old, manager::FREELIST) != r.pool_state_gva
         || read64(old, manager::POOL_TABLE) != r.page_list_gva
         || read64(old, manager::COUNTER) != r.counter_fw
@@ -222,7 +221,7 @@ pub(crate) fn validate_compute_descriptor(
     old: &[u8; compute::DESCRIPTOR_SIZE],
     submitted_before: u64,
 ) -> Result<u64, ComputeEncodeError> {
-    validate_compute_descriptor_inner(r, old, submitted_before, true, r.work)
+    validate_compute_descriptor_inner(r, old, submitted_before, true)
 }
 
 /// Restores the complete allocator descriptor into a newly encoded, unpublished work after
@@ -237,7 +236,7 @@ pub(crate) fn preserve_compute_descriptor(
     submitted_before: u64,
     w: &mut [u8; compute::WORK_SIZE],
 ) -> Result<u64, ComputeEncodeError> {
-    let next = validate_compute_descriptor_inner(r, old, submitted_before, false, r.work)?;
+    let next = validate_compute_descriptor_inner(r, old, submitted_before, false)?;
     w[compute::DESCRIPTOR..compute::DESCRIPTOR + compute::DESCRIPTOR_SIZE].copy_from_slice(old);
     put64(w, compute::DESCRIPTOR + manager::WORK, r.work);
     put32(w, compute::DESCRIPTOR + manager::INDEX, r.uma_slot);

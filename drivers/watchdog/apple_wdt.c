@@ -5,7 +5,6 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
-#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/crash_dump.h>
@@ -115,35 +114,18 @@ static void apple_wdt_wd2_arm(struct apple_wdt *wdt, u32 bark_ticks)
 	writel_relaxed(APPLE_WDT_CTRL_IRQ_EN, wdt->regs + APPLE_WDT_WD2_CTRL);
 }
 
-static bool apple_wdt_sleep_owned(struct device *dev)
-{
-	KUNIT_STATIC_STUB_REDIRECT(apple_wdt_sleep_owned, dev);
-
-	return apple_sleep_wdt_active(dev);
-}
-
-static void apple_wdt_start_hw(struct apple_wdt *wdt)
-{
-	u32 ticks = apple_wdt_timeout_ticks(wdt, wdt->wdd.timeout);
-
-	if (wdt->reconfig) {
-		apple_wdt_wd2_arm(wdt, ticks);
-		return;
-	}
-
-	writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
-	writel_relaxed(ticks, wdt->regs + APPLE_WDT_WD1_BITE_TIME);
-	writel_relaxed(APPLE_WDT_CTRL_RESET_EN, wdt->regs + APPLE_WDT_WD1_CTRL);
-}
-
 static int apple_wdt_start(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 
-	if (apple_wdt_sleep_owned(wdd->parent))
+	if (wdt->reconfig) {
+		apple_wdt_wd2_arm(wdt,
+				  apple_wdt_timeout_ticks(wdt, wdd->timeout));
 		return 0;
+	}
 
-	apple_wdt_start_hw(wdt);
+	writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+	writel_relaxed(APPLE_WDT_CTRL_RESET_EN, wdt->regs + APPLE_WDT_WD1_CTRL);
 
 	return 0;
 }
@@ -152,9 +134,6 @@ static int apple_wdt_stop(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 	u32 ctrl_off = wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL;
-
-	if (apple_wdt_sleep_owned(wdd->parent))
-		return 0;
 
 	writel_relaxed(0, wdt->regs + ctrl_off);
 
@@ -166,7 +145,7 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 	u32 cur_off;
 
-	if (apple_wdt_sleep_owned(wdd->parent))
+	if (wdt->reconfig && apple_sleep_wdt_active(wdd->parent))
 		return 0;
 
 	cur_off = wdt->reconfig ? APPLE_WDT_WD2_CUR_TIME : APPLE_WDT_WD1_CUR_TIME;
@@ -178,16 +157,8 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 static int apple_wdt_set_timeout(struct watchdog_device *wdd, unsigned int s)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
-	u32 ticks;
+	u32 ticks = apple_wdt_timeout_ticks(wdt, s);
 
-	if (!s)
-		return -EINVAL;
-
-	wdd->timeout = s;
-	if (apple_wdt_sleep_owned(wdd->parent))
-		return 0;
-
-	ticks = apple_wdt_timeout_ticks(wdt, s);
 	if (wdt->reconfig) {
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD2_CUR_TIME);
 		writel_relaxed(ticks, wdt->regs + APPLE_WDT_WD2_BARK_TIME);
@@ -195,6 +166,8 @@ static int apple_wdt_set_timeout(struct watchdog_device *wdd, unsigned int s)
 		writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
 		writel_relaxed(ticks, wdt->regs + APPLE_WDT_WD1_BITE_TIME);
 	}
+
+	wdd->timeout = s;
 
 	return 0;
 }
@@ -286,17 +259,12 @@ static const struct watchdog_info apple_wdt_info = {
 	.options = WDIOF_MAGICCLOSE | WDIOF_KEEPALIVEPING | WDIOF_SETTIMEOUT,
 };
 
-/*
- * Called from apple_sleep_wdt_end() under apple_sleep_wdt_lock while
- * apple_sleep_wd2_owned is still true; re-arm hardware directly instead of
- * calling apple_wdt_start() so apple_sleep_wdt_active() is never re-entered.
- */
 static void apple_wdt_sleep_restore(void *data)
 {
 	struct apple_wdt *wdt = data;
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
-		apple_wdt_start_hw(wdt);
+		apple_wdt_start(&wdt->wdd);
 }
 
 static void apple_wdt_sleep_unregister(void *data)
@@ -310,7 +278,6 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	struct resource *wdt_res, *reconfig_res;
 	struct apple_wdt *wdt;
 	struct clk *clk;
-	resource_size_t min_regs;
 	u32 wdt_ctrl;
 	int ret;
 
@@ -332,16 +299,11 @@ static int apple_wdt_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
-	min_regs = (wdt->reconfig ? APPLE_WDT_WD2_CTRL : APPLE_WDT_WD1_CTRL) +
-		   sizeof(u32);
-	if (resource_size(wdt_res) < min_regs)
-		return -EINVAL;
-
 	clk = devm_clk_get_enabled(dev, NULL);
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
 	wdt->clk_rate = clk_get_rate(clk);
-	if (!wdt->clk_rate || (u64)wdt->clk_rate > U32_MAX)
+	if (!wdt->clk_rate)
 		return -EINVAL;
 
 	platform_set_drvdata(pdev, wdt);
@@ -349,28 +311,28 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	wdt->wdd.parent = dev;
 	wdt->wdd.ops = &apple_wdt_ops;
 	wdt->wdd.info = &apple_wdt_info;
-	wdt->wdd.min_timeout = 1;
 	wdt->wdd.max_hw_heartbeat_ms = U32_MAX / wdt->clk_rate * 1000;
 	wdt->wdd.timeout = APPLE_WDT_TIMEOUT_DEFAULT;
 
 	watchdog_set_nowayout(&wdt->wdd, WATCHDOG_NOWAYOUT);
 	watchdog_init_timeout(&wdt->wdd, 0, dev);
 
-	/*
-	 * Register the sleep handoff before touching watchdog registers so a
-	 * registration failure cannot leave the watchdog armed, and so devm
-	 * unwinds watchdog_unregister_device() before unregistering here.
-	 */
-	ret = apple_sleep_wdt_register(dev, wdt_res, apple_wdt_sleep_restore, wdt);
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);
-	if (ret)
-		return ret;
-
 	if (wdt->reconfig) {
 		u32 wd1_ctrl, wd2_ctrl;
 		bool armed;
+
+		/*
+		 * Register the sleep handoff before touching watchdog registers
+		 * so a registration failure cannot leave WD2 armed, and so devm
+		 * unwinds watchdog_unregister_device() before unregistering here.
+		 */
+		ret = apple_sleep_wdt_register(dev, wdt_res,
+					       apple_wdt_sleep_restore, wdt);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, apple_wdt_sleep_unregister, dev);
+		if (ret)
+			return ret;
 
 		wd1_ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD1_CTRL);
 		wd2_ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD2_CTRL);
@@ -416,21 +378,14 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	watchdog_stop_on_unregister(&wdt->wdd);
 	watchdog_set_restart_priority(&wdt->wdd, 128);
 
-	ret = devm_watchdog_register_device(dev, &wdt->wdd);
-	if (ret) {
-		if (is_kdump_kernel())
-			apple_wdt_stop(&wdt->wdd);
-		return ret;
-	}
-
-	return 0;
+	return devm_watchdog_register_device(dev, &wdt->wdd);
 }
 
 static int apple_wdt_resume(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
-	if (apple_wdt_sleep_owned(dev))
+	if (wdt->reconfig && apple_sleep_wdt_active(dev))
 		return 0;
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
@@ -443,8 +398,7 @@ static int apple_wdt_suspend(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
 
-	/* The sleep's safety net: a hang in a later .suspend still resets. */
-	if (apple_wdt_sleep_owned(dev))
+	if (wdt->reconfig && apple_sleep_wdt_active(dev))
 		return 0;
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))

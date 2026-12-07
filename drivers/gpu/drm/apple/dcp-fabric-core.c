@@ -176,14 +176,6 @@ bool dcp_fabric_movable(const struct dcp_fabric_route *owner,
 }
 EXPORT_SYMBOL_GPL(dcp_fabric_movable);
 
-/* Can a direct DP-alt stream take @route now? */
-static bool dcp_fabric_direct_available(const struct dcp_fabric_route *route,
-					const struct dcp_fabric_policy *policy)
-{
-	return !route->tunnel_only && route->pipeline->services_ready &&
-		dcp_fabric_available(route->pipeline, policy);
-}
-
 struct dcp_fabric_route *
 dcp_fabric_free_route(const struct dcp_fabric_port *port,
 		      const struct dcp_fabric_policy *policy)
@@ -194,7 +186,8 @@ dcp_fabric_free_route(const struct dcp_fabric_port *port,
 	for (route = port->routes; route; route = route->next) {
 		unsigned int score;
 
-		if (!dcp_fabric_direct_available(route, policy))
+		if (route->tunnel_only ||
+		    !dcp_fabric_available(route->pipeline, policy))
 			continue;
 		score = dcp_fabric_score(route->pipeline, policy);
 		if (score < best_score) {
@@ -202,7 +195,8 @@ dcp_fabric_free_route(const struct dcp_fabric_port *port,
 			best_score = score;
 		}
 	}
-	if (!last || !dcp_fabric_direct_available(last, policy))
+	if (!last || last->tunnel_only ||
+	    !dcp_fabric_available(last->pipeline, policy))
 		return best;
 	if (!policy->dual_stream && best &&
 	    best_score < dcp_fabric_score(last->pipeline, policy))

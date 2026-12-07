@@ -28,11 +28,6 @@ struct nvbios_perfS {
 		struct {
 			u32 freq;
 		} v40;
-		struct {
-			u32 nom;
-			u32 min;
-			u32 max;
-		} v50;
 	};
 };
 

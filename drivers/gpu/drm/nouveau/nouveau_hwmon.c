@@ -33,7 +33,6 @@
 #include "nouveau_hwmon.h"
 
 #include <nvkm/subdev/iccsense.h>
-#include <nvkm/subdev/pmu.h>
 #include <nvkm/subdev/volt.h>
 
 #if defined(CONFIG_HWMON) || (defined(MODULE) && defined(CONFIG_HWMON_MODULE))
@@ -303,12 +302,6 @@ nouveau_pwm_is_visible(const void *data, u32 attr, int channel)
 	    therm->fan_get(therm) < 0)
 		return 0;
 
-	if (nvkm_pmu_fan_controlled(therm->subdev.device)) {
-		if (attr == hwmon_pwm_input)
-			return 0444;
-		return 0;
-	}
-
 	switch (attr) {
 	case hwmon_pwm_enable:
 	case hwmon_pwm_input:
@@ -429,17 +422,11 @@ nouveau_fan_read(struct device *dev, u32 attr, int channel, long *val)
 		return -EOPNOTSUPP;
 
 	switch (attr) {
-	case hwmon_fan_input: {
-		int ret;
-
+	case hwmon_fan_input:
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
-		ret = nvkm_therm_fan_sense(therm);
-		if (ret < 0)
-			return ret;
-		*val = ret;
+		*val = nvkm_therm_fan_sense(therm);
 		break;
-	}
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -699,8 +686,7 @@ nouveau_hwmon_init(struct drm_device *dev)
 	if (therm && therm->attr_get && therm->attr_set) {
 		if (nvkm_therm_temp_get(therm) >= 0)
 			special_groups[i++] = &temp1_auto_point_sensor_group;
-		if (therm->fan_get && therm->fan_get(therm) >= 0 &&
-		    !nvkm_pmu_fan_controlled(therm->subdev.device))
+		if (therm->fan_get && therm->fan_get(therm) >= 0)
 			special_groups[i++] = &pwm_fan_sensor_group;
 	}
 
