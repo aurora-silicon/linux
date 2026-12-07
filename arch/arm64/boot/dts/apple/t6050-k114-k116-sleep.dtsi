@@ -141,6 +141,12 @@
 };
 
 /* The port controllers put in system power state S3 before the commit, then SLEEP */
+&hpm0 {
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+	apple,reset-on-failed-probe;
+};
+
 &hpm1 {
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
