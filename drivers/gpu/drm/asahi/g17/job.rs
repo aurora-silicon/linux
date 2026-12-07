@@ -419,6 +419,9 @@ pub(crate) trait Backend: Send + Sync {
     /// Device detector retained by render completions after queue teardown.
     fn input_sources(&self, _inputs: &[crate::file::SyncItem])
         -> Option<Arc<super::sync_input::Sources>> { None }
+    /// Firmware input sources for a render consumer (same-execution M5 queues only).
+    fn render_input_sources(&self, _inputs: &[crate::file::SyncItem])
+        -> Option<Arc<super::sync_input::Sources>> { None }
 
     fn feed(&self) -> Option<Arc<super::feed::Feed>> {
         None
@@ -436,6 +439,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Whether a compute command may be waited for in firmware only when it declares that its
     /// writes are visible at completion (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
     fn firmware_sources_need_visible_completion(&self) -> bool { false }
+    /// Whether a render-bearing ioctl's output fence may be waited for in firmware by a compute
+    /// command of another queue of its VM: each render's fragment kick names the end of its pass.
+    fn firmware_render_sources(&self) -> bool { false }
+    /// Whether a render command of this queue may wait for other same-execution queues' kicks in
+    /// firmware on its tiling kick (M5 Hop B).
+    fn firmware_render_consumers(&self) -> bool { false }
     /// The reclaim-safe queue for the scheduler's timeout work, whose handler signals the
     /// fences of timed-out jobs.
     fn fence_queue(&self) -> Arc<workqueue::OwnedQueue>;
@@ -816,7 +825,9 @@ impl<B: Backend> Scheduler<B> {
         super::trace::schedule(&packet, if inline { 1 } else { 2 }, queued_reason);
         if !inline {
             if packet.completion.needs_source_ready() {
-                packet.completion.set_source_ready(ready.clone());
+                packet
+                    .completion
+                    .set_source_ready(packet.engine() == Engine::Compute, ready.clone());
             }
             self.backend.count_backlog(&packet);
         }

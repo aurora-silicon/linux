@@ -118,6 +118,12 @@ struct sep_fv_ops {
 			    u32 protection_class, u64 crypto_id,
 			    u16 key_revision,
 			    struct apple_sep_fv_new_file_key *key);
+	int (*new_volume_key)(void *context, const u8 volume_uuid[16],
+			      u8 *record, size_t *record_len);
+	int (*retire_volume_key)(void *context, const u8 volume_uuid[16],
+				 const u8 *record, size_t record_len);
+	int (*new_media_key)(void *context, const u8 container_uuid[16],
+			     u8 *wrapped);
 };
 
 int sep_fv_register_v2(void *context, const struct sep_fv_ops *ops);
@@ -225,6 +231,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_EP_SSE			0x0c
 #define SEP_DIAG_EP_HIBE		0x14
 #define SEP_DIAG_EP_SKDL		0x17
+#define SEP_DIAG_EP_SREP		0x1b
 
 struct device;
 

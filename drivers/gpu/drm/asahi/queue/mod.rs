@@ -1294,8 +1294,10 @@ impl Queue for Queue::ver {
             None
         };
 
-        let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] =
-            Default::default();
+        let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] = [
+            KVec::with_capacity(1 + nr_render as usize, GFP_KERNEL)?,
+            KVec::with_capacity(1 + nr_compute as usize, GFP_KERNEL)?,
+        ];
 
         events[SQ_RENDER].push(
             self.q_frag.as_ref().and_then(|a| a.wq.event_info()),
@@ -1388,6 +1390,17 @@ impl Queue for Queue::ver {
         }
 
         cmdbuf.rewind();
+
+        // Pre-reserve sub-queue job pending vectors so per-command add()/add_cb()
+        // calls do not trigger KVec reallocs.  Each render adds up to 2 entries
+        // to the vertex job and 3 to the fragment job; each compute adds up to 2.
+        if nr_render > 0 {
+            job.get_vtx()?.reserve(2 * nr_render as usize)?;
+            job.get_frag()?.reserve(3 * nr_render as usize)?;
+        }
+        if nr_compute > 0 {
+            job.get_comp()?.reserve(2 * nr_compute as usize)?;
+        }
 
         let mut command_index = 0;
         let mut vertex_attachments: microseq::Attachments = Default::default();

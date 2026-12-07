@@ -168,6 +168,7 @@ struct avd_decoded_buffer {
 	struct list_head ref_node;
 
 	union {
+		bool h264_intra;
 		struct avd_vp9_decoded_buffer_info vp9;
 		struct avd_hevc_decoded_buffer_info hevc;
 		struct avd_av1_decoded_buffer_info av1;
@@ -306,6 +307,8 @@ struct avd_dev {
 	struct dev_pm_domain_list *pd_list;
 
 	struct mutex vdev_lock;
+	/* Set under both req_queue_mutex and vdev_lock after registration. */
+	bool ready;
 
 	/* queue_lock protects slot state/tag and job_ready observations. */
 	spinlock_t queue_lock;

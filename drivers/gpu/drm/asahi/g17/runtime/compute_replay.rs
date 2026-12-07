@@ -96,7 +96,10 @@ impl Firmware {
                             .render
                             .owner_parked_through(owner, packet.order.wait_through[0])
                     });
-                    let (executed, live) = if packet.completion.has_firmware_consumer() {
+                    let (executed, live) = if packet.completion.has_cross_queue_consumer() {
+                        // A different queue may already have consumed the old firmware token.
+                        (true, false)
+                    } else if packet.completion.has_firmware_consumer() {
                         owner.map_or((true, false), |owner| {
                             self.queues.render.owner_render_state(owner, generation)
                         })

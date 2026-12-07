@@ -1469,20 +1469,36 @@ impl File {
                 & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
                     | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
                     | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE
+                    | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
                     | DRM_ASAHI_BIND_SPARSE_TILE)
                 != 0
             {
                 return Err(EINVAL);
             }
             let sparse_tile = op.flags & DRM_ASAHI_BIND_SPARSE_TILE != 0;
+            let cached = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
             let read = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0;
             let write = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0;
-            let prot = match (read, write) {
+            // A repeated-page or sparse-tile bind is a fill, not a memory window:
+            // the flag would mark leaves whose backing never holds object data.
+            if cached
+                && (sparse_tile
+                    || op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0)
+            {
+                return Err(EINVAL);
+            }
+            if cached && !vm.cached_user_binds() {
+                return Err(EOPNOTSUPP);
+            }
+            let mut prot = match (read, write) {
                 (true, true) => mmu::PROT_GPU_SHARED_RW,
                 (true, false) => mmu::PROT_GPU_SHARED_RO,
                 (false, true) => mmu::PROT_GPU_SHARED_WO,
                 (false, false) => return Err(EINVAL),
             };
+            if cached {
+                prot = prot.as_cached();
+            }
             let single_page = op.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
             let object = gem::Object::lookup_handle(file, op.handle)?;
             let accessed = if single_page {
@@ -1543,6 +1559,7 @@ impl File {
         if (data.flags
             & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
                 | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
+                | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED
                 | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE))
             != 0
         {
@@ -1551,6 +1568,11 @@ impl File {
         }
 
         let single_page = data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_SINGLE_PAGE != 0;
+        let cached = data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_CACHED != 0;
+        if cached && single_page {
+            cls_pr_debug!(Errors, "gem_bind: CACHED with SINGLE_PAGE\n");
+            return Err(EINVAL);
+        }
 
         let bo = gem::Object::lookup_handle(file, data.handle)?;
 
@@ -1578,7 +1600,7 @@ impl File {
             return Err(EINVAL); // Invalid map range
         }
 
-        let prot = if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0 {
+        let mut prot = if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ != 0 {
             if data.flags & uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE != 0 {
                 mmu::PROT_GPU_SHARED_RW
             } else {
@@ -1594,6 +1616,9 @@ impl File {
             );
             return Err(EINVAL); // Must specify one of DRM_ASAHI_BIND_{READ,WRITE}
         };
+        if cached {
+            prot = prot.as_cached();
+        }
 
         let vms_xa = file.inner().vms();
         let guard = vms_xa.lock();
@@ -1604,6 +1629,11 @@ impl File {
         let kernel_range = guarded_vm.kernel_range.clone();
         let _ = guarded_vm;
         core::mem::drop(guard);
+
+        if cached && !vm.cached_user_binds() {
+            cls_pr_debug!(Errors, "gem_bind: CACHED unsupported on this VM\n");
+            return Err(EOPNOTSUPP);
+        }
 
         if kernel_range.overlaps(range) {
             cls_pr_debug!(

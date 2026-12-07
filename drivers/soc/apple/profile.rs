@@ -634,8 +634,17 @@ fn t6020_uses_sepos13(iboot: Option<&[u8]>) -> bool {
         .is_some_and(|build| build < T6020_SEPOS13_BEFORE)
 }
 
-fn chosen_string(name: &CStr) -> Option<KVec<u8>> {
-    of::chosen()?.get_property::<KVec<u8>>(name).ok()
+/// `names` is the boot loader's `aurora,` name, then its old `asahi,` name.
+/// LEGACY-ASAHI(2027-02-28): drop the `asahi,` fallback once every supported
+/// aura writes the `aurora,` names.
+fn chosen_string(names: [&CStr; 2]) -> Option<KVec<u8>> {
+    let chosen = of::chosen()?;
+    names.iter().find_map(|name| {
+        chosen
+            .get_property::<KVec<u8>>(name)
+            .ok()
+            .filter(|v| v.first().is_some_and(|&b| b != 0))
+    })
 }
 
 /// A `/chosen` string for the log, without its NUL.
@@ -650,9 +659,9 @@ fn shown(raw: &Option<KVec<u8>>) -> &kernel::str::BStr {
 /// a missing property, keeps [`T6020`], so a machine that works today keeps
 /// the encoding it works with.
 fn t6020_profile() -> &'static PlatformProfile {
-    let iboot = chosen_string(c"asahi,iboot1-version");
-    let firmware = chosen_string(c"asahi,system-fw-version");
-    let os_firmware = chosen_string(c"asahi,os-fw-version");
+    let iboot = chosen_string([c"aurora,iboot1-version", c"asahi,iboot1-version"]);
+    let firmware = chosen_string([c"aurora,system-fw-version", c"asahi,system-fw-version"]);
+    let os_firmware = chosen_string([c"aurora,os-fw-version", c"asahi,os-fw-version"]);
     let sepos13 = t6020_uses_sepos13(iboot.as_deref());
     let profile = if sepos13 { &T6020_SEPOS13 } else { &T6020 };
     pr_info_once!(
@@ -998,7 +1007,7 @@ mod dart_window_tests {
 /// The owner-qualified J613 OS-firmware lane; system firmware may differ.
 pub(crate) fn j613_26_6_2() -> bool {
     machine_has(b"apple,j613")
-        && chosen_string(c"asahi,os-fw-version")
+        && chosen_string([c"aurora,os-fw-version", c"asahi,os-fw-version"])
             .as_deref()
             .is_some_and(os_firmware_26_6_2)
 }

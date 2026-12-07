@@ -318,41 +318,15 @@ impl<B: Backend> Queue<B> {
         let host_waits = self.backend.host_producer_waits();
         let destinations = entry.destinations.take().ok_or(EIO)?;
         let has_outputs = destinations.has_outputs();
-        let sources = if !host_waits
-            && engine == Engine::Compute
-            && !inputs.is_empty()
-            && !has_outputs
-            && self.frontiers[0]
-                .prefix(order.wait_through[0])
-                .all(|(_, fences)| fences.status() > 0)
-            && self.publishers[1].prefix(order.wait_through[1]).all(|(_, fences)| {
-                (fences.ready.raw() != fences.completed.raw()
-                    && !fences.publication.as_ref().is_some_and(|p| p.is_pending()))
-                    || fences.status() > 0
-            })
-            && self.failures.iter_mut().enumerate().all(|(index, failure)| {
-                failure.earliest().is_none_or(|(sequence, _)| {
-                    !Order::contains(order.wait_through[index], sequence)
-                })
-            }) {
-            self.backend.input_sources(inputs)
-        } else {
-            None
-        };
-        if engine == Engine::Compute {
-            super::trace::inputs(
-                self.context.id(),
-                order.sequence,
-                1,
-                inputs.len(),
-                sources.as_deref(),
-            );
-        }
-
-        // `build()` reads only this engine's publishers. A command of this engine that failed
-        // since the prune above without a publication is not among them, so prune again: any
-        // failure now visible makes it a full scan, and the failure record below has it.
+        // Capture failures that appeared while preparing the command before choosing its waits.
         self.prune_frontier(index);
+        let mut failures: [Option<Fence>; 2] = [None, None];
+        for (i, failure) in self.failures.iter_mut().enumerate() {
+            failures[i] = failure.earliest().and_then(|(sequence, fences)| {
+                Order::contains(order.wait_through[i], sequence).then(|| fences.completed.clone())
+            });
+        }
+        let failure_count = failures.iter().flatten().count();
         // Read before `build()` reads the producers' statuses: a producer whose failure is not
         // past `since` has signalled it by then, so `build()` finds it failed.
         let since = self.failure_logs[other].since();
@@ -364,6 +338,7 @@ impl<B: Backend> Queue<B> {
             );
         }
         let (
+            sources,
             completion,
             publication,
             ordering_host_waits,
@@ -371,7 +346,7 @@ impl<B: Backend> Queue<B> {
             ordering_firmware_sched_wait,
             inherited_timestamp_waits,
         ) = {
-            let ordering = EnqueueOrdering::build(
+            let mut ordering = EnqueueOrdering::build(
                 &self.publishers[index],
                 &self.frontiers[other],
                 order,
@@ -379,6 +354,65 @@ impl<B: Backend> Queue<B> {
                 host_waits,
                 query_access,
             )?;
+            let render_consumer = self.backend.firmware_render_consumers();
+            let engine_allows = match engine {
+                Engine::Compute => true,
+                Engine::Render => render_consumer,
+            };
+            // Timestamp-writing consumers (`has_outputs`) convert eligible cross-queue inputs too:
+            // their own completion is an ordered `Publication` chained behind any cross-queue
+            // `links`, `Completion::new` disables the render firmware timestamp window whenever
+            // `!ordering.predecessors.is_empty() || !links.is_empty()`, and `chained_host_waits`
+            // keeps host waits for query-accessing compute commands behind pending writers.
+            let sources = if !host_waits
+                && engine_allows
+                && !inputs.is_empty()
+                && super::sync_input::consumer_prefix_allows_sources(
+                    !ordering.host_waits.is_empty(),
+                    failure_count != 0,
+                )
+            {
+                match engine {
+                    Engine::Compute => self.backend.input_sources(inputs),
+                    Engine::Render => self.backend.render_input_sources(inputs),
+                }
+            } else {
+                // Name why a pending input stays a host wait (the capacity view's fw_inputs_refused).
+                if !host_waits && !inputs.is_empty() && super::sync_input::has_pending_input(inputs)
+                {
+                    super::sync_input::note_refusal(match engine {
+                        Engine::Render if !render_consumer => {
+                            super::sync_input::Refusal::ConsumerRender
+                        }
+                        _ => super::sync_input::Refusal::ConsumerPrefix,
+                    });
+                }
+                None
+            };
+            if engine == Engine::Compute {
+                super::trace::inputs(
+                    self.context.id(),
+                    order.sequence,
+                    1,
+                    inputs.len(),
+                    sources.as_deref(),
+                );
+            }
+            // Converted sources still behind a pending host timestamp publication of their own
+            // queue (Hop C Stage C2, `sync_input::Chain`): this command's publication is chained
+            // behind theirs, exactly like a same-queue predecessor's, and it inherits their
+            // timestamp writers for its own queue's query readers. The links are cross-queue, so
+            // they never count towards this queue's `reach`.
+            let links = sources
+                .as_ref()
+                .map_or_else(KVec::new, |sources| sources.take_links());
+            if let Some(sources) = &sources {
+                for fence in sources.chained_timestamp_waits() {
+                    if job::fence_status(fence) <= 0 {
+                        push_unique_fence(&mut ordering.inherited_timestamp_waits, fence)?;
+                    }
+                }
+            }
             let member = match work {
                 Some(work) => aggregate.member_with_work(work),
                 None => aggregate.member(),
@@ -391,31 +425,41 @@ impl<B: Backend> Queue<B> {
                 guard,
                 destinations,
                 engine == Engine::Compute,
-                !ordering.predecessors.is_empty(),
+                !ordering.predecessors.is_empty() || !links.is_empty(),
                 self.backend.feed(),
                 sources.clone(),
                 self.usage.clone(),
                 (self.failure_logs[index].clone(), order.sequence),
             )?;
-            let publication = completion
-                .publication()
-                .map(|target| {
-                    // Before activation, under this queue's lock: later commands read it there.
-                    target.set_reach(ordering.reach);
-                    PreparedPublication::new(target, ordering.predecessors.iter().copied())
-                })
-                .transpose()?;
             let inherited_timestamp_waits =
                 if has_outputs || ordering.inherited_timestamp_waits.is_empty() {
                     None
                 } else {
                     Some(Arc::new(ordering.inherited_timestamp_waits, GFP_KERNEL)?)
                 };
+            let publication = completion
+                .publication()
+                .map(|target| {
+                    // Before activation, under this queue's lock: later commands read it there.
+                    // A consumer on another queue that converts this command while its
+                    // publication is pending waits for these timestamp writers only.
+                    aggregate.add_pending_publication(
+                        target.clone(),
+                        inherited_timestamp_waits.as_deref().map_or(&[], |waits| waits.as_slice()),
+                    )?;
+                    target.set_reach(ordering.reach);
+                    PreparedPublication::new(
+                        target,
+                        Iterator::chain(ordering.predecessors.iter().copied(), links.iter()),
+                    )
+                })
+                .transpose()?;
             let firmware_sched_wait = ordering
                 .firmware_sched_wait
                 .filter(|scheduled| job::fence_status(scheduled) <= 0)
                 .cloned();
             (
+                sources,
                 completion,
                 publication,
                 ordering.host_waits,
@@ -424,28 +468,32 @@ impl<B: Backend> Queue<B> {
                 inherited_timestamp_waits,
             )
         };
-        let mut failures: [Option<Fence>; 2] = [None, None];
-        for (index, failure) in self.failures.iter_mut().enumerate() {
-            failures[index] = failure.earliest().and_then(|(sequence, fences)| {
-                Order::contains(order.wait_through[index], sequence).then(|| fences.completed.clone())
-            });
-        }
-        let failure_count = failures.iter().flatten().count();
         // Each command waits on every input its compute sources do not take over in firmware.
         let command_inputs = super::sync_input::command_inputs(
             shared_inputs,
             inputs.iter().filter_map(|sync| sync.fence.as_ref()),
-            |fence| sources.as_ref().is_some_and(|sources| sources.contains_input(fence)),
+            sources.as_ref().map(|sources| move |fence: &Fence| sources.contains_input(fence)),
             Some(&self.budget),
         )?;
         let input_dependencies =
             command_inputs.as_ref().map_or(&[][..], |inputs| inputs.dependencies());
+        // A consumer that reads or resets queries on the GPU must not run before the host
+        // timestamp writes its chained sources wait for, as for a same-queue predecessor
+        // (`same_engine_wait_completed`); firmware still orders it behind the sources' kicks.
+        let chained_waits = sources.as_ref().map_or(&[][..], |sources| {
+            chained_host_waits(engine, query_access, sources.chained_timestamp_waits())
+        });
+        let source_waits = sources
+            .as_ref()
+            .map_or(0, |sources| sources.publication_waits().len())
+            + chained_waits.len();
         // These grow with the producers this command waits for, which userspace decides: the
         // other engine's unfinished commands alone can number thousands. So they need no
         // contiguous pages and are charged to the caller.
         let mut dependencies = KVVec::with_capacity(
             // The firmware-ordered producers add one scheduled fence between them.
             input_dependencies.len()
+                + source_waits
                 + ordering_host_waits.len()
                 + usize::from(ordering_firmware_sched_wait.is_some())
                 + failure_count,
@@ -453,8 +501,9 @@ impl<B: Backend> Queue<B> {
         )?;
         // Host-waited producers are checked on the host instead of in firmware.
         let mut checked_inputs = KVVec::with_capacity(
-            ordering_host_waits.len() + failure_count,
+            ordering_host_waits.len() + failure_count + source_waits,
             GFP_KERNEL_ACCOUNT,
+
         )?;
         for fence in failures.into_iter().flatten() {
             checked_inputs.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
@@ -489,6 +538,14 @@ impl<B: Backend> Queue<B> {
                 dependencies.push(ready.clone(), GFP_KERNEL_ACCOUNT)?;
                 checked_inputs.push(ready.clone(), GFP_KERNEL_ACCOUNT)?;
             }
+        }
+        for writer in chained_waits {
+            // A writer that already published cleanly orders nothing.
+            if job::fence_status(writer) > 0 {
+                continue;
+            }
+            dependencies.push(writer.clone(), GFP_KERNEL)?;
+            checked_inputs.push(writer.clone(), GFP_KERNEL)?;
         }
         // Charged until the memory goes: the packet's own state and vectors, its scheduler job's
         // dependencies (held until the job runs, so no later than the packet), and the
@@ -760,10 +817,41 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             }
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
+            // Another queue's compute command may wait for this submission's output fence in
+            // firmware (sync_input::submission_source_eligibility) when every command in the
+            // ioctl is eligible: single-command sources publish a lock-free snapshot, and
+            // multi-command sources resolve all unretired members under the device mutex.
+            let visible_required = self.backend.firmware_sources_need_visible_completion();
+            let render_sources = self.backend.firmware_render_sources();
+            // Do not freeze `Refusal::ProducerPending` at submit time: a producer whose
+            // commands write no timestamps only sits behind an earlier timestamp writer until
+            // that predecessor releases (`Publication::is_pending()`). Track attached member
+            // publications on `Submission` and re-check dynamically when consumers enqueue.
+            let initial_pending_pub = pending
+                .iter()
+                .any(|entry| self.has_pending_publication(&entry.order));
+            let eligibility = super::sync_input::submission_source_eligibility(
+                pending.iter().map(|entry| {
+                    let (compute, visible_completion) = match &entry.command {
+                        Some(Validated::Compute { visible_completion, .. }) => {
+                            (true, *visible_completion)
+                        }
+                        _ => (false, false),
+                    };
+                    (
+                        compute,
+                        visible_completion,
+                        entry.destinations.as_ref().is_some_and(Destinations::has_outputs),
+                        false,
+                    )
+                }),
+                visible_required,
+                render_sources,
+            );
+            let source_members = eligibility.unwrap_or(0);
             let aggregate = if pending.len() > 1 {
                 work_states.reserve(pending.len(), GFP_KERNEL)?;
-                let mut chunks = KVec::new();
-                chunks.reserve(pending.len(), GFP_KERNEL)?;
+                let mut chunks = KVec::with_capacity(pending.len(), GFP_KERNEL)?;
                 let mut current: Option<Arc<ChunkWork>> = None;
                 let batch_limit = work_state_batch_limit(self.backend.render_depth());
                 let mut chunk_len = 0usize;
@@ -801,26 +889,19 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 if has_render {
                     self.context.note_render();
                 }
-                outputs.publish_with_status(
+                let aggregate = outputs.publish_with_status(
                     self.context.status().clone(),
                     chunks,
+                    source_members,
                     compute_only,
-                )?
+                    self.context.execution_share_id(),
+                    initial_pending_pub,
+                )?;
+                if let Err(refusal) = eligibility {
+                    aggregate.note_source_refusal(refusal);
+                }
+                aggregate
             } else {
-                // Where a firmware wait reports completion before a weak stream tail's writes are
-                // visible, only a command that declares a visible completion is waited for there.
-                let visible_required = self.backend.firmware_sources_need_visible_completion();
-                let firmware_source = pending.len() == 1
-                    && matches!(
-                        &pending[0].command,
-                        Some(Validated::Compute { visible_completion, .. })
-                            if *visible_completion || !visible_required
-                    )
-                    && !pending[0]
-                        .destinations
-                        .as_ref()
-                        .is_some_and(Destinations::has_outputs)
-                    && !self.has_pending_publication(&pending[0].order);
                 let work = Arc::new(
                     WorkStateLease::deferred(self.context.clone())?,
                     GFP_KERNEL,
@@ -828,7 +909,17 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 if has_render {
                     self.context.note_render();
                 }
-                outputs.publish(work, firmware_source, compute_only)?
+                let aggregate = outputs.publish(
+                    work,
+                    source_members != 0,
+                    compute_only,
+                    self.context.execution_share_id(),
+                    initial_pending_pub,
+                )?;
+                if let Err(refusal) = eligibility {
+                    aggregate.note_source_refusal(refusal);
+                }
+                aggregate
             };
             let shared_inputs =
                 Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()), Some(&self.budget))?;
@@ -847,6 +938,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 )?;
                 enqueued += 1;
             }
+            aggregate.mark_source_enqueued();
             Ok(())
         })();
         // Queued commands need their outputs to carry the submission's fence. A refusal before
@@ -944,6 +1036,18 @@ const fn cross_engine_chain_publication(
 /// when chained behind predecessors and write on the host in publication order.
 const fn same_engine_wait_completed(engine: Engine, query_access: bool) -> bool {
     matches!(engine, Engine::Compute) && query_access
+}
+
+/// The timestamp writers of a consumer's chained cross-queue sources (`sync_input::Chain`) it
+/// waits for on the host: all of them for a command that may read or reset queries on the GPU,
+/// as for same-queue predecessors ([`same_engine_wait_completed`]), none otherwise (its
+/// publication link orders its completion behind them).
+fn chained_host_waits<T>(engine: Engine, query_access: bool, writers: &[T]) -> &[T] {
+    if same_engine_wait_completed(engine, query_access) {
+        writers
+    } else {
+        &[]
+    }
 }
 
 trait FrontierEntry: outstanding::Status {

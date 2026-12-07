@@ -1549,6 +1549,8 @@ static const struct apple_qspi_soc apple_qspi_t8140 = {
 };
 
 static const struct of_device_id apple_qspi_of_match[] = {
+	{ .compatible = "apple,t6030-qspi", .data = &apple_qspi_single_io },
+	{ .compatible = "apple,t6031-qspi", .data = &apple_qspi_single_io },
 	{ .compatible = "apple,t8122-qspi", .data = &apple_qspi_single_io },
 	{ .compatible = "apple,t8132-qspi", .data = &apple_qspi_single_io },
 	{ .compatible = "apple,t6041-qspi", .data = &apple_qspi_single_io },
@@ -1985,11 +1987,53 @@ static void apple_qspi_test_suspend_resume_masks_irq_without_rpm(struct kunit *t
 	KUNIT_EXPECT_FALSE(test, st->irq_disabled);
 }
 
+static const struct of_device_id *apple_qspi_test_find_match(const char *compat)
+{
+	const struct of_device_id *id;
+
+	for (id = apple_qspi_of_match; id->compatible[0]; id++) {
+		if (!strcmp(id->compatible, compat))
+			return id;
+	}
+
+	return NULL;
+}
+
+static void apple_qspi_test_of_match_table(struct kunit *test)
+{
+	static const char *const single_io_compats[] = {
+		"apple,t6030-qspi",
+		"apple,t6031-qspi",
+		"apple,t8122-qspi",
+		"apple,t8132-qspi",
+		"apple,t6041-qspi",
+	};
+	const struct of_device_id *id;
+	const struct apple_qspi_soc *soc;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(single_io_compats); i++) {
+		id = apple_qspi_test_find_match(single_io_compats[i]);
+		KUNIT_ASSERT_NOT_NULL_MSG(test, id, "missing compatible %s",
+					  single_io_compats[i]);
+		soc = id->data;
+		KUNIT_ASSERT_NOT_NULL(test, soc);
+		KUNIT_EXPECT_FALSE(test, soc->multi_io_reads);
+	}
+
+	id = apple_qspi_test_find_match("apple,t8140-qspi");
+	KUNIT_ASSERT_NOT_NULL(test, id);
+	soc = id->data;
+	KUNIT_ASSERT_NOT_NULL(test, soc);
+	KUNIT_EXPECT_TRUE(test, soc->multi_io_reads);
+}
+
 static struct kunit_case apple_qspi_test_cases[] = {
 	KUNIT_CASE(apple_qspi_test_irq_serializes_status_under_lock),
 	KUNIT_CASE(apple_qspi_test_incomplete_transfer_resets_hw),
 	KUNIT_CASE(apple_qspi_test_probe_resets_before_irq),
 	KUNIT_CASE(apple_qspi_test_suspend_resume_masks_irq_without_rpm),
+	KUNIT_CASE(apple_qspi_test_of_match_table),
 	{}
 };
 
