@@ -66,7 +66,6 @@ def unit(root, ref=None, mutation=None, callback_ref=None):
         scale_header, count = re.subn(pattern, lambda match: after, scale_header)
         if count != 1:
             raise RuntimeError(mutation + ': NOT_APPLIED')
-    ind_header = read(root, 'drivers/gpu/drm/apple/dcp-indicator.h', ref) if has_scaling else ''
     prefix = r'''
 #include <assert.h>
 #include <errno.h>
@@ -253,8 +252,8 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct 
         prefix += '#define HAS_EG_CALLBACK 0\n#define HAS_FB_EXTENT 0\n'
     if has_scaling:
         prefix += '#define DCP_SCALE_HOST 1\n#define HAS_HW_SCALING 1\n'
-        prefix += '\n'.join(line for line in ind_header.splitlines()
-                            if re.match(r'#define DCP_INDICATOR_MARGIN\s', line)) + '\n'
+        # The indicator's inset is its own crtc_y (dcp_ind_geometry()); the cases use 12.
+        prefix += '#define IND_INSET 12\n'
         prefix += scale_header + '\n'
         prefix += r'''
 static const struct drm_display_mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) {
@@ -553,16 +552,27 @@ int main(int argc,char **argv) {
   state.base.src=(struct drm_rect){0,0,48<<16,48<<16};
   state.base.dst=(struct drm_rect){1988,12,2036,60};
   assert(check()==0);
-  assert(state.base.crtc_x==2048-48-DCP_INDICATOR_MARGIN);
+  assert(state.base.crtc_x==2048-48-IND_INSET);
   update();
-  assert(state.dst_rect.x==2560-48-DCP_INDICATOR_MARGIN&&state.dst_rect.y==DCP_INDICATOR_MARGIN&&state.dst_rect.w==48&&state.dst_rect.h==48);
+  assert(state.dst_rect.x==2560-48-IND_INSET&&state.dst_rect.y==IND_INSET&&state.dst_rect.w==48&&state.dst_rect.h==48);
 
   /* Return to native 2560x1664 (scaled == false): crtc_x must re-anchor back to 2500. */
   crtc_state.mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
   crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
   state.base.dst=(struct drm_rect){state.base.crtc_x,12,state.base.crtc_x+48,60};
   assert(check()==0);
-  assert(state.base.crtc_x==2560-48-DCP_INDICATOR_MARGIN);
+  assert(state.base.crtc_x==2560-48-IND_INSET);
+
+  /* A DPI-scaled inset (9 px) is kept on the right as on the top, scaled or not. */
+  state.base.crtc_y=9;state.base.dst=(struct drm_rect){state.base.crtc_x,9,state.base.crtc_x+48,57};
+  assert(check()==0);
+  assert(state.base.crtc_x==2560-48-9);
+  crtc_state.mode=(struct drm_display_mode){.hdisplay=2048,.vdisplay=1332};
+  state.base.dst=(struct drm_rect){1991,9,2039,57};
+  assert(check()==0);
+  assert(state.base.crtc_x==2048-48-9);
+  update();
+  assert(state.dst_rect.x==2560-48-9&&state.dst_rect.y==9);
   puts("PASS scaled plane geometry, viewport mapping, and indicator re-anchoring");
 #else
   puts("SKIP no hardware scaling helpers");

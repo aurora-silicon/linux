@@ -3,6 +3,7 @@
 #define _LINUX_SOC_APPLE_T8132_H
 
 #include <linux/of.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/display.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -42,7 +43,7 @@ static inline bool apple_t8132_qualified_firmware(void)
 	const char *version;
 
 	return of_machine_is_compatible("apple,t8132") &&
-	       !of_property_read_string(of_chosen, "asahi,os-fw-version", &version) &&
+	       !aurora_chosen_read_string(of_chosen, "os-fw-version", &version) &&
 	       !strcmp(version, "26.6.2");
 }
 
@@ -132,10 +133,10 @@ static inline bool apple_t8132_dcp_v27_clocks_ready(const struct device_node *np
 }
 
 /*
- * A T8132 external display processor handed over with the 27.2 image: it
- * runs the firmware-27 backend (iomfb_v27.c), not the M4 26.6.2 one
- * (iomfb_m4.c). What decides it is what the loader handed over: the
- * processor and the pinned 26B123 image with its 27.2 firmware compat. The
+ * A T8132 external display processor handed over with a 27.2 image (26B123 or
+ * 26B131): it runs the firmware-27 backend (iomfb_v27.c), not the M4 26.6.2
+ * one (iomfb_m4.c). What decides it is what the loader handed over: the
+ * processor and the pinned 27.2 image with its 27.2 firmware compat. The
  * Mac mini's (J773g) dcpext0 drives the HDMI port that way and the MacBook
  * Air's (J713) dcpext0 and dcpext1 the USB-C ports; a board whose external
  * display is not ready keeps these nodes disabled in its tree. Kept here,
@@ -143,8 +144,7 @@ static inline bool apple_t8132_dcp_v27_clocks_ready(const struct device_node *np
  */
 static inline bool apple_t8132_dcpext_v27_2(const struct device_node *np)
 {
-	return apple_dcp_image_v27_2(np, "apple,t8132-dcpext",
-				     APPLE_T8132_DCP_26B123_UUID);
+	return apple_t8132_dcp_any_v27_2(np, "apple,t8132-dcpext");
 }
 
 /*
@@ -184,6 +184,15 @@ static inline bool apple_t8132_usb_host_first(void)
 static inline bool apple_t8132_live_mtp(void)
 {
 	return apple_t8132_air() || of_machine_is_compatible("apple,j604");
+}
+
+/*
+ * T8132 boards with USB4/Thunderbolt host routers wired for native CIO sleep
+ * (DART clock-protection slices and ATC PHY CIO sleep hooks).
+ */
+static inline bool apple_t8132_cio_sleep(void)
+{
+	return apple_t8132_air() || of_machine_is_compatible("apple,j773g");
 }
 
 #endif

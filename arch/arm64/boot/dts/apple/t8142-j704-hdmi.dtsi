@@ -200,6 +200,7 @@
 		mboxes = <&dcpext1_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
+		apple,hdcp-channels = <9 10>;
 		power-domains = <&ps_dispext1_cpu>;
 		apple,pmp-report = <&pmp_report_dispext1>;
 		/* The firmware's clocks: /arm-io/dispext1 clock-ids, as on disp0 (J813 values). */

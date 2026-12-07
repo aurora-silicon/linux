@@ -13,6 +13,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	compatible = "apple,j804", "apple,t8152", "apple,arm-platform";
@@ -53,6 +54,57 @@
 			color = <LED_COLOR_ID_WHITE>;
 			max-brightness = <255>;
 			default-state = "keep";
+		};
+	};
+
+	/*
+	 * CPU die thermal protection on the hottest SMC Te/Tp sensor
+	 * (MACSMC_SOC_DIE_SENSOR_ID, 1000). Limits follow the J804 ADT
+	 * /arm-io/pmp/iop-pmp-nub temp-sensor table (110 C target, 125 C max).
+	 */
+	thermal-zones {
+		soc-die-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <2000>;
+			thermal-sensors = <&smc_hwmon 1000>;
+
+			trips {
+				soc_die_passive: passive {
+					temperature = <110000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <125000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map-e {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map-pm {
+					trip = <&soc_die_passive>;
+					cooling-device =
+						<&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu8 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu9 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu10 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu11 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 	};
 };
@@ -117,6 +169,131 @@
 	status = "okay";
 };
 
+/*
+ * Full CPU OPP tables from the J804 ADT (/arm-io/pmgr voltage-states1 for the
+ * E cluster and voltage-states5 for the shared P/M domain), extending states
+ * 2..3 in t8152.dtsi. States above 3 unlock once soc-die-thermal binds to
+ * both clusters' cpufreq cooling devices.
+ */
+&m6_e_opp {
+	opp-1584000000 {
+		opp-hz = /bits/ 64 <1584000000>;
+		opp-level = <4>;
+	};
+
+	opp-1980000000 {
+		opp-hz = /bits/ 64 <1980000000>;
+		opp-level = <5>;
+	};
+
+	opp-2304000000 {
+		opp-hz = /bits/ 64 <2304000000>;
+		opp-level = <6>;
+	};
+
+	opp-2640000000 {
+		opp-hz = /bits/ 64 <2640000000>;
+		opp-level = <7>;
+	};
+
+	opp-2940000000 {
+		opp-hz = /bits/ 64 <2940000000>;
+		opp-level = <8>;
+	};
+};
+
+&m6_pm_opp {
+	opp-2040000000 {
+		opp-hz = /bits/ 64 <2040000000>;
+		opp-level = <4>;
+	};
+
+	opp-2340000000 {
+		opp-hz = /bits/ 64 <2340000000>;
+		opp-level = <5>;
+	};
+
+	opp-2640000000 {
+		opp-hz = /bits/ 64 <2640000000>;
+		opp-level = <6>;
+	};
+
+	opp-2940000000 {
+		opp-hz = /bits/ 64 <2940000000>;
+		opp-level = <7>;
+	};
+
+	opp-3216000000 {
+		opp-hz = /bits/ 64 <3216000000>;
+		opp-level = <8>;
+	};
+
+	opp-3468000000 {
+		opp-hz = /bits/ 64 <3468000000>;
+		opp-level = <9>;
+	};
+
+	opp-3696000000 {
+		opp-hz = /bits/ 64 <3696000000>;
+		opp-level = <10>;
+	};
+
+	opp-3924000000 {
+		opp-hz = /bits/ 64 <3924000000>;
+		opp-level = <11>;
+	};
+
+	opp-4092000000 {
+		opp-hz = /bits/ 64 <4092000000>;
+		opp-level = <12>;
+	};
+
+	opp-4272000000 {
+		opp-hz = /bits/ 64 <4272000000>;
+		opp-level = <13>;
+	};
+
+	opp-4416000000 {
+		opp-hz = /bits/ 64 <4416000000>;
+		opp-level = <14>;
+	};
+
+	opp-4476000000 {
+		opp-hz = /bits/ 64 <4476000000>;
+		opp-level = <15>;
+	};
+
+	opp-4512000000 {
+		opp-hz = /bits/ 64 <4512000000>;
+		opp-level = <16>;
+	};
+
+	opp-4536000000 {
+		opp-hz = /bits/ 64 <4536000000>;
+		opp-level = <17>;
+	};
+
+	opp-4584000000 {
+		opp-hz = /bits/ 64 <4584000000>;
+		opp-level = <18>;
+	};
+
+	opp-4644000000 {
+		opp-hz = /bits/ 64 <4644000000>;
+		opp-level = <19>;
+	};
+
+	opp-4692000000 {
+		opp-hz = /bits/ 64 <4692000000>;
+		opp-level = <20>;
+	};
+
+	opp-4788000000 {
+		opp-hz = /bits/ 64 <4788000000>;
+		opp-level = <21>;
+	};
+};
+
 &m6_e_cpufreq {
 	status = "okay";
 };
@@ -161,7 +338,23 @@
 
 	smc_hwmon: hwmon {
 		compatible = "apple,smc-hwmon";
+		#thermal-sensor-cells = <1>;
 		apple,discover-temperatures;
+		/*
+		 * CPU die temperature sensors on J804 (Te E-cluster, Tp P/M).
+		 * Limits come from J804 ADT /arm-io/pmp/iop-pmp-nub: 100 C
+		 * average (fast-die-ctrl-ts-avg-temp) and 110 C sensor target.
+		 */
+		apple,soc-die-keys = "Te07", "Te08", "Te09", "Te0c", "Te0e",
+				     "Te0f", "Te0g", "Te0h", "Te0i",
+				     "Tp05", "Tp07", "Tp09", "Tp0A", "Tp0E",
+				     "Tp0G", "Tp0I", "Tp0L", "Tp0b", "Tp0d",
+				     "Tp0g", "Tp0j", "Tp0m", "Tp0o", "Tp0r",
+				     "Tp0t", "Tp0u", "Tp0w", "Tp0x", "Tp0y",
+				     "Tp0z";
+		apple,soc-die-passive-millicelsius = <100000>;
+		apple,soc-die-hot-millicelsius = <110000>;
+		apple,thermal-pressure-key = "mTPL";
 
 		/* One fan; mode key in lower case on T8152. */
 		fan-F0Ac {

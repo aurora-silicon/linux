@@ -186,6 +186,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 	dst->xfer_func = src->xfer_func;
 	dst->ycbcr_enc = src->ycbcr_enc;
 	dst->quantization = src->quantization;
+	ctx->colorimetry_set = false;
 
 	ctx->timeperframe = (struct v4l2_fract){ 1, 30 };
 }
@@ -333,6 +334,7 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
 	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
+	bool explicit_color = pix->colorspace != V4L2_COLORSPACE_DEFAULT;
 	int ret;
 
 	if (vb2_is_busy(vq))
@@ -341,6 +343,8 @@ static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	if (ret)
 		return ret;
 	ctx->src_fmt = *pix;
+	if (explicit_color)
+		ctx->colorimetry_set = true;
 	ave_sync_hevc_profile(ctx);
 
 	/* The coded size follows the raw size (crop is the whole frame). */

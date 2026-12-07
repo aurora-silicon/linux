@@ -410,11 +410,26 @@ static bool dcp_typec_port_follows(struct apple_dcp_typec_port *port)
 	return !list_empty(&port->routes);
 }
 
-/* Is a routed port's possible_crtcs narrowed to the pipeline driving it? */
-static bool dcp_typec_narrows(struct apple_dcp *dcp)
+static u32 dcp_typec_owner_mask(struct apple_dcp_typec_route *route,
+				struct apple_connector *connector, bool tunnel)
 {
-	/* This tree narrows on dual-stream machines too. */
-	return !dcp_typec_fixed_crtcs() && !dcp_typec_follows_crtc(dcp);
+	struct apple_dcp_typec_port *port = route->port;
+	u32 owner = drm_crtc_mask(&route->dcp->crtc->base);
+
+	if (!dcp_typec_follows_crtc(route->dcp))
+		return owner;
+	if (tunnel && connector == port->connector && port->secondary_connector &&
+	    dcp_typec_ordered_dual_stream())
+		return dcp_fabric_primary_tunnel_mask(connector->candidate_crtcs, owner,
+						      port->secondary_connector->candidate_crtcs);
+	return connector->candidate_crtcs;
+}
+
+static void dcp_typec_publish_owner(struct apple_dcp_typec_route *route,
+				    struct apple_connector *connector, bool tunnel)
+{
+	if (connector->port_encoder && route->dcp->crtc && !dcp_typec_fixed_crtcs())
+		connector->port_encoder->possible_crtcs = dcp_typec_owner_mask(route, connector, tunnel);
 }
 
 /*
@@ -855,27 +870,7 @@ static int dcp_typec_route_activate(struct apple_dcp_typec_route *route,
 		dcp->typec_connector = connector;
 		dcp_bind_connector(dcp, connector);
 
-		/*
-		 * Narrow the port to the pipeline now driving it.  The encoder
-		 * spans every pipeline that could, which is what lets userspace
-		 * see the port as usable at all -- but only one of them is
-		 * routed to the display, and userspace has no way to tell which.
-		 * Offering it the choice makes it pair the port with a pipeline
-		 * holding a different monitor's mode list, and the modeset is
-		 * rejected with no way for it to recover.  The hotplug that
-		 * follows publishes the actual binding on dual-stream machines
-		 * too. Clients must re-read encoder topology after a hotplug.
-		 * Pipelines whose direct routes follow the CRTC they are
-		 * paired with keep the full set: the pairing is the
-		 * compositor's to make there.
-		 */
-		if (connector->port_encoder && dcp->crtc &&
-		    dcp_typec_narrows(dcp))
-			connector->port_encoder->possible_crtcs =
-				dcp_fabric_connector_mask(false,
-							  true, true,
-							  drm_crtc_index(&dcp->crtc->base),
-							  connector->candidate_crtcs);
+		dcp_typec_publish_owner(route, connector, xbar != route->xbar);
 	}
 	WRITE_ONCE(dcp->active_typec_route, route);
 	scoped_guard(mutex, &dcp->tb_lock) {
@@ -4162,10 +4157,15 @@ static int dcp_typec_follow_decide(struct apple_dcp *dcp, struct drm_crtc *crtc,
 	if (secondary || port->safe_pending ||
 	    !dcp_typec_follows_crtc(from->dcp) || dcp_typec_keep_order())
 		return -EINVAL;
+	if (from->tunnel && !(dcp_typec_owner_mask(from, connector, true) & drm_crtc_mask(crtc)))
+		return -EINVAL;
 	holder = dcp->active_typec_route;
 	if (holder) {
 		other = holder->port;
 		if (holder != other->owner || other->safe_pending)
+			return -EINVAL;
+		if (holder->tunnel && !(dcp_typec_owner_mask(holder, other->connector, true) &
+					drm_crtc_mask(&from->dcp->crtc->base)))
 			return -EINVAL;
 		back = dcp_typec_port_route(other, from->dcp);
 		off = dcp_typec_follow_holder_off(state, crtc, other->connector,
@@ -4854,6 +4854,9 @@ static void dcp_typec_port_bind_connector(struct apple_dcp_typec_port *port,
 		owner = dcp_typec_port_owner_is(port, route) ? route : NULL;
 	} else if (secondary) {
 		port->secondary_connector = connector;
+		/* A primary already adopted at bind can now see its sibling's mask. */
+		if (port->owner && port->connector)
+			dcp_typec_publish_owner(port->owner, port->connector, port->owner->tunnel);
 		owner = port->secondary_owner;
 	} else {
 		port->connector = connector;
@@ -4869,12 +4872,7 @@ static void dcp_typec_port_bind_connector(struct apple_dcp_typec_port *port,
 	if (owner) {
 		struct apple_dcp *dcp = owner->dcp;
 
-		if (dcp->crtc && connector->port_encoder && dcp_typec_narrows(dcp))
-			connector->port_encoder->possible_crtcs =
-				dcp_fabric_connector_mask(false,
-							  true, true,
-							  drm_crtc_index(&dcp->crtc->base),
-							  connector->candidate_crtcs);
+		dcp_typec_publish_owner(owner, connector, owner->tunnel);
 
 		apple_connector_set_pipeline(connector, to_platform_device(dcp->dev));
 		dcp->typec_connector = connector;
@@ -5467,6 +5465,49 @@ unhold:
 	port->sleep_held = false;
 	port->applied_valid = false;
 	return ret;
+}
+
+/*
+ * A firmware sleep that takes the pipeline's power, with a display on the fixed HDMI output:
+ * released as a USB-C port's display is (the display and its audio, the link, HPD toward the
+ * firmware); the output's PHY and crossbar go down in their own suspend. The HDMI HPD stays
+ * high while the display is attached, so no edge connects it again: the sleep's end does
+ * (dcp_v27_hdmi_replug()).
+ *
+ * Returns 1 if a display was released, 0 if the output drove none, or an error (the
+ * firmware refused the HPD low; the port is released and marked all the same).
+ */
+int dcp_fabric_hdmi_sleep_release(struct apple_dcp *dcp, s64 ms[2])
+{
+	ktime_t start;
+	int ret;
+
+	ms[0] = 0;
+	ms[1] = 0;
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (!dcp->fixed_phy || !dcp->hdmi_hpd || dcp->active_typec_route ||
+	    !READ_ONCE(dcp->dptxport[0].connected))
+		return 0;
+	start = ktime_get();
+	ret = dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+	/*
+	 * The desktop was told of the unplug before the firmware's HPD low, which
+	 * it can refuse, leaving the port connected. Its connect, which alone
+	 * announces the display again, skips a connected port: the port is
+	 * released all the same, as after a HPD low, and the output marked, so
+	 * that the sleep's refusal connects the still attached display again
+	 * from the HPD level.
+	 */
+	if (ret && READ_ONCE(dcp->dptxport[0].connected)) {
+		int err = dcp_dptx_disconnect(dcp, 0);
+
+		if (err)
+			dev_warn(dcp->dev, "HDMI port not released after a refused HPD low: %d\n",
+				 err);
+	}
+	ms[0] = ktime_ms_delta(ktime_get(), start);
+	WRITE_ONCE(dcp->sleep_v27_hdmi, true);
+	return ret ?: 1;
 }
 
 /*

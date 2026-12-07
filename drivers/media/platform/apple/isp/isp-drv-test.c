@@ -334,10 +334,17 @@ static void isp_test_pm_refused_sleep(struct kunit *test)
 	}
 }
 
+static void isp_test_t8140_peer_doorbell(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8140.peer_doorbell, 0x321668000ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8140.peer_doorbell_value, 0x10U);
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),
 	KUNIT_CASE(isp_test_pm_refused_sleep),
+	KUNIT_CASE(isp_test_t8140_peer_doorbell),
 	{}
 };
 

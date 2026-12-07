@@ -615,9 +615,11 @@ mod tests {
                 let (mut pass, mut resources) = base_render(layers, mesh_storage);
                 for i in 0u64..80 {
                     let ring_idx = (i as usize) % RECORDS;
-                    let (args, controls, extra, inputs, low) = make_inputs_and_controls(
+                    let (args, controls, extra, mut inputs, low) = make_inputs_and_controls(
                         &mut pass, &mut resources, i, board, scs, short_partial,
                     );
+                    let affinity = u32::from(board.clusters > 1);
+                    inputs.ta.ta_word_a = affinity;
                     let (enc, path) = encode(
                         &mut ring[ring_idx],
                         low,
@@ -642,6 +644,10 @@ mod tests {
                         i, board.clusters, board.graph.is_common26(), layers, scs, short_partial
                     );
 
+                    assert_eq!(
+                        u32::from_le_bytes(ring[ring_idx][0x1c..0x20].try_into().unwrap()),
+                        affinity,
+                    );
                     ref_storage.fill(0);
                     let ref_enc = encode_into(
                         &mut ref_storage,
