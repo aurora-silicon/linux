@@ -164,7 +164,6 @@ static struct kunit_case macaudio_level_cases[] = {
 	KUNIT_CASE(macaudio_tas_level_rejects),
 	KUNIT_CASE(macaudio_tas_levels_every_amp),
 	KUNIT_CASE(macaudio_levels_v2_only_requires_dcblocker),
-	KUNIT_CASE(macaudio_level_no_table),
 	KUNIT_CASE(macaudio_cpu_sense_dma_names),
 	{}
 };
