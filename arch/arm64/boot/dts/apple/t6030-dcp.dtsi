@@ -75,6 +75,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 5>;
+		apple,hdcp-channels = <5>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3",
 			    "disp-4", "disp-5", "iop-vbar";
 		reg = <0x2 0x8ec00000 0x0 0x4000>,
@@ -163,6 +164,7 @@
 		mboxes = <&dcpext_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext_dart 5>;
+		apple,hdcp-channels = <7 8>;
 		power-domains = <&ps_dispext0_cpu>;
 		resets = <&ps_dispext0_cpu>;
 		apple,ext-idle-power = <&dispext_power 0x36c>;
@@ -266,6 +268,7 @@
 		mboxes = <&dcpext1_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 5>;
+		apple,hdcp-channels = <9 10>;
 		power-domains = <&ps_dispext1_cpu>;
 		resets = <&ps_dispext1_cpu>;
 		apple,ext-idle-power = <&dispext_power 0x6ec>;

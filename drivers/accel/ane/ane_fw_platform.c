@@ -47,6 +47,20 @@ static const u32 ane_t8122_power_words[] = {
 	0x438, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
+/* T6030 (M3 Pro) H15: six ADT windows (no second engine aux-3). */
+static const char * const ane_t6030_reg_names[] = {
+	"engine", "pmgr", "aux-0", "aux-1", "aux-2", "aux-4",
+};
+
+static const u32 ane_t6030_reg_sizes[] = {
+	0x2000000, 0x18000, 0x4000, 0x24000, 0xf74000, 0x4000,
+};
+
+/* The same five domains; ANE_SYS sits at +0x498 in the T6030 PMGR. */
+static const u32 ane_t6030_power_words[] = {
+	0x498, 0xc008, 0xc000, 0xc010, 0xc018,
+};
+
 /* T6031 (M3 Max) H15: six ADT windows (engine, pmgr, aux-0/1/3/4). */
 static const char * const ane_t6031_reg_names[] = {
 	"engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4",
@@ -208,15 +222,52 @@ const struct ane_fw_platform ane_t8112_platform = {
 };
 
 /*
- * M3 Pro (T6030): the H15 engine, preloaded like T8122. T6030 DAPF records,
- * PWGATE sequencing (aux-0 + 0x2b6c), 7 MiB firmware span, and J514s preload
- * pin are captured and verified through cold-boot READY; full backend
- * qualification lands separately, so the platform stays unqualified here:
- * preflight refuses the start before resources, power or MMIO, logs the
- * refusal, and leaves the engine idle.
+ * M3 Pro (T6030): H15 engine running the macOS 27.2 (26B123) firmware on the
+ * shared H16 backend, matching T8122 with six ADT reg windows, ANE_SYS at
+ * PMGR +0x498, and PWGATE at aux-0 +0x2b6c on the ANE_CPU domain (index 1).
+ * Cold restart + program replay across sleep.
  */
 const struct ane_fw_platform ane_t6030_platform = {
-	.soc = 0xc0,
+	.h16_profiles = ane_t6030_profiles_26b123,
+	.h16_profile_count = ARRAY_SIZE(ane_t6030_profiles_26b123),
+	.h16_mmio = ane_h15_mmio_t8122,
+	.h16_mmio_count = ARRAY_SIZE(ane_h15_mmio_t8122),
+	.dart_params = 0x8,
+	.dapf_dart = 0,
+	.dapf_offset = 0x4000,
+	.dapf_size = SZ_16K,
+	.dapf_count = 5,
+	.soc = 0x6030,
+	.chip_family = 15,
+	.ane_type = 0xc0,
+	.hwx_subtype = 6,
+	.task_generation = 15,
+	.interrupt_count = 1,
+	.irq_role = ANE_FW_IRQ_UNKNOWN,
+	.owner = ANE_FW_OWNER_AP,
+	.reg_names = ane_t6030_reg_names,
+	.reg_sizes = ane_t6030_reg_sizes,
+	.reg_count = ARRAY_SIZE(ane_t6030_reg_names),
+	.wrapper = 0x1400000,
+	.mailbox = 0x1408000,
+	.scratch = 0x1840050,
+	.doorbell = 0x1844000,
+	.irq_status = 0x184c000,
+	.irq_ack = 0x1850000,
+	.power_words = ane_t6030_power_words,
+	.power_count = ARRAY_SIZE(ane_t6030_power_words),
+	.pwgate_window = "aux-0",
+	.pwgate_offset = 0x2b6c,
+	.pwgate_domain = 1,
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x10000000000, 0x100000c8000 },
+	.preload_size = { 0xc8000, 0x2a4000 },
+	.stream_mask = BIT(0),
+	.sleep_cold = true,
+	.boot_qualified = true,
+	.firmware_preloaded = true,
+	.safe_reset = false,
+	.require_cold_boot = true,
 };
 
 /*
@@ -295,6 +346,11 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* macOS gives the ISP 0x485660000 and 1 on the J616s. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	/* The DSID macOS grants the J616s camera's spill (0x300000 bytes). */
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.power_words = ane_h16_power_words,
@@ -318,7 +374,7 @@ const struct ane_fw_platform ane_h16_platform = {
 /*
  * M4: the H16 engine and firmware interface of the T6041, with one engine
  * (no aux-3 window), its own engine writes and firmware builds, ANE_SYS at
- * PMGR +0x570 and five DAPF records. The backend polls the F2H channels.
+ * PMGR +0x570 and five DAPF records.
  */
 #define ANE_T8132_PLATFORM						\
 	.h16_mmio = ane_h16_mmio_t6041,					\
@@ -330,7 +386,8 @@ const struct ane_fw_platform ane_h16_platform = {
 	.hwx_subtype = 7,						\
 	.task_generation = 17,						\
 	.interrupt_count = 2,						\
-	.irq_role = ANE_FW_IRQ_UNKNOWN,					\
+	/* T8132 IRQ 0 (AIC 629) drains F2H channels, as on T6041. */	\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_AP,					\
 	.reg_names = ane_t8132_reg_names,				\
 	.reg_sizes = ane_t8132_reg_sizes,				\
@@ -339,6 +396,10 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880020,						\
 	.doorbell = 0x1884000,						\
+	/* macOS J604 camera start: 0x501660000, value 1, spill DSID 0xe. */ \
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.power_words = ane_t8132_power_words,				\
@@ -385,6 +446,8 @@ const struct ane_fw_platform ane_h17_platform = {
 	.hwx_subtype = 9,
 	.task_generation = 19,
 	.interrupt_count = 2,
+	/* T8140 IRQ 0 drains replies and events from all F2H channels. */
+	.irq_role = ANE_FW_IRQ_CHANNELS,
 	.owner = ANE_FW_OWNER_EXCLAVE,
 	.reg_names = ane_h17_reg_names,
 	.reg_sizes = ane_h17_reg_sizes,
@@ -393,6 +456,10 @@ const struct ane_fw_platform ane_h17_platform = {
 	.mailbox = 0x1608000,
 	.scratch = 0x1880020,
 	.doorbell = 0x1884000,
+	/* ADT dart-isp dapf-instance-0: 0x401660000..0x401660003. */
+	.peer_doorbell = 0x1660000,
+	.peer_doorbell_value = 0x1,
+	.peer_spill_dsid = 0xe,
 	.irq_status = 0x188c000,
 	.irq_ack = 0x1890000,
 	.preload_dva = { 0x10000000000, 0x100000c0000 },
@@ -422,6 +489,59 @@ const struct ane_fw_platform ane_h17_platform = {
 };
 
 /*
+ * T6050 engine bus-bridge setup, written after CE bring-up and before the
+ * ANE CPU is released on every power-up: 14 words at +0x0000..0x0034 of the
+ * engine window (ane_t6050_bridge_ops), then 11 at +0x0000..0x0028 of the
+ * "xl" window (ane_t6050_xl_bridge_ops). Left at their reset values, the
+ * engine runs MobileNetV1 about 4x slower on J714s (EXECUTE p50 2.49 ms,
+ * against 0.59 ms with these words; outputs identical).
+ *
+ * The target words are the ones the macOS 27.2 host power-up sequence
+ * writes there for ane-type 0x220. As for T8142, each entry holds only the
+ * bits that change from the reset value read on J714s (clear = R & ~W,
+ * set = W & ~R); the reset values read the same on 11 power-ups. Bit 31 of
+ * +0x002c and +0x0034 (engine) and of +0x0020 and +0x0028 (xl) reads back 0
+ * after the write.
+ *
+ * macOS writes 91 words to the two bridges. On J714s the full sequence
+ * was written with one part left out per power-up, and MobileNetV1 timed
+ * (3 runs, p50 of 20 EXECUTEs each): all 91 words 0.59 ms; only these 25,
+ * 0.59 ms, so the other 66 are left out. Without the 14 engine words
+ * 0.78 ms, without the 11 xl words 3.75 ms, and these 25 without the four
+ * bit-31 writes 2.48 ms, the same as no setup.
+ */
+static const struct ane_fw_bridge_op ane_t6050_bridge_ops[] = {
+	{ 0x0000, 0x00000000, 0x80000028 },
+	{ 0x0004, 0x00000000, 0x80280000 },
+	{ 0x0008, 0x00000000, 0x80280015 },
+	{ 0x000c, 0x00000000, 0x80280000 },
+	{ 0x0010, 0x00000000, 0x80280000 },
+	{ 0x0014, 0x00000000, 0x80280000 },
+	{ 0x0018, 0x00000000, 0x80000017 },
+	{ 0x001c, 0x00000000, 0x80000028 },
+	{ 0x0020, 0x00000000, 0x80280000 },
+	{ 0x0024, 0x00000000, 0x80280000 },
+	{ 0x0028, 0x00000000, 0x80280000 },
+	{ 0x002c, 0x00000000, 0x8000000f },
+	{ 0x0030, 0x00000000, 0x80000017 },
+	{ 0x0034, 0x00000008, 0x80000022 },
+};
+
+static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
+	{ 0x0000, 0x00000000, 0x8000001c },
+	{ 0x0004, 0x00000000, 0x801c0000 },
+	{ 0x0008, 0x00000000, 0x801a0004 },
+	{ 0x000c, 0x00000000, 0x801c0000 },
+	{ 0x0010, 0x00000008, 0x80000013 },
+	{ 0x0014, 0x00000000, 0x8000001c },
+	{ 0x0018, 0x00000000, 0x801c0000 },
+	{ 0x001c, 0x00000000, 0x801c0000 },
+	{ 0x0020, 0x00000000, 0x80000003 },
+	{ 0x0024, 0x00000008, 0x80000013 },
+	{ 0x0028, 0x00000008, 0x80000016 },
+};
+
+/*
  * The M5 Pro and Max (J714s, J716c) ANE: the H17 engine and firmware protocol
  * (ADT "ane,t8132exclave", ane-type 0x220), exclave-assigned and preloaded by
  * iBoot. From the ADT and macOS's own bring-up on this machine: ANE_SYS at
@@ -430,6 +550,11 @@ const struct ane_fw_platform ane_h17_platform = {
  * records. System sleep cycles the engine cold, as on T8140.
  */
 #define ANE_T6050_PLATFORM						\
+	.bridge_ops = ane_t6050_bridge_ops,				\
+	.bridge_op_count = ARRAY_SIZE(ane_t6050_bridge_ops),		\
+	.xl_bridge_ops = ane_t6050_xl_bridge_ops,			\
+	.xl_bridge_op_count = ARRAY_SIZE(ane_t6050_xl_bridge_ops),	\
+	.xl_reg_size = 0x2000000,					\
 	.soc = 0x6050,							\
 	.chip_family = 17,						\
 	.ane_type = 0x220,						\
@@ -445,6 +570,11 @@ const struct ane_fw_platform ane_h17_platform = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp0 DAPF: 0x509660000..0x509660003. */		\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	/* The camera spill DSID macOS grants on the J616s and T8142. */	\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\
@@ -594,6 +724,7 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.hwx_subtype = 9,						\
 	.task_generation = 19,						\
 	.interrupt_count = 2,						\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_EXCLAVE,					\
 	.reg_names = ane_h17_reg_names,					\
 	.reg_sizes = ane_h17_reg_sizes,					\
@@ -602,6 +733,10 @@ static const struct ane_fw_bridge_op ane_t8142_bridge_ops[] = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp dapf-instance-0: 0x421660000..0x421660003. */	\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\

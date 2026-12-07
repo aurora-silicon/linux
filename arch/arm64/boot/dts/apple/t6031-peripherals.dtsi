@@ -101,6 +101,7 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0x85020000 0x0 0x4000>;
 		power-domains = <&ps_venc0_sys>;
+		status = "disabled";
 	};
 
 	dart_ave03: filter@285044000 {
@@ -132,6 +133,7 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0xc5020000 0x0 0x4000>;
 		power-domains = <&ps_venc1_sys>;
+		status = "disabled";
 	};
 
 	dart_ave13: filter@3c5044000 {
@@ -148,12 +150,14 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x8e4b0000 0x0 0x4000>;
 		power-domains = <&ps_isp_sys>;
+		status = "disabled";
 	};
 
 	dart_isp0_companion4: iommu@38e4b8000 {
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x8e4b8000 0x0 0x4000>;
 		power-domains = <&ps_isp_sys>;
+		status = "disabled";
 	};
 
 	dart_isp0_companion5: filter@38e4ac000 {
@@ -170,6 +174,7 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x85300000 0x0 0x4000>;
 		power-domains = <&ps_disp_fe>;
+		status = "disabled";
 	};
 
 	dart_ane0_companion3: filter@3c9804000 {
@@ -181,24 +186,28 @@
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x3 0x05300000 0x0 0x4000>;
 		power-domains = <&ps_dispext0_cpu>;
+		status = "disabled";
 	};
 
 	dart_dispext1_companion1: iommu@449300000 {
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x49300000 0x0 0x4000>;
 		power-domains = <&ps_dispext1_cpu>;
+		status = "disabled";
 	};
 
 	dart_dispext2_companion1: iommu@44d300000 {
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x4 0x4d300000 0x0 0x4000>;
 		power-domains = <&ps_dispext2_cpu>;
+		status = "disabled";
 	};
 
 	dart_dispext3_companion1: iommu@2c9300000 {
 		compatible = "apple,t6031-dart-smmu", "apple,dart-smmu";
 		reg = <0x2 0xc9300000 0x0 0x4000>;
 		power-domains = <&ps_dispext3_cpu>;
+		status = "disabled";
 	};
 
 	/* Keep disabled: internal PCIe PIODMA stalls under ASPM L1.2 (#3345). */
@@ -232,7 +241,7 @@
 		      <0x7 0x20008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1349 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec0_dart 15>;
+		iommus = <&usb4_0_pcie_dart 15>;
 		status = "disabled";
 	};
 
@@ -244,7 +253,7 @@
 		      <0xb 0x20008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1377 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec1_dart 15>;
+		iommus = <&usb4_1_pcie_dart 15>;
 		status = "disabled";
 	};
 
@@ -256,7 +265,7 @@
 		      <0xf 0x20008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1405 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&pciec2_dart 15>;
+		iommus = <&usb4_2_pcie_dart 15>;
 		status = "disabled";
 	};
 
@@ -603,6 +612,7 @@
 		             <AIC_IRQ 0 234 IRQ_TYPE_LEVEL_HIGH>,
 		             <AIC_IRQ 0 235 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_gfx>;
+		status = "disabled";
 	};
 
 	dwi: dwi@2929b0000 {

@@ -582,6 +582,23 @@ static const struct ane_h16_preload_rule ane_h16_preload_26b123_j616c_32 = {
 	},
 };
 
+/*
+ * The same 27.2 (26B123) layout as iBoot leaves it on the M4 Pro (T6040,
+ * J616s): the 26A428 patch cells and zeroed range, with this machine's digest.
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_j616s = {
+	.cells = ane_h16_patchbay_26a428,
+	.cell_count = ARRAY_SIZE(ane_h16_patchbay_26a428),
+	.zero_start = 0x17c80,
+	.zero_end = 0x18320,
+	.digest = {
+		0x7f, 0x9e, 0x27, 0x54, 0x72, 0x49, 0x53, 0xdd,
+		0xb4, 0xc6, 0xb6, 0x9a, 0x4c, 0xd0, 0xf6, 0xbc,
+		0x87, 0x04, 0xf9, 0xf7, 0x83, 0x66, 0xf7, 0x5b,
+		0x18, 0x81, 0x75, 0x1a, 0x18, 0xa7, 0xce, 0xff,
+	},
+};
+
 /* Every supported H16 firmware build, matched against the live preload. */
 static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 	{
@@ -598,6 +615,12 @@ static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 	{
 		.identity = "H16 27.2 26B123 J616C 32-core",
 		.preload = &ane_h16_preload_26b123_j616c_32,
+		.build = &ane_h16_build_26a428,
+		.require_dart_unlocked = true,
+	},
+	{
+		.identity = "H16 27.2 26B123 J616S",
+		.preload = &ane_h16_preload_26b123_j616s,
 		.build = &ane_h16_build_26a428,
 		.require_dart_unlocked = true,
 	},
@@ -704,6 +727,42 @@ static const struct ane_h16_profile ane_t8122_profiles_26b123[] __maybe_unused =
 	{
 		.identity = "H15 T8122 27.2 26B123 J615",
 		.preload = &ane_h15_preload_26b123_j615,
+		.build = &ane_h15_build_t8122_26b123,
+	},
+};
+
+/*
+ * M3 Pro (J516s) 27.2 (26B123) preload: TEXT 0xc8000, DATA 0x2a4000.
+ * Same patchbay cell shape as T8122 (GKTS, ECAP, ARcM mutable; ABOI, ZSOI
+ * fixed), shifted 0x260 bytes earlier in DATA.
+ */
+static const struct ane_h16_preload_cell ane_h15_patchbay_26b123_t6030[] = {
+	{ "GKTS", 0x65f0, 8, true },
+	{ "ECAP", 0x66e3, 8, true },
+	{ "ARcM", 0x67b8, 4, true },
+	{ "ABOI", 0x6815, 8, false },
+	{ "ZSOI", 0x6825, 4, false },
+};
+
+static const struct ane_h16_preload_rule ane_h15_preload_26b123_j516s = {
+	.cells = ane_h15_patchbay_26b123_t6030,
+	.cell_count = ARRAY_SIZE(ane_h15_patchbay_26b123_t6030),
+	.zero_start = 0x2a4000,
+	.zero_end = 0x2a4000,
+	.text_size = 0xc8000,
+	.data_size = 0x2a4000,
+	.digest = {
+		0xd5, 0x0a, 0x4e, 0xc8, 0x46, 0xeb, 0xde, 0x7c,
+		0xcd, 0x95, 0xbb, 0x51, 0x29, 0x6d, 0xa4, 0x1f,
+		0x4d, 0x84, 0xaa, 0xdc, 0xce, 0xe1, 0xf8, 0x1b,
+		0x01, 0xc4, 0x40, 0x95, 0x2d, 0x01, 0x28, 0xa4,
+	},
+};
+
+static const struct ane_h16_profile ane_t6030_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H15 T6030 27.2 26B123 J516s",
+		.preload = &ane_h15_preload_26b123_j516s,
 		.build = &ane_h15_build_t8122_26b123,
 	},
 };

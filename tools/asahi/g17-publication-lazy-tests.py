@@ -50,14 +50,14 @@ def build_harness(mutation=None):
     claim_fn = item(pub_src, 'fn claim_locked(&self, state: &mut State)')
     publish_fn = item(pub_src, 'fn publish(&self, result: Result<[u64; 4]>) -> Links')
     is_pending_fn = item(pub_src, 'fn pending_within(&self, depth: usize) -> bool')
-    add_succ_fn = item(pub_src, 'fn add_successor(&self, mut link: KBox<Link>) -> bool')
+    add_succ_fn = item(pub_src, 'fn add_successor(&self, link: NonNull<Link>) -> bool')
     subscribe_fn = item(pub_src, 'fn subscribe(mut stack: Option<Arc<Publication>>)')
     link_fn = item(pub_src, 'fn link_deferred(')
 
     if mutation == 'eager-activate':
         activate_fn = activate_fn.replace(
-            'state.deferred_links = self.links;',
-            'for (p, l) in self.links { p.add_successor(l); }',
+            'state.deferred_links = links;',
+            'predecessor.add_successor(links);',
             1,
         )
     elif mutation == 'cycle-target-some':
@@ -88,11 +88,11 @@ def build_harness(mutation=None):
             1,
         )
     elif mutation == 'no-subscribe':
-        add_succ_fn = add_succ_fn.replace('&& !state.deferred_links.is_empty();', '&& false;', 1)
+        add_succ_fn = add_succ_fn.replace('&& state.deferred_links.is_some();', '&& false;', 1)
     elif mutation == 'skip-fast-check':
         link_fn = link_fn.replace(
-            'if predecessor.is_settled_clean() {',
-            'if false {',
+            'Some(predecessor) if !predecessor.is_settled_clean() =>',
+            'Some(predecessor) if true =>',
             1,
         )
 
@@ -100,10 +100,10 @@ def build_harness(mutation=None):
         'single_atomic_phase': 'phase: AtomicU8,' in pub_src
             and 'pending: AtomicBool' not in pub_src
             and 'settled_clean: AtomicBool' not in pub_src,
-        'lazy_activate': 'state.deferred_links = self.links;' in activate_fn
+        'lazy_activate': 'state.deferred_links = links;' in activate_fn
             and 'predecessor.add_successor' not in activate_fn,
         'no_cycle_prep': 'target: None,' in new_prep_fn,
-        'fast_settled_check': 'if predecessor.is_settled_clean() {' in link_fn,
+        'fast_settled_check': 'Some(predecessor) if !predecessor.is_settled_clean() =>' in link_fn,
         'error_phase_on_publish': 'PHASE_FAILED_AFTER_SETTLE' in publish_fn
             and 'PHASE_FAILED_PENDING' in publish_fn,
         'revoke_clean_on_claim_err': 'state.upstream_released = false;' in claim_fn
@@ -114,9 +114,9 @@ def build_harness(mutation=None):
             and 'self.phase.store(PHASE_SETTLED_CLEAN, Ordering::Release);' in is_pending_fn,
         'bounded_probe': 'pred.pending_within(depth - 1)' in is_pending_fn,
         'consume_failed': 'Some((index, PHASE_FAILED_PENDING | PHASE_FAILED_AFTER_SETTLE)) => {' in is_pending_fn
-            and 'Probe::Consumed(state.deferred_links.swap_remove(index))' in is_pending_fn
+            and 'Probe::Consumed(state.unlink_deferred(index))' in is_pending_fn
             and 'let first_unclean =' in is_pending_fn,
-        'subscribe_deferred': '&& !state.deferred_links.is_empty();' in add_succ_fn
+        'subscribe_deferred': '&& state.deferred_links.is_some();' in add_succ_fn
             and 'state.subscribe_queued |= subscribe;' in add_succ_fn
             and '*stack = Some(predecessor);' in link_fn
             and 'node.link_deferred(deferred, &mut stack);' in subscribe_fn
