@@ -331,7 +331,8 @@ ASAHI_TESTS = {
                                    'd0-kick', 's2idle-l1-prepare', 's2idle-l1-complete',
                                    'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                    's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
-                                   's2idle-d0-allones-reprobe'), out()),
+                                   's2idle-d0-allones-reprobe', 'wowl-deep-relay',
+                                   'wowl-deep-msi', 'wowl-deep-report'), out()),
     'brcmf-wowl-filter-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('base-order', 'mask-last', 'totsize', 'no-track'), out()),
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],

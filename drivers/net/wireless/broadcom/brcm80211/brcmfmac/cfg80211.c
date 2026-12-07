@@ -5582,6 +5582,7 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	 * interface (AP and P2P-GO included) and suspends again without it.
 	 */
 	if (wowl && cfg->pub->bus_if->wowl_s2idle_only &&
+	    !cfg->pub->bus_if->wowl_deep_relay &&
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
 		bphy_info_once(cfg->pub,
 			       "WoWLAN wakes only from suspend-to-idle here, sleeping without it\n");

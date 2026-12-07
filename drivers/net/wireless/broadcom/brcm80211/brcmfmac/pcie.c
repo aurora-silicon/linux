@@ -9,6 +9,7 @@
 #include <linux/firmware.h>
 #include <linux/pci.h>
 #include <linux/soc/apple/radio-sleep.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -446,6 +447,7 @@ struct brcmf_pciedev_info {
 	bool wowl_irq;
 	bool irq_wake_enabled;
 	bool wowl_sleeping;
+	bool wowl_deep;
 	bool s2idle_d0;
 	bool s2idle_l1_suppressed;
 	bool wakeup_created;
@@ -3621,6 +3623,26 @@ static int brcmf_pcie_s2idle_sleep(struct device *dev)
 	return 0;
 }
 
+/*
+ * How a WoWLAN firmware sleep came back, for the log: a firmware that ran through it keeps
+ * its interrupt mask set (PERST# at the wake doesn't clear it) and the shared area's
+ * address it wrote at the end of its RAM; a radio that lost its power has neither, and
+ * the firmware is loaded again. Only the mask decides, as for any resume.
+ */
+static void brcmf_pcie_wowl_deep_report(struct brcmf_pciedev_info *devinfo, u32 intmask,
+					bool hot)
+{
+	u32 shared;
+
+	if (!devinfo->wowl_deep)
+		return;
+	devinfo->wowl_deep = false;
+	shared = brcmf_pcie_read_ram32(devinfo, devinfo->ci->ramsize - 4);
+	brcmf_info("WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
+		   hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
+		   intmask, shared, devinfo->shared.tcm_base_address);
+}
+
 static int brcmf_pcie_pm_enter_D3(struct device *dev)
 {
 	struct brcmf_pciedev_info *devinfo;
@@ -3637,7 +3659,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	    !device_may_wakeup(dev))
 		return -EINVAL;
 	if (devinfo->wowl_irq && devinfo->wowl_enabled &&
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE && !bus->wowl_deep_relay)
 		return -EOPNOTSUPP;
 
 	ret = apple_radio_sleep_endpoint_prepare(dev, brcmf_pcie_sleep_finish);
@@ -3666,8 +3688,19 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	brcmf_pcie_fwcon_timer(devinfo, false);
 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
 
-	if (devinfo->wowl_irq && devinfo->wowl_enabled)
+	if (devinfo->wowl_irq && devinfo->wowl_enabled &&
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
 		return brcmf_pcie_wowl_sleep(dev);
+
+	/*
+	 * WoWLAN in a firmware sleep (wowl_deep_relay): the link goes into L2 with PERST#
+	 * held and the radio keeps its power, so no MSI can wake the host. The firmware keeps
+	 * its filters and offloads through the D3 handshake below, as macOS's bus sleep does,
+	 * and its wake reaches the AP through the SMC. The resume logs how it came back.
+	 */
+	devinfo->wowl_deep = devinfo->wowl_enabled && bus->wowl_deep_relay;
+	if (devinfo->wowl_deep)
+		brcmf_info("WoWLAN armed for a firmware sleep: the platform relays the wake\n");
 
 	if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
 		return brcmf_pcie_s2idle_sleep(dev);
@@ -3702,6 +3735,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
 	struct pci_dev *pdev;
+	u32 intmask = 0;
 	int err;
 
 	err = apple_radio_sleep_endpoint_resume(dev);
@@ -3728,8 +3762,6 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 	if (devinfo->s2idle_d0) {
-		u32 intmask;
-
 		devinfo->s2idle_d0 = false;
 		if (!pci_device_is_present(devinfo->pdev)) {
 			brcmf_err(bus, "PCIe device absent on s2idle resume, skipping BAR access\n");
@@ -3760,7 +3792,8 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 	/* Check if device is still up and running, if so we are ready */
-	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
+	intmask = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask);
+	if (intmask != 0) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/* Set the device up, so we can write the MB data message in ring mode */
 		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
@@ -3774,11 +3807,13 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
 		brcmf_pcie_fwcon_timer(devinfo, true);
+		brcmf_pcie_wowl_deep_report(devinfo, intmask, true);
 		apple_radio_sleep_endpoint_resumed(dev, 0);
 		return 0;
 	}
 
 cleanup:
+	brcmf_pcie_wowl_deep_report(devinfo, intmask, false);
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 	if (apple_radio_sleep_owned(dev)) {
 		/* Lost firmware/rings violate retention; reset/reprobe is not recovery. */
@@ -3815,6 +3850,14 @@ static int brcmf_pcie_pm_prepare(struct device *dev)
 		return 0;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	/*
+	 * Before the wiphy's suspend, which keeps WoWLAN for a sleep deeper than
+	 * suspend-to-idle only with this: the device's wake source is the DT one (wowl_irq)
+	 * and the platform relays its wake in this sleep.
+	 */
+	bus->wowl_deep_relay = devinfo->wowl_irq && device_may_wakeup(dev) &&
+			       pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
+			       apple_sleep_radio_wake_relayed();
 	if (!devinfo->fwseed ||
 	    devinfo->pdev->device != BRCM_PCIE_4378_DEVICE_ID ||
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
@@ -3837,6 +3880,8 @@ static void brcmf_pcie_pm_complete(struct device *dev)
 		return;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	bus->wowl_deep_relay = false;
+	devinfo->wowl_deep = false;
 	if (!devinfo->s2idle_l1_suppressed)
 		return;
 
