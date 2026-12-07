@@ -129,6 +129,7 @@ V26B123_ITEMS = [
     "pub(crate) struct HardwareData",
     "unsafe impl Zeroable for HardwareData",
     "impl HardwareData",
+    "fn override_words(",
     "pub(crate) struct Chip ",
     "pub(crate) struct RelativeCalibration",
     "pub(crate) struct AonSensor",
