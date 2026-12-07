@@ -521,24 +521,25 @@ static void privacy_backing_covers_the_shape_and_glow(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(3024, 1986, 0, 96, &pill, &g));
 	x = g.aperture.x + pill.width / 2;
 	y = g.aperture.y;
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, 0, x, y, false), 0);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, 0, x, y, 255, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, 255, false),
 			0xff000000U | DCP_PRIVACY_GREEN);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y, 255, false),
 			0xff000000U);
-	pixel = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 4, false);
+	pixel = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 4, 255, false);
 	KUNIT_EXPECT_EQ(test, pixel >> 24, 255);
 	KUNIT_EXPECT_TRUE(test, (pixel & 0xffffff) > 0);
 	KUNIT_EXPECT_TRUE(test, (pixel & 0xffffff) < DCP_PRIVACY_GREEN);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, 0, 0, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, 0, 0, 255, false), 0);
 
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(3024, 1890, 96, 96, &pill, &g));
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, g.width / 2, 0, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, g.width / 2, 0, 255, false),
 			0xff000000U | DCP_PRIVACY_GREEN);
-	pixel = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, 0, 0, true);
+	pixel = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, 0, 0, 255, true);
 	KUNIT_EXPECT_TRUE(test, (pixel >> 24) < 20);
 	KUNIT_EXPECT_TRUE(test, (pixel >> 8 & 0xff) <= (pixel >> 24));
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, g.width / 2, 8, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, g.width / 2, 8, 255,
+					       false), 0);
 }
 
 static void privacy_notch_has_two_sides_and_no_top_line(struct kunit *test)
@@ -551,16 +552,93 @@ static void privacy_notch_has_two_sides_and_no_top_line(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(2560, 1664, 0, 64, &notch, &g));
 	left = g.aperture.x;
 	right = left + notch.width;
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left - 1, 0, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left - 1, 0, 255, false),
 			0xff000000U | DCP_PRIVACY_ORANGE);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, right, 0, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, right, 0, 255, false),
 			0xff000000U | DCP_PRIVACY_GREEN);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left + notch.width / 2, 0, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left + notch.width / 2, 0, 255, false),
 			0xff000000U);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left + 40, notch.height, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, left + 40, notch.height, 255, false),
 			0xff000000U | DCP_PRIVACY_ORANGE);
-	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, right - 40, notch.height, false),
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, mask, right - 40, notch.height, 255, false),
 			0xff000000U | DCP_PRIVACY_GREEN);
+}
+
+static void indicator_fades_only_after_presentation(struct kunit *test)
+{
+	struct dcp_indicator ind = {};
+	unsigned int level;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_EQ(test, ind.level, 1);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+	dcp_ind_present_done(&ind, ind.request);
+	for (level = 2; level <= DCP_IND_FADE_LEVELS; level++) {
+		KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+		KUNIT_EXPECT_EQ(test, ind.level, level);
+	}
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_stop(&ind));
+	for (level = DCP_IND_FADE_LEVELS; level; level--) {
+		KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_CAMERA);
+		KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
+		KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+		KUNIT_EXPECT_EQ(test, ind.level, level - 1);
+	}
+	KUNIT_EXPECT_EQ(test, ind.request.mask, 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+}
+
+static void indicator_restart_reverses_fade_out(struct kunit *test)
+{
+	struct dcp_indicator ind = {};
+	struct dcp_ind_presentation stopped;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	stopped = ind.request;
+	dcp_ind_present_done(&ind, stopped);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_stop(&ind));
+	KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_EQ(test, ind.level, 2);
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_EQ(test, ind.level, 2);
+	dcp_ind_present_done(&ind, stopped);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_advance_fade(&ind));
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_advance_fade(&ind));
+	KUNIT_EXPECT_EQ(test, ind.level, 3);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_stop(&ind));
+	dcp_ind_suspend(&ind);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_stop(&ind));
+	KUNIT_EXPECT_EQ(test, ind.request.mask, 0);
+}
+
+static void privacy_fade_keeps_the_backing_opaque(struct kunit *test)
+{
+	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
+	struct dcp_privacy_layout g;
+	unsigned int bright, dim, glow;
+	int x, y;
+
+	KUNIT_EXPECT_TRUE(test, dcp_privacy_layout(3024, 1986, 0, 96, &pill, &g));
+	x = g.aperture.x + pill.width / 2;
+	y = g.aperture.y;
+	bright = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, 255, true);
+	dim = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 1, 64, true);
+	glow = dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y - 4, 64, true);
+	KUNIT_EXPECT_EQ(test, dim >> 24, 255);
+	KUNIT_EXPECT_EQ(test, glow >> 24, 255);
+	KUNIT_EXPECT_TRUE(test, (dim & 0xffffff) > 0);
+	KUNIT_EXPECT_TRUE(test, (dim & 0xffffff) < (bright & 0xffffff));
+	KUNIT_EXPECT_EQ(test, dcp_privacy_pixel(&g, DCP_PRIVACY_CAMERA, x, y, 64, true),
+			0xff000000U);
 }
 
 static struct kunit_case indicator_cases[] = {
@@ -577,10 +655,13 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_plane_check_reads_the_plane_state),
 	KUNIT_CASE(indicator_non_h17_slot_lifecycle),
 	KUNIT_CASE(indicator_only_confirms_current_request),
+	KUNIT_CASE(indicator_fades_only_after_presentation),
+	KUNIT_CASE(indicator_restart_reverses_fade_out),
 	KUNIT_CASE(privacy_layout_tracks_scanout),
 	KUNIT_CASE(privacy_colours_blend_only_at_the_seams),
 	KUNIT_CASE(privacy_backing_covers_the_shape_and_glow),
 	KUNIT_CASE(privacy_notch_has_two_sides_and_no_top_line),
+	KUNIT_CASE(privacy_fade_keeps_the_backing_opaque),
 	{}
 };
 

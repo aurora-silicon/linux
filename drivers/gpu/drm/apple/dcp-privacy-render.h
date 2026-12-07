@@ -195,7 +195,7 @@ static inline int dcp_privacy_distance(const struct dcp_privacy_rect *r, int x, 
 
 static inline unsigned int
 dcp_privacy_pixel(const struct dcp_privacy_layout *g, unsigned int mask,
-		  int x, int y, bool premultiplied)
+		  int x, int y, unsigned int intensity, bool premultiplied)
 {
 	const struct dcp_privacy_rect *r = &g->aperture;
 	const int unit = DCP_PRIVACY_UNIT;
@@ -233,6 +233,8 @@ dcp_privacy_pixel(const struct dcp_privacy_layout *g, unsigned int mask,
 
 		strength = (fade * fade + 127) / 255;
 	}
+	/* Dim the light without exposing text through the backing. */
+	strength = (strength * intensity + 127) / 255;
 	if (premultiplied)
 		strength = (strength * alpha + 127) / 255;
 	rgb = dcp_privacy_colour(mask, along, span);

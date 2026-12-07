@@ -31,8 +31,10 @@
 #include "plane.h"
 
 #define IND_PRESENT_TIMEOUT	msecs_to_jiffies(1000)
+#define IND_FADE_INTERVAL	msecs_to_jiffies(24)
 
 static void dcp_indicator_watch(struct work_struct *work);
+static void dcp_indicator_fade(struct work_struct *work);
 static void dcp_indicator_resume(struct work_struct *work);
 static void dcp_indicator_retry(struct work_struct *work);
 
@@ -45,6 +47,7 @@ int dcp_indicator_probe(struct apple_dcp *dcp)
 	spin_lock_init(&ci->lock);
 	mutex_init(&ci->ctl);
 	INIT_DELAYED_WORK(&ci->watch, dcp_indicator_watch);
+	INIT_DELAYED_WORK(&ci->fade, dcp_indicator_fade);
 	INIT_WORK(&ci->resume, dcp_indicator_resume);
 	INIT_WORK(&ci->retry, dcp_indicator_retry);
 
@@ -88,6 +91,7 @@ void dcp_indicator_release(struct apple_dcp *dcp)
 	}
 	/* No work can be queued once the plane has been cleared under lock. */
 	cancel_delayed_work_sync(&ci->watch);
+	cancel_delayed_work_sync(&ci->fade);
 	cancel_work_sync(&ci->retry);
 	cancel_work_sync(&ci->resume);
 }
@@ -117,13 +121,15 @@ struct dcp_indicator_frame {
 	u16 mode_width, mode_height;
 	u16 scanout_y;
 	u16 x, y;
+	unsigned int level;
 	bool premultiplied;
 };
 
 static struct drm_framebuffer *
 dcp_indicator_create_frame(struct drm_device *drm, const struct dcp_privacy_layout *g,
 			   const struct drm_display_mode *phys, u16 scanout_y,
-			   bool premultiplied, struct dcp_ind_presentation presentation)
+			   bool premultiplied, struct dcp_ind_presentation presentation,
+			   unsigned int level)
 {
 	struct drm_mode_fb_cmd2 cmd = {
 		.width = g->width,
@@ -134,6 +140,7 @@ dcp_indicator_create_frame(struct drm_device *drm, const struct dcp_privacy_layo
 	struct drm_gem_dma_object *obj;
 	struct dcp_indicator_frame *frame;
 	unsigned int x, y, stride = cmd.pitches[0] / sizeof(u32);
+	unsigned int intensity = DIV_ROUND_CLOSEST(level * 255, DCP_IND_FADE_LEVELS);
 	u32 *px;
 	int ret;
 
@@ -152,13 +159,15 @@ dcp_indicator_create_frame(struct drm_device *drm, const struct dcp_privacy_layo
 	frame->presentation = presentation;
 	frame->x = g->x;
 	frame->y = g->y;
+	frame->level = level;
 	frame->premultiplied = premultiplied;
 
 	px = obj->vaddr;
 	for (y = 0; y < cmd.height; y++)
 		for (x = 0; x < cmd.width; x++)
 			px[y * stride + x] =
-				dcp_privacy_pixel(g, presentation.mask, x, y, premultiplied);
+				dcp_privacy_pixel(g, presentation.mask, x, y, intensity,
+						  premultiplied);
 
 	drm_helper_mode_fill_fb_struct(drm, &frame->fb,
 				       drm_get_format_info(drm, cmd.pixel_format, cmd.modifier[0]),
@@ -191,6 +200,7 @@ int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
 	struct dcp_privacy_layout g;
 	struct drm_framebuffer *fb = ps->fb;
 	struct dcp_indicator_frame *frame = NULL;
+	unsigned int level;
 	u32 rows = dcp->notch_rows;
 	u32 panel_rows = READ_ONCE(dcp->notch_panel_rows);
 	u32 scanout_y;
@@ -199,8 +209,10 @@ int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
 	ps->visible = false;
 	if (!cs->active || (!fb && !start))
 		return 0;
-	scoped_guard(spinlock_irqsave, &ci->lock)
+	scoped_guard(spinlock_irqsave, &ci->lock) {
 		request = ci->state.request;
+		level = ci->state.level;
+	}
 	if (!request.mask)
 		return 0;
 
@@ -224,13 +236,13 @@ int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
 	}
 	if (frame && frame->mode_width == phys->hdisplay && frame->mode_height == phys->vdisplay &&
 	    frame->scanout_y == scanout_y && frame->premultiplied == premultiplied &&
-	    dcp_ind_same_presentation(frame->presentation, request))
+	    frame->level == level && dcp_ind_same_presentation(frame->presentation, request))
 		goto place;
 	if (!dcp_privacy_layout(phys->hdisplay, phys->vdisplay, scanout_y, rows, cutout, &g))
 		return start ? -ERANGE : 0;
 
 	fb = dcp_indicator_create_frame(ps->plane->dev, &g, phys, scanout_y,
-					premultiplied, request);
+					premultiplied, request, level);
 	if (IS_ERR(fb))
 		return start ? PTR_ERR(fb) : 0;
 
@@ -358,6 +370,47 @@ static void dcp_indicator_off(struct apple_dcp *dcp)
 
 	if (ret)
 		dev_warn(dcp->dev, "camera indicator off commit failed: %d\n", ret);
+}
+
+static void dcp_indicator_fade(struct work_struct *work)
+{
+	struct dcp_camera_indicator *ci =
+		container_of(work, struct dcp_camera_indicator, fade.work);
+	struct apple_dcp *dcp = container_of(ci, struct apple_dcp, camera_ind);
+	bool on, more, fading_out;
+	int ret;
+
+	guard(mutex)(&ci->ctl);
+	if (!ci->plane)
+		return;
+	scoped_guard(spinlock_irqsave, &ci->lock) {
+		fading_out = ci->state.fade == DCP_IND_FADE_OUT;
+		if (!dcp_ind_advance_fade(&ci->state))
+			return;
+		on = ci->state.request.mask;
+		more = ci->state.fade != DCP_IND_FADE_NONE;
+	}
+
+	/* Wait for this step before scheduling another swap. */
+	ret = dcp_indicator_commit(dcp, on, true);
+	if (ret) {
+		scoped_guard(spinlock_irqsave, &ci->lock) {
+			if (fading_out) {
+				dcp_ind_end(&ci->state);
+			} else if (ret == -ENODEV) {
+				dcp_ind_suspend(&ci->state);
+			} else {
+				/* Keep the active colour and let a later swap use full light. */
+				ci->state.level = DCP_IND_FADE_LEVELS;
+				ci->state.fade = DCP_IND_FADE_NONE;
+			}
+		}
+		if (fading_out && ret != -ENODEV)
+			dcp_indicator_off(dcp);
+		return;
+	}
+	if (more)
+		queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
 }
 
 static void dcp_indicator_retry(struct work_struct *work)
@@ -500,6 +553,7 @@ int apple_dcp_camera_indicator_set(struct device *dev, bool on)
 {
 	struct apple_dcp *dcp;
 	struct dcp_camera_indicator *ci;
+	bool fading;
 
 	/* The device lock keeps the DCP bound, and its state alive, for the call. */
 	guard(device)(dev);
@@ -514,8 +568,11 @@ int apple_dcp_camera_indicator_set(struct device *dev, bool on)
 	guard(mutex)(&ci->ctl);
 	if (!on) {
 		cancel_delayed_work(&ci->watch);
-		dcp_indicator_end(dcp);
-		if (ci->plane)
+		scoped_guard(spinlock_irqsave, &ci->lock)
+			fading = dcp_ind_stop(&ci->state);
+		if (fading && ci->plane)
+			queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
+		else if (ci->plane)
 			dcp_indicator_off(dcp);
 		return 0;
 	}
@@ -535,9 +592,13 @@ static struct dcp_ind_presentation dcp_indicator_frame_presentation(struct drm_f
 static void dcp_indicator_swap_done_locked(struct dcp_camera_indicator *ci,
 					   struct dcp_ind_presentation shown)
 {
+	bool pending = ci->state.state == DCP_IND_PENDING;
+
 	if (!ci->plane)
 		return;
 	dcp_ind_present_done(&ci->state, shown);
+	if (pending && ci->state.state == DCP_IND_LIT && ci->state.fade == DCP_IND_FADE_IN)
+		queue_delayed_work(system_percpu_wq, &ci->fade, IND_FADE_INTERVAL);
 	/* Release clears the plane under this lock before cancelling queued work. */
 	if (dcp_ind_wants_resume(&ci->state))
 		schedule_work(&ci->resume);

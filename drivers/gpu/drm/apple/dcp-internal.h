@@ -653,6 +653,7 @@ struct dcp_camera_indicator {
 	spinlock_t lock;
 	struct mutex ctl;
 	struct delayed_work watch;
+	struct delayed_work fade;
 	struct work_struct resume;
 	struct work_struct retry;
 	unsigned long deadline;

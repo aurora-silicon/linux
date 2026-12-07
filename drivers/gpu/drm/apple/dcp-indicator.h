@@ -32,6 +32,8 @@ struct dcp_ind_presentation {
 	unsigned int mask;
 };
 
+#define DCP_IND_FADE_LEVELS 4
+
 static inline bool dcp_ind_same_presentation(struct dcp_ind_presentation a,
 					    struct dcp_ind_presentation b)
 {
@@ -42,6 +44,12 @@ struct dcp_indicator {
 	enum dcp_ind_state state;
 	/* The requested mask survives a DRM unbind, so the next bind can show it again. */
 	struct dcp_ind_presentation request;
+	unsigned int level;
+	enum {
+		DCP_IND_FADE_NONE,
+		DCP_IND_FADE_IN,
+		DCP_IND_FADE_OUT,
+	} fade;
 	/* A commit refused for a pending flip, and which one is being retried. */
 	enum {
 		DCP_IND_RETRY_NONE,
@@ -57,6 +65,10 @@ static inline int dcp_ind_begin(struct dcp_indicator *ind, unsigned int mask)
 		return -EINVAL;
 	if (ind->state != DCP_IND_OFF)
 		return -EBUSY;
+	/* A new capture reverses a fade-out at the current visible level. */
+	if (ind->fade != DCP_IND_FADE_OUT)
+		ind->level = 1;
+	ind->fade = ind->level < DCP_IND_FADE_LEVELS ? DCP_IND_FADE_IN : DCP_IND_FADE_NONE;
 	ind->state = DCP_IND_PENDING;
 	ind->request.generation++;
 	ind->request.mask = mask;
@@ -78,12 +90,47 @@ static inline void dcp_ind_end(struct dcp_indicator *ind)
 {
 	ind->state = DCP_IND_OFF;
 	ind->request.mask = 0;
+	ind->level = 0;
+	ind->fade = DCP_IND_FADE_NONE;
 	ind->retry = DCP_IND_RETRY_NONE;
+}
+
+/* Fade a presented layer after capture stops. An unconfirmed layer clears immediately. */
+static inline bool dcp_ind_stop(struct dcp_indicator *ind)
+{
+	if (ind->fade == DCP_IND_FADE_OUT)
+		return true;
+	if (ind->state != DCP_IND_LIT) {
+		dcp_ind_end(ind);
+		return false;
+	}
+	ind->state = DCP_IND_OFF;
+	ind->retry = DCP_IND_RETRY_NONE;
+	ind->fade = DCP_IND_FADE_OUT;
+	return true;
+}
+
+static inline bool dcp_ind_advance_fade(struct dcp_indicator *ind)
+{
+	if (ind->fade == DCP_IND_FADE_OUT) {
+		if (!--ind->level)
+			dcp_ind_end(ind);
+		return true;
+	}
+	if (ind->fade != DCP_IND_FADE_IN || ind->state != DCP_IND_LIT)
+		return false;
+	if (++ind->level == DCP_IND_FADE_LEVELS)
+		ind->fade = DCP_IND_FADE_NONE;
+	return true;
 }
 
 /* The plane is gone (DRM unbind) but the camera may still stream: keep the request. */
 static inline void dcp_ind_suspend(struct dcp_indicator *ind)
 {
+	if (ind->fade == DCP_IND_FADE_OUT)
+		ind->request.mask = 0;
+	ind->level = 0;
+	ind->fade = DCP_IND_FADE_NONE;
 	ind->state = DCP_IND_OFF;
 	ind->retry = DCP_IND_RETRY_NONE;
 }
@@ -147,7 +194,7 @@ static inline void dcp_ind_display_resumed(struct dcp_indicator *ind, bool plane
 /* Wanted but not on the panel: the next present after a rebind asks again. */
 static inline bool dcp_ind_wants_resume(const struct dcp_indicator *ind)
 {
-	return ind->request.mask && ind->state == DCP_IND_OFF;
+	return ind->request.mask && ind->state == DCP_IND_OFF && ind->fade != DCP_IND_FADE_OUT;
 }
 
 /*
