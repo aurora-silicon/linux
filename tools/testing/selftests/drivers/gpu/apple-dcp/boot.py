@@ -222,9 +222,11 @@ def _v27_prelude(root):
                                         '#define APPLE_T6041_DCP_26B123_UUID ',
                                         '#define APPLE_T6041_DCP_26B131_UUID ',
                                         '#define APPLE_T8122_DCP_26B123_UUID ',
-                                        '#define APPLE_T8132_DCP_26B123_UUID '))]
-    assert len(uuid_defines) == 5
+                                        '#define APPLE_T8132_DCP_26B123_UUID ',
+                                        '#define APPLE_T8132_DCP_26B131_UUID '))]
+    assert len(uuid_defines) == 6
     helpers = ('static inline bool apple_dcp_image_v27_2(',
+               'static inline bool apple_t8132_dcp_any_v27_2(',
                'static inline bool apple_t8132_dcp_v27_2(',
                'static inline bool apple_t6041_dcp_any_v27_2(',
                'static inline bool apple_t6041_dcp_v27_2(',
@@ -677,6 +679,12 @@ int main(void)
     assert(!apple_t6041_dcpext_v27_2(&node));
     assert(apple_t8132_dcpext_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    /* macOS 27.2.1 (26B131) T8132 DCP image is admitted on dcpext too. */
+    node.uuid = APPLE_T8132_DCP_26B131_UUID;
+    assert(!apple_t6041_dcpext_v27_2(&node));
+    assert(apple_t8132_dcpext_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
+    node.uuid = APPLE_T8132_DCP_26B123_UUID;
     /* The internal DCP without clocks or M4 handoff is refused. */
     node.compatible = "apple,t8132-dcp";
     assert(!apple_t8132_dcpext_v27_2(&node));
@@ -734,6 +742,12 @@ int main(void)
     node.compat[1] = 0; assert(!apple_t8132_dcp_v27_2(&node));
     assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_UNKNOWN);
     node.compat[1] = 2; assert(apple_t8132_dcp_v27_2(&node));
+    /* macOS 27.2.1 (26B131) T8132 DCP image is admitted on internal dcp too. */
+    node.uuid = APPLE_T8132_DCP_26B131_UUID;
+    assert(apple_t8132_dcp_v27_2(&node));
+    assert(!apple_t8132_dcpext_v27_2(&node));
+    assert(!apple_t6041_dcp_v27_2(&node));
+    assert(dcp_check_firmware_version(&dev) == DCP_FIRMWARE_V_27_0);
     node.clock_ids = false;
 
     dev.hw = &hw;

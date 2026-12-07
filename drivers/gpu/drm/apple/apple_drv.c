@@ -61,6 +61,7 @@
 #include "dcp-hdr-metadata.h"
 #include "dcp.h"
 #include "dcp-ddc.h"
+#include "dcp-hdcp-drv.h"
 #include "plane.h"
 #include "iomfb_m4.h"
 #include "iomfb_v27.h"
@@ -1070,6 +1071,21 @@ static void apple_commit_scaling_mode(struct drm_atomic_commit *state)
 }
 
 /*
+ * A nonblocking commit reaches the DCP through two workers, the commit tail
+ * and then the IOMFB queue (iomfb_queue()). On normal priority workers a
+ * busy CPU can hold a frame past the refresh tick it was meant for. Both
+ * run at high priority with the affinity they had: the commit tail on an
+ * unbound queue like system_dfl_wq, the IOMFB queue per CPU like
+ * system_percpu_wq.
+ */
+static struct workqueue_struct *apple_commit_wq;
+
+struct workqueue_struct *apple_iomfb_wq(void)
+{
+	return system_highpri_wq;
+}
+
+/*
  * drm_atomic_helper_commit() with apple_wait_for_fences() in place of the
  * helper's unbounded wait. The driver keeps no self-refresh state, so the
  * helper's self-refresh accounting is left out.
@@ -1118,7 +1134,7 @@ static int apple_atomic_commit(struct drm_device *dev,
 
 	drm_atomic_commit_get(state);
 	if (nonblock)
-		queue_work(system_dfl_wq, &state->commit_work);
+		queue_work(apple_commit_wq, &state->commit_work);
 	else
 		apple_commit_tail(state);
 
@@ -1527,6 +1543,8 @@ static void apple_atomic_commit_tail(struct drm_atomic_commit *state)
 	if (notch_changed || scaling_changed)
 		schedule_work(&to_apple_drm(state->dev)->notch_hotplug);
 	drm_atomic_helper_commit_hw_done(state);
+	/* Content Protection requests go to the display processors' queues. */
+	dcp_hdcp_commit(state);
 	drm_atomic_helper_wait_for_flip_done(state->dev, state);
 	apple_fail_lost_flips(state);
 	drm_atomic_helper_cleanup_planes(state->dev, state);
@@ -1938,6 +1956,7 @@ static int apple_connector_atomic_check(struct drm_connector *conn,
 	if (ret)
 		return ret;
 
+	dcp_hdcp_atomic_check(conn, state);
 	if (blob && (blob->length != sizeof(struct hdr_output_metadata) ||
 		     !dcp_hdr_is_type1(blob->data)))
 		return -EINVAL;
@@ -2301,6 +2320,9 @@ static int apple_connector_create(struct drm_device *drm,
 		if (ret)
 			goto err_cleanup;
 	}
+	ret = dcp_hdcp_attach_connector(connector, &dcp, 1, connector_type);
+	if (ret)
+		goto err_cleanup;
 
 	connector->base.polled = DRM_CONNECTOR_POLL_HPD;
 	connector->connected = false;
@@ -2707,6 +2729,17 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		connector->base.polled = DRM_CONNECTOR_POLL_HPD;
 		connector->connected = false;
 		connector->dcp = NULL;
+
+		/* Content Protection where a pipeline that can drive the port has HDCP. */
+		for (i = 0; i < num_dcp; i++) {
+			if (pipeline ? dcp[i] != pipeline :
+				       !dcp_typec_port_has_candidate(port_idx, dcp[i]))
+				continue;
+			ret = dcp_hdcp_attach_connector(connector, &dcp[i], 1,
+							DRM_MODE_CONNECTOR_DisplayPort);
+			if (ret)
+				return ret;
+		}
 
 		/*
 		 * One encoder per connector, covering its allowed pipelines.
@@ -3497,10 +3530,15 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	struct drm_crtc *crtc;
 	u32 dropped = 0;
 
+	/* Nothing if this suspend never took the display down. */
+	if (dcp_t6041_s2r_all(true))
+		dev_err(apple->drm.dev, "T6041 S2R display resume failed\n");
 	if (dcp_t6041_s2idle(true))
 		dev_err(apple->drm.dev, "T6041 s2idle display resume failed\n");
 
 	apple->dark_held = false;
+	if (apple->s2r_skipped)
+		return;
 	if (apple->drm.mode_config.suspend_state)
 		dropped = apple_drm_drop_stale_crtcs(apple->drm.mode_config.suspend_state);
 	/* Have userspace set the mode of a CRTC resumed disabled again. */
@@ -3520,11 +3558,10 @@ static int apple_platform_resume(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
-	/* Nothing if this suspend never took the display down. */
-	if (dcp_t6041_s2r_all(true))
-		dev_err(dev, "T6041 S2R display resume failed\n");
-
-	if (!apple || apple->aborted || apple->s2r_skipped) {
+	if (!apple || apple->aborted) {
+		/* Nothing if this suspend never took the display down. */
+		if (dcp_t6041_s2r_all(true))
+			dev_err(dev, "T6041 S2R display resume failed\n");
 		if (dcp_t6041_s2idle(true))
 			dev_err(dev, "T6041 s2idle display resume failed\n");
 		return 0;
@@ -3642,9 +3679,14 @@ static int __init appledrm_register(void)
 		ret = -ENOMEM;
 		goto unregister_dcp;
 	}
+	apple_commit_wq = alloc_workqueue("appledrm-commit", WQ_UNBOUND | WQ_HIGHPRI, 0);
+	if (!apple_commit_wq) {
+		ret = -ENOMEM;
+		goto destroy_wq;
+	}
 	ret = register_pm_notifier(&apple_drm_pm_nb);
 	if (ret)
-		goto destroy_wq;
+		goto destroy_commit_wq;
 	ret = dcp_fabric_pm_register();
 	if (ret)
 		goto unregister_pm;
@@ -3654,6 +3696,8 @@ static int __init appledrm_register(void)
 	dcp_fabric_pm_unregister();
 unregister_pm:
 	unregister_pm_notifier(&apple_drm_pm_nb);
+destroy_commit_wq:
+	destroy_workqueue(apple_commit_wq);
 destroy_wq:
 	destroy_workqueue(apple_drm_pm_wq);
 unregister_dcp:
@@ -3676,6 +3720,7 @@ static void __exit appledrm_unregister(void)
 	platform_driver_unregister(&apple_platform_driver);
 	dcp_fabric_pm_unregister();
 	unregister_pm_notifier(&apple_drm_pm_nb);
+	destroy_workqueue(apple_commit_wq);
 	destroy_workqueue(apple_drm_pm_wq);
 }
 

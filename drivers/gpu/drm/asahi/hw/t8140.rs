@@ -446,7 +446,7 @@ pub(crate) mod queues {
     pub(crate) const RENDER_DEPTH_MAX: u8 = 64;
     // The firmware stores an ioctl's compute completion stamps only once all of the ioctl's
     // kicks finished, so finished commands hold their place until the ioctl's longest one ends.
-    pub(crate) const COMPUTE_DEPTH: usize = 32;
+    pub(crate) const COMPUTE_DEPTH: usize = 64;
 }
 
 /// Read-only recovery evidence, sampled only for selected halted slots.

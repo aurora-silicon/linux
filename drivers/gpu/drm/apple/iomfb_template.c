@@ -347,6 +347,9 @@ static void dcp_external_stamp_submit(struct apple_dcp *dcp, struct dcp_swap_v27
 {
 	if (dcp_external_swap_stamps(dcp) && swap->timestamp[1])
 		swap->timestamp[0] = swap->timestamp[4] = swap->timestamp[6] = dcp_swap_time();
+	if (trace_iomfb_swap_stamps_v27_enabled())
+		trace_iomfb_swap_stamps_v27(dcp, swap->swap_id, dcp_swap_time(),
+					    swap->timestamp);
 }
 
 /*
@@ -976,6 +979,27 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 
 #if DCP_FW_H17(DCP_FW_VER)
 	shown = resp->unkbool;
+#endif
+#if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
+	if (trace_iomfb_swap_complete_v27_enabled()) {
+		/*
+		 * Only what the firmware filled in: SwapCompleteData when its
+		 * null flag is clear, the first SwapInfoBlob when the count
+		 * says there are 1 to 8.  The rest of the record is DCP buffer
+		 * memory left from earlier messages.
+		 */
+		u32 count = get_unaligned(&resp->swap_info_count);
+		bool data = !resp->swap_data_null;
+
+		trace_iomfb_swap_complete_v27(dcp, resp->swap_id, dcp_swap_time(),
+					      shown, data,
+					      data ? get_unaligned(&resp->displayed_data) : 0,
+					      data ? resp->notify_displayed : 0,
+					      count, resp->completion_flag,
+					      count >= 1 &&
+					      count <= ARRAY_SIZE(resp->swap_info) ?
+					      resp->swap_info[0] : NULL);
+	}
 #endif
 	dcp_swap_complete_id(dcp, resp->swap_id, shown);
 }
@@ -2709,6 +2733,7 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 #endif
 	dev_info(dcp->dev, "dcp_poweron() starting\n");
 	WRITE_ONCE(dcp->pipe_off, false);
+	WRITE_ONCE(dcp->pipe_off_since_start, false);
 #if DCP_FW_H17(DCP_FW_VER)
 	if (dcp_is_ext26(dcp))
 		return; /* Native26 publishes A473 only after a successful A413. */

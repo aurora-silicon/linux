@@ -45,6 +45,7 @@
 #include "cec.h"
 #include "dcp.h"
 #include "dcp-hdr-metadata.h"
+#include "dcp-hdcp-drv.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
 #include "iomfb_internal.h"
@@ -549,7 +550,7 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		return;
 	}
 	if (!list_empty(&dcp->iomfb.pending))
-		schedule_work(&dcp->iomfb.work);
+		queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
 }
 
 /* Sent this early, a swap makes the panel's tick at its due time. */
@@ -559,7 +560,7 @@ static enum hrtimer_restart iomfb_pace_fire(struct hrtimer *timer)
 {
 	struct apple_dcp *dcp = container_of(timer, struct apple_dcp, iomfb.pace_timer);
 
-	schedule_work(&dcp->iomfb.work);
+	queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
 	return HRTIMER_NORESTART;
 }
 
@@ -1114,8 +1115,9 @@ static int iomfb_queue_admit(struct apple_dcp *dcp, struct iomfb_transaction *tr
 			dcp->iomfb.backlight_queued = true;
 		dcp->iomfb.queued++;
 		list_add_tail(&transaction->link, &dcp->iomfb.pending);
+		/* The worker of the commit tail's priority (apple_iomfb_wq()). */
 		if (!direct || !iomfb_start_next_locked(dcp))
-			schedule_work(&dcp->iomfb.work);
+			queue_work(apple_iomfb_wq(), &dcp->iomfb.work);
 	}
 	mutex_unlock(&dcp->iomfb.lock);
 	return ret;
@@ -2008,6 +2010,59 @@ static void iomfb_v27_idle_tx_release(struct iomfb_transaction *transaction)
 	kfree(tx);
 }
 
+static bool iomfb_v27_idle_build_linear_surface(struct dcp_surface *dst,
+						const struct dcp_surface *src)
+{
+	u32 width = src->width;
+	u32 height = src->height;
+	u32 format = src->format;
+	u32 ycbcr_matrix = src->ycbcr_matrix;
+	u16 pix_size = src->pix_size;
+	u8 pel_w = src->pel_w ?: 1;
+	u8 pel_h = src->pel_h ?: 1;
+	u8 is_premultiplied = src->is_premultiplied;
+	u8 xfer_func = src->xfer_func;
+	u8 colorspace = src->colorspace;
+	u64 row_bytes, size;
+	u32 stride;
+
+	if (!width || !height || !format || !pix_size || pix_size > 16 ||
+	    src->plane_cnt > 1)
+		return false;
+	if (check_mul_overflow((u64)width, (u64)pix_size, &row_bytes) ||
+	    row_bytes > U32_MAX - 63)
+		return false;
+	stride = ALIGN((u32)row_bytes, 64);
+	if (check_mul_overflow((u64)stride, (u64)height, &size) ||
+	    size > U32_MAX)
+		return false;
+
+	memset(dst, 0, sizeof(*dst));
+	dst->is_premultiplied = is_premultiplied;
+	dst->plane_cnt = 1;
+	dst->plane_cnt2 = 1;
+	dst->format = format;
+	dst->ycbcr_matrix = ycbcr_matrix;
+	dst->xfer_func = xfer_func;
+	dst->colorspace = colorspace;
+	dst->stride = stride;
+	dst->pix_size = pix_size;
+	dst->pel_w = pel_w;
+	dst->pel_h = pel_h;
+	dst->width = width;
+	dst->height = height;
+	dst->buf_size = (u32)size;
+	dst->has_planes = 1;
+	dst->planes[0] = (struct dcp_plane_info){
+		.width = width,
+		.height = height,
+		.stride = stride,
+		.size = (u32)size,
+		.address_fmt = DCP_ADDR_FMT_LINEAR,
+	};
+	return true;
+}
+
 void iomfb_v27_idle_cache_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp = container_of(to_delayed_work(work),
@@ -2055,7 +2110,8 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 	dcp->v27_idle_in_flight = true;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 
-	if (!iomfb_v27_idle_surface_span(&surf, &needed))
+	if (!iomfb_v27_idle_build_linear_surface(&surf, &surf) ||
+	    !iomfb_v27_idle_surface_span(&surf, &needed))
 		goto err_unlock_flag;
 
 	/*
@@ -2704,7 +2760,7 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 		   (READ_ONCE(dcp->mode_state.valid) ||
 		    !dcp_has_mode(dcp, &crtc->state->mode))) {
 		ret = 0;
-	} else if (dcp_t6040_relinks() && crtc && crtc->state && crtc->state->active &&
+	} else if (dcp_t6040_relinks(dcp) && crtc && crtc->state && crtc->state->active &&
 		   !dcp_mode_settable(dcp, dcp_crtc_phys_mode(crtc->state)) &&
 		   !dcp_typec_follows_crtc(dcp)) {
 		/*
@@ -3191,8 +3247,12 @@ void dcp_hotplug(struct work_struct *work)
 	 * mode list: the plug that follows reads that list, so a link recovery
 	 * pending for the old one would only take the new link down.
 	 */
-	if (!READ_ONCE(connector->connected) && dcp_t6040_relinks())
+	if (!READ_ONCE(connector->connected) && dcp_t6040_relinks(dcp))
 		cancel_delayed_work(&dcp->link_recovery_wq);
+
+	/* An unplugged sink ends its HDCP session; a new link brings another. */
+	if (!READ_ONCE(connector->connected))
+		dcp_hdcp_link_changed(dcp);
 
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
 		if (READ_ONCE(connector->dcp) == pdev)

@@ -686,6 +686,7 @@ static const struct apple_smc_wake_reason *apple_smc_dt_wake_reasons(struct devi
 }
 
 static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *name);
+static bool apple_smc_radio_wake_relay(const struct apple_smc *smc);
 
 /* The wake reasons, alone in a wake record, that the board takes as a dark wake. */
 static u64 apple_smc_dt_dark_wakes(struct apple_smc *smc)
@@ -749,6 +750,8 @@ static void apple_smc_sleep_pmvc_report(struct apple_smc *smc)
 }
 
 static atomic64_t apple_smc_bind_gen;
+static int apple_smc_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
+static void apple_smc_unregister_pm_notifier(void *data);
 
 static bool apple_smc_saved_late_notice(const struct device_node *np)
 {
@@ -789,6 +792,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 	if (!smc)
 		return -ENOMEM;
 	smc->wake_reasons = apple_smc_dt_wake_reasons(dev);
+	smc->wake_reasons_described = !!smc->wake_reasons;
 	if (!smc->wake_reasons)
 		smc->wake_reasons = of_device_is_compatible(dev->of_node, "apple,t8132-smc") ?
 				    apple_smc_t8132_wake_reasons : apple_smc_t8140_wake_reasons;
@@ -802,8 +806,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 	smc->saved_enabled = (apple_t6050_sleep_described() &&
 		of_device_is_compatible(dev->of_node, "apple,t6050-smc")) ||
 		apple_sleep_smc_policy_described();
-	if (smc->saved_enabled)
-		smc->dark_wake_mask = apple_smc_dt_dark_wakes(smc);
+	smc->dark_wake_mask = apple_smc_dt_dark_wakes(smc);
 	/*
 	 * A late notice (apple,sleep-late-notice) needs the bounded, IRQ-independent
 	 * transport too: the SMC hears last, after SEP and the other coprocessors stopped.
@@ -891,6 +894,14 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	apple_smc_probe_wktp(smc);
 
+	smc->pm_nb.notifier_call = apple_smc_pm_notify;
+	ret = register_pm_notifier(&smc->pm_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, apple_smc_unregister_pm_notifier, smc);
+	if (ret)
+		return ret;
+
 	described = of_device_is_compatible(dev->of_node, "apple,t6050-smc") ||
 		    of_device_is_compatible(dev->of_node, "apple,t8152-smc");
 	if (described)
@@ -906,11 +917,14 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	ret = apple_smc_add_described_devices(smc, apple_smc_described_devs,
 					      ARRAY_SIZE(apple_smc_described_devs));
-	if (ret || !described)
+	if (!ret && described)
+		ret = apple_smc_add_described_devices(smc, apple_smc_t6050_described_devs,
+						      ARRAY_SIZE(apple_smc_t6050_described_devs));
+	if (ret)
 		return ret;
-
-	return apple_smc_add_described_devices(smc, apple_smc_t6050_described_devs,
-					       ARRAY_SIZE(apple_smc_t6050_described_devs));
+	/* The SMC relays the radios' wake in a firmware sleep: apple_sleep_radio_wake_relayed() */
+	apple_sleep_set_radio_wake_relay(apple_smc_radio_wake_relay(smc));
+	return 0;
 }
 
 static const struct of_device_id apple_smc_of_match[] = {
@@ -1276,6 +1290,16 @@ static int apple_smc_wake_reason_bit(const struct apple_smc *smc, const char *na
 	return -1;
 }
 
+/*
+ * The SMC relays the radios' wake when the board's own table (apple,wake-reason-names)
+ * names wifibt. A built-in fallback table only numbers the bits for the log: it says
+ * nothing about this board's radio.
+ */
+static bool apple_smc_radio_wake_relay(const struct apple_smc *smc)
+{
+	return smc->wake_reasons_described && apple_smc_wake_reason_bit(smc, "wifibt") >= 0;
+}
+
 static bool apple_smc_wake_reason_set(const struct apple_smc *smc,
 				      u64 record, const char *name)
 {
@@ -1288,6 +1312,9 @@ static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 {
 	return apple_rtkit_rx_irq(smc->rtk);
 }
+
+#define SMC_DARK_WAKES_MAX		128
+#define SMC_RADIO_DARK_WAKES_MAX	8
 
 /*
  * Tell the sleep driver where the lid is now, for the display. Woken for the lid alone,
@@ -1317,8 +1344,13 @@ static void apple_smc_lid_wake(struct apple_smc *smc)
 	if (!lid_alone)
 		return;
 	dev_info(smc->dev, "woken for the lid, which is %s\n", lid ? "closed" : "open");
-	if (lid)
-		apple_sleep_lid_closed_wake(apple_smc_wake_irq(smc));
+	if (lid) {
+		if (smc->dark_wakes >= SMC_DARK_WAKES_MAX)
+			dev_warn(smc->dev, "woken for the lid closed, %u dark wakes in a row: a full wake\n",
+				 smc->dark_wakes);
+		else
+			apple_sleep_lid_closed_wake(apple_smc_wake_irq(smc));
+	}
 }
 
 /* Only what a cable pulled and plugged back reports: what the debug link's cut makes. */
@@ -1360,9 +1392,6 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
  * ones in a row. The alarm the sleep was admitted with stays armed: the sleep controller checks it
  * at every entry, and an entry too close to it is refused, which ends the dark wakes with a full one.
  */
-#define SMC_DARK_WAKES_MAX		128
-#define SMC_RADIO_DARK_WAKES_MAX	8
-
 static void apple_smc_dark_wake(struct apple_smc *smc)
 {
 	int radio = apple_smc_wake_reason_bit(smc, "wifibt");
@@ -1376,6 +1405,9 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 		smc->dark_wakes++;
 		return;
 	}
+	/* Without a sleep policy, honor the sleep driver's PMGR SMC-only classification. */
+	if (!smc->sleep_policy && !apple_sleep_wake_smc_only())
+		return;
 	/* One reason alone, and one the board names */
 	if (!smc->wake_record || !is_power_of_2(smc->wake_record) ||
 	    !(smc->wake_record & smc->dark_wake_mask))
@@ -1455,16 +1487,20 @@ static void apple_smc_sleep_wake(struct apple_smc *smc, bool woken)
 	}
 	smc->sleep_warned = false;
 	apple_smc_lid_wake(smc);
-	if (apple_smc_port_reasons_only(smc, smc->wake_record))
-		apple_sleep_port_wake(apple_sleep_lid_closed_at_wake() > 0,
-				      apple_smc_wake_irq(smc));
-	/* With a sleep policy (the J714s), the record is named, the lid read, a port or the radio alone dark. */
-	if (smc->sleep_policy) {
-		apple_smc_dark_wake(smc);
-		return;
+	if (apple_smc_port_reasons_only(smc, smc->wake_record) &&
+	    apple_sleep_lid_closed_at_wake() > 0) {
+		if (smc->dark_wakes >= SMC_DARK_WAKES_MAX)
+			dev_warn(smc->dev, "woken for a port with the lid closed, %u dark wakes in a row: a full wake\n",
+				 smc->dark_wakes);
+		else
+			apple_sleep_port_wake(true, apple_smc_wake_irq(smc));
 	}
-	if (apple_smc_port_reasons_only(smc, smc->wake_record))
+	if (!smc->sleep_policy && !pm_dark_wake() && smc->dark_wakes < SMC_DARK_WAKES_MAX &&
+	    apple_smc_port_reasons_only(smc, smc->wake_record))
 		apple_sleep_debug_link_cut_wake(apple_smc_wake_irq(smc));
+	apple_smc_dark_wake(smc);
+	if (smc->sleep_policy)
+		return;
 	/* A dark wake sleeps again, and its commit writes the key anyway. */
 	if (!pm_dark_wake())
 		apple_smc_wake_full(smc);
@@ -2095,12 +2131,59 @@ static void apple_smc_complete(struct device *dev)
 		smc->sleep_warned = false;
 	}
 	smc->sleep_policy = NULL;
-	if (smc->has_wktp && !pm_dark_wake()) {
+	if (smc->has_wktp) {
+		if (pm_dark_wake()) {
+			smc->wktp_dark_pending = true;
+		} else {
+			smc->wktp_dark_pending = false;
+			smc->wake_silent = false;
+			apple_smc_write_full_wake(smc);
+		}
+	}
+	/* A commit the SMC refused, or dark wakes that ended in a refusal. */
+	if (!pm_dark_wake())
+		apple_smc_wake_full(smc);
+}
+
+/*
+ * If dark-wake re-entry aborts in an earlier device's ->prepare(), SMC does
+ * not receive a second ->complete() once the PM core clears dark wake and
+ * fires PM_POST_SUSPEND. Unwind any deferred WKTP restore and dark-wake
+ * counters here.
+ */
+static void apple_smc_pm_post_suspend(struct apple_smc *smc)
+{
+	if (pm_dark_wake())
+		return;
+
+	smc->dark_wakes = 0;
+	smc->radio_dark_wakes = 0;
+
+	if (smc->saved_enabled && (smc->saved_recovery || smc->saved_fault))
+		return;
+
+	if (smc->wktp_dark_pending) {
+		smc->wktp_dark_pending = false;
 		smc->wake_silent = false;
 		apple_smc_write_full_wake(smc);
 	}
-	/* A commit the SMC refused, or dark wakes that ended in a refusal. */
 	apple_smc_wake_full(smc);
+}
+
+static int apple_smc_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_smc *smc = container_of(nb, struct apple_smc, pm_nb);
+
+	if (action == PM_POST_SUSPEND)
+		apple_smc_pm_post_suspend(smc);
+	return NOTIFY_DONE;
+}
+
+static void apple_smc_unregister_pm_notifier(void *data)
+{
+	struct apple_smc *smc = data;
+
+	unregister_pm_notifier(&smc->pm_nb);
 }
 
 /*
@@ -2232,6 +2315,7 @@ static void apple_smc_remove(struct platform_device *pdev)
 	 * before this can run, and unregister excludes future scope setup.
 	 */
 	apple_sleep_smc_unregister(&pdev->dev);
+	apple_sleep_set_radio_wake_relay(false);
 }
 
 static struct platform_driver apple_smc_driver = {

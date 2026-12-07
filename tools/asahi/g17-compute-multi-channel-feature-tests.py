@@ -117,6 +117,7 @@ def build(mutation=None):
         re.search(r'const MULTI_PAIRS: u8 = [^;]+;', pairs).group(0),
         re.search(r'static PAIRS: AtomicU8 = AtomicU8::new\(\d+\);', pairs).group(0),
         re.search(r'static COMPUTE_CHANNELS: AtomicU8 = AtomicU8::new\(\d+\);', pairs).group(0),
+        item(pairs, 'pub(crate) const fn pairs_for_clusters('),
         item(pairs, 'pub(crate) fn select_board('),
         item(pairs, 'pub(crate) fn per_owner('),
         item(pairs, 'pub(crate) fn compute_channels_per_owner('),
