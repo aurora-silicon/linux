@@ -789,9 +789,14 @@
  * GPIO gP0f with output template 0x00800000, from the function-enable
  * property of /arm-io/aop-spmi1/stockholm-spmi/stockholm across all
  * T8103 boards, matching T600x and T8112-J413.
+ *
+ * gP0d is the radio's REG_ON (the Wi-Fi port's PWREN), written as
+ * /amfm function-reg_on describes it in the J313 ADT, pKW4('gP0d',
+ * 0x800000). A plain output command leaves the radio unpowered through a
+ * deep sleep.
  */
 &smc_gpio {
-	apple,output-templates = <0xf 0x00800000>;
+	apple,output-templates = <0xd 0x00800000>, <0xf 0x00800000>;
 };
 
 &aop_spmi1 {
