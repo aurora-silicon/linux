@@ -7398,10 +7398,20 @@ static bool dcp_v27_sleep_transport_supported(struct apple_dcp *dcp)
  * Firmware 27, if firmware-compat @compat_str has a 27.x method table with an
  * ID for every method the driver calls: the firmware panics on an unknown tag.
  */
+/* The firmware 27 method variant of @dev's match data; the common one for an unbound device. */
+static enum dcp_v27_variant dcp_v27_variant(struct device *dev)
+{
+	const struct apple_dcp_hw_data *hw =
+		dev->driver ? of_device_get_match_data(dev) : NULL;
+
+	return hw ? hw->v27_variant : DCP_V27_VARIANT_COMMON;
+}
+
 static enum dcp_firmware_version dcp_v27_method_table(struct device *dev,
 							const char *compat_str)
 {
-	const struct dcp_method_entry *methods = iomfb_v27_methods(compat_str);
+	const struct dcp_method_entry *methods =
+		iomfb_v27_variant_methods(compat_str, dcp_v27_variant(dev));
 	unsigned int num_missing;
 	const char *missing;
 
@@ -7562,6 +7572,17 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		dev_info(dev, "T8132 display processor left alone without an M4 handoff\n");
 		return DCP_FIRMWARE_UNKNOWN;
 	}
+
+	/*
+	 * A processor whose match data names its firmware 27 method variant
+	 * (H17P: T8140) keeps its pinned interface for the firmware it was
+	 * written for, and runs firmware 27 with the variant's table on a 27 or
+	 * later build: the pinned interface makes that firmware panic, as on
+	 * T8142 above. A 27 build without a table for the variant is refused.
+	 */
+	if (hw->v27_variant != DCP_V27_VARIANT_COMMON &&
+	    dcp_firmware_27(dev, &version))
+		return version;
 
 	/*
 	 * SoCs introduced with M4 or H17-generation firmware pin their
@@ -9576,7 +9597,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 
 		/* Checked by dcp_check_firmware_version(). */
 		dcp_read_fw_version(dev, "apple,firmware-compat", compat_str);
-		dcp->v27_methods = iomfb_v27_methods(compat_str);
+		/* dcp->hw is filled in later; the variant is the match data's. */
+		dcp->v27_methods = iomfb_v27_variant_methods(compat_str,
+							     hw->v27_variant);
 		if (dcp->v27_j714s) {
 			const struct dcp_method_entry *own =
 				iomfb_v27_methods_j714s(dev, dcp->v27_methods);
@@ -14806,6 +14829,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8140 = {
 	.num_dptx_ports = 0,
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_H17P,
+	.v27_variant = DCP_V27_VARIANT_H17P,
 	.firmware_clock = &t8140_firmware_clock,
 	.firmware_display_windows = 5,
 	.firmware_scratch = 0x20000,
