@@ -1345,7 +1345,8 @@ extern "C" {
         ctx: *mut core::ffi::c_void,
     ) -> *mut core::ffi::c_void;
     fn asahi_g17_rt_events_queue(rt: *mut core::ffi::c_void);
-    fn asahi_g17_rt_events_destroy(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn asahi_g17_rt_events_stop(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn asahi_g17_rt_events_free(rt: *mut core::ffi::c_void);
 }
 
 extern "C" fn rt_events_thunk(ctx: *mut core::ffi::c_void) {
@@ -1895,7 +1896,7 @@ impl Shared {
         }
         let rt = self.rt_events.load(Ordering::Acquire);
         if !rt.is_null() {
-            // SAFETY: `rt` remains valid until shutdown destroys the worker after disabling IRQs.
+            // SAFETY: `rt` stays allocated until `Drop for Shared` runs; `stop` serializes queueing under its spinlock.
             unsafe { asahi_g17_rt_events_queue(rt) };
             return;
         }
@@ -1908,6 +1909,19 @@ impl Shared {
             }
             _ => self.events.enqueue::<Arc<Shared>, EVENT_WORK>(self.clone()),
         };
+    }
+
+    fn stop_rt_events(&self) {
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` stays allocated until `Drop for Shared`; `stop` marks it stopping
+            // under its spinlock and synchronously destroys the worker before returning the
+            // held `Arc<Shared>` pointer at most once.
+            let raw = unsafe { asahi_g17_rt_events_stop(rt) };
+            if !raw.is_null() {
+                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
+            }
+        }
     }
 
     /// The queue for the schedulers' timeout work, which signals the fences of timed-out jobs.
@@ -2410,18 +2424,6 @@ impl Gpu {
             }),
             GFP_KERNEL,
         )?;
-        if m5 && submits {
-            let raw = Arc::into_raw(shared.clone()).cast_mut().cast();
-            // SAFETY: `raw` is a valid Arc<Shared> reference released on destroy.
-            let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
-            if rt.is_null() {
-                // SAFETY: Creation failed so nobody owns `raw`.
-                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
-            } else {
-                shared.rt_events.store(rt, Ordering::Release);
-            }
-        }
-
         let directory = kernel::debugfs::Dir::new(c"aurora-g17");
         let capacity = KBox::pin_init(
             directory.read_only_file(c"capacity", capacity::View(shared.clone())),
@@ -2475,6 +2477,17 @@ impl Gpu {
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
         *gpu.shared.state.lock() = Some(firmware);
+        if m5 && submits {
+            let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
+            // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
+            let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
+            if rt.is_null() {
+                // SAFETY: Creation failed so nobody owns `raw`.
+                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
+            } else {
+                gpu.shared.rt_events.store(rt, Ordering::Release);
+            }
+        }
         register_effort_target(&gpu.shared);
         gpu.shared.queue_events();
         Ok(gpu)
@@ -3128,6 +3141,7 @@ impl Gpu {
         self.shared.disable_work(&self.shared.grow);
         self.shared.disable_work(&self.shared.reclaim_work);
         self.shared.disable_work(&self.shared.work);
+        self.shared.stop_rt_events();
         self.shared.disable_work(&self.shared.feed_work);
         self.shared.feed.shutdown();
         self.shared.drain_reclaims();
@@ -3454,17 +3468,19 @@ fn scheduling_policy(priority: u32) -> Result<fw::queue::Policy> {
     }
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let rt = self.rt_events.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !rt.is_null() {
+            // SAFETY: No other `Arc<Shared>` exists while `Drop for Shared` runs; freeing
+            // the control struct here cannot race any `queue_event_records()` caller.
+            unsafe { asahi_g17_rt_events_free(rt) };
+        }
+    }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         self.shutdown();
-        let rt = self.shared.rt_events.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !rt.is_null() {
-            // SAFETY: `rt` was created with `Arc::into_raw(shared.clone())`; destroying the
-            // worker stops the kthread synchronously before dropping the held Arc.
-            let raw = unsafe { asahi_g17_rt_events_destroy(rt) };
-            if !raw.is_null() {
-                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
-            }
-        }
     }
 }
