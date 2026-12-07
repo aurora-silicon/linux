@@ -2754,10 +2754,13 @@ static int apple_rtkit_wait_ms(struct apple_rtkit *rtk, struct completion *c, un
 	if (!rtk->sync_syslog_ack && !rtk->poll_waits) {
 		if (!ms)
 			return apple_rtkit_wait_for_completion(rtk, c);
+		timeout = jiffies + msecs_to_jiffies(ms);
 		t = apple_rtkit_wait_timeout(rtk, c, msecs_to_jiffies(ms));
 		if (t < 0)
 			return t;
-		return t ? 0 : -ETIME;
+		if (!t || time_after(jiffies, timeout))
+			return -ETIME;
+		return 0;
 	}
 
 	timeout = jiffies + (ms ? msecs_to_jiffies(ms) : apple_rtkit_handshake_jiffies(rtk));
@@ -2776,8 +2779,11 @@ static int apple_rtkit_wait_ms(struct apple_rtkit *rtk, struct completion *c, un
 		t = apple_rtkit_wait_timeout(rtk, c, slice);
 		if (t < 0)
 			return t;
-		if (t > 0)
+		if (t > 0) {
+			if (ms && time_after(jiffies, timeout))
+				return -ETIME;
 			return 0;
+		}
 	} while (ms || time_before(jiffies, timeout));
 
 	/* Completed after the last wait, before the deadline check. */
