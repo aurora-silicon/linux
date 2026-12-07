@@ -7,18 +7,20 @@
 use crate::{
     alloc::flags::*,
     bindings,
-    error::{code::{EINVAL, EOVERFLOW}, to_result, Result},
-    sync::{new_mutex, Arc, Mutex, UniqueArc},
+    error::{code::{EBUSY, EINVAL, EOVERFLOW}, to_result, Result},
+    sync::{new_mutex, Arc, Mutex, MutexGuard, UniqueArc},
     types::Opaque,
 };
 
 use crate::init::InPlaceInit;
-use crate::prelude::KBox;
+use crate::prelude::{KBox, KVec};
 
 use core::{
+    cell::RefCell,
     marker::{PhantomData, PhantomPinned},
     ops::{Deref, Range},
     pin::Pin,
+    ptr::NonNull,
 };
 
 /// Type alias representing a DRM MM node.
@@ -40,7 +42,8 @@ struct MmInner<A: AllocInner<T>, T>(Opaque<bindings::drm_mm>, A, PhantomData<T>)
 
 /// Represents a single allocated node in the MM allocator
 pub struct NodeData<A: AllocInner<T>, T> {
-    node: bindings::drm_mm_node,
+    /// Changed by the allocator under its lock, also while borrowed (an eviction [`Scan`]).
+    node: Opaque<bindings::drm_mm_node>,
     mm: Arc<Mutex<MmInner<A, T>>>,
     valid: bool,
     /// A drm_mm_node needs to be pinned because nodes reference each other in a linked list.
@@ -100,17 +103,20 @@ impl<A: AllocInner<T>, T> InnerRef<A, T> {
 impl<A: AllocInner<T>, T> NodeData<A, T> {
     /// Returns the color of the node (an opaque value)
     pub fn color(&self) -> usize {
-        self.node.color as usize
+        // SAFETY: The node is valid; its color only changes with exclusive access.
+        unsafe { (*self.node.get()).color as usize }
     }
 
     /// Returns the start address of the node
     pub fn start(&self) -> u64 {
-        self.node.start
+        // SAFETY: The node is valid; its start only changes with exclusive access.
+        unsafe { (*self.node.get()).start }
     }
 
     /// Returns the size of the node in bytes
     pub fn size(&self) -> u64 {
-        self.node.size
+        // SAFETY: The node is valid; its size only changes with exclusive access.
+        unsafe { (*self.node.get()).size }
     }
 
     /// Operate on the user `AllocInner<T>` implementation associated with this node's allocator.
@@ -147,13 +153,13 @@ impl<T> NodeData<(), T> {
     /// copied. Allocation precedes mutation, and both new reservations become
     /// visible under the same allocator mutex.
     pub fn split_tail(self: Pin<&mut Self>, size: u64, inner: T) -> Result<Node<(), T>> {
-        if !self.valid || size == 0 || size >= self.node.size {
+        if !self.valid || size == 0 || size >= self.size() {
             return Err(EINVAL);
         }
         let mut tail = KBox::new(
             NodeData {
-                // SAFETY: The native node starts empty before reservation.
-                node: unsafe { core::mem::zeroed() },
+                // The native node starts empty before reservation.
+                node: Opaque::zeroed(),
                 mm: self.mm.clone(), valid: false, _pin: PhantomPinned, inner,
             },
             GFP_KERNEL,
@@ -164,26 +170,27 @@ impl<T> NodeData<(), T> {
         let guard = front.mm.lock();
         // SAFETY: The allocator is initialized and protected by guard.
         if unsafe { (*guard.0.get()).color_adjust.is_some() } { return Err(EINVAL); }
-        let old_size = front.node.size;
-        tail.node.start = front.node.start + old_size - size;
-        tail.node.size = size;
-        tail.node.color = front.node.color;
+        let (front_node, tail_node) = (front.node.get(), tail.node.get());
         // SAFETY: Both node allocations remain at fixed addresses. The
         // smaller front and adjacent tail partition the original reservation.
         unsafe {
-            bindings::drm_mm_remove_node(&mut front.node);
-            front.node.size = old_size - size;
-            let first = bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node);
+            let old_size = (*front_node).size;
+            (*tail_node).start = (*front_node).start + old_size - size;
+            (*tail_node).size = size;
+            (*tail_node).color = (*front_node).color;
+            bindings::drm_mm_remove_node(front_node);
+            (*front_node).size = old_size - size;
+            let first = bindings::drm_mm_reserve_node(guard.0.get(), front_node);
             if first != 0 {
-                front.node.size = old_size;
-                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node), 0);
+                (*front_node).size = old_size;
+                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), front_node), 0);
                 return to_result(first).map(|_| unreachable!());
             }
-            let second = bindings::drm_mm_reserve_node(guard.0.get(), &mut tail.node);
+            let second = bindings::drm_mm_reserve_node(guard.0.get(), tail_node);
             if second != 0 {
-                bindings::drm_mm_remove_node(&mut front.node);
-                front.node.size = old_size;
-                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node), 0);
+                bindings::drm_mm_remove_node(front_node);
+                (*front_node).size = old_size;
+                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), front_node), 0);
                 return to_result(second).map(|_| unreachable!());
             }
         }
@@ -196,11 +203,11 @@ impl<T> NodeData<(), T> {
     /// Errors leave both reservations unchanged.
     pub fn rejoin_tail(self: Pin<&mut Self>, tail: Pin<&mut Self>) -> Result {
         if !self.valid || !tail.valid || !core::ptr::eq(&*self.mm, &*tail.mm)
-            || self.node.start.checked_add(self.node.size) != Some(tail.node.start)
-            || self.node.color != tail.node.color {
+            || self.start().checked_add(self.size()) != Some(tail.start())
+            || self.color() != tail.color() {
             return Err(EINVAL);
         }
-        let combined = self.node.size.checked_add(tail.node.size).ok_or(EOVERFLOW)?;
+        let combined = self.size().checked_add(tail.size()).ok_or(EOVERFLOW)?;
         // SAFETY: Exclusive pinned access permits field mutation, not moving
         // the linked native nodes. The mutex excludes every other MM operation.
         let front = unsafe { self.get_unchecked_mut() };
@@ -208,18 +215,19 @@ impl<T> NodeData<(), T> {
         let guard = front.mm.lock();
         // SAFETY: The allocator remains initialized and locked.
         if unsafe { (*guard.0.get()).color_adjust.is_some() } { return Err(EINVAL); }
-        let old_size = front.node.size;
+        let (front_node, tail_node) = (front.node.get(), tail.node.get());
         // SAFETY: The two adjacent reservations cover exactly combined bytes.
         // No other node can enter the temporary hole while the mutex is held.
         unsafe {
-            bindings::drm_mm_remove_node(&mut tail.node);
-            bindings::drm_mm_remove_node(&mut front.node);
-            front.node.size = combined;
-            let result = bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node);
+            let old_size = (*front_node).size;
+            bindings::drm_mm_remove_node(tail_node);
+            bindings::drm_mm_remove_node(front_node);
+            (*front_node).size = combined;
+            let result = bindings::drm_mm_reserve_node(guard.0.get(), front_node);
             if result != 0 {
-                front.node.size = old_size;
-                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), &mut front.node), 0);
-                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), &mut tail.node), 0);
+                (*front_node).size = old_size;
+                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), front_node), 0);
+                assert_eq!(bindings::drm_mm_reserve_node(guard.0.get(), tail_node), 0);
                 return to_result(result);
             }
         }
@@ -238,7 +246,7 @@ impl<A: AllocInner<T>, T> Drop for NodeData<A, T> {
                 .1
                 .drop_object(self.start(), self.size(), self.color(), &mut self.inner);
             // SAFETY: The MM lock is still taken, so we can safely remove the node.
-            unsafe { bindings::drm_mm_remove_node(&mut self.node) };
+            unsafe { bindings::drm_mm_remove_node(self.node.get()) };
         }
     }
 }
@@ -348,8 +356,8 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
     ) -> Result<Node<A, T>> {
         let mut mm_node = KBox::new(
             NodeData {
-                // SAFETY: This C struct should be zero-initialized.
-                node: unsafe { core::mem::zeroed() },
+                // This C struct should be zero-initialized.
+                node: Opaque::zeroed(),
                 valid: false,
                 inner: node,
                 mm: self.mm.clone(),
@@ -363,7 +371,7 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
         to_result(unsafe {
             bindings::drm_mm_insert_node_in_range(
                 guard.0.get(),
-                &mut mm_node.node,
+                mm_node.node.get(),
                 size,
                 alignment,
                 color,
@@ -390,8 +398,8 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
     ) -> Result<Node<A, T>> {
         let mut mm_node = KBox::new(
             NodeData {
-                // SAFETY: This C struct should be zero-initialized.
-                node: unsafe { core::mem::zeroed() },
+                // This C struct should be zero-initialized.
+                node: Opaque::zeroed(),
                 valid: false,
                 inner: node,
                 mm: self.mm.clone(),
@@ -400,13 +408,17 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
             GFP_KERNEL,
         )?;
 
-        mm_node.node.start = start;
-        mm_node.node.size = size;
-        mm_node.node.color = color as crate::ffi::c_ulong;
+        let raw = mm_node.node.get();
+        // SAFETY: The node is not in any allocator yet: nothing else accesses it.
+        unsafe {
+            (*raw).start = start;
+            (*raw).size = size;
+            (*raw).color = color as crate::ffi::c_ulong;
+        }
 
         let guard = self.mm.lock();
         // SAFETY: We hold the lock and all pointers are valid.
-        to_result(unsafe { bindings::drm_mm_reserve_node(guard.0.get(), &mut mm_node.node) })?;
+        to_result(unsafe { bindings::drm_mm_reserve_node(guard.0.get(), raw) })?;
 
         mm_node.valid = true;
 
@@ -417,6 +429,136 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
     pub fn with_inner<RetVal>(&self, cb: impl FnOnce(&mut A) -> RetVal) -> RetVal {
         let mut guard = self.mm.lock();
         cb(&mut guard.1)
+    }
+
+    /// Starts an eviction scan for a hole of `size` bytes in `range`, placed as
+    /// [`Self::insert_node_in_range`] would place it with `alignment`, `color` and `mode`
+    /// ([`Scan`]). The allocator stays locked until the scan is dropped.
+    ///
+    /// EINVAL for a size that does not fit `range`, or for an allocator with `color_adjust`.
+    pub fn scan(
+        &self,
+        size: u64,
+        alignment: u64,
+        color: usize,
+        range: Range<u64>,
+        mode: InsertMode,
+    ) -> Result<Scan<'_, A, T>> {
+        if size == 0 || range.start >= range.end || size > range.end - range.start {
+            return Err(EINVAL);
+        }
+        let guard = self.mm.lock();
+        // SAFETY: The allocator is initialized and locked.
+        if unsafe { (*guard.0.get()).color_adjust.is_some() } {
+            return Err(EINVAL);
+        }
+        let scan = Opaque::<bindings::drm_mm_scan>::zeroed();
+        // SAFETY: The allocator is initialized and locked, and no scan is active on it: every
+        // [`Scan`] takes its blocks back out before it unlocks.
+        unsafe {
+            bindings::drm_mm_scan_init_with_range(
+                scan.get(),
+                guard.0.get(),
+                size,
+                alignment,
+                color as crate::ffi::c_ulong,
+                range.start,
+                range.end,
+                mode as u32,
+            )
+        };
+        Ok(Scan { guard, scan, blocks: RefCell::new(KVec::new()) })
+    }
+}
+
+/// An eviction scan of an [`Allocator`] ([`Allocator::scan`]): which allocated nodes to remove,
+/// taken in the caller's order (least recently used first, as a rule), so that a hole fits.
+///
+/// The caller lists the nodes ([`Scan::nodes`]), adds those it may remove ([`Scan::add`]) until
+/// one reports a hole, then [`Scan::finish`] names the added nodes the hole overlaps. The allocator
+/// is locked for the scan's life, so no node is inserted or removed meanwhile, and every added node
+/// is taken back out of the scan, latest first, before the lock is released (also when the scan is
+/// dropped unfinished). Removing the named nodes and then inserting with [`InsertMode::Evict`]
+/// places the new node in that hole.
+pub struct Scan<'a, A: AllocInner<T>, T> {
+    guard: MutexGuard<'a, MmInner<A, T>>,
+    scan: Opaque<bindings::drm_mm_scan>,
+    /// Added nodes, in order.
+    blocks: RefCell<KVec<NonNull<NodeData<A, T>>>>,
+}
+
+impl<A: AllocInner<T>, T> Scan<'_, A, T> {
+    /// The allocator's nodes in address order, listed before any is added (EBUSY after: an
+    /// added node leaves the allocator's list until the scan takes it back).
+    pub fn nodes(&self) -> Result<KVec<&NodeData<A, T>>> {
+        if !self.blocks.borrow().is_empty() {
+            return Err(EBUSY);
+        }
+        let mut nodes = KVec::new();
+        // SAFETY: The allocator is initialized and locked: its node list does not change.
+        let head = unsafe { &raw mut (*self.guard.0.get()).head_node.node_list };
+        // SAFETY: `head` is a valid list head.
+        let mut entry = unsafe { (*head).next };
+        while entry != head {
+            // SAFETY: Every entry of the list is the `node_list` of a node in this allocator, and
+            // every such node is the `node` of a `NodeData<A, T>`: only this binding inserts into
+            // it. The lock keeps them allocated while the scan lives.
+            let data = unsafe {
+                let node = crate::container_of!(entry, bindings::drm_mm_node, node_list);
+                &*crate::container_of!(node.cast::<Opaque<bindings::drm_mm_node>>(), NodeData<A, T>, node)
+            };
+            nodes.push(data, GFP_KERNEL)?;
+            // SAFETY: `entry` is a valid list entry.
+            entry = unsafe { (*entry).next };
+        }
+        Ok(nodes)
+    }
+
+    /// Adds `node` to the nodes the hole may take: whether removing all added so far makes room.
+    /// EINVAL for a node of another allocator or one already added.
+    pub fn add(&self, node: &NodeData<A, T>) -> Result<bool> {
+        let raw = node.node.get();
+        // SAFETY: The node is valid; under the allocator lock its fields are stable.
+        let (mm, flags) = unsafe { ((*raw).mm, (*raw).flags) };
+        if !node.valid
+            || mm != self.guard.0.get()
+            || flags & (1 << bindings::DRM_MM_NODE_SCANNED_BIT) != 0
+        {
+            return Err(EINVAL);
+        }
+        let mut blocks = self.blocks.borrow_mut();
+        blocks.reserve(1, GFP_KERNEL)?;
+        // SAFETY: The scan and the node belong to this locked allocator, and the node is
+        // allocated and not added yet.
+        let found = unsafe { bindings::drm_mm_scan_add_block(self.scan.get(), raw) };
+        if blocks.push_within_capacity(NonNull::from(node)).is_err() {
+            unreachable!();
+        }
+        Ok(found)
+    }
+
+    /// Takes every added node back out of the scan, latest first, and calls `evict` for each the
+    /// hole overlaps: none if no hole was found.
+    pub fn finish(self, mut evict: impl FnMut(&NodeData<A, T>)) {
+        self.unwind(&mut evict);
+    }
+
+    fn unwind(&self, evict: &mut dyn FnMut(&NodeData<A, T>)) {
+        let mut blocks = self.blocks.borrow_mut();
+        while let Some(node) = blocks.pop() {
+            // SAFETY: Added nodes stay allocated while the allocator is locked.
+            let node = unsafe { node.as_ref() };
+            // SAFETY: Nodes are taken back in the reverse order of `add`.
+            if unsafe { bindings::drm_mm_scan_remove_block(self.scan.get(), node.node.get()) } {
+                evict(node);
+            }
+        }
+    }
+}
+
+impl<A: AllocInner<T>, T> Drop for Scan<'_, A, T> {
+    fn drop(&mut self) {
+        self.unwind(&mut |_| {});
     }
 }
 
@@ -432,3 +574,85 @@ impl<A: AllocInner<T>, T> Drop for MmInner<A, T> {
 
 // SAFETY: MmInner is safely Send if the AllocInner user type is Send.
 unsafe impl<A: Send + AllocInner<T>, T> Send for MmInner<A, T> {}
+
+#[macros::kunit_tests(rust_drm_mm)]
+mod tests {
+    use super::*;
+
+    const K: u64 = 0x1000;
+
+    /// Four 2K nodes, tagged 0 to 3, fill an 8K allocator.
+    fn full() -> Result<(Allocator<(), u32>, KVec<Node<(), u32>>)> {
+        let mut mm = Allocator::new(0, 8 * K, ())?;
+        let mut nodes = KVec::new();
+        for tag in 0..4 {
+            nodes.push(mm.reserve_node(tag, u64::from(tag) * 2 * K, 2 * K, 0)?, GFP_KERNEL)?;
+        }
+        Ok((mm, nodes))
+    }
+
+    fn tags(scan: &Scan<'_, (), u32>) -> Result<KVec<u32>> {
+        let mut tags = KVec::new();
+        for node in scan.nodes()? {
+            tags.push(**node, GFP_KERNEL)?;
+        }
+        Ok(tags)
+    }
+
+    #[test]
+    fn scan_names_the_nodes_a_hole_takes() -> Result {
+        let (mut mm, mut nodes) = full()?;
+        let scan = mm.scan(3 * K, K, 0, 0..8 * K, InsertMode::Evict)?;
+        assert_eq!(&tags(&scan)?[..], &[0, 1, 2, 3]);
+        let listed = scan.nodes()?;
+        // Taken in this order, 3 and then 1 leave 2K holes; 2 joins 1 to 3 for 6K.
+        assert!(!scan.add(listed[3])?);
+        assert!(!scan.add(listed[1])?);
+        assert_eq!(scan.nodes().err(), Some(EBUSY));
+        assert!(scan.add(listed[2])?);
+        assert_eq!(scan.add(listed[2]).err(), Some(EINVAL));
+        drop(listed);
+        let mut evicted = KVec::new();
+        // The hole starts at 2K: it takes 1 and 2, not 3.
+        scan.finish(|node| evicted.push(**node, GFP_KERNEL).unwrap());
+        assert_eq!(&evicted[..], &[2, 1]);
+        // Removing them lets an eviction insert place the node there.
+        drop(nodes.remove(2)?);
+        drop(nodes.remove(1)?);
+        let placed = mm.insert_node_in_range(9, 3 * K, K, 0, 0, 8 * K, InsertMode::Evict)?;
+        assert_eq!(placed.start(), 2 * K);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dropped_scan_leaves_every_node_in_place() -> Result {
+        let (mut mm, _nodes) = full()?;
+        {
+            let scan = mm.scan(2 * K, K, 0, 0..8 * K, InsertMode::Low)?;
+            let listed = scan.nodes()?;
+            assert!(scan.add(listed[0])?);
+        }
+        let scan = mm.scan(2 * K, K, 0, 0..8 * K, InsertMode::Low)?;
+        assert_eq!(&tags(&scan)?[..], &[0, 1, 2, 3]);
+        drop(scan);
+        assert!(mm.insert_node(9, K).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_ranged_scan_takes_only_the_range() -> Result {
+        let (mm, _nodes) = full()?;
+        // A hole of 2K below 8K and above 6K needs node 3 however the others go.
+        let scan = mm.scan(2 * K, K, 0, 6 * K..8 * K, InsertMode::Evict)?;
+        let listed = scan.nodes()?;
+        assert!(!scan.add(listed[0])?);
+        assert!(!scan.add(listed[1])?);
+        assert!(scan.add(listed[3])?);
+        drop(listed);
+        let mut evicted = KVec::new();
+        scan.finish(|node| evicted.push(**node, GFP_KERNEL).unwrap());
+        assert_eq!(&evicted[..], &[3]);
+        assert_eq!(mm.scan(9 * K, K, 0, 0..8 * K, InsertMode::Evict).err(), Some(EINVAL));
+        Ok(())
+    }
+}
