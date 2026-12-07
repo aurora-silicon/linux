@@ -516,8 +516,17 @@
 	apple,camera-indicator-surface = <3>;
 };
 
+/* The SMC's wake reasons (J613 and J615 ADTs, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 11 13 22 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "codec", "charger", "wifibt",
+				  "trackpadkeyboard", "acattach", "acdetach", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
 &sleep {
 	apple,debug-port = <&hpm0>;
+	apple,wake-enable = <155 208>;
 	status = "okay";
 };
 
