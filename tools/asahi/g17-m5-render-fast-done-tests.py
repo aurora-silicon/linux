@@ -163,7 +163,7 @@ def build_harness(mutation=None):
             'firmware.try_fast_observe_render(deferred)?',
             'if render_changed {\n            self.note_changed();\n        }',
             'deferred.finish();',
-            'if fast_done {\n            return Ok(());\n        }',
+            'if fast_done {',
             'self.preparations\n                .wait_drained_until(',
             'firmware.drain_render_deferred(masks, deferred)?;',
             'self.observe_renders(deferred)?;',

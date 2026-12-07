@@ -1338,6 +1338,23 @@ fn ordered_partial_renders_feature(fragment_busy: bool) -> u64 {
     }
 }
 
+
+extern "C" {
+    fn asahi_g17_rt_events_create(
+        cb: extern "C" fn(*mut core::ffi::c_void),
+        ctx: *mut core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
+    fn asahi_g17_rt_events_queue(rt: *mut core::ffi::c_void);
+    fn asahi_g17_rt_events_destroy(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+extern "C" fn rt_events_thunk(ctx: *mut core::ffi::c_void) {
+    // SAFETY: `ctx` is an `Arc::into_raw` of `Shared` kept alive until
+    // `asahi_g17_rt_events_destroy` returns after stopping the worker thread.
+    let shared = core::mem::ManuallyDrop::new(unsafe { Arc::<Shared>::from_raw(ctx.cast()) });
+    shared.run_runtime_events();
+}
+
 /// Event work item ID.
 const EVENT_WORK: u64 = 0;
 /// Short control/retirement polls do not wait behind the longer idle deadline.
@@ -1447,11 +1464,13 @@ struct Shared {
     compute_demand: AtomicU32,
     #[pin]
     work: Work<Shared, EVENT_WORK>,
+    rt_events: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     /// The next event pass runs every housekeeping step: set by every [`Self::queue_events`]
     /// request, not by the firmware's event notification ([`Self::queue_event_records`]).
     housekeeping: AtomicBool,
     /// When an event pass last ran every housekeeping step, in ns.
     housekeeping_ns: AtomicU64,
+    reports_ns: AtomicU64,
     #[pin]
     poll: DelayedWork<Shared, POLL_WORK>,
     /// Active retirement rescan hrtimer, replacing 1-jiffy delayed-work waits while GPU work
@@ -1872,6 +1891,12 @@ impl Shared {
     /// `runtime_event_turn`). Callable from any context.
     fn queue_event_records(self: &Arc<Self>) {
         if !self.submission_enabled {
+            return;
+        }
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` remains valid until shutdown destroys the worker after disabling IRQs.
+            unsafe { asahi_g17_rt_events_queue(rt) };
             return;
         }
         // Here when the submitter shares this CPU's cluster: waking a worker elsewhere would only
@@ -2338,6 +2363,7 @@ impl Gpu {
                 sleep_commit: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 feed,
                 feed_work <- new_work!("g17::Shared::feed_work"),
+                rt_events: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 preparations,
                 channels,
                 progress,
@@ -2348,6 +2374,7 @@ impl Gpu {
                 work <- new_work!("g17::Shared::work"),
                 housekeeping: AtomicBool::new(true),
                 housekeeping_ns: AtomicU64::new(0),
+                reports_ns: AtomicU64::new(0),
                 poll <- new_delayed_work!("g17::Shared::poll"),
                 rescan_stopped: AtomicBool::new(false),
                 rescan_deadline_ns: AtomicU64::new(0),
@@ -2383,6 +2410,17 @@ impl Gpu {
             }),
             GFP_KERNEL,
         )?;
+        if m5 && submits {
+            let raw = Arc::into_raw(shared.clone()).cast_mut().cast();
+            // SAFETY: `raw` is a valid Arc<Shared> reference released on destroy.
+            let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
+            if rt.is_null() {
+                // SAFETY: Creation failed so nobody owns `raw`.
+                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
+            } else {
+                shared.rt_events.store(rt, Ordering::Release);
+            }
+        }
 
         let directory = kernel::debugfs::Dir::new(c"aurora-g17");
         let capacity = KBox::pin_init(
@@ -3419,5 +3457,14 @@ fn scheduling_policy(priority: u32) -> Result<fw::queue::Policy> {
 impl Drop for Gpu {
     fn drop(&mut self) {
         self.shutdown();
+        let rt = self.shared.rt_events.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !rt.is_null() {
+            // SAFETY: `rt` was created with `Arc::into_raw(shared.clone())`; destroying the
+            // worker stops the kthread synchronously before dropping the held Arc.
+            let raw = unsafe { asahi_g17_rt_events_destroy(rt) };
+            if !raw.is_null() {
+                drop(unsafe { Arc::<Shared>::from_raw(raw.cast()) });
+            }
+        }
     }
 }
