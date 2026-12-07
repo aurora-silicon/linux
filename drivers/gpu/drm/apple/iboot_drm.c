@@ -17,6 +17,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/iosys-map.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 
@@ -38,18 +39,11 @@
 #include <drm/drm_vblank.h>
 #include <drm/drm_vblank_helper.h>
 
+#include "av.h"
 #include "dcp-internal.h"
 #include "ibootep.h"
 #include "iomfb_iboot.h"
 #include "t8152_display.h"
-
-/*
- * Swap between the scanout buffers per frame. Off: frames are copied into
- * the buffer on screen, which tears during motion.
- */
-static bool buffered = true;
-module_param_named(iboot_buffered, buffered, bool, 0444);
-MODULE_PARM_DESC(iboot_buffered, "iBoot interface displays: copy each frame into a scanout buffer that is not on screen (default: on)");
 
 DEFINE_DRM_GEM_DMA_FOPS(dcp_iboot_fops);
 
@@ -89,7 +83,19 @@ static const u32 dcp_iboot_formats[] = {
 
 static int iboot_refresh(const struct iboot_timing_mode *t)
 {
-	return (le32_to_cpu(t->fps) + 0x8000) >> 16;
+	return ((u64)le32_to_cpu(t->fps) + 0x8000ULL) >> 16;
+}
+
+static bool iboot_scanout_fits(const struct dcp_iboot *ib, u32 width, u32 height)
+{
+	u64 pitch = ALIGN((u64)width * 4, 64);
+	u64 size;
+
+	if (!width || !height)
+		return false;
+	if (pitch > U32_MAX || check_mul_overflow(pitch, (u64)height, &size))
+		return false;
+	return size <= ib->scan[0].size;
 }
 
 /*
@@ -100,6 +106,9 @@ static int iboot_refresh(const struct iboot_timing_mode *t)
 static bool iboot_mode_fits(struct dcp_iboot *ib, const struct iboot_timing_mode *t)
 {
 	const struct t8152_phy_ops *phy = ib->disp.phy;
+	u32 width = le32_to_cpu(t->width);
+	u32 height = le32_to_cpu(t->height);
+	int refresh = iboot_refresh(t);
 	/*
 	 * The lanes the firmware may train, as GET_MAX_LANE_COUNT reports them:
 	 * the USB-C route's. Not the last training's: a sink that replugs while
@@ -107,14 +116,15 @@ static bool iboot_mode_fits(struct dcp_iboot *ib, const struct iboot_timing_mode
 	 */
 	u32 lanes = (phy->max_lane_count ? phy->max_lane_count(&ib->disp) : 4) ?: 2;
 	u64 link = (u64)phy->max_link_rate * 270000000ULL * lanes * 8 / 10;
-	u64 pixels = (u64)le32_to_cpu(t->width) * le32_to_cpu(t->height) *
-		     iboot_refresh(t);
+	u64 pixels, bw;
 
 	/* Hotplug may return modes larger than the buffers allocated at probe. */
-	if ((u64)ALIGN(le32_to_cpu(t->width) * 4, 64) * le32_to_cpu(t->height) >
-	    ib->scan[0].size)
+	if (refresh <= 0 || !iboot_scanout_fits(ib, width, height))
 		return false;
-	return pixels * 24 * 112 / 100 <= link;
+	if (check_mul_overflow((u64)width * height, (u64)refresh, &pixels) ||
+	    check_mul_overflow(pixels, 24ULL * 112ULL, &bw))
+		return false;
+	return bw / 100 <= link;
 }
 
 /* @mode's refresh rate in 16.16, as drm_mode_vrefresh() computes it. */
@@ -255,15 +265,27 @@ static int iboot_edid_get_modes(struct drm_connector *connector)
 	return count;
 }
 
+static int iboot_update_connector_edid(struct drm_connector *connector,
+				       const struct drm_edid *edid);
+
 static int iboot_connector_get_modes(struct drm_connector *connector)
 {
 	struct dcp_iboot *ib = to_dcp_iboot(connector->dev);
 	const struct iboot_timing_mode *preferred;
+	const struct drm_edid *edid;
 	int count = 0;
 
-	drm_edid_connector_update(connector, ib->edid);
-	if (ib->edid)
-		return iboot_edid_get_modes(connector);
+	mutex_lock(&ib->lock);
+	edid = drm_edid_dup(ib->edid);
+	mutex_unlock(&ib->lock);
+
+	iboot_update_connector_edid(connector, edid);
+	av_audio_sink_changed(ib->dcp);
+	if (edid) {
+		count = iboot_edid_get_modes(connector);
+		drm_edid_free(edid);
+		return count;
+	}
 
 	/* Without an EDID, the firmware's list. */
 	mutex_lock(&ib->lock);
@@ -293,8 +315,12 @@ iboot_connector_mode_valid(struct drm_connector *connector,
 			   const struct drm_display_mode *mode)
 {
 	struct dcp_iboot *ib = to_dcp_iboot(connector->dev);
+	bool found;
 
-	return iboot_find_mode(ib, mode) ? MODE_OK : MODE_NOMODE;
+	mutex_lock(&ib->lock);
+	found = !!iboot_find_mode(ib, mode);
+	mutex_unlock(&ib->lock);
+	return found ? MODE_OK : MODE_NOMODE;
 }
 
 static const struct drm_connector_helper_funcs iboot_connector_helper = {
@@ -367,22 +393,59 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 		status = connector_status_unknown;
 		goto out;
 	}
+	if (!hpd)
+		ib->hpd_bounce_count = 0;
+	if (disp->hpd_bounced) {
+		disp->hpd_bounced = false;
+		/*
+		 * An asleep monitor waking up after we start driving video
+		 * can emit a long HPD low->high pulse that clears its DPCD
+		 * link state and expects retraining. Ignore pulses when idle
+		 * (!powered || !mode_set) and rate-limit retries so a flaky
+		 * sink cannot loop.
+		 */
+		if (hpd && disp->hpd && ib->powered && ib->mode_set) {
+			if (time_after(jiffies, ib->hpd_bounce_time + 30 * HZ))
+				ib->hpd_bounce_count = 0;
+			if (ib->hpd_bounce_count < 2) {
+				ib->hpd_bounce_count++;
+				ib->hpd_bounce_time = jiffies;
+				dev_info(dcp->dev,
+					 "sink bounced HPD while active, reconnecting\n");
+				disp->hpd = 0;
+			}
+		}
+	}
 	if (hpd != disp->hpd) {
 		dev_info(dcp->dev, "sink %s\n", hpd ? "plugged" : "unplugged");
 		disp->hpd = hpd;
 		/*
-		 * USB-C: the DPTX port's HPD follows the PD controller, and a
-		 * new plug may come the other way round.
+		 * USB-C: the DPTX port's HPD follows the port's Type-C state,
+		 * and a new plug may come the other way round.
 		 */
-		if (disp->pd) {
+		if (disp->usbc) {
 			if (!hpd || ib->powered) {
+				int pwret;
+
 				iboot_cancel_swap_locked(ib);
 				if (t8152_dptx_disconnect(disp, 0))
 					dev_err(dcp->dev, "DPTX release failed\n");
-				if (!ibootep_set_power(dcp, false)) {
+				pwret = ibootep_set_power(dcp, false);
+				if (!pwret || !hpd) {
+					int deact;
+
 					ib->powered = false;
 					ib->mode_set = false;
-					disp->phy->deactivate(disp);
+					deact = disp->phy->deactivate(disp);
+					if (deact) {
+						dev_err(dcp->dev,
+							"PHY deactivate failed: %d\n",
+							deact);
+						disp->hpd = hpd ? 0 : 1;
+						dcp_iboot_hpd_event(ib);
+						status = connector_status_disconnected;
+						goto out;
+					}
 				}
 			}
 			/*
@@ -390,16 +453,50 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			 * between two polls): start the PHY cold again, the
 			 * new plug may come the other way round.
 			 */
-			if (hpd)
-				disp->phy->deactivate(disp);
+			if (hpd) {
+				int deact = disp->phy->deactivate(disp);
+
+				if (deact) {
+					dev_err(dcp->dev,
+						"PHY deactivate before plug failed: %d\n",
+						deact);
+					disp->hpd = 0;
+					dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+			}
 			/* The sink may be on another port now. */
-			if (hpd && disp->phy->select)
-				disp->phy->select(disp);
+			if (hpd && disp->phy->select) {
+				int sel = disp->phy->select(disp);
+
+				if (sel) {
+					dev_err(dcp->dev, "PHY select failed: %d\n", sel);
+					disp->hpd = 0;
+					dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+			}
 			if (hpd && disp->phy->set_orientation)
 				disp->phy->set_orientation(disp, flipped);
 			/* The firmware talks AUX as soon as it sees HPD. */
-			if (hpd && disp->phy->activate(disp))
-				dev_err(dcp->dev, "PHY activation failed\n");
+			if (hpd) {
+				int act = disp->phy->activate(disp);
+
+				if (act) {
+					if (act != -EBUSY)
+						dev_err(dcp->dev,
+							"PHY activation failed: %d\n",
+							act);
+					disp->hpd = 0;
+					if (act == -EBUSY || act == -EAGAIN ||
+					    act == -ETIMEDOUT)
+						dcp_iboot_hpd_event(ib);
+					status = connector_status_disconnected;
+					goto out;
+				}
+			}
 			if (hpd && t8152_dptx_connect(disp, 0))
 				dev_err(dcp->dev, "DPTX connect failed\n");
 			if (hpd && t8152_dptx_set_hpd(disp, 0, true))
@@ -410,11 +507,11 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 			dev_err(dcp->dev, "no modes from the new sink\n");
 			ib->nr_tmodes = 0;
 			ib->nr_cmodes = 0;
-			/* A sleeping EIZO may need a fresh DP alt mode entry. */
-			if (disp->pd && !disp->on_hdmi &&
-			    time_after(jiffies, ib->pd_reset_time + 60 * HZ)) {
-				ib->pd_reset_time = jiffies;
-				schedule_work(&ib->pd_reset_work);
+			/* A sleeping EIZO may need its link started anew. */
+			if (disp->usbc && !disp->on_hdmi &&
+			    time_after(jiffies, ib->relink_time + 60 * HZ)) {
+				ib->relink_time = jiffies;
+				schedule_work(&ib->relink_work);
 			}
 		}
 		/*
@@ -440,7 +537,9 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 				    candidate->height == ib->cur_mode.height &&
 				    candidate->fps == ib->cur_mode.fps) {
 					t = candidate;
-					break;
+					if (!memcmp(candidate->flags, ib->cur_mode.flags,
+						    sizeof(candidate->flags)))
+						break;
 				}
 			}
 			if (t && c && !ib->powered) {
@@ -460,6 +559,8 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 					connector_status_disconnected;
 out:
 	mutex_unlock(&ib->lock);
+	if (status == connector_status_disconnected)
+		av_service_disconnect(dcp);
 	return status;
 }
 
@@ -495,7 +596,7 @@ static int iboot_plane_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 	width = drm_rect_width(&new->src) >> 16;
 	height = drm_rect_height(&new->src) >> 16;
-	return (u64)ALIGN(width * 4, 64) * height <= ib->scan[0].size ? 0 : -EINVAL;
+	return iboot_scanout_fits(ib, width, height) ? 0 : -EINVAL;
 }
 
 static void iboot_rect_grow(struct drm_rect *r, const struct drm_rect *add)
@@ -620,10 +721,7 @@ static void iboot_plane_atomic_update(struct drm_plane *plane,
 	if (!iboot_scanning_locked(ib))
 		goto out;
 	period = iboot_period_ns(ib);
-	if (!READ_ONCE(buffered)) {
-		/* Into the buffer on screen (tears during motion). */
-		back = ib->front;
-	} else if (ib->pending >= 0) {
+	if (ib->pending >= 0) {
 		back = ib->pending;
 	} else {
 		/* The other buffer that left the screen first. */
@@ -700,8 +798,15 @@ static int iboot_crtc_atomic_check(struct drm_crtc *crtc,
 	 * at once, as before.
 	 */
 	new->no_vblank = !new->active;
-	if (new->enable && !iboot_find_mode(ib, &new->mode))
-		return -EINVAL;
+	if (new->enable) {
+		bool found;
+
+		mutex_lock(&ib->lock);
+		found = !!iboot_find_mode(ib, &new->mode);
+		mutex_unlock(&ib->lock);
+		if (!found)
+			return -EINVAL;
+	}
 	return 0;
 }
 
@@ -733,16 +838,17 @@ static int iboot_set_mode_locked(struct dcp_iboot *ib,
 		dev_err(ib->dcp->dev, "set_mode failed: %d\n", ret);
 		/*
 		 * USB-C: a sink that no longer answers AUX (seen after the
-		 * monitor's deep sleep) comes back with a fresh DP alt mode
-		 * entry; the plug that follows sets the mode again. At most
-		 * once a minute, so a dead sink does not loop.
+		 * monitor's deep sleep) is connected anew: its link is
+		 * released, and the plug that follows starts the PHY cold
+		 * and sets the mode again. At most once a minute, so a dead
+		 * sink does not loop.
 		 */
-		if (ib->disp.pd && !ib->disp.on_hdmi &&
-		    time_after(jiffies, ib->pd_reset_time + 60 * HZ)) {
+		if (ib->disp.usbc && !ib->disp.on_hdmi &&
+		    time_after(jiffies, ib->relink_time + 60 * HZ)) {
 			ib->cur_mode = *t;
 			ib->mode_failed = true;
-			ib->pd_reset_time = jiffies;
-			schedule_work(&ib->pd_reset_work);
+			ib->relink_time = jiffies;
+			schedule_work(&ib->relink_work);
 		}
 		return ret;
 	}
@@ -826,6 +932,7 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	struct apple_dcp *dcp = ib->dcp;
 	const struct iboot_timing_mode *t;
 	const struct iboot_color_mode *c;
+	bool connect_audio = false;
 	int ret;
 
 	mutex_lock(&ib->lock);
@@ -856,8 +963,10 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 		}
 		ib->powered = true;
 	}
-	if (ib->mode_set && !memcmp(t, &ib->cur_mode, sizeof(*t)))
+	if (ib->mode_set && !memcmp(t, &ib->cur_mode, sizeof(*t))) {
+		connect_audio = true;
 		goto out;
+	}
 	dev_info(dcp->dev, "modeset %ux%u@%d\n", le32_to_cpu(t->width),
 		 le32_to_cpu(t->height), iboot_refresh(t));
 	/*
@@ -877,9 +986,14 @@ static void iboot_crtc_atomic_enable(struct drm_crtc *crtc,
 	c = iboot_find_color(ib);
 	if (!t || !c)
 		goto out;
-	iboot_set_mode_locked(ib, t, c);
+	if (!iboot_set_mode_locked(ib, t, c)) {
+		ib->hpd_bounce_count = 0;
+		connect_audio = true;
+	}
 out:
 	mutex_unlock(&ib->lock);
+	if (connect_audio)
+		av_service_connect(dcp);
 	drm_crtc_vblank_on(crtc);
 }
 
@@ -914,13 +1028,22 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 		} else {
 			dev_info(ib->dcp->dev, "display off\n");
 			/* Nothing scans out: power the PHY down as well. */
-			if (!ib->disp.phy->deactivate(&ib->disp))
-				ib->disp.port[0].link_rate = 0;
+			{
+				int deact = ib->disp.phy->deactivate(&ib->disp);
+
+				if (deact)
+					dev_err(ib->dcp->dev,
+						"PHY deactivate failed: %d\n",
+						deact);
+				else
+					ib->disp.port[0].link_rate = 0;
+			}
 		}
 		ib->powered = !!ret;
 		ib->mode_set = false;
 	}
 	mutex_unlock(&ib->lock);
+	av_service_disconnect(ib->dcp);
 	drm_dev_exit(idx);
 }
 
@@ -957,16 +1080,50 @@ static const struct drm_mode_config_funcs iboot_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
-static void iboot_pd_reset_work(struct work_struct *work)
+/*
+ * Release the link of a USB-C sink that does not answer, and have the port's
+ * sink plugged again: the port's Type-C state still shows it, so the next
+ * look at the ports connects it as a new one.
+ */
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+static struct dcp_iboot *iboot_test_target;
+static int (*iboot_test_relink_release_hw)(struct dcp_iboot *ib);
+static int (*iboot_test_update_edid_hook)(struct drm_connector *connector,
+					  const struct drm_edid *edid);
+#endif
+
+static int iboot_update_connector_edid(struct drm_connector *connector,
+				       const struct drm_edid *edid)
 {
-	struct dcp_iboot *ib = container_of(work, struct dcp_iboot, pd_reset_work);
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	int (*hook)(struct drm_connector *connector,
+		    const struct drm_edid *edid);
+	struct dcp_iboot *target;
+
+	/* Pairs with smp_store_release() when arming the KUnit hook. */
+	hook = smp_load_acquire(&iboot_test_update_edid_hook);
+	target = READ_ONCE(iboot_test_target);
+	if (hook && target && connector == &target->connector)
+		return hook(connector, edid);
+#endif
+	return drm_edid_connector_update(connector, edid);
+}
+
+static int iboot_relink_release_hw(struct dcp_iboot *ib)
+{
 	struct t8152_display *disp = &ib->disp;
 	int ret;
 
-	dev_info(ib->dcp->dev, "USB-C sink does not answer, entering DP alt mode again\n");
-	/* The reset may finish between polls. Release the old link explicitly. */
-	mutex_lock(&ib->lock);
-	iboot_cancel_swap_locked(ib);
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	int (*hook)(struct dcp_iboot *ib);
+	struct dcp_iboot *target;
+
+	/* Pairs with smp_store_release() when arming the KUnit hook. */
+	hook = smp_load_acquire(&iboot_test_relink_release_hw);
+	target = READ_ONCE(iboot_test_target);
+	if (hook && ib && ib == target)
+		return hook(ib);
+#endif
 	ret = t8152_dptx_disconnect(disp, 0);
 	if (!ret)
 		ret = ibootep_set_power(ib->dcp, false);
@@ -975,19 +1132,39 @@ static void iboot_pd_reset_work(struct work_struct *work)
 		ib->mode_set = false;
 		ret = disp->phy->deactivate(disp);
 	}
+	return ret;
+}
+
+static void iboot_notify_hotplug(struct dcp_iboot *ib)
+{
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	/* Pairs with smp_store_release() when arming the KUnit hook. */
+	if (smp_load_acquire(&iboot_test_relink_release_hw) &&
+	    ib && ib == READ_ONCE(iboot_test_target))
+		return;
+#endif
+	drm_kms_helper_hotplug_event(&ib->drm);
+}
+
+static void iboot_relink_work(struct work_struct *work)
+{
+	struct dcp_iboot *ib = container_of(work, struct dcp_iboot, relink_work);
+	struct t8152_display *disp = &ib->disp;
+	int ret;
+
+	dev_info(ib->dcp->dev, "USB-C sink does not answer, connecting it again\n");
+	mutex_lock(&ib->lock);
+	iboot_cancel_swap_locked(ib);
+	ret = iboot_relink_release_hw(ib);
 	if (ret) {
 		mutex_unlock(&ib->lock);
 		dev_err(ib->dcp->dev, "cannot release old DP link: %d\n", ret);
 		return;
 	}
 	disp->hpd = 0;
-	ret = t8152_pd_reconnect(disp);
 	mutex_unlock(&ib->lock);
-	if (ret) {
-		dev_err(ib->dcp->dev, "DP alt mode entry failed: %d\n", ret);
-		return;
-	}
-	drm_kms_helper_hotplug_event(&ib->drm);
+	iboot_notify_hotplug(ib);
+	dcp_iboot_hpd_event(ib);
 }
 
 static void iboot_hpd_work(struct work_struct *work)
@@ -998,9 +1175,25 @@ static void iboot_hpd_work(struct work_struct *work)
 	if (!READ_ONCE(ib->ready))
 		return;
 	drm_helper_hpd_irq_event(&ib->drm);
-	if (READ_ONCE(ib->ready))
+	/*
+	 * USB-C changes come from the ports' display switches. The HDMI port's
+	 * HPD line has no interrupt: poll it while this DCP can take the port.
+	 */
+	if (READ_ONCE(ib->ready) && ib->disp.hdmi_port)
 		queue_delayed_work(system_freezable_wq, &ib->hpd_work,
 				   msecs_to_jiffies(250));
+}
+
+/*
+ * A USB-C port's Type-C state changed: look at the ports shortly. A HPD pulse
+ * the port driver learns of after the fact comes as HPD low and high at once;
+ * the delay takes both together.
+ */
+void dcp_iboot_hpd_event(struct dcp_iboot *ib)
+{
+	if (READ_ONCE(ib->ready))
+		mod_delayed_work(system_freezable_wq, &ib->hpd_work,
+				 msecs_to_jiffies(100));
 }
 
 void dcp_iboot_kms_stop(struct dcp_iboot *ib)
@@ -1008,10 +1201,17 @@ void dcp_iboot_kms_stop(struct dcp_iboot *ib)
 	if (!ib->kms_work_ready)
 		return;
 
+	WRITE_ONCE(ib->ready, false);
+	/*
+	 * hpd_work may schedule relink_work via connector detection and
+	 * relink_work invokes dcp_iboot_hpd_event(). Stop hpd_work, drain
+	 * relink_work, then cancel hpd_work again so neither can remain armed.
+	 */
+	cancel_delayed_work_sync(&ib->hpd_work);
+	cancel_work_sync(&ib->relink_work);
 	cancel_delayed_work_sync(&ib->hpd_work);
 	hrtimer_cancel(&ib->swap_timer);
 	cancel_work_sync(&ib->swap_work);
-	cancel_work_sync(&ib->pd_reset_work);
 }
 
 static void iboot_swap_stop(void *data)
@@ -1027,7 +1227,7 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 
 	ib->pending = -1;
 	INIT_WORK(&ib->swap_work, iboot_swap_work);
-	INIT_WORK(&ib->pd_reset_work, iboot_pd_reset_work);
+	INIT_WORK(&ib->relink_work, iboot_relink_work);
 	INIT_DELAYED_WORK(&ib->hpd_work, iboot_hpd_work);
 	hrtimer_setup(&ib->swap_timer, iboot_swap_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_ABS);
@@ -1044,7 +1244,7 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	ret = drmm_mode_config_init(drm);
 	if (ret)
 		return ret;
-	ib->pd_reset_time = jiffies - 61 * HZ;
+	ib->relink_time = jiffies - 61 * HZ;
 
 	drm->mode_config.min_width = 320;
 	drm->mode_config.min_height = 240;
@@ -1084,10 +1284,10 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&ib->connector, &iboot_connector_helper);
-	if (ib->disp.hpd_gpio || ib->disp.pd)
+	if (ib->disp.hpd_gpio || ib->disp.usbc)
 		ib->connector.polled = DRM_CONNECTOR_POLL_CONNECT |
 				       DRM_CONNECTOR_POLL_DISCONNECT;
-	if (ib->disp.pd)
+	if (ib->disp.usbc)
 		ib->connector.polled = DRM_CONNECTOR_POLL_HPD;
 	ret = drm_connector_attach_encoder(&ib->connector, &ib->encoder);
 	if (ret)
@@ -1096,3 +1296,469 @@ int dcp_iboot_kms_init(struct dcp_iboot *ib)
 	drm_mode_config_reset(drm);
 	return 0;
 }
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+/*
+ * KUnit tests for Apple DCP iBoot KMS mode validation, teardown ordering,
+ * and EDID/mode-list locking.
+ */
+
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/completion.h>
+#include <drm/drm_modeset_lock.h>
+
+static u32 iboot_test_max_lanes_4(struct t8152_display *disp)
+{
+	return 4;
+}
+
+static const struct t8152_phy_ops iboot_test_phy_ops = {
+	.max_lane_count = iboot_test_max_lanes_4,
+	.max_link_rate = 40,
+};
+
+struct iboot_test_ctx {
+	struct dcp_iboot *ib;
+	struct apple_dcp dcp;
+	struct completion relink_entered;
+	struct work_struct probe_work;
+	struct completion probe_done;
+	struct drm_display_mode mode;
+	struct drm_atomic_commit *atomic_state;
+	enum drm_mode_status mode_status;
+	int check_ret;
+	int get_modes_ret;
+	const struct drm_edid *seen_edid;
+	bool saw_edid_while_locked;
+	bool probe_work_init;
+};
+
+static struct iboot_test_ctx *iboot_test_active;
+
+static void iboot_test_cleanup_ctx(void *data)
+{
+	struct iboot_test_ctx *tctx = data;
+	struct dcp_iboot *ib = tctx->ib;
+
+	if (tctx->probe_work_init)
+		cancel_work_sync(&tctx->probe_work);
+	if (ib && ib->kms_work_ready) {
+		WRITE_ONCE(ib->ready, false);
+		cancel_delayed_work_sync(&ib->hpd_work);
+		cancel_work_sync(&ib->relink_work);
+		cancel_delayed_work_sync(&ib->hpd_work);
+		hrtimer_cancel(&ib->swap_timer);
+		cancel_work_sync(&ib->swap_work);
+	}
+	if (!ib || READ_ONCE(iboot_test_target) == ib) {
+		WRITE_ONCE(iboot_test_relink_release_hw, NULL);
+		WRITE_ONCE(iboot_test_update_edid_hook, NULL);
+		/* Ensure hooks are cleared before clearing the target pointer. */
+		smp_wmb();
+		WRITE_ONCE(iboot_test_target, NULL);
+		WRITE_ONCE(iboot_test_active, NULL);
+	}
+	if (ib) {
+		drm_edid_free(ib->edid);
+		ib->edid = NULL;
+	}
+}
+
+static struct iboot_test_ctx *iboot_test_alloc_ctx(struct kunit *test,
+						   const char *name)
+{
+	struct iboot_test_ctx *tctx;
+	struct device *dev;
+	struct dcp_iboot *ib;
+	int ret;
+
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	tctx = kunit_kzalloc(test, sizeof(*tctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tctx);
+
+	ib = dcp_iboot_alloc(dev);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ib);
+
+	tctx->ib = ib;
+	tctx->dcp.dev = dev;
+	ib->dcp = &tctx->dcp;
+	ib->disp.dev = dev;
+	ib->disp.dcp = &tctx->dcp;
+	ib->disp.phy = &iboot_test_phy_ops;
+	mutex_init(&ib->lock);
+
+	ret = kunit_add_action_or_reset(test, iboot_test_cleanup_ctx, tctx);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	return tctx;
+}
+
+static void iboot_test_refresh_u32_overflow(struct kunit *test)
+{
+	struct iboot_timing_mode t = {};
+
+	t.fps = cpu_to_le32(60U << 16);
+	KUNIT_EXPECT_EQ(test, iboot_refresh(&t), 60);
+
+	t.fps = cpu_to_le32(0x003bf0a4U); /* ~59.94 Hz */
+	KUNIT_EXPECT_EQ(test, iboot_refresh(&t), 60);
+
+	/*
+	 * Near-U32_MAX 16.16 fixed-point fps must round to 65536 without
+	 * overflowing 32-bit addition and wrapping to 0 Hz.
+	 */
+	t.fps = cpu_to_le32(0xffff8000U);
+	KUNIT_EXPECT_EQ(test, iboot_refresh(&t), 65536);
+}
+
+static void iboot_test_mode_fits_overflow_and_zero(struct kunit *test)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-fit");
+	struct dcp_iboot *ib = tctx->ib;
+	struct iboot_timing_mode t = {};
+
+	ib->scan[0].size = 3840ULL * 2160ULL * 4ULL;
+
+	/* Sanity: a normal 2560x1440@60 mode fits scanout and link. */
+	t.valid = cpu_to_le32(1);
+	t.width = cpu_to_le32(2560);
+	t.height = cpu_to_le32(1440);
+	t.fps = cpu_to_le32(60U << 16);
+	KUNIT_EXPECT_TRUE(test, iboot_mode_fits(ib, &t));
+
+	/* u32 width * 4 wraps to 0 (0x40000000 * 4 == 0). */
+	t.width = cpu_to_le32(0x40000000U);
+	t.height = cpu_to_le32(1);
+	t.fps = cpu_to_le32(1U << 16);
+	KUNIT_EXPECT_FALSE(test, iboot_mode_fits(ib, &t));
+
+	/* u32 width * 4 wraps to 4 -> ALIGN(4, 64) == 64. */
+	t.width = cpu_to_le32(0x40000001U);
+	t.height = cpu_to_le32(1);
+	t.fps = cpu_to_le32(1U << 16);
+	KUNIT_EXPECT_FALSE(test, iboot_mode_fits(ib, &t));
+
+	/* Zero dimensions and zero/wrapped refresh must be rejected. */
+	t.width = cpu_to_le32(0);
+	t.height = cpu_to_le32(1080);
+	t.fps = cpu_to_le32(60U << 16);
+	KUNIT_EXPECT_FALSE(test, iboot_mode_fits(ib, &t));
+
+	t.width = cpu_to_le32(1920);
+	t.height = cpu_to_le32(0);
+	t.fps = cpu_to_le32(60U << 16);
+	KUNIT_EXPECT_FALSE(test, iboot_mode_fits(ib, &t));
+
+	t.width = cpu_to_le32(1920);
+	t.height = cpu_to_le32(1080);
+	t.fps = cpu_to_le32(0);
+	KUNIT_EXPECT_FALSE(test, iboot_mode_fits(ib, &t));
+
+	t.fps = cpu_to_le32(0xffff8000U);
+	KUNIT_EXPECT_FALSE(test, iboot_mode_fits(ib, &t));
+
+	/*
+	 * u64 bandwidth wrap: width=2^22, height=2^20, refresh=2^15 gives
+	 * pixels=2^57, so pixels * 24 * 112 == 21 * 2^64 == 0 (mod 2^64).
+	 */
+	ib->scan[0].size = SIZE_MAX;
+	t.width = cpu_to_le32(1U << 22);
+	t.height = cpu_to_le32(1U << 20);
+	t.fps = cpu_to_le32(32768U << 16);
+	KUNIT_EXPECT_FALSE(test, iboot_mode_fits(ib, &t));
+}
+
+static int iboot_test_slow_relink_release(struct dcp_iboot *ib)
+{
+	struct iboot_test_ctx *tctx = READ_ONCE(iboot_test_active);
+
+	if (tctx)
+		complete(&tctx->relink_entered);
+	msleep(50);
+	return 0;
+}
+
+static void iboot_test_kms_stop_drains_relink_and_hpd(struct kunit *test)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-stop");
+	struct dcp_iboot *ib = tctx->ib;
+
+	bool ready, hpd_pending;
+
+	init_completion(&tctx->relink_entered);
+	ib->pending = -1;
+	INIT_WORK(&ib->swap_work, iboot_swap_work);
+	INIT_WORK(&ib->relink_work, iboot_relink_work);
+	INIT_DELAYED_WORK(&ib->hpd_work, iboot_hpd_work);
+	hrtimer_setup(&ib->swap_timer, iboot_swap_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_ABS);
+	ib->kms_work_ready = true;
+	WRITE_ONCE(ib->ready, true);
+
+	WRITE_ONCE(iboot_test_target, ib);
+	WRITE_ONCE(iboot_test_active, tctx);
+	/* Publish target and active context before arming the KUnit hook. */
+	smp_store_release(&iboot_test_relink_release_hw,
+			  iboot_test_slow_relink_release);
+
+	schedule_work(&ib->relink_work);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&tctx->relink_entered,
+						    5 * HZ),
+			0UL);
+
+	/*
+	 * Stop KMS while relink_work is mid-flight and about to call
+	 * dcp_iboot_hpd_event(). Teardown must clear ready and leave
+	 * hpd_work unarmed.
+	 */
+	dcp_iboot_kms_stop(ib);
+
+	ready = READ_ONCE(ib->ready);
+	hpd_pending = delayed_work_pending(&ib->hpd_work);
+	KUNIT_EXPECT_FALSE(test, ready);
+	KUNIT_EXPECT_FALSE(test, hpd_pending);
+}
+
+static void iboot_test_mode_valid_worker(struct work_struct *work)
+{
+	struct iboot_test_ctx *tctx = container_of(work, struct iboot_test_ctx,
+						   probe_work);
+
+	tctx->mode_status = iboot_connector_mode_valid(&tctx->ib->connector,
+						       &tctx->mode);
+	complete(&tctx->probe_done);
+}
+
+static void iboot_test_crtc_check_worker(struct work_struct *work)
+{
+	struct iboot_test_ctx *tctx = container_of(work, struct iboot_test_ctx,
+						   probe_work);
+
+	tctx->check_ret = iboot_crtc_atomic_check(&tctx->ib->crtc,
+						  tctx->atomic_state);
+	complete(&tctx->probe_done);
+}
+
+static int iboot_test_capture_edid(struct drm_connector *connector,
+				   const struct drm_edid *edid)
+{
+	struct iboot_test_ctx *tctx = READ_ONCE(iboot_test_active);
+
+	if (tctx) {
+		tctx->seen_edid = edid;
+		tctx->saw_edid_while_locked = mutex_is_locked(&tctx->ib->lock);
+	}
+	return 0;
+}
+
+static void iboot_test_get_modes_worker(struct work_struct *work)
+{
+	struct iboot_test_ctx *tctx = container_of(work, struct iboot_test_ctx,
+						   probe_work);
+
+	mutex_lock(&tctx->ib->drm.mode_config.mutex);
+	tctx->get_modes_ret = iboot_connector_get_modes(&tctx->ib->connector);
+	mutex_unlock(&tctx->ib->drm.mode_config.mutex);
+	complete(&tctx->probe_done);
+}
+
+static void iboot_test_build_valid_edid(u8 edid[EDID_LENGTH])
+{
+	u8 sum = 0;
+
+	memset(edid, 0, EDID_LENGTH);
+	edid[0] = 0x00;
+	edid[1] = 0xff;
+	edid[2] = 0xff;
+	edid[3] = 0xff;
+	edid[4] = 0xff;
+	edid[5] = 0xff;
+	edid[6] = 0xff;
+	edid[7] = 0x00;
+	edid[18] = 0x01; /* EDID 1.3 */
+	edid[19] = 0x03;
+	for (unsigned int i = 0; i < EDID_LENGTH - 1; i++)
+		sum += edid[i];
+	edid[EDID_LENGTH - 1] = (u8)(0 - sum);
+}
+
+static void iboot_test_connector_and_crtc_locking(struct kunit *test)
+{
+	struct iboot_test_ctx *tctx = iboot_test_alloc_ctx(test, "iboot-lock");
+	struct dcp_iboot *ib = tctx->ib;
+	struct iboot_timing_mode tmode = {
+		.valid = cpu_to_le32(1),
+		.width = cpu_to_le32(1920),
+		.height = cpu_to_le32(1080),
+		.fps = cpu_to_le32(60U << 16),
+	};
+	struct drm_modeset_acquire_ctx acquire_ctx;
+	struct drm_atomic_commit *state;
+	struct drm_crtc_state *crtc_state;
+	u8 raw_edid[EDID_LENGTH];
+	const struct drm_edid *old_edid;
+	const struct drm_edid *new_edid;
+	unsigned long done;
+	int ret;
+
+	ib->scan[0].size = 3840ULL * 2160ULL * 4ULL;
+	ib->tmodes = &tmode;
+	ib->nr_tmodes = 1;
+
+	ret = dcp_iboot_kms_init(ib);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	tctx->mode.hdisplay = 1920;
+	tctx->mode.vdisplay = 1080;
+	tctx->mode.htotal = 2200;
+	tctx->mode.vtotal = 1125;
+	tctx->mode.clock = 148500;
+
+	/* 1. iboot_connector_mode_valid() must serialize with ib->lock. */
+	init_completion(&tctx->probe_done);
+	INIT_WORK(&tctx->probe_work, iboot_test_mode_valid_worker);
+	tctx->probe_work_init = true;
+	mutex_lock(&ib->lock);
+	schedule_work(&tctx->probe_work);
+	done = wait_for_completion_timeout(&tctx->probe_done,
+					   msecs_to_jiffies(50));
+	mutex_unlock(&ib->lock);
+	KUNIT_EXPECT_EQ(test, done, 0UL);
+	if (!done)
+		KUNIT_ASSERT_NE(test,
+				wait_for_completion_timeout(&tctx->probe_done,
+							    5 * HZ),
+				0UL);
+	flush_work(&tctx->probe_work);
+	KUNIT_EXPECT_EQ(test, tctx->mode_status, MODE_OK);
+
+	/* 2. iboot_crtc_atomic_check() must serialize with ib->lock. */
+	drm_modeset_acquire_init(&acquire_ctx, 0);
+	state = drm_atomic_commit_alloc(&ib->drm);
+	if (!state) {
+		drm_modeset_acquire_fini(&acquire_ctx);
+		KUNIT_FAIL(test, "drm_atomic_commit_alloc failed");
+		return;
+	}
+	state->acquire_ctx = &acquire_ctx;
+	crtc_state = drm_atomic_get_crtc_state(state, &ib->crtc);
+	if (IS_ERR(crtc_state)) {
+		drm_atomic_commit_put(state);
+		drm_modeset_drop_locks(&acquire_ctx);
+		drm_modeset_acquire_fini(&acquire_ctx);
+		KUNIT_FAIL(test, "drm_atomic_get_crtc_state failed: %ld",
+			   PTR_ERR(crtc_state));
+		return;
+	}
+	crtc_state->enable = true;
+	crtc_state->active = true;
+	crtc_state->mode = tctx->mode;
+	tctx->atomic_state = state;
+
+	init_completion(&tctx->probe_done);
+	INIT_WORK(&tctx->probe_work, iboot_test_crtc_check_worker);
+	tctx->probe_work_init = true;
+	mutex_lock(&ib->lock);
+	schedule_work(&tctx->probe_work);
+	done = wait_for_completion_timeout(&tctx->probe_done,
+					   msecs_to_jiffies(50));
+	mutex_unlock(&ib->lock);
+	KUNIT_EXPECT_EQ(test, done, 0UL);
+	if (!done)
+		done = wait_for_completion_timeout(&tctx->probe_done, 5 * HZ);
+	flush_work(&tctx->probe_work);
+	drm_atomic_commit_put(state);
+	drm_modeset_drop_locks(&acquire_ctx);
+	drm_modeset_acquire_fini(&acquire_ctx);
+	KUNIT_ASSERT_NE(test, done, 0UL);
+	KUNIT_EXPECT_EQ(test, tctx->check_ret, 0);
+
+	/*
+	 * 3. iboot_connector_get_modes() must snapshot ib->edid under ib->lock
+	 * so concurrent dcp_iboot_update_edid() cannot free ib->edid in use.
+	 */
+	iboot_test_build_valid_edid(raw_edid);
+	old_edid = drm_edid_alloc(raw_edid, sizeof(raw_edid));
+	KUNIT_ASSERT_NOT_NULL(test, old_edid);
+	new_edid = drm_edid_alloc(raw_edid, sizeof(raw_edid));
+	if (!new_edid) {
+		drm_edid_free(old_edid);
+		KUNIT_FAIL(test, "drm_edid_alloc failed");
+		return;
+	}
+	ib->edid = old_edid;
+
+	WRITE_ONCE(iboot_test_target, ib);
+	WRITE_ONCE(iboot_test_active, tctx);
+	/* Publish target and active context before arming the KUnit hook. */
+	smp_store_release(&iboot_test_update_edid_hook, iboot_test_capture_edid);
+
+	init_completion(&tctx->probe_done);
+	INIT_WORK(&tctx->probe_work, iboot_test_get_modes_worker);
+	tctx->probe_work_init = true;
+	mutex_lock(&ib->lock);
+	schedule_work(&tctx->probe_work);
+	done = wait_for_completion_timeout(&tctx->probe_done,
+					   msecs_to_jiffies(50));
+	/* Replace and free old_edid while holding ib->lock. */
+	drm_edid_free(ib->edid);
+	ib->edid = new_edid;
+	mutex_unlock(&ib->lock);
+	KUNIT_EXPECT_EQ(test, done, 0UL);
+
+	if (!done)
+		KUNIT_ASSERT_NE(test,
+				wait_for_completion_timeout(&tctx->probe_done,
+							    5 * HZ),
+				0UL);
+	flush_work(&tctx->probe_work);
+
+	KUNIT_EXPECT_FALSE(test, tctx->saw_edid_while_locked);
+	KUNIT_EXPECT_PTR_NE(test, tctx->seen_edid, old_edid);
+	KUNIT_EXPECT_PTR_NE(test, tctx->seen_edid, new_edid);
+	KUNIT_EXPECT_NOT_NULL(test, tctx->seen_edid);
+
+	/*
+	 * 4. KUnit hooks must stay scoped to iboot_test_target so unrelated
+	 * display instances continue through the production EDID path.
+	 */
+	{
+		struct iboot_test_ctx *other_ctx =
+			iboot_test_alloc_ctx(test, "iboot-other");
+		struct dcp_iboot *other = other_ctx->ib;
+
+		other->scan[0].size = 3840ULL * 2160ULL * 4ULL;
+		other->tmodes = &tmode;
+		other->nr_tmodes = 1;
+		KUNIT_ASSERT_EQ(test, dcp_iboot_kms_init(other), 0);
+
+		tctx->seen_edid = NULL;
+		mutex_lock(&other->drm.mode_config.mutex);
+		KUNIT_EXPECT_EQ(test,
+				iboot_update_connector_edid(&other->connector,
+							    new_edid),
+				0);
+		mutex_unlock(&other->drm.mode_config.mutex);
+		KUNIT_EXPECT_PTR_EQ(test, tctx->seen_edid, NULL);
+	}
+}
+
+static struct kunit_case iboot_drm_test_cases[] = {
+	KUNIT_CASE(iboot_test_refresh_u32_overflow),
+	KUNIT_CASE(iboot_test_mode_fits_overflow_and_zero),
+	KUNIT_CASE(iboot_test_kms_stop_drains_relink_and_hpd),
+	KUNIT_CASE(iboot_test_connector_and_crtc_locking),
+	{}
+};
+
+static struct kunit_suite iboot_drm_test_suite = {
+	.name = "apple-dcp-iboot-drm",
+	.test_cases = iboot_drm_test_cases,
+};
+
+kunit_test_suite(iboot_drm_test_suite);
+#endif

@@ -155,7 +155,12 @@
 #define APPLE_CPU_PART_M2_AVALANCHE_PRO	0x035
 #define APPLE_CPU_PART_M2_BLIZZARD_MAX	0x038
 #define APPLE_CPU_PART_M2_AVALANCHE_MAX	0x039
-#define APPLE_CPU_PART_M4_DONAN_E		0x052
+#define APPLE_CPU_PART_T8122_E		0x042
+#define APPLE_CPU_PART_T8122_P		0x043
+#define APPLE_CPU_PART_T6030_E		0x044
+#define APPLE_CPU_PART_T6030_P		0x045
+#define APPLE_CPU_PART_M4_DONAN_E	0x052
+#define APPLE_CPU_PART_M4_DONAN_P	0x053
 #define APPLE_CPU_PART_T6040_E		0x054
 #define APPLE_CPU_PART_T6040_P		0x055
 #define APPLE_CPU_PART_TAHITI_E		0x060
@@ -164,6 +169,10 @@
 #define APPLE_CPU_PART_T8142_P		0x063
 #define APPLE_CPU_PART_T6050_064		0x064
 #define APPLE_CPU_PART_T6050_065		0x065
+#define APPLE_CPU_PART_T6050_068		0x068
+#define APPLE_CPU_PART_T6050_069		0x069
+#define APPLE_CPU_PART_T6050_06C		0x06c
+#define APPLE_CPU_PART_T6050_06D		0x06d
 #define APPLE_CPU_PART_T8152_E		0x072
 #define APPLE_CPU_PART_T8152_P		0x073
 
@@ -261,6 +270,12 @@
 #define MIDR_APPLE_M2_AVALANCHE_PRO MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_M2_AVALANCHE_PRO)
 #define MIDR_APPLE_M2_BLIZZARD_MAX MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_M2_BLIZZARD_MAX)
 #define MIDR_APPLE_M2_AVALANCHE_MAX MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_M2_AVALANCHE_MAX)
+#define MIDR_APPLE_T8122_E MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8122_E)
+#define MIDR_APPLE_T8122_P MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8122_P)
+#define MIDR_APPLE_T6030_E MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6030_E)
+#define MIDR_APPLE_T6030_P MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6030_P)
+#define MIDR_APPLE_M4_DONAN_E MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_M4_DONAN_E)
+#define MIDR_APPLE_M4_DONAN_P MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_M4_DONAN_P)
 #define MIDR_APPLE_T6040_E MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6040_E)
 #define MIDR_APPLE_T6040_P MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6040_P)
 #define MIDR_APPLE_TAHITI_E MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_TAHITI_E)
@@ -269,6 +284,10 @@
 #define MIDR_APPLE_T8142_P MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8142_P)
 #define MIDR_APPLE_T6050_064 MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6050_064)
 #define MIDR_APPLE_T6050_065 MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6050_065)
+#define MIDR_APPLE_T6050_068 MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6050_068)
+#define MIDR_APPLE_T6050_069 MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6050_069)
+#define MIDR_APPLE_T6050_06C MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6050_06C)
+#define MIDR_APPLE_T6050_06D MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T6050_06D)
 #define MIDR_APPLE_T8152_E MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8152_E)
 #define MIDR_APPLE_T8152_P MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, APPLE_CPU_PART_T8152_P)
 #define MIDR_AMPERE1 MIDR_CPU_MODEL(ARM_CPU_IMP_AMPERE, AMPERE_CPU_PART_AMPERE1)
@@ -296,7 +315,31 @@ static inline u32 __attribute_const__ read_cpuid_id(void)
 	return read_cpuid(MIDR_EL1);
 }
 
-/* Apple part numbers from Donan onward identify the M4 and later generations. */
+/*
+ * Apple part numbers from Donan onward identify the M4 and later generations.
+ *
+ * These cores can come back from WFI and WFIT with their general-purpose and
+ * FP/SIMD registers cleared; SP and memory survive. On M1 to M3 the boot
+ * loader sets the cores up to keep that state in WFI (CYC_OVRD); from M4 on
+ * that register is locked before the kernel runs. The kernel keeps the state
+ * itself on every part matched here: cpu_do_idle() saves it around WFI, and
+ * WFxT is recorded as absent so that nothing executes WFIT. Neither idle=nop
+ * nor arm64.nowfxt is needed.
+ *
+ * Seen on:
+ *   0x054/0x055 T6040 (M4 Pro, J616s): the boot P core in WFI.
+ *   0x060/0x061 T8140 (A18 Pro, J700): the secondaries in WFI and WFIT.
+ *   0x062/0x063 T8142 (M5, J813): WFI in the idle loop, WFIT in a cpufreq
+ *               __delay().
+ *   0x064/0x065 T6050 (M5 Pro/Max, J714s/J716s): WFI.
+ *   0x072/0x073 T8152 (M6, J873): WFI at the first idle; WFIT under
+ *               schedutil gave wrong SHA-256 results.
+ * Not measured separately, matched as the same core generations: 0x052/0x053
+ * T8132 (M4), 0x058/0x059 T6041 (M4 Max), 0x068/0x069 and 0x06c/0x06d (M5
+ * Pro/Max/Ultra variants). Later parts are matched as well: where the state
+ * would have survived, the save costs a few stores per idle entry; where it
+ * does not, a missing save corrupts the idle loop.
+ */
 static inline bool midr_is_apple_m4_or_later(u32 midr)
 {
 	return MIDR_IMPLEMENTOR(midr) == ARM_CPU_IMP_APPLE &&

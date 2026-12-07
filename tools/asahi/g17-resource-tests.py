@@ -21,8 +21,9 @@ def admission_tests(root, source):
      return s[at:end]
     constants='\n'.join(re.search(r'pub\(crate\) const '+name+r': [^;]+;',cfg).group(0) for name in ['RENDER_SLOTS','RENDER_PAIRS_MAX','RENDER_DEPTH'])
     pairs=(source/'g17/pairs.rs').read_text()
-    assert 'const G17D_PAIRS: u8 = RENDER_PAIRS_MAX as u8;' in pairs
-    assert 'PAIRS.store(if board.g17d_forms() { G17D_PAIRS } else { 1 }, Relaxed);' in pairs
+    assert 'const MULTI_PAIRS: u8 = RENDER_PAIRS_MAX as u8;' in pairs
+    assert 'if clusters >= 4 {' in pairs
+    assert 'PAIRS.store(pairs_for_clusters(board.clusters), Relaxed);' in pairs
     at=pairs.index('const SIBLING_BACKLOG');backlog=pairs[at:pairs.index('\n}\n',pairs.index('fn sibling_backlog',at))+3]
     mmu=(source/'mmu.rs').read_text()
     limits='\n'.join(re.search(r'const '+name+r': [^;]+;',mmu).group(0) for name in ['EXECUTION_CONTEXT_MASK','MAX_EXECUTION_CONTEXTS'])
@@ -39,7 +40,7 @@ def admission_tests(root, source):
     macro_rules! resource_exhausted { ($s:literal)=>{ENOSPC}; }
     type KVec<T> = Vec<T>; struct InFlight;
     mod cfg {\n'''+constants+'}\n'+limits+'\n'
-    methods=['const fn new','fn exhausted','fn owner_quarantine','fn refusal','fn advance','fn take_idle','fn acquire','fn usable','fn claim_sibling','fn reassign_unused_spare','fn warmable_sibling','fn borrow_warm_sibling','fn cancel_empty_slot','fn release']
+    methods=['const fn new','fn owns_live','fn has_live_owner','fn live_owners','fn live_siblings','fn reclaimable_siblings_in','fn reclaimable_siblings(','fn promotes_reclaimable_sibling','fn can_lease_slot','fn exhausted','fn owner_quarantine','fn refusal','fn advance','fn set_owner','fn take_idle','fn acquire(','fn acquire_for','fn unavailable_released','fn total_pair_demand','fn pair_demand','fn usable','fn claim_sibling','fn can_reassign_unused_spare','fn reassign_unused_spare','fn release_unused_sibling','fn reclaim_sibling','fn warmable_sibling','fn borrow_warm_sibling','fn cancel_empty_slot','fn release(']
     code=header+item('struct State')+'\nimpl State {\n'+re.search(r'    const MASK: u64 = .*;',s).group(0)+'\n'+'\n'.join(item(n) for n in methods)+'\n}\n'+'''
     // A queue holds g17::pairs::per_owner() pairs (Backend::pairs): one, or
     // RENDER_PAIRS_MAX on G17D. Both admissions run.
@@ -116,7 +117,7 @@ def admission_tests(root, source):
      assert!(!guarded.reassign_unused_spare(spare4 as u8,Some(4),Some(5)),"destination retains at most two channels");
      assert!(guarded.reassign_unused_spare(spare4 as u8,Some(4),Some(6)));
      assert!((1..=6).all(|owner|guarded.owners.iter().filter(|o|**o==owner).count()<=pairs));
-     let mut recency=State::new();recency.owners[9]=1;recency.owners[2]=1;
+     let mut recency=State::new();recency.set_owner(9,1);recency.set_owner(2,1);
      recency.take_idle(9,1);let epoch=recency.epochs[9];
      assert_eq!(recency.borrow_warm_sibling(1,9),Some(2));
      assert_eq!(recency.epochs[2],0);assert_eq!(recency.epochs[9],epoch);
@@ -177,7 +178,7 @@ def queue_tests(root, source):
     #[derive(Clone,Copy,PartialEq,Eq,Debug)] enum DataMaster {Compute,Tiling,Fragment}
     #[derive(Clone,Copy,PartialEq,Eq,Debug)] struct Id {qid:u8,owner:u64,engine:DataMaster}
     #[derive(Clone,Copy)] struct Identity {id:Id,published:bool}
-    '''+constants+'\n'+item(s,'const fn render_reserve(')+'\n'+item(s,'pub(crate) struct QueueIds')+'\nimpl QueueIds {\n'+''.join(item(s,'pub(crate) fn '+name+'(')+'\n' for name in ['reserve_initial_render','reserve','reserve_for','publish','can_cancel_unpublished','cancel_unpublished'])+''.join(item(s, sig)+'\n' for sig in ['fn render_ids(', 'fn compute_room('])+'}\n'
+    '''+constants+'\n'+item(s,'const fn render_reserve(')+'\n'+item(s,'const fn queue_limit(')+'\n'+item(s,'pub(crate) struct QueueIds')+'\nimpl QueueIds {\n'+''.join(item(s,'pub(crate) fn '+name+'(')+'\n' for name in ['reserve_initial_render','reserve','reserve_for','publish','can_cancel_unpublished','cancel_unpublished'])+''.join(item(s, sig)+'\n' for sig in ['fn render_ids(', 'fn compute_room('])+'}\n'
     test='''
     fn fresh()->QueueIds {QueueIds {entries:[None;QID_COUNT],initial_render:[None;2],leased:0,floor:0}}
     fn main(){
@@ -392,6 +393,7 @@ impl KernelObject {
 }
 struct Allocator<'a> {dev:&'a Device,uat:&'a Uat}
 impl Allocator<'_> {
+ fn backing(&self,size:usize,cpu:CpuMap)->Result<KernelObject> {KernelObject::backing(self.dev,size,cpu)}
 '''+method+'''
 }
 fn case(obstacles:&[(usize,u64,u64)],fault:Option<usize>,size:usize,expected:std::result::Result<u64,i32>,attempts:usize) {

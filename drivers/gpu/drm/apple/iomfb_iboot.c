@@ -26,6 +26,7 @@
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/vmalloc.h>
 
@@ -35,6 +36,7 @@
 #include <drm/drm_probe_helper.h>
 
 #include "afk.h"
+#include "av.h"
 #include "dcp.h"
 #include "dcp-internal.h"
 #include "ibootep.h"
@@ -73,6 +75,10 @@ static void dcp_iboot_rtk_recv(void *cookie, u8 endpoint, u64 message)
 		break;
 	case DPTX_ENDPOINT:
 		ep = READ_ONCE(dcp->dptxep);
+		break;
+	case AV_ENDPOINT:
+		/* Pairs with smp_store_release() in avep_init(). */
+		ep = smp_load_acquire(&dcp->avep);
 		break;
 	}
 	if (IS_ERR_OR_NULL(ep)) {
@@ -135,6 +141,27 @@ static const struct apple_rtkit_ops dcp_iboot_rtkit_ops = {
 	.syslog_is_debug = dcp_iboot_rtk_syslog_debug,
 };
 
+/*
+ * Nothing scans out the bootloader's framebuffers while the main DCP stays
+ * off: drop the simpledrm devices on them, outputs that would show nothing.
+ * This detaches a simpledrm that is bound already, as the built-in one is
+ * long before this probe; one loaded later would bind again.
+ */
+static void dcp_iboot_drop_boot_fbs(void)
+{
+	struct device_node *chosen __free(device_node) = of_find_node_by_path("/chosen");
+
+	for_each_child_of_node_scoped(chosen, np) {
+		struct resource res;
+
+		if (!of_device_is_compatible(np, "simple-framebuffer") ||
+		    of_address_to_resource(np, 0, &res))
+			continue;
+		aperture_remove_conflicting_devices(res.start, resource_size(&res),
+						    dcp_iboot_driver_name());
+	}
+}
+
 static bool dcp_iboot_handoff_quiesced(struct dcp_iboot *ib)
 {
 	struct device_node *chosen __free(device_node) = of_find_node_by_path("/chosen");
@@ -151,7 +178,8 @@ static bool dcp_iboot_handoff_quiesced(struct dcp_iboot *ib)
 	 * a successful setup hands over ON. Restrict this fallback to the
 	 * verified loader build, rather than guessing for other handoffs.
 	 */
-	if (of_property_read_string(chosen, "asahi,m1n1-stage2-version", &version) ||
+	if (aurora_chosen_read_string_pair(chosen, "aurora,aura-stage2-version",
+					   "asahi,m1n1-stage2-version", &version) ||
 	    strcmp(version, "v0.1.0-259-ga30a589a"))
 		return false;
 	for_each_child_of_node_scoped(chosen, np) {
@@ -589,6 +617,8 @@ static void dcp_iboot_detach(struct dcp_iboot *ib)
 	WRITE_ONCE(dcp->quiescing, true);
 	cancel_delayed_work_sync(&ib->av_work);
 	dcp_iboot_kms_stop(ib);
+	av_audiosrv_quiesce(dcp);
+	afk_quiesce(dcp->avep);
 	afk_quiesce(dcp->ibootep);
 	afk_quiesce(dcp->dptx_controller_ep);
 	afk_quiesce(dcp->dptxep);
@@ -625,7 +655,7 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 				 &t8152_dptx_port_ops, 2);
 	if (ret)
 		return dev_err_probe(dev, ret, "no DPTX port service\n");
-	if (disp->pd) {
+	if (disp->usbc) {
 		ret = t8152_dptx_disconnect(disp, 0);
 		if (ret)
 			return dev_err_probe(dev, ret, "cannot release inherited DP link\n");
@@ -635,7 +665,7 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 	 * USB-C negotiation can outlive probe or fail while a monitor sleeps.
 	 * Register the connector first; the hotplug path owns all USB-C links.
 	 */
-	if (disp->pd)
+	if (disp->usbc)
 		sink = false;
 	if (sink) {
 		ret = t8152_dptx_connect(disp, 0);
@@ -668,8 +698,11 @@ static int dcp_iboot_start(struct dcp_iboot *ib)
 		bool flipped;
 
 		if (disp->phy->detect(disp, &flipped) > 0) {
-			if (disp->phy->select)
-				disp->phy->select(disp);
+			if (disp->phy->select) {
+				ret = disp->phy->select(disp);
+				if (ret)
+					return dev_err_probe(dev, ret, "PHY select failed\n");
+			}
 			disp->phy->set_orientation(disp, flipped);
 		}
 	}
@@ -689,6 +722,13 @@ register_kms:
 	ret = dcp_iboot_kms_init(ib);
 	if (ret)
 		return ret;
+#if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
+	if (hdmi_audio) {
+		ret = avep_init(dcp);
+		if (ret)
+			dev_warn(dev, "DP/HDMI audio init failed: %d\n", ret);
+	}
+#endif
 	if (sink) {
 		ret = dcp_iboot_set_boot_mode(ib);
 		if (ret)
@@ -698,9 +738,9 @@ register_kms:
 	if (ret)
 		return ret;
 	WRITE_ONCE(ib->ready, true);
-	if (disp->hpd_gpio || disp->pd)
+	if (disp->hpd_gpio || disp->usbc)
 		drmm_kms_helper_poll_init(&ib->drm);
-	if (disp->pd)
+	if (disp->usbc)
 		queue_delayed_work(system_freezable_wq, &ib->hpd_work,
 				   msecs_to_jiffies(250));
 	drm_client_setup(&ib->drm, NULL);
@@ -708,17 +748,23 @@ register_kms:
 }
 
 /*
- * Without a USB-C display the bootloader drives HDMI from the main DCP
- * (source 0) and never starts DCPEXT0. hdmi_np: DCPEXT0's node, which
- * describes the HDMI PHY.
+ * hdmi_np: DCPEXT0's node, which describes the HDMI PHY; its source select
+ * names the DCP driving HDMI (0 the main DCP, 1 DCPEXT0). On the J873g,
+ * iBoot lights only a monitor on the back-right port, through the main DCP,
+ * and leaves HDMI to the kernel even when HDMI is the only display. A
+ * source a bootloader did set is still adopted.
  */
 int dcp_iboot_probe(struct apple_dcp *dcp)
 {
 	struct device *dev = dcp->dev;
+	/* Read by whichever DCP probes first, before any DCP drives a port. */
+	int boot_link = t8152_atc_boot_link(dev);
 	struct device_node *hdmi_np __free(device_node) = t8152_hdmi_node();
 	int source = hdmi_np ? t8152_hdmi_source(hdmi_np) : -ENODEV;
 	struct t8152_display *disp;
 	struct dcp_iboot *ib;
+	u32 dp_source = 0;
+	bool main_dcp;
 	u32 live;
 	int ret;
 
@@ -726,6 +772,22 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 	    !of_property_present(dev->of_node, "apple,usb-c-ports")) {
 		dev_info(dev, "%s\n", source == 0 ? "HDMI is on the main DCP" :
 			 "no bootloader HDMI link to adopt");
+		return -ENODEV;
+	}
+
+	/*
+	 * A main DCP that the bootloader left without a display cannot power
+	 * one: its SET_POWER never completes, on HDMI or USB-C. It has one
+	 * when it drives HDMI or the bootloader's link on a USB-C port; none
+	 * when iBoot found no monitor on back-right, with HDMI alone too. Then
+	 * leave its outputs to the DCPEXTs, which start cold, and the shared
+	 * HDMI port with them. If the ports could not be read, bind as before.
+	 */
+	of_property_read_u32(dev->of_node, "apple,dp-source", &dp_source);
+	main_dcp = dev->of_node != hdmi_np && !dp_source;
+	if (main_dcp && source != 0 && boot_link == 0) {
+		dcp_iboot_drop_boot_fbs();
+		dev_info(dev, "no display from the bootloader: main DCP off, the DCPEXTs drive the outputs\n");
 		return -ENODEV;
 	}
 
@@ -801,6 +863,9 @@ int dcp_iboot_probe(struct apple_dcp *dcp)
 		dev_warn(dev, "live session not recorded; its DMA stays allocated\n");
 		WRITE_ONCE(dcp->retain_dma, true);
 	}
+	/* The device stays bound from here on: follow the USB-C ports. */
+	if (t8152_typec_init(disp))
+		dev_err(dev, "USB-C ports not followed, no USB-C display\n");
 	if (ret)
 		dev_err(dev, "cannot adopt the DCP: %d\n", ret);
 	else

@@ -3,19 +3,18 @@
 //! Qualified V25G83/V26A428 statistics, decoded from complete copied records.
 //! No record of these firmwares measures power or temperature.
 //!
-//! The 26A428 firmware (the A18 Pro's, and the M5's) and T6041's 25G83
-//! firmware report the performance state the GPU runs at (tags 0x19 and 0x1b),
-//! and their utilisation records carry their own timestamps, from which busy
-//! time is integrated ([`Protocol`]). T6040's 25G83 is left on `Protocol::NONE`
-//! because it has not been measured yet.
+//! The 26A428 firmware (the A18 Pro's, and the M5's) and the 25G83 firmware
+//! (T6040 and T6041) report the performance state the GPU runs at (tags 0x19
+//! and 0x1b), and their utilisation records carry their own timestamps, from
+//! which busy time is integrated ([`Protocol`]).
 //! All state is protected by the device mutex.
 
-pub(super) const UNAVAILABLE: u32 = 0;
-pub(super) const VALID: u32 = 1;
-pub(super) const STALE: u32 = 2;
+pub(crate) const UNAVAILABLE: u32 = 0;
+pub(crate) const VALID: u32 = 1;
+pub(crate) const STALE: u32 = 2;
 /// The firmware never emits the record, so the capability cannot become
 /// valid. Chosen from the firmware match data, never from missing packets.
-pub(super) const UNSUPPORTED: u32 = 3;
+pub(crate) const UNSUPPORTED: u32 = 3;
 
 /// C read callback result; independent capabilities never imply one another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,7 +37,9 @@ pub(crate) struct Readout {
     /// state ([`super::stats::Reader`]); zero for state 0 or where it is unknown.
     pub(crate) achieved_frequency_hz: u64,
     pub(crate) busy_status: u32,
-    pub(crate) _pad: u32,
+    /// Utilisation source selector for `sysfs.c`: 0 = tag 0x13 (G16S/G17P),
+    /// 1 = tag 0x04 (G15/M3 RTKit 2419), 2 = unsupported.
+    pub(crate) util_source: u32,
 }
 
 const _: () = {
@@ -48,6 +49,10 @@ const _: () = {
 };
 
 const TIMER_HZ: u64 = 24_000_000;
+/// Records a firmware statistics ring holds (`fw::channels::STATISTICS_SLOTS`), repeated
+/// here so the decoder builds on its own (`tools/asahi/g17-telemetry-tests.rs`); the kernel
+/// build asserts the two are equal in `channel.rs`.
+pub(crate) const STATISTICS_RING_RECORDS: u32 = 256;
 
 /// What a firmware reports beyond utilisation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,25 +91,34 @@ impl Protocol {
         self.util_period_ticks != 0
     }
 
-    /// A utilisation record more than two intervals after the previous one follows a gap the
-    /// firmware did not report (gated or lost records): it only sets the baseline.
+    /// A utilisation record at most two intervals after the previous one closes the window
+    /// since it. One after a longer gap the firmware did not report (the GPU was gated, or
+    /// records were lost) closes only its own sampling period.
     fn max_window_ticks(self) -> u64 {
         2 * self.util_period_ticks
+    }
+
+    /// How far a record can lag the busy mark and still have been queued: a full statistics
+    /// ring of the other role's utilisation records, one per interval, with a factor of two
+    /// for margin. A record further behind comes from a firmware clock that started again,
+    /// and only sets a new mark.
+    fn rebase_ticks(self) -> u64 {
+        2 * u64::from(STATISTICS_RING_RECORDS) * self.util_period_ticks
     }
 }
 
 #[derive(Default)]
-pub(super) struct Telemetry {
+pub(crate) struct Telemetry {
     view: Readout,
     sums: [u64; 3],
     window_ns: u64,
     timestamp: Option<u64>,
     /// Diagnostic interval only, never used as busy time.
-    pub(super) delta_ticks: Option<u64>,
+    pub(crate) delta_ticks: Option<u64>,
     /// Host receive time of the newest utilisation delivery in this epoch.
     delivery_ns: Option<u64>,
     /// The last two intervals between utilisation deliveries in this epoch.
-    pub(super) delivery_intervals: [Option<u64>; 2],
+    pub(crate) delivery_intervals: [Option<u64>; 2],
     /// The GPU cores were power-gated at the last observation. The firmware
     /// gates them a few milliseconds after the last work completes and emits no
     /// utilisation record while gated, so a gated GPU is idle, not unknown.
@@ -114,9 +128,10 @@ pub(super) struct Telemetry {
     /// Highest valid performance state index for tags 0x19/0x1b, derived from the device's
     /// state-frequency table; zero fails closed and rejects all 0x1b states.
     max_pstate: u32,
-    /// Timestamp of the latest utilisation record in this epoch: the start of the window the
-    /// next one closes.
-    busy_ts: Option<u64>,
+    /// Firmware timestamp up to which busy time has been credited. It is kept across
+    /// epochs: power gates, suspend and restarts end the utilisation average, but never
+    /// let a record at or before this mark be credited again.
+    busy_mark: Option<u64>,
     busy_ns: u64,
     /// End of the latest performance state interval (tag 0x19), in timer ticks.
     pstate_interval_end: Option<u64>,
@@ -125,7 +140,7 @@ pub(super) struct Telemetry {
 impl Telemetry {
     /// Decoder for a firmware that also sends `protocol`'s records, bounding 0x1b performance
     /// state indices to `1..=max_pstate`.
-    pub(super) fn new(protocol: Protocol, max_pstate: u32) -> Self {
+    pub(crate) fn new(protocol: Protocol, max_pstate: u32) -> Self {
         Self {
             protocol,
             max_pstate,
@@ -135,7 +150,7 @@ impl Telemetry {
 
     /// End an epoch. Preserve the reason that formerly valid data is stale,
     /// but never carry an average or a timestamp baseline into a new epoch.
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         if self.view.util_status != UNAVAILABLE {
             self.view.util_status = STALE;
         }
@@ -148,8 +163,7 @@ impl Telemetry {
         self.delivery_ns = None;
         self.delivery_intervals = [None; 2];
         self.gated = false;
-        // Busy time keeps counting across epochs; only the window start is lost.
-        self.busy_ts = None;
+        // Busy time keeps counting across epochs, ordered by its own mark.
         self.pstate_interval_end = None;
     }
 
@@ -157,7 +171,7 @@ impl Telemetry {
     /// any other boundary does, but keep the last published utilisation until
     /// it ages out: it describes the work that ran just before the gate. After
     /// that the GPU reads as idle (0%) for as long as it stays gated.
-    pub(super) fn gate(&mut self) {
+    pub(crate) fn gate(&mut self) {
         let view = self.view;
         self.invalidate();
         self.view.util_status = view.util_status;
@@ -191,7 +205,7 @@ impl Telemetry {
     /// `max_age_ns` is a host policy (two nominal periods), not a packet duration.
     /// Every role contributes one equally weighted sample to the same bounded
     /// collection window. Reads do not consume samples or change the mean.
-    pub(super) fn record(&mut self, words: &[u32; 18], host_ns: u64, max_age_ns: u64) {
+    pub(crate) fn record(&mut self, words: &[u32; 18], host_ns: u64, max_age_ns: u64) {
         match words[0] {
             0x13 => {
                 let values = [words[3], words[4], words[6]];
@@ -264,23 +278,50 @@ impl Telemetry {
         }
     }
 
-    /// Credits the window a utilisation record closes, at its device utilisation. The window
-    /// starts at the previous record of the epoch; a record after a longer gap than
-    /// [`Protocol::max_window_ticks`] (the GPU was gated or records were lost) or one whose
-    /// timestamp went back only sets the baseline, so an idle gap is never credited.
+    /// A utilisation record that is kept out of the utilisation average: one a power boundary
+    /// cut off, or one drained while the cores read gated. The firmware produced it before
+    /// the boundary, so it describes powered time, which its own timestamp places. Only busy
+    /// time takes it; the average, the delivery cadence and the performance state are left
+    /// as they are.
+    pub(crate) fn record_busy(&mut self, words: &[u32; 18]) {
+        if !self.protocol.integrates_busy()
+            || words[0] != 0x13
+            || [words[3], words[4], words[6]].iter().any(|&v| v > 100)
+        {
+            return;
+        }
+        self.integrate_busy(u64::from(words[1]) | (u64::from(words[2]) << 32), words[6]);
+    }
+
+    /// Credits the window a utilisation record closes, at its device utilisation.
+    ///
+    /// Records are credited in firmware timestamp order, from both roles and across
+    /// epochs: a record at or before [`Self::busy_mark`] was already covered and gets
+    /// nothing, so a time interval is never credited twice. A later record closes the
+    /// window since the mark when that is at most [`Protocol::max_window_ticks`]; after a
+    /// longer gap (the cores were gated, or records were lost) it closes only its own
+    /// sampling period, which starts after the mark, so the gap itself is never credited.
+    /// The first record only sets the mark.
     fn integrate_busy(&mut self, timestamp: u64, device: u32) {
-        if let Some(last) = self.busy_ts {
-            let window = timestamp.wrapping_sub(last);
-            if timestamp > last && window <= self.protocol.max_window_ticks() {
+        match self.busy_mark {
+            Some(mark) if timestamp > mark => {
+                let gap = timestamp - mark;
+                let window = if gap <= self.protocol.max_window_ticks() {
+                    gap
+                } else {
+                    self.protocol.util_period_ticks
+                };
                 // At most two 16 ms periods (768000 ticks) x 100 x 10^9: no overflow.
                 let ns = window * u64::from(device) * 1_000_000_000 / (100 * TIMER_HZ);
                 self.busy_ns = self.busy_ns.saturating_add(ns);
             }
+            Some(mark) if mark - timestamp <= self.protocol.rebase_ticks() => return,
+            _ => {}
         }
-        self.busy_ts = Some(timestamp);
+        self.busy_mark = Some(timestamp);
     }
 
-    pub(super) fn read(&self, now_ns: u64, max_age_ns: u64) -> Readout {
+    pub(crate) fn read(&self, now_ns: u64, max_age_ns: u64) -> Readout {
         let mut view = self.view;
         let limit = max_age_ns.saturating_add(self.delivery_slack());
         let expired = |received| now_ns < received || now_ns - received >= limit;
@@ -531,7 +572,7 @@ mod tests {
         busy_ns: 0,
         achieved_frequency_hz: 0,
         busy_status: UNSUPPORTED,
-        _pad: 0,
+        util_source: 0,
     };
 
     fn ticks_ns(ticks: u64) -> u64 {
@@ -591,22 +632,93 @@ mod tests {
         half[6] = 50;
         stats.record(&half, 103, AGE);
         assert_eq!(stats.read(103, AGE).busy_ns, windows + 4_000_000);
-        // A gate, a long gap or a timestamp going back only sets a new baseline.
+        // A gate ends the utilisation epoch, not the busy time: the next record still
+        // closes the window since the last one.
         let before = stats.read(103, AGE).busy_ns;
         stats.gate();
         let mut after = half;
         after[1] += 192_000;
         stats.record(&after, 104, AGE);
-        assert_eq!(stats.read(104, AGE).busy_ns, before);
-        after[1] += 3 * 192_000;
+        assert_eq!(stats.read(104, AGE).busy_ns, before + 4_000_000);
+        // After a longer gap the record closes only its own 8 ms period.
+        let before = stats.read(104, AGE).busy_ns;
+        after[1] += 10 * 192_000;
         stats.record(&after, 105, AGE);
-        assert_eq!(stats.read(105, AGE).busy_ns, before);
+        assert_eq!(stats.read(105, AGE).busy_ns, before + 4_000_000);
+        // A record at or before the mark was already covered.
+        let before = stats.read(105, AGE).busy_ns;
         after[1] -= 1000;
         stats.record(&after, 106, AGE);
+        after[1] += 1000;
+        stats.record(&after, 106, AGE);
         assert_eq!(stats.read(106, AGE).busy_ns, before);
-        // An epoch boundary keeps the total.
+        // An epoch boundary keeps the total and the mark.
         stats.invalidate();
         assert_eq!(stats.read(107, AGE).busy_ns, before);
+        stats.record(&after, 108, AGE);
+        assert_eq!(stats.read(108, AGE).busy_ns, before);
+    }
+
+    fn m5_util(ticks: u64, device: u32) -> [u32; 18] {
+        let mut words = M5_U[0];
+        (words[1], words[2], words[6]) = (ticks as u32, (ticks >> 32) as u32, device);
+        words
+    }
+
+    #[test]
+    fn m5_busy_time_counts_through_frequent_gates() {
+        // A frame-paced load: one record per epoch, a gate between any two.
+        let mut stats = Telemetry::new(Protocol::PSTATE_8MS, 13);
+        let mut ticks = 0x59_0000_0000u64;
+        stats.record(&m5_util(ticks, 100), 1, AGE);
+        for n in 0..10u64 {
+            stats.gate();
+            stats.invalidate();
+            ticks += 250_000; // 10.4 ms: more than one period, at most two.
+            stats.record(&m5_util(ticks, 100), 2 + n, AGE);
+        }
+        assert_eq!(stats.read(20, AGE).busy_ns, 10 * ticks_ns(250_000));
+    }
+
+    #[test]
+    fn m5_records_kept_out_of_the_epoch_still_count_once() {
+        let base = 0x59_0000_0000u64;
+        let mut stats = Telemetry::new(Protocol::PSTATE_8MS, 13);
+        stats.record(&m5_util(base, 100), 1, AGE);
+        // Cut off by a boundary, decoded by its own timestamp.
+        stats.gate();
+        stats.record_busy(&m5_util(base + 192_000, 100));
+        assert_eq!(stats.read(2, AGE).busy_ns, 8_000_000);
+        // It does not start a utilisation sample in the new epoch.
+        assert_eq!(stats.read(2, AGE).util_samples, 0);
+        // A copy of it, from the queue or from the other role, is not counted again,
+        // nor an older record drained later.
+        stats.record(&m5_util(base + 192_000, 100), 3, AGE);
+        stats.record_busy(&m5_util(base + 100_000, 100));
+        assert_eq!(stats.read(3, AGE).busy_ns, 8_000_000);
+        // Interleaved roles split the time between them and never overlap.
+        stats.record_busy(&m5_util(base + 288_000, 100));
+        stats.record(&m5_util(base + 384_000, 100), 4, AGE);
+        stats.record_busy(&m5_util(base + 336_000, 100));
+        assert_eq!(stats.read(4, AGE).busy_ns, 16_000_000);
+        // Records the decoder would refuse are ignored here too.
+        let mut bad = m5_util(base + 576_000, 100);
+        bad[4] = 101;
+        stats.record_busy(&bad);
+        let mut other = m5_util(base + 576_000, 100);
+        other[0] = 0x1b;
+        stats.record_busy(&other);
+        assert_eq!(stats.read(5, AGE).busy_ns, 16_000_000);
+        // A firmware clock that started again only sets a new mark.
+        stats.record_busy(&m5_util(1_000, 100));
+        assert_eq!(stats.read(6, AGE).busy_ns, 16_000_000);
+        stats.record_busy(&m5_util(1_000 + 192_000, 50));
+        assert_eq!(stats.read(7, AGE).busy_ns, 20_000_000);
+        // A firmware that integrates no busy time decodes none of it.
+        let mut legacy = Telemetry::default();
+        legacy.record_busy(&m5_util(base, 100));
+        legacy.record_busy(&m5_util(base + 192_000, 100));
+        assert_eq!(legacy.read(8, AGE).busy_ns, 0);
     }
 
     #[test]
@@ -651,13 +763,14 @@ mod tests {
         words[6] = 25;
         stats.record(&words, 102, AGE);
         assert_eq!(stats.read(102, AGE).busy_ns, 20_000_000);
-        // Up to two periods is one window; longer is a gap the GPU spent gated.
+        // Up to two periods is one window; after a longer gap, which the GPU spent gated,
+        // a record closes only its own 16 ms period.
         words[1] += 768_000;
         stats.record(&words, 103, AGE);
         assert_eq!(stats.read(103, AGE).busy_ns, 28_000_000);
         words[1] += 768_001;
         stats.record(&words, 104, AGE);
-        assert_eq!(stats.read(104, AGE).busy_ns, 28_000_000);
+        assert_eq!(stats.read(104, AGE).busy_ns, 32_000_000);
     }
 
     #[test]
@@ -707,13 +820,14 @@ mod tests {
         words[6] = 50;
         stats.record(&words, 102, AGE);
         assert_eq!(stats.read(102, AGE).busy_ns, 12_000_000);
-        // Up to two periods (16 ms) is one window; longer is a gap.
+        // Up to two periods (16 ms) is one window; after a longer gap only the record's own
+        // period (8 ms at 50%) is credited.
         words[1] += 384_000;
         stats.record(&words, 103, AGE);
         assert_eq!(stats.read(103, AGE).busy_ns, 20_000_000);
         words[1] += 384_001;
         stats.record(&words, 104, AGE);
-        assert_eq!(stats.read(104, AGE).busy_ns, 20_000_000);
+        assert_eq!(stats.read(104, AGE).busy_ns, 24_000_000);
     }
 
     #[test]

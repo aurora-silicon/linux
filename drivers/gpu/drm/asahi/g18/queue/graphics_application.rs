@@ -207,7 +207,7 @@ impl G18ParameterBuffer {
     pub(crate) fn application_aliases(&mut self, vm: &mmu::Vm) -> Result<KVec<mmu::KernelMapping>> {
         let a = self.addresses;
         let bias = crate::g18::address_map::COMPACT_BIAS;
-        let mut aliases = KVec::new();
+        let mut aliases = KVec::with_capacity(9 + self.blocks.len() * 2, GFP_NOWAIT)?;
         for (object, low) in [
             (&mut self.page_list, a.page_list_low),
             (&mut self.metrics, a.metrics_low),
@@ -217,7 +217,7 @@ impl G18ParameterBuffer {
             for address in [low, low + bias] {
                 aliases.push(
                     object.map_alias_at(vm, address, mmu::PROT_GPU_SHARED_RW)?,
-                    GFP_KERNEL,
+                    GFP_NOWAIT,
                 )?;
             }
         }
@@ -225,7 +225,7 @@ impl G18ParameterBuffer {
             aliases.push(
                 self.page_list
                     .map_alias_at(vm, a.page_list_row, mmu::PROT_GPU_SHARED_RW)?,
-                GFP_KERNEL,
+                GFP_NOWAIT,
             )?;
         }
         // Each block object is homed at its own low address; a grown one
@@ -235,11 +235,34 @@ impl G18ParameterBuffer {
             for address in [low, low + bias] {
                 aliases.push(
                     block.map_alias_at(vm, address, mmu::PROT_GPU_SHARED_RW)?,
-                    GFP_KERNEL,
+                    GFP_NOWAIT,
                 )?;
             }
         }
         Ok(aliases)
+    }
+
+    /// Storage the previous VM's renders wrote (every block, grown ones
+    /// included, the scene scratch and the discard page) may still hold its
+    /// data; clear it before another VM maps it. Construction leaves it zero.
+    /// The page list, block table, scene records, metrics and ring cursors
+    /// are kept: they name the PB's own objects and the PM owns their
+    /// progress. The caller proved the render retired and dropped the
+    /// previous VM's aliases.
+    pub(crate) fn clear_client_data(&mut self) -> Result {
+        let clear = |object: &mut MappedObject| {
+            object.with_bytes_mut(|bytes| {
+                bytes.fill(0);
+                Ok(())
+            })
+        };
+        for block in self.blocks.iter_mut() {
+            clear(block)?;
+        }
+        clear(&mut self.scene_scratch)?;
+        clear(&mut self.discard)?;
+        fence(Ordering::SeqCst);
+        Ok(())
     }
 
     /// Blocks backed so far: the initial ones plus every growth.
@@ -305,11 +328,11 @@ impl G18ParameterBuffer {
             mmu::PROT_GPU_SHARED_RW,
         )?;
         let window = object.map_alias_at(storage, address + bias, mmu::PROT_GPU_SHARED_RW)?;
-        let mut aliases = KVec::with_capacity(2, GFP_KERNEL)?;
+        let mut aliases = KVec::with_capacity(2, GFP_NOWAIT)?;
         for at in [address, address + bias] {
             aliases.push(
                 object.map_alias_at(vm, at, mmu::PROT_GPU_SHARED_RW)?,
-                GFP_KERNEL,
+                GFP_NOWAIT,
             )?;
         }
         let first =
@@ -320,9 +343,9 @@ impl G18ParameterBuffer {
         }
         // Firmware owns the blocks once published: nothing below may fail
         // and drop them, so the owner vectors grow first.
-        self.blocks.reserve(1, GFP_KERNEL)?;
-        self.charges.reserve(1, GFP_KERNEL)?;
-        self.window_aliases.reserve(1, GFP_KERNEL)?;
+        self.blocks.reserve(1, GFP_NOWAIT)?;
+        self.charges.reserve(1, GFP_NOWAIT)?;
+        self.window_aliases.reserve(1, GFP_NOWAIT)?;
         for index in 0..added {
             let slot = ((total + index) % capacity) as usize;
             let base = first + index * G18_PB_PAGES_PER_BLOCK;

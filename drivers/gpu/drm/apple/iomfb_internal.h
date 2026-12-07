@@ -103,6 +103,8 @@ typedef void (*dcp_callback_t)(struct apple_dcp *, void *, void *);
 int dcp_push_oob_concurrent(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			    u32 in_len, u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie);
+int dcp_push_try(struct apple_dcp *dcp, bool oob, const struct dcp_method_entry *call,
+		 u32 in_len, u32 out_len, void *data, dcp_callback_t cb, void *cookie);
 void dcp_push(struct apple_dcp *dcp, bool oob, const struct dcp_method_entry *call,
 		     u32 in_len, u32 out_len, void *data, dcp_callback_t cb,
 		     void *cookie);
@@ -124,6 +126,8 @@ u8 dcp_crtc_eotf(struct apple_dcp *dcp, struct drm_crtc *crtc,
 int dcp_crtc_check_hdr(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		       struct drm_atomic_commit *commit);
 void dcp_hdr_metadata_forget(struct apple_dcp *dcp);
+void dcp_hdr_service_bind(struct apple_epic_service *service);
+void dcp_hdr_service_unbind(struct apple_epic_service *service);
 int iomfb_ext26_blank(struct apple_dcp *dcp);
 bool iomfb_ext26_backing_fresh(struct apple_dcp *dcp, struct drm_framebuffer *fb);
 int iomfb_ext26_retain_epoch(struct apple_dcp *dcp);
