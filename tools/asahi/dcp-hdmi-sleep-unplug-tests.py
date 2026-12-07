@@ -264,7 +264,7 @@ int main(void)
 	CHECK(dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0) == -EIO);
 	CHECK(dcp.dptxport[0].connected && dcp.hdmi_release_retry && dcp.hdmi_unplug_notify_owed);
 	CHECK(disconnects == 1 && !fabric_unplugs);
-	dcp_hdmi_s2r_clear_reported(&dcp);
+	dcp_hdmi_s2r_clear_reported(&dcp, false);
 	release_error = 0;
 	CHECK(dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0) == 1);
 	CHECK(!dcp.dptxport[0].connected && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
@@ -275,7 +275,7 @@ int main(void)
 	dcp_hdmi_s2r_note_reported(&dcp, false);
 	con.connected = false;
 	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
-	dcp_hdmi_s2r_clear_reported(&dcp);
+	dcp_hdmi_s2r_clear_reported(&dcp, true);
 	CHECK(dcp.dptxport[0].connected && !dcp.hdmi_s2r_reported);
 	CHECK(dcp.hdmi_release_retry && dcp.hdmi_unplug_notify_owed);
 	CHECK(!disconnects && !fabric_unplugs);
@@ -285,6 +285,41 @@ int main(void)
 	CHECK(!dcp.dptxport[0].connected && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
 	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
 	CHECK(disconnects == 1 && !hpd_events && fabric_unplugs == 1);
+
+	SETUP("late-firmware-unplug", -EIO, false);
+	dcp_hdmi_s2r_note_reported(&dcp, false);
+	dcp_hdmi_s2r_clear_reported(&dcp, true);
+	CHECK(!dcp.hdmi_s2r_reported && dcp.hdmi_release_retry && dcp.hdmi_unplug_notify_owed);
+	con.connected = false;
+	dcp_hdmi_s2r_note_reported(&dcp, false);
+	hpd.level = 0;
+	CHECK(dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0) == 1);
+	CHECK(!dcp.dptxport[0].connected && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
+	CHECK(!dcp_hdmi_release_low(&dcp, DCP_HDMI_RELEASE_CONNECTED, 0));
+	CHECK(disconnects == 1 && !hpd_events && fabric_unplugs == 1);
+
+	SETUP("still-reported", 1, false);
+	dcp_hdmi_s2r_note_reported(&dcp, false);
+	dcp_hdmi_s2r_clear_reported(&dcp, false);
+	CHECK(!dcp.hdmi_s2r_reported && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
+
+	SETUP("stale-at-snapshot", -EIO, false);
+	con.connected = false;
+	dcp_hdmi_s2r_note_reported(&dcp, false);
+	dcp_hdmi_s2r_clear_reported(&dcp, true);
+	CHECK(!dcp.hdmi_s2r_reported && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
+
+	SETUP("released-after-snapshot", -EIO, false);
+	dcp_hdmi_s2r_note_reported(&dcp, false);
+	dcp.dptxport[0].connected = false;
+	dcp_hdmi_s2r_clear_reported(&dcp, true);
+	CHECK(!dcp.hdmi_s2r_reported && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
+
+	SETUP("typec-after-snapshot", -EIO, false);
+	dcp_hdmi_s2r_note_reported(&dcp, false);
+	dcp.active_typec_route = &route;
+	dcp_hdmi_s2r_clear_reported(&dcp, true);
+	CHECK(!dcp.hdmi_s2r_reported && !dcp.hdmi_release_retry && !dcp.hdmi_unplug_notify_owed);
 
 	SETUP("standby-expiry-retry", 0, false);
 	dcp.v27_sleep_transport = true;

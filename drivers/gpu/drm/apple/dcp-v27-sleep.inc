@@ -883,7 +883,7 @@ static void dcp_v27_ext_watch_cancel(void *data)
 	cancel_delayed_work_sync(data);
 }
 
-static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
+static int dcp_v27_hdmi_sample(struct apple_dcp *dcp, bool prior_high, bool *inconclusive)
 {
 	enum dcp_hdmi_release_scope scope = t6050_ext_sleep ?
 		DCP_HDMI_RELEASE_ALL : DCP_HDMI_RELEASE_CONNECTED;
@@ -891,8 +891,10 @@ static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
 	s64 edges;
 	int hpd;
 
+	if (inconclusive)
+		*inconclusive = false;
 	if (!dcp->hdmi_hpd)
-		return;
+		return 0;
 
 	scoped_guard(mutex, &dcp->hdmi_off_lock) {
 		hpd = gpiod_get_value_cansleep(dcp->hdmi_hpd);
@@ -901,14 +903,22 @@ static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
 		} else if (!hpd && dcp->hdmi_crtc_off && hdmi && READ_ONCE(hdmi->connected) &&
 			   !READ_ONCE(dcp->active_typec_route)) {
 			dcp_hdmi_off_set_unplug(dcp, true);
-			return;
+			return 0;
 		}
 	}
 	/* The sample after unmask can distinguish two converter pulses. */
-	if (!hpd && dcp_hdmi_qualify_low(dcp, scope, &edges))
-		dcp_hdmi_release_low(dcp, scope, edges);
+	if (!hpd) {
+		bool released = dcp_hdmi_qualify_low(dcp, scope, &edges) &&
+				dcp_hdmi_release_low(dcp, scope, edges) > 0;
 
-	dcp_hdmi_replay_plug(dcp, hpd > 0);
+		if (inconclusive)
+			*inconclusive = !released;
+	} else if (hpd < 0 && inconclusive) {
+		*inconclusive = true;
+	}
+
+	dcp_hdmi_replay_plug(dcp, hpd > 0 || (hpd < 0 && prior_high));
+	return hpd;
 }
 
 /*
@@ -919,6 +929,7 @@ static void dcp_v27_hdmi_sample(struct apple_dcp *dcp)
 static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	bool inconclusive = false;
 
 	if (!dcp_v27_external(dcp))
 		return;
@@ -926,12 +937,13 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 		s->ext_dark_owed = false;
 	dcp_fabric_sleep_done(dcp);
 	if (dcp->s2r_hdmi_irq_disabled && !READ_ONCE(dcp->crashed)) {
-		dcp_v27_hdmi_sample(dcp);
+		int pre = dcp_v27_hdmi_sample(dcp, false, NULL);
+
 		dcp_s2r_hdmi_irq_enable(dcp);
 		/* Catch either edge between the masked sample and enable_irq(). */
-		dcp_v27_hdmi_sample(dcp);
+		dcp_v27_hdmi_sample(dcp, pre > 0, &inconclusive);
 	}
-	dcp_hdmi_s2r_clear_reported(dcp);
+	dcp_hdmi_s2r_clear_reported(dcp, inconclusive);
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)

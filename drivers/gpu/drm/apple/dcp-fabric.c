@@ -1393,12 +1393,12 @@ void dcp_hdmi_s2r_note_reported(struct apple_dcp *dcp, bool merge)
 	dcp->hdmi_s2r_reported = reported || (merge && dcp->hdmi_s2r_reported);
 }
 
-void dcp_hdmi_s2r_clear_reported(struct apple_dcp *dcp)
+void dcp_hdmi_s2r_clear_reported(struct apple_dcp *dcp, bool inconclusive)
 {
 	guard(mutex)(&dcp_typec_fabric_lock);
 	if (dcp->hdmi_s2r_reported && !dcp->active_typec_route &&
 	    READ_ONCE(dcp->dptxport[0].connected) &&
-	    (!dcp->connector || !READ_ONCE(dcp->connector->connected))) {
+	    (inconclusive || !dcp->connector || !READ_ONCE(dcp->connector->connected))) {
 		dcp->hdmi_release_retry = true;
 		dcp->hdmi_unplug_notify_owed = true;
 	}

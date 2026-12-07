@@ -62,7 +62,7 @@ def hotplug_branch(src):
 
 
 def function(src, name):
-    m = re.search(rf'^(?:static )?(?:bool|void) {name}\([^;{{}}]+\)\n\{{\n.*?^\}}\n', src, re.M | re.S)
+    m = re.search(rf'^(?:static )?(?:bool|void|int) {name}\([^;{{}}]+\)\n\{{\n.*?^\}}\n', src, re.M | re.S)
     if not m:
         sys.exit(f'{name}() not found in {DCP}')
     return m.group(0)
@@ -248,6 +248,7 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 	struct apple_connector hdmi = { 1 };
 	struct gpio_desc gpio;
 	struct apple_dcp dcp;
+	int pre = 0;
 	int i = 0;
 
 	memset(&dcp, 0, sizeof(dcp));
@@ -272,7 +273,10 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 				cancel_delayed_work(&dcp.hdmi_off_unplug_wq);
 			} else if (ev[i].kind == MASKED_SAMPLE || ev[i].kind == UNMASKED_SAMPLE) {
 				dcp.s2r_hdmi_irq_disabled = ev[i].kind == MASKED_SAMPLE;
-				dcp_v27_hdmi_sample(&dcp);
+				if (dcp.s2r_hdmi_irq_disabled)
+					pre = dcp_v27_hdmi_sample(&dcp, false, NULL);
+				else
+					dcp_v27_hdmi_sample(&dcp, pre > 0, NULL);
 			} else {
 				hotplug(&dcp, &c);
 			}
