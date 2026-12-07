@@ -2192,12 +2192,17 @@ impl SepData {
             return;
         }
         if !sensor::is_bound() {
-            dev_warn_ratelimited!(
-                this.dev,
-                "sensor: still unbound at late attach; capture unavailable until an enrol or verify brings the sensor up\n"
-            );
-            diag::sensor_attach(registration::AttachState::NotReady);
+            if dt::no_biometric_sensor() {
+                dev_warn_ratelimited!(
+                    this.dev,
+                    "sensor: absent at late attach; capture unavailable\n"
+                );
+                diag::sensor_attach(registration::AttachState::NotReady);
+                this.capture_end();
+                return;
+            }
             this.capture_end();
+            Self::defer_late_attach(this);
             return;
         }
         dev_info_ratelimited!(
