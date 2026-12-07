@@ -31,7 +31,9 @@ AVE = ROOT / 'drivers/media/platform/apple/ave'
 
 def load(path):
     out = []
-    for e in json.loads(Path(path).read_text())['builds']:
+    facts = json.loads(Path(path).read_text())
+    assert facts.get('kind') == 'ave', f"{path}: not an AVE facts file (kind {facts.get('kind')!r})"
+    for e in facts['builds']:
         crc = int(e['text_crc'], 16)
         assert 0 < crc <= 0xffffffff, f"{e['soc']} {e['build']}: CRC out of range"
         out.append({'define': f"AVE_FW_TEXT_CRC_{e['soc'].upper()}_{e['build'].upper()}", 'build': e['build'],
