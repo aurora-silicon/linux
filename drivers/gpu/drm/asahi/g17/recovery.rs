@@ -49,6 +49,9 @@ pub(super) struct Entries {
     exact_qids: u128,
     /// QIDs with a valid record.
     queues: u128,
+    /// The sequence (stamp >> 8) of the first record on the blamed queue the firmware flagged
+    /// guilty: the command it held responsible.
+    blamed_guilty: Option<u32>,
     /// The first records, for the recovery's log line.
     shown: Shown,
 }
@@ -147,9 +150,9 @@ pub(super) trait Queues {
     fn render_pass_started(&self, qid: u8, stamp: u64) -> Option<bool>;
     /// Read while firmware is halted, like `render_pass_started`. The QIDs of every pair of a VM
     /// an earlier recovery found guilty with a render that started and did not finish. Without
-    /// one, `Suspects` the VM whose such render started first, unless another VM holds compute
-    /// work, which these records cannot see. `NoCulprit` when the oldest published render of the
-    /// pair holding `blamed` had not started and no VM can be named; None keeps the firmware's
+    /// one, `Suspects` the VM whose such render started first. Without a running render:
+    /// `Unstarted` when the oldest fresh render of the pair holding `blamed` reads unstarted,
+    /// `NoCulprit` when all of that pair's fresh renders finished; None keeps the firmware's
     /// blame.
     fn render_culprit(&self, _blamed: u8) -> Option<Attribution> { None }
     /// Copy every retained queue's live producer to its recovery target, then
@@ -389,11 +392,15 @@ pub(super) fn service<H: Host>(
     // Every listed command was in flight when firmware stopped. Firmware may
     // still retire it with stamps and records that look like success, so it is
     // marked before firmware resumes and never reports success.
-    let entries = read_entries(host);
+    let entries = read_entries(host, request.blamed);
     host.note_kill_sightings(host.recovery().accepted.wrapping_sub(1));
     host.transition(3, 0)?;
     // The records are copied: log them once the firmware runs again.
     pr_warn!("G17: recovery gen {} table: {} records [{}]\n", request.generation, entries.listed, entries.shown);
+    if let Attribution::Unstarted(sequence) = attribution {
+        pr_warn!("G17: recovery gen {} blamed render sequence {:#x} reads unstarted; the firmware's guilty record names {:x?}\n",
+            request.generation, sequence, entries.blamed_guilty);
+    }
     if host.recovery_state()? != 0 {
         return Err(EIO);
     }
@@ -483,7 +490,8 @@ fn report_clients<Q: Queues>(queues: &Q, generation: u64, entries: &Entries, bla
 /// left over from an earlier restart, so the walk ends there. M5's need not be packed, so all
 /// of its records are walked and invalid ones skipped; they only classify the recovery, while
 /// on G17P every listed command is marked interrupted. A failed read keeps what was read so far.
-fn read_entries<H: Host>(host: &mut H) -> Entries {
+/// The first guilty record on the `blamed` queue names the command the firmware held responsible.
+fn read_entries<H: Host>(host: &mut H, blamed: Option<u8>) -> Entries {
     let mut entries = Entries::default();
     let m5 = host.is_m5();
     for index in 0..RECOVERY_RECORDS {
@@ -501,6 +509,9 @@ fn read_entries<H: Host>(host: &mut H) -> Entries {
             continue;
         }
         let qid = ((flags >> 4) & 0x7f) as u8;
+        if flags & u32::from(GUILTY) != 0 && blamed == Some(qid) {
+            entries.blamed_guilty.get_or_insert(stamp >> 8);
+        }
         let matched = match host.note_interrupted(qid, stamp) {
             Interrupted::Exact => {
                 entries.exact += 1;
@@ -529,8 +540,9 @@ fn read_entries<H: Host>(host: &mut H) -> Entries {
 /// guilty, never poisoned, never forgiven and never killed, until the restart storm limit
 /// (2026-11-19 19:12 UTC, 2026-11-20 15:03 UTC).
 /// Also returns the error the firmware's blamed render fails with. None when attribution cleared
-/// it: a blamed render that had not started while others had (or with no culprit at all) is
-/// innocent, and its work is spared like that of every other innocent VM. ECANCELED when the
+/// it: a blamed render that had not started while others had, or that reads unstarted while the
+/// firmware's guilty record names other work (or with no culprit at all), is innocent, and its
+/// work is spared like that of every other innocent VM. ECANCELED when the
 /// blame is collateral: the render is discarded and never replayed, and, as for every command a
 /// recovery discards, its client is not told (`Completion::report`), so a bystander blamed once
 /// keeps its device. EIO when evidence or a repeat confirms the blame, or ownership is unknown.
@@ -549,10 +561,18 @@ fn classify<Q: Queues>(
 ) -> (u128, Option<Error>, bool, bool) {
     let mut guilty_qids = entries.guilty | blamed.map_or(0, |qid| 1u128 << qid);
     let cancelled = entries.cancelled;
+    // A blamed render that reads unstarted is the hung one when the firmware's guilty record
+    // names it: its vertex stage never completed. A record naming other work, such as work an
+    // earlier restart already discarded, leaves it a starved bystander.
+    let attribution = match attribution {
+        Attribution::Unstarted(sequence) if entries.blamed_guilty == Some(sequence) => Attribution::Firmware,
+        Attribution::Unstarted(_) => Attribution::NoCulprit,
+        attribution => attribution,
+    };
     match attribution {
         Attribution::Firmware => {}
         Attribution::Queues(qids) | Attribution::Suspects(qids) => guilty_qids = qids,
-        Attribution::NoCulprit => guilty_qids = 0,
+        Attribution::NoCulprit | Attribution::Unstarted(_) => guilty_qids = 0,
     }
     let no_culprit = attribution == Attribution::NoCulprit;
     // Only the firmware, or the pass records' suspicion, names these queues. A reason-0 restart
@@ -824,7 +844,7 @@ mod tests {
     #[test]
     fn recovery_table_ends_at_its_first_invalid_record() {
         let mut host = Table::new(false);
-        let entries = read_entries(&mut host);
+        let entries = read_entries(&mut host, None);
         assert_eq!(entries.listed, 2);
         assert_eq!(entries.guilty, 1u128 << 17);
         assert_eq!(entries.cancelled, 0);
@@ -832,18 +852,24 @@ mod tests {
         assert_eq!(entries.exact_qids, (1u128 << 12) | (1u128 << 17));
         // Leftover records blame and cancel nothing and mark no bystander's command.
         assert_eq!(host.marked, (1u128 << 12) | (1u128 << 17));
+        // The guilty record on the blamed queue names its command (stamp 1: sequence 0); an
+        // unflagged record and a leftover one name nothing.
+        assert_eq!(read_entries(&mut Table::new(false), Some(17)).blamed_guilty, Some(0));
+        assert_eq!(read_entries(&mut Table::new(false), Some(12)).blamed_guilty, None);
+        assert_eq!(read_entries(&mut Table::new(false), Some(40)).blamed_guilty, None);
     }
 
     #[test]
     fn m5_recovery_table_is_walked_past_invalid_records() {
         let mut host = Table::new(true);
-        let entries = read_entries(&mut host);
+        let entries = read_entries(&mut host, None);
         assert_eq!(entries.listed, 4);
         assert_eq!(entries.guilty, (1u128 << 17) | (1u128 << 40) | (1u128 << 41));
         assert_eq!(entries.cancelled, 1u128 << 40);
-        // The M5 table only classifies.
+        // The M5 table only classifies: its stamps name no G17P sequence.
         assert_eq!((entries.exact, entries.fallback, entries.exact_qids), (0, 0, 0));
         assert_eq!(host.marked, 0);
+        assert_eq!(read_entries(&mut Table::new(true), Some(17)).blamed_guilty, None);
     }
 
     #[test]
@@ -1019,7 +1045,11 @@ mod tests {
         }
         /// As [`Self::restart`], with render attribution (`render_culprit`) deciding the blame.
         fn restart_as(&mut self, blamed: u8, dropped: u128, attribution: Attribution) -> bool {
-            let entries = Entries { exact_qids: dropped, ..Entries::default() };
+            self.restart_recorded(blamed, dropped, attribution, None)
+        }
+        /// As [`Self::restart_as`], the table's first guilty record on `blamed` naming `guilty`.
+        fn restart_recorded(&mut self, blamed: u8, dropped: u128, attribution: Attribution, guilty: Option<u32>) -> bool {
+            let entries = Entries { exact_qids: dropped, blamed_guilty: guilty, ..Entries::default() };
             self.1 += 1;
             let generation = self.1;
             let (_, blamed_error, leftover, _) = classify(self, entries, Some(blamed), attribution, generation);
@@ -1267,6 +1297,37 @@ mod tests {
         queues.restart_as(59, 1 << 61, Attribution::Suspects(3 << 60));
         assert!(deqp.recovery_guilty() && deqp.get() != 0);
         assert!(!slow.recovery_guilty() && slow.get() == 0);
+    }
+
+    #[test]
+    fn a_render_hung_in_its_vertex_stage_is_guilty_at_its_second_blame() {
+        // 2026-12-07 (m4.255): a mesh workgroup past ~40 ms restarts the GPU with reason 0; the
+        // firmware blames its tiler queue and its guilty record names the render, which reads
+        // [0, 0] because its vertex stage never completed. The first blame is collateral.
+        let (meshdraw, hyprland, x) = (vm(), vm(), vm());
+        let mut queues = Cascade::new([([60, 61], &meshdraw), ([4, 5], &hyprland), ([62, 63], &x), ([64, 65], &x)]);
+        assert!(!queues.restart_recorded(61, 1 << 61, Attribution::Unstarted(0x4fc2d), Some(0x4fc2d)));
+        assert!(!meshdraw.recovery_guilty() && meshdraw.get() == 0);
+        // Its next render hangs the same way with nothing retired: the VM is guilty.
+        queues.submit(61);
+        queues.restart_recorded(61, 1 << 61, Attribution::Unstarted(0x4fc2e), Some(0x4fc2e));
+        assert!(meshdraw.recovery_guilty() && meshdraw.get() != 0);
+        assert!(!hyprland.recovery_guilty() && hyprland.get() == 0);
+    }
+
+    #[test]
+    fn an_unstarted_render_the_firmware_record_does_not_name_is_spared() {
+        // #4369: the firmware blamed a queue again for work an earlier restart had discarded; the
+        // pair's fresh successor reads [0, 0], but the guilty record names the discarded group.
+        let (chromium, x) = (vm(), vm());
+        let mut queues = Cascade::new([([56, 57], &chromium), ([62, 63], &x), ([64, 65], &x), ([66, 67], &x)]);
+        for _ in 0..3 {
+            queues.restart_recorded(57, 1 << 57, Attribution::Unstarted(0x101), Some(0x100));
+            assert!(!chromium.recovery_guilty() && chromium.get() == 0);
+        }
+        // Without a guilty record on the blamed queue nothing names the render either.
+        queues.restart_recorded(57, 1 << 57, Attribution::Unstarted(0x102), None);
+        assert!(!chromium.recovery_guilty() && chromium.get() == 0);
     }
 
     #[test]
