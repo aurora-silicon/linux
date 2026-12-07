@@ -303,7 +303,7 @@ nouveau_pwm_is_visible(const void *data, u32 attr, int channel)
 	    therm->fan_get(therm) < 0)
 		return 0;
 
-	if (nvkm_pmu_fan_controlled(therm->subdev.device)) {
+	if (nvkm_therm_fan_hw_controlled(therm)) {
 		if (attr == hwmon_pwm_input)
 			return 0444;
 		return 0;
@@ -700,7 +700,7 @@ nouveau_hwmon_init(struct drm_device *dev)
 		if (nvkm_therm_temp_get(therm) >= 0)
 			special_groups[i++] = &temp1_auto_point_sensor_group;
 		if (therm->fan_get && therm->fan_get(therm) >= 0 &&
-		    !nvkm_pmu_fan_controlled(therm->subdev.device))
+		    !nvkm_therm_fan_hw_controlled(therm))
 			special_groups[i++] = &pwm_fan_sensor_group;
 	}
 

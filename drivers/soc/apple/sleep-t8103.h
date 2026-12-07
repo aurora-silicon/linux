@@ -443,7 +443,7 @@ static struct t8103_sleep {
 	int sep_ps_gated;
 	u32 sep_ps;
 	u32 wake_entry[T8103_WAKE_WORDS];
-	u8 mux_timeouts, cluster_timeouts;
+	u8 mux_timeouts;
 	int cluster_wake_ret[ARRAY_SIZE(t8103_cluster)];
 	u8 mux_wake_timeouts;
 	/* Every interrupt line masked once for this commit (E14 before the timer) */
@@ -854,7 +854,6 @@ static int t8103_sleep_begin(struct apple_sleep *s)
 	t->aic_masked = false;
 	t->sep_pg_cleared = false;
 	t->mux_timeouts = 0;
-	t->cluster_timeouts = 0;
 	t->mux_wake_timeouts = 0;
 	t->gfx_wake_err = 0;
 	t->nco_forced = 0;
@@ -1476,9 +1475,6 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	/* E6, E7: E cluster to 0 first, then P cluster to 0 */
 	writel(readl(s->ps + T8103_CLUSTER_E) & ~PS_TARGET, s->ps + T8103_CLUSTER_E);
 	writel(readl(s->ps + T8103_CLUSTER_P) & ~PS_TARGET, s->ps + T8103_CLUSTER_P);
-	if (readl_poll_timeout_atomic(s->ps + T8103_CLUSTER_P, v, !(v & T8103_CLUSTER_BUSY), 1,
-				      CLUSTER_TIMEOUT_US))
-		t->cluster_timeouts++;
 	/* E8: AUTO_ENABLE off on the always-on words */
 	for (i = 0; i < ARRAY_SIZE(t8103_auto_off); i++)
 		writel(readl(s->ps + t8103_auto_off[i]) & ~PS_AUTO_ENABLE,
@@ -1687,9 +1683,9 @@ static void t8103_sleep_finish(struct apple_sleep *s)
 	t->attempt = false;
 	if (!t->committed)
 		return;
-	dev_info(s->dev, "T8103: commit: wake status at entry %08x %08x %08x %08x %08x, mux timeouts %u, cluster timeouts %u, SEP wait %s\n",
+	dev_info(s->dev, "T8103: commit: wake status at entry %08x %08x %08x %08x %08x, mux timeouts %u, SEP wait %s\n",
 		 t->wake_entry[0], t->wake_entry[1], t->wake_entry[2], t->wake_entry[3],
-		 t->wake_entry[4], t->mux_timeouts, t->cluster_timeouts,
+		 t->wake_entry[4], t->mux_timeouts,
 		 t->sep_pg_cleared ? "cleared" : "kept");
 	dev_info(s->dev, "T8103: SEP power state %#x at the commit (gate wait %d)\n", t->sep_ps,
 		 t->sep_ps_gated);

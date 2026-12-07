@@ -74,7 +74,8 @@
 #define GP100_FBPA_TRAIN_CMD_RD		0xa4040000U
 #define GP100_FBPA_TRAIN_CMD_WR		0xa4080000U
 #define GP100_FBPA_TRAIN_CMD_TRACK	0x250c0000U
-#define GP100_FBPA_TRAIN_PAT_MASK	0x03d3U
+#define GP100_FBPA_TRAIN_PAT_GDDR5X	0x03c3U
+#define GP100_FBPA_TRAIN_PAT_GDDR5	0x03d3U
 #define GP100_BIOS_MCLK_DOMAIN		0x02
 #define GP100_DCB_GPIO_MEM_VREF		0x2e
 
@@ -433,6 +434,8 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 	rbase = nvbios_rammapTe(bios, &ver, &hdr, &cnt, &len, &snr, &ssz);
 	if (!rbase || ver != 0x11 || !cnt || !snr || hdr < 0x15)
 		return -ENOENT;
+	if (rbase + hdr + (u32)cnt * ((u32)len + (u32)snr * ssz) > bios->size)
+		return -EINVAL;
 
 	scripts_ptr = nvbios_rd32(bios, rbase + 0x10);
 	scripts_cnt = nvbios_rd08(bios, rbase + 0x14);
@@ -480,9 +483,6 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 		return -EOPNOTSUPP;
 
 	cfg->use_drampll = !!(cfg->flags7 & 0x08);
-	/* Reject DRAMPLL entries that require an FBVDDQ (GPIO 0x18) step. */
-	if (cfg->use_drampll && !(cfg->flags2 & 0x04))
-		return -EOPNOTSUPP;
 	if (cmd_cnt > 16) {
 		if (cfg->use_drampll)
 			return -EINVAL;
@@ -494,6 +494,10 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 		cfg->has_cmd_bank = true;
 	}
 
+	if (scripts_cnt &&
+	    (scripts_ptr >= bios->size ||
+	     scripts_ptr + (u32)scripts_cnt * 4 > bios->size))
+		return -EINVAL;
 	for (i = 0; i < scripts_cnt; i++) {
 		if (nvbios_rd32(bios, scripts_ptr + i * 4) == script_off) {
 			cfg->bank = i;
@@ -508,7 +512,7 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 		return -ENOENT;
 
 	tbase = nvbios_rd32(bios, bit_p.offset + 8);
-	if (!tbase)
+	if (!tbase || tbase + 6 > bios->size)
 		return -ENOENT;
 
 	tver = nvbios_rd08(bios, tbase + 0);
@@ -521,6 +525,8 @@ gp100_ram_vbios_timing(struct nvkm_subdev *subdev, u32 target_mhz,
 		return -EINVAL;
 
 	te = tbase + thdr + tidx * telen;
+	if (te + telen > bios->size)
+		return -EINVAL;
 	cfg->tregs[0] = nvbios_rd32(bios, te + 0x00); /* 0x9a0290 */
 	cfg->tregs[1] = nvbios_rd32(bios, te + 0x04); /* 0x9a0294 */
 	cfg->tregs[2] = nvbios_rd32(bios, te + 0x08); /* 0x9a0298 */
@@ -678,9 +684,14 @@ gp100_ram_train_load(struct nvkm_ram *ram)
 			break;
 	}
 
-	if (!ret && (train->mask & GP100_FBPA_TRAIN_PAT_MASK) !=
-		    GP100_FBPA_TRAIN_PAT_MASK)
-		ret = -EINVAL;
+	{
+		u16 want_mask = (ram->type == NVKM_RAM_TYPE_GDDR5) ?
+				GP100_FBPA_TRAIN_PAT_GDDR5 :
+				GP100_FBPA_TRAIN_PAT_GDDR5X;
+
+		if (!ret && (train->mask & want_mask) != want_mask)
+			ret = -EINVAL;
+	}
 
 	if (!ret) {
 		/*
@@ -1186,7 +1197,7 @@ static int
 gp100_ram_select_vbios_target(struct nvkm_subdev *subdev,
 			      const struct nvbios_pll *refmpll,
 			      const struct nvbios_pll *drampll,
-			      bool allow_drampll,
+			      bool allow_drampll, u8 boot_fbvddq,
 			      const struct gp100_ram_saved *s,
 			      u32 *target_mhz,
 			      struct gp100_refmpll_plan *rplan,
@@ -1237,6 +1248,9 @@ gp100_ram_select_vbios_target(struct nvkm_subdev *subdev,
 
 			if (!allow_drampll || !drampll)
 				continue;
+			/* Skip DRAMPLL ranges that require an FBVDDQ step. */
+			if ((cand_cfg.flags2 & 0x04) != (boot_fbvddq & 0x04))
+				continue;
 			if (gp100_ram_plan_drampll(refmpll, drampll, mhz * 1000,
 						   max_khz, &cand_dplan))
 				continue;
@@ -1257,14 +1271,16 @@ gp100_ram_select_vbios_target(struct nvkm_subdev *subdev,
 	}
 
 	/*
-	 * When the card's highest Perf v0x50 P-states use QDR (rejected by
-	 * gp100_ram_vbios_timing), select the highest non-QDR DRAMPLL range
+	 * When the card's highest Perf v0x50 P-states use QDR or require an
+	 * FBVDDQ step, select the highest compatible non-QDR DRAMPLL range
 	 * below max_perf_mhz from RamMap v0x11.
 	 */
 	if (allow_drampll && drampll && max_perf_mhz > best_mhz) {
 		rbase = nvbios_rammapTe(bios, &ver, &hdr, &cnt, &len,
 					&snr, &ssz);
-		if (rbase && ver == 0x11 && cnt && snr && hdr >= 0x15) {
+		if (rbase && ver == 0x11 && cnt && snr && hdr >= 0x15 &&
+		    rbase + hdr + (u32)cnt * ((u32)len + (u32)snr * ssz) <=
+		    bios->size) {
 			for (i = 0; i < cnt; i++) {
 				u32 e = rbase + hdr + i * (len + snr * ssz);
 				u16 lo = nvbios_rd16(bios, e + 0);
@@ -1282,6 +1298,9 @@ gp100_ram_select_vbios_target(struct nvkm_subdev *subdev,
 							   &cand_cfg))
 					continue;
 				if (!cand_cfg.use_drampll)
+					continue;
+				if ((cand_cfg.flags2 & 0x04) !=
+				    (boot_fbvddq & 0x04))
 					continue;
 				if (gp100_ram_plan_drampll(refmpll, drampll,
 							   cap_mhz * 1000,
@@ -1338,23 +1357,13 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 		return 0;
 	}
 
-	has_drampll = ram->type == NVKM_RAM_TYPE_GDDR5X &&
-		      !nvbios_pll_parse(device->bios, GP100_DRAMPLL_REG,
+	has_drampll = !nvbios_pll_parse(device->bios, GP100_DRAMPLL_REG,
 					&drampll);
 
 	s.mr0 = nvkm_rd32(device, 0x9a0300);
 	s.mr1 = nvkm_rd32(device, 0x9a0330);
 	s.mr7 = nvkm_rd32(device, 0x9a0348);
 	s.mr8 = nvkm_rd32(device, 0x9a0354);
-	ret = gp100_ram_select_vbios_target(subdev, &refmpll,
-					    has_drampll ? &drampll : NULL,
-					    has_drampll, &s, &target_mhz,
-					    &rplan, &dplan, &cfg);
-	if (ret)
-		return 0;
-
-	target_out_mhz = cfg.use_drampll ? dplan.out_khz / 1000 :
-					   rplan.out_khz / 1000;
 
 	mclk_before = gp100_ram_measure_mclk_mhz(device);
 	if (!mclk_before) {
@@ -1362,33 +1371,34 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 			  "ram: unable to measure boot MCLK; keeping stock clocks\n");
 		return 0;
 	}
-	if (mclk_before + 25 >= target_out_mhz)
-		return 0;
 
 	ret = gp100_ram_vbios_timing(subdev, mclk_before,
 				     s.mr0, s.mr1, s.mr7, s.mr8, &boot_cfg);
-	if (ret || boot_cfg.use_drampll) {
+	if (ret) {
 		nvkm_warn(subdev,
 			  "ram: boot MCLK %u MHz VBIOS timing lookup failed (%d); keeping stock clocks\n",
 			  mclk_before, ret);
 		return 0;
 	}
+	if (boot_cfg.use_drampll)
+		return 0;
+
+	ret = gp100_ram_select_vbios_target(subdev, &refmpll,
+					    has_drampll ? &drampll : NULL,
+					    has_drampll, boot_cfg.flags2 & 0x04,
+					    &s, &target_mhz, &rplan, &dplan,
+					    &cfg);
+	if (ret)
+		return 0;
+
+	target_out_mhz = cfg.use_drampll ? dplan.out_khz / 1000 :
+					   rplan.out_khz / 1000;
+	if (mclk_before + 25 >= target_out_mhz)
+		return 0;
 
 	fbpa_mask = gp100_ram_active_fbpa_mask(device);
 	if (!fbpa_mask)
 		return 0;
-
-	if (cfg.use_drampll &&
-	    ((cfg.flags2 ^ boot_cfg.flags2) & 0x04)) {
-		ret = gp100_ram_select_vbios_target(subdev, &refmpll, NULL,
-						    false, &s, &target_mhz,
-						    &rplan, &dplan, &cfg);
-		if (ret)
-			return 0;
-		target_out_mhz = rplan.out_khz / 1000;
-		if (mclk_before + 25 >= target_out_mhz)
-			return 0;
-	}
 
 	if (cfg.use_drampll) {
 		ret = gp100_ram_train_load(ram);
@@ -1397,9 +1407,11 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 				  "ram: VBIOS M0205/M0209 PATRAM load failed (%d); falling back to REFMPLL\n",
 				  ret);
 			ret = gp100_ram_select_vbios_target(subdev, &refmpll,
-							    NULL, false, &s,
-							    &target_mhz, &rplan,
-							    &dplan, &cfg);
+							    NULL, false,
+							    boot_cfg.flags2 & 0x04,
+							    &s, &target_mhz,
+							    &rplan, &dplan,
+							    &cfg);
 			if (ret)
 				return 0;
 			target_out_mhz = rplan.out_khz / 1000;
