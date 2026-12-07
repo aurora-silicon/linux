@@ -5,6 +5,7 @@
  */
 
 #include <kunit/test.h>
+#include <linux/limits.h>
 #include <linux/string.h>
 
 #include "spi-apple-qspi-policy.h"
@@ -403,6 +404,65 @@ static void qspi_policy_sfdp(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_qspi_sfdp_size(0x80000000 | 1), 0ULL);
 }
 
+static void qspi_policy_window_overflow(struct kunit *test)
+{
+	/* start + size wrapping past U64_MAX must not pass the 16 MiB cap. */
+	KUNIT_EXPECT_FALSE(test, apple_qspi_window_valid(1, 2, 0,
+							 0xffffffffffff0000ULL,
+							 0x10000ULL));
+	KUNIT_EXPECT_FALSE(test, apple_qspi_window_valid(1, 2, 0,
+							 0xfffffffffff00000ULL,
+							 0x100000ULL));
+	KUNIT_EXPECT_FALSE(test, apple_qspi_window_valid(1, 2, 0,
+							 0xffffffffff000000ULL,
+							 0x2000000ULL));
+}
+
+static void qspi_policy_protected_bounds(struct kunit *test)
+{
+	unsigned long long s, e;
+
+	/* SEC=1, BP=5 asks for 32 KiB: must clamp to a 16 KiB part without underflow. */
+	KUNIT_ASSERT_EQ(test, apple_qspi_protected_range(0xef, 0x54, 0x4000, &s, &e), 1);
+	KUNIT_EXPECT_EQ(test, s, 0ULL);
+	KUNIT_EXPECT_EQ(test, e, 0x4000ULL);
+	/* Bottom-aligned SEC=1, BP=5 must also clamp end to the part size. */
+	KUNIT_ASSERT_EQ(test, apple_qspi_protected_range(0xef, 0x74, 0x4000, &s, &e), 1);
+	KUNIT_EXPECT_EQ(test, s, 0ULL);
+	KUNIT_EXPECT_EQ(test, e, 0x4000ULL);
+	/* Zero-size or sub-32-byte parts cannot produce an underflowed or empty range. */
+	KUNIT_EXPECT_EQ(test, apple_qspi_protected_range(0xef, 0x44, 0, &s, &e), 0);
+	KUNIT_EXPECT_EQ(test, apple_qspi_protected_range(0xef, 0x04, 16, &s, &e), 0);
+}
+
+static void qspi_policy_unprotected_banks_bounds(struct kunit *test)
+{
+	unsigned long long s, e;
+
+	/* Empty or inverted windows leave no writable banks even if disjoint from [ps, pe). */
+	KUNIT_EXPECT_EQ(test, apple_qspi_unprotected_banks(0x100000, 0x100000,
+							   0, 0x10000, &s, &e), 0);
+	KUNIT_EXPECT_EQ(test, apple_qspi_unprotected_banks(0x200000, 0x100000,
+							   0, 0x10000, &s, &e), 0);
+	/* Full-window protection near U64_MAX must not wrap round-up to zero banks. */
+	KUNIT_EXPECT_EQ(test, apple_qspi_unprotected_banks(0, 0x100000,
+							   0, U64_MAX, &s, &e), 0);
+	KUNIT_EXPECT_EQ(test, apple_qspi_unprotected_banks(0, U64_MAX,
+							   0, U64_MAX - 1, &s, &e), 0);
+	/* An empty protected range inside the window leaves all banks writable. */
+	KUNIT_EXPECT_EQ(test, apple_qspi_unprotected_banks(0x24000, 0x1f4000,
+							   0x100000, 0x100000, &s, &e), 1);
+	KUNIT_EXPECT_EQ(test, s, 0x24000ULL);
+	KUNIT_EXPECT_EQ(test, e, 0x1f4000ULL);
+	/* Exact last-bank boundary vs one byte past it. */
+	KUNIT_EXPECT_EQ(test, apple_qspi_unprotected_banks(0x24000, 0x1f4000,
+							   0, 0x1e4000, &s, &e), 1);
+	KUNIT_EXPECT_EQ(test, s, 0x1e4000ULL);
+	KUNIT_EXPECT_EQ(test, e, 0x1f4000ULL);
+	KUNIT_EXPECT_EQ(test, apple_qspi_unprotected_banks(0x24000, 0x1f4000,
+							   0, 0x1e4001, &s, &e), 0);
+}
+
 static struct kunit_case apple_qspi_policy_cases[] = {
 	KUNIT_CASE(qspi_policy_write_enable),
 	KUNIT_CASE(qspi_policy_program),
@@ -416,10 +476,13 @@ static struct kunit_case apple_qspi_policy_cases[] = {
 	KUNIT_CASE(qspi_policy_gd_status),
 	KUNIT_CASE(qspi_policy_part_status),
 	KUNIT_CASE(qspi_policy_window),
+	KUNIT_CASE(qspi_policy_window_overflow),
 	KUNIT_CASE(qspi_policy_bank_state),
 	KUNIT_CASE(qspi_policy_parts),
 	KUNIT_CASE(qspi_policy_protected),
+	KUNIT_CASE(qspi_policy_protected_bounds),
 	KUNIT_CASE(qspi_policy_unprotected_banks),
+	KUNIT_CASE(qspi_policy_unprotected_banks_bounds),
 	KUNIT_CASE(qspi_policy_sfdp),
 	{}
 };

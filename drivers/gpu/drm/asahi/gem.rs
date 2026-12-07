@@ -149,12 +149,19 @@ pub(crate) fn held_user_sg_table<'a>(
     dev: &'a kernel::device::Device<kernel::device::Bound>,
     prot: mmu::Prot,
 ) -> Result<shmem::SGTable<'a, AsahiObject>> {
+    // A BIND_CACHED read-only prot differs only in memattr: compare the
+    // permission shape, not the whole leaf encoding.
     if gem.user_memory.as_ref().is_some_and(|user| !user.writable)
-        && prot != mmu::PROT_GPU_SHARED_RO
+        && prot.as_uncached() != mmu::PROT_GPU_SHARED_RO
     {
         return Err(EACCES);
     }
-    mapped_sg_table(gem, dev)
+    let adds = gem.charge.adds_held();
+    if adds == 0 {
+        return mapped_sg_table(gem, dev);
+    }
+    // Populating the pages for the GPU first evicts idle backing past the ceiling on held memory.
+    memacct::LEDGER.populate(adds, mmu::evict_idle, || mapped_sg_table(gem, dev))
 }
 
 /// Takes the SG table of `gem` for a device mapping that [`held_sg_table`] or
@@ -352,7 +359,7 @@ fn new_kernel_object_mapped(
         },
     )?;
 
-    mod_pr_debug!("AsahiObject new kernel object id={}\n", gem.id);
+    mod_pr_debug!("AuroraObject new kernel object id={}\n", gem.id);
     Ok(ObjectRef::new(gem))
 }
 
@@ -392,7 +399,7 @@ pub(crate) fn new_object(
         },
     )?;
 
-    mod_pr_debug!("AsahiObject new user object: id={}\n", gem.id);
+    mod_pr_debug!("AuroraObject new user object: id={}\n", gem.id);
     Ok(gem)
 }
 
@@ -454,7 +461,7 @@ pub(crate) fn new_user_memory_object(
         )
     }?;
     gem.charge.set_held(true);
-    mod_pr_debug!("AsahiObject new user-memory object: id={}\n", gem.id);
+    mod_pr_debug!("AuroraObject new user-memory object: id={}\n", gem.id);
     Ok(gem)
 }
 
@@ -617,7 +624,7 @@ impl DriverObject for AsahiObject {
     /// Callback to create the inner data of a GEM object
     fn new(_dev: &AsahiDrmDevice, size: usize, args: Self::Args) -> impl PinInit<Self, Error> {
         let id = GEM_ID.fetch_add(1, Ordering::Relaxed);
-        mod_pr_debug!("AsahiObject::new id={}\n", id);
+        mod_pr_debug!("AuroraObject::new id={}\n", id);
         try_pin_init!(AsahiObject {
             id,
             size,
@@ -628,7 +635,7 @@ impl DriverObject for AsahiObject {
             keep_resident: AtomicBool::new(false),
             charge: args.charge,
             user_memory: args.user_memory,
-            timestamp_lock <- new_mutex!((), "Asahi timestamp stores"),
+            timestamp_lock <- new_mutex!((), "Aurora timestamp stores"),
         })
     }
 
@@ -650,9 +657,9 @@ impl DriverObject for AsahiObject {
     /// Callback to drop all mappings for a GEM object owned by a given `File`
     fn close(obj: &<Self::Driver as drm::Driver>::Object, file: &drm::gem::DriverFile<Self>) {
         // fn close(obj: &Object, file: &DrmFile) {
-        mod_pr_debug!("AsahiObject::close id={}\n", obj.id);
+        mod_pr_debug!("AuroraObject::close id={}\n", obj.id);
         if file::File::unbind_gem_object(file, obj).is_err() {
-            pr_err!("AsahiObject::close: Failed to unbind GEM object\n");
+            pr_err!("AuroraObject::close: Failed to unbind GEM object\n");
         }
     }
 
