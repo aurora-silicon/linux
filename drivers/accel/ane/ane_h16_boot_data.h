@@ -582,6 +582,23 @@ static const struct ane_h16_preload_rule ane_h16_preload_26b123_j616c_32 = {
 	},
 };
 
+/*
+ * The same 27.2 (26B123) layout as iBoot leaves it on the M4 Pro (T6040,
+ * J616s): the 26A428 patch cells and zeroed range, with this machine's digest.
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_j616s = {
+	.cells = ane_h16_patchbay_26a428,
+	.cell_count = ARRAY_SIZE(ane_h16_patchbay_26a428),
+	.zero_start = 0x17c80,
+	.zero_end = 0x18320,
+	.digest = {
+		0x7f, 0x9e, 0x27, 0x54, 0x72, 0x49, 0x53, 0xdd,
+		0xb4, 0xc6, 0xb6, 0x9a, 0x4c, 0xd0, 0xf6, 0xbc,
+		0x87, 0x04, 0xf9, 0xf7, 0x83, 0x66, 0xf7, 0x5b,
+		0x18, 0x81, 0x75, 0x1a, 0x18, 0xa7, 0xce, 0xff,
+	},
+};
+
 /* Every supported H16 firmware build, matched against the live preload. */
 static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 	{
@@ -598,6 +615,12 @@ static const struct ane_h16_profile ane_h16_profiles[] __maybe_unused = {
 	{
 		.identity = "H16 27.2 26B123 J616C 32-core",
 		.preload = &ane_h16_preload_26b123_j616c_32,
+		.build = &ane_h16_build_26a428,
+		.require_dart_unlocked = true,
+	},
+	{
+		.identity = "H16 27.2 26B123 J616S",
+		.preload = &ane_h16_preload_26b123_j616s,
 		.build = &ane_h16_build_26a428,
 		.require_dart_unlocked = true,
 	},
