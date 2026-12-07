@@ -130,6 +130,9 @@ struct apple_smc {
 	bool sleep_pmvc_info;
 	/* WKTP (1-byte writable) supported: notify SMC on full wake. */
 	bool has_wktp;
+	/* Full-wake WKTP restore deferred across a dark wake; unwind on PM_POST_SUSPEND. */
+	bool wktp_dark_pending;
+	struct notifier_block pm_nb;
 	/* The saved scope's pmVC after ANS, and when it was answered. */
 	bool saved_pmvc_sent;
 	u64 saved_pmvc_at;

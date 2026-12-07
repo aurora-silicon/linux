@@ -3530,10 +3530,15 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	struct drm_crtc *crtc;
 	u32 dropped = 0;
 
+	/* Nothing if this suspend never took the display down. */
+	if (dcp_t6041_s2r_all(true))
+		dev_err(apple->drm.dev, "T6041 S2R display resume failed\n");
 	if (dcp_t6041_s2idle(true))
 		dev_err(apple->drm.dev, "T6041 s2idle display resume failed\n");
 
 	apple->dark_held = false;
+	if (apple->s2r_skipped)
+		return;
 	if (apple->drm.mode_config.suspend_state)
 		dropped = apple_drm_drop_stale_crtcs(apple->drm.mode_config.suspend_state);
 	/* Have userspace set the mode of a CRTC resumed disabled again. */
@@ -3553,11 +3558,10 @@ static int apple_platform_resume(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
-	/* Nothing if this suspend never took the display down. */
-	if (dcp_t6041_s2r_all(true))
-		dev_err(dev, "T6041 S2R display resume failed\n");
-
-	if (!apple || apple->aborted || apple->s2r_skipped) {
+	if (!apple || apple->aborted) {
+		/* Nothing if this suspend never took the display down. */
+		if (dcp_t6041_s2r_all(true))
+			dev_err(dev, "T6041 S2R display resume failed\n");
 		if (dcp_t6041_s2idle(true))
 			dev_err(dev, "T6041 s2idle display resume failed\n");
 		return 0;

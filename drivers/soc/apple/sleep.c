@@ -76,6 +76,7 @@
 #include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/sleep.h>
+#include <kunit/static_stub.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/sleep-ans.h>
 #include <linux/soc/apple/spmi-fifo.h>
@@ -4619,6 +4620,28 @@ bool apple_sleep_debug_link_up(void)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_debug_link_up);
 
+/* For a standalone SoC sleep driver (T6041) when apple_sleep == NULL. */
+static bool sleep_smc_woke_alone;
+
+void apple_sleep_set_smc_woke_alone(bool alone)
+{
+	WRITE_ONCE(sleep_smc_woke_alone, alone);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_smc_woke_alone);
+
+static bool apple_sleep_is_smc_woke_alone(const struct apple_sleep *s)
+{
+	return s ? s->smc_woke_alone : READ_ONCE(sleep_smc_woke_alone);
+}
+
+bool apple_sleep_wake_smc_only(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_wake_smc_only);
+
+	return apple_sleep_is_smc_woke_alone(apple_sleep);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_wake_smc_only);
+
 /*
  * macOS takes the wake for a lid closing during the sleep as a dark one: every driver wakes,
  * the display stays off, and the root domain sleeps again as soon as it sees the lid closed.
@@ -4627,9 +4650,12 @@ void apple_sleep_lid_closed_wake(unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
-	if (!s || !s->smc_woke_alone)
+	if (!apple_sleep_is_smc_woke_alone(s))
 		return;
-	dev_info(s->dev, "the lid closed during the sleep: dark wake\n");
+	if (s)
+		dev_info(s->dev, "the lid closed during the sleep: dark wake\n");
+	else
+		pr_info("apple-sleep: the lid closed during the sleep: dark wake\n");
 	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_lid_closed_wake);
@@ -4642,9 +4668,12 @@ void apple_sleep_port_wake(bool lid_closed, unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
-	if (!s || !s->smc_woke_alone || !lid_closed)
+	if (!lid_closed || !apple_sleep_is_smc_woke_alone(s))
 		return;
-	dev_info(s->dev, "woken for a port with the lid closed: dark wake\n");
+	if (s)
+		dev_info(s->dev, "woken for a port with the lid closed: dark wake\n");
+	else
+		pr_info("apple-sleep: woken for a port with the lid closed: dark wake\n");
 	pm_set_dark_wake_irq(irq);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_port_wake);
@@ -4678,6 +4707,14 @@ int apple_sleep_radio_woke(void)
 	return READ_ONCE(sleep_radio_woke);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_woke);
+
+void apple_sleep_reset_wake_state(void)
+{
+	WRITE_ONCE(sleep_lid_closed, -ENODATA);
+	WRITE_ONCE(sleep_radio_woke, -ENODATA);
+	WRITE_ONCE(sleep_smc_woke_alone, false);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_reset_wake_state);
 
 /* Set by the SMC's driver at probe: its wake record has the radios' source (wifibt). */
 static bool sleep_radio_wake_relay;
@@ -7580,8 +7617,7 @@ static int apple_sleep_begin(suspend_state_t state)
 	int ret;
 	/* The last sleep's cut is its port controller's to take, by its .complete. */
 	WRITE_ONCE(sleep_debug_link_cut, false);
-	WRITE_ONCE(sleep_lid_closed, -ENODATA);
-	WRITE_ONCE(sleep_radio_woke, -ENODATA);
+	apple_sleep_reset_wake_state();
 	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
@@ -8035,6 +8071,7 @@ static void apple_sleep_report(void)
 		s->soc->ops->pmu_wake(s);
 	sleep_v27_scope_end();
 	s->smc_woke_alone = false;
+	WRITE_ONCE(sleep_smc_woke_alone, false);
 	if (!s->returned)
 		return;
 	s->returned = false;
