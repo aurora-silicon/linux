@@ -45,18 +45,17 @@ typedef struct {
 	int counter;
 } atomic_t;
 #define atomic_read(v) ((v)->counter)
-/* Only J714s takes the T6050 paths, and only the cases that ask for them run as one. */
-static bool j714s;
+/* TEST logging is still J714s-only; T6050 sleep selection follows apple,t6050-sleep. */
+static bool j714s, t6050_sleep;
 static bool of_machine_is_compatible(const char *compat)
 {
 	assert(!strcmp(compat, "apple,j714s"));
 	return j714s;
 }
 
-/* The J714s describes the T6050 sleep (apple,t6050-sleep); the other modelled board does not. */
 static bool apple_t6050_sleep_described(void)
 {
-	return j714s;
+	return t6050_sleep;
 }
 #define list_is_singular(l) ((l)->count == 1)
 #define list_first_entry(l, t, m) ((void)sizeof(#m), (t *)(l)->first)
@@ -225,11 +224,15 @@ static int apple_dart_cio_prepare(struct apple_dart_cio *d)
 static int apple_dart_cio_off(struct apple_dart_cio *d)
 {
 	assert(d->active);
-	if (d->id)
-		assert(!(reg[PORT_PERST / 4] & PORT_PERST_OFF) &&
-		       (reg[PORT_APPCLK / 4] & PORT_APPCLK_EN));
-	else
+	if (d->id) {
+		assert(reg[PORT_APPCLK / 4] & PORT_APPCLK_EN);
+		if (pc.hw == &t6050_pciec_hw && t6050_sleep)
+			assert(reg[PORT_PERST / 4] & PORT_PERST_OFF);
+		else
+			assert(!(reg[PORT_PERST / 4] & PORT_PERST_OFF));
+	} else {
 		assert(tb.stopped && (pc.cio_stopped || !nhi.cio_pcie));
+	}
 	if (d->id && fail(16))
 		return -EOPNOTSUPP;
 	d->off = true;
@@ -286,6 +289,10 @@ static void apple_pcie_port_writel(struct apple_pcie_port *p, u32 v, u32 off)
 		memset(rid, 0, sizeof(rid));
 	}
 	reg[off / 4] = v;
+	if (off == PORT_T6050_PCIEC_PME_TURN_OFF && (v & PORT_PME_TURN_OFF_SEND)) {
+		reg[off / 4] = v & ~PORT_PME_TURN_OFF_SEND;
+		reg[PORT_LINKSTS / 4] |= PORT_LINKSTS_L2;
+	}
 	if (off == 0x1088)
 		reg[0x108c / 4] = v & (PORT_TUNCTRL_PERST_ON |
 				       PORT_TUNCTRL_PERST_ACK_REQ);
@@ -397,8 +404,9 @@ static void drop(int **l)
 #define CAT(a, b) CAT_(a, b)
 #define guard(type) int *CAT(guard_, __COUNTER__) __attribute__((cleanup(drop))) = take
 /*
- * T6050 PCIe-C (J714s): compiled, but only its refusal before anything is touched runs here;
- * its PME_Turn_Off, L2 and fabric registers are not modelled.
+ * T6050 PCIe-C: models refusal before anything is touched and the suspend path's
+ * root-port quiesce + PORT_T6050_PCIEC_PME_TURN_OFF write when apple,t6050-sleep is
+ * described; fabric and Intr2AXI bases stay NULL.
  */
 #define PCI_COMMAND 0x04
 #define PCI_PRIMARY_BUS 0x18
@@ -406,14 +414,16 @@ static void drop(int **l)
 #define PCI_EXP_SLTCTL_PDCE 0x0008
 #define PCI_EXP_SLTCTL_HPIE 0x0020
 #define PCI_EXP_SLTCTL_DLLSCE 0x1000
+static u8 rp_win[0x100];
+static struct pci_config_window rp_cfg = { .win = rp_win };
 static u16 readw(void *p)
 {
-	assert(false);
+	assert(t6050_sleep);
 	return *(u16 *)p;
 }
 static void writew(u16 v, void *p)
 {
-	assert(false);
+	assert(t6050_sleep);
 	*(u16 *)p = v;
 }
 static u32 readl(void *p)
@@ -422,7 +432,7 @@ static u32 readl(void *p)
 }
 static void writel(u32 v, void *p)
 {
-	assert(false);
+	assert(t6050_sleep);
 	*(u32 *)p = v;
 }
 struct pci_bus;
@@ -434,7 +444,7 @@ struct pci_dev {
 };
 static void *dev_get_drvdata(struct device *d)
 {
-	assert(false);
+	assert(t6050_sleep);
 	return NULL;
 }
 static void pci_walk_bus(struct pci_bus *b, int (*fn)(struct pci_dev *, void *), void *data)
@@ -663,6 +673,7 @@ static void setup(void)
 	fault = polls = maps = checks = resets = finished = callbacks = 0;
 	pending_fault = expect_panic = cpu_reset = false;
 	j714s = false;
+	t6050_sleep = false;
 	dart_checks = dart_check_error = 0;
 	port_setup = aperture = true;
 	pdev.dev = (struct device){ .data = &pc, .refs = 1 };
@@ -868,11 +879,12 @@ int main(void)
 		cases++;
 	}
 	/*
-	 * J714s's PCIe-C: a port DART that could not be saved refuses the sleep before anything
-	 * of the port is touched (its link, its interrupts, its functions' state).
+	 * T6050 PCIe-C where apple,t6050-sleep is described (including non-J714s boards such as
+	 * J716c, K114s, K116s): a port DART that could not be saved refuses the sleep before
+	 * anything of the port is touched (its link, its interrupts, its functions' state).
 	 */
 	setup();
-	j714s = true;
+	t6050_sleep = true;
 	pc.hw = &t6050_pciec_hw;
 	assert(!apple_nhi_cio_prepare(&nhi));
 	u32 before[ARRAY_SIZE(reg)];
@@ -882,6 +894,39 @@ int main(void)
 	assert(apple_pcie_cio_suspend(&pc) == -EOPNOTSUPP && dart_checks == 1);
 	assert(!memcmp(before, reg, sizeof(reg)) && !port.irq_disabled && !callbacks);
 	assert(!pc.cio_changed && !pc.cio_stopped && !pc.cio_port_reset && !darts[1].off);
+	apple_nhi_cio_complete(&nhi);
+	clean();
+	cases++;
+	/*
+	 * T6050 PCIe-C with apple,t6050-sleep (non-J714s): runs apple_pcie_cio_suspend_t6050()
+	 * and sends PME_Turn_Off through PORT_T6050_PCIEC_PME_TURN_OFF (+0x8c), leaving
+	 * PORT_PME_TURN_OFF (+0x88) untouched.
+	 */
+	setup();
+	t6050_sleep = true;
+	memset(rp_win, 0, sizeof(rp_win));
+	pc.cfg = &rp_cfg;
+	pc.hw = &t6050_pciec_hw;
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc) && dart_checks == 1 && pc.cio_stopped);
+	assert(reg[PORT_T6050_PCIEC_PME_TURN_OFF / 4] == PORT_PME_TURN_OFF_BIT4);
+	assert(reg[PORT_PME_TURN_OFF / 4] == 0);
+	assert(darts[1].off && pc.cio_port_reset);
+	assert(!apple_pcie_cio_resume(&pc) && !darts[1].off);
+	apple_nhi_cio_complete(&nhi);
+	clean();
+	cases++;
+	/*
+	 * T6050 PCIe-C without apple,t6050-sleep: takes the generic drain-and-reset path and
+	 * does not touch PORT_T6050_PCIEC_PME_TURN_OFF or PORT_PME_TURN_OFF.
+	 */
+	setup();
+	pc.hw = &t6050_pciec_hw;
+	assert(!apple_nhi_cio_prepare(&nhi));
+	assert(!apple_pcie_cio_suspend(&pc) && dart_checks == 0 && pc.cio_stopped);
+	assert(reg[PORT_T6050_PCIEC_PME_TURN_OFF / 4] == 0);
+	assert(reg[PORT_PME_TURN_OFF / 4] == 0);
+	assert(!apple_pcie_cio_resume(&pc) && !darts[1].off);
 	apple_nhi_cio_complete(&nhi);
 	clean();
 	cases++;
