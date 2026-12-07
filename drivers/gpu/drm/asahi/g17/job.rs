@@ -28,7 +28,7 @@ const COMPUTE_CREDITS: u32 = crate::hw::t8140::queues::COMPUTE_DEPTH as u32;
 /// behind a long frontier (about 120 of them under Astro Bot) made every submit
 /// quadratic, about 1 ms of CPU. Past this many, the scheduler waits on one
 /// merged fence instead: the same wait, while status checks keep each fence.
-const MERGED_DEPENDENCIES: usize = 8;
+pub(crate) const MERGED_DEPENDENCIES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Engine {
@@ -129,8 +129,15 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
-    inputs: KVec<Fence>,
-    firmware: KVec<Fence>,
+    /// Number of render passes in the submit ioctl that created this packet.
+    pub(crate) batch_renders: u16,
+    inputs: KVVec<Fence>,
+    /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
+    /// take them over in firmware.
+    shared_inputs: Option<super::sync_input::CommandInputs>,
+    /// The other engine's producers this packet waits for in firmware, checked for failure
+    /// through that engine's failure log instead of one fence each.
+    producers: Option<Producers>,
     publication: AtomicU8,
     cancelled: AtomicBool,
     early: AtomicI32,
@@ -138,6 +145,12 @@ pub(crate) struct Packet {
     /// When the job's watchdog allowance ends (host ns, [`super::timeout::Allowance::end`]):
     /// zero under the default allowance, `u64::MAX` for a longer one not yet placed.
     allowance_end: AtomicU64,
+    /// Another VM's watchdog took the rest of the allowance away
+    /// ([`super::timeout::Verdict::forfeits`]).
+    forfeited: AtomicBool,
+    /// The publication of the command this job was first excused behind
+    /// ([`super::timeout::Verdict::first_excuse`]); zero before that.
+    first_excuse: AtomicU64,
     /// The command's place in the order both engines publish in
     /// ([`super::port::Port::next_publication`]), zero until it is published. The watchdog
     /// compares it with the newest publication that retired ([`super::timeout::overtaken`]).
@@ -145,47 +158,79 @@ pub(crate) struct Packet {
 }
 
 impl Packet {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Packet captures the validated command, ordering, batch size, and fence inputs."
+    )]
     pub(crate) fn new(
         id: u64,
         context: Arc<Context>,
-        command: Validated,
+        command: &mut Option<Validated>,
         order: Order,
         completion: Arc<Completion>,
-        inputs: KVec<Fence>,
-        firmware: KVec<Fence>,
+        footprint: Option<Arc<super::hazard::Footprint>>,
+        batch_renders: u16,
+        inputs: KVVec<Fence>,
+        shared_inputs: Option<super::sync_input::CommandInputs>,
+        producers: Option<Producers>,
     ) -> Result<Arc<Self>> {
-        let footprint = match &command {
-            Validated::Render { attachments, pass, .. } => {
-                context.vm().render_footprint(&attachments[1], pass.whole_attachments)?
-            }
-            Validated::Compute { .. } => None,
-        };
-        // Allocated first and written in place: built on the stack, the command (about 1.3 KB)
-        // was copied three more times.
+        if command.is_none() {
+            return Err(EINVAL);
+        }
+        // Allocated first and written in place from the queue's pending entry so the
+        // validated command is moved directly into the packet rather than copied through
+        // submit and enqueue frames.
         let packet = UniqueArc::new_uninit(GFP_KERNEL)?;
-        let Ok(packet) = packet.init_with(init!(Self {
-                id,
-                context,
-                command,
-                order,
-                completion,
-                footprint,
-                inputs,
-                firmware,
-                publication: AtomicU8::new(0),
-                cancelled: AtomicBool::new(false),
-                early: AtomicI32::new(0),
-                backlog: AtomicBool::new(false),
-                allowance_end: AtomicU64::new(0),
-                ordinal: AtomicU64::new(0),
-            }));
+        let packet = packet.init_with(try_init!(Self {
+            id,
+            context,
+            command: command.take().ok_or(EINVAL)?,
+            order,
+            completion,
+            footprint,
+            batch_renders,
+            inputs,
+            shared_inputs,
+            producers,
+            publication: AtomicU8::new(0),
+            cancelled: AtomicBool::new(false),
+            early: AtomicI32::new(0),
+            backlog: AtomicBool::new(false),
+            allowance_end: AtomicU64::new(0),
+            forfeited: AtomicBool::new(false),
+            first_excuse: AtomicU64::new(0),
+            ordinal: AtomicU64::new(0),
+        }? Error))?;
         Ok(packet.into())
     }
 
     /// Its own watchdog still renews the job for the allowance its queue asked for at `now`
     /// ([`super::timeout::Head::excused`]).
     pub(crate) fn within_allowance(&self, now: u64) -> bool {
-        now < self.allowance_end.load(Ordering::Relaxed)
+        !self.forfeited.load(Ordering::Relaxed) && now < self.allowance_end.load(Ordering::Relaxed)
+    }
+
+    /// Ends the job's allowance and every other renewal its own watchdog would grant it
+    /// ([`super::timeout::Verdict::forfeits`]): its next expiry goes straight to the
+    /// attribution. Returns whether the job had not lost them already.
+    pub(crate) fn forfeit_allowance(&self) -> bool {
+        !self.forfeited.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether another VM's watchdog took the job's allowance away.
+    pub(crate) fn allowance_forfeited(&self) -> bool {
+        self.forfeited.load(Ordering::Relaxed)
+    }
+
+    /// Records the command the job was first excused behind (`published`), once.
+    pub(crate) fn note_first_excuse(&self, published: u64) {
+        let _ = self.first_excuse.compare_exchange(0, published, Ordering::Relaxed,
+            Ordering::Relaxed);
+    }
+
+    /// The command the job was first excused behind; zero if none.
+    pub(crate) fn first_excuse(&self) -> u64 {
+        self.first_excuse.load(Ordering::Relaxed)
     }
 
     pub(crate) fn engine(&self) -> Engine {
@@ -195,10 +240,10 @@ impl Packet {
     /// Replay holds the device mutex. Its original inputs were satisfied before
     /// first publication; never sleep on a fence that needs event service here.
     pub(crate) fn check_replay_dependencies(&self) -> Result {
-        for fence in &self.inputs {
+        for fence in self.inputs() {
             super::dependency::replay_status(fence_status(fence))?;
         }
-        for fence in &self.firmware { check_status(fence)?; }
+        self.check_firmware_producers()?;
         self.completion.check_source_inputs()?;
         Ok(())
     }
@@ -208,7 +253,7 @@ impl Packet {
     pub(crate) fn check_dependencies(&self) -> Result {
         let polls = if self.command.long_job() { 5 } else { 1 };
         let deadline = super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * polls * 1_000_000);
-        for fence in &self.inputs {
+        for fence in self.inputs() {
             loop {
                 if self.cancel_requested() || self.completion.status().get() != 0 {
                     return Err(ECANCELED);
@@ -241,15 +286,30 @@ impl Packet {
     /// publication, and again at retirement: a producer that fails after this
     /// packet was published fails it too, although the firmware ran it.
     pub(crate) fn check_firmware_producers(&self) -> Result {
-        for fence in &self.firmware {
-            check_status(fence)?;
+        match &self.producers {
+            Some(producers) if producers.log.failed(producers.since, producers.prefix) => {
+                Err(super::dependency::PRODUCER_FAILED)
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Dependency-bearing packets remain on the scheduler publication path.
     pub(crate) fn has_dependencies(&self) -> bool {
-        !self.inputs.is_empty() || !self.firmware.is_empty()
+        self.inputs().next().is_some() || self.producers.is_some()
+    }
+
+    /// The fences checked on the host before publication: the command's own, then its
+    /// submission's inputs.
+    fn inputs(&self) -> impl Iterator<Item = &Fence> {
+        let shared = self.shared_inputs.as_ref().map_or(&[][..], |inputs| inputs.fences());
+        Iterator::chain(self.inputs.iter(), shared)
+    }
+
+    /// Host-waited inputs keep a packet on the scheduler publication path;
+    /// already-published cross-engine firmware producers do not.
+    pub(crate) fn has_host_dependencies(&self) -> bool {
+        self.inputs().next().is_some()
     }
 
     pub(crate) fn begin_publication(&self) -> bool {
@@ -279,9 +339,12 @@ impl Packet {
         self.publication.load(Ordering::Acquire) == 2
     }
     /// A published group retired by firmware without executing is published
-    /// again from the same packet. Publication state returns to "begun".
+    /// again from the same packet. Publication state returns to "begun", and
+    /// its admission hazard record drops the discarded fragment kick until it
+    /// republishes or retires.
     pub(crate) fn reset_publication_for_replay(&self) {
         self.publication.store(1, Ordering::Release);
+        self.completion.note_render_parked_for_replay();
     }
     pub(crate) fn cancel_requested(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
@@ -314,9 +377,27 @@ impl Packet {
     }
 }
 
+/// The other engine's producers a packet waits for in firmware: every command of that engine
+/// within `prefix` that had not finished when the packet was accepted. Any of them failing after
+/// `since` failures had been noted in `log` fails the packet, as checking each one's fence did.
+pub(crate) struct Producers {
+    pub(crate) log: Arc<super::dependency::FailureLog>,
+    pub(crate) since: u64,
+    pub(crate) prefix: Option<u64>,
+}
+
 pub(crate) fn fence_status(fence: &Fence) -> i32 {
-    // SAFETY: The owned fence keeps the raw DMA fence alive for this read.
-    unsafe { bindings::dma_fence_get_status(fence.raw()) }
+    super::sync_input::fence_status(fence)
+}
+
+/// Lockless status query for explicitly signalled G17 completion fences
+/// (`CompletionFence`), which have no `ops->signaled` polling callback.
+pub(crate) fn completion_fence_status(fence: &Fence) -> i32 {
+    unsafe extern "C" {
+        fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
+    }
+    // SAFETY: The owned fence keeps the live private completion fence alive for this read.
+    unsafe { asahi_g17_completion_fence_status(fence.raw()) }
 }
 
 fn check_status(fence: &Fence) -> Result {
@@ -333,6 +414,9 @@ fn check_status(fence: &Fence) -> Result {
 pub(crate) trait Backend: Send + Sync {
     /// Device detector retained by render completions after queue teardown.
     fn input_sources(&self, _inputs: &[crate::file::SyncItem])
+        -> Option<Arc<super::sync_input::Sources>> { None }
+    /// Firmware input sources for a render consumer (same-execution M5 queues only).
+    fn render_input_sources(&self, _inputs: &[crate::file::SyncItem])
         -> Option<Arc<super::sync_input::Sources>> { None }
 
     fn feed(&self) -> Option<Arc<super::feed::Feed>> {
@@ -351,12 +435,20 @@ pub(crate) trait Backend: Send + Sync {
     /// Whether a compute command may be waited for in firmware only when it declares that its
     /// writes are visible at completion (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
     fn firmware_sources_need_visible_completion(&self) -> bool { false }
+    /// Whether a render-bearing ioctl's output fence may be waited for in firmware by a compute
+    /// command of another queue of its VM: each render's fragment kick names the end of its pass.
+    fn firmware_render_sources(&self) -> bool { false }
+    /// Whether a render command of this queue may wait for other same-execution queues' kicks in
+    /// firmware on its tiling kick (M5 Hop B).
+    fn firmware_render_consumers(&self) -> bool { false }
     /// The reclaim-safe queue for the scheduler's timeout work, whose handler signals the
     /// fences of timed-out jobs.
     fn fence_queue(&self) -> Arc<workqueue::OwnedQueue>;
     /// Render pairs this logical queue may hold, fixed when it is created: its
     /// render scheduler's credits are fixed then too.
     fn render_pairs(&self) -> u32 { 1 }
+    /// Commands each physical render pair of this queue holds in flight.
+    fn render_depth(&self) -> u32 { RENDER_CREDITS }
     fn supports_engine(&self, _engine: Engine) -> bool { true }
     /// Device policy applied to a validated command before it is ordered (the M5 resource
     /// plan).
@@ -437,6 +529,35 @@ impl PublishedExpiry {
     }
 }
 
+impl<B: Backend> Timeout<B> {
+    /// Attributes an expiry that no renewal of the job's own covered: deferred or excused
+    /// behind other work, or given up. `renews_shared` and `since_retired` are the sharing
+    /// inputs the renewals were decided on, for the log line.
+    fn settle(&mut self, renews_shared: bool, since_retired: Option<u64>) -> bool {
+        match self.backend.defer_timeout(&self.packet, self.victim_renewals, self.excused) {
+            super::timeout::Decision::Defer => {
+                self.victim_renewals = self.victim_renewals.saturating_add(1);
+                true
+            }
+            super::timeout::Decision::Excuse => {
+                self.excused = self.excused.saturating_add(1);
+                true
+            }
+            // The backend retired the job on its completion record: its fence has signalled.
+            super::timeout::Decision::Retire => true,
+            decision @ (super::timeout::Decision::Own | super::timeout::Decision::Spare) => {
+                // The sharing inputs are the ones the renewal above was decided on.
+                self.backend.gave_up(&self.packet, &super::timeout::GaveUp::new(
+                    &self.allowance, super::now_ns(), self.packet.command.long_job(),
+                    self.execution_renewals, renews_shared, self.shared_renewals, since_retired,
+                    self.victim_renewals, self.excused, decision,
+                ));
+                false
+            }
+        }
+    }
+}
+
 impl<B: Backend> Drop for Job<B> {
     fn drop(&mut self) {
         // Entity teardown can free a queued job without invoking cancel.
@@ -469,6 +590,12 @@ impl<B: Backend> sched::JobImpl for Job<B> {
     fn false_timeout(job: &mut Timeout<B>, finished: bool) -> bool {
         if finished || job.packet.completion.take_replay_timeout() {
             return true;
+        }
+        // A job whose allowance another VM's watchdog took away gets no renewal of its own
+        // left; only the attribution below decides between failing it and deferring it.
+        if job.packet.allowance_forfeited() {
+            let since_retired = super::recovery::since_retired(super::now_ns());
+            return job.settle(true, since_retired);
         }
         // Within the allowance its queue asked for. Past it, the deferrals below still apply;
         // the shared renewals run alongside an allowance rather than after it.
@@ -505,27 +632,7 @@ impl<B: Backend> sched::JobImpl for Job<B> {
         if super::timeout::renew_shared(job.packet.is_published(), shared, &mut job.shared_renewals) {
             return true;
         }
-        match job.backend.defer_timeout(&job.packet, job.victim_renewals, job.excused) {
-            super::timeout::Decision::Defer => {
-                job.victim_renewals = job.victim_renewals.saturating_add(1);
-                true
-            }
-            super::timeout::Decision::Excuse => {
-                job.excused = job.excused.saturating_add(1);
-                true
-            }
-            // The backend retired the job on its completion record: its fence has signalled.
-            super::timeout::Decision::Retire => true,
-            decision @ (super::timeout::Decision::Own | super::timeout::Decision::Spare) => {
-                // The sharing inputs are the ones the renewal above was decided on.
-                job.backend.gave_up(&job.packet, &super::timeout::GaveUp::new(
-                    &job.allowance, super::now_ns(), job.packet.command.long_job(),
-                    job.execution_renewals, true, job.shared_renewals, since_retired,
-                    job.victim_renewals, job.excused, decision,
-                ));
-                false
-            }
-        }
+        job.settle(true, since_retired)
     }
 
     fn prepare(job: &mut Self) -> Option<Fence> {
@@ -574,8 +681,15 @@ pub(crate) struct Fences {
     /// timestamp-free publication chaining. `None` for commands that write their
     /// own timestamps (covered by `completed`) or have no pending timestamp
     /// ancestors.
-    pub(crate) timestamp_waits: Option<Arc<KVec<Fence>>>,
+    pub(crate) timestamp_waits: Option<Arc<KVVec<Fence>>>,
+    /// `(since, prefix)` of [`Producers`] when the command waits for the other engine's
+    /// producers in firmware: what that engine's failure log must keep for it.
+    pub(crate) producers: Option<(u64, Option<u64>)>,
     pub(crate) owner: Arc<Completion>,
+    /// True when `Scheduler::enqueue()` already published this command inline
+    /// before returning, so later cross-engine consumers can publish inline too
+    /// without waiting for `scheduled` to signal through `drm_sched`.
+    pub(crate) inline_published: bool,
 }
 
 impl super::dependency::Retention for Fences {
@@ -595,32 +709,20 @@ impl Fences {
     /// Scheduler::enqueue always supplies our explicit completion fence here.
     /// It has no polling callback, so pending frontier checks need no lock.
     pub(crate) fn status(&self) -> i32 {
-        unsafe extern "C" {
-            fn asahi_g17_completion_fence_status(fence: *mut bindings::dma_fence) -> i32;
-        }
-        // SAFETY: completed owns the live private fence throughout this read.
-        unsafe { asahi_g17_completion_fence_status(self.completed.raw()) }
+        completion_fence_status(&self.completed)
     }
 }
 
 impl<B: Backend> Scheduler<B> {
     /// `allowance_ms`: the watchdog allowance of each job ([`super::timeout::allowance_ms`]);
     /// the watchdog still polls every [`TIMEOUT_MS`].
-    pub(crate) fn new(dev: &AsahiDrmDevice, backend: Arc<B>, engine: Engine, allowance_ms: u32)
-        -> Result<Self>
-    {
-        let (credits, name) = match engine {
-            Engine::Render => (
-                RENDER_CREDITS.checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
-                c_str!("aurora_g17_render"),
-            ),
-            Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
-        };
-        let device = dev.as_ref().as_ref();
-        // Run drm_sched's submit worker at WQ_HIGHPRI so host-waited jobs (such as
-        // query-access computes unblocked by completion events) are not delayed in
-        // CFS behind busy game/render threads.
-        let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(name)?;
+    /// Allocates one shared high-priority unbound submission workqueue for a logical queue's
+    /// render and compute schedulers. Each scheduler has a single `work_run_job` and
+    /// `work_free_job` work item, so leaving the queue non-ordered keeps per-engine run order
+    /// intact while preventing `work_free_job` or the other engine from head-of-line blocking
+    /// a newly ready `work_run_job` wakeup.
+    pub(crate) fn new_submit_queue(backend: &B) -> Result<Arc<workqueue::OwnedQueue>> {
+        let queue = workqueue::OwnedQueue::new_unbound_reclaim(c_str!("aurora_g17_submit"), true)?;
         if backend.creator_cluster_scheduling() {
             // The run and free work stays in the creating CPU's cluster, as the event work
             // follows the submitter, instead of wherever an unbound worker last ran.
@@ -631,9 +733,27 @@ impl<B: Backend> Scheduler<B> {
                 queue.restrict(cluster)?;
             }
         }
-        let submit = Some(queue);
+        Ok(Arc::new(queue, GFP_KERNEL)?)
+    }
+
+    pub(crate) fn new(
+        dev: &AsahiDrmDevice,
+        backend: Arc<B>,
+        engine: Engine,
+        allowance_ms: u32,
+        submit_wq: Arc<workqueue::OwnedQueue>,
+    ) -> Result<Self>
+    {
+        let (credits, name) = match engine {
+            Engine::Render => (
+                backend.render_depth().checked_mul(backend.render_pairs()).ok_or(EOVERFLOW)?,
+                c_str!("aurora_g17_render"),
+            ),
+            Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
+        };
+        let device = dev.as_ref().as_ref();
         let scheduler = sched::Scheduler::new_with_queues(
-            device, 1, credits, 0, TIMEOUT_MS, name, submit, Some(backend.fence_queue()),
+            device, 1, credits, 0, TIMEOUT_MS, name, Some(submit_wq), Some(backend.fence_queue()),
         )?;
         let entity = sched::Entity::new(&scheduler, sched::Priority::Kernel)?;
         Ok(Self {
@@ -647,7 +767,7 @@ impl<B: Backend> Scheduler<B> {
     pub(crate) fn enqueue(
         &mut self,
         packet: Arc<Packet>,
-        dependencies: KVec<Fence>,
+        dependencies: KVVec<Fence>,
         early: bool,
         publication: Option<super::completion::PreparedPublication>,
     ) -> Result<Fences> {
@@ -701,7 +821,9 @@ impl<B: Backend> Scheduler<B> {
         super::trace::schedule(&packet, if inline { 1 } else { 2 }, queued_reason);
         if !inline {
             if packet.completion.needs_source_ready() {
-                packet.completion.set_source_ready(ready.clone());
+                packet
+                    .completion
+                    .set_source_ready(packet.engine() == Engine::Compute, ready.clone());
             }
             self.backend.count_backlog(&packet);
         }
@@ -712,7 +834,9 @@ impl<B: Backend> Scheduler<B> {
             completed,
             publication: host_publication,
             timestamp_waits: None,
+            producers: None,
             owner: packet.completion.clone(),
+            inline_published: inline && packet.is_published(),
         })
     }
 }

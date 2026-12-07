@@ -2,7 +2,7 @@
 
 use crate::g17::fw::{
     self,
-    initdata::{v25g83, PerfConfig, RegionCConfig, RegisterWindow, PERF_STATES},
+    initdata::{v25g83, v26b123, PerfConfig, RegionCConfig, RegisterWindow, PERF_STATES},
 };
 use crate::g17::{Config, CoreLayout, CrashBuffers, FixedBuffer, Identity};
 use crate::hw::{GpuGen, GpuVariant};
@@ -53,6 +53,7 @@ pub(super) const BASE: Config = Config {
     sleep_restart: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G16,
+    max_mesh_workgroups: 0,
     firmware: fw::variant::Firmware::Identified(&[]),
     core_layout: CoreLayout {
         cores: Some((4, 40)),
@@ -64,7 +65,8 @@ pub(super) const BASE: Config = Config {
 };
 
 /// The 40-core M4 Max. 25F84 runs this configuration; 25G83 runs [`CONFIG_25G83`], 26B123 runs
-/// [`BASE`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and 26B123.
+/// [`CONFIG_26B123`], and a 32-core part runs [`super::t6041_25g83::CONFIG`] on both 25G83 and
+/// 26B123.
 pub(crate) const CONFIG: Config = Config {
     firmware: fw::variant::Firmware::Identified(&BUILDS),
     ..BASE
@@ -83,7 +85,7 @@ const BUILDS: [fw::variant::Build; 5] = [
         ..BUILD_25G83_32CORE
     },
     fw::variant::Build {
-        config: Some(&BASE),
+        config: Some(&CONFIG_26B123),
         ..BUILD_26B123
     },
     fw::variant::Build {
@@ -224,11 +226,8 @@ pub(super) const BUILD_25G83: fw::variant::Build = fw::variant::Build {
     ],
     // 40-core T6041 parts (J614C, J575C) stay on TA mode 1 until clustered tiling is tested on
     // 40-core hardware; 32-core parts run [`BUILD_25G83_32CORE`] below.
-    // T6041's 25G83 firmware emits pstate reports (tags 0x19/0x1b) and 8 ms
-    // timestamped utilisation records (tag 0x13).
     variant: &fw::variant::Variant {
         ta_mode_1: true,
-        telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
         ..fw::variant::V25G83
     },
     config: None,
@@ -257,6 +256,14 @@ const CONFIG_25G83: Config = Config {
     chip: Some(&CHIP_25G83),
     firmware: fw::variant::Firmware::Identified(&[BUILD_25G83]),
     // The GPU is restarted after a real sleep, as on the 32-core part.
+    sleep_restart: true,
+    ..BASE
+};
+
+/// The 40-core M4 Max on 26B123: [`BASE`] with GPU sleep restart enabled, matching the 32-core
+/// 26B123 and 40-core 25G83 configurations.
+const CONFIG_26B123: Config = Config {
+    firmware: fw::variant::Firmware::Identified(&[BUILD_26B123]),
     sleep_restart: true,
     ..BASE
 };
@@ -405,8 +412,8 @@ pub(super) const REGION_C: RegionCConfig = RegionCConfig {
 };
 
 const CHIP: v25g83::Chip = v25g83::Chip {
-    max_power_mw: MAX_POWER_MW,
-    leakage: {
+    max_power_mw: Some(MAX_POWER_MW),
+    leakage: Some({
         let mut words = [0; 56];
         words[0] = 0x44f9_c000;
         words[1] = 0x44f7_2000;
@@ -419,12 +426,57 @@ const CHIP: v25g83::Chip = v25g83::Chip {
         words[52] = 0x4404_0000;
         words[54] = 0x43df_8000;
         words
-    },
-    aon_table: &[],
+    }),
+    aon_table: false,
     hw_data_words: HW_DATA_WORDS,
     power_config_words: POWER_CONFIG_WORDS,
     perf_a_replicate_lanes: true,
     cs_perf_table: false,
+    v26b123: Some(&CHIP_26B123),
+};
+
+/// The 26B123 values of both T6041 parts: four GPU clusters (g0TR..g3TR) and the SoC sensor,
+/// and the relative-performance calibration observed on native 40-core 26B123 boots.
+pub(super) const CHIP_26B123: v26b123::Chip = v26b123::Chip {
+    clusters: 4,
+    aon_sensors: &[
+        v26b123::AonSensor {
+            key: *b"g0TR",
+            selector: 0x00c20001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"g1TR",
+            selector: 0x00970001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"g2TR",
+            selector: 0x00920001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"g3TR",
+            selector: 0x00c70001,
+            config: 0x1401,
+        },
+        v26b123::AonSensor {
+            key: *b"r0TR",
+            selector: 0x012c0001,
+            config: 0x1401,
+        },
+    ],
+    relative: Some(v26b123::RelativeCalibration {
+        cores: 40,
+        a: [
+            0, 0x41219d11, 0x4194a46c, 0x41cd5835, 0x41f9b2d3, 0x42220d2d, 0x424ab13c, 0x4279cf40,
+            0x428cb17b, 0x429da759, 0x42c80000,
+        ],
+        b: [
+            0, 0, 0x41b4a529, 0x4213bdf0, 0x423d0842, 0x42679ce6, 0x42882108, 0x429d18c6,
+            0x42a81085, 0x42b694a5, 0x42c80000,
+        ],
+    }),
 };
 
 /// [`CHIP`] for 25G83: its hardware data has 0 at `+0x2610`, and its power configuration keeps
@@ -510,7 +562,6 @@ const POWER_CONFIG_WORDS: &[(usize, u32, usize)] = &[
     (0x728, 0x4a714, 1),
     (0x7a8, 0x4a714, 1),
     (0x920, 0x3dd00000, 1),
-    (0x9ec, 0xbbfca403, 1),
     (0x9f0, 0x28, 1),
     (0xa70, 0x4, 1),
     (0xa7c, 0x0, 1),
