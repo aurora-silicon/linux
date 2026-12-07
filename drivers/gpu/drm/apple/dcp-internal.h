@@ -1289,6 +1289,7 @@ struct apple_dcp {
 	const struct dcp_s2r_test_ops *s2r_test_ops;
 	/* Fixed-port link requests from the IRQ thread or its retry work. */
 	int (*test_dptx_connect)(struct apple_dcp *dcp, u32 port);
+	int (*test_dptx_release)(struct apple_dcp *dcp, u32 port);
 #endif
 	/* Firmware started by the resume, panel still dark: DPMS on lights it. */
 	bool s2r_prewarmed;

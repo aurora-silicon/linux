@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright 2022 Sven Peter <sven@svenpeter.dev> */
 
-#include <kunit/static_stub.h>
-
 #include <linux/unaligned.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
@@ -238,8 +236,6 @@ int dptxport_request_display(struct apple_epic_service *service)
 
 int dptxport_release_display(struct apple_epic_service *service)
 {
-	KUNIT_STATIC_STUB_REDIRECT(dptxport_release_display, service);
-
 	dcp_180hz_invalidate(service->ep->dcp);
 	dcpavserv_v14_close(service->ep->dcp);
 	dcp_cec_close_port(service->ep->dcp, service);

@@ -468,6 +468,7 @@ struct dcp_s2r_recheck_case {
 
 struct dcp_s2r_hdmi_test {
 	struct apple_dcp dcp;
+	struct kunit *test;
 	struct apple_connector connector;
 	struct apple_epic_service service;
 	struct gpio_chip gpio;
@@ -667,16 +668,17 @@ static void dcp_s2r_test_noop_work(struct work_struct *work)
 {
 }
 
-static int dcp_s2r_test_release_display(struct apple_epic_service *service)
+static int dcp_s2r_test_release_display(struct apple_dcp *dcp, u32 port)
 {
-	struct kunit *test = kunit_get_current_test();
-	struct dcp_s2r_hdmi_test *ctx = test->priv;
+	struct dcp_s2r_hdmi_test *ctx = container_of(dcp, struct dcp_s2r_hdmi_test, dcp);
+	struct kunit *test = ctx->test;
 
-	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq_get_irq_data(ctx->dcp.hdmi_hpd_irq)));
-	KUNIT_EXPECT_EQ(test, ctx->level, 0);
-	KUNIT_EXPECT_PTR_EQ(test, service, &ctx->service);
-	ctx->reported_at_release = ctx->dcp.hdmi_s2r_reported;
-	ctx->generation_at_release = ctx->dcp.hdmi_presence.generation;
+	KUNIT_EXPECT_FALSE(test, irqd_irq_disabled(irq_get_irq_data(dcp->hdmi_hpd_irq)));
+	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->level), 0);
+	KUNIT_EXPECT_EQ(test, port, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->dptxport[port].service, &ctx->service);
+	ctx->reported_at_release = dcp->hdmi_s2r_reported;
+	ctx->generation_at_release = dcp->hdmi_presence.generation;
 	ctx->releases++;
 	if (ctx->release_error)
 		return ctx->release_error;
@@ -755,8 +757,10 @@ static struct dcp_s2r_hdmi_test *dcp_s2r_hdmi_setup(struct kunit *test)
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->test = test;
 	test->priv = ctx;
 	dcp = &ctx->dcp;
+	dcp->test_dptx_release = dcp_s2r_test_release_display;
 	dev = kunit_device_register(test, "dcp-s2r-hdmi");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
 	ctx->gpio = (struct gpio_chip) {
@@ -804,7 +808,6 @@ static struct dcp_s2r_hdmi_test *dcp_s2r_hdmi_setup(struct kunit *test)
 	dcp->dptxport[0].service = &ctx->service;
 	dcp->dptxport[0].enabled = true;
 	dcp->dptxport[0].connected = true;
-	kunit_activate_static_stub(test, dptxport_release_display, dcp_s2r_test_release_display);
 	kunit_activate_static_stub(test, dcp_v27_ext_quiesce, dcp_s2r_test_hdmi_drain);
 	kunit_activate_static_stub(test, dcp_v27_prepare_firmware, dcp_s2r_test_hdmi_prepare);
 	kunit_activate_static_stub(test, dcp_v27_reopen_live, dcp_s2r_test_hdmi_restart);
@@ -1384,8 +1387,7 @@ static void dcp_s2r_v27_hdmi_standby(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp->hdmi_s2r_reported);
 	KUNIT_EXPECT_FALSE(test, dcp->hdmi_release_retry);
 	KUNIT_EXPECT_FALSE(test, dcp->hdmi_unplug_notify_owed);
-	KUNIT_ASSERT_TRUE(test, cancel_delayed_work_sync(dw));
-	dcp_hdmi_off_unplug_work(&dw->work);
+	KUNIT_ASSERT_TRUE(test, flush_delayed_work(dw));
 	KUNIT_EXPECT_FALSE(test, ctx->connector.connected);
 	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 1U);

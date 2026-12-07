@@ -4665,7 +4665,12 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 		 */
 		if (dcp_is_t8132_ext(dcp))
 			iomfb_m4_external_link_gone(dcp);
-		ret = dptxport_release_display(dcp->dptxport[port].service);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
+		if (dcp->test_dptx_release)
+			ret = dcp->test_dptx_release(dcp, port);
+		else
+#endif
+			ret = dptxport_release_display(dcp->dptxport[port].service);
 		/*
 		 * A T8132 dcpext's display is released even if the
 		 * firmware refuses or has not answered in time: the route of a
