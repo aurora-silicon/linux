@@ -2053,6 +2053,7 @@ static const struct apple_sleep_ops t6000_sleep_ops = {
 static const struct apple_sleep_soc t6000_sleep_soc = {
 	.ops = &t6000_sleep_ops,
 	.early_context = true,
+	.boot_wfi_delay_ms = 3,
 	/* The safety net is WD1, owned from .begin through .end. */
 	.wdt_wd1 = true,
 	.no_pmu_notes = true,
