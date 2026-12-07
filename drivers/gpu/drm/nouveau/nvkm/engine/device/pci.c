@@ -1598,16 +1598,6 @@ nvkm_device_pci_resource_size(struct nvkm_device *device, enum nvkm_bar_id bar)
 	return idx >= 0 ? pci_resource_len(pdev->pdev, idx) : 0;
 }
 
-static bool
-nvkm_device_pci_resource_nonposted(struct nvkm_device *device, enum nvkm_bar_id bar)
-{
-	struct nvkm_device_pci *pdev = nvkm_device_pci(device);
-	int idx = nvkm_device_pci_resource_idx(pdev, bar);
-
-	return idx >= 0 &&
-	       !!(pci_resource_flags(pdev->pdev, idx) & IORESOURCE_MEM_NONPOSTED);
-}
-
 static int
 nvkm_device_pci_irq(struct nvkm_device *device)
 {
@@ -1638,26 +1628,6 @@ nvkm_device_pci_preinit(struct nvkm_device *device)
 	return 0;
 }
 
-static void
-nvkm_device_pci_dma_mask(struct nvkm_device *device)
-{
-	struct pci_dev *pci_dev = nvkm_device_pci(device)->pdev;
-	int bits, ret;
-
-	/* Set DMA mask based on capabilities reported by the MMU subdev. */
-	if (device->mmu && (!device->pci || !device->pci->agp.bridge))
-		bits = device->mmu->dma_bits;
-	else
-		bits = 32;
-
-	ret = dma_set_mask_and_coherent(&pci_dev->dev, DMA_BIT_MASK(bits));
-	if (ret && bits != 32) {
-		dma_set_mask_and_coherent(&pci_dev->dev, DMA_BIT_MASK(32));
-		if (device->mmu)
-			device->mmu->dma_bits = 32;
-	}
-}
-
 static void *
 nvkm_device_pci_dtor(struct nvkm_device *device)
 {
@@ -1670,13 +1640,11 @@ static const struct nvkm_device_func
 nvkm_device_pci_func = {
 	.pci = nvkm_device_pci,
 	.dtor = nvkm_device_pci_dtor,
-	.dma_mask = nvkm_device_pci_dma_mask,
 	.preinit = nvkm_device_pci_preinit,
 	.fini = nvkm_device_pci_fini,
 	.irq = nvkm_device_pci_irq,
 	.resource_addr = nvkm_device_pci_resource_addr,
 	.resource_size = nvkm_device_pci_resource_size,
-	.resource_nonposted = nvkm_device_pci_resource_nonposted,
 	.cpu_coherent = !IS_ENABLED(CONFIG_ARM),
 };
 
@@ -1689,7 +1657,7 @@ nvkm_device_pci_new(struct pci_dev *pci_dev, const char *cfg, const char *dbg,
 	const struct nvkm_device_pci_vendor *pciv;
 	const char *name = NULL;
 	struct nvkm_device_pci *pdev;
-	int ret;
+	int ret, bits;
 
 	ret = pci_enable_device(pci_dev);
 	if (ret)
@@ -1740,8 +1708,17 @@ nvkm_device_pci_new(struct pci_dev *pci_dev, const char *cfg, const char *dbg,
 	if (ret)
 		return ret;
 
-	if (!pdev->device.mmu)
-		nvkm_device_pci_dma_mask(&pdev->device);
+	/* Set DMA mask based on capabilities reported by the MMU subdev. */
+	if (pdev->device.mmu && !pdev->device.pci->agp.bridge)
+		bits = pdev->device.mmu->dma_bits;
+	else
+		bits = 32;
+
+	ret = dma_set_mask_and_coherent(&pci_dev->dev, DMA_BIT_MASK(bits));
+	if (ret && bits != 32) {
+		dma_set_mask_and_coherent(&pci_dev->dev, DMA_BIT_MASK(32));
+		pdev->device.mmu->dma_bits = 32;
+	}
 
 	return 0;
 }

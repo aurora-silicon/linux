@@ -136,77 +136,52 @@ static void apple_rtkit_crashlog_dump_unknown(struct apple_rtkit *rtk, u32 fourc
 	}
 }
 
-static void apple_rtkit_crashlog_dump_str(struct apple_rtkit *rtk,
-					  const u8 *bfr, size_t size)
+static void apple_rtkit_crashlog_dump_str(struct apple_rtkit *rtk, u8 *bfr,
+					  size_t size)
 {
 	u32 idx;
-	const u8 *ptr, *end;
-
-	if (size < 4) {
-		dev_warn(rtk->dev, "RTKit: Message section too small: 0x%zx",
-			 size);
-		return;
-	}
+	u8 *ptr, *end;
 
 	memcpy(&idx, bfr, 4);
 
 	ptr = bfr + 4;
 	end = bfr + size;
 	while (ptr < end) {
-		const u8 *newline = memchr(ptr, '\n', end - ptr);
-		size_t len = newline ? (size_t)(newline - ptr) : (size_t)(end - ptr);
-
-		/* Kernel vsnprintf stores precision in s16 and warns above SHRT_MAX. */
-		if (len > SHRT_MAX)
-			len = SHRT_MAX;
+		u8 *newline = memchr(ptr, '\n', end - ptr);
 
 		if (newline) {
-			dev_warn(rtk->dev, "RTKit: Message (id=%x): %.*s\n",
-				 idx, (int)len, ptr);
+			u8 tmp = *newline;
+			*newline = '\0';
+			dev_warn(rtk->dev, "RTKit: Message (id=%x): %s\n", idx,
+				 ptr);
+			*newline = tmp;
 			ptr = newline + 1;
 		} else {
 			dev_warn(rtk->dev, "RTKit: Message (id=%x): %.*s", idx,
-				 (int)len, ptr);
+				 (int)(end - ptr), ptr);
 			break;
 		}
 	}
 }
 
-static void apple_rtkit_crashlog_dump_version(struct apple_rtkit *rtk,
-					      const u8 *bfr, size_t size)
+static void apple_rtkit_crashlog_dump_version(struct apple_rtkit *rtk, u8 *bfr,
+					      size_t size)
 {
-	size_t len;
-
-	if (size < 16) {
-		dev_warn(rtk->dev, "RTKit: Version section too small: 0x%zx",
-			 size);
-		return;
-	}
-
-	len = size - 16;
-	if (len > SHRT_MAX)
-		len = SHRT_MAX;
-
 	/* The string need not be terminated inside the section. */
-	dev_warn(rtk->dev, "RTKit: Version: %.*s", (int)len, bfr + 16);
+	dev_warn(rtk->dev, "RTKit: Version: %.*s", (int)(size - 16), bfr + 16);
 }
 
-static void apple_rtkit_crashlog_dump_time(struct apple_rtkit *rtk,
-					   const u8 *bfr, size_t size)
+static void apple_rtkit_crashlog_dump_time(struct apple_rtkit *rtk, u8 *bfr,
+					   size_t size)
 {
 	u64 crash_time;
 
-	if (size < sizeof(crash_time)) {
-		dev_warn(rtk->dev, "RTKit: Time section too small: 0x%zx", size);
-		return;
-	}
-
-	memcpy(&crash_time, bfr, sizeof(crash_time));
+	memcpy(&crash_time, bfr, 8);
 	dev_warn(rtk->dev, "RTKit: Crash time: %lld", crash_time);
 }
 
-static void apple_rtkit_crashlog_dump_mailbox(struct apple_rtkit *rtk,
-					      const u8 *bfr, size_t size)
+static void apple_rtkit_crashlog_dump_mailbox(struct apple_rtkit *rtk, u8 *bfr,
+					      size_t size)
 {
 	u32 type, index, i;
 	size_t n_messages;
@@ -229,10 +204,10 @@ static void apple_rtkit_crashlog_dump_mailbox(struct apple_rtkit *rtk,
 	}
 }
 
-static void apple_rtkit_crashlog_dump_regs(struct apple_rtkit *rtk,
-					   const u8 *bfr, size_t size)
+static void apple_rtkit_crashlog_dump_regs(struct apple_rtkit *rtk, u8 *bfr,
+					   size_t size)
 {
-	const struct apple_rtkit_crashlog_regs *regs;
+	struct apple_rtkit_crashlog_regs *regs;
 	const char *el;
 	int i;
 
@@ -241,7 +216,7 @@ static void apple_rtkit_crashlog_dump_regs(struct apple_rtkit *rtk,
 		return;
 	}
 
-	regs = (const struct apple_rtkit_crashlog_regs *)bfr;
+	regs = (struct apple_rtkit_crashlog_regs *)bfr;
 
 	switch (regs->psr & PSR_MODE_MASK) {
 	case PSR_MODE_EL0t:
@@ -282,16 +257,15 @@ static void apple_rtkit_crashlog_dump_regs(struct apple_rtkit *rtk,
 					 regs->regs[i + 2], regs->regs[i + 3]);
 		else
 			dev_warn(rtk->dev,
-				 "  x%02d-x%02d = %016llx %016llx %016llx\n",
-				 i, i + 2,
-				 regs->regs[i], regs->regs[i + 1], regs->regs[i + 2]);
+					 "  x%02d-x%02d = %016llx %016llx %016llx\n", i, i + 3,
+					 regs->regs[i], regs->regs[i + 1], regs->regs[i + 2]);
 	}
 
 	dev_warn(rtk->dev, "\n");
 }
 
 static void apple_rtkit_crashlog_dump_regs_cl4(struct apple_rtkit *rtk,
-					       const u8 *section, size_t size)
+					       u8 *section, size_t size)
 {
 	u32 flags, regs_size;
 	int i;
@@ -323,7 +297,7 @@ static void apple_rtkit_crashlog_dump_regs_cl4(struct apple_rtkit *rtk,
 	dev_warn(rtk->dev, "  SP     = 0x%llx",
 		 get_unaligned_le64(section + APPLE_RTKIT_CRASHLOG_CL4_SP));
 	for (i = 0; i < 28; i += 4) {
-		const u8 *r = section + APPLE_RTKIT_CRASHLOG_CL4_REGS + i * 8;
+		u8 *r = section + APPLE_RTKIT_CRASHLOG_CL4_REGS + i * 8;
 
 		dev_warn(rtk->dev, "  x%02d-x%02d = %016llx %016llx %016llx %016llx",
 			 i, i + 3, get_unaligned_le64(r), get_unaligned_le64(r + 8),
@@ -352,12 +326,12 @@ int apple_rtkit_crashlog_locate(const u8 *bfr, size_t size, size_t *log_offset,
 	struct apple_rtkit_crashlog_container container;
 	struct apple_rtkit_crashlog_header header;
 	struct apple_rtkit_crashlog_record record;
-	size_t offset = 0, end = size, avail, table_size, next;
+	size_t offset = 0, avail, next;
 	unsigned int level;
 	u32 id = 0, i;
 
 	for (level = 0; level <= APPLE_RTKIT_CRASHLOG_CONTAINER_MAX_DEPTH; level++) {
-		avail = end - offset;
+		avail = size - offset;
 		if (avail < sizeof(header))
 			return -EINVAL;
 		memcpy(&header, bfr + offset, sizeof(header));
@@ -378,26 +352,23 @@ int apple_rtkit_crashlog_locate(const u8 *bfr, size_t size, size_t *log_offset,
 		memcpy(&container, bfr + offset, sizeof(container));
 		if (((container.version >> 8) & 0xff) !=
 		    APPLE_RTKIT_CRASHLOG_CONTAINER_VERSION ||
-		    container.size < sizeof(container) ||
 		    container.size > avail || !container.count ||
-		    container.count > (container.size - sizeof(container)) / sizeof(record))
+		    container.count > (avail - sizeof(container)) / sizeof(record))
 			return -EINVAL;
 
-		table_size = sizeof(container) + (size_t)container.count * sizeof(record);
 		next = 0;
 		for (i = 0; i < container.count; i++) {
 			memcpy(&record, bfr + offset + sizeof(container) +
-			       (size_t)i * sizeof(record), sizeof(record));
+			       i * sizeof(record), sizeof(record));
 			if (record.id == container.current_id) {
 				next = record.offset;
 				break;
 			}
 		}
-		if (next < table_size || next >= container.size)
+		if (next < sizeof(container) || next >= avail)
 			return -EINVAL;
 
 		id = container.current_id;
-		end = offset + container.size;
 		offset += next;
 	}
 
@@ -443,12 +414,6 @@ void apple_rtkit_crashlog_dump(struct apple_rtkit *rtk, u8 *bfr, size_t size)
 		return;
 	}
 
-	if (header.size < sizeof(header)) {
-		dev_warn(rtk->dev, "RTKit: Crashlog size (%x) is too small",
-			 header.size);
-		return;
-	}
-
 	if (header.size > size) {
 		dev_warn(rtk->dev, "RTKit: Crashlog size (%x) is too large",
 			 header.size);
@@ -479,27 +444,34 @@ void apple_rtkit_crashlog_dump(struct apple_rtkit *rtk, u8 *bfr, size_t size)
 				 section_fourcc, offset, section_size);
 			return;
 		}
+		/*
+		 * The decoders read up to section_size bytes from 16 bytes into
+		 * the section, so a section is only decoded with at least the
+		 * footer's 16-byte header after it.
+		 */
+		if (section_size > size - offset - 16)
+			break;
 
 		switch (section_fourcc) {
 		case APPLE_RTKIT_CRASHLOG_STR:
 			apple_rtkit_crashlog_dump_str(rtk, bfr + offset + 16,
-						      section_size - 16);
+						      section_size);
 			break;
 		case APPLE_RTKIT_CRASHLOG_VERSION:
-			apple_rtkit_crashlog_dump_version(rtk, bfr + offset + 16,
-							  section_size - 16);
+			apple_rtkit_crashlog_dump_version(
+				rtk, bfr + offset + 16, section_size);
 			break;
 		case APPLE_RTKIT_CRASHLOG_MBOX:
-			apple_rtkit_crashlog_dump_mailbox(rtk, bfr + offset + 16,
-							  section_size - 16);
+			apple_rtkit_crashlog_dump_mailbox(
+				rtk, bfr + offset + 16, section_size);
 			break;
 		case APPLE_RTKIT_CRASHLOG_TIME:
 			apple_rtkit_crashlog_dump_time(rtk, bfr + offset + 16,
-						       section_size - 16);
+						       section_size);
 			break;
 		case APPLE_RTKIT_CRASHLOG_REGS:
 			apple_rtkit_crashlog_dump_regs(rtk, bfr + offset + 16,
-						       section_size - 16);
+						       section_size);
 			break;
 		case APPLE_RTKIT_CRASHLOG_REGS_CL4:
 			apple_rtkit_crashlog_dump_regs_cl4(rtk, bfr + offset,

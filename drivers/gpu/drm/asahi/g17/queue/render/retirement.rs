@@ -8,7 +8,7 @@ use crate::hw::t8140::queues;
 use core::sync::atomic::{fence, Ordering};
 use kernel::prelude::*;
 
-const DEPTH_MAX: usize = queues::RENDER_DEPTH_MAX as usize;
+const DEPTH: usize = queues::RENDER_DEPTH as usize;
 const MAX_GROUP_ITEMS: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +56,8 @@ impl Window {
     fn normalize(self, cursors: Cursors) -> Result<Cursors> {
         // Earlier and later groups can coexist in a snapshot. Anchor behind
         // this group's base so a backwards observation cannot look like wrap.
-        let back = MAX_GROUP_ITEMS * (DEPTH_MAX as u32 - 1);
-        let limit = MAX_GROUP_ITEMS * DEPTH_MAX as u32 + back;
+        let back = MAX_GROUP_ITEMS * (DEPTH as u32 - 1);
+        let limit = MAX_GROUP_ITEMS * DEPTH as u32 + back;
         if limit >= self.capacity {
             return Err(EINVAL);
         }
@@ -84,7 +84,7 @@ impl Window {
     fn progress(self, previous: Cursors, current: Cursors) -> Result<(bool, bool, bool)> {
         let previous = self.normalize(previous)?;
         let current = self.normalize(current)?;
-        let prefix = MAX_GROUP_ITEMS * (DEPTH_MAX as u32 - 1) + self.count;
+        let prefix = MAX_GROUP_ITEMS * (DEPTH as u32 - 1) + self.count;
         if !previous.valid()
             || !current.valid()
             || current.done < previous.done
@@ -359,34 +359,28 @@ pub(crate) fn drained(
             && recovery_state == 0)
 }
 
-/// Fixed pre-allocated storage keeps admission, rollback and retirement allocation-free
-/// while keeping `Pair` small on the stack across `Pair::park()`.
+/// Fixed storage keeps admission, rollback and retirement allocation-free.
 /// Each element retains its packet and resource leases independently of fences.
 pub(crate) struct Tracker<T> {
-    entries: KVec<Option<T>>,
+    entries: [Option<T>; DEPTH],
     head: usize,
     len: usize,
 }
 
 impl<T> Tracker<T> {
-    pub(crate) fn with_capacity(capacity: usize) -> Result<Self> {
-        let capacity = capacity.clamp(1, DEPTH_MAX);
-        let mut entries = KVec::with_capacity(capacity, GFP_KERNEL)?;
-        for _ in 0..capacity {
-            entries.push(None, GFP_KERNEL)?;
-        }
-        Ok(Self {
-            entries,
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [const { None }; DEPTH],
             head: 0,
             len: 0,
-        })
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.len
     }
     pub(crate) fn room(&self) -> bool {
-        self.len < self.entries.len()
+        self.len < DEPTH
     }
     pub(crate) fn front(&self) -> Option<&T> {
         if self.len == 0 {
@@ -402,36 +396,25 @@ impl<T> Tracker<T> {
             self.entries[self.head].as_mut()
         }
     }
-    /// The entry `index` places behind the front.
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        if index >= self.len {
-            return None;
-        }
-        let cap = self.entries.len();
-        self.entries[(self.head + index) % cap].as_mut()
-    }
     pub(crate) fn back(&self) -> Option<&T> {
         if self.len == 0 {
             None
         } else {
-            let cap = self.entries.len();
-            self.entries[(self.head + self.len - 1) % cap].as_ref()
+            self.entries[(self.head + self.len - 1) % DEPTH].as_ref()
         }
     }
     pub(crate) fn back_mut(&mut self) -> Option<&mut T> {
         if self.len == 0 {
             None
         } else {
-            let cap = self.entries.len();
-            self.entries[(self.head + self.len - 1) % cap].as_mut()
+            self.entries[(self.head + self.len - 1) % DEPTH].as_mut()
         }
     }
     pub(crate) fn push(&mut self, value: T) -> core::result::Result<(), T> {
         if !self.room() {
             return Err(value);
         }
-        let cap = self.entries.len();
-        self.entries[(self.head + self.len) % cap] = Some(value);
+        self.entries[(self.head + self.len) % DEPTH] = Some(value);
         self.len += 1;
         Ok(())
     }
@@ -440,7 +423,7 @@ impl<T> Tracker<T> {
             return None;
         }
         let value = self.entries[self.head].take();
-        self.head = (self.head + 1) % self.entries.len();
+        self.head = (self.head + 1) % DEPTH;
         self.len -= 1;
         value
     }

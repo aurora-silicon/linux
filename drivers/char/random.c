@@ -1111,8 +1111,7 @@ void add_interrupt_randomness(int irq)
 	if (new_count & MIX_INFLIGHT)
 		return;
 
-	if (new_count < 1024 &&
-	    !time_is_before_jiffies(fast_pool->last + (crng_ready() ? 10 * HZ : HZ)))
+	if (new_count < 1024 && !time_is_before_jiffies(fast_pool->last + HZ))
 		return;
 
 	fast_pool->count |= MIX_INFLIGHT;

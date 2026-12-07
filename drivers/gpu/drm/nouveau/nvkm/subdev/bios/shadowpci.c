@@ -106,13 +106,8 @@ platform_init(struct nvkm_bios *bios, const char *name)
 
 	if ((priv = kmalloc_obj(*priv))) {
 		priv->size = pdev->romlen;
-		ret = -ENODEV;
-		if (pci_resource_flags(pdev, PCI_ROM_RESOURCE) &
-		    IORESOURCE_MEM_NONPOSTED)
-			priv->rom = ioremap_np(pdev->rom, pdev->romlen);
-		else
-			priv->rom = ioremap(pdev->rom, pdev->romlen);
-		if (priv->rom)
+		if (ret = -ENODEV,
+		    (priv->rom = ioremap(pdev->rom, pdev->romlen)))
 			return priv;
 		kfree(priv);
 	}

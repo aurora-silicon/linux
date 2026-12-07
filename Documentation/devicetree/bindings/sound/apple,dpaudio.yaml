@@ -22,18 +22,7 @@ select:
     compatible:
       contains:
         enum:
-          - apple,t6000-dpaudio
-          - apple,t6020-dpaudio
-          - apple,t6030-dpaudio
-          - apple,t6041-dpaudio
-          - apple,t6050-dpaudio
-          - apple,t8103-dpaudio
           - apple,t8112-dpaudio
-          - apple,t8122-dpaudio
-          - apple,t8132-dpaudio
-          - apple,t8140-dpaudio
-          - apple,t8142-dpaudio
-          - apple,t8152-dpaudio
   required:
     - compatible
 
@@ -41,18 +30,7 @@ properties:
   compatible:
     items:
       - enum:
-          - apple,t6000-dpaudio
-          - apple,t6020-dpaudio
-          - apple,t6030-dpaudio
-          - apple,t6041-dpaudio
-          - apple,t6050-dpaudio
-          - apple,t8103-dpaudio
           - apple,t8112-dpaudio
-          - apple,t8122-dpaudio
-          - apple,t8132-dpaudio
-          - apple,t8140-dpaudio
-          - apple,t8142-dpaudio
-          - apple,t8152-dpaudio
       - const: apple,dpaudio
 
   reg:
@@ -87,6 +65,7 @@ required:
   - compatible
   - dmas
   - dma-names
+  - power-domains
   - ports
 
 additionalProperties: false

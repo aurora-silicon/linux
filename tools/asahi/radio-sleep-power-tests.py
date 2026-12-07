@@ -9,7 +9,6 @@ import tempfile
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 src = (root / "drivers/pci/controller/pcie-apple-radio.c").read_text()
-host = (root / "drivers/pci/controller/pcie-apple.c").read_text()
 
 
 def extract(name):
@@ -18,14 +17,7 @@ def extract(name):
     return m.group()
 
 
-regs = "\n".join(
-    re.search(r"^" + head + r".*?^\};", host, re.M | re.S).group()
-    for head in (
-        "struct apple_pcie_reset_reg",
-        "static const struct apple_pcie_reset_reg apple_pcie_t8132_port_regs",
-    )
-)
-actual = regs + "\n" + "\n".join(
+actual = "\n".join(
     extract(n)
     for n in (
         "apple_radio_port_restore",

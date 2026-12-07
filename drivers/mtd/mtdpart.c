@@ -641,9 +641,7 @@ static int mtd_part_of_parse(struct mtd_info *master,
 		if (ret < 0 && !err)
 			err = ret;
 	}
-	/* With a NULL root, of_platform_populate() would walk the whole tree. */
-	if (np)
-		of_platform_populate(np, NULL, NULL, dev);
+	of_platform_populate(np, NULL, NULL, dev);
 	of_node_put(np);
 
 	/*
