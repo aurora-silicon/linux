@@ -24,6 +24,7 @@ static unsigned int warnings;
 #define HCI_SETUP 1
 #define HCI_AUTO_OFF 2
 #define HCI_UNREGISTER 4
+#define HCI_ACL_HDR_SIZE 4
 #define HCI_MAX_ACL_SIZE 1024
 #define HCI_USER_CHANNEL 8
 #define HCI_RUNNING 16
@@ -65,7 +66,7 @@ struct device { struct pci_dev *pci; };
 struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data*); int (*send_ptb)(struct bcm4377_data*,const struct firmware*); };
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
-	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
+	bool wake_armed, quiesced, dark_held, needs_reset, cal_needed, cal_loaded;
 	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
@@ -136,8 +137,9 @@ static void hci_cmd_timeout(struct work_struct *work);
 static struct bcm4377_data *active;
 static bool hdev_is_powered(struct hci_dev *h) {return (h->flags&HCI_UP) && !(h->flags&HCI_AUTO_OFF);}
 /* Controls choose between a retained (s2idle-like) and a firmware-mediated resume. */
-static bool firmware_resume;
+static bool firmware_resume, dark_wake;
 static bool pm_resume_via_firmware(void) { return firmware_resume; }
+static bool pm_dark_wake(void) { return dark_wake; }
 
 static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why)
 {

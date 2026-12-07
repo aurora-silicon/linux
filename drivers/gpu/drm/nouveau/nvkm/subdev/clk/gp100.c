@@ -120,6 +120,7 @@ struct gp100_clk {
 	struct mutex lock; /* serializes TRIM counter, PLL, mux and V/F state */
 	struct delayed_work guard_work;
 	bool guard_active;
+	atomic_t lost;
 	struct gp100_devfreq *devfreq;
 	struct nvbios_pll gpcpll;
 	bool gpcpll_valid;
@@ -159,6 +160,28 @@ struct gp100_clk {
 	bool staged_valid;
 	u32 staged_req_khz;
 };
+
+/*
+ * NV_PMC_BOOT_0 never reads all-ones on a live GPU, but every register does
+ * once the link is gone (surprise removal, Thunderbolt link loss). Latch it
+ * so the guard and devfreq stop reading garbage as temperature/PLL state and
+ * stop programming the clock tree of a device that is no longer there.
+ */
+bool
+gp100_clk_device_lost(struct nvkm_clk *base)
+{
+	struct gp100_clk *clk = gp100_clk(base);
+
+	if (atomic_read(&clk->lost))
+		return true;
+	if (nvkm_rd32(base->subdev.device, 0x000000) != 0xffffffff)
+		return false;
+
+	WRITE_ONCE(clk->guard_active, false);
+	if (!atomic_xchg(&clk->lost, 1))
+		nvkm_warn(&base->subdev, "GPU lost, stopping clock management\n");
+	return true;
+}
 
 bool
 gp100_clk_is_pinned(struct nvkm_clk *base)
@@ -650,6 +673,14 @@ gp100_clk_read(struct nvkm_clk *base, enum nv_clk_src src)
 		return device->crystal;
 	case nv_clk_src_href:
 		return 100000;
+	default:
+		break;
+	}
+
+	if (gp100_clk_device_lost(base))
+		return -ENODEV;
+
+	switch (src) {
 	case nv_clk_src_gpc:
 		return gp100_clk_measure_cntr(clk,
 					      GP100_TRIM_GPC_CNTR_CFG,
@@ -1032,6 +1063,9 @@ gp100_clk_plan_gpc_locked(struct gp100_clk *clk, u32 req_khz,
 	if (!clk->gpc_writable || !clk->sppll0_khz || !clk->boot_saved)
 		return -EOPNOTSUPP;
 
+	if (gp100_clk_device_lost(&clk->base))
+		return -ENODEV;
+
 	if (device->therm) {
 		temp = nvkm_therm_temp_get(device->therm);
 		if (temp < 0 || temp >= clk->therm_throttle_c)
@@ -1393,6 +1427,9 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 	if (!clk->gpc_writable || !clk->sppll0_khz || !clk->boot_saved)
 		goto out_unlock;
 
+	if (gp100_clk_device_lost(base))
+		goto out_unlock;
+
 	gp100_clk_update_power_cap_locked(clk, true);
 
 	if (!clk->reclocked && !gp100_clk_is_pinned(base))
@@ -1514,6 +1551,7 @@ gp100_clk_init(struct nvkm_clk *base)
 	base->astate = base->state_nr ? base->state_nr - 1 : 0;
 	base->dstate = 0;
 	base->pstate = -1;
+	atomic_set(&clk->lost, 0);
 
 	plm = nvkm_rd32(device, GP100_TRIM_GPC_BCAST_PLM);
 	clk->gpc_writable = !!(plm & GP100_TRIM_PLM_W_L0);
@@ -1659,7 +1697,8 @@ gp100_clk_fini(struct nvkm_clk *base)
 	clk->pwr_cap_khz = clk->hw_max_khz;
 	clk->pwr_last_tick = 0;
 	mutex_unlock(&clk->lock);
-	gp100_clk_restore_boot(clk);
+	if (!gp100_clk_device_lost(base))
+		gp100_clk_restore_boot(clk);
 }
 
 static int

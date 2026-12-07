@@ -49,6 +49,7 @@
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
+		apple,hdcp-channels = <5 6>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2",
 			    "disp-3", "disp-4", "iop-vbar";
 		reg = <2 0x86e00000 0 0x4000>,

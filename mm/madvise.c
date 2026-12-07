@@ -1517,6 +1517,14 @@ static int madvise_vma_behavior(struct madvise_behavior *madv_behavior)
 			goto out;
 		break;
 	case MADV_HUGEPAGE:
+#ifdef CONFIG_MM_SUBPAGE
+		if (mm_page_size(vma->vm_mm) != PAGE_SIZE &&
+		    !vma_is_anonymous(vma)) {
+			error = -EOPNOTSUPP;
+			goto out;
+		}
+#endif
+		fallthrough;
 	case MADV_NOHUGEPAGE:
 		error = hugepage_madvise(vma, &new_flags, behavior);
 		if (error)
@@ -1965,9 +1973,12 @@ static int check_input_range(struct mm_struct *mm, unsigned long start,
 	/* These engines still assume whole native folios/tables. */
 	if (mm_page_size(mm) != PAGE_SIZE) {
 		switch (behavior) {
+		case MADV_HUGEPAGE:
+			if (!mm_subpage_contpte_order(mm))
+				return -EOPNOTSUPP;
+			break;
 		case MADV_MERGEABLE:
 		case MADV_UNMERGEABLE:
-		case MADV_HUGEPAGE:
 		case MADV_COLLAPSE:
 		case MADV_HWPOISON:
 		case MADV_SOFT_OFFLINE:

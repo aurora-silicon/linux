@@ -225,7 +225,7 @@ def brightness_takeover(root):
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 6
 #define DCP_IOMFB_METHODS_H17G 7
-static bool v27_keep_level = true;
+static const bool v27_keep_level = true;
 static bool pm_suspend_via_firmware(void) {return false;}
 #define MAX_BRIGHTNESS_PART2 510U
 #define BACKLIGHT_PLATFORM 1
@@ -424,6 +424,9 @@ def panel_identity(root, output=None):
     helpers = '\n'.join(block(source, name) for name in (
         'void dcp_panel_metadata_replace(', 'static bool dcp_panel_edid_has_identity(', 'void dcp_panel_edid_receive(', 'bool dcp_panel_metadata_current(',
         'const struct drm_edid *dcp_panel_edid_snapshot('))
+    # A desktop 26.6 panel is not paced (dcp_panel_paced_min() is firmware 27's).
+    helpers = ('static u32 dcp_panel_paced_min(struct apple_dcp *d, const struct dcp_display_mode *m,'
+               ' unsigned int n) { (void)d; (void)m; (void)n; return 0; }\n') + helpers
     backend = (root / 'drivers/gpu/drm/apple/iomfb_v26_6_desktop.c').read_text()
     dictionary = block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'static int parse_panel_edid_value(')
     dictionary += block((root/'drivers/gpu/drm/apple/parser.c').read_text(), 'int parse_panel_edid_data(')

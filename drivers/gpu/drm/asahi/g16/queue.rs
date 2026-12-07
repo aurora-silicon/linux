@@ -261,12 +261,17 @@ impl Queue {
         sync_count: usize,
         bytes: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
+        outputs_published: &mut bool,
     ) -> Result {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        let parsed =
-            command::parse_stream(bytes, self.cfg.num_clusters, self.cfg.gpu_generation)?;
+        let parsed = command::parse_stream(
+            bytes,
+            self.cfg.num_clusters,
+            self.cfg.gpu_generation,
+            self.cfg.supports_few_primitives,
+        )?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
@@ -283,6 +288,7 @@ impl Queue {
                 active_cores: self.active_cores,
                 render_scs: self.render_scs,
                 max_tile_buffer: self.cfg.max_tile_buffer,
+                supports_few_primitives: self.cfg.supports_few_primitives,
             },
             &mut self.proof,
         )?;
@@ -356,6 +362,7 @@ impl Queue {
         // to the scheduler so ENOMEM refuses cleanly without leaving an accepted job behind.
         // If `scheduler.push` later fails, dropping `job` signals `published` with ECANCELED.
         syncs.publish(&published)?;
+        *outputs_published = true;
         self.scheduler.push(job, self.shared.clone())?;
         // Accepted: retain bounded per-engine accounting for later submissions.
         self.accepted[command::RENDER] += submission.counts[command::RENDER];
@@ -398,17 +405,29 @@ impl crate::queue::Queue for Queue {
     ) -> Result {
         let sync_count = syncs.len();
         let mut syncs = Syncs::new(syncs, in_sync_count);
-        match self.submit_job(id, &mut syncs, sync_count, cmdbuf_raw, objects) {
+        let mut outputs_published = false;
+        match self.submit_job(
+            id,
+            &mut syncs,
+            sync_count,
+            cmdbuf_raw,
+            objects,
+            &mut outputs_published,
+        ) {
             Ok(()) => Ok(()),
             Err(error) => {
                 // A refused submission leaves the VM usable unless the device is lost.
                 self.vm.status.record_if_device_loss(error);
-                // No work has been accepted. A restarted ioctl must leave output
-                // syncobjs untouched; do not expose an internal restart errno fence.
-                if error != ERESTARTSYS {
+                let result = super::fence::submit_result(outputs_published, Err(error));
+                // No work has been accepted. A restarted ioctl or an unpublished memory/capacity
+                // refusal (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED) must leave output syncobjs
+                // untouched; do not expose an internal restart or refusal errno fence.
+                if error != ERESTARTSYS
+                    && !super::fence::untouched_refusal(outputs_published, &result)
+                {
                     syncs.refuse(&self.timeline, error);
                 }
-                Err(error)
+                result
             }
         }
     }

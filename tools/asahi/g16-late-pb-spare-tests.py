@@ -116,7 +116,7 @@ thread_local! {
 }
 mod workqueue {
     pub struct Queue;
-    pub fn system_unbound() -> &'static Queue { &Queue }
+    pub fn system_dfl() -> &'static Queue { &Queue }
     impl Queue {
         pub fn try_spawn<F: FnOnce() + 'static>(&self, _: super::Flags, f: F) -> Result<(), super::AllocError> {
             super::WORK.with(|w| w.borrow_mut().push(Box::new(f)));
