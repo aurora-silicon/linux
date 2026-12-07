@@ -24,9 +24,7 @@ allOf:
         properties:
           compatible:
             contains:
-              enum:
-                - apple,t6050-display-admac
-                - apple,t8152-display-admac
+              const: apple,t6050-display-admac
     then:
       properties:
         apple,admac-control: false
@@ -60,15 +58,9 @@ properties:
           - const: apple,t6050-admac
           - const: apple,t8140-admac
       - description:
-          A display engine's own ADMAC (ADT "self-actuated"), which
-          feeds the engine's DisplayPort/HDMI audio.
-        oneOf:
-          - enum:
-              - apple,t6050-display-admac
-              - apple,t8152-display-admac
-          - items:
-              - const: apple,t8142-display-admac
-              - const: apple,t6050-display-admac
+          A T6050 display engine's own ADMAC (ADT "self-actuated"), which
+          feeds the engine's DisplayPort audio.
+        const: apple,t6050-display-admac
 
   reg:
     maxItems: 1

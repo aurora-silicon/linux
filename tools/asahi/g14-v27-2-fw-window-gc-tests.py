@@ -102,11 +102,11 @@ def build_source(mutation: str | None) -> str:
     assert 'inner.sync_firmware_window(range.clone())?;' in mmu_src
     assert 'if list_placement.info_in_private()' in buf_src
     # RenderFlight owns scene (holding Buffer) and packet (holding QueueRender) until ta_done && fs_done.
-    retire_render = extract_item(g14_src, 'fn retire_render_head(&self, state: &mut State)')
-    assert 'if ta_done && fs_done {\n            let flight = state.rendering.remove(0)' in retire_render
+    retire_render = extract_item(g14_src, 'fn retire_render(&self, state: &mut State)')
+    assert 'if ta_done && fs_done {\n            let flight = state.rendering.take()' in retire_render
 
     l2_shift = extract_line(mmu_src, 'const UAT_L2_SHIFT:')
-    magic_const = extract_line(mmu_src, 'const FW_BOOT_MAGIC_V3:')
+    magic_const = extract_line(mmu_src, 'const MAGIC_G14_V27_2:')
     fw_struct = extract_item(mmu_src, 'pub(crate) struct FirmwareWindow')
     fw_shared_entries = extract_item(mmu_src, 'fn shared_entries(')
     fw_shared = extract_item(mmu_src, 'fn shared(&self)')
@@ -559,7 +559,7 @@ impl MockPageTable {{
         l2
     }}
 
-    fn prepare_driver_map(&mut self, range: Range<u64>) -> Result {{
+    fn prepare_map(&mut self, range: Range<u64>) -> Result {{
         if range.is_empty() {{
             return Ok(());
         }}

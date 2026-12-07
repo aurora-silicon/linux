@@ -8,7 +8,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 771 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane_sys>;
-		status = "disabled";
 	};
 
 	aic_timebase: timer@28e148000 {
@@ -71,11 +70,7 @@
 		reg = <0x4 0x09000000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1076 IRQ_TYPE_LEVEL_HIGH>;
-#ifdef APPLE_USE_PMP
-		power-domains = <&pmp_report_jpg>;
-#else
 		power-domains = <&ps_jpg>;
-#endif
 		clocks = <&peripheral_clocks 354>, <&peripheral_clocks 355>;
 		iommus = <&jpeg0_dart 0>;
 		status = "okay";
@@ -96,11 +91,7 @@
 		reg = <0x4 0x09008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1081 IRQ_TYPE_LEVEL_HIGH>;
-#ifdef APPLE_USE_PMP
-		power-domains = <&pmp_report_jpg>;
-#else
 		power-domains = <&ps_jpg>;
-#endif
 		clocks = <&peripheral_clocks 354>, <&peripheral_clocks 355>;
 		iommus = <&jpeg1_dart 0>;
 		status = "okay";
@@ -258,7 +249,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 798 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_ane1_sys>;
-		status = "disabled";
 	};
 
 	ane1_dart1: iommu@509810000 {
@@ -641,7 +631,6 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1128 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_fpwm1>;
-		status = "disabled";
 	};
 };
 

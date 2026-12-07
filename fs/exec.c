@@ -1260,8 +1260,7 @@ static int unshare_sighand(struct task_struct *me)
  * This is unlocked -- the string will always be NUL-terminated, but
  * may show overlapping contents if racing concurrent reads.
  */
-static noinline __used void update_task_comm(struct task_struct *tsk,
-					     const char *buf, bool exec)
+void __set_task_comm(struct task_struct *tsk, const char *buf, bool exec)
 {
 	size_t len = strnlen(buf, sizeof(tsk->comm) - 1);
 
@@ -1269,11 +1268,6 @@ static noinline __used void update_task_comm(struct task_struct *tsk,
 	memcpy(tsk->comm, buf, len);
 	memset(&tsk->comm[len], 0, sizeof(tsk->comm) - len);
 	perf_event_comm(tsk, exec);
-}
-
-noinline void __set_task_comm(struct task_struct *tsk, const char *buf, bool exec)
-{
-	update_task_comm(tsk, buf, exec);
 }
 
 /*

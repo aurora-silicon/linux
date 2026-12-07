@@ -59,10 +59,6 @@ impl platform::Driver for Driver {
         true
     }
 
-    fn pm_ops() -> Option<&'static kernel::bindings::dev_pm_ops> {
-        crate::driver::sleep_refuse_ops()
-    }
-
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,
@@ -340,10 +336,6 @@ fn prepare_t8152_device(
             stage
         );
         return Err(ENODEV);
-    }
-
-    if stage == g18_live_boot::STAGE_DRM {
-        g18_live_boot::ensure_psd_powered(pdev)?;
     }
 
     // PSD state first, read-only. Nothing below reads SGX unless the sgx

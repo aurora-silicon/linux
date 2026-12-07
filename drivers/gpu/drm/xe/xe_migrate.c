@@ -655,10 +655,9 @@ static void emit_pte(struct xe_migrate *m,
 
 		while (chunk--) {
 			u64 addr, flags = 0;
-			u32 step;
 			bool devmem = false;
 
-			addr = xe_res_dma(cur) & ~(u64)XE_PTE_MASK;
+			addr = xe_res_dma(cur) & PAGE_MASK;
 			if (is_vram) {
 				if (vm->flags & XE_VM_FLAG_64K) {
 					u64 va = cur_ofs * XE_PAGE_SIZE / 8;
@@ -679,9 +678,7 @@ static void emit_pte(struct xe_migrate *m,
 			bb->cs[bb->len++] = lower_32_bits(addr);
 			bb->cs[bb->len++] = upper_32_bits(addr);
 
-			step = min_t(u32, size, XE_PAGE_SIZE);
-			xe_res_next(cur, step);
-			size -= step;
+			xe_res_next(cur, min_t(u32, size, PAGE_SIZE));
 			cur_ofs += 8;
 		}
 	}

@@ -82,7 +82,6 @@
 		interrupt-parent = <&pinctrl_ap>;
 		interrupts = <106 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
-		apple,sleep-ssps;
 
 		typec0: connector {
 			compatible = "usb-c-connector";
@@ -128,7 +127,6 @@
 		interrupt-parent = <&pinctrl_ap>;
 		interrupts = <106 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
-		apple,sleep-ssps;
 
 		typec1: connector {
 			compatible = "usb-c-connector";
@@ -224,15 +222,15 @@
 	};
 };
 
-&dpaudio0 {
-	status = "okay";
-};
-
 &dpaudio1 {
 	status = "okay";
 };
 
 
+
+&ps_atc0_common {
+	apple,always-on; /* Needs to stay on for DP-alt suspend/resume */
+};
 
 /* USB controllers */
 &dwc3_0 {
@@ -390,16 +388,6 @@
 
 &nco_clkref {
 	clock-frequency = <900000000>;
-};
-
-/*
- * T8103 SoC die temperature keys (E-cluster Te3b; P-cluster Tp2b..Tp9b) and
- * SMC thermal pressure level key shared across all T8103 boards.
- */
-&smc_hwmon {
-	apple,soc-die-keys = "Te3b", "Tp2b", "Tp3b", "Tp4b",
-			     "Tp5b", "Tp7b", "Tp8b", "Tp9b";
-	apple,thermal-pressure-key = "mTPL";
 };
 
 #include "spi1-nvram.dtsi"

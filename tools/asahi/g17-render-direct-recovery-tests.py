@@ -140,8 +140,7 @@ impl Packet {{
 }}
 
 struct DeferredBatch {{ finished: usize }}
-type PublicationBatch<'a> = DeferredBatch;
-impl DeferredBatch {{ fn finish_batch(&mut self) {{ self.finished += 1; }} }}
+impl DeferredBatch {{ fn finish(&mut self) {{ self.finished += 1; }} }}
 
 mod job {{
     pub trait Backend {{

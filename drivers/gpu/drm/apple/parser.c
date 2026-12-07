@@ -249,23 +249,6 @@ static int parse_bool_or_skip(struct dcp_parse_ctx *handle, bool *b)
 	return skip(handle);
 }
 
-/*
- * For an optional value: one of another type or out of [@min, @max] reads as
- * -1 instead of failing the whole dictionary, as an unknown key would not.
- */
-static int parse_int_bound_or_skip(struct dcp_parse_ctx *handle, s64 *value,
-				   s64 min, s64 max)
-{
-	struct dcp_parse_ctx at = *handle;
-
-	if (!parse_int_bound(handle, value, min, max))
-		return 0;
-
-	*handle = at;
-	*value = -1;
-	return skip(handle);
-}
-
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
 static int parse_blob(struct dcp_parse_ctx *handle, size_t size, u8 const **blob)
 {
@@ -1202,10 +1185,6 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		best_color_mode = out->sdr.id;
 	else if (out->best.score >= 0)
 		best_color_mode = out->best.id;
-	if (limits_known && best_color_mode >= 0)
-		out->color_mode_dsc = timing_color_contains(&limits.dsc_required, best_color_mode);
-	if (limits_known && out->pq.score >= 0)
-		out->pq_dsc = timing_color_contains(&limits.dsc_required, out->pq.id);
 
 	trace_iomfb_parse_mode_success(id, &horiz, &vert, best_color_mode,
 				       is_virtual, *score);
@@ -1638,21 +1617,14 @@ int replace_modes(struct dcp_parse_ctx *handle,
 	return 0;
 }
 
-/*
- * @bl_min and @bl_max: the backlight's luminance range in 16.16 cd/m²
- * (BacklightLuminanceMin/Max), 0 when the display does not report it.
- */
 int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
-			     int *height_mm, bool *backlight_control,
-			     u32 *bl_min, u32 *bl_max)
+			     int *height_mm, bool *backlight_control)
 {
 	int ret = 0;
 	struct iterator it;
-	s64 width_cm = 0, height_cm = 0, lum_min = -1, lum_max = -1;
+	s64 width_cm = 0, height_cm = 0;
 
 	*backlight_control = false;
-	*bl_min = 0;
-	*bl_max = 0;
 
 	ret = iterator_begin(handle, &it, true);
 	if (ret)
@@ -1669,10 +1641,6 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 			ret = parse_int_bound(it.handle, &height_cm, 0, INT_MAX / 10);
 		else if (!strcmp(key, "SupportsBacklightControl"))
 			ret = parse_bool_or_skip(it.handle, backlight_control);
-		else if (!strcmp(key, "BacklightLuminanceMin"))
-			ret = parse_int_bound_or_skip(it.handle, &lum_min, 0, U32_MAX);
-		else if (!strcmp(key, "BacklightLuminanceMax"))
-			ret = parse_int_bound_or_skip(it.handle, &lum_max, 0, U32_MAX);
 		else
 			ret = skip(it.handle);
 
@@ -1681,12 +1649,6 @@ int parse_display_attributes(struct dcp_parse_ctx *handle, int *width_mm,
 
 		if (ret)
 			return ret;
-	}
-
-	/* A range is only usable whole: both ends, the top above the bottom. */
-	if (lum_min >= 0 && lum_max > lum_min) {
-		*bl_min = lum_min;
-		*bl_max = lum_max;
 	}
 
 	/* 1cm = 10mm */
@@ -2299,7 +2261,7 @@ int parse_epic_service_init(struct dcp_parse_ctx *handle, const char **name,
 			break;
 	}
 
-	if (!ret && (!parsed_unit || !parsed_name || !parsed_class))
+	if (!parsed_unit || !parsed_name || !parsed_class)
 		ret = -ENOENT;
 
 	if (ret) {

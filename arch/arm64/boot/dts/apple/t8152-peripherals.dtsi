@@ -72,23 +72,10 @@
 	};
 
 	sep_dart: iommu@288c80000 {
-		compatible = "apple,t8152-sep-dart";
-		reg = <0x2 0x88c80000 0x0 0x20000>,
-		      <0x2 0x00000880 0x0 0x10>;
-		reg-names = "dart", "tlbi";
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x2 0x88c80000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 547 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
-		apple,dma-range = /bits/ 64 <0x10000004000 0xffff0000>;
-		apple,dma-offset = /bits/ 64 <0x0>;
-		apple,tunable = <
-			0x20c 0x80000021 0x80000021
-			0x220 0xf0f 0xf0f
-			0x224 0xffff 0x909
-			0x300 0x1f31 0x1
-			0x308 0x3ffffffc 0x10000000
-			0x310 0x3ffffffc 0x3ffffffc
-			0x4600 0x2 0x2
-		>;
 		status = "disabled";
 	};
 
@@ -156,10 +143,8 @@
 	};
 
 	disp0_isoc_dart: iommu@2861c0000 {
-		compatible = "apple,t8152-disp-isoc-dart";
-		reg = <0x2 0x861c0000 0x0 0x20000>,
-		      <0x2 0x00000400 0x0 0x10>;
-		reg-names = "dart", "tlbi";
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x2 0x861c0000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 907 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		status = "disabled";
@@ -186,10 +171,8 @@
 	};
 
 	dispext0_isoc_dart: iommu@32a1c0000 {
-		compatible = "apple,t8152-disp-isoc-dart";
-		reg = <0x3 0x2a1c0000 0x0 0x20000>,
-		      <0x2 0x00000480 0x0 0x10>;
-		reg-names = "dart", "tlbi";
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x3 0x2a1c0000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 1045 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		status = "disabled";
@@ -213,10 +196,8 @@
 	};
 
 	dispext1_isoc_dart: iommu@5021c0000 {
-		compatible = "apple,t8152-disp-isoc-dart";
-		reg = <0x5 0x21c0000 0x0 0x20000>,
-		      <0x2 0x00000500 0x0 0x10>;
-		reg-names = "dart", "tlbi";
+		compatible = "apple,t8152-dart", "apple,t8110-dart";
+		reg = <0x5 0x21c0000 0x0 0x20000>;
 		interrupts = <AIC_IRQ 1121 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		status = "disabled";
