@@ -695,5 +695,6 @@
 #include "t8152-j873-dpaudio.dtsi"
 #include "t8152-j873-avd.dtsi"
 #include "t8152-j873-ave.dtsi"
+#include "t8152-j873-jpeg.dtsi"
 #include "t8152-j873-thermal.dtsi"
 #include "t8152-j873-usb4.dtsi"

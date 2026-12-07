@@ -37,6 +37,7 @@ properties:
           - apple,t8152-pciec-dart
           - apple,t8152-avd-dart
           - apple,t8152-ave-dart
+          - apple,t8152-jpeg-dart
           - apple,t8152-ane-dart
           - apple,t8152-disp-isoc-dart
           - apple,t8152-sep-dart
@@ -411,6 +412,7 @@ allOf:
               - apple,t8152-pciec-dart
               - apple,t8152-avd-dart
               - apple,t8152-ave-dart
+              - apple,t8152-jpeg-dart
               - apple,t8152-ane-dart
               - apple,t8152-disp-isoc-dart
               - apple,t8152-sep-dart
@@ -427,6 +429,8 @@ allOf:
         inactive streams and are initialized by the operating system.
         The T8152 AVD and AVE instances use the same aperture, start unlocked
         with inactive streams and are initialized after their PSD domain is on.
+        The T8152 JPEG instance uses the same aperture, starts unlocked with
+        streams 0..1 inactive, and is initialized after its PSD domain is on.
         The T8152 ANE instances (four per engine) use the same aperture,
         start unlocked with inactive streams, and initialize stream 0 with
         four-level 42-bit tables after their PSD power domain is on.
@@ -460,6 +464,7 @@ allOf:
             enum:
               - apple,t8152-avd-dart
               - apple,t8152-ave-dart
+              - apple,t8152-jpeg-dart
               - apple,t8152-ane-dart
     then:
       required:
