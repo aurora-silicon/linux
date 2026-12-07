@@ -38,6 +38,7 @@ properties:
           - apple,t8152-avd-dart
           - apple,t8152-ave-dart
           - apple,t8152-jpeg-dart
+          - apple,t8152-apr-dart
           - apple,t8152-ane-dart
           - apple,t8152-disp-isoc-dart
           - apple,t8152-sep-dart
@@ -413,6 +414,7 @@ allOf:
               - apple,t8152-avd-dart
               - apple,t8152-ave-dart
               - apple,t8152-jpeg-dart
+              - apple,t8152-apr-dart
               - apple,t8152-ane-dart
               - apple,t8152-disp-isoc-dart
               - apple,t8152-sep-dart
@@ -427,8 +429,9 @@ allOf:
         routers (ACIO NHI streams) and of their PCIe-C tunnels use the same
         invalidation aperture, each at its own slot, but start unlocked with
         inactive streams and are initialized by the operating system.
-        The T8152 AVD and AVE instances use the same aperture, start unlocked
-        with inactive streams and are initialized after their PSD domain is on.
+        The T8152 AVD, AVE and APR instances use the same aperture, start
+        unlocked with inactive streams and are initialized after their PSD
+        domain is on.
         The T8152 JPEG instance uses the same aperture, starts unlocked with
         streams 0..1 inactive, and is initialized after its PSD domain is on.
         The T8152 ANE instances (four per engine) use the same aperture,
@@ -465,6 +468,7 @@ allOf:
               - apple,t8152-avd-dart
               - apple,t8152-ave-dart
               - apple,t8152-jpeg-dart
+              - apple,t8152-apr-dart
               - apple,t8152-ane-dart
     then:
       required:
