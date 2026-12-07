@@ -15223,6 +15223,9 @@ static int dcp_t6041_stop_dev(struct apple_dcp *dcp, bool external, bool recommi
 	/* dcp->external is only set on T6030. */
 	if (!dcp || IS_ERR_OR_NULL(dcp->rtk) || dcp->sleep_host_stop == external)
 		return 0;
+
+	if (!external)
+		iomfb_v27_idle_cache_cancel(dcp);
 	dev = dcp->dev;
 	/* T6040's external DCPs come back after the wake: stopped as the internal one. */
 	relink = external && t6040;
@@ -16029,6 +16032,7 @@ static int dcp_t6041_start_internal_hw(struct apple_dcp *dcp)
 
 	WRITE_ONCE(dcp->crashed, false);
 	WRITE_ONCE(dcp->ext_dead, false);
+	iomfb_v27_idle_cache_reset(dcp);
 	ret = apple_rtkit_power_cycled_return(dcp->rtk,
 					      dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 	if (ret) {
@@ -16097,6 +16101,7 @@ static int dcp_t6041_internal_stop_locked(struct apple_dcp *host, bool dpms)
 		return -EINVAL;
 
 	if (!READ_ONCE(dcp_t6041_internal_down)) {
+		iomfb_v27_idle_cache_cancel(host);
 		dcp_t6041_boot_ps_io(host, false);
 		ret = dcp_t6041_stop_dev(host, false, false, dpms);
 		if (ret) {
