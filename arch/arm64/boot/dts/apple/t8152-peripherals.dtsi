@@ -231,11 +231,61 @@
 		status = "disabled";
 	};
 
+	/* JPEG engines: PSD services 48 (jpeg0) and 83 (jpeg1), Gen3 DART streams 0..1. */
+	ps_jpg0: power-controller@303a13000 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a13000 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "jpg0";
+		status = "disabled";
+	};
+
+	ps_jpg1: power-controller@303a15300 {
+		compatible = "apple,t8152-psd";
+		reg = <0x3 0x03a15300 0x0 0x100>;
+		#power-domain-cells = <0>;
+		label = "jpg1";
+		status = "disabled";
+	};
+
 	jpeg_dart: iommu@3a5020000 {
-		compatible = "apple,t8152-dart", "apple,t8110-dart";
-		reg = <0x3 0xa5020000 0x0 0xc000>;
+		compatible = "apple,t8152-jpeg-dart";
+		reg = <0x3 0xa5020000 0x0 0xc000>, <0x2 0x600 0x0 0x10>;
+		reg-names = "dart", "tlbi";
 		interrupts = <AIC_IRQ 1352 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
+		power-domains = <&ps_jpg0>;
+		/* A 64-GiB window within the ADT's 1..4-TiB DMA aperture. */
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		apple,tunable = <
+			0x20c 0x80000021 0x80000021
+			0x220 0xf0f 0xf0f
+			0x224 0xffff 0x909
+			0x300 0x1f31 0x1
+			0x308 0x3ffffffc 0x10000000
+			0x310 0x3ffffffc 0x3ffffffc
+			0x800 0xf001f 0x40000
+			0x804 0xf001f 0x40010
+			0x4600 0x2 0x2
+		>;
+		status = "disabled";
+	};
+
+	jpeg0: jpeg@3a5000000 {
+		compatible = "apple,t8152-jpeg", "apple,jpeg";
+		reg = <0x3 0xa5000000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1351 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&jpeg_dart 0>;
+		power-domains = <&ps_jpg0>;
+		status = "disabled";
+	};
+
+	jpeg1: jpeg@3a5060000 {
+		compatible = "apple,t8152-jpeg", "apple,jpeg";
+		reg = <0x3 0xa5060000 0x0 0x4000>;
+		interrupts = <AIC_IRQ 1354 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&jpeg_dart 1>;
+		power-domains = <&ps_jpg1>;
 		status = "disabled";
 	};
 
