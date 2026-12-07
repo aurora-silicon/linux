@@ -27,9 +27,10 @@ use retirement::{Cursors, RECORD_SLOTS};
 
 use crate::g17::now_ns;
 
-/// Descriptor slots per queue. A kick's descriptor is rewritten when the kick 32 slots later
-/// is published; with IN_FLIGHT kicks outstanding at most, that kick has completed by then.
-const DESCRIPTORS: usize = 32;
+/// Descriptor slots per queue. A kick's descriptor is rewritten when the kick `DESCRIPTORS`
+/// slots later is published; with `IN_FLIGHT` kicks outstanding at most, that kick has
+/// completed by then.
+const DESCRIPTORS: usize = crate::hw::t8140::queues::COMPUTE_DEPTH;
 // Descriptors and cached records are reused by slot, so both must outlast the in-flight window.
 const _: () =
     assert!(retirement::IN_FLIGHT <= DESCRIPTORS && retirement::IN_FLIGHT <= RECORD_SLOTS);

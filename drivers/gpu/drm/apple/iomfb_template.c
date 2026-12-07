@@ -920,8 +920,12 @@ static void dcp_report_swap_complete(struct apple_dcp *dcp, u32 id, ktime_t now,
 #endif
 		dcp_drm_crtc_page_flip(dcp, now);
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
-		if (shown && dcp_v27_idle_cache_supported(dcp))
-			iomfb_v27_idle_cache_on_displayed(dcp);
+		if (shown) {
+			if (dcp_v27_idle_cache_supported(dcp))
+				iomfb_v27_idle_cache_on_displayed(dcp);
+			if (dcp_v27_blm_settle_supported(dcp))
+				iomfb_v27_blm_on_displayed(dcp);
+		}
 #endif
 	}
 	if (READ_ONCE(dcp->crc_enabled)) {
@@ -5181,6 +5185,21 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 							valid);
 		} else {
 			iomfb_v27_idle_cache_kick(dcp);
+		}
+	}
+	if (dcp_v27_blm_settle_supported(dcp)) {
+		if (req->swap.swap_enabled & BIT(0)) {
+			bool valid = !req->surf_null[0] && primary_fb &&
+				     req->surf_iova[0];
+
+			iomfb_v27_blm_on_present(dcp, primary_fb, req->surf_iova[0],
+						 &req->surf[0].base,
+						 &req->swap.src_rect[0],
+						 &req->swap.dst_rect[0],
+						 drm_mode_vrefresh(&crtc_state->mode),
+						 valid);
+		} else {
+			iomfb_v27_blm_kick(dcp);
 		}
 	}
 #endif

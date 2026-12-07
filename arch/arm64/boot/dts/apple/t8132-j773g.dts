@@ -736,6 +736,13 @@
 	status = "okay";
 };
 
+/* The SMC's wake reasons (J773g ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 12 13 40 41 42 43 48>;
+	apple,wake-reason-names = "pwrbtn", "enet", "wifibt", "USB-C_plug",
+				  "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
 /* Deep sleep, wired as on the J713. */
 &sleep {
 	status = "okay";

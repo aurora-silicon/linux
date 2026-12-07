@@ -220,10 +220,13 @@ const struct ave_variant ave_t8103 = {
  * start are the M4 Pro's. The word at TEXT 0x4224 is left zero by the
  * J616c's loader; a loader that sets it is retried with it zeroed. Both
  * encoders take this build; only the first (ADT ave0) has run it, as the
- * loader leaves the second disabled.
+ * loader leaves the second disabled. The M4 Pro's 27.2 build has the same
+ * TEXT size and start, its own TEXT CRC and the M4 Pro's 0x12c000 DATA.
  */
 static const struct ave_fw_build ave_t6041_26b123_builds[] = {
 	{ "26B123", 0x154000, 0x130000, AVE_FW_TEXT_CRC_T6041_26B123, 0x4224 },
+	/* The M4 Pro's (J616s): DATA 0x12c000, as on 25G83 */
+	{ "26B123", 0x154000, 0x12c000, AVE_FW_TEXT_CRC_T6040_26B123, 0x4224 },
 };
 
 static const struct ave_variant ave_t6041_26b123 = {

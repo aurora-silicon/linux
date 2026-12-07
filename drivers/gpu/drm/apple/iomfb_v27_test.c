@@ -228,6 +228,10 @@ static void v27_idle_test_present_static(struct v27_idle_test *t)
 	struct dcp_surface surf = {
 		.width = 64,
 		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
 		.stride = 256,
 		.buf_size = 64 * 256,
 		.plane_cnt = 1,
@@ -496,6 +500,10 @@ static void v27_idle_skips_unshadowed_fbdev_test(struct kunit *test)
 	struct dcp_surface surf = {
 		.width = 64,
 		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
 		.stride = 256,
 		.buf_size = 64 * 256,
 		.plane_cnt = 1,
@@ -538,6 +546,10 @@ static void v27_idle_skips_scaled_geometry_test(struct kunit *test)
 	struct dcp_surface surf = {
 		.width = 64,
 		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
 		.stride = 256,
 		.buf_size = 64 * 256,
 		.plane_cnt = 1,
@@ -643,6 +655,10 @@ static void v27_dirtyfb_crtc_flush(struct drm_crtc *crtc,
 	struct dcp_surface surf = {
 		.width = 64,
 		.height = 64,
+		.format = DCP_FORMAT_BGRA,
+		.pix_size = 4,
+		.pel_w = 1,
+		.pel_h = 1,
 		.stride = 256,
 		.buf_size = 64 * 256,
 		.plane_cnt = 1,
@@ -1103,39 +1119,45 @@ static bool v27_has_format(const u32 *fmts, u32 n, u32 format)
 }
 
 /*
- * The property is sent while its id is unverified for the build, but an
- * alpha-only primary offers XRGB only once it is verified: 27.2 is not yet.
+ * 27.2 is verified: an alpha-only primary (T8142, T6041) offers XRGB and
+ * XBGR again next to its alpha formats. 27.0 and an unknown build are not.
  */
-static void v27_opaque_x_unverified_test(struct kunit *test)
+static void v27_opaque_x_verified_test(struct kunit *test)
 {
 	struct apple_dcp *dcp = v27_opaque_x_dcp(test, "27.2.0",
 						 DCP_IOMFB_METHODS_DEFAULT);
 	const u32 *fmts;
 	u32 n;
 
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.2.0")));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.2.0")));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(iomfb_v27_methods("27.0.0")));
 	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_verified(NULL));
-	/* Sent, not offered. */
 	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
-	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	KUNIT_EXPECT_TRUE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
 
-	/* What apple_drv.c builds the T8142/T6041 primary with: alpha only. */
+	/* What apple_drv.c builds the T8142/T6041 primary with. */
 	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
 					   iomfb_v27_opaque_x_offers_xrgb(dcp),
 					   false, &n);
-	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
-	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
+	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_ARGB8888));
 
-	/* The T6050 primary keeps XRGB, as before this change. */
+	/* The T6050 primary keeps XRGB, as before. */
 	dcp->xrgb_alpha_only = false;
 	fmts = apple_plane_primary_formats(true, true, dcp->xrgb_alpha_only,
 					   iomfb_v27_opaque_x_offers_xrgb(dcp),
 					   false, &n);
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 	KUNIT_EXPECT_TRUE(test, v27_has_format(fmts, n, DRM_FORMAT_XBGR8888));
-	KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0x4fU);
+
+	/* Without a known id (27.0) the alpha-only primary stays alpha only. */
+	dcp = v27_opaque_x_dcp(test, "27.0.0", DCP_IOMFB_METHODS_DEFAULT);
+	KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+	fmts = apple_plane_primary_formats(true, true, true,
+					   iomfb_v27_opaque_x_offers_xrgb(dcp),
+					   false, &n);
+	KUNIT_EXPECT_FALSE(test, v27_has_format(fmts, n, DRM_FORMAT_XRGB8888));
 }
 
 /*
@@ -1645,7 +1667,7 @@ static struct kunit_case v27_cases[] = {
 	KUNIT_CASE(v27_opaque_x_id_gate_test),
 	KUNIT_CASE(v27_opaque_x_refusal_not_fatal_test),
 	KUNIT_CASE(v27_opaque_x_primary_formats_test),
-	KUNIT_CASE(v27_opaque_x_unverified_test),
+	KUNIT_CASE(v27_opaque_x_verified_test),
 	KUNIT_CASE(v27_opaque_x_queue_path_test),
 	KUNIT_CASE(v27_opaque_x_queue_send_failure_test),
 	KUNIT_CASE(v27_rt_bw_short_reply_test),

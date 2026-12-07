@@ -1199,7 +1199,8 @@ static int apple_isp_probe(struct platform_device *pdev)
 		goto halt_firmware;
 	}
 
-	if (isp->hw->fw_idle_ms && isp->hw->resident_fw) {
+	if ((isp->hw->fw_idle_ms && isp->hw->resident_fw) ||
+	    isp->hw->peer_doorbell) {
 		isp->pm_nb.notifier_call = apple_isp_pm_notify;
 		/* Around the ANE's notifier, see apple_isp_pm_notify(). */
 		isp->pm_nb.priority = 1;
@@ -1606,6 +1607,10 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
+	/* ADT dart-ane dapf-instance-0 record 0 (0x48d668000..0x48d668003). */
+	.peer_doorbell = 0x48d668000,
+	.peer_doorbell_value = 0x10,
+
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T8140,
@@ -1766,6 +1771,9 @@ static const struct apple_isp_hw apple_isp_hw_t6050 = {
 	.fw_restore = true,
 	.deferred_start = true,
 	.setfile_stride_fixup = true,
+	/* ADT dart-ane0 dapf-instance-0: 0x581668000..0x581668003. */
+	.peer_doorbell = 0x581668000,
+	.peer_doorbell_value = 0x10,
 };
 
 static const struct of_device_id apple_isp_of_match[] = {
@@ -1899,6 +1907,13 @@ static __maybe_unused int apple_isp_resume(struct device *dev)
 			queue_work(system_freezable_wq, &isp->resume_work);
 		return 0;
 	}
+	/*
+	 * Starting a stream attaches the ANE endpoint, which waits for the
+	 * ANE to wake at PM_POST_SUSPEND: that comes after this resume, so
+	 * restart from apple_isp_pm_post_notify() instead.
+	 */
+	if (READ_ONCE(isp->ane) && test_bit(ISP_STATE_SLEEPING, &isp->state))
+		return 0;
 	apple_isp_video_resume(isp);
 
 	return 0;

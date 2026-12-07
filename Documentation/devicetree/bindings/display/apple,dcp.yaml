@@ -430,11 +430,13 @@ properties:
     minItems: 1
     maxItems: 2
     items:
-      maximum: 14
+      maximum: 0x10e
     description:
       The Secure Enclave's HDCP interface channels assigned to this display
-      coprocessor. The first is the HDCP 2.2 transmitter channel of its
-      external output. Absent when the coprocessor has no HDCP transmitter.
+      coprocessor, as the Apple Device Tree gives them. The first is the HDCP
+      2.2 transmitter channel of its external output. On multi-die SoCs bits 8
+      and up hold the die number. Absent when the coprocessor has no HDCP
+      transmitter.
 
   apple,sleep-host-stop:
     type: boolean
