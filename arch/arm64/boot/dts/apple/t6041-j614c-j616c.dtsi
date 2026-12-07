@@ -2983,3 +2983,13 @@
 &jpeg1 {
 	status = "okay";
 };
+
+/*
+ * USB4/Thunderbolt on all three Type-C ports, as on the J614s/J616s: typec0 (left back, hpm0,
+ * ACIO0), typec1 (left front, hpm1, ACIO1) and typec2 (right, hpm2, ACIO2). The J616c ADT pairs
+ * them by hpm0-2's acio-parent and acio0-2's atc-phy-parent, and its acio0-2, acio-cpu0-2,
+ * dart-acio0-2, apciec0-2 and dart-apciec0-2 equal the J616s's (and the J614c's). The routers'
+ * LSTX pins are in the AOP pin controller, which the HDMI display gate enables with its chain.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"
