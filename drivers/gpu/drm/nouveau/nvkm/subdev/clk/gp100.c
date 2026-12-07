@@ -2239,7 +2239,11 @@ gp100_clk_init(struct nvkm_clk *base)
 			clk->hw_max_khz = max3(sppll_max, boot_max, gpcpll_max);
 		}
 
-		if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
+		if (device->therm && nvkm_therm_fan_degraded(device->therm)) {
+			nvkm_warn(subdev,
+				  "fan control unavailable (PMU halted, PWM locked); keeping boot core clocks for thermal safety\n");
+			base->allow_reclock = false;
+		} else if (clk->hw_max_khz >= GP100_GPC2CLK_MIN_KHZ) {
 			base->allow_reclock = true;
 			clk->pwr_cap_khz = clk->hw_max_khz;
 			clk->boost_accum_ms = 0;

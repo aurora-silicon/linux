@@ -87,6 +87,10 @@ ASAHI_TESTS = {
                                    'drop-nonposted-fault-migrate',
                                    'drop-vm-bind-page-check',
                                    'drop-push-iomem', 'drop-acquire-iomap-np'), out()),
+    'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-hysteresis-deadband',
+                                   'drop-sensor-err-failsafe',
+                                   'drop-pmu-active-fallback'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
