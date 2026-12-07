@@ -16,11 +16,72 @@ unsafe impl crate::util::AnyBitPattern for uapi::drm_asahi_render_program {}
 // SAFETY: The versioned record contains only unsigned integer storage.
 unsafe impl crate::util::AnyBitPattern for uapi::drm_asahi_render_program_v2 {}
 
+/// Compact per-program fields retained for M5 pool planning after UAPI validation.
+#[derive(Clone, Copy)]
+struct ProgramDemandEntry {
+    legacy: uapi::drm_asahi_render_program,
+    threads: u32,
+    usage_flags: u32,
+}
+
+impl ProgramDemandEntry {
+    const ZERO: Self = Self {
+        legacy: uapi::drm_asahi_render_program {
+            stage: 0,
+            primary_bytes: 0,
+            secondary_bytes: 0,
+            linked_bytes: 0,
+            minimum_primary_bytes: 0,
+            auxiliary_count: 0,
+            threadgroup_bytes: 0,
+            imageblock_bytes: 0,
+            multisample_bytes: 0,
+            flags: 0,
+        },
+        threads: 0,
+        usage_flags: 0,
+    };
+
+    const fn from_legacy(legacy: uapi::drm_asahi_render_program) -> Self {
+        Self { legacy, threads: 0, usage_flags: 0 }
+    }
+
+    const fn from_v2(entry: &uapi::drm_asahi_render_program_v2) -> Self {
+        Self {
+            legacy: entry.legacy,
+            threads: entry.threads,
+            usage_flags: entry.usage_flags,
+        }
+    }
+}
+
+/// Ordinary single-pass render tables (vertex, fragment, background/EOT) stay inline inside
+/// `Arc<Programs>` (`kmalloc-256`) without a second `KVVec` allocation per submit.
+const RENDER_INLINE_CAP: usize = 4;
+
+enum RenderEntryStorage {
+    Inline {
+        entries: [ProgramDemandEntry; RENDER_INLINE_CAP],
+        len: u8,
+    },
+    Many(KVVec<ProgramDemandEntry>),
+}
+
+impl RenderEntryStorage {
+    fn as_slice(&self) -> &[ProgramDemandEntry] {
+        match self {
+            Self::Inline { entries, len } => &entries[..usize::from(*len)],
+            Self::Many(entries) => entries.as_slice(),
+        }
+    }
+}
+
 pub(crate) struct Programs {
-    /// As many as userspace sends in one command: charged to it, no contiguous pages.
-    entries: KVVec<uapi::drm_asahi_render_program_v2>,
-    /// True if any linked program requests SCS / intersection tables.
-    has_scs: bool,
+    /// As many as userspace sends in one command: inline for up to [`RENDER_INLINE_CAP`]
+    /// programs, spilled to an accounted `KVVec` for larger tables.
+    entries: RenderEntryStorage,
+    /// Per-stage SCS / intersection-table bindings validated during parse (`None` when unused).
+    stage_scs: Option<KBox<[StageScratch; 2]>>,
     /// 0 ordinary, 1 hardware mesh, 2 API task (object) -> mesh.
     mesh_class: u8,
 }
@@ -30,33 +91,50 @@ impl Programs {
         let stride = size_of::<uapi::drm_asahi_render_program>();
         if bytes.is_empty() || bytes.len() % stride != 0 { return Err(EINVAL); }
         let count = bytes.len() / stride;
-        let mut entries = KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
         let mut reader = Reader::new(bytes);
+        if count <= RENDER_INLINE_CAP {
+            let mut entries = [ProgramDemandEntry::ZERO; RENDER_INLINE_CAP];
+            for slot in entries.iter_mut().take(count) {
+                let entry: uapi::drm_asahi_render_program = reader.read()?;
+                Self::validate(&entry)?;
+                *slot = ProgramDemandEntry::from_legacy(entry);
+            }
+            return Ok(Self {
+                entries: RenderEntryStorage::Inline { entries, len: count as u8 },
+                stage_scs: None,
+                mesh_class: 0,
+            });
+        }
+        let mut entries = KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
         for _ in 0..count {
             let entry: uapi::drm_asahi_render_program = reader.read()?;
             Self::validate(&entry)?;
-            entries.push(Self::wrap(entry), GFP_KERNEL_ACCOUNT)?;
+            entries.push(ProgramDemandEntry::from_legacy(entry), GFP_KERNEL_ACCOUNT)?;
         }
-        Ok(Self { entries, has_scs: false, mesh_class: 0 })
+        Ok(Self { entries: RenderEntryStorage::Many(entries), stage_scs: None, mesh_class: 0 })
     }
 
     #[inline(never)]
     pub(crate) fn from_entries(values: &[uapi::drm_asahi_render_program]) -> Result<Self> {
         if values.is_empty() { return Err(EINVAL); }
+        if values.len() <= RENDER_INLINE_CAP {
+            let mut entries = [ProgramDemandEntry::ZERO; RENDER_INLINE_CAP];
+            for (slot, entry) in entries.iter_mut().zip(values.iter()) {
+                Self::validate(entry)?;
+                *slot = ProgramDemandEntry::from_legacy(*entry);
+            }
+            return Ok(Self {
+                entries: RenderEntryStorage::Inline { entries, len: values.len() as u8 },
+                stage_scs: None,
+                mesh_class: 0,
+            });
+        }
         let mut entries = KVVec::with_capacity(values.len(), GFP_KERNEL_ACCOUNT)?;
         for entry in values {
             Self::validate(entry)?;
-            entries.push(Self::wrap(*entry), GFP_KERNEL_ACCOUNT)?;
+            entries.push(ProgramDemandEntry::from_legacy(*entry), GFP_KERNEL_ACCOUNT)?;
         }
-        Ok(Self { entries, has_scs: false, mesh_class: 0 })
-    }
-
-    fn wrap(legacy: uapi::drm_asahi_render_program) -> uapi::drm_asahi_render_program_v2 {
-        uapi::drm_asahi_render_program_v2 { legacy, threads: 0, usage_flags: 0,
-            scs_layout: 0, auxiliary_allocation: 0, reserved: 0,
-            intersection_pool: 0, intersection_pool_bytes: 0,
-            intersection_first: 0, intersection_count: 0,
-            intersection_default_program: 0, intersection_default_control: 0 }
+        Ok(Self { entries: RenderEntryStorage::Many(entries), stage_scs: None, mesh_class: 0 })
     }
 
     #[inline(never)]
@@ -64,13 +142,18 @@ impl Programs {
         let stride = size_of::<uapi::drm_asahi_render_program_v2>();
         if bytes.is_empty() || bytes.len() % stride != 0 { return Err(EINVAL); }
         let count = bytes.len() / stride;
-        let mut entries = KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?;
+        let mut inline = [ProgramDemandEntry::ZERO; RENDER_INLINE_CAP];
+        let mut many = if count > RENDER_INLINE_CAP {
+            Some(KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT)?)
+        } else {
+            None
+        };
         let mut stage_scs = [StageScratch::NONE; 2];
         let mut has_scs = false;
         let mut uses_mesh = false;
         let mut uses_task = false;
         let mut reader = Reader::new(bytes);
-        for _ in 0..count {
+        for index in 0..count {
             let entry: uapi::drm_asahi_render_program_v2 = reader.read()?;
             let mesh = entry.usage_flags & (uapi::DRM_ASAHI_RENDER_PROGRAM_MESH
                 | uapi::DRM_ASAHI_RENDER_PROGRAM_OBJECT) != 0;
@@ -105,10 +188,24 @@ impl Programs {
             }
             uses_mesh |= mesh;
             uses_task |= task;
-            entries.push(entry, GFP_KERNEL_ACCOUNT)?;
+            let compact = ProgramDemandEntry::from_v2(&entry);
+            if let Some(entries) = many.as_mut() {
+                entries.push(compact, GFP_KERNEL_ACCOUNT)?;
+            } else {
+                inline[index] = compact;
+            }
         }
+        let entries = match many {
+            Some(entries) => RenderEntryStorage::Many(entries),
+            None => RenderEntryStorage::Inline { entries: inline, len: count as u8 },
+        };
+        let stage_scs = if has_scs {
+            Some(KBox::new(stage_scs, GFP_KERNEL_ACCOUNT)?)
+        } else {
+            None
+        };
         let mesh_class = if uses_task { 2 } else if uses_mesh { 1 } else { 0 };
-        Ok(Self { entries, has_scs, mesh_class })
+        Ok(Self { entries, stage_scs, mesh_class })
     }
 
     fn intersection(e: &uapi::drm_asahi_render_program_v2) -> Result<IntersectionTables> {
@@ -135,29 +232,13 @@ impl Programs {
         self.mesh_class
     }
 
-    pub(crate) fn stage_scs(&self) -> Result<[StageScratch; 2]> {
-        if !self.has_scs {
-            return Ok([StageScratch::NONE; 2]);
-        }
-        self.compute_stage_scs()
+    pub(crate) fn stage_scs_ref(&self) -> Option<&[StageScratch; 2]> {
+        self.stage_scs.as_deref()
     }
 
-    #[cold]
-    #[inline(never)]
-    fn compute_stage_scs(&self) -> Result<[StageScratch; 2]> {
-        let mut stages = [StageScratch::NONE; 2];
-        for e in &self.entries {
-            if e.scs_layout == 0 { continue; }
-            let next = StageScratch {
-                scratch: ScratchRequest::new(e.scs_layout)?,
-                intersection: Self::intersection(e)?,
-                auxiliary_allocation: e.auxiliary_allocation,
-            };
-            let out = &mut stages[e.legacy.stage as usize];
-            if out.scratch.enabled() && *out != next { return Err(EINVAL); }
-            *out = next;
-        }
-        Ok(stages)
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn stage_scs(&self) -> Result<[StageScratch; 2]> {
+        Ok(self.stage_scs.as_deref().copied().unwrap_or([StageScratch::NONE; 2]))
     }
 
     fn validate(entry: &uapi::drm_asahi_render_program) -> Result {
@@ -173,7 +254,7 @@ impl Programs {
         mut demand: RenderDemand,
         mut stages: [RenderDemand; 2],
     ) -> Result<(RenderDemand, [RenderDemand; 2])> {
-        for e in &self.entries {
+        for e in self.entries.as_slice() {
             let entry = &e.legacy;
             if entry.stage == 0 {
                 let storage = VertexStorage {
@@ -236,7 +317,6 @@ pub(crate) struct Plan {
 
 #[derive(Clone, Copy)]
 pub(crate) struct StagePlan {
-    pub(crate) scs: StageScratch,
     pub(crate) resource_flags: u64,
     pub(crate) ptc_max: u32,
 }
@@ -324,23 +404,28 @@ impl M5Policy {
         let (budget, active_kicks) = match priority { 0 => (&self.budgets[0], 3), 1..=3 => (&self.budgets[1], 4),
             _ => return Err(EINVAL) };
         let (demand, stage_demands) = programs.demands(self.render_demand, self.render_stages)?;
-        let scs = programs.stage_scs()?;
-        let stage = |d: RenderDemand, scs| -> Result<StagePlan> { Ok(StagePlan {
-            scs,
+        let stage = |d: RenderDemand| -> Result<StagePlan> { Ok(StagePlan {
             resource_flags: d.resource_flags().map_err(|_| EINVAL)?,
             ptc_max: (d.pressure() / active_kicks).clamp(96, 512),
         }) };
+        let (scs_pages, scs_aux) = match programs.stage_scs_ref() {
+            Some(scs) => (
+                scs[0].scratch.pages().max(scs[1].scratch.pages()),
+                scs[0].auxiliary_allocation.max(scs[1].auxiliary_allocation),
+            ),
+            None => (0, 0),
+        };
         let request = budget.render_scs_requirements(
             demand.requirements().map_err(|_| EINVAL)?,
-            scs[0].scratch.pages().max(scs[1].scratch.pages()),
-            scs[0].auxiliary_allocation.max(scs[1].auxiliary_allocation)).map_err(|_| EINVAL)?;
+            scs_pages,
+            scs_aux).map_err(|_| EINVAL)?;
         let sizes = budget.sizes(request, History::default())
             .map_err(|_| EINVAL)?;
         Ok(Plan {
             geometry: sizes.geometry().map_err(|_| EINVAL)?, sizes,
             resource_flags: demand.resource_flags().map_err(|_| EINVAL)?,
             pressure: demand.pressure(),
-            stages: Some([stage(stage_demands[0], scs[0])?, stage(stage_demands[1], scs[1])?]),
+            stages: Some([stage(stage_demands[0])?, stage(stage_demands[1])?]),
         })
     }
 }
@@ -408,10 +493,11 @@ mod tests {
         let stride = size_of::<uapi::drm_asahi_render_program>();
         let bytes = largest(stride);
         let programs = Programs::parse(&bytes).unwrap();
-        assert_eq!(programs.entries.len(), bytes.len() / stride);
+        assert!(matches!(programs.entries, RenderEntryStorage::Many(_)));
+        assert_eq!(programs.entries.as_slice().len(), bytes.len() / stride);
         // Widened to the v2 records: larger than the command that carried them.
         assert!(
-            programs.entries.len() * size_of::<uapi::drm_asahi_render_program_v2>()
+            programs.entries.as_slice().len() * size_of::<uapi::drm_asahi_render_program_v2>()
                 > u16::MAX as usize
         );
         assert_eq!(Programs::parse(&bytes[..stride + 1]).err(), Some(EINVAL));
@@ -422,7 +508,9 @@ mod tests {
     fn the_largest_v2_render_table_parses() {
         let stride = size_of::<uapi::drm_asahi_render_program_v2>();
         let bytes = largest(stride);
-        assert_eq!(Programs::parse_v2(&bytes).unwrap().entries.len(), bytes.len() / stride);
+        let programs = Programs::parse_v2(&bytes).unwrap();
+        assert!(matches!(programs.entries, RenderEntryStorage::Many(_)));
+        assert_eq!(programs.entries.as_slice().len(), bytes.len() / stride);
         assert_eq!(Programs::parse_v2(&bytes[..stride - 1]).err(), Some(EINVAL));
     }
 
@@ -463,13 +551,30 @@ mod tests {
 
         let r_stride = size_of::<uapi::drm_asahi_render_program_v2>();
         let mut r_bytes = KVVec::new();
-        r_bytes.extend_with(r_stride * 3, 0, GFP_KERNEL).unwrap();
+        r_bytes.extend_with(r_stride * (RENDER_INLINE_CAP + 1), 0, GFP_KERNEL).unwrap();
         let r1 = Programs::parse_v2(&r_bytes[..r_stride]).unwrap();
-        assert_eq!(r1.entries.len(), 1);
+        assert!(matches!(r1.entries, RenderEntryStorage::Inline { len: 1, .. }));
+        assert_eq!(r1.entries.as_slice().len(), 1);
         assert_eq!(r1.mesh_class(), 0);
         assert!(!r1.uses_mesh());
         assert!(!r1.uses_task());
-        let r3 = Programs::parse_v2(&r_bytes).unwrap();
-        assert_eq!(r3.entries.len(), 3);
+        let r_inline_max = Programs::parse_v2(&r_bytes[..r_stride * RENDER_INLINE_CAP]).unwrap();
+        assert!(matches!(
+            r_inline_max.entries,
+            RenderEntryStorage::Inline { len, .. } if usize::from(len) == RENDER_INLINE_CAP
+        ));
+        assert_eq!(r_inline_max.entries.as_slice().len(), RENDER_INLINE_CAP);
+        let r_spill = Programs::parse_v2(&r_bytes).unwrap();
+        assert!(matches!(r_spill.entries, RenderEntryStorage::Many(_)));
+        assert_eq!(r_spill.entries.as_slice().len(), RENDER_INLINE_CAP + 1);
+        assert!(r_spill.stage_scs().unwrap().iter().all(|s| !s.scratch.enabled()));
+        // Legacy parse also stays inline up to RENDER_INLINE_CAP and spills above it.
+        let l_stride = size_of::<uapi::drm_asahi_render_program>();
+        let mut l_bytes = KVVec::new();
+        l_bytes.extend_with(l_stride * (RENDER_INLINE_CAP + 1), 0, GFP_KERNEL).unwrap();
+        let l_inline = Programs::parse(&l_bytes[..l_stride * 2]).unwrap();
+        assert!(matches!(l_inline.entries, RenderEntryStorage::Inline { len: 2, .. }));
+        let l_spill = Programs::parse(&l_bytes).unwrap();
+        assert!(matches!(l_spill.entries, RenderEntryStorage::Many(_)));
     }
 }

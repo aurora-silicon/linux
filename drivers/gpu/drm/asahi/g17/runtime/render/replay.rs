@@ -15,7 +15,13 @@ impl super::RenderState {
     pub(in crate::g17) fn owner_render_state(&self, owner: u64, generation: u64) -> (bool, bool) {
         let mut executed = false;
         let mut live = false;
-        for pair in self.entries.iter().flatten().filter_map(|entry| entry.pair.as_ref()) {
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(pair) = self.entries[slot].as_ref().and_then(|entry| entry.pair.as_ref()) else {
+                continue;
+            };
             if pair.owner() != Some(owner) {
                 continue;
             }
@@ -36,10 +42,21 @@ impl super::RenderState {
 
     /// A parked render of the owner precedes a command waiting through `through`.
     pub(in crate::g17) fn owner_parked_through(&self, owner: u64, through: Option<u64>) -> bool {
-        self.entries
-            .iter()
-            .flatten()
-            .any(|entry| Self::entry_parked_through(entry, owner, through))
+        if through.is_none() {
+            return false;
+        }
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.entries[slot]
+                .as_ref()
+                .is_some_and(|entry| Self::entry_parked_through(entry, owner, through))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// A parked render of the owner on a sibling slot precedes `through` (either wait frontier).
@@ -50,34 +67,56 @@ impl super::RenderState {
         through: Option<u64>,
         tiling_through: Option<u64>,
     ) -> bool {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index != slot)
-            .filter_map(|(_, entry)| entry.as_ref())
-            .any(|entry| {
+        if through.is_none() && tiling_through.is_none() {
+            return false;
+        }
+        let mut mask = self.populated_mask & !(1u64 << slot);
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.entries[index].as_ref().is_some_and(|entry| {
                 Self::entry_parked_through(entry, owner, through)
                     || Self::entry_parked_through(entry, owner, tiling_through)
-            })
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether any pair holds a group parked for replay.
     pub(in crate::g17) fn replay_parked(&self) -> bool {
-        self.entries.iter().flatten().any(|entry| {
-            entry
-                .pair
-                .as_ref()
-                .is_some_and(|pair| pair.replay_front().is_some())
-                || entry.borrowed_replay.is_some()
-        })
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.entries[slot].as_ref().is_some_and(|entry| {
+                entry
+                    .pair
+                    .as_ref()
+                    .is_some_and(|pair| pair.replay_front().is_some())
+                    || entry.borrowed_replay.is_some()
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(in crate::g17) fn replay_polling(&self) -> bool {
-        self.entries
-            .iter()
-            .flatten()
-            .filter_map(|entry| entry.pair.as_ref())
-            .any(|pair| pair.replay_polling())
+        let mut mask = self.populated_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.entries[slot]
+                .as_ref()
+                .and_then(|entry| entry.pair.as_ref())
+                .is_some_and(|pair| pair.replay_polling())
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -185,6 +224,7 @@ impl Firmware {
             let alloc = Allocator {
                 dev: &dev,
                 uat: &uat,
+                client: None,
             };
             pair.prepare(&alloc, &packet, addresses, 0)
         });

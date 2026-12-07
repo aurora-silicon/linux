@@ -80,6 +80,11 @@ for k, v, h in bad:
     print(f"MISMATCH {k}: want {v} got {h}")
 sys.exit(1 if bad else 0)
 PY
+# Fleet trial hosts must be able to recover their USB-C cable partners.
+if ! grep -qx 'CONFIG_TYPEC_TPS6598X_DEBUG_COMMANDS=y' "$O/.config"; then
+	echo '::error::fleet release config is missing TPS6598x recovery commands'
+	exit 1
+fi
 grep -qx 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"' "$O/.config"
 echo "::endgroup::"
 
