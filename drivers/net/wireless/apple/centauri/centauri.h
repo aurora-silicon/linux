@@ -3,9 +3,11 @@
 #define AURORA_CENTAURI_H
 #include <linux/dma-mapping.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/sizes.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
 #define CEN_ALPHA_SCRATCH_OFFSET SZ_8M
@@ -42,7 +44,15 @@ struct centauri {
 	struct centauri_wifi *wifi;
 	/* Restart of a stopped firmware: requested by the Wi-Fi code, confirmed and run here */
 	struct delayed_work recover_work;
+	spinlock_t recover_lock;	/* protects recovery/PM sleep state below */
+	struct notifier_block pm_nb;
 	unsigned long recover_at[3];
+	unsigned long recover_deadline;
+	unsigned long recover_deferred_delay;
+	unsigned int recover_active;	/* N1 recovery or debugfs boot step currently running */
+	bool pm_nb_registered;
+	bool pm_sleeping;	/* system sleep or hibernation transition active */
+	bool recover_deferred;	/* pending recovery deferred until PM_POST_* */
 	bool removing;
 	bool recover_gave_up;	/* restart limit reached: requests are ignored */
 	bool restart_failed;	/* the last restart failed with the link up: try again */

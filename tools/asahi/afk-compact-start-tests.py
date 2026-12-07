@@ -32,7 +32,7 @@ DPTX_H = 'drivers/gpu/drm/apple/dptx-service.h'
 MUTATIONS = {
     'no-discard-on-start-fail': (
         AFK_C,
-        '\t\t\tafk_service_discard(service);\n\t\t\twake_up_all(&ep->service_wq);\n\t\t\treturn;\n\t\t}\n\t}\n\n\tafk_service_publish(service);',
+        '\t\t\tafk_service_discard(service);\n\t\t\treturn;\n\t\t}\n\t}\n\n\tafk_service_publish(service);',
         '\t\t\t(void)ret;\n\t\t}\n\t}\n\n\tafk_service_publish(service);',
     ),
     'publish-before-start': (
@@ -91,9 +91,9 @@ MUTATIONS = {
     ),
     'dptxport-no-defer-unit0': (
         DPTX_C,
-        '\t\tif (!unit && !rebind)\n'
+        '\t\tif (!unit)\n'
         '\t\t\tservice->defer_start = true;',
-        '\t\tif (false && !unit && !rebind)\n'
+        '\t\tif (false && !unit)\n'
         '\t\t\tservice->defer_start = true;',
     ),
 }
@@ -241,7 +241,6 @@ struct dptx_port {
 	bool enabled;
 	bool connected;
 	bool closed;
-	bool rebind_allowed;
 	unsigned int enable_completion;
 };
 
@@ -264,8 +263,6 @@ struct apple_dcp_afkep {
 	bool compact;
 	spinlock_t lock;
 	unsigned int tx_active;
-	int compact_start_err;
-	u32 compact_rebind_gen;
 	const struct apple_epic_service_ops *ops;
 	struct apple_epic_service services[AFK_MAX_CHANNEL];
 	u32 num_channels;
@@ -610,8 +607,7 @@ int main(void)
 	CHECK(prepare_calls == 1 && !prepare_saw_enabled);
 	CHECK(send_compact_calls == 1 && !send_saw_enabled);
 	CHECK(teardown_calls == 1 && teardown_saw_cookie);
-	CHECK(init_calls == 0 && ep.compact_start_err == -EIO &&
-	      ep.service_wq == 1 && !ep.services[0].debugfs);
+	CHECK(init_calls == 0 && ep.service_wq == 0 && !ep.services[0].debugfs);
 	CHECK(!ep.services[0].enabled && ep.services[0].torndown && !ep.services[0].started);
 	CHECK(!ep.services[0].ops && !ep.services[0].cookie && !ep.services[0].users);
 	CHECK(!afk_epic_find_service(&ep, 5) && afk_service_retired(&ep.services[0], 5));
@@ -624,8 +620,7 @@ int main(void)
 	send_compact_ret = -ETIMEDOUT;
 	announce(&ep, 9, "dispext0:noprep-svc:0");
 	CHECK(send_compact_calls == 1 && !send_saw_enabled);
-	CHECK(teardown_calls == 1 && init_calls == 0 &&
-	      ep.compact_start_err == -ETIMEDOUT && ep.service_wq == 1);
+	CHECK(teardown_calls == 1 && init_calls == 0 && ep.service_wq == 0);
 	CHECK(!ep.services[0].enabled && ep.services[0].torndown && !ep.services[0].ops);
 	CHECK(!afk_epic_find_service(&ep, 9) && afk_service_retired(&ep.services[0], 9));
 
@@ -634,8 +629,7 @@ int main(void)
 	reset_ep(&dcp, &desk, &ep, 0x25, test_ops);
 	send_compact_ret = -EPROTO;
 	announce(&ep, 11, "dispext0:aux-svc:0");
-	CHECK(send_compact_calls == 1 && init_calls == 0 &&
-	      ep.compact_start_err == -EPROTO && ep.service_wq == 1);
+	CHECK(send_compact_calls == 1 && init_calls == 0 && ep.service_wq == 0);
 	CHECK(!ep.services[0].enabled && ep.services[0].torndown && !ep.services[0].ops);
 	CHECK(!afk_epic_find_service(&ep, 11));
 
@@ -851,7 +845,6 @@ def main():
         function(sources[AFK_H], 'afk_service_publish'),
         function(sources[DPTX_H], 'dptx_service_port'),
         function(sources[DPTX_H], 'dptx_service_bind'),
-        function(sources[DPTX_H], 'dptx_service_rebind'),
         function(sources[DPTX_H], 'dptx_service_publish'),
         function(sources[DPTX_H], 'dptx_service_unbind'),
         function(sources[AFK_C], 'afk_epic_find_service'),

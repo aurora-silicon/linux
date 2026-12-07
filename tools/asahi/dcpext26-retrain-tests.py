@@ -8,7 +8,7 @@ import sys
 
 root = Path(__file__).resolve().parents[2]
 s = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
-a = s.index('static int dcp_retrain_active_crtc(')
+a = s.index('static int dcp_release_crtc(')
 b = s.index('\nvoid dcp_handle_hotplug_actions', a)
 body = s[a:b]
 if '--negative-control' in sys.argv:
@@ -48,6 +48,7 @@ static bool dcp_is_ext26(struct apple_dcp *d) { return d->native; }
 static bool dcp_has_mode(struct apple_dcp *d, const struct mode *m) { return d->admitted && m->id == 1; }
 static bool dcp_t6040_relinks(struct apple_dcp *d) { return t604x; }
 static bool dcp_mode_settable(struct apple_dcp *d, const struct mode *m) { return !unlisted; }
+static const struct mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) { return &cs->mode; }
 static bool dcp_typec_follows_crtc(struct apple_dcp *d) { return follows; }
 static bool dcp_crtc_lost_route(struct drm_crtc *c, struct apple_connector *p) { return lost; }
 static bool dcp_crtc_can_retrain(struct drm_crtc *c, struct apple_connector *p) { return true; }

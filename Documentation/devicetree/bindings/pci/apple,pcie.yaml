@@ -754,12 +754,12 @@ allOf:
                     properties:
                       compatible:
                         contains:
-                          const: apple,t6041-pcie
+                          const: apple,t6030-pcie
                   then:
                     properties:
                       reg:
                         minItems: 10
-                        maxItems: 15
+                        maxItems: 19
                       reg-names:
                         minItems: 10
                         items:
@@ -776,25 +776,58 @@ allOf:
                           - const: axi2af
                           - const: cio3pll
                           - const: clkgen
-                          - const: phy-block
+                          - const: phy-common
+                          - const: phy-shared
                           - const: phy-ip
+                          - const: intr2axi0
+                          - const: intr2axi1
+                          - const: phy-block
                   else:
-                    properties:
-                      reg:
-                        maxItems: 10
-                      reg-names:
-                        minItems: 3
-                        items:
-                          - const: config
-                          - const: rc
-                          - const: port0
-                          - const: port1
-                          - const: port2
-                          - const: port3
-                          - const: phy0
-                          - const: phy1
-                          - const: phy2
-                          - const: phy3
+                    if:
+                      properties:
+                        compatible:
+                          contains:
+                            const: apple,t6041-pcie
+                    then:
+                      properties:
+                        reg:
+                          minItems: 10
+                          maxItems: 15
+                        reg-names:
+                          minItems: 10
+                          items:
+                            - const: config
+                            - const: rc
+                            - const: port0
+                            - const: port1
+                            - const: port2
+                            - const: port3
+                            - const: phy0
+                            - const: phy1
+                            - const: phy2
+                            - const: phy3
+                            - const: axi2af
+                            - const: cio3pll
+                            - const: clkgen
+                            - const: phy-block
+                            - const: phy-ip
+                    else:
+                      properties:
+                        reg:
+                          maxItems: 10
+                        reg-names:
+                          minItems: 3
+                          items:
+                            - const: config
+                            - const: rc
+                            - const: port0
+                            - const: port1
+                            - const: port2
+                            - const: port3
+                            - const: phy0
+                            - const: phy1
+                            - const: phy2
+                            - const: phy3
       patternProperties:
         "^pci@":
           properties:

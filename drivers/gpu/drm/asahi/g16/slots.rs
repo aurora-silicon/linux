@@ -398,14 +398,13 @@ impl ComputeSlot {
     /// rebuilding per-unit arenas.
     pub(crate) fn new_shared_in(o: &mut Objects, k: u64, cmds: &UnitCmds) -> Result<Self> {
         let sh = Class::Shared;
-        let state = Placement::Base.state(k);
         Ok(Self {
             its: alloc(o, 16, sh, None, 0, false)?,
             preempt: alloc(
                 o,
                 0x4000,
                 sh,
-                Client::nc(state + client::COMPUTE_PREEMPT_OFF),
+                Client::nc(client::compute_preempt(k)),
                 0,
                 false,
             )?,
@@ -416,18 +415,11 @@ impl ComputeSlot {
                 o,
                 0x40000,
                 sh,
-                Client::nc(state + client::COMPUTE_CONTEXT_OFF),
+                Client::nc(client::compute_context(k)),
                 0,
                 false,
             )?,
-            aux: alloc(
-                o,
-                0x4000,
-                sh,
-                Client::nc(state + client::COMPUTE_AUX_OFF),
-                0,
-                false,
-            )?,
+            aux: alloc(o, 0x4000, sh, Client::nc(client::compute_aux(k)), 0, false)?,
             private_uma: None,
         })
     }
@@ -788,8 +780,8 @@ enum UmaBound {
     Private,
 }
 
-/// The shared manager bound in a slot. Its commands run under the in-flight hold, so the
-/// firmware never saves it: its allocator cursors are only in the hardware, never in its record.
+/// The shared manager that last ran in a slot: its record holds its allocator cursors, saved when
+/// its last command completed, and nothing replaced it in the slot since.
 #[derive(Copy, Clone)]
 struct UmaLive {
     id: u64,
@@ -894,17 +886,17 @@ pub(crate) struct ComputeOwners {
     /// `uma_mgr_table[COMPUTE_UMA_SLOT + slot]`.
     retained_uma: [Option<Arc<FwLease>>; sizes::COMPUTE_UMA_SLOTS],
     /// Compute UMA residency per hardware slot ([`Slots::bind_compute_uma`]): what the firmware
-    /// slot table names, the shared manager bound there with its cursors in the hardware, and
-    /// the shared and private (SCS) commands in flight there. Only identities and counts are
-    /// kept: no VM storage stays alive for the ledger.
+    /// slot table named last, the shared manager that ran there last, and the shared and private
+    /// (SCS) commands in flight there. Only identities and counts are kept: no VM storage stays
+    /// alive for the ledger.
     uma_bound: [UmaBound; sizes::COMPUTE_UMA_SLOTS],
     uma_live: [Option<UmaLive>; sizes::COMPUTE_UMA_SLOTS],
     uma_shared_flights: [u32; sizes::COMPUTE_UMA_SLOTS],
     uma_private_flights: [u32; sizes::COMPUTE_UMA_SLOTS],
-    /// Advanced whenever the hardware allocator state of bound managers may be gone
+    /// Advanced whenever the saved cursors of shared managers are no longer used
     /// ([`Slots::invalidate_compute_uma`]).
     uma_live_gen: u64,
-    /// A shared manager was bound since the last advance of [`Self::uma_live_gen`].
+    /// A shared manager ran since the last advance of [`Self::uma_live_gen`].
     uma_held: bool,
     /// Advanced whenever no drained shared freelist is trusted to hold its seed, whatever it
     /// shows ([`super::resources::SharedComputeUmaInner::init_record`]): after a system sleep
@@ -1279,11 +1271,11 @@ impl Slots {
         self.compute.lifetime.exhausted_within(n)
     }
     /// Whether none of the compute units in `mask` (bit `k` -> unit `k`) can ever be claimed.
-    pub(crate) fn compute_exhausted_in_mask(&self, mask: u32) -> bool {
+    pub(crate) fn compute_exhausted_in_mask(&self, mask: u64) -> bool {
         self.compute.lifetime.exhausted_in_mask(mask)
     }
     /// Bitmask of permanently quarantined compute units (`0..COMPUTE_UNITS`).
-    pub(crate) fn quarantined_compute_mask(&self) -> u32 {
+    pub(crate) fn quarantined_compute_mask(&self) -> u64 {
         self.compute.lifetime.quarantined_mask()
     }
     pub(crate) fn render_exhausted(&self) -> bool {
@@ -1299,11 +1291,9 @@ impl Slots {
             .lifetime
             .any_quarantined_within(super::resources::BASE_COMPUTE_UNITS)
     }
-    /// Whether any base render pass slot (`0..BASE_RENDER_SLOTS`) is permanently quarantined.
-    pub(crate) fn base_render_quarantined(&self) -> bool {
-        self.render
-            .lifetime
-            .any_quarantined_within(super::resources::BASE_RENDER_SLOTS)
+    /// Bitmask of permanently quarantined render pass slots (`0..RENDER_SLOTS`).
+    pub(crate) fn quarantined_render_mask(&self) -> u64 {
+        self.render.lifetime.quarantined_mask()
     }
     pub(crate) fn lifetime_counts(&self) -> [super::pools::lifetime::Counts; 2] {
         [self.compute.lifetime.counts(), self.render.lifetime.counts()]
@@ -1314,7 +1304,7 @@ impl Slots {
         (0..n.min(sizes::COMPUTE_UNITS)).any(|k| self.compute.lifetime.available(k))
     }
     /// Whether any compute unit in `mask` can be claimed now.
-    pub(crate) fn compute_available_in_mask(&self, mask: u32) -> bool {
+    pub(crate) fn compute_available_in_mask(&self, mask: u64) -> bool {
         let mut rem = mask;
         while rem != 0 {
             let k = rem.trailing_zeros() as usize;
@@ -1329,11 +1319,11 @@ impl Slots {
     /// Pipe 0 may claim any bit in `mask`; secondary pipes stay in
     /// `PIPE1_COMPUTE_START..COMPUTE_UNITS` so `0..PIPE1_COMPUTE_START` only ever hold pipe-0
     /// leases.
-    pub(crate) fn compute_available_in_mask_for_pipe(&self, mask: u32, pipe: usize) -> bool {
+    pub(crate) fn compute_available_in_mask_for_pipe(&self, mask: u64, pipe: usize) -> bool {
         let allowed = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         self.compute_available_in_mask(allowed)
     }
@@ -1341,10 +1331,10 @@ impl Slots {
     #[allow(dead_code)]
     pub(crate) fn compute_available_for_pipe(&self, n: usize, pipe: usize) -> bool {
         let limit = n.min(sizes::COMPUTE_UNITS);
-        let mask = if limit >= 32 {
-            u32::MAX
+        let mask = if limit >= 64 {
+            u64::MAX
         } else {
-            (1u32 << limit) - 1
+            (1u64 << limit) - 1
         };
         self.compute_available_in_mask_for_pipe(mask, pipe)
     }
@@ -1555,11 +1545,11 @@ impl Slots {
         self.free_compute_in_for_pipe(n, 0)
     }
     /// Available compute units in `mask` eligible for `pipe`.
-    pub(crate) fn free_compute_in_mask_for_pipe(&self, mask: u32, pipe: usize) -> u32 {
+    pub(crate) fn free_compute_in_mask_for_pipe(&self, mask: u64, pipe: usize) -> u32 {
         let mut rem = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         let mut count = 0u32;
         while rem != 0 {
@@ -1575,10 +1565,10 @@ impl Slots {
     #[allow(dead_code)]
     pub(crate) fn free_compute_in_for_pipe(&self, n: usize, pipe: usize) -> u32 {
         let limit = n.min(sizes::COMPUTE_UNITS);
-        let mask = if limit >= 32 {
-            u32::MAX
+        let mask = if limit >= 64 {
+            u64::MAX
         } else {
-            (1u32 << limit) - 1
+            (1u64 << limit) - 1
         };
         self.free_compute_in_mask_for_pipe(mask, pipe)
     }
@@ -1658,18 +1648,18 @@ impl Slots {
         let allowed = if pipe == 0 {
             mask
         } else {
-            mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
+            mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
         };
         if allowed == 0 {
             return Ok(None);
         }
         let n = sizes::COMPUTE_UNITS;
         let base_cursor = (self.cursor as usize) % n;
-        let p0_mask = (1u32 << sizes::PIPE1_COMPUTE_START) - 1;
+        let p0_mask = (1u64 << sizes::PIPE1_COMPUTE_START) - 1;
         // On pipe 0, prefer pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) before spilling
         // into secondary-pipe units (`PIPE1_COMPUTE_START..COMPUTE_UNITS`) so concurrent
         // secondary pipes keep maximum unit headroom.
-        let tiers: [u32; 2] = if pipe == 0 {
+        let tiers: [u64; 2] = if pipe == 0 {
             [allowed & p0_mask, allowed & !p0_mask]
         } else {
             [allowed, 0]
@@ -1683,7 +1673,7 @@ impl Slots {
                 }
                 for i in 0..n {
                     let k = (base_cursor + i) % n;
-                    if (tier & (1u32 << k)) != 0
+                    if (tier & (1u64 << k)) != 0
                         && !self.compute.scrub_full[k]
                         && self.compute.owner[k]
                             .as_ref()
@@ -1703,7 +1693,7 @@ impl Slots {
                     }
                     for i in 0..n {
                         let k = (base_cursor + i) % n;
-                        if (tier & (1u32 << k)) != 0
+                        if (tier & (1u64 << k)) != 0
                             && self.compute.owner[k].is_none()
                             && self.compute.lifetime.claim(k)
                         {
@@ -1722,7 +1712,7 @@ impl Slots {
                 }
                 for i in 0..n {
                     let k = (base_cursor + i) % n;
-                    if (tier & (1u32 << k)) != 0 && self.compute.lifetime.claim(k) {
+                    if (tier & (1u64 << k)) != 0 && self.compute.lifetime.claim(k) {
                         chosen = Some(k);
                         break 'any;
                     }
@@ -2069,17 +2059,16 @@ impl Slots {
     /// retirement on the slot repolls publication). [`Self::note_compute_uma_published`]
     /// records the use once it is visible.
     ///
-    /// Every shared command is published under the in-flight hold, so the firmware never saves a
-    /// shared manager: while it is bound its allocator cursors are only in the hardware, and
-    /// binding another record or descriptor in the slot drops them. So, in order:
-    /// - The manager is still bound in this residency generation (its own commands are in
-    ///   flight, or it drained and nothing since could have dropped the hardware state: see
+    /// The firmware saves and unbinds a shared manager when its last command completes, so a
+    /// slot whose commands all retired holds no binding: its next user binds afresh. So, in order:
+    /// - The manager's record is current in this residency generation (its own commands are in
+    ///   flight, or it drained and nothing since displaced or invalidated it: see
     ///   [`Self::invalidate_compute_uma`]): keep its record and write nothing.
     /// - Commands of another user of the slot (a private SCS unit, or this manager while its
     ///   binding is uncertain) are in flight: wait. Another VM's manager never runs in the slot
     ///   at the same time (the engine's UMA conflict check).
-    /// - Otherwise its cursors are gone (displaced, or lost over an idle power-down, a sleep or
-    ///   a recovery): rebuild a record the slot table does not name
+    /// - Otherwise its saved cursors are not used (displaced, or an idle power-down, a sleep or
+    ///   a recovery since): rebuild a record the slot table did not name last
     ///   ([`super::resources::SharedComputeUmaInner::init_record`] restarts the cursors and
     ///   COMPLETED together, and reseeds the drained freelist only if it may no longer hold
     ///   its seed).
@@ -2145,7 +2134,7 @@ impl Slots {
     }
 
     /// Records a visible publication of private (SCS) commands in the slots `f.uma_private`:
-    /// each binds its own descriptor there, displacing the shared manager bound there.
+    /// each binds its own descriptor there, after the shared manager there was saved.
     pub(crate) fn note_private_uma_published(&mut self, f: &Claims) {
         let c = &mut self.compute;
         let mut mask = f.uma_private & COMPUTE_UMA_MASK;
@@ -2158,26 +2147,23 @@ impl Slots {
         }
     }
 
-    /// Records the clean retirement of a flight whose `count` commands used `shared`. Returns
-    /// whether that drained the manager, so its counter has to drop from the in-flight hold to
-    /// its submission count. The manager stays bound, with its cursors in the hardware, until
-    /// another record or descriptor takes the slot. Aborted flights never come here: their slot
-    /// stays quarantined with the manager and their commands stay counted for good, so
-    /// `publish_prefix_body` fails a job naming a quarantined slot before it waits on these
-    /// counts, and no shared or private command publishes there again.
+    /// Records the clean retirement of a flight whose `count` commands used `shared`. Aborted
+    /// flights never come here: their slot stays quarantined with the manager and their commands
+    /// stay counted for good, so `publish_prefix_body` fails a job naming a quarantined slot
+    /// before it waits on these counts, and no shared or private command publishes there again.
     pub(crate) fn retire_compute_uma(
         &mut self,
         f: &Claims,
         shared: &super::resources::SharedComputeUma,
         count: u32,
-    ) -> bool {
+    ) {
         let (slot, rec) = (f.uma_slot as usize, f.uma_rec as usize);
         if rec >= UMA_RECORDS || slot >= sizes::COMPUTE_UMA_SLOTS || slot != shared.uma_slot_idx {
-            return false;
+            return;
         }
         let c = &mut self.compute;
         c.uma_shared_flights[slot] = c.uma_shared_flights[slot].saturating_sub(count);
-        shared.note_retired(count)
+        shared.note_retired(count);
     }
 
     /// Records the clean retirement of a flight with private (SCS) commands in the slots
@@ -2196,9 +2182,8 @@ impl Slots {
         }
     }
 
-    /// The hardware allocator state of bound shared managers may be gone: the GPU may have
-    /// powered down while idle. Trust none of them: each rebuilds a record the slot table does
-    /// not name once its own commands have retired.
+    /// The GPU may have powered down while idle. Trust no shared manager's saved cursors: each
+    /// rebuilds a record the slot table did not name last once its own commands have retired.
     pub(crate) fn invalidate_compute_uma(&mut self) {
         let c = &mut self.compute;
         c.uma_live_gen = c.uma_live_gen.wrapping_add(1);
@@ -2218,8 +2203,7 @@ impl Slots {
         self.compute.uma_seed_gen = self.compute.uma_seed_gen.wrapping_add(1);
     }
 
-    /// Whether a shared manager may be bound with its cursors only in the hardware: one was
-    /// bound since the last [`Self::invalidate_compute_uma`].
+    /// Whether a shared manager ran since the last [`Self::invalidate_compute_uma`].
     pub(crate) fn compute_uma_held(&self) -> bool {
         self.compute.uma_held
     }

@@ -973,32 +973,6 @@
 	/* VDD_CIO mask: bit 8 + bit 0 keeps port 0 powered for atc0_common at commit. */
 	apple,sleep-pmvc = <0x101>;
 	status = "okay";
-
-	smc_gpio_low: gpio-low {
-		compatible = "apple,smc-low-gpio";
-		gpio-controller;
-		#gpio-cells = <2>;
-		apple,output-templates = <0xe 0x00800000>;
-	};
-};
-
-/*
- * ADT aop-spmi0/stockholm-spmi: the Stockholm NFC controller at SPMI 9, its
- * interrupts in 224-230 and its enable on SMC gp0e, as on the J773s.
- */
-&aop_spmi0 {
-	status = "okay";
-
-	stockholm: nfc@9 {
-		compatible = "apple,stockholm-nci";
-		reg = <9 SPMI_USID>;
-		interrupt-parent = <&aop_spmi0>;
-		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
-			     <230 IRQ_TYPE_EDGE_RISING>,
-			     <227 IRQ_TYPE_EDGE_RISING>;
-		interrupt-names = "host-wake", "data-ready", "error";
-		enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
-	};
 };
 
 &smc_mbox {
@@ -1204,6 +1178,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1733 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
 	/* ADT dart-apcie3: the DART of port 3 */
@@ -1213,6 +1188,7 @@
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1751 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_apcie_sys_gp>;
 	};
 
 	/*
@@ -2331,3 +2307,14 @@
 &scaler1 {
 	status = "okay";
 };
+
+/*
+ * USB4/Thunderbolt on back ports 1-3: typec0 (hpm0, ACIO0), typec1 (hpm1, ACIO1) and typec2
+ * (hpm2, ACIO2). The J575c ADT has acio0-3, acio-cpu0-3, dart-acio0-3 and apciec0-3; acio0-2 are
+ * the J616c's, and hpm0-2 sit where the J773s's do (0xc, 0xa, 0x8), which pairs them with
+ * ACIO0-2 there. The fourth port's router (ACIO3, hpm3 at 0x6) needs its own nodes and CIO reset
+ * slot (#2312). The routers' LSTX pins are in the AOP pin controller, which the HDMI display gate
+ * enables with its chain.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"

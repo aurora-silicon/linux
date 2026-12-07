@@ -24,6 +24,7 @@ static unsigned int warnings;
 #define HCI_SETUP 1
 #define HCI_AUTO_OFF 2
 #define HCI_UNREGISTER 4
+#define HCI_ACL_HDR_SIZE 4
 #define HCI_MAX_ACL_SIZE 1024
 #define HCI_USER_CHANNEL 8
 #define HCI_RUNNING 16
@@ -65,8 +66,8 @@ struct device { struct pci_dev *pci; };
 struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data*); int (*send_ptb)(struct bcm4377_data*,const struct firmware*); };
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
-	bool wake_armed, quiesced, needs_reset, cal_needed, cal_loaded;
-	bool irq_blocked, own_reset, rom_ready, reset_with_pci_lock;
+	bool wake_armed, quiesced, dark_held, needs_reset, cal_needed, cal_loaded;
+	bool irq_blocked, own_reset, rom_ready, windows_reset, reset_with_pci_lock, power_lost_booting;
 	bool setup_retry_used, setup_retry_pending, setup_retry_blocked;
 	struct delayed_work setup_retry_work;
 	bdaddr_t bdaddr;
@@ -136,8 +137,9 @@ static void hci_cmd_timeout(struct work_struct *work);
 static struct bcm4377_data *active;
 static bool hdev_is_powered(struct hci_dev *h) {return (h->flags&HCI_UP) && !(h->flags&HCI_AUTO_OFF);}
 /* Controls choose between a retained (s2idle-like) and a firmware-mediated resume. */
-static bool firmware_resume;
+static bool firmware_resume, dark_wake;
 static bool pm_resume_via_firmware(void) { return firmware_resume; }
+static bool pm_dark_wake(void) { return dark_wake; }
 
 static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why)
 {
@@ -188,7 +190,16 @@ static void cancel_delayed_work_sync(struct delayed_work *w) {if(w==&active->hde
 #define disable_delayed_work_sync cancel_delayed_work_sync
 static struct pci_dev *to_pci_dev(struct device *d) {return d->pci;}
 static void *pci_get_drvdata(struct pci_dev *p) {return p->data;}
-static void iowrite32(int val,void *addr) {if(val==1){assert(!request.fn && !active->resume_work.queued && !active_running);quiesces++;}}
+static unsigned int unquiesces;
+static void iowrite32(int val, void *addr)
+{
+	if (val == BCM4377_BAR0_SLEEP_CONTROL_QUIESCE) {
+		assert(!request.fn && !active->resume_work.queued && !active_running);
+		quiesces++;
+	} else if (val == BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE) {
+		unquiesces++;
+	}
+}
 static bool fixture_wakeup;
 static bool device_may_wakeup(struct device *d) { return fixture_wakeup; }
 /* Not a J713 sleep: the radio sleep hooks do nothing, as on every other board. */
@@ -207,6 +218,7 @@ static void disable_irq_wake(int irq) {}
 /* Boot ROM state behind BAR2, and the PCI services around the post-sleep FLR. */
 static u32 rom_stage, rom_rti;
 static u16 pci_command = PCI_COMMAND_MEMORY;
+static bool pci_present = true;
 static int flr_error;
 static bool flr_keeps_firmware;
 static unsigned int flr_count, irq_disable_count, irq_enable_count, rom_reads;
@@ -229,6 +241,12 @@ static void enable_irq(int irq)
 {
 	assert(irq == 1 && irq_disable_count == irq_enable_count + 1);
 	irq_enable_count++;
+}
+
+static bool pci_device_is_present(struct pci_dev *p)
+{
+	assert(p == active->pdev);
+	return pci_present;
 }
 
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)

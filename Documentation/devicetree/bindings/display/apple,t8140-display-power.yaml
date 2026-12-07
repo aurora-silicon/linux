@@ -34,6 +34,9 @@ properties:
       - items:
           - const: apple,t8112-display-power
           - const: apple,t8103-display-power
+      - items:
+          - const: apple,t6020-display-power
+          - const: apple,t8103-display-power
 
   reg:
     minItems: 1

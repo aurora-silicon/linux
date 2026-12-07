@@ -23,6 +23,16 @@ mod board {
     #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/board/data.rs"]
     pub mod data;
 }
+mod g17 {
+    pub mod telemetry {
+        #[derive(Clone, Copy)]
+        pub struct Protocol;
+        impl Protocol {
+            pub const NONE: Self = Self;
+            pub const PSTATE_8MS: Self = Self;
+        }
+    }
+}
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/hw.rs"]
 mod backend_hw;
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/fw/mod.rs"]
@@ -706,7 +716,7 @@ fn main() {
         assert_eq!((r32(&pb, 0x0c), r32(&pb, 0x10)), (3, 3));
     }
     assert!(backend_hw::t8132::CONFIG.supports_render_scs);
-    assert!(!backend_hw::t6030::CONFIG.supports_render_scs);
+    assert!(backend_hw::t6030::CONFIG.supports_render_scs);
     t6031_is_refused();
     ring_test::check(wire::G15S_26B123.tx, 2, 5);
     g15s_26b123();

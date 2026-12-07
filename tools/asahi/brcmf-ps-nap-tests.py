@@ -108,7 +108,8 @@ struct wiphy { struct brcmf_cfg80211_info *cfg; };
 struct brcmf_cfg80211_wowl { bool active, lpas, nd_enabled; int pre_pmmode; };
 struct brcmf_cfg80211_info { struct wiphy *wiphy; struct brcmf_pub *pub; bool pwr_save;
 	bool suspended; struct mutex usr_sync; struct brcmf_cfg80211_wowl wowl; struct brcmf_ps_nap ps_nap; };
-struct brcmf_pub { struct brcmf_cfg80211_info *config; struct brcmf_if *iflist[2]; void *bus_if; };
+struct brcmf_bus { bool dark_held; };
+struct brcmf_pub { struct brcmf_cfg80211_info *config; struct brcmf_if *iflist[2]; struct brcmf_bus *bus_if; };
 
 static struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) { return w->cfg; }
 static void *netdev_priv(struct net_device *n) { return n->priv; }
@@ -203,6 +204,7 @@ static struct brcmf_cfg80211_vif vif;
 static struct wireless_dev wdev = { NL80211_IFTYPE_STATION };
 static struct net_device ndev;
 static struct brcmf_if ifp;
+static struct brcmf_bus bus_if;
 static struct brcmf_pub pub;
 static struct brcmf_cfg80211_info cfg;
 static struct wiphy wiphy;
@@ -210,10 +212,11 @@ static struct wiphy wiphy;
 static void setup(void)
 {
 	memset(&cfg, 0, sizeof(cfg)); memset(&vif, 0, sizeof(vif)); memset(&ndev, 0, sizeof(ndev));
+	memset(&bus_if, 0, sizeof(bus_if));
 	vif.wdev = wdev;
 	ndev.priv = &ifp; ndev.ieee80211_ptr = &vif.wdev;
 	ifp = (struct brcmf_if){ &pub, &vif, &ndev, 0 };
-	pub = (struct brcmf_pub){ &cfg, { &ifp, NULL }, NULL };
+	pub = (struct brcmf_pub){ &cfg, { &ifp, NULL }, &bus_if };
 	wiphy.cfg = &cfg; cfg.wiphy = &wiphy; cfg.pub = &pub;
 	cfg.ps_nap.work.work.fn = brcmf_ps_nap_work;
 	mutex_init(&cfg.ps_nap.lock); mutex_init(&cfg.usr_sync);

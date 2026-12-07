@@ -73,11 +73,58 @@ impl HrTimerCallback for Shared {
     }
 }
 
+/// Compact POD snapshot of `Firmware` counters taken under `Shared::state` so debugfs
+/// formatting runs completely off-lock.
+struct StatsSnapshot {
+    failed: bool,
+    failed_errno: i32,
+    degraded: bool,
+    render_failed: bool,
+    render_errno: i32,
+    compute_failed: bool,
+    compute_errno: i32,
+    long_commands: u64,
+    compute_ordinal: u64,
+    render_ordinal: u64,
+    power_governor: u32,
+    power_budget: u32,
+    power_demand: u32,
+    power_average: u32,
+    power_effective: u32,
+    power_temperature_mc: i64,
+    power_updates: u64,
+    power_sensor_errors: u64,
+    power_clpc_cap_mw: u32,
+    power_clpc_cap_level: u32,
+    affected_full_receipts: u64,
+    aborted_receipts: u64,
+    recoveries: u64,
+    hang_kills: u64,
+    owners: [super::pools::lifetime::Counts; 2],
+    pass_scrubs_total: u64,
+    tilemap_clear_bytes_total: u64,
+    compute_published: u32,
+    pb: super::pools::PbStats,
+    slots: super::slots::SlotStats,
+    engine: super::engine::Stats,
+    prof: super::engine::Prof,
+    stats_seen_tags: u64,
+    stats_util_delta_ticks: Option<u64>,
+}
+
 /// The `aurora-g16/stats` debugfs file contents.
 fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let state = shared.state.lock();
-    match state.as_deref() {
-        Some(firmware) => firmware.write_stats(f),
+    // Allocate the snapshot box outside `Shared::state` so debugfs reads never hold the
+    // device mutex across allocation, VM registry locking, or text formatting.
+    let slot = KBox::<StatsSnapshot>::new_uninit(GFP_KERNEL).map_err(|_| fmt::Error)?;
+    let snapshot = {
+        let state = shared.state.lock();
+        state
+            .as_deref()
+            .map(|firmware| slot.write(firmware.snapshot_stats()))
+    };
+    match snapshot {
+        Some(snapshot) => snapshot.write(&shared.vms, f),
         None => Ok(()),
     }
 }
@@ -125,6 +172,8 @@ impl Shared {
         let mut evented = false;
         let mut tail = 0u32;
         let mut housekeeping_deferred = false;
+        let mut any_done = false;
+        let mut went_idle = false;
         let mut step = 0u32;
         let mut rechecks = 0u32;
 
@@ -172,6 +221,7 @@ impl Shared {
                     // Idle: arm a delayed poll while DVFS utilization is decaying or a CLPC
                     // floor hold is still pending so both expire cleanly to idle power.
                     Ok(false) => {
+                        went_idle = true;
                         self.arm_idle_power_poll(firmware);
                         self.queue_owed_housekeeping(firmware);
                         if firmware.recovery.failed().is_some() {
@@ -193,6 +243,7 @@ impl Shared {
                 scrubs = firmware.slots.stage_and_take_scrubs(allow_stage);
                 self.sync_active_flights(firmware);
             }
+            any_done |= !done.is_empty();
             job::complete_all(done);
             self.enqueue_scrubs(scrubs);
             self.queue_feed();
@@ -241,9 +292,14 @@ impl Shared {
                     self.sync_active_flights(firmware);
                 }
             }
+            any_done |= !done.is_empty();
             job::complete_all(done);
         }
         drop(signalling);
+        // A render that displaces another VM's UMA pool ends in one of these too.
+        if any_done || went_idle {
+            self.arm_uma_shrink(super::pools::uma_shrink::IDLE_SHRINK_MS);
+        }
         self.notify_wedged();
     }
 
@@ -272,10 +328,9 @@ impl Shared {
             let mut retired_any = false;
             let mut restored_event = false;
             let mut pub_res = Ok(());
-            if had_flights
-                && (was_evented || recovery_pending || firmware.oldest_stamp_reached())
-            {
+            if had_flights && (was_evented || recovery_pending || firmware.oldest_stamp_reached()) {
                 let stage_before = firmware.events.stage_events;
+                let stats_before = firmware.events.stats_events;
                 let term_before = firmware.oldest_terminal_events();
                 pub_res = firmware.session.transport().and_then(|()| {
                     retired_any = firmware.retire_once(done)?;
@@ -284,8 +339,10 @@ impl Shared {
                         firmware.check_hangs(done)?;
                     }
                     if was_evented && !retired_any && !firmware.engine.flights.is_empty() {
-                        let non_terminal_only = term_before.is_some()
-                            && firmware.events.stage_events != stage_before
+                        let drained_any = firmware.events.stage_events != stage_before
+                            || firmware.events.stats_events != stats_before;
+                        let non_terminal_only = drained_any
+                            && term_before.is_some()
                             && firmware.oldest_terminal_events() == term_before
                             && !firmware.oldest_stamp_reached()
                             && !firmware.recovery.receipt_fault
@@ -719,6 +776,7 @@ impl Firmware {
         }
         let was_frozen = self.engine.frozen;
         let stage_before = self.events.stage_events;
+        let stats_before = self.events.stats_events;
         let term_before = self.oldest_terminal_events();
         let mut lap = Lap::start();
         let start = lap.on().then(now_ns);
@@ -774,12 +832,21 @@ impl Firmware {
             self.engine.prof.poll_ns += now_ns().wrapping_sub(start);
         }
         published?;
-        // A TA-only (0x70) EP 0x20 interrupt while FS is still running does not signal flight
-        // retirement: avoid burning the receipt-tail spin or arming a short repoll storm for it,
-        // unless a ready job waits behind its own VM's flights (`held_wait`).
-        let non_terminal_only = !retired_any
+        // A TA-only (0x70) or non-recovery statistics EP 0x20 interrupt while flights are still
+        // running does not signal flight retirement: avoid burning the receipt-tail spin or arming
+        // a short repoll storm for it, unless a ready job waits behind its own VM's flights
+        // (`held_wait`). Require a correlated non-terminal drain on step 0
+        // (`tail == EVENT_RETIRE_POLLS`) so an ambiguous empty-ring wake still preserves early
+        // terminal receipt retries and concurrent non-terminal traffic never cancels an
+        // in-progress terminal receipt-tail spin (`tail < EVENT_RETIRE_POLLS`).
+        let drained_any = self.events.stage_events != stage_before
+            || self.events.stats_events != stats_before;
+        let non_terminal_only = evented
+            && tail == EVENT_RETIRE_POLLS
+            && drained_any
+            && !retired_any
+            && !self.engine.flights.is_empty()
             && term_before.is_some()
-            && self.events.stage_events != stage_before
             && self.oldest_terminal_events() == term_before
             && !self.oldest_stamp_reached()
             && !self.recovery.receipt_fault
@@ -914,7 +981,7 @@ impl Firmware {
         rmb();
         for p in 0..super::hw::sizes::COMPUTE_PIPES {
             if let Some(f) = oldest_compute[p] {
-                if let Ok(obs) = self.graph.compute[p].fw_stamp.r32(0) {
+                if let Ok(obs) = self.graph.compute[p].user_stamp.r32(0) {
                     let reached = if compute_behind[p] {
                         stamp_reached(obs, f.target, self.engine.target[p])
                     } else {
@@ -1325,33 +1392,48 @@ impl Firmware {
                 .is_some()
                 || f.rec[2] != self.channels.producer(Channel::Compute);
             let g = &self.graph.compute[pipe];
-            if pipe_behind {
-                let tail = self.engine.target[pipe];
-                if !stamp_reached(g.fw_stamp.r32(0)?, f.target, tail)
-                    || !self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
+            let tail = self.engine.target[pipe];
+            let reached = |stamp: u32| {
+                if pipe_behind {
+                    stamp_reached(stamp, f.target, tail)
+                } else {
+                    stamp == f.target
+                }
+            };
+            // Compute `fw_stamp` is ASC-cached (`FwCoherent`), matching macOS 26B123. Normal
+            // flights fail fast on the uncached compute service stamp (`user_stamp`) and never
+            // read it. The service stamp alone authenticates the receipt: its target is this
+            // pipe's own ordinal, and the firmware stores it only after updating `fw_stamp` and
+            // after its last access to the command's work item, microsequence and UMA
+            // descriptor. The cached notifier record's context word is written back only when
+            // the record is unlinked, so the host cannot read it reliably. A command a recovery
+            // aborted may never get its service stamp: a suspect flight whose service stamp is
+            // stale syncs and checks `fw_stamp` as an independent stage witness, as suspect
+            // renders do below, so that it reaches the abort grace once its stage and queues
+            // passed, and not while it still runs.
+            let served = reached(g.service_stamp().read()?);
+            if !served {
+                if !f.recovery_suspect {
                     return Ok(Retirement::Pending);
                 }
-                rmb();
-                // The service stamp alone authenticates the receipt: its target is this pipe's
-                // own ordinal, and the firmware stores it only after its last access to the
-                // command's work item, microsequence and UMA descriptor. The cached notifier
-                // record's context word is written back only when the record is unlinked, so
-                // the host cannot read it reliably.
-                full &= stamp_reached(g.service_stamp().read()?, f.target, tail);
-            } else {
-                if g.fw_stamp.r32(0)? != f.target
-                    || !self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
-                    || !(f.chan_settled
-                        || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
-                {
+                g.fw_stamp.sync_for_cpu(0, 4)?;
+                if !reached(g.fw_stamp.r32(0)?) {
                     return Ok(Retirement::Pending);
                 }
-                rmb();
-                full &= g.service_stamp().read()? == f.target;
             }
+            let ring = if pipe_behind {
+                self.queue_ring_passed(Channel::Compute, &g.qstate, &g.qinfo, f)?
+            } else {
+                self.queue_ring_receipt(&g.qstate, &g.qinfo, f.head)?
+            };
+            if !ring
+                || !(f.chan_settled
+                    || self.channel_receipt(Channel::Compute, f.rec[2], chan_behind)?)
+            {
+                return Ok(Retirement::Pending);
+            }
+            rmb();
+            full &= served;
             let count = f.claims.slot_count as usize;
             full &= count != 0 && count == f.computes as usize;
             if full {
@@ -1607,8 +1689,8 @@ impl Firmware {
                 Ordering::Release,
             );
             shared
-                .base_render_quarantined
-                .store(self.slots.base_render_quarantined(), Ordering::Release);
+                .quarantined_render_mask
+                .store(self.slots.quarantined_render_mask(), Ordering::Release);
             shared
                 .quarantined_pb_mask
                 .store(self.pools.quarantined_mask(), Ordering::Release);
@@ -1662,35 +1744,12 @@ impl Firmware {
             }
             if f.computes != 0 {
                 // UMA residency: this manager's commands (or this flight's private units) are
-                // done. A drained manager drops `*counter` from the in-flight hold to its
-                // submissions, so an idle manager's counter equals COMPLETED; it stays bound
-                // until another record or descriptor takes the slot (`Slots::bind_compute_uma`).
-                let drained = f.job.resources.shared_compute_uma().is_some_and(|shared| {
+                // done. The firmware saves and unbinds a manager with its last command.
+                if let Some(shared) = f.job.resources.shared_compute_uma() {
                     self.slots
-                        .retire_compute_uma(&timestamp_claims, shared, f.computes)
-                });
-                self.slots.retire_private_uma(&timestamp_claims);
-                let released = f
-                    .job
-                    .resources
-                    .shared_compute_uma()
-                    .filter(|_| drained)
-                    .map(|shared| {
-                        shared
-                            .counter
-                            .w64(0, shared.submitted.load(Ordering::Acquire))
-                    });
-                if let Some(Err(error)) = released {
-                    self.retain(&f.job);
-                    complete(done, &f.job, Err(error));
-                    for j2 in f.group.iter() {
-                        self.retain(j2);
-                        complete(done, j2, Err(error));
-                    }
-                    self.fail_stop(error, done);
-                    core::mem::forget(f);
-                    return;
+                        .retire_compute_uma(&timestamp_claims, shared, f.computes);
                 }
+                self.slots.retire_private_uma(&timestamp_claims);
                 let p = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
                 for &stamp in &f.cstamp[..(f.computes as usize).min(f.cstamp.len())] {
                     self.recovery.last_retired.push(p, stamp);
@@ -1986,7 +2045,7 @@ impl Firmware {
         for p in 0..CP {
             if let Some(f) = fc[p] {
                 next_progress[p] = pending(
-                    g[p].fw_stamp.r32(0).unwrap_or(0),
+                    g[p].user_stamp.r32(0).unwrap_or(0),
                     f.target,
                     e.target[p],
                 );
@@ -2283,7 +2342,7 @@ impl Firmware {
 
         dev_info!(
             self.graph.dev.as_ref(),
-            "G16: {}: ctx={} prefixes={} n={} pipe={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
+            "G16: {}: ctx={} prefixes={} n={} pipe={} target={:#x} user={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
             what,
             f.map_or(0, |f| f.job.vm.slot),
             e.flights.len(),
@@ -2291,7 +2350,6 @@ impl Firmware {
             pipe,
             e.target[pipe],
             rd(&g.user_stamp, 0),
-            rd(&g.fw_stamp, 0),
             rd(&g.qstate, qstate::DONE),
             rd(&g.qstate, qstate::READ),
             rd(&g.qstate, qstate::WRITE),
@@ -2340,47 +2398,93 @@ impl Firmware {
         }
     }
 
-    /// The `aurora-g16/stats` contents. Scripts parse the keys: keep them stable.
-    pub(crate) fn write_stats(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = &self.engine.stats;
-        let slots = &self.slots.stats;
+    /// Captures a compact POD snapshot of `aurora-g16/stats` counters under `Shared::state`.
+    fn snapshot_stats(&self) -> StatsSnapshot {
         let (recoveries, hang_kills) = self.recovery_counts();
+        StatsSnapshot {
+            failed: self.recovery.failed().is_some(),
+            failed_errno: self.recovery.failed().map_or(0, Error::to_errno),
+            degraded: self.recovery.unavailable.iter().any(Option::is_some),
+            render_failed: self.recovery.unavailable[super::command::RENDER].is_some(),
+            render_errno: self.recovery.unavailable[super::command::RENDER]
+                .map_or(0, Error::to_errno),
+            compute_failed: self.recovery.unavailable[super::command::COMPUTE].is_some(),
+            compute_errno: self.recovery.unavailable[super::command::COMPUTE]
+                .map_or(0, Error::to_errno),
+            long_commands: self.recovery.long_commands,
+            compute_ordinal: self.engine.ordinal,
+            render_ordinal: self.engine.draw,
+            power_governor: self.power.governor,
+            power_budget: self.power.budget,
+            power_demand: self.power.utilization.demand,
+            power_average: self.power.utilization.average,
+            power_effective: self.power.effective,
+            power_temperature_mc: self.power.temperature_mc,
+            power_updates: self.power.updates,
+            power_sensor_errors: self.power.sensor_errors,
+            power_clpc_cap_mw: self.power.clpc_cap_mw,
+            power_clpc_cap_level: self.power.clpc_cap_level,
+            affected_full_receipts: self.recovery.affected_full_receipts,
+            aborted_receipts: self.recovery.aborted_receipts,
+            recoveries,
+            hang_kills,
+            owners: self.slots.lifetime_counts(),
+            pass_scrubs_total: self.slots.pass_scrubs_total(),
+            tilemap_clear_bytes_total: self.slots.tilemap_clear_bytes_total(),
+            compute_published: self.slots.compute_published(),
+            pb: self.pools.stats(),
+            slots: self.slots.stats,
+            engine: *self.engine.stats,
+            prof: *self.engine.prof,
+            stats_seen_tags: self.events.stats_seen_tags,
+            stats_util_delta_ticks: self.events.stats_util_delta_ticks,
+        }
+    }
+}
+
+impl StatsSnapshot {
+    /// Formats the `aurora-g16/stats` contents off-lock. Scripts parse the keys: keep them stable.
+    fn write(&self, vms: &super::vm::Registry, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = &self.engine;
+        let slots = &self.slots;
         let us = |ns: u64| ns / 1000;
 
         writeln!(
             f,
             "health: failed {} errno {} degraded {}",
-            u8::from(self.recovery.failed().is_some()),
-            self.recovery.failed().map_or(0, Error::to_errno),
-            u8::from(self.recovery.unavailable.iter().any(Option::is_some))
+            u8::from(self.failed),
+            self.failed_errno,
+            u8::from(self.degraded)
         )?;
         writeln!(
             f,
             "classes: render_failed {} render_errno {} compute_failed {} compute_errno {}",
-            u8::from(self.recovery.unavailable[super::command::RENDER].is_some()),
-            self.recovery.unavailable[super::command::RENDER].map_or(0, Error::to_errno),
-            u8::from(self.recovery.unavailable[super::command::COMPUTE].is_some()),
-            self.recovery.unavailable[super::command::COMPUTE].map_or(0, Error::to_errno)
+            u8::from(self.render_failed),
+            self.render_errno,
+            u8::from(self.compute_failed),
+            self.compute_errno
         )?;
         writeln!(f, "command_policy: render_deadline_ms {} compute_deadline_ms {} long_commands {} firmware_stamp_period {} compute_ordinal {} render_ordinal {}",
-            params::deadline_ms(), params::compute_deadline_ms(), self.recovery.long_commands,
-            super::recovery::logic::FIRMWARE_STAMP_PERIOD, self.engine.ordinal, self.engine.draw)?;
+            params::deadline_ms(), params::compute_deadline_ms(), self.long_commands,
+            super::recovery::logic::FIRMWARE_STAMP_PERIOD, self.compute_ordinal, self.render_ordinal)?;
         writeln!(
             f,
-            "power: governor {} budget {} demand S{} utilization {} effective S{} temperature_mc {} updates {} sensor_errors {}",
-            self.power.governor,
-            self.power.budget,
-            self.power.utilization.demand,
-            self.power.utilization.average,
-            self.power.effective, self.power.temperature_mc, self.power.updates,
-            self.power.sensor_errors
+            "power: governor {} budget {} demand S{} utilization {} effective S{} temperature_mc {} updates {} sensor_errors {} clpc_cap_mw {} clpc_cap_level {}",
+            self.power_governor,
+            self.power_budget,
+            self.power_demand,
+            self.power_average,
+            self.power_effective, self.power_temperature_mc, self.power_updates,
+            self.power_sensor_errors,
+            self.power_clpc_cap_mw,
+            self.power_clpc_cap_level
         )?;
         writeln!(
             f,
             "publications: compute {} render {}",
             s.publications[0], s.publications[1]
         )?;
-        let (live, handles) = self.vms.counts();
+        let (live, handles) = vms.counts();
         writeln!(f, "vm_bindings: live {} handles {}", live, handles)?;
         writeln!(f, "epoch_budget_waits: {}", super::budget::waits())?;
         writeln!(
@@ -2399,12 +2503,9 @@ impl Firmware {
         writeln!(
             f,
             "recovery_receipts: affected_full {} aborted {}",
-            self.recovery.affected_full_receipts, self.recovery.aborted_receipts
+            self.affected_full_receipts, self.aborted_receipts
         )?;
-        for (name, owners) in ["compute", "render"]
-            .into_iter()
-            .zip(self.slots.lifetime_counts())
-        {
+        for (name, owners) in ["compute", "render"].into_iter().zip(self.owners) {
             writeln!(
                 f,
                 "{}_owners: fresh {} preparing {} published {} retired {} quarantined {} reusable {}",
@@ -2444,7 +2545,7 @@ impl Firmware {
         writeln!(
             f,
             "jobs {} job_cmds {} job_max {} early {} recoveries {} hang_kills {} clustered {}",
-            s.jobs, s.job_cmds, s.job_max, s.early, recoveries, hang_kills, s.clustered
+            s.jobs, s.job_cmds, s.job_max, s.early, self.recoveries, self.hang_kills, s.clustered
         )?;
         writeln!(
             f,
@@ -2459,9 +2560,9 @@ impl Firmware {
         writeln!(
             f,
             "pass_scrub: passes {} tpc_clear_bytes {} tilemap_clear_bytes {}",
-            self.slots.pass_scrubs_total(),
+            self.pass_scrubs_total,
             slots.tpc_clear_bytes,
-            self.slots.tilemap_clear_bytes_total()
+            self.tilemap_clear_bytes_total
         )?;
         writeln!(f, "type0: fs2c {} c2ta {}", s.fs2c0, s.c2ta0)?;
         writeln!(
@@ -2487,7 +2588,7 @@ impl Firmware {
             s.hold[2],
             s.hz_ahead
         )?;
-        self.pools.write_stats(f)?;
+        super::pools::Pools::write_pb_stats(&self.pb, f)?;
         writeln!(
             f,
             "stage: ta_us {} fs_us {} cdm_us {} span_us {}",
@@ -2497,30 +2598,34 @@ impl Firmware {
             s.span_ticks / 24
         )?;
         // The phase timers of debug_flags bit 49, and the scrub flush waits.
-        {
-            let s = &self.engine.stats;
-            writeln!(
-                f,
-                "pipeline: behind {} max_flights {} compute_published {} hold {}/{}/{}",
-                s.behind,
-                s.max_flights,
-                self.slots.compute_published(),
-                s.hold[0],
-                s.hold[1],
-                s.hold[2]
-            )?;
-            write!(f, "hold_causes:")?;
-            for (name, n) in super::engine::HoldCause::NAMES.iter().zip(s.hold_causes) {
-                write!(f, " {} {}", name, n)?;
-            }
-            writeln!(f)?;
-            write!(f, "render_pairs: publications")?;
-            for n in s.render_pair_publications {
-                write!(f, " {}", n)?;
-            }
-            writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
+        writeln!(
+            f,
+            "pipeline: behind {} max_flights {} compute_published {} hold {}/{}/{}",
+            s.behind,
+            s.max_flights,
+            self.compute_published,
+            s.hold[0],
+            s.hold[1],
+            s.hold[2]
+        )?;
+        write!(f, "hold_causes:")?;
+        for (name, n) in super::engine::HoldCause::NAMES.iter().zip(s.hold_causes) {
+            write!(f, " {} {}", name, n)?;
         }
-        let p = &self.engine.prof;
+        writeln!(f)?;
+        write!(f, "render_pairs: publications")?;
+        for n in s.render_pair_publications {
+            write!(f, " {}", n)?;
+        }
+        writeln!(f, " cross_pair {}", s.cross_pair_renders)?;
+        super::pools::write_uma_shrink_stats(f)?;
+        writeln!(
+            f,
+            "telemetry: seen_tags {:#x} util_delta_ticks {}",
+            self.stats_seen_tags,
+            self.stats_util_delta_ticks.unwrap_or(0)
+        )?;
+        let p = &self.prof;
         writeln!(
             f,
             "prof: prefixes {} select_us {} encode_us {} claim_us {} write_us {} post_us {} polls {} drain_us {} retire_us {} poll_us {} flushes {} flush_us {}",
