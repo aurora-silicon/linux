@@ -14093,6 +14093,7 @@ static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp)
  */
 static bool dcp_s2r_13_5_wanted(struct apple_dcp *dcp)
 {
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_13_5_wanted, dcp);
 	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && pm_suspend_via_firmware() &&
 	       pm_suspend_target_state == PM_SUSPEND_MEM && !dcp->external &&
 	       dcp_s2r_13_5_layout(dcp) && !IS_ERR_OR_NULL(dcp->rtk) &&
@@ -14114,6 +14115,7 @@ static int dcp_s2r_13_5_a500(struct apple_dcp *dcp)
 	};
 	u32 in = 0;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_13_5_a500, dcp);
 	/*
 	 * Not on the stack: after a timeout the ACK can still come, or already
 	 * hold the callback and cookie, and complete it after this returns.
@@ -14157,9 +14159,10 @@ static void dcp_s2r_13_5_darts_lit(struct apple_dcp *dcp)
 }
 
 /*
- * 0: stopped for the sleep. 1: not this path. -EBUSY: the firmware refused to
- * idle; it is running, and the sleep is refused, since the sleep would cut its
- * power anyway.
+ * 0: stopped for the sleep. 1: not this path. -ENODEV: required T8103 DCP DART
+ * unavailable; the firmware is untouched and the sleep is refused. -EBUSY: the
+ * firmware refused to idle; it is running, and the sleep is refused, since the
+ * sleep would cut its power anyway.
  */
 static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 {
@@ -14172,6 +14175,20 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 	ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	ext = dcp_s2r_13_5_is_ext(dcp);
 	t8103 = dcp_s2r_13_5_is_t8103(dcp);
+
+	if (t8103) {
+		/*
+		 * T8020 DARTs lose TTBR/TCR when DISP_CPU powers off and must
+		 * be saved before stop and restored before resume. Verify the
+		 * required DCP DART is present before touching links or state.
+		 */
+		dcp_s2r_find_darts(dcp);
+		if (!dcp->s2r_dcp_dart) {
+			dev_warn(dcp->dev, "13.5 S2R: DCP DART unavailable, refusing the sleep\n");
+			dcp_s2r_put_darts(dcp);
+			return -ENODEV;
+		}
+	}
 
 	/*
 	 * The restart resumes the firmware with the state it stopped with, so a
@@ -14217,6 +14234,8 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 			    !READ_ONCE(dcp->active_typec_route))
 				dcp_fixed_hdmi_reconnect(dcp, false);
 		}
+		if (t8103)
+			dcp_s2r_put_darts(dcp);
 		return -EBUSY;
 	}
 	/* No RX from here: the mailbox is detached and its work flushed. */
@@ -14239,7 +14258,6 @@ static int dcp_s2r_13_5_suspend(struct apple_dcp *dcp)
 		 * T8020 DARTs lose TTBR/TCR when DISP_CPU powers off: stop and
 		 * flush their streams now so dcp_s2r_wake_darts() restores them.
 		 */
-		dcp_s2r_find_darts(dcp);
 		ret = dcp_s2r_stop_streams(dcp);
 		if (ret)
 			dev_warn(dcp->dev, "13.5 S2R: stopping T8103 DART streams failed (%d)\n",
@@ -14371,6 +14389,14 @@ static bool dcp_s2r_13_5_t8103_resume(struct apple_dcp *dcp, bool real)
 {
 	void __iomem *ctl = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	int ret = 0;
+
+	if (!dcp->s2r_dcp_dart) {
+		dev_err(dcp->dev, "13.5 S2R: T8103 DCP DART missing on resume; the panel stays off until reboot\n");
+		dcp_s2r_put_darts(dcp);
+		WRITE_ONCE(dcp->crashed, true);
+		WRITE_ONCE(dcp->sleep_cold_stopped, true);
+		return false;
+	}
 
 	if (!real) {
 		ret = dcp_s2r_domains_off(dcp);
