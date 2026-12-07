@@ -1387,6 +1387,9 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 		smc->dark_wakes++;
 		return;
 	}
+	/* Without a sleep policy, honor the sleep driver's PMGR SMC-only classification. */
+	if (!smc->sleep_policy && !apple_sleep_wake_smc_only())
+		return;
 	/* One reason alone, and one the board names */
 	if (!smc->wake_record || !is_power_of_2(smc->wake_record) ||
 	    !(smc->wake_record & smc->dark_wake_mask))

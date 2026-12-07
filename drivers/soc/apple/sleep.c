@@ -4632,6 +4632,12 @@ static bool apple_sleep_is_smc_woke_alone(const struct apple_sleep *s)
 	return s ? s->smc_woke_alone : READ_ONCE(sleep_smc_woke_alone);
 }
 
+bool apple_sleep_wake_smc_only(void)
+{
+	return apple_sleep_is_smc_woke_alone(apple_sleep);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_wake_smc_only);
+
 /*
  * macOS takes the wake for a lid closing during the sleep as a dark one: every driver wakes,
  * the display stays off, and the root domain sleeps again as soon as it sees the lid closed.

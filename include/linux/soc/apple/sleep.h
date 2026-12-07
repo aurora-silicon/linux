@@ -131,6 +131,7 @@ int apple_sleep_coproc_register(struct device *dev, void __iomem *asc, bool pcie
  */
 void apple_sleep_set_commit_stops_coprocs(bool enable);
 void apple_sleep_set_smc_woke_alone(bool alone);
+bool apple_sleep_wake_smc_only(void);
 void apple_sleep_reset_wake_state(void);
 int apple_sleep_coprocs_check_all(void);
 int apple_sleep_enclave_stop_all(void);
@@ -497,6 +498,11 @@ static inline void apple_sleep_set_commit_stops_coprocs(bool enable)
 
 static inline void apple_sleep_set_smc_woke_alone(bool alone)
 {
+}
+
+static inline bool apple_sleep_wake_smc_only(void)
+{
+	return false;
 }
 
 static inline void apple_sleep_reset_wake_state(void)

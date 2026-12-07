@@ -531,17 +531,32 @@ static void macsmc_dark_wake_no_policy_test(struct kunit *test)
 	struct macsmc_test_context *ctx = test->priv;
 	struct device *dev = macsmc_test_attach_dev(test, ctx);
 
-	if (!IS_ENABLED(CONFIG_PM_SLEEP))
-		kunit_skip(test, "CONFIG_PM_SLEEP disabled");
+	if (!IS_ENABLED(CONFIG_PM_SLEEP) || !IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP or CONFIG_APPLE_SOC_SLEEP disabled");
 
 	kunit_activate_static_stub(test, apple_smc_ap_power, macsmc_test_ap_power);
 	kunit_activate_static_stub(test, apple_smc_read, macsmc_test_lid_read);
 	ctx->result = 4;
 	ctx->smc.dark_wake_mask = BIT_ULL(42) | BIT_ULL(23); /* USB-C_plug, wifibt */
-	ctx->smc.wake_silent = true;
 
-	/* Spurious USB-C_plug without sleep_policy triggers dark wake and keeps WKTP silent. */
+	/* Combined wake (PMGR reported non-SMC source too): must stay a full wake. */
+	apple_sleep_set_smc_woke_alone(false);
 	pm_suspend_clear_flags();
+	ctx->smc.wake_silent = true;
+	ctx->calls = 0;
+	ctx->record = BIT_ULL(42);
+	apple_smc_sleep_wake(&ctx->smc, false);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->smc.wake_silent);
+	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
+	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WKTP_AWAKE);
+
+	/* SMC-only USB-C_plug without sleep_policy triggers dark wake and keeps WKTP silent. */
+	apple_sleep_set_smc_woke_alone(true);
+	pm_suspend_clear_flags();
+	ctx->smc.wake_silent = true;
+	ctx->calls = 0;
 	ctx->record = BIT_ULL(42);
 	apple_smc_sleep_wake(&ctx->smc, false);
 	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
@@ -558,6 +573,7 @@ static void macsmc_dark_wake_no_policy_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->last_write_key, SMC_KEY(WKTP));
 	KUNIT_EXPECT_EQ(test, ctx->last_write_byte, (u8)SMC_WKTP_AWAKE);
 
+	apple_sleep_set_smc_woke_alone(false);
 	apple_smc_complete(dev);
 	KUNIT_EXPECT_EQ(test, ctx->smc.dark_wakes, 0U);
 	pm_suspend_clear_flags();
