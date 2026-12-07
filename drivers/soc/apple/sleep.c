@@ -4679,6 +4679,41 @@ int apple_sleep_radio_woke(void)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_radio_woke);
 
+/* Set by the SMC's driver at probe: its wake record has the radios' source (wifibt). */
+static bool sleep_radio_wake_relay;
+
+void apple_sleep_set_radio_wake_relay(bool relayed)
+{
+	WRITE_ONCE(sleep_radio_wake_relay, relayed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_set_radio_wake_relay);
+
+/*
+ * The radio's own wake can't reach the AP in a firmware sleep: its host-wake line goes to an
+ * AP GPIO and its MSI to a link that is in L2, both powered down. The SMC watches the radio
+ * too, and names it in its wake record (wifibt): macOS 27.2.1 on the J413 wakes from its
+ * Deep Idle on a magic packet that way ("smc.sysState.Wake wifibt SMC.OutboxNotEmpty").
+ * That wake reaches the AP when this board's tree arms the SMC's mailbox source.
+ */
+bool apple_sleep_radio_wake_relayed(void)
+{
+	struct apple_sleep *s = apple_sleep;
+	unsigned int i;
+	int j;
+
+	if (!s || !READ_ONCE(sleep_radio_wake_relay) || !pm_suspend_via_firmware())
+		return false;
+	for (i = 0; i < s->soc->nwake_names; i++) {
+		if (strcmp(s->soc->wake_names[i].name, "SMC.OutboxNotEmpty"))
+			continue;
+		for (j = 0; j < s->wake_enable_count; j++)
+			if (s->wake_enable[j] == s->soc->wake_names[i].id)
+				return true;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_wake_relayed);
+
 /*
  * The SMC woke the AP for the port alone, and this sleep cut the debug link: the cut's own
  * events. Sleep again. The link stays down until tipd rearms it at a full wake, so the next

@@ -311,6 +311,15 @@ void apple_sleep_radio_at_wake(bool woke);
  */
 int apple_sleep_radio_woke(void);
 
+/* From the SMC's driver at probe: its wake record names the radios' source. */
+void apple_sleep_set_radio_wake_relay(bool relayed);
+
+/*
+ * For the radios, as a sleep begins: true if it is a firmware sleep in which the SMC relays
+ * the radio's wake to the AP (the SMC names the source and the tree arms the SMC's mailbox).
+ */
+bool apple_sleep_radio_wake_relayed(void);
+
 /*
  * From the SMC's driver, in its noirq resume: the SMC woke the AP for the port alone. If
  * this sleep cut the debug link and nothing else woke the SoC, it's a dark wake.
@@ -633,6 +642,15 @@ static inline void apple_sleep_radio_at_wake(bool woke)
 static inline int apple_sleep_radio_woke(void)
 {
 	return -ENODATA;
+}
+
+static inline void apple_sleep_set_radio_wake_relay(bool relayed)
+{
+}
+
+static inline bool apple_sleep_radio_wake_relayed(void)
+{
+	return false;
 }
 
 static inline void apple_sleep_debug_link_cut_wake(unsigned int irq)
