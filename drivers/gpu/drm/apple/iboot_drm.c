@@ -430,7 +430,9 @@ iboot_connector_detect(struct drm_connector *connector, bool force)
 				iboot_cancel_swap_locked(ib);
 				if (t8152_dptx_disconnect(disp, 0))
 					dev_err(dcp->dev, "DPTX release failed\n");
-				pwret = ibootep_set_power(dcp, false);
+				pwret = dcp_iboot_wait_audio_dma_idle(dcp);
+				if (!pwret)
+					pwret = ibootep_set_power(dcp, false);
 				if (!pwret || !hpd) {
 					int deact;
 
@@ -1022,7 +1024,9 @@ static void iboot_crtc_atomic_disable(struct drm_crtc *crtc,
 	ib->enabled = false;
 	iboot_cancel_swap_locked(ib);
 	if (ib->powered) {
-		ret = ibootep_set_power(ib->dcp, false);
+		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
+		if (!ret)
+			ret = ibootep_set_power(ib->dcp, false);
 		if (ret) {
 			dev_err(ib->dcp->dev, "set_power off failed: %d\n", ret);
 		} else {
@@ -1125,6 +1129,8 @@ static int iboot_relink_release_hw(struct dcp_iboot *ib)
 		return hook(ib);
 #endif
 	ret = t8152_dptx_disconnect(disp, 0);
+	if (!ret)
+		ret = dcp_iboot_wait_audio_dma_idle(ib->dcp);
 	if (!ret)
 		ret = ibootep_set_power(ib->dcp, false);
 	if (!ret) {
@@ -1330,6 +1336,7 @@ struct iboot_test_ctx {
 	int check_ret;
 	int get_modes_ret;
 	const struct drm_edid *seen_edid;
+	u8 seen_edid_product_lo;
 	bool saw_edid_while_locked;
 	bool probe_work_init;
 };
@@ -1549,7 +1556,10 @@ static int iboot_test_capture_edid(struct drm_connector *connector,
 	struct iboot_test_ctx *tctx = READ_ONCE(iboot_test_active);
 
 	if (tctx) {
+		const struct edid *raw = drm_edid_raw(edid);
+
 		tctx->seen_edid = edid;
+		tctx->seen_edid_product_lo = raw ? ((const u8 *)raw)[10] : 0;
 		tctx->saw_edid_while_locked = mutex_is_locked(&tctx->ib->lock);
 	}
 	return 0;
@@ -1566,7 +1576,7 @@ static void iboot_test_get_modes_worker(struct work_struct *work)
 	complete(&tctx->probe_done);
 }
 
-static void iboot_test_build_valid_edid(u8 edid[EDID_LENGTH])
+static void iboot_test_build_valid_edid(u8 edid[EDID_LENGTH], u8 product_lo)
 {
 	u8 sum = 0;
 
@@ -1579,6 +1589,7 @@ static void iboot_test_build_valid_edid(u8 edid[EDID_LENGTH])
 	edid[5] = 0xff;
 	edid[6] = 0xff;
 	edid[7] = 0x00;
+	edid[10] = product_lo;
 	edid[18] = 0x01; /* EDID 1.3 */
 	edid[19] = 0x03;
 	for (unsigned int i = 0; i < EDID_LENGTH - 1; i++)
@@ -1681,9 +1692,10 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 	 * 3. iboot_connector_get_modes() must snapshot ib->edid under ib->lock
 	 * so concurrent dcp_iboot_update_edid() cannot free ib->edid in use.
 	 */
-	iboot_test_build_valid_edid(raw_edid);
+	iboot_test_build_valid_edid(raw_edid, 0x11);
 	old_edid = drm_edid_alloc(raw_edid, sizeof(raw_edid));
 	KUNIT_ASSERT_NOT_NULL(test, old_edid);
+	iboot_test_build_valid_edid(raw_edid, 0x22);
 	new_edid = drm_edid_alloc(raw_edid, sizeof(raw_edid));
 	if (!new_edid) {
 		drm_edid_free(old_edid);
@@ -1718,7 +1730,12 @@ static void iboot_test_connector_and_crtc_locking(struct kunit *test)
 	flush_work(&tctx->probe_work);
 
 	KUNIT_EXPECT_FALSE(test, tctx->saw_edid_while_locked);
-	KUNIT_EXPECT_PTR_NE(test, tctx->seen_edid, old_edid);
+	/*
+	 * Verify the captured EDID came from new_edid by content rather than
+	 * comparing against freed old_edid, whose SLUB slot drm_edid_dup()
+	 * may immediately reuse.
+	 */
+	KUNIT_EXPECT_EQ(test, tctx->seen_edid_product_lo, 0x22);
 	KUNIT_EXPECT_PTR_NE(test, tctx->seen_edid, new_edid);
 	KUNIT_EXPECT_NOT_NULL(test, tctx->seen_edid);
 
