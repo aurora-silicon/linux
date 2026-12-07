@@ -159,6 +159,8 @@ struct nvkm_ram {
 	struct nvkm_ram_data former;
 	struct nvkm_ram_data xition;
 	struct nvkm_ram_data target;
+
+	struct gp100_ram_idle *gp100_idle;
 };
 
 int nvkm_ram_wrap(struct nvkm_device *, u64 addr, u64 size, struct nvkm_memory **);

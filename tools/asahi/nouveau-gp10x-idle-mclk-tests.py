@@ -105,9 +105,11 @@ static void usleep_range(unsigned int a, unsigned int b) { (void)a; (void)b; }
 struct nvkm_subdev { struct nvkm_device *device; };
 struct nvkm_fb { struct nvkm_subdev subdev; };
 struct nvkm_ram_func { int dummy; };
+struct gp100_ram_idle;
 struct nvkm_ram {
 	const struct nvkm_ram_func *func;
 	struct nvkm_fb *fb;
+	struct gp100_ram_idle *gp100_idle;
 };
 
 struct gp100_ram_vbios_cfg { u8 bank; };
@@ -117,9 +119,7 @@ struct gp100_ram_saved {
 	u32 r200, coeff, ssd0, ssd1, drampll_reg, trim_alt;
 };
 
-#define gp100_ram(p) container_of((p), struct gp100_ram, base)
-struct gp100_ram {
-	struct nvkm_ram base;
+struct gp100_ram_idle {
 	struct mutex mclk_lock;
 	struct gp100_ram_saved saved;
 	struct gp100_ram_vbios_cfg boot_cfg;
@@ -134,8 +134,6 @@ struct gp100_ram {
 	bool idle_park_ready;
 	bool parked;
 };
-
-static const struct nvkm_ram_func gp100_ram_func = { .dummy = 1 };
 
 struct mock_hw {
 	u32 pmc_boot0;
@@ -335,11 +333,13 @@ static void test_park_unpark_transitions(void)
 {
 	struct nvkm_device dev;
 	struct nvkm_fb fb;
-	struct gp100_ram gr;
+	struct nvkm_ram ram;
+	struct gp100_ram_idle gr;
 	int dummy_disp = 1;
 
 	memset(&dev, 0, sizeof(dev));
 	memset(&fb, 0, sizeof(fb));
+	memset(&ram, 0, sizeof(ram));
 	memset(&gr, 0, sizeof(gr));
 
 	dev.disp = &dummy_disp;
@@ -348,8 +348,8 @@ static void test_park_unpark_transitions(void)
 	dev.hw.mclk_mhz = 3337;
 	fb.subdev.device = &dev;
 
-	gr.base.func = &gp100_ram_func;
-	gr.base.fb = &fb;
+	ram.fb = &fb;
+	ram.gp100_idle = &gr;
 	gr.fbpa_mask = 0xff;
 	gr.boot_mhz = 403;
 	gr.high_mhz = 3337;
@@ -357,41 +357,41 @@ static void test_park_unpark_transitions(void)
 	gr.idle_park_ready = true;
 	gr.parked = false;
 
-	assert(gp100_ram_idle_park_supported(&gr.base) == true);
+	assert(gp100_ram_idle_park_supported(&ram) == true);
 
 	/* Active display MUST refuse idle park with -EBUSY and zero FB_PAUSE writes */
 	dev.hw.sor_arm[0] = 0x00000101;
-	assert(gp100_ram_set_idle_park(&gr.base, true) == -EBUSY);
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
 	assert(gr.parked == false);
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.sor_arm[0] = 0;
 
 	/* Headless park succeeds (3337 -> 403 MHz) */
-	assert(gp100_ram_set_idle_park(&gr.base, true) == 0);
+	assert(gp100_ram_set_idle_park(&ram, true) == 0);
 	assert(gr.parked == true);
 	assert(dev.hw.mclk_mhz == 403);
 	assert(dev.hw.fb_pause_sets == 1 && dev.hw.fb_pause_clrs == 1);
 	assert(dev.hw.refmpll_switches == 1);
 
 	/* Unpark succeeds (403 -> 3337 MHz) */
-	assert(gp100_ram_set_idle_park(&gr.base, false) == 0);
+	assert(gp100_ram_set_idle_park(&ram, false) == 0);
 	assert(gr.parked == false);
 	assert(dev.hw.mclk_mhz == 3337);
 	assert(dev.hw.fb_pause_sets == 2 && dev.hw.fb_pause_clrs == 2);
 	assert(dev.hw.drampll_switches == 1);
 
 	/* Unpark failure rolls back cleanly and disables future idle park */
-	assert(gp100_ram_set_idle_park(&gr.base, true) == 0);
+	assert(gp100_ram_set_idle_park(&ram, true) == 0);
 	dev.hw.fail_next_switch = true;
-	assert(gp100_ram_set_idle_park(&gr.base, false) == -EIO);
-	assert(gp100_ram_idle_park_supported(&gr.base) == false);
+	assert(gp100_ram_set_idle_park(&ram, false) == -EIO);
+	assert(gp100_ram_idle_park_supported(&ram) == false);
 	assert(dev.hw.fb_pause_sets == dev.hw.fb_pause_clrs);
 
 	/* Lost GPU returns -ENODEV */
 	gr.idle_park_ready = true;
 	dev.hw.pmc_boot0 = 0xffffffff;
-	assert(gp100_ram_set_idle_park(&gr.base, false) == -ENODEV);
-	assert(gp100_ram_idle_park_supported(&gr.base) == false);
+	assert(gp100_ram_set_idle_park(&ram, false) == -ENODEV);
+	assert(gp100_ram_idle_park_supported(&ram) == false);
 }
 
 int main(void)

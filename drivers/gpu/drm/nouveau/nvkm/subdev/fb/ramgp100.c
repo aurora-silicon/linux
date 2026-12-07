@@ -183,9 +183,7 @@ struct gp100_ram_saved {
 	bool has_mem_vref;
 };
 
-#define gp100_ram(p) container_of((p), struct gp100_ram, base)
-struct gp100_ram {
-	struct nvkm_ram base;
+struct gp100_ram_idle {
 	struct mutex mclk_lock; /* serializes runtime idle MCLK park/unpark */
 	struct gp100_ram_saved saved;
 	struct gp100_ram_vbios_cfg boot_cfg;
@@ -200,8 +198,6 @@ struct gp100_ram {
 	bool idle_park_ready;
 	bool parked;
 };
-
-static const struct nvkm_ram_func gp100_ram_func;
 
 static bool
 gp100_ram_poll_mask(struct nvkm_device *device, u32 reg, u32 mask, u32 val,
@@ -1519,23 +1515,32 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	}
 
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
-	if (pll_ok && train_ok && ram->func == &gp100_ram_func) {
-		struct gp100_ram *gr = gp100_ram(ram);
+	if (pll_ok && train_ok) {
+		struct gp100_ram_idle *gr = ram->gp100_idle;
 
-		mutex_lock(&gr->mclk_lock);
-		gr->saved = s;
-		gr->boot_cfg = boot_cfg;
-		gr->high_cfg = cfg;
-		gr->rplan = rplan;
-		gr->dplan = dplan;
-		gr->fbpa_mask = fbpa_mask;
-		gr->boot_mhz = mclk_before;
-		gr->high_mhz = mclk_after;
-		gr->high_200 = final_200;
-		gr->use_drampll = cfg.use_drampll;
-		gr->parked = false;
-		gr->idle_park_ready = true;
-		mutex_unlock(&gr->mclk_lock);
+		if (!gr) {
+			gr = kzalloc_obj(*gr);
+			if (gr) {
+				mutex_init(&gr->mclk_lock);
+				ram->gp100_idle = gr;
+			}
+		}
+		if (gr) {
+			mutex_lock(&gr->mclk_lock);
+			gr->saved = s;
+			gr->boot_cfg = boot_cfg;
+			gr->high_cfg = cfg;
+			gr->rplan = rplan;
+			gr->dplan = dplan;
+			gr->fbpa_mask = fbpa_mask;
+			gr->boot_mhz = mclk_before;
+			gr->high_mhz = mclk_after;
+			gr->high_200 = final_200;
+			gr->use_drampll = cfg.use_drampll;
+			gr->parked = false;
+			gr->idle_park_ready = true;
+			mutex_unlock(&gr->mclk_lock);
+		}
 	}
 	if (cfg.use_drampll)
 		nvkm_info(subdev,
@@ -1594,13 +1599,13 @@ gp100_ram_display_active(struct nvkm_device *device)
 bool
 gp100_ram_idle_park_supported(struct nvkm_ram *ram)
 {
-	struct gp100_ram *gr;
+	struct gp100_ram_idle *gr;
 	bool ready;
 
-	if (!ram || ram->func != &gp100_ram_func)
+	if (!ram || !ram->gp100_idle)
 		return false;
 
-	gr = gp100_ram(ram);
+	gr = ram->gp100_idle;
 	mutex_lock(&gr->mclk_lock);
 	ready = gr->idle_park_ready;
 	mutex_unlock(&gr->mclk_lock);
@@ -1610,17 +1615,17 @@ gp100_ram_idle_park_supported(struct nvkm_ram *ram)
 int
 gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
 {
-	struct gp100_ram *gr;
+	struct gp100_ram_idle *gr;
 	struct nvkm_subdev *subdev;
 	struct nvkm_device *device;
 	bool pll_ok = false, train_ok = false, resumed;
 	u32 final_200;
 	int ret = 0;
 
-	if (!ram || ram->func != &gp100_ram_func)
+	if (!ram || !ram->gp100_idle)
 		return 0;
 
-	gr = gp100_ram(ram);
+	gr = ram->gp100_idle;
 	subdev = &ram->fb->subdev;
 	device = subdev->device;
 
@@ -1855,25 +1860,36 @@ gp100_ram_probe_fbpa(struct nvkm_device *device, int fbpa)
 	return nvkm_rd32(device, 0x90020c + (fbpa * 0x4000));
 }
 
+void *
+gp100_ram_dtor(struct nvkm_ram *ram)
+{
+	if (ram->gp100_idle) {
+		mutex_destroy(&ram->gp100_idle->mclk_lock);
+		kfree(ram->gp100_idle);
+		ram->gp100_idle = NULL;
+	}
+	return ram;
+}
+
 static const struct nvkm_ram_func
-gp100_ram_func = {
+gp100_ram = {
 	.upper = 0x1000000000ULL,
 	.probe_fbp = gm107_ram_probe_fbp,
 	.probe_fbp_amount = gm200_ram_probe_fbp_amount,
 	.probe_fbpa_amount = gp100_ram_probe_fbpa,
+	.dtor = gp100_ram_dtor,
 	.init = gp100_ram_init,
 };
 
 int
 gp100_ram_new(struct nvkm_fb *fb, struct nvkm_ram **pram)
 {
-	struct gp100_ram *ram;
+	struct nvkm_ram *ram;
 
 	ram = kzalloc_obj(*ram);
 	if (!ram)
 		return -ENOMEM;
 
-	mutex_init(&ram->mclk_lock);
-	*pram = &ram->base;
-	return gf100_ram_ctor(&gp100_ram_func, fb, &ram->base);
+	*pram = ram;
+	return gf100_ram_ctor(&gp100_ram, fb, ram);
 }
