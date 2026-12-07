@@ -102,6 +102,7 @@ static int dcp_v27_early_pmp_wait(struct apple_dcp *dcp);
 /* T6030 dcpext on the 27.2 image (dcp-t6030-ext272.inc) */
 static int dcp_ext272_init_native(struct apple_dcp *dcp);
 static void dcp_ext272_mark_running(struct apple_dcp *dcp);
+static void dcp_ext272_unbind_native(struct apple_dcp *dcp);
 static int dcp_ext272_probe(struct apple_dcp *dcp);
 static int dcp_ext272_suspend(struct apple_dcp *dcp);
 static int dcp_ext272_resume(struct apple_dcp *dcp);
@@ -601,6 +602,7 @@ static void dcp_release_rtkit(void *data)
 {
 	struct apple_dcp *dcp = data;
 
+	dcp_ext272_unbind_native(dcp);
 	if (dcp->retain_dma) {
 		WRITE_ONCE(dcp->quiescing, true);
 		apple_rtkit_free_retaining_buffers(dcp->rtk);
@@ -8653,6 +8655,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		return;
 	/* Before any return below: late firmware hotplugs must not queue the HDMI timeout. */
 	dcp_hdmi_off_hold_stop(dcp);
+	dcp_ext272_unbind_native(dcp);
 	/* The touch screen goes back to the whole panel (panel-notch.h). */
 	if (dcp->notch_rows)
 		apple_panel_notch_publish(0, 0);

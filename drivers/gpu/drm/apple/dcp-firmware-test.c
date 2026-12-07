@@ -1528,6 +1528,49 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 	}
 }
 
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+/*
+ * Unbinding a native T6030 27.2 external DCP releases dcp->rtk while the
+ * platform device stays registered. Tying ext272->running to bind lifetime
+ * and guarding suspend/resume on dcp->rtk/coproc_reg ensures PM callbacks
+ * never dereference a cleared RTKit handle.
+ */
+static void dcp_ext272_unbound_native_skips_pm(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	dcp->ext272 = x;
+
+	/* Native pipe: unbind clears running/stopped; idle-only keeps them. */
+	dcp->external = false;
+	dcp_ext272_mark_running(dcp);
+	KUNIT_EXPECT_TRUE(test, x->running);
+	x->stopped = true;
+	dcp_ext272_unbind_native(dcp);
+	KUNIT_EXPECT_FALSE(test, x->running);
+	KUNIT_EXPECT_FALSE(test, x->stopped);
+
+	/* Idle-only session owns RTKit for platform lifetime: unbind is a no-op. */
+	dcp->external = true;
+	dcp_ext272_mark_running(dcp);
+	dcp_ext272_unbind_native(dcp);
+	KUNIT_EXPECT_TRUE(test, x->running);
+
+	/* Absent RTKit/coproc skips suspend and resume without dereferencing rtk. */
+	dcp->external = false;
+	dcp->rtk = NULL;
+	dcp->coproc_reg = NULL;
+	x->running = true;
+	x->stopped = false;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	x->stopped = true;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(dcp), 0);
+}
+#endif
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -1545,6 +1588,9 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
+#endif
 	{}
 };
 

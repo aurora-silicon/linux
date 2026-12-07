@@ -394,8 +394,21 @@ static int dcp_ext272_init_native(struct apple_dcp *dcp)
 
 static void dcp_ext272_mark_running(struct apple_dcp *dcp)
 {
-	if (dcp->ext272)
+	if (dcp->ext272) {
 		dcp->ext272->running = true;
+		dcp->ext272->stopped = false;
+		dcp->ext272->cold = false;
+	}
+}
+
+static void dcp_ext272_unbind_native(struct apple_dcp *dcp)
+{
+	struct dcp_ext272 *x = dcp->ext272;
+
+	if (!x || dcp->external)
+		return;
+	x->running = false;
+	x->stopped = false;
 }
 
 static int dcp_ext272_probe(struct apple_dcp *dcp)
@@ -522,8 +535,10 @@ static void dcp_ext272_stop_cold(struct apple_dcp *dcp)
 {
 	struct dcp_ext272 *x = dcp->ext272;
 
-	apple_rtkit_mailbox_off(dcp->rtk);
-	dcp_ext272_drain(dcp);
+	if (!IS_ERR_OR_NULL(dcp->rtk)) {
+		apple_rtkit_mailbox_off(dcp->rtk);
+		dcp_ext272_drain(dcp);
+	}
 	dcp_s2r_cpu_stop(dcp);
 	x->stopped = true;
 	x->cold = true;
@@ -538,8 +553,8 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 	bool idle;
 	int ret = 0;
 
-	/* Never started, or left stopped by a resume that failed: as it is. */
-	if (!x->running || x->stopped)
+	/* Never started, unbound, or left stopped by a resume that failed: as it is. */
+	if (!x->running || x->stopped || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
 		return 0;
 	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	if (!pm_suspend_via_firmware() || !READ_ONCE(ext272_stop)) {
@@ -641,7 +656,7 @@ static int dcp_ext272_resume(struct apple_dcp *dcp)
 	const char *step;
 	int ret = 0;
 
-	if (!x->running || !x->stopped)
+	if (!x->running || !x->stopped || IS_ERR_OR_NULL(dcp->rtk) || !dcp->coproc_reg)
 		return 0;
 	control = dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL;
 	step = "power-on";
@@ -720,6 +735,7 @@ lost:
 #else
 static int dcp_ext272_init_native(struct apple_dcp *dcp) { return 0; }
 static void dcp_ext272_mark_running(struct apple_dcp *dcp) {}
+static void dcp_ext272_unbind_native(struct apple_dcp *dcp) {}
 static int dcp_ext272_probe(struct apple_dcp *dcp)
 {
 	dev_err(dcp->dev, "TEST ext272: needs CONFIG_APPLE_SOC_SLEEP\n");
