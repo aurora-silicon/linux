@@ -1315,6 +1315,19 @@
 			status = "okay";
 		};
 	};
+
+	/*
+	 * ADT aop-gpio (77 pins). Used by USB4 LSTX lines (19, 21, 25) and
+	 * HDMI HPD; its interrupts belong to the AOP.
+	 */
+	pinctrl_aop: pinctrl@310824000 {
+		compatible = "apple,t8152-pinctrl", "apple,t8103-pinctrl";
+		reg = <0x3 0x10824000 0x0 0x4000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_aop 0 0 77>;
+		apple,npins = <77>;
+	};
 };
 
 /*
@@ -1354,5 +1367,7 @@
 	apple,pmp = <&pmp>;
 	apple,pmp-voter = <0>;
 };
+
+#include "t8152-j873-usb4.dtsi"
 
 /* Unexposed chassis port instances remain described and disabled. */
