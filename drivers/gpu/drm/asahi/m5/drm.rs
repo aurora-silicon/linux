@@ -152,6 +152,8 @@ impl gpu::Gpu for M5DrmGpu {
         params.gpu_hal_generation = 300;
         // One hardware command per submission.
         params.max_commands_per_submission = 1;
+        // Its user VMs have idle reclaim (`new_user_vm()`, `Vm::with_status()`).
+        params.features |= crate::mmu::idle_vm_reclaim_feature();
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
@@ -188,7 +190,7 @@ impl gpu::Gpu for M5DrmGpu {
 struct M5SubmissionFence;
 #[vtable]
 impl FenceOps for M5SubmissionFence {
-    fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr { c_str!("asahi") }
+    fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr { c_str!("aurora") }
     fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr { c_str!("m5-submit") }
 }
 
@@ -196,7 +198,7 @@ impl FenceOps for M5SubmissionFence {
 /// allocation failure after userspace has already supplied its wait targets.
 struct OutputPublication {
     fence: UserFence<M5SubmissionFence>,
-    syncs: KVec<file::SyncItem>,
+    syncs: KVVec<file::SyncItem>,
     input_count: usize,
     result: Result,
 }
@@ -237,7 +239,7 @@ struct M5Queue {
 
 impl queue::Queue for M5Queue {
     fn submit(&mut self, _reg_data: &AsahiRegData<'_>, _submission_id: u64,
-        syncs: KVec<file::SyncItem>,
+        syncs: KVVec<file::SyncItem>,
         in_sync_count: usize, cmdbuf_raw: &[u8],
         _objects: Pin<&xarray::XArray<KBox<file::Object>>>) -> Result {
         if in_sync_count > syncs.len() { return Err(EINVAL); }

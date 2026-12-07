@@ -562,13 +562,13 @@ fn install(outputs: impl Iterator<Item = SyncItem>, fence: &Fence) {
 /// contract of `tracked_submission`). Cumulative output bundles reuse the shared
 /// `g17::sync_output::SignalBundle` scope chain.
 pub(crate) struct Syncs {
-    syncs: KVec<SyncItem>,
+    syncs: KVVec<SyncItem>,
     input_count: usize,
     cumulative: Option<crate::g17::sync_output::SignalBundle>,
 }
 
 impl Syncs {
-    pub(crate) fn new(mut syncs: KVec<SyncItem>, input_count: usize) -> Self {
+    pub(crate) fn new(mut syncs: KVVec<SyncItem>, input_count: usize) -> Self {
         let cumulative = syncs.iter_mut().find_map(|sync| sync.cumulative.take());
         Self {
             syncs,
@@ -608,5 +608,21 @@ impl Syncs {
         if first < self.syncs.len() {
             install(self.syncs.drain(first..), &timeline.refused(error));
         }
+    }
+}
+
+/// Whether a submission's outputs stay untouched: nothing of it was published, and it was
+/// refused for memory (ENOMEM) or GPU capacity (ENOSPC)
+/// (`DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED`).
+pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
+    !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
+}
+
+/// The result a submission returns. ENOMEM and ENOSPC promise that nothing changed, so the same
+/// failures after its outputs were published are returned as EIO: the outputs carry the failure.
+pub(crate) fn submit_result(published: bool, result: Result) -> Result {
+    match result {
+        Err(error) if published && (error == ENOMEM || error == ENOSPC) => Err(EIO),
+        result => result,
     }
 }
