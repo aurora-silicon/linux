@@ -3,6 +3,7 @@
 #include <linux/dma-fence.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
+#include <linux/preempt.h>
 #include <linux/processor.h>
 #include <linux/refcount.h>
 #include <linux/sched.h>
@@ -276,8 +277,8 @@ static void asahi_g17_rt_sub_fence_cb(struct dma_fence *fence, struct dma_fence_
 	bool queued_inline = false;
 
 	atomic_set_release(&sub->cb_done, 1);
-	if (READ_ONCE(rt_inline_depth) > 0 && current == rt_inline_owner &&
-	    !READ_ONCE(sub->stopping)) {
+	if (in_task() && READ_ONCE(rt_inline_depth) > 0 &&
+	    current == rt_inline_owner && !READ_ONCE(sub->stopping)) {
 		int i;
 
 		for (i = 0; i < rt_inline_count; i++) {

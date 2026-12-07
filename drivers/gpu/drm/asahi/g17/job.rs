@@ -715,7 +715,7 @@ struct RtQueue<B: Backend> {
     active: KVVec<Option<ActiveJob<B>>>,
     active_head: usize,
     active_live: usize,
-    wdog_busy: bool,
+    wdog_slot: Option<usize>,
     wdog_fence: Option<Fence>,
     credits: usize,
 }
@@ -733,10 +733,13 @@ impl<B: Backend> RtQueue<B> {
                 }
             }
         }
-        while self.active_head < self.active.len() && self.active[self.active_head].is_none() {
+        while self.active_head < self.active.len()
+            && self.wdog_slot != Some(self.active_head)
+            && self.active[self.active_head].is_none()
+        {
             self.active_head += 1;
         }
-        if self.active_head >= self.active.len() && !self.wdog_busy {
+        if self.active_head >= self.active.len() && self.wdog_slot.is_none() {
             self.active.clear();
             self.active_head = 0;
         }
@@ -819,7 +822,7 @@ impl<B: Backend> RtInner<B> {
         let (slot_idx, mut head) = {
             let mut q = self.queue.lock();
             q.reap_completed(&mut reaped);
-            if q.wdog_busy {
+            if q.wdog_slot.is_some() {
                 return;
             }
             let active_head = q.active_head;
@@ -860,7 +863,7 @@ impl<B: Backend> RtInner<B> {
                 return;
             };
             let job = q.active[idx].take().unwrap();
-            q.wdog_busy = true;
+            q.wdog_slot = Some(idx);
             q.wdog_fence = Some(job.fence.clone());
             (idx, job)
         };
@@ -875,7 +878,7 @@ impl<B: Backend> RtInner<B> {
 
         let (next_delay_ms, wake_sub, drop_head) = {
             let mut q = self.queue.lock();
-            q.wdog_busy = false;
+            q.wdog_slot = None;
             q.wdog_fence = None;
             let now_after = super::now_ns();
             let drop_head = if done_now {
@@ -891,6 +894,7 @@ impl<B: Backend> RtInner<B> {
             } else {
                 head.deadline_ns = now_after.saturating_add(timeout_ns);
                 q.active[slot_idx] = Some(head);
+                q.active_head = q.active_head.min(slot_idx);
                 None
             };
             let mut next_ms = None;
@@ -1139,7 +1143,7 @@ impl<B: Backend> RtScheduler<B> {
                         active,
                         active_head: 0,
                         active_live: 0,
-                        wdog_busy: false,
+                        wdog_slot: None,
                         wdog_fence: None,
                         credits,
                     },
@@ -1197,7 +1201,7 @@ impl<B: Backend> Drop for RtScheduler<B> {
             q.head = 0;
             q.active_head = 0;
             q.active_live = 0;
-            q.wdog_busy = false;
+            q.wdog_slot = None;
             q.wdog_fence = None;
             (pending, active)
         };
