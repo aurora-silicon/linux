@@ -59,7 +59,12 @@
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
 
-#define GP100_FBPA_MAX_PARTS		8
+#define GP100_PTOP_SCAL_NUM_FBPS	0x022438
+#define GP100_PTOP_SCAL_NUM_FBPAS_PER_FBP 0x022458
+#define GP100_FUSE_OPT_FBP_DISABLE	0x021d38
+#define GP100_FUSE_OPT_FBPA_DISABLE	0x021c14
+
+#define GP100_FBPA_MAX_PARTS		16
 #define GP100_FBPA_STRIDE		0x4000
 #define GP100_FBPA_TRAIN_CMD_LOW	0x800a0000U
 #define GP100_FBPA_TRAIN_CMD_QUSE_RW	0xa40e0000U
@@ -749,6 +754,37 @@ gp100_ram_write_timings(struct nvkm_device *device,
 	nvkm_mask(device, 0x9a0224, 0x001f0000, cfg->t30_f8 << 16);
 }
 
+static u32
+gp100_ram_active_fbpa_mask(struct nvkm_device *device)
+{
+	u32 fbps = nvkm_rd32(device, GP100_PTOP_SCAL_NUM_FBPS);
+	u32 fbpas = nvkm_rd32(device, GP100_PTOP_SCAL_NUM_FBPAS_PER_FBP);
+	u32 fbpo = nvkm_rd32(device, GP100_FUSE_OPT_FBP_DISABLE);
+	u32 fbpao = nvkm_rd32(device, GP100_FUSE_OPT_FBPA_DISABLE);
+	u32 mask = 0;
+	u32 fbp, k;
+
+	if (!fbps || !fbpas || fbps > GP100_FBPA_MAX_PARTS ||
+	    fbpas > GP100_FBPA_MAX_PARTS ||
+	    fbps > GP100_FBPA_MAX_PARTS / fbpas)
+		return 0;
+	if (fbpo == 0xffffffffU || fbpao == 0xffffffffU)
+		return 0;
+
+	for (fbp = 0; fbp < fbps; fbp++) {
+		if (fbpo & BIT(fbp))
+			continue;
+		for (k = 0; k < fbpas; k++) {
+			u32 fbpa = fbp * fbpas + k;
+
+			if (!(fbpao & BIT(fbpa)))
+				mask |= BIT(fbpa);
+		}
+	}
+
+	return mask;
+}
+
 static bool
 gp100_ram_train_partitions(struct nvkm_device *device, u32 fbpa_mask, u32 cmd)
 {
@@ -1255,14 +1291,14 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	struct gp100_drampll_plan dplan = {};
 	struct gp100_ram_vbios_cfg cfg, boot_cfg;
 	struct gp100_ram_saved s = {};
-	u32 fbpa_mask = 0;
+	u32 fbpa_mask;
 	u32 mclk_before, mclk_after, target_mhz, target_out_mhz;
 	u32 final_200;
 	bool has_drampll;
 	bool pll_ok = false, train_ok = false;
 	bool rb_pll_ok = false, rb_train_ok = false;
 	bool resumed;
-	int i, ret;
+	int ret;
 
 	if (device->chipset < 0x132 || device->chipset > 0x138)
 		return 0;
@@ -1313,12 +1349,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 		return 0;
 	}
 
-	for (i = 0; i < GP100_FBPA_MAX_PARTS; i++) {
-		u32 v = nvkm_rd32(device, 0x900200 + i * GP100_FBPA_STRIDE);
-
-		if ((v & 0xfff00000) != 0xbad00000)
-			fbpa_mask |= BIT(i);
-	}
+	fbpa_mask = gp100_ram_active_fbpa_mask(device);
 	if (!fbpa_mask)
 		return 0;
 

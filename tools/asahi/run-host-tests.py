@@ -151,6 +151,8 @@ ASAHI_TESTS = {
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'hardware-defaults-tests.py': [([], PASS)],
     'j613-mtp-s2idle-tests.py': [([], PASS)],
+    'legacy-probe-compat-tests.py': [([], PASS)]
+        + mutations('--mutation', ('start-cpu-before-select', 'accept-g14x-27-2'), []),
     'legacy-wq-prepub-abort-tests.py': [([], PASS)]
         + mutations('--mutation', ('old-job-drop-rollback',
                                    'old-submission-drop-last-submitted',
@@ -977,6 +979,11 @@ ASAHI_TESTS = {
     't6030-wiring-tests.py': [(out(), PASS), (out() + ['--old-classifier', 'tb'], PASS),
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
+    # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
+    't6041-sleep-apcie-auto-tests.py': [([], PASS),
+                                        (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]
+        + mutations('--mutation', ('no-save-wake', 'no-clk-wake', 'no-clear-poll',
+                                   'wrong-order', 'wake-gp-order'), []),
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],

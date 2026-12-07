@@ -296,6 +296,43 @@ static void backlight_suspend_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 400U);
 }
 
+static void backlight_m4_resume_dpms_order_test(struct kunit *test)
+{
+	struct dcp_backlight_state state;
+	struct dcp_backlight_present present;
+
+	/*
+	 * Without BL_CORE_SUSPENDRESUME (M4), DRM DPMS owns blank/unblank
+	 * across system sleep so swap #1 on resume immediately carries the
+	 * restored nits without waiting for apple-panel-bl to resume.
+	 */
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, false, 0, true, 160), 0);
+	dcp_bl_jump(&state);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 160U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 350, false, false), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 350U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	/* System sleep: DRM calls dcp_poweroff -> dpms(false), never suspended=true. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, false), 0);
+	KUNIT_EXPECT_FALSE(test, state.suspended);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 0U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+
+	/* System resume: DRM calls dcp_poweron -> dpms(true); swap #1 lights panel. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_dpms(&state, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 350U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_complete(&state, present.sequence, true));
+	KUNIT_EXPECT_EQ(test, state.actual, 350U);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+}
+
 static void backlight_surface_and_busy_test(struct kunit *test)
 {
 	struct dcp_backlight_state state;
@@ -1075,6 +1112,7 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_dpms_cycles_test),
 	KUNIT_CASE(backlight_blanked_target_test),
 	KUNIT_CASE(backlight_suspend_test),
+	KUNIT_CASE(backlight_m4_resume_dpms_order_test),
 	KUNIT_CASE(backlight_surface_and_busy_test),
 	KUNIT_CASE(backlight_reject_test),
 	KUNIT_CASE(backlight_inflight_dpms_test),
