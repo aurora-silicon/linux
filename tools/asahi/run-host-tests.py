@@ -980,7 +980,8 @@ ASAHI_TESTS = {
     # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
     't6041-sleep-apcie-auto-tests.py': [([], PASS),
                                         (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]
-        + mutations('--mutation', ('no-save-wake', 'no-clk-wake', 'wrong-order'), []),
+        + mutations('--mutation', ('no-save-wake', 'no-clk-wake', 'no-clear-poll',
+                                   'wrong-order', 'wake-gp-order'), []),
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],

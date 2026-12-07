@@ -103,6 +103,7 @@ struct t6041_sleep {
 	u32 gp_perst_pre[T6041_GP_PORTS];
 	unsigned int gp_up;
 	bool gp_saved;
+	unsigned int apcie_wake_late;
 	unsigned int gp_stop_late;
 	u64 cntkctl;
 	u64 siq_cfg;
@@ -122,6 +123,9 @@ struct t6041_sleep {
 
 static u32 ps_apcie_regs[T6041_APCIE_PS_COUNT];
 static unsigned int ps_apcie_writes[T6041_APCIE_PS_COUNT];
+static unsigned int ps_apcie_pending[T6041_APCIE_PS_COUNT];
+static u32 ps_apcie_pending_actual[T6041_APCIE_PS_COUNT];
+static bool ps_apcie_stuck[T6041_APCIE_PS_COUNT];
 static u32 ps_spmi_a0_reg;
 static u32 gp_phy_regs[2];
 static u32 gp_port_regs[2][0x900 / 4];
@@ -200,8 +204,16 @@ static void update_port_ready(int p)
 
 static u32 readl(const void __iomem *addr)
 {
+	int idx = find_ps_apcie_idx(addr);
 	int p;
 	bool is_phy;
+
+	if (idx >= 0 && ps_apcie_pending[idx] > 0) {
+		ps_apcie_pending[idx]--;
+		if (ps_apcie_pending[idx] == 0)
+			ps_apcie_regs[idx] = (ps_apcie_regs[idx] & ~PS_ACTUAL) |
+					     FIELD_PREP(PS_ACTUAL, ps_apcie_pending_actual[idx]);
+	}
 
 	if (addr_in_gp_block(addr, &p, &is_phy)) {
 		assert(FIELD_GET(PS_ACTUAL, ps_apcie_regs[T6041_APCIE_GP]) == 0xf);
@@ -221,9 +233,16 @@ static void writel(u32 val, void __iomem *addr)
 		u32 actual = FIELD_GET(PS_ACTUAL, ps_apcie_regs[idx]);
 
 		ps_apcie_writes[idx]++;
-		if (!(val & PS_AUTO_ENABLE)) {
-			if (target == 0 || (target == 0xf && apcie_parents_active(idx)))
-				actual = target;
+		ps_apcie_pending[idx] = 0;
+		if (!(val & PS_AUTO_ENABLE) && !ps_apcie_stuck[idx]) {
+			if (target == 0) {
+				actual = 0;
+			} else if (target == 0xf && apcie_parents_active(idx)) {
+				if (actual != target) {
+					ps_apcie_pending[idx] = 2;
+					ps_apcie_pending_actual[idx] = target;
+				}
+			}
 		}
 		ps_apcie_regs[idx] = (val & ~PS_ACTUAL) | FIELD_PREP(PS_ACTUAL, actual);
 		return;
@@ -289,6 +308,9 @@ static void init_sleep(struct t6041_sleep *s)
 	memset(s, 0, sizeof(*s));
 	memset(ps_apcie_regs, 0, sizeof(ps_apcie_regs));
 	memset(ps_apcie_writes, 0, sizeof(ps_apcie_writes));
+	memset(ps_apcie_pending, 0, sizeof(ps_apcie_pending));
+	memset(ps_apcie_pending_actual, 0, sizeof(ps_apcie_pending_actual));
+	memset(ps_apcie_stuck, 0, sizeof(ps_apcie_stuck));
 	memset(gp_phy_regs, 0, sizeof(gp_phy_regs));
 	memset(gp_port_regs, 0, sizeof(gp_port_regs));
 	memset(gpio_regs, 0, sizeof(gpio_regs));
@@ -371,6 +393,7 @@ static void test_sleep2_clkgated_sys_gp(void)
 	assert(FIELD_GET(PS_ACTUAL, ps_apcie_regs[T6041_APCIE_PHY_SW]) == 0xf);
 	assert(!(ps_apcie_regs[T6041_APCIE_PHY_SW] & PS_AUTO_ENABLE));
 
+	assert(s.apcie_wake_late == 0);
 	assert(s.gp_saved);
 	assert(s.gp_up == 0x3);
 	assert(s.gp_app_pre[0] == APCIE_PORT_APPCLK_EN);
@@ -389,8 +412,9 @@ static void test_sleep2_clkgated_sys_gp(void)
 }
 
 /*
- * Case 2: wake-side t6041_gp_pcie_clk() when apcie_sys_gp is auto-clock-gated
- * (e.g. if t6041_ps_restore() restored auto-PM without t6041_apcie_raise()).
+ * Case 2: wake-side t6041_gp_pcie_clk() when both apcie_gp and apcie_sys_gp
+ * are auto-clock-gated (e.g. if t6041_ps_restore() restored auto-PM without
+ * t6041_apcie_raise()), exercising parent-before-child wake on wake.
  */
 static void test_wake_clkgated_sys_gp(void)
 {
@@ -412,12 +436,15 @@ static void test_wake_clkgated_sys_gp(void)
 		gp_port_regs[p][APCIE_PORT_STATUS / 4] = 0;
 	}
 
-	ps_apcie_regs[T6041_APCIE_GP] = 0x000002ff;
+	ps_apcie_regs[T6041_APCIE_GP] = 0x1f00024f;
 	ps_apcie_regs[T6041_APCIE_SYS_GP] = 0x1f00034f;
 
 	late = t6041_gp_pcie_clk(&s);
 	assert(late == 0);
+	assert(FIELD_GET(PS_ACTUAL, ps_apcie_regs[T6041_APCIE_GP]) == 0xf);
+	assert(!(ps_apcie_regs[T6041_APCIE_GP] & PS_AUTO_ENABLE));
 	assert(FIELD_GET(PS_ACTUAL, ps_apcie_regs[T6041_APCIE_SYS_GP]) == 0xf);
+	assert(!(ps_apcie_regs[T6041_APCIE_SYS_GP] & PS_AUTO_ENABLE));
 	for (int p = 0; p < 2; p++) {
 		assert(gp_port_regs[p][APCIE_PORT_APPCLK / 4] & APCIE_PORT_APPCLK_EN);
 		assert(gp_port_regs[p][APCIE_PORT_PERST / 4] == BIT(0));
@@ -467,8 +494,40 @@ static void test_parent_before_child_wake(void)
 		assert(FIELD_GET(PS_ACTUAL, ps_apcie_regs[i]) == 0xf);
 		assert(!(ps_apcie_regs[i] & PS_AUTO_ENABLE));
 	}
+	assert(s.apcie_wake_late == 0);
 	assert(s.gp_saved);
 	assert(s.gp_up == 0x3);
+}
+
+/*
+ * Case 5: a domain that fails to reach ACTUAL=f within the poll budget must
+ * report its failure via apcie_wake_late on save and late on wake.
+ */
+static void test_wake_timeout_reported(void)
+{
+	struct t6041_sleep s;
+	unsigned int late;
+
+	init_sleep(&s);
+	setup_live_gp_ports();
+	ps_apcie_regs[T6041_APCIE_GP] = 0x000002ff;
+	ps_apcie_regs[T6041_APCIE_SYS_GP] = 0x1f00034f;
+	ps_apcie_stuck[T6041_APCIE_SYS_GP] = true;
+
+	t6041_save(&s);
+	assert(s.apcie_wake_late == BIT(T6041_APCIE_SYS_GP));
+	assert(!s.gp_saved);
+	assert(s.gp_up == 0);
+
+	init_sleep(&s);
+	s.gp_saved = true;
+	s.gp_up = 0x3;
+	ps_apcie_regs[T6041_APCIE_GP] = 0x000002ff;
+	ps_apcie_regs[T6041_APCIE_SYS_GP] = 0x1f00034f;
+	ps_apcie_stuck[T6041_APCIE_SYS_GP] = true;
+
+	late = t6041_gp_pcie_clk(&s);
+	assert(late == 0x3);
 }
 
 int main(void)
@@ -477,6 +536,7 @@ int main(void)
 	test_wake_clkgated_sys_gp();
 	test_off_domains_untouched();
 	test_parent_before_child_wake();
-	printf("PASS: t6041-sleep APCIe auto-PM wake tests (4/4)\n");
+	test_wake_timeout_reported();
+	printf("PASS: t6041-sleep APCIe auto-PM wake tests (5/5)\n");
 	return 0;
 }

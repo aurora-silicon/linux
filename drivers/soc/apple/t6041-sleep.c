@@ -263,6 +263,7 @@ struct t6041_sleep {
 	u32 cpm_off_late;
 	unsigned int spmi_late;
 	unsigned int ps_late;
+	unsigned int apcie_wake_late;
 	unsigned int gp_stop_late;
 	unsigned int gp_late;
 	/* Saved as the commit starts, put back by t6041_sleep_return(). */
@@ -724,17 +725,18 @@ static void t6041_ave_off(struct t6041_sleep *s)
 
 static void t6041_save(struct t6041_sleep *s);
 
-static void t6041_ps_clear_auto(void __iomem *reg)
+static int t6041_ps_clear_auto(void __iomem *reg)
 {
 	u32 val = readl(reg);
 	u32 target = FIELD_GET(PS_TARGET, val);
 
 	if (!(val & PS_AUTO_ENABLE))
-		return;
+		return 0;
 	val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
 	writel(val, reg);
 	if (target)
-		t6041_poll_until_us(reg, val, FIELD_GET(PS_ACTUAL, val) == target, 5000);
+		return t6041_poll_until_us(reg, val, FIELD_GET(PS_ACTUAL, val) == target, 5000);
+	return 0;
 }
 
 /*
@@ -753,7 +755,8 @@ static void t6041_apcie_wake_auto(struct t6041_sleep *s)
 
 		if (FIELD_GET(PS_TARGET, v) != 0xf || !(v & PS_AUTO_ENABLE))
 			continue;
-		t6041_ps_clear_auto(s->ps_apcie[i]);
+		if (t6041_ps_clear_auto(s->ps_apcie[i]))
+			s->apcie_wake_late |= BIT(i);
 	}
 }
 
@@ -1259,10 +1262,12 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 	u32 v;
 
 	if (s->gp_saved && s->gp_up) {
-		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf)
-			t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]);
-		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf)
-			t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]);
+		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
+		    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))
+			late |= s->gp_up;
+		if (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&
+		    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))
+			late |= s->gp_up;
 	}
 
 	for (i = 0; i < T6041_GP_PORTS; i++) {
@@ -1271,10 +1276,13 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 		u32 cfg = s->gp_phy_pre[i];
 		u32 app = s->gp_app_pre[i];
 
-		if (!s->gp_saved || !(s->gp_up & BIT(i)) ||
-		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) != 0xf ||
-		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) != 0xf)
+		if (!s->gp_saved || !(s->gp_up & BIT(i)))
 			continue;
+		if (FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) != 0xf ||
+		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) != 0xf) {
+			late |= BIT(i);
+			continue;
+		}
 		writel(readl(phy) | BIT(0), phy);
 		if (readl_poll_timeout_atomic(phy, v, v & BIT(2), 1, 50000))
 			late |= BIT(i);
@@ -1508,6 +1516,7 @@ static int t6041_sleep_enter(suspend_state_t state)
 	s->cpm_off_late = 0;
 	s->spmi_late = 0;
 	s->ps_late = 0;
+	s->apcie_wake_late = 0;
 	s->gp_stop_late = 0;
 	s->gp_late = 0;
 	/* macOS stops the PMP before its last steps; past this a refusal can't go back. */
@@ -1556,6 +1565,8 @@ static void t6041_sleep_end(void)
 		dev_dbg(s->dev, "%u power domains took more than 3 ms to come back\n", s->ps_late);
 	if (s->apcie_ret)
 		dev_warn(s->dev, "storage link raise timed out at step %d\n", s->apcie_ret);
+	if (s->apcie_wake_late)
+		dev_warn(s->dev, "APCIe auto-PM wake %#x timed out\n", s->apcie_wake_late);
 	if (s->gp_stop_late)
 		dev_warn(s->dev, "GP PCIe ports %#x stop timed out\n", s->gp_stop_late);
 	if (s->gp_late)

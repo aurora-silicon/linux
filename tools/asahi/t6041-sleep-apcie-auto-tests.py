@@ -20,16 +20,37 @@ MUTATIONS = {
     ),
     "no-clk-wake": (
         "\tif (s->gp_saved && s->gp_up) {\n"
-        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf)\n"
-        "\t\t\tt6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]);\n"
-        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf)\n"
-        "\t\t\tt6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]);\n"
+        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&\n"
+        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))\n"
+        "\t\t\tlate |= s->gp_up;\n"
+        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&\n"
+        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))\n"
+        "\t\t\tlate |= s->gp_up;\n"
         "\t}\n",
         "",
+    ),
+    "no-clear-poll": (
+        "\tif (target)\n"
+        "\t\treturn t6041_poll_until_us(reg, val, FIELD_GET(PS_ACTUAL, val) == target, 5000);\n",
+        "\t(void)target;\n",
     ),
     "wrong-order": (
         "\tfor (i = 0; i < T6041_APCIE_PS_COUNT; i++) {",
         "\tfor (i = T6041_APCIE_PS_COUNT; i-- > 0;) {",
+    ),
+    "wake-gp-order": (
+        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&\n"
+        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))\n"
+        "\t\t\tlate |= s->gp_up;\n"
+        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&\n"
+        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))\n"
+        "\t\t\tlate |= s->gp_up;\n",
+        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&\n"
+        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))\n"
+        "\t\t\tlate |= s->gp_up;\n"
+        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&\n"
+        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))\n"
+        "\t\t\tlate |= s->gp_up;\n",
     ),
 }
 
