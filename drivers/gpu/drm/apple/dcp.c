@@ -11531,6 +11531,14 @@ static int dcp_s2r_pmc_preflight(struct apple_dcp *dcp)
  */
 #define DCP_V27_EXT_WITHDRAW_MS	15000
 
+/*
+ * LAB (linux#4226, not for merge): skip the HPD-low call before the display release on a
+ * fixed (non-Type-C) external DCP. On the J473 HDMI DCP firmware 27.2 answers it after ~10 s.
+ */
+static bool lab_ext_skip_hpd_low;
+module_param(lab_ext_skip_hpd_low, bool, 0644);
+MODULE_PARM_DESC(lab_ext_skip_hpd_low, "LAB linux#4226: fixed external DCP sleep: no HPD low before the display release");
+
 static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
 {
 	struct apple_epic_service *service;
@@ -11545,11 +11553,17 @@ static int dcp_s2r_ext_withdraw_port(struct apple_dcp *dcp, u32 port)
 		service = dcp->dptxport[port].service;
 	}
 
+	if (READ_ONCE(lab_ext_skip_hpd_low) && !dcp_is_typec_output(dcp)) {
+		dev_info(dcp->dev, "LAB: DPTX port %u: HPD low skipped before sleep\n", port);
+		goto release;
+	}
 	hpd_ret = dptxport_set_hpd_timeout(service, false, hpd_ms);
 	if (hpd_ret)
 		dev_warn(dcp->dev,
 			 "DPTX port %u HPD low failed before sleep (%u ms): %d\n",
 			 port, hpd_ms, hpd_ret);
+
+release:
 
 	ret = dcp_dptx_disconnect(dcp, port);
 	if (ret)
