@@ -233,8 +233,8 @@ static void surfaces(void)
     assert(dcp_m4_swap_encode(bytes, sizeof(bytes), 1, &frame, true, 501) == -EINVAL);
     assert(!memcmp(bytes, unchanged, sizeof(bytes)));
     /* The panel profile bounds the level: every level its backlight offers encodes. */
-    const struct dcp_m4_profile *panels[] = {
-        &dcp_m4_profile_j713, &dcp_m4_profile_j715, &dcp_m4_profile_j604,
+    const struct dcp_m4_panel *panels[] = {
+        &dcp_m4_panel_j713, &dcp_m4_panel_j715, &dcp_m4_panel_j604,
     };
     for (unsigned i = 0; i < sizeof(panels) / sizeof(panels[0]); i++) {
         u8 level[0x1bd8];
@@ -243,13 +243,13 @@ static void surfaces(void)
             .width=panels[i]->panel_width, .height=panels[i]->panel_height,
             .stride=panels[i]->panel_width * 4, .format=DCP_M4_XRGB8888,
         };
-        dcp_m4_pf = panels[i];
+        dcp_m4_panel = panels[i];
         assert(!dcp_m4_swap_encode(level, sizeof(level), 1, &panel, true,
-                                   dcp_m4_pf->brightness_max));
+                                   dcp_m4_panel->brightness_max));
         assert(dcp_m4_swap_encode(level, sizeof(level), 1, &panel, true,
-                                  dcp_m4_pf->brightness_max + 1) == -EINVAL);
+                                  dcp_m4_panel->brightness_max + 1) == -EINVAL);
     }
-    dcp_m4_pf = &dcp_m4_profile_j713;
+    dcp_m4_panel = &dcp_m4_panel_j713;
     frame.dva++; assert(dcp_m4_frame_check(&frame) == -EINVAL); frame.dva--;
     frame.stride++; assert(dcp_m4_frame_check(&frame) == -EINVAL); frame.stride--;
     frame.backing_size=10240*1664-1; assert(dcp_m4_frame_check(&frame) == -EINVAL);
