@@ -1276,8 +1276,15 @@ static int tb_dp_bandwidth_alloc_mode_enable(struct tb_tunnel *tunnel)
 	for (granularity = 250; tmp / granularity > 255 && granularity <= 1000;
 	     granularity *= 2)
 		;
-	/* The host's own OS programs these adapters at 1 Gb/s. */
-	if (tb_port_dp_bw_held_ack(in))
+	/*
+	 * The host's own OS programs these adapters at 1 Gb/s. The M4
+	 * family's DPTX (TB_HOST_DP_SHARED_RATE) rounds its request to
+	 * 1 Gb/s too: at HBR2 x4 it asks 18000 Mb/s, above the 17500 a
+	 * 250 Mb/s granularity allows.
+	 */
+	if (tb_port_dp_bw_held_ack(in) ||
+	    (tb_port_is_apple_host_dpin(in) &&
+	     tb_host_dp_policy(in->sw->tb->nhi, TB_HOST_DP_SHARED_RATE)))
 		granularity = 1000;
 
 	tb_tunnel_dbg(tunnel, "granularity %d Mb/s\n", granularity);

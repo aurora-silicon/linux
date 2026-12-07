@@ -100,6 +100,7 @@ struct dcp_m4_abi {
 struct dcp_m4_panel {
 	u32 panel_width;
 	u32 panel_height;
+	u32 brightness_max;
 };
 static const struct dcp_m4_abi test_abi = {
 	.swap_size = 0x1000,
@@ -115,6 +116,7 @@ static const struct dcp_m4_abi test_abi = {
 static const struct dcp_m4_panel test_panel = {
 	.panel_width = 2560,
 	.panel_height = 1664,
+	.brightness_max = 500,
 };
 static const struct dcp_m4_abi *dcp_m4_abi = &test_abi;
 static const struct dcp_m4_panel *dcp_m4_panel = &test_panel;

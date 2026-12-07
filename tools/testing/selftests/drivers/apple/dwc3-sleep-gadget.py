@@ -107,7 +107,7 @@ struct dwc3_apple {
     bool sleep_deep, core_active, core_exit_pending, reset_pending, shutting_down, sleep_dead;
     bool sleep_role_pending, sleep_stopped, sleep_tunnel, sleep_in_place, sleep_restart, fixed_hub;
     bool host_only, dt_dis_u3_susphy, sleep_ddr, sleep_phy_pending, sleep_phy_wait, ss_retry;
-    bool sleep_gadget_off, sleep_syscore, sleep_hibernate;
+    bool sleep_gadget_off, sleep_syscore, sleep_t6050, ss_diag_only, sleep_hibernate;
     unsigned sleep_guid;
     struct work_struct sleep_tunnel_work, sleep_stop_work;
     struct delayed_work sleep_start_work, hub_check;
@@ -258,6 +258,10 @@ static int dwc3_apple_sleep_kept(struct dwc3_apple *a, bool *k)
 static bool s2idle_stop;
 static bool dwc3_apple_host_has_devices(struct dwc3_apple *a) { (void)a; return false; }
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { (void)a; return false; }
+#define APPLE_T6050_USB_SLEEP_RESULT 0
+static int dwc3_apple_t6050_sleep(struct dwc3_apple *a, int step) { (void)a; (void)step; return 0; }
+static bool dwc3_apple_t6050_prepare(struct dwc3_apple *a) { (void)a; return false; }
+static bool dwc3_apple_ss_seen(struct dwc3_apple *a) { (void)a; return false; }
 static int apple_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
 static int apple_t6040_atcphy_sleep_prepare(void *p) { (void)p; return -EOPNOTSUPP; }
 static void dwc3_apple_restart_begin(struct dwc3_apple *a) { (void)a; assert(0); }

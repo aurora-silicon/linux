@@ -321,7 +321,7 @@ const struct ane_fw_platform ane_h16_platform = {
 /*
  * M4: the H16 engine and firmware interface of the T6041, with one engine
  * (no aux-3 window), its own engine writes and firmware builds, ANE_SYS at
- * PMGR +0x570 and five DAPF records. The backend polls the F2H channels.
+ * PMGR +0x570 and five DAPF records.
  */
 #define ANE_T8132_PLATFORM						\
 	.h16_mmio = ane_h16_mmio_t6041,					\
@@ -333,7 +333,8 @@ const struct ane_fw_platform ane_h16_platform = {
 	.hwx_subtype = 7,						\
 	.task_generation = 17,						\
 	.interrupt_count = 2,						\
-	.irq_role = ANE_FW_IRQ_UNKNOWN,					\
+	/* T8132 IRQ 0 (AIC 629) drains F2H channels, as on T6041. */	\
+	.irq_role = ANE_FW_IRQ_CHANNELS,				\
 	.owner = ANE_FW_OWNER_AP,					\
 	.reg_names = ane_t8132_reg_names,				\
 	.reg_sizes = ane_t8132_reg_sizes,				\
@@ -342,6 +343,10 @@ const struct ane_fw_platform ane_h16_platform = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880020,						\
 	.doorbell = 0x1884000,						\
+	/* macOS J604 camera start: 0x501660000, value 1, spill DSID 0xe. */ \
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.power_words = ane_t8132_power_words,				\
@@ -512,6 +517,11 @@ static const struct ane_fw_bridge_op ane_t6050_xl_bridge_ops[] = {
 	.mailbox = 0x1608000,						\
 	.scratch = 0x1880028,						\
 	.doorbell = 0x1884000,						\
+	/* ADT dart-isp0 DAPF: 0x509660000..0x509660003. */		\
+	.peer_doorbell = 0x1660000,					\
+	.peer_doorbell_value = 0x1,					\
+	/* The camera spill DSID macOS grants on the J616s and T8142. */	\
+	.peer_spill_dsid = 0xe,						\
 	.irq_status = 0x188c000,					\
 	.irq_ack = 0x1890000,						\
 	.stream_mask = BIT(0),						\

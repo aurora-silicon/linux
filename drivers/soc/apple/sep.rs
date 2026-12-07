@@ -1076,6 +1076,9 @@ struct SepData {
     #[pin]
     fv_volumes: Mutex<KVec<fv::VolumeMap>>,
 
+    #[pin]
+    fv_unsettled: Mutex<KVec<fv::Unsettled>>,
+
     enrol_frames_accepted: Atomic<u32>,
 
     rng_shutdown: Atomic<bool>,
@@ -1443,6 +1446,7 @@ impl SepData {
                 rng <- new_mutex!(None),
                 machine_refkey <- new_mutex!(None),
                 fv_volumes <- new_mutex!(KVec::new()),
+                fv_unsettled <- new_mutex!(KVec::new()),
                 enrol_frames_accepted: Atomic::new(0),
                 rng_shutdown: Atomic::new(false),
                 rng_failures: Atomic::new(0),

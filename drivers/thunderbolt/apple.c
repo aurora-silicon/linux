@@ -369,6 +369,7 @@ static const struct apple_cio_hw apple_cio_t6040_hw = {
 	.sleep_removes_domains = true,
 	.restart_on_wake = true,
 	.phy_shared_with_dwc3 = true,
+	.host_tmu = true,
 	/* The T8132 (M4) DP IN flow; the PHY's AUSPLL is the pixel clock. */
 	.dp = &apple_dpin_m4,
 };
