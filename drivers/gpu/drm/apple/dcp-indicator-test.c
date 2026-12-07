@@ -27,12 +27,12 @@ static void indicator_confirmed_only_after_present(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
 	/* A present without the dot decides nothing. */
-	dcp_ind_present_done(&ind, false);
+	dcp_ind_present_done(&ind, (struct dcp_ind_presentation){});
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
-	dcp_ind_present_done(&ind, true);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 }
 
@@ -41,12 +41,12 @@ static void indicator_idle_ignores_presents(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
-	dcp_ind_present_done(&ind, true);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	dcp_ind_present_done(&ind, true);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	dcp_ind_present_done(&ind, ind.request);
 	dcp_ind_end(&ind);
-	dcp_ind_present_done(&ind, true);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
 }
 
@@ -55,12 +55,12 @@ static void indicator_single_owner(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	dcp_ind_present_done(&ind, true);
-	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind), -EBUSY);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), -EBUSY);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 	dcp_ind_end(&ind);
-	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 }
 
 /*
@@ -72,16 +72,16 @@ static void indicator_resumes_only_a_kept_request(struct kunit *test)
 	struct dcp_indicator ind = {};
 
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	/* On the panel or pending, nothing to resume. */
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
-	dcp_ind_present_done(&ind, true);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
 	dcp_ind_suspend(&ind);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
 	/* Asking again is a new request, and a stop ends it for good. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
 	dcp_ind_end(&ind);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
@@ -119,7 +119,7 @@ static void indicator_refused_commit_is_retried(struct kunit *test)
 	struct fake_drm d = { .results = { -EBUSY, -EBUSY, 0 } };
 
 	/* Off: the dot must still come off. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	dcp_ind_end(&ind);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, false, &fake_ops, &d), 0);
 	KUNIT_EXPECT_FALSE(test, d.last_wait);
@@ -135,7 +135,7 @@ static void indicator_refused_commit_is_retried(struct kunit *test)
 
 	/* On: the request stands, so the dot is asked for again. */
 	d = (struct fake_drm){ .results = { -EBUSY, 0 } };
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
 	KUNIT_EXPECT_EQ(test, d.queued, 1);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), 0);
@@ -151,7 +151,7 @@ static void indicator_retry_ends_with_the_request(struct kunit *test)
 	struct fake_drm d = { .results = { -EBUSY, -EIO, 0 } };
 
 	/* Any other error is final, and ends the retry. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), -EIO);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), 0);
@@ -160,7 +160,7 @@ static void indicator_retry_ends_with_the_request(struct kunit *test)
 	/* A request that ends (stopped, withdrawn) takes its on retry with it. */
 	d = (struct fake_drm){ .results = { -EBUSY, 0 } };
 	dcp_ind_end(&ind);
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
 	dcp_ind_end(&ind);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), 0);
@@ -169,7 +169,7 @@ static void indicator_retry_ends_with_the_request(struct kunit *test)
 	/* A new request supersedes an off retry; losing the plane drops any retry. */
 	d = (struct fake_drm){ .results = { -EBUSY, -EBUSY, 0 } };
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, false, &fake_ops, &d), 0);
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_retry(&ind, true, &fake_ops, &d), 0);
 	KUNIT_EXPECT_EQ(test, d.commits, 1);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
@@ -225,10 +225,10 @@ static void indicator_survives_a_display_that_is_not_ready(struct kunit *test)
 	struct dcp_indicator ind = {};
 	struct fake_drm d = { .results = { -ENODEV, -ENODEV } };
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	KUNIT_EXPECT_EQ(test, dcp_ind_apply(&ind, true, &fake_ops, &d), 0);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_OFF);
-	KUNIT_EXPECT_TRUE(test, ind.wanted);
+	KUNIT_EXPECT_EQ(test, ind.request.mask, DCP_PRIVACY_CAMERA);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
 	KUNIT_EXPECT_EQ(test, d.queued, 0);
 
@@ -247,8 +247,8 @@ static void indicator_lit_across_suspend_asks_again(struct kunit *test)
 {
 	struct dcp_indicator ind = {};
 
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	dcp_ind_present_done(&ind, true);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	dcp_ind_present_done(&ind, ind.request);
 	KUNIT_ASSERT_EQ(test, ind.state, DCP_IND_LIT);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
 	/* A request that got its dot on the plane after the resume commit keeps it. */
@@ -259,7 +259,7 @@ static void indicator_lit_across_suspend_asks_again(struct kunit *test)
 	dcp_ind_display_resumed(&ind, true);
 	KUNIT_EXPECT_TRUE(test, dcp_ind_wants_resume(&ind));
 	/* Stopped during the suspend: nothing to ask for. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
 	dcp_ind_end(&ind);
 	dcp_ind_display_resumed(&ind, true);
 	KUNIT_EXPECT_FALSE(test, dcp_ind_wants_resume(&ind));
@@ -361,76 +361,101 @@ static void indicator_plane_check_reads_the_plane_state(struct kunit *test)
 }
 
 /*
- * Non-H17 IOMFB templates track the indicator slot fb across atomic commits:
- * added, preserved on untouched primary flips, rolled back on rejected or
- * watchdogged swaps, cleared on disable or unwanted-retained flushes, and
- * reset on power-off/release.
+ * Non-H17 IOMFB templates track the presentation across atomic commits.
+ * Untouched swaps preserve it, failed commits roll it back and disabled
+ * layers clear it.
  */
 static void indicator_non_h17_slot_lifecycle(struct kunit *test)
 {
-	static const struct drm_framebuffer_funcs own_funcs;
-	struct drm_framebuffer dot = { .funcs = &own_funcs };
+	const struct dcp_ind_presentation empty = {};
 	struct dcp_indicator ind = {};
 	struct dcp_ind_slot slot = {};
-	struct drm_framebuffer *fb;
+	struct dcp_ind_presentation shown;
 
-	/* Primary-only present before indicator is submitted confirms nothing. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
-	dcp_ind_present_done(&ind, fb == &dot);
+	/* Primary-only present before indicator submission confirms nothing. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, empty));
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_EQ(test, shown.mask, 0);
+	dcp_ind_present_done(&ind, shown);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
 
 	/* Rejected or watchdogged indicator swap rolls back pending without confirming. */
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, ind.request));
 	dcp_ind_slot_abort(&slot);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
-	dcp_ind_present_done(&ind, fb == &dot);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, empty));
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_EQ(test, shown.mask, 0);
+	dcp_ind_present_done(&ind, shown);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
 
 	/* Indicator swap completes and confirms DCP_IND_LIT. */
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, &dot);
-	dcp_ind_present_done(&ind, fb == &dot);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, ind.request));
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_EQ(test, shown.mask, DCP_PRIVACY_CAMERA);
+	dcp_ind_present_done(&ind, shown);
 	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
 
-	/* Subsequent primary-only flip keeps the presented indicator fb. */
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, &dot);
+	/* Subsequent primary-only flip keeps the exact presented request. */
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, false, empty));
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_same_presentation(shown, ind.request));
 
 	/* Explicit disable clears the slot on completion. */
 	dcp_ind_end(&ind);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, NULL));
-	fb = dcp_ind_slot_complete(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, fb, NULL);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, empty));
+	KUNIT_EXPECT_EQ(test, dcp_ind_slot_complete(&slot).mask, 0);
 
-	/* Indicator stopped while retained forces a null-layer update on next flush. */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
-	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), &dot);
+	/* An indicator retained after stop forces a null-layer update. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, ind.request));
+	KUNIT_EXPECT_EQ(test, dcp_ind_slot_complete(&slot).mask, DCP_PRIVACY_CAMERA);
 	dcp_ind_end(&ind);
-	KUNIT_EXPECT_TRUE(test, dcp_ind_slot_prepare(&slot, &ind, false, NULL));
-	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), NULL);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_slot_prepare(&slot, &ind, false, empty));
+	KUNIT_EXPECT_EQ(test, dcp_ind_slot_complete(&slot).mask, 0);
 
-	/* Reset clears both presented and pending (power-off, sleep, release). */
-	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind), 0);
-	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, &dot));
-	KUNIT_EXPECT_PTR_EQ(test, dcp_ind_slot_complete(&slot), &dot);
+	/* Reset clears both presented and pending. */
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, ind.request));
+	KUNIT_EXPECT_EQ(test, dcp_ind_slot_complete(&slot).mask, DCP_PRIVACY_CAMERA);
 	dcp_ind_slot_reset(&slot);
-	KUNIT_EXPECT_PTR_EQ(test, slot.presented, NULL);
-	KUNIT_EXPECT_PTR_EQ(test, slot.pending, NULL);
+	KUNIT_EXPECT_EQ(test, slot.presented.mask, 0);
+	KUNIT_EXPECT_EQ(test, slot.pending.mask, 0);
 }
 
-/*
- * The dot is 2 mm across and 1 mm in from the top-right corner on any panel:
- * the J700 panel (2408 pixels over 279 mm), and the same panel driven at twice
- * the pixels, which doubles the dot and the inset.
- */
+static void indicator_only_confirms_current_request(struct kunit *test)
+{
+	struct dcp_indicator ind = {};
+	struct dcp_ind_slot slot = {};
+	struct dcp_ind_presentation old, shown;
+
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	old = ind.request;
+	KUNIT_EXPECT_FALSE(test, dcp_ind_slot_prepare(&slot, &ind, true, old));
+
+	/* Rapid camera stop/start with the same colour. */
+	dcp_ind_end(&ind);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA), 0);
+	shown = dcp_ind_slot_complete(&slot);
+	KUNIT_EXPECT_EQ(test, shown.mask, ind.request.mask);
+	KUNIT_EXPECT_TRUE(test, shown.generation != ind.request.generation);
+	dcp_ind_present_done(&ind, shown);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
+
+	/* A new, mixed request also requires the exact rendered colour mask. */
+	dcp_ind_end(&ind);
+	KUNIT_EXPECT_EQ(test, dcp_ind_begin(&ind, 0), -EINVAL);
+	KUNIT_ASSERT_EQ(test, dcp_ind_begin(&ind, DCP_PRIVACY_CAMERA | DCP_PRIVACY_HQ_MIC), 0);
+	shown = ind.request;
+	shown.mask = DCP_PRIVACY_CAMERA | DCP_PRIVACY_RAW_MIC;
+	dcp_ind_present_done(&ind, shown);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_PENDING);
+	dcp_ind_present_done(&ind, ind.request);
+	KUNIT_EXPECT_EQ(test, ind.state, DCP_IND_LIT);
+}
+
 static void privacy_layout_tracks_scanout(struct kunit *test)
 {
 	const struct dcp_privacy_rect notch = { 1125, 0, 310, 58, 0, 20 };
@@ -551,6 +576,7 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_plane_reservation),
 	KUNIT_CASE(indicator_plane_check_reads_the_plane_state),
 	KUNIT_CASE(indicator_non_h17_slot_lifecycle),
+	KUNIT_CASE(indicator_only_confirms_current_request),
 	KUNIT_CASE(privacy_layout_tracks_scanout),
 	KUNIT_CASE(privacy_colours_blend_only_at_the_seams),
 	KUNIT_CASE(privacy_backing_covers_the_shape_and_glow),

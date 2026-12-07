@@ -113,6 +113,7 @@ void dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_plane *plane)
 struct dcp_indicator_frame {
 	/* drm_gem_fb_destroy() frees this allocation through fb. */
 	struct drm_framebuffer fb;
+	struct dcp_ind_presentation presentation;
 	u16 mode_width, mode_height;
 	u16 scanout_y;
 	u16 x, y;
@@ -122,7 +123,7 @@ struct dcp_indicator_frame {
 static struct drm_framebuffer *
 dcp_indicator_create_frame(struct drm_device *drm, const struct dcp_privacy_layout *g,
 			   const struct drm_display_mode *phys, u16 scanout_y,
-			   bool premultiplied)
+			   bool premultiplied, struct dcp_ind_presentation presentation)
 {
 	struct drm_mode_fb_cmd2 cmd = {
 		.width = g->width,
@@ -148,6 +149,7 @@ dcp_indicator_create_frame(struct drm_device *drm, const struct dcp_privacy_layo
 	frame->mode_width = phys->hdisplay;
 	frame->mode_height = phys->vdisplay;
 	frame->scanout_y = scanout_y;
+	frame->presentation = presentation;
 	frame->x = g->x;
 	frame->y = g->y;
 	frame->premultiplied = premultiplied;
@@ -156,7 +158,7 @@ dcp_indicator_create_frame(struct drm_device *drm, const struct dcp_privacy_layo
 	for (y = 0; y < cmd.height; y++)
 		for (x = 0; x < cmd.width; x++)
 			px[y * stride + x] =
-				dcp_privacy_pixel(g, DCP_PRIVACY_CAMERA, x, y, premultiplied);
+				dcp_privacy_pixel(g, presentation.mask, x, y, premultiplied);
 
 	drm_helper_mode_fill_fb_struct(drm, &frame->fb,
 				       drm_get_format_info(drm, cmd.pixel_format, cmd.modifier[0]),
@@ -183,6 +185,8 @@ int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
 {
 	const struct drm_display_mode *phys = dcp_crtc_phys_mode(cs);
 	const struct dcp_panel_cutout *dt = &dcp->cutout;
+	struct dcp_camera_indicator *ci = &dcp->camera_ind;
+	struct dcp_ind_presentation request;
 	struct dcp_privacy_rect aperture, *cutout = NULL;
 	struct dcp_privacy_layout g;
 	struct drm_framebuffer *fb = ps->fb;
@@ -194,6 +198,10 @@ int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
 
 	ps->visible = false;
 	if (!cs->active || (!fb && !start))
+		return 0;
+	scoped_guard(spinlock_irqsave, &ci->lock)
+		request = ci->state.request;
+	if (!request.mask)
 		return 0;
 
 	scanout_y = dcp->notch_height;
@@ -215,12 +223,14 @@ int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
 		frame = container_of(fb, struct dcp_indicator_frame, fb);
 	}
 	if (frame && frame->mode_width == phys->hdisplay && frame->mode_height == phys->vdisplay &&
-	    frame->scanout_y == scanout_y && frame->premultiplied == premultiplied)
+	    frame->scanout_y == scanout_y && frame->premultiplied == premultiplied &&
+	    dcp_ind_same_presentation(frame->presentation, request))
 		goto place;
 	if (!dcp_privacy_layout(phys->hdisplay, phys->vdisplay, scanout_y, rows, cutout, &g))
 		return start ? -ERANGE : 0;
 
-	fb = dcp_indicator_create_frame(ps->plane->dev, &g, phys, scanout_y, premultiplied);
+	fb = dcp_indicator_create_frame(ps->plane->dev, &g, phys, scanout_y,
+					premultiplied, request);
 	if (IS_ERR(fb))
 		return start ? PTR_ERR(fb) : 0;
 
@@ -395,14 +405,14 @@ static void dcp_indicator_watch(struct work_struct *work)
 }
 
 /* ctl held. Commits the indicator and arms the watch that withdraws it if no present carries it. */
-static int dcp_indicator_request(struct apple_dcp *dcp)
+static int dcp_indicator_request(struct apple_dcp *dcp, unsigned int mask)
 {
 	struct dcp_camera_indicator *ci = &dcp->camera_ind;
 	unsigned long flags;
 	int ret;
 
 	spin_lock_irqsave(&ci->lock, flags);
-	ret = dcp_ind_begin(&ci->state);
+	ret = dcp_ind_begin(&ci->state, mask);
 	spin_unlock_irqrestore(&ci->lock, flags);
 	if (ret)
 		return ret;
@@ -466,16 +476,17 @@ static void dcp_indicator_resume(struct work_struct *work)
 		container_of(work, struct dcp_camera_indicator, resume);
 	struct apple_dcp *dcp = container_of(ci, struct apple_dcp, camera_ind);
 	unsigned long flags;
-	bool resume;
+	unsigned int mask = 0;
 	int ret;
 
 	guard(mutex)(&ci->ctl);
 	spin_lock_irqsave(&ci->lock, flags);
-	resume = ci->plane && dcp_ind_wants_resume(&ci->state);
+	if (ci->plane && dcp_ind_wants_resume(&ci->state))
+		mask = ci->state.request.mask;
 	spin_unlock_irqrestore(&ci->lock, flags);
-	if (!resume)
+	if (!mask)
 		return;
-	ret = dcp_indicator_request(dcp);
+	ret = dcp_indicator_request(dcp, mask);
 	if (ret)
 		dev_warn(dcp->dev, "camera indicator not restored after a display rebind: %d\n", ret);
 }
@@ -510,16 +521,25 @@ int apple_dcp_camera_indicator_set(struct device *dev, bool on)
 	}
 	if (!ci->plane)
 		return -ENODEV;
-	return dcp_indicator_request(dcp);
+	return dcp_indicator_request(dcp, DCP_PRIVACY_CAMERA);
 }
 EXPORT_SYMBOL_GPL(apple_dcp_camera_indicator_set);
 
-static void dcp_indicator_swap_done_locked(struct dcp_camera_indicator *ci,
-					   struct drm_framebuffer *slot_fb)
+static struct dcp_ind_presentation dcp_indicator_frame_presentation(struct drm_framebuffer *fb)
 {
-	dcp_ind_present_done(&ci->state, ci->plane && slot_fb);
+	if (!fb || fb->funcs != &dcp_indicator_fb_funcs)
+		return (struct dcp_ind_presentation){};
+	return container_of(fb, struct dcp_indicator_frame, fb)->presentation;
+}
+
+static void dcp_indicator_swap_done_locked(struct dcp_camera_indicator *ci,
+					   struct dcp_ind_presentation shown)
+{
+	if (!ci->plane)
+		return;
+	dcp_ind_present_done(&ci->state, shown);
 	/* Release clears the plane under this lock before cancelling queued work. */
-	if (ci->plane && dcp_ind_wants_resume(&ci->state))
+	if (dcp_ind_wants_resume(&ci->state))
 		schedule_work(&ci->resume);
 }
 
@@ -532,7 +552,7 @@ void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot
 	if (!ci->has_surf)
 		return;
 	spin_lock_irqsave(&ci->lock, flags);
-	dcp_indicator_swap_done_locked(ci, slot_fb);
+	dcp_indicator_swap_done_locked(ci, dcp_indicator_frame_presentation(slot_fb));
 	spin_unlock_irqrestore(&ci->lock, flags);
 }
 
@@ -546,7 +566,8 @@ bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
 	if (!ci->has_surf)
 		return false;
 	spin_lock_irqsave(&ci->lock, flags);
-	force_clear = dcp_ind_slot_prepare(&ci->slot, &ci->state, touched, slot_fb);
+	force_clear = dcp_ind_slot_prepare(&ci->slot, &ci->state, touched,
+					   dcp_indicator_frame_presentation(slot_fb));
 	spin_unlock_irqrestore(&ci->lock, flags);
 	return force_clear;
 }

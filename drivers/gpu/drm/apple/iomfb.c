@@ -6660,7 +6660,7 @@ void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp)
 	if (request->surf_null[slot] && (!scanout || !scanout->fb[slot]))
 		return;
 	scoped_guard(spinlock_irqsave, &ci->lock) {
-		if (ci->state.wanted)
+		if (ci->state.request.mask)
 			return;
 	}
 

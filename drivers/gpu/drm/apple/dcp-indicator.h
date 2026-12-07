@@ -26,10 +26,22 @@ enum dcp_ind_state {
 	DCP_IND_LIT,
 };
 
+/* Mask zero represents an empty layer. The generation separates successive requests. */
+struct dcp_ind_presentation {
+	unsigned int generation;
+	unsigned int mask;
+};
+
+static inline bool dcp_ind_same_presentation(struct dcp_ind_presentation a,
+					    struct dcp_ind_presentation b)
+{
+	return a.generation == b.generation && a.mask == b.mask;
+}
+
 struct dcp_indicator {
 	enum dcp_ind_state state;
-	/* Requested and not ended: it survives a DRM unbind, so the next bind shows it again. */
-	bool wanted;
+	/* The requested mask survives a DRM unbind, so the next bind can show it again. */
+	struct dcp_ind_presentation request;
 	/* A commit refused for a pending flip, and which one is being retried. */
 	enum {
 		DCP_IND_RETRY_NONE,
@@ -39,21 +51,25 @@ struct dcp_indicator {
 };
 
 /* One owner at a time: a second request cannot reset a running one. */
-static inline int dcp_ind_begin(struct dcp_indicator *ind)
+static inline int dcp_ind_begin(struct dcp_indicator *ind, unsigned int mask)
 {
+	if (!mask)
+		return -EINVAL;
 	if (ind->state != DCP_IND_OFF)
 		return -EBUSY;
 	ind->state = DCP_IND_PENDING;
-	ind->wanted = true;
+	ind->request.generation++;
+	ind->request.mask = mask;
 	/* This request shows the indicator again, so a retried off has no meaning. */
 	ind->retry = DCP_IND_RETRY_NONE;
 	return 0;
 }
 
-/* A completed present: the first one that carried the dot confirms it. */
-static inline void dcp_ind_present_done(struct dcp_indicator *ind, bool shown)
+/* A swap for an older request or a different mask cannot confirm this request. */
+static inline void dcp_ind_present_done(struct dcp_indicator *ind,
+					struct dcp_ind_presentation shown)
 {
-	if (ind->state == DCP_IND_PENDING && shown)
+	if (ind->state == DCP_IND_PENDING && dcp_ind_same_presentation(ind->request, shown))
 		ind->state = DCP_IND_LIT;
 }
 
@@ -61,7 +77,7 @@ static inline void dcp_ind_present_done(struct dcp_indicator *ind, bool shown)
 static inline void dcp_ind_end(struct dcp_indicator *ind)
 {
 	ind->state = DCP_IND_OFF;
-	ind->wanted = false;
+	ind->request.mask = 0;
 	ind->retry = DCP_IND_RETRY_NONE;
 }
 
@@ -131,17 +147,17 @@ static inline void dcp_ind_display_resumed(struct dcp_indicator *ind, bool plane
 /* Wanted but not on the panel: the next present after a rebind asks again. */
 static inline bool dcp_ind_wants_resume(const struct dcp_indicator *ind)
 {
-	return ind->wanted && ind->state == DCP_IND_OFF;
+	return ind->request.mask && ind->state == DCP_IND_OFF;
 }
 
 /*
  * Non-H17 IOMFB templates do not retain a full per-present scanout snapshot:
- * track the indicator slot's presented and in-flight framebuffer pointers
- * alongside the indicator state.
+ * Copy the presented and in-flight request values while the framebuffer is
+ * referenced by the swap. The slot does not hold a framebuffer reference.
  */
 struct dcp_ind_slot {
-	struct drm_framebuffer *presented;
-	struct drm_framebuffer *pending;
+	struct dcp_ind_presentation presented;
+	struct dcp_ind_presentation pending;
 };
 
 /*
@@ -152,22 +168,22 @@ struct dcp_ind_slot {
 static inline bool dcp_ind_slot_prepare(struct dcp_ind_slot *slot,
 					const struct dcp_indicator *ind,
 					bool touched,
-					struct drm_framebuffer *fb)
+					struct dcp_ind_presentation frame)
 {
 	if (touched) {
-		slot->pending = fb;
+		slot->pending = frame;
 		return false;
 	}
-	if (slot->presented && !ind->wanted) {
-		slot->pending = NULL;
+	if (slot->presented.mask && !ind->request.mask) {
+		slot->pending = (struct dcp_ind_presentation){};
 		return true;
 	}
 	slot->pending = slot->presented;
 	return false;
 }
 
-/* Complete a non-H17 swap: promote the in-flight slot fb and return it. */
-static inline struct drm_framebuffer *dcp_ind_slot_complete(struct dcp_ind_slot *slot)
+/* Complete a non-H17 swap: promote the in-flight presentation and return it. */
+static inline struct dcp_ind_presentation dcp_ind_slot_complete(struct dcp_ind_slot *slot)
 {
 	slot->presented = slot->pending;
 	return slot->presented;
@@ -182,8 +198,7 @@ static inline void dcp_ind_slot_abort(struct dcp_ind_slot *slot)
 /* Drop both presented and in-flight state (power-off, sleep, shutdown, release). */
 static inline void dcp_ind_slot_reset(struct dcp_ind_slot *slot)
 {
-	slot->presented = NULL;
-	slot->pending = NULL;
+	*slot = (struct dcp_ind_slot){};
 }
 
 enum dcp_ind_plane_action {
