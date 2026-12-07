@@ -134,6 +134,16 @@ def build_and_run_rust_tests(mutation: str | None = None):
             '// mutated: omitted 0x8be reset',
             1,
         )
+    elif mutation == 'single_entry_cache':
+        m5_render_template = m5_render_template.replace(
+            'pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 128;',
+            'pub(crate) const TEMPLATE_CACHE_ENTRIES: usize = 1;',
+            1,
+        ).replace(
+            'const _: () = assert!(TEMPLATE_CACHE_ENTRIES == 128);',
+            '// mutated: allow 1-entry cache',
+            1,
+        )
 
     fw_helpers = fw_mod[fw_mod.index('pub(crate) fn clear'):]
 
@@ -157,9 +167,15 @@ pub mod kernel {
         unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
 
         pub struct KBox<T>(pub Box<T>);
+        pub type KVBox<T> = KBox<T>;
         impl<T> KBox<T> {
             pub fn new_uninit(_flags: u32) -> Result<KBox<core::mem::MaybeUninit<T>>> {
-                Ok(KBox(Box::new(core::mem::MaybeUninit::uninit())))
+                let layout = std::alloc::Layout::new::<core::mem::MaybeUninit<T>>();
+                let ptr = unsafe { std::alloc::alloc(layout) } as *mut core::mem::MaybeUninit<T>;
+                if ptr.is_null() {
+                    return Err(ENOMEM);
+                }
+                Ok(KBox(unsafe { Box::from_raw(ptr) }))
             }
         }
         impl<T> KBox<core::mem::MaybeUninit<T>> {
@@ -730,6 +746,163 @@ mod tests {
         .unwrap();
         assert_eq!(enc, ref_enc);
         assert_eq!(storage, ref_storage);
+    }
+
+    #[test]
+    fn m5_render_template_multipass_postfx_cycle_and_lru_eviction() {
+        let mut ring: Vec<Vec<u8>> = (0..RECORDS)
+            .map(|_| vec![0u8; COMMAND_STORAGE_BYTES])
+            .collect();
+        let mut ref_storage = vec![0u8; COMMAND_STORAGE_BYTES];
+        let mut ws: KBox<Workspace> = zero_box();
+        let mut ref_ws: KBox<Workspace> = zero_box();
+        let mut slot = TemplateSlot::new_box().unwrap();
+        let dispatch = FragmentDispatch { words: [0; 2] };
+
+        // 12 distinct passes per frame (simulating render.postfx 11-pass chain + 1)
+        // cycling across 6 frames on a 32-slot ring (gcd(12, 32) = 4, exercising
+        // both in-place cached patching and ring-slot wraparound).
+        let mut passes: Vec<(RenderPass, RenderResources)> = (0..64)
+            .map(|p| {
+                let (mut pass, res) = base_render(1, 0);
+                pass.width = 2560 >> (p % 5);
+                pass.height = 1440 >> (p % 5);
+                pass.ppp_control = 0x100 + p as u64;
+                pass.zls_control = if p == 0 { 0x11 } else { 0 };
+                (pass, res)
+            })
+            .collect();
+
+        let mut ordinal = 0u64;
+        for frame in 0..6u64 {
+            for (p_idx, (pass, resources)) in passes.iter_mut().enumerate() {
+                let ring_idx = (ordinal as usize) % RECORDS;
+                let (args, controls, extra, inputs, low) = make_inputs_and_controls(
+                    pass, resources, ordinal, &J775D, false, p_idx % 3 == 0,
+                );
+                let (enc, path) = encode(
+                    &mut ring[ring_idx],
+                    low,
+                    RECORDS,
+                    &args,
+                    &controls,
+                    extra,
+                    dispatch,
+                    &inputs,
+                    &mut ws,
+                    &mut slot,
+                )
+                .unwrap();
+                let expected = match frame {
+                    0 => Path::Full,
+                    1 => Path::Verified,
+                    _ => Path::Patched,
+                };
+                assert_eq!(
+                    path, expected,
+                    "multipass unexpected path at frame={} pass={}",
+                    frame, p_idx
+                );
+
+                ref_storage.fill(0);
+                let ref_enc = encode_into(
+                    &mut ref_storage, low, &args, &controls, extra, dispatch, &inputs, &mut ref_ws,
+                )
+                .unwrap();
+                assert_eq!(enc, ref_enc);
+                assert_eq!(
+                    ring[ring_idx], ref_storage,
+                    "multipass storage diff at frame={} pass={}",
+                    frame, p_idx
+                );
+
+                bind_work_slot(&mut ring[ring_idx], (ordinal % 4) as u32).unwrap();
+                let kicks = [
+                    KickTimestamp::new(100 + ordinal * 2).unwrap(),
+                    KickTimestamp::new(101 + ordinal * 2).unwrap(),
+                ];
+                link_completions(
+                    &mut ring[ring_idx],
+                    kicks,
+                    ((ordinal % 7) + 1) as u8,
+                    ordinal % 2 == 1,
+                )
+                .unwrap();
+                ordinal += 1;
+            }
+        }
+
+        // Fill the remaining 4 slots (12..16) and then insert a 17th pass, which
+        // must evict pass 0 (the least-recently-used entry) while keeping passes
+        // 1..12 admitted.
+        for extra_id in 64..129u64 {
+            let (mut pass, mut res) = base_render(1, 0);
+            pass.ppp_control = 0x100 + extra_id;
+            let ring_idx = (ordinal as usize) % RECORDS;
+            let (args, controls, extra, inputs, low) =
+                make_inputs_and_controls(&mut pass, &mut res, ordinal, &J775D, false, false);
+            let (_, path) = encode(
+                &mut ring[ring_idx],
+                low,
+                RECORDS,
+                &args,
+                &controls,
+                extra,
+                dispatch,
+                &inputs,
+                &mut ws,
+                &mut slot,
+            )
+            .unwrap();
+            assert_eq!(path, Path::Full);
+            ordinal += 1;
+        }
+
+        // Pass 1 must still be cached and admitted.
+        {
+            let (pass, resources) = &mut passes[1];
+            let ring_idx = (ordinal as usize) % RECORDS;
+            let (args, controls, extra, inputs, low) =
+                make_inputs_and_controls(pass, resources, ordinal, &J775D, false, false);
+            let (_, path) = encode(
+                &mut ring[ring_idx],
+                low,
+                RECORDS,
+                &args,
+                &controls,
+                extra,
+                dispatch,
+                &inputs,
+                &mut ws,
+                &mut slot,
+            )
+            .unwrap();
+            assert_eq!(path, Path::Patched);
+            ordinal += 1;
+        }
+
+        // Pass 0 was LRU-evicted, so it re-enters cleanly via Full -> Verified -> Patched.
+        for expected in [Path::Full, Path::Verified, Path::Patched] {
+            let (pass, resources) = &mut passes[0];
+            let ring_idx = (ordinal as usize) % RECORDS;
+            let (args, controls, extra, inputs, low) =
+                make_inputs_and_controls(pass, resources, ordinal, &J775D, false, true);
+            let (_, path) = encode(
+                &mut ring[ring_idx],
+                low,
+                RECORDS,
+                &args,
+                &controls,
+                extra,
+                dispatch,
+                &inputs,
+                &mut ws,
+                &mut slot,
+            )
+            .unwrap();
+            assert_eq!(path, expected);
+            ordinal += 1;
+        }
     }
 }
 '''

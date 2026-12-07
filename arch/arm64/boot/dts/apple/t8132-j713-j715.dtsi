@@ -13,31 +13,6 @@
 #include "t8132-j713-pmgr.dtsi"
 #include <dt-bindings/phy/phy.h>
 
-/* The J713 loader tree has these placeholders. */
-&gpu_ttbs {
-	reg = <0 0 0 0>;
-};
-
-&gpu_pagetables {
-	reg = <0 0 0 0>;
-};
-
-&gpu_handoff {
-	reg = <0 0 0 0>;
-};
-
-&gpu_shared_l2 {
-	reg = <0 0 0 0>;
-};
-
-&gpu_fw_text {
-	reg = <0 0 0 0>;
-};
-
-&gpu_fw_data {
-	reg = <0 0 0 0>;
-};
-
 &framebuffer0 {
 	/delete-property/ power-domains;
 };
@@ -136,8 +111,6 @@
 &dcp {
 	apple,panel-width-mm = <290>;
 	apple,panel-height-mm = <188>;
-	#address-cells = <2>;
-	#size-cells = <2>;
 };
 
 /* External displays: both pipes, routed to either USB-C port. */
@@ -352,17 +325,14 @@
 
 &dart_disp0_companion1 {
 	power-domains = <&ps_disp_cpu>;
-	status = "okay";
 };
 
 &dart_dispext0_companion1 {
 	power-domains = <&ps_dispext0_cpu>;
-	status = "okay";
 };
 
 &dart_dispext1_companion1 {
 	power-domains = <&ps_dispext1_cpu>;
-	status = "okay";
 };
 
 /* The video encoder; t8132-j713-pmgr.dtsi enables its VENC states. */

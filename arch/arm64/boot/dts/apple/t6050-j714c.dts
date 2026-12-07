@@ -12,9 +12,6 @@
  * Copyright The Asahi Linux Contributors
  */
 
-/* The Neural Engine (t6050-ane.dtsi, through t6050-peripherals.dtsi) */
-#define T6050_ANE
-
 /dts-v1/;
 
 #define T6050_J714C
@@ -552,4 +549,9 @@
 /* macOS offers High Power mode on this machine */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
+};
+
+&aop_accel {
+	label = "accel-base";
 };

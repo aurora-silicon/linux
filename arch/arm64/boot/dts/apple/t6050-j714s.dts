@@ -491,6 +491,7 @@
 /* The 14-inch M5 Pro has High Power mode */
 &clpc {
 	apple,high-power-mode;
+	apple,low-power-smc-notice;
 	/* macOS (J714sAP, 26A428) holds DCS 6 and fabric 2 for CPU memcpy */
 	apple,cpu-busy-floor = <6 2>;
 };
@@ -647,8 +648,6 @@
 /* DisplayPort audio of dcpext0's displays */
 #include "t6050-j714s-dpaudio.dtsi"
 
-/* The Neural Engine, started only after the boot loader's preload hand-off */
-#include "t6050-ane.dtsi"
 /*
  * The port controllers: the sleep's command rules, a reset and more probe tries after a failed
  * probe, and for the USB-C ports LOCK's key, the board number reversed ("417J"; their debug mode
@@ -800,4 +799,24 @@
 	       <&admac_base_ns 0>, <&admac_base_ns 1>,
 	       <&admac_ec_proxy 1>;
 	dma-names = "cout", "cin", "spkr", "sense", "hpai";
+};
+
+&aop_accel {
+	label = "accel-base";
+};
+
+/* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
+&aop_spmi0 {
+	status = "okay";
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table: the battery record ("IFtb", layout 1,
+ * slots 0xa4-0xa7) and package thermal budget record ("2PCR", layout 1,
+ * slot 0x100). Only the peek aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0xa4 4>;
+	apple,power-budget-record = <0x32504352 1 0x100 1>;
+	status = "okay";
 };

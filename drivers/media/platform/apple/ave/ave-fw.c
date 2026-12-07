@@ -855,10 +855,12 @@ int ave_dart_audit(struct ave_dev *ave, const char *when)
 						 " %u:%x/%x%s", sid, tcr, ttbr,
 						 k == AVE_DART_STREAM_UNSAFE ? "!" : "");
 		}
-		dev_info(ave->dev,
-			 "DART%u %s: lock %#x, %u streams, %u live, %u unsafe:%s\n",
-			 d, when, readl(r + AVE_DART_PROTECT), sids, live, bad, line);
+		dev_dbg(ave->dev,
+			"DART%u %s: lock %#x, %u streams, %u live, %u unsafe:%s\n",
+			d, when, readl(r + AVE_DART_PROTECT), sids, live, bad, line);
 		if (bad) {
+			dev_err(ave->dev, "DART%u %s: lock %#x, %u streams:%s\n",
+				d, when, readl(r + AVE_DART_PROTECT), sids, line);
 			dev_err(ave->dev,
 				"DART%u has %u streams outside the encoder's domain; refusing to run the firmware\n",
 				d, bad);

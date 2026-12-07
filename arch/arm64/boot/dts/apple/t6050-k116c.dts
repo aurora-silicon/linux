@@ -9,9 +9,6 @@
  * Copyright The Asahi Linux Contributors
  */
 
-/* The Neural Engine (t6050-ane.dtsi, through t6050-peripherals.dtsi) */
-#define T6050_ANE
-
 /* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router */
 #define T6050_ATC2_USB4_ROUTER
 /* ADT /arm-io/acio1: the left-front port's USB4/Thunderbolt router (t6050-k114-usb.dtsi) */

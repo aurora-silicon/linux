@@ -153,14 +153,17 @@
 / {
 	/*
 	 * Fanless, same die and the same six CPU die sensors on both: every
-	 * die sensor throttles both clusters, E weighted 3:1 and capped at
-	 * state 3. Trips as on the J700; sustainable-power from J613 and J615
-	 * load tests.
+	 * die sensor throttles both CPU clusters and the GPU as power actors,
+	 * E weighted 3:1 against P and GPU and capped at state 3. Trips and
+	 * 500 ms polling match the J413/J700 fanless layouts; sustainable-power
+	 * (6 W) comes from J613 and J615 load tests. Keeping switch-on at 58 C
+	 * with 500 ms idle polling prevents cold-start bursts from overshooting
+	 * during a 2 s blind window or resetting the governor on a 60 C dip.
 	 */
 	thermal-zones {
 		cpu-e0-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&smc_hwmon 0>;	/* Te05 */
 			sustainable-power = <6000>;
 
@@ -204,12 +207,18 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_e0_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
 		cpu-e1-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&smc_hwmon 1>;	/* Te0P */
 			sustainable-power = <6000>;
 
@@ -253,12 +262,18 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_e1_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
 		cpu-p0-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&smc_hwmon 2>;	/* Tp05 */
 			sustainable-power = <6000>;
 
@@ -302,12 +317,18 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p0_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
 		cpu-p1-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&smc_hwmon 3>;	/* Tp0L */
 			sustainable-power = <6000>;
 
@@ -351,12 +372,18 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p1_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
 		cpu-p2-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&smc_hwmon 4>;	/* Tp0b */
 			sustainable-power = <6000>;
 
@@ -400,12 +427,18 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p2_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 
 		cpu-p3-thermal {
 			polling-delay-passive = <500>;
-			polling-delay = <2000>;
+			polling-delay = <500>;
 			thermal-sensors = <&smc_hwmon 5>;	/* Tp0r */
 			sustainable-power = <6000>;
 
@@ -449,13 +482,18 @@
 						<&cpu_e3 THERMAL_NO_LIMIT 3>;
 					contribution = <3072>;
 				};
+
+				map2 {
+					trip = <&cpu_p3_control>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <1024>;
+				};
 			};
 		};
 	};
 };
 
 &mcc {
-	apple,boot-dma-devices = <&pmp>;
 	status = "okay";
 };
 
@@ -481,4 +519,24 @@
 &sleep {
 	apple,debug-port = <&hpm0>;
 	status = "okay";
+};
+
+/*
+ * ADT /arm-io/aop-spmi1/stockholm-spmi (USID 9): Stockholm NFC controller.
+ * Interrupts 224-230 sit on aop-spmi1 (error 227, host-wake 229,
+ * data-ready 230) and VEN is SMC GPIO gP0f (template 0x00800000 in t8122.dtsi).
+ */
+&aop_spmi1 {
+	status = "okay";
+
+	stockholm: nfc@9 {
+		compatible = "apple,stockholm-nci";
+		reg = <9 SPMI_USID>;
+		interrupt-parent = <&aop_spmi1>;
+		interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+			     <230 IRQ_TYPE_EDGE_RISING>,
+			     <227 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "host-wake", "data-ready", "error";
+		enable-gpios = <&smc_gpio 0xf GPIO_ACTIVE_HIGH>;
+	};
 };

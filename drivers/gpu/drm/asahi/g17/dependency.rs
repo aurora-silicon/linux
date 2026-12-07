@@ -248,6 +248,33 @@ impl Frontier {
         Ok(())
     }
 
+    /// Merges `dependency` into the frontier using modular 40-bit kick timestamp order on a
+    /// matching QID, for callers combining dependencies from incompatible logical sequence spaces
+    /// (for example, same-queue prefixes and cross-queue firmware input sources).
+    pub(crate) fn insert_kick_order(&mut self, dependency: KickDependency) -> Result {
+        if let Some(index) = self
+            .as_slice()
+            .iter()
+            .position(|prior| prior.qid() == dependency.qid())
+        {
+            if dependency
+                .timestamp()
+                .is_later_than(self.dependencies[index].timestamp())
+            {
+                self.dependencies[index] = dependency;
+                self.sequences[index] = 0;
+            }
+            return Ok(());
+        }
+        if self.count == KICK_BARRIERS_MAX {
+            return Err(EIO);
+        }
+        self.dependencies[self.count] = dependency;
+        self.sequences[self.count] = 0;
+        self.count += 1;
+        Ok(())
+    }
+
     /// The caller has matched the logical owner and VM. Check every covered
     /// predecessor for failure, including one a newer kick would subsume.
     pub(crate) fn include(
@@ -295,10 +322,12 @@ pub(crate) trait FenceOrder {
 /// dma_fence_unwrap_merge() would keep only it anyway, after comparing every pair of them. The
 /// latest is kept by comparison, so the order producers come in does not matter, and a scheduled
 /// fence of another context is waited for instead of dropped.
+#[cfg(CONFIG_KUNIT)]
 pub(crate) struct ProducerWaits<'a, F> {
     latest_scheduled: Option<&'a F>,
 }
 
+#[cfg(CONFIG_KUNIT)]
 impl<'a, F: FenceOrder> ProducerWaits<'a, F> {
     pub(crate) const fn new() -> Self {
         Self { latest_scheduled: None }
@@ -529,5 +558,25 @@ mod tests {
         assert_eq!(frontier.include(Some(5), 5, 1, 0), Ok(()));
         assert_eq!(frontier.include(Some(5), 6, EIO.to_errno(), 0), Ok(()));
         assert_eq!(frontier.count, 0);
+    }
+
+    #[test]
+    fn kick_order_keeps_newer_dependency_across_sequence_spaces() {
+        use crate::g17::fw::kick::KickTimestamp;
+        let dep = |qid, ts| KickDependency::new(qid, KickTimestamp::new(ts).unwrap()).unwrap();
+        let mut frontier = Frontier::new();
+        frontier.insert_kick_order(dep(13, 85)).unwrap();
+        frontier.insert_kick_order(dep(13, 71)).unwrap();
+        assert_eq!(frontier.as_slice(), &[dep(13, 85)]);
+        frontier.insert_kick_order(dep(13, 92)).unwrap();
+        assert_eq!(frontier.as_slice(), &[dep(13, 92)]);
+        // Modular 40-bit wraparound: 3 follows (1 << 40) - 2.
+        let mut wrap = Frontier::new();
+        let near_max = (1u64 << 40) - 2;
+        wrap.insert_kick_order(dep(7, near_max)).unwrap();
+        wrap.insert_kick_order(dep(7, 3)).unwrap();
+        assert_eq!(wrap.as_slice(), &[dep(7, 3)]);
+        wrap.insert_kick_order(dep(7, near_max)).unwrap();
+        assert_eq!(wrap.as_slice(), &[dep(7, 3)]);
     }
 }

@@ -18,8 +18,6 @@
 			<&ps_venc0_pipe5>, <&ps_venc0_me0>, <&ps_venc0_me1>,
 			<&pmc_soc_max>;
 	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
-	iommus = <&ave0_dart0 0>, <&ave0_dart0 12>,
-		 <&ave0_dart1 0>, <&ave0_dart1 12>;
 };
 
 /* The loader supplies the ANE firmware and reservations. */
@@ -442,6 +440,17 @@
 		interrupt-controller;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 738 IRQ_TYPE_LEVEL_HIGH>;
+
+		stockholm: nfc@9 {
+			compatible = "apple,stockholm-nci";
+			reg = <9 SPMI_USID>;
+			interrupt-parent = <&aop_spmi0>;
+			interrupts = <229 IRQ_TYPE_EDGE_RISING>,
+				     <230 IRQ_TYPE_EDGE_RISING>,
+				     <227 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "host-wake", "data-ready", "error";
+			enable-gpios = <&smc_gpio_low 0xe GPIO_ACTIVE_HIGH>;
+		};
 	};
 
 	/* ADT /arm-io/aes */
@@ -690,6 +699,9 @@
 				       <&ps_jpg>, <&ps_apcie_sys_gp>;
 		apple,full-part-detect-domains = <&ps_amcc24>, <&ps_amcc28>;
 	};
+
+	/* The USB4 router CPUs' mailboxes, as on the M4 Pro (ADT acio-cpu0-2). */
+#include "t604x-usb4-mbox.dtsi"
 };
 
 &pmgr {
@@ -1058,11 +1070,28 @@
 	status = "okay";
 };
 
+/*
+ * The internal PCIe DARTs sit in APCIE_SYS_GP (matching t6040.dtsi): iBoot
+ * leaves APCIE_GP and APCIE_SYS_GP on, and the PCIe driver keeps internal
+ * links up through suspend-to-idle.
+ */
+&ps_apcie_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&pcie_dart {
+	power-domains = <&ps_apcie_sys_gp>;
+};
+
 /* The SIO firmware drives the SPI, UART and DP audio shims: keep their parents on while active. */
 &ps_sio_cpu {
 	power-domains = <&ps_sio>, <&ps_spi_p>, <&ps_uart_p>, <&ps_dpa_p>;
-	/delete-property/ apple,always-on;
-	apple,sleep-wakeup-path;
 	status = "okay";
 };
 
@@ -1073,3 +1102,7 @@
 &sio_mbox {
 	status = "okay";
 };
+
+/* The USB4 routers and their PCIe tunnels, as on the M4 Pro: the J614c and J616c ADTs have the J616s's acio0-2, acio-cpu0-2, dart-acio0-2, apciec0-2 and dart-apciec0-2 (registers, interrupts, LSTX pins). They stay disabled until a board enables them. */
+#include "t6040-usb4.dtsi"
+#include "t6040-pciec.dtsi"

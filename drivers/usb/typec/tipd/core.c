@@ -373,15 +373,19 @@ static bool tipd_sleep_ssps_rules(struct tps6598x *tps)
  * time a quarter of a gap after the command was written, and the caller may sleep. Without one
  * it is read back to back, as before.
  */
-static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
-				 size_t in_len, const u8 *in_data,
-				 size_t out_len, u8 *out_data,
-				 u32 cmd_timeout_ms, u32 res_delay_ms, u32 read_gap_us)
+static int __tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
+				   size_t in_len, const u8 *in_data,
+				   size_t out_len, u8 *out_data,
+				   u32 cmd_timeout_ms, u32 res_delay_ms,
+				   u32 read_gap_us, bool *cmd_timed_out)
 {
 	unsigned long timeout, note;
 	bool first = true;
 	u32 val;
 	int ret;
+
+	if (cmd_timed_out)
+		*cmd_timed_out = false;
 
 	ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
 	if (ret)
@@ -417,12 +421,15 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 			return -EINVAL;
 
 		/*
-		 * Under the sleep's rules a command that has ended has ended, whatever the time
-		 * its last read was made at. Elsewhere a read made past the limit is a timeout,
-		 * as before.
+		 * A command that has already cleared CMD1 has completed, even
+		 * if the read landed past the deadline; continue to check
+		 * DATA1 instead of reporting a false timeout.
 		 */
-		if ((val || !tipd_sleep_ssps_rules(tps)) && time_is_before_jiffies(timeout))
+		if (val && time_is_before_jiffies(timeout)) {
+			if (cmd_timed_out)
+				*cmd_timed_out = true;
 			return -ETIMEDOUT;
+		}
 		/* A command with a long limit is not waited for in silence: a line each second */
 		if (val && cmd_timeout_ms > 1000 && time_is_before_jiffies(note) &&
 		    tipd_sleep_ssps_rules(tps)) {
@@ -450,6 +457,8 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 
 	switch (val) {
 	case TPS_TASK_TIMEOUT:
+		if (cmd_timed_out)
+			*cmd_timed_out = true;
 		return -ETIMEDOUT;
 	case TPS_TASK_REJECTED:
 		return -EPERM;
@@ -458,6 +467,17 @@ static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
 	}
 
 	return 0;
+}
+
+static int tps6598x_exec_cmd_gap(struct tps6598x *tps, const char *cmd,
+				 size_t in_len, const u8 *in_data,
+				 size_t out_len, u8 *out_data,
+				 u32 cmd_timeout_ms, u32 res_delay_ms,
+				 u32 read_gap_us)
+{
+	return __tps6598x_exec_cmd_gap(tps, cmd, in_len, in_data, out_len,
+				       out_data, cmd_timeout_ms, res_delay_ms,
+				       read_gap_us, NULL);
 }
 
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,
@@ -519,47 +539,69 @@ out_unlock:
  * After a PR_Swap is accepted, the initial sink waits up to tPSSourceOff
  * (920 ms) for the initial source's PS_RDY, and the initial source then
  * waits up to tPSSourceOn (480 ms) for the new source's PS_RDY (USB Power
- * Delivery, PR_Swap timers).
+ * Delivery, PR_Swap timers). Give the swap command enough time to cover the
+ * full transition, and if it still times out, keep polling STATUS for the
+ * requested role before reporting -ETIMEDOUT.
  */
-#define TPS_PR_SWAP_TIMEOUT_US	(1400 * USEC_PER_MSEC)
-#define TPS_PR_SWAP_POLL_US	(10 * USEC_PER_MSEC)
+#define TPS_PR_SWAP_CMD_TIMEOUT_MS	2000
+#define TPS_PR_SWAP_TIMEOUT_US		(1400 * USEC_PER_MSEC)
+#define TPS_PR_SWAP_POLL_US		(10 * USEC_PER_MSEC)
 
-static int tps6598x_pr_set(struct typec_port *port, enum typec_role role)
+VISIBLE_IF_KUNIT int tps6598x_pr_swap(struct tps6598x *tps, enum typec_role role,
+				      u32 cmd_timeout_ms, u32 settle_timeout_us,
+				      u32 poll_us)
 {
 	const char *cmd = (role == TYPEC_SINK) ? "SWSk" : "SWSr";
-	struct tps6598x *tps = typec_get_drvdata(port);
+	bool cmd_timed_out = false;
 	u32 status;
-	int ret, err;
+	int cmd_ret, ret, err;
 
 	mutex_lock(&tps->lock);
 
-	ret = tps6598x_exec_cmd(tps, cmd, 0, NULL, 0, NULL);
-	if (ret)
+	cmd_ret = __tps6598x_exec_cmd_gap(tps, cmd, 0, NULL, 0, NULL,
+					  cmd_timeout_ms, 0, 0, &cmd_timed_out);
+	if (cmd_ret && !cmd_timed_out) {
+		ret = cmd_ret;
 		goto out_unlock;
+	}
 
 	/*
-	 * The task completes once the swap has been accepted, but the port
-	 * role in STATUS changes only after the power supply transition that
-	 * follows, so wait for it before calling the swap a failure.
+	 * The task completes once the swap has been accepted (or may time out
+	 * while the swap is still finishing on the wire), but the port role in
+	 * STATUS changes only after the power supply transition that follows,
+	 * so wait for an attached port in the requested role before calling the
+	 * swap a failure.
 	 */
 	err = read_poll_timeout(tps6598x_read32, ret,
-				ret || TPS_STATUS_TO_TYPEC_PORTROLE(status) == role,
-				TPS_PR_SWAP_POLL_US, TPS_PR_SWAP_TIMEOUT_US, false,
+				ret || ((status & TPS_STATUS_PLUG_PRESENT) &&
+					TPS_STATUS_TO_TYPEC_PORTROLE(status) == role),
+				poll_us, settle_timeout_us, false,
 				tps, TPS_REG_STATUS, &status);
 	if (ret)
 		goto out_unlock;
 	if (err) {
-		ret = -EPROTO;
+		ret = cmd_ret ? cmd_ret : -EPROTO;
 		goto out_unlock;
 	}
 
-	typec_set_pwr_role(tps->port, role);
+	if (tps->port)
+		typec_set_pwr_role(tps->port, role);
 
 out_unlock:
 	mutex_unlock(&tps->lock);
 
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_pr_swap);
+
+VISIBLE_IF_KUNIT int tps6598x_pr_set(struct typec_port *port, enum typec_role role)
+{
+	struct tps6598x *tps = typec_get_drvdata(port);
+
+	return tps6598x_pr_swap(tps, role, TPS_PR_SWAP_CMD_TIMEOUT_MS,
+				TPS_PR_SWAP_TIMEOUT_US, TPS_PR_SWAP_POLL_US);
+}
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_pr_set);
 
 static const struct typec_operations tps6598x_ops = {
 	.dr_set = tps6598x_dr_set,
@@ -955,9 +997,10 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		 * disconnects and retrains the link anew, matching an
 		 * uncoalesced HPD drop. A port with a displayport reference
 		 * reports the pulse out of band instead, as a disconnect and
-		 * a connect (see cd321x_update_work()).
+		 * a connect (see cd321x_update_work()). A port whose DT gives
+		 * apple,no-hpd-synthesis reports none.
 		 */
-		hpd_pulse = !tps->h17_display &&
+		hpd_pulse = !tps->no_hpd_synthesis &&
 			    !(IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode) &&
 			    cd321x->state_valid &&
 			    cd321x->state.alt == cd321x->port_altmode_dp &&
@@ -1504,11 +1547,13 @@ static void cd321x_update_work(struct work_struct *work)
 		goto retry;
 	tipd_boot_host_started(tps, new_role);
 
-	/* A new USB4 route can disturb another port on the shared fabric. */
+	/*
+	 * A new USB4 route can disturb another port on the shared fabric: have
+	 * the display side probe this one again, unless its DT says the display
+	 * side takes only the controller's own HPD reports.
+	 */
 	if (IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode &&
-	    !of_machine_is_compatible("apple,t8140") &&
-	    !of_machine_is_compatible("apple,t8142") &&
-	    usb4_started && !cd321x->display_route_active)
+	    !tps->no_hpd_synthesis && usb4_started && !cd321x->display_route_active)
 		drm_connector_oob_hotplug_event(cd321x->connector_fwnode,
 						connector_status_unknown);
 
@@ -1859,7 +1904,8 @@ static void cd321x_resume_work(struct work_struct *work)
 	fault = atomic_xchg(&cd321x->link_event, 0);
 	ready = atomic_xchg(&cd321x->ready_event, 0);
 	restore = atomic_xchg(&cd321x->restore_event, 0);
-	notes = cd321x_pm_notifications(&cd321x->pm, fault, ready, restore);
+	notes = cd321x_pm_notifications(&cd321x->pm, fault, ready, restore,
+					jiffies_to_msecs(jiffies));
 	if (notes & CD321X_PM_FAULT_ACCEPTED)
 		dev_dbg(tps->dev, "revalidating cable after tunnel state change\n");
 	if (notes & CD321X_PM_FAULT_REFUSED)
@@ -4487,8 +4533,7 @@ int tipd_init(struct tps6598x *tps)
 		return -EPROBE_DEFER;
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
-	tps->h17_display = of_machine_is_compatible("apple,t8140") ||
-			   of_machine_is_compatible("apple,t8142");
+	tps->no_hpd_synthesis = device_property_read_bool(tps->dev, "apple,no-hpd-synthesis");
 	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(tps->reset))
 		return dev_err_probe(tps->dev, PTR_ERR(tps->reset),
