@@ -22,6 +22,8 @@ struct apple_isp {struct hw *hw;int temporal_filter;};
 static struct preset preset;
 static struct isp_format fmt={.preset=&preset};
 static struct isp_format *isp_get_format(struct apple_isp *i,u32 ch){return &fmt;}
+static struct isp_format *isp_get_stream_format(struct apple_isp *i){return &fmt;}
+static void isp_ch_desk_view(struct apple_isp *i,u32 ch){}
 #define ISP_FW_ABI_H17 1
 #define ISP_MBNR_MODE_DISABLE 0
 #define ISP_MBNR_MODE_ENABLE 1
@@ -35,6 +37,7 @@ for name in names:
  effect={'isp_cmd_apple_ch_temporal_filter_start':'temporal_start++;','isp_cmd_apple_ch_motion_history_start':'history++;','isp_cmd_apple_ch_temporal_filter_enable':'enable++;','isp_cmd_apple_ch_temporal_filter_disable':'disable++;if(fail_disable)return -EIO;','isp_ch_configure_pools':'pools++;'}.get(name,'')
  code+='static int '+name+'(struct apple_isp *i,...){'+effect+'return 0;}\n'
 code += 'static bool isp_is_p010(struct apple_isp *i){return false;}\n'
+code += 'static int isp_ch_configure_mlvnr(struct apple_isp *i,u32 ch){return 0;}\n'
 code += 'static int isp_ch_configure_temporal_filter(struct apple_isp *i,u32 ch){temporal_start++;history++;enable++;return 0;}\n'
 code+=body+r'''
 int main(void){

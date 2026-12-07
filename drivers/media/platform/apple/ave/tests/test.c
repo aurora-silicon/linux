@@ -46,13 +46,27 @@ static void start(struct ave_ctx *ctx)
 
 static void frame(struct ave_ctx *ctx, unsigned int slot, bool force)
 {
-	struct vb2_v4l2_buffer src;
+	struct vb2_v4l2_buffer src = {};
 
 	assert(ave_cmd_process(ctx, slot, &src, 0x10012340000ULL,
 			       ctx->sess->p.bitrate, force, false) == 0);
 }
 
 #ifndef TEST_BASELINE
+static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
+{
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+	struct ave_session session = {};
+
+	params(&session.p, AVE_CODEC_H264, width, height);
+	assert(ave_sess_alloc(&dev, &session) == 0);
+	assert(session.ref_b[0].size == luma);
+	assert(session.ref_b[0].alloc == luma * 5 / 4);
+	assert(session.ref_f[0].size == luma / 4);
+	ave_sess_free_bufs(&dev, &session);
+}
+
 static void facts(void)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -155,7 +169,25 @@ static void facts(void)
 						    &decoded) == 0);
 		ave_sess_reply(&dev, &decoded);
 		assert(!session.slot[4].busy && session.slot[4].done);
+		assert(!session.slot[4].dma_faulted);
 		assert(ctx.ready == (int)codec);
+		if (codec == 1) {
+			struct apple_ave_dma_faults dma_faults = { .count = 7 };
+
+			dev.dma_faults = &dma_faults;
+			session.slot[4].done = false;
+			session.done_count = 0;
+			session.done_head = 0;
+			session.slot[4].busy = true;
+			session.busy = 1;
+			session.slot[4].dma_faults = apple_ave_dma_fault_count(dev.dma_faults);
+			session.slot[4].dma_faulted = false;
+			dma_faults.count++;
+			ave_sess_reply(&dev, &decoded);
+			assert(session.slot[4].done && session.slot[4].dma_faulted);
+			ctx.ready--;
+			dev.dma_faults = NULL;
+		}
 		dev.sessions[0] = NULL;
 		ave_sess_free_bufs(&dev, &session);
 		memset(&session, 0, sizeof(session));
@@ -163,6 +195,7 @@ static void facts(void)
 	dev.layout = &ave_layout_26b123;
 	for (unsigned int codec = 1; codec <= 2; codec++) {
 		u32 d = codec == 1 ? 0 : 0x7a8;
+		struct vb2_v4l2_buffer src = {};
 
 		params(&session.p, codec, 1280, 720);
 		session.p.bframes = false;
@@ -181,8 +214,9 @@ static void facts(void)
 		assert(get_unaligned_le32(wire + 0x1370 + d) == 1U);
 		assert(get_unaligned_le32(wire + 0x29d8 + d) == 2U);
 		assert(get_unaligned_le32(wire + 0x29dc + d) == 0xffffffffU);
-		assert(ave_cmd_process(&ctx, 1, NULL, 0x8f0000000ULL,
+		assert(ave_cmd_process(&ctx, 1, &src, 0x8f0000000ULL,
 				       2000000U, false, false) == 0);
+		assert(session.slot[1].src == &src);
 		assert(session.slot[1].bitrate == 2000000U);
 		assert(get_unaligned_le32(wire + 0x1338 + d) == 2000000U);
 		assert(get_unaligned_le32(wire + 0x1340 + d) == 1U);
@@ -380,6 +414,9 @@ int main(int argc, char **argv)
 		return 0;
 	}
 #ifndef TEST_BASELINE
+	t6050_avc_metadata(1152, 640, 65536);
+	t6050_avc_metadata(1920, 1080, 131072);
+	t6050_avc_metadata(1152, 2048, 262144);
 	facts();
 #else
 	(void)test_regs;

@@ -1774,7 +1774,7 @@ impl SepData {
     /// A fresh tracked context for `uid`; with `secret`, a passcode
     /// credential from `bag`'s verify-secret is added. Returns the context
     /// and the verify status (0 when none was asked).
-    fn key_context_for(
+    pub(crate) fn key_context_for(
         &self,
         uid: i32,
         cred: Option<(crate::sks::SpecialHandle, &[u8])>,

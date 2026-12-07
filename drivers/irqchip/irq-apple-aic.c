@@ -329,6 +329,17 @@ static const struct aic_info aic2_t8112_info __initconst = {
 	.fw_suspend	= true,
 };
 
+/* T6020 (M2 Pro): as T8112's, its configuration lost with the SoC's power in a deep sleep */
+static const struct aic_info aic2_t6020_info __initconst = {
+	.version	= 2,
+
+	.irq_cfg	= AIC2_IRQ_CFG,
+
+	.fast_ipi	= true,
+	.local_fast_ipi = true,
+	.fw_suspend	= true,
+};
+
 static const struct aic_info aic3_info __initconst = {
 	.version	= 3,
 
@@ -433,6 +444,10 @@ static const struct of_device_id aic_info_match[] = {
 	{
 		.compatible = "apple,t8112-aic",
 		.data = &aic2_t8112_info,
+	},
+	{
+		.compatible = "apple,t6020-aic",
+		.data = &aic2_t6020_info,
 	},
 	{
 		.compatible = "apple,aic2",
