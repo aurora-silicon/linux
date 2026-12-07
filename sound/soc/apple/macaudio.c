@@ -5086,6 +5086,34 @@ static struct macaudio_platform_cfg macaudio_j575c_cfg = {
 };
 
 /*
+ * J773g (T8132, Mac mini M4): the J616s AOP speaker stream (six 32-bit
+ * playback slots in a 250-BCLK frame) feeding one mono SN012776 amp on the
+ * front slots. Its ADT audio-speaker stream lists no RX (sense) channel, so
+ * the audio node omits "sense" from dma-names and ma->has_sense stays false.
+ * The amp's operating level and DC-blocker setting come from the boot loader,
+ * and the speaker runs behind the v2 "Speaker Protection" lease only
+ * (spk_v2_only): without a live lease owner (speakerguardd v2, AID36 atsp),
+ * the volume stays at hardware mute (0) and speaker PCM starts are refused,
+ * with no legacy unlock fallback or guessed safe_vol. The headphone jack is a
+ * separate card.
+ */
+static struct macaudio_platform_cfg macaudio_j773g_cfg = {
+	.enable_speakers = true,
+	.amp = AMP_SN012776,
+	.speakers = SPKR_1W,
+	.stereo = false,
+	.fe_dai_names = { "j616-pcm-0", "j616-pcm-1", "j616-pcm-2" },
+	.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
+		   SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
+	.secondary_bclk_ratio = 250,
+	.fe_cpu_is_platform = true,
+	/* No headphone codec on this card: the jack is a card of its own. */
+	.route_only_fes = BIT(0),
+	.speaker_fe_channels = 6,
+	.spk_v2_only = true,
+};
+
+/*
  * J773 (Mac mini, M4 Pro): one SN012776 on the AOP's speaker stream. The
  * speaker has not been brought up and has no protection profile, so keep it
  * off as on the J614s: the speaker link is not bound.
@@ -5262,6 +5290,8 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j773-macaudio", .data = &macaudio_j575c_j773_cfg },
 	/* j773    -       cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j773-macaudio-jack", .data = &macaudio_j616_jack_cfg },
+	/* j773g   AID36   sn012776    15      1x 1W    (AOP-fed, no V/I sense, v2-only) */
+	{ .compatible = "apple,j773g-macaudio", .data = &macaudio_j773g_cfg },
 	/* j873    AID48   sn012776    15      1x 1W    (AOP-fed, no V/I sense) */
 	{ .compatible = "apple,j873-macaudio", .data = &macaudio_j873_cfg },
 	/* j775c   -       sn012776    -       1x 1W    (AOP-fed, no sense: speaker off) */
