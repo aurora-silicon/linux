@@ -333,14 +333,16 @@
 	};
 
 	/*
-	 * pcIO outputs. The trackpad's AFE reset is the ADT multi-touch
-	 * function-afe-reset pKW8('pcIO', 0x10000, 0x1c0000): line 0.
+	 * pcIO outputs:
+	 *  0: trackpad AFE reset (ADT function-afe-reset pKW8('pcIO', 0x10000, 0x1c0000))
+	 *  1: SDXC reader power (ADT pcie-sdreader function-sd_pwr_en pKW8('pcIO', 0x0, 0x190000))
 	 */
 	smc_pcio: gpio {
 		compatible = "apple,smc-pcio-gpio";
 		gpio-controller;
 		#gpio-cells = <2>;
-		apple,output-commands = /bits/ 64 <0x001c000000010000>;
+		apple,output-commands = /bits/ 64 <0x001c000000010000>,
+					/bits/ 64 <0x0019000000000000>;
 	};
 
 	smc_hwmon: hwmon {
@@ -1130,10 +1132,17 @@
 	status = "okay";
 };
 
+&pcie2_dart {
+	reg = <0x3 0x8a000000 0x0 0xc000>;
+	power-domains = <&ps_apcie_sys_gp>;
+	status = "okay";
+};
+
 /*
- * Apple N1 (Centauri Wi-Fi + Bluetooth) on APCIE port 0. Aura releases the
- * SMC-controlled N1 reset, brings up the AUS5 PHY, and applies dart-apcie0
- * tunables; Linux owns port training and functions 0..2 on DART streams 1..3.
+ * Internal APCIE:
+ *  - port 0: Apple N1 (Centauri Wi-Fi + Bluetooth), DART streams 1..3
+ *  - port 2: Genesys Logic GL9755 SDXC card reader (ADT pci-bridge2/pcie-sdreader),
+ *    power on SMC pcIO line 1, PERST# on AP GPIO 5, pcie2_dart stream 1.
  */
 &{/soc} {
 	pcie: pcie@1cb0000000 {
@@ -1142,17 +1151,22 @@
 		reg = <0x1c 0xb0000000 0x0 0x1000000>,
 		      <0x3 0x8c000000 0x0 0x4000>,
 		      <0x3 0x88028000 0x0 0x4000>,
-		      <0x3 0x8f010000 0x0 0x4000>;
-		reg-names = "config", "rc", "port0", "phy0";
-		interrupts = <AIC_IRQ 1571 IRQ_TYPE_LEVEL_HIGH>;
+		      <0x3 0x8f010000 0x0 0x4000>,
+		      <0x3 0x8a028000 0x0 0x4000>,
+		      <0x3 0x8f018000 0x0 0x4000>;
+		reg-names = "config", "rc", "port0", "phy0", "port2", "phy2";
+		interrupts = <AIC_IRQ 1571 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1579 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1587 IRQ_TYPE_LEVEL_HIGH>;
 		msi-controller;
 		msi-parent = <&pcie>;
 		msi-ranges = <&aic AIC_IRQ 1879 IRQ_TYPE_EDGE_RISING 32>;
 		iommu-map = <0x100 &pcie0_dart 1 1>,
 			    <0x101 &pcie0_dart 2 1>,
-			    <0x102 &pcie0_dart 3 1>;
+			    <0x102 &pcie0_dart 3 1>,
+			    <0x200 &pcie2_dart 1 1>;
 		iommu-map-mask = <0xffff>;
-		bus-range = <0 1>;
+		bus-range = <0 7>;
 		#address-cells = <3>;
 		#size-cells = <2>;
 		ranges = <0x43000000 0xb 0xc0000000 0xb 0xc0000000 0x0 0x20000000>,
@@ -1197,6 +1211,24 @@
 				/* Filled by the loader */
 				local-bd-address = [00 00 00 00 00 00];
 			};
+		};
+
+		port02: pci@2,0 {
+			device_type = "pci";
+			reg = <0x1000 0x0 0x0 0x0 0x0>;
+			pwren-gpios = <&smc_pcio 1 GPIO_ACTIVE_HIGH>;
+			reset-gpios = <&pinctrl_ap 5 GPIO_ACTIVE_LOW>;
+			bus-range = <2 2>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &port02 0 0 0 0>,
+					<0 0 0 2 &port02 0 0 0 1>,
+					<0 0 0 3 &port02 0 0 0 2>,
+					<0 0 0 4 &port02 0 0 0 3>;
 		};
 	};
 };
@@ -1283,6 +1315,19 @@
 			status = "okay";
 		};
 	};
+
+	/*
+	 * ADT aop-gpio (77 pins). Used by USB4 LSTX lines (19, 21, 25) and
+	 * HDMI HPD; its interrupts belong to the AOP.
+	 */
+	pinctrl_aop: pinctrl@310824000 {
+		compatible = "apple,t8152-pinctrl", "apple,t8103-pinctrl";
+		reg = <0x3 0x10824000 0x0 0x4000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_aop 0 0 77>;
+		apple,npins = <77>;
+	};
 };
 
 /*
@@ -1322,5 +1367,8 @@
 	apple,pmp = <&pmp>;
 	apple,pmp-voter = <0>;
 };
+
+#include "t8152-j873-usb4.dtsi"
+#include "t8152-j804-dcpext.dtsi"
 
 /* Unexposed chassis port instances remain described and disabled. */
