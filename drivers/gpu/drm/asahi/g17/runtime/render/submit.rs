@@ -1119,6 +1119,10 @@ impl crate::g17::Firmware {
                 &mut |event| deferred.push(event),
             )
         });
+        // Drop port locks before locking compute cells (`note_input_consumer`),
+        // matching compute_direct's lock order (ComputeCell -> m5_outer) and avoiding AB-BA deadlock.
+        drop(_m5_outer);
+        drop(_render);
         let entry = self.queues.render.entry(slot)?;
         let started = packet.is_published()
             || entry
