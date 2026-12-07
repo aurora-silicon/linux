@@ -1637,16 +1637,23 @@ static void dcp_hdmi_recheck_work(struct work_struct *work)
 	/* Suspend clears the suppressed latch before publishing count-only mode. */
 	if (smp_load_acquire(&dcp->hdmi_hpd_count_only)) {
 		WRITE_ONCE(dcp->hdmi_hpd_suppressed, true);
+		dcp->hdmi_hpd_retries = 0;
 		return;
 	}
-	if (READ_ONCE(dcp->s2r_hdmi_irq_disabled))
+	if (READ_ONCE(dcp->s2r_hdmi_irq_disabled)) {
+		dcp->hdmi_hpd_retries = 0;
 		return;
+	}
 	settle = dcp_hdmi_settle_enabled(dcp);
 	ret = settle ? dcp_hdmi_recheck_presence(dcp) : 0;
 	if (!ret && !dcp->hdmi_hpd_retries)
 		return;
 	if (ret < 0 || dcp_hdmi_update_locked(dcp) < 0) {
-		if (dcp->hdmi_hpd_retries && --dcp->hdmi_hpd_retries)
+		if (!dcp->hdmi_hpd_retries)
+			dcp->hdmi_hpd_retries = DCP_HDMI_HPD_RETRY_LIMIT;
+		else
+			dcp->hdmi_hpd_retries--;
+		if (dcp->hdmi_hpd_retries)
 			dcp_hdmi_queue_retry(dcp);
 		return;
 	}

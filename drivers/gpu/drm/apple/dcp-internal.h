@@ -1287,6 +1287,8 @@ struct apple_dcp {
 	bool s2r_start_stuck;
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	const struct dcp_s2r_test_ops *s2r_test_ops;
+	/* Fixed-port link requests from the IRQ thread or its retry work. */
+	int (*test_dptx_connect)(struct apple_dcp *dcp, u32 port);
 #endif
 	/* Firmware started by the resume, panel still dark: DPMS on lights it. */
 	bool s2r_prewarmed;
@@ -1565,8 +1567,6 @@ struct apple_dcp {
 	/* Lets a test answer IOMFB method calls in place of the firmware. */
 	void (*test_push)(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			  dcp_callback_t cb, void *cookie);
-	/* Fixed-port link requests from the IRQ thread or its retry work. */
-	int (*test_dptx_connect)(struct apple_dcp *dcp, u32 port);
 	/* Lets a test intercept or fail mailbox sends in dcp_send_message_ret(). */
 	int (*test_send)(struct apple_dcp *dcp, u8 endpoint, u64 message);
 #endif

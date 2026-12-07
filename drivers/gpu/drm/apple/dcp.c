@@ -3767,7 +3767,7 @@ int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	struct dcp_fabric_session session = {};
 	int ret;
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	if (dcp->test_dptx_connect)
 		return dcp->test_dptx_connect(dcp, port);
 #endif
@@ -5931,12 +5931,12 @@ static void dcp_fixed_hdmi_reconnect(struct apple_dcp *dcp, bool poweroff_unplug
 }
 
 /* A rise during the firmware release can reach the IRQ while the port still looks live. */
-static void dcp_hdmi_replay_plug(struct apple_dcp *dcp, bool hpd_high)
+static void dcp_hdmi_replay_plug(struct apple_dcp *dcp, bool wake)
 {
 	guard(mutex)(&dcp->hdmi_off_lock);
 	if (dcp->hdmi_hpd_irq && !READ_ONCE(dcp->s2r_hdmi_irq_disabled) &&
 	    !READ_ONCE(dcp->dptxport[0].connected) &&
-	    (hpd_high || gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0))
+	    (wake || gpiod_get_value_cansleep(dcp->hdmi_hpd) != 0))
 		irq_wake_thread(dcp->hdmi_hpd_irq, dcp);
 }
 

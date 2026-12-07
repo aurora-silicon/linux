@@ -453,6 +453,19 @@ static void dcp_s2r_quiesce_idle_success(struct kunit *test)
 }
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && IS_ENABLED(CONFIG_GPIOLIB)
+struct dcp_s2r_replay_case {
+	const char *name;
+	int masked;
+	int post_enable;
+	bool plugged;
+};
+
+struct dcp_s2r_recheck_case {
+	const char *name;
+	unsigned int first_error;
+	bool persistent;
+};
+
 struct dcp_s2r_hdmi_test {
 	struct apple_dcp dcp;
 	struct apple_connector connector;
@@ -482,10 +495,14 @@ struct dcp_s2r_hdmi_test {
 	bool unplug_after_sample;
 	unsigned int fail_unmasked_sample;
 	bool fail_all_unmasked;
-	bool replay_read_error;
+	const struct dcp_s2r_replay_case *replay;
+	const struct dcp_s2r_recheck_case *recheck;
+	unsigned int masked_errors;
+	unsigned int post_enable_reads;
+	unsigned int retries_in_irq;
+	unsigned int first_retry_budget;
 	unsigned int post_enable_errors;
 	unsigned int irq_errors;
-	bool retry_queued;
 	bool connected_in_irq;
 	unsigned int retry_reads;
 	unsigned int connects;
@@ -554,16 +571,31 @@ static int dcp_s2r_test_hpd(struct gpio_chip *gc, unsigned int line)
 		if (ctx->unplug_after_sample)
 			return sampled;
 	}
-	/* Only the queued retry can read the recovered GPIO level. */
-	if (ctx->replay_read_error && !ctx->dcp.s2r_hdmi_irq_disabled) {
-		if (current_work() == &ctx->dcp.hdmi_recheck_wq.work) {
-			ctx->retry_reads++;
-			return READ_ONCE(ctx->level);
+	if ((ctx->replay || ctx->recheck) && current_work() == &ctx->dcp.hdmi_recheck_wq.work) {
+		ctx->retry_reads++;
+		if (ctx->recheck && ctx->retry_reads == ctx->recheck->first_error + 1)
+			ctx->first_retry_budget = ctx->dcp.hdmi_hpd_retries;
+		if (ctx->recheck && (ctx->retry_reads == ctx->recheck->first_error ||
+				     (ctx->recheck->persistent &&
+				      ctx->retry_reads > ctx->recheck->first_error)))
+			return -EIO;
+		return READ_ONCE(ctx->level);
+	}
+
+	if (ctx->replay) {
+		if (ctx->dcp.s2r_hdmi_irq_disabled) {
+			if (ctx->replay->masked < 0)
+				ctx->masked_errors++;
+			return ctx->replay->masked;
 		}
-		if (kunit_get_current_test())
+		if (kunit_get_current_test()) {
+			/* A low post-enable sample makes replay read the GPIO once more. */
+			if (++ctx->post_enable_reads == 1 && ctx->replay->post_enable == 0)
+				return 0;
 			ctx->post_enable_errors++;
-		else
+		} else {
 			ctx->irq_errors++;
+		}
 		return -EIO;
 	}
 	/* Inject the error in suspend/resume, independently of the threaded IRQ's read. */
@@ -578,12 +610,14 @@ static irqreturn_t dcp_s2r_test_hotplug(int irq, void *data)
 {
 	struct dcp_s2r_hdmi_test *ctx = container_of(data, struct dcp_s2r_hdmi_test, dcp);
 
-	if (ctx->replay_read_error) {
+	if (ctx->replay || ctx->recheck) {
 		irqreturn_t ret = dcp_dp2hdmi_hpd(irq, data);
 
 		/* The worker synchronizes this IRQ before touching the port. */
+		if (ctx->recheck)
+			WRITE_ONCE(ctx->level, 1);
+		ctx->retries_in_irq = ctx->dcp.hdmi_hpd_retries;
 		ctx->connected_in_irq = ctx->dcp.dptxport[0].connected;
-		ctx->retry_queued = delayed_work_pending(&ctx->dcp.hdmi_recheck_wq);
 		complete(&ctx->hotplug);
 		return ret;
 	}
@@ -884,37 +918,48 @@ static void dcp_s2r_test_drain_replay(void *data)
 	disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
 }
 
-static const bool dcp_s2r_replay_plugged[] = { false, true };
-KUNIT_ARRAY_PARAM(dcp_s2r_replay, dcp_s2r_replay_plugged, NULL);
-
-static void dcp_s2r_v27_hdmi_replay_read_error(struct kunit *test)
+static void dcp_s2r_test_enable_recheck(struct kunit *test, struct apple_dcp *dcp)
 {
-	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
-	struct apple_dcp *dcp = &ctx->dcp;
-	bool plugged = *(const bool *)test->param_value;
-
-	dcp_fabric_init(dcp);
 	enable_delayed_work(&dcp->hdmi_recheck_wq);
 	KUNIT_ASSERT_EQ(test, devm_add_action_or_reset(dcp->dev, dcp_s2r_test_drain_replay, dcp),
 			0);
 	dcp->test_dptx_connect = dcp_s2r_test_connect_port;
 	dcp->dptxport[0].connected = false;
+}
+
+static const struct dcp_s2r_replay_case dcp_s2r_replay_cases[] = {
+	{ "masked high, recover low", 1, -EIO, false },
+	{ "masked high, recover high", 1, -EIO, true },
+	{ "all reads fail, recover low", -EIO, -EIO, false },
+	{ "all reads fail, recover high", -EIO, -EIO, true },
+	{ "low then fallback read fails", 0, 0, true },
+};
+
+KUNIT_ARRAY_PARAM_DESC(dcp_s2r_replay, dcp_s2r_replay_cases, name);
+
+static void dcp_s2r_v27_hdmi_replay_read_error(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	const struct dcp_s2r_replay_case *param = test->param_value;
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp_fabric_init(dcp);
+	dcp_s2r_test_enable_recheck(test, dcp);
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_suspend(dcp), 0);
 	KUNIT_ASSERT_TRUE(test, irqd_irq_disabled(irq_get_irq_data(dcp->hdmi_hpd_irq)));
-	ctx->level = 1;
-	ctx->unplug_while_masked = !plugged;
-	ctx->unplug_after_sample = true;
-	ctx->replay_read_error = true;
+	ctx->level = param->plugged;
+	ctx->replay = param;
 	KUNIT_ASSERT_EQ(test, dcp_v27_sleep_resume(dcp, false), 0);
 	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ctx->masked_errors, (unsigned int)(param->masked < 0));
 	KUNIT_EXPECT_EQ(test, ctx->post_enable_errors, 1U);
 	KUNIT_EXPECT_EQ(test, ctx->irq_errors, 1U);
 	KUNIT_EXPECT_FALSE(test, ctx->connected_in_irq);
-	KUNIT_EXPECT_TRUE(test, ctx->retry_queued);
+	KUNIT_EXPECT_EQ(test, ctx->retries_in_irq, 5U);
 	flush_delayed_work(&dcp->hdmi_recheck_wq);
-	KUNIT_EXPECT_EQ(test, ctx->retry_reads, plugged ? 2U : 1U);
-	KUNIT_EXPECT_EQ(test, ctx->connects, (unsigned int)plugged);
-	KUNIT_EXPECT_EQ(test, dcp->dptxport[0].connected, plugged);
+	KUNIT_EXPECT_EQ(test, ctx->retry_reads, param->plugged ? 2U : 1U);
+	KUNIT_EXPECT_EQ(test, ctx->connects, (unsigned int)param->plugged);
+	KUNIT_EXPECT_EQ(test, dcp->dptxport[0].connected, param->plugged);
 	KUNIT_EXPECT_EQ(test, dcp->hdmi_hpd_retries, 0U);
 }
 
@@ -1186,6 +1231,46 @@ static void dcp_s2r_test_hdmi_fabric(struct kunit *test, struct apple_dcp *dcp)
 	dcp->nr_typec_routes = 1;
 }
 
+/* Recheck reads presence, samples it for the update, then reads HPD before and after debounce. */
+static const struct dcp_s2r_recheck_case dcp_s2r_recheck_cases[] = {
+	{ "presence read fails", 1, false },
+	{ "post-debounce read fails", 4, false },
+	{ "persistent error after debounce", 4, true },
+};
+
+KUNIT_ARRAY_PARAM_DESC(dcp_s2r_recheck, dcp_s2r_recheck_cases, name);
+
+static void dcp_s2r_v27_hdmi_recheck_read_error(struct kunit *test)
+{
+	struct dcp_s2r_hdmi_test *ctx = dcp_s2r_hdmi_setup(test);
+	const struct dcp_s2r_recheck_case *param = test->param_value;
+	struct apple_dcp *dcp = &ctx->dcp;
+	unsigned int i;
+
+	if (dcp_typec_ordered_dual_stream())
+		kunit_skip(test, "ordered dual-stream routes do not settle HPD");
+	dcp_s2r_test_hdmi_fabric(test, dcp);
+	dcp_s2r_test_enable_recheck(test, dcp);
+	ctx->recheck = param;
+	/* The IRQ sees low and clears an earlier retry. HPD rises before oneshot unmask. */
+	dcp->hdmi_hpd_retries = 1;
+	KUNIT_ASSERT_EQ(test, generic_handle_irq_safe(dcp->hdmi_hpd_irq), 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&ctx->hotplug, HZ), 0UL);
+	KUNIT_EXPECT_EQ(test, ctx->retries_in_irq, 0U);
+	KUNIT_EXPECT_FALSE(test, ctx->connected_in_irq);
+
+	/* Drain the ordinary recheck, up to five retries and the final settle recheck. */
+	for (i = 0; i < 7; i++)
+		flush_delayed_work(&dcp->hdmi_recheck_wq);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->hdmi_recheck_wq));
+	KUNIT_EXPECT_EQ(test, dcp->hdmi_hpd_retries, 0U);
+	/* Five failing presence reads, or one complete update plus one stable sample. */
+	KUNIT_EXPECT_EQ(test, ctx->first_retry_budget, 5U);
+	KUNIT_EXPECT_EQ(test, ctx->retry_reads, param->first_error + 5);
+	KUNIT_EXPECT_EQ(test, ctx->connects, (unsigned int)!param->persistent);
+	KUNIT_EXPECT_EQ(test, dcp->dptxport[0].connected, !param->persistent);
+}
+
 static void dcp_s2r_test_retry_unplug(struct kunit *test, struct dcp_s2r_hdmi_test *ctx)
 {
 	struct apple_dcp *dcp = &ctx->dcp;
@@ -1200,8 +1285,8 @@ static void dcp_s2r_test_retry_unplug(struct kunit *test, struct dcp_s2r_hdmi_te
 	KUNIT_EXPECT_EQ(test, dcp->hdmi_presence.generation, generation);
 
 	ctx->release_error = 0;
-	dcp_v27_hdmi_sample(dcp, false, NULL);
-	dcp_v27_hdmi_sample(dcp, false, NULL);
+	dcp_v27_hdmi_sample(dcp, NULL);
+	dcp_v27_hdmi_sample(dcp, NULL);
 	KUNIT_EXPECT_EQ(test, ctx->releases, 2U);
 	KUNIT_EXPECT_FALSE(test, dcp->dptxport[0].connected);
 	KUNIT_EXPECT_FALSE(test, dcp->hdmi_release_retry);
@@ -1233,7 +1318,7 @@ static void dcp_s2r_v27_hdmi_standby(struct kunit *test)
 
 	dcp_s2r_hdmi_irq_disable(dcp);
 	start = jiffies;
-	dcp_v27_hdmi_sample(dcp, false, NULL);
+	dcp_v27_hdmi_sample(dcp, NULL);
 	KUNIT_ASSERT_TRUE(test, delayed_work_pending(dw));
 	KUNIT_EXPECT_TRUE(test, time_after_eq(dw->timer.expires,
 					      start + msecs_to_jiffies(DCP_HDMI_OFF_UNPLUG_MS)));
@@ -1242,7 +1327,7 @@ static void dcp_s2r_v27_hdmi_standby(struct kunit *test)
 	fsleep(USEC_PER_MSEC);
 	WRITE_ONCE(ctx->level, 1);
 	dcp_s2r_hdmi_irq_enable(dcp);
-	dcp_v27_hdmi_sample(dcp, false, NULL);
+	dcp_v27_hdmi_sample(dcp, NULL);
 	KUNIT_ASSERT_FALSE(test, delayed_work_pending(dw));
 
 	/* A second standby pulse at 2500 ms needs its own three seconds. */
@@ -1322,9 +1407,9 @@ static void dcp_s2r_v27_hdmi_standby_late_rise(struct kunit *test)
 	atomic64_set(&dcp->hdmi_hpd_edges, 7);
 	dcp_s2r_hdmi_irq_disable(dcp);
 	dcp_hdmi_drain_pulse(dcp);
-	dcp_v27_hdmi_sample(dcp, false, NULL);
+	dcp_v27_hdmi_sample(dcp, NULL);
 	dcp_s2r_hdmi_irq_enable(dcp);
-	dcp_v27_hdmi_sample(dcp, false, NULL);
+	dcp_v27_hdmi_sample(dcp, NULL);
 	KUNIT_ASSERT_TRUE(test, delayed_work_pending(dw));
 	KUNIT_EXPECT_EQ(test, dcp->hdmi_off_unplug_edges, 7);
 
@@ -1693,6 +1778,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_v27_hdmi_plug_gpio_error),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_masked_plug),
 	KUNIT_CASE_PARAM(dcp_s2r_v27_hdmi_replay_read_error, dcp_s2r_replay_gen_params),
+	KUNIT_CASE_PARAM(dcp_s2r_v27_hdmi_recheck_read_error, dcp_s2r_recheck_gen_params),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_converter_pulse),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_refused_service),
 	KUNIT_CASE(dcp_s2r_v27_hdmi_idle_pulse),

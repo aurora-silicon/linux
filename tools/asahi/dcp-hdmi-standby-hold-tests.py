@@ -205,10 +205,10 @@ static int dcp_hdmi_release_low(struct apple_dcp *dcp, enum dcp_hdmi_release_sco
 	return 1;
 }
 
-static void dcp_hdmi_replay_plug(struct apple_dcp *dcp, bool hpd_high)
+static void dcp_hdmi_replay_plug(struct apple_dcp *dcp, bool wake)
 {
 	(void)dcp;
-	(void)hpd_high;
+	(void)wake;
 }
 
 static void dcp_mode_invalidate(int *s) { (void)s; }
@@ -248,7 +248,6 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 	struct apple_connector hdmi = { 1 };
 	struct gpio_desc gpio;
 	struct apple_dcp dcp;
-	int pre = 0;
 	int i = 0;
 
 	memset(&dcp, 0, sizeof(dcp));
@@ -273,10 +272,7 @@ static int run(int line, const char *name, int (*hpd)(long), const struct event 
 				cancel_delayed_work(&dcp.hdmi_off_unplug_wq);
 			} else if (ev[i].kind == MASKED_SAMPLE || ev[i].kind == UNMASKED_SAMPLE) {
 				dcp.s2r_hdmi_irq_disabled = ev[i].kind == MASKED_SAMPLE;
-				if (dcp.s2r_hdmi_irq_disabled)
-					pre = dcp_v27_hdmi_sample(&dcp, false, NULL);
-				else
-					dcp_v27_hdmi_sample(&dcp, pre > 0, NULL);
+				dcp_v27_hdmi_sample(&dcp, NULL);
 			} else {
 				hotplug(&dcp, &c);
 			}
