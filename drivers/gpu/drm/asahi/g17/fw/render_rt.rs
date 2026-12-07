@@ -8,34 +8,14 @@ use super::{
 };
 use kernel::prelude::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) struct RayQueryStage {
     pub(crate) intersection: IntersectionTables,
     pub(crate) scratch: ScratchRequest,
 }
 
 impl RayQueryStage {
-    pub(crate) const NONE: Self = Self {
-        intersection: IntersectionTables::NONE,
-        scratch: ScratchRequest::NONE,
-    };
-    pub(crate) const NONE_PAIR: [Self; 2] = [Self::NONE; 2];
-
-    pub(crate) fn enabled(&self) -> bool {
-        self.intersection.enabled() || self.scratch.enabled()
-    }
-
-    fn all_zero(bytes: &[u8]) -> bool {
-        let chunks = bytes.chunks_exact(8);
-        let rem = chunks.remainder();
-        chunks.into_iter().all(|c| u64::from_ne_bytes(c.try_into().unwrap()) == 0)
-            && rem.iter().all(|&b| b == 0)
-    }
-
     fn parse(bytes: &[u8]) -> Result<Self> {
-        if Self::all_zero(bytes) {
-            return Ok(Self::NONE);
-        }
         let mut wire = [0u8; 56];
         wire[..bytes.len()].copy_from_slice(bytes);
         let layout = u64::from_le_bytes(wire[..8].try_into().unwrap());
@@ -45,24 +25,14 @@ impl RayQueryStage {
         Ok(Self { intersection, scratch })
     }
 
-    /// Parses a vertex/fragment ray-query pair, returning `None` without copying
-    /// when neither stage is enabled (the common non-ray-query render case).
-    pub(crate) fn parse_pair_opt(bytes: &[u8]) -> Result<Option<[Self; 2]>> {
-        if bytes.is_empty() || Self::all_zero(bytes) {
-            return Ok(None);
-        }
-        if bytes.get(112..).is_some_and(|tail| !Self::all_zero(tail)) {
+    pub(crate) fn parse_pair(bytes: &[u8]) -> Result<[Self; 2]> {
+        if bytes.get(112..).is_some_and(|tail| tail.iter().any(|&b| b != 0)) {
             return Err(EINVAL);
         }
         let mut wire = [0u8; 112];
         let count = bytes.len().min(wire.len());
         wire[..count].copy_from_slice(&bytes[..count]);
-        let pair = [Self::parse(&wire[..56])?, Self::parse(&wire[56..])?];
-        if pair[0].enabled() || pair[1].enabled() {
-            Ok(Some(pair))
-        } else {
-            Ok(None)
-        }
+        Ok([Self::parse(&wire[..56])?, Self::parse(&wire[56..])?])
     }
 }
 

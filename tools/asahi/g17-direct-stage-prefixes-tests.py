@@ -261,13 +261,6 @@ struct RenderEntry {{
 
 struct RenderState {{
     entries: Vec<Option<RenderEntry>>,
-    populated_mask: u64,
-}}
-impl RenderState {{
-    fn from_entries(entries: Vec<Option<RenderEntry>>) -> Self {{
-        let populated_mask = entries.iter().enumerate().fold(0u64, |m, (i, e)| if e.is_some() {{ m | (1u64 << i) }} else {{ m }});
-        Self {{ entries, populated_mask }}
-    }}
 }}
 
 struct ComputeQueue;
@@ -333,10 +326,12 @@ fn main() {{
     // 1. Single-pair staged render: direct own_dependencies() == mutex Registry::render_dependencies().
     let slot1_pair = Pair {{ owner: 1, seqs: vec![3, 5] }};
     let reg_single = Registry {{
-        render: RenderState::from_entries(vec![
-            None,
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_pair.clone()), borrowed_dependencies: None }}),
-        ]),
+        render: RenderState {{
+            entries: vec![
+                None,
+                Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_pair.clone()), borrowed_dependencies: None }}),
+            ],
+        }},
         compute: vec![],
     }};
     let staged = staged_pkt(Some(5), Some(3));
@@ -365,11 +360,13 @@ fn main() {{
     let slot1_only5 = Pair {{ owner: 1, seqs: vec![5] }};
     let sib_seq3 = Pair {{ owner: 1, seqs: vec![3] }};
     let reg_live_sib = Registry {{
-        render: RenderState::from_entries(vec![
-            None,
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), borrowed_dependencies: None }}),
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_seq3.clone()), borrowed_dependencies: None }}),
-        ]),
+        render: RenderState {{
+            entries: vec![
+                None,
+                Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), borrowed_dependencies: None }}),
+                Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_seq3.clone()), borrowed_dependencies: None }}),
+            ],
+        }},
         compute: vec![],
     }};
     let direct_miss = slot1_only5.own_dependencies(1, &staged).unwrap();
@@ -386,11 +383,13 @@ fn main() {{
 
     // 5. Borrowed sibling pair (slot 2 lent out, pair=None, borrowed_dependencies=Some) holding seq 3:
     let reg_borrowed_sib = Registry {{
-        render: RenderState::from_entries(vec![
-            None,
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), borrowed_dependencies: None }}),
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: None, borrowed_dependencies: Some(BorrowedDeps {{ pair: sib_seq3 }}) }}),
-        ]),
+        render: RenderState {{
+            entries: vec![
+                None,
+                Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), borrowed_dependencies: None }}),
+                Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: None, borrowed_dependencies: Some(BorrowedDeps {{ pair: sib_seq3 }}) }}),
+            ],
+        }},
         compute: vec![],
     }};
     let mutex_borrowed = reg_borrowed_sib.render_dependencies(1, &staged, 0).unwrap();
@@ -401,11 +400,13 @@ fn main() {{
     // 6. Sibling pair holding only newer work (seq 10 > wait_through[0]=5): direct allowed and matches mutex.
     let sib_newer = Pair {{ owner: 1, seqs: vec![10] }};
     let reg_newer_sib = Registry {{
-        render: RenderState::from_entries(vec![
-            None,
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_pair.clone()), borrowed_dependencies: None }}),
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_newer), borrowed_dependencies: None }}),
-        ]),
+        render: RenderState {{
+            entries: vec![
+                None,
+                Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_pair.clone()), borrowed_dependencies: None }}),
+                Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_newer), borrowed_dependencies: None }}),
+            ],
+        }},
         compute: vec![],
     }};
     assert!(!reg_newer_sib.has_other_pair_dependencies(1, 1, &staged).unwrap(),

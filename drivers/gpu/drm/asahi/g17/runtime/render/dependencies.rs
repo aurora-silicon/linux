@@ -21,13 +21,7 @@ impl Registry {
     ) -> Result<Frontier> {
         let mut frontier = Frontier::new();
         let compute = packet.engine() == crate::g17::job::Engine::Compute;
-        let mut mask = self.render.populated_mask;
-        while mask != 0 {
-            let slot = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let Some(entry) = self.render.entries[slot].as_ref() else {
-                continue;
-            };
+        for entry in self.render.entries.iter().flatten() {
             if let Some(pair) = entry.pair.as_ref() {
                 pair.collect_dependencies(
                     owner,
@@ -54,13 +48,7 @@ impl Registry {
         packet: &Arc<Packet>,
     ) -> Result<Frontier> {
         let mut frontier = Frontier::new();
-        let mut mask = self.render.populated_mask;
-        while mask != 0 {
-            let slot = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let Some(entry) = self.render.entries[slot].as_ref() else {
-                continue;
-            };
+        for entry in self.render.entries.iter().flatten() {
             if let Some(pair) = entry.pair.as_ref() {
                 pair.collect_tiling_dependencies(
                     owner,
@@ -98,15 +86,12 @@ impl Registry {
         if prefixes[0].is_none() && prefixes[1].is_none() {
             return Ok(false);
         }
-        let mut mask = self.render.populated_mask & !(1u64 << usize::from(slot));
-        if mask == 0 {
-            return Ok(false);
-        }
         let mut frontier = Frontier::new();
-        while mask != 0 {
-            let index = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let Some(entry) = self.render.entries[index].as_ref() else {
+        for (index, entry) in self.render.entries.iter().enumerate() {
+            if usize::from(slot) == index {
+                continue;
+            }
+            let Some(entry) = entry.as_ref() else {
                 continue;
             };
             if entry.reservation.owner != owner {

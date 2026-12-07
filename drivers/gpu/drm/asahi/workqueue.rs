@@ -29,7 +29,6 @@ use crate::{
     event,
     fw,
     gpu,
-    mmu,
     regs, //
 };
 use core::any::Any;
@@ -360,8 +359,6 @@ where
     vm_slot: u32,
     callback: Option<C>,
     fence: dma_fence::Fence,
-    _vm_job: Arc<mmu::VmJobGuard>,
-    _vm_bind: Arc<mmu::VmBind>,
 }
 
 pub(crate) trait GenSubmittedWork: Send + Sync {
@@ -369,7 +366,6 @@ pub(crate) trait GenSubmittedWork: Send + Sync {
     fn value(&self) -> event::EventValue;
     fn wptr(&self) -> u32;
     fn set_wptr(&mut self, wptr: u32);
-    fn quarantine_vm(&self);
     fn mark_error(&mut self, error: WorkError);
     fn complete(&mut self);
     fn get_fence(&self) -> dma_fence::Fence;
@@ -418,10 +414,6 @@ impl<O: OpaqueCommandObject, C: FnOnce(Option<WorkError>) + Send + Sync> GenSubm
 
     fn set_wptr(&mut self, wptr: u32) {
         self.wptr = wptr;
-    }
-
-    fn quarantine_vm(&self) {
-        self._vm_job.quarantine();
     }
 
     fn complete(&mut self) {
@@ -525,8 +517,6 @@ pub(crate) struct Job {
     submitted: bool,
     event_count: usize,
     fence: dma_fence::Fence,
-    vm_job: Arc<mmu::VmJobGuard>,
-    vm_bind: Arc<mmu::VmBind>,
 }
 
 #[versions(AGX)]
@@ -554,13 +544,6 @@ impl Job::ver {
         self.event_info.value.increment();
     }
 
-
-    /// Pre-reserve space for the expected number of commands in this job,
-    /// so that add()/add_cb() calls do not trigger per-command KVec reallocs.
-    pub(crate) fn reserve(&mut self, command_count: usize) -> Result {
-        self.pending.reserve(command_count, GFP_KERNEL)?;
-        Ok(())
-    }
     pub(crate) fn add<O: OpaqueCommandObject + 'static>(
         &mut self,
         command: O,
@@ -582,8 +565,7 @@ impl Job::ver {
 
         let fence = self.fence.clone();
         let value = self.event_info.value.next();
-        let vm_job = self.vm_job.clone();
-        let vm_bind = self.vm_bind.clone();
+
         self.pending.push(
             KBox::try_pin_init(
                 try_pin_init!(SubmittedWorkContainer {
@@ -596,8 +578,6 @@ impl Job::ver {
                         wptr: 0,
                         vm_slot,
                         fence,
-                        _vm_job: vm_job,
-                        _vm_bind: vm_bind,
                     }, GFP_KERNEL)?
                 }),
                 GFP_KERNEL,
@@ -904,7 +884,6 @@ impl<'a> Drop for JobSubmission::ver<'a> {
         mod_pr_debug!("WorkQueue({:?}): Dropping JobSubmission\n", inner.pipe_type);
 
         let new_len = inner.pending.len() - self.command_count;
-        // Job retains its guard until this submission drops the queue lock.
         inner.pending.truncate(new_len);
 
         let pipe_type = inner.pipe_type;
@@ -983,11 +962,13 @@ impl WorkQueue::ver {
         let ring = alloc.shared.array_empty(size as usize)?;
         let mut prio = *raw::PRIORITY.get(priority as usize).ok_or(EINVAL)?;
 
-        let _ = cfg;
         #[ver(G == G14X)]
-        let preempt_auto = true;
+        let preempt_auto = cfg.chip_id == 0x6021;
         #[ver(G != G14X)]
-        let preempt_auto = false;
+        let preempt_auto = {
+            let _ = cfg;
+            false
+        };
         let preempt = match module_parameters::compute_preempt.value() {
             -1 => preempt_auto || debug_enabled(DebugFlags::Debug0),
             value => value != 0,
@@ -1065,7 +1046,7 @@ impl WorkQueue::ver {
             pipe_type,
             size,
             wptr: 0,
-            pending: KVec::with_capacity(8, GFP_KERNEL)?,
+            pending: KVec::new(),
             last_completed_work: None,
             last_token: None,
             event: None,
@@ -1108,13 +1089,7 @@ impl WorkQueue::ver {
         self.inner.lock().order.has_published(event_seq)
     }
 
-    pub(crate) fn new_job(
-        self: &Arc<Self>,
-        fence: dma_fence::Fence,
-        vm_job: Arc<mmu::VmJobGuard>,
-        vm_bind: Arc<mmu::VmBind>,
-    ) -> Result<Job::ver> {
-        let pending = KVec::with_capacity(2, GFP_KERNEL)?;
+    pub(crate) fn new_job(self: &Arc<Self>, fence: dma_fence::Fence) -> Result<Job::ver> {
         let mut inner = self.inner.lock();
 
         if inner.event.is_none() {
@@ -1154,13 +1129,11 @@ impl WorkQueue::ver {
                 info_ptr: self.info_pointer,
             },
             start_value,
-            pending,
+            pending: KVec::new(),
             event_count: 0,
             committed: false,
             submitted: false,
             fence,
-            vm_job,
-            vm_bind,
         })
     }
 
@@ -1198,9 +1171,7 @@ pub(crate) trait WorkQueue {
 
     fn signal(&self) -> bool;
     fn mark_error(&self, value: event::EventValue, error: WorkError);
-    /// Fails all pending commands. Returns true when commands were left pinned: the caller
-    /// must then keep its reference to this queue, whose ring they still point at.
-    fn fail_all(&self, error: WorkError) -> bool;
+    fn fail_all(&self, error: WorkError);
 }
 
 #[versions(AGX)]
@@ -1357,7 +1328,7 @@ impl WorkQueue for WorkQueue::ver {
     }
 
     /// Mark all of this queue's work as having failed, and complete it.
-    fn fail_all(&self, error: WorkError) -> bool {
+    fn fail_all(&self, error: WorkError) {
         // If anything is marked completed, we can consider it successful
         // at this point, even if we didn't get the signal event yet.
         self.signal();
@@ -1370,7 +1341,7 @@ impl WorkQueue for WorkQueue::ver {
             if inner.order.pending_jobs > 0 || !inner.pending.is_empty() {
                 pr_crit!("WorkQueue: fail_all() called with no event and pending jobs.\n");
             }
-            return false;
+            return;
         }
 
         mod_pr_debug!(
@@ -1395,33 +1366,24 @@ impl WorkQueue for WorkQueue::ver {
         core::mem::drop(inner);
         core::mem::drop(held);
 
-        let pinned = !cmds.is_empty();
         for mut cmd in cmds {
-            cmd.as_mut().inner_mut().quarantine_vm();
             cmd.as_mut().inner_mut().mark_error(error);
             cmd.as_mut().inner_mut().complete();
-            // No confirmed GPU stop exists after a firmware crash; retain command resources until reboot.
-            core::mem::forget(cmd);
         }
-        pinned
     }
 }
 
 /// Returns whether writing `count` ring entries from `wptr` would move the write pointer onto
 /// `doneptr`, the firmware's done pointer, in a ring of `size` entries.
-///
-/// O(1) modular range check: `doneptr` lies in `(wptr, wptr + count] mod size`.
 fn ring_reaches_done(wptr: u32, count: usize, size: u32, doneptr: u32) -> bool {
-    if count == 0 || size == 0 || doneptr >= size || wptr >= size {
-        return false;
+    let mut wptr = wptr;
+    for _ in 0..count {
+        wptr = (wptr + 1) % size;
+        if wptr == doneptr {
+            return true;
+        }
     }
-    // Forward distance from wptr to doneptr, excluding wptr itself.
-    let distance = if doneptr > wptr {
-        doneptr - wptr - 1
-    } else {
-        size - wptr - 1 + doneptr
-    };
-    (distance as usize) < count
+    false
 }
 
 #[kunit_tests(asahi_legacy_inline_workqueue)]
@@ -1439,45 +1401,10 @@ mod tests {
         assert!(ring_reaches_done(5, 3, 8, 6));
         assert!(ring_reaches_done(5, 3, 8, 0));
         assert!(!ring_reaches_done(5, 3, 8, 1));
-    }
-
-    #[test]
-    fn ring_reaches_done_zero_count_is_always_false() {
-        assert!(!ring_reaches_done(0, 0, 8, 1));
-        assert!(!ring_reaches_done(5, 0, 8, 6));
-        assert!(!ring_reaches_done(0, 0, 8, 0));
-    }
-
-    #[test]
-    fn ring_reaches_done_full_ring_wrap() {
-        // Writing 7 entries in a ring of 8 starting from 6: covers slots 7,0,1,2,3,4,5.
-        assert!(ring_reaches_done(6, 7, 8, 7));
-        assert!(ring_reaches_done(6, 7, 8, 0));
-        assert!(ring_reaches_done(6, 7, 8, 5));
-        // Slot 6 (the starting wptr) is not written.
-        assert!(!ring_reaches_done(6, 7, 8, 6));
-    }
-
-    #[test]
-    fn ring_reaches_done_single_entry() {
-        // Writing 1 entry from slot 3 covers only slot 4.
-        assert!(ring_reaches_done(3, 1, 8, 4));
-        assert!(!ring_reaches_done(3, 1, 8, 3));
-        assert!(!ring_reaches_done(3, 1, 8, 5));
-        // Wrap: writing 1 entry from slot 7 covers only slot 0.
-        assert!(ring_reaches_done(7, 1, 8, 0));
-        assert!(!ring_reaches_done(7, 1, 8, 7));
-        assert!(!ring_reaches_done(7, 1, 8, 1));
-    }
-
-    #[test]
-    fn ring_reaches_done_out_of_range_is_false() {
-        // doneptr >= size or wptr >= size are out of range; submit() rejects
-        // them before calling, but the function must still return false.
+        // A done pointer outside the ring never matches here; submit() refuses it on its own
+        // (`doneptr >= size`) before asking.
         assert!(!ring_reaches_done(5, 3, 8, 8));
         assert!(!ring_reaches_done(5, 3, 8, u32::MAX));
-        assert!(!ring_reaches_done(8, 3, 8, 1));
-        assert!(!ring_reaches_done(u32::MAX, 3, 8, 1));
     }
 
     #[test]

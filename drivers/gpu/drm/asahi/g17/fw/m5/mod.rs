@@ -33,6 +33,5 @@ pub(crate) mod render_tail;
 pub(crate) mod render_registers;
 
 pub(crate) mod render_assembly;
-pub(crate) mod render_template;
 
 pub(crate) mod target;

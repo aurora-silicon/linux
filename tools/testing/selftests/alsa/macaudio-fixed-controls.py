@@ -33,7 +33,6 @@ PREFIX = r'''
 #include <errno.h>
 #define SNDRV_CTL_ELEM_ACCESS_WRITE 2
 #define SNDRV_CTL_ELEM_ACCESS_INACTIVE 256
-#define SNDRV_CTL_ELEM_ACCESS_USER (1 << 29)
 #define SNDRV_CTL_EVENT_MASK_INFO 2
 #define SNDRV_CTL_EVENT_MASK_VALUE 1
 #define SNDRV_CTL_ELEM_TYPE_ENUMERATED 3
@@ -81,7 +80,6 @@ struct macaudio_snd_data {
 static bool macaudio_spk_leased(const struct macaudio_snd_data *ma) { return ma->spk_iface == 1; }
 #define GFP_KERNEL 0
 #define devm_kcalloc(d, n, s, g) calloc(n, s)
-#define devm_kfree(d, p) free(p)
 #define kzalloc_obj(o) calloc(1, sizeof(o))
 #define kfree free
 #define simple_strtoul strtoul
@@ -287,8 +285,7 @@ static void hpf_scenario(void)
   check(regs[0].reg == 6 && regs[1].reg == 6, "safe 800 Hz", "HPF");
   check(macaudio_spk_set_hpf(&ma, true) == 0, "grant", "HPF");
   for (i = 0; i < 2; i++) check(regs[i].reg == (initial + i) % 7, "restore each amp DT corner", "HPF");
-  macaudio_spk_drop_hpfs(&ma);
-  check(!ma.spk_hpfs && !ma.spk_hpf_granted && !ma.spk_nr_hpfs, "drop clears capture", "HPF");
+  free(ma.spk_hpfs); free(ma.spk_hpf_granted);
  }
 #ifdef HAVE_DYNAMIC_HPF_SAFE_ITEM
  /* Dynamic safe-corner selection picks the highest "<N> Hz" item, regardless of order. */
@@ -377,7 +374,6 @@ def main():
               function(ma, "macaudio_protect_sense"),
               *(["#define HAVE_DYNAMIC_HPF_SAFE_ITEM 1", function(ma, "macaudio_hpf_safe_item")]
                 if has_dyn_hpf else [function(ma, "macaudio_enum_item")]),
-              function(ma, "macaudio_spk_drop_hpfs"),
               function(ma, "macaudio_spk_take_hpfs"),
               function(ma, "macaudio_spk_set_hpf")]
     if "static int macaudio_set_fixed_hpf(" in ma:

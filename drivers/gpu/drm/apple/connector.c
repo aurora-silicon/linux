@@ -17,7 +17,6 @@
 
 #include "dcp-internal.h"
 #include "iomfb_m4.h"
-#include "iomfb_v27.h"
 
 void apple_connector_edid_init(struct apple_connector *connector)
 {
@@ -307,8 +306,6 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 
 	if (dcp && iomfb_is_m4(dcp))
 		iomfb_m4_debugfs_init(dcp, root);
-	if (dcp && dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->main_display)
-		iomfb_v27_debugfs_init(dcp, root);
 	if (dcp && dcp->notch_rows && dcp_notch_dynamic(dcp))
 		debugfs_create_file("notch", 0444, root, dcp, &notch_fops);
 
@@ -351,13 +348,6 @@ static void dcp_connector_set_dict(struct apple_connector *connector,
 void dcp_connector_update_dict(struct apple_connector *connector, const char *key,
 			       struct dcp_chunks *chunks)
 {
-	if (!connector) {
-		kvfree(chunks->data);
-		chunks->data = NULL;
-		chunks->length = 0;
-		return;
-	}
-
 	mutex_lock(&connector->chunk_lock);
 	if (!strcmp(key, "ColorElements"))
 		dcp_connector_set_dict(connector, &connector->color_elements, chunks);

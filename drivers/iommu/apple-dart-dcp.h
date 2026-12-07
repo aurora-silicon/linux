@@ -413,27 +413,6 @@ static int apple_dart_dcp_arena(struct apple_dart_dcp *dcp)
 	return slots >= DCP_DART_SCANOUT_SLOTS ? 0 : -ENOSPC;
 }
 
-/*
- * The @i-th memory-region entry of @consumer in *@node, NULL for one whose
- * node is disabled. A tree may carry disabled placeholders for regions only
- * another handoff fills, as the J713's dcpextN text, data and heap for the
- * 27.2 image, after which the 26.6.2 boot loader appends its own regions. A
- * disabled node reserves nothing, so the borrowed path neither checks nor
- * maps it. A phandle that resolves to no node is still refused.
- */
-static int apple_dart_dcp_region(struct device_node *consumer, int i,
-				 struct device_node **node)
-{
-	*node = of_parse_phandle(consumer, "memory-region", i);
-	if (!*node)
-		return -EINVAL;
-	if (!of_device_is_available(*node)) {
-		of_node_put(*node);
-		*node = NULL;
-	}
-	return 0;
-}
-
 /* Snapshot only this consumer's real no-map reservations, before table admission. */
 static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 {
@@ -455,11 +434,8 @@ static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 		struct resource res;
 		struct reserved_mem *rmem;
 
-		ret = apple_dart_dcp_region(consumer, i, &node);
-		if (ret)
-			break;
-		if (!node)
-			continue;
+		node = of_parse_phandle(consumer, "memory-region", i);
+		if (!node) { ret = -EINVAL; break; }
 		rmem = of_reserved_mem_lookup(node);
 		if (!of_property_read_bool(node, "no-map") ||
 		    of_address_to_resource(node, 0, &res) || !rmem ||
@@ -471,8 +447,6 @@ static int apple_dart_dcp_leaf_regions(struct apple_dart_dcp *dcp)
 			break;
 		dcp->leaf_regions[dcp->nr_leaf_regions++] = res;
 	}
-	if (!ret && !dcp->nr_leaf_regions)
-		ret = -EINVAL;
 out:
 	of_node_put(consumer);
 	return ret;
@@ -1076,14 +1050,14 @@ static const struct attribute_group apple_dart_frontend_group = {
 	.attrs = apple_dart_frontend_attrs,
 };
 
-/*
- * Per-DCP retained-layout admission: internal or external M4 handoff,
- * requiring the qualified 26.6.2 firmware alongside the DCP node's readiness
- * marker (or absent marker for older boot loaders on the internal DCP).
- */
+/* The inherited DCP layout is the 26.6.2 firmware's, on every M4 Mac. */
 static bool apple_dart_dcp_firmware(const struct device_node *np)
 {
-	return apple_t8132_dcp_m4_ready(np) || apple_t8132_dcpext_m4_ready(np);
+	u32 version[3];
+
+	return of_property_count_u32_elems(np, "apple,firmware-version") == 3 &&
+	       !of_property_read_u32_array(np, "apple,firmware-version", version, 3) &&
+	       version[0] == 26 && version[1] == 6 && version[2] == 2;
 }
 
 static int apple_dart_dcp_validate(struct apple_dart_dcp *dcp, struct device *dev)
@@ -1122,11 +1096,9 @@ static int apple_dart_dcp_validate(struct apple_dart_dcp *dcp, struct device *de
 		unsigned int matches = 0;
 		int bytes;
 
-		ret = apple_dart_dcp_region(dev->of_node, i, &node);
-		if (ret)
-			return ret;
+		node = of_parse_phandle(dev->of_node, "memory-region", i);
 		if (!node)
-			continue;
+			return -EINVAL;
 		if (!of_device_is_compatible(node, "apple,asc-mem") ||
 		    !of_property_read_bool(node, "no-map") ||
 		    of_address_to_resource(node, 0, &res)) {

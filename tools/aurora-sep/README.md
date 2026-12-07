@@ -86,9 +86,11 @@ heuristic. It prints physical addresses and record metadata, not payloads.
 It currently supports only a single-node object map and file-system tree and
 cannot authorize raw writes. Apple's APFS reference is the format authority:
 https://developer.apple.com/support/apple-file-system/Apple-File-System-Reference.pdf.
-The [locator tests](tests/test_xart_locator.py) exercise synthetic layouts in
-SEP source CI. [XART-SAFETY.md](XART-SAFETY.md) records the hardware evidence
-and its limits.
+`python3 -m unittest discover -s tests -v` runs a synthetic regression case:
+when the first live root moves to slot 10, the legacy heuristic chooses a
+window shifted 90 APFS blocks beyond the actual `.gl` extent. This proves the
+locator can misidentify the extent; it does not identify the historical cause
+of any particular damaged container.
 
 For fingerprint support, install libfprint with the aurora driver, then the
 fprintd device policy below. The userspace driver is maintained in
@@ -154,18 +156,8 @@ master at completion; it has not been finger- or reboot-persistence-tested.
 Login must stay password-based until a live post-reboot identity and
 successful match are independently verified.
 
-The driver no longer needs this file. When the calibration the sensor node
-names is not installed, it reads this Mac's own factory record, read-only, from
-the factory-data cache on the Hardware volume of its iBoot System Container,
-once per boot (`drivers/soc/apple/sensor_factory.rs`). On Macs whose enclave
-also takes a signed root key, it reads that the same way. It uses the container
-only when the container holds this boot's volume group, and it refuses any
-APFS layout or record it does not handle, with one log line. An installed file
-still takes precedence.
-
-To install the file anyway, extract this machine's own calibration from its
-local iBoot System Container (the input partition is discovered
-automatically):
+On each Linux machine, extract its own calibration from its local iBoot System
+Container (the input partition is discovered automatically):
 
 ```sh
 sudo install -d -m 0755 /usr/lib/firmware/apple

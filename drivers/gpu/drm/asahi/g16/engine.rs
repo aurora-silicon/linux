@@ -22,9 +22,9 @@ use super::channel::Channel;
 use super::command::{Command, ComputeCommand, RenderCommand};
 use super::encode::{self, ComputeRefs, ComputeRt, Geometry, RenderRefs, StageRt};
 use super::fw::channels::{SubmitRecord, RING_SLOTS};
-use super::fw::graph::{notifier_page, qstate, sched_ctx};
+use super::fw::graph::{notifier_page, qstate};
 use super::fw::work::{self, BarrierType};
-use super::hw::sizes;
+use super::hw::{engine as engine_ids, sizes};
 use super::job::{Completions, Job};
 use super::slots::Claims;
 use super::{params, Firmware, Shared};
@@ -142,27 +142,23 @@ struct WaitTarget {
     stamp: u32,
     /// True if the waited producer flight carries `InitBM` (buffer-manager initialization).
     initbm: bool,
-    /// Render queue pair of a waited render (0 for compute): an `fs2c` barrier waits on that
-    /// pair's FS stamp and event.
-    pair: u8,
 }
 
 /// Selects the hardware ring barrier type for a same-VM handoff.
 ///
 /// Unlike G15 (`g15/hw.rs: CROSS_ENGINE_HOLD` — "Never both type 0"), G16 (M4 25G83/26B123)
 /// does not require a software-job hold on one cross-engine direction when neither side
-/// carries `InitBM`: `BarrierType::Stamp` (type 0) in both directions (`fs2c` and
-/// `c2ta`/`c2fs`) avoids hold bubbles within one VM (same ASID and UAT page tables).
-/// Zero-fault M4 J773g runs (13,873 `fs2c` and 20,506 `c2ta` type-0 handoffs) confirm no GPU
-/// wedge or hang. Which stamp a wait uses is chosen at its site: a producer's `fw_stamp`,
-/// stored at `FINALIZE`, does not yet make its writes visible to work on another firmware
-/// queue. Cross-engine data dependencies on compute use `ComputeGraph::service_stamp`
-/// (linux#3349), and those on render use `RenderGraph::fs_service_stamp`.
+/// carries `InitBM`. On G16, every stage (CDM, TA, FS) executes its `FINALIZE`
+/// micro-sequence — flushing stage caches to the shared coherent fabric — before firmware
+/// advances `fw_stamp`, so waiting on `fw_stamp` with `BarrierType::Stamp` (type 0) in both
+/// directions (`fs2c` and `c2ta`/`c2fs`) avoids hold bubbles within one VM (same ASID and
+/// UAT page tables). Zero-fault M4 J773g runs (13,873 `fs2c` and 20,506 `c2ta` type-0
+/// handoffs) confirm no GPU wedge or hang, while CTS synchronization / pipeline-barrier
+/// coverage validates producer-to-consumer memory visibility.
 ///
 /// Keep `BarrierType::Hold` (type 1) whenever either producer or consumer carries `InitBM`
-/// (checked against both the waited target and any live `InitBM` flight). Compute and render from
-/// different VMs cannot overlap. Renders of different VMs can overlap on separate pairs.
-/// Recovery and `query_access` CPU-timestamp waits still drain all flights.
+/// (checked against both the waited target and any live `InitBM` flight). Cross-VM switches,
+/// recovery paths, and `query_access` CPU-timestamp waits drain `flights` completely first.
 const fn cross_engine_barrier_type(producer_initbm: bool, consumer_initbm: bool) -> BarrierType {
     BarrierType::from_stamp_only(!producer_initbm && !consumer_initbm)
 }
@@ -179,37 +175,20 @@ fn scs_compute_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, scs: bool) -> 
     f.computes != 0 && (f.rt_compute != scs || (scs && !Arc::ptr_eq(&f.job.vm, vm)))
 }
 
-/// Whether a compute command of `vm` using hardware compute UMA slots `uma_mask` must wait
-/// for active compute flight `f` to retire because another VM currently owns a conflicting
-/// hardware compute UMA slot (`COMPUTE_UMA_SLOT..RENDER_UMA_SLOT`).
-fn compute_uma_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, uma_mask: u32) -> bool {
-    f.computes != 0 && !Arc::ptr_eq(&f.job.vm, vm) && (f.compute_uma_mask & uma_mask) != 0
-}
-
-/// Whether a render of `vm` on render queue pair `pair` must wait for flight `f` of another VM
-/// to retire before it is published.
+/// Whether a render of `vm`, multisampled when `msaa`, must wait for render flight `f` to
+/// retire before it is published.
 ///
-/// While render passes of two VMs are both published on one firmware TA/FS queue pair, the GPU
-/// faults in the VM whose pass runs (linux#3201): its VDM reads the pass slot's kernel prefix
-/// and its control stream, and its shader cores read from a null base, at addresses that are
-/// not mapped in its context. Multisampled passes also lose coverage and their fragment
-/// shaders read VA 0. Ordering the two passes' TA and FS with ring barriers does not prevent
-/// it; publishing one only after the other retired does. Renders of different VMs on different
-/// pairs run cleanly side by side. macOS 26B123 likewise gives every Metal process its own TA
-/// and FS queue, each with its own job-list entry, all rung through one doorbell.
-///
-/// A render of another VM also never runs beside compute, so a long compute dispatch cannot
-/// starve its fragment shading into a firmware DM1 timeout.
-fn cross_vm_render_conflict(
-    f: &Flight,
-    vm: &Arc<super::vm::VmState>,
-    pair: usize,
-    mesh_output: bool,
-) -> bool {
-    !Arc::ptr_eq(&f.job.vm, vm)
-        && (f.computes != 0
-            || (f.renders != 0
-                && (f.render_pair as usize == pair || f.mesh_output || mesh_output)))
+/// Every VM's render passes share the one firmware TA/FS queue pair. While passes of two VMs
+/// are both published there and one of the VMs renders multisampled
+/// (`VmStateInner::renders_msaa`), that VM's passes can lose coverage (uncovered or zero
+/// pixels and samples, also in single-sampled passes that read its multisampled images) and
+/// its fragment shaders can read VA 0. Ordering the two passes' TA and FS with ring barriers
+/// does not prevent it; publishing one only after the other retired does. Passes of one VM,
+/// and passes of VMs that never render multisampled, still share the queues.
+fn msaa_render_conflict(f: &Flight, vm: &Arc<super::vm::VmState>, msaa: bool) -> bool {
+    f.renders != 0
+        && !Arc::ptr_eq(&f.job.vm, vm)
+        && (msaa || vm.renders_msaa() || f.job.vm.renders_msaa())
 }
 
 /// Resolved ring-barrier placement for one render pass (legacy, `FRAGMENT_BARRIERS`, or
@@ -225,14 +204,17 @@ struct RenderBarrierPlan {
 }
 
 /// Computes TA/FS hardware ring barriers for a render command from its flags, prior render
-/// FS stamp, resolved render waits (`fs_wait_render`, `ta_wait_fs`), and resolved `[ta, fs]`
-/// per-pipe compute wait stamps.
+/// FS stamp, resolved render waits (`fs_wait_render`, `ta_wait_fs`), resolved `[ta, fs]`
+/// per-pipe compute wait stamps, and whether the immediately preceding in-flight render belongs
+/// to a different VM (`cross_vm_prev`).
 ///
-/// Pipelined renders on one pair all belong to one VM ([`cross_vm_render_conflict`]) and reuse
-/// that VM's warm parameter-buffer / UMA slots on the pair's TA/FS pipes: TA(N) always waits on
-/// TA(N-1) (`ta_prev_wait`, matching G15's `prev_barrier`) whenever `ta_fs_wait` does not
-/// already wait on `prev_fs` (which dominates `prev_ta` via `own_barrier`). Independent FS
-/// passes omit `fs_dep`.
+/// Same-VM pipelined renders share one parameter-buffer / UMA slot, and cross-VM pipelined
+/// renders use distinct UMA slots (`RENDER_UMA_SLOT + slot`) on the shared TA/FS pipes: TA(N)
+/// always waits on TA(N-1) (`ta_prev_wait`, matching G15's `prev_barrier`) whenever
+/// `ta_fs_wait` does not already wait on `prev_fs` (which dominates `prev_ta` via
+/// `own_barrier`). Same-VM independent FS passes omit `fs_dep`, while `cross_vm_prev` forces
+/// `fs_render_wait = Some(prev_fs)` (whenever `ta_fs_wait != Some(prev_fs)`) so cross-VM TA
+/// overlaps the previous VM's FS without ever overlapping two VMs' FS/PB teardowns.
 #[expect(
     clippy::too_many_arguments,
     reason = "Pure barrier-plan helper mirrors the exact render barrier inputs."
@@ -240,10 +222,12 @@ struct RenderBarrierPlan {
 fn plan_render_barriers(
     flags: u32,
     class_behind: bool,
+    early_tiling: bool,
     prev_fs: u32,
     fs_wait_render: Option<u32>,
     ta_wait_fs: Option<u32>,
     compute_waits: [[Option<u32>; sizes::COMPUTE_PIPES]; 2],
+    cross_vm_prev: bool,
 ) -> RenderBarrierPlan {
     let staged =
         flags & kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_STAGE_PREFIXES != 0;
@@ -251,6 +235,7 @@ fn plan_render_barriers(
         flags & kernel::uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS != 0;
     let no_render_barrier = fs_wait_render.is_none();
     let early = class_behind
+        && early_tiling
         && if staged {
             ta_wait_fs != Some(prev_fs)
         } else {
@@ -259,7 +244,9 @@ fn plan_render_barriers(
     let ta_fs_wait = if !class_behind {
         None
     } else if !early {
-        if staged {
+        if !early_tiling {
+            Some(prev_fs)
+        } else if staged {
             ta_wait_fs.or(Some(prev_fs))
         } else {
             fs_wait_render.or(Some(prev_fs))
@@ -270,8 +257,16 @@ fn plan_render_barriers(
         None
     };
     let ta_prev_wait = class_behind && ta_fs_wait != Some(prev_fs);
-    let fs_render_wait = if class_behind && early && fs_wait_render != ta_fs_wait {
+    let effective_fs_wait = if cross_vm_prev && class_behind {
+        Some(prev_fs)
+    } else {
         fs_wait_render
+    };
+    let fs_render_wait = if class_behind
+        && (early || (cross_vm_prev && ta_fs_wait != Some(prev_fs)))
+        && effective_fs_wait != ta_fs_wait
+    {
+        effective_fs_wait
     } else {
         None
     };
@@ -290,32 +285,6 @@ fn plan_render_barriers(
         ta_compute_wait,
         fs_compute_wait,
     }
-}
-
-/// Whether the TA ring's own order already holds TA(N) behind TA(N-1), so that the TA->TA
-/// `prev_barrier` of [`plan_render_barriers`] would only re-check a stamp the ring implies.
-///
-/// Every render's TA work goes on its pair's firmware TA queue, whose works the firmware runs in
-/// ring order: on Metal's TA ring, which carries no barriers, each pass's tiling starts after
-/// the previous pass's tiling has ended. A predecessor on this render's pair shares its
-/// parameter buffer and UMA slot only through that order; it is always of the same VM, because
-/// renders of two VMs are never in flight on one pair ([`cross_vm_render_conflict`]). A
-/// predecessor on another pair is ordered by the stage-order waits of `prefix_render` instead.
-/// Any InitBM producer or consumer (`producer_initbm`) keeps the barrier.
-fn ta_ring_orders_prev(producer_initbm: bool) -> bool {
-    !producer_initbm
-}
-
-/// Whether the FS ring's own order already holds FS(N) behind FS(N-1), so that the FS->FS
-/// `fs_dep` barrier of [`plan_render_barriers`] would only re-check a stamp the ring implies.
-///
-/// Every render's FS work goes on its pair's firmware FS queue, whose works the firmware runs in
-/// ring order: on Metal's FS ring, which carries only each pass's own TA barrier ahead of its
-/// FS work, consecutive passes serialize in ring order without self-event FS->FS barriers.
-/// A predecessor on the same pair is of the same VM ([`cross_vm_render_conflict`]). Any InitBM
-/// producer or consumer (`producer_initbm || init_buffer`) keeps the barrier.
-fn fs_ring_orders_prev(producer_initbm: bool, init_buffer: bool) -> bool {
-    !producer_initbm && !init_buffer
 }
 
 /// Engine of the previous member.
@@ -341,8 +310,6 @@ pub(crate) struct Flight {
     pub(crate) renders: u32,
     /// Compute pipe (`0..COMPUTE_PIPES`) this flight was published to.
     pub(crate) compute_pipe: u8,
-    /// Render queue pair (`0..RENDER_PAIRS`) this flight was published to.
-    pub(crate) render_pair: u8,
     /// Compute: final FW stamp, ring end (exclusive) and ring position before the prefix.
     pub(crate) target: u32,
     pub(crate) head: u32,
@@ -359,9 +326,6 @@ pub(crate) struct Flight {
     /// Whether `Channel::Compute` read and completion cursors already passed `rec[2]` before
     /// the shared submit ring could wrap past this flight.
     pub(crate) chan_settled: bool,
-    /// Whether `Channel::Ta` / `Channel::Fs` read and completion cursors already passed
-    /// `rec[0]` / `rec[1]` before another render pair's records could lap them.
-    pub(crate) render_chan_settled: [bool; 2],
     /// Compute member j's FW stamp target, the FS target it waits on directly (0: none), and
     /// its private UMA counter value after publication.
     pub(crate) cstamp: [u32; sizes::COMPUTE_SLOTS],
@@ -391,20 +355,17 @@ pub(crate) struct Flight {
     pub(crate) pb: Option<Arc<super::pools::PbEpoch>>,
     /// Its allocator slot (`0` or `1`, decoupled from `claims.pass[0]`).
     pub(crate) pb_slot: u32,
-    /// Its allocator slot binding (`Pools::bind`) and publication sequence
-    /// (`Pools::publish_flight`).
+    /// Its allocator slot binding (`Pools::bind`).
     pub(crate) pb_binding: u64,
-    pub(crate) pb_seq: u64,
     /// Whether this render carries InitBM (priming renders always drain before pipelining).
     pub(crate) initbm: bool,
     /// Whether this flight publishes CPU-written command timestamps on retirement.
     pub(crate) has_timestamps: bool,
     /// Whether this flight runs ray-tracing or SCS-scratch compute (pinned to compute pipe 0).
     pub(crate) rt_compute: bool,
-    /// Whether this flight contains a render carrying `DRM_ASAHI_RENDER_MESH_OUTPUT`.
-    pub(crate) mesh_output: bool,
-    /// Bitmask of hardware compute UMA slots (`0..COMPUTE_UMA_SLOTS`) active in this flight.
-    pub(crate) compute_uma_mask: u32,
+    /// Whether this flight includes a multisampled render pass; its VM is marked
+    /// (`VmStateInner::note_msaa_render`) once the flight becomes visible.
+    pub(crate) msaa: bool,
 }
 
 impl Flight {
@@ -417,7 +378,6 @@ impl Flight {
             computes: 0,
             renders: 0,
             compute_pipe: 0,
-            render_pair: 0,
             target: 0,
             head: 0,
             c_start: 0,
@@ -429,7 +389,6 @@ impl Flight {
             fs_start: 0,
             rec: [0; 3],
             chan_settled: false,
-            render_chan_settled: [false; 2],
             cstamp: [0; sizes::COMPUTE_SLOTS],
             cwait: [0; sizes::COMPUTE_SLOTS],
             csubmitted: [0; sizes::COMPUTE_SLOTS],
@@ -447,12 +406,10 @@ impl Flight {
             pb: None,
             pb_slot: 0,
             pb_binding: 0,
-            pb_seq: 0,
             initbm: false,
             has_timestamps: false,
             rt_compute: false,
-            mesh_output: false,
-            compute_uma_mask: 0,
+            msaa: false,
         }
     }
 }
@@ -465,31 +422,19 @@ struct Prefix {
     computes: u32,
     renders: u32,
     compute_pipe: usize,
-    /// Render queue pair of a render prefix.
-    render_pair: usize,
     prev: Prev,
     /// This prefix (re)initializes the PB with InitBM.
     initbm: bool,
     c_head: u32,
     ta_head: u32,
     fs_head: u32,
-    /// Last total compute ordinal, per-pipe compute ordinal, draw ordinal, and the render
-    /// pair's dense draw ordinal (its stamps and thresholds).
+    /// Last total compute ordinal, per-pipe compute ordinal, and draw ordinal.
     n: u64,
     pipe_n: u64,
     draw: u64,
-    pair_draw: u64,
     last_ct: u32,
     last_ta: u32,
     last_fs: u32,
-    /// Compute commands staged onto the VM's shared compute UMA descriptor in this prefix.
-    uma_delta: u64,
-    /// Staged TA->TA barrier counts committed only after TA producer publication.
-    ta_prev: u64,
-    ta_order: u64,
-    /// Staged FS->FS barrier counts committed only after TA producer publication.
-    fs_dep: u64,
-    fs_order: u64,
 }
 
 /// Error provenance must remain independent of errno: EIO can be an ordinary failed VM
@@ -510,8 +455,9 @@ pub(crate) enum HoldCause {
     DrainFailed,
     /// A cold `InitBM` render is in flight.
     DrainInitbm,
-    /// Compute behind render of another VM, render behind compute of another VM, or an SCS
-    /// compute conflict.
+    /// Compute behind render of another VM, render behind compute of another VM, an SCS
+    /// compute conflict, or a render beside another VM's render while one of the two VMs
+    /// renders multisampled.
     DrainCross,
     /// No warm PB/UMA allocator slot of the VM can take the render behind active flights.
     DrainPb,
@@ -538,7 +484,7 @@ impl HoldCause {
 }
 
 /// Engine statistics, printed by `aurora-g16/stats`.
-#[derive(Copy, Clone, Zeroable)]
+#[derive(Default, Zeroable)]
 pub(crate) struct Stats {
     pub(crate) pub_ns: u64,
     pub(crate) idle_from_ns: u64,
@@ -571,12 +517,6 @@ pub(crate) struct Stats {
     pub(crate) job_cmds: u64,
     pub(crate) job_max: u64,
     pub(crate) early: u64,
-    /// TA->TA barriers posted, and those the TA ring's order made unnecessary.
-    pub(crate) ta_prev: u64,
-    pub(crate) ta_order: u64,
-    /// FS->FS barriers posted, and those the FS ring's order made unnecessary.
-    pub(crate) fs_dep: u64,
-    pub(crate) fs_order: u64,
     /// Type-0 FS->compute / compute->TA waits.
     pub(crate) fs2c0: u64,
     pub(crate) c2ta0: u64,
@@ -599,19 +539,12 @@ pub(crate) struct Stats {
     pub(crate) behind: u64,
     /// Most flights in flight at once.
     pub(crate) max_flights: u64,
-    /// Publication passes that found the GPU quiescent with a compute UMA manager held while
-    /// the firmware may power the GPU off, and invalidated the held managers.
-    pub(crate) uma_idle_invalidations: u64,
-    /// Render prefixes published per render pair, and those published while another VM's
-    /// renders were in flight on another pair (`render_pairs:` in `aurora-g16/stats`).
-    pub(crate) render_pair_publications: [u64; sizes::RENDER_PAIRS],
-    pub(crate) cross_pair_renders: u64,
 }
 
 /// Host-side phase timers of publication and polling, on with `debug_flags` bit 49
 /// (`Debug1`); printed as the `prof:` line of `aurora-g16/stats`. A measurement aid: nothing is
 /// timed while the flag is off.
-#[derive(Copy, Clone, Zeroable)]
+#[derive(Default, Zeroable)]
 pub(crate) struct Prof {
     /// Published prefixes timed.
     pub(crate) prefixes: u64,
@@ -709,19 +642,17 @@ pub(crate) struct Engine {
     /// flight (`[start, end, 0, 0]` for compute; `[ta_start, ta_end, fs_start, fs_end]` for
     /// render), reused by accounting without re-reading WC cells.
     pub(crate) retired_ticks: [u64; 4],
-    /// Host compute ordinal, per-pipe compute ordinals, draw ordinal and per-render-pair draw
-    /// ordinals of the last publication.
+    /// Host compute ordinal, per-pipe compute ordinals, and draw ordinal of the last publication.
     pub(crate) ordinal: u64,
     pub(crate) pipe_ordinal: [u64; sizes::COMPUTE_PIPES],
     pub(crate) draw: u64,
-    pub(crate) pair_draw: [u64; sizes::RENDER_PAIRS],
-    /// Newest published receipts, the tail (per compute pipe, per render pair).
+    /// Newest published receipts, the tail.
     pub(crate) target: [u32; sizes::COMPUTE_PIPES],
     pub(crate) head: [u32; sizes::COMPUTE_PIPES],
-    pub(crate) ta_target: [u32; sizes::RENDER_PAIRS],
-    pub(crate) fs_target: [u32; sizes::RENDER_PAIRS],
-    pub(crate) ta_head: [u32; sizes::RENDER_PAIRS],
-    pub(crate) fs_head: [u32; sizes::RENDER_PAIRS],
+    pub(crate) ta_target: u32,
+    pub(crate) fs_target: u32,
+    pub(crate) ta_head: u32,
+    pub(crate) fs_head: u32,
     /// Event counts at the tail's publication.
     pub(crate) events: u32,
     pub(crate) stage_seen: u32,
@@ -736,15 +667,8 @@ pub(crate) struct Engine {
     /// Transient bitmask of compute pipes being drained for handoff to a waiting job that has
     /// no eligible pipe (e.g. a base-only VM limited to pipe 0).
     pub(crate) handoff_avoid_pipes: u32,
-    /// Transient bitmask of render pairs being drained for handoff to a waiting render whose VM
-    /// finds every pair holding another VM's renders ([`Firmware::render_handoff_pair`]).
-    pub(crate) handoff_avoid_pairs: u8,
-    /// Per TTBAT slot, the render pair of its VM's newest render (`u8::MAX`: none), which the
-    /// VM takes again when it is free.
-    pub(crate) vm_pair: [u8; sizes::MAX_VMS as usize + 1],
-    /// The FS / TA queues of each render pair were registered by a first record.
-    pub(crate) render_registered: [bool; sizes::RENDER_PAIRS],
-    pub(crate) ta_registered: [bool; sizes::RENDER_PAIRS],
+    pub(crate) render_registered: bool,
+    pub(crate) ta_registered: bool,
     /// A ready prefix waits only for a record's consumption: repoll sooner.
     pub(crate) chan_wait: bool,
     /// A ready same-VM pending job is blocked solely on flight, pass/compute slot, or work-ring
@@ -763,10 +687,9 @@ pub(crate) struct Engine {
     /// Absolute deadline (`ktime_get_ns`) for busy-state same-queue horizon micro-coalescing
     /// (0 when no batch is held).
     pub(crate) coalesce_deadline_ns: u64,
-    /// Progress tracking of the oldest flights of compute pipes `0..COMPUTE_PIPES` and of each
-    /// render pair (`COMPUTE_PIPES + pair`; stages `COMPUTE_PIPES + 2 * pair + {0, 1}`).
-    pub(crate) progress_flight: [u64; sizes::COMPUTE_PIPES + sizes::RENDER_PAIRS],
-    pub(crate) progress: [Option<u32>; sizes::COMPUTE_PIPES + 2 * sizes::RENDER_PAIRS],
+    /// Progress tracking of the oldest compute pipes `0..COMPUTE_PIPES` and render flights.
+    pub(crate) progress_flight: [u64; sizes::COMPUTE_PIPES + 1],
+    pub(crate) progress: [Option<u32>; sizes::COMPUTE_PIPES + 2],
     /// Boxed with [`Self::prof`]: `Firmware` is built on the probe's stack.
     pub(crate) stats: KBox<Stats>,
     /// Phase timers (debug_flags bit 49).
@@ -792,13 +715,12 @@ impl Engine {
             ordinal: 0,
             pipe_ordinal: [0; sizes::COMPUTE_PIPES],
             draw: 0,
-            pair_draw: [0; sizes::RENDER_PAIRS],
             target: [0; sizes::COMPUTE_PIPES],
             head: [0; sizes::COMPUTE_PIPES],
-            ta_target: [0; sizes::RENDER_PAIRS],
-            fs_target: [0; sizes::RENDER_PAIRS],
-            ta_head: [0; sizes::RENDER_PAIRS],
-            fs_head: [0; sizes::RENDER_PAIRS],
+            ta_target: 0,
+            fs_target: 0,
+            ta_head: 0,
+            fs_head: 0,
             events: 0,
             stage_seen: 0,
             queue_registered: [false; sizes::COMPUTE_PIPES],
@@ -807,18 +729,16 @@ impl Engine {
             pipe_last_used: [0; sizes::COMPUTE_PIPES],
             pipe_use_seq: 0,
             handoff_avoid_pipes: 0,
-            handoff_avoid_pairs: 0,
-            vm_pair: [u8::MAX; sizes::MAX_VMS as usize + 1],
-            render_registered: [false; sizes::RENDER_PAIRS],
-            ta_registered: [false; sizes::RENDER_PAIRS],
+            render_registered: false,
+            ta_registered: false,
             chan_wait: false,
             slot_wait: false,
             short_repoll: false,
             housekeeping_owed: false,
             held_wait: false,
             coalesce_deadline_ns: 0,
-            progress_flight: [0; sizes::COMPUTE_PIPES + sizes::RENDER_PAIRS],
-            progress: [None; sizes::COMPUTE_PIPES + 2 * sizes::RENDER_PAIRS],
+            progress_flight: [0; sizes::COMPUTE_PIPES + 1],
+            progress: [None; sizes::COMPUTE_PIPES + 2],
             stats: KBox::zeroed(GFP_KERNEL)?,
             prof: KBox::zeroed(GFP_KERNEL)?,
             debugfs: None,
@@ -831,21 +751,6 @@ impl Engine {
     /// The oldest published prefix.
     pub(crate) fn oldest(&self) -> Option<&Flight> {
         self.flights.first()
-    }
-
-    /// The render pair of `vm`'s newest render, if any.
-    pub(crate) fn render_pair_hint(&self, vm: &super::vm::VmState) -> Option<usize> {
-        self.vm_pair
-            .get(vm.slot as usize)
-            .map(|&pair| pair as usize)
-            .filter(|&pair| pair < sizes::RENDER_PAIRS)
-    }
-
-    /// `vm` published a render on `pair`.
-    fn note_render_pair(&mut self, vm: &super::vm::VmState, pair: usize) {
-        if let Some(entry) = self.vm_pair.get_mut(vm.slot as usize) {
-            *entry = pair as u8;
-        }
     }
 
     /// Jobs of the queue in published prefixes.
@@ -912,8 +817,7 @@ impl Firmware {
     /// Registers the one shared scheduling context using the proven queue-0 zero-stamp
     /// barrier before any shader work or user ASID is published (exec-runtime.h contract).
     pub(crate) fn register_context(&mut self) -> Result {
-        // The shared scheduling context registers through render pair 0's TA queue.
-        let r = &self.graph.render[0];
+        let r = &self.graph.render;
         let barrier = &r.registration_barrier;
         let zero = r.legacy_empty.va;
         let mut bytes = [0u8; work::barrier::SIZE];
@@ -922,7 +826,6 @@ impl Firmware {
         bytes[12..20].copy_from_slice(&zero.to_le_bytes());
         bytes[0x20..0x24].copy_from_slice(&0x80u32.to_le_bytes());
         barrier.write(0, &bytes)?;
-        r.sched_ctx.sync_for_cpu(0, sched_ctx::SIZE)?;
         if r.qstate[0].r32(qstate::READ)? != 0
             || r.qstate[0].r32(qstate::WRITE)? != 0
             || r.sched_ctx.r32(0)? & 0xffffff != 0x00ffff
@@ -955,16 +858,15 @@ impl Firmware {
             if now >= deadline {
                 return Err(ETIMEDOUT);
             }
-            self.graph.render[0].sched_ctx.sync_for_cpu(0, sched_ctx::SIZE)?;
-            let context = self.graph.render[0].sched_ctx.r32(0)?;
+            let context = self.graph.render.sched_ctx.r32(0)?;
             let registered = context & 0xff != 0xff
                 && (context >> 8) & 0xff != 0xff
                 && (context >> 16) & 0xff == 4;
             if registered
                 && self.queue_receipt(
                     Channel::Ta,
-                    &self.graph.render[0].qstate[0],
-                    &self.graph.render[0].qinfo[0],
+                    &self.graph.render.qstate[0],
+                    &self.graph.render.qinfo[0],
                     1,
                     1,
                 )?
@@ -985,63 +887,55 @@ impl Firmware {
                 )
             };
         }
-        self.engine.ta_head[0] = 1;
-        self.engine.ta_registered[0] = true;
+        self.engine.ta_head = 1;
+        self.engine.ta_registered = true;
         Ok(())
     }
 
     /// The single in-order Finalize frontier for each held M4 event. These cells are never
     /// reset after first publication, including across client VM switches and recovery.
-    pub(crate) fn recovery_snapshot(&self) -> Result<[u32; sizes::STAGES]> {
-        let mut stage = [0u32; sizes::STAGES];
-        for (pair, render) in self.graph.render.iter().enumerate() {
-            stage[sizes::render_stage(pair, 0)] = render.fw_stamp[0].r32(0)?;
-            stage[sizes::render_stage(pair, 1)] = render.user_stamp[1].r32(0)?;
-        }
+    pub(crate) fn recovery_snapshot(&self) -> Result<[u32; 2 + sizes::COMPUTE_PIPES]> {
+        let mut stage = [0u32; 2 + sizes::COMPUTE_PIPES];
+        stage[0] = self.graph.render.fw_stamp[0].r32(0)?;
+        stage[1] = self.graph.render.fw_stamp[1].r32(0)?;
         for (p, compute) in self.graph.compute.iter().enumerate() {
-            stage[2 + p] = compute.user_stamp.r32(0)?;
+            stage[2 + p] = compute.fw_stamp.r32(0)?;
         }
         Ok(stage)
     }
 
     /// Authenticate one firmware affected-work snapshot entry against its retained owner.
     /// The pre-acknowledgement TPC cleanup is required only for an unfinished TA.
-    /// Returns the guilty VM's status when the entry names a live flight, or `None` when
-    /// it resolves only to a recently retired stamp.
     pub(crate) fn recovery_prepare(
         &mut self,
         flags: u32,
         event: u32,
         target: u32,
-        stage: [u32; sizes::STAGES],
-    ) -> Result<Option<Arc<crate::g17::status::VmStatus>>> {
+        stage: [u32; 2 + sizes::COMPUTE_PIPES],
+    ) -> Result {
         if flags & 1 != 0 && self.recovery.last_retired.contains(event, target) {
             // A notification may follow the full receipt. It names the retained old
             // owner, not the next command that happens to occupy the flight list.
-            return Ok(None);
+            return Ok(());
         }
         // The named owner: the oldest flight, or with compute/render queued behind it a later one.
         let compute_pipe = work::compute::pipe_of_event(event);
-        // Render pairs number their stamps densely, so only flights of the event's pair match.
-        let render = work::render_pair::of_event(event);
         let f = self
             .engine
             .flights
             .iter_mut()
-            .find(|f| match render {
-                Some((pair, 0)) => {
+            .find(|f| match event {
+                0x70 => {
                     f.renders != 0
-                        && f.render_pair as usize == pair
                         && f.r_ta_stamp[..(f.renders as usize).min(f.r_ta_stamp.len())]
                             .contains(&target)
                 }
-                Some((pair, _)) => {
+                0x71 => {
                     f.renders != 0
-                        && f.render_pair as usize == pair
                         && f.r_fs_stamp[..(f.renders as usize).min(f.r_fs_stamp.len())]
                             .contains(&target)
                 }
-                None => compute_pipe.is_some_and(|pipe| {
+                _ => compute_pipe.is_some_and(|pipe| {
                     f.computes != 0
                         && f.compute_pipe as usize == pipe
                         && f.cstamp[..(f.computes as usize).min(f.cstamp.len())].contains(&target)
@@ -1053,14 +947,9 @@ impl Firmware {
         }
         if flags & 9 == 9 && f.renders != 0 {
             let mut cleaned = false;
-            let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
             let count = (f.renders as usize).min(f.r_ta_stamp.len());
             for m in 0..count {
-                if super::poll::stamp_reached(
-                    stage[sizes::render_stage(pair, 0)],
-                    f.r_ta_stamp[m],
-                    self.engine.ta_target[pair],
-                ) {
+                if super::poll::stamp_reached(stage[0], f.r_ta_stamp[m], self.engine.ta_target) {
                     continue;
                 }
                 let k = f.claims.pass[m] as usize;
@@ -1081,23 +970,16 @@ impl Firmware {
         f.recovery_started_ns = now_ns();
         f.gate_passed_ns = None;
         f.unsettled_polls = 0;
-        Ok(Some(f.job.vm.status.clone()))
+        Ok(())
     }
 
     /// A command unfinished when recovery started may have been aborted without appearing
     /// in the snapshot. Keep it until either its full receipt or its passed-abort proof.
-    ///
-    /// A render unfinished at the halt on a failed render's queue pair fails as well,
-    /// whatever its VM. While it recovers, the firmware completes the notifier records of the
-    /// render work it aborts as if that work had finished, and moves the service stamps to its
-    /// targets, so no later receipt proves that the render ran. Only flights matched by
-    /// `fault_asid` are reported to `note_guilty`; collateral renders on `failed_pairs` are not.
     pub(crate) fn recovery_prepare_suspects(
         &mut self,
-        stage: [u32; sizes::STAGES],
+        stage: [u32; 2 + sizes::COMPUTE_PIPES],
         _event: u32,
         fault_asid: Option<u32>,
-        mut note_guilty: impl FnMut(Arc<crate::g17::status::VmStatus>),
     ) -> Result {
         let reached = super::recovery::logic::stamp_reached;
         let (target, ta_target, fs_target) = (
@@ -1105,21 +987,13 @@ impl Firmware {
             self.engine.ta_target,
             self.engine.fs_target,
         );
-        let render_unfinished = |renders: u32, ta: u32, fs: u32, pair: usize| {
-            renders != 0
-                && (!reached(stage[sizes::render_stage(pair, 0)], ta, ta_target[pair])
-                    || !reached(stage[sizes::render_stage(pair, 1)], fs, fs_target[pair]))
-        };
-        // The queue pairs of the renders this recovery fails.
-        let mut failed_pairs = 0u32;
         // Every unfinished flight, including compute queued behind the oldest on either pipe.
         for f in self.engine.flights.iter_mut() {
             let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
-            let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
-            // `recovery_prepare` failed the flights the snapshot names.
-            let mut failed = f.doomed && f.recovery_suspect;
             let unfinished = (f.computes != 0 && !reached(stage[2 + pipe], f.target, target[pipe]))
-                || render_unfinished(f.renders, f.ta_target, f.fs_target, pair);
+                || (f.renders != 0
+                    && (!reached(stage[0], f.ta_target, ta_target)
+                        || !reached(stage[1], f.fs_target, fs_target)));
             if unfinished {
                 f.recovery_suspect = true;
                 f.recovery_started_ns = now_ns();
@@ -1127,20 +1001,7 @@ impl Firmware {
                 f.unsettled_polls = 0;
                 if fault_asid.is_some_and(|asid| asid >= 1 && asid == f.job.vm.slot) {
                     f.doomed = true;
-                    failed = true;
-                    note_guilty(f.job.vm.status.clone());
                 }
-            }
-            if failed && f.renders != 0 {
-                failed_pairs |= 1 << pair;
-            }
-        }
-        for f in self.engine.flights.iter_mut() {
-            let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
-            if failed_pairs & (1 << pair) != 0
-                && render_unfinished(f.renders, f.ta_target, f.fs_target, pair)
-            {
-                f.doomed = true;
             }
         }
         Ok(())
@@ -1221,17 +1082,12 @@ impl Firmware {
         self.engine.slot_wait = false;
         self.engine.held_wait = false;
         self.engine.handoff_avoid_pipes = 0;
-        self.engine.handoff_avoid_pairs = 0;
         self.engine.coalesce_deadline_ns = 0;
-        if !self.engine.pending.is_empty() {
-            self.note_gpu_idle_if_any();
-        }
         while self.recovery.failed().is_none()
             && !self.engine.frozen
             && !self.engine.pending.is_empty()
         {
             self.engine.handoff_avoid_pipes = 0;
-            self.engine.handoff_avoid_pairs = 0;
             let Some(index) = self.engine.pick() else {
                 break;
             };
@@ -1256,10 +1112,6 @@ impl Firmware {
                 self.engine.handoff_avoid_pipes = self
                     .compute_handoff_pipe(&job)
                     .map_or(0, |pipe| 1u32 << pipe);
-                // Likewise, when every render pair holds another VM's renders, let the least
-                // loaded pair drain for this render's VM while the other pairs keep going.
-                self.engine.handoff_avoid_pairs =
-                    self.render_handoff_pair(&job).map_or(0, |pair| 1u8 << pair);
                 let mut alt: Option<usize> = None;
                 for (i, cand) in self.engine.pending.iter().enumerate() {
                     // `Engine::pick` chose the earliest pending job of `job.queue`, so later
@@ -1296,7 +1148,6 @@ impl Firmware {
                     Some(i) => job = self.engine.pending[i].clone(),
                     None => {
                         self.engine.handoff_avoid_pipes = 0;
-                        self.engine.handoff_avoid_pairs = 0;
                         self.engine.slot_wait = self
                             .engine
                             .pending
@@ -1350,44 +1201,28 @@ impl Firmware {
                 complete(done, &job, Err(ECANCELED));
                 continue;
             }
-            // A VM whose render pass slots were all quarantined cannot render again: cancel its
-            // queue immediately instead of spinning on EAGAIN and stalling unrelated compute.
-            // One left without a physical PB allocator slot it can take (its alternate slot
-            // quarantined, its active slot not yet displaced) first gets a recovery slot, also
-            // for a render accepted before the quarantine; it is cancelled if none can be added.
+            // A VM whose render pass slots were all quarantined, or that cannot acquire a
+            // physical PB allocator slot because the alternate slot is quarantined and the
+            // active slot belongs to another VM, cannot render again: cancel its queue
+            // immediately instead of spinning on EAGAIN and stalling unrelated compute.
             if class_error.is_none()
                 && matches!(command(&job, job.progress.sent()), Some(Command::Render(_)))
-            {
-                let passes_gone = job
+                && (job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
+                    self.pools.exhausted_for_mask_mode(
+                        &job.vm,
+                        mask,
+                        home,
+                        job.resources.render_scs(),
+                    )
+                }) || job
                     .resources
                     .render_passes()
-                    .is_ok_and(|n| self.slots.render_exhausted_within(n));
-                let pb_stranded = !passes_gone
-                    && job.resources.pb_slot_mask().is_ok_and(|(mask, home)| {
-                        self.pools.exhausted_for_mask_mode(
-                            &job.vm,
-                            mask,
-                            home,
-                            job.resources.render_scs(),
-                        )
-                    });
-                if pb_stranded {
-                    match job.resources.pb_stranded(&job.vm) {
-                        Ok(true) => continue,
-                        Ok(false) => {
-                            self.engine.handoff_avoid_pipes = 0;
-                            self.engine.handoff_avoid_pairs = 0;
-                            break;
-                        }
-                        Err(_) => {}
-                    }
-                }
-                if passes_gone || pb_stranded {
-                    self.engine.unpend(&job);
-                    let _ = job.mark_terminal_retired();
-                    complete(done, &job, Err(ECANCELED));
-                    continue;
-                }
+                    .is_ok_and(|n| self.slots.render_exhausted_within(n)))
+            {
+                self.engine.unpend(&job);
+                let _ = job.mark_terminal_retired();
+                complete(done, &job, Err(ECANCELED));
+                continue;
             }
             if let Some((class, error)) = class_error {
                 self.mark_class_unavailable(class, error);
@@ -1402,7 +1237,6 @@ impl Firmware {
                 Ok(()) => {}
                 Err(e) if e == EAGAIN => {
                     self.engine.handoff_avoid_pipes = 0;
-                    self.engine.handoff_avoid_pairs = 0;
                     break;
                 }
                 Err(e) => {
@@ -1412,10 +1246,8 @@ impl Firmware {
                     continue;
                 }
             }
-            self.power.report_publishing();
             let pub_res = self.publish_prefix(&job, done, &mut pending_rings);
             self.engine.handoff_avoid_pipes = 0;
-            self.engine.handoff_avoid_pairs = 0;
             match pub_res {
                 Ok(()) => {
                     self.engine.turn += 1;
@@ -1528,50 +1360,14 @@ impl Firmware {
         Ok(())
     }
 
-    /// The render queue pair of `vm`'s next render: the pair of its renders in flight;
-    /// otherwise its last pair if free, else the lowest free pair; `None` while every pair holds
-    /// another VM's renders or drains for a handoff. One VM's renders never use two pairs at
-    /// once, so its render waits stay within one in-order pair.
-    pub(crate) fn render_pair_for(&self, vm: &Arc<super::vm::VmState>) -> Option<usize> {
-        let flights = &self.engine.flights;
-        if let Some(f) = flights
+    /// Whether render `r` of `vm` may be published beside the flights in flight
+    /// ([`msaa_render_conflict`]). Every member of a prefix is checked, not only its first.
+    fn msaa_member_allowed(&self, vm: &Arc<super::vm::VmState>, r: &RenderCommand) -> bool {
+        !self
+            .engine
+            .flights
             .iter()
-            .find(|f| f.renders != 0 && Arc::ptr_eq(&f.job.vm, vm))
-        {
-            return Some(f.render_pair as usize);
-        }
-        let avoid = self.engine.handoff_avoid_pairs;
-        let free = |pair: usize| {
-            avoid & (1u8 << pair) == 0
-                && !flights
-                    .iter()
-                    .any(|f| f.renders != 0 && f.render_pair as usize == pair)
-        };
-        self.engine
-            .render_pair_hint(vm)
-            .filter(|&pair| free(pair))
-            .or_else(|| (0..sizes::RENDER_PAIRS).find(|&pair| free(pair)))
-    }
-
-    /// When the ready render `job` finds every render pair holding another VM's renders, the
-    /// pair to drain for it, as [`Self::compute_handoff_pipe`] drains a compute pipe: the one
-    /// with the fewest render passes in flight. Its VM publishes nothing more there meanwhile.
-    fn render_handoff_pair(&self, job: &Arc<Job>) -> Option<usize> {
-        let sent = job.progress.sent();
-        if !matches!(command(job, sent), Some(Command::Render(_)))
-            || job.vm.status.get() != 0
-            || job.check_command_dependencies(sent).is_err()
-            || self.render_pair_for(&job.vm).is_some()
-        {
-            return None;
-        }
-        let mut load = [0usize; sizes::RENDER_PAIRS];
-        for f in &self.engine.flights {
-            if f.renders != 0 {
-                load[(f.render_pair as usize).min(sizes::RENDER_PAIRS - 1)] += f.renders as usize;
-            }
-        }
-        (0..sizes::RENDER_PAIRS).min_by_key(|&pair| load[pair])
+            .any(|f| msaa_render_conflict(f, vm, r.is_multisampled()))
     }
 
     /// Whether `job` requires `self.engine.flights` to drain to empty before it can
@@ -1579,29 +1375,20 @@ impl Firmware {
     fn needs_engine_drain(&self, job: &Arc<Job>) -> bool {
         let cmd = command(job, job.progress.sent());
         let is_render = matches!(cmd, Some(Command::Render(_)));
-        let is_mesh_render = matches!(cmd, Some(Command::Render(r)) if r.mesh_output());
         let is_compute = matches!(cmd, Some(Command::Compute(_)));
         let is_rt_compute = is_compute
             && (job.resources.compute_scs()
                 || matches!(cmd, Some(Command::Compute(c)) if c.is_rt()));
-        let uma_mask = if is_compute {
-            job.resources.compute_uma_mask()
-        } else {
-            0
-        };
+        let is_msaa_render = matches!(cmd, Some(Command::Render(r)) if r.is_multisampled());
         job.vm.status.get() != 0
             || self.engine.flights.iter().any(|f| {
                 f.doomed
                     || f.recovery_suspect
                     || f.initbm
                     || (is_compute && scs_compute_conflict(f, &job.vm, is_rt_compute))
-                    || (is_compute && compute_uma_conflict(f, &job.vm, uma_mask))
-                    || (is_render && f.computes != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
-                    || (is_render
-                        && f.renders != 0
-                        && (f.mesh_output || is_mesh_render)
+                    || (is_render && msaa_render_conflict(f, &job.vm, is_msaa_render))
+                    || (((is_compute && f.renders != 0) || (is_render && f.computes != 0))
                         && !Arc::ptr_eq(&f.job.vm, &job.vm))
-                    || (is_compute && f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm))
             })
             || (is_render && !self.render_can_pipeline(job))
     }
@@ -1724,14 +1511,14 @@ impl Firmware {
     ///   is set and a same-queue predecessor in its compute or render barrier prefix has
     ///   CPU-published timestamp outputs that have not retired yet
     ///   (`DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS` clears `query_access`).
-    /// - Render queues behind healthy non-InitBM render and compute flights of its own VM (up
-    ///   to [`params::render_flights`] active renders), rotating `PassSlot` (`0..RENDER_SLOTS`)
-    ///   while reusing that VM's warm PB/UMA allocator slot (`Pools::can_pipeline_within`,
-    ///   each owning its own hardware UMA slot `RENDER_UMA_SLOT + slot`). Hardware barriers on
-    ///   the CDM/TA/FS rings preserve exact same-engine and cross-engine ordering. A render
-    ///   queues behind renders of another VM only on another render pair
-    ///   ([`cross_vm_render_conflict`], [`Self::render_pair_for`]).
-    /// - Compute never queues behind a render of another VM either, so a long compute
+    /// - Render queues behind healthy non-InitBM render flights of any VM or same-VM compute
+    ///   flights (up to [`params::render_flights`] active renders), rotating `PassSlot`
+    ///   (`0..RENDER_SLOTS`) while reusing that VM's warm PB/UMA allocator slot
+    ///   (`Pools::can_pipeline_within`, each owning its own hardware UMA slot
+    ///   `RENDER_UMA_SLOT + slot`). Hardware barriers on the CDM/TA/FS rings preserve exact
+    ///   same-engine, cross-engine, and cross-VM FS ordering while allowing cross-VM TA to
+    ///   overlap the preceding VM's FS.
+    /// - Cross-VM compute/render overlap is disallowed in both directions so a long compute
     ///   dispatch from one client cannot starve another client's fragment shading into a
     ///   firmware DM1 timeout. Cold InitBM priming renders and every failure or recovery path
     ///   still drain the engine first.
@@ -1802,20 +1589,13 @@ impl Firmware {
                     .iter()
                     .any(|f| f.renders != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm));
                 let scs = job.resources.compute_scs() || c.is_rt();
-                let uma_mask = job.resources.compute_uma_mask();
                 let scs_conflict = e
                     .flights
                     .iter()
                     .any(|f| scs_compute_conflict(f, &job.vm, scs));
-                let uma_conflict = e
-                    .flights
-                    .iter()
-                    .any(|f| compute_uma_conflict(f, &job.vm, uma_mask));
                 let compute_count: usize = e.flights.iter().map(|f| f.computes as usize).sum();
                 !cross_vm_render
                     && !scs_conflict
-                    && !uma_conflict
-                    && !self.slots.compute_uma_quarantined(uma_mask)
                     && !waits_for_timestamps
                     && compute_count < params::compute_flights()
                     && !self.slots.compute_exhausted()
@@ -1826,15 +1606,14 @@ impl Firmware {
                         .is_ok_and(|mask| self.has_compute_pipe_for_vm(&job.vm, mask, scs))
             }
             Some(Command::Render(r)) => {
-                let Some(pair) = self.render_pair_for(&job.vm) else {
-                    return false;
-                };
-                let cross_vm = e.handoff_avoid_pairs & (1u8 << pair) != 0
-                    || e.flights
-                        .iter()
-                        .any(|f| cross_vm_render_conflict(f, &job.vm, pair, r.mesh_output()));
+                let cross_vm_compute = e
+                    .flights
+                    .iter()
+                    .any(|f| f.computes != 0 && !Arc::ptr_eq(&f.job.vm, &job.vm));
+                let msaa_conflict = !self.msaa_member_allowed(&job.vm, r);
                 let render_count: usize = e.flights.iter().map(|f| f.renders as usize).sum();
-                !cross_vm
+                !cross_vm_compute
+                    && !msaa_conflict
                     && render_count < params::render_flights()
                     && !self.slots.render_exhausted()
                     && !self.pools.exhausted()
@@ -1895,7 +1674,6 @@ impl Firmware {
                     || c.is_rt()
                     || head_order.wait_through != [None, None]
                     || !head.fw_waits.is_empty()
-                    || self.engine.flights.iter().any(|fl| fl.renders != 0)
                     || self.compute_queue_is_heavy(&head.queue, now)
                 {
                     return false;
@@ -1971,10 +1749,7 @@ impl Firmware {
                 cap > 1 && pending_cmds < cap
             }
             Some(Command::Render(_)) => {
-                if head.resources.render_scs()
-                    || !head.fw_waits.is_empty()
-                    || self.engine.flights.iter().any(|fl| fl.computes != 0)
-                {
+                if head.resources.render_scs() || !head.fw_waits.is_empty() {
                     return false;
                 }
                 let queue_active: usize = self
@@ -2137,7 +1912,6 @@ impl Firmware {
                                 *newest = Some(WaitTarget {
                                     stamp,
                                     initbm: flight.initbm,
-                                    pair: flight.render_pair,
                                 });
                             }
                         }
@@ -2163,7 +1937,6 @@ impl Firmware {
                                     *newest = Some(WaitTarget {
                                         stamp,
                                         initbm: flight.initbm,
-                                        pair: flight.render_pair,
                                     });
                                 }
                             }
@@ -2283,7 +2056,6 @@ impl Firmware {
                             waits[pipe] = Some(WaitTarget {
                                 stamp: *flight.cstamp.get(member).ok_or(EAGAIN)?,
                                 initbm: flight.initbm,
-                                pair: 0,
                             });
                         }
                     }
@@ -2307,7 +2079,6 @@ impl Firmware {
                                 waits[pipe] = Some(WaitTarget {
                                     stamp: *flight.cstamp.get(member).ok_or(EAGAIN)?,
                                     initbm: flight.initbm,
-                                    pair: 0,
                                 });
                             }
                         }
@@ -2322,32 +2093,6 @@ impl Firmware {
             }
         }
         Ok(waits)
-    }
-
-    /// Once per publication pass, before anything is posted. The firmware saves a compute UMA
-    /// manager's allocator cursors into its record when it drains (`Slots::bind_compute_uma`).
-    /// A GPU power-off between its jobs still makes the host rebuild the record rather than rely
-    /// on that save.
-    ///
-    /// Under the boot policy that holds the GPU powered (`Session::idle_power_off` false)
-    /// nothing is invalidated here, and only a system sleep or a recovery invalidates. When the
-    /// firmware may power the GPU off on its own, there is no qualified witness of a power loss
-    /// yet (such as a firmware power-loss generation, or a power hold spanning this check through
-    /// the firmware's consumption of the next kick). So every pass that finds nothing in flight,
-    /// after retiring what it can, with a shared manager used since the last invalidation,
-    /// invalidates them all, and their next commands rebuild their records. A flight in flight
-    /// keeps the GPU busy, so a pass with work in flight invalidates nothing, nor does one
-    /// without shared compute (render-only work).
-    fn note_gpu_idle_if_any(&mut self) {
-        if !self.session.idle_power_off()
-            || !self.engine.flights.is_empty()
-            || !self.slots.compute_uma_held()
-        {
-            return;
-        }
-        self.slots.invalidate_compute_uma();
-        let s = &mut self.engine.stats;
-        s.uma_idle_invalidations = s.uma_idle_invalidations.saturating_add(1);
     }
 
     /// Whether `queue`'s recent or active compute work is heavy enough to benefit from 2-pipe
@@ -2417,7 +2162,7 @@ impl Firmware {
             let allowed = if p == 0 {
                 slot_mask
             } else {
-                slot_mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)
+                slot_mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)
             };
             if allowed == 0 || self.slots.compute_exhausted_in_mask(allowed) {
                 continue;
@@ -2435,7 +2180,7 @@ impl Firmware {
     fn has_compute_pipe_for_vm(
         &self,
         vm: &Arc<super::vm::VmState>,
-        slot_mask: u64,
+        slot_mask: u32,
         rt_compute: bool,
     ) -> bool {
         let avoid = self.engine.handoff_avoid_pipes;
@@ -2479,7 +2224,7 @@ impl Firmware {
         &self,
         vm: &Arc<super::vm::VmState>,
         pipe: usize,
-        slot_mask: u64,
+        slot_mask: u32,
     ) -> Option<usize> {
         let mut active_same = [0usize; sizes::COMPUTE_PIPES];
         let mut active_other = [false; sizes::COMPUTE_PIPES];
@@ -2532,7 +2277,7 @@ impl Firmware {
         queue: &Arc<super::queue::QueueState>,
         vm: &Arc<super::vm::VmState>,
         waits: [Option<WaitTarget>; sizes::COMPUTE_PIPES],
-        slot_mask: u64,
+        slot_mask: u32,
         rt_compute: bool,
         heavy_compute: bool,
     ) -> Option<usize> {
@@ -2659,7 +2404,7 @@ impl Firmware {
             }
             None
         };
-        let has_secondary = (slot_mask & !((1u64 << sizes::PIPE1_COMPUTE_START) - 1)) != 0;
+        let has_secondary = (slot_mask & !((1u32 << sizes::PIPE1_COMPUTE_START) - 1)) != 0;
         let prefer_secondary = has_secondary && active_other.iter().any(|&a| a);
         if vm_active_pipes < sizes::MAX_VM_COMPUTE_PIPES {
             if let Some(p) = pick_idle(prefer_secondary) {
@@ -2693,7 +2438,6 @@ impl Firmware {
         alloc_slot: usize,
         job: &Job,
         draw: u64,
-        pair: usize,
         render_pipelined: bool,
         engine_behind: bool,
     ) -> Result<(RenderRefs, bool, Arc<super::pools::PbEpoch>, u64)> {
@@ -2722,7 +2466,7 @@ impl Firmware {
                 if engine_behind {
                     return Err(EAGAIN);
                 }
-                let e = job.resources.take_pb_for(heap_blocks)?;
+                let e = job.resources.take_pb()?;
                 if let Err(err) = e.prepare_with_scs_for(
                     self.init.abi.pb_manager(),
                     alloc_slot,
@@ -2738,17 +2482,19 @@ impl Firmware {
             }
         };
         let binding = self.pools.bind(alloc_slot, reused);
-        a.pb_mgr = epoch.manager_va()?;
+        a.pb_mgr = epoch.manager.va;
         a.mgr_misc = epoch.misc.va;
-        let r = self.graph.render.get(pair).ok_or(EINVAL)?;
+        let r = &self.graph.render;
         let stage = draw.checked_mul(2).ok_or(EOVERFLOW)?;
         Ok((
             RenderRefs {
                 notifier: r.notifier.va,
-                fs_notifier: r.fs_notifier.va,
                 legacy_empty: r.legacy_empty.va,
                 qinfo: [r.qinfo[0].va, r.qinfo[1].va],
-                user_stamp: [r.ta_service_stamp().va(), r.fs_service_stamp().va()],
+                user_stamp: [
+                    r.notifier.va + notifier_page::TA_STAMP as u64,
+                    r.notifier.va + notifier_page::FS_STAMP as u64,
+                ],
                 fw_stamp: [r.fw_stamp[0].va, r.fw_stamp[1].va],
                 uma_mgr: a.uma_mgr,
                 uma_aux: a.uma_aux,
@@ -2764,7 +2510,6 @@ impl Firmware {
                 uma_submitted: a.uma_submitted,
                 uuid: (draw as u32).wrapping_add(1),
                 usc_base: job.queue.usc_base,
-                event: work::render_pair::events(pair),
             },
             a.init_buffer,
             epoch,
@@ -2779,25 +2524,26 @@ impl Firmware {
         alloc_slot: usize,
         job: &Job,
         draw: u64,
-        pair: usize,
         epoch: &super::pools::PbEpoch,
         prev_uma_submitted: u64,
     ) -> Result<RenderRefs> {
         let a = job.resources.pb_allocator_refs(alloc_slot)?;
-        let r = self.graph.render.get(pair).ok_or(EINVAL)?;
+        let r = &self.graph.render;
         let stage = draw.checked_mul(2).ok_or(EOVERFLOW)?;
         let uma_submitted = prev_uma_submitted.checked_add(2).ok_or(EOVERFLOW)?;
         Ok(RenderRefs {
             notifier: r.notifier.va,
-            fs_notifier: r.fs_notifier.va,
             legacy_empty: r.legacy_empty.va,
             qinfo: [r.qinfo[0].va, r.qinfo[1].va],
-            user_stamp: [r.ta_service_stamp().va(), r.fs_service_stamp().va()],
+            user_stamp: [
+                r.notifier.va + notifier_page::TA_STAMP as u64,
+                r.notifier.va + notifier_page::FS_STAMP as u64,
+            ],
             fw_stamp: [r.fw_stamp[0].va, r.fw_stamp[1].va],
             uma_mgr: a.uma_mgr,
             uma_aux: a.uma_aux,
             uma_gpu: a.uma_gpu,
-            pb_mgr: epoch.manager_va()?,
+            pb_mgr: epoch.manager.va,
             scene_list: 0,
             mgr_misc: epoch.misc.va,
             pb_init_blocks: epoch.heap_blocks(),
@@ -2808,7 +2554,6 @@ impl Firmware {
             uma_submitted,
             uuid: (draw as u32).wrapping_add(1),
             usc_base: job.queue.usc_base,
-            event: work::render_pair::events(pair),
         })
     }
 
@@ -2874,41 +2619,11 @@ impl Firmware {
         let index = job.progress.sent();
         let cmd = command(job, index).ok_or(EINVAL)?;
         let render = matches!(cmd, Command::Render(_));
-        // The render queue pair of this publication. `class_behind` (any render flight) governs
-        // the shared TA/FS submit channels, `pair_behind` the pair's own queues, stamps and
-        // barriers. Two VMs' renders never share a pair (linux#3201).
-        let head_mesh = matches!(cmd, Command::Render(r) if r.mesh_output());
-        let other_vm_render = self
-            .engine
-            .flights
-            .iter()
-            .any(|fl| fl.renders != 0 && !Arc::ptr_eq(&fl.job.vm, &job.vm));
-        let pair = if render {
-            let pair = self.render_pair_for(&job.vm).ok_or(EAGAIN)?;
-            if self.engine.handoff_avoid_pairs & (1u8 << pair) != 0
-                || self
-                    .engine
-                    .flights
-                    .iter()
-                    .any(|fl| cross_vm_render_conflict(fl, &job.vm, pair, head_mesh))
-            {
-                return Err(EAGAIN);
-            }
-            pair
-        } else {
-            0
-        };
         let class_behind = self
             .engine
             .flights
             .iter()
             .any(|f| if render { f.renders != 0 } else { f.computes != 0 });
-        let pair_behind = render
-            && self
-                .engine
-                .flights
-                .iter()
-                .any(|fl| fl.renders != 0 && fl.render_pair as usize == pair);
         if job.vm.status.get() != 0 {
             return Err(EIO);
         }
@@ -2918,15 +2633,6 @@ impl Firmware {
             self.slots.compute_exhausted()
         } {
             return Err(EIO);
-        }
-        // An aborted flight never retires, so its commands stay counted in the compute UMA
-        // ledger of its quarantined slot, and the waits on that ledger in `prefix_compute`
-        // would never end. Fail before any of them.
-        if !render {
-            let uma_mask = job.resources.compute_uma_mask();
-            if self.slots.compute_uma_quarantined(uma_mask) {
-                return Err(EIO);
-            }
         }
         let channels: &[Channel] = if render {
             &[Channel::Fs, Channel::Ta]
@@ -2967,35 +2673,21 @@ impl Firmware {
         if !render && class_behind {
             self.latch_compute_channel_receipts()?;
         }
-        // Only another pair's records can lap a render flight on the shared TA/FS channels.
-        let other_pair = render
-            && self
-                .engine
-                .flights
-                .iter()
-                .any(|fl| fl.renders != 0 && fl.render_pair as usize != pair);
-        if other_pair {
-            self.latch_render_channel_receipts()?;
-        }
         for &channel in channels {
             let pipe = self.channels.channel(channel);
             let producer = self.channels.producer(channel);
             let busy = if class_behind {
                 // Behind in-flight commands on this class: post after their unconsumed records
-                // and never lap an unsettled flight's shared submit-channel record (of another
-                // compute pipe, or of another render pair on TA/FS).
-                let wrap_bound = self.engine.flights.iter().any(|fl| {
-                    let (active, settled, record) = match channel {
-                        Channel::Compute => (fl.computes != 0, fl.chan_settled, fl.rec[2]),
-                        Channel::Ta => (fl.renders != 0, fl.render_chan_settled[0], fl.rec[0]),
-                        Channel::Fs => (fl.renders != 0, fl.render_chan_settled[1], fl.rec[1]),
-                    };
-                    active
-                        && !settled
-                        && producer.wrapping_sub((record + RING_SLOTS - 1) % RING_SLOTS)
-                            % RING_SLOTS
-                            >= RING_SLOTS - 2
-                });
+                // and never lap an unsettled compute flight's shared submit-channel record.
+                let wrap_bound = channel == Channel::Compute
+                    && self.engine.flights.iter().any(|fl| {
+                        fl.computes != 0
+                            && !fl.chan_settled
+                            && producer
+                                .wrapping_sub((fl.rec[2] + RING_SLOTS - 1) % RING_SLOTS)
+                                % RING_SLOTS
+                                >= RING_SLOTS - 2
+                    });
                 pipe.write()? != producer
                     || producer.wrapping_sub(pipe.read()?) % RING_SLOTS >= sizes::AHEAD_RECORDS
                     || wrap_bound
@@ -3014,11 +2706,10 @@ impl Firmware {
         }
         self.engine.stats.prep_from_ns = now_ns();
         let (c_head, ta_head, fs_head) = if render {
-            let r = self.graph.render.get(pair).ok_or(EINVAL)?;
             (
                 0,
-                r.qstate[0].r32(qstate::WRITE)?,
-                r.qstate[1].r32(qstate::WRITE)?,
+                self.graph.render.qstate[0].r32(qstate::WRITE)?,
+                self.graph.render.qstate[1].r32(qstate::WRITE)?,
             )
         } else {
             (
@@ -3029,12 +2720,6 @@ impl Firmware {
         };
         let mut prefix = Prefix {
             compute_pipe,
-            render_pair: pair,
-            pair_draw: if render {
-                self.engine.pair_draw[pair]
-            } else {
-                0
-            },
             n: self.engine.ordinal,
             pipe_n: if render {
                 0
@@ -3053,11 +2738,11 @@ impl Firmware {
         let mut c_read = prefix.c_head;
         let mut ta_read = prefix.ta_head;
         let mut fs_read = prefix.fs_head;
-        if render && pair_behind {
+        if render && class_behind {
             // Room for up to 5 TA entries (prev_barrier, ta_fs_barrier, 2x compute_barrier,
             // ta_work) and 5 FS entries (fs_dep, 2x fs_compute_barrier, own_barrier, fs_work).
-            ta_read = self.graph.render[pair].qstate[0].r32(qstate::READ)?;
-            fs_read = self.graph.render[pair].qstate[1].r32(qstate::READ)?;
+            ta_read = self.graph.render.qstate[0].r32(qstate::READ)?;
+            fs_read = self.graph.render.qstate[1].r32(qstate::READ)?;
             if ta_read >= 256
                 || fs_read >= 256
                 || prefix.ta_head.wrapping_sub(ta_read) % sizes::QUEUE_CAP >= sizes::QUEUE_CAP - 6
@@ -3080,8 +2765,6 @@ impl Firmware {
         }
         f.first = index as usize;
         f.compute_pipe = compute_pipe as u8;
-        f.render_pair = pair as u8;
-        f.claims.render_pair = pair as u8;
         f.c_start = prefix.c_head;
         f.ta_start = prefix.ta_head;
         f.fs_start = prefix.fs_head;
@@ -3279,7 +2962,7 @@ impl Firmware {
                     &mut prefix,
                     f,
                     behind,
-                    pair_behind,
+                    class_behind,
                 )?;
                 f.count = 1;
                 // Batch consecutive ready non-InitBM render passes of the same SUBMIT into
@@ -3316,7 +2999,7 @@ impl Firmware {
                         let Some(Command::Render(r2)) = command(job, end) else {
                             break;
                         };
-                        if other_vm_render && r2.mesh_output() {
+                        if !self.msaa_member_allowed(&job.vm, r2) {
                             break;
                         }
                         let Some(o2) = job.command_order(end) else {
@@ -3365,6 +3048,7 @@ impl Firmware {
                                 )
                                 .is_err()
                             || (staged2
+                                && params::early_tiling()
                                 && self
                                     .wait_stamp_for_with(
                                         job,
@@ -3390,7 +3074,7 @@ impl Firmware {
                             &mut prefix,
                             f,
                             behind,
-                            pair_behind,
+                            class_behind,
                         )?;
                         last_seq = Some(next_seq);
                         end += 1;
@@ -3459,7 +3143,7 @@ impl Firmware {
                                     precheck_ok = false;
                                     break;
                                 };
-                                if other_vm_render && r2.mesh_output() {
+                                if !self.msaa_member_allowed(&job.vm, r2) {
                                     precheck_ok = false;
                                     break;
                                 }
@@ -3513,6 +3197,7 @@ impl Firmware {
                                         .is_err()
                                     || !render_wait_ok(o2.wait_through[super::command::RENDER])
                                     || (staged2
+                                        && params::early_tiling()
                                         && !render_wait_ok(
                                             o2.ta_wait_through[super::command::RENDER],
                                         ))
@@ -3553,7 +3238,7 @@ impl Firmware {
                                     &mut prefix,
                                     f,
                                     behind,
-                                    pair_behind,
+                                    class_behind,
                                 )?;
                             }
                             last_seq = Some(first_seq + u64::from(n2 - 1));
@@ -3567,11 +3252,6 @@ impl Firmware {
         f.count = (end - index) as usize;
         f.computes = prefix.computes;
         f.renders = prefix.renders;
-        f.compute_uma_mask = if render {
-            0
-        } else {
-            job.resources.compute_uma_mask()
-        };
         f.target = prefix.last_ct;
         f.ta_target = if render { prefix.last_ta } else { 0 };
         f.fs_target = prefix.last_fs;
@@ -3599,51 +3279,33 @@ impl Firmware {
         // Even a failed first store may have become visible. From this boundary preserve
         // every owner and return explicit uncertainty rather than guessing from errno.
         *visible = true;
+        if f.msaa {
+            job.vm.note_msaa_render();
+        }
         let publication = (|| -> Result {
             if render {
                 let a = f.pb_slot as usize;
-                let pb = f.pb.as_ref().ok_or(EINVAL)?;
-                pb.expose();
-                pb.publish_flight();
+                f.pb.as_ref().ok_or(EINVAL)?.expose();
                 job.resources.commit_render(f.count as u32);
                 for j2 in f.group.iter() {
                     j2.resources.commit_render(j2.progress.count());
                 }
                 job.resources
                     .publish_pb_batch(a, f.uma_submitted, f.renders)?;
-                f.pb_seq = self.pools.publish_flight(a);
+                self.pools.publish_flight(a);
                 // Notifier service dereferences u32 counters; the host ordering ledger
                 // remains u64. Eight-byte spacing is retained allocation padding. Always
-                // advance both TA and FS thresholds to the pair's newest published draw
-                // ordinal so firmware never skips updating the TA service stamp on fast tail
-                // flights.
-                let r = &self.graph.render[pair];
-                r.threshold.w32(0, prefix.pair_draw as u32)?;
-                r.threshold.w32(8, prefix.pair_draw as u32)?;
+                // advance both TA and FS thresholds to the newest published draw ordinal
+                // so firmware never skips updating `TA_STAMP` on fast tail flights.
+                self.graph.render.threshold.w32(0, prefix.draw as u32)?;
+                self.graph.render.threshold.w32(8, prefix.draw as u32)?;
             } else {
-                if let Some(shared) = job.resources.shared_compute_uma() {
-                    if f.claims.slot_count != 0 {
-                        let tail_sub = f.csubmitted[(f.claims.slot_count - 1) as usize];
-                        shared.submitted.store(tail_sub, Ordering::Release);
-                        // *counter is the submission count. A later queued command keeps the
-                        // manager bound; its last command completes with COMPLETED equal to
-                        // *counter, so the firmware saves and unbinds it. Never hold the counter
-                        // past the submissions: that leaves a drained manager bound after its VM
-                        // is idle or gone, and the slot's next user (a private SCS unit, or
-                        // another VM) then displaces it without a save (linux#3707). An idle
-                        // manager's counter equals COMPLETED on macOS 26B123 too (procs-d8
-                        // snapshot, all eight managers).
-                        shared.counter.w64(0, tail_sub)?;
-                    }
-                } else {
-                    for m in 0..f.claims.slot_count as usize {
-                        let k = f.claims.slot[m] as usize;
-                        job.resources
-                            .compute_unit(k)?
-                            .private_uma()?
-                            .counter
-                            .w64(0, f.csubmitted[m])?;
-                    }
+                for m in 0..f.claims.slot_count as usize {
+                    let k = f.claims.slot[m] as usize;
+                    job.resources
+                        .compute_unit(k)?
+                        .counter
+                        .w64(0, f.csubmitted[m])?;
                 }
                 self.graph.compute[compute_pipe]
                     .threshold
@@ -3652,16 +3314,11 @@ impl Firmware {
             wmb();
             if render {
                 publish_producer(
-                    &self.graph.render[pair].qstate[0],
+                    &self.graph.render.qstate[0],
                     prefix.ta_head,
                     &mut self.engine.stats.publications[1],
                 )?;
-                self.engine.stats.ta_prev += prefix.ta_prev;
-                self.engine.stats.ta_order += prefix.ta_order;
-                self.engine.stats.fs_dep = self.engine.stats.fs_dep.saturating_add(prefix.fs_dep);
-                self.engine.stats.fs_order =
-                    self.engine.stats.fs_order.saturating_add(prefix.fs_order);
-                self.graph.render[pair].qstate[1].w32(qstate::WRITE, prefix.fs_head)?;
+                self.graph.render.qstate[1].w32(qstate::WRITE, prefix.fs_head)?;
             } else {
                 publish_producer(
                     &self.graph.compute[compute_pipe].qstate,
@@ -3681,16 +3338,16 @@ impl Firmware {
                         !self.engine.queue_registered[compute_pipe],
                     ),
                     Channel::Ta => (
-                        self.graph.render[pair].qinfo[0].va,
+                        self.graph.render.qinfo[0].va,
                         prefix.ta_head,
-                        work::render_pair::events(pair)[0] as u8,
-                        !self.engine.ta_registered[pair],
+                        0x70,
+                        !self.engine.ta_registered,
                     ),
                     Channel::Fs => (
-                        self.graph.render[pair].qinfo[1].va,
+                        self.graph.render.qinfo[1].va,
                         prefix.fs_head,
-                        work::render_pair::events(pair)[1] as u8,
-                        !self.engine.render_registered[pair],
+                        0x71,
+                        !self.engine.render_registered,
                     ),
                 };
                 let record = SubmitRecord {
@@ -3712,11 +3369,6 @@ impl Firmware {
         })();
         if publication.is_ok() {
             self.slots.note_published(&f.claims);
-            if let Some(shared) = job.resources.shared_compute_uma() {
-                self.slots
-                    .note_compute_uma_published(&f.claims, shared, f.computes);
-            }
-            self.slots.note_private_uma_published(&f.claims);
         }
         // From the first counter/WRITE onward an error is uncertain. Keep the complete
         // retained flight even when a later channel store or doorbell fails.
@@ -3728,18 +3380,12 @@ impl Firmware {
         self.engine.ordinal = prefix.n;
         self.engine.draw = prefix.draw;
         if render {
-            self.engine.note_render_pair(&job.vm, pair);
-            self.engine.stats.render_pair_publications[pair] += 1;
-            if other_pair {
-                self.engine.stats.cross_pair_renders += 1;
-            }
-            self.engine.pair_draw[pair] = prefix.pair_draw;
-            self.engine.ta_target[pair] = f.ta_target;
-            self.engine.fs_target[pair] = f.fs_target;
-            self.engine.ta_head[pair] = f.ta_head;
-            self.engine.fs_head[pair] = f.fs_head;
-            self.engine.ta_registered[pair] = true;
-            self.engine.render_registered[pair] = true;
+            self.engine.ta_target = f.ta_target;
+            self.engine.fs_target = f.fs_target;
+            self.engine.ta_head = f.ta_head;
+            self.engine.fs_head = f.fs_head;
+            self.engine.ta_registered = true;
+            self.engine.render_registered = true;
         } else {
             self.engine.pipe_ordinal[compute_pipe] = prefix.pipe_n;
             self.engine.target[compute_pipe] = f.target;
@@ -3754,8 +3400,8 @@ impl Firmware {
         self.engine.stage_seen = self.events.stage_events;
         f.behind = behind;
         self.stat_publish(f);
-        // First in-flight command on this render pair or compute pipe starts about now;
-        // commands queued behind the same pair/pipe keep its oldest deadline.
+        // First in-flight command on this render class or compute pipe starts about now;
+        // commands queued behind the same class/pipe keep its oldest deadline.
         if render {
             if !class_behind {
                 self.renew_render_deadline();
@@ -3842,90 +3488,34 @@ impl Firmware {
         self.slots.hold_compute_slot(index, &job.vm, resources)?;
         let s = resources.compute_unit(index)?;
         let g = &self.graph.compute[pipe];
-        let (
-            before,
-            submitted,
-            descriptor_fw,
-            counter_fw,
-            pool_state_gva,
-            page_list_gva,
-            uma_slot,
-            seeds,
-        ) = if let Some(shared) = resources.shared_compute_uma() {
-            // The slot record this flight's commands name (`Slots::bind_compute_uma`, once per
-            // flight: every attempt starts from fresh claims); none yet: wait (a retirement on
-            // the slot repolls publication).
-            let rec = if f.claims.uma_rec != super::slots::NO_UMA_RECORD {
-                f.claims.uma_rec as usize
-            } else {
-                let Some(rec) = self.slots.bind_compute_uma(shared)? else {
-                    self.engine.slot_wait = true;
-                    return Err(EAGAIN);
-                };
-                rec
-            };
-            f.claims.uma_rec = rec as u8;
-            f.claims.uma_slot = shared.uma_slot_idx as u8;
-            let base = shared.submitted.load(Ordering::Acquire);
-            pf.uma_delta = pf.uma_delta.checked_add(1).ok_or(EOVERFLOW)?;
-            let submitted = base.checked_add(pf.uma_delta).ok_or(EOVERFLOW)?;
-            (
-                base,
-                submitted,
-                shared.records[rec].va,
-                shared.counter.va,
-                shared.pool_state.gva.ok_or(EINVAL)?,
-                shared.page_list.gva.ok_or(EINVAL)?,
-                shared.uma_slot,
-                shared.seeds,
-            )
-        } else {
-            let u = s.private_uma()?;
-            // Its own descriptor replaces whatever the slot holds: never while a shared
-            // manager's commands run there.
-            if !self.slots.compute_uma_private_ready(u.uma_slot_idx()) {
-                self.engine.slot_wait = true;
-                return Err(EAGAIN);
-            }
-            f.claims.uma_private |= 1u32 << u.uma_slot_idx();
-            let b = u.counter.r64(0)?;
-            (
-                b,
-                b.checked_add(1).ok_or(EOVERFLOW)?,
-                u.descriptor.va,
-                u.counter.va,
-                u.pool_state.gva.ok_or(EINVAL)?,
-                u.page_list.gva.ok_or(EINVAL)?,
-                u.uma_slot,
-                u.seeds,
-            )
-        };
+        let before = s.counter.r64(0)?;
+        let submitted = before.checked_add(1).ok_or(EOVERFLOW)?;
         let refs = ComputeRefs {
             notifier: g.notifier.va + notifier_page::COMPUTE_RECORD as u64,
             qinfo: g.qinfo.va,
-            user_stamp: g.service_stamp().va(),
+            user_stamp: g.user_stamp.va,
             fw_stamp: g.fw_stamp.va,
             work: s.work.va,
             work_gva: s.work.lower_gva.ok_or(EINVAL)?,
             // Separate device-lifetime firmware-cached microsequence record for this unit index.
             seq: s.seq.va,
-            // Separate per-VM uncached UMA manager descriptor inside `uma_lease`.
-            descriptor_fw,
+            // Separate per-VM uncached UMA manager descriptor inside `s.uma_lease`.
+            descriptor_fw: s.descriptor.va,
             preempt_gva: s.preempt.gva.ok_or(EINVAL)?,
             its: s.its.va,
             stats_fw: self.init.compute_activity.va,
             auxiliary_fw: s.aux.va,
             auxiliary_gva: s.aux.gva.ok_or(EINVAL)?,
             context_store_gva: s.context_store.gva.ok_or(EINVAL)?,
-            counter_fw,
-            pool_state_gva,
-            page_list_gva,
+            counter_fw: s.counter.va,
+            pool_state_gva: s.pool_state.gva.ok_or(EINVAL)?,
+            page_list_gva: s.page_list.gva.ok_or(EINVAL)?,
             usc_base: job.queue.usc_base,
             record_fw: g.notifier.va + notifier_page::COMPUTE_RECORD as u64,
             binding_generation: generation,
-            // Non-SCS units share one hardware UMA slot per VM (serialized across VMs by
-            // `compute_uma_conflict`); SCS units retain per-unit slots.
-            uma_slot,
+            // Each unit owns its UMA slot: the firmware starts a queued command while the
+            // one before it still runs, and two owners of one slot then corrupt each other.
+            uma_slot: engine_ids::COMPUTE_UMA_SLOT + index as u32,
             event: work::compute::EVENTS[pipe],
             // Preserve the already qualified packet bytes while expressing the native
             // fields separately. This compatibility identifier is not proof of native
@@ -3936,7 +3526,7 @@ impl Firmware {
             target_stamp: target,
             submitted,
         };
-        let rt = compute_rt(&cmd.ray, seeds);
+        let rt = compute_rt(&cmd.ray, s.seeds);
         let scratch = self.engine.scratch.as_deref_mut().ok_or(ENOMEM)?;
         let w = image(&mut scratch.cw)?;
         let q = image(&mut scratch.cq)?;
@@ -3960,22 +3550,17 @@ impl Firmware {
         let full_work = self.slots.compute_needs_full_work(index) || before == 0;
         if full_work {
             if before != 0 {
-                // A VM-shared manager is a slot record the host initialised itself
-                // (`Slots::bind_compute_uma`) whose firmware-owned words are ASC-cached and not
-                // host-readable: only per-unit descriptors are validated in place.
-                if resources.shared_compute_uma().is_none() {
-                    // Slots::claim_compute proved a different fully retired unit displaced this
-                    // descriptor in the same hardware slot. Validate it in place.
-                    let mut descriptor = [0u8; work::compute::DESCRIPTOR_SIZE];
-                    s.private_uma()?.descriptor.read(0, &mut descriptor)?;
-                    if encode::validate_compute_descriptor(&refs, &descriptor, before).is_err() {
-                        // Retained allocator identity/completion corruption, not a client refusal.
-                        // Keep the unit and its previous VM lease mapped forever; cancelling
-                        // preparation would make the corrupt descriptor available to another job.
-                        self.slots.quarantine(&mut f.claims);
-                        self.sync_quarantine_hints();
-                        return Err(EIO);
-                    }
+                // Slots::claim_compute proved a different fully retired unit displaced this
+                // descriptor in the same hardware slot. Validate the retained descriptor in place.
+                let mut descriptor = [0u8; work::compute::DESCRIPTOR_SIZE];
+                s.descriptor.read(0, &mut descriptor)?;
+                if encode::validate_compute_descriptor(&refs, &descriptor, before).is_err() {
+                    // This is retained allocator identity/completion corruption, not a client
+                    // refusal. Keep the unit and its previous VM lease mapped forever; cancelling
+                    // preparation would make the corrupt descriptor available to another job.
+                    self.slots.quarantine(&mut f.claims);
+                    self.sync_quarantine_hints();
+                    return Err(EIO);
                 }
             }
             s.work.write(0, &w[..work::compute::BODY_ACTIVE_END])?;
@@ -3995,18 +3580,16 @@ impl Firmware {
             // Check producer InitBM explicitly in addition to the scheduler drain guard so
             // FS -> CDM handoff: downgrade to `BarrierType::Stamp` (type 0) only when neither
             // the waited render nor any live flight carries `InitBM` and the GPU does not need
-            // G15's cross-engine hold (see `cross_engine_barrier_type`). Compute may read what
-            // the render wrote: wait for the FS service stamp, not its FINALIZE `fw_stamp[1]`.
+            // G15's cross-engine hold; G16 FS `FINALIZE` flushes caches before advancing
+            // `fw_stamp[1]` (see `cross_engine_barrier_type`).
             let producer_initbm = self.cfg.cross_engine_hold
                 || wait_fs.initbm
                 || self.engine.flights.iter().any(|fl| fl.initbm);
             let bar_type = cross_engine_barrier_type(producer_initbm, false);
-            // The waited render's pair names the FS stamp and event.
-            let wait_pair = wait_fs.pair as usize;
             let bar = encode::barrier(
-                self.graph.render.get(wait_pair).ok_or(EINVAL)?.fs_service_stamp().va(),
+                self.graph.render.fw_stamp[1].va,
                 wait_fs.stamp,
-                work::render_pair::events(wait_pair)[1],
+                0x71,
                 target,
                 0,
                 bar_type,
@@ -4025,10 +3608,8 @@ impl Firmware {
                 let producer_initbm =
                     wait_c.initbm || self.engine.flights.iter().any(|fl| fl.initbm);
                 let bar_type = cross_engine_barrier_type(producer_initbm, false);
-                // Compute on another pipe may read what the producer wrote: wait for the
-                // producer pipe's service stamp, not its FINALIZE fw_stamp.
                 let bar = encode::barrier(
-                    self.graph.compute[p_idx].service_stamp().va(),
+                    self.graph.compute[p_idx].fw_stamp.va,
                     wait_c.stamp,
                     work::compute::EVENTS[p_idx],
                     target,
@@ -4092,30 +3673,25 @@ impl Firmware {
         pf: &mut Prefix,
         f: &mut Flight,
         behind: bool,
-        pair_behind: bool,
+        class_behind: bool,
     ) -> Result {
         let member = pf.renders as usize;
         if member >= sizes::RENDER_SLOTS {
             return Err(EAGAIN);
         }
         let k = f.claims.pass[member] as usize;
-        // Stamps and thresholds follow the render pair's dense draw ordinal; the global draw
-        // ordinal keeps the UMA counters and the work UUID.
-        let pair = pf.render_pair;
-        let events = work::render_pair::events(pair);
         let draw = super::recovery::logic::next_ordinal(pf.draw).ok_or(EOVERFLOW)?;
-        let pair_draw = super::recovery::logic::next_ordinal(pf.pair_draw).ok_or(EOVERFLOW)?;
-        let target = encode::stamp(pair_draw);
-        let has_prior_render = pair_behind || member > 0;
+        let target = encode::stamp(draw);
+        let has_prior_render = class_behind || member > 0;
         let prev_ta = if member > 0 {
             pf.last_ta
         } else {
-            self.engine.ta_target[pair]
+            self.engine.ta_target
         };
         let prev_fs = if member > 0 {
             pf.last_fs
         } else {
-            self.engine.fs_target[pair]
+            self.engine.fs_target
         };
         let order = job.command_order(cmd_index);
         let staged = cmd.cmd.flags
@@ -4140,13 +3716,12 @@ impl Firmware {
                 None => Some(WaitTarget {
                     stamp: prev_fs,
                     initbm: false,
-                    pair: pair as u8,
                 }),
             }
         } else {
             None
         };
-        let ta_wait_fs = if has_prior_render && staged {
+        let ta_wait_fs = if has_prior_render && staged && params::early_tiling() {
             self.wait_stamp_for_with(
                 job,
                 super::command::RENDER,
@@ -4156,12 +3731,15 @@ impl Firmware {
         } else {
             None
         };
-        // A VM's renders stay on one pair, so a render wait never names another pair's stamp.
-        if fs_wait_render.iter().any(|w| w.pair as usize != pair)
-            || ta_wait_fs.iter().any(|w| w.pair as usize != pair)
-        {
-            return Err(EAGAIN);
-        }
+        let cross_vm_prev = member == 0
+            && class_behind
+            && self
+                .engine
+                .flights
+                .iter()
+                .rev()
+                .find(|fl| fl.renders != 0)
+                .is_some_and(|fl| !Arc::ptr_eq(&fl.job.vm, &job.vm));
         let plan_flags = if !staged
             && job.fw_waits.iter().any(|w| {
                 w.last_ordinal[super::command::RENDER].is_some_and(|last| {
@@ -4177,6 +3755,7 @@ impl Firmware {
         let plan = plan_render_barriers(
             plan_flags,
             has_prior_render,
+            params::early_tiling(),
             prev_fs,
             fs_wait_render.map(|w| w.stamp),
             ta_wait_fs.map(|w| w.stamp),
@@ -4184,6 +3763,7 @@ impl Firmware {
                 ta_wait_compute.map(|w| w.map(|t| t.stamp)),
                 fs_wait_compute.map(|w| w.map(|t| t.stamp)),
             ],
+            cross_vm_prev,
         );
         // Claim performs only a qualified per-use scrub, never allocator/list reset.
         self.slots
@@ -4205,7 +3785,7 @@ impl Firmware {
                 .ok_or(EAGAIN)?;
             let slot_pipelined = self.pools.slot_inflight(alloc_slot) > 0;
             let (refs, init_buffer, epoch, binding) =
-                self.render_refs(alloc_slot, job, draw, pair, slot_pipelined, behind)?;
+                self.render_refs(alloc_slot, job, draw, slot_pipelined, behind)?;
             f.pb = Some(epoch);
             f.pb_slot = alloc_slot as u32;
             f.pb_binding = binding;
@@ -4220,13 +3800,13 @@ impl Firmware {
                 f.pb_slot as usize,
                 &f.job,
                 draw,
-                pair,
                 epoch,
                 f.uma_submitted,
             )?;
             (refs, false)
         };
         f.has_timestamps |= !cmd.timestamp_outputs.is_empty();
+        f.msaa |= cmd.is_multisampled();
         let p = resources.render_pass(k)?;
         let pass = p.refs();
         let heap_bytes = if cmd.cmd.layers > 1 { 0x1000 } else { 0x200 };
@@ -4317,7 +3897,7 @@ impl Firmware {
         // One retained descriptor is shared by TA and FS; its private submitted counter
         // advances by two per pass. Reused descriptors and their pool/list bytes remain intact.
         f.uma_submitted = refs.uma_submitted;
-        let r = self.graph.render.get(pair).ok_or(EINVAL)?;
+        let r = &self.graph.render;
         let cap = sizes::QUEUE_CAP;
         if init_buffer {
             pf.initbm = true;
@@ -4329,86 +3909,26 @@ impl Firmware {
         }
         // Pipelined render->render and cross-engine (CDM->TA, CDM->FS) barriers use
         // `BarrierType::Stamp` (type 0) only when neither producer, any live flight, nor this
-        // consumer carries `InitBM` (unlike G15's `CROSS_ENGINE_HOLD`; see
-        // `cross_engine_barrier_type`). Waits on compute wait on its service stamp; the
-        // render->render waits below, on `fw_stamp`, only order the TA and FS engines.
+        // consumer carries `InitBM`: G16 `FINALIZE` flushes producer caches before advancing
+        // `fw_stamp` (unlike G15's `CROSS_ENGINE_HOLD`; see `cross_engine_barrier_type`).
         // Cold `InitBM` transitions and recovery paths drain completely before publishing.
-        // Renders reach the TA and FS engines in publication order across render pairs, as on
-        // one pair's in-order queues: the PB and pass slot displacement proofs rely on it
-        // (`Pools::retire_flight`). A prefix's first pass whose newest predecessor in flight is
-        // on another pair waits for that render's TA and FS. Its completion implies every
-        // earlier render's, so those waits stand in for this pair's own `prev_barrier` and
-        // `fs_dep`, and a pass still takes at most `MAX_RENDER_RING_ENTRIES` entries per ring.
-        // The TA of one VM's render can still overlap the FS of another VM's. Waiting on
-        // the other pair's FINALIZE fw_stamp orders each engine across pairs. It provides
-        // no cross-pair data visibility. A VM's live renders stay on one pair, and a
-        // dependency on another VM is a host wait for the producer's retirement.
-        let prior = if member == 0 {
-            self.engine
-                .flights
-                .iter()
-                .rev()
-                .find(|fl| fl.renders != 0)
-                .filter(|fl| fl.render_pair as usize != pair)
-                .map(|fl| {
-                    (
-                        fl.render_pair as usize,
-                        fl.ta_target,
-                        fl.fs_target,
-                        fl.initbm,
-                    )
-                })
-        } else {
-            None
-        };
         let producer_initbm = pf.initbm
-            || prior.is_some_and(|(_, _, _, initbm)| initbm)
             || self.engine.flights.iter().any(|fl| fl.initbm)
             || ta_wait_compute.iter().flatten().any(|w| w.initbm)
             || fs_wait_compute.iter().flatten().any(|w| w.initbm)
             || fs_wait_render.is_some_and(|w| w.initbm)
             || ta_wait_fs.is_some_and(|w| w.initbm);
         let render_bar = cross_engine_barrier_type(producer_initbm, init_buffer);
-        // Pipelined renders of one VM share its pair's TA/FS pipes. The plan asks for the
-        // TA(N-1)->TA(N) `prev_barrier` (matching G15) whenever `plan.ta_fs_wait` does not
-        // already serialize behind `prev_fs`; behind a render on this pair it is posted unless
-        // the TA ring's own order already holds TA(N) behind TA(N-1) (`ta_ring_orders_prev`),
-        // and `fs_dep` likewise unless the FS ring's order covers it (`fs_ring_orders_prev`).
-        // Behind a render on another pair the stage-order waits above stand in for both and
-        // are always posted: ring order holds only within one pair. Emit `ta_fs_barrier` only
-        // when `plan.ta_fs_wait` names an in-flight FS stamp.
-        let ta_ordered = ta_ring_orders_prev(producer_initbm);
-        let fs_ordered = fs_ring_orders_prev(producer_initbm, init_buffer);
-        let (ta_prev, fs_prev) = match prior {
-            Some((q, ta, fs, _)) => {
-                let other = self.graph.render.get(q).ok_or(EINVAL)?;
-                let [ta_event, fs_event] = work::render_pair::events(q);
-                (
-                    Some((other.fw_stamp[0].va, ta, ta_event)),
-                    Some((other.fw_stamp[1].va, fs, fs_event)),
-                )
-            }
-            None => {
-                if plan.ta_prev_wait && ta_ordered {
-                    pf.ta_order += 1;
-                }
-                if plan.fs_render_wait.is_some() && fs_ordered {
-                    pf.fs_order += 1;
-                }
-                (
-                    (plan.ta_prev_wait && !ta_ordered)
-                        .then_some((r.fw_stamp[0].va, prev_ta, events[0])),
-                    plan.fs_render_wait
-                        .filter(|_| !fs_ordered)
-                        .map(|wait_fs| (r.fw_stamp[1].va, wait_fs, events[1])),
-                )
-            }
-        };
-        if let Some((stamp, wait_ta, event)) = ta_prev {
+        // Pipelined renders share TA/FS pipes across same-VM and cross-VM flights, so keep
+        // the TA(N-1)->TA(N) `prev_barrier` (matching G15) whenever `plan.ta_fs_wait` does not
+        // already serialize behind `prev_fs`. Emit `ta_fs_barrier` only when `plan.ta_fs_wait`
+        // names an in-flight FS stamp, and `fs_dep` when `plan.fs_render_wait` names an
+        // in-flight FS dependency (or cross-VM `prev_fs`) not already dominated by TA.
+        if plan.ta_prev_wait {
             let prev = encode::barrier(
-                stamp,
-                wait_ta,
-                event,
+                r.fw_stamp[0].va,
+                prev_ta,
+                0x70,
                 target,
                 work::barrier::RENDER_WAIT_UUID,
                 render_bar,
@@ -4416,13 +3936,12 @@ impl Firmware {
             p.prev_barrier.write(0, &prev)?;
             r.ring[0].w64(8 * pf.ta_head as usize, p.prev_barrier.va)?;
             pf.ta_head = (pf.ta_head + 1) % cap;
-            pf.ta_prev += 1;
         }
         if let Some(wait_fs) = plan.ta_fs_wait {
             let ta_fs = encode::barrier(
                 r.fw_stamp[1].va,
                 wait_fs,
-                events[1],
+                0x71,
                 target,
                 work::barrier::RENDER_WAIT_UUID,
                 render_bar,
@@ -4431,11 +3950,11 @@ impl Firmware {
             r.ring[0].w64(8 * pf.ta_head as usize, p.ta_fs_barrier.va)?;
             pf.ta_head = (pf.ta_head + 1) % cap;
         }
-        if let Some((stamp, wait_fs, event)) = fs_prev {
+        if let Some(wait_fs) = plan.fs_render_wait {
             let dep = encode::barrier(
-                stamp,
+                r.fw_stamp[1].va,
                 wait_fs,
-                event,
+                0x71,
                 target,
                 work::barrier::RENDER_WAIT_UUID,
                 render_bar,
@@ -4443,18 +3962,15 @@ impl Firmware {
             p.fs_dep.write(0, &dep)?;
             r.ring[1].w64(8 * pf.fs_head as usize, p.fs_dep.va)?;
             pf.fs_head = (pf.fs_head + 1) % cap;
-            pf.fs_dep += 1;
         }
         if plan.early {
             self.engine.stats.early += 1;
         }
         for p_idx in 0..sizes::COMPUTE_PIPES {
             let off = p_idx * work::barrier::SIZE;
-            // A render reads what compute wrote: wait for the producer pipe's service stamp, not
-            // its FINALIZE fw_stamp (see `ComputeGraph::service_stamp`).
             if let Some(wait_c) = plan.ta_compute_wait[p_idx] {
                 let cbar = encode::barrier(
-                    self.graph.compute[p_idx].service_stamp().va(),
+                    self.graph.compute[p_idx].fw_stamp.va,
                     wait_c,
                     work::compute::EVENTS[p_idx],
                     target,
@@ -4470,7 +3986,7 @@ impl Firmware {
             }
             if let Some(wait_c) = plan.fs_compute_wait[p_idx] {
                 let fcbar = encode::barrier(
-                    self.graph.compute[p_idx].service_stamp().va(),
+                    self.graph.compute[p_idx].fw_stamp.va,
                     wait_c,
                     work::compute::EVENTS[p_idx],
                     target,
@@ -4489,7 +4005,7 @@ impl Firmware {
         let own = encode::barrier(
             r.fw_stamp[0].va,
             target,
-            events[0],
+            0x70,
             target,
             refs.uuid,
             BarrierType::Stamp,
@@ -4503,11 +4019,9 @@ impl Firmware {
         pf.fs_head = (pf.fs_head + 1) % cap;
         f.r_ta_stamp[member] = target;
         f.r_fs_stamp[member] = target;
-        f.mesh_output |= cmd.mesh_output();
         pf.renders += 1;
         f.renders = pf.renders;
         pf.draw = draw;
-        pf.pair_draw = pair_draw;
         pf.last_ta = target;
         pf.last_fs = target;
         pf.prev = Prev::Render;
@@ -4534,7 +4048,6 @@ impl Firmware {
         s.starve_from_ns = 0;
         let now = s.pub_ns;
         self.power.utilization.busy(now);
-        self.power.note_clpc_busy(now);
     }
 }
 

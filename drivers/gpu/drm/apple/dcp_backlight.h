@@ -17,8 +17,6 @@
  */
 struct dcp_backlight_state {
 	u32 maximum;
-	/* Lowest level a request can reach, 0 for none: dcp_bl_set_minimum(). */
-	u32 minimum;
 	u32 target;
 	u32 level;
 	u32 fade_from;
@@ -40,8 +38,6 @@ struct dcp_backlight_state {
 	bool dpms_off;
 	bool core_blank;
 	bool suspended;
-	/* wake_lit() cleared blank/suspend before the backlight core resumed. */
-	bool wake_resume_pending;
 	bool dirty;
 	bool in_flight;
 	/* Fade between lit levels instead of jumping to them. */
@@ -126,36 +122,6 @@ static inline int dcp_bl_init(struct dcp_backlight_state *state, u32 maximum,
 }
 
 /*
- * A panel node may name the lowest level a brightness request can reach
- * (apple,min-brightness, in nits).  A request below it, zero included, is
- * raised to it, so a brightness write alone cannot darken such a panel.
- * Blanking, DPMS off and suspend are not requests and still present zero.
- * A loader level below the floor stays until the first request, whereas an
- * uninherited registration default is raised to the floor immediately so a
- * panel that presents its default (such as M4) never presents below it.
- */
-static inline int dcp_bl_set_minimum(struct dcp_backlight_state *state, u32 minimum)
-{
-	if (!state->ready)
-		return -ENODATA;
-	if (minimum >= state->maximum)
-		return -ERANGE;
-	state->minimum = minimum;
-	if (!state->level_known && !state->controlled && state->target < minimum) {
-		state->target = minimum;
-		state->level = minimum;
-		state->actual = minimum;
-	}
-	return 0;
-}
-
-/* The level a request for @nits reaches on this panel. */
-static inline u32 dcp_bl_floor(const struct dcp_backlight_state *state, u32 nits)
-{
-	return nits < state->minimum ? state->minimum : nits;
-}
-
-/*
  * A decoded powerlog sample can seed takeover only before Linux control.
  * It reports the level the panel shows, so the level is then known.
  */
@@ -221,24 +187,11 @@ static inline int dcp_bl_request(struct dcp_backlight_state *state, u32 nits,
 				 bool core_blank, bool suspended)
 {
 	bool was_lit = dcp_bl_lit(state);
-	bool wake_resume;
 
 	if (!state->ready)
 		return -ENODATA;
 	if (nits > state->maximum)
 		return -ERANGE;
-	wake_resume = state->wake_resume_pending && !core_blank && !suspended;
-	state->wake_resume_pending = false;
-	/*
-	 * A blank or suspend change arrives with the level unchanged: it is not
-	 * a request, so a loader level below the floor stays.  The same holds
-	 * for the resume notification that follows dcp_bl_wake_lit(), which
-	 * cleared core_blank and suspended ahead of it.
-	 */
-	if (nits != state->target || (!wake_resume &&
-				      state->core_blank == core_blank &&
-				      state->suspended == suspended))
-		nits = dcp_bl_floor(state, nits);
 	/* Save/restore clients may echo the reporting default without a change. */
 	if (state->preserve_inherited && !state->controlled && !state->level_known &&
 	    state->target == nits) {
@@ -314,45 +267,6 @@ static inline int dcp_bl_dpms(struct dcp_backlight_state *state, bool on)
 		dcp_bl_jump(state);
 	}
 	return 0;
-}
-
-/*
- * Desktop 26.x power cycles reset the deferred retry budget as dcp_bl_dpms()
- * does, while keeping an uncontrolled inherited/default level untouched until
- * userspace chooses one.
- */
-static inline void dcp_bl_desktop_power(struct dcp_backlight_state *state,
-					bool on)
-{
-	if (!state->ready)
-		return;
-	state->retries = 0;
-	state->retry_report = false;
-	state->dpms_off = !on;
-	if (state->controlled)
-		dcp_bl_jump(state);
-}
-
-/*
- * For the first present after a firmware 27 power-on, which arrives before
- * DRM's DPMS-on and the backlight core's resume clear those flags.  Remember
- * if blank or suspend was set so the matching resume notification is not
- * mistaken for a new brightness request that would raise a loader level
- * below the floor.
- */
-static inline int dcp_bl_wake_lit(struct dcp_backlight_state *state)
-{
-	if (!state->ready)
-		return -ENODATA;
-	if (state->core_blank || state->suspended)
-		state->wake_resume_pending = true;
-	state->dpms_off = false;
-	state->suspended = false;
-	state->core_blank = false;
-	state->controlled = true;
-	state->retries = 0;
-	dcp_bl_jump(state);
-	return dcp_bl_effective(state);
 }
 
 /*
@@ -498,15 +412,6 @@ static inline bool dcp_bl_swap_finish(struct dcp_backlight_state *state,
 			      swap->accepted && swap->completed);
 }
 
-static inline void dcp_bl_swap_reset(struct dcp_backlight_state *state,
-				     struct dcp_backlight_swap *swap)
-{
-	state->in_flight = false;
-	state->retries = 0;
-	state->retry_report = false;
-	swap->pending = false;
-}
-
 /*
  * Firmware that takes the panel level in each present without the policy
  * above: a DAC value (12.3, 13.5, the 14.7 template) or H17G nits.  Its own
@@ -562,8 +467,6 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 			    void (*kick)(struct apple_dcp *dcp));
 bool dcp_backlight_seed(struct apple_dcp *dcp, u32 nits);
 int dcp_backlight_dpms(struct apple_dcp *dcp, bool on);
-int dcp_panel_led_register(void);
-void dcp_panel_led_unregister(void);
 int dcp_backlight_prepare(struct apple_dcp *dcp, bool have_surface,
 			  struct dcp_backlight_present *present);
 bool dcp_backlight_complete(struct apple_dcp *dcp, u64 sequence, bool accepted);

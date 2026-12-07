@@ -2095,9 +2095,6 @@ int nvmem_device_write(struct nvmem_device *nvmem,
 	if (!nvmem)
 		return -EINVAL;
 
-	if (nvmem->read_only)
-		return -EROFS;
-
 	rc = nvmem_reg_write(nvmem, offset, buf, bytes);
 
 	if (rc)

@@ -63,10 +63,7 @@ const WQ_SIZE: u32 = 0x500;
 
 mod common;
 mod compute;
-pub(crate) mod preempt_pool;
 mod render;
-
-pub(crate) use compute::PreemptBuf;
 
 fn can_submit_inline(dependencies_ready: bool, previous_status: Option<i32>) -> bool {
     dependencies_ready && previous_status.is_none_or(|status| status != 0)
@@ -218,16 +215,9 @@ struct SubQueue {
 
 #[versions(AGX)]
 impl SubQueue::ver {
-    fn new_job(
-        &mut self,
-        fence: dma_fence::Fence,
-        vm_job: Arc<mmu::VmJobGuard>,
-        vm_bind: Arc<mmu::VmBind>,
-    ) -> SubQueueJob::ver {
+    fn new_job(&mut self, fence: dma_fence::Fence) -> SubQueueJob::ver {
         SubQueueJob::ver {
             wq: self.wq.clone(),
-            vm_job,
-            vm_bind,
             fence: Some(fence),
             job: None,
         }
@@ -237,8 +227,6 @@ impl SubQueue::ver {
 #[versions(AGX)]
 struct SubQueueJob {
     wq: Arc<workqueue::WorkQueue::ver>,
-    vm_job: Arc<mmu::VmJobGuard>,
-    vm_bind: Arc<mmu::VmBind>,
     job: Option<workqueue::Job::ver>,
     fence: Option<dma_fence::Fence>,
 }
@@ -248,13 +236,8 @@ impl SubQueueJob::ver {
     fn get(&mut self) -> Result<&mut workqueue::Job::ver> {
         if self.job.is_none() {
             mod_pr_debug!("SubQueueJob: Creating {:?} job\n", self.wq.pipe_type());
-            self.job.replace(
-                self.wq.new_job(
-                    self.fence.take().unwrap(),
-                    self.vm_job.clone(),
-                    self.vm_bind.clone(),
-                )?,
-            );
+            self.job
+                .replace(self.wq.new_job(self.fence.take().unwrap())?);
         }
         Ok(self.job.as_mut().expect("expected a Job"))
     }
@@ -314,9 +297,6 @@ pub(crate) struct Queue {
 pub(crate) struct QueueInner {
     dev: AsahiDevRef,
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
-    preempt_pool: Arc<compute::PreemptPool>,
-    aux_fb_pool: Arc<compute::PreemptPool>,
-    scene_pool: Arc<buffer::SceneScratchPool>,
     buffer: buffer::Buffer::ver,
     gpu_context: Arc<workqueue::GpuContext>,
     notifier_list: Arc<GpuObject<fw::event::NotifierList>>,
@@ -373,9 +353,7 @@ impl dma_fence::FenceOps for JobFence::ver {
 #[versions(AGX)]
 pub(crate) struct QueueJob {
     dev: AsahiDevRef,
-    vm_bind: Arc<mmu::VmBind>,
-    // Retain the VM when no sub-queue job exists; otherwise child jobs hold clones.
-    _vm_job: Arc<mmu::VmJobGuard>,
+    vm_bind: mmu::VmBind,
     op_guard: Option<gpu::OpGuard>,
     sj_vtx: Option<SubQueueJob::ver>,
     sj_frag: Option<SubQueueJob::ver>,
@@ -854,9 +832,6 @@ impl Queue::ver {
             inner: QueueInner::ver {
                 dev: dev.clone(),
                 ualloc,
-                preempt_pool: compute::PreemptPool::new()?,
-                aux_fb_pool: compute::PreemptPool::new()?,
-                scene_pool: buffer::SceneScratchPool::new()?,
                 gpu_context,
                 buffer,
                 notifier_list: Arc::new(notifier_list, GFP_KERNEL)?,
@@ -1276,10 +1251,8 @@ impl Queue for Queue::ver {
             None
         };
 
-        let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] = [
-            KVec::with_capacity(1 + nr_render as usize, GFP_KERNEL)?,
-            KVec::with_capacity(1 + nr_compute as usize, GFP_KERNEL)?,
-        ];
+        let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] =
+            Default::default();
 
         events[SQ_RENDER].push(
             self.q_frag.as_ref().and_then(|a| a.wq.event_info()),
@@ -1290,8 +1263,7 @@ impl Queue for Queue::ver {
             GFP_KERNEL,
         )?;
 
-        let vm_job = Arc::new(self.vm.retain_first_job()?, GFP_KERNEL)?;
-        let vm_bind = Arc::new(gpu.bind_vm(&self.vm)?, GFP_KERNEL)?;
+        let vm_bind = gpu.bind_vm(&self.vm)?;
         let vm_slot = vm_bind.slot();
 
         mod_dev_dbg!(self.dev, "[Submission {}] Creating job\n", id);
@@ -1320,21 +1292,20 @@ impl Queue for Queue::ver {
             1,
             QueueJob::ver {
                 dev: self.dev.clone(),
-                vm_bind: vm_bind.clone(),
-                _vm_job: vm_job.clone(),
+                vm_bind,
                 op_guard,
                 sj_vtx: self
                     .q_vtx
                     .as_mut()
-                    .map(|a| a.new_job(Fence::from_fence(&fence), vm_job.clone(), vm_bind.clone())),
+                    .map(|a| a.new_job(Fence::from_fence(&fence))),
                 sj_frag: self
                     .q_frag
                     .as_mut()
-                    .map(|a| a.new_job(Fence::from_fence(&fence), vm_job.clone(), vm_bind.clone())),
+                    .map(|a| a.new_job(Fence::from_fence(&fence))),
                 sj_comp: self
                     .q_comp
                     .as_mut()
-                    .map(|a| a.new_job(Fence::from_fence(&fence), vm_job.clone(), vm_bind.clone())),
+                    .map(|a| a.new_job(Fence::from_fence(&fence))),
                 fence,
                 notifier: self.inner.notifier.clone(),
 
@@ -1372,17 +1343,6 @@ impl Queue for Queue::ver {
         }
 
         cmdbuf.rewind();
-
-        // Pre-reserve sub-queue job pending vectors so per-command add()/add_cb()
-        // calls do not trigger KVec reallocs.  Each render adds up to 2 entries
-        // to the vertex job and 3 to the fragment job; each compute adds up to 2.
-        if nr_render > 0 {
-            job.get_vtx()?.reserve(2 * nr_render as usize)?;
-            job.get_frag()?.reserve(3 * nr_render as usize)?;
-        }
-        if nr_compute > 0 {
-            job.get_comp()?.reserve(2 * nr_compute as usize)?;
-        }
 
         let mut command_index = 0;
         let mut vertex_attachments: microseq::Attachments = Default::default();
@@ -1763,9 +1723,6 @@ impl Drop for Queue::ver {
         // dropping one unmaps the user range at once, and the firmware then faults on the
         // next access of the running job and times out. Let the submitted work finish first.
         self.wait_submitted();
-        self.inner.preempt_pool.close();
-        self.inner.aux_fb_pool.close();
-        self.inner.scene_pool.close();
     }
 }
 

@@ -294,11 +294,6 @@ struct drm_display_mode {
     int hdisplay, hsync_start, hsync_end, htotal, width_mm, height_mm;
 };
 static void drm_mode_set_name(struct drm_display_mode *mode) { (void)mode; }
-/* As the DRM core: the nominal rate rounded to the nearest Hz. */
-static int __attribute__((unused)) drm_mode_vrefresh(const struct drm_display_mode *m) {
-    unsigned int pixels = (unsigned int)m->htotal * (unsigned int)m->vtotal;
-    return m->clock <= 0 || !pixels ? 0 : (int)(((uint64_t)m->clock * 1000 + pixels / 2) / pixels);
-}
 #define DCP_NOTCH_HOST
 ''' + (base / 'dcp-notch.h').read_text().replace('static inline ', 'static inline __attribute__((unused)) ')
 
@@ -675,11 +670,6 @@ def policy(root):
         'static void dcp_announce_kick(', 'void dcp_firmware_metadata_announced(',
         'void dcp_firmware_metadata_hotplug('))
     state=r'''
-static void __attribute__((unused)) rate_dev_dbg(const void *dev, const char *fmt, ...)
-{ (void)dev; (void)fmt; }
-#ifndef dev_dbg
-#define dev_dbg rate_dev_dbg
-#endif
 #define U64_MAX UINT64_MAX
 #define READ_ONCE(v) (v)
 #define smp_load_acquire(p) (*(p))
@@ -708,7 +698,7 @@ struct apple_dcp {
     struct { int iomfb_method_profile; bool fw_14_7_endpoints, link_report; } hw;
     struct { bool lock, attributes_valid, timing_valid, hpd_seen; struct dcp_metadata_epoch epoch; struct dcp_metadata_ticket catalog_ticket;
         u64 catalog_connection_sequence; } metadata;
-    struct { bool lock, enabled, late_notify; void *service; u64 epoch; } dcpavserv;
+    struct { bool lock, enabled; void *service; u64 epoch; } dcpavserv;
     struct dcp_180hz_proof rate_proof;
     struct dptx_port dptxport[1];
     struct apple_connector *connector;
@@ -720,7 +710,6 @@ struct apple_dcp {
     struct dcp_display_mode *modes;
     struct { bool holding, stopped; } announce;
     bool ext_backlight, has_panel, iomfb_template_pq;
-    u32 ext_bl_min, ext_bl_max;
     /* External pipes carry no internal panel identity. */
     void *panel_identity;
 };
@@ -857,20 +846,7 @@ int main(int argc,char **argv) {
     old=dcp_180hz_config_begin(&s,false);dcp_180hz_config_complete(&s,false,old,0x1e,false);assert(!current(&d,&m));
     d.dcpavserv.epoch=0;old=dcp_180hz_config_begin(&s,false);d.dcpavserv.epoch=1;
     dcp_180hz_config_complete(&s,false,old,0x1e,true);assert(d.rate_proof.rate.valid);qualify(&d,&s);assert(current(&d,&m));
-    /* Paused announcement (announce.holding == false) must still queue a 180 Hz re-probe once proof completes, and stay silent without proof. */
-    d.announce.holding=false; d.metadata.epoch.connected=false; con.hotplug_wq.scheduled=0;
-    dcp_firmware_metadata_announced(&d);
-    assert(d.metadata.epoch.connected && con.hotplug_wq.scheduled==1);
-    dcp_180hz_invalidate(&d); d.metadata.epoch.connected=false; con.hotplug_wq.scheduled=0;
-    dcp_firmware_metadata_announced(&d);
-    assert(d.metadata.epoch.connected && con.hotplug_wq.scheduled==0);
-    /* Link config completing before dptxport[0].connected transitions true cannot queue early, then queues once connected and notified. */
-    d.dptxport[0].connected=false; con.hotplug_wq.scheduled=0;
-    qualify(&d,&s);
-    assert(con.hotplug_wq.scheduled==0);
-    d.dptxport[0].connected=true; dcp_180hz_notify(&d);
-    assert(con.hotplug_wq.scheduled==1);
-    puts("PASS: actual binary parser, Acer EDID, capacity, callback success, late-proof event, paused announce & late DPTX connect notify, generation/AV lifetime and foreign-sink controls");
+    puts("PASS: actual binary parser, Acer EDID, capacity, callback success, late-proof event, generation/AV lifetime and foreign-sink controls");
 }
 '''.replace('PARSER_CHECKS', checks)
     unit=namespace['prefix']+namespace['metadata']+namespace['epoch']+namespace['header']+namespace['edid_header']+namespace['parser']+blobs+policy+proof+state+source+callback_types+callback_stubs+callback+connection+test
@@ -896,7 +872,7 @@ struct apple_connector {''')
     state = state.replace('struct apple_epic_service { struct apple_epic *ep; void *cookie; bool enabled; };', '''struct apple_epic_service { struct apple_epic *ep; void *cookie; bool enabled,torndown;
     unsigned users,channel; struct { u64 generation,epoch; } admission;
 };''')
-    state = state.replace('struct { bool lock, enabled, late_notify; void *service; u64 epoch; } dcpavserv;', 'struct { bool lock, enabled, late_notify; void *service, *opened; u64 epoch,opened_epoch; int enable_completion; struct work_struct close_wq; } dcpavserv;')
+    state = state.replace('struct { bool lock, enabled; void *service; u64 epoch; } dcpavserv;', 'struct { bool lock, enabled; void *service, *opened; u64 epoch,opened_epoch; int enable_completion; struct work_struct close_wq; } dcpavserv;')
     # Catalogue/EDID ownership: modes are admitted per attachment under modes_lock.
     state = state.replace('    struct work_struct hotplug_wq, bl_sync_wq;\n};', '    struct work_struct hotplug_wq, bl_sync_wq;\n    bool edid_live; unsigned hotplug_reasons;\n};', 1)
     state = state.replace('u64 typec_generation; unsigned int nr_modes;', '''u64 typec_generation; unsigned int nr_modes;
@@ -929,11 +905,7 @@ struct apple_connector {''')
 /* The rate/HPD fixture is an external H17P sink; it never selects M4. */
 #define iomfb_is_v26_6(dcp) false
 #define iomfb_v26_6_get_mode(dcp,mode) (-ENODEV)
-static int missing_u32_property(void)
-{
-    return -EINVAL;
-}
-#define of_property_read_u32(...) missing_u32_property()
+#define of_property_read_u32(node,name,value) (-EINVAL)
 #define WRITE_ONCE(p,v) ((p)=(v))
 #define platform_device apple_dcp
 #define platform_get_drvdata(p) ((struct apple_dcp *)(p))
@@ -954,6 +926,7 @@ static int missing_u32_property(void)
 #define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
 #define trace_dcpavserv_init(...) ((void)0)
 #include <stddef.h>
 static bool *hpd_lock,*av_lock;
@@ -1028,10 +1001,7 @@ static void dcp_firmware_metadata_attributes(struct apple_dcp *d,const struct dc
 static void __attribute__((unused)) dcp_set_dimensions(struct apple_dcp *d) { (void)d; }
 struct dcp_set_dcpav_prop_end_req { char key[64]; };
 static void rate_scoped_unlock(struct rate_guard *g) { if(g->lock) rate_unlock(g); }
-#define scoped_guard(kind, l) \
-    for (bool once = true; once; once = false) \
-        for (struct rate_guard _scoped __attribute__((cleanup(rate_scoped_unlock))) = rate_lock(l); \
-             once; once = false)
+#define scoped_guard(kind,l) for(struct rate_guard _scoped __attribute__((cleanup(rate_scoped_unlock)))=rate_lock(l);_scoped.lock;rate_unlock(&_scoped),_scoped.lock=NULL)
 #define atomic_read(p) (*(p))
 #define atomic_or(v,p) (*(p)|=(v))
 #define SZ_16M (16*1024*1024)
@@ -1049,10 +1019,6 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 /* Nor firmware 27, which the catalogue helpers name for its externals' parse flags. */
 #ifndef DCP_FIRMWARE_V_27_0
 #define DCP_FIRMWARE_V_27_0 (DCP_FIRMWARE_H17P + 5)
-#endif
-/* Nor 13.5, which takes the zero VRR range fallback for its internal panel. */
-#ifndef DCP_FIRMWARE_V_13_5
-#define DCP_FIRMWARE_V_13_5 (DCP_FIRMWARE_H17P + 6)
 #endif
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_connector *c)
@@ -1093,14 +1059,12 @@ static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,
                     + mode_helpers)
     # The desktop 26.6 VRR filter is gone once that firmware takes adaptive sync.
     vrr_filter = block(iomfb,'static bool dcp_mode_vrr_supported(')+'\n' if 'static bool dcp_mode_vrr_supported(' in iomfb else ''
-    publication = block(iomfb,'static void dcp_clear_connector_edid(')+'\n'+block(iomfb,'static void dcp_consume_edid_invalidation(')+mode_helpers+vrr_filter+block(iomfb,'int dcp_get_modes(')+'\n/* No paced rates here (dcp_paced_rates() is a T6050 panel\'s): a mode runs its own timing. */\nstatic const struct dcp_display_mode *dcp_paced_base(struct apple_dcp *d, const struct dcp_display_mode *m, unsigned int n, const struct dcp_display_mode *found){(void)d;(void)m;(void)n;return found;}\n'+block(iomfb,'static const struct dcp_display_mode *\ndcp_find_mode(')+block(iomfb,'bool lookup_mode(')
+    publication = block(iomfb,'static void dcp_clear_connector_edid(')+'\n'+block(iomfb,'static void dcp_consume_edid_invalidation(')+mode_helpers+vrr_filter+block(iomfb,'int dcp_get_modes(')+block(iomfb,'static const struct dcp_display_mode *\ndcp_find_mode(')+block(iomfb,'bool lookup_mode(')
     if 'dcp_edid_sdr(' in publication:
         # Keep extracting the real publication path, including its SDR helper.
         # Model only kernel allocation/DRM ownership at the host boundary.
-        # dcp_edid_sdr_native() is the M4 outputs', not this path's.
         sdr = '\n'.join(line for line in (base / 'dcp-sdr-edid.h').read_text().splitlines()
-                        if not line.startswith('#include')).replace(
-                            'static inline ', 'static inline __attribute__((unused)) ')
+                        if not line.startswith('#include'))
         publication = sdr + r"""
 static void *kmemdup(const void *data,size_t size,int gfp) {
     (void)gfp;void *copy=malloc(size);if(copy)memcpy(copy,data,size);return copy;
@@ -1476,7 +1440,6 @@ static int dcp_tunnel_set_rate(struct apple_dcp *d,void *phy,...) {
     struct work_struct external_stop_work,vblank_wq;
     bool external_physically_absent,main_display,typec_crtc_off,external_cable,external_error,external_power_attempted,external_stopped;
     bool external_hotplug_pending,external_hotplug_connected,typec_poweron_hpd;
-    bool t6040_relinking,t6040_plug_wait,hdmi_crtc_off;
     u64 external_stop_generation,external_rx_generation,external_crtc_generation;
     unsigned swap_watchdog_retrains;int typec_iomfb_hpd_ready,typec_display_ready;''')
     stubs = r'''
@@ -1487,17 +1450,6 @@ static void complete_all(int *p) { (*p)++; }
 #define dcp_mode_hotplug(s,c,p) __extension__ ({ (void)(s);if(p)*(p)=(c);1u; })
 static void dcp_handle_hotplug_actions(struct apple_dcp *d,unsigned action) { (void)d;(void)action; }
 static bool dcp_typec_relink(struct apple_dcp *d) { (void)d;return false; }
-/* Type-C firmware hotplug counting is outside this HPD rate-proof fixture. */
-static void dcp_typec_fw_hotplug(struct apple_dcp *d,bool connected) { (void)d;(void)connected; }
-/* No built-in HDMI port: no power-up blink holds an unplug. */
-static bool dcp_hdmi_hold_unplug(struct apple_dcp *d) { (void)d;return false; }
-static bool dcp_hdmi_replugged(struct apple_dcp *d) { (void)d;return false; }
-static void av_service_unplug(struct apple_dcp *d) { (void)d; }
-/* The fixed-HDMI standby hold (hdmi_crtc_off) is never armed on this Type-C display. */
-#define queue_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
-#define cancel_delayed_work(...) assert(!"HDMI standby hold in a Type-C scenario")
-/* No T6040 sleep link work runs in this H17P scenario. */
-static void dcp_t6040_plug_done(struct apple_dcp *d,bool plug) { (void)d;(void)plug;assert(!"T6040 sleep link work in an H17P scenario"); }
 '''
     dcp = (root / 'drivers/gpu/drm/apple/dcp.c').read_text()
     template = (root / 'drivers/gpu/drm/apple/iomfb_template.c').read_text()
@@ -1682,7 +1634,6 @@ struct apple_dcp {
 };
 static int system_freezable_wq;
 static unsigned submissions, cancellations, warnings;
-static void dev_dbg(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; }
 static void dev_warn(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; warnings++; }
 static bool dcp_180hz_fact_current(struct apple_dcp *d, const void *f)
 { (void)d; return ((const bool *)f)[0]; }

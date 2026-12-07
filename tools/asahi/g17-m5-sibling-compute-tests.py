@@ -127,10 +127,7 @@ def build_harness(mutation=None):
         )
     elif mutation == 'direct-allows-multi-barrier':
         direct_fn = direct_fn.replace(
-            'if cached_count > 1 && packet.order.wait_through[1].is_some() {',
-            'if false {',
-            1,
-        )
+            '            || (bound_count > 1 && packet.order.wait_through[1].is_some())\n', '', 1)
     elif mutation == 'direct-blocks-sibling':
         direct_fn = direct_fn.replace(
             '                } else if can_add_sibling && all_busy {\n'
@@ -246,14 +243,11 @@ def build_harness(mutation=None):
         and ordered_ok(
             direct_fn,
             'bound_count > super::pairs::COMPUTE_CHANNELS_MAX',
-            '|| packet.order.wait_through[1].is_some()',
+            'bound_count > 1 && packet.order.wait_through[1].is_some()',
             'let (primary_configuring, primary_active, _) = primary.load_hint();',
             'if primary_active == 0 && !primary_configuring',
             'let (configuring, active, last_published) = cell.load_hint();',
             'if can_add_sibling && all_busy',
-            'if cached_count > 1 && packet.order.wait_through[1].is_some() {',
-            'queue.dependency_checked(',
-            'direct_frontier.insert_kick_order(dep)',
             'self.outer_compute.lock()',
             'claim.remaining() != 0 && claim.priority() == usize::from(priority)',
             'queue.pool_fits(required)',
@@ -388,7 +382,6 @@ impl Queue {{
         self.channel_index = 0;
         Ok(self.unpublished)
     }}
-    fn acknowledge_context_kill(&self, _cookie: u64) {{}}
     fn acknowledge_exit(&mut self, cookie: u64) -> bool {{
         if self.exit_cookie == Some(cookie) {{
             self.exit_acked = true;
@@ -445,7 +438,6 @@ const RENDER_KILL_ACKNOWLEDGED: usize = 0;
 
 struct Registry {{
     compute: Vec<Option<Entry>>,
-    compute_occupied_mask: u128,
     qids: Qids,
     admission: Admission,
     teardown: Teardown,
@@ -531,7 +523,6 @@ fn main() {{
     let req = ComputeCapacity(16);
     let log = Arc::new(RefCell::new(Vec::new()));
     let mut reg = Registry {{
-        compute_occupied_mask: 0b111,
         compute: vec![
             make_entry(Queue {{
                 qid: 10, owner: Some(1), channel_index: 0, active_len: 1, replays: 0,

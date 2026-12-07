@@ -56,7 +56,6 @@ struct avd_ctx { struct avd_dev *dev; void *priv; struct { unsigned int num; } j
 /* Instructions: only counted. The emitters' arguments are not evaluated. */
 static unsigned int pushes;
 #define push(...) (pushes++)
-#define push_coded_data(...) (pushes += 2)
 
 /* EXEC writes to the submit register */
 static char ctrl[0x2000];

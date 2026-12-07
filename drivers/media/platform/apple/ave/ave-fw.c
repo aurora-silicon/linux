@@ -17,7 +17,6 @@
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/limits.h>
-#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -41,24 +40,17 @@ static const u32 ave_known_text_crc[] = {
 	0x69c54454, /* encoder firmware 9003.78.0 (macOS 26.0.x) */
 	AVE_FW_TEXT_CRC_T6040_25G83, /* encoder firmware 9003.78.0 / T6040 */
 	AVE_FW_TEXT_CRC_T6041_25G83, /* encoder firmware 9003.78.0 / M4 Max */
-	AVE_FW_TEXT_CRC_T8132_25G83, /* encoder firmware 9003.78.0 / T8132 */
-	AVE_FW_TEXT_CRC_T6041_26B123, /* encoder firmware macOS 27.2 26B123 / M4 Max */
-	AVE_FW_TEXT_CRC_T6040_26B123, /* encoder firmware macOS 27.2 26B123 / M4 Pro */
 	AVE_FW_TEXT_CRC_T6050_26A428, /* encoder firmware macOS 27.0 26A428 / T6050 */
-	AVE_FW_TEXT_CRC_T6050_26B123, /* encoder firmware 27.2 26B123 / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26C5035, /* encoder firmware macOS 27.3 26C5035r / T6050 */
 	AVE_FW_TEXT_CRC_T6050_26B8125, /* encoder firmware macOS 27.2 26B8125 / T6050 */
 	AVE_FW_TEXT_CRC_T8142_26A428, /* encoder firmware 9013.45.1, macOS 27.0 26A428 / T8142 */
 	AVE_FW_TEXT_CRC_T8122_26B123, /* encoder firmware macOS 27.2 26B123 / T8122 */
-	AVE_FW_TEXT_CRC_T6030_26B123, /* encoder firmware macOS 27.2 26B123 / T6030 */
 	AVE_FW_TEXT_CRC_T8112_26B123, /* encoder firmware macOS 27.2 26B123 / T8112 */
 	AVE_FW_TEXT_CRC_T8103_26B123, /* encoder firmware 9013.55.1, macOS 27.2 / T8103 */
-	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000/T6001 */
 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
-	AVE_FW_TEXT_CRC_T6022_6070, /* encoder firmware 6070.11.1 / T6022 */
 };
 
 static int ave_fw_dt_crc(struct ave_dev *ave, const char *name, u32 *crc)
@@ -83,36 +75,13 @@ static int ave_fw_dt_crc(struct ave_dev *ave, const char *name, u32 *crc)
 	return kstrtou32(str, 16, crc);
 }
 
-/*
- * The iommu-addresses tuple <&dev iova-hi iova-lo size-hi size-lo> for
- * @phandle. A reservation shared by several encoders has one tuple each;
- * none, or two for the same device, is an error.
- */
-static const __be32 *ave_fw_iommu_tuple(const __be32 *prop, int len,
-					u32 phandle)
-{
-	const unsigned int cells = 5;
-	const __be32 *match = NULL;
-
-	if (!prop || len <= 0 || len % (cells * sizeof(u32)))
-		return NULL;
-	for (unsigned int i = 0; i < len / sizeof(u32); i += cells) {
-		if (be32_to_cpup(prop + i) != phandle)
-			continue;
-		if (match)
-			return NULL;
-		match = prop + i;
-	}
-	return match;
-}
-
 static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
 			  struct ave_fw_segment *seg)
 {
 	struct device_node *np;
 	struct resource res;
 	const __be32 *prop;
-	int len = 0, ret;
+	int len, ret;
 
 	np = of_parse_phandle(ave->dev->of_node, "memory-region", index);
 	if (!np)
@@ -127,13 +96,10 @@ static int ave_fw_segment(struct ave_dev *ave, unsigned int index,
 	if (ret)
 		goto out;
 
-	/*
-	 * iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo>, one tuple
-	 * per encoder that shares the reservation.
-	 */
+	/* iommu-addresses = <&ave iova-hi iova-lo size-hi size-lo> */
 	prop = of_get_property(np, "iommu-addresses", &len);
-	prop = ave_fw_iommu_tuple(prop, len, ave->dev->of_node->phandle);
-	if (!prop) {
+	if (!prop || len != 5 * sizeof(u32) ||
+	    be32_to_cpup(prop) != ave->dev->of_node->phandle) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -202,7 +168,7 @@ int ave_fw_text_id_crc(const void *text, size_t size, u32 cell_off,
 	return 0;
 }
 
-bool ave_fw_known_crc(u32 crc)
+static bool ave_fw_known_crc(u32 crc)
 {
 	for (unsigned int i = 0; i < ARRAY_SIZE(ave_known_text_crc); i++)
 		if (crc == ave_known_text_crc[i])
@@ -248,20 +214,6 @@ static int ave_fw_text_boot_id(struct ave_dev *ave, u32 word_off, u32 *crc)
 static bool ave_fw_range_valid(u64 start, size_t size)
 {
 	return start && size && start <= U64_MAX - (size - 1);
-}
-
-/*
- * Whether the coprocessor's CPU reaches DATA through its DART's address
- * filter, at the alias the loader writes into the TEXT link cell (the M1's
- * encoder, behind the filter its DART names). Firmware without a link cell
- * addresses DATA at its DART address, which the filter does not pass on:
- * on the M5 Pro and Max the encoder DART's filter admits only register
- * windows.
- */
-bool ave_fw_needs_data_alias(const struct ave_dev *ave)
-{
-	return ave->variant->text_link_cell &&
-	       (ave->dapf || ave->variant->vcbar_text_phys);
 }
 
 static int ave_fw_text_id(struct ave_dev *ave, const struct ave_fw_build *build,
@@ -404,7 +356,7 @@ int ave_fw_probe(struct ave_dev *ave)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "firmware text link cell is not the DATA address\n");
-	if (ave_fw_needs_data_alias(ave) &&
+	if ((ave->dapf || ave->variant->vcbar_text_phys) &&
 	    !ave_fw_range_valid(ave->data_alias, ave->data.size))
 		return dev_err_probe(dev, -ENODEV,
 				     "firmware DATA alias is missing or invalid\n");
@@ -559,7 +511,6 @@ void ave_fw_release_boot(struct ave_dev *ave)
 				   ave->extra0_map_size, DMA_BIDIRECTIONAL, 0);
 		ave->extra0_mapped = false;
 	}
-	ave_free(ave, &ave->config_shared);
 	ave_free(ave, &ave->heap);
 	ave_free(ave, &ave->log);
 	ave_free(ave, &ave->boot_cfg);
@@ -580,18 +531,13 @@ static int ave_fw_map_extra0(struct ave_dev *ave)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "extra0");
 	if (!res)
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
-	/*
-	 * The window need not be 16 KiB aligned: check that the resource
-	 * covers the required register span and pass only that span to
-	 * dma_map_resource(), which aligns the IOVA mapping once after
-	 * accounting for res->start's page offset.
-	 */
-	if (!res || resource_size(res) < ave->variant->extra0_size)
+	if (!res || resource_size(res) < ave->variant->extra0_size ||
+	    !IS_ALIGNED(res->start, SZ_16K))
 		return dev_err_probe(
 			ave->dev, -EINVAL,
 			"missing or invalid extra0 register resource\n");
 	/* The platform resource supplies the translated physical address. */
-	ave->extra0_map_size = ave->variant->extra0_size;
+	ave->extra0_map_size = ALIGN(ave->variant->extra0_size, SZ_16K);
 	ave->extra0_dma = dma_map_resource(ave->dev, res->start,
 					   ave->extra0_map_size,
 					   DMA_BIDIRECTIONAL, 0);
@@ -671,8 +617,7 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
 	if (ave->variant->vcbar_text_phys &&
 	    !ave_fw_filter_admits(e, ave->text.phys, ave->text.size, first, last))
 		return "TEXT";
-	if (ave_fw_needs_data_alias(ave) &&
-	    !ave_fw_filter_admits(e, ave->data_alias, ave->data.size, first, last))
+	if (!ave_fw_filter_admits(e, ave->data_alias, ave->data.size, first, last))
 		return "DATA";
 	return NULL;
 }
@@ -684,8 +629,7 @@ const char *ave_fw_filter_gap(struct ave_dev *ave,
  * the DART. Only the bootloader programs that filter, from the ADT. A core
  * started behind a filter that does not admit its code cannot fetch its
  * first instruction. Check the filter, read-only, before anything is
- * written to start the coprocessor. Firmware that reaches neither TEXT nor
- * DATA through the filter (ave_fw_needs_data_alias()) has nothing to check.
+ * written to start the coprocessor.
  */
 int ave_fw_check_filter(struct ave_dev *ave)
 {
@@ -856,12 +800,10 @@ int ave_dart_audit(struct ave_dev *ave, const char *when)
 						 " %u:%x/%x%s", sid, tcr, ttbr,
 						 k == AVE_DART_STREAM_UNSAFE ? "!" : "");
 		}
-		dev_dbg(ave->dev,
-			"DART%u %s: lock %#x, %u streams, %u live, %u unsafe:%s\n",
-			d, when, readl(r + AVE_DART_PROTECT), sids, live, bad, line);
+		dev_info(ave->dev,
+			 "DART%u %s: lock %#x, %u streams, %u live, %u unsafe:%s\n",
+			 d, when, readl(r + AVE_DART_PROTECT), sids, live, bad, line);
 		if (bad) {
-			dev_err(ave->dev, "DART%u %s: lock %#x, %u streams:%s\n",
-				d, when, readl(r + AVE_DART_PROTECT), sids, line);
 			dev_err(ave->dev,
 				"DART%u has %u streams outside the encoder's domain; refusing to run the firmware\n",
 				d, bad);
@@ -899,10 +841,7 @@ void ave_dart_dump(struct ave_dev *ave, struct seq_file *m)
 
 		ave_fw_read_dapf(ave, e);
 		missing = ave_fw_filter_gap(ave, e, &first, &last);
-		if (!ave->variant->vcbar_text_phys && !ave_fw_needs_data_alias(ave))
-			seq_printf(m, "CPU DART filter %pa: the firmware's memory is not behind it\n",
-				   &ave->dapf_phys);
-		else if (missing)
+		if (missing)
 			seq_printf(m, "CPU DART filter %pa: does NOT admit the firmware's %s (%#llx-%#llx)\n",
 				   &ave->dapf_phys, missing, first, last);
 		else
@@ -964,9 +903,6 @@ static int ave_fw_boot(struct ave_dev *ave)
 		ret = ave_alloc(ave, &ave->log, AVE_LOG_BYTES, 0);
 	if (!ret)
 		ret = ave_fw_map_extra0(ave);
-	/* Config's shared area is allocated once and kept until release. */
-	if (!ret && ave->variant->config_shared)
-		ret = ave_alloc(ave, &ave->config_shared, SZ_64K, 0);
 	if (ret)
 		return ret;
 

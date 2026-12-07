@@ -12,5 +12,5 @@ Description:
 		y/n) commits that property and makes compositors and the
 		console probe the connector again. The text console always
 		uses the notch-free geometry. The value starts as the boot
-		loader's choice (chosen/aurora,show-notch). See
+		loader's choice (chosen/asahi,show-notch). See
 		Documentation/gpu/apple-dcp-notch.rst.

@@ -956,25 +956,6 @@ impl G18FirmwareMemory {
         Ok(recovery)
     }
 
-    /// Kernel virtual addresses of each role's statistics report ring state
-    /// (`status_a[role] + 0x280`, consumer at `+0x00`, producer at `+0x20`).
-    ///
-    /// The pointers refer into `self.private`'s cached write-combined vmap,
-    /// which stays resident for the lifetime of the retained session.
-    pub(crate) fn stats_state_ptrs(&mut self) -> Result<[usize; 2]> {
-        let stats_offset = init::REPORT_STATE_STATUS_A_OFFSETS[1][2];
-        let state_len = REPORT_PRODUCER_OFFSET as usize + core::mem::size_of::<u32>();
-        let mut ptrs = [0usize; 2];
-        for (role, status_a) in init::G18G_26A428_PRIVATE_STATUS_A.into_iter().enumerate() {
-            let ptr = self.private.kernel_ptr(status_a + stats_offset, state_len)?;
-            if ptr & (core::mem::align_of::<u32>() - 1) != 0 {
-                return Err(EINVAL);
-            }
-            ptrs[role] = ptr;
-        }
-        Ok(ptrs)
-    }
-
     /// The oldest drained TVB grow request not yet answered.
     pub(crate) fn take_tvb_grow(&mut self) -> Option<G18TvbGrowRequest> {
         if self.tvb_grow.is_empty() { None } else { self.tvb_grow.remove(0).ok() }
@@ -992,8 +973,7 @@ impl G18FirmwareMemory {
         if next == consumer {
             return Err(EBUSY);
         }
-        let record = self.layouts.shared.control_ring[0]
-            + producer as usize * init::CONTROL_RECORD_SIZE;
+        let record = self.layouts.shared.control_ring[0] + producer as usize * init::CONTROL_RECORD_SIZE;
         self.shared.with_bytes_mut(|out| {
             let record = out.get_mut(record..record + init::CONTROL_RECORD_SIZE).ok_or(EINVAL)?;
             init::encode_device_control_record(DEVICE_CONTROL_OPCODE_TVB_GROW_REPLY, u32::from(grew), record)
@@ -1014,45 +994,6 @@ impl G18FirmwareMemory {
         fence(Ordering::SeqCst);
         self.control_published = self.control_published.wrapping_add(1);
         Ok(())
-    }
-
-    /// Publish an `IdlePowerOff(arg)` record on the primary device-control ring
-    /// (`enable == true` restores ordinary firmware idle power-off; `false`
-    /// disables idle power-off and wakes the GPU cores). Returns the new
-    /// producer cursor the firmware counters will reach once retired.
-    pub(crate) fn publish_idle_policy(&mut self, enable: bool) -> Result<u32> {
-        let [consumer, _, producer] = self.control_counters()?[0];
-        if consumer > init::CONTROL_RING_INDEX_MASK || producer > init::CONTROL_RING_INDEX_MASK {
-            return Err(EIO);
-        }
-        let next = (producer + 1) & init::CONTROL_RING_INDEX_MASK;
-        if next == consumer {
-            return Err(EBUSY);
-        }
-        let record = self.layouts.shared.control_ring[0]
-            + producer as usize * init::CONTROL_RECORD_SIZE;
-        let arg = if enable {
-            init::DEVICE_CONTROL_IDLE_POWER_OFF_ARG_ENABLE_IDLE
-        } else {
-            init::DEVICE_CONTROL_IDLE_POWER_OFF_ARG_DISABLE_IDLE_AND_WAKE
-        };
-        self.shared.with_bytes_mut(|out| {
-            let record = out.get_mut(record..record + init::CONTROL_RECORD_SIZE).ok_or(EINVAL)?;
-            init::encode_device_control_record(
-                init::G18G_26A428_DEVICE_CONTROL_OPCODE_IDLE_POWER_OFF,
-                arg,
-                record,
-            )
-            .map_err(|_| EINVAL)
-        })?;
-        fence(Ordering::SeqCst);
-        let producer_offset = init::G18G_26A428_PRIVATE_STATE_GRIDS[0]
-            + init::WORK_STATE_GRID_OFFSETS[init::CONTROL_CHANNEL_INDEX]
-            + init::CHANNEL_STATE_PRODUCER * init::CHANNEL_STATE_SPACING;
-        self.private.write_u32(PRIVATE_BASE + producer_offset as u64, next)?;
-        fence(Ordering::SeqCst);
-        self.control_published = self.control_published.wrapping_add(1);
-        Ok(next)
     }
 
     /// Device-control counters of both roles once every record published

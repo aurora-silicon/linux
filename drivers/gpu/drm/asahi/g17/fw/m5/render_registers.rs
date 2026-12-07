@@ -46,7 +46,7 @@ fn utile_config(p: &RenderPass) -> u64 {
     (u64::from(p.utile_width / 16) << 12) | (u64::from(p.utile_height / 16) << 14)
         | u64::from(p.samples_log2)
 }
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone)]
 pub(crate) struct M5RenderStageControls {
     pub(crate) scs: crate::g17::render_resources::StageScratch,
 
@@ -81,44 +81,6 @@ pub(crate) struct M5RenderControls {
     pub(crate) aux_fb_flags: u64,
     pub(crate) aux_fb_control: u64,
 }
-
-impl PartialEq for M5RenderControls {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            board,
-            fragment_event_control,
-            ta,
-            fragment,
-            ta_tile_control,
-            ta_dispatch_control,
-            fragment_raster_control,
-            fragment_tile_flags,
-            store_pipeline_2_bind,
-            store_pipeline_2,
-            partial_store_pipeline_2_bind,
-            partial_store_pipeline_2,
-            partial_tile_flags,
-            aux_fb_flags,
-            aux_fb_control,
-        } = *self;
-        core::ptr::eq(board, other.board)
-            && fragment_event_control == other.fragment_event_control
-            && ta == other.ta
-            && fragment == other.fragment
-            && ta_tile_control == other.ta_tile_control
-            && ta_dispatch_control == other.ta_dispatch_control
-            && fragment_raster_control == other.fragment_raster_control
-            && fragment_tile_flags == other.fragment_tile_flags
-            && store_pipeline_2_bind == other.store_pipeline_2_bind
-            && store_pipeline_2 == other.store_pipeline_2
-            && partial_store_pipeline_2_bind == other.partial_store_pipeline_2_bind
-            && partial_store_pipeline_2 == other.partial_store_pipeline_2
-            && partial_tile_flags == other.partial_tile_flags
-            && aux_fb_flags == other.aux_fb_flags
-            && aux_fb_control == other.aux_fb_control
-    }
-}
-impl Eq for M5RenderControls {}
 
 struct RegisterWriter<'a> {
     values: &'a mut [RegisterWrite],
@@ -341,7 +303,7 @@ pub(crate) fn build_fragment_registers_into(
     out.finish()
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone)]
 pub(crate) struct FragmentDispatch {
     pub(crate) words: [u64; 2],
 }
@@ -356,7 +318,7 @@ impl FragmentDispatch {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone)]
 pub(crate) struct TaExtra {
     pub(crate) gtp1: u64,
     pub(crate) gtp2: u64,
@@ -605,38 +567,36 @@ impl Workspace {
         self.fragment_count = if j813 { 90 } else { 92 } + usize::from(c.fragment.scs.scratch.enabled()) * 2;
         fragment_main_forms_into(p, &self.base, dispatch, inputs.fragment.empty_tile_flags[3],
             c.fragment.scs.scratch.enabled(), j813, &mut self.fragment[..self.fragment_count])?;
-        for reg in &mut self.fragment[..self.fragment_count] {
+        for reg in &mut self.fragment {
             if matches!(reg.reg, 0x160e0 | 0x1499 | 0xa341) {
                 reg.value = (u64::from(inputs.fragment.predecessor_id) << 32) | u64::from(inputs.fragment.completion.key as u32);
             }
         }
-        if inputs.fragment.short_partial_programs & 1 == 0 {
-            partial(&self.common.store, 0x15381, &c, false, &mut self.store)?;
-            // The ordinary SPM store takes its own empty-tile flag, independent
-            // of main empty-tile processing and of the SPM load's flag. Stored
-            // ZLS surfaces still force empty-tile processing in the store.
-            for register in &mut self.store {
-                if register.reg == 0x10039 {
-                    let empty = inputs.fragment.empty_tile_flags[1] & 1 != 0
-                        || p.depth.va != 0 || p.stencil.va != 0;
-                    register.value = (register.value & !(1 << 16))
-                        | (u64::from(empty) << 16);
-                }
+        partial(&self.common.store, 0x15381, &c, false, &mut self.store)?;
+        // The ordinary SPM store takes its own empty-tile flag, independent
+        // of main empty-tile processing and of the SPM load's flag. Stored
+        // ZLS surfaces still force empty-tile processing in the store.
+        for register in &mut self.store {
+            if register.reg == 0x10039 {
+                let empty = inputs.fragment.empty_tile_flags[1] & 1 != 0
+                    || p.depth.va != 0 || p.stencil.va != 0;
+                register.value = (register.value & !(1 << 16))
+                    | (u64::from(empty) << 16);
             }
-            partial(&self.common.resume, 0x15381, &c, false, &mut self.resume)?;
-            // The load phase uses the primary normal store binding.
-            // Normal EOT values are in the main array, before any adaptation.
-            c.store_pipeline_2_bind = self.common.fragment[2].value << 32;
-            c.store_pipeline_2 = self.common.fragment[3].value;
-            partial(&self.common.load, 0x15309, &c, true, &mut self.load)?;
-            // The SPM load phase takes its empty-tile policy from its own flag,
-            // which the fragment command also carries. It differs from the main
-            // and partial-store policy for multisample resolve passes.
-            for register in &mut self.load {
-                if register.reg == 0x10039 {
-                    register.value = (register.value & !(1 << 16))
-                        | (u64::from(inputs.fragment.empty_tile_flags[2] & 1) << 16);
-                }
+        }
+        partial(&self.common.resume, 0x15381, &c, false, &mut self.resume)?;
+        // The load phase uses the primary normal store binding.
+        // Normal EOT values are in the main array, before any adaptation.
+        c.store_pipeline_2_bind = self.common.fragment[2].value << 32;
+        c.store_pipeline_2 = self.common.fragment[3].value;
+        partial(&self.common.load, 0x15309, &c, true, &mut self.load)?;
+        // The SPM load phase takes its empty-tile policy from its own flag,
+        // which the fragment command also carries. It differs from the main
+        // and partial-store policy for multisample resolve passes.
+        for register in &mut self.load {
+            if register.reg == 0x10039 {
+                register.value = (register.value & !(1 << 16))
+                    | (u64::from(inputs.fragment.empty_tile_flags[2] & 1) << 16);
             }
         }
         Ok(())

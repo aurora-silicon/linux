@@ -142,13 +142,9 @@ impl SepData {
         msg: Message,
         img: &image::RequestImage,
     ) -> Option<SksOutcome> {
-        self.sks_exchange_patient(label, msg, img, 0, true, false)
+        self.sks_exchange_patient(label, msg, img, 0, true)
     }
 
-    /// `boot_policy`: hold the xART guard's boot-policy window open while
-    /// this request is in flight (the owner proof of `/dev/sep-pnon`). It is
-    /// opened under the exchange lock, so no other keystore request runs in
-    /// it.
     fn sks_exchange_patient(
         &self,
         label: &'static CStr,
@@ -156,7 +152,6 @@ impl SepData {
         img: &image::RequestImage,
         floor_ms: time::Msecs,
         condemn: bool,
-        boot_policy: bool,
     ) -> Option<SksOutcome> {
         let _exchange = self.sks_exchange_lock.lock();
         if !self.ool_registered(&self.ool_sks) {
@@ -189,8 +184,6 @@ impl SepData {
         } else {
             sized_ms
         };
-        let _window = boot_policy
-            .then(|| crate::xart_guard::BootPolicyWindow::open(timeout_ms.saturating_mul(2)));
         self.sks_arm();
         if self.send(msg).is_err() {
             self.sks_disarm();
@@ -354,7 +347,7 @@ impl SepData {
             cpx_encryption_mode,
         } = self.profile.key_store
         else {
-            self.sks_initialized.store(true, Release);
+            self.sks_initialized.store(true, Relaxed);
             return true;
         };
 
@@ -406,7 +399,7 @@ impl SepData {
             );
             return false;
         }
-        self.sks_initialized.store(true, Release);
+        self.sks_initialized.store(true, Relaxed);
         true
     }
 
@@ -739,18 +732,16 @@ impl SepData {
         };
         intent.sending();
         // The window's host writes and flushes land inside this exchange, so
-        // it gets the 13.5 key store's longer wait. Hold the setup window
-        // across CREATE_KEYBAG and COPY_KEYBAG, and arm first activation only
-        // once the new identity keybag is persisted.
-        let mut setup_window = crate::xart_guard::KeybagSetupWindow::open();
-        let exchanged = self.sks_exchange_patient(
-            request.name,
-            request.msg,
-            &request.img,
-            SKS_TIMEOUT_13_MS,
-            true,
-            false,
-        );
+        // it gets the 13.5 key store's longer wait.
+        let exchanged = crate::xart_guard::keybag_create_window(|| {
+            self.sks_exchange_patient(
+                request.name,
+                request.msg,
+                &request.img,
+                SKS_TIMEOUT_13_MS,
+                true,
+            )
+        });
         let Some(out) = exchanged else {
             dev_err_ratelimited!(
                 self.dev,
@@ -812,9 +803,6 @@ impl SepData {
             return false;
         }
         let handle = crate::sks::KeyBagHandle::from_create_reply(raw_handle);
-        if let Some(window) = setup_window.as_mut() {
-            window.enter_copy_phase();
-        }
         // An identity create reads no UUID back: 13.5 names the identity by the
         // UUID it was created with, and saving the identity is
         // just the copy below, then the unload.
@@ -850,9 +838,6 @@ impl SepData {
             return false;
         }
         let _ = self.sks_send(self.sks_req_unload_keybag(handle));
-        if let Some(window) = setup_window.as_mut() {
-            window.arm_first_activation();
-        }
         dev_info_ratelimited!(self.dev, "sks: identity keybag provisioned\n");
         true
     }
@@ -862,12 +847,6 @@ impl SepData {
             Ok(r) => self.sks_exchange(r.name, r.msg, &r.img),
             Err(_) => None,
         }
-    }
-
-    /// As [`SepData::sks_send`], in the xART guard's boot-policy window.
-    pub(crate) fn sks_send_boot_policy(&self, req: Result<SksRequest>) -> Option<SksOutcome> {
-        let r = req.ok()?;
-        self.sks_exchange_patient(r.name, r.msg, &r.img, 0, true, true)
     }
 
     pub(crate) fn sks_designate_user_keybag(

@@ -2308,11 +2308,7 @@ static void gfx_v11_0_enable_gui_idle_interrupt(struct amdgpu_device *adev,
 
 static int gfx_v11_0_init_csb(struct amdgpu_device *adev)
 {
-	int r;
-
-	r = amdgpu_gfx_rlc_setup_csb(adev);
-	if (r)
-		return r;
+	adev->gfx.rlc.funcs->get_csb_buffer(adev, adev->gfx.rlc.cs_ptr);
 
 	WREG32_SOC15(GC, 0, regRLC_CSIB_ADDR_HI,
 			adev->gfx.rlc.clear_state_gpu_addr >> 32);
@@ -2531,15 +2527,15 @@ static int gfx_v11_0_rlc_resume(struct amdgpu_device *adev)
 	int r;
 
 	if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) {
-		r = gfx_v11_0_init_csb(adev);
-		if (r)
-			return r;
+		gfx_v11_0_init_csb(adev);
 
 		if (!amdgpu_sriov_vf(adev)) /* enable RLC SRM */
 			gfx_v11_0_rlc_enable_srm(adev);
 	} else {
-		if (amdgpu_sriov_vf(adev))
-			return gfx_v11_0_init_csb(adev);
+		if (amdgpu_sriov_vf(adev)) {
+			gfx_v11_0_init_csb(adev);
+			return 0;
+		}
 
 		adev->gfx.rlc.funcs->stop(adev);
 
@@ -2556,9 +2552,7 @@ static int gfx_v11_0_rlc_resume(struct amdgpu_device *adev)
 				return r;
 		}
 
-		r = gfx_v11_0_init_csb(adev);
-		if (r)
-			return r;
+		gfx_v11_0_init_csb(adev);
 
 		adev->gfx.rlc.funcs->start(adev);
 	}
