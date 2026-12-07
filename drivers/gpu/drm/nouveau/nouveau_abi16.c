@@ -204,6 +204,14 @@ nouveau_abi16_chan_fini(struct nouveau_abi16 *abi16,
 		nouveau_channel_del(&chan->chan);
 	}
 
+	if (chan->mclk_acquired) {
+		struct nvkm_fb *fb = nvxx_fb(abi16->cli->drm);
+
+		chan->mclk_acquired = false;
+		if (fb && fb->ram)
+			gp100_ram_idle_release(fb->ram);
+	}
+
 	list_del(&chan->head);
 	kfree(chan);
 }
@@ -435,6 +443,15 @@ nouveau_abi16_ioctl_channel_alloc(ABI16_IOCTL_ARGS)
 
 	INIT_LIST_HEAD(&chan->notifiers);
 	list_add(&chan->head, &abi16->channels);
+
+	/*
+	 * Unpark runtime-idle MCLK before binding a userspace FIFO channel so
+	 * DRAMPLL re-lock and training never collide with active PBDMA work.
+	 */
+	if (nvxx_fb(drm) && nvxx_fb(drm)->ram) {
+		gp100_ram_idle_acquire(nvxx_fb(drm)->ram);
+		chan->mclk_acquired = true;
+	}
 
 	/* create channel object and initialise dma and fence management */
 	ret = nouveau_channel_new(cli, false, runm, init->fb_ctxdma_handle,

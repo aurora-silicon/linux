@@ -2191,6 +2191,17 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_update_legacy_modeset_state(dev, state);
 	drm_atomic_helper_calc_timestamping_constants(state);
 
+	/* Unpark idle MCLK before enabling any CRTC scanout. */
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+		if (!old_crtc_state->active && new_crtc_state->active) {
+			struct nvkm_fb *fb = nvxx_fb(drm);
+
+			if (fb && fb->ram)
+				gp100_ram_set_idle_park(fb->ram, false);
+			break;
+		}
+	}
+
 	if (atom->lock_core)
 		mutex_lock(&disp->mutex);
 

@@ -43,8 +43,8 @@ def build_source(mutation: str | None) -> str:
     )
 
     if mutation == "drop-disp-active-guard":
-        old = "if (gp100_ram_display_active(device)) {"
-        new = "if (0 && gp100_ram_display_active(device)) {"
+        old = "gp100_ram_display_active(device) ||"
+        new = "(0 && gp100_ram_display_active(device)) ||"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
     elif mutation == "drop-idle-hysteresis":
@@ -85,7 +85,11 @@ typedef uint64_t u64;
 #define GP100_PPWR_OUTPUT_CLR		0x10a7e4
 #define GP100_PPWR_OUTPUT_STAT		0x10a7c4
 #define GP100_PPWR_FB_PAUSE		BIT(2)
+#define GP100_PFIFO_ENGINE_STATUS(i)	(0x002640 + ((i) * 0x08))
+#define GP100_PFIFO_ENGINE_BUSY		BIT(31)
 #define GP100_PFIFO_FB_IFACE		0x0026f0
+#define GP100_PGRAPH_BUSY		0x40060c
+#define GP100_PGRAPH_STATUS		0x400700
 #define GP100_FBPA_TRAIN_CMD_STOP	0x000c0000U
 
 #define GP100_PDISP_CAP			0x612004
@@ -132,6 +136,7 @@ struct gp100_ram_idle {
 	u32 boot_mhz;
 	u32 high_mhz;
 	u32 high_200;
+	u32 active_users;
 	bool use_drampll;
 	bool idle_park_ready;
 	bool parked;
@@ -139,6 +144,9 @@ struct gp100_ram_idle {
 
 struct mock_hw {
 	u32 pmc_boot0;
+	u32 pmc_enable;
+	u32 pgraph_busy;
+	u32 engine_status[8];
 	u32 pdisp_cap;
 	u32 head_arm[4];
 	u32 head_asy[4];
@@ -170,6 +178,13 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 	int i;
 
 	if (addr == 0x000000) return dev->hw.pmc_boot0;
+	if (addr == 0x000200) return dev->hw.pmc_enable;
+	if (addr == GP100_PGRAPH_STATUS) return 0;
+	if (addr == GP100_PGRAPH_BUSY) return dev->hw.pgraph_busy;
+	for (i = 0; i < 8; i++) {
+		if (addr == GP100_PFIFO_ENGINE_STATUS(i))
+			return dev->hw.engine_status[i];
+	}
 	if (addr == GP100_PFIFO_FB_IFACE) return dev->hw.pfifo_fb_iface;
 	if (addr == GP100_PDISP_CAP) return dev->hw.pdisp_cap;
 	if (addr == GP100_PPWR_OUTPUT_STAT) return dev->hw.fb_pause_stat;
@@ -362,6 +377,7 @@ static void test_park_unpark_transitions(void)
 
 	dev.disp = &dummy_disp;
 	dev.hw.pmc_boot0 = 0x134000a1;
+	dev.hw.pmc_enable = 0x00001000;
 	dev.hw.pfifo_fb_iface = 0x00000001;
 	dev.hw.pdisp_cap = 0x00000f0f;
 	dev.hw.mclk_mhz = 3337;
@@ -377,6 +393,8 @@ static void test_park_unpark_transitions(void)
 	gr.parked = false;
 
 	assert(gp100_ram_idle_park_supported(&ram) == true);
+	assert(gp100_ram_is_idle_parked(&ram) == false);
+	assert(gp100_ram_idle_busy(&ram) == false);
 
 	/* Active display MUST refuse idle park with -EBUSY and zero FB_PAUSE writes */
 	dev.hw.sor_arm[0] = 0x00000101;
@@ -385,21 +403,43 @@ static void test_park_unpark_transitions(void)
 	assert(dev.hw.fb_pause_sets == 0);
 	dev.hw.sor_arm[0] = 0;
 
+	/* Busy GR or PFIFO engine MUST refuse idle park with -EBUSY */
+	dev.hw.pgraph_busy = 1;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.pgraph_busy = 0;
+
+	dev.hw.engine_status[2] = GP100_PFIFO_ENGINE_BUSY;
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.engine_status[2] = 0;
+
 	/* Headless park succeeds (3337 -> 403 MHz) */
 	assert(gp100_ram_set_idle_park(&ram, true) == 0);
-	assert(gr.parked == true);
+	assert(gp100_ram_is_idle_parked(&ram) == true);
 	assert(dev.hw.mclk_mhz == 403);
 	assert(dev.hw.fb_pause_sets == 1 && dev.hw.fb_pause_clrs == 1);
 	assert(dev.hw.pfifo_disables == 1 && dev.hw.pfifo_fb_iface == 1);
 	assert(dev.hw.train_stops == 1);
 	assert(dev.hw.refmpll_switches == 1);
 
-	/* Unpark succeeds (403 -> 3337 MHz) */
+	/* Channel acquire synchronously unparks (403 -> 3337 MHz) and blocks park */
+	gp100_ram_idle_acquire(&ram);
+	assert(gp100_ram_idle_busy(&ram) == true);
+	assert(gp100_ram_is_idle_parked(&ram) == false);
+	assert(dev.hw.mclk_mhz == 3337);
+	assert(dev.hw.drampll_switches == 1);
+	assert(gp100_ram_set_idle_park(&ram, true) == -EBUSY);
+	gp100_ram_idle_release(&ram);
+	assert(gp100_ram_idle_busy(&ram) == false);
+
+	/* Explicit park + unpark cycle succeeds */
+	assert(gp100_ram_set_idle_park(&ram, true) == 0);
 	assert(gp100_ram_set_idle_park(&ram, false) == 0);
 	assert(gr.parked == false);
 	assert(dev.hw.mclk_mhz == 3337);
-	assert(dev.hw.fb_pause_sets == 2 && dev.hw.fb_pause_clrs == 2);
-	assert(dev.hw.drampll_switches == 1);
+	assert(dev.hw.fb_pause_sets == 4 && dev.hw.fb_pause_clrs == 4);
+	assert(dev.hw.drampll_switches == 2);
 
 	/* Unpark failure rolls back cleanly and disables future idle park */
 	assert(gp100_ram_set_idle_park(&ram, true) == 0);

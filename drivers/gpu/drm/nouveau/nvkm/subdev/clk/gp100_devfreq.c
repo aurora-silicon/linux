@@ -326,18 +326,30 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 	device = base->subdev.device;
 	pinned = gp100_clk_is_pinned(base);
 
-	if (df->idle_mclk_enabled) {
+	if (df->idle_mclk_enabled && device->fb && device->fb->ram) {
+		struct nvkm_ram *ram = device->fb->ram;
 		bool disp_active = gp100_ram_display_active(device);
+		bool users_active = gp100_ram_idle_busy(ram);
 
-		mclk_act = gp100_devfreq_idle_mclk_step(&df->mclk_idle_ms,
-							df->mclk_parked,
-							pinned,
-							disp_active,
-							*freq <= df->min_hz,
-							df->last_norm,
-							df->last_dt_ms);
-		if (mclk_act == GP100_MCLK_IDLE_UNPARK)
-			gp100_devfreq_apply_idle_mclk(df, mclk_act);
+		/*
+		 * Channel allocation and atomic modeset unpark synchronously
+		 * before work hits the GPU; resync local state from RAM first.
+		 */
+		df->mclk_parked = gp100_ram_is_idle_parked(ram);
+		if (!gp100_ram_idle_park_supported(ram)) {
+			df->idle_mclk_enabled = false;
+			df->mclk_parked = false;
+		} else {
+			mclk_act = gp100_devfreq_idle_mclk_step(&df->mclk_idle_ms,
+								df->mclk_parked,
+								pinned || users_active,
+								disp_active,
+								*freq <= df->min_hz,
+								df->last_norm,
+								df->last_dt_ms);
+			if (mclk_act == GP100_MCLK_IDLE_UNPARK)
+				gp100_devfreq_apply_idle_mclk(df, mclk_act);
+		}
 	}
 
 	/*
