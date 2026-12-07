@@ -123,10 +123,11 @@
  * NFC controller (Stockholm): identified once, then kept off. VEN is SMC
  * GPIO gP0f with output template 0x00800000, from the function-enable
  * property of /arm-io/aop-spmi1/stockholm-spmi/stockholm across all
- * T600x boards, the same line and template as on the J413.
+ * T600x boards, the same line and template as on the J413. gP0d (the
+ * radio's REG_ON) keeps its template from t600x-die0.dtsi.
  */
 &smc_gpio {
-	apple,output-templates = <0xf 0x00800000>;
+	apple,output-templates = <0xd 0x00800000>, <0xf 0x00800000>;
 };
 
 &aop_spmi1 {

@@ -355,6 +355,15 @@
 			compatible = "apple,smc-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
+			/*
+			 * gP0d is the radio's REG_ON (the Wi-Fi port's PWREN),
+			 * written as /amfm function-reg_on describes it in the
+			 * J316s ADT, pKW4('gP0d', 0x800000). A plain output
+			 * command leaves the radio unpowered through a deep sleep.
+			 * The SoCs' aux-spmi files extend this list: keep gP0d in
+			 * theirs.
+			 */
+			apple,output-templates = <0xd 0x00800000>;
 		};
 
 		smc_reboot: reboot {
