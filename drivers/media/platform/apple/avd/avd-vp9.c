@@ -974,6 +974,52 @@ static int avd_vp9_check_tiles(struct avd_ctx *ctx,
 	return 0;
 }
 
+/*
+ * VP9 6.2.1 bounds reference scaling to [1/2, 16] on each axis, and the
+ * hardware encodes xscale/yscale as 16-bit Q14 values (overflowing at 4x
+ * downscale) and ref_w - 1 / ref_h - 1 (underflowing at 0).
+ */
+VISIBLE_IF_KUNIT bool avd_vp9_ref_scale_valid(u32 ref_w, u32 ref_h,
+					      u32 dst_w, u32 dst_h)
+{
+	if (!ref_w || !ref_h || !dst_w || !dst_h)
+		return false;
+
+	return 2 * (u64)dst_w >= ref_w && (u64)dst_w <= 16 * (u64)ref_w &&
+	       2 * (u64)dst_h >= ref_h && (u64)dst_h <= 16 * (u64)ref_h;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_vp9_ref_scale_valid);
+
+static int avd_vp9_check_refs(struct avd_ctx *ctx,
+			      const struct v4l2_ctrl_vp9_frame *dec_params)
+{
+	const u64 ref_ts[3] = {
+		dec_params->last_frame_ts,
+		dec_params->golden_frame_ts,
+		dec_params->alt_frame_ts,
+	};
+	u32 dst_w = dec_params->frame_width_minus_1 + 1;
+	u32 dst_h = dec_params->frame_height_minus_1 + 1;
+
+	if (dec_params->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+				 V4L2_VP9_FRAME_FLAG_INTRA_ONLY))
+		return 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(ref_ts); i++) {
+		struct vb2_buffer *vb = avd_find_ref(ctx, ref_ts[i]);
+		struct avd_decoded_buffer *ref;
+
+		if (!vb)
+			continue;
+		ref = vb2_to_avd_decoded_buf(vb);
+		if (!avd_vp9_ref_scale_valid(ref->vp9.width, ref->vp9.height,
+					     dst_w, dst_h))
+			return -EINVAL;
+	}
+
+	return 0;
+}
+
 static struct avd_vp9_bank *avd_vp9_find_free_bank(struct avd_vp9_ctx *vp9_ctx)
 {
 	for (unsigned int i = 0; i < vp9_ctx->nbanks; i++)
@@ -1028,6 +1074,8 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 					dec_params->frame_height_minus_1 + 1);
 	if (!ret)
 		ret = avd_vp9_check_tiles(ctx, dec_params);
+	if (!ret)
+		ret = avd_vp9_check_refs(ctx, dec_params);
 	if (ret)
 		return ret;
 
@@ -1811,4 +1859,177 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(avd_vp9_kunit_bad_tiles_preserves_state);
+
+int avd_vp9_kunit_bad_ref_preserves_state(u32 ref_w, u32 ref_h,
+					  u32 dst_w, u32 dst_h,
+					  int *run_ret,
+					  bool *fctx_preserved,
+					  bool *seg_preserved)
+{
+	static const struct v4l2_ctrl_config frame_cfg = {
+		.id = V4L2_CID_STATELESS_VP9_FRAME,
+	};
+	static const struct v4l2_ctrl_config hdr_cfg = {
+		.id = V4L2_CID_STATELESS_VP9_COMPRESSED_HDR,
+	};
+	static const struct avd_variant variant = {
+		.revision = 4,
+		.quirks = AVD_QUIRK_LSR,
+		.capabilities = BIT(AVD_CODEC_VP9),
+	};
+	struct avd_vp9_kunit_mem src_mem, dst_mem;
+	struct avd_frame building = {};
+	struct avd_decoded_buffer *dst = NULL, *ref = NULL;
+	struct v4l2_m2m_buffer *src = NULL;
+	struct v4l2_m2m_ctx *m2m = NULL;
+	struct avd_vp9_ctx *vp9_ctx = NULL;
+	struct avd_dev *avd = NULL;
+	struct avd_ctx *ctx = NULL;
+	struct v4l2_ctrl *fctrl, *hctrl;
+	struct v4l2_ctrl_vp9_frame *frame;
+	u8 payload[8] = {};
+	u8 *seg0 = NULL, *seg1 = NULL;
+	struct avd_vp9_probs *probs = NULL;
+	int ret = 0;
+
+	avd = kzalloc_obj(*avd);
+	ctx = kzalloc_obj(*ctx);
+	m2m = kzalloc_obj(*m2m);
+	vp9_ctx = kzalloc_obj(*vp9_ctx);
+	src = kzalloc_obj(*src);
+	dst = kzalloc_obj(*dst);
+	ref = kzalloc_obj(*ref);
+	seg0 = kzalloc(64, GFP_KERNEL);
+	seg1 = kzalloc(64, GFP_KERNEL);
+	probs = kzalloc_obj(*probs);
+	if (!avd || !ctx || !m2m || !vp9_ctx || !src || !dst || !ref ||
+	    !seg0 || !seg1 || !probs) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	memset(seg0, 0x5a, 64);
+	memset(seg1, 0x5a, 64);
+	avd->variant = &variant;
+	avd->capabilities = BIT(AVD_CODEC_VP9);
+	avd->backend = &avd_open_backend;
+	building.ctx = ctx;
+	avd->building = &building;
+
+	ctx->dev = avd;
+	ctx->priv = vp9_ctx;
+	ctx->fh.m2m_ctx = m2m;
+	ctx->coded_fmt_desc = avd_find_coded_fmt_desc(ctx,
+						      V4L2_PIX_FMT_VP9_FRAME);
+	if (!ctx->coded_fmt_desc) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ctx->coded_fmt.fmt.pix_mp.width = 1920;
+	ctx->coded_fmt.fmt.pix_mp.height = 1088;
+	ctx->decoded_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->decoded_fmt.fmt.pix_mp.width = 1920;
+	ctx->decoded_fmt.fmt.pix_mp.height = 1088;
+	ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = 1920;
+	ctx->image_fmt = AVD_IMG_FMT_420_8BIT;
+	fill_comp(&ctx->comp, AVD_IMG_FMT_420_8BIT, 1920, 1088);
+	ctx->fifo_size = avd_fifo_size(1920, 1088);
+	spin_lock_init(&ctx->ref_lock);
+	INIT_LIST_HEAD(&ctx->refs);
+	init_waitqueue_head(&ctx->ref_wait);
+
+	INIT_LIST_HEAD(&m2m->out_q_ctx.rdy_queue);
+	INIT_LIST_HEAD(&m2m->cap_q_ctx.rdy_queue);
+	spin_lock_init(&m2m->out_q_ctx.rdy_spinlock);
+	spin_lock_init(&m2m->cap_q_ctx.rdy_spinlock);
+	m2m->out_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	m2m->out_q_ctx.q.mem_ops = &avd_vp9_kunit_mem_ops;
+	m2m->cap_q_ctx.q.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	m2m->cap_q_ctx.q.mem_ops = &avd_vp9_kunit_mem_ops;
+
+	src_mem = (struct avd_vp9_kunit_mem){
+		.dma = 0x220000000ULL,
+		.vaddr = payload,
+	};
+	dst_mem = (struct avd_vp9_kunit_mem){
+		.dma = 0x230000000ULL,
+		.vaddr = NULL,
+	};
+
+	src->vb.vb2_buf.vb2_queue = &m2m->out_q_ctx.q;
+	src->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->vb.vb2_buf.num_planes = 1;
+	src->vb.vb2_buf.planes[0].mem_priv = &src_mem;
+	src->vb.vb2_buf.planes[0].length = sizeof(payload);
+	src->vb.vb2_buf.planes[0].bytesused = sizeof(payload);
+
+	dst->base.vb.vb2_buf.vb2_queue = &m2m->cap_q_ctx.q;
+	dst->base.vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->base.vb.vb2_buf.num_planes = 1;
+	dst->base.vb.vb2_buf.planes[0].mem_priv = &dst_mem;
+	dst->base.vb.vb2_buf.planes[0].length = 1920 * 1088 * 2;
+
+	ref->base.vb.vb2_buf.vb2_queue = &m2m->cap_q_ctx.q;
+	ref->vp9.width = ref_w;
+	ref->vp9.height = ref_h;
+	avd_ref_publish(ctx, ref, 1234);
+
+	v4l2_m2m_buf_queue(m2m, &src->vb);
+	v4l2_m2m_buf_queue(m2m, &dst->base.vb);
+
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 2);
+	fctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &frame_cfg, NULL);
+	hctrl = v4l2_ctrl_new_custom(&ctx->ctrl_hdl, &hdr_cfg, NULL);
+	if (ctx->ctrl_hdl.error || !fctrl || !hctrl) {
+		ret = ctx->ctrl_hdl.error ?: -ENOMEM;
+		goto out_hdl;
+	}
+	frame = fctrl->p_cur.p;
+	frame->profile = 0;
+	frame->bit_depth = 8;
+	frame->frame_width_minus_1 = dst_w - 1;
+	frame->frame_height_minus_1 = dst_h - 1;
+	frame->flags = 0;
+	frame->uncompressed_header_size = 1;
+	frame->compressed_header_size = 1;
+	frame->last_frame_ts = 1234;
+
+	vp9_ctx->nbanks = 1;
+	vp9_ctx->b = &vp9_ctx->bank[0];
+	vp9_ctx->b->bufs.probs.cpu = probs;
+	vp9_ctx->seg_buf[0].cpu = seg0;
+	vp9_ctx->seg_buf[0].size = 64;
+	vp9_ctx->seg_buf[1].cpu = seg1;
+	vp9_ctx->seg_buf[1].size = 64;
+	vp9_ctx->last.valid = true;
+	vp9_ctx->last.width = 1920;
+	vp9_ctx->last.height = 1080;
+	vp9_ctx->seg_cur = 0;
+	vp9_ctx->seg_reset = false;
+	vp9_ctx->frame_context[0].tx8[0][0] = 0x77;
+
+	*run_ret = avd_vp9_run(ctx);
+	avd_frame_put_refs(&building);
+	*fctx_preserved = vp9_ctx->frame_context[0].tx8[0][0] == 0x77;
+	*seg_preserved = vp9_ctx->seg_cur == 0 && !vp9_ctx->seg_reset &&
+			 seg1[0] == 0x5a;
+
+	kvfree(ctx->job.segments);
+out_hdl:
+	avd_ref_withdraw(ctx, ref);
+	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+out:
+	kfree(probs);
+	kfree(seg1);
+	kfree(seg0);
+	kfree(ref);
+	kfree(dst);
+	kfree(src);
+	kfree(vp9_ctx);
+	kfree(m2m);
+	kfree(ctx);
+	kfree(avd);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_vp9_kunit_bad_ref_preserves_state);
 #endif

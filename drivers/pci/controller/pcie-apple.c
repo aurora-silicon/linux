@@ -785,6 +785,7 @@ struct apple_pcie_port {
 	bool			link_failed;
 	bool			sleep_clock_failed;
 	bool			irq_disabled;
+	bool			no_refclk_gating;
 	void __iomem		*intr2axi;	/* adopt_link: this port's */
 	u8			adopted_bus;	/* adopt_link: the secondary bus */
 	unsigned long		adopted_slots;	/* adopt_link: RID2SID slots routed (slot == SID) */
@@ -3373,6 +3374,33 @@ put_dart:
 	return ret;
 }
 
+static void apple_pcie_port_enable_cg(struct apple_pcie *pcie,
+				      struct apple_pcie_port *port)
+{
+	if (pcie->hw->retain_clocks)
+		return;
+
+	if (port->no_refclk_gating) {
+		if (pcie->hw->port_refclk)
+			rmw_set(PORT_REFCLK_CGDIS,
+				port->base + pcie->hw->port_refclk);
+		else if (port->phy)
+			rmw_clear(PHY_LANE_CFG_REFCLKCGEN,
+				  port->phy + PHY_LANE_CFG);
+	} else {
+		if (pcie->hw->port_refclk)
+			rmw_clear(PORT_REFCLK_CGDIS,
+				  port->base + pcie->hw->port_refclk);
+		else if (port->phy)
+			rmw_set(PHY_LANE_CFG_REFCLKCGEN,
+				port->phy + PHY_LANE_CFG);
+	}
+
+	/* PCIe-C APPCLK state is part of the m1n1 handoff. */
+	if (!pcie->hw->tunneled)
+		rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
+}
+
 static int apple_pcie_setup_port(struct apple_pcie *pcie,
 				 struct device_node *np)
 {
@@ -3403,6 +3431,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 	port->idx = idx >> 11;
 	port->pcie = pcie;
 	port->np = of_node_get(np);
+	port->no_refclk_gating = of_property_read_bool(np, "apple,no-refclk-gating");
 
 	raw_spin_lock_init(&port->lock);
 	raw_spin_lock_init(&port->irq_lock);
@@ -3557,18 +3586,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 		}
 	}
 
-	if (!pcie->hw->retain_clocks) {
-		if (pcie->hw->port_refclk)
-			rmw_clear(PORT_REFCLK_CGDIS,
-				  port->base + pcie->hw->port_refclk);
-		else if (port->phy)
-			rmw_set(PHY_LANE_CFG_REFCLKCGEN,
-				port->phy + PHY_LANE_CFG);
-
-		/* PCIe-C APPCLK state is part of the m1n1 handoff. */
-		if (!pcie->hw->tunneled)
-			rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
-	}
+	apple_pcie_port_enable_cg(pcie, port);
 
 	ret = apple_pcie_port_setup_irq(port);
 	if (ret)
@@ -3862,7 +3880,12 @@ static int apple_msi_init(struct apple_pcie *pcie)
 			default:
 				goto invalid_slice;
 			}
-		} else if (of_machine_is_compatible("apple,t6040")) {
+		} else if (pcie->hw == &t6040_pciec_hw) {
+			/*
+			 * The T6040 PCIe-C block, on the M4 Pro and M4 Max
+			 * alike: same ECAM apertures and MSI window. The M4
+			 * Max Mac Studio adds a fourth router (ADT apciec3).
+			 */
 			aic_base = 2071;
 			switch (ecam.start) {
 			case 0x1c50000000ULL:
@@ -3873,6 +3896,9 @@ static int apple_msi_init(struct apple_pcie *pcie)
 				break;
 			case 0x1c70000000ULL:
 				expected_base = 0x60;
+				break;
+			case 0x1c80000000ULL:
+				expected_base = 0x80;
 				break;
 			default:
 				goto invalid_slice;
@@ -4174,6 +4200,41 @@ static bool apple_pcie_adopted_link_trained_by(struct apple_pcie *pcie,
 	return false;
 }
 
+/*
+ * Default LTR Max Snoop / No-Snoop ceiling (scale=4 [1,048,576 ns], value=3
+ * => 3,145,728 ns = 3.146 ms, matching drivers/pci/controller/vmd.c).
+ * On DT platforms without ACPI _DSM LTR guidance, iBoot leaves the endpoint
+ * LTR Extended Capability registers at 0 ns, which clamps outgoing LTR below
+ * the 20 us ASPM L1.2 threshold.
+ */
+#define APPLE_PCIE_DEFAULT_LTR		0x1003
+
+static int apple_pcie_configure_default_ltr(struct pci_dev *pdev, void *data)
+{
+	u32 ltr_reg;
+	int pos;
+
+	if (!pdev->ltr_path)
+		return 0;
+
+	pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_LTR);
+	if (!pos)
+		return 0;
+
+	if (pci_read_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, &ltr_reg) !=
+	    PCIBIOS_SUCCESSFUL)
+		return 0;
+	if (ltr_reg & (PCI_LTR_VALUE_MASK | PCI_LTR_SCALE_MASK |
+		       PCI_LTR_NOSNOOP_VALUE | PCI_LTR_NOSNOOP_SCALE))
+		return 0;
+
+	ltr_reg = ((u32)APPLE_PCIE_DEFAULT_LTR << 16) | APPLE_PCIE_DEFAULT_LTR;
+	pci_write_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, ltr_reg);
+	pci_info(pdev, "default LTR max snoop/no-snoop set to 3.146 ms (%#010x)\n",
+		 ltr_reg);
+	return 0;
+}
+
 static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_dev *pdev)
 {
 	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
@@ -4221,6 +4282,9 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 		return 0;
 	if (port->sleep_clock_failed)
 		return -ENODEV;
+
+	if (!pcie->hw->adopt_link && !pcie->hw->tunneled)
+		apple_pcie_configure_default_ltr(pdev, NULL);
 
 	dev_dbg(&pdev->dev, "added to bus %s, index %d\n",
 		pci_name(pdev->bus->self), port->idx);
@@ -4877,7 +4941,7 @@ static int apple_pcie_tunnel_add_links(struct apple_pcie *pcie)
 	raw_spin_lock_init(&pcie->cio_cfg_lock);
 	ret = -EOPNOTSUPP;
 	if (cio_s2r && pcie->hw == &t8132_pciec_hw &&
-	    of_machine_is_compatible("apple,j713")) {
+	    apple_t8132_cio_sleep()) {
 		ret = apple_dart_cio_bind(pcie->dev, &dart_pdev->dev, &pcie->cio_dart);
 		/* An older DT gives the DART no sleep path: keep the tunnel without one. */
 		if (ret == -EOPNOTSUPP)
@@ -6830,8 +6894,12 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 		bridge->no_reassign_bus = true;
 
 	ret = pci_host_common_init(pdev, bridge, &apple_pcie_cfg_ecam_ops);
-	if (!ret && pcie->hw->adopt_link)
-		pci_walk_bus(bridge->bus, apple_pcie_adopted_no_clkpm_walk, NULL);
+	if (!ret) {
+		if (pcie->hw->adopt_link)
+			pci_walk_bus(bridge->bus, apple_pcie_adopted_no_clkpm_walk, NULL);
+		else if (!pcie->hw->tunneled)
+			pci_walk_bus(bridge->bus, apple_pcie_configure_default_ltr, NULL);
+	}
 	return ret;
 }
 
@@ -10165,15 +10233,15 @@ static void apple_pcie_hib_rid2sid(struct apple_pcie *pcie, struct apple_pcie_po
 	mutex_unlock(&pcie->lock);
 }
 
-/* Once its PHY is ready: clock gating, interrupts and RID-to-SID map, then training. */
+/* Once its PHY is ready: keep clocks un-gated for training, restore IRQs and RID2SID, train. */
 static int apple_pcie_hib_port_start(struct apple_pcie *pcie, struct apple_pcie_port *port)
 {
 	if (!pcie->hw->retain_clocks) {
 		if (pcie->hw->port_refclk)
-			rmw_clear(PORT_REFCLK_CGDIS, port->base + pcie->hw->port_refclk);
+			rmw_set(PORT_REFCLK_CGDIS, port->base + pcie->hw->port_refclk);
 		else if (port->phy)
-			rmw_set(PHY_LANE_CFG_REFCLKCGEN, port->phy + PHY_LANE_CFG);
-		rmw_clear(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
+			rmw_clear(PHY_LANE_CFG_REFCLKCGEN, port->phy + PHY_LANE_CFG);
+		rmw_set(PORT_APPCLK_CGDIS, port->base + PORT_APPCLK);
 	}
 	/* All port interrupts masked and cleared, MSI routing as at probe. */
 	apple_pcie_tunnel_restore_irq_hw(port);
@@ -10202,6 +10270,7 @@ static int apple_pcie_hib_port_trained(struct apple_pcie *pcie, struct apple_pci
 			apple_pcie_port_readl(port, PORT_STATUS), stat);
 		return ret;
 	}
+	apple_pcie_port_enable_cg(pcie, port);
 	apple_pcie_port_writel(port, BIT(PORT_INT_LINK_UP), PORT_INTSTAT);
 	apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
 	return 0;
@@ -10314,6 +10383,7 @@ static void apple_pcie_hib_ports_phased(struct apple_pcie *pcie)
 			apple_pcie_hib_port_failed(pcie, port, -ETIMEDOUT);
 			continue;
 		}
+		apple_pcie_port_enable_cg(pcie, port);
 		port->hib_retrained = true;
 	}
 	/* 100 ms after the links before configuration requests (PCIe r5.0, 6.6.1). */

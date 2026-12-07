@@ -75,6 +75,7 @@ mod resources;
 mod rt;
 mod sleep;
 mod slots;
+pub(crate) mod stats;
 mod timestamp;
 mod uat;
 mod vm;
@@ -325,6 +326,8 @@ pub(crate) struct Shared {
     pub(crate) active_render_vms: Arc<AtomicU32>,
     /// The GFX power state word from before a system sleep.
     sleep_ps: AtomicU32,
+    /// Monotonic sleep/wake epoch for statistics telemetry invalidation across system sleep.
+    pub(crate) sleep_epoch: AtomicU64,
     /// The stop left to a system sleep's commit, until `.complete` finishes it.
     sleep_commit: AtomicPtr<core::ffi::c_void>,
     /// Dedicated high-priority per-CPU workqueue for immediate completion polling.
@@ -465,7 +468,7 @@ impl Shared {
         f().map(Some)
     }
 
-    /// Arms the idle UMA shrink delayed work item on `system_unbound` after `delay_ms` ms
+    /// Arms the idle UMA shrink delayed work item on `system_dfl` after `delay_ms` ms
     /// (no-op if already pending, keeping the earlier expiry).
     pub(crate) fn arm_uma_shrink(self: &Arc<Self>, delay_ms: u32) {
         if delay_ms == 0
@@ -476,11 +479,11 @@ impl Shared {
             return;
         }
         let delay = kernel::time::msecs_to_jiffies(delay_ms.max(1));
-        let _ = kernel::workqueue::system_unbound()
+        let _ = kernel::workqueue::system_dfl()
             .enqueue_delayed::<_, UMA_SHRINK_WORK>(self.clone(), delay);
     }
 
-    /// Runs on `system_unbound` outside `self.state`: shrinks the base UMA pools of every open VM
+    /// Runs on `system_dfl` outside `self.state`: shrinks the base UMA pools of every open VM
     /// that has been render-idle for at least `IDLE_SHRINK_MS` (5 s) and whose descriptors firmware
     /// can't reach. Re-arms only for VMs still counting those 5 s down; later GPU work re-arms it
     /// for the rest, so an idle GPU runs it at most once more.
@@ -721,6 +724,8 @@ pub(crate) struct Gpu {
     pub(crate) private_factory: object::Factory,
     /// Immutable validated client aliases mapped into every new user VM without locking `Shared::state`.
     pub(crate) client_aliases: KVec<vm::ClientAlias>,
+    /// Qualified statistics snapshot exported via `agx_stats` and DRM fdinfo.
+    stats: Arc<crate::stats::StatsSnapshot>,
 }
 
 impl Gpu {
@@ -749,6 +754,10 @@ impl Gpu {
             dev.as_ref().as_ref(),
             &performance.frequency[..performance.count],
         )?;
+        let state_frequencies = crate::g17::stats::StateFrequencies::new(
+            performance.frequency[..performance.count].iter().copied(),
+        );
+        let max_pstate = state_frequencies.map_or(0, |s| s.max_pstate());
         let sample_at_startup = admitted.adt.layout.powered.is_some() && power.arm_startup_sampling();
         let data = admitted.adt.data.clone();
         // pin_init exposes initialized fields by name, so `dev` is shadowed after
@@ -806,6 +815,7 @@ impl Gpu {
                 next_pb_slot: AtomicU32::new(0),
                 active_render_vms,
                 sleep_ps: AtomicU32::new(0),
+                sleep_epoch: AtomicU64::new(0),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
                 events,
                 events_unbound,
@@ -832,8 +842,11 @@ impl Gpu {
         let (id, max_frequency_khz) = (booted.id, booted.max_frequency_khz);
         let abi = booted.init.abi;
         // The backend: graphs, slots, pools, engine, recovery and VM registry.
-        let (firmware, private_factory, client_aliases) =
+        let (mut firmware, private_factory, client_aliases) =
             Firmware::start_backend(dev, cfg, booted, &shared, power, vms)?;
+        firmware
+            .events
+            .configure_telemetry(cfg.telemetry_protocol, max_pstate, stats::MAX_AGE_NS);
         *shared.state.lock() = Some(firmware);
         // The PMP's request for the GPU while its firmware runs, where the device tree names
         // one: macOS holds it from its GPU's start (T6030 PTD request bit 4).
@@ -842,6 +855,17 @@ impl Gpu {
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G16: no aurora-g16 debugfs ({:?})\n", error);
         }
+        let stats = Arc::new(
+            crate::stats::StatsSnapshot {
+                qualified_reader: Some(crate::stats::QualifiedReader::G16(stats::Reader(
+                    shared.clone(),
+                    cfg,
+                    state_frequencies,
+                ))),
+                ..Default::default()
+            },
+            GFP_KERNEL,
+        )?;
         let gpu = Arc::new(
             Gpu {
                 cfg,
@@ -853,6 +877,7 @@ impl Gpu {
                 uat,
                 private_factory,
                 client_aliases,
+                stats,
             },
             GFP_KERNEL,
         )?;
@@ -879,6 +904,20 @@ impl Gpu {
 }
 
 impl Firmware {
+    /// Observes the GPU power state (safely guarded by the PPL handoff lock) and advances
+    /// the statistics telemetry epoch/cutoff if the GPU gated, un-gated, or resumed from sleep.
+    pub(crate) fn observe_statistics_power(&mut self) {
+        if self.events.statistics_suspended()
+            || self.session.shared.sleeping.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let powered = self.session.gpu_powered().unwrap_or(false);
+        let epoch = self.session.shared.sleep_epoch.load(Ordering::Acquire);
+        self.events
+            .observe_statistics_power(self.channels.stats_ring(), powered, epoch);
+    }
+
     /// Builds the graphs and the engine after READY. On failure the firmware stays at READY,
     /// retained as an orphan of `shared`.
     ///
@@ -996,7 +1035,7 @@ impl gpu::Gpu for Gpu {
     }
 
     fn stats_snapshot(&self) -> Option<Arc<crate::stats::StatsSnapshot>> {
-        None
+        Some(self.stats.clone())
     }
     fn as_any(&self) -> &dyn Any {
         self

@@ -47,7 +47,9 @@
 //! Kernel objects a client's ioctls build for its queues (on G17, its context at queue
 //! creation, and its compute pool pages and descriptor rings at a compute SUBMIT) are
 //! charged to that client as its held memory, whatever the limits, and their pages to its
-//! memory cgroup ([`Client::charging`]). Kernel objects built later, when a submission is
+//! memory cgroup ([`Client::charging`]). The G17 object pool's objects are the exception:
+//! their pages stay the pool's, which recycles them across clients, and a client is charged
+//! its held memory only while it holds one. Kernel objects built later, when a submission is
 //! published, and device memory (firmware heaps and boot structures, and objects that
 //! outlive the client that caused them, [`device_memory`]) count towards the device total
 //! and its limit, but are attributed to no process: a failure after a submission was
@@ -558,6 +560,35 @@ pub(crate) struct Client {
 // SAFETY: `memcg` is a counted reference, which may be used and dropped on any thread; the
 // rest are atomics.
 unsafe impl Send for Client {}
+
+/// A client's charge for memory it holds that is counted elsewhere for the device, such as a
+/// G17 pooled object, whose own kernel charge already counts it towards the device's totals:
+/// the bytes count for the client alone (its committed, unreclaimable and resident totals),
+/// whatever the limits, until this is dropped.
+pub(crate) struct Lease {
+    client: Arc<Client>,
+    bytes: u64,
+}
+
+impl Lease {
+    pub(crate) fn new(client: &Arc<Client>, bytes: u64) -> Self {
+        for counter in [&client.committed, &client.unreclaimable, &client.resident] {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        }
+        Self {
+            client: client.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        for counter in [&self.client.committed, &self.client.unreclaimable, &self.client.resident] {
+            sub(counter, self.bytes);
+        }
+    }
+}
 // SAFETY: See `Send`; shared access never changes `memcg`.
 unsafe impl Sync for Client {}
 
@@ -650,7 +681,7 @@ impl Drop for WindowShare {
 }
 
 /// The held bytes past which idle backing is evicted, for `total_ram` bytes of RAM and
-/// `asahi.mem_limit_pct`: by default (0) half of RAM, the limit TTM sets on the system pages GPU
+/// `aurora.mem_limit_pct`: by default (0) half of RAM, the limit TTM sets on the system pages GPU
 /// objects may hold before it swaps them out (`ttm_global_init()`, `ttm.pages_limit`); otherwise
 /// that percentage of RAM, and none from 100 up.
 pub(crate) fn held_ceiling(total_ram: u64, pct: u32) -> u64 {
@@ -661,8 +692,8 @@ pub(crate) fn held_ceiling(total_ram: u64, pct: u32) -> u64 {
 }
 
 /// The limits and the held-memory threshold the module parameters set for `total_ram` bytes of
-/// RAM. `asahi.mem_limit_pct` (`mem_pct`) sets only where idle reclaim and eviction start: it
-/// never refuses an allocation. `asahi.client_mem_limit_pct` (`client_pct`) is the opt-in
+/// RAM. `aurora.mem_limit_pct` (`mem_pct`) sets only where idle reclaim and eviction start: it
+/// never refuses an allocation. `aurora.client_mem_limit_pct` (`client_pct`) is the opt-in
 /// per-client limit, which does. A device limit on every object comes only from the
 /// `gpu_mem_limit_pct` sysfs file.
 fn configured(total_ram: u64, mem_pct: u32, client_pct: u32) -> (Limits, u64) {
@@ -670,7 +701,7 @@ fn configured(total_ram: u64, mem_pct: u32, client_pct: u32) -> (Limits, u64) {
 }
 
 /// The limits on what idle reclaim never releases, for `total_ram` bytes of RAM:
-/// `asahi.client_mem_limit_pct` (`client_pct`), if set, replaces the default per client.
+/// `aurora.client_mem_limit_pct` (`client_pct`), if set, replaces the default per client.
 fn unreclaimable_limits_for(total_ram: u64, client_pct: u32) -> Limits {
     let client_pct = match client_pct {
         0 => CLIENT_UNRECLAIMABLE_PCT,
@@ -1253,6 +1284,49 @@ mod tests {
     }
 
     static UNHELD: Ledger = Ledger::new();
+
+    static LEASED: Ledger = Ledger::new();
+
+    #[test]
+    fn a_lease_counts_for_its_client_only() -> Result {
+        // A pooled object: its kernel charge counts it for the device, the lease for its holder.
+        LEASED.set_limits(Limits { device: 2 * MIB, client: 0 });
+        let a = Client::new()?;
+        let pooled = Charge::kernel(&LEASED, MIB);
+        pooled.set_held(true);
+        let lease = Lease::new(&a, MIB);
+        assert_eq!((a.committed(), a.resident(), a.unreclaimable.load(Ordering::Relaxed)), (MIB, MIB, MIB));
+        assert_eq!(LEASED.user_committed.load(Ordering::Relaxed), 0);
+        assert_eq!(LEASED.user_resident.load(Ordering::Relaxed), 0);
+        // Counted once for the device: another MiB still fits its 2 MiB limit.
+        let more = LEASED.admit(&a, MIB)?;
+        assert_eq!(LEASED.admit(&a, 1).err(), Some(ENOMEM));
+        drop((more, lease, pooled));
+        assert_eq!((a.committed(), a.resident(), a.unreclaimable.load(Ordering::Relaxed)), (0, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn pool_pages_are_charged_to_the_root_cgroup() -> Result {
+        let a = Client::new()?;
+        // A pooled object populated in a client's ioctl: its pages go to the root cgroup,
+        // and both scopes are restored.
+        let active = a.charging(|| device_memory(|| {
+            // SAFETY: Reads the active memory cgroup by replacing it and at once restoring it.
+            let active = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+            // SAFETY: Restores it.
+            unsafe { asahi_memcg_leave(active) };
+            active
+        }));
+        // SAFETY: As above. Without memory cgroups the root, like the active one, is null.
+        assert_eq!(active, unsafe { asahi_memcg_root() });
+        // SAFETY: As above.
+        let old = unsafe { asahi_memcg_enter(core::ptr::null_mut()) };
+        // SAFETY: Restores it.
+        unsafe { asahi_memcg_leave(old) };
+        assert!(old.is_null());
+        Ok(())
+    }
 
     static KERNEL: Ledger = Ledger::new();
 

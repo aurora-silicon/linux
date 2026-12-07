@@ -125,6 +125,111 @@ u32 ave_cq_initial_qp(u32 quality)
 	return ave_cq_qp[min(quality, 100U)];
 }
 
+/* Map V4L2 colorimetry to ITU-T H.273 / H.265 Table E.3..E.5 VUI codes. */
+static u8 ave_vui_primaries(enum v4l2_colorspace colorspace)
+{
+	switch (colorspace) {
+	case V4L2_COLORSPACE_REC709:
+	case V4L2_COLORSPACE_SRGB:
+	case V4L2_COLORSPACE_JPEG:
+		return 1;
+	case V4L2_COLORSPACE_470_SYSTEM_M:
+		return 4;
+	case V4L2_COLORSPACE_470_SYSTEM_BG:
+		return 5;
+	case V4L2_COLORSPACE_SMPTE170M:
+		return 6;
+	case V4L2_COLORSPACE_SMPTE240M:
+		return 7;
+	case V4L2_COLORSPACE_BT2020:
+		return 9;
+	case V4L2_COLORSPACE_DCI_P3:
+		return 11;
+	default:
+		return 2;
+	}
+}
+
+static u8 ave_vui_transfer(enum v4l2_colorspace colorspace,
+			   enum v4l2_xfer_func xfer_func, u32 bit_depth)
+{
+	if (xfer_func == V4L2_XFER_FUNC_DEFAULT)
+		xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(colorspace);
+	switch (xfer_func) {
+	case V4L2_XFER_FUNC_709:
+		return colorspace == V4L2_COLORSPACE_BT2020 &&
+		       bit_depth == 10 ? 14 : 1;
+	case V4L2_XFER_FUNC_SMPTE240M:
+		return 7;
+	case V4L2_XFER_FUNC_NONE:
+		return 8;
+	case V4L2_XFER_FUNC_SRGB:
+		return 13;
+	case V4L2_XFER_FUNC_SMPTE2084:
+		return 16;
+	default:
+		return 2;
+	}
+}
+
+static u8 ave_vui_matrix(enum v4l2_colorspace colorspace,
+			 enum v4l2_ycbcr_encoding ycbcr_enc)
+{
+	if (ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
+		ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(colorspace);
+	switch (ycbcr_enc) {
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV709:
+		return 1;
+	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_XV601:
+		return colorspace == V4L2_COLORSPACE_470_SYSTEM_BG ? 5 : 6;
+	case V4L2_YCBCR_ENC_SMPTE240M:
+		return 7;
+	case V4L2_YCBCR_ENC_BT2020:
+		return 9;
+	case V4L2_YCBCR_ENC_BT2020_CONST_LUM:
+		return 10;
+	default:
+		return 2;
+	}
+}
+
+static u8 ave_vui_full_range(enum v4l2_colorspace colorspace,
+			     enum v4l2_ycbcr_encoding ycbcr_enc,
+			     enum v4l2_quantization quantization)
+{
+	if (quantization == V4L2_QUANTIZATION_DEFAULT)
+		quantization = V4L2_MAP_QUANTIZATION_DEFAULT(false, colorspace,
+							     ycbcr_enc);
+	return quantization == V4L2_QUANTIZATION_FULL_RANGE ? 1 : 0;
+}
+
+void ave_sess_fill_vui(const struct ave_ctx *ctx, struct ave_params *p)
+{
+	p->vui_color = false;
+	p->vui_primaries = 0;
+	p->vui_transfer = 0;
+	p->vui_matrix = 0;
+	p->vui_full_range = 0;
+
+	if (p->codec != AVE_CODEC_HEVC || !ctx->colorimetry_set ||
+	    ctx->src_fmt.colorspace == V4L2_COLORSPACE_DEFAULT)
+		return;
+
+	p->vui_primaries = ave_vui_primaries(ctx->src_fmt.colorspace);
+	p->vui_transfer = ave_vui_transfer(ctx->src_fmt.colorspace,
+					   ctx->src_fmt.xfer_func,
+					   p->bit_depth);
+	p->vui_matrix = ave_vui_matrix(ctx->src_fmt.colorspace,
+				       ctx->src_fmt.ycbcr_enc);
+	p->vui_full_range = ave_vui_full_range(ctx->src_fmt.colorspace,
+					       ctx->src_fmt.ycbcr_enc,
+					       ctx->src_fmt.quantization);
+	p->vui_color = p->vui_primaries != 2 || p->vui_transfer != 2 ||
+		       p->vui_matrix != 2 || p->vui_full_range;
+}
+
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -202,6 +307,7 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		p->bit_depth = 10;
 		p->min_qp -= AVE_QP_BD_OFFSET_10;
 	}
+	ave_sess_fill_vui(ctx, p);
 
 	/*
 	 * Reference structures as macOS sets them up: a B-frame pyramid,
@@ -372,6 +478,8 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 	}
 	ref_b = fw6070 ? ave_6070_colocated_size(w, h, hevc) :
 			   roundup_pow_of_two(w) * roundup_pow_of_two(h) / 32;
+	if (fw == &ave_layout_t6050_26b123 && !hevc)
+		ref_b = ave_6070_avc_recon_layout(w, h).luma_metadata;
 	ref_c = ave_lfs_ref_size(w, h, hevc, ave->variant->lfs_ref_scale);
 	ref_d = fw6070 ? ave_6070_lowres_result_size(w, h) :
 			   ALIGN(hevc ? 64 * w32 * h32 : 128 * p->mbs, SZ_16K);

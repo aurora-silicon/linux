@@ -477,6 +477,8 @@ struct VmInner {
     /// Firmware-visible shared L2 window mirrored dynamically on kernel mappings.
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     firmware_window: Option<FirmwareWindow>,
+    /// Accumulated TLB invalidation ranges deferred during a batched VM_BIND.
+    deferred_tlbi: Option<KVec<(u64, u64)>>,
 }
 
 /// GPUVA filled from a kernel sparse tile instead of its GEM's first page.
@@ -486,6 +488,10 @@ pub(crate) const GPUVA_SPARSE_TILE: u32 = kernel::bindings::drm_gpuva_flags_DRM_
 fn is_sparse_tile(flags: GpuVaFlags) -> bool {
     u32::from(flags) & GPUVA_SPARSE_TILE != 0
 }
+
+/// GPUVA bound with `DRM_ASAHI_BIND_CACHED`: its leaves are GPU-cached, so
+/// dropping them takes the uncached downgrade first.
+pub(crate) const GPUVA_CACHED: u32 = kernel::bindings::drm_gpuva_flags_DRM_GPUVA_USERBITS << 1;
 
 /// Exec-locked access to the [`VmInner`] of a GPUVM.
 ///
@@ -987,23 +993,35 @@ impl gpuvm::DriverGpuVm for VmInner {
             self.page_table
                 .discard_partial_map(unmap_start..unmap_end)?;
         } else {
+            // A cached (DRM_ASAHI_BIND_CACHED) VA drops the hole's GPU-cached
+            // leaves through the uncached downgrade before unmapping;
+            // surviving pieces keep `orig_prot`.
+            if orig_prot.is_gpu_cached() {
+                if let Err(err) = self
+                    .page_table
+                    .reprot_pages(unmap_start..unmap_end, orig_prot.as_uncached())
+                {
+                    dev_err!(
+                        self.dev.as_ref(),
+                        "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
+                        unmap_start,
+                        unmap_end,
+                        err
+                    );
+                    return Err(err);
+                }
+                if let Some(asid) = self.slot() {
+                    mem::sync();
+                    self.tlbi_range(asid as u8, unmap_start, unmap_range as usize);
+                    mem::sync();
+                }
+                mem::sync();
+                self.tlbi_contexts_naming_root(unmap_start, unmap_range as usize);
+            }
             self.page_table.unmap_pages(unmap_start..unmap_end)?;
         }
 
-        if let Some(asid) = self.slot() {
-            mem::sync();
-            self.tlbi_range(asid as u8, unmap_start, unmap_range as usize);
-            mod_dev_dbg!(
-                self.dev,
-                "MMU: flush range: asid={:#x} start={:#x} len={:#x}\n",
-                asid,
-                unmap_start,
-                unmap_range,
-            );
-            mem::sync();
-        }
-
-        self.tlbi_contexts_naming_root(unmap_start, unmap_range as usize);
+        self.invalidate_or_defer(unmap_start, unmap_range);
 
         // One surviving piece inherits the removed node's charge (net zero once
         // `remap_ret.unmapped_va` drops below); if both pieces survive, the second
@@ -1078,24 +1096,38 @@ impl VmInner {
             self.page_table
                 .discard_partial_map(va.addr()..(va.addr() + va.length()))?;
         } else {
+            // A cached (DRM_ASAHI_BIND_CACHED) VA drops its GPU-cached leaves
+            // through the uncached downgrade before they are unmapped — the
+            // same teardown `remap_uncached_only` gives kernel mappings.
+            if u32::from(va.flags()) & GPUVA_CACHED != 0 {
+                let prot = va.data().prot.unwrap_or(PROT_GPU_SHARED_RW);
+                let va_end = va.addr() + va.length();
+                if let Err(err) = self
+                    .page_table
+                    .reprot_pages(va.addr()..va_end, prot.as_uncached())
+                {
+                    dev_err!(
+                        self.dev.as_ref(),
+                        "MMU: cached downgrade {:#x}:{:#x} failed: {:?}\n",
+                        va.addr(),
+                        va_end,
+                        err
+                    );
+                    return Err(err);
+                }
+                if let Some(asid) = self.slot() {
+                    mem::sync();
+                    self.tlbi_range(asid as u8, va.addr(), va.length() as usize);
+                    mem::sync();
+                }
+                mem::sync();
+                self.tlbi_contexts_naming_root(va.addr(), va.length() as usize);
+            }
             self.page_table
                 .unmap_pages(va.addr()..(va.addr() + va.length()))?;
         }
 
-        if let Some(asid) = self.slot() {
-            mem::sync();
-            self.tlbi_range(asid as u8, va.addr(), va.length() as usize);
-            mod_dev_dbg!(
-                self.dev,
-                "MMU: flush range: asid={:#x} start={:#x} len={:#x}\n",
-                asid,
-                va.addr(),
-                va.length(),
-            );
-            mem::sync();
-        }
-
-        self.tlbi_contexts_naming_root(va.addr(), va.length() as usize);
+        self.invalidate_or_defer(va.addr(), va.length());
 
         Ok(())
     }
@@ -1127,6 +1159,65 @@ impl VmInner {
             }
         }
         self.tlbi_contexts_naming_root(addr, size);
+    }
+
+    /// Record a TLB invalidation range for batched flushing, or issue it immediately.
+    fn invalidate_or_defer(&mut self, iova: u64, size: u64) {
+        if let Some(ref mut ranges) = self.deferred_tlbi {
+            if ranges.push((iova, size), GFP_KERNEL).is_ok() {
+                return;
+            }
+        }
+        if let Some(asid) = self.slot() {
+            mem::sync();
+            self.tlbi_range(asid as u8, iova, size as usize);
+            mem::sync();
+        }
+        self.tlbi_contexts_naming_root(iova, size as usize);
+    }
+
+    /// Flush all TLB invalidation ranges accumulated during a batched VM_BIND.
+    fn flush_deferred_tlbi(&mut self) {
+        let ranges = match self.deferred_tlbi.take() {
+            Some(r) => r,
+            None => return,
+        };
+        if ranges.is_empty() {
+            return;
+        }
+        if let Some(asid) = self.slot() {
+            mem::sync();
+            for &(iova, size) in ranges.iter() {
+                self.tlbi_range(asid as u8, iova, size as usize);
+            }
+            mem::sync();
+        }
+        let contexts = match self.uat_inner.firmware {
+            UatFirmware::Handoff if !self.uat_inner.m4_adopted => {
+                mem::sync();
+                return;
+            }
+            _ => self
+                .uat_inner
+                .lock()
+                .contexts_naming_root(self.ttb(), self.uat_inner.m4_adopted),
+        };
+        mem::sync();
+        if contexts != 0 {
+            let no_peer = self.uat_inner.firmware.is_no_peer();
+            for ctx in 0..UAT_NUM_CTX {
+                if contexts & (1 << ctx) != 0 {
+                    for &(iova, size) in ranges.iter() {
+                        if no_peer {
+                            mem::tlbi_range(ctx as u8, iova as usize, size as usize);
+                        } else {
+                            mem::tlbi_range_or_asid(ctx as u8, iova as usize, size as usize);
+                        }
+                    }
+                }
+            }
+            mem::sync();
+        }
     }
 
     /// A mutation that only maps addresses nothing maps yet: GPUVM runs the unmap and remap
@@ -2800,7 +2891,7 @@ impl Vm {
         };
         let bind_sequence = Arc::new(AtomicU64::new(0), GFP_KERNEL)?;
         let unique_gpuvm = gpuvm::GpuVm::new::<Error, _>(
-            c"Asahi::GpuVm",
+            c"Aurora::GpuVm",
             &dev,
             &*dummy_obj.gem,
             gpuvm_range,
@@ -2820,6 +2911,7 @@ impl Vm {
                 sparse_tiles: [None, None],
                 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
                 firmware_window: None,
+                deferred_tlbi: None,
             },
         )?;
         let gpuvm = ARef::from(&*unique_gpuvm);
@@ -3474,6 +3566,8 @@ impl Vm {
 
         let (flags, gem_range) = if single_page {
             ((GpuVaFlag::REPEAT).into(), UAT_PGSZ as u32)
+        } else if prot.is_gpu_cached() {
+            (GpuVaFlags::from(GPUVA_CACHED), 0u32)
         } else {
             (GpuVaFlags::empty(), 0u32)
         };
@@ -3604,6 +3698,18 @@ impl Vm {
         }
         ret?;
         Ok(KernelMapping(ManuallyDrop::new(node)))
+    }
+
+    /// Whether this VM's firmware qualifies cached user binds
+    /// (`DRM_ASAHI_BIND_CACHED`). On G17 (`PublishedRoots`: T6040/M4 Pro,
+    /// T6050/M5) and G18/T8152 (`is_no_peer`), GPU-only (`AP_GPU`) cached
+    /// leaves are downgraded to uncached + TLB-invalidated before unmap.
+    pub(crate) fn cached_user_binds(&self) -> bool {
+        // An adopted VM carries no qualified teardown for cached mappings at
+        // all (the Drop path retains them), so the flag stays refused there.
+        (self.uat_inner.firmware.is_no_peer()
+            || matches!(self.uat_inner.firmware, UatFirmware::PublishedRoots { .. }))
+            && !self.uat_inner.m4_adopted
     }
 
     /// Unmap everything in an address range.

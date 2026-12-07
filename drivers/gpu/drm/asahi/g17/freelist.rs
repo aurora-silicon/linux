@@ -1760,8 +1760,8 @@ mod capacity_tests {
         }
         // A range without room for one window beside the band refuses the probe.
         assert_eq!(split_lower(64 << 20, 32, 20, 2, 0x44000), Err(ENOSPC));
-        // An M4 Pro owner: four descriptor rings and a kit.
-        assert_eq!(owner_lower_bytes(0x44000), 2_686_976);
+        // An M4 Pro owner: four 64-descriptor rings (1 MiB each) and a kit.
+        assert_eq!(owner_lower_bytes(0x44000), 4_784_128);
     }
 
     #[test]

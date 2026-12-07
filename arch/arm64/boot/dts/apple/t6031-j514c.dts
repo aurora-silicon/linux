@@ -16,6 +16,10 @@
 / {
 	compatible = "apple,j514c", "apple,t6031", "apple,arm-platform";
 	model = "Apple MacBook Pro (14-inch, M3 Max, 16 CPU cores, Nov 2023)";
+
+	aliases {
+		dcpext0 = &dcpext0;
+	};
 };
 
 &mtp_mt {
@@ -86,5 +90,89 @@
 	display_pcon: display-converter@8 {
 		compatible = "apple,t6031-display-pcon", "apple,display-pcon";
 		reg = <0x8>;
+	};
+};
+
+/*
+ * External display on any of the three USB-C ports: dcpext0 is crossbar state 0
+ * of each ATC and its DPTX target is the ATC index. The display gate enables it
+ * and the routes once the boot loader has readied its firmware.
+ */
+&dcpext0 {
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext0>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext0>;
+				};
+			};
+		};
+	};
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec0_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec1_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec2_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec2>;
+			};
+		};
 	};
 };
