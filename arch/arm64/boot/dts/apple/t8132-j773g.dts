@@ -686,8 +686,10 @@
 
 /*
  * Unlike the T8132 laptops (which place dart_apcie0 above 1 TiB via
- * apple,dma-range), J773g owns dart_apcie0 in the default low aperture,
- * within the 36-bit PIODMA packet reach.
+ * apple,dma-range), J773g keeps dart_apcie0 in the default low aperture,
+ * within the 36-bit IOVA limit enforced by apple-piodma's 4-word request
+ * packet (APPLE_PIODMA_PACKET_MASK in drivers/dma/apple-piodma.c)
+ * regardless of apple,address-bits = <42>.
  */
 &apcie0_piodma {
 	status = "okay";
