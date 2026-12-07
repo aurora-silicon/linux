@@ -765,7 +765,7 @@ def bounce(root):
          ' struct { bool connected, closed, tile_hint; void *service, *atcphy; int linkcfg_completion; u32 tunnel_drive_count, link_rate, pending_link_rate; } dptxport[1];\n'
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
-         ' bool external, external_link_ready, crashed, rtkit_adopted;\n'
+         ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
          ' bool typec_work_enabled, ext_idle_paused;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
@@ -1053,6 +1053,8 @@ static void dcp_external_crtc_released(struct apple_dcp *d) { (void)d; }
 /* No HDCP channel here, as dcp-hdcp-drv.h is without CONFIG_DRM_APPLE_HDCP. */
 static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static bool dcp_uses_soft_dpms(struct apple_dcp *d) { return d->soft_dpms; }
+/* The lid-closed hand-over has its own test on hardware; no panel pipe with a Type-C route here. */
+static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { return d->t6041_dpms; }
 /* The T8140 display power cycle has its own test on hardware; here it only has to be reached. */
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
