@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Front camera presets for the 12 MP IMX958 Center Stage camera of the
- * MacBook Pro 14"/16" (M4 Pro J614s/J616s, M4 Max J614c/J616c). These Macs
- * share the camera module and its ISP firmware configurations.
+ * Front camera presets for the 12 MP IMX958 Center Stage camera of the M4
+ * Macs (MacBook Air J713/J715, MacBook Pro J604/J614s/J616s/J614c/J616c,
+ * iMac J623/J624). These Macs share the camera module and its ISP firmware
+ * configurations.
  */
 
 &isp {

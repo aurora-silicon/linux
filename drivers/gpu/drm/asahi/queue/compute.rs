@@ -205,10 +205,7 @@ impl super::QueueInner::ver {
             return Err(EINVAL);
         }
 
-        let user_timestamps = fw::job::UserTimestamps {
-            start: common::get_timestamp_object(objects, cmdbuf.ts.start)?,
-            end: common::get_timestamp_object(objects, cmdbuf.ts.end)?,
-        };
+        let user_timestamps = common::get_timestamp_pair(objects, cmdbuf.ts.start, cmdbuf.ts.end)?;
 
         // This sequence number increases per new client/VM? assigned to some slot,
         // but it's unclear *which* slot...
@@ -272,7 +269,7 @@ impl super::QueueInner::ver {
                 try_init!(fw::compute::RunCompute::ver {
                     preempt_buf: preempt_buf,
                     micro_seq: {
-                        let mut builder = microseq::Builder::new();
+                        let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = gpu.initdata.runtime_pointers.stats.comp.weak_pointer();
 

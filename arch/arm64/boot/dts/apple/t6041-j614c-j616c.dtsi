@@ -1694,10 +1694,14 @@
 
 	multi-touch {
 		apple,power-method = <2>;
-		/* Fingers reach a tool area of about 1010 (J616c records). */
-		apple,palm-classes;
-		apple,palm-class-tool-major = <1400>;
-		apple,palm-tool-major = <2200>;
+		/* Touch states and path IDs (1/2/5/6 hover/approach, 3/4 touching). */
+		apple,touch-states;
+		/*
+		 * Fingers reach a tool area of ~1010 (J616c records); hand classes
+		 * (6, 7, 8, 12) past 1100 on two reports, or any surface contact
+		 * past 2200 at once, mark a palm.
+		 */
+		apple,palm-tool-area = <1100 2200>;
 	};
 
 	keyboard: keyboard {
@@ -2986,3 +2990,13 @@
 &jpeg1 {
 	status = "okay";
 };
+
+/*
+ * USB4/Thunderbolt on all three Type-C ports, as on the J614s/J616s: typec0 (left back, hpm0,
+ * ACIO0), typec1 (left front, hpm1, ACIO1) and typec2 (right, hpm2, ACIO2). The J616c ADT pairs
+ * them by hpm0-2's acio-parent and acio0-2's atc-phy-parent, and its acio0-2, acio-cpu0-2,
+ * dart-acio0-2, apciec0-2 and dart-apciec0-2 equal the J616s's (and the J614c's). The routers'
+ * LSTX pins are in the AOP pin controller, which the HDMI display gate enables with its chain.
+ */
+#include "t604x-usb4-typec.dtsi"
+#include "t6040-usb4-routers.dtsi"

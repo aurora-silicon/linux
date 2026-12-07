@@ -249,13 +249,8 @@ impl super::QueueInner::ver {
     ) -> Result<bool> {
         mod_dev_dbg!(self.dev, "[Submission {}] Render!\n", id);
 
-        let mut vtx_user_timestamps: fw::job::UserTimestamps = Default::default();
-        let mut frg_user_timestamps: fw::job::UserTimestamps = Default::default();
-
-        vtx_user_timestamps.start = common::get_timestamp_object(objects, cmdbuf.ts_vtx.start)?;
-        vtx_user_timestamps.end = common::get_timestamp_object(objects, cmdbuf.ts_vtx.end)?;
-        frg_user_timestamps.start = common::get_timestamp_object(objects, cmdbuf.ts_frag.start)?;
-        frg_user_timestamps.end = common::get_timestamp_object(objects, cmdbuf.ts_frag.end)?;
+        let (vtx_user_timestamps, frg_user_timestamps) =
+            common::get_render_timestamps(objects, &cmdbuf.ts_vtx, &cmdbuf.ts_frag)?;
 
         let nclusters = gpu.get_dyncfg().id.num_clusters;
 
@@ -479,7 +474,7 @@ impl super::QueueInner::ver {
                 let private = &mut kalloc.private;
                 try_init!(fw::fragment::RunFragment::ver {
                     micro_seq: {
-                        let mut builder = microseq::Builder::new();
+                        let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = inner_weak_ptr!(
                             gpu.initdata.runtime_pointers.stats.frag.weak_pointer(),
@@ -1002,7 +997,7 @@ impl super::QueueInner::ver {
                 let private = &mut kalloc.private;
                 try_init!(fw::vertex::RunVertex::ver {
                     micro_seq: {
-                        let mut builder = microseq::Builder::new();
+                        let mut builder = microseq::Builder::with_capacity(512)?;
 
                         let stats = inner_weak_ptr!(
                             gpu.initdata.runtime_pointers.stats.vtx.weak_pointer(),

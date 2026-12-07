@@ -89,6 +89,8 @@ static void reinit_completion(int *c) { *c=0; }
 static void complete(int *c) { *c=1; }
 static void complete_all(int *c) { *c=1; }
 static void apple_rtkit_rx(void) {}
+static void apple_rtkit_set_rx_locked(struct apple_rtkit *r, void (*rx)(void))
+{ r->mbox->rx = rx; }
 static void apple_rtkit_detach_rx(struct apple_rtkit *r) { ++detachments; r->shutting_down=true; }
 static void flush_workqueue(void *w) { (void)w; ++flushes; }
 #define cancel_delayed_work_sync(w) ((void)(w), false)
@@ -190,6 +192,9 @@ def main():
     names = ['apple_rtkit_oslog_rx', 'apple_rtkit_mark_running']
     if 'static void apple_rtkit_reset_session(' in source:
         names.append('apple_rtkit_reset_session')
+    # The reinit variants' shared helper, where the driver has one.
+    if 'static int apple_rtkit_reinit_session(' in source:
+        names.append('apple_rtkit_reinit_session')
     names.append('apple_rtkit_reinit')
     bodies = '\n'.join(function(source, name) for name in names)
     if args.mutate == 'owed':

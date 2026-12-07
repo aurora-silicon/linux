@@ -177,6 +177,8 @@ struct apple_smc {
 	ktime_t sleep_entry_boot, sleep_entry_mono;
 	/* MBSW's bits as this SoC numbers them, from the probe. */
 	const struct apple_smc_wake_reason *wake_reasons;
+	/* wake_reasons came from the board's device tree, not a built-in table */
+	bool wake_reasons_described;
 
 	struct completion init_done;
 	enum apple_smc_boot_stage boot_stage;
