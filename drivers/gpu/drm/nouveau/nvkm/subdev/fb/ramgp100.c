@@ -25,6 +25,7 @@
 
 #include <linux/delay.h>
 #include <linux/math64.h>
+#include <linux/mutex.h>
 
 #include <subdev/bios.h>
 #include <subdev/bios/bit.h>
@@ -74,6 +75,12 @@
 #define GP100_FBPA_TRAIN_PAT_MASK	0x03d3U
 #define GP100_BIOS_MCLK_DOMAIN		0x02
 #define GP100_DCB_GPIO_MEM_VREF		0x2e
+
+#define GP100_PDISP_CAP			0x612004
+#define GP100_PDISP_SOR_ARM(i)		(0x640200 + ((i) * 0x20))
+#define GP100_PDISP_SOR_ASY(i)		(0x660200 + ((i) * 0x20))
+#define GP100_PDISP_HEAD_ARM_CLK(h)	(0x640450 + ((h) * 0x300))
+#define GP100_PDISP_HEAD_ASY_CLK(h)	(0x660450 + ((h) * 0x300))
 
 struct gp100_ram_vbios_cfg {
 	u32 tregs[10];
@@ -175,6 +182,26 @@ struct gp100_ram_saved {
 	u32 mem_vref_low;
 	bool has_mem_vref;
 };
+
+#define gp100_ram(p) container_of((p), struct gp100_ram, base)
+struct gp100_ram {
+	struct nvkm_ram base;
+	struct mutex mclk_lock; /* serializes runtime idle MCLK park/unpark */
+	struct gp100_ram_saved saved;
+	struct gp100_ram_vbios_cfg boot_cfg;
+	struct gp100_ram_vbios_cfg high_cfg;
+	struct gp100_refmpll_plan rplan;
+	struct gp100_drampll_plan dplan;
+	u32 fbpa_mask;
+	u32 boot_mhz;
+	u32 high_mhz;
+	u32 high_200;
+	bool use_drampll;
+	bool idle_park_ready;
+	bool parked;
+};
+
+static const struct nvkm_ram_func gp100_ram_func;
 
 static bool
 gp100_ram_poll_mask(struct nvkm_device *device, u32 reg, u32 mask, u32 val,
@@ -1492,6 +1519,24 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 	}
 
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
+	if (pll_ok && train_ok && ram->func == &gp100_ram_func) {
+		struct gp100_ram *gr = gp100_ram(ram);
+
+		mutex_lock(&gr->mclk_lock);
+		gr->saved = s;
+		gr->boot_cfg = boot_cfg;
+		gr->high_cfg = cfg;
+		gr->rplan = rplan;
+		gr->dplan = dplan;
+		gr->fbpa_mask = fbpa_mask;
+		gr->boot_mhz = mclk_before;
+		gr->high_mhz = mclk_after;
+		gr->high_200 = final_200;
+		gr->use_drampll = cfg.use_drampll;
+		gr->parked = false;
+		gr->idle_park_ready = true;
+		mutex_unlock(&gr->mclk_lock);
+	}
 	if (cfg.use_drampll)
 		nvkm_info(subdev,
 			  "ram: boot MCLK %u -> %u MHz (target=%u MHz, DRAMPLL ref=%u/%u/%u N=%u P=%u, bank=%u, cmd=%u, timing=%u, pll_ok=%d, train_ok=%d)\n",
@@ -1506,6 +1551,236 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 			  rplan.m, rplan.n, rplan.p, cfg.bank, cfg.tidx,
 			  pll_ok, train_ok);
 	return 0;
+}
+
+bool
+gp100_ram_display_active(struct nvkm_device *device)
+{
+	u32 cap, heads, sors;
+	int i;
+
+	if (!device)
+		return true;
+	if (nvkm_rd32(device, 0x000000) == 0xffffffffU)
+		return true;
+	if (!device->disp)
+		return false;
+
+	cap = nvkm_rd32(device, GP100_PDISP_CAP);
+	if (cap == 0xffffffffU || (cap & 0xffff0000U) == 0xbadf0000U)
+		return true;
+
+	heads = cap & 0x0000000fU;
+	for (i = 0; i < 4; i++) {
+		if (!(heads & BIT(i)))
+			continue;
+		if (nvkm_rd32(device, GP100_PDISP_HEAD_ARM_CLK(i)) ||
+		    nvkm_rd32(device, GP100_PDISP_HEAD_ASY_CLK(i)))
+			return true;
+	}
+
+	sors = (cap >> 8) & 0x000000ffU;
+	for (i = 0; i < 8; i++) {
+		if (!(sors & BIT(i)))
+			continue;
+		if ((nvkm_rd32(device, GP100_PDISP_SOR_ARM(i)) & 0xfU) ||
+		    (nvkm_rd32(device, GP100_PDISP_SOR_ASY(i)) & 0xfU))
+			return true;
+	}
+
+	return false;
+}
+
+bool
+gp100_ram_idle_park_supported(struct nvkm_ram *ram)
+{
+	struct gp100_ram *gr;
+	bool ready;
+
+	if (!ram || ram->func != &gp100_ram_func)
+		return false;
+
+	gr = gp100_ram(ram);
+	mutex_lock(&gr->mclk_lock);
+	ready = gr->idle_park_ready;
+	mutex_unlock(&gr->mclk_lock);
+	return ready;
+}
+
+int
+gp100_ram_set_idle_park(struct nvkm_ram *ram, bool park)
+{
+	struct gp100_ram *gr;
+	struct nvkm_subdev *subdev;
+	struct nvkm_device *device;
+	bool pll_ok = false, train_ok = false, resumed;
+	u32 final_200;
+	int ret = 0;
+
+	if (!ram || ram->func != &gp100_ram_func)
+		return 0;
+
+	gr = gp100_ram(ram);
+	subdev = &ram->fb->subdev;
+	device = subdev->device;
+
+	mutex_lock(&gr->mclk_lock);
+	if (!gr->idle_park_ready || gr->parked == park) {
+		mutex_unlock(&gr->mclk_lock);
+		return 0;
+	}
+
+	if (nvkm_rd32(device, 0x000000) == 0xffffffffU) {
+		gr->idle_park_ready = false;
+		mutex_unlock(&gr->mclk_lock);
+		return -ENODEV;
+	}
+
+	if (park) {
+		/* Never pause FB while any display CRTC/SOR is actively scanning out. */
+		if (gp100_ram_display_active(device)) {
+			mutex_unlock(&gr->mclk_lock);
+			return -EBUSY;
+		}
+
+		gp100_ram_fb_flush(device);
+		nvkm_wr32(device, GP100_PPWR_OUTPUT_SET, GP100_PPWR_FB_PAUSE);
+		if (!gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
+					 GP100_PPWR_FB_PAUSE,
+					 GP100_PPWR_FB_PAUSE, 10000)) {
+			nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR,
+				  GP100_PPWR_FB_PAUSE);
+			mutex_unlock(&gr->mclk_lock);
+			return -EBUSY;
+		}
+		usleep_range(50, 75);
+
+		gp100_ram_enter_self_refresh(device, gr->high_200);
+		train_ok = gp100_ram_switch_refmpll(device, gr->fbpa_mask,
+						    &gr->boot_cfg,
+						    gr->saved.coeff,
+						    gr->saved.ssd0,
+						    gr->saved.ssd1,
+						    &gr->saved,
+						    gr->use_drampll,
+						    gr->use_drampll,
+						    true, &pll_ok);
+		final_200 = gr->saved.r200;
+
+		nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR, GP100_PPWR_FB_PAUSE);
+		resumed = gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
+					      GP100_PPWR_FB_PAUSE, 0, 10000);
+		nvkm_wr32(device, 0x9a0200, final_200);
+
+		if (!pll_ok || !train_ok || !resumed) {
+			nvkm_warn(subdev,
+				  "ram: idle MCLK park failed (pll_ok=%d train_ok=%d resumed=%d); disabling idle park\n",
+				  pll_ok, train_ok, resumed);
+			gr->idle_park_ready = false;
+			ret = -EIO;
+		} else {
+			gr->parked = true;
+			nvkm_debug(subdev, "ram: idle MCLK parked %u -> %u MHz\n",
+				   gr->high_mhz,
+				   gp100_ram_measure_mclk_mhz(device));
+		}
+	} else {
+		if (gr->use_drampll) {
+			nvkm_wr32(device, GP100_DRAMPLL_REG, 0x98010000);
+			(void)nvkm_rd32(device, GP100_DRAMPLL_REG);
+			(void)nvkm_rd32(device, GP100_DRAMPLL_REG);
+			usleep_range(20, 30);
+			nvkm_wr32(device, GP100_TRIM_MCLK_ALT, 0x20000103);
+			(void)nvkm_rd32(device, GP100_TRIM_MCLK_ALT);
+		}
+
+		gp100_ram_fb_flush(device);
+		nvkm_wr32(device, GP100_PPWR_OUTPUT_SET, GP100_PPWR_FB_PAUSE);
+		if (!gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
+					 GP100_PPWR_FB_PAUSE,
+					 GP100_PPWR_FB_PAUSE, 10000)) {
+			nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR,
+				  GP100_PPWR_FB_PAUSE);
+			if (gr->use_drampll) {
+				nvkm_wr32(device, GP100_TRIM_MCLK_ALT,
+					  gr->saved.trim_alt);
+				nvkm_wr32(device, GP100_DRAMPLL_REG,
+					  gr->saved.drampll_reg);
+			}
+			mutex_unlock(&gr->mclk_lock);
+			return -EBUSY;
+		}
+		usleep_range(50, 75);
+
+		gp100_ram_enter_self_refresh(device, gr->saved.r200);
+		if (gr->use_drampll) {
+			train_ok = gp100_ram_switch_drampll(device,
+							    gr->fbpa_mask,
+							    &gr->high_cfg,
+							    &gr->dplan,
+							    &gr->saved,
+							    &pll_ok);
+			final_200 = gr->high_200;
+		} else {
+			u32 target_coeff = ((u32)gr->rplan.p << 16) |
+					   ((u32)gr->rplan.n << 8) |
+					   gr->rplan.m;
+
+			train_ok = gp100_ram_switch_refmpll(device,
+							    gr->fbpa_mask,
+							    &gr->high_cfg,
+							    target_coeff,
+							    0x00000004,
+							    0x00000000,
+							    &gr->saved,
+							    false, false,
+							    false, &pll_ok);
+			final_200 = gr->saved.r200;
+		}
+
+		if (!pll_ok || !train_ok) {
+			bool rb_pll_ok = false, rb_train_ok;
+
+			nvkm_warn(subdev,
+				  "ram: idle MCLK unpark failed (pll_ok=%d train_ok=%d); rolling back to %u MHz\n",
+				  pll_ok, train_ok, gr->boot_mhz);
+			if (pll_ok)
+				gp100_ram_enter_self_refresh(device,
+							     gr->high_200);
+			rb_train_ok = gp100_ram_switch_refmpll(device,
+							       gr->fbpa_mask,
+							       &gr->boot_cfg,
+							       gr->saved.coeff,
+							       gr->saved.ssd0,
+							       gr->saved.ssd1,
+							       &gr->saved,
+							       gr->use_drampll,
+							       gr->use_drampll && pll_ok,
+							       true, &rb_pll_ok);
+			gr->idle_park_ready = false;
+			final_200 = gr->saved.r200;
+			ret = (rb_pll_ok && rb_train_ok) ? -EIO : -ENODEV;
+		}
+
+		nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR, GP100_PPWR_FB_PAUSE);
+		resumed = gp100_ram_poll_mask(device, GP100_PPWR_OUTPUT_STAT,
+					      GP100_PPWR_FB_PAUSE, 0, 10000);
+		nvkm_wr32(device, 0x9a0200, final_200);
+
+		if (!resumed) {
+			nvkm_error(subdev, "ram: FB_PAUSE release ACK timeout on unpark\n");
+			gr->idle_park_ready = false;
+			ret = -ETIMEDOUT;
+		} else if (!ret) {
+			gr->parked = false;
+			nvkm_debug(subdev, "ram: idle MCLK unparked %u -> %u MHz\n",
+				   gr->boot_mhz,
+				   gp100_ram_measure_mclk_mhz(device));
+		}
+	}
+
+	mutex_unlock(&gr->mclk_lock);
+	return ret;
 }
 
 int
@@ -1581,7 +1856,7 @@ gp100_ram_probe_fbpa(struct nvkm_device *device, int fbpa)
 }
 
 static const struct nvkm_ram_func
-gp100_ram = {
+gp100_ram_func = {
 	.upper = 0x1000000000ULL,
 	.probe_fbp = gm107_ram_probe_fbp,
 	.probe_fbp_amount = gm200_ram_probe_fbp_amount,
@@ -1592,10 +1867,13 @@ gp100_ram = {
 int
 gp100_ram_new(struct nvkm_fb *fb, struct nvkm_ram **pram)
 {
-	struct nvkm_ram *ram;
+	struct gp100_ram *ram;
 
-	if (!(ram = *pram = kzalloc_obj(*ram)))
+	ram = kzalloc_obj(*ram);
+	if (!ram)
 		return -ENOMEM;
 
-	return gf100_ram_ctor(&gp100_ram, fb, ram);
+	mutex_init(&ram->mclk_lock);
+	*pram = &ram->base;
+	return gf100_ram_ctor(&gp100_ram_func, fb, &ram->base);
 }

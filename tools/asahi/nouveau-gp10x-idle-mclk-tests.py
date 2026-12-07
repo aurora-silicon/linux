@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Host tests for Pascal (GP10x) runtime idle MCLK park/unpark state machine,
+active display scanout guard, and FB_PAUSE/self-refresh transitions
+(Clang + GCC, ASan + UBSan).
+"""
+
+import argparse
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+RAM_GP100_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/fb/ramgp100.c"
+DEVFREQ_C = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100_devfreq.c"
+
+
+def extract_block(text: str, start_marker: str, end_marker: str) -> str:
+    s = text.find(start_marker)
+    if s < 0:
+        raise RuntimeError(f"start marker not found: {start_marker!r}")
+    e = text.find(end_marker, s)
+    if e < 0:
+        raise RuntimeError(f"end marker not found: {end_marker!r}")
+    return text[s:e]
+
+
+def build_source(mutation: str | None) -> str:
+    ram_txt = RAM_GP100_C.read_text()
+    df_txt = DEVFREQ_C.read_text()
+
+    ram_disp_and_park = extract_block(
+        ram_txt,
+        "bool\ngp100_ram_display_active(",
+        "int\ngp100_ram_init(",
+    )
+    df_step = extract_block(
+        df_txt,
+        "enum gp100_mclk_idle_action {",
+        "static struct gp100_devfreq *",
+    )
+
+    if mutation == "drop-disp-active-guard":
+        old = "if (gp100_ram_display_active(device)) {"
+        new = "if (0 && gp100_ram_display_active(device)) {"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "drop-idle-hysteresis":
+        old = "if (!parked && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)"
+        new = "if (!parked && *idle_ms >= 0)"
+        assert old in df_step, "mutation target missing"
+        df_step = df_step.replace(old, new, 1)
+    elif mutation == "drop-unpark-on-pin":
+        old = "if (pinned || disp_active || !at_min_freq ||"
+        new = "if ((pinned && 0) || disp_active || !at_min_freq ||"
+        assert old in df_step, "mutation target missing"
+        df_step = df_step.replace(old, new, 1)
+    elif mutation is not None:
+        raise ValueError(f"unknown mutation: {mutation}")
+
+    harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t  u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define BIT(nr) (1U << (nr))
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#define container_of(ptr, type, member) \
+	((type *)((char *)(ptr) - offsetof(type, member)))
+
+#define GP100_DRAMPLL_REG		0x132000
+#define GP100_TRIM_MCLK_ALT		0x137300
+#define GP100_PPWR_OUTPUT_SET		0x10a7e0
+#define GP100_PPWR_OUTPUT_CLR		0x10a7e4
+#define GP100_PPWR_OUTPUT_STAT		0x10a7c4
+#define GP100_PPWR_FB_PAUSE		BIT(2)
+
+#define GP100_PDISP_CAP			0x612004
+#define GP100_PDISP_SOR_ARM(i)		(0x640200 + ((i) * 0x20))
+#define GP100_PDISP_SOR_ASY(i)		(0x660200 + ((i) * 0x20))
+#define GP100_PDISP_HEAD_ARM_CLK(h)	(0x640450 + ((h) * 0x300))
+#define GP100_PDISP_HEAD_ASY_CLK(h)	(0x660450 + ((h) * 0x300))
+
+#define GP100_MCLK_IDLE_PARK_MS		3000U
+#define GP100_MCLK_IDLE_NORM_MAX	50U
+#define GP100_MCLK_WAKE_NORM_MIN	100U
+
+struct mutex { int locked; };
+static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
+static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
+
+static void usleep_range(unsigned int a, unsigned int b) { (void)a; (void)b; }
+
+struct nvkm_subdev { struct nvkm_device *device; };
+struct nvkm_fb { struct nvkm_subdev subdev; };
+struct nvkm_ram_func { int dummy; };
+struct nvkm_ram {
+	const struct nvkm_ram_func *func;
+	struct nvkm_fb *fb;
+};
+
+struct gp100_ram_vbios_cfg { u8 bank; };
+struct gp100_refmpll_plan { u8 m, n, p; };
+struct gp100_drampll_plan { u8 ref_m, ref_n, ref_p, dram_n, dram_p; };
+struct gp100_ram_saved {
+	u32 r200, coeff, ssd0, ssd1, drampll_reg, trim_alt;
+};
+
+#define gp100_ram(p) container_of((p), struct gp100_ram, base)
+struct gp100_ram {
+	struct nvkm_ram base;
+	struct mutex mclk_lock;
+	struct gp100_ram_saved saved;
+	struct gp100_ram_vbios_cfg boot_cfg;
+	struct gp100_ram_vbios_cfg high_cfg;
+	struct gp100_refmpll_plan rplan;
+	struct gp100_drampll_plan dplan;
+	u32 fbpa_mask;
+	u32 boot_mhz;
+	u32 high_mhz;
+	u32 high_200;
+	bool use_drampll;
+	bool idle_park_ready;
+	bool parked;
+};
+
+static const struct nvkm_ram_func gp100_ram_func = { .dummy = 1 };
+
+struct mock_hw {
+	u32 pmc_boot0;
+	u32 pdisp_cap;
+	u32 head_arm[4];
+	u32 head_asy[4];
+	u32 sor_arm[8];
+	u32 sor_asy[8];
+	u32 fb_pause_stat;
+	int fb_pause_sets;
+	int fb_pause_clrs;
+	int refmpll_switches;
+	int drampll_switches;
+	bool fail_next_switch;
+	u32 mclk_mhz;
+};
+
+struct nvkm_device {
+	void *disp;
+	struct mock_hw hw;
+};
+
+#define nvkm_debug(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define nvkm_warn(s, fmt, ...)  do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define nvkm_error(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+
+static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
+{
+	int i;
+
+	if (addr == 0x000000) return dev->hw.pmc_boot0;
+	if (addr == GP100_PDISP_CAP) return dev->hw.pdisp_cap;
+	if (addr == GP100_PPWR_OUTPUT_STAT) return dev->hw.fb_pause_stat;
+	for (i = 0; i < 4; i++) {
+		if (addr == GP100_PDISP_HEAD_ARM_CLK(i)) return dev->hw.head_arm[i];
+		if (addr == GP100_PDISP_HEAD_ASY_CLK(i)) return dev->hw.head_asy[i];
+	}
+	for (i = 0; i < 8; i++) {
+		if (addr == GP100_PDISP_SOR_ARM(i)) return dev->hw.sor_arm[i];
+		if (addr == GP100_PDISP_SOR_ASY(i)) return dev->hw.sor_asy[i];
+	}
+	return 0;
+}
+
+static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
+{
+	if (addr == GP100_PPWR_OUTPUT_SET && (val & GP100_PPWR_FB_PAUSE)) {
+		dev->hw.fb_pause_stat |= GP100_PPWR_FB_PAUSE;
+		dev->hw.fb_pause_sets++;
+	} else if (addr == GP100_PPWR_OUTPUT_CLR && (val & GP100_PPWR_FB_PAUSE)) {
+		dev->hw.fb_pause_stat &= ~GP100_PPWR_FB_PAUSE;
+		dev->hw.fb_pause_clrs++;
+	}
+}
+
+static void gp100_ram_fb_flush(struct nvkm_device *dev) { (void)dev; }
+static void gp100_ram_enter_self_refresh(struct nvkm_device *dev, u32 v200)
+{
+	(void)dev;
+	(void)v200;
+}
+
+static bool gp100_ram_poll_mask(struct nvkm_device *dev, u32 addr, u32 mask,
+				u32 val, u32 timeout_us)
+{
+	(void)timeout_us;
+	return (nvkm_rd32(dev, addr) & mask) == val;
+}
+
+static u32 gp100_ram_measure_mclk_mhz(struct nvkm_device *dev)
+{
+	return dev->hw.mclk_mhz;
+}
+
+static bool gp100_ram_switch_refmpll(struct nvkm_device *dev, u32 fbpa_mask,
+				     const struct gp100_ram_vbios_cfg *cfg,
+				     u32 coeff, u32 ssd0, u32 ssd1,
+				     const struct gp100_ram_saved *s,
+				     bool from_drampll, bool drampll_active,
+				     bool rollback, bool *pll_ok)
+{
+	(void)fbpa_mask; (void)cfg; (void)coeff; (void)ssd0; (void)ssd1;
+	(void)s; (void)from_drampll; (void)drampll_active; (void)rollback;
+	dev->hw.refmpll_switches++;
+	if (dev->hw.fail_next_switch) {
+		dev->hw.fail_next_switch = false;
+		*pll_ok = false;
+		return false;
+	}
+	*pll_ok = true;
+	dev->hw.mclk_mhz = 403;
+	return true;
+}
+
+static bool gp100_ram_switch_drampll(struct nvkm_device *dev, u32 fbpa_mask,
+				     const struct gp100_ram_vbios_cfg *cfg,
+				     const struct gp100_drampll_plan *plan,
+				     const struct gp100_ram_saved *s,
+				     bool *pll_ok)
+{
+	(void)fbpa_mask; (void)cfg; (void)plan; (void)s;
+	dev->hw.drampll_switches++;
+	if (dev->hw.fail_next_switch) {
+		dev->hw.fail_next_switch = false;
+		*pll_ok = false;
+		return false;
+	}
+	*pll_ok = true;
+	dev->hw.mclk_mhz = 3337;
+	return true;
+}
+
+/* ==== EXACT KERNEL CODE UNDER TEST ==== */
+""" + ram_disp_and_park + "\n" + df_step + r"""
+/* ==== TEST HARNESS ==== */
+
+static void test_display_active_guard(void)
+{
+	struct nvkm_device dev;
+	int dummy_disp = 1;
+
+	memset(&dev, 0, sizeof(dev));
+	dev.hw.pmc_boot0 = 0x134000a1;
+	dev.hw.pdisp_cap = 0x00000f0f; /* 4 heads, 4 SORs */
+	dev.disp = &dummy_disp;
+
+	/* Headless: zero head clocks, zero SOR head attachments -> false */
+	assert(gp100_ram_display_active(&dev) == false);
+
+	/* Active armed head clock -> true */
+	dev.hw.head_arm[1] = 148500000;
+	assert(gp100_ram_display_active(&dev) == true);
+	dev.hw.head_arm[1] = 0;
+
+	/* Active assembly SOR head attachment -> true */
+	dev.hw.sor_asy[2] = 0x00000102;
+	assert(gp100_ram_display_active(&dev) == true);
+	dev.hw.sor_asy[2] = 0;
+
+	/* Lost GPU -> fail-safe true */
+	dev.hw.pmc_boot0 = 0xffffffff;
+	assert(gp100_ram_display_active(&dev) == true);
+	dev.hw.pmc_boot0 = 0x134000a1;
+
+	/* Headless compute GPU with no disp engine -> false */
+	dev.disp = NULL;
+	assert(gp100_ram_display_active(&dev) == false);
+}
+
+static void test_idle_mclk_state_machine(void)
+{
+	u32 idle_ms = 0;
+	int i;
+
+	/* Must accumulate full 3000 ms of <=5% idle before parking (dt capped at 500ms) */
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 0, 5000)
+	       == GP100_MCLK_IDLE_NONE);
+	assert(idle_ms == 500);
+	for (i = 0; i < 4; i++) {
+		assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 20, 500)
+		       == GP100_MCLK_IDLE_NONE);
+	}
+	assert(idle_ms == 2500);
+	/* 6th step hits 3000 ms -> PARK */
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, 500)
+	       == GP100_MCLK_IDLE_PARK);
+
+	/* Once parked, staying idle emits NONE */
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 0, 100)
+	       == GP100_MCLK_IDLE_NONE);
+
+	/* Load spike (>=10% busy) unparks immediately and clears idle_ms */
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 100, 100)
+	       == GP100_MCLK_IDLE_UNPARK);
+	assert(idle_ms == 0);
+
+	/* User pstate pin unparks immediately */
+	idle_ms = 3000;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, true, false, true, 0, 100)
+	       == GP100_MCLK_IDLE_UNPARK);
+	assert(idle_ms == 0);
+
+	/* Active display hotplug unparks immediately */
+	idle_ms = 3000;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, true, true, 0, 100)
+	       == GP100_MCLK_IDLE_UNPARK);
+	assert(idle_ms == 0);
+
+	/* Non-min core frequency request unparks immediately */
+	idle_ms = 3000;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, false, 0, 100)
+	       == GP100_MCLK_IDLE_UNPARK);
+	assert(idle_ms == 0);
+}
+
+static void test_park_unpark_transitions(void)
+{
+	struct nvkm_device dev;
+	struct nvkm_fb fb;
+	struct gp100_ram gr;
+	int dummy_disp = 1;
+
+	memset(&dev, 0, sizeof(dev));
+	memset(&fb, 0, sizeof(fb));
+	memset(&gr, 0, sizeof(gr));
+
+	dev.disp = &dummy_disp;
+	dev.hw.pmc_boot0 = 0x134000a1;
+	dev.hw.pdisp_cap = 0x00000f0f;
+	dev.hw.mclk_mhz = 3337;
+	fb.subdev.device = &dev;
+
+	gr.base.func = &gp100_ram_func;
+	gr.base.fb = &fb;
+	gr.fbpa_mask = 0xff;
+	gr.boot_mhz = 403;
+	gr.high_mhz = 3337;
+	gr.use_drampll = true;
+	gr.idle_park_ready = true;
+	gr.parked = false;
+
+	assert(gp100_ram_idle_park_supported(&gr.base) == true);
+
+	/* Active display MUST refuse idle park with -EBUSY and zero FB_PAUSE writes */
+	dev.hw.sor_arm[0] = 0x00000101;
+	assert(gp100_ram_set_idle_park(&gr.base, true) == -EBUSY);
+	assert(gr.parked == false);
+	assert(dev.hw.fb_pause_sets == 0);
+	dev.hw.sor_arm[0] = 0;
+
+	/* Headless park succeeds (3337 -> 403 MHz) */
+	assert(gp100_ram_set_idle_park(&gr.base, true) == 0);
+	assert(gr.parked == true);
+	assert(dev.hw.mclk_mhz == 403);
+	assert(dev.hw.fb_pause_sets == 1 && dev.hw.fb_pause_clrs == 1);
+	assert(dev.hw.refmpll_switches == 1);
+
+	/* Unpark succeeds (403 -> 3337 MHz) */
+	assert(gp100_ram_set_idle_park(&gr.base, false) == 0);
+	assert(gr.parked == false);
+	assert(dev.hw.mclk_mhz == 3337);
+	assert(dev.hw.fb_pause_sets == 2 && dev.hw.fb_pause_clrs == 2);
+	assert(dev.hw.drampll_switches == 1);
+
+	/* Unpark failure rolls back cleanly and disables future idle park */
+	assert(gp100_ram_set_idle_park(&gr.base, true) == 0);
+	dev.hw.fail_next_switch = true;
+	assert(gp100_ram_set_idle_park(&gr.base, false) == -EIO);
+	assert(gp100_ram_idle_park_supported(&gr.base) == false);
+	assert(dev.hw.fb_pause_sets == dev.hw.fb_pause_clrs);
+
+	/* Lost GPU returns -ENODEV */
+	gr.idle_park_ready = true;
+	dev.hw.pmc_boot0 = 0xffffffff;
+	assert(gp100_ram_set_idle_park(&gr.base, false) == -ENODEV);
+	assert(gp100_ram_idle_park_supported(&gr.base) == false);
+}
+
+int main(void)
+{
+	test_display_active_guard();
+	test_idle_mclk_state_machine();
+	test_park_unpark_transitions();
+	printf("nouveau-gp10x-idle-mclk-tests: ALL PASSED\n");
+	return 0;
+}
+"""
+    return harness
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--mutation", default=None)
+    args = ap.parse_args()
+
+    src = build_source(args.mutation)
+    tmpdir = pathlib.Path(args.out) if args.out else pathlib.Path(tempfile.mkdtemp(prefix="gp10x-idle-"))
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    c_path = tmpdir / "test_gp10x_idle_mclk.c"
+    c_path.write_text(src)
+
+    compilers = [c for c in ("clang", "gcc") if shutil.which(c)]
+    if not compilers:
+        print("no C compiler found", file=sys.stderr)
+        return 2
+
+    for cc in compilers:
+        bin_path = tmpdir / f"test_gp10x_idle_{cc}"
+        cmd = [
+            cc, "-std=gnu11", "-O2", "-g",
+            "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
+            "-Wno-unused-parameter",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            str(c_path), "-o", str(bin_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print(f"{cc} compile failed:\n{res.stderr}", file=sys.stderr)
+            return res.returncode
+        run = subprocess.run([str(bin_path)], capture_output=True, text=True)
+        if run.returncode != 0:
+            sys.stdout.write(run.stdout)
+            sys.stderr.write(run.stderr)
+            return run.returncode
+        print(f"[{cc}] {run.stdout.strip()}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
