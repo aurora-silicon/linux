@@ -19,6 +19,8 @@ int apple_drm_t8132_link_device(struct device *consumer);
 
 /* T6041 DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T6041_DCP_26B123_UUID "964EDE5B-8F78-38C2-A727-519CC9F0AF27"
+/* T6041 DCP image shipped with macOS 27.2.1 (26B131). */
+#define APPLE_T6041_DCP_26B131_UUID "71F140DC-F18D-31B3-9772-537A5CC8400D"
 
 /*
  * T8132 DCP image shipped with macOS 27.2 (26B123), as the J773g's 27.2 ADT
@@ -79,7 +81,8 @@ static inline bool apple_t8132_dcp_v27_2(const struct device_node *np)
 static inline bool apple_t6041_dcp_any_v27_2(const struct device_node *np,
 					     const char *compat_name)
 {
-	return apple_dcp_image_v27_2(np, compat_name, APPLE_T6041_DCP_26B123_UUID);
+	return apple_dcp_image_v27_2(np, compat_name, APPLE_T6041_DCP_26B123_UUID) ||
+	       apple_dcp_image_v27_2(np, compat_name, APPLE_T6041_DCP_26B131_UUID);
 }
 
 static inline bool apple_t6041_dcp_v27_2(const struct device_node *np)

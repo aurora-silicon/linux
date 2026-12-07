@@ -7,7 +7,7 @@
  *  - apple,aic-timebase: the timebase aperture of the interrupt controller
  *  - apple,debug-dock: the debug dock connection status register
  *  - apple,t6000-dwi, apple,t6030-dwi, apple,t6031-dwi, apple,t6041-dwi,
- *    apple,t8112-dwi, apple,t8122-dwi, apple,t8140-dwi:
+ *    apple,t8112-dwi, apple,t8122-dwi, apple,t8132-dwi, apple,t8140-dwi:
  *    the DWI serial backlight interface. The panel backlight of these
  *    machines is driven by the display coprocessor and does not use DWI, so
  *    these registers only hold their boot state
@@ -206,6 +206,7 @@ static const struct of_device_id dbgview_of_match[] = {
 	{ .compatible = "apple,t6041-dwi" },
 	{ .compatible = "apple,t8112-dwi" },
 	{ .compatible = "apple,t8122-dwi" },
+	{ .compatible = "apple,t8132-dwi" },
 	{ .compatible = "apple,t8140-dwi" },
 	{ }
 };

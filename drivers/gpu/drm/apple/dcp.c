@@ -2690,7 +2690,7 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	if (crtc_state->enable && drm_atomic_crtc_needs_modeset(crtc_state) &&
 	    dcp_typec_follows_crtc(dcp)) {
 		int ret = dcp_typec_follow_check(dcp, crtc, commit,
-					      &crtc_state->mode);
+						 dcp_crtc_phys_mode(crtc_state));
 
 		if (ret)
 			return ret;
@@ -5050,6 +5050,13 @@ bool dcp_ext_color_props_supported(struct platform_device *pdev)
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
 	return !dcp_is_ext26(dcp) && !dcp_fw_compat_is_14_7(pdev);
+}
+
+bool dcp_pdev_scaling_supported(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = pdev ? platform_get_drvdata(pdev) : NULL;
+
+	return dcp_scaling_supported(dcp);
 }
 
 bool dcp_fw_compat_is_14_7(struct platform_device *pdev)
@@ -8330,6 +8337,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 		dcp_panel_read_adt(dcp);
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
+		dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	}
 
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6) {
@@ -9740,6 +9748,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		return ret;
 	dcp->fixed_connector_type = dcp_connector_type_from_dt(dev->of_node);
 	dcp->connector_type = dcp->fixed_connector_type;
+	dcp->scaling_mode = dcp_default_scaling_mode(dcp->fixed_connector_type);
 	of_property_read_u32(dev->of_node, "apple,dcp-index", &dcp->index);
 	if (of_device_is_compatible(dev->of_node, "apple,t8142-dcpext") &&
 	    (dcp->index < 1 || dcp->index > 2))
