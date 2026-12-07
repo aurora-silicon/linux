@@ -97,7 +97,7 @@ struct apple_epic_service {struct apple_dcp_afkep *ep;const struct apple_epic_se
 struct dptx_port {struct apple_epic_service *service;s64 unit;bool enabled,connected,closed;int enable_completion;};
 struct apple_dcp {
  const void *push_out_prefill;
- bool native,ext26_services_open,v27_j714s,v27_sleep_transport,dcpext;
+ bool native,ext26_services_open,v27_j714s,v27_sleep_transport,dcpext,clamshell;
  int fw_compat,index,dptx_controller_ready;
  struct {
   unsigned num_dptx_ports;

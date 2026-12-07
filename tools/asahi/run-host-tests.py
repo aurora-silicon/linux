@@ -62,6 +62,8 @@ def mutations(flag, names, base, expect=KILL):
 ASAHI_TESTS = {
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
+    'nouveau-gp10x-reclock-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req', 'drop-fbpa-fuse-mask'), out()),
     'amdgpu-vm-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-subpage-offset', 'drop-spanned-contiguity',
                                    'drop-rom-nonposted'), out()),
@@ -85,6 +87,10 @@ ASAHI_TESTS = {
                                    'drop-nonposted-fault-migrate',
                                    'drop-vm-bind-page-check',
                                    'drop-push-iomem', 'drop-acquire-iomap-np'), out()),
+    'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-hysteresis-deadband',
+                                   'drop-sensor-err-failsafe',
+                                   'drop-pmu-active-fallback'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',
@@ -417,7 +423,7 @@ ASAHI_TESTS = {
         '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
     # External s2r_ext quiesce before A500/idle and live-firmware preservation on idle refusal.
     'dcp-s2r-ext-idle-tests.py': [([], PASS)]
-        + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'skip-retry',
+        + mutations('--mutation', ('skip-quiesce', 'skip-post-a500-idle', 'retry-on-refusal',
                                      'mark-live-crashed', 'skip-idle-undo',
                                      'skip-fixed-hdmi-reconnect'), []),
     # A fixed (non-Type-C) output takes its DP AV service again after a sleep.
@@ -915,7 +921,14 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',
                                    'drop-aux-phased-guard',
-                                   'drop-asis-enoent'), []),
+                                   'drop-asis-enoent',
+                                   'noirq-hw-teardown',
+                                   'drop-wakeup-check',
+                                   'pre-commit-pwren-off',
+                                   'pwren-before-prepare-regs',
+                                   'drop-saved-committed-flag',
+                                   'bad-smc-key-base',
+                                   'restore-perst-high-while-unpowered'), []),
     'pciec-policy-tests.py': [(out(), PASS)],
     'pmgr-bus-tests.py': [([], PASS)],
     'sep-suspend-errors-tests.py': [(out(), PASS)]
@@ -979,6 +992,11 @@ ASAHI_TESTS = {
     't6030-wiring-tests.py': [(out(), PASS), (out() + ['--old-classifier', 'tb'], PASS),
                               (out() + ['--old-classifier', 'dcp'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
+    # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
+    't6041-sleep-apcie-auto-tests.py': [([], PASS),
+                                        (['--ref', '403bd959de3818734301c445d1b524a853caa348'], KILL)]
+        + mutations('--mutation', ('no-save-wake', 'no-clk-wake', 'no-clear-poll',
+                                   'wrong-order', 'wake-gp-order'), []),
     't604x-cpu-order-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-dp-tunnel-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)],
     't6050-combo-join-tests.py': [([], PASS)],
