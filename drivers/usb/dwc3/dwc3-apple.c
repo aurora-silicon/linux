@@ -1401,6 +1401,15 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		}
 		break;
 	case DWC3_APPLE_DEVICE:
+		/*
+		 * Apple's USB2 PHY does not exit USB 2.0 L1 (LPM) cleanly in
+		 * device mode: after a brief idle on an LPM-capable host root
+		 * port, the controller drops into Suspend while the host port
+		 * stays enabled and every transfer fails with -EPROTO. Disable
+		 * gadget LPM so the device does not advertise LPM in its BOS
+		 * descriptor or set DCFG.LPMCap.
+		 */
+		appledwc->dwc.usb2_gadget_lpm_disable = true;
 		ret = dwc3_gadget_init(&appledwc->dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize gadget, ret=%d\n", ret);
