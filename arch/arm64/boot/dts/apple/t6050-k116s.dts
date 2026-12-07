@@ -411,12 +411,7 @@
 /* The internal panel, handed over by the boot loader */
 #include "t6050-k114-k116-display.dtsi"
 
-&dcp {
-	/* Native panel and camera housing measured from the front panel image. */
-	apple,panel-cutout = <3472 2266 1680 18 112 56 28 28>;
-};
-
-/* The 16.2-inch 3472x2266 panel's active area, for the DPI only (the ADT carries none) */
+/* The 16.2-inch 3456x2234 panel's active area, for the DPI only (the ADT carries none) */
 &panel {
 	compatible = "apple,panel-k116", "apple,panel";
 	width-mm = <345>;
