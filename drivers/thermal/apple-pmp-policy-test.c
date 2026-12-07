@@ -2,6 +2,7 @@
 #include <kunit/test.h>
 #include <linux/soc/apple/pmp-cooling.h>
 #include <linux/soc/apple/pmp-power-policy.h>
+#include <linux/time64.h>
 #include "apple-pmp-confirm.h"
 #include "apple-pmp-hold.h"
 
@@ -367,6 +368,56 @@ static void apple_pmp_test_gated_hold(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, hold.real_valid_ns, 0ULL);
 }
 
+static void apple_pmp_test_die_idle(struct kunit *test)
+{
+	/* An idle J773g's highest GPU rail reading, and one under a light GPU load. */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_die_idle(true, 0, 43));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_die_idle(true, 0, 1630));
+	KUNIT_EXPECT_TRUE(test, apple_pmp_die_idle(true, 0, APPLE_PMP_GPU_BUSY_MW - 1));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_die_idle(true, 0, APPLE_PMP_GPU_BUSY_MW));
+	/* A failed read keeps the last rail value: it says nothing about now. */
+	KUNIT_EXPECT_TRUE(test, apple_pmp_die_idle(true, -ENODATA, 1630));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_die_idle(false, 0, 0));
+	KUNIT_EXPECT_FALSE(test, apple_pmp_die_idle(false, -ENODATA, 0));
+}
+
+/*
+ * Ten idle minutes with one reading every 14 s must cost no sensor error and
+ * stay at the slow cadence: an expired hold polls every 5 ms until the sensors
+ * read again and the guard has stepped back down.
+ */
+static void apple_pmp_test_dark_idle_rate(struct kunit *test)
+{
+	const u64 start = 10ULL * NSEC_PER_SEC, dark = 14ULL * NSEC_PER_SEC;
+	unsigned int polls = 0, errors = 0;
+	struct apple_pmp_cooling cooling;
+	struct apple_pmp_gated_hold hold;
+	u64 now = 0, real = 0;
+	bool fast = true;
+
+	apple_pmp_gated_hold_reset(&hold);
+	apple_pmp_cooling_init(&cooling);
+	while (now < start + 600ULL * NSEC_PER_SEC) {
+		bool valid = now < start || now - real >= dark;
+		long mc = valid ? 46000 : 0;
+		int ret;
+
+		now += (fast ? 5 : 100) * NSEC_PER_MSEC;
+		if (valid)
+			real = now;
+		ret = apple_pmp_gated_hold_sample(&hold, now, &mc,
+						  valid ? 0 : -ENODATA, true);
+		apple_pmp_cooling_sample(&cooling, now, mc, ret);
+		fast = apple_pmp_cooling_fast(&cooling, mc, ret);
+		if (now > start) {
+			polls++;
+			errors += ret != 0;
+		}
+	}
+	KUNIT_EXPECT_EQ(test, errors, 0U);
+	KUNIT_EXPECT_EQ(test, polls, 6000U);
+}
+
 static void apple_pmp_test_cpu_idle_tracker(struct kunit *test)
 {
 	struct apple_pmp_idle_tracker tracker;
@@ -676,6 +727,8 @@ static struct kunit_case apple_pmp_policy_cases[] = {
 	KUNIT_CASE(apple_pmp_test_shared_power_arbitration),
 	KUNIT_CASE(apple_pmp_test_gpu_attachment),
 	KUNIT_CASE(apple_pmp_test_gated_hold),
+	KUNIT_CASE(apple_pmp_test_die_idle),
+	KUNIT_CASE(apple_pmp_test_dark_idle_rate),
 	KUNIT_CASE(apple_pmp_test_cpu_idle_tracker),
 	KUNIT_CASE(apple_pmp_test_zone_notify),
 	KUNIT_CASE(apple_pmp_test_fault_disable_origin),

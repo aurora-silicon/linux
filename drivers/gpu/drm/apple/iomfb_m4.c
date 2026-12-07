@@ -50,9 +50,11 @@
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmc.h>
 #include <linux/soc/apple/pmgr-pwrstate.h>
+#include <linux/soc/apple/t8132.h>
 
 #include "afk.h"
 #include "dcp.h"
+#include "dcp-display-metadata.h"
 #include "dcp-sdr-edid.h"
 #include "dptx-service.h"
 #include "dptxep.h"
@@ -70,16 +72,41 @@
 #include "dcp-m4-frame.h"
 #include "dcp-m4-peer.h"
 #include "dcp-refresh.h"
+#include "iomfb_plane.h"
 #include "parser.h"
 #include "t8132_ext_drm.h"
 
-const struct dcp_m4_profile *dcp_m4_pf = &dcp_m4_profile_j713;
+const struct dcp_m4_abi *dcp_m4_abi = &dcp_m4_abi_26_6_2;
+const struct dcp_m4_panel *dcp_m4_panel;
 
-static const struct dcp_m4_profile *dcp_m4_machine_profile(void)
+static const struct dcp_m4_panel *dcp_m4_panel_from_dt(struct device_node *dcp_np)
 {
-	for (unsigned int i = 0; i < ARRAY_SIZE(dcp_m4_profiles); i++)
-		if (of_machine_is_compatible(dcp_m4_profiles[i]->machine))
-			return dcp_m4_profiles[i];
+	struct device_node *panel_np;
+	const struct dcp_m4_panel *panel = NULL;
+	u32 width_mm, height_mm;
+	unsigned int i;
+
+	panel_np = of_get_child_by_name(dcp_np, "panel");
+	if (panel_np) {
+		for (i = 0; i < ARRAY_SIZE(dcp_m4_panels); i++) {
+			if (of_device_is_compatible(panel_np, dcp_m4_panels[i]->compatible)) {
+				panel = dcp_m4_panels[i];
+				break;
+			}
+		}
+		of_node_put(panel_np);
+		return panel;
+	}
+
+	/*
+	 * Preserve admission for previously shipped T8132 DTBs (J715, J604)
+	 * that describe the internal panel with apple,panel-{width,height}-mm
+	 * directly on &dcp without a panel child node.
+	 */
+	if (!of_property_read_u32(dcp_np, "apple,panel-width-mm", &width_mm) &&
+	    !of_property_read_u32(dcp_np, "apple,panel-height-mm", &height_mm))
+		return dcp_m4_panel_for_dimensions(width_mm, height_mm);
+
 	return NULL;
 }
 
@@ -309,6 +336,8 @@ struct iomfb_m4 {
 	const struct drm_edid *ext_edid;
 	int ext_edid_link_gen;
 	unsigned int ext_edid_avserv_gen;
+	/* The primaries its frames carry, see iomfb_m4_ext_edid_published() */
+	u8 ext_colorspace;
 	/*
 	 * The sink generation, which a released route moves on (words received
 	 * before carry the old one and publish nothing); whether a
@@ -1751,7 +1780,7 @@ static int dcp_m4_external_callback(struct dcp_m4_runtime *r, u32 tag, bool remo
 	 * +0x5, with +0x1d set (and +0x72c, no completion data, clear). Kept for
 	 * its swap_done hook, which the shared dispatcher calls next.
 	 */
-	if (method == 590 && input_size == dcp_m4_pf->done_size) {
+	if (method == dcp_m4_abi->done_method && input_size == dcp_m4_abi->done_size) {
 		struct dcp_m4_ext_done *d = &r->ext_done;
 		u32 count = get_unaligned_le32(input + 0x19);
 
@@ -2409,6 +2438,9 @@ static int dcp_m4_runtime_swap_full(struct dcp_m4_runtime *r, bool primary,
 	if (!ret)
 		ret = dcp_m4_swap_encode_on(input, DCP_M4_SWAP_SIZE, id, primary, frame, upper,
 					    keep, brightness_change, nits, check, width, height);
+	if (!ret && ext)
+		dcp_m4_swap_set_colorspace(input, primary && frame, upper,
+					   READ_ONCE(dcp->ext_colorspace));
 	if (!ret && intent)
 		dcp_m4_swap_set_intent(input, intent, surface_id);
 	/*
@@ -2532,6 +2564,8 @@ static int dcp_m4_boot_framebuffer_check(void)
 	u32 width, height, stride;
 	int ret = -ENODEV, found = 0;
 
+	if (!dcp_m4_panel)
+		return -ENODEV;
 	for_each_compatible_node(np, NULL, "simple-framebuffer") {
 		if (!of_device_is_available(np))
 			continue;
@@ -2540,9 +2574,9 @@ static int dcp_m4_boot_framebuffer_check(void)
 		if (of_property_read_u32(np, "width", &width) ||
 		    of_property_read_u32(np, "height", &height) ||
 		    of_property_read_u32(np, "stride", &stride) ||
-		    width != dcp_m4_pf->panel_width || stride != dcp_m4_pf->boot_stride ||
-		    (height != dcp_m4_pf->panel_height &&
-		     height != dcp_m4_pf->panel_height - dcp_m4_pf->notch_rows)) {
+		    width != dcp_m4_panel->panel_width || stride != dcp_m4_panel->boot_stride ||
+		    (height != dcp_m4_panel->panel_height &&
+		     height != dcp_m4_panel->panel_height - dcp_m4_panel->notch_rows)) {
 			of_node_put(np);
 			return -EINVAL;
 		}
@@ -2577,7 +2611,7 @@ static int dcp_m4_startup(struct iomfb_m4 *dcp)
 	}
 	/* An external firmware's D451 requests are not qualified as such. */
 	dcp->memory->relaxed = dcp->external;
-	dcp->memory->page_align = !dcp->external && dcp_m4_pf->alloc_page_align;
+	dcp->memory->page_align = !dcp->external && dcp_m4_panel && dcp_m4_panel->alloc_page_align;
 	/* An external display DART counts as off until a D572(1). */
 	WRITE_ONCE(dcp->ext_dart_down, dcp->external);
 	r->properties = kzalloc(sizeof(*r->properties), GFP_KERNEL);
@@ -2610,12 +2644,19 @@ static int dcp_m4_startup(struct iomfb_m4 *dcp)
 	spin_unlock_irqrestore(&dcp->state_lock, flags);
 	/* An external DCP's callbacks may use streams 0..3. */
 	dcp->transaction.external = dcp->external;
-	/* Fresh session only: A401, then the first client open A457. */
+	/*
+	 * Fresh session only: A401, then the first client open A457.
+	 * ProMotion mini-LED panels (such as J604) load APT M3 firmware and
+	 * run >300 callbacks during A401, taking ~4.9-5.1 s — right on the
+	 * edge of the default 5 s RPC deadline. Give startup A401 15 s.
+	 */
+	r->deadline = jiffies + msecs_to_jiffies(15000);
 	ret = dcp_m4_runtime_call(r, 401, false, NULL, 0, output, sizeof(output));
+	r->deadline = 0;
 	if (!ret && get_unaligned_le32(output) != 1)
 		ret = -EPROTO;
 	if (!ret)
-		ret = dcp_m4_runtime_call(r, dcp_m4_pf->open_method, false, NULL, 0, NULL, 0);
+		ret = dcp_m4_runtime_call(r, dcp_m4_abi->open_method, false, NULL, 0, NULL, 0);
 	/* A reply may be followed by property callbacks queued for this owner. */
 	if (!ret)
 		ret = dcp_m4_runtime_drain(r, 256);
@@ -2723,10 +2764,13 @@ static int dcp_m4_initial_scanout(struct iomfb_m4 *dcp)
  */
 static int iomfb_m4_check_frame(const struct dcp_m4_frame *frame)
 {
+	u64 needed;
 	int ret;
 
-	ret = dcp_m4_direct_extent(frame->dva, frame->backing_size,
-				   (u64)frame->stride * frame->height);
+	ret = dcp_m4_frame_size(frame, &needed);
+	if (ret)
+		return ret;
+	ret = dcp_m4_direct_extent(frame->dva, frame->backing_size, needed);
 	return ret ?: dcp_m4_frame_check(frame);
 }
 
@@ -2769,14 +2813,20 @@ static void iomfb_m4_release(void *cookie)
 	iomfb_m4_put(dcp);
 }
 
-/* A UUID identifies the image; both loader version claims must agree with it. */
-static bool iomfb_m4_firmware_property(struct device_node *np, const char *name)
+/* A UUID identifies the image; both loader version claims must match a qualified ABI. */
+static const struct dcp_m4_abi *iomfb_m4_firmware_abi(struct device_node *np)
 {
-	u32 version[3];
+	u32 version[3], compat[3];
 
-	return of_property_count_u32_elems(np, name) == ARRAY_SIZE(version) &&
-	       !of_property_read_u32_array(np, name, version, ARRAY_SIZE(version)) &&
-	       version[0] == 26 && version[1] == 6 && version[2] == 2;
+	if (of_property_count_u32_elems(np, "apple,firmware-version") != ARRAY_SIZE(version) ||
+	    of_property_read_u32_array(np, "apple,firmware-version", version,
+				       ARRAY_SIZE(version)) ||
+	    of_property_count_u32_elems(np, "apple,firmware-compat") != ARRAY_SIZE(compat) ||
+	    of_property_read_u32_array(np, "apple,firmware-compat", compat,
+				       ARRAY_SIZE(compat)) ||
+	    memcmp(version, compat, sizeof(version)))
+		return NULL;
+	return dcp_m4_abi_for_version(version);
 }
 
 /*
@@ -2852,26 +2902,30 @@ int iomfb_m4_init(struct apple_dcp *owner)
 	struct device *dev = owner->dev;
 	struct iomfb_m4 *dcp;
 	struct resource *res;
-	const struct dcp_m4_profile *pf = dcp_m4_machine_profile();
-	u32 ready = 0;
+	const struct dcp_m4_abi *abi;
+	const struct dcp_m4_panel *panel = NULL;
 	unsigned int i;
 	int ret;
 	/* An external DCP the boot loader handed over: same firmware, no panel. */
 	bool external = of_device_is_compatible(dev->of_node, "apple,t8132-dcpext");
 
-	if (external &&
-	    (of_property_read_u32(dev->of_node, "apple,t8132-dcpext-firmware-ready", &ready) ||
-	     ready != 1))
+	if (external && !apple_t8132_dcpext_m4_ready(dev->of_node))
 		return dev_err_probe(dev, -ENODEV, "external DCP not handed over\n");
-	if (!pf ||
-	    (!external && !of_device_is_compatible(dev->of_node, "apple,t8132-dcp")) ||
-	    !iomfb_m4_firmware_property(dev->of_node, "apple,firmware-version") ||
-	    !iomfb_m4_firmware_property(dev->of_node, "apple,firmware-compat"))
+	if (!external && !apple_t8132_dcp_m4_ready(dev->of_node))
+		return dev_err_probe(dev, -ENODEV, "internal DCP not handed over\n");
+	abi = iomfb_m4_firmware_abi(dev->of_node);
+	if (!abi || (!external && !of_device_is_compatible(dev->of_node, "apple,t8132-dcp")))
 		return dev_err_probe(dev, -ENODEV, "unqualified firmware 26.6.2 handoff\n");
-	/* Refuse before any message, so the boot framebuffer stays. */
-	if (!external && !pf->timing)
-		return dev_err_probe(dev, -ENODEV, "no qualified %s panel timing\n", pf->name);
-	dcp_m4_pf = pf;
+	if (!external) {
+		panel = dcp_m4_panel_from_dt(dev->of_node);
+		/* Refuse before any message, so the boot framebuffer stays. */
+		if (!panel || !panel->timing)
+			return dev_err_probe(dev, -ENODEV, "no qualified %s panel timing\n",
+					     panel ? panel->name : "internal");
+	}
+	dcp_m4_abi = abi;
+	if (!external)
+		dcp_m4_panel = panel;
 	ret = dcp_m4_dart_check(dev);
 	if (ret)
 		return dev_err_probe(dev, ret, "inherited SID23 domain not qualified\n");
@@ -3528,10 +3582,10 @@ int iomfb_m4_ext_get_modes(struct apple_dcp *owner, struct drm_connector *connec
 }
 
 /*
- * The EDID the connector publishes, as native26's (dcp_edid_sdr()): this
- * scanout is 8-bpc RGB SDR, so the sink's colour capabilities, deep colour
- * and 4:2:0 timings go. The last would otherwise make the probe helper prune
- * the catalog's mode of a timing the sink lists as 4:2:0 only.
+ * The EDID the connector publishes (dcp_edid_sdr_native()): this scanout is
+ * 8-bpc RGB SDR, so the sink's colour capabilities, deep colour and 4:2:0
+ * timings go. The last would otherwise make the probe helper prune the
+ * catalog's mode of a timing the sink lists as 4:2:0 only. Its primaries stay.
  */
 static const struct drm_edid *iomfb_m4_ext_edid_sdr(const struct drm_edid *edid)
 {
@@ -3546,7 +3600,7 @@ static const struct drm_edid *iomfb_m4_ext_edid_sdr(const struct drm_edid *edid)
 	copy = kmemdup(raw, size, GFP_KERNEL);
 	if (!copy)
 		return ERR_PTR(-ENOMEM);
-	size = dcp_edid_sdr(copy, size);
+	size = dcp_edid_sdr_native(copy, size);
 	sdr = size ? drm_edid_alloc(copy, size) : ERR_PTR(-EPROTO);
 	kfree(copy);
 	return sdr ?: ERR_PTR(-ENOMEM);
@@ -3644,6 +3698,22 @@ const struct drm_edid *iomfb_m4_ext_edid(struct apple_dcp *owner)
 	mutex_unlock(&dcp->ext_modes_lock);
 	drm_edid_free(old);
 	return edid;
+}
+
+/*
+ * The firmware converts a frame from the primaries it is tagged with to the
+ * sink's, and reads an untagged frame as sRGB. A compositor draws in the gamut
+ * of the EDID the connector publishes, so a Display P3 one's frames are tagged
+ * Display P3, as the panel's are, and any other's stay untagged.
+ */
+void iomfb_m4_ext_edid_published(struct apple_dcp *owner, const struct edid *edid)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+	bool p3 = edid && dcp_edid_has_color_space(edid, dcp_color_space_lookup("display-p3"));
+
+	if (dcp && dcp->external)
+		WRITE_ONCE(dcp->ext_colorspace,
+			   p3 ? DCP_COLORSPACE_P3_D65 : DCP_COLORSPACE_UNSPECIFIED);
 }
 
 /*
@@ -4017,13 +4087,14 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	int ret;
 
 	if (!dcp || !dcp->runtime || !fb || fb->format->num_planes != 1 ||
-	    fb->offsets[0] || fb->modifier != DRM_FORMAT_MOD_LINEAR ||
+	    fb->offsets[0] || !dcp_m4_modifier_valid(fb->modifier, !dcp->external) ||
 	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
 	     fb->format->format != DRM_FORMAT_ARGB8888))
 		return -EINVAL;
-	ret = dcp_m4_direct_frame_at(&frame, dva, mapped, fb->width, fb->height,
-				     fb->pitches[0], fb->format->format == DRM_FORMAT_ARGB8888,
-				     dst_y);
+	ret = dcp_m4_direct_frame_at_mod(&frame, dva, mapped, fb->width, fb->height,
+					 fb->pitches[0],
+					 fb->format->format == DRM_FORMAT_ARGB8888,
+					 fb->modifier, dst_y);
 	if (ret)
 		return ret;
 	/* A power-down not yet started is not needed; one under way finishes first. */
@@ -4067,8 +4138,8 @@ int iomfb_m4_present_at(struct apple_dcp *owner, struct drm_framebuffer *fb,
 	dcp->active_fb = fb;
 	dcp->active_frame = frame;
 	dcp->flips++;
-	if (!dcp->external && dcp_m4_pf)
-		dcp->idle_blm_rem = dcp_m4_pf->pcc_stability_threshold;
+	if (!dcp->external && dcp_m4_panel)
+		dcp->idle_blm_rem = dcp_m4_panel->pcc_stability_threshold;
 	iomfb_m4_idle_cache_kick(dcp);
 out:
 	mutex_unlock(&dcp->lock);
@@ -4419,8 +4490,9 @@ static_assert(sizeof(struct dcp_m4_mode_info_req) == 0x7c);
  * The colour element of a timing: RGB with the SDR gamma EOTF, not virtual,
  * not unsafe for the timing, at 8 bpc if the timing lists it as needing DSC;
  * the lowest depth offered (8 bpc if there is one); at that depth one that
- * needs no DSC over one that does, then sRGB/BT.709 colorimetry and full
- * range over others, then the higher score. Never PQ or HLG.
+ * needs no DSC over one that does, then Default RGB colorimetry (the sink's
+ * native gamut) over sRGB/BT.709 over others, then full range, then the higher
+ * score. Never PQ or HLG.
  */
 struct dcp_m4_ext_pick {
 	struct dcp_color_element best;
@@ -4429,9 +4501,14 @@ struct dcp_m4_ext_pick {
 
 static unsigned int dcp_m4_ext_color_rank(const struct dcp_color_element *e)
 {
-	return (e->colorimetry == DCP_COLORIMETRY_SRGB ||
-		e->colorimetry == DCP_COLORIMETRY_BT709 ? 2 : 0) +
-	       (e->range == DCP_COLOR_YCBCR_RANGE_FULL ? 1 : 0);
+	unsigned int space = 0;
+
+	if (e->colorimetry == DCP_COLORIMETRY_RGB)
+		space = 4;
+	else if (e->colorimetry == DCP_COLORIMETRY_SRGB ||
+		 e->colorimetry == DCP_COLORIMETRY_BT709)
+		space = 2;
+	return space + (e->range == DCP_COLOR_YCBCR_RANGE_FULL ? 1 : 0);
 }
 
 static void dcp_m4_ext_pick_color(void *data, const struct dcp_color_element *e)
@@ -7235,9 +7312,10 @@ void iomfb_m4_configure_backlight(struct apple_dcp *owner)
 {
 	int ret;
 
-	if (dcp_backlight_active(owner))
+	if (!dcp_m4_panel || dcp_backlight_active(owner))
 		return;
-	ret = dcp_backlight_configure(owner, 500, false, 0, true, 120,
+	ret = dcp_backlight_configure(owner, dcp_m4_panel->brightness_max, false, 0,
+				      true, dcp_m4_panel->brightness_default,
 				      iomfb_m4_backlight_kick);
 	if (ret && ret != -EBUSY)
 		dev_err(owner->dev, "firmware 26.6.2 backlight unavailable: %d\n", ret);
@@ -7301,6 +7379,8 @@ static int iomfb_m4_status_show(struct seq_file *s, void *unused)
 			   !r->idle_unavailable && READ_ONCE(idle_cache_ms), r->idle_state,
 			   r->idle_fences, r->idle_registered, r->idle_entries,
 			   dcp->idle_blm_swaps);
+	if (!dcp->external)
+		seq_printf(s, "interchange active=%u\n", dcp->active_frame.interchange);
 	mutex_unlock(&dcp->lock);
 	return 0;
 }

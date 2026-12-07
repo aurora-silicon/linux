@@ -99,6 +99,26 @@ nvkm_volt_set_uv(struct nvkm_volt *volt, u32 uv, int condition)
 	return 0;
 }
 
+bool
+nvkm_volt_can_set(struct nvkm_volt *volt)
+{
+	if (!volt || !volt->func)
+		return false;
+	if (volt->func->can_set)
+		return volt->func->can_set(volt);
+	return !!(volt->func->volt_set || volt->func->vid_set);
+}
+
+u32
+nvkm_volt_max_uv(struct nvkm_volt *volt, int temp_c)
+{
+	if (!volt)
+		return 0;
+	if (volt->func && volt->func->max_uv_get)
+		return volt->func->max_uv_get(volt, temp_c);
+	return volt->max_uv;
+}
+
 int
 nvkm_volt_map_min(struct nvkm_volt *volt, u8 id)
 {
@@ -287,6 +307,17 @@ nvkm_volt_oneinit(struct nvkm_subdev *subdev)
 	return 0;
 }
 
+static int
+nvkm_volt_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
+{
+	struct nvkm_volt *volt = nvkm_volt(subdev);
+
+	if (volt->func->fini)
+		return volt->func->fini(volt, suspend != NVKM_POWEROFF);
+
+	return 0;
+}
+
 static void *
 nvkm_volt_dtor(struct nvkm_subdev *subdev)
 {
@@ -297,6 +328,7 @@ static const struct nvkm_subdev_func
 nvkm_volt = {
 	.dtor = nvkm_volt_dtor,
 	.init = nvkm_volt_init,
+	.fini = nvkm_volt_fini,
 	.oneinit = nvkm_volt_oneinit,
 };
 
