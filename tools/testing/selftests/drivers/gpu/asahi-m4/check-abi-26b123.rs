@@ -23,6 +23,16 @@ mod board {
     #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/board/data.rs"]
     pub mod data;
 }
+mod g17 {
+    pub mod telemetry {
+        #[derive(Clone, Copy)]
+        pub struct Protocol;
+        impl Protocol {
+            pub const NONE: Self = Self;
+            pub const PSTATE_8MS: Self = Self;
+        }
+    }
+}
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/hw.rs"]
 mod backend_hw;
 #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/fw/mod.rs"]

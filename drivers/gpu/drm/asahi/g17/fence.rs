@@ -226,7 +226,28 @@ pub(super) unsafe fn exported_source_raw(raw: *mut bindings::dma_fence) -> Optio
         .cloned()
 }
 
-/// Immutable cross-QID kick metadata published once a compute source is committed in firmware.
+/// Why the leaf fence `raw` is no firmware source: another driver's fence, or a submission of
+/// this driver that recorded its reason ([`Submission::set_refusal`]). Diagnostics only.
+///
+/// # Safety
+///
+/// As for [`exported_source_raw`].
+pub(super) unsafe fn exported_refusal_raw(raw: *mut bindings::dma_fence) -> super::sync_input::Refusal {
+    let expected = EXPORT_OPS.load(Ordering::Acquire);
+    // SAFETY: The caller owns a live fence reference; no cast precedes the exact vtable check.
+    if expected == 0 || unsafe { (*raw).ops as usize } != expected {
+        return super::sync_input::Refusal::Foreign;
+    }
+    // SAFETY: As in `exported_source_raw`: the registered operations identify the payload.
+    let object = unsafe { &*(raw as *const FenceObject<ExportFence>) };
+    object
+        .source
+        .as_ref()
+        .map_or(super::sync_input::Refusal::Foreign, |source| source.refusal())
+}
+
+/// Immutable cross-QID kick metadata published once a compute or render source is committed in
+/// firmware.
 /// Consumers on the same VM read this without acquiring the global device mutex.
 #[derive(Clone)]
 pub(crate) struct PublishedSource {
@@ -236,12 +257,31 @@ pub(crate) struct PublishedSource {
     pub(crate) stamp_va: u64,
     pub(crate) execution_share: u64,
     pub(crate) readers: Arc<core::sync::atomic::AtomicU32>,
+    /// The source is a render: `dependency` names its fragment kick on a render pair.
+    pub(crate) render: bool,
 }
 
 struct State {
     work: Option<Arc<WorkStateLease>>,
     ready: Option<Fence>,
+    /// Latest scheduled (publication) fence for compute commands of a multi-command firmware
+    /// source; single-command sources keep their ready fence in `ready`.
+    ready_compute: Option<Fence>,
     published: Option<PublishedSource>,
+    /// Per-QID latest published sources for multi-command firmware sources once all
+    /// `source_members` have published in `published_multi_epoch`.
+    published_multi: KVec<PublishedSource>,
+    published_multi_epoch: u64,
+    published_multi_count: u8,
+    /// Ordered host publications of member commands chained behind earlier timestamp writers on
+    /// the producer queue. Cleared once every entry leaves pending (`upstream_released`).
+    pending_pubs: KVec<Arc<super::completion::Publication>>,
+    /// The completion fences of the host timestamp writers those publications wait for (their
+    /// commands' inherited timestamp waits), cleared with `pending_pubs`. A query-reading
+    /// consumer that converts this source while it is still pending waits for these on the
+    /// host, never for the source's own completion.
+    pending_timestamp_waits: KVec<Fence>,
+    released: bool,
 }
 
 // One Member per parsed command, plus the enqueue guard. Exported references
@@ -260,13 +300,39 @@ pub(crate) struct Submission {
     /// Live Member objects, plus the enqueue guard, independently of signalling.
     owners: AtomicU8,
     firmware_source: bool,
-    /// Set under the device mutex when the only member's successful retirement
+    /// Total commands in a firmware source (`0` when `!firmware_source`, `1..=64` when eligible).
+    source_members: u8,
+    /// Whether this submission contains at least one render command.
+    has_render: bool,
+    /// Immutable `Context::execution_share_id()` of the producing queue (`0` when unshared).
+    execution_share: u64,
+    /// Members not yet cleanly retired under the device mutex; `retired` becomes true only when
+    /// this drops to zero so a consumer never skips a still-running sibling member.
+    unretired: AtomicU8,
+    /// Set once every command in the ioctl has been enqueued and recorded its `ready` fence(s);
+    /// single-command sources set this immediately.
+    enqueued: AtomicBool,
+    /// True while any member command may still sit behind an unfinished predecessor host
+    /// timestamp publication (`state.pending_pubs`). Cleared monotonically once all predecessors
+    /// release cleanly (`upstream_released`), so subsequent consumers convert without locking.
+    pending_pub: AtomicBool,
+    /// Set once `mark_enqueued()` has attached every member's `Ordered(Publication)`; while
+    /// false alongside `pending_pub == true`, `has_pending_publication()` conservatively returns
+    /// true.
+    pubs_attached: AtomicBool,
+    /// Set under the device mutex when the last member's successful retirement
     /// is queued, before its fence is signalled off-lock: a consumer published
     /// in between needs no wait on it.
     retired: AtomicBool,
-    /// Non-zero encoded recovery epoch (`epoch.wrapping_add(1)`) while `state.published` holds a
-    /// live `PublishedSource` snapshot, or `0` when unpublished.
+    /// Non-zero encoded recovery epoch (`epoch.wrapping_add(1)`) while `state.published` (single)
+    /// or `state.published_multi` (multi-member, complete) holds a live snapshot, or `0` when
+    /// unpublished.
     published_epoch: AtomicU64,
+    /// Set while `state.published_multi` holds any recorded member snapshot before or after
+    /// `published_epoch` flips non-zero, so `clear_published()` avoids locking when empty.
+    multi_published_any: AtomicBool,
+    /// Whether the live single-command `PublishedSource` snapshot belongs to a render pair.
+    published_render: AtomicBool,
     /// Packed `(qid << 56) | published_seq` written before `published_epoch` (Release), so
     /// `Backend::input_sources()` can collapse same-QID firmware wait barriers without locking
     /// `state` while retaining earlier submissions for error checking in `Sources::check()`.
@@ -274,6 +340,9 @@ pub(crate) struct Submission {
     /// Set atomically when a firmware kick depends on this source so replay/retirement
     /// observes consumers without scanning producer queues under the device mutex.
     firmware_consumer: AtomicBool,
+    /// Why this submission is not a firmware source ([`super::sync_input::Refusal`]), set
+    /// before its fence is exported; meaningless for a source.
+    refusal: AtomicU8,
 }
 
 impl Submission {
@@ -290,17 +359,38 @@ impl Submission {
     }
     fn with_work(work: Option<Arc<WorkStateLease>>, firmware_source: bool) -> Result<Arc<Self>> {
         let vm_status = work.as_ref().map(|work| work.status().clone());
-        Self::with_work_and_status(work, vm_status, firmware_source)
+        Self::with_work_and_status(work, vm_status, u8::from(firmware_source), false, 0, false)
     }
     fn with_work_and_status(
         work: Option<Arc<WorkStateLease>>,
         vm_status: Option<Arc<super::status::VmStatus>>,
-        firmware_source: bool,
+        source_members: u8,
+        has_render: bool,
+        execution_share: u64,
+        initial_pending_pub: bool,
     ) -> Result<Arc<Self>> {
+        let firmware_source = source_members != 0;
+        let initial_unretired = source_members;
+        let initial_enqueued = source_members <= 1;
+        let pending_pub = firmware_source && initial_pending_pub;
+        // pin_init! rebinds each initialized field name to the field itself, so nothing after
+        // `pending_pub:` below may read the local of that name.
+        let attached = !pending_pub;
         Arc::pin_init(
             pin_init!(Self {
                 state <- new_mutex!(
-                    State { work, ready: None, published: None },
+                    State {
+                        work,
+                        ready: None,
+                        ready_compute: None,
+                        published: None,
+                        published_multi: KVec::new(),
+                        published_multi_epoch: 0,
+                        published_multi_count: 0,
+                        pending_pubs: KVec::new(),
+                        pending_timestamp_waits: KVec::new(),
+                        released: false,
+                    },
                     "G17 submission work state"
                 ),
                 vm_status,
@@ -308,13 +398,162 @@ impl Submission {
                 error: AtomicI32::new(0),
                 owners: AtomicU8::new(1),
                 firmware_source,
+                source_members,
+                has_render,
+                execution_share,
+                unretired: AtomicU8::new(initial_unretired),
+                enqueued: AtomicBool::new(initial_enqueued),
+                pending_pub: AtomicBool::new(pending_pub),
+                pubs_attached: AtomicBool::new(attached),
                 retired: AtomicBool::new(false),
                 published_epoch: AtomicU64::new(0),
+                multi_published_any: AtomicBool::new(false),
+                published_render: AtomicBool::new(false),
                 published_order: AtomicU64::new(0),
                 firmware_consumer: AtomicBool::new(false),
+                refusal: AtomicU8::new(super::sync_input::Refusal::ProducerMulti.to_u8()),
             }),
             GFP_KERNEL,
         )
+    }
+    /// Whether a consumer with `consumer_share` may wait for this submission's render members in
+    /// firmware: pure-compute sources enforce cross-context visibility directly, while render
+    /// fragment kicks require producer and consumer to share one UAT execution context
+    /// (`same_execution`).
+    pub(super) fn render_execution_compatible(&self, consumer_share: u64) -> bool {
+        !self.has_render || (self.execution_share != 0 && self.execution_share == consumer_share)
+    }
+    /// Whether producer and consumer share the same non-zero UAT execution context.
+    pub(super) fn shares_execution(&self, consumer_share: u64) -> bool {
+        self.execution_share != 0 && self.execution_share == consumer_share
+    }
+    /// Total command members covered by this firmware source (`0` when ineligible).
+    pub(super) fn source_members(&self) -> u8 {
+        self.source_members
+    }
+    /// Whether this firmware source spans more than one command.
+    pub(super) fn is_multi_member(&self) -> bool {
+        self.source_members > 1
+    }
+    /// Members of this firmware source not yet cleanly retired.
+    pub(super) fn unretired_members(&self) -> u8 {
+        self.unretired.load(Ordering::Acquire)
+    }
+    /// Whether the live single-command published snapshot came from a render pair.
+    pub(super) fn is_published_render(&self) -> bool {
+        self.published_render.load(Ordering::Relaxed)
+    }
+    /// Attaches an ordered host publication of a member command chained behind an earlier
+    /// timestamp writer on the producer queue, before `mark_enqueued()` makes it visible, with
+    /// the completion fences of the host timestamp writers it inherits (`timestamp_waits`).
+    pub(super) fn add_pending_publication(
+        &self,
+        publication: Arc<super::completion::Publication>,
+        timestamp_waits: &[Fence],
+    ) -> Result {
+        if !self.firmware_source {
+            return Ok(());
+        }
+        let mut state = self.state.lock();
+        if !state.released {
+            state.pending_pubs.reserve(1, GFP_KERNEL)?;
+            state.pending_timestamp_waits.reserve(timestamp_waits.len(), GFP_KERNEL)?;
+            for fence in timestamp_waits {
+                if !state.pending_timestamp_waits.iter().any(|known| known.raw() == fence.raw()) {
+                    state
+                        .pending_timestamp_waits
+                        .push_within_capacity(fence.clone())
+                        .map_err(|_| ENOMEM)?;
+                }
+            }
+            state.pending_pubs.push_within_capacity(publication).map_err(|_| ENOMEM)?;
+            self.pending_pub.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    /// Stage C2 of the cross-queue `ProducerPending` lift: the still-pending member publications
+    /// of this source, for a consumer on another queue to chain its own publication behind
+    /// (`links`), and the completion fences of the host timestamp writers they wait for
+    /// (`timestamp_waits`, unfiltered: the caller drops those already signalled without error).
+    ///
+    /// Returns `Ok(false)` once nothing is pending any more (clearing the state monotonically,
+    /// as [`Self::has_pending_publication`] does) and `Err(EBUSY)` while enqueue may still be
+    /// attaching publications, so the caller keeps its host wait. Only atomics of the
+    /// publications are read under this submission's lock; no other lock is taken.
+    pub(super) fn pending_publication_links(
+        &self,
+        links: &mut KVec<Arc<super::completion::Publication>>,
+        timestamp_waits: &mut KVec<Fence>,
+    ) -> Result<bool> {
+        if !self.pending_pub.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !self.pubs_attached.load(Ordering::Acquire) {
+            return Err(EBUSY);
+        }
+        let state = self.state.lock();
+        if !state.pending_pubs.iter().any(|p| p.pending_without_probe()) {
+            drop(state);
+            // A failure can start after the phase sample. Leave that source on its host fence
+            // instead of returning a successful conversion without a link.
+            return if self.has_pending_publication() { Err(EBUSY) } else { Ok(false) };
+        }
+        links.reserve(state.pending_pubs.len(), GFP_KERNEL)?;
+        timestamp_waits.reserve(state.pending_timestamp_waits.len(), GFP_KERNEL)?;
+        for publication in state.pending_pubs.iter().filter(|p| p.pending_without_probe()) {
+            if !links.iter().any(|known| Arc::ptr_eq(known, publication)) {
+                links.push_within_capacity(publication.clone()).map_err(|_| ENOMEM)?;
+            }
+        }
+        for fence in state.pending_timestamp_waits.iter() {
+            if !timestamp_waits.iter().any(|known| known.raw() == fence.raw()) {
+                timestamp_waits.push_within_capacity(fence.clone()).map_err(|_| ENOMEM)?;
+            }
+        }
+        Ok(true)
+    }
+    /// Whether any member command of this firmware source still sits behind an unfinished
+    /// predecessor host timestamp publication. Dynamically re-checks attached `Publication`s and
+    /// clears them monotonically once all predecessors settle cleanly (`upstream_released`), so
+    /// subsequent consumers convert without locking. Failed predecessors never clear `pending`,
+    /// preserving refusal and error propagation.
+    pub(super) fn has_pending_publication(&self) -> bool {
+        if !self.pending_pub.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.pubs_attached.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut state = self.state.lock();
+        if state.pending_pubs.iter().any(|p| p.pending_without_probe()) {
+            return true;
+        }
+        state.pending_pubs.clear();
+        state.pending_timestamp_waits.clear();
+        self.pending_pub.store(false, Ordering::Release);
+        false
+    }
+    /// Marks all commands of this submission enqueued so consumers may read `ready_fences()`
+    /// and dynamically evaluate `has_pending_publication()`.
+    pub(super) fn mark_enqueued(&self) {
+        if self.pending_pub.load(Ordering::Acquire) {
+            let mut state = self.state.lock();
+            if state.pending_pubs.iter().all(|p| !p.pending_without_probe()) {
+                state.pending_pubs.clear();
+                state.pending_timestamp_waits.clear();
+                self.pending_pub.store(false, Ordering::Release);
+            }
+        }
+        self.pubs_attached.store(true, Ordering::Release);
+        self.enqueued.store(true, Ordering::Release);
+    }
+    /// Records why this submission is not a firmware source, before its fence is exported.
+    pub(super) fn set_refusal(&self, refusal: super::sync_input::Refusal) {
+        self.refusal.store(refusal.to_u8(), Ordering::Relaxed);
+    }
+    /// Why this submission is not a firmware source.
+    pub(super) fn refusal(&self) -> super::sync_input::Refusal {
+        super::sync_input::Refusal::from_u8(self.refusal.load(Ordering::Relaxed))
     }
     pub(super) fn source_status(&self) -> Result<bool> {
         let complete =
@@ -330,34 +569,129 @@ impl Submission {
             .as_ref()
             .is_some_and(|vm| Arc::ptr_eq(vm, status))
     }
-    pub(super) fn ready(&self) -> Option<Fence> {
-        self.state.lock().ready.clone()
+    /// All scheduled (publication) fences covering this source's non-inline engines, once the
+    /// whole submission has finished enqueueing (`enqueued == true`). Returns `None` while
+    /// enqueue is still in progress or when no non-inline ready fence was recorded.
+    pub(super) fn ready_fences(&self) -> Option<[Option<Fence>; 2]> {
+        if !self.firmware_source || !self.enqueued.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self.state.lock();
+        let pair = [state.ready.clone(), state.ready_compute.clone()];
+        if pair[0].is_none() && pair[1].is_none() {
+            return None;
+        }
+        Some(pair)
     }
     pub(super) fn set_published(&self, source: PublishedSource) {
         if !self.firmware_source {
             return;
         }
+        if self.is_multi_member() {
+            self.set_published_multi(source);
+            return;
+        }
         let tag = Self::encode_epoch(source.epoch);
         let order = Self::encode_order(source.dependency.qid(), source.published);
+        let render = source.render;
         let mut state = self.state.lock();
         if state.work.is_some()
+            && !state.released
             && self.error.load(Ordering::Acquire) == 0
             && !self.retired.load(Ordering::Acquire)
         {
             state.published = Some(source);
+            self.published_render.store(render, Ordering::Relaxed);
             self.published_order.store(order, Ordering::Relaxed);
+            self.published_epoch.store(tag, Ordering::Release);
+        }
+    }
+    fn set_published_multi(&self, source: PublishedSource) {
+        let tag = Self::encode_epoch(source.epoch);
+        if tag == 0 {
+            return;
+        }
+        let mut state = self.state.lock();
+        if (state.work.is_none() && self.vm_status.is_none())
+            || state.released
+            || self.error.load(Ordering::Acquire) != 0
+            || self.retired.load(Ordering::Acquire)
+            || self.unretired.load(Ordering::Acquire) != self.source_members
+        {
+            return;
+        }
+        if state.published_multi_epoch != source.epoch {
+            self.published_epoch.store(0, Ordering::Release);
+            state.published_multi.clear();
+            state.published_multi_count = 0;
+            state.published_multi_epoch = source.epoch;
+        }
+        let qid = source.dependency.qid();
+        if let Some(existing) = state
+            .published_multi
+            .iter_mut()
+            .find(|entry| entry.dependency.qid() == qid)
+        {
+            let newer_ts = source
+                .dependency
+                .timestamp()
+                .is_later_than(existing.dependency.timestamp());
+            let older_ts = existing
+                .dependency
+                .timestamp()
+                .is_later_than(source.dependency.timestamp());
+            if newer_ts || (!older_ts && source.published > existing.published) {
+                *existing = source;
+            }
+        } else if state.published_multi.push(source, GFP_KERNEL).is_err() {
+            self.published_epoch.store(0, Ordering::Release);
+            return;
+        }
+        self.multi_published_any.store(true, Ordering::Release);
+        state.published_multi_count = state.published_multi_count.saturating_add(1);
+        if state.published_multi_count >= self.source_members {
+            if state.published_multi.len() == 1 {
+                if let Some(only) = state.published_multi.iter().next() {
+                    let order = Self::encode_order(only.dependency.qid(), only.published);
+                    self.published_render.store(only.render, Ordering::Relaxed);
+                    self.published_order.store(order, Ordering::Relaxed);
+                }
+            } else {
+                self.published_render
+                    .store(self.has_render, Ordering::Relaxed);
+                self.published_order.store(0, Ordering::Relaxed);
+            }
             self.published_epoch.store(tag, Ordering::Release);
         }
     }
     pub(super) fn clear_published(&self) {
         if self.published_epoch.swap(0, Ordering::AcqRel) == 0 {
+            if self.is_multi_member() && self.multi_published_any.swap(false, Ordering::AcqRel) {
+                let old_multi = {
+                    let mut state = self.state.lock();
+                    state.published_multi_count = 0;
+                    state.published_multi_epoch = 0;
+                    core::mem::take(&mut state.published_multi)
+                };
+                drop(old_multi);
+            }
             return;
         }
-        let old = self.state.lock().published.take();
+        self.multi_published_any.store(false, Ordering::Release);
+        let (old, old_multi) = {
+            let mut state = self.state.lock();
+            state.published_multi_count = 0;
+            state.published_multi_epoch = 0;
+            (
+                state.published.take(),
+                core::mem::take(&mut state.published_multi),
+            )
+        };
         drop(old);
+        drop(old_multi);
     }
     pub(super) fn published_source(&self, epoch: u64) -> Option<PublishedSource> {
-        if !self.has_published_epoch(epoch) {
+        if self.is_multi_member() || !self.has_published_epoch(epoch) {
             return None;
         }
         let state = self.state.lock();
@@ -366,6 +700,38 @@ impl Submission {
             .as_ref()
             .filter(|source| source.epoch == epoch)
             .cloned()
+    }
+    /// Copies the complete per-QID snapshot of a multi-command firmware source published in `epoch`
+    /// into `out`. Returns `false` when incomplete, retired, errored, or epoch-mismatched so
+    /// callers fall back to scanning active queues under the device mutex.
+    pub(super) fn published_sources(&self, epoch: u64, out: &mut KVec<PublishedSource>) -> bool {
+        out.clear();
+        if !self.has_published_epoch(epoch) {
+            return false;
+        }
+        let state = self.state.lock();
+        if !self.is_multi_member() {
+            let Some(source) = state.published.as_ref().filter(|s| s.epoch == epoch) else {
+                return false;
+            };
+            return out.push(source.clone(), GFP_KERNEL).is_ok();
+        }
+        if state.published_multi_epoch != epoch
+            || state.published_multi_count < self.source_members
+            || state.published_multi.is_empty()
+        {
+            return false;
+        }
+        if out.reserve(state.published_multi.len(), GFP_KERNEL).is_err() {
+            return false;
+        }
+        for source in state.published_multi.iter() {
+            if out.push_within_capacity(source.clone()).is_err() {
+                out.clear();
+                return false;
+            }
+        }
+        true
     }
     pub(super) fn has_published_epoch(&self, epoch: u64) -> bool {
         let tag = Self::encode_epoch(epoch);
@@ -410,13 +776,17 @@ impl Submission {
     pub(super) fn has_firmware_consumer(&self) -> bool {
         self.firmware_consumer.load(Ordering::Acquire)
     }
-    fn set_ready(&self, ready: Fence) {
+    fn set_ready(&self, compute: bool, ready: Fence) {
         if !self.firmware_source {
             return;
         }
         let mut state = self.state.lock();
-        if state.work.is_some() && state.ready.is_none() {
-            state.ready = Some(ready);
+        if !state.released {
+            if compute && self.is_multi_member() {
+                state.ready_compute = Some(ready);
+            } else {
+                state.ready = Some(ready);
+            }
         }
     }
     fn note_error(&self, error: Error) -> bool {
@@ -427,9 +797,21 @@ impl Submission {
     }
     fn release_state(&self) {
         self.published_epoch.store(0, Ordering::Release);
+        self.multi_published_any.store(false, Ordering::Release);
         let old = {
             let mut state = self.state.lock();
-            (state.work.take(), state.ready.take(), state.published.take())
+            state.released = true;
+            state.published_multi_count = 0;
+            state.published_multi_epoch = 0;
+            (
+                state.work.take(),
+                state.ready.take(),
+                state.ready_compute.take(),
+                state.published.take(),
+                core::mem::take(&mut state.published_multi),
+                core::mem::take(&mut state.pending_pubs),
+                core::mem::take(&mut state.pending_timestamp_waits),
+            )
         };
         drop(old);
     }
@@ -517,6 +899,24 @@ impl ChunkWork {
 #[derive(Clone)]
 pub(crate) struct Aggregate(UserFence<ExportFence>);
 impl Aggregate {
+    /// Records why this ioctl's output fence is no firmware source (see
+    /// [`super::sync_input::source_eligibility`]), before enqueue makes it reachable.
+    pub(crate) fn note_source_refusal(&self, refusal: super::sync_input::Refusal) {
+        self.source().set_refusal(refusal);
+    }
+    /// Attaches a member command's ordered host publication for dynamic `ProducerPending` checks,
+    /// with the completion fences of the host timestamp writers it inherits.
+    pub(crate) fn add_pending_publication(
+        &self,
+        publication: Arc<super::completion::Publication>,
+        timestamp_waits: &[Fence],
+    ) -> Result {
+        self.source().add_pending_publication(publication, timestamp_waits)
+    }
+    /// Marks every command in this submission enqueued so consumers may read its `ready_fences()`.
+    pub(crate) fn mark_source_enqueued(&self) {
+        self.source().mark_enqueued();
+    }
     fn source(&self) -> &Arc<Submission> {
         // Only Outputs::publish constructs Aggregate, after setting the payload.
         self.0
@@ -541,6 +941,7 @@ impl Aggregate {
             aggregate: self.clone(),
             work,
             complete: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         }
     }
     fn finish_enqueue(&self, result: Result) {
@@ -567,6 +968,7 @@ pub(crate) struct Member {
     aggregate: Aggregate,
     work: Option<Arc<ChunkWork>>,
     complete: AtomicBool,
+    retired: AtomicBool,
 }
 impl Member {
     pub(super) fn needs_source_ready(&self) -> bool {
@@ -587,17 +989,23 @@ impl Member {
     pub(super) fn is_source(&self, source: &Arc<Submission>) -> bool {
         self.aggregate.source().firmware_source && Arc::ptr_eq(self.aggregate.source(), source)
     }
-    pub(super) fn set_source_ready(&self, ready: Fence) {
-        self.aggregate.source().set_ready(ready);
+    pub(super) fn set_source_ready(&self, compute: bool, ready: Fence) {
+        self.aggregate.source().set_ready(compute, ready);
     }
     pub(super) fn note_error(&self, error: Error) -> bool {
         self.aggregate.source().note_error(error)
     }
     pub(super) fn note_retired(&self) {
         let source = self.aggregate.source();
-        if source.firmware_source {
-            source.retired.store(true, Ordering::Release);
-            source.clear_published();
+        if source.firmware_source && !self.retired.swap(true, Ordering::AcqRel) {
+            if source.unretired.fetch_sub(1, Ordering::AcqRel) == 1 {
+                source.retired.store(true, Ordering::Release);
+                source.clear_published();
+            } else if source.is_multi_member() {
+                // Drop the multi-QID snapshot once any member retires so a consumer never
+                // takes a reader loan on a queue that may now be released.
+                source.clear_published();
+            }
         }
     }
     pub(super) fn note_published(&self, published: PublishedSource) {
@@ -739,7 +1147,7 @@ mod tests {
     #[test]
     fn published_export_coalesce_key_tracks_epoch_qid_and_invalidation() {
         use crate::g17::fw::kick::{KickDependency, KickTimestamp};
-        use crate::g17::sync_input::{coalesce_source, Coalesce, Source, Sources};
+        use crate::g17::sync_input::{coalesce_source, Chain, Coalesce, Source, Sources};
 
         let contexts = contexts();
         let a = aggregate(&contexts);
@@ -765,6 +1173,7 @@ mod tests {
                 stamp_va: 0x1000,
                 execution_share: 1,
                 readers: readers.clone(),
+                render: false,
             });
             sub.published_order.store(order, Ordering::Relaxed);
             sub.published_epoch.store(tag, Ordering::Release);
@@ -812,7 +1221,7 @@ mod tests {
             assert!(wait_sources.iter().any(|s| Arc::ptr_eq(&s.submission, c.source())));
             assert_eq!(coalesced_errors.len(), 1);
             assert!(Arc::ptr_eq(&coalesced_errors[0], a.source()));
-            Sources::new(KVec::new(), wait_sources, coalesced_errors, KVec::new()).unwrap()
+            Sources::new(KVec::new(), wait_sources, coalesced_errors, KVec::new(), Chain::new()).unwrap()
         };
         let consumer_fwd = build_sources([&a, &b, &c]);
         let consumer_rev = build_sources([&b, &a, &c]);
@@ -994,6 +1403,8 @@ mod tests {
         let mut restart_outputs = Outputs::new(&contexts, restart_syncs, 0, &allocation_failure)?;
         let aggregate = restart_outputs.publish_with(None, false, false)?;
         let member = aggregate.member();
+        // Queue::submit() installs the outputs once the first command is queued.
+        restart_outputs.install();
         let point2 = syncobj.fence_get().unwrap().chain_find_seqno(2)?.unwrap();
         assert_eq!(super::super::job::fence_status(&point2), 0);
         // SAFETY: `point2` owns a live dma_fence reference for this zero-timeout poll.
@@ -1071,7 +1482,8 @@ mod tests {
         let s1 = independent(&contexts)?;
         let items1 = [cumulative_item(anchor.clone(), 1), binary_item(out.clone())];
         let mut b1 = super::super::sync_output::SignalBundle::new(&items1, 0)?;
-        b1.publish(&Fence::from_fence(&s1), true)?;
+        b1.prepare(&Fence::from_fence(&s1), true)?;
+        b1.commit();
         let scope1 = out.fence_get().unwrap();
         // SAFETY: `scope1` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope1.raw()) });
@@ -1085,7 +1497,8 @@ mod tests {
         let s2 = independent(&contexts)?;
         let items2 = [cumulative_item(anchor.clone(), 2), binary_item(out.clone())];
         let mut b2 = super::super::sync_output::SignalBundle::new(&items2, 0)?;
-        b2.publish(&Fence::from_fence(&s2), true)?;
+        b2.prepare(&Fence::from_fence(&s2), true)?;
+        b2.commit();
         let scope2 = out.fence_get().unwrap();
         // SAFETY: `scope2` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope2.raw()) });
@@ -1109,7 +1522,8 @@ mod tests {
         let s3 = independent(&contexts)?;
         let items3 = [cumulative_item(anchor.clone(), 3), binary_item(out.clone())];
         let mut b3 = super::super::sync_output::SignalBundle::new(&items3, 0)?;
-        b3.publish(&Fence::from_fence(&s3), true)?;
+        b3.prepare(&Fence::from_fence(&s3), true)?;
+        b3.commit();
         let scope3 = out.fence_get().unwrap();
         // SAFETY: `scope3` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_is_scope(scope3.raw()) });
@@ -1150,7 +1564,8 @@ mod tests {
         let s1 = independent(&contexts)?;
         let items1 = [cumulative_item(anchor.clone(), 1), binary_item(out.clone())];
         let mut b1 = super::super::sync_output::SignalBundle::new(&items1, 0)?;
-        b1.publish(&Fence::from_fence(&s1), true)?;
+        b1.prepare(&Fence::from_fence(&s1), true)?;
+        b1.commit();
         let chain1 = anchor.fence_get().unwrap();
         let scope1 = out.fence_get().unwrap();
         // SAFETY: `chain1` owns a live dma_fence reference.
@@ -1162,7 +1577,8 @@ mod tests {
         let s2 = independent(&contexts)?;
         let items2 = [cumulative_item(anchor.clone(), 2), binary_item(out.clone())];
         let mut b2 = super::super::sync_output::SignalBundle::new(&items2, 0)?;
-        b2.publish(&Fence::from_fence(&s2), true)?;
+        b2.prepare(&Fence::from_fence(&s2), true)?;
+        b2.commit();
         let chain2 = anchor.fence_get().unwrap();
         let scope2 = out.fence_get().unwrap();
         // SAFETY: `chain2` owns a live dma_fence reference.
@@ -1192,7 +1608,8 @@ mod tests {
         let s4 = independent(&contexts)?;
         let items4 = [cumulative_item(stub_anchor.clone(), 1), binary_item(stub_out.clone())];
         let mut b4 = super::super::sync_output::SignalBundle::new(&items4, 0)?;
-        b4.publish(&Fence::from_fence(&s4), true)?;
+        b4.prepare(&Fence::from_fence(&s4), true)?;
+        b4.commit();
         let stub_chain1 = stub_anchor.fence_get().unwrap();
         let stub_scope1 = stub_out.fence_get().unwrap();
         // SAFETY: `stub_chain1` owns a live dma_fence reference.
@@ -1203,7 +1620,8 @@ mod tests {
         let s5 = independent(&contexts)?;
         let items5 = [cumulative_item(stub_anchor.clone(), 2), binary_item(stub_out.clone())];
         let mut b5 = super::super::sync_output::SignalBundle::new(&items5, 0)?;
-        b5.publish(&Fence::from_fence(&s5), true)?;
+        b5.prepare(&Fence::from_fence(&s5), true)?;
+        b5.commit();
         let stub_chain2 = stub_anchor.fence_get().unwrap();
         let stub_scope2 = stub_out.fence_get().unwrap();
         // SAFETY: `stub_chain2` owns a live dma_fence reference.
@@ -1230,7 +1648,8 @@ mod tests {
         let s3 = independent(&contexts)?;
         let items3 = [cumulative_item(foreign_anchor.clone(), 2)];
         let mut b3 = super::super::sync_output::SignalBundle::new(&items3, 0)?;
-        b3.publish(&Fence::from_fence(&s3), true)?;
+        b3.prepare(&Fence::from_fence(&s3), true)?;
+        b3.commit();
         let foreign_chain = foreign_anchor.fence_get().unwrap();
         // SAFETY: `foreign_chain` owns a live dma_fence reference.
         assert!(unsafe { asahi_g17_scope_for_chain(foreign_chain.raw()) }.is_null());
@@ -1264,12 +1683,14 @@ mod tests {
         let s1 = independent(&contexts)?;
         let items1 = [cumulative_item(anchor.clone(), 1)];
         let mut b1 = super::super::sync_output::SignalBundle::new(&items1, 0)?;
-        b1.publish(&Fence::from_fence(&s1), true)?;
+        b1.prepare(&Fence::from_fence(&s1), true)?;
+        b1.commit();
 
         let s2 = independent(&contexts)?;
         let items2 = [cumulative_item(anchor.clone(), 2)];
         let mut b2 = super::super::sync_output::SignalBundle::new(&items2, 0)?;
-        b2.publish(&Fence::from_fence(&s2), true)?;
+        b2.prepare(&Fence::from_fence(&s2), true)?;
+        b2.commit();
         let chain2 = anchor.fence_get().unwrap();
 
         // Step 3 & 4: fork `chain2` onto `other` (point-0 transfer) and insert
@@ -1296,7 +1717,8 @@ mod tests {
             binary_item(out.clone()),
         ];
         let mut b3 = super::super::sync_output::SignalBundle::new(&items3, 0)?;
-        b3.publish(&Fence::from_fence(&s3), true)?;
+        b3.prepare(&Fence::from_fence(&s3), true)?;
+        b3.commit();
         let chain4_anchor = anchor.fence_get().unwrap();
         let chain4_other = other.fence_get().unwrap();
         let scope4 = out.fence_get().unwrap();
@@ -1337,7 +1759,8 @@ mod tests {
         let s4 = independent(&contexts)?;
         let items4 = [cumulative_item(other.clone(), 5), binary_item(out5.clone())];
         let mut b4 = super::super::sync_output::SignalBundle::new(&items4, 0)?;
-        b4.publish(&Fence::from_fence(&s4), true)?;
+        b4.prepare(&Fence::from_fence(&s4), true)?;
+        b4.commit();
         let chain5_other = other.fence_get().unwrap();
         let scope5 = out5.fence_get().unwrap();
         // SAFETY: `chain5_other` owns a live dma_fence reference.
@@ -1411,6 +1834,7 @@ pub(crate) struct Outputs {
     chunks: KVec<Arc<ChunkWork>>,
     result: Result,
     cumulative: Option<super::sync_output::SignalBundle>,
+    /// The submission's fence is in the outputs ([`Self::install`]).
     installed: bool,
 }
 impl Outputs {
@@ -1453,6 +1877,23 @@ impl Outputs {
     pub(crate) fn published(&self) -> bool {
         self.installed
     }
+    /// Stores the submission's fence, created by [`Self::publish`] or
+    /// [`Self::publish_with_status`], in every output. Cannot fail.
+    pub(crate) fn install(&mut self) {
+        let Some(submission) = &self.submission else {
+            return;
+        };
+        if self.installed {
+            return;
+        }
+        self.installed = true;
+        if let Some(bundle) = &mut self.cumulative {
+            bundle.commit();
+            self.syncs.truncate(self.input_count);
+        } else {
+            install(self.syncs.drain(self.input_count..), &submission.fence());
+        }
+    }
     pub(crate) fn inputs(&self) -> &[SyncItem] {
         &self.syncs[..self.input_count]
     }
@@ -1471,17 +1912,38 @@ impl Outputs {
         work: Arc<WorkStateLease>,
         firmware_source: bool,
         compute_only: bool,
+        execution_share: u64,
+        initial_pending_pub: bool,
     ) -> Result<Aggregate> {
-        self.publish_with(Some(work), firmware_source, compute_only)
+        let vm_status = work.status().clone();
+        let source = Submission::with_work_and_status(
+            Some(work),
+            Some(vm_status),
+            u8::from(firmware_source),
+            !compute_only,
+            execution_share,
+            initial_pending_pub,
+        )?;
+        self.publish_source(source, compute_only)
     }
     pub(crate) fn publish_with_status(
         &mut self,
         vm_status: Arc<super::status::VmStatus>,
         chunks: KVec<Arc<ChunkWork>>,
+        source_members: u8,
         compute_only: bool,
+        execution_share: u64,
+        initial_pending_pub: bool,
     ) -> Result<Aggregate> {
         self.chunks = chunks;
-        let source = Submission::with_work_and_status(None, Some(vm_status), false)?;
+        let source = Submission::with_work_and_status(
+            None,
+            Some(vm_status),
+            source_members,
+            !compute_only,
+            execution_share,
+            initial_pending_pub,
+        )?;
         self.publish_source(source, compute_only)
     }
     fn publish_with(
@@ -1500,13 +1962,10 @@ impl Outputs {
         fence.compute_only = compute_only;
         let submission = Aggregate(fence.into());
         self.submission = Some(submission.clone());
+        // Outputs get the fence only at `install()`, once the commands are queued.
         if let Some(bundle) = &mut self.cumulative {
-            bundle.publish(&submission.fence(), compute_only)?;
-            self.syncs.truncate(self.input_count);
-        } else {
-            install(self.syncs.drain(self.input_count..), &submission.fence());
+            bundle.prepare(&submission.fence(), compute_only)?;
         }
-        self.installed = true;
         Ok(submission)
     }
     pub(crate) fn set_result(&mut self, result: Result) {
@@ -1518,8 +1977,16 @@ impl Drop for Outputs {
         for chunk in &self.chunks {
             chunk.finish_enqueue(self.result);
         }
-        if let Some(submission) = self.submission.take() {
-            if !untouched_refusal(self.installed, &self.result) {
+        if self.submission.is_some() {
+            if !self.installed && !untouched_refusal(false, &self.result) {
+                self.install();
+            }
+            let Some(submission) = self.submission.take() else {
+                return;
+            };
+            // A prepared cumulative signal that could not be committed falls back to the
+            // submission's own fence; this does nothing once committed.
+            if self.installed {
                 if let Some(bundle) = &mut self.cumulative {
                     bundle.fail(&submission.fence());
                 }

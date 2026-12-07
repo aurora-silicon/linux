@@ -59,6 +59,7 @@ mod stats_raw;
 mod sysfs_exports;
 mod timestamp;
 mod usage;
+mod wait_hint;
 mod util;
 mod workqueue;
 

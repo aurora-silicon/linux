@@ -72,6 +72,9 @@
 				    "ps-south";
 			apple,pinctrl = <&pinctrl_ap>;
 			apple,pinctrl-skip-pins = <130 131 135>;
+			/* PMGR AP wake sources (AOP, NUB/RTC, SMC, ATC, MTP). */
+			apple,wake-enable = <12 14 26 27 40 43 49 50 51 52 54 85 90
+					     126 127 128 129 130 131 132 133 223>;
 			status = "disabled";
 		};
 	};
@@ -121,4 +124,10 @@
 
 &smc_hwmon {
 	#thermal-sensor-cells = <1>;
+};
+
+/* Standard SPI chip-select timing for the Mesa Touch ID sensor (stays disabled on desktops). */
+&mesa {
+	spi-cs-setup-delay-ns = <20>;
+	spi-cs-hold-delay-ns = <20>;
 };

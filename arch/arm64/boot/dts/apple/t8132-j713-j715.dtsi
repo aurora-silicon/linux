@@ -13,31 +13,6 @@
 #include "t8132-j713-pmgr.dtsi"
 #include <dt-bindings/phy/phy.h>
 
-/* The J713 loader tree has these placeholders. */
-&gpu_ttbs {
-	reg = <0 0 0 0>;
-};
-
-&gpu_pagetables {
-	reg = <0 0 0 0>;
-};
-
-&gpu_handoff {
-	reg = <0 0 0 0>;
-};
-
-&gpu_shared_l2 {
-	reg = <0 0 0 0>;
-};
-
-&gpu_fw_text {
-	reg = <0 0 0 0>;
-};
-
-&gpu_fw_data {
-	reg = <0 0 0 0>;
-};
-
 &framebuffer0 {
 	/delete-property/ power-domains;
 };
@@ -58,6 +33,14 @@
 
 &bluetooth0 {
 	brcm,board-type = "apple,garden";
+};
+
+/* The SMC's wake reasons (J713/J715 ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "ipd", "wifibt",
+				  "acattach", "acdetach", "USB-C_plug", "USB2_plug",
+				  "USB2_wake", "aupo", "rtc";
 };
 
 &smc_hwmon {

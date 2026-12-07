@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * KUnit tests for Apple Force Touch haptic click-level, deep-click waveform,
- * tone shaping, and threshold scaling helpers.
+ * tone shaping, threshold scaling, and click filtering helpers.
  */
 
 #include <kunit/test.h>
@@ -12,8 +12,9 @@
 /* Synthetic MTP press/release bodies matching the wire layout (no report ID). */
 static const u8 sample_mtp_press[] = {
 	0x01, 0x23, 0xa8,
-	0x01, 0x08, 0x20, 0x30, 0x1e,
-	0x01, 0x06, 0x50, 0x18, 0x19,
+	0x01, 0x05, 0x20, 0x30, 0x1f,
+	0x01, 0x06, 0x50, 0x18, 0x1a,
+	0x01, 0x03, 0x40, 0x10, 0x08,
 };
 
 static const u8 sample_mtp_release[] = {
@@ -166,24 +167,60 @@ static void test_tone_shaping(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, body[2], 0xa8);
 	KUNIT_EXPECT_EQ(test, body[4], 0);
 	KUNIT_EXPECT_EQ(test, body[9], 0);
+	KUNIT_EXPECT_EQ(test, body[14], 0);
 	KUNIT_EXPECT_EQ(test, body[5], sample_mtp_press[5]);
 	KUNIT_EXPECT_EQ(test, body[12], sample_mtp_press[12]);
 
-	/* Light deep click halves tone amplitudes. */
+	/* Light deep click halves all tone amplitudes. */
 	memcpy(body, sample_mtp_press, sizeof(body));
 	magicmouse_haptic_shape_body(body, sizeof(body),
 				     APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE,
 				     41, 0xa8, MAGICMOUSE_CLICK_LIGHT);
-	KUNIT_EXPECT_EQ(test, body[4], 4);
+	KUNIT_EXPECT_EQ(test, body[4], 2);
 	KUNIT_EXPECT_EQ(test, body[9], 3);
+	KUNIT_EXPECT_EQ(test, body[14], 1);
 
-	/* Medium and Firm keep firmware tone amplitudes intact. */
+	/* Medium normal press keeps firmware tone amplitudes intact. */
+	memcpy(body, sample_mtp_press, sizeof(body));
+	magicmouse_haptic_shape_body(body, sizeof(body),
+				     HID_HP_WAVEFORMPRESS & HID_USAGE,
+				     35, 0xa8, MAGICMOUSE_CLICK_MEDIUM);
+	KUNIT_EXPECT_EQ(test, body[4], 0x05);
+	KUNIT_EXPECT_EQ(test, body[9], 0x06);
+	KUNIT_EXPECT_EQ(test, body[14], 0x03);
+
+	/* Firm normal press scales tones proportionally (13/10): 5->7, 6->8, 3->4. */
 	memcpy(body, sample_mtp_press, sizeof(body));
 	magicmouse_haptic_shape_body(body, sizeof(body),
 				     HID_HP_WAVEFORMPRESS & HID_USAGE,
 				     46, 0xa8, MAGICMOUSE_CLICK_FIRM);
-	KUNIT_EXPECT_EQ(test, body[4], 0x08);
-	KUNIT_EXPECT_EQ(test, body[9], 0x06);
+	KUNIT_EXPECT_EQ(test, body[4], 0x07);
+	KUNIT_EXPECT_EQ(test, body[9], 0x08);
+	KUNIT_EXPECT_EQ(test, body[14], 0x04);
+
+	/* Zero strength (e.g. 0% intensity FF_HAPTIC) mutes all tone records. */
+	memcpy(body, sample_mtp_press, sizeof(body));
+	magicmouse_haptic_shape_body(body, sizeof(body),
+				     HID_HP_WAVEFORMPRESS & HID_USAGE,
+				     0, 0xa8, MAGICMOUSE_CLICK_FIRM);
+	KUNIT_EXPECT_EQ(test, body[1], 0);
+	KUNIT_EXPECT_EQ(test, body[4], 0);
+	KUNIT_EXPECT_EQ(test, body[9], 0);
+	KUNIT_EXPECT_EQ(test, body[14], 0);
+
+	/* Firm release tones scale by 6/5 matching base release scaling (5->6, 6->7, 3->4). */
+	memcpy(body, sample_mtp_press, sizeof(body));
+	magicmouse_haptic_shape_body(body, sizeof(body),
+				     HID_HP_WAVEFORMRELEASE & HID_USAGE,
+				     24, 0xa8, MAGICMOUSE_CLICK_FIRM);
+	KUNIT_EXPECT_EQ(test, body[4], 0x06);
+	KUNIT_EXPECT_EQ(test, body[9], 0x07);
+	KUNIT_EXPECT_EQ(test, body[14], 0x04);
+
+	/* NULL body is a safe no-op. */
+	magicmouse_haptic_shape_body(NULL, sizeof(body),
+				     HID_HP_WAVEFORMPRESS & HID_USAGE,
+				     30, 0xa8, MAGICMOUSE_CLICK_MEDIUM);
 }
 
 static void test_threshold_scaling_and_hysteresis(struct kunit *test)
@@ -199,13 +236,17 @@ static void test_threshold_scaling_and_hysteresis(struct kunit *test)
 						     false, lvl);
 		u16 dr = magicmouse_haptic_threshold(MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT,
 						     false, lvl);
+		u16 col = magicmouse_haptic_collective_threshold(p);
 
 		KUNIT_EXPECT_LT(test, r, p);
+		KUNIT_EXPECT_LT(test, p, col);
+		/* 2 * release_thr < collective_thr stops single-finger release bounce. */
+		KUNIT_EXPECT_LT(test, 2U * r, (unsigned int)col);
 		KUNIT_EXPECT_LT(test, p, dr);
 		KUNIT_EXPECT_LT(test, dr, dp);
 	}
 
-	/* Unset default scales with preset (120 -> 102 light, 156 firm). */
+	/* Unset defaults preserve main's 17/20 Light and 13/10 Firm scaling. */
 	KUNIT_EXPECT_EQ(test,
 			magicmouse_haptic_threshold(MAGICMOUSE_PRESS_THRESHOLD_DEFAULT,
 						    false, MAGICMOUSE_CLICK_LIGHT),
@@ -214,6 +255,28 @@ static void test_threshold_scaling_and_hysteresis(struct kunit *test)
 			magicmouse_haptic_threshold(MAGICMOUSE_PRESS_THRESHOLD_DEFAULT,
 						    false, MAGICMOUSE_CLICK_FIRM),
 			156);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_threshold(MAGICMOUSE_DEEP_THRESHOLD_DEFAULT,
+						    false, MAGICMOUSE_CLICK_LIGHT),
+			425);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_threshold(MAGICMOUSE_DEEP_THRESHOLD_DEFAULT,
+						    false, MAGICMOUSE_CLICK_FIRM),
+			650);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_threshold(MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT,
+						    false, MAGICMOUSE_CLICK_LIGHT),
+			298);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_threshold(MAGICMOUSE_DEEP_RELEASE_THRESHOLD_DEFAULT,
+						    false, MAGICMOUSE_CLICK_FIRM),
+			455);
+
+	/* Collective 1.5x thresholds: 102->153, 120->180, 156->234. */
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_collective_threshold(102), 153);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_collective_threshold(120), 180);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_collective_threshold(156), 234);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_collective_threshold(0), 0);
 
 	/* Explicit user writes are preserved even when equal to the default. */
 	KUNIT_EXPECT_EQ(test,
@@ -232,6 +295,429 @@ static void test_threshold_scaling_and_hysteresis(struct kunit *test)
 			magicmouse_haptic_threshold(0, true,
 						    MAGICMOUSE_CLICK_FIRM),
 			0);
+}
+
+static struct magicmouse_force_sample
+make_sample_from_array(const int *forces, size_t n)
+{
+	struct magicmouse_force_sample s = {};
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		magicmouse_force_sample_add(&s, forces[i]);
+
+	return s;
+}
+
+static void test_force_filter_and_tap_rejection(struct kunit *test)
+{
+	struct magicmouse_force_state st = {};
+	struct magicmouse_force_sample s;
+	enum magicmouse_click_event ev;
+	int f1[1];
+	int i;
+
+	/* Negative pressure drifts clamp to zero and track top two contacts cleanly. */
+	memset(&s, 0, sizeof(s));
+	magicmouse_force_sample_add(&s, -40);
+	magicmouse_force_sample_add(&s, 60);
+	magicmouse_force_sample_add(&s, 110);
+	magicmouse_force_sample_add(&s, 110);
+	KUNIT_EXPECT_EQ(test, s.active_fingers, 4);
+	KUNIT_EXPECT_EQ(test, s.max_pressure, 110U);
+	KUNIT_EXPECT_EQ(test, s.second_pressure, 110U);
+
+	/* Single-frame 135 g tap impulse is rejected by the 1/4+3/4 EMA filter. */
+	f1[0] = 135;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	ev = magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350);
+	KUNIT_EXPECT_EQ(test, ev, MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_FALSE(test, st.button_down);
+
+	/* Returning to zero clears filter state on finger lift. */
+	s = (struct magicmouse_force_sample){};
+	ev = magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350);
+	KUNIT_EXPECT_EQ(test, ev, MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_EQ(test, st.filt_max, 0U);
+	KUNIT_EXPECT_EQ(test, st.filt_top2, 0U);
+
+	/* Sustained 135 g press enters Stage 1 on the second frame. */
+	f1[0] = 135;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_PRESS);
+	KUNIT_EXPECT_TRUE(test, st.button_down);
+
+	/* Deliberate firm press (>= 160 g) clicks immediately on the first frame. */
+	magicmouse_force_reset(&st);
+	f1[0] = 165;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_PRESS);
+	KUNIT_EXPECT_TRUE(test, st.button_down);
+
+	/* Deep press -> deep release -> Stage 1 release full lifecycle. */
+	f1[0] = 560;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_DEEP_PRESS);
+	KUNIT_EXPECT_TRUE(test, st.deep_down);
+
+	f1[0] = 280;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_DEEP_RELEASE);
+	KUNIT_EXPECT_FALSE(test, st.deep_down);
+	KUNIT_EXPECT_TRUE(test, st.button_down);
+
+	/* Easing to 0 g while still touching releases cleanly on the next frame. */
+	f1[0] = 0;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_RELEASE);
+	KUNIT_EXPECT_FALSE(test, st.button_down);
+
+	/*
+	 * Monotonic convergence: rising from 0 never overshoots raw, reaches
+	 * exact raw, and falling from 500 g to 0 g reaches exact 0.
+	 */
+	{
+		u32 raw;
+
+		for (raw = 0; raw <= 10; raw++) {
+			u32 v = 0;
+
+			for (i = 0; i < 20; i++) {
+				v = magicmouse_force_filter_step(v, raw);
+				KUNIT_EXPECT_LE(test, v, raw);
+			}
+			KUNIT_EXPECT_EQ(test, v, raw);
+		}
+		raw = 500;
+		for (i = 0; i < 20; i++)
+			raw = magicmouse_force_filter_step(raw, 0);
+		KUNIT_EXPECT_EQ(test, raw, 0U);
+	}
+
+	/* Pathological user thresholds must never chatter or buzz. */
+	magicmouse_force_reset(&st);
+	f1[0] = 0;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 0, 75, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_FALSE(test, st.button_down);
+
+	/* release_thr >= press_thr must clamp release below press without chatter. */
+	magicmouse_force_reset(&st);
+	f1[0] = 200;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 250, 500, 350),
+			MAGICMOUSE_CLICK_PRESS);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 250, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_TRUE(test, st.button_down);
+
+	/* Setting press_thr = 0 while held cleanly releases the button. */
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 0, 75, 500, 350),
+			MAGICMOUSE_CLICK_RELEASE);
+	KUNIT_EXPECT_FALSE(test, st.button_down);
+
+	/* press_thr == 1 and U16_MAX boundaries never underflow or overflow. */
+	magicmouse_force_reset(&st);
+	f1[0] = 2;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 1, 1, 0, 0),
+			MAGICMOUSE_CLICK_PRESS);
+	s = (struct magicmouse_force_sample){};
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 1, 1, 0, 0),
+			MAGICMOUSE_CLICK_RELEASE);
+
+	magicmouse_force_reset(&st);
+	f1[0] = U16_MAX;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, U16_MAX, U16_MAX, U16_MAX, U16_MAX),
+			MAGICMOUSE_CLICK_NONE);
+
+	/* deep_release_thr >= deep_thr must not chatter at filt_max >= deep_thr. */
+	magicmouse_force_reset(&st);
+	f1[0] = 200;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 200, 255),
+			MAGICMOUSE_CLICK_PRESS);
+	f1[0] = 260;
+	s = make_sample_from_array(f1, ARRAY_SIZE(f1));
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 200, 255),
+			MAGICMOUSE_CLICK_DEEP_PRESS);
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 200, 255),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_TRUE(test, st.deep_down);
+
+	/* Disabling deep clicks (deep_thr = 0) while deep_down cleanly releases Stage 2. */
+	KUNIT_EXPECT_EQ(test,
+			magicmouse_haptic_force_step(&st, &s, 120, 75, 0, 255),
+			MAGICMOUSE_CLICK_DEEP_RELEASE);
+	KUNIT_EXPECT_FALSE(test, st.deep_down);
+	KUNIT_EXPECT_TRUE(test, st.button_down);
+}
+
+static void test_force_multifinger_click_rules(struct kunit *test)
+{
+	struct magicmouse_force_state st = {};
+	struct magicmouse_force_sample s;
+	int i;
+
+	/*
+	 * Light multi-finger taps/swipes must not sum past press_thr:
+	 * 4 x 65 g (260 g total, top2 = 130 < 153 even on Light 102 g),
+	 * and lifting 2 fingers asynchronously leaves top2 continuous.
+	 */
+	{
+		static const int tap4[] = { 65, 65, 65, 65 };
+		static const int lift2[] = { 65, 65 };
+
+		s = make_sample_from_array(tap4, ARRAY_SIZE(tap4));
+		for (i = 0; i < 10; i++)
+			KUNIT_EXPECT_EQ(test,
+					magicmouse_haptic_force_step(&st, &s, 102, 64, 425, 298),
+					MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+
+		s = make_sample_from_array(lift2, ARRAY_SIZE(lift2));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 102, 64, 425, 298),
+				MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+	}
+
+	/* 4 x 80 g (320 g total) and 3 x 80 g (240 g total) stay below 180 g on Medium. */
+	{
+		static const int swipe4[] = { 80, 80, 80, 80 };
+		static const int swipe3[] = { 80, 80, 80 };
+
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(swipe4, ARRAY_SIZE(swipe4));
+		for (i = 0; i < 10; i++)
+			KUNIT_EXPECT_EQ(test,
+					magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+					MAGICMOUSE_CLICK_NONE);
+		s = make_sample_from_array(swipe3, ARRAY_SIZE(swipe3));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+	}
+
+	/* 3 x 120 g (3-finger middle click) and 4 x 120 g (4-finger click) click cleanly. */
+	{
+		static const int click3[] = { 120, 120, 120 };
+		static const int click4[] = { 120, 120, 120, 120 };
+		static const int click3_soft[] = { 100, 100, 100 };
+
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(click3, ARRAY_SIZE(click3));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_TRUE(test, st.button_down);
+		KUNIT_EXPECT_TRUE(test, st.collective);
+
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(click4, ARRAY_SIZE(click4));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_TRUE(test, st.button_down);
+		KUNIT_EXPECT_TRUE(test, st.collective);
+
+		/* 3 x 100 g (top2 = 200 >= 180) clicks by frame 2. */
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(click3_soft, ARRAY_SIZE(click3_soft));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_TRUE(test, st.button_down);
+	}
+
+	/*
+	 * 2-finger click with a resting 3rd finger/thumb (110 + 110 + 6 g, and
+	 * 110 + 110 + 35 g arriving mid-press) must click without interruption.
+	 */
+	{
+		static const int click2_thumb6[] = { 110, 110, 6 };
+		static const int click2_pre[] = { 110, 110 };
+		static const int click2_thumb35[] = { 110, 110, 35 };
+
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(click2_thumb6, ARRAY_SIZE(click2_thumb6));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_TRUE(test, st.button_down);
+		KUNIT_EXPECT_TRUE(test, st.collective);
+
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(click2_pre, ARRAY_SIZE(click2_pre));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_NONE);
+		s = make_sample_from_array(click2_thumb35, ARRAY_SIZE(click2_thumb35));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_TRUE(test, st.button_down);
+	}
+
+	/*
+	 * 2-finger collective secondary click (100 + 100 = 200 g >= 180 g)
+	 * enters Stage 1 in collective mode, never deep-clicks, holds while
+	 * one finger drags above release_thr, and releases cleanly.
+	 */
+	{
+		static const int click2[] = { 100, 100 };
+		static const int firm2[] = { 260, 260 };
+		static const int drag1[] = { 95 };
+		static const int ease2[] = { 50, 50 };
+
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(click2, ARRAY_SIZE(click2));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_TRUE(test, st.button_down);
+		KUNIT_EXPECT_TRUE(test, st.collective);
+
+		/* Pressing 2 x 260 g (520 g total > 500 g) must not deep-click. */
+		s = make_sample_from_array(firm2, ARRAY_SIZE(firm2));
+		for (i = 0; i < 5; i++)
+			KUNIT_EXPECT_EQ(test,
+					magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+					MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_FALSE(test, st.deep_down);
+
+		/*
+		 * Lifting one finger while the remaining finger holds 95 g
+		 * (> 75 g) keeps the button held.
+		 */
+		s = make_sample_from_array(drag1, ARRAY_SIZE(drag1));
+		for (i = 0; i < 5; i++)
+			KUNIT_EXPECT_EQ(test,
+					magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+					MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_TRUE(test, st.button_down);
+
+		/* Easing two fingers to 50 + 50 = 100 g (<= 113 g) releases cleanly. */
+		s = make_sample_from_array(ease2, ARRAY_SIZE(ease2));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_RELEASE);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+	}
+
+	/*
+	 * Releasing a single-finger click while a second finger rests on the
+	 * pad must not bounce into a collective click on or after release,
+	 * even when a user sets release_thr >= 0.75 * press_thr.
+	 */
+	{
+		static const int press1_rest[] = { 170, 75 };
+		static const int rel_rest[] = { 60, 60 };
+		static const int press1_hi[] = { 170 };
+		static const int rel_hi[] = { 100, 100 };
+
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(press1_rest, ARRAY_SIZE(press1_rest));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_FALSE(test, st.collective);
+
+		s = make_sample_from_array(rel_rest, ARRAY_SIZE(rel_rest));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_RELEASE);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+		for (i = 0; i < 5; i++)
+			KUNIT_EXPECT_EQ(test,
+					magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+					MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+
+		/* Custom release_thr=100 (2 * 100 = 200 >= 180) must also not bounce. */
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(press1_hi, ARRAY_SIZE(press1_hi));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 100, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_FALSE(test, st.collective);
+
+		s = make_sample_from_array(rel_hi, ARRAY_SIZE(rel_hi));
+		for (i = 0; i < 10 && st.button_down; i++)
+			magicmouse_haptic_force_step(&st, &s, 120, 100, 500, 350);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+		for (i = 0; i < 5; i++)
+			KUNIT_EXPECT_EQ(test,
+					magicmouse_haptic_force_step(&st, &s, 120, 100, 500, 350),
+					MAGICMOUSE_CLICK_NONE);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+	}
+
+	/* Lifting all fingers directly from deep click cleanly releases both. */
+	{
+		static const int deep1[] = { 680 };
+
+		magicmouse_force_reset(&st);
+		s = make_sample_from_array(deep1, ARRAY_SIZE(deep1));
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_PRESS);
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_DEEP_PRESS);
+		s = (struct magicmouse_force_sample){};
+		KUNIT_EXPECT_EQ(test,
+				magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+				MAGICMOUSE_CLICK_RELEASE);
+		KUNIT_EXPECT_FALSE(test, st.button_down);
+		KUNIT_EXPECT_FALSE(test, st.deep_down);
+		KUNIT_EXPECT_EQ(test, st.filt_max, 0U);
+		KUNIT_EXPECT_EQ(test, st.filt_top2, 0U);
+	}
 }
 
 static struct magicmouse_haptic_contact
@@ -544,6 +1030,8 @@ static struct kunit_case magicmouse_haptic_test_cases[] = {
 	KUNIT_CASE(test_spi_and_overrides),
 	KUNIT_CASE(test_tone_shaping),
 	KUNIT_CASE(test_threshold_scaling_and_hysteresis),
+	KUNIT_CASE(test_force_filter_and_tap_rejection),
+	KUNIT_CASE(test_force_multifinger_click_rules),
 	KUNIT_CASE(test_motion_stationary_clicks),
 	KUNIT_CASE(test_motion_single_glide_and_thumb_click),
 	KUNIT_CASE(test_motion_fast_move_then_two_finger_click_drag),
