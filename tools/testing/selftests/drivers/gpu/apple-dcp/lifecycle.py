@@ -988,6 +988,7 @@ def poweroff_replug(root):
     """An old disconnect's CRTC-off must not release a replacement link."""
     poweroff = apple_function(root, 'dcp_poweroff')
     assert poweroff, 'dcp_poweroff'
+    crtc_poweroff = apple_function(root, 'dcp_crtc_poweroff') or ''
     keep_dptx = apple_function(root, 'dcp_typec_keep_dptx_on_dpms') or ''
     panel_predicate = apple_function(root, 'dcp_h17g_panel') or ''
     claim = apple_function(root, 'dcp_typec_claim')
@@ -1078,7 +1079,9 @@ static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, 
 { (void)d; (void)why; (void)error; (void)delay; retries++; }
 static bool gpiod_get_value_cansleep(void *gpio) { (void)gpio; return false; }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
-''' + panel_predicate + '\n' + keep_dptx + '\n' + poweroff + r'''
+/* The T8142 external-display hold is tested on hardware; here it only has to be reached. */
+static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
+''' + panel_predicate + '\n' + keep_dptx + '\n' + crtc_poweroff + '\n' + poweroff + r'''
 static struct apple_dcp dcp;
 static struct apple_connector connector;
 static struct platform_device pdev = { .data = &dcp };
