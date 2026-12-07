@@ -160,6 +160,10 @@ impl Vm {
             Err(error) => return Err(error),
         };
 
+        // Hold an outer mapping guard across the batch so `epoch.visible` stays
+        // `u64::MAX` (`writers >= 1`) until `flush_deferred_tlbi()` completes,
+        // without changing epoch-bump semantics for pure map additions.
+        let batch_mutation = inner.unique_gpuvm.data().mapping_addition();
         inner.unique_gpuvm.data().deferred_tlbi = Some(KVec::new());
 
         let batch_result = (|| {
@@ -218,6 +222,7 @@ impl Vm {
         })();
 
         inner.unique_gpuvm.data().flush_deferred_tlbi();
+        drop(batch_mutation);
         drop(inner);
         drop(commit);
         batch_result
