@@ -278,6 +278,7 @@ static const struct apple_sleep_word t8103_stray[] = {
 	{ "aes", 0x238 }, { "jpg", 0x3c0 }, { "venc_me1", 0x8020 }, { "venc_me0", 0x8018 },
 	{ "venc_pipe5", 0x8010 }, { "venc_pipe4", 0x8008 }, { "venc_dma", 0x8000 },
 	{ "venc_sys", 0x408 },
+	{ "mipi_dsi", 0x3b8 }, { "dispdfr_be", 0x3b0 }, { "dispdfr_fe", 0x3a8 },
 };
 
 /* Clock-gated ps domains (0x244) Linux leaves at actual 4, lowered to 0 as macOS has them */
