@@ -19,3 +19,24 @@ that must fail.
 - `dcp-fw-gen.py`: `drivers/gpu/drm/apple/dcp-fw-facts.json` (method tags and
   payload sizes per firmware interface) to a method shape table; the check
   proves every tag in `iomfb_v27.c`'s 27.2 table is a method of that interface.
+
+## DCP payload sizes
+
+`dcp-push-sizes.py BUILD` is the size half of the DCP check. It needs a build
+directory that compiled `drivers/gpu/drm/apple/iomfb_v27.o` (arm64,
+`CONFIG_DRM_APPLE`). It preprocesses that file with the build's own command
+line, records every `dcp_push()`/`dcp_push_try()` call site (method handle,
+constant input and output length, source line) in an ELF section, compiles
+it, and compares each call of a 27.2 table method with the firmware's sizes
+in `dcp-fw-facts.json`. No kernel change and no hardware are needed.
+
+First run (27.2 facts, 46 call sites): 42 agree. The four that do not:
+
+- `iomfb_template.c` `IOMFB_THUNK_INOUT(abort_swaps_dcp)`, A529: the driver
+  pushes 20 bytes and expects 20 back; the 27.2 firmware method takes 8 and
+  returns 4 (the `iomfb_abort_swaps_dcp_req_v26_6` shape). The first 8 bytes
+  of the driver's request are the client address, and no caller reads the
+  reply, so today it only over-sends.
+- Three `dcpep_swap_submit` (A458) calls with the 7472-byte
+  `dcp_swap_submit_req_v27_a407`: these run only with the J714s A407 table
+  (`dcp->v27_a407`), not the 27.2 table, so the comparison does not apply.
