@@ -29,6 +29,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
+#include "ane_fw_cold.h"
 #include "ane_fw_sleep.h"
 #include "ane_fw_platform.h"
 #include "ane_h16_accel.h"
@@ -2219,6 +2220,7 @@ static void ane_h16_peer_work(struct work_struct *work)
 /* A peer's hold on the engine: the device and, for system sleep order, a link. */
 struct apple_ane {
 	struct ane_h16_device *h;
+	struct device *cold_dev;
 	struct device_link *link;
 };
 
@@ -2226,6 +2228,7 @@ struct apple_ane *apple_ane_get(struct device *dev)
 {
 	struct device_node *np = of_parse_phandle(dev->of_node, "apple,ane", 0);
 	struct ane_h16_device *h, *found = NULL;
+	struct device *cold_dev = NULL, *target;
 	struct apple_ane *ane;
 
 	if (!np)
@@ -2244,19 +2247,23 @@ struct apple_ane *apple_ane_get(struct device *dev)
 			}
 		}
 	}
-	of_node_put(np);
 	if (!found)
+		cold_dev = ane_fw_cold_peer_find(np);
+	of_node_put(np);
+	if (!found && !cold_dev)
 		return ERR_PTR(-EAGAIN);
+	target = found ? found->dev : cold_dev;
 	ane = kzalloc_obj(*ane);
 	if (!ane) {
-		put_device(found->dev);
+		put_device(target);
 		return ERR_PTR(-ENOMEM);
 	}
 	ane->h = found;
+	ane->cold_dev = cold_dev;
 	/* System sleep: the peer suspends first and resumes last. */
-	ane->link = device_link_add(dev, found->dev, DL_FLAG_STATELESS);
+	ane->link = device_link_add(dev, target, DL_FLAG_STATELESS);
 	if (!ane->link)
-		dev_warn(dev, "no device link to %s\n", dev_name(found->dev));
+		dev_warn(dev, "no device link to %s\n", dev_name(target));
 	return ane;
 }
 EXPORT_SYMBOL_GPL(apple_ane_get);
@@ -2265,9 +2272,11 @@ void apple_ane_put(struct apple_ane *ane)
 {
 	if (IS_ERR_OR_NULL(ane))
 		return;
+	if (ane->cold_dev)
+		ane_fw_cold_peer_release(ane->cold_dev);
 	if (ane->link)
 		device_link_del(ane->link);
-	put_device(ane->h->dev);
+	put_device(ane->h ? ane->h->dev : ane->cold_dev);
 	kfree(ane);
 }
 EXPORT_SYMBOL_GPL(apple_ane_put);
@@ -2275,12 +2284,17 @@ EXPORT_SYMBOL_GPL(apple_ane_put);
 int apple_ane_peer_attach(struct apple_ane *ane, const struct apple_ane_peer *peer,
 			  phys_addr_t *doorbell, u32 *doorbell_value)
 {
-	struct ane_h16_device *h = ane->h;
-	const struct ane_fw_platform *soc = h->boot.soc;
+	struct ane_h16_device *h;
+	const struct ane_fw_platform *soc;
 	struct resource *res;
 	u64 tx, rx, afpp = 0;
 	u32 mcache = 0;
 	int ret;
+
+	if (ane->cold_dev)
+		return ane_fw_cold_peer_attach(ane->cold_dev, peer, doorbell, doorbell_value);
+	h = ane->h;
+	soc = h->boot.soc;
 
 	if (!peer || !peer->ops || !peer->ops->get_surface || !peer->tx || !peer->rx ||
 	    !peer->ring_size || peer->ring_size > U32_MAX || !peer->doorbell)
@@ -2357,8 +2371,14 @@ EXPORT_SYMBOL_GPL(apple_ane_peer_attach);
 
 void apple_ane_peer_detach(struct apple_ane *ane)
 {
-	struct ane_h16_device *h = ane->h;
+	struct ane_h16_device *h;
 	int ret;
+
+	if (ane->cold_dev) {
+		ane_fw_cold_peer_detach(ane->cold_dev);
+		return;
+	}
+	h = ane->h;
 
 	mutex_lock(h->session.lock);
 	if (!h->peer_on) {

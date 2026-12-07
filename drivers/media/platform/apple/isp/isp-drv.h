@@ -414,6 +414,11 @@ struct apple_isp {
 	bool center_stage;
 	struct isp_preset *presets;
 	int num_presets;
+	/* Optional DT apple,mlvnr-sensor-config = <from to> override. */
+	bool has_mlvnr_config;
+	u32 mlvnr_config_from;
+	u32 mlvnr_config_to;
+	struct coord mlvnr_input_dim;
 	/* Read-only sensor configuration replies, cached before video registration. */
 	unsigned int num_sensor_configs;
 	struct isp_sensor_config *sensor_configs;
