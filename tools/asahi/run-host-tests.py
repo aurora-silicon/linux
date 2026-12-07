@@ -378,6 +378,10 @@ ASAHI_TESTS = {
     # An HDMI display kept through a sleep but unplugged during it is released on resume.
     'dcp-hdmi-standby-hold-tests.py': [([], PASS)]
         + mutations('--mutation', ('mod-delayed-work', 'no-replug-cancel', 'error-is-high'), []),
+    'dcp-hdmi-sleep-release-tests.py': [([], PASS)]
+        + mutations('--mutation', ('ignore-route', 'ignore-connected', 'mark-on-error',
+                                     'no-fabric-lock', 'no-reconnect', 'no-reinit',
+                                     'keep-mark', 'connect-when-down'), []),
     'dcp-hdmi-sleep-unplug-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-native', 'gpio-error', 'ignore-borrowed',
                                      'suspend-ignore-borrowed', 'no-fabric',
